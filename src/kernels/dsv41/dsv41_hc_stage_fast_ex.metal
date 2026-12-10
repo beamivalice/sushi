@@ -1,10 +1,12 @@
+threadgroup float t_m[8][8];
+threadgroup float4 tg_po[8];
+threadgroup float4 tg_cb[8][4];
+auto stage = [&](int L, int D, int chunks) {
 #pragma clang fp contract(off)
 const uint role = threadgroup_position_in_grid.x;
 const int l0 = int(threadgroup_position_in_grid.y) * RBLK;
 const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
-const int L = x_shape[0], D = x_shape[2];
 const int nr = metal::min(RBLK, L - l0);
-threadgroup float t_m[16][8];
 if (int(role) < RBLK) {
   const int l = l0 + int(role);
   if (l >= L) return;
@@ -21,7 +23,7 @@ if (int(role) < RBLK) {
   float ss = 0.0f, sq0 = 0.0f, sq1 = 0.0f, sq2 = 0.0f, sq3 = 0.0f;
   float hv[8][4];
   #pragma clang loop unroll(full)
-  for (int c = 0; c < 8; ++c) {
+  for (int c = 0; c < chunks; ++c) {
     const int d = int(tid) * 4 + c * 1024;
     if (d < D) {
       const float4 x0 = sushi_fc_ld4(x, x_off + d, T_DT);
@@ -61,7 +63,7 @@ if (int(role) < RBLK) {
   for (int g = 0; g < 8; ++g) tot += t_m[0][g];
   const float inv = metal::precise::rsqrt(tot / float(D) + eps[0]);
   #pragma clang loop unroll(full)
-  for (int c = 0; c < 8; ++c) {
+  for (int c = 0; c < chunks; ++c) {
     const int d = int(tid) * 4 + c * 1024;
     if (d < D) {
       const float4 wv = sushi_fc_ld4(w, d, T_DT);
@@ -82,18 +84,25 @@ if (int(role) < RBLK) {
   return;
 }
 const int idx = int(role) - RBLK;
-const int m0 = (idx >> 2) * 2, i = idx & 3;
-const device float* fr0 = fn + (size_t(m0) * 4 + i) * D;
-const device float* fr1 = fn + (size_t(m0 + 1) * 4 + i) * D;
+const int m = idx >> 2, q = idx & 3;
+const int q_vecs = (D / 4 + 3) / 4;
+const int d_lo = q * q_vecs * 4;
+const int d_hi = metal::min(D, (q + 1) * q_vecs * 4);
+const device float* fr = fn + size_t(m) * 4 * D;
 if (RBLK == 1) {
   const size_t x_off = size_t(l0) * 4 * D;
   const size_t y_off = size_t(l0) * D;
-  const float po_i = post[l0 * 4 + i];
-  const float cb0 = comb[l0 * 16 + 0 * 4 + i], cb1 = comb[l0 * 16 + 1 * 4 + i], cb2 = comb[l0 * 16 + 2 * 4 + i], cb3 = comb[l0 * 16 + 3 * 4 + i];
-  float dd0 = 0.0f, dd1 = 0.0f;
-  for (int d = int(tid) * 4; d < D; d += 1024) {
-    const float4 fv0 = *(const device float4*)(fr0 + d);
-    const float4 fv1 = *(const device float4*)(fr1 + d);
+  const float4 po = *(const device float4*)(post + l0 * 4);
+  const float4 cb0 = *(const device float4*)(comb + l0 * 16 + 0);
+  const float4 cb1 = *(const device float4*)(comb + l0 * 16 + 4);
+  const float4 cb2 = *(const device float4*)(comb + l0 * 16 + 8);
+  const float4 cb3 = *(const device float4*)(comb + l0 * 16 + 12);
+  float dd = 0.0f;
+  for (int d = d_lo + int(tid) * 4; d < d_hi; d += 1024) {
+    const float4 fv0 = *(const device float4*)(fr + d);
+    const float4 fv1 = *(const device float4*)(fr + D + d);
+    const float4 fv2 = *(const device float4*)(fr + 2 * D + d);
+    const float4 fv3 = *(const device float4*)(fr + 3 * D + d);
     const float4 x0 = sushi_fc_ld4(x, x_off + d, T_DT);
     const float4 x1 = sushi_fc_ld4(x, x_off + D + d, T_DT);
     const float4 x2 = sushi_fc_ld4(x, x_off + 2 * D + d, T_DT);
@@ -101,44 +110,52 @@ if (RBLK == 1) {
     const float4 yv = sushi_fc_ld4(y, y_off + d, T_DT);
     #pragma clang loop unroll(full)
     for (int k = 0; k < 4; ++k) {
-      const float nx = sushi_fc_round(po_i * yv[k] + ((cb0 * x0[k] + cb1 * x1[k]) + (cb2 * x2[k] + cb3 * x3[k])), T_DT);
-      dd0 = metal::fma(nx, fv0[k], dd0); dd1 = metal::fma(nx, fv1[k], dd1);
+      const float u0 = x0[k], u1 = x1[k], u2 = x2[k], u3 = x3[k], yf = yv[k];
+      const float e0 = sushi_fc_round(po.x * yf + ((cb0.x * u0 + cb1.x * u1) + (cb2.x * u2 + cb3.x * u3)), T_DT);
+      const float e1 = sushi_fc_round(po.y * yf + ((cb0.y * u0 + cb1.y * u1) + (cb2.y * u2 + cb3.y * u3)), T_DT);
+      const float e2 = sushi_fc_round(po.z * yf + ((cb0.z * u0 + cb1.z * u1) + (cb2.z * u2 + cb3.z * u3)), T_DT);
+      const float e3 = sushi_fc_round(po.w * yf + ((cb0.w * u0 + cb1.w * u1) + (cb2.w * u2 + cb3.w * u3)), T_DT);
+      dd = metal::fma(e0, fv0[k], metal::fma(e1, fv1[k], metal::fma(e2, fv2[k], metal::fma(e3, fv3[k], dd))));
     }
   }
-  dd0 = metal::simd_sum(dd0);
-  dd1 = metal::simd_sum(dd1);
-  if (lane == 0u) { t_m[0][sg] = dd0; t_m[1][sg] = dd1; }
+  dd = metal::simd_sum(dd);
+  if (lane == 0u) t_m[0][sg] = dd;
   threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-  if (tid < 2u) {
-    const int m = m0 + int(tid);
+  if (tid == 0u) {
     float a = 0.0f;
     #pragma clang loop unroll(full)
-    for (int g = 0; g < 8; ++g) a += t_m[tid][g];
+    for (int g = 0; g < 8; ++g) a += t_m[0][g];
     const float sc = scale[m < 4 ? 0 : (m < 8 ? 1 : 2)];
-    z_part[size_t(l0) * 125 + m * 5 + i] = a * sc;
-    if (i == 0) z_part[size_t(l0) * 125 + m * 5 + 4] = base[m];
+    z_part[size_t(l0) * 125 + m * 5 + q] = a * sc;
+    if (q == 0) z_part[size_t(l0) * 125 + m * 5 + 4] = base[m];
   }
   return;
 }
-float dd0[8], dd1[8], po_r[8], cb0_r[8], cb1_r[8], cb2_r[8], cb3_r[8];
-#pragma clang loop unroll(full)
-for (int r = 0; r < 8; ++r) {
-  dd0[r] = 0.0f; dd1[r] = 0.0f;
-  if (r < RBLK && l0 + r < L) {
-    const int lr = l0 + r;
-    po_r[r] = post[lr * 4 + i];
-    cb0_r[r] = comb[lr * 16 + 0 * 4 + i];
-    cb1_r[r] = comb[lr * 16 + 1 * 4 + i];
-    cb2_r[r] = comb[lr * 16 + 2 * 4 + i];
-    cb3_r[r] = comb[lr * 16 + 3 * 4 + i];
-  }
+if (int(tid) < nr) {
+  const int lr = l0 + int(tid);
+  tg_po[tid] = *(const device float4*)(post + lr * 4);
+  tg_cb[tid][0] = *(const device float4*)(comb + lr * 16 + 0);
+  tg_cb[tid][1] = *(const device float4*)(comb + lr * 16 + 4);
+  tg_cb[tid][2] = *(const device float4*)(comb + lr * 16 + 8);
+  tg_cb[tid][3] = *(const device float4*)(comb + lr * 16 + 12);
 }
-for (int d = int(tid) * 4; d < D; d += 1024) {
-  const float4 fv0 = *(const device float4*)(fr0 + d);
-  const float4 fv1 = *(const device float4*)(fr1 + d);
+threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+float dd[8];
+#pragma clang loop unroll(full)
+for (int r = 0; r < 8; ++r) dd[r] = 0.0f;
+for (int d = d_lo + int(tid) * 4; d < d_hi; d += 1024) {
+  const float4 fv0 = *(const device float4*)(fr + d);
+  const float4 fv1 = *(const device float4*)(fr + D + d);
+  const float4 fv2 = *(const device float4*)(fr + 2 * D + d);
+  const float4 fv3 = *(const device float4*)(fr + 3 * D + d);
   #pragma clang loop unroll(full)
   for (int r = 0; r < 8; ++r) {
     if (r < RBLK && l0 + r < L) {
+      const float4 po = tg_po[r];
+      const float4 cb0 = tg_cb[r][0];
+      const float4 cb1 = tg_cb[r][1];
+      const float4 cb2 = tg_cb[r][2];
+      const float4 cb3 = tg_cb[r][3];
       const size_t x_off = size_t(l0 + r) * 4 * D + d;
       const float4 x0 = sushi_fc_ld4(x, x_off, T_DT);
       const float4 x1 = sushi_fc_ld4(x, x_off + D, T_DT);
@@ -147,8 +164,12 @@ for (int d = int(tid) * 4; d < D; d += 1024) {
       const float4 yv = sushi_fc_ld4(y, size_t(l0 + r) * D + d, T_DT);
       #pragma clang loop unroll(full)
       for (int k = 0; k < 4; ++k) {
-        const float nx = sushi_fc_round(po_r[r] * yv[k] + ((cb0_r[r] * x0[k] + cb1_r[r] * x1[k]) + (cb2_r[r] * x2[k] + cb3_r[r] * x3[k])), T_DT);
-        dd0[r] = metal::fma(nx, fv0[k], dd0[r]); dd1[r] = metal::fma(nx, fv1[k], dd1[r]);
+        const float u0 = x0[k], u1 = x1[k], u2 = x2[k], u3 = x3[k], yf = yv[k];
+        const float e0 = sushi_fc_round(po.x * yf + ((cb0.x * u0 + cb1.x * u1) + (cb2.x * u2 + cb3.x * u3)), T_DT);
+        const float e1 = sushi_fc_round(po.y * yf + ((cb0.y * u0 + cb1.y * u1) + (cb2.y * u2 + cb3.y * u3)), T_DT);
+        const float e2 = sushi_fc_round(po.z * yf + ((cb0.z * u0 + cb1.z * u1) + (cb2.z * u2 + cb3.z * u3)), T_DT);
+        const float e3 = sushi_fc_round(po.w * yf + ((cb0.w * u0 + cb1.w * u1) + (cb2.w * u2 + cb3.w * u3)), T_DT);
+        dd[r] = metal::fma(e0, fv0[k], metal::fma(e1, fv1[k], metal::fma(e2, fv2[k], metal::fma(e3, fv3[k], dd[r]))));
       }
     }
   }
@@ -156,20 +177,20 @@ for (int d = int(tid) * 4; d < D; d += 1024) {
 #pragma clang loop unroll(full)
 for (int r = 0; r < 8; ++r) {
   if (r < RBLK && l0 + r < L) {
-    const float v0 = metal::simd_sum(dd0[r]);
-    const float v1 = metal::simd_sum(dd1[r]);
-    if (lane == 0u) { t_m[r][sg] = v0; t_m[8 + r][sg] = v1; }
+    const float v = metal::simd_sum(dd[r]);
+    if (lane == 0u) t_m[r][sg] = v;
   }
 }
 threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-if (int(tid) < nr * 2) {
-  const int r = int(tid) % nr;
-  const int k = int(tid) / nr;
-  const int m = m0 + k;
+if (int(tid) < nr) {
+  const int r = int(tid);
   float a = 0.0f;
   #pragma clang loop unroll(full)
-  for (int g = 0; g < 8; ++g) a += t_m[k * 8 + r][g];
+  for (int g = 0; g < 8; ++g) a += t_m[r][g];
   const float sc = scale[m < 4 ? 0 : (m < 8 ? 1 : 2)];
-  z_part[size_t(l0 + r) * 125 + m * 5 + i] = a * sc;
-  if (i == 0) z_part[size_t(l0 + r) * 125 + m * 5 + 4] = base[m];
+  z_part[size_t(l0 + r) * 125 + m * 5 + q] = a * sc;
+  if (q == 0) z_part[size_t(l0 + r) * 125 + m * 5 + 4] = base[m];
 }
+};
+if (x_shape[2] == 5120) stage(x_shape[0], 5120, 5);
+else stage(x_shape[0], x_shape[2], 8);

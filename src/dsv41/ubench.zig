@@ -17,7 +17,7 @@ const exl3_ubench = @import("sushi_exl3_ubench").ubench;
 
 const ubench_joined = @import("ubench_joined.zig");
 
-pub const benches = [_]report.Bench{ index_decode, index_peak, index_block_peak, rows_growth, attn_span, attn_decode, picks_span, attn_epilogue, picks_glue, topk, hc_expand, hc_expand_decode, hc_stages, launch_fusions, markov_chain, reduce_expand, settle_redo, ubench_joined.bench, ubench_joined.shape_bench, @import("ubench_experts.zig").bench };
+pub const benches = [_]report.Bench{ index_decode, index_peak, index_block_peak, rows_growth, attn_span, attn_decode, picks_span, attn_epilogue, picks_glue, topk, hc_expand, hc_expand_decode, hc_stages, launch_fusions, markov_chain, reduce_expand, settle_redo, seg_ffn_decode, ubench_joined.bench, ubench_joined.shape_bench, @import("ubench_experts.zig").bench };
 
 const A = sc_mod.A;
 const Scope = sc_mod.Scope;
@@ -1282,3 +1282,153 @@ pub const settle_redo: report.Bench = .{
     .ref = "full",
     .run = exl3_ubench.runSettleRedo,
 };
+
+// ── dsv41.seg_ffn_decode ────────────────────────────────────────────────
+
+pub const seg_ffn_decode: report.Bench = .{
+    .name = "dsv41.seg_ffn_decode",
+    .scope = .dsv41,
+    .what = "cold-weight 40-layer DSV4.1 decode FFN/attn entry kernels (D=5120, E=384, top-6, HC=4, 24 distinct layers > L2/SLC) on Cooler's engine stream: segFfnIn(expand) vs hcStageFastEx vs hcStageFast vs 3-dispatch separate",
+    .unit = .us,
+    .steps = 40,
+    .axes = &.{.{ .name = "rows", .values = &.{ "1", "2", "3", "4", "6" } }},
+    .arms = &.{ "seg_ffn_exp", "two_stage_fused", "hc_stage_ex", "hc_stage_plain", "separate_3" },
+    .ref = "seg_ffn_exp",
+    .run = runSegFfnDecode,
+};
+
+const seg_ffn_layers = 24;
+
+const SegFfnLayer = struct {
+    hw: kernels.HcWeights,
+    norm_w: A,
+    gate_w: A,
+    bias: A,
+};
+
+const SegFfnDecodeSample = struct {
+    s: mlx.mlx_stream,
+    steps: usize,
+    x: A,
+    y: A,
+    sa: kernels.HcSplit,
+    eps: A,
+    map: A,
+    layers: []const SegFfnLayer,
+};
+
+fn sampleSegFfnDecode(d: *SegFfnDecodeSample, arm: usize) anyerror!f64 {
+    const host = mlx.engine.enter(d.s);
+    defer host.end();
+    var sc = Scope.plain(alloc, d.s);
+    defer sc.deinit();
+    var sw = io_util.Stopwatch.init(io());
+    var x = d.x;
+    var sa = d.sa;
+    var last_out = d.y;
+    for (0..d.steps) |step| {
+        const ly = d.layers[step % d.layers.len];
+        switch (arm) {
+            0 => {
+                const got = try kernels.segFfnIn(&sc, x, d.y, sa, ly.hw, ly.norm_w, ly.gate_w, ly.bias, 6, true, 1.5, 20, d.eps, d.map);
+                x = got.x1;
+                sa = got.split;
+                last_out = got.routes.wts;
+            },
+            1 => {
+                const st = try kernels.hcStageFastEx(&sc, x, d.y, sa.post, sa.comb, sa.pre, ly.norm_w, ly.hw, d.eps);
+                const rs = try kernels.segGateRouteSplit(&sc, st.h, ly.gate_w, ly.bias, 6, true, 1.5, st.z, 4, 20, d.eps, d.map);
+                x = st.x1;
+                sa = rs.split;
+                last_out = rs.routes.wts;
+            },
+            2 => {
+                const st = try kernels.hcStageFastEx(&sc, x, d.y, sa.post, sa.comb, sa.pre, ly.norm_w, ly.hw, d.eps);
+                x = st.x1;
+                last_out = st.h;
+            },
+            3 => {
+                const st = try kernels.hcStageFast(&sc, x, sa.pre, ly.norm_w, ly.hw, d.eps);
+                last_out = st.h;
+            },
+            else => {
+                const st = try kernels.hcStageFastEx(&sc, x, d.y, sa.post, sa.comb, sa.pre, ly.norm_w, ly.hw, d.eps);
+                const logits = try kernels.gateLogits(&sc, st.h, ly.gate_w);
+                const rs = try kernels.routeSplitSlots(&sc, logits, ly.bias, 6, true, 1.5, st.z, 4, 20, d.eps, d.map);
+                x = st.x1;
+                sa = rs.split;
+                last_out = rs.routes.wts;
+            },
+        }
+    }
+    try evalAll(&.{ x, last_out });
+    return @as(f64, @floatFromInt(sw.read())) / @as(f64, @floatFromInt(d.steps));
+}
+
+fn runSegFfnDecode(run: *report.Run) anyerror!void {
+    mlx.engine.enable();
+    const s = mlx.engine.stream();
+
+    const D: c_int = 5120;
+    const E: c_int = 384;
+    const HC: c_int = 4;
+    const MIX: c_int = 24;
+    const f32t = mlx.mlx_dtype.float32;
+
+    const gpu = mlx.gpuStream();
+    var wsc = Scope.plain(alloc, gpu);
+    defer wsc.deinit();
+    var layers: [seg_ffn_layers]SegFfnLayer = undefined;
+    var to_eval: std.ArrayList(A) = .empty;
+    defer to_eval.deinit(alloc);
+    const scale = try wsc.floats(&.{ 0.3, 0.5, 0.7 }, &.{3});
+    try to_eval.append(alloc, scale);
+    const eps = try kernels.hcEps(&wsc, 1e-6, 1e-6);
+    try to_eval.append(alloc, eps);
+    var map_vals: [384]i32 = undefined;
+    for (&map_vals, 0..) |*v, i| v.* = @intCast(i);
+    const map = try wsc.ints(&map_vals, &.{E});
+    try to_eval.append(alloc, map);
+    for (&layers, 0..) |*ly, li| {
+        const seed: u64 = 900 + li * 10;
+        ly.* = .{
+            .hw = .{
+                .fn_w = try kernels.randn(&wsc, &.{ MIX, HC * D }, f32t, seed + 1, 0.02),
+                .scale = scale,
+                .base = try kernels.randn(&wsc, &.{MIX}, f32t, seed + 2, 0.25),
+            },
+            .norm_w = try wsc.astype(try wsc.add(try kernels.randn(&wsc, &.{D}, f32t, seed + 3, 0.1), try wsc.f(1.0)), .bfloat16),
+            .gate_w = try wsc.astype(try kernels.randn(&wsc, &.{ E, D }, f32t, seed + 4, 0.05), .bfloat16),
+            .bias = try kernels.randn(&wsc, &.{ 1, E }, f32t, seed + 5, 0.05),
+        };
+        try to_eval.appendSlice(alloc, &.{ ly.hw.fn_w, ly.hw.base, ly.norm_w, ly.gate_w, ly.bias });
+    }
+    try evalAll(to_eval.items);
+
+    var rows_buf: [8]usize = undefined;
+    for (try axisInts(run, "rows", &rows_buf)) |R| {
+        var sc = Scope.plain(alloc, gpu);
+        defer sc.deinit();
+        const r: c_int = ci(R);
+        const x = try sc.astype(try kernels.randn(&sc, &.{ r, HC, D }, f32t, 801 + R, 0.5), .bfloat16);
+        const y = try sc.astype(try kernels.randn(&sc, &.{ r, D }, f32t, 811 + R, 0.5), .bfloat16);
+        const sa: kernels.HcSplit = .{
+            .pre = try sc.op1(mlx.mlx_abs, try kernels.randn(&sc, &.{ r, HC }, f32t, 821 + R, 0.4)),
+            .post = try kernels.randn(&sc, &.{ r, HC }, f32t, 831 + R, 0.4),
+            .comb = try kernels.randn(&sc, &.{ r, HC, HC }, f32t, 841 + R, 0.2),
+        };
+        try evalAll(&.{ x, y, sa.pre, sa.post, sa.comb });
+        var sample: SegFfnDecodeSample = .{
+            .s = s,
+            .steps = run.steps(40),
+            .x = x,
+            .y = y,
+            .sa = sa,
+            .eps = eps,
+            .map = map,
+            .layers = &layers,
+        };
+        const label = try std.fmt.allocPrint(run.a, "rows {d}", .{R});
+        try run.interleave(label, &sample, sampleSegFfnDecode);
+    }
+}

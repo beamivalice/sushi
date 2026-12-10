@@ -1375,7 +1375,7 @@ test "exl3 rate groups: the shared expert riding the decode launches at DeepSeek
     }
 }
 
-test "exl3 rate groups: NAX shared expert matches lane reference and redo across TP4/TP2/TP1 widths and 3..16 rows" {
+test "exl3 rate groups: NAX shared expert matches lane reference and redo across TP4/TP2/TP1 widths and 1..16 rows" {
     const t = std.testing;
     const ms = mlx.gpuStream();
     if (!mlx.streamIsGpu(ms) or !kernels.gemmNaxOn()) return error.SkipZigTest;
@@ -1393,7 +1393,7 @@ test "exl3 rate groups: NAX shared expert matches lane reference and redo across
     const Case = struct { inter: usize, rows: []const usize };
 
     // 1. Cooler (precompiled sushi.metallib) covers all 3 TP4/TP2/TP1 widths (512, 1152, 2304),
-    //    all 6 row counts (3, 6, 8, 9, 12, 16), all variants, expand, and redo.
+    //    row counts 1..16 (1, 2, 3, 6, 8, 9, 12, 16), row-0 bit-identity across widths, all variants, expand, and redo.
     {
         const prev_eng = mlx.engine.enabled;
         defer mlx.engine.enabled = prev_eng;
@@ -1403,7 +1403,7 @@ test "exl3 rate groups: NAX shared expert matches lane reference and redo across
         defer scope.end();
 
         for ([_]Case{
-            .{ .inter = 512, .rows = &.{ 3, 6 } },
+            .{ .inter = 512, .rows = &.{ 1, 2, 3, 6 } },
             .{ .inter = 1152, .rows = &.{ 8, 9 } },
             .{ .inter = 2304, .rows = &.{ 12, 16 } },
         }) |c| {
@@ -1421,10 +1421,39 @@ test "exl3 rate groups: NAX shared expert matches lane reference and redo across
                     .first = rows >= 8,
                     .use_bound = rows >= 8,
                 });
-                if (rows == 6) try redoCaseSteps(t.allocator, es, &f, se, &.{
-                    .{ .kind = .two, .folded = false },
-                    .{ .kind = .all, .folded = true },
-                });
+                if (rows == 6) {
+                    // Verify row 0 of a 6-row shared_nax pass matches a 1-row shared_nax pass bit-for-bit.
+                    const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
+                    const xb6 = try rg.cast(es, f.x, .bfloat16);
+                    defer _ = mlx.mlx_array_free(xb6);
+                    var xb1 = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(xb1);
+                    try mlx.check(mlx.mlx_slice(&xb1, xb6, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 1, 1024 }, 2, &[_]c_int{ 1, 1 }, 2, es));
+                    var sl1 = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(sl1);
+                    try mlx.check(mlx.mlx_slice(&sl1, f.slots, &[_]c_int{0}, 1, &[_]c_int{f.topk()}, 1, &[_]c_int{1}, 1, es));
+                    var sc1 = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(sc1);
+                    try mlx.check(mlx.mlx_slice(&sc1, f.scores, &[_]c_int{0}, 1, &[_]c_int{f.topk()}, 1, &[_]c_int{1}, 1, es));
+                    try t.expect(rg.sharedNaxActive(1, &f.rb, se));
+                    try t.expect(rg.sharedNaxActive(6, &f.rb, se));
+                    kernels.setDecodeParams(dec);
+                    const y1 = (try rg.moeDecodeClampedSharedFusedWith(es, xb1, &f.rb, sl1, sc1, f.topk(), .float32, se, 10, .{})) orelse return error.TestUnexpectedResult;
+                    defer _ = mlx.mlx_array_free(y1);
+                    const y6 = (try rg.moeDecodeClampedSharedFusedWith(es, xb6, &f.rb, f.slots, f.scores, f.topk(), .float32, se, 10, .{})) orelse return error.TestUnexpectedResult;
+                    defer _ = mlx.mlx_array_free(y6);
+                    var c1 = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(c1);
+                    var c6 = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(c6);
+                    const pair = try bytesPair(es, y1, y6, &c1, &c6);
+                    try t.expectEqualSlices(u8, pair[0], pair[1][0..pair[0].len]);
+
+                    try redoCaseSteps(t.allocator, es, &f, se, &.{
+                        .{ .kind = .two, .folded = false },
+                        .{ .kind = .all, .folded = true },
+                    });
+                }
                 if (rows == 16) try redoCaseSteps(t.allocator, es, &f, se, &.{
                     .{ .kind = .three, .folded = true },
                     .{ .kind = .all, .folded = false },

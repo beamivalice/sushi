@@ -2694,7 +2694,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                 true,
                 false,
             );
-            var pcfg: kernel_mod.Config = .{ .grid = .{ (6 + 3) * 32, 1, 1 }, .group = .{ 32, 1, 1 } };
+            var pcfg: kernel_mod.Config = .{ .grid = .{ (3 + 3) * 32, 1, 1 }, .group = .{ 32, 1, 1 } };
             try pcfg.addOutput(&.{ 6, 128 }, .float16);
             try pcfg.addOutput(&.{ 3, 128 }, .float16);
             try pcfg.addOutput(&.{ 3, 128 }, .float16);
@@ -2706,7 +2706,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
             try pcfg.addTemplate("FZ_AY", .{ .int = 3 });
             try pcfg.addTemplate("FZ_BX", .{ .int = 1 });
             try pcfg.addTemplate("FZ_BY", .{ .int = 3 });
-            try pcfg.addTemplate("FZ_NA", .{ .int = 6 });
+            try pcfg.addTemplate("FZ_NA", .{ .int = 3 });
             try pcfg.addTemplate("FZ_NB", .{ .int = 3 });
             try pcfg.addTemplate("FZ_B_FIRST", .{ .int = 1 });
             var pout: [3]*Tensor = undefined;

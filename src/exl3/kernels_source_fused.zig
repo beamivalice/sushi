@@ -923,39 +923,71 @@ pub const PAIR_PREP_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(PAIR_PREP_B
 const PAIR_PREP_BODY: [:0]const u8 =
     \\const uint block = uint(threadgroup_position_in_grid.x);
     \\const uint slot = uint(threadgroup_position_in_grid.y);
-    \\const uint pj = uint(threadgroup_position_in_grid.z);
     \\const uint lane = uint(thread_index_in_simdgroup);
     \\const uint eid = uint(slots[slot]);
     \\const uint pbase = block * 128u;
     \\const size_t xr = (size_t)(slot / uint(TOPK)) * (size_t)(IDIM) + pbase;
     \\const size_t sr = (size_t)eid * (size_t)(IDIM) + pbase;
     \\const float psc = 0.08838834764831845f;
-    \\const device half *suh = (pj == 0u) ? suhg : suhu;
-    \\float4 v = float4(
-    \\  float(x[xr + lane]) * float(suh[sr + lane]),
-    \\  float(x[xr + lane + 32u]) * float(suh[sr + lane + 32u]),
-    \\  float(x[xr + lane + 64u]) * float(suh[sr + lane + 64u]),
-    \\  float(x[xr + lane + 96u]) * float(suh[sr + lane + 96u]));
-    \\for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
-    \\  const float p0 = simd_shuffle_xor(v.x, bit);
-    \\  const float p1 = simd_shuffle_xor(v.y, bit);
-    \\  const float p2 = simd_shuffle_xor(v.z, bit);
-    \\  const float p3 = simd_shuffle_xor(v.w, bit);
-    \\  const bool lower = (lane & bit) == 0u;
-    \\  v.x = lower ? v.x + p0 : p0 - v.x;
-    \\  v.y = lower ? v.y + p1 : p1 - v.y;
-    \\  v.z = lower ? v.z + p2 : p2 - v.z;
-    \\  v.w = lower ? v.w + p3 : p3 - v.w;
+    \\const float x0 = float(x[xr + lane]);
+    \\const float x1 = float(x[xr + lane + 32u]);
+    \\const float x2 = float(x[xr + lane + 64u]);
+    \\const float x3 = float(x[xr + lane + 96u]);
+    \\const uint lslot = LANE_SLOT;
+    \\{
+    \\  float4 v = float4(
+    \\    x0 * float(suhg[sr + lane]),
+    \\    x1 * float(suhg[sr + lane + 32u]),
+    \\    x2 * float(suhg[sr + lane + 64u]),
+    \\    x3 * float(suhg[sr + lane + 96u]));
+    \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
+    \\    const float p0 = simd_shuffle_xor(v.x, bit);
+    \\    const float p1 = simd_shuffle_xor(v.y, bit);
+    \\    const float p2 = simd_shuffle_xor(v.z, bit);
+    \\    const float p3 = simd_shuffle_xor(v.w, bit);
+    \\    const bool lower = (lane & bit) == 0u;
+    \\    v.x = lower ? v.x + p0 : p0 - v.x;
+    \\    v.y = lower ? v.y + p1 : p1 - v.y;
+    \\    v.z = lower ? v.z + p2 : p2 - v.z;
+    \\    v.w = lower ? v.w + p3 : p3 - v.w;
+    \\  }
+    \\  const float s0 = v.x + v.y;
+    \\  const float s1 = v.x - v.y;
+    \\  const float s2 = v.z + v.w;
+    \\  const float s3 = v.z - v.w;
+    \\  const size_t pw = ((size_t)slot * 2u) * (size_t)(IDIM) + pbase + lslot;
+    \\  prep[pw] = half((s0 + s2) * psc);
+    \\  prep[pw + 32u] = half((s1 + s3) * psc);
+    \\  prep[pw + 64u] = half((s0 - s2) * psc);
+    \\  prep[pw + 96u] = half((s1 - s3) * psc);
     \\}
-    \\const float s0 = v.x + v.y;
-    \\const float s1 = v.x - v.y;
-    \\const float s2 = v.z + v.w;
-    \\const float s3 = v.z - v.w;
-    \\const size_t pw = ((size_t)slot * 2u + pj) * (size_t)(IDIM) + pbase + LANE_SLOT;
-    \\prep[pw] = half((s0 + s2) * psc);
-    \\prep[pw + 32u] = half((s1 + s3) * psc);
-    \\prep[pw + 64u] = half((s0 - s2) * psc);
-    \\prep[pw + 96u] = half((s1 - s3) * psc);
+    \\{
+    \\  float4 v = float4(
+    \\    x0 * float(suhu[sr + lane]),
+    \\    x1 * float(suhu[sr + lane + 32u]),
+    \\    x2 * float(suhu[sr + lane + 64u]),
+    \\    x3 * float(suhu[sr + lane + 96u]));
+    \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
+    \\    const float p0 = simd_shuffle_xor(v.x, bit);
+    \\    const float p1 = simd_shuffle_xor(v.y, bit);
+    \\    const float p2 = simd_shuffle_xor(v.z, bit);
+    \\    const float p3 = simd_shuffle_xor(v.w, bit);
+    \\    const bool lower = (lane & bit) == 0u;
+    \\    v.x = lower ? v.x + p0 : p0 - v.x;
+    \\    v.y = lower ? v.y + p1 : p1 - v.y;
+    \\    v.z = lower ? v.z + p2 : p2 - v.z;
+    \\    v.w = lower ? v.w + p3 : p3 - v.w;
+    \\  }
+    \\  const float s0 = v.x + v.y;
+    \\  const float s1 = v.x - v.y;
+    \\  const float s2 = v.z + v.w;
+    \\  const float s3 = v.z - v.w;
+    \\  const size_t pw = ((size_t)slot * 2u + 1u) * (size_t)(IDIM) + pbase + lslot;
+    \\  prep[pw] = half((s0 + s2) * psc);
+    \\  prep[pw + 32u] = half((s1 + s3) * psc);
+    \\  prep[pw + 64u] = half((s0 - s2) * psc);
+    \\  prep[pw + 96u] = half((s1 - s3) * psc);
+    \\}
 ;
 
 /// `PAIR_GEMV_SOURCE` reading its slot's prepared input from device memory instead of

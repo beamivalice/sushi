@@ -393,11 +393,14 @@ pub fn warmDsparkSegFfnIn(m: *model.Model) !void {
             .comb = try sc.zeros(&.{ @intCast(rows), @intCast(c.hc_mult), @intCast(c.hc_mult) }, .float32),
         };
         const eps = try kernels.hcEps(&sc, c.eps, c.hc_eps);
-        const sfi = try kernels.segFfnIn(&sc, x, y, sa, .{ .fn_w = ly.hc_ffn.fn_w, .scale = ly.hc_ffn.scale, .base = ly.hc_ffn.base }, ly.ffn_norm, ly.gate_w, ly.gate_bias, c.dspark.top_k, c.norm_topk and c.dspark.top_k > 1, c.route_scale, c.hc_iters, eps, mlx.mlx_array_new());
+        const map = try sc.zeros(&.{@intCast(E)}, .int32);
+        const sfi = try kernels.segFfnIn(&sc, x, y, sa, .{ .fn_w = ly.hc_ffn.fn_w, .scale = ly.hc_ffn.scale, .base = ly.hc_ffn.base }, ly.ffn_norm, ly.gate_w, ly.gate_bias, c.dspark.top_k, c.norm_topk and c.dspark.top_k > 1, c.route_scale, c.hc_iters, eps, map);
         const ev_vec = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(ev_vec);
         try mlx.check(mlx.mlx_vector_array_append_value(ev_vec, sfi.x1));
         try mlx.check(mlx.mlx_vector_array_append_value(ev_vec, sfi.h2));
+        try mlx.check(mlx.mlx_vector_array_append_value(ev_vec, sfi.split.pre));
+        try mlx.check(mlx.mlx_vector_array_append_value(ev_vec, sfi.routes.wts));
         try mlx.check(mlx.mlx_eval(ev_vec));
     }
 }

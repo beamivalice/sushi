@@ -570,15 +570,15 @@ fn routedWithShared(sc: *Scope, sl: SharedLayer, out_dt: mlx.mlx_dtype, limit: c
         };
         shared_lora = cfg;
     }
-    // The multi-row shared NAX reduction has a different sum order from the one-row chain.
-    // Unlock NAX shared (and unfolded routed NAX) at 9..16 rows when the caller explicitly opted the joined
-    // batch into non-bit-exact NAX (`lm_head_nax`, i.e., unseeded non-greedy serving or `draftBatch`), keeping
-    // greedy/seeded/1..8-row passes strictly bit-exact.
-    const allow_shared_nax = sc.rows.lm_head_nax and dim(x, 0) > @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX));
+    // `shared_nax` runs the same `16x32x16` NAX MMA and fixed split-K across `rows = 1..16`, so rows
+    // keep their one-row bytes at every width even under `sc.rows.exact`. Only `9..16`-row routed NAX
+    // changes sum order relative to 1-row decode and stays gated on `lm_head_nax`.
+    const allow_routed_nax = sc.rows.lm_head_nax and dim(x, 0) > @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX));
     const y = try exl3.rate_groups.moeDecodeClampedSharedFusedWith(sc.s, x, rb, flat, scores, k, out_dt, se, limit, .{
         .expand = epi,
         .keep = keep,
-        .shared_nax_off = sc.rows.exact and !allow_shared_nax,
+        .shared_nax_off = false,
+        .routed_nax_off = sc.rows.exact and !allow_routed_nax,
         .shared_lora = shared_lora,
     }) orelse return null;
     shared_rides += 1;
