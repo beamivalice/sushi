@@ -7,6 +7,7 @@
 //! or architecture modules. Concrete `Scheduler`, `Slot`, and hooks are supplied by
 //! `src/scheduler.zig` via `Deps`.
 const std = @import("std");
+const cooler_lifecycle = @import("../model_load/cooler_lifecycle.zig");
 const model_load = @import("../model_load.zig");
 const sched = @import("../arch/sched.zig");
 const scheduler_mod = @import("../scheduler.zig");
@@ -112,6 +113,50 @@ fn attachLoadedProfiles(handle: ?arch_handle.Handle, verify_tp: bool) !void {
     }
 }
 
+/// Unwinds a startup load whose weights became resident (`doLoadOnInferenceThread` succeeded)
+/// before a post-load step (such as `attachLoadedProfiles`) failed: retires the live resident
+/// model on the inference thread, resets `current_model` / `model_runtime`, accounts the evicted
+/// bytes back out of `registry.current_resident_bytes`, marks `.error_state`, and wakes waiters.
+pub fn failStartupPostLoad(sch: *Scheduler, entry: *LoadedModel, err: anyerror) void {
+    const bytes = entry.bytes_resident;
+    const had_handle = entry.handle != null;
+    const on_mlx = !arch_handle.onEngine(entry.handle, entry.config);
+    {
+        const job = cooler_lifecycle.JobTurn.begin(entry.handle, entry.config);
+        defer job.end();
+        scheduler_mod.flushLiveState(entry, "startup-fail");
+        entry.unloadResident();
+        if (entry.config) |c| arch_handle.unloadModel(c);
+        if (on_mlx and had_handle) _ = mlx.mlx_clear_cache();
+    }
+    if (sch.current_model == entry) sch.current_model = null;
+    sch.syncModelRuntime();
+    scheduler_mod.publishHotCacheResidency(sch);
+    model_load.recordLoadError(sch, @errorName(err));
+    sch.registry.mutex.lockUncancelable(sch.io);
+    sch.registry.accountEvictedLocked(bytes);
+    sch.registry.markErrorLocked(entry, @errorName(err));
+    sch.registry.mutex.unlock(sch.io);
+    model_load.signalStarted(sch);
+}
+
+/// Runs a cold-load admin command, capturing `req.entry` BEFORE `run_load_fn` signals `req.done`
+/// because `req` lives on the waiting connection thread's stack and may unwind immediately.
+pub fn runLoadCommand(
+    s: *Scheduler,
+    req: *LoadRequest,
+    comptime run_load_fn: fn (*Scheduler, *LoadRequest) bool,
+    comptime attach_fn: fn (?arch_handle.Handle, bool) anyerror!void,
+) bool {
+    // Capture `entry` before `run_load_fn` signals `req.done`: `req` lives on the caller's stack.
+    const entry = req.entry;
+    s.beginModelLoad();
+    const ok = run_load_fn(s, req);
+    if (ok) attach_fn(entry.handle, false) catch {};
+    s.syncModelRuntime();
+    return ok;
+}
+
 pub fn inferenceLoop(ctx: ThreadCtx) void {
     const sch = ctx.scheduler;
     const params = ctx.params;
@@ -142,12 +187,7 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
                 model_load.signalStarted(sch);
                 if (scheduler_mod.runTpFollowerIfNeeded(params.entry.handle)) return;
             } else |err| {
-                sch.syncModelRuntime();
-                model_load.recordLoadError(sch, @errorName(err));
-                sch.registry.mutex.lockUncancelable(sch.io);
-                sch.registry.markErrorLocked(params.entry, @errorName(err));
-                sch.registry.mutex.unlock(sch.io);
-                model_load.signalStarted(sch);
+                failStartupPostLoad(sch, params.entry, err);
                 return;
             }
         } else |err| {
@@ -204,12 +244,7 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
         }
         const AdminHandlers = struct {
             fn runLoad(raw: *anyopaque, req: *LoadRequest) bool {
-                const s: *Scheduler = @ptrCast(@alignCast(raw));
-                s.beginModelLoad();
-                const ok = model_load.runLoadRequest(s, req);
-                if (ok) attachLoadedProfiles(req.entry.handle, false) catch {};
-                s.syncModelRuntime();
-                return ok;
+                return runLoadCommand(@ptrCast(@alignCast(raw)), req, model_load.runLoadRequest, attachLoadedProfiles);
             }
             fn runUnload(raw: *anyopaque, req: *UnloadRequest) void {
                 const s: *Scheduler = @ptrCast(@alignCast(raw));

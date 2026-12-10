@@ -442,13 +442,14 @@ pub fn PrefetchCtlFor(comptime Engine: type) type {
             }.pick;
             var picks: [probe_widths[probe_widths.len - 1]]u16 = undefined;
             // Pre-fault one layer's probe slots so timing reflects SSD throughput, not first-touch zero-fill page faults.
+            defer self.drainPendingReaders();
             if (held.items.len != 0) {
                 const h0 = held.items[0];
                 const gl0 = self.layers[h0.layer].grouped.?;
                 const wgot = pickUncached(self, h0.layer, gl0, rnd, &picks);
                 if (wgot != 0) {
                     var prepared = try self.prepareHost(h0.layer, picks[0..wgot]);
-                    prepared.deinit();
+                    prepared.deinitImmediate();
                     if (h0_empty) for (h0.caches[0..h0.count], gl0.caches[0..h0.count]) |*snapshot, *cache| snapshot.restore(cache);
                 }
             }
@@ -464,7 +465,7 @@ pub fn PrefetchCtlFor(comptime Engine: type) type {
                     const got = pickUncached(self, h.layer, gl, rnd, picks[0..k]);
                     if (got != 0) {
                         var prepared = try self.prepareHost(h.layer, picks[0..got]);
-                        prepared.deinit();
+                        prepared.deinitImmediate();
                         if (h0_empty) for (h.caches[0..h.count], gl.caches[0..h.count]) |*snapshot, *cache| snapshot.restore(cache);
                     }
                     elapsed += clock.lap();

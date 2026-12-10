@@ -88,15 +88,19 @@ pub const Calibration = struct {
     }
 
     pub fn probability(self: *const Calibration, conf: f32) f32 {
-        const b = bin(conf);
-        if (self.identity_prior) return std.math.clamp(conf + self.hit[b] / (self.seen[b] + PRIOR_WEIGHT), 0, 1);
-        return (self.hit[b] + PRIOR_WEIGHT * prior(conf)) / (self.seen[b] + PRIOR_WEIGHT);
+        if (!std.math.isFinite(conf)) return 0;
+        const c = std.math.clamp(conf, 0, 1);
+        const b = bin(c);
+        if (self.identity_prior) return std.math.clamp(c + self.hit[b] / (self.seen[b] + PRIOR_WEIGHT), 0, 1);
+        return (self.hit[b] + PRIOR_WEIGHT * prior(c)) / (self.seen[b] + PRIOR_WEIGHT);
     }
 
     pub fn observe(self: *Calibration, conf: f32, accepted: bool) void {
-        const b = bin(conf);
+        if (!std.math.isFinite(conf)) return;
+        const c = std.math.clamp(conf, 0, 1);
+        const b = bin(c);
         const outcome: f32 = if (accepted) 1 else 0;
-        const sample = if (self.identity_prior) outcome - conf else outcome;
+        const sample = if (self.identity_prior) outcome - c else outcome;
         self.hit[b] = self.hit[b] * KEEP + sample;
         self.seen[b] = self.seen[b] * KEEP + 1;
     }

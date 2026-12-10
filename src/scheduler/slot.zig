@@ -342,6 +342,14 @@ pub const ExecPhase = union(enum) {
         }
     }
 
+    /// Transitions `.pending` directly into `.decoding` without referencing prefill salvage
+    /// teardown (keeps MLX-free host test binaries decoupled from `libmlxc` in `Debug` builds).
+    pub fn enterDecodingFromPending(self: *Self) *DecodingPhase {
+        std.debug.assert(std.meta.activeTag(self.*) == .pending);
+        self.* = .{ .decoding = .{} };
+        return &self.decoding;
+    }
+
     /// Transitions `.prefilling` (after `driver` is closed) or `.pending` into `.decoding`.
     pub fn enterDecoding(self: *Self) *DecodingPhase {
         return self.enterDecodingWith(defaultDeinitSalvage);
@@ -1125,7 +1133,7 @@ pub const Slot = struct {
     pub fn markSerialReasonLogged(self: *Self) void {
         switch (self.exec_phase) {
             .decoding => |*d| d.serial_reason_logged = true,
-            .pending => self.ensureDecoding().serial_reason_logged = true,
+            .pending => self.exec_phase.enterDecodingFromPending().serial_reason_logged = true,
             .prefilling, .terminated => {},
         }
     }
@@ -1150,7 +1158,7 @@ pub const Slot = struct {
         switch (self.exec_phase) {
             .decoding => |*d| d.stop_path = path,
             .terminated => |*t| t.stop_path = path,
-            .pending => self.ensureDecoding().stop_path = path,
+            .pending => self.exec_phase.enterDecodingFromPending().stop_path = path,
             .prefilling => {},
         }
     }
@@ -1170,7 +1178,7 @@ pub const Slot = struct {
         };
         switch (self.exec_phase) {
             .decoding => |*d| d.deferred_finish = df,
-            .pending => self.ensureDecoding().deferred_finish = df,
+            .pending => self.exec_phase.enterDecodingFromPending().deferred_finish = df,
             .prefilling, .terminated => {},
         }
     }
@@ -1194,7 +1202,7 @@ pub const Slot = struct {
         switch (self.exec_phase) {
             .decoding => |*d| d.hosted_needs_toplevel = needed,
             .pending => if (needed) {
-                self.ensureDecoding().hosted_needs_toplevel = true;
+                self.exec_phase.enterDecodingFromPending().hosted_needs_toplevel = true;
             },
             .prefilling, .terminated => {},
         }
@@ -1208,7 +1216,7 @@ pub const Slot = struct {
         switch (self.exec_phase) {
             .decoding => |*d| d.planner_force_plain = force,
             .pending => if (force) {
-                self.ensureDecoding().planner_force_plain = true;
+                self.exec_phase.enterDecodingFromPending().planner_force_plain = true;
             },
             .prefilling, .terminated => {},
         }
@@ -1222,7 +1230,7 @@ pub const Slot = struct {
         switch (self.exec_phase) {
             .decoding => |*d| d.mtp_plain_tick = plain,
             .pending => if (plain) {
-                self.ensureDecoding().mtp_plain_tick = true;
+                self.exec_phase.enterDecodingFromPending().mtp_plain_tick = true;
             },
             .prefilling, .terminated => {},
         }
@@ -1232,7 +1240,7 @@ pub const Slot = struct {
         switch (self.exec_phase) {
             .decoding => |*d| d.fused_sample = token,
             .pending => if (token) |tok| {
-                self.ensureDecoding().fused_sample = tok;
+                self.exec_phase.enterDecodingFromPending().fused_sample = tok;
             },
             .prefilling, .terminated => {},
         }

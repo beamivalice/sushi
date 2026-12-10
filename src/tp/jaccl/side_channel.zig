@@ -1,5 +1,6 @@
 //! Device-matrix JSON topology loader, TCP coordinator side-channel, and formation options.
 const std = @import("std");
+const builtin = @import("builtin");
 const common = @import("common.zig");
 const c = common.c;
 const MAX_PEERS = common.MAX_PEERS;
@@ -312,6 +313,13 @@ fn acceptPeer(listen_sock: c_int, deadline_ms: i64, cancel: ?*const std.atomic.V
     }
 }
 
+fn setNoSigpipe(sock: c_int) void {
+    if (comptime builtin.os.tag.isDarwin()) {
+        const on: c_int = 1;
+        _ = std.posix.system.setsockopt(sock, std.posix.SOL.SOCKET, std.posix.SO.NOSIGPIPE, @ptrCast(&on), @sizeOf(c_int));
+    }
+}
+
 fn tcpSendAll(sock: c_int, buf: []const u8, deadline_ms: i64, cancel: ?*const std.atomic.Value(bool)) !void {
     var sent: usize = 0;
     while (sent < buf.len) {
@@ -455,6 +463,7 @@ pub const TcpSideChannel = struct {
                 const peer_sock = try acceptPeer(listen_sock, deadline_ms, opts.cancel);
                 errdefer _ = c.close(peer_sock);
                 _ = c.setsockopt(peer_sock, c.SOL_SOCKET, c.SO_KEEPALIVE, &one, @sizeOf(c_int));
+                setNoSigpipe(peer_sock);
                 var peer_rank_i32: i32 = -1;
                 try tcpRecvAll(peer_sock, std.mem.asBytes(&peer_rank_i32), deadline_ms, opts.cancel);
                 if (peer_rank_i32 <= 0 or peer_rank_i32 >= @as(i32, @intCast(size))) return error.JacclInvalidRank;
@@ -486,6 +495,7 @@ pub const TcpSideChannel = struct {
                 wait_ms = @min(wait_ms * 2, max_wait);
             };
             _ = c.setsockopt(connected_sock, c.SOL_SOCKET, c.SO_KEEPALIVE, &one, @sizeOf(c_int));
+            setNoSigpipe(connected_sock);
             sockets[0] = connected_sock;
             const my_rank: i32 = @intCast(rank);
             try tcpSendAll(connected_sock, std.mem.asBytes(&my_rank), deadline_ms, opts.cancel);

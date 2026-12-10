@@ -6371,3 +6371,83 @@ test "a failed decode tick drains its refusal and leaves the model unloadable on
     if (entry.state == .evicting) reg.unmarkEvictingLocked(entry);
     reg.mutex.unlock(testing.io);
 }
+
+test "runLoadCommand captures req.entry before signaling req.done so caller stack unwind cannot UAF" {
+    const allocator = testing.allocator;
+    var reg = try ModelRegistry.init(allocator, testing.io, null, 2, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("m-uaf", "m-uaf", 10);
+    var sch = coldLoadTestScheduler(reg);
+    defer sch.decoding.deinit(allocator);
+    defer sch.pending.deinit(allocator);
+    defer sch.prefilling.deinit(allocator);
+    defer sch.admin.deinit(allocator);
+
+    const State = struct {
+        var attached_calls: usize = 0;
+        var seen_null_handle: bool = false;
+        fn runLoad(s: *Scheduler, req: *LoadRequest) bool {
+            const e = req.entry;
+            s.current_model = e;
+            // Simulate finishLoadRequest waking the caller thread and popping `req` off its stack
+            // before runLoadRequest returns: poison and free `req` immediately.
+            @memset(std.mem.asBytes(req), 0xAA);
+            s.allocator.destroy(req);
+            return true;
+        }
+        fn attach(handle: ?@import("arch/handle.zig").Handle, verify_tp: bool) !void {
+            if (verify_tp) return error.UnexpectedVerifyTp;
+            attached_calls += 1;
+            seen_null_handle = handle == null;
+        }
+    };
+    State.attached_calls = 0;
+    State.seen_null_handle = false;
+
+    const req = try allocator.create(LoadRequest);
+    req.* = .{
+        .entry = entry,
+        .config = undefined,
+        .tok = undefined,
+        .chat_config = undefined,
+        .model_dir = "",
+    };
+    const ok = scheduler.inference_loop_mod.runLoadCommand(&sch, req, State.runLoad, State.attach);
+    try testing.expect(ok);
+    try testing.expectEqual(@as(usize, 1), State.attached_calls);
+    try testing.expect(State.seen_null_handle);
+    try testing.expectEqual(@as(?*LoadedModel, entry), sch.model_runtime.entry);
+}
+
+test "failStartupPostLoad retires live resident model, clears model_runtime, and reclaims registry bytes" {
+    const allocator = testing.allocator;
+    var reg = try ModelRegistry.init(allocator, testing.io, null, 2, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("m-startup-fail", "m-startup-fail", 4096);
+    reg.mutex.lockUncancelable(testing.io);
+    reg.markReadyLocked(entry, 4096);
+    reg.mutex.unlock(testing.io);
+    try testing.expectEqual(@as(u64, 4096), reg.current_resident_bytes);
+
+    var sch = coldLoadTestScheduler(reg);
+    defer if (sch.startup.load_error_name) |n| allocator.free(n);
+    defer sch.decoding.deinit(allocator);
+    defer sch.pending.deinit(allocator);
+    defer sch.prefilling.deinit(allocator);
+    defer sch.admin.deinit(allocator);
+    sch.current_model = entry;
+    sch.syncModelRuntime();
+    try testing.expectEqual(@as(?*LoadedModel, entry), sch.model_runtime.entry);
+
+    scheduler.inference_loop_mod.failStartupPostLoad(&sch, entry, error.SushiTpConfigMismatch);
+
+    try testing.expect(entry.state == .error_state);
+    try testing.expectEqual(@as(u64, 0), entry.bytes_resident);
+    try testing.expect(entry.handle == null);
+    try testing.expectEqual(@as(u64, 0), reg.current_resident_bytes);
+    try testing.expect(sch.current_model == null);
+    try testing.expect(sch.model_runtime.entry == null);
+    try testing.expect(sch.startup.load_failed.load(.acquire));
+    try testing.expect(sch.startup.started.load(.acquire));
+    try testing.expectEqualStrings("SushiTpConfigMismatch", sch.startup.load_error_name.?);
+}
