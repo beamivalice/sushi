@@ -21,7 +21,7 @@ pub const Plan = struct {
 pub fn planFor(n: u32) Plan {
     return switch (n) {
         0...28 => .{ .tiles = 1, .threads = 1024, .table_rows = 0 },
-        30 => .{ .tiles = 1, .threads = 512, .table_rows = 0 },
+        30 => .{ .tiles = 1, .threads = 1024, .table_rows = 0 },
         32 => .{ .tiles = 2, .threads = 256, .table_rows = 256 },
         34 => .{ .tiles = 2, .threads = 512, .table_rows = 256 },
         36, 38 => .{ .tiles = 2, .threads = 128, .table_rows = 256 },
