@@ -414,9 +414,138 @@ pub const List = struct {
 
 pub const Entry = struct { key: Value, value: Value };
 
+fn mix64(x: u64) u64 {
+    @setRuntimeSafety(true);
+    var z = x +% 0x9e3779b97f4a7c15;
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+    return z ^ (z >> 31);
+}
+
+fn hashInt(i: i64) u64 {
+    @setRuntimeSafety(true);
+    return mix64(@as(u64, @bitCast(i)) ^ 0x243f6a8885a308d3);
+}
+
+fn hashStrBytes(bytes: []const u8) u64 {
+    @setRuntimeSafety(true);
+    return std.hash.Wyhash.hash(0x517cc1b727220a95, bytes);
+}
+
+const big_num_hash: u64 = 0x6a09e667f3bcc908;
+const none_hash: u64 = 0xbb67ae8584caa73b;
+const undef_hash: u64 = 0x3c6ef372fe94f82b;
+const float_tag: u64 = 0xa54ff53a5f1d36f1;
+const fn_tag: u64 = 0x510e527fade682d1;
+
+/// Python-compatible value hash: `eql(a, b) == true` implies `valueHash(a) == valueHash(b)`.
+/// Canonicalizes `bool`, `int`, integral `float` (including `-0.0`), `bigint`/out-of-range integral `float`,
+/// `string`/`markup`, tuples, and dict views.
+pub fn valueHash(v: Value) u64 {
+    @setRuntimeSafety(true);
+    return valueHashDepth(v, 0);
+}
+
+fn valueHashDepth(v: Value, depth: usize) u64 {
+    @setRuntimeSafety(true);
+    return switch (v) {
+        .boolean => |b| hashInt(@intFromBool(b)),
+        .int => |i| hashInt(i),
+        .float => |f| blk: {
+            if (f == f and f != std.math.inf(f64) and f != -std.math.inf(f64) and @trunc(f) == f) {
+                if (f >= -9223372036854775808.0 and f < 9223372036854775808.0) {
+                    break :blk hashInt(@intFromFloat(f));
+                }
+                break :blk big_num_hash;
+            }
+            break :blk mix64(@as(u64, @bitCast(f)) ^ float_tag);
+        },
+        .bigint => big_num_hash,
+        .string, .markup => |s| hashStrBytes(s.bytes),
+        .none => none_hash,
+        .undefined => undef_hash,
+        .list => |l| blk: {
+            var h = mix64(@as(u64, @intFromEnum(l.kind)) ^ (@as(u64, l.items.items.len) *% 0x9e3779b97f4a7c15));
+            if (depth >= 16) break :blk h;
+            if (l.kind == .dict_keys or l.kind == .dict_items) {
+                var acc: u64 = 0;
+                for (l.items.items) |item| acc +%= mix64(valueHashDepth(item, depth + 1));
+                break :blk h ^ acc;
+            }
+            for (l.items.items) |item| h = mix64(h ^ valueHashDepth(item, depth + 1));
+            break :blk h;
+        },
+        .dict => |d| blk: {
+            var acc: u64 = 0;
+            if (depth < 16) {
+                for (d.entries.items) |e| {
+                    acc +%= mix64(valueHashDepth(e.key, depth + 1) ^ mix64(valueHashDepth(e.value, depth + 1)));
+                }
+            }
+            break :blk mix64(@as(u64, d.entries.items.len) ^ 0x1f83d9abfb41bd6b) ^ acc;
+        },
+        .namespace => |n| mix64(@intFromPtr(n) ^ 0x9b05688c2b3e6c1f),
+        .macro => |mac| mix64(@intFromPtr(mac) ^ 0x5be0cd19137e2179),
+        .function => fn_tag,
+        .loop => |l| mix64(@intFromPtr(l) ^ 0x13198a2e03707344),
+    };
+}
+
 /// A Python dict: insertion order kept, keys compared as Python compares them.
+/// Allocates a lazy open-addressed hash index once `entries.items.len > index_threshold` so small message dicts
+/// carry zero extra allocation while large dicts get O(1) lookup, insert, and equality.
 pub const Dict = struct {
+    const index_threshold: usize = 8;
+
+    pub const HashIndex = struct {
+        pub const Slot = struct {
+            hash: u64,
+            index_plus_1: u32,
+        };
+        slots: []Slot = &.{},
+        indexed_len: usize = 0,
+    };
+
     entries: std.ArrayListUnmanaged(Entry) = .empty,
+    index: ?HashIndex = null,
+
+    pub fn deinit(self: *Dict, gpa: Allocator) void {
+        @setRuntimeSafety(true);
+        if (self.index) |idx| if (idx.slots.len > 0) gpa.free(idx.slots);
+        self.index = null;
+        self.entries.deinit(gpa);
+    }
+
+    fn insertSlot(slots: []HashIndex.Slot, h: u64, entry_index: usize) void {
+        @setRuntimeSafety(true);
+        const mask = slots.len - 1;
+        var pos: usize = @as(usize, @truncate(h)) & mask;
+        while (slots[pos].index_plus_1 != 0) : (pos = (pos + 1) & mask) {}
+        slots[pos] = .{ .hash = h, .index_plus_1 = @intCast(entry_index + 1) };
+    }
+
+    fn ensureIndex(self: *Dict, gpa: Allocator, need_entries: usize) error{OutOfMemory}!void {
+        @setRuntimeSafety(true);
+        if (need_entries <= index_threshold) return;
+        const doubled = std.math.mul(usize, need_entries, 2) catch return error.OutOfMemory;
+        const min_slots = std.math.ceilPowerOfTwo(usize, @max(16, doubled)) catch return error.OutOfMemory;
+        if (self.index) |*idx| {
+            if (idx.slots.len >= min_slots) {
+                while (idx.indexed_len < self.entries.items.len) : (idx.indexed_len += 1) {
+                    const i = idx.indexed_len;
+                    insertSlot(idx.slots, valueHash(self.entries.items[i].key), i);
+                }
+                return;
+            }
+        }
+        const slots = try gpa.alloc(HashIndex.Slot, min_slots);
+        @memset(slots, .{ .hash = 0, .index_plus_1 = 0 });
+        for (self.entries.items, 0..) |e, i| {
+            insertSlot(slots, valueHash(e.key), i);
+        }
+        if (self.index) |old| if (old.slots.len > 0) gpa.free(old.slots);
+        self.index = .{ .slots = slots, .indexed_len = self.entries.items.len };
+    }
 
     pub fn get(self: *const Dict, m: *Meter, key: Value) Failure!?Value {
         @setRuntimeSafety(true);
@@ -426,6 +555,24 @@ pub const Dict = struct {
 
     pub fn getStr(self: *const Dict, m: *Meter, key: []const u8) Failure!?Value {
         @setRuntimeSafety(true);
+        if (self.index) |idx| {
+            try m.tick(1);
+            const h = hashStrBytes(key);
+            const mask = idx.slots.len - 1;
+            var pos: usize = @as(usize, @truncate(h)) & mask;
+            while (idx.slots[pos].index_plus_1 != 0) : (pos = (pos + 1) & mask) {
+                if (idx.slots[pos].hash != h) continue;
+                const e = self.entries.items[idx.slots[pos].index_plus_1 - 1];
+                if (e.key.str()) |k| if (try strEql(m, k, key)) return e.value;
+            }
+            if (idx.indexed_len < self.entries.items.len) {
+                for (self.entries.items[idx.indexed_len..]) |e| {
+                    try m.tick(1);
+                    if (e.key.str()) |k| if (try strEql(m, k, key)) return e.value;
+                }
+            }
+            return null;
+        }
         for (self.entries.items) |e| {
             try m.tick(1);
             if (e.key.str()) |k| if (try strEql(m, k, key)) return e.value;
@@ -435,6 +582,23 @@ pub const Dict = struct {
 
     pub fn indexOf(self: *const Dict, m: *Meter, key: Value) Failure!?usize {
         @setRuntimeSafety(true);
+        if (self.index) |idx| {
+            try m.tick(1);
+            const h = valueHash(key);
+            const mask = idx.slots.len - 1;
+            var pos: usize = @as(usize, @truncate(h)) & mask;
+            while (idx.slots[pos].index_plus_1 != 0) : (pos = (pos + 1) & mask) {
+                if (idx.slots[pos].hash != h) continue;
+                const i: usize = idx.slots[pos].index_plus_1 - 1;
+                if (try eql(m, self.entries.items[i].key, key, 0)) return i;
+            }
+            if (idx.indexed_len < self.entries.items.len) {
+                for (self.entries.items[idx.indexed_len..], idx.indexed_len..) |e, i| {
+                    if (try eql(m, e.key, key, 0)) return i;
+                }
+            }
+            return null;
+        }
         for (self.entries.items, 0..) |e, i| if (try eql(m, e.key, key, 0)) return i;
         return null;
     }
@@ -442,11 +606,81 @@ pub const Dict = struct {
     /// Python's `d[key] = value`: a key already present keeps its place.
     pub fn put(self: *Dict, m: *Meter, gpa: Allocator, key: Value, value: Value) Failure!void {
         @setRuntimeSafety(true);
+        if (self.index) |*idx| {
+            try m.tick(1);
+            const h = valueHash(key);
+            const mask = idx.slots.len - 1;
+            var pos: usize = @as(usize, @truncate(h)) & mask;
+            while (idx.slots[pos].index_plus_1 != 0) : (pos = (pos + 1) & mask) {
+                if (idx.slots[pos].hash != h) continue;
+                const i: usize = idx.slots[pos].index_plus_1 - 1;
+                if (try eql(m, self.entries.items[i].key, key, 0)) {
+                    self.entries.items[i].value = value;
+                    return;
+                }
+            }
+            if (idx.indexed_len < self.entries.items.len) {
+                for (self.entries.items[idx.indexed_len..], idx.indexed_len..) |e, i| {
+                    if (try eql(m, e.key, key, 0)) {
+                        self.entries.items[i].value = value;
+                        return;
+                    }
+                }
+            }
+            const new_index = self.entries.items.len;
+            try self.entries.append(gpa, .{ .key = key, .value = value });
+            if (idx.indexed_len == new_index and (new_index + 1) * 2 <= idx.slots.len) {
+                idx.slots[pos] = .{ .hash = h, .index_plus_1 = @intCast(new_index + 1) };
+                idx.indexed_len = new_index + 1;
+            } else {
+                try self.ensureIndex(gpa, self.entries.items.len);
+            }
+            return;
+        }
         if (try self.indexOf(m, key)) |i| {
             self.entries.items[i].value = value;
             return;
         }
         try self.entries.append(gpa, .{ .key = key, .value = value });
+        if (self.entries.items.len > index_threshold) {
+            try self.ensureIndex(gpa, self.entries.items.len);
+        }
+    }
+
+    /// Inserts `key` with `.none` if not already present; returns `true` when inserted, `false` when already present.
+    pub fn insertUnique(self: *Dict, m: *Meter, gpa: Allocator, key: Value) Failure!bool {
+        @setRuntimeSafety(true);
+        if (self.index) |*idx| {
+            try m.tick(1);
+            const h = valueHash(key);
+            const mask = idx.slots.len - 1;
+            var pos: usize = @as(usize, @truncate(h)) & mask;
+            while (idx.slots[pos].index_plus_1 != 0) : (pos = (pos + 1) & mask) {
+                if (idx.slots[pos].hash != h) continue;
+                const i: usize = idx.slots[pos].index_plus_1 - 1;
+                if (try eql(m, self.entries.items[i].key, key, 0)) return false;
+            }
+            if (idx.indexed_len < self.entries.items.len) {
+                for (self.entries.items[idx.indexed_len..]) |e| {
+                    if (try eql(m, e.key, key, 0)) return false;
+                }
+            }
+            const new_index = self.entries.items.len;
+            try self.entries.append(gpa, .{ .key = key, .value = .none });
+            if (idx.indexed_len == new_index and (new_index + 1) * 2 <= idx.slots.len) {
+                idx.slots[pos] = .{ .hash = h, .index_plus_1 = @intCast(new_index + 1) };
+                idx.indexed_len = new_index + 1;
+            } else {
+                try self.ensureIndex(gpa, self.entries.items.len);
+            }
+            return true;
+        }
+        for (self.entries.items) |e| if (try eql(m, e.key, key, 0)) return false;
+        try self.entries.append(gpa, .{ .key = key, .value = .none });
+        if (self.entries.items.len > index_threshold) {
+            try self.ensureIndex(gpa, self.entries.items.len);
+        }
+        return true;
     }
 };
 
@@ -614,9 +848,13 @@ pub fn eql(m: *Meter, a: Value, b: Value, depth: usize) Failure!bool {
         },
         .dict => |d| {
             if (b != .dict) return false;
+            if (d == b.dict) return true;
             if (d.entries.items.len != b.dict.entries.items.len) return false;
-            for (d.entries.items) |e| {
-                const other = try b.dict.get(m, e.key) orelse return false;
+            // Probe whichever side carries a hash index (or `b.dict` when both/neither do).
+            const iter_d = if (d.index != null and b.dict.index == null) b.dict else d;
+            const probe_d = if (d.index != null and b.dict.index == null) d else b.dict;
+            for (iter_d.entries.items) |e| {
+                const other = try probe_d.get(m, e.key) orelse return false;
                 if (!try eql(m, e.value, other, depth + 1)) return false;
             }
             return true;
@@ -1237,6 +1475,7 @@ fn convert(arena: Allocator, j: std.json.Value, origin: Origin, depth: usize) Js
             try d.entries.ensureTotalCapacity(arena, o.count());
             var it = o.iterator();
             while (it.next()) |e| d.entries.appendAssumeCapacity(.{ .key = .{ .string = .{ .bytes = e.key_ptr.*, .origin = origin } }, .value = try convert(arena, e.value_ptr.*, origin, depth + 1) });
+            if (d.entries.items.len > Dict.index_threshold) try d.ensureIndex(arena, d.entries.items.len);
             break :blk .{ .dict = d };
         },
     };
@@ -1250,31 +1489,45 @@ fn convert(arena: Allocator, j: std.json.Value, origin: Origin, depth: usize) Js
 /// text past this door reads code points.
 pub fn fromStruct(arena: Allocator, v: anytype, origin: Origin) StructError!Value {
     @setRuntimeSafety(true);
+    return fromStructImpl(arena, v, origin, true);
+}
+
+/// Like `fromStruct`, for callers that already validated/mended every string in `v` as valid UTF-8 (e.g. `chat.utf8Text`).
+pub fn fromStructAssumeUtf8(arena: Allocator, v: anytype, origin: Origin) error{OutOfMemory}!Value {
+    @setRuntimeSafety(true);
+    return fromStructImpl(arena, v, origin, false);
+}
+
+fn fromStructImpl(arena: Allocator, v: anytype, origin: Origin, comptime validate_utf8: bool) (if (validate_utf8) StructError else error{OutOfMemory})!Value {
+    @setRuntimeSafety(true);
     const T = @TypeOf(v);
     if (T == Value) return v;
-    if (T == Str) return .{ .string = try utf8(v) };
-    if (T == []const u8) return .{ .string = try utf8(.{ .bytes = v, .origin = origin }) };
+    if (T == Str) return .{ .string = if (validate_utf8) try utf8(v) else v };
+    if (T == []const u8) {
+        const s: Str = .{ .bytes = v, .origin = origin };
+        return .{ .string = if (validate_utf8) try utf8(s) else s };
+    }
     if (comptime (@typeInfo(T) == .@"struct" or @typeInfo(T) == .@"union") and @hasDecl(T, "templateValue")) return v.templateValue();
     switch (@typeInfo(T)) {
         .bool => return .{ .boolean = v },
         .int, .comptime_int => return .{ .int = @intCast(v) },
         .float, .comptime_float => return .{ .float = @floatCast(v) },
-        .optional => return if (v) |x| fromStruct(arena, x, origin) else .none,
+        .optional => return if (v) |x| fromStructImpl(arena, x, origin, validate_utf8) else .none,
         .@"enum" => return .{ .string = .{ .bytes = @tagName(v), .origin = origin } },
         .void => return .none,
         .pointer => |p| switch (p.size) {
-            .one => return fromStruct(arena, v.*, origin),
+            .one => return fromStructImpl(arena, v.*, origin, validate_utf8),
             .slice => {
                 const l = try arena.create(List);
                 l.* = .{};
                 try l.items.ensureTotalCapacity(arena, v.len);
-                for (v) |item| l.items.appendAssumeCapacity(try fromStruct(arena, item, origin));
+                for (v) |item| l.items.appendAssumeCapacity(try fromStructImpl(arena, item, origin, validate_utf8));
                 return .{ .list = l };
             },
             else => @compileError("fromStruct: no template value for " ++ @typeName(T)),
         },
         .@"union" => switch (v) {
-            inline else => |payload| return fromStruct(arena, payload, origin),
+            inline else => |payload| return fromStructImpl(arena, payload, origin, validate_utf8),
         },
         .@"struct" => |st| {
             const d = try arena.create(Dict);
@@ -1283,8 +1536,9 @@ pub fn fromStruct(arena: Allocator, v: anytype, origin: Origin) StructError!Valu
             inline for (st.field_names, st.field_types) |name, F| {
                 const field = @field(v, name);
                 const absent = @typeInfo(F) == .optional and field == null;
-                if (!absent) d.entries.appendAssumeCapacity(.{ .key = .plain(name), .value = try fromStruct(arena, field, origin) });
+                if (!absent) d.entries.appendAssumeCapacity(.{ .key = .plain(name), .value = try fromStructImpl(arena, field, origin, validate_utf8) });
             }
+            if (d.entries.items.len > Dict.index_threshold) try d.ensureIndex(arena, d.entries.items.len);
             return .{ .dict = d };
         },
         else => @compileError("fromStruct: no template value for " ++ @typeName(T)),
@@ -1295,7 +1549,17 @@ pub const StructError = error{ OutOfMemory, InvalidUtf8 };
 
 fn utf8(s: Str) error{InvalidUtf8}!Str {
     @setRuntimeSafety(true);
-    return if (std.unicode.utf8ValidateSlice(s.bytes)) s else error.InvalidUtf8;
+    const bytes = s.bytes;
+    var i: usize = 0;
+    const I32 = @Vector(32, i8);
+    const v_zero: I32 = @splat(0);
+    while (i + 32 <= bytes.len) : (i += 32) {
+        const v: I32 = @bitCast(bytes[i..][0..32].*);
+        if (@reduce(.Or, v < v_zero)) {
+            return if (std.unicode.utf8ValidateSlice(bytes[i..])) s else error.InvalidUtf8;
+        }
+    }
+    return if (std.unicode.utf8ValidateSlice(bytes[i..])) s else error.InvalidUtf8;
 }
 
 /// The integer of decimal `text` (an optional '-', digits, no leading zero): an int when it fits 64 bits, else
@@ -1584,4 +1848,147 @@ test "template value: SIMD writeStrRepr matches scalar reference across lengths,
     // Single-quote present (switches outer quote to '"') and both quotes present.
     try expectRepr(a, "0123456789abcdef'0123456789abcdef");
     try expectRepr(a, "0123456789abcdef'\"0123456789abcdef");
+}
+
+test "C2 parity: Dict lazy hash index and valueHash preserve insertion order and Python equality semantics" {
+    @setRuntimeSafety(true);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m = Meter{};
+
+    // Verify Python hash invariant: eql(x, y) => valueHash(x) == valueHash(y) across tricky cross-type values.
+    const t1 = try a.create(List);
+    t1.* = .{ .kind = .tuple };
+    try t1.items.appendSlice(a, &.{ .{ .int = 1 }, Value.plain("k") });
+    const t2 = try a.create(List);
+    t2.* = .{ .kind = .tuple };
+    try t2.items.appendSlice(a, &.{ .{ .boolean = true }, .{ .markup = .{ .bytes = "k" } } });
+
+    const equiv_pairs = [_][2]Value{
+        .{ .{ .boolean = false }, .{ .int = 0 } },
+        .{ .{ .int = 0 }, .{ .float = 0.0 } },
+        .{ .{ .float = -0.0 }, .{ .float = 0.0 } },
+        .{ .{ .boolean = true }, .{ .int = 1 } },
+        .{ .{ .int = 1 }, .{ .float = 1.0 } },
+        .{ .{ .int = -42 }, .{ .float = -42.0 } },
+        .{ .{ .int = std.math.minInt(i64) }, .{ .float = -9223372036854775808.0 } },
+        .{ .{ .bigint = "100000000000000000000" }, .{ .float = 1e20 } },
+        .{ Value.plain("你好"), .{ .markup = .{ .bytes = "你好" } } },
+        .{ .{ .list = t1 }, .{ .list = t2 } },
+    };
+    for (equiv_pairs) |pair| {
+        try testing.expect(try eql(&m, pair[0], pair[1], 0));
+        try testing.expectEqual(valueHash(pair[0]), valueHash(pair[1]));
+    }
+
+    // Populate a Dict across the index_threshold (8 -> 128 keys), overwrite existing keys via equivalent
+    // Python keys (bool/int/float/markup), and verify exact parity against linear reference + insertion order.
+    var d: Dict = .{};
+    var ref_entries: std.ArrayListUnmanaged(Entry) = .empty;
+    const putRef = struct {
+        fn call(meter: *Meter, alloc: Allocator, list: *std.ArrayListUnmanaged(Entry), k: Value, v: Value) Failure!void {
+            @setRuntimeSafety(true);
+            for (list.items) |*e| {
+                if (try eql(meter, e.key, k, 0)) {
+                    e.value = v;
+                    return;
+                }
+            }
+            try list.append(alloc, .{ .key = k, .value = v });
+        }
+    }.call;
+
+    // Cross-type updates + >index_threshold keys + direct entry append after indexing.
+    for (0..64) |idx| {
+        const k = Value.plain(try std.fmt.allocPrint(a, "key_{d}_中文", .{idx}));
+        const v: Value = .{ .int = @intCast(idx) };
+        try d.put(&m, a, k, v);
+        try putRef(&m, a, &ref_entries, k, v);
+    }
+    try testing.expect(d.index != null);
+
+    // Overwrite via equivalent markup/numeric keys: insertion order must remain unchanged.
+    const extra_ops = [_]Entry{
+        .{ .key = .{ .markup = .{ .bytes = "key_0_中文" } }, .value = .{ .int = 999 } },
+        .{ .key = .{ .int = 0 }, .value = Value.plain("zero") },
+        .{ .key = .{ .boolean = false }, .value = Value.plain("false_updates_zero") },
+        .{ .key = .{ .float = -0.0 }, .value = Value.plain("neg_zero_updates_zero") },
+        .{ .key = .{ .int = 1 }, .value = Value.plain("one") },
+        .{ .key = .{ .float = 1.0 }, .value = Value.plain("one_f") },
+        .{ .key = .{ .boolean = true }, .value = Value.plain("true_updates_one") },
+        .{ .key = .{ .bigint = "100000000000000000000" }, .value = .{ .int = 7 } },
+        .{ .key = .{ .float = 1e20 }, .value = .{ .int = 8 } },
+        .{ .key = .{ .list = t1 }, .value = .{ .int = 11 } },
+        .{ .key = .{ .list = t2 }, .value = .{ .int = 12 } },
+    };
+    for (extra_ops) |op| {
+        try d.put(&m, a, op.key, op.value);
+        try putRef(&m, a, &ref_entries, op.key, op.value);
+    }
+
+    // Direct append bypassing put (like chat.fillToolDefKeys): index must still find it!
+    try d.entries.append(a, .{ .key = Value.plain("direct_tail"), .value = .{ .int = 777 } });
+    try putRef(&m, a, &ref_entries, Value.plain("direct_tail"), .{ .int = 777 });
+
+    try testing.expectEqual(ref_entries.items.len, d.entries.items.len);
+    for (ref_entries.items, d.entries.items) |re, de| {
+        try testing.expect(try eql(&m, re.key, de.key, 0));
+        try testing.expect(try eql(&m, re.value, de.value, 0));
+        const got = try d.get(&m, re.key) orelse return error.MissingKey;
+        try testing.expect(try eql(&m, re.value, got, 0));
+        if (re.key.str()) |ks| {
+            const got_s = try d.getStr(&m, ks) orelse return error.MissingStrKey;
+            try testing.expect(try eql(&m, re.value, got_s, 0));
+        }
+    }
+    try testing.expect((try d.getStr(&m, "missing_key")) == null);
+    try testing.expect((try d.get(&m, .{ .int = 123456 })) == null);
+
+    // Dict equality: indexed vs unindexed (built directly in entries) in both orders.
+    const d_unindexed = try a.create(Dict);
+    d_unindexed.* = .{};
+    try d_unindexed.entries.appendSlice(a, ref_entries.items);
+    try testing.expect(d_unindexed.index == null);
+    try testing.expect(try eql(&m, .{ .dict = &d }, .{ .dict = d_unindexed }, 0));
+    try testing.expect(try eql(&m, .{ .dict = d_unindexed }, .{ .dict = &d }, 0));
+}
+
+test "C6 parity: fromStruct SIMD utf8 and fromStructAssumeUtf8 match reference" {
+    @setRuntimeSafety(true);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m = Meter{};
+
+    const Payload = struct {
+        role: []const u8,
+        content: []const u8,
+        opt: ?[]const u8 = null,
+    };
+
+    // Valid UTF-8 across 0..65 byte lengths & CJK/emoji: fromStruct == fromStructAssumeUtf8.
+    const texts = [_][]const u8{
+        "",
+        "short",
+        "0123456789abcdef0123456789abcdef",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef!",
+        "0123456789abcdef0123456789abcdef你好世界🚀",
+        "你好世界🚀0123456789abcdef0123456789abcdef",
+    };
+    for (texts) |txt| {
+        const p: Payload = .{ .role = "user", .content = txt, .opt = txt };
+        const v1 = try fromStruct(a, p, .input);
+        const v2 = try fromStructAssumeUtf8(a, p, .input);
+        try testing.expect(try eql(&m, v1, v2, 0));
+    }
+
+    // Invalid UTF-8 at every lane 0..64 must still be rejected by fromStruct.
+    var bad_buf: [70]u8 = undefined;
+    for (0..65) |pos| {
+        @memset(&bad_buf, 'a');
+        bad_buf[pos] = 0xff;
+        try testing.expectError(error.InvalidUtf8, fromStruct(a, @as([]const u8, bad_buf[0 .. pos + 1]), .input));
+        try testing.expectError(error.InvalidUtf8, fromStruct(a, @as([]const u8, &bad_buf), .input));
+    }
 }

@@ -2142,3 +2142,387 @@ test "reasoningTokenCount: carried lead bytes track exact token spans across con
     try testing.expectEqual(@as(usize, 3), try reasoningTokenCount(a, &tok, .token, false, &complete_and_carry, "\u{fffd}\xef"));
     try testing.expectEqual(@as(usize, 4), try reasoningTokenCount(a, &tok, .token, false, &complete_and_carry, "\u{fffd}\xefb"));
 }
+
+test "C11 parity: CodeSpan.feed SIMD matches scalar reference across all 16 lanes, backtick runs, newlines, UTF-8, and chunking" {
+    const ScalarSpan = struct {
+        at: usize = 0,
+        open: ?usize = null,
+        run_start: usize = 0,
+        run: usize = 0,
+
+        fn feed(self: *@This(), bytes: []const u8) void {
+            for (bytes) |b| {
+                if (b == '`') {
+                    if (self.run == 0) self.run_start = self.at;
+                    self.run += 1;
+                } else {
+                    if (self.run > 0 and self.run < 3) self.open = if (self.open == null) self.run_start else null;
+                    self.run = 0;
+                    if (b == '\n') self.open = null;
+                }
+                self.at += 1;
+            }
+        }
+
+        fn openStart(self: @This()) ?usize {
+            var s = self;
+            if (s.run > 0 and s.run < 3) s.open = if (s.open == null) s.run_start else null;
+            s.run = 0;
+            return s.open;
+        }
+    };
+
+    const cases = [_][]const u8{
+        "",
+        "`",
+        "``",
+        "```",
+        "````",
+        "\n",
+        "0123456789abcdef0123456789abcdef",
+        "0123456789abcdef`0123456789abcdef",
+        "0123456789abcdef`0123456789abcdef`0123456789abcdef",
+        "0123456789abcdef```code fence```0123456789abcdef`open",
+        "0123456789abcdef`open\n0123456789abcdef``two``0123456789abcdef`",
+        "你好世界🚀0123456789abcdef`日本語🚀`0123456789abcdef\n`tail",
+    };
+
+    for (cases) |s| {
+        // Whole-buffer parity
+        var got: CodeSpan = .{};
+        var ref: ScalarSpan = .{};
+        got.feed(s);
+        ref.feed(s);
+        try testing.expectEqual(ref.at, got.at);
+        try testing.expectEqual(ref.open, got.open);
+        try testing.expectEqual(ref.run_start, got.run_start);
+        try testing.expectEqual(ref.run, got.run);
+        try testing.expectEqual(ref.openStart(), got.openStart());
+
+        // Chunked parity (chunk sizes 1, 3, 7, 15, 16, 17)
+        for ([_]usize{ 1, 3, 7, 15, 16, 17 }) |step| {
+            var g: CodeSpan = .{};
+            var r: ScalarSpan = .{};
+            var pos: usize = 0;
+            while (pos < s.len) {
+                const end = @min(s.len, pos + step);
+                g.feed(s[pos..end]);
+                r.feed(s[pos..end]);
+                try testing.expectEqual(r.openStart(), g.openStart());
+                try testing.expectEqual(r.open, g.open);
+                try testing.expectEqual(r.run, g.run);
+                pos = end;
+            }
+        }
+    }
+
+    // Sweep every lane 0..33 for backtick runs 1..4 and newline placement.
+    var buf: [64]u8 = undefined;
+    const markers = [_][]const u8{ "`", "``", "```", "````", "\n", "`\n", "\n`" };
+    for (markers) |m| {
+        for (0..34) |lane| {
+            @memset(&buf, 'x');
+            @memcpy(buf[lane..][0..m.len], m);
+            var got: CodeSpan = .{};
+            var ref: ScalarSpan = .{};
+            got.feed(&buf);
+            ref.feed(&buf);
+            try testing.expectEqual(ref.openStart(), got.openStart());
+            try testing.expectEqual(ref.open, got.open);
+            try testing.expectEqual(ref.run, got.run);
+        }
+    }
+}
+
+test "C7 parity: endsWithPartialThinkOpen, toolOrInvokeTailHolds/invokeTailHolds, and ContentStream.arrive match reference" {
+    const tool_syntax = @import("tool_syntax.zig");
+    const refEndsPartialThinkOpen = struct {
+        fn call(reading: Reading, buf: []const u8) bool {
+            if (reading != .text) return false;
+            for ([_][]const u8{ "<|channel>thought", "<think>" }) |tag| {
+                var l = @min(buf.len, tag.len - 1);
+                while (l > 0) : (l -= 1) {
+                    if (std.mem.endsWith(u8, buf, tag[0..l])) return true;
+                }
+            }
+            return false;
+        }
+    }.call;
+
+    const refInvokeTail = struct {
+        fn call(buf: []const u8) bool {
+            inline for (.{ tool_syntax.FUNCTION_CALLS_TAG, tool_syntax.BARE_INVOKE.invoke }) |marker| {
+                var k: usize = 2;
+                while (k < marker.len) : (k += 1) if (std.mem.endsWith(u8, buf, marker[0..k])) return true;
+            }
+            return false;
+        }
+    }.call;
+
+    const refToolTail = struct {
+        fn call(buf: []const u8) bool {
+            const tail_prefixes = [_][]const u8{
+                "<",       "<t",       "<to",        "<too",  "<tool",
+                "<f",      "<fu",      "<fun",       "<func", "<funct",
+                "<functi", "<functio", "<function",
+                "<\xef",   "<\xef\xbd",
+                "<｜",     "<｜D",     "<｜DS",      "<｜DSM", "<｜DSML", "<｜DSML\xef", "<｜DSML\xef\xbd",
+                "</",      "</\xef",   "</\xef\xbd",
+                "</｜",    "</｜D",    "</｜DS",     "</｜DSM", "</｜DSML", "</｜DSML\xef", "</｜DSML\xef\xbd",
+            };
+            for (tail_prefixes) |p| if (std.mem.endsWith(u8, buf, p)) return true;
+            return false;
+        }
+    }.call;
+
+    // Exhaustively test every prefix (0..full+1) of every marker + noise suffixes + UTF-8.
+    const roots = [_][]const u8{
+        "<think>x",
+        "</think>x",
+        "<|channel>thoughts",
+        "<channel|>x",
+        "<tool_call>",
+        "<toolkit>",
+        "<function=foo>",
+        "<function_calls>x",
+        "<invoke name=\"a\">",
+        "<｜DSML｜invoke>",
+        "</｜DSML｜invoke>",
+        "plain prose without angle brackets 你好🚀",
+        "a < b and c > d",
+    };
+    for (roots) |root| {
+        for (0..root.len + 1) |n| {
+            const s = root[0..n];
+            for ([_]Reading{ .text, .token, .call_token, .dsml }) |r| {
+                try testing.expectEqual(refEndsPartialThinkOpen(r, s), endsWithPartialThinkOpen(r, s));
+            }
+            try testing.expectEqual(refInvokeTail(s), hooks.invokeTailHolds(s));
+            try testing.expectEqual(refToolTail(s) or refInvokeTail(s), hooks.toolOrInvokeTailHolds(s));
+        }
+    }
+
+    // ContentStream.arrive chunk-splitting parity across prose, embedded <think>/<channel>, and split tails.
+    const a = testing.allocator;
+    const streams = [_][]const u8{
+        "plain prose only with utf8 你好🚀",
+        "before<think>inner</think>after",
+        "<|channel>thought\nplan<channel|>answer",
+        "prose <|channel>thoughts stay literal and <think>ok</think> done",
+        "<|channel>hello world",
+    };
+    for (streams) |full| {
+        // Whole arrival vs 1-byte arrival must produce identical ready/deliver sequence.
+        var whole: ContentStream = .{ .reading = .text };
+        defer whole.deinit(a);
+        try whole.arrive(a, full);
+        try whole.flushPartial(a);
+
+        var split: ContentStream = .{ .reading = .text };
+        defer split.deinit(a);
+        for (0..full.len) |i| try split.arrive(a, full[i .. i + 1]);
+        try split.flushPartial(a);
+
+        const drain = struct {
+            fn call(alloc: std.mem.Allocator, cs: *ContentStream) ![]u8 {
+                var out = std.ArrayList(u8).empty;
+                errdefer out.deinit(alloc);
+                var armed = false;
+                while (try cs.ready(alloc, armed, true)) |r| switch (r) {
+                    .opens => |op| {
+                        try out.appendSlice(alloc, try cs.finish(alloc, true));
+                        try out.appendSlice(alloc, "[OPEN:");
+                        try out.appendSlice(alloc, op);
+                        try out.append(alloc, ':');
+                        try out.appendSlice(alloc, cs.takeWaiting().bytes);
+                        try out.append(alloc, ']');
+                        return out.toOwnedSlice(alloc);
+                    },
+                    .step => |st| {
+                        armed = st.step == .marker and std.mem.eql(u8, st.text, "<|channel>");
+                        if (st.step == .send) try out.appendSlice(alloc, st.step.send);
+                    },
+                };
+                try out.appendSlice(alloc, try cs.finish(alloc, true));
+                return out.toOwnedSlice(alloc);
+            }
+        }.call;
+
+        const out_whole = try drain(a, &whole);
+        defer a.free(out_whole);
+        const out_split = try drain(a, &split);
+        defer a.free(out_split);
+        try testing.expectEqualStrings(out_whole, out_split);
+    }
+}
+
+test "C5 parity: ThinkScan rejects <toolkit>/<toolbar> false-latch, tracks last_attr_opener, and matches streamThinkGate2" {
+    const a = testing.allocator;
+
+    // 1. <toolkit> / <toolbar> inside long reasoning must NOT latch saw_tool_marker or cause O(N^2) scan spans.
+    {
+        var scan: ThinkScan = .{ .reading = .text };
+        var buf = std.ArrayList(u8).empty;
+        defer buf.deinit(a);
+        try buf.appendSlice(a, "<think>Discussing <toolkit> and <toolbar> widgets. ");
+        _ = streamThinkGateScan(buf.items, true, false, false, &scan);
+        try testing.expect(!scan.saw_tool_marker);
+
+        var max_span: usize = 0;
+        for (0..500) |_| {
+            try buf.appendSlice(a, "more reasoning tokens here ");
+            const got = streamThinkGateScan(buf.items, true, false, false, &scan);
+            try testing.expectEqual(StreamThinkGate.hold_thinking, got);
+            max_span = @max(max_span, scan.last_scan_span);
+        }
+        try testing.expect(!scan.saw_tool_marker);
+        try testing.expect(max_span <= 64);
+
+        try buf.appendSlice(a, "</think>final answer");
+        try testing.expectEqual(StreamThinkGate.split_think, streamThinkGateScan(buf.items, true, false, false, &scan));
+    }
+
+    // 2. Prefix-by-prefix differential parity vs fresh streamThinkGate2 across tricky tool markers:
+    //    - split <tool + _call> vs <tool + kit>
+    //    - <function ... name= arriving >16B and <256B later vs >256B later
+    //    - <invoke ... name= wrapping </think>
+    const corpus = [_][]const u8{
+        "<think>mention <toolkit> then </think>ok",
+        "<think>split <tool_call>{\"a\":\"</think>\"}</tool_call></think>ok",
+        "<think>attr <function foo bar baz qux 01234567890123456789 name=\"run\"> </think></function></think>ok",
+        "<think>attr <invoke alpha beta gamma 01234567890123456789 name=\"run\"> </think></invoke></think>ok",
+        "<think>plain <function no_attr_here>0123456789abcdef0123456789abcdef</think>ok",
+    };
+    for (corpus) |text| {
+        for ([_]Reading{ .text, .token, .call_token }) |reading| {
+            var scan: ThinkScan = .{ .reading = reading };
+            for (1..text.len + 1) |n| {
+                const prefix = text[0..n];
+                const got = streamThinkGateScan(prefix, true, false, false, &scan);
+                const want = streamThinkGate2(reading, prefix, true, false, false);
+                try testing.expectEqual(want, got);
+            }
+        }
+    }
+}
+
+test "C4 parity: MarkupCut incremental sendable, thoughtSendable, and thoughtClose match stateless scans byte-by-byte" {
+    const a = testing.allocator;
+
+    const corpus = [_][]const u8{
+        "plain reasoning without any tags or backticks 你好🚀",
+        "prose `unpaired backtick with many words 0123456789abcdef0123456789abcdef` then settled",
+        "prose `<tool_call>` settled after trailing backtick!",
+        "prose `<tool_call> still open\nnow newline closes span",
+        "prose <function=run><parameter=x>hello</parameter></function> tail",
+        "prose <function foo> not a call and keeps flowing",
+        "prose <invoke name=\"f\"><parameter name=\"a\">v</parameter></invoke>",
+        "prose <tool> {\"name\":\"x\"}</tool>",
+        "prose <tool_write>{\"path\":\"a\"}</tool_write>",
+        "prose `</think>` quoted close then more prose then </think>after",
+        "prose `</think> unclosed span\n</think>after",
+        "quote <tool_call> here now</think>answer",
+        "channel thought body <channel|>after",
+    };
+
+    for (corpus) |full| {
+        for ([_]Reading{ .text, .token, .call_token }) |reading| {
+            // 1. Interleaved thoughtClose + thoughtSendable (mirrors ReplyStream.stepUngated) vs fresh MarkupCut.
+            var inc_t: think_tags.MarkupCut = .{ .on = true };
+            for (1..full.len + 1) |n| {
+                const prefix = full[0..n];
+                // Feed slightly shorter slice to thoughtSendable (simulating openThoughtFlush holding partial closer)
+                const send_slice = prefix[0 .. n -| 2];
+                for ([_]think_tags.ThoughtStyle{ .any, .think, .channel }) |style| {
+                    var fresh_close: think_tags.MarkupCut = .{ .on = true };
+                    const want_close = fresh_close.thoughtClose(reading, prefix, false, style);
+                    const got_close = inc_t.thoughtClose(reading, prefix, false, style);
+                    try testing.expectEqual(want_close, got_close);
+                }
+                var fresh_send: think_tags.MarkupCut = .{ .on = true };
+                const want_send = fresh_send.thoughtSendable(reading, send_slice);
+                const got_send = inc_t.thoughtSendable(reading, send_slice);
+                try testing.expectEqual(want_send, got_send);
+            }
+            // End-of-reply (`over = true`) must also match fresh.
+            var fresh_end: think_tags.MarkupCut = .{ .on = true };
+            try testing.expectEqual(fresh_end.thoughtClose(reading, full, true, .any), inc_t.thoughtClose(reading, full, true, .any));
+
+            // 2. Content sendable prefix-by-prefix vs fresh MarkupCut (stopping once cut latches).
+            var inc_c: think_tags.MarkupCut = .{ .on = true };
+            var ref_cut = false;
+            for (1..full.len + 1) |n| {
+                const prefix = full[0..n];
+                var fresh_c: think_tags.MarkupCut = .{ .on = true, .cut = ref_cut };
+                const want = fresh_c.sendable(reading, prefix);
+                ref_cut = fresh_c.cut;
+                const got = inc_c.sendable(reading, prefix);
+                try testing.expectEqual(want, got);
+                try testing.expectEqual(ref_cut, inc_c.cut);
+            }
+        }
+    }
+
+    // 3. Buffer consume/shift/shrink parity (same-length replacement at interior offsets + repetitive shift/refill).
+    {
+        var inc: think_tags.MarkupCut = .{ .on = true };
+        var buf = std.ArrayList(u8).empty;
+        defer buf.deinit(a);
+        const steps = [_][]const u8{
+            "hello world",
+            "hello world",
+            "<tool_call>{\"name\":\"a\"}",
+            "short",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+            "0123456789abcdef<tool_call>789abcdef0123456789abcdef0123456789abcdef012345",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+            "0123456789abcdef</think>89abcdef0123456789abcdef0123456789abcdef0123456789",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+            "0123456789abcdef0123456789abcdef0123456789abcdef<tool_call>789abcdef012345",
+            "0123456789abcdef0123456789<tool_call>6789abcdef0123456789abcdef0123456789",
+            // Repetitive text after consumption (`thoughtSendable > 0`) refilled with longer buffer carrying interior markup.
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "aaaaaaaaaaaaaaaaaaaaaaaa<tool_call>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "aaaaaaaaaaaaaaaaaaaaaaaa</think>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        };
+        for (steps) |s| {
+            buf.clearRetainingCapacity();
+            try buf.appendSlice(a, s);
+            var fresh: think_tags.MarkupCut = .{ .on = true };
+            try testing.expectEqual(fresh.thoughtSendable(.text, buf.items), inc.thoughtSendable(.text, buf.items));
+            try testing.expectEqual(fresh.thoughtClose(.text, buf.items, false, .any), inc.thoughtClose(.text, buf.items, false, .any));
+        }
+    }
+
+    // 4. Regression: `<invoke` with `name=` arriving past `last_trigger_pos + 16` (quoted & unquoted split).
+    {
+        const chunk_cases = [_][2][]const u8{
+            .{ "hi <invoke x=\"<parameter \"01234567890123456789 ", "name=\"f\"" },
+            .{ "hi <invoke x=\"<parameter \"01234567890123456789 name=", "f" },
+        };
+        for (chunk_cases) |cc| {
+            var buf = std.ArrayList(u8).empty;
+            defer buf.deinit(a);
+            try buf.appendSlice(a, cc[0]);
+
+            var inc_s: think_tags.MarkupCut = .{ .on = true };
+            var inc_t: think_tags.MarkupCut = .{ .on = true };
+            var fresh1: think_tags.MarkupCut = .{ .on = true };
+            try testing.expectEqual(fresh1.sendable(.text, buf.items), inc_s.sendable(.text, buf.items));
+            try testing.expectEqual(fresh1.cut, inc_s.cut);
+            var fresh1_t: think_tags.MarkupCut = .{ .on = true };
+            try testing.expectEqual(fresh1_t.thoughtSendable(.text, buf.items), inc_t.thoughtSendable(.text, buf.items));
+
+            try buf.appendSlice(a, cc[1]);
+            var fresh2: think_tags.MarkupCut = .{ .on = true };
+            const want2 = fresh2.sendable(.text, buf.items);
+            const got2 = inc_s.sendable(.text, buf.items);
+            try testing.expectEqual(@as(usize, 2), want2);
+            try testing.expectEqual(want2, got2);
+            try testing.expect(inc_s.cut);
+            var fresh2_t: think_tags.MarkupCut = .{ .on = true };
+            try testing.expectEqual(fresh2_t.thoughtSendable(.text, buf.items), inc_t.thoughtSendable(.text, buf.items));
+        }
+    }
+}

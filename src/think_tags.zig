@@ -133,16 +133,52 @@ pub const CodeSpan = struct {
     run: usize = 0,
 
     pub fn feed(self: *CodeSpan, bytes: []const u8) void {
-        for (bytes) |b| {
+        _ = self.feedCheck(bytes);
+    }
+
+    /// Feeds `bytes` into the code-span state using a `@Vector(16, u8)` fast-skip when `run == 0`.
+    /// Returns true iff `bytes` contained at least one backtick or newline.
+    fn feedCheck(self: *CodeSpan, bytes: []const u8) bool {
+        const V16 = @Vector(16, u8);
+        const v_bt: V16 = @splat('`');
+        const v_nl: V16 = @splat('\n');
+        var saw_special = false;
+        var i: usize = 0;
+        while (i < bytes.len) {
+            if (self.run == 0) {
+                while (i + 16 <= bytes.len) {
+                    const v: V16 = bytes[i..][0..16].*;
+                    const hit = (v == v_bt) | (v == v_nl);
+                    const raw: u16 = @bitCast(hit);
+                    const mask = if (comptime builtin.cpu.arch.endian() == .big) @bitReverse(raw) else raw;
+                    if (mask == 0) {
+                        i += 16;
+                        self.at += 16;
+                        continue;
+                    }
+                    const skip = @ctz(mask);
+                    i += skip;
+                    self.at += skip;
+                    break;
+                }
+                if (i >= bytes.len) break;
+            }
+            const b = bytes[i];
             if (b == '`') {
+                saw_special = true;
                 if (self.run == 0) self.run_start = self.at;
                 self.run += 1;
             } else {
                 self.settleRun();
-                if (b == '\n') self.open = null;
+                if (b == '\n') {
+                    saw_special = true;
+                    self.open = null;
+                }
             }
             self.at += 1;
+            i += 1;
         }
+        return saw_special;
     }
 
     /// A run of one or two backticks opens or closes a span; three or more are a fence.
@@ -241,15 +277,55 @@ pub const ContentStream = struct {
 
     /// Earliest embedded structural marker inside `s` for `reading`, or null when none appears.
     fn nextEmbeddedMarker(reading: Reading, s: []const u8, at_lead: bool) ?struct { start: usize, len: usize, is_channel_open: bool } {
+        const open = reading.open();
+        const close = reading.close();
+        const reads_ch = reading.readsChannel();
+        const anchor = open[0];
+        if (!reads_ch or anchor == '<') {
+            var pos: usize = 0;
+            while (std.mem.indexOfScalarPos(u8, s, pos, anchor)) |p| {
+                pos = p + 1;
+                const tail = s[p..];
+                if (std.mem.startsWith(u8, tail, open)) {
+                    return .{ .start = p, .len = open.len, .is_channel_open = false };
+                }
+                if (std.mem.startsWith(u8, tail, close)) {
+                    return .{ .start = p, .len = close.len, .is_channel_open = false };
+                }
+                if (reads_ch) {
+                    if (std.mem.startsWith(u8, tail, "<|channel>")) {
+                        const after = p + "<|channel>".len;
+                        const rest = s[after..];
+                        // The byte after `"thought"` decides: a real opener (`"<|channel>thought\n"`) or a word that only
+                        // starts with it (`"<|channel>thoughts"`). A chunk may end on the whole opener, so no byte follows
+                        // yet: that tail waits in `partial` until the next chunk (or the reply's end) settles it.
+                        const opens_thought = std.mem.startsWith(u8, rest, "thought") and
+                            after + "thought".len < s.len and !std.ascii.isAlphanumeric(s[after + "thought".len]);
+                        // Strip a bare content-channel `<|channel>` only when leading a part and already disambiguated
+                        // from `"thought"` (matching `splitThinkBlockKeepingMarkup`); mid-prose `<|channel>` not
+                        // followed by `"thought"` stays literal text, and undecided tails wait in `partial`.
+                        const leading_content_channel = at_lead and
+                            std.mem.trimStart(u8, s[0..p], "\n ").len == 0 and
+                            rest.len > 0 and
+                            !std.mem.startsWith(u8, rest, "thought") and
+                            !(rest.len < "thought".len and std.mem.startsWith(u8, "thought", rest));
+                        if (opens_thought or leading_content_channel) {
+                            return .{ .start = p, .len = "<|channel>".len, .is_channel_open = opens_thought };
+                        }
+                    } else if (std.mem.startsWith(u8, tail, "<channel|>")) {
+                        return .{ .start = p, .len = "<channel|>".len, .is_channel_open = false };
+                    }
+                }
+            }
+            return null;
+        }
         var best_start: usize = s.len;
         var best_len: usize = 0;
         var best_ch = false;
-        const open = reading.open();
         if (std.mem.indexOf(u8, s, open)) |p| {
             best_start = p;
             best_len = open.len;
         }
-        const close = reading.close();
         if (std.mem.indexOf(u8, s, close)) |p| {
             if (p < best_start) {
                 best_start = p;
@@ -257,19 +333,13 @@ pub const ContentStream = struct {
                 best_ch = false;
             }
         }
-        if (reading.readsChannel()) {
+        if (reads_ch) {
             var ch_from: usize = 0;
             while (std.mem.indexOfPos(u8, s, ch_from, "<|channel>")) |p| : (ch_from = p + "<|channel>".len) {
                 const after = p + "<|channel>".len;
                 const rest = s[after..];
-                // The byte after `"thought"` decides: a real opener (`"<|channel>thought\n"`) or a word that only
-                // starts with it (`"<|channel>thoughts"`). A chunk may end on the whole opener, so no byte follows
-                // yet: that tail waits in `partial` until the next chunk (or the reply's end) settles it.
                 const opens_thought = std.mem.startsWith(u8, rest, "thought") and
                     after + "thought".len < s.len and !std.ascii.isAlphanumeric(s[after + "thought".len]);
-                // Strip a bare content-channel `<|channel>` only when leading a part and already disambiguated
-                // from `"thought"` (matching `splitThinkBlockKeepingMarkup`); mid-prose `<|channel>` not
-                // followed by `"thought"` stays literal text, and undecided tails wait in `partial`.
                 const leading_content_channel = at_lead and
                     std.mem.trimStart(u8, s[0..p], "\n ").len == 0 and
                     rest.len > 0 and
@@ -296,20 +366,22 @@ pub const ContentStream = struct {
         return .{ .start = best_start, .len = best_len, .is_channel_open = best_ch };
     }
 
-    fn partialCloserTailLen(s: []const u8) usize {
-        return reply_tags.partialTagTailLen(s, &.{ BARE_THINK_CLOSER, "<channel|>" });
-    }
-
-    /// Trailing partial prefix of an opener (`<think>`, `<|channel>thought`) a chunk ends on: a BPE token may split
-    /// the opener across chunks (`"<t"` + `"hink>"`, `"<|chan"` + `"nel>thought"`, or `"<|channel>"` + `"thou"` +
-    /// `"ght"`), and shipping the first half as content leaks the tag and the thought behind it. Holds every strict
-    /// prefix `1..16` (including `"<|channel>"` itself) until the next chunk completes the opener or diverges, and the
-    /// whole 17-byte `"<|channel>thought"`: the byte that tells a real opener from a word like `"thoughts"` is the one
-    /// after it, so the opener waits for that byte (or the reply's end).
-    fn partialOpenerTailLen(s: []const u8) usize {
-        const n = reply_tags.partialTagTailLen(s, &.{ BARE_THINK_OPENER, "<|channel>thought" });
-        if (n == 0 and std.mem.endsWith(u8, s, "<|channel>thought")) return "<|channel>thought".len;
-        return n;
+    /// Trailing partial prefix of a closer (`</think>`, `<channel|>`) or opener (`<think>`, `<|channel>thought`)
+    /// a `.text` chunk ends on: holds every strict prefix and the whole 17-byte `"<|channel>thought"` so the byte
+    /// after it decides whether it opens a thought or spells a word like `"thoughts"`.
+    fn partialTagHoldLen(s: []const u8) usize {
+        if (s.len == 0) return 0;
+        const win_start = s.len -| "<|channel>thought".len;
+        const rel = std.mem.lastIndexOfScalar(u8, s[win_start..], '<') orelse return 0;
+        const tail = s[win_start + rel ..];
+        if (tail.len == 1) return 1;
+        return switch (tail[1]) {
+            't' => if (tail.len < BARE_THINK_OPENER.len and std.mem.startsWith(u8, BARE_THINK_OPENER, tail)) tail.len else 0,
+            '/' => if (tail.len < BARE_THINK_CLOSER.len and std.mem.startsWith(u8, BARE_THINK_CLOSER, tail)) tail.len else 0,
+            'c' => if (tail.len < "<channel|>".len and std.mem.startsWith(u8, "<channel|>", tail)) tail.len else 0,
+            '|' => if (tail.len <= "<|channel>thought".len and std.mem.startsWith(u8, "<|channel>thought", tail)) tail.len else 0,
+            else => 0,
+        };
     }
 
     fn queuePiece(self: *ContentStream, allocator: std.mem.Allocator, piece: []const u8) !void {
@@ -373,7 +445,16 @@ pub const ContentStream = struct {
             }
         } else tt;
 
-        if (input.len == 0 or std.mem.eql(u8, std.mem.trimEnd(u8, input, "\n"), self.reading.open())) {
+        if (input.len == 0) {
+            try self.queuePiece(allocator, input);
+            return;
+        }
+        const anchor = self.reading.open()[0];
+        if ((!self.reading.readsChannel() or anchor == '<') and std.mem.indexOfScalar(u8, input, anchor) == null) {
+            try self.queuePieceLiteral(allocator, input, true);
+            return;
+        }
+        if (std.mem.eql(u8, std.mem.trimEnd(u8, input, "\n"), self.reading.open())) {
             try self.queuePiece(allocator, input);
             return;
         }
@@ -381,7 +462,7 @@ pub const ContentStream = struct {
         while (rem.len > 0) {
             const m = nextEmbeddedMarker(self.reading, rem, self.atPartLead()) orelse {
                 if (self.reading == .text) {
-                    const hold = @max(partialCloserTailLen(rem), partialOpenerTailLen(rem));
+                    const hold = partialTagHoldLen(rem);
                     if (hold > 0) {
                         if (rem.len > hold) try self.queuePieceLiteral(allocator, rem[0 .. rem.len - hold], true);
                         @memcpy(self.partial[0..hold], rem[rem.len - hold ..]);
@@ -664,24 +745,25 @@ fn endsWithThinkOpenTag(text: []const u8) ?usize {
     return if (lt + l == text.len) l else null;
 }
 
-/// True while `buf` holds, or ends in a growing prefix of, a `<function_calls>` / `<invoke …` opener.
-fn invokeOpenerHoldsForTools(buf: []const u8) bool {
-    if (std.mem.indexOf(u8, buf, FUNCTION_CALLS_TAG) != null) return true;
-    var scan: usize = 0;
-    while (std.mem.indexOfPos(u8, buf, scan, BARE_INVOKE.invoke)) |p| {
-        const after = p + BARE_INVOKE.invoke.len;
-        if (after >= buf.len or std.ascii.isWhitespace(buf[after])) return true;
-        scan = after;
+const invoke_tail_last_byte: [256]bool = blk: {
+    var lut: [256]bool = @splat(false);
+    for ([_][]const u8{ FUNCTION_CALLS_TAG, BARE_INVOKE.invoke }) |marker| {
+        for (marker[1 .. marker.len - 1]) |b| lut[b] = true;
     }
-    return invokeTailHolds(buf);
-}
+    break :blk lut;
+};
 
 fn invokeTailHolds(buf: []const u8) bool {
-    inline for (.{ FUNCTION_CALLS_TAG, BARE_INVOKE.invoke }) |marker| {
-        var k: usize = 2;
-        while (k < marker.len) : (k += 1) if (std.mem.endsWith(u8, buf, marker[0..k])) return true;
-    }
-    return false;
+    if (buf.len < 2 or !invoke_tail_last_byte[buf[buf.len - 1]]) return false;
+    const win_start = buf.len -| (FUNCTION_CALLS_TAG.len - 1);
+    const rel = std.mem.lastIndexOfScalar(u8, buf[win_start..], '<') orelse return false;
+    const tail = buf[win_start + rel ..];
+    if (tail.len < 2) return false;
+    return switch (tail[1]) {
+        'f' => tail.len < FUNCTION_CALLS_TAG.len and std.mem.startsWith(u8, FUNCTION_CALLS_TAG, tail),
+        'i' => tail.len < BARE_INVOKE.invoke.len and std.mem.startsWith(u8, BARE_INVOKE.invoke, tail),
+        else => false,
+    };
 }
 
 /// Where the first unparsed tool-call marker of `text` starts; null with none. Parsing has run by the time this
@@ -691,16 +773,180 @@ pub fn leakedToolMarkupStart(reading: Reading, text: []const u8) ?usize {
     return tool_reading.markupStart(reading, text);
 }
 
-/// Whether `unsent`, the text a stream has not sent, may still turn into markup `trimLeakedToolMarkup` cuts: it ends
-/// in the start of an opener, or holds an opener whose cut only later bytes decide.
-fn markupPending(unsent: []const u8) bool {
-    if (functionOpenerHoldsForTools(unsent) or invokeOpenerHoldsForTools(unsent)) return true;
-    var i = unsent.len -| 32;
-    while (i < unsent.len) : (i += 1) {
-        if (unsent[i] == '<' and tool_reading.openerMayGrow(unsent[i..])) return true;
+/// O(1) prefix fingerprint detecting whether a stream buffer was cleared, shrunk, or prefix-consumed between calls.
+/// Exact byte comparison for `<= 64` bytes; head + mid + tail 16B checkpoints for longer held buffers.
+const PrefixSnap = struct {
+    checked: usize = 0,
+    small: [64]u8 = undefined,
+    head: [16]u8 = undefined,
+    mid: [16]u8 = undefined,
+    tail: [16]u8 = undefined,
+
+    fn matches(self: *const PrefixSnap, buf: []const u8) bool {
+        const n = self.checked;
+        if (n == 0) return true;
+        if (buf.len < n) return false;
+        if (n <= 64) return std.mem.eql(u8, buf[0..n], self.small[0..n]);
+        // A strictly growing stream always has `buf.len > n`; treat same-length calls over >64B as
+        // potentially replaced buffers so edits in the unchecked interior can never false-match.
+        if (buf.len == n) return false;
+        const mid_at = n / 2 - 8;
+        return std.mem.eql(u8, buf[0..16], &self.head) and
+            std.mem.eql(u8, buf[mid_at..][0..16], &self.mid) and
+            std.mem.eql(u8, buf[n - 16 .. n], &self.tail);
     }
-    return false;
-}
+
+    fn record(self: *PrefixSnap, buf: []const u8) void {
+        const n = buf.len;
+        self.checked = n;
+        if (n == 0) return;
+        if (n <= 64) {
+            @memcpy(self.small[0..n], buf);
+        } else {
+            const mid_at = n / 2 - 8;
+            @memcpy(&self.head, buf[0..16]);
+            @memcpy(&self.mid, buf[mid_at..][0..16]);
+            @memcpy(&self.tail, buf[n - 16 .. n]);
+        }
+    }
+};
+
+/// Incremental state for `MarkupCut.sendable` / `MarkupCut.thoughtSendable`: avoids O(N^2) per-token rescans of
+/// `unsent` when text is held back on an unpaired backtick or pending opener.
+const MarkupSendScan = struct {
+    snap: PrefixSnap = .{},
+    reading: Reading = .text,
+    is_thought: bool = false,
+    span: CodeSpan = .{},
+    has_markup_trigger: bool = false,
+    has_generic_tool: bool = false,
+    func_held: bool = false,
+    invoke_held: bool = false,
+    has_bare_invoke: bool = false,
+    last_invoke_pos: usize = 0,
+    last_trigger_pos: usize = 0,
+    last_scan: tool_reading.MarkupScan = .none,
+    scan_valid: bool = false,
+    cached_wait_ret: usize = 0,
+    cached_cut_ret: ?usize = null,
+
+    const overlap: usize = 24;
+
+    fn reset(self: *MarkupSendScan, reading: Reading, is_thought: bool) void {
+        self.* = .{ .reading = reading, .is_thought = is_thought };
+    }
+
+    fn scanWindow(self: *MarkupSendScan, unsent: []const u8, from: usize, new_from: usize) struct { saw_lt: bool, saw_span_char: bool, saw_generic_char: bool, saw_invoke_attr: bool } {
+        const new_bytes = unsent[new_from..];
+        const had_open_run = self.span.run > 0;
+        const saw_span_char = self.span.feedCheck(new_bytes) or (had_open_run and new_bytes.len > 0);
+        var saw_lt = false;
+        const saw_generic_char = self.has_generic_tool and std.mem.indexOfAny(u8, new_bytes, ">{\"") != null;
+        // `invokeReadsAsCall` reads `dsmlAttr(..., "name")` up to 512B after `BARE_INVOKE.invoke`.
+        const saw_invoke_attr = self.has_bare_invoke and new_from < self.last_invoke_pos + 528 and new_bytes.len > 0;
+
+        var pos = from;
+        while (std.mem.indexOfScalarPos(u8, unsent, pos, '<')) |p| {
+            pos = p + 1;
+            saw_lt = true;
+            const rest = unsent[p..];
+            if (rest.len < 2) break;
+            switch (rest[1]) {
+                't' => {
+                    if (std.mem.startsWith(u8, rest, "<tool")) {
+                        const after = p + "<tool".len;
+                        if (after < unsent.len) {
+                            switch (unsent[after]) {
+                                '_', '>', ' ', '\t', '\n' => {
+                                    self.has_markup_trigger = true;
+                                    self.last_trigger_pos = p;
+                                    if (unsent[after] != '_' or std.mem.startsWith(u8, rest, "<tool_request")) {
+                                        self.has_generic_tool = true;
+                                    }
+                                },
+                                else => {},
+                            }
+                        }
+                    }
+                },
+                'f' => {
+                    if (std.mem.startsWith(u8, rest, "<function")) {
+                        const after = p + "<function".len;
+                        if (after < unsent.len) {
+                            if (unsent[after] == '=') {
+                                self.func_held = true;
+                                self.has_markup_trigger = true;
+                                self.last_trigger_pos = p;
+                            } else if (std.mem.startsWith(u8, rest, FUNCTION_CALLS_TAG)) {
+                                self.invoke_held = true;
+                                self.has_markup_trigger = true;
+                                self.last_trigger_pos = p;
+                            }
+                        }
+                    }
+                },
+                'i' => {
+                    if (std.mem.startsWith(u8, rest, BARE_INVOKE.invoke)) {
+                        const after = p + BARE_INVOKE.invoke.len;
+                        if (after < unsent.len and std.ascii.isWhitespace(unsent[after])) {
+                            self.invoke_held = true;
+                            self.has_bare_invoke = true;
+                            self.last_invoke_pos = p;
+                        }
+                        self.has_markup_trigger = true;
+                        self.last_trigger_pos = p;
+                    }
+                },
+                0xef => {
+                    if (std.mem.startsWith(u8, rest, "<｜DSML｜")) {
+                        self.has_markup_trigger = true;
+                        self.last_trigger_pos = p;
+                    }
+                },
+                '/' => {
+                    if (std.mem.startsWith(u8, rest, "</｜DSML｜")) {
+                        self.has_markup_trigger = true;
+                        self.last_trigger_pos = p;
+                    }
+                },
+                else => {},
+            }
+        }
+        return .{ .saw_lt = saw_lt, .saw_span_char = saw_span_char, .saw_generic_char = saw_generic_char, .saw_invoke_attr = saw_invoke_attr };
+    }
+
+    fn pendingTail(self: *const MarkupSendScan, unsent: []const u8) bool {
+        if (self.func_held or self.invoke_held) return true;
+        if (std.mem.endsWith(u8, unsent, "<function") or std.mem.endsWith(u8, unsent, BARE_INVOKE.invoke) or invokeTailHolds(unsent)) return true;
+        const win_start = unsent.len -| 32;
+        var pos = win_start;
+        while (std.mem.indexOfScalarPos(u8, unsent, pos, '<')) |i| {
+            if (tool_reading.openerMayGrow(unsent[i..])) return true;
+            pos = i + 1;
+        }
+        return false;
+    }
+
+    fn settledSpanLen(self: *const MarkupSendScan, unsent_len: usize) usize {
+        return self.span.open orelse (unsent_len - self.span.run);
+    }
+};
+
+/// Independent incremental state for `MarkupCut.thoughtClose` (tracks `think_buf` separately from `unsent`).
+const MarkupCloseScan = struct {
+    snap: PrefixSnap = .{},
+    reading: Reading = .text,
+    style: ThoughtStyle = .any,
+    saw_close_candidate: bool = false,
+    last_null_checked: bool = false,
+    prev_ended_backtick: bool = false,
+
+    const overlap: usize = 16;
+
+    fn reset(self: *MarkupCloseScan, reading: Reading, style: ThoughtStyle) void {
+        self.* = .{ .reading = reading, .style = style };
+    }
+};
 
 /// Where a stream stops sending so the reply ends where the whole reply's cut ends it (`splitThinkBlock`): text that may
 /// open tool markup waits, text before an opener goes, and once one opened in the content nothing more does. A thought
@@ -709,42 +955,120 @@ fn markupPending(unsent: []const u8) bool {
 pub const MarkupCut = struct {
     on: bool = false,
     cut: bool = false,
+    send_scan: MarkupSendScan = .{},
+    close_scan: MarkupCloseScan = .{},
+
+    fn advanceSendScan(self: *MarkupCut, reading: Reading, unsent: []const u8, is_thought: bool) void {
+        if (self.send_scan.reading != reading or self.send_scan.is_thought != is_thought or !self.send_scan.snap.matches(unsent)) {
+            self.send_scan.reset(reading, is_thought);
+        }
+        const new_from = self.send_scan.snap.checked;
+        if (new_from == unsent.len and self.send_scan.scan_valid) return;
+        const from = new_from -| MarkupSendScan.overlap;
+        const ev = self.send_scan.scanWindow(unsent, from, new_from);
+        self.send_scan.snap.record(unsent);
+
+        if (!self.send_scan.has_markup_trigger) {
+            self.send_scan.last_scan = .none;
+            self.send_scan.scan_valid = true;
+            return;
+        }
+        if (is_thought and self.send_scan.cached_cut_ret != null) return;
+        const need_rescan = !self.send_scan.scan_valid or switch (self.send_scan.last_scan) {
+            .cut => ev.saw_lt or ev.saw_span_char or ev.saw_generic_char or ev.saw_invoke_attr,
+            .wait => ev.saw_lt or ev.saw_span_char,
+            .none => ev.saw_lt or ev.saw_generic_char or ev.saw_invoke_attr or (unsent.len <= self.send_scan.last_trigger_pos + 16),
+        };
+        if (!need_rescan) return;
+        self.send_scan.last_scan = tool_reading.markupScanStreaming(reading, unsent);
+        self.send_scan.scan_valid = true;
+        switch (self.send_scan.last_scan) {
+            .cut => |at| {
+                if (is_thought and std.mem.indexOfScalar(u8, unsent[0..at], '<') == null) {
+                    const end = openCodeSpanStart(unsent[0..at]) orelse at;
+                    self.send_scan.cached_cut_ret = std.mem.trimEnd(u8, unsent[0..end], "\n\r\t ").len;
+                }
+            },
+            .wait => |at| {
+                self.send_scan.cached_wait_ret = openCodeSpanStart(unsent[0..at]) orelse 0;
+            },
+            .none => {},
+        }
+    }
 
     /// How many leading bytes of `unsent`, content the stream has not sent, may be sent now.
     pub fn sendable(self: *MarkupCut, reading: Reading, unsent: []const u8) usize {
         if (!self.on) return unsent.len;
         if (self.cut) return 0;
-        switch (tool_reading.markupScanStreaming(reading, unsent)) {
-            .cut => |at| {
+        self.advanceSendScan(reading, unsent, false);
+        const ret: usize = switch (self.send_scan.last_scan) {
+            .cut => |at| blk: {
                 self.cut = true;
-                return std.mem.trimEnd(u8, unsent[0..at], "\n\r\t ").len;
+                break :blk std.mem.trimEnd(u8, unsent[0..at], "\n\r\t ").len;
             },
-            .wait => |at| return openCodeSpanStart(unsent[0..at]) orelse 0,
-            .none => {
-                if (markupPending(unsent)) return 0;
-                // Keep any open inline code span's opening backtick (or growing backtick run) in `unsent` so a
-                // subsequent opener token still sees its opening backtick.
-                return spanSettledLen(unsent);
-            },
-        }
+            .wait => self.send_scan.cached_wait_ret,
+            .none => if (self.send_scan.pendingTail(unsent)) 0 else self.send_scan.settledSpanLen(unsent.len),
+        };
+        // Callers consume `unsent[0..ret]` whenever `ret > 0`, shifting the buffer; invalidate cached state.
+        if (ret > 0) self.send_scan.reset(reading, false);
+        return ret;
     }
 
     /// `sendable` for the text of a thought still open: the text before an opener goes and the rest waits for the
     /// thought's end, which decides whether the opener is markup (`closedThought`, `final`).
-    pub fn thoughtSendable(self: *const MarkupCut, reading: Reading, unsent: []const u8) usize {
+    pub fn thoughtSendable(self: *MarkupCut, reading: Reading, unsent: []const u8) usize {
         if (!self.on) return unsent.len;
+        self.advanceSendScan(reading, unsent, true);
         // A code span the opener stands in waits with it: its backtick says the opener is quoted.
-        switch (tool_reading.markupScanStreaming(reading, unsent)) {
-            .cut => |at| return std.mem.trimEnd(u8, unsent[0 .. openCodeSpanStart(unsent[0..at]) orelse at], "\n\r\t ").len,
-            .wait => |at| return openCodeSpanStart(unsent[0..at]) orelse 0,
-            .none => return if (markupPending(unsent)) 0 else spanSettledLen(unsent),
+        const ret: usize = switch (self.send_scan.last_scan) {
+            .cut => |at| self.send_scan.cached_cut_ret orelse
+                std.mem.trimEnd(u8, unsent[0 .. openCodeSpanStart(unsent[0..at]) orelse at], "\n\r\t ").len,
+            .wait => self.send_scan.cached_wait_ret,
+            .none => if (self.send_scan.pendingTail(unsent)) 0 else self.send_scan.settledSpanLen(unsent.len),
+        };
+        // `ReplyStream.stepUngated` shifts `think_buf` via `consumeThinkPrefix` when `ret > 0`; invalidate both scans.
+        if (ret > 0) {
+            self.send_scan.reset(reading, true);
+            self.close_scan.reset(reading, self.close_scan.style);
         }
+        return ret;
     }
 
     /// The close of the thought `buf` holds, not before the reply's end once a call opener cut it.
-    pub fn thoughtClose(self: *const MarkupCut, reading: Reading, buf: []const u8, over: bool, style: ThoughtStyle) ?ThoughtClose {
+    pub fn thoughtClose(self: *MarkupCut, reading: Reading, buf: []const u8, over: bool, style: ThoughtStyle) ?ThoughtClose {
         if (self.cut and !over) return null;
-        return thoughtCloseStyled(reading, buf, over, style);
+        if (self.close_scan.reading != reading or self.close_scan.style != style or !self.close_scan.snap.matches(buf)) {
+            self.close_scan.reset(reading, style);
+        }
+        const new_from = self.close_scan.snap.checked;
+        const from = new_from -| MarkupCloseScan.overlap;
+        const win = buf[from..];
+        const new_bytes = buf[new_from..];
+        const has_lt_in_win = std.mem.indexOfScalar(u8, win, '<') != null;
+        if (!self.close_scan.saw_close_candidate and has_lt_in_win) {
+            if (style != .channel and std.mem.indexOf(u8, win, "</think") != null) {
+                self.close_scan.saw_close_candidate = true;
+                self.close_scan.last_null_checked = false;
+            } else if (style != .think and reading.readsChannel() and std.mem.indexOf(u8, win, "<channel|>") != null) {
+                self.close_scan.saw_close_candidate = true;
+                self.close_scan.last_null_checked = false;
+            }
+        }
+        const prev_bt = self.close_scan.prev_ended_backtick;
+        self.close_scan.prev_ended_backtick = buf.len > 0 and buf[buf.len - 1] == '`';
+        self.close_scan.snap.record(buf);
+        if (!self.close_scan.saw_close_candidate) return null;
+        if (!over and self.close_scan.last_null_checked and !prev_bt and !has_lt_in_win and std.mem.indexOfAny(u8, new_bytes, "`\n") == null) {
+            return null;
+        }
+        const res = thoughtCloseStyled(reading, buf, over, style);
+        if (res != null) {
+            self.close_scan.reset(reading, style);
+            self.send_scan.reset(reading, true);
+        } else {
+            self.close_scan.last_null_checked = !over;
+        }
+        return res;
     }
 
     /// How many leading bytes of `unsent` go when no more text follows: content, or a thought the reply ended inside.
@@ -1740,19 +2064,27 @@ pub fn thinkOpenerPossible(reading: Reading, buf: []const u8) bool {
     return rest.len == 0 or std.mem.startsWith(u8, rest, lead) or std.mem.startsWith(u8, lead, rest);
 }
 
+const partial_think_open_last_byte: [256]bool = blk: {
+    var lut: [256]bool = @splat(false);
+    for ([_][]const u8{ "<|channel>thought", "<think>" }) |tag| {
+        for (tag[0 .. tag.len - 1]) |b| lut[b] = true;
+    }
+    break :blk lut;
+};
+
 pub fn endsWithPartialThinkOpen(reading: Reading, buf: []const u8) bool {
     // Token readings emit think openers as one special token and never open Gemma channels.
     if (reading != .text) return false;
-    const tags = [_][]const u8{ "<|channel>thought", "<think>" };
-    for (tags) |tag| {
-        // Strictly-partial prefixes only — a COMPLETE opener in the buffer is
-        // the caller's contains-check's job; ours is the growing tail.
-        var l = @min(buf.len, tag.len - 1);
-        while (l > 0) : (l -= 1) {
-            if (std.mem.endsWith(u8, buf, tag[0..l])) return true;
-        }
-    }
-    return false;
+    if (buf.len == 0 or !partial_think_open_last_byte[buf[buf.len - 1]]) return false;
+    const win_start = buf.len -| ("<|channel>thought".len - 1);
+    const rel = std.mem.lastIndexOfScalar(u8, buf[win_start..], '<') orelse return false;
+    const tail = buf[win_start + rel ..];
+    if (tail.len == 1) return true;
+    return switch (tail[1]) {
+        '|' => tail.len < "<|channel>thought".len and std.mem.startsWith(u8, "<|channel>thought", tail),
+        't' => tail.len < "<think>".len and std.mem.startsWith(u8, "<think>", tail),
+        else => false,
+    };
 }
 
 /// Streaming-only: should the chat-completion SSE path defer flushing
@@ -1763,10 +2095,9 @@ pub fn endsWithPartialThinkOpen(reading: Reading, buf: []const u8) bool {
 ///     (`>`, ` `, `\t`, `\n`, `_`) somewhere — that's any of the
 ///     accepted families: `<tool>`, `<tool …>`, `<tool_call…>`, `<tool_calls…>`,
 ///     `<tool_request…>`, `<tool_requests…>` (mirrors `parseToolCalls`).
-///   * `functionOpenerHoldsForTools(buf)` — a bare Hermes `<function=` opener
-///     (or truncated `<function` that may still grow into `<function=` or
-///     `<function_calls>`). `<functional`, `<function>` and `<function foo>`
-///     keep flowing.
+///   * A bare Hermes `<function=` opener (or truncated `<function` that may still
+///     grow into `<function=` or `<function_calls>`). `<functional`, `<function>`
+///     and `<function foo>` keep flowing.
 ///   * `buf[0] == '{'` and `buf` contains `"name"` (raw JSON tool-call shape).
 ///   * `buf` ends with a partial prefix that could grow into one of the above
 ///     in the next token (`<`, `<t`, `<to`, `<too`, `<tool`, `<f`…`<function`,
@@ -1780,50 +2111,34 @@ pub fn streamShouldBufferForTools(reading: Reading, buf: []const u8) bool {
     return streamShouldBufferForToolsScan(buf, &scan);
 }
 
-/// Trailing partial prefixes — the next streamed token could complete any
-/// of these into a real tool open.
-fn toolTailHolds(buf: []const u8) bool {
-    const tail_prefixes = [_][]const u8{
-        "<",       "<t",       "<to",        "<too",  "<tool",
-        // Bare Hermes `<function=` and `<function_calls>` prefix ladder.
-        "<f",      "<fu",      "<fun",       "<func", "<funct",
-        "<functi", "<functio", "<function",
-        // DSML fullwidth-bar prefixes (`｜` = 3 bytes; cover mid-codepoint
-        // splits too in case the tokenizer spells the marker in pieces)
-         "<\xef", "<\xef\xbd",
-        "<｜",
-        "<｜D",
-        "<｜DS",
-        "<｜DSM",
-        "<｜DSML",
-        "<｜DSML\xef",
-        "<｜DSML\xef\xbd",
-        "</",      "</\xef",   "</\xef\xbd",
-        "</｜",
-        "</｜D",
-        "</｜DS",
-        "</｜DSM",
-        "</｜DSML",
-        "</｜DSML\xef",
-        "</｜DSML\xef\xbd",
-    };
-    for (tail_prefixes) |p| {
-        if (std.mem.endsWith(u8, buf, p)) return true;
-    }
-    return false;
-}
+const tool_or_invoke_tail_last_byte: [256]bool = blk: {
+    var lut: [256]bool = @splat(false);
+    lut['<'] = true;
+    for ("<tool"[1..]) |b| lut[b] = true;
+    for (FUNCTION_CALLS_TAG[1 .. FUNCTION_CALLS_TAG.len - 1]) |b| lut[b] = true;
+    for (BARE_INVOKE.invoke[1 .. BARE_INVOKE.invoke.len - 1]) |b| lut[b] = true;
+    for ("<｜DSML｜"[1 .. "<｜DSML｜".len - 1]) |b| lut[b] = true;
+    for ("</｜DSML｜"[1 .. "</｜DSML｜".len - 1]) |b| lut[b] = true;
+    break :blk lut;
+};
 
-/// Streaming-only: does a bare `<function=` opener (or unresolved `<function` at
-/// buffer end) anywhere in `buf` still hold?
-fn functionOpenerHoldsForTools(buf: []const u8) bool {
-    var scan: usize = 0;
-    while (std.mem.indexOf(u8, buf[scan..], "<function")) |rel| {
-        const after = scan + rel + "<function".len;
-        if (after >= buf.len) return true;
-        if (buf[after] == '=') return true;
-        scan = after;
-    }
-    return false;
+/// Single-lookup trailing partial prefix check combining tool and invoke openers (`<tool`, `<function` /
+/// `<function_calls>`, `<invoke`, `<｜DSML｜`, `</｜DSML｜`).
+fn toolOrInvokeTailHolds(buf: []const u8) bool {
+    if (buf.len == 0 or !tool_or_invoke_tail_last_byte[buf[buf.len - 1]]) return false;
+    const win_start = buf.len -| (FUNCTION_CALLS_TAG.len - 1);
+    const rel = std.mem.lastIndexOfScalar(u8, buf[win_start..], '<') orelse return false;
+    const tail = buf[win_start + rel ..];
+    if (tail.len == 1) return true;
+    return switch (tail[1]) {
+        't' => tail.len <= "<tool".len and std.mem.startsWith(u8, "<tool", tail),
+        // `"<function"` is a strict prefix of `FUNCTION_CALLS_TAG`, so one check covers both ladders.
+        'f' => tail.len < FUNCTION_CALLS_TAG.len and std.mem.startsWith(u8, FUNCTION_CALLS_TAG, tail),
+        'i' => tail.len < BARE_INVOKE.invoke.len and std.mem.startsWith(u8, BARE_INVOKE.invoke, tail),
+        0xef => tail.len < "<｜DSML｜".len and std.mem.startsWith(u8, "<｜DSML｜", tail),
+        '/' => tail.len < "</｜DSML｜".len and std.mem.startsWith(u8, "</｜DSML｜", tail),
+        else => false,
+    };
 }
 
 /// `streamShouldBufferForTools` kept over a growing buffer, so a token costs its own bytes plus a marker's
@@ -1969,7 +2284,7 @@ pub const ToolHoldScan = struct {
 pub fn streamShouldBufferForToolsScan(buf: []const u8, scan: *ToolHoldScan) bool {
     if (buf.len < scan.checked) scan.reset();
     scan.advance(buf);
-    return scan.held or scan.pending or toolTailHolds(buf) or invokeTailHolds(buf);
+    return scan.held or scan.pending or toolOrInvokeTailHolds(buf);
 }
 
 /// Streaming-only: what should a tools-enabled SSE path do with the buffered
@@ -2042,6 +2357,9 @@ pub const ThinkScan = struct {
     /// was real at token N is payload at token N+k. With no call opener the close is
     /// stable and latching is exact.
     saw_tool_marker: bool = false,
+    /// Latest `<function` / `<invoke` opener whose 256B `name=` window is still active, or null.
+    /// Avoids a 256B 6-pass lookback on every token when no attribute opener is nearby.
+    last_attr_opener: ?usize = null,
     /// Whether an initial thought may close from byte 0 (`(enable_thinking or prompt_opened_think) and !think_closed`).
     /// When false, only a closer after an opener in the buffer closes a thought, so stray closers in prose never latch.
     initial_thought: bool = false,
@@ -2145,8 +2463,8 @@ pub const ThinkScan = struct {
                         self.saw_channel_close = true;
                 };
             }
-            // An opener's `name=` may arrive a token after its `<function`: judge it with the bytes it can straddle.
-            if (!self.saw_tool_marker and hasCallMarker(self.reading, buf, from -| 256)) self.saw_tool_marker = true;
+            // Scan only `buf[from..]` (16B overlap) plus any active `last_attr_opener` 256B `name=` window.
+            if (!self.saw_tool_marker) self.scanCallMarkers(buf, from);
             self.followSpan(buf);
             // The open scan takes the FULL buffer with a start offset: it
             // consults nothing before the match, but a windowed slice would
@@ -2198,6 +2516,83 @@ pub const ThinkScan = struct {
             return;
         }
     }
+    /// Single-pass '<'-anchored call-marker check over `buf[start..]` plus any active `last_attr_opener` 256B window.
+    /// Enforces `<tool` follow-byte validation (`>`, ` `, `\t`, `\n`, `_`) so prose `<toolkit>`/`<toolbar>` never
+    /// false-latches `saw_tool_marker` into O(N^2) rescans.
+    fn scanCallMarkers(self: *ThinkScan, buf: []const u8, start: usize) void {
+        if (self.last_attr_opener) |op| {
+            const win_end = @min(buf.len, op + 256);
+            const scan_start = @max(op, self.checked_upto -| 4);
+            if (scan_start < win_end and std.mem.indexOf(u8, buf[scan_start..win_end], "name=") != null) {
+                self.saw_tool_marker = true;
+                return;
+            }
+            if (buf.len >= op + 256) self.last_attr_opener = null;
+        }
+        var pos = start;
+        while (std.mem.indexOfScalarPos(u8, buf, pos, '<')) |p| {
+            pos = p + 1;
+            const rest = buf[p..];
+            if (rest.len < 2) break;
+            switch (rest[1]) {
+                't' => {
+                    if (std.mem.startsWith(u8, rest, "<tool")) {
+                        const after = p + "<tool".len;
+                        // Truncated tail `<tool` waits for the next token's follow byte (covered by 16B overlap)
+                        // rather than permanently latching `saw_tool_marker`.
+                        if (after < buf.len) {
+                            const valid_follow = switch (buf[after]) {
+                                '>', ' ', '\t', '\n', '_' => true,
+                                else => false,
+                            };
+                            if (valid_follow and !spelledTokenOpenerOrPrefix(self.reading, buf, p)) {
+                                self.saw_tool_marker = true;
+                                return;
+                            }
+                        }
+                    }
+                },
+                '|' => {
+                    if (std.mem.startsWith(u8, rest, "<|tool")) {
+                        self.saw_tool_marker = true;
+                        return;
+                    }
+                },
+                0xef => {
+                    if (std.mem.startsWith(u8, rest, "<｜DSML")) {
+                        self.saw_tool_marker = true;
+                        return;
+                    }
+                },
+                'f' => {
+                    if (std.mem.startsWith(u8, rest, "<function")) {
+                        const after = p + "<function".len;
+                        if (after < buf.len and buf[after] == '=') {
+                            self.saw_tool_marker = true;
+                            return;
+                        }
+                        const win_end = @min(buf.len, p + 256);
+                        if (std.mem.indexOf(u8, buf[p..win_end], "name=") != null) {
+                            self.saw_tool_marker = true;
+                            return;
+                        }
+                        if (buf.len < p + 256) self.last_attr_opener = p;
+                    }
+                },
+                'i' => {
+                    if (std.mem.startsWith(u8, rest, "<invoke")) {
+                        const win_end = @min(buf.len, p + 256);
+                        if (std.mem.indexOf(u8, buf[p..win_end], "name=") != null) {
+                            self.saw_tool_marker = true;
+                            return;
+                        }
+                        if (buf.len < p + 256) self.last_attr_opener = p;
+                    }
+                },
+                else => {},
+            }
+        }
+    }
 };
 
 /// Whether the `<tool` at `p` is a token opener (`<tool_call…`) that plain pieces spell: text in the `.call_token`
@@ -2213,22 +2608,6 @@ fn spelledTokenOpenerOrPrefix(reading: Reading, buf: []const u8, p: usize) bool 
     if (reading != .call_token or leadLenBefore(buf, p) != 0) return false;
     const rest = buf[p..];
     return std.mem.startsWith(u8, rest, "<tool_call") or std.mem.startsWith(u8, "<tool_call", rest);
-}
-
-/// Whether `buf[start..]` holds the start of a call opener of any family (`tool_reading.families`): `<function foo>` and
-/// `<invoke>` with no name attribute near by never open a call.
-fn hasCallMarker(reading: Reading, buf: []const u8, start: usize) bool {
-    var tool: usize = start;
-    while (std.mem.indexOfPos(u8, buf, tool, "<tool")) |p| : (tool = p + 1) if (!spelledTokenOpenerOrPrefix(reading, buf, p)) return true;
-    const win = buf[start..];
-    inline for (.{ "<|tool", "<function=", "<｜DSML" }) |m| if (std.mem.indexOf(u8, win, m) != null) return true;
-    inline for (.{ "<function", "<invoke" }) |m| {
-        var from: usize = 0;
-        while (std.mem.indexOfPos(u8, win, from, m)) |p| : (from = p + m.len) {
-            if (std.mem.indexOf(u8, win[p..@min(win.len, p + 256)], "name=") != null) return true;
-        }
-    }
-    return false;
 }
 
 /// The settled reasoning of a thought still open on a tools stream, or null when it must wait for
@@ -2602,4 +2981,6 @@ const self_mod = @This();
 
 pub const test_hooks = if (builtin.is_test) struct {
     pub const indexOfThinkOpenTag = self_mod.indexOfThinkOpenTag;
+    pub const toolOrInvokeTailHolds = self_mod.toolOrInvokeTailHolds;
+    pub const invokeTailHolds = self_mod.invokeTailHolds;
 } else struct {};
