@@ -3002,3 +3002,140 @@ test "jaccl: RingGroup teardown drains sends and destroys QPs/CQs before deregis
         try t.expectEqual(@as(usize, 2), st.pds_freed);
     }
 }
+
+test "jaccl: TcpSideChannel sets SO_NOSIGPIPE and returns JacclTcpError on peer RST instead of SIGPIPE" {
+    const t = std.testing;
+    const a = t.allocator;
+
+    const probe = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
+    try t.expect(probe >= 0);
+    const one: c_int = 1;
+    _ = c.setsockopt(probe, c.SOL_SOCKET, c.SO_REUSEADDR, &one, @sizeOf(c_int));
+    var sa: c.struct_sockaddr_in = std.mem.zeroes(c.struct_sockaddr_in);
+    sa.sin_len = @sizeOf(c.struct_sockaddr_in);
+    sa.sin_family = c.AF_INET;
+    sa.sin_addr.s_addr = std.mem.nativeToBig(u32, 0x7f000001);
+    sa.sin_port = 0;
+    try t.expectEqual(@as(c_int, 0), c.bind(probe, @ptrCast(&sa), @sizeOf(c.struct_sockaddr_in)));
+    var sa_len: c.socklen_t = @sizeOf(c.struct_sockaddr_in);
+    try t.expectEqual(@as(c_int, 0), c.getsockname(probe, @ptrCast(&sa), &sa_len));
+    const port = std.mem.bigToNative(u16, sa.sin_port);
+    _ = c.close(probe);
+
+    const addr_str = try std.fmt.allocPrint(a, "127.0.0.1:{d}", .{port});
+    defer a.free(addr_str);
+
+    const PeerCtx = struct {
+        addr: []const u8,
+        nosigpipe_val: c_int = 0,
+        allgather_err: ?anyerror = null,
+        err: ?anyerror = null,
+        pub fn run(ctx: *@This()) void {
+            var sc = TcpSideChannel.init(std.heap.c_allocator, 1, 2, ctx.addr, 10_000) catch |e| {
+                ctx.err = e;
+                return;
+            };
+            defer sc.deinit();
+            if (comptime @import("builtin").os.tag.isDarwin()) {
+                var opt_len: std.posix.socklen_t = @sizeOf(c_int);
+                _ = std.posix.system.getsockopt(sc.sockets[0], std.posix.SOL.SOCKET, std.posix.SO.NOSIGPIPE, @ptrCast(&ctx.nosigpipe_val), &opt_len);
+            }
+            // Wait until rank 0's RST has been delivered to this socket so `tcpSendAll`
+            // inside `allGather` is guaranteed to write into a reset peer (EPIPE / ECONNRESET).
+            var pfd = [_]c.struct_pollfd{.{ .fd = sc.sockets[0], .events = c.POLLIN, .revents = 0 }};
+            _ = c.poll(&pfd, 1, 2000);
+            // Rank 1's allGather calls `tcpSendAll` first; without SO_NOSIGPIPE, writing
+            // to a peer-reset socket raises SIGPIPE (exit 141) instead of returning JacclTcpError.
+            const val: u32 = 0xCAFE_BABE;
+            var out: [8]u8 = undefined;
+            for (0..4) |_| {
+                if (sc.allGather(std.mem.asBytes(&val), &out)) |_| {
+                    continue;
+                } else |e| {
+                    ctx.allgather_err = e;
+                    break;
+                }
+            }
+        }
+    };
+
+    var pctx: PeerCtx = .{ .addr = addr_str };
+    const th = try std.Thread.spawn(.{}, PeerCtx.run, .{&pctx});
+    var sc0 = try TcpSideChannel.init(a, 0, 2, addr_str, 10_000);
+    if (comptime @import("builtin").os.tag.isDarwin()) {
+        var opt_val: c_int = 0;
+        var opt_len: std.posix.socklen_t = @sizeOf(c_int);
+        _ = std.posix.system.getsockopt(sc0.sockets[0], std.posix.SOL.SOCKET, std.posix.SO.NOSIGPIPE, @ptrCast(&opt_val), &opt_len);
+        try t.expect(opt_val != 0);
+    }
+    // Abort rank 0's peer socket with TCP RST (SO_LINGER 0) so rank 1's send hits EPIPE/ECONNRESET.
+    const linger = c.struct_linger{ .l_onoff = 1, .l_linger = 0 };
+    _ = c.setsockopt(sc0.sockets[0], c.SOL_SOCKET, c.SO_LINGER, &linger, @sizeOf(c.struct_linger));
+    sc0.deinit();
+
+    th.join();
+    try t.expect(pctx.err == null);
+    if (comptime @import("builtin").os.tag.isDarwin()) {
+        try t.expect(pctx.nosigpipe_val != 0);
+    }
+    try t.expectEqual(@as(?anyerror, error.JacclTcpError), pctx.allgather_err);
+}
+
+test "jaccl: broadcastVia uses identical collective wire schedule regardless of rank-local buffer alignment" {
+    const t = std.testing;
+    const MockCollective = struct {
+        const Hub = @This();
+        peer_bufs: [2][]u8,
+        calls: [2]usize = .{ 0, 0 },
+        last_bytes: [2]usize = .{ 0, 0 },
+        last_dt: [2]?DType = .{ null, null },
+
+        const RankView = struct {
+            hub: *Hub,
+            rank: usize,
+            pub fn allSum(self: *@This(), dt: DType, in_ptr: [*]const u8, out_ptr: [*]u8, count: usize) !void {
+                self.hub.calls[self.rank] += 1;
+                self.hub.last_bytes[self.rank] = count * dt.elemBytes();
+                self.hub.last_dt[self.rank] = dt;
+                @memcpy(self.hub.peer_bufs[self.rank][0 .. count * dt.elemBytes()], in_ptr[0 .. count * dt.elemBytes()]);
+                // Simulate symmetric byte-wise sum across rank 0 + rank 1 once both ranks have entered.
+                if (self.hub.calls[0] == self.hub.calls[1]) {
+                    try t.expectEqual(self.hub.last_bytes[0], self.hub.last_bytes[1]);
+                    try t.expectEqual(self.hub.last_dt[0], self.hub.last_dt[1]);
+                    for (0..count * dt.elemBytes()) |i| {
+                        const sum = self.hub.peer_bufs[0][i] +% self.hub.peer_bufs[1][i];
+                        self.hub.peer_bufs[0][i] = sum;
+                        self.hub.peer_bufs[1][i] = sum;
+                    }
+                    @memcpy(out_ptr[0 .. count * dt.elemBytes()], self.hub.peer_bufs[self.rank][0 .. count * dt.elemBytes()]);
+                }
+            }
+        };
+    };
+
+    for ([_]usize{ 8192, 8195 }) |payload_len| {
+        var aligned_storage: [8200]u8 align(8) = undefined;
+        var unaligned_storage: [8204]u8 align(8) = undefined;
+        var scratch0: [8200]u8 = undefined;
+        var scratch1: [8200]u8 = undefined;
+
+        const buf0 = aligned_storage[0..payload_len]; // 8-byte aligned
+        const buf1 = unaligned_storage[1..][0..payload_len]; // 1-byte misaligned
+        for (buf0, 0..) |*b, i| b.* = @truncate((i *% 37) +% 11);
+        @memset(buf1, 0xEE);
+
+        var hub = MockCollective{ .peer_bufs = .{ scratch0[0..payload_len], scratch1[0..payload_len] } };
+        var r0 = MockCollective.RankView{ .hub = &hub, .rank = 0 };
+        var r1 = MockCollective.RankView{ .hub = &hub, .rank = 1 };
+
+        try JacclGroup.broadcastVia(MockCollective.RankView, &r0, 0, buf0.ptr, payload_len, 0);
+        try JacclGroup.broadcastVia(MockCollective.RankView, &r1, 1, buf1.ptr, payload_len, 0);
+
+        // Both ranks issued exactly ONE collective of identical wire byte length (no alignment-dependent 4 KiB chunk split).
+        try t.expectEqual(@as(usize, 1), hub.calls[0]);
+        try t.expectEqual(@as(usize, 1), hub.calls[1]);
+        try t.expectEqual(payload_len, hub.last_bytes[0]);
+        try t.expectEqual(payload_len, hub.last_bytes[1]);
+        try t.expectEqualSlices(u8, buf0, buf1);
+    }
+}

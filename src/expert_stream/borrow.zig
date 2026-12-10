@@ -95,25 +95,32 @@ pub fn BorrowFor(comptime Deps: type) type {
         }
 
         /// A resident pack makes the union workspace for its released layers, sized for the widest of all of them.
-        fn ensureUnion(self: *Engine) !void {
-            return ensureUnionFrom(self, self.borrow_from);
-        }
-
         fn ensureUnionFrom(self: *Engine, from: u16) !void {
-            if (self.grouped_union.len != 0) return;
-            var widest: ?*const GroupedLayer = null;
-            for (self.layers) |*layer| if (layer.grouped) |g| {
-                widest = g;
+            const created_slabs = self.grouped_union.len == 0;
+            if (created_slabs) {
+                var widest: ?*const GroupedLayer = null;
+                for (self.layers) |*layer| if (layer.grouped) |g| {
+                    widest = g;
+                };
+                const shape = widest orelse return error.ExpertLayerNotGrouped;
+                self.grouped_union = try slabs_mod.createGroupedSlabs(self.allocator, shape, null, self.geometry.kept(), self.s, self.union_elems);
+            }
+            errdefer if (created_slabs) dropUnion(self);
+            var newly_built: std.ArrayList(u16) = .empty;
+            defer newly_built.deinit(self.allocator);
+            errdefer if (!created_slabs) {
+                for (newly_built.items) |li| self.layers[li].grouped.?.union_ragged.deinit();
             };
-            const shape = widest orelse return error.ExpertLayerNotGrouped;
-            self.grouped_union = try slabs_mod.createGroupedSlabs(self.allocator, shape, null, self.geometry.kept(), self.s, self.union_elems);
-            errdefer dropUnion(self);
             var pool_buf: [quant.rate_group_limit]rate_groups_pool = undefined;
             const start: usize = @min(@as(usize, from), self.layers.len);
-            for (self.layers[start..]) |*layer| if (layer.grouped) |g| {
+            for (self.layers[start..], start..) |*layer, li| {
+                const g = layer.grouped orelse continue;
+                if (g.union_ragged.meta.ctx != null) continue;
+                if (!created_slabs) try newly_built.ensureUnusedCapacity(self.allocator, 1);
                 g.union_ragged = try Ragged.initPoolsAligned(self.s, g.hidden, g.inter, g.pools(true, &pool_buf), g.alignWords(), slabs_mod.slabTriple(self.grouped_union, 0), slabs_mod.slabTriple(self.grouped_union, 1), slabs_mod.slabTriple(self.grouped_union, 2));
                 g.union_ragged.tile_major = g.tile_major;
-            };
+                if (!created_slabs) newly_built.appendAssumeCapacity(@intCast(li));
+            }
         }
 
         pub fn dropUnion(self: *Engine) void {
@@ -160,6 +167,7 @@ pub fn BorrowFor(comptime Deps: type) type {
             self.prefetchWait(li);
             const layer = &self.layers[li];
             const gl = layer.grouped orelse return error.ExpertLayerNotGrouped;
+            if (layer.aliased) return error.ExpertLayerAliased;
             if (layer.borrowed) return 0;
             self.drainPendingReaders();
             _ = mlx.mlx_synchronize(self.s);
@@ -179,7 +187,7 @@ pub fn BorrowFor(comptime Deps: type) type {
             layer.lent = freed;
             defer publishBorrowable(self);
             // Released first, so the workspace comes out of the pool it replaces; without one the layer takes its pool back.
-            ensureUnion(self) catch |e| {
+            ensureUnionFrom(self, @min(self.borrow_from, li)) catch |e| {
                 restoreLayer(self, li) catch |re| log.err("[expert-stream] layer {d} stays released with no union workspace until the next forward: {s}\n", .{ li, @errorName(re) });
                 return e;
             };
@@ -189,11 +197,18 @@ pub fn BorrowFor(comptime Deps: type) type {
         /// A released layer reads its picks through the union workspace. One left without it (a release whose take-back
         /// failed too) gets the workspace, else its pool back; when neither can be made the forward is refused.
         pub fn healReleased(self: *Engine) !void {
-            if (self.grouped_union.len != 0) return;
-            for (self.layers) |*layer| {
-                if (layer.borrowed) break;
-            } else return;
-            if (ensureUnion(self)) |_| {
+            var min_borrowed: ?u16 = null;
+            var needs_union = self.grouped_union.len == 0;
+            for (self.layers, 0..) |*layer, li| {
+                if (!layer.borrowed) continue;
+                if (min_borrowed == null) min_borrowed = @intCast(li);
+                if (layer.grouped) |gl| if (gl.union_ragged.meta.ctx == null) {
+                    needs_union = true;
+                };
+            }
+            const first_borrowed = min_borrowed orelse return;
+            if (!needs_union) return;
+            if (ensureUnionFrom(self, @min(self.borrow_from, first_borrowed))) |_| {
                 publishBorrowable(self);
                 return;
             } else |union_err| for (self.layers, 0..) |*layer, li| {
@@ -233,6 +248,7 @@ pub fn BorrowFor(comptime Deps: type) type {
             self.prefetchWait(li);
             const layer = &self.layers[li];
             const gl = layer.grouped orelse return error.ExpertLayerNotGrouped;
+            if (layer.aliased) return error.ExpertLayerAliased;
             if (!layer.borrowed) return;
             try rebuildPool(self, layer, gl);
             errdefer {
@@ -247,7 +263,7 @@ pub fn BorrowFor(comptime Deps: type) type {
                 const stats = layer.stats;
                 defer layer.stats = stats;
                 var prepared = try self.prepareHost(li, layer.saved);
-                prepared.deinit();
+                prepared.deinitImmediate();
             }
             if (self.plan.resident or self.layerAllKeptReady(li)) try Deps.buildResidentMap(self, li);
             self.allocator.free(layer.saved);
@@ -366,7 +382,7 @@ pub fn BorrowFor(comptime Deps: type) type {
                     const stats = layer.stats;
                     defer layer.stats = stats;
                     var prepared = try self.prepareHost(@intCast(li), layer.saved);
-                    prepared.deinit();
+                    prepared.deinitImmediate();
                     self.allocator.free(layer.saved);
                     layer.saved = &.{};
                 }
@@ -489,7 +505,7 @@ pub fn BorrowFor(comptime Deps: type) type {
                     defer layer.stats = stats;
                     if (self.prepareHost(entry.layer_index, layer.saved)) |prepared_val| {
                         var prepared = prepared_val;
-                        prepared.deinit();
+                        prepared.deinitImmediate();
                     } else |e| {
                         refilled = false;
                         log.warn("[expert-stream] layer {d} warm refill after unaliasToOwnedPools failed ({s}); experts will load on demand\n", .{ entry.layer_index, @errorName(e) });

@@ -537,7 +537,7 @@ pub fn BulkFor(comptime Engine: type) type {
                 const saved_stats = layer.stats;
                 defer layer.stats = saved_stats;
                 var prepared = try self.prepareHost(@intCast(layer_index), picks);
-                prepared.deinit();
+                prepared.deinitImmediate();
             }
             try preloadKeptScales(self);
             try buildFullLayerResidentMaps(self);
@@ -576,7 +576,7 @@ pub fn BulkFor(comptime Engine: type) type {
                     next += 1;
                 }
                 var prepared = try self.prepareHost(@intCast(li), all);
-                prepared.deinit();
+                prepared.deinitImmediate();
                 try buildResidentMap(self, @intCast(li));
             }
             const ms: u64 = @intCast(@divTrunc(t0.untilNow(io, .awake).nanoseconds, std.time.ns_per_ms));

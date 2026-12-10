@@ -362,9 +362,9 @@ pub const AliasTransaction = struct {
         }
 
         pub fn ensureUnion(self: *Install, from: u16) !void {
-            if (self.union_hooks.has_union(self.union_hooks.ctx)) return;
+            const had_union = self.union_hooks.has_union(self.union_hooks.ctx);
             try self.union_hooks.ensure_union_from(self.union_hooks.ctx, from);
-            self.created_union = true;
+            if (!had_union) self.created_union = true;
         }
 
         pub fn stageLayer(self: *Install, li: u16, gl: *GroupedLayer, tail: []align(io_mod.align_bytes) u8, offset: usize) !usize {

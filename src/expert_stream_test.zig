@@ -3367,3 +3367,162 @@ test "expert stream: the bounce bill covers the default serving pool and the pre
     const opts: Options = .{};
     try std.testing.expect((opts.io_workers + FILL_WORKERS) * opts.bounce_size <= plan_mod.BOUNCE_BYTES);
 }
+
+test "expert stream: CPU-only refill paths (probeReadRate, restoreLayer, releaseAliasLease, warmCache) release slab leases immediately" {
+    const t = std.testing;
+    var fx: OneSlotPools = undefined;
+    try fx.open(t.allocator);
+    defer fx.close();
+    const eng = &fx.eng;
+
+    // 1. probeReadRate must leave zero pending deferred reader leases so Prefetcher never hits SlabLeased.
+    _ = try eng.probeReadRate();
+    try t.expectEqual(@as(usize, 0), eng.pendingReaders());
+    for ([_]u16{ 1, 2 }) |li| {
+        for (eng.layers[li].slabs) |op| {
+            try t.expect(op.slab.?.stateOf() != .leased);
+        }
+    }
+
+    // 2. Non-resident restoreLayer refills layer 1 via prepareHost and must leave zero pending leases.
+    {
+        var p = try eng.prepareHost(1, &.{ 0, 2 });
+        p.deinitImmediate();
+    }
+    _ = try eng.borrowLayer(1);
+    try eng.restoreLayer(1);
+    try t.expectEqual(@as(usize, 0), eng.pendingReaders());
+    for (eng.layers[1].slabs) |op| {
+        try t.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
+    }
+
+    // 3. warmCache fallback loop (when bulk fill is unavailable) must leave zero pending leases.
+    eng.layers[1].grouped.?.resetCaches();
+    eng.layers[2].grouped.?.resetCaches();
+    const saved_io = eng.io_pool;
+    eng.io_pool = null;
+    defer eng.io_pool = saved_io;
+    try eng.warmCache();
+    eng.io_pool = saved_io;
+    try t.expectEqual(@as(usize, 0), eng.pendingReaders());
+    for ([_]u16{ 1, 2 }) |li| {
+        for (eng.layers[li].slabs) |op| {
+            try t.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
+        }
+    }
+
+    // 4. releaseAliasLease refills aliased layers and must leave zero pending leases.
+    const plan = eng.aliasPlan(1, null);
+    const tail_bytes = std.mem.alignForward(usize, @intCast(plan.total_bytes), io_mod.align_bytes);
+    const tail_raw = try std.posix.mmap(
+        null,
+        tail_bytes,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+        -1,
+        0,
+    );
+    defer std.posix.munmap(tail_raw);
+    const tail: []align(io_mod.align_bytes) u8 = @alignCast(tail_raw);
+    try t.expectEqual(@as(usize, 2), try eng.installAliasedLayers(1, tail));
+    eng.layers[1].borrowed = true;
+    eng.layers[1].saved = try t.allocator.dupe(u16, &.{ 0, 2 });
+    eng.layers[1].grouped.?.resetCaches();
+    try eng.releaseAliasLease();
+    try t.expectEqual(@as(usize, 0), eng.pendingReaders());
+    for (eng.layers[1].slabs) |op| {
+        try t.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
+    }
+    try eng.unaliasToOwnedPools();
+}
+
+test "expert stream: resident ensureUnionFrom initializes union_ragged below borrow_from, expands downward, and guards prepareDry" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeGroupedExl3Fixture(tmp.dir);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = buf[0..try tmp.dir.realPath(t.io, &buf)];
+
+    const geometry: Geometry = .{ .layers = 3, .experts = 4, .hidden = 128, .intermediate = 128, .first_moe_layer = 1, .exl3_n = 48 };
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    // 1. Default borrow_from (maxInt(u16)) on a resident engine: borrowing layer 1 must build layer 1's union_ragged.
+    {
+        var eng = try Engine.initWithOptions(t.allocator, path, geometry, 64 << 20, s, .{ .layout = .exl3_k4 });
+        defer eng.deinit();
+        try t.expect(eng.plan.resident);
+        try t.expectEqual(std.math.maxInt(u16), eng.borrow_from);
+
+        _ = try eng.borrowLayer(1);
+        try t.expect(eng.layers[1].grouped.?.union_ragged.meta.ctx != null);
+        {
+            var prepared = try eng.prepareHost(1, &.{ 0, 2 });
+            defer prepared.deinitImmediate();
+            try t.expect(prepared.ragged != null);
+            try t.expect(prepared.ragged.?.meta.ctx != null);
+            try t.expect(prepared.ragged.?.count > 0);
+        }
+        try eng.restoreLayer(1);
+    }
+
+    // 2. Borrow layer 2 first (building union_ragged only for [2..)), check prepareDry(1, ..., true) refuses
+    //    uninitialized union_ragged, then borrow layer 1 (expanding downward) and verify layer 1 works cleanly.
+    {
+        var eng = try Engine.initWithOptions(t.allocator, path, geometry, 64 << 20, s, .{ .layout = .exl3_k4 });
+        defer eng.deinit();
+        eng.borrow_from = 2;
+
+        _ = try eng.borrowLayer(2);
+        try t.expect(eng.layers[2].grouped.?.union_ragged.meta.ctx != null);
+        try t.expect(eng.layers[1].grouped.?.union_ragged.meta.ctx == null);
+        try t.expectError(error.ExpertDryNoWorkspace, eng.prepareDry(1, &.{0}, true));
+
+        _ = try eng.borrowLayer(1);
+        try t.expect(eng.layers[1].grouped.?.union_ragged.meta.ctx != null);
+        var prepared = try eng.prepareHost(1, &.{0});
+        defer prepared.deinitImmediate();
+        try t.expect(prepared.ragged.?.meta.ctx != null);
+        try t.expect(prepared.ragged.?.count > 0);
+    }
+}
+
+test "expert stream: borrowLayer and restoreLayer refuse aliased layers with ExpertLayerAliased without corrupting state" {
+    const t = std.testing;
+    var fx: OneSlotPools = undefined;
+    try fx.open(t.allocator);
+    defer fx.close();
+    const eng = &fx.eng;
+
+    const plan = eng.aliasPlan(1, null);
+    const tail_bytes = std.mem.alignForward(usize, @intCast(plan.total_bytes), io_mod.align_bytes);
+    const tail_raw = try std.posix.mmap(
+        null,
+        tail_bytes,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+        -1,
+        0,
+    );
+    defer std.posix.munmap(tail_raw);
+    const tail: []align(io_mod.align_bytes) u8 = @alignCast(tail_raw);
+
+    try t.expectEqual(@as(usize, 2), try eng.installAliasedLayers(1, tail));
+    try t.expect(eng.layers[1].aliased);
+
+    // borrowLayer refuses aliased layer and leaves slabs intact.
+    try t.expectError(error.ExpertLayerAliased, eng.borrowLayer(1));
+    try t.expect(eng.layers[1].aliased);
+    try t.expect(!eng.layers[1].borrowed);
+    try t.expectEqual(@as(usize, quant.component_count), eng.layers[1].slabs.len);
+
+    // restoreLayer refuses aliased+borrowed layer without leaking slabs or clearing borrowed.
+    eng.layers[1].borrowed = true;
+    try t.expectError(error.ExpertLayerAliased, eng.restoreLayer(1));
+    try t.expect(eng.layers[1].aliased);
+    try t.expect(eng.layers[1].borrowed);
+    try t.expectEqual(@as(usize, quant.component_count), eng.layers[1].slabs.len);
+    eng.layers[1].borrowed = false;
+    try eng.unaliasToOwnedPools();
+}

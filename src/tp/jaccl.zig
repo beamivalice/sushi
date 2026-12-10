@@ -482,31 +482,16 @@ pub const JacclGroup = struct {
     }
 
     /// Broadcasts `buf[0..bytes]` from `root` to every rank in place.
-    /// Uses zero-and-allSumU32 (in-place when 4-byte aligned & multiple of 4; chunked stack-aligned otherwise)
-    /// so every rank/topology (`mesh` and `ring`, `world_size` 2..8, any byte count) stays symmetric and drop-free.
+    /// Uses symmetric byte-wise zero-and-`allSum(.u8)` across all ranks so the wire schedule
+    /// never depends on rank-local pointer alignment and works identically for every topology
+    /// (`mesh` and `ring`, `world_size` 2..8, any byte count).
     pub fn broadcast(self: *JacclGroup, buf: [*]u8, bytes: usize, root: u32) !void {
+        return broadcastVia(JacclGroup, self, self.rank, buf, bytes, root);
+    }
+
+    pub fn broadcastVia(comptime Group: type, grp: *Group, rank: u32, buf: [*]u8, bytes: usize, root: u32) !void {
         if (bytes == 0) return;
-        if (bytes % 4 == 0 and (@intFromPtr(buf) & 3) == 0) {
-            const words: [*]u32 = @ptrCast(@alignCast(buf));
-            const count = bytes / 4;
-            if (self.rank != root) @memset(words[0..count], 0);
-            try self.allSumU32(words, words, count);
-            return;
-        }
-        var off: usize = 0;
-        var tmp: [1024]u32 = undefined;
-        while (off < bytes) {
-            const chunk_bytes = @min(tmp.len * 4, bytes - off);
-            const n_words = (chunk_bytes + 3) / 4;
-            @memset(tmp[0..n_words], 0);
-            if (self.rank == root) {
-                @memcpy(std.mem.sliceAsBytes(tmp[0..n_words])[0..chunk_bytes], buf[off..][0..chunk_bytes]);
-            }
-            try self.allSumU32(&tmp, &tmp, n_words);
-            if (self.rank != root) {
-                @memcpy(buf[off..][0..chunk_bytes], std.mem.sliceAsBytes(tmp[0..n_words])[0..chunk_bytes]);
-            }
-            off += chunk_bytes;
-        }
+        if (rank != root) @memset(buf[0..bytes], 0);
+        try grp.allSum(.u8, buf, buf, bytes);
     }
 };

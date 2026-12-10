@@ -124,7 +124,7 @@ pub fn PrepareFor(comptime Deps: type) type {
             const remapped = try self.allocator.alloc(u16, occurrences.len);
             errdefer self.allocator.free(remapped);
             if (layer.grouped) |gl| {
-                if (workspace and (self.grouped_union.len == 0 or self.grouped_union.len != layer.slabs.len)) return error.ExpertDryNoWorkspace;
+                if (workspace and (self.grouped_union.len == 0 or self.grouped_union.len != layer.slabs.len or gl.union_ragged.meta.ctx == null)) return error.ExpertDryNoWorkspace;
                 for (occurrences, remapped) |expert, *d| {
                     const g = gl.groups.groupOf(expert);
                     d.* = @intCast(if (workspace) gl.union_base[g] else gl.slot_base[g]);
@@ -426,7 +426,7 @@ pub fn PrepareFor(comptime Deps: type) type {
         fn prepareBorrowed(self: *Engine, layer_index: u16, gl: *GroupedLayer, occurrences: []const u16) !Prepared {
             const layer = &self.layers[layer_index];
             const n = quant.component_count;
-            if (self.grouped_union.len != n) return error.MissingExpertSlab;
+            if (self.grouped_union.len != n or gl.union_ragged.meta.ctx == null) return error.MissingExpertSlab;
             for (occurrences) |expert| if (expert >= self.geometry.experts) return error.ExpertOutOfRange;
             try self.route_scratch.begin(self.allocator, occurrences.len, self.geometry.experts);
             defer self.route_scratch.end();

@@ -120,6 +120,15 @@ pub const Prepared = struct {
         return self.quant_raw[@backingInt(c)];
     }
 
+    /// Releases all held slab leases immediately (retiring them to `.reclaimable`) instead of
+    /// deferring them into `Engine.pending`. Use on synchronous CPU-only slab refill paths where
+    /// no GPU kernel reads `self`.
+    pub fn deinitImmediate(self: *Prepared) void {
+        std.debug.assert(self.staged == null);
+        self.defer_to = null;
+        self.deinit();
+    }
+
     pub fn deinit(self: *Prepared) void {
         if (self.gate.ctx != null) _ = mlx.mlx_array_free(self.gate);
         if (self.up.ctx != null) _ = mlx.mlx_array_free(self.up);

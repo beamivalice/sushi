@@ -786,3 +786,11 @@ test "drafter rows: long-context serial probe syncs plain_ms upward and clears p
     try testing.expect(p.cost.step_ms < 0.85);
     try testing.expect(p.rows(&conf) >= 5);
 }
+
+test "drafter rows: observeRound tolerates verified == 0 without underflow and non-finite conf logits" {
+    var p = Policy{};
+    p.observeRound(&.{ std.math.nan(f32), 2.0 }, 0, 0, 5.0, 20.0);
+    p.observeRound(&.{ std.math.nan(f32), 2.0 }, 3, 0, 5.0, 25.0);
+    for (p.calib.hit) |h| try testing.expect(std.math.isFinite(h));
+    for (p.calib_tail.hit) |h| try testing.expect(std.math.isFinite(h));
+}
