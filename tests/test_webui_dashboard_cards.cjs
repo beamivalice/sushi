@@ -78,6 +78,20 @@ function extractFn(src, startSig, endSig) {
   // q clamping
   assert.equal(hq(h1, -0.2).value, 0);
   assert.equal(hq(h1, 1.5).value, 5.0);
+
+  // Binary search with many buckets + flat/duplicate cumulative counts must match first bucket >= rank
+  const hDup = {
+    count: 100,
+    sum: 50,
+    bounds: [0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0],
+    bucket_counts: [10, 50, 50, 50, 60, 80, 90, 95, 100, 100, 100],
+  };
+  const p50Dup = hq(hDup, 0.5); // rank 50 -> first bucket with count >= 50 is index 1 (bound 0.02, loCount 10 -> frac 1.0 -> 0.02)
+  assert.equal(p50Dup.overflow, false);
+  assert.ok(Math.abs(p50Dup.value - 0.02) < 1e-9, `expected 0.02 on duplicate cumulative bucket, got ${p50Dup.value}`);
+  const p95Dup = hq(hDup, 0.95); // rank 95 -> index 7 (bound 2.0, loCount 90 -> frac 1.0 -> 2.0)
+  assert.equal(p95Dup.overflow, false);
+  assert.ok(Math.abs(p95Dup.value - 2.0) < 1e-9, `expected 2.0, got ${p95Dup.value}`);
 }
 
 // 2. Verify 15 -> 10 MERGED migration logic via node:vm
@@ -266,10 +280,13 @@ function bootDashboardHarness() {
   // Instrument dashboardScript to expose internal render/sessions/update functions for deterministic unit testing
   const instrumentedDash = dashSrc.replace(
     'if (!dashActive) tick();',
-    'window.__dash = { update, render, renderCards, sessions, cacheTiers, modelProps, syncModels, setServerInfo: (si) => { serverInfo = si; }, getLayout: () => layout };'
+    'window.__dash = { update, render, renderCompact, renderCards, sessions, cacheTiers, modelProps, syncModels, trim, series, finished, reqs, specReqs, applyView, setFeedOffline: (v) => { feedOffline = v; }, setServerInfo: (si) => { serverInfo = si; }, getLayout: () => layout, cancelStates };'
   );
 
   let currentMetrics = null;
+  let cancelHandler = null;
+  let purifyCalls = 0;
+  const timers = [];
   const storeMap = new Map();
   const win = {
     document,
@@ -288,14 +305,14 @@ function bootDashboardHarness() {
     matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
     getComputedStyle: () => ({ color: 'rgb(100, 100, 100)' }),
     requestAnimationFrame: () => 0,
-    setTimeout: () => 0,
-    clearTimeout: () => {},
+    setTimeout: (fn, ms) => { const id = timers.length + 1; timers.push({ id, fn, ms, cleared: false }); return id; },
+    clearTimeout: (id) => { const t = timers.find(x => x.id === id); if (t) t.cleared = true; },
     setInterval: () => 0,
     clearInterval: () => {},
     addEventListener: () => {},
     performance: { now: () => 1000 },
     MutationObserver: class { observe() {} disconnect() {} },
-    DOMPurify: { isSupported: true, sanitize: (s) => s },
+    DOMPurify: { isSupported: true, sanitize: (s) => { purifyCalls += 1; return s; } },
     // Pure helpers normally provided by core.js
     historyRates: () => ({ gen: 0, pre: 0 }),
     nextPrefillRun: (run) => ({ run, rate: 0 }),
@@ -314,11 +331,14 @@ function bootDashboardHarness() {
       subscribe() {},
       setView() {},
     },
-    api: async (url) => ({
-      ok: true,
-      status: 200,
-      json: async () => (url.startsWith('/metrics.json') ? (currentMetrics || {}) : {}),
-    }),
+    api: async (url, opts) => {
+      if (url === '/v1/slots/cancel' && cancelHandler) return cancelHandler(opts);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => (url.startsWith('/metrics.json') ? (currentMetrics || {}) : {}),
+      };
+    },
     chatAbort: null,
     tipState: { anchor: null },
     tipOpens: [],
@@ -330,7 +350,16 @@ function bootDashboardHarness() {
   const ctx = vm.createContext(win);
   vm.runInContext(primSrc, ctx);
   vm.runInContext(instrumentedDash, ctx);
-  return { document, win, dash: win.__dash, setMetrics: (m) => { currentMetrics = m; } };
+  return {
+    document,
+    win,
+    dash: win.__dash,
+    timers,
+    getPurifyCalls: () => purifyCalls,
+    resetPurifyCalls: () => { purifyCalls = 0; },
+    setCancelHandler: (fn) => { cancelHandler = fn; },
+    setMetrics: (m) => { currentMetrics = m; },
+  };
 }
 
 function collectElements(root, pred, out = []) {
@@ -687,4 +716,147 @@ function collectElements(root, pred, out = []) {
   assert.equal(/\bdecode\b/i.test(document.getElementById('dashPanel').textContent), false, 'no visible "decode" word in Dashboard text');
 }
 
-console.log('Web UI dashboard cards: passed');
+// 4. Regression tests: cancel-state survives 2s poll, zero DOMPurify in sessions(), cross-tab Escape guard,
+//    offline clears cm-ssd-volume, Waiting pill tone, and trim() batch splice.
+(async () => {
+  const { document, dash, timers, getPurifyCalls, resetPurifyCalls, setCancelHandler } = bootDashboardHarness();
+  const GiB = 1024 ** 3;
+  const now = 1_700_000_500_000;
+
+  // 4A. sessions() uses keyed <tr> patching with ZERO DOMPurify calls and preserves cancel-state across 2s polls
+  const makeSessions = (elapsed, gen) => [
+    { request_id: 77, model: 'org/DeepSeek-V4.1', phase: 'decode', context_length: 32768, context_tokens: 4000, cached_tokens: 2000, generated_tokens: gen, max_tokens: 2048, elapsed_seconds: elapsed, state_bytes: 256 * 1048576 },
+  ];
+  resetPurifyCalls();
+  dash.sessions(makeSessions(1.0, 10), now, { requests_running: 1 }, {});
+  dash.sessions(makeSessions(3.0, 40), now + 2000, { requests_running: 1 }, {});
+  assert.equal(getPurifyCalls(), 0, 'sessions() 2s polls must make zero DOMPurify calls');
+
+  const sessTbody = document.getElementById('dashSessions');
+  const cancelBtn = sessTbody.querySelector('button[data-cancel="77"]');
+  assert.ok(cancelBtn, 'cancel button exists');
+  assert.equal(cancelBtn.textContent, 'Cancel');
+  assert.equal(cancelBtn.disabled, false);
+
+  // Hold /v1/slots/cancel in flight and verify 2s poll does not clobber Stopping… state
+  let resolveCancel;
+  setCancelHandler(() => new Promise((res) => { resolveCancel = res; }));
+  cancelBtn.dispatchEvent({ type: 'click' });
+  assert.equal(cancelBtn.textContent, 'Stopping…');
+  assert.equal(cancelBtn.disabled, true);
+  assert.equal(cancelBtn.getAttribute('aria-busy'), 'true');
+  assert.equal(cancelBtn.dataset.busy, 'true');
+
+  // 2s poll arrives while cancel is still in flight
+  dash.sessions(makeSessions(5.0, 60), now + 4000, { requests_running: 1 }, {});
+  const cancelBtnAfterPoll = sessTbody.querySelector('button[data-cancel="77"]');
+  assert.equal(cancelBtnAfterPoll, cancelBtn, '2s poll keeps the exact cancel button node');
+  assert.equal(cancelBtnAfterPoll.textContent, 'Stopping…', '2s poll does not clobber Stopping…');
+  assert.equal(cancelBtnAfterPoll.disabled, true, '2s poll keeps cancel button disabled');
+  assert.equal(cancelBtnAfterPoll.getAttribute('aria-busy'), 'true', '2s poll keeps aria-busy');
+  assert.equal(cancelBtnAfterPoll.dataset.busy, 'true', '2s poll keeps data-busy');
+
+  // Resolve cancel with HTTP 404 failure -> Failed + error title must survive the next 2s poll
+  resolveCancel({ ok: false, status: 404, json: async () => ({ error: { message: 'No in-flight slot' } }) });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(cancelBtnAfterPoll.textContent, 'Failed');
+  assert.equal(cancelBtnAfterPoll.title, 'No in-flight slot');
+  assert.equal(cancelBtnAfterPoll.disabled, true);
+  assert.equal(cancelBtnAfterPoll.dataset.busy, 'false');
+
+  dash.sessions(makeSessions(7.0, 80), now + 6000, { requests_running: 1 }, {});
+  assert.equal(cancelBtnAfterPoll.textContent, 'Failed', '2s poll does not clobber Failed state');
+  assert.equal(cancelBtnAfterPoll.title, 'No in-flight slot', '2s poll preserves error tooltip');
+
+  // When the request leaves active, its cancel state is pruned
+  dash.sessions([], now + 8000, { requests_running: 0 }, {});
+  assert.equal(dash.cancelStates.has('77'), false, 'cancel state pruned once request exits active');
+
+  // 4B. Cross-tab Escape ignored when !dashActive (#196 #13)
+  const picker = document.getElementById('dashPicker');
+  const chartsBtn = document.getElementById('dashChartsBtn');
+  let chartsBtnFocused = 0;
+  chartsBtn.focus = () => { chartsBtnFocused += 1; };
+  chartsBtn.dispatchEvent({ type: 'click' });
+  assert.equal(picker.hidden, false, 'picker opens on Dashboard');
+
+  dash.applyView('chat');
+  chartsBtnFocused = 0;
+  document.dispatchEvent({ type: 'keydown', key: 'Escape', defaultPrevented: false });
+  assert.equal(picker.hidden, false, 'Escape on another tab must NOT close hidden #dashPicker');
+  assert.equal(chartsBtnFocused, 0, 'Escape on another tab must NOT steal focus to #dashChartsBtn');
+
+  dash.applyView('dashboard');
+  document.dispatchEvent({ type: 'keydown', key: 'Escape', defaultPrevented: false });
+  assert.equal(picker.hidden, true, 'Escape on active Dashboard closes #dashPicker');
+  assert.equal(chartsBtnFocused, 1, 'Escape on active Dashboard returns focus to #dashChartsBtn');
+
+  // 4C. Waiting pill drops conflicting .busy class (#195 #3) & offline clears cm-ssd-volume + title (#196 #19)
+  dash.modelProps.set('org/DeepSeek-V4.1', {
+    memory: { available_bytes: 38 * GiB, total_bytes: 256 * GiB },
+    settings: {
+      prefix_cache: {
+        ram_enabled: true,
+        mem_bytes: 6 * GiB,
+        disk_bytes: 20 * GiB,
+        disk_used_bytes: 8 * GiB,
+        disk_entries: 12,
+        volume: { name: 'Macintosh HD', path: '/Volumes/SSD/cache', free_bytes: 1400 * GiB, total_bytes: 2000 * GiB },
+      },
+    },
+  });
+  dash.update({
+    history: { started_ms: now - 60_000, samples: [] },
+    gauges: { requests_running: 0, requests_waiting: 2, requests_prefilling: 0, memory_mb: 16 * 1024 },
+    counters: {}, histograms: {}, requests: [], sessions: [],
+  }, true);
+  const cmState = document.getElementById('dashCmState');
+  assert.equal(cmState.textContent, 'Waiting');
+  assert.equal(cmState.dataset.tone, 'warn');
+  assert.equal(cmState.classList.contains('busy'), false, 'Waiting pill must not carry conflicting .busy class');
+  const ssdVol = document.getElementById('dashCmSsdVolume');
+  assert.match(ssdVol.textContent, /Macintosh HD/);
+  assert.equal(ssdVol.title, '/Volumes/SSD/cache');
+
+  dash.setFeedOffline(true);
+  dash.renderCompact();
+  assert.equal(ssdVol.textContent, '', 'offline clears stale #dashCmSsdVolume text');
+  assert.equal(ssdVol.title, '', 'offline clears stale #dashCmSsdVolume title');
+  dash.setFeedOffline(false);
+
+  // 4D. trim() O(log N) binary-search batch splice across all parallel series arrays + event arrays
+  document.getElementById('dashWindow').value = '300';
+  const keys = ['t', 'gen', 'pre', 'run', 'rep', 'wait', 'pref', 'batch', 'gpu', 'mem', 'act', 'cache', 'other', 'mhz'];
+  for (const k of keys) dash.series[k].length = 0;
+  dash.finished.length = 0;
+  dash.reqs.length = 0;
+  dash.specReqs.length = 0;
+  const baseT = now - 600_000;
+  for (let i = 0; i < 301; i++) {
+    const t = baseT + i * 2000; // 0..600s every 2s
+    for (const k of keys) dash.series[k].push(k === 't' ? t : i);
+    dash.finished.push({ t, rate: 1000 + i, tokens: 100, restored: 0 });
+    dash.reqs.push({ t, computed: 100, restored: 50 });
+    dash.specReqs.push({ t, mode: 'mtp', rounds: 10, drafted: 20, accepted: 15 });
+  }
+  dash.trim(now);
+  // cut = now - 300_000 -> indices 150..300 (151 entries) survive
+  assert.equal(dash.series.t.length, 151, 'trim() retains exact window samples');
+  assert.equal(dash.series.t[0], now - 300_000);
+  for (const k of keys) {
+    assert.equal(dash.series[k].length, 151, `series.${k} length stays synchronized after batch splice`);
+  }
+  assert.equal(dash.series.gen[0], 150, 'parallel array values align with trimmed timestamps');
+  assert.equal(dash.finished.length, 151);
+  assert.equal(dash.finished[0].t, now - 300_000);
+  assert.equal(dash.reqs.length, 151);
+  assert.equal(dash.specReqs.length, 151);
+
+  // Flush any remaining cancel timers harmlessly
+  for (const t of timers) if (!t.cleared && t.ms === 2000) t.fn();
+
+  console.log('Web UI dashboard cards: passed');
+})().catch((err) => {
+  console.error(err);
+  process.exitCode = 1;
+});

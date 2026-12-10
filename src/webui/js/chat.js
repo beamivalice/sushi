@@ -1,8 +1,8 @@
 /* ------------------------------------------------------------
    SSE helper
    ------------------------------------------------------------ */
-function readSsePayloads(buffer, onPayload, flush = false) {
-  buffer = buffer.replace(/\r\n/g, "\n");
+function readSsePayloads(buffer, onPayload, flush = false, normalized = false) {
+  if (!normalized && buffer.includes("\r")) buffer = buffer.replace(/\r\n/g, "\n");
   let cursor = 0;
   while (true) {
     const boundary = buffer.indexOf("\n\n", cursor);
@@ -261,6 +261,7 @@ window.matchMedia("(max-width: 880px)").addEventListener("change", applyChatAsid
    Models and thinking effort (from GET /v1/models)
    ------------------------------------------------------------ */
 let modelCatalog = [];
+let modelCatalogById = new Map();
 let pickedModel = "";
 function isChatModel(model) {
   return !Array.isArray(model.capabilities) || model.capabilities.includes("chat");
@@ -269,16 +270,23 @@ function modelSeesImages(model) {
   return Boolean(model && ((model.capabilities ?? []).includes("vision") || (model.input_modalities ?? []).includes("image")));
 }
 function selectedModel() {
-  return modelCatalog.find((model) => model.id === $("modelSelect").value) ?? null;
+  const id = $("modelSelect").value;
+  if (!id) return null;
+  if (modelCatalogById.size !== modelCatalog.length) {
+    modelCatalogById = new Map(modelCatalog.map((m) => [m.id, m]));
+  }
+  return modelCatalogById.get(id) ?? null;
 }
 const refreshModels = () => modelStore.refresh();
 modelStore.subscribe(() => {
   modelCatalog = modelStore.list.filter(isChatModel);
+  modelCatalogById = new Map(modelCatalog.map((m) => [m.id, m]));
   renderModelOptions();
 });
 function noChatModel() {
   if (modelCatalog.length) {
-    if (isMobileViewport()) setChatAside("right", true);
+    if (!$("chatPanel").classList.contains("right-open")) setChatAside("right", true);
+    openChatDetails($("chatDomainModel"));
     $("modelSelect").focus();
   }
   toast(modelCatalog.length ? "Choose a model in Chat settings first." : "No chat model yet. Download or load one on Models.", "err");
@@ -286,6 +294,9 @@ function noChatModel() {
 function renderModelOptions() {
   const select = $("modelSelect");
   const shown = select.value;
+  if (modelCatalogById.size !== modelCatalog.length) {
+    modelCatalogById = new Map(modelCatalog.map((m) => [m.id, m]));
+  }
   // Rebuild only when the set changed, so a poll does not snap an open dropdown shut.
   const signature = modelCatalog.map((model) => `${model.id}${model.loaded ? "*" : ""}`).join("|");
   if (select.dataset.signature !== signature) {
@@ -298,11 +309,11 @@ function renderModelOptions() {
     }
   }
   const ids = modelCatalog.map((model) => model.id);
-  const isLoaded = (id) => { const m = modelCatalog.find((x) => x.id === id); return Boolean(m && (m.state ? m.state === "ready" || m.state === "loading" : m.loaded)); };
+  const isLoaded = (id) => { const m = modelCatalogById.get(id); return Boolean(m && (m.state ? m.state === "ready" || m.state === "loading" : m.loaded)); };
   // A send to a model that is not loaded cold-loads it and evicts the loaded one, so the loaded model wins unless this session picked another.
-  const wanted = [shown].filter((id) => id && ids.includes(id));
+  const wanted = [shown].filter((id) => id && modelCatalogById.has(id));
   const last = modelStore.lastLoaded();
-  select.value = ids.includes(pickedModel) ? pickedModel : wanted.find(isLoaded) ?? ids.find(isLoaded) ?? (ids.includes(last) ? last : "");
+  select.value = modelCatalogById.has(pickedModel) ? pickedModel : wanted.find(isLoaded) ?? ids.find(isLoaded) ?? (modelCatalogById.has(last) ? last : "");
   select.querySelector('option[value=""]')?.remove();
   if (!select.value) {
     const choose = el("option", null, "Choose a model");
@@ -398,6 +409,7 @@ function renderModelStatus() {
     load.type = "button";
     load.disabled = busy;
     if (busy) load.setAttribute("aria-busy", "true");
+    load.dataset.busy = busy ? "true" : "false";
     load.onclick = () => modelStore.act(model.id, "load");
     host.appendChild(load);
   }
@@ -429,6 +441,23 @@ const MAX_CHAT_IMAGES = 8;
 const MAX_CHAT_IMAGE_BYTES = 8 * 1024 * 1024;
 const IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp"];
 let chats = loadChats();
+const chatsById = new Map();
+let chatsIndexRef = null;
+let chatsIndexLen = -1;
+function syncChatsIndex() {
+  chatsById.clear();
+  for (let i = 0; i < chats.length; i += 1) chatsById.set(chats[i].id, chats[i]);
+  chatsIndexRef = chats;
+  chatsIndexLen = chats.length;
+}
+function lookupChat(id) {
+  if (chatsIndexRef !== chats || chatsIndexLen !== chats.length) syncChatsIndex();
+  const found = chatsById.get(id);
+  if (found) return found;
+  syncChatsIndex();
+  return chatsById.get(id) ?? null;
+}
+syncChatsIndex();
 let currentChat = null;
 let draftDirectory = "";
 let draftEdit = false;
@@ -473,35 +502,39 @@ function loadChats() {
   }
 }
 // Guards IME composition commit keys (including Safari firing compositionend right before Enter or keyCode 229).
-function createImeGuard(input) {
-  let composing = false;
-  let sawComposingEnter = false;
-  let compositionEndAt = 0;
-  input.addEventListener("compositionstart", () => {
-    composing = true;
-    sawComposingEnter = false;
-    compositionEndAt = 0;
-  });
-  input.addEventListener("compositionend", () => {
-    composing = false;
-    compositionEndAt = sawComposingEnter ? 0 : performance.now();
-    sawComposingEnter = false;
-  });
-  return (event) => {
-    const isEnter = event.key === "Enter" || event.code === "Enter" || event.code === "NumpadEnter";
-    if (event.isComposing || composing || event.keyCode === 229 || event.which === 229) {
-      if (isEnter && (composing || event.isComposing)) sawComposingEnter = true;
+// Uses global createImeGuard if exposed by core.js, else provides a local fallback.
+const _chatImeGuard = (typeof window !== "undefined" && typeof window.createImeGuard === "function")
+  ? window.createImeGuard
+  : (typeof createImeGuard === "function" ? createImeGuard : function (input) {
+    let composing = false;
+    let sawComposingEnter = false;
+    let compositionEndAt = 0;
+    input.addEventListener("compositionstart", () => {
+      composing = true;
+      sawComposingEnter = false;
       compositionEndAt = 0;
-      return true;
-    }
-    if (event.key === "Enter" && compositionEndAt && performance.now() - compositionEndAt < 100) {
-      compositionEndAt = 0;
-      return true;
-    }
-    if (event.key !== "Enter") compositionEndAt = 0;
-    return false;
-  };
-}
+    });
+    input.addEventListener("compositionend", () => {
+      composing = false;
+      compositionEndAt = sawComposingEnter ? 0 : performance.now();
+      sawComposingEnter = false;
+    });
+    return (event) => {
+      const isEnter = event.key === "Enter" || event.code === "Enter" || event.code === "NumpadEnter";
+      if (event.isComposing || composing || event.keyCode === 229 || event.which === 229) {
+        if (isEnter && (composing || event.isComposing)) sawComposingEnter = true;
+        compositionEndAt = 0;
+        return true;
+      }
+      if (event.key === "Enter" && compositionEndAt && performance.now() - compositionEndAt < 100) {
+        compositionEndAt = 0;
+        return true;
+      }
+      if (event.key !== "Enter") compositionEndAt = 0;
+      return false;
+    };
+  });
+if (typeof window !== "undefined" && typeof window.createImeGuard !== "function") window.createImeGuard = _chatImeGuard;
 function mergeChatFromStorage(existing, incoming) {
   let changed =
     existing.title !== incoming.title ||
@@ -560,6 +593,7 @@ function saveChats() {
   if (pruned > 0) {
     const keptIds = new Set(merged.map((chat) => chat.id));
     chats = chats.filter((chat) => keptIds.has(chat.id) || chat.id === currentChat?.id);
+    syncChatsIndex();
   }
   // Images stay in memory only: a few photos would fill the browser's small storage quota.
   const slim = merged.map((chat) => ({
@@ -619,8 +653,9 @@ window.addEventListener("storage", (event) => {
     next.push(chat);
   }
   chats = next;
+  syncChatsIndex();
   if (!live && viewed) {
-    const matched = chats.find((chat) => chat.id === viewed.id) ?? null;
+    const matched = chatsById.get(viewed.id) ?? null;
     if (matched !== viewed) viewedChanged = true;
     currentChat = matched;
   }
@@ -630,142 +665,268 @@ window.addEventListener("storage", (event) => {
 function touchChat(chat) {
   chat.updated = Date.now();
   chats = [chat, ...chats.filter((entry) => entry.id !== chat.id)];
+  syncChatsIndex();
   saveChats();
   renderConversationList();
 }
 function chatTitle(chat) {
   if (chat.title) return chat.title;
-  const first = chat.messages.find((message) => message.role === "user");
-  if (!first) return "New chat";
-  if (first.content?.trim()) return first.content.trim().slice(0, 60);
-  return first.images?.length || first.droppedImages ? "Image" : "New chat";
+  const msgs = chat.messages;
+  if (!msgs || !msgs.length) return "New chat";
+  const cache = chatTitle._c || (chatTitle._c = new WeakMap());
+  const prev = cache.get(chat);
+  let target = null;
+  let targetIdx = -1;
+  if (msgs[0]?.role === "user") {
+    target = msgs[0];
+    targetIdx = 0;
+  } else if (prev && prev.msgs === msgs && prev.target && msgs[prev.idx] === prev.target) {
+    target = prev.target;
+    targetIdx = prev.idx;
+  } else if (prev && prev.msgs === msgs && prev.target === null && prev.len === msgs.length) {
+    return "New chat";
+  } else {
+    for (let i = 0; i < msgs.length; i += 1) {
+      if (msgs[i].role === "user") { target = msgs[i]; targetIdx = i; break; }
+    }
+  }
+  if (!target) {
+    cache.set(chat, { msgs, target: null, idx: -1, len: msgs.length, content: "", hasImg: false, title: "New chat" });
+    return "New chat";
+  }
+  const content = target.content;
+  const hasImg = Boolean(target.images?.length || target.droppedImages);
+  if (prev && prev.msgs === msgs && prev.target === target && prev.content === content && prev.hasImg === hasImg) {
+    return prev.title;
+  }
+  const trimmed = content?.trim();
+  const title = trimmed ? trimmed.slice(0, 60) : hasImg ? "Image" : "New chat";
+  cache.set(chat, { msgs, target, idx: targetIdx, len: msgs.length, content, hasImg, title });
+  return title;
+}
+const convRowMap = new Map();
+let convEmptyNode = null;
+function buildConversationRow(chat, { selected, renaming, deleting, title, timeText, folderText }) {
+  const item = el("div", `conv-item${selected ? " selected" : ""}`);
+  item.dataset.chat = chat.id;
+  item.setAttribute("role", "listitem");
+  const body = renaming ? el("div", "c-body") : el("button", "c-body c-open");
+  if (renaming) {
+    const input = el("input");
+    input.type = "text";
+    input.setAttribute("aria-label", "Conversation title");
+    input.value = title;
+    input.onclick = (event) => event.stopPropagation();
+    const isIme = _chatImeGuard(input);
+    let settled = false;
+    const settle = (save) => {
+      if (settled) return;
+      settled = true;
+      if (save) {
+        chat.title = input.value.trim();
+        chat.updated = Date.now();
+      }
+      renamingChatId = null;
+      if (save) saveChats();
+      renderConversationList();
+    };
+    input.onkeydown = (event) => {
+      if (isIme(event)) return;
+      if (event.key === "Enter") {
+        // The rebuilt row takes the focus before the key's default action; Enter must not also press its button.
+        event.preventDefault();
+        settle(true);
+      } else if (event.key === "Escape") {
+        event.stopPropagation();
+        settle(false);
+      }
+    };
+    input.onblur = () => settle(true);
+    body.appendChild(input);
+    item.appendChild(body);
+    return { item, input, renaming: true, deleting: false };
+  }
+  body.type = "button";
+  if (selected) body.setAttribute("aria-current", "true");
+  body.onclick = () => openChat(chat.id);
+  const titleNode = el("span", "c-title", title);
+  body.appendChild(titleNode);
+  const sub = el("span", "c-sub");
+  const timeNode = el("span", null, timeText);
+  sub.appendChild(timeNode);
+  let folderNode = null;
+  if (folderText) {
+    folderNode = el("span", "c-folder", folderText);
+    sub.appendChild(folderNode);
+  }
+  body.appendChild(sub);
+  item.appendChild(body);
+
+  const actions = el("div", "c-actions");
+  if (deleting) {
+    const confirm = el("button", "btn sm danger", "Delete?");
+    confirm.onclick = (event) => {
+      event.stopPropagation();
+      deleteChat(chat.id);
+    };
+    actions.appendChild(confirm);
+  } else {
+    const rename = el("button", "icon-btn");
+    rename.setAttribute("aria-label", "Rename conversation");
+    rename.appendChild(icon("pencil", 14));
+    rename.onclick = (event) => {
+      event.stopPropagation();
+      renamingChatId = chat.id;
+      pendingDeleteChatId = null;
+      renderConversationList();
+    };
+    const del = el("button", "icon-btn");
+    del.setAttribute("aria-label", "Delete conversation");
+    del.appendChild(icon("trash", 14));
+    del.onclick = (event) => {
+      event.stopPropagation();
+      pendingDeleteChatId = chat.id;
+      renderConversationList();
+      setTimeout(() => {
+        if (pendingDeleteChatId === chat.id) {
+          pendingDeleteChatId = null;
+          renderConversationList();
+        }
+      }, 4000);
+    };
+    actions.append(rename, del);
+  }
+  item.appendChild(actions);
+  item.onclick = (event) => {
+    if (event.target === item) openChat(chat.id);
+  };
+  return { item, body, titleNode, sub, timeNode, folderNode, renaming: false, deleting };
+}
+function applyConversationFilter() {
+  const host = $("conversationList");
+  if (!chats.length || convRowMap.size !== chats.length || renamingChatId !== null) {
+    renderConversationList();
+    return;
+  }
+  const query = typeof getChatFilterText === "function" ? getChatFilterText() : "";
+  const q = String(query || "").trim().toLowerCase();
+  let visibleCount = 0;
+  for (let i = 0; i < chats.length; i += 1) {
+    const chat = chats[i];
+    const entry = convRowMap.get(chat.id);
+    if (!entry) { renderConversationList(); return; }
+    const match = !q || chatTitle(chat).toLowerCase().includes(q) || String(chat.directory || "").toLowerCase().includes(q);
+    if (entry.item.hidden !== !match) entry.item.hidden = !match;
+    if (match) visibleCount += 1;
+  }
+  if (typeof syncConversationSidebarMeta === "function") syncConversationSidebarMeta(visibleCount, chats.length, query);
+  if (visibleCount) host.setAttribute("role", "list");
+  else host.removeAttribute("role");
+  if (visibleCount === 0) {
+    if (!convEmptyNode) convEmptyNode = el("div", "conv-empty", "No matching conversations.");
+    else if (convEmptyNode.textContent !== "No matching conversations.") convEmptyNode.textContent = "No matching conversations.";
+    if (convEmptyNode.parentNode !== host) host.appendChild(convEmptyNode);
+  } else if (convEmptyNode?.parentNode === host) {
+    convEmptyNode.remove();
+  }
 }
 function renderConversationList() {
   const host = $("conversationList");
   // A rebuild must not drop the keyboard's place: focus returns to the same row, or to its last action button.
   const at = document.activeElement, held = host.contains(at) ? { id: at.closest(".conv-item")?.dataset.chat, action: Boolean(at.closest(".c-actions")) } : null;
-  host.textContent = "";
   const query = typeof getChatFilterText === "function" ? getChatFilterText() : "";
-  const visible = typeof filterChats === "function" ? filterChats(chats, query) : chats;
-  if (typeof syncConversationSidebarMeta === "function") syncConversationSidebarMeta(visible.length, chats.length, query);
-  if (visible.length) host.setAttribute("role", "list");
-  else host.removeAttribute("role");
+  const q = String(query || "").trim().toLowerCase();
   if (chats.length === 0) {
-    host.appendChild(el("div", "conv-empty", "No conversations yet.\nStart one below."));
+    convRowMap.clear();
+    if (!convEmptyNode) convEmptyNode = el("div", "conv-empty", "No conversations yet.\nStart one below.");
+    else convEmptyNode.textContent = "No conversations yet.\nStart one below.";
+    host.replaceChildren(convEmptyNode);
+    host.removeAttribute("role");
+    if (typeof syncConversationSidebarMeta === "function") syncConversationSidebarMeta(0, 0, query);
     if (typeof syncChatStageTitle === "function") syncChatStageTitle();
     return;
   }
-  if (visible.length === 0) {
-    host.appendChild(el("div", "conv-empty", "No matching conversations."));
-    if (typeof syncChatStageTitle === "function") syncChatStageTitle();
-    return;
+  if (convEmptyNode?.parentNode === host) convEmptyNode.remove();
+  const liveIds = new Set();
+  for (let i = 0; i < chats.length; i += 1) liveIds.add(chats[i].id);
+  // Prune removed rows before positioning surviving rows so moving rows up never disturbs focus.
+  for (const [id, entry] of convRowMap) {
+    if (!liveIds.has(id)) {
+      entry.item.remove();
+      convRowMap.delete(id);
+    }
   }
-  for (const chat of visible) {
+  let visibleCount = 0;
+  let focusInput = null;
+  let replacedHeldRow = false;
+  for (let i = 0; i < chats.length; i += 1) {
+    const chat = chats[i];
+    const title = chatTitle(chat);
+    const match = !q || title.toLowerCase().includes(q) || String(chat.directory || "").toLowerCase().includes(q);
+    if (match) visibleCount += 1;
     const selected = chat.id === currentChat?.id;
-    const item = el("div", `conv-item${selected ? " selected" : ""}`);
-    item.dataset.chat = chat.id;
-    item.setAttribute("role", "listitem");
     const renaming = renamingChatId === chat.id;
-    const body = renaming ? el("div", "c-body") : el("button", "c-body c-open");
-    if (renaming) {
-      const input = el("input");
-      input.type = "text";
-      input.setAttribute("aria-label", "Conversation title");
-      input.value = chatTitle(chat);
-      input.onclick = (event) => event.stopPropagation();
-      const isIme = createImeGuard(input);
-      let settled = false;
-      const settle = (save) => {
-        if (settled) return;
-        settled = true;
-        if (save) {
-          chat.title = input.value.trim();
-          chat.updated = Date.now();
+    const deleting = !renaming && pendingDeleteChatId === chat.id;
+    const timeText = relativeTime(chat.updated);
+    const folderText = chat.directory ? (typeof chatDirBase === "function" ? chatDirBase(chat.directory) : chat.directory) : "";
+    let entry = convRowMap.get(chat.id);
+    if (!entry || entry.renaming !== renaming || entry.deleting !== deleting) {
+      const oldItem = entry?.item ?? null;
+      entry = buildConversationRow(chat, { selected, renaming, deleting, title, timeText, folderText });
+      convRowMap.set(chat.id, entry);
+      if (oldItem && oldItem.parentNode === host) {
+        host.insertBefore(entry.item, oldItem);
+        oldItem.remove();
+      }
+      if (held?.id === chat.id) replacedHeldRow = true;
+      if (renaming && entry.input) focusInput = entry.input;
+    } else if (!renaming) {
+      entry.item.classList.toggle("selected", selected);
+      if (selected) entry.body.setAttribute("aria-current", "true");
+      else entry.body.removeAttribute("aria-current");
+      if (entry.titleNode.textContent !== title) entry.titleNode.textContent = title;
+      if (entry.timeNode.textContent !== timeText) entry.timeNode.textContent = timeText;
+      if (folderText) {
+        if (!entry.folderNode) {
+          entry.folderNode = el("span", "c-folder", folderText);
+          entry.sub.appendChild(entry.folderNode);
+        } else if (entry.folderNode.textContent !== folderText) {
+          entry.folderNode.textContent = folderText;
         }
-        renamingChatId = null;
-        if (save) saveChats();
-        renderConversationList();
-      };
-      input.onkeydown = (event) => {
-        if (isIme(event)) return;
-        if (event.key === "Enter") {
-          // The rebuilt row takes the focus before the key's default action; Enter must not also press its button.
-          event.preventDefault();
-          settle(true);
-        } else if (event.key === "Escape") {
-          event.stopPropagation();
-          settle(false);
-        }
-      };
-      input.onblur = () => settle(true);
-      body.appendChild(input);
-      item.appendChild(body);
-      host.appendChild(item);
-      queueMicrotask(() => {
-        input.focus();
-        input.select();
-      });
-      continue;
+      } else if (entry.folderNode) {
+        entry.folderNode.remove();
+        entry.folderNode = null;
+      }
     }
-    body.type = "button";
-    if (selected) body.setAttribute("aria-current", "true");
-    body.onclick = () => openChat(chat.id);
-    body.appendChild(el("span", "c-title", chatTitle(chat)));
-    const sub = el("span", "c-sub");
-    sub.appendChild(el("span", null, relativeTime(chat.updated)));
-    if (chat.directory) sub.appendChild(el("span", "c-folder", typeof chatDirBase === "function" ? chatDirBase(chat.directory) : chat.directory));
-    body.appendChild(sub);
-    item.appendChild(body);
-
-    const actions = el("div", "c-actions");
-    if (pendingDeleteChatId === chat.id) {
-      const confirm = el("button", "btn sm danger", "Delete?");
-      confirm.onclick = (event) => {
-        event.stopPropagation();
-        deleteChat(chat.id);
-      };
-      actions.appendChild(confirm);
-    } else {
-      const rename = el("button", "icon-btn");
-      rename.setAttribute("aria-label", "Rename conversation");
-      rename.appendChild(icon("pencil", 14));
-      rename.onclick = (event) => {
-        event.stopPropagation();
-        renamingChatId = chat.id;
-        pendingDeleteChatId = null;
-        renderConversationList();
-      };
-      const del = el("button", "icon-btn");
-      del.setAttribute("aria-label", "Delete conversation");
-      del.appendChild(icon("trash", 14));
-      del.onclick = (event) => {
-        event.stopPropagation();
-        pendingDeleteChatId = chat.id;
-        renderConversationList();
-        setTimeout(() => {
-          if (pendingDeleteChatId === chat.id) {
-            pendingDeleteChatId = null;
-            renderConversationList();
-          }
-        }, 4000);
-      };
-      actions.append(rename, del);
-    }
-    item.appendChild(actions);
-    item.onclick = (event) => {
-      if (event.target === item) openChat(chat.id);
-    };
-    host.appendChild(item);
+    if (entry.item.hidden !== !match) entry.item.hidden = !match;
+    if (host.children[i] !== entry.item) host.insertBefore(entry.item, host.children[i] ?? null);
   }
-  const row = held?.id && [...host.children].find((node) => node.dataset.chat === held.id);
-  // The row first: its actions show only while focus is within it.
-  row?.querySelector(".c-open")?.focus();
-  if (row && held.action) row.querySelector(".c-actions button:last-child")?.focus();
+  if (typeof syncConversationSidebarMeta === "function") syncConversationSidebarMeta(visibleCount, chats.length, query);
+  if (visibleCount) host.setAttribute("role", "list");
+  else host.removeAttribute("role");
+  if (visibleCount === 0) {
+    if (!convEmptyNode) convEmptyNode = el("div", "conv-empty", "No matching conversations.");
+    else if (convEmptyNode.textContent !== "No matching conversations.") convEmptyNode.textContent = "No matching conversations.";
+    if (convEmptyNode.parentNode !== host) host.appendChild(convEmptyNode);
+  }
+  if (focusInput) {
+    queueMicrotask(() => {
+      focusInput.focus();
+      focusInput.select();
+    });
+  } else if (held?.id && (replacedHeldRow || !host.contains(document.activeElement))) {
+    const row = convRowMap.get(held.id)?.item;
+    if (row && !row.hidden) {
+      // The row first: its actions show only while focus is within it.
+      row.querySelector(".c-open")?.focus();
+      if (held.action) row.querySelector(".c-actions button:last-child")?.focus();
+    }
+  }
   if (typeof syncChatStageTitle === "function") syncChatStageTitle();
 }
 function openChat(id) {
   if (chatAbort) return;
-  const next = chats.find((chat) => chat.id === id) ?? null;
+  const next = (typeof lookupChat === "function" ? lookupChat(id) : chats.find((chat) => chat.id === id)) ?? null;
   if (typeof editing !== "undefined" && editing && editing.chatId !== next?.id && typeof endEdit === "function") {
     endEdit(false);
     $("promptInput").value = "";
@@ -786,6 +947,7 @@ function deleteChat(id) {
   deletedChatIds.add(id);
   if (currentChat?.id === id) newChat();
   chats = chats.filter((chat) => chat.id !== id);
+  if (typeof syncChatsIndex === "function") syncChatsIndex();
   saveChats();
   renderConversationList();
 }
@@ -903,6 +1065,7 @@ function forkChatAt(index) {
     edit: !!currentChat.edit,
   };
   chats = [forked, ...chats];
+  if (typeof syncChatsIndex === "function") syncChatsIndex();
   saveChats();
   openChat(forked.id);
   return forked;
@@ -1417,13 +1580,21 @@ function syncChatEmptyState() {
       bannerText = `${model.id} failed to load.`;
       if (ui.ActionButton) {
         const retryBtn = ui.ActionButton.create({
-          label: busy ? "Loading…" : "Retry load",
+          label: "Retry load",
           size: "xs",
           variant: "primary",
           disabled: busy,
           onClick: () => modelStore.act(model.id, "load"),
         });
-        if (busy) retryBtn.el.setAttribute("aria-busy", "true");
+        if (typeof retryBtn.setBusy === "function") {
+          retryBtn.setBusy(busy, "Loading…");
+        } else {
+          if (busy) {
+            retryBtn.setLabel("Loading…");
+            retryBtn.el.setAttribute("aria-busy", "true");
+          }
+          retryBtn.el.dataset.busy = busy ? "true" : "false";
+        }
         bannerAction = retryBtn.el;
       }
     } else {
@@ -1431,13 +1602,21 @@ function syncChatEmptyState() {
       bannerText = `${model.id} is not loaded yet — load it now or send a message to load it.`;
       if (ui.ActionButton) {
         const loadBtn = ui.ActionButton.create({
-          label: busy ? "Loading…" : "Load now",
+          label: "Load now",
           size: "xs",
           variant: "primary",
           disabled: busy,
           onClick: () => modelStore.act(model.id, "load"),
         });
-        if (busy) loadBtn.el.setAttribute("aria-busy", "true");
+        if (typeof loadBtn.setBusy === "function") {
+          loadBtn.setBusy(busy, "Loading…");
+        } else {
+          if (busy) {
+            loadBtn.setLabel("Loading…");
+            loadBtn.el.setAttribute("aria-busy", "true");
+          }
+          loadBtn.el.dataset.busy = busy ? "true" : "false";
+        }
         bannerAction = loadBtn.el;
       }
     }
@@ -1518,9 +1697,9 @@ function syncModelChrome() {
   syncModelDomain();
   syncChatStageHeader();
   syncChatEmptyState();
-  syncSamplingDomain();
+  syncSamplingDomain(undefined, { syncModel: false });
 }
-function syncSamplingDomain() {
+function syncSamplingDomain(_invalidHint, { syncModel = true } = {}) {
   const pane = $("chatDomainSampling");
   const sum = $("chatSamplingDomainSum");
   const badgesHost = $("chatSamplingDomainBadges");
@@ -1533,7 +1712,7 @@ function syncSamplingDomain() {
   const samplingBadCount = samplingNumberFields.filter((id) => $(id)?.getAttribute("aria-invalid") === "true").length;
   const thinkBadCount = $("optThinkBudget")?.getAttribute("aria-invalid") === "true" ? 1 : 0;
   const totalBadCount = samplingBadCount + thinkBadCount;
-  syncModelDomain();
+  if (syncModel) syncModelDomain();
 
   pane.dataset.customizedCount = String(custCount);
   pane.dataset.invalidCount = String(samplingBadCount);
@@ -1603,7 +1782,7 @@ function syncPrefixCacheChrome(meter) {
     }
   }
   if (ui?.MeterBar && meterEl && barEl) {
-    ui.MeterBar.sync(meterEl, barEl, { value: meter.percent, max: 100, tone });
+    ui.MeterBar.sync(meterEl, barEl, { value: pct, max: 100, tone });
   }
   if (wrapEl?.dataset) {
     wrapEl.dataset.tone = tone;
@@ -1657,7 +1836,7 @@ function initChatRedesignChrome() {
   if (filterInput) {
     filterInput.addEventListener("input", () => {
       chatFilterText = filterInput.value.trim();
-      renderConversationList();
+      applyConversationFilter();
     });
     filterInput.addEventListener("keydown", (event) => {
       if (event.key === "Escape" && filterInput.value) {
@@ -1665,7 +1844,7 @@ function initChatRedesignChrome() {
         event.stopPropagation();
         filterInput.value = "";
         chatFilterText = "";
-        renderConversationList();
+        applyConversationFilter();
       }
     });
   }
@@ -1674,7 +1853,7 @@ function initChatRedesignChrome() {
     clearBtn.onclick = () => {
       if (filterInput) filterInput.value = "";
       chatFilterText = "";
-      renderConversationList();
+      applyConversationFilter();
       filterInput?.focus();
     };
   }

@@ -448,17 +448,23 @@ async function dashboardBugs(browser) {
     await context.close();
   }
   {
-    // Nothing ticks once per second in a hidden tab.
+    // Nothing ticks once per second on Dashboard or in a hidden tab; /props pauses while hidden and resumes on return.
     const { page, context } = await openPage(browser, '/chat', {}, true);
     await page.waitForSelector('#modelSelect option', { state: 'attached' });
     await page.evaluate(trackTimers);
     const fast = () => page.evaluate(() => [...window.__intervals.values()].filter((ms) => ms <= 1000).length);
+    const propsCalls = () => page.evaluate(() => window.__stub.calls.filter((call) => call.path === '/props').length);
     await page.click('#navDashboard');
-    assert.equal(await fast(), 1);
+    assert.equal(await fast(), 0, 'the dashboard uses exact setTimeout instead of a 1 s interval');
     await setHidden(page, true);
     assert.equal(await fast(), 0, 'the hidden tab runs no 1 s interval');
+    const propsHidden = await propsCalls();
+    await adv(page, 20_000, 5000);
+    assert.equal(await propsCalls(), propsHidden, 'hidden dashboard does not poll /props');
     await setHidden(page, false);
-    assert.equal(await fast(), 1, 'and it is back when the tab is');
+    await adv(page, 16_000, 4000);
+    assert.ok(await propsCalls() > propsHidden, 'visible dashboard resumes /props polling');
+    assert.equal(await fast(), 0);
     await context.close();
   }
   for (const mode of ['compact', 'advanced']) {
@@ -1886,11 +1892,18 @@ async function main() {
       await page.waitForSelector('#modelSelect option', { state: 'attached' });
       await page.evaluate(trackTimers);
       const fast = () => page.evaluate(() => [...window.__intervals.values()].filter((ms) => ms <= 1000).length);
+      const propsCalls = () => page.evaluate(() => window.__stub.calls.filter((call) => call.path === '/props').length);
       assert.equal(await fast(), 0, 'the chat view runs no 1 s interval');
+      const propsBeforeDash = await propsCalls();
       await page.click('#navDashboard');
-      assert.equal(await fast(), 1, 'the dashboard runs its server poll while shown');
+      assert.equal(await fast(), 0, 'the dashboard uses exact setTimeout instead of a 1 s interval');
+      await page.clock.runFor(16_000);
+      assert.ok(await propsCalls() > propsBeforeDash, 'the dashboard polls /props via setTimeout while shown');
       await page.click('#navChat');
-      assert.equal(await fast(), 0, 'and drops it when it is hidden');
+      assert.equal(await fast(), 0, 'the chat view keeps zero fast intervals');
+      const propsOnChat = await propsCalls();
+      await page.clock.runFor(20_000);
+      assert.equal(await propsCalls(), propsOnChat, 'leaving the dashboard stops its /props timer');
       await page.evaluate(() => {
         Object.defineProperty(document, 'hidden', { value: true, configurable: true });
         document.dispatchEvent(new Event('visibilitychange'));

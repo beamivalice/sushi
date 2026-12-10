@@ -327,10 +327,53 @@ function createStreamingView() {
   const followOnCreate = isChatAtBottom(scroller);
   const node = el("div", "msg assistant last");
   const state = { node, text: "", reasoning: "", thinkingEl: null, thinkingBody: null, contentEl: null, raf: 0, progress: null, anchor: null, bar: null, barFill: null, barMeter: null, barEta: null, barTimer: 0, barTick: 0 };
+  let thinkingTextNode = null;
+  let reasoningLen = 0;
+  let committedPos = 0;
+  let scanPos = 0;
+  let fenceChar = "";
+  let fenceLen = 0;
+  let renderedTextLen = 0;
+  let tailNodes = [];
+  const advanceMarkdownCommit = (text) => {
+    let commitEnd = committedPos;
+    let nl;
+    while ((nl = text.indexOf("\n", scanPos)) !== -1) {
+      const rawLine = nl > scanPos && text.charCodeAt(nl - 1) === 13 ? text.slice(scanPos, nl - 1) : text.slice(scanPos, nl);
+      scanPos = nl + 1;
+      if (fenceChar) {
+        let p = 0;
+        while (p < rawLine.length && (rawLine.charCodeAt(p) === 32 || rawLine.charCodeAt(p) === 9)) p += 1;
+        let run = 0;
+        const fc = fenceChar.charCodeAt(0);
+        while (p + run < rawLine.length && rawLine.charCodeAt(p + run) === fc) run += 1;
+        let q = p + run;
+        while (q < rawLine.length && (rawLine.charCodeAt(q) === 32 || rawLine.charCodeAt(q) === 9)) q += 1;
+        if (run >= fenceLen && q === rawLine.length) {
+          fenceChar = "";
+          fenceLen = 0;
+        }
+      } else {
+        const open = rawLine.match(FENCE_OPEN);
+        if (open) {
+          fenceChar = open[2][0];
+          fenceLen = open[2].length;
+        } else if (rawLine.length === 0) {
+          commitEnd = scanPos;
+        }
+      }
+    }
+    return commitEnd;
+  };
   const flush = () => {
     state.raf = 0;
-    // Measured before the DOM grows: a reader who scrolled up stays put, while one at the bottom keeps following.
+    // Batch all layout reads before DOM writes so we never force synchronous layout mid-frame.
     const followChat = isChatAtBottom(scroller);
+    const hasNewReasoning = state.reasoning.length !== reasoningLen;
+    const hasNewText = state.text.length !== renderedTextLen;
+    const followThinking = state.thinkingBody && hasNewReasoning
+      ? state.thinkingBody.scrollHeight - state.thinkingBody.scrollTop - state.thinkingBody.clientHeight < 24
+      : true;
     // The first thinking or content token ends the read: the bar gives way to the streaming text.
     if (state.bar && (state.text || state.reasoning)) {
       if (state.barTimer) { clearTimeout(state.barTimer); state.barTimer = 0; }
@@ -346,27 +389,69 @@ function createStreamingView() {
       spinner.appendChild(icon("spark", 13));
       summary.append(spinner, document.createTextNode("Thinking…"));
       state.thinkingBody = el("div", "t-body");
+      thinkingTextNode = document.createTextNode("");
+      state.thinkingBody.appendChild(thinkingTextNode);
       state.thinkingEl.append(summary, state.thinkingBody);
       node.prepend(state.thinkingEl);
     }
-    if (state.thinkingBody) {
-      // Measured before the text grows: a reader who scrolled up to read earlier reasoning stays put.
-      const body = state.thinkingBody;
-      const follow = body.scrollHeight - body.scrollTop - body.clientHeight < 24;
-      body.textContent = state.reasoning;
-      if (follow) body.scrollTop = body.scrollHeight;
-    }
-    if (state.text) {
-      if (!state.contentEl) {
-        state.contentEl = el("div", "content");
-        node.appendChild(state.contentEl);
+    if (state.thinkingBody && hasNewReasoning) {
+      if (thinkingTextNode && state.reasoning.length >= reasoningLen) {
+        thinkingTextNode.appendData(state.reasoning.slice(reasoningLen));
+      } else {
+        thinkingTextNode = document.createTextNode(state.reasoning);
+        state.thinkingBody.replaceChildren(thinkingTextNode);
       }
-      try {
-        state.contentEl.replaceChildren(renderMarkdown(state.text));
-      } catch {
-        state.contentEl.textContent = String(state.text ?? "");
+      reasoningLen = state.reasoning.length;
+    }
+    if (hasNewText) {
+      const text = state.text;
+      if (!text) {
+        committedPos = 0;
+        scanPos = 0;
+        fenceChar = "";
+        fenceLen = 0;
+        tailNodes = [];
+        if (state.contentEl) state.contentEl.textContent = "";
+        renderedTextLen = 0;
+      } else {
+        if (!state.contentEl) {
+          state.contentEl = el("div", "content");
+          node.appendChild(state.contentEl);
+        }
+        if (text.length < scanPos) {
+          committedPos = 0;
+          scanPos = 0;
+          fenceChar = "";
+          fenceLen = 0;
+          tailNodes = [];
+          state.contentEl.textContent = "";
+        }
+        try {
+          const commitEnd = advanceMarkdownCommit(text);
+          for (const oldNode of tailNodes) oldNode.remove();
+          tailNodes = [];
+          if (commitEnd > committedPos) {
+            state.contentEl.appendChild(renderMarkdown(text.slice(committedPos, commitEnd)));
+            committedPos = commitEnd;
+          }
+          const tailText = text.slice(committedPos);
+          if (tailText) {
+            const frag = renderMarkdown(tailText);
+            tailNodes = [...frag.childNodes];
+            state.contentEl.appendChild(frag);
+          }
+        } catch {
+          committedPos = 0;
+          scanPos = 0;
+          fenceChar = "";
+          fenceLen = 0;
+          tailNodes = [];
+          state.contentEl.textContent = String(text ?? "");
+        }
+        renderedTextLen = text.length;
       }
     }
+    if (hasNewReasoning && state.thinkingBody && followThinking) state.thinkingBody.scrollTop = state.thinkingBody.scrollHeight;
     if (followChat) scrollChat(true);
   };
   state.schedule = () => {
@@ -505,7 +590,10 @@ async function streamReply(model, history, signal, tools = null) {
         throw new Error("Lost connection to the sushi server before the reply finished. Check that it is running, then Retry.");
       });
       done = chunk.done;
-      buffer += decoder.decode(chunk.value ?? new Uint8Array(), { stream: !done });
+      let deltaText = decoder.decode(chunk.value ?? new Uint8Array(), { stream: !done });
+      if (deltaText.includes("\r")) deltaText = deltaText.replace(/\r\n/g, "\n");
+      if (buffer.endsWith("\r") && deltaText.startsWith("\n")) buffer = buffer.slice(0, -1);
+      buffer += deltaText;
       buffer = readSsePayloads(buffer, (payload) => {
         if (payload === "[DONE]") {
           completed = true;
@@ -547,7 +635,7 @@ async function streamReply(model, history, signal, tools = null) {
           view.schedule();
           perfMon.delta();
         }
-      }, done);
+      }, done, true);
     }
   } catch (error) {
     if (!(signal.aborted && error.name === "AbortError")) {
@@ -649,6 +737,25 @@ async function approveToolCall(call, { directory, write, exfilUrl, signal } = {}
 }
 async function runResearchTurn(model, messages, signal, tools, vision, directory, edit) {
   const nudge = { role: "user", content: "You have used every tool round for this question. Answer now from the results above, without calling tools." };
+  const appendTurnMessage = (message, index, { scroll = null, toolCall = null } = {}) => {
+    if (typeof appendMessageNode !== "function" || typeof currentChat === "undefined" || !currentChat || currentChat.messages !== messages) {
+      renderTranscript(false, scroll);
+      return;
+    }
+    const scroller = $("chatScroll");
+    const keepTop = scroll ? scroll.scrollTop : scroller.scrollTop;
+    const toBottom = scroll ? scroll.atBottom : isChatAtBottom(scroller);
+    try {
+      if (message.role === "assistant") $("chatMessages").querySelector(".msg.last")?.classList.remove("last");
+      const node = appendMessageNode(message, { last: message.role === "assistant", toolCall });
+      if (node) node.dataset.mi = String(index);
+    } catch {
+      renderTranscript(false, scroll);
+      return;
+    }
+    if (toBottom) scrollChat(true);
+    else scroller.scrollTop = keepTop;
+  };
   let lastScroll = null;
   for (let round = 0; round <= 8; round++) {
     if (signal.aborted) return lastScroll;
@@ -674,7 +781,7 @@ async function runResearchTurn(model, messages, signal, tools, vision, directory
         ...(calls.length ? { tool_calls: calls } : {}) });
     }
     if (!calls.length || result.aborted) return lastScroll;
-    renderTranscript(false, lastScroll);
+    appendTurnMessage(messages[messages.length - 1], messages.length - 1, { scroll: lastScroll });
     lastScroll = null;
     const images = [];
     const approvalScope = typeof toolApprovalScope === "function" ? toolApprovalScope(directory, edit) : `${directory || ""}|${edit ? "w" : "r"}`;
@@ -707,16 +814,17 @@ async function runResearchTurn(model, messages, signal, tools, vision, directory
         }
       }
       const isRemoteViewImage = call.function.name === "view_image" && !!outUrl;
-      messages.push({
+      const toolMsg = {
         role: "tool",
         tool_call_id: call.id,
         name: call.function.name,
         content: output.text,
         ...(isRemoteViewImage ? { outboundUrl: true } : {}),
         ...(output.image ? { images: [output.image] } : {}),
-      });
+      };
+      messages.push(toolMsg);
       if (output.image) images.push(output.image);
-      renderTranscript();
+      appendTurnMessage(toolMsg, messages.length - 1, { toolCall: call });
     }
     if (images.length) messages.push({ role: "user", content: "Images returned by the tools:", images, toolImages: true });
   }
@@ -807,10 +915,31 @@ async function regenerateLast() {
 /* ------------------------------------------------------------
    Composer
    ------------------------------------------------------------ */
-function autosizePrompt() {
+let autosizeRaf = 0;
+let lastAutosizeSig = "";
+function applyAutosizePrompt() {
+  autosizeRaf = 0;
   const input = $("promptInput");
+  if (!input) return;
+  const val = input.value;
+  if (!val) {
+    if (lastAutosizeSig !== "0:0") {
+      lastAutosizeSig = "0:0";
+      input.style.height = "";
+    }
+    return;
+  }
+  let nl = 0;
+  for (let i = 0; i < val.length; i += 1) if (val.charCodeAt(i) === 10) nl += 1;
+  const sig = `${val.length}:${nl}:${input.clientWidth || 0}`;
+  if (sig === lastAutosizeSig) return;
+  lastAutosizeSig = sig;
   input.style.height = "auto";
   input.style.height = `${Math.min(200, input.scrollHeight)}px`;
+}
+function autosizePrompt() {
+  if (typeof requestAnimationFrame !== "function") { applyAutosizePrompt(); return; }
+  if (!autosizeRaf) autosizeRaf = requestAnimationFrame(applyAutosizePrompt);
 }
 $("sendButton").onclick = () => {
   const text = $("promptInput").value;
@@ -865,7 +994,7 @@ $("composer").addEventListener("drop", (event) => {
   event.preventDefault();
   addComposerFiles(event.dataTransfer?.files ?? []).catch(() => toast("Could not read that file", "err"));
 });
-const isPromptImeEvent = createImeGuard($("promptInput"));
+const isPromptImeEvent = (typeof createImeGuard === "function" ? createImeGuard : _chatImeGuard)($("promptInput"));
 $("promptInput").addEventListener("keydown", (event) => {
   if (isPromptImeEvent(event)) return;
   if (event.key === "Escape" && editing) {

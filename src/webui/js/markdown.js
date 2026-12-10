@@ -428,7 +428,16 @@ function readFence(lines, start, open) {
   return { node: codeBlockNode(lang, code.join("\n")), next: index + 1 };
 }
 const LIST_ITEM = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
-const indentOf = (line) => line.match(/^[ \t]*/)[0].replace(/\t/g, "    ").length;
+function indentOf(line) {
+  let n = 0;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line.charCodeAt(i);
+    if (ch === 32) n += 1;
+    else if (ch === 9) n += 4;
+    else break;
+  }
+  return n;
+}
 const MAX_LIST_DEPTH = 32;
 // A list's items sit at the indent of its first; a deeper item opens a list inside the item above it, up to MAX_LIST_DEPTH.
 function readList(lines, start, parentIndent, depth = 0, opts = null) {
@@ -530,13 +539,16 @@ function renderMarkdown(text, opts = null) {
       }
       continue;
     }
-    if (tableCells(line) && index + 1 < lines.length && isTableSeparator(lines[index + 1])) {
-      const headerCells = tableCells(line);
-      const aligns = tableCells(lines[index + 1]).map(tableAlign);
+    const headerCells = tableCells(line);
+    const sepCells = headerCells && index + 1 < lines.length ? tableCells(lines[index + 1]) : null;
+    if (headerCells && sepCells && sepCells.every((cell) => /^:?-+:?$/.test(cell))) {
+      const aligns = sepCells.map(tableAlign);
       index += 2;
       const rows = [];
-      while (index < lines.length && tableCells(lines[index])) {
-        rows.push(tableCells(lines[index]));
+      while (index < lines.length) {
+        const rowCells = tableCells(lines[index]);
+        if (!rowCells) break;
+        rows.push(rowCells);
         index += 1;
       }
       const wrap = el("div", "table-wrap");
@@ -585,7 +597,7 @@ function renderMarkdown(text, opts = null) {
       !/^#{1,6}\s/.test(lines[index]) &&
       !/^>\s?/.test(lines[index]) &&
       !lines[index].match(/^(\s*)([-*+]|\d+[.)])\s+/) &&
-      !(tableCells(lines[index]) && index + 1 < lines.length && isTableSeparator(lines[index + 1]))
+      !(index + 1 < lines.length && lines[index].includes("|") && lines[index + 1].includes("|") && tableCells(lines[index]) && isTableSeparator(lines[index + 1]))
     ) {
       paragraph.push(lines[index]);
       index += 1;

@@ -364,33 +364,41 @@ function main() {
     assert.equal($('chatConvFilter').dataset.totalCount, '3');
     assert.equal($('chatConvCountHost').textContent.trim(), '3 / 50');
     assert.equal($('chatConvFilterClear').hidden, true);
-    assert.equal(document.querySelectorAll('#conversationList .conv-item').length, 3);
+    const rowNodesBefore = [...document.querySelectorAll('#conversationList .conv-item')];
+    assert.equal(rowNodesBefore.length, 3);
     assert.equal(document.querySelector('.conv-item[data-chat="c1"] .c-folder').textContent, 'acme-api');
     assert.equal(document.querySelector('.conv-item[data-chat="c3"] .c-folder'), null);
 
-    // Filter by directory substring (case-insensitive)
+    // Filter by directory substring (case-insensitive) toggles .hidden with zero DOM teardown
     $('chatConvFilter').value = 'SUSHI';
     $('chatConvFilter').dispatchEvent({ type: 'input' });
     assert.equal($('chatConvFilter').dataset.visibleCount, '1');
     assert.equal($('chatConvFilter').dataset.totalCount, '3');
     assert.equal($('chatConvCountHost').textContent.trim(), '1 of 3');
     assert.equal($('chatConvFilterClear').hidden, false);
-    assert.equal(document.querySelectorAll('#conversationList .conv-item').length, 1);
-    assert.equal(document.querySelector('#conversationList .conv-item').dataset.chat, 'c2');
+    const visibleFiltered = [...document.querySelectorAll('#conversationList .conv-item')].filter((n) => !n.hidden);
+    assert.equal(visibleFiltered.length, 1);
+    assert.equal(visibleFiltered[0].dataset.chat, 'c2');
+    assert.equal(visibleFiltered[0], rowNodesBefore[1], 'filtering preserves existing row DOM node without teardown');
+    assert.equal(rowNodesBefore[0].hidden, true);
+    assert.equal(rowNodesBefore[2].hidden, true);
     assert.equal(ctx.__get().chats.length, 3, 'filtering never mutates stored chats');
 
     // No match state
     $('chatConvFilter').value = 'nonexistent-xyz';
     $('chatConvFilter').dispatchEvent({ type: 'input' });
     assert.equal($('chatConvFilter').dataset.visibleCount, '0');
+    assert.equal([...document.querySelectorAll('#conversationList .conv-item')].filter((n) => !n.hidden).length, 0);
     assert.match($('conversationList').textContent, /No matching conversations/);
 
-    // Escape clears filter & stops propagation
+    // Escape clears filter & stops propagation, restoring exact preserved row nodes
     let stopped = false;
     $('chatConvFilter').dispatchEvent({ type: 'keydown', key: 'Escape', preventDefault() {}, stopPropagation() { stopped = true; } });
     assert.equal(stopped, true, 'Escape on non-empty filter stops propagation');
     assert.equal($('chatConvFilter').value, '');
-    assert.equal(document.querySelectorAll('#conversationList .conv-item').length, 3);
+    const restoredRows = [...document.querySelectorAll('#conversationList .conv-item')].filter((n) => !n.hidden);
+    assert.equal(restoredRows.length, 3);
+    assert.deepEqual(restoredRows, rowNodesBefore, 'clearing filter keeps the exact original row DOM nodes');
 
     // 4-second inline Delete? confirmation
     const findByAria = (root, label) => root.querySelectorAll('button').find((b) => b.getAttribute('aria-label') === label) || null;
@@ -618,7 +626,227 @@ function main() {
     assert.equal(navClicks.advanced, 1, 'Compact hint Advanced button switches to Advanced mode');
   }
 
-  console.log('Web UI chat redesign: passed (stage header, searchable sidebar, empty banner, tool blocks, 4 inspector panes)');
+  // 5. Regression tests: noChatModel() opens collapsed desktop rightbar + #chatDomainModel (#196 #15)
+  //    & data-busy sync alongside aria-busy (#195 #5)
+  {
+    // Collapse right sidebar & #chatDomainModel on desktop (matchMedia returns matches: false)
+    $('chatPanel').classList.remove('right-open');
+    $('chatDomainModel').open = false;
+    $('chatDomainModel').dataset.state = 'closed';
+    let selectFocused = 0;
+    $('modelSelect').focus = () => { selectFocused += 1; };
+
+    ctx.noChatModel();
+    assert.equal($('chatPanel').classList.contains('right-open'), true, 'noChatModel() opens collapsed desktop right sidebar');
+    assert.equal($('chatDomainModel').open, true, 'noChatModel() expands collapsed #chatDomainModel details');
+    assert.equal($('chatDomainModel').dataset.state, 'open', 'noChatModel() syncs #chatDomainModel data-state="open"');
+    assert.equal(selectFocused, 1, 'noChatModel() focuses #modelSelect after revealing it');
+
+    // Verify data-busy stays synced with aria-busy on Load / Retry load buttons
+    modelStore.list = [
+      { id: 'DS4.1-unloaded', state: 'unloaded', loaded: false, capabilities: ['chat'], context_length: 65536, reasoning_efforts: ['off', 'high'], default_reasoning_effort: 'high' },
+    ];
+    modelStore.emit();
+    $('modelSelect').value = 'DS4.1-unloaded';
+    $('modelSelect').dispatchEvent({ type: 'change' });
+    const idleBannerBtn = $('chatEmptyReady').querySelector('button[data-ui="action-button"]');
+    assert.ok(idleBannerBtn, 'unloaded model empty banner has Load now button');
+    assert.equal(idleBannerBtn.dataset.busy, 'false', 'idle banner Load now has data-busy="false"');
+    const idleStatusBtn = $('modelStatus').querySelector('button');
+    assert.ok(idleStatusBtn, 'unloaded modelStatus has Load now button');
+    assert.equal(idleStatusBtn.dataset.busy, 'false', 'idle modelStatus Load now has data-busy="false"');
+
+    modelStore.pending.set('DS4.1-unloaded', 'load');
+    ctx.renderModelStatus();
+    const busyStatusBtn = $('modelStatus').querySelector('button');
+    assert.ok(busyStatusBtn, 'pending modelStatus still renders disabled Loading… button');
+    assert.equal(busyStatusBtn.getAttribute('aria-busy'), 'true');
+    assert.equal(busyStatusBtn.dataset.busy, 'true', 'data-busy syncs with aria-busy="true" when pending');
+    modelStore.pending.delete('DS4.1-unloaded');
+  }
+
+  // 6. Streaming incremental block freezing + thinkingBody Text.appendData + markdown indentOf/tableCells
+  {
+    const mdStart = mainScript.indexOf('function inlineNodes(');
+    const mdEnd = mainScript.indexOf('function readSsePayloads(');
+    const svStart = mainScript.indexOf('function createStreamingView(');
+    const svEnd = mainScript.indexOf('function replyMeta(');
+    assert.ok(mdStart > 0 && mdEnd > mdStart && svStart > 0 && svEnd > svStart, 'must locate markdown.js and createStreamingView');
+
+    const streamDoc = createMiniDocument('<div id="chatEmpty"></div><div id="chatScroll"><div id="chatMessages"></div></div>');
+    const origText = streamDoc.createTextNode.bind(streamDoc);
+    let appendDataCalls = 0;
+    streamDoc.createTextNode = (val) => {
+      const t = origText(val);
+      t.appendData = (delta) => { appendDataCalls += 1; t.nodeValue += String(delta); };
+      return t;
+    };
+    const origCreateEl = streamDoc.createElement.bind(streamDoc);
+    const patchNode = (n) => {
+      if (!n.prepend) {
+        n.prepend = (...nodes) => {
+          const first = n.childNodes[0] || null;
+          for (const ch of nodes) n.insertBefore(ch, first);
+        };
+      }
+      return n;
+    };
+    streamDoc.createElement = (tag) => patchNode(origCreateEl(tag));
+    patchNode(streamDoc.getElementById('chatMessages'));
+    let rafQueue = [];
+    const sWin = {
+      document: streamDoc,
+      window: null,
+      $: (id) => streamDoc.getElementById(id),
+      el: (tag, cls, text) => {
+        const n = streamDoc.createElement(tag);
+        if (cls) n.className = cls;
+        if (text !== undefined) n.textContent = String(text);
+        return n;
+      },
+      icon: (name, size = 13) => {
+        const svg = streamDoc.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        svg.setAttribute('width', size);
+        return svg;
+      },
+      isChatAtBottom: () => true,
+      scrollChat: () => {},
+      captureChatScroll: () => ({ atBottom: true, scrollTop: 0 }),
+      requestAnimationFrame: (fn) => { rafQueue.push(fn); return rafQueue.length; },
+      cancelAnimationFrame: () => {},
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+      setInterval: () => 1,
+      clearInterval: () => {},
+      performance: { now: () => 100 },
+      copyText: () => {},
+    };
+    sWin.window = sWin;
+    const sCtx = vm.createContext(sWin);
+    vm.runInContext(mainScript.slice(mdStart, mdEnd), sCtx);
+    vm.runInContext(mainScript.slice(svStart, svEnd), sCtx);
+
+    // Verify fast indentOf with spaces & tabs
+    assert.equal(sCtx.indentOf('  - a'), 2);
+    assert.equal(sCtx.indentOf('\t  - a'), 6);
+    assert.equal(sCtx.indentOf('plain'), 0);
+
+    // Verify table rendering with cached tableCells
+    const tblHost = sWin.el('div');
+    tblHost.appendChild(sCtx.renderMarkdown('| A | B |\n|:---|---:|\n| 1 | 2 |\n| 3 | 4 |'));
+    assert.equal(tblHost.querySelectorAll('th').length, 2);
+    assert.equal(tblHost.querySelectorAll('td').length, 4);
+    assert.equal(tblHost.querySelectorAll('td')[3].textContent, '4');
+
+    // Verify incremental createStreamingView: frozen blocks stay identical across frames, open fences never split
+    const view = sCtx.createStreamingView();
+    const flushRaf = () => { const q = rafQueue; rafQueue = []; for (const fn of q) fn(); };
+    view.reasoning += 'Step 1. ';
+    view.schedule();
+    flushRaf();
+    const thinkTextNode = view.thinkingBody.firstChild;
+    view.reasoning += 'Step 2.';
+    view.schedule();
+    flushRaf();
+    assert.equal(view.thinkingBody.firstChild, thinkTextNode, 'thinkingBody keeps same Text node across frames');
+    assert.equal(view.thinkingBody.textContent, 'Step 1. Step 2.');
+    assert.equal(appendDataCalls, 2, 'thinkingBody uses Text.appendData for deltas');
+
+    view.text += 'First paragraph.\n\n```js\nconst a = 1;\n\nconst b = 2;';
+    view.schedule();
+    flushRaf();
+    const firstP = view.contentEl.children[0];
+    assert.equal(firstP.tagName, 'P');
+    assert.equal(firstP.textContent, 'First paragraph.');
+    // Blank line inside open code fence must NOT split the code block!
+    assert.equal(view.contentEl.querySelectorAll('.code-block').length, 1);
+
+    // Close fence + add trailing paragraph -> firstP remains exact same frozen DOM node!
+    view.text += '\n```\n\nTrailing para';
+    view.schedule();
+    flushRaf();
+    assert.equal(view.contentEl.children[0], firstP, 'frozen first paragraph node is preserved without DOM rebuild');
+    const frozenCode = view.contentEl.children[1];
+    assert.ok(frozenCode.classList.contains('code-block'), 'closed code block is frozen');
+    assert.equal(view.contentEl.children[2].textContent, 'Trailing para');
+
+    // Verify chatTitle() WeakMap cache invalidates when chat.messages is replaced with a same-length array
+    const replaceableChat = { id: 'rep1', title: '', messages: [{ role: 'assistant', content: 'only asst' }] };
+    assert.equal(ctx.chatTitle(replaceableChat), 'New chat');
+    replaceableChat.messages = [{ role: 'user', content: 'Fresh user message' }];
+    assert.equal(ctx.chatTitle(replaceableChat), 'Fresh user message', 'chatTitle invalidates on same-length messages array replacement');
+
+    // Stream more tokens into trailing paragraph -> BOTH firstP and frozenCode stay exact same DOM nodes!
+    view.text += ' continues!';
+    view.schedule();
+    flushRaf();
+    assert.equal(view.contentEl.children[0], firstP, 'firstP stays frozen');
+    assert.equal(view.contentEl.children[1], frozenCode, 'closed code block stays frozen');
+    assert.equal(view.contentEl.children[2].textContent, 'Trailing para continues!');
+
+    // Resetting state.text to empty or shorter than scanPos clears contentEl cleanly without stale cursors
+    view.text = '';
+    view.schedule();
+    flushRaf();
+    assert.equal(view.contentEl.textContent, '', 'clearing state.text empties contentEl');
+    view.text = 'Short reset';
+    view.schedule();
+    flushRaf();
+    assert.equal(view.contentEl.textContent, 'Short reset', 'streaming recovers cleanly after reset');
+    view.finalize();
+
+    // Verify runResearchTurn appends assistant & tool nodes incrementally (zero full transcript rebuilds)
+    const loopStart = mainScript.indexOf('const WEB_FILE_TOOLS =');
+    const loopEnd = mainScript.indexOf('async function runTurn(', loopStart);
+    const outStart = mainScript.indexOf('const OUTBOUND_HOST_ALLOWLIST =');
+    const outEnd = mainScript.indexOf('const imagePreviewCache =', outStart);
+    const appended = [];
+    let fullRebuilds = 0;
+    const turnChat = { id: 't1', messages: [{ role: 'user', content: 'hi' }] };
+    const msgsHost = streamDoc.getElementById('chatMessages');
+    msgsHost.replaceChildren();
+    const rWin = {
+      document: streamDoc,
+      $: (id) => streamDoc.getElementById(id),
+      currentChat: turnChat,
+      isChatAtBottom: () => true,
+      scrollChat: () => {},
+      renderTranscript: () => { fullRebuilds += 1; },
+      appendMessageNode: (msg, opts) => {
+        const node = sWin.el('div', msg.role === 'assistant' ? 'msg assistant last' : 'thinking tool-result');
+        msgsHost.appendChild(node);
+        appended.push({ role: msg.role, node, toolCall: opts?.toolCall });
+        return node;
+      },
+      approveToolCall: async () => 'allow',
+      callResearchTools: async () => ({ text: 'file contents' }),
+      streamReply: (() => {
+        let round = 0;
+        return async () => {
+          round += 1;
+          if (round === 1) return { text: 'Checking', reasoning: '', meta: null, tool_calls: [{ id: 'tc1', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.txt"}' } }] };
+          return { text: 'Done', reasoning: '', meta: null, tool_calls: [] };
+        };
+      })(),
+    };
+    const rCtx = vm.createContext(rWin);
+    vm.runInContext(mainScript.slice(outStart, outEnd), rCtx);
+    vm.runInContext(mainScript.slice(loopStart, loopEnd), rCtx);
+    return rCtx.runResearchTurn('m', turnChat.messages, { aborted: false }, [{ type: 'function', function: { name: 'read_file' } }], false, '/tmp', false).then(() => {
+      assert.equal(fullRebuilds, 0, 'runResearchTurn must not rebuild full transcript per tool call');
+      assert.equal(appended.length, 2, 'assistant + tool nodes appended incrementally');
+      assert.equal(appended[0].role, 'assistant');
+      assert.equal(appended[0].node.dataset.mi, '1', 'assistant node.dataset.mi matches index 1');
+      assert.equal(appended[1].role, 'tool');
+      assert.equal(appended[1].node.dataset.mi, '2', 'tool node.dataset.mi matches index 2');
+      assert.equal(appended[1].toolCall?.id, 'tc1');
+    });
+  }
 }
 
-main();
+Promise.resolve(main()).then(() => {
+  console.log('Web UI chat redesign: passed (stage header, searchable sidebar, empty banner, tool blocks, 4 inspector panes)');
+}).catch((err) => {
+  console.error(err);
+  process.exitCode = 1;
+});
