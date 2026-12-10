@@ -437,33 +437,28 @@ async function main() {
         },
       };
       const { page, context } = await open(browser, customSrv, '/board', { clock: true });
-      await page.waitForSelector('#boardWorkers .board-worker');
-      const pills = await page.evaluate(() => [...document.querySelectorAll('#boardWorkers .board-worker-pick')].map((b) => ({ text: b.textContent, title: b.title })));
-      assert.ok(pills[2].text.includes('exit 137'), `the crash exit code shows on the compact pill (${pills[2].text})`);
-      assert.match(pills[2].title, /exit 137/);
-      assert.match(pills[2].title, /killed by SIGKILL/, `stderr preview is in the tooltip (${pills[2].title})`);
-      assert.ok(pills[3].text.includes('signal 9'), `signal death renders signal N on the compact pill (${pills[3].text})`);
-      assert.ok(!pills[3].text.includes('exit -9'), `signal death must not render exit -9 on the compact pill (${pills[3].text})`);
-      assert.match(pills[3].title, /signal 9/);
-      assert.doesNotMatch(pills[3].title, /exit -9/);
-      assert.match(pills[3].title, /terminated by SIGKILL/);
-
-      // Switch to Table view to verify full activity snippets, state labels, and Stop actions.
-      await page.click('#boardWorkersViewToggle button[data-view="table"]');
       await page.waitForSelector('#boardWorkers .bw-row');
       const rows = await page.evaluate(() => [...document.querySelectorAll('#boardWorkers .bw-row')].map((tr) => ({
+        title: tr.querySelector('.bw-worker-btn')?.title || '',
         activity: tr.querySelector('td[data-col="activity"]')?.textContent || '',
-        stops: tr.querySelectorAll('td[data-col="actions"] .bw-act-btn.stop').length,
+        pauses: tr.querySelectorAll('td[data-col="actions"] button[data-action="pause"]').length,
+        deletes: tr.querySelectorAll('td[data-col="actions"] button[data-action="delete"]').length,
+        avatars: tr.querySelectorAll('[data-ui="pixel-avatar"] svg').length,
       })));
+      assert.equal(rows.every((r) => r.avatars === 1), true, 'every worker row renders a 64x64@2x PixelAvatar SVG');
+      assert.match(rows[2].title, /exit 137/);
+      assert.match(rows[2].title, /killed by SIGKILL/, `stderr preview is in the tooltip (${rows[2].title})`);
+      assert.match(rows[3].title, /signal 9/);
+      assert.doesNotMatch(rows[3].title, /exit -9/);
+      assert.match(rows[3].title, /terminated by SIGKILL/);
       assert.ok(rows[0].activity.includes('streaming 420 ch'), `an answer streaming after thinking shows the stream count (${rows[0].activity})`);
       assert.ok(!rows[0].activity.includes('thinking 1.2k ch'), `streaming takes precedence while thinking_chars stays set (${rows[0].activity})`);
       assert.ok(rows[1].activity.includes('streaming 420 ch'), `streaming progress shows in table activity (${rows[1].activity})`);
       assert.ok(rows[2].activity.includes('exited · exit 137'), `the crash exit code shows in the table state pill (${rows[2].activity})`);
       assert.ok(rows[3].activity.includes('exited · signal 9'), `signal death renders signal N in table state pill (${rows[3].activity})`);
       assert.ok(!rows[3].activity.includes('exit -9'), `signal death must not render exit -9 in table state pill (${rows[3].activity})`);
-      assert.equal(rows.reduce((n, r) => n + r.stops, 0), 2, 'only running workers offer Stop in table view');
-      await page.click('#boardWorkersViewToggle button[data-view="compact"]');
-      await page.waitForSelector('#boardWorkers .board-worker');
+      assert.equal(rows.reduce((n, r) => n + r.pauses, 0), 2, 'active workers offer Pause in table view');
+      assert.equal(rows.reduce((n, r) => n + r.deletes, 0), 2, 'ended workers offer Delete in table view');
 
       const before = workerCalls.length;
       await page.clock.runFor(4500);
@@ -644,7 +639,7 @@ async function main() {
       page.on('requestfailed', (req) => {
         if (new URL(req.url()).pathname === '/api/board/workers') abortedWorkerUrls.push(req.url());
       });
-      await page.waitForSelector('#boardWorkers .board-worker');
+      await page.waitForSelector('#boardWorkers .bw-row');
       // Advance clock so the 4s worker poll fires while /api/board/wait is still pending.
       await page.clock.runFor(4100);
       await workerInFlight;
@@ -981,35 +976,28 @@ async function main() {
       };
 
       const { page, context, errors } = await open(browser, customSrv, '/board', { clock: true });
-      await page.waitForSelector('#boardWorkers .board-worker');
-
-      // 1. Running worker pill shows active_tool, last_error, thinking_preview & token telemetry tooltip, and zero "pid 0" noise;
-      //    Table view renders KV cache % and quick @ mention buttons for both live & exited workers.
-      const pillInfo = await page.evaluate(() => ({
-        pickTexts: [...document.querySelectorAll('#boardWorkers .board-worker-pick')].map((b) => b.textContent),
-        pickTitles: [...document.querySelectorAll('#boardWorkers .board-worker-pick')].map((b) => b.title),
-        hasErrClass: document.querySelector('#boardWorkers .board-worker:first-child').classList.contains('has-error'),
-        errBadge: document.querySelector('#boardWorkers .board-worker:first-child .board-worker-err')?.textContent || null,
-        toolBadge: document.querySelector('#boardWorkers .board-worker:first-child .board-worker-tool')?.textContent || null,
-      }));
-      assert.doesNotMatch(pillInfo.pickTitles[0], /pid 0|pid \?/, `native worker tooltip omits pid 0 (${pillInfo.pickTitles[0]})`);
-      assert.doesNotMatch(pillInfo.pickTitles[1], /pid 0|pid \?/, `exited native worker tooltip omits pid ? (${pillInfo.pickTitles[1]})`);
-      assert.match(pillInfo.pickTitles[0], /Thinking: …checking lock order in queue\.zig/, `thinking_preview in tooltip (${pillInfo.pickTitles[0]})`);
-      assert.match(pillInfo.pickTitles[0], /Error: SSE read timeout/, `last_error in tooltip (${pillInfo.pickTitles[0]})`);
-      assert.match(pillInfo.pickTitles[0], /Tokens: 338k in \(92% cache\) · 4\.5k out/, `token telemetry in tooltip (${pillInfo.pickTitles[0]})`);
-      assert.equal(pillInfo.hasErrClass, true, 'last_error marks worker card with .has-error');
-      assert.equal(pillInfo.errBadge, 'err', 'last_error renders compact err badge');
-      assert.equal(pillInfo.toolBadge, 'bash', 'running worker shows active_tool badge');
-      assert.equal(await page.isHidden('#boardLogDrawer'), true, 'session drawer starts hidden');
-
-      // Switch to Table view to verify KV cache % and quick @ mention buttons for live and exited workers.
-      await page.click('#boardWorkersViewToggle button[data-view="table"]');
       await page.waitForSelector('#boardWorkers .bw-row');
+
+      // 1. Table-only Workers view shows active_tool, last_error, thinking_preview & token telemetry tooltip,
+      //    KV cache %, zero "pid 0" noise, and quick @ mention buttons for both live & exited workers.
       const tableInfo = await page.evaluate(() => ({
+        pickTexts: [...document.querySelectorAll('#boardWorkers .bw-worker-btn')].map((b) => b.textContent),
+        pickTitles: [...document.querySelectorAll('#boardWorkers .bw-worker-btn')].map((b) => b.title),
+        hasErrClass: document.querySelector('#boardWorkers .bw-row:first-child').classList.contains('has-error'),
+        errSnippet: document.querySelector('#boardWorkers .bw-row:first-child .bw-snippet.is-err')?.textContent || null,
+        toolBadge: document.querySelector('#boardWorkers .bw-row:first-child .bw-tool-chip')?.textContent || null,
         mentionTitles: [...document.querySelectorAll('#boardWorkers .bw-act-btn[data-focus-role="mention"]')].map((b) => b.title),
-        firstTokens: document.querySelector('#boardWorkers .bw-row:first-child td[data-col="tokens"]')?.textContent || '',
+        firstContext: document.querySelector('#boardWorkers .bw-row:first-child td[data-col="context"]')?.textContent || '',
       }));
-      assert.ok(tableInfo.firstTokens.includes('92%'), `table tokens cell shows KV cache-hit % (${tableInfo.firstTokens})`);
+      assert.doesNotMatch(tableInfo.pickTitles[0], /pid 0|pid \?/, `native worker tooltip omits pid 0 (${tableInfo.pickTitles[0]})`);
+      assert.doesNotMatch(tableInfo.pickTitles[1], /pid 0|pid \?/, `exited native worker tooltip omits pid ? (${tableInfo.pickTitles[1]})`);
+      assert.match(tableInfo.pickTitles[0], /Thinking: …checking lock order in queue\.zig/, `thinking_preview in tooltip (${tableInfo.pickTitles[0]})`);
+      assert.match(tableInfo.pickTitles[0], /Error: SSE read timeout/, `last_error in tooltip (${tableInfo.pickTitles[0]})`);
+      assert.match(tableInfo.pickTitles[0], /Tokens: 338k in \(92% cache\) · 4\.5k out/, `token telemetry in tooltip (${tableInfo.pickTitles[0]})`);
+      assert.equal(tableInfo.hasErrClass, true, 'last_error marks worker row with .has-error');
+      assert.equal(tableInfo.toolBadge, 'bash', 'running worker shows active_tool badge');
+      assert.equal(await page.isHidden('#boardLogDrawer'), true, 'session drawer starts hidden');
+      assert.ok(tableInfo.firstContext.includes('92%'), `table context cell shows KV cache-hit % (${tableInfo.firstContext})`);
       assert.deepEqual(
         tableInfo.mentionTitles,
         ['Insert @rev-sushi-641 into board composer', 'Insert @old-worker into board composer'],
@@ -1021,17 +1009,15 @@ async function main() {
       assert.equal(await page.inputValue('#boardInput'), '@rev-sushi-641 ', '@ button inserts mention into board composer');
       assert.equal(await page.isHidden('#boardLogDrawer'), true, 'clicking @ does not open session drawer');
       await page.fill('#boardInput', '');
-      await page.click('#boardWorkersViewToggle button[data-view="compact"]');
-      await page.waitForSelector('#boardWorkers .board-worker');
 
-      // 2. Clicking the worker's @name pill (.board-worker-pick) opens its live Session panel (#boardLogDrawer),
+      // 2. Clicking the worker's @name button (.bw-worker-btn) opens its live Session panel (#boardLogDrawer),
       //    marks .log-active, renders header counters + log_path, history cards, and live stream (zero XSS).
-      await page.click('#boardWorkers .board-worker:first-child .board-worker-pick');
+      await page.click('#boardWorkers .bw-row:first-child .bw-worker-btn');
       await page.waitForSelector('#boardLogDrawer:not([hidden])');
       await page.waitForFunction(() => document.querySelectorAll('#boardLogList .board-log-entry').length === 6, null, { timeout: 5000 });
 
       assert.equal(await page.inputValue('#boardInput'), '', 'clicking @name opens session without inserting into #boardInput');
-      assert.equal(await page.evaluate(() => document.querySelector('#boardWorkers .board-worker:first-child').classList.contains('log-active')), true);
+      assert.equal(await page.evaluate(() => document.querySelector('#boardWorkers .bw-row:first-child').classList.contains('log-active')), true);
       assert.equal(await page.textContent('#boardLogTitle'), '@rev-sushi-641');
       assert.equal(await page.textContent('#boardLogStateLabel'), 'running');
       assert.match(await page.textContent('#boardLogStats'), /21t · 20c · 338k ptok \(92% cached\) · 4\.5k ctok/);
@@ -1059,7 +1045,7 @@ async function main() {
       }));
       assert.equal(initialState.xss, null, 'XSS payload in log/live stream must not execute');
       assert.equal(initialState.imgs, 0, 'HTML tags in log/live stream must render as plain text');
-      assert.deepEqual(initialState.filterTexts, ['All (6)', 'Thinking (1)', 'Tool (2)', 'Board (1)', 'Assistant (1)', 'Usage', 'Lifecycle (1)']);
+      assert.deepEqual(initialState.filterTexts, ['All (6)', 'Thinking (1)', 'Tool (2)', 'Compaction', 'Board (1)', 'Assistant (1)', 'Usage', 'Lifecycle (1)']);
       assert.equal(initialState.entries[0].turn, 't1');
       assert.equal(initialState.entries[0].tool, 'bash');
       assert.equal(initialState.entries[0].dur, '142ms');
@@ -1147,13 +1133,13 @@ async function main() {
       // 7. Clicking #boardLogClose hides #boardLogDrawer, clears .log-active, and stops log timer polling.
       await page.click('#boardLogClose');
       assert.equal(await page.isHidden('#boardLogDrawer'), true, 'Close button hides #boardLogDrawer');
-      assert.equal(await page.evaluate(() => document.querySelectorAll('#boardWorkers .board-worker.log-active').length), 0, 'Close clears .log-active');
+      assert.equal(await page.evaluate(() => document.querySelectorAll('#boardWorkers .bw-row.log-active').length), 0, 'Close clears .log-active');
       const reqsAfterClose = logRequests.length;
       await page.clock.runFor(4000);
       assert.equal(logRequests.length, reqsAfterClose, 'closing #boardLogDrawer stops log timer polling');
 
       // 8. Re-opening and leaving the Board tab also stops log timer polling.
-      await page.click('#boardWorkers .board-worker:first-child .board-worker-pick');
+      await page.click('#boardWorkers .bw-row:first-child .bw-worker-btn');
       await page.waitForSelector('#boardLogDrawer:not([hidden])');
       await page.waitForFunction(() => document.querySelectorAll('#boardLogList .board-log-entry').length === 7, null, { timeout: 5000 });
       await page.click('#navDashboard');
@@ -1165,7 +1151,7 @@ async function main() {
       // 9. Opening a pruned worker whose /log endpoint returns 404 shows a clear notice and stops polling.
       await page.click('#navBoard');
       await page.waitForSelector('#boardPanel:not([hidden])');
-      await page.click('#boardWorkers .board-worker:nth-child(2) .board-worker-pick');
+      await page.click('#boardWorkers .bw-row:nth-child(2) .bw-worker-btn');
       await page.waitForSelector('#boardLogDrawer:not([hidden])');
       await page.waitForFunction(
         () => /no longer available/i.test(document.querySelector('#boardLogList .board-log-empty')?.textContent || ''),
@@ -1495,26 +1481,26 @@ async function main() {
         assert.ok(info.dot.includes(online ? 'ok' : 'off'), `the online dot is green, the standby dot muted (${info.dot})`);
         assert.equal(info.aborts, 0, 'the coordinator badge never offers abort');
         assert.equal(info.terminates, 0, 'the coordinator badge offers no terminate/stop button');
-        assert.equal(info.count, '1 worker · 1 idle', 'the coordinator is not counted as a worker');
+        assert.equal(info.count, '1 active · 0 ended', 'the coordinator is not counted as a worker');
 
         await page.click('#boardCoordBadge');
         assert.equal(await page.inputValue('#boardInput'), '@coordinator ', 'the coordinator badge mentions it in the composer');
         assert.equal(await page.evaluate(() => document.activeElement.id), 'boardInput', 'and focuses the composer');
         await page.fill('#boardInput', '');
 
-        // Keyboard focus on a regular native worker pill survives a worker-strip re-render
+        // Keyboard focus on a regular native worker row survives a worker-table re-render
         // (dispatching click without stealing focus simulates the periodic 4s worker poll).
-        await page.focus('#boardWorkers .board-worker[data-worker-id="w1"] .board-worker-pick');
+        await page.focus('#boardWorkers .bw-row[data-worker-id="w1"] .bw-worker-btn');
         const refreshDone = page.waitForResponse((r) => new URL(r.url()).pathname === '/api/board/workers');
         await page.evaluate(() => document.getElementById('boardRefresh').dispatchEvent(new MouseEvent('click', { bubbles: true })));
         await refreshDone;
         await page.waitForFunction(() => document.getElementById('boardStatusLabel').textContent === 'Live');
         const keptFocus = await page.evaluate(() => {
           const ae = document.activeElement;
-          const card = ae && ae.closest('.board-worker');
-          return !!(card && card.dataset.workerId === 'w1' && ae.classList.contains('board-worker-pick'));
+          const row = ae && ae.closest('.bw-row');
+          return !!(row && row.dataset.workerId === 'w1' && ae.classList.contains('bw-worker-btn'));
         });
-        assert.equal(keptFocus, true, 'keyboard focus stays on the regular worker pill across refresh');
+        assert.equal(keptFocus, true, 'keyboard focus stays on the regular worker row across refresh');
         await context.close();
       }
 
@@ -1554,7 +1540,7 @@ async function main() {
       const posted = await open(browser, feedSrv, '/board');
       await posted.page.waitForSelector('#boardCoordBadge:not([hidden])');
       assert.equal(await posted.page.textContent('#boardCoordState'), 'standby', 'a mention-only coordinator reads standby until it replies');
-      assert.ok((await posted.page.textContent('#boardWorkers')).includes('No active native workers'), 'the empty worker list still explains itself beside the coordinator');
+      assert.ok((await posted.page.textContent('#boardWorkers')).includes('No workers yet'), 'the empty worker list still explains itself beside the coordinator');
       await posted.context.close();
     }
 
@@ -1601,7 +1587,7 @@ async function main() {
       };
 
       const wide = await open(browser, splitSrv, '/board', { viewport: { width: 1600, height: 960 } });
-      await wide.page.waitForSelector('#boardWorkers .board-worker[data-worker-id="w1"]');
+      await wide.page.waitForSelector('#boardWorkers .bw-row[data-worker-id="w1"]');
       await wide.page.waitForSelector('#boardInspectorEmpty:not([hidden])');
       assert.equal(await wide.page.getAttribute('#boardSplitToggle', 'aria-pressed'), 'true', 'split toggle reflects open right pane');
       assert.equal(await wide.page.isVisible('#boardSplitResizer'), true, 'resizer handle visible in widescreen split');
@@ -1751,9 +1737,9 @@ async function main() {
         viewport: { width: 1100, height: 720 },
         storage: { 'sushi-board-split-pct': '999' },
       });
-      await tight.page.waitForSelector('#boardWorkers .board-worker[data-worker-id="w1"]');
+      await tight.page.waitForSelector('#boardWorkers .bw-row[data-worker-id="w1"]');
       assert.equal(await tight.page.getAttribute('#boardSplitResizer', 'aria-valuenow'), '70', 'out-of-range localStorage clamps to 70');
-      await tight.page.click('#boardWorkers .board-worker[data-worker-id="w1"] .board-worker-pick');
+      await tight.page.click('#boardWorkers .bw-row[data-worker-id="w1"] .bw-worker-btn');
       await tight.page.waitForSelector('#boardLogDrawer:not([hidden])');
       await tight.page.click('#boardClear');
       await tight.page.waitForSelector('#boardClearConfirm:not([hidden])');
@@ -1769,8 +1755,8 @@ async function main() {
 
       // Short wide viewport (< 680px height): falls back out of viewport-lock while keeping composers aligned & session body >= 140px.
       const shortWide = await open(browser, longSrv, '/board', { viewport: { width: 1280, height: 500 } });
-      await shortWide.page.waitForSelector('#boardWorkers .board-worker[data-worker-id="w1"]');
-      await shortWide.page.click('#boardWorkers .board-worker[data-worker-id="w1"] .board-worker-pick');
+      await shortWide.page.waitForSelector('#boardWorkers .bw-row[data-worker-id="w1"]');
+      await shortWide.page.click('#boardWorkers .bw-row[data-worker-id="w1"] .bw-worker-btn');
       await shortWide.page.waitForSelector('#boardLogDrawer:not([hidden])');
       const shortGeom = await shortWide.page.evaluate(() => {
         const feedCard = document.getElementById('boardFeedCard').getBoundingClientRect();
@@ -1803,10 +1789,10 @@ async function main() {
 
       // Narrow (< 1100px) fallback stacks vertically without resizer or empty inspector.
       const narrow = await open(browser, splitSrv, '/board', { viewport: { width: 900, height: 900 } });
-      await narrow.page.waitForSelector('#boardWorkers .board-worker[data-worker-id="w1"]');
+      await narrow.page.waitForSelector('#boardWorkers .bw-row[data-worker-id="w1"]');
       assert.equal(await narrow.page.isVisible('#boardInspectorEmpty'), false, 'empty inspector stays hidden on narrow viewports');
       assert.equal(await narrow.page.isVisible('#boardSplitToggle'), false, 'Split toggle hides on narrow viewports');
-      await narrow.page.click('#boardWorkers .board-worker[data-worker-id="w1"] .board-worker-pick');
+      await narrow.page.click('#boardWorkers .bw-row[data-worker-id="w1"] .bw-worker-btn');
       await narrow.page.waitForSelector('#boardLogDrawer:not([hidden])');
       const narrowGeom = await narrow.page.evaluate(() => ({
         scrollW: document.documentElement.scrollWidth,
@@ -1971,7 +1957,7 @@ async function main() {
 
       const mdView = await open(browser, mdSrv, '/board', { viewport: { width: 1440, height: 900 } });
       await mdView.page.waitForSelector('#boardFeed .board-msg');
-      await mdView.page.click('#boardWorkers .board-worker[data-worker-id="w1"] .board-worker-pick');
+      await mdView.page.click('#boardWorkers .bw-row[data-worker-id="w1"] .bw-worker-btn');
       await mdView.page.waitForSelector('#boardLogList .board-log-entry');
 
       const mdCheck = await mdView.page.evaluate(() => {
@@ -2083,6 +2069,130 @@ async function main() {
       assert.equal(mdCheck.liveToolHasStrong, 0, 'live tool card stays plain monospace');
       assert.deepEqual(mdView.errors, [], 'no uncaught errors in board Markdown flow');
       await mdView.context.close();
+    }
+
+    {
+      // 1.10 Board inline collapsible Create & Board Settings panes (mutually exclusive),
+      // PixelAvatar rendering, Context MeterBar + Compact, Pause/Resume/Abort/Delete/Clear Ended/Abort All,
+      // and simplified Settings #mcpCard single Enable/Disable switch.
+      const calls = [];
+      let workers = [
+        {
+          worker_id: 'w1', name: 'honey-bee-2', model: 'Chat-A', access_mode: 'read_only',
+          cwd_rel: 'src/', state: 'running', context_tokens: 100000, prompt_tokens: 550000, max_context_tokens: 131072,
+          ctx_pct: 76, compactions: 1, turns: 12, turn_budget: 96,
+        },
+        {
+          worker_id: 'w2', name: 'salmon-sushi-0', model: 'Chat-A', access_mode: 'full_access',
+          cwd_rel: '.', state: 'done', context_tokens: 18000, prompt_tokens: 90000, max_context_tokens: 131072,
+          ctx_pct: 14, compactions: 0, turns: 5, turn_budget: 96,
+        },
+      ];
+      const srv = makeServer();
+      const baseHandle = srv.handle;
+      let boardEnabledFile = true;
+      let mcpPortFile = null;
+      const fleetSrv = {
+        async handle(route) {
+          const req = route.request();
+          const p = new URL(req.url()).pathname;
+          if (p === '/v1/settings') {
+            if (req.method() === 'POST') {
+              const body = req.postDataJSON();
+              calls.push({ p, body });
+              if (body?.server && 'mcp_port' in body.server) mcpPortFile = body.server.mcp_port;
+              if (body?.server?.board && 'enabled' in body.server.board) boardEnabledFile = body.server.board.enabled;
+              return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true, applied: {} }) });
+            }
+            return route.fulfill({
+              status: 200, contentType: 'application/json',
+              body: JSON.stringify({
+                file: '/h/f.json', model_keys: [], applies: 'next start',
+                server: {
+                  models_dir: { default: '/d', boot_roots: ['/m'], file: null, flag: '', locked: false },
+                  prefix_cache_disk_gb: { file: null, locked: false, effective_bytes: 2 ** 30 },
+                  port: { default: 12345, file: null, flag: null, locked: false, applies: 'at the next start' },
+                  mcp_port: { default: 0, suggested: 12346, file: mcpPortFile, flag: null, locked: false, applies: 'at the next start' },
+                  board: {
+                    mcp_root: '/workspace/demo-app',
+                    enabled: { file: boardEnabledFile, default: false, locked: false },
+                    fast_model: { file: 'Chat-A', locked: false },
+                    default_compact_pct: { file: 90, default: 90 },
+                    default_max_turns: { file: 96, default: 96 },
+                    default_access: { file: 'read_only', default: 'read_only' },
+                  },
+                },
+                models: [],
+              }),
+            });
+          }
+          if (p === '/api/board/workers') {
+            return route.fulfill({
+              status: 200, contentType: 'application/json',
+              body: JSON.stringify({
+                workspace_root: '/workspace/demo-app',
+                fast_model: { configured: 'Chat-A', active: 'Chat-A', mode: 'explicit_loaded' },
+                workers,
+              }),
+            });
+          }
+          if (p === '/api/board/namer/suggest') {
+            return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ name: 'cobalt-otter-3' }) });
+          }
+          if (p.startsWith('/api/board/workers/')) {
+            const body = req.postDataJSON();
+            calls.push({ p, body });
+            if (p === '/api/board/workers/delete') {
+              workers = body.target === 'ended' ? workers.filter((w) => w.state !== 'done' && w.state !== 'aborted') : workers.filter((w) => w.worker_id !== body.wid);
+            }
+            return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true, name: body?.name || 'ok' }) });
+          }
+          return baseHandle(route);
+        },
+      };
+      const { page, context, errors } = await open(browser, fleetSrv, '/board');
+      await page.waitForSelector('#boardWorkers .bw-row');
+
+      // Fast model chip + Create / Settings mutual exclusion
+      assert.equal(await page.getAttribute('#boardFastModelChip', 'data-tone'), 'ok');
+      await page.click('#boardCreateBtn');
+      await page.waitForSelector('#boardCreatePane:not([hidden])');
+      await page.waitForFunction(() => document.getElementById('boardCreateName').value === 'cobalt-otter-3');
+      assert.equal(await page.isHidden('#boardSettingsPane'), true);
+      assert.equal(await page.getAttribute('#boardCreatePane [data-ui="pixel-avatar"]', 'data-seed'), 'cobalt-otter');
+
+      // Clicking Fast Model chip closes Create and opens Board Settings
+      await page.click('#boardFastModelChip');
+      await page.waitForSelector('#boardSettingsPane:not([hidden])');
+      assert.equal(await page.isHidden('#boardCreatePane'), true);
+      assert.equal(await page.textContent('#boardRootReadout'), '/workspace/demo-app');
+      await page.click('#boardSettingsClose');
+      assert.equal(await page.isHidden('#boardSettingsPane'), true);
+
+      // Context meter warns at 76% (using context_tokens=100k, not cumulative prompt_tokens=550k) and Compact/Pause/Clear Ended wire cleanly
+      assert.equal(await page.getAttribute('#boardWorkers .bw-row[data-worker-id="w1"] [data-ui="meter-bar"]', 'data-tone'), 'warn');
+      const w1CtxText = await page.textContent('#boardWorkers .bw-row[data-worker-id="w1"] td[data-col="context"]');
+      assert.ok(w1CtxText.includes('100k / 131.1k') && !w1CtxText.includes('550k'), 'Playwright Board table must show active context_tokens');
+      await page.click('#boardWorkers .bw-row[data-worker-id="w1"] button[data-action="compact"]');
+      await page.waitForTimeout(100);
+      assert.ok(calls.some((c) => c.p === '/api/board/workers/compact' && c.body.worker_id === 'w1'));
+
+      await page.click('#boardClearEnded');
+      await page.waitForFunction(() => document.querySelectorAll('#boardWorkers .bw-row').length === 1);
+      assert.ok(calls.some((c) => c.p === '/api/board/workers/delete' && c.body.target === 'ended'));
+
+      // Settings #mcpCard honors server.board.enabled=true even when mcp_port.file is null,
+      // and toggling Disabled persists both mcp_port: 0 and board.enabled: false.
+      await page.click('#navSettings');
+      await page.waitForSelector('#mcpPortToggle');
+      assert.equal(await page.getAttribute('#mcpPortToggle', 'data-value'), 'on');
+      await page.click('#mcpPortToggle button[data-value="off"]');
+      await page.waitForFunction(() => document.getElementById('mcpPortToggle')?.dataset.value === 'off');
+      const mcpOffCall = calls.find((c) => c.p === '/v1/settings' && c.body?.server?.board?.enabled === false);
+      assert.ok(mcpOffCall && mcpOffCall.body.server.mcp_port === 0, 'Settings MCP toggle must persist both mcp_port and server.board.enabled');
+
+      assert.deepEqual(errors, [], 'no uncaught errors in 1.10 Board flows');
+      await context.close();
     }
 
     console.log('Web UI shell: passed');

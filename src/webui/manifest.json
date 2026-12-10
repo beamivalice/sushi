@@ -21,6 +21,12 @@
     "file": "vendor/dompurify.min.js"
   },
   {
+    "text": "</script>\n<script id=\"primitivesScript\">\n"
+  },
+  {
+    "file": "js/primitives.js"
+  },
+  {
     "text": "</script>\n<script>\n"
   },
   {
@@ -52,6 +58,30 @@
   },
   {
     "text": "</script>\n<script id=\"boardScript\">\n"
+  },
+  {
+    "file": "js/board_settings.js"
+  },
+  {
+    "text": "\n"
+  },
+  {
+    "file": "js/board_create.js"
+  },
+  {
+    "text": "\n"
+  },
+  {
+    "file": "js/board_workers.js"
+  },
+  {
+    "text": "\n"
+  },
+  {
+    "file": "js/board_log.js"
+  },
+  {
+    "text": "\n"
   },
   {
     "file": "js/board.js"

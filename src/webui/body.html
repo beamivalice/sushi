@@ -375,7 +375,7 @@
       <div class="card-b"><div id="portSet"></div></div>
     </section>
     <section class="card" id="mcpCard" hidden>
-      <div class="card-h">MCP server</div>
+      <div class="card-h"><span>MCP Board</span><span id="mcpCardBadgeHost"></span></div>
       <div class="card-b"><div id="mcpPortSet"></div></div>
     </section>
     <section class="card" id="requestCard" hidden>
@@ -409,7 +409,11 @@
         <p class="sub">Centralized MCP message board &amp; live worker fleet</p>
       </div>
       <div class="board-head-actions">
-        <span class="board-status"><span class="dot" id="boardStatusDot"></span><span id="boardStatusLabel">Idle</span></span>
+        <span class="board-status" id="boardStatus"><span class="dot" id="boardStatusDot"></span><span id="boardStatusLabel">Idle</span></span>
+        <span id="boardFastModelHost" class="board-fast-host"></span>
+        <button class="btn sm primary" id="boardCreateBtn" type="button" aria-expanded="false" aria-controls="boardCreatePane"><svg width="13" height="13" aria-hidden="true"><use href="#i-plus"/></svg>Create</button>
+        <button class="btn sm" id="boardSettingsBtn" type="button" aria-expanded="false" aria-controls="boardSettingsPane" title="Configure Fast Model and worker defaults"><svg width="13" height="13" aria-hidden="true"><use href="#i-sliders"/></svg>Board Settings</button>
+        <button class="btn sm danger" id="boardAbortAll" type="button" hidden>Abort All</button>
         <button class="btn sm board-split-toggle" id="boardSplitToggle" type="button" aria-pressed="false" title="Toggle side-by-side worker stream pane"><svg width="13" height="13" aria-hidden="true"><use href="#i-split"/></svg>Split</button>
         <button class="btn sm" id="boardRefresh" type="button"><svg width="13" height="13" aria-hidden="true"><use href="#i-refresh"/></svg>Refresh</button>
         <button class="btn sm danger" id="boardClear" type="button" aria-expanded="false" aria-controls="boardClearConfirm"><svg width="13" height="13" aria-hidden="true"><use href="#i-trash"/></svg>Clear</button>
@@ -429,7 +433,7 @@
     <section class="card" id="boardOffline" hidden>
       <div class="card-h" id="boardOfflineTitle">MCP message board is off</div>
       <div class="card-b board-offline-body">
-        <p id="boardOfflineDetail">Start sushi with <code>--mcp-port 12346</code> (or enable the HTTP MCP server in Settings) to use the live message board.</p>
+        <p id="boardOfflineDetail">Enable MCP Board in Settings (or start sushi with <code>--mcp-port 12346</code>) to use the live message board.</p>
         <div class="bulk">
           <button class="btn sm primary" id="boardOpenSettings" type="button">Open Settings</button>
           <button class="btn sm" id="boardRetry" type="button">Retry</button>
@@ -437,7 +441,56 @@
       </div>
     </section>
     <div id="boardContent" class="board-layout">
-      <section class="card" id="boardWorkersCard" data-workers-view="compact">
+      <section id="boardCreatePane" class="ui-pane board-top-pane" role="region" aria-label="Create worker" hidden>
+        <div class="ui-pane-head">
+          <div class="board-pane-head-left">
+            <strong class="board-pane-title">Create Worker</strong>
+            <span class="board-pane-sub muted">Presets:</span>
+            <span id="boardPresetChips" class="board-preset-chips"></span>
+          </div>
+          <button id="boardCreateClose" class="btn xs ghost" type="button">Collapse ▴</button>
+        </div>
+        <form id="boardCreateForm" class="ui-pane-body" novalidate>
+          <div id="boardCreateGrid" class="board-grid-form"></div>
+          <details id="boardCreateAdvanced" class="board-create-adv">
+            <summary>Advanced options</summary>
+            <div id="boardCreateAdvGrid" class="board-grid-form board-create-adv-grid"></div>
+            <label id="boardCreateWorktreeRow" class="board-worktree-row" hidden>
+              <input id="boardCreateWorktree" type="checkbox" />
+              <span>Isolate in dedicated git worktree (recommended for parallel Full-access workers)</span>
+            </label>
+          </details>
+          <div id="boardCreateError" hidden></div>
+          <div class="ui-pane-foot">
+            <span class="board-pane-note muted" id="boardCreateHint">The initial assignment is posted to the board as <code>@name</code>.</span>
+            <div class="board-pane-foot-actions">
+              <button id="boardCreateCancel" class="btn sm" type="button">Cancel</button>
+              <button id="boardCreateSubmit" class="btn sm primary" type="submit">Spawn Worker</button>
+            </div>
+          </div>
+        </form>
+      </section>
+      <section id="boardSettingsPane" class="ui-pane board-top-pane" role="region" aria-label="Board settings" hidden>
+        <div class="ui-pane-head">
+          <div class="board-pane-head-left">
+            <strong class="board-pane-title">Board &amp; Agentic Settings</strong>
+            <span class="board-pane-sub muted">Root: <code id="boardRootReadout" class="mono">Workspace root not configured</code></span>
+          </div>
+          <button id="boardSettingsClose" class="btn xs ghost" type="button">Collapse ▴</button>
+        </div>
+        <form id="boardSettingsForm" class="ui-pane-body" novalidate>
+          <div id="boardSettingsGrid" class="board-grid-form"></div>
+          <div id="boardSettingsError" hidden></div>
+          <div class="ui-pane-foot">
+            <span class="board-pane-note muted" id="boardFastHeadroomNote">Fast Model is used for context compaction and automatically falls back to the worker's loaded model when memory headroom is tight.</span>
+            <div class="board-pane-foot-actions">
+              <button id="boardSettingsCancel" class="btn sm" type="button">Cancel</button>
+              <button id="boardSettingsSave" class="btn sm primary" type="submit">Save Board Settings</button>
+            </div>
+          </div>
+        </form>
+      </section>
+      <section class="card" id="boardWorkersCard" data-workers-view="table">
         <div class="card-h board-workers-head">
           <div class="board-workers-head-left">
             <span class="board-workers-title">Workers</span>
@@ -447,12 +500,10 @@
               <span class="board-coord-name">@coordinator</span>
               <span class="board-coord-state" id="boardCoordState">standby</span>
             </button>
+            <button type="button" id="boardClearEnded" class="btn xs ghost" title="Remove all finished and aborted workers from the table" hidden>Clear Ended (0)</button>
           </div>
           <div class="board-workers-head-right">
-            <div class="seg board-workers-view-seg" id="boardWorkersViewToggle" role="group" aria-label="Workers view">
-              <button type="button" data-view="compact" aria-pressed="true">Compact</button>
-              <button type="button" data-view="table" aria-pressed="false">Table</button>
-            </div>
+            <span class="board-compact-summary muted">Auto-compact: <strong id="boardCompactSummary">90%</strong></span>
           </div>
         </div>
         <div class="card-b">
@@ -470,7 +521,7 @@
             <div id="boardFeed" class="board-feed" aria-live="polite"></div>
           </div>
           <div id="boardComposer" class="board-composer">
-            <textarea id="boardInput" rows="1" placeholder="Post to board as @user (Enter to send, Shift+Enter for a new line; @name or @all steers live workers)" aria-label="Board message"></textarea>
+            <textarea id="boardInput" rows="1" placeholder="Post to board as @user (Enter to send, Shift+Enter for a new line; @name or @all steers workers)" aria-label="Board message"></textarea>
             <div class="board-composer-actions">
               <div id="boardDeliveryWrap" class="board-delivery-wrap">
                 <button id="boardDelivery" class="board-delivery" type="button" value="auto" data-value="auto" aria-haspopup="listbox" aria-expanded="false" aria-controls="boardDeliveryMenu" aria-label="Delivery mode: Auto" title="How mentioned workers receive this post">
@@ -529,7 +580,10 @@
           <div class="card-h board-log-head">
             <div class="board-log-titles">
               <div class="board-log-top">
+                <span id="boardLogAvatar" class="board-log-avatar" hidden></span>
                 <span id="boardLogTitle" class="board-log-title">Worker session</span>
+                <span id="boardLogAccessHost"></span>
+                <span id="boardLogModelChip" class="board-log-model mono muted" hidden></span>
                 <span id="boardLogState" class="board-log-state" hidden><span class="dot" id="boardLogStateDot"></span><span id="boardLogStateLabel"></span></span>
                 <span id="boardLogStats" class="board-log-stats num muted" hidden></span>
               </div>
@@ -545,6 +599,7 @@
             <button type="button" class="board-log-filter active" data-category="all" aria-pressed="true">All</button>
             <button type="button" class="board-log-filter" data-category="thinking" aria-pressed="false">Thinking</button>
             <button type="button" class="board-log-filter" data-category="tool" aria-pressed="false">Tool</button>
+            <button type="button" class="board-log-filter" data-category="compaction" aria-pressed="false">Compaction</button>
             <button type="button" class="board-log-filter" data-category="board" aria-pressed="false">Board</button>
             <button type="button" class="board-log-filter" data-category="assistant" aria-pressed="false">Assistant</button>
             <button type="button" class="board-log-filter" data-category="usage" aria-pressed="false">Usage</button>

@@ -1,0 +1,599 @@
+// sushi-test: tier=hermetic needs=node
+// Pure-Node headless contract tests for the modular 1.10 Board UI
+// (`board_settings.js`, `board_create.js`, `board_workers.js`, `board_log.js`, `board.js`),
+// project-agnostic presets/copy, graceful 404 degradation, and CSS token discipline.
+// Runs in pure Node with MiniDOM — ZERO browser required.
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const { assembleWebuiHtml } = require('./lib/webui_html.cjs');
+const { createMiniDocument } = require('./lib/mini_dom.cjs');
+
+const REPO_ROOT = path.resolve(__dirname, '..');
+const html = assembleWebuiHtml();
+const primitivesCode = html.match(/<script id="primitivesScript">([\s\S]*?)<\/script>/)[1];
+const boardCode = html.match(/<script id="boardScript">([\s\S]*?)<\/script>/)[1];
+const bodyHtml = fs.readFileSync(path.join(REPO_ROOT, 'src/webui/body.html'), 'utf8');
+const stylesCss = fs.readFileSync(path.join(REPO_ROOT, 'src/webui/styles.css'), 'utf8');
+
+const boardStart = bodyHtml.indexOf('<section id="boardPanel"');
+const boardEnd = bodyHtml.indexOf('</main>', boardStart);
+assert.ok(boardStart >= 0 && boardEnd > boardStart, 'body.html must contain #boardPanel inside <main>');
+const boardPanelHtml = bodyHtml.slice(boardStart, boardEnd);
+
+function makeResp(status, body) {
+  const raw = typeof body === 'string' ? body : JSON.stringify(body);
+  return {
+    status,
+    ok: status >= 200 && status < 300,
+    async text() { return raw; },
+    async json() { return JSON.parse(raw); },
+  };
+}
+
+function flushMicrotasks() {
+  return new Promise((r) => setImmediate(r));
+}
+
+function bootBoardHarness({ models = [], handlers = {} } = {}) {
+  const document = createMiniDocument(
+    '<div id="toastHost"></div><button id="navSettings" type="button"></button>' + boardPanelHtml
+  );
+  const requests = [];
+  const toasts = [];
+  const subs = new Set();
+  const modelStore = {
+    list: models.slice(),
+    answered: true,
+    subscribe(fn) { subs.add(fn); return () => subs.delete(fn); },
+    emit() { for (const fn of subs) fn(this); },
+  };
+
+  async function api(url, opts = {}) {
+    const method = (opts.method || 'GET').toUpperCase();
+    const parsedBody = opts.body ? JSON.parse(opts.body) : null;
+    requests.push({ method, url, body: parsedBody });
+    const pathname = String(url).split('?')[0];
+    if (handlers[`${method} ${pathname}`]) {
+      return handlers[`${method} ${pathname}`]({ url, method, body: parsedBody, opts });
+    }
+    if (handlers[pathname]) {
+      return handlers[pathname]({ url, method, body: parsedBody, opts });
+    }
+    if (pathname === '/api/board/messages') return makeResp(200, { head: 0, messages: [] });
+    if (pathname === '/api/board/wait') {
+      return new Promise((resolve) => {
+        if (opts.signal) {
+          opts.signal.addEventListener('abort', () => {
+            const err = new Error('aborted');
+            err.name = 'AbortError';
+            resolve(Promise.reject(err));
+          }, { once: true });
+        }
+      });
+    }
+    if (pathname === '/api/board/workers') return makeResp(200, { workers: [] });
+    if (pathname === '/props') return makeResp(200, {});
+    if (pathname === '/v1/settings') return makeResp(200, { server: {} });
+    return makeResp(404, { error: 'not found' });
+  }
+
+  const win = {
+    document,
+    AbortController,
+    URL,
+    Date,
+    Math,
+    Number,
+    String,
+    Array,
+    Object,
+    Set,
+    Map,
+    JSON,
+    Promise,
+    localStorage: { getItem: () => null, setItem: () => {} },
+    setTimeout: (fn) => { return 1; },
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    api,
+    modelStore,
+    toast: (msg, tone) => toasts.push({ msg, tone }),
+    confirmAction: async () => true,
+  };
+  win.window = win;
+  const ctx = vm.createContext(win);
+  vm.runInContext(primitivesCode, ctx);
+  vm.runInContext(boardCode, ctx);
+  assert.ok(ctx.sushiBoard, 'boardScript must expose window.sushiBoard');
+  return { ctx, win, document, requests, toasts, modelStore };
+}
+
+async function main() {
+  // 1. Mutually exclusive inline Create & Board Settings panes + zero-model Create guard + presets
+  {
+    const { win, document, requests, modelStore } = bootBoardHarness({
+      models: [
+        { id: 'Model-Primary-70B', state: 'ready', max_model_len: 131072 },
+        { id: 'Model-Fast-8B', state: 'unloaded', max_model_len: 65536 },
+      ],
+      handlers: {
+        'GET /api/board/namer/suggest': () => makeResp(200, { name: 'honey-bee-2' }),
+        'POST /api/board/workers/spawn': ({ body }) => makeResp(200, { worker_id: 'w9', name: body.name }),
+        'GET /api/board/workers': () => makeResp(200, {
+          workspace_root: '/workspace/my-project',
+          fast_model: { configured: 'Model-Fast-8B', active: 'Model-Fast-8B', mode: 'explicit_autoloaded' },
+          workers: [],
+        }),
+        'GET /v1/settings': () => makeResp(200, {
+          server: {
+            board: {
+              mcp_root: '/workspace/my-project',
+              fast_model: { file: 'Model-Fast-8B', locked: false },
+              default_compact_pct: { file: 88, default: 90 },
+              default_max_turns: { file: 80, default: 96 },
+              default_access: { file: 'read_only', default: 'read_only' },
+            },
+          },
+        }),
+        'POST /v1/settings': () => makeResp(200, { ok: true }),
+      },
+    });
+
+    win.sushiBoard.show('board');
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    // Fast Model chip reflects explicit_autoloaded + workspace_root
+    const chip = document.getElementById('boardFastModelChip');
+    assert.equal(chip.dataset.tone, 'ok');
+    assert.match(chip.textContent, /auto-load/);
+    assert.equal(document.getElementById('boardRootReadout').textContent, '/workspace/my-project');
+    assert.equal(document.getElementById('boardCompactSummary').textContent, '88%');
+
+    // Open Create pane -> fills defaults from Board Settings & fetches namer suggest
+    const createBtn = document.getElementById('boardCreateBtn');
+    const settingsBtn = document.getElementById('boardSettingsBtn');
+    const createPane = document.getElementById('boardCreatePane');
+    const settingsPane = document.getElementById('boardSettingsPane');
+    assert.equal(createBtn.disabled, false);
+
+    createBtn.click();
+    await flushMicrotasks();
+    assert.equal(createPane.hidden, false);
+    assert.equal(createBtn.getAttribute('aria-expanded'), 'true');
+    assert.equal(settingsPane.hidden, true);
+    assert.equal(document.getElementById('boardCreateName').value, 'honey-bee-2');
+    assert.equal(document.getElementById('boardCreateMaxTurns').value, '80');
+    assert.equal(document.getElementById('boardCreateCompactAt').value, '88');
+    // Live PixelAvatar preview reflects honey-bee mascot
+    const preview = createPane.querySelector('[data-ui="pixel-avatar"]');
+    assert.equal(preview.dataset.seed, 'honey-bee');
+    assert.equal(preview.dataset.kind, 'mascot');
+
+    // Access starts read_only -> git worktree checkbox stays hidden
+    assert.equal(document.getElementById('boardCreateWorktreeRow').hidden, true);
+
+    // Clicking Coder (RW) preset switches to full_access, shows worktree, sets project-agnostic prompt
+    const coderBtn = createPane.querySelector('button[data-action="preset-coder"]');
+    coderBtn.click();
+    assert.equal(document.getElementById('boardCreateAccess').dataset.value, 'full_access');
+    assert.equal(document.getElementById('boardCreateWorktreeRow').hidden, false);
+    const coderPrompt = document.getElementById('boardCreatePrompt').value;
+    assert.ok(coderPrompt.length > 20);
+    assert.doesNotMatch(coderPrompt, /zig|sushi|metal|matmul/i, 'preset prompts must be 100% project-agnostic');
+
+    // Check Reviewer & Researcher presets are also project-agnostic & read_only
+    createPane.querySelector('button[data-action="preset-reviewer"]').click();
+    assert.equal(document.getElementById('boardCreateAccess').dataset.value, 'read_only');
+    assert.equal(document.getElementById('boardCreateWorktreeRow').hidden, true);
+    assert.doesNotMatch(document.getElementById('boardCreatePrompt').value, /zig|sushi|metal|matmul/i);
+
+    createPane.querySelector('button[data-action="preset-researcher"]').click();
+    assert.equal(document.getElementById('boardCreateAccess').dataset.value, 'read_only');
+    assert.doesNotMatch(document.getElementById('boardCreatePrompt').value, /zig|sushi|metal|matmul/i);
+
+    // Path traversal in cwd is rejected before hitting network
+    coderBtn.click();
+    document.getElementById('boardCreateCwd').value = '../escape';
+    document.getElementById('boardCreateForm').dispatchEvent({ type: 'submit' });
+    await flushMicrotasks();
+    assert.equal(requests.some((r) => r.url === '/api/board/workers/spawn'), false, 'traversal cwd must not submit');
+    assert.equal(document.getElementById('boardCreateCwd').getAttribute('aria-invalid'), 'true');
+
+    // Valid spawn submits exact 1.10 payload
+    document.getElementById('boardCreateCwd').value = 'packages/api';
+    document.getElementById('boardCreateWorktree').checked = true;
+    document.getElementById('boardCreateForm').dispatchEvent({ type: 'submit' });
+    await flushMicrotasks();
+    const spawnReq = requests.find((r) => r.method === 'POST' && r.url === '/api/board/workers/spawn');
+    assert.ok(spawnReq, 'valid form submits POST /api/board/workers/spawn');
+    assert.deepEqual(spawnReq.body, {
+      name: 'honey-bee-2',
+      prompt: coderPrompt,
+      access: 'full_access',
+      max_turns: 80,
+      compact_threshold_pct: 88,
+      model: 'Model-Primary-70B',
+      cwd: 'packages/api',
+      worktree: true,
+      preset: 'coder',
+    });
+    assert.equal(createPane.hidden, true, 'pane closes after successful spawn');
+
+    // Mutually exclusive panes: opening Create then clicking Fast Model chip closes Create & opens Settings
+    createBtn.click();
+    assert.equal(createPane.hidden, false);
+    chip.click();
+    assert.equal(createPane.hidden, true);
+    assert.equal(createBtn.getAttribute('aria-expanded'), 'false');
+    assert.equal(settingsPane.hidden, false);
+    assert.equal(settingsBtn.getAttribute('aria-expanded'), 'true');
+
+    // Saving Board Settings posts server.board payload
+    document.getElementById('boardSettingCompactPct').value = '85';
+    document.getElementById('boardSettingMaxTurns').value = '64';
+    document.getElementById('boardSettingDefaultAccess').value = 'full_access';
+    document.getElementById('boardSettingsForm').dispatchEvent({ type: 'submit' });
+    await flushMicrotasks();
+    const saveReq = requests.find((r) => r.method === 'POST' && r.url === '/v1/settings');
+    assert.ok(saveReq);
+    assert.deepEqual(saveReq.body, {
+      server: {
+        board: {
+          fast_model: 'Model-Fast-8B',
+          default_compact_pct: 85,
+          default_max_turns: 64,
+          default_access: 'full_access',
+        },
+      },
+    });
+    assert.equal(settingsPane.hidden, true);
+
+    // 0 loaded models disables + Create button with clear tooltip
+    modelStore.list = [{ id: 'Model-Fast-8B', state: 'unloaded' }];
+    modelStore.emit();
+    assert.equal(createBtn.disabled, true);
+    assert.match(createBtn.title, /load a model/i);
+
+    win.sushiBoard.show('dashboard');
+  }
+
+  // 2. Workers Table (Table-Only): PixelAvatar, RO/RW, stall badge, Context Meter + Compact,
+  //    preserved inline budget edit, Pause/Resume/Abort/Delete/Clear Ended/Abort All
+  {
+    const workerData = [
+      {
+        worker_id: 'w1',
+        name: 'lightning-maggot-1',
+        model: 'DeepSeek-V4.1-Flash-Sushi-STQ-2.7bpw',
+        access_mode: 'full_access',
+        cwd_rel: 'services/auth',
+        stall_sec: 185,
+        state: 'running',
+        active_tool: 'bash',
+        context_tokens: 42000,
+        prompt_tokens: 600000,
+        max_context_tokens: 128000,
+        ctx_pct: 33,
+        compactions: 2,
+        turns: 28,
+        burst_turns: 28,
+        turn_budget: 96,
+      },
+      {
+        worker_id: 'w2',
+        name: 'cobalt-otter-3',
+        model: 'Qwen4-35B-A3B-STQ-4bpw',
+        access_mode: 'read_only',
+        cwd_rel: 'docs/',
+        state: 'paused',
+        context_tokens: 118000,
+        prompt_tokens: 210000,
+        max_context_tokens: 131072,
+        ctx_pct: 90,
+        compactions: 0,
+        turns: 12,
+        turn_budget: 96,
+      },
+      {
+        worker_id: 'w3',
+        name: 'salmon-sushi-0',
+        model: 'Qwen4-35B-A3B-STQ-4bpw',
+        access_mode: 'read_only',
+        cwd_rel: '.',
+        state: 'done',
+        prompt_tokens: 20000,
+        max_context_tokens: 131072,
+        ctx_pct: 15,
+        compactions: 0,
+        turns: 8,
+        turn_budget: 96,
+      },
+    ];
+
+    const { win, document, requests } = bootBoardHarness({
+      models: [{ id: 'Qwen4-35B-A3B-STQ-4bpw', state: 'ready' }],
+      handlers: {
+        'GET /api/board/workers': () => makeResp(200, {
+          coordinator_online: true,
+          fast_model: { configured: 'Qwen4-35B-A3B-STQ-4bpw', active: 'Primary', mode: 'fallback_no_headroom' },
+          workers: workerData,
+        }),
+        'POST /api/board/workers/compact': () => makeResp(200, { ok: true }),
+        'POST /api/board/workers/pause': () => makeResp(200, { ok: true }),
+        'POST /api/board/workers/resume': () => makeResp(200, { ok: true }),
+        'POST /api/board/workers/abort': () => makeResp(200, { ok: true }),
+        'POST /api/board/workers/abort-all': () => makeResp(200, { ok: true }),
+        'POST /api/board/workers/delete': () => makeResp(200, { ok: true }),
+        'GET /api/board/workers/w1/log': ({ url }) => {
+          assert.doesNotMatch(url, /category=compaction/, 'must never send unsupported ?category=compaction to backend');
+          const isLifecycle = /category=lifecycle/.test(url);
+          const allEntries = [
+            { seq: 1, ts_ms: 1700000000500, turn: 1, category: 'lifecycle', kind: 'spawn', summary: 'Worker started' },
+            { seq: 2, ts_ms: 1700000001000, turn: 27, category: 'lifecycle', kind: 'compaction', before_tokens: 118000, after_tokens: 24000, model_used: 'Qwen4-35B-A3B-STQ-4bpw', elapsed_ms: 1420 },
+            { seq: 3, ts_ms: 1700000002000, turn: 28, category: 'tool', kind: 'tool_end', tool: 'bash', is_error: false, summary: 'pytest -q' },
+          ];
+          const entries = isLifecycle ? allEntries.filter((e) => e.category === 'lifecycle') : allEntries;
+          return makeResp(200, {
+            worker_id: 'w1',
+            name: 'lightning-maggot-1',
+            state: 'running',
+            access_mode: 'full_access',
+            model: 'DeepSeek-V4.1-Flash-Sushi-STQ-2.7bpw',
+            head: 3,
+            counts: { lifecycle: 2, tool: 1 },
+            entries,
+          });
+        },
+      },
+    });
+
+    win.sushiBoard.show('board');
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    // No old compact toggle exists; Table-only view renders all 3 rows
+    assert.equal(document.getElementById('boardWorkersViewToggle'), null, 'old compact toggle must be removed');
+    assert.equal(document.getElementById('boardWorkerCount').textContent, '2 active · 1 ended');
+    assert.equal(document.getElementById('boardClearEnded').hidden, false);
+    assert.equal(document.getElementById('boardClearEnded').textContent, 'Clear Ended (1)');
+    assert.equal(document.getElementById('boardAbortAll').hidden, false);
+    assert.equal(document.getElementById('boardFastModelChip').dataset.tone, 'warn', 'fallback_no_headroom shows warn chip');
+
+    const rows = document.querySelectorAll('#boardWorkers tr.bw-row');
+    assert.equal(rows.length, 3);
+
+    // Row 1: prefers active context_tokens (42k / 128k · 33% -> ok) over cumulative prompt_tokens (600k)!
+    // Row 2: context_tokens 118k / 131k · 90% -> err tone.
+    assert.equal(rows[0].querySelector('[data-ui="pixel-avatar"]').dataset.seed, 'lightning-maggot');
+    assert.ok(rows[0].textContent.includes('RW'));
+    assert.ok(rows[0].textContent.includes('services/auth'));
+    assert.ok(rows[0].textContent.includes('stalled 3m'));
+    const ctxMeter = rows[0].querySelector('[data-ui="meter-bar"]');
+    assert.equal(ctxMeter.dataset.tone, 'ok');
+    assert.equal(ctxMeter.dataset.pct, '33');
+    assert.ok(rows[0].textContent.includes('42k / 128k'), 'context cell must display active context_tokens, not cumulative prompt_tokens');
+    assert.ok(!rows[0].textContent.includes('600k'), 'context cell must not print cumulative prompt_tokens as active context');
+    assert.ok(rows[0].textContent.includes('C:2'));
+    const w2Meter = rows[1].querySelector('[data-ui="meter-bar"]');
+    assert.equal(w2Meter.dataset.tone, 'err');
+    assert.equal(w2Meter.dataset.pct, '90');
+
+    // Click Compact -> POST /api/board/workers/compact
+    rows[0].querySelector('button[data-action="compact"]').click();
+    await flushMicrotasks();
+    assert.ok(requests.some((r) => r.method === 'POST' && r.url === '/api/board/workers/compact' && r.body.worker_id === 'w1'));
+
+    // Click Pause on running w1 -> POST /api/board/workers/pause
+    rows[0].querySelector('button[data-action="pause"]').click();
+    await flushMicrotasks();
+    assert.ok(requests.some((r) => r.method === 'POST' && r.url === '/api/board/workers/pause' && r.body.worker_id === 'w1'));
+
+    // Click Resume on paused w2 -> POST /api/board/workers/resume
+    const w2Row = document.querySelector('#boardWorkers tr.bw-row[data-worker-id="w2"]');
+    w2Row.querySelector('button[data-action="resume"]').click();
+    await flushMicrotasks();
+    assert.ok(requests.some((r) => r.method === 'POST' && r.url === '/api/board/workers/resume' && r.body.worker_id === 'w2'));
+
+    // Ended row w3 shows Delete (not Pause/Abort) -> POST /api/board/workers/delete
+    const w3Row = document.querySelector('#boardWorkers tr.bw-row[data-worker-id="w3"]');
+    assert.equal(w3Row.querySelector('button[data-action="pause"]'), null);
+    assert.equal(w3Row.querySelector('button[data-action="abort"]'), null);
+    w3Row.querySelector('button[data-action="delete"]').click();
+    await flushMicrotasks();
+    assert.ok(requests.some((r) => r.method === 'POST' && r.url === '/api/board/workers/delete' && r.body.wid === 'w3'));
+
+    // Live inline budget editor survives re-render without losing input node (preserveKey)
+    const editBtn = document.querySelector('#boardWorkers tr.bw-row[data-worker-id="w1"] button[data-focus-role="edit"]');
+    editBtn.click();
+    const budgetInp = document.querySelector('#boardWorkers .bw-budget-input');
+    assert.ok(budgetInp);
+    budgetInp.value = '128';
+    win.sushiBoard._modules.workers.render(workerData, true);
+    assert.strictEqual(document.querySelector('#boardWorkers .bw-budget-input'), budgetInp, 'poll re-render must preserve live budget input');
+
+    // Opening live log drawer renders 24px PixelAvatar, RW badge, model chip, and real backend
+    // `{ category: 'lifecycle', kind: 'compaction' }` entry styled as `.entry-compaction`!
+    document.querySelector('#boardWorkers tr.bw-row[data-worker-id="w1"] .bw-worker-btn').click();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.equal(document.getElementById('boardLogDrawer').hidden, false);
+    assert.equal(document.getElementById('boardLogAvatar').querySelector('[data-ui="pixel-avatar"]').dataset.seed, 'lightning-maggot');
+    assert.equal(document.getElementById('boardLogAccessHost').textContent, 'RW');
+    const compEntry = document.querySelector('#boardLogList .entry-compaction');
+    assert.ok(compEntry, 'lifecycle+kind=compaction log entry renders with .entry-compaction');
+    assert.match(compEntry.textContent, /118k → 24k tok/);
+    assert.match(compEntry.textContent, /1420ms/);
+
+    // Clicking Compaction filter chip queries ?category=lifecycle and filters client-side to compaction entries only
+    const compFilterBtn = document.querySelector('#boardLogFilters button[data-category="compaction"]');
+    compFilterBtn.click();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.ok(requests.some((r) => r.url.includes('/api/board/workers/w1/log?category=lifecycle&since=0')), 'Compaction filter must query ?category=lifecycle');
+    assert.equal(document.querySelectorAll('#boardLogList .board-log-entry').length, 1, 'Compaction filter shows only compaction entries');
+    assert.ok(document.querySelector('#boardLogList .entry-compaction'));
+
+    // Clear Ended & Abort All endpoints
+    win.sushiBoard._modules.workers.render(workerData, true);
+    document.getElementById('boardClearEnded').click();
+    await flushMicrotasks();
+    assert.ok(requests.some((r) => r.method === 'POST' && r.url === '/api/board/workers/delete' && r.body.target === 'ended'));
+
+    document.getElementById('boardAbortAll').click();
+    await flushMicrotasks();
+    assert.ok(requests.some((r) => r.method === 'POST' && r.url === '/api/board/workers/abort-all'));
+
+    win.sushiBoard.show('dashboard');
+  }
+
+  // 3. Graceful degradation when 1.10 endpoints return 404 (pre-1.10 server)
+  {
+    const { win, document, requests, toasts } = bootBoardHarness({
+      models: [{ id: 'Local-Model', state: 'ready' }],
+      handlers: {
+        'GET /api/board/namer/suggest': () => makeResp(404, 'not found'),
+        'POST /api/board/workers/spawn': () => makeResp(404, 'not found'),
+        'POST /api/board/workers/pause': () => makeResp(404, 'not found'),
+        'POST /api/board/workers/abort': () => makeResp(200, { ok: true }),
+        'GET /api/board/workers': () => makeResp(200, {
+          workers: [{ worker_id: 'w1', name: 'alice', flavor: 'sushi', state: 'running', turns: 3, prompt_tokens: 10000, cached_tokens: 8000 }],
+        }),
+      },
+    });
+    win.sushiBoard.show('board');
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    // Pause falls back to non-terminating /abort { terminate: false } on 404
+    document.querySelector('#boardWorkers tr.bw-row[data-worker-id="w1"] button[data-action="pause"]').click();
+    await flushMicrotasks();
+    assert.ok(requests.some((r) => r.url === '/api/board/workers/abort' && r.body.terminate === false));
+
+    // Create pane falls back to local curated name when /namer/suggest returns 404, and shows warning banner on spawn 404
+    document.getElementById('boardCreateBtn').click();
+    await flushMicrotasks();
+    assert.match(document.getElementById('boardCreateName').value, /^[a-z]+-[a-z]+-\d+$/);
+    document.getElementById('boardCreatePrompt').value = 'Inspect logs';
+    document.getElementById('boardCreateForm').dispatchEvent({ type: 'submit' });
+    await flushMicrotasks();
+    assert.equal(document.getElementById('boardCreateError').hidden, false);
+    assert.equal(document.getElementById('boardCreateError').dataset.tone, 'warn');
+    assert.ok(toasts.length >= 1);
+
+    win.sushiBoard.show('dashboard');
+  }
+
+  // 3b. WorkerNotFound 404 on 1.10 endpoints must NOT cascade to fallback routes or claim unsupported build;
+  //     Board Settings locked --fast-model is omitted on save, real 400 validation errors do not mutate state,
+  //     and open Settings pane refreshes when applyServerSnapshot resolves while clean.
+  {
+    const workerNotFound = () => makeResp(404, { error: { type: 'not_found_error', message: 'worker not found' } });
+    let settingsPostCount = 0;
+    const { win, document, requests, toasts } = bootBoardHarness({
+      models: [{ id: 'Model-Primary', state: 'ready' }, { id: 'Model-Fast', state: 'ready' }],
+      handlers: {
+        'GET /api/board/workers': () => makeResp(200, {
+          workers: [
+            { worker_id: 'w_gone_pause', name: 'ghost-1', state: 'paused', turns: 1 },
+            { worker_id: 'w_gone_run', name: 'ghost-2', state: 'running', turns: 1 },
+            { worker_id: 'w_gone_done', name: 'ghost-3', state: 'done', turns: 1 },
+          ],
+        }),
+        'POST /api/board/workers/resume': workerNotFound,
+        'POST /api/board/workers/pause': workerNotFound,
+        'POST /api/board/workers/compact': workerNotFound,
+        'POST /api/board/workers/delete': workerNotFound,
+        'GET /v1/settings': () => makeResp(200, {
+          server: {
+            board: {
+              mcp_root: '/workspace/app',
+              fast_model: { flag: 'Model-Fast', locked: true },
+              default_compact_pct: { file: 82, default: 90 },
+              default_max_turns: { file: 72, default: 96 },
+              default_access: { file: 'full_access', default: 'read_only' },
+            },
+          },
+        }),
+        'POST /v1/settings': ({ body }) => {
+          settingsPostCount += 1;
+          if (settingsPostCount === 1) {
+            return makeResp(400, { error: { type: 'invalid_request_error', message: 'default_max_turns invalid' } });
+          }
+          return makeResp(200, { ok: true, echoed: body });
+        },
+      },
+    });
+
+    // Open Settings pane BEFORE async settings fetch finishes (simulates Settings -> Board link)
+    win.sushiBoard.show('board');
+    win.sushiBoard.openSettings();
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    // Open clean Settings pane populated with fetched values & locked fast_model
+    assert.equal(document.getElementById('boardSettingsPane').hidden, false);
+    assert.equal(document.getElementById('boardSettingCompactPct').value, '82');
+    assert.equal(document.getElementById('boardSettingMaxTurns').value, '72');
+    assert.equal(document.getElementById('boardSettingFastModel').disabled, true);
+
+    // Real 400 validation error shows tone="err" and does NOT mutate saved defaults
+    document.getElementById('boardSettingMaxTurns').value = '50';
+    document.getElementById('boardSettingsForm').dispatchEvent({ type: 'submit' });
+    await flushMicrotasks();
+    assert.equal(document.getElementById('boardSettingsError').dataset.tone, 'err');
+    assert.equal(win.sushiBoard._modules.settings.getDefaults().defaultMaxTurns, 72, 'real 400 validation error must not mutate state');
+
+    // Second submit succeeds and omits locked fast_model from POST /v1/settings
+    document.getElementById('boardSettingMaxTurns').value = '60';
+    document.getElementById('boardSettingsForm').dispatchEvent({ type: 'submit' });
+    await flushMicrotasks();
+    const postReqs = requests.filter((r) => r.method === 'POST' && r.url === '/v1/settings');
+    assert.equal(postReqs.length, 2);
+    assert.equal('fast_model' in postReqs[1].body.server.board, false, 'locked fast_model must be omitted from save payload');
+
+    // Resume on pruned worker (404 not_found_error) must NOT cascade to /pause or /api/board/post
+    document.querySelector('#boardWorkers tr.bw-row[data-worker-id="w_gone_pause"] button[data-action="resume"]').click();
+    await flushMicrotasks();
+    assert.equal(requests.some((r) => r.url === '/api/board/post'), false, 'WorkerNotFound 404 must not fall back to /api/board/post');
+    assert.equal(requests.some((r) => r.url === '/api/board/workers/pause'), false, 'WorkerNotFound 404 on /resume must not cascade to /pause');
+    assert.ok(toasts.some((t) => t.tone === 'err' && /worker not found/i.test(t.msg)));
+
+    // Compact & Delete on pruned workers show real error toast, never "not supported by this server build"
+    document.querySelector('#boardWorkers tr.bw-row[data-worker-id="w_gone_run"] button[data-action="compact"]').click();
+    document.querySelector('#boardWorkers tr.bw-row[data-worker-id="w_gone_done"] button[data-action="delete"]').click();
+    await flushMicrotasks();
+    assert.equal(toasts.some((t) => /not supported by this server build/i.test(t.msg)), false, 'WorkerNotFound 404 must not claim server build lacks endpoint');
+
+    win.sushiBoard.show('dashboard');
+  }
+
+  // 4. CSS 7-size scale & dark/light token hygiene audit on .ui-* primitives and #boardPanel rules
+  {
+    const uiSection = stylesCss.slice(
+      stylesCss.indexOf('/* Shared SushiUI Primitives'),
+      stylesCss.indexOf('/* App shell */'),
+    );
+    const boardSection = stylesCss.slice(stylesCss.indexOf('/* MCP Message Board tab */'));
+    assert.ok(uiSection.length > 200 && boardSection.length > 200);
+    assert.doesNotMatch(uiSection, /font-size:\s*(?:10|14|16)px/, 'primitives CSS must strictly respect 7-size type scale');
+    assert.doesNotMatch(boardSection, /font-size:\s*(?:10|14|16)px/, 'board CSS must strictly respect 7-size type scale');
+    assert.match(stylesCss, /--bg:\s*light-dark\(/, 'light-dark() tokens remain intact');
+    assert.match(stylesCss, /\.ui-pane-trigger\[data-state="open"\]/, 'CollapsiblePane trigger open styling present');
+    assert.match(stylesCss, /\.ui-meter\[data-tone="err"\]/, 'MeterBar error threshold styling present');
+  }
+
+  console.log('Web UI board (headless Node): passed (Create, Settings, Workers Table, Log compaction, 404 fallback, CSS tokens)');
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

@@ -1,0 +1,402 @@
+/* ============================================================================
+   Board Settings Module (`src/webui/js/board_settings.js`)
+   Inline collapsible `Board & Agentic Settings` pane + Fast Model status chip.
+   All agentic defaults live here; the normal Settings tab keeps only the single
+   Enable/Disable MCP Board switch.
+   ============================================================================ */
+(() => {
+  "use strict";
+
+  const mods = (window.SushiBoardModules = window.SushiBoardModules || {});
+
+  function createSettings(ctx) {
+    const UI = ctx.UI;
+    const q = ctx.q;
+
+    const state = {
+      fastModel: "",
+      fastModelLocked: false,
+      fastInfo: { configured: "", active: "", mode: "default_primary" },
+      defaultCompactPct: 90,
+      defaultMaxTurns: 96,
+      defaultAccess: "read_only",
+      workspaceRoot: "",
+      dirty: false,
+      saving: false,
+    };
+
+    const fastModelPill = UI.StatusPill.create({
+      id: "boardFastModelChip",
+      tag: "button",
+      label: "Fast: Primary · default",
+      tone: "neutral",
+      mono: true,
+      title: "Click to open inline Board & Agentic Settings",
+      onClick: () => {
+        if (!ctx.isOffline()) paneCtrl?.toggle("fast-chip");
+      },
+    });
+    const fastHost = q("boardFastModelHost");
+    if (fastHost) fastHost.replaceChildren(fastModelPill.el);
+
+    const sFastModel = UI.el("select", { id: "boardSettingFastModel", "aria-label": "Fast model for context compaction" });
+    const sCompactPct = UI.el("input", {
+      id: "boardSettingCompactPct",
+      type: "number",
+      class: "mono",
+      min: "0",
+      max: "98",
+      step: "1",
+      value: "90",
+    });
+    const sMaxTurns = UI.el("input", {
+      id: "boardSettingMaxTurns",
+      type: "number",
+      class: "mono",
+      min: "1",
+      max: "256",
+      step: "1",
+      value: "96",
+    });
+    const sDefaultAccess = UI.el("select", { id: "boardSettingDefaultAccess", "aria-label": "Default worker access mode" },
+      UI.el("option", { value: "read_only", text: "Read-only (RO)" }),
+      UI.el("option", { value: "full_access", text: "Full-access (RW)" }),
+    );
+
+    const fastRow = UI.FieldRow.create({
+      name: "fast_model",
+      label: "Fast Model (Context Compaction)",
+      forId: "boardSettingFastModel",
+      className: "board-col-5",
+      control: sFastModel,
+    });
+    const compactRow = UI.FieldRow.create({
+      name: "default_compact_pct",
+      label: "Auto-Compact @ %",
+      forId: "boardSettingCompactPct",
+      className: "board-col-2",
+      hint: "0 = off, or 50–98",
+      control: sCompactPct,
+    });
+    const turnsRow = UI.FieldRow.create({
+      name: "default_max_turns",
+      label: "Default Max Turns",
+      forId: "boardSettingMaxTurns",
+      className: "board-col-2",
+      hint: "1–256",
+      control: sMaxTurns,
+    });
+    const accessRow = UI.FieldRow.create({
+      name: "default_access",
+      label: "Default Access",
+      forId: "boardSettingDefaultAccess",
+      className: "board-col-3",
+      control: sDefaultAccess,
+    });
+
+    const grid = q("boardSettingsGrid");
+    if (grid) grid.replaceChildren(fastRow.el, compactRow.el, turnsRow.el, accessRow.el);
+
+    const markDirty = () => { state.dirty = true; };
+    sFastModel.addEventListener("change", markDirty);
+    sCompactPct.addEventListener("input", markDirty);
+    sMaxTurns.addEventListener("input", markDirty);
+    sDefaultAccess.addEventListener("change", markDirty);
+
+    const errBanner = UI.Banner.bind(q("boardSettingsError"));
+
+    function rebuildFastModelOptions() {
+      const prev = sFastModel.value || state.fastModel;
+      const seen = new Set([""]);
+      const opts = [UI.el("option", { value: "", text: "Auto (use worker's loaded model)" })];
+      const list = ctx.getModels();
+      for (const m of list) {
+        if (!m?.id || seen.has(m.id)) continue;
+        seen.add(m.id);
+        const tag = m.state === "ready" || m.loaded ? " · loaded" : "";
+        opts.push(UI.el("option", { value: m.id, text: `${m.id}${tag}` }));
+      }
+      if (state.fastModel && !seen.has(state.fastModel)) {
+        seen.add(state.fastModel);
+        opts.push(UI.el("option", { value: state.fastModel, text: state.fastModel }));
+      }
+      sFastModel.replaceChildren(...opts);
+      sFastModel.value = seen.has(prev) ? prev : state.fastModel;
+    }
+
+    function renderFastModelChip() {
+      const summary = q("boardCompactSummary");
+      if (summary) summary.textContent = state.defaultCompactPct > 0 ? `${state.defaultCompactPct}%` : "off";
+
+      const info = state.fastInfo || {};
+      const mode = String(info.mode || (state.fastModel ? "explicit_loaded" : "default_primary"));
+      const configured = String(info.configured || state.fastModel || "");
+      const active = String(info.active || configured || "");
+      const shortActive = active ? ctx.shortenModelName(active) : "Primary";
+      const note = q("boardFastHeadroomNote");
+
+      if (mode === "explicit_loaded") {
+        fastModelPill.update({
+          label: `Fast: ${shortActive} · loaded`,
+          tone: "ok",
+          title: `Compaction model: ${active} (already loaded). Click for Board Settings.`,
+        });
+        if (note) note.textContent = `Fast Model ${active} is loaded and ready for compaction.`;
+      } else if (mode === "explicit_autoloaded") {
+        fastModelPill.update({
+          label: `Fast: ${shortActive} · auto-load`,
+          tone: "ok",
+          title: `Compaction model: ${active} (fits beside loaded models without eviction). Click for Board Settings.`,
+        });
+        if (note) note.textContent = `Fast Model ${active} fits within memory headroom and will lazy-load on compaction.`;
+      } else if (mode === "fallback_no_headroom") {
+        fastModelPill.update({
+          label: "Fast: Primary · low headroom",
+          tone: "warn",
+          title: `Configured Fast Model (${configured || "unset"}) does not fit beside loaded models; automatically falling back to worker's loaded model.`,
+        });
+        if (note) note.textContent = `Insufficient headroom to co-load ${configured || "configured Fast Model"}; falling back to primary model without evicting.`;
+      } else if (mode === "fallback_not_found") {
+        fastModelPill.update({
+          label: "Fast: Primary · not found",
+          tone: "warn",
+          title: `Configured Fast Model (${configured || "unset"}) was not found; falling back to worker's loaded model.`,
+        });
+        if (note) note.textContent = `Configured Fast Model (${configured}) was not found on disk; falling back to primary model.`;
+      } else {
+        fastModelPill.update({
+          label: "Fast: Primary · default",
+          tone: "neutral",
+          title: "Using each worker's loaded model for compaction. Click to configure a dedicated Fast Model.",
+        });
+        if (note) note.textContent = "Fast Model is used for context compaction and automatically falls back to the worker's loaded model when memory headroom is tight.";
+      }
+    }
+
+    function renderRootReadout() {
+      const node = q("boardRootReadout");
+      if (!node) return;
+      const root = state.workspaceRoot;
+      node.textContent = root || "Workspace root not configured";
+      node.title = root || "Start sushi with --mcp-root <path> to set the workspace root";
+    }
+
+    function syncFormFromState() {
+      rebuildFastModelOptions();
+      sFastModel.value = state.fastModel;
+      sFastModel.disabled = Boolean(state.fastModelLocked);
+      fastRow.setLocked(Boolean(state.fastModelLocked));
+      fastRow.setHint(state.fastModelLocked ? "Locked by --fast-model launch flag" : "");
+      sCompactPct.value = String(state.defaultCompactPct);
+      sMaxTurns.value = String(state.defaultMaxTurns);
+      sDefaultAccess.value = state.defaultAccess;
+      compactRow.setError("");
+      turnsRow.setError("");
+      errBanner?.clear();
+      state.dirty = false;
+      renderRootReadout();
+    }
+
+    const paneCtrl = UI.CollapsiblePane.bind(q("boardSettingsPane"), q("boardSettingsBtn"), {
+      id: "boardSettingsPane",
+      group: "board-top-pane",
+      closeTriggers: [q("boardSettingsClose"), q("boardSettingsCancel")],
+      onToggle: (open) => {
+        if (open) syncFormFromState();
+      },
+    });
+
+    function applyServerSnapshot(data = {}) {
+      if (!data || typeof data !== "object") return;
+      if (typeof data.workspace_root === "string" && data.workspace_root.trim()) {
+        state.workspaceRoot = data.workspace_root.trim();
+      } else if (typeof data.mcp_root === "string" && data.mcp_root.trim()) {
+        state.workspaceRoot = data.mcp_root.trim();
+      }
+      if (data.fast_model && typeof data.fast_model === "object") {
+        const fm = data.fast_model;
+        state.fastInfo = {
+          configured: typeof fm.configured === "string" ? fm.configured : "",
+          active: typeof fm.active === "string" ? fm.active : "",
+          mode: typeof fm.mode === "string" ? fm.mode : "default_primary",
+        };
+        if (typeof fm.configured === "string") state.fastModel = fm.configured;
+      }
+      const bs = data.board_settings || data.board || data.server?.board;
+      if (bs && typeof bs === "object") {
+        if (typeof bs.mcp_root === "string" && bs.mcp_root.trim()) {
+          state.workspaceRoot = bs.mcp_root.trim();
+        }
+        const unwrap = (v) => {
+          if (v && typeof v === "object") {
+            if ("value" in v) return v.value;
+            if (v.locked && "flag" in v && v.flag != null) return v.flag;
+            if ("file" in v) return v.file ?? v.default;
+          }
+          return v;
+        };
+        const fmObj = bs.fast_model && typeof bs.fast_model === "object" ? bs.fast_model : null;
+        if (fmObj && typeof fmObj.locked === "boolean") state.fastModelLocked = fmObj.locked;
+        const fmVal = unwrap(bs.fast_model);
+        if (typeof fmVal === "string") state.fastModel = fmVal;
+        else if (fmVal === null) state.fastModel = "";
+        const cpVal = Number(unwrap(bs.default_compact_pct));
+        if (Number.isFinite(cpVal) && (cpVal === 0 || (cpVal >= 50 && cpVal <= 98))) state.defaultCompactPct = cpVal;
+        const mtVal = Number(unwrap(bs.default_max_turns));
+        if (Number.isFinite(mtVal) && mtVal >= 1 && mtVal <= 256) state.defaultMaxTurns = mtVal;
+        const accVal = unwrap(bs.default_access);
+        if (accVal === "read_only" || accVal === "full_access") state.defaultAccess = accVal;
+      }
+      renderFastModelChip();
+      renderRootReadout();
+      if (paneCtrl?.isOpen() && !state.dirty) syncFormFromState();
+    }
+
+    async function fetchSettings() {
+      try {
+        const [propsResp, setResp] = await Promise.all([
+          ctx.api("/props", { silentAuth: true }).catch(() => null),
+          ctx.api("/v1/settings", { silentAuth: true }).catch(() => null),
+        ]);
+        if (propsResp?.ok) {
+          const p = await propsResp.json().catch(() => null);
+          if (p) applyServerSnapshot(p);
+        }
+        if (setResp?.ok) {
+          const s = await setResp.json().catch(() => null);
+          if (s) applyServerSnapshot(s);
+        }
+      } catch {}
+    }
+
+    async function saveSettings(e) {
+      e.preventDefault();
+      if (state.saving || ctx.isOffline()) return;
+
+      const compactVal = Number(sCompactPct.value.trim());
+      const badCompact = !Number.isInteger(compactVal) || (compactVal !== 0 && (compactVal < 50 || compactVal > 98));
+      compactRow.setError(badCompact ? "Enter 0 (off) or 50–98." : "");
+
+      const turnsVal = Number(sMaxTurns.value.trim());
+      const badTurns = !Number.isInteger(turnsVal) || turnsVal < 1 || turnsVal > 256;
+      turnsRow.setError(badTurns ? "Enter a whole number from 1 to 256." : "");
+
+      if (badCompact || badTurns) return;
+
+      const nextFast = sFastModel.value.trim();
+      const nextAccess = sDefaultAccess.value === "full_access" ? "full_access" : "read_only";
+      const saveBtn = q("boardSettingsSave");
+
+      state.saving = true;
+      errBanner?.clear();
+      if (saveBtn) {
+        saveBtn.disabled = true;
+        saveBtn.setAttribute("aria-busy", "true");
+      }
+
+      try {
+        const boardPayload = {
+          default_compact_pct: compactVal,
+          default_max_turns: turnsVal,
+          default_access: nextAccess,
+        };
+        if (!state.fastModelLocked) boardPayload.fast_model = nextFast || null;
+        const resp = await ctx.api("/v1/settings", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            server: {
+              board: boardPayload,
+            },
+          }),
+        });
+        const raw = await resp.text();
+        const isPre110Settings = resp.status === 404 || (resp.status === 400 && /unknown_setting|unknown.*board/i.test(raw));
+        if (isPre110Settings) {
+          // Graceful degradation against pre-1.10 servers that do not persist `server.board`.
+          if (!state.fastModelLocked) {
+            state.fastModel = nextFast;
+            state.fastInfo = nextFast
+              ? { configured: nextFast, active: nextFast, mode: "explicit_loaded" }
+              : { configured: "", active: "", mode: "default_primary" };
+          }
+          state.defaultCompactPct = compactVal;
+          state.defaultMaxTurns = turnsVal;
+          state.defaultAccess = nextAccess;
+          state.dirty = false;
+          renderFastModelChip();
+          errBanner?.show(ctx.formatErrorBody(raw, "Applied for this session (server does not persist board defaults yet)."), { tone: "warn" });
+          return;
+        }
+        if (!resp.ok) {
+          errBanner?.show(ctx.formatErrorBody(raw, `Failed to save board settings (${resp.status})`), { tone: "err" });
+          return;
+        }
+        if (!state.fastModelLocked) state.fastModel = nextFast;
+        state.defaultCompactPct = compactVal;
+        state.defaultMaxTurns = turnsVal;
+        state.defaultAccess = nextAccess;
+        state.dirty = false;
+        try {
+          const parsed = JSON.parse(raw);
+          applyServerSnapshot(parsed);
+        } catch {}
+        if (!state.fastModelLocked) {
+          if (!nextFast) {
+            state.fastInfo = { configured: "", active: "", mode: "default_primary" };
+          } else if (state.fastInfo.configured !== nextFast) {
+            const loaded = ctx.getModels().some((m) => m.id === nextFast && (m.state === "ready" || m.loaded));
+            state.fastInfo = { configured: nextFast, active: nextFast, mode: loaded ? "explicit_loaded" : "explicit_autoloaded" };
+          }
+        }
+        renderFastModelChip();
+        paneCtrl?.close({ focusTrigger: true });
+        ctx.toast("Board settings saved", "ok");
+        fetchSettings();
+        ctx.refreshWorkers?.();
+      } catch (err) {
+        errBanner?.show(`Failed to save board settings: ${err?.message || err}`, { tone: "err" });
+      } finally {
+        state.saving = false;
+        if (saveBtn) {
+          saveBtn.disabled = ctx.isOffline();
+          saveBtn.removeAttribute("aria-busy");
+        }
+      }
+    }
+
+    q("boardSettingsForm")?.addEventListener("submit", saveSettings);
+    renderFastModelChip();
+    renderRootReadout();
+
+    return {
+      pane: paneCtrl,
+      fastModelPill,
+      open: (reason = "api") => paneCtrl?.open({ reason }),
+      close: (opts) => paneCtrl?.close(opts),
+      isOpen: () => Boolean(paneCtrl?.isOpen()),
+      setOffline(off) {
+        const btn = q("boardSettingsBtn");
+        if (btn) btn.disabled = Boolean(off);
+        fastModelPill.el.disabled = Boolean(off);
+        if (off) paneCtrl?.close({ reason: "offline", focusTrigger: false });
+      },
+      onModelsChanged() {
+        rebuildFastModelOptions();
+      },
+      applyServerSnapshot,
+      fetchSettings,
+      getDefaults() {
+        return {
+          fastModel: state.fastModel,
+          defaultCompactPct: state.defaultCompactPct,
+          defaultMaxTurns: state.defaultMaxTurns,
+          defaultAccess: state.defaultAccess,
+          workspaceRoot: state.workspaceRoot,
+        };
+      },
+    };
+  }
+
+  mods.createSettings = createSettings;
+})();

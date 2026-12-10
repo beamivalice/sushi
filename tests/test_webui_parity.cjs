@@ -90,6 +90,7 @@ for (const marker of [
   '<style>\n',
   '</style>\n</head>\n',
   '<script id="dompurify">\n',
+  '<script id="primitivesScript">\n',
   '</script>\n<script>\n',
   '<script id="adminScript">\n',
   '<script id="boardScript">\n',

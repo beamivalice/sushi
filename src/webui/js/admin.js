@@ -598,6 +598,9 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     if ((node.dataset.msg ?? "") === (message ?? "")) return;
     node.dataset.msg = message ?? "";
     node.hidden = !message;
+    UI?.patchData(node, "ui", "banner");
+    UI?.patchData(node, "tone", "err");
+    UI?.patchData(node, "visible", String(Boolean(message)));
     node.replaceChildren(...(message ? [h("span", { text: message }), ...(retry ? [h("button", { class: "btn sm", type: "button", text: "Retry", onclick: refresh })] : [])] : []));
   }
 
@@ -1442,28 +1445,82 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   portRow.ctl.append(h("div", { class: "row-in" }, portIn, portSave), portRow.bad, portWarn);
   q("portSet").replaceWith(portRow.row);
 
-  // Optional loopback HTTP MCP listener (`--mcp-port`): off by default (0); suggested port 12346 when enabled (shifted if server.port collides).
-  const MCP_PORT_SPEC = { type: "int", min: 0, max: 65535 };
+  // MCP Board single Enable/Disable switch (`--mcp-port`): off by default (0 -> zero threads, 0% idle CPU);
+  // all agentic/fleet defaults (Fast Model, auto-compact %, max turns, default access) live inside Board -> Board Settings.
+  const UI = window.SushiUI;
   const mcpServerPort = () => Number(A.settings?.server?.port?.flag ?? A.settings?.server?.port?.file ?? A.settings?.server?.port?.default ?? 12345);
   const mcpSuggestedPort = (p) => {
     const base = p?.suggested ?? 12346, srvPort = mcpServerPort();
     return base === srvPort ? (base === 65535 ? 12345 : base + 1) : base;
   };
-  const mcpPortRow = setRow("mcp_port", "HTTP MCP listener port", "mcpPortNum", "Optional loopback HTTP MCP endpoint (http://127.0.0.1:<port>/mcp). Off by default (0) so it uses zero threads and 0% CPU until enabled.", keyTerm("mcp_port", "HTTP MCP server port"));
-  const mcpPortIn = h("input", { id: "mcpPortNum", type: "text", inputmode: "numeric", autocomplete: "off", placeholder: "Default (Off · 12346)", "aria-label": "HTTP MCP server port (0 for off)", oninput: () => { A.mcpPortText = mcpPortIn.value; typed("mcp_port"); renderMcpPort(A.settings.server.mcp_port); }, onkeydown: (e) => enterTo(mcpPortSave)(e) });
-  const mcpPortSave = h("button", { class: "btn sm primary", id: "mcpPortSave", type: "button", text: "Save", onclick: () => {
-    const v = adminControlValue(MCP_PORT_SPEC, mcpPortIn.value);
-    if (v.ok) saveServer("mcp_port", v.value, v.value ? "Saved." : "MCP server turned off.", mcpPortSave, "Saving…");
-  } });
-  const mcpPortToggle = h("button", { class: "btn sm", id: "mcpPortToggle", type: "button", text: "Enable (12346)", onclick: () => {
+  const mcpPortRow = setRow("mcp_port", "Enable MCP Board", null, "Enable or disable the loopback HTTP MCP Board server (127.0.0.1). Off uses zero threads and 0% idle CPU. All agentic defaults live inside Board → Board Settings.", keyTerm("mcp_port", "MCP message board"));
+  const mcpStatusPill = UI?.StatusPill?.create({ label: "Off · 0% idle CPU", tone: "neutral", dot: "off", mono: true });
+  if (mcpStatusPill && q("mcpCardBadgeHost")) q("mcpCardBadgeHost").replaceChildren(mcpStatusPill.el);
+  function mcpBoardEnabledFile() {
+    const raw = A.settings?.server?.board?.enabled;
+    if (raw && typeof raw === "object") {
+      if (raw.locked && raw.flag != null) return Boolean(raw.flag);
+      return typeof raw.file === "boolean" ? raw.file : null;
+    }
+    return typeof raw === "boolean" ? raw : null;
+  }
+  async function saveMcpToggle(nextVal, targetBtn) {
+    const enabled = nextVal > 0;
+    const msg = enabled ? `MCP Board enabled on port ${nextVal}.` : "MCP Board disabled.";
+    if (!A.settings?.server?.board) {
+      return saveServer("mcp_port", nextVal, msg, targetBtn, "Saving…");
+    }
+    adminAttempt(A.serr, "mcp_port");
+    let saved = false;
+    await withBusy(targetBtn, "Saving…", async () => {
+      try {
+        const r = await postJson("/v1/settings", { server: { mcp_port: nextVal, board: { enabled } } });
+        typed("mcp_port");
+        toast(typeof r.applied?.mcp_port === "string" && r.applied.mcp_port ? sentence(r.applied.mcp_port) : msg);
+        A.mcpPortText = null;
+        saved = true;
+      } catch (e) {
+        A.serr.mcp_port = adminErrorText(e);
+        if (A.view !== "settings") failToast("mcp_port", e);
+      }
+    });
+    await invalidate({ models: true, settings: true, failures: saved });
+  }
+  const mcpToggleSeg = UI?.SegmentedControl?.create({
+    id: "mcpPortToggle",
+    label: "Enable MCP Board",
+    value: "off",
+    options: [
+      { value: "off", label: "Disabled" },
+      { value: "on", label: "Enabled" },
+    ],
+    onChange: (val) => {
+      const p = A.settings?.server?.mcp_port;
+      const suggested = mcpSuggestedPort(p);
+      const nextVal = val === "on" ? (p?.file != null && Number(p.file) > 0 ? Number(p.file) : suggested) : 0;
+      const targetBtn = mcpToggleSeg.el.querySelector(`button[data-value="${val}"]`) || mcpToggleSeg.el;
+      saveMcpToggle(nextVal, targetBtn);
+    },
+  });
+  const mcpPortToggle = mcpToggleSeg ? mcpToggleSeg.el : h("button", { class: "btn sm", id: "mcpPortToggle", type: "button", text: "Enable (12346)", onclick: () => {
     const p = A.settings?.server?.mcp_port;
-    const active = p && p.file != null && p.file > 0;
+    const be = mcpBoardEnabledFile();
+    const active = be === true || (be === null && p && p.file != null && p.file > 0);
     const suggested = mcpSuggestedPort(p);
-    const nextVal = active ? 0 : suggested;
-    saveServer("mcp_port", nextVal, active ? "MCP server turned off." : `MCP server enabled on port ${suggested}.`, mcpPortToggle, "Saving…");
+    const nextOn = p?.file != null && Number(p.file) > 0 ? Number(p.file) : suggested;
+    saveMcpToggle(active ? 0 : nextOn, mcpPortToggle);
   } });
-  const mcpPortWarn = h("div", { class: "warn", role: "status", hidden: true });
-  mcpPortRow.ctl.append(h("div", { class: "row-in" }, mcpPortIn, mcpPortSave, mcpPortToggle), mcpPortRow.bad, mcpPortWarn);
+  const mcpBoardSettingsBtn = UI?.ActionButton?.create({
+    label: "Configure fleet defaults in Board →",
+    variant: "ghost",
+    size: "xs",
+    onClick: () => {
+      q("navBoard")?.click();
+      window.sushiBoard?.openSettings?.();
+    },
+  });
+  const mcpActions = h("div", { class: "mcp-switch-actions" }, mcpPortToggle, ...(mcpBoardSettingsBtn ? [mcpBoardSettingsBtn.el] : []));
+  mcpPortRow.ctl.append(mcpActions, mcpPortRow.bad);
   q("mcpPortSet").replaceWith(mcpPortRow.row);
 
   // The range is the server's, so the page never refuses a value the server takes or the reverse.
@@ -1502,9 +1559,10 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       if (key === "skip_mem_preflight" && value === true && !(await confirmAction({ title: "Skip the memory check?", body: "A model that does not fit can make the Mac run out of memory: sushi may crash or the whole system may stall.", confirm: "Skip the check", cancel: "Cancel" }))) return;
       saveServer(key, value, "Saved.", button, "Saving…");
     } }));
-    row.ctl.append(h("div", { class: "tri", role: "group", "aria-label": label }, ...btns), row.bad);
+    const tri = h("div", { class: "tri", role: "group", "aria-label": label, "data-ui": "segmented-control" }, ...btns);
+    row.ctl.append(tri, row.bad);
     q(slot).replaceWith(row.row);
-    return { key, row, btns, help };
+    return { key, row, btns, tri, help };
   });
 
   // The thinking-effort card: one tab per family, a row per effort word.
@@ -1739,8 +1797,11 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     setText(q("cacheUsage"), `${used > 0 ? `${adminBytes(used)} of` : "Empty ·"} ${adminBytes(cap)} assigned`);
     setText(q("cacheFree"), c.volume ? `${adminBytes(c.volume.free_bytes)} free on disk` : "");
     const pct = cap > 0 ? Math.min(100, (100 * used) / cap) : 0;
-    q("cacheBar").style.width = `${pct}%`;
-    q("cacheMeter").setAttribute("aria-valuenow", String(Math.round(pct)));
+    if (UI?.MeterBar?.sync) UI.MeterBar.sync(q("cacheMeter"), q("cacheBar"), { value: used, max: cap, thresholds: { warn: 80, err: 95 } });
+    else {
+      q("cacheBar").style.width = `${pct}%`;
+      q("cacheMeter").setAttribute("aria-valuenow", String(Math.round(pct)));
+    }
     const rate = A.rates.size ? [...A.rates.values()].reduce((a, b) => a + b, 0) : null;
     const volume = c.volume;
     const volumeLabel = volume?.name || "Cache disk not found";
@@ -1796,14 +1857,18 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     }
   }
   function renderToggles(srv) {
-    for (const { key, row, btns, help } of TOGGLE_KEYS) {
+    for (const { key, row, btns, tri, help } of TOGGLE_KEYS) {
       const st = srv[key];
       if (!st) continue;
       const locked = !!st.locked, shown = locked ? String(!isOff(st.flag ?? "")) : String(st.file);
       badges(row.badge, st, st.applies);
+      UI?.patchData(tri, "value", shown);
+      UI?.patchData(tri, "locked", String(locked));
       for (const b of btns) {
+        const sel = b.dataset.value === shown;
         b.disabled = locked;
-        b.setAttribute("aria-pressed", String(b.dataset.value === shown));
+        b.setAttribute("aria-pressed", String(sel));
+        UI?.patchData(b, "selected", String(sel));
         if (b.dataset.value === "null" && b.getAttribute("aria-busy") !== "true") setText(b, `Default (${st.default ? "On" : "Off"})`);
       }
       const baseHelp = key === "hf_cache" && st.path ? `${help} Folder: ${st.path}.` : help;
@@ -1877,29 +1942,42 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     setHidden(portWarn, !low);
   }
   function renderMcpPort(p) {
-    const locked = !!p.locked, file = adminFileText(p.file), shown = locked ? adminFileText(p.flag) : file;
-    const srvPort = mcpServerPort(), suggested = mcpSuggestedPort(p);
-    const enabled = !locked && p.file != null && p.file > 0;
-    badges(mcpPortRow.badge, p, p.applies);
-    if (A.mcpPortText === shown) A.mcpPortText = null;
-    if ((locked || A.mcpPortText === null) && mcpPortIn.value !== shown) mcpPortIn.value = shown;
-    const hint = `Default (Off · ${suggested})`;
-    if (mcpPortIn.placeholder !== hint) mcpPortIn.placeholder = hint;
-    setText(mcpPortRow.help, locked ? flagHelp("mcp_port", p.flag) : `Loopback-only POST /mcp listener on 127.0.0.1. Set 0 or leave empty to keep off (zero sockets, 0% idle CPU), or enable on port ${suggested}. Applies at the next start.`);
-    const text = mcpPortIn.value.trim(), parsed = adminControlValue(MCP_PORT_SPEC, text), dirty = !locked && text !== file, busy = (b) => b.getAttribute("aria-busy") === "true";
-    const samePort = parsed.ok && parsed.value !== null && parsed.value > 0 && parsed.value === srvPort;
-    mcpPortIn.disabled = locked;
-    setHidden(mcpPortSave, !dirty);
-    mcpPortSave.disabled = !dirty || !parsed.ok || samePort || busy(mcpPortSave);
-    if (!busy(mcpPortSave)) setText(mcpPortSave, text === "" || parsed.value === 0 ? "Turn off" : "Save");
-    setHidden(mcpPortToggle, locked || dirty);
-    mcpPortToggle.disabled = locked || busy(mcpPortToggle);
-    if (!busy(mcpPortToggle)) setText(mcpPortToggle, enabled ? "Turn off" : `Enable (${suggested})`);
-    setText(mcpPortRow.bad, (samePort ? `Must differ from the server port (${srvPort}).` : dirty && text && !parsed.ok ? "Enter 0 (off) or a port from 1 to 65535." : "") || A.serr.mcp_port || "");
-    mcpPortIn.setAttribute("aria-invalid", String(!!mcpPortRow.bad.textContent));
-    const low = dirty && parsed.ok && parsed.value !== null && parsed.value > 0 && parsed.value < 1024;
-    setText(mcpPortWarn, low ? "Ports below 1024 need administrator rights; sushi cannot listen there when started normally." : "");
-    setHidden(mcpPortWarn, !low);
+    const locked = !!p.locked;
+    const suggested = mcpSuggestedPort(p);
+    const boardEnabled = mcpBoardEnabledFile();
+    let activePort = 0;
+    let enabled = false;
+    if (locked) {
+      activePort = Number(p.flag);
+      enabled = Number.isFinite(activePort) && activePort > 0;
+    } else if (boardEnabled === true) {
+      enabled = true;
+      activePort = p.file != null && Number(p.file) > 0 ? Number(p.file) : suggested;
+    } else if (boardEnabled === false) {
+      enabled = false;
+      activePort = 0;
+    } else {
+      activePort = Number(p.file ?? 0);
+      enabled = Number.isFinite(activePort) && activePort > 0;
+    }
+    const badgeSpec = boardEnabled !== null && p.file == null ? { ...p, file: enabled ? activePort : 0 } : p;
+    badges(mcpPortRow.badge, badgeSpec, p.applies);
+    setText(mcpPortRow.help, locked
+      ? flagHelp("mcp_port", p.flag)
+      : `Single switch in Settings (127.0.0.1:${enabled ? activePort : suggested}). Off uses zero threads and 0% idle CPU. All fleet defaults live inside Board → Board Settings. Applies at the next start.`);
+    if (mcpStatusPill) {
+      mcpStatusPill.update(enabled
+        ? { label: `Enabled · 127.0.0.1:${activePort}`, tone: "ok", dot: "ok" }
+        : { label: "Off · 0% idle CPU", tone: "neutral", dot: "off" });
+    }
+    if (mcpToggleSeg) {
+      mcpToggleSeg.setValue(enabled ? "on" : "off", { silent: true });
+      mcpToggleSeg.setLocked(locked);
+    } else {
+      mcpPortToggle.disabled = locked;
+      setText(mcpPortToggle, enabled ? "Disable" : `Enable (${suggested})`);
+    }
+    setText(mcpPortRow.bad, A.serr.mcp_port || "");
   }
 
   function renderAll({ settingsSeq = 0 } = {}) {

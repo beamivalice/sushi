@@ -19,6 +19,8 @@ pub const parts = [_]Part{
     .{ .file = "body.html" },
     .{ .text = "<script id=\"dompurify\">\n" },
     .{ .file = "vendor/dompurify.min.js" },
+    .{ .text = "</script>\n<script id=\"primitivesScript\">\n" },
+    .{ .file = "js/primitives.js" },
     .{ .text = "</script>\n<script>\n" },
     .{ .file = "js/core.js" },
     .{ .text = "\n" },
@@ -30,6 +32,14 @@ pub const parts = [_]Part{
     .{ .text = "</script>\n<script id=\"adminScript\">\n" },
     .{ .file = "js/admin.js" },
     .{ .text = "</script>\n<script id=\"boardScript\">\n" },
+    .{ .file = "js/board_settings.js" },
+    .{ .text = "\n" },
+    .{ .file = "js/board_create.js" },
+    .{ .text = "\n" },
+    .{ .file = "js/board_workers.js" },
+    .{ .text = "\n" },
+    .{ .file = "js/board_log.js" },
+    .{ .text = "\n" },
     .{ .file = "js/board.js" },
     .{ .text = "</script>\n<script id=\"dashboardScript\">\n\n" },
     .{ .file = "js/dashboard.js" },
@@ -113,6 +123,7 @@ test "webui: assembled page is well-formed and self-contained" {
     try t.expect(index_html.len < 1048576);
     try t.expect(std.mem.indexOf(u8, index_html, "<style>\n") != null);
     try t.expect(std.mem.indexOf(u8, index_html, "<script id=\"dompurify\">\n") != null);
+    try t.expect(std.mem.indexOf(u8, index_html, "<script id=\"primitivesScript\">\n") != null);
     try t.expect(std.mem.indexOf(u8, index_html, "</script>\n<script>\n") != null);
     try t.expect(std.mem.indexOf(u8, index_html, "<script id=\"adminScript\">\n") != null);
     try t.expect(std.mem.indexOf(u8, index_html, "<script id=\"boardScript\">\n") != null);
