@@ -556,8 +556,10 @@ pub fn generate(
         defer o.deinit();
         const chunk = if (n == 0) ids else out_ids.items[out_ids.items.len - 1 ..];
         const t0 = load_clock.now();
+        const slots0 = Ops.slots_made;
         const logits = try forward_ops.step(&o, a, rcfg, gw, &state, chunk, .{ .stq = experts });
         defer _ = mlx.mlx_array_free(logits);
+        if (n == 5) std.debug.print("inkling2 generate: {d} ops MLX en un token de decode\n", .{Ops.slots_made - slots0});
         try mlx.check(mlx.mlx_array_eval(logits));
         const shape = mlx.getShape(logits);
         const vocab: usize = @intCast(shape[1]);
