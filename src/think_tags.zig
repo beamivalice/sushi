@@ -787,6 +787,9 @@ const PrefixSnap = struct {
         if (n == 0) return true;
         if (buf.len < n) return false;
         if (n <= 64) return std.mem.eql(u8, buf[0..n], self.small[0..n]);
+        // A strictly growing stream always has `buf.len > n`; treat same-length calls over >64B as
+        // potentially replaced buffers so edits in the unchecked interior can never false-match.
+        if (buf.len == n) return false;
         const mid_at = n / 2 - 8;
         return std.mem.eql(u8, buf[0..16], &self.head) and
             std.mem.eql(u8, buf[mid_at..][0..16], &self.mid) and
@@ -819,6 +822,8 @@ const MarkupSendScan = struct {
     has_generic_tool: bool = false,
     func_held: bool = false,
     invoke_held: bool = false,
+    has_bare_invoke: bool = false,
+    last_invoke_pos: usize = 0,
     last_trigger_pos: usize = 0,
     last_scan: tool_reading.MarkupScan = .none,
     scan_valid: bool = false,
@@ -831,12 +836,14 @@ const MarkupSendScan = struct {
         self.* = .{ .reading = reading, .is_thought = is_thought };
     }
 
-    fn scanWindow(self: *MarkupSendScan, unsent: []const u8, from: usize, new_from: usize) struct { saw_lt: bool, saw_span_char: bool, saw_generic_char: bool } {
+    fn scanWindow(self: *MarkupSendScan, unsent: []const u8, from: usize, new_from: usize) struct { saw_lt: bool, saw_span_char: bool, saw_generic_char: bool, saw_invoke_attr: bool } {
         const new_bytes = unsent[new_from..];
         const had_open_run = self.span.run > 0;
         const saw_span_char = self.span.feedCheck(new_bytes) or (had_open_run and new_bytes.len > 0);
         var saw_lt = false;
         const saw_generic_char = self.has_generic_tool and std.mem.indexOfAny(u8, new_bytes, ">{\"") != null;
+        // `invokeReadsAsCall` reads `dsmlAttr(..., "name")` up to 512B after `BARE_INVOKE.invoke`.
+        const saw_invoke_attr = self.has_bare_invoke and new_from < self.last_invoke_pos + 528 and new_bytes.len > 0;
 
         var pos = from;
         while (std.mem.indexOfScalarPos(u8, unsent, pos, '<')) |p| {
@@ -883,6 +890,8 @@ const MarkupSendScan = struct {
                         const after = p + BARE_INVOKE.invoke.len;
                         if (after < unsent.len and std.ascii.isWhitespace(unsent[after])) {
                             self.invoke_held = true;
+                            self.has_bare_invoke = true;
+                            self.last_invoke_pos = p;
                         }
                         self.has_markup_trigger = true;
                         self.last_trigger_pos = p;
@@ -903,7 +912,7 @@ const MarkupSendScan = struct {
                 else => {},
             }
         }
-        return .{ .saw_lt = saw_lt, .saw_span_char = saw_span_char, .saw_generic_char = saw_generic_char };
+        return .{ .saw_lt = saw_lt, .saw_span_char = saw_span_char, .saw_generic_char = saw_generic_char, .saw_invoke_attr = saw_invoke_attr };
     }
 
     fn pendingTail(self: *const MarkupSendScan, unsent: []const u8) bool {
@@ -966,9 +975,9 @@ pub const MarkupCut = struct {
         }
         if (is_thought and self.send_scan.cached_cut_ret != null) return;
         const need_rescan = !self.send_scan.scan_valid or switch (self.send_scan.last_scan) {
-            .cut => ev.saw_lt or ev.saw_span_char or ev.saw_generic_char,
+            .cut => ev.saw_lt or ev.saw_span_char or ev.saw_generic_char or ev.saw_invoke_attr,
             .wait => ev.saw_lt or ev.saw_span_char,
-            .none => ev.saw_lt or ev.saw_generic_char or (unsent.len <= self.send_scan.last_trigger_pos + 16),
+            .none => ev.saw_lt or ev.saw_generic_char or ev.saw_invoke_attr or (unsent.len <= self.send_scan.last_trigger_pos + 16),
         };
         if (!need_rescan) return;
         self.send_scan.last_scan = tool_reading.markupScanStreaming(reading, unsent);
@@ -992,19 +1001,17 @@ pub const MarkupCut = struct {
         if (!self.on) return unsent.len;
         if (self.cut) return 0;
         self.advanceSendScan(reading, unsent, false);
-        switch (self.send_scan.last_scan) {
-            .cut => |at| {
+        const ret: usize = switch (self.send_scan.last_scan) {
+            .cut => |at| blk: {
                 self.cut = true;
-                return std.mem.trimEnd(u8, unsent[0..at], "\n\r\t ").len;
+                break :blk std.mem.trimEnd(u8, unsent[0..at], "\n\r\t ").len;
             },
-            .wait => return self.send_scan.cached_wait_ret,
-            .none => {
-                if (self.send_scan.pendingTail(unsent)) return 0;
-                // Keep any open inline code span's opening backtick (or growing backtick run) in `unsent` so a
-                // subsequent opener token still sees its opening backtick.
-                return self.send_scan.settledSpanLen(unsent.len);
-            },
-        }
+            .wait => self.send_scan.cached_wait_ret,
+            .none => if (self.send_scan.pendingTail(unsent)) 0 else self.send_scan.settledSpanLen(unsent.len),
+        };
+        // Callers consume `unsent[0..ret]` whenever `ret > 0`, shifting the buffer; invalidate cached state.
+        if (ret > 0) self.send_scan.reset(reading, false);
+        return ret;
     }
 
     /// `sendable` for the text of a thought still open: the text before an opener goes and the rest waits for the
@@ -1013,14 +1020,18 @@ pub const MarkupCut = struct {
         if (!self.on) return unsent.len;
         self.advanceSendScan(reading, unsent, true);
         // A code span the opener stands in waits with it: its backtick says the opener is quoted.
-        switch (self.send_scan.last_scan) {
-            .cut => |at| {
-                if (self.send_scan.cached_cut_ret) |ret| return ret;
-                return std.mem.trimEnd(u8, unsent[0 .. openCodeSpanStart(unsent[0..at]) orelse at], "\n\r\t ").len;
-            },
-            .wait => return self.send_scan.cached_wait_ret,
-            .none => return if (self.send_scan.pendingTail(unsent)) 0 else self.send_scan.settledSpanLen(unsent.len),
+        const ret: usize = switch (self.send_scan.last_scan) {
+            .cut => |at| self.send_scan.cached_cut_ret orelse
+                std.mem.trimEnd(u8, unsent[0 .. openCodeSpanStart(unsent[0..at]) orelse at], "\n\r\t ").len,
+            .wait => self.send_scan.cached_wait_ret,
+            .none => if (self.send_scan.pendingTail(unsent)) 0 else self.send_scan.settledSpanLen(unsent.len),
+        };
+        // `ReplyStream.stepUngated` shifts `think_buf` via `consumeThinkPrefix` when `ret > 0`; invalidate both scans.
+        if (ret > 0) {
+            self.send_scan.reset(reading, true);
+            self.close_scan.reset(reading, self.close_scan.style);
         }
+        return ret;
     }
 
     /// The close of the thought `buf` holds, not before the reply's end once a call opener cut it.
@@ -1051,7 +1062,12 @@ pub const MarkupCut = struct {
             return null;
         }
         const res = thoughtCloseStyled(reading, buf, over, style);
-        self.close_scan.last_null_checked = (!over and res == null);
+        if (res != null) {
+            self.close_scan.reset(reading, style);
+            self.send_scan.reset(reading, true);
+        } else {
+            self.close_scan.last_null_checked = !over;
+        }
         return res;
     }
 

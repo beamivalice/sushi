@@ -2463,7 +2463,7 @@ test "C4 parity: MarkupCut incremental sendable, thoughtSendable, and thoughtClo
         }
     }
 
-    // 3. Buffer consume/shift/shrink parity (same-length replacement after prefix consumption).
+    // 3. Buffer consume/shift/shrink parity (same-length replacement at interior offsets + repetitive shift/refill).
     {
         var inc: think_tags.MarkupCut = .{ .on = true };
         var buf = std.ArrayList(u8).empty;
@@ -2474,7 +2474,17 @@ test "C4 parity: MarkupCut incremental sendable, thoughtSendable, and thoughtClo
             "<tool_call>{\"name\":\"a\"}",
             "short",
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+            "0123456789abcdef<tool_call>789abcdef0123456789abcdef0123456789abcdef012345",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+            "0123456789abcdef</think>89abcdef0123456789abcdef0123456789abcdef0123456789",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+            "0123456789abcdef0123456789abcdef0123456789abcdef<tool_call>789abcdef012345",
             "0123456789abcdef0123456789<tool_call>6789abcdef0123456789abcdef0123456789",
+            // Repetitive text after consumption (`thoughtSendable > 0`) refilled with longer buffer carrying interior markup.
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "aaaaaaaaaaaaaaaaaaaaaaaa<tool_call>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "aaaaaaaaaaaaaaaaaaaaaaaa</think>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         };
         for (steps) |s| {
             buf.clearRetainingCapacity();
@@ -2482,6 +2492,37 @@ test "C4 parity: MarkupCut incremental sendable, thoughtSendable, and thoughtClo
             var fresh: think_tags.MarkupCut = .{ .on = true };
             try testing.expectEqual(fresh.thoughtSendable(.text, buf.items), inc.thoughtSendable(.text, buf.items));
             try testing.expectEqual(fresh.thoughtClose(.text, buf.items, false, .any), inc.thoughtClose(.text, buf.items, false, .any));
+        }
+    }
+
+    // 4. Regression: `<invoke` with `name=` arriving past `last_trigger_pos + 16` (quoted & unquoted split).
+    {
+        const chunk_cases = [_][2][]const u8{
+            .{ "hi <invoke x=\"<parameter \"01234567890123456789 ", "name=\"f\"" },
+            .{ "hi <invoke x=\"<parameter \"01234567890123456789 name=", "f" },
+        };
+        for (chunk_cases) |cc| {
+            var buf = std.ArrayList(u8).empty;
+            defer buf.deinit(a);
+            try buf.appendSlice(a, cc[0]);
+
+            var inc_s: think_tags.MarkupCut = .{ .on = true };
+            var inc_t: think_tags.MarkupCut = .{ .on = true };
+            var fresh1: think_tags.MarkupCut = .{ .on = true };
+            try testing.expectEqual(fresh1.sendable(.text, buf.items), inc_s.sendable(.text, buf.items));
+            try testing.expectEqual(fresh1.cut, inc_s.cut);
+            var fresh1_t: think_tags.MarkupCut = .{ .on = true };
+            try testing.expectEqual(fresh1_t.thoughtSendable(.text, buf.items), inc_t.thoughtSendable(.text, buf.items));
+
+            try buf.appendSlice(a, cc[1]);
+            var fresh2: think_tags.MarkupCut = .{ .on = true };
+            const want2 = fresh2.sendable(.text, buf.items);
+            const got2 = inc_s.sendable(.text, buf.items);
+            try testing.expectEqual(@as(usize, 2), want2);
+            try testing.expectEqual(want2, got2);
+            try testing.expect(inc_s.cut);
+            var fresh2_t: think_tags.MarkupCut = .{ .on = true };
+            try testing.expectEqual(fresh2_t.thoughtSendable(.text, buf.items), inc_t.thoughtSendable(.text, buf.items));
         }
     }
 }
