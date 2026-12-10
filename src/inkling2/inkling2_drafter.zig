@@ -32,6 +32,35 @@ pub const Geometry = struct {
     theta: f32 = 1e6,
 };
 
+/// Incremental context cache for `draftCached`: per layer the projected, normed and rotated context K and V
+/// (`[1, kv_heads, len, hd]` bf16) plus the last taps row (for `newest`). `len` is the number of covered
+/// positions: rows `0..len` are cached.
+pub const ContextCache = struct {
+    alloc: std.mem.Allocator,
+    k: []Arr,
+    v: []Arr,
+    last: Arr,
+    len: usize,
+
+    pub fn init(alloc: std.mem.Allocator, layers: usize) !ContextCache {
+        const k = try alloc.alloc(Arr, layers);
+        errdefer alloc.free(k);
+        const v = try alloc.alloc(Arr, layers);
+        errdefer alloc.free(v);
+        for (k) |*a| a.* = mlx.mlx_array_new();
+        for (v) |*a| a.* = mlx.mlx_array_new();
+        return .{ .alloc = alloc, .k = k, .v = v, .last = mlx.mlx_array_new(), .len = 0 };
+    }
+
+    pub fn deinit(c: *ContextCache) void {
+        for (c.k) |a| _ = mlx.mlx_array_free(a);
+        for (c.v) |a| _ = mlx.mlx_array_free(a);
+        _ = mlx.mlx_array_free(c.last);
+        c.alloc.free(c.k);
+        c.alloc.free(c.v);
+    }
+};
+
 pub const Drafter = struct {
     w: *const mtp_load.MtpArrays,
     geo: Geometry,
@@ -73,6 +102,58 @@ pub const Drafter = struct {
 
     pub fn deinit(d: *Drafter) void {
         for ([_]Arr{ d.alpha, d.fold, d.fold_bias }) |a| _ = mlx.mlx_array_free(a);
+    }
+
+    /// Projects, norms and rotates ONLY the new taps rows `first .. first + m` of `taps_new [m, taps, hidden]`
+    /// into `cache`, which must satisfy `first == cache.len`. Appends per-layer bf16 context K/V and stores the
+    /// last taps row (for `newest`). The caller owns and frees the cache.
+    pub fn appendContext(d: *const Drafter, o: *Ops, cache: *ContextCache, taps_new: Arr, first: usize) !void {
+        if (first != cache.len) return error.Inkling2DraftCacheGap;
+        const taps32 = try o.cast(taps_new, .float32);
+        const m: c_int = @intCast(mlx.getShape(taps32)[0]);
+        if (m < 1) return error.Inkling2DraftCacheEmpty;
+        const at: c_int = @intCast(first);
+        for (d.w.layers, 0..) |*L, i| {
+            const ctx = try d.mix(o, taps32, i, L.dflare_norm);
+            const kc = try o.cast(try d.heads(o, try linear(o, ctx, L.k_proj_ctx), d.geo.kv_heads, L.k_norm_ctx, at), .bfloat16);
+            const vc = try o.cast(try d.heads(o, try linear(o, ctx, L.v_proj_ctx), d.geo.kv_heads, null, null), .bfloat16);
+            const old_k = cache.k[i];
+            const old_v = cache.v[i];
+            if (cache.len == 0) {
+                cache.k[i] = try Ops.share(kc);
+                cache.v[i] = try Ops.share(vc);
+            } else {
+                cache.k[i] = try Ops.share(try o.concat(&.{ old_k, kc }, 2));
+                cache.v[i] = try Ops.share(try o.concat(&.{ old_v, vc }, 2));
+            }
+            _ = mlx.mlx_array_free(old_k);
+            _ = mlx.mlx_array_free(old_v);
+        }
+        // Evaluated now, so the cache never carries a growing chain of lazy concats.
+        for (cache.k, cache.v) |kx, vx| {
+            try mlx.check(mlx.mlx_array_eval(kx));
+            try mlx.check(mlx.mlx_array_eval(vx));
+        }
+        const last = try Ops.share(try o.slice(taps32, 0, m - 1, m));
+        _ = mlx.mlx_array_free(cache.last);
+        cache.last = last;
+        cache.len += @intCast(m);
+    }
+
+    /// Drops cached positions `len..cache.len` (when positions are undone; normally not needed because only
+    /// accepted rows are appended). `last` stays until the next `appendContext` overwrites it.
+    pub fn truncateContext(d: *const Drafter, o: *Ops, cache: *ContextCache, len: usize) !void {
+        if (len > cache.len) return error.Inkling2DraftCacheGap;
+        const to: c_int = @intCast(len);
+        for (d.w.layers, 0..) |_, i| {
+            const old_k = cache.k[i];
+            const old_v = cache.v[i];
+            cache.k[i] = try Ops.share(try o.slice(old_k, 2, 0, to));
+            cache.v[i] = try Ops.share(try o.slice(old_v, 2, 0, to));
+            _ = mlx.mlx_array_free(old_k);
+            _ = mlx.mlx_array_free(old_v);
+        }
+        cache.len = len;
     }
 
     /// The taps `[n, taps, hidden]` f32 mixed with weight row `row` and normed by `norm`: `[n, hidden]`.
@@ -142,6 +223,79 @@ pub const Drafter = struct {
         const rows = try o.slice(try o.rms(h, d.w.norm, g.eps), 0, 1, block); // [block-1, H]
         const base = try linear(o, rows, d.lm_head); // [block-1, Vpad] f32
         const newest = try d.mix(o, try o.slice(taps32, 0, P - 1, P), d.w.layers.len, d.w.markov_dflare_norm); // [1, H]
+
+        // The Markov chain: each row's logits get a bias from the token drafted before it.
+        const R: c_int = @intCast(g.rank);
+        var state = try o.zeros(&.{ 1, R }, .float32);
+        var prev = t1_arr;
+        var drafted: [16]Arr = undefined;
+        const steps: usize = @intCast(block - 1);
+        const one = try o.scalar(1, .float32);
+        for (0..steps) |si| {
+            const at: c_int = @intCast(si);
+            const last = try o.cast(try o.take(d.w.markov_w1, prev, 0), .float32); // [1, R]
+            const fed = try o.concat(&.{ state, last, try o.slice(rows, 0, at, at + 1), newest }, 1);
+            const p = try o.binary(.add, try linear(o, fed, d.w.markov_rnn_proj_weight), try o.cast(d.w.markov_rnn_proj_bias, .float32));
+            const keep_gate = try o.unary(.sigmoid, try o.slice(p, 1, 0, R));
+            const cand = try tanh(o, try o.slice(p, 1, R, 2 * R));
+            state = try o.binary(.add, try o.binary(.mul, keep_gate, state), try o.binary(.mul, try o.binary(.sub, one, keep_gate), cand));
+            const latent = try tanh(o, try o.slice(p, 1, 2 * R, 3 * R));
+            const bias = try o.binary(.add, try o.binary(.mm, try o.cast(latent, .bfloat16), d.fold), try o.cast(d.fold_bias, .bfloat16));
+            const base_row = try o.slice(base, 0, at, at + 1);
+            const with_bias = try o.binary(.add, base_row, try o.cast(bias, .float32));
+            const logits = try o.slice(with_bias, 1, 0, @intCast(g.vocab));
+            const am = try o.slot();
+            try mlx.check(mlx.mlx_argmax_axis(am, logits, 1, false, o.s));
+            prev = try o.cast(am.*, .int32);
+            drafted[si] = prev;
+        }
+        return o.concat(drafted[0..steps], 0);
+    }
+
+    /// Like `draft`, but the context keys and values come from `cache` (local layers read only the newest
+    /// `window - 1` cached positions; global ones read all of them) and `newest` from the stored last taps row.
+    /// `P = cache.len`. The returned array `[block - 1]` int32 is lazy; the caller evaluates it.
+    pub fn draftCached(d: *const Drafter, o: *Ops, cache: *const ContextCache, t1: u32) !Arr {
+        const g = d.geo;
+        const P = cache.len;
+        if (P < 1) return error.Inkling2DraftNoContext;
+        const block: c_int = @intCast(g.block);
+        const hidden: c_int = @intCast(g.hidden);
+        const Pc: c_int = @intCast(P);
+
+        // The anchor (`embed_norm(embed(t1))`, the stream entering visit 0) and `block - 1` mask rows.
+        const t1_arr = try o.own(mlx.mlx_array_new_data(&@as(i32, @intCast(t1)), &[_]c_int{1}, 1, .int32));
+        const anchor = try o.rms(try o.cast(try o.take(d.embed, t1_arr, 0), .float32), d.embed_norm, g.eps);
+        const masks = try o.broadcast(try o.reshape(try o.cast(d.w.mask_embed, .float32), &.{ 1, hidden }), &.{ block - 1, hidden });
+        var h = try o.concat(&.{ anchor, masks }, 0); // [block, H]
+
+        const none_mask = try o.own(mlx.mlx_array_new());
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(g.head_dim)));
+        for (d.w.layers, 0..) |*L, i| {
+            const local = i < g.local.len and g.local[i];
+            const keep: c_int = @intCast(g.window - 1);
+            const c0: c_int = if (local and P > keep) Pc - keep else 0;
+            const kc = try o.cast(try o.slice(cache.k[i], 2, c0, Pc), .float32);
+            const vc = try o.cast(try o.slice(cache.v[i], 2, c0, Pc), .float32);
+
+            const x = try o.rms(h, L.input_layernorm, g.eps);
+            const q = try d.heads(o, try linear(o, x, L.q_proj), g.heads, L.q_norm, Pc);
+            const kb = try d.heads(o, try linear(o, x, L.k_proj), g.kv_heads, L.k_norm, Pc);
+            const vb = try d.heads(o, try linear(o, x, L.v_proj), g.kv_heads, null, null);
+            const keys = try o.concat(&.{ kc, kb }, 2);
+            const values = try o.concat(&.{ vc, vb }, 2);
+            const att = try o.slot();
+            try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(att, q, keys, values, scale, "", none_mask, .{ .ctx = null }, false, o.s));
+            const read = try o.reshape(try o.transpose(att.*, &.{ 0, 2, 1, 3 }), &.{ block, -1 });
+            const mid = try o.binary(.add, h, try linear(o, read, L.o_proj));
+            const y = try o.rms(mid, L.post_attention_layernorm, g.eps);
+            const act = try o.binary(.mul, try o.silu(try linear(o, y, L.gate_proj)), try linear(o, y, L.up_proj));
+            h = try o.binary(.add, mid, try linear(o, act, L.down_proj));
+        }
+
+        const rows = try o.slice(try o.rms(h, d.w.norm, g.eps), 0, 1, block); // [block-1, H]
+        const base = try linear(o, rows, d.lm_head); // [block-1, Vpad] f32
+        const newest = try d.mix(o, cache.last, d.w.layers.len, d.w.markov_dflare_norm); // [1, H]
 
         // The Markov chain: each row's logits get a bias from the token drafted before it.
         const R: c_int = @intCast(g.rank);
@@ -284,4 +438,51 @@ test "inkling2_drafter: tiny random drafter proposes block-1 valid tokens, deter
     defer od.deinit();
     const other = try d.draft(&od, taps, 11);
     try mlx.check(mlx.mlx_array_eval(other));
+}
+
+test "inkling2_drafter: draftCached after appending taps in chunks matches draft exactly" {
+    const s = mlx.gpuStream();
+    var o = Ops{ .s = s };
+    defer o.deinit();
+    var ow = Ops{ .s = s };
+    defer ow.deinit();
+    const H: c_int = 16;
+    const V: c_int = 50;
+    var layers: [3]mtp_load.MtpLayer = undefined;
+    const w = try tinyWeights(&ow, &layers, H, 4, 2, 4, 32, 8, V);
+    const local = [_]bool{ true, false, true };
+    const geo: Geometry = .{ .hidden = 16, .heads = 4, .kv_heads = 2, .head_dim = 4, .rank = 8, .vocab = 45, .window = 4, .local = &local };
+    const lm_head = try randArr(&o, &.{ V, H }, 201, 0.5);
+    const embed = try randArr(&o, &.{ V, H }, 202, 0.5);
+    const embed_norm = try randArr(&o, &.{H}, 203, 1);
+    var d = try Drafter.init(s, &w, geo, lm_head, embed, embed_norm);
+    defer d.deinit();
+    const taps = try randArr(&o, &.{ 6, 4, H }, 204, 1);
+
+    var od = Ops{ .s = s };
+    defer od.deinit();
+    const toks = try d.draft(&od, taps, 3);
+    try mlx.check(mlx.mlx_array_eval(toks));
+    const want = (mlx.mlx_array_data_int32(toks) orelse return error.HostRead)[0..7];
+
+    var cache = try ContextCache.init(testing.allocator, layers.len);
+    defer cache.deinit();
+    // Append the taps in chunks 2 + 3 + 1 rows, requiring `first == cache.len`.
+    const chunks = [_]struct { start: c_int, end: c_int, first: usize }{
+        .{ .start = 0, .end = 2, .first = 0 },
+        .{ .start = 2, .end = 5, .first = 2 },
+        .{ .start = 5, .end = 6, .first = 5 },
+    };
+    for (chunks) |ch| {
+        const part = try o.slice(taps, 0, ch.start, ch.end);
+        try d.appendContext(&o, &cache, part, ch.first);
+    }
+    try testing.expectEqual(@as(usize, 6), cache.len);
+
+    var oc = Ops{ .s = s };
+    defer oc.deinit();
+    const cached = try d.draftCached(&oc, &cache, 3);
+    try mlx.check(mlx.mlx_array_eval(cached));
+    const got = (mlx.mlx_array_data_int32(cached) orelse return error.HostRead)[0..7];
+    try testing.expectEqualSlices(i32, want, got);
 }
