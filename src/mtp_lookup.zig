@@ -57,7 +57,7 @@ pub const Table = struct {
     /// Occupied slots.
     len: usize = 0,
 
-    /// Hash of a 4-gram; the low bit is forced on so 0 stays reserved for "empty".
+    /// Hash of a 4-gram; 0 stays reserved for "empty", so a zero hash maps to 1. All 64 bits stay uniform.
     pub inline fn hash4(a: u32, b: u32, c: u32, d: u32) u64 {
         var h: u64 = @as(u64, a) *% 0x9E37_79B9_7F4A_7C15;
         h ^= (@as(u64, b) *% 0xC2B2_AE3D_27D4_EB4F) >> 29;
@@ -66,7 +66,7 @@ pub const Table = struct {
         h ^= h >> 33;
         h *%= 0xFF51_AFD7_ED55_8CCD;
         h ^= h >> 33;
-        return h | 1;
+        return if (h == 0) 1 else h;
     }
 
     pub fn count(self: *const Table) usize {
@@ -88,17 +88,6 @@ pub const Table = struct {
         return self.keys.len - 1;
     }
 
-    /// Position stored for `h`, or null. The caller must verify the tokens it read.
-    pub inline fn get(self: *const Table, h: u64) ?u32 {
-        if (self.keys.len == 0) return null;
-        var i: usize = self.probeStart(h);
-        while (true) : (i = self.nextSlot(i)) {
-            const k = self.keys[i];
-            if (k == h) return self.vals[i];
-            if (k == 0) return null;
-        }
-    }
-
     /// Index of the first slot a probe for `h` lands on.
     pub inline fn probeStart(self: *const Table, h: u64) usize {
         return @as(usize, @truncate(h)) & self.mask();
@@ -110,19 +99,22 @@ pub const Table = struct {
 
     /// Grows to hold at least `additional` more entries at a load factor of at most 1/2.
     pub fn ensureUnusedCapacity(self: *Table, allocator: std.mem.Allocator, additional: usize) !void {
-        const needed = self.len + additional;
-        if (self.keys.len > 0 and needed * 2 <= self.keys.len) return;
+        const needed = std.math.add(usize, self.len, additional) catch return error.OutOfMemory;
+        const doubled = std.math.mul(usize, needed, 2) catch return error.OutOfMemory;
+        if (self.keys.len > 0 and doubled <= self.keys.len) return;
         try self.rehash(allocator, needed);
     }
 
     /// Grows to hold at least `total` entries at a load factor of at most 1/2.
     pub fn ensureTotalCapacity(self: *Table, allocator: std.mem.Allocator, total: usize) !void {
-        if (self.keys.len > 0 and total * 2 <= self.keys.len) return;
+        const doubled = std.math.mul(usize, total, 2) catch return error.OutOfMemory;
+        if (self.keys.len > 0 and doubled <= self.keys.len) return;
         try self.rehash(allocator, total);
     }
 
     fn rehash(self: *Table, allocator: std.mem.Allocator, total: usize) !void {
-        const want = std.math.ceilPowerOfTwo(usize, @max(total * 2, 16)) catch return error.OutOfMemory;
+        const doubled = std.math.mul(usize, total, 2) catch return error.OutOfMemory;
+        const want = std.math.ceilPowerOfTwo(usize, @max(doubled, 16)) catch return error.OutOfMemory;
         if (want == self.keys.len) return;
         const keys = try allocator.alloc(u64, want);
         errdefer allocator.free(keys);
@@ -304,18 +296,17 @@ pub const Index = struct {
     fn lookup(self: *const Index, a: u32, b: u32, c: u32, d: u32) ?u32 {
         if (self.next.keys.len == 0) return null;
         const toks = self.toks.items;
-        var i = self.next.probeStart(Table.hash4(a, b, c, d));
+        const h = Table.hash4(a, b, c, d);
+        var i = self.next.probeStart(h);
         while (true) : (i = self.next.nextSlot(i)) {
             const k = self.next.keys[i];
             if (k == 0) return null;
+            if (k != h) continue;
             const p = self.next.vals[i];
             if (sameGram(toks, p, a, b, c, d)) return p;
         }
     }
 
-    fn key(a: u32, b: u32, c: u32, d: u32) u128 {
-        return (@as(u128, a) << 96) | (@as(u128, b) << 64) | (@as(u128, c) << 32) | d;
-    }
 };
 
 /// True when the n-gram whose continuation sits at `p` in `toks` is `a, b, c, d`.
@@ -731,11 +722,41 @@ test "table: grows by doubling, keeps every entry, and clears in place" {
     try testing.expectEqual(@as(usize, 200), t.count());
     for (0..200) |i| {
         const h = Table.hash4(@intCast(i), @intCast(i + 1), @intCast(i + 2), @intCast(i + 3));
-        try testing.expectEqual(@as(u32, @intCast(i)), t.get(h).?);
+        try testing.expectEqual(@as(u32, @intCast(i)), testGet(&t, h).?);
     }
     t.clearRetainingCapacity();
     try testing.expectEqual(@as(usize, 0), t.count());
-    try testing.expect(t.get(Table.hash4(3, 4, 5, 6)) == null);
+    try testing.expect(testGet(&t, Table.hash4(3, 4, 5, 6)) == null);
+}
+
+fn testGet(t: *const Table, h: u64) ?u32 {
+    if (t.keys.len == 0) return null;
+    var i = t.probeStart(h);
+    while (true) : (i = t.nextSlot(i)) {
+        if (t.keys[i] == h) return t.vals[i];
+        if (t.keys[i] == 0) return null;
+    }
+}
+
+test "table: home buckets cover both even and odd slots" {
+    var t: Table = .{};
+    defer t.deinit(testing.allocator);
+    try t.ensureTotalCapacity(testing.allocator, 64);
+    var even: usize = 0;
+    var odd: usize = 0;
+    for (0..512) |i| {
+        const h = Table.hash4(@intCast(i), @intCast(i * 7 + 1), @intCast(i ^ 0x55), 3);
+        if (t.probeStart(h) & 1 == 0) even += 1 else odd += 1;
+    }
+    try testing.expect(even > 128);
+    try testing.expect(odd > 128);
+}
+
+test "table: capacity requests that overflow usize report OutOfMemory" {
+    var t: Table = .{};
+    defer t.deinit(testing.allocator);
+    try testing.expectError(error.OutOfMemory, t.ensureTotalCapacity(testing.allocator, std.math.maxInt(usize)));
+    try testing.expectError(error.OutOfMemory, t.ensureUnusedCapacity(testing.allocator, std.math.maxInt(usize)));
 }
 
 test "lookup: a 4-gram repeated at many sites keeps the latest continuation and links prev" {

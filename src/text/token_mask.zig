@@ -35,41 +35,66 @@ pub const ProbeToken = struct {
     len: u32,
 };
 
-/// Bounded cache of `string_body_other` probe results for the tokens that cannot close the string
-/// (no `"` in their bytes). Their acceptance inside a string body is a pure function of
-/// `(schema, room)`: the lexer state is content with no escape in flight, and with a `maxLength`
-/// bound the characters typed are `max - room`. A hit skips those probes. Tokens carrying a quote
-/// depend on the enclosing frame and are always probed.
+/// Bounded, thread-safe cache of `string_body_other` probe results for the tokens that cannot
+/// close the string (no `"` in their bytes). Inside a string body their acceptance is a pure
+/// function of `room`: the lexer state is content with no escape in flight, the schema only
+/// contributes `maxLength` (already folded into `room`; `minLength` bites only on a closing quote),
+/// so the key is `room` alone and requests with different schemas share entries. Unbounded
+/// strings (`room == maxInt(u32)`) are an ordinary key. A hit skips those probes. Tokens carrying
+/// a quote depend on the enclosing frame and are always probed.
+///
+/// Direct-mapped by `room`: a colliding room evicts the old entry, so the cache never wedges. One
+/// `TokenBytes` is shared by every connection thread, so each slot is guarded lock-free: readers
+/// pin a published slot, and a filler may only claim a slot nobody has pinned.
 pub const StringBodyCache = struct {
-    pub const slots = 8;
+    pub const slots = 16;
     pub const Slot = struct {
         /// 0 empty, 1 filling, 2 ready.
         state: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
-        /// The grammar's schema, so two schemas never share a room's bits.
-        key_schema: usize = 0,
+        /// Readers (and a fresh filler) currently using `bits`; a slot is only rewritten at 0.
+        pins: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
         /// The room the bits describe, plus one (0 is never a key).
-        key_room: u64 = 0,
+        key_room: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
         /// One bit per `string_body_other` entry, in table order (quote-free entries only).
         bits: []u64 = &.{},
     };
 
+    /// Pinned bits; `release` must be called once the caller is done reading them.
+    pub const Hit = struct {
+        bits: []const u64,
+        slot: *Slot,
+
+        pub fn release(self: Hit) void {
+            _ = self.slot.pins.fetchSub(1, .release);
+        }
+    };
+
     slots_buf: [slots]Slot = @splat(Slot{}),
 
-    /// The published bits for `(schema, room)`, when a slot holds them.
-    pub fn lookup(self: *const StringBodyCache, schema: usize, room: u32) ?[]const u64 {
+    fn slotFor(self: *StringBodyCache, room: u32) *Slot {
+        return &self.slots_buf[room % slots];
+    }
+
+    /// The published bits for `room`, pinned, when its slot holds them.
+    pub fn lookup(self: *StringBodyCache, room: u32) ?Hit {
         const want: u64 = @as(u64, room) + 1;
-        for (&self.slots_buf) |*slot| {
-            if (slot.state.load(.acquire) != 2 or slot.key_room != want or slot.key_schema != schema) continue;
-            return slot.bits;
+        const slot = self.slotFor(room);
+        if (slot.state.load(.acquire) != 2 or slot.key_room.load(.monotonic) != want) return null;
+        // Pin first, then re-check: a filler claims (state := 1) before it reads `pins`, so
+        // either it sees this pin and backs off, or this load sees the claim and misses.
+        _ = slot.pins.fetchAdd(1, .seq_cst);
+        if (slot.state.load(.seq_cst) == 2 and slot.key_room.load(.monotonic) == want) {
+            return .{ .bits = slot.bits, .slot = slot };
         }
+        _ = slot.pins.fetchSub(1, .release);
         return null;
     }
 
-    /// Claims a free slot for `(schema, room)` (null when the cache is full) and fills it with
-    /// `probe(grammar, snap, bytes) == true` for every quote-free `string_body_other` entry.
+    /// Claims `room`'s slot (evicting its old entry; null when another thread is filling it or
+    /// still reads it) and fills it with `probe(grammar, snap, bytes) == true` for every quote-free
+    /// `string_body_other` entry. The returned bits are pinned like a `lookup` hit.
     pub fn fill(
         self: *StringBodyCache,
-        schema: usize,
         room: u32,
         other_offs: []const u32,
         other_lens: []const u32,
@@ -78,26 +103,35 @@ pub const StringBodyCache = struct {
         grammar: *Grammar,
         snap: *const Grammar.Snapshot,
         probed: *u32,
-    ) !?[]const u64 {
+    ) !?Hit {
         const want: u64 = @as(u64, room) + 1;
-        for (&self.slots_buf) |*slot| {
-            if (slot.state.cmpxchgStrong(0, 1, .acquire, .monotonic) != null) continue;
-            // A failed probe releases the claimed slot so it is never left filling.
-            errdefer slot.state.store(0, .release);
-            @memset(slot.bits, 0);
-            for (other_offs, other_lens, other_quote, 0..) |off, len, quote, k| {
-                if (quote) continue;
-                probed.* += 1;
-                if (try probeToken(grammar, snap, probe_bytes[off..][0..len])) {
-                    slot.bits[k >> 6] |= @as(u64, 1) << @intCast(k & 63);
-                }
-            }
-            slot.key_schema = schema;
-            slot.key_room = want;
-            slot.state.store(2, .release);
-            return slot.bits;
+        const slot = self.slotFor(room);
+        const prior = slot.state.load(.acquire);
+        if (prior == 1) return null;
+        if (slot.state.cmpxchgStrong(prior, 1, .seq_cst, .monotonic) != null) return null;
+        if (slot.pins.load(.seq_cst) != 0) {
+            // A reader still holds the old entry (`prior` was 2); leave it published.
+            slot.state.store(prior, .release);
+            return null;
         }
-        return null;
+        // A failed probe drops the half-written entry so it is never left filling.
+        errdefer {
+            slot.key_room.store(0, .monotonic);
+            slot.state.store(0, .release);
+        }
+        slot.key_room.store(0, .monotonic);
+        @memset(slot.bits, 0);
+        for (other_offs, other_lens, other_quote, 0..) |off, len, quote, k| {
+            if (quote) continue;
+            probed.* += 1;
+            if (try probeToken(grammar, snap, probe_bytes[off..][0..len])) {
+                slot.bits[k >> 6] |= @as(u64, 1) << @intCast(k & 63);
+            }
+        }
+        slot.key_room.store(want, .monotonic);
+        slot.pins.store(1, .monotonic);
+        slot.state.store(2, .release);
+        return .{ .bits = slot.bits, .slot = slot };
     }
 };
 
@@ -142,7 +176,7 @@ pub const TokenBytes = struct {
     /// `true` where the `string_body_other` entry's bytes carry a closing quote, so its acceptance
     /// depends on the frame enclosing the string.
     string_body_other_quote: []const bool,
-    /// Bounded cache of the quote-free `string_body_other` probe results, keyed by `(schema, room)`.
+    /// Bounded cache of the quote-free `string_body_other` probe results, keyed by `room`.
     /// Held through a pointer so a `*const TokenBytes` can still record a freshly probed set.
     string_body_cache: *StringBodyCache,
     arena: std.heap.ArenaAllocator,
@@ -583,17 +617,12 @@ pub fn buildMask(
         const other_ids = token_bytes.string_body_other.items(.id);
         const other_offs = token_bytes.string_body_other.items(.off);
         const other_lens = token_bytes.string_body_other.items(.len);
-        // With a `maxLength` bound the characters typed are `max - room`, so the accepted set is a
-        // pure function of `(room, token table)` and a room probed before can be reused instead of
-        // walking every token through the grammar again. Unbounded room says nothing about the
-        // characters typed, and the closing-quote tokens here turn on `minLength`, so those states
-        // probe directly.
+        // The quote-free tokens' acceptance is a pure function of `(room, token table)` (with a
+        // `maxLength` bound the characters typed are `max - room`; unbounded is its own room), so a
+        // room probed before is reused instead of walking every token through the grammar again.
+        // Closing-quote tokens turn on `minLength` and the enclosing frame, so those always probe.
         const quotes = token_bytes.string_body_other_quote;
-        const bits = if (room == std.math.maxInt(u32)) null else token_bytes.string_body_cache.lookup(
-            @intFromPtr(grammar.schema),
-            room,
-        ) orelse try token_bytes.string_body_cache.fill(
-            @intFromPtr(grammar.schema),
+        const hit = token_bytes.string_body_cache.lookup(room) orelse try token_bytes.string_body_cache.fill(
             room,
             other_offs,
             other_lens,
@@ -603,7 +632,9 @@ pub fn buildMask(
             &snap,
             &probed,
         );
-        if (bits) |bs| {
+        defer if (hit) |h| h.release();
+        if (hit) |h| {
+            const bs = h.bits;
             for (other_ids, other_offs, other_lens, quotes, 0..) |id, off, len, quote, k| {
                 if (quote) {
                     probed += 1;
@@ -1950,11 +1981,12 @@ test "buildMask: a bounded string body reuses the probed set for a room it alrea
     try bruteMask(&g, &tb, brute);
     try testing.expectEqualSlices(bool, brute, fast);
     try testing.expectEqual(quotes, (try buildMask(&g, &tb, fast)).probed);
-    try testing.expect(tb.string_body_cache.lookup(@intFromPtr(g.schema), 5) != null);
+    const hit = tb.string_body_cache.lookup(5) orelse return error.TestExpectedEqual;
+    hit.release();
 }
 
-test "buildMask: an unbounded string body never caches, so a closing quote still depends on minLength" {
-    var schema = try parseSchema(testing.allocator, "{\"type\":\"string\"}");
+test "buildMask: an unbounded string body caches under its own room and a minLength quote is still probed" {
+    var schema = try parseSchema(testing.allocator, "{\"type\":\"string\",\"minLength\":2}");
     defer schema.deinit();
     var g = try Grammar.init(testing.allocator, &schema);
     defer g.deinit();
@@ -1963,13 +1995,96 @@ test "buildMask: an unbounded string body never caches, so a closing quote still
     const vocab = try syntheticVocab(arena.allocator());
     var tb = try TokenBytes.init(arena, vocab, @intCast(vocab.len - 1));
     defer tb.deinit();
-    const mask = try testing.allocator.alloc(bool, vocab.len);
-    defer testing.allocator.free(mask);
+    const fast = try testing.allocator.alloc(bool, vocab.len);
+    defer testing.allocator.free(fast);
+    const brute = try testing.allocator.alloc(bool, vocab.len);
+    defer testing.allocator.free(brute);
+
+    var quotes: u32 = 0;
+    for (tb.string_body_other_quote) |q| quotes += @intFromBool(q);
 
     try testing.expect(try g.acceptByte('"'));
     try testing.expectEqual(@as(?u32, std.math.maxInt(u32)), g.stringBodyRoom());
     const n_other: u32 = @intCast(tb.string_body_other.len);
-    try testing.expectEqual(n_other, (try buildMask(&g, &tb, mask)).probed);
-    try testing.expectEqual(n_other, (try buildMask(&g, &tb, mask)).probed);
-    try testing.expect(tb.string_body_cache.lookup(@intFromPtr(g.schema), std.math.maxInt(u32)) == null);
+    try testing.expectEqual(n_other, (try buildMask(&g, &tb, fast)).probed);
+    try testing.expectEqual(quotes, (try buildMask(&g, &tb, fast)).probed);
+    try bruteMask(&g, &tb, brute);
+    try testing.expectEqualSlices(bool, brute, fast);
+    const hit = tb.string_body_cache.lookup(std.math.maxInt(u32)) orelse return error.TestExpectedEqual;
+    hit.release();
+}
+
+test "buildMask: the room-keyed cache replaces old entries instead of wedging, and is shared across schemas" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    const vocab = try syntheticVocab(arena.allocator());
+    var tb = try TokenBytes.init(arena, vocab, @intCast(vocab.len - 1));
+    defer tb.deinit();
+    const fast = try testing.allocator.alloc(bool, vocab.len);
+    defer testing.allocator.free(fast);
+    const brute = try testing.allocator.alloc(bool, vocab.len);
+    defer testing.allocator.free(brute);
+    var quotes: u32 = 0;
+    for (tb.string_body_other_quote) |q| quotes += @intFromBool(q);
+
+    // Far more distinct rooms than slots: every step must still fill (and agree with the full walk).
+    var schema = try parseSchema(testing.allocator, "{\"type\":\"string\",\"maxLength\":200}");
+    defer schema.deinit();
+    var g = try Grammar.init(testing.allocator, &schema);
+    defer g.deinit();
+    try testing.expect(try g.acceptByte('"'));
+    for (0..StringBodyCache.slots * 3) |_| {
+        const res = try buildMask(&g, &tb, fast);
+        try testing.expect(res.probed > quotes);
+        try bruteMask(&g, &tb, brute);
+        try testing.expectEqualSlices(bool, brute, fast);
+        try testing.expect(try g.acceptByte('a'));
+    }
+    // A different schema with the same room reuses the entry the first one left behind.
+    _ = try buildMask(&g, &tb, fast);
+    const room = g.stringBodyRoom().?;
+    var other = try parseSchema(testing.allocator, "{\"type\":\"string\",\"maxLength\":200}");
+    defer other.deinit();
+    var g2 = try Grammar.init(testing.allocator, &other);
+    defer g2.deinit();
+    try testing.expect(try g2.acceptByte('"'));
+    for (0..StringBodyCache.slots * 3) |_| try testing.expect(try g2.acceptByte('a'));
+    try testing.expectEqual(@as(?u32, room), g2.stringBodyRoom());
+    const shared = tb.string_body_cache.lookup(room) orelse return error.TestExpectedEqual;
+    shared.release();
+    try testing.expectEqual(quotes, (try buildMask(&g2, &tb, fast)).probed);
+    try bruteMask(&g2, &tb, brute);
+    try testing.expectEqualSlices(bool, brute, fast);
+}
+
+test "StringBodyCache: a pinned slot is never rewritten, and a collision after release replaces it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    const vocab = try syntheticVocab(arena.allocator());
+    var tb = try TokenBytes.init(arena, vocab, @intCast(vocab.len - 1));
+    defer tb.deinit();
+    var schema = try parseSchema(testing.allocator, "{\"type\":\"string\"}");
+    defer schema.deinit();
+    var g = try Grammar.init(testing.allocator, &schema);
+    defer g.deinit();
+    try testing.expect(try g.acceptByte('"'));
+    var snap: Grammar.Snapshot = undefined;
+    try g.snapshotInto(&snap);
+    defer g.discardSnapshotPtr(&snap);
+
+    const cache = tb.string_body_cache;
+    const offs = tb.string_body_other.items(.off);
+    const lens = tb.string_body_other.items(.len);
+    var probed: u32 = 0;
+    const first = (try cache.fill(3, offs, lens, tb.string_body_other_quote, tb.probe_bytes, &g, &snap, &probed)).?;
+    // Same slot (3 + slots), pinned by `first`: the filler must back off and leave room 3 intact.
+    const clash: u32 = 3 + StringBodyCache.slots;
+    try testing.expect((try cache.fill(clash, offs, lens, tb.string_body_other_quote, tb.probe_bytes, &g, &snap, &probed)) == null);
+    first.release();
+    try testing.expect(cache.lookup(clash) == null);
+    const hit3 = cache.lookup(3) orelse return error.TestExpectedEqual;
+    hit3.release();
+    const second = (try cache.fill(clash, offs, lens, tb.string_body_other_quote, tb.probe_bytes, &g, &snap, &probed)).?;
+    second.release();
+    try testing.expect(cache.lookup(3) == null);
+    const hit = cache.lookup(clash) orelse return error.TestExpectedEqual;
+    hit.release();
 }

@@ -112,13 +112,11 @@ pub fn plan(v: View, t1: u32, drafts: []const u32, masks: []bool, stride: usize)
     // vocabulary (`buildMask` probes the whole token table).
     var unchanged = false;
     var reuse_row: ?usize = null;
-    var reuse_masked = false;
     var r: usize = 0;
     while (true) : (r += 1) {
         const row = masks[r * stride ..][0..stride];
         if (unchanged) if (reuse_row) |src| {
             @memcpy(row, masks[src * stride ..][0..stride]);
-            if (reuse_masked) masked = true;
         };
         if (!(unchanged and reuse_row != null)) {
             switch (try maskFor(v, row[0..n])) {
@@ -127,13 +125,12 @@ pub fn plan(v: View, t1: u32, drafts: []const u32, masks: []bool, stride: usize)
             }
             @memset(row[n..], false);
             reuse_row = r;
-            reuse_masked = masked;
         }
         if (stop or r == drafts.len) break;
         const d = drafts[r];
         if (d >= n or !row[d]) break;
         if (v.pstate.phase == .reasoning and (d == 0 or std.mem.indexOfScalar(u32, v.eos_ids, d) != null)) break;
-        const bytes = if (d < n) v.token_bytes.bytes[d] else null;
+        const bytes = v.token_bytes.bytes[d];
         unchanged = v.pstate.phase == .json_body and (bytes == null or bytes.?.len == 0);
         _ = try advance(v, d);
         stop = std.mem.indexOfScalar(u32, v.eos_ids, d) != null;
