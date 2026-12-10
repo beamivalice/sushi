@@ -1075,7 +1075,7 @@ pub fn attention(
     q_pos: []const u32,
     kv_pos: []const u32,
 ) !Arr {
-    return attentionImpl(ops, layer, q, k, v, r, gate, sinks, scales, proj, q_pos, kv_pos, false, true);
+    return attentionImpl(ops, layer, q, k, v, r, gate, sinks, scales, proj, q_pos, kv_pos, false, true, null);
 }
 
 /// Igual que `attention`, pero asume que `k` ya pasó por `l2Clip(..., scales.k, layer.qk_threshold,
@@ -1095,10 +1095,12 @@ pub fn attentionPrepped(
     q_pos: []const u32,
     kv_pos: []const u32,
 ) !Arr {
-    return attentionImpl(ops, layer, q, k, v, r, gate, sinks, scales, proj, q_pos, kv_pos, true, true);
+    return attentionImpl(ops, layer, q, k, v, r, gate, sinks, scales, proj, q_pos, kv_pos, true, true, null);
 }
 
-fn attentionImpl(
+/// `attentionPrepped` with the position-only arrays computed once (`posPrep`): in a decode step every visit of the
+/// same layer kind shares them.
+pub fn attentionPreppedPos(
     ops: *Ops,
     layer: ref_attn.Layer,
     q: Arr,
@@ -1111,34 +1113,20 @@ fn attentionImpl(
     proj: Arr,
     q_pos: []const u32,
     kv_pos: []const u32,
-    kv_prepped: bool,
-    use_kernel: bool,
+    pre: PosPrep,
 ) !Arr {
-    const hd: c_int = @intCast(layer.head_dim);
-    const heads: c_int = @intCast(layer.heads);
-    const kvh: c_int = @intCast(layer.kv_heads);
-    const dr: c_int = @intCast(layer.d_rel);
-    const extent: c_int = @intCast(layer.extent);
-    if (hd == 0 or kvh == 0 or dr == 0 or extent == 0 or @rem(heads, kvh) != 0) return error.ShapeMismatch;
-    const group: c_int = @divExact(heads, kvh);
-    const qs = mlx.getShape(q);
-    const ks = mlx.getShape(k);
-    const vs = mlx.getShape(v);
-    const rs = mlx.getShape(r);
-    const gts = mlx.getShape(gate);
-    const sns = mlx.getShape(sinks);
-    const ps = mlx.getShape(proj);
-    if (qs.len != 2 or qs[1] != heads * hd) return error.ShapeMismatch;
-    if (ks.len != 2 or ks[1] != kvh * hd) return error.ShapeMismatch;
-    if (vs.len != 2 or vs[0] != ks[0] or vs[1] != ks[1]) return error.ShapeMismatch;
-    if (rs.len != 2 or rs[0] != qs[0] or rs[1] != heads * dr) return error.ShapeMismatch;
-    if (gts.len != 2 or gts[0] != qs[0] or gts[1] != qs[1]) return error.ShapeMismatch;
-    if (sns.len != 2 or sns[0] != qs[0] or sns[1] != heads) return error.ShapeMismatch;
-    if (ps.len != 2 or ps[0] != dr or ps[1] != extent) return error.ShapeMismatch;
-    const nq: c_int = qs[0];
-    const nh: c_int = ks[0];
-    if (q_pos.len != @as(usize, @intCast(nq)) or kv_pos.len != @as(usize, @intCast(nh))) return error.ShapeMismatch;
+    return attentionImpl(ops, layer, q, k, v, r, gate, sinks, scales, proj, q_pos, kv_pos, true, true, pre);
+}
 
+/// What attention derives from positions alone (`layer`'s window, floor and extent): the gather index of the
+/// relative bias, its validity, the causal + window mask, and tau.
+pub const PosPrep = struct { idx3: Arr, valid3: Arr, allowed3: Arr, tau: ?Arr };
+
+pub fn posPrep(ops: *Ops, layer: ref_attn.Layer, q_pos: []const u32, kv_pos: []const u32) !PosPrep {
+    const heads: c_int = @intCast(layer.heads);
+    const extent: c_int = @intCast(layer.extent);
+    const nq: c_int = @intCast(q_pos.len);
+    const nh: c_int = @intCast(kv_pos.len);
     // Positions as int64 columns; the distance matrix drives the gather, the bias validity and
     // the causal + window mask.
     const q32 = try mlx.newData(q_pos.ptr, &.{nq}, .uint32);
@@ -1171,6 +1159,56 @@ fn attentionImpl(
         const lg = try un1(ops, mlx.mlx_log, ratio);
         tau = try ops.reshape(try ops.binary(.add, try ops.scalar(1.0, .float32), try ops.binary(.mul, lg, try ops.scalar(layer.alpha, .float32))), &.{nq});
     };
+    return .{ .idx3 = idx3, .valid3 = valid3, .allowed3 = allowed3, .tau = tau };
+}
+
+fn attentionImpl(
+    ops: *Ops,
+    layer: ref_attn.Layer,
+    q: Arr,
+    k: Arr,
+    v: Arr,
+    r: Arr,
+    gate: Arr,
+    sinks: Arr,
+    scales: Scales,
+    proj: Arr,
+    q_pos: []const u32,
+    kv_pos: []const u32,
+    kv_prepped: bool,
+    use_kernel: bool,
+    pre: ?PosPrep,
+) !Arr {
+    const hd: c_int = @intCast(layer.head_dim);
+    const heads: c_int = @intCast(layer.heads);
+    const kvh: c_int = @intCast(layer.kv_heads);
+    const dr: c_int = @intCast(layer.d_rel);
+    const extent: c_int = @intCast(layer.extent);
+    if (hd == 0 or kvh == 0 or dr == 0 or extent == 0 or @rem(heads, kvh) != 0) return error.ShapeMismatch;
+    const group: c_int = @divExact(heads, kvh);
+    const qs = mlx.getShape(q);
+    const ks = mlx.getShape(k);
+    const vs = mlx.getShape(v);
+    const rs = mlx.getShape(r);
+    const gts = mlx.getShape(gate);
+    const sns = mlx.getShape(sinks);
+    const ps = mlx.getShape(proj);
+    if (qs.len != 2 or qs[1] != heads * hd) return error.ShapeMismatch;
+    if (ks.len != 2 or ks[1] != kvh * hd) return error.ShapeMismatch;
+    if (vs.len != 2 or vs[0] != ks[0] or vs[1] != ks[1]) return error.ShapeMismatch;
+    if (rs.len != 2 or rs[0] != qs[0] or rs[1] != heads * dr) return error.ShapeMismatch;
+    if (gts.len != 2 or gts[0] != qs[0] or gts[1] != qs[1]) return error.ShapeMismatch;
+    if (sns.len != 2 or sns[0] != qs[0] or sns[1] != heads) return error.ShapeMismatch;
+    if (ps.len != 2 or ps[0] != dr or ps[1] != extent) return error.ShapeMismatch;
+    const nq: c_int = qs[0];
+    const nh: c_int = ks[0];
+    if (q_pos.len != @as(usize, @intCast(nq)) or kv_pos.len != @as(usize, @intCast(nh))) return error.ShapeMismatch;
+
+    const pp = pre orelse try posPrep(ops, layer, q_pos, kv_pos);
+    const idx3 = pp.idx3;
+    const valid3 = pp.valid3;
+    const allowed3 = pp.allowed3;
+    const tau = pp.tau;
 
     // The prologue: v gets the gamma-less RMSNorm; q, k, r get their l2 clips (tau after).
     var v3 = try ops.reshape(v, &.{ nh, kvh, hd });
@@ -1404,7 +1442,7 @@ fn attendDecodeCase(
     try expectClose(ref_out, (mlx.mlx_array_data_float32(got) orelse return error.HostRead)[0 .. t * heads * hd]);
 
     // Ruta de ops (mismo camino, sin kernel).
-    const got_ops = try attentionImpl(ops, layer, qh, kh, vh, rh, gh, sh, scales, ph, q_pos, kv_pos, false, false);
+    const got_ops = try attentionImpl(ops, layer, qh, kh, vh, rh, gh, sh, scales, ph, q_pos, kv_pos, false, false, null);
     try mlx.check(mlx.mlx_array_eval(got_ops));
     try expectClose(ref_out, (mlx.mlx_array_data_float32(got_ops) orelse return error.HostRead)[0 .. t * heads * hd]);
 }

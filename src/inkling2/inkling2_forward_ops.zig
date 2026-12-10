@@ -591,6 +591,26 @@ const StepCtx = struct {
     total: usize,
     T: c_int,
     cap: ?Cap = null,
+    pos: *PosCache,
+};
+
+/// Attention's position-only arrays (`prim.posPrep`), built once per step for each layer kind and window start.
+const PosCache = struct {
+    const Entry = struct { window: ?u32, n_floor: ?u32, win_start: usize, pp: prim.PosPrep };
+    entries: [4]?Entry = @splat(null),
+
+    fn get(c: *PosCache, so: *Ops, layer: ref_attn.Layer, win_start: usize, q_pos: []const u32, kv_pos: []const u32) !prim.PosPrep {
+        for (&c.entries) |*e| {
+            if (e.*) |x| {
+                if (x.window == layer.window and x.n_floor == layer.n_floor and x.win_start == win_start) return x.pp;
+            } else {
+                const pp = try prim.posPrep(so, layer, q_pos, kv_pos);
+                e.* = .{ .window = layer.window, .n_floor = layer.n_floor, .win_start = win_start, .pp = pp };
+                return pp;
+            }
+        }
+        return prim.posPrep(so, layer, q_pos, kv_pos);
+    }
 };
 
 /// Captura de tomas del drafter MTP: un slot por id de `cfg.target_layer_ids`. El slot del id
@@ -769,7 +789,9 @@ fn runLayer(
     try real.profile.lap(1, v_view);
 
     const scales: prim.Scales = .{ .q = gw.q_l2_scale[l], .k = null, .r = gw.r_l2_scale[l] };
-    const attn_out = try prim.attentionPrepped(&lo, attnLayer(cfg, l), q, k_view, v_view, r, gate, sinks, scales, try need(gw.rel_proj[l]), ctx.q_pos, ctx.kv_pos[win_start..ctx.total]);
+    const alayer = attnLayer(cfg, l);
+    const pp = try ctx.pos.get(ctx.so, alayer, win_start, ctx.q_pos, ctx.kv_pos[win_start..ctx.total]);
+    const attn_out = try prim.attentionPreppedPos(&lo, alayer, q, k_view, v_view, r, gate, sinks, scales, try need(gw.rel_proj[l]), ctx.q_pos, ctx.kv_pos[win_start..ctx.total], pp);
     try real.profile.lap(2, attn_out); // fase 2: atención
     const attn_in = try linear(&lo, attn_out, try need(gw.wo[l]));
     const aco = try prim.shortConv(&lo, attn_in, try need(gw.attn_sconv[l]), state.attn_state[visit]);
@@ -884,7 +906,9 @@ fn stepImpl(o: *Ops, allocator: std.mem.Allocator, cfg: Config, gw: GpuWeights, 
     var srcs: std.ArrayList(Arr) = .empty;
     defer srcs.deinit(allocator);
 
+    var pos_cache: PosCache = .{};
     const ctx = StepCtx{
+        .pos = &pos_cache,
         .so = &so,
         .allocator = allocator,
         .cfg = cfg,
