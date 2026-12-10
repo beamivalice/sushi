@@ -5629,6 +5629,17 @@ fn pixelF32At(bytes: []const u8, idx: usize) f32 {
     return @bitCast(std.mem.readInt(u32, bytes[idx * 4 ..][0..4], .little));
 }
 
+/// Asserts every value of a patch buffer built from a uniform red source: channel 0 is
+/// (255/255 - 0.5)/0.5 == 1.0, channels 1 and 2 are (0/255 - 0.5)/0.5 == -1.0.
+fn expectUniformRedPatches(bytes: []const u8, feat: usize, vp: chat_mod.VisionPreproc) !void {
+    const per_channel = @as(usize, vp.tps) * vp.patch * vp.patch;
+    try std.testing.expectEqual(@as(usize, 0), (bytes.len / 4) % feat);
+    for (0..bytes.len / 4) |i| {
+        const want: f32 = if ((i % feat) / per_channel == 0) 1.0 else -1.0;
+        try std.testing.expectApproxEqAbs(want, pixelF32At(bytes, i), 1e-4);
+    }
+}
+
 test "T2-3: an image's patches are built once, straight into the buffer its reader frees" {
     const a = std.testing.allocator;
     const vp: chat_mod.VisionPreproc = .{ .mode = arch_media.modeNamed("qwen") orelse .none, .patch = 16, .merge = 2, .tps = 2 };
@@ -5644,10 +5655,8 @@ test "T2-3: an image's patches are built once, straight into the buffer its read
     // reader never reinterprets it, so the allocator's own u8 alignment stands.
     try std.testing.expect(std.mem.isAligned(@intFromPtr(img.pixels.ptr), @alignOf(f32)));
     try std.testing.expectEqual(@as(usize, 0), img.pixels.len % 4);
-    // A uniform red 8x8 source: every patch value is (255/255-0.5)/0.5 == 1.0.
-    const last = img.pixels.len / 4 - 1;
-    try std.testing.expectEqual(@as(f32, 1.0), pixelF32At(img.pixels, 0));
-    try std.testing.expectEqual(@as(f32, 1.0), pixelF32At(img.pixels, last));
+    // A uniform red 8x8 source: red patch values are 1.0, green/blue are -1.0.
+    try expectUniformRedPatches(img.pixels, feat, vp);
 }
 
 test "T2-3: every video frame is base64-decoded once and normalizes like the image it repeats" {
@@ -5666,12 +5675,11 @@ test "T2-3: every video frame is base64-decoded once and normalizes like the ima
     try std.testing.expectEqual(@as(u32, 1), vid.grid_t);
 
     // Pass 2 reads the bytes pass 1 already decoded, so the whole group is the
-    // one image decode of a uniform red frame: every patch value is 1.0.
+    // one image decode of a uniform red frame: red values are 1.0, green/blue -1.0.
     const feat: usize = 3 * @as(usize, vp.patch) * vp.patch * vp.tps;
     const want_len = @as(usize, vid.grid_t) * @as(usize, vid.grid_h) * vid.grid_w * feat * 4;
     try std.testing.expectEqual(want_len, vid.pixels.len);
-    try std.testing.expectEqual(@as(f32, 1.0), pixelF32At(vid.pixels, 0));
-    try std.testing.expectEqual(@as(f32, 1.0), pixelF32At(vid.pixels, want_len / 4 - 1));
+    try expectUniformRedPatches(vid.pixels, feat, vp);
 
     // A frame that is not a readable image is refused, never half-decoded.
     const bad = [_][]const u8{ url, "data:image/png;base64,AAAA" };
