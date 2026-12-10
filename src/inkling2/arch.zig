@@ -291,6 +291,7 @@ fn loadMtp(allocator: std.mem.Allocator, s: mlx.mlx_stream, dir: []const u8, cfg
         .window = if (cfg.mtp_window > 1) cfg.mtp_window else 1024,
         .local = m.local[0..m.arrays.layers.len],
     }, gw.lm_head, gw.embed, gw.embed_norm);
+    m.drafter.lm_head_q = gw.lm_head_q;
     m.ctx = try drafter_mod.ContextCache.init(allocator, m.arrays.layers.len);
     st.rcfg.?.target_layer_ids = m.tids[0..cfg.mtp_n_targets];
     std.debug.print("[inkling2] MTP drafter loaded: block {d}, taps {any}\n", .{ m.block, m.tids[0..cfg.mtp_n_targets] });

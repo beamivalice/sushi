@@ -12,6 +12,7 @@ const std = @import("std");
 const mlx = @import("../mlx.zig");
 const mlx_ops = @import("../mlx_ops.zig");
 const mtp_load = @import("inkling2_mtp_load.zig");
+const QW = @import("inkling2_forward_ops.zig").QW;
 
 const Ops = mlx_ops.Ops;
 const Arr = mlx.mlx_array;
@@ -72,6 +73,8 @@ pub const Drafter = struct {
     /// The Markov latent folded through `hidden_out` and the LM head: `[rank, vocab_pad]` and `[vocab_pad]`.
     fold: Arr,
     fold_bias: Arr,
+    /// The trunk's quantized LM head (`GpuWeights.lm_head_q`), when it has one: the block rows go through it.
+    lm_head_q: ?QW = null,
 
     pub fn init(s: mlx.mlx_stream, w: *const mtp_load.MtpArrays, geo: Geometry, lm_head: Arr, embed: Arr, embed_norm: Arr) !Drafter {
         var o = Ops{ .s = s };
@@ -98,6 +101,12 @@ pub const Drafter = struct {
             .fold = try Ops.share(fold),
             .fold_bias = try Ops.share(fold_bias),
         };
+    }
+
+    fn head(d: *const Drafter, o: *Ops, rows: Arr) !Arr {
+        const q = d.lm_head_q orelse return linear(o, rows, d.lm_head);
+        const xb = if (mlx.mlx_array_dtype(rows) != .bfloat16) try o.cast(rows, .bfloat16) else rows;
+        return o.cast(try o.qmmBits(xb, q.w, q.s, q.b, true, q.bits), .float32);
     }
 
     pub fn deinit(d: *Drafter) void {
@@ -221,7 +230,7 @@ pub const Drafter = struct {
         }
 
         const rows = try o.slice(try o.rms(h, d.w.norm, g.eps), 0, 1, block); // [block-1, H]
-        const base = try linear(o, rows, d.lm_head); // [block-1, Vpad] f32
+        const base = try d.head(o, rows); // [block-1, Vpad] f32
         const newest = try d.mix(o, try o.slice(taps32, 0, P - 1, P), d.w.layers.len, d.w.markov_dflare_norm); // [1, H]
 
         // The Markov chain: each row's logits get a bias from the token drafted before it.
@@ -294,7 +303,7 @@ pub const Drafter = struct {
         }
 
         const rows = try o.slice(try o.rms(h, d.w.norm, g.eps), 0, 1, block); // [block-1, H]
-        const base = try linear(o, rows, d.lm_head); // [block-1, Vpad] f32
+        const base = try d.head(o, rows); // [block-1, Vpad] f32
         const newest = try d.mix(o, cache.last, d.w.layers.len, d.w.markov_dflare_norm); // [1, H]
 
         // The Markov chain: each row's logits get a bias from the token drafted before it.
