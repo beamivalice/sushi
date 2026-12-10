@@ -240,10 +240,27 @@ pub fn effortWordOnly(allocator: std.mem.Allocator, lm: *LoadedModel, tok: *cons
     return chat_mod.templateConsumesEffort(cc) and !thinkMarkersAtomic(allocator, lm, tok);
 }
 
+fn chatTemplateKwargEffort(root: std.json.ObjectMap) ?std.json.Value {
+    const kw = root.get("chat_template_kwargs") orelse return null;
+    if (kw != .object) return null;
+    return kw.object.get("reasoning_effort");
+}
+
+/// The effort word a `/v1/chat/completions` body named: top-level `reasoning_effort`,
+/// else vLLM's `chat_template_kwargs.reasoning_effort`; null when absent or not a string.
+pub fn chatReasoningEffortWord(root: std.json.ObjectMap) ?[]const u8 {
+    if (root.get("reasoning_effort")) |v| switch (v) {
+        .string => |s| return s,
+        .null => {},
+        else => return null,
+    };
+    if (chatTemplateKwargEffort(root)) |v| if (v == .string) return v.string;
+    return null;
+}
+
 pub fn parseReasoningEffort(root: std.json.ObjectMap, template_consumes_effort: bool, arms: ?[]const effort_mod.EffortArm) error{EffortRefused}!?ReasoningEffort {
-    const v = root.get("reasoning_effort") orelse return null;
-    if (v != .string) return null;
-    return try reasoningEffortFromWord(v.string, template_consumes_effort, arms);
+    const word = chatReasoningEffortWord(root) orelse return null;
+    return try reasoningEffortFromWord(word, template_consumes_effort, arms);
 }
 
 /// One effort word → one thinking config, whatever field carried the word —
@@ -416,8 +433,19 @@ pub const EffortSpelling = enum { chat, responses, anthropic };
 /// The request's effort field in `spelling`'s place when it holds something other than a word or null (a number, an
 /// object): refused like an unknown word, never ignored.
 pub fn nonWordEffort(root: std.json.ObjectMap, spelling: EffortSpelling) ?std.json.Value {
+    if (spelling == .chat) {
+        if (root.get("reasoning_effort")) |v| switch (v) {
+            .string, .null => {},
+            else => return v,
+        };
+        if (chatTemplateKwargEffort(root)) |v| switch (v) {
+            .string, .null => {},
+            else => return v,
+        };
+        return null;
+    }
     const v = switch (spelling) {
-        .chat => root.get("reasoning_effort"),
+        .chat => unreachable,
         .responses => if (root.get("reasoning")) |r| (if (r == .object) r.object.get("effort") else null) else null,
         .anthropic => if (root.get("output_config")) |o| (if (o == .object) o.object.get("effort") else null) else null,
     } orelse return null;
@@ -1768,6 +1796,12 @@ test "effort table: a non-word effort is refused on every surface, a word or nul
         .{ .chat, "{\"reasoning_effort\":{\"level\":\"low\"}}", true },
         .{ .chat, "{\"reasoning_effort\":\"40\"}", false },
         .{ .chat, "{\"reasoning_effort\":null}", false },
+        .{ .chat, "{\"chat_template_kwargs\":{\"reasoning_effort\":40}}", true },
+        .{ .chat, "{\"chat_template_kwargs\":{\"reasoning_effort\":true}}", true },
+        .{ .chat, "{\"chat_template_kwargs\":{\"reasoning_effort\":{\"level\":\"low\"}}}", true },
+        .{ .chat, "{\"reasoning_effort\":\"low\",\"chat_template_kwargs\":{\"reasoning_effort\":40}}", true },
+        .{ .chat, "{\"chat_template_kwargs\":{\"reasoning_effort\":\"40\"}}", false },
+        .{ .chat, "{\"chat_template_kwargs\":{\"reasoning_effort\":null}}", false },
         .{ .chat, "{}", false },
         .{ .responses, "{\"reasoning\":{\"effort\":40}}", true },
         .{ .responses, "{\"reasoning\":{\"effort\":\"low\"}}", false },
@@ -1782,6 +1816,91 @@ test "effort table: a non-word effort is refused on every surface, a word or nul
         const parsed = try std.json.parseFromSlice(std.json.Value, a, c[1], .{});
         defer parsed.deinit();
         try testing.expectEqual(c[2], nonWordEffort(parsed.value.object, c[0]) != null);
+    }
+}
+
+test "issue #698: chat_template_kwargs.reasoning_effort falls back behind top-level reasoning_effort on every turn" {
+    try test_note.needArchs(&.{ "qwen4", "glm5" });
+    const qwen4_template = @embedFile("fixtures/qwen4_moe_chat_template.jinja");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const saved = effort_mod.think_effort_flag;
+    defer effort_mod.think_effort_flag = saved;
+    effort_mod.think_effort_flag = null;
+
+    const q4_arms = effort_mod.servedArms("qwen4_moe").?;
+    // 1. chat_template_kwargs.reasoning_effort resolves word, off, folds, and unknown-word refusal.
+    {
+        const p = try std.json.parseFromSlice(std.json.Value, a, "{\"chat_template_kwargs\":{\"reasoning_effort\":\"xhigh\"}}", .{});
+        const got = (try parseReasoningEffort(p.value.object, false, q4_arms.slice())).?;
+        try testing.expect(got.enable);
+        try testing.expectEqualStrings("xhigh", got.effort.?);
+        try testing.expectEqualStrings("xhigh", got.sends.?);
+    }
+    {
+        const p = try std.json.parseFromSlice(std.json.Value, a, "{\"chat_template_kwargs\":{\"reasoning_effort\":\"off\"}}", .{});
+        const got = (try parseReasoningEffort(p.value.object, false, q4_arms.slice())).?;
+        try testing.expect(!got.enable);
+        try testing.expectEqualStrings("off", got.sends.?);
+    }
+    {
+        const p = try std.json.parseFromSlice(std.json.Value, a, "{\"chat_template_kwargs\":{\"reasoning_effort\":\"max\"}}", .{});
+        const got = (try parseReasoningEffort(p.value.object, false, q4_arms.slice())).?;
+        try testing.expect(got.enable);
+        try testing.expectEqualStrings("xhigh", got.effort.?);
+        try testing.expectEqualStrings("max", got.rerouted_from.?);
+    }
+    {
+        const p = try std.json.parseFromSlice(std.json.Value, a, "{\"chat_template_kwargs\":{\"reasoning_effort\":\"ultra\"}}", .{});
+        try testing.expectError(error.EffortRefused, parseReasoningEffort(p.value.object, false, q4_arms.slice()));
+    }
+    // 2. Top-level reasoning_effort outranks chat_template_kwargs.reasoning_effort; explicit null falls back.
+    {
+        const p = try std.json.parseFromSlice(std.json.Value, a, "{\"reasoning_effort\":\"low\",\"chat_template_kwargs\":{\"reasoning_effort\":\"xhigh\"}}", .{});
+        const got = (try parseReasoningEffort(p.value.object, false, q4_arms.slice())).?;
+        try testing.expectEqualStrings("low", got.effort.?);
+    }
+    {
+        const p = try std.json.parseFromSlice(std.json.Value, a, "{\"reasoning_effort\":null,\"chat_template_kwargs\":{\"reasoning_effort\":\"xhigh\"}}", .{});
+        const got = (try parseReasoningEffort(p.value.object, false, q4_arms.slice())).?;
+        try testing.expectEqualStrings("xhigh", got.effort.?);
+    }
+    // 3. Under --think off on Qwen, chat_template_kwargs.reasoning_effort still turns thinking on.
+    {
+        effort_mod.think_effort_flag = .off;
+        const cfg = model_mod.ModelConfig{ .model_type = "qwen4_moe" };
+        const t = try surfaceThinking(a, .chat, &cfg, "{\"chat_template_kwargs\":{\"reasoning_effort\":\"xhigh\"}}");
+        try testing.expect(t.enable);
+        try testing.expectEqualStrings("xhigh", t.template.?);
+        effort_mod.think_effort_flag = null;
+    }
+    // 4. Mid-conversation effort switch renders distinct system effort headers and distinct TokenizeCache keys.
+    {
+        const cfg = model_mod.ModelConfig{ .model_type = "qwen4_moe" };
+        const turn1 = try surfaceThinking(a, .chat, &cfg, "{\"chat_template_kwargs\":{\"reasoning_effort\":\"low\"}}");
+        const turn2 = try surfaceThinking(a, .chat, &cfg, "{\"chat_template_kwargs\":{\"reasoning_effort\":\"xhigh\"}}");
+        var cc: chat_mod.ChatConfig = .{ .chat_template = qwen4_template, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a, .model_type = "qwen4_moe" };
+        try cc.compile();
+        defer cc.dropCompiled();
+        const msgs = [_]chat_mod.Message{
+            .{ .role = "user", .content = "hi" },
+            .{ .role = "assistant", .content = "hello", .reasoning_content = "short" },
+            .{ .role = "user", .content = "hard question" },
+        };
+        const r1 = try chat_mod.renderChatTemplate(a, &msgs, &cc, null, null, turn1.enable, turn1.template, false);
+        const r2 = try chat_mod.renderChatTemplate(a, &msgs, &cc, null, null, turn2.enable, turn2.template, false);
+        try testing.expect(std.mem.indexOf(u8, r1, "Reasoning effort is set to low.") != null);
+        try testing.expect(std.mem.indexOf(u8, r2, "Reasoning effort is set to xhigh.") != null);
+        const k1 = try tokenize_cache_mod.TokenizeCache.keyFor(a, &msgs, null, null, turn1.enable, turn1.template, false, null);
+        const k2 = try tokenize_cache_mod.TokenizeCache.keyFor(a, &msgs, null, null, turn2.enable, turn2.template, false, null);
+        try testing.expect(!std.mem.eql(u8, k1.bytes, k2.bytes));
+    }
+    // 5. GLM refuses chat_template_kwargs.reasoning_effort: "off".
+    {
+        const glm_arms = effort_mod.servedArms("glm5_next").?;
+        const p = try std.json.parseFromSlice(std.json.Value, a, "{\"chat_template_kwargs\":{\"reasoning_effort\":\"off\"}}", .{});
+        try testing.expectError(error.EffortRefused, parseReasoningEffort(p.value.object, false, glm_arms.slice()));
     }
 }
 

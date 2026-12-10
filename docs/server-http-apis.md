@@ -14,7 +14,9 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-tool-calling](serv
 - **OpenAI chat/completions + Responses**: usage ALWAYS carries `prompt_tokens_details.cached_tokens`; on `/v1/chat/completions`
   and `/v1/completions`, stream and non-stream alike, the object is `generation_stream.formatChatUsage`'s, never written
   by hand in a surface; thinking
-  opt-ins = `reasoning_effort` OR `enable_thinking` (top-level, else vLLM's `chat_template_kwargs.enable_thinking`;
+  opt-ins = `reasoning_effort` (top-level, else `chat_template_kwargs.reasoning_effort` on `/v1/chat/completions`;
+  refused on `/v1/messages` and `/v1/responses` pointing to `output_config.effort` / `reasoning.effort`) OR
+  `enable_thinking` (top-level, else vLLM's `chat_template_kwargs.enable_thinking`;
   `reasoning_budget_tokens` outranks); a request naming neither takes the arch default (`defaultEnableThinking`);
   on Responses a `reasoning` object decides alone, and without one the same rule applies; `n>1` 400s.
 - **Effort vocabulary** `off on minimal low medium high xhigh max` (`none` = off; `minimal` keeps the legacy 1024
@@ -26,9 +28,14 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-tool-calling](serv
   the served table once (`effort.servedArms` → `effort.resolve`; a request reads every family's table in one
   `effort.snapshot` and resolves word, default, cap and refusal text against it) on chat, Responses, Anthropic, `--think` and the
   REPL's `/think` alike; the arm's `sends` is what the render passes (`ReasoningEffort.sends`,
-  `model.defaultTemplateEffort`), its cap the decode-time bound. A word the table does not offer is refused with the
+  `model.defaultTemplateEffort`), its cap the decode-time bound. Because effort resolves statelessly per request
+  (including mid-conversation turns and `/v1/responses` `previous_response_id` chains) and `TokenizeCache` keys on
+  both `enable_thinking` and `reasoning_effort`, switching effort on a later turn renders the new leading system-turn
+  effort header and safely re-prefills without stale prefix-cache reuse; steady-effort turns reuse the prefix cache at
+  every effort level (except `thinking = off` under armed `LoopCD-Hidden` on Qwen4/DeepSeek, which isolates non-thinking
+  slots from LoopCD-extrapolated KV). A word the table does not offer is refused with the
   accepted list, and so is an effort field that holds no word (a number such as 40, on `reasoning_effort`,
-  `reasoning.effort` or `output_config.effort`; `request_policy.nonWordEffort`); null reads as absent. An unoffered `off` refuses every way a request turns thinking off (`enable_thinking: false`,
+  `chat_template_kwargs.reasoning_effort`, `reasoning.effort` or `output_config.effort`; `request_policy.nonWordEffort`); null reads as absent. An unoffered `off` refuses every way a request turns thinking off (`enable_thinking: false`,
   `chat_template_kwargs`, Anthropic `thinking: disabled`) with the same 400, as GLM's off always is
   (`request_policy.thinkingOffRefused`); a model that thinks off by its own default still serves a silent request. **Folds** are a row state of the built-in tables only: Qwen `high` and `max` → `xhigh`, GLM `medium`
   → `high` and `xhigh` → `max` (each word the family has no level for uses the nearest one). A fold is served at its

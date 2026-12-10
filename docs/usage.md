@@ -310,6 +310,12 @@ authors recommend; `--ctx-size` and `--max-tokens` still override them.
   The page at `/` has Chat, Dashboard, Models and Settings views: the SSD prefix cache's size, per-model disk use and
   clear buttons are edited in Settings; the models folder and each model's `model-settings.json` keys in Models.
 - `--preserve-thinking off` keeps only the latest turn's thinking in the prompt.
+- **Per-turn thinking effort:** `reasoning_effort` (top-level or `chat_template_kwargs.reasoning_effort` on
+  `/v1/chat/completions`, `reasoning.effort` on `/v1/responses`, `output_config.effort` on `/v1/messages`, and
+  `generationConfig.thinkingConfig.thinkingLevel` on Gemini) applies on every turn and can be changed mid-conversation.
+  The prefix cache works across all effort levels (except `thinking = off` when `LoopCD-Hidden` is armed on
+  Qwen4/DeepSeek); changing effort mid-session updates the leading system-turn effort header so that turn cleanly
+  re-prefills and caches under the new effort without stale KV reuse.
 - `--prefill-chunk-max` and `--prefill-chunk-min` bound the prompt step per forward on every model, each one of 512,
   1024, 2048, 4096 or 8192 rows (any other refused by name; the model's settings keys `prefill_chunk_max` and
   `prefill_chunk_min`, a list of those five in the web UI). The max defaults to the model's own start width (Qwen 4096,

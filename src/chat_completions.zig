@@ -262,8 +262,9 @@ pub fn handleChatCompletions(
     // `return_progress`: prompt processing progress chunks on the stream.
     const return_progress = req.returnProgress();
 
-    // Thinking opt-ins: the OpenAI-standard `reasoning_effort` string and the
-    // vendor `enable_thinking` bool (top-level, or nested in `chat_template_kwargs`).
+    // Thinking opt-ins: the OpenAI-standard `reasoning_effort` string (top-level,
+    // or nested in `chat_template_kwargs`) and the vendor `enable_thinking` bool
+    // (top-level, or nested in `chat_template_kwargs`).
     // Either switch turns thinking on; effort "none" alone never does.
     // A request naming NEITHER takes the arch default (off for every arch but
     // the ones whose vendor documents thinking-on).
@@ -271,7 +272,7 @@ pub fn handleChatCompletions(
     if (request_policy.nonWordEffort(root, .chat)) |v| return request_policy.sendEffortValueRefusal(allocator, stream, lm, v, &effort_snap, false);
     const served_arms = effort_mod.servedArmsIn(&effort_snap, config.model_type);
     const effort_cfg = request_policy.parseReasoningEffort(root, request_policy.effortWordOnly(allocator, lm, tok), if (served_arms) |*a| a.slice() else null) catch {
-        const msg = try request_policy.effortRefusalFor(allocator, lm, root.get("reasoning_effort").?.string, &effort_snap);
+        const msg = try request_policy.effortRefusalFor(allocator, lm, request_policy.chatReasoningEffortWord(root).?, &effort_snap);
         defer allocator.free(msg);
         try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", msg, 400);
         return;
@@ -1861,4 +1862,146 @@ test "sendSSEChunk and sendSSEProgressChunk: zero heap allocations on normal tok
     var parsed_big = try std.json.parseFromSlice(std.json.Value, a, raw_big["data: ".len .. raw_big.len - 2], .{});
     defer parsed_big.deinit();
     try std.testing.expectEqualStrings(&big, parsed_big.value.object.get("choices").?.array.items[0].object.get("delta").?.object.get("content").?.string);
+}
+
+test "issue #698: handleChatCompletions honors chat_template_kwargs.reasoning_effort on refusals and mid-conversation turns" {
+    try @import("test_note.zig").needArchs(&.{"qwen4"});
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<|im_start|>", "<|im_end|>", "<think>", "</think>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+
+    const tpl = @embedFile("fixtures/qwen4_moe_chat_template.jinja");
+    var cfg = model_mod.ModelConfig{ .model_type = "qwen4_moe", .num_hidden_layers = 0 };
+    var chat_cfg = chat_mod.ChatConfig{
+        .chat_template = tpl,
+        .bos_token = null,
+        .eos_token = "<|im_end|>",
+        .add_bos_token = false,
+        .allocator = a,
+        .model_type = "qwen4_moe",
+    };
+    try chat_cfg.compile();
+    defer chat_cfg.dropCompiled();
+
+    const reg = try model_registry_mod.ModelRegistry.init(a, std.testing.io, null, 4, 0, null);
+    defer reg.deinit();
+    const lm = try reg.registerStub("Qwen4-35B-A3B-Test", "", 1);
+    lm.config = &cfg;
+    lm.tokenizer = &tok;
+    lm.chat_config = &chat_cfg;
+    defer {
+        lm.config = null;
+        lm.tokenizer = null;
+        lm.chat_config = null;
+    }
+
+    // 1. Unknown word and non-word in chat_template_kwargs.reasoning_effort return 400 naming them (no panic).
+    for ([_]struct { body: []const u8, needle: []const u8 }{
+        .{ .body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"chat_template_kwargs\":{\"reasoning_effort\":\"ultra\"}}", .needle = "'ultra'" },
+        .{ .body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"chat_template_kwargs\":{\"reasoning_effort\":40}}", .needle = "40" },
+    }) |c| {
+        var sv: [2]std.posix.fd_t = undefined;
+        try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        defer _ = std.c.close(sv[1]);
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
+        try handleChatCompletions(a, &conn, c.body, lm);
+        _ = std.c.close(sv[0]);
+        const raw = try readPairToEnd(a, sv[1]);
+        defer a.free(raw);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 400 Bad Request\r\n"));
+        try std.testing.expect(std.mem.indexOf(u8, raw, c.needle) != null);
+        try std.testing.expect(std.mem.indexOf(u8, raw, "use one of:") != null);
+    }
+
+    // 2. Mid-conversation effort switches via chat_template_kwargs.reasoning_effort render the new effort header and fold notices.
+    var sch = scheduler_mod.submitTestScheduler(a, 2);
+    defer {
+        sch.deinitCleanupQueueForTest();
+        sch.pending.deinit(a);
+        sch.prefilling.deinit(a);
+        sch.decoding.deinit(a);
+    }
+    const prev_sch = server_state.global_scheduler;
+    server_state.global_scheduler = &sch;
+    defer server_state.global_scheduler = prev_sch;
+
+    const CaptureDriver = struct {
+        sch: *scheduler_mod.Scheduler,
+        alloc: std.mem.Allocator,
+        tok_ref: *const tokenizer_mod.Tokenizer,
+        captured_prompt: ?[]u8 = null,
+        abort: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        fn run(self: *@This()) void {
+            self.sch.queue_mu.lockUncancelable(self.sch.io);
+            while (self.sch.pending.items.len == 0) {
+                if (self.abort.load(.acquire)) {
+                    self.sch.queue_mu.unlock(self.sch.io);
+                    return;
+                }
+                self.sch.queue_cond.waitUncancelable(self.sch.io, &self.sch.queue_mu);
+            }
+            const slot = self.sch.pending.orderedRemove(0);
+            self.sch.queue_mu.unlock(self.sch.io);
+            self.captured_prompt = self.tok_ref.decode(self.alloc, slot.full_prompt) catch null;
+            slot.prompt_tokens = @intCast(slot.full_prompt.len);
+            slot.cached_tokens = 0;
+            slot.completion_tokens = 2;
+            slot.pushToken('O');
+            slot.pushToken('K');
+            slot.markFinished("stop");
+        }
+        fn shutdown(self: *@This()) void {
+            self.abort.store(true, .release);
+            self.sch.queue_mu.lockUncancelable(self.sch.io);
+            self.sch.queue_cond.broadcast(self.sch.io);
+            self.sch.queue_mu.unlock(self.sch.io);
+        }
+    };
+
+    const turns = [_]struct { body: []const u8, want_header: []const u8, want_notice: bool }{
+        .{
+            .body = "{\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"step 1\"}],\"chat_template_kwargs\":{\"reasoning_effort\":\"low\"}}",
+            .want_header = "Reasoning effort is set to low.",
+            .want_notice = false,
+        },
+        .{
+            .body = "{\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"step 1\"},{\"role\":\"assistant\",\"content\":\"ok\"},{\"role\":\"user\",\"content\":\"step 2\"}],\"chat_template_kwargs\":{\"reasoning_effort\":\"max\"}}",
+            .want_header = "Reasoning effort is set to xhigh.",
+            .want_notice = true,
+        },
+        .{
+            .body = "{\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"step 1\"},{\"role\":\"assistant\",\"content\":\"ok\"},{\"role\":\"user\",\"content\":\"step 2\"}],\"chat_template_kwargs\":{\"reasoning_effort\":\"off\"}}",
+            .want_header = "Reasoning effort is set to off.",
+            .want_notice = false,
+        },
+    };
+    for (turns) |tc| {
+        var sv: [2]std.posix.fd_t = undefined;
+        try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        defer _ = std.c.close(sv[1]);
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
+        var driver = CaptureDriver{ .sch = &sch, .alloc = a, .tok_ref = &tok };
+        defer if (driver.captured_prompt) |p| a.free(p);
+        const th = try std.Thread.spawn(.{}, CaptureDriver.run, .{&driver});
+        handleChatCompletions(a, &conn, tc.body, lm) catch |err| {
+            driver.shutdown();
+            _ = std.c.close(sv[0]);
+            th.join();
+            return err;
+        };
+        driver.shutdown();
+        _ = std.c.close(sv[0]);
+        th.join();
+
+        const raw = try readPairToEnd(a, sv[1]);
+        defer a.free(raw);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200 OK\r\n"));
+        try std.testing.expect(driver.captured_prompt != null);
+        try std.testing.expect(std.mem.indexOf(u8, driver.captured_prompt.?, tc.want_header) != null);
+        try std.testing.expectEqual(tc.want_notice, std.mem.indexOf(u8, raw, "X-Sushi-Effort-Notice:") != null);
+    }
 }
