@@ -10,6 +10,7 @@ const builtin = @import("builtin");
 
 pub const id = ?*anyopaque;
 const SEL = ?*anyopaque;
+const NonNullSEL = *anyopaque;
 
 extern fn sel_registerName(name: [*:0]const u8) SEL;
 extern fn objc_getClass(name: [*:0]const u8) id;
@@ -100,6 +101,54 @@ fn send(comptime R: type, target: id, comptime name: [:0]const u8, args: anytype
     const f: F = @ptrCast(&objc_msgSend);
     return @call(.auto, f, .{ target, sel(name) } ++ args);
 }
+
+/// `[target selector:args...]` with an already-registered non-null selector (no per-call atomic load or null check).
+inline fn sendSel(comptime R: type, target: id, selector: NonNullSEL, args: anytype) R {
+    const T = @typeInfo(@TypeOf(args)).@"struct".field_types;
+    const F = switch (T.len) {
+        0 => *const fn (id, NonNullSEL) callconv(.c) R,
+        1 => *const fn (id, NonNullSEL, T[0]) callconv(.c) R,
+        2 => *const fn (id, NonNullSEL, T[0], T[1]) callconv(.c) R,
+        3 => *const fn (id, NonNullSEL, T[0], T[1], T[2]) callconv(.c) R,
+        4 => *const fn (id, NonNullSEL, T[0], T[1], T[2], T[3]) callconv(.c) R,
+        else => @compileError("metal.sendSel: more arguments than a Metal call here takes"),
+    };
+    const f: F = @ptrCast(&objc_msgSend);
+    return @call(.auto, f, .{ target, selector } ++ args);
+}
+
+/// Process-lifetime selectors used on the hot command replay and direct pass encoding loops.
+/// Registered once in `Device.open()` before any `Pass` or `Recorder.replay` can run.
+const ReplaySels = struct {
+    memory_barrier: NonNullSEL,
+    set_pipeline: NonNullSEL,
+    set_buffer_offset: NonNullSEL,
+    set_buffer: NonNullSEL,
+    set_bytes: NonNullSEL,
+    dispatch_groups: NonNullSEL,
+    dispatch_threads: NonNullSEL,
+    m4_barrier_encoder: NonNullSEL,
+    gpu_address: NonNullSEL,
+    m4_set_address: NonNullSEL,
+
+    fn init() Error!ReplaySels {
+        return .{
+            .memory_barrier = sel_registerName("memoryBarrierWithScope:") orelse return error.MetalUnavailable,
+            .set_pipeline = sel_registerName("setComputePipelineState:") orelse return error.MetalUnavailable,
+            .set_buffer_offset = sel_registerName("setBufferOffset:atIndex:") orelse return error.MetalUnavailable,
+            .set_buffer = sel_registerName("setBuffer:offset:atIndex:") orelse return error.MetalUnavailable,
+            .set_bytes = sel_registerName("setBytes:length:atIndex:") orelse return error.MetalUnavailable,
+            .dispatch_groups = sel_registerName("dispatchThreadgroups:threadsPerThreadgroup:") orelse return error.MetalUnavailable,
+            .dispatch_threads = sel_registerName("dispatchThreads:threadsPerThreadgroup:") orelse return error.MetalUnavailable,
+            .m4_barrier_encoder = sel_registerName("barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:") orelse return error.MetalUnavailable,
+            .gpu_address = sel_registerName("gpuAddress") orelse return error.MetalUnavailable,
+            .m4_set_address = sel_registerName("setAddress:atIndex:") orelse return error.MetalUnavailable,
+        };
+    }
+};
+
+var replay_sels: ReplaySels = undefined;
+var replay_sels_ready: bool = false;
 
 pub const Error = error{ MetalUnavailable, MetalCompile, MetalBuffer, MetalCommand };
 
@@ -1249,6 +1298,8 @@ pub const Device = struct {
     fn open() Error!Device {
         const raw = rawDevice() orelse return error.MetalUnavailable;
         try checkAbi(raw);
+        replay_sels = try ReplaySels.init();
+        replay_sels_ready = true;
         const m4_env = parseMetal4Env(std.c.getenv("SUSHI_METAL4"));
         const m4: ?*M4State = if (m4_env != .force_off) probeMetal4(raw) else null;
         errdefer if (m4) |s| s.deinit();
@@ -1736,6 +1787,8 @@ pub const Recorder = struct {
             r.counts.items[c.level] += 1;
         }
         if (p.m4) |slot| return r.replayMetal4(p.encoder, slot);
+        std.debug.assert(replay_sels_ready);
+        const sels = replay_sels;
         var barriers: u64 = 0;
         var pipe: id = null;
         var level: ?u32 = null;
@@ -1748,21 +1801,21 @@ pub const Recorder = struct {
         for (r.order.items) |i| {
             const c = &r.cmds.items[i];
             if (level) |l| if (l != c.level) {
-                send(void, p.encoder, "memoryBarrierWithScope:", .{@as(usize, 1)});
+                sendSel(void, p.encoder, sels.memory_barrier, .{@as(usize, 1)});
                 barriers += 1;
             };
             level = c.level;
-            if (c.pipe != pipe) send(void, p.encoder, "setComputePipelineState:", .{c.pipe});
+            if (c.pipe != pipe) sendSel(void, p.encoder, sels.set_pipeline, .{c.pipe});
             pipe = c.pipe;
             for (r.binds.items[c.binds[0]..c.binds[1]]) |b| {
                 const idx: usize = b.index;
                 if (cur_raw[idx] == b.raw and b.raw != null) {
                     if (cur_off[idx] != b.offset) {
-                        send(void, p.encoder, "setBufferOffset:atIndex:", .{ b.offset, idx });
+                        sendSel(void, p.encoder, sels.set_buffer_offset, .{ b.offset, idx });
                         cur_off[idx] = b.offset;
                     }
                 } else {
-                    send(void, p.encoder, "setBuffer:offset:atIndex:", .{ b.raw, b.offset, idx });
+                    sendSel(void, p.encoder, sels.set_buffer, .{ b.raw, b.offset, idx });
                     cur_raw[idx] = b.raw;
                     cur_off[idx] = b.offset;
                 }
@@ -1770,12 +1823,12 @@ pub const Recorder = struct {
             for (r.byte_recs.items[c.bytes[0]..c.bytes[1]]) |y| {
                 const idx: usize = y.index;
                 cur_raw[idx] = null;
-                send(void, p.encoder, "setBytes:length:atIndex:", .{ @as(*const anyopaque, r.arena.items[y.at..].ptr), @as(usize, y.len), idx });
+                sendSel(void, p.encoder, sels.set_bytes, .{ @as(*const anyopaque, r.arena.items[y.at..].ptr), @as(usize, y.len), idx });
             }
             if (c.groups)
-                send(void, p.encoder, "dispatchThreadgroups:threadsPerThreadgroup:", .{ c.grid, c.group })
+                sendSel(void, p.encoder, sels.dispatch_groups, .{ c.grid, c.group })
             else
-                send(void, p.encoder, "dispatchThreads:threadsPerThreadgroup:", .{ c.grid, c.group });
+                sendSel(void, p.encoder, sels.dispatch_threads, .{ c.grid, c.group });
         }
         r.clear();
         return barriers;
@@ -1786,13 +1839,15 @@ pub const Recorder = struct {
         for (r.byte_recs.items) |y| total_bytes += alignParamLen(y.len);
         if (total_bytes > 0) slot.ensureParamRoom(total_bytes);
 
+        std.debug.assert(replay_sels_ready);
+        const sels = replay_sels;
         const arg_table = slot.arg_table;
         var barriers: u64 = 0;
         var level: ?u32 = null;
         for (r.order.items) |i| {
             const c = &r.cmds.items[i];
             if (level) |l| if (l != c.level) {
-                send(void, enc, "barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:", .{
+                sendSel(void, enc, sels.m4_barrier_encoder, .{
                     mtl_stage_dispatch,
                     mtl_stage_dispatch,
                     mtl4_visibility_device,
@@ -1801,7 +1856,7 @@ pub const Recorder = struct {
             };
             level = c.level;
             if (c.pipe != slot.cur_pipe) {
-                send(void, enc, "setComputePipelineState:", .{c.pipe});
+                sendSel(void, enc, sels.set_pipeline, .{c.pipe});
                 slot.cur_pipe = c.pipe;
             }
             for (r.binds.items[c.binds[0]..c.binds[1]]) |b| {
@@ -1813,25 +1868,25 @@ pub const Recorder = struct {
                 const base_addr: u64 = if (b.gpu_addr != 0)
                     b.gpu_addr
                 else if (b.raw) |raw|
-                    send(u64, raw, "gpuAddress", .{})
+                    sendSel(u64, raw, sels.gpu_address, .{})
                 else
                     0;
                 const addr = base_addr + b.offset;
                 if (slot.cur_addr[idx] != addr) {
-                    send(void, arg_table, "setAddress:atIndex:", .{ addr, idx });
+                    sendSel(void, arg_table, sels.m4_set_address, .{ addr, idx });
                     slot.cur_addr[idx] = addr;
                 }
             }
             for (r.byte_recs.items[c.bytes[0]..c.bytes[1]]) |y| {
                 const idx: usize = y.index;
                 const addr = slot.stageBytesAssumeCapacity(r.arena.items[y.at..][0..y.len]);
-                send(void, arg_table, "setAddress:atIndex:", .{ addr, idx });
+                sendSel(void, arg_table, sels.m4_set_address, .{ addr, idx });
                 slot.cur_addr[idx] = addr;
             }
             if (c.groups)
-                send(void, enc, "dispatchThreadgroups:threadsPerThreadgroup:", .{ c.grid, c.group })
+                sendSel(void, enc, sels.dispatch_groups, .{ c.grid, c.group })
             else
-                send(void, enc, "dispatchThreads:threadsPerThreadgroup:", .{ c.grid, c.group });
+                sendSel(void, enc, sels.dispatch_threads, .{ c.grid, c.group });
         }
         r.clear();
         return barriers;
@@ -1853,29 +1908,31 @@ pub const Pass = struct {
             r.pipe = state.raw;
             return;
         }
+        std.debug.assert(replay_sels_ready);
         if (p.m4) |slot| {
             if (slot.cur_pipe != state.raw) {
-                send(void, p.encoder, "setComputePipelineState:", .{state.raw});
+                sendSel(void, p.encoder, replay_sels.set_pipeline, .{state.raw});
                 slot.cur_pipe = state.raw;
             }
             return;
         }
-        send(void, p.encoder, "setComputePipelineState:", .{state.raw});
+        sendSel(void, p.encoder, replay_sels.set_pipeline, .{state.raw});
     }
 
     pub fn buffer(p: Pass, b: Buffer, offset: usize, index: usize) void {
         if (index >= max_buffer_slots) @panic("metal: buffer slot index out of range");
         if (p.rec) |r| return r.setBoundBuffer(b, offset, index);
+        std.debug.assert(replay_sels_ready);
         if (p.m4) |slot| {
             if (b.set == no_set and b.raw != null) slot.trackExternal(b.raw);
             const addr = b.gpuAddress() + offset;
             if (slot.cur_addr[index] != addr) {
-                send(void, slot.arg_table, "setAddress:atIndex:", .{ addr, index });
+                sendSel(void, slot.arg_table, replay_sels.m4_set_address, .{ addr, index });
                 slot.cur_addr[index] = addr;
             }
             return;
         }
-        send(void, p.encoder, "setBuffer:offset:atIndex:", .{ b.raw, offset, index });
+        sendSel(void, p.encoder, replay_sels.set_buffer, .{ b.raw, offset, index });
     }
 
     /// A small constant copied into the command buffer.
@@ -1883,34 +1940,37 @@ pub const Pass = struct {
         if (index >= max_buffer_slots) @panic("metal: buffer slot index out of range");
         const v = value;
         if (p.rec) |r| return r.setBytes(std.mem.asBytes(&v), index);
+        std.debug.assert(replay_sels_ready);
         if (p.m4) |slot| {
             const addr = slot.stageBytes(std.mem.asBytes(&v));
-            send(void, slot.arg_table, "setAddress:atIndex:", .{ addr, index });
+            sendSel(void, slot.arg_table, replay_sels.m4_set_address, .{ addr, index });
             slot.cur_addr[index] = addr;
             return;
         }
-        send(void, p.encoder, "setBytes:length:atIndex:", .{ @as(*const anyopaque, &v), @as(usize, @sizeOf(@TypeOf(v))), index });
+        sendSel(void, p.encoder, replay_sels.set_bytes, .{ @as(*const anyopaque, &v), @as(usize, @sizeOf(@TypeOf(v))), index });
     }
 
     /// A few constant bytes copied into the command buffer.
     pub fn bytes(p: Pass, data: []const u8, index: usize) void {
         if (index >= max_buffer_slots) @panic("metal: buffer slot index out of range");
         if (p.rec) |r| return r.setBytes(data, index);
+        std.debug.assert(replay_sels_ready);
         if (p.m4) |slot| {
             const addr = slot.stageBytes(data);
-            send(void, slot.arg_table, "setAddress:atIndex:", .{ addr, index });
+            sendSel(void, slot.arg_table, replay_sels.m4_set_address, .{ addr, index });
             slot.cur_addr[index] = addr;
             return;
         }
-        send(void, p.encoder, "setBytes:length:atIndex:", .{ @as(*const anyopaque, data.ptr), data.len, index });
+        sendSel(void, p.encoder, replay_sels.set_bytes, .{ @as(*const anyopaque, data.ptr), data.len, index });
     }
 
     pub fn dispatch(p: Pass, grid: Size, group: Size) void {
         if (p.rec) |r| return r.record(grid, group, false);
+        std.debug.assert(replay_sels_ready);
         if (p.m4) |slot| {
             if (slot.serial) {
                 if (slot.serial_dispatched) {
-                    send(void, p.encoder, "barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:", .{
+                    sendSel(void, p.encoder, replay_sels.m4_barrier_encoder, .{
                         mtl_stage_dispatch,
                         mtl_stage_dispatch,
                         mtl4_visibility_device,
@@ -1919,7 +1979,7 @@ pub const Pass = struct {
                 slot.serial_dispatched = true;
             }
         }
-        send(void, p.encoder, "dispatchThreads:threadsPerThreadgroup:", .{ grid, group });
+        sendSel(void, p.encoder, replay_sels.dispatch_threads, .{ grid, group });
     }
 
     /// Opens the compute encoder if it was deferred (e.g. `beginConcurrent`).
@@ -1969,15 +2029,16 @@ pub const Pass = struct {
 
     /// Inserts a device-buffer memory barrier inside the open compute encoder.
     pub fn memoryBarrier(p: Pass) void {
+        std.debug.assert(replay_sels_ready);
         if (p.m4 != null) {
-            send(void, p.encoder, "barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:", .{
+            sendSel(void, p.encoder, replay_sels.m4_barrier_encoder, .{
                 mtl_stage_dispatch,
                 mtl_stage_dispatch,
                 mtl4_visibility_device,
             });
             return;
         }
-        send(void, p.encoder, "memoryBarrierWithScope:", .{@as(usize, 1)});
+        sendSel(void, p.encoder, replay_sels.memory_barrier, .{@as(usize, 1)});
     }
 
     /// `fence` is reached when this pass has run.
@@ -2001,10 +2062,11 @@ pub const Pass = struct {
     /// `grid` counts threadgroups, not threads.
     pub fn dispatchGroups(p: Pass, grid: Size, group: Size) void {
         if (p.rec) |r| return r.record(grid, group, true);
+        std.debug.assert(replay_sels_ready);
         if (p.m4) |slot| {
             if (slot.serial) {
                 if (slot.serial_dispatched) {
-                    send(void, p.encoder, "barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:", .{
+                    sendSel(void, p.encoder, replay_sels.m4_barrier_encoder, .{
                         mtl_stage_dispatch,
                         mtl_stage_dispatch,
                         mtl4_visibility_device,
@@ -2013,7 +2075,7 @@ pub const Pass = struct {
                 slot.serial_dispatched = true;
             }
         }
-        send(void, p.encoder, "dispatchThreadgroups:threadsPerThreadgroup:", .{ grid, group });
+        sendSel(void, p.encoder, replay_sels.dispatch_groups, .{ grid, group });
     }
 
     /// Ends the encoding and drops the command buffer without running it.
@@ -2918,4 +2980,20 @@ test "Metal backend honors SUSHI_METAL4, runs multi-commit timing feedback witho
         const bs: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, b.bytes()[0 .. n * 4]));
         for (bs, 0..) |v, i| try t.expectEqual(@as(f32, @floatFromInt((i % 13) + 1)), v);
     }
+}
+
+test "metal: ReplaySels pre-registered non-null in Device.open and matches sel()" {
+    const t = std.testing;
+    _ = try device();
+    try t.expect(replay_sels_ready);
+    try t.expectEqual(sel("memoryBarrierWithScope:").?, replay_sels.memory_barrier);
+    try t.expectEqual(sel("setComputePipelineState:").?, replay_sels.set_pipeline);
+    try t.expectEqual(sel("setBufferOffset:atIndex:").?, replay_sels.set_buffer_offset);
+    try t.expectEqual(sel("setBuffer:offset:atIndex:").?, replay_sels.set_buffer);
+    try t.expectEqual(sel("setBytes:length:atIndex:").?, replay_sels.set_bytes);
+    try t.expectEqual(sel("dispatchThreadgroups:threadsPerThreadgroup:").?, replay_sels.dispatch_groups);
+    try t.expectEqual(sel("dispatchThreads:threadsPerThreadgroup:").?, replay_sels.dispatch_threads);
+    try t.expectEqual(sel("barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:").?, replay_sels.m4_barrier_encoder);
+    try t.expectEqual(sel("gpuAddress").?, replay_sels.gpu_address);
+    try t.expectEqual(sel("setAddress:atIndex:").?, replay_sels.m4_set_address);
 }

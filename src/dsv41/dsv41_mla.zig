@@ -893,10 +893,18 @@ pub const SpRows = struct {
 /// past it one wide scan costs more than the gather that joins the shards.
 pub const sp_index_auto_p0: usize = 8192;
 
+var sp_index_auto_cache: std.atomic.Value(u8) = .init(0);
+
 /// Whether `SUSHI_DSV41_TP_SP_INDEXER` is unset, leaving row-sharded index picks to `sp_index_auto_p0`.
 pub fn spIndexAutoMode() bool {
-    const raw = std.c.getenv("SUSHI_DSV41_TP_SP_INDEXER") orelse return true;
-    return std.mem.trim(u8, std.mem.span(raw), " \t\r\n").len == 0;
+    const cached = sp_index_auto_cache.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = blk: {
+        const raw = std.c.getenv("SUSHI_DSV41_TP_SP_INDEXER") orelse break :blk true;
+        break :blk std.mem.trim(u8, std.mem.span(raw), " \t\r\n").len == 0;
+    };
+    sp_index_auto_cache.store(if (on) 2 else 1, .monotonic);
+    return on;
 }
 
 /// The row shards auto mode gives a chunk at `p0`, or null.
@@ -1175,12 +1183,19 @@ pub fn attention(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, p0: usiz
 
 /// Kill switch for one `attnFused` launch over a whole chunk (`SUSHI_DSV41_ATTN_FULL_SPAN=0` launches per span).
 pub var attn_full_span_override: ?bool = null;
+var attn_full_span_cache: std.atomic.Value(u8) = .init(0);
 
 pub fn attnFullSpanOn() bool {
     if (attn_full_span_override) |v| return v;
-    const raw = std.c.getenv("SUSHI_DSV41_ATTN_FULL_SPAN") orelse return true;
-    const s = std.mem.span(raw);
-    return !(std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "off") or std.mem.eql(u8, s, "false"));
+    const cached = attn_full_span_cache.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = blk: {
+        const raw = std.c.getenv("SUSHI_DSV41_ATTN_FULL_SPAN") orelse break :blk true;
+        const s = std.mem.span(raw);
+        break :blk !(std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "off") or std.mem.eql(u8, s, "false"));
+    };
+    attn_full_span_cache.store(if (on) 2 else 1, .monotonic);
+    return on;
 }
 
 /// Whether every span's picks index one table the kernel reads whole (no store, the raw packed store, or unpacked
@@ -2192,12 +2207,25 @@ fn attnOutGrouped(sc: *Scope, ctx: AttnCtx, li: usize, ly: *const Layer, obg: A,
 
 // ── TP vocabulary shard stitching ───────────────────────────────────────
 
+var all_gather_logits_dtype_cache: std.atomic.Value(u8) = .init(0);
+
 fn allGatherLogitsDtype() mlx.mlx_dtype {
-    const raw = std.c.getenv("SUSHI_DS41_TP_LOGITS_DTYPE") orelse return .float32;
-    const s = std.mem.span(raw);
-    if (std.mem.eql(u8, s, "bf16") or std.mem.eql(u8, s, "bfloat16")) return .bfloat16;
-    if (std.mem.eql(u8, s, "f16") or std.mem.eql(u8, s, "float16")) return .float16;
-    return .float32;
+    return switch (all_gather_logits_dtype_cache.load(.monotonic)) {
+        1 => .float32,
+        2 => .bfloat16,
+        3 => .float16,
+        else => blk: {
+            const code: u8, const dt: mlx.mlx_dtype = inner: {
+                const raw = std.c.getenv("SUSHI_DS41_TP_LOGITS_DTYPE") orelse break :inner .{ 1, .float32 };
+                const s = std.mem.span(raw);
+                if (std.mem.eql(u8, s, "bf16") or std.mem.eql(u8, s, "bfloat16")) break :inner .{ 2, .bfloat16 };
+                if (std.mem.eql(u8, s, "f16") or std.mem.eql(u8, s, "float16")) break :inner .{ 3, .float16 };
+                break :inner .{ 1, .float32 };
+            };
+            all_gather_logits_dtype_cache.store(code, .monotonic);
+            break :blk dt;
+        },
+    };
 }
 
 /// Stitches `[size * L, pad_vocab]` `all_gather` output back into `[L, vocab]`, trimming right-padding on uneven ranks.

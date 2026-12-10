@@ -2677,7 +2677,7 @@ test "discardOpenPass drains retired mapped aliases, clears stale intra-pass lev
     var rel: ReleaseState = .{};
     defer if (!rel.released) core.sync() catch {};
 
-    const m = try core.wrapMapped(mapped.ptr, .float32, &.{@intCast(page / 4)}, &rel, ReleaseState.cb);
+    const m = try core.wrapMappedFillable(mapped.ptr, .float32, &.{@intCast(page / 4)}, &rel, ReleaseState.cb);
     var m_released = false;
     defer if (!m_released) core.release(m);
 
@@ -2995,7 +2995,7 @@ test "pass.zig encodes waitForFence before replay/encodeSignal across normal & R
         fn cb(_: ?*anyopaque) callconv(.c) void {}
     };
     var rel: Rel = .{};
-    const mt = try core.wrapMapped(mapped.ptr, .float32, &.{4}, &rel, Rel.cb);
+    const mt = try core.wrapMappedFillable(mapped.ptr, .float32, &.{4}, &rel, Rel.cb);
     defer core.release(mt);
 
     const p3 = try ops.binary(.add, mt, a);
@@ -3294,7 +3294,7 @@ test "discardOpenPass advances RDMA fences and restores gpu_waited_rdma after fl
         fn cb(_: ?*anyopaque) callconv(.c) void {}
     };
     var rel: Rel = .{};
-    const mt = try core.wrapMapped(mapped.ptr, .float32, &.{4}, &rel, Rel.cb);
+    const mt = try core.wrapMappedFillable(mapped.ptr, .float32, &.{4}, &rel, Rel.cb);
     defer core.release(mt);
 
     const p2 = try ops.binary(.add, mt, a);
@@ -3770,4 +3770,154 @@ test "RDMA staged submit of a chained collective source fences the prior RDMA wr
 
     const p2 = core.rdmaStagePtr(y, 2).?;
     for (0..n * 4) |i| try t.expectEqual(@as(u8, @intCast(0x40 + (i & 0x3f))), p2[i]);
+}
+
+test "core: Store.fillable gates pass_mapped tracking on static weights vs PageSlab mappings and refuseFillingReads" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const ops = @import("ops.zig");
+    const expert_io = @import("../expert_io.zig");
+    try core.sync();
+
+    const page: usize = std.heap.pageSize();
+    const static_map = try std.posix.mmap(null, page, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(static_map);
+    @memset(static_map, 0);
+
+    const fillable_map = try std.posix.mmap(null, page, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(fillable_map);
+    @memset(fillable_map, 0);
+
+    const Noop = struct {
+        fn cb(_: ?*anyopaque) callconv(.c) void {}
+    };
+
+    const s = try core.test_hooks.getState();
+
+    // 1. Static weight (`wrapMapped`): `fillable == false`, binding it must NOT populate `pass_mapped`.
+    const static_t = try core.wrapMapped(static_map.ptr, .float32, &.{16}, null, Noop.cb);
+    defer core.release(static_t);
+    try t.expect(!static_t.store.fillable);
+    const out_static = try ops.unary(.negative, static_t);
+    defer core.release(out_static);
+    try t.expectEqual(@as(usize, 0), s.sched.pass_mapped.items.len);
+    try core.sync();
+
+    // 2. Fillable mapping (`wrapMappedFillable`): `fillable == true`, populates `pass_mapped` and trips `ReadsFillingSlab`.
+    const fill_t = try core.wrapMappedFillable(fillable_map.ptr, .float32, &.{16}, null, Noop.cb);
+    defer core.release(fill_t);
+    try t.expect(fill_t.store.fillable);
+    const out_fill = try ops.unary(.negative, fill_t);
+    defer core.release(out_fill);
+    try t.expectEqual(@as(usize, 1), s.sched.pass_mapped.items.len);
+    fill_marks.add(@intFromPtr(fillable_map.ptr), page);
+    defer fill_marks.remove(@intFromPtr(fillable_map.ptr));
+    try t.expectError(error.ReadsFillingSlab, core.submit());
+    try core.sync();
+
+    // 3. Real `expert_io.importSlab` on Cooler sets `Store.fillable = true`.
+    const slab = try expert_io.PageSlab.create(t.allocator, page);
+    defer slab.destroy();
+    var payload: expert_io.ImportPayload = .{};
+    const imported = try expert_io.importSlab(slab, &.{16}, .float32, &payload, .{ .engine = true });
+    defer {
+        _ = mlx.mlx_array_free(imported.array);
+        core.sync() catch {};
+    }
+    const slab_t = core.of(imported.array);
+    try t.expect(slab_t.store.fillable);
+    const out_slab = try ops.unary(.negative, slab_t);
+    defer core.release(out_slab);
+    try t.expectEqual(@as(usize, 1), s.sched.pass_mapped.items.len);
+    fill_marks.add(@intFromPtr(slab.bytes.ptr), slab.bytes.len);
+    defer fill_marks.remove(@intFromPtr(slab.bytes.ptr));
+    try t.expectError(error.ReadsFillingSlab, core.submit());
+    try core.sync();
+}
+
+test "core: Tensor.row_contiguous cached flag matches computeRowContiguous across views, transposes, slices, broadcasts, and adopt" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const ops = @import("ops.zig");
+    try core.sync();
+
+    var data: [24]f32 = undefined;
+    for (&data, 0..) |*v, i| v.* = @floatFromInt(i);
+    const base = try core.fromHost(std.mem.sliceAsBytes(&data), .float32, &.{ 2, 3, 4 });
+    defer core.release(base);
+    try t.expect(base.row_contiguous);
+    try t.expectEqual(base.computeRowContiguous(), base.rowContiguous());
+
+    // Transpose swaps non-singleton axes -> non-contiguous.
+    const tr = try ops.transpose(base, &.{ 0, 2, 1 });
+    defer core.release(tr);
+    try t.expect(!tr.row_contiguous);
+    try t.expectEqual(tr.computeRowContiguous(), tr.rowContiguous());
+
+    // Double transpose restores row-contiguous layout.
+    const tr2 = try ops.transpose(tr, &.{ 0, 2, 1 });
+    defer core.release(tr2);
+    try t.expect(tr2.row_contiguous);
+    try t.expectEqual(tr2.computeRowContiguous(), tr2.rowContiguous());
+
+    // Stepped slice is non-contiguous; contiguous prefix slice along axis 0 stays contiguous.
+    const step_sl = try ops.slice(base, &.{ 0, 0, 0 }, &.{ 2, 3, 4 }, &.{ 1, 1, 2 });
+    defer core.release(step_sl);
+    try t.expect(!step_sl.row_contiguous);
+    try t.expectEqual(step_sl.computeRowContiguous(), step_sl.rowContiguous());
+
+    const row_sl = try ops.slice(base, &.{ 1, 0, 0 }, &.{ 2, 3, 4 }, &.{ 1, 1, 1 });
+    defer core.release(row_sl);
+    try t.expect(row_sl.row_contiguous);
+    try t.expectEqual(row_sl.computeRowContiguous(), row_sl.rowContiguous());
+
+    // Squeeze / expandDims preserve contiguity accurately on both contiguous and non-contiguous inputs.
+    const sq = try ops.squeeze(row_sl, &.{0});
+    defer core.release(sq);
+    try t.expect(sq.row_contiguous);
+    try t.expectEqual(sq.computeRowContiguous(), sq.rowContiguous());
+
+    const ex_nc = try ops.expandDims(tr, 1);
+    defer core.release(ex_nc);
+    try t.expect(!ex_nc.row_contiguous);
+    try t.expectEqual(ex_nc.computeRowContiguous(), ex_nc.rowContiguous());
+
+    // Broadcast to >1 along a stride-0 axis -> non-contiguous.
+    const one_row = try ops.slice(base, &.{ 0, 0, 0 }, &.{ 1, 1, 4 }, &.{ 1, 1, 1 });
+    defer core.release(one_row);
+    try t.expect(one_row.row_contiguous);
+    const bc = try ops.broadcastTo(one_row, &.{ 2, 3, 4 });
+    defer core.release(bc);
+    try t.expect(!bc.row_contiguous);
+    try t.expectEqual(bc.computeRowContiguous(), bc.rowContiguous());
+
+    // Reshape of non-contiguous view (viewStrides path and copy path) + reinterpret + astype.
+    const rsh_tr = try ops.reshape(tr, &.{ 2, 4, 3, 1 });
+    defer core.release(rsh_tr);
+    try t.expectEqual(rsh_tr.computeRowContiguous(), rsh_tr.rowContiguous());
+
+    const rsh_flat = try ops.reshape(tr, &.{24});
+    defer core.release(rsh_flat);
+    try t.expect(rsh_flat.row_contiguous);
+    try t.expectEqual(rsh_flat.computeRowContiguous(), rsh_flat.rowContiguous());
+
+    const ri = try ops.reinterpret(tr, .uint32);
+    defer core.release(ri);
+    try t.expect(ri.row_contiguous);
+    try t.expectEqual(ri.computeRowContiguous(), ri.rowContiguous());
+
+    const as_view = try ops.astype(tr, .float32);
+    defer core.release(as_view);
+    try t.expect(!as_view.row_contiguous);
+    try t.expectEqual(as_view.computeRowContiguous(), as_view.rowContiguous());
+
+    // `adopt` transfers `row_contiguous` from donor to receiver.
+    const holder = try ops.transpose(base, &.{ 0, 2, 1 });
+    defer core.release(holder);
+    try t.expect(!holder.row_contiguous);
+    const donor = try ops.contiguousCopy(holder);
+    try t.expect(donor.row_contiguous);
+    core.adopt(holder, donor);
+    try t.expect(holder.row_contiguous);
+    try t.expectEqual(holder.computeRowContiguous(), holder.rowContiguous());
 }

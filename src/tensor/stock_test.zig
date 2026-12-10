@@ -9390,3 +9390,90 @@ test "stock F1: Split-K NAX dense matmul and quantized gather NAX partial row/co
         try testing.expect(max_err <= 0.25);
     }
 }
+
+test "stock: StockKey packed u64 bijection has zero collisions across all kinds and forget invalidates fast cache" {
+    const a = testing.allocator;
+    var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer seen.deinit(a);
+
+    const record = struct {
+        fn put(map: *std.AutoHashMapUnmanaged(u64, void), alloc: std.mem.Allocator, k: u64) !void {
+            const gop = try map.getOrPut(alloc, k);
+            try testing.expect(!gop.found_existing);
+        }
+    }.put;
+
+    const dtypes = [_]core.Dtype{ .float16, .bfloat16, .float32, .int32, .uint32, .uint8, .bool_ };
+    // Norm / unary-stock families
+    for (dtypes) |d| {
+        const dc = stock.StockKey.dtypeCode(d);
+        for ([_]u1{ 0, 1 }) |looped| {
+            try record(&seen, a, (stock.StockKey.Norm{ .kind = .rms_norm, .dtype = dc, .f0 = looped }).bits());
+            try record(&seen, a, (stock.StockKey.Norm{ .kind = .layer_norm, .dtype = dc, .f0 = looped }).bits());
+            try record(&seen, a, (stock.StockKey.Norm{ .kind = .logsumexp_last, .dtype = dc, .f0 = looped }).bits());
+            for ([_]u1{ 0, 1 }) |prec| {
+                try record(&seen, a, (stock.StockKey.Norm{ .kind = .softmax_last, .dtype = dc, .f0 = looped, .f1 = prec }).bits());
+            }
+        }
+        try record(&seen, a, (stock.StockKey.Norm{ .kind = .depthwise_conv1d, .dtype = dc }).bits());
+        for ([_]u1{ 0, 1 }) |s| for ([_]u1{ 0, 1 }) |f| for ([_]u1{ 0, 1 }) |tr| {
+            try record(&seen, a, (stock.StockKey.Norm{ .kind = .rope, .dtype = dc, .f0 = s, .f1 = f, .f2 = tr }).bits());
+        };
+    }
+
+    // Quantized families
+    for ([_]u2{ 0, 1, 2 }) |mode| {
+        for ([_]core.Dtype{ .float16, .bfloat16, .float32 }) |d| {
+            const dc = stock.StockKey.dtypeCode(d);
+            for ([_]u8{ 32, 64, 128 }) |g| {
+                for ([_]u4{ 2, 3, 4, 6, 8 }) |b| {
+                    try record(&seen, a, (stock.StockKey.Quant{ .kind = .dequantize, .mode = mode, .dtype = dc, .group = g, .qbits = b }).bits());
+                    if (mode == 0) try record(&seen, a, (stock.StockKey.Quant{ .kind = .quantize, .dtype = dc, .group = g, .qbits = b }).bits());
+                    for ([_]u1{ 0, 1 }) |f0| {
+                        try record(&seen, a, (stock.StockKey.Quant{ .kind = .q_gather_qmv, .mode = mode, .dtype = dc, .group = g, .qbits = b, .f0 = f0 }).bits());
+                        try record(&seen, a, (stock.StockKey.Quant{ .kind = .q_qmm_splitk, .mode = mode, .dtype = dc, .group = g, .qbits = b, .f0 = f0 }).bits());
+                        for ([_]u1{ 0, 1 }) |f1| {
+                            try record(&seen, a, (stock.StockKey.Quant{ .kind = .q_qmv, .mode = mode, .dtype = dc, .group = g, .qbits = b, .f0 = f0, .f1 = f1 }).bits());
+                            try record(&seen, a, (stock.StockKey.Quant{ .kind = .q_qmm, .mode = mode, .dtype = dc, .group = g, .qbits = b, .f0 = f0, .f1 = f1 }).bits());
+                            try record(&seen, a, (stock.StockKey.Quant{ .kind = .q_qmm_nax, .mode = mode, .dtype = dc, .group = g, .qbits = b, .a = 32, .f0 = f0, .f1 = f1 }).bits());
+                            try record(&seen, a, (stock.StockKey.Quant{ .kind = .q_qmm_nax, .mode = mode, .dtype = dc, .group = g, .qbits = b, .a = 64, .f0 = f0, .f1 = f1 }).bits());
+                        }
+                    }
+                    try record(&seen, a, (stock.StockKey.QmvQuad{ .mode = mode, .dtype = dc, .group = g, .qbits = b, .k = 128, .batched = 0 }).bits());
+                    try record(&seen, a, (stock.StockKey.QmvQuad{ .mode = mode, .dtype = dc, .group = g, .qbits = b, .k = 256, .batched = 1 }).bits());
+                    try record(&seen, a, (stock.StockKey.GatherQmmRhs{ .mode = mode, .nax = 1, .dtype = dc, .group = g, .qbits = b, .bm = 32, .bn = 64, .bk = 64, .wm = 2, .wn = 2, .align_n = 1, .align_k = 1 }).bits());
+                    try record(&seen, a, (stock.StockKey.GatherQmmRhs{ .mode = mode, .nax = 1, .dtype = dc, .group = g, .qbits = b, .bm = 64, .bn = 64, .bk = 64, .wm = 2, .wn = 2, .align_n = 0, .align_k = 1 }).bits());
+                }
+            }
+        }
+    }
+
+    // Matmul SteelTile with bk=512 (verifies u10 bk field has no truncation vs bk=256).
+    const k_bk256 = (stock.StockKey.SteelTile{ .kind = .mm_fused, .nax = 1, .a_t = 0, .b_t = 1, .dtype = stock.StockKey.dtypeCode(.bfloat16), .bm = 64, .bn = 128, .bk = 256, .wm = 2, .wn = 4, .f0 = 0, .f1 = 1, .f2 = 1, .f3 = 1 }).bits();
+    const k_bk512 = (stock.StockKey.SteelTile{ .kind = .mm_fused, .nax = 1, .a_t = 0, .b_t = 1, .dtype = stock.StockKey.dtypeCode(.bfloat16), .bm = 64, .bn = 128, .bk = 512, .wm = 2, .wn = 4, .f0 = 0, .f1 = 1, .f2 = 1, .f3 = 1 }).bits();
+    try record(&seen, a, k_bk256);
+    try record(&seen, a, k_bk512);
+
+    // OpsElem distinct tags & modes
+    for (0..47) |tag_id| {
+        for (0..11) |m| {
+            try record(&seen, a, (stock.StockKey.OpsElem{
+                .tag_id = @intCast(tag_id),
+                .mode = @intCast(m),
+                .n_in = 2,
+                .in0 = stock.StockKey.dtypeCode(.bfloat16),
+                .in1 = stock.StockKey.dtypeCode(.bfloat16),
+                .in2 = 0,
+                .out = stock.StockKey.dtypeCode(.bfloat16),
+            }).bits());
+        }
+    }
+
+    // Verify `fast_pipelines` hit + `stock.forget` invalidation on a synthetic sentinel key.
+    const test_key = (stock.StockKey.Norm{ .kind = .rms_norm, .dtype = 15, .f0 = 1, .f1 = 1, .f2 = 1 }).bits();
+    const fake_pipe: metal.Pipeline = .{ .raw = @ptrFromInt(0x1234), .max_threads = 256 };
+    stock.putFast(test_key, fake_pipe);
+    try testing.expectEqual(fake_pipe, stock.lookupFast(test_key).?);
+    stock.forget("__nonexistent_forget_test_key__");
+    try testing.expectEqual(@as(?metal.Pipeline, null), stock.lookupFast(test_key));
+}

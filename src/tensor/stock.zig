@@ -18,6 +18,230 @@ const gpa = std.heap.c_allocator;
 
 var library: ?metal.Library = null;
 var pipelines: std.StringHashMapUnmanaged(metal.Pipeline) = .empty;
+/// Fast O(1) lookup table keyed by bijective `packed struct(u64)` keys (`StockKey`),
+/// avoiding per-dispatch `std.fmt.bufPrint` and `StringHashMapUnmanaged` lookups on hot paths.
+var fast_pipelines: std.AutoHashMapUnmanaged(u64, metal.Pipeline) = .empty;
+
+/// Discriminant for every stock/ops/quantized/matmul pipeline family cached in `fast_pipelines`.
+pub const StockKind = enum(u8) {
+    rms_norm = 1,
+    layer_norm = 2,
+    softmax_last = 3,
+    logsumexp_last = 4,
+    depthwise_conv1d = 5,
+    rope = 6,
+    dequantize = 7,
+    quantize = 8,
+
+    ops_elem = 9,
+    ops_copy_into = 10,
+    ops_reduce = 11,
+    ops_width_special = 12,
+    ops_indexed = 13,
+
+    q_gather_qmv = 14,
+    q_gather_qmm_rhs = 15,
+    q_gather_mm_offsets = 16,
+    q_qmv_quad = 17,
+    q_qmv = 18,
+    q_qmv_wide = 19,
+    q_qmm_splitk_nax = 20,
+    q_qmm_splitk = 21,
+    q_qmm_nax = 22,
+    q_qmm = 23,
+
+    mm_dot = 24,
+    mm_gemv_wide = 25,
+    mm_gemv = 26,
+    mm_fused = 27,
+    mm_splitk_accum = 28,
+    mm_splitk = 29,
+    mm_splitk_nax = 30,
+};
+
+/// Bijective `packed struct(u64)` pipeline cache keys for stock, ops, quantized, and matmul dispatches.
+pub const StockKey = struct {
+    comptime {
+        for (std.enums.values(Dtype)) |v| {
+            if (@backingInt(v) < 0 or @backingInt(v) > std.math.maxInt(u4))
+                @compileError("Dtype enum value exceeds u4 in StockKey");
+        }
+        std.debug.assert(@bitSizeOf(Norm) == 64);
+        std.debug.assert(@bitSizeOf(Quant) == 64);
+        std.debug.assert(@bitSizeOf(QmvQuad) == 64);
+        std.debug.assert(@bitSizeOf(GatherQmmRhs) == 64);
+        std.debug.assert(@bitSizeOf(OpsElem) == 64);
+        std.debug.assert(@bitSizeOf(OpsSimple) == 64);
+        std.debug.assert(@bitSizeOf(GemvWide) == 64);
+        std.debug.assert(@bitSizeOf(Gemv) == 64);
+        std.debug.assert(@bitSizeOf(SteelTile) == 64);
+    }
+
+    pub inline fn dtypeCode(d: Dtype) u4 {
+        return @intCast(@backingInt(d));
+    }
+
+    pub const Norm = packed struct(u64) {
+        kind: StockKind,
+        dtype: u4,
+        f0: u1 = 0,
+        f1: u1 = 0,
+        f2: u1 = 0,
+        _pad: u49 = 0,
+
+        pub inline fn bits(self: Norm) u64 {
+            return @bitCast(self);
+        }
+    };
+
+    pub const Quant = packed struct(u64) {
+        kind: StockKind,
+        mode: u2 = 0,
+        dtype: u4,
+        group: u8,
+        qbits: u4,
+        a: u8 = 0,
+        b: u8 = 0,
+        f0: u1 = 0,
+        f1: u1 = 0,
+        _pad: u20 = 0,
+
+        pub inline fn bits(self: Quant) u64 {
+            return @bitCast(self);
+        }
+    };
+
+    pub const QmvQuad = packed struct(u64) {
+        kind: StockKind = .q_qmv_quad,
+        mode: u2,
+        dtype: u4,
+        group: u8,
+        qbits: u4,
+        k: u32,
+        batched: u1,
+        _pad: u5 = 0,
+
+        pub inline fn bits(self: QmvQuad) u64 {
+            return @bitCast(self);
+        }
+    };
+
+    pub const GatherQmmRhs = packed struct(u64) {
+        kind: StockKind = .q_gather_qmm_rhs,
+        mode: u2,
+        nax: u1,
+        dtype: u4,
+        group: u8,
+        qbits: u4,
+        bm: u8,
+        bn: u8,
+        bk: u8,
+        wm: u4,
+        wn: u4,
+        align_n: u1,
+        align_k: u1,
+        _pad: u3 = 0,
+
+        pub inline fn bits(self: GatherQmmRhs) u64 {
+            return @bitCast(self);
+        }
+    };
+
+    pub const OpsElem = packed struct(u64) {
+        kind: StockKind = .ops_elem,
+        tag_id: u8,
+        mode: u4,
+        n_in: u2,
+        in0: u4,
+        in1: u4,
+        in2: u4,
+        out: u4,
+        _pad: u26 = 0,
+
+        pub inline fn bits(self: OpsElem) u64 {
+            return @bitCast(self);
+        }
+    };
+
+    pub const OpsSimple = packed struct(u64) {
+        kind: StockKind,
+        sub: u4 = 0,
+        a: u8 = 0,
+        b: u8 = 0,
+        _pad: u36 = 0,
+
+        pub inline fn bits(self: OpsSimple) u64 {
+            return @bitCast(self);
+        }
+    };
+
+    pub const GemvWide = packed struct(u64) {
+        kind: StockKind,
+        dtype: u4 = 0,
+        lanes: u8 = 0,
+        vecs: u8 = 0,
+        has_batch: u1 = 0,
+        _pad: u35 = 0,
+
+        pub inline fn bits(self: GemvWide) u64 {
+            return @bitCast(self);
+        }
+    };
+
+    pub const Gemv = packed struct(u64) {
+        kind: StockKind = .mm_gemv,
+        transpose_mat: u1,
+        dtype: u4,
+        bm: u8,
+        bn: u8,
+        sm: u8,
+        sn: u8,
+        tm: u4,
+        tn: u4,
+        nc: u1,
+        _pad: u10 = 0,
+
+        pub inline fn bits(self: Gemv) u64 {
+            return @bitCast(self);
+        }
+    };
+
+    pub const SteelTile = packed struct(u64) {
+        kind: StockKind,
+        nax: u1 = 0,
+        a_t: u1,
+        b_t: u1,
+        dtype: u4,
+        bm: u9,
+        bn: u9,
+        bk: u10,
+        wm: u4,
+        wn: u4,
+        f0: u1 = 0,
+        f1: u1 = 0,
+        f2: u1 = 0,
+        f3: u1 = 0,
+        _pad: u9 = 0,
+
+        pub inline fn bits(self: SteelTile) u64 {
+            return @bitCast(self);
+        }
+    };
+};
+
+/// Fast O(1) lookup by packed `u64` key; returns `null` on cold miss or when parallel recipe noting is active.
+pub inline fn lookupFast(key: u64) ?metal.Pipeline {
+    if (core.dryNoPipeline()) return core.dry_pipeline;
+    if (noting != null) return null;
+    if (fast_pipelines.get(key)) |p| return if (core.dryOn()) core.dry_pipeline else p;
+    return null;
+}
+
+/// Inserts a resolved pipeline into `fast_pipelines` (never caches dry pipelines or recipes being noted).
+pub fn putFast(key: u64, p: metal.Pipeline) void {
+    if (noting != null or core.dryOn()) return;
+    fast_pipelines.put(gpa, key, p) catch {};
+}
 
 /// This process's `sushi.metallib` (`metallib_path.forThisProcess`). A binary without one beside it says where it looked.
 pub fn metallibPath(buf: []u8) Error![:0]const u8 {
@@ -85,6 +309,7 @@ pub fn has(name: []const u8) bool {
 /// pipeline keeps it.
 pub fn forget(name: []const u8) void {
     _ = pipelines.remove(name);
+    fast_pipelines.clearRetainingCapacity();
     registry.forgetStock(name);
 }
 
@@ -222,9 +447,14 @@ pub fn rmsNorm(x_in: *Tensor, w: *Tensor, eps: f32) Error!*Tensor {
     if (x.size() == 0) return out;
     const axis: u32 = @intCast(x.shape[x.ndim - 1]);
     const rows = x.size() / axis;
-    var buf: [64]u8 = undefined;
     const looped = axis > rms_looped_limit;
-    const k = try kernel(try named(&buf, "rms{s}{s}", .{ if (looped) "_looped" else "", try typeName(x.dtype) }));
+    const key = (StockKey.Norm{ .kind = .rms_norm, .dtype = StockKey.dtypeCode(x.dtype), .f0 = @intFromBool(looped) }).bits();
+    const k = lookupFast(key) orelse blk: {
+        var buf: [64]u8 = undefined;
+        const made = try kernel(try named(&buf, "rms{s}{s}", .{ if (looped) "_looped" else "", try typeName(x.dtype) }));
+        putFast(key, made);
+        break :blk made;
+    };
     const group = if (looped) k.max_threads else 32 * ((((axis + rms_reads - 1) / rms_reads) + 31) / 32);
     if (group > k.max_threads) return error.TensorShape;
     const p = try core.pass();
@@ -254,9 +484,14 @@ pub fn layerNorm(x_in: *Tensor, w: *Tensor, b: *Tensor, eps: f32) Error!*Tensor 
     if (x.size() == 0) return out;
     const axis: u32 = @intCast(x.shape[x.ndim - 1]);
     const rows = x.size() / axis;
-    var buf: [64]u8 = undefined;
     const looped = axis > ln_looped_limit;
-    const k = try kernel(try named(&buf, "layer_norm{s}{s}", .{ if (looped) "_looped" else "", try typeName(x.dtype) }));
+    const key = (StockKey.Norm{ .kind = .layer_norm, .dtype = StockKey.dtypeCode(x.dtype), .f0 = @intFromBool(looped) }).bits();
+    const k = lookupFast(key) orelse blk: {
+        var buf: [64]u8 = undefined;
+        const made = try kernel(try named(&buf, "layer_norm{s}{s}", .{ if (looped) "_looped" else "", try typeName(x.dtype) }));
+        putFast(key, made);
+        break :blk made;
+    };
     const group = if (looped) k.max_threads else 32 * ((((axis + ln_reads - 1) / ln_reads) + 31) / 32);
     if (group > k.max_threads) return core.refusing("a layer norm wider than the pipeline's threadgroup", error.TensorUnsupported);
     const p = try core.pass();
@@ -286,9 +521,15 @@ pub fn softmaxLast(x_in: *Tensor, precise: bool) Error!*Tensor {
     const axis: usize = @intCast(x.shape[x.ndim - 1]);
     if (x.size() == 0) return out;
     const rows = x.size() / axis;
-    var buf: [64]u8 = undefined;
     const looped = axis > softmax_looped_limit;
-    const k = try kernel(try named(&buf, "{s}softmax_{s}{s}", .{ if (looped) "looped_" else "block_", if (x.dtype != .float32 and precise) "precise_" else "", try typeName(x.dtype) }));
+    const use_precise = x.dtype != .float32 and precise;
+    const key = (StockKey.Norm{ .kind = .softmax_last, .dtype = StockKey.dtypeCode(x.dtype), .f0 = @intFromBool(looped), .f1 = @intFromBool(use_precise) }).bits();
+    const k = lookupFast(key) orelse blk: {
+        var buf: [64]u8 = undefined;
+        const made = try kernel(try named(&buf, "{s}softmax_{s}{s}", .{ if (looped) "looped_" else "block_", if (use_precise) "precise_" else "", try typeName(x.dtype) }));
+        putFast(key, made);
+        break :blk made;
+    };
     const group = if (looped) k.max_threads else 32 * ((((axis + softmax_reads - 1) / softmax_reads) + 31) / 32);
     if (group > k.max_threads) return error.TensorShape;
     const p = try core.pass();
@@ -315,12 +556,17 @@ pub fn logsumexpLast(x_in: *Tensor, keepdims: bool) Error!*Tensor {
     var shape: [core.max_dims]c_int = undefined;
     @memcpy(shape[0..x.ndim], x.dims());
     shape[x.ndim - 1] = 1;
-    const out = try core.fresh(x.dtype, shape[0 .. if (keepdims) x.ndim else x.ndim - 1]);
+    const out = try core.fresh(x.dtype, shape[0..if (keepdims) x.ndim else x.ndim - 1]);
     errdefer core.release(out);
     const rows = x.size() / axis;
-    var buf: [64]u8 = undefined;
     const looped = axis > logsumexp_looped_limit;
-    const k = try kernel(try named(&buf, "{s}logsumexp_{s}", .{ if (looped) "looped_" else "block_", try typeName(x.dtype) }));
+    const key = (StockKey.Norm{ .kind = .logsumexp_last, .dtype = StockKey.dtypeCode(x.dtype), .f0 = @intFromBool(looped) }).bits();
+    const k = lookupFast(key) orelse blk: {
+        var buf: [64]u8 = undefined;
+        const made = try kernel(try named(&buf, "{s}logsumexp_{s}", .{ if (looped) "looped_" else "block_", try typeName(x.dtype) }));
+        putFast(key, made);
+        break :blk made;
+    };
     const group = if (looped) k.max_threads else 32 * ((((axis + softmax_reads - 1) / softmax_reads) + 31) / 32);
     if (group > k.max_threads) return error.TensorShape;
     const p = try core.pass();
@@ -375,8 +621,13 @@ pub fn depthwiseConv1d(in_pre: *Tensor, w_pre: *Tensor) Error!*Tensor {
     errdefer core.release(out);
     if (out.size() == 0) return out;
     if (in.size() > std.math.maxInt(i32)) return core.refusing("a conv1d input past int32 elements", error.TensorUnsupported);
-    var buf: [64]u8 = undefined;
-    const k = try kernel(try named(&buf, "depthwise_conv_1d_{s}", .{try typeName(in.dtype)}));
+    const key = (StockKey.Norm{ .kind = .depthwise_conv1d, .dtype = StockKey.dtypeCode(in.dtype) }).bits();
+    const k = lookupFast(key) orelse blk: {
+        var buf: [64]u8 = undefined;
+        const made = try kernel(try named(&buf, "depthwise_conv_1d_{s}", .{try typeName(in.dtype)}));
+        putFast(key, made);
+        break :blk made;
+    };
     const strides = [4]i32{ @intCast(in.strides[0]), @intCast(in.strides[1]), @intCast(in.strides[2]), @intCast(in.strides[1]) };
     const p = try core.pass();
     p.pipeline(k);
@@ -424,11 +675,22 @@ pub fn rope(x: *Tensor, dims: usize, traditional: bool, base: f32, scale: f32, o
     const mat: i64 = @intCast(seq * width);
     const strides = [3]i64{ mat, @intCast(src.strides[nd - 2]), @intCast(src.strides[nd - 1]) };
     const out_strides = [3]i64{ mat, @intCast(out.strides[nd - 2]), @intCast(out.strides[nd - 1]) };
-    var buf: [64]u8 = undefined;
-    const name = try named(&buf, "rope_{s}{s}{s}", .{ if (single) "single_" else "", if (freqs_in != null) "freqs_" else "", try typeName(x.dtype) });
-    var hbuf: [96]u8 = undefined;
-    const hash = try named(&hbuf, "{s}_{s}", .{ name, if (traditional) "traditional_" else "" });
-    const k = try kernelFlags(name, hash, &.{ .{ .index = 1, .value = true }, .{ .index = 2, .value = traditional }, .{ .index = 3, .value = false } });
+    const key = (StockKey.Norm{
+        .kind = .rope,
+        .dtype = StockKey.dtypeCode(x.dtype),
+        .f0 = @intFromBool(single),
+        .f1 = @intFromBool(freqs_in != null),
+        .f2 = @intFromBool(traditional),
+    }).bits();
+    const k = lookupFast(key) orelse blk: {
+        var buf: [64]u8 = undefined;
+        const name = try named(&buf, "rope_{s}{s}{s}", .{ if (single) "single_" else "", if (freqs_in != null) "freqs_" else "", try typeName(x.dtype) });
+        var hbuf: [96]u8 = undefined;
+        const hash = try named(&hbuf, "{s}_{s}", .{ name, if (traditional) "traditional_" else "" });
+        const made = try kernelFlags(name, hash, &.{ .{ .index = 1, .value = true }, .{ .index = 2, .value = traditional }, .{ .index = 3, .value = false } });
+        putFast(key, made);
+        break :blk made;
+    };
     const freqs = if (freqs_in) |f| try ops.astype(f, .float32) else null;
     defer if (freqs) |f| core.release(f);
     const p = try core.pass();
@@ -485,8 +747,13 @@ pub fn dilatedDepthwiseConv1d(in_pre: *Tensor, w_pre: *Tensor, dilation: usize) 
     if (in.size() > std.math.maxInt(i32) or n * tout > std.math.maxInt(i32)) return core.refusing("a conv1d past int32 elements", error.TensorUnsupported);
     const step = std.math.mul(usize, in.strides[1], dilation) catch return error.TensorShape;
     if (step > std.math.maxInt(i32)) return core.refusing("a conv1d dilation stride past int32", error.TensorUnsupported);
-    var buf: [64]u8 = undefined;
-    const kern = try kernel(try named(&buf, "depthwise_conv_1d_{s}", .{try typeName(in.dtype)}));
+    const key = (StockKey.Norm{ .kind = .depthwise_conv1d, .dtype = StockKey.dtypeCode(in.dtype) }).bits();
+    const kern = lookupFast(key) orelse blk: {
+        var buf: [64]u8 = undefined;
+        const made = try kernel(try named(&buf, "depthwise_conv_1d_{s}", .{try typeName(in.dtype)}));
+        putFast(key, made);
+        break :blk made;
+    };
     const strides = [4]i32{ @intCast(in.strides[0]), @intCast(in.strides[1]), @intCast(in.strides[2]), @intCast(step) };
     const p = try core.pass();
     p.pipeline(kern);
@@ -544,26 +811,40 @@ pub fn dequantize(w_in: *Tensor, scales_in: *Tensor, biases_in: ?*Tensor, group:
     const scales = try ops.contiguous(scales_in);
     defer core.release(scales);
     const kernel_type = if (mode == .affine) scales.dtype else out_type;
-    const ct = try cType(kernel_type);
-    var fn_buf: [64]u8 = undefined;
-    var buf: [96]u8 = undefined;
-    const k = if (mode == .affine)
-        try kernelConstants(
-            try named(&fn_buf, "affine_dequantize_fc_{s}", .{ct}),
-            try named(&buf, "affine_dequantize_{s}_gs_{d}_b_{d}", .{ ct, group, bits }),
-            &.{},
-            &.{
-                .{ .index = affine_fc_group, .value = @intCast(group) },
-                .{ .index = affine_fc_bits, .value = @intCast(bits) },
-            },
-        )
+    const fast_key: ?u64 = if (group <= std.math.maxInt(u8) and bits <= std.math.maxInt(u4))
+        (StockKey.Quant{
+            .kind = .dequantize,
+            .mode = @backingInt(mode),
+            .dtype = StockKey.dtypeCode(kernel_type),
+            .group = @intCast(group),
+            .qbits = @intCast(bits),
+        }).bits()
     else
-        try kernelConstants(
-            try named(&fn_buf, "fp_dequantize_fc_{s}", .{ct}),
-            try named(&buf, "{s}_dequantize_{s}_gs_{d}_b_{d}_hgs_false", .{ @tagName(mode), ct, group, bits }),
-            &.{},
-            &.{.{ .index = affine_fc_bits, .value = @intCast(bits) }},
-        );
+        null;
+    const k = (if (fast_key) |fk| lookupFast(fk) else null) orelse blk: {
+        const ct = try cType(kernel_type);
+        var fn_buf: [64]u8 = undefined;
+        var buf: [96]u8 = undefined;
+        const made = if (mode == .affine)
+            try kernelConstants(
+                try named(&fn_buf, "affine_dequantize_fc_{s}", .{ct}),
+                try named(&buf, "affine_dequantize_{s}_gs_{d}_b_{d}", .{ ct, group, bits }),
+                &.{},
+                &.{
+                    .{ .index = affine_fc_group, .value = @intCast(group) },
+                    .{ .index = affine_fc_bits, .value = @intCast(bits) },
+                },
+            )
+        else
+            try kernelConstants(
+                try named(&fn_buf, "fp_dequantize_fc_{s}", .{ct}),
+                try named(&buf, "{s}_dequantize_{s}_gs_{d}_b_{d}_hgs_false", .{ @tagName(mode), ct, group, bits }),
+                &.{},
+                &.{.{ .index = affine_fc_bits, .value = @intCast(bits) }},
+            );
+        if (fast_key) |fk| putFast(fk, made);
+        break :blk made;
+    };
     const out = try core.fresh(kernel_type, shape[0..w_in.ndim]);
     errdefer core.release(out);
     const packs: usize = if (bits == 3 or bits == 5) 8 else if (bits == 6) 4 else 8 / bits;
@@ -602,18 +883,28 @@ pub fn quantize(w_in: *Tensor, group: usize, bits: usize) Error![3]*Tensor {
     if (width == 0 or width % group != 0 or (width * bits) % 32 != 0) return error.TensorShape;
     const w = try ops.contiguous(w_in);
     defer core.release(w);
-    const ct = try cType(w.dtype);
-    var fn_buf: [64]u8 = undefined;
-    var buf: [96]u8 = undefined;
-    const k = try kernelConstants(
-        try named(&fn_buf, "affine_quantize_fc_{s}", .{ct}),
-        try named(&buf, "affine_quantize_{s}_gs_{d}_b_{d}", .{ ct, group, bits }),
-        &.{},
-        &.{
-            .{ .index = affine_fc_group, .value = @intCast(group) },
-            .{ .index = affine_fc_bits, .value = @intCast(bits) },
-        },
-    );
+    const key = (StockKey.Quant{
+        .kind = .quantize,
+        .dtype = StockKey.dtypeCode(w.dtype),
+        .group = @intCast(group),
+        .qbits = @intCast(bits),
+    }).bits();
+    const k = lookupFast(key) orelse blk: {
+        const ct = try cType(w.dtype);
+        var fn_buf: [64]u8 = undefined;
+        var buf: [96]u8 = undefined;
+        const made = try kernelConstants(
+            try named(&fn_buf, "affine_quantize_fc_{s}", .{ct}),
+            try named(&buf, "affine_quantize_{s}_gs_{d}_b_{d}", .{ ct, group, bits }),
+            &.{},
+            &.{
+                .{ .index = affine_fc_group, .value = @intCast(group) },
+                .{ .index = affine_fc_bits, .value = @intCast(bits) },
+            },
+        );
+        putFast(key, made);
+        break :blk made;
+    };
     var shape: [core.max_dims]c_int = undefined;
     @memcpy(shape[0..w.ndim], w.dims());
     shape[last] = @intCast(width * bits / 32);
@@ -657,8 +948,6 @@ pub fn log1p(x: *Tensor) Error!*Tensor {
 pub fn sign(x: *Tensor) Error!*Tensor {
     return ops.unary(.sign, x);
 }
-
-
 
 /// Test-only hooks for `src/tensor/stock_test.zig`; empty in non-test builds so private pipeline installation stays hidden.
 pub const test_hooks = if (@import("builtin").is_test) struct {

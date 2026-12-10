@@ -181,6 +181,9 @@ pub const Store = struct {
     escaped: bool = false,
     /// Every byte is zero: the buffer is new from the device and nothing has written it (`takeZero`).
     known_zero: bool = false,
+    /// True ONLY for streaming `PageSlab` mappings whose bytes may be asynchronously overwritten by `fill_marks`.
+    /// Immutable static model weights leave this `false` so `Scheduler.bindBuffer` skips `pass_mapped` tracking.
+    fillable: bool = false,
     /// Highest RDMA sequence reading from or writing into this store.
     rdma: StoreFences = .{},
 
@@ -231,6 +234,8 @@ pub const Tensor = struct {
     pending: ?*Pending = null,
     /// False once released: the box waits for its next tensor, and a second release of the same handle is refused.
     live: bool = true,
+    /// Cached result of `computeRowContiguous()`, maintained at construction and every shape/stride mutation.
+    row_contiguous: bool = true,
 
     pub fn dims(t: *const Tensor) []const c_int {
         return t.shape[0..t.ndim];
@@ -262,7 +267,7 @@ pub const Tensor = struct {
         return false;
     }
 
-    pub fn rowContiguous(t: *const Tensor) bool {
+    pub fn computeRowContiguous(t: *const Tensor) bool {
         var want: usize = 1;
         var axis: usize = t.ndim;
         while (axis > 0) {
@@ -271,6 +276,15 @@ pub const Tensor = struct {
             want *= @intCast(t.shape[axis]);
         }
         return true;
+    }
+
+    pub fn refreshRowContiguous(t: *Tensor) void {
+        t.row_contiguous = t.computeRowContiguous();
+    }
+
+    pub inline fn rowContiguous(t: *const Tensor) bool {
+        std.debug.assert(t.row_contiguous == t.computeRowContiguous());
+        return t.row_contiguous;
     }
 
     pub fn setShape(t: *Tensor, shape: []const c_int) Error!void {
@@ -285,6 +299,7 @@ pub const Tensor = struct {
             t.strides[axis] = stride;
             stride = std.math.mul(usize, stride, @intCast(shape[axis])) catch return error.TensorShape;
         }
+        t.row_contiguous = true;
     }
 };
 
@@ -533,6 +548,7 @@ pub const MappedStorage = struct {
         payload: ?*anyopaque,
         release_fn: MappedRelease,
         aliased: bool,
+        fillable: bool,
     ) Error!*Tensor {
         const t = try boxes.box();
         errdefer boxes.unbox(t);
@@ -545,7 +561,7 @@ pub const MappedStorage = struct {
         errdefer gpa.destroy(store);
         const buffer = try (try metal.device()).wrap(ptr, len);
         const aliased_metal: ?u64 = if (aliased) @as(u64, @intCast(buffer.allocatedSize())) else null;
-        store.* = .{ .buffer = buffer, .at = 0, .ptr = ptr, .len = len, .origin = .{ .mapped = .{
+        store.* = .{ .buffer = buffer, .at = 0, .ptr = ptr, .len = len, .fillable = fillable, .origin = .{ .mapped = .{
             .payload = payload,
             .release = release_fn,
             .aliased_metal = aliased_metal,
@@ -775,6 +791,7 @@ pub const MappedStorage = struct {
         try t.setShape(dims);
         const strides = mlx.mlx_array_strides(a);
         for (0..t.ndim) |axis| t.strides[axis] = strides[axis];
+        t.refreshRowContiguous();
         t.dtype = dtype;
         t.offset = 0;
         var kept = mlx.mlx_array_new();

@@ -776,6 +776,14 @@ const DispatchSets = struct {
     }
 };
 
+pub const PassFlags = packed struct(u8) {
+    dry_on: bool = false,
+    kernel_prof_on: bool = false,
+    recording_on: bool = false,
+    doubling_on: bool = false,
+    _pad: u4 = 0,
+};
+
 pub const Scheduler = struct {
     const RetiringFence = struct {
         fence: metal.Fence,
@@ -785,6 +793,10 @@ pub const Scheduler = struct {
     const max_retiring_fences = 512;
 
     pass: ?metal.Pass = null,
+    /// Pass-scoped flags latched once per `core.pass()` so hot `bind`/`dispatch` calls avoid re-reading globals.
+    pass_flags: PassFlags = .{},
+    /// True only when an RDMA transport is configured (or RDMA fences were recorded), skipping per-bind RDMA checks on single-node.
+    rdma_active: bool = false,
     /// True while `commitPassWithSignal` holds an uncommitted `open` pass off `self.pass`,
     /// so its nested `waitFor` defers `take_back_fn` until `open` is committed or discarded.
     committing_open: bool = false,
@@ -994,6 +1006,7 @@ pub const Scheduler = struct {
     /// The open pass, begun now if none is. Work encoded while the GPU has none of ours to run is handed over early,
     /// in steps that double, so the GPU starts on a draft or a layer while the host still builds the rest of it.
     pub fn openPass(self: *Scheduler, env: ExecEnv, kernel_prof_on: bool) Error!metal.Pass {
+        self.rdma_active = env.rdma_cfg != null;
         if (self.pass) |open| {
             if (self.next_in.count() == 0 and self.next_out.count() == 0) {
                 if (kernel_prof_on and self.pass_dispatches > 0) {
@@ -1085,16 +1098,19 @@ pub const Scheduler = struct {
     fn bindBuffer(self: *Scheduler, p: metal.Pass, t: *const Tensor, index: usize, arena_tail_range: ?Range) void {
         if (t.store.origin == .dry or t.store.dry_written) @panic("engine: a real dispatch binds a store a dry recording made or wrote: reset the state it ran on");
         if (t.store.escaped) @panic("engine: a dispatch binds an arena store its execution left alive: its bytes are another execution's");
-        const written = t.store.rdma.get().write_seq;
-        if (written > self.rdma.gpu_waited_rdma) {
-            self.rdma.pass_wait_rdma = @max(self.rdma.pass_wait_rdma, written);
+        if (self.rdma_active) {
+            @branchHint(.unlikely);
+            const written = t.store.rdma.get().write_seq;
+            if (written > self.rdma.gpu_waited_rdma) {
+                self.rdma.pass_wait_rdma = @max(self.rdma.pass_wait_rdma, written);
+            }
         }
         t.store.seq = self.seq;
         if (t.store.bind_seq != self.seq) {
             t.store.bind_seq = self.seq;
             self.pass_binds.append(gpa, t.store) catch @panic("engine: out of memory tracking a pass");
         }
-        if (t.store.origin == .mapped) {
+        if (t.store.fillable) {
             self.appendPassMapped(@intFromPtr(t.store.ptr) + t.offset, t.reach());
         } else if (arena_tail_range) |range| {
             self.appendPassMapped(range.ptr, range.len);
@@ -1481,6 +1497,7 @@ pub const Scheduler = struct {
     /// the host (`hostRead`, e.g. wide prefill tensors larger than `stage_slot_bytes`) so GPU
     /// consumers of `dst` and scratch reuse of `src` still synchronize via `fence_wait`.
     pub fn recordHostSyncedRdma(self: *Scheduler, src: *const Tensor, dst: *Tensor, rdma_seq: u64) void {
+        self.rdma_active = true;
         const src_marks = src.store.rdma.update();
         const dst_marks = dst.store.rdma.update();
         src_marks.read_seq = @max(src_marks.read_seq, rdma_seq);
@@ -2860,6 +2877,7 @@ test "RdmaSync.stageSlice enforces size/alignment bounds and Scheduler.recordHos
     var strided_t = src_t;
     strided_t.shape[0] = 16;
     strided_t.strides[0] = 2;
+    strided_t.refreshRowContiguous();
     try t.expectEqual(@as(?RdmaSync.StageSlice, null), rs.stageSlice(&strided_t, 5));
     var rows_t = src_t;
     rows_t.ndim = 2;
@@ -2867,8 +2885,10 @@ test "RdmaSync.stageSlice enforces size/alignment bounds and Scheduler.recordHos
     rows_t.shape[1] = 4;
     rows_t.strides[0] = 8; // row stride wider than the inner dim
     rows_t.strides[1] = 1;
+    rows_t.refreshRowContiguous();
     try t.expectEqual(@as(?RdmaSync.StageSlice, null), rs.stageSlice(&rows_t, 5));
     rows_t.strides[0] = 4; // dense rows are fine
+    rows_t.refreshRowContiguous();
     try t.expect(rs.stageSlice(&rows_t, 5) != null);
 
     // A slot size that is not a multiple of 4 or a misaligned staging base is rejected.
