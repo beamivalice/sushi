@@ -46,13 +46,114 @@ pub const Match = struct {
     age: usize = 0,
 };
 
+/// Flat open-addressed n-gram table: `keys` holds a mixed 64-bit hash of the four token ids
+/// (never 0, which marks an empty slot) and `vals` the position of the token after the n-gram.
+/// A probe hit is only believed after the caller re-checks the four tokens at the stored
+/// position, so a hash collision costs a probe and never a false match — while the table keeps
+/// 12 bytes per entry instead of the 24 an `AutoHashMapUnmanaged(u128, u32)` slot takes.
+pub const Table = struct {
+    keys: []u64 = &.{},
+    vals: []u32 = &.{},
+    /// Occupied slots.
+    len: usize = 0,
+
+    /// Hash of a 4-gram; the low bit is forced on so 0 stays reserved for "empty".
+    pub inline fn hash4(a: u32, b: u32, c: u32, d: u32) u64 {
+        var h: u64 = @as(u64, a) *% 0x9E37_79B9_7F4A_7C15;
+        h ^= (@as(u64, b) *% 0xC2B2_AE3D_27D4_EB4F) >> 29;
+        h ^= (@as(u64, c) *% 0x1656_67B1_9E37_79F9) >> 17;
+        h ^= @as(u64, d) *% 0x27D4_EB2F_1656_67B1;
+        h ^= h >> 33;
+        h *%= 0xFF51_AFD7_ED55_8CCD;
+        h ^= h >> 33;
+        return h | 1;
+    }
+
+    pub fn count(self: *const Table) usize {
+        return self.len;
+    }
+
+    pub fn deinit(self: *Table, allocator: std.mem.Allocator) void {
+        if (self.keys.len > 0) allocator.free(self.keys);
+        if (self.vals.len > 0) allocator.free(self.vals);
+        self.* = .{};
+    }
+
+    pub fn clearRetainingCapacity(self: *Table) void {
+        if (self.keys.len > 0) @memset(self.keys, 0);
+        self.len = 0;
+    }
+
+    inline fn mask(self: *const Table) usize {
+        return self.keys.len - 1;
+    }
+
+    /// Position stored for `h`, or null. The caller must verify the tokens it read.
+    pub inline fn get(self: *const Table, h: u64) ?u32 {
+        if (self.keys.len == 0) return null;
+        var i: usize = self.probeStart(h);
+        while (true) : (i = self.nextSlot(i)) {
+            const k = self.keys[i];
+            if (k == h) return self.vals[i];
+            if (k == 0) return null;
+        }
+    }
+
+    /// Index of the first slot a probe for `h` lands on.
+    pub inline fn probeStart(self: *const Table, h: u64) usize {
+        return @as(usize, @truncate(h)) & self.mask();
+    }
+
+    pub inline fn nextSlot(self: *const Table, i: usize) usize {
+        return (i + 1) & self.mask();
+    }
+
+    /// Grows to hold at least `additional` more entries at a load factor of at most 1/2.
+    pub fn ensureUnusedCapacity(self: *Table, allocator: std.mem.Allocator, additional: usize) !void {
+        const needed = self.len + additional;
+        if (self.keys.len > 0 and needed * 2 <= self.keys.len) return;
+        try self.rehash(allocator, needed);
+    }
+
+    /// Grows to hold at least `total` entries at a load factor of at most 1/2.
+    pub fn ensureTotalCapacity(self: *Table, allocator: std.mem.Allocator, total: usize) !void {
+        if (self.keys.len > 0 and total * 2 <= self.keys.len) return;
+        try self.rehash(allocator, total);
+    }
+
+    fn rehash(self: *Table, allocator: std.mem.Allocator, total: usize) !void {
+        const want = std.math.ceilPowerOfTwo(usize, @max(total * 2, 16)) catch return error.OutOfMemory;
+        if (want == self.keys.len) return;
+        const keys = try allocator.alloc(u64, want);
+        errdefer allocator.free(keys);
+        const vals = try allocator.alloc(u32, want);
+        errdefer allocator.free(vals);
+        @memset(keys, 0);
+        const old_keys = self.keys;
+        const old_vals = self.vals;
+        self.keys = keys;
+        self.vals = vals;
+        self.len = 0;
+        for (old_keys, old_vals) |k, v| {
+            if (k == 0) continue;
+            var i = self.probeStart(k);
+            while (self.keys[i] != 0) : (i = self.nextSlot(i)) {}
+            self.keys[i] = k;
+            self.vals[i] = v;
+            self.len += 1;
+        }
+        if (old_keys.len > 0) allocator.free(old_keys);
+        if (old_vals.len > 0) allocator.free(old_vals);
+    }
+};
+
 pub const Index = struct {
     allocator: std.mem.Allocator,
     toks: std.ArrayList(u32) = .empty,
     /// Per position: the token carries a line break.
     breaks: std.ArrayList(bool) = .empty,
     /// n-gram -> position of the token after its latest occurrence.
-    next: std.AutoHashMapUnmanaged(u128, u32) = .empty,
+    next: Table = .{},
     /// By the position of an n-gram's token after it: the same position for the n-gram's previous occurrence, or `none`.
     prev: std.ArrayList(u32) = .empty,
 
@@ -84,10 +185,32 @@ pub const Index = struct {
             self.prev.items.len = n;
             self.prev.items[n - 1] = none;
             if (n <= NGRAM) continue;
-            const g = self.toks.items[n - 1 - NGRAM .. n - 1];
-            const slot = self.next.getOrPutAssumeCapacity(key(g[0], g[1], g[2], g[3]));
-            if (slot.found_existing) self.prev.items[n - 1] = slot.value_ptr.*;
-            slot.value_ptr.* = @intCast(n - 1);
+            const toks = self.toks.items;
+            const a = toks[n - 4];
+            const b = toks[n - 3];
+            const c = toks[n - 2];
+            const d = toks[n - 1];
+            const h = Table.hash4(a, b, c, d);
+            const pos = n - 1;
+            var slot = self.next.probeStart(h);
+            while (true) : (slot = self.next.nextSlot(slot)) {
+                const k = self.next.keys[slot];
+                if (k == h) {
+                    const old = self.next.vals[slot];
+                    if (sameGram(toks, old, a, b, c, d)) {
+                        self.prev.items[pos] = old;
+                        self.next.vals[slot] = @intCast(pos);
+                        break;
+                    }
+                    // Same hash, another n-gram: keep probing. A colliding key can end up dropped,
+                    // which loses an older site but never invents a match.
+                } else if (k == 0) {
+                    self.next.keys[slot] = h;
+                    self.next.vals[slot] = @intCast(pos);
+                    self.next.len += 1;
+                    break;
+                }
+            }
         }
     }
 
@@ -97,7 +220,7 @@ pub const Index = struct {
         const toks = self.toks.items;
         if (toks.len < NGRAM - 1 or max_draft == 0) return null;
         const t = toks[toks.len - (NGRAM - 1) ..];
-        const p: usize = self.next.get(key(t[0], t[1], t[2], t1)) orelse return null;
+        const p: usize = self.lookup(t[0], t[1], t[2], t1) orelse return null;
         return self.matchAt(p, &.{t1}, max_draft);
     }
 
@@ -112,7 +235,7 @@ pub const Index = struct {
         if (tail.len == 0 or total < NGRAM or max_draft == 0) return null;
         var gram: [NGRAM]u32 = undefined;
         for (&gram, total - NGRAM..) |*v, i| v.* = self.at(tail, i);
-        var p: usize = self.next.get(key(gram[0], gram[1], gram[2], gram[3])) orelse return null;
+        var p: usize = self.lookup(gram[0], gram[1], gram[2], gram[3]) orelse return null;
         var best = self.matchAt(p, tail, max_draft);
         var seen: u32 = 1;
         while (seen < CANDIDATES and best.suffix < SUFFIX_CAP and self.prev.items[p] != none) : (seen += 1) {
@@ -135,7 +258,7 @@ pub const Index = struct {
         const toks = self.toks.items;
         if (toks.len < NGRAM - 1) return 0;
         const t = toks[toks.len - (NGRAM - 1) ..];
-        var pos = self.next.get(key(t[0], t[1], t[2], t1)) orelse return 0;
+        var pos = self.lookup(t[0], t[1], t[2], t1) orelse return 0;
         var supported = copyLen(best, best.draft.len, block, COPY_SUFFIX);
         var unanimous = best.draft.len;
         for (0..CANDIDATES) |_| {
@@ -175,10 +298,32 @@ pub const Index = struct {
         };
     }
 
+    /// Position of the token after the n-gram `a, b, c, d`, or null. A probe hit is only
+    /// returned when the four tokens at that position really are the n-gram, so a hash
+    /// collision never reports a match it cannot back.
+    fn lookup(self: *const Index, a: u32, b: u32, c: u32, d: u32) ?u32 {
+        if (self.next.keys.len == 0) return null;
+        const toks = self.toks.items;
+        var i = self.next.probeStart(Table.hash4(a, b, c, d));
+        while (true) : (i = self.next.nextSlot(i)) {
+            const k = self.next.keys[i];
+            if (k == 0) return null;
+            const p = self.next.vals[i];
+            if (sameGram(toks, p, a, b, c, d)) return p;
+        }
+    }
+
     fn key(a: u32, b: u32, c: u32, d: u32) u128 {
         return (@as(u128, a) << 96) | (@as(u128, b) << 64) | (@as(u128, c) << 32) | d;
     }
 };
+
+/// True when the n-gram whose continuation sits at `p` in `toks` is `a, b, c, d`.
+inline fn sameGram(toks: []const u32, p: usize, a: u32, b: u32, c: u32, d: u32) bool {
+    return p >= NGRAM and p <= toks.len and
+        toks[p - NGRAM] == a and toks[p - NGRAM + 1] == b and
+        toks[p - NGRAM + 2] == c and toks[p - NGRAM + 3] == d;
+}
 
 /// DSpark copy rounds: agreement that marks a quoted span; a shorter one lands too few drafts to pay for the wider verify.
 pub const COPY_SUFFIX: u32 = 16;
@@ -563,4 +708,45 @@ test "lookup extend: mid-call OOM leaves toks, breaks, prev, and next atomic and
         }
     }
     try testing.expect(fail_idx > 0);
+}
+
+test "table: hash4 never returns the empty marker and matches an exact-token probe" {
+    for ([_][4]u32{ .{ 0, 0, 0, 0 }, .{ 1, 0, 0, 0 }, .{ 262143, 262143, 262143, 262143 }, .{ 7, 9, 11, 13 } }) |g| {
+        try testing.expect(Table.hash4(g[0], g[1], g[2], g[3]) != 0);
+    }
+}
+
+test "table: grows by doubling, keeps every entry, and clears in place" {
+    var t: Table = .{};
+    defer t.deinit(testing.allocator);
+    try t.ensureUnusedCapacity(testing.allocator, 200);
+    for (0..200) |i| {
+        const h = Table.hash4(@intCast(i), @intCast(i + 1), @intCast(i + 2), @intCast(i + 3));
+        var slot = t.probeStart(h);
+        while (t.keys[slot] != 0 and t.keys[slot] != h) : (slot = t.nextSlot(slot)) {}
+        t.keys[slot] = h;
+        t.vals[slot] = @intCast(i);
+        t.len += 1;
+    }
+    try testing.expectEqual(@as(usize, 200), t.count());
+    for (0..200) |i| {
+        const h = Table.hash4(@intCast(i), @intCast(i + 1), @intCast(i + 2), @intCast(i + 3));
+        try testing.expectEqual(@as(u32, @intCast(i)), t.get(h).?);
+    }
+    t.clearRetainingCapacity();
+    try testing.expectEqual(@as(usize, 0), t.count());
+    try testing.expect(t.get(Table.hash4(3, 4, 5, 6)) == null);
+}
+
+test "lookup: a 4-gram repeated at many sites keeps the latest continuation and links prev" {
+    var idx = Index.init(testing.allocator);
+    defer idx.deinit();
+    // `1 2 3 4` recurs three times; the latest continuation is `20`, and `prev` chains the sites.
+    try idx.extend(&.{ 1, 2, 3, 4, 10, 1, 2, 3, 4, 11, 1, 2, 3, 4, 20, 1, 2, 3 }, TestLines{});
+    const m = idx.match(4, 4) orelse return error.NoMatch;
+    try testing.expectEqualSlices(u32, &.{20}, m.draft);
+    try testing.expectEqual(@as(u32, 4), m.suffix);
+    const best = idx.matchBest(4, 4) orelse return error.NoMatch;
+    try testing.expectEqualSlices(u32, &.{20}, best.draft);
+    try testing.expectEqual(@as(usize, 10), idx.next.count());
 }

@@ -35,6 +35,68 @@ pub const ProbeToken = struct {
     len: u32,
 };
 
+/// Bounded cache of `string_body_other` probe results for the tokens that cannot close the string
+/// (no `"` in their bytes). Their acceptance inside a string body is a pure function of
+/// `(schema, room)`: the lexer state is content with no escape in flight, and with a `maxLength`
+/// bound the characters typed are `max - room`. A hit skips those probes. Tokens carrying a quote
+/// depend on the enclosing frame and are always probed.
+pub const StringBodyCache = struct {
+    pub const slots = 8;
+    pub const Slot = struct {
+        /// 0 empty, 1 filling, 2 ready.
+        state: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
+        /// The grammar's schema, so two schemas never share a room's bits.
+        key_schema: usize = 0,
+        /// The room the bits describe, plus one (0 is never a key).
+        key_room: u64 = 0,
+        /// One bit per `string_body_other` entry, in table order (quote-free entries only).
+        bits: []u64 = &.{},
+    };
+
+    slots_buf: [slots]Slot = @splat(Slot{}),
+
+    /// The published bits for `(schema, room)`, when a slot holds them.
+    pub fn lookup(self: *const StringBodyCache, schema: usize, room: u32) ?[]const u64 {
+        const want: u64 = @as(u64, room) + 1;
+        for (&self.slots_buf) |*slot| {
+            if (slot.state.load(.acquire) != 2 or slot.key_room != want or slot.key_schema != schema) continue;
+            return slot.bits;
+        }
+        return null;
+    }
+
+    /// Claims a free slot for `(schema, room)` (null when the cache is full) and fills it with
+    /// `probe(grammar, snap, bytes) == true` for every quote-free `string_body_other` entry.
+    pub fn fill(
+        self: *StringBodyCache,
+        schema: usize,
+        room: u32,
+        other_offs: []const u32,
+        other_lens: []const u32,
+        other_quote: []const bool,
+        probe_bytes: []const u8,
+        grammar: *Grammar,
+        snap: *const Grammar.Snapshot,
+    ) !?[]const u64 {
+        const want: u64 = @as(u64, room) + 1;
+        for (&self.slots_buf) |*slot| {
+            if (slot.state.cmpxchgStrong(0, 1, .acquire, .monotonic) != null) continue;
+            @memset(slot.bits, 0);
+            for (other_offs, other_lens, other_quote, 0..) |off, len, quote, k| {
+                if (quote) continue;
+                if (try probeToken(grammar, snap, probe_bytes[off..][0..len])) {
+                    slot.bits[k >> 6] |= @as(u64, 1) << @intCast(k & 63);
+                }
+            }
+            slot.key_schema = schema;
+            slot.key_room = want;
+            slot.state.store(2, .release);
+            return slot.bits;
+        }
+        return null;
+    }
+};
+
 /// Decoded byte sequence for every token id in a tokenizer's vocabulary.
 /// Built once per server load and reused across all requests.
 pub const TokenBytes = struct {
@@ -73,6 +135,12 @@ pub const TokenBytes = struct {
     /// (excluding tokens provably rejected before any closing `"`), stored in a SoA
     /// layout indexing into `probe_bytes`.
     string_body_other: std.MultiArrayList(ProbeToken).Slice,
+    /// `true` where the `string_body_other` entry's bytes carry a closing quote, so its acceptance
+    /// depends on the frame enclosing the string.
+    string_body_other_quote: []const bool,
+    /// Bounded cache of the quote-free `string_body_other` probe results, keyed by `(schema, room)`.
+    /// Held through a pointer so a `*const TokenBytes` can still record a freshly probed set.
+    string_body_cache: *StringBodyCache,
     arena: std.heap.ArenaAllocator,
 
     /// Index `bytes` (which must live in `arena`); takes ownership of the arena.
@@ -89,6 +157,8 @@ pub const TokenBytes = struct {
             .string_plain_mask = &.{},
             .max_plain_chars = 0,
             .string_body_other = .empty,
+            .string_body_other_quote = &.{},
+            .string_body_cache = undefined,
             .arena = arena,
         };
         errdefer self.arena.deinit();
@@ -176,6 +246,7 @@ pub const TokenBytes = struct {
 
         var body_other: std.MultiArrayList(ProbeToken) = .empty;
         if (n_body_other > 0) try body_other.setCapacity(a, n_body_other);
+        const body_other_quote = try a.alloc(bool, n_body_other);
 
         var single_fill: [256]usize = @splat(0);
         var probe_cursor: u32 = 0;
@@ -204,6 +275,7 @@ pub const TokenBytes = struct {
             } else if (canStartInStringBody(b)) {
                 const tok_len: u32 = @intCast(b.len);
                 @memcpy(probe_buf[probe_cursor..][0..b.len], b);
+                body_other_quote[body_other.len] = std.mem.indexOfScalar(u8, b, '"') != null;
                 body_other.appendAssumeCapacity(.{ .id = id32, .off = probe_cursor, .len = tok_len });
                 probe_cursor += tok_len;
             }
@@ -236,6 +308,13 @@ pub const TokenBytes = struct {
         self.string_plain_mask = plain_mask;
         self.max_plain_chars = max_plain_chars;
         self.string_body_other = body_other.slice();
+        self.string_body_other_quote = body_other_quote;
+        const cache = try a.create(StringBodyCache);
+        const bits_len = (n_body_other + 63) / 64;
+        if (bits_len > 0) {
+            for (&cache.slots_buf) |*slot| slot.bits = try a.alloc(u64, bits_len);
+        }
+        self.string_body_cache = cache;
         return self;
     }
 
@@ -498,7 +577,39 @@ pub fn buildMask(
         const other_ids = token_bytes.string_body_other.items(.id);
         const other_offs = token_bytes.string_body_other.items(.off);
         const other_lens = token_bytes.string_body_other.items(.len);
-        for (other_ids, other_offs, other_lens) |id, off, len| {
+        // With a `maxLength` bound the characters typed are `max - room`, so the accepted set is a
+        // pure function of `(room, token table)` and a room probed before can be reused instead of
+        // walking every token through the grammar again. Unbounded room says nothing about the
+        // characters typed, and the closing-quote tokens here turn on `minLength`, so those states
+        // probe directly.
+        const quotes = token_bytes.string_body_other_quote;
+        const bits = if (room == std.math.maxInt(u32)) null else token_bytes.string_body_cache.lookup(
+            @intFromPtr(grammar.schema),
+            room,
+        ) orelse try token_bytes.string_body_cache.fill(
+            @intFromPtr(grammar.schema),
+            room,
+            other_offs,
+            other_lens,
+            quotes,
+            token_bytes.probe_bytes,
+            grammar,
+            &snap,
+        );
+        if (bits) |bs| {
+            for (other_ids, other_offs, other_lens, quotes, 0..) |id, off, len, quote, k| {
+                if (quote) {
+                    probed += 1;
+                    if (try probeToken(grammar, &snap, token_bytes.probe_bytes[off..][0..len])) {
+                        mask[id] = true;
+                        count += 1;
+                    }
+                } else if (bs[k >> 6] & (@as(u64, 1) << @intCast(k & 63)) != 0) {
+                    mask[id] = true;
+                    count += 1;
+                }
+            }
+        } else for (other_ids, other_offs, other_lens) |id, off, len| {
             probed += 1;
             if (try probeToken(grammar, &snap, token_bytes.probe_bytes[off..][0..len])) {
                 mask[id] = true;
@@ -1791,4 +1902,67 @@ test "canStartInStringBody & buildMask: prefilter drops provably-dead tokens, ke
     try testing.expectEqualSlices(bool, brute, fast);
     try testing.expectEqual(countMaskTrue(brute), final_res.allowed);
     try testing.expect(fast[vocab.len - 1]); // EOS allowed on complete root
+}
+
+test "buildMask: a bounded string body reuses the probed set for a room it already filled" {
+    var schema = try parseSchema(testing.allocator, "{\"type\":\"string\",\"maxLength\":6}");
+    defer schema.deinit();
+    var g = try Grammar.init(testing.allocator, &schema);
+    defer g.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    const vocab = try syntheticVocab(arena.allocator());
+    var tb = try TokenBytes.init(arena, vocab, @intCast(vocab.len - 1));
+    defer tb.deinit();
+    try testing.expect(tb.string_body_other.len > 0);
+
+    const fast = try testing.allocator.alloc(bool, vocab.len);
+    defer testing.allocator.free(fast);
+    const brute = try testing.allocator.alloc(bool, vocab.len);
+    defer testing.allocator.free(brute);
+
+    var quotes: u32 = 0;
+    for (tb.string_body_other_quote) |q| quotes += @intFromBool(q);
+    try testing.expect(quotes > 0 and quotes < tb.string_body_other.len);
+
+    try testing.expect(try g.acceptByte('"'));
+    try testing.expectEqual(@as(?u32, 6), g.stringBodyRoom());
+    const cold = try buildMask(&g, &tb, fast);
+    try testing.expectEqual(@as(u32, @intCast(tb.string_body_other.len)), cold.probed);
+    const warm = try buildMask(&g, &tb, fast);
+    try testing.expectEqual(quotes, warm.probed);
+    try testing.expectEqual(cold.allowed, warm.allowed);
+    try bruteMask(&g, &tb, brute);
+    try testing.expectEqualSlices(bool, brute, fast);
+
+    // A second room fills a new slot and agrees with the full walk again.
+    try testing.expect(try g.acceptByte('a'));
+    try testing.expectEqual(@as(?u32, 5), g.stringBodyRoom());
+    const room5 = try buildMask(&g, &tb, fast);
+    try testing.expectEqual(@as(u32, @intCast(tb.string_body_other.len)), room5.probed);
+    try bruteMask(&g, &tb, brute);
+    try testing.expectEqualSlices(bool, brute, fast);
+    try testing.expectEqual(quotes, (try buildMask(&g, &tb, fast)).probed);
+    try testing.expect(tb.string_body_cache.lookup(@intFromPtr(g.schema), 5) != null);
+}
+
+test "buildMask: an unbounded string body never caches, so a closing quote still depends on minLength" {
+    var schema = try parseSchema(testing.allocator, "{\"type\":\"string\"}");
+    defer schema.deinit();
+    var g = try Grammar.init(testing.allocator, &schema);
+    defer g.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    const vocab = try syntheticVocab(arena.allocator());
+    var tb = try TokenBytes.init(arena, vocab, @intCast(vocab.len - 1));
+    defer tb.deinit();
+    const mask = try testing.allocator.alloc(bool, vocab.len);
+    defer testing.allocator.free(mask);
+
+    try testing.expect(try g.acceptByte('"'));
+    try testing.expectEqual(@as(?u32, std.math.maxInt(u32)), g.stringBodyRoom());
+    const n_other: u32 = @intCast(tb.string_body_other.len);
+    try testing.expectEqual(n_other, (try buildMask(&g, &tb, mask)).probed);
+    try testing.expectEqual(n_other, (try buildMask(&g, &tb, mask)).probed);
+    try testing.expect(tb.string_body_cache.lookup(@intFromPtr(g.schema), std.math.maxInt(u32)) == null);
 }
