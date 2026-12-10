@@ -26,11 +26,16 @@
     return !/worker not found|not_found_error/i.test(String(raw || ""));
   }
 
+  function sanitizeStateSlug(raw) {
+    return String(raw || "").toLowerCase().replace(/[^a-z0-9_-]/g, "-") || "unknown";
+  }
+
   function createWorkers(ctx) {
     const UI = ctx.UI;
     const q = ctx.q;
 
     let lastWorkers = [];
+    let workersById = new Map();
     let coordOnline = null;
     let coordMentioned = false;
     let editingBudgetWorkerId = null;
@@ -40,6 +45,15 @@
     const pendingActionWorkers = new Set();
     let abortAllBusy = false;
     let clearEndedBusy = false;
+
+    const rebuildWorkersIndex = (list) => {
+      const map = new Map();
+      for (const w of list) {
+        const key = String(w.worker_id || w.name || "worker");
+        if (!map.has(key)) map.set(key, w);
+      }
+      workersById = map;
+    };
 
     function getWorkerTurnStats(w) {
       const turns = Number.isFinite(Number(w.turns)) ? Math.max(0, Number(w.turns)) : 0;
@@ -133,9 +147,7 @@
 
     function restoreWorkerFocus(ref) {
       if (!ref) return;
-      const strip = q("boardWorkers");
-      if (!strip) return;
-      const owner = [...strip.querySelectorAll("[data-worker-id]")].find((c) => c.dataset.workerId === ref.workerId);
+      const owner = tableCtrl.getRow(ref.workerId);
       if (!owner) return;
       const target = owner.querySelector(`[data-focus-role="${ref.role}"]`) || owner.querySelector("button");
       if (target && typeof target.focus === "function") target.focus({ preventScroll: true });
@@ -200,7 +212,7 @@
           return false;
         }
         const res = JSON.parse(raw);
-        const target = lastWorkers.find((w) => String(w.worker_id || w.name || "") === wid);
+        const target = workersById.get(wid);
         if (target) {
           if (typeof res.state === "string") target.state = res.state;
           if (typeof res.burst_turns === "number") target.burst_turns = res.burst_turns;
@@ -258,7 +270,8 @@
 
     async function pauseOrResumeWorker(w, wid, name) {
       if (!wid || ctx.isOffline() || pendingActionWorkers.has(wid)) return;
-      const state = String(w.state || "");
+      const initial = workersById.get(wid) || w;
+      const state = String(initial?.state || "");
       pendingActionWorkers.add(wid);
       render(lastWorkers, coordOnline);
       try {
@@ -292,7 +305,8 @@
             ctx.toast(ctx.formatErrorBody(raw, `Resume failed (${resp.status})`), "err");
             return;
           }
-          w.state = "running";
+          const cur = workersById.get(wid);
+          if (cur) cur.state = "running";
           ctx.toast(`Resumed @${name}`, "ok");
           ctx.afterWorkerMutation(wid);
           return;
@@ -317,7 +331,8 @@
           ctx.toast(ctx.formatErrorBody(raw, `Pause failed (${resp.status})`), "err");
           return;
         }
-        w.state = "paused";
+        const cur = workersById.get(wid);
+        if (cur) cur.state = "paused";
         ctx.toast(`Paused @${name} (context preserved)`, "ok");
         ctx.afterWorkerMutation(wid);
       } catch (err) {
@@ -336,7 +351,7 @@
         rows: [["Worker", `@${name} (${wid})`]],
         confirm: "Abort",
       });
-      if (!ok) return;
+      if (!ok || ctx.isOffline() || pendingActionWorkers.has(wid)) return;
       pendingActionWorkers.add(wid);
       render(lastWorkers, coordOnline);
       try {
@@ -351,7 +366,7 @@
           ctx.toast(ctx.formatErrorBody(raw, `Abort failed (${resp.status})`), "err");
           return;
         }
-        const target = lastWorkers.find((x) => String(x.worker_id || x.name || "") === wid);
+        const target = workersById.get(wid);
         if (target) target.state = "aborted";
         ctx.toast(`Aborted @${name}`, "ok");
         ctx.afterWorkerMutation(wid);
@@ -384,6 +399,7 @@
           return;
         }
         lastWorkers = lastWorkers.filter((w) => String(w.worker_id || w.name || "") !== wid);
+        rebuildWorkersIndex(lastWorkers);
         if (ctx.getActiveLogWid() === wid) ctx.closeLogDrawer();
         ctx.toast(`Removed @${name}`, "ok");
         render(lastWorkers, coordOnline);
@@ -421,7 +437,8 @@
         }
         const activeLogWid = ctx.getActiveLogWid();
         lastWorkers = lastWorkers.filter((w) => isActiveState(String(w.state || "")));
-        if (activeLogWid && !lastWorkers.some((w) => String(w.worker_id || w.name || "") === activeLogWid)) {
+        rebuildWorkersIndex(lastWorkers);
+        if (activeLogWid && !workersById.has(activeLogWid)) {
           ctx.closeLogDrawer();
         }
         ctx.toast(`Cleared ${endedCnt} ended ${endedCnt === 1 ? "worker" : "workers"}`, "ok");
@@ -437,15 +454,19 @@
 
     async function abortAllWorkers() {
       if (ctx.isOffline() || abortAllBusy) return;
-      const activeList = lastWorkers.filter((w) => isActiveState(String(w.state || "")));
-      if (!activeList.length) return;
+      const initialActive = lastWorkers.filter((w) => isActiveState(String(w.state || "")));
+      if (!initialActive.length) return;
       const ok = await ctx.confirmAction({
-        title: `Abort all ${activeList.length} active workers?`,
+        title: `Abort all ${initialActive.length} active workers?`,
         body: "Sends an emergency abort to every running, paused, or idle worker on this board.",
-        rows: [["Active workers", String(activeList.length)]],
+        rows: [["Active workers", String(initialActive.length)]],
         confirm: "Abort All",
       });
-      if (!ok) return;
+      if (!ok || ctx.isOffline() || abortAllBusy) return;
+      const activeIds = lastWorkers
+        .filter((w) => isActiveState(String(w.state || "")))
+        .map((w) => String(w.worker_id || w.name || ""));
+      if (!activeIds.length) return;
       abortAllBusy = true;
       const btn = q("boardAbortAll");
       if (btn) {
@@ -461,14 +482,11 @@
         const raw = await resp.text();
         if (isMissingEndpoint404(resp.status, raw)) {
           // Graceful fallback: abort each active worker individually.
-          await Promise.all(activeList.map((w) => {
-            const wid = String(w.worker_id || w.name || "");
-            return ctx.api("/api/board/workers/abort", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ worker_id: wid, terminate: true }),
-            }).catch(() => null);
-          }));
+          await Promise.all(activeIds.map((wid) => ctx.api("/api/board/workers/abort", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ worker_id: wid, terminate: true }),
+          }).catch(() => null)));
         } else {
           if (ctx.handleAuthOrOffline(resp.status, raw)) return;
           if (!resp.ok) {
@@ -476,8 +494,11 @@
             return;
           }
         }
-        for (const w of activeList) w.state = "aborted";
-        ctx.toast(`Aborted ${activeList.length} active ${activeList.length === 1 ? "worker" : "workers"}`, "ok");
+        for (const wid of activeIds) {
+          const cur = workersById.get(wid);
+          if (cur) cur.state = "aborted";
+        }
+        ctx.toast(`Aborted ${activeIds.length} active ${activeIds.length === 1 ? "worker" : "workers"}`, "ok");
         render(lastWorkers, coordOnline);
         ctx.afterWorkerMutation(null);
       } catch (err) {
@@ -537,8 +558,14 @@
         });
         editor.appendChild(applyBtn);
 
+        const isBudgetIme = typeof ctx.attachImeGuard === "function"
+          ? ctx.attachImeGuard(inp)
+          : (typeof window.createImeGuard === "function"
+            ? window.createImeGuard(inp)
+            : (e) => Boolean(e.isComposing || e.keyCode === 229 || e.which === 229));
         inp.addEventListener("keydown", (e) => {
-          if (e.key === "Enter" && !e.isComposing) {
+          if (isBudgetIme(e)) return;
+          if (e.key === "Enter") {
             e.preventDefault();
             submitBudgetEdit(wid, name, inp.value, inp, applyBtn);
           } else if (e.key === "Escape") {
@@ -628,8 +655,126 @@
       return cell;
     }
 
+    function initRowUi(tr) {
+      const colOf = (k) => tr._cols?.[k] || tr.querySelector(`td[data-col="${k}"]`);
+      const cols = {
+        worker: colOf("worker"),
+        model: colOf("model"),
+        activity: colOf("activity"),
+        context: colOf("context"),
+        turns: colOf("turns"),
+        actions: colOf("actions"),
+      };
+
+      // 1. Worker cell persistent controllers
+      const avatar = UI.PixelAvatar.create({ name: "worker", size: 32, dead: false });
+      const pickNameSpan = UI.el("span", { class: "bw-worker-btn-name mono" });
+      const pickBtn = UI.el("button", {
+        type: "button",
+        class: "bw-worker-btn",
+        dataset: { focusRole: "pick" },
+        onclick: () => {
+          const w = tr._worker;
+          if (!w) return;
+          ctx.openLogDrawer(tr._wid, tr._name, typeof w.log_path === "string" ? w.log_path : "", String(w.state || "unknown"), w);
+        },
+      }, pickNameSpan);
+      const accessPill = UI.StatusPill.create({ label: "RO", tone: "ro", mono: true });
+      const topRow = UI.el("div", { class: "bw-worker-top" }, pickBtn);
+      const cwdSpan = UI.el("span", { class: "bw-cwd mono" });
+      const stallPill = UI.StatusPill.create({ label: "", tone: "warn", mono: true });
+      const subRow = UI.el("div", { class: "bw-worker-sub" }, cwdSpan);
+      if (cols.worker) {
+        cols.worker.replaceChildren(UI.el("div", { class: "bw-worker-cell" },
+          avatar.el,
+          UI.el("div", { class: "bw-worker-meta" }, topRow, subRow),
+        ));
+      }
+
+      // 2. Model cell
+      const modelSpan = UI.el("span", { class: "bw-model-name mono" });
+      if (cols.model) cols.model.replaceChildren(modelSpan);
+
+      // 3. Activity cell
+      const stPill = UI.StatusPill.create({ label: "", tone: "neutral", dot: "off", mono: true });
+      stPill.el.classList.add("bw-state-pill");
+      const toolChip = UI.el("span", { class: "bw-tool-chip mono" });
+      const snippet = UI.el("span", { class: "bw-snippet" });
+      const actCell = UI.el("div", { class: "bw-activity-cell" }, stPill.el);
+      if (cols.activity) cols.activity.replaceChildren(actCell);
+
+      // 4. Context cell
+      const compactionsPill = UI.StatusPill.create({ label: "", tone: "neutral", mono: true });
+      const compactBtn = UI.ActionButton.create({
+        label: "Compact",
+        size: "xs",
+        action: "compact",
+        onClick: () => compactWorker(tr._wid, tr._name),
+      });
+      compactBtn.el.dataset.focusRole = "compact";
+      const rightSlot = UI.el("span", { class: "bw-ctx-actions" });
+      const capLeftText = document.createTextNode("");
+      const capPctEl = UI.el("span", { class: "ui-meter-pct" });
+      const capLeft = UI.el("span", { class: "mono num" }, capLeftText, capPctEl);
+      const ctxMeter = UI.MeterBar.create({
+        label: "Context usage",
+        value: 0,
+        max: 1,
+        thresholds: { warn: 75, err: 90 },
+        height: 6,
+        captionLeft: capLeft,
+        captionRight: rightSlot,
+      });
+      const tokLeft = UI.el("span", { class: "bw-tokens-cell num" });
+      const tokWrap = UI.el("div", { class: "ui-meter-head" }, tokLeft);
+
+      // 6. Actions cell
+      const mentionBtn = UI.el("button", {
+        type: "button",
+        class: "bw-act-btn",
+        text: "@",
+        dataset: { focusRole: "mention", action: "mention" },
+        onclick: () => ctx.insertMention(tr._name),
+      });
+      const pauseBtn = UI.el("button", {
+        type: "button",
+        class: "bw-act-btn",
+        dataset: { focusRole: "pause", action: "pause" },
+        onclick: () => pauseOrResumeWorker(tr._worker, tr._wid, tr._name),
+      });
+      const abortBtn = UI.el("button", {
+        type: "button",
+        class: "bw-act-btn stop",
+        text: "Abort",
+        dataset: { focusRole: "abort", action: "abort" },
+        onclick: () => abortWorker(tr._wid, tr._name),
+      });
+      const deleteBtn = UI.el("button", {
+        type: "button",
+        class: "bw-act-btn stop",
+        text: "Delete",
+        dataset: { focusRole: "delete", action: "delete" },
+        onclick: () => deleteWorker(tr._wid, tr._name),
+      });
+      const actionsWrap = UI.el("div", { class: "bw-actions-cell" });
+      if (cols.actions) cols.actions.replaceChildren(actionsWrap);
+
+      const ui = {
+        cols,
+        avatar, pickBtn, pickNameSpan, accessPill, topRow, cwdSpan, stallPill, subRow,
+        modelSpan,
+        actCell, stPill, toolChip, snippet, lastStateSlug: "",
+        compactionsPill, compactBtn, rightSlot, capLeftText, capPctEl, ctxMeter, tokLeft, tokWrap, ctxMode: "",
+        turnsSig: "",
+        actionsWrap, mentionBtn, pauseBtn, abortBtn, deleteBtn, actionsDead: null,
+      };
+      tr._ui = ui;
+      return ui;
+    }
+
     function renderWorkerRow(w, tr, { isPreserved }) {
       const state = String(w.state || "unknown");
+      const stateSlug = sanitizeStateSlug(state);
       const dead = isEndedState(state);
       const name = String(w.name || w.worker_id || "worker");
       ctx.registerKnownAgent(name);
@@ -644,83 +789,108 @@
       const activeLogWid = ctx.getActiveLogWid();
       const isLogActive = Boolean(activeLogWid && activeLogWid === wid);
 
-      if (isLogActive && typeof w.log_path === "string" && w.log_path.trim()) {
+      if (isLogActive) {
         ctx.syncLogWorkerMeta(w);
       }
 
+      tr._worker = w;
+      tr._wid = wid;
+      tr._name = name;
+
+      const accessRaw = w.access_mode || w.access || "";
+      const cwdText = typeof w.cwd_rel === "string" && w.cwd_rel.trim()
+        ? w.cwd_rel.trim()
+        : (typeof w.cwd === "string" && w.cwd.trim() ? w.cwd.trim() : ".");
+      const stallSec = Number(w.stall_sec);
+      const stallMins = !dead && Number.isFinite(stallSec) && stallSec > STALL_WARN_SEC ? Math.floor(stallSec / 60) : -1;
+      const modelFull = typeof w.model === "string" && w.model.trim() ? w.model.trim() : "";
+      const modelDisplay = modelFull
+        ? ctx.shortenModelName(modelFull)
+        : (typeof w.flavor === "string" && w.flavor.trim() ? w.flavor.trim() : "—");
+      const compactingState = w.compacting === true || state === "compacting";
+      const compactingBusy = compactingState || pendingCompactWorkers.has(wid);
+      const thinkPrev = (state === "running" || state === "working") && typeof w.thinking_preview === "string"
+        ? w.thinking_preview.replace(/\s+/g, " ").trim()
+        : "";
+      const streamCh = (state === "running" || state === "working") ? (ctx.formatChars(w.streaming_chars) || "") : "";
+      const thinkCh = (state === "running" || state === "working") ? (ctx.formatChars(w.thinking_chars) || "") : "";
+      const ptok = Number(w.prompt_tokens);
+      const ctok = Number(w.completion_tokens);
+      const cached = Number(w.cached_tokens);
+      const maxCtx = Number(w.max_context_tokens || w.max_ctx || 0);
+      const compactions = Number.isFinite(Number(w.compactions)) ? Number(w.compactions) : 0;
+      const isEditing = editingBudgetWorkerId === wid && !dead;
+      const pendingBudget = pendingBudgetWorkers.has(wid);
+      const pendingAction = pendingActionWorkers.has(wid);
+      const off = ctx.isOffline();
+
+      const rowSig = [
+        wid, name, state, dead ? 1 : 0, crashed ? 1 : 0, exitDetail, lastError, activeTool,
+        isLogActive ? 1 : 0, isPreserved ? 1 : 0, accessRaw, cwdText, stallMins, w.pid || "",
+        modelFull, modelDisplay, compactingState ? 1 : 0, compactingBusy ? 1 : 0,
+        thinkPrev, streamCh, thinkCh,
+        Number.isFinite(ptok) ? ptok : "", Number.isFinite(ctok) ? ctok : "", Number.isFinite(cached) ? cached : "",
+        maxCtx, w.context_tokens ?? "", w.ctx_pct ?? "", compactions, w.last_compact_model || "",
+        ts.turns, ts.burst, ts.budget, ts.maxTurns,
+        isEditing ? 1 : 0, isEditing && !isPreserved ? editingBudgetDraft : "",
+        pendingBudget ? 1 : 0, pendingAction ? 1 : 0, off ? 1 : 0,
+        w.stderr_preview || "",
+      ].join("\0");
+      if (tr._sig === rowSig) return;
+      tr._sig = rowSig;
+
+      const ui = tr._ui || initRowUi(tr);
+
       tr.dataset.workerId = wid;
       UI.patchData(tr, "dead", String(dead));
-      tr.className = "bw-row state-" + state + (lastError ? " has-error" : "") + (isLogActive ? " log-active" : "");
+      const nextRowCls = "bw-row state-" + stateSlug + (lastError ? " has-error" : "") + (isLogActive ? " log-active" : "");
+      if (tr.className !== nextRowCls) tr.className = nextRowCls;
 
       // 1. Worker cell: 32px (64x64@2x) PixelAvatar + @name + RO/RW pill + cwd + stall badge (>120s)
-      const workerTd = tr.querySelector('td[data-col="worker"]');
-      if (workerTd) {
-        const avatar = UI.PixelAvatar.create({ name, size: 32, dead, title: `Pixel avatar · @${name}` });
-        const pickBtn = UI.el("button", {
-          type: "button",
-          class: "bw-worker-btn",
-          dataset: { focusRole: "pick" },
-          title: buildWorkerTooltip(w, wid, name, state, ts, activeTool, lastError, crashed, exitDetail),
-          onclick: () => ctx.openLogDrawer(wid, name, typeof w.log_path === "string" ? w.log_path : "", state, w),
-        }, UI.el("span", { class: "bw-worker-btn-name mono", text: "@" + name }));
+      if (ui.cols.worker) {
+        ui.avatar.update({ name, size: 32, dead, title: `Pixel avatar · @${name}` });
+        UI.patchText(ui.pickNameSpan, "@" + name);
+        UI.patchAttr(ui.pickBtn, "title", buildWorkerTooltip(w, wid, name, state, ts, activeTool, lastError, crashed, exitDetail));
 
-        const topRow = UI.el("div", { class: "bw-worker-top" }, pickBtn);
-        const accessRaw = w.access_mode || w.access || "";
         if (accessRaw === "read_only" || accessRaw === "full_access") {
           const isRo = accessRaw === "read_only";
-          topRow.appendChild(UI.StatusPill.create({
+          ui.accessPill.update({
             label: isRo ? "RO" : "RW",
             tone: isRo ? "ro" : "rw",
-            mono: true,
             title: isRo
               ? "Read-only: read_file, grep, board"
               : "Full-access: read_file, edit_file, bash, grep, board",
-          }).el);
+          });
+          if (ui.accessPill.el.parentNode !== ui.topRow) ui.topRow.appendChild(ui.accessPill.el);
+        } else if (ui.accessPill.el.parentNode === ui.topRow) {
+          ui.accessPill.el.remove();
         }
 
-        const subRow = UI.el("div", { class: "bw-worker-sub" });
-        const cwdText = typeof w.cwd_rel === "string" && w.cwd_rel.trim()
-          ? w.cwd_rel.trim()
-          : (typeof w.cwd === "string" && w.cwd.trim() ? w.cwd.trim() : ".");
-        subRow.appendChild(UI.el("span", { class: "bw-cwd mono", text: cwdText, title: cwdText }));
-        const stallSec = Number(w.stall_sec);
-        if (!dead && Number.isFinite(stallSec) && stallSec > STALL_WARN_SEC) {
-          const mins = Math.floor(stallSec / 60);
-          subRow.appendChild(UI.StatusPill.create({
-            label: `stalled ${mins}m`,
+        UI.patchText(ui.cwdSpan, cwdText);
+        UI.patchAttr(ui.cwdSpan, "title", cwdText);
+        if (stallMins >= 0) {
+          ui.stallPill.update({
+            label: `stalled ${stallMins}m`,
             tone: "warn",
-            mono: true,
             title: `No progress for ${Math.round(stallSec)}s`,
-          }).el);
+          });
+          if (ui.stallPill.el.parentNode !== ui.subRow) ui.subRow.appendChild(ui.stallPill.el);
+        } else if (ui.stallPill.el.parentNode === ui.subRow) {
+          ui.stallPill.el.remove();
         }
-
-        workerTd.replaceChildren(UI.el("div", { class: "bw-worker-cell" },
-          avatar.el,
-          UI.el("div", { class: "bw-worker-meta" }, topRow, subRow),
-        ));
       }
 
       // 2. Model cell
-      const modelTd = tr.querySelector('td[data-col="model"]');
-      if (modelTd) {
-        const modelFull = typeof w.model === "string" && w.model.trim() ? w.model.trim() : "";
-        const modelDisplay = modelFull
-          ? ctx.shortenModelName(modelFull)
-          : (typeof w.flavor === "string" && w.flavor.trim() ? w.flavor.trim() : "—");
-        modelTd.replaceChildren(UI.el("span", {
-          class: "bw-model-name mono",
-          text: modelDisplay,
-          title: modelFull || modelDisplay,
-        }));
+      if (ui.cols.model) {
+        UI.patchText(ui.modelSpan, modelDisplay);
+        UI.patchAttr(ui.modelSpan, "title", modelFull || modelDisplay);
       }
 
       // 3. State & Activity cell
-      const actTd = tr.querySelector('td[data-col="activity"]');
-      if (actTd) {
-        const cell = UI.el("div", { class: "bw-activity-cell" });
-        const compacting = w.compacting === true || state === "compacting";
-        const displayState = compacting ? "compacting" : state;
-        const stateLabel = crashed ? `exited · ${exitDetail}` : (compacting ? "compacting…" : state);
+      if (ui.cols.activity) {
+        const displayState = compactingState ? "compacting" : state;
+        const displayStateSlug = sanitizeStateSlug(displayState);
+        const stateLabel = crashed ? `exited · ${exitDetail}` : (compactingState ? "compacting…" : state);
         const pillTone = displayState === "running" || displayState === "working"
           ? "ok"
           : displayState === "compacting" || displayState === "paused" || displayState === "idle"
@@ -737,76 +907,98 @@
               : displayState === "error" || displayState === "aborted"
                 ? "err"
                 : "off";
-        const stPill = UI.StatusPill.create({ label: stateLabel, tone: pillTone, dot: pillDot, mono: true });
-        stPill.el.classList.add("bw-state-pill", "state-" + displayState);
-        cell.appendChild(stPill.el);
+        ui.stPill.update({ label: stateLabel, tone: pillTone, dot: pillDot });
+        if (ui.lastStateSlug !== displayStateSlug) {
+          if (ui.lastStateSlug) ui.stPill.el.classList.remove("state-" + ui.lastStateSlug);
+          ui.stPill.el.classList.add("state-" + displayStateSlug);
+          ui.lastStateSlug = displayStateSlug;
+        }
 
+        let snippetText = "";
+        let snippetCls = "bw-snippet";
+        let snippetTitle = null;
         if (state === "running" || state === "working") {
-          if (activeTool) {
-            cell.appendChild(UI.el("span", { class: "bw-tool-chip mono", text: activeTool, title: activeTool }));
-          }
-          const thinkPrev = typeof w.thinking_preview === "string" ? w.thinking_preview.replace(/\s+/g, " ").trim() : "";
-          const streamCh = ctx.formatChars(w.streaming_chars);
-          const thinkCh = ctx.formatChars(w.thinking_chars);
           if (thinkPrev) {
-            cell.appendChild(UI.el("span", { class: "bw-snippet", text: thinkPrev, title: thinkPrev }));
+            snippetText = thinkPrev;
+            snippetTitle = thinkPrev;
           } else if (streamCh) {
-            cell.appendChild(UI.el("span", { class: "bw-snippet", text: `streaming ${streamCh} ch` }));
+            snippetText = `streaming ${streamCh} ch`;
           } else if (thinkCh) {
-            cell.appendChild(UI.el("span", { class: "bw-snippet", text: `thinking ${thinkCh} ch` }));
+            snippetText = `thinking ${thinkCh} ch`;
           } else if (!activeTool) {
-            cell.appendChild(UI.el("span", { class: "bw-snippet is-muted", text: "working…" }));
+            snippetText = "working…";
+            snippetCls = "bw-snippet is-muted";
           }
         } else if (lastError) {
-          const cleanErr = lastError.replace(/\s+/g, " ").trim();
-          cell.appendChild(UI.el("span", { class: "bw-snippet is-err", text: cleanErr, title: lastError }));
+          snippetText = lastError.replace(/\s+/g, " ").trim();
+          snippetCls = "bw-snippet is-err";
+          snippetTitle = lastError;
         } else if (state === "paused") {
-          cell.appendChild(UI.el("span", { class: "bw-snippet is-warn", text: "paused (history kept)" }));
+          snippetText = "paused (history kept)";
+          snippetCls = "bw-snippet is-warn";
         } else if (state === "idle" && ts.capped) {
-          cell.appendChild(UI.el("span", { class: "bw-snippet is-warn", text: "turn budget reached" }));
+          snippetText = "turn budget reached";
+          snippetCls = "bw-snippet is-warn";
         } else if (state === "idle") {
-          cell.appendChild(UI.el("span", { class: "bw-snippet is-muted", text: "ready" }));
+          snippetText = "ready";
+          snippetCls = "bw-snippet is-muted";
         } else {
-          cell.appendChild(UI.el("span", { class: "bw-snippet is-muted", text: "—" }));
+          snippetText = "—";
+          snippetCls = "bw-snippet is-muted";
         }
-        actTd.replaceChildren(cell);
+
+        if (activeTool) {
+          UI.patchText(ui.toolChip, activeTool);
+          UI.patchAttr(ui.toolChip, "title", activeTool);
+          if (ui.toolChip.parentNode !== ui.actCell) {
+            ui.actCell.insertBefore(ui.toolChip, ui.snippet.parentNode === ui.actCell ? ui.snippet : null);
+          }
+        } else if (ui.toolChip.parentNode === ui.actCell) {
+          ui.toolChip.remove();
+        }
+
+        if (snippetText) {
+          if (ui.snippet.className !== snippetCls) ui.snippet.className = snippetCls;
+          UI.patchText(ui.snippet, snippetText);
+          UI.patchAttr(ui.snippet, "title", snippetTitle);
+          if (ui.snippet.parentNode !== ui.actCell) ui.actCell.appendChild(ui.snippet);
+        } else if (ui.snippet.parentNode === ui.actCell) {
+          ui.snippet.remove();
+        }
       }
 
       // 4. Context cell (MeterBar 42k / 128k · 33% + C:N + inline Compact button)
-      const ctxTd = tr.querySelector('td[data-col="context"]');
-      if (ctxTd) {
-        const ptok = Number(w.prompt_tokens);
-        const ctok = Number(w.completion_tokens);
-        const cached = Number(w.cached_tokens);
-        const maxCtx = Number(w.max_context_tokens || w.max_ctx || 0);
+      if (ui.cols.context) {
         const hasPtok = Number.isFinite(ptok) && ptok > 0;
         const hasCtok = Number.isFinite(ctok) && ctok > 0;
-        const compactions = Number.isFinite(Number(w.compactions)) ? Number(w.compactions) : 0;
-        const compacting = w.compacting === true || state === "compacting" || pendingCompactWorkers.has(wid);
 
-        const rightSlot = UI.el("span", { class: "bw-ctx-actions" });
         if (compactions > 0) {
           const tip = w.last_compact_model
             ? `Compactions completed: ${compactions} (last via ${w.last_compact_model})`
             : `Compactions completed: ${compactions}`;
-          rightSlot.appendChild(UI.StatusPill.create({
-            label: `C:${compactions}`,
-            tone: "neutral",
-            mono: true,
-            title: tip,
-          }).el);
+          ui.compactionsPill.update({ label: `C:${compactions}`, tone: "neutral", title: tip });
+          if (ui.compactionsPill.el.parentNode !== ui.rightSlot) {
+            ui.rightSlot.insertBefore(ui.compactionsPill.el, ui.rightSlot.firstChild);
+          }
+        } else if (ui.compactionsPill.el.parentNode === ui.rightSlot) {
+          ui.compactionsPill.el.remove();
         }
+
         if (!dead) {
-          const compactBtn = UI.ActionButton.create({
-            label: compacting ? "Compacting…" : "Compact",
-            size: "xs",
-            action: "compact",
-            disabled: compacting || ctx.isOffline(),
-            title: `Compact context for @${name}`,
-            onClick: () => compactWorker(wid, name),
-          });
-          compactBtn.el.dataset.focusRole = "compact";
-          rightSlot.appendChild(compactBtn.el);
+          if (typeof ui.compactBtn.setBusy === "function") {
+            ui.compactBtn.setLabel("Compact");
+            ui.compactBtn.setBusy(compactingBusy, compactingBusy ? "Compacting…" : "");
+            ui.compactBtn.setDisabled(compactingBusy || off);
+          } else {
+            ui.compactBtn.setLabel(compactingBusy ? "Compacting…" : "Compact");
+            ui.compactBtn.setDisabled(compactingBusy || off);
+            UI.patchAttr(ui.compactBtn.el, "aria-busy", compactingBusy ? "true" : null);
+            UI.patchData(ui.compactBtn.el, "busy", String(Boolean(compactingBusy)));
+          }
+          ui.compactBtn.setTitle(`Compact context for @${name}`);
+          if (ui.compactBtn.el.parentNode !== ui.rightSlot) ui.rightSlot.appendChild(ui.compactBtn.el);
+        } else if (ui.compactBtn.el.parentNode === ui.rightSlot) {
+          ui.compactBtn.el.remove();
         }
 
         if (maxCtx > 0) {
@@ -821,112 +1013,91 @@
             : Math.min(100, Math.max(0, Math.round((used / maxCtx) * 100)));
           const derivedPct = Math.min(100, Math.max(0, Math.round((used / maxCtx) * 100)));
           const meterUsePct = ctxPctClamped !== null && derivedPct !== pct;
-          const capLeft = UI.el("span", { class: "mono num" },
-            `${ctx.formatCompactTokens(used) || "0"} / ${ctx.formatCompactTokens(maxCtx) || "0"} · `,
-            UI.el("span", { class: "ui-meter-pct", text: `${pct}%` }),
-          );
-          const meter = UI.MeterBar.create({
+          const leftPrefix = `${ctx.formatCompactTokens(used) || "0"} / ${ctx.formatCompactTokens(maxCtx) || "0"} · `;
+          if (ui.capLeftText.nodeValue !== leftPrefix) ui.capLeftText.nodeValue = leftPrefix;
+          UI.patchText(ui.capPctEl, `${pct}%`);
+          if (ui.ctxMode !== "meter") {
+            ui.ctxMode = "meter";
+            ui.ctxMeter.update({ captionRight: ui.rightSlot });
+            ui.cols.context.replaceChildren(ui.ctxMeter.el);
+          }
+          ui.ctxMeter.update({
             label: `${name} context usage`,
             value: meterUsePct ? pct : used,
             max: meterUsePct ? 100 : maxCtx,
-            thresholds: { warn: 75, err: 90 },
-            height: 6,
-            captionLeft: capLeft,
-            captionRight: rightSlot,
           });
-          ctxTd.replaceChildren(meter.el);
         } else {
           // Graceful degradation when server does not report max_context_tokens.
           const kvPct = hasPtok && Number.isFinite(cached) && cached > 0
             ? Math.min(100, Math.round((cached / ptok) * 100))
             : null;
-          const tokWrap = UI.el("div", { class: "ui-meter-head" });
-          const left = UI.el("span", { class: "bw-tokens-cell num" });
-          if (hasPtok || hasCtok) {
-            left.appendChild(document.createTextNode(hasPtok ? ctx.formatCompactTokens(ptok) : "0"));
-            if (kvPct !== null) {
-              left.appendChild(UI.el("span", { class: "bw-sep", text: "·" }));
-              left.appendChild(UI.el("span", { class: "bw-kv", text: `${kvPct}%` }));
-            }
-            left.appendChild(UI.el("span", { class: "bw-sep", text: "·" }));
-            left.appendChild(document.createTextNode(hasCtok ? ctx.formatCompactTokens(ctok) : "0"));
-          } else {
-            left.textContent = "—";
-            left.classList.add("muted");
+          if (ui.ctxMode !== "tokens") {
+            ui.ctxMode = "tokens";
+            ui.tokWrap.replaceChildren(ui.tokLeft, ui.rightSlot);
+            ui.cols.context.replaceChildren(ui.tokWrap);
           }
-          tokWrap.append(left, rightSlot);
-          ctxTd.replaceChildren(tokWrap);
+          ui.tokLeft.classList.toggle("muted", !(hasPtok || hasCtok));
+          if (hasPtok || hasCtok) {
+            const kids = [document.createTextNode(hasPtok ? ctx.formatCompactTokens(ptok) : "0")];
+            if (kvPct !== null) {
+              kids.push(UI.el("span", { class: "bw-sep", text: "·" }), UI.el("span", { class: "bw-kv", text: `${kvPct}%` }));
+            }
+            kids.push(UI.el("span", { class: "bw-sep", text: "·" }), document.createTextNode(hasCtok ? ctx.formatCompactTokens(ctok) : "0"));
+            ui.tokLeft.replaceChildren(...kids);
+          } else {
+            ui.tokLeft.textContent = "—";
+          }
         }
       }
 
       // 5. Turns / Budget cell (preserved during inline editing!)
-      const turnsTd = tr.querySelector('td[data-col="turns"]');
+      const turnsTd = ui.cols.turns;
       if (turnsTd) {
+        const turnsSig = `${wid}|${name}|${state}|${ts.turns}|${ts.burst}|${ts.budget}|${ts.maxTurns}|${isEditing ? 1 : 0}|${pendingBudget ? 1 : 0}`;
         if (isPreserved && turnsTd.querySelector(".bw-budget-input")) {
           const burstNode = turnsTd.querySelector(".bw-turns-burst");
-          if (burstNode) burstNode.textContent = `${ts.burst} /`;
+          if (burstNode) UI.patchText(burstNode, `${ts.burst} /`);
           const applyNode = turnsTd.querySelector(".bw-topup-btn.is-apply");
-          if (applyNode) applyNode.disabled = pendingBudgetWorkers.has(wid);
-        } else {
+          if (applyNode) applyNode.disabled = pendingBudget;
+          ui.turnsSig = turnsSig;
+        } else if (ui.turnsSig !== turnsSig) {
+          ui.turnsSig = turnsSig;
           turnsTd.replaceChildren(buildTurnsCellContent(wid, name, state, ts));
         }
       }
 
       // 6. Actions cell (@ + Pause/Resume + Abort -> Delete once ended)
-      const actionsTd = tr.querySelector('td[data-col="actions"]');
-      if (actionsTd) {
-        const wrap = UI.el("div", { class: "bw-actions-cell" });
-        const busy = pendingActionWorkers.has(wid) || ctx.isOffline();
+      if (ui.cols.actions) {
+        const busy = pendingAction || off;
+        UI.patchAttr(ui.mentionBtn, "title", `Insert @${name} into board composer`);
+        UI.patchAttr(ui.mentionBtn, "aria-label", `Insert @${name} into board composer`);
 
-        wrap.appendChild(UI.el("button", {
-          type: "button",
-          class: "bw-act-btn",
-          text: "@",
-          dataset: { focusRole: "mention", action: "mention" },
-          title: `Insert @${name} into board composer`,
-          "aria-label": `Insert @${name} into board composer`,
-          onclick: () => ctx.insertMention(name),
-        }));
+        if (ui.actionsDead !== dead) {
+          ui.actionsDead = dead;
+          if (!dead) ui.actionsWrap.replaceChildren(ui.mentionBtn, ui.pauseBtn, ui.abortBtn);
+          else ui.actionsWrap.replaceChildren(ui.mentionBtn, ui.deleteBtn);
+        }
 
         if (!dead) {
           const isPaused = state === "paused";
-          wrap.appendChild(UI.el("button", {
-            type: "button",
-            class: "bw-act-btn" + (state === "running" || state === "working" ? " stop" : ""),
-            text: isPaused ? "Resume" : "Pause",
-            disabled: busy,
-            dataset: { focusRole: "pause", action: isPaused ? "resume" : "pause" },
-            title: isPaused
-              ? `Resume @${name} with preserved context`
-              : `Pause @${name} (preserves conversation history)`,
-            "aria-label": `${isPaused ? "Resume" : "Pause"} @${name}`,
-            onclick: () => pauseOrResumeWorker(w, wid, name),
-          }));
+          const nextPauseCls = "bw-act-btn" + (state === "running" || state === "working" ? " stop" : "");
+          if (ui.pauseBtn.className !== nextPauseCls) ui.pauseBtn.className = nextPauseCls;
+          UI.patchText(ui.pauseBtn, isPaused ? "Resume" : "Pause");
+          ui.pauseBtn.disabled = busy;
+          UI.patchData(ui.pauseBtn, "action", isPaused ? "resume" : "pause");
+          UI.patchAttr(ui.pauseBtn, "title", isPaused
+            ? `Resume @${name} with preserved context`
+            : `Pause @${name} (preserves conversation history)`);
+          UI.patchAttr(ui.pauseBtn, "aria-label", `${isPaused ? "Resume" : "Pause"} @${name}`);
 
-          wrap.appendChild(UI.el("button", {
-            type: "button",
-            class: "bw-act-btn stop",
-            text: "Abort",
-            disabled: busy,
-            dataset: { focusRole: "abort", action: "abort" },
-            title: `Abort and terminate @${name}`,
-            "aria-label": `Abort @${name}`,
-            onclick: () => abortWorker(wid, name),
-          }));
+          ui.abortBtn.disabled = busy;
+          UI.patchAttr(ui.abortBtn, "title", `Abort and terminate @${name}`);
+          UI.patchAttr(ui.abortBtn, "aria-label", `Abort @${name}`);
         } else {
-          wrap.appendChild(UI.el("button", {
-            type: "button",
-            class: "bw-act-btn stop",
-            text: "Delete",
-            disabled: busy,
-            dataset: { focusRole: "delete", action: "delete" },
-            title: `Remove ended worker @${name} from the table`,
-            "aria-label": `Delete @${name}`,
-            onclick: () => deleteWorker(wid, name),
-          }));
+          ui.deleteBtn.disabled = busy;
+          UI.patchAttr(ui.deleteBtn, "title", `Remove ended worker @${name} from the table`);
+          UI.patchAttr(ui.deleteBtn, "aria-label", `Delete @${name}`);
         }
-
-        actionsTd.replaceChildren(wrap);
       }
     }
 
@@ -955,6 +1126,7 @@
       const countNode = q("boardWorkerCount");
       const list = Array.isArray(workers) ? workers : [];
       lastWorkers = list;
+      rebuildWorkersIndex(list);
       if (countNode) countNode.textContent = formatFleetSummary(list);
 
       if (typeof coordinatorOnline === "boolean") {
@@ -980,9 +1152,8 @@
       }
 
       if (editingBudgetWorkerId) {
-        const stillLive = list.some(
-          (w) => String(w.worker_id || w.name || "") === editingBudgetWorkerId && isActiveState(String(w.state || "")),
-        );
+        const editTarget = workersById.get(editingBudgetWorkerId);
+        const stillLive = Boolean(editTarget && isActiveState(String(editTarget.state || "")));
         if (!stillLive) {
           editingBudgetWorkerId = null;
           editingBudgetDraft = "";
@@ -1000,10 +1171,18 @@
 
     function updateActiveRow() {
       const activeWid = ctx.getActiveLogWid();
-      for (const row of tableCtrl.tbody.querySelectorAll("tr.bw-row")) {
+      if (typeof tableCtrl.setSelectedKey === "function") {
+        tableCtrl.setSelectedKey(activeWid);
+      } else {
+        UI.patchData(tableCtrl.el, "selectedKey", activeWid || "");
+      }
+      for (const row of tableCtrl.tbody.children) {
+        if (!row.classList?.contains("bw-row")) continue;
         const on = Boolean(activeWid && row.dataset.workerId === activeWid);
+        const wasOn = row.classList.contains("log-active");
         row.classList.toggle("log-active", on);
         UI.patchData(row, "selected", String(on));
+        if (wasOn !== on) row._sig = "";
       }
     }
 
@@ -1011,7 +1190,7 @@
       if (!lastWorkers.length) return null;
       const lastId = ctx.getLastWorkerId();
       if (lastId) {
-        const prev = lastWorkers.find((w) => String(w.worker_id || w.name || "") === lastId);
+        const prev = workersById.get(lastId);
         if (prev) return prev;
       }
       return (

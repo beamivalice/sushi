@@ -756,7 +756,232 @@ async function main() {
     assert.equal(h.document.querySelector('#modelsDetail h2').textContent, weirdId);
   }
 
-  // 7. Security & CSS Hygiene
+  // 7. Settings concurrent toggle race, mcpBoardEnabledFile("0"), syncFieldRowState, preview seq, and effortSave preservation
+  {
+    let resolveMcpPost = null;
+    let resolveTogglePost = null;
+    let resolveHfPost = null;
+    let resolveEffortPost = null;
+    let mcpPosts = 0;
+    let togglePosts = 0;
+    let hfPosts = 0;
+    let hfEnabled = false;
+    let hfLockedNow = true;
+    let mcpLockedNow = false;
+    let deferPreviews = false;
+    let previewDeferred = [];
+
+    const effortFixture = {
+      applies: 'next request',
+      families: [{
+        family: 'qwen4_moe',
+        off_offerable: true,
+        sends: { kind: 'word', choices: ['low', 'medium', 'high'] },
+        default: { builtin: 'medium', file: null, value: 'medium', locked: false, flag: null },
+        rows: [
+          { word: 'off', builtin: { offered: true, sends: null, cap: null, fold_to: null }, file: null, value: { offered: true, sends_kind: 'word', fold_to: null } },
+          { word: 'low', builtin: { offered: true, sends: 'low', cap: 2048, fold_to: null }, file: null, value: { offered: true, sends_kind: 'word', fold_to: null } },
+          { word: 'medium', builtin: { offered: true, sends: 'medium', cap: 8192, fold_to: null }, file: null, value: { offered: true, sends_kind: 'word', fold_to: null } },
+          { word: 'high', builtin: { offered: true, sends: 'high', cap: null, fold_to: null }, file: null, value: { offered: true, sends_kind: 'word', fold_to: null } },
+          { word: 'xhigh', builtin: { offered: false, sends: 'high', cap: null, fold_to: 'high' }, file: null, value: { offered: false, sends_kind: 'word', fold_to: 'high' } },
+          { word: 'max', builtin: { offered: false, sends: 'high', cap: null, fold_to: 'high' }, file: null, value: { offered: false, sends_kind: 'word', fold_to: 'high' } },
+        ],
+      }],
+    };
+
+    const h = bootModelsHarness({
+      models: [{ id: 'm1', state: 'unloaded', bytes_on_disk: 10 * GiB }],
+      settingsModels: [{ id: 'm1', keys: ['ctx_size'], settings: allSettings() }],
+      handlers: {
+        'GET /v1/models/load-preview': () => (deferPreviews
+          ? new Promise((resolve) => { previewDeferred.push(resolve); })
+          : makeResp(200, { data: [] })),
+        'GET /v1/settings': () => makeResp(200, {
+          file: '/h/.sushi/model-settings.json',
+          applies: 'next load of the model',
+          model_keys: ALL_24_SPECS,
+          effort: effortFixture,
+          gpu_limit: { total_ram_bytes: 128 * GiB, in_use_mb: 100000, standard_mb: 100000, iogpu_mb: 100000, global_user_wire_bytes: 128 * GiB, user_wire_bytes: 128 * GiB },
+          server: {
+            models_dir: { default: '/h/.sushi/models', boot_roots: ['/models'], file: null, flag: '', source: 'default', locked: false, applies: 'models are rescanned at once' },
+            prefix_cache_disk_gb: { file: 20, flag: null, source: 'file', locked: false, effective_bytes: 20 * GiB, ask_bytes: 20 * GiB, applies: 'at once' },
+            prefix_cache_mem_gb: { file: null, flag: null, source: 'default', locked: false, ask_bytes: 0, default_bytes: 0, min: 0, max: 512, max_decimals: 1, applies: 'next load' },
+            update_check: { file: null, flag: null, default: true, source: 'default', locked: false, applies: 'applies at once' },
+            pack_update_check: { file: true, flag: null, default: true, source: 'file', locked: false, applies: 'applies at once' },
+            skip_mem_preflight: { file: null, flag: null, default: false, source: 'default', locked: false, applies: 'applies at once' },
+            continue_after_thought: { file: null, flag: null, default: true, source: 'default', locked: false, applies: 'applies at once' },
+            hf_cache: hfLockedNow
+              ? { file: null, flag: '--hf-cache', path: '/h/.cache/hf', default: false, source: 'flag', locked: true, applies: 'models are rescanned at once' }
+              : { file: hfEnabled ? true : null, flag: null, path: '/h/.cache/hf', default: false, source: hfEnabled ? 'file' : 'default', locked: false, applies: 'models are rescanned at once' },
+            port: { file: 12349, flag: null, default: 12345, source: 'file', locked: false, applies: 'next start' },
+            mcp_port: mcpLockedNow
+              ? { file: null, flag: '0', default: 0, suggested: 12346, source: 'flag', locked: true, applies: 'next start' }
+              : { file: 0, flag: null, default: 0, suggested: 12346, source: 'default', locked: false, applies: 'next start' },
+            board: mcpLockedNow
+              ? { enabled: { locked: true, flag: '0' } }
+              : { enabled: { locked: false, file: false } },
+            wired_margin_gib: { file: null, flag: '4', default: 0, min: 0, max: 32, source: 'flag', locked: true, applies: 'applies at once' },
+            max_concurrent: { file: 2, flag: null, default: 1, min: 1, max: 64, source: 'file', locked: false, applies: 'next load' },
+            max_request_mb: { file: null, default: 128, min: 1, max: 1024, source: 'default', locked: false, applies: 'applies at once' },
+          },
+          models: [{ id: 'm1', keys: ['ctx_size'], settings: allSettings() }],
+        }),
+        'POST /v1/settings': ({ body }) => {
+          if (body?.server && 'mcp_port' in body.server) {
+            mcpPosts += 1;
+            return new Promise((resolve) => { resolveMcpPost = () => resolve(makeResp(200, { ok: true })); });
+          }
+          if (body?.server && 'update_check' in body.server) {
+            togglePosts += 1;
+            return new Promise((resolve) => { resolveTogglePost = () => resolve(makeResp(200, { ok: true })); });
+          }
+          if (body?.server && 'hf_cache' in body.server) {
+            hfPosts += 1;
+            return new Promise((resolve) => {
+              resolveHfPost = () => {
+                hfEnabled = Boolean(body.server.hf_cache);
+                resolve(makeResp(200, { ok: true }));
+              };
+            });
+          }
+          if (body?.effort) {
+            return new Promise((resolve) => { resolveEffortPost = () => resolve(makeResp(200, { ok: true })); });
+          }
+          return makeResp(200, { ok: true });
+        },
+      },
+    });
+
+    h.win.sushiAdmin.show('settings');
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    // syncFieldRowState verifies data-source, data-apply-mode, data-dirty, data-invalid, data-locked on Settings rows
+    const portRowEl = h.document.querySelector('.set[data-key="port"]');
+    assert.equal(portRowEl.dataset.source, 'file');
+    assert.equal(portRowEl.dataset.applyMode, 'next-start');
+    assert.equal(portRowEl.dataset.dirty, 'false');
+    assert.equal(portRowEl.dataset.locked, 'false');
+
+    const portIn = h.document.getElementById('portNum');
+    portIn.value = '99999';
+    portIn.dispatchEvent({ type: 'input', bubbles: true });
+    assert.equal(portRowEl.dataset.dirty, 'true', 'dirty port input updates data-dirty="true"');
+    assert.equal(portRowEl.dataset.invalid, 'true', 'invalid port input updates data-invalid="true"');
+
+    const marginRowEl = h.document.querySelector('.set[data-key="wired_margin_gib"]');
+    assert.equal(marginRowEl.dataset.source, 'flag');
+    assert.equal(marginRowEl.dataset.locked, 'true');
+    assert.equal(marginRowEl.dataset.applyMode, 'now');
+
+    const hfRowEl = h.document.querySelector('.set[data-key="hf_cache"]');
+    assert.equal(hfRowEl.dataset.source, 'flag');
+    assert.equal(hfRowEl.dataset.locked, 'true');
+
+    // Concurrent MCP toggle race & mid-flight poll lock preservation
+    const mcpSeg = h.document.getElementById('mcpPortToggle');
+    const mcpOnBtn = mcpSeg.querySelector('button[data-value="on"]');
+    const mcpOffBtn = mcpSeg.querySelector('button[data-value="off"]');
+    mcpOnBtn.dispatchEvent({ type: 'click', bubbles: true });
+    assert.equal(mcpPosts, 1);
+    assert.equal(mcpOnBtn.disabled, true, 'MCP On button disabled during POST');
+    assert.equal(mcpOffBtn.disabled, true, 'MCP Off sibling button locked during POST');
+    // Rapid opposite click must be ignored
+    mcpOffBtn.dispatchEvent({ type: 'click', bubbles: true });
+    assert.equal(mcpPosts, 1, 'rapid click during in-flight MCP save must not fire second POST');
+    // Background poll mid-POST must NOT re-enable or flip MCP toggle back
+    await h.win.sushiAdmin.refresh();
+    await flushMicrotasks();
+    assert.equal(mcpOnBtn.disabled, true, 'mid-flight poll must not re-enable busy MCP button');
+    assert.equal(mcpOffBtn.disabled, true, 'mid-flight poll must not unlock sibling MCP button');
+    assert.equal(mcpSeg.dataset.value, 'on', 'mid-flight poll must not revert optimistic MCP toggle value');
+    // Now server switches to --mcp-port 0 flag-locked (`board.enabled.flag = "0"`) before POST finishes
+    mcpLockedNow = true;
+    resolveMcpPost();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.equal(mcpOnBtn.disabled, true, 'flag-locked MCP button must remain disabled after save finishes');
+    assert.equal(mcpOffBtn.disabled, true, 'flag-locked MCP sibling must remain disabled after save finishes');
+    assert.equal(mcpSeg.dataset.value, 'off', 'mcpBoardEnabledFile("0") must evaluate to false, not Boolean("0")===true');
+    assert.equal(h.document.querySelector('.set[data-key="mcp_port"]').dataset.locked, 'true');
+
+    // Concurrent TOGGLE_KEYS race & mid-flight poll lock preservation
+    const updRow = h.document.querySelector('.set[data-key="update_check"]');
+    const updBtns = updRow.querySelectorAll('.tri button');
+    updBtns[1].dispatchEvent({ type: 'click', bubbles: true }); // On
+    assert.equal(togglePosts, 1);
+    for (const b of updBtns) assert.equal(b.disabled, true, 'all 3 TOGGLE_KEYS buttons locked while saving');
+    updBtns[2].dispatchEvent({ type: 'click', bubbles: true }); // Off
+    assert.equal(togglePosts, 1, 'sibling TOGGLE_KEYS click ignored while saving');
+    await h.win.sushiAdmin.refresh();
+    await flushMicrotasks();
+    for (const b of updBtns) assert.equal(b.disabled, true, 'mid-flight poll must keep all TOGGLE_KEYS buttons disabled');
+    resolveTogglePost();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    for (const b of updBtns) assert.equal(b.disabled, false, 'TOGGLE_KEYS buttons re-enabled after save');
+
+    // effortSave disables Save/Undo/Reset together and preserves edits made while save is in flight
+    const lowCap = h.document.getElementById('eff-low-cap');
+    lowCap.value = '4096';
+    lowCap.dispatchEvent({ type: 'input', bubbles: true });
+    const effSave = h.document.getElementById('effortSave');
+    const effUndo = h.document.getElementById('effortUndo');
+    const effReset = h.document.getElementById('effortReset');
+    effSave.dispatchEvent({ type: 'click', bubbles: true });
+    assert.equal(effSave.disabled, true);
+    assert.equal(effUndo.disabled, true, 'effortUndo disabled while effortSave in flight');
+    assert.equal(effReset.disabled, true, 'effortReset disabled while effortSave in flight');
+    // User edits another row mid-flight
+    const medCap = h.document.getElementById('eff-medium-cap');
+    medCap.value = '9000';
+    medCap.dispatchEvent({ type: 'input', bubbles: true });
+    resolveEffortPost();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.equal(h.document.getElementById('eff-medium-cap').value, '9000', 'mid-flight effort edit must not be discarded after save');
+
+    // refreshPreviews sequence guard: stale #1 resolving after newer #2 must not overwrite #2
+    deferPreviews = true;
+    h.win.sushiAdmin.show('models');
+    await flushMicrotasks();
+    h.win.sushiAdmin.refresh();
+    await flushMicrotasks();
+    assert.ok(previewDeferred.length >= 2, 'overlapping preview fetches both launched (not dropped by boolean lock)');
+    const resolveStale = previewDeferred[0];
+    const resolveFresh = previewDeferred[previewDeferred.length - 1];
+    resolveFresh(makeResp(200, { data: [{ model: 'm1', fits: true, unload: [{ id: 'fresh-evict' }] }] }));
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.match(h.document.querySelector('#modelsDetail [data-banner="load-preview"]').textContent, /fresh-evict/);
+    resolveStale(makeResp(200, { data: [{ model: 'm1', fits: true, unload: [{ id: 'stale-evict' }] }] }));
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.match(h.document.querySelector('#modelsDetail [data-banner="load-preview"]').textContent, /fresh-evict/, 'stale preview response must not overwrite newer preview');
+    deferPreviews = false;
+
+    // #modelsHfCache button label must update to "HF cache: On" after save (not revert to stale "+ HF cache")
+    hfLockedNow = false;
+    await h.win.sushiAdmin.refresh();
+    await flushMicrotasks();
+    const hfBtn = h.document.getElementById('modelsHfCache');
+    assert.equal(hfBtn.textContent, '+ HF cache');
+    hfBtn.dispatchEvent({ type: 'click', bubbles: true });
+    assert.equal(hfPosts, 1);
+    assert.equal(hfBtn.textContent, 'Scanning…');
+    hfBtn.dispatchEvent({ type: 'click', bubbles: true });
+    assert.equal(hfPosts, 1, 'duplicate #modelsHfCache click ignored while saving');
+    resolveHfPost();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.equal(hfBtn.textContent, 'HF cache: On', '#modelsHfCache label must reflect saved state after toggle');
+    assert.equal(hfBtn.getAttribute('aria-pressed'), 'true');
+  }
+
+  // 8. Security & CSS Hygiene
   {
     const modelsSrc = fs.readFileSync(path.join(REPO_ROOT, 'src/webui/js/models.js'), 'utf8');
     const adminSrc = fs.readFileSync(path.join(REPO_ROOT, 'src/webui/js/admin.js'), 'utf8');

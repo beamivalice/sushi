@@ -56,7 +56,9 @@
     let localSeq = 1;
     let activePreset = "";
     let spawning = false;
-    let rerolling = false;
+    let nameUserEdited = false;
+    let suggestSeq = 0;
+    let suggestAbort = null;
 
     const localSuggestName = () => {
       const adj = FALLBACK_ADJ[Math.floor(Math.random() * FALLBACK_ADJ.length)];
@@ -82,9 +84,17 @@
       action: "reroll-name",
       title: "Suggest another worker name",
       ariaLabel: "Suggest another worker name",
-      onClick: () => suggestName(),
+      onClick: () => {
+        nameUserEdited = false;
+        suggestName({ force: true });
+      },
     });
     fName.addEventListener("input", () => {
+      nameUserEdited = true;
+      if (suggestAbort) {
+        suggestAbort.abort();
+        suggestAbort = null;
+      }
       avatarPreview.update({ name: fName.value.trim() || "worker" });
       nameRow.setError("");
     });
@@ -289,23 +299,36 @@
       }
     }
 
-    async function suggestName() {
-      if (rerolling) return;
-      rerolling = true;
+    async function suggestName({ force = false } = {}) {
+      if (force) nameUserEdited = false;
+      if (!force && nameUserEdited) return;
+      if (suggestAbort) {
+        suggestAbort.abort();
+        suggestAbort = null;
+      }
+      const mine = ++suggestSeq;
+      const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+      suggestAbort = ctrl;
       try {
-        const resp = await ctx.api("/api/board/namer/suggest", { silentAuth: true }).catch(() => null);
+        const resp = await ctx.api(
+          "/api/board/namer/suggest",
+          ctrl ? { silentAuth: true, signal: ctrl.signal } : { silentAuth: true },
+        ).catch(() => null);
+        if (mine !== suggestSeq || ctrl?.signal?.aborted || nameUserEdited) return;
         if (resp?.ok) {
           const data = await resp.json().catch(() => null);
+          if (mine !== suggestSeq || ctrl?.signal?.aborted || nameUserEdited) return;
           if (typeof data?.name === "string" && data.name.trim()) {
             fName.value = data.name.trim();
             avatarPreview.update({ name: fName.value });
             return;
           }
         }
+        if (mine !== suggestSeq || ctrl?.signal?.aborted || nameUserEdited) return;
         fName.value = localSuggestName();
         avatarPreview.update({ name: fName.value });
       } finally {
-        rerolling = false;
+        if (suggestAbort === ctrl) suggestAbort = null;
       }
     }
 
@@ -314,7 +337,14 @@
       group: "board-top-pane",
       closeTriggers: [q("boardCreateClose"), q("boardCreateCancel")],
       onToggle: (open) => {
-        if (!open) return;
+        if (!open) {
+          suggestSeq += 1;
+          if (suggestAbort) {
+            suggestAbort.abort();
+            suggestAbort = null;
+          }
+          return;
+        }
         syncModels();
         const defs = ctx.getBoardDefaults();
         fCompactAt.value = String(defs.defaultCompactPct ?? 90);
@@ -330,11 +360,11 @@
         turnsRow.setError("");
         compactRow.setError("");
         errBanner?.clear();
-        if (!fName.value.trim()) {
+        if (!nameUserEdited && !fName.value.trim()) {
           fName.value = localSuggestName();
           avatarPreview.update({ name: fName.value });
+          suggestName();
         }
-        suggestName();
       },
     });
 
@@ -415,6 +445,7 @@
         } catch {}
         fPrompt.value = "";
         fName.value = "";
+        nameUserEdited = false;
         paneCtrl?.close({ focusTrigger: true });
         ctx.toast(`Spawned @${spawnedName}`, "ok");
         ctx.refreshWorkers?.();

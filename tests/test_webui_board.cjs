@@ -575,7 +575,241 @@ async function main() {
     win.sushiBoard.show('dashboard');
   }
 
-  // 4. CSS 7-size scale & dark/light token hygiene audit on .ui-* primitives and #boardPanel rules
+  // 4. DeepHunter Regressions: Auto Fast Model "", stale settings fetch seq, custom Create name preservation,
+  //    post-await worker lookup, whitespace stateSlug, missing log_path sync, tr._sig avatar reuse,
+  //    Compact busy attrs, DataTable selectedKey sync, log 500-entry eviction, compaction count, stopWorkerTurn 503,
+  //    and clearing Escape guard.
+  {
+    let resolveStaleSettings = null;
+    let resolveNamer = null;
+    let resolvePause = null;
+    let resolveCompact = null;
+    let resolveClear = null;
+    let settingsFetchCalls = 0;
+    let currentWorkers = [
+      {
+        worker_id: 'w1',
+        name: 'alpha-bee-1',
+        model: 'Model-A',
+        access_mode: 'read_only',
+        state: 'running',
+        max_context_tokens: 100000,
+        context_tokens: 25000,
+        turns: 3,
+        turn_budget: 64,
+      },
+      {
+        worker_id: 'w2',
+        name: 'weird-state-2',
+        model: 'Model-A',
+        access_mode: 'full_access',
+        state: 'warm boot',
+        turns: 1,
+        turn_budget: 32,
+      },
+    ];
+
+    const bigLogEntries = [];
+    for (let i = 1; i <= 515; i += 1) {
+      bigLogEntries.push({ seq: i, ts_ms: 1700000000000 + i * 10, turn: 1, category: 'tool', kind: 'tool_end', tool: 'bash', is_error: false, summary: `cmd-${i}` });
+    }
+
+    let deferWorkerGet = false;
+    let stopStatus = 503;
+    const { win, document, requests, modelStore } = bootBoardHarness({
+      models: [
+        { id: 'Model-A', state: 'ready', context_length: 131072 },
+        { id: 'Model-Fast-8B', state: 'ready', context_length: 32768 },
+      ],
+      handlers: {
+        'GET /api/board/workers': () => (deferWorkerGet
+          ? new Promise(() => {})
+          : makeResp(200, {
+            coordinator_online: true,
+            fast_model: { configured: 'Model-Fast-8B', active: 'Model-Fast-8B', mode: 'explicit_loaded' },
+            workers: currentWorkers.map((w) => ({ ...w })),
+          })),
+        'GET /v1/settings': () => {
+          settingsFetchCalls += 1;
+          if (settingsFetchCalls === 1) {
+            return new Promise((resolve) => {
+              resolveStaleSettings = () => resolve(makeResp(200, {
+                server: { board: { fast_model: { file: 'Model-Fast-8B' }, default_compact_pct: { file: 90 }, default_max_turns: { file: 96 }, default_access: { file: 'read_only' } } },
+              }));
+            });
+          }
+          return makeResp(200, {
+            server: { board: { fast_model: { file: null }, default_compact_pct: { file: 77 }, default_max_turns: { file: 96 }, default_access: { file: 'read_only' } } },
+          });
+        },
+        'POST /v1/settings': () => makeResp(200, { ok: true }),
+        'GET /api/board/namer/suggest': ({ opts } = {}) => new Promise((resolve, reject) => {
+          const onAbort = () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+          if (opts?.signal?.aborted) { onAbort(); return; }
+          opts?.signal?.addEventListener?.('abort', onAbort, { once: true });
+          resolveNamer = (name) => resolve(makeResp(200, { name }));
+        }),
+        'POST /api/board/workers/pause': () => new Promise((resolve) => {
+          resolvePause = () => resolve(makeResp(200, { ok: true }));
+        }),
+        'POST /api/board/workers/compact': () => new Promise((resolve) => {
+          resolveCompact = () => resolve(makeResp(200, { ok: true }));
+        }),
+        'POST /api/board/workers/abort': () => makeResp(stopStatus, { error: 'MCP offline' }),
+        'POST /api/board/clear': () => new Promise((resolve) => {
+          resolveClear = () => resolve(makeResp(200, { ok: true }));
+        }),
+        'GET /api/board/workers/w1/log': () => makeResp(200, {
+          worker_id: 'w1',
+          name: 'alpha-bee-1',
+          state: 'running',
+          head: 515,
+          counts: { lifecycle: 2, tool: 515, thinking: 0, assistant: 0, board: 0, usage: 0, compaction: 2 },
+          live: {
+            turn: 3,
+            thinking_text: '```inline```\n\n```\ncode line 1\n\ncode line 2\n```\n',
+            thinking_chars: 46,
+            assistant_text: '',
+            streaming_chars: 0,
+          },
+          entries: bigLogEntries,
+        }),
+      },
+    });
+
+    win.sushiBoard.show('board');
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    // Whitespace stateSlug ("warm boot" -> "state-warm-boot") never throws DOMException
+    const w2Row = document.querySelector('#boardWorkers tr.bw-row[data-worker-id="w2"]');
+    assert.ok(w2Row, 'worker with whitespace state renders without throwing');
+    assert.ok(w2Row.classList.contains('state-warm-boot'));
+    assert.ok(w2Row.querySelector('.bw-state-pill').classList.contains('state-warm-boot'));
+
+    // tr._sig + persistent tr._ui preserves PixelAvatar SVG node across identical polls
+    const w1Row = document.querySelector('#boardWorkers tr.bw-row[data-worker-id="w1"]');
+    const avatarSvgBefore = w1Row.querySelector('[data-ui="pixel-avatar"] svg');
+    win.sushiBoard._modules.workers.render(currentWorkers.map((w) => ({ ...w })), true);
+    assert.strictEqual(w1Row.querySelector('[data-ui="pixel-avatar"] svg'), avatarSvgBefore, 'unchanged worker row must reuse exact PixelAvatar SVG');
+
+    // Compact button syncs aria-busy & data-busy while in pendingCompactWorkers
+    const compactBtn = w1Row.querySelector('button[data-action="compact"]');
+    compactBtn.click();
+    assert.equal(compactBtn.getAttribute('aria-busy'), 'true');
+    assert.equal(compactBtn.dataset.busy, 'true');
+    resolveCompact();
+    await flushMicrotasks();
+    assert.equal(compactBtn.getAttribute('aria-busy'), null);
+    assert.equal(compactBtn.dataset.busy, 'false');
+
+    // Post-await worker lookup: poll replaces worker objects during Pause POST; fresh object gets state="paused"
+    deferWorkerGet = true;
+    w1Row.querySelector('button[data-action="pause"]').click();
+    // Simulate 4s poll replacing lastWorkers with brand-new objects while Pause POST is in flight
+    win.sushiBoard._modules.workers.render(currentWorkers.map((w) => ({ ...w })), true);
+    resolvePause();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.equal(w1Row.querySelector('button[data-action="resume"]')?.textContent, 'Resume', 'pause must mutate current worker object after poll replacement');
+    deferWorkerGet = false;
+
+    // Auto Fast Model "" stays "" across modelStore poll + stale fetchSettings #1 cannot overwrite saved 77%
+    win.sushiBoard.openSettings();
+    const fastSel = document.getElementById('boardSettingFastModel');
+    assert.equal(fastSel.value, 'Model-Fast-8B');
+    fastSel.value = '';
+    fastSel.dispatchEvent({ type: 'change', bubbles: true });
+    modelStore.emit();
+    assert.equal(fastSel.value, '', 'Auto "" selection must not revert on modelStore poll');
+    document.getElementById('boardSettingCompactPct').value = '77';
+    document.getElementById('boardSettingCompactPct').dispatchEvent({ type: 'input', bubbles: true });
+    document.getElementById('boardSettingsForm').dispatchEvent({ type: 'submit' });
+    await flushMicrotasks();
+    await flushMicrotasks();
+    const savedPost = requests.find((r) => r.method === 'POST' && r.url === '/v1/settings');
+    assert.equal(savedPost.body.server.board.fast_model, null, 'Auto selection saves fast_model: null');
+    assert.equal(win.sushiBoard._modules.settings.getDefaults().defaultCompactPct, 77);
+    // Now resolve stale fetch #1 (which carried old 90% and Model-Fast-8B)
+    resolveStaleSettings();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.equal(win.sushiBoard._modules.settings.getDefaults().defaultCompactPct, 77, 'stale /v1/settings must not overwrite freshly saved Board Settings');
+    assert.equal(win.sushiBoard._modules.settings.getDefaults().fastModel, '', 'stale /v1/settings must not restore old Fast Model');
+
+    // Create Worker: custom name preserved across in-flight namer response & pane reopen; Reroll overrides
+    win.sushiBoard.openCreate();
+    const nameInput = document.getElementById('boardCreateName');
+    nameInput.value = 'audit-gpu';
+    nameInput.dispatchEvent({ type: 'input', bubbles: true });
+    resolveNamer('random-otter-9');
+    await flushMicrotasks();
+    assert.equal(nameInput.value, 'audit-gpu', 'in-flight namer response must not clobber user-typed name');
+    win.sushiBoard.openSettings(); // closes Create via group
+    win.sushiBoard.openCreate();   // reopens Create
+    assert.equal(nameInput.value, 'audit-gpu', 'reopening Create must preserve user-typed name');
+    document.getElementById('boardCreateReroll').click();
+    resolveNamer('fresh-falcon-7');
+    await flushMicrotasks();
+    assert.equal(nameInput.value, 'fresh-falcon-7', 'explicit Reroll updates worker name');
+
+    // Closing Create while a reroll namer request is in flight must NOT fall back to localSuggestName()
+    document.getElementById('boardCreateReroll').click();
+    const beforeCloseName = nameInput.value;
+    win.sushiBoard._modules.create.close();
+    resolveNamer('late-ignored-9');
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.equal(nameInput.value, beforeCloseName, 'aborted suggestName on pane close must not overwrite fName via localSuggestName');
+
+    // Open log drawer on worker WITHOUT log_path: DataTable selectedKey syncs, 500-entry eviction caps DOM,
+    // Compaction chip shows (2) without double-counting All, and worker poll syncs header meta without log_path!
+    w1Row.querySelector('.bw-worker-btn').click();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.equal(document.getElementById('boardWorkersTable').dataset.selectedKey, 'w1');
+    assert.equal(document.querySelectorAll('#boardLogList .board-log-entry').length, 500, 'domEntryCount eviction caps log DOM at 500');
+    assert.equal(document.querySelector('#boardLogList .board-log-entry').dataset.seq, '16', 'oldest 15 entries evicted');
+    const allChip = document.querySelector('#boardLogFilters button[data-category="all"]');
+    const compChip = document.querySelector('#boardLogFilters button[data-category="compaction"]');
+    assert.equal(allChip.textContent, 'All (517)', 'All sums only the 6 server categories (2+515), never double-counting compaction');
+    assert.equal(compChip.textContent, 'Compaction (2)', 'Compaction chip displays counts.compaction badge');
+
+    // Worker poll with NO log_path still updates open log drawer metadata (model & access)
+    win.sushiBoard._modules.workers.render([
+      { ...currentWorkers[0], model: 'Model-B-Updated', access_mode: 'full_access', state: 'running' },
+      currentWorkers[1],
+    ], true);
+    assert.equal(document.getElementById('boardLogModelChip').textContent, 'Model-B-Updated');
+    assert.equal(document.getElementById('boardLogAccessHost').textContent, 'RW');
+
+    // Live streaming markdown with inline triple-backticks followed by a real fenced code block containing blank lines
+    const liveMd = document.querySelector('#boardSessionLive .live-thinking .board-live-md');
+    assert.ok(liveMd, 'live thinking card rendered');
+    const liveTail = liveMd.querySelector('.board-live-tail');
+    assert.ok(liveTail, 'live thinking tail block present');
+    assert.ok(liveTail.textContent.includes('code line 1') && liveTail.textContent.includes('code line 2'),
+      'inline triple-backticks must not fool fence tracker into splitting a real fenced code block across frozen/tail');
+
+    // Escape on #boardClearConfirm while clearing === true does NOT close pane
+    document.getElementById('boardClear').click();
+    assert.equal(document.getElementById('boardClearConfirm').hidden, false);
+    document.getElementById('boardClearYes').click();
+    document.getElementById('boardClearConfirm').dispatchEvent({ type: 'keydown', key: 'Escape', bubbles: true, cancelable: true });
+    assert.equal(document.getElementById('boardClearConfirm').hidden, false, 'Escape must not close clearConfirm while clearing is in flight');
+    resolveClear();
+    await flushMicrotasks();
+    assert.equal(document.getElementById('boardClearConfirm').hidden, true);
+
+    // stopWorkerTurn 503 calls handleAuthOrOffline and transitions Board offline
+    document.getElementById('boardSessionStop').click();
+    await flushMicrotasks();
+    assert.equal(document.getElementById('boardOffline').hidden, false, 'stopWorkerTurn 503 must transition Board offline');
+
+    win.sushiBoard.show('dashboard');
+  }
+
+  // 5. CSS 7-size scale & dark/light token hygiene audit on .ui-* primitives and #boardPanel rules
   {
     const uiSection = stylesCss.slice(
       stylesCss.indexOf('/* Shared SushiUI Primitives'),

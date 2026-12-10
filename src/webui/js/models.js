@@ -12,6 +12,7 @@
   const GiB = 1024 ** 3;
   const CONTEXT_FLOOR = { ctx_size: 256 };
   const LOOP_KEYS = ["loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos"];
+  const LOOP_KEY_SET = new Set(LOOP_KEYS);
 
   const DOMAINS = [
     {
@@ -146,31 +147,38 @@
   // directly locked by `--ssd-budget-gb` — never on modern `--memory-budget-gb` cross-locks),
   // and per-model min/max limit clamping.
   function filterVisibleSpecs(modelKeys, m, { loopControlsVisible = false, loopMeta = null, advMode = false } = {}) {
-    const keys = m?.keys ?? [];
+    const keySet = new Set(m?.keys ?? []);
     const settings = m?.settings ?? {};
-    return (modelKeys ?? []).filter((spec) => {
-      const s = settings[spec.name];
-      if (spec.name === "ssd_budget_gb") {
+    const limits = m?.limits;
+    const out = [];
+    for (const spec of modelKeys ?? []) {
+      const name = spec.name;
+      const s = settings[name];
+      let visible;
+      if (name === "ssd_budget_gb") {
         // Deprecated in Sushi 2.0: surface only when already saved, invalid, or directly pinned via --ssd-budget-gb.
-        return Boolean(s?.file != null || s?.invalid != null || (s?.flag != null && !isCrossLockedSsdFlag(s.flag)));
-      }
-      if (spec.name === "loop_exit_cos") {
-        return Boolean(
-          loopControlsVisible && (loopMeta?.exit_supported || keys.includes("loop_exit_cos") || s?.file != null || s?.flag != null)
+        visible = Boolean(s?.file != null || s?.invalid != null || (s?.flag != null && !isCrossLockedSsdFlag(s.flag)));
+      } else if (name === "loop_exit_cos") {
+        visible = Boolean(
+          loopControlsVisible && (loopMeta?.exit_supported || keySet.has("loop_exit_cos") || s?.file != null || s?.flag != null)
+        );
+      } else if (LOOP_KEY_SET.has(name)) {
+        visible = Boolean(loopControlsVisible);
+      } else {
+        visible = Boolean(
+          s?.file != null || s?.flag != null || s?.invalid != null || keySet.has(name) || (advMode && limits?.[name]?.disabled)
         );
       }
-      if (LOOP_KEYS.includes(spec.name)) return Boolean(loopControlsVisible);
-      return Boolean(
-        s?.file != null || s?.flag != null || s?.invalid != null || keys.includes(spec.name) || (advMode && m?.limits?.[spec.name]?.disabled)
-      );
-    }).map((spec) => {
-      const max = m?.limits?.[spec.name]?.max;
-      const min = Math.max(spec.min ?? 0, CONTEXT_FLOOR[spec.name] ?? 0);
+      if (!visible) continue;
+      const max = limits?.[name]?.max;
+      const min = Math.max(spec.min ?? 0, CONTEXT_FLOOR[name] ?? 0);
       if ((max != null && max < spec.max) || (spec.min != null && min > spec.min)) {
-        return { ...spec, min, max: Math.min(max ?? Infinity, spec.max) };
+        out.push({ ...spec, min, max: Math.min(max ?? Infinity, spec.max) });
+      } else {
+        out.push(spec);
       }
-      return spec;
-    });
+    }
+    return out;
   }
 
   function effectiveRaw(m, key, draftTexts) {
@@ -374,9 +382,13 @@
     const out = [];
 
     for (const def of DOMAINS) {
-      const quickSpecs = def.quick.map((k) => specMap.get(k)).filter(Boolean);
-      const tuningSpecs = def.tuning.map((k) => specMap.get(k)).filter(Boolean);
-      const allSpecs = [...quickSpecs, ...tuningSpecs];
+      const quickSpecs = [];
+      for (const k of def.quick) { const sp = specMap.get(k); if (sp) quickSpecs.push(sp); }
+      const tuningSpecs = [];
+      for (const k of def.tuning) { const sp = specMap.get(k); if (sp) tuningSpecs.push(sp); }
+      const allSpecs = quickSpecs.length && tuningSpecs.length
+        ? [...quickSpecs, ...tuningSpecs]
+        : quickSpecs.length ? quickSpecs.slice() : tuningSpecs.slice();
 
       // Visibility gate per domain
       if (def.id === "context" && !allSpecs.length) continue;
@@ -386,18 +398,27 @@
       if (def.id === "loop" && !loopVis) continue;
       if (def.id === "runtime" && !allSpecs.length) continue;
 
-      const customizedCount = allSpecs.filter((s) => isKeyCustomized(m, s.name)).length;
-      const dirtyCount = allSpecs.filter((s) => dirtySet.has(s.name)).length;
-      const lockedCount = allSpecs.filter((s) => Boolean(m.settings?.[s.name]?.locked)).length;
-      const invalidCount = allSpecs.filter((s) => invalidSet.has(s.name)).length;
-      const refusedCount = allSpecs.filter((s) => refusedSet.has(s.name)).length;
-      const filterMatchCount = allSpecs.filter((s) => (
-        isKeyCustomized(m, s.name)
-        || Boolean(m.settings?.[s.name]?.locked)
-        || dirtySet.has(s.name)
-        || invalidSet.has(s.name)
-        || refusedSet.has(s.name)
-      )).length;
+      let customizedCount = 0;
+      let dirtyCount = 0;
+      let lockedCount = 0;
+      let invalidCount = 0;
+      let refusedCount = 0;
+      let filterMatchCount = 0;
+      const settings = m.settings;
+      for (const s of allSpecs) {
+        const name = s.name;
+        const cust = isKeyCustomized(m, name);
+        const dirty = dirtySet.has(name);
+        const locked = Boolean(settings?.[name]?.locked);
+        const invalid = invalidSet.has(name);
+        const refused = refusedSet.has(name);
+        if (cust) customizedCount += 1;
+        if (dirty) dirtyCount += 1;
+        if (locked) lockedCount += 1;
+        if (invalid) invalidCount += 1;
+        if (refused) refusedCount += 1;
+        if (cust || locked || dirty || invalid || refused) filterMatchCount += 1;
+      }
 
       let defaultOpen = false;
       if (def.id === "context" || def.id === "generation") {

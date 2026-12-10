@@ -105,8 +105,11 @@
 
     const errBanner = UI.Banner.bind(q("boardSettingsError"));
 
+    let settingsFetchSeq = 0;
+    let settingsAppliedSeq = 0;
+
     function rebuildFastModelOptions() {
-      const prev = sFastModel.value || state.fastModel;
+      const prev = state.dirty ? sFastModel.value : state.fastModel;
       const seen = new Set([""]);
       const opts = [UI.el("option", { value: "", text: "Auto (use worker's loaded model)" })];
       const list = ctx.getModels();
@@ -253,19 +256,26 @@
     }
 
     async function fetchSettings() {
+      const mine = ++settingsFetchSeq;
       try {
         const [propsResp, setResp] = await Promise.all([
           ctx.api("/props", { silentAuth: true }).catch(() => null),
           ctx.api("/v1/settings", { silentAuth: true }).catch(() => null),
         ]);
+        if (mine < settingsAppliedSeq) return;
+        let p = null;
+        let s = null;
         if (propsResp?.ok) {
-          const p = await propsResp.json().catch(() => null);
-          if (p) applyServerSnapshot(p);
+          p = await propsResp.json().catch(() => null);
+          if (mine < settingsAppliedSeq) return;
         }
         if (setResp?.ok) {
-          const s = await setResp.json().catch(() => null);
-          if (s) applyServerSnapshot(s);
+          s = await setResp.json().catch(() => null);
+          if (mine < settingsAppliedSeq) return;
         }
+        settingsAppliedSeq = mine;
+        if (p) applyServerSnapshot(p);
+        if (s) applyServerSnapshot(s);
       } catch {}
     }
 
@@ -314,6 +324,7 @@
         const isPre110Settings = resp.status === 404 || (resp.status === 400 && /unknown_setting|unknown.*board/i.test(raw));
         if (isPre110Settings) {
           // Graceful degradation against pre-1.10 servers that do not persist `server.board`.
+          settingsAppliedSeq = ++settingsFetchSeq;
           if (!state.fastModelLocked) {
             state.fastModel = nextFast;
             state.fastInfo = nextFast
@@ -332,6 +343,7 @@
           errBanner?.show(ctx.formatErrorBody(raw, `Failed to save board settings (${resp.status})`), { tone: "err" });
           return;
         }
+        settingsAppliedSeq = ++settingsFetchSeq;
         if (!state.fastModelLocked) state.fastModel = nextFast;
         state.defaultCompactPct = compactVal;
         state.defaultMaxTurns = turnsVal;

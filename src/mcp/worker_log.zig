@@ -422,6 +422,7 @@ pub const WorkerLog = struct {
     mu: std.Io.Mutex = .init,
     next_seq: u64 = 0,
     counts: [LogCategory.COUNT]u64 = @splat(0),
+    compaction_count: u64 = 0,
     entries: std.ArrayList(LogEntry) = .empty,
     ring_start: usize = 0,
     file: ?std.Io.File = null,
@@ -566,6 +567,9 @@ pub const WorkerLog = struct {
         self.next_seq += 1;
         const seq = self.next_seq;
         self.counts[@backingInt(input.category)] += 1;
+        if (std.mem.eql(u8, kind_slice, KIND_COMPACTION)) {
+            self.compaction_count += 1;
+        }
 
         const entry: LogEntry = .{
             .seq = seq,
@@ -694,7 +698,7 @@ pub const WorkerLog = struct {
         }
         try out.print(
             allocator,
-            ",\"head\":{d},\"counts\":{{\"lifecycle\":{d},\"thinking\":{d},\"assistant\":{d},\"tool\":{d},\"board\":{d},\"usage\":{d}}}",
+            ",\"head\":{d},\"counts\":{{\"lifecycle\":{d},\"thinking\":{d},\"assistant\":{d},\"tool\":{d},\"board\":{d},\"usage\":{d},\"compaction\":{d}}}",
             .{
                 self.next_seq,
                 self.counts[@backingInt(LogCategory.lifecycle)],
@@ -703,6 +707,7 @@ pub const WorkerLog = struct {
                 self.counts[@backingInt(LogCategory.tool)],
                 self.counts[@backingInt(LogCategory.board)],
                 self.counts[@backingInt(LogCategory.usage)],
+                self.compaction_count,
             },
         );
         if (live_opt) |lv| {
@@ -921,6 +926,7 @@ test "worker_log: ring eviction, category filtering, lifetime counts, and JSONL 
     try std.testing.expectEqual(@as(i64, 1), counts.get("thinking").?.integer);
     try std.testing.expectEqual(@as(i64, 520), counts.get("tool").?.integer);
     try std.testing.expectEqual(@as(i64, 1), counts.get("usage").?.integer);
+    try std.testing.expectEqual(@as(i64, 0), counts.get("compaction").?.integer);
 
     const live = obj.get("live").?.object;
     try std.testing.expectEqualStrings("live-thought", live.get("thinking_text").?.string);
@@ -1011,6 +1017,9 @@ test "worker_log: compaction event serializes before/after tokens, model, elapse
 
     var parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
     defer parsed.deinit();
+    const counts = parsed.value.object.get("counts").?.object;
+    try std.testing.expectEqual(@as(i64, 2), counts.get("lifecycle").?.integer);
+    try std.testing.expectEqual(@as(i64, 2), counts.get("compaction").?.integer);
     const entries = parsed.value.object.get("entries").?.array.items;
     try std.testing.expectEqual(@as(usize, 2), entries.len);
 

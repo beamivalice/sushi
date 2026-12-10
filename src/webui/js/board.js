@@ -247,23 +247,62 @@
     }
   }
 
+  function attachImeGuard(input) {
+    if (!input) return () => false;
+    if (typeof window !== "undefined" && typeof window.createImeGuard === "function") {
+      return window.createImeGuard(input);
+    }
+    let composing = false;
+    let sawComposingEnter = false;
+    let compositionEndAt = 0;
+    const now = () => (typeof performance !== "undefined" && performance.now ? performance.now() : Date.now());
+    input.addEventListener("compositionstart", () => {
+      composing = true;
+      sawComposingEnter = false;
+      compositionEndAt = 0;
+    });
+    input.addEventListener("compositionend", () => {
+      composing = false;
+      compositionEndAt = sawComposingEnter ? 0 : now();
+      sawComposingEnter = false;
+    });
+    return (event) => {
+      const isEnter = event.key === "Enter" || event.code === "Enter" || event.code === "NumpadEnter";
+      if (event.isComposing || composing || event.keyCode === 229 || event.which === 229) {
+        if (isEnter && (composing || event.isComposing)) sawComposingEnter = true;
+        compositionEndAt = 0;
+        return true;
+      }
+      if (event.key === "Enter" && compositionEndAt && now() - compositionEndAt < 100) {
+        compositionEndAt = 0;
+        return true;
+      }
+      if (event.key !== "Enter") compositionEndAt = 0;
+      return false;
+    };
+  }
+
   function renderBoardMarkdown(container, text, { mentions = false } = {}) {
     const s = String(text ?? "");
     const tmp = document.createElement("div");
     if (typeof renderMarkdown === "function") {
-      tmp.appendChild(renderMarkdown(s, { allowImages: false }));
-      if (window.DOMPurify?.isSupported) {
-        DOMPurify.sanitize(tmp, BOARD_PURIFY_CFG);
-      }
-      for (const btn of tmp.querySelectorAll('.code-block .cb-actions button[aria-label="Copy code"]')) {
-        if (!btn.querySelector("use")) btn.replaceChildren(UI.icon("copy", 13));
-      }
-      for (const a of tmp.querySelectorAll("a[href]")) {
-        if (!/^https?:\/\//i.test(a.getAttribute("href") || "")) a.removeAttribute("href");
-        else {
-          a.target = "_blank";
-          a.rel = "noopener noreferrer";
+      try {
+        tmp.appendChild(renderMarkdown(s, { allowImages: false }));
+        if (window.DOMPurify?.isSupported) {
+          DOMPurify.sanitize(tmp, BOARD_PURIFY_CFG);
         }
+        for (const btn of tmp.querySelectorAll('.code-block .cb-actions button[aria-label="Copy code"]')) {
+          if (!btn.querySelector("use")) btn.replaceChildren(UI.icon("copy", 13));
+        }
+        for (const a of tmp.querySelectorAll("a[href]")) {
+          if (!/^https?:\/\//i.test(a.getAttribute("href") || "")) a.removeAttribute("href");
+          else {
+            a.target = "_blank";
+            a.rel = "noopener noreferrer";
+          }
+        }
+      } catch {
+        tmp.replaceChildren(document.createTextNode(s));
       }
     } else {
       tmp.appendChild(document.createTextNode(s));
@@ -272,10 +311,23 @@
     container.replaceChildren(...tmp.childNodes);
   }
 
+  q("boardClearConfirm")?.addEventListener("keydown", (e) => {
+    if (clearing && e.key === "Escape") {
+      e.preventDefault();
+      e.stopImmediatePropagation?.();
+      e.stopPropagation?.();
+    }
+  }, true);
+
   const clearConfirmPane = UI.CollapsiblePane.bind(q("boardClearConfirm"), q("boardClear"), {
     id: "boardClearConfirm",
     closeOnEscape: true,
-    onToggle: (open) => {
+    canClose: ({ reason } = {}) => !clearing || reason === "api",
+    onToggle: (open, { reason } = {}) => {
+      if (!open && clearing && reason === "escape") {
+        clearConfirmPane?.open({ reason: "guard" });
+        return;
+      }
       if (open) q("boardClearCancel")?.focus?.();
     },
   });
@@ -469,6 +521,7 @@
     formatCompactTokens,
     shortenModelName,
     renderBoardMarkdown,
+    attachImeGuard,
     insertMention,
     setFeedback,
     handleAuthOrOffline,
@@ -561,14 +614,16 @@
     }
 
     let added = 0;
+    const frag = document.createDocumentFragment();
     for (const msg of messages || []) {
       const seq = Number(msg.seq);
       if (Number.isFinite(seq) && seq > headSeq) headSeq = seq;
       if (seenSeqs.has(seq)) continue;
       seenSeqs.add(seq);
-      feed.appendChild(buildMessageRow(msg));
+      frag.appendChild(buildMessageRow(msg));
       added += 1;
     }
+    if (added > 0) feed.appendChild(frag);
 
     while (feed.children.length > MAX_DOM_MESSAGES) {
       const first = feed.firstElementChild;
@@ -911,12 +966,17 @@
   });
   setDeliveryMode("auto", { close: true });
 
-  q("boardInput")?.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
-      e.preventDefault();
-      sendPost();
-    }
-  });
+  const boardInput = q("boardInput");
+  if (boardInput) {
+    const isBoardIme = attachImeGuard(boardInput);
+    boardInput.addEventListener("keydown", (e) => {
+      if (isBoardIme(e)) return;
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        sendPost();
+      }
+    });
+  }
   q("boardRefresh")?.addEventListener("click", () => { if (isVisible()) startLoop({ reset: true }); });
   q("boardClearCancel")?.addEventListener("click", () => {
     if (clearing) return;
@@ -966,15 +1026,30 @@
     if (!resizer || !workspace) return;
     let dragging = false;
     let activePointerId = null;
+    let dragRect = null;
+    let dragRaf = null;
+    let pendingClientX = null;
     const pctFromClientX = (clientX) => {
-      const rect = workspace.getBoundingClientRect();
-      if (rect.width <= 0) return splitPct;
+      const rect = dragRect || workspace.getBoundingClientRect();
+      if (!rect || rect.width <= 0) return splitPct;
       return ((clientX - rect.left) / rect.width) * 100;
+    };
+    const flushDragFrame = () => {
+      dragRaf = null;
+      if (!dragging || pendingClientX === null) return;
+      const x = pendingClientX;
+      pendingClientX = null;
+      applySplitPct(pctFromClientX(x), { persist: false });
     };
     const onWindowMove = (e) => {
       if (!dragging) return;
       if (activePointerId !== null && e.pointerId !== undefined && e.pointerId !== activePointerId) return;
-      applySplitPct(pctFromClientX(e.clientX), { persist: false });
+      pendingClientX = e.clientX;
+      if (typeof requestAnimationFrame === "function") {
+        if (dragRaf === null) dragRaf = requestAnimationFrame(flushDragFrame);
+      } else {
+        flushDragFrame();
+      }
     };
     const onWindowUp = (e) => {
       if (!dragging) return;
@@ -982,15 +1057,27 @@
       finishDrag({ persist: true });
     };
     const onWindowBlur = () => finishDrag({ persist: false });
+    const onWindowResize = () => { dragRect = null; };
     const finishDrag = ({ persist = true } = {}) => {
       if (!dragging) return;
+      if (dragRaf !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(dragRaf);
+      }
+      dragRaf = null;
+      if (pendingClientX !== null) {
+        const x = pendingClientX;
+        pendingClientX = null;
+        applySplitPct(pctFromClientX(x), { persist: false });
+      }
       dragging = false;
+      dragRect = null;
       const pid = activePointerId;
       activePointerId = null;
       window.removeEventListener("pointermove", onWindowMove);
       window.removeEventListener("pointerup", onWindowUp);
       window.removeEventListener("pointercancel", onWindowUp);
       window.removeEventListener("blur", onWindowBlur);
+      window.removeEventListener("resize", onWindowResize);
       if (pid !== null) {
         try {
           if (typeof resizer.hasPointerCapture === "function" && resizer.hasPointerCapture(pid)) {
@@ -1008,12 +1095,14 @@
       e.preventDefault();
       dragging = true;
       activePointerId = e.pointerId ?? null;
+      dragRect = workspace.getBoundingClientRect();
       resizer.classList.add("dragging");
       document.body?.classList?.add("board-resizing");
       window.addEventListener("pointermove", onWindowMove);
       window.addEventListener("pointerup", onWindowUp);
       window.addEventListener("pointercancel", onWindowUp);
       window.addEventListener("blur", onWindowBlur);
+      window.addEventListener("resize", onWindowResize);
       if (activePointerId !== null) {
         try { resizer.setPointerCapture(activePointerId); } catch {}
       }

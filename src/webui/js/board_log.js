@@ -24,6 +24,7 @@
     { id: "usage", label: "Usage" },
     { id: "lifecycle", label: "Lifecycle" },
   ];
+  const LOG_CATEGORY_MAP = new Map(LOG_CATEGORIES.map((c) => [c.id, c]));
   const SERVER_LOG_CATEGORIES = ["thinking", "tool", "board", "assistant", "usage", "lifecycle"];
   const VALID_LOG_CATEGORIES = new Set(["thinking", "tool", "compaction", "board", "assistant", "usage", "lifecycle"]);
 
@@ -31,6 +32,59 @@
     if (!entry || typeof entry !== "object") return false;
     return String(entry.kind || "").toLowerCase() === "compaction" ||
       String(entry.category || "").toLowerCase() === "compaction";
+  }
+
+  // Split streaming markdown into a finalized prefix (complete top-level blocks
+  // separated by blank lines outside open code fences) and the active trailing block.
+  function splitStableMarkdownPrefix(text) {
+    if (!text || text.indexOf("\n\n") === -1) return { stable: "", tail: text || "" };
+    let fenceChar = "";
+    let fenceLen = 0;
+    let lastSafeBreak = 0;
+    let sawBlank = false;
+    let pos = 0;
+    const len = text.length;
+    while (pos < len) {
+      let nl = text.indexOf("\n", pos);
+      const lineEnd = nl === -1 ? len : nl;
+      const line = text.slice(pos, lineEnd);
+      const nextPos = nl === -1 ? len : nl + 1;
+      const trimmed = line.trim();
+
+      if (fenceChar) {
+        const closeMatch = line.match(/^\s*(`{3,}|~{3,})\s*$/);
+        if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+          fenceChar = "";
+          fenceLen = 0;
+        }
+        sawBlank = false;
+      } else {
+        const openMatch = line.match(/^\s*(`{3,}|~{3,})\s*([^\s`]*)[^`]*$/);
+        if (openMatch) {
+          if (sawBlank && pos > lastSafeBreak) lastSafeBreak = pos;
+          fenceChar = openMatch[1][0];
+          fenceLen = openMatch[1].length;
+          sawBlank = false;
+        } else if (!trimmed) {
+          sawBlank = true;
+        } else {
+          if (sawBlank) {
+            const continuesBlock =
+              /^(?:\s{2,}|\t)/.test(line) ||
+              /^\s*[-*+]\s/.test(line) ||
+              /^\s*\d+[.)]\s/.test(line) ||
+              trimmed[0] === ">" ||
+              trimmed[0] === "|";
+            if (!continuesBlock && pos > lastSafeBreak) lastSafeBreak = pos;
+          }
+          sawBlank = false;
+        }
+      }
+      pos = nextPos;
+    }
+    return lastSafeBreak > 0
+      ? { stable: text.slice(0, lastSafeBreak), tail: text.slice(lastSafeBreak) }
+      : { stable: "", tail: text };
   }
 
   function createLogDrawer(ctx) {
@@ -41,6 +95,9 @@
     let logCategory = "all";
     let logHead = 0;
     let logSeenSeqs = new Set();
+    let domEntryCount = 0;
+    let filterBtns = null;
+    let lastFilterSig = "";
     let logGen = 0;
     let logTimer = null;
     let logAbort = null;
@@ -60,9 +117,9 @@
       const node = q("boardLogPath");
       if (!node) return;
       const clean = typeof logPath === "string" ? logPath.trim() : "";
-      node.textContent = clean;
-      node.title = clean;
-      node.hidden = !clean;
+      UI.patchText(node, clean);
+      UI.patchAttr(node, "title", clean || null);
+      UI.patchHidden(node, !clean);
     }
 
     function updateSessionHeader(data = {}) {
@@ -77,7 +134,7 @@
       const dead = logWorker.state === "exited" || logWorker.state === "done" || logWorker.state === "aborted";
       if (avatarHost) {
         avatarCtrl.update({ name: logWorker.name, dead });
-        avatarHost.hidden = false;
+        UI.patchHidden(avatarHost, false);
       }
 
       if (logWorker.access === "read_only" || logWorker.access === "full_access") {
@@ -95,19 +152,19 @@
       const modelChip = q("boardLogModelChip");
       if (modelChip) {
         if (logWorker.model) {
-          modelChip.textContent = ctx.shortenModelName(logWorker.model);
-          modelChip.title = logWorker.model;
-          modelChip.hidden = false;
+          UI.patchText(modelChip, ctx.shortenModelName(logWorker.model));
+          UI.patchAttr(modelChip, "title", logWorker.model);
+          UI.patchHidden(modelChip, false);
         } else {
-          modelChip.hidden = true;
+          UI.patchHidden(modelChip, true);
         }
       }
 
       const titleNode = q("boardLogTitle");
       if (titleNode) {
         const label = `@${logWorker.name}`;
-        titleNode.textContent = label;
-        titleNode.title = label;
+        UI.patchText(titleNode, label);
+        UI.patchAttr(titleNode, "title", label);
       }
 
       const stateNode = q("boardLogState");
@@ -116,16 +173,17 @@
       if (stateNode && stateDot && stateLabel) {
         const st = logWorker.state || "";
         if (st) {
-          stateDot.className = "dot " + (
+          const nextDotCls = "dot " + (
             st === "running" || st === "working" ? "ok"
               : st === "idle" || st === "paused" || st === "compacting" ? "warn"
                 : st === "error" || st === "aborted" ? "err"
                   : ""
           );
-          stateLabel.textContent = st;
-          stateNode.hidden = false;
+          if (stateDot.className !== nextDotCls) stateDot.className = nextDotCls;
+          UI.patchText(stateLabel, st);
+          UI.patchHidden(stateNode, false);
         } else {
-          stateNode.hidden = true;
+          UI.patchHidden(stateNode, true);
         }
       }
 
@@ -150,31 +208,41 @@
           parts.push(`${ctx.formatChars(ctok)} ctok`);
         }
         if (parts.length > 0) {
-          statsNode.textContent = parts.join(" · ");
-          statsNode.hidden = false;
+          UI.patchText(statsNode, parts.join(" · "));
+          UI.patchHidden(statsNode, false);
         } else if (data.resetStats) {
-          statsNode.textContent = "";
-          statsNode.hidden = true;
+          UI.patchText(statsNode, "");
+          UI.patchHidden(statsNode, true);
         }
       }
 
       setLogPathDisplay(logWorker.logPath);
 
       const stopBtn = q("boardSessionStop");
-      if (stopBtn) stopBtn.hidden = logWorker.state !== "running" && logWorker.state !== "working";
+      if (stopBtn) UI.patchHidden(stopBtn, logWorker.state !== "running" && logWorker.state !== "working");
       const termBtn = q("boardSessionTerminate");
-      if (termBtn) termBtn.hidden = !logWorker.state || dead;
+      if (termBtn) UI.patchHidden(termBtn, !logWorker.state || dead);
 
       const input = q("boardSessionInput");
       if (input) {
-        input.placeholder = `Message @${logWorker.name}… (Enter to steer/wake)`;
-        input.setAttribute("aria-label", `Message @${logWorker.name}`);
+        const nextPh = `Message @${logWorker.name}… (Enter to steer/wake)`;
+        if (input.placeholder !== nextPh) input.placeholder = nextPh;
+        UI.patchAttr(input, "aria-label", `Message @${logWorker.name}`);
       }
     }
 
-    function renderLogFilters(counts) {
+    function getFilterButtons() {
       const bar = q("boardLogFilters");
-      if (!bar) return;
+      if (!bar) return null;
+      if (!filterBtns || !filterBtns.length || !bar.contains(filterBtns[0])) {
+        filterBtns = [...bar.querySelectorAll(".board-log-filter")];
+      }
+      return filterBtns;
+    }
+
+    function renderLogFilters(counts) {
+      const btns = getFilterButtons();
+      if (!btns) return;
       const map = counts && typeof counts === "object" ? counts : null;
       let total = 0;
       if (map) {
@@ -183,9 +251,24 @@
           if (Number.isFinite(n) && n > 0) total += n;
         }
       }
-      for (const btn of bar.querySelectorAll(".board-log-filter")) {
+      let sig = logCategory + "|";
+      for (const btn of btns) {
         const cat = btn.dataset.category || "all";
-        const meta = LOG_CATEGORIES.find((c) => c.id === cat);
+        let count = 0;
+        if (map) {
+          if (cat === "all") count = total;
+          else {
+            const n = Number(map[cat]);
+            if (Number.isFinite(n) && n > 0) count = n;
+          }
+        }
+        sig += count + ",";
+      }
+      if (sig === lastFilterSig) return;
+      lastFilterSig = sig;
+      for (const btn of btns) {
+        const cat = btn.dataset.category || "all";
+        const meta = LOG_CATEGORY_MAP.get(cat);
         const baseLabel = meta ? meta.label : cat;
         let count = 0;
         if (map) {
@@ -195,10 +278,10 @@
             if (Number.isFinite(n) && n > 0) count = n;
           }
         }
-        btn.textContent = count > 0 ? `${baseLabel} (${count})` : baseLabel;
+        UI.patchText(btn, count > 0 ? `${baseLabel} (${count})` : baseLabel);
         const isActive = cat === logCategory;
         btn.classList.toggle("active", isActive);
-        btn.setAttribute("aria-pressed", isActive ? "true" : "false");
+        UI.patchAttr(btn, "aria-pressed", isActive ? "true" : "false");
       }
     }
 
@@ -325,6 +408,36 @@
       return row;
     }
 
+    function renderStreamingBoardMarkdown(body, text) {
+      const s = String(text ?? "");
+      const prevFrozen = body._frozenText || "";
+      if (prevFrozen && !s.startsWith(prevFrozen)) {
+        body.replaceChildren();
+        body._frozenText = "";
+        body._tailEl = null;
+      }
+      if (!body._tailEl || body._tailEl.parentNode !== body) {
+        body._tailEl = UI.el("div", { class: "board-live-tail" });
+        body.appendChild(body._tailEl);
+      }
+      const frozenLen = body._frozenText ? body._frozenText.length : 0;
+      const remainder = frozenLen > 0 ? s.slice(frozenLen) : s;
+      const { stable, tail } = splitStableMarkdownPrefix(remainder);
+      if (stable) {
+        const tmp = document.createElement("div");
+        ctx.renderBoardMarkdown(tmp, stable, { mentions: false });
+        const frag = document.createDocumentFragment();
+        while (tmp.firstChild) frag.appendChild(tmp.firstChild);
+        body.insertBefore(frag, body._tailEl);
+        body._frozenText = s.slice(0, frozenLen + stable.length);
+      }
+      if (tail) {
+        ctx.renderBoardMarkdown(body._tailEl, tail, { mentions: false });
+      } else {
+        body._tailEl.replaceChildren();
+      }
+    }
+
     function renderSessionLive(live) {
       const container = q("boardSessionLive");
       if (!container) return false;
@@ -336,47 +449,58 @@
       const hasAny = Boolean(activeTool || thinkingText || assistantText);
 
       if (!hasAny) {
-        container.hidden = true;
-        container.replaceChildren();
+        if (!container.hidden || container.childNodes.length > 0) {
+          UI.patchHidden(container, true);
+          container.replaceChildren();
+        }
         return false;
       }
 
+      // Batch all scroll layout reads BEFORE any DOM writes.
       const scrollBox = q("boardSessionBody");
       const bodyNearBottom = scrollBox ? scrollBox.scrollHeight - scrollBox.scrollTop - scrollBox.clientHeight < 64 : false;
-      container.hidden = false;
-
       let toolCard = container.querySelector(".live-tool");
+      let thinkCard = container.querySelector(".live-thinking");
+      let asstCard = container.querySelector(".live-assistant");
+      let thinkBody = thinkCard?.querySelector(".board-live-md") || null;
+      let asstBody = asstCard?.querySelector(".board-live-md") || null;
+      const thinkNearBottom = !thinkBody || thinkBody.scrollHeight - thinkBody.scrollTop - thinkBody.clientHeight < 48;
+      const asstNearBottom = !asstBody || asstBody.scrollHeight - asstBody.scrollTop - asstBody.clientHeight < 48;
+
+      UI.patchHidden(container, false);
+
       if (activeTool) {
         if (!toolCard) {
           toolCard = UI.el("div", { class: "board-live-card live-tool" });
           container.prepend(toolCard);
         }
-        const head = UI.el("div", { class: "board-live-head" },
-          UI.el("span", { class: "board-live-pulse" }),
-          UI.el("span", { text: "Running" }),
-          UI.el("span", { class: "board-log-tool mono", text: activeTool }),
-          activeToolArgs ? UI.el("span", { class: "board-live-args mono", text: activeToolArgs }) : null,
-        );
-        toolCard.replaceChildren(head);
+        const toolSig = activeTool + "\0" + activeToolArgs;
+        if (toolCard._sig !== toolSig) {
+          toolCard._sig = toolSig;
+          const head = UI.el("div", { class: "board-live-head" },
+            UI.el("span", { class: "board-live-pulse" }),
+            UI.el("span", { text: "Running" }),
+            UI.el("span", { class: "board-log-tool mono", text: activeTool }),
+            activeToolArgs ? UI.el("span", { class: "board-live-args mono", text: activeToolArgs }) : null,
+          );
+          toolCard.replaceChildren(head);
+        }
       } else if (toolCard) {
         toolCard.remove();
       }
 
-      let thinkCard = container.querySelector(".live-thinking");
+      let thinkUpdated = false;
       if (thinkingText) {
-        let body = thinkCard?.querySelector(".board-live-md");
-        const wasNearBottom = !body || body.scrollHeight - body.scrollTop - body.clientHeight < 48;
         if (!thinkCard) {
-          body = UI.el("div", { class: "board-live-md board-md" });
+          thinkBody = UI.el("div", { class: "board-live-md board-md" });
           thinkCard = UI.el("div", { class: "board-live-card live-thinking" },
             UI.el("div", { class: "board-live-head" },
               UI.el("span", { class: "board-live-pulse" }),
               UI.el("span", { class: "board-live-label" }),
             ),
-            body,
+            thinkBody,
           );
-          const existingAsst = container.querySelector(".live-assistant");
-          if (existingAsst) container.insertBefore(thinkCard, existingAsst);
+          if (asstCard && asstCard.parentNode === container) container.insertBefore(thinkCard, asstCard);
           else container.appendChild(thinkCard);
         }
         const tChars = Number(obj.thinking_chars);
@@ -385,29 +509,28 @@
         const label = thinkCard.querySelector(".board-live-label");
         if (label) {
           const turnTag = obj.turn !== undefined && obj.turn !== null && obj.turn !== "" ? ` · t${obj.turn}` : "";
-          label.textContent = `Thinking… (${tFmt} ch${turnTag})`;
+          UI.patchText(label, `Thinking… (${tFmt} ch${turnTag})`);
         }
-        if (body && body._rawText !== thinkingText) {
-          body._rawText = thinkingText;
-          ctx.renderBoardMarkdown(body, thinkingText, { mentions: false });
-          if (wasNearBottom) body.scrollTop = body.scrollHeight;
+        if (thinkBody && thinkBody._rawText !== thinkingText) {
+          thinkBody._rawText = thinkingText;
+          renderStreamingBoardMarkdown(thinkBody, thinkingText);
+          thinkUpdated = true;
         }
       } else if (thinkCard) {
         thinkCard.remove();
+        thinkBody = null;
       }
 
-      let asstCard = container.querySelector(".live-assistant");
+      let asstUpdated = false;
       if (assistantText) {
-        let body = asstCard?.querySelector(".board-live-md");
-        const wasNearBottom = !body || body.scrollHeight - body.scrollTop - body.clientHeight < 48;
         if (!asstCard) {
-          body = UI.el("div", { class: "board-live-md board-md" });
+          asstBody = UI.el("div", { class: "board-live-md board-md" });
           asstCard = UI.el("div", { class: "board-live-card live-assistant" },
             UI.el("div", { class: "board-live-head" },
               UI.el("span", { class: "board-live-pulse" }),
               UI.el("span", { class: "board-live-label" }),
             ),
-            body,
+            asstBody,
           );
           container.appendChild(asstCard);
         }
@@ -415,16 +538,20 @@
         const sCount = Number.isFinite(sChars) && sChars > 0 ? sChars : assistantText.length;
         const sFmt = ctx.formatChars(sCount) || String(sCount);
         const label = asstCard.querySelector(".board-live-label");
-        if (label) label.textContent = `Streaming… (${sFmt} ch)`;
-        if (body && body._rawText !== assistantText) {
-          body._rawText = assistantText;
-          ctx.renderBoardMarkdown(body, assistantText, { mentions: false });
-          if (wasNearBottom) body.scrollTop = body.scrollHeight;
+        if (label) UI.patchText(label, `Streaming… (${sFmt} ch)`);
+        if (asstBody && asstBody._rawText !== assistantText) {
+          asstBody._rawText = assistantText;
+          renderStreamingBoardMarkdown(asstBody, assistantText);
+          asstUpdated = true;
         }
       } else if (asstCard) {
         asstCard.remove();
+        asstBody = null;
       }
 
+      // Batch all scrollTop writes AFTER all DOM mutations.
+      if (thinkUpdated && thinkNearBottom && thinkBody) thinkBody.scrollTop = thinkBody.scrollHeight;
+      if (asstUpdated && asstNearBottom && asstBody) asstBody.scrollTop = asstBody.scrollHeight;
       if (scrollBox && bodyNearBottom) scrollBox.scrollTop = scrollBox.scrollHeight;
       return true;
     }
@@ -438,9 +565,11 @@
       if (reset) {
         list.replaceChildren();
         logSeenSeqs.clear();
+        domEntryCount = 0;
       }
 
       let added = 0;
+      const frag = document.createDocumentFragment();
       for (const entry of entries || []) {
         const seq = Number(entry.seq);
         if (Number.isFinite(seq)) {
@@ -448,22 +577,28 @@
           if (logSeenSeqs.has(seq)) continue;
           logSeenSeqs.add(seq);
         }
-        if (added === 0) {
-          const emptyNode = list.querySelector(".board-log-empty");
-          if (emptyNode) emptyNode.remove();
-        }
-        list.appendChild(buildLogEntryRow(entry));
+        frag.appendChild(buildLogEntryRow(entry));
         added += 1;
       }
 
-      while (list.querySelectorAll(".board-log-entry").length > MAX_DOM_LOG_ENTRIES) {
-        const first = list.querySelector(".board-log-entry");
-        if (!first) break;
-        if (first.dataset.seq !== undefined) logSeenSeqs.delete(Number(first.dataset.seq));
-        first.remove();
+      if (added > 0) {
+        if (domEntryCount === 0) {
+          const emptyNode = list.querySelector(".board-log-empty");
+          if (emptyNode) emptyNode.remove();
+        }
+        list.appendChild(frag);
+        domEntryCount += added;
       }
 
-      const hasEntries = Boolean(list.querySelector(".board-log-entry"));
+      while (domEntryCount > MAX_DOM_LOG_ENTRIES) {
+        const first = list.firstElementChild;
+        if (!first) { domEntryCount = 0; break; }
+        if (first.dataset.seq !== undefined) logSeenSeqs.delete(Number(first.dataset.seq));
+        first.remove();
+        domEntryCount -= 1;
+      }
+
+      const hasEntries = domEntryCount > 0;
       if (!hasEntries && (!hasLive || logCategory !== "all")) {
         list.replaceChildren(UI.el("div", {
           class: "board-log-empty",
@@ -472,8 +607,10 @@
             : `No ${logCategory} events yet.`,
         }));
       } else if (hasEntries || hasLive) {
-        const emptyNode = list.querySelector(".board-log-empty");
-        if (emptyNode && (hasEntries || (hasLive && logCategory === "all"))) emptyNode.remove();
+        if (!hasEntries && hasLive && logCategory === "all") {
+          const emptyNode = list.querySelector(".board-log-empty");
+          if (emptyNode) emptyNode.remove();
+        }
         if (scrollBox && (added > 0 || reset) && (nearBottom || reset)) {
           scrollBox.scrollTop = scrollBox.scrollHeight;
         }
@@ -531,6 +668,7 @@
           stopOn404 = true;
           stopPoll();
           renderSessionLive(null);
+          domEntryCount = 0;
           const list = q("boardLogList");
           if (list) list.replaceChildren(UI.el("div", { class: "board-log-empty", text: "Worker session no longer available (pruned)." }));
           return;
@@ -539,7 +677,8 @@
           const errText = ctx.formatErrorBody(await resp.text(), `HTTP ${resp.status}`);
           if (gen !== logGen || signal?.aborted || !logWorker) return;
           const list = q("boardLogList");
-          if (list && (reset || !list.querySelector(".board-log-entry"))) {
+          if (list && (reset || domEntryCount === 0)) {
+            domEntryCount = 0;
             list.replaceChildren(UI.el("div", { class: "board-log-empty", text: `Failed to load session: ${errText}` }));
           }
           return;
@@ -573,7 +712,8 @@
       } catch (err) {
         if (err?.name === "AbortError" || gen !== logGen) return;
         const list = q("boardLogList");
-        if (list && (reset || !list.querySelector(".board-log-entry"))) {
+        if (list && (reset || domEntryCount === 0)) {
+          domEntryCount = 0;
           list.replaceChildren(UI.el("div", { class: "board-log-empty", text: "Failed to load session." }));
         }
       } finally {
@@ -629,6 +769,8 @@
       logCategory = "all";
       logHead = 0;
       logSeenSeqs.clear();
+      domEntryCount = 0;
+      lastFilterSig = "";
 
       updateSessionHeader({
         name: logWorker.name,
@@ -656,6 +798,8 @@
       logWorker = null;
       logHead = 0;
       logSeenSeqs.clear();
+      domEntryCount = 0;
+      lastFilterSig = "";
       const drawer = q("boardLogDrawer");
       if (drawer) drawer.hidden = true;
       renderSessionLive(null);
@@ -669,17 +813,19 @@
       const next = cat === "all" || VALID_LOG_CATEGORIES.has(cat) ? cat : "all";
       if (next === logCategory) return;
       logCategory = next;
-      const bar = q("boardLogFilters");
-      if (bar) {
-        for (const btn of bar.querySelectorAll(".board-log-filter")) {
+      lastFilterSig = "";
+      const btns = getFilterButtons();
+      if (btns) {
+        for (const btn of btns) {
           const on = btn.dataset.category === logCategory;
           btn.classList.toggle("active", on);
-          btn.setAttribute("aria-pressed", on ? "true" : "false");
+          UI.patchAttr(btn, "aria-pressed", on ? "true" : "false");
         }
       }
       stopPoll();
       logHead = 0;
       logSeenSeqs.clear();
+      domEntryCount = 0;
       const list = q("boardLogList");
       if (list) list.replaceChildren();
       startPoll({ reset: true });
@@ -740,6 +886,7 @@
           body: JSON.stringify({ worker_id: wid, terminate: false }),
         });
         const raw = await resp.text();
+        if (ctx.handleAuthOrOffline(resp.status, raw)) return;
         if (!resp.ok) {
           ctx.toast(ctx.formatErrorBody(raw, `Stop failed (${resp.status})`), "err");
           return;
@@ -768,12 +915,21 @@
       if (cat) selectCategory(cat);
     });
     q("boardSessionSend")?.addEventListener("click", () => sendSessionMessage());
-    q("boardSessionInput")?.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
-        e.preventDefault();
-        sendSessionMessage();
-      }
-    });
+    const sessionInput = q("boardSessionInput");
+    if (sessionInput) {
+      const isIme = typeof ctx.attachImeGuard === "function"
+        ? ctx.attachImeGuard(sessionInput)
+        : (typeof window.createImeGuard === "function"
+          ? window.createImeGuard(sessionInput)
+          : (e) => Boolean(e.isComposing || e.keyCode === 229 || e.which === 229));
+      sessionInput.addEventListener("keydown", (e) => {
+        if (isIme(e)) return;
+        if (e.key === "Enter" && !e.shiftKey) {
+          e.preventDefault();
+          sendSessionMessage();
+        }
+      });
+    }
 
     return {
       open,
