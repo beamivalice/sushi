@@ -370,7 +370,8 @@ pub const REDUCE_FUSED_PREFILL_BASE: [:0]const u8 = REDUCE_FUSED_HEAD ++
 /// scale, rounded to the shared chain's dtype `ST`, then the routed sum's own `T` add, in the statements of the two
 /// reduces it replaces. Sums `S_DOWN_NSPLIT` k-split partials when the shared down ran on NAX.
 const REDUCE_FUSED_BASE: [:0]const u8 = REDUCE_FUSED_HEAD ++ REDUCE_LOAD_PLAIN ++ REDUCE_FUSED_TAIL;
-pub const REDUCE_FUSED_SOURCE: [:0]const u8 = REDUCE_FUSED_HEAD ++ REDUCE_LOAD_PLAIN ++ REDUCE_TRANSFORM ++ REDUCE_STORE_STRIPED;
+const REDUCE_FUSED_STRIPED_PLAIN: [:0]const u8 = REDUCE_FUSED_HEAD ++ REDUCE_LOAD_PLAIN ++ REDUCE_TRANSFORM ++ REDUCE_STORE_STRIPED;
+pub const REDUCE_FUSED_SOURCE: [:0]const u8 = REDUCE_FUSED_HEAD ++ REDUCE_LOAD_VEC4 ++ REDUCE_TRANSFORM_VEC4 ++ REDUCE_STORE_STRIPED;
 
 /// The same reduce reading the planes of the picks `part` holds (`redo[slot]` is a row of `part`, -1 where the kept plane
 /// of `inner` stands): a settle that recomputed some picks sums over the kept planes and theirs, in the same order.
@@ -387,6 +388,21 @@ pub const REDUCE_FUSED_HEAD =
     \\const uint slot = own ? row : row * uint(TOPK) + sg;
     \\const device half *scale = own ? s_svh : svh;
     \\const size_t sb = own ? (size_t)base : (size_t)uint(slots[slot]) * (size_t)(ODIM) + base;
+    \\
+;
+
+const REDUCE_LOAD_VEC4 =
+    \\float4 v = 0.0f;
+    \\const uint lane4 = uint(lane) * 4u;
+    \\if (own) {
+    \\  for (uint sp = 0u; sp < uint(S_DOWN_NSPLIT); sp++) {
+    \\    const size_t xbs = ((size_t)slot * uint(S_DOWN_NSPLIT) + sp) * (size_t)(ODIM) + base + lane4;
+    \\    v += float4(float(s_inner[xbs]), float(s_inner[xbs + 1u]), float(s_inner[xbs + 2u]), float(s_inner[xbs + 3u]));
+    \\  }
+    \\} else {
+    \\  const size_t xb = (size_t)slot * (size_t)(ODIM) + base + lane4;
+    \\  v = float4(*(const device half4 *)(inner + xb));
+    \\}
     \\
 ;
 
@@ -421,6 +437,27 @@ const REDUCE_LOAD_REDO =
 ;
 
 pub const REDUCE_FUSED_TAIL = REDUCE_TRANSFORM ++ REDUCE_STORE;
+const REDUCE_TRANSFORM_VEC4 =
+    \\const float scv = 0.08838834764831845f;
+    \\const float s0 = v.x + v.y, s1 = v.x - v.y, s2 = v.z + v.w, s3 = v.z - v.w;
+    \\v = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3);
+    \\for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
+    \\  const float p0 = simd_shuffle_xor(v.x, bit);
+    \\  const float p1 = simd_shuffle_xor(v.y, bit);
+    \\  const float p2 = simd_shuffle_xor(v.z, bit);
+    \\  const float p3 = simd_shuffle_xor(v.w, bit);
+    \\  const bool lower = (lane & bit) == 0u;
+    \\  v.x = lower ? v.x + p0 : p0 - v.x;
+    \\  v.y = lower ? v.y + p1 : p1 - v.y;
+    \\  v.z = lower ? v.z + p2 : p2 - v.z;
+    \\  v.w = lower ? v.w + p3 : p3 - v.w;
+    \\}
+    \\const float4 sv = float4(*(const device half4 *)(scale + sb + lane4));
+    \\((threadgroup float4 *)vals)[sg * 32u + uint(lane)] = (v * scv) * sv;
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\
+;
+
 const REDUCE_TRANSFORM =
     \\const float scv = 0.08838834764831845f;
     \\for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
@@ -608,7 +645,7 @@ const REDUCE_SI_NEW = "v += float4(SH_LD_SI(s_inner, xbs + lane), SH_LD_SI(s_inn
 /// applied in registers before rounding the shared output to `ST` and adding to the routed sum.
 pub const REDUCE_FUSED_LORA_SOURCE: [:0]const u8 = REDUCE_LORA_MACROS ++ src_f16.metalReplaceFound(
     src_f16.metalReplaceFound(
-        src_f16.metalReplaceFound(REDUCE_FUSED_SOURCE, REDUCE_SI_OLD, REDUCE_SI_NEW),
+        src_f16.metalReplaceFound(REDUCE_FUSED_STRIPED_PLAIN, REDUCE_SI_OLD, REDUCE_SI_NEW),
         "    shared += vals[uint(TOPK) * 128u + col] * unit[0];\n",
         "    shared += vals[uint(TOPK) * 128u + col] * unit[0];\n" ++ REDUCE_LORA_STRIPED,
     ),
@@ -1689,11 +1726,53 @@ pub const MID_PLANES_MULTI_I8_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(
 pub const SHARED_MID_MULTI_I8_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(SHARED_MID_MULTI_SOURCE, yd_f16_store, src_i8.i8QuantBlock("yd", "yd_s", "d", "ODIM", "xb", "false"));
 
 /// The token prepare's own arm: reads the row's own slot, and drops the shared expert's `eid` guard.
-pub const SHARED_PREPARE_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(
-    src_f16.metalReplaceFound(src_f16.TOKEN_PAIR_PREPARE_SOURCE, "const uint orig = uint(order[slot]);", "const uint orig = slot;"),
-    "if (eid >= uint(suhg_shape[0])) return;",
-    "",
-);
+pub const SHARED_PREPARE_SOURCE: [:0]const u8 =
+    \\const uint block = uint(threadgroup_position_in_grid.x);
+    \\const uint slot = uint(threadgroup_position_in_grid.y);
+    \\const ushort lane = thread_index_in_simdgroup;
+    \\const uint eid = uint(slots[slot]);
+    \\const uint row = slot / uint(TOPK);
+    \\const uint base = block * 128u + uint(lane) * 4u;
+    \\const size_t xb = (size_t)row * (size_t)(IDIM) + base;
+    \\const size_t yb = (size_t)slot * (size_t)(IDIM) + base;
+    \\const size_t sb = (size_t)eid * (size_t)(IDIM) + base;
+    \\const float sc = 0.08838834764831845f;
+    \\const float4 xv = float4(float(x[xb]), float(x[xb + 1u]), float(x[xb + 2u]), float(x[xb + 3u]));
+    \\{
+    \\  float4 v = xv * float4(*(const device half4 *)(suhg + sb));
+    \\  const float s0 = v.x + v.y, s1 = v.x - v.y, s2 = v.z + v.w, s3 = v.z - v.w;
+    \\  v = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3);
+    \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
+    \\    const float p0 = simd_shuffle_xor(v.x, bit);
+    \\    const float p1 = simd_shuffle_xor(v.y, bit);
+    \\    const float p2 = simd_shuffle_xor(v.z, bit);
+    \\    const float p3 = simd_shuffle_xor(v.w, bit);
+    \\    const bool lower = (lane & bit) == 0u;
+    \\    v.x = lower ? v.x + p0 : p0 - v.x;
+    \\    v.y = lower ? v.y + p1 : p1 - v.y;
+    \\    v.z = lower ? v.z + p2 : p2 - v.z;
+    \\    v.w = lower ? v.w + p3 : p3 - v.w;
+    \\  }
+    \\  *(device half4 *)(yg + yb) = half4(v * sc);
+    \\}
+    \\{
+    \\  float4 v = xv * float4(*(const device half4 *)(suhu + sb));
+    \\  const float s0 = v.x + v.y, s1 = v.x - v.y, s2 = v.z + v.w, s3 = v.z - v.w;
+    \\  v = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3);
+    \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
+    \\    const float p0 = simd_shuffle_xor(v.x, bit);
+    \\    const float p1 = simd_shuffle_xor(v.y, bit);
+    \\    const float p2 = simd_shuffle_xor(v.z, bit);
+    \\    const float p3 = simd_shuffle_xor(v.w, bit);
+    \\    const bool lower = (lane & bit) == 0u;
+    \\    v.x = lower ? v.x + p0 : p0 - v.x;
+    \\    v.y = lower ? v.y + p1 : p1 - v.y;
+    \\    v.z = lower ? v.z + p2 : p2 - v.z;
+    \\    v.w = lower ? v.w + p3 : p3 - v.w;
+    \\  }
+    \\  *(device half4 *)(yu + yb) = half4(v * sc);
+    \\}
+;
 
 /// `REDUCE_FUSED_SOURCE` over a sorted down plane: the routed slot's row is `inverse[slot]`, and the sum is the f32 add
 /// of the routed bf16 sum and the shared bf16 result, stored as `OutT` (`float` or `bfloat16_t`).

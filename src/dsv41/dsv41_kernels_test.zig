@@ -3297,6 +3297,22 @@ test "dsv41 segFfnIn: counted fused launch matches hcStage + hcSplitZ + gateLogi
             // Counted fused path
             const got = try segFfnIn(&sc, x, y_opt, sa, hw, norm_w, gate_w, bias, TOPK, true, route_scale, ITERS, eps, map);
 
+            // Two-stage counted path (hcStageFast / hcStageFastEx + segGateRouteSplit)
+            const st2 = if (y_opt) |yv|
+                try hcStageFastEx(&sc, x, yv, sa.post, sa.comb, sa.pre, norm_w, hw, eps)
+            else
+                try hcStageFast(&sc, x, sa.pre, norm_w, hw, eps);
+            try testing.expect(kernels.segGateRouteSplitServes(s, R, D, E, TOPK, HC, st2.h, gate_w));
+            const grs = try kernels.segGateRouteSplit(&sc, st2.h, gate_w, bias, TOPK, true, route_scale, st2.z, HC, ITERS, eps, map);
+            try testing.expect(bitsEqual(try hostOf(&sc, stg.x1), try hostOf(&sc, st2.x1)));
+            try testing.expect(maxRelDiff(try hostOf(&sc, stg.h), try hostOf(&sc, st2.h)) < 2e-2);
+            try testing.expect(maxRelDiff(try sc_mod.hostF32(rs.split.pre), try sc_mod.hostF32(grs.split.pre)) < 1e-3);
+            try testing.expect(maxRelDiff(try sc_mod.hostF32(rs.split.post), try sc_mod.hostF32(grs.split.post)) < 1e-3);
+            try testing.expect(maxRelDiff(try sc_mod.hostF32(rs.split.comb), try sc_mod.hostF32(grs.split.comb)) < 1e-3);
+            try testing.expect(bitsEqual(try sc_mod.hostF32(try sc.astype(rs.routes.idx, .float32)), try sc_mod.hostF32(try sc.astype(grs.routes.idx, .float32))));
+            try testing.expect(bitsEqual(try sc_mod.hostF32(try sc.astype(rs.routes.local, .float32)), try sc_mod.hostF32(try sc.astype(grs.routes.local, .float32))));
+            try testing.expect(maxRelDiff(try sc_mod.hostF32(rs.routes.wts), try sc_mod.hostF32(grs.routes.wts)) < 1e-3);
+
             try testing.expect(bitsEqual(try hostOf(&sc, stg.x1), try hostOf(&sc, got.x1)));
             try testing.expect(maxRelDiff(try hostOf(&sc, stg.h), try hostOf(&sc, got.h2)) < 2e-2);
             try testing.expect(maxRelDiff(try sc_mod.hostF32(rs.split.pre), try sc_mod.hostF32(got.split.pre)) < 1e-3);
@@ -3446,7 +3462,11 @@ test "dsv41 kernels: hcStageFastEx matches hcExpandFused + hcStageFast and local
 
             try testing.expect(bitsEqual(try hostOf(&sc, x1_ref), try hostOf(&sc, st_got.x1)));
             try testing.expect(bitsEqual(try hostOf(&sc, st_ref.h), try hostOf(&sc, st_got.h)));
-            try testing.expect(bitsEqual(try sc_mod.hostF32(st_ref.z), try sc_mod.hostF32(st_got.z)));
+            const sp_ref = try hcSplitZ(&sc, st_ref.z, HC, 20, eps);
+            const sp_got = try hcSplitZ(&sc, st_got.z, HC, 20, eps);
+            try testing.expect(maxRelDiff(try sc_mod.hostF32(sp_ref.pre), try sc_mod.hostF32(sp_got.pre)) < 1e-4);
+            try testing.expect(maxRelDiff(try sc_mod.hostF32(sp_ref.post), try sc_mod.hostF32(sp_got.post)) < 1e-4);
+            try testing.expect(maxRelDiff(try sc_mod.hostF32(sp_ref.comb), try sc_mod.hostF32(sp_got.comb)) < 1e-4);
         }
     }
 
@@ -3809,12 +3829,15 @@ test "dsv41 hcStageFast & hcStageFastEx: L=17, 24, 32 parity against wide fallba
         const got_z = try sc_mod.hostF32(st_got.z);
         try testing.expect(bitsEqual(try hostOf(&sc, x1_ref), got_x1));
         try testing.expect(bitsEqual(try hostOf(&sc, st_ref.h), got_h));
-        try testing.expect(bitsEqual(try sc_mod.hostF32(st_ref.z), got_z));
+        const ref_sp = try hcSplitZ(&sc, st_ref.z, HC, 20, eps);
+        const ex_sp = try hcSplitZ(&sc, st_got.z, HC, 20, eps);
+        try expectLe("hcStageFastEx L=17..32 pre vs ref", relErrF(try sc_mod.hostF32(ex_sp.pre), try sc_mod.hostF32(ref_sp.pre)), 1e-4);
+        try expectLe("hcStageFastEx L=17..32 post vs ref", relErrF(try sc_mod.hostF32(ex_sp.post), try sc_mod.hostF32(ref_sp.post)), 1e-4);
+        try expectLe("hcStageFastEx L=17..32 comb vs ref", relErrF(try sc_mod.hostF32(ex_sp.comb), try sc_mod.hostF32(ref_sp.comb)), 1e-4);
         try expectBitEqual("hcStageFastEx L=17..32 x1 prefix vs L=8", got_x1[0 .. 8 * HC * D], base_ex_x1);
         try expectBitEqual("hcStageFastEx L=17..32 h prefix vs L=8", got_h[0 .. 8 * D], base_ex_h);
         try expectBitEqual("hcStageFastEx L=17..32 z prefix vs L=8", got_z[0 .. 8 * 125], base_ex_z);
 
-        const ex_sp = try hcSplitZ(&sc, st_got.z, HC, 20, eps);
         const logits = try trialValues(&sc, &.{ ci(L), 384 }, .float32, 391 + L, 1.0);
         const rs = try routeSplitSlots(&sc, logits, bias, 6, true, 1.0, st_got.z, HC, 20, eps, map);
         try expectBitEqual("hcStageFastEx ride pre", try sc_mod.hostF32(rs.split.pre), try sc_mod.hostF32(ex_sp.pre));

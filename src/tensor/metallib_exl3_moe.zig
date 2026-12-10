@@ -374,21 +374,40 @@ fn srcReduceFc(comptime raw: []const u8, comptime kind: ReduceFcKind) ?custom.So
                         );
                     }
                 },
-                .fused_shared, .fused_redo => {
+                .fused_shared => {
+                    s = try common.replaceOnceAlloc(
+                        a,
+                        s,
+                        "v += float4(float(s_inner[xbs]), float(s_inner[xbs + 1u]), float(s_inner[xbs + 2u]), float(s_inner[xbs + 3u]));",
+                        "v += (SI_DT == SUSHI_DT_F32) ? *(const device float4 *)(((const device float *)s_inner) + xbs) : float4(*(const device half4 *)(((const device half *)s_inner) + xbs));",
+                    );
+                    s = try common.replaceOnceAlloc(
+                        a,
+                        s,
+                        "y[(size_t)row * uint(ODIM) + base + col] = OutT(float(T(routed)) + float(ST(shared)));",
+                        "sushi_fc_st(y, (size_t)row * uint(ODIM) + base + col, sushi_fc_round(routed, T_DT) + float(ST(shared)), OutT_DT);",
+                    );
+                    s = try common.replaceOnceAlloc(
+                        a,
+                        s,
+                        \\  y[yb + lane] = OutT(float(T(a0)) + float(ST(b0)));
+                        \\  y[yb + lane + 32u] = OutT(float(T(a1)) + float(ST(b1)));
+                        \\  y[yb + lane + 64u] = OutT(float(T(a2)) + float(ST(b2)));
+                        \\  y[yb + lane + 96u] = OutT(float(T(a3)) + float(ST(b3)));
+                    ,
+                        \\  sushi_fc_st(y, yb + lane, sushi_fc_round(a0, T_DT) + float(ST(b0)), OutT_DT);
+                        \\  sushi_fc_st(y, yb + lane + 32u, sushi_fc_round(a1, T_DT) + float(ST(b1)), OutT_DT);
+                        \\  sushi_fc_st(y, yb + lane + 64u, sushi_fc_round(a2, T_DT) + float(ST(b2)), OutT_DT);
+                        \\  sushi_fc_st(y, yb + lane + 96u, sushi_fc_round(a3, T_DT) + float(ST(b3)), OutT_DT);
+                    );
+                },
+                .fused_redo => {
                     s = try common.replaceOnceAlloc(
                         a,
                         s,
                         "v += float4(float(s_inner[xbs + lane]), float(s_inner[xbs + lane + 32u]), float(s_inner[xbs + lane + 64u]), float(s_inner[xbs + lane + 96u]));",
                         "v += float4(sushi_fc_ld(s_inner, xbs + lane, SI_DT), sushi_fc_ld(s_inner, xbs + lane + 32u, SI_DT), sushi_fc_ld(s_inner, xbs + lane + 64u, SI_DT), sushi_fc_ld(s_inner, xbs + lane + 96u, SI_DT));",
                     );
-                    if (kind == .fused_shared) {
-                        s = try common.replaceOnceAlloc(
-                            a,
-                            s,
-                            "y[(size_t)row * uint(ODIM) + base + col] = OutT(float(T(routed)) + float(ST(shared)));",
-                            "sushi_fc_st(y, (size_t)row * uint(ODIM) + base + col, sushi_fc_round(routed, T_DT) + float(ST(shared)), OutT_DT);",
-                        );
-                    }
                     s = try common.replaceOnceAlloc(
                         a,
                         s,

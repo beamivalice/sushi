@@ -96,7 +96,7 @@ pub fn makeRoutes(rnd: std.Random, rb: *const rate_groups.Ragged, rows: usize, t
 /// Bytes of expert `e`: its three projections at their own n.
 pub fn expertBytes(rb: *const rate_groups.Ragged, e: u32) f64 {
     const r = rb.rates[rb.groupOf(e)];
-    const tiles: f64 = @floatFromInt((HIDDEN / 16) * (INTER / 16));
+    const tiles: f64 = @floatFromInt((HIDDEN / 16) * (@as(usize, @intCast(rb.inter)) / 16));
     return tiles * 2 * @as(f64, @floatFromInt(r[0] + r[1] + r[2]));
 }
 
@@ -109,6 +109,8 @@ pub const Ctx = struct {
     prefill: bool,
     shared: ?rate_groups.SharedExpert = null,
     expand: ?rate_groups.StreamExpand = null,
+    out_dt: mlx.mlx_dtype = .float32,
+    shared_nax_off: bool = false,
 };
 
 pub fn step(c: Ctx, s: mlx.mlx_stream, i: usize, x: mlx.mlx_array) anyerror!mlx.mlx_array {
@@ -117,7 +119,10 @@ pub fn step(c: Ctx, s: mlx.mlx_stream, i: usize, x: mlx.mlx_array) anyerror!mlx.
         const y = if (c.prefill)
             try rate_groups.moePrefillClampedSharedFused(s, x, c.rb, slots, c.scores, c.topk, LIMIT, se)
         else
-            try rate_groups.moeDecodeClampedSharedFusedExpand(s, x, c.rb, slots, c.scores, c.topk, .float32, se, LIMIT, c.expand);
+            try rate_groups.moeDecodeClampedSharedFusedWith(s, x, c.rb, slots, c.scores, c.topk, c.out_dt, se, LIMIT, .{
+                .expand = c.expand,
+                .shared_nax_off = c.shared_nax_off,
+            });
         return y orelse error.SharedFuseDeclined;
     }
     return if (c.prefill)
@@ -142,6 +147,9 @@ pub const dsv41_experts: report.Bench = .{
     .opts = &.{
         .{ .name = "splits", .help = "the pair GEMV's k splits (2 as served): one value a run" },
         .{ .name = "group", .help = "member bucket of the fused decode arm (0, 2, 4, 8 or 16)" },
+        .{ .name = "inter", .help = "expert intermediate width (default 2304; 640 for TP4, 1152 for TP2)" },
+        .{ .name = "shared_nax", .help = "0 disables shared NAX (matches exact mode), 1 enables (default 1)" },
+        .{ .name = "tp", .help = "1 omits stream expand and outputs bf16 like TP4/TP2 live decode (default 0)" },
     },
     .run = runExperts,
 };
@@ -187,10 +195,13 @@ fn runExperts(run: *report.Run) anyerror!void {
         if (!run.hasArm("fused") or (g != 0 and std.mem.indexOfScalar(c_int, &kernels.GROUP_BUCKETS, g) == null)) return error.BadOpt;
         break :blk g;
     } else null;
+    const inter: usize = if (run.opt("inter")) |v| std.fmt.parseInt(usize, v, 10) catch return error.BadOpt else INTER;
+    const shared_nax_off: bool = if (run.opt("shared_nax")) |v| std.mem.eql(u8, v, "0") else false;
+    const tp_mode: bool = if (run.opt("tp")) |v| std.mem.eql(u8, v, "1") else false;
     for (LAYOUTS) |lay| {
         if (!listed(run.axis("layout"), lay.key)) continue;
         var banks: [8]root.Bank = undefined;
-        for (lay.groups, 0..) |g, i| banks[i] = try bench.makeBank(rnd, HIDDEN, INTER, g.n, g.experts, 0.02, 0.9);
+        for (lay.groups, 0..) |g, i| banks[i] = try bench.makeBank(rnd, HIDDEN, inter, g.n, g.experts, 0.02, 0.9);
         var rb = try rate_groups.Ragged.init(s, banks[0..lay.groups.len]);
         defer rb.deinit();
         const st = rb.storage();
@@ -201,7 +212,7 @@ fn runExperts(run: *report.Run) anyerror!void {
         const fused = run.hasArm("fused") or run.hasArm("fused_ungrouped") or run.hasArm("shared_per_row");
         const shared_n: u32 = if (lay.key[0] == 'L' or std.mem.eql(u8, lay.key, "stage")) 64 else 80;
         var shared_prng = std.Random.DefaultPrng.init(0xd54f);
-        var shared = if (fused) try bench.makeBank(shared_prng.random(), HIDDEN, INTER, @splat(shared_n), 1, 0.02, 0.9) else null;
+        var shared = if (fused) try bench.makeBank(shared_prng.random(), HIDDEN, inter, @splat(shared_n), 1, 0.02, 0.9) else null;
         defer if (shared) |*b| bench.freeBank(b);
         var tiled = if (fused) try rate_groups.tileMajorCopy(s, &rb) else null;
         defer if (tiled) |*r| r.deinit();
@@ -216,7 +227,7 @@ fn runExperts(run: *report.Run) anyerror!void {
             var comb = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(comb);
             const r: c_int = @intCast(rows);
-            const expand: ?rate_groups.StreamExpand = if (fused and !is_stage and rows <= kernels.DECODE_ROWS_MAX) blk: {
+            const expand: ?rate_groups.StreamExpand = if (fused and !is_stage and !tp_mode and rows <= kernels.DECODE_ROWS_MAX) blk: {
                 try mlx.check(mlx.mlx_ones(&stream, &.{ r, 4, HIDDEN }, 3, .bfloat16, s));
                 try mlx.check(mlx.mlx_ones(&post, &.{ r, 4 }, 2, .float32, s));
                 try mlx.check(mlx.mlx_ones(&comb, &.{ r, 4, 4 }, 3, .float32, s));
@@ -244,7 +255,7 @@ fn runExperts(run: *report.Run) anyerror!void {
                 for (scv) |*v| v.* = 0.05 + rnd.float(f32) * 0.2;
                 const scores = mlx.mlx_array_new_data(scv.ptr, &[_]c_int{@intCast(score_count)}, 1, .float32);
                 defer _ = mlx.mlx_array_free(scores);
-                const c: Ctx = .{ .rb = &rb, .routes = &routes, .scores = scores, .rows = @intCast(rows), .topk = @intCast(lay.topk), .prefill = rows > kernels.DECODE_ROWS_MAX };
+                const c: Ctx = .{ .rb = &rb, .routes = &routes, .scores = scores, .rows = @intCast(rows), .topk = @intCast(lay.topk), .prefill = rows > kernels.DECODE_ROWS_MAX, .out_dt = if (tp_mode) .bfloat16 else .float32, .shared_nax_off = shared_nax_off };
                 const label = try std.fmt.allocPrint(run.a, "{s} rows {d} {s}", .{ lay.key, rows, mode_text });
                 var fc = c;
                 if (shared) |b| {
@@ -255,7 +266,7 @@ fn runExperts(run: *report.Run) anyerror!void {
                 try run.interleave(label, Sample{ .s = s, .x0 = x0, .c = c, .fused = fc, .group = group, .steps = run.steps(if (c.prefill) 4 else 16) }, sampleChain);
                 for ([_][]const u8{ "chain", "fused", "fused_ungrouped", "shared_per_row" }) |arm| {
                     if (!run.hasArm(arm)) continue;
-                    const shared_bytes = HIDDEN * INTER * 3 / 128 * shared_n;
+                    const shared_bytes = HIDDEN * inter * 3 / 128 * shared_n;
                     const read = bytes + if (!std.mem.eql(u8, arm, "chain")) @as(f64, @floatFromInt(shared_bytes)) else 0;
                     const us = run.lastMedianNs(arm) / 1e3;
                     try run.metric(arm, "MB read", "MB", read / 1e6);
@@ -1696,6 +1707,9 @@ const TRUNK_SHAPES = [_]TrunkShape{
     .{ .name = "wq_b_tp2_k5", .out = 16384, .in = 1280, .n = 80 },
     .{ .name = "wo_a_tp2_k5", .out = 1024, .in = 4096, .n = 80, .groups = 4 },
     .{ .name = "wo_b_tp2_k5", .out = 5120, .in = 4096, .n = 80 },
+    .{ .name = "head_tp4_k6", .out = 32384, .in = 5120, .n = 96 },
+    .{ .name = "head_tp2_k6", .out = 64640, .in = 5120, .n = 96 },
+    .{ .name = "engram_k5", .out = 25600, .in = 6144, .n = 80 },
     .{ .name = "hy4_head", .out = 120832, .in = 3072, .n = 96 },
 } ++ qwenTrunkShapes();
 

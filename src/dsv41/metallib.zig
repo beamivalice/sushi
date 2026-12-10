@@ -122,6 +122,27 @@ fn segFfnInR1FcFilter(targs: []const custom.RuntimeTarg) bool {
     return r == 1 and rg == 1 and d <= 5120 and e <= 512;
 }
 
+fn segGateRouteSplitFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const r = findIntTarg(targs, "R") orelse return false;
+    const d = findIntTarg(targs, "D") orelse return false;
+    const hc = findIntTarg(targs, "HC") orelse return false;
+    const e = findIntTarg(targs, "E") orelse return false;
+    const topk = findIntTarg(targs, "TOPK") orelse return false;
+    const iters = findIntTarg(targs, "ITERS") orelse return false;
+    const g = findIntTarg(targs, "G") orelse return false;
+    const want_g = if (@rem(d, 1024) == 0) @divFloor(e + 1, 2) else @divFloor(e + 3, 4);
+    return r >= 1 and r <= 8 and hc == 4 and d >= 512 and d <= 6144 and @rem(d, 512) == 0 and
+        topk >= 1 and topk <= 32 and e >= topk and e <= 1024 and iters >= 1 and
+        g == want_g and r * e <= 992 * 4;
+}
+
+fn segGateRouteSplitR4FcFilter(targs: []const custom.RuntimeTarg) bool {
+    if (!segGateRouteSplitFcFilter(targs)) return false;
+    const r = findIntTarg(targs, "R") orelse return false;
+    const e = findIntTarg(targs, "E") orelse return false;
+    return r * e <= 384 * 4;
+}
+
 fn rideOk(targs: []const custom.RuntimeTarg) bool {
     const hc = findIntTarg(targs, "HC") orelse return false;
     const iters = findIntTarg(targs, "ITERS") orelse return false;
@@ -2023,6 +2044,80 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "HAS_MAP", .kind = .fc_int },
         },
         .fc_filter = segFfnInFcFilter,
+    },
+    .{
+        .name = "dsv41_seg_gate_route_split",
+        .header = if (custom.is_codegen) k.SEG_FFN_IN_HEADER else "",
+        .source = if (custom.is_codegen) k.SEG_GATE_ROUTE_SPLIT_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "h2", .ty = par("T") },
+            .{ .name = "gate_w", .ty = par("T") },
+            .{ .name = "bias", .ty = fix(.float32) },
+            .{ .name = "scal", .ty = fix(.float32) },
+            .{ .name = "z", .ty = fix(.float32) },
+            .{ .name = "eps", .ty = fix(.float32) },
+            .{ .name = "map", .ty = fix(.int32) },
+        },
+        .outputs = &.{
+            .{ .name = "pre", .ty = fix(.float32) },
+            .{ .name = "post", .ty = fix(.float32) },
+            .{ .name = "comb", .ty = fix(.float32) },
+            .{ .name = "idx", .ty = fix(.uint32) },
+            .{ .name = "wts", .ty = fix(.float32) },
+            .{ .name = "local", .ty = fix(.int32) },
+            .{ .name = "scores", .ty = fix(.float32) },
+            .{ .name = "ctr", .ty = fix(.uint32) },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "R", .kind = .fc_int },
+            .{ .name = "D", .kind = .fc_int },
+            .{ .name = "HC", .kind = .fc_int },
+            .{ .name = "E", .kind = .fc_int },
+            .{ .name = "TOPK", .kind = .fc_int },
+            .{ .name = "ITERS", .kind = .fc_int },
+            .{ .name = "NORM", .kind = .fc_int },
+            .{ .name = "G", .kind = .fc_int },
+            .{ .name = "HAS_MAP", .kind = .fc_int },
+        },
+        .fc_filter = segGateRouteSplitFcFilter,
+    },
+    .{
+        .name = "dsv41_seg_gate_route_split_r4",
+        .header = if (custom.is_codegen) k.SEG_FFN_IN_HEADER else "",
+        .source = if (custom.is_codegen) k.SEG_GATE_ROUTE_SPLIT_R4_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "h2", .ty = par("T") },
+            .{ .name = "gate_w", .ty = par("T") },
+            .{ .name = "bias", .ty = fix(.float32) },
+            .{ .name = "scal", .ty = fix(.float32) },
+            .{ .name = "z", .ty = fix(.float32) },
+            .{ .name = "eps", .ty = fix(.float32) },
+            .{ .name = "map", .ty = fix(.int32) },
+        },
+        .outputs = &.{
+            .{ .name = "pre", .ty = fix(.float32) },
+            .{ .name = "post", .ty = fix(.float32) },
+            .{ .name = "comb", .ty = fix(.float32) },
+            .{ .name = "idx", .ty = fix(.uint32) },
+            .{ .name = "wts", .ty = fix(.float32) },
+            .{ .name = "local", .ty = fix(.int32) },
+            .{ .name = "scores", .ty = fix(.float32) },
+            .{ .name = "ctr", .ty = fix(.uint32) },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "R", .kind = .fc_int },
+            .{ .name = "D", .kind = .fc_int },
+            .{ .name = "HC", .kind = .fc_int },
+            .{ .name = "E", .kind = .fc_int },
+            .{ .name = "TOPK", .kind = .fc_int },
+            .{ .name = "ITERS", .kind = .fc_int },
+            .{ .name = "NORM", .kind = .fc_int },
+            .{ .name = "G", .kind = .fc_int },
+            .{ .name = "HAS_MAP", .kind = .fc_int },
+        },
+        .fc_filter = segGateRouteSplitR4FcFilter,
     },
     .{
         .name = "dsv41_engram",
