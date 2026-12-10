@@ -380,11 +380,13 @@ test "prefix/store: one sorted span pass feeds overlap detection and gap marking
         try s.compact();
     }
 
-    // Reopen: recovery sorts the live block table once, and the overlap check over the same sorted order
-    // accepts this clean pack while `markGaps` re-derives the deleted run from it.
+    // Reopen: recovery sorts the live block table once; the overlap check accepts this clean pack and
+    // `markGaps` re-derives the deleted run from the same cached sorted spans.
     {
         const s = try Store.open(ta, tio, root, .{});
         defer s.close();
+        // Snapshot-only reopen: the overlap check's sorted spans are reused by `markGaps`, so one sort total.
+        try testing.expectEqual(@as(u32, 1), s.span_sorts);
         try s.testCheckDeadRuns();
         try testing.expect(!s.holes_refused);
         if (!s.holes_refused) {
@@ -394,6 +396,27 @@ test "prefix/store: one sorted span pass feeds overlap detection and gap marking
         const g = try s.readBytes(ta, "e1/tail");
         defer ta.free(g);
         try testing.expectEqualSlices(u8, &tail, g);
+    }
+
+    // Post-snapshot journal records that add blocks invalidate the cached spans: recovery must re-sort exactly once
+    // more inside `markGaps` and still derive identical holes.
+    var extra: [8192]u8 = undefined;
+    fillPattern(&extra, 29);
+    {
+        const s = try Store.open(ta, tio, root, .{});
+        defer s.close();
+        try testing.expectEqual(@as(u32, 1), s.span_sorts);
+        try s.writeBytes("e1/extra", .kv, &extra);
+    }
+    {
+        const s = try Store.open(ta, tio, root, .{});
+        defer s.close();
+        try testing.expectEqual(@as(u32, 2), s.span_sorts);
+        try s.testCheckDeadRuns();
+        try testing.expect(!s.holes_refused);
+        const g = try s.readBytes(ta, "e1/extra");
+        defer ta.free(g);
+        try testing.expectEqualSlices(u8, &extra, g);
     }
 }
 
