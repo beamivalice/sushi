@@ -93,6 +93,8 @@ pub const Config = struct {
     /// ids de visita (`conv_layer_id`) que el drafter MTP lee como tomas; `numVisits()` marca la
     /// salida final ya normada (pre-lm_head). Vacío = el modelo no pide captura.
     target_layer_ids: []const u32 = &.{},
+    /// Keep the decode K/V history in bf16 (half the bytes long contexts read); the oracle and its tests stay f32.
+    kv_bf16: bool = false,
 
     /// Total de visitas a capas en un forward (`configs/inkling2.py`:188-192 `num_layer_visits`).
     pub fn numVisits(self: Config) usize {

@@ -469,7 +469,8 @@ fn stashWindow(slot: *?Arr, o: *Ops, prev: ?Arr, x: Arr, k: c_int) !void {
 /// [cap, kvhd]`, duplicando la capacidad cuando no alcanza (como el `ensureCap` del oráculo) con
 /// `mlx_pages.InPlace.write`; `buf` queda con el handle dueño del buffer nuevo (libera el
 /// anterior). Sin concatenaciones de historia completa por paso.
-fn appendHistCap(o: *Ops, buf: *?Arr, len: *u32, x: Arr) !void {
+fn appendHistCap(o: *Ops, buf: *?Arr, len: *u32, x_in: Arr, dtype: mlx.mlx_dtype) !void {
+    const x = if (mlx.mlx_array_dtype(x_in) == dtype) x_in else try o.contiguous(try o.cast(x_in, dtype));
     const sh = mlx.getShape(x);
     if (sh.len != 2) return error.ShapeMismatch;
     const T = sh[0];
@@ -481,7 +482,7 @@ fn appendHistCap(o: *Ops, buf: *?Arr, len: *u32, x: Arr) !void {
         var grown: c_int = if (cap == 0) T else cap;
         while (grown < end) grown *= 2;
         const shape = [_]c_int{ grown, kvhd };
-        var ip = try mlx_pages.ringBuffer(&shape, .float32, o.s);
+        var ip = try mlx_pages.ringBuffer(&shape, dtype, o.s);
         if (buf.*) |old| {
             const start = [_]c_int{ 0, 0 };
             const stop = [_]c_int{ cap, kvhd };
@@ -845,8 +846,9 @@ fn runLayer(
     const hd = ci(cfg.head_dim);
     const k_prep = try lo.reshape(try prim.l2Clip(&lo, try lo.reshape(k_conv, &.{ T, kvh, hd }), null, cfg.qk_l2_threshold, null), &.{ T, kvhd });
     const v_prep = try lo.reshape(try lo.rms(try lo.reshape(v_conv, &.{ T, kvh, hd }), .{}, eps), &.{ T, kvhd });
-    try appendHistCap(&lo, &state.k_hist[visit], &state.k_len[visit], k_prep);
-    try appendHistCap(&lo, &state.v_hist[visit], &state.v_len[visit], v_prep);
+    const kv_dt: mlx.mlx_dtype = if (cfg.kv_bf16) .bfloat16 else .float32;
+    try appendHistCap(&lo, &state.k_hist[visit], &state.k_len[visit], k_prep, kv_dt);
+    try appendHistCap(&lo, &state.v_hist[visit], &state.v_len[visit], v_prep, kv_dt);
     // La historia vive en el buffer `[cap, kvhd]`; las capas locales solo ven la ventana que
     // este chunk puede atender (`[win_start, total)`), las globales ven `[0, total)`.
     const win_start: usize = if (is_local and ctx.base >= cfg.sliding_window) ctx.base - cfg.sliding_window + 1 else 0;

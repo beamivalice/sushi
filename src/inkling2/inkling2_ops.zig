@@ -929,6 +929,13 @@ fn gqaExpand(ops: *Ops, x: Arr, n: c_int, kvh: c_int, group: c_int, hd: c_int) !
     return ops.reshape(b, &.{ n, kvh * group, hd });
 }
 
+/// f32 solo si hace falta: la ruta de ops (no kernel) exige dtype f32 en los matmul, y la
+/// historia K/V puede llegar en bf16; el kernel de decode ya lee bf16 directo.
+fn f32IfNot(ops: *Ops, x: Arr) !Arr {
+    if (mlx.mlx_array_dtype(x) == .float32) return x;
+    return ops.cast(x, .float32);
+}
+
 /// The per-head learnable clip scales of `attention`: `q` `[heads*hd]`, `k` `[kvh*hd]`, `r`
 /// `[heads*d_rel]`, each null = no scale.
 pub const Scales = struct { q: ?Arr = null, k: ?Arr = null, r: ?Arr = null };
@@ -943,7 +950,9 @@ pub const Scales = struct { q: ?Arr = null, k: ?Arr = null, r: ?Arr = null };
 /// porta la propia máscara `allowed` de cada fila (la fila `r`, posición `pos+r`, ve el KV hasta
 /// su posición).
 /// Los clips, tau, `rc @ proj` y el gather del sesgo quedan en ops MLX. `nh`/`kvh` se leen del
-/// shape de `kc` (runtime), así una sola compilación sirve para cualquier longitud de contexto. El
+/// shape de `kc` (runtime), así una sola compilación sirve para cualquier longitud de contexto.
+/// `kc`/`vc` pueden venir en f32 o bf16 (la historia K/V vive en bf16): MLX declara los punteros
+/// con el dtype de cada array y el kernel convierte a `float` al leer, acumulando en f32. El
 /// softmax arranca con `m = sinks[fila]`, `l = 1` (la columna sink sobre una fila de ceros) y cada
 /// bloque entra con `l = l*exp(m-m_new) + suma`, `acc *= exp(m-m_new)`.
 const ATTENTION_DECODE_SOURCE: [:0]const u8 =
@@ -969,7 +978,7 @@ const ATTENTION_DECODE_SOURCE: [:0]const u8 =
     \\  for (int j = b + lane; j < bhi; j += TG) {
     \\    float dot = 0.0f;
     \\    #pragma clang loop unroll(full)
-    \\    for (int d = 0; d < HD; ++d) dot += qc[qrow * HD + d] * kc[(size_t(j) * kvh + g) * HD + d];
+    \\    for (int d = 0; d < HD; ++d) dot += qc[qrow * HD + d] * float(kc[(size_t(j) * kvh + g) * HD + d]);
     \\    float s = dot * scale + bias[qrow * nh + j];
     \\    s = (allowed[size_t(row) * nh + j] > 0.5f) ? s : (s - 1e30f);
     \\    sc[j - b] = s;
@@ -1006,7 +1015,7 @@ const ATTENTION_DECODE_SOURCE: [:0]const u8 =
     \\  for (int d = lane; d < HD; d += TG) {
     \\    acc[d] *= rsc;
     \\    float part = 0.0f;
-    \\    for (int j = b; j < bhi; ++j) part += sc[j - b] * vc[(size_t(j) * kvh + g) * HD + d];
+    \\    for (int j = b; j < bhi; ++j) part += sc[j - b] * float(vc[(size_t(j) * kvh + g) * HD + d]);
     \\    acc[d] += part;
     \\  }
     \\  threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1042,9 +1051,8 @@ fn attentionDecode(
 ) !Arr {
     const tg: usize = 128;
     const qc32 = try ops.contiguous(try ops.cast(try ops.reshape(qc, &.{ nq * heads * hd }), .float32));
-    const kc32 = try ops.contiguous(try ops.cast(kc, .float32));
-    const vc32 = try ops.contiguous(try ops.cast(vc, .float32));
-    const nh: c_int = @intCast(mlx.getShape(kc32)[0]);
+    // K/V sin copia a f32: el kernel lee bf16/f32 según el dtype del array y acumula en f32.
+    const nh: c_int = @intCast(mlx.getShape(kc)[0]);
     const bias32 = try ops.contiguous(try ops.cast(try ops.reshape(bias, &.{ nq * heads * nh }), .float32));
     const allowed32 = try ops.contiguous(try ops.cast(try ops.reshape(allowed, &.{ nq, nh }), .float32));
     const sinks32 = try ops.contiguous(try ops.cast(try ops.reshape(sinks, &.{ nq * heads }), .float32));
@@ -1060,7 +1068,7 @@ fn attentionDecode(
     try metal_def.launch(
         ops.s,
         &attention_decode_def,
-        &.{ qc32, kc32, vc32, bias32, allowed32, sinks32, gate32 },
+        &.{ qc32, kc, vc, bias32, allowed32, sinks32, gate32 },
         &.{.{ .shape = &shape_out, .dt = .float32 }},
         .{ @as(usize, @intCast(nq * heads)) * tg, 1, 1 },
         .{ tg, 1, 1 },
@@ -1076,8 +1084,9 @@ fn attentionDecode(
 /// corridos, reescalando el acumulador de v) y escribe el triple parcial `m, l, acc[HD]` en
 /// `part[(qrow*S + s)*(HD+2) .. +HD+2]`. El softmax de cada trozo arranca en `m = -1e30, l = 0`
 /// (la columna sink la integra la fase de combinación). Mismo `bias`/`allowed`/`sinks`/`gate` que
-/// el kernel de bloques cortos; `S = min(ceil(nh/1024), 64)` y `chunk = ceil(nh/S)` se derivan en
-/// runtime del shape de `kc`, así una sola compilación sirve para cualquier longitud de contexto.
+/// el kernel de bloques cortos (y el mismo `kc`/`vc` f32 o bf16, leyendo con conversión a
+/// `float`); `S = min(ceil(nh/1024), 64)` y `chunk = ceil(nh/S)` se derivan en runtime del shape
+/// de `kc`, así una sola compilación sirve para cualquier longitud de contexto.
 const ATTENTION_SPLIT_SOURCE: [:0]const u8 =
     \\const int tgidx = threadgroup_position_in_grid.x;
     \\const int lane = thread_position_in_threadgroup.x;
@@ -1143,7 +1152,7 @@ const ATTENTION_SPLIT_SOURCE: [:0]const u8 =
     \\  for (int d = lane; d < HD; d += TG) {
     \\    acc[d] *= rsc;
     \\    float part = 0.0f;
-    \\    for (int j = b; j < bhi; ++j) part += sc[j - b] * vc[(size_t(j) * kvh + g) * HD + d];
+    \\    for (int j = b; j < bhi; ++j) part += sc[j - b] * float(vc[(size_t(j) * kvh + g) * HD + d]);
     \\    acc[d] += part;
     \\  }
     \\  threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1227,9 +1236,8 @@ fn attentionSplitDecode(
 ) !Arr {
     const tg: usize = 128;
     const qc32 = try ops.contiguous(try ops.cast(try ops.reshape(qc, &.{ nq * heads * hd }), .float32));
-    const kc32 = try ops.contiguous(try ops.cast(kc, .float32));
-    const vc32 = try ops.contiguous(try ops.cast(vc, .float32));
-    const nh: c_int = @intCast(mlx.getShape(kc32)[0]);
+    // K/V sin copia a f32 (ver `attentionDecode`): el kernel lee bf16/f32 y acumula en f32.
+    const nh: c_int = @intCast(mlx.getShape(kc)[0]);
     const bias32 = try ops.contiguous(try ops.cast(try ops.reshape(bias, &.{ nq * heads * nh }), .float32));
     const allowed32 = try ops.contiguous(try ops.cast(try ops.reshape(allowed, &.{ nq, nh }), .float32));
     const sinks32 = try ops.contiguous(try ops.cast(try ops.reshape(sinks, &.{ nq * heads }), .float32));
@@ -1246,7 +1254,7 @@ fn attentionSplitDecode(
     try metal_def.launch(
         ops.s,
         &attention_split_def,
-        &.{ qc32, kc32, vc32, bias32, allowed32 },
+        &.{ qc32, kc, vc, bias32, allowed32 },
         &.{.{ .shape = &shape_part, .dt = .float32 }},
         .{ @as(usize, @intCast(nq * heads * S)) * tg, 1, 1 },
         .{ tg, 1, 1 },
@@ -1260,7 +1268,7 @@ fn attentionSplitDecode(
     try metal_def.launch(
         ops.s,
         &attention_combine_def,
-        &.{ part, sinks32, gate32, kc32 },
+        &.{ part, sinks32, gate32, kc },
         &.{.{ .shape = &shape_out, .dt = .float32 }},
         .{ @as(usize, @intCast(nq * heads)) * tg, 1, 1 },
         .{ tg, 1, 1 },
@@ -1460,7 +1468,7 @@ fn attentionImpl(
     }
 
     // The scores: q . k over head_dim, scaled, plus the bias; masked entries go to -1e30.
-    const kce = try gqaExpand(ops, kc, nh, kvh, group, hd);
+    const kce = try gqaExpand(ops, try f32IfNot(ops, kc), nh, kvh, group, hd);
     const qt = try ops.transpose(qc, &.{ 1, 0, 2 });
     const kt = try ops.transpose(kce, &.{ 1, 2, 0 });
     var scores = try ops.binary(.mm, qt, kt);
@@ -1473,7 +1481,7 @@ fn attentionImpl(
     // The sink joins the softmax as one extra column over a zero value row.
     const ext_scores = try ops.concat(&.{ masked, try ops.reshape(sinks, &.{ nq, heads, 1 }) }, 2);
     const weights = try ops.softmax(ext_scores, 2);
-    const ve = try gqaExpand(ops, v3, nh, kvh, group, hd);
+    const ve = try gqaExpand(ops, try f32IfNot(ops, v3), nh, kvh, group, hd);
     const v_ext = try ops.concat(&.{ ve, try ops.zeros(&.{ 1, heads, hd }, .float32) }, 0);
     var out = try ops.binary(.mm, try ops.transpose(weights, &.{ 1, 0, 2 }), try ops.transpose(v_ext, &.{ 1, 0, 2 }));
     out = try ops.reshape(try ops.transpose(out, &.{ 1, 0, 2 }), &.{ nq, heads * hd });

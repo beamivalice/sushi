@@ -183,6 +183,7 @@ pub fn refConfig(c: inkling2_config.Config, a: std.mem.Allocator) !ref_model.Con
         .qk_l2_threshold = c.qk_l2_clip_threshold,
         .rel_l2_threshold = c.rel_l2_clip_threshold,
         .logit_softcap = c.final_logit_softcapping,
+        .kv_bf16 = if (std.c.getenv("SUSHI_INKLING2_KV_BF16")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true,
         .gate_softcap = c.mlp_gate_softcap,
         .up_softcap = c.mlp_up_softcap,
         .route_scale = c.route_scale,
