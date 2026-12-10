@@ -531,7 +531,7 @@ fn runOneDryProbe(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, probe: Probe, 
 
 fn execDryProbeBody(
     xfm: *Trunk,
-    p: *Plans,
+    _: *Plans,
     gpa: std.mem.Allocator,
     probe: Probe,
     slots: []*DrySlot,
@@ -630,7 +630,7 @@ fn execDryProbeBody(
             var offs: [MAX_BATCH_ROWS]u32 = @splat(@intCast(probe.n));
             for (0..n_slots) |i| ctxs[i] = &slots[i].ctx;
             var h_out: ?[]Arr = null;
-            const lgs = try qwen4_forward.forwardMoeBatchedDecode(xfm, toks[0..n_slots], ctxs[0..n_slots], offs[0..n_slots], if (p.has_mtp) &h_out else null);
+            const lgs = try qwen4_forward.forwardMoeBatchedDecode(xfm, toks[0..n_slots], ctxs[0..n_slots], offs[0..n_slots], if (probe.capture_hidden) &h_out else null);
             for (lgs) |a| _ = mlx.mlx_array_free(a);
             xfm.allocator.free(lgs);
             if (h_out) |hs| {
@@ -701,20 +701,22 @@ fn execDryProbeBody(
             const conf = try @import("../mtp_round.zig").draftConfidenceGraph(d_logits, prop.id, s);
             _ = mlx.mlx_array_free(conf);
             _ = mlx.mlx_array_free(prop.id);
-            var d_ids: [mtp_mod.MAX_DEPTH]Arr = undefined;
-            for (0..m_drafts) |k| {
-                d_ids[k] = mlx.mlx_array_new();
-                try mlx.check(mlx.engine.freshArray(&d_ids[k], &[_]c_int{1}, .int32));
+            {
+                var d_ids: [mtp_mod.MAX_DEPTH]Arr = undefined;
+                for (0..m_drafts) |k| {
+                    d_ids[k] = mlx.mlx_array_new();
+                    try mlx.check(mlx.engine.freshArray(&d_ids[k], &[_]c_int{1}, .int32));
+                }
+                defer for (0..m_drafts) |k| {
+                    _ = mlx.mlx_array_free(d_ids[k]);
+                };
+                const probs_all = try sampler.probsAllPositions(v_logits, sp, s);
+                defer _ = mlx.mlx_array_free(probs_all);
+                const bg = try @import("../mtp_round.zig").mtpBatchedAcceptGraph(probs_all, d_ids[0..m_drafts], null, @intCast(m_drafts), sp, s);
+                _ = mlx.mlx_array_free(bg.corr_samples);
+                _ = mlx.mlx_array_free(bg.accept_p);
+                if (bg.accept_q.ctx != null) _ = mlx.mlx_array_free(bg.accept_q);
             }
-            defer for (0..m_drafts) |k| {
-                _ = mlx.mlx_array_free(d_ids[k]);
-            };
-            const probs_all = try sampler.probsAllPositions(v_logits, sp, s);
-            defer _ = mlx.mlx_array_free(probs_all);
-            const bg = try @import("../mtp_round.zig").mtpBatchedAcceptGraph(probs_all, d_ids[0..m_drafts], null, @intCast(m_drafts), sp, s);
-            _ = mlx.mlx_array_free(bg.corr_samples);
-            _ = mlx.mlx_array_free(bg.accept_p);
-            if (bg.accept_q.ctx != null) _ = mlx.mlx_array_free(bg.accept_q);
             // Sampled Cooler rounds draw via `verifyDraws` (position-keyed draws) and `shortlistDraw`/`shortlistProposal`.
             const v_draws = try sampler.verifyDraws(v_logits, @intCast(m_drafts), sp, s);
             _ = mlx.mlx_array_free(v_draws);
@@ -1206,53 +1208,73 @@ pub fn warmSpecVerifyDry(xfm: *Trunk, max_width: u32, kv_config: KVQuantConfig) 
     return true;
 }
 
-fn isAffine8Linear(lin: *const @import("../linear.zig").Linear) bool {
+fn isAffine8Linear(cfg: *const trunk_mod.ModelConfig, lin: *const @import("../layer_weights.zig").Linear, in_dim: ?u32) bool {
     const a = switch (lin.*) {
-        .affine => |af| af,
+        .affine => |*af| af,
         else => return false,
     };
     if (a.w.ctx == null or a.s.ctx == null or a.b.ctx == null) return false;
-    if (a.solvedParams()) |qp| return qp.bits == 8;
-    const ws = mlx.getShape(a.w);
-    const ss = mlx.getShape(a.s);
-    if (ws.len != 2 or ss.len != 2 or ws[1] <= 0 or ss[1] <= 0) return false;
-    // Check standard group sizes (64, 128, 32): 8-bit stores 4 weights per uint32.
-    for ([_]u32{ 64, 128, 32 }) |gs| {
-        const k: usize = @as(usize, @intCast(ss[1])) * gs;
-        if (@import("../expert_quant.zig").affineGeomFromShapes(@intCast(ws[1]), @intCast(ss[1]), k)) |g| {
-            if (g.bits == 8) return true;
-        }
+    const qp = a.solvedParams() orelse (@import("../layer_weights.zig").computeQuantParams(cfg, a.w, a.s, in_dim) catch return false);
+    return qp.mode == .affine and qp.bits == 8;
+}
+
+fn hasAffine8Hc(cfg: *const trunk_mod.ModelConfig, hc: *const @import("../layer_weights.zig").HcWeights) bool {
+    const hc_in: ?u32 = if (cfg.hc_count > 0 and cfg.hidden_size > 0) cfg.hc_count * cfg.hidden_size else null;
+    const down_sh = if (hc.down_w.ctx != null) mlx.getShape(hc.down_w) else &[_]c_int{};
+    const up_in: ?u32 = if (down_sh.len >= 2 and down_sh[0] > 0) @intCast(down_sh[0]) else null;
+    return isAffine8Linear(cfg, &hc.down, hc_in) or
+        isAffine8Linear(cfg, &hc.up, up_in) or
+        isAffine8Linear(cfg, &hc.inject, hc_in);
+}
+
+fn hasAffine8Layer(cfg: *const trunk_mod.ModelConfig, lw: *const @import("../layer_weights.zig").MoeLayerWeights) bool {
+    const hidden = dimHint(cfg.hidden_size);
+    if (lw.hc_attn) |*hc| if (hasAffine8Hc(cfg, hc)) return true;
+    if (lw.hc_mlp) |*hc| if (hasAffine8Hc(cfg, hc)) return true;
+    if (lw.ple) |*ple| {
+        if (isAffine8Linear(cfg, &ple.key, hidden) or isAffine8Linear(cfg, &ple.value, hidden)) return true;
+    }
+    switch (lw.attn) {
+        .full => |*fa| {
+            const o_in = dimHint(cfg.num_attention_heads * cfg.head_dim);
+            if (isAffine8Linear(cfg, &fa.q, hidden) or isAffine8Linear(cfg, &fa.k, hidden) or
+                isAffine8Linear(cfg, &fa.v, hidden) or isAffine8Linear(cfg, &fa.o, o_in) or
+                isAffine8Linear(cfg, &fa.idx_qk, hidden)) return true;
+        },
+        .linear => |*la| {
+            const out_in = dimHint(cfg.linear_num_value_heads * cfg.linear_value_head_dim);
+            if (isAffine8Linear(cfg, &la.qkv, hidden) or isAffine8Linear(cfg, &la.z, hidden) or
+                isAffine8Linear(cfg, &la.a, hidden) or isAffine8Linear(cfg, &la.b, hidden) or
+                isAffine8Linear(cfg, &la.ab, hidden) or isAffine8Linear(cfg, &la.out, out_in)) return true;
+        },
+    }
+    switch (lw.mlp) {
+        .dense => |*dw| {
+            if (isAffine8Linear(cfg, &dw.gate, hidden) or isAffine8Linear(cfg, &dw.up, hidden) or
+                isAffine8Linear(cfg, &dw.down, dimHint(cfg.intermediate_size))) return true;
+        },
+        .moe => |*mw| {
+            if (isAffine8Linear(cfg, &mw.router, hidden) or
+                isAffine8Linear(cfg, &mw.shared_gate, hidden) or isAffine8Linear(cfg, &mw.shared_up, hidden) or
+                isAffine8Linear(cfg, &mw.shared_down, dimHint(cfg.shared_expert_intermediate_size)) or
+                isAffine8Linear(cfg, &mw.shared_expert_gate, hidden)) return true;
+        },
     }
     return false;
 }
 
 fn hasAffine8JoinedWeights(xfm: *const Trunk) bool {
-    if (isAffine8Linear(&xfm.head.linear)) return true;
+    const cfg = &xfm.config;
+    const hidden = dimHint(cfg.hidden_size);
+    if (isAffine8Linear(cfg, &xfm.head.linear, hidden)) return true;
+    if (xfm.arch_state.qwen4.mixer) |*mx| if (hasAffine8Hc(cfg, mx)) return true;
     if (xfm.moe_layers) |layers| {
-        for (layers) |*lw| {
-            switch (lw.attn) {
-                .full => |*fa| {
-                    if (isAffine8Linear(&fa.q) or isAffine8Linear(&fa.k) or isAffine8Linear(&fa.v) or isAffine8Linear(&fa.o)) return true;
-                },
-                .linear => |*la| {
-                    if (isAffine8Linear(&la.qkv) or isAffine8Linear(&la.z) or isAffine8Linear(&la.a) or isAffine8Linear(&la.b) or isAffine8Linear(&la.ab) or isAffine8Linear(&la.out)) return true;
-                },
-            }
-            switch (lw.mlp) {
-                .moe => |*mw| {
-                    if (isAffine8Linear(&mw.shared_gate) or isAffine8Linear(&mw.shared_up) or isAffine8Linear(&mw.shared_down)) return true;
-                },
-                .dense => {},
-            }
-        }
+        for (layers) |*lw| if (hasAffine8Layer(cfg, lw)) return true;
     }
     if (xfm.arch_state.qwen4.mtp) |*m| {
-        switch (m.layer.attn) {
-            .full => |*fa| {
-                if (isAffine8Linear(&fa.q) or isAffine8Linear(&fa.k) or isAffine8Linear(&fa.v) or isAffine8Linear(&fa.o)) return true;
-            },
-            .linear => {},
-        }
+        if (isAffine8Linear(cfg, &m.fc_emb, hidden) or isAffine8Linear(cfg, &m.fc_hid, hidden)) return true;
+        if (hasAffine8Hc(cfg, &m.mixer)) return true;
+        if (hasAffine8Layer(cfg, &m.layer)) return true;
     }
     return false;
 }
@@ -1620,7 +1642,29 @@ pub fn makeWarmPipelines(xfm: *Trunk, chunk: usize, beside: usize) !bool {
             const loop_active = if (xfm.arch_state.qwen4.loop) |lp| lp.isActive() else false;
             if (@import("qwen4_sched.zig").batches(cfg) and !loop_active) {
                 const batch_n: usize = @min(@max(@as(usize, cfg.max_concurrent), 2), MAX_BATCH_ROWS);
-                try session.runProbe(.{ .kind = .decode_padded, .rows = 1, .batch_n = batch_n, .n = deep });
+                for (2..batch_n + 1) |bn| {
+                    if (!has_affine8 and bn != 2 and bn != batch_n) continue;
+                    try session.runProbe(.{ .kind = .decode_padded, .rows = 1, .batch_n = bn, .n = deep, .capture_hidden = p.has_mtp });
+                }
+                try session.runProbe(.{ .kind = .decode_padded, .rows = 1, .batch_n = 2, .n = deep, .capture_hidden = !p.has_mtp });
+                if (n_dense != deep) {
+                    try session.runProbe(.{ .kind = .decode_padded, .rows = 1, .batch_n = 2, .n = n_dense, .capture_hidden = p.has_mtp });
+                    if (batch_n > 2) {
+                        try session.runProbe(.{ .kind = .decode_padded, .rows = 1, .batch_n = batch_n, .n = n_dense, .capture_hidden = p.has_mtp });
+                    }
+                }
+            }
+            if (p.has_mtp) {
+                const mtp_bn: usize = @min(@max(@as(usize, cfg.max_concurrent), 3), qwen4_plan_exec.max_mtp_joined_slots);
+                for (2..mtp_bn + 1) |bn| {
+                    if (!has_affine8 and bn != 2 and bn != 3 and bn != mtp_bn) continue;
+                    try session.runProbe(.{ .kind = .mtp_batch, .rows = 1, .batch_n = bn, .n = deep, .mtp_project = .mixed_last_row });
+                    try session.runProbe(.{ .kind = .mtp_batch, .rows = 1, .batch_n = bn, .n = deep, .mtp_project = .last_row });
+                }
+                if (n_dense != deep) {
+                    try session.runProbe(.{ .kind = .mtp_batch, .rows = 1, .batch_n = 2, .n = n_dense, .mtp_project = .mixed_last_row });
+                    try session.runProbe(.{ .kind = .mtp_batch, .rows = 1, .batch_n = 2, .n = n_dense, .mtp_project = .last_row });
+                }
             }
         }
     }
@@ -2171,7 +2215,7 @@ pub fn record(xfm: *Trunk, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConf
         const loop_active = if (xfm.arch_state.qwen4.loop) |lp| lp.isActive() else false;
         if (@import("qwen4_sched.zig").batches(cfg) and !loop_active) {
             const batch_n: usize = @min(@max(@as(usize, cfg.max_concurrent), 2), MAX_BATCH_ROWS);
-            try measureProbe(xfm, p, &p.narrow, .{ .kind = .decode_padded, .rows = 1, .batch_n = batch_n, .n = deep });
+            try measureProbe(xfm, p, &p.narrow, .{ .kind = .decode_padded, .rows = 1, .batch_n = batch_n, .n = deep, .capture_hidden = p.has_mtp });
             probes += 1;
         }
         if (p.has_mtp) {
@@ -3441,4 +3485,45 @@ test "qwen4 plan: makeWarmPipelines, warmTrunkDry, and warmSpecVerifyDry decline
     try t.expectEqual(false, try warmTrunkDry(&xfm, KVQuantConfig.engine_default));
     try t.expectEqual(false, try warmSpecVerifyDry(&xfm, 4, KVQuantConfig.engine_default));
     try t.expectEqual(dry_before, core.dry_makes);
+}
+
+test "qwen4 plan: isAffine8Linear distinguishes 8-bit affine from 4-bit and 2-bit packs even when unsolved" {
+    const t = std.testing;
+    const lw = @import("../layer_weights.zig");
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+
+    const Case = struct { bits: u32, gs: u32, want: bool };
+    const cases = [_]Case{
+        .{ .bits = 8, .gs = 64, .want = true },
+        .{ .bits = 8, .gs = 128, .want = true },
+        .{ .bits = 4, .gs = 64, .want = false },
+        .{ .bits = 4, .gs = 128, .want = false },
+        .{ .bits = 2, .gs = 128, .want = false },
+    };
+    const in_dim: u32 = 256;
+    const out_dim: c_int = 16;
+    for (cases) |c| {
+        const cfg: trunk_mod.ModelConfig = .{
+            .model_type = "qwen4_exp",
+            .hidden_size = in_dim,
+            .quant_bits = c.bits,
+            .quant_group_size = c.gs,
+            .quant_mode = .affine,
+        };
+        const w_cols: c_int = @intCast(in_dim * c.bits / 32);
+        const s_cols: c_int = @intCast(in_dim / c.gs);
+        var w = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(w);
+        var sc = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sc);
+        var bi = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(bi);
+        try mlx.check(mlx.mlx_zeros(&w, &[_]c_int{ out_dim, w_cols }, 2, .uint32, cpu));
+        try mlx.check(mlx.mlx_zeros(&sc, &[_]c_int{ out_dim, s_cols }, 2, .bfloat16, cpu));
+        try mlx.check(mlx.mlx_zeros(&bi, &[_]c_int{ out_dim, s_cols }, 2, .bfloat16, cpu));
+        var solved: @import("../linear.zig").Affine.Solved = .{};
+        const lin: lw.Linear = .{ .affine = .{ .w = w, .s = sc, .b = bi, .solved = &solved } };
+        try t.expectEqual(c.want, isAffine8Linear(&cfg, &lin, in_dim));
+    }
 }

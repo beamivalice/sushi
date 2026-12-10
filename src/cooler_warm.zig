@@ -909,7 +909,8 @@ pub fn warmSamplerPipelines(a: std.mem.Allocator, xfm: *Trunk, spec: Spec) !void
             const host = mlx.engine.enter(s);
             defer host.end();
             const most = @min(arch_sched.coolerRows(&xfm.config).rows, trunk_mod.MAX_BATCH_ROWS);
-            const row_lim: usize = if (warmJoinedNeeded(&xfm.config)) @max(most, 2) else 2;
+            const conc_lim = @min(@as(usize, xfm.config.max_concurrent), trunk_mod.MAX_BATCH_ROWS);
+            const row_lim: usize = if (warmJoinedNeeded(&xfm.config)) @max(@max(most, conc_lim), 2) else 2;
             var row_logits: [trunk_mod.MAX_BATCH_ROWS]mlx.mlx_array = undefined;
             @memset(row_logits[0..row_lim], logits_1);
             var drawn: [trunk_mod.MAX_BATCH_ROWS]i32 = undefined;
