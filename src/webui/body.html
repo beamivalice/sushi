@@ -88,20 +88,38 @@
   <aside id="chatSidebar" aria-label="Conversations">
     <div class="drawer-head"><span>Conversations</span><button class="icon-btn" id="sidebarClose" type="button" aria-label="Close conversations"><svg><use href="#i-x"/></svg></button></div>
     <div class="sidebar-top">
-      <button id="newChatButton" class="btn"><svg width="15" height="15"><use href="#i-plus"/></svg>New chat</button>
+      <button id="newChatButton" class="btn sm" type="button"><svg width="14" height="14" aria-hidden="true"><use href="#i-plus"/></svg>New chat</button>
+      <div class="chat-filter-wrap">
+        <input id="chatConvFilter" type="search" placeholder="Filter conversations…" aria-label="Filter conversations" autocomplete="off" data-visible-count="0" data-total-count="0" />
+        <button class="icon-btn sm chat-filter-clear" id="chatConvFilterClear" type="button" aria-label="Clear filter" hidden><svg><use href="#i-x"/></svg></button>
+      </div>
+    </div>
+    <div class="chat-sidebar-meta">
+      <span>Recent</span>
+      <span id="chatConvCountHost"></span>
     </div>
     <div id="conversationList" aria-label="Conversation history"></div>
-    <div class="sidebar-note"><svg><use href="#i-shield"/></svg>Conversations stay in this browser</div>
+    <div class="sidebar-note"><svg aria-hidden="true"><use href="#i-shield"/></svg>Conversations stay in this browser</div>
   </aside>
 
   <div class="chat-main">
-    <button class="icon-btn aside-toggle" id="sidebarToggle" aria-label="Toggle conversation list" aria-expanded="true"><svg><use href="#i-sidebar"/></svg></button>
-    <button class="icon-btn aside-toggle" id="rightbarToggle" aria-label="Toggle chat settings" aria-expanded="true"><svg><use href="#i-sliders"/></svg></button>
+    <div class="chat-stage-head" id="chatStageHead" data-ui="chat-stage-head" data-model-state="none" data-customized-count="0">
+      <button class="icon-btn sm" id="sidebarToggle" type="button" aria-label="Toggle conversation list" aria-expanded="true" title="Toggle conversation list"><svg><use href="#i-sidebar"/></svg></button>
+      <div class="chat-stage-center">
+        <span class="chat-stage-title" id="chatActiveTitle">New chat</span>
+        <span class="chat-stage-pills" id="chatStagePills"></span>
+      </div>
+      <span id="chatStageCustomHost"></span>
+      <button class="icon-btn sm" id="rightbarToggle" type="button" aria-label="Toggle chat settings" aria-expanded="true" title="Toggle chat settings"><svg><use href="#i-sliders"/></svg></button>
+    </div>
     <div id="chatScroll">
       <div class="chat-column">
         <div id="chatEmpty">
           <img class="mark" alt="" />
           <h2>Chat with sushi</h2>
+          <div class="chat-empty-ready" id="chatEmptyReady"></div>
+          <div class="chat-empty-caps" id="chatEmptyCaps"></div>
+          <div class="chat-empty-starters" id="chatEmptyStarters"></div>
         </div>
         <div id="chatMessages" aria-live="polite"></div>
       </div>
@@ -110,17 +128,18 @@
     <div class="composer-wrap">
       <div class="composer-column">
         <div id="composer">
-          <div id="editBanner" class="edit-banner" role="status" hidden><span id="editText"></span><button class="btn sm" id="editCancel" type="button">Cancel</button></div>
+          <div id="editBanner" class="edit-banner ui-banner" data-ui="banner" data-tone="info" data-visible="false" role="status" hidden><span id="editText"></span><button class="btn xs" id="editCancel" type="button">Cancel</button></div>
           <div id="composerAttachRow" class="composer-attach" hidden></div>
           <textarea id="promptInput" rows="1" placeholder="Message sushi (Enter to send, Shift+Enter for a new line)" aria-label="Message"></textarea>
           <div class="composer-row">
             <button class="icon-btn" id="attachButton" title="Attach images" aria-label="Attach images" hidden><svg><use href="#i-image"/></svg></button>
             <input id="attachInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp" multiple hidden>
             <button class="chip-toggle" id="composerModelLabel" title="Choose the model and thinking effort" aria-label="Choose the model and thinking effort"><svg><use href="#i-box"/></svg><span id="composerModelName">no model</span><span>/</span><span id="composerEffortName">—</span></button>
+            <span class="composer-sep" aria-hidden="true"></span>
             <button class="chip-toggle" id="directoryButton" title="Choose the folder for this chat's file tools" aria-label="Choose the folder for this chat's file tools" aria-haspopup="dialog"><svg><use href="#i-folder"/></svg><span id="directoryName">Folder</span></button>
             <button class="chip-toggle" id="toolsButton" aria-pressed="false" aria-label="Tools" title="Enable web search, page fetching and file tools in the server folder"><svg><use href="#i-tools"/></svg><span id="toolsName">Tools off</span></button>
-            <button class="chip-toggle" id="editButton" aria-pressed="false" hidden title="Let the model write and edit files in this chat's folder"><svg><use href="#i-pencil"/></svg><span id="editName">Edit off</span></button>
-            <button class="chip-toggle" id="alwaysAllowButton" type="button" aria-pressed="false" aria-label="Always allow" hidden title="Auto-approve tool calls for this folder and edit mode during this session. Outbound requests to non-allowlisted external hosts after reading local files still require explicit approval."><svg><use href="#i-shield"/></svg><span id="alwaysAllowName">Always allow</span></button>
+            <button class="chip-toggle" id="editButton" aria-pressed="false" data-tone="neutral" hidden title="Let the model write and edit files in this chat's folder"><svg><use href="#i-pencil"/></svg><span id="editName">Edit off</span></button>
+            <button class="chip-toggle" id="alwaysAllowButton" type="button" aria-pressed="false" data-tone="neutral" aria-label="Always allow" hidden title="Auto-approve tool calls for this folder and edit mode during this session. Outbound requests to non-allowlisted external hosts after reading local files still require explicit approval."><svg><use href="#i-shield"/></svg><span id="alwaysAllowName">Always allow</span></button>
             <span class="spacer"></span>
             <button id="stopButton" aria-label="Stop generating" title="Stop" hidden><svg><use href="#i-stop"/></svg></button>
             <button id="sendButton" aria-label="Send message" title="Send"><svg><use href="#i-send"/></svg></button>
@@ -132,55 +151,103 @@
 
   <aside id="chatRightbar" aria-label="Chat settings" data-tip-side="left">
     <div class="drawer-head"><span>Chat settings</span><button class="icon-btn" id="rightbarClose" type="button" aria-label="Close chat settings"><svg><use href="#i-x"/></svg></button></div>
-    <details class="side-section" open>
-      <summary><svg><use href="#i-box"/></svg>Model / Thinking</summary>
-      <div class="side-body">
-        <label class="field">Model <select id="modelSelect" aria-label="Model"></select></label>
-        <div class="opt-grid">
-          <label class="field">Thinking effort <select id="effortSelect" aria-label="Thinking effort"></select></label>
-          <label class="field" data-term="thinking budget (reasoning_budget_tokens)" data-tip="Limits how many tokens the model may spend thinking in this conversation, overriding the effort level's own cap. Each effort level fills in its usual value; empty uses the level's cap.">Thinking budget <input id="optThinkBudget" type="number" min="1" step="1" placeholder="no cap" /></label>
+    <div class="chat-inspector-stack">
+      <details class="side-section ui-domain-pane" id="chatDomainModel" data-ui="collapsible-pane" data-domain="model-thinking" data-state="open" open>
+        <summary class="ui-domain-head">
+          <span class="side-head-l">
+            <span class="side-chev" aria-hidden="true"></span>
+            <span class="side-titles">
+              <span class="side-title">Model / Thinking</span>
+              <span class="side-sum" id="chatModelDomainSum">No model selected</span>
+            </span>
+          </span>
+          <span class="side-badges" id="chatModelDomainBadges"></span>
+        </summary>
+        <div class="side-body">
+          <label class="field">Model <select id="modelSelect" aria-label="Model"></select></label>
+          <div class="opt-grid">
+            <label class="field">Thinking effort <select id="effortSelect" aria-label="Thinking effort"></select></label>
+            <label class="field" data-term="thinking budget (reasoning_budget_tokens)" data-tip="Limits how many tokens the model may spend thinking in this conversation, overriding the effort level's own cap. Each effort level fills in its usual value; empty uses the level's cap.">Thinking budget <input id="optThinkBudget" type="number" min="1" step="1" placeholder="no cap" /></label>
+          </div>
+          <div class="side-status" id="modelStatus"></div>
         </div>
-        <div class="side-status" id="modelStatus"></div>
-      </div>
-    </details>
-    <details class="side-section" open>
-      <summary><svg><use href="#i-sliders"/></svg>Generation</summary>
-      <div class="side-body">
-        <label class="field" data-tip="Instructions the model reads before every message in this chat, such as a role, a tone or rules to follow.">System prompt
-          <textarea id="optSystem" rows="3" placeholder="Optional instructions for the model"></textarea>
-        </label>
-        <div class="opt-grid">
-          <label class="field" data-tip="The most tokens the model may generate, thinking included (a token is about three quarters of a word). Empty uses the model's default.">Max tokens <input id="optMaxTokens" type="number" min="1" step="1" placeholder="Default" /></label>
-          <label class="field" data-tip="How varied the wording is. 0 always picks the most likely next word; 0.6 to 1 is typical. Empty uses the model's default.">Temperature <input id="optTemperature" type="number" min="0" max="2" step="0.05" placeholder="Default" /></label>
-          <label class="field" data-tip="Picks only among the most likely next words that together make up this share (0 to 1). Lower is more focused; 0.95 is typical. Empty uses the model's default.">Top-p <input id="optTopP" type="number" min="0" max="1" step="0.01" placeholder="Default" /></label>
-          <label class="field" data-tip="Picks only among this many most likely next words; 0 turns the limit off. 20 to 40 is typical. Empty uses the model's default.">Top-k <input id="optTopK" type="number" min="0" step="1" placeholder="Default" /></label>
-          <label class="field" data-tip="Drops every next word less likely than this share of the most likely one (0 to 1); 0 turns it off. 0.05 is typical. Empty leaves it off.">Min-p <input id="optMinP" type="number" min="0" max="1" step="0.01" placeholder="Default (off)" /></label>
+      </details>
+      <details class="side-section ui-domain-pane" id="chatDomainSampling" data-ui="collapsible-pane" data-domain="sampling" data-state="open" data-customized-count="0" data-invalid-count="0" open>
+        <summary class="ui-domain-head">
+          <span class="side-head-l">
+            <span class="side-chev" aria-hidden="true"></span>
+            <span class="side-titles">
+              <span class="side-title">Generation</span>
+              <span class="side-sum" id="chatSamplingDomainSum">Model defaults</span>
+            </span>
+          </span>
+          <span class="side-badges" id="chatSamplingDomainBadges"></span>
+        </summary>
+        <div class="side-body">
+          <label class="field" data-tip="Instructions the model reads before every message in this chat, such as a role, a tone or rules to follow.">System prompt
+            <textarea id="optSystem" rows="3" placeholder="Optional instructions for the model"></textarea>
+          </label>
+          <div class="opt-grid">
+            <label class="field" data-tip="The most tokens the model may generate, thinking included (a token is about three quarters of a word). Empty uses the model's default.">Max tokens <input id="optMaxTokens" type="number" min="1" step="1" placeholder="Default" /></label>
+            <label class="field" data-tip="How varied the wording is. 0 always picks the most likely next word; 0.6 to 1 is typical. Empty uses the model's default.">Temperature <input id="optTemperature" type="number" min="0" max="2" step="0.05" placeholder="Default" /></label>
+            <label class="field" data-tip="Picks only among the most likely next words that together make up this share (0 to 1). Lower is more focused; 0.95 is typical. Empty uses the model's default.">Top-p <input id="optTopP" type="number" min="0" max="1" step="0.01" placeholder="Default" /></label>
+            <label class="field" data-tip="Picks only among this many most likely next words; 0 turns the limit off. 20 to 40 is typical. Empty uses the model's default.">Top-k <input id="optTopK" type="number" min="0" step="1" placeholder="Default" /></label>
+            <label class="field" data-tip="Drops every next word less likely than this share of the most likely one (0 to 1); 0 turns it off. 0.05 is typical. Empty leaves it off.">Min-p <input id="optMinP" type="number" min="0" max="1" step="0.01" placeholder="Default (off)" /></label>
+          </div>
+          <button class="btn sm ghost" id="chatOptionsReset" type="button">Reset to the model's defaults</button>
         </div>
-        <button class="btn sm ghost" id="chatOptionsReset">Reset to the model's defaults</button>
-      </div>
-    </details>
-    <details class="side-section adv" open>
-      <summary><svg><use href="#i-pulse"/></svg>Last request</summary>
-      <div class="side-body">
-        <div class="perf-rows">
-          <div class="perf-row"><span class="k">Status</span><span class="v" id="perfStatus">idle</span></div>
-          <div class="perf-row"><span class="k tip-u" tabindex="0" data-term="TTFT (time to first token)" data-tip="How long you waited from Send until the first token appeared, including the time to read the prompt.">First token</span><span class="v" id="perfFirstToken">—</span></div>
-          <div class="perf-row"><span class="k tip-u" tabindex="0" data-term="prompt_tokens (cached_tokens come from the prefix cache)" data-tip="Tokens the model read for the last request. Reused ones came from the prompt cache and cost no time.">Prompt</span><span class="v" id="perfPrompt">—</span></div>
-          <div class="perf-row"><span class="k tip-u" tabindex="0" data-term="prefill (tok/s)" data-tip="How fast the model read the prompt, in tokens per second.">Prompt speed</span><span class="v" id="perfPrefill">—</span></div>
-          <div class="perf-row"><span class="k tip-u" tabindex="0" data-term="decode (tok/s)" data-tip="How fast the model generated tokens, thinking and answer alike, in tokens per second.">Generation speed</span><span class="v" id="perfGeneration">—</span></div>
-          <div class="perf-row"><span class="k tip-u" tabindex="0" data-term="output tokens (completion_tokens)" data-tip="Tokens the model generated, thinking included. While it is still generating, the pieces received so far.">Generated</span><span class="v" id="perfTokens">—</span></div>
-          <div class="perf-row"><span class="k tip-u" tabindex="0" data-tip="Time from Send to the last generated token.">Duration</span><span class="v" id="perfDuration">—</span></div>
-          <div class="perf-row"><span class="k tip-u" tabindex="0" data-term="tools (sent in the request)" data-tip="Tool definitions sent with the last request.">Tools</span><span class="v" id="perfTools">—</span></div>
+      </details>
+      <details class="side-section ui-domain-pane adv" id="chatDomainTelemetry" data-ui="collapsible-pane" data-domain="telemetry" data-state="open" open>
+        <summary class="ui-domain-head">
+          <span class="side-head-l">
+            <span class="side-chev" aria-hidden="true"></span>
+            <span class="side-titles">
+              <span class="side-title">Last request</span>
+              <span class="side-sum" id="chatTelemetryDomainSum">Idle</span>
+            </span>
+          </span>
+          <span class="side-badges" id="chatTelemetryDomainBadges"></span>
+        </summary>
+        <div class="side-body">
+          <div class="perf-kpis">
+            <div class="perf-kpi"><span class="k">Generation</span><span class="v num" id="perfKpiGen">—</span></div>
+            <div class="perf-kpi"><span class="k">Prompt read</span><span class="v num" id="perfKpiPre">—</span></div>
+          </div>
+          <div class="perf-rows">
+            <div class="perf-row"><span class="k">Status</span><span class="v" id="perfStatus">idle</span></div>
+            <div class="perf-row"><span class="k tip-u" tabindex="0" data-term="TTFT (time to first token)" data-tip="How long you waited from Send until the first token appeared, including the time to read the prompt.">First token</span><span class="v" id="perfFirstToken">—</span></div>
+            <div class="perf-row"><span class="k tip-u" tabindex="0" data-term="prompt_tokens (cached_tokens come from the prefix cache)" data-tip="Tokens the model read for the last request. Reused ones came from the prompt cache and cost no time.">Prompt</span><span class="v" id="perfPrompt">—</span></div>
+            <div class="perf-row"><span class="k tip-u" tabindex="0" data-term="prefill (tok/s)" data-tip="How fast the model read the prompt, in tokens per second.">Prompt speed</span><span class="v" id="perfPrefill">—</span></div>
+            <div class="perf-row"><span class="k tip-u" tabindex="0" data-term="decode (tok/s)" data-tip="How fast the model generated tokens, thinking and answer alike, in tokens per second.">Generation speed</span><span class="v" id="perfGeneration">—</span></div>
+            <div class="perf-row"><span class="k tip-u" tabindex="0" data-term="output tokens (completion_tokens)" data-tip="Tokens the model generated, thinking included. While it is still generating, the pieces received so far.">Generated</span><span class="v" id="perfTokens">—</span></div>
+            <div class="perf-row"><span class="k tip-u" tabindex="0" data-tip="Time from Send to the last generated token.">Duration</span><span class="v" id="perfDuration">—</span></div>
+            <div class="perf-row"><span class="k tip-u" tabindex="0" data-term="tools (sent in the request)" data-tip="Tool definitions sent with the last request.">Tools</span><span class="v" id="perfTools">—</span></div>
+          </div>
         </div>
+      </details>
+      <details class="side-section ui-domain-pane adv" id="prefixCacheSection" data-ui="collapsible-pane" data-domain="prompt-cache" data-state="open" open hidden>
+        <summary class="ui-domain-head" data-term="prefix cache (KV cache reuse), SSD tier" data-tip="Disk space for saved conversations: used of what is assigned, and how many are saved. A follow-up to a saved conversation starts fast.">
+          <span class="side-head-l">
+            <span class="side-chev" aria-hidden="true"></span>
+            <span class="side-titles">
+              <span class="side-title">Prompt cache (SSD)</span>
+              <span class="side-sum" id="chatCacheDomainSum">—</span>
+            </span>
+          </span>
+          <span class="side-badges" id="chatCacheDomainBadges"></span>
+        </summary>
+        <div class="side-body">
+          <div class="ui-meter" id="prefixCacheMeterWrap" data-ui="meter-bar" data-tone="info" data-pct="0" data-value="0" data-max="100">
+            <div class="meter ui-meter-track" role="meter" aria-label="Prompt cache (SSD) used" id="prefixCacheMeter" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span id="prefixCacheBar" class="ui-meter-fill"></span></div>
+          </div>
+          <div class="meter-text"><span id="prefixCacheUsage">—</span><span id="prefixCacheEntries"></span></div>
+        </div>
+      </details>
+      <div class="chat-adv-hint cmp" id="chatCompactHint">
+        <span>Prompt cache &amp; telemetry hidden in Compact view</span>
+        <button class="btn xs ghost" id="chatSwitchAdvBtn" type="button">Advanced</button>
       </div>
-    </details>
-    <details class="side-section adv" id="prefixCacheSection" open hidden>
-      <summary data-term="prefix cache (KV cache reuse), SSD tier" data-tip="Disk space for saved conversations: used of what is assigned, and how many are saved. A follow-up to a saved conversation starts fast."><svg><use href="#i-box"/></svg>Prompt cache (SSD)</summary>
-      <div class="side-body">
-        <div class="meter" role="meter" aria-label="Prompt cache (SSD) used" id="prefixCacheMeter" aria-valuemin="0" aria-valuemax="100"><span id="prefixCacheBar"></span></div>
-        <div class="meter-text"><span id="prefixCacheUsage">—</span><span id="prefixCacheEntries"></span></div>
-      </div>
-    </details>
+    </div>
   </aside>
   <div id="chatScrim"></div>
 </section>

@@ -1,0 +1,624 @@
+// sushi-test: tier=hermetic needs=node
+// Pure-Node headless contract tests for the Chat Page Redesign (`src/webui/body.html`,
+// `src/webui/styles.css`, `src/webui/js/chat.js`, `src/webui/js/primitives.js`).
+// Verifies the anchored 44px stage header, searchable sidebar + N/50 count + folder badge + 4s inline delete,
+// upgraded #chatEmpty readiness banner + caps + starters, Thinking & Read/Write Tool-result blocks,
+// semantic #editBanner & composer chip tones, and all 4 right-inspector domain panes with ZERO browser required.
+'use strict';
+
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const { assembleWebuiHtml } = require('./lib/webui_html.cjs');
+const { createMiniDocument } = require('./lib/mini_dom.cjs');
+
+const html = assembleWebuiHtml();
+const primSrc = html.match(/<script id="primitivesScript">([\s\S]*?)<\/script>/)[1];
+const mainScript = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+const chatStart = mainScript.indexOf('function readSsePayloads(');
+const chatEnd = mainScript.indexOf('let toolsEnabled = readStore("sushi-tools") === "on";');
+assert.ok(chatStart > 0 && chatEnd > chatStart, 'must locate chat.js inside main script');
+const chatSrc = mainScript.slice(chatStart, chatEnd);
+
+const chatSectionMatch = html.match(/<section id="chatPanel">[\s\S]*?<\/section>/);
+assert.ok(chatSectionMatch, 'assembled HTML must contain <section id="chatPanel">');
+
+function bootChatHarness() {
+  const docHtml = `
+    <div id="updateBanner" hidden><span id="updateText"></span><a id="updateNotes"></a><button id="updateButton"></button></div>
+    <a id="navModels" href="/models">Models</a>
+    <div id="modeToggle"><button type="button" data-mode="compact"></button><button type="button" data-mode="advanced"></button></div>
+    <div id="toastHost"></div>
+    ${chatSectionMatch[0]}
+  `;
+  const document = createMiniDocument(docHtml);
+  const store = new Map();
+  const timers = [];
+  const toasts = [];
+  const acts = [];
+  const navClicks = { models: 0, advanced: 0 };
+
+  document.getElementById('navModels').addEventListener('click', () => { navClicks.models += 1; });
+  document.querySelector('#modeToggle [data-mode="advanced"]').addEventListener('click', () => { navClicks.advanced += 1; });
+
+  // MiniDOM helpers missing on native DOM elements that chat.js uses
+  const origCreate = document.createElement.bind(document);
+  const observers = [];
+  class MiniMutationObserver {
+    constructor(cb) { this.cb = cb; this.targets = []; }
+    observe(target, opts) { this.targets.push({ target, opts }); observers.push(this); }
+    disconnect() { this.targets = []; }
+  }
+  function notifyAttrMutation(target, attrName) {
+    for (const obs of observers) {
+      for (const entry of obs.targets) {
+        if (entry.target === target && entry.opts?.attributes) {
+          const filter = entry.opts.attributeFilter;
+          if (!filter || filter.includes(attrName)) obs.cb([{ type: 'attributes', target, attributeName: attrName }]);
+        }
+      }
+    }
+  }
+
+  function patchEl(node) {
+    if (!node || node.__chatPatched) return node;
+    node.__chatPatched = true;
+    const origSetAttr = node.setAttribute.bind(node);
+    node.setAttribute = (name, value) => {
+      origSetAttr(name, value);
+      notifyAttrMutation(node, name);
+    };
+    if (!('parentElement' in node)) {
+      Object.defineProperty(node, 'parentElement', {
+        get() { return this.parentNode && this.parentNode.nodeType === 1 ? this.parentNode : null; },
+        configurable: true,
+      });
+    }
+    let curOnClick = null;
+    Object.defineProperty(node, 'onclick', {
+      get() { return curOnClick; },
+      set(fn) {
+        if (curOnClick) this.removeEventListener('click', curOnClick);
+        curOnClick = typeof fn === 'function' ? fn : null;
+        if (curOnClick) this.addEventListener('click', curOnClick);
+      },
+      configurable: true,
+    });
+    if (node.tagName === 'INPUT' || node.tagName === 'TEXTAREA' || node.tagName === 'SELECT') {
+      if (node.value === undefined) node.value = '';
+      if (node.disabled === undefined) node.disabled = false;
+      if (node.placeholder === undefined) node.placeholder = '';
+      node.select = () => {};
+    }
+    if (node.tagName === 'DETAILS' && node.hasAttribute('open')) {
+      node.open = true;
+    }
+    if (!node.after) {
+      node.after = (...nodes) => {
+        if (!node.parentNode) return;
+        const idx = node.parentNode.childNodes.indexOf(node);
+        const ref = idx >= 0 ? node.parentNode.childNodes[idx + 1] || null : null;
+        for (const n of nodes) node.parentNode.insertBefore(n, ref);
+      };
+    }
+    if (!node.prepend) {
+      node.prepend = (...nodes) => {
+        const first = node.childNodes[0] || null;
+        for (const n of nodes) node.insertBefore(n, first);
+      };
+    }
+    return node;
+  }
+  document.createElement = (tag) => patchEl(origCreate(tag));
+  const walkPatch = (root) => {
+    patchEl(root);
+    for (const child of root.children) walkPatch(child);
+  };
+  walkPatch(document.body);
+
+  let nowMs = 10_000;
+  let propsResp = { settings: {} };
+  const modelStore = {
+    list: [],
+    pending: new Map(),
+    subs: new Set(),
+    lastLoaded() { return ''; },
+    subscribe(fn) { this.subs.add(fn); return () => this.subs.delete(fn); },
+    emit() { for (const fn of this.subs) fn(this); },
+    refresh() { this.emit(); return Promise.resolve(); },
+    act(id, kind) { acts.push({ id, kind }); return Promise.resolve(); },
+  };
+
+  function chatNumber(id) {
+    const inp = document.getElementById(id);
+    const raw = String(inp?.value ?? '').trim();
+    if (!inp || inp.disabled || raw === '') return { value: null };
+    const whole = inp.getAttribute('step') === '1';
+    const minAttr = inp.getAttribute('min');
+    const maxAttr = inp.getAttribute('max');
+    const min = minAttr != null && minAttr !== '' ? Number(minAttr) : -Infinity;
+    const max = maxAttr != null && maxAttr !== '' ? Number(maxAttr) : Infinity;
+    const n = Number(raw);
+    if (Number.isFinite(n) && (!whole || Number.isInteger(n)) && n >= min && n <= max) return { value: n };
+    const noun = whole ? 'a whole number' : 'a number';
+    return { problem: max === Infinity ? `Enter ${noun} of ${min} or more` : `Enter ${noun} from ${min} to ${max}` };
+  }
+
+  const win = {
+    document,
+    localStorage: {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => store.set(k, String(v)),
+      removeItem: (k) => store.delete(k),
+    },
+    addEventListener() {},
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    performance: { now: () => nowMs },
+    Date,
+    Set,
+    Map,
+    Array,
+    Number,
+    String,
+    Boolean,
+    Object,
+    Math,
+    JSON,
+    Promise,
+    encodeURIComponent,
+    queueMicrotask,
+    MutationObserver: MiniMutationObserver,
+    setTimeout(fn, ms) {
+      const id = timers.length + 1;
+      timers.push({ id, fn, ms, cleared: false });
+      return id;
+    },
+    clearTimeout(id) {
+      const t = timers.find((x) => x.id === id);
+      if (t) t.cleared = true;
+    },
+    setInterval() { return 1; },
+    clearInterval() {},
+    $: (id) => document.getElementById(id),
+    el: (tag, cls, text) => {
+      const n = document.createElement(tag);
+      if (cls) n.className = cls;
+      if (text !== undefined) n.textContent = String(text);
+      return n;
+    },
+    icon: (name, size = 16) => {
+      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      svg.setAttribute('width', size);
+      svg.setAttribute('height', size);
+      const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+      use.setAttribute('href', `#i-${name}`);
+      svg.appendChild(use);
+      return svg;
+    },
+    fmtInt: (n) => Number(n ?? 0).toLocaleString('en-US'),
+    fmtTokens: (n) => {
+      const num = Number(n ?? 0);
+      if (num >= 1e6) return `${+(num / 1e6).toFixed(1)}M`;
+      if (num >= 1e4) return `${+(num / 1e3).toFixed(1)}k`;
+      return num.toLocaleString('en-US');
+    },
+    relativeTime: () => 'just now',
+    readStore: (k) => (store.has(k) ? store.get(k) : null),
+    writeStore: (k, v) => { store.set(k, String(v)); return true; },
+    dropStore: (k) => store.delete(k),
+    toast: (msg, tone) => toasts.push({ msg, tone }),
+    copyText: () => {},
+    apiJson: async () => propsResp,
+    api: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+    modelStore,
+    chatNumber,
+    renderDirectoryButton: () => {},
+    autosizePrompt: () => {},
+    regenerateLast: () => {},
+    renderMarkdown: (text) => {
+      const p = document.createElement('p');
+      p.textContent = text;
+      return p;
+    },
+  };
+  win.window = win;
+  win.globalThis = win;
+
+  const ctx = vm.createContext(win);
+  vm.runInContext(primSrc, ctx);
+  vm.runInContext(chatSrc, ctx);
+  vm.runInContext(`
+    this.perfMon = perfMon;
+    this.__get = () => ({ chats, currentChat, chatFilterText, editing });
+    this.__setChats = (list, cur = null) => { chats = list; currentChat = cur; };
+  `, ctx);
+
+  return {
+    ctx,
+    document,
+    modelStore,
+    timers,
+    toasts,
+    acts,
+    navClicks,
+    setNow: (ms) => { nowMs = ms; },
+    setProps: (p) => { propsResp = p; },
+  };
+}
+
+function main() {
+  const { ctx, document, modelStore, timers, acts, navClicks, setNow } = bootChatHarness();
+  const $ = (id) => document.getElementById(id);
+
+  // 1. Anchored 44px Stage Header & Zero Floating Toggles
+  {
+    const head = $('chatStageHead');
+    assert.ok(head, '#chatStageHead exists');
+    assert.equal(head.dataset.ui, 'chat-stage-head');
+    assert.ok(head.contains($('sidebarToggle')), '#sidebarToggle is anchored inside #chatStageHead');
+    assert.ok(head.contains($('rightbarToggle')), '#rightbarToggle is anchored inside #chatStageHead');
+    assert.equal(document.querySelectorAll('.aside-toggle').length, 0, 'floating .aside-toggle buttons removed');
+
+    // Empty catalog state
+    modelStore.list = [];
+    modelStore.emit();
+    assert.equal(head.dataset.modelState, 'none');
+    const emptyBanner = document.querySelector('#chatEmptyReady [data-banner="chat-model-ready"]');
+    assert.ok(emptyBanner, 'empty readiness banner renders');
+    assert.equal(emptyBanner.dataset.ui, 'banner');
+    assert.equal(emptyBanner.dataset.tone, 'info');
+    assert.match(emptyBanner.textContent, /No chat model yet/);
+    emptyBanner.querySelector('button').click();
+    assert.equal(navClicks.models, 1, 'Models CTA navigates to Models');
+
+    // Unloaded model -> stage header + empty banner show warn & 1-click Load now
+    modelStore.list = [
+      { id: 'DS4.1-2.7bpw', state: 'unloaded', loaded: false, capabilities: ['chat'], context_length: 131072, reasoning_efforts: ['off', 'low', 'medium', 'high'], default_reasoning_effort: 'high', reasoning_effort_budgets: { low: 2048, medium: 8192 } },
+    ];
+    modelStore.emit();
+    // Pick unloaded model explicitly
+    $('modelSelect').value = 'DS4.1-2.7bpw';
+    $('modelSelect').dispatchEvent({ type: 'change' });
+    assert.equal(head.dataset.modelState, 'idle');
+    const loadBtnStage = $('chatStagePills').querySelector('button[data-ui="action-button"]');
+    assert.ok(loadBtnStage, 'stage header shows 1-click Load now button when unloaded');
+    assert.equal(loadBtnStage.textContent.trim(), 'Load now');
+    loadBtnStage.click();
+    assert.deepEqual(acts.at(-1), { id: 'DS4.1-2.7bpw', kind: 'load' }, 'stage Load now calls modelStore.act');
+
+    const warnBanner = document.querySelector('#chatEmptyReady [data-banner="chat-model-ready"]');
+    assert.equal(warnBanner.dataset.tone, 'warn');
+    assert.match(warnBanner.textContent, /not loaded yet/);
+
+    // Pending load on unloaded model -> modelState="loading", single Loading… pill (no duplicate button)
+    modelStore.pending.set('DS4.1-2.7bpw', 'load');
+    modelStore.emit();
+    assert.equal(head.dataset.modelState, 'loading', 'pending load reflects modelState=loading');
+    assert.equal($('chatStagePills').querySelector('button[data-ui="action-button"]'), null, 'no duplicate Load button while pending');
+    assert.match($('chatStagePills').textContent, /Loading…/);
+    assert.match($('chatEmptyReady').textContent, /is loading…/);
+    modelStore.pending.delete('DS4.1-2.7bpw');
+
+    // loading -> evicting transitions #chatEmptyReady copy cleanly via readySig
+    modelStore.list = [
+      { id: 'DS4.1-2.7bpw', state: 'loading', loaded: false, capabilities: ['chat'], context_length: 131072, reasoning_efforts: ['off', 'high'], default_reasoning_effort: 'high' },
+    ];
+    modelStore.emit();
+    assert.match($('chatEmptyReady').textContent, /is loading…/);
+    modelStore.list = [
+      { id: 'DS4.1-2.7bpw', state: 'evicting', loaded: false, capabilities: ['chat'], context_length: 131072, reasoning_efforts: ['off', 'high'], default_reasoning_effort: 'high' },
+    ];
+    modelStore.emit();
+    assert.match($('chatEmptyReady').textContent, /is unloading…/, 'loading -> evicting updates empty banner text');
+
+    // Error state -> err tone + Retry load
+    modelStore.list = [
+      { id: 'DS4.1-2.7bpw', state: 'error', loaded: false, capabilities: ['chat'], context_length: 131072, reasoning_efforts: ['off', 'high'], default_reasoning_effort: 'high' },
+    ];
+    modelStore.emit();
+    assert.equal(head.dataset.modelState, 'error');
+    const errBanner = document.querySelector('#chatEmptyReady [data-banner="chat-model-ready"]');
+    assert.equal(errBanner.dataset.tone, 'err');
+    assert.equal(errBanner.getAttribute('role'), 'alert');
+    assert.match(errBanner.querySelector('button').textContent, /Retry load/);
+
+    // Ready + Vision model -> ok tone, no Load now button, Vision pill + caps + starters
+    modelStore.list = [
+      { id: 'Qwen-VL', state: 'ready', loaded: true, capabilities: ['chat', 'vision'], context_length: 262144, reasoning_efforts: ['off', 'medium', 'high'], default_reasoning_effort: 'high', reasoning_effort_budgets: { medium: 4096 } },
+    ];
+    modelStore.emit();
+    assert.equal(head.dataset.modelState, 'ready');
+    assert.equal($('chatStagePills').querySelector('button[data-ui="action-button"]'), null, 'no Load now button when ready');
+    assert.match($('chatStagePills').textContent, /Vision/, 'stage header shows Vision pill for ready vision model');
+    const okBanner = document.querySelector('#chatEmptyReady [data-banner="chat-model-ready"]');
+    assert.equal(okBanner.dataset.tone, 'ok');
+    assert.match(okBanner.textContent, /loaded and ready/);
+    assert.match($('chatEmptyCaps').textContent, /Sees images/);
+    assert.match($('chatEmptyCaps').textContent, /262\.1k-token context/);
+    assert.match($('chatEmptyCaps').textContent, /Tools off/);
+
+    // Toggling #toolsButton aria-pressed updates #chatEmptyCaps in the matching direction (no inversion)
+    $('toolsButton').setAttribute('aria-pressed', 'true');
+    assert.match($('chatEmptyCaps').textContent, /Tools: workspace/, 'Tools on updates #chatEmptyCaps via MutationObserver');
+    $('toolsButton').setAttribute('aria-pressed', 'false');
+    assert.match($('chatEmptyCaps').textContent, /Tools off/, 'Tools off updates #chatEmptyCaps via MutationObserver');
+
+    const starters = document.querySelectorAll('#chatEmptyStarters .starter-btn');
+    assert.equal(starters.length, 4, '4 quick starters rendered');
+    starters[0].click();
+    assert.ok($('promptInput').value.length > 10, 'clicking a starter populates #promptInput');
+    $('promptInput').value = '';
+  }
+
+  // 2. Searchable #chatSidebar: filter, N/50 count pill, folder badge, active title, 4s inline Delete?
+  {
+    const sampleChats = [
+      { id: 'c1', title: 'Rate limit audit', directory: '/Users/dev/acme-api', updated: Date.now(), messages: [{ role: 'user', content: 'hi' }] },
+      { id: 'c2', title: 'Metal kernel notes', directory: '/Users/dev/sushi', updated: Date.now() - 1000, messages: [{ role: 'user', content: 'hello' }] },
+      { id: 'c3', title: 'Weekend recipe ideas', directory: '', updated: Date.now() - 2000, messages: [{ role: 'user', content: 'pasta' }] },
+    ];
+    ctx.__setChats(sampleChats, sampleChats[0]);
+    ctx.renderConversationList();
+
+    assert.equal($('chatActiveTitle').textContent, 'Rate limit audit', 'stage title matches active chat');
+    assert.equal($('chatConvFilter').dataset.visibleCount, '3');
+    assert.equal($('chatConvFilter').dataset.totalCount, '3');
+    assert.equal($('chatConvCountHost').textContent.trim(), '3 / 50');
+    assert.equal($('chatConvFilterClear').hidden, true);
+    assert.equal(document.querySelectorAll('#conversationList .conv-item').length, 3);
+    assert.equal(document.querySelector('.conv-item[data-chat="c1"] .c-folder').textContent, 'acme-api');
+    assert.equal(document.querySelector('.conv-item[data-chat="c3"] .c-folder'), null);
+
+    // Filter by directory substring (case-insensitive)
+    $('chatConvFilter').value = 'SUSHI';
+    $('chatConvFilter').dispatchEvent({ type: 'input' });
+    assert.equal($('chatConvFilter').dataset.visibleCount, '1');
+    assert.equal($('chatConvFilter').dataset.totalCount, '3');
+    assert.equal($('chatConvCountHost').textContent.trim(), '1 of 3');
+    assert.equal($('chatConvFilterClear').hidden, false);
+    assert.equal(document.querySelectorAll('#conversationList .conv-item').length, 1);
+    assert.equal(document.querySelector('#conversationList .conv-item').dataset.chat, 'c2');
+    assert.equal(ctx.__get().chats.length, 3, 'filtering never mutates stored chats');
+
+    // No match state
+    $('chatConvFilter').value = 'nonexistent-xyz';
+    $('chatConvFilter').dispatchEvent({ type: 'input' });
+    assert.equal($('chatConvFilter').dataset.visibleCount, '0');
+    assert.match($('conversationList').textContent, /No matching conversations/);
+
+    // Escape clears filter & stops propagation
+    let stopped = false;
+    $('chatConvFilter').dispatchEvent({ type: 'keydown', key: 'Escape', preventDefault() {}, stopPropagation() { stopped = true; } });
+    assert.equal(stopped, true, 'Escape on non-empty filter stops propagation');
+    assert.equal($('chatConvFilter').value, '');
+    assert.equal(document.querySelectorAll('#conversationList .conv-item').length, 3);
+
+    // 4-second inline Delete? confirmation
+    const findByAria = (root, label) => root.querySelectorAll('button').find((b) => b.getAttribute('aria-label') === label) || null;
+    const rowC2 = () => document.querySelector('.conv-item[data-chat="c2"]');
+    const delBtn = findByAria(rowC2(), 'Delete conversation');
+    assert.ok(delBtn, 'delete button present on c2 row');
+    delBtn.click();
+    const confirmBtn = rowC2().querySelector('.btn.danger');
+    assert.ok(confirmBtn && confirmBtn.textContent === 'Delete?', 'clicking trash morphs into inline Delete?');
+    const resetTimer = timers.findLast((t) => t.ms === 4000);
+    assert.ok(resetTimer, '4s confirmation timeout registered');
+    resetTimer.fn();
+    assert.equal(rowC2().querySelector('.btn.danger'), null, '4s expiry reverts Delete? button');
+
+    // Clicking Delete? deletes the chat
+    findByAria(rowC2(), 'Delete conversation').click();
+    rowC2().querySelector('.btn.danger').click();
+    assert.equal(ctx.__get().chats.length, 2);
+    assert.equal($('chatConvCountHost').textContent.trim(), '2 / 50');
+  }
+
+  // 3. Thinking, Read vs Write Tool-result blocks, Semantic #editBanner & Composer Chip Tones
+  {
+    $('chatMessages').textContent = '';
+    const asst = ctx.appendMessageNode({ role: 'assistant', reasoning: 'Checking bounds', content: 'Done.' }, { last: true });
+    assert.equal(asst.querySelector('details.thinking use')?.getAttribute('href'), '#i-spark', 'Thinking block has #i-spark icon');
+    assert.equal(asst.querySelector('details.thinking .t-body').textContent, 'Checking bounds');
+
+    const readTool = ctx.appendMessageNode(
+      { role: 'tool', name: 'read_file', content: 'const x = 1;' },
+      { toolCall: { function: { name: 'read_file', arguments: '{"path":"src/a.js"}' } } }
+    );
+    assert.equal(readTool.classList.contains('tool-result'), true);
+    assert.equal(readTool.classList.contains('tool-write'), false);
+    assert.equal(readTool.dataset.toolName, 'read_file');
+    assert.equal(readTool.dataset.toolKind, 'read');
+    assert.equal(readTool.dataset.toolStatus, 'ok');
+
+    const writeTool = ctx.appendMessageNode(
+      { role: 'tool', name: 'edit_file', content: 'edited src/a.js: 1 replacement' },
+      { toolCall: { function: { name: 'edit_file', arguments: '{"path":"src/a.js"}' } } }
+    );
+    assert.equal(writeTool.classList.contains('tool-write'), true);
+    assert.equal(writeTool.dataset.toolKind, 'write');
+    assert.equal(writeTool.dataset.toolStatus, 'ok');
+
+    const deniedTool = ctx.appendMessageNode(
+      { role: 'tool', name: 'write_file', content: 'refused: writing files is off' },
+      { toolCall: { function: { name: 'write_file', arguments: '{"path":"out.txt"}' } } }
+    );
+    assert.equal(deniedTool.dataset.toolStatus, 'denied');
+
+    // Real stream.js denied / errored / cancelled tool outputs + no false positive on read_file prose
+    const userDenied = ctx.appendMessageNode(
+      { role: 'tool', name: 'fetch_url', content: 'Tool call denied by user: outbound URL to evil.example blocked' },
+      { toolCall: { function: { name: 'fetch_url', arguments: '{"url":"https://evil.example"}' } } }
+    );
+    assert.equal(userDenied.dataset.toolStatus, 'denied', 'real stream.js user denial maps to denied');
+
+    const streamErr = ctx.appendMessageNode(
+      { role: 'tool', name: 'read_file', content: 'Tool error: ENOENT' },
+      { toolCall: { function: { name: 'read_file', arguments: '{"path":"missing.txt"}' } } }
+    );
+    assert.equal(streamErr.dataset.toolStatus, 'error', 'real stream.js Tool error maps to error');
+
+    const streamCancel = ctx.appendMessageNode(
+      { role: 'tool', name: 'web_search', content: 'Tool call cancelled' },
+      { toolCall: { function: { name: 'web_search', arguments: '{"query":"zig"}' } } }
+    );
+    assert.equal(streamCancel.dataset.toolStatus, 'error', 'real stream.js Tool call cancelled maps to error');
+
+    const proseOk = ctx.appendMessageNode(
+      { role: 'tool', name: 'read_file', content: 'Error handling guide for API callers\nDetails follow.' },
+      { toolCall: { function: { name: 'read_file', arguments: '{"path":"docs/errors.md"}' } } }
+    );
+    assert.equal(proseOk.dataset.toolStatus, 'ok', 'read_file prose starting with "Error " does not false-positive as error');
+
+    // Semantic #editBanner
+    ctx.beginEdit(0, null);
+    assert.equal($('editBanner').hidden, false);
+    assert.equal($('editBanner').dataset.ui, 'banner');
+    assert.equal($('editBanner').dataset.tone, 'info');
+    assert.equal($('editBanner').dataset.visible, 'true');
+    ctx.endEdit(true);
+    assert.equal($('editBanner').hidden, true);
+    assert.equal($('editBanner').dataset.visible, 'false');
+
+    // Composer divider & semantic chip tones
+    const rowChildren = [...document.querySelector('.composer-row').children];
+    const modelIdx = rowChildren.indexOf($('composerModelLabel'));
+    const sepIdx = rowChildren.findIndex((n) => n.classList.contains('composer-sep'));
+    const dirIdx = rowChildren.indexOf($('directoryButton'));
+    assert.ok(modelIdx >= 0 && sepIdx === modelIdx + 1 && dirIdx === sepIdx + 1, '.composer-sep divides Model chip from Workspace/Tools chips');
+
+    $('editButton').setAttribute('aria-pressed', 'true');
+    $('alwaysAllowButton').setAttribute('aria-pressed', 'true');
+    ctx.syncComposerChipTones();
+    assert.equal($('editButton').dataset.tone, 'warn');
+    assert.equal($('alwaysAllowButton').dataset.tone, 'ok');
+    $('editButton').setAttribute('aria-pressed', 'false');
+    $('alwaysAllowButton').setAttribute('aria-pressed', 'false');
+    ctx.syncComposerChipTones();
+    assert.equal($('editButton').dataset.tone, 'neutral');
+    assert.equal($('alwaysAllowButton').dataset.tone, 'neutral');
+  }
+
+  // 4. All 4 Right-Inspector Domain Panes
+  {
+    const panes = [...document.querySelectorAll('#chatRightbar details.ui-domain-pane')];
+    assert.equal(panes.length, 4, '4 domain panes in #chatRightbar');
+    assert.deepEqual(
+      panes.map((p) => p.dataset.domain),
+      ['model-thinking', 'sampling', 'telemetry', 'prompt-cache'],
+      'all 4 expected domain keys present in exact DOM order'
+    );
+    for (const p of panes) {
+      assert.equal(p.dataset.ui, 'collapsible-pane');
+      assert.equal(p.dataset.state, 'open');
+    }
+    panes[0].open = false;
+    panes[0].dispatchEvent({ type: 'toggle' });
+    assert.equal(panes[0].dataset.state, 'closed', 'details toggle keeps data-state synced');
+    panes[0].open = true;
+    panes[0].dispatchEvent({ type: 'toggle' });
+    assert.equal(panes[0].dataset.state, 'open');
+
+    // Domain 1: Model / Thinking summary
+    assert.equal($('chatModelDomainSum').textContent, 'Qwen-VL · high');
+    assert.ok($('chatModelDomainBadges').querySelector('.dot.ok'));
+
+    // Domain 2: Generation — customized count, invalid count, hand-edited thinking budget, Reset
+    assert.equal(ctx.chatCustomizedCount(), 0);
+    assert.equal($('chatSamplingDomainSum').textContent, 'Model defaults');
+    assert.equal($('chatOptionsReset').disabled, true);
+
+    $('optTemperature').value = '0.7';
+    $('optSystem').value = 'Be concise.';
+    $('optThinkBudget').value = '3000';
+    ctx.checkChatNumbers();
+    assert.equal(ctx.chatCustomizedCount(), 3);
+    assert.equal($('chatDomainSampling').dataset.customizedCount, '3');
+    assert.equal($('chatDomainSampling').dataset.invalidCount, '0');
+    assert.match($('chatSamplingDomainBadges').textContent, /3 customized/);
+    assert.equal($('chatStageHead').dataset.customizedCount, '3');
+    assert.match($('chatStageCustomHost').textContent, /3 custom/);
+    assert.equal($('chatOptionsReset').disabled, false);
+
+    // Invalid number in Generation sets invalid badge on Generation only; collapsed pane auto-opens on chatSettingsOk()
+    $('optTemperature').value = '9.9';
+    ctx.checkChatNumbers();
+    assert.equal($('chatDomainSampling').dataset.invalidCount, '1');
+    assert.equal($('chatDomainModel').dataset.invalidCount, '0');
+    assert.match($('chatSamplingDomainBadges').textContent, /1 invalid/);
+    $('chatDomainSampling').open = false;
+    $('chatDomainSampling').dataset.state = 'closed';
+    assert.equal(ctx.chatSettingsOk(), false, 'chatSettingsOk blocks invalid settings');
+    assert.equal($('chatDomainSampling').open, true, 'chatSettingsOk auto-opens collapsed Generation pane');
+    assert.equal($('chatDomainSampling').dataset.state, 'open', 'chatSettingsOk syncs data-state="open" immediately');
+
+    // Stage custom pill click also syncs data-state="open" synchronously
+    $('chatDomainSampling').open = false;
+    $('chatDomainSampling').dataset.state = 'closed';
+    $('chatStageCustomHost').querySelector('button').click();
+    assert.equal($('chatDomainSampling').open, true);
+    assert.equal($('chatDomainSampling').dataset.state, 'open', 'stage custom pill syncs data-state="open" immediately');
+
+    // Invalid Thinking budget flags Model / Thinking domain (not Generation)
+    $('optTemperature').value = '';
+    $('optThinkBudget').value = '0';
+    ctx.checkChatNumbers();
+    assert.equal($('chatDomainModel').dataset.invalidCount, '1');
+    assert.equal($('chatDomainSampling').dataset.invalidCount, '0');
+    assert.match($('chatModelDomainBadges').textContent, /1 invalid/);
+    assert.equal($('chatOptionsReset').disabled, false, 'Reset stays enabled when Thinking budget is invalid');
+
+    // Reset clears all customized + invalid counts back to 0
+    $('chatOptionsReset').click();
+    assert.equal(ctx.chatCustomizedCount(), 0);
+    assert.equal($('chatDomainModel').dataset.invalidCount, '0');
+    assert.equal($('chatDomainSampling').dataset.customizedCount, '0');
+    assert.equal($('chatDomainSampling').dataset.invalidCount, '0');
+    assert.equal($('chatSamplingDomainSum').textContent, 'Model defaults');
+    assert.equal($('chatStageCustomHost').textContent.trim(), '');
+    assert.equal($('chatOptionsReset').disabled, true);
+
+    // Domain 3: Prompt cache (SSD) with MeterBar (reuses StatusPill node across updates)
+    const GiB = 1024 ** 3;
+    ctx.renderPrefixCache({ disk_bytes: 20 * GiB, disk_used_bytes: 5 * GiB, disk_entries: 4 });
+    assert.equal($('prefixCacheSection').hidden, false);
+    assert.equal($('chatCacheDomainSum').textContent, '5.00 / 20.0 GiB · 4 entries');
+    assert.equal($('chatCacheDomainBadges').textContent.trim(), '25%');
+    const cachePillNode = $('chatCacheDomainBadges').firstElementChild;
+    assert.equal($('prefixCacheMeterWrap').dataset.tone, 'info');
+    assert.equal($('prefixCacheMeterWrap').dataset.pct, '25');
+    assert.equal($('prefixCacheMeter').getAttribute('aria-valuenow'), '25');
+
+    // Warn escalation >= 85% updates pill in-place
+    ctx.renderPrefixCache({ disk_bytes: 20 * GiB, disk_used_bytes: 18 * GiB, disk_entries: 12 });
+    assert.equal($('chatCacheDomainBadges').textContent.trim(), '90%');
+    assert.equal($('chatCacheDomainBadges').firstElementChild, cachePillNode, 'cache % pill updates in-place without DOM churn');
+    assert.equal($('prefixCacheMeterWrap').dataset.tone, 'warn');
+
+    // Domain 4: Last request (.adv, 2-up KPIs + all 8 exact .perf-row rows, pill updated in-place)
+    const telemetryPane = $('chatDomainTelemetry');
+    assert.equal(telemetryPane.classList.contains('adv'), true, 'Last request preserves .adv class for Compact/Advanced toggle');
+    assert.equal(telemetryPane.querySelectorAll('.perf-row').length, 8, 'all 8 exact .perf-row rows preserved');
+    const telPillNode = $('chatTelemetryDomainBadges').firstElementChild;
+    setNow(20_000);
+    ctx.perfMon.begin([{ function: { name: 'read_file' } }]);
+    assert.equal($('perfStatus').textContent, 'streaming');
+    assert.match($('chatTelemetryDomainBadges').textContent, /streaming/);
+    assert.equal($('chatTelemetryDomainBadges').firstElementChild, telPillNode, 'telemetry status pill updates in-place');
+    setNow(20_250);
+    ctx.perfMon.delta();
+    setNow(21_250);
+    ctx.perfMon.finish({ prompt_tokens: 1200, completion_tokens: 140, prompt_tokens_details: { cached_tokens: 800 } }, { prompt_per_second: 1420.5, predicted_per_second: 72.4 }, false);
+    assert.equal($('perfKpiGen').textContent, '72.4 tok/s');
+    assert.equal($('perfKpiPre').textContent, '1420.5 tok/s');
+    assert.equal($('chatTelemetryDomainSum').textContent, '72.4 tok/s · 140 tok');
+    assert.match($('chatTelemetryDomainBadges').textContent, /idle/);
+    assert.equal($('chatTelemetryDomainBadges').firstElementChild, telPillNode, 'telemetry status pill stays reused after finish');
+
+    // Compact mode hint button triggers Advanced mode
+    $('chatSwitchAdvBtn').click();
+    assert.equal(navClicks.advanced, 1, 'Compact hint Advanced button switches to Advanced mode');
+  }
+
+  console.log('Web UI chat redesign: passed (stage header, searchable sidebar, empty banner, tool blocks, 4 inspector panes)');
+}
+
+main();
