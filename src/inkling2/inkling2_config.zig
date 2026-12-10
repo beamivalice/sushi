@@ -48,6 +48,13 @@ pub const Config = struct {
     /// ViT blocks of the vision tower, and layers of the MTP head; zero without one.
     vision_layers: u32 = 0,
     mtp_layers: u32 = 0,
+    /// The MTP drafter's geometry (`mtp_config`): the trunk visits it taps (execution order; `numVisits()` is the
+    /// final-normed output), its local layers, its block and its local window.
+    mtp_target_layer_ids: [8]u32 = @splat(0),
+    mtp_n_targets: u32 = 0,
+    mtp_local: [8]bool = @splat(false),
+    mtp_block: u32 = 0,
+    mtp_window: u32 = 0,
     pre_norm_pre_affine: bool = false,
     final_norm_pre_affine: bool = false,
     loop_config: ?LoopConfig = null,
@@ -175,6 +182,22 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) Error!Config {
         if (m != .object) return refuse("mtp_config is not an object", .{});
         c.has_mtp = true;
         c.mtp_layers = try uint(u32, m.object, "num_hidden_layers");
+        if (field(m.object, "target_layer_ids")) |t| if (t == .array and t.array.items.len <= 8) {
+            for (t.array.items, 0..) |v, i| {
+                if (v != .integer or v.integer < 0) return refuse("mtp_config.target_layer_ids holds a non-index", .{});
+                c.mtp_target_layer_ids[i] = @intCast(v.integer);
+            }
+            c.mtp_n_targets = @intCast(t.array.items.len);
+        };
+        if (field(m.object, "local_layer_ids")) |t| if (t == .array) for (t.array.items) |v| {
+            if (v == .integer and v.integer >= 0 and v.integer < 8) c.mtp_local[@intCast(v.integer)] = true;
+        };
+        if (field(m.object, "block_size")) |v| if (v == .integer and v.integer > 1 and v.integer <= 16) {
+            c.mtp_block = @intCast(v.integer);
+        };
+        if (field(m.object, "sliding_window_size")) |v| if (v == .integer and v.integer > 1) {
+            c.mtp_window = @intCast(v.integer);
+        };
     }
 
     // The release's own block (NVIDIA modelopt, NVFP4 experts); a Sushi pack names its experts in `expert_quant`.
