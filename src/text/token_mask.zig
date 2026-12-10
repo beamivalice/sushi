@@ -77,13 +77,17 @@ pub const StringBodyCache = struct {
         probe_bytes: []const u8,
         grammar: *Grammar,
         snap: *const Grammar.Snapshot,
+        probed: *u32,
     ) !?[]const u64 {
         const want: u64 = @as(u64, room) + 1;
         for (&self.slots_buf) |*slot| {
             if (slot.state.cmpxchgStrong(0, 1, .acquire, .monotonic) != null) continue;
+            // A failed probe releases the claimed slot so it is never left filling.
+            errdefer slot.state.store(0, .release);
             @memset(slot.bits, 0);
             for (other_offs, other_lens, other_quote, 0..) |off, len, quote, k| {
                 if (quote) continue;
+                probed.* += 1;
                 if (try probeToken(grammar, snap, probe_bytes[off..][0..len])) {
                     slot.bits[k >> 6] |= @as(u64, 1) << @intCast(k & 63);
                 }
@@ -310,6 +314,8 @@ pub const TokenBytes = struct {
         self.string_body_other = body_other.slice();
         self.string_body_other_quote = body_other_quote;
         const cache = try a.create(StringBodyCache);
+        // `create` leaves the memory undefined: the slots must start empty (state 0), not as stack garbage.
+        cache.* = .{};
         const bits_len = (n_body_other + 63) / 64;
         if (bits_len > 0) {
             for (&cache.slots_buf) |*slot| slot.bits = try a.alloc(u64, bits_len);
@@ -595,6 +601,7 @@ pub fn buildMask(
             token_bytes.probe_bytes,
             grammar,
             &snap,
+            &probed,
         );
         if (bits) |bs| {
             for (other_ids, other_offs, other_lens, quotes, 0..) |id, off, len, quote, k| {

@@ -300,8 +300,9 @@ test "plan: a complete grammar reuses the row after an EOS draft, which carries 
     var fx: Fixture = undefined;
     try fx.init(.json_body);
     defer fx.deinit();
-    for ("{}") |b| try testing.expect(try fx.grammar.acceptByte(b));
-    try testing.expect(fx.grammar.isComplete());
+    // Everything but the closing brace is committed; the pending `}` completes the grammar before row 0.
+    for ("{\"a\":true") |b| try testing.expect(try fx.grammar.acceptByte(b));
+    try testing.expect(!fx.grammar.isComplete());
     var masks: [4 * Fixture.words.len]bool = undefined;
     const planned = try run(&fx, Fixture.close_brace, &.{ Fixture.eos, Fixture.prose }, &masks);
     try testing.expectEqual(@as(usize, 2), planned.rows);

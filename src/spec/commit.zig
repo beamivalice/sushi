@@ -895,5 +895,7 @@ test "FilteredRow: a suppressed bucket-31 tail and top_p still take the full wal
     defer row.deinit(allocator);
     try std.testing.expect(row.entries().len > 0);
     try std.testing.expectEqual(@as(f64, 0.0), row.probOf(&logits, suppress, 199));
-    try std.testing.expect(row.probOf(&logits, suppress, 0) > 0.0);
+    // The top_p nucleus is the largest unsuppressed logit (id 198); the lowest ids fall outside it.
+    try std.testing.expect(row.probOf(&logits, suppress, 198) > 0.0);
+    for (row.entries()) |e| try std.testing.expect(e.id != 199);
 }

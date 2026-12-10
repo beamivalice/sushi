@@ -186,10 +186,11 @@ pub const Index = struct {
             self.prev.items[n - 1] = none;
             if (n <= NGRAM) continue;
             const toks = self.toks.items;
-            const a = toks[n - 4];
-            const b = toks[n - 3];
-            const c = toks[n - 2];
-            const d = toks[n - 1];
+            // The n-gram is the NGRAM tokens before the newest one, whose position is the continuation.
+            const a = toks[n - 5];
+            const b = toks[n - 4];
+            const c = toks[n - 3];
+            const d = toks[n - 2];
             const h = Table.hash4(a, b, c, d);
             const pos = n - 1;
             var slot = self.next.probeStart(h);
@@ -202,8 +203,7 @@ pub const Index = struct {
                         self.next.vals[slot] = @intCast(pos);
                         break;
                     }
-                    // Same hash, another n-gram: keep probing. A colliding key can end up dropped,
-                    // which loses an older site but never invents a match.
+                    // Same hash, another n-gram: keep probing; it lands in its own slot, and `lookup` verifies tokens.
                 } else if (k == 0) {
                     self.next.keys[slot] = h;
                     self.next.vals[slot] = @intCast(pos);
@@ -743,8 +743,8 @@ test "lookup: a 4-gram repeated at many sites keeps the latest continuation and 
     defer idx.deinit();
     // `1 2 3 4` recurs three times; the latest continuation is `20`, and `prev` chains the sites.
     try idx.extend(&.{ 1, 2, 3, 4, 10, 1, 2, 3, 4, 11, 1, 2, 3, 4, 20, 1, 2, 3 }, TestLines{});
-    // 14 distinct 4-grams, so the repeated one keeps a single slot (its latest site) in `next`.
-    try testing.expectEqual(@as(usize, 14), idx.next.count());
+    // 14 positions have a 4-gram before them, and the three sites of `1 2 3 4` share one slot (the latest).
+    try testing.expectEqual(@as(usize, 12), idx.next.count());
     const m = idx.match(4, 4) orelse return error.NoMatch;
     try testing.expectEqualSlices(u32, &.{ 20, 1, 2, 3 }, m.draft);
     try testing.expectEqual(@as(u32, 4), m.suffix);
