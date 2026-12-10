@@ -119,6 +119,11 @@ class MiniNode {
     const i = this.parentNode.childNodes.indexOf(this);
     return i >= 0 ? this.parentNode.childNodes[i + 1] || null : null;
   }
+  get nextElementSibling() {
+    let cur = this.nextSibling;
+    while (cur && cur.nodeType !== 1) cur = cur.nextSibling;
+    return cur || null;
+  }
   get children() { return this.childNodes.filter((c) => c.nodeType === 1); }
   get firstElementChild() { return this.children[0] || null; }
   get isConnected() {
@@ -448,13 +453,19 @@ class MiniElement extends MiniNode {
   }
   click() {
     if (this.disabled) return;
+    for (let cur = this; cur && cur.nodeType === 1; cur = cur.parentNode) {
+      if (cur.hidden) return;
+    }
     this.dispatchEvent({ type: 'click', bubbles: true });
     if (this.tagName === 'BUTTON' && (this.type === 'submit' || !this.type)) {
       const form = this.closest('form');
       if (form) form.dispatchEvent({ type: 'submit', bubbles: true });
     }
   }
-  focus() { if (this.ownerDocument) this.ownerDocument.activeElement = this; }
+  focus() {
+    if (!this.isConnected || this.disabled) return;
+    if (this.ownerDocument) this.ownerDocument.activeElement = this;
+  }
   select() {}
   setSelectionRange() {}
   getBoundingClientRect() { return { left: 0, top: 0, right: 800, bottom: 600, width: 800, height: 600 }; }

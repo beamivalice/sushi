@@ -476,15 +476,19 @@ function main() {
     );
     assert.equal(proseOk.dataset.toolStatus, 'ok', 'read_file prose starting with "Error " does not false-positive as error');
 
-    // Semantic #editBanner
+    // Semantic #editBanner (bound cleanly via SushiUI.Banner adopting #editText)
     ctx.beginEdit(0, null);
     assert.equal($('editBanner').hidden, false);
     assert.equal($('editBanner').dataset.ui, 'banner');
     assert.equal($('editBanner').dataset.tone, 'info');
     assert.equal($('editBanner').dataset.visible, 'true');
+    assert.equal($('editText').classList.contains('ui-banner-msg'), true, '#editText adopted as Banner msgEl');
+    assert.match($('editText').textContent, /Editing your message/);
+    assert.equal($('editBanner').querySelectorAll('.ui-banner-msg').length, 1, 'no duplicate .ui-banner-msg span created');
     ctx.endEdit(true);
     assert.equal($('editBanner').hidden, true);
     assert.equal($('editBanner').dataset.visible, 'false');
+    assert.equal($('editText').textContent, '');
 
     // Composer divider & semantic chip tones
     const rowChildren = [...document.querySelector('.composer-row').children];
@@ -760,6 +764,20 @@ function main() {
     assert.equal(firstP.textContent, 'First paragraph.');
     // Blank line inside open code fence must NOT split the code block!
     assert.equal(view.contentEl.querySelectorAll('.code-block').length, 1);
+    const liveCodeBlock = view.contentEl.querySelector('.code-block');
+    const liveCodeText = liveCodeBlock.querySelector('pre code').firstChild;
+    const liveCopyBtn = liveCodeBlock.querySelector('button[aria-label="Copy code"]');
+    const appendBeforeCodeDelta = appendDataCalls;
+
+    // Streaming more tokens inside the open fence appends in O(1) to the live Text node without rebuilding .code-block or Copy DOM
+    view.text += '\nconst c = 3;';
+    view.schedule();
+    flushRaf();
+    assert.strictEqual(view.contentEl.querySelector('.code-block'), liveCodeBlock, 'open fence keeps exact .code-block DOM node');
+    assert.strictEqual(liveCodeBlock.querySelector('pre code').firstChild, liveCodeText, 'open fence keeps exact <code> Text node');
+    assert.strictEqual(liveCodeBlock.querySelector('button[aria-label="Copy code"]'), liveCopyBtn, 'open fence preserves Copy button DOM mid-stream');
+    assert.equal(appendDataCalls, appendBeforeCodeDelta + 1, 'open fence delta uses Text.appendData');
+    assert.equal(liveCodeText.textContent, 'const a = 1;\n\nconst b = 2;\nconst c = 3;');
 
     // Close fence + add trailing paragraph -> firstP remains exact same frozen DOM node!
     view.text += '\n```\n\nTrailing para';
@@ -768,6 +786,7 @@ function main() {
     assert.equal(view.contentEl.children[0], firstP, 'frozen first paragraph node is preserved without DOM rebuild');
     const frozenCode = view.contentEl.children[1];
     assert.ok(frozenCode.classList.contains('code-block'), 'closed code block is frozen');
+    assert.equal(frozenCode.querySelector('pre code').textContent, 'const a = 1;\n\nconst b = 2;\nconst c = 3;');
     assert.equal(view.contentEl.children[2].textContent, 'Trailing para');
 
     // Verify chatTitle() WeakMap cache invalidates when chat.messages is replaced with a same-length array
@@ -793,6 +812,36 @@ function main() {
     view.schedule();
     flushRaf();
     assert.equal(view.contentEl.textContent, 'Short reset', 'streaming recovers cleanly after reset');
+
+    // Partial closing fence without trailing \n must neither leak ``` into live <code> nor corrupt ```extra\n
+    view.text = '```js\nconst a = 1;\n';
+    view.schedule();
+    flushRaf();
+    assert.equal(view.contentEl.querySelector('pre code').textContent, 'const a = 1;\n');
+    // Case A: closing backticks arrive before \n
+    view.text += '```';
+    view.schedule();
+    flushRaf();
+    assert.equal(view.contentEl.querySelector('pre code').textContent, 'const a = 1;', 'partial closing fence without \\n must not leak backticks into live <code>');
+    // Case B: turns out not to be a closer (```extra\n) — literal ``` line is preserved, not dropped
+    view.text += 'extra\n';
+    view.schedule();
+    flushRaf();
+    assert.equal(view.contentEl.querySelector('pre code').textContent, 'const a = 1;\n```extra\n', 'non-closing ```extra\\n preserves literal backticks cleanly');
+    // Subsequent code line resumes O(1) appendData cleanly
+    const resumedCodeText = view.contentEl.querySelector('pre code').firstChild;
+    const appendBeforeResume = appendDataCalls;
+    view.text += 'const b = 2;\n';
+    view.schedule();
+    flushRaf();
+    assert.strictEqual(view.contentEl.querySelector('pre code').firstChild, resumedCodeText, 'O(1) openCodeTextNode resumes cleanly after non-closer line');
+    assert.equal(appendDataCalls, appendBeforeResume + 1);
+    assert.equal(resumedCodeText.textContent, 'const a = 1;\n```extra\nconst b = 2;\n');
+    // Final close
+    view.text += '```\n';
+    view.schedule();
+    flushRaf();
+    assert.equal(view.contentEl.querySelector('pre code').textContent, 'const a = 1;\n```extra\nconst b = 2;');
     view.finalize();
 
     // Verify runResearchTurn appends assistant & tool nodes incrementally (zero full transcript rebuilds)
@@ -832,7 +881,7 @@ function main() {
     const rCtx = vm.createContext(rWin);
     vm.runInContext(mainScript.slice(outStart, outEnd), rCtx);
     vm.runInContext(mainScript.slice(loopStart, loopEnd), rCtx);
-    return rCtx.runResearchTurn('m', turnChat.messages, { aborted: false }, [{ type: 'function', function: { name: 'read_file' } }], false, '/tmp', false).then(() => {
+    return rCtx.runResearchTurn('m', turnChat.messages, { aborted: false }, [{ type: 'function', function: { name: 'read_file' } }], false, '/tmp', false).then(async () => {
       assert.equal(fullRebuilds, 0, 'runResearchTurn must not rebuild full transcript per tool call');
       assert.equal(appended.length, 2, 'assistant + tool nodes appended incrementally');
       assert.equal(appended[0].role, 'assistant');
@@ -840,6 +889,36 @@ function main() {
       assert.equal(appended[1].role, 'tool');
       assert.equal(appended[1].node.dataset.mi, '2', 'tool node.dataset.mi matches index 2');
       assert.equal(appended[1].toolCall?.id, 'tc1');
+
+      // 7. Verify imagePreviewCache 24 MiB byte-capped LRU & promise-ref drop on settle
+      const imgStart = mainScript.indexOf('const imagePreviewCache =');
+      const imgEnd = mainScript.indexOf('function sanitizedSvgSource(', imgStart);
+      assert.ok(imgStart > 0 && imgEnd > imgStart);
+      const big10M = 'data:image/png;base64,' + 'A'.repeat(10 * 1024 * 1024);
+      const imgCtx = vm.createContext({
+        el: (tag, cls, text) => ({ tag, className: cls || '', textContent: text ?? '', hidden: false, src: '', alt: '', href: '', target: '', rel: '', children: [], append(...k) { this.children.push(...k); }, remove() {} }),
+        callResearchTools: async () => ({ image: big10M }),
+      });
+      vm.runInContext(mainScript.slice(imgStart, imgEnd) + '\nthis.imagePreviewCache = imagePreviewCache; this.IMAGE_PREVIEW_CACHE_MAX_BYTES = IMAGE_PREVIEW_CACHE_MAX_BYTES;', imgCtx);
+      assert.equal(imgCtx.IMAGE_PREVIEW_CACHE_MAX_BYTES, 24 * 1024 * 1024, 'imagePreviewCache byte cap is 24 MiB');
+
+      imgCtx.remoteImageNode('https://example.test/big1.png', 'b1');
+      await new Promise((r) => setImmediate(r));
+      const e1 = imgCtx.imagePreviewCache.get('https://example.test/big1.png');
+      assert.ok(e1 && typeof e1.data === 'string' && !('promise' in e1), 'settled entry stores data string and drops loading promise ref');
+
+      imgCtx.remoteImageNode('https://example.test/big2.png', 'b2');
+      await new Promise((r) => setImmediate(r));
+      assert.equal(imgCtx.imagePreviewCache.size, 2, '20 MiB fits within 24 MiB byte cap');
+
+      // Touch big1 so big2 becomes LRU, then load big3 (10 MiB) -> big2 must be evicted to stay <= 24 MiB
+      imgCtx.remoteImageNode('https://example.test/big1.png', 'b1');
+      imgCtx.remoteImageNode('https://example.test/big3.png', 'b3');
+      await new Promise((r) => setImmediate(r));
+      assert.equal(imgCtx.imagePreviewCache.size, 2, '30 MiB evicts LRU down to <= 24 MiB');
+      assert.equal(imgCtx.imagePreviewCache.has('https://example.test/big1.png'), true, 'recently touched 10 MiB entry survives byte-cap eviction');
+      assert.equal(imgCtx.imagePreviewCache.has('https://example.test/big2.png'), false, 'LRU 10 MiB entry evicted under 24 MiB byte cap');
+      assert.equal(imgCtx.imagePreviewCache.has('https://example.test/big3.png'), true, 'newest 10 MiB entry cached');
     });
   }
 }

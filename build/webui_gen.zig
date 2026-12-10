@@ -321,7 +321,7 @@ pub fn generate(
     }
 
     // 5. Assemble HTML in manifest order: keep raw bytes for exact-line validation, and apply lossless
-    //    comment/whitespace trimming ONLY to .css and .html parts when emitting index.html (.js is verbatim).
+    //    comment/whitespace trimming to .css, .html, and non-minified .js parts when emitting index.html.
     var raw_assembled: std.ArrayList(u8) = .empty;
     defer raw_assembled.deinit(allocator);
     try raw_assembled.ensureTotalCapacity(allocator, 512 * 1024);
@@ -362,6 +362,10 @@ pub fn generate(
                 try assembled.appendSlice(allocator, trimmed);
             } else if (std.mem.endsWith(u8, rel, ".html")) {
                 const trimmed = try trimHtml(allocator, bytes);
+                defer allocator.free(trimmed);
+                try assembled.appendSlice(allocator, trimmed);
+            } else if (std.mem.endsWith(u8, rel, ".js") and !std.mem.endsWith(u8, rel, ".min.js")) {
+                const trimmed = try trimJs(allocator, bytes);
                 defer allocator.free(trimmed);
                 try assembled.appendSlice(allocator, trimmed);
             } else {
@@ -1085,6 +1089,226 @@ pub fn trimHtml(allocator: std.mem.Allocator, src: []const u8) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
+fn isJsIdentStart(c: u8) bool {
+    return std.ascii.isAlphabetic(c) or c == '_' or c == '$';
+}
+
+fn isJsIdentCont(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or c == '$';
+}
+
+fn isRegexPrefixKeyword(word: []const u8) bool {
+    const kws = [_][]const u8{
+        "return", "case", "throw", "in", "of",    "typeof", "void",
+        "delete", "new",  "else",  "do", "yield", "await",
+    };
+    for (kws) |kw| {
+        if (std.mem.eql(u8, word, kw)) return true;
+    }
+    return false;
+}
+
+/// Losslessly trim JS: strip ONLY full-line `//` comments (lines whose first non-whitespace
+/// characters are `//`) outside multi-line `/* ... */` block comments, template literals
+/// `` `...` `` (with `${...}` interpolation nesting), strings, and regex literals.
+/// Preserves all indentation, blank lines, inline comments, and `function <name>(` anchors.
+/// Must match `trimJs` in `tests/lib/webui_html.cjs` byte-for-byte.
+pub fn trimJs(allocator: std.mem.Allocator, src: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, src.len);
+
+    var tmpl_braces: std.ArrayList(usize) = .empty;
+    defer tmpl_braces.deinit(allocator);
+
+    var in_block = false;
+    var in_tmpl = false;
+    var quote: u8 = 0;
+    var prev_is_expr_start = true;
+
+    var pos: usize = 0;
+    while (pos < src.len) {
+        const line_end = if (std.mem.indexOfScalarPos(u8, src, pos, '\n')) |nl| nl + 1 else src.len;
+
+        if (!in_block and !in_tmpl and quote == 0) {
+            var s = pos;
+            while (s < line_end and (src[s] == ' ' or src[s] == '\t')) : (s += 1) {}
+            if (s + 1 < line_end and src[s] == '/' and src[s + 1] == '/') {
+                pos = line_end;
+                continue;
+            }
+        }
+
+        try out.appendSlice(allocator, src[pos..line_end]);
+
+        var i = pos;
+        while (i < line_end) {
+            const c = src[i];
+            if (in_block) {
+                if (c == '*' and i + 1 < line_end and src[i + 1] == '/') {
+                    in_block = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if (quote != 0) {
+                if (c == '\\') {
+                    if (i + 1 < line_end) {
+                        if (src[i + 1] == '\r' and i + 2 < line_end and src[i + 2] == '\n') {
+                            i += 3;
+                        } else {
+                            i += 2;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if (c == quote) {
+                    quote = 0;
+                    prev_is_expr_start = false;
+                    i += 1;
+                    continue;
+                }
+                if (c == '\n') {
+                    quote = 0;
+                    i += 1;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if (in_tmpl) {
+                if (c == '\\') {
+                    if (i + 1 < line_end) {
+                        if (src[i + 1] == '\r' and i + 2 < line_end and src[i + 2] == '\n') {
+                            i += 3;
+                        } else {
+                            i += 2;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if (c == '`') {
+                    in_tmpl = false;
+                    prev_is_expr_start = false;
+                    i += 1;
+                    continue;
+                }
+                if (c == '$' and i + 1 < line_end and src[i + 1] == '{') {
+                    try tmpl_braces.append(allocator, 0);
+                    in_tmpl = false;
+                    prev_is_expr_start = true;
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+
+            if (c == ' ' or c == '\t' or c == '\r' or c == '\n') {
+                i += 1;
+                continue;
+            }
+            if (c == '/' and i + 1 < line_end and src[i + 1] == '/') {
+                break;
+            }
+            if (c == '/' and i + 1 < line_end and src[i + 1] == '*') {
+                in_block = true;
+                i += 2;
+                continue;
+            }
+            if (c == '"' or c == '\'') {
+                quote = c;
+                i += 1;
+                continue;
+            }
+            if (c == '`') {
+                in_tmpl = true;
+                i += 1;
+                continue;
+            }
+            if (c == '/') {
+                if (prev_is_expr_start) {
+                    i += 1;
+                    var in_class = false;
+                    while (i < line_end) {
+                        const rc = src[i];
+                        if (rc == '\n' or rc == '\r') break;
+                        if (rc == '\\' and i + 1 < line_end and src[i + 1] != '\n' and src[i + 1] != '\r') {
+                            i += 2;
+                            continue;
+                        }
+                        if (rc == '[') {
+                            in_class = true;
+                        } else if (rc == ']' and in_class) {
+                            in_class = false;
+                        } else if (rc == '/' and !in_class) {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    prev_is_expr_start = false;
+                    continue;
+                } else {
+                    prev_is_expr_start = true;
+                    i += 1;
+                    continue;
+                }
+            }
+            if (c == '{') {
+                if (tmpl_braces.items.len > 0) tmpl_braces.items[tmpl_braces.items.len - 1] += 1;
+                prev_is_expr_start = true;
+                i += 1;
+                continue;
+            }
+            if (c == '}') {
+                if (tmpl_braces.items.len > 0) {
+                    const last = tmpl_braces.items.len - 1;
+                    if (tmpl_braces.items[last] == 0) {
+                        _ = tmpl_braces.pop();
+                        in_tmpl = true;
+                    } else {
+                        tmpl_braces.items[last] -= 1;
+                    }
+                }
+                prev_is_expr_start = true;
+                i += 1;
+                continue;
+            }
+            if (c == ')' or c == ']') {
+                prev_is_expr_start = false;
+                i += 1;
+                continue;
+            }
+            if (isJsIdentStart(c)) {
+                const start = i;
+                i += 1;
+                while (i < line_end and isJsIdentCont(src[i])) : (i += 1) {}
+                prev_is_expr_start = isRegexPrefixKeyword(src[start..i]);
+                continue;
+            }
+            if (c >= '0' and c <= '9') {
+                i += 1;
+                while (i < line_end and (isJsIdentCont(src[i]) or src[i] == '.')) : (i += 1) {}
+                prev_is_expr_start = false;
+                continue;
+            }
+            prev_is_expr_start = true;
+            i += 1;
+        }
+
+        pos = line_end;
+    }
+
+    return out.toOwnedSlice(allocator);
+}
+
 fn lineNumberAt(src: []const u8, offset: usize) usize {
     return 1 + std.mem.count(u8, src[0..@min(offset, src.len)], "\n");
 }
@@ -1406,14 +1630,61 @@ test "webui_gen: trimHtml strips comments/indent outside raw tags while preservi
     try t.expect(trimmed.len < raw.len);
 }
 
-test "webui_gen: generate trims css/html parts while leaving js verbatim and preserving raw line numbers" {
+test "webui_gen: trimJs strips only full-line // comments while preserving templates, blocks, regexes, and indentation" {
+    const t = std.testing;
+    const raw =
+        \\// top-level comment to strip
+        \\  // indented comment to strip
+        \\const re = /^(\s*)(`{3,}|~{3,})\s*([^\s`]*)[^`]*$/;
+        \\  // stripped even after regex with odd backticks
+        \\const tmpl = `line 1
+        \\  // keep inside template literal
+        \\${
+        \\  // strip inside template interpolation
+        \\  1 + 2
+        \\}
+        \\// keep after interpolation
+        \\`;
+        \\/* block start
+        \\// keep inside block comment
+        \\*/
+        \\  function keepIndent(x) { // keep inline comment with 'apostrophe and `tick
+        \\    // strip nested comment
+        \\    return "https://example.test";
+        \\  }
+        \\
+    ;
+    const trimmed = try trimJs(t.allocator, raw);
+    defer t.allocator.free(trimmed);
+    const expected =
+        \\const re = /^(\s*)(`{3,}|~{3,})\s*([^\s`]*)[^`]*$/;
+        \\const tmpl = `line 1
+        \\  // keep inside template literal
+        \\${
+        \\  1 + 2
+        \\}
+        \\// keep after interpolation
+        \\`;
+        \\/* block start
+        \\// keep inside block comment
+        \\*/
+        \\  function keepIndent(x) { // keep inline comment with 'apostrophe and `tick
+        \\    return "https://example.test";
+        \\  }
+        \\
+    ;
+    try t.expectEqualStrings(expected, trimmed);
+    try t.expect(trimmed.len < raw.len);
+}
+
+test "webui_gen: generate trims css/html/js parts while preserving indentation, templates, and raw line numbers" {
     const t = std.testing;
     var fx = try TestFixture.init(t.allocator);
     defer fx.deinit(t.allocator);
 
     const raw_css = "/* css comment */\n  body { content: \"/* keep */\"; }\n\n";
     const raw_body = "<body>\n  <!-- strip me -->\n  <span data-ui=\"status-pill\">ok</span>\n";
-    const raw_core = "  // keep js comment and indent\n  const core = 1;\n";
+    const raw_core = "  // strip full-line js comment\n  const core = `a\n// keep\n`;\n";
     try fx.tmp.dir.writeFile(t.io, .{ .sub_path = "src/styles.css", .data = raw_css });
     try fx.tmp.dir.writeFile(t.io, .{ .sub_path = "src/body.html", .data = raw_body });
     try fx.tmp.dir.writeFile(t.io, .{ .sub_path = "src/js/core.js", .data = raw_core });
@@ -1428,5 +1699,6 @@ test "webui_gen: generate trims css/html parts while leaving js verbatim and pre
     try t.expect(std.mem.indexOf(u8, emitted, "content: \"/* keep */\"") != null);
     try t.expect(std.mem.indexOf(u8, emitted, "<!-- strip me -->") == null);
     try t.expect(std.mem.indexOf(u8, emitted, "\n<span data-ui=\"status-pill\">ok</span>\n") != null);
-    try t.expect(std.mem.indexOf(u8, emitted, raw_core) != null);
+    try t.expect(std.mem.indexOf(u8, emitted, "// strip full-line js comment") == null);
+    try t.expect(std.mem.indexOf(u8, emitted, "  const core = `a\n// keep\n`;\n") != null);
 }

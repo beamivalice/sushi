@@ -989,6 +989,16 @@ function messageTools(message, extras = []) {
 }
 // Editing a user message refills the composer; Send then cuts the chat from that message and answers the new text.
 let editing = null;
+let editBannerCtrl = null;
+function getEditBanner() {
+  if (editBannerCtrl) return editBannerCtrl;
+  const ui = typeof window !== "undefined" ? window.SushiUI : null;
+  const bannerEl = $("editBanner");
+  if (!ui?.Banner || !bannerEl) return null;
+  $("editText")?.classList?.add("ui-banner-msg");
+  editBannerCtrl = ui.Banner.bind(bannerEl);
+  return editBannerCtrl;
+}
 function editButton() {
   const edit = el("button", "icon-btn");
   edit.type = "button";
@@ -1010,9 +1020,15 @@ function beginEdit(index, button) {
   pendingImages = (message.images ?? []).slice();
   renderComposerAttachments();
   autosizePrompt();
-  $("editText").textContent = "Editing your message. Send replaces it and every message after it.";
-  $("editBanner").hidden = false;
-  if ($("editBanner").dataset) $("editBanner").dataset.visible = "true";
+  const editMsg = "Editing your message. Send replaces it and every message after it.";
+  const banner = getEditBanner();
+  if (banner) {
+    banner.show(editMsg, { tone: "info" });
+  } else {
+    $("editText").textContent = editMsg;
+    $("editBanner").hidden = false;
+    if ($("editBanner").dataset) $("editBanner").dataset.visible = "true";
+  }
   markEditing();
   $("promptInput").focus();
 }
@@ -1021,9 +1037,14 @@ function endEdit(restore) {
   if (!editing) return;
   const { draft, images, button, chatId, index } = editing;
   editing = null;
-  $("editBanner").hidden = true;
-  if ($("editBanner").dataset) $("editBanner").dataset.visible = "false";
-  $("editText").textContent = "";
+  const banner = getEditBanner();
+  if (banner) {
+    banner.clear();
+  } else {
+    $("editBanner").hidden = true;
+    if ($("editBanner").dataset) $("editBanner").dataset.visible = "false";
+    $("editText").textContent = "";
+  }
   markEditing();
   if (!restore) return;
   $("promptInput").value = draft;
@@ -1876,6 +1897,7 @@ function initChatRedesignChrome() {
       dirObs.observe(dirName, { childList: true, characterData: true, subtree: true });
     }
   }
+  getEditBanner();
   syncComposerChipTones();
   syncTelemetryDomain({ status: "idle" });
   syncChatStageTitle();

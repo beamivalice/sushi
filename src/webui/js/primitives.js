@@ -141,7 +141,15 @@
     bind(paneEl, triggerEl = null, opts = {}) {
       if (!paneEl) return null;
       const prior = activePanes.get(paneEl);
-      if (prior) prior.destroy();
+      if (prior) {
+        if (prior.trigger && prior.trigger !== triggerEl) {
+          patchAttr(prior.trigger, "aria-controls", null);
+          patchAttr(prior.trigger, "aria-expanded", null);
+          patchData(prior.trigger, "uiTrigger", null);
+          patchData(prior.trigger, "state", null);
+        }
+        prior.destroy();
+      }
 
       const id = opts.id || paneEl.id || `pane-${++paneSeq}`;
       if (!paneEl.id) paneEl.id = id;
@@ -174,6 +182,7 @@
 
       const doClose = ({ reason = "api", focusTrigger = false, skipCanClose = false } = {}) => {
         if (destroyed || !openState) return false;
+        if (reason === "trigger" && triggerEl?.disabled) return false;
         if (!skipCanClose && canClose && !canClose({ reason })) return false;
         openState = false;
         sync();
@@ -200,6 +209,7 @@
         sync,
         open({ reason = "api" } = {}) {
           if (destroyed) return;
+          if (reason !== "api" && triggerEl?.disabled) return;
           if (group) CollapsiblePane.closeGroup(group, id);
           if (openState) return;
           openState = true;
@@ -391,7 +401,7 @@
       };
 
       const onKeyDown = (e) => {
-        if (destroyed || locked) return;
+        if (destroyed || locked || !(isTabs || isRadio)) return;
         const isFwd = e.key === "ArrowRight" || (isRadio && e.key === "ArrowDown");
         const isBack = e.key === "ArrowLeft" || (isRadio && e.key === "ArrowUp");
         if (!isFwd && !isBack && e.key !== "Home" && e.key !== "End") return;
@@ -411,7 +421,7 @@
         select(next.value, { silent: false, focus: true });
       };
       root.addEventListener("click", onClick);
-      root.addEventListener("keydown", onKeyDown);
+      if (isTabs || isRadio) root.addEventListener("keydown", onKeyDown);
 
       rebuild();
       return {
@@ -532,7 +542,7 @@
         if (next !== null && next !== value) select(next, { silent: false });
       };
       const onKeyDown = (e) => {
-        if (destroyed || locked) return;
+        if (destroyed || locked || !(isTabs || isRadio)) return;
         const isFwd = e.key === "ArrowRight" || (isRadio && e.key === "ArrowDown");
         const isBack = e.key === "ArrowLeft" || (isRadio && e.key === "ArrowUp");
         if (!isFwd && !isBack && e.key !== "Home" && e.key !== "End") return;
@@ -552,7 +562,7 @@
         select(target.getAttribute(attr), { silent: false, focus: true });
       };
       groupEl.addEventListener("click", onClick);
-      groupEl.addEventListener("keydown", onKeyDown);
+      if (isTabs || isRadio) groupEl.addEventListener("keydown", onKeyDown);
       paint();
 
       return {
@@ -774,6 +784,7 @@
       let curThresholds = opts.thresholds || null;
       let curTone = opts.tone || "info";
       let curState = { value: 0, max: 100, pct: 0, tone: curTone };
+      let destroyed = false;
 
       const leftEl = el("span", { class: "ui-meter-left" });
       const rightCapEl = el("span", { class: "ui-meter-right-cap", hidden: true });
@@ -814,6 +825,7 @@
       };
 
       const update = (p = {}) => {
+        if (destroyed) return;
         if (p.thresholds !== undefined) curThresholds = p.thresholds;
         if (p.tone !== undefined) curTone = p.tone;
         const val = p.value !== undefined ? p.value : curState.value;
@@ -854,7 +866,7 @@
         el: root,
         update,
         state: () => ({ ...curState }),
-        destroy() {},
+        destroy() { destroyed = true; },
       };
     },
   };
@@ -1046,6 +1058,8 @@
     create(opts = {}) {
       const layout = opts.layout === "row" ? "row" : "stack";
       const st = { dirty: false, invalid: false, locked: false, error: "", warn: "" };
+      let destroyed = false;
+      const preLockDisabled = new WeakSet();
       const fid = ++fieldSeq;
 
       const labAttrs = {
@@ -1102,6 +1116,7 @@
       return {
         el: root,
         setError(msg) {
+          if (destroyed) return;
           const s = msg ? String(msg) : "";
           st.error = s;
           st.invalid = Boolean(s);
@@ -1112,6 +1127,7 @@
           syncDescribedBy();
         },
         setWarn(msg) {
+          if (destroyed) return;
           const s = msg ? String(msg) : "";
           st.warn = s;
           patchText(warnEl, s);
@@ -1119,27 +1135,50 @@
           syncDescribedBy();
         },
         setHint(msg) {
+          if (destroyed) return;
           const s = msg ? String(msg) : "";
           patchText(hintEl, s);
           patchHidden(hintEl, !s);
           syncDescribedBy();
         },
         setHelp(msg) {
+          if (destroyed) return;
           const s = msg ? String(msg) : "";
           patchText(helpEl, s);
           patchHidden(helpEl, !s);
         },
         setDirty(on) {
+          if (destroyed) return;
           st.dirty = Boolean(on);
           patchData(root, "dirty", String(st.dirty));
         },
         setLocked(on) {
+          if (destroyed) return;
+          const prevLocked = st.locked;
           st.locked = Boolean(on);
           patchData(root, "locked", String(st.locked));
-          if (inputEl && opts.lockInput !== false) inputEl.disabled = st.locked;
+          if (opts.lockInput !== false) {
+            if (inputEl) {
+              inputEl.disabled = st.locked;
+            } else if (ariaTarget) {
+              patchAttr(ariaTarget, "aria-disabled", String(st.locked));
+              if (ariaTarget.getAttribute("role") === "radiogroup") {
+                const btns = ariaTarget.querySelectorAll("button");
+                if (st.locked && !prevLocked) {
+                  for (const btn of btns) {
+                    if (btn.disabled) preLockDisabled.add(btn);
+                    else preLockDisabled.delete(btn);
+                  }
+                }
+                for (const btn of btns) {
+                  btn.disabled = st.locked || preLockDisabled.has(btn);
+                }
+              }
+            }
+          }
         },
         state: () => ({ ...st }),
-        destroy() {},
+        destroy() { destroyed = true; },
       };
     },
   };
@@ -1226,7 +1265,7 @@
             if (opts.onSelect) patchAttr(nextTr, "aria-selected", "true");
           }
         },
-        setRows(items, { selectedKey: nextSel = null, preserveKey = null } = {}) {
+        setRows(items, { selectedKey: nextSel, preserveKey = null } = {}) {
           if (destroyed) return;
           const list = Array.isArray(items) ? items : [];
           const keyed = [];
@@ -1242,7 +1281,9 @@
           }
 
           rowCount = keyed.length;
-          selectedKey = nextSel !== null && nextSel !== undefined ? String(nextSel) : "";
+          if (nextSel !== undefined) {
+            selectedKey = nextSel !== null ? String(nextSel) : "";
+          }
           patchData(wrap, "rowCount", rowCount);
           patchData(wrap, "selectedKey", selectedKey);
           patchHidden(table, rowCount === 0);
@@ -1412,7 +1453,11 @@
   function buildAvatarSvg(seed, size) {
     const cacheKey = `${seed}|${size}`;
     const cached = avatarSvgCache.get(cacheKey);
-    if (cached && typeof cached.cloneNode === "function") return cached.cloneNode(true);
+    if (cached && typeof cached.cloneNode === "function") {
+      avatarSvgCache.delete(cacheKey);
+      avatarSvgCache.set(cacheKey, cached);
+      return cached.cloneNode(true);
+    }
 
     const svgEl = svg("svg", {
       xmlns: SVG_NS,
@@ -1425,8 +1470,9 @@
     if (mascot) {
       const rowCols = new Array(16);
       for (let y = 0; y < 16; y++) {
-        const row = mascot.grid[y];
-        for (let x = 0; x < 16; x++) rowCols[x] = mascot.pal[row[x]] || null;
+        rowCols.fill(null);
+        const row = mascot.grid[y] || "";
+        for (let x = 0; x < 16 && x < row.length; x++) rowCols[x] = mascot.pal[row[x]] || null;
         appendCoalescedRow(svgEl, y, rowCols);
       }
     } else {
@@ -1481,9 +1527,11 @@
       });
       let lastSeed = null;
       let lastSize = null;
+      let destroyed = false;
       let cur = { seed: "", kind: "generated", size: normalizeAvatarSize(opts.size, 32), dead: Boolean(opts.dead) };
 
       const update = (p = {}) => {
+        if (destroyed) return;
         const seed = p.name !== undefined
           ? normalizeAvatarSeed(p.name)
           : (lastSeed ?? normalizeAvatarSeed(opts.name));
@@ -1522,7 +1570,7 @@
         el: root,
         update,
         state: () => ({ ...cur }),
-        destroy() {},
+        destroy() { destroyed = true; },
       };
     },
   };
@@ -1554,6 +1602,7 @@
         tone: nodeEl.dataset.tone || "info",
         message: msgEl.textContent || "",
       };
+      let destroyed = false;
       patchData(nodeEl, "ui", "banner");
       patchData(nodeEl, "tone", cur.tone);
       patchData(nodeEl, "visible", String(cur.visible));
@@ -1565,6 +1614,7 @@
         el: nodeEl,
         msgEl,
         show(message, { tone = "err" } = {}) {
+          if (destroyed) return;
           const nextMsg = String(message ?? "");
           const nextTone = tone || "info";
           const nextVis = Boolean(nextMsg);
@@ -1579,6 +1629,7 @@
           patchText(msgEl, cur.message);
         },
         clear() {
+          if (destroyed) return;
           if (!cur.visible && cur.message === "") return;
           cur.message = "";
           cur.visible = false;
@@ -1587,7 +1638,7 @@
           patchHidden(nodeEl, true);
         },
         state: () => ({ ...cur }),
-        destroy() {},
+        destroy() { destroyed = true; },
       };
     },
   };
@@ -1632,18 +1683,16 @@
       }
       setTimeout(() => node.remove(), 260);
     };
-    if (tone !== "err") {
-      if (!stay) autoTimer = setTimeout(drop, 2400);
-      return node;
+    if (stay || tone === "err") {
+      const close = el("button", {
+        type: "button",
+        class: "icon-btn",
+        "aria-label": "Dismiss",
+        onclick: drop,
+      }, icon("x", 14));
+      node.appendChild(close);
     }
-    if (!stay) autoTimer = setTimeout(drop, 8000);
-    const close = el("button", {
-      type: "button",
-      class: "icon-btn",
-      "aria-label": "Dismiss",
-      onclick: drop,
-    }, icon("x", 14));
-    node.appendChild(close);
+    if (!stay) autoTimer = setTimeout(drop, tone === "err" ? 8000 : 2400);
     return node;
   }
 

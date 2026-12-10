@@ -230,6 +230,201 @@ function trimHtml(src) {
   return out.join('');
 }
 
+const REGEX_PREFIX_KEYWORDS = new Set([
+  'return', 'case', 'throw', 'in', 'of', 'typeof', 'void',
+  'delete', 'new', 'else', 'do', 'yield', 'await',
+]);
+
+function isJsIdentStart(c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c === '_' || c === '$';
+}
+
+function isJsIdentCont(c) {
+  return isJsIdentStart(c) || (c >= '0' && c <= '9');
+}
+
+// Lossless JS trimmer — must match `trimJs` in `build/webui_gen.zig` byte-for-byte.
+function trimJs(src) {
+  const out = [];
+  const tmplBraces = [];
+  let inBlock = false;
+  let inTmpl = false;
+  let quote = '';
+  let prevIsExprStart = true;
+
+  let pos = 0;
+  while (pos < src.length) {
+    const nl = src.indexOf('\n', pos);
+    const lineEnd = nl >= 0 ? nl + 1 : src.length;
+
+    if (!inBlock && !inTmpl && !quote) {
+      let s = pos;
+      while (s < lineEnd && (src[s] === ' ' || src[s] === '\t')) s += 1;
+      if (s + 1 < lineEnd && src[s] === '/' && src[s + 1] === '/') {
+        pos = lineEnd;
+        continue;
+      }
+    }
+
+    out.push(src.slice(pos, lineEnd));
+
+    let i = pos;
+    while (i < lineEnd) {
+      const c = src[i];
+      if (inBlock) {
+        if (c === '*' && i + 1 < lineEnd && src[i + 1] === '/') {
+          inBlock = false;
+          i += 2;
+        } else {
+          i += 1;
+        }
+        continue;
+      }
+      if (quote) {
+        if (c === '\\') {
+          if (i + 1 < lineEnd) {
+            if (src[i + 1] === '\r' && i + 2 < lineEnd && src[i + 2] === '\n') i += 3;
+            else i += 2;
+          } else {
+            i += 1;
+          }
+          continue;
+        }
+        if (c === quote) {
+          quote = '';
+          prevIsExprStart = false;
+          i += 1;
+          continue;
+        }
+        if (c === '\n') {
+          quote = '';
+          i += 1;
+          continue;
+        }
+        i += 1;
+        continue;
+      }
+      if (inTmpl) {
+        if (c === '\\') {
+          if (i + 1 < lineEnd) {
+            if (src[i + 1] === '\r' && i + 2 < lineEnd && src[i + 2] === '\n') i += 3;
+            else i += 2;
+          } else {
+            i += 1;
+          }
+          continue;
+        }
+        if (c === '`') {
+          inTmpl = false;
+          prevIsExprStart = false;
+          i += 1;
+          continue;
+        }
+        if (c === '$' && i + 1 < lineEnd && src[i + 1] === '{') {
+          tmplBraces.push(0);
+          inTmpl = false;
+          prevIsExprStart = true;
+          i += 2;
+          continue;
+        }
+        i += 1;
+        continue;
+      }
+
+      if (c === ' ' || c === '\t' || c === '\r' || c === '\n') {
+        i += 1;
+        continue;
+      }
+      if (c === '/' && i + 1 < lineEnd && src[i + 1] === '/') {
+        break;
+      }
+      if (c === '/' && i + 1 < lineEnd && src[i + 1] === '*') {
+        inBlock = true;
+        i += 2;
+        continue;
+      }
+      if (c === '"' || c === "'") {
+        quote = c;
+        i += 1;
+        continue;
+      }
+      if (c === '`') {
+        inTmpl = true;
+        i += 1;
+        continue;
+      }
+      if (c === '/') {
+        if (prevIsExprStart) {
+          i += 1;
+          let inClass = false;
+          while (i < lineEnd) {
+            const rc = src[i];
+            if (rc === '\n' || rc === '\r') break;
+            if (rc === '\\' && i + 1 < lineEnd && src[i + 1] !== '\n' && src[i + 1] !== '\r') {
+              i += 2;
+              continue;
+            }
+            if (rc === '[') inClass = true;
+            else if (rc === ']' && inClass) inClass = false;
+            else if (rc === '/' && !inClass) { i += 1; break; }
+            i += 1;
+          }
+          prevIsExprStart = false;
+          continue;
+        } else {
+          prevIsExprStart = true;
+          i += 1;
+          continue;
+        }
+      }
+      if (c === '{') {
+        if (tmplBraces.length > 0) tmplBraces[tmplBraces.length - 1] += 1;
+        prevIsExprStart = true;
+        i += 1;
+        continue;
+      }
+      if (c === '}') {
+        if (tmplBraces.length > 0) {
+          const last = tmplBraces.length - 1;
+          if (tmplBraces[last] === 0) {
+            tmplBraces.pop();
+            inTmpl = true;
+          } else {
+            tmplBraces[last] -= 1;
+          }
+        }
+        prevIsExprStart = true;
+        i += 1;
+        continue;
+      }
+      if (c === ')' || c === ']') {
+        prevIsExprStart = false;
+        i += 1;
+        continue;
+      }
+      if (isJsIdentStart(c)) {
+        const start = i;
+        i += 1;
+        while (i < lineEnd && isJsIdentCont(src[i])) i += 1;
+        prevIsExprStart = REGEX_PREFIX_KEYWORDS.has(src.slice(start, i));
+        continue;
+      }
+      if (c >= '0' && c <= '9') {
+        i += 1;
+        while (i < lineEnd && (isJsIdentCont(src[i]) || src[i] === '.')) i += 1;
+        prevIsExprStart = false;
+        continue;
+      }
+      prevIsExprStart = true;
+      i += 1;
+    }
+
+    pos = lineEnd;
+  }
+
+  return out.join('');
+}
+
 function assembleWebuiBuffer() {
   const manifest = readWebuiManifest();
   const chunks = [];
@@ -240,6 +435,8 @@ function assembleWebuiBuffer() {
         chunks.push(Buffer.from(trimCss(raw.toString('utf8')), 'utf8'));
       } else if (part.file.endsWith('.html')) {
         chunks.push(Buffer.from(trimHtml(raw.toString('utf8')), 'utf8'));
+      } else if (part.file.endsWith('.js') && !part.file.endsWith('.min.js')) {
+        chunks.push(Buffer.from(trimJs(raw.toString('utf8')), 'utf8'));
       } else {
         chunks.push(raw);
       }

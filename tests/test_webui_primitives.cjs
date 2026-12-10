@@ -765,6 +765,183 @@ async function main() {
     const freshToast = UI2.toast('Disk full', 'err');
     assert.ok(freshToast, 'dropping toast must not suppress a new identical toast');
     assert.equal(host2.children.length, 2);
+
+    // 21. uiToast: non-err stay:true toast is dismissable and never poisons dedup
+    const stayOk = UI2.toast('Pinned notice', 'ok', { stay: true });
+    assert.ok(stayOk, 'stay:true ok toast renders');
+    const stayDismiss = stayOk.querySelector('[aria-label="Dismiss"]');
+    assert.ok(stayDismiss, 'non-err stay:true toast must render a Dismiss button');
+    assert.equal(UI2.toast('Pinned notice', 'ok', { stay: true }), null, 'active stay toast deduplicates');
+    stayDismiss.click();
+    assert.equal(stayOk.dataset.dropping, 'true');
+    assert.ok(UI2.toast('Pinned notice', 'ok', { stay: true }), 'dismissed stay toast no longer poisons dedup');
+
+    // 22. FieldRow.setLocked fallback to ariaTarget + radiogroup buttons + destroyed guard
+    const rgBtn1 = UI2.el('button', { type: 'button', text: 'RO' });
+    const rgBtn2 = UI2.el('button', { type: 'button', text: 'RW' });
+    const rgBtnDis = UI2.el('button', { type: 'button', text: 'Off', disabled: true });
+    const rgLock = UI2.el('div', { role: 'radiogroup' }, rgBtn1, rgBtn2, rgBtnDis);
+    const frLock = UI2.FieldRow.create({ name: 'mode', label: 'Mode', control: rgLock });
+    frLock.setLocked(true);
+    assert.equal(rgLock.getAttribute('aria-disabled'), 'true');
+    assert.equal(rgBtn1.disabled, true);
+    assert.equal(rgBtn2.disabled, true);
+    assert.equal(rgBtnDis.disabled, true);
+    frLock.setLocked(false);
+    assert.equal(rgLock.getAttribute('aria-disabled'), 'false');
+    assert.equal(rgBtn1.disabled, false);
+    assert.equal(rgBtn2.disabled, false);
+    assert.equal(rgBtnDis.disabled, true, 'pre-lock disabled radiogroup button stays disabled after unlock');
+    frLock.destroy();
+    frLock.setError('ignored');
+    frLock.setLocked(true);
+    frLock.setDirty(true);
+    assert.equal(frLock.state().invalid, false, 'FieldRow mutations after destroy() are no-ops');
+    assert.equal(frLock.state().locked, false);
+    assert.equal(frLock.state().dirty, false);
+
+    // 23. PixelAvatar: salmon-sushi zero rects at y >= 13, LRU cache, and destroyed guard
+    const sushiAv = UI2.PixelAvatar.create({ name: 'salmon-sushi', size: 32 });
+    assert.equal(sushiAv.el.dataset.kind, 'mascot');
+    const sushiRects = sushiAv.el.querySelectorAll('rect');
+    assert.ok(sushiRects.length > 0, 'salmon-sushi mascot renders rects');
+    const smearRects = sushiRects.filter((r) => Number(r.getAttribute('y')) >= 13);
+    assert.equal(smearRects.length, 0, 'salmon-sushi must have zero <rect> elements at y >= 13');
+    // Touch LRU cache with > 128 entries: re-requesting salmon-sushi keeps it hot without breaking cache
+    for (let i = 0; i < 135; i++) UI2.PixelAvatar.create({ name: `lru-worker-${i}`, size: 32 });
+    sushiAv.destroy();
+    sushiAv.update({ name: 'honey-bee', dead: true });
+    assert.equal(sushiAv.state().seed, 'salmon-sushi', 'PixelAvatar.update after destroy() is no-op');
+    assert.equal(sushiAv.state().dead, false);
+    // Shared cache still works cleanly after an instance is destroyed
+    const sushiAv2 = UI2.PixelAvatar.create({ name: 'salmon-sushi', size: 32 });
+    assert.equal(sushiAv2.el.querySelectorAll('rect').filter((r) => Number(r.getAttribute('y')) >= 13).length, 0);
+
+    // 24. SegmentedControl: mode="group" ignores Arrow/Home/End in create() and bind()
+    const grpSeg = UI2.SegmentedControl.create({
+      label: 'Filters',
+      mode: 'group',
+      value: 'a',
+      options: [{ value: 'a', label: 'A' }, { value: 'b', label: 'B' }],
+    });
+    doc2.body.appendChild(grpSeg.el);
+    grpSeg.el.dispatchEvent({ type: 'keydown', key: 'ArrowRight' });
+    grpSeg.el.dispatchEvent({ type: 'keydown', key: 'End' });
+    assert.equal(grpSeg.getValue(), 'a', 'create(mode:"group") ignores Arrow/Home/End keys');
+    grpSeg.destroy();
+
+    const grpBindHost = UI2.el('div', { role: 'group' },
+      UI2.el('button', { type: 'button', dataset: { value: 'a' }, text: 'A' }),
+      UI2.el('button', { type: 'button', dataset: { value: 'b' }, text: 'B' }),
+    );
+    doc2.body.appendChild(grpBindHost);
+    const grpBind = UI2.SegmentedControl.bind(grpBindHost, { mode: 'group', value: 'a' });
+    grpBindHost.dispatchEvent({ type: 'keydown', key: 'ArrowRight' });
+    grpBindHost.dispatchEvent({ type: 'keydown', key: 'End' });
+    assert.equal(grpBind.getValue(), 'a', 'bind(mode:"group") ignores Arrow/Home/End keys');
+    grpBind.destroy();
+
+    // 25. CollapsiblePane: re-bind clears prior trigger attrs & disabled trigger blocks open(!api) and close('trigger'), while allowing api/offline/close-button/escape/group close
+    const rbPane = UI2.el('section', { id: 'rbPane', hidden: true });
+    const rbTrig1 = UI2.el('button', { type: 'button', text: 'Old' });
+    const rbTrig2 = UI2.el('button', { type: 'button', text: 'New' });
+    const rbPeerPane = UI2.el('section', { id: 'rbPeerPane', hidden: true });
+    const rbPeerTrig = UI2.el('button', { type: 'button', text: 'Peer' });
+    doc2.body.append(rbTrig1, rbTrig2, rbPane, rbPeerTrig, rbPeerPane);
+    UI2.CollapsiblePane.bind(rbPane, rbTrig1, { id: 'rbPane', group: 'rb-grp' });
+    assert.equal(rbTrig1.getAttribute('aria-controls'), 'rbPane');
+    assert.equal(rbTrig1.getAttribute('aria-expanded'), 'false');
+    assert.equal(rbTrig1.dataset.uiTrigger, 'rbPane');
+    assert.equal(rbTrig1.dataset.state, 'closed');
+    const rbCtrl2 = UI2.CollapsiblePane.bind(rbPane, rbTrig2, { id: 'rbPane', group: 'rb-grp' });
+    const rbPeerCtrl = UI2.CollapsiblePane.bind(rbPeerPane, rbPeerTrig, { id: 'rbPeerPane', group: 'rb-grp' });
+    assert.equal(rbTrig1.getAttribute('aria-controls'), null, 're-bind clears prior trigger aria-controls');
+    assert.equal(rbTrig1.getAttribute('aria-expanded'), null, 're-bind clears prior trigger aria-expanded');
+    assert.equal(rbTrig1.dataset.uiTrigger, undefined, 're-bind clears prior trigger data-ui-trigger');
+    assert.equal(rbTrig1.dataset.state, undefined, 're-bind clears prior trigger data-state');
+    assert.equal(rbTrig2.getAttribute('aria-controls'), 'rbPane');
+    rbTrig2.disabled = true;
+    rbCtrl2.open({ reason: 'trigger' });
+    assert.equal(rbCtrl2.isOpen(), false, 'disabled trigger blocks non-api open()');
+    rbCtrl2.open({ reason: 'api' });
+    assert.equal(rbCtrl2.isOpen(), true, 'api open() works even when trigger is disabled');
+    rbCtrl2.close({ reason: 'trigger' });
+    assert.equal(rbCtrl2.isOpen(), true, 'disabled trigger blocks trigger close()');
+    for (const reason of ['api', 'offline', 'close-button', 'escape']) {
+      rbCtrl2.open({ reason: 'api' });
+      rbCtrl2.close({ reason });
+      assert.equal(rbCtrl2.isOpen(), false, `close({ reason: '${reason}' }) closes open pane even when trigger is disabled`);
+    }
+    // Group mutual exclusion and closeGroup() close open pane even when its trigger is disabled
+    rbCtrl2.open({ reason: 'api' });
+    rbPeerTrig.click();
+    assert.equal(rbCtrl2.isOpen(), false, 'opening peer in same group closes pane with disabled trigger');
+    assert.equal(rbPeerCtrl.isOpen(), true);
+    rbPeerCtrl.close({ reason: 'api' });
+    rbCtrl2.open({ reason: 'api' });
+    UI2.CollapsiblePane.closeGroup('rb-grp');
+    assert.equal(rbCtrl2.isOpen(), false, 'closeGroup() closes pane with disabled trigger');
+    rbCtrl2.destroy();
+    rbPeerCtrl.destroy();
+
+    // 26. DataTable.setRows preserves selectedKey when omitted, clears on explicit null/""
+    const dtSel = UI2.DataTable.create({
+      ariaLabel: 'Sel',
+      columns: [{ key: 'n', label: 'N' }],
+      rowKey: (x) => x.id,
+      renderRow: (x, tr) => { tr._cols.n.textContent = x.id; },
+    });
+    dtSel.setRows([{ id: 'r1' }, { id: 'r2' }], { selectedKey: 'r1' });
+    assert.equal(dtSel.state().selectedKey, 'r1');
+    dtSel.setRows([{ id: 'r1' }, { id: 'r2' }]);
+    assert.equal(dtSel.state().selectedKey, 'r1', 'setRows without selectedKey preserves existing selection');
+    assert.equal(dtSel.getRow('r1').dataset.selected, 'true');
+    dtSel.setRows([{ id: 'r1' }, { id: 'r2' }], { selectedKey: null });
+    assert.equal(dtSel.state().selectedKey, '', 'explicit selectedKey: null clears selection');
+    dtSel.setRows([{ id: 'r1' }], { selectedKey: 'r1' });
+    dtSel.setRows([{ id: 'r1' }], { selectedKey: '' });
+    assert.equal(dtSel.state().selectedKey, '', 'explicit selectedKey: "" clears selection');
+    dtSel.destroy();
+
+    // 27. MeterBar & Banner destroyed guards
+    const mGuard = UI2.MeterBar.create({ label: 'M', value: 20, max: 100 });
+    mGuard.destroy();
+    mGuard.update({ value: 90 });
+    assert.equal(mGuard.state().value, 20, 'MeterBar.update after destroy() is no-op');
+
+    const bNode = UI2.el('div', { hidden: true });
+    const bGuard = UI2.Banner.bind(bNode);
+    bGuard.show('Visible', { tone: 'warn' });
+    bGuard.destroy();
+    bGuard.clear();
+    bGuard.show('Changed', { tone: 'err' });
+    assert.equal(bGuard.state().message, 'Visible', 'Banner mutations after destroy() are no-ops');
+    assert.equal(bGuard.state().visible, true);
+
+    // 28. MiniDOM click() hidden-ancestor guard & focus() connected/disabled guard
+    let hiddenClicks = 0;
+    const hideWrap = UI2.el('div', { hidden: true });
+    const hideBtn = UI2.el('button', { type: 'button', text: 'Hidden' });
+    hideBtn.addEventListener('click', () => { hiddenClicks += 1; });
+    hideWrap.appendChild(hideBtn);
+    doc2.body.appendChild(hideWrap);
+    hideBtn.click();
+    assert.equal(hiddenClicks, 0, 'click() no-ops when ancestor has hidden=true');
+    hideWrap.hidden = false;
+    hideBtn.hidden = true;
+    hideBtn.click();
+    assert.equal(hiddenClicks, 0, 'click() no-ops when element has hidden=true');
+    hideBtn.hidden = false;
+    hideBtn.click();
+    assert.equal(hiddenClicks, 1, 'click() fires when visible and enabled');
+
+    const detachedBtn = UI2.el('button', { type: 'button', text: 'Detached' });
+    doc2.activeElement = doc2.body;
+    detachedBtn.focus();
+    assert.equal(doc2.activeElement, doc2.body, 'focus() no-ops when element is disconnected');
+    hideBtn.disabled = true;
+    hideBtn.focus();
+    assert.equal(doc2.activeElement, doc2.body, 'focus() no-ops when element is disabled');
   }
 
   console.log('Web UI primitives: passed (9 primitives + regression contracts verified headlessly in Node)');

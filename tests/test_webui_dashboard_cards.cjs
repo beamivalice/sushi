@@ -94,6 +94,85 @@ function extractFn(src, startSig, endSig) {
   assert.ok(Math.abs(p95Dup.value - 2.0) < 1e-9, `expected 2.0, got ${p95Dup.value}`);
 }
 
+// 1B. Verify fmtHistTok & HIST_META directly via node:vm (pure-binary, strictly monotonic, zero .0k/.0m, <= 5 chars)
+{
+  const fStart = dashSrc.indexOf('const fmt =');
+  const fEnd = dashSrc.indexOf('const gib =', fStart);
+  const hmStart = dashSrc.indexOf('const HIST_META =');
+  const hmEnd = dashSrc.indexOf('function hist(', hmStart);
+  assert.ok(fStart > 0 && fEnd > fStart && hmStart > 0 && hmEnd > hmStart, 'dashboard.js must define fmtHistTok and HIST_META');
+  const fCtx = vm.createContext({});
+  vm.runInContext(
+    dashSrc.slice(fStart, fEnd) + '\n' + dashSrc.slice(hmStart, hmEnd) + '\nthis.fmtInt = fmtInt; this.fmtHistTok = fmtHistTok; this.HIST_META = HIST_META;',
+    fCtx
+  );
+  const { fmtInt, fmtHistTok, HIST_META } = fCtx;
+
+  // Nullish & non-finite guards
+  for (const bad of [null, undefined, NaN, Infinity, -Infinity]) {
+    assert.equal(fmtHistTok(bad), '-', `fmtHistTok(${String(bad)}) must return '-'`);
+  }
+
+  // Zero and plain integers < 1024 (locale-independent, no thousands comma)
+  assert.equal(fmtHistTok(0), '0');
+  assert.equal(fmtHistTok(1000), '1000');
+  assert.equal(fmtHistTok(1023), '1023');
+
+  // Full power-of-2 TOKEN_BOUNDS ladder (32..2097152)
+  const pow2Expected = [
+    [32, '32'], [64, '64'], [128, '128'], [256, '256'], [512, '512'],
+    [1024, '1k'], [2048, '2k'], [4096, '4k'], [8192, '8k'], [16384, '16k'],
+    [32768, '32k'], [65536, '64k'], [131072, '128k'], [262144, '256k'], [524288, '512k'],
+    [1048576, '1m'], [2097152, '2m'],
+  ];
+  for (const [v, exp] of pow2Expected) {
+    assert.equal(fmtHistTok(v), exp, `fmtHistTok(${v})`);
+  }
+
+  // Boundary transitions & zero .0k / .0m clutter
+  assert.equal(fmtHistTok(1536), '1.5k');
+  assert.equal(fmtHistTok(102399), '100k');
+  assert.equal(fmtHistTok(102400), '100k');
+  assert.equal(fmtHistTok(500000), '488k');
+  assert.equal(fmtHistTok(500001), '488k');
+  assert.equal(fmtHistTok(999500), '976k');
+  assert.equal(fmtHistTok(1000000), '977k');
+  assert.equal(fmtHistTok(1023487), '999k');
+  assert.equal(fmtHistTok(1023488), '1m');
+  assert.equal(fmtHistTok(1024000), '1m');
+  assert.equal(fmtHistTok(1048575), '1m');
+  assert.equal(fmtHistTok(1048577), '1m');
+  assert.equal(fmtHistTok(2048000), '2m');
+  assert.equal(fmtHistTok(10485761), '10m');
+
+  // Strict monotonicity across 127000 / 128000 / 129000 and full sample sweep + <= 5-char & zero-.0k/.0m invariants
+  const parseCompactTok = (s) => s.endsWith('m') ? parseFloat(s) * 1048576 : s.endsWith('k') ? parseFloat(s) * 1024 : parseFloat(s);
+  const monoSamples = [
+    0, 1, 32, 512, 1000, 1023, 1024, 1500, 1536, 102399, 102400, 102500,
+    127000, 128000, 129000, 256000, 500000, 500001, 512000,
+    999499, 999500, 1000000, 1000001, 1023487, 1023488, 1024000,
+    1048575, 1048576, 1048577, 1500000, 2000000, 2000001, 2048000, 2097152, 10485761, 104857600,
+  ];
+  let prevNum = -1;
+  for (const v of monoSamples) {
+    const lbl = fmtHistTok(v);
+    assert.ok(lbl.length <= 5, `fmtHistTok(${v})="${lbl}" exceeds 5-char budget`);
+    assert.equal(/\.0[km]$/.test(lbl), false, `fmtHistTok(${v})="${lbl}" must not emit .0k/.0m`);
+    const num = parseCompactTok(lbl);
+    assert.ok(num >= prevNum, `fmtHistTok not monotonic at ${v}: "${lbl}" (${num}) < ${prevNum}`);
+    prevNum = num;
+  }
+  assert.ok(parseCompactTok(fmtHistTok(127000)) < parseCompactTok(fmtHistTok(128000)), '127000 < 128000');
+  assert.ok(parseCompactTok(fmtHistTok(128000)) < parseCompactTok(fmtHistTok(129000)), '128000 < 129000');
+
+  // HIST_META.lat.label IEEE-754 rounding & HIST_META.len.unit exact tooltip count
+  assert.equal(HIST_META.lat.label(0.29), '290ms', 'HIST_META.lat.label rounds IEEE-754 0.29 * 1000 cleanly');
+  assert.equal(HIST_META.lat.label(0.1), '100ms');
+  assert.equal(HIST_META.lat.label(1), '1s');
+  assert.equal(HIST_META.len.label, fmtHistTok);
+  assert.equal(HIST_META.len.unit(1048576), fmtInt(1048576) + ' tokens', 'HIST_META.len.unit preserves exact hover tooltip count');
+}
+
 // 2. Verify 15 -> 10 MERGED migration logic via node:vm
 {
   const migStart = dashSrc.indexOf('const CHART_DOMAINS =');
@@ -280,7 +359,7 @@ function bootDashboardHarness() {
   // Instrument dashboardScript to expose internal render/sessions/update functions for deterministic unit testing
   const instrumentedDash = dashSrc.replace(
     'if (!dashActive) tick();',
-    'window.__dash = { update, render, renderCompact, renderCards, sessions, cacheTiers, modelProps, syncModels, trim, series, finished, reqs, specReqs, applyView, setFeedOffline: (v) => { feedOffline = v; }, setServerInfo: (si) => { serverInfo = si; }, getLayout: () => layout, cancelStates };'
+    'window.__dash = { update, render, renderCompact, renderCards, sessions, cacheTiers, modelProps, syncModels, trim, series, finished, reqs, specReqs, applyView, setFeedOffline: (v) => { feedOffline = v; }, setServerInfo: (si) => { serverInfo = si; }, getLayout: () => layout, cancelStates, HIST_META, fmtInt, syncPill, syncMeter };'
   );
 
   let currentMetrics = null;
@@ -656,6 +735,9 @@ function collectElements(root, pred, out = []) {
   assert.ok(document.getElementById('dashLenSummary').textContent.includes('11.0k avg'));
   assert.ok(document.getElementById('dashLenSummary').textContent.includes('p50'));
   assert.ok(document.getElementById('dashLenSummary').textContent.includes('p95'));
+  const lenSpans = document.getElementById('dashHlLen').querySelectorAll('span').map((s) => s.textContent);
+  assert.deepEqual(lenSpans, ['≤256', '≤2k', '≤8k', '≤32k', '>32k'], '#dashHlLen renders compact binary axis labels');
+  assert.equal(dash.HIST_META.len.unit(1048576), dash.fmtInt(1048576) + ' tokens', 'hover tooltip unit keeps exact token count');
 
   // Card 9: specaccept
   const specCard = document.querySelector('[data-chart="specaccept"]');
@@ -768,9 +850,40 @@ function collectElements(root, pred, out = []) {
   assert.equal(cancelBtnAfterPoll.textContent, 'Failed', '2s poll does not clobber Failed state');
   assert.equal(cancelBtnAfterPoll.title, 'No in-flight slot', '2s poll preserves error tooltip');
 
-  // When the request leaves active, its cancel state is pruned
+  // When the request leaves active while Cancel button holds focus, focus moves to empty row (never <body>)
+  cancelBtnAfterPoll.disabled = false;
+  cancelBtnAfterPoll.focus();
+  assert.equal(document.activeElement, cancelBtnAfterPoll, 'cancel button holds focus before table empties');
   dash.sessions([], now + 8000, { requests_running: 0 }, {});
   assert.equal(dash.cancelStates.has('77'), false, 'cancel state pruned once request exits active');
+  assert.notEqual(document.activeElement, document.body, 'emptying focused table must not drop focus to document.body');
+  assert.equal(document.activeElement, sessTbody.querySelector('.req-empty-row'), 'focus lands on empty session row');
+
+  // syncPill re-queries detached .ui-pill-label / .dot and preserves .dot when label is missing
+  const pillTest = document.getElementById('dashReqStatusPill');
+  const origDot = pillTest.querySelector('.dot');
+  const freshDot = document.createElement('span');
+  freshDot.className = 'dot ok';
+  const freshLbl = document.createElement('span');
+  freshLbl.className = 'ui-pill-label';
+  pillTest.replaceChildren(freshDot, freshLbl);
+  dash.syncPill(pillTest, 'Rebound', 'ok', 'ok');
+  assert.equal(freshLbl.textContent, 'Rebound', 'syncPill re-queries detached .ui-pill-label');
+  assert.equal(freshDot.className, 'dot ok', 'syncPill re-queries detached .dot');
+  assert.notStrictEqual(freshDot, origDot);
+  // Pill with .dot but no .ui-pill-label creates label span instead of wiping .dot
+  pillTest.replaceChildren(freshDot);
+  dash.syncPill(pillTest, 'Safe', 'info', 'busy');
+  assert.equal(pillTest.querySelector('.dot'), freshDot, 'syncPill preserves .dot when .ui-pill-label is absent');
+  assert.equal(pillTest.querySelector('.ui-pill-label').textContent, 'Safe');
+
+  // syncMeter delegates to SushiUI.MeterBar.sync with exact { pct, tone } return
+  const mWrap = document.getElementById('dashTGpuMeter');
+  const mBar = document.getElementById('dashTGpuBar');
+  const mRes = dash.syncMeter(mWrap, mBar, 80, 100, { warn: 75, err: 92 }, 'info');
+  assert.deepEqual({ ...mRes }, { pct: 80, tone: 'warn' });
+  assert.equal(mWrap.dataset.tone, 'warn');
+  assert.equal(mBar.style.width, '80%');
 
   // 4B. Cross-tab Escape ignored when !dashActive (#196 #13)
   const picker = document.getElementById('dashPicker');

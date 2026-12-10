@@ -227,6 +227,20 @@ function webOutboundNeedsApproval(url, allowlist = OUTBOUND_HOST_ALLOWLIST) {
 }
 const imagePreviewCache = new Map();
 const IMAGE_PREVIEW_CACHE_MAX = 256;
+const IMAGE_PREVIEW_CACHE_MAX_BYTES = 24 * 1024 * 1024;
+let imagePreviewCacheBytes = 0;
+function evictImagePreviewCache(keepKey = null) {
+  if (imagePreviewCache.size === 0) {
+    imagePreviewCacheBytes = 0;
+    return;
+  }
+  for (const [k, v] of imagePreviewCache) {
+    if (imagePreviewCache.size <= IMAGE_PREVIEW_CACHE_MAX && imagePreviewCacheBytes <= IMAGE_PREVIEW_CACHE_MAX_BYTES) break;
+    if (k === keepKey) continue;
+    imagePreviewCache.delete(k);
+    imagePreviewCacheBytes = Math.max(0, imagePreviewCacheBytes - (v?.bytes || 0));
+  }
+}
 function remoteImageNode(url, alt) {
   const host = el("span", "markdown-image");
   const anchor = el("a", "image-source", alt || "Image source");
@@ -247,7 +261,11 @@ function remoteImageNode(url, alt) {
         retryBtn.remove?.();
         retryBtn = null;
         anchor.textContent = alt || "Image source";
-        if (imagePreviewCache.get(url)?.failed) imagePreviewCache.delete(url);
+        const cur = imagePreviewCache.get(url);
+        if (cur?.failed) {
+          imagePreviewCacheBytes = Math.max(0, imagePreviewCacheBytes - (cur.bytes || 0));
+          imagePreviewCache.delete(url);
+        }
         loadPreview();
       };
       host.append(retryBtn);
@@ -255,6 +273,7 @@ function remoteImageNode(url, alt) {
   };
   // Fetch through the public-address-checked tool bridge, never a model-selected browser src.
   const loadPreview = () => {
+    if (imagePreviewCache.size === 0) imagePreviewCacheBytes = 0;
     let entry = imagePreviewCache.get(url);
     if (entry) {
       // Refresh LRU order on cache hit.
@@ -264,23 +283,40 @@ function remoteImageNode(url, alt) {
         showFailed();
         return;
       }
-    } else {
-      while (imagePreviewCache.size >= IMAGE_PREVIEW_CACHE_MAX) {
-        imagePreviewCache.delete(imagePreviewCache.keys().next().value);
+      if (typeof entry.data === "string") {
+        image.src = entry.data;
+        image.hidden = false;
+        return;
       }
-      const loading = callResearchTools({ name: "view_image", arguments: JSON.stringify({ path_or_url: url }), vision: true })
+    } else {
+      const inflight = { bytes: 0, promise: null };
+      inflight.promise = callResearchTools({ name: "view_image", arguments: JSON.stringify({ path_or_url: url }), vision: true })
         .then((result) => {
           if (!/^data:image\/(png|jpeg|webp|gif|bmp);base64,/.test(result.image || "")) throw new Error(result.text || "Image unavailable");
-          return result.image;
+          const data = result.image;
+          if (imagePreviewCache.get(url) === inflight) {
+            imagePreviewCache.delete(url);
+            const size = data.length;
+            if (size <= IMAGE_PREVIEW_CACHE_MAX_BYTES) {
+              imagePreviewCache.set(url, { data, bytes: size });
+              imagePreviewCacheBytes += size;
+              evictImagePreviewCache(url);
+            }
+          }
+          return data;
         })
         .catch((error) => {
-          if (imagePreviewCache.get(url) === loading) imagePreviewCache.set(url, { failed: true });
+          if (imagePreviewCache.get(url) === inflight) {
+            imagePreviewCache.delete(url);
+            imagePreviewCache.set(url, { failed: true, bytes: 0 });
+          }
           throw error;
         });
-      entry = loading;
+      entry = inflight;
       imagePreviewCache.set(url, entry);
+      evictImagePreviewCache(url);
     }
-    entry.then((data) => {
+    entry.promise.then((data) => {
       image.src = data;
       image.hidden = false;
     }).catch(showFailed);
@@ -379,12 +415,13 @@ function codeBlockNode(lang, code) {
   head.appendChild(el("span", null, lang || "code"));
   const actions = el("span", "cb-actions");
   const pre = el("pre");
-  pre.appendChild(el("code", null, code));
+  const codeEl = el("code", null, code);
+  pre.appendChild(codeEl);
   const copy = el("button", "icon-btn");
   copy.setAttribute("aria-label", "Copy code");
   copy.title = "Copy";
   copy.appendChild(icon("copy", 13));
-  copy.onclick = () => copyText(code);
+  copy.onclick = () => copyText(codeEl.textContent);
   actions.appendChild(copy);
   let preview = null;
   if (/^(svg|xml)$/i.test(lang || "") || /^\s*<svg[\s>]/i.test(code)) {
@@ -396,7 +433,7 @@ function codeBlockNode(lang, code) {
         try {
           const img = el("img");
           img.alt = "Sanitized SVG preview";
-          img.src = sanitizedSvgSource(code);
+          img.src = sanitizedSvgSource(codeEl.textContent);
           preview.appendChild(img);
         } catch (error) {
           preview.appendChild(el("p", "msg-note", error.message));

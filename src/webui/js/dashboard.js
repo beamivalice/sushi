@@ -83,40 +83,38 @@
   const setHidden = (el, h) => { if (el && el.hidden !== Boolean(h)) el.hidden = Boolean(h); };
   function syncPill(el, label, tone, dot) {
     if (!el) return;
-    if (el._lbl === undefined) el._lbl = el.querySelector('.ui-pill-label');
+    if (el._lbl === undefined || (el._lbl ? !el._lbl.isConnected : el.firstElementChild)) {
+      el._lbl = el.querySelector('.ui-pill-label');
+    }
+    if (!el._lbl && (dot !== undefined || el._dot?.isConnected || (el.firstElementChild && el.querySelector('.dot')))) {
+      el._lbl = document.createElement('span');
+      el._lbl.className = 'ui-pill-label';
+      el.appendChild(el._lbl);
+    }
     put(el._lbl || el, label);
     if (tone != null) setData(el, 'tone', tone);
     if (dot !== undefined) {
       setData(el, 'dot', dot || 'none');
-      if (el._dot === undefined) el._dot = el.querySelector('.dot');
+      if (el._dot === undefined || (el._dot ? !el._dot.isConnected : el.firstElementChild)) {
+        el._dot = el.querySelector('.dot');
+      }
       const d = el._dot;
       if (d) { setHidden(d, !dot); putClass(d, dot ? 'dot ' + dot : 'dot'); }
     }
   }
   function syncMeter(wrapEl, fillEl, value, max, thresholds, fallbackTone = 'info') {
-    const v = Number.isFinite(Number(value)) ? Math.max(0, Number(value)) : 0;
-    const m = Number.isFinite(Number(max)) && Number(max) > 0 ? Number(max) : 0;
-    const pct = m > 0 ? Math.min(100, Math.max(0, Math.round(100 * v / m))) : 0;
-    let tone = fallbackTone;
-    if (thresholds) {
-      if (thresholds.err != null && thresholds.err !== '' && pct >= thresholds.err) tone = 'err';
-      else if (thresholds.warn != null && thresholds.warn !== '' && pct >= thresholds.warn) tone = 'warn';
-      else tone = 'ok';
-    }
-    if (wrapEl) {
-      setData(wrapEl, 'pct', pct);
-      setData(wrapEl, 'value', v);
-      setData(wrapEl, 'max', m);
-      setData(wrapEl, 'tone', tone);
-      if (wrapEl._track === undefined) wrapEl._track = wrapEl.getAttribute('role') === 'meter' ? wrapEl : wrapEl.querySelector('[role="meter"]');
-      if (wrapEl._track) setAttr(wrapEl._track, 'aria-valuenow', pct);
-    }
-    if (fillEl) setWidth(fillEl, pct);
-    return { pct, tone };
+    const m = window.SushiUI.MeterBar.sync(wrapEl, fillEl, { value, max, thresholds, tone: fallbackTone });
+    return { pct: m.pct, tone: m.tone };
   }
   const fmt = (n, d = 0) => n == null || !isFinite(n) ? '-' : n.toLocaleString(undefined, { maximumFractionDigits: d, minimumFractionDigits: d });
   const fmtInt = n => fmt(n, 0);
   const compact = n => n >= 999995000 ? fmt(n / 1e9, 2) + 'B' : n >= 999950 ? fmt(n / 1e6, 2) + 'M' : n >= 1e4 ? fmt(n / 1e3, 1) + 'k' : fmtInt(n);
+  const fmtHistTok = v => {
+    if (v == null || !isFinite(v)) return '-';
+    if (v < 1024) return String(Math.round(v));
+    if (v < 999.5 * 1024) return v < 100 * 1024 ? (v / 1024).toFixed(1).replace(/\.0$/, '') + 'k' : Math.round(v / 1024) + 'k';
+    return v < 100 * 1048576 ? (v / 1048576).toFixed(1).replace(/\.0$/, '') + 'm' : Math.round(v / 1048576) + 'm';
+  };
   const gib = b => b / 1073741824;
   const bytes = b => b >= 1023.95 * 1048576 ? fmt(gib(b), 2) + ' GiB' : b >= 1023.5 * 1024 ? fmt(b / 1048576, 1) + ' MiB' : fmt(b / 1024, 0) + ' KiB';
   const span = s => s < 60 ? s + 's' : s < 3600 ? Math.round(s / 60) + 'm' : Math.floor(s / 3600) + 'h' + (s % 3600 ? Math.round(s % 3600 / 60) + 'm' : '');
@@ -840,10 +838,10 @@
 
   const histData = {}, histHover = {};
   const HIST_META = {
-    lat: { unit: v => v < 1 ? fmt(v * 1000, 0) + ' ms' : fmt(v, v % 1 ? 1 : 0) + ' s', label: v => v < 1 ? (v * 1000) + 'ms' : v + 's',
+    lat: { unit: v => v < 1 ? fmt(v * 1000, 0) + ' ms' : fmt(v, v % 1 ? 1 : 0) + ' s', label: v => v < 1 ? Math.round(v * 1000) + 'ms' : v + 's',
       series: [['First token', '--c4', 'got their first token within'], ['Last token', '--c3', 'got their last token within']],
       help: 'Successful requests since the server started, by how long they took to their first and their last token. Waiting in line and reading the prompt count toward both.', term: 'time_to_first_token_seconds, e2e_request_latency_seconds' },
-    len: { unit: v => fmtInt(v) + ' tokens', label: fmtInt, series: [['Prompt', '--c2', 'sent at most'], ['Generated', '--c1', 'generated at most']],
+    len: { unit: v => fmtInt(v) + ' tokens', label: fmtHistTok, series: [['Prompt', '--c2', 'sent at most'], ['Generated', '--c1', 'generated at most']],
       help: 'Prompt length (cached tokens included) and generated length (thinking included) of each successful request since the server started.', term: 'prompt_tokens, output_tokens' },
   };
 
@@ -1260,6 +1258,16 @@
         } else if (tbody.firstChild) {
           tbody.replaceChildren();
         }
+        if (held && (!document.activeElement || document.activeElement === document.body || !document.activeElement.isConnected)) {
+          const fallback = tbody._empty?.tr || $('req-status-pill');
+          if (fallback) {
+            if (!fallback.hasAttribute('tabindex')) {
+              fallback.tabIndex = -1;
+              fallback.setAttribute('tabindex', '-1');
+            }
+            fallback.focus({ preventScroll: true });
+          }
+        }
         return;
       }
       if (tbody._empty?.tr.parentNode === tbody) tbody._empty.tr.remove();
@@ -1276,12 +1284,18 @@
       for (const [k, tr] of map) {
         if (!liveKeys.has(k)) { tr.remove(); map.delete(k); }
       }
+      let cursor = tbody.firstChild;
       for (let i = 0; i < list.length; i++) {
         const key = keys[i], s = list[i];
         let tr = map.get(key);
         if (!tr) { tr = createSessionRow(); map.set(key, tr); }
         patchRow(tr, s);
-        if (tbody.children[i] !== tr) tbody.insertBefore(tr, tbody.children[i] ?? null);
+        while (cursor && cursor.nodeType !== 1) cursor = cursor.nextSibling;
+        if (cursor === tr) {
+          cursor = cursor.nextSibling;
+        } else {
+          tbody.insertBefore(tr, cursor ?? null);
+        }
       }
       if (held?.isConnected && document.activeElement !== held) held.focus({ preventScroll: true });
     };
@@ -1730,8 +1744,23 @@
     if (topbarBottom < 0) topbarBottom = document.getElementById('appTopbar')?.getBoundingClientRect().bottom ?? 0;
     return topbarBottom;
   };
+  function tipSpecSig(spec) {
+    let s = `${spec.title ?? ''}\0${spec.titleSub ?? ''}\0${spec.body ?? ''}\0${spec.help ?? ''}\0${spec.term ?? ''}`;
+    if (spec.rows) {
+      for (let i = 0; i < spec.rows.length; i++) {
+        const r = spec.rows[i];
+        s += `\x01${r.label ?? ''}\0${r.val ?? ''}\0${r.color ?? ''}\0${r.near ? 1 : 0}\0${r.wide ? 1 : 0}`;
+      }
+    }
+    return s;
+  }
   // Builds #dashTip with safe DOM nodes (textContent, 0 DOMPurify calls on 60Hz hover).
   function renderDashTip(spec) {
+    const sig = tipSpecSig(spec);
+    if (tip._sig === sig) return;
+    tip._sig = sig;
+    tip._w = 0;
+    tip._h = 0;
     const frag = document.createDocumentFragment();
     if (spec.title != null) {
       const t = document.createElement('div'); t.className = 't';
@@ -1779,7 +1808,15 @@
     }
     tip.replaceChildren(frag);
   }
+  function measureTip() {
+    if (!tip._w || !tip._h) {
+      tip._w = tip.offsetWidth;
+      tip._h = tip.offsetHeight;
+    }
+    return [tip._w, tip._h];
+  }
   function showTip(cv, x, y, tm, lines, i, near, opts) {
+    const r = cv.getBoundingClientRect();
     const ago = Math.round((series.t[series.t.length - 1] - tm) / 1000);
     const rows = [];
     for (let j = lines.length - 1; j >= 0; j--) {
@@ -1797,8 +1834,9 @@
       help: near && LABELS[near].help ? LABELS[near].help : '',
       term: near && LABELS[near].help ? LABELS[near].term : '',
     });
-    tip.style.display = 'block'; tipOwner = cv.id;
-    const r = cv.getBoundingClientRect(), tw = tip.offsetWidth, th = tip.offsetHeight;
+    if (tip.style.display !== 'block') tip.style.display = 'block';
+    tipOwner = cv.id;
+    const [tw, th] = measureTip();
     let left = r.left + x + 14; if (left + tw > window.innerWidth - 8) left = r.left + x - tw - 14;
     const top = tipTop(th, r.top + y - th / 2, r.top + y - th / 2);
     tip.style.left = Math.max(8, Math.min(left, window.innerWidth - tw - 8)) + 'px'; tip.style.top = top + 'px';
@@ -1809,17 +1847,17 @@
     return Math.max(min, Math.min(above >= min ? above : below, window.innerHeight - th - 8));
   }
   function placeTip(cx, cy, spec, owner, below = cy + 24) {
-    renderDashTip(spec); tip.style.display = 'block'; tipOwner = owner;
-    const tw = tip.offsetWidth, th = tip.offsetHeight;
+    renderDashTip(spec);
+    if (tip.style.display !== 'block') tip.style.display = 'block';
+    tipOwner = owner;
+    const [tw, th] = measureTip();
     let left = cx + 14; if (left + tw > window.innerWidth - 8) left = cx - tw - 14;
     tip.style.left = Math.max(8, Math.min(left, window.innerWidth - tw - 8)) + 'px'; tip.style.top = tipTop(th, cy - th - 12, below) + 'px';
   }
-  function hideTip() { tip.style.display = 'none'; tipOwner = null; }
+  function hideTip() { if (tip.style.display !== 'none') tip.style.display = 'none'; tipOwner = null; }
   // The bar charts hand the page's one tooltip (any [data-tip], plain text) a title, a line per figure and a note.
   const tipText = ({ t, rows = [], h }) => [t, ...rows.map(([k, v]) => `${k}: ${v}`), h].filter(Boolean).join('\n');
   const termAttr = term => term ? ` data-term="${esc(term)}"` : '';
-  // The fly-overs below are HTML built from our own strings; the page's one #tip takes the term as plain text.
-  const termHtml = term => term ? `<div class="term">Technical name: <span class="tip-term-v">${esc(term)}</span></div>` : '';
 
   const tps = v => fmt(v, v < 100 ? 1 : 0) + ' tokens/s', cnt = v => fmtInt(v), gb = v => fmt(v, 2) + ' GiB';
   const LABELS = {
@@ -1934,13 +1972,13 @@
     if (sizes['c-mem']) chart('c-mem', [['act', '--c2'], ['cache', '--c4'], ['other', '--c1']], { ...memOpts, tEnd, stack: true, size: sizes['c-mem'],
       extra: i => [['Used by sushi', gb(series.mem[i])], ...(serverInfo.peak ? [['Highest since start', bytes(serverInfo.peak)]] : [])] });
   }
-  window.addEventListener('resize', () => { topbarBottom = -1; canvasSizes.clear(); drawAll(); });
+  window.addEventListener('resize', () => { topbarBottom = -1; tip._w = 0; tip._h = 0; canvasSizes.clear(); drawAll(); });
   // A new device pixel ratio (a window dragged to another screen, browser zoom) needs a sharper canvas without a poll or resize.
   let dprQuery = null;
   const onDpr = () => { watchDpr(); drawAll(); };
   function watchDpr() { dprQuery?.removeEventListener('change', onDpr); dprQuery = matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`); dprQuery.addEventListener('change', onDpr); }
   watchDpr();
-  const themeChanged = () => { palette.clear(); drawAll(); };
+  const themeChanged = () => { tip._w = 0; tip._h = 0; palette.clear(); drawAll(); };
   matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', themeChanged);
 
   // Which charts show and in what order is a preference of this browser. Until one is made, Compact shows four and
@@ -2153,7 +2191,7 @@
       else if (typeof syncServerTimer === 'function') syncServerTimer();
     }
   }
-  // The strip reads the shared model list; a change in what is loaded refreshes the per-model figures at once, past the
+  /* keep */ // The strip reads the shared model list; a change in what is loaded refreshes the per-model figures at once, past the
   // minimum gap (the poll that ran before the list arrived must not hold back the first read of a loaded model).
   let readySig = '';
   function syncModels() {
