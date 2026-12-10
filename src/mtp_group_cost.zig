@@ -83,13 +83,95 @@ pub const GroupShape = struct {
     }
 };
 
+/// Row masks of the planner's pooled cohorts: the plain cohort pools rows across their own KV bucket
+/// (`part(.., 24)`), the recurring cohort across KV bucket, head KV bucket and head history.
+pub const PLAIN_ROW_MASK: u64 = ~(@as(u64, 0xff) << 24);
+pub const RECURRING_ROW_MASK: u64 = ~((@as(u64, 0xff) << 24) | (@as(u64, 0xff) << 32) | (@as(u64, 0xff) << 40));
+
+/// The canonical summaries a planner price compares a query key against, computed once when a
+/// `ShapeCell` is populated so a 256-slot scan is scalar compares and `std.mem.eql` alone.
+pub const ShapeMeta = struct {
+    /// `shape.n`: the row count the sorted summaries cover.
+    n: u8 = 0,
+    /// Rows masked with `PLAIN_ROW_MASK`, sorted, zero-padded past `shape.n`.
+    plain_rows: [MAX_GROUP_ROWS]u64 = @splat(0),
+    /// Rows masked with `RECURRING_ROW_MASK`, sorted, zero-padded past `shape.n`.
+    recurring_rows: [MAX_GROUP_ROWS]u64 = @splat(0),
+    max_part24: u8 = 0,
+    max_part32: u8 = 0,
+    /// `GroupShape.width()`: the widest row's drafts.
+    width: u8 = 0,
+    /// Sum of the rows' drafts.
+    sum_drafts: u16 = 0,
+    /// The sampling mode every speculative row shares, `null` when none or several do.
+    spec_mode: ?u8 = null,
+    /// Any speculative row carrying a cold head history (`part(code, 40) < 2`).
+    has_cold_spec: bool = false,
+
+    pub fn of(shape: *const GroupShape) ShapeMeta {
+        var meta = ShapeMeta{};
+        var plain: [MAX_GROUP_ROWS]u64 = @splat(0);
+        var recurring: [MAX_GROUP_ROWS]u64 = @splat(0);
+        const n: usize = @min(shape.n, MAX_GROUP_ROWS);
+        meta.n = @intCast(n);
+        var mode: ?u8 = null;
+        var mode_mixed = false;
+        for (shape.rows[0..n], 0..) |code, i| {
+            const drafts = GroupShape.part(code, 0);
+            meta.max_part24 = @max(meta.max_part24, GroupShape.part(code, 24));
+            meta.max_part32 = @max(meta.max_part32, GroupShape.part(code, 32));
+            meta.width = @max(meta.width, drafts);
+            meta.sum_drafts +|= drafts;
+            plain[i] = code & PLAIN_ROW_MASK;
+            recurring[i] = code & RECURRING_ROW_MASK;
+            if (drafts == 0) continue;
+            if (GroupShape.part(code, 40) < 2) meta.has_cold_spec = true;
+            const row_mode = GroupShape.part(code, 48);
+            if (mode) |prev| {
+                if (prev != row_mode) mode_mixed = true;
+            } else mode = row_mode;
+        }
+        std.sort.pdq(u64, plain[0..n], {}, std.sort.asc(u64));
+        std.sort.pdq(u64, recurring[0..n], {}, std.sort.asc(u64));
+        meta.plain_rows = plain;
+        meta.recurring_rows = recurring;
+        meta.spec_mode = if (mode_mixed) null else mode;
+        return meta;
+    }
+};
+
+/// The row order `input.canonical()` sorts the shape into, so a round's per-row emitted counts can be
+/// recorded against its canonical rows.
+fn canonicalOrder(shape: *const GroupShape) [MAX_GROUP_ROWS]usize {
+    var order: [MAX_GROUP_ROWS]usize = undefined;
+    for (0..shape.n) |i| order[i] = i;
+    std.sort.insertion(usize, order[0..shape.n], shape, struct {
+        fn less(input: *const GroupShape, a: usize, b: usize) bool {
+            return input.rows[a] < input.rows[b];
+        }
+    }.less);
+    return order;
+}
+
 pub const ShapeCell = struct {
     shape: GroupShape = .{},
+    /// `ShapeMeta.of(&shape)`, memoized when `observeShape` populates the slot. Cells written whole by
+    /// a test keep `meta_set == false` and summarize on their first read.
+    meta: ShapeMeta = .{},
+    meta_set: bool = false,
     cell: Cell = .{},
     variance: f32 = 0,
     // A restored estimate starts conservatively as one observation.
     mean_weight_sq: f32 = 1,
     emitted: [MAX_GROUP_ROWS]u32 = @splat(0),
+
+    pub fn metaFor(self: *ShapeCell) ShapeMeta {
+        if (!self.meta_set) {
+            self.meta = ShapeMeta.of(&self.shape);
+            self.meta_set = true;
+        }
+        return self.meta;
+    }
 };
 
 pub const TABLE_SLOTS: usize = 256;
@@ -158,7 +240,10 @@ pub const Table = struct {
             break :blk oldest_spec orelse first_empty orelse oldest_plain orelse 0;
         };
         var entry = &self.shapes[victim];
-        if (entry.cell.n == 0 or !GroupShape.same(&entry.shape, &key)) entry.* = .{ .shape = key };
+        if (entry.cell.n == 0 or !GroupShape.same(&entry.shape, &key)) {
+            // A new shape starts a clean slot: the fold, variance and emitted order below all begin cold.
+            entry.* = .{ .shape = key, .meta = ShapeMeta.of(&key), .meta_set = true };
+        }
         if (entry.cell.n > 0 and entry.cell.wall != wall) return .wall_mismatch;
         self.shape_seq +%= 1;
         const old = entry.cell;
@@ -173,13 +258,7 @@ pub const Table = struct {
             entry.variance = (1 - beta) * (entry.variance + beta * delta * delta);
             entry.mean_weight_sq = (1 - beta) * (1 - beta) * entry.mean_weight_sq + beta * beta;
         }
-        var order: [MAX_GROUP_ROWS]usize = undefined;
-        for (0..input.n) |i| order[i] = i;
-        std.sort.insertion(usize, order[0..input.n], input, struct {
-            fn less(shape: GroupShape, a: usize, b: usize) bool {
-                return shape.rows[a] < shape.rows[b];
-            }
-        }.less);
+        const order = canonicalOrder(&input);
         for (order[0..input.n], 0..) |row_index, i| entry.emitted[i] = emitted[row_index];
         return result;
     }
@@ -318,6 +397,72 @@ test "plain baseline cells are protected from LRU eviction by speculative shapes
         _ = table.observeShape(extra_plain, 20, &.{1}, .round);
     }
     try testing.expect(table.shapeCell(newest) != null);
+}
+
+test "a round's emitted counts follow the canonical row order" {
+    var table: Table = .{};
+    var shape = GroupShape{ .n = 3 };
+    shape.rows[0] = GroupShape.row(2, 2, 2, 3, 0, 2, 1);
+    shape.rows[1] = GroupShape.row(1, 1, 1, 3, 0, 2, 1);
+    shape.rows[2] = GroupShape.row(3, 3, 3, 3, 0, 2, 1);
+    // Per-row emitted counts (at most width + 1 each); the verdict must accept the round for them to be recorded.
+    try testing.expect(table.observeShape(shape, 40, &.{ 3, 2, 4 }, .round) != .bad_sample);
+    try testing.expectEqualSlices(u32, &.{ 2, 3, 4 }, table.shapes[0].emitted[0..3]);
+}
+
+test "shape meta matches the canonical summaries the planner scans for" {
+    var shape = GroupShape{ .n = 3, .kv_format = 8, .head_format = 8 };
+    shape.rows[0] = GroupShape.row(2, 2, 2, 5, 2, 3, 1);
+    shape.rows[1] = GroupShape.row(4, 4, 4, 2, 1, 1, 1);
+    shape.rows[2] = GroupShape.row(2, 2, 2, 5, 2, 2, 1);
+    const meta = ShapeMeta.of(&shape);
+    try testing.expectEqual(@as(u8, 4), meta.width);
+    try testing.expectEqual(@as(u16, 8), meta.sum_drafts);
+    try testing.expectEqual(@as(u8, 5), meta.max_part24);
+    try testing.expectEqual(@as(u8, 2), meta.max_part32);
+    try testing.expect(meta.has_cold_spec);
+    try testing.expectEqual(@as(?u8, 1), meta.spec_mode);
+
+    // Masked, sorted, zero-padded rows equal the planner's own sort of the masked rows.
+    var plain: [MAX_GROUP_ROWS]u64 = @splat(0);
+    var recurring: [MAX_GROUP_ROWS]u64 = @splat(0);
+    for (shape.rows[0..shape.n], 0..) |code, i| {
+        plain[i] = code & PLAIN_ROW_MASK;
+        recurring[i] = code & RECURRING_ROW_MASK;
+    }
+    std.sort.pdq(u64, plain[0..shape.n], {}, std.sort.asc(u64));
+    std.sort.pdq(u64, recurring[0..shape.n], {}, std.sort.asc(u64));
+    try testing.expectEqualSlices(u64, &plain, &meta.plain_rows);
+    try testing.expectEqualSlices(u64, &recurring, &meta.recurring_rows);
+
+    // Plain shapes carry no speculative row, and mixed modes have no single mode.
+    var plain_shape = GroupShape{ .n = 2 };
+    plain_shape.rows[0] = GroupShape.row(0, 0, 0, 3, 0, 0, 8);
+    plain_shape.rows[1] = GroupShape.row(0, 0, 0, 4, 0, 0, 0);
+    const plain_meta = ShapeMeta.of(&plain_shape);
+    try testing.expectEqual(@as(u8, 0), plain_meta.width);
+    try testing.expect(!plain_meta.has_cold_spec);
+    try testing.expectEqual(@as(?u8, null), plain_meta.spec_mode);
+    var mixed = shape;
+    mixed.rows[1] = GroupShape.row(4, 4, 4, 2, 1, 1, 9);
+    try testing.expectEqual(@as(?u8, null), ShapeMeta.of(&mixed).spec_mode);
+}
+
+test "a table slot carries the memoized meta of the shape it holds" {
+    var table: Table = .{};
+    var shape = GroupShape{ .n = 2, .kv_format = 8, .head_format = 8 };
+    shape.rows[0] = GroupShape.row(2, 2, 2, 5, 2, 3, 1);
+    shape.rows[1] = GroupShape.row(0, 0, 0, 4, 0, 0, 0);
+    _ = table.observeShape(shape, 42, &.{ 2, 1 }, .round);
+    const entry = &table.shapes[0];
+    try testing.expect(entry.meta_set);
+    try testing.expectEqual(ShapeMeta.of(&shape), entry.metaFor());
+    try testing.expectEqual(@as(u8, 2), entry.metaFor().width);
+    // A cell a test writes whole keeps `meta_set == false` and still summarizes on read.
+    table.shapes[1] = .{ .shape = shape, .cell = .{ .ms = 10, .n = 1 } };
+    try testing.expect(!table.shapes[1].meta_set);
+    try testing.expectEqual(@as(u8, 2), table.shapes[1].metaFor().width);
+    try testing.expect(table.shapes[1].meta_set);
 }
 
 test "full-attention KV buckets 9 and 10 are valid shapes and fold without OOB" {

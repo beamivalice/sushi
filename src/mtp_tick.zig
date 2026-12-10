@@ -90,21 +90,11 @@ fn plannerPriceTransition(previous: u8, width: u8, pending: bool) bool {
 /// Whether two plain (`width == 0`) shapes share the same row count, KV format, max KV bucket,
 /// and per-row sampling-mode multiset (pooling across individual per-row KV buckets so a single
 /// worker advancing across buckets does not reset the plain baseline to `null`).
-fn plannerPlainInputSame(a: *const group_cost_mod.GroupShape, b: *const group_cost_mod.GroupShape) bool {
-    if (a.n != b.n or a.kv_format != b.kv_format or a.head_format != b.head_format or a.padding != b.padding) return false;
-    if (a.width() != 0 or b.width() != 0) return false;
-    if (shapeMaxPart(a, 24) != shapeMaxPart(b, 24)) return false;
-    var a_rows: [group_cost_mod.MAX_GROUP_ROWS]u64 = undefined;
-    var b_rows: [group_cost_mod.MAX_GROUP_ROWS]u64 = undefined;
-    const n: usize = a.n;
-    const plain_mask = ~(@as(u64, 0xff) << 24);
-    for (0..n) |i| {
-        a_rows[i] = a.rows[i] & plain_mask;
-        b_rows[i] = b.rows[i] & plain_mask;
-    }
-    std.sort.pdq(u64, a_rows[0..n], {}, std.sort.asc(u64));
-    std.sort.pdq(u64, b_rows[0..n], {}, std.sort.asc(u64));
-    return std.mem.eql(u64, a_rows[0..n], b_rows[0..n]);
+fn plannerPlainInputSame(a: *const group_cost_mod.ShapeMeta, b: *const group_cost_mod.ShapeMeta) bool {
+    if (a.width != 0 or b.width != 0) return false;
+    if (a.n != b.n) return false;
+    if (a.max_part24 != b.max_part24) return false;
+    return std.mem.eql(u64, &a.plain_rows, &b.plain_rows);
 }
 
 /// Whether the table's entry `b` is a recurring round of key `a`'s rows and widths, head histories aside.
@@ -112,7 +102,33 @@ fn plannerPlainInputSame(a: *const group_cost_mod.GroupShape, b: *const group_co
 /// first-round timings never pollute the pool; the query key (`a`) may carry cold history (`1`, as after
 /// a prime or plain tick) so `choose` can resume previously measured speculative widths immediately instead
 /// of deadlocking in plain decode with `price=null`.
-fn plannerRecurringInputSame(a: *const group_cost_mod.GroupShape, b: *const group_cost_mod.GroupShape) bool {
+fn plannerRecurringInputSame(a: *const group_cost_mod.ShapeMeta, b: *const group_cost_mod.ShapeMeta) bool {
+    if (a.width == 0 or b.width == 0) return false;
+    if (a.n != b.n) return false;
+    if (a.max_part24 != b.max_part24 or a.max_part32 != b.max_part32) return false;
+    if (b.has_cold_spec) return false;
+    return std.mem.eql(u64, &a.recurring_rows, &b.recurring_rows);
+}
+
+/// Reference scans the memoized summaries replace: the exact row sorts and maxima the pool predicates used
+/// to run per candidate.
+fn plannerPlainInputSameReference(a: *const group_cost_mod.GroupShape, b: *const group_cost_mod.GroupShape) bool {
+    if (a.n != b.n or a.kv_format != b.kv_format or a.head_format != b.head_format or a.padding != b.padding) return false;
+    if (a.width() != 0 or b.width() != 0) return false;
+    if (referenceMaxPart(a, 24) != referenceMaxPart(b, 24)) return false;
+    var a_rows: [group_cost_mod.MAX_GROUP_ROWS]u64 = @splat(0);
+    var b_rows: [group_cost_mod.MAX_GROUP_ROWS]u64 = @splat(0);
+    const n: usize = a.n;
+    for (0..n) |i| {
+        a_rows[i] = a.rows[i] & group_cost_mod.PLAIN_ROW_MASK;
+        b_rows[i] = b.rows[i] & group_cost_mod.PLAIN_ROW_MASK;
+    }
+    std.sort.pdq(u64, a_rows[0..n], {}, std.sort.asc(u64));
+    std.sort.pdq(u64, b_rows[0..n], {}, std.sort.asc(u64));
+    return std.mem.eql(u64, a_rows[0..n], b_rows[0..n]);
+}
+
+fn plannerRecurringInputSameReference(a: *const group_cost_mod.GroupShape, b: *const group_cost_mod.GroupShape) bool {
     if (a.n != b.n or a.kv_format != b.kv_format or a.head_format != b.head_format or a.padding != b.padding) return false;
     if (a.width() == 0 or b.width() == 0) return false;
     inline for (.{ @as(u6, 24), @as(u6, 32) }) |shift| {
@@ -124,34 +140,40 @@ fn plannerRecurringInputSame(a: *const group_cost_mod.GroupShape, b: *const grou
         }
         if (a_max != b_max) return false;
     }
-    var a_rows: [group_cost_mod.MAX_GROUP_ROWS]u64 = undefined;
-    var b_rows: [group_cost_mod.MAX_GROUP_ROWS]u64 = undefined;
+    var a_rows: [group_cost_mod.MAX_GROUP_ROWS]u64 = @splat(0);
+    var b_rows: [group_cost_mod.MAX_GROUP_ROWS]u64 = @splat(0);
     const n: usize = a.n;
-    const recurring_mask = ~((@as(u64, 0xff) << 24) | (@as(u64, 0xff) << 32) | (@as(u64, 0xff) << 40));
     for (0..n) |i| {
         const br = b.rows[i];
         if (group_cost_mod.GroupShape.part(br, 0) > 0 and group_cost_mod.GroupShape.part(br, 40) < 2) return false;
-        a_rows[i] = a.rows[i] & recurring_mask;
-        b_rows[i] = br & recurring_mask;
+        a_rows[i] = a.rows[i] & group_cost_mod.RECURRING_ROW_MASK;
+        b_rows[i] = br & group_cost_mod.RECURRING_ROW_MASK;
     }
     std.sort.pdq(u64, a_rows[0..n], {}, std.sort.asc(u64));
     std.sort.pdq(u64, b_rows[0..n], {}, std.sort.asc(u64));
     return std.mem.eql(u64, a_rows[0..n], b_rows[0..n]);
 }
 
-fn shapeMaxPart(shape: *const group_cost_mod.GroupShape, comptime shift: u6) u8 {
+/// The per-shape scans the memoized summaries replace, kept as the reference the fast paths must match.
+fn referenceWidth(shape: *const group_cost_mod.GroupShape) u8 {
+    var result: u8 = 0;
+    for (shape.rows[0..shape.n]) |code| result = @max(result, group_cost_mod.GroupShape.part(code, 0));
+    return result;
+}
+
+fn referenceSumDrafts(shape: *const group_cost_mod.GroupShape) u16 {
+    var total: u16 = 0;
+    for (shape.rows[0..shape.n]) |code| total +|= group_cost_mod.GroupShape.part(code, 0);
+    return total;
+}
+
+fn referenceMaxPart(shape: *const group_cost_mod.GroupShape, comptime shift: u6) u8 {
     var m: u8 = 0;
     for (shape.rows[0..shape.n]) |code| m = @max(m, group_cost_mod.GroupShape.part(code, shift));
     return m;
 }
 
-fn shapeSumDrafts(shape: *const group_cost_mod.GroupShape) u32 {
-    var total: u32 = 0;
-    for (shape.rows[0..shape.n]) |code| total += group_cost_mod.GroupShape.part(code, 0);
-    return total;
-}
-
-fn shapeSpecMode(shape: *const group_cost_mod.GroupShape) ?u8 {
+fn referenceSpecMode(shape: *const group_cost_mod.GroupShape) ?u8 {
     var mode: ?u8 = null;
     for (shape.rows[0..shape.n]) |code| {
         if (group_cost_mod.GroupShape.part(code, 0) == 0) continue;
@@ -165,12 +187,22 @@ fn shapeSpecMode(shape: *const group_cost_mod.GroupShape) ?u8 {
     return mode;
 }
 
-fn shapeHasColdSpecRow(shape: *const group_cost_mod.GroupShape) bool {
+fn referenceHasColdSpecRow(shape: *const group_cost_mod.GroupShape) bool {
     for (shape.rows[0..shape.n]) |code| {
         if (group_cost_mod.GroupShape.part(code, 0) > 0 and group_cost_mod.GroupShape.part(code, 40) < 2) return true;
     }
     return false;
 }
+
+/// The parts of a shape a price compares: the exact-key geometry, and the row summaries.
+const ShapeQuery = struct {
+    shape: group_cost_mod.GroupShape,
+    meta: group_cost_mod.ShapeMeta,
+
+    fn of(shape: *const group_cost_mod.GroupShape) ShapeQuery {
+        return .{ .shape = shape.*, .meta = group_cost_mod.ShapeMeta.of(shape) };
+    }
+};
 
 /// Which of the cost table's entries a price may rest on.
 const Need = enum {
@@ -249,17 +281,23 @@ const PlannerPrices = struct {
         return key.canonical();
     }
 
+    /// The query's key and its row summaries, computed once so every slot comparison in a scan is a
+    /// scalar compare and a `std.mem.eql`: no shape is canonicalized or sorted per candidate.
+    fn queryFor(self: *const PlannerPrices, slots: []const *Slot, widths: []const u8) ShapeQuery {
+        const key = self.keyFor(slots, widths);
+        return ShapeQuery.of(&key);
+    }
+
     fn sample(self: *const PlannerPrices, slots: []const *Slot, widths: []const u8, need: Need) ?Planner.Price {
         if (slots.len == 0) return .{ .ms = 0, .samples = std.math.maxInt(u32) };
-        const key = self.keyFor(slots, widths);
+        const query = self.queryFor(slots, widths);
         const table = &arch_handle.trunk(slots[0].model.handle.?).spec.mtp_group_cost;
-        const plain = key.width() == 0;
-        if (plain) {
+        if (query.meta.width == 0) {
             var selected: ?Planner.Price = null;
             var score: f32 = 0;
             var mean_lower: f32 = std.math.inf(f32);
             for (&table.shapes) |*entry| {
-                if (entry.cell.n == 0 or !need.takes(table, entry.cell) or !plannerInputSame(&key, &entry.shape)) continue;
+                if (entry.cell.n == 0 or !need.takes(table, entry.cell) or !plannerInputSame(&query.shape, &entry.shape)) continue;
                 const deviation = 2 * @sqrt(entry.variance);
                 const mean_deviation = 2 * @sqrt(entry.variance * entry.mean_weight_sq);
                 mean_lower = @min(mean_lower, entry.cell.ms - mean_deviation);
@@ -281,7 +319,10 @@ const PlannerPrices = struct {
                 if (entry.cell.n == 0) continue;
                 const count = if (need == .standing) entry.cell.fresh else entry.cell.n;
                 if (count == 0 or (need == .standing and table.shape_seq -% entry.cell.last_seen > group_cost_mod.RESEED_GAP)) continue;
-                if (!plannerPlainInputSame(&key, &entry.shape)) continue;
+                // The plain pool spans per-row KV buckets, not cache formats or the row count.
+                if (entry.shape.n != query.shape.n or entry.shape.kv_format != query.shape.kv_format or
+                    entry.shape.head_format != query.shape.head_format or entry.shape.padding != query.shape.padding) continue;
+                if (!plannerPlainInputSame(&query.meta, &entry.metaFor())) continue;
                 const n: f64 = @floatFromInt(count);
                 const mean: f64 = entry.cell.ms;
                 pooled_n +|= count;
@@ -317,7 +358,10 @@ const PlannerPrices = struct {
             // A pooled entry is one history of several: the pool is trusted by its total, each entry by its recency.
             const count = if (need == .standing) entry.cell.fresh else entry.cell.n;
             if (count == 0 or (need == .standing and table.shape_seq -% entry.cell.last_seen > group_cost_mod.RESEED_GAP)) continue;
-            if (!plannerRecurringInputSame(&key, &entry.shape)) continue;
+            // The recurring pool spans head histories, not cache formats or the row count.
+            if (entry.shape.n != query.shape.n or entry.shape.kv_format != query.shape.kv_format or
+                entry.shape.head_format != query.shape.head_format or entry.shape.padding != query.shape.padding) continue;
+            if (!plannerRecurringInputSame(&query.meta, &entry.metaFor())) continue;
             if (first_recurring) |first| {
                 if (!plannerInputSame(first, &entry.shape)) multiple_inputs = true;
             } else {
@@ -338,7 +382,8 @@ const PlannerPrices = struct {
             var score: f32 = 0;
             var mean_upper: f32 = 0;
             for (&table.shapes) |*entry| {
-                if (entry.cell.n == 0 or !need.takes(table, entry.cell) or !plannerInputSame(single_key, &entry.shape)) continue;
+                if (entry.cell.n == 0 or !need.takes(table, entry.cell)) continue;
+                if (!plannerInputSame(single_key, &entry.shape)) continue;
                 const deviation = 2 * @sqrt(entry.variance);
                 const mean_deviation = 2 * @sqrt(entry.variance * entry.mean_weight_sq);
                 mean_upper = @max(mean_upper, entry.cell.ms + mean_deviation);
@@ -369,13 +414,13 @@ const PlannerPrices = struct {
     /// concurrency transitions (`c=4 -> c=3 -> c=2 -> c=1`).
     fn interpolatedPrice(self: *const PlannerPrices, widths: []const u8, plain: Planner.Price) ?Planner.Price {
         if (!std.math.isFinite(plain.ms) or plain.ms <= 0 or !std.math.isFinite(plain.variance) or plain.variance < 0) return null;
-        const key = self.keyFor(self.slots, widths);
-        const d_cand = shapeSumDrafts(&key);
-        const w_cand = key.width();
+        const query = self.queryFor(self.slots, widths);
+        const d_cand = query.meta.sum_drafts;
+        const w_cand = query.meta.width;
         if (d_cand == 0 or w_cand == 0) return null;
-        const cand_kv = shapeMaxPart(&key, 24);
-        const cand_head_kv = shapeMaxPart(&key, 32);
-        const cand_mode = shapeSpecMode(&key) orelse return null;
+        const cand_kv = query.meta.max_part24;
+        const cand_head_kv = query.meta.max_part32;
+        const cand_mode = query.meta.spec_mode orelse return null;
         const table = &arch_handle.trunk(self.slots[0].model.handle.?).spec.mtp_group_cost;
 
         var best_same_n: ?Planner.Price = null;
@@ -386,15 +431,16 @@ const PlannerPrices = struct {
         for (&table.shapes) |*entry| {
             if (entry.cell.n == 0 or !Need.trusted.takes(table, entry.cell)) continue;
             if (!std.math.isFinite(entry.cell.ms) or entry.cell.ms <= 0 or !std.math.isFinite(entry.variance) or entry.variance < 0) continue;
-            if (entry.shape.width() == 0 or shapeHasColdSpecRow(&entry.shape)) continue;
-            if (entry.shape.kv_format != key.kv_format or entry.shape.head_format != key.head_format) continue;
-            if (shapeMaxPart(&entry.shape, 24) != cand_kv or shapeMaxPart(&entry.shape, 32) != cand_head_kv) continue;
-            if (shapeSpecMode(&entry.shape) != cand_mode) continue;
-            const d_ref = shapeSumDrafts(&entry.shape);
-            const w_ref = entry.shape.width();
+            const emeta = entry.metaFor();
+            if (emeta.width == 0 or emeta.has_cold_spec) continue;
+            if (entry.shape.kv_format != query.shape.kv_format or entry.shape.head_format != query.shape.head_format) continue;
+            if (emeta.max_part24 != cand_kv or emeta.max_part32 != cand_head_kv) continue;
+            if (emeta.spec_mode != cand_mode) continue;
+            const d_ref = emeta.sum_drafts;
+            const w_ref = emeta.width;
             if (d_ref == 0 or w_ref == 0) continue;
 
-            if (entry.shape.n == key.n) {
+            if (entry.shape.n == query.shape.n) {
                 // Allow any interpolation (`d_cand <= d_ref`) and bounded extrapolation (`+2` width, `<= 2x` drafts).
                 if (d_cand > d_ref and (w_cand > w_ref + 2 or d_cand > 2 * d_ref)) continue;
                 const ratio = @as(f32, @floatFromInt(d_cand)) / @as(f32, @floatFromInt(d_ref));
@@ -421,8 +467,10 @@ const PlannerPrices = struct {
                 for (&table.shapes) |*pe| {
                     if (pe.cell.n == 0 or !Need.trusted.takes(table, pe.cell)) continue;
                     if (!std.math.isFinite(pe.cell.ms) or pe.cell.ms <= 0) continue;
-                    if (pe.shape.n != entry.shape.n or pe.shape.width() != 0) continue;
-                    if (pe.shape.kv_format != key.kv_format or shapeMaxPart(&pe.shape, 24) != cand_kv) continue;
+                    if (pe.shape.n != entry.shape.n) continue;
+                    const pmeta = pe.metaFor();
+                    if (pmeta.width != 0) continue;
+                    if (pe.shape.kv_format != query.shape.kv_format or pmeta.max_part24 != cand_kv) continue;
                     if (plain_m == null or pe.cell.ms < plain_m.?) {
                         plain_m = pe.cell.ms;
                         plain_m_samples = pe.cell.n;
@@ -2769,4 +2817,58 @@ test "planTickDecision uses planner_last_width for switching hysteresis to suppr
     }
     const switched = planTickDecision(&prices, active, &rows);
     try testing.expectEqualSlices(u8, &.{ 2, 2 }, switched.decision.widths[0..2]);
+}
+
+test "memoized shape summaries answer the planner's comparisons bit-identically to the row scans they replace" {
+    var table: group_cost_mod.Table = .{};
+    var shapes: [6]group_cost_mod.GroupShape = undefined;
+    // Plain: same rows, a different per-row KV bucket, and a colder sampling mode.
+    shapes[0] = .{ .n = 2, .kv_format = 8, .head_format = 8 };
+    shapes[0].rows[0] = group_cost_mod.GroupShape.row(0, 0, 0, 3, 0, 0, 8);
+    shapes[0].rows[1] = group_cost_mod.GroupShape.row(0, 0, 0, 4, 0, 0, 8);
+    shapes[1] = shapes[0];
+    shapes[1].rows[0] = group_cost_mod.GroupShape.row(0, 0, 0, 6, 0, 0, 8);
+    // Plain with a mode the first shape does not carry.
+    shapes[2] = shapes[0];
+    shapes[2].rows[0] = group_cost_mod.GroupShape.row(0, 0, 0, 3, 0, 0, 0);
+    // Recurring, cold first history, and a wider recurring shape.
+    shapes[3] = .{ .n = 2, .kv_format = 8, .head_format = 8 };
+    shapes[3].rows[0] = group_cost_mod.GroupShape.row(2, 2, 2, 3, 1, 2, 1);
+    shapes[3].rows[1] = group_cost_mod.GroupShape.row(3, 3, 3, 4, 2, 3, 1);
+    shapes[4] = shapes[3];
+    shapes[4].rows[0] = group_cost_mod.GroupShape.row(2, 2, 2, 3, 1, 1, 1);
+    shapes[5] = shapes[3];
+    shapes[5].rows[1] = group_cost_mod.GroupShape.row(4, 4, 4, 4, 2, 3, 1);
+    for (shapes, 0..) |shape, i| {
+        _ = table.observeShape(shape, 40 + @as(f32, @floatFromInt(i)), &.{ 1, 1 }, .round);
+    }
+
+    for (shapes) |shape| {
+        const query = ShapeQuery.of(&shape);
+        const meta = query.meta;
+        try testing.expectEqual(referenceWidth(&shape), meta.width);
+        try testing.expectEqual(referenceSumDrafts(&shape), meta.sum_drafts);
+        try testing.expectEqual(referenceMaxPart(&shape, 24), meta.max_part24);
+        try testing.expectEqual(referenceMaxPart(&shape, 32), meta.max_part32);
+        try testing.expectEqual(referenceSpecMode(&shape), meta.spec_mode);
+        try testing.expectEqual(referenceHasColdSpecRow(&shape), meta.has_cold_spec);
+        try testing.expectEqual(shape.n, meta.n);
+        for (&table.shapes) |*entry| {
+            if (entry.cell.n == 0) continue;
+            // The pooled predicates leave the format and padding gates to their callers; the reference
+            // scans keep them, so fold them in before comparing.
+            const geometry_same = query.shape.n == entry.shape.n and
+                query.shape.kv_format == entry.shape.kv_format and
+                query.shape.head_format == entry.shape.head_format and
+                query.shape.padding == entry.shape.padding;
+            try testing.expectEqual(
+                geometry_same and plannerPlainInputSameReference(&query.shape, &entry.shape),
+                plannerPlainInputSame(&query.meta, &entry.metaFor()),
+            );
+            try testing.expectEqual(
+                geometry_same and plannerRecurringInputSameReference(&query.shape, &entry.shape),
+                plannerRecurringInputSame(&query.meta, &entry.metaFor()),
+            );
+        }
+    }
 }
