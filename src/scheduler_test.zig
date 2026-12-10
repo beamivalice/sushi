@@ -6442,10 +6442,41 @@ test "verifyTpProfilesWith detects cross-rank profile mismatch before commit and
     );
 }
 
-test "S2 pointRequestStamp: uncacheable when unreserved or past reach, stable across decode pos, invalidates on any allocation change" {
+test "S2 pointRequestStamp: stable across steady-state decode (pos & version) and invalidates on every billed buffer" {
     const pointRequestStamp = scheduler.queue_ops_mod.pointRequestStamp;
     const DummyArr = struct { ctx: ?*anyopaque = null };
-    const MockPointReq = struct {
+    const DummyBuf = struct { array: DummyArr = .{} };
+    const DummyStore = struct { n: usize = 0, cap: usize = 0, bufs: [2]DummyBuf = @splat(.{}) };
+
+    // 1. Step-5 shaped request (union LayerState .sliding/.dsa + mtp_state.layers + 9-slot mark/point_fixed).
+    const MockSliding = struct {
+        k_bf16: ?DummyArr = null,
+        v_bf16: ?DummyArr = null,
+        k_q: ?DummyArr = null,
+        k_s: ?DummyArr = null,
+        k_b: ?DummyArr = null,
+        v_q: ?DummyArr = null,
+        v_s: ?DummyArr = null,
+        v_b: ?DummyArr = null,
+    };
+    const MockDsa = struct {
+        kv_bf16: ?DummyStore = null,
+        k_qstore: ?DummyStore = null,
+        v_qstore: ?DummyStore = null,
+        summary_init: bool = false,
+        summary: DummyStore = .{},
+        pending_k_buf: ?DummyArr = null,
+        pending_z_buf: ?DummyArr = null,
+    };
+    const MockStep5Layer = union(enum) { sliding: MockSliding, dsa: MockDsa };
+    const MockMtpState = struct {
+        num_layers: usize = 0,
+        layers: [2]MockStep5Layer = .{ .{ .sliding = .{} }, .{ .sliding = .{} } },
+        tail_h: [2]?DummyArr = .{ null, null },
+        mark_tail_h: [2]?DummyArr = .{ null, null },
+        mark_kv: [2][6]?DummyArr = @splat(@splat(null)),
+    };
+    const MockStep5Req = struct {
         reach: usize = 0,
         pos: usize = 0,
         epoch: u64 = 1,
@@ -6455,42 +6486,135 @@ test "S2 pointRequestStamp: uncacheable when unreserved or past reach, stable ac
         marked: bool = false,
         seat: ?u8 = null,
         kv: trunk.KVQuantConfig = .dense,
+        state: [2]MockStep5Layer = .{ .{ .sliding = .{} }, .{ .dsa = .{} } },
         logits_fixed: [2]?DummyArr = .{ null, null },
         last_hidden: ?DummyArr = null,
         hidden_fixed: ?DummyArr = null,
-        mark_fixed: [2][2]?DummyArr = @splat(@splat(null)),
-        point_fixed: [2][2][2]?DummyArr = @splat(@splat(@splat(null))),
+        verify_hiddens_fixed: ?DummyArr = null,
+        mark_fixed: [2][9]?DummyArr = @splat(@splat(null)),
+        point_fixed: [2][2][9]?DummyArr = @splat(@splat(@splat(null))),
+        mtp_state: MockMtpState = .{},
     };
+
     var dummy_a: u8 = 0;
     var dummy_b: u8 = 0;
-    var r: MockPointReq = .{};
-    try testing.expectEqual(@as(?u64, null), pointRequestStamp(1, &r));
-    r.reach = 1024;
-    r.pos = 128;
-    const s0 = pointRequestStamp(1, &r) orelse return error.TestUnexpectedResult;
-    r.pos = 512;
-    try testing.expectEqual(@as(?u64, s0), pointRequestStamp(1, &r));
-    r.pos = 1024;
-    try testing.expectEqual(@as(?u64, s0), pointRequestStamp(1, &r));
-    r.pos = 1025;
-    try testing.expectEqual(@as(?u64, null), pointRequestStamp(1, &r));
-    r.pos = 512;
-    try testing.expect(pointRequestStamp(2, &r).? != s0);
-    r.reach = 2048;
-    try testing.expect(pointRequestStamp(1, &r).? != s0);
-    r.reach = 1024;
-    r.epoch += 1;
-    try testing.expect(pointRequestStamp(1, &r).? != s0);
-    r.epoch -= 1;
-    r.point_takes += 1;
-    try testing.expect(pointRequestStamp(1, &r).? != s0);
-    r.point_takes -= 1;
-    r.logits_fixed[0] = .{ .ctx = &dummy_a };
-    const s_log_a = pointRequestStamp(1, &r).?;
-    try testing.expect(s_log_a != s0);
-    r.logits_fixed[0] = .{ .ctx = &dummy_b };
-    try testing.expect(pointRequestStamp(1, &r).? != s_log_a);
-    r.logits_fixed[0] = null;
-    r.marked = true;
-    try testing.expect(pointRequestStamp(1, &r).? != s0);
+    const arr_a: DummyArr = .{ .ctx = &dummy_a };
+    const arr_b: DummyArr = .{ .ctx = &dummy_b };
+
+    var s5: MockStep5Req = .{};
+    // Unreserved (`reach == 0`) -> null.
+    try testing.expectEqual(@as(?u64, null), pointRequestStamp(1, &s5));
+
+    // Steady-state decode: advancing `pos`, `version`, and `marked` within `reach` keeps stamp identical!
+    s5.reach = 1024;
+    s5.pos = 128;
+    const base_s5 = pointRequestStamp(1, &s5) orelse return error.TestUnexpectedResult;
+    s5.pos = 512;
+    s5.version += 17;
+    s5.marked = true;
+    try testing.expectEqual(@as(?u64, base_s5), pointRequestStamp(1, &s5));
+    s5.pos = 1024;
+    s5.version += 1;
+    try testing.expectEqual(@as(?u64, base_s5), pointRequestStamp(1, &s5));
+    // Past reach -> null (forces live recompute).
+    s5.pos = 1025;
+    try testing.expectEqual(@as(?u64, null), pointRequestStamp(1, &s5));
+    s5.pos = 512;
+
+    // Every billed buffer in Step-5 invalidates the stamp:
+    try testing.expect(pointRequestStamp(2, &s5).? != base_s5);
+    s5.state[0].sliding.v_bf16 = arr_a;
+    try testing.expect(pointRequestStamp(1, &s5).? != base_s5);
+    s5.state[0].sliding.v_bf16 = null;
+    s5.state[1].dsa.kv_bf16 = .{ .n = 1, .cap = 1024, .bufs = .{ .{ .array = arr_a }, .{} } };
+    try testing.expect(pointRequestStamp(1, &s5).? != base_s5);
+    s5.state[1].dsa.kv_bf16 = null;
+    s5.state[1].dsa.summary_init = true;
+    s5.state[1].dsa.summary = .{ .n = 1, .cap = 128, .bufs = .{ .{ .array = arr_a }, .{} } };
+    try testing.expect(pointRequestStamp(1, &s5).? != base_s5);
+    s5.state[1].dsa.summary_init = false;
+    s5.state[1].dsa.pending_z_buf = arr_a;
+    try testing.expect(pointRequestStamp(1, &s5).? != base_s5);
+    s5.state[1].dsa.pending_z_buf = null;
+    // Non-[0][0] mark_fixed and point_fixed slots (e.g. DSA slots[7]/slots[8]).
+    s5.mark_fixed[1][8] = arr_a;
+    try testing.expect(pointRequestStamp(1, &s5).? != base_s5);
+    s5.mark_fixed[1][8] = null;
+    s5.point_fixed[1][1][7] = arr_a;
+    try testing.expect(pointRequestStamp(1, &s5).? != base_s5);
+    s5.point_fixed[1][1][7] = null;
+    // MTP layer state, mark_kv, and tail_h.
+    s5.mtp_state.num_layers = 1;
+    const mtp_base = pointRequestStamp(1, &s5).?;
+    try testing.expect(mtp_base != base_s5);
+    s5.mtp_state.layers[0].sliding.k_bf16 = arr_a;
+    try testing.expect(pointRequestStamp(1, &s5).? != mtp_base);
+    s5.mtp_state.layers[0].sliding.k_bf16 = null;
+    s5.mtp_state.mark_kv[0][5] = arr_b;
+    try testing.expect(pointRequestStamp(1, &s5).? != mtp_base);
+    s5.mtp_state.mark_kv[0][5] = null;
+    s5.mtp_state.num_layers = 0;
+    s5.logits_fixed[1] = arr_a;
+    const s_log_a = pointRequestStamp(1, &s5).?;
+    try testing.expect(s_log_a != base_s5);
+    s5.logits_fixed[1] = arr_b;
+    try testing.expect(pointRequestStamp(1, &s5).? != s_log_a);
+
+    // 2. Hy4-Flash shaped request (struct LayerState + point_hidden + picks_fixed[l][1] + last_picks).
+    const MockPicks = struct { rows: DummyArr, keep: DummyArr };
+    const MockHy4Layer = struct {
+        c: ?DummyArr = null,
+        c_scales: ?DummyArr = null,
+        c_biases: ?DummyArr = null,
+        k_pe: ?DummyArr = null,
+        open_buf: ?DummyArr = null,
+        rows: ?DummyStore = null,
+        pooled: ?DummyStore = null,
+    };
+    const MockHy4Model = struct { config: struct { layers: usize = 2 } = .{} };
+    const MockHy4Req = struct {
+        model: ?*const MockHy4Model = null,
+        reach: usize = 1024,
+        pos: usize = 128,
+        epoch: u64 = 1,
+        version: u64 = 0,
+        point_takes: u32 = 0,
+        seat: ?u8 = null,
+        kv: trunk.KVQuantConfig = .dense,
+        state: [2]MockHy4Layer = @splat(.{}),
+        logits_fixed: [2]?DummyArr = .{ null, null },
+        last_hidden: ?DummyArr = null,
+        hidden_fixed: ?DummyArr = null,
+        mark_hidden: ?DummyArr = null,
+        rows_streams: ?DummyArr = null,
+        mark_fixed: [2][4]?DummyArr = @splat(@splat(null)),
+        point_fixed: [2][2][4]?DummyArr = @splat(@splat(@splat(null))),
+        point_hidden: [2]?DummyArr = .{ null, null },
+        last_picks: [2]?MockPicks = .{ null, null },
+        key_journal: [2]?DummyArr = .{ null, null },
+        picks_rows: [2][2]?DummyArr = @splat(.{ null, null }),
+        picks_fixed: [2][2]?DummyArr = @splat(.{ null, null }),
+    };
+    const hy4_m: MockHy4Model = .{};
+    var h4: MockHy4Req = .{ .model = &hy4_m };
+    const base_h4 = pointRequestStamp(9, &h4) orelse return error.TestUnexpectedResult;
+    // Steady-state decode (`pos` & `version` advance) -> identical stamp.
+    h4.pos = 900;
+    h4.version += 42;
+    try testing.expectEqual(@as(?u64, base_h4), pointRequestStamp(9, &h4));
+    // Hy4-specific billed buffers all invalidate the stamp:
+    h4.state[1].pooled = .{ .n = 1, .cap = 64, .bufs = .{ .{ .array = arr_a }, .{} } };
+    try testing.expect(pointRequestStamp(9, &h4).? != base_h4);
+    h4.state[1].pooled = null;
+    h4.point_hidden[1] = arr_a;
+    try testing.expect(pointRequestStamp(9, &h4).? != base_h4);
+    h4.point_hidden[1] = null;
+    h4.picks_fixed[1][1] = arr_b;
+    try testing.expect(pointRequestStamp(9, &h4).? != base_h4);
+    h4.picks_fixed[1][1] = null;
+    h4.last_picks[1] = .{ .rows = arr_a, .keep = arr_b };
+    try testing.expect(pointRequestStamp(9, &h4).? != base_h4);
+    h4.last_picks[1] = null;
+    h4.mark_fixed[1][3] = arr_a;
+    try testing.expect(pointRequestStamp(9, &h4).? != base_h4);
 }

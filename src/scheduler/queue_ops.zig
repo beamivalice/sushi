@@ -983,8 +983,83 @@ inline fn mixU64(h: *u64, v: u64) void {
     h.* ^= h.* >> 30;
 }
 
+inline fn arrCtx(a: anytype) u64 {
+    return @intCast(@intFromPtr(a.ctx));
+}
+
 inline fn optArrCtx(opt: anytype) u64 {
-    return if (opt) |a| @intCast(@intFromPtr(a.ctx)) else 0;
+    return if (opt) |a| arrCtx(a) else 0;
+}
+
+fn mixStore(h: *u64, maybe_store: anytype) void {
+    const T = @TypeOf(maybe_store);
+    const st = if (comptime @typeInfo(T) == .optional)
+        (maybe_store orelse {
+            mixU64(h, 0);
+            return;
+        })
+    else
+        maybe_store;
+    mixU64(h, @intCast(st.n));
+    mixU64(h, @intCast(st.cap));
+    for (st.bufs[0..st.n]) |b| mixU64(h, arrCtx(b.array));
+}
+
+fn mixLayerState(h: *u64, st: anytype) void {
+    const S = @TypeOf(st.*);
+    switch (@typeInfo(S)) {
+        .@"union" => {
+            switch (st.*) {
+                .sliding => |*sl| {
+                    mixU64(h, 1);
+                    inline for (.{ sl.k_bf16, sl.v_bf16, sl.k_q, sl.k_s, sl.k_b, sl.v_q, sl.v_s, sl.v_b }) |opt| {
+                        mixU64(h, optArrCtx(opt));
+                    }
+                },
+                .dsa => |*d| {
+                    mixU64(h, 2);
+                    mixStore(h, d.kv_bf16);
+                    mixStore(h, d.k_qstore);
+                    mixStore(h, d.v_qstore);
+                    mixU64(h, @intFromBool(d.summary_init));
+                    if (d.summary_init and d.summary.cap > 0) {
+                        mixU64(h, @intCast(d.summary.cap));
+                        mixU64(h, arrCtx(d.summary.bufs[0].array));
+                    }
+                    mixU64(h, optArrCtx(d.pending_k_buf));
+                    mixU64(h, optArrCtx(d.pending_z_buf));
+                },
+            }
+        },
+        .@"struct" => {
+            inline for (.{ "c", "c_scales", "c_biases", "k_pe", "open_buf" }) |fname| {
+                if (comptime @hasField(S, fname)) mixU64(h, optArrCtx(@field(st.*, fname)));
+            }
+            if (comptime @hasField(S, "rows")) mixStore(h, st.rows);
+            if (comptime @hasField(S, "pooled")) mixStore(h, st.pooled);
+        },
+        else => {},
+    }
+}
+
+fn mixPointRows(h: *u64, rows: anytype) void {
+    for (rows) |*row| {
+        for (row) |opt| mixU64(h, optArrCtx(opt));
+    }
+}
+
+fn requestLayerCount(r: anytype) usize {
+    const R = @TypeOf(r.*);
+    if (comptime @hasField(R, "model")) {
+        if (r.model) |m| {
+            const Cfg = @TypeOf(m.config);
+            if (comptime @hasField(Cfg, "num_hidden_layers")) return m.config.num_hidden_layers;
+            if (comptime @hasField(Cfg, "layers")) return m.config.layers;
+        }
+    }
+    if (comptime @hasField(R, "num_layers")) return r.num_layers;
+    if (comptime @hasField(R, "state")) return r.state.len;
+    return 0;
 }
 
 pub fn pointRequestStamp(request_id: u64, r: anytype) ?u64 {
@@ -994,18 +1069,18 @@ pub fn pointRequestStamp(request_id: u64, r: anytype) ?u64 {
         @hasField(R, "reach") and
         @hasField(R, "pos") and
         @hasField(R, "epoch") and
-        @hasField(R, "version") and
         @hasField(R, "point_takes") and
         @hasField(R, "logits_fixed")))
     {
         return null;
     }
     if (r.reach == 0 or r.pos > r.reach) return null;
+    const layers = requestLayerCount(r);
     var h: u64 = 0x517cc1b727220a95;
     mixU64(&h, request_id);
+    mixU64(&h, @intCast(layers));
     mixU64(&h, @intCast(r.reach));
     mixU64(&h, r.epoch);
-    mixU64(&h, r.version);
     mixU64(&h, r.point_takes);
     if (comptime @hasField(R, "model")) {
         mixU64(&h, if (r.model) |m| @intCast(@intFromPtr(m)) else 0);
@@ -1013,16 +1088,13 @@ pub fn pointRequestStamp(request_id: u64, r: anytype) ?u64 {
     if (comptime @hasField(R, "seat")) {
         mixU64(&h, if (r.seat) |st| @as(u64, st) + 1 else 0);
     }
-    if (comptime @hasField(R, "num_layers")) {
-        mixU64(&h, @intCast(r.num_layers));
-    }
-    if (comptime @hasField(R, "marked")) {
-        mixU64(&h, @intFromBool(r.marked));
-    }
     if (comptime @hasField(R, "kv")) {
         mixU64(&h, @intFromEnum(r.kv.scheme));
         mixU64(&h, r.kv.bits);
         mixU64(&h, r.kv.group_size);
+    }
+    if (comptime @hasField(R, "state")) {
+        for (r.state[0..@min(layers, r.state.len)]) |*st| mixLayerState(&h, st);
     }
     for (r.logits_fixed) |opt| mixU64(&h, optArrCtx(opt));
     if (comptime @hasField(R, "last_hidden")) mixU64(&h, optArrCtx(r.last_hidden));
@@ -1031,32 +1103,35 @@ pub fn pointRequestStamp(request_id: u64, r: anytype) ?u64 {
     if (comptime @hasField(R, "mark_hidden")) mixU64(&h, optArrCtx(r.mark_hidden));
     if (comptime @hasField(R, "rows_streams")) mixU64(&h, optArrCtx(r.rows_streams));
     if (comptime @hasField(R, "mark_fixed")) {
-        if (r.mark_fixed.len > 0 and r.mark_fixed[0].len > 0) mixU64(&h, optArrCtx(r.mark_fixed[0][0]));
+        mixPointRows(&h, r.mark_fixed[0..@min(layers, r.mark_fixed.len)]);
     }
     for (&r.point_fixed) |*pf| {
-        if (pf.len > 0 and pf[0].len > 0) mixU64(&h, optArrCtx(pf[0][0]));
+        mixPointRows(&h, pf[0..@min(layers, pf.len)]);
+    }
+    if (comptime @hasField(R, "point_hidden")) {
+        for (r.point_hidden) |opt| mixU64(&h, optArrCtx(opt));
     }
     if (comptime @hasField(R, "mtp_state")) {
-        mixU64(&h, @intCast(r.mtp_state.num_layers));
-        for (0..r.mtp_state.num_layers) |k| {
+        const mtp_n = @min(r.mtp_state.num_layers, r.mtp_state.layers.len);
+        mixU64(&h, @intCast(mtp_n));
+        for (0..mtp_n) |k| {
+            mixLayerState(&h, &r.mtp_state.layers[k]);
             mixU64(&h, optArrCtx(r.mtp_state.tail_h[k]));
             mixU64(&h, optArrCtx(r.mtp_state.mark_tail_h[k]));
             for (r.mtp_state.mark_kv[k]) |opt| mixU64(&h, optArrCtx(opt));
         }
     }
     if (comptime @hasField(R, "last_picks") and @hasField(R, "key_journal") and @hasField(R, "picks_rows") and @hasField(R, "picks_fixed")) {
-        const layers: usize = if (r.model) |m| m.config.layers else r.last_picks.len;
         for (0..@min(layers, r.last_picks.len)) |l| {
             if (r.last_picks[l]) |pk| {
-                mixU64(&h, @intCast(@intFromPtr(pk.rows.ctx)));
-                mixU64(&h, @intCast(@intFromPtr(pk.keep.ctx)));
+                mixU64(&h, arrCtx(pk.rows));
+                mixU64(&h, arrCtx(pk.keep));
             } else {
                 mixU64(&h, 0);
             }
             mixU64(&h, optArrCtx(r.key_journal[l]));
-            mixU64(&h, optArrCtx(r.picks_rows[l][0]));
-            mixU64(&h, optArrCtx(r.picks_rows[l][1]));
-            mixU64(&h, optArrCtx(r.picks_fixed[l][0]));
+            for (r.picks_rows[l]) |opt| mixU64(&h, optArrCtx(opt));
+            for (r.picks_fixed[l]) |opt| mixU64(&h, optArrCtx(opt));
         }
     }
     return h | 1;
