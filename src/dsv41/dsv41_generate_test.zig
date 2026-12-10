@@ -7412,7 +7412,11 @@ test "dsv41 engine: a full stage block found in history verifies its continuatio
         if (case.shallow) {
             gen.drafter_policy.cost = .{ .plain_ms = 15, .step_ms = 3.3, .draft_ms = 2.7 };
             gen.drafter_policy.calib = .{ .hit = @splat(400), .seen = @splat(1000) };
-        } else gen.drafter_policy.calib.hit = @splat(1000);
+            gen.drafter_policy.calib_tail = gen.drafter_policy.calib;
+        } else {
+            gen.drafter_policy.calib.hit = @splat(1000);
+            gen.drafter_policy.calib_tail.hit = @splat(1000);
+        }
         const result = (try spec_dispatch.nextDrafterRound(&gen, a)).?;
         defer a.free(result.tokens);
         try testing.expectEqual(@as(u32, 0), gen.drafter_stats.copy_rounds);

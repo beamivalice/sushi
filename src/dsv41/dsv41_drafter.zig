@@ -39,9 +39,13 @@ pub fn stageBlock(xfm: *const Trunk) u32 {
     return if (dsv41_state.modelOf(xfm)) |m| m.cfg.dspark.block else drafter_rows.default_block;
 }
 
-/// Resident DeepSeek-V4.1 STQ marginal verify cost is ~1.8–2.5 ms/row on M5 Ultra (vs 9 ms streamed prior);
+/// Resident DeepSeek-V4.1 STQ marginal verify cost scales down with TP world size on M5 Ultra
+/// (TP1: ~2.5 ms/row; TP2: ~1.2 ms/row; TP4: ~0.65 ms/row vs 9 ms streamed prior);
 /// keep `drafter_rows.Cost`'s default priors when experts stream from SSD.
 pub fn soloCostPriors(xfm: *const Trunk) ?drafter_rows.CostPriors {
     if (!xfm.config.expert_resident) return null;
+    const world: u32 = if (dsv41_state.modelOf(xfm)) |m| (if (m.head_plan) |pl| pl.size else 1) else 1;
+    if (world >= 4) return .{ .plain_ms = 11.5, .step_ms = 0.65, .draft_ms = 1.4 };
+    if (world >= 2) return .{ .plain_ms = 16.0, .step_ms = 1.2, .draft_ms = 2.0 };
     return .{ .plain_ms = 24, .step_ms = 2.5, .draft_ms = 3.0 };
 }

@@ -237,7 +237,7 @@ pub const Model = struct {
     lookup_ablation: ?@import("../ablation.zig").Active = null,
     profile_registry: ?*const @import("../ablation.zig").Registry = null,
     adaptive_tp: bool = false,
-    adaptive_modes: ?struct { ctx: *anyopaque, full_inter: u32, release: *const fn (*Model) void } = null,
+    adaptive_modes: ?struct { ctx: *anyopaque, full_inter: u32, full_markov_head: A = none, release: *const fn (*Model) void } = null,
     act: mlx.mlx_dtype,
     qat_on: bool,
     embed: Embed,

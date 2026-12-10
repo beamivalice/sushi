@@ -118,10 +118,14 @@ pub const Calibration = struct {
     }
 };
 
-/// Identity-prior confidence calibration: 30 pseudo-counts per bin prevent 1-2 early misses
-/// from pushing calibrated confidence below the gain cutoff and starving recovery.
+/// Offset 0 (`d1`) starts at its raw confidence with a 30-count prior so short runs don't over-react to noise.
 pub fn identityCalibration() Calibration {
     return .{ .identity_prior = true, .seen = @splat(30) };
+}
+
+/// Offsets `k >= 1` (`d2..`) calibrate separately from `k == 0` with an unbiased 24-count prior.
+pub fn tailCalibration() Calibration {
+    return .{ .identity_prior = true, .seen = @splat(24) };
 }
 
 /// Rows for a tree of drafts in the order taken (`parents[k]` is a draft index before k, or -1 under t1; `conf[k]`
@@ -197,6 +201,7 @@ pub const SoloPolicy = struct {
     rung_low_streak: u8 = 0,
     gate: cost_model.EpisodeGate = cost_model.EpisodeGate.init(gate_cfg),
     calib: Calibration = identityCalibration(),
+    calib_tail: Calibration = tailCalibration(),
     cost: cost_model.SoloCost = .{},
     group_prior_hits: f32 = group_prior_init,
     group_prior_trials: f32 = 1.0,
@@ -261,7 +266,9 @@ pub const SoloPolicy = struct {
             const r = @min(self.draft_rung, top);
             return if (r >= top) null else draft_ladder[r];
         }
-        return if (self.low_stages == 3) short_drafts else null;
+        // Only clamp a default-width block when drafting is a sizable share of a plain step; fast
+        // resident/TP drafters save negligible time while trapping verify width at <= 3 rows.
+        return if (self.low_stages == 3 and self.cost.draft_ms >= 0.20 * self.cost.plain_ms) short_drafts else null;
     }
 
     pub fn draftCap(self: *const SoloPolicy, diag: spec_types.Diag, forced: ?usize, block_drafts: u32, rem_tokens: ?u32) ?u32 {
@@ -282,20 +289,32 @@ pub const SoloPolicy = struct {
     pub fn rows(self: *const SoloPolicy, conf: []const f32) u32 {
         var p: [MAX_DRAFTS]f32 = undefined;
         const n = @min(conf.len, p.len);
-        for (conf[0..n], p[0..n]) |c, *o| o.* = self.calib.probability(sigmoidF32(c));
+        for (conf[0..n], p[0..n], 0..) |c, *o, k| {
+            const cal = if (k == 0) &self.calib else &self.calib_tail;
+            o.* = cal.probability(sigmoidF32(c));
+        }
         const costs = self.cost.costs();
         const chosen = chooseRows(p[0..@min(n, self.range.max_rows - 1)], &costs).rows;
         return std.math.clamp(chosen, self.range.min_rows, self.range.max_rows);
+    }
+
+    fn observeCalib(self: *SoloPolicy, p: []const f32, drafts: u32, accepted: u32) void {
+        const m: usize = @min(@min(drafts, p.len), MAX_DRAFTS);
+        for (0..m) |k| {
+            if (k > accepted) break;
+            const cal = if (k == 0) &self.calib else &self.calib_tail;
+            cal.observe(p[k], k < accepted);
+        }
     }
 
     pub fn observeRound(self: *SoloPolicy, conf: []const f32, verified: u32, accepted: u32, draft_ms: f32, verify_ms: f32) void {
         var p: [MAX_DRAFTS]f32 = undefined;
         const n = @min(conf.len, p.len);
         for (conf[0..n], p[0..n]) |c, *o| o.* = sigmoidF32(c);
-        self.low_stages = if (accepted < short_drafts) self.low_stages +| 1 else 0;
+        self.low_stages = if (accepted == 0) self.low_stages +| 1 else 0;
         const stage_accepted: u32 = @min(accepted, @as(u32, @intCast(n)));
         self.updateDraftLadder(stage_accepted);
-        self.calib.observeRound(p[0..n], verified - 1, accepted);
+        self.observeCalib(p[0..n], verified -| 1, accepted);
         self.cost.observeRound(verified, verify_ms, draft_ms);
         const round_ms: f32 = draft_ms + verify_ms;
         self.gate.observeRoundWithRef(round_ms, 1 + accepted, self.cost.plain_ms);
@@ -305,10 +324,10 @@ pub const SoloPolicy = struct {
         var p: [MAX_DRAFTS]f32 = undefined;
         const n = @min(conf.len, p.len);
         for (conf[0..n], p[0..n]) |c, *o| o.* = sigmoidF32(c);
-        self.low_stages = if (accepted < short_drafts) self.low_stages +| 1 else 0;
+        self.low_stages = if (accepted == 0) self.low_stages +| 1 else 0;
         const stage_accepted: u32 = @min(accepted, @as(u32, @intCast(n)));
         self.updateDraftLadder(stage_accepted);
-        if (verified > 1) self.calib.observeRound(p[0..n], verified - 1, accepted);
+        if (verified > 1) self.observeCalib(p[0..n], verified - 1, accepted);
     }
 
     pub fn observeGroupPrior(self: *SoloPolicy, hits: f32, trials: f32) void {
@@ -324,13 +343,30 @@ pub const SoloPolicy = struct {
     }
 
     pub fn observePlain(self: *SoloPolicy, ms: f32) void {
+        const was_probe = self.gate.mode == .probe;
         self.cost.observePlain(ms);
         self.gate.observePlain(ms);
+        if (was_probe and self.gate.mode != .probe) self.syncPlainFromProbe();
     }
 
     pub fn observePipelinedPlain(self: *SoloPolicy, ms: f32) void {
+        const was_probe = self.gate.mode == .probe;
         self.cost.observePipelinedPlain(ms);
         self.gate.observePlain(ms);
+        if (was_probe and self.gate.mode != .probe) self.syncPlainFromProbe();
+    }
+
+    /// When a serial probe finishes above a stale `plain_ms` prior (e.g. long context), snap `plain_ms`
+    /// up to the probe mean and clear pre-probe `step_ms` inflation before subsequent verifies price it.
+    fn syncPlainFromProbe(self: *SoloPolicy) void {
+        const serial_f64 = self.gate.serial_ms orelse return;
+        if (!std.math.isFinite(serial_f64) or serial_f64 <= 0) return;
+        const serial: f32 = @min(@as(f32, @floatCast(serial_f64)), self.cost.plain_ms * 8.0);
+        if (serial > self.cost.plain_ms) {
+            const jumped = serial > self.cost.plain_ms * 1.10;
+            self.cost.plain_ms = serial;
+            if (jumped) self.cost.step_ms = @min(self.cost.step_ms, self.cost.prior);
+        }
     }
 
     pub fn nextIsPlainAfter(self: *const SoloPolicy, steps: u32) bool {
