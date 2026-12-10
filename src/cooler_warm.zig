@@ -77,6 +77,12 @@ pub fn warmSpliceNeeded(c: *const @import("model.zig").ModelConfig) bool {
     return c.keeps_tower and c.image_token_id != 0;
 }
 
+/// The checkpoint stride `warmServed`'s longest request and `warmMarker` use: the load's resolved launch stride,
+/// 0 when both RAM and disk prefix-cache tiers are off so `warmServed` never captures unbilled SSM checkpoints.
+pub fn warmCheckpointStride(c: *const @import("model.zig").ModelConfig) u32 {
+    return bills_policy.launchCheckpointStride(c);
+}
+
 /// What the served warm's requests are made of, as the key of its manifest marker: the manifest's scope (the pack, and
 /// what selects its kernels), the widths, the KV scheme, the drafter and the MTP settings its rounds read (lookup, the
 /// context ceiling, the depth bounds), the bill of its widest request (which reads the whole config), whether a logit
@@ -102,7 +108,7 @@ pub fn warmMarker(scope: [16]u8, c: *const @import("model.zig").ModelConfig, dra
         d.addInt("mtp max depth", depth.max);
     }
     d.addInt("bill", bills.warmRequestBill(c, if (kv.scheme == .off) 16 else kv.bits, chunk, drafter != null));
-    d.addInt("checkpoint stride", @import("server_state.zig").ssm_checkpoint_stride);
+    d.addInt("checkpoint stride", warmCheckpointStride(c));
     d.addInt("indexer budget", c.indexer_budget);
     d.addInt("vocab", c.vocab_size);
     d.addInt("image", @intFromBool(warmImageNeeded(c)));
@@ -308,7 +314,7 @@ pub fn warmServed(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, drafter: ?gener
         // sweep needs 96 reply tokens, keep the full `longest`-token billed prefill (preserving `WarmOverBill` peak
         // working-set measurement and checkpoints) with 8 reply tokens instead of `WARM_REPLY_TOKENS` (96).
         const longest_reply: u32 = if (dry_covered and spec.drafter == null) 8 else bills_policy.WARM_REPLY_TOKENS;
-        const ran = request(io, a, xfm, ids[0..longest], spec, .{ .temperature = 0 }, longest_reply, @import("server_state.zig").ssm_checkpoint_stride);
+        const ran = request(io, a, xfm, ids[0..longest], spec, .{ .temperature = 0 }, longest_reply, warmCheckpointStride(c));
         mlx.engine.close();
         const asked = mlx.engine.poolPeak(.process) -| in_use0;
         const held = mlx.engine.poolHeldPeak(.process) -| held0;
@@ -1271,4 +1277,62 @@ test "cooler warm: warmMarker ignores expert cache/SSD budgets and gates joined/
     try t.expect(warmImageNeeded(&vis));
     try t.expect(warmSpliceNeeded(&vis));
     try t.expect(!std.mem.eql(u8, &m0, &warmMarker(scope, &vis, null, 2048, 2048, 2048, kv, false)));
+}
+
+test "cooler warm: warmCheckpointStride and warmMarker follow launchCheckpointStride when prefix caches are off" {
+    const t = std.testing;
+    const server_state = @import("server_state.zig");
+    const saved_stride = server_state.ssm_checkpoint_stride;
+    defer server_state.ssm_checkpoint_stride = saved_stride;
+    server_state.ssm_checkpoint_stride = 8192;
+
+    const kv = trunk_mod.KVQuantConfig.dense;
+    const scope: [16]u8 = @splat('9');
+
+    var base: @import("model.zig").ModelConfig = .{
+        .model_type = "qwen4_moe",
+        .vocab_size = 248320,
+        .num_hidden_layers = 40,
+        .full_attention_interval = 4,
+        .linear_num_key_heads = 16,
+        .linear_num_value_heads = 32,
+        .linear_key_head_dim = 128,
+        .linear_value_head_dim = 128,
+        .linear_conv_kernel_dim = 4,
+        .gdn_state_f32 = true,
+        .prefix_cache = .{
+            .stamped = true,
+            .plan = .{
+                .disk = .{ .mode = .off, .bytes = 0, .source = .flag },
+                .ram = .{ .enabled = false, .bytes = 0, .source = .flag },
+            },
+        },
+    };
+
+    // Both tiers off: warm must pass stride 0 even when raw `server_state.ssm_checkpoint_stride > 0`.
+    try t.expectEqual(@as(u32, 0), warmCheckpointStride(&base));
+    const m_off = warmMarker(scope, &base, null, 4096, 4096, 4097, kv, false);
+
+    // Changing raw `ssm_checkpoint_stride` while both tiers are off must not move the stride or marker.
+    server_state.ssm_checkpoint_stride = 4096;
+    try t.expectEqual(@as(u32, 0), warmCheckpointStride(&base));
+    try t.expectEqualSlices(u8, &m_off, &warmMarker(scope, &base, null, 4096, 4096, 4097, kv, false));
+    server_state.ssm_checkpoint_stride = 8192;
+
+    // Disk declined with RAM off also resolves to stride 0.
+    var declined = base;
+    declined.prefix_cache.plan.disk = .{ .mode = .cap, .bytes = 20 << 30, .source = .flag };
+    declined.prefix_cache.disk_declined = true;
+    try t.expectEqual(@as(u32, 0), warmCheckpointStride(&declined));
+
+    // Enabling RAM or disk tier restores the launch checkpoint stride and distinguishes `warmMarker`.
+    var ram_on = base;
+    ram_on.prefix_cache.plan.ram = .{ .enabled = true, .bytes = 2 << 30, .source = .flag };
+    try t.expectEqual(@as(u32, 8192), warmCheckpointStride(&ram_on));
+    try t.expect(!std.mem.eql(u8, &m_off, &warmMarker(scope, &ram_on, null, 4096, 4096, 4097, kv, false)));
+
+    var disk_on = base;
+    disk_on.prefix_cache.plan.disk = .{ .mode = .cap, .bytes = 20 << 30, .source = .flag };
+    try t.expectEqual(@as(u32, 8192), warmCheckpointStride(&disk_on));
+    try t.expect(!std.mem.eql(u8, &m_off, &warmMarker(scope, &disk_on, null, 4096, 4096, 4097, kv, false)));
 }
