@@ -2041,3 +2041,141 @@ test "R5C-09: bare parallel <function=...> calls without <tool_call> wrapper mus
     try testing.expectEqualStrings("write", nested_calls[0].name);
     try testing.expectEqualStrings("read", nested_calls[1].name);
 }
+
+test "TC2 parity: tag_dispatch JsonCloserCursor handles K=100 closers in strings, fallback </tool_action>, and 32 KiB JSON payloads" {
+    const a = testing.allocator;
+
+    // 1. Exact closer with K=100 embedded `</tool_call>` inside JSON string values + 32 KiB payload.
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        try buf.appendSlice(a, "<tool_call>{\"name\":\"edit\",\"arguments\":{\"edits\":[");
+        for (0..100) |k| {
+            if (k > 0) try buf.append(a, ',');
+            try buf.appendSlice(a, "{\"oldText\":\"a </tool_call> b\",\"newText\":\"");
+            try buf.appendNTimes(a, 'x', 280);
+            try buf.appendSlice(a, "\"}");
+        }
+        try buf.appendSlice(a, "]}}</tool_call>");
+
+        const calls = (try parseToolCalls(a, buf.items)) orelse return error.MissingCall;
+        defer tool_syntax.freeParsedCalls(calls);
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expectEqualStrings("edit", calls[0].name);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, calls[0].arguments, .{});
+        defer parsed.deinit();
+        try testing.expectEqual(@as(usize, 100), parsed.value.object.get("edits").?.array.items.len);
+        try testing.expectEqualStrings(
+            "a </tool_call> b",
+            parsed.value.object.get("edits").?.array.items[99].object.get("oldText").?.string,
+        );
+    }
+
+    // 2. Hallucinated fallback closer (`</tool_action>`) with embedded `</tool_action>` inside strings.
+    {
+        const raw = "<tool_call>{\"name\":\"write\",\"arguments\":{\"c\":\"inner </tool_action> text\"}}</tool_action>";
+        const calls = (try parseToolCalls(a, raw)) orelse return error.MissingCall;
+        defer tool_syntax.freeParsedCalls(calls);
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expectEqualStrings("write", calls[0].name);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, calls[0].arguments, .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings("inner </tool_action> text", parsed.value.object.get("c").?.string);
+    }
+}
+
+test "TC3 parity: parseDsmlToolCalls monotonic cursors and StringArrayHashMap dedup preserve exact order, 32 KiB payload, and truncation" {
+    const a = testing.allocator;
+    const dsml = "\u{ff5c}DSML\u{ff5c}";
+
+    // 1. K=80 short params + duplicate key (last-wins keeping first-seen order) + string="false" JSON + 32 KiB content.
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        try buf.appendSlice(a, "<" ++ dsml ++ "invoke name=\"write_file\">");
+        try buf.appendSlice(a, "<" ++ dsml ++ "parameter name=\"first\" string=\"true\">v_old</" ++ dsml ++ "parameter>");
+        try buf.appendSlice(a, "<" ++ dsml ++ "parameter name=\"count\" string=\"false\">42</" ++ dsml ++ "parameter>");
+        for (0..80) |k| {
+            try buf.print(a, "<" ++ dsml ++ "parameter name=\"p{d}\" string=\"true\">v{d}</" ++ dsml ++ "parameter>", .{ k, k });
+        }
+        // Duplicate of `first` after 80 params: must update value to "v_new" while staying at slot 0!
+        try buf.appendSlice(a, "<" ++ dsml ++ "parameter name=\"first\" string=\"true\">v_new</" ++ dsml ++ "parameter>");
+        try buf.appendSlice(a, "<" ++ dsml ++ "parameter name=\"content\" string=\"true\">");
+        try buf.appendSlice(a, "fake </" ++ dsml ++ "invoke> inside value ");
+        try buf.appendNTimes(a, 'Z', 32 * 1024);
+        try buf.appendSlice(a, "</" ++ dsml ++ "parameter></" ++ dsml ++ "invoke>");
+        // Second call with dropped invoke-close followed by third call (tests cached invoke_cur handoff).
+        try buf.appendSlice(a, "<" ++ dsml ++ "invoke name=\"second\"><" ++ dsml ++ "parameter name=\"a\" string=\"true\">1</" ++ dsml ++ "parameter>");
+        try buf.appendSlice(a, "<" ++ dsml ++ "invoke name=\"third\"><" ++ dsml ++ "parameter name=\"b\" string=\"true\">2</" ++ dsml ++ "parameter></" ++ dsml ++ "invoke>");
+
+        const calls = (try parseToolCallsAs(.text, a, buf.items, .dsml)) orelse return error.MissingCall;
+        defer tool_syntax.freeParsedCalls(calls);
+        try testing.expectEqual(@as(usize, 3), calls.len);
+        try testing.expectEqualStrings("write_file", calls[0].name);
+        try testing.expect(std.mem.startsWith(u8, calls[0].arguments, "{\"first\":\"v_new\",\"count\":42,"));
+        try testing.expectEqualStrings("second", calls[1].name);
+        try testing.expectEqualStrings("{\"a\":\"1\"}", calls[1].arguments);
+        try testing.expectEqualStrings("third", calls[2].name);
+        try testing.expectEqualStrings("{\"b\":\"2\"}", calls[2].arguments);
+    }
+
+    // 2. Truncated DSML call: ships completed params, drops unterminated final value.
+    {
+        var trunc: std.ArrayList(u8) = .empty;
+        defer trunc.deinit(a);
+        try trunc.appendSlice(a, "<" ++ dsml ++ "invoke name=\"write_file\">");
+        try trunc.appendSlice(a, "<" ++ dsml ++ "parameter name=\"path\" string=\"true\">a.zig</" ++ dsml ++ "parameter>");
+        try trunc.appendSlice(a, "<" ++ dsml ++ "parameter name=\"content\" string=\"true\">");
+        try trunc.appendNTimes(a, 'q', 32 * 1024);
+
+        const calls = (try parseToolCallsAs(.text, a, trunc.items, .dsml)) orelse return error.MissingCall;
+        defer tool_syntax.freeParsedCalls(calls);
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expectEqualStrings("write_file", calls[0].name);
+        try testing.expectEqualStrings("{\"path\":\"a.zig\"}", calls[0].arguments);
+    }
+}
+
+test "TC4 parity: parseArgKeyToolCalls cached call_end and clamped earliestIndexOfAny handle closed, truncated, doubled-key, and 32 KiB payloads" {
+    const a = testing.allocator;
+
+    // 1. K=80 arg_key pairs + doubled opener + mangled </arg_value> key closer + literal </tool_call> inside value + 32 KiB final value.
+    for ([_]bool{ true, false }) |closed| {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        try buf.appendSlice(a, "<tool_call>write_file");
+        try buf.appendSlice(a, "<arg_key><arg_key>path</arg_key><arg_value>out.zig</arg_value>");
+        try buf.appendSlice(a, "<arg_key>mangled</arg_value><arg_value>a </tool_call> b</arg_value>");
+        for (0..80) |k| {
+            try buf.print(a, "<arg_key>k{d}</arg_key><arg_value>v{d}</arg_value>", .{ k, k });
+        }
+        // Duplicate key (first-wins in arg_key).
+        try buf.appendSlice(a, "<arg_key>path</arg_key><arg_value>ignored.zig</arg_value>");
+        try buf.appendSlice(a, "<arg_key>content</arg_key><arg_value>");
+        try buf.appendNTimes(a, 'w', 32 * 1024);
+        if (closed) {
+            try buf.appendSlice(a, "</arg_value></tool_call><tool_call>ping</tool_call>");
+        }
+
+        const calls = (try parseToolCallsAs(.text, a, buf.items, .arg_key)) orelse return error.MissingCall;
+        defer tool_syntax.freeParsedCalls(calls);
+        if (closed) {
+            try testing.expectEqual(@as(usize, 2), calls.len);
+            try testing.expectEqualStrings("ping", calls[1].name);
+            try testing.expectEqualStrings("{}", calls[1].arguments);
+        } else {
+            try testing.expectEqual(@as(usize, 1), calls.len);
+        }
+        try testing.expectEqualStrings("write_file", calls[0].name);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, calls[0].arguments, .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings("out.zig", parsed.value.object.get("path").?.string);
+        try testing.expectEqualStrings("a </tool_call> b", parsed.value.object.get("mangled").?.string);
+        try testing.expectEqualStrings("v79", parsed.value.object.get("k79").?.string);
+        if (closed) {
+            try testing.expectEqual(@as(usize, 32 * 1024), parsed.value.object.get("content").?.string.len);
+        } else {
+            try testing.expect(parsed.value.object.get("content") == null);
+        }
+    }
+}

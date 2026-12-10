@@ -2,6 +2,7 @@
 //! here once, by the served dialect's own value ends (`tool_syntax.closerValueEnd`), so the open-call finder
 //! and every think-tag pass agree on which text is structure and which is a call's payload.
 const std = @import("std");
+const builtin = @import("builtin");
 const reply_tags = @import("reply_tags.zig");
 const tool_syntax = @import("tool_syntax.zig");
 const charge = reply_tags.charge;
@@ -9,6 +10,13 @@ const Next = reply_tags.Next;
 const Spans = reply_tags.Spans;
 const BARE_INVOKE = tool_syntax.BARE_INVOKE;
 const FUNCTION_CALLS_TAG = tool_syntax.FUNCTION_CALLS_TAG;
+
+const V16 = @Vector(16, u8);
+
+inline fn maskOf16(v: @Vector(16, bool)) u16 {
+    const raw: u16 = @bitCast(v);
+    return if (comptime builtin.cpu.arch.endian() == .big) @bitReverse(raw) else raw;
+}
 
 /// One call dialect: the openers that may start a call, the closers that end it, and for a dialect whose opener
 /// alone is prose, what the text from the opener on must hold for the parser to read a call there.
@@ -192,9 +200,11 @@ const opener_count = blk: {
     break :blk n;
 };
 
+const OpenerEntry = struct { spelling: []const u8, family: *const Family };
+
 /// Every opener spelling with its family, in the order the families list them: the first that matches at a byte wins.
 const opener_table = blk: {
-    var t: [opener_count]struct { spelling: []const u8, family: *const Family } = undefined;
+    var t: [opener_count]OpenerEntry = undefined;
     var k: usize = 0;
     for (&families) |*f| for (f.openers) |o| {
         t[k] = .{ .spelling = o, .family = f };
@@ -203,6 +213,41 @@ const opener_table = blk: {
     break :blk t;
 };
 
+fn openersWithSecondByte(comptime b: u8) []const OpenerEntry {
+    comptime {
+        var n: usize = 0;
+        for (opener_table) |o| {
+            std.debug.assert(o.spelling.len >= 2 and o.spelling[0] == '<');
+            if (o.spelling[1] == b) n += 1;
+        }
+        var out: [n]OpenerEntry = undefined;
+        var k: usize = 0;
+        for (opener_table) |o| {
+            if (o.spelling[1] == b) {
+                out[k] = o;
+                k += 1;
+            }
+        }
+        const final = out;
+        return &final;
+    }
+}
+
+comptime {
+    for (opener_table) |o| {
+        if (o.spelling.len < 2 or o.spelling[0] != '<') @compileError("opener must start with '<': " ++ o.spelling);
+        switch (o.spelling[1]) {
+            't' => if (!std.mem.startsWith(u8, o.spelling, "<tool")) @compileError("'t' opener must start with '<tool': " ++ o.spelling),
+            0xef => if (!std.mem.startsWith(u8, o.spelling, "<｜DSML｜")) @compileError("0xef opener must start with '<｜DSML｜': " ++ o.spelling),
+            'f', 'i' => {},
+            else => @compileError("opener_table has unexpected 2nd byte: " ++ o.spelling),
+        }
+    }
+    std.debug.assert(lone_markup.len == 2);
+    std.debug.assert(std.mem.eql(u8, lone_markup[0], "<｜DSML｜"));
+    std.debug.assert(std.mem.eql(u8, lone_markup[1], "</｜DSML｜"));
+}
+
 /// What reading one text keeps forward, so the read is linear in the text: where each opener spelling and each needle
 /// an opener's reading looks for next stands, and which inline code span a byte falls in.
 pub const Scan = struct {
@@ -210,6 +255,7 @@ pub const Scan = struct {
     gt: Next = .{ .needle = ">" },
     closers: [closer_spellings.len]Next,
     opensource_container_close: Next = .{ .needle = "</tool_calls:opensource>" },
+    xml_tool_close: Next = .{ .needle = "</tool_" },
     arg_value: Next = .{ .needle = "<arg_value" },
     parameter_eq: Next = .{ .needle = "<parameter=" },
     call_tag: Next = .{ .needle = "<tool_call" },
@@ -241,15 +287,37 @@ pub const Scan = struct {
     }
 };
 
+/// Check whether a call opener starts strictly at byte offset `at` (which must hold `'<'`).
+/// Dispatches via a comptime-derived 2nd-byte `switch` so non-tool `<` bytes reject in O(1).
+fn openerAt(text: []const u8, at: usize, scan: *Scan) ?Opener {
+    if (at + 1 >= text.len or text[at] != '<') return null;
+    const b1 = text[at + 1];
+    const bucket: []const OpenerEntry = switch (b1) {
+        't' => blk: {
+            if (!std.mem.startsWith(u8, text[at..], "<tool")) return null;
+            break :blk comptime openersWithSecondByte('t');
+        },
+        0xef => blk: {
+            if (!std.mem.startsWith(u8, text[at..], "<｜DSML｜")) return null;
+            break :blk comptime openersWithSecondByte(0xef);
+        },
+        'f' => comptime openersWithSecondByte('f'),
+        'i' => comptime openersWithSecondByte('i'),
+        else => return null,
+    };
+    for (bucket) |o| {
+        if (!std.mem.startsWith(u8, text[at..], o.spelling)) continue;
+        const lead = leadBefore(scan.reading, o.family, text, at) orelse continue;
+        if (opensCall(o.family, text, at, scan)) return .{ .at = at, .len = o.spelling.len, .family = o.family, .lead = lead };
+    }
+    return null;
+}
+
 /// The first call opener at or after `from`.
 pub fn nextOpener(text: []const u8, from: usize, scan: *Scan) ?Opener {
     var p = from;
     while (scan.lt.find(text, p)) |at| : (p = at + 1) {
-        for (opener_table) |o| {
-            if (!std.mem.startsWith(u8, text[at..], o.spelling)) continue;
-            const lead = leadBefore(scan.reading, o.family, text, at) orelse continue;
-            if (opensCall(o.family, text, at, scan)) return .{ .at = at, .len = o.spelling.len, .family = o.family, .lead = lead };
-        }
+        if (openerAt(text, at, scan)) |o| return o;
     }
     return null;
 }
@@ -334,14 +402,17 @@ fn firstEndBefore(f: *const Family, text: []const u8, at: usize, closer: []const
     const limit = if (best) |b| @min(b.at, max_end) else max_end;
     const next = scan.closer(closer);
     const exact = valueQuotesAreExact(f, text, at);
+    var closer_cursor = tool_syntax.CloserCursor.init(scan.reading, f.values, text, at);
     var p = at;
+    var prev_c = at;
     var inside_until: usize = 0;
     while (next.findBefore(text, p, limit)) |c| {
         if (c + closer.len > limit) return null;
         p = c + 1;
         if (c >= inside_until) {
-            charge(c - at);
-            inside_until = tool_syntax.closerValueEnd(scan.reading, f.values, text, at, c) orelse return .{ .at = c + closer.len };
+            charge(c -| prev_c);
+            prev_c = c;
+            inside_until = closer_cursor.valueEndAt(text, c) orelse return .{ .at = c + closer.len };
             charge(@min(inside_until, text.len) -| c);
         }
         if (exact) {
@@ -423,8 +494,14 @@ pub fn nextThinkOpen(reading: reply_tags.Reading, text: []const u8, from: usize)
 
 /// `nextThinkOpen` over the searches `tags` keeps for this text.
 pub fn nextThinkOpenIn(tags: *reply_tags.Tags, text: []const u8, from: usize) ?ThinkOpen {
-    const chan = if (firstOutsideCalls(text, from, true, tags, .channel_thought)) |c| c.pos else null;
-    const think = firstOutsideCalls(text, from, true, tags, .think_open);
+    var scan = Scan.init(tags.reading);
+    var thought_open = ThoughtOpenCursor.init(tags.reading, tags.opened);
+    return nextThinkOpenInWith(tags, text, from, &scan, &thought_open);
+}
+
+fn nextThinkOpenInWith(tags: *reply_tags.Tags, text: []const u8, from: usize, scan: *Scan, thought_open: *ThoughtOpenCursor) ?ThinkOpen {
+    const chan = if (firstOutsideCallsWith(text, from, true, tags, .channel_thought, scan, thought_open)) |c| c.pos else null;
+    const think = firstOutsideCallsWith(text, from, true, tags, .think_open, scan, thought_open);
     if (chan == null and think == null) return null;
     if (think == null or (chan != null and chan.? < think.?.pos)) {
         return .{ .pos = chan.?, .after = chan.? + "<|channel>thought".len, .is_think_style = false };
@@ -440,6 +517,8 @@ pub const Reader = struct {
     started: bool = false,
     model_ended: bool,
     scan: Scan,
+    outside_scan: Scan,
+    thought_open: ThoughtOpenCursor,
     tags: reply_tags.Tags,
     /// The first thought opener at or after `think_from`, asked once and kept while the reading stands between the two.
     think: ?ThinkOpen = null,
@@ -447,13 +526,21 @@ pub const Reader = struct {
     think_known: bool = false,
 
     pub fn init(reading: reply_tags.Reading, text: []const u8, model_ended: bool) Reader {
-        return .{ .text = text, .model_ended = model_ended, .scan = Scan.init(reading), .tags = .{ .reading = reading } };
+        return .{
+            .text = text,
+            .model_ended = model_ended,
+            .scan = Scan.init(reading),
+            .outside_scan = Scan.init(reading),
+            .thought_open = ThoughtOpenCursor.init(reading, false),
+            .tags = .{ .reading = reading },
+        };
     }
 
     /// `init` for a text that starts inside a thought the prompt opened when `opened`.
     pub fn initIn(reading: reply_tags.Reading, opened: bool, text: []const u8, model_ended: bool) Reader {
         var r = init(reading, text, model_ended);
         r.tags.opened = opened;
+        r.thought_open.opened = opened;
         return r;
     }
 
@@ -461,7 +548,7 @@ pub const Reader = struct {
     pub fn leadingThought(self: *Reader) usize {
         if (!self.started) {
             self.started = true;
-            if (leadingThoughtEnd(self.text, self.model_ended, &self.tags)) |end| self.pos = end;
+            if (leadingThoughtEndWith(self.text, self.model_ended, &self.tags, &self.outside_scan, &self.thought_open)) |end| self.pos = end;
         }
         return self.pos;
     }
@@ -471,7 +558,7 @@ pub const Reader = struct {
     fn thinkOpen(self: *Reader) ?ThinkOpen {
         const stale = !self.think_known or self.pos < self.think_from or (if (self.think) |t| self.pos > t.pos else false);
         if (stale) {
-            self.think = nextThinkOpenIn(&self.tags, self.text, self.pos);
+            self.think = nextThinkOpenInWith(&self.tags, self.text, self.pos, &self.outside_scan, &self.thought_open);
             self.think_from = self.pos;
             self.think_known = true;
         }
@@ -481,14 +568,14 @@ pub const Reader = struct {
     pub fn next(self: *Reader) ?Call {
         if (!self.started) {
             self.started = true;
-            if (leadingThoughtEnd(self.text, self.model_ended, &self.tags)) |end| self.pos = end;
+            if (leadingThoughtEndWith(self.text, self.model_ended, &self.tags, &self.outside_scan, &self.thought_open)) |end| self.pos = end;
         }
         while (true) {
             const opener = nextOpener(self.text, self.pos, &self.scan);
             if (self.thinkOpen()) |t| {
                 if (opener == null or t.pos < opener.?.at) {
                     const style: Style = if (t.is_think_style) .think else .channel;
-                    self.pos = if (thoughtClose(self.text, t.after, self.model_ended, style, &self.tags)) |c| c.pos + c.len else t.after;
+                    self.pos = if (thoughtCloseWith(self.text, t.after, self.model_ended, style, &self.tags, &self.outside_scan, &self.thought_open)) |c| c.pos + c.len else t.after;
                     continue;
                 }
             }
@@ -563,9 +650,9 @@ pub fn outsideCalls(reading: reply_tags.Reading, opened: bool, text: []const u8,
 /// A thought's close at or after `from` that no call spans: a call that opens before it and ends after it holds it
 /// as payload, and so does a call the text stops inside unless a thought is open where it starts: that thought's text may
 /// mention an opener.
-fn thoughtClose(text: []const u8, from: usize, model_ended: bool, style: Style, tags: *reply_tags.Tags) ?reply_tags.TagAt {
-    const think = if (style == .channel) null else firstOutsideCalls(text, from, model_ended, tags, .think_close);
-    const channel = if (style == .think) null else firstOutsideCalls(text, from, model_ended, tags, .channel_close);
+fn thoughtCloseWith(text: []const u8, from: usize, model_ended: bool, style: Style, tags: *reply_tags.Tags, scan: *Scan, thought_open: *ThoughtOpenCursor) ?reply_tags.TagAt {
+    const think = if (style == .channel) null else firstOutsideCallsWith(text, from, model_ended, tags, .think_close, scan, thought_open);
+    const channel = if (style == .think) null else firstOutsideCallsWith(text, from, model_ended, tags, .channel_close, scan, thought_open);
     const t = think orelse return channel;
     const c = channel orelse return t;
     return if (c.pos < t.pos) c else t;
@@ -574,13 +661,27 @@ fn thoughtClose(text: []const u8, from: usize, model_ended: bool, style: Style, 
 /// The first `tag` of `tags` (the searches of this one text) at or after `from` that no call spans: a call that opens
 /// before it and ends after it holds it as payload.
 pub fn firstOutsideCalls(text: []const u8, from: usize, model_ended: bool, tags: *reply_tags.Tags, tag: reply_tags.Tag) ?reply_tags.TagAt {
-    var i = from;
-    var q = from;
     var scan = Scan.init(tags.reading);
     var thought_open = ThoughtOpenCursor.init(tags.reading, tags.opened);
+    return firstOutsideCallsWith(text, from, model_ended, tags, tag, &scan, &thought_open);
+}
+
+/// `firstOutsideCalls` reusing caller-persisted `scan` and `thought_open` cursors so walking multiple thought blocks
+/// across one text stays O(N) total.
+pub fn firstOutsideCallsWith(
+    text: []const u8,
+    from: usize,
+    model_ended: bool,
+    tags: *reply_tags.Tags,
+    tag: reply_tags.Tag,
+    scan: *Scan,
+    thought_open: *ThoughtOpenCursor,
+) ?reply_tags.TagAt {
+    var i = from;
+    var q = from;
     while (tags.find(tag, text, i)) |m| {
         while (true) {
-            const c = nextCall(text, q, model_ended, &scan) orelse return m;
+            const c = nextCall(text, q, model_ended, scan) orelse return m;
             if (c.start >= m.pos) return m;
             const end = c.end orelse {
                 // A thought's own text may mention an opener; a call cut outside any thought holds every tag after it.
@@ -608,7 +709,7 @@ pub fn firstOutsideCalls(text: []const u8, from: usize, model_ended: bool, tags:
 /// Monotonic forward cursor answering whether a thought has opened and not closed by rising `at` positions,
 /// by the tags alone (`opened`: the text starts inside one). Keeps open/close `Tags` separate so `Spans`
 /// never rewinds across alternating lookaheads, guaranteeing O(N) total work across all openers in a text.
-const ThoughtOpenCursor = struct {
+pub const ThoughtOpenCursor = struct {
     reading: reply_tags.Reading,
     opened: bool,
     open_tags: reply_tags.Tags,
@@ -618,8 +719,9 @@ const ThoughtOpenCursor = struct {
     pos: [4]usize = .{ 0, 0, 0, 0 },
     peek: [4]?reply_tags.TagAt = .{ null, null, null, null },
     peeked: [4]bool = .{ false, false, false, false },
+    last_at: usize = 0,
 
-    fn init(reading: reply_tags.Reading, opened: bool) ThoughtOpenCursor {
+    pub fn init(reading: reply_tags.Reading, opened: bool) ThoughtOpenCursor {
         return .{
             .reading = reading,
             .opened = opened,
@@ -628,7 +730,11 @@ const ThoughtOpenCursor = struct {
         };
     }
 
-    fn isOpenAt(self: *ThoughtOpenCursor, text: []const u8, at: usize) bool {
+    pub fn isOpenAt(self: *ThoughtOpenCursor, text: []const u8, at: usize) bool {
+        if (at < self.last_at) {
+            self.* = ThoughtOpenCursor.init(self.reading, self.opened);
+        }
+        self.last_at = at;
         const kinds = [_]reply_tags.Tag{ .think_open, .think_close, .channel_thought, .channel_close };
         inline for (kinds, 0..) |kind, idx| {
             const is_open = kind == .think_open or kind == .channel_thought;
@@ -657,9 +763,9 @@ const ThoughtOpenCursor = struct {
 
 /// Where the thought the text starts with ends (just past its close): a close before any opener is the template-opened
 /// thought's.
-fn leadingThoughtEnd(text: []const u8, model_ended: bool, tags: *reply_tags.Tags) ?usize {
-    const c = thoughtClose(text, 0, model_ended, .any, tags) orelse return null;
-    if (nextThinkOpenIn(tags, text, 0)) |o| if (o.pos < c.pos) return null;
+fn leadingThoughtEndWith(text: []const u8, model_ended: bool, tags: *reply_tags.Tags, scan: *Scan, thought_open: *ThoughtOpenCursor) ?usize {
+    const c = thoughtCloseWith(text, 0, model_ended, .any, tags, scan, thought_open) orelse return null;
+    if (nextThinkOpenInWith(tags, text, 0, scan, thought_open)) |o| if (o.pos < c.pos) return null;
     return c.pos + c.len;
 }
 
@@ -766,76 +872,84 @@ fn markupScanIn(reading: reply_tags.Reading, text: []const u8, complete: bool) M
     var scan = Scan.init(reading);
     scan.strict = false;
     scan.complete = complete;
-    var best_cut: ?usize = null;
-    var best_wait: ?usize = null;
 
-    var pos: usize = 0;
-    while (nextOpener(text, pos, &scan)) |o| {
-        const start = o.at - o.lead;
-        if (best_cut) |c| if (start >= c) break;
-        switch (scan.spans.read(text, o.at, complete)) {
-            .outside => {
-                best_cut = start;
-                break;
-            },
-            .inside => {
-                const span_close = scan.spans.currentClose() orelse text.len;
-                if (!spanHoldsOnlyOpener(text, o.at, span_close, &scan) and callClosedBefore(o.family, text, o.at, span_close, true, &scan) != null) {
-                    best_cut = start;
-                    break;
+    // Unified single left-to-right pass over `'<'` covering family openers, `lone_markup` (DSML),
+    // and XML-element `<tool_NAME>` tags sharing one `scan.spans`. Because `at' - lead' >= at + 1 > at - lead`
+    // (since `text[at] == '<'` cannot be part of `tag_lead`), the first `.cut` or `.unresolved` hit is
+    // guaranteed to be earliest and returns immediately in O(best_cut).
+    var p: usize = 0;
+    while (scan.lt.find(text, p)) |at| : (p = at + 1) {
+        if (at + 1 >= text.len) break;
+        switch (text[at + 1]) {
+            '/' => {
+                if (!std.mem.startsWith(u8, text[at..], "</｜DSML｜")) continue;
+                switch (scan.spans.read(text, at, complete)) {
+                    .outside => return .{ .cut = at },
+                    .inside => {},
+                    .unresolved => return .{ .wait = at },
                 }
-                pos = o.at + o.len;
             },
-            .unresolved => {
-                if (best_wait == null or start < best_wait.?) best_wait = start;
-                break;
+            0xef => {
+                if (!std.mem.startsWith(u8, text[at..], "<｜DSML｜")) continue;
+                if (openerAt(text, at, &scan)) |o| {
+                    const start = o.at - o.lead;
+                    switch (scan.spans.read(text, o.at, complete)) {
+                        .outside => return .{ .cut = start },
+                        .inside => {
+                            const span_close = scan.spans.currentClose() orelse text.len;
+                            if (!spanHoldsOnlyOpener(text, o.at, span_close, &scan) and callClosedBefore(o.family, text, o.at, span_close, true, &scan) != null) {
+                                return .{ .cut = start };
+                            }
+                        },
+                        .unresolved => return .{ .wait = start },
+                    }
+                } else {
+                    switch (scan.spans.read(text, at, complete)) {
+                        .outside => return .{ .cut = at },
+                        .inside => {},
+                        .unresolved => return .{ .wait = at },
+                    }
+                }
             },
+            't' => {
+                if (!std.mem.startsWith(u8, text[at..], "<tool")) continue;
+                if (openerAt(text, at, &scan)) |o| {
+                    const start = o.at - o.lead;
+                    switch (scan.spans.read(text, o.at, complete)) {
+                        .outside => return .{ .cut = start },
+                        .inside => {
+                            const span_close = scan.spans.currentClose() orelse text.len;
+                            if (!spanHoldsOnlyOpener(text, o.at, span_close, &scan) and callClosedBefore(o.family, text, o.at, span_close, true, &scan) != null) {
+                                return .{ .cut = start };
+                            }
+                        },
+                        .unresolved => return .{ .wait = start },
+                    }
+                } else if (std.mem.startsWith(u8, text[at..], "<tool_") and isXmlElementToolTagAt(text, at, &scan)) {
+                    switch (scan.spans.read(text, at, complete)) {
+                        .outside => return .{ .cut = at },
+                        .inside => {},
+                        .unresolved => return .{ .wait = at },
+                    }
+                }
+            },
+            'f', 'i' => {
+                const o = openerAt(text, at, &scan) orelse continue;
+                const start = o.at - o.lead;
+                switch (scan.spans.read(text, o.at, complete)) {
+                    .outside => return .{ .cut = start },
+                    .inside => {
+                        const span_close = scan.spans.currentClose() orelse text.len;
+                        if (!spanHoldsOnlyOpener(text, o.at, span_close, &scan) and callClosedBefore(o.family, text, o.at, span_close, true, &scan) != null) {
+                            return .{ .cut = start };
+                        }
+                    },
+                    .unresolved => return .{ .wait = start },
+                }
+            },
+            else => {},
         }
     }
-
-    for (lone_markup) |m| {
-        var spans: Spans = .{};
-        var from: usize = 0;
-        while (std.mem.indexOfPos(u8, text, from, m)) |p| : (from = p + m.len) {
-            if (best_cut) |c| if (p >= c) break;
-            switch (spans.read(text, p, complete)) {
-                .outside => {
-                    best_cut = p;
-                    break;
-                },
-                .inside => {},
-                .unresolved => {
-                    if (best_wait == null or p < best_wait.?) best_wait = p;
-                    break;
-                },
-            }
-        }
-    }
-
-    // XML-element-TAG form (`<tool_write>{...}</tool_write>`, `<tool_read><path>...</path></tool_read>`):
-    // recognized in `markupScanIn` so cross-dialect `<tool_NAME>` calls are cleanly trimmed from visible content.
-    {
-        var spans: Spans = .{};
-        var from: usize = 0;
-        while (std.mem.indexOfPos(u8, text, from, "<tool_")) |p| : (from = p + "<tool_".len) {
-            if (best_cut) |c| if (p >= c) break;
-            if (!isXmlElementToolTagAt(text, p)) continue;
-            switch (spans.read(text, p, complete)) {
-                .outside => {
-                    best_cut = p;
-                    break;
-                },
-                .inside => {},
-                .unresolved => {
-                    if (best_wait == null or p < best_wait.?) best_wait = p;
-                    break;
-                },
-            }
-        }
-    }
-
-    if (best_wait) |w| if (best_cut == null or w < best_cut.?) return .{ .wait = w };
-    if (best_cut) |c| return .{ .cut = c };
     return .none;
 }
 
@@ -844,7 +958,7 @@ const xml_tag_reserved_names = [_][]const u8{
     "call",   "calls",   "request", "requests",
 };
 
-fn isXmlElementToolTagAt(text: []const u8, at: usize) bool {
+fn isXmlElementToolTagAt(text: []const u8, at: usize, scan: *Scan) bool {
     const slice = text[at..];
     const name_start = "<tool_".len;
     if (slice.len <= name_start) return false;
@@ -855,13 +969,20 @@ fn isXmlElementToolTagAt(text: []const u8, at: usize) bool {
     for (xml_tag_reserved_names) |reserved| {
         if (std.ascii.eqlIgnoreCase(tool_name, reserved)) return false;
     }
+    // Precheck the first non-whitespace byte after `>` before scanning for `</tool_NAME>`:
+    // if it is neither `{` nor `<`, no trimmed body before `</tool_NAME>` can start with `{` or `<`.
+    const body_start = name_end + 1;
+    var first_non_ws = body_start;
+    while (first_non_ws < slice.len and (slice[first_non_ws] == ' ' or slice[first_non_ws] == '\t' or slice[first_non_ws] == '\n' or slice[first_non_ws] == '\r')) : (first_non_ws += 1) {}
+    if (first_non_ws >= slice.len) return false;
+    const first_ch = slice[first_non_ws];
+    if (first_ch != '{' and first_ch != '<') return false;
     var close_buf: [72]u8 = undefined;
     if (tool_name.len + "</tool_>".len > close_buf.len) return false;
     const close_tag = std.fmt.bufPrint(&close_buf, "</tool_{s}>", .{tool_name}) catch return false;
-    const body_start = name_end + 1;
-    const close_rel = std.mem.indexOf(u8, slice[body_start..], close_tag) orelse return false;
-    const trimmed = std.mem.trim(u8, slice[body_start .. body_start + close_rel], " \t\n\r");
-    return trimmed.len > 0 and (trimmed[0] == '{' or trimmed[0] == '<');
+    const first_close_at = scan.xml_tool_close.find(text, at + first_non_ws) orelse return false;
+    const close_abs = std.mem.indexOfPos(u8, text, first_close_at, close_tag) orelse return false;
+    return close_abs > at + first_non_ws;
 }
 
 fn isOwnOpener(reading: reply_tags.Reading, o: Opener) bool {
@@ -891,6 +1012,7 @@ fn opensourceContainerEnd(reading: reply_tags.Reading, text: []const u8, at: usi
     var inside_until: usize = 0;
     const body = std.mem.trimStart(u8, text[after_open..], " \t\r\n");
     const may_have_json_or_fn = std.mem.startsWith(u8, body, "{") or std.mem.startsWith(u8, body, "<function=");
+    var closer_cursor = tool_syntax.CloserCursor.init(reading, .wrapper, text, at);
     while (scan.opensource_container_close.find(text, p)) |c| {
         p = c + 1;
         if (c >= inside_until) {
@@ -899,7 +1021,7 @@ fn opensourceContainerEnd(reading: reply_tags.Reading, text: []const u8, at: usi
                 break :blk av < c;
             };
             if (!need_value_check) return c + closer.len;
-            inside_until = tool_syntax.closerValueEnd(reading, .wrapper, text, at, c) orelse return c + closer.len;
+            inside_until = closer_cursor.valueEndAt(text, c) orelse return c + closer.len;
             charge(@min(inside_until, text.len) -| c);
         }
         p = @max(p, @min(inside_until, text.len));
@@ -908,11 +1030,12 @@ fn opensourceContainerEnd(reading: reply_tags.Reading, text: []const u8, at: usi
 }
 
 /// Whether `body` immediately opens a complete (`!c.lost`) non-container own call.
-fn immediateOwnCallComplete(reading: reply_tags.Reading, text: []const u8, body: usize) bool {
-    var scan = Scan.init(reading);
-    const inner = nextOpener(text, body, &scan) orelse return false;
+/// Checks strictly at `body` (plus any leading `tag_lead`) in O(1) and shares `scan` with the caller.
+fn immediateOwnCallComplete(reading: reply_tags.Reading, text: []const u8, body: usize, scan: *Scan) bool {
+    const at = body + reply_tags.leadLenAt(text, body);
+    const inner = openerAt(text, at, scan) orelse return false;
     if (inner.at - inner.lead != body or isThoughtContainer(text, inner) or !isOwnOpener(reading, inner)) return false;
-    return switch (readAt(text, inner, false, &scan)) {
+    return switch (readAt(text, inner, false, scan)) {
         .call => |c| c.end != null and !c.lost,
         .enter, .mention => false,
     };
@@ -966,7 +1089,7 @@ pub fn closedThoughtMarkupStart(reading: reply_tags.Reading, thought: []const u8
                             },
                             .nested => {},
                         }
-                    } else if (immediateOwnCallComplete(reading, thought, skipSpace(thought, o.at + o.len))) {
+                    } else if (immediateOwnCallComplete(reading, thought, skipSpace(thought, o.at + o.len), &scan)) {
                         return o.at - o.lead;
                     }
                 } else if (callEnd(o.family, thought, o.at, false, &scan)) |e| if (!e.lost) {
@@ -999,9 +1122,38 @@ pub fn closedThoughtMarkupStart(reading: reply_tags.Reading, thought: []const u8
 
 /// Whether `tail` is the start of an opener (or DSML markup) that more bytes may complete.
 pub fn openerMayGrow(tail: []const u8) bool {
-    for (lone_markup) |m| if (tail.len < m.len and std.mem.startsWith(u8, m, tail)) return true;
-    for (families) |f| for (f.openers) |o| if (tail.len < o.len and std.mem.startsWith(u8, o, tail)) return true;
-    return false;
+    if (tail.len == 0) return true;
+    if (tail[0] != '<') return false;
+    if (tail.len == 1) return true;
+    switch (tail[1]) {
+        '/' => return tail.len < lone_markup[1].len and std.mem.startsWith(u8, lone_markup[1], tail),
+        0xef => {
+            if (tail.len < lone_markup[0].len and std.mem.startsWith(u8, lone_markup[0], tail)) return true;
+            for (comptime openersWithSecondByte(0xef)) |o| {
+                if (tail.len < o.spelling.len and std.mem.startsWith(u8, o.spelling, tail)) return true;
+            }
+            return false;
+        },
+        't' => {
+            for (comptime openersWithSecondByte('t')) |o| {
+                if (tail.len < o.spelling.len and std.mem.startsWith(u8, o.spelling, tail)) return true;
+            }
+            return false;
+        },
+        'f' => {
+            for (comptime openersWithSecondByte('f')) |o| {
+                if (tail.len < o.spelling.len and std.mem.startsWith(u8, o.spelling, tail)) return true;
+            }
+            return false;
+        },
+        'i' => {
+            for (comptime openersWithSecondByte('i')) |o| {
+                if (tail.len < o.spelling.len and std.mem.startsWith(u8, o.spelling, tail)) return true;
+            }
+            return false;
+        },
+        else => return false,
+    }
 }
 
 /// The tool the `name="…"` attribute of the opener at `start` names (`<tool name="x">`, `<tool_call name="x">`), for a
@@ -1106,6 +1258,55 @@ pub const BareJsonCandidate = struct {
         if (self.verdict != .wait) return self.verdict;
 
         while (self.cursor < buf.len) {
+            // Vectorized skip gated strictly on `seen_payload_key and !escape` so `meta_bytes <= max_meta_bytes`
+            // accounting prior to `"arguments"`/`"parameters"` remains byte-for-byte exact.
+            if (self.seen_payload_key and !self.escape) {
+                if (self.state == .in_val_string) {
+                    const v_quote: V16 = @splat('"');
+                    const v_bslash: V16 = @splat('\\');
+                    while (self.cursor + 16 <= buf.len) {
+                        const v: V16 = buf[self.cursor..][0..16].*;
+                        const hit = maskOf16(v == v_quote) | maskOf16(v == v_bslash);
+                        if (hit != 0) {
+                            self.cursor += @ctz(hit);
+                            break;
+                        }
+                        self.cursor += 16;
+                    }
+                    if (self.cursor >= buf.len) break;
+                } else if (self.state == .in_val_container) {
+                    const v_quote: V16 = @splat('"');
+                    if (self.in_string) {
+                        const v_bslash: V16 = @splat('\\');
+                        while (self.cursor + 16 <= buf.len) {
+                            const v: V16 = buf[self.cursor..][0..16].*;
+                            const hit = maskOf16(v == v_quote) | maskOf16(v == v_bslash);
+                            if (hit != 0) {
+                                self.cursor += @ctz(hit);
+                                break;
+                            }
+                            self.cursor += 16;
+                        }
+                        if (self.cursor >= buf.len) break;
+                    } else {
+                        const v_lbrace: V16 = @splat('{');
+                        const v_lbrack: V16 = @splat('[');
+                        const v_rbrace: V16 = @splat('}');
+                        const v_rbrack: V16 = @splat(']');
+                        while (self.cursor + 16 <= buf.len) {
+                            const v: V16 = buf[self.cursor..][0..16].*;
+                            const hit = maskOf16(v == v_quote) | maskOf16(v == v_lbrace) | maskOf16(v == v_lbrack) |
+                                maskOf16(v == v_rbrace) | maskOf16(v == v_rbrack);
+                            if (hit != 0) {
+                                self.cursor += @ctz(hit);
+                                break;
+                            }
+                            self.cursor += 16;
+                        }
+                        if (self.cursor >= buf.len) break;
+                    }
+                }
+            }
             const c = buf[self.cursor];
             self.cursor += 1;
             if (!self.seen_payload_key) {
@@ -1253,4 +1454,542 @@ pub fn bareJsonCallStart(text: []const u8) ?usize {
     const line = std.mem.trimStart(u8, before[line_at..], " \t");
     if (std.mem.startsWith(u8, line, "```") and std.mem.indexOfAny(u8, line[3..], " \t`{[") == null) return line_at;
     return start;
+}
+
+fn nextOpenerLinearRef(text: []const u8, from: usize, scan: *Scan) ?Opener {
+    var p = from;
+    while (scan.lt.find(text, p)) |at| : (p = at + 1) {
+        for (opener_table) |o| {
+            if (!std.mem.startsWith(u8, text[at..], o.spelling)) continue;
+            const lead = leadBefore(scan.reading, o.family, text, at) orelse continue;
+            if (opensCall(o.family, text, at, scan)) return .{ .at = at, .len = o.spelling.len, .family = o.family, .lead = lead };
+        }
+    }
+    return null;
+}
+
+fn openerMayGrowLinearRef(tail: []const u8) bool {
+    for (lone_markup) |m| if (tail.len < m.len and std.mem.startsWith(u8, m, tail)) return true;
+    for (families) |f| for (f.openers) |o| if (tail.len < o.len and std.mem.startsWith(u8, o, tail)) return true;
+    return false;
+}
+
+fn isXmlElementToolTagAtRef(text: []const u8, at: usize) bool {
+    const slice = text[at..];
+    const name_start = "<tool_".len;
+    if (slice.len <= name_start) return false;
+    var name_end = name_start;
+    while (name_end < slice.len and (std.ascii.isAlphanumeric(slice[name_end]) or slice[name_end] == '_')) : (name_end += 1) {}
+    if (name_end == name_start or name_end >= slice.len or slice[name_end] != '>') return false;
+    const tool_name = slice[name_start..name_end];
+    for (xml_tag_reserved_names) |reserved| {
+        if (std.ascii.eqlIgnoreCase(tool_name, reserved)) return false;
+    }
+    var close_buf: [72]u8 = undefined;
+    if (tool_name.len + "</tool_>".len > close_buf.len) return false;
+    const close_tag = std.fmt.bufPrint(&close_buf, "</tool_{s}>", .{tool_name}) catch return false;
+    const body_start = name_end + 1;
+    const close_rel = std.mem.indexOf(u8, slice[body_start..], close_tag) orelse return false;
+    const trimmed = std.mem.trim(u8, slice[body_start .. body_start + close_rel], " \t\n\r");
+    return trimmed.len > 0 and (trimmed[0] == '{' or trimmed[0] == '<');
+}
+
+fn markupScanInThreePassRef(reading: reply_tags.Reading, text: []const u8, complete: bool) MarkupScan {
+    var scan = Scan.init(reading);
+    scan.strict = false;
+    scan.complete = complete;
+    var best_cut: ?usize = null;
+    var best_wait: ?usize = null;
+
+    var pos: usize = 0;
+    while (nextOpenerLinearRef(text, pos, &scan)) |o| {
+        const start = o.at - o.lead;
+        if (best_cut) |c| if (start >= c) break;
+        switch (scan.spans.read(text, o.at, complete)) {
+            .outside => {
+                best_cut = start;
+                break;
+            },
+            .inside => {
+                const span_close = scan.spans.currentClose() orelse text.len;
+                if (!spanHoldsOnlyOpener(text, o.at, span_close, &scan) and callClosedBefore(o.family, text, o.at, span_close, true, &scan) != null) {
+                    best_cut = start;
+                    break;
+                }
+                pos = o.at + o.len;
+            },
+            .unresolved => {
+                if (best_wait == null or start < best_wait.?) best_wait = start;
+                break;
+            },
+        }
+    }
+
+    for (lone_markup) |m| {
+        var spans: Spans = .{};
+        var from: usize = 0;
+        while (std.mem.indexOfPos(u8, text, from, m)) |p| : (from = p + m.len) {
+            if (best_cut) |c| if (p >= c) break;
+            switch (spans.read(text, p, complete)) {
+                .outside => {
+                    best_cut = p;
+                    break;
+                },
+                .inside => {},
+                .unresolved => {
+                    if (best_wait == null or p < best_wait.?) best_wait = p;
+                    break;
+                },
+            }
+        }
+    }
+
+    {
+        var spans: Spans = .{};
+        var from: usize = 0;
+        while (std.mem.indexOfPos(u8, text, from, "<tool_")) |p| : (from = p + "<tool_".len) {
+            if (best_cut) |c| if (p >= c) break;
+            if (!isXmlElementToolTagAtRef(text, p)) continue;
+            switch (spans.read(text, p, complete)) {
+                .outside => {
+                    best_cut = p;
+                    break;
+                },
+                .inside => {},
+                .unresolved => {
+                    if (best_wait == null or p < best_wait.?) best_wait = p;
+                    break;
+                },
+            }
+        }
+    }
+
+    if (best_wait) |w| if (best_cut == null or w < best_cut.?) return .{ .wait = w };
+    if (best_cut) |c| return .{ .cut = c };
+    return .none;
+}
+
+test "TC1 parity: unified markupScanIn, nextOpener, isXmlElementToolTagAt, and openerMayGrow match reference" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    const lead = comptime reply_tags.Reading.call_token.lead();
+    const dsml = "\u{ff5c}DSML\u{ff5c}";
+
+    // 1. openerMayGrow exhaustive prefix & non-prefix sweep.
+    const grow_samples = [_][]const u8{
+        "",
+        "<",
+        "x",
+        "<div>",
+        "</p>",
+        "<td",
+        "<too",
+        "<tool",
+        "<tool_",
+        "<tool_call",
+        "<tool_calls:opens",
+        "<tool_calls:opensource>",
+        "<func",
+        "<function=",
+        "<function_calls",
+        "<function_calls>",
+        "<inv",
+        "<invoke",
+        "<" ++ dsml[0..2],
+        "<" ++ dsml,
+        "</" ++ dsml[0..2],
+        "</" ++ dsml,
+        "<" ++ dsml ++ " tool_cal",
+        "</tool_foo>",
+    };
+    for (grow_samples) |s| {
+        try testing.expectEqual(openerMayGrowLinearRef(s), openerMayGrow(s));
+    }
+    for (opener_table) |o| {
+        for (0..o.spelling.len + 1) |k| {
+            try testing.expectEqual(openerMayGrowLinearRef(o.spelling[0..k]), openerMayGrow(o.spelling[0..k]));
+        }
+    }
+    for (lone_markup) |m| {
+        for (0..m.len + 1) |k| {
+            try testing.expectEqual(openerMayGrowLinearRef(m[0..k]), openerMayGrow(m[0..k]));
+        }
+    }
+
+    // 2. markupScanIn / markupStart / nextOpener parity across all 4 Reading modes and complete=false/true.
+    const texts = [_][]const u8{
+        "",
+        "plain prose with a < b and <div><span>hi</span></div>",
+        "<function=x><parameter=k>v",
+        "say `<tool_call>` then `</tool_call>` ok",
+        "say `<tool_call>{\"name\":\"x\"}</tool_call>` ok",
+        "open backtick `<tool_call>{\"name\":\"x\"}",
+        "open backtick `<" ++ dsml ++ "parameter>",
+        "text </" ++ dsml ++ "invoke> tail",
+        "text `<" ++ dsml ++ "invoke>` then <" ++ dsml ++ "parameter name=\"k\">",
+        "text " ++ lead ++ "<tool_call>{\"name\":\"f\"}</tool_call>",
+        "text <tool_call>{\"name\":\"f\"}</tool_call>",
+        "text <tool_write>{\"path\":\"a\"}</tool_write> end",
+        "text <tool_write>   </tool_write> <tool_write>{x}</tool_write>",
+        "text <tool_write>plain text</tool_write>",
+        "text <tool_output>{\"x\":1}</tool_output>",
+        "text `<tool_write>{x}</tool_write>` then <tool_read><path>a</path></tool_read>",
+        "text `<tool_write>{x}</tool_write>",
+        "text <tool_foo>{unclosed <tool_bar>{also unclosed",
+        "text <tool_foo>  </tool_foo> <tool_bar><a>1</a></tool_bar>",
+    };
+    const readings = [_]reply_tags.Reading{ .text, .token, .call_token, .dsml };
+    for (readings) |rd| {
+        for (texts) |t| {
+            for ([_]bool{ false, true }) |comp| {
+                try testing.expectEqual(
+                    markupScanInThreePassRef(rd, t, comp),
+                    markupScanIn(rd, t, comp),
+                );
+            }
+            var s_ref = Scan.init(rd);
+            var s_opt = Scan.init(rd);
+            var p: usize = 0;
+            while (true) {
+                const want = nextOpenerLinearRef(t, p, &s_ref);
+                const got = nextOpener(t, p, &s_opt);
+                try testing.expectEqual(want != null, got != null);
+                if (want == null) break;
+                try testing.expectEqual(want.?.at, got.?.at);
+                try testing.expectEqual(want.?.len, got.?.len);
+                try testing.expectEqual(want.?.lead, got.?.lead);
+                try testing.expectEqual(want.?.family, got.?.family);
+                p = got.?.at + 1;
+            }
+        }
+    }
+
+    // 3. Large 32 KiB payloads: held-at-0 streaming, dense HTML, and K=200 unclosed `<tool_foo>{x `.
+    {
+        var held: std.ArrayList(u8) = .empty;
+        defer held.deinit(a);
+        try held.appendSlice(a, "<function=x><parameter=k>v");
+        try held.appendNTimes(a, 'a', 32 * 1024);
+        try testing.expectEqual(
+            markupScanInThreePassRef(.text, held.items, false),
+            markupScanStreaming(.text, held.items),
+        );
+    }
+    {
+        var html: std.ArrayList(u8) = .empty;
+        defer html.deinit(a);
+        for (0..1024) |_| try html.appendSlice(a, "<div><span>hello <b>world</b></span></div>\n");
+        try testing.expectEqual(
+            markupScanInThreePassRef(.text, html.items, true),
+            markupScanIn(.text, html.items, true),
+        );
+    }
+    {
+        var unclosed: std.ArrayList(u8) = .empty;
+        defer unclosed.deinit(a);
+        for (0..200) |_| try unclosed.appendSlice(a, "<tool_foo>{x ");
+        try testing.expectEqual(
+            markupScanInThreePassRef(.text, unclosed.items, true),
+            markupScanIn(.text, unclosed.items, true),
+        );
+        try unclosed.appendSlice(a, "</tool_foo>");
+        try testing.expectEqual(
+            markupScanInThreePassRef(.text, unclosed.items, true),
+            markupScanIn(.text, unclosed.items, true),
+        );
+    }
+}
+
+const BareJsonCandidateScalarRef = struct {
+    brace: ?usize = null,
+    cursor: usize = 0,
+    state: BareJsonCandidate.State = .expect_open,
+    verdict: BareJsonVerdict = .wait,
+    key_buf: [64]u8 = undefined,
+    key_len: u8 = 0,
+    key_is_name: bool = false,
+    seen_payload_key: bool = false,
+    meta_bytes: usize = 0,
+    val_depth: usize = 0,
+    in_string: bool = false,
+    escape: bool = false,
+
+    fn advance(self: *BareJsonCandidateScalarRef, buf: []const u8, brace: ?usize) BareJsonVerdict {
+        if (brace == null) {
+            if (self.brace != null) self.* = .{};
+            return bareJsonPrefixHold(buf);
+        }
+        const b = brace.?;
+        if (self.brace != b or buf.len < self.cursor) {
+            self.* = .{};
+            self.brace = b;
+            self.cursor = b;
+        }
+        if (self.verdict != .wait) return self.verdict;
+        while (self.cursor < buf.len) {
+            const c = buf[self.cursor];
+            self.cursor += 1;
+            if (!self.seen_payload_key) {
+                self.meta_bytes += 1;
+                if (self.meta_bytes > BareJsonCandidate.max_meta_bytes) {
+                    self.verdict = .none;
+                    return .none;
+                }
+            }
+            switch (self.state) {
+                .expect_open => {
+                    if (c != '{') {
+                        self.verdict = .none;
+                        return .none;
+                    }
+                    self.state = .expect_key_or_end;
+                },
+                .expect_key_or_end => {
+                    if (isJsonWs(c)) continue;
+                    if (c == '"') {
+                        self.key_len = 0;
+                        self.key_is_name = false;
+                        self.escape = false;
+                        self.state = .in_key;
+                    } else {
+                        self.verdict = .none;
+                        return .none;
+                    }
+                },
+                .in_key => {
+                    if (self.escape or c == '\\') {
+                        self.verdict = .none;
+                        return .none;
+                    }
+                    if (c == '"') {
+                        const key = self.key_buf[0..self.key_len];
+                        if (std.mem.eql(u8, key, "name")) {
+                            self.key_is_name = true;
+                            self.state = .expect_colon;
+                        } else if (std.mem.eql(u8, key, "arguments") or std.mem.eql(u8, key, "parameters")) {
+                            self.seen_payload_key = true;
+                            self.state = .expect_colon;
+                        } else if (std.mem.eql(u8, key, "id") or std.mem.eql(u8, key, "type")) {
+                            self.state = .expect_colon;
+                        } else {
+                            self.verdict = .none;
+                            return .none;
+                        }
+                    } else {
+                        if (self.key_len >= self.key_buf.len) {
+                            self.verdict = .none;
+                            return .none;
+                        }
+                        self.key_buf[self.key_len] = c;
+                        self.key_len += 1;
+                        if (!BareJsonCandidate.keyPrefixAllowed(self.key_buf[0..self.key_len])) {
+                            self.verdict = .none;
+                            return .none;
+                        }
+                    }
+                },
+                .expect_colon => {
+                    if (isJsonWs(c)) continue;
+                    if (c != ':') {
+                        self.verdict = .none;
+                        return .none;
+                    }
+                    if (self.key_is_name) {
+                        self.verdict = .call;
+                        return .call;
+                    }
+                    self.state = .expect_value;
+                },
+                .expect_value => {
+                    if (isJsonWs(c)) continue;
+                    if (c == '"') {
+                        self.escape = false;
+                        self.state = .in_val_string;
+                    } else if (c == '{' or c == '[') {
+                        self.val_depth = 1;
+                        self.in_string = false;
+                        self.escape = false;
+                        self.state = .in_val_container;
+                    } else if (c == 't' or c == 'f' or c == 'n' or c == '-' or (c >= '0' and c <= '9')) {
+                        self.state = .in_val_primitive;
+                    } else {
+                        self.verdict = .none;
+                        return .none;
+                    }
+                },
+                .in_val_string => {
+                    if (self.escape) {
+                        self.escape = false;
+                    } else if (c == '\\') {
+                        self.escape = true;
+                    } else if (c == '"') {
+                        self.state = .expect_comma_or_end;
+                    }
+                },
+                .in_val_container => {
+                    if (self.escape) {
+                        self.escape = false;
+                    } else if (self.in_string) {
+                        if (c == '\\') {
+                            self.escape = true;
+                        } else if (c == '"') {
+                            self.in_string = false;
+                        }
+                    } else {
+                        switch (c) {
+                            '"' => self.in_string = true,
+                            '{', '[' => self.val_depth += 1,
+                            '}', ']' => {
+                                self.val_depth -= 1;
+                                if (self.val_depth == 0) self.state = .expect_comma_or_end;
+                            },
+                            else => {},
+                        }
+                    }
+                },
+                .in_val_primitive => {
+                    if (c == ',') {
+                        self.state = .expect_key_or_end;
+                    } else if (c == '}') {
+                        self.verdict = .none;
+                        return .none;
+                    } else if (isJsonWs(c)) {
+                        self.state = .expect_comma_or_end;
+                    } else if (!(std.ascii.isAlphanumeric(c) or c == '.' or c == '+' or c == '-')) {
+                        self.verdict = .none;
+                        return .none;
+                    }
+                },
+                .expect_comma_or_end => {
+                    if (isJsonWs(c)) continue;
+                    if (c == ',') {
+                        self.state = .expect_key_or_end;
+                    } else {
+                        self.verdict = .none;
+                        return .none;
+                    }
+                },
+            }
+        }
+        return self.verdict;
+    }
+};
+
+test "TC6 parity: BareJsonCandidate.advance SIMD matches scalar reference including exact 256-byte meta_bytes cap and 32 KiB payloads" {
+    const testing = std.testing;
+    const a = testing.allocator;
+
+    const checkChunks = struct {
+        fn run(buf: []const u8) !void {
+            for ([_]usize{ 1, 3, 7, 15, 16, 17, 64, buf.len + 1 }) |step| {
+                var opt: BareJsonCandidate = .{};
+                var ref: BareJsonCandidateScalarRef = .{};
+                var n: usize = 0;
+                while (n < buf.len) {
+                    n = @min(buf.len, n + step);
+                    const got = opt.advance(buf[0..n], 0);
+                    const want = ref.advance(buf[0..n], 0);
+                    try testing.expectEqual(want, got);
+                    try testing.expectEqual(ref.meta_bytes, opt.meta_bytes);
+                    try testing.expectEqual(ref.cursor, opt.cursor);
+                }
+            }
+        }
+    }.run;
+
+    // 1. Exact meta_bytes boundary (256 accepted vs 257 rejected) BEFORE `seen_payload_key`.
+    for ([_]usize{ 240, 244, 245, 246, 250 }) |pad_len| {
+        var meta_buf: std.ArrayList(u8) = .empty;
+        defer meta_buf.deinit(a);
+        try meta_buf.appendSlice(a, "{\"id\":\"");
+        try meta_buf.appendNTimes(a, 'x', pad_len);
+        try meta_buf.appendSlice(a, "\",\"name\":\"f\"}");
+        try checkChunks(meta_buf.items);
+    }
+
+    // 2. 32 KiB payload under `"arguments"` (both string and nested container) with escapes at every lane.
+    {
+        var big_obj: std.ArrayList(u8) = .empty;
+        defer big_obj.deinit(a);
+        try big_obj.appendSlice(a, "{\"arguments\":{\"content\":\"");
+        try big_obj.appendNTimes(a, 'a', 16 * 1024 - 1);
+        try big_obj.appendSlice(a, "\\\"\\\\{[]}");
+        try big_obj.appendNTimes(a, 'b', 16 * 1024 + 3);
+        try big_obj.appendSlice(a, "\",\"arr\":[1,2,3,{\"k\":\"0123456789abcdef\\\"v\"}]},\"name\":\"write_file\"}");
+        try checkChunks(big_obj.items);
+    }
+    {
+        var big_str: std.ArrayList(u8) = .empty;
+        defer big_str.deinit(a);
+        try big_str.appendSlice(a, "{\"parameters\":\"");
+        try big_str.appendNTimes(a, 'c', 32 * 1024 + 5);
+        try big_str.appendSlice(a, "\\\"tail\",\"name\":\"run\"}");
+        try checkChunks(big_str.items);
+    }
+}
+
+test "TC7 parity: Reader persisted Scan/ThoughtOpenCursor and O(1) immediateOwnCallComplete match fresh-cursor reference" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    const lead = comptime reply_tags.Reading.call_token.lead();
+
+    // 1. Multi-thought reply (K=64) with quoted `<tool_call>` inside each thought + trailing real call.
+    for ([_]reply_tags.Reading{ .text, .token, .call_token }) |rd| {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        for (0..64) |k| {
+            try buf.appendSlice(a, rd.open());
+            try buf.print(a, "thought {d} mentions <tool_call> ", .{k});
+            try buf.appendNTimes(a, 'x', 256);
+            try buf.appendSlice(a, rd.close());
+            try buf.append(a, '\n');
+        }
+        if (rd == .call_token) try buf.appendSlice(a, lead);
+        try buf.appendSlice(a, "<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a\"}}</tool_call>");
+
+        var r = Reader.init(rd, buf.items, true);
+        const first = r.next() orelse return error.ExpectedCall;
+        try testing.expect(first.end != null);
+        try testing.expect(r.next() == null);
+
+        // Verify persisted firstOutsideCallsWith matches fresh firstOutsideCalls at every thought boundary.
+        var tags_ref: reply_tags.Tags = .{ .reading = rd };
+        var tags_opt: reply_tags.Tags = .{ .reading = rd };
+        var scan_opt = Scan.init(rd);
+        var to_opt = ThoughtOpenCursor.init(rd, false);
+        var pos: usize = 0;
+        while (true) {
+            const want_o = firstOutsideCalls(buf.items, pos, true, &tags_ref, .think_open);
+            const got_o = firstOutsideCallsWith(buf.items, pos, true, &tags_opt, .think_open, &scan_opt, &to_opt);
+            try testing.expectEqual(want_o, got_o);
+            const o = got_o orelse break;
+            const want_c = firstOutsideCalls(buf.items, o.pos + o.len, true, &tags_ref, .think_close);
+            const got_c = firstOutsideCallsWith(buf.items, o.pos + o.len, true, &tags_opt, .think_close, &scan_opt, &to_opt);
+            try testing.expectEqual(want_c, got_c);
+            const c = got_c orelse break;
+            pos = c.pos + c.len;
+        }
+        // Non-monotonic rewind check on ThoughtOpenCursor.
+        var to_fresh = ThoughtOpenCursor.init(rd, false);
+        try testing.expectEqual(
+            to_fresh.isOpenAt(buf.items, 20),
+            to_opt.isOpenAt(buf.items, 20),
+        );
+    }
+
+    // 2. closedThoughtMarkupStart with K=64 repeated unclosed `<tool_calls:opensource><tool_call>foo `
+    //    plus long non-markup tail, and with a complete immediate own call at the end.
+    {
+        var unclosed: std.ArrayList(u8) = .empty;
+        defer unclosed.deinit(a);
+        for (0..64) |_| {
+            try unclosed.appendSlice(a, lead ++ "<tool_calls:opensource>" ++ lead ++ "<tool_call>foo ");
+        }
+        try unclosed.appendNTimes(a, 'y', 16 * 1024);
+        try testing.expectEqual(@as(?usize, null), closedThoughtMarkupStart(.call_token, unclosed.items));
+
+        const complete_at = unclosed.items.len;
+        try unclosed.appendSlice(a, lead ++ "<tool_calls:opensource> \n" ++ lead ++ "<tool_call>{\"name\":\"x\"}</tool_call>");
+        try testing.expectEqual(@as(?usize, complete_at), closedThoughtMarkupStart(.call_token, unclosed.items));
+    }
 }

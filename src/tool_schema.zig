@@ -11,7 +11,6 @@ const trimLeakedToolMarkup = think_tags.trimLeakedToolMarkup;
 const ParsedToolCall = tool_syntax.ParsedToolCall;
 const parseArgs = tool_syntax.parseArgs;
 const toolNameIsDeclared = tool_syntax.toolNameIsDeclared;
-const toolNameIsDeclaredInValue = tool_syntax.toolNameIsDeclaredInValue;
 const freeParsedCalls = tool_syntax.freeParsedCalls;
 const testing = std.testing;
 
@@ -522,12 +521,13 @@ fn coerceCallObject(
 fn coerceCallsWithTools(
     allocator: std.mem.Allocator,
     calls: []ParsedToolCall,
-    tools: std.json.Value,
+    tools_cache: *ParsedTools,
 ) !void {
-    if (tools != .array) return;
+    if (calls.len == 0) return;
+    const index = (try tools_cache.getIndex(allocator)) orelse return;
 
     for (calls) |*call| {
-        const params = toolParametersFor(tools, call.name) orelse continue;
+        const params = (index.get(call.name) orelse continue) orelse continue;
         const props = propertiesOf(params) orelse continue;
         if (props.count() == 0) continue;
 
@@ -557,18 +557,22 @@ pub fn coerceToolArgsToSchema(
     calls: []ParsedToolCall,
     tools_json: []const u8,
 ) !void {
-    var tools = std.json.parseFromSlice(std.json.Value, allocator, tools_json, .{}) catch return;
-    defer tools.deinit();
-    try coerceCallsWithTools(allocator, calls, tools.value);
+    if (calls.len == 0) return;
+    var tools_cache: ParsedTools = .{ .raw = tools_json };
+    defer tools_cache.deinit(allocator);
+    try coerceCallsWithTools(allocator, calls, &tools_cache);
 }
 
-/// Lazy single-parse cache for `tools_json` across a single `parseForRequest` call.
+/// Lazy single-parse cache and O(1) `name -> ?parameters` index for `tools_json` across a single request.
 const ParsedTools = struct {
     raw: ?[]const u8,
     doc: ?std.json.Parsed(std.json.Value) = null,
     attempted: bool = false,
+    index: std.StringHashMapUnmanaged(?std.json.ObjectMap) = .empty,
+    index_built: bool = false,
 
-    fn deinit(self: *ParsedTools) void {
+    fn deinit(self: *ParsedTools, allocator: std.mem.Allocator) void {
+        self.index.deinit(allocator);
         if (self.doc) |*d| d.deinit();
         self.doc = null;
     }
@@ -581,6 +585,40 @@ const ParsedTools = struct {
             }
         }
         return if (self.doc) |d| d.value else null;
+    }
+
+    /// Build once on demand and return the `name -> ?parameters` map (first declaration wins on duplicates,
+    /// matching `toolParametersFor`). Returns null when `tools_json` is absent, unparseable, or not an array.
+    fn getIndex(self: *ParsedTools, allocator: std.mem.Allocator) !?*const std.StringHashMapUnmanaged(?std.json.ObjectMap) {
+        const tools = self.get(allocator) orelse return null;
+        if (tools != .array) return null;
+        if (!self.index_built) {
+            const items = tools.array.items;
+            if (items.len > 0 and items.len <= std.math.maxInt(u32)) {
+                try self.index.ensureTotalCapacity(allocator, @intCast(items.len));
+            }
+            for (items) |tool_val| {
+                if (tool_val != .object) continue;
+                const func = blk: {
+                    if (tool_val.object.get("function")) |f| {
+                        if (f == .object) break :blk f.object;
+                    }
+                    break :blk tool_val.object;
+                };
+                const nv = func.get("name") orelse continue;
+                if (nv != .string) continue;
+                const params_opt: ?std.json.ObjectMap = blk: {
+                    const p = func.get("parameters") orelse func.get("input_schema") orelse break :blk null;
+                    break :blk if (p == .object) p.object else null;
+                };
+                const gop = try self.index.getOrPut(allocator, nv.string);
+                if (!gop.found_existing) {
+                    gop.value_ptr.* = params_opt;
+                }
+            }
+            self.index_built = true;
+        }
+        return &self.index;
     }
 };
 
@@ -599,12 +637,11 @@ fn filterInferredWithTools(
     if (!has_inferred) return calls;
 
     // Unparseable or non-array schema keeps all calls (matches `toolNameIsDeclared`).
-    const tools = tools_cache.get(allocator) orelse return calls;
-    if (tools != .array) return calls;
+    const index = (try tools_cache.getIndex(allocator)) orelse return calls;
 
     var kept: usize = 0;
     for (calls) |tc| {
-        if (!tc.inferred or toolNameIsDeclaredInValue(tools, tc.name)) kept += 1;
+        if (!tc.inferred or index.contains(tc.name)) kept += 1;
     }
     if (kept == calls.len) return calls;
     if (kept == 0) {
@@ -621,7 +658,7 @@ fn filterInferredWithTools(
     const shrunk = try allocator.alloc(ParsedToolCall, kept);
     var out_i: usize = 0;
     for (calls) |tc| {
-        if (!tc.inferred or toolNameIsDeclaredInValue(tools, tc.name)) {
+        if (!tc.inferred or index.contains(tc.name)) {
             shrunk[out_i] = tc;
             out_i += 1;
         } else {
@@ -651,7 +688,7 @@ pub fn filterInferredBySchema(
     tools_json: []const u8,
 ) !?[]ParsedToolCall {
     var tools_cache: ParsedTools = .{ .raw = tools_json };
-    defer tools_cache.deinit();
+    defer tools_cache.deinit(allocator);
     return filterInferredWithTools(allocator, calls, &tools_cache);
 }
 
@@ -678,7 +715,7 @@ fn freeCallsWith(allocator: std.mem.Allocator, calls: []ParsedToolCall) void {
 /// declared tools, clamp to `allow_parallel`, then coerce arguments to the declared schema.
 pub fn parseForRequest(allocator: std.mem.Allocator, text: []const u8, tools_json: ?[]const u8, opts: RequestOptions) !?[]ParsedToolCall {
     var tools_cache: ParsedTools = .{ .raw = tools_json };
-    defer tools_cache.deinit();
+    defer tools_cache.deinit(allocator);
 
     var parsed_calls = try tool_calls_mod.parseToolCallsAs(opts.reading, allocator, text, opts.dialect);
     errdefer if (parsed_calls) |c| freeCallsWith(allocator, c);
@@ -702,10 +739,8 @@ pub fn parseForRequest(allocator: std.mem.Allocator, text: []const u8, tools_jso
         allocator.free(calls);
         calls = one;
     }
-    if (opts.autocorrect) {
-        if (tools_cache.get(allocator)) |tools| {
-            try coerceCallsWithTools(allocator, calls, tools);
-        }
+    if (opts.autocorrect and tools_json != null) {
+        try coerceCallsWithTools(allocator, calls, &tools_cache);
     }
     return calls;
 }
@@ -2046,4 +2081,82 @@ test "filterInferredBySchema and parseForRequest never double-free or leak on OO
             try testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
         }
     }
+}
+
+test "TC8 parity: ParsedTools lazy index matches linear toolParametersFor and toolNameIsDeclaredInValue (duplicates, flat/wrapped, 128 tools)" {
+    const a = testing.allocator;
+
+    // 1. Edge cases: empty array, malformed JSON, non-array object.
+    for ([_][]const u8{ "[]", "not json", "{\"type\":\"object\"}" }) |raw| {
+        var cache: ParsedTools = .{ .raw = raw };
+        defer cache.deinit(a);
+        const idx = try cache.getIndex(a);
+        if (std.mem.eql(u8, raw, "[]")) {
+            try testing.expect(idx != null and idx.?.count() == 0);
+        } else {
+            try testing.expect(idx == null);
+        }
+    }
+
+    // 2. Build a 128-tool schema mixing OpenAI wrapped, flat, Anthropic `input_schema`,
+    //    and duplicate tool names (first-wins: first has null params, second has object params, and vice versa).
+    var tools_buf: std.ArrayList(u8) = .empty;
+    defer tools_buf.deinit(a);
+    try tools_buf.append(a, '[');
+    // Duplicate A: first has NO parameters, second has object parameters -> first wins (null).
+    try tools_buf.appendSlice(a, "{\"type\":\"function\",\"function\":{\"name\":\"dup_null_first\"}},");
+    try tools_buf.appendSlice(a, "{\"type\":\"function\",\"function\":{\"name\":\"dup_null_first\",\"parameters\":{\"type\":\"object\",\"properties\":{\"flag\":{\"type\":\"boolean\"}}}}},");
+    // Duplicate B: first has boolean `flag`, second has string `flag` -> first wins (boolean).
+    try tools_buf.appendSlice(a, "{\"name\":\"dup_obj_first\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"flag\":{\"type\":\"boolean\"}}}},");
+    try tools_buf.appendSlice(a, "{\"name\":\"dup_obj_first\",\"parameters\":{\"type\":\"object\",\"properties\":{\"flag\":{\"type\":\"string\"}}}},");
+    for (0..124) |i| {
+        if (i > 0) try tools_buf.append(a, ',');
+        if (i % 2 == 0) {
+            try tools_buf.print(a, "{{\"type\":\"function\",\"function\":{{\"name\":\"tool_{d}\",\"parameters\":{{\"type\":\"object\",\"properties\":{{\"n\":{{\"type\":\"integer\"}},\"ok\":{{\"type\":\"boolean\"}}}}}}}}}}", .{i});
+        } else {
+            try tools_buf.print(a, "{{\"name\":\"tool_{d}\",\"input_schema\":{{\"type\":\"object\",\"properties\":{{\"s\":{{\"type\":\"string\"}}}}}}}}", .{i});
+        }
+    }
+    try tools_buf.append(a, ']');
+
+    var parsed_ref = try std.json.parseFromSlice(std.json.Value, a, tools_buf.items, .{});
+    defer parsed_ref.deinit();
+    var cache: ParsedTools = .{ .raw = tools_buf.items };
+    defer cache.deinit(a);
+    const idx = (try cache.getIndex(a)).?;
+
+    const probe_names = [_][]const u8{
+        "dup_null_first", "dup_obj_first", "tool_0", "tool_63", "tool_122", "tool_123", "undeclared_tool",
+    };
+    for (probe_names) |name| {
+        try testing.expectEqual(tool_syntax.toolNameIsDeclaredInValue(parsed_ref.value, name), idx.contains(name));
+        const want_params = toolParametersFor(parsed_ref.value, name);
+        const got_params: ?std.json.ObjectMap = if (idx.get(name)) |p| p else null;
+        try testing.expectEqual(want_params != null, got_params != null);
+        if (want_params) |wp| {
+            try testing.expectEqual(wp.count(), got_params.?.count());
+        }
+    }
+
+    // 3. End-to-end filterInferredBySchema + coerceToolArgsToSchema on 16 parallel calls near tail + duplicates.
+    var calls = try a.alloc(ParsedToolCall, 5);
+    calls[0] = .{ .name = try a.dupe(u8, "dup_null_first"), .arguments = try a.dupe(u8, "{\"flag\":\"true\"}"), .inferred = true };
+    calls[1] = .{ .name = try a.dupe(u8, "dup_obj_first"), .arguments = try a.dupe(u8, "{\"flag\":\"true\"}"), .inferred = true };
+    calls[2] = .{ .name = try a.dupe(u8, "undeclared_inferred"), .arguments = try a.dupe(u8, "{}"), .inferred = true };
+    calls[3] = .{ .name = try a.dupe(u8, "tool_122"), .arguments = try a.dupe(u8, "{\"n\":\"42\",\"ok\":\"yes\"}"), .inferred = false };
+    calls[4] = .{ .name = try a.dupe(u8, "tool_123"), .arguments = try a.dupe(u8, "{\"s\":42}"), .inferred = true };
+
+    const kept = (try filterInferredBySchema(a, calls, tools_buf.items)).?;
+    defer freeCallsWith(a, kept);
+    try testing.expectEqual(@as(usize, 4), kept.len);
+    try coerceToolArgsToSchema(a, kept, tools_buf.items);
+
+    // dup_null_first: first declaration had null params -> must stay untouched!
+    try testing.expectEqualStrings("{\"flag\":\"true\"}", kept[0].arguments);
+    // dup_obj_first: first declaration had boolean flag -> coerced to true!
+    try testing.expectEqualStrings("{\"flag\":true}", kept[1].arguments);
+    // tool_122: integer + boolean coerced.
+    try testing.expectEqualStrings("{\"n\":42,\"ok\":true}", kept[2].arguments);
+    // tool_123: string coerced from number.
+    try testing.expectEqualStrings("{\"s\":\"42\"}", kept[3].arguments);
 }
