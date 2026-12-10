@@ -743,10 +743,16 @@ test "lookup: a 4-gram repeated at many sites keeps the latest continuation and 
     defer idx.deinit();
     // `1 2 3 4` recurs three times; the latest continuation is `20`, and `prev` chains the sites.
     try idx.extend(&.{ 1, 2, 3, 4, 10, 1, 2, 3, 4, 11, 1, 2, 3, 4, 20, 1, 2, 3 }, TestLines{});
+    // 14 distinct 4-grams, so the repeated one keeps a single slot (its latest site) in `next`.
+    try testing.expectEqual(@as(usize, 14), idx.next.count());
     const m = idx.match(4, 4) orelse return error.NoMatch;
-    try testing.expectEqualSlices(u32, &.{20}, m.draft);
+    try testing.expectEqualSlices(u32, &.{ 20, 1, 2, 3 }, m.draft);
     try testing.expectEqual(@as(u32, 4), m.suffix);
+    // `prev` chains the three sites of `1 2 3 4` backwards: 14 -> 9 -> 4 -> none.
+    try testing.expectEqual(@as(u32, 9), idx.prev.items[14]);
+    try testing.expectEqual(@as(u32, 4), idx.prev.items[9]);
+    try testing.expectEqual(Index.none, idx.prev.items[4]);
     const best = idx.matchBest(4, 4) orelse return error.NoMatch;
-    try testing.expectEqualSlices(u32, &.{20}, best.draft);
-    try testing.expectEqual(@as(usize, 10), idx.next.count());
+    try testing.expectEqualSlices(u32, &.{ 20, 1, 2, 3 }, best.draft);
+    try testing.expectEqual(@as(u32, 4), best.suffix);
 }
