@@ -1886,7 +1886,7 @@ test "seen_penalty: Counter's array is buildCounts' array" {
     }
 }
 
-test "seen_penalty: shiftRows by the block of drafted columns equals the dense count tensor, duplicate ids included" {
+test "seen_penalty: shiftRows by the block of drafted columns equals the dense count tensor, duplicate and out-of-range ids included" {
     const a = testing.allocator;
     const s = mlx.gpuStream();
     const v: usize = 40;
@@ -1896,6 +1896,10 @@ test "seen_penalty: shiftRows by the block of drafted columns equals the dense c
         .{ .committed = &.{}, .ids = &.{ 9, 9, 9, 2 } },
         .{ .committed = &.{ 0, 39 }, .ids = &.{20} },
         .{ .committed = &.{1}, .ids = &.{ 39, 0, 39, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 } },
+        // Stray ids clamp onto columns 0 and 39: they must count for nothing there, valid ids of those columns still do.
+        .{ .committed = &.{ 0, 39, 39 }, .ids = &.{ -1, 0, 40, 39, 45, -7, 39, 0 } },
+        .{ .committed = &.{ 0, 39 }, .ids = &.{ -1, 40, 45 } },
+        .{ .committed = &.{5}, .ids = &.{ 0, -1, 39, 40, 0, 39 } },
     };
     const pens = [_]seen_penalty.Penalties{
         .{ .repeat = 1.3 },

@@ -2302,6 +2302,9 @@ test "drafter_round: pre_picked verdictBegin/sampleVerdict/LazyVerdict.read vali
     defer gen.drafter_masks.deinit(testing.allocator);
     gen.generated_ids = .empty;
     defer gen.generated_ids.deinit(testing.allocator);
+    // `sampleVerdict` under the active penalty (case 2e) tallies into this counter.
+    gen.seen_counter = .{};
+    defer gen.seen_counter.deinit();
     gen.completion_tokens = 0;
     gen.max_tokens = 128;
     gen.step = 0;

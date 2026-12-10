@@ -32,7 +32,9 @@ pub fn buildCounts(allocator: std.mem.Allocator, ids: []const u32, vocab: usize)
 
 /// Occurrence counts of a request's committed ids that follow the ids as they grow: one `[vocab]` int32 host
 /// buffer kept across ticks, so a tick pays for the ids committed since the last one (`sync`) rather than a fresh
-/// allocation, a zero fill and a pass over every id. Owned by the request's `Generator`; `deinit` frees it.
+/// allocation, a zero fill and a pass over every id. Owned by the request's `Generator`; `deinit` frees it. The
+/// `first`/`last`/`synced` witness relies on the ids growing append-only: an in-place overwrite of a middle id that
+/// leaves the length and both ends unchanged is not detected (call `reset`).
 pub const Counter = struct {
     counts: []i32 = &.{},
     /// How many of the ids are tallied in `counts`.
@@ -166,11 +168,12 @@ pub fn apply(res: *mlx.mlx_array, logits: mlx.mlx_array, counts: mlx.mlx_array, 
 /// count also holds the occurrences in `ids[0..j]`. So the `[V]` counts penalize the whole block by broadcast,
 /// and the `[1, L, L]` block of those columns is penalized again under its exact counts and written back:
 /// no `[1, L, V]` count tensor. A column named twice gets the same value from both writes (same logit, same
-/// count). `ids` must lie in `[0, V)` (they are clamped there so a stray id can never read out of the row).
+/// count). An id outside `[0, V)` is clamped to a column it only reads and writes (so it can never read out of the row), and
+/// is masked out of every count, so it penalizes nothing, exactly as in the dense form.
 pub fn shiftRows(out: *mlx.mlx_array, logits: mlx.mlx_array, ids: mlx.mlx_array, committed: mlx.mlx_array, pen: Penalties, s: mlx.mlx_stream) !void {
     const shape = mlx.getShape(logits);
     const id_shape = mlx.getShape(ids);
-    if (shape.len != 3 or shape[0] != 1 or id_shape.len != 2 or id_shape[0] != 1 or id_shape[1] != shape[1] or shape[1] == 0)
+    if (shape.len != 3 or shape[0] != 1 or id_shape.len != 2 or id_shape[0] != 1 or id_shape[1] != shape[1] or shape[1] == 0 or shape[2] == 0)
         return shiftRowsDense(out, logits, ids, committed, pen, s);
     const rows = shape[1];
     const vocab = shape[2];
@@ -208,9 +211,19 @@ pub fn shiftRows(out: *mlx.mlx_array, logits: mlx.mlx_array, ids: mlx.mlx_array,
     var ids_across = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(ids_across);
     try mlx.check(mlx.mlx_expand_dims(&ids_across, safe, 1, s));
+    // Only ids that were in range count as occurrences: a clamped stray id must not pose as `0` or `V - 1`.
+    var valid = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(valid);
+    try mlx.check(mlx.mlx_equal(&valid, ids32, safe, s));
+    var valid_down = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(valid_down);
+    try mlx.check(mlx.mlx_expand_dims(&valid_down, valid, 2, s));
+    var same = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(same);
+    try mlx.check(mlx.mlx_equal(&same, ids_down, ids_across, s));
     var hit = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(hit);
-    try mlx.check(mlx.mlx_equal(&hit, ids_down, ids_across, s));
+    try mlx.check(mlx.mlx_logical_and(&hit, same, valid_down, s));
     var hit_i = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(hit_i);
     try mlx.check(mlx.mlx_astype(&hit_i, hit, .int32, s));
