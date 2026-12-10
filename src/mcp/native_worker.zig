@@ -350,6 +350,11 @@ pub const NativeWorker = struct {
         while (it.next()) |m| self.allocator.free(m.text);
     }
 
+    /// Frees every queued prompt text and empties the queue, keeping its capacity.
+    fn clearQueuedTexts(self: *NativeWorker, queue: *std.Deque(QueuedPrompt)) void {
+        while (queue.popFront()) |m| self.allocator.free(m.text);
+    }
+
     pub fn queuedSteers(self: *NativeWorker) usize {
         self.mailbox_mu.lockUncancelable(self.io);
         defer self.mailbox_mu.unlock(self.io);
@@ -725,8 +730,8 @@ pub const NativeWorker = struct {
         self.is_paused = false;
         self.resume_requested = false;
         self.compact_requested = false;
-        self.freeQueuedTexts(&self.steer_queue);
-        self.freeQueuedTexts(&self.follow_up_queue);
+        self.clearQueuedTexts(&self.steer_queue);
+        self.clearQueuedTexts(&self.follow_up_queue);
         self.cmd_seq += 1;
         const seq = self.cmd_seq;
         self.mailbox_mu.unlock(self.io);
