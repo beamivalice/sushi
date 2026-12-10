@@ -343,6 +343,167 @@ const model_dir = "/Volumes/Modelos/Inkling-2-Small";
 const pack_dir = "/Users/chainmakers/models/Inkling-2-Small-Sushi-STQ-2.0bpw-expertos-v2";
 const pack_dir_v2 = "/Users/chainmakers/models/Inkling-2-Small-Sushi-STQ-2.0bpw-expertos-v2";
 const eos_token = "<|content_model_end_sampling|>";
+const inkling2_mtp_load = @import("inkling2_mtp_load.zig");
+const inkling2_drafter = @import("inkling2_drafter.zig");
+
+fn cloneGpu(a: std.mem.Allocator, rcfg: ref_model.Config, g: *const forward_ops.GpuState) !forward_ops.GpuState {
+    var c = try forward_ops.GpuState.initState(a, rcfg);
+    errdefer c.deinit(a);
+    c.pos = g.pos;
+    @memcpy(c.k_len, g.k_len);
+    @memcpy(c.v_len, g.v_len);
+    const src = [_][]?Arr{ g.k_hist, g.v_hist, g.k_state, g.v_state, g.attn_state, g.mlp_state };
+    const dst = [_][]?Arr{ c.k_hist, c.v_hist, c.k_state, c.v_state, c.attn_state, c.mlp_state };
+    for (src, dst) |sl, dl| for (sl, dl) |opt, *d| {
+        if (opt) |x| {
+            try mlx.check(mlx.mlx_array_eval(x));
+            d.* = try Ops.share(x);
+        }
+    };
+    return c;
+}
+
+fn argmaxRows(logits: Arr, out: []u32) !void {
+    try mlx.check(mlx.mlx_array_eval(logits));
+    const sh = mlx.getShape(logits);
+    const vocab: usize = @intCast(sh[1]);
+    const data = mlx.mlx_array_data_float32(logits) orelse return error.HostRead;
+    for (out, 0..) |*o, r| {
+        const row = data[r * vocab .. (r + 1) * vocab];
+        var best: usize = 0;
+        for (row, 0..) |v, i| {
+            if (v > row[best]) best = i;
+        }
+        o.* = @intCast(best);
+    }
+}
+
+/// Greedy speculative decode with Inkling-2's bundled MTP drafter (`SUSHI_INKLING2_MTP=1`): the drafter proposes
+/// `block - 1` tokens after the committed one, the trunk verifies the block in one step, the longest agreeing prefix
+/// plus the trunk's own next token are committed. Rejected rows are undone by restoring the pre-block state and
+/// replaying the accepted rows (provisional; `GpuState.rollback` replaces it).
+fn generateSpec(
+    a: std.mem.Allocator,
+    s: mlx.mlx_stream,
+    dir: []const u8,
+    cfg: *const inkling2_config.Config,
+    rcfg_in: ref_model.Config,
+    gw: GpuWeights,
+    state: *forward_ops.GpuState,
+    experts: *StqExperts,
+    tok: anytype,
+    ids: []const u32,
+    eos: ?u32,
+    max_new: u32,
+) ![]u8 {
+    var rcfg = rcfg_in;
+    const tids = [_]u32{ 5, 23, 41, 48 }; // Mini's mtp_config.target_layer_ids
+    rcfg.target_layer_ids = &tids;
+    var mtp = try inkling2_mtp_load.loadMtp(a, s, dir, cfg);
+    defer mtp.deinit(a);
+    const local = [_]bool{ true, false, true }; // mtp_config.local_layer_ids [0, 2]
+    const hd: u32 = @intCast(mlx.getShape(mtp.layers[0].q_norm)[0]);
+    const geo: inkling2_drafter.Geometry = .{
+        .hidden = cfg.hidden_size,
+        .heads = @as(u32, @intCast(mlx.getShape(mtp.layers[0].q_proj)[0])) / hd,
+        .kv_heads = @as(u32, @intCast(mlx.getShape(mtp.layers[0].k_proj)[0])) / hd,
+        .head_dim = hd,
+        .rank = mtp.rank,
+        .vocab = cfg.unpadded_vocab_size,
+        .local = &local,
+    };
+    var drafter = try inkling2_drafter.Drafter.init(s, &mtp, geo, gw.lm_head, gw.embed, gw.embed_norm);
+    defer drafter.deinit();
+    const block: usize = geo.block;
+
+    var out_ids: std.ArrayList(u32) = .empty;
+    defer out_ids.deinit(a);
+    var hist: ?Arr = null;
+    defer if (hist) |h| {
+        _ = mlx.mlx_array_free(h);
+    };
+    // Prefill with taps.
+    var t1: u32 = 0;
+    {
+        var o = Ops{ .s = s };
+        defer o.deinit();
+        var taps: Arr = undefined;
+        const lg = try forward_ops.stepTaps(&o, a, rcfg, gw, state, ids, .{ .stq = experts }, &taps);
+        defer _ = mlx.mlx_array_free(lg);
+        const n = mlx.getShape(lg)[0];
+        var best: [1]u32 = undefined;
+        try argmaxRows(try o.slice(lg, 0, n - 1, n), &best);
+        t1 = best[0];
+        hist = taps;
+    }
+    try out_ids.append(a, t1);
+    var rounds: u64 = 0;
+    var accepted_total: u64 = 0;
+    const t_start = load_clock.now();
+    var draft_ns: u64 = 0;
+    var verify_ns: u64 = 0;
+    var undo_ns: u64 = 0;
+    while (out_ids.items.len < max_new) {
+        if (eos) |e| if (t1 == e) break;
+        var o = Ops{ .s = s };
+        defer o.deinit();
+        const td = load_clock.now();
+        const dr = try drafter.draft(&o, hist.?, t1);
+        try mlx.check(mlx.mlx_array_eval(dr));
+        const dd = (mlx.mlx_array_data_int32(dr) orelse return error.HostRead)[0 .. block - 1];
+        var blk: [16]u32 = undefined;
+        blk[0] = t1;
+        for (dd, 0..) |v, i| blk[i + 1] = @intCast(v);
+        draft_ns += load_clock.now() - td;
+
+        const tv = load_clock.now();
+        var snap = try cloneGpu(a, rcfg, state);
+        defer snap.deinit(a);
+        var btaps: Arr = undefined;
+        const lg = try forward_ops.stepTaps(&o, a, rcfg, gw, state, blk[0..block], .{ .stq = experts }, &btaps);
+        defer _ = mlx.mlx_array_free(lg);
+        defer _ = mlx.mlx_array_free(btaps);
+        var g: [16]u32 = undefined;
+        try argmaxRows(lg, g[0..block]);
+        verify_ns += load_clock.now() - tv;
+        var k: usize = 0;
+        while (k < block - 1 and blk[k + 1] == g[k]) k += 1;
+        rounds += 1;
+        accepted_total += k;
+        const keep = k + 1; // rows the trunk keeps: t1 and the k accepted drafts
+
+        const tu = load_clock.now();
+        if (keep < block) {
+            state.deinit(a);
+            state.* = snap;
+            snap = try forward_ops.GpuState.initState(a, rcfg); // the deferred deinit frees this empty one
+            var o2 = Ops{ .s = s };
+            defer o2.deinit();
+            const rl = try forward_ops.step(&o2, a, rcfg, gw, state, blk[0..keep], .{ .stq = experts });
+            try mlx.check(mlx.mlx_array_eval(rl));
+            _ = mlx.mlx_array_free(rl);
+        }
+        undo_ns += load_clock.now() - tu;
+        const kept = try o.slice(btaps, 0, 0, @intCast(keep));
+        const joined = try o.concat(&.{ hist.?, kept }, 0);
+        try mlx.check(mlx.mlx_array_eval(joined));
+        _ = mlx.mlx_array_free(hist.?);
+        hist = try Ops.share(joined);
+
+        for (blk[1 .. k + 1]) |v| try out_ids.append(a, v);
+        t1 = g[k];
+        try out_ids.append(a, t1);
+    }
+    const secs = @as(f64, @floatFromInt(load_clock.now() - t_start)) / 1e9;
+    const gen: f64 = @floatFromInt(out_ids.items.len - 1);
+    std.debug.print("inkling2 mtp: {d} rondas, {d:.2} borradores aceptados/ronda, {d:.1} tokens/s (decode)\n", .{ rounds, @as(f64, @floatFromInt(accepted_total)) / @as(f64, @floatFromInt(@max(rounds, 1))), gen / secs });
+    std.debug.print("inkling2 mtp: draft {d:.1} ms, verify {d:.1} ms, undo {d:.1} ms por ronda\n", .{
+        @as(f64, @floatFromInt(draft_ns)) / 1e6 / @as(f64, @floatFromInt(@max(rounds, 1))),
+        @as(f64, @floatFromInt(verify_ns)) / 1e6 / @as(f64, @floatFromInt(@max(rounds, 1))),
+        @as(f64, @floatFromInt(undo_ns)) / 1e6 / @as(f64, @floatFromInt(@max(rounds, 1))),
+    });
+    return tok.decode(a, out_ids.items);
+}
 
 fn zpath(a: std.mem.Allocator, p: []const u8) ![:0]const u8 {
     return std.fmt.allocPrintSentinel(a, "{s}", .{p}, 0);
@@ -414,6 +575,8 @@ pub fn generate(
     defer state.deinit(a);
     const experts = try StqExperts.init(a, pack);
     defer experts.deinit();
+    if (std.c.getenv("SUSHI_INKLING2_MTP") != null)
+        return generateSpec(a, s, dir, &cfg, rcfg, gw, &state, experts, &tok, ids, eos, max_new);
 
     var out_ids: std.ArrayList(u32) = .empty;
     defer out_ids.deinit(a);
