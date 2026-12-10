@@ -1054,6 +1054,206 @@ fn attentionDecode(
     return ops.own(result[0]);
 }
 
+/// Kernel Metal split-KV (flash-decoding) fase 1: un threadgroup por (fila, cabeza q, trozo de KV)
+/// (`grid = nq*heads*S*tg`) recorre SU trozo `[lo, hi)` con softmax en línea (máximo y suma
+/// corridos, reescalando el acumulador de v) y escribe el triple parcial `m, l, acc[HD]` en
+/// `part[(qrow*S + s)*(HD+2) .. +HD+2]`. El softmax de cada trozo arranca en `m = -1e30, l = 0`
+/// (la columna sink la integra la fase de combinación). Mismo `bias`/`allowed`/`sinks`/`gate` que
+/// el kernel de bloques cortos; `S = min(ceil(nh/1024), 64)` y `chunk = ceil(nh/S)` se derivan en
+/// runtime del shape de `kc`, así una sola compilación sirve para cualquier longitud de contexto.
+const ATTENTION_SPLIT_SOURCE: [:0]const u8 =
+    \\const int tgidx = threadgroup_position_in_grid.x;
+    \\const int lane = thread_position_in_threadgroup.x;
+    \\const int nh = kc_shape[0];
+    \\const int kvh = kc_shape[1];
+    \\const int heads = kvh * GROUP;
+    \\const int S = min((nh + 1023) / 1024, 64);
+    \\const int chunk = (nh + S - 1) / S;
+    \\const int qrow = tgidx / S;
+    \\const int s = tgidx % S;
+    \\const int h = qrow % heads;
+    \\const int row = qrow / heads;
+    \\const int g = h / GROUP;
+    \\const float scale = rsqrt(float(HD));
+    \\const int lo = s * chunk;
+    \\const int hi = min(lo + chunk, nh);
+    \\threadgroup float sc[BLK];
+    \\threadgroup float acc[HD];
+    \\threadgroup float red[TG];
+    \\float m = -1e30f;
+    \\float l = 0.0f;
+    \\for (int d = lane; d < HD; d += TG) acc[d] = 0.0f;
+    \\for (int b = lo; b < hi; b += BLK) {
+    \\  const int bhi = min(b + BLK, hi);
+    \\  float lm = -1e30f;
+    \\  for (int j = b + lane; j < bhi; j += TG) {
+    \\    float dot = 0.0f;
+    \\    #pragma clang loop unroll(full)
+    \\    for (int d = 0; d < HD; ++d) dot += qc[qrow * HD + d] * kc[(size_t(j) * kvh + g) * HD + d];
+    \\    float sv = dot * scale + bias[qrow * nh + j];
+    \\    sv = (allowed[size_t(row) * nh + j] > 0.5f) ? sv : (sv - 1e30f);
+    \\    sc[j - b] = sv;
+    \\    lm = max(lm, sv);
+    \\  }
+    \\  red[lane] = lm;
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  #pragma clang loop unroll(full)
+    \\  for (int s2 = TG / 2; s2 > 0; s2 >>= 1) {
+    \\    if (lane < s2) red[lane] = max(red[lane], red[lane + s2]);
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  }
+    \\  const float bm = red[0];
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  const float nm = max(m, bm);
+    \\  const float rsc = exp(m - nm);
+    \\  float ls = 0.0f;
+    \\  for (int j = b + lane; j < bhi; j += TG) {
+    \\    const float e = exp(sc[j - b] - nm);
+    \\    sc[j - b] = e;
+    \\    ls += e;
+    \\  }
+    \\  m = nm;
+    \\  red[lane] = ls;
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  #pragma clang loop unroll(full)
+    \\  for (int s2 = TG / 2; s2 > 0; s2 >>= 1) {
+    \\    if (lane < s2) red[lane] += red[lane + s2];
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  }
+    \\  l = l * rsc + red[0];
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  #pragma clang loop unroll(full)
+    \\  for (int d = lane; d < HD; d += TG) {
+    \\    acc[d] *= rsc;
+    \\    float part = 0.0f;
+    \\    for (int j = b; j < bhi; ++j) part += sc[j - b] * vc[(size_t(j) * kvh + g) * HD + d];
+    \\    acc[d] += part;
+    \\  }
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\}
+    \\const size_t base = (size_t(qrow) * S + s) * (HD + 2);
+    \\part[base] = m;
+    \\part[base + 1] = l;
+    \\for (int d = lane; d < HD; d += TG) part[base + 2 + d] = acc[d];
+;
+
+var attention_split_def = metal_def.Def{
+    .name = "inkling2_attention_split",
+    .ins = &.{ "qc", "kc", "vc", "bias", "allowed" },
+    .outs = &.{ "part" },
+    .source = ATTENTION_SPLIT_SOURCE,
+};
+
+/// Kernel Metal split-KV fase 2 (combinación): un threadgroup por (fila, cabeza q) lee los `S`
+/// parciales de `part`, toma `M = max(sink, m_s)`, integra la columna sink (`m = sink`, `l = 1`,
+/// `acc = 0`, como arranca el softmax del kernel de bloques cortos), `L = exp(sink−M) + Σ
+/// l_s·exp(m_s−M)`, y escribe `out = (Σ acc_s·exp(m_s−M)) / L * sigmoid(gate)`.
+const ATTENTION_COMBINE_SOURCE: [:0]const u8 =
+    \\const int tgidx = threadgroup_position_in_grid.x;
+    \\const int lane = thread_position_in_threadgroup.x;
+    \\const int nh = kc_shape[0];
+    \\const int S = min((nh + 1023) / 1024, 64);
+    \\const size_t qrow = size_t(tgidx);
+    \\threadgroup float ws[64];
+    \\threadgroup float red[TG];
+    \\const float sink = sinks[qrow];
+    \\float M = sink;
+    \\for (int s = 0; s < S; ++s) M = max(M, part[(qrow * S + s) * (HD + 2)]);
+    \\float lsum = 0.0f;
+    \\for (int s = lane; s < S; s += TG) {
+    \\  const size_t base = (qrow * S + s) * (HD + 2);
+    \\  const float w = exp(part[base] - M);
+    \\  ws[s] = w;
+    \\  lsum += part[base + 1] * w;
+    \\}
+    \\red[lane] = lsum;
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\#pragma clang loop unroll(full)
+    \\for (int s2 = TG / 2; s2 > 0; s2 >>= 1) {
+    \\  if (lane < s2) red[lane] += red[lane + s2];
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\}
+    \\const float L = red[0] + exp(sink - M);
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\for (int d = lane; d < HD; d += TG) {
+    \\  float a = 0.0f;
+    \\  for (int s = 0; s < S; ++s) a += part[(qrow * S + s) * (HD + 2) + 2 + d] * ws[s];
+    \\  const float gz = gate[qrow * HD + d];
+    \\  out[qrow * HD + d] = a / L * (1.0f / (1.0f + exp(-gz)));
+    \\}
+;
+
+var attention_combine_def = metal_def.Def{
+    .name = "inkling2_attention_combine",
+    .ins = &.{ "part", "sinks", "gate", "kc" },
+    .outs = &.{ "out" },
+    .source = ATTENTION_COMBINE_SOURCE,
+};
+
+/// Lanza la ruta split-KV de `attention_decode_def` para KV largo: fase 1 un threadgroup por
+/// (fila, cabeza, trozo) con los parciales `m, l, acc` en `part [nq*heads*S, HD+2]`; fase 2 un
+/// threadgroup por (fila, cabeza) combina los `S` parciales con la columna sink y el gate. Las
+/// entradas y la salida son las mismas que `attentionDecode`.
+fn attentionSplitDecode(
+    ops: *Ops,
+    qc: Arr,
+    kc: Arr,
+    vc: Arr,
+    bias: Arr,
+    allowed: Arr,
+    sinks: Arr,
+    gate: Arr,
+    nq: c_int,
+    heads: c_int,
+    group: c_int,
+    hd: c_int,
+) !Arr {
+    const tg: usize = 128;
+    const qc32 = try ops.contiguous(try ops.cast(try ops.reshape(qc, &.{ nq * heads * hd }), .float32));
+    const kc32 = try ops.contiguous(try ops.cast(kc, .float32));
+    const vc32 = try ops.contiguous(try ops.cast(vc, .float32));
+    const nh: c_int = @intCast(mlx.getShape(kc32)[0]);
+    const bias32 = try ops.contiguous(try ops.cast(try ops.reshape(bias, &.{ nq * heads * nh }), .float32));
+    const allowed32 = try ops.contiguous(try ops.cast(try ops.reshape(allowed, &.{ nq, nh }), .float32));
+    const sinks32 = try ops.contiguous(try ops.cast(try ops.reshape(sinks, &.{ nq * heads }), .float32));
+    const gate32 = try ops.contiguous(try ops.cast(try ops.reshape(gate, &.{ nq * heads * hd }), .float32));
+    const S: c_int = @min(@divFloor(nh + 1023, 1024), 64);
+    const ints = [_]metal_def.Tmpl{
+        .{ .name = "HD", .v = hd },
+        .{ .name = "GROUP", .v = group },
+        .{ .name = "TG", .v = @intCast(tg) },
+        .{ .name = "BLK", .v = 1024 },
+    };
+    const shape_part = [_]c_int{ @intCast(@as(usize, @intCast(nq * heads)) * @as(usize, @intCast(S)) * (@as(usize, @intCast(hd)) + 2)) };
+    var part_res: [1]Arr = undefined;
+    try metal_def.launch(
+        ops.s,
+        &attention_split_def,
+        &.{ qc32, kc32, vc32, bias32, allowed32 },
+        &.{.{ .shape = &shape_part, .dt = .float32 }},
+        .{ @as(usize, @intCast(nq * heads * S)) * tg, 1, 1 },
+        .{ tg, 1, 1 },
+        &ints,
+        &.{},
+        &part_res,
+    );
+    const part = try ops.own(part_res[0]);
+    const shape_out = [_]c_int{ nq, heads * hd };
+    var result: [1]Arr = undefined;
+    try metal_def.launch(
+        ops.s,
+        &attention_combine_def,
+        &.{ part, sinks32, gate32, kc32 },
+        &.{.{ .shape = &shape_out, .dt = .float32 }},
+        .{ @as(usize, @intCast(nq * heads)) * tg, 1, 1 },
+        .{ tg, 1, 1 },
+        &ints,
+        &.{},
+        &result,
+    );
+    return ops.own(result[0]);
+}
+
 /// `ref_attn.attendRows` as one ops chain: tau (global layers with a floor), the l2 clips of q/k/r
 /// (tau after the clip, q and r only), the gamma-less v RMSNorm, the rel-bias einsum `rc @ proj`
 /// gathered per (q, kv) distance and zeroed outside `[0, extent)`, the causal + window mask, the
@@ -1231,7 +1431,14 @@ fn attentionImpl(
     // gather del sesgo quedan en ops MLX (arriba); el kernel recorre el KV por bloques con softmax
     // en línea, así que sirve para cualquier `nh`. La causalidad entre filas del bloque ya vive en
     // `allowed` (fila r, posición pos+r). Se toma sólo si `use_kernel`; el resto cae a ops.
+    // Con KV largo (`nh > 2048`) y pocas filas × cabezas un threadgroup por (fila, cabeza) deja la
+    // GPU ociosa, así que se parte el KV en `S` trozos (flash-decoding): fase 1 un threadgroup por
+    // (fila, cabeza, trozo) y fase 2 combina los parciales con la columna sink y el gate. Medido en
+    // la Studio: T=1 72→46 ms y T=2..8 también mejoran partiendo; con T=16 (24 cabezas = 384
+    // threadgroups) el kernel completo ya llena la GPU y partir sólo añade overhead (148→164 ms),
+    // por eso el camino partido exige además `nq*heads` bajo.
     if (use_kernel and nq >= 1 and nq <= 16) {
+        if (nh > 2048 and nq * heads < 320) return attentionSplitDecode(ops, qc, kc, v3, bias, allowed3, sinks, gate, nq, heads, group, hd);
         return attentionDecode(ops, qc, kc, v3, bias, allowed3, sinks, gate, nq, heads, group, hd);
     }
 
@@ -1470,6 +1677,29 @@ test "inkling2_ops: attention decode (nq=1) kernel matches ref_attn and the ops 
         defer o.deinit();
         try attendDecodeCase(a, &o, layer, 1, nh, 71 + nh, false);
     }
+}
+
+test "inkling2_ops: attention decode (nq=1) split-KV path matches ref_attn and the ops route, global layer, nh=30000" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    const a = testing.allocator;
+    // nh=30000 > 2048: la ruta del kernel parte el KV en S=min(ceil(nh/1024),64) trozos.
+    const layer = ref_attn.Layer{
+        .heads = 4,
+        .kv_heads = 2,
+        .head_dim = 3,
+        .d_rel = 2,
+        .extent = 3,
+        .qk_threshold = 1.5,
+        .rel_threshold = 1.5,
+        .n_floor = 2,
+        .alpha = 0.5,
+        .v_norm_eps = 1e-6,
+    };
+    var o = Ops{ .s = s };
+    defer o.deinit();
+    try attendDecodeCase(a, &o, layer, 1, 30000, 30071, false);
 }
 
 test "inkling2_ops: attention decode (nq=1) kernel matches ref_attn and the ops route, local window layer, nh=1,7,40,5000,12000" {
