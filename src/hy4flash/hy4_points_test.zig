@@ -29,6 +29,9 @@ const Tiny = struct {
         errdefer t.pack.deinit();
         const path = try std.fmt.allocPrintSentinel(a, "{s}/model.safetensors", .{dir}, 0);
         defer a.free(path);
+        const own_was = mlx.engine.own_weights;
+        mlx.engine.own_weights = true;
+        defer mlx.engine.own_weights = own_was;
         try model_weights.loadSafetensorsFile(a, &t.pack, path.ptr, t.cpu, true);
         const io = std.Io.Threaded.global_single_threaded.io();
         var d = try std.Io.Dir.openDirAbsolute(io, dir, .{});

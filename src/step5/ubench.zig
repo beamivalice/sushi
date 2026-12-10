@@ -1,14 +1,14 @@
 //! Step-5-Preview microbenches at release geometry (`H=64, G=4, D=192`), registered for `sushi-ubench`.
 //! Never carries `test` blocks (per `testsuite.md`).
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
 const step5_attn = @import("step5_attn.zig");
 const fwd = @import("step5_forward.zig");
 const report = @import("../ubench_report.zig");
 const bench = @import("sushi_exl3_ubench").bench_util;
 
-const Arr = mlx.mlx_array;
+const Arr = api.Arr;
 
 pub const benches = [_]report.Bench{attn_core};
 
@@ -32,7 +32,7 @@ pub const attn_core: report.Bench = .{
 };
 
 const Ctx = struct {
-    s: mlx.mlx_stream,
+    s: api.Stream,
     q: Arr,
     k: Arr,
     v: Arr,
@@ -42,7 +42,7 @@ const Ctx = struct {
 
 const Arm = struct { c: *const Ctx, fused: bool };
 
-fn stepFn(a: Arm, s: mlx.mlx_stream, _: usize, x: Arr) anyerror!Arr {
+fn stepFn(a: Arm, s: api.Stream, _: usize, x: Arr) anyerror!Arr {
     var o: Ops = .{ .s = s };
     defer o.deinit();
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
@@ -65,13 +65,13 @@ fn hostBf16(a: std.mem.Allocator, rnd: std.Random, shape: []const c_int) !Arr {
     for (shape) |d| n *= @intCast(d);
     const v = try a.alloc(u16, n);
     for (v) |*e| e.* = @truncate(@as(u32, @bitCast(rnd.floatNorm(f32) * 0.1)) >> 16);
-    return mlx.newData(v.ptr, shape, .bfloat16);
+    return api.newData(v.ptr, shape, .bfloat16);
 }
 
 fn runAttnCore(run: *report.Run) anyerror!void {
-    mlx.engine.enable();
-    const s = mlx.engine.stream();
-    const scope = mlx.engine.enter(s);
+    api.engine.enable();
+    const s = api.stream();
+    const scope = api.enter(s);
     defer scope.end();
     var prng = std.Random.DefaultPrng.init(0x57e5_a77e);
     const rnd = prng.random();

@@ -6,9 +6,9 @@
 //! Fast custom Cooler kernels handle BF16 ring writes and fused kv8 quantize-append / dequantize;
 //! kv6 and kv4 reuse MLX/Cooler's stock `kv_quant.{quantize,dequantize}Affine` cleanly.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const kv_quant = @import("../kv_quant.zig");
-const Arr = mlx.mlx_array;
+const Arr = api.Arr;
 const Kcfg = @import("step5_norm.zig").Kcfg;
 
 pub const group_size: u32 = 64;
@@ -38,50 +38,39 @@ pub const ring_write_source: [:0]const u8 =
     \\v_dst[d_off] = v_src[s_off];
 ;
 
-var ring_write_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var ring_write_kernel: ?api.Kernel = null;
 
-fn getRingWriteKernel() !mlx.mlx_fast_metal_kernel {
+fn getRingWriteKernel() !api.Kernel {
     if (ring_write_kernel) |k| return k;
-    const ins = [_][*:0]const u8{ "k_src", "v_src", "meta" };
-    const outs = [_][*:0]const u8{ "k_dst", "v_dst" };
-    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_string_free(iv);
-    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new("sushi_step5_ring_write", iv, ov, ring_write_source, "", true, false);
-    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    const k = try api.createKernel("sushi_step5_ring_write", &.{ "k_src", "v_src", "meta" }, &.{ "k_dst", "v_dst" }, ring_write_source, "", true, false);
     ring_write_kernel = k;
     return k;
 }
 
-const RingWriteKey = struct { engine: bool, rows: c_int, cols: c_int };
+const RingWriteKey = struct { rows: c_int, cols: c_int };
 var ring_write_cfgs: Kcfg.Cache(RingWriteKey) = .{};
 
 fn buildRingWrite(k: RingWriteKey) !Kcfg.Config {
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, k.cols }, 2, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, k.cols }, 2, .bfloat16));
+    const cfg = try api.newKernelConfig();
+    errdefer api.freeKernelConfig(cfg);
+    try cfg.addOutput(&.{ 1, k.cols }, .bfloat16);
+    try cfg.addOutput(&.{ 1, k.cols }, .bfloat16);
     const tgx = @min(k.cols, 256);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, k.cols, k.rows, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tgx, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "COLS", k.cols));
+    cfg.grid = .{ k.cols, k.rows, 1 };
+    cfg.group = .{ tgx, 1, 1 };
+    try cfg.addTemplate("COLS", .{ .int = k.cols });
     return cfg;
 }
 
-pub fn ringWriteInPlace(s: mlx.mlx_stream, k_src: Arr, v_src: Arr, k_dst: Arr, v_dst: Arr, start_row: c_int, ring_len: c_int) !bool {
-    if (!mlx.engine.isStream(s)) return false;
-    const sh = mlx.getShape(k_src);
+pub fn ringWriteInPlace(s: api.Stream, k_src: Arr, v_src: Arr, k_dst: Arr, v_dst: Arr, start_row: c_int, ring_len: c_int) !bool {
+    if (!api.isStream(s)) return false;
+    const sh = api.getShape(k_src);
     if (sh.len != 2 or sh[0] <= 0 or sh[1] <= 0) return false;
-    const cfg = try ring_write_cfgs.get(.{ .engine = mlx.engine.enabled, .rows = sh[0], .cols = sh[1] }, buildRingWrite);
+    const cfg = try ring_write_cfgs.get(.{ .rows = sh[0], .cols = sh[1] }, buildRingWrite);
     const mv = [_]i32{ start_row, ring_len };
-    const meta = try mlx.newData(&mv, &.{2}, .int32);
-    defer _ = mlx.mlx_array_free(meta);
-    const ins = [_]Arr{ k_src, v_src, meta };
-    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_array_free(iv);
-    const dsts = [_]Arr{ k_dst, v_dst };
-    try mlx.check(mlx.kernelApplyInPlace(try getRingWriteKernel(), iv, cfg, s, &dsts) orelse return false);
+    const meta = try api.newData(&mv, &.{2}, .int32);
+    defer api.free(meta);
+    try api.launchInPlace(try getRingWriteKernel(), &.{ k_src, v_src, meta }, cfg, &.{ k_dst, v_dst });
     return true;
 }
 
@@ -134,54 +123,44 @@ pub const kv_append_q8_source: [:0]const u8 =
     \\}
 ;
 
-var kv_append_q8_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var kv_append_q8_kernel: ?api.Kernel = null;
 
-fn getKvAppendQ8Kernel() !mlx.mlx_fast_metal_kernel {
+fn getKvAppendQ8Kernel() !api.Kernel {
     if (kv_append_q8_kernel) |k| return k;
-    const ins = [_][*:0]const u8{ "k_src", "v_src", "meta" };
-    const outs = [_][*:0]const u8{ "kq_dst", "ks_dst", "kb_dst", "vq_dst", "vs_dst", "vb_dst" };
-    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_string_free(iv);
-    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new("sushi_step5_kv_append_q8", iv, ov, kv_append_q8_source, "", true, false);
-    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    const k = try api.createKernel("sushi_step5_kv_append_q8", &.{ "k_src", "v_src", "meta" }, &.{ "kq_dst", "ks_dst", "kb_dst", "vq_dst", "vs_dst", "vb_dst" }, kv_append_q8_source, "", true, false);
     kv_append_q8_kernel = k;
     return k;
 }
 
-const KvAppendQ8Key = struct { engine: bool, rows: c_int, groups: c_int };
+const KvAppendQ8Key = struct { rows: c_int, groups: c_int };
 var kv_append_q8_cfgs: Kcfg.Cache(KvAppendQ8Key) = .{};
 
 fn buildKvAppendQ8(k: KvAppendQ8Key) !Kcfg.Config {
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    const cfg = try api.newKernelConfig();
+    errdefer api.freeKernelConfig(cfg);
     const gx = 2 * k.groups * 32;
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, k.groups * 16 }, 2, .uint32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, k.groups }, 2, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, k.groups }, 2, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, k.groups * 16 }, 2, .uint32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, k.groups }, 2, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, k.groups }, 2, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, gx, k.rows, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, @min(gx, 256), 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "GROUPS", k.groups));
+    try cfg.addOutput(&.{ 1, k.groups * 16 }, .uint32);
+    try cfg.addOutput(&.{ 1, k.groups }, .bfloat16);
+    try cfg.addOutput(&.{ 1, k.groups }, .bfloat16);
+    try cfg.addOutput(&.{ 1, k.groups * 16 }, .uint32);
+    try cfg.addOutput(&.{ 1, k.groups }, .bfloat16);
+    try cfg.addOutput(&.{ 1, k.groups }, .bfloat16);
+    cfg.grid = .{ gx, k.rows, 1 };
+    cfg.group = .{ @min(gx, 256), 1, 1 };
+    try cfg.addTemplate("GROUPS", .{ .int = k.groups });
     return cfg;
 }
 
-pub fn appendQ8InPlace(s: mlx.mlx_stream, k_src: Arr, v_src: Arr, dsts: [6]Arr, start_row: c_int, ring_len: c_int) !bool {
-    if (!mlx.engine.isStream(s)) return false;
-    const sh = mlx.getShape(k_src);
+pub fn appendQ8InPlace(s: api.Stream, k_src: Arr, v_src: Arr, dsts: [6]Arr, start_row: c_int, ring_len: c_int) !bool {
+    if (!api.isStream(s)) return false;
+    const sh = api.getShape(k_src);
     if (sh.len != 2 or sh[0] <= 0 or @rem(sh[1], 64) != 0) return false;
     const groups = @divExact(sh[1], 64);
-    const cfg = try kv_append_q8_cfgs.get(.{ .engine = mlx.engine.enabled, .rows = sh[0], .groups = groups }, buildKvAppendQ8);
+    const cfg = try kv_append_q8_cfgs.get(.{ .rows = sh[0], .groups = groups }, buildKvAppendQ8);
     const mv = [_]i32{ start_row, ring_len };
-    const meta = try mlx.newData(&mv, &.{2}, .int32);
-    defer _ = mlx.mlx_array_free(meta);
-    const ins = [_]Arr{ k_src, v_src, meta };
-    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_array_free(iv);
-    try mlx.check(mlx.kernelApplyInPlace(try getKvAppendQ8Kernel(), iv, cfg, s, &dsts) orelse return false);
+    const meta = try api.newData(&mv, &.{2}, .int32);
+    defer api.free(meta);
+    try api.launchInPlace(try getKvAppendQ8Kernel(), &.{ k_src, v_src, meta }, cfg, &dsts);
     return true;
 }
 
@@ -207,64 +186,48 @@ pub const kv_dequant_q8_source: [:0]const u8 =
     \\dst[3] = scale * uint8_t((word >> 24) & 0xffu) + bias;
 ;
 
-var kv_dequant_q8_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var kv_dequant_q8_kernel: ?api.Kernel = null;
 
-fn getKvDequantQ8Kernel() !mlx.mlx_fast_metal_kernel {
+fn getKvDequantQ8Kernel() !api.Kernel {
     if (kv_dequant_q8_kernel) |k| return k;
-    const ins = [_][*:0]const u8{ "q", "scales", "biases", "meta" };
-    const outs = [_][*:0]const u8{"out"};
-    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_string_free(iv);
-    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new("sushi_step5_kv_dequant_q8", iv, ov, kv_dequant_q8_source, "", true, false);
-    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    const k = try api.createKernel("sushi_step5_kv_dequant_q8", &.{ "q", "scales", "biases", "meta" }, &.{"out"}, kv_dequant_q8_source, "", true, false);
     kv_dequant_q8_kernel = k;
     return k;
 }
 
-const KvDequantQ8Key = struct { engine: bool, rows: c_int, words: c_int, groups: c_int };
+const KvDequantQ8Key = struct { rows: c_int, words: c_int, groups: c_int };
 var kv_dequant_q8_cfgs: Kcfg.Cache(KvDequantQ8Key) = .{};
 
 fn buildKvDequantQ8(k: KvDequantQ8Key) !Kcfg.Config {
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    const cfg = try api.newKernelConfig();
+    errdefer api.freeKernelConfig(cfg);
     const tg_x = @min(k.words, 128);
     const tg_y = @min(k.rows, @divTrunc(256, tg_x));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ k.rows, k.words * 4 }, 2, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, k.words, k.rows, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg_x, tg_y, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "WORDS", k.words));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "GROUPS", k.groups));
+    try cfg.addOutput(&.{ k.rows, k.words * 4 }, .bfloat16);
+    cfg.grid = .{ k.words, k.rows, 1 };
+    cfg.group = .{ tg_x, tg_y, 1 };
+    try cfg.addTemplate("WORDS", .{ .int = k.words });
+    try cfg.addTemplate("GROUPS", .{ .int = k.groups });
     return cfg;
 }
 
-pub fn dequantQ8(s: mlx.mlx_stream, q: Arr, scales: Arr, biases: Arr, rows: c_int, start_row: c_int, ring_len: c_int) !Arr {
-    const words = mlx.getShape(q)[1];
-    const groups = mlx.getShape(scales)[1];
-    const cfg = try kv_dequant_q8_cfgs.get(.{ .engine = mlx.engine.enabled, .rows = rows, .words = words, .groups = groups }, buildKvDequantQ8);
+pub fn dequantQ8(_: api.Stream, q: Arr, scales: Arr, biases: Arr, rows: c_int, start_row: c_int, ring_len: c_int) !Arr {
+    const words = api.getShape(q)[1];
+    const groups = api.getShape(scales)[1];
+    const cfg = try kv_dequant_q8_cfgs.get(.{ .rows = rows, .words = words, .groups = groups }, buildKvDequantQ8);
     const mv = [_]i32{ start_row, ring_len };
-    const meta = try mlx.newData(&mv, &.{2}, .int32);
-    defer _ = mlx.mlx_array_free(meta);
-    const ins = [_]Arr{ q, scales, biases, meta };
-    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_array_free(iv);
-    var ov = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, try getKvDequantQ8Kernel(), iv, cfg, s));
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
-    return out;
+    const meta = try api.newData(&mv, &.{2}, .int32);
+    defer api.free(meta);
+    return api.launch1(try getKvDequantQ8Kernel(), &.{ q, scales, biases, meta }, cfg);
 }
 
 // ── Generic Quantize/Dequantize Helpers (kv8 / kv6 / kv4) ────────────────────────────────────────
 
-pub fn quantizeRows(s: mlx.mlx_stream, x: Arr, cfg: kv_quant.KVQuantConfig) !kv_quant.QuantizedKV {
+pub fn quantizeRows(s: api.Stream, x: Arr, cfg: kv_quant.KVQuantConfig) !kv_quant.QuantizedKV {
     return kv_quant.quantizeAffine(s, x, cfg.group_size, cfg.bits);
 }
 
-pub fn dequantizeRows(s: mlx.mlx_stream, q: Arr, scales: Arr, biases: Arr, cfg: kv_quant.KVQuantConfig) !Arr {
+pub fn dequantizeRows(s: api.Stream, q: Arr, scales: Arr, biases: Arr, cfg: kv_quant.KVQuantConfig) !Arr {
     return kv_quant.dequantizeAffine(s, q, scales, biases, cfg.group_size, cfg.bits);
 }
 
@@ -273,9 +236,13 @@ pub fn dequantizeRows(s: mlx.mlx_stream, q: Arr, scales: Arr, biases: Arr, cfg: 
 const testing = std.testing;
 
 test "step5 kv: dequantQ8 matches stock kv_quant.dequantizeAffine byte-for-byte at head_dim=192" {
-    try mlx.requireGpu();
-    const s = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(s);
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
 
     const t: usize = 6;
     const cols: usize = 4 * 192;
@@ -283,22 +250,21 @@ test "step5 kv: dequantQ8 matches stock kv_quant.dequantizeAffine byte-for-byte 
     const host = try testing.allocator.alloc(f32, t * cols);
     defer testing.allocator.free(host);
     for (host) |*v| v.* = @floatCast(prng.random().floatNorm(f64) * 2.0);
-    const xf = try mlx.newData(host.ptr, &.{ @intCast(t), @intCast(cols) }, .float32);
-    defer _ = mlx.mlx_array_free(xf);
-    var xb = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(xb);
-    try mlx.check(mlx.mlx_astype(&xb, xf, .bfloat16, s));
+    const xf = try api.newData(host.ptr, &.{ @intCast(t), @intCast(cols) }, .float32);
+    defer api.free(xf);
+    const xb = try api.astype(xf, .bfloat16);
+    defer api.free(xb);
 
     var qkv = try quantizeRows(s, xb, kv_quant.KVQuantConfig.affine(8));
     defer qkv.deinit();
     const want = try dequantizeRows(s, qkv.q, qkv.scales, qkv.biases, kv_quant.KVQuantConfig.affine(8));
-    defer _ = mlx.mlx_array_free(want);
+    defer api.free(want);
     const got = try dequantQ8(s, qkv.q, qkv.scales, qkv.biases, @intCast(t), 0, 0);
-    defer _ = mlx.mlx_array_free(got);
+    defer api.free(got);
 
-    try mlx.check(mlx.mlx_array_eval(want));
-    try mlx.check(mlx.mlx_array_eval(got));
-    const wb = (mlx.mlx_array_data_bfloat16(want) orelse return error.HostRead)[0 .. t * cols];
-    const gb = (mlx.mlx_array_data_bfloat16(got) orelse return error.HostRead)[0 .. t * cols];
+    try api.eval(want);
+    try api.eval(got);
+    const wb = (try api.data(u16, want))[0 .. t * cols];
+    const gb = (try api.data(u16, got))[0 .. t * cols];
     try testing.expectEqualSlices(u16, wb, gb);
 }

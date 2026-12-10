@@ -1,0 +1,36 @@
+//! Rule `cooler-no-mlx-import`: Cooler-only production modules (`src/tensor/api.zig`,
+//! `src/step5/**`, and `src/hy4flash/**`, excluding `*_test.zig`) must never `@import`
+//! `src/mlx.zig` directly or via relative paths — all tensor ops go through `src/tensor/api.zig`.
+//! Oracle and MLX-interoperability tests remain isolated in `*_test.zig`.
+const std = @import("std");
+const Ast = std.zig.Ast;
+const rule = @import("rule.zig");
+
+pub const name = "cooler-no-mlx-import";
+pub const reason = "Cooler-only prod modules (tensor/api.zig, step5/**, hy4flash/**) never @import mlx.zig; use src/tensor/api.zig";
+
+fn isProtectedProdFile(file: []const u8) bool {
+    if (std.mem.eql(u8, file, "src/tensor/api.zig")) return true;
+    if (rule.testFile(file)) return false;
+    return std.mem.startsWith(u8, file, "src/step5/") or
+        std.mem.startsWith(u8, file, "src/hy4flash/");
+}
+
+pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !void {
+    if (!isProtectedProdFile(report.file)) return;
+    const owners = try rule.owners(arena, tree);
+    const imports = try rule.collectImports(arena, tree);
+    const dir = std.fs.path.dirname(report.file) orelse return;
+    for (imports.items) |imp| {
+        const key = if (rule.ownerOf(owners.items, imp.token)) |o| o.key else "-";
+        const target = imp.target orelse {
+            try report.add(tree, imp.token, key, "forbidden non-literal @import(...): Cooler-only prod modules must use static literal imports", .{});
+            continue;
+        };
+        if (!std.mem.endsWith(u8, target, ".zig")) continue;
+        const resolved = try std.fs.path.resolvePosix(arena, &.{ dir, target });
+        if (std.mem.eql(u8, resolved, "src/mlx.zig")) {
+            try report.add(tree, imp.token, key, "forbidden @import(\"{s}\"): Cooler-only prod modules must use src/tensor/api.zig instead of mlx.zig", .{target});
+        }
+    }
+}

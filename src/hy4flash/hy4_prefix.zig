@@ -5,7 +5,7 @@
 //! (`rollbackLive`) with no copy. A point stored past the state's life (`capture`, an SSMCheckpoint) holds views of the
 //! rows too; the SSD tier stores it as a whole record.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const trunk = @import("../trunk.zig");
 const pc = @import("../prefix_cache.zig");
 const kv_disk_cache = @import("../kv_disk_cache.zig");
@@ -24,7 +24,7 @@ const snap_slots = [per_layer][2]?usize{ .{ 0, 1 }, .{ 2, 3 }, .{ 4, null }, .{ 
 
 const Spec = struct {
     pub const deps = .{
-        .mlx = mlx,
+        .mlx = api.prefix_compat,
         .trunk = trunk,
         .pc = pc,
         .kv_disk_cache = kv_disk_cache,
@@ -70,7 +70,7 @@ const Spec = struct {
         return std.meta.eql(kv, kv_quant.KVQuantConfig.engine_default) or std.meta.eql(kv, kv_quant.KVQuantConfig.dense);
     }
 
-    pub fn stateArrays(st: anytype, out: *[max_state_arrays]mlx.mlx_array) []const mlx.mlx_array {
+    pub fn stateArrays(st: anytype, out: *[max_state_arrays]api.Arr) []const api.Arr {
         return hy4_kv.stateArrays(st, out);
     }
 
@@ -241,13 +241,13 @@ test "hy4 prefix: setDiskGrownSpec sets row_bytes from the configured KV width (
 }
 
 test "hy4 prefix: the held bytes count each store once, two stores a dry recording made as two" {
-    try mlx.requireGpu();
+    try api.requireGpu();
     const core = @import("../tensor/core.zig");
     const plan = @import("../tensor/plan/plan_api.zig");
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const scope = mlx.engine.enter(mlx.engine.stream());
+    const scope = api.enter(api.stream());
     defer scope.end();
     var rec = plan.Recorder.begin(std.testing.allocator);
     defer rec.deinit();
@@ -255,32 +255,32 @@ test "hy4 prefix: the held bytes count each store once, two stores a dry recordi
     defer driver.deinit();
     try core.beginRecording(.{ .dry = .{ .driver = &driver } }, &rec);
     defer core.endRecording() catch {};
-    var a = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(a);
-    var b = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(b);
-    try mlx.check(mlx.engine.freshArray(&a, &.{ 64, 64 }, .float32));
-    try mlx.check(mlx.engine.freshArray(&b, &.{ 64, 64 }, .float32));
-    var shared = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(shared);
-    try mlx.check(mlx.mlx_array_set(&shared, a));
+    var a = api.empty();
+    defer api.free(a);
+    var b = api.empty();
+    defer api.free(b);
+    try api.check(api.engine.freshArray(&a, &.{ 64, 64 }, .float32));
+    try api.check(api.engine.freshArray(&b, &.{ 64, 64 }, .float32));
+    var shared = api.empty();
+    defer api.free(shared);
+    try api.set(&shared, a);
     var held: Held = .{ .gpa = std.testing.allocator };
     defer held.deinit();
-    const row: [hy4_kv.point_arrays]?mlx.mlx_array = .{ a, b, shared, null, null, null };
+    const row: [hy4_kv.point_arrays]?api.Arr = .{ a, b, shared, null, null, null };
     try held.addPoint(&.{row});
     try std.testing.expectEqual(2 * pool_class.poolBytes(64 * 64 * 4), held.bytes);
 
     // `addRequest` includes standalone `last_hidden` and `last_picks` and deduplicates when shared with fixed blocks.
     var r: hy4_model.Request = .{};
-    var h_arr = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(h_arr);
-    var pk_rows = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(pk_rows);
-    var pk_keep = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(pk_keep);
-    try mlx.check(mlx.engine.freshArray(&h_arr, &.{ 1, 64 }, .float32));
-    try mlx.check(mlx.engine.freshArray(&pk_rows, &.{64}, .uint32));
-    try mlx.check(mlx.engine.freshArray(&pk_keep, &.{ 1, 64 }, .bool_));
+    var h_arr = api.empty();
+    defer api.free(h_arr);
+    var pk_rows = api.empty();
+    defer api.free(pk_rows);
+    var pk_keep = api.empty();
+    defer api.free(pk_keep);
+    try api.check(api.engine.freshArray(&h_arr, &.{ 1, 64 }, .float32));
+    try api.check(api.engine.freshArray(&pk_rows, &.{64}, .uint32));
+    try api.check(api.engine.freshArray(&pk_keep, &.{ 1, 64 }, .bool_));
     r.last_hidden = h_arr;
     r.last_picks[0] = .{ .rows = pk_rows, .keep = pk_keep };
     var req_held: Held = .{ .gpa = std.testing.allocator };
@@ -333,6 +333,12 @@ test "hy4 prefix: disk_checkpoint_cap is 160, restoreEntry rejects zero-byte rel
 }
 
 test "R3S-09: hy4_prefix.pack frees layers and point arrays when m.placeholder is null" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
     const a = std.testing.allocator;
     var dummy_model: hy4_model.Model = undefined;
     dummy_model.config = std.mem.zeroes(@TypeOf(dummy_model.config));
@@ -343,16 +349,16 @@ test "R3S-09: hy4_prefix.pack frees layers and point arrays when m.placeholder i
     defer a.free(points);
     for (points) |*row| row.* = @splat(null);
     var z = [_]u8{42};
-    points[0][0] = try mlx.newData(&z, &.{1}, .uint8);
+    points[0][0] = try api.newData(&z, &.{1}, .uint8);
 
     try std.testing.expectError(error.Hy4CheckpointPlaceholder, pack(a, &dummy_model, points, 4));
     try std.testing.expect(points[0][0] == null);
 
     var ph_data = [_]u8{0};
-    const ph = try mlx.newData(&ph_data, &.{1}, .uint8);
-    defer _ = mlx.mlx_array_free(ph);
+    const ph = try api.newData(&ph_data, &.{1}, .uint8);
+    defer api.free(ph);
     dummy_model.placeholder = ph;
-    points[0][0] = try mlx.newData(&z, &.{1}, .uint8);
+    points[0][0] = try api.newData(&z, &.{1}, .uint8);
     try std.testing.expectError(error.Hy4CheckpointMismatch, pack(a, &dummy_model, points[0..1], 4));
     try std.testing.expect(points[0][0] == null);
 }

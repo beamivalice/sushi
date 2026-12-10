@@ -59,6 +59,9 @@ fn load(dir: []const u8, name: []const u8, s: mlx.mlx_stream) !model_weights.Wei
     std.Io.Dir.cwd().access(std.Io.Threaded.global_single_threaded.io(), path, .{}) catch return error.FileNotFound;
     var w = model_weights.Weights.init(testing.allocator);
     errdefer w.deinit();
+    const own_was = mlx.engine.own_weights;
+    if (mlx.engine.isStream(s)) mlx.engine.own_weights = true;
+    defer mlx.engine.own_weights = own_was;
     try model_weights.loadSafetensorsFile(testing.allocator, &w, path.ptr, s, true);
     return w;
 }
@@ -410,6 +413,9 @@ const AffinePack = struct {
         for ([_][]const u8{ "model.safetensors", "model-vision.safetensors" }) |name| {
             const path = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ dir, name }, 0);
             defer a.free(path);
+            const own_was = mlx.engine.own_weights;
+            if (mlx.engine.isStream(s)) mlx.engine.own_weights = true;
+            defer mlx.engine.own_weights = own_was;
             try model_weights.loadSafetensorsFile(a, &w, path.ptr, s, true);
         }
         var d = try std.Io.Dir.openDirAbsolute(io, dir, .{});
@@ -583,7 +589,6 @@ test "hy4 vision: a tower matrix in a form the pack does not state is refused by
         } else |err| try testing.expectEqual(error.Hy4VisionTensorFormat, err);
     }
 }
-
 
 /// `‖a - b‖ / ‖b‖` over all values.
 fn relRms(g: []const f32, r: []const f32) f64 {
@@ -816,13 +821,13 @@ fn releaseTower(w: *model_weights.Weights, v: hy4_config.Vision) !void {
     }
     const out: c_int = @intCast(v.out_hidden);
     const vectors = [_]struct { []const u8, c_int }{
-        .{ "vit.layers.0.input_layernorm.weight", h },      .{ "vit.layers.0.input_layernorm.bias", h },
-        .{ "vit.layers.0.post_attention_layernorm.weight", h }, .{ "vit.layers.0.post_attention_layernorm.bias", h },
-        .{ "vit.layers.0.self_attn.q_proj.bias", h },       .{ "vit.layers.0.self_attn.k_proj.bias", h },
-        .{ "vit.layers.0.self_attn.v_proj.bias", h },       .{ "vit.layers.0.self_attn.o_proj.bias", h },
+        .{ "vit.layers.0.input_layernorm.weight", h },                 .{ "vit.layers.0.input_layernorm.bias", h },
+        .{ "vit.layers.0.post_attention_layernorm.weight", h },        .{ "vit.layers.0.post_attention_layernorm.bias", h },
+        .{ "vit.layers.0.self_attn.q_proj.bias", h },                  .{ "vit.layers.0.self_attn.k_proj.bias", h },
+        .{ "vit.layers.0.self_attn.v_proj.bias", h },                  .{ "vit.layers.0.self_attn.o_proj.bias", h },
         .{ "vit.layers.0.mlp.dense_h_to_4h.bias", @intCast(v.inter) }, .{ "vit.layers.0.mlp.dense_4h_to_h.bias", h },
-        .{ "vit.embeddings.patch_embedding.bias", h },      .{ "vit.perceive.norm.weight", h },
-        .{ "vit.perceive.proj.0.bias", cells },             .{ "vit.perceive.proj.2.bias", out },
+        .{ "vit.embeddings.patch_embedding.bias", h },                 .{ "vit.perceive.norm.weight", h },
+        .{ "vit.perceive.proj.0.bias", cells },                        .{ "vit.perceive.proj.2.bias", out },
         .{ "vit.perceive.image_newline", out },
     };
     for (vectors) |vec| try put(w, vec[0], &.{vec[1]}, .bfloat16);

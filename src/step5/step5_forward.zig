@@ -10,7 +10,7 @@
 //! - MoE: FP32 router (`sigmoid + router_bias`, `weights = (s + b) - b`, renorm `1e-20`, `* scaling_factor`),
 //!   BF16 multi-vector expert GEMV (`step5_expert_mv`), slot-order FP32 accumulate -> BF16, FP32 combine with `share_expert`.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const mlx_pages = @import("../mlx_pages.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
 const exl3 = @import("sushi_exl3");
@@ -24,7 +24,7 @@ const step5_kv = @import("step5_kv.zig");
 const step5_store = @import("step5_store.zig");
 const step5_stq = @import("step5_stq.zig");
 const step5_expert_mv = @import("step5_expert_mv.zig");
-const Arr = mlx.mlx_array;
+const Arr = api.Arr;
 
 /// Test seam: toggle custom Metal kernels vs pure stock-op reference path on GPU streams.
 pub var kernels_on: bool = true;
@@ -47,7 +47,7 @@ pub fn groupRows(drafts: usize, cap: usize, slots: usize) usize {
 }
 
 fn useGpuKernels(o: *const Ops) bool {
-    return kernels_on and mlx.streamIsGpu(o.s);
+    return kernels_on and api.streamIsGpu(o.s);
 }
 
 fn ci(v: usize) c_int {
@@ -168,7 +168,7 @@ pub const LayerDebug = struct {
 /// matching Hy4's `mmByRow` so every verify row matches 1-row decode bit-for-bit instead of switching
 /// to `gemv_wide` (BF16) / `steel` (F32) with a different K-reduction order.
 pub fn mmByRow(o: *Ops, a: Arr, b: Arr) !Arr {
-    const t = mlx.getShape(a)[0];
+    const t = api.getShape(a)[0];
     if (t < 2 or t > verify_rows_max) return o.binary(.mm, a, b);
     const tu: usize = @intCast(t);
     var rows: [verify_rows_max]Arr = undefined;
@@ -181,13 +181,13 @@ pub fn mmByRow(o: *Ops, a: Arr, b: Arr) !Arr {
 
 pub fn linearBf16(o: *Ops, x: Arr, lin: Lin) !Arr {
     if (lin.stq) |bank| return step5_stq.applyStored(o, x, bank);
-    const xb = if (mlx.mlx_array_dtype(x) == .bfloat16) x else try o.cast(x, .bfloat16);
+    const xb = if (api.dtype(x) == .bfloat16) x else try o.cast(x, .bfloat16);
     return mmByRow(o, xb, try o.transpose(lin.w, &.{ 1, 0 }));
 }
 
 pub fn linearF32(o: *Ops, x: Arr, lin: Lin, lm_head_nax: bool) !Arr {
     if (lin.stq) |bank| return step5_stq.applyWith(o, x, bank, lm_head_nax);
-    const xb = if (mlx.mlx_array_dtype(x) == .bfloat16) x else try o.cast(x, .bfloat16);
+    const xb = if (api.dtype(x) == .bfloat16) x else try o.cast(x, .bfloat16);
     return o.cast(try mmByRow(o, xb, try o.transpose(lin.w, &.{ 1, 0 })), .float32);
 }
 
@@ -204,12 +204,12 @@ pub fn dsaScoreSpan(g: usize, n_comp: usize) usize {
 }
 
 fn readHostPicks(o: *Ops, picks: Arr, result: ?u32, eval_always: bool) ![]const u32 {
-    const c = if (mlx.mlx_array_dtype(picks) == .uint32) try o.contiguous(picks) else try o.contiguous(try o.cast(picks, .uint32));
-    if (eval_always or !mlx.engine.isStream(o.s)) try mlx.check(mlx.mlx_array_eval(c));
+    const c = if (api.dtype(picks) == .uint32) try o.contiguous(picks) else try o.contiguous(try o.cast(picks, .uint32));
+    if (eval_always or !api.isStream(o.s)) try api.eval(c);
     return if (result) |experts|
-        try mlx.hostResult(u32, c, experts)
+        try api.hostResult(u32, c, experts)
     else
-        (mlx.mlx_array_data_uint32(c) orelse return error.HostRead)[0..mlx.mlx_array_size(c)];
+        (try api.data(u32, c))[0..api.size(c)];
 }
 
 fn copyPicksInto(gpa: std.mem.Allocator, out: *std.ArrayList(u32), raw: []const u32) ![]u32 {
@@ -237,48 +237,44 @@ pub fn hostPicksAsyncInto(gpa: std.mem.Allocator, out: *std.ArrayList(u32), o: *
 }
 
 /// Allocates a zero-initialized `[rows, cols]` FP32 ring buffer for multi-group streamed MoE accumulation.
-pub fn placedZeros(s: mlx.mlx_stream, rows: c_int, cols: c_int) !Arr {
-    if (mlx.engine.isStream(s)) {
+pub fn placedZeros(s: api.Stream, rows: c_int, cols: c_int) !Arr {
+    if (api.isStream(s)) {
         var out = (try mlx_pages.ringBuffer(&.{ rows, cols }, .float32, s)).array;
-        errdefer _ = mlx.mlx_array_free(out);
-        var z = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(z);
-        try mlx.check(mlx.mlx_zeros(&z, &[_]c_int{ rows, cols }, 2, .float32, s));
+        errdefer api.free(out);
+        const z = try api.zeros(&.{ rows, cols }, .float32);
+        defer api.free(z);
         const written = blk: {
-            var up = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(up);
+            var up = api.empty();
+            errdefer api.free(up);
             break :blk try mlx_pages.InPlace.adopt(out, .ring).write(&up, z, &.{ 0, 0 }, &.{ rows, cols }, s);
         };
-        _ = mlx.mlx_array_free(out);
+        api.free(out);
         out = written.array;
         try written.landed(s);
         return out;
     }
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_zeros(&out, &[_]c_int{ rows, cols }, 2, .float32, s));
-    return out;
+    return api.zeros(&.{ rows, cols }, .float32);
 }
 
 /// Writes `val` `[rows, cols]` FP32 into `dst.*` in place.
-pub fn landRowsAsync(s: mlx.mlx_stream, dst: *Arr, val: Arr) !void {
-    const sh = mlx.getShape(val);
-    if (mlx.engine.isStream(s)) {
+pub fn landRowsAsync(s: api.Stream, dst: *Arr, val: Arr) !void {
+    const sh = api.getShape(val);
+    if (api.isStream(s)) {
         const written = blk: {
-            var up = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(up);
+            var up = api.empty();
+            errdefer api.free(up);
             break :blk try mlx_pages.InPlace.adopt(dst.*, .ring).write(&up, val, &.{ 0, 0 }, &.{ sh[0], sh[1] }, s);
         };
-        _ = mlx.mlx_array_free(dst.*);
+        api.free(dst.*);
         dst.* = written.array;
         try written.landed(s);
     } else {
-        try mlx.check(mlx.mlx_array_set(dst, val));
+        try api.set(dst, val);
     }
 }
 
 /// Zero-centered `Step5RMSNorm`: `x * rsqrt(mean(x^2) + eps) * (1.0 + w.float())` -> `out_dt`.
-pub fn rmsNorm(o: *Ops, x: Arr, w: Arr, eps: f32, narrow_in: bool, out_dt: mlx.mlx_dtype) !Arr {
+pub fn rmsNorm(o: *Ops, x: Arr, w: Arr, eps: f32, narrow_in: bool, out_dt: api.Dtype) !Arr {
     if (useGpuKernels(o) and step5_norm.rmsApplies(o.s, x, w)) {
         return o.own(try step5_norm.rms(o.s, x, w, eps, 1.0, narrow_in, out_dt));
     }
@@ -310,7 +306,7 @@ pub fn clampedSwiglu(o: *Ops, gate: Arr, up: Arr, limit: f32) !Arr {
 
 /// Fused dense MLP (`Step5MLP`): `down(clamped_swiglu(gate(x), up(x), limit))` -> `[T, H]` BF16.
 pub fn forwardDenseMlp(o: *Ops, x: Arr, mlp: DenseMlp, limit: f32, at: ?At) !Arr {
-    const exact = mlx.engine.exactF32();
+    const exact = api.engine.exactF32();
     defer exact.end();
     const g = try linearBf16(o, x, mlp.gate);
     const u = try linearBf16(o, x, mlp.up);
@@ -421,7 +417,7 @@ pub fn forwardHeadWith(
     lm_head_nax: bool,
     at: ?At,
 ) !Arr {
-    const sh = mlx.getShape(residual);
+    const sh = api.getShape(residual);
     const t = sh[0];
     const target = if (!all_logits and t > 1 and at == null)
         try o.slice(residual, 0, t - 1, t)
@@ -451,7 +447,7 @@ pub fn forwardAttn(
     dbg: ?*LayerDebug,
 ) !Arr {
     const use_gpu = useGpuKernels(o);
-    const sh = mlx.getShape(normed);
+    const sh = api.getShape(normed);
     const t: usize = @intCast(sh[0]);
     const hq: usize = cfg.num_attention_heads;
     const g: usize = cfg.num_attention_groups;
@@ -1107,7 +1103,7 @@ pub fn forwardAttnJoinedGroups(
 /// that `sl.append` writes and single-token decode (`t == 1`) attends to.
 pub fn roundTripQuantKv(o: *Ops, k: Arr, v: Arr, sl: *const step5_store.SlidingState) !struct { k: Arr, v: Arr } {
     if (!sl.kv_cfg.isQuant()) return .{ .k = k, .v = v };
-    const sh = mlx.getShape(k);
+    const sh = api.getShape(k);
     const t_rows = sh[0];
     const shape3 = [_]c_int{ t_rows, ci(sl.hkv), ci(sl.head_dim) };
     const cols = ci(sl.hkv * sl.head_dim);
@@ -1162,7 +1158,7 @@ pub fn routeLayer(
     penalty: ?Arr,
     slot_map: ?Arr,
 ) !Routed {
-    const exact = mlx.engine.exactF32();
+    const exact = api.engine.exactF32();
     defer exact.end();
     const use_gpu = useGpuKernels(o);
     const e_num: usize = cfg.moe_num_experts;
@@ -1183,12 +1179,12 @@ pub fn routeLayer(
             slot_map,
         );
         const picks = o.own(picked.picks) catch |e| {
-            _ = mlx.mlx_array_free(picked.weights);
-            if (picked.slots) |sl| _ = mlx.mlx_array_free(sl);
+            api.free(picked.weights);
+            if (picked.slots) |sl| api.free(sl);
             return e;
         };
         const weights = o.own(picked.weights) catch |e| {
-            if (picked.slots) |sl| _ = mlx.mlx_array_free(sl);
+            if (picked.slots) |sl| api.free(sl);
             return e;
         };
         const slots = if (picked.slots) |sl| try o.own(sl) else null;
@@ -1196,8 +1192,8 @@ pub fn routeLayer(
     }
     const picked = try routeRef(o, gpa, logits, bias, top_k, cfg.norm_expert_weight, cfg.moe_router_scaling_factor);
     if (slot_map) |sm| {
-        const flat = try o.reshape(picked.picks, &.{@intCast(mlx.mlx_array_size(picked.picks))});
-        const mapped = try o.reshape(try o.cast(try o.take(sm, flat, 0), .uint32), mlx.getShape(picked.picks));
+        const flat = try o.reshape(picked.picks, &.{@intCast(api.size(picked.picks))});
+        const mapped = try o.reshape(try o.cast(try o.take(sm, flat, 0), .uint32), api.getShape(picked.picks));
         return .{ .picks = picked.picks, .weights = picked.weights, .slots = mapped };
     }
     return .{ .picks = picked.picks, .weights = picked.weights, .slots = null };
@@ -1216,11 +1212,11 @@ pub fn forwardBf16Banks(
     down_bank: Arr,
     top_k: usize,
     limit: f32,
-    out_dt: mlx.mlx_dtype,
+    out_dt: api.Dtype,
     at: ?At,
 ) !Arr {
     const use_gpu = useGpuKernels(o);
-    const sh = mlx.getShape(ffn_in);
+    const sh = api.getShape(ffn_in);
     const t: usize = @intCast(sh[0]);
     const h: usize = @intCast(sh[1]);
     const p_len = t * top_k;
@@ -1281,7 +1277,7 @@ fn forwardMoe(
     at: ?At,
     dbg: ?*LayerDebug,
 ) !Arr {
-    const exact = mlx.engine.exactF32();
+    const exact = api.engine.exactF32();
     defer exact.end();
     const e_num: usize = cfg.moe_num_experts;
     const top_k: usize = cfg.moe_top_k;
@@ -1326,15 +1322,14 @@ fn rmsNorm3dRef(o: *Ops, x: Arr, w: Arr, eps: f32) !Arr {
 }
 
 fn neoxRopeRef(o: *Ops, gpa: std.mem.Allocator, x: Arr, inv_freq: Arr, pos0: usize, rot_span: usize) !Arr {
-    const sh = mlx.getShape(x);
+    const sh = api.getShape(x);
     const t: usize = @intCast(sh[0]);
     const d: usize = @intCast(sh[2]);
     const half = rot_span / 2;
     if (half == 0) return x;
 
     const inv_c = try o.contiguous(try o.cast(inv_freq, .float32));
-    try mlx.check(mlx.mlx_array_eval(inv_c));
-    const inv_d = (mlx.mlx_array_data_float32(inv_c) orelse return error.HostRead)[0..half];
+    const inv_d = (try api.data(f32, inv_c))[0..half];
 
     const cos_host = try gpa.alloc(f32, t * half);
     defer gpa.free(cos_host);
@@ -1348,8 +1343,8 @@ fn neoxRopeRef(o: *Ops, gpa: std.mem.Allocator, x: Arr, inv_freq: Arr, pos0: usi
             sin_host[ti * half + i] = bf16Round(@sin(ang));
         }
     }
-    const cos_a = try o.own(try mlx.newData(cos_host.ptr, &.{ ci(t), 1, ci(half) }, .float32));
-    const sin_a = try o.own(try mlx.newData(sin_host.ptr, &.{ ci(t), 1, ci(half) }, .float32));
+    const cos_a = try o.own(try api.newData(cos_host.ptr, &.{ ci(t), 1, ci(half) }, .float32));
+    const sin_a = try o.own(try api.newData(sin_host.ptr, &.{ ci(t), 1, ci(half) }, .float32));
 
     const xf = try o.cast(x, .float32);
     const x0 = try o.slice(xf, 2, 0, ci(half));
@@ -1376,7 +1371,7 @@ fn idxNormRopeRef(
     w_bias: f32,
     subtract_mean: bool,
 ) !Arr {
-    const sh = mlx.getShape(x);
+    const sh = api.getShape(x);
     const t: usize = @intCast(sh[0]);
     const x3 = try o.cast(try o.reshape(x, &.{ ci(t), ci(nh), ci(d) }), .float32);
     const centered = if (subtract_mean) blk: {
@@ -1431,12 +1426,9 @@ fn dsaSelectRef(
         const qf = try o.contiguous(try o.cast(iq, .float32));
         const wf = try o.contiguous(weights);
         const sf = try o.contiguous(summary_fp8.?);
-        try mlx.check(mlx.mlx_array_eval(qf));
-        try mlx.check(mlx.mlx_array_eval(wf));
-        try mlx.check(mlx.mlx_array_eval(sf));
-        const qd = (mlx.mlx_array_data_float32(qf) orelse return error.HostRead)[0 .. t * g * hpg * dp];
-        const sd = (mlx.mlx_array_data_uint8(sf) orelse return error.HostRead)[0 .. n_comp * dp];
-        w_host = (mlx.mlx_array_data_float32(wf) orelse return error.HostRead)[0 .. t * g * hpg];
+        const qd = (try api.data(f32, qf))[0 .. t * g * hpg * dp];
+        const sd = (try api.data(u8, sf))[0 .. n_comp * dp];
+        w_host = (try api.data(f32, wf))[0 .. t * g * hpg];
 
         q_e4 = try gpa.alloc(f32, qd.len);
         for (qd, q_e4) |qv, *dst| dst.* = step5_index.hostE4m3ToF32(step5_index.hostF32ToE4m3(qv));
@@ -1493,27 +1485,26 @@ fn dsaSelectRef(
     }
 
     return .{
-        .packed_regions = try o.own(try mlx.newData(packed_host.ptr, &.{ ci(rows), ci(stride) }, .int32)),
-        .counts = try o.own(try mlx.newData(counts_host.ptr, &.{ci(rows)}, .int32)),
+        .packed_regions = try o.own(try api.newData(packed_host.ptr, &.{ ci(rows), ci(stride) }, .int32)),
+        .counts = try o.own(try api.newData(counts_host.ptr, &.{ci(rows)}, .int32)),
     };
 }
 
 fn unpackLogicalRegions(o: *Ops, gpa: std.mem.Allocator, packed_regions: Arr, g: usize, t: usize, stride: usize) !Arr {
     const pc = try o.contiguous(packed_regions);
-    try mlx.check(mlx.mlx_array_eval(pc));
     const total = g * t * stride;
-    const src = (mlx.mlx_array_data_int32(pc) orelse return error.HostRead)[0..total];
+    const src = (try api.data(i32, pc))[0..total];
     const dst = try gpa.alloc(i32, total);
     defer gpa.free(dst);
     for (src, dst) |v, *d| {
         d.* = if (v < 0) -1 else (v & ((1 << 24) - 1));
     }
-    return o.own(try mlx.newData(dst.ptr, &.{ ci(g), ci(t), ci(stride) }, .int32));
+    return o.own(try api.newData(dst.ptr, &.{ ci(g), ci(t), ci(stride) }, .int32));
 }
 
 pub fn slidingAttnRef(o: *Ops, gpa: std.mem.Allocator, q: Arr, k: Arr, v: Arr, p0: c_int, window: c_int, scale: f32) !Arr {
-    const qs = mlx.getShape(q);
-    const ks = mlx.getShape(k);
+    const qs = api.getShape(q);
+    const ks = api.getShape(k);
     const t: usize = @intCast(qs[0]);
     const hq: usize = @intCast(qs[1]);
     const d: usize = @intCast(qs[2]);
@@ -1524,12 +1515,9 @@ pub fn slidingAttnRef(o: *Ops, gpa: std.mem.Allocator, q: Arr, k: Arr, v: Arr, p
     const qf = try o.contiguous(try o.cast(q, .float32));
     const kf = try o.contiguous(try o.cast(k, .float32));
     const vf = try o.contiguous(try o.cast(v, .float32));
-    try mlx.check(mlx.mlx_array_eval(qf));
-    try mlx.check(mlx.mlx_array_eval(kf));
-    try mlx.check(mlx.mlx_array_eval(vf));
-    const qd = (mlx.mlx_array_data_float32(qf) orelse return error.HostRead)[0 .. t * hq * d];
-    const kd = (mlx.mlx_array_data_float32(kf) orelse return error.HostRead)[0 .. n_kv * g * d];
-    const vd = (mlx.mlx_array_data_float32(vf) orelse return error.HostRead)[0 .. n_kv * g * d];
+    const qd = (try api.data(f32, qf))[0 .. t * hq * d];
+    const kd = (try api.data(f32, kf))[0 .. n_kv * g * d];
+    const vd = (try api.data(f32, vf))[0 .. n_kv * g * d];
 
     const out = try gpa.alloc(f32, t * hq * d);
     defer gpa.free(out);
@@ -1569,7 +1557,7 @@ pub fn slidingAttnRef(o: *Ops, gpa: std.mem.Allocator, q: Arr, k: Arr, v: Arr, p
             }
         }
     }
-    return o.cast(try o.own(try mlx.newData(out.ptr, &.{ ci(t), ci(hq), ci(d) }, .float32)), .bfloat16);
+    return o.cast(try o.own(try api.newData(out.ptr, &.{ ci(t), ci(hq), ci(d) }, .float32)), .bfloat16);
 }
 
 fn sparseAttnRef(
@@ -1583,9 +1571,9 @@ fn sparseAttnRef(
     rsize: usize,
     scale: f32,
 ) !Arr {
-    const qs = mlx.getShape(q);
-    const ks = mlx.getShape(k);
-    const ps = mlx.getShape(packed_regions);
+    const qs = api.getShape(q);
+    const ks = api.getShape(k);
+    const ps = api.getShape(packed_regions);
     const t: usize = @intCast(qs[0]);
     const hq: usize = @intCast(qs[1]);
     const d: usize = @intCast(qs[2]);
@@ -1599,16 +1587,11 @@ fn sparseAttnRef(
     const vf = try o.contiguous(try o.cast(v, .float32));
     const pc = try o.contiguous(packed_regions);
     const cc = try o.contiguous(counts);
-    try mlx.check(mlx.mlx_array_eval(qf));
-    try mlx.check(mlx.mlx_array_eval(kf));
-    try mlx.check(mlx.mlx_array_eval(vf));
-    try mlx.check(mlx.mlx_array_eval(pc));
-    try mlx.check(mlx.mlx_array_eval(cc));
-    const qd = (mlx.mlx_array_data_float32(qf) orelse return error.HostRead)[0 .. t * hq * d];
-    const kd = (mlx.mlx_array_data_float32(kf) orelse return error.HostRead)[0 .. n_kv * g * d];
-    const vd = (mlx.mlx_array_data_float32(vf) orelse return error.HostRead)[0 .. n_kv * g * d];
-    const pd = (mlx.mlx_array_data_int32(pc) orelse return error.HostRead)[0 .. g * t * stride];
-    const cd = (mlx.mlx_array_data_int32(cc) orelse return error.HostRead)[0 .. g * t];
+    const qd = (try api.data(f32, qf))[0 .. t * hq * d];
+    const kd = (try api.data(f32, kf))[0 .. n_kv * g * d];
+    const vd = (try api.data(f32, vf))[0 .. n_kv * g * d];
+    const pd = (try api.data(i32, pc))[0 .. g * t * stride];
+    const cd = (try api.data(i32, cc))[0 .. g * t];
 
     const out = try gpa.alloc(f32, t * hq * d);
     defer gpa.free(out);
@@ -1662,7 +1645,7 @@ fn sparseAttnRef(
             }
         }
     }
-    return o.cast(try o.own(try mlx.newData(out.ptr, &.{ ci(t), ci(hq), ci(d) }, .float32)), .bfloat16);
+    return o.cast(try o.own(try api.newData(out.ptr, &.{ ci(t), ci(hq), ci(d) }, .float32)), .bfloat16);
 }
 
 fn routeRef(
@@ -1674,15 +1657,13 @@ fn routeRef(
     renorm: bool,
     scale: f32,
 ) !struct { picks: Arr, weights: Arr } {
-    const sh = mlx.getShape(logits);
+    const sh = api.getShape(logits);
     const t: usize = @intCast(sh[0]);
     const e: usize = @intCast(sh[1]);
     const lc = try o.contiguous(logits);
     const bc = try o.contiguous(try o.cast(bias, .float32));
-    try mlx.check(mlx.mlx_array_eval(lc));
-    try mlx.check(mlx.mlx_array_eval(bc));
-    const ld = (mlx.mlx_array_data_float32(lc) orelse return error.HostRead)[0 .. t * e];
-    const bd = (mlx.mlx_array_data_float32(bc) orelse return error.HostRead)[0..e];
+    const ld = (try api.data(f32, lc))[0 .. t * e];
+    const bd = (try api.data(f32, bc))[0..e];
 
     const picks = try gpa.alloc(u32, t * top_k);
     defer gpa.free(picks);
@@ -1718,8 +1699,8 @@ fn routeRef(
         }
     }
     return .{
-        .picks = try o.own(try mlx.newData(picks.ptr, &.{ ci(t), ci(top_k) }, .uint32)),
-        .weights = try o.own(try mlx.newData(weights.ptr, &.{ ci(t), ci(top_k) }, .float32)),
+        .picks = try o.own(try api.newData(picks.ptr, &.{ ci(t), ci(top_k) }, .uint32)),
+        .weights = try o.own(try api.newData(weights.ptr, &.{ ci(t), ci(top_k) }, .float32)),
     };
 }
 
@@ -1737,8 +1718,7 @@ fn moeRef(
     at: ?At,
 ) !Arr {
     const wc = try o.contiguous(weights_arr);
-    try mlx.check(mlx.mlx_array_eval(wc));
-    const wd = (mlx.mlx_array_data_float32(wc) orelse return error.HostRead)[0 .. t * top_k];
+    const wd = (try api.data(f32, wc))[0 .. t * top_k];
 
     const out = try gpa.alloc(f32, t * h);
     defer gpa.free(out);
@@ -1751,9 +1731,9 @@ fn moeRef(
             defer lo.deinit();
             const e = ids_host[ti * top_k + slot];
             const row = try lo.slice(ffn_in, 0, ci(ti), ci(ti + 1));
-            const gw = try lo.reshape(try lo.slice(moe.gate_proj, 0, ci(e), ci(e + 1)), &.{ mlx.getShape(moe.gate_proj)[1], ci(h) });
-            const uw = try lo.reshape(try lo.slice(moe.up_proj, 0, ci(e), ci(e + 1)), &.{ mlx.getShape(moe.up_proj)[1], ci(h) });
-            const dw = try lo.reshape(try lo.slice(moe.down_proj, 0, ci(e), ci(e + 1)), &.{ ci(h), mlx.getShape(moe.down_proj)[2] });
+            const gw = try lo.reshape(try lo.slice(moe.gate_proj, 0, ci(e), ci(e + 1)), &.{ api.getShape(moe.gate_proj)[1], ci(h) });
+            const uw = try lo.reshape(try lo.slice(moe.up_proj, 0, ci(e), ci(e + 1)), &.{ api.getShape(moe.up_proj)[1], ci(h) });
+            const dw = try lo.reshape(try lo.slice(moe.down_proj, 0, ci(e), ci(e + 1)), &.{ ci(h), api.getShape(moe.down_proj)[2] });
             const g_out = try lo.binary(.mm, row, try lo.transpose(gw, &.{ 1, 0 }));
             const u_out = try lo.binary(.mm, row, try lo.transpose(uw, &.{ 1, 0 }));
             const act = try clampedSwiglu(&lo, g_out, u_out, limit);
@@ -1762,13 +1742,12 @@ fn moeRef(
                 try a.tap.expert_act(a.tap.ctx, a.layer, act, &ex_arr);
             }
             const contrib = try lo.contiguous(try lo.cast(try lo.binary(.mm, act, try lo.transpose(dw, &.{ 1, 0 })), .float32));
-            try mlx.check(mlx.mlx_array_eval(contrib));
-            const cd = (mlx.mlx_array_data_float32(contrib) orelse return error.HostRead)[0..h];
+            const cd = (try api.data(f32, contrib))[0..h];
             const w = wd[ti * top_k + slot];
             for (0..h) |hi| out[ti * h + hi] += cd[hi] * w;
         }
     }
-    return o.cast(try o.own(try mlx.newData(out.ptr, &.{ ci(t), ci(h) }, .float32)), .bfloat16);
+    return o.cast(try o.own(try api.newData(out.ptr, &.{ ci(t), ci(h) }, .float32)), .bfloat16);
 }
 
 fn bf16Round(x: f32) f32 {

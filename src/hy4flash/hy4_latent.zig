@@ -3,9 +3,9 @@
 //! bits 8, then widened to f32, so the bytes are those of the dequantize, the take and the cast it replaces.
 //! `rangeBf16` leaves the rows at the dequantize's own width.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const mlx_pages = @import("../mlx_pages.zig");
-const Arr = mlx.mlx_array;
+const Arr = api.Arr;
 const kcfg = @import("hy4_kcfg.zig");
 
 pub const source: [:0]const u8 =
@@ -40,48 +40,43 @@ pub const source_bf16: [:0]const u8 =
     \\dst[0] = v0; dst[1] = v1; dst[2] = v2; dst[3] = v3;
 ;
 
-var kernel: ?mlx.mlx_fast_metal_kernel = null;
-var kernel_bf16: ?mlx.mlx_fast_metal_kernel = null;
+var kernel: ?api.Kernel = null;
+var kernel_bf16: ?api.Kernel = null;
 
-fn getKernel(bf16_out: bool) !mlx.mlx_fast_metal_kernel {
+fn getKernel(bf16_out: bool) !api.Kernel {
     if (bf16_out) {
         if (kernel_bf16) |k| return k;
     } else if (kernel) |k| return k;
-    const ins = [_][*:0]const u8{ "q", "scales", "biases", "idx" };
-    const outs = [_][*:0]const u8{"out"};
-    const iv = mlx.mlx_vector_string_new_data(&ins, if (bf16_out) ins.len - 1 else ins.len);
-    defer _ = mlx.mlx_vector_string_free(iv);
-    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new(if (bf16_out) "sushi_hy4_latent_read_bf16" else "sushi_hy4_latent_read", iv, ov, if (bf16_out) source_bf16 else source, "", false, false);
-    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    const all_ins = [_][]const u8{ "q", "scales", "biases", "idx" };
+    const ins = if (bf16_out) all_ins[0 .. all_ins.len - 1] else &all_ins;
+    const k = try api.createKernel(if (bf16_out) "sushi_hy4_latent_read_bf16" else "sushi_hy4_latent_read", ins, &.{"out"}, if (bf16_out) source_bf16 else source, "", false, false);
     if (bf16_out) kernel_bf16 = k else kernel = k;
     return k;
 }
 
-const Key = struct { gather: bool, rows: c_int, words: c_int, gs_words: c_int, idx_dt: mlx.mlx_dtype, bf16_out: bool = false };
+const Key = struct { gather: bool, rows: c_int, words: c_int, gs_words: c_int, idx_dt: api.Dtype, bf16_out: bool = false };
 var cfgs: kcfg.Cache(Key) = .{};
 
 fn build(k: Key) !kcfg.Config {
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    const cfg = try api.newKernelConfig();
+    errdefer api.freeKernelConfig(cfg);
     const tg_x: c_int = @min(k.words, 128);
     const tg_y: c_int = @min(k.rows, @divTrunc(256, tg_x));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ k.rows, k.words * 4 }, 2, if (k.bf16_out) .bfloat16 else .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, k.words, k.rows, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg_x, tg_y, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "GATHER", k.gather));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "WORDS", k.words));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "GS_WORDS", k.gs_words));
+    try cfg.addOutput(&.{ k.rows, k.words * 4 }, if (k.bf16_out) .bfloat16 else .float32);
+    cfg.grid = .{ k.words, k.rows, 1 };
+    cfg.group = .{ tg_x, tg_y, 1 };
+    try cfg.addTemplate("GATHER", .{ .boolean = k.gather });
+    try cfg.addTemplate("WORDS", .{ .int = k.words });
+    try cfg.addTemplate("GS_WORDS", .{ .int = k.gs_words });
     return cfg;
 }
 
-fn commonApplies(s: mlx.mlx_stream, q: Arr, scales: Arr, biases: Arr, group_size: u32, bits: u8) bool {
-    if (!mlx.streamIsGpu(s) or bits != 8 or group_size == 0 or group_size % 4 != 0) return false;
-    if (mlx.mlx_array_dtype(q) != .uint32 or mlx.mlx_array_dtype(scales) != .bfloat16 or mlx.mlx_array_dtype(biases) != .bfloat16) return false;
-    const qs = mlx.getShape(q);
-    const ss = mlx.getShape(scales);
-    const bs = mlx.getShape(biases);
+fn commonApplies(s: api.Stream, q: Arr, scales: Arr, biases: Arr, group_size: u32, bits: u8) bool {
+    if (!api.streamIsGpu(s) or bits != 8 or group_size == 0 or group_size % 4 != 0) return false;
+    if (api.dtype(q) != .uint32 or api.dtype(scales) != .bfloat16 or api.dtype(biases) != .bfloat16) return false;
+    const qs = api.getShape(q);
+    const ss = api.getShape(scales);
+    const bs = api.getShape(biases);
     if (qs.len != 2 or ss.len != 2 or bs.len != 2) return false;
     if (qs[0] <= 0 or qs[1] <= 0 or ss[0] != qs[0] or bs[0] != qs[0] or ss[1] != bs[1]) return false;
     const gs_words: c_int = @intCast(group_size / 4);
@@ -89,47 +84,40 @@ fn commonApplies(s: mlx.mlx_stream, q: Arr, scales: Arr, biases: Arr, group_size
 }
 
 /// Whether `range` serves the store's parts: kv8, a GPU stream, the group size it was quantized at.
-pub fn rangeApplies(s: mlx.mlx_stream, q: Arr, scales: Arr, biases: Arr, group_size: u32, bits: u8) bool {
+pub fn rangeApplies(s: api.Stream, q: Arr, scales: Arr, biases: Arr, group_size: u32, bits: u8) bool {
     return commonApplies(s, q, scales, biases, group_size, bits);
 }
 
 /// Whether `gather` serves the parts and the pick list `idx`.
-pub fn gatherApplies(s: mlx.mlx_stream, q: Arr, scales: Arr, biases: Arr, idx: Arr, group_size: u32, bits: u8) bool {
+pub fn gatherApplies(s: api.Stream, q: Arr, scales: Arr, biases: Arr, idx: Arr, group_size: u32, bits: u8) bool {
     if (!commonApplies(s, q, scales, biases, group_size, bits)) return false;
-    const is = mlx.getShape(idx);
-    const dt = mlx.mlx_array_dtype(idx);
+    const is = api.getShape(idx);
+    const dt = api.dtype(idx);
     return is.len == 1 and is[0] > 0 and (dt == .uint32 or dt == .int32);
 }
 
-fn launch(s: mlx.mlx_stream, q: Arr, scales: Arr, biases: Arr, idx: Arr, gather_on: bool, rows: c_int, group_size: u32, bf16_out: bool) !Arr {
-    const words = mlx.getShape(q)[1];
+fn launch(_: api.Stream, q: Arr, scales: Arr, biases: Arr, idx: Arr, gather_on: bool, rows: c_int, group_size: u32, bf16_out: bool) !Arr {
+    const words = api.getShape(q)[1];
     const gs_words: c_int = @intCast(group_size / 4);
-    const cfg = try cfgs.get(.{ .gather = gather_on, .rows = rows, .words = words, .gs_words = gs_words, .idx_dt = mlx.mlx_array_dtype(idx), .bf16_out = bf16_out }, build);
-    const ins = [_]Arr{ q, scales, biases, idx };
-    const iv = mlx.mlx_vector_array_new_data(&ins, if (bf16_out) ins.len - 1 else ins.len);
-    defer _ = mlx.mlx_vector_array_free(iv);
-    var ov = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, try getKernel(bf16_out), iv, cfg, s));
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
-    return out;
+    const cfg = try cfgs.get(.{ .gather = gather_on, .rows = rows, .words = words, .gs_words = gs_words, .idx_dt = api.dtype(idx), .bf16_out = bf16_out }, build);
+    const all_ins = [_]Arr{ q, scales, biases, idx };
+    const ins = if (bf16_out) all_ins[0 .. all_ins.len - 1] else &all_ins;
+    return api.launch1(try getKernel(bf16_out), ins, cfg);
 }
 
 /// Every stored row of the parts, dequantized and widened: [rows, width] f32. The caller frees it.
-pub fn range(s: mlx.mlx_stream, q: Arr, scales: Arr, biases: Arr, group_size: u32) !Arr {
-    return launch(s, q, scales, biases, q, false, mlx.getShape(q)[0], group_size, false);
+pub fn range(s: api.Stream, q: Arr, scales: Arr, biases: Arr, group_size: u32) !Arr {
+    return launch(s, q, scales, biases, q, false, api.getShape(q)[0], group_size, false);
 }
 
 /// `range` left at the dequantize's own width: [rows, width] BF16, the values `range` widens. The caller frees it.
-pub fn rangeBf16(s: mlx.mlx_stream, q: Arr, scales: Arr, biases: Arr, group_size: u32) !Arr {
-    return launch(s, q, scales, biases, q, false, mlx.getShape(q)[0], group_size, true);
+pub fn rangeBf16(s: api.Stream, q: Arr, scales: Arr, biases: Arr, group_size: u32) !Arr {
+    return launch(s, q, scales, biases, q, false, api.getShape(q)[0], group_size, true);
 }
 
 /// The rows `idx` picks, in its order (repeats allowed), dequantized and widened. The caller frees it.
-pub fn gather(s: mlx.mlx_stream, q: Arr, scales: Arr, biases: Arr, idx: Arr, group_size: u32) !Arr {
-    return launch(s, q, scales, biases, idx, true, mlx.getShape(idx)[0], group_size, false);
+pub fn gather(s: api.Stream, q: Arr, scales: Arr, biases: Arr, idx: Arr, group_size: u32) !Arr {
+    return launch(s, q, scales, biases, idx, true, api.getShape(idx)[0], group_size, false);
 }
 
 /// The most rows one `append` writes (a verify or copy-draft block).
@@ -177,18 +165,11 @@ pub const append_source: [:0]const u8 =
     \\}
 ;
 
-var append_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var append_kernel: ?api.Kernel = null;
 
-fn getAppendKernel() !mlx.mlx_fast_metal_kernel {
+fn getAppendKernel() !api.Kernel {
     if (append_kernel) |k| return k;
-    const ins = [_][*:0]const u8{ "c", "k_pe", "meta" };
-    const outs = [_][*:0]const u8{ "q_dst", "s_dst", "b_dst", "pe_dst" };
-    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_string_free(iv);
-    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new("sushi_hy4_latent_append", iv, ov, append_source, "", true, false);
-    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    const k = try api.createKernel("sushi_hy4_latent_append", &.{ "c", "k_pe", "meta" }, &.{ "q_dst", "s_dst", "b_dst", "pe_dst" }, append_source, "", true, false);
     append_kernel = k;
     return k;
 }
@@ -197,33 +178,33 @@ const AppendKey = struct { rows: c_int, groups: c_int, rope: c_int };
 var append_cfgs: kcfg.Cache(AppendKey) = .{};
 
 fn buildAppend(k: AppendKey) !kcfg.Config {
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    const cfg = try api.newKernelConfig();
+    errdefer api.freeKernelConfig(cfg);
     const gx = k.groups * 32;
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, k.groups * 16 }, 2, .uint32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, k.groups }, 2, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, k.groups }, 2, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, k.rope }, 2, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, gx, k.rows, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, @min(gx, 256), 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "GROUPS", k.groups));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ROPE", k.rope));
+    try cfg.addOutput(&.{ 1, k.groups * 16 }, .uint32);
+    try cfg.addOutput(&.{ 1, k.groups }, .bfloat16);
+    try cfg.addOutput(&.{ 1, k.groups }, .bfloat16);
+    try cfg.addOutput(&.{ 1, k.rope }, .bfloat16);
+    cfg.grid = .{ gx, k.rows, 1 };
+    cfg.group = .{ @min(gx, 256), 1, 1 };
+    try cfg.addTemplate("GROUPS", .{ .int = k.groups });
+    try cfg.addTemplate("ROPE", .{ .int = k.rope });
     return cfg;
 }
 
 /// Whether `append` serves the rows `c` [T, latent] and `k_pe` [T, rope], bf16, into a kv8 store (bits 8, group 64)
 /// on the engine's stream, 1..`append_rows_max` rows; `ring_len` is a sliding layer's ring (0: a linear store).
-pub fn appendApplies(s: mlx.mlx_stream, c: Arr, k_pe: Arr, group_size: u32, bits: u8, ring_len: c_int) bool {
-    if (mlx.mlx_array_dtype(c) != .bfloat16 or mlx.mlx_array_dtype(k_pe) != .bfloat16) return false;
-    const cs = mlx.getShape(c);
-    const ps = mlx.getShape(k_pe);
+pub fn appendApplies(s: api.Stream, c: Arr, k_pe: Arr, group_size: u32, bits: u8, ring_len: c_int) bool {
+    if (api.dtype(c) != .bfloat16 or api.dtype(k_pe) != .bfloat16) return false;
+    const cs = api.getShape(c);
+    const ps = api.getShape(k_pe);
     if (cs.len != 2 or ps.len != 2 or ps[0] != cs[0]) return false;
     return appendFits(s, cs[0], cs[1], ps[1], group_size, bits, ring_len);
 }
 
 /// `appendApplies` for BF16 rows of these shapes, before the rows exist.
-pub fn appendFits(s: mlx.mlx_stream, rows: c_int, width: c_int, rope: c_int, group_size: u32, bits: u8, ring_len: c_int) bool {
-    if (!mlx.engine.isStream(s) or bits != 8 or group_size != 64) return false;
+pub fn appendFits(s: api.Stream, rows: c_int, width: c_int, rope: c_int, group_size: u32, bits: u8, ring_len: c_int) bool {
+    if (!api.isStream(s) or bits != 8 or group_size != 64) return false;
     if (rows < 1 or rows > append_rows_max) return false;
     if (width <= 0 or @rem(width, 64) != 0 or rope <= 0) return false;
     if (ring_len < 0 or (ring_len > 0 and rows > ring_len)) return false;
@@ -232,18 +213,15 @@ pub fn appendFits(s: mlx.mlx_stream, rows: c_int, width: c_int, rope: c_int, gro
 
 /// Quantizes `c` as MLX's affine quantize does (bits 8, group 64) and writes its codes, scales and biases and `k_pe`
 /// into `dsts` (the store's parts) from row `start_row`, wrapping at `ring_len` when it is a ring: one launch.
-pub fn append(s: mlx.mlx_stream, c: Arr, k_pe: Arr, dsts: []const Arr, start_row: c_int, ring_len: c_int) !void {
-    const cs = mlx.getShape(c);
+pub fn append(_: api.Stream, c: Arr, k_pe: Arr, dsts: []const Arr, start_row: c_int, ring_len: c_int) !void {
+    const cs = api.getShape(c);
     const groups = @divExact(cs[1], 64);
-    const rope = mlx.getShape(k_pe)[1];
+    const rope = api.getShape(k_pe)[1];
     const cfg = try append_cfgs.get(.{ .rows = cs[0], .groups = groups, .rope = rope }, buildAppend);
     const mv = [_]i32{ start_row, ring_len };
-    const meta = try mlx.newData(&mv, &.{2}, .int32);
-    defer _ = mlx.mlx_array_free(meta);
-    const ins = [_]Arr{ c, k_pe, meta };
-    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_array_free(iv);
-    try mlx.check(mlx.kernelApplyInPlace(try getAppendKernel(), iv, cfg, s, dsts) orelse return error.MlxError);
+    const meta = try api.newData(&mv, &.{2}, .int32);
+    defer api.free(meta);
+    try api.launchInPlace(try getAppendKernel(), &.{ c, k_pe, meta }, cfg, dsts);
 }
 
 /// Copies `rows` KV8 rows (codes, scales, biases, k_pe) in one launch between linear/ring stores: row `r` reads
@@ -266,18 +244,11 @@ pub const copy_ring_source: [:0]const u8 =
     \\}
 ;
 
-var copy_ring_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var copy_ring_kernel: ?api.Kernel = null;
 
-fn getCopyRingKernel() !mlx.mlx_fast_metal_kernel {
+fn getCopyRingKernel() !api.Kernel {
     if (copy_ring_kernel) |k| return k;
-    const ins = [_][*:0]const u8{ "q_src", "s_src", "b_src", "pe_src", "meta" };
-    const outs = [_][*:0]const u8{ "q_dst", "s_dst", "b_dst", "pe_dst" };
-    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_string_free(iv);
-    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new("sushi_hy4_latent_copy_ring", iv, ov, copy_ring_source, "", true, false);
-    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    const k = try api.createKernel("sushi_hy4_latent_copy_ring", &.{ "q_src", "s_src", "b_src", "pe_src", "meta" }, &.{ "q_dst", "s_dst", "b_dst", "pe_dst" }, copy_ring_source, "", true, false);
     copy_ring_kernel = k;
     return k;
 }
@@ -286,47 +257,44 @@ const CopyRingKey = struct { rows: c_int, words: c_int, groups: c_int, rope: c_i
 var copy_ring_cfgs: kcfg.Cache(CopyRingKey) = .{};
 
 fn buildCopyRing(k: CopyRingKey) !kcfg.Config {
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    const cfg = try api.newKernelConfig();
+    errdefer api.freeKernelConfig(cfg);
     const gx = @max(@max(k.words, k.groups), k.rope);
     const tg_x = @min(gx, 128);
     const tg_y = @min(k.rows, @divTrunc(256, tg_x));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, k.words }, 2, .uint32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, k.groups }, 2, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, k.groups }, 2, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, k.rope }, 2, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, gx, k.rows, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg_x, tg_y, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "WORDS", k.words));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "GROUPS", k.groups));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ROPE", k.rope));
+    try cfg.addOutput(&.{ 1, k.words }, .uint32);
+    try cfg.addOutput(&.{ 1, k.groups }, .bfloat16);
+    try cfg.addOutput(&.{ 1, k.groups }, .bfloat16);
+    try cfg.addOutput(&.{ 1, k.rope }, .bfloat16);
+    cfg.grid = .{ gx, k.rows, 1 };
+    cfg.group = .{ tg_x, tg_y, 1 };
+    try cfg.addTemplate("WORDS", .{ .int = k.words });
+    try cfg.addTemplate("GROUPS", .{ .int = k.groups });
+    try cfg.addTemplate("ROPE", .{ .int = k.rope });
     return cfg;
 }
 
-pub fn copyRingApplies(s: mlx.mlx_stream, q_src: Arr, s_src: Arr, b_src: Arr, pe_src: Arr, rows: c_int) bool {
-    if (!mlx.engine.isStream(s) or rows <= 0) return false;
-    if (mlx.mlx_array_dtype(q_src) != .uint32 or mlx.mlx_array_dtype(s_src) != .bfloat16 or mlx.mlx_array_dtype(b_src) != .bfloat16 or mlx.mlx_array_dtype(pe_src) != .bfloat16) return false;
-    const qs = mlx.getShape(q_src);
-    const ss = mlx.getShape(s_src);
-    const bs = mlx.getShape(b_src);
-    const ps = mlx.getShape(pe_src);
+pub fn copyRingApplies(s: api.Stream, q_src: Arr, s_src: Arr, b_src: Arr, pe_src: Arr, rows: c_int) bool {
+    if (!api.isStream(s) or rows <= 0) return false;
+    if (api.dtype(q_src) != .uint32 or api.dtype(s_src) != .bfloat16 or api.dtype(b_src) != .bfloat16 or api.dtype(pe_src) != .bfloat16) return false;
+    const qs = api.getShape(q_src);
+    const ss = api.getShape(s_src);
+    const bs = api.getShape(b_src);
+    const ps = api.getShape(pe_src);
     return qs.len == 2 and ss.len == 2 and bs.len == 2 and ps.len == 2 and
         qs[0] > 0 and ss[0] == qs[0] and bs[0] == qs[0] and ps[0] == qs[0] and
         qs[1] > 0 and ss[1] > 0 and ss[1] == bs[1] and ps[1] > 0;
 }
 
-pub fn copyRing(s: mlx.mlx_stream, srcs: [4]Arr, dsts: [4]Arr, rows: c_int, src_start: c_int, dst_start: c_int, src_ring: c_int, dst_ring: c_int) !void {
-    const words = mlx.getShape(srcs[0])[1];
-    const groups = mlx.getShape(srcs[1])[1];
-    const rope = mlx.getShape(srcs[3])[1];
+pub fn copyRing(_: api.Stream, srcs: [4]Arr, dsts: [4]Arr, rows: c_int, src_start: c_int, dst_start: c_int, src_ring: c_int, dst_ring: c_int) !void {
+    const words = api.getShape(srcs[0])[1];
+    const groups = api.getShape(srcs[1])[1];
+    const rope = api.getShape(srcs[3])[1];
     const cfg = try copy_ring_cfgs.get(.{ .rows = rows, .words = words, .groups = groups, .rope = rope }, buildCopyRing);
     const mv = [_]i32{ src_start, dst_start, src_ring, dst_ring };
-    const meta = try mlx.newData(&mv, &.{4}, .int32);
-    defer _ = mlx.mlx_array_free(meta);
-    const ins = [_]Arr{ srcs[0], srcs[1], srcs[2], srcs[3], meta };
-    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_array_free(iv);
-    try mlx.check(mlx.kernelApplyInPlace(try getCopyRingKernel(), iv, cfg, s, &dsts) orelse return error.MlxError);
+    const meta = try api.newData(&mv, &.{4}, .int32);
+    defer api.free(meta);
+    try api.launchInPlace(try getCopyRingKernel(), &.{ srcs[0], srcs[1], srcs[2], srcs[3], meta }, cfg, &dsts);
 }
 
 pub const ring_windows_source: [:0]const u8 =
@@ -362,18 +330,11 @@ pub const ring_windows_source: [:0]const u8 =
     \\}
 ;
 
-var ring_windows_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var ring_windows_kernel: ?api.Kernel = null;
 
-fn getRingWindowsKernel() !mlx.mlx_fast_metal_kernel {
+fn getRingWindowsKernel() !api.Kernel {
     if (ring_windows_kernel) |k| return k;
-    const ins = [_][*:0]const u8{ "q", "scales", "biases", "k_pe", "saved_c", "saved_pe", "meta" };
-    const outs = [_][*:0]const u8{ "c_out", "pe_out" };
-    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_string_free(iv);
-    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new("sushi_hy4_latent_ring_windows", iv, ov, ring_windows_source, "", false, false);
-    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    const k = try api.createKernel("sushi_hy4_latent_ring_windows", &.{ "q", "scales", "biases", "k_pe", "saved_c", "saved_pe", "meta" }, &.{ "c_out", "pe_out" }, ring_windows_source, "", false, false);
     ring_windows_kernel = k;
     return k;
 }
@@ -382,23 +343,23 @@ const RingWindowsKey = struct { rows: c_int, win: c_int, words: c_int, gs_words:
 var ring_windows_cfgs: kcfg.Cache(RingWindowsKey) = .{};
 
 fn buildRingWindows(k: RingWindowsKey) !kcfg.Config {
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    const cfg = try api.newKernelConfig();
+    errdefer api.freeKernelConfig(cfg);
     const tg_x: c_int = @min(k.words, 128);
     const tg_y: c_int = @min(k.win, @divTrunc(256, tg_x));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ k.rows, k.win, k.words * 4 }, 3, .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ k.rows, k.win, k.rope }, 3, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, k.words, k.win, k.rows));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg_x, tg_y, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ROWS", k.rows));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "WORDS", k.words));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "GS_WORDS", k.gs_words));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ROPE", k.rope));
+    try cfg.addOutput(&.{ k.rows, k.win, k.words * 4 }, .float32);
+    try cfg.addOutput(&.{ k.rows, k.win, k.rope }, .bfloat16);
+    cfg.grid = .{ k.words, k.win, k.rows };
+    cfg.group = .{ tg_x, tg_y, 1 };
+    try cfg.addTemplate("ROWS", .{ .int = k.rows });
+    try cfg.addTemplate("WORDS", .{ .int = k.words });
+    try cfg.addTemplate("GS_WORDS", .{ .int = k.gs_words });
+    try cfg.addTemplate("ROPE", .{ .int = k.rope });
     return cfg;
 }
 
-pub fn ringWindowsFits(s: mlx.mlx_stream, width: c_int, rope: c_int, group_size: u32, bits: u8) bool {
-    if (!mlx.streamIsGpu(s) or !mlx.engine.isStream(s) or bits != 8 or group_size == 0 or group_size % 4 != 0) return false;
+pub fn ringWindowsFits(s: api.Stream, width: c_int, rope: c_int, group_size: u32, bits: u8) bool {
+    if (!api.streamIsGpu(s) or !api.isStream(s) or bits != 8 or group_size == 0 or group_size % 4 != 0) return false;
     return width > 0 and @rem(width, @as(c_int, @intCast(group_size))) == 0 and rope > 0;
 }
 
@@ -406,7 +367,7 @@ pub fn ringWindowsFits(s: mlx.mlx_stream, width: c_int, rope: c_int, group_size:
 /// in one launch from the post-update kv8 ring (`q, scales, biases, k_pe`) plus the `rows - 1` pre-update saved rows
 /// overwritten at `(p0 + 1) % win .. (p0 + rows - 1) % win`. Caller frees both returned arrays.
 pub fn ringWindows(
-    s: mlx.mlx_stream,
+    _: api.Stream,
     q: Arr,
     scales: Arr,
     biases: Arr,
@@ -418,26 +379,15 @@ pub fn ringWindows(
     win: c_int,
     group_size: u32,
 ) !struct { c: Arr, pe: Arr } {
-    const words = mlx.getShape(q)[1];
+    const words = api.getShape(q)[1];
     const gs_words: c_int = @intCast(group_size / 4);
-    const rope = mlx.getShape(k_pe)[1];
+    const rope = api.getShape(k_pe)[1];
     const cfg = try ring_windows_cfgs.get(.{ .rows = rows, .win = win, .words = words, .gs_words = gs_words, .rope = rope }, buildRingWindows);
     const mv = [_]i32{ @mod(p0, win), win };
-    const meta = try mlx.newData(&mv, &.{2}, .int32);
-    defer _ = mlx.mlx_array_free(meta);
-    const ins = [_]Arr{ q, scales, biases, k_pe, saved_c, saved_pe, meta };
-    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_array_free(iv);
-    var ov = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, try getRingWindowsKernel(), iv, cfg, s));
-    var c_out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(c_out);
-    var pe_out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(pe_out);
-    try mlx.check(mlx.mlx_vector_array_get(&c_out, ov, 0));
-    try mlx.check(mlx.mlx_vector_array_get(&pe_out, ov, 1));
-    return .{ .c = c_out, .pe = pe_out };
+    const meta = try api.newData(&mv, &.{2}, .int32);
+    defer api.free(meta);
+    const out = try api.launch2(try getRingWindowsKernel(), &.{ q, scales, biases, k_pe, saved_c, saved_pe, meta }, cfg);
+    return .{ .c = out[0], .pe = out[1] };
 }
 
 const testing = std.testing;
@@ -447,17 +397,17 @@ const row_store = @import("../row_store.zig");
 
 fn bytesOf(o: *Ops, a: Arr) ![]const u8 {
     const c = try o.contiguous(a);
-    try mlx.check(mlx.mlx_array_eval(c));
-    return std.mem.sliceAsBytes((mlx.mlx_array_data_float32(c) orelse return error.HostRead)[0..mlx.mlx_array_size(c)]);
+    try api.eval(c);
+    return std.mem.sliceAsBytes(try api.data(f32, c));
 }
 
 test "hy4 latent read: kv8 store range (f32 and bf16) and gather match MLX affine dequantize plus its cast byte for byte at width 512, 1 and 2048 rows" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
 
     const width: c_int = 512;
@@ -483,8 +433,8 @@ test "hy4 latent read: kv8 store range (f32 and bf16) and gather match MLX affin
     {
         var o: Ops = .{ .s = es };
         defer o.deinit();
-        const all = try o.own(try mlx.newData(vals.ptr, &[_]c_int{ @intCast(total), width }, .float32));
-        const pe = try o.own(try mlx.newData(pe_vals.ptr, &[_]c_int{ @intCast(total), rope }, .float32));
+        const all = try o.own(try api.newData(vals.ptr, &.{ @intCast(total), width }, .float32));
+        const pe = try o.own(try api.newData(pe_vals.ptr, &.{ @intCast(total), rope }, .float32));
         const cuts = [_]usize{ 0, 1, 17, 513, total };
         for (cuts[0 .. cuts.len - 1], cuts[1..]) |r0, r1| {
             const c_bf = try o.cast(try o.slice(all, 0, @intCast(r0), @intCast(r1)), .bfloat16);
@@ -523,7 +473,7 @@ test "hy4 latent read: kv8 store range (f32 and bf16) and gather match MLX affin
         for (picks, 0..) |*p, i| {
             p.* = if (i % 7 == 0 and i > 0) picks[i - 1] else rng.random().uintLessThan(u32, @intCast(total));
         }
-        const idx = try o.own(try mlx.newData(picks.ptr, &[_]c_int{@intCast(n_pick)}, .uint32));
+        const idx = try o.own(try api.newData(picks.ptr, &.{@intCast(n_pick)}, .uint32));
         const want = try o.cast(try o.own(try kv_quant.dequantizeAffine(
             es,
             try o.take(q_buf, idx, 0),
@@ -539,12 +489,12 @@ test "hy4 latent read: kv8 store range (f32 and bf16) and gather match MLX affin
 }
 
 test "hy4 latent read: range and gather each run in one launch instead of two and five" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
 
     const width: c_int = 512;
@@ -556,31 +506,31 @@ test "hy4 latent read: range and gather each run in one launch instead of two an
 
     var o: Ops = .{ .s = es };
     defer o.deinit();
-    const all = try o.own(try mlx.newData(vals.ptr, &[_]c_int{ @intCast(total), width }, .float32));
+    const all = try o.own(try api.newData(vals.ptr, &.{ @intCast(total), width }, .float32));
     var q = try kv_quant.quantizeAffine(es, try o.cast(all, .bfloat16), 64, 8);
     defer q.deinit();
-    try mlx.check(mlx.mlx_array_eval(q.q));
-    try mlx.check(mlx.mlx_array_eval(q.scales));
-    try mlx.check(mlx.mlx_array_eval(q.biases));
+    try api.eval(q.q);
+    try api.eval(q.scales);
+    try api.eval(q.biases);
 
-    const r0 = mlx.engine.stats().dispatches;
+    const r0 = api.engine.stats().dispatches;
     const old_range = try o.cast(try o.own(try kv_quant.dequantizeAffine(es, q.q, q.scales, q.biases, 64, 8)), .float32);
-    try mlx.check(mlx.mlx_array_eval(old_range));
-    const old_range_d = mlx.engine.stats().dispatches - r0;
+    try api.eval(old_range);
+    const old_range_d = api.engine.stats().dispatches - r0;
 
-    const r1 = mlx.engine.stats().dispatches;
+    const r1 = api.engine.stats().dispatches;
     const new_range = try o.own(try range(es, q.q, q.scales, q.biases, 64));
-    try mlx.check(mlx.mlx_array_eval(new_range));
-    const new_range_d = mlx.engine.stats().dispatches - r1;
+    try api.eval(new_range);
+    const new_range_d = api.engine.stats().dispatches - r1;
 
     try testing.expectEqual(@as(u64, 2), old_range_d);
     try testing.expectEqual(@as(u64, 1), new_range_d);
 
     const picks = [_]u32{ 12, 0, 63, 12, 5, 31, 7, 19 };
-    const idx = try o.own(try mlx.newData(&picks, &[_]c_int{picks.len}, .uint32));
-    try mlx.check(mlx.mlx_array_eval(idx));
+    const idx = try o.own(try api.newData(&picks, &.{picks.len}, .uint32));
+    try api.eval(idx);
 
-    const g0 = mlx.engine.stats().dispatches;
+    const g0 = api.engine.stats().dispatches;
     const old_gather = try o.cast(try o.own(try kv_quant.dequantizeAffine(
         es,
         try o.take(q.q, idx, 0),
@@ -589,13 +539,13 @@ test "hy4 latent read: range and gather each run in one launch instead of two an
         64,
         8,
     )), .float32);
-    try mlx.check(mlx.mlx_array_eval(old_gather));
-    const old_gather_d = mlx.engine.stats().dispatches - g0;
+    try api.eval(old_gather);
+    const old_gather_d = api.engine.stats().dispatches - g0;
 
-    const g1 = mlx.engine.stats().dispatches;
+    const g1 = api.engine.stats().dispatches;
     const new_gather = try o.own(try gather(es, q.q, q.scales, q.biases, idx, 64));
-    try mlx.check(mlx.mlx_array_eval(new_gather));
-    const new_gather_d = mlx.engine.stats().dispatches - g1;
+    try api.eval(new_gather);
+    const new_gather_d = api.engine.stats().dispatches - g1;
 
     try testing.expectEqual(@as(u64, 5), old_gather_d);
     try testing.expectEqual(@as(u64, 1), new_gather_d);
@@ -603,22 +553,21 @@ test "hy4 latent read: range and gather each run in one launch instead of two an
 
 fn rawBytesOf(o: *Ops, a: Arr) ![]const u8 {
     const c = try o.contiguous(a);
-    try mlx.check(mlx.mlx_array_eval(c));
-    const n = mlx.mlx_array_size(c);
-    return switch (mlx.mlx_array_dtype(c)) {
-        .uint32 => std.mem.sliceAsBytes((mlx.mlx_array_data_uint32(c) orelse return error.HostRead)[0..n]),
-        .bfloat16 => std.mem.sliceAsBytes((mlx.mlx_array_data_bfloat16(c) orelse return error.HostRead)[0..n]),
+    try api.eval(c);
+    return switch (api.dtype(c)) {
+        .uint32 => std.mem.sliceAsBytes(try api.data(u32, c)),
+        .bfloat16 => std.mem.sliceAsBytes(try api.data(u16, c)),
         else => return error.HostRead,
     };
 }
 
 test "hy4 latent append: kv8 store append matches MLX affine quantize plus slice writes byte for byte at width 512, 1 and 8 rows" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
 
     const width: c_int = 512;
@@ -656,8 +605,8 @@ test "hy4 latent append: kv8 store append matches MLX affine quantize plus slice
 
         var o: Ops = .{ .s = es };
         defer o.deinit();
-        const c_bf = try o.cast(try o.own(try mlx.newData(vals.ptr, &[_]c_int{ @intCast(batch), width }, .float32)), .bfloat16);
-        const pe_bf = try o.cast(try o.own(try mlx.newData(pe_vals.ptr, &[_]c_int{ @intCast(batch), rope }, .float32)), .bfloat16);
+        const c_bf = try o.cast(try o.own(try api.newData(vals.ptr, &.{ @intCast(batch), width }, .float32)), .bfloat16);
+        const pe_bf = try o.cast(try o.own(try api.newData(pe_vals.ptr, &.{ @intCast(batch), rope }, .float32)), .bfloat16);
 
         for (0..3) |_| {
             var q = try kv_quant.quantizeAffine(es, c_bf, 64, 8);
@@ -690,8 +639,8 @@ test "hy4 latent append: kv8 store append matches MLX affine quantize plus slice
 
     var o: Ops = .{ .s = es };
     defer o.deinit();
-    const rc_bf = try o.cast(try o.own(try mlx.newData(rvals.ptr, &[_]c_int{ @intCast(n_ring), width }, .float32)), .bfloat16);
-    const rpe_bf = try o.cast(try o.own(try mlx.newData(rpe.ptr, &[_]c_int{ @intCast(n_ring), rope }, .float32)), .bfloat16);
+    const rc_bf = try o.cast(try o.own(try api.newData(rvals.ptr, &.{ @intCast(n_ring), width }, .float32)), .bfloat16);
+    const rpe_bf = try o.cast(try o.own(try api.newData(rpe.ptr, &.{ @intCast(n_ring), rope }, .float32)), .bfloat16);
     var rq = try kv_quant.quantizeAffine(es, rc_bf, 64, 8);
     defer rq.deinit();
 
@@ -701,15 +650,13 @@ test "hy4 latent append: kv8 store append matches MLX affine quantize plus slice
     for (parts, 0..) |pt, i| {
         ref_ring[i] = try o.own((try mlx_pages.ringBuffer(&.{ ring_w, @intCast(pt.cols) }, pt.dtype, es)).array);
         got_ring[i] = try o.own((try mlx_pages.ringBuffer(&.{ ring_w, @intCast(pt.cols) }, pt.dtype, es)).array);
-        saved_ring[i] = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_array_set(&saved_ring[i], got_ring[i]));
-        _ = try o.own(saved_ring[i]);
+        saved_ring[i] = try o.own(try api.retain(got_ring[i]));
     }
 
     const start_pos: c_int = 6;
     const src_parts = [_]Arr{ rq.q, rq.scales, rq.biases, rpe_bf };
     for (src_parts, 0..) |src, i| {
-        const cols = mlx.getShape(src)[1];
+        const cols = api.getShape(src)[1];
         var cur = ref_ring[i];
         var pos: c_int = 0;
         while (pos < @as(c_int, @intCast(n_ring))) {
@@ -734,12 +681,12 @@ test "hy4 latent append: kv8 store append matches MLX affine quantize plus slice
 }
 
 test "hy4 latent append: a layer append runs in one launch instead of five" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
 
     const width: c_int = 512;
@@ -758,45 +705,45 @@ test "hy4 latent append: a layer append runs in one launch instead of five" {
 
     var o: Ops = .{ .s = es };
     defer o.deinit();
-    const c_bf = try o.cast(try o.own(try mlx.newData(&vals, &[_]c_int{ 1, width }, .float32)), .bfloat16);
-    const pe_bf = try o.cast(try o.own(try mlx.newData(&pe_vals, &[_]c_int{ 1, rope }, .float32)), .bfloat16);
-    try mlx.check(mlx.mlx_array_eval(c_bf));
-    try mlx.check(mlx.mlx_array_eval(pe_bf));
+    const c_bf = try o.cast(try o.own(try api.newData(&vals, &.{ 1, width }, .float32)), .bfloat16);
+    const pe_bf = try o.cast(try o.own(try api.newData(&pe_vals, &.{ 1, rope }, .float32)), .bfloat16);
+    try api.eval(c_bf);
+    try api.eval(pe_bf);
 
     var old_st = row_store.Store.init(&parts, 16);
     defer old_st.deinit();
     try old_st.reserveAppend(4, es);
-    for (0..4) |i| try mlx.check(mlx.mlx_array_eval(old_st.buf(i)));
+    for (0..4) |i| try api.eval(old_st.buf(i));
 
     var new_st = row_store.Store.init(&parts, 16);
     defer new_st.deinit();
     try new_st.reserveAppend(4, es);
-    for (0..4) |i| try mlx.check(mlx.mlx_array_eval(new_st.buf(i)));
+    for (0..4) |i| try api.eval(new_st.buf(i));
 
-    const d0 = mlx.engine.stats().dispatches;
+    const d0 = api.engine.stats().dispatches;
     var q = try kv_quant.quantizeAffine(es, c_bf, 64, 8);
     defer q.deinit();
     try old_st.append(&.{ q.q, q.scales, q.biases, pe_bf }, es);
-    for (0..4) |i| try mlx.check(mlx.mlx_array_eval(old_st.buf(i)));
-    const old_d = mlx.engine.stats().dispatches - d0;
+    for (0..4) |i| try api.eval(old_st.buf(i));
+    const old_d = api.engine.stats().dispatches - d0;
 
-    const d1 = mlx.engine.stats().dispatches;
+    const d1 = api.engine.stats().dispatches;
     try append(es, c_bf, pe_bf, &.{ new_st.buf(0), new_st.buf(1), new_st.buf(2), new_st.buf(3) }, 0, 0);
     new_st.used += 1;
-    for (0..4) |i| try mlx.check(mlx.mlx_array_eval(new_st.buf(i)));
-    const new_d = mlx.engine.stats().dispatches - d1;
+    for (0..4) |i| try api.eval(new_st.buf(i));
+    const new_d = api.engine.stats().dispatches - d1;
 
     try testing.expectEqual(@as(u64, 5), old_d);
     try testing.expectEqual(@as(u64, 1), new_d);
 }
 
 test "hy4 latent ringWindows: multi-row causal ring windows match sequential one-row ring writes byte for byte including wrap-around" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
 
     const win: c_int = 512;
@@ -817,27 +764,27 @@ test "hy4 latent ringWindows: multi-row causal ring windows match sequential one
         const words = kv_quant.packedWords(width, 8);
         const groups = @divExact(width, 64);
         const ring_q = (try mlx_pages.ringBuffer(&.{ win, words }, .uint32, es)).array;
-        defer _ = mlx.mlx_array_free(ring_q);
+        defer api.free(ring_q);
         const ring_s = (try mlx_pages.ringBuffer(&.{ win, groups }, .bfloat16, es)).array;
-        defer _ = mlx.mlx_array_free(ring_s);
+        defer api.free(ring_s);
         const ring_b = (try mlx_pages.ringBuffer(&.{ win, groups }, .bfloat16, es)).array;
-        defer _ = mlx.mlx_array_free(ring_b);
+        defer api.free(ring_b);
         const ring_pe = (try mlx_pages.ringBuffer(&.{ win, rope }, .bfloat16, es)).array;
-        defer _ = mlx.mlx_array_free(ring_pe);
+        defer api.free(ring_pe);
 
         const ref_q = (try mlx_pages.ringBuffer(&.{ win, words }, .uint32, es)).array;
-        defer _ = mlx.mlx_array_free(ref_q);
+        defer api.free(ref_q);
         const ref_s = (try mlx_pages.ringBuffer(&.{ win, groups }, .bfloat16, es)).array;
-        defer _ = mlx.mlx_array_free(ref_s);
+        defer api.free(ref_s);
         const ref_b = (try mlx_pages.ringBuffer(&.{ win, groups }, .bfloat16, es)).array;
-        defer _ = mlx.mlx_array_free(ref_b);
+        defer api.free(ref_b);
         const ref_pe = (try mlx_pages.ringBuffer(&.{ win, rope }, .bfloat16, es)).array;
-        defer _ = mlx.mlx_array_free(ref_pe);
+        defer api.free(ref_pe);
 
         var o: Ops = .{ .s = es };
         defer o.deinit();
-        const all_c = try o.cast(try o.own(try mlx.newData(vals.ptr, &[_]c_int{ @intCast(init_n + max_t), width }, .float32)), .bfloat16);
-        const all_pe = try o.cast(try o.own(try mlx.newData(pe_vals.ptr, &[_]c_int{ @intCast(init_n + max_t), rope }, .float32)), .bfloat16);
+        const all_c = try o.cast(try o.own(try api.newData(vals.ptr, &.{ @intCast(init_n + max_t), width }, .float32)), .bfloat16);
+        const all_pe = try o.cast(try o.own(try api.newData(pe_vals.ptr, &.{ @intCast(init_n + max_t), rope }, .float32)), .bfloat16);
         // Populate both rings identically with `win` rows before `case.p0`.
         var off: c_int = 0;
         while (off < win) : (off += append_rows_max) {
@@ -852,15 +799,15 @@ test "hy4 latent ringWindows: multi-row causal ring windows match sequential one
         const tu: usize = @intCast(case.t);
         var idx_vals: [max_t]u32 = undefined;
         for (0..tu - 1) |k| idx_vals[k] = @intCast(@mod(case.p0 + 1 + @as(c_int, @intCast(k)), win));
-        const idx_arr = try o.own(try mlx.newData(&idx_vals, &[_]c_int{@intCast(tu - 1)}, .uint32));
+        const idx_arr = try o.own(try api.newData(&idx_vals, &.{@intCast(tu - 1)}, .uint32));
         const saved_c = try o.own(try gather(es, ring_q, ring_s, ring_b, idx_arr, 64));
         const saved_pe = try o.take(ring_pe, idx_arr, 0);
         const new_c = try o.slice(all_c, 0, win, win + case.t);
         const new_pe = try o.slice(all_pe, 0, win, win + case.t);
         try append(es, new_c, new_pe, &.{ ring_q, ring_s, ring_b, ring_pe }, case.p0, win);
         const built = try ringWindows(es, ring_q, ring_s, ring_b, ring_pe, saved_c, saved_pe, case.p0, case.t, win, 64);
-        defer _ = mlx.mlx_array_free(built.c);
-        defer _ = mlx.mlx_array_free(built.pe);
+        defer api.free(built.c);
+        defer api.free(built.pe);
 
         // Reference: append one row at a time into `ref_*` and compare each window `r = 0..t-1` byte-for-byte.
         for (0..tu) |r| {
@@ -877,12 +824,12 @@ test "hy4 latent ringWindows: multi-row causal ring windows match sequential one
 }
 
 test "hy4 latent copyRing: linear-to-ring and odd ring-to-ring copies match exact slot wrapping in one launch" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
 
     const width: c_int = 128;
@@ -933,10 +880,10 @@ test "hy4 latent copyRing: linear-to-ring and odd ring-to-ring copies match exac
         for (db_init) |*v| v.* = rng.random().floatNorm(f32);
         for (dp_init) |*v| v.* = rng.random().floatNorm(f32);
 
-        const src_q = try o.own(try mlx.newData(sq_v.ptr, &.{ tc.src_rows, words }, .uint32));
-        const src_s = try o.cast(try o.own(try mlx.newData(ss_v.ptr, &.{ tc.src_rows, groups }, .float32)), .bfloat16);
-        const src_b = try o.cast(try o.own(try mlx.newData(sb_v.ptr, &.{ tc.src_rows, groups }, .float32)), .bfloat16);
-        const src_p = try o.cast(try o.own(try mlx.newData(sp_v.ptr, &.{ tc.src_rows, rope }, .float32)), .bfloat16);
+        const src_q = try o.own(try api.newData(sq_v.ptr, &.{ tc.src_rows, words }, .uint32));
+        const src_s = try o.cast(try o.own(try api.newData(ss_v.ptr, &.{ tc.src_rows, groups }, .float32)), .bfloat16);
+        const src_b = try o.cast(try o.own(try api.newData(sb_v.ptr, &.{ tc.src_rows, groups }, .float32)), .bfloat16);
+        const src_p = try o.cast(try o.own(try api.newData(sp_v.ptr, &.{ tc.src_rows, rope }, .float32)), .bfloat16);
         try testing.expect(copyRingApplies(es, src_q, src_s, src_b, src_p, tc.rows));
 
         // Mismatched row count must be rejected by copyRingApplies.
@@ -944,24 +891,24 @@ test "hy4 latent copyRing: linear-to-ring and odd ring-to-ring copies match exac
         try testing.expect(!copyRingApplies(es, src_q, short_s, src_b, src_p, tc.rows));
 
         const dst_q = (try mlx_pages.ringBuffer(&.{ tc.dst_cap, words }, .uint32, es)).array;
-        defer _ = mlx.mlx_array_free(dst_q);
+        defer api.free(dst_q);
         const dst_s = (try mlx_pages.ringBuffer(&.{ tc.dst_cap, groups }, .bfloat16, es)).array;
-        defer _ = mlx.mlx_array_free(dst_s);
+        defer api.free(dst_s);
         const dst_b = (try mlx_pages.ringBuffer(&.{ tc.dst_cap, groups }, .bfloat16, es)).array;
-        defer _ = mlx.mlx_array_free(dst_b);
+        defer api.free(dst_b);
         const dst_p = (try mlx_pages.ringBuffer(&.{ tc.dst_cap, rope }, .bfloat16, es)).array;
-        defer _ = mlx.mlx_array_free(dst_p);
+        defer api.free(dst_p);
 
-        const init_q = try o.own(try mlx.newData(dq_init.ptr, &.{ tc.dst_cap, words }, .uint32));
-        const init_s = try o.cast(try o.own(try mlx.newData(ds_init.ptr, &.{ tc.dst_cap, groups }, .float32)), .bfloat16);
-        const init_b = try o.cast(try o.own(try mlx.newData(db_init.ptr, &.{ tc.dst_cap, groups }, .float32)), .bfloat16);
-        const init_p = try o.cast(try o.own(try mlx.newData(dp_init.ptr, &.{ tc.dst_cap, rope }, .float32)), .bfloat16);
+        const init_q = try o.own(try api.newData(dq_init.ptr, &.{ tc.dst_cap, words }, .uint32));
+        const init_s = try o.cast(try o.own(try api.newData(ds_init.ptr, &.{ tc.dst_cap, groups }, .float32)), .bfloat16);
+        const init_b = try o.cast(try o.own(try api.newData(db_init.ptr, &.{ tc.dst_cap, groups }, .float32)), .bfloat16);
+        const init_p = try o.cast(try o.own(try api.newData(dp_init.ptr, &.{ tc.dst_cap, rope }, .float32)), .bfloat16);
         // Seed dst with non-zero sentinel contents via copyRing linear fill.
         try copyRing(es, .{ init_q, init_s, init_b, init_p }, .{ dst_q, dst_s, dst_b, dst_p }, tc.dst_cap, 0, 0, 0, tc.dst_cap);
-        try mlx.check(mlx.mlx_array_eval(dst_q));
-        try mlx.check(mlx.mlx_array_eval(dst_s));
-        try mlx.check(mlx.mlx_array_eval(dst_b));
-        try mlx.check(mlx.mlx_array_eval(dst_p));
+        try api.eval(dst_q);
+        try api.eval(dst_s);
+        try api.eval(dst_b);
+        try api.eval(dst_p);
 
         // Capture host reference bytes before the tested copy.
         const exp_q = try testing.allocator.dupe(u8, try rawBytesOf(&o, init_q));
@@ -991,13 +938,13 @@ test "hy4 latent copyRing: linear-to-ring and odd ring-to-ring copies match exac
             @memcpy(exp_p[dr * ru * 2 ..][0 .. ru * 2], src_pb[sr * ru * 2 ..][0 .. ru * 2]);
         }
 
-        const d0 = mlx.engine.stats().dispatches;
+        const d0 = api.engine.stats().dispatches;
         try copyRing(es, .{ src_q, src_s, src_b, src_p }, .{ dst_q, dst_s, dst_b, dst_p }, tc.rows, tc.s0, tc.d0, tc.s_ring, tc.d_ring);
-        try mlx.check(mlx.mlx_array_eval(dst_q));
-        try mlx.check(mlx.mlx_array_eval(dst_s));
-        try mlx.check(mlx.mlx_array_eval(dst_b));
-        try mlx.check(mlx.mlx_array_eval(dst_p));
-        try testing.expectEqual(@as(u64, 1), mlx.engine.stats().dispatches - d0);
+        try api.eval(dst_q);
+        try api.eval(dst_s);
+        try api.eval(dst_b);
+        try api.eval(dst_p);
+        try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - d0);
 
         try testing.expectEqualSlices(u8, exp_q, try rawBytesOf(&o, dst_q));
         try testing.expectEqualSlices(u8, exp_s, try rawBytesOf(&o, dst_s));

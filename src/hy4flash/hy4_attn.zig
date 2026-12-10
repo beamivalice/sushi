@@ -4,11 +4,11 @@
 //! widened copy of them is made. The scores take the f32 query as three bf16 parts (f32's range and 24 bits), the value
 //! sum the softmax weights P (in [0, 1]) as two; the keys are bf16, so exact; the softmax and the sums stay f32.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const metal_def = @import("../metal_def.zig");
 const nax_gate = @import("../nax_gate.zig");
 const kcfg = @import("hy4_kcfg.zig");
-const Arr = mlx.mlx_array;
+const Arr = api.Arr;
 
 /// Query columns of one matrix-unit fragment: the heads of a head block (padded past the layer's heads).
 const hb = 16;
@@ -566,29 +566,29 @@ pub const Keys = struct { c: Arr, k_pe: Arr };
 /// Whether the kernel serves a layer of `heads` heads with a `latent` and `rope` width and `sinks`, on stream `s`:
 /// GPU stream (NAX on `matrix_g17`, `simdgroup_float8x8` SIMD arm otherwise), a latent matching a compiled `NSG` bucket
 /// (`{64, 128, 256, 512}`), a rope of at most 64 (multiple of 4), f32 or bf16 sinks.
-pub fn fits(s: mlx.mlx_stream, heads: c_int, latent: c_int, rope: c_int, sinks: Arr) bool {
-    if (!mlx.streamIsGpu(s)) return false;
+pub fn fits(s: api.Stream, heads: c_int, latent: c_int, rope: c_int, sinks: Arr) bool {
+    if (!api.streamIsGpu(s)) return false;
     if (heads <= 0 or latent <= 0 or @rem(latent, slice) != 0 or rope <= 0 or rope > slice or @rem(rope, 4) != 0) return false;
     const nsg = @divExact(latent, slice) + 1;
     if (nsg != 2 and nsg != 3 and nsg != 5 and nsg != 9) return false;
-    const sd = mlx.mlx_array_dtype(sinks);
-    return (sd == .float32 or sd == .bfloat16) and mlx.getShape(sinks).len == 1 and mlx.getShape(sinks)[0] == heads;
+    const sd = api.dtype(sinks);
+    return (sd == .float32 or sd == .bfloat16) and api.getShape(sinks).len == 1 and api.getShape(sinks)[0] == heads;
 }
 
 /// Whether the kernel serves the query `q` over `keys`: the arrays' dtypes and shapes are the ones `fits` and the
 /// stores take: f32 queries, bf16 latent and rope rows.
-pub fn applies(s: mlx.mlx_stream, q: Query, keys: Keys, sinks: Arr) bool {
-    const ls = mlx.getShape(q.lat);
-    const ps = mlx.getShape(q.pe);
+pub fn applies(s: api.Stream, q: Query, keys: Keys, sinks: Arr) bool {
+    const ls = api.getShape(q.lat);
+    const ps = api.getShape(q.pe);
     if (ls.len != 3 or ps.len != 3 or ls[0] != ps[0] or ls[1] != ps[1] or ls[1] <= 0) return false;
     if (!fits(s, ls[0], ls[2], ps[2], sinks)) return false;
     const latent = ls[2];
     const rope = ps[2];
-    if (mlx.mlx_array_dtype(q.lat) != .float32 or mlx.mlx_array_dtype(q.pe) != .float32) return false;
-    if (mlx.mlx_array_dtype(keys.k_pe) != .bfloat16 or mlx.getShape(keys.k_pe).len != 2 or mlx.getShape(keys.k_pe)[1] != rope) return false;
-    const cs = mlx.getShape(keys.c);
+    if (api.dtype(q.lat) != .float32 or api.dtype(q.pe) != .float32) return false;
+    if (api.dtype(keys.k_pe) != .bfloat16 or api.getShape(keys.k_pe).len != 2 or api.getShape(keys.k_pe)[1] != rope) return false;
+    const cs = api.getShape(keys.c);
     if (cs.len != 2) return false;
-    return mlx.mlx_array_dtype(keys.c) == .bfloat16 and cs[1] == latent and mlx.getShape(keys.k_pe)[0] == cs[0];
+    return api.dtype(keys.c) == .bfloat16 and cs[1] == latent and api.getShape(keys.k_pe)[0] == cs[0];
 }
 
 /// The launches made, a test's count of who reaches the core.
@@ -601,29 +601,44 @@ fn build(k: Key) !kcfg.Config {
     const nsg = if (k.nax) @divExact(k.latent, slice) + 1 else @divExact(k.latent, simd_slice);
     const blocks = @divTrunc(k.heads + hb - 1, hb);
     const tile_k: c_int = if (k.nax) kt else simd_kt;
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ k.heads, k.rows, k.latent }, 3, .float32));
+    const cfg = try api.newKernelConfig();
+    errdefer api.freeKernelConfig(cfg);
+    try cfg.addOutput(&.{ k.heads, k.rows, k.latent }, .float32);
     // The softmax runs 16 threads a head of the block, so a narrow latent's few simdgroups are joined by idle ones.
     const threads = @max(nsg * 32, hb * 16);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, blocks * threads, k.rows, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, threads, 1, 1));
-    for ([_]struct { [*:0]const u8, c_int }{ .{ "L", k.latent }, .{ "R", k.rope }, .{ "HB", hb }, .{ "KT", tile_k }, .{ "NSG", nsg } }) |t|
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, t[0], t[1]));
+    cfg.grid = .{ blocks * threads, k.rows, 1 };
+    cfg.group = .{ threads, 1, 1 };
+    for ([_]struct { []const u8, c_int }{ .{ "L", k.latent }, .{ "R", k.rope }, .{ "HB", hb }, .{ "KT", tile_k }, .{ "NSG", nsg } }) |t|
+        try cfg.addTemplate(t[0], .{ .int = t[1] });
     return cfg;
 }
 
-fn launch(s: mlx.mlx_stream, kind: Kind, q: Query, keys: Keys, picked: ?struct { rows: Arr, keep: Arr }, sinks: Arr, scale: f32, p0: c_int, window: c_int, row0: c_int, rows: c_int) !Arr {
-    const ls = mlx.getShape(q.lat);
-    const n: c_int = mlx.getShape(keys.c)[0];
-    const sel: c_int = if (picked) |p| mlx.getShape(p.rows)[1] else 0;
+var kernels: [2][2]?api.Kernel = @splat(@splat(null));
+
+fn getKernel(kind: Kind, nax: bool) !api.Kernel {
+    const slot = &kernels[@intFromBool(nax)][@backingInt(kind)];
+    if (slot.*) |k| return k;
+    const def = defOf(kind, nax);
+    // The queries are read through their strides, the keys as row-major rows.
+    var in_names: [8][]const u8 = undefined;
+    for (def.ins, 0..) |name, i| in_names[i] = std.mem.span(name);
+    var out_names: [2][]const u8 = undefined;
+    for (def.outs, 0..) |name, i| out_names[i] = std.mem.span(name);
+    const k = try api.createKernel(std.mem.span(def.name), in_names[0..def.ins.len], out_names[0..def.outs.len], def.source, def.header, false, false);
+    slot.* = k;
+    return k;
+}
+
+fn launch(_: api.Stream, kind: Kind, q: Query, keys: Keys, picked: ?struct { rows: Arr, keep: Arr }, sinks: Arr, scale: f32, p0: c_int, window: c_int, row0: c_int, rows: c_int) !Arr {
+    const ls = api.getShape(q.lat);
+    const n: c_int = api.getShape(keys.c)[0];
+    const sel: c_int = if (picked) |p| api.getShape(p.rows)[1] else 0;
     const mv = [_]i32{ p0, window, n, sel, kcfg.bits(scale), row0, rows };
-    const meta = try mlx.newData(&mv, &.{mv.len}, .int32);
-    defer _ = mlx.mlx_array_free(meta);
+    const meta = try api.newData(&mv, &.{mv.len}, .int32);
+    defer api.free(meta);
     const use_nax = nax_gate.verifyQmmNaxAvailable();
-    const cfg = try cfgs.get(.{ .kind = kind, .nax = use_nax, .heads = ls[0], .rows = rows, .latent = ls[2], .rope = mlx.getShape(q.pe)[2] }, build);
-    const def = defOf(kind, use_nax);
-    const k = try getKernel(def);
+    const cfg = try cfgs.get(.{ .kind = kind, .nax = use_nax, .heads = ls[0], .rows = rows, .latent = ls[2], .rope = api.getShape(q.pe)[2] }, build);
+    const k = try getKernel(kind, use_nax);
     launched += 1;
     var ins: [8]Arr = undefined;
     var ni: usize = 0;
@@ -638,42 +653,21 @@ fn launch(s: mlx.mlx_stream, kind: Kind, q: Query, keys: Keys, picked: ?struct {
     ins[ni] = sinks;
     ins[ni + 1] = meta;
     ni += 2;
-    const iv = mlx.mlx_vector_array_new_data(&ins, ni);
-    defer _ = mlx.mlx_vector_array_free(iv);
-    var ov = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, k, iv, cfg, s));
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
-    return out;
-}
-
-fn getKernel(def: *metal_def.Def) !mlx.mlx_fast_metal_kernel {
-    if (def.built) |k| return k;
-    const iv = mlx.mlx_vector_string_new_data(def.ins.ptr, def.ins.len);
-    defer _ = mlx.mlx_vector_string_free(iv);
-    const ov = mlx.mlx_vector_string_new_data(def.outs.ptr, def.outs.len);
-    defer _ = mlx.mlx_vector_string_free(ov);
-    // The queries are read through their strides, the keys as row-major rows.
-    const k = mlx.mlx_fast_metal_kernel_new(def.name, iv, ov, def.source, def.header, false, false);
-    if (k.ctx == null) return error.MetalKernelCompileFailed;
-    def.built = k;
-    return k;
+    return api.launch1(k, ins[0..ni], cfg);
 }
 
 /// The attended latent [H, rows, latent] f32 of query rows `row0..row0 + rows` of `q`, each over the keys `max(0,
 /// pos - window + 1)..pos` of `keys` (every key up to `pos` when `window` is 0), `pos = p0 + i` for the launch's row `i`,
 /// each head's `sinks` logit beside them. The scores are scaled by `scale`. The caller frees it.
-pub fn range(s: mlx.mlx_stream, q: Query, keys: Keys, sinks: Arr, scale: f32, p0: c_int, window: c_int, row0: c_int, rows: c_int) !Arr {
+pub fn range(s: api.Stream, q: Query, keys: Keys, sinks: Arr, scale: f32, p0: c_int, window: c_int, row0: c_int, rows: c_int) !Arr {
     return launch(s, .range, q, keys, null, sinks, scale, p0, window, row0, rows);
 }
 
 /// The attended latent [H, rows, latent] f32 of query rows `row0..row0 + rows` of `q`, each over the rows
 /// `rows_idx[i, :]` of `keys` where `keep[i, :]` ([rows, S] uint32 and bool), the sinks beside them. The picks are read
 /// where they lie, never gathered. The caller frees it.
-pub fn picks(s: mlx.mlx_stream, q: Query, keys: Keys, rows_idx: Arr, keep: Arr, sinks: Arr, scale: f32, row0: c_int) !Arr {
-    const rows = mlx.getShape(rows_idx)[0];
+pub fn picks(s: api.Stream, q: Query, keys: Keys, rows_idx: Arr, keep: Arr, sinks: Arr, scale: f32, row0: c_int) !Arr {
+    const rows = api.getShape(rows_idx)[0];
     return launch(s, .picks, q, keys, .{ .rows = rows_idx, .keep = keep }, sinks, scale, 0, 0, row0, rows);
 }
 
@@ -691,8 +685,8 @@ const bar = 5e-6;
 
 fn hostF32(o: *Ops, a: Arr) ![]const f32 {
     const c = try o.contiguous(try o.cast(a, .float32));
-    try mlx.check(mlx.mlx_array_eval(c));
-    return (mlx.mlx_array_data_float32(c) orelse return error.HostRead)[0..mlx.mlx_array_size(c)];
+    try api.eval(c);
+    return (try api.data(f32, c))[0..api.size(c)];
 }
 
 /// `x` rounded to bf16 (nearest even), as f32.
@@ -796,12 +790,12 @@ const Host = struct {
                 @memset(wide[i * 3 * x.rope ..][0 .. 2 * x.rope], 7);
                 @memcpy(wide[i * 3 * x.rope + 2 * x.rope ..][0..x.rope], x.qp[i * x.rope ..][0..x.rope]);
             }
-            break :blk try o.slice(try o.own(try mlx.newData(wide.ptr, &.{ h, t, 3 * rp }, .float32)), 2, 2 * rp, 3 * rp);
-        } else try o.own(try mlx.newData(x.qp.ptr, &.{ h, t, rp }, .float32));
+            break :blk try o.slice(try o.own(try api.newData(wide.ptr, &.{ h, t, 3 * rp }, .float32)), 2, 2 * rp, 3 * rp);
+        } else try o.own(try api.newData(x.qp.ptr, &.{ h, t, rp }, .float32));
         return .{
-            .q = .{ .lat = try o.own(try mlx.newData(x.ql.ptr, &.{ h, t, lat }, .float32)), .pe = q_pe },
-            .keys = .{ .c = try o.cast(try o.own(try mlx.newData(x.kc.ptr, &.{ n, lat }, .float32)), .bfloat16), .k_pe = try o.cast(try o.own(try mlx.newData(x.kp.ptr, &.{ n, rp }, .float32)), .bfloat16) },
-            .sinks = try o.own(try mlx.newData(x.sinks.ptr, &.{h}, .float32)),
+            .q = .{ .lat = try o.own(try api.newData(x.ql.ptr, &.{ h, t, lat }, .float32)), .pe = q_pe },
+            .keys = .{ .c = try o.cast(try o.own(try api.newData(x.kc.ptr, &.{ n, lat }, .float32)), .bfloat16), .k_pe = try o.cast(try o.own(try api.newData(x.kp.ptr, &.{ n, rp }, .float32)), .bfloat16) },
+            .sinks = try o.own(try api.newData(x.sinks.ptr, &.{h}, .float32)),
         };
     }
 
@@ -925,7 +919,7 @@ fn freeLists(lists: [][]u32) void {
 
 const RangeCase = struct { h: c_int, latent: c_int, rope: c_int, t: c_int, n: c_int, p0: c_int, window: c_int, q_std: f32 = 4, outlier: bool = false, bar: f64 = bar };
 
-fn rangeCells(es: mlx.mlx_stream, check_simd: bool) !void {
+fn rangeCells(es: api.Stream, check_simd: bool) !void {
     const device = @import("sushi_exl3").device;
     var prng = std.Random.DefaultPrng.init(0x4a77);
     const rnd = prng.random();
@@ -977,27 +971,23 @@ fn rangeCells(es: mlx.mlx_stream, check_simd: bool) !void {
 }
 
 test "hy4 attn range: a sliding window and a dense causal range give the f64 truth's heads at the release's shapes and the tiny's, a query a view of the roped query, at a query of 4 and 16 sigma and with one large term" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
-    const exact = mlx.engine.exactF32();
+    const exact = api.engine.exactF32();
     defer exact.end();
-    rangeCells(es, nax_gate.verifyQmmNaxAvailable()) catch |e| {
-        var said: [8192]u8 = undefined;
-        std.debug.print("\nhy4 attn failed ({t}): {s}\n", .{ e, mlx.takeError(&said) orelse "(no message)" });
-        return e;
-    };
+    try rangeCells(es, nax_gate.verifyQmmNaxAvailable());
 }
 
 const PicksCase = struct { h: c_int, latent: c_int, rope: c_int, t: c_int, n: c_int, s: c_int, kv8: bool, q_std: f32 = 4 };
 
 /// The store's rows as the model keeps them (`kv8`: affine codes, scales and biases) read to bf16
 /// (`hy4_latent.rangeBf16`), the picks indexing them where they lie; the truth reads the same rows from the host.
-fn picksCells(es: mlx.mlx_stream, check_simd: bool) !void {
+fn picksCells(es: api.Stream, check_simd: bool) !void {
     const device = @import("sushi_exl3").device;
     var prng = std.Random.DefaultPrng.init(0x91c5);
     const rnd = prng.random();
@@ -1044,8 +1034,8 @@ fn picksCells(es: mlx.mlx_stream, check_simd: bool) !void {
                 else => @intCast(c.n + 7),
             };
         };
-        const rows_idx = try o.own(try mlx.newData(idx.ptr, &.{ c.t, c.s }, .uint32));
-        const keep = try o.own(try mlx.newData(kept.ptr, &.{ c.t, c.s }, .bool_));
+        const rows_idx = try o.own(try api.newData(idx.ptr, &.{ c.t, c.s }, .uint32));
+        const keep = try o.own(try api.newData(kept.ptr, &.{ c.t, c.s }, .bool_));
         const lists = try testing.allocator.alloc([]u32, x.t);
         defer freeLists(lists);
         for (lists, 0..) |*l, i| {
@@ -1073,23 +1063,19 @@ fn picksCells(es: mlx.mlx_stream, check_simd: bool) !void {
 }
 
 test "hy4 attn picks: the picked rows read from the kv8 or bf16 store give the f64 truth's heads, at the release's 32 heads of 2,048 picks and the tiny's, with rows that keep none or one" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
-    const exact = mlx.engine.exactF32();
+    const exact = api.engine.exactF32();
     defer exact.end();
-    picksCells(es, nax_gate.verifyQmmNaxAvailable()) catch |e| {
-        var said: [8192]u8 = undefined;
-        std.debug.print("\nhy4 attn failed ({t}): {s}\n", .{ e, mlx.takeError(&said) orelse "(no message)" });
-        return e;
-    };
+    try picksCells(es, nax_gate.verifyQmmNaxAvailable());
 }
 
-fn outlierCells(es: mlx.mlx_stream, check_simd: bool) !void {
+fn outlierCells(es: api.Stream, check_simd: bool) !void {
     const device = @import("sushi_exl3").device;
     const fwd = @import("hy4_forward.zig");
     var prng = std.Random.DefaultPrng.init(0x0071_1e75);
@@ -1171,30 +1157,30 @@ fn outlierCells(es: mlx.mlx_stream, check_simd: bool) !void {
 }
 
 test "hy4 attn outliers: release shapes with large query outliers, constant-sign key channels, sinks and small queries stay within the chain's f64 error" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
-    const exact = mlx.engine.exactF32();
+    const exact = api.engine.exactF32();
     defer exact.end();
     try outlierCells(es, nax_gate.verifyQmmNaxAvailable());
 }
 
 test "hy4 attn: non-NAX SIMD and NAX picks stay finite when sink is -inf and tile 0 is fully masked" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
-    const exact = mlx.engine.exactF32();
+    const exact = api.engine.exactF32();
     defer exact.end();
     const runCheck = struct {
-        fn check(s: mlx.mlx_stream) !void {
+        fn check(s: api.Stream) !void {
             var prng = std.Random.DefaultPrng.init(0x51ad_0001);
             const rnd = prng.random();
             var o: Ops = .{ .s = s };
@@ -1218,8 +1204,8 @@ test "hy4 attn: non-NAX SIMD and NAX picks stay finite when sink is -inf and til
                 rows_data[32 + j] = @intCast(j);
                 keep_data[32 + j] = false;
             }
-            const rows_arr = try o.own(try mlx.newData(rows_data[0..].ptr, &.{ t, 32 }, .uint32));
-            const keep_arr = try o.own(try mlx.newData(keep_data[0..].ptr, &.{ t, 32 }, .bool_));
+            const rows_arr = try o.own(try api.newData(rows_data[0..].ptr, &.{ t, 32 }, .uint32));
+            const keep_arr = try o.own(try api.newData(keep_data[0..].ptr, &.{ t, 32 }, .bool_));
             const got = try hostF32(&o, try o.own(try picks(s, arr.q, arr.keys, rows_arr, keep_arr, arr.sinks, 1.0 / 16.0, 0)));
             for (got) |v| try testing.expect(!std.math.isNan(v) and !std.math.isInf(v));
             // Row 1 (all masked with -inf sink) must be exactly zero.

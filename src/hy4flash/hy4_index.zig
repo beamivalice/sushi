@@ -4,10 +4,10 @@
 //! by the key's first lane: the bytes of the two rope launches and the score launch, with no rotated copy of the keys.
 const std = @import("std");
 const log = @import("../log.zig");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const metal_def = @import("../metal_def.zig");
 const nax_gate = @import("../nax_gate.zig");
-const Arr = mlx.mlx_array;
+const Arr = api.Arr;
 const Ops = @import("../mlx_ops.zig").Ops;
 const kcfg = @import("hy4_kcfg.zig");
 const sparse = @import("../sparse_select.zig");
@@ -112,18 +112,11 @@ pub const score_source: [:0]const u8 =
     \\}
 ;
 
-var score_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var score_kernel: ?api.Kernel = null;
 
-fn scoreKernel() !mlx.mlx_fast_metal_kernel {
+fn scoreKernel() !api.Kernel {
     if (score_kernel) |k| return k;
-    const ins = [_][*:0]const u8{ "q", "keys", "w", "meta", "wsc" };
-    const outs = [_][*:0]const u8{"scores"};
-    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_string_free(iv);
-    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new("sushi_hy4_index_scores", iv, ov, score_source, "", true, false);
-    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    const k = try api.createKernel("sushi_hy4_index_scores", &.{ "q", "keys", "w", "meta", "wsc" }, &.{"scores"}, score_source, "", true, false);
     score_kernel = k;
     return k;
 }
@@ -135,28 +128,28 @@ pub const rows_max = 16;
 /// Whether `scores` takes the query rows `q` [T, IH·IHD] f32 (unrotated) against the pooled keys `keys` [G, IHD] f32
 /// (unrotated: the pool's; BF16 keys rotate through MLX's rope, which rounds them), `heads` lanes a key and the rotated
 /// tail within a head.
-pub fn scoresApply(s: mlx.mlx_stream, q: Arr, keys: Arr, heads: c_int, rope_dims: c_int) bool {
-    const qs = mlx.getShape(q);
-    const ks = mlx.getShape(keys);
+pub fn scoresApply(s: api.Stream, q: Arr, keys: Arr, heads: c_int, rope_dims: c_int) bool {
+    const qs = api.getShape(q);
+    const ks = api.getShape(keys);
     if (qs.len != 2 or ks.len != 2 or qs[0] < 1 or qs[0] > rows_max or heads <= 0 or heads > 32 or @rem(32, heads) != 0) return false;
     const d = ks[1];
     const sm_need: i64 = @as(i64, heads + @divExact(score_tg, heads)) * (@as(i64, d) + 1);
-    return mlx.streamIsGpu(s) and qs[1] == heads * d and ks[0] > 0 and @rem(rope_dims, 2) == 0 and rope_dims > 0 and
-        rope_dims <= d and sm_need <= 5160 and mlx.mlx_array_dtype(q) == .float32 and mlx.mlx_array_dtype(keys) == .float32;
+    return api.streamIsGpu(s) and qs[1] == heads * d and ks[0] > 0 and @rem(rope_dims, 2) == 0 and rope_dims > 0 and
+        rope_dims <= d and sm_need <= 5160 and api.dtype(q) == .float32 and api.dtype(keys) == .float32;
 }
 
 const Key = struct { t: c_int, nb: c_int, ih: c_int, ihd: c_int, nope: c_int, half: c_int, base: c_int, kscale: c_int };
 var cfgs: kcfg.Cache(Key) = .{};
 
 fn build(k: Key) !kcfg.Config {
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    const cfg = try api.newKernelConfig();
+    errdefer api.freeKernelConfig(cfg);
     const kpt = @divExact(score_tg, k.ih);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ k.t, k.nb }, 2, .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @divTrunc(k.nb + kpt - 1, kpt) * score_tg, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, score_tg, 1, 1));
+    try cfg.addOutput(&.{ k.t, k.nb }, .float32);
+    cfg.grid = .{ @divTrunc(k.nb + kpt - 1, kpt) * score_tg, 1, 1 };
+    cfg.group = .{ score_tg, 1, 1 };
     inline for (.{ "TG", "IH", "IHD", "NOPE", "HALF", "BASE", "QSCALE", "KSCALE" }, .{ score_tg, k.ih, k.ihd, k.nope, k.half, k.base, kcfg.bits(1.0), k.kscale }) |n, v|
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, n, v));
+        try cfg.addTemplate(n, .{ .int = v });
     return cfg;
 }
 
@@ -165,30 +158,21 @@ fn build(k: Key) !kcfg.Config {
 /// trailing `rope_dims` rotated (θ `theta`), then `Σ_h w_h · wscale · relu(q_h · k_g)` with `w` [T, heads] f32, -inf at
 /// and past each row's own group (`(p0 + t) / ratio`). The bytes of `fwd.recallAt`'s rope, key rotation and
 /// `sparse.indexScores`. The caller frees the result.
-pub fn scores(s: mlx.mlx_stream, q: Arr, keys: Arr, w: Arr, heads: c_int, rope_dims: c_int, theta: f32, wscale: f32, p0: c_int, ratio: c_int) !Arr {
-    const ks = mlx.getShape(keys);
+pub fn scores(_: api.Stream, q: Arr, keys: Arr, w: Arr, heads: c_int, rope_dims: c_int, theta: f32, wscale: f32, p0: c_int, ratio: c_int) !Arr {
+    const ks = api.getShape(keys);
     const d = ks[1];
     if (heads <= 0 or heads > 32 or @rem(32, heads) != 0) return error.Hy4IndexScratch;
     const sm_need: i64 = @as(i64, heads + @divExact(score_tg, heads)) * (@as(i64, d) + 1);
     if (sm_need > 5160) return error.Hy4IndexScratch;
     const half = @divExact(rope_dims, 2);
-    const cfg = try cfgs.get(.{ .t = mlx.getShape(q)[0], .nb = ks[0], .ih = heads, .ihd = d, .nope = d - rope_dims, .half = half, .base = kcfg.bits(std.math.log2(theta)), .kscale = kcfg.bits(@floatFromInt(ratio)) }, build);
+    const cfg = try cfgs.get(.{ .t = api.getShape(q)[0], .nb = ks[0], .ih = heads, .ihd = d, .nope = d - rope_dims, .half = half, .base = kcfg.bits(std.math.log2(theta)), .kscale = kcfg.bits(@floatFromInt(ratio)) }, build);
     const mv = [_]i32{ p0, ratio };
-    const meta = try mlx.newData(&mv, &.{2}, .int32);
-    defer _ = mlx.mlx_array_free(meta);
+    const meta = try api.newData(&mv, &.{2}, .int32);
+    defer api.free(meta);
     const sv = [_]f32{wscale};
-    const wsc = try mlx.newData(&sv, &.{1}, .float32);
-    defer _ = mlx.mlx_array_free(wsc);
-    const ins = [_]Arr{ q, keys, w, meta, wsc };
-    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_array_free(iv);
-    var ov = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, try scoreKernel(), iv, cfg, s));
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
-    return out;
+    const wsc = try api.newData(&sv, &.{1}, .float32);
+    defer api.free(wsc);
+    return api.launch1(try scoreKernel(), &.{ q, keys, w, meta, wsc }, cfg);
 }
 
 /// `pick`: the top-k of each row's scores (`sparse.TOPK_BODY`, one threadgroup a row: the picks in ascending order,
@@ -221,18 +205,11 @@ pub const pick_source: [:0]const u8 = "#pragma clang fp contract(off)\n" ++ spar
     \\if (tid == 0) emit(uint(KW - 1), own_group);
 ;
 
-var pick_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var pick_kernel: ?api.Kernel = null;
 
-fn pickKernel() !mlx.mlx_fast_metal_kernel {
+fn pickKernel() !api.Kernel {
     if (pick_kernel) |k| return k;
-    const ins = [_][*:0]const u8{ "x", "kk", "meta" };
-    const outs = [_][*:0]const u8{ "groups", "rows", "keep" };
-    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_string_free(iv);
-    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new("sushi_hy4_index_pick", iv, ov, pick_source, sparse.TOPK_HEADER, true, false);
-    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    const k = try api.createKernel("sushi_hy4_index_pick", &.{ "x", "kk", "meta" }, &.{ "groups", "rows", "keep" }, pick_source, sparse.TOPK_HEADER, true, false);
     pick_kernel = k;
     return k;
 }
@@ -242,9 +219,9 @@ pub var pick_tg: ?usize = null;
 
 /// Whether `pick` takes `k` picks of each row of `scores` [T, G]: the rows `sparse.topkIndices` leaves in one
 /// threadgroup a row.
-pub fn pickApplies(s: mlx.mlx_stream, scores_: Arr, k: c_int) bool {
-    const sh = mlx.getShape(scores_);
-    return mlx.streamIsGpu(s) and sh.len == 2 and k >= 1 and k <= sh[1] and mlx.mlx_array_dtype(scores_) == .float32 and
+pub fn pickApplies(s: api.Stream, scores_: Arr, k: c_int) bool {
+    const sh = api.getShape(scores_);
+    return api.streamIsGpu(s) and sh.len == 2 and k >= 1 and k <= sh[1] and api.dtype(scores_) == .float32 and
         sparse.topkSplits(@intCast(sh[0]), @intCast(sh[1]), @intCast(k)) == 1;
 }
 
@@ -252,15 +229,15 @@ const PickKey = struct { t: c_int, k: c_int, ratio: c_int, tg: c_int };
 var pick_cfgs: kcfg.Cache(PickKey) = .{};
 
 fn buildPick(k: PickKey) !kcfg.Config {
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    const cfg = try api.newKernelConfig();
+    errdefer api.freeKernelConfig(cfg);
     const width = (k.k + 1) * k.ratio;
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ k.t, k.k + 1 }, 2, .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ k.t, width }, 2, .uint32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ k.t, width }, 2, .bool_));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, k.tg, k.t, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, k.tg, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TG", k.tg));
+    try cfg.addOutput(&.{ k.t, k.k + 1 }, .float32);
+    try cfg.addOutput(&.{ k.t, width }, .uint32);
+    try cfg.addOutput(&.{ k.t, width }, .bool_);
+    cfg.grid = .{ k.tg, k.t, 1 };
+    cfg.group = .{ k.tg, 1, 1 };
+    try cfg.addTemplate("TG", .{ .int = k.tg });
     return cfg;
 }
 
@@ -270,27 +247,17 @@ pub const Picked = struct { groups: Arr, rows: Arr, keep: Arr };
 /// (`pickApplies`): `groups` [T, k + 1] f32 (`fwd.recallAt`'s), and the key rows [T, (k + 1)·ratio] uint32 and their
 /// keep mask (`fwd.recalledRows`'). The bytes of `sparse.topkIndices`, `hy4_chain.recallGroups` and
 /// `hy4_chain.recalledRows`. The caller frees all three.
-pub fn pick(s: mlx.mlx_stream, scores_: Arr, k: c_int, p0: c_int, n: c_int, ratio: c_int) !Picked {
+pub fn pick(_: api.Stream, scores_: Arr, k: c_int, p0: c_int, n: c_int, ratio: c_int) !Picked {
     const tg: c_int = @intCast(pick_tg orelse sparse.topk_tg);
-    const cfg = try pick_cfgs.get(.{ .t = mlx.getShape(scores_)[0], .k = k, .ratio = ratio, .tg = tg }, buildPick);
+    const cfg = try pick_cfgs.get(.{ .t = api.getShape(scores_)[0], .k = k, .ratio = ratio, .tg = tg }, buildPick);
     // k rides in a buffer, as `sparse.topkIndices` takes it.
     const kv = [_]i32{k};
-    const kk = try mlx.newData(&kv, &.{1}, .int32);
-    defer _ = mlx.mlx_array_free(kk);
+    const kk = try api.newData(&kv, &.{1}, .int32);
+    defer api.free(kk);
     const mv = [_]i32{ p0, ratio, n };
-    const meta = try mlx.newData(&mv, &.{3}, .int32);
-    defer _ = mlx.mlx_array_free(meta);
-    const ins = [_]Arr{ scores_, kk, meta };
-    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_array_free(iv);
-    var ov = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, try pickKernel(), iv, cfg, s));
-    var out: [3]Arr = .{ mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new() };
-    errdefer for (out) |x| {
-        _ = mlx.mlx_array_free(x);
-    };
-    for (&out, 0..) |*x, i| try mlx.check(mlx.mlx_vector_array_get(x, ov, i));
+    const meta = try api.newData(&mv, &.{3}, .int32);
+    defer api.free(meta);
+    const out = try api.launch3(try pickKernel(), &.{ scores_, kk, meta }, cfg);
     return .{ .groups = out[0], .rows = out[1], .keep = out[2] };
 }
 
@@ -392,18 +359,11 @@ pub const wide_score_source: [:0]const u8 =
     \\}
 ;
 
-var wide_score_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var wide_score_kernel: ?api.Kernel = null;
 
-fn wideScoreKernel() !mlx.mlx_fast_metal_kernel {
+fn wideScoreKernel() !api.Kernel {
     if (wide_score_kernel) |k| return k;
-    const ins = [_][*:0]const u8{ "q", "keys", "w", "meta", "wsc" };
-    const outs = [_][*:0]const u8{"scores"};
-    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_string_free(iv);
-    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new("sushi_hy4_index_wide", iv, ov, wide_score_source, "", true, false);
-    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    const k = try api.createKernel("sushi_hy4_index_wide", &.{ "q", "keys", "w", "meta", "wsc" }, &.{"scores"}, wide_score_source, "", true, false);
     wide_score_kernel = k;
     return k;
 }
@@ -412,52 +372,43 @@ const WideKey = struct { l: c_int, nb: c_int, ih: c_int, ihd: c_int };
 var wide_cfgs: kcfg.Cache(WideKey) = .{};
 
 fn buildWide(k: WideKey) !kcfg.Config {
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ k.l, k.nb }, 2, .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @divTrunc(k.nb + 31, 32) * 256, @divTrunc(k.l + 7, 8), 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "IH", k.ih));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "IHD", k.ihd));
+    const cfg = try api.newKernelConfig();
+    errdefer api.freeKernelConfig(cfg);
+    try cfg.addOutput(&.{ k.l, k.nb }, .float32);
+    cfg.grid = .{ @divTrunc(k.nb + 31, 32) * 256, @divTrunc(k.l + 7, 8), 1 };
+    cfg.group = .{ 256, 1, 1 };
+    try cfg.addTemplate("IH", .{ .int = k.ih });
+    try cfg.addTemplate("IHD", .{ .int = k.ihd });
     return cfg;
 }
 
 /// Whether `wideScores` serves `q` [T, heads, dim] against `keys` [groups, dim] with head weights `w` [T, heads]:
 /// f32, a GPU stream, heads in fours up to 32, dim in sixteens.
-pub fn wideScoresApply(s: mlx.mlx_stream, q: Arr, keys: Arr, w: Arr) bool {
-    if (!mlx.streamIsGpu(s)) return false;
-    const qs = mlx.getShape(q);
-    const ks = mlx.getShape(keys);
-    const ws = mlx.getShape(w);
+pub fn wideScoresApply(s: api.Stream, q: Arr, keys: Arr, w: Arr) bool {
+    if (!api.streamIsGpu(s)) return false;
+    const qs = api.getShape(q);
+    const ks = api.getShape(keys);
+    const ws = api.getShape(w);
     if (qs.len != 3 or ks.len != 2 or ws.len != 2) return false;
     if (qs[0] <= 0 or ks[0] <= 0 or qs[1] <= 0 or qs[1] > 32 or @rem(qs[1], 4) != 0 or qs[2] <= 0 or @rem(qs[2], 16) != 0) return false;
     if (ks[1] != qs[2] or ws[0] != qs[0] or ws[1] != qs[1]) return false;
-    return mlx.mlx_array_dtype(q) == .float32 and mlx.mlx_array_dtype(keys) == .float32 and mlx.mlx_array_dtype(w) == .float32;
+    return api.dtype(q) == .float32 and api.dtype(keys) == .float32 and api.dtype(w) == .float32;
 }
 
 /// `sparse.indexScores` of a prefill span, its bytes, as one tiled launch: each row's score of every group it sees
 /// (from `p0`, `ratio` tokens a group), -inf past them.
-pub fn wideScores(s: mlx.mlx_stream, q: Arr, keys: Arr, w: Arr, wscale: f32, p0: i32, ratio: usize) !Arr {
-    const qs = mlx.getShape(q);
-    const ks = mlx.getShape(keys);
+pub fn wideScores(_: api.Stream, q: Arr, keys: Arr, w: Arr, wscale: f32, p0: i32, ratio: usize) !Arr {
+    const qs = api.getShape(q);
+    const ks = api.getShape(keys);
     if (qs.len != 3 or ks.len != 2 or qs[1] <= 0 or qs[1] > 32 or @rem(qs[1], 4) != 0 or qs[2] <= 0 or @rem(qs[2], 16) != 0) return error.Hy4IndexScratch;
     const cfg = try wide_cfgs.get(.{ .l = qs[0], .nb = ks[0], .ih = qs[1], .ihd = qs[2] }, buildWide);
     const mv = [_]i32{ p0, @intCast(ratio) };
-    const meta = try mlx.newData(&mv, &.{2}, .int32);
-    defer _ = mlx.mlx_array_free(meta);
+    const meta = try api.newData(&mv, &.{2}, .int32);
+    defer api.free(meta);
     const sv = [_]f32{wscale};
-    const wsc = try mlx.newData(&sv, &.{1}, .float32);
-    defer _ = mlx.mlx_array_free(wsc);
-    const ins = [_]Arr{ q, keys, w, meta, wsc };
-    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_array_free(iv);
-    var ov = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, try wideScoreKernel(), iv, cfg, s));
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
-    return out;
+    const wsc = try api.newData(&sv, &.{1}, .float32);
+    defer api.free(wsc);
+    return api.launch1(try wideScoreKernel(), &.{ q, keys, w, meta, wsc }, cfg);
 }
 
 /// Strict f32 `simdgroup_float8x8` prefill indexer scores: 8 query rows × 32 keys per threadgroup (1 simdgroup/row),
@@ -566,49 +517,33 @@ pub const wide_score_sg_source: [:0]const u8 =
     \\}
 ;
 
-var wide_score_sg_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var wide_score_sg_kernel: ?api.Kernel = null;
 
-fn wideScoreSgKernel() !mlx.mlx_fast_metal_kernel {
+fn wideScoreSgKernel() !api.Kernel {
     if (wide_score_sg_kernel) |k| return k;
-    const ins = [_][*:0]const u8{ "q", "keys", "w", "meta", "wsc" };
-    const outs = [_][*:0]const u8{"scores"};
-    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_string_free(iv);
-    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new("sushi_hy4_index_wide_sg", iv, ov, wide_score_sg_source, "", true, false);
-    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    const k = try api.createKernel("sushi_hy4_index_wide_sg", &.{ "q", "keys", "w", "meta", "wsc" }, &.{"scores"}, wide_score_sg_source, "", true, false);
     wide_score_sg_kernel = k;
     return k;
 }
 
-pub fn wideScoresSgApply(s: mlx.mlx_stream, q: Arr, keys: Arr, w: Arr) bool {
+pub fn wideScoresSgApply(s: api.Stream, q: Arr, keys: Arr, w: Arr) bool {
     if (!wideScoresApply(s, q, keys, w)) return false;
-    const qs = mlx.getShape(q);
+    const qs = api.getShape(q);
     return (qs[1] == 8 or qs[1] == 16) and @rem(qs[2], 32) == 0;
 }
 
-pub fn wideScoresSg(s: mlx.mlx_stream, q: Arr, keys: Arr, w: Arr, wscale: f32, p0: i32, ratio: usize) !Arr {
-    const qs = mlx.getShape(q);
-    const ks = mlx.getShape(keys);
+pub fn wideScoresSg(_: api.Stream, q: Arr, keys: Arr, w: Arr, wscale: f32, p0: i32, ratio: usize) !Arr {
+    const qs = api.getShape(q);
+    const ks = api.getShape(keys);
     if (qs.len != 3 or ks.len != 2 or (qs[1] != 8 and qs[1] != 16) or qs[2] <= 0 or @rem(qs[2], 32) != 0) return error.Hy4IndexScratch;
     const cfg = try wide_cfgs.get(.{ .l = qs[0], .nb = ks[0], .ih = qs[1], .ihd = qs[2] }, buildWide);
     const mv = [_]i32{ p0, @intCast(ratio) };
-    const meta = try mlx.newData(&mv, &.{2}, .int32);
-    defer _ = mlx.mlx_array_free(meta);
+    const meta = try api.newData(&mv, &.{2}, .int32);
+    defer api.free(meta);
     const sv = [_]f32{wscale};
-    const wsc = try mlx.newData(&sv, &.{1}, .float32);
-    defer _ = mlx.mlx_array_free(wsc);
-    const ins = [_]Arr{ q, keys, w, meta, wsc };
-    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_array_free(iv);
-    var ov = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, try wideScoreSgKernel(), iv, cfg, s));
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
-    return out;
+    const wsc = try api.newData(&sv, &.{1}, .float32);
+    defer api.free(wsc);
+    return api.launch1(try wideScoreSgKernel(), &.{ q, keys, w, meta, wsc }, cfg);
 }
 
 pub const wide_nax_header: [:0]const u8 = metal_def.NAX_HEADER ++ "\n" ++
@@ -766,18 +701,11 @@ pub const wide_score_nax_source: [:0]const u8 =
     \\}
 ;
 
-var wide_score_nax_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var wide_score_nax_kernel: ?api.Kernel = null;
 
-fn wideScoreNaxKernel() !mlx.mlx_fast_metal_kernel {
+fn wideScoreNaxKernel() !api.Kernel {
     if (wide_score_nax_kernel) |k| return k;
-    const ins = [_][*:0]const u8{ "q", "keys", "w", "meta", "wsc" };
-    const outs = [_][*:0]const u8{"scores"};
-    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_string_free(iv);
-    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new("sushi_hy4_index_wide_nax", iv, ov, wide_score_nax_source, wide_nax_header, true, false);
-    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    const k = try api.createKernel("sushi_hy4_index_wide_nax", &.{ "q", "keys", "w", "meta", "wsc" }, &.{"scores"}, wide_score_nax_source, wide_nax_header, true, false);
     wide_score_nax_kernel = k;
     return k;
 }
@@ -786,49 +714,39 @@ const WideNaxKey = struct { l: c_int, nb: c_int, ihd: c_int };
 var wide_nax_cfgs: kcfg.Cache(WideNaxKey) = .{};
 
 fn buildWideNax(k: WideNaxKey) !kcfg.Config {
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ k.l, k.nb }, 2, .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @divTrunc(k.nb + 63, 64) * 256, @divTrunc(k.l + 7, 8), 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "IHD", k.ihd));
+    const cfg = try api.newKernelConfig();
+    errdefer api.freeKernelConfig(cfg);
+    try cfg.addOutput(&.{ k.l, k.nb }, .float32);
+    cfg.grid = .{ @divTrunc(k.nb + 63, 64) * 256, @divTrunc(k.l + 7, 8), 1 };
+    cfg.group = .{ 256, 1, 1 };
+    try cfg.addTemplate("IHD", .{ .int = k.ihd });
     return cfg;
 }
 
-pub fn wideScoresNaxApply(s: mlx.mlx_stream, q: Arr, keys: Arr, w: Arr) bool {
+pub fn wideScoresNaxApply(s: api.Stream, q: Arr, keys: Arr, w: Arr) bool {
     if (!nax_gate.verifyQmmNaxAvailable() or !wideScoresApply(s, q, keys, w)) return false;
-    const qs = mlx.getShape(q);
+    const qs = api.getShape(q);
     return qs[1] == 16 and @rem(qs[2], 16) == 0;
 }
 
-pub fn wideScoresNax(s: mlx.mlx_stream, q: Arr, keys: Arr, w: Arr, wscale: f32, p0: i32, ratio: usize) !Arr {
-    const qs = mlx.getShape(q);
-    const ks = mlx.getShape(keys);
+pub fn wideScoresNax(_: api.Stream, q: Arr, keys: Arr, w: Arr, wscale: f32, p0: i32, ratio: usize) !Arr {
+    const qs = api.getShape(q);
+    const ks = api.getShape(keys);
     const cfg = try wide_nax_cfgs.get(.{ .l = qs[0], .nb = ks[0], .ihd = qs[2] }, buildWideNax);
     const mv = [_]i32{ p0, @intCast(ratio) };
-    const meta = try mlx.newData(&mv, &.{2}, .int32);
-    defer _ = mlx.mlx_array_free(meta);
+    const meta = try api.newData(&mv, &.{2}, .int32);
+    defer api.free(meta);
     const sv = [_]f32{wscale};
-    const wsc = try mlx.newData(&sv, &.{1}, .float32);
-    defer _ = mlx.mlx_array_free(wsc);
-    const ins = [_]Arr{ q, keys, w, meta, wsc };
-    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_array_free(iv);
-    var ov = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, try wideScoreNaxKernel(), iv, cfg, s));
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
-    return out;
+    const wsc = try api.newData(&sv, &.{1}, .float32);
+    defer api.free(wsc);
+    return api.launch1(try wideScoreNaxKernel(), &.{ q, keys, w, meta, wsc }, cfg);
 }
 
 /// Probes `sparse.topk_tg` (`sparse.probeTopk`, the shared kernels') and `pick_tg` (`sushi_hy4_index_pick`), halving
 /// each while Metal rejects the launch's threadgroup size on constrained GPUs (e.g. 576 cap on M1/M2).
-pub fn probeTopk(s: mlx.mlx_stream) !void {
-    const scope = mlx.engine.enter(s);
+pub fn probeTopk(s: api.Stream) !void {
+    const scope = api.enter(s);
     defer scope.end();
-    defer mlx.expected_refusal = null;
     const widest = sparse.topk_tg;
     const saved_pick_tg = pick_tg;
     errdefer {
@@ -840,11 +758,13 @@ pub fn probeTopk(s: mlx.mlx_stream) !void {
     const pick_widest = cur_pick;
     while (true) {
         pick_tg = cur_pick;
-        mlx.expected_refusal = if (cur_pick > 32) "Thread group size" else null;
-        probePickOnce(s) catch |e| {
-            if (e != error.MlxError or cur_pick <= 32 or !mlx.takeErrorIf("Thread group size")) return e;
-            cur_pick /= 2;
-            continue;
+        probePickOnce(s) catch |e| switch (e) {
+            error.ThreadGroupTooLarge => {
+                if (cur_pick <= 32) return e;
+                cur_pick /= 2;
+                continue;
+            },
+            else => return e,
         };
         if (cur_pick < pick_widest) log.info("[hy4] index pick runs {d} threads a group on this GPU (widest {d})\n", .{ cur_pick, pick_widest });
         if (cur_pick == sparse.topk_tg) pick_tg = null;
@@ -852,18 +772,16 @@ pub fn probeTopk(s: mlx.mlx_stream) !void {
     }
 }
 
-fn probePickOnce(s: mlx.mlx_stream) !void {
+fn probePickOnce(s: api.Stream) !void {
     var o: Ops = .{ .s = s };
     defer o.deinit();
     const zeros: [64]f32 = @splat(0);
-    const x = try o.own(try mlx.newData(&zeros, &[_]c_int{ 1, 64 }, .float32));
+    const x = try o.own(try api.newData(&zeros, &.{ 1, 64 }, .float32));
     const p = try pick(s, x, 4, 0, 256, 4);
     const pg = try o.own(p.groups);
     const pr = try o.own(p.rows);
     const pk = try o.own(p.keep);
-    try mlx.check(mlx.mlx_array_eval(pg));
-    try mlx.check(mlx.mlx_array_eval(pr));
-    try mlx.check(mlx.mlx_array_eval(pk));
+    try api.evalAll(&.{ pg, pr, pk });
 }
 
 // ── tests ────────────────────────────────────────────────────────────────────────────────────────
@@ -878,22 +796,22 @@ fn randomArr(o: *Ops, shape: []const c_int, seed: u64, sc: f64) !Arr {
     defer testing.allocator.free(v);
     var r = std.Random.DefaultPrng.init(seed);
     for (v) |*d| d.* = @floatCast(r.random().floatNorm(f64) * sc);
-    return o.own(mlx.mlx_array_new_data(v.ptr, shape.ptr, @intCast(shape.len), .float32));
+    return o.own(try api.newData(v.ptr, shape, .float32));
 }
 
 fn bytesOf(o: *Ops, a: Arr) ![]const u8 {
     const c = try o.contiguous(a);
-    try mlx.check(mlx.mlx_array_eval(c));
-    return std.mem.sliceAsBytes((mlx.mlx_array_data_float32(c) orelse return error.HostRead)[0..mlx.mlx_array_size(c)]);
+    try api.eval(c);
+    return std.mem.sliceAsBytes(try api.data(f32, c));
 }
 
 test "hy4 index: a decode row's indexer scores with the query's and the pooled keys' rotations in the launch give the bytes of the two rope launches and the score kernel, at the release's 16 heads of 128 and the tiny's 4 of 32, one row and three, 1,024 to 3,750 groups" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
     const Case = struct { h: c_int, d: c_int, rope: c_int, g: c_int, t: c_int };
     const cases = [_]Case{
@@ -923,10 +841,10 @@ test "hy4 index: a decode row's indexer scores with the query's and the pooled k
         const want = try o.own(try sparse.indexScores(es, qt, try o.reshape(kr, &.{ c.g, c.d }), w, scale, p0 - 1, @intCast(ratio)));
         const wb = try bytesOf(&o, want);
         try testing.expect(scoresApply(es, q, keys, c.h, c.rope));
-        const before = mlx.engine.stats().dispatches;
+        const before = api.engine.stats().dispatches;
         const got = try o.own(try scores(es, q, keys, w, c.h, c.rope, 1e7, scale, p0, ratio));
-        try mlx.check(mlx.mlx_array_eval(got));
-        try testing.expectEqual(@as(u64, 1), mlx.engine.stats().dispatches - before);
+        try api.eval(got);
+        try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - before);
         try testing.expectEqualSlices(u8, wb, try bytesOf(&o, got));
     }
 }
@@ -942,7 +860,7 @@ fn pickScores(o: *Ops, t: c_int, g: c_int, p0: c_int, ratio: c_int, seed: u64) !
         const col: c_int = @intCast(i % @as(usize, @intCast(g)));
         d.* = if (col < @divTrunc(p0 + row, ratio)) @max(0, @as(f32, @floatCast(r.random().floatNorm(f64)))) else -std.math.inf(f32);
     }
-    return o.own(mlx.mlx_array_new_data(v.ptr, &[_]c_int{ t, g }, 2, .float32));
+    return o.own(try api.newData(v.ptr, &.{ t, g }, .float32));
 }
 
 /// An integer or bool array's values as f32 bytes: exact for the key rows (under 2^24) and the mask.
@@ -951,13 +869,13 @@ fn valueBytes(o: *Ops, a: Arr) ![]const u8 {
 }
 
 test "hy4 index: a decode row's group picks written as their key rows and keep mask in the top-k launch give the bytes of the top-k, recallGroups and recalledRows, at the release's 511 of 1,024 to 3,750 groups and the tiny's 3, with ties, one row and three, 1,024 lanes and 256" {
-    try mlx.requireGpu();
+    try api.requireGpu();
     const hy4_chain = @import("hy4_chain.zig");
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
     const tg_was = pick_tg;
     defer pick_tg = tg_was;
@@ -982,13 +900,13 @@ test "hy4 index: a decode row's group picks written as their key rows and keep m
         const wk = try valueBytes(&o, try o.own(want.keep));
         const wg = try bytesOf(&o, groups);
         try testing.expect(pickApplies(es, scores_, c.k));
-        const before = mlx.engine.stats().dispatches;
+        const before = api.engine.stats().dispatches;
         const got = try pick(es, scores_, c.k, p0, n, ratio);
         const gg = try o.own(got.groups);
         const gr = try o.own(got.rows);
         const gk = try o.own(got.keep);
-        try mlx.check(mlx.mlx_array_eval(gk));
-        try testing.expectEqual(@as(u64, 1), mlx.engine.stats().dispatches - before);
+        try api.eval(gk);
+        try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - before);
         try testing.expectEqualSlices(u8, wg, try bytesOf(&o, gg));
         try testing.expectEqualSlices(u8, wr, try valueBytes(&o, gr));
         try testing.expectEqualSlices(u8, wk, try valueBytes(&o, gk));
@@ -996,12 +914,12 @@ test "hy4 index: a decode row's group picks written as their key rows and keep m
 }
 
 test "hy4 index: wide prefill scores match sparse.indexScores byte for byte across release and tiny shapes" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
     const Case = struct { h: c_int, d: c_int, g: c_int, t: c_int };
     const cases = [_]Case{
@@ -1023,21 +941,21 @@ test "hy4 index: wide prefill scores match sparse.indexScores byte for byte acro
         const want = try o.own(try sparse.indexScores(es, q, keys, w, scale, p0 - 1, @intCast(ratio)));
         const wb = try bytesOf(&o, want);
         try testing.expect(wideScoresApply(es, q, keys, w));
-        const before = mlx.engine.stats().dispatches;
+        const before = api.engine.stats().dispatches;
         const got = try o.own(try wideScores(es, q, keys, w, scale, p0 - 1, @intCast(ratio)));
-        try mlx.check(mlx.mlx_array_eval(got));
-        try testing.expectEqual(@as(u64, 1), mlx.engine.stats().dispatches - before);
+        try api.eval(got);
+        try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - before);
         try testing.expectEqualSlices(u8, wb, try bytesOf(&o, got));
     }
 }
 
 test "hy4 index: simdgroup_float8x8 wide prefill scores match wideScores to f32 rounding across release and tail shapes" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
     const Case = struct { h: c_int, d: c_int, g: c_int, t: c_int };
     const cases = [_]Case{
@@ -1056,15 +974,15 @@ test "hy4 index: simdgroup_float8x8 wide prefill scores match wideScores to f32 
         const scale = std.math.pow(f32, @floatFromInt(c.h * c.d), -0.5);
         const p0: c_int = ratio * c.g - c.t + 1;
         const want = try o.own(try wideScores(es, q, keys, w, scale, p0 - 1, @intCast(ratio)));
-        try mlx.check(mlx.mlx_array_eval(want));
+        try api.eval(want);
         try testing.expect(wideScoresSgApply(es, q, keys, w));
-        const before = mlx.engine.stats().dispatches;
+        const before = api.engine.stats().dispatches;
         const got = try o.own(try wideScoresSg(es, q, keys, w, scale, p0 - 1, @intCast(ratio)));
-        try mlx.check(mlx.mlx_array_eval(got));
-        try testing.expectEqual(@as(u64, 1), mlx.engine.stats().dispatches - before);
-        const n = mlx.mlx_array_size(want);
-        const wp = (mlx.mlx_array_data_float32(want) orelse return error.HostRead)[0..n];
-        const gp = (mlx.mlx_array_data_float32(got) orelse return error.HostRead)[0..n];
+        try api.eval(got);
+        try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - before);
+        const n = api.size(want);
+        const wp = (try api.data(f32, want))[0..n];
+        const gp = (try api.data(f32, got))[0..n];
         var max_err: f32 = 0;
         for (wp, gp) |a, b| {
             if (std.math.isInf(a)) {
@@ -1079,13 +997,13 @@ test "hy4 index: simdgroup_float8x8 wide prefill scores match wideScores to f32 
 }
 
 test "hy4 index: NAX wide prefill scores match wideScores within two-part F32 tolerance across release and tail shapes" {
-    try mlx.requireGpu();
+    try api.requireGpu();
     if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
     const Case = struct { h: c_int, d: c_int, g: c_int, t: c_int, p0: ?c_int = null };
     const cases = [_]Case{
@@ -1109,7 +1027,7 @@ test "hy4 index: NAX wide prefill scores match wideScores within two-part F32 to
         const scale = std.math.pow(f32, @floatFromInt(c.h * c.d), -0.5);
         const p0: c_int = c.p0 orelse (ratio * c.g - c.t + 1);
         const want = try o.own(try wideScores(es, q, keys, w, scale, p0 - 1, @intCast(ratio)));
-        try mlx.check(mlx.mlx_array_eval(want));
+        try api.eval(want);
         try testing.expect(wideScoresNaxApply(es, q, keys, w));
         // Non-NAX (`device.simdOnly()`) must bypass NAX cleanly.
         {
@@ -1118,13 +1036,13 @@ test "hy4 index: NAX wide prefill scores match wideScores within two-part F32 to
             defer simd.end();
             try testing.expect(!wideScoresNaxApply(es, q, keys, w));
         }
-        const before = mlx.engine.stats().dispatches;
+        const before = api.engine.stats().dispatches;
         const got = try o.own(try wideScoresNax(es, q, keys, w, scale, p0 - 1, @intCast(ratio)));
-        try mlx.check(mlx.mlx_array_eval(got));
-        try testing.expectEqual(@as(u64, 1), mlx.engine.stats().dispatches - before);
-        const n = mlx.mlx_array_size(want);
-        const wp = (mlx.mlx_array_data_float32(want) orelse return error.HostRead)[0..n];
-        const gp = (mlx.mlx_array_data_float32(got) orelse return error.HostRead)[0..n];
+        try api.eval(got);
+        try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - before);
+        const n = api.size(want);
+        const wp = (try api.data(f32, want))[0..n];
+        const gp = (try api.data(f32, got))[0..n];
         var max_err: f32 = 0;
         var peak: f32 = 1e-30;
         for (wp, gp) |a, b| {
@@ -1141,11 +1059,11 @@ test "hy4 index: NAX wide prefill scores match wideScores within two-part F32 to
 }
 
 test "hy4 index: probeTopk succeeds on GPU and halves down from an oversized threadgroup width" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
+    const es = api.stream();
     const saved_topk = sparse.topk_tg;
     const saved_pick = pick_tg;
     defer {

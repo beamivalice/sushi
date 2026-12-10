@@ -1,7 +1,7 @@
 //! Step-5-Preview Cooler-only model wrapper, weight loader (BF16 + STQ pair_major, resident + streamed),
 //! per-request state, seats, live restore points, joined decode ticks, and multimodal splice.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const log = @import("../log.zig");
 const mlx_pages = @import("../mlx_pages.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
@@ -24,7 +24,7 @@ const step5_embed = @import("step5_embed.zig");
 const step5_vision = @import("step5_vision.zig");
 const step5_bill = @import("step5_bill.zig");
 const fwd = @import("step5_forward.zig");
-const Arr = mlx.mlx_array;
+const Arr = api.Arr;
 
 const max_layers = step5_config.max_layers;
 const none: Arr = .{ .ctx = null };
@@ -330,7 +330,7 @@ pub const ForwardOpts = struct {
 pub const Model = struct {
     gpa: std.mem.Allocator,
     config: step5_config.Config,
-    s: mlx.mlx_stream,
+    s: api.Stream,
     embed: Arr = none,
     embed_gpu: ?step5_embed.Gather = null,
     embed_gather: ?step5_stq.EmbedGather = null,
@@ -541,11 +541,11 @@ pub const Model = struct {
     // ── Construction & Teardown ──────────────────────────────────────────────────────────────────
 
     /// Wave 1 compatible constructor (standalone BF16/STQ tests).
-    pub fn init(gpa: std.mem.Allocator, cfg: step5_config.Config, w: *model_weights.Weights, s: mlx.mlx_stream) !*Model {
+    pub fn init(gpa: std.mem.Allocator, cfg: step5_config.Config, w: *model_weights.Weights, s: api.Stream) !*Model {
         return initWith(gpa, cfg, w, s, .{});
     }
 
-    pub fn initWith(gpa: std.mem.Allocator, cfg: step5_config.Config, w: *model_weights.Weights, s: mlx.mlx_stream, src: Sources) !*Model {
+    pub fn initWith(gpa: std.mem.Allocator, cfg: step5_config.Config, w: *model_weights.Weights, s: api.Stream, src: Sources) !*Model {
         const m = try gpa.create(Model);
         m.* = .{
             .gpa = gpa,
@@ -564,7 +564,7 @@ pub const Model = struct {
         }
         if (m.quant.expert != null) try step5_stq.validateExpertLimits(&cfg);
 
-        const on_gpu = mlx.streamIsGpu(s);
+        const on_gpu = api.streamIsGpu(s);
         if (on_gpu) try step5_index.probeTopkChecked(s);
 
         // Reject pack-order routed expert tensors early by name on any MoE layer.
@@ -614,12 +614,12 @@ pub const Model = struct {
             var qkv_packed: ?Arr = null;
             var kv_packed: ?Arr = null;
             if (on_gpu and q_lin.stq == null and k_lin.stq == null and v_lin.stq == null and
-                mlx.mlx_array_dtype(q_lin.w) == .bfloat16 and mlx.mlx_array_dtype(k_lin.w) == .bfloat16 and mlx.mlx_array_dtype(v_lin.w) == .bfloat16)
+                api.dtype(q_lin.w) == .bfloat16 and api.dtype(k_lin.w) == .bfloat16 and api.dtype(v_lin.w) == .bfloat16)
             {
-                const q_rows = mlx.getShape(q_lin.w)[0];
-                const k_rows = mlx.getShape(k_lin.w)[0];
-                const v_rows = mlx.getShape(v_lin.w)[0];
-                const cols = mlx.getShape(q_lin.w)[1];
+                const q_rows = api.getShape(q_lin.w)[0];
+                const k_rows = api.getShape(k_lin.w)[0];
+                const v_rows = api.getShape(v_lin.w)[0];
+                const cols = api.getShape(q_lin.w)[1];
                 const packed_qkv = try m.packRowsOwned(&.{ q_lin.w, k_lin.w, v_lin.w }, s);
                 q_lin.w = try m.sliceRowsOwned(packed_qkv, 0, q_rows, cols, s);
                 k_lin.w = try m.sliceRowsOwned(packed_qkv, q_rows, q_rows + k_rows, cols, s);
@@ -629,11 +629,11 @@ pub const Model = struct {
                 dropWeight(w, pfx ++ "self_attn.v_proj.weight", .{l});
                 qkv_packed = packed_qkv;
             } else if (on_gpu and q_lin.stq != null and k_lin.stq == null and v_lin.stq == null and
-                mlx.mlx_array_dtype(k_lin.w) == .bfloat16 and mlx.mlx_array_dtype(v_lin.w) == .bfloat16)
+                api.dtype(k_lin.w) == .bfloat16 and api.dtype(v_lin.w) == .bfloat16)
             {
-                const k_rows = mlx.getShape(k_lin.w)[0];
-                const v_rows = mlx.getShape(v_lin.w)[0];
-                const cols = mlx.getShape(k_lin.w)[1];
+                const k_rows = api.getShape(k_lin.w)[0];
+                const v_rows = api.getShape(v_lin.w)[0];
+                const cols = api.getShape(k_lin.w)[1];
                 const packed_kv = try m.packRowsOwned(&.{ k_lin.w, v_lin.w }, s);
                 k_lin.w = try m.sliceRowsOwned(packed_kv, 0, k_rows, cols, s);
                 v_lin.w = try m.sliceRowsOwned(packed_kv, k_rows, k_rows + v_rows, cols, s);
@@ -682,7 +682,7 @@ pub const Model = struct {
                     .z = .{ .w = try getReq(w, pfx ++ "self_attn.sparse_indexer_z.weight", .{l}) },
                     .w = idx_w,
                 };
-                if (mlx.mlx_array_dtype(idx_w) == .float32) {
+                if (api.dtype(idx_w) == .float32) {
                     const wb = try m.cacheBf16Owned(idx_w, s);
                     dropWeight(w, pfx ++ "self_attn.sparse_indexer_w.weight", .{l});
                     idx_w = wb;
@@ -771,10 +771,10 @@ pub const Model = struct {
             }
         };
         {
-            const owned_scope = mlx.engine.widePhase();
+            const owned_scope = api.engine.widePhase();
             defer owned_scope.end();
             const z = [_]u8{0};
-            m.placeholder = try mlx.newData(&z, &.{1}, .uint8);
+            m.placeholder = try api.newData(&z, &.{1}, .uint8);
         }
         return m;
     }
@@ -784,11 +784,11 @@ pub const Model = struct {
         self.dropLastMoeAcc();
         self.freeLogitsBlocks();
         if (self.ids_fixed) |a| {
-            _ = mlx.mlx_array_free(a);
+            api.free(a);
             self.ids_fixed = null;
         }
         if (self.placeholder) |a| {
-            _ = mlx.mlx_array_free(a);
+            api.free(a);
             self.placeholder = null;
         }
         if (self.recorded) |p| {
@@ -826,7 +826,7 @@ pub const Model = struct {
         self.freePrefetchBias();
         if (self.vision) |*v| v.deinit();
         self.vision = null;
-        for (self.owned_arrays.items) |a| _ = mlx.mlx_array_free(a);
+        for (self.owned_arrays.items) |a| api.free(a);
         self.owned_arrays.deinit(self.gpa);
         self.stream_scratch.deinit(self.gpa);
         self.gpa.destroy(self);
@@ -847,53 +847,51 @@ pub const Model = struct {
         expert_stream.freePrefetchBiases(self.gpa, &self.router_bias_host);
     }
 
-    fn packRowsOwned(self: *Model, parts: []const Arr, s: mlx.mlx_stream) !Arr {
+    fn packRowsOwned(self: *Model, parts: []const Arr, s: api.Stream) !Arr {
         if (try owned_weights.stack(parts, .rows)) |stacked| {
-            errdefer _ = mlx.mlx_array_free(stacked);
+            errdefer api.free(stacked);
             try self.owned_arrays.append(self.gpa, stacked);
             return stacked;
         }
-        const owned_scope = mlx.engine.widePhase();
+        const owned_scope = api.engine.widePhase();
         defer owned_scope.end();
         var o: Ops = .{ .s = s };
         defer o.deinit();
         const cat = try o.result(try o.contiguous(try o.concat(parts, 0)));
-        errdefer _ = mlx.mlx_array_free(cat);
-        try mlx.check(mlx.mlx_array_eval(cat));
+        errdefer api.free(cat);
+        try api.eval(cat);
         try self.owned_arrays.append(self.gpa, cat);
         return cat;
     }
 
-    fn sliceRowsOwned(self: *Model, src: Arr, start_row: c_int, stop_row: c_int, cols: c_int, s: mlx.mlx_stream) !Arr {
-        var view = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(view);
-        try mlx.check(mlx.mlx_slice(&view, src, &[_]c_int{ start_row, 0 }, 2, &[_]c_int{ stop_row, cols }, 2, &[_]c_int{ 1, 1 }, 2, s));
-        try mlx.check(mlx.mlx_array_eval(view));
+    fn sliceRowsOwned(self: *Model, src: Arr, start_row: c_int, stop_row: c_int, cols: c_int, _: api.Stream) !Arr {
+        const view = try api.slice(src, &.{ start_row, 0 }, &.{ stop_row, cols }, &.{ 1, 1 });
+        errdefer api.free(view);
+        try api.eval(view);
         try self.owned_arrays.append(self.gpa, view);
         return view;
     }
 
-    fn cacheBf16Owned(self: *Model, src: Arr, s: mlx.mlx_stream) !Arr {
-        const n = mlx.mlx_array_size(src);
-        if (n * 2 >= model_weights.importFloor(mlx.engine.own_weights)) {
-            try mlx.check(mlx.mlx_array_eval(src));
-            const raw = (mlx.mlx_array_data_float32(src) orelse return error.HostRead)[0..n];
+    fn cacheBf16Owned(self: *Model, src: Arr, s: api.Stream) !Arr {
+        const n = api.size(src);
+        if (n * 2 >= model_weights.importFloor(api.engine.own_weights)) {
+            const raw = (try api.data(f32, src))[0..n];
             var region: ?*model_weights.MappedRegion = try model_weights.ownedRegion(n * 2);
             errdefer if (region) |r| model_weights.destroyRegion(r);
             const dst = std.mem.bytesAsSlice(u16, region.?.ptr[0 .. n * 2]);
             for (raw, dst) |v, *d| d.* = f32ToBf16Rne(v);
-            const wrapped = try model_weights.wrapOwned(&region, mlx.getShape(src), .bfloat16);
-            errdefer _ = mlx.mlx_array_free(wrapped);
+            const wrapped = try model_weights.wrapOwned(&region, api.getShape(src), .bfloat16);
+            errdefer api.free(wrapped);
             try self.owned_arrays.append(self.gpa, wrapped);
             return wrapped;
         }
-        const owned_scope = mlx.engine.widePhase();
+        const owned_scope = api.engine.widePhase();
         defer owned_scope.end();
         var o: Ops = .{ .s = s };
         defer o.deinit();
         const cast = try o.result(try o.contiguous(try o.cast(src, .bfloat16)));
-        errdefer _ = mlx.mlx_array_free(cast);
-        try mlx.check(mlx.mlx_array_eval(cast));
+        errdefer api.free(cast);
+        try api.eval(cast);
         try self.owned_arrays.append(self.gpa, cast);
         return cast;
     }
@@ -911,7 +909,7 @@ pub const Model = struct {
 
     fn dropLastMoeAcc(self: *Model) void {
         if (self.last_moe_acc) |a| {
-            _ = mlx.mlx_array_free(a);
+            api.free(a);
             self.last_moe_acc = null;
         }
     }
@@ -956,15 +954,15 @@ pub const Model = struct {
     pub fn makeRequestLogits(self: *Model, r: *Request) !void {
         if (self.keep_hidden or self.mtp_layers > 0) try self.makeHiddenBlocks(r);
         const want_rows = self.requestLogitsRows();
-        if (r.logits_fixed[0]) |b0| if (r.logits_fixed[1] != null and mlx.getShape(b0)[0] >= want_rows) return;
-        const owned = mlx.engine.widePhase();
+        if (r.logits_fixed[0]) |b0| if (r.logits_fixed[1] != null and api.getShape(b0)[0] >= want_rows) return;
+        const owned = api.engine.widePhase();
         defer owned.end();
         try fixed_ring.ensureShapeSlice(&r.logits_fixed, &.{ want_rows, ci(self.config.vocab_size) }, .float32, self.s);
     }
 
     pub fn makeHiddenBlocks(self: *Model, r: *Request) !void {
         if (r.hidden_fixed != null and r.verify_hiddens_fixed != null) return;
-        const owned = mlx.engine.widePhase();
+        const owned = api.engine.widePhase();
         defer owned.end();
         try fixed_ring.ensureShape(&r.hidden_fixed, &.{ 1, ci(self.config.hidden_size) }, .float32, self.s);
         try fixed_ring.ensureShape(&r.verify_hiddens_fixed, &.{ fwd.verify_rows_max, ci(self.config.hidden_size) }, .float32, self.s);
@@ -985,21 +983,16 @@ pub const Model = struct {
 
     fn saveLastHidden(self: *Model, r: *Request, hs: Arr) !void {
         const h_dim = ci(self.config.hidden_size);
-        const rows = mlx.getShape(hs)[0];
-        var last = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(last);
-        if (rows == 1) {
-            try mlx.check(mlx.mlx_array_set(&last, hs));
-        } else {
-            try mlx.check(mlx.mlx_slice(&last, hs, &[_]c_int{ rows - 1, 0 }, 2, &[_]c_int{ rows, h_dim }, 2, &[_]c_int{ 1, 1 }, 2, self.s));
-        }
+        const rows = api.getShape(hs)[0];
+        const last = if (rows == 1)
+            try api.retain(hs)
+        else
+            try api.slice(hs, &.{ rows - 1, 0 }, &.{ rows, h_dim }, &.{ 1, 1 });
+        defer api.free(last);
         // Release prior share BEFORE in-place write so `r.hidden_fixed` is sole on Cooler's closed pool.
         fixed_ring.freeOne(&r.last_hidden);
         try writeFixed(&r.hidden_fixed, last, &.{ 1, h_dim }, self.s);
-        var share = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(share);
-        try mlx.check(mlx.mlx_array_set(&share, r.hidden_fixed.?));
-        r.last_hidden = share;
+        r.last_hidden = try api.retain(r.hidden_fixed.?);
     }
 
     fn saveVerifyHiddens(self: *Model, r: *Request, hs: Arr, rows: usize) !void {
@@ -1024,12 +1017,12 @@ pub const Model = struct {
     }
 
     fn savePrimeTail(self: *Model, hs: Arr, tail_n: usize) !void {
-        const rows: usize = @intCast(mlx.getShape(hs)[0]);
+        const rows: usize = @intCast(api.getShape(hs)[0]);
         const h_dim: usize = self.config.hidden_size;
         const take_n = @min(rows, tail_n);
         if (take_n == 0) return;
-        try mlx.check(mlx.mlx_array_eval(hs));
-        const src = (mlx.mlx_array_data_float32(hs) orelse return error.HostRead)[(rows - take_n) * h_dim .. rows * h_dim];
+        try api.eval(hs);
+        const src = (try api.data(f32, hs))[(rows - take_n) * h_dim .. rows * h_dim];
         if (self.prime_tail_buf) |old| self.gpa.free(old);
         self.prime_tail_buf = null;
         self.prime_tail_rows = 0;
@@ -1048,12 +1041,7 @@ pub const Model = struct {
         r.verify_hiddens_len = 0;
         const buf = r.verify_hiddens_fixed orelse return null;
         if (keep == 0 or keep > len) return null;
-        var view = mlx.mlx_array_new();
-        mlx.check(mlx.mlx_slice(&view, buf, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ ci(keep), ci(self.config.hidden_size) }, 2, &[_]c_int{ 1, 1 }, 2, self.s)) catch {
-            _ = mlx.mlx_array_free(view);
-            return null;
-        };
-        return view;
+        return api.slice(buf, &.{ 0, 0 }, &.{ ci(keep), ci(self.config.hidden_size) }, &.{ 1, 1 }) catch null;
     }
 
     pub const ids_rows: c_int = @import("../billing/policy.zig").PREFILL_CHUNK_LADDER[0];
@@ -1072,7 +1060,7 @@ pub const Model = struct {
 
     pub fn splicesImage(self: *const Model, ids: []const u32, image: ?VisionRows) bool {
         const vr = image orelse return false;
-        const n_img = mlx.mlx_array_size(vr.rows) / self.config.hidden_size;
+        const n_img = api.size(vr.rows) / self.config.hidden_size;
         return vr.offset < n_img and std.mem.indexOfScalar(u32, ids, self.config.image_token_id) != null;
     }
 
@@ -1087,11 +1075,11 @@ pub const Model = struct {
             const out = try self.gpa.alloc(f32, ids.len * g.dim);
             defer self.gpa.free(out);
             try g.rows(self.gpa, ids, out);
-            const arr = try o.own(try mlx.newData(out.ptr, &.{ ci(ids.len), ci(g.dim) }, .float32));
-            try mlx.check(mlx.mlx_array_eval(arr));
+            const arr = try o.own(try api.newData(out.ptr, &.{ ci(ids.len), ci(g.dim) }, .float32));
+            try api.eval(arr);
             return arr;
         }
-        const id_arr = try o.own(try mlx.newData(ids.ptr, &.{ci(ids.len)}, .uint32));
+        const id_arr = try o.own(try api.newData(ids.ptr, &.{ci(ids.len)}, .uint32));
         return o.cast(try o.take(self.embed, id_arr, 0), .float32);
     }
 
@@ -1114,7 +1102,7 @@ pub const Model = struct {
             }
             safe_ids = b;
             const vr = image.?;
-            const total_elems = mlx.mlx_array_size(vr.rows);
+            const total_elems = api.size(vr.rows);
             if (total_elems % self.config.hidden_size != 0) return error.Step5ImageSpliceMismatch;
             const n_img = total_elems / self.config.hidden_size;
             const end = std.math.add(usize, vr.offset, img_count) catch return error.Step5ImageSpliceMismatch;
@@ -1128,7 +1116,7 @@ pub const Model = struct {
         if (!splicing or img_count == 0) return o.result(text_f32);
 
         const vr = image.?;
-        const flat_img = try o.reshape(vr.rows, &.{ @intCast(mlx.mlx_array_size(vr.rows) / self.config.hidden_size), ci(self.config.hidden_size) });
+        const flat_img = try o.reshape(vr.rows, &.{ @intCast(api.size(vr.rows) / self.config.hidden_size), ci(self.config.hidden_size) });
         const img_slice = try o.cast(try o.slice(flat_img, 0, ci(vr.offset), ci(vr.offset + img_count)), .float32);
         const combined = try o.concat(&.{ text_f32, img_slice }, 0);
         const gather_idx = try self.gpa.alloc(u32, ids.len);
@@ -1140,7 +1128,7 @@ pub const Model = struct {
                 img_cursor += 1;
             } else dst.* = @intCast(ti);
         }
-        const idx_arr = try o.own(try mlx.newData(gather_idx.ptr, &.{ci(ids.len)}, .uint32));
+        const idx_arr = try o.own(try api.newData(gather_idx.ptr, &.{ci(ids.len)}, .uint32));
         return o.result(try o.take(combined, idx_arr, 0));
     }
 
@@ -1187,7 +1175,7 @@ pub const Model = struct {
     }
 
     fn runFfn(self: *Model, o: *Ops, l: usize, ffn_in: Arr, at: ?fwd.At) !Arr {
-        const exact = mlx.engine.exactF32();
+        const exact = api.engine.exactF32();
         defer exact.end();
         const layer = &self.layers[l];
         return switch (layer.ffn) {
@@ -1226,7 +1214,7 @@ pub const Model = struct {
         const e_num = self.config.moe_num_experts;
         const top_k = self.config.moe_top_k;
         const limit = self.config.swigluLimit(l);
-        const rows_in: usize = @intCast(mlx.getShape(ffn_in)[0]);
+        const rows_in: usize = @intCast(api.getShape(ffn_in)[0]);
         const pen = if (rows_in <= exl3.kernels.DECODE_ROWS_MAX) try self.cachePenalty(o, engine, l) else null;
         const routed = try fwd.routeLayer(o, self.gpa, &self.config, moe, ffn_in, pen, null);
         const ids_host = try fwd.hostPicks(self.gpa, o, routed.picks, @intCast(e_num));
@@ -1258,8 +1246,8 @@ pub const Model = struct {
 
         const slots_cap = engine.slotsPerLayer();
         const has_union = !engine.geometry.union_within_cache;
-        const t = mlx.getShape(ffn_in)[0];
-        const h = mlx.getShape(ffn_in)[1];
+        const t = api.getShape(ffn_in)[0];
+        const h = api.getShape(ffn_in)[1];
 
         // When a union workspace is available, or all picks fit within cache slots in one group, run in a single pass.
         if (has_union or ids_host.len <= slots_cap) {
@@ -1307,9 +1295,7 @@ pub const Model = struct {
 
         var sum = try fwd.placedZeros(o.s, t, h);
         var handed = false;
-        errdefer if (!handed) {
-            _ = mlx.mlx_array_free(sum);
-        };
+        errdefer if (!handed) api.free(sum);
         var gi: u32 = 0;
         while (gi < n_groups) : (gi += 1) {
             var first: u16 = 0;
@@ -1327,7 +1313,7 @@ pub const Model = struct {
             {
                 var go: Ops = .{ .s = o.s };
                 defer go.deinit();
-                const mask = try go.own(mlx.mlx_array_new_data(mask_v.ptr, &[_]c_int{ t, ci(top_k) }, 2, .float32));
+                const mask = try go.own(try api.newData(mask_v.ptr, &.{ t, ci(top_k) }, .float32));
                 const w = try go.binary(.mul, routed.weights, mask);
                 const part = try fwd.forwardBf16Banks(
                     &go,
@@ -1346,7 +1332,7 @@ pub const Model = struct {
                 const val = try go.binary(.add, sum, part);
                 try fwd.landRowsAsync(o.s, &sum, val);
             }
-            if (gi + 1 < n_groups and mlx.engine.isStream(o.s)) try mlx.check(mlx.mlx_array_eval(sum));
+            if (gi + 1 < n_groups and api.isStream(o.s)) try api.eval(sum);
         }
         handed = true;
         const acc = try o.own(sum);
@@ -1373,7 +1359,7 @@ pub const Model = struct {
         const experts = self.config.moe_num_experts;
         const host = try StreamScratch.ensure(f32, &self.stream_scratch.penalty, self.gpa, experts);
         if (!try engine.cachePenaltyHost(@intCast(l), host)) return null;
-        return try o.own(try mlx.newData(host.ptr, &[_]c_int{ci(experts)}, .float32));
+        return try o.own(try api.newData(host.ptr, &.{ci(experts)}, .float32));
     }
 
     /// Whether streamed STQ wide prefill retains `last_moe_acc` across the layer boundary (`l -> l+1`).
@@ -1390,8 +1376,8 @@ pub const Model = struct {
         std.debug.assert(!self.stream_scratch.in_use);
         self.stream_scratch.in_use = true;
         defer self.stream_scratch.in_use = false;
-        const dry = mlx.engine.dryOn();
-        const rows_in: usize = @intCast(mlx.getShape(ffn_in)[0]);
+        const dry = api.engine.dryOn();
+        const rows_in: usize = @intCast(api.getShape(ffn_in)[0]);
         const limit = self.config.swigluLimit(l);
 
         const pred_layer: ?usize = blk: {
@@ -1401,34 +1387,34 @@ pub const Model = struct {
             if (!dry and !engine.canPrefetch(@intCast(target))) break :blk null;
             break :blk target;
         };
-        if (mlx.engine.isStream(o.s) and !dry and rows_in <= exl3.kernels.DECODE_ROWS_MAX and engine.cache_bias > 0 and self.prefetch_lead_rows > 0 and engine.prefetchPending(@intCast(l))) try mlx.engine.submit();
+        if (api.isStream(o.s) and !dry and rows_in <= exl3.kernels.DECODE_ROWS_MAX and engine.cache_bias > 0 and self.prefetch_lead_rows > 0 and engine.prefetchPending(@intCast(l))) try api.engine.submit();
         const pen = if (rows_in <= exl3.kernels.DECODE_ROWS_MAX) try self.cachePenalty(o, engine, l) else null;
         const routed = try fwd.routeLayer(o, self.gpa, &self.config, moe, ffn_in, pen, null);
-        const picks_c = if (mlx.mlx_array_dtype(routed.picks) == .uint32) try o.contiguous(routed.picks) else try o.contiguous(try o.cast(routed.picks, .uint32));
+        const picks_c = if (api.dtype(routed.picks) == .uint32) try o.contiguous(routed.picks) else try o.contiguous(try o.cast(routed.picks, .uint32));
         // Predict layer `l + prefetch_lead_rows` router logits in pass 1 alongside `routeLayer(l)` so reading them
         // after `prepareRoute(l)` needs zero GPU wait and overlaps background SSD prefetch with GPU `routed(l) + Attn(l+1)`.
         const pred_logits: ?Arr = if (pred_layer) |pl| blk: {
             const pg = self.layers[pl].ffn.moe.gate;
             break :blk try o.contiguous(try fwd.mmByRow(o, try o.cast(ffn_in, .float32), try o.transpose(try o.cast(pg, .float32), &.{ 1, 0 })));
         } else null;
-        if (mlx.engine.isStream(o.s) and !dry) try mlx.engine.submit();
+        if (api.isStream(o.s) and !dry) try api.engine.submit();
 
-        const shape = mlx.getShape(routed.weights);
+        const shape = api.getShape(routed.weights);
         const dec = self.quant.expert.?;
         const is_wide = shape[0] > exl3.kernels.DECODE_ROWS_MAX;
         const use_split = at == null and is_wide and engine.grouped_union.len == expert_quant.component_count;
         const shared_opt: ?Arr = if (at == null) try fwd.forwardShared(o, &self.config, l, moe, ffn_in, null) else null;
-        if (mlx.engine.isStream(o.s) and !dry) try mlx.engine.submit();
+        if (api.isStream(o.s) and !dry) try api.engine.submit();
 
-        const keep_acc_live = prefillSplitKeepAccLive(use_split, shape[0], mlx.engine.isStream(o.s), engine.geometry.drop != null, engine.warm_cache_only);
-        const pre_async = prefillSplitAsync(use_split, shape[0], mlx.engine.isStream(o.s), dry, engine.geometry.drop != null, engine.warm_cache_only);
+        const keep_acc_live = prefillSplitKeepAccLive(use_split, shape[0], api.isStream(o.s), engine.geometry.drop != null, engine.warm_cache_only);
+        const pre_async = prefillSplitAsync(use_split, shape[0], api.isStream(o.s), dry, engine.geometry.drop != null, engine.warm_cache_only);
         if (keep_acc_live) {
             if (self.last_moe_acc) |prev| {
                 self.last_moe_acc = null;
-                defer _ = mlx.mlx_array_free(prev);
-                if (pre_async) try mlx.engine.waitWritten(prev);
+                defer api.free(prev);
+                if (pre_async) try api.engine.waitWritten(prev);
             } else if (pre_async and engine.pendingReaders() > 0) {
-                try mlx.check(mlx.mlx_synchronize(o.s));
+                try api.synchronize(o.s);
             }
             if (pre_async) {
                 engine.drainPendingReaders();
@@ -1460,13 +1446,12 @@ pub const Model = struct {
             for (prepared.remapped, slots) |v, *d| d.* = v;
             var ko: Ops = .{ .s = o.s };
             defer ko.deinit();
-            const pk = try ko.own(mlx.mlx_array_new_data(slots.ptr, &[_]c_int{ shape[0], shape[1] }, 2, .uint32));
+            const pk = try ko.own(try api.newData(slots.ptr, &.{ shape[0], shape[1] }, .uint32));
             const acc = try o.own(try step5_stq.routedAs(ko.s, dec, limit, rb, ffn_in, pk, routed.weights, .bfloat16));
             if (keep_acc_live and l + 1 < self.config.num_hidden_layers) {
-                var keep_acc = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(keep_acc);
-                try mlx.check(mlx.mlx_array_set(&keep_acc, acc));
-                if (pre_async) try mlx.engine.submit();
+                const keep_acc = try api.retain(acc);
+                errdefer api.free(keep_acc);
+                if (pre_async) try api.engine.submit();
                 self.dropLastMoeAcc();
                 self.last_moe_acc = keep_acc;
             }
@@ -1491,23 +1476,21 @@ pub const Model = struct {
             for (prepared.remapped, slots) |v, *d| d.* = v;
             var go: Ops = .{ .s = o.s };
             defer go.deinit();
-            const pk = try go.own(mlx.mlx_array_new_data(slots.ptr, &[_]c_int{ shape[0], shape[1] }, 2, .uint32));
+            const pk = try go.own(try api.newData(slots.ptr, &.{ shape[0], shape[1] }, .uint32));
             const acc = try o.own(try step5_stq.routedAs(o.s, dec, limit, rb, ffn_in, pk, routed.weights, .bfloat16));
             const fin = try o.binary(.add, try o.cast(acc, .float32), try o.cast(shared_opt.?, .float32));
             if (pred_logits) |pl_arr| {
-                if (mlx.engine.isStream(o.s) and !dry) try mlx.engine.submit();
+                if (api.isStream(o.s) and !dry) try api.engine.submit();
                 issueStep5Prefetch(self, engine, pred_layer.?, pl_arr, self.config.moe_top_k);
             }
             return fin;
         }
 
         const mask_v = try StreamScratch.ensure(f32, &self.stream_scratch.mask_v, self.gpa, host.len);
-        var sum = try fwd.placedZeros(o.s, shape[0], mlx.getShape(ffn_in)[1]);
+        var sum = try fwd.placedZeros(o.s, shape[0], api.getShape(ffn_in)[1]);
         var handed = false;
-        errdefer if (!handed) {
-            _ = mlx.mlx_array_free(sum);
-        };
-        if (mlx.engine.isStream(o.s) and !dry) try mlx.engine.submit();
+        errdefer if (!handed) api.free(sum);
+        if (api.isStream(o.s) and !dry) try api.engine.submit();
         var gi: u32 = 0;
         while (gi < n_groups) : (gi += 1) {
             var first: u16 = 0;
@@ -1527,8 +1510,8 @@ pub const Model = struct {
             {
                 var go: Ops = .{ .s = o.s };
                 defer go.deinit();
-                const pk = try go.own(mlx.mlx_array_new_data(slots.ptr, &[_]c_int{ shape[0], shape[1] }, 2, .uint32));
-                const mask = try go.own(mlx.mlx_array_new_data(mask_v.ptr, &[_]c_int{ shape[0], shape[1] }, 2, .float32));
+                const pk = try go.own(try api.newData(slots.ptr, &.{ shape[0], shape[1] }, .uint32));
+                const mask = try go.own(try api.newData(mask_v.ptr, &.{ shape[0], shape[1] }, .float32));
                 const w = try go.binary(.mul, routed.weights, mask);
                 var ko: Ops = .{ .s = o.s };
                 defer ko.deinit();
@@ -1536,14 +1519,14 @@ pub const Model = struct {
                 const val = try ko.binary(.add, sum, part);
                 try fwd.landRowsAsync(ko.s, &sum, val);
             }
-            if (gi + 1 < n_groups and mlx.engine.isStream(o.s)) try mlx.check(mlx.mlx_array_eval(sum));
+            if (gi + 1 < n_groups and api.isStream(o.s)) try api.eval(sum);
         }
         handed = true;
         const acc = try o.own(sum);
         const sh_out = shared_opt orelse try fwd.forwardShared(o, &self.config, l, moe, ffn_in, at);
         const fin = try o.binary(.add, try o.cast(try o.cast(acc, .bfloat16), .float32), try o.cast(sh_out, .float32));
         if (pred_logits) |pl_arr| {
-            if (mlx.engine.isStream(o.s) and !dry) try mlx.engine.submit();
+            if (api.isStream(o.s) and !dry) try api.engine.submit();
             issueStep5Prefetch(self, engine, pred_layer.?, pl_arr, self.config.moe_top_k);
         }
         return fin;
@@ -1563,31 +1546,26 @@ pub const Model = struct {
         }
         const logits = try self.forwardSplicedServed(ids, image, mode);
         if (!plan_api.planned() or self.logits_fixed[0] == null or mode == .none) return logits;
-        defer _ = mlx.mlx_array_free(logits);
+        defer api.free(logits);
         const blocks: *[2]?Arr = if (self.bound) |r| &r.logits_fixed else &self.logits_fixed;
         const turn_ptr: *u1 = if (self.bound) |r| &r.logits_turn else &self.logits_turn;
         const turn = try pickSolePair(blocks, turn_ptr, self.s);
         const block = &blocks[turn];
         try writeFixed(block, logits, &.{ target_rows, ci(self.config.vocab_size) }, self.s);
-        var view = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(view);
-        try mlx.check(mlx.mlx_slice(&view, block.*.?, &[_]c_int{ 0, 0 }, 2, mlx.getShape(logits).ptr, 2, &[_]c_int{ 1, 1 }, 2, self.s));
-        return view;
+        return api.slice(block.*.?, &.{ 0, 0 }, api.getShape(logits), &.{ 1, 1 });
     }
 
     pub fn forwardSplicedServed(self: *Model, ids: []const u32, image: ?VisionRows, mode: Readout) !Arr {
         const req_ = self.req();
         const p0 = req_.pos;
         var hs = try self.embedRowsWith(ids, image);
-        errdefer if (hs.ctx != null) {
-            _ = mlx.mlx_array_free(hs);
-        };
+        errdefer api.free(hs);
         errdefer self.reset();
         defer self.dropLastMoeAcc();
         req_.version += 1;
         for (0..self.config.num_hidden_layers) |l| {
             const next = try self.passLayer(l, hs, p0);
-            _ = mlx.mlx_array_free(hs);
+            api.free(hs);
             hs = next;
         }
         self.dropLastMoeAcc();
@@ -1597,7 +1575,7 @@ pub const Model = struct {
                 try self.saveVerifyHiddens(req_, hs, ids.len);
             } else {
                 req_.verify_hiddens_len = 0;
-                if (self.prime_tail_want > 0 and mode != .all and !req_.marked and req_.verify == null and !mlx.engine.dryOn()) {
+                if (self.prime_tail_want > 0 and mode != .all and !req_.marked and req_.verify == null and !api.engine.dryOn()) {
                     try self.savePrimeTail(hs, @min(ids.len, self.prime_tail_want));
                 }
             }
@@ -1608,15 +1586,13 @@ pub const Model = struct {
             self.dropHidden();
             if (req_.mtp_state.committed_pos > 0) req_.mtp_state.empty();
         }
-        if (mode == .none and !mlx.engine.dryOn()) if (self.experts) |eng| if (eng.pendingReaders() > 0) {
-            try mlx.check(mlx.mlx_array_eval(hs));
+        if (mode == .none and !api.engine.dryOn()) if (self.experts) |eng| if (eng.pendingReaders() > 0) {
+            try api.eval(hs);
             eng.drainPendingReaders();
         };
         const logits = try self.readout(hs, mode);
-        errdefer if (mode != .none) {
-            _ = mlx.mlx_array_free(logits);
-        };
-        _ = mlx.mlx_array_free(hs);
+        errdefer if (mode != .none) api.free(logits);
+        api.free(hs);
         hs = none;
         try self.submitState(if (mode == .none) null else logits);
         req_.pos = p0 + ids.len;
@@ -1643,9 +1619,7 @@ pub const Model = struct {
         }
 
         var hs = try self.embedRows(ids_buf[0..n]);
-        errdefer if (hs.ctx != null) {
-            _ = mlx.mlx_array_free(hs);
-        };
+        errdefer api.free(hs);
         defer self.dropLastMoeAcc();
 
         for (0..self.config.num_hidden_layers) |l| {
@@ -1658,24 +1632,23 @@ pub const Model = struct {
             const mid = try fwd.postAttn(&lo, &self.config, layer, hs, attn_out, null);
             const ffn_out = try self.runFfn(&lo, l, mid.ffn_in, null);
             const next = try lo.result(try lo.binary(.add, mid.residual_mid, ffn_out));
-            _ = mlx.mlx_array_free(hs);
+            api.free(hs);
             hs = next;
         }
         self.dropLastMoeAcc();
         if (self.keep_hidden) {
             const h_dim = ci(self.config.hidden_size);
             for (segs, 0..) |sg, i| {
-                var row = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(row);
-                try mlx.check(mlx.mlx_slice(&row, hs, &[_]c_int{ ci(i), 0 }, 2, &[_]c_int{ ci(i + 1), h_dim }, 2, &[_]c_int{ 1, 1 }, 2, self.s));
+                const row = try api.slice(hs, &.{ ci(i), 0 }, &.{ ci(i + 1), h_dim }, &.{ 1, 1 });
+                defer api.free(row);
                 try self.saveLastHidden(sg.request, row);
                 sg.request.verify_hiddens_len = 0;
                 if (sg.request.mtp_state.committed_pos > 0) sg.request.mtp_state.empty();
             }
         }
         const logits = try self.readout(hs, .all);
-        errdefer _ = mlx.mlx_array_free(logits);
-        _ = mlx.mlx_array_free(hs);
+        errdefer api.free(logits);
+        api.free(hs);
         hs = none;
         try self.submitStates(segs, logits);
         for (segs) |sg| sg.request.pos += 1;
@@ -1708,9 +1681,7 @@ pub const Model = struct {
         for (groups) |g| g.request.version += 1;
 
         var hs = try self.embedRows(ids_buf[0..total_rows]);
-        errdefer if (hs.ctx != null) {
-            _ = mlx.mlx_array_free(hs);
-        };
+        errdefer api.free(hs);
         defer self.dropLastMoeAcc();
 
         var state_ptrs: [max_rows]*step5_store.LayerState = undefined;
@@ -1724,7 +1695,7 @@ pub const Model = struct {
             const mid = try fwd.postAttn(&lo, &self.config, layer, hs, attn_out, null);
             const ffn_out = try self.runFfn(&lo, l, mid.ffn_in, null);
             const next = try lo.result(try lo.binary(.add, mid.residual_mid, ffn_out));
-            _ = mlx.mlx_array_free(hs);
+            api.free(hs);
             hs = next;
         }
         self.dropLastMoeAcc();
@@ -1733,9 +1704,8 @@ pub const Model = struct {
             var r0: usize = 0;
             for (groups) |g| {
                 const w = g.ids.len;
-                var span = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(span);
-                try mlx.check(mlx.mlx_slice(&span, hs, &[_]c_int{ ci(r0), 0 }, 2, &[_]c_int{ ci(r0 + w), h_dim }, 2, &[_]c_int{ 1, 1 }, 2, self.s));
+                const span = try api.slice(hs, &.{ ci(r0), 0 }, &.{ ci(r0 + w), h_dim }, &.{ 1, 1 });
+                defer api.free(span);
                 try self.saveLastHidden(g.request, span);
                 try self.saveVerifyHiddens(g.request, span, w);
                 if (g.request.verify == null and g.request.mtp_state.committed_pos > 0) g.request.mtp_state.empty();
@@ -1743,8 +1713,8 @@ pub const Model = struct {
             }
         }
         const logits = try self.readout(hs, .all);
-        errdefer _ = mlx.mlx_array_free(logits);
-        _ = mlx.mlx_array_free(hs);
+        errdefer api.free(logits);
+        api.free(hs);
         hs = none;
         try self.submitGroupStates(groups, logits);
         for (groups) |g| g.request.pos += g.ids.len;
@@ -1792,14 +1762,14 @@ pub const Model = struct {
                 img_count += 1;
             } else dst.* = id;
         }
-        const img_sh = mlx.getShape(image_embeds);
+        const img_sh = api.getShape(image_embeds);
         if (img_sh.len != 2 or @as(usize, @intCast(img_sh[0])) != img_count or @as(usize, @intCast(img_sh[1])) != self.config.hidden_size) {
             return error.Step5ImageSpliceMismatch;
         }
         const text_embeds = try self.embedTextRows(o, safe_ids);
         if (img_count == 0) return self.forwardEmbeds(o, req_, text_embeds, opts);
 
-        const img_cast = try o.cast(image_embeds, mlx.mlx_array_dtype(text_embeds));
+        const img_cast = try o.cast(image_embeds, api.dtype(text_embeds));
         const combined = try o.concat(&.{ text_embeds, img_cast }, 0);
         const gather_idx = try self.gpa.alloc(u32, ids.len);
         defer self.gpa.free(gather_idx);
@@ -1810,13 +1780,13 @@ pub const Model = struct {
                 img_cursor += 1;
             } else dst.* = @intCast(ti);
         }
-        const idx_arr = try o.own(try mlx.newData(gather_idx.ptr, &.{ci(ids.len)}, .uint32));
+        const idx_arr = try o.own(try api.newData(gather_idx.ptr, &.{ci(ids.len)}, .uint32));
         const spliced = try o.take(combined, idx_arr, 0);
         return self.forwardEmbeds(o, req_, spliced, opts);
     }
 
     pub fn forwardEmbeds(self: *const Model, o: *Ops, req_: *Request, embeds: Arr, opts: ForwardOpts) !Arr {
-        const sh = mlx.getShape(embeds);
+        const sh = api.getShape(embeds);
         if (sh.len != 2 or sh[0] <= 0 or @as(usize, @intCast(sh[1])) != self.config.hidden_size) return error.Step5EmbedShape;
         const t: usize = @intCast(sh[0]);
         const pos = req_.pos;
@@ -1882,7 +1852,7 @@ pub const Model = struct {
         if (reach < req_.pos) return error.Step5ReachBelowState;
         if (req_.kv.isQuant() and self.config.head_dim % 64 != 0) return error.Step5KvWidthUnsupported;
         req_.reach = reach;
-        const owned = mlx.engine.widePhase();
+        const owned = api.engine.widePhase();
         defer owned.end();
         for (req_.state[0..self.config.num_hidden_layers]) |*st| try st.reserveFor(reach, self.s);
         for (&req_.point_fixed) |*slot| try self.smallBlocks(slot);
@@ -1897,7 +1867,7 @@ pub const Model = struct {
     }
 
     pub fn dryState(self: *Model, n: usize, reach: usize) !void {
-        if (!mlx.engine.dryOn()) return error.Step5DryStateNotDry;
+        if (!api.engine.dryOn()) return error.Step5DryStateNotDry;
         self.reset();
         errdefer self.reset();
         try self.reserveFor(@max(n, reach));
@@ -1922,14 +1892,11 @@ pub const Model = struct {
     }
 
     pub fn dryHandover(self: *Model) !void {
-        if (!mlx.engine.dryOn()) return error.Step5DryStateNotDry;
+        if (!api.engine.dryOn()) return error.Step5DryStateNotDry;
         const r = self.req();
         try self.makeHiddenBlocks(r);
         fixed_ring.freeOne(&r.last_hidden);
-        var share = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(share);
-        try mlx.check(mlx.mlx_array_set(&share, r.hidden_fixed.?));
-        r.last_hidden = share;
+        r.last_hidden = try api.retain(r.hidden_fixed.?);
     }
 
     pub fn storesExceed(self: *const Model, reach: usize) bool {
@@ -1947,15 +1914,15 @@ pub const Model = struct {
                 .sliding => |*sl| {
                     const srcs = slidingBlocks(sl);
                     for (0..6) |i| if (srcs[i]) |b| if (slots[i] == null) {
-                        slots[i] = (try mlx_pages.ringBuffer(mlx.getShape(b), mlx.mlx_array_dtype(b), self.s)).array;
+                        slots[i] = (try mlx_pages.ringBuffer(api.getShape(b), api.dtype(b), self.s)).array;
                     };
                 },
                 .dsa => |*d| {
                     if (d.pending_k_buf) |b| if (slots[7] == null) {
-                        slots[7] = (try mlx_pages.ringBuffer(mlx.getShape(b), mlx.mlx_array_dtype(b), self.s)).array;
+                        slots[7] = (try mlx_pages.ringBuffer(api.getShape(b), api.dtype(b), self.s)).array;
                     };
                     if (d.pending_z_buf) |b| if (slots[8] == null) {
-                        slots[8] = (try mlx_pages.ringBuffer(mlx.getShape(b), mlx.mlx_array_dtype(b), self.s)).array;
+                        slots[8] = (try mlx_pages.ringBuffer(api.getShape(b), api.dtype(b), self.s)).array;
                     };
                 },
             }
@@ -1986,7 +1953,7 @@ pub const Model = struct {
 
     pub fn freeArrays(arrays: [][point_arrays]?Arr) void {
         for (arrays) |*row| for (row) |*a| if (a.*) |x| {
-            _ = mlx.mlx_array_free(x);
+            api.free(x);
             a.* = null;
         };
     }
@@ -2006,7 +1973,7 @@ pub const Model = struct {
         const req_ = self.reqConst();
         next: for (req_.point_take, 0..) |take, i| {
             if (take != 0) continue;
-            for (req_.point_fixed[i][0..self.config.num_hidden_layers]) |blocks| for (blocks) |b| if (b) |x| if (!try mlx.engine.sole(x)) continue :next;
+            for (req_.point_fixed[i][0..self.config.num_hidden_layers]) |blocks| for (blocks) |b| if (b) |x| if (!try api.engine.sole(x)) continue :next;
             return @intCast(i);
         }
         return error.Step5PointsFull;
@@ -2022,18 +1989,18 @@ pub const Model = struct {
                 .sliding => |*sl| {
                     const srcs = slidingBlocks(sl);
                     for (0..6) |i| if (srcs[i]) |b| {
-                        try writeFixed(&slots[i], b, mlx.getShape(b), self.s);
+                        try writeFixed(&slots[i], b, api.getShape(b), self.s);
                         held[l] |= @as(u16, 1) << @intCast(i);
                     };
                 },
                 .dsa => |*d| {
                     if (d.pending_len > 0) {
                         if (d.pending_k_buf) |bk| {
-                            try writeFixed(&slots[7], bk, mlx.getShape(bk), self.s);
+                            try writeFixed(&slots[7], bk, api.getShape(bk), self.s);
                             held[l] |= 1 << 7;
                         }
                         if (d.pending_z_buf) |bz| {
-                            try writeFixed(&slots[8], bz, mlx.getShape(bz), self.s);
+                            try writeFixed(&slots[8], bz, api.getShape(bz), self.s);
                             held[l] |= 1 << 8;
                         }
                         pending[l] = @intCast(d.pending_len);
@@ -2098,7 +2065,7 @@ pub const Model = struct {
             switch (st.*) {
                 .sliding => |*sl| {
                     const dsts = slidingBlockPtrs(sl);
-                    for (0..6) |i| if (row[i]) |src| try writeFixed(dsts[i], src, mlx.getShape(src), self.s);
+                    for (0..6) |i| if (row[i]) |src| try writeFixed(dsts[i], src, api.getShape(src), self.s);
                     sl.pos = pos;
                 },
                 .dsa => |*d| {
@@ -2122,10 +2089,10 @@ pub const Model = struct {
             break;
         };
         if (need_trim) {
-            const owned = mlx.engine.widePhase();
+            const owned = api.engine.widePhase();
             defer owned.end();
-            const cap = mlx.engine.uncapped();
-            defer mlx.engine.capped(cap);
+            const cap = api.engine.uncapped();
+            defer api.engine.capped(cap);
             for (req_.state[0..n]) |*st| try st.trimTo(keep, self.s);
         }
     }
@@ -2153,12 +2120,12 @@ pub const Model = struct {
                     if (d.pending_len > 0) {
                         if (d.pending_k_buf) |pkb| {
                             const v = try step5_store.headRows(pkb, d.pending_len, self.s);
-                            defer _ = mlx.mlx_array_free(v);
+                            defer api.free(v);
                             row[7] = try copyOf(v, self.s);
                         }
                         if (d.pending_z_buf) |pzb| {
                             const v = try step5_store.headRows(pzb, d.pending_len, self.s);
-                            defer _ = mlx.mlx_array_free(v);
+                            defer api.free(v);
                             row[8] = try copyOf(v, self.s);
                         }
                     }
@@ -2220,21 +2187,21 @@ pub const Model = struct {
             switch (st.*) {
                 .sliding => |*sl| {
                     const dsts = slidingBlockPtrs(sl);
-                    for (0..6) |i| if (row[i]) |src| try writeFixed(dsts[i], src, mlx.getShape(src), self.s);
+                    for (0..6) |i| if (row[i]) |src| try writeFixed(dsts[i], src, api.getShape(src), self.s);
                     sl.pos = pos;
                 },
                 .dsa => |*d| {
                     if (pos > 0) {
                         if (d.kv_bf16) |*kvb| {
                             if (row[0] == null or row[1] == null) return error.Step5PointMismatch;
-                            const s0 = mlx.getShape(row[0].?);
-                            const s1 = mlx.getShape(row[1].?);
+                            const s0 = api.getShape(row[0].?);
+                            const s1 = api.getShape(row[1].?);
                             if (s0.len != 2 or s1.len != 2 or s0[0] != ci(pos) or s1[0] != ci(pos)) return error.Step5PointMismatch;
                             try kvb.append(&.{ row[0].?, row[1].? }, self.s);
                         } else {
                             if (row[0] == null or row[1] == null or row[2] == null or row[3] == null or row[4] == null or row[5] == null) return error.Step5PointMismatch;
                             for (0..6) |fi| {
-                                const sh = mlx.getShape(row[fi].?);
+                                const sh = api.getShape(row[fi].?);
                                 if (sh.len != 2 or sh[0] != ci(pos)) return error.Step5PointMismatch;
                             }
                             try d.k_qstore.?.append(&.{ row[0].?, row[2].?, row[3].? }, self.s);
@@ -2246,8 +2213,8 @@ pub const Model = struct {
                         const want_pend = pos % d.region_size;
                         if (want_reg > 0) {
                             const sum_arr = row[6] orelse return error.Step5PointMismatch;
-                            const ssh = mlx.getShape(sum_arr);
-                            if (ssh.len != 2 or ssh[0] != ci(want_reg) or ssh[1] != ci(d.proxy_dim) or mlx.mlx_array_dtype(sum_arr) != .uint8)
+                            const ssh = api.getShape(sum_arr);
+                            if (ssh.len != 2 or ssh[0] != ci(want_reg) or ssh[1] != ci(d.proxy_dim) or api.dtype(sum_arr) != .uint8)
                                 return error.Step5PointMismatch;
                             try d.summary.append(&.{sum_arr}, self.s);
                         } else if (row[6] != null) {
@@ -2256,8 +2223,8 @@ pub const Model = struct {
                         if (want_pend > 0) {
                             const pk = row[7] orelse return error.Step5PointMismatch;
                             const pz = row[8] orelse return error.Step5PointMismatch;
-                            const ksh = mlx.getShape(pk);
-                            const zsh = mlx.getShape(pz);
+                            const ksh = api.getShape(pk);
+                            const zsh = api.getShape(pz);
                             if (ksh.len != 2 or zsh.len != 2 or ksh[0] != ci(want_pend) or zsh[0] != ci(want_pend) or
                                 ksh[1] != ci(d.proxy_dim) or zsh[1] != ci(d.proxy_dim))
                                 return error.Step5PointMismatch;
@@ -2278,7 +2245,7 @@ pub const Model = struct {
 
     pub fn restoreBegin(self: *Model, kv: kv_quant.KVQuantConfig, pos: usize) !void {
         const req_ = try self.liveReq();
-        if (!mlx.engine.isStream(self.s)) return error.Step5RestoreOffEngine;
+        if (!api.isStream(self.s)) return error.Step5RestoreOffEngine;
         const reach = req_.reach;
         if (std.meta.eql(kv, req_.kv)) self.empty() else {
             self.reset();
@@ -2290,7 +2257,7 @@ pub const Model = struct {
         try self.reserveFor(@max(pos, reach));
     }
 
-    pub fn restoreDest(self: *Model, l: usize, field: usize, row: usize, dtype: mlx.mlx_dtype, shape: []const c_int) ![]u8 {
+    pub fn restoreDest(self: *Model, l: usize, field: usize, row: usize, dtype: api.Dtype, shape: []const c_int) ![]u8 {
         const req_ = try self.liveReq();
         if (l >= self.config.num_hidden_layers or shape.len != 2) return error.Step5PointMismatch;
         const st = &req_.state[l];
@@ -2310,15 +2277,15 @@ pub const Model = struct {
             },
         };
         const b = block orelse return error.Step5PointMismatch;
-        const bs = mlx.getShape(b);
-        if (shape[0] < 0 or bs.len != 2 or bs[0] <= 0 or bs[1] != shape[1] or mlx.mlx_array_dtype(b) != dtype) return error.Step5PointMismatch;
+        const bs = api.getShape(b);
+        if (shape[0] < 0 or bs.len != 2 or bs[0] <= 0 or bs[1] != shape[1] or api.dtype(b) != dtype) return error.Step5PointMismatch;
         const n: usize = @intCast(shape[0]);
         const cap: usize = @intCast(bs[0]);
         const is_sliding = st.* == .sliding;
         const whole = is_sliding or field == 7 or field == 8;
         const end = std.math.add(usize, row, n) catch return error.Step5PointMismatch;
         if ((whole and row != 0) or (is_sliding and n != cap) or end > cap) return error.Step5PointMismatch;
-        const bytes = try mlx.engine.hostWritable(b);
+        const bytes = try api.engine.hostWritable(b);
         const row_bytes = bytes.len / cap;
         return bytes[row * row_bytes ..][0 .. n * row_bytes];
     }
@@ -2415,7 +2382,7 @@ pub const Model = struct {
         const arrays = self.heldBlocks(&req_.mark_fixed, &mk.held);
         try self.rollbackFrom(mk.pos, arrays[0..n], mk.pending[0..n], req_.pos);
         if (replay.len > 0) {
-            _ = mlx.mlx_array_free(try @import("step5_plan.zig").run(self, replay, null, .none));
+            api.free(try @import("step5_plan.zig").run(self, replay, null, .none));
         } else {
             self.dropHidden();
             req_.mtp_state.empty();
@@ -2428,7 +2395,7 @@ pub const Model = struct {
         if (self.experts) |e| e.beginForward();
         defer if (self.experts) |e| e.finishForward(1);
         const logits = try self.forwardReadout(&.{0}, .last);
-        _ = mlx.mlx_array_free(logits);
+        api.free(logits);
     }
 
     fn warmGroupRun(self: *Model, groups: []const Group, total_w: usize) !void {
@@ -2441,8 +2408,8 @@ pub const Model = struct {
             if (self.experts) |e| e.beginForward();
             defer if (self.experts) |e| e.finishForward(total_w);
             const out = try self.extendGroups(groups);
-            defer _ = mlx.mlx_array_free(out);
-            try mlx.check(mlx.mlx_array_eval(out));
+            defer api.free(out);
+            try api.eval(out);
         }
     }
 
@@ -2615,8 +2582,8 @@ pub const Model = struct {
                 if (self.experts) |e| e.beginForward();
                 defer if (self.experts) |e| e.finishForward(w);
                 const out = try self.extendRows(segs[0..w]);
-                defer _ = mlx.mlx_array_free(out);
-                try mlx.check(mlx.mlx_array_eval(out));
+                defer api.free(out);
+                try api.eval(out);
             }
         }
     }
@@ -2628,24 +2595,20 @@ pub const Model = struct {
             var n: usize = 1;
             while (n <= ids.len) : (n *= 2) {
                 const e = try g.rows(self.gpa, self.s, ids[0..n]);
-                defer _ = mlx.mlx_array_free(e);
-                try mlx.check(mlx.mlx_array_eval(e));
+                defer api.free(e);
+                try api.eval(e);
             }
             var many: [ids.len + 1]u32 = undefined;
             for (&many, 0..) |*id, b| id.* = @intCast(((b * 7 % many.len) * 128) % self.config.vocab_size);
             const e = try g.rows(self.gpa, self.s, &many);
-            defer _ = mlx.mlx_array_free(e);
-            try mlx.check(mlx.mlx_array_eval(e));
+            defer api.free(e);
+            try api.eval(e);
             // Single-token fused Hadamard gather (`sushi_exl3_stq_embed_row_from_id` + index math).
-            const id0 = blk: {
-                const host = mlx.engine.enter(self.s);
-                defer host.end();
-                break :blk try mlx.newData(&[_]u32{0}, &.{1}, .uint32);
-            };
-            defer _ = mlx.mlx_array_free(id0);
+            const id0 = try api.newData(&[_]u32{0}, &.{1}, .uint32);
+            defer api.free(id0);
             const r0 = try g.rowFromId(self.s, id0);
-            defer _ = mlx.mlx_array_free(r0);
-            try mlx.check(mlx.mlx_array_eval(r0));
+            defer api.free(r0);
+            try api.eval(r0);
         }
         // Image prompt splice gather pipeline (matches `step5_encode_plan.makeMedia`: BF16 `[1, N, H]` at non-zero offset).
         if (self.config.vision_config != null) {
@@ -2653,99 +2616,72 @@ pub const Model = struct {
             defer o.deinit();
             const rows = try o.zeros(&.{ 1, 2, ci(self.config.hidden_size) }, .bfloat16);
             const emb = try self.embedRowsWith(&.{ 0, self.config.image_token_id }, .{ .rows = rows, .offset = 1 });
-            defer _ = mlx.mlx_array_free(emb);
-            try mlx.check(mlx.mlx_array_eval(emb));
+            defer api.free(emb);
+            try api.eval(emb);
         }
         // Sort/argpartition block variants for routed STQ slots & large contexts.
         var size: c_int = 16;
         while (size <= 16384) : (size *= 2) {
-            var o: Ops = .{ .s = self.s };
-            defer o.deinit();
-            const range = try o.slot();
-            try mlx.check(mlx.mlx_arange(range, 0, @floatFromInt(size), 1, .float32, o.s));
-            const ids = try o.slot();
-            try mlx.check(mlx.mlx_astype(ids, range.*, .uint32, o.s));
-            const by = try o.slot();
-            try mlx.check(mlx.mlx_argsort_axis(by, ids.*, 0, o.s));
-            try mlx.check(mlx.mlx_array_eval(by.*));
+            const range = try api.arange(0, @floatFromInt(size), 1, .float32);
+            defer api.free(range);
+            const ids = try api.astype(range, .uint32);
+            defer api.free(ids);
+            const by = try api.argsortAxis(ids, 0);
+            defer api.free(by);
+            try api.eval(by);
         }
     }
 
     // ── Async Submit Helpers ─────────────────────────────────────────────────────────────────────
 
-    fn submitState(self: *Model, logits: ?Arr) !void {
-        const req_ = self.req();
-        const vec = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(vec);
-        var count: usize = 0;
-        if (logits) |l| {
-            try mlx.check(mlx.mlx_vector_array_append_value(vec, l));
-            count += 1;
-        }
+    fn settlePending(req_: *const Request, num_layers: usize, any: *bool) !void {
         var arrays: [max_state_arrays]Arr = undefined;
-        for (req_.state[0..self.config.num_hidden_layers]) |*st| for (stateArrays(st, &arrays)) |arr| {
-            var ready = false;
-            try mlx.check(mlx._mlx_array_is_available(&ready, arr));
-            if (!ready) {
-                try mlx.check(mlx.mlx_vector_array_append_value(vec, arr));
-                count += 1;
+        for (req_.state[0..num_layers]) |*st| for (stateArrays(st, &arrays)) |arr| {
+            if (!api.isAvailable(arr)) {
+                _ = try api.core_mod.ready(arr);
+                any.* = true;
             }
         };
-        if (count > 0) try mlx.check(mlx.mlx_async_eval(vec));
+    }
+
+    fn submitState(self: *Model, logits: ?Arr) !void {
+        var any = false;
+        if (logits) |l| {
+            _ = try api.core_mod.ready(l);
+            any = true;
+        }
+        try settlePending(self.req(), self.config.num_hidden_layers, &any);
+        if (any) try api.core_mod.submit();
     }
 
     fn submitStates(self: *Model, segs: []const Seg, logits: ?Arr) !void {
-        const vec = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(vec);
-        var count: usize = 0;
+        var any = false;
         if (logits) |l| {
-            try mlx.check(mlx.mlx_vector_array_append_value(vec, l));
-            count += 1;
+            _ = try api.core_mod.ready(l);
+            any = true;
         }
-        var arrays: [max_state_arrays]Arr = undefined;
-        for (segs) |sg| {
-            for (sg.request.state[0..self.config.num_hidden_layers]) |*st| for (stateArrays(st, &arrays)) |arr| {
-                var ready = false;
-                try mlx.check(mlx._mlx_array_is_available(&ready, arr));
-                if (!ready) {
-                    try mlx.check(mlx.mlx_vector_array_append_value(vec, arr));
-                    count += 1;
-                }
-            };
-        }
-        if (count > 0) try mlx.check(mlx.mlx_async_eval(vec));
+        for (segs) |sg| try settlePending(sg.request, self.config.num_hidden_layers, &any);
+        if (any) try api.core_mod.submit();
     }
 
     fn submitGroupStates(self: *Model, groups: []const Group, logits: ?Arr) !void {
-        const vec = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(vec);
-        var count: usize = 0;
+        var any = false;
         if (logits) |l| {
-            try mlx.check(mlx.mlx_vector_array_append_value(vec, l));
-            count += 1;
+            _ = try api.core_mod.ready(l);
+            any = true;
         }
-        var arrays: [max_state_arrays]Arr = undefined;
-        for (groups) |g| {
-            for (g.request.state[0..self.config.num_hidden_layers]) |*st| for (stateArrays(st, &arrays)) |arr| {
-                var ready = false;
-                try mlx.check(mlx._mlx_array_is_available(&ready, arr));
-                if (!ready) {
-                    try mlx.check(mlx.mlx_vector_array_append_value(vec, arr));
-                    count += 1;
-                }
-            };
-        }
-        if (count > 0) try mlx.check(mlx.mlx_async_eval(vec));
+        for (groups) |g| try settlePending(g.request, self.config.num_hidden_layers, &any);
+        if (any) try api.core_mod.submit();
     }
 };
 
 // ── Shared Static Helpers ────────────────────────────────────────────────────────────────────────
 
-pub fn writeFixed(buf: *?Arr, value: Arr, full: []const c_int, s: mlx.mlx_stream) !void {
+pub fn writeFixed(buf: *?Arr, value: Arr, full: []const c_int, s: api.Stream) !void {
     return fixed_ring.writeFixed(buf, value, full, s);
 }
 
-pub fn pickSolePair(blocks: *[2]?Arr, turn_ptr: *u1, s: mlx.mlx_stream) !u1 {
+pub fn pickSolePair(blocks: *[2]?Arr, turn_ptr: *u1, s: api.Stream) !u1 {
     return fixed_ring.pickSolePair(blocks, turn_ptr, s, plan_api.planned()) catch |e| switch (e) {
         error.FixedBlocksHeld => error.Step5LogitsBlocksHeld,
         else => e,
@@ -2754,7 +2690,7 @@ pub fn pickSolePair(blocks: *[2]?Arr, turn_ptr: *u1, s: mlx.mlx_stream) !u1 {
 
 /// Writes rows `[start, stop)` of `joined` (`[total_rows, vocab]`) into `req`'s next sole logits ring block
 /// and returns a `[1, stop - start, vocab]` view.
-pub fn writeGroupBlock(req: *Request, joined: Arr, start: c_int, stop: c_int, rows: c_int, s: mlx.mlx_stream) !Arr {
+pub fn writeGroupBlock(req: *Request, joined: Arr, start: c_int, stop: c_int, rows: c_int, s: api.Stream) !Arr {
     return fixed_ring.writeGroupBlock(&req.logits_fixed, &req.logits_turn, joined, start, stop, rows, s) catch |e| switch (e) {
         error.FixedBlocksHeld => error.Step5LogitsBlocksHeld,
         else => e,
@@ -2815,7 +2751,7 @@ fn slidingBlockPtrs(sl: *step5_store.SlidingState) [6]*?Arr {
 fn inferPointKv(cfg: *const step5_config.Config, from: []const [point_arrays]?Arr) kv_quant.KVQuantConfig {
     if (from.len == 0 or from[0][2] == null) return .dense;
     const q = from[0][0] orelse return .engine_default;
-    const cols: usize = @intCast(mlx.getShape(q)[1]);
+    const cols: usize = @intCast(api.getShape(q)[1]);
     const full_elems = @as(usize, cfg.num_attention_groups) * cfg.head_dim;
     if (full_elems == 0) return .engine_default;
     const bits: u8 = @intCast((cols * 32) / full_elems);
@@ -2827,20 +2763,13 @@ fn inferPointKv(cfg: *const step5_config.Config, from: []const [point_arrays]?Ar
 
 fn shareInto(dst: *?Arr, src: ?Arr) !void {
     const a = src orelse return;
-    var view = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(view);
-    try mlx.check(mlx.mlx_array_set(&view, a));
-    dst.* = view;
+    dst.* = try api.retain(a);
 }
 
-fn copyOf(src: ?Arr, s: mlx.mlx_stream) !?Arr {
+fn copyOf(src: ?Arr, _: api.Stream) !?Arr {
     const a = src orelse return null;
     if (a.ctx == null) return null;
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    // Cooler's `mlx_copy` is a zero-copy share; `copyOwned` makes an independent buffer copy.
-    try mlx.check(if (mlx.engine.isOurs(a)) mlx.engine.copyOwned(&out, a) else mlx.mlx_copy(&out, a, s));
-    return out;
+    return try api.copyOwned(a);
 }
 
 fn prepareRoute(engine: *expert_stream.Engine, layer: u16, occurrences: []const u16, distinct: usize) !expert_stream.Prepared {

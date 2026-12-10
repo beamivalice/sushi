@@ -6,7 +6,7 @@
 //!   post-SiLU clamped SwiGLU (`limit = 7`, `min(silu(g), limit) * clamp(u, -limit, limit)`) through
 //!   `exl3.rate_groups.moeDecodePostSiluClamped` / `moePrefillEarlyTo` (`signedClampLimit(.post_silu, limit)`).
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const log = @import("../log.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
 const model_weights = @import("../model_weights.zig");
@@ -14,7 +14,7 @@ const exl3 = @import("sushi_exl3");
 const stq_bank = exl3.stq_bank;
 const trunk_stq = @import("../trunk_stq.zig");
 const step5_config = @import("step5_config.zig");
-const Arr = mlx.mlx_array;
+const Arr = api.Arr;
 
 pub const Quant = stq_bank.Quant;
 pub const Bank = stq_bank.Bank;
@@ -106,15 +106,16 @@ pub fn applyStored(o: *Ops, x: Arr, b: Bank) !Arr {
 }
 
 /// Loads `<base>.{trellis,suh,svh}` as a trellis bank when present, else null.
-pub fn load(w: *const model_weights.Weights, base: []const u8, dec: ?exl3.format.Decode, owned: *std.ArrayList(Arr), gpa: std.mem.Allocator, s: mlx.mlx_stream) !?Bank {
-    const t = (try trunk_stq.load(w, base, dec, owned, gpa, s)) orelse return null;
+pub fn load(w: *const model_weights.Weights, base: []const u8, dec: ?exl3.format.Decode, owned: *std.ArrayList(Arr), gpa: std.mem.Allocator, s: api.Stream) !?Bank {
+    const load_s = if (s.ctx == null and api.engine.active) api.stream() else s;
+    const t = (try trunk_stq.load(w, base, dec, owned, gpa, load_s)) orelse return null;
     return .{ .w = t.w, .suh = t.s, .svh = t.b, .dec = dec.? };
 }
 
 /// Loads routed experts of MoE layer `l` (`model.layers.{l}.mlp.switch_mlp.{gate,up,down}_proj.g{G}.{trellis_pm,suh,svh}`),
 /// strictly `pair_major`. Pack-order `.trellis` tensors are explicitly refused by name (`error.Step5PackOrderRefused`).
 /// Returns null when the layer has no STQ rate-group tensors (a BF16 checkpoint).
-pub fn loadExperts(w: *model_weights.Weights, l: usize, s: mlx.mlx_stream, gpa: std.mem.Allocator) !?exl3.Ragged {
+pub fn loadExperts(w: *model_weights.Weights, l: usize, s: api.Stream, gpa: std.mem.Allocator) !?exl3.Ragged {
     // Explicitly refuse pack-order `.trellis` routed expert tensors by name.
     for ([_][]const u8{ "gate", "up", "down" }) |proj| {
         var check_buf: [128]u8 = undefined;
@@ -159,14 +160,12 @@ pub fn loadExperts(w: *model_weights.Weights, l: usize, s: mlx.mlx_stream, gpa: 
             1 => rb.views[g].up,
             else => rb.views[g].down,
         };
-        var view = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(view);
-        try mlx.check(mlx.mlx_array_set(&view, switch (li) {
+        const view = try api.retain(switch (li) {
             0 => p.trellis,
             1 => p.suh,
             else => p.svh,
-        }));
-        _ = mlx.mlx_array_free(entry.*);
+        });
+        api.free(entry.*);
         entry.* = view;
     };
     _ = gpa;
@@ -175,7 +174,7 @@ pub fn loadExperts(w: *model_weights.Weights, l: usize, s: mlx.mlx_stream, gpa: 
 
 /// Runs routed MoE over `x` `[T, hidden]` through the post-SiLU clamped trellis chain
 /// (`min(silu(gate), limit) * clamp(up, -limit, limit)`), returning `[T, hidden]` FP32.
-pub fn routed(s: mlx.mlx_stream, dec: exl3.format.Decode, limit: f32, rb: *const exl3.Ragged, x: Arr, picks: Arr, weights: Arr) !Arr {
+pub fn routed(s: api.Stream, dec: exl3.format.Decode, limit: f32, rb: *const exl3.Ragged, x: Arr, picks: Arr, weights: Arr) !Arr {
     return routedAs(s, dec, limit, rb, x, picks, weights, .float32);
 }
 
@@ -198,7 +197,7 @@ pub fn validateExpertLimits(cfg: *const step5_config.Config) !void {
 }
 
 /// `routed` returning `[T, hidden]` in `out_dt`.
-pub fn routedAs(s: mlx.mlx_stream, dec: exl3.format.Decode, limit: f32, rb: *const exl3.Ragged, x: Arr, picks: Arr, weights: Arr, out_dt: mlx.mlx_dtype) !Arr {
+pub fn routedAs(s: api.Stream, dec: exl3.format.Decode, limit: f32, rb: *const exl3.Ragged, x: Arr, picks: Arr, weights: Arr, out_dt: api.Dtype) !Arr {
     const lim = try checkSwigluLimit(limit);
     return stq_bank.routedClamped(s, dec, .post_silu, lim, rb, x, picks, weights, out_dt, false);
 }
@@ -225,14 +224,14 @@ test "step5 stq: parseQuant accepts STQ pair_major and refuses pack-order or non
 }
 
 test "step5 stq: loadExperts refuses pack-order .trellis tensor by name" {
-    try mlx.requireGpu();
-    const s = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(s);
+    try api.requireGpu();
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
     var w = model_weights.Weights.init(testing.allocator);
     defer w.deinit();
-    var dummy = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(dummy);
-    try mlx.check(mlx.mlx_zeros(&dummy, &[_]c_int{1}, 1, .uint16, s));
+    const dummy = try api.zeros(&.{1}, .uint16);
+    errdefer api.free(dummy);
     const key = try testing.allocator.dupe(u8, "model.layers.3.mlp.switch_mlp.gate_proj.g0.trellis");
     errdefer testing.allocator.free(key);
     try w.map.put(key, dummy);
@@ -240,22 +239,23 @@ test "step5 stq: loadExperts refuses pack-order .trellis tensor by name" {
 }
 
 test "step5 stq: EmbedGather enforces vocab % 128 == 0 and rejects any OOB token ID" {
-    const s = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(s);
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
     const dec = (try parseQuantText(testing.allocator,
         \\{"trunk_quant":{"format":"stq","k":4,"codebook":"spec1","window":15,"codebook_table":"spec1-w15","codebook_digest":"37f72431"}}
     )).trunk.?;
 
     // Non-multiple-of-128 vocab (4 * 16 = 64) must be refused.
-    var bad_w = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(bad_w);
-    try mlx.check(mlx.mlx_zeros(&bad_w, &[_]c_int{ 1, 8, 4, 64 }, 4, .uint16, s));
-    var bad_suh = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(bad_suh);
-    try mlx.check(mlx.mlx_zeros(&bad_suh, &[_]c_int{ 1, 128 }, 2, .float16, s));
-    var bad_svh = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(bad_svh);
-    try mlx.check(mlx.mlx_zeros(&bad_svh, &[_]c_int{ 1, 64 }, 2, .float16, s));
+    const bad_w = try api.zeros(&.{ 1, 8, 4, 64 }, .uint16);
+    defer api.free(bad_w);
+    const bad_suh = try api.zeros(&.{ 1, 128 }, .float16);
+    defer api.free(bad_suh);
+    const bad_svh = try api.zeros(&.{ 1, 64 }, .float16);
+    defer api.free(bad_svh);
     try testing.expectError(error.BadExl3Shape, EmbedGather.ofWith(testing.allocator, .{
         .w = bad_w,
         .suh = bad_suh,
@@ -264,15 +264,12 @@ test "step5 stq: EmbedGather enforces vocab % 128 == 0 and rejects any OOB token
     }, 0));
 
     // Non-multiple-of-128 dim (2 * 16 = 32) must also be refused (128-pt Hadamard).
-    var bad_dim_w = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(bad_dim_w);
-    try mlx.check(mlx.mlx_zeros(&bad_dim_w, &[_]c_int{ 1, 2, 8, 64 }, 4, .uint16, s));
-    var bad_dim_suh = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(bad_dim_suh);
-    try mlx.check(mlx.mlx_zeros(&bad_dim_suh, &[_]c_int{ 1, 32 }, 2, .float16, s));
-    var ok_svh = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(ok_svh);
-    try mlx.check(mlx.mlx_zeros(&ok_svh, &[_]c_int{ 1, 128 }, 2, .float16, s));
+    const bad_dim_w = try api.zeros(&.{ 1, 2, 8, 64 }, .uint16);
+    defer api.free(bad_dim_w);
+    const bad_dim_suh = try api.zeros(&.{ 1, 32 }, .float16);
+    defer api.free(bad_dim_suh);
+    const ok_svh = try api.zeros(&.{ 1, 128 }, .float16);
+    defer api.free(ok_svh);
     try testing.expectError(error.BadExl3Shape, EmbedGather.ofWith(testing.allocator, .{
         .w = bad_dim_w,
         .suh = bad_dim_suh,
@@ -281,9 +278,8 @@ test "step5 stq: EmbedGather enforces vocab % 128 == 0 and rejects any OOB token
     }, 0));
 
     // Invalid packed rate (n = 7) and short scales must be refused.
-    var bad_n_w = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(bad_n_w);
-    try mlx.check(mlx.mlx_zeros(&bad_n_w, &[_]c_int{ 1, 8, 8, 7 }, 4, .uint16, s));
+    const bad_n_w = try api.zeros(&.{ 1, 8, 8, 7 }, .uint16);
+    defer api.free(bad_n_w);
     try testing.expectError(error.BadExl3Shape, EmbedGather.ofWith(testing.allocator, .{
         .w = bad_n_w,
         .suh = bad_suh,
@@ -292,18 +288,16 @@ test "step5 stq: EmbedGather enforces vocab % 128 == 0 and rejects any OOB token
     }, 0));
 
     // Valid multiple-of-128 dim & vocab (8 * 16 = 128), k=4 -> n=64: OOB ID in non-first position must be rejected.
-    var ok_w = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(ok_w);
-    try mlx.check(mlx.mlx_zeros(&ok_w, &[_]c_int{ 1, 8, 8, 64 }, 4, .uint16, s));
+    const ok_w = try api.zeros(&.{ 1, 8, 8, 64 }, .uint16);
+    defer api.free(ok_w);
     try testing.expectError(error.BadExl3Shape, EmbedGather.ofWith(testing.allocator, .{
         .w = ok_w,
         .suh = bad_dim_suh,
         .svh = ok_svh,
         .dec = dec,
     }, 0));
-    var bad_dt_suh = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(bad_dt_suh);
-    try mlx.check(mlx.mlx_zeros(&bad_dt_suh, &[_]c_int{ 1, 128 }, 2, .float32, s));
+    const bad_dt_suh = try api.zeros(&.{ 1, 128 }, .float32);
+    defer api.free(bad_dt_suh);
     try testing.expectError(error.BadExl3Shape, EmbedGather.ofWith(testing.allocator, .{
         .w = ok_w,
         .suh = bad_dt_suh,
@@ -347,20 +341,20 @@ test "step5 stq: step5_embed.Gather uses shared butterfly Hadamard rowFromId wit
         try testing.expect(!std.mem.startsWith(u8, sp.name, "step5_embed_"));
     }
 
-    try mlx.requireGpu();
+    try api.requireGpu();
     const step5_held = @import("step5_held.zig");
     const test_support = @import("../test_support.zig");
     step5_held.releaseHeld();
-    const was = mlx.engine.enabled;
+    const was = api.engine.enabled;
     defer test_support.restoreEngine(was);
-    mlx.engine.enabled = true;
+    api.engine.enabled = true;
     defer {
-        mlx.engine.close();
-        mlx.engine.trim();
+        api.engine.close();
+        api.engine.trim();
     }
 
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
 
     const a = testing.allocator;
@@ -372,7 +366,7 @@ test "step5 stq: step5_embed.Gather uses shared butterfly Hadamard rowFromId wit
     const tb = try exl3.trunk.TestBank.init(arena.allocator(), prng.random(), dim, vocab, 64);
     const tensors = try tb.tensors();
     defer for (tensors) |arr| {
-        _ = mlx.mlx_array_free(arr);
+        api.free(arr);
     };
 
     var o: Ops = .{ .s = es };
@@ -393,8 +387,7 @@ test "step5 stq: step5_embed.Gather uses shared butterfly Hadamard rowFromId wit
     try host.rows(a, &ids, host_out);
 
     const gpu_rows_arr = try o.own(try gpu.rows(a, es, &ids));
-    try mlx.check(mlx.mlx_array_eval(gpu_rows_arr));
-    const gpu_rows = (mlx.mlx_array_data_float32(gpu_rows_arr) orelse return error.HostRead)[0 .. ids.len * dim];
+    const gpu_rows = (try api.data(f32, gpu_rows_arr))[0 .. ids.len * dim];
     try testing.expectEqualSlices(u32, @ptrCast(host_out), @ptrCast(gpu_rows));
 
     // Verify fused single-token in-register Hadamard `rowFromId` matches `Gather.rows` across block boundaries
@@ -403,12 +396,11 @@ test "step5 stq: step5_embed.Gather uses shared butterfly Hadamard rowFromId wit
         var ro: Ops = .{ .s = es };
         defer ro.deinit();
         const id_arr = if (idx % 2 == 0)
-            try ro.own(try mlx.newData(&[_]u32{tid}, &.{1}, .uint32))
+            try ro.own(try api.newData(&[_]u32{tid}, &.{1}, .uint32))
         else
-            try ro.own(try mlx.newData(&[_]i32{@intCast(tid)}, &.{1}, .int32));
+            try ro.own(try api.newData(&[_]i32{@intCast(tid)}, &.{1}, .int32));
         const got_arr = try ro.own(try gpu.rowFromId(es, id_arr));
-        try mlx.check(mlx.mlx_array_eval(got_arr));
-        const got = (mlx.mlx_array_data_float32(got_arr) orelse return error.HostRead)[0..dim];
+        const got = (try api.data(f32, got_arr))[0..dim];
         const want = host_out[idx * dim ..][0..dim];
         var max_diff: f32 = 0;
         for (want, got) |wv, gv| {
@@ -426,20 +418,13 @@ test "step5 stq: step5_embed.Gather uses shared butterfly Hadamard rowFromId wit
 }
 
 test "step5 stq: routedAs rejects non-whole swiglu limit" {
-    const s = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(s);
+    const s = api.nonGpuStream();
     const dec = (try parseQuantText(testing.allocator,
         \\{"expert_quant":{"format":"stq","k":2,"codebook":"pair1","window":16,"codebook_table":"pair1-w16-v1","codebook_digest":"c089b4eb","tile_order":"pair_major"}}
     )).expert.?;
-    var x = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(x);
-    try mlx.check(mlx.mlx_zeros(&x, &[_]c_int{ 1, 32 }, 2, .bfloat16, s));
-    var picks = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(picks);
-    try mlx.check(mlx.mlx_zeros(&picks, &[_]c_int{ 1, 2 }, 2, .uint32, s));
-    var weights = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(weights);
-    try mlx.check(mlx.mlx_zeros(&weights, &[_]c_int{ 1, 2 }, 2, .float32, s));
+    const x = api.empty();
+    const picks = api.empty();
+    const weights = api.empty();
     var empty_rb: exl3.Ragged = .{};
     try testing.expectError(error.SwigluLimitNotWhole, routedAs(s, dec, 7.5, &empty_rb, x, picks, weights, .float32));
     try testing.expectError(error.SwigluLimitNotWhole, routedAs(s, dec, 0.0, &empty_rb, x, picks, weights, .float32));
@@ -455,25 +440,25 @@ test "step5 stq: routedAs rejects non-whole swiglu limit" {
 }
 
 test "step5 router: rows=1 and rows=4 match exact f32 picks and weights even when TF32 is enabled on NAX" {
-    try mlx.requireGpu();
+    try api.requireGpu();
     const step5_held = @import("step5_held.zig");
     const test_support = @import("../test_support.zig");
     const matmul = @import("../tensor/matmul.zig");
     const fwd = @import("step5_forward.zig");
 
     step5_held.releaseHeld();
-    const was = mlx.engine.enabled;
+    const was = api.engine.enabled;
     defer test_support.restoreEngine(was);
-    mlx.engine.enabled = true;
+    api.engine.enabled = true;
     defer {
-        mlx.engine.close();
-        mlx.engine.trim();
+        api.engine.close();
+        api.engine.trim();
     }
     matmul.cacheTf32ForTest(true);
     defer matmul.cacheTf32ForTest(null);
 
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
 
     const a = testing.allocator;
@@ -510,9 +495,9 @@ test "step5 router: rows=1 and rows=4 match exact f32 picks and weights even whe
 
     var o: Ops = .{ .s = es };
     defer o.deinit();
-    const x8 = try o.cast(try o.own(try mlx.newData(x_host.ptr, &.{ @intCast(rows_max), @intCast(h) }, .float32)), .bfloat16);
-    const gate = try o.own(try mlx.newData(gate_host.ptr, &.{ @intCast(e_num), @intCast(h) }, .float32));
-    const bias = try o.own(try mlx.newData(bias_host.ptr, &.{@intCast(e_num)}, .float32));
+    const x8 = try o.cast(try o.own(try api.newData(x_host.ptr, &.{ @intCast(rows_max), @intCast(h) }, .float32)), .bfloat16);
+    const gate = try o.own(try api.newData(gate_host.ptr, &.{ @intCast(e_num), @intCast(h) }, .float32));
+    const bias = try o.own(try api.newData(bias_host.ptr, &.{@intCast(e_num)}, .float32));
 
     var cfg: step5_config.Config = .{};
     cfg.moe_num_experts = e_num;
@@ -532,20 +517,16 @@ test "step5 router: rows=1 and rows=4 match exact f32 picks and weights even whe
     const r1 = try fwd.routeLayer(&o, a, &cfg, moe, x1_ref, null, null);
     const p1_c = try o.contiguous(try o.cast(r1.picks, .uint32));
     const w1_c = try o.contiguous(try o.cast(r1.weights, .float32));
-    try mlx.check(mlx.mlx_array_eval(p1_c));
-    try mlx.check(mlx.mlx_array_eval(w1_c));
-    const p1 = (mlx.mlx_array_data_uint32(p1_c) orelse return error.HostRead)[0..top_k];
-    const w1 = (mlx.mlx_array_data_float32(w1_c) orelse return error.HostRead)[0..top_k];
+    const p1 = (try api.data(u32, p1_c))[0..top_k];
+    const w1 = (try api.data(f32, w1_c))[0..top_k];
 
     for ([_]usize{ 4, 8 }) |rows| {
         const xr = if (rows == rows_max) x8 else try o.contiguous(try o.slice(x8, 0, 0, @intCast(rows)));
         const rr = try fwd.routeLayer(&o, a, &cfg, moe, xr, null, null);
         const pr_c = try o.contiguous(try o.cast(rr.picks, .uint32));
         const wr_c = try o.contiguous(try o.cast(rr.weights, .float32));
-        try mlx.check(mlx.mlx_array_eval(pr_c));
-        try mlx.check(mlx.mlx_array_eval(wr_c));
-        const pr = (mlx.mlx_array_data_uint32(pr_c) orelse return error.HostRead)[0 .. rows * top_k];
-        const wr = (mlx.mlx_array_data_float32(wr_c) orelse return error.HostRead)[0 .. rows * top_k];
+        const pr = (try api.data(u32, pr_c))[0 .. rows * top_k];
+        const wr = (try api.data(f32, wr_c))[0 .. rows * top_k];
         for (0..rows) |r| {
             try testing.expectEqualSlices(u32, p1, pr[r * top_k ..][0..top_k]);
             for (0..top_k) |k| {
@@ -560,22 +541,22 @@ test "step5 router: rows=1 and rows=4 match exact f32 picks and weights even whe
 }
 
 test "step5 router: mmByRow makes dense BF16 linearBf16 rows=2..4 bit-identical to 1-row decode" {
-    try mlx.requireGpu();
+    try api.requireGpu();
     const step5_held = @import("step5_held.zig");
     const test_support = @import("../test_support.zig");
     const fwd = @import("step5_forward.zig");
 
     step5_held.releaseHeld();
-    const was = mlx.engine.enabled;
+    const was = api.engine.enabled;
     defer test_support.restoreEngine(was);
-    mlx.engine.enabled = true;
+    api.engine.enabled = true;
     defer {
-        mlx.engine.close();
-        mlx.engine.trim();
+        api.engine.close();
+        api.engine.trim();
     }
 
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
 
     const a = testing.allocator;
@@ -609,10 +590,10 @@ test "step5 router: mmByRow makes dense BF16 linearBf16 rows=2..4 bit-identical 
 
     var o: Ops = .{ .s = es };
     defer o.deinit();
-    const x_all = try o.cast(try o.own(try mlx.newData(x_h.ptr, &.{ @intCast(max_t), @intCast(k_dim) }, .float32)), .bfloat16);
-    const w_bf = try o.cast(try o.own(try mlx.newData(w_h.ptr, &.{ @intCast(n_dim), @intCast(k_dim) }, .float32)), .bfloat16);
-    try mlx.check(mlx.mlx_array_eval(x_all));
-    try mlx.check(mlx.mlx_array_eval(w_bf));
+    const x_all = try o.cast(try o.own(try api.newData(x_h.ptr, &.{ @intCast(max_t), @intCast(k_dim) }, .float32)), .bfloat16);
+    const w_bf = try o.cast(try o.own(try api.newData(w_h.ptr, &.{ @intCast(n_dim), @intCast(k_dim) }, .float32)), .bfloat16);
+    try api.eval(x_all);
+    try api.eval(w_bf);
 
     // Compute 1-row reference outputs for each row 0..max_t.
     const ref_bits = try a.alloc(u32, max_t * n_dim);
@@ -620,8 +601,7 @@ test "step5 router: mmByRow makes dense BF16 linearBf16 rows=2..4 bit-identical 
     for (0..max_t) |r| {
         const xr = try o.contiguous(try o.slice(x_all, 0, @intCast(r), @intCast(r + 1)));
         const y1 = try o.contiguous(try o.cast(try fwd.linearBf16(&o, xr, .{ .w = w_bf }), .float32));
-        try mlx.check(mlx.mlx_array_eval(y1));
-        const d1 = (mlx.mlx_array_data_float32(y1) orelse return error.HostRead)[0..n_dim];
+        const d1 = (try api.data(f32, y1))[0..n_dim];
         for (d1, 0..) |v, j| ref_bits[r * n_dim + j] = @bitCast(v);
     }
 
@@ -629,8 +609,7 @@ test "step5 router: mmByRow makes dense BF16 linearBf16 rows=2..4 bit-identical 
     for (2..max_t + 1) |t| {
         const xt = try o.contiguous(try o.slice(x_all, 0, 0, @intCast(t)));
         const yt = try o.contiguous(try o.cast(try fwd.linearBf16(&o, xt, .{ .w = w_bf }), .float32));
-        try mlx.check(mlx.mlx_array_eval(yt));
-        const dt = (mlx.mlx_array_data_float32(yt) orelse return error.HostRead)[0 .. t * n_dim];
+        const dt = (try api.data(f32, yt))[0 .. t * n_dim];
         for (0..t) |r| {
             for (0..n_dim) |j| {
                 try testing.expectEqual(ref_bits[r * n_dim + j], @as(u32, @bitCast(dt[r * n_dim + j])));
@@ -642,7 +621,7 @@ test "step5 router: mmByRow makes dense BF16 linearBf16 rows=2..4 bit-identical 
 test "step5 stq: streamed STQ matches resident STQ byte-for-byte across decode, multi-group, and wide prefill (STEP5_STQ_TINY)" {
     const dir_ptr = std.c.getenv("STEP5_STQ_TINY") orelse return error.SkipZigTest;
     const dir = std.mem.span(dir_ptr);
-    try mlx.requireGpu();
+    try api.requireGpu();
 
     const step5_held = @import("step5_held.zig");
     const step5_load = @import("step5_load.zig");
@@ -653,21 +632,21 @@ test "step5 stq: streamed STQ matches resident STQ byte-for-byte across decode, 
     const test_support = @import("../test_support.zig");
 
     step5_held.releaseHeld();
-    const was = mlx.engine.enabled;
-    const was_own = mlx.engine.own_weights;
+    const was = api.engine.enabled;
+    const was_own = api.engine.own_weights;
     defer {
-        mlx.engine.own_weights = was_own;
+        api.engine.own_weights = was_own;
         test_support.restoreEngine(was);
     }
-    mlx.engine.enabled = true;
-    mlx.engine.own_weights = true;
+    api.engine.enabled = true;
+    api.engine.own_weights = true;
     defer {
-        mlx.engine.close();
-        mlx.engine.trim();
+        api.engine.close();
+        api.engine.trim();
     }
 
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
 
     const a = testing.allocator;
@@ -696,13 +675,11 @@ test "step5 stq: streamed STQ matches resident STQ byte-for-byte across decode, 
             if (eng) |e| e.beginForward();
             defer if (eng) |e| e.finishForward(ids.len);
             const logits = try mdl.forwardReadout(ids, .all);
-            defer _ = mlx.mlx_array_free(logits);
-            var c = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(c);
-            try mlx.check(mlx.mlx_contiguous(&c, logits, false, mdl.s));
-            try mlx.check(mlx.mlx_array_eval(c));
-            const n = mlx.mlx_array_size(c);
-            const raw = (mlx.mlx_array_data_float32(c) orelse return error.HostRead)[0..n];
+            defer api.free(logits);
+            const c = try api.contiguous(logits);
+            defer api.free(c);
+            const n = api.size(c);
+            const raw = (try api.data(f32, c))[0..n];
             const out = try alloc.alloc(u32, n);
             for (raw, out) |v, *d| d.* = @bitCast(v);
             return out;
@@ -760,9 +737,18 @@ test "step5 stq: streamed STQ matches resident STQ byte-for-byte across decode, 
 }
 
 test "step5 stq: 17..32-row applyStored and applyWith route through projectRowsI8 with parity and clean fallback" {
-    try mlx.requireGpu();
-    const s = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(s);
+    try api.requireGpu();
+    const test_support = @import("../test_support.zig");
+    const was = api.engine.enabled;
+    defer test_support.restoreEngine(was);
+    api.engine.enabled = true;
+    defer {
+        api.engine.close();
+        api.engine.trim();
+    }
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -775,7 +761,7 @@ test "step5 stq: 17..32-row applyStored and applyWith route through projectRowsI
     const tb = try trunk_stq.TestBank.init(alloc, prng.random(), in_dim, out_dim, n_pack);
     const raw = try tb.tensors();
     defer for (raw) |a| {
-        _ = mlx.mlx_array_free(a);
+        api.free(a);
     };
 
     var o: Ops = .{ .s = s };
@@ -789,7 +775,7 @@ test "step5 stq: 17..32-row applyStored and applyWith route through projectRowsI
     const max_m: usize = 32;
     const x_host = try alloc.alloc(f32, max_m * in_dim);
     for (x_host) |*v| v.* = (prng.random().float(f32) * 2.0 - 1.0) * 0.5;
-    const x_f32_all = try o.own(mlx.mlx_array_new_data(x_host.ptr, &[_]c_int{ @intCast(max_m), @intCast(in_dim) }, 2, .float32));
+    const x_f32_all = try o.own(try api.newData(x_host.ptr, &.{ @intCast(max_m), @intCast(in_dim) }, .float32));
     const x_bf16_all = try o.cast(x_f32_all, .bfloat16);
 
     // 1-row exact reference across all 32 rows.
@@ -799,19 +785,17 @@ test "step5 stq: 17..32-row applyStored and applyWith route through projectRowsI
         defer ro.deinit();
         const xr = try ro.slice(x_f32_all, 0, @intCast(r), @intCast(r + 1));
         const yr = try ro.contiguous(try applyWith(&ro, xr, bank, false));
-        try mlx.check(mlx.mlx_array_eval(yr));
-        const ptr = mlx.mlx_array_data_float32(yr) orelse return error.HostRead;
+        const ptr = try api.data(f32, yr);
         @memcpy(ref_rows[r * out_dim ..][0..out_dim], ptr[0..out_dim]);
     }
 
     const on_nax = exl3.kernels.gemmNaxOn();
     const Check = struct {
-        fn relL2(got_arr: Arr, ref: []const f32, rows: usize, cols: usize, stream: mlx.mlx_stream) !f64 {
+        fn relL2(got_arr: Arr, ref: []const f32, rows: usize, cols: usize, stream: api.Stream) !f64 {
             var co: Ops = .{ .s = stream };
             defer co.deinit();
             const gf = try co.contiguous(try co.cast(got_arr, .float32));
-            try mlx.check(mlx.mlx_array_eval(gf));
-            const gp = mlx.mlx_array_data_float32(gf) orelse return error.HostRead;
+            const gp = try api.data(f32, gf);
             var sq_diff: f64 = 0;
             var sq_ref: f64 = 0;
             for (0..rows * cols) |i| {
@@ -845,14 +829,14 @@ test "step5 stq: 17..32-row applyStored and applyWith route through projectRowsI
         const tol: f64 = if (expect_row32) 0.05 else 0.02;
 
         const y_stored = try applyStored(&mo, xm_bf16, bank);
-        try testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(y_stored));
-        try testing.expectEqualSlices(c_int, &.{ @intCast(m), @intCast(out_dim) }, mlx.getShape(y_stored));
+        try testing.expectEqual(api.Dtype.bfloat16, api.dtype(y_stored));
+        try testing.expectEqualSlices(c_int, &.{ @intCast(m), @intCast(out_dim) }, api.getShape(y_stored));
         try testing.expect(try Check.relL2(y_stored, ref_rows, m, out_dim, s) <= tol);
 
         for ([_]bool{ false, true }) |lm_nax| {
             const y_f32 = try applyWith(&mo, xm_f32, bank, lm_nax);
-            try testing.expectEqual(mlx.mlx_dtype.float32, mlx.mlx_array_dtype(y_f32));
-            try testing.expectEqualSlices(c_int, &.{ @intCast(m), @intCast(out_dim) }, mlx.getShape(y_f32));
+            try testing.expectEqual(api.Dtype.float32, api.dtype(y_f32));
+            try testing.expectEqualSlices(c_int, &.{ @intCast(m), @intCast(out_dim) }, api.getShape(y_f32));
             try testing.expect(try Check.relL2(y_f32, ref_rows, m, out_dim, s) <= tol);
         }
     }

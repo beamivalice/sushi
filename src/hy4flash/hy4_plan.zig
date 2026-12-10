@@ -4,7 +4,7 @@
 //! headroom. Both narrow and wide phases execute through the same D97 first-fit region allocator (`core.beginNarrow` /
 //! `core.beginWide`).
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const core = @import("../tensor/core.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
 const plan_trace = @import("../tensor/plan/plan_trace.zig");
@@ -138,7 +138,7 @@ fn recordDraft(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fi
         try core.beginRecording(.{ .dry = .{ .driver = &state_driver } }, &rec);
         defer core.endRecording() catch {};
         try m.dryState(probe.n - 1, reach);
-        _ = mlx.mlx_array_free(try m.forwardReadout(&.{0}, .none));
+        api.free(try m.forwardReadout(&.{0}, .none));
     }
     var rec = plan.Recorder.begin(gpa);
     defer rec.deinit();
@@ -437,7 +437,7 @@ const ExecSpec = struct {
     pub const JoinedKvUnplannedErr = error.Hy4JoinedKvUnplanned;
     pub const RowsWidthErr = error.Hy4RowsWidth;
     pub const PlanDataSteersErr = error.Hy4PlanDataSteers;
-    pub const vision_image_dtype: mlx.mlx_dtype = .float32;
+    pub const vision_image_dtype: api.Dtype = .float32;
     pub const spreadIds = @import("hy4_plan.zig").spreadIds;
     pub const extendRows = hy4_joined.extendRows;
     pub const extendGroups = hy4_joined.extendGroups;
@@ -460,7 +460,7 @@ const ExecSpec = struct {
         return r;
     }
 
-    pub fn writeGroupBlock(m: *hy4_model.Model, req: *hy4_model.Request, joined: mlx.mlx_array, start: c_int, end: c_int, _: usize, s: mlx.mlx_stream) !mlx.mlx_array {
+    pub fn writeGroupBlock(m: *hy4_model.Model, req: *hy4_model.Request, joined: api.Arr, start: c_int, end: c_int, _: usize, s: api.Stream) !api.Arr {
         return hy4_joined.writeGroupBlock(req, joined, start, end, m.logits_rows, s);
     }
 
@@ -949,7 +949,7 @@ fn trunkRatesHash(m: *const Model) [16]u8 {
     var d: manifest.Digest = .{};
     for (m.layers[0..m.config.layers]) |*layer| {
         for ([_]@import("hy4_stq.zig").Lin{ layer.attn.gate, layer.attn.o }) |lin| {
-            const sh: []const c_int = if (lin.stq) |bank| mlx.getShape(bank.w) else &.{};
+            const sh: []const c_int = if (lin.stq) |bank| api.getShape(bank.w) else &.{};
             d.addInt("bank", if (sh.len > 0) @intCast(sh[sh.len - 1]) else 0);
         }
     }

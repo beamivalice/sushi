@@ -2100,7 +2100,7 @@ printf '%s\n' 'const w = @import("hy4_weights.zig");' 'pub fn ok() void { _ = w;
 printf '%s\n' 'const w = @import("hy4_weights.zig");' 'const k = @import("hy4_kv.zig");' 'const e = @import("hy4_moe.zig");' 'const p = @import("hy4_plan.zig");' 'pub fn ok() void { _ = w; _ = k; _ = e; _ = p; }' > "$TMP/t/src/hy4flash/hy4_model.zig"
 printf '%s\n' 'const m = @import("hy4_model.zig");' 'const k = @import("hy4_kv.zig");' 'const e = @import("hy4_moe.zig");' 'pub fn ok() void { _ = m; _ = k; _ = e; }' > "$TMP/t/src/hy4flash/hy4_joined.zig"
 printf '%s\n' 'const m = @import("hy4_model.zig");' 'const j = @import("hy4_joined.zig");' 'const p = @import("hy4_plan.zig");' 'const d = @import("hy4_dfly.zig");' 'pub fn ok() void { _ = m; _ = j; _ = p; _ = d; }' > "$TMP/t/src/hy4flash/hy4_warm.zig"
-printf '%s\n' 'const f = @import("step5_forward.zig");' 'const m = @import("../mlx.zig");' 'pub fn ok() void { _ = f; _ = m; }' > "$TMP/t/src/step5/step5_model.zig"
+printf '%s\n' 'const f = @import("step5_forward.zig");' 'const m = @import("../tensor/api.zig");' 'pub fn ok() void { _ = f; _ = m; }' > "$TMP/t/src/step5/step5_model.zig"
 expect_green "valid strict acyclic dsv41, hy4flash, and step5 model imports"
 
 # AST-level @import coverage across all 11 layering rules: function bodies, comptime blocks,
@@ -2641,6 +2641,28 @@ printf '%s\n' \
   'fn testHelper() []const u8 { return "hy_v4_flash"; }' \
   'test "arch tests allowed" { _ = testHelper(); _ = "qwen4_exp"; _ = .dsv41; }' > "$TMP/t/src/cooler_warm.zig"
 expect_green "arch-neutral shared code, generic @hasField(T, param/@tagName), registry, arch folders, tests, testOnly helpers, and encoder stay green"
+
+# cooler-no-mlx-import: tensor/api.zig, step5/**, hy4flash/** non-test files never import mlx.zig
+tree
+mkdir -p "$TMP/t/src/tensor" "$TMP/t/src/step5" "$TMP/t/src/hy4flash"
+printf '%s\n' 'const mlx = @import("../mlx.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/tensor/api.zig"
+expect_red "tensor/api.zig importing mlx.zig" 'src/tensor/api.zig:1:13 \[cooler-no-mlx-import\] -: forbidden @import("../mlx.zig")'
+
+tree
+mkdir -p "$TMP/t/src/step5" "$TMP/t/src/hy4flash"
+printf '%s\n' 'const mlx = @import("../mlx.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/step5/step5_forward.zig"
+printf '%s\n' 'const mlx = @import("../mlx.zig");' 'pub fn g() void { _ = mlx; }' > "$TMP/t/src/hy4flash/hy4_model.zig"
+expect_red "step5 prod file importing mlx.zig" 'src/step5/step5_forward.zig:1:13 \[cooler-no-mlx-import\] -: forbidden @import("../mlx.zig")'
+expect_red "hy4flash prod file importing mlx.zig" 'src/hy4flash/hy4_model.zig:1:13 \[cooler-no-mlx-import\] -: forbidden @import("../mlx.zig")'
+
+tree
+mkdir -p "$TMP/t/src/tensor" "$TMP/t/src/step5" "$TMP/t/src/hy4flash"
+printf '%s\n' 'const core = @import("core.zig");' 'pub fn f() void { _ = core; }' > "$TMP/t/src/tensor/api.zig"
+printf '%s\n' 'const api = @import("../tensor/api.zig");' 'pub fn f() void { _ = api; }' > "$TMP/t/src/step5/step5_forward.zig"
+printf '%s\n' 'const api = @import("../tensor/api.zig");' 'pub fn g() void { _ = api; }' > "$TMP/t/src/hy4flash/hy4_model.zig"
+printf '%s\n' 'const mlx = @import("../mlx.zig");' 'test "oracle" { _ = mlx; }' > "$TMP/t/src/hy4flash/hy4_oracle_test.zig"
+printf '%s\n' 'const mlx = @import("../mlx.zig");' 'test "oracle" { _ = mlx; }' > "$TMP/t/src/step5/step5_mtp_test.zig"
+expect_green "tensor/api.zig, step5/hy4flash prod on api.zig, and *_test.zig oracle tests stay green"
 
 # the allowlist
 tree

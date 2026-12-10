@@ -3,7 +3,7 @@
 //! Tier-3 orchestrator of the `src/hy4flash/` model split: imports `hy4_model.zig`, `hy4_joined.zig`, `hy4_dfly.zig`,
 //! `hy4_plan.zig`, and lower leaves; never imported by `hy4_weights`, `hy4_kv`, `hy4_moe`, `hy4_model`, or `hy4_plan`.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
 const kv_quant = @import("../kv_quant.zig");
 const fwd = @import("hy4_forward.zig");
@@ -42,7 +42,7 @@ pub fn warmJoined(self: *Model, rows: usize, kv: kv_quant.KVQuantConfig) !void {
         if (self.experts) |e| e.beginForward();
         defer if (self.experts) |e| e.finishForward(1);
         const logits = try self.forward(&.{0});
-        _ = mlx.mlx_array_free(logits);
+        api.free(logits);
     }
     var segs: [@import("hy4_config.zig").max_concurrent_slots]hy4_joined.Seg = undefined;
     var w: usize = 2;
@@ -60,8 +60,8 @@ pub fn warmJoined(self: *Model, rows: usize, kv: kv_quant.KVQuantConfig) !void {
                 if (self.experts) |e| e.beginForward();
                 defer if (self.experts) |e| e.finishForward(w);
                 const out = try hy4_joined.extendRows(self, segs[0..w]);
-                defer _ = mlx.mlx_array_free(out);
-                try mlx.check(mlx.mlx_array_eval(out));
+                defer api.free(out);
+                try api.eval(out);
             }
         }
     }
@@ -82,7 +82,7 @@ pub fn warmDrafter(self: *Model, drafter: *const hy4_dfly.Drafter, kv: kv_quant.
         if (self.experts) |e| e.beginForward();
         defer if (self.experts) |e| e.finishForward(1);
         const logits = try self.forward(&.{0});
-        _ = mlx.mlx_array_free(logits);
+        api.free(logits);
     }
     // Warm every solo draft count `1..dfly.draft` so clamped rounds (`--mtp-max-depth`, `nd == 1`) compile nothing late.
     if (self.config.dfly.draft > 0) {
@@ -99,7 +99,7 @@ pub fn warmDrafter(self: *Model, drafter: *const hy4_dfly.Drafter, kv: kv_quant.
         if (self.experts) |e| e.beginForward();
         defer if (self.experts) |e| e.finishForward(w);
         const logits = try self.forwardReadout(zeros[0..w], .all);
-        _ = mlx.mlx_array_free(logits);
+        api.free(logits);
     }
 }
 
@@ -130,7 +130,7 @@ pub fn warmJoinedGroups(self: *Model, drafter: *const hy4_dfly.Drafter, rows: us
         if (self.experts) |e| e.beginForward();
         defer if (self.experts) |e| e.finishForward(1);
         const logits = try self.forward(&.{0});
-        _ = mlx.mlx_array_free(logits);
+        api.free(logits);
     }
     var req_ptrs: [Drafter.max_batch_slots]*Request = undefined;
     var t1s: [Drafter.max_batch_slots]u32 = @splat(0);
@@ -168,8 +168,8 @@ pub fn warmJoinedGroups(self: *Model, drafter: *const hy4_dfly.Drafter, rows: us
             if (self.experts) |e| e.beginForward();
             defer if (self.experts) |e| e.finishForward(slots * w);
             const out = try hy4_joined.extendGroups(self, groups[0..slots]);
-            defer _ = mlx.mlx_array_free(out);
-            try mlx.check(mlx.mlx_array_eval(out));
+            defer api.free(out);
+            try api.eval(out);
         }
     }
     // Warm any non-uniform template width `w >= 2` (e.g. `ringWindows(ROWS)` for `w = 3/5/6` when `cap = 8`).
@@ -186,8 +186,8 @@ pub fn warmJoinedGroups(self: *Model, drafter: *const hy4_dfly.Drafter, rows: us
             if (self.experts) |e| e.beginForward();
             defer if (self.experts) |e| e.finishForward(w + 1);
             const out = try hy4_joined.extendGroups(self, groups[0..2]);
-            defer _ = mlx.mlx_array_free(out);
-            try mlx.check(mlx.mlx_array_eval(out));
+            defer api.free(out);
+            try api.eval(out);
         }
     }
     // Warm every total grouped verify row width past `max_concurrent_slots` (`17..cap`) so asymmetric templates
@@ -217,8 +217,8 @@ pub fn warmJoinedGroups(self: *Model, drafter: *const hy4_dfly.Drafter, rows: us
                     if (self.experts) |e| e.beginForward();
                     defer if (self.experts) |e| e.finishForward(total_rows);
                     const out = try hy4_joined.extendGroups(self, groups[0..k]);
-                    defer _ = mlx.mlx_array_free(out);
-                    try mlx.check(mlx.mlx_array_eval(out));
+                    defer api.free(out);
+                    try api.eval(out);
                 }
             }
         }
@@ -238,29 +238,25 @@ pub fn warmKernels(self: *Model) !void {
         var n: usize = 1;
         while (n <= ids.len) : (n *= 2) {
             const e = try g.rows(self.gpa, self.s, ids[0..n]);
-            defer _ = mlx.mlx_array_free(e);
-            try mlx.check(mlx.mlx_array_eval(e));
+            defer api.free(e);
+            try api.eval(e);
         }
         // Past one launch's group the parts are joined and taken back into the ids' order: a second group, out of order.
         var many: [ids.len + 1]u32 = undefined;
         for (&many, 0..) |*id, b| id.* = @intCast((b * 7 % many.len) * 128);
         const e = try g.rows(self.gpa, self.s, &many);
-        defer _ = mlx.mlx_array_free(e);
-        try mlx.check(mlx.mlx_array_eval(e));
+        defer api.free(e);
+        try api.eval(e);
         // Single-token fused Hadamard gather (`sushi_exl3_stq_embed_row_from_id` + index math), used by DFly2 draft steps.
-        const id0 = blk: {
-            const host = mlx.engine.enter(self.s);
-            defer host.end();
-            break :blk try mlx.newData(&[_]u32{0}, &.{1}, .uint32);
-        };
-        defer _ = mlx.mlx_array_free(id0);
+        const id0 = try api.newData(&[_]u32{0}, &.{1}, .uint32);
+        defer api.free(id0);
         const r0 = try g.rowFromId(self.s, id0);
-        defer _ = mlx.mlx_array_free(r0);
-        try mlx.check(mlx.mlx_array_eval(r0));
+        defer api.free(r0);
+        try api.eval(r0);
     }
     // NAX wide indexer scores (`sushi_hy4_index_wide_nax`): warm once per model geometry so loads whose warm
     // chunk never crosses `group_topk * group` (e.g. `--prefill-chunk-max 512`) never compile it late.
-    if (mlx.streamIsGpu(self.s) and self.config.indexer.heads == 16 and @rem(self.config.indexer.head_dim, 16) == 0) {
+    if (api.streamIsGpu(self.s) and self.config.indexer.heads == 16 and @rem(self.config.indexer.head_dim, 16) == 0) {
         const ih: c_int = @intCast(self.config.indexer.heads);
         const ihd: c_int = @intCast(self.config.indexer.head_dim);
         const l_warm: c_int = hy4_index.rows_max + 1;
@@ -272,37 +268,32 @@ pub fn warmKernels(self: *Model) !void {
         const w = try o.zeros(&.{ l_warm, ih }, .float32);
         if (hy4_index.wideScoresNaxApply(self.s, q, k, w)) {
             const sc = try o.own(try hy4_index.wideScoresNax(self.s, q, k, w, 1.0, 0, @intCast(self.config.indexer.group)));
-            try mlx.check(mlx.mlx_array_eval(sc));
+            try api.eval(sc);
         }
     }
     // An image prompt's splice takes the embedding's and the tower's rows through one take, which no text prompt makes.
     if (self.config.vision != null) {
         var o: Ops = .{ .s = self.s };
         defer o.deinit();
-        const rows = try o.slot();
-        try mlx.check(mlx.mlx_zeros(rows, &[_]c_int{ 1, @intCast(self.config.dim) }, 2, .float32, self.s));
-        const streams = try self.embedStreamsWith(&.{self.config.image_id}, .{ .rows = rows.* });
-        defer _ = mlx.mlx_array_free(streams);
-        try mlx.check(mlx.mlx_array_eval(streams));
+        const rows = try o.own(try api.zeros(&.{ 1, @intCast(self.config.dim) }, .float32));
+        const streams = try self.embedStreamsWith(&.{self.config.image_id}, .{ .rows = rows });
+        defer api.free(streams);
+        try api.eval(streams);
     }
     try warmSpanTails(self);
     var size: c_int = 16;
     while (size <= 16384) : (size *= 2) {
         var o: Ops = .{ .s = self.s };
         defer o.deinit();
-        const range = try o.slot();
-        try mlx.check(mlx.mlx_arange(range, 0, @floatFromInt(size), 1, .float32, o.s));
-        const row = try o.reshape(range.*, &.{ 1, size });
-        const order = try o.slot();
-        try mlx.check(mlx.mlx_argpartition_axis(order, try o.unary(.negative, row), @min(size - 1, 15), -1, o.s));
-        try mlx.check(mlx.mlx_array_eval(order.*));
+        const range = try o.own(try api.arange(0, @floatFromInt(size), 1, .float32));
+        const row = try o.reshape(range, &.{ 1, size });
+        const order = try o.own(try api.argpartitionAxis(try o.unary(.negative, row), @min(size - 1, 15), -1));
+        try api.eval(order);
         // The routed experts' slot sort (`expert_exl3_kernels`, `rate_groups`) sorts uint32 ids, rows * top_k of
         // them, and picks its block by that count too.
-        const ids = try o.slot();
-        try mlx.check(mlx.mlx_astype(ids, range.*, .uint32, o.s));
-        const by = try o.slot();
-        try mlx.check(mlx.mlx_argsort_axis(by, ids.*, 0, o.s));
-        try mlx.check(mlx.mlx_array_eval(by.*));
+        const ids = try o.own(try api.astype(range, .uint32));
+        const by = try o.own(try api.argsortAxis(ids, 0));
+        try api.eval(by);
     }
 }
 
@@ -311,18 +302,18 @@ pub fn warmKernels(self: *Model) !void {
 /// arm's past the narrow's too) is made at load; past them the sorted GEMM serves every width with the pipelines the
 /// whole spans make.
 fn warmSpanTails(self: *Model) !void {
-    const exact = mlx.engine.exactF32();
+    const exact = api.engine.exactF32();
     defer exact.end();
     // The gate reads the attention norm's rows in f32, W_o the gated rows narrow (`fwd.linearInput`).
     // Deduplicate by `(in, out, packed_n, dtype)` so identical geometries across 64 layers warm once instead of 64x.
-    const TailKey = struct { in_dim: c_int, out_dim: c_int, packed_n: c_int, dtype: mlx.mlx_dtype };
+    const TailKey = struct { in_dim: c_int, out_dim: c_int, packed_n: c_int, dtype: api.Dtype };
     var seen_tails: [64]TailKey = undefined;
     var seen_tail_n: usize = 0;
     var warmed_kv_a = false;
     for (self.layers[0..self.config.layers]) |*layer| {
-        for ([_]struct { fwd.Lin, mlx.mlx_dtype }{ .{ layer.attn.gate, .float32 }, .{ layer.attn.o, .bfloat16 } }) |pair| {
+        for ([_]struct { fwd.Lin, api.Dtype }{ .{ layer.attn.gate, .float32 }, .{ layer.attn.o, .bfloat16 } }) |pair| {
             if (pair[0].stq) |bank| {
-                const sh = mlx.getShape(bank.w);
+                const sh = api.getShape(bank.w);
                 const key: TailKey = .{ .in_dim = bank.inDim(), .out_dim = bank.outDim(), .packed_n = if (sh.len > 0) sh[sh.len - 1] else 0, .dtype = pair[1] };
                 var dup = false;
                 for (seen_tails[0..seen_tail_n]) |s| if (std.meta.eql(s, key)) {
@@ -340,12 +331,11 @@ fn warmSpanTails(self: *Model) !void {
                     defer if (gscope) |sc| sc.end();
                     var o: Ops = .{ .s = self.s };
                     defer o.deinit();
-                    const x = try o.slot();
-                    try mlx.check(mlx.mlx_zeros(x, &[_]c_int{ rows, bank.inDim() }, 2, pair[1], self.s));
-                    try mlx.check(mlx.mlx_array_eval(try fwd.linearStored(&o, x.*, pair[0])));
+                    const x = try o.own(try api.zeros(&.{ rows, bank.inDim() }, pair[1]));
+                    try api.eval(try fwd.linearStored(&o, x, pair[0]));
                 }
-            } else if (mlx.mlx_array_dtype(pair[0].w) == .bfloat16) {
-                const ws = mlx.getShape(pair[0].w);
+            } else if (api.dtype(pair[0].w) == .bfloat16) {
+                const ws = api.getShape(pair[0].w);
                 const key: TailKey = .{ .in_dim = ws[1], .out_dim = ws[0], .packed_n = 0, .dtype = pair[1] };
                 var dup = false;
                 for (seen_tails[0..seen_tail_n]) |s| if (std.meta.eql(s, key)) {
@@ -362,31 +352,29 @@ fn warmSpanTails(self: *Model) !void {
                 while (rows <= fwd.verify_rows_max) : (rows += 1) {
                     var o: Ops = .{ .s = self.s };
                     defer o.deinit();
-                    const x = try o.slot();
-                    try mlx.check(mlx.mlx_zeros(x, &[_]c_int{ rows, in_dim }, 2, pair[1], self.s));
-                    if (!hy4_gemv.appliesStored(self.s, x.*, pair[0].w)) break;
-                    try mlx.check(mlx.mlx_array_eval(try fwd.linearStored(&o, x.*, pair[0])));
+                    const x = try o.own(try api.zeros(&.{ rows, in_dim }, pair[1]));
+                    if (!hy4_gemv.appliesStored(self.s, x, pair[0].w)) break;
+                    try api.eval(try fwd.linearStored(&o, x, pair[0]));
                 }
             }
         }
-        if (!warmed_kv_a and layer.attn.kv_a.stq == null and mlx.mlx_array_dtype(layer.attn.kv_a.w) == .bfloat16) {
+        if (!warmed_kv_a and layer.attn.kv_a.stq == null and api.dtype(layer.attn.kv_a.w) == .bfloat16) {
             warmed_kv_a = true;
-            const in_dim = mlx.getShape(layer.attn.kv_a.w)[1];
+            const in_dim = api.getShape(layer.attn.kv_a.w)[1];
             var rows: c_int = 1;
             while (rows <= fwd.verify_rows_max) : (rows += 1) {
                 var o: Ops = .{ .s = self.s };
                 defer o.deinit();
-                const x = try o.slot();
-                try mlx.check(mlx.mlx_zeros(x, &[_]c_int{ rows, in_dim }, 2, .float32, self.s));
-                if (!hy4_gemv.appliesStored(self.s, x.*, layer.attn.kv_a.w)) break;
-                try mlx.check(mlx.mlx_array_eval(try fwd.linearStored(&o, x.*, layer.attn.kv_a)));
+                const x = try o.own(try api.zeros(&.{ rows, in_dim }, .float32));
+                if (!hy4_gemv.appliesStored(self.s, x, layer.attn.kv_a.w)) break;
+                try api.eval(try fwd.linearStored(&o, x, layer.attn.kv_a));
             }
         }
     }
     // Multi-span gated attention writes (prepared STQ and unprepared dense/BF16 tails) and short-tail ring/sparse
     // attention pipelines, made at load as follow-up chunks with unaligned remainders take them.
-    if (mlx.engine.isStream(self.s)) {
-        const GatedKey = struct { h: c_int, nope: c_int, v: c_int, latent: c_int, o_in_dt: mlx.mlx_dtype, gate_dt: mlx.mlx_dtype, suh_dt: ?mlx.mlx_dtype };
+    if (api.isStream(self.s)) {
+        const GatedKey = struct { h: c_int, nope: c_int, v: c_int, latent: c_int, o_in_dt: api.Dtype, gate_dt: api.Dtype, suh_dt: ?api.Dtype };
         const RingKey = struct { h: c_int, latent: c_int, rope: c_int, n: c_int, sparse: bool };
         var seen_gated: [16]GatedKey = undefined;
         var seen_gated_n: usize = 0;
@@ -403,17 +391,16 @@ fn warmSpanTails(self: *Model) !void {
                     if (!hy4_absorb.applies(self.s, layer.attn.kv_b, ag, rows)) break;
                     var o: Ops = .{ .s = self.s };
                     defer o.deinit();
-                    const u = try o.slot();
-                    try mlx.check(mlx.mlx_zeros(u, &[_]c_int{ ag.heads, rows, ag.latent }, 3, .float32, self.s));
-                    const out = try o.own(try hy4_absorb.valueOut(self.s, u.*, layer.attn.kv_b, ag));
-                    try mlx.check(mlx.mlx_array_eval(out));
+                    const u = try o.own(try api.zeros(&.{ ag.heads, rows, ag.latent }, .float32));
+                    const out = try o.own(try hy4_absorb.valueOut(self.s, u, layer.attn.kv_b, ag));
+                    try api.eval(out);
                 }
             }
             const h = layer.geometry.heads;
             const v = layer.geometry.v;
             const o_in_dt = fwd.linearInputDtype(layer.attn.o);
-            const gate_dt: mlx.mlx_dtype = if (layer.attn.gate.stq == null and mlx.mlx_array_dtype(layer.attn.gate.w) == .float32) .float32 else .bfloat16;
-            const suh_dt: ?mlx.mlx_dtype = if (layer.attn.o.stq) |bank| mlx.mlx_array_dtype(bank.suh) else null;
+            const gate_dt: api.Dtype = if (layer.attn.gate.stq == null and api.dtype(layer.attn.gate.w) == .float32) .float32 else .bfloat16;
+            const suh_dt: ?api.Dtype = if (layer.attn.o.stq) |bank| api.dtype(bank.suh) else null;
             const gkey: GatedKey = .{ .h = h, .nope = layer.geometry.nope, .v = v, .latent = layer.geometry.latent, .o_in_dt = o_in_dt, .gate_dt = gate_dt, .suh_dt = suh_dt };
             var gdup = false;
             for (seen_gated[0..seen_gated_n]) |sg| if (std.meta.eql(sg, gkey)) {
@@ -433,17 +420,17 @@ fn warmSpanTails(self: *Model) !void {
                     const u = try o.zeros(&.{ h, 1, v }, .float32);
                     const g = try o.zeros(&.{ 1, h * v }, gate_dt);
                     const dst = try o.slot();
-                    try mlx.check(mlx.engine.freshArray(dst, &.{ 1, h * v }, o_in_dt));
+                    try api.check(api.engine.freshArray(dst, &.{ 1, h * v }, o_in_dt));
                     if (hy4_chain.gatedIntoApplies(self.s, u, g, dst.*)) {
                         try hy4_chain.gatedInto(self.s, u, g, dst.*, 0);
-                        try mlx.check(mlx.mlx_array_eval(dst.*));
+                        try api.eval(dst.*);
                     }
                     if (layer.attn.o.stq) |bank| if (@rem(h * v, 128) == 0) {
                         const dst_p = try o.slot();
-                        try mlx.check(mlx.engine.freshArray(dst_p, &.{ 1, h * v }, .float16));
+                        try api.check(api.engine.freshArray(dst_p, &.{ 1, h * v }, .float16));
                         if (hy4_chain.gatedPreparedIntoApplies(self.s, u, g, bank.suh, dst_p.*)) {
                             try hy4_chain.gatedPreparedInto(self.s, u, g, bank.suh, dst_p.*, 0);
-                            try mlx.check(mlx.mlx_array_eval(dst_p.*));
+                            try api.eval(dst_p.*);
                         }
                     };
                 }
@@ -455,21 +442,21 @@ fn warmSpanTails(self: *Model) !void {
                     const uw = try ow.zeros(&.{ h, wrows, ag.latent }, .float32);
                     const gw = try ow.zeros(&.{ wrows, h * v }, gate_dt);
                     const dstw = try ow.slot();
-                    try mlx.check(mlx.engine.freshArray(dstw, &.{ wrows, h * v }, o_in_dt));
+                    try api.check(api.engine.freshArray(dstw, &.{ wrows, h * v }, o_in_dt));
                     if (hy4_absorb.wideSgGatedApplies(self.s, uw, layer.attn.kv_b, ag, gw, dstw.*)) {
                         try hy4_absorb.valueOutWideSgGatedInto(self.s, uw, layer.attn.kv_b, ag, gw, dstw.*, 0);
-                        try mlx.check(mlx.mlx_array_eval(dstw.*));
+                        try api.eval(dstw.*);
                     }
                     if (hy4_absorb.wideSgGatedApplies(self.s, uw, layer.attn.kv_b, ag, gw, null)) {
                         const out = try ow.own(try hy4_absorb.valueOutWideSgGated(self.s, uw, layer.attn.kv_b, ag, gw));
-                        try mlx.check(mlx.mlx_array_eval(out));
+                        try api.eval(out);
                     }
                     if (layer.attn.o.stq) |bank| if (@rem(h * v, 128) == 0) {
                         const dst_pw = try ow.slot();
-                        try mlx.check(mlx.engine.freshArray(dst_pw, &.{ wrows, h * v }, .float16));
+                        try api.check(api.engine.freshArray(dst_pw, &.{ wrows, h * v }, .float16));
                         if (hy4_absorb.wideSgPreparedIntoApplies(self.s, uw, layer.attn.kv_b, ag, gw, bank.suh, dst_pw.*)) {
                             try hy4_absorb.valueOutWideSgPreparedInto(self.s, uw, layer.attn.kv_b, ag, gw, bank.suh, dst_pw.*, 0);
-                            try mlx.check(mlx.mlx_array_eval(dst_pw.*));
+                            try api.eval(dst_pw.*);
                         }
                     };
                 }
@@ -503,7 +490,7 @@ fn warmSpanTails(self: *Model) !void {
                         const c_win = try o.zeros(&.{ r_n + t_tail - 1, layer.geometry.latent }, .float32);
                         const pe_win = try o.zeros(&.{ r_n + t_tail - 1, layer.geometry.rope }, .bfloat16);
                         const u = try fwd.causalLatent(&o, ql, qp, c_win, pe_win, layer.attn, layer.geometry, .{ .causal = .{ .p0 = r_n - 1, .window = r_n, .ring_p0 = r_n } });
-                        try mlx.check(mlx.mlx_array_eval(u));
+                        try api.eval(u);
                     } else if (hy4_chain.steelScoresGroupsFits(h, r_n, layer.geometry.latent, layer.geometry.rope) and hy4_chain.steelValuesGroupsFits(h, r_n, layer.geometry.latent)) {
                         var o: Ops = .{ .s = self.s };
                         defer o.deinit();
@@ -514,7 +501,7 @@ fn warmSpanTails(self: *Model) !void {
                         const pe_g = try o.zeros(&.{ t_tail * r_n, layer.geometry.rope }, .bfloat16);
                         const keep = try o.zeros(&.{ t_tail, r_n }, .bool_);
                         const u = try fwd.rowsLatent(&o, ql, qp, c_g, pe_g, keep, layer.attn, layer.geometry);
-                        try mlx.check(mlx.mlx_array_eval(u));
+                        try api.eval(u);
                     }
                 }
             }
@@ -531,9 +518,8 @@ fn warmSpanTails(self: *Model) !void {
                 defer if (gscope) |sc| sc.end();
                 var o: Ops = .{ .s = self.s };
                 defer o.deinit();
-                const x = try o.slot();
-                try mlx.check(mlx.mlx_zeros(x, &[_]c_int{ rows, bank.inDim() }, 2, .float32, self.s));
-                try mlx.check(mlx.mlx_array_eval(try hy4_stq.applyWith(&o, x.*, bank, nax)));
+                const x = try o.own(try api.zeros(&.{ rows, bank.inDim() }, .float32));
+                try api.eval(try hy4_stq.applyWith(&o, x, bank, nax));
             }
         }
     }

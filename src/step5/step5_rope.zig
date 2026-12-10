@@ -7,8 +7,8 @@
 //! - NeoX half-split pairs `(d, d + half)` for `d in 0..half-1` (`half = rotary_span / 2`); dims `[2*half .. head_dim)` pass through untouched.
 //! - Rotation: `rot0 = bf16(v0 * cos - v1 * sin)`, `rot1 = bf16(v0 * sin + v1 * cos)`.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
-const Arr = mlx.mlx_array;
+const api = @import("../tensor/api.zig");
+const Arr = api.Arr;
 const Kcfg = @import("step5_norm.zig").Kcfg;
 
 pub const RopeScaling = struct {
@@ -49,7 +49,7 @@ pub fn computeInvFreq(gpa: std.mem.Allocator, rotary_span: usize, theta: f64, sc
 pub fn buildInvFreqArray(gpa: std.mem.Allocator, rotary_span: usize, theta: f64, scaling: ?RopeScaling) !Arr {
     const vals = try computeInvFreq(gpa, rotary_span, theta, scaling);
     defer gpa.free(vals);
-    return mlx.newData(vals.ptr, &.{@intCast(vals.len)}, .float32);
+    return api.newData(vals.ptr, &.{@intCast(vals.len)}, .float32);
 }
 
 // ── Fused Packed QKV Split + QK-Norm + NeoX Partial RoPE (`sushi_step5_qknorm_rope`) ─────────────
@@ -110,18 +110,11 @@ pub const qknorm_rope_source: [:0]const u8 =
     \\}
 ;
 
-var qknorm_rope_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var qknorm_rope_kernel: ?api.Kernel = null;
 
-fn getQkNormRopeKernel() !mlx.mlx_fast_metal_kernel {
+fn getQkNormRopeKernel() !api.Kernel {
     if (qknorm_rope_kernel) |k| return k;
-    const ins = [_][*:0]const u8{ "qkv", "q_w", "k_w", "inv_freq", "pos" };
-    const outs = [_][*:0]const u8{ "q_out", "k_out", "v_out" };
-    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_string_free(iv);
-    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new("sushi_step5_qknorm_rope", iv, ov, qknorm_rope_source, "", true, false);
-    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    const k = try api.createKernel("sushi_step5_qknorm_rope", &.{ "qkv", "q_w", "k_w", "inv_freq", "pos" }, &.{ "q_out", "k_out", "v_out" }, qknorm_rope_source, "", true, false);
     qknorm_rope_kernel = k;
     return k;
 }
@@ -130,19 +123,19 @@ const QkKey = struct { t: c_int, hq: c_int, hkv: c_int, d: c_int, half: c_int, e
 var qk_cfgs: Kcfg.Cache(QkKey) = .{};
 
 fn buildQk(k: QkKey) !Kcfg.Config {
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ k.t, k.hq, k.d }, 3, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ k.t, k.hkv, k.d }, 3, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ k.t, k.hkv, k.d }, 3, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, (k.hq + 2 * k.hkv) * 64, k.t, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 64, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "HQ", k.hq));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "HKV", k.hkv));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "D", k.d));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "HALF", k.half));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "EPS", k.eps));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "PER_ROW", k.per_row));
+    const cfg = try api.newKernelConfig();
+    errdefer api.freeKernelConfig(cfg);
+    try cfg.addOutput(&.{ k.t, k.hq, k.d }, .bfloat16);
+    try cfg.addOutput(&.{ k.t, k.hkv, k.d }, .bfloat16);
+    try cfg.addOutput(&.{ k.t, k.hkv, k.d }, .bfloat16);
+    cfg.grid = .{ (k.hq + 2 * k.hkv) * 64, k.t, 1 };
+    cfg.group = .{ 64, 1, 1 };
+    try cfg.addTemplate("HQ", .{ .int = k.hq });
+    try cfg.addTemplate("HKV", .{ .int = k.hkv });
+    try cfg.addTemplate("D", .{ .int = k.d });
+    try cfg.addTemplate("HALF", .{ .int = k.half });
+    try cfg.addTemplate("EPS", .{ .int = k.eps });
+    try cfg.addTemplate("PER_ROW", .{ .boolean = k.per_row });
     return cfg;
 }
 
@@ -150,7 +143,7 @@ pub const QkvOut = struct { q: Arr, k: Arr, v: Arr };
 
 /// Fused packed QKV split + per-head `Step5RMSNorm` (`1 + w`) + BF16 barrier + partial NeoX RoPE + V copy.
 pub fn qknormRope(
-    s: mlx.mlx_stream,
+    s: api.Stream,
     qkv: Arr,
     q_w: Arr,
     k_w: Arr,
@@ -167,7 +160,7 @@ pub fn qknormRope(
 }
 
 pub fn qknormRopePerRow(
-    s: mlx.mlx_stream,
+    s: api.Stream,
     qkv: Arr,
     q_w: Arr,
     k_w: Arr,
@@ -183,7 +176,7 @@ pub fn qknormRopePerRow(
 }
 
 fn qknormRopeWith(
-    s: mlx.mlx_stream,
+    _: api.Stream,
     qkv: Arr,
     q_w: Arr,
     k_w: Arr,
@@ -196,7 +189,7 @@ fn qknormRopeWith(
     eps: f32,
     per_row: bool,
 ) !QkvOut {
-    const sh = mlx.getShape(qkv);
+    const sh = api.getShape(qkv);
     if (d <= 0 or d > max_head_dim or 2 * half > d) return error.Step5RopeShape;
     if (per_row and positions.len != @as(usize, @intCast(sh[0]))) return error.Step5RopePositionsLen;
     const kern = try getQkNormRopeKernel();
@@ -209,24 +202,10 @@ fn qknormRopeWith(
         .eps = Kcfg.bits(eps),
         .per_row = per_row,
     }, buildQk);
-    const pos = try mlx.newData(positions.ptr, &.{@intCast(positions.len)}, .int32);
-    defer _ = mlx.mlx_array_free(pos);
-    const ins = [_]Arr{ qkv, q_w, k_w, inv_freq, pos };
-    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_array_free(iv);
-    var ov = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, s));
-    var q_out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(q_out);
-    try mlx.check(mlx.mlx_vector_array_get(&q_out, ov, 0));
-    var k_out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(k_out);
-    try mlx.check(mlx.mlx_vector_array_get(&k_out, ov, 1));
-    var v_out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(v_out);
-    try mlx.check(mlx.mlx_vector_array_get(&v_out, ov, 2));
-    return .{ .q = q_out, .k = k_out, .v = v_out };
+    const pos = try api.newData(positions.ptr, &.{@intCast(positions.len)}, .int32);
+    defer api.free(pos);
+    const out = try api.launch3(kern, &.{ qkv, q_w, k_w, inv_freq, pos }, cfg);
+    return .{ .q = out[0], .k = out[1], .v = out[2] };
 }
 
 // ── Separate Head Norm + NeoX Partial RoPE (`sushi_step5_head_norm_rope`) ────────────────────────
@@ -272,18 +251,11 @@ pub const head_norm_rope_source: [:0]const u8 =
     \\}
 ;
 
-var head_nr_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var head_nr_kernel: ?api.Kernel = null;
 
-fn getHeadNrKernel() !mlx.mlx_fast_metal_kernel {
+fn getHeadNrKernel() !api.Kernel {
     if (head_nr_kernel) |k| return k;
-    const ins = [_][*:0]const u8{ "x", "nw", "inv_freq", "pos" };
-    const outs = [_][*:0]const u8{"out"};
-    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_string_free(iv);
-    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new("sushi_step5_head_norm_rope", iv, ov, head_norm_rope_source, "", true, false);
-    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    const k = try api.createKernel("sushi_step5_head_norm_rope", &.{ "x", "nw", "inv_freq", "pos" }, &.{"out"}, head_norm_rope_source, "", true, false);
     head_nr_kernel = k;
     return k;
 }
@@ -292,21 +264,21 @@ const HeadNrKey = struct { t: c_int, nh: c_int, d: c_int, half: c_int, eps: c_in
 var head_nr_cfgs: Kcfg.Cache(HeadNrKey) = .{};
 
 fn buildHeadNr(k: HeadNrKey) !Kcfg.Config {
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ k.t, k.nh, k.d }, 3, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, k.nh * 64, k.t, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 64, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NH", k.nh));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "D", k.d));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "HALF", k.half));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "EPS", k.eps));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "PER_ROW", k.per_row));
+    const cfg = try api.newKernelConfig();
+    errdefer api.freeKernelConfig(cfg);
+    try cfg.addOutput(&.{ k.t, k.nh, k.d }, .bfloat16);
+    cfg.grid = .{ k.nh * 64, k.t, 1 };
+    cfg.group = .{ 64, 1, 1 };
+    try cfg.addTemplate("NH", .{ .int = k.nh });
+    try cfg.addTemplate("D", .{ .int = k.d });
+    try cfg.addTemplate("HALF", .{ .int = k.half });
+    try cfg.addTemplate("EPS", .{ .int = k.eps });
+    try cfg.addTemplate("PER_ROW", .{ .boolean = k.per_row });
     return cfg;
 }
 
-pub fn headNormRope(s: mlx.mlx_stream, x: Arr, nw: Arr, inv_freq: Arr, positions: []const c_int, per_row: bool, nh: c_int, d: c_int, half: c_int, eps: f32) !Arr {
-    const sh = mlx.getShape(x);
+pub fn headNormRope(_: api.Stream, x: Arr, nw: Arr, inv_freq: Arr, positions: []const c_int, per_row: bool, nh: c_int, d: c_int, half: c_int, eps: f32) !Arr {
+    const sh = api.getShape(x);
     if (d <= 0 or d > max_head_dim or 2 * half > d) return error.Step5RopeShape;
     const kern = try getHeadNrKernel();
     const cfg = try head_nr_cfgs.get(.{
@@ -317,18 +289,9 @@ pub fn headNormRope(s: mlx.mlx_stream, x: Arr, nw: Arr, inv_freq: Arr, positions
         .eps = Kcfg.bits(eps),
         .per_row = per_row,
     }, buildHeadNr);
-    const pos = try mlx.newData(positions.ptr, &.{@intCast(positions.len)}, .int32);
-    defer _ = mlx.mlx_array_free(pos);
-    const ins = [_]Arr{ x, nw, inv_freq, pos };
-    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_array_free(iv);
-    var ov = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, s));
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
-    return out;
+    const pos = try api.newData(positions.ptr, &.{@intCast(positions.len)}, .int32);
+    defer api.free(pos);
+    return api.launch1(kern, &.{ x, nw, inv_freq, pos }, cfg);
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────────────────────────
@@ -343,9 +306,10 @@ fn bf16Round(x: f32) f32 {
 }
 
 test "step5 rope: packed QK-Norm + NeoX partial RoPE matches f64 reference for both sliding (192/192) and full (64/192)" {
-    try mlx.requireGpu();
-    const s = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(s);
+    try api.requireGpu();
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
 
     const t: usize = 3;
     const hq: usize = 4;
@@ -362,39 +326,36 @@ test "step5 rope: packed QK-Norm + NeoX partial RoPE matches f64 reference for b
     for (&qw_f) |*v| v.* = @floatCast(rnd.floatNorm(f64) * 0.2);
     for (&kw_f) |*v| v.* = @floatCast(rnd.floatNorm(f64) * 0.2);
 
-    const qkv_f32 = try mlx.newData(&qkv_f, &.{ @intCast(t), @intCast(total_h * d) }, .float32);
-    defer _ = mlx.mlx_array_free(qkv_f32);
-    var qkv = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(qkv);
-    try mlx.check(mlx.mlx_astype(&qkv, qkv_f32, .bfloat16, s));
-    const qw = try mlx.newData(&qw_f, &.{@intCast(d)}, .float32);
-    defer _ = mlx.mlx_array_free(qw);
-    const kw = try mlx.newData(&kw_f, &.{@intCast(d)}, .float32);
-    defer _ = mlx.mlx_array_free(kw);
+    const qkv_f32 = try api.newData(&qkv_f, &.{ @intCast(t), @intCast(total_h * d) }, .float32);
+    defer api.free(qkv_f32);
+    const qkv = try api.astype(qkv_f32, .bfloat16);
+    defer api.free(qkv);
+    const qw = try api.newData(&qw_f, &.{@intCast(d)}, .float32);
+    defer api.free(qw);
+    const kw = try api.newData(&kw_f, &.{@intCast(d)}, .float32);
+    defer api.free(kw);
 
     for ([_]struct { span: usize, theta: f64 }{ .{ .span = 192, .theta = 10000.0 }, .{ .span = 64, .theta = 10000000.0 } }) |cfg| {
         const inv = try computeInvFreq(testing.allocator, cfg.span, cfg.theta, .{});
         defer testing.allocator.free(inv);
-        const inv_arr = try mlx.newData(inv.ptr, &.{@intCast(inv.len)}, .float32);
-        defer _ = mlx.mlx_array_free(inv_arr);
+        const inv_arr = try api.newData(inv.ptr, &.{@intCast(inv.len)}, .float32);
+        defer api.free(inv_arr);
 
         const pos0: c_int = 37;
         const out = try qknormRope(s, qkv, qw, kw, inv_arr, pos0, hq, hkv, d, @intCast(cfg.span / 2), 1e-5);
         defer {
-            _ = mlx.mlx_array_free(out.q);
-            _ = mlx.mlx_array_free(out.k);
-            _ = mlx.mlx_array_free(out.v);
+            api.free(out.q);
+            api.free(out.k);
+            api.free(out.v);
         }
-        var qf = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(qf);
-        try mlx.check(mlx.mlx_astype(&qf, out.q, .float32, s));
-        var vf = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(vf);
-        try mlx.check(mlx.mlx_astype(&vf, out.v, .float32, s));
-        try mlx.check(mlx.mlx_array_eval(qf));
-        try mlx.check(mlx.mlx_array_eval(vf));
-        const q_got = (mlx.mlx_array_data_float32(qf) orelse return error.HostRead)[0 .. t * hq * d];
-        const v_got = (mlx.mlx_array_data_float32(vf) orelse return error.HostRead)[0 .. t * hkv * d];
+        const qf = try api.astype(out.q, .float32);
+        defer api.free(qf);
+        const vf = try api.astype(out.v, .float32);
+        defer api.free(vf);
+        try api.eval(qf);
+        try api.eval(vf);
+        const q_got = (try api.data(f32, qf))[0 .. t * hq * d];
+        const v_got = (try api.data(f32, vf))[0 .. t * hkv * d];
 
         // Verify V is bit-exact copy
         for (0..t) |ti| for (0..hkv) |hi| for (0..d) |ci| {

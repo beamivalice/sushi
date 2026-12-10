@@ -4,13 +4,13 @@
 //! rows; it keeps no KV of its own. The forward is the released drafter's training code, Tencent AngelSpec at
 //! 0505773a (Apache-2.0; NOTICE). A drafter changes how fast the target speaks, never what it says.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
 const model_weights = @import("../model_weights.zig");
 const fwd = @import("hy4_forward.zig");
 const hy4_model = @import("hy4_model.zig");
 const sushi_log = @import("../log.zig");
-const Arr = mlx.mlx_array;
+const Arr = api.Arr;
 const Model = hy4_model.Model;
 
 const Layer = struct {
@@ -133,14 +133,12 @@ pub const Drafter = struct {
         const out = try self.forwardBlockFor(&o, m, t1, n_draft, false);
         const best = try o.contiguous(try o.cast(out.best, .uint32));
         const conf = try o.contiguous(try o.cast(out.conf, .float32));
-        const vec = mlx.mlx_vector_array_new_data(&[_]Arr{ best, conf }, 2);
-        defer _ = mlx.mlx_vector_array_free(vec);
-        try mlx.check(mlx.mlx_eval(vec));
+        try api.evalAll(&.{ best, conf });
         const ids = try self.gpa.alloc(u32, n_draft + 1);
         errdefer self.gpa.free(ids);
         ids[0] = t1;
         // The block's draft and confidence are its results: they steer the round that reads them, not the block.
-        return hostDraft(self.gpa, ids, (try mlx.hostResult(u32, best, @intCast(m.config.vocab))).ptr, (try mlx.hostResult(f32, conf, null)).ptr);
+        return hostDraft(self.gpa, ids, (try api.hostResult(u32, best, @intCast(m.config.vocab))).ptr, (try api.hostResult(f32, conf, null)).ptr);
     }
 
     /// One block's outputs in `o`, a draft slot a row: its logits [draft, vocab] f32, its confidence [draft] in (0, 1)
@@ -163,13 +161,13 @@ pub const Drafter = struct {
         ids[0] = t1;
         @memset(ids[1..], c.dfly.mask_id);
         const dim: c_int = @intCast(c.dim);
-        var x: Arr = mlx.mlx_array_new();
+        var x: Arr = api.empty();
         defer if (x.ctx != null) {
-            _ = mlx.mlx_array_free(x);
+            api.free(x);
         };
-        var prev_e: Arr = mlx.mlx_array_new();
+        var prev_e: Arr = api.empty();
         defer if (prev_e.ctx != null) {
-            _ = mlx.mlx_array_free(prev_e);
+            api.free(prev_e);
         };
         {
             var init_o: Ops = .{ .s = o.s };
@@ -192,7 +190,7 @@ pub const Drafter = struct {
             const shared = try m.sharedRows(&ol, ly.target);
             const keys_c = try ol.concat(&.{ shared.c, pr.c }, 0);
             const keys_pe = try ol.concat(&.{ shared.k_pe, pr.k_pe }, 0);
-            const mask = try blockMask(&ol, t, mlx.getShape(shared.c)[0], shared.keep);
+            const mask = try blockMask(&ol, t, api.getShape(shared.c)[0], shared.keep);
             const attn_y = if (need_logits)
                 try fwd.attend(&ol, a, pr.q, keys_c, keys_pe, ly.attn, ly.geometry, mask, null)
             else
@@ -200,12 +198,12 @@ pub const Drafter = struct {
             const x1 = try ol.binary(.add, x, attn_y);
             const x2 = try ol.binary(.add, x1, try fwd.swiglu(&ol, try fwd.norm(&ol, x1, ly.post_norm, c.eps), ly.mlp, null));
             const next_x = try ol.result(x2);
-            _ = mlx.mlx_array_free(x);
+            api.free(x);
             x = next_x;
         }
         const hf = try fwd.norm(o, try o.slice(x, 0, 1, t), self.final_norm, c.eps); // the mask slots
-        _ = mlx.mlx_array_free(x);
-        x = mlx.mlx_array_new();
+        api.free(x);
+        x = api.empty();
         // The hidden correction's served chain (AngelSpec `_served_draft_chain`), one slot after another: slot j's
         // hidden plus `down(silu(gate·z) ⊙ up·z)`, `z = [hidden_norm(h_j) ; embed_norm(E(prev))]`, where prev is the
         // anchor for the first slot and the slot before's draft after it. The head and the confidence read the result.
@@ -219,24 +217,23 @@ pub const Drafter = struct {
             const z = try os.concat(&.{ try fwd.norm(&os, hj, self.hidden_norm, c.eps), try fwd.norm(&os, prev_e, self.embed_norm, c.eps) }, 1);
             const hc = try os.binary(.add, hj, try fwd.swiglu(&os, z, self.correction, null));
             const logits = try m.lmHead(&os, hc);
-            const am = try os.slot();
-            try mlx.check(mlx.mlx_argmax_axis(am, logits, 1, false, os.s));
-            const best = try os.contiguous(try os.cast(am.*, .uint32));
+            const am = try os.own(try api.argmaxAxis(logits, 1, false));
+            const best = try os.contiguous(try os.cast(am, .uint32));
             const conf = try os.unary(.sigmoid, try os.binary(.add, try fwd.linearF32(&os, hc, self.conf_w), try os.cast(self.conf_b, .float32)));
             if (need_logits) parts[j] = try o.own(try os.result(logits));
             parts[n_draft + j] = try o.own(try os.result(conf));
             parts[2 * n_draft + j] = try o.own(try os.result(best));
             if (j + 1 < n_draft) {
                 const next_e = try os.result(try embedRowId(&os, m, best));
-                _ = mlx.mlx_array_free(prev_e);
+                api.free(prev_e);
                 prev_e = next_e;
             } else {
-                _ = mlx.mlx_array_free(prev_e);
-                prev_e = mlx.mlx_array_new();
+                api.free(prev_e);
+                prev_e = api.empty();
             }
         }
         return .{
-            .logits = if (need_logits) try o.concat(parts[0..n_draft], 0) else mlx.mlx_array_new(),
+            .logits = if (need_logits) try o.concat(parts[0..n_draft], 0) else api.empty(),
             .conf = try o.reshape(try o.concat(parts[n_draft .. 2 * n_draft], 0), &.{t - 1}),
             .best = try o.concat(parts[2 * n_draft ..], 0),
         };
@@ -284,13 +281,13 @@ pub const Drafter = struct {
             for (0..tu) |k| flat_pos[i * tu + k] = p0 + @as(c_int, @intCast(k));
         }
 
-        var x: Arr = mlx.mlx_array_new();
+        var x: Arr = api.empty();
         defer if (x.ctx != null) {
-            _ = mlx.mlx_array_free(x);
+            api.free(x);
         };
-        var prev_e: Arr = mlx.mlx_array_new();
+        var prev_e: Arr = api.empty();
         defer if (prev_e.ctx != null) {
-            _ = mlx.mlx_array_free(prev_e);
+            api.free(prev_e);
         };
         {
             var init_o: Ops = .{ .s = o.s };
@@ -341,7 +338,7 @@ pub const Drafter = struct {
                     const shared = try m.sharedRows(&sl, ly.target);
                     const keys_c = try sl.concat(&.{ shared.c, try sl.slice(pr.c, 0, r0, r1) }, 0);
                     const keys_pe = try sl.concat(&.{ shared.k_pe, try sl.slice(pr.k_pe, 0, r0, r1) }, 0);
-                    const mask = try blockMask(&sl, t, mlx.getShape(shared.c)[0], shared.keep);
+                    const mask = try blockMask(&sl, t, api.getShape(shared.c)[0], shared.keep);
                     const q_i = try sl.slice(pr.q_full.?, 1, r0, r1);
                     const q_raw_i = if (pr.q_raw) |qr| try sl.slice(qr, 1, r0, r1) else null;
                     const gate_i = try sl.slice(gate_all, 0, r0, r1);
@@ -353,7 +350,7 @@ pub const Drafter = struct {
             const x1 = try ol.binary(.add, x, attn_out);
             const x2 = try ol.binary(.add, x1, try fwd.swiglu(&ol, try fwd.norm(&ol, x1, ly.post_norm, c.eps), ly.mlp, null));
             const next_x = try ol.result(x2);
-            _ = mlx.mlx_array_free(x);
+            api.free(x);
             x = next_x;
         }
 
@@ -366,8 +363,8 @@ pub const Drafter = struct {
             const masks_t = try mo.contiguous(try mo.transpose(masks_only, &.{ 1, 0, 2 }));
             break :blk try o.own(try mo.result(try fwd.norm(&mo, try mo.reshape(masks_t, &.{ @intCast(n_use * n), dim }), self.final_norm, c.eps)));
         };
-        _ = mlx.mlx_array_free(x);
-        x = mlx.mlx_array_new();
+        api.free(x);
+        x = api.empty();
 
         var best_steps: [max_probe_slots]Arr = undefined;
         var conf_steps: [max_probe_slots]Arr = undefined;
@@ -380,29 +377,26 @@ pub const Drafter = struct {
             const z = try os.concat(&.{ try fwd.norm(&os, hj, self.hidden_norm, c.eps), try fwd.norm(&os, prev_e, self.embed_norm, c.eps) }, 1);
             const hc = try os.binary(.add, hj, try fwd.swiglu(&os, z, self.correction, null));
             const logits = try m.lmHead(&os, hc);
-            const am = try os.slot();
-            try mlx.check(mlx.mlx_argmax_axis(am, logits, 1, false, os.s));
-            const best = try os.contiguous(try os.cast(am.*, .uint32));
+            const am = try os.own(try api.argmaxAxis(logits, 1, false));
+            const best = try os.contiguous(try os.cast(am, .uint32));
             const conf = try os.reshape(try os.unary(.sigmoid, try os.binary(.add, try fwd.linearF32(&os, hc, self.conf_w), try os.cast(self.conf_b, .float32))), &.{@intCast(n)});
             best_steps[j] = try o.own(try os.result(best));
             conf_steps[j] = try o.own(try os.result(conf));
             if (j + 1 < n_use) {
                 const next_e = try os.result(try embedRowIds(&os, m, best, n));
-                _ = mlx.mlx_array_free(prev_e);
+                api.free(prev_e);
                 prev_e = next_e;
             } else {
-                _ = mlx.mlx_array_free(prev_e);
-                prev_e = mlx.mlx_array_new();
+                api.free(prev_e);
+                prev_e = api.empty();
             }
         }
 
         const all_best = try o.contiguous(try o.concat(best_steps[0..n_use], 0));
         const all_conf = try o.contiguous(try o.concat(conf_steps[0..n_use], 0));
-        const vec = mlx.mlx_vector_array_new_data(&[_]Arr{ all_best, all_conf }, 2);
-        defer _ = mlx.mlx_vector_array_free(vec);
-        try mlx.check(mlx.mlx_eval(vec));
-        const best_host = try mlx.hostResult(u32, all_best, @intCast(c.vocab));
-        const conf_host = try mlx.hostResult(f32, all_conf, null);
+        try api.evalAll(&.{ all_best, all_conf });
+        const best_host = try api.hostResult(u32, all_best, @intCast(c.vocab));
+        const conf_host = try api.hostResult(f32, all_conf, null);
 
         var made: usize = 0;
         errdefer for (out_drafts[0..made]) |*d| d.deinit();
@@ -470,9 +464,9 @@ pub const Tally = struct {
         for (0..slots) |k| {
             const reached: f64 = @floatFromInt(@max(self.reached[k], 1));
             sushi_log.info("[dfly-probe] {s} slot {d}: accepted {d:.3} given the slots before ({d}/{d}), matched alone {d:.3}, confidence {d:.3}\n", .{
-                label,                                                     k + 1,
-                @as(f64, @floatFromInt(self.accepted[k])) / reached,      self.accepted[k],
-                self.reached[k],                                           @as(f64, @floatFromInt(self.alone[k])) / blocks,
+                label,                                               k + 1,
+                @as(f64, @floatFromInt(self.accepted[k])) / reached, self.accepted[k],
+                self.reached[k],                                     @as(f64, @floatFromInt(self.alone[k])) / blocks,
                 self.conf[k] / blocks,
             });
         }
@@ -533,11 +527,10 @@ fn greedy(m: *Model, ids: []const u32) !u32 {
     if (m.experts) |e| e.beginForward();
     defer if (m.experts) |e| e.finishForward(ids.len);
     const logits = try o.own(try m.forwardReadout(ids, .last));
-    const am = try o.slot();
-    try mlx.check(mlx.mlx_argmax_axis(am, logits, 1, false, o.s));
-    const best = try o.contiguous(try o.cast(am.*, .uint32));
-    try mlx.check(mlx.mlx_array_eval(best));
-    return (mlx.mlx_array_data_uint32(best) orelse return error.HostRead)[0];
+    const am = try o.own(try api.argmaxAxis(logits, 1, false));
+    const best = try o.contiguous(try o.cast(am, .uint32));
+    try api.eval(best);
+    return (try api.data(u32, best))[0];
 }
 
 /// The embedding rows of `ids` [n, D] f32, as the target's first stream holds them.
@@ -549,8 +542,8 @@ fn embedRows(o: *Ops, m: *Model, ids: []const u32) !Arr {
 fn embedRowId(o: *Ops, m: *Model, id: Arr) !Arr {
     if (m.embed_gpu) |g| return o.own(try g.rowFromId(o.s, id));
     if (m.embed_gather) |_| {
-        try mlx.check(mlx.mlx_array_eval(id));
-        const host_id = (try mlx.hostResult(u32, id, @intCast(m.config.vocab)))[0];
+        try api.eval(id);
+        const host_id = (try api.hostResult(u32, id, @intCast(m.config.vocab)))[0];
         return embedRows(o, m, &.{host_id});
     }
     return o.cast(try o.take(m.embed, id, 0), .float32);
@@ -566,8 +559,8 @@ fn embedRowIds(o: *Ops, m: *Model, ids: Arr, n: usize) !Arr {
         return o.concat(parts[0..n], 0);
     }
     if (m.embed_gather) |_| {
-        try mlx.check(mlx.mlx_array_eval(ids));
-        const host_ptr = try mlx.hostResult(u32, ids, @intCast(m.config.vocab));
+        try api.eval(ids);
+        const host_ptr = try api.hostResult(u32, ids, @intCast(m.config.vocab));
         return embedRows(o, m, host_ptr[0..n]);
     }
     return o.cast(try o.take(m.embed, ids, 0), .float32);
@@ -576,7 +569,7 @@ fn embedRowIds(o: *Ops, m: *Model, ids: Arr, n: usize) !Arr {
 /// The block's mask [T, p0 + T] over the `p0` shared rows and the block: the shared rows the target read (`keep`), and
 /// the block causal within itself (the release trained with `dflash_causal_attn`).
 fn blockMask(o: *Ops, t: c_int, p0: c_int, keep: ?Arr) !Arr {
-    if (mlx.streamIsGpu(o.s) and t > 0 and p0 >= 0 and (keep == null or mlx.mlx_array_dtype(keep.?) == .bool_)) {
+    if (api.streamIsGpu(o.s) and t > 0 and p0 >= 0 and (keep == null or api.dtype(keep.?) == .bool_)) {
         const k_cont = if (keep) |k| try o.contiguous(k) else null;
         return o.own(try @import("hy4_chain.zig").blockMask(o.s, t, p0, k_cont));
     }

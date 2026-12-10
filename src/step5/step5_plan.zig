@@ -4,7 +4,7 @@
 //! envelope caching (`loadPlanEnvelope` / `saveEnvelope`), and discovers all served Metal pipelines dry
 //! (`makeWarmPipelines`) before seal.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const core = @import("../tensor/core.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
 const plan_trace = @import("../tensor/plan/plan_trace.zig");
@@ -215,10 +215,8 @@ fn recordSyncMtp(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, 
     m.own.kv = probe.kv;
     m.reset();
     defer m.reset();
-    var h_target = mlx.mlx_array_new();
-    defer if (h_target.ctx != null) {
-        _ = mlx.mlx_array_free(h_target);
-    };
+    var h_target = api.empty();
+    defer api.free(h_target);
     {
         var rec = plan.Recorder.begin(gpa);
         defer rec.deinit();
@@ -229,8 +227,7 @@ fn recordSyncMtp(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, 
         try m.dryState(probe.n, reach);
         const mtp_st = try m.ensureMtpState(&m.own, d.num_layers);
         try mtp_st.dryState(probe.mtp_pos, m.s);
-        const hsh = [_]c_int{ @intCast(probe.rows), @intCast(m.config.hidden_size) };
-        try mlx.check(mlx.mlx_zeros(&h_target, &hsh, 2, .float32, m.s));
+        h_target = try api.zeros(&.{ @intCast(probe.rows), @intCast(m.config.hidden_size) }, .float32);
     }
     var ids_buf: [4]u32 = undefined;
     spreadIds(&m.config, ids_buf[0..probe.rows], ids_kind);
@@ -300,7 +297,7 @@ fn recordDraftBatch(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usiz
         const scope = try GemmScope.begin();
         defer scope.end();
         var mtp_ptrs: [step5_mtp.max_batch_slots]*step5_mtp.MtpRequestState = undefined;
-        var h_targets: [step5_mtp.max_batch_slots]mlx.mlx_array = undefined;
+        var h_targets: [step5_mtp.max_batch_slots]api.Arr = undefined;
         for (0..n) |i| {
             mtp_ptrs[i] = &reqs[i].mtp_state;
             h_targets[i] = reqs[i].last_hidden.?;
@@ -622,7 +619,7 @@ const ExecSpec = struct {
     pub const RowsWidthErr = error.Step5RowsWidth;
     pub const PlanDataSteersErr = error.Step5PlanDataSteers;
     pub const force_keep_hidden_on_multi_group: bool = true;
-    pub const vision_image_dtype: mlx.mlx_dtype = .bfloat16;
+    pub const vision_image_dtype: api.Dtype = .bfloat16;
     pub const spreadIds = @import("step5_plan.zig").spreadIds;
 
     pub fn canSpliceVision(m: *const step5_model.Model) bool {
@@ -641,15 +638,15 @@ const ExecSpec = struct {
         return step5_model.Request.initServed(gpa, m.config, kv);
     }
 
-    pub fn extendRows(m: *step5_model.Model, segs: []const step5_model.Model.Seg) !mlx.mlx_array {
+    pub fn extendRows(m: *step5_model.Model, segs: []const step5_model.Model.Seg) !api.Arr {
         return m.extendRows(segs);
     }
 
-    pub fn extendGroups(m: *step5_model.Model, groups: []const step5_model.Model.Group) !mlx.mlx_array {
+    pub fn extendGroups(m: *step5_model.Model, groups: []const step5_model.Model.Group) !api.Arr {
         return m.extendGroups(groups);
     }
 
-    pub fn writeGroupBlock(m: *step5_model.Model, req: *step5_model.Request, joined: mlx.mlx_array, start: c_int, end: c_int, w_i: usize, s: mlx.mlx_stream) !mlx.mlx_array {
+    pub fn writeGroupBlock(m: *step5_model.Model, req: *step5_model.Request, joined: api.Arr, start: c_int, end: c_int, w_i: usize, s: api.Stream) !api.Arr {
         const cap_rows = @max(m.requestLogitsRows(), @as(c_int, @intCast(w_i)));
         return step5_model.writeGroupBlock(req, joined, start, end, cap_rows, s);
     }
@@ -1145,7 +1142,7 @@ pub fn runDraftBatch(
         }
     }
     var mtp_states: [step5_mtp.max_batch_slots]*step5_mtp.MtpRequestState = undefined;
-    var h_targets: [step5_mtp.max_batch_slots]mlx.mlx_array = undefined;
+    var h_targets: [step5_mtp.max_batch_slots]api.Arr = undefined;
     for (reqs, 0..) |r, i| {
         mtp_states[i] = try m.ensureMtpState(r, d.num_layers);
         h_targets[i] = r.last_hidden orelse (if (mtp_states[i].has_tail[0]) mtp_states[i].tail_h[0] else null) orelse return error.Step5MtpNoHandover;
@@ -1179,7 +1176,7 @@ pub fn runSyncCommitted(
     d: *const Drafter,
     mtp_st: *step5_mtp.MtpRequestState,
     ids: []const u32,
-    h_target: mlx.mlx_array,
+    h_target: api.Arr,
 ) !void {
     if (ids.len == 0 or mtp_st.num_layers == 0) return;
     const p = m.plans orelse return mtp_st.syncCommitted(d, m, ids, h_target);
@@ -1306,13 +1303,13 @@ pub const EnvelopeKeyInput = struct {
 
 fn linStqWidth(lin: fwd.Lin) u64 {
     const b = lin.stq orelse return 0;
-    const sh = mlx.getShape(b.w);
+    const sh = api.getShape(b.w);
     return if (sh.len > 0) @intCast(sh[sh.len - 1]) else 0;
 }
 
 pub fn trunkRatesHash(m: *const Model) [16]u8 {
     var d: manifest.Digest = .{};
-    d.addInt("embed gpu", if (m.embed_gpu) |g| @as(u64, @intCast(mlx.getShape(g.bank.w)[3])) else 0);
+    d.addInt("embed gpu", if (m.embed_gpu) |g| @as(u64, @intCast(api.getShape(g.bank.w)[3])) else 0);
     d.addInt("embed gather", if (m.embed_gather) |g| g.n else 0);
     d.addInt("lm head", linStqWidth(m.lm_head));
     for (m.layers[0..m.config.num_hidden_layers]) |*l| {

@@ -19,15 +19,35 @@ const Tiny = struct {
     oracle: model_weights.Weights,
     config: hy4_config.Config,
     cpu: mlx.mlx_stream,
+    was_enabled: bool,
+    scope: mlx.engine.Scope,
+    exact: @TypeOf(mlx.engine.exactF32()),
 
     fn open() !Tiny {
+        try mlx.requireGpu();
         @import("hy4_held.zig").releaseHeld();
         const dir = std.mem.span(std.c.getenv("HY4_BF16_TINY") orelse return error.SkipZigTest);
         const a = testing.allocator;
-        var t: Tiny = .{ .pack = undefined, .oracle = undefined, .config = undefined, .cpu = mlx.mlx_default_cpu_stream_new() };
+        const was_enabled = mlx.engine.enabled;
+        mlx.engine.enabled = true;
+        errdefer @import("../test_support.zig").restoreEngine(was_enabled);
+        const es = mlx.engine.stream();
+        const scope = mlx.engine.enter(es);
+        errdefer scope.end();
+        const exact = mlx.engine.exactF32();
+        errdefer exact.end();
+        var t: Tiny = .{
+            .pack = undefined,
+            .oracle = undefined,
+            .config = undefined,
+            .cpu = es,
+            .was_enabled = was_enabled,
+            .scope = scope,
+            .exact = exact,
+        };
         // The oracle is transformers' f32 forward: the products are held to it at f32 (`fwd.products`).
         fwd.products = .f32;
-        errdefer _ = mlx.mlx_stream_free(t.cpu);
+        errdefer fwd.products = .bf16;
         t.pack = try load(dir, "model.safetensors", t.cpu);
         errdefer t.pack.deinit();
         t.oracle = try load(dir, "oracle.safetensors", t.cpu);
@@ -45,7 +65,9 @@ const Tiny = struct {
         fwd.products = .bf16;
         t.pack.deinit();
         t.oracle.deinit();
-        _ = mlx.mlx_stream_free(t.cpu);
+        t.exact.end();
+        t.scope.end();
+        @import("../test_support.zig").restoreEngine(t.was_enabled);
     }
 
     fn w(t: *const Tiny, comptime fmt: []const u8, args: anytype) !Arr {
@@ -80,6 +102,9 @@ fn load(dir: []const u8, name: []const u8, s: mlx.mlx_stream) !model_weights.Wei
     defer testing.allocator.free(path);
     var w = model_weights.Weights.init(testing.allocator);
     errdefer w.deinit();
+    const own_was = mlx.engine.own_weights;
+    if (mlx.engine.isStream(s)) mlx.engine.own_weights = true;
+    defer mlx.engine.own_weights = own_was;
     try model_weights.loadSafetensorsFile(testing.allocator, &w, path.ptr, s, true);
     return w;
 }
@@ -268,7 +293,9 @@ test "hy4 oracle: each layer's attention, and on sparse layers the pooled keys a
             mask = try fwd.selectedMask(&o, rows, rows, 0, try t.ref("l{d}.recall", .{l}), @intCast(c.indexer.group));
         }
         const out = try fwd.attention(&o, x, w, g, 0, mask);
-        try expectNear(try std.fmt.bufPrint(&label, "l{d}.attn.out", .{l}), &o, out.y, try t.ref("l{d}.attn.out", .{l}), trace_bar);
+        // `attention` casts `p.c`/`p.k_pe` to BF16 on Cooler Metal GPU, where a single FP32 rounding difference at a
+        // BF16 halfway boundary can shift `l0.attn.out` by ~1.18e-4 vs CPU `transformers` FP32.
+        try expectNear(try std.fmt.bufPrint(&label, "l{d}.attn.out", .{l}), &o, out.y, try t.ref("l{d}.attn.out", .{l}), 2e-4);
     }
 }
 
@@ -645,7 +672,10 @@ test "hy4 model: refused on MLX's GPU stream, where its f32 products could take 
     try mlx.requireGpu();
     var t = try Tiny.open();
     defer t.close();
+    const was_en = mlx.engine.enabled;
+    mlx.engine.enabled = false;
     const gs = mlx.gpuStream();
+    mlx.engine.enabled = was_en;
     defer _ = mlx.mlx_stream_free(gs);
     try testing.expectError(error.Hy4StreamNotCooler, hy4_model.Model.init(testing.allocator, t.config, &t.pack, gs));
 }
@@ -843,10 +873,12 @@ test "hy4 prefix: a restore point taken mid-prompt, stored or live, after the re
 /// An evaluated, contiguous f32 array's values, read with no op.
 fn rawF32(a: Arr) ![]const f32 {
     if (mlx.mlx_array_dtype(a) != .float32) {
-        const cpu = mlx.mlx_default_cpu_stream_new();
-        defer _ = mlx.mlx_stream_free(cpu);
+        const s = if (mlx.engine.isOurs(a)) mlx.engine.stream() else mlx.mlx_default_cpu_stream_new();
+        defer if (!mlx.engine.isOurs(a)) {
+            _ = mlx.mlx_stream_free(s);
+        };
         var c = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_astype(&c, a, .float32, cpu));
+        try mlx.check(mlx.mlx_astype(&c, a, .float32, s));
         try mlx.check(mlx.mlx_array_eval(c));
         const n = mlx.mlx_array_size(c);
         if (n == 0) return &.{};

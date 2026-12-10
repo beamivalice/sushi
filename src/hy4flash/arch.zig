@@ -2,7 +2,7 @@
 //! load whose tensors are all resident; streamed experts (1k2) and Engram read by row (1k3) come next, and `cooler` (no
 //! opt-out) with its contract (docs/hy4-flash-arch.md).
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const trunk = @import("../trunk.zig");
 const arch_host = @import("../arch/host.zig");
 const admission = @import("../arch/config.zig");
@@ -91,7 +91,7 @@ pub fn releaseOwn() !OwnConfig {
     return config_file.parseText(config_file.release_file);
 }
 
-pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *trunk.Weights, s: mlx.mlx_stream) !Trunk {
+pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *trunk.Weights, s: api.Stream) !Trunk {
     const own = config.hy4flash orelse return error.Hy4ConfigMissing;
     const model_stream = @import("../cooler_side.zig").stream(&config) orelse s;
     var shell = try arch_host.initHost(allocator, config, model_stream);
@@ -228,7 +228,7 @@ fn archWarmMarker(scope: [16]u8, config: *const Config, joined: usize, kv: @impo
 fn trunkRates(m: *const @import("hy4_model.zig").Model, out: *[2 * config_file.max_layers]u64) []const u64 {
     var n: usize = 0;
     for (m.layers[0..m.config.layers]) |*layer| for ([_]@import("hy4_stq.zig").Lin{ layer.attn.gate, layer.attn.o }) |lin| {
-        const sh: []const c_int = if (lin.stq) |bank| mlx.getShape(bank.w) else &.{};
+        const sh: []const c_int = if (lin.stq) |bank| api.getShape(bank.w) else &.{};
         out[n] = if (sh.len > 0) @intCast(sh[sh.len - 1]) else 0;
         n += 1;
     };
@@ -241,7 +241,7 @@ pub fn warmup(xfm: Model) !void {
     var rates_buf: [2 * config_file.max_layers]u64 = undefined;
     const rates = if (xfm.arch_state.hy4flash.model) |m| trunkRates(m, &rates_buf) else &.{};
     const marker: ?[16]u8 = if (@import("../arch/cooler_pipelines.zig").settledScope()) |scope| archWarmMarker(scope, &xfm.config, joined, kv, rates) else null;
-    if (marker) |mk| if (mlx.engine.pipeline_registry.takeMarker(&mk)) {
+    if (marker) |mk| if (api.engine.pipeline_registry.takeMarker(&mk)) {
         @import("../log.zig").info("[warm] hy4 arch warmup skipped: the manifest holds all arch and joined pipelines\n", .{});
         return;
     };
@@ -255,7 +255,7 @@ pub fn warmup(xfm: Model) !void {
         }
     }
     try arch_host.warmupHost(xfm);
-    if (marker) |mk| mlx.engine.pipeline_registry.recordMarker("hy4 arch warm", &mk);
+    if (marker) |mk| api.engine.pipeline_registry.recordMarker("hy4 arch warm", &mk);
 }
 
 /// The load's plans recorded before its warm (D97 everywhere, `hy4_plan.record`), its samples' with them, kept on
@@ -323,7 +323,7 @@ pub fn planBuild(xfm: Model) !void {
 }
 
 /// Output logit dtypes emitted by forward passes, preserving sample-arena sizing contracts during warm.
-pub const warm_logits_dtypes: []const mlx.mlx_dtype = &.{.float32};
+pub const warm_logits_dtypes: []const api.Dtype = &.{.float32};
 
 /// Dry-discovers all Hy4 served Metal pipelines across covering widths, depths, and prefill chunks.
 pub fn warmDryPipelines(xfm: Model, chunk: u32, beside: u32) !bool {
@@ -334,11 +334,11 @@ pub fn sampleBegin(xfm: Model, mix: @import("../sampler.zig").Mix) !bool {
     return planHost().sampleBegin(xfm, mix);
 }
 
-pub fn sampleToken(xfm: Model, lazy: mlx.mlx_array) !mlx.mlx_array {
+pub fn sampleToken(xfm: Model, lazy: api.Arr) !api.Arr {
     return planHost().sampleToken(xfm, lazy);
 }
 
-pub fn sampleForced(xfm: Model, id: u32) !?mlx.mlx_array {
+pub fn sampleForced(xfm: Model, id: u32) !?api.Arr {
     return planHost().sampleForced(xfm, id);
 }
 
@@ -350,13 +350,13 @@ pub fn sampleFail(xfm: Model) void {
     planHost().sampleFail(xfm);
 }
 
-pub fn forwardIds(xfm: Model, ids: []const i32) !?mlx.mlx_array {
+pub fn forwardIds(xfm: Model, ids: []const i32) !?api.Arr {
     return planHost().forwardIds(xfm, ids);
 }
 
 /// The rows `ids` [1, n] at the request's position `ctx.cache.step`, extending the model's state; the last row's logits
 /// [1, 1, vocab] in f32. A position 0 starts the request over.
-pub fn forward(xfm: Model, ctx: *trunk.ForwardCtx, ids: mlx.mlx_array) !mlx.mlx_array {
+pub fn forward(xfm: Model, ctx: *trunk.ForwardCtx, ids: api.Arr) !api.Arr {
     return planHost().forward(xfm, ctx, ids);
 }
 
@@ -367,7 +367,7 @@ fn kvWidth(kv: @import("../kv_quant.zig").KVQuantConfig) !@import("../kv_quant.z
     return error.Hy4KvWidthUnsupported;
 }
 
-pub fn lmHeadForDraft(xfm: Model, x: mlx.mlx_array) !mlx.mlx_array {
+pub fn lmHeadForDraft(xfm: Model, x: api.Arr) !api.Arr {
     return planHost().lmHeadForDraft(xfm, x);
 }
 

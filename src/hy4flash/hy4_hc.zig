@@ -7,12 +7,12 @@
 //! over `2·HC` threadgroups that count into the engine's counter page (`wide_sums`); elsewhere one threadgroup a row.
 //! Each output is the bytes of the launches it replaces.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const hck = @import("../hc_kernels.zig");
 const kcfg = @import("hy4_kcfg.zig");
 const exl3 = @import("sushi_exl3");
 const log = @import("../log.zig");
-const Arr = mlx.mlx_array;
+const Arr = api.Arr;
 
 // The row, its thread and the threadgroup arrays, declared at the body's scope for every form.
 const head =
@@ -239,34 +239,35 @@ const wide_sums =
 // lanes), the normed row into `t_y`.
 fn backNorm(comptime add: bool) []const u8 {
     return
-        \\#ifdef SUSHI_METALLIB
-        \\threadgroup float t_y[3072], t_ls[32], t_inv[1];
-        \\#else
-        \\threadgroup float t_y[D], t_ls[32], t_inv[1];
-        \\#endif
-        \\{
-        \\  const uint axis_size = uint(D);
-        \\  const int RG = 32 * ((((D + 3) / 4) + 31) / 32), RR = (RG + TG - 1) / TG;
-        \\  if (sg == 0) t_ls[lane] = 0;
-        \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-        \\  if (RR <= 2) {
-        \\    float thread_x[2][4];
-        \\    #pragma clang loop unroll(full)
-        \\    for (int r = 0; r < 2; ++r) {
-        \\      if (r >= RR) break;
-        \\      const uint vt = tid + uint(r * TG);
-        \\      if (vt < uint(RG)) {
-        \\        float acc = 0;
-        \\        for (int i = 0; i < 4; i++) {
-        \\          uint c = vt * 4 + i;
-        \\          float v = 0;
-        \\          if (c < axis_size) {
-        \\            v = HY4HC_RD(a, size_t(l) * D + c, TA_DT);
-        \\
+    \\#ifdef SUSHI_METALLIB
+    \\threadgroup float t_y[3072], t_ls[32], t_inv[1];
+    \\#else
+    \\threadgroup float t_y[D], t_ls[32], t_inv[1];
+    \\#endif
+    \\{
+    \\  const uint axis_size = uint(D);
+    \\  const int RG = 32 * ((((D + 3) / 4) + 31) / 32), RR = (RG + TG - 1) / TG;
+    \\  if (sg == 0) t_ls[lane] = 0;
+    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  if (RR <= 2) {
+    \\    float thread_x[2][4];
+    \\    #pragma clang loop unroll(full)
+    \\    for (int r = 0; r < 2; ++r) {
+    \\      if (r >= RR) break;
+    \\      const uint vt = tid + uint(r * TG);
+    \\      if (vt < uint(RG)) {
+    \\        float acc = 0;
+    \\        for (int i = 0; i < 4; i++) {
+    \\          uint c = vt * 4 + i;
+    \\          float v = 0;
+    \\          if (c < axis_size) {
+    \\            v = HY4HC_RD(a, size_t(l) * D + c, TA_DT);
+    \\
     ++ (if (add)
         \\            v = v + HY4HC_RD(b, size_t(l) * D + c, TB_DT);
         \\
-    else "") ++
+    else
+        "") ++
         \\          }
         \\          thread_x[r][i] = v;
         \\          acc += thread_x[r][i] * thread_x[r][i];
@@ -304,7 +305,8 @@ fn backNorm(comptime add: bool) []const u8 {
     ++ (if (add)
         \\            v = v + HY4HC_RD(b, size_t(l) * D + c, TB_DT);
         \\
-    else "") ++
+    else
+        "") ++
         \\            t_y[c] = v;
         \\          }
         \\          acc += v * v;
@@ -569,7 +571,7 @@ const o_rows_norm =
 /// in the launch (`expand_parts`), or normed from W_o's finished rows (`expand_rows`).
 pub const Form = enum { plain, expand, back, back_inner, expand_norm, expand_parts, expand_rows };
 
-var kernels: [2][7]?mlx.mlx_fast_metal_kernel = @splat(@splat(null));
+var kernels: [2][7]?api.Kernel = @splat(@splat(null));
 
 /// The Metal body for `(form, wide)`. Shared between `kernel` and `metallib.zig`.
 pub fn kernelSource(comptime f: Form, comptime w: bool) [:0]const u8 {
@@ -591,20 +593,20 @@ pub fn kernelSource(comptime f: Form, comptime w: bool) [:0]const u8 {
     // A wide grid's padding row (`build`) returns before it reads.
     const gate = if (w) "if (l >= x_shape[0]) return;\n" else "";
     return
-        \\#ifdef SUSHI_METALLIB
-        \\#define HY4HC_RD(p, i, dt) sushi_fc_ld((p), (i), (dt))
-        \\#else
-        \\#define HY4HC_RD(p, i, dt) float((p)[(i)])
-        \\#endif
-        \\
+    \\#ifdef SUSHI_METALLIB
+    \\#define HY4HC_RD(p, i, dt) sushi_fc_ld((p), (i), (dt))
+    \\#else
+    \\#define HY4HC_RD(p, i, dt) float((p)[(i)])
+    \\#endif
+    \\
     ++ stream ++ head ++ gate ++ first ++ "{\n#pragma clang fp contract(off)\n" ++ sums ++ mix_tail ++ "}\n";
 }
 
 /// The form's kernel: one threadgroup a row, or `wide`, `2·HC` threadgroups a row that count into the counter page.
-fn kernel(form: Form, wide: bool) !mlx.mlx_fast_metal_kernel {
+fn kernel(form: Form, wide: bool) !api.Kernel {
     const slot = &kernels[@intFromBool(wide)][@backingInt(form)];
     if (slot.*) |k| return k;
-    const ins: []const [*:0]const u8 = switch (form) {
+    const ins: []const []const u8 = switch (form) {
         .plain => &.{ "x", "fn", "scale", "base", "eps", "w" },
         .expand => &.{ "x", "y", "pin", "fn", "scale", "base", "eps", "w" },
         .back => &.{ "x", "pin", "a", "b", "wn", "fn", "scale", "base", "eps", "w" },
@@ -613,18 +615,14 @@ fn kernel(form: Form, wide: bool) !mlx.mlx_fast_metal_kernel {
         .expand_parts => &.{ "x", "op", "osvh", "ow", "pin", "fn", "scale", "base", "eps", "w" },
         .expand_rows => &.{ "x", "oy", "ow", "pin", "fn", "scale", "base", "eps", "w" },
     };
-    const all_outs = [_][*:0]const u8{ "post", "h_out", "m", "ctr" };
-    var outs: [4][*:0]const u8 = undefined;
+    const all_outs = [_][]const u8{ "post", "h_out", "m", "ctr" };
+    var outs: [4][]const u8 = undefined;
     var n_out: usize = 0;
     for (all_outs) |o| {
         if (o[0] == 'm' and form == .plain or o[0] == 'c' and !wide) continue;
         outs[n_out] = o;
         n_out += 1;
     }
-    const iv = mlx.mlx_vector_string_new_data(ins.ptr, ins.len);
-    defer _ = mlx.mlx_vector_string_free(iv);
-    const ov = mlx.mlx_vector_string_new_data(&outs, n_out);
-    defer _ = mlx.mlx_vector_string_free(ov);
     const k = switch (wide) {
         inline else => |w| switch (form) {
             inline else => |f| blk: {
@@ -638,11 +636,10 @@ fn kernel(form: Form, wide: bool) !mlx.mlx_fast_metal_kernel {
                     .expand_parts => "sushi_hy4_hc_expand_parts_mix_norm",
                     .expand_rows => "sushi_hy4_hc_expand_rows_mix_norm",
                 } ++ (if (w) "_wide" else "");
-                break :blk mlx.mlx_fast_metal_kernel_new(name, iv, ov, src, if (f == .expand_parts or f == .back_inner) exl3.project_rows.ROWS_HELPERS else "", true, false);
+                break :blk try api.createKernel(name, ins, outs[0..n_out], src, if (f == .expand_parts or f == .back_inner) exl3.project_rows.ROWS_HELPERS else "", true, false);
             },
         },
     };
-    if (k.ctx == null) return error.MetalKernelCompileFailed;
     slot.* = k;
     return k;
 }
@@ -652,87 +649,82 @@ pub const rows_max = 8;
 
 /// Whether the launch serves `x` [L, HC, D] (f32) with mixes `fn` [2·HC, HC·D] f32 (no comb), `scale` [2] and `w`
 /// [D] on a GPU stream.
-pub fn applies(s: mlx.mlx_stream, x: Arr, fn_w: Arr, scale: Arr) bool {
-    const xs = mlx.getShape(x);
-    const fs = mlx.getShape(fn_w);
+pub fn applies(s: api.Stream, x: Arr, fn_w: Arr, scale: Arr) bool {
+    const xs = api.getShape(x);
+    const fs = api.getShape(fn_w);
     if (xs.len != 3 or fs.len != 2) return false;
-    return mlx.streamIsGpu(s) and xs[0] >= 1 and xs[1] <= 8 and fs[0] == 2 * xs[1] and
-        fs[1] == xs[1] * xs[2] and mlx.mlx_array_size(scale) >= 2 and mlx.mlx_array_dtype(x) == .float32 and
-        mlx.mlx_array_dtype(fn_w) == .float32 and mlx.mlx_array_dtype(scale) == .float32;
+    return api.streamIsGpu(s) and xs[0] >= 1 and xs[1] <= 8 and fs[0] == 2 * xs[1] and
+        fs[1] == xs[1] * xs[2] and api.size(scale) >= 2 and api.dtype(x) == .float32 and
+        api.dtype(fn_w) == .float32 and api.dtype(scale) == .float32;
 }
 
 /// Whether the engine's stream `s` runs the wide launch of `rows` rows of `hc` streams: its partials, `2·hc + 1` simd
 /// sums a virtual simdgroup a row, fit the counter page past its counters, one counter a row.
-fn takesWide(s: mlx.mlx_stream, rows: c_int, hc: c_int) bool {
-    comptime std.debug.assert(rows_max <= mlx.engine.counter_words);
+fn takesWide(s: api.Stream, rows: c_int, hc: c_int) bool {
+    comptime std.debug.assert(rows_max <= api.engine.counter_words);
     if (rows > rows_max) return false;
     const parts: usize = @intCast(rows * (2 * hc + 1));
-    return wide_on and mlx.engine.side(.{s}) == .engine and parts * (hck.hc_tg / 32) <= mlx.engine.counter_page_words - mlx.engine.counter_words;
+    return wide_on and api.isStream(s) and parts * (hck.hc_tg / 32) <= api.engine.counter_page_words - api.engine.counter_words;
 }
 
 /// Whether the engine's stream takes the wide launch where it fits (`takesWide`); off, every row is one threadgroup.
 /// A test seam: both give the same bytes.
 pub var wide_on = true;
 
-const Key = struct { rows: c_int, hc: c_int, d: c_int, tg: c_int, form: Form, wide: bool, w_dt: mlx.mlx_dtype, base_dt: mlx.mlx_dtype, eps: c_int = 0, osplit: c_int = 0 };
+const Key = struct { rows: c_int, hc: c_int, d: c_int, tg: c_int, form: Form, wide: bool, w_dt: api.Dtype, base_dt: api.Dtype, eps: c_int = 0, osplit: c_int = 0 };
 var cfgs: kcfg.Cache(Key) = .{};
 
 fn build(k: Key) !kcfg.Config {
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ k.rows, k.hc }, 2, .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ k.rows, k.d }, 2, .float32));
-    if (k.form != .plain) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ k.rows, k.hc, k.d }, 3, .float32));
-    if (k.wide) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{mlx.engine.counter_page_words}, 1, .uint32));
+    const cfg = try api.newKernelConfig();
+    errdefer api.freeKernelConfig(cfg);
+    try cfg.addOutput(&.{ k.rows, k.hc }, .float32);
+    try cfg.addOutput(&.{ k.rows, k.d }, .float32);
+    if (k.form != .plain) try cfg.addOutput(&.{ k.rows, k.hc, k.d }, .float32);
+    if (k.wide) try cfg.addOutput(&.{api.engine.counter_page_words}, .uint32);
     // A wide grid of rows takes an even count (a padding row returns at once): a row whose threadgroups straddle the
     // middle of the grid counts in slower on the M5 Ultra (engine-kernels.md, Metal pitfalls).
     const grid_rows = if (k.wide and k.rows > 1) k.rows + @rem(k.rows, 2) else k.rows;
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, if (k.wide) 2 * k.hc * k.tg else k.tg, grid_rows, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, k.tg, 1, 1));
+    cfg.grid = .{ if (k.wide) 2 * k.hc * k.tg else k.tg, grid_rows, 1 };
+    cfg.group = .{ k.tg, 1, 1 };
     inline for (.{ "TG", "HC", "MIXN", "D" }, .{ k.tg, k.hc, 2 * k.hc, k.d }) |n, v|
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, n, v));
-    if (k.wide) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "CTR", mlx.engine.counter_words));
-    if (k.form == .back or k.form == .back_inner or k.form == .expand_norm) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "EPS", k.eps));
-    if (k.form == .expand_rows) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "OEPS", k.eps));
+        try cfg.addTemplate(n, .{ .int = v });
+    if (k.wide) try cfg.addTemplate("CTR", .{ .int = api.engine.counter_words });
+    if (k.form == .back or k.form == .back_inner or k.form == .expand_norm) try cfg.addTemplate("EPS", .{ .int = k.eps });
+    if (k.form == .expand_rows) try cfg.addTemplate("OEPS", .{ .int = k.eps });
     if (k.form == .expand_parts) inline for (.{ "OSPLIT", "OEPS" }, .{ k.osplit, k.eps }) |n, v|
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, n, v));
+        try cfg.addTemplate(n, .{ .int = v });
     return cfg;
 }
 
 pub const Normed = struct { post: Arr, h: Arr, m: ?Arr = null };
 
-fn run(s: mlx.mlx_stream, inputs: []const Arr, x: Arr, w: Arr, base: Arr, form: Form, eps_bits: c_int) !Normed {
+fn run(s: api.Stream, inputs: []const Arr, x: Arr, w: Arr, base: Arr, form: Form, eps_bits: c_int) !Normed {
     return runSplit(s, inputs, x, w, base, form, eps_bits, 0);
 }
 
-fn runSplit(s: mlx.mlx_stream, inputs: []const Arr, x: Arr, w: Arr, base: Arr, form: Form, eps_bits: c_int, osplit: c_int) !Normed {
-    const xs = mlx.getShape(x);
+fn runSplit(s: api.Stream, inputs: []const Arr, x: Arr, w: Arr, base: Arr, form: Form, eps_bits: c_int, osplit: c_int) !Normed {
+    const xs = api.getShape(x);
     if (form != .plain and form != .expand and xs[2] > 3072) return error.Hy4HcPartsShape;
-    var key: Key = .{ .rows = xs[0], .hc = xs[1], .d = xs[2], .tg = @intCast(hck.hc_tg), .form = form, .wide = true, .w_dt = mlx.mlx_array_dtype(w), .base_dt = mlx.mlx_array_dtype(base), .eps = eps_bits, .osplit = osplit };
-    const iv = mlx.mlx_vector_array_new_data(inputs.ptr, inputs.len);
-    defer _ = mlx.mlx_vector_array_free(iv);
-    var ov = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(ov);
+    var key: Key = .{ .rows = xs[0], .hc = xs[1], .d = xs[2], .tg = @intCast(hck.hc_tg), .form = form, .wide = true, .w_dt = api.dtype(w), .base_dt = api.dtype(base), .eps = eps_bits, .osplit = osplit };
     const wide = takesWide(s, xs[0], xs[1]);
     const pipe = pipeOf(key, inputs);
     const granted = if (wide) grants.get(pipe) else null;
     // A dry recording looks no pipeline up, so it cannot learn a grant: the load's probe has, or its census notes it.
-    if (wide and granted == null and mlx.engine.dryOn()) {
+    if (wide and granted == null and api.engine.dryOn()) {
         const c = census orelse return error.Hy4HcWideUnprobed;
         try c.note(pipe, inputs);
     }
-    if (!wide or granted == false or !try applyWide(&ov, form, iv, try cfgs.get(key, build), s, pipe)) {
-        key.wide = false;
-        try applyNarrow(&ov, form, iv, &key, s, pipeOf(key, inputs), inputs);
-    }
     const expand = form != .plain;
     const n: usize = if (expand) 3 else 2;
-    var out: [3]Arr = .{ mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new() };
-    errdefer for (out) |a| {
-        _ = mlx.mlx_array_free(a);
-    };
-    for (0..n) |i| try mlx.check(mlx.mlx_vector_array_get(&out[i], ov, i));
-    if (!expand) _ = mlx.mlx_array_free(out[2]);
+    var out: [4]Arr = @splat(api.none);
+    errdefer for (out) |a| api.free(a);
+    if (wide and granted != false and try applyWide(out[0 .. n + 1], form, inputs, try cfgs.get(key, build), s, pipe)) {
+        api.free(out[n]);
+        out[n] = api.none;
+    } else {
+        key.wide = false;
+        try applyNarrow(out[0..n], form, inputs, &key, pipeOf(key, inputs));
+    }
     return .{ .post = out[0], .h = out[1], .m = if (expand) out[2] else null };
 }
 
@@ -744,7 +736,7 @@ const max_ins = 12;
 fn pipeOf(key: Key, inputs: []const Arr) Pipe {
     var p: Pipe = .{ .form = key.form, .wide = key.wide, .hc = key.hc, .d = key.d, .tg = key.tg, .eps = key.eps, .osplit = key.osplit, .dts = @splat(0xff) };
     // Every form takes at most `max_ins` inputs (`kernel`).
-    for (inputs, p.dts[0..inputs.len]) |a, *dt| dt.* = @intCast(@intFromEnum(mlx.mlx_array_dtype(a)));
+    for (inputs, p.dts[0..inputs.len]) |a, *dt| dt.* = @intCast(@backingInt(api.dtype(a)));
     return p;
 }
 
@@ -771,11 +763,11 @@ pub const Census = struct {
 
     fn note(self: *Census, pipe: Pipe, inputs: []const Arr) !void {
         if (inputs.len > max_ins) return error.Hy4HcCensusInputs;
-        for (inputs) |a| if (mlx.getShape(a).len > 3) return error.Hy4HcCensusInputs;
+        for (inputs) |a| if (api.getShape(a).len > 3) return error.Hy4HcCensusInputs;
         for (self.noted.items) |n| if (std.meta.eql(n.pipe, pipe)) return;
         var n: Noted = .{ .pipe = pipe, .n = inputs.len };
         for (inputs, 0..) |a, i| {
-            const sh = mlx.getShape(a);
+            const sh = api.getShape(a);
             n.dims[i] = sh.len;
             @memcpy(n.shapes[i][0..sh.len], sh);
         }
@@ -788,21 +780,21 @@ pub var census: ?*Census = null;
 
 /// Each pipeline `c` noted launched once for real, on zeros of its inputs' shapes, so its grant latches as a served
 /// launch latches it (the values make no difference to a grant).
-pub fn probeNoted(s: mlx.mlx_stream, c: *const Census) !void {
+pub fn probeNoted(s: api.Stream, c: *const Census) !void {
     for (c.noted.items) |n| {
         if (if (n.pipe.wide) grants.contains(n.pipe) else narrow_tgs.contains(n.pipe)) continue;
         var o: Ops = .{ .s = s };
         defer o.deinit();
         var ins: [max_ins]Arr = undefined;
         for (ins[0..n.n], n.shapes[0..n.n], n.dims[0..n.n], n.pipe.dts[0..n.n]) |*x, sh, dims, dt|
-            x.* = try o.contiguous(try o.zeros(sh[0..dims], @enumFromInt(dt)));
+            x.* = try o.contiguous(try o.zeros(sh[0..dims], @fromBackingInt(@intCast(dt))));
         // Every form's inputs end with the mix's base, its eps and the norm weight.
         const r = try runSplit(s, ins[0..n.n], ins[0], ins[n.n - 1], ins[n.n - 3], n.pipe.form, n.pipe.eps, n.pipe.osplit);
         _ = try o.own(r.post);
         _ = try o.own(r.h);
         if (r.m) |m| _ = try o.own(m);
     }
-    try mlx.check(mlx.mlx_synchronize(s));
+    try api.synchronize(s);
 }
 
 /// Every grant forgotten, as a fresh process holds none: a test seam, for a test that changes what the GPU grants.
@@ -815,7 +807,7 @@ const pipe_encoded_len: usize = 1 + 1 + 5 * 4 + max_ins;
 
 fn encodePipe(p: Pipe) [pipe_encoded_len]u8 {
     var out: [pipe_encoded_len]u8 = undefined;
-    out[0] = @intFromEnum(p.form);
+    out[0] = @backingInt(p.form);
     out[1] = @intFromBool(p.wide);
     std.mem.writeInt(i32, out[2..6], p.hc, .little);
     std.mem.writeInt(i32, out[6..10], p.d, .little);
@@ -965,32 +957,32 @@ fn decodeGrantsImpl(bytes: []const u8, expect: ?struct { hc: c_int, d: c_int }) 
 /// Wide launches made since the process began.
 pub var wide_launches: u64 = 0;
 
-/// The wide launch into `ov`; false, the pipeline's grant latched off, where the GPU grants `pipe` fewer than `hc_tg`
+/// The wide launch into `outs`; false, the pipeline's grant latched off, where the GPU grants `pipe` fewer than `hc_tg`
 /// threads a group (the caller takes the one-threadgroup launch).
-fn applyWide(ov: *mlx.mlx_vector_array, form: Form, iv: mlx.mlx_vector_array, cfg: kcfg.Config, s: mlx.mlx_stream, pipe: Pipe) !bool {
-    mlx.expected_refusal = "Thread group size";
-    defer mlx.expected_refusal = null;
-    const rc = mlx.kernelApplyCounted(ov, try kernel(form, true), iv, cfg, s) orelse return error.Hy4HcWideStream;
-    if (rc == 0) {
-        // A dry launch runs nothing and learns nothing of the grant.
-        if (!mlx.engine.dryOn()) {
-            wide_launches += 1;
-            const g = try grants.getOrPut(gpa, pipe);
-            if (!g.found_existing) g.value_ptr.* = true;
-        }
-        return true;
+fn applyWide(outs: []Arr, form: Form, inputs: []const Arr, cfg: kcfg.Config, s: api.Stream, pipe: Pipe) !bool {
+    if (!api.isStream(s)) return error.Hy4HcWideStream;
+    api.launchCounted(try kernel(form, true), inputs, cfg, outs) catch |e| switch (e) {
+        error.ThreadGroupTooLarge => {
+            try grants.put(gpa, pipe, false);
+            log.warn("[engine] hy4 hc: this GPU does not grant the wide {s} mix {d} threads a group; its rows run one threadgroup each\n", .{ @tagName(form), hck.hc_tg });
+            return false;
+        },
+        else => return e,
+    };
+    // A dry launch runs nothing and learns nothing of the grant.
+    if (!api.engine.dryOn()) {
+        wide_launches += 1;
+        const g = try grants.getOrPut(gpa, pipe);
+        if (!g.found_existing) g.value_ptr.* = true;
     }
-    if (!mlx.takeErrorIf("Thread group size")) return error.MlxError;
-    try grants.put(gpa, pipe, false);
-    log.warn("[engine] hy4 hc: this GPU does not grant the wide {s} mix {d} threads a group; its rows run one threadgroup each\n", .{ @tagName(form), hck.hc_tg });
-    return false;
+    return true;
 }
 
 /// Lowers `hck.hc_tg` to the widest halving this GPU grants every form's one-threadgroup launch of one row of 4 streams
 /// of `d` (an M1 caps the fused forms below 1024), so every hyper-connection kernel of the process, tiled or fused, runs
 /// at one width and the two give the same bytes. The load runs it after `hck.probeIdentity`, before it records a plan.
-pub fn probeForms(s: mlx.mlx_stream, d: c_int) !void {
-    const scope = mlx.engine.enter(s);
+pub fn probeForms(s: api.Stream, d: c_int) !void {
+    const scope = api.enter(s);
     defer scope.end();
     const was = wide_on;
     wide_on = false;
@@ -1008,7 +1000,7 @@ pub fn probeForms(s: mlx.mlx_stream, d: c_int) !void {
                 .back_inner, .expand_parts, .expand_rows => if (d > 3072 or @rem(d, 128) != 0) continue,
             }
             const r = try c.run(&o, f);
-            try mlx.check(mlx.mlx_array_eval(r.h));
+            try api.eval(r.h);
             var it = narrow_tgs.valueIterator();
             while (it.next()) |tg| least = @min(least, tg.*);
         }
@@ -1019,154 +1011,155 @@ pub fn probeForms(s: mlx.mlx_stream, d: c_int) !void {
     }
 }
 
-/// The one-threadgroup-a-row launch into `ov` at its pipeline's latched threads a group; unlatched, at `key.tg`, halved
+/// The one-threadgroup-a-row launch into `outs` at its pipeline's latched threads a group; unlatched, at `key.tg`, halved
 /// on each size refusal until the GPU grants it (32 the last try). A dry recording learns no grant: it records at
 /// `key.tg`, the width `probeForms` left every form granted, and a census notes the pipeline for its probe to latch.
-fn applyNarrow(ov: *mlx.mlx_vector_array, form: Form, iv: mlx.mlx_vector_array, key: *Key, s: mlx.mlx_stream, pipe: Pipe, inputs: []const Arr) !void {
+fn applyNarrow(outs: []Arr, form: Form, inputs: []const Arr, key: *Key, pipe: Pipe) !void {
     if (narrow_tgs.get(pipe)) |tg| {
         key.tg = tg;
-        return mlx.check(mlx.mlx_fast_metal_kernel_apply(ov, try kernel(form, false), iv, try cfgs.get(key.*, build), s));
+        return api.launch(try kernel(form, false), inputs, try cfgs.get(key.*, build), outs);
     }
-    if (mlx.engine.dryOn()) {
+    if (api.engine.dryOn()) {
         if (census) |c| try c.note(pipe, inputs);
-        return mlx.check(mlx.mlx_fast_metal_kernel_apply(ov, try kernel(form, false), iv, try cfgs.get(key.*, build), s));
+        return api.launch(try kernel(form, false), inputs, try cfgs.get(key.*, build), outs);
     }
-    defer mlx.expected_refusal = null;
     while (true) {
-        // Only a halving left to take expects the refusal: the last one's is the caller's error.
-        mlx.expected_refusal = if (key.tg > 32) "Thread group size" else null;
-        if (mlx.mlx_fast_metal_kernel_apply(ov, try kernel(form, false), iv, try cfgs.get(key.*, build), s) == 0) {
-            try narrow_tgs.put(gpa, pipe, key.tg);
-            return;
-        }
-        if (key.tg <= 32 or !mlx.takeErrorIf("Thread group size")) return error.MlxError;
-        log.warn("[engine] hy4 hc: this GPU does not grant the {s} mix {d} threads a group; its rows run at {d}\n", .{ @tagName(form), key.tg, @divExact(key.tg, 2) });
-        key.tg = @divExact(key.tg, 2);
+        api.launch(try kernel(form, false), inputs, try cfgs.get(key.*, build), outs) catch |e| switch (e) {
+            error.ThreadGroupTooLarge => {
+                if (key.tg <= 32) return e;
+                log.warn("[engine] hy4 hc: this GPU does not grant the {s} mix {d} threads a group; its rows run at {d}\n", .{ @tagName(form), key.tg, @divExact(key.tg, 2) });
+                key.tg = @divExact(key.tg, 2);
+                continue;
+            },
+            else => return e,
+        };
+        try narrow_tgs.put(gpa, pipe, key.tg);
+        return;
     }
 }
 
 /// `mixTiled` and `normIdentity` of the stream `x` [L, HC, D] f32 (`applies`): `post` [L, HC] and the normed row `h`
 /// [L, D] f32. `eps` is `hc_kernels.identityEps`'s. The caller frees both.
-pub fn mixNorm(s: mlx.mlx_stream, x: Arr, hw: hck.HcWeights, eps: Arr, norm_w: Arr) !Normed {
+pub fn mixNorm(s: api.Stream, x: Arr, hw: hck.HcWeights, eps: Arr, norm_w: Arr) !Normed {
     return run(s, &.{ x, hw.fn_w, hw.scale, hw.base, eps, norm_w }, x, norm_w, hw.base, .plain, 0);
 }
 
 /// `mixExpandIdentity(h, y, post_in)` and `normIdentity` of its stream: also the expanded stream `m` [L, HC, D] f32.
 /// The caller frees all three.
-pub fn mixExpandNorm(s: mlx.mlx_stream, h: Arr, y: Arr, post_in: Arr, hw: hck.HcWeights, eps: Arr, norm_w: Arr) !Normed {
+pub fn mixExpandNorm(s: api.Stream, h: Arr, y: Arr, post_in: Arr, hw: hck.HcWeights, eps: Arr, norm_w: Arr) !Normed {
     return run(s, &.{ h, y, post_in, hw.fn_w, hw.scale, hw.base, eps, norm_w }, h, norm_w, hw.base, .expand, 0);
 }
 
 /// A layer's combine norm (`hy4_norm.rowsExpand(a, b, wn, combine_eps, h, post_in)`: its write-back into the streams
 /// `h`) and the next layer's `mixNorm` of the streams it gives, in one launch: `m` is the streams, `post` and `h` the
 /// next layer's. `a`, `b` [L, D] f32 or BF16, `wn` [D]; the rest as `mixExpandNorm`. The caller frees all three.
-pub fn backMixNorm(s: mlx.mlx_stream, h: Arr, post_in: Arr, a: Arr, b: Arr, wn: Arr, combine_eps: f32, hw: hck.HcWeights, eps: Arr, norm_w: Arr) !Normed {
+pub fn backMixNorm(s: api.Stream, h: Arr, post_in: Arr, a: Arr, b: Arr, wn: Arr, combine_eps: f32, hw: hck.HcWeights, eps: Arr, norm_w: Arr) !Normed {
     return run(s, &.{ h, post_in, a, b, wn, hw.fn_w, hw.scale, hw.base, eps, norm_w }, h, norm_w, hw.base, .back, kcfg.bits(combine_eps));
 }
 
 /// `backMixNorm` reading the shared expert's down and `lat_up` as their unfinished GEMM rows and their `svh`: the two
 /// finishes ride the mix's launch, their bytes.
-pub fn backMixNormInner(s: mlx.mlx_stream, h: Arr, post_in: Arr, a: Arr, a_svh: Arr, b: Arr, b_svh: Arr, wn: Arr, combine_eps: f32, hw: hck.HcWeights, eps: Arr, norm_w: Arr) !Normed {
+pub fn backMixNormInner(s: api.Stream, h: Arr, post_in: Arr, a: Arr, a_svh: Arr, b: Arr, b_svh: Arr, wn: Arr, combine_eps: f32, hw: hck.HcWeights, eps: Arr, norm_w: Arr) !Normed {
     return run(s, &.{ h, post_in, a, a_svh, b, b_svh, wn, hw.fn_w, hw.scale, hw.base, eps, norm_w }, h, norm_w, hw.base, .back_inner, kcfg.bits(combine_eps));
 }
 
 /// Whether `backMixNormInner` serves: `backMixNorm`'s shapes, `a` and `b` as [rows, D] unfinished rows with a D-wide
 /// `svh`.
-pub fn backInnerApplies(s: mlx.mlx_stream, h: Arr, post_in: Arr, a: Arr, a_svh: Arr, b: Arr, b_svh: Arr, wn: Arr, fn_w: Arr, scale: Arr) bool {
+pub fn backInnerApplies(s: api.Stream, h: Arr, post_in: Arr, a: Arr, a_svh: Arr, b: Arr, b_svh: Arr, wn: Arr, fn_w: Arr, scale: Arr) bool {
     if (!applies(s, h, fn_w, scale)) return false;
-    const hs = mlx.getShape(h);
+    const hs = api.getShape(h);
     const d = hs[2];
     const rows = [_]c_int{ hs[0], d };
     const lanes = [_]c_int{ hs[0], hs[1] };
     inline for (.{ a, b }) |r| {
-        if (!std.mem.eql(c_int, mlx.getShape(r), &rows) or mlx.mlx_array_dtype(r) != .float16) return false;
+        if (!std.mem.eql(c_int, api.getShape(r), &rows) or api.dtype(r) != .float16) return false;
     }
     inline for (.{ a_svh, b_svh }) |sv| {
-        if (mlx.mlx_array_dtype(sv) != .float16 or mlx.mlx_array_size(sv) != @as(usize, @intCast(d))) return false;
+        if (api.dtype(sv) != .float16 or api.size(sv) != @as(usize, @intCast(d))) return false;
     }
-    const wd = mlx.mlx_array_dtype(wn);
-    return @rem(d, 128) == 0 and d <= 3072 and std.mem.eql(c_int, mlx.getShape(post_in), &lanes) and mlx.mlx_array_dtype(post_in) == .float32 and
-        mlx.getShape(wn).len == 1 and mlx.getShape(wn)[0] == d and (wd == .float32 or wd == .bfloat16);
+    const wd = api.dtype(wn);
+    return @rem(d, 128) == 0 and d <= 3072 and std.mem.eql(c_int, api.getShape(post_in), &lanes) and api.dtype(post_in) == .float32 and
+        api.getShape(wn).len == 1 and api.getShape(wn)[0] == d and (wd == .float32 or wd == .bfloat16);
 }
 
 /// The expand of `h` by the post mix and `a` normed by `wn`, then the next mix and its norm, in one launch: `a`'s norm
 /// and the expand's write-back no longer launch apart.
-pub fn expandNormMixNorm(s: mlx.mlx_stream, h: Arr, post_in: Arr, a: Arr, wn: Arr, norm_eps: f32, hw: hck.HcWeights, eps: Arr, norm_w: Arr) !Normed {
+pub fn expandNormMixNorm(s: api.Stream, h: Arr, post_in: Arr, a: Arr, wn: Arr, norm_eps: f32, hw: hck.HcWeights, eps: Arr, norm_w: Arr) !Normed {
     return run(s, &.{ h, post_in, a, wn, hw.fn_w, hw.scale, hw.base, eps, norm_w }, h, norm_w, hw.base, .expand_norm, kcfg.bits(norm_eps));
 }
 
 /// Whether `expandNormMixNorm` takes these operands: `applies`' shapes, the attention rows `a` [T, d] f32 or BF16 with
 /// their norm weight, the post mix [T, n] f32.
-pub fn expandNormApplies(s: mlx.mlx_stream, h: Arr, post_in: Arr, a: Arr, wn: Arr, fn_w: Arr, scale: Arr) bool {
+pub fn expandNormApplies(s: api.Stream, h: Arr, post_in: Arr, a: Arr, wn: Arr, fn_w: Arr, scale: Arr) bool {
     if (!applies(s, h, fn_w, scale)) return false;
-    const hs = mlx.getShape(h);
+    const hs = api.getShape(h);
     const rows = [_]c_int{ hs[0], hs[2] };
     const lanes = [_]c_int{ hs[0], hs[1] };
-    const ad = mlx.mlx_array_dtype(a);
-    const wd = mlx.mlx_array_dtype(wn);
-    return hs[2] <= 3072 and std.mem.eql(c_int, mlx.getShape(a), &rows) and (ad == .float32 or ad == .bfloat16) and
-        std.mem.eql(c_int, mlx.getShape(post_in), &lanes) and mlx.mlx_array_dtype(post_in) == .float32 and
-        mlx.getShape(wn).len == 1 and mlx.getShape(wn)[0] == hs[2] and (wd == .float32 or wd == .bfloat16);
+    const ad = api.dtype(a);
+    const wd = api.dtype(wn);
+    return hs[2] <= 3072 and std.mem.eql(c_int, api.getShape(a), &rows) and (ad == .float32 or ad == .bfloat16) and
+        std.mem.eql(c_int, api.getShape(post_in), &lanes) and api.dtype(post_in) == .float32 and
+        api.getShape(wn).len == 1 and api.getShape(wn)[0] == hs[2] and (wd == .float32 or wd == .bfloat16);
 }
 
 /// `mixExpandNorm(h, y, post_in)` of `y = RMSNorm_ow(W_o's rows)` finished in the launch from that launch's k-split
 /// partials `op` [L * osplit, D] f32 and its `osvh` [D] (f16), the norm over `ow` [D] with `o_eps` as
 /// `rows_finish_rms_thru` takes it: the bytes of that finish and `mixExpandNorm`. The caller frees all three.
-pub fn mixExpandNormParts(s: mlx.mlx_stream, h: Arr, post_in: Arr, op: Arr, osvh: Arr, osplit: c_int, ow: Arr, o_eps: f32, hw: hck.HcWeights, eps: Arr, norm_w: Arr) !Normed {
+pub fn mixExpandNormParts(s: api.Stream, h: Arr, post_in: Arr, op: Arr, osvh: Arr, osplit: c_int, ow: Arr, o_eps: f32, hw: hck.HcWeights, eps: Arr, norm_w: Arr) !Normed {
     if (!expandPartsApplies(s, h, post_in, op, osvh, osplit, ow, hw.fn_w, hw.scale)) return error.Hy4HcPartsShape;
     return runSplit(s, &.{ h, op, osvh, ow, post_in, hw.fn_w, hw.scale, hw.base, eps, norm_w }, h, norm_w, hw.base, .expand_parts, kcfg.bits(o_eps), osplit);
 }
 
 /// `mixExpandNormParts` of W_o's finished rows `oy` [L, D] f32 (the bytes its finish gives) in place of its partials:
 /// the bytes of `rows_finish_rms_thru`'s norm over `ow` with `o_eps` and `mixExpandNorm`. The caller frees all three.
-pub fn mixExpandNormRows(s: mlx.mlx_stream, h: Arr, post_in: Arr, oy: Arr, ow: Arr, o_eps: f32, hw: hck.HcWeights, eps: Arr, norm_w: Arr) !Normed {
+pub fn mixExpandNormRows(s: api.Stream, h: Arr, post_in: Arr, oy: Arr, ow: Arr, o_eps: f32, hw: hck.HcWeights, eps: Arr, norm_w: Arr) !Normed {
     if (!expandRowsApplies(s, h, post_in, oy, ow, hw.fn_w, hw.scale)) return error.Hy4HcPartsShape;
     return run(s, &.{ h, oy, ow, post_in, hw.fn_w, hw.scale, hw.base, eps, norm_w }, h, norm_w, hw.base, .expand_rows, kcfg.bits(o_eps));
 }
 
 /// Whether `mixExpandNormRows` takes `h` [L, HC, D] (`applies`), `post_in` [L, HC] f32, `oy` [L, D] f32 and `ow` [D]
 /// (f32 or BF16), D on the 128 grid within `t_y`'s 3,072-float cap.
-pub fn expandRowsApplies(s: mlx.mlx_stream, h: Arr, post_in: Arr, oy: Arr, ow: Arr, fn_w: Arr, scale: Arr) bool {
+pub fn expandRowsApplies(s: api.Stream, h: Arr, post_in: Arr, oy: Arr, ow: Arr, fn_w: Arr, scale: Arr) bool {
     if (!applies(s, h, fn_w, scale)) return false;
-    const hs = mlx.getShape(h);
+    const hs = api.getShape(h);
     const d = hs[2];
     const lanes = [_]c_int{ hs[0], hs[1] };
     const rows = [_]c_int{ hs[0], d };
-    const od = mlx.mlx_array_dtype(ow);
-    return @rem(d, 128) == 0 and d <= 3072 and std.mem.eql(c_int, mlx.getShape(oy), &rows) and mlx.mlx_array_dtype(oy) == .float32 and
-        mlx.mlx_array_size(ow) == @as(usize, @intCast(d)) and (od == .float32 or od == .bfloat16) and
-        std.mem.eql(c_int, mlx.getShape(post_in), &lanes) and mlx.mlx_array_dtype(post_in) == .float32;
+    const od = api.dtype(ow);
+    return @rem(d, 128) == 0 and d <= 3072 and std.mem.eql(c_int, api.getShape(oy), &rows) and api.dtype(oy) == .float32 and
+        api.size(ow) == @as(usize, @intCast(d)) and (od == .float32 or od == .bfloat16) and
+        std.mem.eql(c_int, api.getShape(post_in), &lanes) and api.dtype(post_in) == .float32;
 }
 
 /// Whether `mixExpandNormParts` takes `h` [L, HC, D] (`applies`), `post_in` [L, HC] f32, `op` [L * osplit, D] f32,
 /// `osvh` [D] f16 and `ow` [D] (f32 or BF16), D on the 128 grid within `t_y`'s 3,072-float cap.
-pub fn expandPartsApplies(s: mlx.mlx_stream, h: Arr, post_in: Arr, op: Arr, osvh: Arr, osplit: c_int, ow: Arr, fn_w: Arr, scale: Arr) bool {
+pub fn expandPartsApplies(s: api.Stream, h: Arr, post_in: Arr, op: Arr, osvh: Arr, osplit: c_int, ow: Arr, fn_w: Arr, scale: Arr) bool {
     if (!applies(s, h, fn_w, scale) or osplit < 1) return false;
-    const hs = mlx.getShape(h);
+    const hs = api.getShape(h);
     const d = hs[2];
     const lanes = [_]c_int{ hs[0], hs[1] };
     const parts = [_]c_int{ hs[0] * osplit, d };
-    const od = mlx.mlx_array_dtype(ow);
-    return @rem(d, 128) == 0 and d <= 3072 and std.mem.eql(c_int, mlx.getShape(op), &parts) and mlx.mlx_array_dtype(op) == .float32 and
-        mlx.mlx_array_size(osvh) == @as(usize, @intCast(d)) and mlx.mlx_array_dtype(osvh) == .float16 and
-        mlx.mlx_array_size(ow) == @as(usize, @intCast(d)) and (od == .float32 or od == .bfloat16) and
-        std.mem.eql(c_int, mlx.getShape(post_in), &lanes) and mlx.mlx_array_dtype(post_in) == .float32;
+    const od = api.dtype(ow);
+    return @rem(d, 128) == 0 and d <= 3072 and std.mem.eql(c_int, api.getShape(op), &parts) and api.dtype(op) == .float32 and
+        api.size(osvh) == @as(usize, @intCast(d)) and api.dtype(osvh) == .float16 and
+        api.size(ow) == @as(usize, @intCast(d)) and (od == .float32 or od == .bfloat16) and
+        std.mem.eql(c_int, api.getShape(post_in), &lanes) and api.dtype(post_in) == .float32;
 }
 
 /// Whether `backMixNorm` takes `h` [L, HC, D] (`applies`), `post_in` [L, HC] f32, the rows `a` and `b` [L, D] and the
 /// norm weight `wn` [D] (f32 or BF16, D within `t_y`'s 3,072-float cap).
-pub fn backApplies(s: mlx.mlx_stream, h: Arr, post_in: Arr, a: Arr, b: Arr, wn: Arr, fn_w: Arr, scale: Arr) bool {
+pub fn backApplies(s: api.Stream, h: Arr, post_in: Arr, a: Arr, b: Arr, wn: Arr, fn_w: Arr, scale: Arr) bool {
     if (!applies(s, h, fn_w, scale)) return false;
-    const hs = mlx.getShape(h);
+    const hs = api.getShape(h);
     const rows = [_]c_int{ hs[0], hs[2] };
     const lanes = [_]c_int{ hs[0], hs[1] };
     inline for (.{ a, b }) |r| {
-        const dt = mlx.mlx_array_dtype(r);
-        if (!std.mem.eql(c_int, mlx.getShape(r), &rows) or (dt != .float32 and dt != .bfloat16)) return false;
+        const dt = api.dtype(r);
+        if (!std.mem.eql(c_int, api.getShape(r), &rows) or (dt != .float32 and dt != .bfloat16)) return false;
     }
-    const wd = mlx.mlx_array_dtype(wn);
-    return hs[2] <= 3072 and std.mem.eql(c_int, mlx.getShape(post_in), &lanes) and mlx.mlx_array_dtype(post_in) == .float32 and
-        mlx.getShape(wn).len == 1 and mlx.getShape(wn)[0] == hs[2] and (wd == .float32 or wd == .bfloat16);
+    const wd = api.dtype(wn);
+    return hs[2] <= 3072 and std.mem.eql(c_int, api.getShape(post_in), &lanes) and api.dtype(post_in) == .float32 and
+        api.getShape(wn).len == 1 and api.getShape(wn)[0] == hs[2] and (wd == .float32 or wd == .bfloat16);
 }
 
 // ── tests ────────────────────────────────────────────────────────────────────────────────────────
@@ -1174,29 +1167,29 @@ pub fn backApplies(s: mlx.mlx_stream, h: Arr, post_in: Arr, a: Arr, b: Arr, wn: 
 const testing = std.testing;
 const Ops = @import("../mlx_ops.zig").Ops;
 
-fn randomArr(o: *Ops, shape: []const c_int, dt: mlx.mlx_dtype, seed: u64, sc: f64) !Arr {
+fn randomArr(o: *Ops, shape: []const c_int, dt: api.Dtype, seed: u64, sc: f64) !Arr {
     var n: usize = 1;
     for (shape) |d| n *= @intCast(d);
     const v = try testing.allocator.alloc(f32, n);
     defer testing.allocator.free(v);
     var r = std.Random.DefaultPrng.init(seed);
     for (v) |*d| d.* = @floatCast(r.random().floatNorm(f64) * sc);
-    return o.cast(try o.own(mlx.mlx_array_new_data(v.ptr, shape.ptr, @intCast(shape.len), .float32)), dt);
+    return o.cast(try o.own(try api.newData(v.ptr, shape, .float32)), dt);
 }
 
 fn bytesOf(o: *Ops, a: Arr) ![]const u8 {
     const c = try o.contiguous(a);
-    try mlx.check(mlx.mlx_array_eval(c));
-    return std.mem.sliceAsBytes((mlx.mlx_array_data_float32(c) orelse return error.HostRead)[0..mlx.mlx_array_size(c)]);
+    try api.eval(c);
+    return std.mem.sliceAsBytes(try api.data(f32, c));
 }
 
 test "hy4 hc: a decode row's mix and its collapse and norm in one launch give the bytes of the tiled mix and the identity norm after it, the expanded stream's too, at the release's 4 streams of 3,072 and the tiny's, one row and six" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
     const tg_was = hck.hc_tg;
     defer hck.hc_tg = tg_was;
@@ -1222,12 +1215,12 @@ test "hy4 hc: a decode row's mix and its collapse and norm in one launch give th
         _ = try o.own(want.pre);
         const wp = try bytesOf(&o, try o.own(want.post));
         const wh = try bytesOf(&o, try o.own(want.h));
-        const before = mlx.engine.stats().dispatches;
+        const before = api.engine.stats().dispatches;
         const got = try mixNorm(es, h, hw, eps, w);
         const gp = try o.own(got.post);
         const gh = try o.own(got.h);
-        try mlx.check(mlx.mlx_array_eval(gh));
-        try testing.expectEqual(@as(u64, 1), mlx.engine.stats().dispatches - before);
+        try api.eval(gh);
+        try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - before);
         try testing.expectEqualSlices(u8, wp, try bytesOf(&o, gp));
         try testing.expectEqualSlices(u8, wh, try bytesOf(&o, gh));
         // The mix over the expanded stream.
@@ -1245,13 +1238,13 @@ test "hy4 hc: a decode row's mix and its collapse and norm in one launch give th
 }
 
 test "hy4 hc: a layer's combine norm and write-back and the next layer's mix and norm in one launch give the bytes of rowsExpand and the mix after it, at the release's 4 streams of 3,072 and the tiny's, one row and six, 1,024 lanes and 512" {
-    try mlx.requireGpu();
+    try api.requireGpu();
     const hy4_norm = @import("hy4_norm.zig");
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
     const tg_was = hck.hc_tg;
     defer hck.hc_tg = tg_was;
@@ -1280,13 +1273,13 @@ test "hy4 hc: a layer's combine norm and write-back and the next layer's mix and
         const wm = try bytesOf(&o, m);
         const wp = try bytesOf(&o, try o.own(want.post));
         const wh = try bytesOf(&o, try o.own(want.h));
-        const before = mlx.engine.stats().dispatches;
+        const before = api.engine.stats().dispatches;
         const got = try backMixNorm(es, h, pin, up, shared, wn, 1e-5, hw, eps, w);
         const gm = try o.own(got.m.?);
         const gp = try o.own(got.post);
         const gh = try o.own(got.h);
-        try mlx.check(mlx.mlx_array_eval(gh));
-        try testing.expectEqual(@as(u64, 1), mlx.engine.stats().dispatches - before);
+        try api.eval(gh);
+        try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - before);
         try testing.expectEqualSlices(u8, wm, try bytesOf(&o, gm));
         try testing.expectEqualSlices(u8, wp, try bytesOf(&o, gp));
         try testing.expectEqualSlices(u8, wh, try bytesOf(&o, gh));
@@ -1338,7 +1331,7 @@ const FormCase = struct {
     /// `init`'s shapes and dtypes filled with zeros: what a grant reads, outside a test.
     fn zeros(o: *Ops, t: c_int, d: c_int, osplit: c_int) !FormCase {
         const z = struct {
-            fn of(od: *Ops, shape: []const c_int, dt: mlx.mlx_dtype) !Arr {
+            fn of(od: *Ops, shape: []const c_int, dt: api.Dtype) !Arr {
                 return od.contiguous(try od.zeros(shape, dt));
             }
         }.of;
@@ -1377,12 +1370,12 @@ const FormCase = struct {
 };
 
 test "hy4 hc: the wide launch gives the one-threadgroup launch's bytes for every form, one launch a site, at the release's 4 streams of 3,072 and the tiny's, one row, three (a padded grid) and eight, 1,024 lanes and 512" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
     const tg_was = hck.hc_tg;
     defer hck.hc_tg = tg_was;
@@ -1404,11 +1397,11 @@ test "hy4 hc: the wide launch gives the one-threadgroup launch's bytes for every
             const wp = try bytesOf(&o, want.post);
             const wh = try bytesOf(&o, want.h);
             wide_on = true;
-            const before = mlx.engine.stats().dispatches;
+            const before = api.engine.stats().dispatches;
             const wide_before = wide_launches;
             const got = try c.run(&o, form);
-            try mlx.check(mlx.mlx_array_eval(got.h));
-            try testing.expectEqual(@as(u64, 1), mlx.engine.stats().dispatches - before);
+            try api.eval(got.h);
+            try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - before);
             // A form whose wide pipeline this GPU refuses at this width (an M1 at 1,024 lanes) runs one threadgroup a row.
             if (wide_launches == wide_before) try testing.expect(refusedGrants() > 0) else try testing.expectEqual(wide_before + 1, wide_launches);
             try testing.expectEqualSlices(u8, wp, try bytesOf(&o, got.post));
@@ -1419,14 +1412,14 @@ test "hy4 hc: the wide launch gives the one-threadgroup launch's bytes for every
 }
 
 test "hy4 hc: where the GPU grants the wide mix fewer threads a group than hc_tg, each row runs one threadgroup with the same bytes, from then on" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
-    const kn = mlx.engine.kernel;
+    const kn = api.kernel_mod;
     forgetGrants();
     defer {
         kn.grant_cap = std.math.maxInt(usize);
@@ -1443,25 +1436,25 @@ test "hy4 hc: where the GPU grants the wide mix fewer threads a group than hc_tg
     kn.grant_cap = hck.hc_tg / 2;
     kn.grant_cap_name = "sushi_hy4_hc_mix_norm_wide";
     for (0..2) |_| {
-        const before = mlx.engine.stats().dispatches;
+        const before = api.engine.stats().dispatches;
         const got = try c.run(&o, .plain);
-        try mlx.check(mlx.mlx_array_eval(got.h));
-        try testing.expectEqual(@as(u64, 1), mlx.engine.stats().dispatches - before);
-        try testing.expect(grants.count() == 1 and refusedGrants() == 1 and !mlx.errorPending());
+        try api.eval(got.h);
+        try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - before);
+        try testing.expect(grants.count() == 1 and refusedGrants() == 1);
         try testing.expectEqualSlices(u8, try bytesOf(&o, want.post), try bytesOf(&o, got.post));
         try testing.expectEqualSlices(u8, try bytesOf(&o, want.h), try bytesOf(&o, got.h));
     }
 }
 
 test "hy4 hc: where the GPU grants a form's one-threadgroup launch fewer threads than hc_tg too, its rows run at the widest halving it grants, with that width's bytes, from then on" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
-    const kn = mlx.engine.kernel;
+    const kn = api.kernel_mod;
     const tg_was = hck.hc_tg;
     defer {
         kn.grant_cap = std.math.maxInt(usize);
@@ -1482,8 +1475,7 @@ test "hy4 hc: where the GPU grants a form's one-threadgroup launch fewer threads
         var got: [2]Normed = undefined;
         for (&got) |*g| {
             g.* = try c.run(&o, form);
-            try mlx.check(mlx.mlx_array_eval(g.h));
-            try testing.expect(!mlx.errorPending());
+            try api.eval(g.h);
         }
         try testing.expectEqual(@as(usize, 1), narrow_tgs.count());
         var latched = narrow_tgs.valueIterator();
@@ -1506,14 +1498,14 @@ test "hy4 hc: where the GPU grants a form's one-threadgroup launch fewer threads
 }
 
 test "hy4 hc: a dry recording that meets a one-threadgroup launch no probe latched (a prefill chunk's rows past rows_max) records it at the width the load's probe left, census or none, and plans what the real launch runs" {
-    try mlx.requireGpu();
+    try api.requireGpu();
     const core = @import("../tensor/core.zig");
     const plan = @import("../tensor/plan/plan_api.zig");
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
     const tg_was = hck.hc_tg;
     defer hck.hc_tg = tg_was;
@@ -1523,7 +1515,7 @@ test "hy4 hc: a dry recording that meets a one-threadgroup launch no probe latch
     var o: Ops = .{ .s = es };
     defer o.deinit();
     const c = try FormCase.init(&o, 16, 3072, 32, 13);
-    try mlx.check(mlx.mlx_array_eval(c.h));
+    try api.eval(c.h);
     try testing.expect(!takesWide(es, 16, 4));
     for ([_]Form{ .plain, .expand, .back }) |form| {
         forgetGrants();
@@ -1548,7 +1540,7 @@ test "hy4 hc: a dry recording that meets a one-threadgroup launch no probe latch
                 defer core.endRecording() catch {};
                 break :blk try c.run(&od, form);
             };
-            try mlx.check(mlx.mlx_array_eval(got.h));
+            try api.eval(got.h);
         }
         try testing.expectEqual(@as(?plan.trace_mod.Difference, null), plan.trace_mod.firstDifference(real.view(), dry.view()));
     }
@@ -1563,16 +1555,16 @@ fn refusedGrants() usize {
 }
 
 test "hy4 hc: a GPU that refuses one form's wide pipeline: a dry recording with no grant is refused by name, a census notes each form's pipeline, the probe latches each grant, and each form then plans what it runs, the granted ones wide" {
-    try mlx.requireGpu();
+    try api.requireGpu();
     const core = @import("../tensor/core.zig");
     const plan = @import("../tensor/plan/plan_api.zig");
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
-    const kn = mlx.engine.kernel;
+    const kn = api.kernel_mod;
     defer {
         kn.grant_cap = std.math.maxInt(usize);
         kn.grant_cap_name = "";
@@ -1582,7 +1574,7 @@ test "hy4 hc: a GPU that refuses one form's wide pipeline: a dry recording with 
     var o: Ops = .{ .s = es };
     defer o.deinit();
     const c = try FormCase.init(&o, 1, 3072, 32, 7);
-    try mlx.check(mlx.mlx_array_eval(c.h));
+    try api.eval(c.h);
     // The forms whose wide pipeline this GPU itself refuses (an M1 refuses the heavier ones at 1,024 lanes).
     var own: [forms.len]bool = undefined;
     for (forms, &own) |form, *r| {
@@ -1590,7 +1582,7 @@ test "hy4 hc: a GPU that refuses one form's wide pipeline: a dry recording with 
         var od: Ops = .{ .s = es };
         defer od.deinit();
         const got = try c.run(&od, form);
-        try mlx.check(mlx.mlx_array_eval(got.h));
+        try api.eval(got.h);
         r.* = refusedGrants() > 0;
     }
     const Rec = struct {
@@ -1608,7 +1600,7 @@ test "hy4 hc: a GPU that refuses one form's wide pipeline: a dry recording with 
                 defer core.endRecording() catch {};
                 break :blk try cs.run(od, form);
             };
-            if (!dry) try mlx.check(mlx.mlx_array_eval(got.h));
+            if (!dry) try api.eval(got.h);
         }
     };
     for ([_]Form{ .expand, .expand_parts }) |capped| {
@@ -1667,14 +1659,13 @@ test "hy4 hc: a GPU that refuses one form's wide pipeline: a dry recording with 
     }
 }
 
-
 test "hy4 hc: a census refuses by name an input it cannot note (more inputs than it holds, or a rank past three), and notes nothing" {
-    try mlx.requireGpu();
+    try api.requireGpu();
     const one = [_]f32{0};
-    const flat = try mlx.newData(&one, &[_]c_int{1}, .float32);
-    defer _ = mlx.mlx_array_free(flat);
-    const deep = try mlx.newData(&one, &[_]c_int{ 1, 1, 1, 1 }, .float32);
-    defer _ = mlx.mlx_array_free(deep);
+    const flat = try api.newData(&one, &.{1}, .float32);
+    defer api.free(flat);
+    const deep = try api.newData(&one, &.{ 1, 1, 1, 1 }, .float32);
+    defer api.free(deep);
     var cs: Census = .{};
     defer cs.deinit();
     const pipe: Pipe = .{ .form = .plain, .wide = true, .hc = 4, .d = 1, .tg = 1, .eps = 0, .osplit = 0, .dts = @splat(0xff) };
@@ -1685,13 +1676,13 @@ test "hy4 hc: a census refuses by name an input it cannot note (more inputs than
 }
 
 test "hy4 hc: prefill rows past rows_max run plain, expand and back in one launch each, byte for byte" {
-    try mlx.requireGpu();
+    try api.requireGpu();
     const hy4_norm = @import("hy4_norm.zig");
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
     const tg_was = hck.hc_tg;
     defer hck.hc_tg = tg_was;
@@ -1721,12 +1712,12 @@ test "hy4 hc: prefill rows past rows_max run plain, expand and back in one launc
         _ = try o.own(want.pre);
         const wp = try bytesOf(&o, try o.own(want.post));
         const wh = try bytesOf(&o, try o.own(want.h));
-        const b0 = mlx.engine.stats().dispatches;
+        const b0 = api.engine.stats().dispatches;
         const got = try mixNorm(es, h, hw, eps, w);
         const gp = try o.own(got.post);
         const gh = try o.own(got.h);
-        try mlx.check(mlx.mlx_array_eval(gh));
-        try testing.expectEqual(@as(u64, 1), mlx.engine.stats().dispatches - b0);
+        try api.eval(gh);
+        try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - b0);
         try testing.expectEqualSlices(u8, wp, try bytesOf(&o, gp));
         try testing.expectEqualSlices(u8, wh, try bytesOf(&o, gh));
 
@@ -1736,13 +1727,13 @@ test "hy4 hc: prefill rows past rows_max run plain, expand and back in one launc
         _ = try o.own(wx.pre);
         const xp = try bytesOf(&o, try o.own(wx.post));
         const xh = try bytesOf(&o, try o.own(wx.h));
-        const b1 = mlx.engine.stats().dispatches;
+        const b1 = api.engine.stats().dispatches;
         const gx = try mixExpandNorm(es, h, y, pin, hw, eps, w);
         const gxm = try o.own(gx.m.?);
         const gxp = try o.own(gx.post);
         const gxh = try o.own(gx.h);
-        try mlx.check(mlx.mlx_array_eval(gxh));
-        try testing.expectEqual(@as(u64, 1), mlx.engine.stats().dispatches - b1);
+        try api.eval(gxh);
+        try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - b1);
         try testing.expectEqualSlices(u8, xp, try bytesOf(&o, gxp));
         try testing.expectEqualSlices(u8, xh, try bytesOf(&o, gxh));
         try testing.expectEqualSlices(u8, em, try bytesOf(&o, gxm));
@@ -1752,13 +1743,13 @@ test "hy4 hc: prefill rows past rows_max run plain, expand and back in one launc
         const bwm = try bytesOf(&o, bm);
         const bwp = try bytesOf(&o, try o.own(bw.post));
         const bwh = try bytesOf(&o, try o.own(bw.h));
-        const b2 = mlx.engine.stats().dispatches;
+        const b2 = api.engine.stats().dispatches;
         const bg = try backMixNorm(es, h, pin, up, shared, wn, 1e-5, hw, eps, w);
         const bgm = try o.own(bg.m.?);
         const bgp = try o.own(bg.post);
         const bgh = try o.own(bg.h);
-        try mlx.check(mlx.mlx_array_eval(bgh));
-        try testing.expectEqual(@as(u64, 1), mlx.engine.stats().dispatches - b2);
+        try api.eval(bgh);
+        try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - b2);
         try testing.expectEqualSlices(u8, bwm, try bytesOf(&o, bgm));
         try testing.expectEqualSlices(u8, bwp, try bytesOf(&o, bgp));
         try testing.expectEqualSlices(u8, bwh, try bytesOf(&o, bgh));
@@ -1766,13 +1757,13 @@ test "hy4 hc: prefill rows past rows_max run plain, expand and back in one launc
 }
 
 test "hy4 hc: expandNormMixNorm norms a single bf16 sublayer output, expands and mixes in one launch, byte for byte" {
-    try mlx.requireGpu();
+    try api.requireGpu();
     const hy4_norm = @import("hy4_norm.zig");
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const es = api.stream();
+    const scope = api.enter(es);
     defer scope.end();
     var o: Ops = .{ .s = es };
     defer o.deinit();
@@ -1797,14 +1788,14 @@ test "hy4 hc: expandNormMixNorm norms a single bf16 sublayer output, expands and
     const wp = try bytesOf(&o, try o.own(want.post));
     const wh = try bytesOf(&o, try o.own(want.h));
 
-    try mlx.check(mlx.mlx_array_eval(y_raw));
-    const before = mlx.engine.stats().dispatches;
+    try api.eval(y_raw);
+    const before = api.engine.stats().dispatches;
     const got = try expandNormMixNorm(es, h, pin, y_raw, wn, 1e-5, hw, eps, w);
     const gm = try o.own(got.m.?);
     const gp = try o.own(got.post);
     const gh = try o.own(got.h);
-    try mlx.check(mlx.mlx_array_eval(gh));
-    try testing.expectEqual(@as(u64, 1), mlx.engine.stats().dispatches - before);
+    try api.eval(gh);
+    try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - before);
     try testing.expectEqualSlices(u8, wm, try bytesOf(&o, gm));
     try testing.expectEqualSlices(u8, wp, try bytesOf(&o, gp));
     try testing.expectEqualSlices(u8, wh, try bytesOf(&o, gh));

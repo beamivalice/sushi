@@ -1,6 +1,6 @@
 //! Hy4-Flash's samples on the arena (D97 everywhere), backed by `sample_binding`.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
 const sample_arena = plan.sample_arena;
 const sample_binding = @import("../tensor/plan/sample_binding.zig");
@@ -65,16 +65,15 @@ pub const record = Binding.record;
 
 test "hy4 sample plan: sampleRowsMax covers grouped joined rows without clamping to verify_rows_max and fillAscendingCuts fits cap" {
     const testing = std.testing;
-    const s = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(s);
+    const s = api.stream();
     var m = hy4_model.Model{
         .gpa = testing.allocator,
         .config = .{ .layers = 0, .window = 4 },
         .s = s,
-        .embed = mlx.mlx_array_new(),
-        .lm_head = mlx.mlx_array_new(),
-        .final_norm = mlx.mlx_array_new(),
-        .head_mix = .{ .fn_ = mlx.mlx_array_new(), .base = mlx.mlx_array_new(), .scale = mlx.mlx_array_new() },
+        .embed = api.empty(),
+        .lm_head = api.empty(),
+        .final_norm = api.empty(),
+        .head_mix = .{ .fn_ = api.empty(), .base = api.empty(), .scale = api.empty() },
         .logits_rows = 16,
     };
     var p = Spec.Plans{

@@ -8,7 +8,7 @@ const std = @import("std");
 const model = @import("../model.zig");
 const model_parse = @import("../model_parse.zig");
 const model_weights = @import("../model_weights.zig");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const chat = @import("../chat.zig");
 const log = @import("../log.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
@@ -70,60 +70,60 @@ pub const Tower = struct {
     }
 
     /// Step-5 runs every forward on the Sushi Cooler engine stream.
-    pub fn ownStream(_: *const Tower) ?mlx.mlx_stream {
-        return mlx.engine.stream();
+    pub fn ownStream(_: *const Tower) ?api.Stream {
+        return api.stream();
     }
 
     /// A request's `Media`: its images' `rows` rows (`step5_encode_plan.makeMedia`).
-    pub fn makeMedia(self: *Tower, rows: usize) !mlx.mlx_array {
+    pub fn makeMedia(self: *Tower, rows: usize) !api.Arr {
         return step5_encode_plan.makeMedia(self.tower.v, rows);
     }
 
     /// Encodes one image tile from host CHW f32 bytes `[1, 3, grid_h * patch, grid_w * patch]` into `media` from `row0`
     /// on the load's planned wide arena (or directly on the pool when unplanned).
-    pub fn encodeInto(self: *Tower, xfm: *@import("../trunk.zig").Trunk, media: *mlx.mlx_array, row0: usize, pixels: []const u8, grid_h: u32, grid_w: u32) !void {
+    pub fn encodeInto(self: *Tower, xfm: *@import("../trunk.zig").Trunk, media: *api.Arr, row0: usize, pixels: []const u8, grid_h: u32, grid_w: u32) !void {
         const m = xfm.arch_state.step5.model orelse return error.Step5ModelMissing;
         return step5_encode_plan.run(m.plans, &self.tower, media, row0, pixels, grid_h, grid_w);
     }
 
     /// Direct forward of `[1, 3, H, W]` or flat `[N, 3 * P * P]` float32 pixels -> `[1, rows, out_hidden]` BF16.
-    pub fn forward(self: *Tower, patches: mlx.mlx_array, grid_h: u32, grid_w: u32) !mlx.mlx_array {
-        const scope = mlx.engine.enter(mlx.engine.stream());
+    pub fn forward(self: *Tower, patches: api.Arr, grid_h: u32, grid_w: u32) !api.Arr {
+        const scope = api.enter(api.stream());
         defer scope.end();
-        var o: Ops = .{ .s = mlx.engine.stream() };
+        var o: Ops = .{ .s = api.stream() };
         defer o.deinit();
-        const sh = mlx.getShape(patches);
+        const sh = api.getShape(patches);
         const h: c_int = @intCast(grid_h * self.tower.v.patch_size);
         const w: c_int = @intCast(grid_w * self.tower.v.patch_size);
         const c_in: c_int = @intCast(self.tower.v.num_channels);
         const pv = if (sh.len == 4) patches else try o.reshape(patches, &.{ 1, c_in, h, w });
         const rows = try self.tower.encodeImages(&o, pv, null);
         const out = try o.result(rows);
-        errdefer _ = mlx.mlx_array_free(out);
-        try mlx.check(mlx.mlx_array_eval(out));
+        errdefer api.free(out);
+        try api.eval(out);
         return out;
     }
 
     /// Direct forward of `grid_t` overview video frames `[grid_t, 3, H, W]` or flat `[grid_t * grid_h * grid_w, 3 * P * P]`
     /// float32 pixels -> `[1, grid_t * rows, out_hidden]` BF16.
-    pub fn forwardVideo(self: *Tower, patches: mlx.mlx_array, grid_t: u32, grid_h: u32, grid_w: u32) !mlx.mlx_array {
+    pub fn forwardVideo(self: *Tower, patches: api.Arr, grid_t: u32, grid_h: u32, grid_w: u32) !api.Arr {
         if (grid_t == 0) return error.Step5VisionShape;
-        const scope = mlx.engine.enter(mlx.engine.stream());
+        const scope = api.enter(api.stream());
         defer scope.end();
-        var o: Ops = .{ .s = mlx.engine.stream() };
+        var o: Ops = .{ .s = api.stream() };
         defer o.deinit();
-        const sh = mlx.getShape(patches);
+        const sh = api.getShape(patches);
         const t_in: c_int = @intCast(grid_t);
         const h: c_int = @intCast(grid_h * self.tower.v.patch_size);
         const w: c_int = @intCast(grid_w * self.tower.v.patch_size);
         const c_in: c_int = @intCast(self.tower.v.num_channels);
         const pv = if (sh.len == 4) patches else try o.reshape(patches, &.{ t_in, c_in, h, w });
         const rows = try self.tower.encodeImages(&o, pv, null);
-        const rsh = mlx.getShape(rows);
+        const rsh = api.getShape(rows);
         const flat = try o.reshape(rows, &.{ 1, rsh[0] * rsh[1], rsh[2] });
         const out = try o.result(flat);
-        errdefer _ = mlx.mlx_array_free(out);
-        try mlx.check(mlx.mlx_array_eval(out));
+        errdefer api.free(out);
+        try api.eval(out);
         return out;
     }
 };
@@ -1213,19 +1213,19 @@ test "step5 media: Tower.forwardVideo and frame-by-frame step5_encode_plan.run p
         .out_hidden = 32,
     };
 
-    const was = mlx.engine.enabled;
-    const was_own = mlx.engine.own_weights;
+    const was = api.engine.enabled;
+    const was_own = api.engine.own_weights;
     defer {
-        mlx.engine.enabled = was;
-        mlx.engine.own_weights = was_own;
+        api.engine.enabled = was;
+        api.engine.own_weights = was_own;
     }
-    mlx.engine.enabled = true;
-    mlx.engine.own_weights = true;
+    api.engine.enabled = true;
+    api.engine.own_weights = true;
     defer {
-        mlx.engine.close();
-        mlx.engine.trim();
+        api.engine.close();
+        api.engine.trim();
     }
-    const scope = mlx.engine.enter(mlx.engine.stream());
+    const scope = api.enter(api.stream());
     defer scope.end();
 
     const putBf16 = struct {
@@ -1235,13 +1235,13 @@ test "step5 media: Tower.forwardVideo and frame-by-frame step5_encode_plan.run p
             const buf = try w.allocator.alloc(f32, total);
             defer w.allocator.free(buf);
             for (buf, 0..) |*x, i| x.* = @as(f32, @floatFromInt((i *% 17 +% seed) % 31)) * 0.02 - 0.3;
-            const f32_arr = try mlx.newData(buf.ptr, shape, .float32);
-            defer _ = mlx.mlx_array_free(f32_arr);
-            var o: Ops = .{ .s = mlx.engine.stream() };
+            const f32_arr = try api.newData(buf.ptr, shape, .float32);
+            defer api.free(f32_arr);
+            var o: Ops = .{ .s = api.stream() };
             defer o.deinit();
             const bf = try o.result(try o.cast(f32_arr, .bfloat16));
-            errdefer _ = mlx.mlx_array_free(bf);
-            try mlx.check(mlx.mlx_array_eval(bf));
+            errdefer api.free(bf);
+            try api.eval(bf);
             try w.map.ensureUnusedCapacity(1);
             const key = try w.allocator.dupe(u8, name);
             w.map.putAssumeCapacity(key, bf);
@@ -1292,11 +1292,11 @@ test "step5 media: Tower.forwardVideo and frame-by-frame step5_encode_plan.run p
     for (host, 0..) |*x, i| x.* = @as(f32, @floatFromInt(i % 29)) * 0.05 - 0.7;
 
     // 1. Direct Tower.forwardVideo on [grid_t, 3, 16, 16] -> [1, grid_t * rows_per_frame, out_hidden].
-    const pv = try mlx.newData(host.ptr, &[_]c_int{ @intCast(grid_t), 3, 16, 16 }, .float32);
-    defer _ = mlx.mlx_array_free(pv);
+    const pv = try api.newData(host.ptr, &[_]c_int{ @intCast(grid_t), 3, 16, 16 }, .float32);
+    defer api.free(pv);
     const batched = try tower.forwardVideo(pv, grid_t, g, g);
-    defer _ = mlx.mlx_array_free(batched);
-    const bsh = mlx.getShape(batched);
+    defer api.free(batched);
+    const bsh = api.getShape(batched);
     try testing.expectEqual(@as(usize, 3), bsh.len);
     try testing.expectEqual(@as(c_int, 1), bsh[0]);
     try testing.expectEqual(@as(c_int, @intCast(grid_t * rows_per_frame)), bsh[1]);
@@ -1304,7 +1304,7 @@ test "step5 media: Tower.forwardVideo and frame-by-frame step5_encode_plan.run p
 
     // 2. Frame-by-frame step5_encode_plan.run into makeMedia(grid_t * rows_per_frame) (serving EncodeRun path).
     var media = try tower.makeMedia(grid_t * rows_per_frame);
-    defer _ = mlx.mlx_array_free(media);
+    defer api.free(media);
     const bytes = std.mem.sliceAsBytes(host);
     const frame_bytes = frame_floats * @sizeOf(f32);
     for (0..grid_t) |fi| {
@@ -1312,17 +1312,15 @@ test "step5 media: Tower.forwardVideo and frame-by-frame step5_encode_plan.run p
     }
 
     // Compare batched forwardVideo vs frame-by-frame Media buffer in FP32.
-    var o: Ops = .{ .s = mlx.engine.stream() };
+    var o: Ops = .{ .s = api.stream() };
     defer o.deinit();
     const b_f32 = try o.result(try o.cast(batched, .float32));
-    defer _ = mlx.mlx_array_free(b_f32);
+    defer api.free(b_f32);
     const m_f32 = try o.result(try o.cast(media, .float32));
-    defer _ = mlx.mlx_array_free(m_f32);
-    try mlx.check(mlx.mlx_array_eval(b_f32));
-    try mlx.check(mlx.mlx_array_eval(m_f32));
+    defer api.free(m_f32);
     const n_elems: usize = grid_t * rows_per_frame * v.out_hidden;
-    const b_slice = (mlx.mlx_array_data_float32(b_f32) orelse return error.MissingData)[0..n_elems];
-    const m_slice = (mlx.mlx_array_data_float32(m_f32) orelse return error.MissingData)[0..n_elems];
+    const b_slice = (try api.data(f32, b_f32))[0..n_elems];
+    const m_slice = (try api.data(f32, m_f32))[0..n_elems];
     for (b_slice, m_slice) |bv, mv| {
         try testing.expectApproxEqAbs(bv, mv, 1e-3);
     }

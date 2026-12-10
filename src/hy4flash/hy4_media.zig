@@ -4,7 +4,7 @@
 const std = @import("std");
 const model = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const chat = @import("../chat.zig");
 const log = @import("../log.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
@@ -30,30 +30,30 @@ pub const Tower = struct {
     }
 
     /// The engine runs every Hy4 forward, the tower's too.
-    pub fn ownStream(_: *const Tower) ?mlx.mlx_stream {
-        return mlx.engine.stream();
+    pub fn ownStream(_: *const Tower) ?api.Stream {
+        return api.stream();
     }
 
     /// A request's `Media`: its images' `rows` rows (`hy4_encode_plan.makeMedia`).
-    pub fn makeMedia(self: *Tower, rows: usize) !mlx.mlx_array {
+    pub fn makeMedia(self: *Tower, rows: usize) !api.Arr {
         return hy4_encode_plan.makeMedia(self.tower.v, rows);
     }
 
     /// One image's rows from its raster patches (host f32 [N, 3·P·P]) written into the request's `media` from `row0`:
     /// an execution on the arena where the model's load planned the encode (`hy4_encode_plan.run`), else on the pool.
-    pub fn encodeInto(self: *Tower, xfm: *@import("../trunk.zig").Trunk, media: *mlx.mlx_array, row0: usize, pixels: []const u8, grid_h: u32, grid_w: u32) !void {
+    pub fn encodeInto(self: *Tower, xfm: *@import("../trunk.zig").Trunk, media: *api.Arr, row0: usize, pixels: []const u8, grid_h: u32, grid_w: u32) !void {
         const m = xfm.arch_state.hy4flash.model orelse return error.Hy4ModelMissing;
         return hy4_encode_plan.run(m.plans, &self.tower, media, row0, pixels, grid_h, grid_w);
     }
 
     /// The image's prompt rows [1, rows, out_hidden] f32 from its raster patches [N, 3·P·P].
-    pub fn forward(self: *Tower, patches: mlx.mlx_array, grid_h: u32, grid_w: u32) !mlx.mlx_array {
-        var o: Ops = .{ .s = mlx.engine.stream() };
+    pub fn forward(self: *Tower, patches: api.Arr, grid_h: u32, grid_w: u32) !api.Arr {
+        var o: Ops = .{ .s = api.stream() };
         defer o.deinit();
         const rows = try self.tower.forward(&o, patches, grid_h, grid_w, null);
         const out = try o.result(try o.reshape(rows, &.{ 1, -1, @intCast(self.out_hidden) }));
-        errdefer _ = mlx.mlx_array_free(out);
-        try mlx.check(mlx.mlx_array_eval(out));
+        errdefer api.free(out);
+        try api.eval(out);
         return out;
     }
 };

@@ -3,7 +3,7 @@
 //! write-through restore points, and D97 hosted narrow execution.
 const std = @import("std");
 const model = @import("../model.zig");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const kv_quant = @import("../kv_quant.zig");
 const step5_model = @import("step5_model.zig");
 const step5_prefix = @import("step5_prefix.zig");
@@ -105,15 +105,15 @@ const SchedSpec = struct {
         }
     }
 
-    pub fn extendRows(m: *step5_model.Model, segs: []const Seg) !mlx.mlx_array {
+    pub fn extendRows(m: *step5_model.Model, segs: []const Seg) !api.Arr {
         return m.extendRows(segs);
     }
 
-    pub fn extendGroups(m: *step5_model.Model, groups: []const Group) !mlx.mlx_array {
+    pub fn extendGroups(m: *step5_model.Model, groups: []const Group) !api.Arr {
         return m.extendGroups(groups);
     }
 
-    pub fn writeGroupBlock(m: *step5_model.Model, req: *step5_model.Request, joined: mlx.mlx_array, start: c_int, end: c_int, w_k: usize, s: mlx.mlx_stream) !mlx.mlx_array {
+    pub fn writeGroupBlock(m: *step5_model.Model, req: *step5_model.Request, joined: api.Arr, start: c_int, end: c_int, w_k: usize, s: api.Stream) !api.Arr {
         const cap_rows = @max(m.requestLogitsRows(), @as(c_int, @intCast(w_k)));
         return step5_model.writeGroupBlock(req, joined, start, end, cap_rows, s);
     }

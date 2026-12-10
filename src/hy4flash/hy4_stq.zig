@@ -2,13 +2,13 @@
 //! thin arch wrapper over shared `exl3.stq_bank` keeping Hy4-specific config error names,
 //! joined-row width (`hy4_forward.joinedRowsMax`), pre-SiLU routed clamp, and tensor names.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
 const model_weights = @import("../model_weights.zig");
 const exl3 = @import("sushi_exl3");
 const stq_bank = exl3.stq_bank;
 const trunk_stq = @import("../trunk_stq.zig");
-const Arr = mlx.mlx_array;
+const Arr = api.Arr;
 
 pub const Quant = stq_bank.Quant;
 pub const Bank = stq_bank.Bank;
@@ -139,7 +139,7 @@ pub fn applySwiglu(o: *Ops, x: Arr, gate: Bank, up: Bank) !?Arr {
 }
 
 /// `<base>` as a trellis bank when the pack stores `<base>.trellis` (its views go to `owned`), else null.
-pub fn load(w: *const model_weights.Weights, base: []const u8, dec: ?exl3.format.Decode, owned: *std.ArrayList(Arr), gpa: std.mem.Allocator, s: mlx.mlx_stream) !?Bank {
+pub fn load(w: *const model_weights.Weights, base: []const u8, dec: ?exl3.format.Decode, owned: *std.ArrayList(Arr), gpa: std.mem.Allocator, s: api.Stream) !?Bank {
     const t = (try trunk_stq.load(w, base, dec, owned, gpa, s)) orelse return null;
     return .{ .w = t.w, .suh = t.s, .svh = t.b, .dec = dec.? };
 }
@@ -147,7 +147,7 @@ pub fn load(w: *const model_weights.Weights, base: []const u8, dec: ?exl3.format
 /// The routed experts of MoE layer `l` as the pack stores them (`model.layers.{l}.mlp.switch_mlp.{gate,up,down}_proj.gN`,
 /// the trellis `trellis_pm`, pair-major), rate groups in order, as one tile-major ragged bank the clamped chain reads, or
 /// null for a layer without them (a BF16 pack).
-pub fn loadExperts(w: *model_weights.Weights, l: usize, s: mlx.mlx_stream, gpa: std.mem.Allocator) !?exl3.Ragged {
+pub fn loadExperts(w: *model_weights.Weights, l: usize, s: api.Stream, gpa: std.mem.Allocator) !?exl3.Ragged {
     var banks: [exl3.group_layout.max_groups]exl3.Bank = undefined;
     var n: usize = 0;
     while (n < banks.len) : (n += 1) {
@@ -185,14 +185,12 @@ pub fn loadExperts(w: *model_weights.Weights, l: usize, s: mlx.mlx_stream, gpa: 
             1 => rb.views[g].up,
             else => rb.views[g].down,
         };
-        var view = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(view);
-        try mlx.check(mlx.mlx_array_set(&view, switch (li) {
+        const view = try api.retain(switch (li) {
             0 => p.trellis,
             1 => p.suh,
             else => p.svh,
-        }));
-        _ = mlx.mlx_array_free(entry.*);
+        });
+        api.free(entry.*);
         entry.* = view;
     };
     _ = gpa;
@@ -200,16 +198,16 @@ pub fn loadExperts(w: *model_weights.Weights, l: usize, s: mlx.mlx_stream, gpa: 
 }
 
 /// The routed experts over `lat` [T, L] through the pre-SiLU clamped trellis chain (`gate ≤ limit`, `|up| ≤ limit`).
-pub fn routed(s: mlx.mlx_stream, dec: exl3.format.Decode, limit: f32, rb: *const exl3.Ragged, lat: Arr, picks: Arr, weights: Arr) !Arr {
+pub fn routed(s: api.Stream, dec: exl3.format.Decode, limit: f32, rb: *const exl3.Ragged, lat: Arr, picks: Arr, weights: Arr) !Arr {
     return routedAs(s, dec, limit, rb, lat, picks, weights, .float32);
 }
 
 /// `routed` with its output in `out_dt`.
-pub fn routedAs(s: mlx.mlx_stream, dec: exl3.format.Decode, limit: f32, rb: *const exl3.Ragged, lat: Arr, picks: Arr, weights: Arr, out_dt: mlx.mlx_dtype) !Arr {
+pub fn routedAs(s: api.Stream, dec: exl3.format.Decode, limit: f32, rb: *const exl3.Ragged, lat: Arr, picks: Arr, weights: Arr, out_dt: api.Dtype) !Arr {
     return routedAsWith(s, dec, limit, rb, lat, picks, weights, out_dt, true);
 }
 
 /// `routedAs` with explicit `routed_nax` opt-in for `9..16`-row non-bit-exact sorted BF16 NAX MoE paths.
-pub fn routedAsWith(s: mlx.mlx_stream, dec: exl3.format.Decode, limit: f32, rb: *const exl3.Ragged, lat: Arr, picks: Arr, weights: Arr, out_dt: mlx.mlx_dtype, routed_nax: bool) !Arr {
+pub fn routedAsWith(s: api.Stream, dec: exl3.format.Decode, limit: f32, rb: *const exl3.Ragged, lat: Arr, picks: Arr, weights: Arr, out_dt: api.Dtype, routed_nax: bool) !Arr {
     return stq_bank.routedClamped(s, dec, .pre_silu, @intFromFloat(limit), rb, lat, picks, weights, out_dt, routed_nax);
 }

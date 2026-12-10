@@ -6,41 +6,34 @@
 //! - `clamped_swiglu`: `min(silu(gate.float()), limit) * clamp(up.float(), -limit, limit)` -> BF16 (post-SiLU!).
 //! - `head_gate`: `attn_out * bf16(sigmoid(g_proj(hidden_normed)))` -> `[T, H * D]` BF16.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
-const Arr = mlx.mlx_array;
+const api = @import("../tensor/api.zig");
+const Arr = api.Arr;
 
-/// Shared bounded kernel launch config cache for Step-5 custom Metal kernels (identical to `hy4_kcfg.zig`).
+/// Shared bounded kernel launch config cache for Step-5 custom Metal kernels.
 pub const Kcfg = struct {
-    pub const Config = mlx.mlx_fast_metal_kernel_config;
+    pub const Config = *api.KernelConfig;
     const cap = 256;
     const gpa = std.heap.c_allocator;
 
     pub fn Cache(comptime Key: type) type {
         return struct {
-            // Partition MLX and Cooler configs: mlx_fast_metal_kernel_config_new allocates on the active side,
-            // so reusing a cached MLX handle under Cooler (or vice versa) leaks across sides.
-            maps: [2]std.AutoHashMapUnmanaged(Key, Config) = .{ .empty, .empty },
+            map: std.AutoHashMapUnmanaged(Key, Config) = .empty,
 
             pub fn get(self: *@This(), key: Key, comptime build: fn (Key) anyerror!Config) !Config {
-                const m = &self.maps[@intFromBool(mlx.engine.enabled)];
-                if (m.get(key)) |c| return c;
-                if (m.count() >= cap) clearMap(m);
+                if (self.map.get(key)) |c| return c;
+                if (self.map.count() >= cap) self.clear();
                 const c = try build(key);
-                m.put(gpa, key, c) catch |e| {
-                    _ = mlx.mlx_fast_metal_kernel_config_free(c);
+                self.map.put(gpa, key, c) catch |e| {
+                    api.freeKernelConfig(c);
                     return e;
                 };
                 return c;
             }
 
-            fn clearMap(m: *std.AutoHashMapUnmanaged(Key, Config)) void {
-                var it = m.valueIterator();
-                while (it.next()) |c| _ = mlx.mlx_fast_metal_kernel_config_free(c.*);
-                m.clearRetainingCapacity();
-            }
-
             pub fn clear(self: *@This()) void {
-                for (&self.maps) |*m| clearMap(m);
+                var it = self.map.valueIterator();
+                while (it.next()) |c| api.freeKernelConfig(c.*);
+                self.map.clearRetainingCapacity();
             }
         };
     }
@@ -119,18 +112,11 @@ pub const rms_source: [:0]const u8 =
     \\}
 ;
 
-var rms_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var rms_kernel: ?api.Kernel = null;
 
-fn getRmsKernel() !mlx.mlx_fast_metal_kernel {
+fn getRmsKernel() !api.Kernel {
     if (rms_kernel) |k| return k;
-    const ins = [_][*:0]const u8{ "x", "w" };
-    const outs = [_][*:0]const u8{"out"};
-    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_string_free(iv);
-    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new("sushi_step5_rms", iv, ov, rms_source, "", false, false);
-    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    const k = try api.createKernel("sushi_step5_rms", &.{ "x", "w" }, &.{"out"}, rms_source, "", false, false);
     rms_kernel = k;
     return k;
 }
@@ -138,8 +124,8 @@ fn getRmsKernel() !mlx.mlx_fast_metal_kernel {
 const RmsKey = struct {
     rows: c_int,
     d: c_int,
-    x_dt: mlx.mlx_dtype,
-    out_dt: mlx.mlx_dtype,
+    x_dt: api.Dtype,
+    out_dt: api.Dtype,
     eps: c_int,
     w_bias: c_int,
     narrow_in: bool,
@@ -148,55 +134,46 @@ var rms_cfgs: Kcfg.Cache(RmsKey) = .{};
 
 fn buildRms(k: RmsKey) !Kcfg.Config {
     const group = 32 * @divFloor(@divFloor(k.d + reads - 1, reads) + 31, 32);
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ k.rows, k.d }, 2, k.out_dt));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, k.rows * group, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, group, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", k.x_dt));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "OT", k.out_dt));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "D", k.d));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "EPS", k.eps));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "W_BIAS", k.w_bias));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "NARROW_IN", k.narrow_in));
+    const cfg = try api.newKernelConfig();
+    errdefer api.freeKernelConfig(cfg);
+    try cfg.addOutput(&.{ k.rows, k.d }, k.out_dt);
+    cfg.grid = .{ k.rows * group, 1, 1 };
+    cfg.group = .{ group, 1, 1 };
+    try cfg.addTemplate("T", .{ .dtype = k.x_dt });
+    try cfg.addTemplate("OT", .{ .dtype = k.out_dt });
+    try cfg.addTemplate("D", .{ .int = k.d });
+    try cfg.addTemplate("EPS", .{ .int = k.eps });
+    try cfg.addTemplate("W_BIAS", .{ .int = k.w_bias });
+    try cfg.addTemplate("NARROW_IN", .{ .boolean = k.narrow_in });
     return cfg;
 }
 
-pub fn rmsApplies(s: mlx.mlx_stream, x: Arr, w: Arr) bool {
-    if (!mlx.streamIsGpu(s)) return false;
-    const xs = mlx.getShape(x);
-    const ws = mlx.getShape(w);
-    const xdt = mlx.mlx_array_dtype(x);
-    const wdt = mlx.mlx_array_dtype(w);
+pub fn rmsApplies(s: api.Stream, x: Arr, w: Arr) bool {
+    if (!api.streamIsGpu(s)) return false;
+    const xs = api.getShape(x);
+    const ws = api.getShape(w);
+    const xdt = api.dtype(x);
+    const wdt = api.dtype(w);
     return xs.len == 2 and ws.len == 1 and xs[0] > 0 and xs[1] > 0 and xs[1] <= max_cols and ws[0] == xs[1] and
         (xdt == .float32 or xdt == .bfloat16) and (wdt == .float32 or wdt == .bfloat16);
 }
 
 /// Zero-centered `Step5RMSNorm`: `x [R, D]`, `w [D]` -> `[R, D]` in `out_dt`.
 /// When `narrow_in` is true, narrows `x` to BF16 before normalizing (used for final `model.norm`).
-pub fn rms(s: mlx.mlx_stream, x: Arr, w: Arr, eps: f32, w_bias: f32, narrow_in: bool, out_dt: mlx.mlx_dtype) !Arr {
-    const sh = mlx.getShape(x);
+pub fn rms(_: api.Stream, x: Arr, w: Arr, eps: f32, w_bias: f32, narrow_in: bool, out_dt: api.Dtype) !Arr {
+    const sh = api.getShape(x);
     if (sh.len != 2 or sh[1] <= 0 or sh[1] > max_cols) return error.Step5NormShape;
     const k = try getRmsKernel();
     const cfg = try rms_cfgs.get(.{
         .rows = sh[0],
         .d = sh[1],
-        .x_dt = mlx.mlx_array_dtype(x),
+        .x_dt = api.dtype(x),
         .out_dt = out_dt,
         .eps = Kcfg.bits(eps),
         .w_bias = Kcfg.bits(w_bias),
         .narrow_in = narrow_in,
     }, buildRms);
-    const ins = [_]Arr{ x, w };
-    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_array_free(iv);
-    var ov = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, k, iv, cfg, s));
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
-    return out;
+    return api.launch1(k, &.{ x, w }, cfg);
 }
 
 // ── Fused FP32 Residual Add + Step5RMSNorm (`sushi_step5_add_rms`) ───────────────────────────────
@@ -274,18 +251,11 @@ pub const add_rms_source: [:0]const u8 =
     \\}
 ;
 
-var add_rms_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var add_rms_kernel: ?api.Kernel = null;
 
-fn getAddRmsKernel() !mlx.mlx_fast_metal_kernel {
+fn getAddRmsKernel() !api.Kernel {
     if (add_rms_kernel) |k| return k;
-    const ins = [_][*:0]const u8{ "res", "a", "b", "w" };
-    const outs = [_][*:0]const u8{ "res_out", "norm_out" };
-    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_string_free(iv);
-    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new("sushi_step5_add_rms", iv, ov, add_rms_source, "", true, false);
-    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    const k = try api.createKernel("sushi_step5_add_rms", &.{ "res", "a", "b", "w" }, &.{ "res_out", "norm_out" }, add_rms_source, "", true, false);
     add_rms_kernel = k;
     return k;
 }
@@ -293,9 +263,9 @@ fn getAddRmsKernel() !mlx.mlx_fast_metal_kernel {
 const AddRmsKey = struct {
     rows: c_int,
     d: c_int,
-    a_dt: mlx.mlx_dtype,
-    b_dt: mlx.mlx_dtype,
-    out_dt: mlx.mlx_dtype,
+    a_dt: api.Dtype,
+    b_dt: api.Dtype,
+    out_dt: api.Dtype,
     eps: c_int,
     w_bias: c_int,
     has_b: bool,
@@ -305,72 +275,61 @@ var add_rms_cfgs: Kcfg.Cache(AddRmsKey) = .{};
 
 fn buildAddRms(k: AddRmsKey) !Kcfg.Config {
     const group = 32 * @divFloor(@divFloor(k.d + reads - 1, reads) + 31, 32);
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ k.rows, k.d }, 2, .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ k.rows, k.d }, 2, k.out_dt));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, k.rows * group, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, group, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "TA", k.a_dt));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "TB", k.b_dt));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "OT", k.out_dt));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "D", k.d));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "EPS", k.eps));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "W_BIAS", k.w_bias));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "HAS_B", k.has_b));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "NARROW_IN", k.narrow_in));
+    const cfg = try api.newKernelConfig();
+    errdefer api.freeKernelConfig(cfg);
+    try cfg.addOutput(&.{ k.rows, k.d }, .float32);
+    try cfg.addOutput(&.{ k.rows, k.d }, k.out_dt);
+    cfg.grid = .{ k.rows * group, 1, 1 };
+    cfg.group = .{ group, 1, 1 };
+    try cfg.addTemplate("TA", .{ .dtype = k.a_dt });
+    try cfg.addTemplate("TB", .{ .dtype = k.b_dt });
+    try cfg.addTemplate("OT", .{ .dtype = k.out_dt });
+    try cfg.addTemplate("D", .{ .int = k.d });
+    try cfg.addTemplate("EPS", .{ .int = k.eps });
+    try cfg.addTemplate("W_BIAS", .{ .int = k.w_bias });
+    try cfg.addTemplate("HAS_B", .{ .boolean = k.has_b });
+    try cfg.addTemplate("NARROW_IN", .{ .boolean = k.narrow_in });
     return cfg;
 }
 
 pub const AddRmsOut = struct { residual: Arr, normed: Arr };
 
-pub fn addRmsApplies(s: mlx.mlx_stream, res: Arr, a: Arr, b: ?Arr, w: Arr) bool {
-    if (!mlx.streamIsGpu(s) or mlx.mlx_array_dtype(res) != .float32) return false;
-    const rs = mlx.getShape(res);
-    const as = mlx.getShape(a);
-    const ws = mlx.getShape(w);
+pub fn addRmsApplies(s: api.Stream, res: Arr, a: Arr, b: ?Arr, w: Arr) bool {
+    if (!api.streamIsGpu(s) or api.dtype(res) != .float32) return false;
+    const rs = api.getShape(res);
+    const as = api.getShape(a);
+    const ws = api.getShape(w);
     if (rs.len != 2 or as.len != 2 or ws.len != 1) return false;
     if (rs[0] <= 0 or rs[1] <= 0 or rs[1] > max_cols or as[0] != rs[0] or as[1] != rs[1] or ws[0] != rs[1]) return false;
-    const adt = mlx.mlx_array_dtype(a);
-    const wdt = mlx.mlx_array_dtype(w);
+    const adt = api.dtype(a);
+    const wdt = api.dtype(w);
     if ((adt != .bfloat16 and adt != .float32) or (wdt != .float32 and wdt != .bfloat16)) return false;
     if (b) |bb| {
-        const bs = mlx.getShape(bb);
-        const bdt = mlx.mlx_array_dtype(bb);
+        const bs = api.getShape(bb);
+        const bdt = api.dtype(bb);
         if (bs.len != 2 or bs[0] != rs[0] or bs[1] != rs[1] or (bdt != .bfloat16 and bdt != .float32)) return false;
     }
     return true;
 }
 
-pub fn addRms(s: mlx.mlx_stream, res: Arr, a: Arr, b: ?Arr, w: Arr, eps: f32, w_bias: f32, narrow_in: bool, out_dt: mlx.mlx_dtype) !AddRmsOut {
-    const sh = mlx.getShape(res);
+pub fn addRms(_: api.Stream, res: Arr, a: Arr, b: ?Arr, w: Arr, eps: f32, w_bias: f32, narrow_in: bool, out_dt: api.Dtype) !AddRmsOut {
+    const sh = api.getShape(res);
     if (sh.len != 2 or sh[1] <= 0 or sh[1] > max_cols) return error.Step5NormShape;
     const k = try getAddRmsKernel();
     const b_arr = b orelse a;
     const cfg = try add_rms_cfgs.get(.{
         .rows = sh[0],
         .d = sh[1],
-        .a_dt = mlx.mlx_array_dtype(a),
-        .b_dt = mlx.mlx_array_dtype(b_arr),
+        .a_dt = api.dtype(a),
+        .b_dt = api.dtype(b_arr),
         .out_dt = out_dt,
         .eps = Kcfg.bits(eps),
         .w_bias = Kcfg.bits(w_bias),
         .has_b = b != null,
         .narrow_in = narrow_in,
     }, buildAddRms);
-    const ins = [_]Arr{ res, a, b_arr, w };
-    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_array_free(iv);
-    var ov = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, k, iv, cfg, s));
-    var r_out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(r_out);
-    try mlx.check(mlx.mlx_vector_array_get(&r_out, ov, 0));
-    var n_out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(n_out);
-    try mlx.check(mlx.mlx_vector_array_get(&n_out, ov, 1));
-    return .{ .residual = r_out, .normed = n_out };
+    const out = try api.launch2(k, &.{ res, a, b_arr, w }, cfg);
+    return .{ .residual = out[0], .normed = out[1] };
 }
 
 // ── Post-SiLU Clamped SwiGLU (`sushi_step5_clamped_swiglu`) ──────────────────────────────────────
@@ -407,18 +366,11 @@ pub const clamped_swiglu_source: [:0]const u8 =
     \\}
 ;
 
-var swiglu_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var swiglu_kernel: ?api.Kernel = null;
 
-fn getSwigluKernel() !mlx.mlx_fast_metal_kernel {
+fn getSwigluKernel() !api.Kernel {
     if (swiglu_kernel) |k| return k;
-    const ins = [_][*:0]const u8{ "gate", "up" };
-    const outs = [_][*:0]const u8{"out"};
-    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_string_free(iv);
-    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new("sushi_step5_clamped_swiglu", iv, ov, clamped_swiglu_source, "", true, false);
-    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    const k = try api.createKernel("sushi_step5_clamped_swiglu", &.{ "gate", "up" }, &.{"out"}, clamped_swiglu_source, "", true, false);
     swiglu_kernel = k;
     return k;
 }
@@ -426,8 +378,8 @@ fn getSwigluKernel() !mlx.mlx_fast_metal_kernel {
 const SwigluKey = struct {
     rows: c_int,
     cols: c_int,
-    in_dt: mlx.mlx_dtype,
-    out_dt: mlx.mlx_dtype,
+    in_dt: api.Dtype,
+    out_dt: api.Dtype,
     limit: c_int,
 };
 var swiglu_cfgs: Kcfg.Cache(SwigluKey) = .{};
@@ -436,47 +388,38 @@ fn buildSwiglu(k: SwigluKey) !Kcfg.Config {
     const x_threads: c_int = @divTrunc(k.cols + 3, 4);
     const tg_x: c_int = @min(x_threads, 256);
     const tg_y: c_int = @min(k.rows, @max(@as(c_int, 1), @divTrunc(256, tg_x)));
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ k.rows, k.cols }, 2, k.out_dt));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, x_threads, k.rows, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg_x, tg_y, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", k.in_dt));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "OT", k.out_dt));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "COLS", k.cols));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "LIMIT", k.limit));
+    const cfg = try api.newKernelConfig();
+    errdefer api.freeKernelConfig(cfg);
+    try cfg.addOutput(&.{ k.rows, k.cols }, k.out_dt);
+    cfg.grid = .{ x_threads, k.rows, 1 };
+    cfg.group = .{ tg_x, tg_y, 1 };
+    try cfg.addTemplate("T", .{ .dtype = k.in_dt });
+    try cfg.addTemplate("OT", .{ .dtype = k.out_dt });
+    try cfg.addTemplate("COLS", .{ .int = k.cols });
+    try cfg.addTemplate("LIMIT", .{ .int = k.limit });
     return cfg;
 }
 
-pub fn clampedSwigluApplies(s: mlx.mlx_stream, gate: Arr, up: Arr) bool {
-    if (!mlx.streamIsGpu(s)) return false;
-    const gs = mlx.getShape(gate);
-    const us = mlx.getShape(up);
-    const gdt = mlx.mlx_array_dtype(gate);
+pub fn clampedSwigluApplies(s: api.Stream, gate: Arr, up: Arr) bool {
+    if (!api.streamIsGpu(s)) return false;
+    const gs = api.getShape(gate);
+    const us = api.getShape(up);
+    const gdt = api.dtype(gate);
     return gs.len == 2 and us.len == 2 and gs[0] == us[0] and gs[1] == us[1] and gs[0] > 0 and gs[1] > 0 and
-        (gdt == .bfloat16 or gdt == .float32) and mlx.mlx_array_dtype(up) == gdt;
+        (gdt == .bfloat16 or gdt == .float32) and api.dtype(up) == gdt;
 }
 
-pub fn clampedSwiglu(s: mlx.mlx_stream, gate: Arr, up: Arr, limit: f32, out_dt: mlx.mlx_dtype) !Arr {
-    const sh = mlx.getShape(gate);
+pub fn clampedSwiglu(_: api.Stream, gate: Arr, up: Arr, limit: f32, out_dt: api.Dtype) !Arr {
+    const sh = api.getShape(gate);
     const k = try getSwigluKernel();
     const cfg = try swiglu_cfgs.get(.{
         .rows = sh[0],
         .cols = sh[1],
-        .in_dt = mlx.mlx_array_dtype(gate),
+        .in_dt = api.dtype(gate),
         .out_dt = out_dt,
         .limit = Kcfg.bits(limit),
     }, buildSwiglu);
-    const ins = [_]Arr{ gate, up };
-    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_array_free(iv);
-    var ov = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, k, iv, cfg, s));
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
-    return out;
+    return api.launch1(k, &.{ gate, up }, cfg);
 }
 
 // ── Pre-o_proj Per-Head Sigmoid Gate (`sushi_step5_head_gate`) ───────────────────────────────────
@@ -499,64 +442,48 @@ pub const head_gate_source: [:0]const u8 =
     \\out[idx] = static_cast<bfloat16_t>(static_cast<float>(attn[idx]) * gate_bf);
 ;
 
-var head_gate_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var head_gate_kernel: ?api.Kernel = null;
 
-fn getHeadGateKernel() !mlx.mlx_fast_metal_kernel {
+fn getHeadGateKernel() !api.Kernel {
     if (head_gate_kernel) |k| return k;
-    const ins = [_][*:0]const u8{ "attn", "g" };
-    const outs = [_][*:0]const u8{"out"};
-    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_string_free(iv);
-    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new("sushi_step5_head_gate", iv, ov, head_gate_source, "", true, false);
-    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    const k = try api.createKernel("sushi_step5_head_gate", &.{ "attn", "g" }, &.{"out"}, head_gate_source, "", true, false);
     head_gate_kernel = k;
     return k;
 }
 
-const HeadGateKey = struct { t: c_int, h: c_int, d: c_int, g_dt: mlx.mlx_dtype };
+const HeadGateKey = struct { t: c_int, h: c_int, d: c_int, g_dt: api.Dtype };
 var head_gate_cfgs: Kcfg.Cache(HeadGateKey) = .{};
 
 fn buildHeadGate(k: HeadGateKey) !Kcfg.Config {
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ k.t, k.h * k.d }, 2, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, k.d, k.h, k.t));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, @min(k.d, 256), 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "H", k.h));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "D", k.d));
+    const cfg = try api.newKernelConfig();
+    errdefer api.freeKernelConfig(cfg);
+    try cfg.addOutput(&.{ k.t, k.h * k.d }, .bfloat16);
+    cfg.grid = .{ k.d, k.h, k.t };
+    cfg.group = .{ @min(k.d, 256), 1, 1 };
+    try cfg.addTemplate("H", .{ .int = k.h });
+    try cfg.addTemplate("D", .{ .int = k.d });
     return cfg;
 }
 
-pub fn headGateApplies(s: mlx.mlx_stream, attn: Arr, g: Arr) bool {
-    if (!mlx.streamIsGpu(s)) return false;
-    const as = mlx.getShape(attn);
-    const gs = mlx.getShape(g);
-    const gdt = mlx.mlx_array_dtype(g);
+pub fn headGateApplies(s: api.Stream, attn: Arr, g: Arr) bool {
+    if (!api.streamIsGpu(s)) return false;
+    const as = api.getShape(attn);
+    const gs = api.getShape(g);
+    const gdt = api.dtype(g);
     return as.len == 3 and gs.len == 2 and as[0] == gs[0] and as[1] == gs[1] and as[0] > 0 and as[1] > 0 and as[2] > 0 and
-        mlx.mlx_array_dtype(attn) == .bfloat16 and (gdt == .bfloat16 or gdt == .float32);
+        api.dtype(attn) == .bfloat16 and (gdt == .bfloat16 or gdt == .float32);
 }
 
-pub fn headGate(s: mlx.mlx_stream, attn: Arr, g: Arr) !Arr {
-    const as = mlx.getShape(attn);
+pub fn headGate(_: api.Stream, attn: Arr, g: Arr) !Arr {
+    const as = api.getShape(attn);
     const k = try getHeadGateKernel();
     const cfg = try head_gate_cfgs.get(.{
         .t = as[0],
         .h = as[1],
         .d = as[2],
-        .g_dt = mlx.mlx_array_dtype(g),
+        .g_dt = api.dtype(g),
     }, buildHeadGate);
-    const ins = [_]Arr{ attn, g };
-    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_array_free(iv);
-    var ov = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, k, iv, cfg, s));
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
-    return out;
+    return api.launch1(k, &.{ attn, g }, cfg);
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────────────────────────
@@ -572,9 +499,10 @@ fn bf16Round(x: f32) f32 {
 }
 
 test "step5 norm: zero-centered RMSNorm, narrow_in, post-SiLU clamped SwiGLU, and headGate match f64 reference" {
-    try mlx.requireGpu();
-    const s = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(s);
+    try api.requireGpu();
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
 
     var prng = std.Random.DefaultPrng.init(42);
     const rnd = prng.random();
@@ -586,19 +514,18 @@ test "step5 norm: zero-centered RMSNorm, narrow_in, post-SiLU clamped SwiGLU, an
     for (&x_buf) |*v| v.* = @floatCast(rnd.floatNorm(f64) * 2.5);
     for (&w_buf) |*v| v.* = @floatCast(rnd.floatNorm(f64) * 0.25);
 
-    const x = try mlx.newData(&x_buf, &.{ @intCast(t), @intCast(d) }, .float32);
-    defer _ = mlx.mlx_array_free(x);
-    const w = try mlx.newData(&w_buf, &.{@intCast(d)}, .float32);
-    defer _ = mlx.mlx_array_free(w);
+    const x = try api.newData(&x_buf, &.{ @intCast(t), @intCast(d) }, .float32);
+    defer api.free(x);
+    const w = try api.newData(&w_buf, &.{@intCast(d)}, .float32);
+    defer api.free(w);
 
     for ([_]bool{ false, true }) |narrow| {
         const got_bf = try rms(s, x, w, 1e-5, 1.0, narrow, .bfloat16);
-        defer _ = mlx.mlx_array_free(got_bf);
-        var got_f32 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(got_f32);
-        try mlx.check(mlx.mlx_astype(&got_f32, got_bf, .float32, s));
-        try mlx.check(mlx.mlx_array_eval(got_f32));
-        const got = (mlx.mlx_array_data_float32(got_f32) orelse return error.HostRead)[0 .. t * d];
+        defer api.free(got_bf);
+        const got_f32 = try api.astype(got_bf, .float32);
+        defer api.free(got_f32);
+        try api.eval(got_f32);
+        const got = (try api.data(f32, got_f32))[0 .. t * d];
 
         for (0..t) |row| {
             var sum_sq: f64 = 0;
@@ -618,14 +545,14 @@ test "step5 norm: zero-centered RMSNorm, narrow_in, post-SiLU clamped SwiGLU, an
     // Post-SiLU clamped SwiGLU: deliberately include gate > 7.0 (proving clamp is AFTER silu!)
     const g_vals = [_]f32{ 10.0, 7.5, -10.0, 0.5, 8.0, 2.0, -0.5, 12.0 };
     const u_vals = [_]f32{ 2.0, 9.0, -9.0, 3.0, -8.0, 1.5, 4.0, 10.0 };
-    const g_arr = try mlx.newData(&g_vals, &.{ 2, 4 }, .float32);
-    defer _ = mlx.mlx_array_free(g_arr);
-    const u_arr = try mlx.newData(&u_vals, &.{ 2, 4 }, .float32);
-    defer _ = mlx.mlx_array_free(u_arr);
+    const g_arr = try api.newData(&g_vals, &.{ 2, 4 }, .float32);
+    defer api.free(g_arr);
+    const u_arr = try api.newData(&u_vals, &.{ 2, 4 }, .float32);
+    defer api.free(u_arr);
     const sw = try clampedSwiglu(s, g_arr, u_arr, 7.0, .float32);
-    defer _ = mlx.mlx_array_free(sw);
-    try mlx.check(mlx.mlx_array_eval(sw));
-    const sw_got = (mlx.mlx_array_data_float32(sw) orelse return error.HostRead)[0..8];
+    defer api.free(sw);
+    try api.eval(sw);
+    const sw_got = (try api.data(f32, sw))[0..8];
     for (g_vals, u_vals, sw_got) |gv, uv, got_v| {
         const silu_g = gv / (1.0 + @exp(-gv));
         const want = @min(silu_g, @as(f32, 7.0)) * std.math.clamp(uv, @as(f32, -7.0), @as(f32, 7.0));

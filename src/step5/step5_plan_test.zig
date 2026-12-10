@@ -4,6 +4,7 @@
 const std = @import("std");
 const testing = std.testing;
 const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const test_support = @import("../test_support.zig");
 const model_mod = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
@@ -37,7 +38,18 @@ const Tiny = struct {
         errdefer t.pack.deinit();
         const path = try std.fmt.allocPrintSentinel(a, "{s}/model.safetensors", .{dir}, 0);
         defer a.free(path);
-        try model_weights.loadSafetensorsFile(a, &t.pack, path.ptr, s orelse t.cpu, true);
+        const es = s orelse mlx.engine.stream();
+        const was = mlx.engine.enabled;
+        const was_own = mlx.engine.own_weights;
+        mlx.engine.enabled = true;
+        mlx.engine.own_weights = true;
+        defer {
+            mlx.engine.own_weights = was_own;
+            mlx.engine.enabled = was;
+        }
+        const sc = mlx.engine.enter(es);
+        defer sc.end();
+        try model_weights.loadSafetensorsFile(a, &t.pack, path.ptr, es, true);
         const io = std.Io.Threaded.global_single_threaded.io();
         var d = try std.Io.Dir.openDirAbsolute(io, dir, .{});
         defer d.close(io);
@@ -471,12 +483,22 @@ test "step5 plan: qkv_packed drops originals on GPU with kernels_on=false fallba
         try testing.expectEqual(arg_r, arg_g);
     }
 
-    // 2. CPU stream: qkv_packed is NOT allocated and original q/k/v_proj.weight remain untouched in `pack`.
+    // 2. Non-GPU stream: qkv_packed is NOT allocated and original q/k/v_proj.weight remain untouched in `pack`.
     {
-        mlx.engine.enabled = false;
-        var tiny = try Tiny.open();
+        const was_own = mlx.engine.own_weights;
+        defer mlx.engine.own_weights = was_own;
+        mlx.engine.enabled = true;
+        mlx.engine.own_weights = true;
+        defer {
+            mlx.engine.close();
+            mlx.engine.trim();
+        }
+        const es = mlx.engine.stream();
+        const scope = mlx.engine.enter(es);
+        defer scope.end();
+        var tiny = try Tiny.openOn(es);
         defer tiny.close();
-        var m = try step5_model.Model.init(testing.allocator, tiny.config, &tiny.pack, tiny.cpu);
+        var m = try step5_model.Model.init(testing.allocator, tiny.config, &tiny.pack, api.nonGpuStream());
         defer m.deinit();
         for (0..tiny.config.num_hidden_layers) |l| {
             try testing.expect(m.layers[l].attn.qkv == null);
@@ -509,8 +531,18 @@ test "step5 plan: rankStep5Picks ranks sigmoid+bias+penalty descending and skips
 }
 
 test "step5 plan: CPU stream wires EmbedGather for STQ embed_tokens bank" {
-    const cpu = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(cpu);
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    defer {
+        mlx.engine.close();
+        mlx.engine.trim();
+    }
+    const es = mlx.engine.stream();
+    const scope = mlx.engine.enter(es);
+    defer scope.end();
+    const cpu = api.nonGpuStream();
 
     // Minimal 1-layer all-dense Step-5 config on the 128 grid (`trunk_stq.load` requires in % 128 == 0 and out % 128 == 0).
     const cfg = try step5_config.parseText(
@@ -527,10 +559,9 @@ test "step5 plan: CPU stream wires EmbedGather for STQ embed_tokens bank" {
     defer w.deinit();
 
     const putZeros = struct {
-        fn add(wt: *model_weights.Weights, s: mlx.mlx_stream, name: []const u8, shape: []const c_int, dt: mlx.mlx_dtype) !void {
-            var arr = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(arr);
-            try mlx.check(mlx.mlx_zeros(&arr, shape.ptr, shape.len, dt, s));
+        fn add(wt: *model_weights.Weights, _: api.Stream, name: []const u8, shape: []const c_int, dt: api.Dtype) !void {
+            const arr = try api.zeros(shape, dt);
+            errdefer api.free(arr);
             const k = try testing.allocator.dupe(u8, name);
             errdefer testing.allocator.free(k);
             try wt.map.put(k, arr);
@@ -538,22 +569,22 @@ test "step5 plan: CPU stream wires EmbedGather for STQ embed_tokens bank" {
     }.add;
 
     // One-bank STQ embed_tokens: 3D [dim/16=8, vocab/16=8, n=64] U16 + 1D suh [128] F16 + 1D svh [128] F16.
-    try putZeros(&w, cpu, "model.embed_tokens.trellis", &.{ 8, 8, 64 }, .uint16);
-    try putZeros(&w, cpu, "model.embed_tokens.suh", &.{128}, .float16);
-    try putZeros(&w, cpu, "model.embed_tokens.svh", &.{128}, .float16);
-    try putZeros(&w, cpu, "model.norm.weight", &.{128}, .float32);
-    try putZeros(&w, cpu, "lm_head.weight", &.{ 128, 128 }, .bfloat16);
-    try putZeros(&w, cpu, "model.layers.0.input_layernorm.weight", &.{128}, .float32);
-    try putZeros(&w, cpu, "model.layers.0.post_attention_layernorm.weight", &.{128}, .float32);
-    try putZeros(&w, cpu, "model.layers.0.self_attn.q_proj.weight", &.{ 128, 128 }, .bfloat16);
-    try putZeros(&w, cpu, "model.layers.0.self_attn.k_proj.weight", &.{ 64, 128 }, .bfloat16);
-    try putZeros(&w, cpu, "model.layers.0.self_attn.v_proj.weight", &.{ 64, 128 }, .bfloat16);
-    try putZeros(&w, cpu, "model.layers.0.self_attn.o_proj.weight", &.{ 128, 128 }, .bfloat16);
-    try putZeros(&w, cpu, "model.layers.0.self_attn.q_norm.weight", &.{64}, .float32);
-    try putZeros(&w, cpu, "model.layers.0.self_attn.k_norm.weight", &.{64}, .float32);
-    try putZeros(&w, cpu, "model.layers.0.mlp.gate_proj.weight", &.{ 128, 128 }, .bfloat16);
-    try putZeros(&w, cpu, "model.layers.0.mlp.up_proj.weight", &.{ 128, 128 }, .bfloat16);
-    try putZeros(&w, cpu, "model.layers.0.mlp.down_proj.weight", &.{ 128, 128 }, .bfloat16);
+    try putZeros(&w, es, "model.embed_tokens.trellis", &.{ 8, 8, 64 }, .uint16);
+    try putZeros(&w, es, "model.embed_tokens.suh", &.{128}, .float16);
+    try putZeros(&w, es, "model.embed_tokens.svh", &.{128}, .float16);
+    try putZeros(&w, es, "model.norm.weight", &.{128}, .float32);
+    try putZeros(&w, es, "lm_head.weight", &.{ 128, 128 }, .bfloat16);
+    try putZeros(&w, es, "model.layers.0.input_layernorm.weight", &.{128}, .float32);
+    try putZeros(&w, es, "model.layers.0.post_attention_layernorm.weight", &.{128}, .float32);
+    try putZeros(&w, es, "model.layers.0.self_attn.q_proj.weight", &.{ 128, 128 }, .bfloat16);
+    try putZeros(&w, es, "model.layers.0.self_attn.k_proj.weight", &.{ 64, 128 }, .bfloat16);
+    try putZeros(&w, es, "model.layers.0.self_attn.v_proj.weight", &.{ 64, 128 }, .bfloat16);
+    try putZeros(&w, es, "model.layers.0.self_attn.o_proj.weight", &.{ 128, 128 }, .bfloat16);
+    try putZeros(&w, es, "model.layers.0.self_attn.q_norm.weight", &.{64}, .float32);
+    try putZeros(&w, es, "model.layers.0.self_attn.k_norm.weight", &.{64}, .float32);
+    try putZeros(&w, es, "model.layers.0.mlp.gate_proj.weight", &.{ 128, 128 }, .bfloat16);
+    try putZeros(&w, es, "model.layers.0.mlp.up_proj.weight", &.{ 128, 128 }, .bfloat16);
+    try putZeros(&w, es, "model.layers.0.mlp.down_proj.weight", &.{ 128, 128 }, .bfloat16);
 
     var m = try step5_model.Model.initWith(testing.allocator, cfg, &w, cpu, .{ .quant = quant });
     defer m.deinit();
@@ -562,8 +593,8 @@ test "step5 plan: CPU stream wires EmbedGather for STQ embed_tokens bank" {
     try testing.expect(m.layers[0].attn.qkv == null);
 
     const emb = try m.embedRows(&.{ 0, 5, 127 });
-    defer _ = mlx.mlx_array_free(emb);
-    try testing.expectEqualSlices(c_int, &.{ 3, 128 }, mlx.getShape(emb));
+    defer api.free(emb);
+    try testing.expectEqualSlices(c_int, &.{ 3, 128 }, api.getShape(emb));
     try testing.expectError(error.TokenOutOfRange, m.embedRows(&.{ 0, 128 }));
 }
 

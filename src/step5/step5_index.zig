@@ -6,10 +6,10 @@
 //!
 //! Reference math verified verbatim from `Step-5-Preview-BF16/inference/kernel.py:45-1195,1921-2190`.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const log = @import("../log.zig");
 const sparse = @import("../sparse_select.zig");
-const Arr = mlx.mlx_array;
+const Arr = api.Arr;
 const Kcfg = @import("step5_norm.zig").Kcfg;
 
 pub const max_proxy_dim: c_int = 256;
@@ -154,24 +154,16 @@ pub const idx_norm_rope_source: [:0]const u8 =
     \\}
 ;
 
-var idx_nr_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var idx_nr_kernel: ?api.Kernel = null;
 
-fn getIdxNrKernel() !mlx.mlx_fast_metal_kernel {
+fn getIdxNrKernel() !api.Kernel {
     if (idx_nr_kernel) |k| return k;
-    const ins = [_][*:0]const u8{ "x", "w", "b", "inv_freq", "pos" };
-    const outs = [_][*:0]const u8{"out"};
-    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_string_free(iv);
-    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new("sushi_step5_idx_norm_rope", iv, ov, idx_norm_rope_source, "", true, false);
-    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    const k = try api.createKernel("sushi_step5_idx_norm_rope", &.{ "x", "w", "b", "inv_freq", "pos" }, &.{"out"}, idx_norm_rope_source, "", true, false);
     idx_nr_kernel = k;
     return k;
 }
 
 const IdxNrKey = struct {
-    engine: bool,
     t: c_int,
     nh: c_int,
     d: c_int,
@@ -181,30 +173,30 @@ const IdxNrKey = struct {
     subtract_mean: bool,
     has_bias: bool,
     per_row: bool,
-    w_dt: mlx.mlx_dtype,
-    b_dt: mlx.mlx_dtype,
+    w_dt: api.Dtype,
+    b_dt: api.Dtype,
 };
 var idx_nr_cfgs: Kcfg.Cache(IdxNrKey) = .{};
 
 fn buildIdxNr(k: IdxNrKey) !Kcfg.Config {
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ k.t, k.nh * k.d }, 2, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, k.nh * 64, k.t, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 64, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NH", k.nh));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "D", k.d));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "HALF", k.half));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "EPS", k.eps));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "W_BIAS", k.w_bias));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "SUBTRACT_MEAN", k.subtract_mean));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "HAS_BIAS", k.has_bias));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "PER_ROW", k.per_row));
+    const cfg = try api.newKernelConfig();
+    errdefer api.freeKernelConfig(cfg);
+    try cfg.addOutput(&.{ k.t, k.nh * k.d }, .bfloat16);
+    cfg.grid = .{ k.nh * 64, k.t, 1 };
+    cfg.group = .{ 64, 1, 1 };
+    try cfg.addTemplate("NH", .{ .int = k.nh });
+    try cfg.addTemplate("D", .{ .int = k.d });
+    try cfg.addTemplate("HALF", .{ .int = k.half });
+    try cfg.addTemplate("EPS", .{ .int = k.eps });
+    try cfg.addTemplate("W_BIAS", .{ .int = k.w_bias });
+    try cfg.addTemplate("SUBTRACT_MEAN", .{ .boolean = k.subtract_mean });
+    try cfg.addTemplate("HAS_BIAS", .{ .boolean = k.has_bias });
+    try cfg.addTemplate("PER_ROW", .{ .boolean = k.per_row });
     return cfg;
 }
 
 pub fn normRope(
-    s: mlx.mlx_stream,
+    _: api.Stream,
     x: Arr,
     w: Arr,
     b: ?Arr,
@@ -218,12 +210,11 @@ pub fn normRope(
     w_bias: f32,
     subtract_mean: bool,
 ) !Arr {
-    const sh = mlx.getShape(x);
+    const sh = api.getShape(x);
     if (d <= 0 or d > max_proxy_dim or 2 * half > d) return error.Step5IndexShape;
     const b_arr = b orelse w;
     const kern = try getIdxNrKernel();
     const cfg = try idx_nr_cfgs.get(.{
-        .engine = mlx.engine.enabled,
         .t = sh[0],
         .nh = nh,
         .d = d,
@@ -233,21 +224,12 @@ pub fn normRope(
         .subtract_mean = subtract_mean,
         .has_bias = b != null,
         .per_row = per_row,
-        .w_dt = mlx.mlx_array_dtype(w),
-        .b_dt = mlx.mlx_array_dtype(b_arr),
+        .w_dt = api.dtype(w),
+        .b_dt = api.dtype(b_arr),
     }, buildIdxNr);
-    const pos = try mlx.newData(positions.ptr, &.{@intCast(positions.len)}, .int32);
-    defer _ = mlx.mlx_array_free(pos);
-    const ins = [_]Arr{ x, w, b_arr, inv_freq, pos };
-    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_array_free(iv);
-    var ov = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, s));
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
-    return out;
+    const pos = try api.newData(positions.ptr, &.{@intCast(positions.len)}, .int32);
+    defer api.free(pos);
+    return api.launch1(kern, &.{ x, w, b_arr, inv_freq, pos }, cfg);
 }
 
 // ── 2. CSA Block-8 Compression (`sushi_step5_csa_compress`) ──────────────────────────────────────
@@ -286,54 +268,38 @@ pub const csa_compress_source: [:0]const u8 =
     \\}
 ;
 
-var csa_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var csa_kernel: ?api.Kernel = null;
 
-fn getCsaKernel() !mlx.mlx_fast_metal_kernel {
+fn getCsaKernel() !api.Kernel {
     if (csa_kernel) |k| return k;
-    const ins = [_][*:0]const u8{ "k", "z" };
-    const outs = [_][*:0]const u8{"out"};
-    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_string_free(iv);
-    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new("sushi_step5_csa_compress", iv, ov, csa_compress_source, E4M3_HEADER, true, false);
-    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    const k = try api.createKernel("sushi_step5_csa_compress", &.{ "k", "z" }, &.{"out"}, csa_compress_source, E4M3_HEADER, true, false);
     csa_kernel = k;
     return k;
 }
 
-const CsaKey = struct { engine: bool, regions: c_int, d: c_int, rsize: c_int };
+const CsaKey = struct { regions: c_int, d: c_int, rsize: c_int };
 var csa_cfgs: Kcfg.Cache(CsaKey) = .{};
 
 fn buildCsa(k: CsaKey) !Kcfg.Config {
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ k.regions, k.d }, 2, .uint8));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 64, k.regions, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 64, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "D", k.d));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RSIZE", k.rsize));
+    const cfg = try api.newKernelConfig();
+    errdefer api.freeKernelConfig(cfg);
+    try cfg.addOutput(&.{ k.regions, k.d }, .uint8);
+    cfg.grid = .{ 64, k.regions, 1 };
+    cfg.group = .{ 64, 1, 1 };
+    try cfg.addTemplate("D", .{ .int = k.d });
+    try cfg.addTemplate("RSIZE", .{ .int = k.rsize });
     return cfg;
 }
 
 /// Compresses `k [regions * rsize, D]` and `z [regions * rsize, D]` BF16 -> `[regions, D]` UINT8 (FP8 E4M3fn).
-pub fn compressRegions(s: mlx.mlx_stream, k: Arr, z: Arr, rsize: c_int) !Arr {
-    const ks = mlx.getShape(k);
+pub fn compressRegions(_: api.Stream, k: Arr, z: Arr, rsize: c_int) !Arr {
+    const ks = api.getShape(k);
     if (ks.len != 2 or ks[0] <= 0 or @rem(ks[0], rsize) != 0) return error.Step5IndexShape;
     const regions = @divExact(ks[0], rsize);
     const d = ks[1];
     const kern = try getCsaKernel();
-    const cfg = try csa_cfgs.get(.{ .engine = mlx.engine.enabled, .regions = regions, .d = d, .rsize = rsize }, buildCsa);
-    const ins = [_]Arr{ k, z };
-    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_array_free(iv);
-    var ov = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, s));
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
-    return out;
+    const cfg = try csa_cfgs.get(.{ .regions = regions, .d = d, .rsize = rsize }, buildCsa);
+    return api.launch1(kern, &.{ k, z }, cfg);
 }
 
 // ── 3. Indexer Scoring (`sushi_step5_idx_score`) ─────────────────────────────────────────────────
@@ -397,43 +363,36 @@ pub const idx_score_source: [:0]const u8 =
     \\}
 ;
 
-var idx_score_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var idx_score_kernel: ?api.Kernel = null;
 
-fn getIdxScoreKernel() !mlx.mlx_fast_metal_kernel {
+fn getIdxScoreKernel() !api.Kernel {
     if (idx_score_kernel) |k| return k;
-    const ins = [_][*:0]const u8{ "q", "summary", "w", "pos" };
-    const outs = [_][*:0]const u8{"scores"};
-    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_string_free(iv);
-    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new("sushi_step5_idx_score", iv, ov, idx_score_source, E4M3_HEADER, true, false);
-    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    const k = try api.createKernel("sushi_step5_idx_score", &.{ "q", "summary", "w", "pos" }, &.{"scores"}, idx_score_source, E4M3_HEADER, true, false);
     idx_score_kernel = k;
     return k;
 }
 
-const IdxScoreKey = struct { engine: bool, t: c_int, r_total: c_int, g: c_int, hpg: c_int, d: c_int, rsize: c_int, per_row: bool };
+const IdxScoreKey = struct { t: c_int, r_total: c_int, g: c_int, hpg: c_int, d: c_int, rsize: c_int, per_row: bool };
 var idx_score_cfgs: Kcfg.Cache(IdxScoreKey) = .{};
 
 fn buildIdxScore(k: IdxScoreKey) !Kcfg.Config {
     const rpt = @divExact(@as(c_int, 128), k.hpg);
     const tiles = @divTrunc(k.r_total + rpt - 1, rpt);
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ k.g * k.t, k.r_total }, 2, .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, tiles * 128, k.t, k.g));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "G", k.g));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "HPG", k.hpg));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "D", k.d));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RSIZE", k.rsize));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "PER_ROW", k.per_row));
+    const cfg = try api.newKernelConfig();
+    errdefer api.freeKernelConfig(cfg);
+    try cfg.addOutput(&.{ k.g * k.t, k.r_total }, .float32);
+    cfg.grid = .{ tiles * 128, k.t, k.g };
+    cfg.group = .{ 128, 1, 1 };
+    try cfg.addTemplate("G", .{ .int = k.g });
+    try cfg.addTemplate("HPG", .{ .int = k.hpg });
+    try cfg.addTemplate("D", .{ .int = k.d });
+    try cfg.addTemplate("RSIZE", .{ .int = k.rsize });
+    try cfg.addTemplate("PER_ROW", .{ .boolean = k.per_row });
     return cfg;
 }
 
 pub fn scoreRegions(
-    s: mlx.mlx_stream,
+    _: api.Stream,
     q: Arr,
     summary: Arr,
     w: Arr,
@@ -444,14 +403,13 @@ pub fn scoreRegions(
     d: c_int,
     rsize: c_int,
 ) !Arr {
-    const qs = mlx.getShape(q);
-    const ss = mlx.getShape(summary);
+    const qs = api.getShape(q);
+    const ss = api.getShape(summary);
     if (hpg <= 0 or hpg > max_hpg or @rem(32, hpg) != 0 or d <= 0 or d > max_proxy_dim or @rem(d, 4) != 0) {
         return error.Step5IndexShape;
     }
     const kern = try getIdxScoreKernel();
     const cfg = try idx_score_cfgs.get(.{
-        .engine = mlx.engine.enabled,
         .t = qs[0],
         .r_total = ss[0],
         .g = g,
@@ -460,18 +418,9 @@ pub fn scoreRegions(
         .rsize = rsize,
         .per_row = per_row,
     }, buildIdxScore);
-    const pos = try mlx.newData(positions.ptr, &.{@intCast(positions.len)}, .int32);
-    defer _ = mlx.mlx_array_free(pos);
-    const ins = [_]Arr{ q, summary, w, pos };
-    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_array_free(iv);
-    var ov = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, s));
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
-    return out;
+    const pos = try api.newData(positions.ptr, &.{@intCast(positions.len)}, .int32);
+    defer api.free(pos);
+    return api.launch1(kern, &.{ q, summary, w, pos }, cfg);
 }
 
 // ── 4. Top-K Region Selection + Current Region Append (`sushi_step5_idx_select`) ─────────────────
@@ -563,78 +512,57 @@ fn selectTg() c_int {
     return @intCast(select_tg orelse sparse.topk_tg);
 }
 
-var idx_select_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var idx_select_chunk_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var idx_select_merge_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var idx_select_kernel: ?api.Kernel = null;
+var idx_select_chunk_kernel: ?api.Kernel = null;
+var idx_select_merge_kernel: ?api.Kernel = null;
 
-fn getIdxSelectKernel() !mlx.mlx_fast_metal_kernel {
+fn getIdxSelectKernel() !api.Kernel {
     if (idx_select_kernel) |k| return k;
-    const ins = [_][*:0]const u8{ "x", "kk", "qpos", "meta" };
-    const outs = [_][*:0]const u8{ "packed", "counts" };
-    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_string_free(iv);
-    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new("sushi_step5_idx_select", iv, ov, idx_select_source, sparse.TOPK_HEADER, true, false);
-    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    const k = try api.createKernel("sushi_step5_idx_select", &.{ "x", "kk", "qpos", "meta" }, &.{ "packed", "counts" }, idx_select_source, sparse.TOPK_HEADER, true, false);
     idx_select_kernel = k;
     return k;
 }
 
-fn getIdxSelectChunkKernel() !mlx.mlx_fast_metal_kernel {
+fn getIdxSelectChunkKernel() !api.Kernel {
     if (idx_select_chunk_kernel) |k| return k;
-    const ins = [_][*:0]const u8{ "x", "kk", "qpos", "meta" };
-    const outs = [_][*:0]const u8{"cand"};
-    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_string_free(iv);
-    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new("sushi_step5_idx_select_chunk", iv, ov, idx_select_chunk_source, sparse.TOPK_HEADER, true, false);
-    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    const k = try api.createKernel("sushi_step5_idx_select_chunk", &.{ "x", "kk", "qpos", "meta" }, &.{"cand"}, idx_select_chunk_source, sparse.TOPK_HEADER, true, false);
     idx_select_chunk_kernel = k;
     return k;
 }
 
-fn getIdxSelectMergeKernel() !mlx.mlx_fast_metal_kernel {
+fn getIdxSelectMergeKernel() !api.Kernel {
     if (idx_select_merge_kernel) |k| return k;
-    const ins = [_][*:0]const u8{ "x", "ids", "kk", "qpos", "meta" };
-    const outs = [_][*:0]const u8{ "packed", "counts" };
-    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_string_free(iv);
-    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new("sushi_step5_idx_select_merge", iv, ov, idx_select_merge_source, sparse.TOPK_HEADER, true, false);
-    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    const k = try api.createKernel("sushi_step5_idx_select_merge", &.{ "x", "ids", "kk", "qpos", "meta" }, &.{ "packed", "counts" }, idx_select_merge_source, sparse.TOPK_HEADER, true, false);
     idx_select_merge_kernel = k;
     return k;
 }
 
-const IdxSelectKey = struct { engine: bool, rows: c_int, topk: c_int, tg: c_int, per_row: bool };
+const IdxSelectKey = struct { rows: c_int, topk: c_int, tg: c_int, per_row: bool };
 var idx_select_cfgs: Kcfg.Cache(IdxSelectKey) = .{};
 
 fn buildIdxSelect(k: IdxSelectKey) !Kcfg.Config {
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ k.rows, k.topk + 1 }, 2, .int32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{k.rows}, 1, .int32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, k.tg, k.rows, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, k.tg, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TG", k.tg));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "PER_ROW", k.per_row));
+    const cfg = try api.newKernelConfig();
+    errdefer api.freeKernelConfig(cfg);
+    try cfg.addOutput(&.{ k.rows, k.topk + 1 }, .int32);
+    try cfg.addOutput(&.{k.rows}, .int32);
+    cfg.grid = .{ k.tg, k.rows, 1 };
+    cfg.group = .{ k.tg, 1, 1 };
+    try cfg.addTemplate("TG", .{ .int = k.tg });
+    try cfg.addTemplate("PER_ROW", .{ .boolean = k.per_row });
     return cfg;
 }
 
-const IdxSelectChunkKey = struct { engine: bool, rows: c_int, topk: c_int, splits: c_int, tg: c_int, per_row: bool };
+const IdxSelectChunkKey = struct { rows: c_int, topk: c_int, splits: c_int, tg: c_int, per_row: bool };
 var idx_select_chunk_cfgs: Kcfg.Cache(IdxSelectChunkKey) = .{};
 
 fn buildIdxSelectChunk(k: IdxSelectChunkKey) !Kcfg.Config {
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ k.rows, k.splits * k.topk }, 2, .int32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, k.tg * k.splits, k.rows, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, k.tg, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TG", k.tg));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "PER_ROW", k.per_row));
+    const cfg = try api.newKernelConfig();
+    errdefer api.freeKernelConfig(cfg);
+    try cfg.addOutput(&.{ k.rows, k.splits * k.topk }, .int32);
+    cfg.grid = .{ k.tg * k.splits, k.rows, 1 };
+    cfg.group = .{ k.tg, 1, 1 };
+    try cfg.addTemplate("TG", .{ .int = k.tg });
+    try cfg.addTemplate("PER_ROW", .{ .boolean = k.per_row });
     return cfg;
 }
 
@@ -662,8 +590,8 @@ pub const SelectedRegions = struct {
     counts: Arr,
 
     pub fn deinit(self: SelectedRegions) void {
-        _ = mlx.mlx_array_free(self.packed_regions);
-        _ = mlx.mlx_array_free(self.counts);
+        api.free(self.packed_regions);
+        api.free(self.counts);
     }
 };
 
@@ -671,7 +599,7 @@ pub const SelectedRegions = struct {
 /// using `splits` parallel radix chunks (`splits == 1` runs single-pass). Caller ensures every row has
 /// `visible >= splits * topk` when `splits > 1`.
 pub fn selectRegionsSplit(
-    s: mlx.mlx_stream,
+    _: api.Stream,
     scores: Arr,
     positions: []const c_int,
     per_row: bool,
@@ -684,74 +612,45 @@ pub fn selectRegionsSplit(
 ) !SelectedRegions {
     const tg = selectTg();
     const rows = g_total * t_total;
-    const pos = try mlx.newData(positions.ptr, &.{@intCast(positions.len)}, .int32);
-    defer _ = mlx.mlx_array_free(pos);
+    const pos = try api.newData(positions.ptr, &.{@intCast(positions.len)}, .int32);
+    defer api.free(pos);
     const mv = [_]i32{ t_total, rsize, r_total };
-    const meta = try mlx.newData(&mv, &.{3}, .int32);
-    defer _ = mlx.mlx_array_free(meta);
+    const meta = try api.newData(&mv, &.{3}, .int32);
+    defer api.free(meta);
 
     if (splits <= 1) {
         const kern = try getIdxSelectKernel();
-        const cfg = try idx_select_cfgs.get(.{ .engine = mlx.engine.enabled, .rows = rows, .topk = topk, .tg = tg, .per_row = per_row }, buildIdxSelect);
+        const cfg = try idx_select_cfgs.get(.{ .rows = rows, .topk = topk, .tg = tg, .per_row = per_row }, buildIdxSelect);
         const kv = [_]i32{topk};
-        const kk = try mlx.newData(&kv, &.{1}, .int32);
-        defer _ = mlx.mlx_array_free(kk);
-        const ins = [_]Arr{ scores, kk, pos, meta };
-        const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
-        defer _ = mlx.mlx_vector_array_free(iv);
-        var ov = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(ov);
-        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, s));
-        var pk = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(pk);
-        try mlx.check(mlx.mlx_vector_array_get(&pk, ov, 0));
-        var ct = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(ct);
-        try mlx.check(mlx.mlx_vector_array_get(&ct, ov, 1));
-        return .{ .packed_regions = pk, .counts = ct };
+        const kk = try api.newData(&kv, &.{1}, .int32);
+        defer api.free(kk);
+        const out = try api.launch2(kern, &.{ scores, kk, pos, meta }, cfg);
+        return .{ .packed_regions = out[0], .counts = out[1] };
     }
 
     // Pass 1: select `topk` ascending region candidates per split chunk.
     const c_kern = try getIdxSelectChunkKernel();
-    const c_cfg = try idx_select_chunk_cfgs.get(.{ .engine = mlx.engine.enabled, .rows = rows, .topk = topk, .splits = splits, .tg = tg, .per_row = per_row }, buildIdxSelectChunk);
+    const c_cfg = try idx_select_chunk_cfgs.get(.{ .rows = rows, .topk = topk, .splits = splits, .tg = tg, .per_row = per_row }, buildIdxSelectChunk);
     const ks = [_]i32{ topk, splits };
-    const kk_s = try mlx.newData(&ks, &.{2}, .int32);
-    defer _ = mlx.mlx_array_free(kk_s);
-    const c_ins = [_]Arr{ scores, kk_s, pos, meta };
-    const c_iv = mlx.mlx_vector_array_new_data(&c_ins, c_ins.len);
-    defer _ = mlx.mlx_vector_array_free(c_iv);
-    var c_ov = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(c_ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&c_ov, c_kern, c_iv, c_cfg, s));
-    var cand = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(cand);
-    try mlx.check(mlx.mlx_vector_array_get(&cand, c_ov, 0));
+    const kk_s = try api.newData(&ks, &.{2}, .int32);
+    defer api.free(kk_s);
+    const cand = try api.launch1(c_kern, &.{ scores, kk_s, pos, meta }, c_cfg);
+    defer api.free(cand);
 
     // Pass 2: radix-merge the `splits * topk` ascending candidates and append current region.
     const m_kern = try getIdxSelectMergeKernel();
-    const m_cfg = try idx_select_merge_cfgs.get(.{ .engine = mlx.engine.enabled, .rows = rows, .topk = topk, .tg = tg, .per_row = per_row }, buildIdxSelect);
+    const m_cfg = try idx_select_merge_cfgs.get(.{ .rows = rows, .topk = topk, .tg = tg, .per_row = per_row }, buildIdxSelect);
     const kv = [_]i32{topk};
-    const kk = try mlx.newData(&kv, &.{1}, .int32);
-    defer _ = mlx.mlx_array_free(kk);
-    const m_ins = [_]Arr{ scores, cand, kk, pos, meta };
-    const m_iv = mlx.mlx_vector_array_new_data(&m_ins, m_ins.len);
-    defer _ = mlx.mlx_vector_array_free(m_iv);
-    var m_ov = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(m_ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&m_ov, m_kern, m_iv, m_cfg, s));
-    var pk = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(pk);
-    try mlx.check(mlx.mlx_vector_array_get(&pk, m_ov, 0));
-    var ct = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(ct);
-    try mlx.check(mlx.mlx_vector_array_get(&ct, m_ov, 1));
-    return .{ .packed_regions = pk, .counts = ct };
+    const kk = try api.newData(&kv, &.{1}, .int32);
+    defer api.free(kk);
+    const out = try api.launch2(m_kern, &.{ scores, cand, kk, pos, meta }, m_cfg);
+    return .{ .packed_regions = out[0], .counts = out[1] };
 }
 
 /// Selects top-`topk` completed history regions per `(KV group, query)` + appends current region.
 /// Handles `r_total == 0` cleanly (passes a dummy `[G*T, 1]` score array; kernel takes the `visible <= topk` fast path).
 pub fn selectRegions(
-    s: mlx.mlx_stream,
+    s: api.Stream,
     scores: Arr,
     positions: []const c_int,
     per_row: bool,
@@ -782,17 +681,16 @@ pub fn selectRegions(
 
 /// Probes Step-5's top-k selection threadgroup width on `s` (stepping down from `sparse.topk_tg` on M1/M2
 /// threadgroup-size refusals) so `sushi_step5_idx_select{,_chunk,_merge}` never fail with `ThreadGroupTooLarge`.
-pub fn probeTopk(s: mlx.mlx_stream) void {
-    if (!mlx.streamIsGpu(s)) return;
+pub fn probeTopk(s: api.Stream) void {
+    if (!api.streamIsGpu(s)) return;
     probeTopkChecked(s) catch |e| {
         log.warn("[step5] top-k threadgroup probe failed: {s}\n", .{@errorName(e)});
     };
 }
 
-pub fn probeTopkChecked(s: mlx.mlx_stream) !void {
-    const scope = mlx.engine.enter(s);
+pub fn probeTopkChecked(s: api.Stream) !void {
+    const scope = api.enter(s);
     defer scope.end();
-    defer mlx.expected_refusal = null;
     const widest_sparse = sparse.topk_tg;
     const saved_select = select_tg;
     errdefer {
@@ -804,9 +702,8 @@ pub fn probeTopkChecked(s: mlx.mlx_stream) !void {
     const widest = cur;
     while (true) {
         select_tg = cur;
-        mlx.expected_refusal = if (cur > 32) "Thread group size" else null;
         probeSelectOnce(s) catch |e| {
-            if (e != error.MlxError or cur <= 32 or !mlx.takeErrorIf("Thread group size")) return e;
+            if (e != error.ThreadGroupTooLarge or cur <= 32) return e;
             cur /= 2;
             continue;
         };
@@ -816,19 +713,16 @@ pub fn probeTopkChecked(s: mlx.mlx_stream) !void {
     }
 }
 
-fn probeSelectOnce(s: mlx.mlx_stream) !void {
+fn probeSelectOnce(s: api.Stream) !void {
     const zeros: [64]f32 = @splat(0);
-    const x = try mlx.newData(&zeros, &.{ 1, 64 }, .float32);
-    defer _ = mlx.mlx_array_free(x);
+    const x = try api.newData(&zeros, &.{ 1, 64 }, .float32);
+    defer api.free(x);
     const pos = [_]c_int{64 * 8};
     const s1 = try selectRegionsSplit(s, x, &pos, false, 1, 1, 8, 64, 4, 1);
     defer s1.deinit();
     const s2 = try selectRegionsSplit(s, x, &pos, false, 1, 1, 8, 64, 4, 2);
     defer s2.deinit();
-    const outs = [_]Arr{ s1.packed_regions, s1.counts, s2.packed_regions, s2.counts };
-    const vec = mlx.mlx_vector_array_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_array_free(vec);
-    try mlx.check(mlx.mlx_eval(vec));
+    try api.evalAll(&.{ s1.packed_regions, s1.counts, s2.packed_regions, s2.counts });
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────────────────────────
@@ -836,9 +730,10 @@ fn probeSelectOnce(s: mlx.mlx_stream) !void {
 const testing = std.testing;
 
 test "step5 index: CSA block-8 FP8 E4M3fn compression, 4-group scoring, and top-k + current-region select match CPU reference" {
-    try mlx.requireGpu();
-    const s = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(s);
+    try api.requireGpu();
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
 
     const n_regions: usize = 6;
     const rsize: usize = 8;
@@ -858,22 +753,20 @@ test "step5 index: CSA block-8 FP8 E4M3fn compression, 4-group scoring, and top-
     for (k_host) |*v| v.* = @floatCast(rnd.floatNorm(f64) * 1.5);
     for (z_host) |*v| v.* = @floatCast(rnd.floatNorm(f64) * 1.2);
 
-    const kf32 = try mlx.newData(k_host.ptr, &.{ @intCast(n_tok), @intCast(d) }, .float32);
-    defer _ = mlx.mlx_array_free(kf32);
-    const zf32 = try mlx.newData(z_host.ptr, &.{ @intCast(n_tok), @intCast(d) }, .float32);
-    defer _ = mlx.mlx_array_free(zf32);
-    var k_bf = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(k_bf);
-    try mlx.check(mlx.mlx_astype(&k_bf, kf32, .bfloat16, s));
-    var z_bf = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(z_bf);
-    try mlx.check(mlx.mlx_astype(&z_bf, zf32, .bfloat16, s));
+    const kf32 = try api.newData(k_host.ptr, &.{ @intCast(n_tok), @intCast(d) }, .float32);
+    defer api.free(kf32);
+    const zf32 = try api.newData(z_host.ptr, &.{ @intCast(n_tok), @intCast(d) }, .float32);
+    defer api.free(zf32);
+    const k_bf = try api.astype(kf32, .bfloat16);
+    defer api.free(k_bf);
+    const z_bf = try api.astype(zf32, .bfloat16);
+    defer api.free(z_bf);
 
     // 1. CSA compression -> FP8 E4M3fn
     const sum_fp8 = try compressRegions(s, k_bf, z_bf, rsize);
-    defer _ = mlx.mlx_array_free(sum_fp8);
-    try mlx.check(mlx.mlx_array_eval(sum_fp8));
-    const sum_bytes = (mlx.mlx_array_data_uint8(sum_fp8) orelse return error.HostRead)[0 .. n_regions * d];
+    defer api.free(sum_fp8);
+    try api.eval(sum_fp8);
+    const sum_bytes = (try api.data(u8, sum_fp8))[0 .. n_regions * d];
 
     // Verify finite non-NaN FP8 bytes and spot-check against host computation
     for (sum_bytes) |b| try testing.expect((b & 0x7F) != 0x7F);
@@ -886,24 +779,23 @@ test "step5 index: CSA block-8 FP8 E4M3fn compression, 4-group scoring, and top-
     for (q_host) |*v| v.* = @floatCast(rnd.floatNorm(f64) * 1.5);
     for (w_host) |*v| v.* = @floatCast(rnd.floatNorm(f64) * 0.5);
 
-    const qf32 = try mlx.newData(q_host.ptr, &.{ 1, @intCast(g * hpg * d) }, .float32);
-    defer _ = mlx.mlx_array_free(qf32);
-    var q_bf = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(q_bf);
-    try mlx.check(mlx.mlx_astype(&q_bf, qf32, .bfloat16, s));
-    const w_arr = try mlx.newData(w_host.ptr, &.{ 1, @intCast(g * hpg) }, .float32);
-    defer _ = mlx.mlx_array_free(w_arr);
+    const qf32 = try api.newData(q_host.ptr, &.{ 1, @intCast(g * hpg * d) }, .float32);
+    defer api.free(qf32);
+    const q_bf = try api.astype(qf32, .bfloat16);
+    defer api.free(q_bf);
+    const w_arr = try api.newData(w_host.ptr, &.{ 1, @intCast(g * hpg) }, .float32);
+    defer api.free(w_arr);
 
     const pos = [_]c_int{45};
     const scores = try scoreRegions(s, q_bf, sum_fp8, w_arr, &pos, false, g, hpg, d, rsize);
-    defer _ = mlx.mlx_array_free(scores);
+    defer api.free(scores);
     const sel = try selectRegions(s, scores, &pos, false, 1, g, rsize, n_regions, topk);
     defer sel.deinit();
 
-    try mlx.check(mlx.mlx_array_eval(sel.packed_regions));
-    try mlx.check(mlx.mlx_array_eval(sel.counts));
-    const got_pk = (mlx.mlx_array_data_int32(sel.packed_regions) orelse return error.HostRead)[0 .. g * (topk + 1)];
-    const got_ct = (mlx.mlx_array_data_int32(sel.counts) orelse return error.HostRead)[0..g];
+    try api.eval(sel.packed_regions);
+    try api.eval(sel.counts);
+    const got_pk = (try api.data(i32, sel.packed_regions))[0 .. g * (topk + 1)];
+    const got_ct = (try api.data(i32, sel.counts))[0..g];
 
     // Each group selects top-4 from regions 0..4 + force-appends region 5 with valid_tokens = 45 + 1 - 40 = 6.
     for (0..g) |gi| {
@@ -925,9 +817,10 @@ test "step5 index: CSA block-8 FP8 E4M3fn compression, 4-group scoring, and top-
 }
 
 test "step5 index: 131072-region (1M context) multi-split DSA top-k matches single-pass and CPU reference bit-for-bit" {
-    try mlx.requireGpu();
-    const s = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(s);
+    try api.requireGpu();
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
 
     // Verify split heuristic thresholds across T and visible region counts.
     try testing.expectEqual(@as(c_int, 1), selectSplits(1, 512, 512));
@@ -959,8 +852,8 @@ test "step5 index: 131072-region (1M context) multi-split DSA top-k matches sing
             @floatCast(rnd.floatNorm(f64));
     }
 
-    const scores = try mlx.newData(sc_host.ptr, &.{ @intCast(g), @intCast(r_total) }, .float32);
-    defer _ = mlx.mlx_array_free(scores);
+    const scores = try api.newData(sc_host.ptr, &.{ @intCast(g), @intCast(r_total) }, .float32);
+    defer api.free(scores);
     const pos = [_]c_int{q_pos};
 
     // Multi-split (auto splits=16) vs single-pass (splits=1) must be 100% bit-identical!
@@ -969,15 +862,15 @@ test "step5 index: 131072-region (1M context) multi-split DSA top-k matches sing
     const got_single = try selectRegionsSplit(s, scores, &pos, false, 1, @intCast(g), @intCast(rsize), @intCast(r_total), @intCast(topk), 1);
     defer got_single.deinit();
 
-    try mlx.check(mlx.mlx_array_eval(got_split.packed_regions));
-    try mlx.check(mlx.mlx_array_eval(got_split.counts));
-    try mlx.check(mlx.mlx_array_eval(got_single.packed_regions));
-    try mlx.check(mlx.mlx_array_eval(got_single.counts));
+    try api.eval(got_split.packed_regions);
+    try api.eval(got_split.counts);
+    try api.eval(got_single.packed_regions);
+    try api.eval(got_single.counts);
 
-    const pk_sp = (mlx.mlx_array_data_int32(got_split.packed_regions) orelse return error.HostRead)[0 .. g * (topk + 1)];
-    const ct_sp = (mlx.mlx_array_data_int32(got_split.counts) orelse return error.HostRead)[0..g];
-    const pk_1 = (mlx.mlx_array_data_int32(got_single.packed_regions) orelse return error.HostRead)[0 .. g * (topk + 1)];
-    const ct_1 = (mlx.mlx_array_data_int32(got_single.counts) orelse return error.HostRead)[0..g];
+    const pk_sp = (try api.data(i32, got_split.packed_regions))[0 .. g * (topk + 1)];
+    const ct_sp = (try api.data(i32, got_split.counts))[0..g];
+    const pk_1 = (try api.data(i32, got_single.packed_regions))[0 .. g * (topk + 1)];
+    const ct_1 = (try api.data(i32, got_single.counts))[0..g];
 
     try testing.expectEqualSlices(i32, ct_1, ct_sp);
     try testing.expectEqualSlices(i32, pk_1, pk_sp);
@@ -1007,39 +900,39 @@ test "step5 index: 131072-region (1M context) multi-split DSA top-k matches sing
     const sc2_host = try testing.allocator.alloc(f32, 2 * g * r2);
     defer testing.allocator.free(sc2_host);
     for (sc2_host) |*v| v.* = @floatCast(rnd.floatNorm(f64));
-    const sc2 = try mlx.newData(sc2_host.ptr, &.{ @intCast(2 * g), @intCast(r2) }, .float32);
-    defer _ = mlx.mlx_array_free(sc2);
+    const sc2 = try api.newData(sc2_host.ptr, &.{ @intCast(2 * g), @intCast(r2) }, .float32);
+    defer api.free(sc2);
     const pos2 = [_]c_int{@intCast(4096 * rsize + 7)}; // row 0: reg 4096 (visible=4096), row 1: reg 4097 (visible=4097)
     const m_sp = try selectRegions(s, sc2, &pos2, false, 2, @intCast(g), @intCast(rsize), @intCast(r2), @intCast(topk));
     defer m_sp.deinit();
     const m_1 = try selectRegionsSplit(s, sc2, &pos2, false, 2, @intCast(g), @intCast(rsize), @intCast(r2), @intCast(topk), 1);
     defer m_1.deinit();
-    try mlx.check(mlx.mlx_array_eval(m_sp.packed_regions));
-    try mlx.check(mlx.mlx_array_eval(m_1.packed_regions));
-    const mp_sp = (mlx.mlx_array_data_int32(m_sp.packed_regions) orelse return error.HostRead)[0 .. 2 * g * (topk + 1)];
-    const mp_1 = (mlx.mlx_array_data_int32(m_1.packed_regions) orelse return error.HostRead)[0 .. 2 * g * (topk + 1)];
+    try api.eval(m_sp.packed_regions);
+    try api.eval(m_1.packed_regions);
+    const mp_sp = (try api.data(i32, m_sp.packed_regions))[0 .. 2 * g * (topk + 1)];
+    const mp_1 = (try api.data(i32, m_1.packed_regions))[0 .. 2 * g * (topk + 1)];
     try testing.expectEqualSlices(i32, mp_1, mp_sp);
 }
 
 test "step5 index: probeTopk steps down threadgroup width on grant_cap=512 (M1/M2 regression)" {
-    try mlx.requireGpu();
+    try api.requireGpu();
     const kernel = @import("../tensor/kernel.zig");
-    const was_en = mlx.engine.enabled;
+    const was_en = api.engine.enabled;
     const was_cap = kernel.grant_cap;
     const was_name = kernel.grant_cap_name;
     const was_sparse_tg = sparse.topk_tg;
     const was_select_tg = select_tg;
-    mlx.engine.enabled = true;
+    api.engine.enabled = true;
     defer {
-        mlx.engine.enabled = was_en;
+        @import("../test_support.zig").restoreEngine(was_en);
         kernel.grant_cap = was_cap;
         kernel.grant_cap_name = was_name;
         sparse.topk_tg = was_sparse_tg;
         select_tg = was_select_tg;
     }
 
-    const s = mlx.engine.stream();
-    const scope = mlx.engine.enter(s);
+    const s = api.stream();
+    const scope = api.enter(s);
     defer scope.end();
 
     sparse.topk_tg = 1024;
@@ -1051,13 +944,13 @@ test "step5 index: probeTopk steps down threadgroup width on grant_cap=512 (M1/M
     try testing.expect(selectTg() <= 512);
 
     const zeros: [64]f32 = @splat(0);
-    const x = try mlx.newData(&zeros, &.{ 1, 64 }, .float32);
-    defer _ = mlx.mlx_array_free(x);
+    const x = try api.newData(&zeros, &.{ 1, 64 }, .float32);
+    defer api.free(x);
     const pos = [_]c_int{64 * 8};
     const r1 = try selectRegionsSplit(s, x, &pos, false, 1, 1, 8, 64, 4, 1);
     defer r1.deinit();
     const r2 = try selectRegionsSplit(s, x, &pos, false, 1, 1, 8, 64, 4, 2);
     defer r2.deinit();
-    try mlx.check(mlx.mlx_array_eval(r1.packed_regions));
-    try mlx.check(mlx.mlx_array_eval(r2.packed_regions));
+    try api.eval(r1.packed_regions);
+    try api.eval(r2.packed_regions);
 }

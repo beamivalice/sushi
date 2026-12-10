@@ -2,7 +2,7 @@
 //! tier as the prefill takes them, and the live record's reach it before its state is lost (`hy4_prefix`).
 const std = @import("std");
 const model = @import("../model.zig");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const hy4_model = @import("hy4_model.zig");
 const hy4_joined = @import("hy4_joined.zig");
 const hy4_prefix = @import("hy4_prefix.zig");
@@ -128,7 +128,7 @@ const SchedSpec = struct {
 
     pub const extendRows = hy4_joined.extendRows;
     pub const extendGroups = hy4_joined.extendGroups;
-    pub fn writeGroupBlock(m: *hy4_model.Model, req: *hy4_model.Request, joined: mlx.mlx_array, start: c_int, end: c_int, _: usize, s: mlx.mlx_stream) !mlx.mlx_array {
+    pub fn writeGroupBlock(m: *hy4_model.Model, req: *hy4_model.Request, joined: api.Arr, start: c_int, end: c_int, _: usize, s: api.Stream) !api.Arr {
         return hy4_joined.writeGroupBlock(req, joined, start, end, m.logits_rows, s);
     }
 };
@@ -358,17 +358,16 @@ test "hy4 rows: pickPlannedTemplate treats NaN probabilities as 0 and rejects no
 test "hy4 plainBatchedForward error unwind resets every segment request and zeroes ctx.cache.step" {
     const testing = std.testing;
     const KVCache = @import("../kv_cache.zig").KVCache;
-    const s = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(s);
+    const s = api.nonGpuStream();
 
     var m = hy4_model.Model{
         .gpa = testing.allocator,
         .config = .{ .layers = 0, .window = 4 },
         .s = s,
-        .embed = mlx.mlx_array_new(),
-        .lm_head = mlx.mlx_array_new(),
-        .final_norm = mlx.mlx_array_new(),
-        .head_mix = .{ .fn_ = mlx.mlx_array_new(), .base = mlx.mlx_array_new(), .scale = mlx.mlx_array_new() },
+        .embed = api.empty(),
+        .lm_head = api.empty(),
+        .final_norm = api.empty(),
+        .head_mix = .{ .fn_ = api.empty(), .base = api.empty(), .scale = api.empty() },
     };
     var req0: hy4_model.Request = .{ .gpa = testing.allocator, .model = &m, .pos = 6 };
     defer req0.deinit();
@@ -397,17 +396,16 @@ test "hy4 plainBatchedForward error unwind resets every segment request and zero
 test "hy4 groupForward error unwind resets finished-verify, open-verify, and plain slots uniformly when rollback_reset is set" {
     const testing = std.testing;
     const KVCache = @import("../kv_cache.zig").KVCache;
-    const s = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(s);
+    const s = api.nonGpuStream();
 
     var m = hy4_model.Model{
         .gpa = testing.allocator,
         .config = .{ .layers = 0, .window = 4 },
         .s = s,
-        .embed = mlx.mlx_array_new(),
-        .lm_head = mlx.mlx_array_new(),
-        .final_norm = mlx.mlx_array_new(),
-        .head_mix = .{ .fn_ = mlx.mlx_array_new(), .base = mlx.mlx_array_new(), .scale = mlx.mlx_array_new() },
+        .embed = api.empty(),
+        .lm_head = api.empty(),
+        .final_norm = api.empty(),
+        .head_mix = .{ .fn_ = api.empty(), .base = api.empty(), .scale = api.empty() },
     };
     var xfm = @import("../test_support.zig").testTrunk("hy_v4_flash");
     xfm.s = s;
@@ -483,17 +481,16 @@ test "hy4 groupForward error unwind resets finished-verify, open-verify, and pla
 
 test "hy4 parkSeat drops open verify and mark and resets the request instead of parking unaccepted draft state" {
     const testing = std.testing;
-    const s = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(s);
+    const s = api.nonGpuStream();
 
     var m = hy4_model.Model{
         .gpa = testing.allocator,
         .config = .{ .layers = 0, .window = 4 },
         .s = s,
-        .embed = mlx.mlx_array_new(),
-        .lm_head = mlx.mlx_array_new(),
-        .final_norm = mlx.mlx_array_new(),
-        .head_mix = .{ .fn_ = mlx.mlx_array_new(), .base = mlx.mlx_array_new(), .scale = mlx.mlx_array_new() },
+        .embed = api.empty(),
+        .lm_head = api.empty(),
+        .final_norm = api.empty(),
+        .head_mix = .{ .fn_ = api.empty(), .base = api.empty(), .scale = api.empty() },
         .serves_requests = true,
     };
     defer {
@@ -589,17 +586,16 @@ test "hy4 single-row active donor: cedeFromDonor never wipes live state or doubl
     const ledger_mod = @import("../billing/ledger.zig");
     const static_bill = @import("../billing/static_bill.zig");
     const testTrunk = @import("../test_support.zig").testTrunk;
-    const s = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(s);
+    const s = api.nonGpuStream();
 
     var m = hy4_model.Model{
         .gpa = testing.allocator,
         .config = .{ .layers = 0, .window = 4 },
         .s = s,
-        .embed = mlx.mlx_array_new(),
-        .lm_head = mlx.mlx_array_new(),
-        .final_norm = mlx.mlx_array_new(),
-        .head_mix = .{ .fn_ = mlx.mlx_array_new(), .base = mlx.mlx_array_new(), .scale = mlx.mlx_array_new() },
+        .embed = api.empty(),
+        .lm_head = api.empty(),
+        .final_norm = api.empty(),
+        .head_mix = .{ .fn_ = api.empty(), .base = api.empty(), .scale = api.empty() },
         .serves_requests = false,
         .own = .{ .gpa = testing.allocator, .pos = 42 },
     };
@@ -754,13 +750,13 @@ test "hy4 recordGroupSlotCensus credits template-narrowed drafts and classifies 
 test "hy4 evalGroupVerdicts batches multi-slot verdicts with greedy and seeded parity" {
     const testing = std.testing;
     const hy4_drafter = @import("hy4_drafter.zig");
-    try mlx.requireGpu();
-    mlx.engine.allowLatePipelines("synthetic vocab=16 verdict test compiles shapes outside earlier fixture warms");
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    api.engine.allowLatePipelines("synthetic vocab=16 verdict test compiles shapes outside earlier fixture warms");
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const s = mlx.engine.stream();
-    const scope = mlx.engine.enter(s);
+    const s = api.stream();
+    const scope = api.enter(s);
     defer scope.end();
 
     var xfm = @import("../test_support.zig").testTrunk("hy_v4_flash");
@@ -774,9 +770,9 @@ test "hy4 evalGroupVerdicts batches multi-slot verdicts with greedy and seeded p
     const id2 = [_]u32{ 6, 7, 8, 9 };
     const ids_list = [n_slots][]const u32{ &id0, &id1, &id2 };
 
-    var views: [n_slots]mlx.mlx_array = @splat(mlx.mlx_array_new());
+    var views: [n_slots]api.Arr = @splat(api.empty());
     defer for (&views) |v| if (v.ctx != null) {
-        _ = mlx.mlx_array_free(v);
+        api.free(v);
     };
     for (ids_list, 0..) |ids, si| {
         var data: [4 * 16]f32 = @splat(-5.0);
@@ -785,9 +781,9 @@ test "hy4 evalGroupVerdicts batches multi-slot verdicts with greedy and seeded p
             data[r * vocab + target] = 12.0;
         }
         const shape = [_]c_int{ 1, @intCast(ids.len), @intCast(vocab) };
-        const raw = mlx.mlx_array_new_data(&data, &shape, 3, .float32);
-        defer _ = mlx.mlx_array_free(raw);
-        try mlx.check(mlx.mlx_astype(&views[si], raw, .float32, s));
+        const raw = try api.newData(&data, &shape, .float32);
+        defer api.free(raw);
+        views[si] = try api.astype(raw, .float32);
     }
 
     var slots: [n_slots]Slot = undefined;
@@ -878,14 +874,13 @@ test "hy4 grouped .rows pushRowsLmHeadNax eligibility predicate requires STQ hea
     const prof = exl3.device.withProfile(exl3.device.Profile.from("g17d", .{ .major = 26, .minor = 2 }, false));
     defer prof.end();
 
-    const s = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(s);
+    const s = api.nonGpuStream();
     var m: hy4_model.Model = undefined;
     m.s = s;
     m.lm_head_stq = .{
-        .w = mlx.mlx_array_new(),
-        .suh = mlx.mlx_array_new(),
-        .svh = mlx.mlx_array_new(),
+        .w = api.empty(),
+        .suh = api.empty(),
+        .svh = api.empty(),
         .dec = exl3.format.Decode.tabled(.spec1, .w15),
     };
 
@@ -1015,13 +1010,13 @@ test "hy4_sched: groupForward clamps draft_w before draftBatch for max depth, dr
     const Policy = @import("../drafter_rows.zig").Policy;
     const Range = @import("../drafter_rows.zig").Range;
 
-    try mlx.requireGpu();
-    mlx.engine.allowLatePipelines("synthetic dim=16/vocab=16 groupForward test compiles shapes outside earlier fixture warms");
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    try api.requireGpu();
+    api.engine.allowLatePipelines("synthetic dim=16/vocab=16 groupForward test compiles shapes outside earlier fixture warms");
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const s = mlx.engine.stream();
-    const scope = mlx.engine.enter(s);
+    const s = api.stream();
+    const scope = api.enter(s);
     defer scope.end();
 
     const prev_calls = knobs.draft_batch_calls_for_test;
@@ -1040,8 +1035,8 @@ test "hy4_sched: groupForward clamps draft_w before draftBatch for max depth, dr
     const ones_vd = try o.ones(&.{ vocab, dim }, .bfloat16);
     var lm_host: [16 * 16]f32 = @splat(0);
     @memset(lm_host[3 * 16 .. 4 * 16], 1.0);
-    const lm_raw = try mlx.newData(&lm_host, &[_]c_int{ vocab, dim }, .float32);
-    defer _ = mlx.mlx_array_free(lm_raw);
+    const lm_raw = try api.newData(&lm_host, &[_]c_int{ vocab, dim }, .float32);
+    defer api.free(lm_raw);
     const lm_vd = try o.cast(lm_raw, .bfloat16);
     const ones_d = try o.ones(&.{dim}, .float32);
     const zeros_1d = try o.zeros(&.{ 1, dim }, .float32);
@@ -1180,7 +1175,7 @@ test "hy4_sched: groupForward clamps draft_w before draftBatch for max depth, dr
         const ctxs = [_]*ForwardCtx{ &slot0.legacy_gen.?.ctx, &slot1.legacy_gen.?.ctx };
         const out = try group_rt.groupForward(&sch, testing.allocator, &xfm, &batch, &next_toks, &ctxs);
         defer {
-            for (out) |a| _ = mlx.mlx_array_free(a);
+            for (out) |a| api.free(a);
             testing.allocator.free(out);
         }
         try testing.expectEqual(@as(u64, 1), knobs.draft_batch_calls_for_test);
@@ -1199,7 +1194,7 @@ test "hy4_sched: groupForward clamps draft_w before draftBatch for max depth, dr
         const ctxs = [_]*ForwardCtx{ &slot0.legacy_gen.?.ctx, &slot1.legacy_gen.?.ctx };
         const out = try group_rt.groupForward(&sch, testing.allocator, &xfm, &batch, &next_toks, &ctxs);
         defer {
-            for (out) |a| _ = mlx.mlx_array_free(a);
+            for (out) |a| api.free(a);
             testing.allocator.free(out);
         }
         try testing.expectEqual(@as(u64, 2), knobs.draft_batch_calls_for_test);
@@ -1218,7 +1213,7 @@ test "hy4_sched: groupForward clamps draft_w before draftBatch for max depth, dr
         const ctxs = [_]*ForwardCtx{ &slot0.legacy_gen.?.ctx, &slot1.legacy_gen.?.ctx };
         const out = try group_rt.groupForward(&sch, testing.allocator, &xfm, &batch, &next_toks, &ctxs);
         defer {
-            for (out) |a| _ = mlx.mlx_array_free(a);
+            for (out) |a| api.free(a);
             testing.allocator.free(out);
         }
         try testing.expectEqual(@as(u64, 3), knobs.draft_batch_calls_for_test);
@@ -1237,7 +1232,7 @@ test "hy4_sched: groupForward clamps draft_w before draftBatch for max depth, dr
         const ctxs = [_]*ForwardCtx{ &slot0.legacy_gen.?.ctx, &slot1.legacy_gen.?.ctx };
         const out = try group_rt.groupForward(&sch, testing.allocator, &xfm, &batch, &next_toks, &ctxs);
         defer {
-            for (out) |a| _ = mlx.mlx_array_free(a);
+            for (out) |a| api.free(a);
             testing.allocator.free(out);
         }
         try testing.expectEqual(@as(u64, 3), knobs.draft_batch_calls_for_test);
@@ -1254,7 +1249,7 @@ test "hy4_sched: groupForward clamps draft_w before draftBatch for max depth, dr
         const ctxs = [_]*ForwardCtx{ &slot0.legacy_gen.?.ctx, &slot1.legacy_gen.?.ctx };
         const out = try group_rt.groupForward(&sch, testing.allocator, &xfm, &batch, &next_toks, &ctxs);
         defer {
-            for (out) |a| _ = mlx.mlx_array_free(a);
+            for (out) |a| api.free(a);
             testing.allocator.free(out);
         }
         try testing.expectEqual(@as(u64, 4), knobs.draft_batch_calls_for_test);
