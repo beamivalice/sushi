@@ -78,6 +78,8 @@ var live_ibv: ?[]u8 = null;
 var stream_state: rpc.StreamState = .{};
 
 const queue_cap: usize = 256;
+const rdma_stage_slots: usize = core.RdmaSync.max_stage_slots;
+const rdma_stage_slot_bytes: usize = 512 * 1024;
 const qos_user_interactive: c_uint = 0x21;
 const default_deinit_drain_ns: u64 = 5 * std.time.ns_per_s;
 /// Maximum hardware 32-bit fence token per epoch before quiescing GPU+RDMA and zeroing the
@@ -157,6 +159,7 @@ pub fn logOverlapStats(rows: usize) void {
 
 var gpu_done_buf: ?metal.Buffer = null;
 var rdma_done_buf: ?metal.Buffer = null;
+var rdma_stage_buf: ?metal.Buffer = null;
 var rdma_sync_installed: bool = false;
 var worker_thread: ?std.Thread = null;
 var rdma_seq: u64 = 0;
@@ -544,13 +547,20 @@ fn bringUp(allocator: std.mem.Allocator, end_ms: i64, listening: ?jaccl.Listenin
         rbuf.release();
         rdma_done_buf = null;
     }
+    const sbuf = try dev.alloc(rdma_stage_slots * rdma_stage_slot_bytes);
+    rdma_stage_buf = sbuf;
+    errdefer {
+        sbuf.release();
+        rdma_stage_buf = null;
+    }
     const coord_copy = try allocator.dupe(u8, coord);
     errdefer allocator.free(coord_copy);
     const ibv_copy = try allocator.dupe(u8, ibv);
     errdefer allocator.free(ibv_copy);
     const fence_wait_pipe = try stock.kernel("fence_wait");
     const input_coherent_pipe = try stock.kernel("input_coherent");
-    const fence_update_pipe = try stock.kernel("fence_update");
+    const fence_update_pipe = try stock.kernel("sushi_rdma_fence_update");
+    const stage_copy_pipe = try stock.kernel("sushi_rdma_stage_copy");
     rdma_seq = 0;
     rdma_queue = .{
         .wait_timeout_ns = .init(@intCast(@max(jaccl.resolvedCollectiveTimeoutNs(), 1))),
@@ -574,6 +584,11 @@ fn bringUp(allocator: std.mem.Allocator, end_ms: i64, listening: ?jaccl.Listenin
         .fence_wait = fence_wait_pipe,
         .input_coherent = input_coherent_pipe,
         .fence_update = fence_update_pipe,
+        .stage_copy = stage_copy_pipe,
+        .stage_buf = sbuf,
+        .stage_ptr = sbuf.bytes().ptr,
+        .stage_slots = rdma_stage_slots,
+        .stage_slot_bytes = rdma_stage_slot_bytes,
         .wait_fn = waitRdmaSeq,
         .discard_fn = discardRdmaPass,
         .ctx = &rdma_queue,
@@ -599,7 +614,7 @@ fn bringUp(allocator: std.mem.Allocator, end_ms: i64, listening: ?jaccl.Listenin
     lost_flag.store(false, .release);
     shutting_down.store(false, .seq_cst);
     lead_tid = std.Thread.getCurrentId();
-    log.info("[tp] initialized rank {d}/{d} via direct Zig JACCL (ordered_rs={}, coherent_fence_worker=true, cb_stride={d}, input_coherent={})\n", .{ rank, size, ordered_rs, core.rdma_cb_stride, core.use_input_coherent });
+    log.info("[tp] initialized rank {d}/{d} via direct Zig JACCL (ordered_rs={}, coherent_fence_worker=true, cb_stride={d}, stage={d}x{d}KB, input_coherent={})\n", .{ rank, size, ordered_rs, core.rdma_cb_stride, rdma_stage_slots, rdma_stage_slot_bytes / 1024, core.use_input_coherent });
     return .formed;
 }
 
@@ -694,6 +709,11 @@ fn takeDown() void {
     if (rdma_done_buf) |b| {
         b.release();
         rdma_done_buf = null;
+        released_buf = true;
+    }
+    if (rdma_stage_buf) |b| {
+        b.release();
+        rdma_stage_buf = null;
         released_buf = true;
     }
     if (released_buf) metal.commitResident();
@@ -968,30 +988,50 @@ fn enqueueWorkerJob(
     const gpu_ptr: ?*std.atomic.Value(u32) = if (gpu_done_buf) |gb| @ptrCast(@alignCast(gb.bytes().ptr)) else null;
     const rdma_ptr: ?*std.atomic.Value(u32) = if (rdma_done_buf) |rb| @ptrCast(@alignCast(rb.bytes().ptr)) else null;
     const fence_val = try maybeRolloverFenceEpoch(&rdma_queue, seq, gpu_ptr, rdma_ptr, true);
-    route.submitForRdma(t_src, t_dst, seq) catch |e| {
-        recordQueueError(&rdma_queue, seq, e);
-        cancelAndWakeQueue(&rdma_queue);
-        markLost();
-        return error.TpLost;
-    };
-    // Commit BEFORE publishing `head` so a failed forced submit never lets the worker send unwritten
-    // bytes, while recording the queue error + cancelling + latching TpLost retires `seq` immediately.
-    if (force_commit and core.rdma_cb_stride > 1) {
-        core.submit() catch |e| {
+    const staged_ptr = core.rdmaStagePtr(t_src, seq);
+    const host_synced = staged_ptr == null and rdma_stage_buf != null;
+    if (host_synced) {
+        // Large (> 512 KiB) or unaligned tensor: wait for Metal CB completion to flush GPU L2
+        // to SLC/CPU before handing `t_src` to the RDMA worker, while keeping RDMA async.
+        route.submit() catch |e| {
             recordQueueError(&rdma_queue, seq, e);
             cancelAndWakeQueue(&rdma_queue);
             markLost();
             return error.TpLost;
         };
+        _ = core.hostRead(t_src) catch |e| {
+            recordQueueError(&rdma_queue, seq, e);
+            cancelAndWakeQueue(&rdma_queue);
+            markLost();
+            return error.TpLost;
+        };
+        route.recordHostSyncedRdma(t_src, t_dst, seq);
+    } else {
+        route.submitForRdma(t_src, t_dst, seq) catch |e| {
+            recordQueueError(&rdma_queue, seq, e);
+            cancelAndWakeQueue(&rdma_queue);
+            markLost();
+            return error.TpLost;
+        };
+        // Commit BEFORE publishing `head` so a failed forced submit never lets the worker send unwritten
+        // bytes, while recording the queue error + cancelling + latching TpLost retires `seq` immediately.
+        if (force_commit and core.rdma_cb_stride > 1) {
+            core.submit() catch |e| {
+                recordQueueError(&rdma_queue, seq, e);
+                cancelAndWakeQueue(&rdma_queue);
+                markLost();
+                return error.TpLost;
+            };
+        }
     }
     rdma_seq = seq;
     rdma_queue.ring[h % queue_cap] = .{
         .seq = seq,
         .fence_val = fence_val,
-        .wait_gpu = true,
+        .wait_gpu = !host_synced,
         .op = op,
         .dtype = jd,
-        .src_ptr = t_src.store.ptr + t_src.offset,
+        .src_ptr = staged_ptr orelse (t_src.store.ptr + t_src.offset),
         .dst_ptr = t_dst.store.ptr + t_dst.offset,
         .count = count,
     };

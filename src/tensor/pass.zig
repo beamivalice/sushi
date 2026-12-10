@@ -69,12 +69,39 @@ pub const RdmaSync = struct {
     fence_wait: metal.Pipeline,
     input_coherent: metal.Pipeline,
     fence_update: metal.Pipeline,
+    /// Optional dedicated `coherent(system)` staging ring copied from GPU L2 before `fence_update`.
+    stage_copy: ?metal.Pipeline = null,
+    stage_buf: ?metal.Buffer = null,
+    stage_ptr: ?[*]u8 = null,
+    stage_slots: u32 = 0,
+    stage_slot_bytes: usize = 0,
     wait_fn: *const fn (ctx: *anyopaque, seq: u64) Error!void,
     /// Optional hook invoked by `discardOpenPass` and failed-pass `waitFor` before advancing
     /// completion fences when an open or earlier pass fails with queued RDMA jobs, so the RDMA
     /// worker aborts them instead of transmitting stale or unproduced bytes.
     discard_fn: ?*const fn (ctx: *anyopaque, up_to_seq: u64) void = null,
     ctx: *anyopaque,
+
+    pub const max_stage_slots: usize = 16;
+
+    pub const StageSlice = struct {
+        slot: usize,
+        offset: usize,
+        ptr: [*]const u8,
+    };
+
+    pub fn stageSlice(self: RdmaSync, src: *const Tensor, seq: u64) ?StageSlice {
+        const ptr = self.stage_ptr orelse return null;
+        if (self.stage_buf == null or self.stage_copy == null) return null;
+        const slots = @min(@as(usize, self.stage_slots), max_stage_slots);
+        if (slots == 0 or self.stage_slot_bytes == 0) return null;
+        const nb = src.nbytes();
+        if (nb == 0 or nb > self.stage_slot_bytes or nb > std.math.maxInt(u32)) return null;
+        if (((src.store.at + src.offset) & 3) != 0) return null;
+        const slot: usize = @intCast(seq % slots);
+        const off = slot * self.stage_slot_bytes;
+        return .{ .slot = slot, .offset = off, .ptr = ptr + off };
+    }
 
     pub fn epochBase(self: RdmaSync) u64 {
         return if (self.fence_epoch_base) |ptr| ptr.load(.acquire) else 0;
@@ -94,6 +121,7 @@ pub const RdmaState = struct {
     pass_rdma_ops: u32 = 0,
     rdma_pending_src_seq: u64 = 0,
     rdma_pending_src_rdma_seq: u64 = 0,
+    stage_slot_seq: [RdmaSync.max_stage_slots]u64 = @splat(0),
 
     pub fn reset(self: *RdmaState) void {
         self.* = .{};
@@ -143,8 +171,17 @@ pub const RdmaState = struct {
         if (rdma_sig == 0) return;
         open_pass.ensureEncoder();
         if (need_barrier) open_pass.memoryBarrier();
-        if (use_input_coherent) {
-            if (rdma_src) |src| {
+        if (rdma_src) |src| {
+            if (rs.stageSlice(src, rdma_sig)) |st| {
+                const nb: u32 = @intCast(src.nbytes());
+                const threads: usize = @as(usize, nb >> 2) + @intFromBool((nb & 3) != 0);
+                open_pass.pipeline(rs.stage_copy.?);
+                open_pass.buffer(src.store.buffer, src.store.at + src.offset, 0);
+                open_pass.buffer(rs.stage_buf.?, st.offset, 1);
+                open_pass.constant(nb, 2);
+                open_pass.dispatch(.{ .x = threads }, .{ .x = @min(threads, 256) });
+                open_pass.memoryBarrier();
+            } else if (use_input_coherent) {
                 const byte_start = src.store.at + src.offset;
                 const word_start = byte_start & ~@as(usize, 3);
                 const byte_end = byte_start + src.nbytes();
@@ -1308,10 +1345,22 @@ pub const Scheduler = struct {
         const open = self.pass.?;
         self.pass = null;
         const src_gpu_seq = if (src.store.seq == self.seq or src.store.bind_seq == self.seq) self.seq else src.store.seq;
+        const staged = if (env.rdma_cfg) |rs| rs.stageSlice(src, rdma_seq) else null;
+        if (staged) |st| {
+            // Ensure the RDMA worker finished reading the prior job that used this staging slot
+            // before `stage_copy` overwrites it on GPU.
+            const prev_slot_seq = self.rdma.stage_slot_seq[st.slot];
+            if (prev_slot_seq > self.rdma.gpu_waited_rdma) {
+                self.rdma.pass_wait_rdma = @max(self.rdma.pass_wait_rdma, prev_slot_seq);
+            }
+        }
         if (env.rdma_cb_stride > 1 and self.rdma.pass_rdma_ops + 1 < env.rdma_cb_stride and self.pass_dispatches < env.pass_bounds.dispatches and self.pass_freed < pass_freed_cap) {
             self.pass = try self.flushPassForRdma(open, env, src, rdma_seq);
         } else {
             try self.commitPassWithSignal(open, env, src, rdma_seq);
+        }
+        if (staged) |st| {
+            self.rdma.stage_slot_seq[st.slot] = rdma_seq;
         }
         const src_marks = src.store.rdma.update();
         const dst_marks = dst.store.rdma.update();
@@ -1321,6 +1370,18 @@ pub const Scheduler = struct {
         self.rdma.rdma_pending_src_seq = @max(self.rdma.rdma_pending_src_seq, src_gpu_seq);
         self.rdma.rdma_pending_src_rdma_seq = @max(self.rdma.rdma_pending_src_rdma_seq, rdma_seq);
         env.stats.handovers += 1;
+    }
+
+    /// Records RDMA read/write watermarks for a collective whose source was already synchronized on
+    /// the host (`hostRead`, e.g. wide prefill tensors larger than `stage_slot_bytes`) so GPU
+    /// consumers of `dst` and scratch reuse of `src` still synchronize via `fence_wait`.
+    pub fn recordHostSyncedRdma(self: *Scheduler, src: *const Tensor, dst: *Tensor, rdma_seq: u64) void {
+        const src_marks = src.store.rdma.update();
+        const dst_marks = dst.store.rdma.update();
+        src_marks.read_seq = @max(src_marks.read_seq, rdma_seq);
+        dst_marks.write_seq = @max(dst_marks.write_seq, rdma_seq);
+        self.rdma.rdma_seq_submitted = @max(self.rdma.rdma_seq_submitted, rdma_seq);
+        self.rdma.rdma_pending_src_rdma_seq = @max(self.rdma.rdma_pending_src_rdma_seq, rdma_seq);
     }
 
     /// Reads the times of the finished command buffers in order, stopping at one Metal has not timed yet unless more
@@ -2535,4 +2596,72 @@ test "pass Scheduler.waitUpto runs full recovery when a piggybacked ended pass f
     try t.expect(!sched.burst);
     try t.expectEqual(@as(usize, 0), sched.untimed.items.len);
     for (counter_bytes) |b| try t.expectEqual(@as(u8, 0), b);
+}
+
+test "RdmaSync.stageSlice enforces size/alignment bounds and Scheduler.recordHostSyncedRdma tracks watermarks" {
+    const t = std.testing;
+    var stage_mem: [4 * 64]u8 align(16) = @splat(0);
+    var dummy_gpu: std.atomic.Value(u32) = .init(0);
+    var dummy_rdma: std.atomic.Value(u32) = .init(0);
+    const noopWait = struct {
+        fn f(_: *anyopaque, _: u64) Error!void {}
+    }.f;
+    var dummy_ctx: u8 = 0;
+
+    const rs: RdmaSync = .{
+        .gpu_done_buf = .{ .raw = null },
+        .rdma_done_buf = .{ .raw = null },
+        .gpu_done_ptr = &dummy_gpu,
+        .rdma_done_ptr = &dummy_rdma,
+        .fence_wait = .{ .raw = null, .max_threads = 1 },
+        .input_coherent = .{ .raw = null, .max_threads = 1 },
+        .fence_update = .{ .raw = null, .max_threads = 1 },
+        .stage_copy = .{ .raw = null, .max_threads = 256 },
+        .stage_buf = .{ .raw = null },
+        .stage_ptr = &stage_mem,
+        .stage_slots = 4,
+        .stage_slot_bytes = 64,
+        .wait_fn = noopWait,
+        .ctx = &dummy_ctx,
+    };
+
+    var src_store = makeTestStore(0, .held);
+    var dst_store = makeTestStore(1, .held);
+    var src_t: Tensor = .{
+        .store = &src_store,
+        .offset = 0,
+        .dtype = .uint8,
+        .ndim = 1,
+        .shape = .{ 31, 0, 0, 0, 0, 0, 0, 0 },
+        .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 },
+    };
+    var dst_t = src_t;
+    dst_t.store = &dst_store;
+
+    // Aligned non-multiple-of-4 size fits and maps to seq % 4.
+    const sl1 = rs.stageSlice(&src_t, 5).?;
+    try t.expectEqual(@as(usize, 1), sl1.slot);
+    try t.expectEqual(@as(usize, 64), sl1.offset);
+    try t.expectEqual(@intFromPtr(&stage_mem) + 64, @intFromPtr(sl1.ptr));
+
+    // Unaligned source byte offset is rejected (falls back to host-synced path).
+    src_t.offset = 2;
+    try t.expectEqual(@as(?RdmaSync.StageSlice, null), rs.stageSlice(&src_t, 5));
+    src_t.offset = 0;
+
+    // Oversized tensor (> stage_slot_bytes) is rejected.
+    src_t.shape[0] = 65;
+    try t.expectEqual(@as(?RdmaSync.StageSlice, null), rs.stageSlice(&src_t, 5));
+
+    // Zero-length tensor is rejected.
+    src_t.shape[0] = 0;
+    try t.expectEqual(@as(?RdmaSync.StageSlice, null), rs.stageSlice(&src_t, 5));
+
+    // recordHostSyncedRdma records both store RDMA fences and scheduler watermarks.
+    var sched: Scheduler = .{};
+    sched.recordHostSyncedRdma(&src_t, &dst_t, 9);
+    try t.expectEqual(@as(u64, 9), src_store.rdma.get().read_seq);
+    try t.expectEqual(@as(u64, 9), dst_store.rdma.get().write_seq);
+    try t.expectEqual(@as(u64, 9), sched.rdma.rdma_seq_submitted);
+    try t.expectEqual(@as(u64, 9), sched.rdma.rdma_pending_src_rdma_seq);
 }

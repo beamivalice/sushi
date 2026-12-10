@@ -1446,6 +1446,20 @@ pub fn submitForRdma(src: *const Tensor, dst: *Tensor, rdma_seq: u64) Error!void
     return s.sched.submitForRdma(src, dst, rdma_seq, execEnv(s), kernelProfOn());
 }
 
+/// Returns the coherent RDMA staging pointer `submitForRdma` will copy `src` into for `rdma_seq`,
+/// or `null` when staging is unavailable, `src` exceeds `stage_slot_bytes`, or `src` is unaligned.
+pub fn rdmaStagePtr(src: *const Tensor, rdma_seq: u64) ?[*]const u8 {
+    const rs = rdma_sync orelse return null;
+    const sl = rs.stageSlice(src, rdma_seq) orelse return null;
+    return sl.ptr;
+}
+
+/// Records RDMA read/write watermarks for a collective whose source was synchronized via `hostRead`.
+pub fn recordHostSyncedRdma(src: *const Tensor, dst: *Tensor, rdma_seq: u64) void {
+    const s = &(state orelse return);
+    s.sched.recordHostSyncedRdma(src, dst, rdma_seq);
+}
+
 /// Dispatches encoded into the open pass and not yet handed to the GPU.
 pub fn openDispatches() u32 {
     const s = &(state orelse return 0);
