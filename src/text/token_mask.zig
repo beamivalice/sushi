@@ -129,7 +129,9 @@ pub const StringBodyCache = struct {
             }
         }
         slot.key_room.store(want, .monotonic);
-        slot.pins.store(1, .monotonic);
+        // Atomic RMW (not store) so a concurrent speculative `lookup` that bumped `pins`
+        // while `state == 1` is never clobbered before its rollback `fetchSub`.
+        _ = slot.pins.fetchAdd(1, .acq_rel);
         slot.state.store(2, .release);
         return .{ .bits = slot.bits, .slot = slot };
     }
