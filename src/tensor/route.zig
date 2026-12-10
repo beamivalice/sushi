@@ -1163,6 +1163,11 @@ pub fn submitForRdma(src: *const core.Tensor, dst: *core.Tensor, rdma_seq: u64) 
     if (enabled) try core.submitForRdma(src, dst, rdma_seq);
 }
 
+/// Records RDMA watermarks after a host-synchronized `hostRead` of `src` (wide/unaligned fallback).
+pub fn recordHostSyncedRdma(src: *const core.Tensor, dst: *core.Tensor, rdma_seq: u64) void {
+    if (enabled) core.recordHostSyncedRdma(src, dst, rdma_seq);
+}
+
 /// Waits only until the submitted pass that last wrote `a` completes, leaving later submitted passes running.
 pub fn waitWritten(a: A) !void {
     if (!enabled) return;

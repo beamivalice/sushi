@@ -74,6 +74,7 @@ pub fn addSushiMetallib(
         "sdpa_vector",
         "reduce",
         "stock_small_b",
+        "rdma_coherent",
     };
     // Post-FC rebalanced unit layout: heaviest generated shards FIRST so Zig schedules them on P-cores immediately
     // after `gen-metallib`, while keeping shrunk EXL3 units collapsed (`exl3_fz_nax` 2, `exl3_rows_nax` 2,

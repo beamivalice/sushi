@@ -3536,3 +3536,123 @@ test "Pool.poisonHandOut commits open RDMA pass before wait_fn under rdma_cb_str
     try t.expectEqual(@as(u64, 0), skipped);
     try t.expect(std.mem.allEqual(u8, src.store.ptr[0..class_bytes], 0x5a));
 }
+
+test "RDMA coherent staging ring copies aligned and odd-tail GPU writes and fences slot reuse" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const stock = @import("stock.zig");
+    const ops = @import("ops.zig");
+    try core.sync();
+    defer core.sync() catch {};
+    const dev = try metal.device();
+    const prev_stride = core.rdma_cb_stride;
+    defer core.rdma_cb_stride = prev_stride;
+    defer core.setRdmaSync(null);
+
+    const slots: u32 = 2;
+    const slot_bytes: usize = 32 * 1024;
+    const gbuf = try dev.alloc(64);
+    defer gbuf.release();
+    const rbuf = try dev.alloc(64);
+    defer rbuf.release();
+    const sbuf = try dev.alloc(slots * slot_bytes);
+    defer sbuf.release();
+    @memset(gbuf.bytes(), 0);
+    @memset(rbuf.bytes(), 0);
+    @memset(sbuf.bytes(), 0xEE);
+
+    const gpu_ptr: *std.atomic.Value(u32) = @ptrCast(@alignCast(gbuf.bytes().ptr));
+    const rdma_ptr: *std.atomic.Value(u32) = @ptrCast(@alignCast(rbuf.bytes().ptr));
+    var done_seq: std.atomic.Value(u64) = .init(0);
+    const Ctx = struct {
+        rdma_ptr: *std.atomic.Value(u32),
+        done_seq: *std.atomic.Value(u64),
+        fn waitFn(ptr: *anyopaque, seq: u64) core.Error!void {
+            const c: *@This() = @ptrCast(@alignCast(ptr));
+            c.rdma_ptr.store(@truncate(seq), .release);
+            c.done_seq.store(seq, .release);
+        }
+    };
+    var ctx: Ctx = .{ .rdma_ptr = rdma_ptr, .done_seq = &done_seq };
+    const rs: core.RdmaSync = .{
+        .gpu_done_buf = gbuf,
+        .rdma_done_buf = rbuf,
+        .gpu_done_ptr = gpu_ptr,
+        .rdma_done_ptr = rdma_ptr,
+        .rdma_done_seq = &done_seq,
+        .fence_wait = try stock.kernel("fence_wait"),
+        .input_coherent = try stock.kernel("input_coherent"),
+        .fence_update = try stock.kernel("sushi_rdma_fence_update"),
+        .stage_copy = try stock.kernel("sushi_rdma_stage_copy"),
+        .stage_buf = sbuf,
+        .stage_ptr = sbuf.bytes().ptr,
+        .stage_slots = slots,
+        .stage_slot_bytes = slot_bytes,
+        .wait_fn = Ctx.waitFn,
+        .ctx = &ctx,
+    };
+    core.rdma_cb_stride = 1;
+    core.setRdmaSync(rs);
+
+    // 1. Aligned 30,720-byte tensor (matching DS-V4.1 3-row bf16 hidden state) staged into slot 1.
+    const n_u32: usize = 30720 / 4;
+    const host_in = try t.allocator.alloc(u32, n_u32);
+    defer t.allocator.free(host_in);
+    for (host_in, 0..) |*v, i| v.* = @intCast(0x1000_0000 + i);
+    const a1 = try core.fromHost(std.mem.sliceAsBytes(host_in), .uint32, &.{@intCast(n_u32)});
+    defer core.release(a1);
+    const x1 = try ops.binary(.add, a1, a1);
+    defer core.release(x1);
+    const y1 = try core.freshHost(.uint32, &.{@intCast(n_u32)});
+    defer core.release(y1);
+
+    try core.submitForRdma(x1, y1, 1);
+    while (gpu_ptr.load(.acquire) < 1) std.atomic.spinLoopHint();
+
+    const p1 = core.rdmaStagePtr(x1, 1).?;
+    const got1 = @as([*]const u32, @ptrCast(@alignCast(p1)))[0..n_u32];
+    for (got1, 0..) |v, i| {
+        const want: u32 = @intCast((0x1000_0000 + i) * 2);
+        try t.expectEqual(want, v);
+    }
+
+    // 2. Odd non-multiple-of-4 byte length (31 u8 bytes) staged into slot 0 without touching byte 31.
+    var odd_in: [31]u8 = undefined;
+    for (&odd_in, 0..) |*b, i| b.* = @intCast(i + 1);
+    const a2 = try core.fromHost(&odd_in, .uint8, &.{31});
+    defer core.release(a2);
+    const x2 = try ops.binary(.add, a2, a2);
+    defer core.release(x2);
+    const y2 = try core.freshHost(.uint8, &.{31});
+    defer core.release(y2);
+
+    try core.submitForRdma(x2, y2, 2);
+    while (gpu_ptr.load(.acquire) < 2) std.atomic.spinLoopHint();
+    const p2 = core.rdmaStagePtr(x2, 2).?;
+    for (0..31) |i| try t.expectEqual(@as(u8, @intCast((i + 1) * 2)), p2[i]);
+    try t.expectEqual(@as(u8, 0xEE), p2[31]);
+
+    // 3. Slot wrap-around (seq 3 reuses slot 1 from seq 1): GPU must block in fence_wait(1)
+    //    so slot 1 keeps seq 1's payload until RDMA signals rdma_done_buf = 1.
+    const a3 = try core.fromHost(std.mem.sliceAsBytes(&[_]u32{ 7, 8, 9, 10 }), .uint32, &.{4});
+    defer core.release(a3);
+    const x3 = try ops.binary(.add, a3, a3);
+    defer core.release(x3);
+    const y3 = try core.freshHost(.uint32, &.{4});
+    defer core.release(y3);
+
+    try core.submitForRdma(x3, y3, 3);
+    const s = try core.test_hooks.getState();
+    try t.expectEqual(@as(u64, 1), s.sched.rdma.gpu_waited_rdma);
+    // Slot 1 still holds seq 1's data while rdma_done_buf == 0.
+    try t.expectEqual(@as(u32, 0x2000_0000), got1[0]);
+    try t.expectEqual(@as(u32, 2), gpu_ptr.load(.acquire));
+
+    // Advance RDMA completion past seq 1..3 so seq 3 proceeds and writes [14, 16, 18, 20] to slot 1.
+    rdma_ptr.store(3, .release);
+    done_seq.store(3, .release);
+    while (gpu_ptr.load(.acquire) < 3) std.atomic.spinLoopHint();
+    const p3 = core.rdmaStagePtr(x3, 3).?;
+    const got3 = @as([*]const u32, @ptrCast(@alignCast(p3)))[0..4];
+    try t.expectEqualSlices(u32, &[_]u32{ 14, 16, 18, 20 }, got3);
+}
