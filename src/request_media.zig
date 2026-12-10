@@ -769,10 +769,24 @@ fn isBase64PayloadValid(b64: []const u8) bool {
     return true;
 }
 
+/// The longest RFC 2397 data URL header a served media block can carry:
+/// `data:` + a MIME type + `;`-separated parameters (`;base64` is the only one
+/// this codebase accepts) up to the first `,`.
+pub const MAX_DATA_URL_HEADER: usize = 256;
+
+/// The offset of the `;base64,` marker that ends a data URL's header. The scan is
+/// bounded to `MAX_DATA_URL_HEADER` bytes, so a malformed 128 MiB
+/// `data:image/png,...` URL with no `;base64,` never costs a linear walk of the
+/// payload. A marker past the bound is not a data URL this codebase decodes
+/// (no MIME type and parameters fit in front of it).
+fn base64Marker(url: []const u8) ?usize {
+    return std.mem.indexOf(u8, url[0..@min(url.len, MAX_DATA_URL_HEADER)], ";base64,");
+}
+
 /// Why an image URL did not decode, in words a client can act on.
 fn imageRejectReason(url: []const u8) []const u8 {
     if (!std.mem.startsWith(u8, url, "data:")) return "remote URLs are not fetched; send a base64 data URL (data:image/jpeg|png|gif|bmp|webp;base64,...)";
-    const sep = std.mem.indexOf(u8, url, ";base64,") orelse return "the data URL is not base64 (data:image/jpeg|png|gif|bmp|webp;base64,...)";
+    const sep = base64Marker(url) orelse return "the data URL is not base64 (data:image/jpeg|png|gif|bmp|webp;base64,...)";
     if (!isBase64PayloadValid(url[sep + 8 ..])) return "the base64 payload is malformed";
     return "the payload is not a readable JPEG, PNG, GIF, BMP or WebP image";
 }
@@ -1029,16 +1043,18 @@ fn archExpandImageTiles(
         if (M.claims(config)) {
             if (comptime @hasDecl(M, "expandRgbToTileImages") and @hasDecl(M, "needsTileExpansion")) {
                 const vp = M.preproc(config);
+                // `needsTileExpansion` plans the image's patch grid, so its answer
+                // is kept for the second pass rather than recomputed per image.
+                const needs = allocator.alloc(bool, flat_images.len) catch return error.OutOfMemory;
+                defer allocator.free(needs);
                 var any_needs = false;
-                for (flat_images) |im| {
-                    if (M.needsTileExpansion(vp, im)) {
-                        any_needs = true;
-                        break;
-                    }
+                for (flat_images, 0..) |im, i| {
+                    needs[i] = M.needsTileExpansion(vp, im);
+                    any_needs = any_needs or needs[i];
                 }
                 if (!any_needs) return false;
                 for (flat_images, 0..) |im, ui| {
-                    if (!M.needsTileExpansion(vp, im)) {
+                    if (!needs[ui]) {
                         try out_images.append(allocator, im);
                         try user_idx_map.append(allocator, ui);
                         continue;
@@ -1388,7 +1404,7 @@ fn monotonicNs() u64 {
 /// little-endian float32 mono samples at 16 kHz (the client resamples). Returns
 /// null on decode failure or a non-multiple-of-4 byte length.
 fn parseAudioContent(allocator: std.mem.Allocator, data: []const u8) ?chat_mod.AudioData {
-    const b64 = if (std.mem.indexOf(u8, data, ";base64,")) |sep| data[sep + 8 ..] else data;
+    const b64 = if (base64Marker(data)) |sep| data[sep + 8 ..] else data;
     const decoded_size = std.base64.standard.Decoder.calcSizeForSlice(b64) catch return null;
     if (decoded_size == 0 or decoded_size % 4 != 0) return null;
     const raw_buf = allocator.alloc(u8, decoded_size) catch return null;
@@ -1490,6 +1506,11 @@ pub const MAX_VIDEO_OUTPUT_PIXELS: u64 = 32 * 1024 * 1024;
 
 /// Maximum decoded container byte size for `video_url: { url: "data:video/...;base64,..." }` (128 MiB).
 pub const MAX_VIDEO_CONTAINER_BYTES: usize = 128 * 1024 * 1024;
+
+/// Maximum total decoded frame bytes `decodeVideoUrlContentChecked` keeps from its
+/// header pass for the pixel pass. Frames are JPEG/PNG data URLs, so this bounds
+/// the cache without ever forcing a second base64 decode of a frame that fits it.
+pub const MAX_VIDEO_FRAME_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Default maximum frames sampled from an inline container video when `fps` is omitted.
 pub const DEFAULT_VIDEO_CONTAINER_MAX_FRAMES: u32 = 32;
@@ -1727,7 +1748,7 @@ pub fn parseImageUrlContent(allocator: std.mem.Allocator, url: []const u8, vp: c
 }
 
 fn parseImageUrlContentResult(allocator: std.mem.Allocator, url: []const u8, vp: chat_mod.VisionPreproc) ImageUrlOutcome {
-    const sep = std.mem.indexOf(u8, url, ";base64,") orelse return .unreadable;
+    const sep = base64Marker(url) orelse return .unreadable;
     const b64_data = url[sep + 8 ..];
     const decoded_size = std.base64.standard.Decoder.calcSizeForSlice(b64_data) catch return .unreadable;
     const raw_buf = allocator.alloc(u8, decoded_size) catch return .unreadable;
@@ -1828,7 +1849,7 @@ fn imageUrlContent(allocator: std.mem.Allocator, url: []const u8, vp: chat_mod.V
 }
 
 fn imageUrlContentResult(allocator: std.mem.Allocator, url: []const u8, vp: chat_mod.VisionPreproc) ImageUrlOutcome {
-    if (vp.mode != .none) if (std.mem.indexOf(u8, url, ";base64,")) |sep| {
+    if (vp.mode != .none) if (base64Marker(url)) |sep| {
         if (isDecodedImageMime(url[0..sep])) return planEncodedImageResult(allocator, url[sep + 8 ..], vp);
     };
     return parseImageUrlContentResult(allocator, url, vp);
@@ -2781,11 +2802,24 @@ fn decodeImageToPixels(allocator: std.mem.Allocator, encoded: []const u8, vp: ch
     const source_len: usize = @as(usize, src_h) * src_w * C;
     arch_media.normalizeChw(allocator, vp, chw, px[0..source_len], src_h, src_w, rh, rw, vp.tps) catch return null;
 
-    const pv_f32 = allocator.alloc(f32, n * feat) catch return null;
-    defer allocator.free(pv_f32);
-    vision_common.buildPixelValues(pv_f32, chw, C, rh, rw, vp.patch, vp.tps, vp.merge);
     const pv_bytes = allocator.alloc(u8, n * feat * 4) catch return null;
-    @memcpy(pv_bytes, std.mem.sliceAsBytes(pv_f32));
+    // The final buffer is the only pixel buffer: the patch layout is written
+    // straight into it, with no second 56 MB f32 copy. `alloc(u8)` promises only
+    // byte alignment, so an f32 view is taken only when the pointer really is
+    // 4-aligned (a shifted allocator hands back odd addresses); otherwise the
+    // patches are built in an f32 scratch and copied once.
+    if (std.mem.isAligned(@intFromPtr(pv_bytes.ptr), @alignOf(f32))) {
+        const pv_f32: []f32 = @as([*]f32, @ptrCast(@alignCast(pv_bytes.ptr)))[0 .. n * feat];
+        vision_common.buildPixelValues(pv_f32, chw, C, rh, rw, vp.patch, vp.tps, vp.merge);
+    } else {
+        const pv_f32 = allocator.alloc(f32, n * feat) catch {
+            allocator.free(pv_bytes);
+            return null;
+        };
+        defer allocator.free(pv_f32);
+        vision_common.buildPixelValues(pv_f32, chw, C, rh, rw, vp.patch, vp.tps, vp.merge);
+        @memcpy(pv_bytes, std.mem.sliceAsBytes(pv_f32));
+    }
     log.info("  Decoded {d}x{d} image → {s} grid {d}x{d} ({d} tokens, resized {d}x{d})\n", .{ src_w, src_h, @tagName(vp.mode), gh, gw, n / (@as(usize, vp.merge) * vp.merge), rw, rh });
     return .{ .pixels = pv_bytes, .width = rw, .height = rh, .grid_h = gh, .grid_w = gw };
 }
@@ -2807,7 +2841,7 @@ fn parseVideoDataUrl(url: []const u8) VideoDataUrl {
     if (!std.mem.startsWith(u8, url, "data:")) {
         return .{ .err = "remote URLs are not fetched; send a base64 data URL (data:video/mp4|quicktime|x-matroska;base64,...) or a frames array" };
     }
-    const sep = std.mem.indexOf(u8, url, ";base64,") orelse {
+    const sep = base64Marker(url) orelse {
         return .{ .err = "the data URL is not base64 (data:video/mp4|quicktime|x-matroska;base64,...)" };
     };
     const mime = url[0..sep];
@@ -2828,7 +2862,7 @@ fn parseVideoDataUrl(url: []const u8) VideoDataUrl {
 }
 
 fn decodeVideoFrameBase64(allocator: std.mem.Allocator, url: []const u8) ?[]u8 {
-    const sep = std.mem.indexOf(u8, url, ";base64,") orelse return null;
+    const sep = base64Marker(url) orelse return null;
     const b64 = url[sep + 8 ..];
     const decoded_size = std.base64.standard.Decoder.calcSizeForSlice(b64) catch return null;
     const raw = allocator.alloc(u8, decoded_size) catch return null;
@@ -3024,6 +3058,25 @@ fn decodeVideoContainerChecked(
 /// pixel budgets BEFORE decoding any pixels, then decodes and normalizes one
 /// temporal group at a time so peak host RAM never holds all decoded RGB frames
 /// simultaneously.
+/// One video frame's still-encoded bytes, borrowed from the header pass's cache
+/// when it holds the frame and decoded here otherwise.
+const VideoFrameBytes = struct {
+    bytes: []const u8,
+    owned: ?[]u8 = null,
+
+    fn deinit(self: *const VideoFrameBytes, allocator: std.mem.Allocator) void {
+        if (self.owned) |raw| allocator.free(raw);
+    }
+};
+
+fn videoFrameBytes(allocator: std.mem.Allocator, cache: []const []u8, urls: []const []const u8, idx: usize) ?VideoFrameBytes {
+    // A cache that holds every frame holds them in frame order, so `cache[idx]`
+    // IS frame `idx`. A partial cache is never read: it has no per-frame indices.
+    if (cache.len == urls.len) return .{ .bytes = cache[idx] };
+    const raw = decodeVideoFrameBase64(allocator, urls[idx]) orelse return null;
+    return .{ .bytes = raw, .owned = raw };
+}
+
 fn decodeVideoUrlContentChecked(
     allocator: std.mem.Allocator,
     frame_urls: []const []const u8,
@@ -3036,13 +3089,43 @@ fn decodeVideoUrlContentChecked(
     if (factor == 0 or vp.tps == 0 or vp.tps > 8) return .unreadable;
 
     // Pass 1: probe every frame header and enforce per-frame and cumulative
-    // source pixel budgets BEFORE decoding any pixel buffer.
+    // source pixel budgets BEFORE decoding any pixel buffer. Each frame is
+    // base64-decoded ONCE here and, while the cache budget allows, the decoded
+    // (still encoded-image) bytes are held for pass 2, which used to decode every
+    // frame a second time.
+    var decoded_frames = std.ArrayList([]u8).empty;
+    var cached_bytes: u64 = 0;
+    var cache_frames = true;
+    defer {
+        for (decoded_frames.items) |raw| allocator.free(raw);
+        decoded_frames.deinit(allocator);
+    }
     var first_w: u32 = 0;
     var first_h: u32 = 0;
     var total_src_pixels: u64 = 0;
     for (frame_urls, 0..) |url, idx| {
         const raw = decodeVideoFrameBase64(allocator, url) orelse return .unreadable;
-        defer allocator.free(raw);
+        // Hold the frame for the pixel pass while the cache stays inside its
+        // budget; past it the cache is dropped and frames are decoded per group
+        // again, so peak memory never grows with the frame count.
+        var raw_owned = true;
+        if (cache_frames and cached_bytes + raw.len <= MAX_VIDEO_FRAME_CACHE_BYTES) {
+            decoded_frames.append(allocator, raw) catch {
+                allocator.free(raw);
+                return .unreadable;
+            };
+            cached_bytes += raw.len;
+            raw_owned = false;
+        } else if (cache_frames) {
+            // The frame set is past the cache budget: drop what was held and stop
+            // caching, so pass 2 decodes each frame it needs instead of reading a
+            // cache whose slots no longer line up with frame indices.
+            for (decoded_frames.items) |held| allocator.free(held);
+            decoded_frames.clearRetainingCapacity();
+            cached_bytes = 0;
+            cache_frames = false;
+        }
+        defer if (raw_owned) allocator.free(raw);
         const hdr = switch (probeImageHeader(raw)) {
             .ok => |h| h,
             .too_large => return .frame_too_large,
@@ -3088,9 +3171,9 @@ fn decodeVideoUrlContentChecked(
         defer allocator.free(frame_f32);
         const frame_bytes = chw_len * 4;
         for (0..grid_t) |g| {
-            const raw = decodeVideoFrameBase64(allocator, frame_urls[g]) orelse return .unreadable;
-            defer allocator.free(raw);
-            const rgb = decodeRgbOwned(allocator, raw) orelse return .unreadable;
+            const fb = videoFrameBytes(allocator, decoded_frames.items, frame_urls, g) orelse return .unreadable;
+            defer fb.deinit(allocator);
+            const rgb = decodeRgbOwned(allocator, fb.bytes) orelse return .unreadable;
             defer rgb.deinit(allocator);
             const source_len: usize = @as(usize, rgb.h) * rgb.w * C;
             arch_media.normalizeChw(allocator, vp, frame_f32, rgb.rgb[0..source_len], rgb.h, rgb.w, rh, rw, @intCast(frame_urls.len)) catch return .unreadable;
@@ -3114,9 +3197,9 @@ fn decodeVideoUrlContentChecked(
             while (k < vp.tps) : (k += 1) {
                 const frame_idx = g * vp.tps + k;
                 if (frame_idx < frame_urls.len) {
-                    const raw = decodeVideoFrameBase64(allocator, frame_urls[frame_idx]) orelse return .unreadable;
-                    defer allocator.free(raw);
-                    const rgb = decodeRgbOwned(allocator, raw) orelse return .unreadable;
+                    const fb = videoFrameBytes(allocator, decoded_frames.items, frame_urls, frame_idx) orelse return .unreadable;
+                    defer fb.deinit(allocator);
+                    const rgb = decodeRgbOwned(allocator, fb.bytes) orelse return .unreadable;
                     defer rgb.deinit(allocator);
                     const source_len: usize = @as(usize, rgb.h) * rgb.w * C;
                     const dst = group_bufs[k].?;
@@ -5507,4 +5590,101 @@ test "H2-2: PNG framing and bottom-row guard reject truncated IDAT (with or with
     try std.testing.expect(pngHasCompleteFraming(near_end_trunc));
     try std.testing.expectEqual(ImageIoDecodeResult.fallback, decodeRgbImageIO(a, near_end_trunc, .large_png, 64, 64));
     try std.testing.expect(decodeRgbOwned(a, near_end_trunc) == null);
+}
+
+test "T2-3: a `;base64,` marker is only looked for inside the data URL header" {
+    const a = std.testing.allocator;
+
+    // A header that fits RFC 2397's MIME + parameters: the marker is found.
+    const short = "data:image/png;base64,AAAA";
+    try std.testing.expectEqual(@as(?usize, 14), base64Marker(short));
+
+    // A marker past the header bound is not a data URL this codebase decodes,
+    // and the scan never walks the payload to say so.
+    var late = std.ArrayList(u8).empty;
+    defer late.deinit(a);
+    try late.appendSlice(a, "data:image/png");
+    try late.appendNTimes(a, 'A', MAX_DATA_URL_HEADER);
+    try late.appendSlice(a, ";base64,AAAA");
+    try std.testing.expect(base64Marker(late.items) == null);
+
+    // The old linear scan paid the whole payload; the bounded one stops at 256 B.
+    const malformed = "data:image/png;AAAA";
+    var big = std.ArrayList(u8).empty;
+    defer big.deinit(a);
+    try big.appendSlice(a, malformed);
+    try big.appendNTimes(a, 'A', 4096);
+    try std.testing.expect(base64Marker(big.items) == null);
+    try std.testing.expectEqualStrings("the data URL is not base64 (data:image/jpeg|png|gif|bmp|webp;base64,...)", imageRejectReason(big.items));
+    switch (parseVideoDataUrl(big.items)) {
+        .err => |e| try std.testing.expectEqualStrings("the data URL is not base64 (data:video/mp4|quicktime|x-matroska;base64,...)", e),
+        .ok => return error.ExpectedRejection,
+    }
+    // A bounded marker still parses: only the offset moved, not the semantics.
+    try std.testing.expect(base64Marker("data:video/mp4;base64,AAAA") == @as(?usize, 14));
+}
+
+/// Reads one f32 out of a pixel buffer without asserting the buffer's alignment.
+fn pixelF32At(bytes: []const u8, idx: usize) f32 {
+    return @bitCast(std.mem.readInt(u32, bytes[idx * 4 ..][0..4], .little));
+}
+
+/// Asserts every value of a patch buffer built from a uniform red source: channel 0 is
+/// (255/255 - 0.5)/0.5 == 1.0, channels 1 and 2 are (0/255 - 0.5)/0.5 == -1.0.
+fn expectUniformRedPatches(bytes: []const u8, feat: usize, vp: chat_mod.VisionPreproc) !void {
+    const per_channel = @as(usize, vp.tps) * vp.patch * vp.patch;
+    try std.testing.expectEqual(@as(usize, 0), (bytes.len / 4) % feat);
+    for (0..bytes.len / 4) |i| {
+        const want: f32 = if ((i % feat) / per_channel == 0) 1.0 else -1.0;
+        try std.testing.expectApproxEqAbs(want, pixelF32At(bytes, i), 1e-4);
+    }
+}
+
+test "T2-3: an image's patches are built once, straight into the buffer its reader frees" {
+    const a = std.testing.allocator;
+    const vp: chat_mod.VisionPreproc = .{ .mode = arch_media.modeNamed("qwen") orelse .none, .patch = 16, .merge = 2, .tps = 2 };
+    if (!arch_media.servesMode(vp.mode)) return error.SkipZigTest;
+
+    const url = "data:image/png;base64," ++ test_png_red;
+    const img = parseImageUrlContent(a, url, vp) orelse return error.DecodeFailed;
+    defer a.free(img.pixels);
+
+    const feat: usize = 3 * @as(usize, vp.patch) * vp.patch * vp.tps;
+    try std.testing.expectEqual(@as(usize, img.grid_h) * img.grid_w * feat * 4, img.pixels.len);
+    // The bytes are f32 patches: a 4-aligned buffer is written in place, and the
+    // reader never reinterprets it, so the allocator's own u8 alignment stands.
+    try std.testing.expect(std.mem.isAligned(@intFromPtr(img.pixels.ptr), @alignOf(f32)));
+    try std.testing.expectEqual(@as(usize, 0), img.pixels.len % 4);
+    // A uniform red 8x8 source: red patch values are 1.0, green/blue are -1.0.
+    try expectUniformRedPatches(img.pixels, feat, vp);
+}
+
+test "T2-3: every video frame is base64-decoded once and normalizes like the image it repeats" {
+    const a = std.testing.allocator;
+    const vp: chat_mod.VisionPreproc = .{ .mode = arch_media.modeNamed("qwen") orelse .none, .patch = 16, .merge = 2, .tps = 2 };
+    if (!arch_media.servesMode(vp.mode) or !arch_media.hasVideo(vp)) return error.SkipZigTest;
+
+    const url = "data:image/png;base64," ++ test_png_red;
+    const frames = [_][]const u8{ url, url };
+    var list = std.ArrayList(chat_mod.VideoData).empty;
+    defer list.deinit(a);
+    try std.testing.expect(appendVideoUrlContent(a, &list, &frames, vp));
+    try std.testing.expectEqual(@as(usize, 1), list.items.len);
+    const vid = list.items[0];
+    defer a.free(vid.pixels);
+    try std.testing.expectEqual(@as(u32, 1), vid.grid_t);
+
+    // Pass 2 reads the bytes pass 1 already decoded, so the whole group is the
+    // one image decode of a uniform red frame: red values are 1.0, green/blue -1.0.
+    const feat: usize = 3 * @as(usize, vp.patch) * vp.patch * vp.tps;
+    const want_len = @as(usize, vid.grid_t) * @as(usize, vid.grid_h) * vid.grid_w * feat * 4;
+    try std.testing.expectEqual(want_len, vid.pixels.len);
+    try expectUniformRedPatches(vid.pixels, feat, vp);
+
+    // A frame that is not a readable image is refused, never half-decoded.
+    const bad = [_][]const u8{ url, "data:image/png;base64,AAAA" };
+    switch (decodeVideoUrlContentChecked(a, &bad, vp, MAX_VIDEO_OUTPUT_PIXELS)) {
+        .unreadable => {},
+        else => return error.ExpectedRejection,
+    }
 }
