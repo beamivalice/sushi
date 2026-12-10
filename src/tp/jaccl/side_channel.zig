@@ -321,10 +321,11 @@ fn setNoSigpipe(sock: c_int) void {
 }
 
 fn tcpSendAll(sock: c_int, buf: []const u8, deadline_ms: i64, cancel: ?*const std.atomic.Value(bool)) !void {
+    const send_flags: c_int = if (comptime !builtin.os.tag.isDarwin() and @hasDecl(c, "MSG_NOSIGNAL")) c.MSG_NOSIGNAL else 0;
     var sent: usize = 0;
     while (sent < buf.len) {
         try pollFd(sock, c.POLLOUT, deadline_ms, null, cancel);
-        const n = c.send(sock, buf[sent..].ptr, buf.len - sent, 0);
+        const n = c.send(sock, buf[sent..].ptr, buf.len - sent, send_flags);
         if (n < 0) {
             const e = std.c._errno().*;
             if (e == @backingInt(std.c.E.INTR) or e == @backingInt(std.c.E.AGAIN)) continue;

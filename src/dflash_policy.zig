@@ -247,6 +247,8 @@ test "Calibration: non-finite confidence does not NaN-poison identityCalibration
     c.observe(-std.math.inf(f32), true);
     for (c.hit) |h| try testing.expect(std.math.isFinite(h));
     for (c.seen) |s| try testing.expect(std.math.isFinite(s));
+    try testing.expectEqual(@as(usize, 0), planner.Calibration.bin(std.math.nan(f32)));
+    try testing.expectEqual(@as(usize, 0), planner.Calibration.bin(std.math.inf(f32)));
     try testing.expectEqual(@as(f32, 0.0), c.probability(std.math.nan(f32)));
     try testing.expectEqual(@as(f32, 0.0), c.probability(std.math.inf(f32)));
     // High-confidence bin remains calibratable after repeated rejections.

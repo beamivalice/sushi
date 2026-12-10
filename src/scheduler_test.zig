@@ -6372,7 +6372,7 @@ test "a failed decode tick drains its refusal and leaves the model unloadable on
     reg.mutex.unlock(testing.io);
 }
 
-test "runLoadCommand captures req.entry before signaling req.done so caller stack unwind cannot UAF" {
+test "runLoadCommand never touches req after run_load_fn signals req.done so caller stack unwind cannot UAF" {
     const allocator = testing.allocator;
     var reg = try ModelRegistry.init(allocator, testing.io, null, 2, 0, null);
     defer reg.deinit();
@@ -6384,8 +6384,6 @@ test "runLoadCommand captures req.entry before signaling req.done so caller stac
     defer sch.admin.deinit(allocator);
 
     const State = struct {
-        var attached_calls: usize = 0;
-        var seen_null_handle: bool = false;
         fn runLoad(s: *Scheduler, req: *LoadRequest) bool {
             const e = req.entry;
             s.current_model = e;
@@ -6395,14 +6393,7 @@ test "runLoadCommand captures req.entry before signaling req.done so caller stac
             s.allocator.destroy(req);
             return true;
         }
-        fn attach(handle: ?@import("arch/handle.zig").Handle, verify_tp: bool) !void {
-            if (verify_tp) return error.UnexpectedVerifyTp;
-            attached_calls += 1;
-            seen_null_handle = handle == null;
-        }
     };
-    State.attached_calls = 0;
-    State.seen_null_handle = false;
 
     const req = try allocator.create(LoadRequest);
     req.* = .{
@@ -6412,42 +6403,41 @@ test "runLoadCommand captures req.entry before signaling req.done so caller stac
         .chat_config = undefined,
         .model_dir = "",
     };
-    const ok = scheduler.inference_loop_mod.runLoadCommand(&sch, req, State.runLoad, State.attach);
+    const ok = scheduler.inference_loop_mod.runLoadCommand(&sch, req, State.runLoad);
     try testing.expect(ok);
-    try testing.expectEqual(@as(usize, 1), State.attached_calls);
-    try testing.expect(State.seen_null_handle);
     try testing.expectEqual(@as(?*LoadedModel, entry), sch.model_runtime.entry);
 }
 
-test "failStartupPostLoad retires live resident model, clears model_runtime, and reclaims registry bytes" {
-    const allocator = testing.allocator;
-    var reg = try ModelRegistry.init(allocator, testing.io, null, 2, 0, null);
-    defer reg.deinit();
-    const entry = try reg.registerStub("m-startup-fail", "m-startup-fail", 4096);
-    reg.mutex.lockUncancelable(testing.io);
-    reg.markReadyLocked(entry, 4096);
-    reg.mutex.unlock(testing.io);
-    try testing.expectEqual(@as(u64, 4096), reg.current_resident_bytes);
+test "verifyTpProfilesWith detects cross-rank profile mismatch before commit and passes when fingerprints match" {
+    const MatchTransport = struct {
+        fn bcast(_: []u8) anyerror!void {}
+        fn minU32(v: u32) anyerror!u32 {
+            return v;
+        }
+    };
+    try model_load.verifyTpProfilesWith(null, MatchTransport.bcast, MatchTransport.minU32);
 
-    var sch = coldLoadTestScheduler(reg);
-    defer if (sch.startup.load_error_name) |n| allocator.free(n);
-    defer sch.decoding.deinit(allocator);
-    defer sch.pending.deinit(allocator);
-    defer sch.prefilling.deinit(allocator);
-    defer sch.admin.deinit(allocator);
-    sch.current_model = entry;
-    sch.syncModelRuntime();
-    try testing.expectEqual(@as(?*LoadedModel, entry), sch.model_runtime.entry);
+    const MismatchTransport = struct {
+        fn bcast(buf: []u8) anyerror!void {
+            buf[0] ^= 0xFF;
+        }
+        fn minU32(v: u32) anyerror!u32 {
+            return v;
+        }
+    };
+    try testing.expectError(
+        error.SushiTpConfigMismatch,
+        model_load.verifyTpProfilesWith(null, MismatchTransport.bcast, MismatchTransport.minU32),
+    );
 
-    scheduler.inference_loop_mod.failStartupPostLoad(&sch, entry, error.SushiTpConfigMismatch);
-
-    try testing.expect(entry.state == .error_state);
-    try testing.expectEqual(@as(u64, 0), entry.bytes_resident);
-    try testing.expect(entry.handle == null);
-    try testing.expectEqual(@as(u64, 0), reg.current_resident_bytes);
-    try testing.expect(sch.current_model == null);
-    try testing.expect(sch.model_runtime.entry == null);
-    try testing.expect(sch.startup.load_failed.load(.acquire));
-    try testing.expect(sch.startup.started.load(.acquire));
-    try testing.expectEqualStrings("SushiTpConfigMismatch", sch.startup.load_error_name.?);
+    const FollowerMismatchTransport = struct {
+        fn bcast(_: []u8) anyerror!void {}
+        fn minU32(_: u32) anyerror!u32 {
+            return 0;
+        }
+    };
+    try testing.expectError(
+        error.SushiTpConfigMismatch,
+        model_load.verifyTpProfilesWith(null, FollowerMismatchTransport.bcast, FollowerMismatchTransport.minU32),
+    );
 }

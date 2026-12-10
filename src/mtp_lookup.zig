@@ -71,9 +71,12 @@ pub const Index = struct {
 
     /// `lines.hasNewline(id)` says which tokens carry a line break.
     pub fn extend(self: *Index, ids: []const u32, lines: anytype) !void {
+        const new_total = std.math.add(usize, self.toks.items.len, ids.len) catch return error.OutOfMemory;
+        const max_new_ngrams = std.math.cast(u32, new_total -| @max(self.toks.items.len, NGRAM)) orelse return error.OutOfMemory;
         try self.toks.ensureUnusedCapacity(self.allocator, ids.len);
         try self.breaks.ensureUnusedCapacity(self.allocator, ids.len);
-        try self.prev.ensureTotalCapacity(self.allocator, self.toks.items.len + ids.len);
+        try self.prev.ensureTotalCapacity(self.allocator, new_total);
+        if (max_new_ngrams > 0) try self.next.ensureUnusedCapacity(self.allocator, max_new_ngrams);
         for (ids) |id| {
             self.toks.appendAssumeCapacity(id);
             self.breaks.appendAssumeCapacity(lines.hasNewline(id));
@@ -82,7 +85,7 @@ pub const Index = struct {
             self.prev.items[n - 1] = none;
             if (n <= NGRAM) continue;
             const g = self.toks.items[n - 1 - NGRAM .. n - 1];
-            const slot = try self.next.getOrPut(self.allocator, key(g[0], g[1], g[2], g[3]));
+            const slot = self.next.getOrPutAssumeCapacity(key(g[0], g[1], g[2], g[3]));
             if (slot.found_existing) self.prev.items[n - 1] = slot.value_ptr.*;
             slot.value_ptr.* = @intCast(n - 1);
         }
@@ -526,4 +529,38 @@ test "lookup age: reports history distance from match continuation to end of com
     const recent = blind.matchTail(&.{ 9998, 11, 12, 13, 14 }, 4) orelse return error.NoMatch;
     try testing.expect(recent.age <= 4096);
     try testing.expectEqualSlices(u32, &.{ 80, 81, 82, 83 }, recent.draft);
+}
+
+test "lookup extend: mid-call OOM leaves toks, breaks, prev, and next atomic and unmodified" {
+    const seed = [_]u32{ 1, 2, 3, 4, 10, 50 };
+    var extra: [64]u32 = undefined;
+    for (&extra, 0..) |*tok, i| tok.* = @intCast(1000 + i);
+
+    // Exhaustively fail every allocation index triggered during the second `extend` call.
+    var fail_idx: usize = 0;
+    while (fail_idx < 16) : (fail_idx += 1) {
+        var fa = testing.FailingAllocator.init(testing.allocator, .{});
+        var idx = Index.init(fa.allocator());
+        defer idx.deinit();
+
+        try idx.extend(&seed, TestLines{});
+        const baseline_len = idx.toks.items.len;
+        const baseline_next_count = idx.next.count();
+
+        fa.fail_index = fa.alloc_index + fail_idx;
+        if (idx.extend(&extra, TestLines{})) |_| {
+            try testing.expectEqual(baseline_len + extra.len, idx.toks.items.len);
+            try testing.expectEqual(idx.toks.items.len, idx.breaks.items.len);
+            try testing.expectEqual(idx.toks.items.len, idx.prev.items.len);
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expectEqual(baseline_len, idx.toks.items.len);
+            try testing.expectEqual(baseline_len, idx.breaks.items.len);
+            try testing.expectEqual(baseline_len, idx.prev.items.len);
+            try testing.expectEqual(baseline_next_count, idx.next.count());
+            try testing.expectEqualSlices(u32, &seed, idx.toks.items);
+        }
+    }
+    try testing.expect(fail_idx > 0);
 }

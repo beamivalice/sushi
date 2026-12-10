@@ -175,7 +175,7 @@ pub fn PrepareFor(comptime Deps: type) type {
             if (!layer.active) return error.ExpertLayerAbsent;
             if (layer.borrowed) return error.ExpertDryBorrowed;
             const gl = layer.grouped orelse return prepareDry(self, layer_index, occurrences, true);
-            if (self.grouped_union.len != layer.slabs.len) return error.ExpertDryNoWorkspace;
+            if (self.grouped_union.len == 0 or self.grouped_union.len != layer.slabs.len or gl.union_ragged.meta.ctx == null) return error.ExpertDryNoWorkspace;
             var overflow: [quant.rate_group_limit]u32 = @splat(0);
             var cache_base: [quant.rate_group_limit]u32 = @splat(0);
             var at: u32 = 0;
@@ -512,7 +512,7 @@ pub fn PrepareFor(comptime Deps: type) type {
                 resolved += 1;
             }
             if ((use_union or wide) and self.geometry.union_within_cache) return error.RouteWiderThanCache;
-            if (use_union and self.grouped_union.len != n) return error.MissingExpertSlab;
+            if (use_union and (self.grouped_union.len != n or gl.union_ragged.meta.ctx == null)) return error.MissingExpertSlab;
             if (wide) return prepareSplit(self, &txn, layer_index, gl, occurrences, resolutions[0..count]);
 
             var misses: u64 = 0;
@@ -661,6 +661,7 @@ pub fn PrepareFor(comptime Deps: type) type {
                 at += gl.slots[g] + overflow[g];
                 experts += gl.groups.experts[g];
             }
+            if (spills and (self.grouped_union.len != n or gl.union_ragged.meta.ctx == null)) return error.MissingExpertSlab;
             const st = try self.allocator.create(Staged);
             st.* = .{ .layer = layer_index, .gl = gl, .groups = resolutions.len, .sets = if (spills) 2 else 1 };
             errdefer st.destroy(self.allocator);
