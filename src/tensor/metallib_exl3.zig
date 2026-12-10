@@ -263,6 +263,13 @@ fn sortAndFinalize(out: *Resolved) bool {
             if (out.ints[i].index == out.ints[i - 1].index) return false;
         }
     }
+    // Metal `MTLFunctionConstantValues` shares one index namespace across bool and int constants.
+    var fi: usize = 0;
+    var ii: usize = 0;
+    while (fi < out.n_flags and ii < out.n_ints) {
+        if (out.flags[fi].index == out.ints[ii].index) return false;
+        if (out.flags[fi].index < out.ints[ii].index) fi += 1 else ii += 1;
+    }
     out.finalizeHash() catch return false;
     return true;
 }
@@ -369,7 +376,8 @@ fn rateBit(slice: []const i32, n: u32) ?u32 {
 
 fn validRateMask(mask: u32, meta: CodecMeta) bool {
     const rates = &common.served_scalar_rates;
-    const all_bits: u32 = (@as(u32, 1) << @intCast(rates.len)) - 1;
+    comptime std.debug.assert(rates.len <= 32);
+    const all_bits: u32 = @truncate((@as(u64, 1) << rates.len) - 1);
     if ((mask & ~all_bits) != 0) return false;
     var rem = mask;
     while (rem != 0) {
@@ -2312,4 +2320,16 @@ test "exl3 typed resolvers match legacy string-name resolution byte-for-byte wit
     try t.expect(!resolveFusedFzTyped(.{ .is_down = false, .a_codec = CodecMeta.fromDecode(spec1_dec, true), .b_codec = CodecMeta.fromDecode(spec1_dec, true), .b_rate_n = 64, .group = 2, .b_mode = .shared_rows, .rate_masks = .{ .g = fz_masks.g, .u = 0 } }, &fz_in, &fz_outs, &fz_args, &fz_typ));
     try t.expect(!resolveFoldTyped(.{ .mixed = true, .kind = .pair, .a_codec = CodecMeta.fromDecode(pair1_dec, true), .rate_masks = .{ .g = rate16_bit, .u = masks.u } }, &fold_in, &fold_outs, &fold_args, &fold_typ));
     try t.expect(!resolveFoldTyped(.{ .mixed = true, .kind = .pair, .a_codec = CodecMeta.fromDecode(pair1_dec, true), .rate_masks = .{ .g = masks.g, .u = 0 } }, &fold_in, &fold_outs, &fold_args, &fold_typ));
+    // Down kinds permit zero up-mask (`u = 0`) when `g` is valid, while rejecting invalid bits in either mask.
+    try t.expect(validClassRateMasks(.{ .g = masks.g, .u = 0 }, CodecMeta.fromDecode(pair1_dec, true), true));
+    try t.expect(!validClassRateMasks(.{ .g = masks.g, .u = oob_bit }, CodecMeta.fromDecode(pair1_dec, true), true));
+
+    // 7. sortAndFinalize rejects cross-type bool/int FC index collisions.
+    var collide: Resolved = .{};
+    const cname = "sushi_test_collide";
+    @memcpy(collide.fn_buf[0..cname.len], cname);
+    collide.fn_len = cname.len;
+    try t.expect(appendFcBool(&collide, 12, true));
+    try t.expect(appendFcInt(&collide, 12, 1));
+    try t.expect(!sortAndFinalize(&collide));
 }

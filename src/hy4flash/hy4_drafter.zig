@@ -256,6 +256,27 @@ test "cooler_kit: finish updates ctx.cache.step before afterFinishVerify error a
     FailingKit.Hooks.abort(&xfm, &ctx);
     try testing.expectEqual(@as(usize, 0), req.pos);
     try testing.expectEqual(@as(usize, 0), kv.step);
+
+    // CoolerSched.dropVerify(reset = true) must also reset both req.pos and kv.step when r.verify == null,
+    // while reset = false leaves both untouched.
+    const MinSched = cooler_kit.CoolerSched(struct {
+        pub const arch_field = Spec.arch_field;
+        pub const arch_tag = .hy4flash;
+        pub const Model = hy4_model.Model;
+        pub const Request = hy4_model.Request;
+        pub const prefix_mod = void;
+        pub const plan_mod = Spec.plan_mod;
+        pub const state_mod = Spec.state_mod;
+        pub const drafter_mod = void;
+    });
+    req.pos = 5;
+    kv.step = 5;
+    MinSched.dropVerify(&xfm, &ctx, false);
+    try testing.expectEqual(@as(usize, 5), req.pos);
+    try testing.expectEqual(@as(usize, 5), kv.step);
+    MinSched.dropVerify(&xfm, &ctx, true);
+    try testing.expectEqual(@as(usize, 0), req.pos);
+    try testing.expectEqual(@as(usize, 0), kv.step);
 }
 
 test "cooler_kit: UbenchMarks.ubenchMark drops prior mark before replacing it" {

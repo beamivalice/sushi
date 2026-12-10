@@ -1002,9 +1002,8 @@ pub fn CoolerDrafter(comptime Spec: type) type {
                 const m = @field(xfm.arch_state, arch_field).model orelse return;
                 const scope = m.enterForward(state_mod.requestOf(ctx));
                 defer scope.endForward();
-                const had_verify = m.req().verify != null;
-                state_mod.dropVerifyReq(m, m.req(), true);
-                if (!had_verify) m.reset();
+                state_mod.dropVerifyReq(m, m.req(), false);
+                m.reset();
                 ctx.cache.step = 0;
             }
 
@@ -1225,8 +1224,11 @@ pub fn CoolerSched(comptime Spec: type) type {
             const r = state_mod.requestOf(ctx) orelse return;
             const lent = m.lend(r);
             defer lent.end();
-            state_mod.dropVerifyReq(m, r, reset);
-            if (reset) ctx.cache.step = 0;
+            state_mod.dropVerifyReq(m, r, false);
+            if (reset) {
+                m.reset();
+                ctx.cache.step = 0;
+            }
         }
 
         pub const JoinedForwardHooks = struct {
