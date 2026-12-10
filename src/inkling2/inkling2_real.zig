@@ -279,6 +279,61 @@ pub fn quantizeTrunk(allocator: std.mem.Allocator, gw: *GpuWeights) !void {
     gw.lm_head_q = try quantize(s, gw.lm_head, bits);
 }
 
+/// `SUSHI_INKLING2_QKLD=1`: the prompt through the bf16 trunk projections and through the quantized ones (bits from
+/// `SUSHI_INKLING2_QTRUNK`), each from a fresh state; prints the mean KL(bf16 || quantized) per position and how often
+/// both pick the same top token. A gauge for the trunk's bit width.
+fn quantKld(a: std.mem.Allocator, s: mlx.mlx_stream, rcfg: ref_model.Config, gw: GpuWeights, experts: *StqExperts, ids: []const u32) !void {
+    var plain = gw;
+    plain.kvqr_q = &.{};
+    plain.wo_q = &.{};
+    plain.lm_head_q = null;
+    var lg: [2]Arr = undefined;
+    for ([_]GpuWeights{ plain, gw }, 0..) |w, i| {
+        var st = try forward_ops.GpuState.initState(a, rcfg);
+        defer st.deinit(a);
+        var o = Ops{ .s = s };
+        defer o.deinit();
+        var off: usize = 0;
+        var parts: [64]Arr = undefined;
+        var np: usize = 0;
+        while (off < ids.len) : (np += 1) {
+            const end = @min(ids.len, off + 256);
+            const l = try forward_ops.step(&o, a, rcfg, w, &st, ids[off..end], .{ .stq = experts });
+            try mlx.check(mlx.mlx_array_eval(l));
+            parts[np] = try o.own(l);
+            off = end;
+        }
+        lg[i] = try Ops.share(if (np == 1) parts[0] else try o.concat(parts[0..np], 0));
+        try mlx.check(mlx.mlx_array_eval(lg[i]));
+    }
+    defer for (lg) |x| {
+        _ = mlx.mlx_array_free(x);
+    };
+    var o = Ops{ .s = s };
+    defer o.deinit();
+    const vocab: c_int = @intCast(rcfg.unpadded_vocab);
+    const p_log = try logSoftmax(&o, try o.slice(lg[0], 1, 0, vocab));
+    const q_log = try logSoftmax(&o, try o.slice(lg[1], 1, 0, vocab));
+    const kl_rows = try o.reduce(try o.binary(.mul, try o.unary(.exp, p_log), try o.binary(.sub, p_log, q_log)), 1, false, false);
+    const kl = try o.reduce(kl_rows, 0, true, false);
+    const am0 = try o.slot();
+    try mlx.check(mlx.mlx_argmax_axis(am0, p_log, 1, false, s));
+    const am1 = try o.slot();
+    try mlx.check(mlx.mlx_argmax_axis(am1, q_log, 1, false, s));
+    const agree = try o.reduce(try o.cast(try o.binary(.le, try o.binary(.max, try o.binary(.sub, am0.*, am1.*), try o.binary(.sub, am1.*, am0.*)), try o.scalar(0, .uint32)), .float32), 0, true, false);
+    try mlx.check(mlx.mlx_array_eval(kl));
+    try mlx.check(mlx.mlx_array_eval(agree));
+    const klv = (mlx.mlx_array_data_float32(kl) orelse return error.HostRead)[0];
+    const agv = (mlx.mlx_array_data_float32(agree) orelse return error.HostRead)[0];
+    std.debug.print("inkling2 qkld: {d} posiciones, KL media {d:.5} nats, top-1 igual {d:.2}%\n", .{ ids.len, klv, agv * 100 });
+}
+
+fn logSoftmax(o: *Ops, x: Arr) !Arr {
+    const lse = try o.slot();
+    try mlx.check(mlx.mlx_logsumexp_axis(lse, x, 1, true, o.s));
+    return o.binary(.sub, x, lse.*);
+}
+
 pub fn gpuWeightsFromTrunk(allocator: std.mem.Allocator, t: *const inkling2_load.TrunkArrays, cfg: inkling2_config.Config) !GpuWeights {
     const n: usize = cfg.num_hidden_layers;
     if (n == 0) return error.ShapeMismatch;
@@ -588,6 +643,10 @@ pub fn generate(
     defer state.deinit(a);
     const experts = try StqExperts.init(a, pack);
     defer experts.deinit();
+    if (std.c.getenv("SUSHI_INKLING2_QKLD") != null) {
+        try quantKld(a, s, rcfg, gw, experts, ids);
+        return a.dupe(u8, "");
+    }
     if (std.c.getenv("SUSHI_INKLING2_MTP") != null)
         return generateSpec(a, s, dir, &cfg, rcfg, gw, &state, experts, &tok, ids, eos, max_new);
 
