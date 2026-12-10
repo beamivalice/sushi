@@ -636,8 +636,9 @@ pub fn arrayShape(a: A) []const c_int {
     return mlx.getShape(a);
 }
 
-/// Dtype of any array handle (Cooler or MLX boundary).
+/// Dtype of any array handle (Cooler or MLX boundary; `.float32` when null).
 pub fn arrayDtype(a: A) mlx.mlx_dtype {
+    if (a.ctx == null) return .float32;
     if (core.isOurs(a)) return core.of(a).dtype;
     return mlx.mlx_array_dtype(a);
 }

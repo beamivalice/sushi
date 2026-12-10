@@ -293,16 +293,14 @@ fn cloneEngram(w: *Writer, entries: *std.ArrayList(pack.IndexEntry), clones: *st
         var known = false;
         for (clones.items) |c| known = known or std.mem.eql(u8, c, dst_name);
         if (known) w.a.free(dst_name) else {
+            errdefer w.a.free(dst_name);
             const from = try std.fmt.allocPrintSentinel(w.a, "{s}/{s}", .{ w.opts.model_dir, shard_name }, 0);
             defer w.a.free(from);
             const to = try std.fmt.allocPrintSentinel(w.a, "{s}/{s}", .{ w.opts.out_dir, dst_name }, 0);
             defer w.a.free(to);
             // An interrupted run may have cloned it already; a clone is the source's bytes, so it is made again.
             if (w.opts.resuming) w.out.deleteFile(w.io, dst_name) catch |err| if (err != error.FileNotFound) return err;
-            if (clonefile(from.ptr, to.ptr, 0) != 0) {
-                w.a.free(dst_name);
-                return error.EngramCloneFailed;
-            }
+            if (clonefile(from.ptr, to.ptr, 0) != 0) return error.EngramCloneFailed;
             try clones.ensureUnusedCapacity(w.a, 1);
             clones.appendAssumeCapacity(dst_name);
         }
@@ -1882,4 +1880,85 @@ test "hy4 convert: revisionId hashes pin_pass, expert_dec window/table, and per-
     const d3 = try captureDigest(a, io, cap_dir, 1, &.{ 0, 1 });
     const r3 = try revisionId(&rev_bufs[3], &cap_opts, "cfg", "idx", &d3);
     try testing.expect(!std.mem.eql(u8, r2, r3));
+}
+
+test "encoder hy4: cloneEngram leaks nothing on OOM across every allocation point" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.createDirPath(io, "out");
+
+    var src_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var out_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var src_dir = try tmp.dir.openDir(io, "src", .{ .iterate = true });
+    defer src_dir.close(io);
+    var out_dir = try tmp.dir.openDir(io, "out", .{ .iterate = true });
+    defer out_dir.close(io);
+    const src_path = src_buf[0..try src_dir.realPath(io, &src_buf)];
+    const out_path = out_buf[0..try out_dir.realPath(io, &out_buf)];
+
+    const t_name = "model.layers.1.engram_layer.multi_head_embedding.weight";
+    var sb = pack.ShardBuilder.init(a);
+    defer sb.deinit();
+    const engram_bytes: [256]u8 = @splat(0x11);
+    try sb.add(t_name, "BF16", &.{ 8, 16 }, &engram_bytes);
+    try sb.flush(io, src_dir, "model.safetensors", &.{});
+
+    var src = try source.SafetensorsSource.open(a, io, src_dir);
+    defer src.deinit();
+
+    const cfg: hy4_config.Config = .{};
+    const opts: Options = .{
+        .model_dir = src_path,
+        .out_dir = out_path,
+        .rate = .{ .n = 32 },
+        .codes = .synthetic,
+        .resuming = true,
+        .version = "test",
+    };
+
+    const Run = struct {
+        fn call(alloc: std.mem.Allocator, io_arg: std.Io, src_arg: *const source.SafetensorsSource, cfg_arg: *const hy4_config.Config, opts_arg: *const Options, out_arg: std.Io.Dir, name: []const u8) !void {
+            out_arg.deleteFile(io_arg, "engram-model.safetensors") catch {};
+            var entries_map = std.StringHashMap(census.Entry).init(testing.allocator);
+            defer entries_map.deinit();
+            try entries_map.put(name, .{ .role = .engram_table, .layer = 1 });
+            var summary: Summary = .{};
+            var w: Writer = .{
+                .a = alloc,
+                .io = io_arg,
+                .s = undefined,
+                .src = src_arg,
+                .cfg = cfg_arg,
+                .opts = opts_arg,
+                .out = out_arg,
+                .entries = entries_map,
+                .pool = undefined,
+                .rounded = std.StringHashMap(drv.Dense).init(testing.allocator),
+                .summary = &summary,
+                .revision = "test",
+                .pair_major = true,
+            };
+            defer w.rounded.deinit();
+            var idx_entries = std.ArrayList(pack.IndexEntry).empty;
+            defer {
+                for (idx_entries.items) |e| {
+                    alloc.free(e.tensor);
+                    alloc.free(e.file);
+                }
+                idx_entries.deinit(alloc);
+            }
+            var clones = std.ArrayList([]u8).empty;
+            defer {
+                for (clones.items) |c| alloc.free(c);
+                clones.deinit(alloc);
+            }
+            const total = try cloneEngram(&w, &idx_entries, &clones);
+            try testing.expectEqual(@as(u64, 256), total);
+            try testing.expectEqual(@as(usize, 1), clones.items.len);
+        }
+    };
+    try testing.checkAllAllocationFailures(a, Run.call, .{ io, &src, &cfg, &opts, out_dir, t_name });
 }

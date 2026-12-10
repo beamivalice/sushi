@@ -367,6 +367,25 @@ fn rateBit(slice: []const i32, n: u32) ?u32 {
     return null;
 }
 
+fn validRateMask(mask: u32, meta: CodecMeta) bool {
+    const rates = &common.served_scalar_rates;
+    const all_bits: u32 = (@as(u32, 1) << @intCast(rates.len)) - 1;
+    if ((mask & ~all_bits) != 0) return false;
+    var rem = mask;
+    while (rem != 0) {
+        const bit: usize = @ctz(rem);
+        rem &= rem - 1;
+        if (lookupSingleHashMask(meta, @intCast(rates[bit])) == null) return false;
+    }
+    return true;
+}
+
+fn validClassRateMasks(masks: ClassRateMasks, meta: CodecMeta, is_down: bool) bool {
+    if (masks.g == 0) return false;
+    if (!is_down and masks.u == 0) return false;
+    return validRateMask(masks.g, meta) and validRateMask(masks.u, meta);
+}
+
 /// Verifies every `_<g>x<u>` class token in `s` uses rates covered by both the unified mixed-rate switch
 /// (`served_scalar_rates`) and `meta`'s codebook table, returning
 /// bitmasks of active gate/down (`g`) and up (`u`) rate indices for PSO DCE.
@@ -469,8 +488,9 @@ pub fn resolveMixedRgTyped(
     out: *Resolved,
 ) bool {
     if (q.resident and !hasResidentArgs(targs)) return false;
-    if (q.rate_masks.g == 0) return false;
     const is_down = std.mem.eql(u8, q.kind, "down");
+    const is_down_kind = is_down or std.mem.eql(u8, q.kind, "down_prepared");
+    if (!validClassRateMasks(q.rate_masks, q.codec, is_down_kind)) return false;
     if (q.clamp_limit < 0 or (q.clamp_limit != 0 and !is_down)) return false;
     const table_id = lookupMixedTableId(q.codec) orelse return false;
     var spec_name_buf: [128]u8 = undefined;
@@ -480,7 +500,6 @@ pub fn resolveMixedRgTyped(
         std.fmt.bufPrint(&spec_name_buf, "sushi_exl3_rg_{s}", .{q.kind}) catch return false;
 
     if (!custom.resolveSpecs(&rg.rg_simd_specs, spec_name, inputs, out_dtypes, targs, out)) return false;
-    const is_down_kind = is_down or std.mem.eql(u8, q.kind, "down_prepared");
     const clamp_fc: ?i32 = if (is_down) q.clamp_limit else null;
     if (!appendMixedPartA(out, q.codec, table_id, q.tile_major, q.rate_masks, is_down_kind, clamp_fc)) return false;
     return sortAndFinalize(out);
@@ -607,7 +626,7 @@ pub fn resolveFusedFzTyped(
     out: *Resolved,
 ) bool {
     if (q.resident and !hasResidentArgs(targs)) return false;
-    if (q.rate_masks.g == 0) return false;
+    if (!validClassRateMasks(q.rate_masks, q.a_codec, q.is_down)) return false;
     if (!common.admittedSingleRate(q.b_codec.cb, q.b_rate_n)) return false;
     if (common.findIntTarg(targs, "S_NHW") != @as(i32, @intCast(q.b_rate_n))) return false;
 
@@ -767,9 +786,9 @@ pub fn resolveFoldTyped(
 ) bool {
     if (q.clamp_limit < 0 or (q.clamp_limit != 0 and (!q.mixed or q.kind != .down))) return false;
     if (!q.mixed and q.tile_major) return false;
-    if (q.mixed and q.rate_masks.g == 0) return false;
     const prefix = if (q.mixed) "sushi_rg_fold_" else "sushi_gated_fold_";
     const is_down = (q.kind == .down or q.kind == .down_prepared);
+    if (q.mixed and !validClassRateMasks(q.rate_masks, q.a_codec, is_down)) return false;
 
     // Validate uniform Part A NHW across all admitted rates (57 scalar / 21 PAIR1)
     var a_hm_single: HashMaskPair = .{ .mult = 0, .mask = 0 };
@@ -2282,4 +2301,15 @@ test "exl3 typed resolvers match legacy string-name resolution byte-for-byte wit
     try t.expect(!resolveMixedRgTyped(.{ .kind = "pair_prepared", .codec = CodecMeta.fromDecode(pair1_dec, true), .group = 2, .rate_masks = .{ .g = 0, .u = 0 } }, &rg_in, &.{ .float32, .float32 }, &rg_args, &rg_typ));
     try t.expect(!resolveFusedFzTyped(.{ .is_down = false, .a_codec = CodecMeta.fromDecode(spec1_dec, true), .b_codec = CodecMeta.fromDecode(spec1_dec, true), .b_rate_n = 64, .group = 2, .rate_masks = .{ .g = 0, .u = 0 } }, &fz_in, &fz_outs, &fz_args, &fz_typ));
     try t.expect(!resolveFoldTyped(.{ .mixed = false, .kind = .pair, .a_codec = CodecMeta.fromDecode(mcg_dec, true), .tile_major = true, .has_tr = true, .tr_simd = true, .b_codec = CodecMeta.fromDecode(spec1_dec, true), .b_rate_n = 80 }, &fold_in, &fold_outs, &fold_args, &fold_typ));
+
+    // 6. Typed rate_masks validation: reject out-of-range bits (>= served_scalar_rates.len), rates unsupported by codec, and zero up-mask on pair kinds.
+    const oob_bit: u32 = @as(u32, 1) << 31;
+    const rate16_bit = rateBit(&common.served_scalar_rates, 16).?; // scalar-only rate unsupported by PAIR1
+    try t.expect(!resolveMixedRgTyped(.{ .kind = "pair_prepared", .codec = CodecMeta.fromDecode(pair1_dec, true), .group = 2, .rate_masks = .{ .g = masks.g | oob_bit, .u = masks.u } }, &rg_in, &.{ .float32, .float32 }, &rg_args, &rg_typ));
+    try t.expect(!resolveMixedRgTyped(.{ .kind = "pair_prepared", .codec = CodecMeta.fromDecode(pair1_dec, true), .group = 2, .rate_masks = .{ .g = rate16_bit, .u = masks.u } }, &rg_in, &.{ .float32, .float32 }, &rg_args, &rg_typ));
+    try t.expect(!resolveMixedRgTyped(.{ .kind = "pair_prepared", .codec = CodecMeta.fromDecode(pair1_dec, true), .group = 2, .rate_masks = .{ .g = masks.g, .u = 0 } }, &rg_in, &.{ .float32, .float32 }, &rg_args, &rg_typ));
+    try t.expect(!resolveFusedFzTyped(.{ .is_down = false, .a_codec = CodecMeta.fromDecode(spec1_dec, true), .b_codec = CodecMeta.fromDecode(spec1_dec, true), .b_rate_n = 64, .group = 2, .b_mode = .shared_rows, .rate_masks = .{ .g = fz_masks.g | oob_bit, .u = fz_masks.u } }, &fz_in, &fz_outs, &fz_args, &fz_typ));
+    try t.expect(!resolveFusedFzTyped(.{ .is_down = false, .a_codec = CodecMeta.fromDecode(spec1_dec, true), .b_codec = CodecMeta.fromDecode(spec1_dec, true), .b_rate_n = 64, .group = 2, .b_mode = .shared_rows, .rate_masks = .{ .g = fz_masks.g, .u = 0 } }, &fz_in, &fz_outs, &fz_args, &fz_typ));
+    try t.expect(!resolveFoldTyped(.{ .mixed = true, .kind = .pair, .a_codec = CodecMeta.fromDecode(pair1_dec, true), .rate_masks = .{ .g = rate16_bit, .u = masks.u } }, &fold_in, &fold_outs, &fold_args, &fold_typ));
+    try t.expect(!resolveFoldTyped(.{ .mixed = true, .kind = .pair, .a_codec = CodecMeta.fromDecode(pair1_dec, true), .rate_masks = .{ .g = masks.g, .u = 0 } }, &fold_in, &fold_outs, &fold_args, &fold_typ));
 }

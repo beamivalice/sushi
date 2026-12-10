@@ -130,26 +130,24 @@ pub fn set(dst: *Arr, src: Arr) Error!void {
 }
 
 pub fn getShape(a: Arr) []const c_int {
-    if (a.ctx == null) return &.{};
-    return core.of(a).dims();
+    return route.arrayShape(a);
 }
 
 pub fn ndim(a: Arr) usize {
-    if (a.ctx == null) return 0;
-    return core.of(a).ndim;
+    return route.arrayShape(a).len;
 }
 
 pub fn dtype(a: Arr) Dtype {
-    return core.of(a).dtype;
+    return route.arrayDtype(a);
 }
 
 pub fn size(a: Arr) usize {
-    if (a.ctx == null) return 0;
-    return core.of(a).size();
+    return route.arraySize(a);
 }
 
 pub fn itemsize(a: Arr) usize {
-    return core.itemSize(core.of(a).dtype);
+    if (a.ctx == null) return 0;
+    return core.itemSize(route.arrayDtype(a));
 }
 
 pub fn isAvailable(a: Arr) bool {

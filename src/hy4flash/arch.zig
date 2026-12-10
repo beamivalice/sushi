@@ -190,18 +190,20 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
     var d: manifest.Digest = .{};
     d.add("model type", config.model_type);
     for ([_]struct { []const u8, u64 }{
-        .{ "layers", c.layers },                                  .{ "dim", c.dim },
-        .{ "vocab", config.vocab_size },                          .{ "hc mult", c.hc_mult },
-        .{ "sparse heads", c.sparse_heads },                      .{ "sliding heads", c.sliding_heads },
-        .{ "kv lora", c.kv_lora },                                .{ "q lora", c.q_lora },
-        .{ "rope", c.rope_dim },                                  .{ "window", c.window },
-        .{ "index group", c.indexer.group },                      .{ "index topk", c.indexer.group_topk },
-        .{ "index heads", c.indexer.heads },                      .{ "experts", c.experts },
-        .{ "top k", c.top_k },                                    .{ "expert width", c.moe_inter },
-        .{ "expert layout", @backingInt(config.expert_layout) },  .{ "tile order", @backingInt(config.expert_tile_order) },
-        .{ "expert quant rate", config.expert_quant_rate.n },     .{ "expert quant rates lo", @truncate(exp_rates) },
-        .{ "expert quant rates hi", @truncate(exp_rates >> 64) }, .{ "streamed", @intFromBool(config.expert_streaming) },
-        .{ "dfly2", @intFromBool(drafterOn(config)) },            .{ "start width", config.prefillStartWidth() },
+        .{ "layers", c.layers },                                                              .{ "dim", c.dim },
+        .{ "vocab", config.vocab_size },                                                      .{ "hc mult", c.hc_mult },
+        .{ "sparse heads", c.sparse_heads },                                                  .{ "sliding heads", c.sliding_heads },
+        .{ "kv lora", c.kv_lora },                                                            .{ "q lora", c.q_lora },
+        .{ "rope", c.rope_dim },                                                              .{ "window", c.window },
+        .{ "index group", c.indexer.group },                                                  .{ "index topk", c.indexer.group_topk },
+        .{ "index heads", c.indexer.heads },                                                  .{ "experts", c.experts },
+        .{ "top k", c.top_k },                                                                .{ "expert width", c.moe_inter },
+        .{ "expert layout", @backingInt(config.expert_layout) },                              .{ "tile order", @backingInt(config.expert_tile_order) },
+        .{ "trunk quant rate", if (config.trunk_quant_rate) |r| r.n else 0 },                 .{ "expert quant rate", config.expert_quant_rate.n },
+        .{ "expert quant rates lo", @truncate(exp_rates) },                                   .{ "expert quant rates hi", @truncate(exp_rates >> 64) },
+        .{ "expert quant codebook", @backingInt(config.expert_quant_codebook) },              .{ "expert quant window", @backingInt(config.expert_quant_window) },
+        .{ "expert quant table", if (config.expert_quant_table) |t| @as(u64, t) + 1 else 0 }, .{ "streamed", @intFromBool(config.expert_streaming) },
+        .{ "dfly2", @intFromBool(drafterOn(config)) },                                        .{ "start width", config.prefillStartWidth() },
     }) |f| d.addInt(f[0], f[1]);
     @import("../arch/cooler_pipelines.zig").addRecipeEnv(&d);
     return d.hex();
@@ -530,4 +532,33 @@ test "hy4 arch: planRecord refuses keeps_tower without vision weights and avoids
     try std.testing.expect(!load_cfg.keeps_tower);
     try std.testing.expect(!xfm.config.keeps_tower);
     try std.testing.expect(!std.mem.eql(u8, &before_mark, &archWarmMarker(@splat('0'), &xfm.config, 1, kv, &.{})));
+}
+
+test "hy4 arch: coolerPipelineScope distinguishes trunk_quant_rate, expert_quant_codebook, window, and table" {
+    const own = try config_file.parseText(config_file.release_file);
+    const base_cfg: Config = .{
+        .model_type = "hy_v4_flash",
+        .hy4flash = own,
+        .trunk_quant_rate = .{ .n = 80 },
+        .expert_quant_codebook = .pair1,
+        .expert_quant_window = .w16,
+        .expert_quant_table = 0,
+    };
+    const base_scope = coolerPipelineScope(&base_cfg);
+
+    var c_trunk = base_cfg;
+    c_trunk.trunk_quant_rate = .{ .n = 96 };
+    try std.testing.expect(!std.mem.eql(u8, &base_scope, &coolerPipelineScope(&c_trunk)));
+
+    var c_cb = base_cfg;
+    c_cb.expert_quant_codebook = .spec1;
+    try std.testing.expect(!std.mem.eql(u8, &base_scope, &coolerPipelineScope(&c_cb)));
+
+    var c_win = base_cfg;
+    c_win.expert_quant_window = .w15;
+    try std.testing.expect(!std.mem.eql(u8, &base_scope, &coolerPipelineScope(&c_win)));
+
+    var c_tbl = base_cfg;
+    c_tbl.expert_quant_table = 1;
+    try std.testing.expect(!std.mem.eql(u8, &base_scope, &coolerPipelineScope(&c_tbl)));
 }

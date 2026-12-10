@@ -205,6 +205,7 @@ pub fn hashCaptureFile(io: std.Io, dir: std.Io.Dir, name: []const u8, h: *std.cr
 pub fn readRoutes(a: std.mem.Allocator, io: std.Io, path: []const u8, experts: usize) ![]i32 {
     const raw = try readWhole(a, io, path);
     defer a.free(raw);
+    if (raw.len % 2 != 0) return error.CaptureRowsMismatch;
     const ids = try a.alloc(i32, raw.len / 2);
     errdefer a.free(ids);
     for (ids, 0..) |*o, i| {
@@ -857,7 +858,8 @@ pub fn StqWriter(comptime Arch: type) type {
             defer rows_t.deinit(self.a);
             const gram_t = try trunk_from.Tensor.of(self.a, gram_v);
             defer gram_t.deinit(self.a);
-            if (!std.mem.eql(u8, gram_t.dtype, "F32") or gram_t.hi - gram_t.lo != h.len * 4 or rows_t.hi - rows_t.lo != 8) return error.CaptureSumShape;
+            if (!std.mem.eql(u8, gram_t.dtype, "F32") or gram_t.hi - gram_t.lo != h.len * 4 or
+                !std.mem.eql(u8, rows_t.dtype, "I64") or rows_t.hi - rows_t.lo != 8) return error.CaptureSumShape;
             var f = try dir.openFile(self.io, file, .{});
             defer f.close(self.io);
             const payload_start = std.math.add(u64, 8, header.len) catch return error.TruncatedSafetensors;
@@ -865,7 +867,8 @@ pub fn StqWriter(comptime Arch: type) type {
             const gram_off = std.math.add(u64, payload_start, gram_t.lo) catch return error.TruncatedSafetensors;
             var rows: i64 = 0;
             if (try f.readPositionalAll(self.io, std.mem.asBytes(&rows), rows_off) != 8) return error.TruncatedSafetensors;
-            if (rows < self.opts.min_rows) return .short;
+            if (rows < 0) return error.CaptureSumShape;
+            if (@as(u64, @intCast(rows)) < self.opts.min_rows) return .short;
             if (try f.readPositionalAll(self.io, std.mem.sliceAsBytes(h), gram_off) != h.len * 4) return error.TruncatedSafetensors;
             return .captured;
         }
@@ -975,15 +978,15 @@ pub fn StqWriter(comptime Arch: type) type {
             defer self.a.free(groups);
             for (classes, 0..) |c, gi| {
                 const rates = [3]format.Rate{ c.gate_up, c.gate_up, c.down };
+                var p_done: usize = 0;
+                errdefer for (banks[gi][0..p_done]) |*bk| bk.deinit(self.a);
                 for (0..3) |p| {
                     var sb: [96]u8 = undefined;
                     const seed_name = try Arch.synthExpertSeed(&sb, layer, roles[p], gi);
                     if (self.expert_code_rms[rates[p].n] == 0) self.expert_code_rms[rates[p].n] = try codeRms(self.a, rates[p], self.opts.expert_dec);
                     const scale = rms[p] / self.expert_code_rms[rates[p].n];
-                    banks[gi][p] = SynthBank.init(self.a, c.ids.len, dims[p][0], dims[p][1], rates[p], scale, tensorSeed(self.opts.seed, seed_name)) catch |err| {
-                        for (banks[gi][0..p]) |*bk| bk.deinit(self.a);
-                        return err;
-                    };
+                    banks[gi][p] = try SynthBank.init(self.a, c.ids.len, dims[p][0], dims[p][1], rates[p], scale, tensorSeed(self.opts.seed, seed_name));
+                    p_done += 1;
                 }
                 made += 1;
                 var gb: [3]shard.Bank = undefined;
@@ -1236,4 +1239,195 @@ test "stq_driver: validateShardFile and resumableShard reject truncated payload 
     // OOM during header allocation/parse propagates error.OutOfMemory cleanly without leaking fds.
     var failing = testing.FailingAllocator.init(a, .{ .fail_index = 0 });
     try testing.expectError(error.OutOfMemory, validateShardFile(failing.allocator(), io, tmp.dir, "good.safetensors"));
+}
+
+test "stq_driver: readRoutes rejects odd-byte truncated files" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "odd.u16", .data = &.{ 1, 0, 2 } });
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+    const full_path = try std.fmt.allocPrint(a, "{s}/odd.u16", .{dir_path});
+    defer a.free(full_path);
+    try testing.expectError(error.CaptureRowsMismatch, readRoutes(a, io, full_path, 8));
+}
+
+test "stq_driver: trunkHessian rejects non-I64 rows dtype and negative row counts" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+
+    const DummyArch = struct {
+        pub const Config = struct {};
+        pub const Options = struct {
+            codes: Codes = .capture,
+            capture_dir: []const u8,
+            min_rows: u64 = 1,
+            seed: u64 = 0,
+            expert_dec: format.Decode = default_expert_dec,
+            version: []const u8 = "test",
+            resuming: bool = false,
+            only_layers: ?[]const u32 = null,
+            rate: format.Rate = .{ .n = 32 },
+            plan: ?*const rate_plan.Plan = null,
+            batch: usize = 1,
+            pin_pass: u32 = 0,
+        };
+        pub const Summary = struct {
+            stored: usize = 0,
+            trunk_banks: usize = 0,
+            bytes_written: u64 = 0,
+            untapped_banks: usize = 0,
+            short_banks: usize = 0,
+            expert_layers: usize = 0,
+            expert_groups: usize = 0,
+            experts_resumed: usize = 0,
+            units_resumed: usize = 0,
+        };
+        pub const Entry = struct { role: u8 = 0 };
+        pub const Unit = enum { globals };
+        pub const convert_arch = source.Arch.hy_v4_flash;
+        pub const post_silu_clamp = false;
+        pub fn tapKindOf(_: []const u8) ?TapKind {
+            return .{ .name = "head_in", .layer = null };
+        }
+        pub fn allowMissingCaptureLayer(_: *const Config, _: u32) bool {
+            return false;
+        }
+    };
+    const W = StqWriter(DummyArch);
+    const cfg: DummyArch.Config = .{};
+    const opts: DummyArch.Options = .{ .capture_dir = dir_path };
+    var summary: DummyArch.Summary = .{};
+    var w: W = .{
+        .a = a,
+        .io = io,
+        .s = undefined,
+        .src = undefined,
+        .cfg = &cfg,
+        .opts = &opts,
+        .out = tmp.dir,
+        .entries = std.StringHashMap(DummyArch.Entry).init(a),
+        .pool = undefined,
+        .rounded = std.StringHashMap(Dense).init(a),
+        .summary = &summary,
+        .revision = "test",
+        .pair_major = true,
+    };
+    defer w.entries.deinit();
+    defer w.rounded.deinit();
+
+    // 1. Non-I64 `.rows` dtype (F64 with 8 bytes) must be rejected with error.CaptureSumShape.
+    {
+        var sb = pack.ShardBuilder.init(a);
+        defer sb.deinit();
+        const gram = [_]f32{ 1, 0, 0, 1 };
+        const bad_rows: f64 = 10.0;
+        try sb.add("head_in", "F32", &.{ 2, 2 }, std.mem.sliceAsBytes(&gram));
+        try sb.add("head_in.rows", "F64", &.{1}, std.mem.asBytes(&bad_rows));
+        try sb.flush(io, tmp.dir, "trunk-head.safetensors", &.{});
+        var h_buf: [4]f32 = undefined;
+        try testing.expectError(error.CaptureSumShape, w.trunkHessian("lm_head", &h_buf));
+    }
+
+    // 2. Negative I64 `.rows` must be rejected with error.CaptureSumShape (not silently treated as `.short`).
+    {
+        var sb = pack.ShardBuilder.init(a);
+        defer sb.deinit();
+        const gram = [_]f32{ 1, 0, 0, 1 };
+        const neg_rows: i64 = -5;
+        try sb.add("head_in", "F32", &.{ 2, 2 }, std.mem.sliceAsBytes(&gram));
+        try sb.add("head_in.rows", "I64", &.{1}, std.mem.asBytes(&neg_rows));
+        try sb.flush(io, tmp.dir, "trunk-head.safetensors", &.{});
+        var h_buf: [4]f32 = undefined;
+        try testing.expectError(error.CaptureSumShape, w.trunkHessian("lm_head", &h_buf));
+    }
+}
+
+test "stq_driver: synthetic writeExperts frees partial banks when p>0 fails before SynthBank.init" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const DummyArch = struct {
+        pub const Config = struct {};
+        pub const Options = struct {
+            codes: Codes = .synthetic,
+            capture_dir: []const u8 = "",
+            min_rows: u64 = 1,
+            seed: u64 = 1,
+            expert_dec: format.Decode = default_expert_dec,
+            version: []const u8 = "test",
+            resuming: bool = false,
+            only_layers: ?[]const u32 = null,
+            rate: format.Rate = .{ .n = 32 },
+            plan: ?*const rate_plan.Plan = null,
+            batch: usize = 1,
+            pin_pass: u32 = 0,
+        };
+        pub const Summary = struct {
+            stored: usize = 0,
+            trunk_banks: usize = 0,
+            bytes_written: u64 = 0,
+            untapped_banks: usize = 0,
+            short_banks: usize = 0,
+            expert_layers: usize = 0,
+            expert_groups: usize = 0,
+            experts_resumed: usize = 0,
+            units_resumed: usize = 0,
+        };
+        pub const Entry = struct { role: u8 = 0 };
+        pub const Unit = enum { globals };
+        pub const convert_arch = source.Arch.hy_v4_flash;
+        pub const post_silu_clamp = false;
+        pub fn expertGeometry(_: *const source.SafetensorsSource, _: u32) !ExpertGeom {
+            return .{ .experts = 1, .in = 128, .inter = 128 };
+        }
+        pub fn readExpert0Rms(_: std.mem.Allocator, _: *const source.SafetensorsSource, _: u32, _: ExpertGeom) ![3]f32 {
+            return .{ 0.1, 0.1, 0.1 };
+        }
+        pub fn topK(_: *const Config) usize {
+            return 1;
+        }
+        pub fn swigluLimit(_: *const Config, _: u32) f32 {
+            return 7.0;
+        }
+        pub fn synthExpertSeed(buf: []u8, layer: u32, role: []const u8, gi: usize) ![]const u8 {
+            if (std.mem.eql(u8, role, "down")) return error.NoSpaceLeft;
+            return std.fmt.bufPrint(buf, "l{d}.{s}.g{d}", .{ layer, role, gi });
+        }
+    };
+    const W = StqWriter(DummyArch);
+    const cfg: DummyArch.Config = .{};
+    const opts: DummyArch.Options = .{};
+    var summary: DummyArch.Summary = .{};
+    var w: W = .{
+        .a = a,
+        .io = io,
+        .s = undefined,
+        .src = undefined,
+        .cfg = &cfg,
+        .opts = &opts,
+        .out = tmp.dir,
+        .entries = std.StringHashMap(DummyArch.Entry).init(a),
+        .pool = undefined,
+        .rounded = std.StringHashMap(Dense).init(a),
+        .summary = &summary,
+        .revision = "test",
+        .pair_major = true,
+    };
+    defer w.entries.deinit();
+    defer w.rounded.deinit();
+
+    var ids = [_]u32{0};
+    const classes = [_]convert.Class{.{ .gate_up = .{ .n = 32 }, .down = .{ .n = 32 }, .ids = &ids }};
+    // p==0 (gate) and p==1 (up) allocate SynthBanks; p==2 (down) fails in synthExpertSeed before SynthBank.init.
+    // testing.allocator asserts zero leaked bytes on exit.
+    try testing.expectError(error.NoSpaceLeft, w.writeExperts(0, &classes, "unused.safetensors"));
 }

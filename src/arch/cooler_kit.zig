@@ -130,6 +130,10 @@ pub fn UbenchMarks(comptime Spec: type) type {
             const m = st.model orelse return false;
             const own: ?Spec.Model.Lent = if (m.serves_requests and m.bound == null) m.lendOwn() else null;
             defer if (own) |l| l.end();
+            if (st.ubench_mark) |*old| {
+                m.dropMark(old);
+                st.ubench_mark = null;
+            }
             st.ubench_mark = try m.mark();
             return true;
         }
@@ -998,7 +1002,9 @@ pub fn CoolerDrafter(comptime Spec: type) type {
                 const m = @field(xfm.arch_state, arch_field).model orelse return;
                 const scope = m.enterForward(state_mod.requestOf(ctx));
                 defer scope.endForward();
+                const had_verify = m.req().verify != null;
                 state_mod.dropVerifyReq(m, m.req(), true);
+                if (!had_verify) m.reset();
                 ctx.cache.step = 0;
             }
 
@@ -1029,10 +1035,10 @@ pub fn CoolerDrafter(comptime Spec: type) type {
                 var done = r.verify.?;
                 r.verify = null;
                 if (done.mark) |*mk| m.dropMark(mk);
+                ctx.cache.step = r.pos;
                 if (comptime @hasDecl(Spec, "afterFinishVerify")) {
                     try Spec.afterFinishVerify(st, m, r, done.ids[0..keep]);
                 }
-                ctx.cache.step = r.pos;
             }
 
             pub fn widthExact(xfm: *Trunk) bool {
