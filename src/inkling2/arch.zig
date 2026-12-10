@@ -191,6 +191,8 @@ pub const State = struct {
     fed: std.ArrayList(u32) = .empty,
     /// Leading tokens of this request that matched the snapshot and are not run yet (see `forward`).
     pending: usize = 0,
+    /// Prompt tokens this request took from the snapshot instead of computing (`moduleReusedPrefix`).
+    reused: usize = 0,
     /// The last prompt's state after its prefill, its tokens and its last logits: a request whose prompt starts with
     /// those tokens (the next turn of a conversation) restores it and prefills only what is new.
     snap: ?forward_ops.GpuState = null,
@@ -322,6 +324,10 @@ pub fn resetCache(xfm: Model) !void {
     return xfm.resetTrunk();
 }
 
+pub fn moduleReusedPrefix(xfm: Model) usize {
+    return xfm.arch_state.inkling2.reused;
+}
+
 pub fn warmup(xfm: Model) !void {
     _ = xfm;
 }
@@ -348,6 +354,7 @@ pub fn forward(xfm: Model, ctx: *trunk.ForwardCtx, ids: mlx.mlx_array) !mlx.mlx_
         st.gpu = try forward_ops.GpuState.initState(xfm.allocator, rcfg);
         st.fed.clearRetainingCapacity();
         st.pending = 0;
+        st.reused = 0;
         if (st.mtp) |m| {
             m.dropSpec();
             try m.resetCtx(xfm.allocator);
@@ -500,6 +507,7 @@ fn specForward(xfm: Model, x: u32) !mlx.mlx_array {
 
 fn restoreSnap(xfm: Model) !void {
     const st = &xfm.arch_state.inkling2;
+    st.reused = st.snap_ids.items.len;
     const rcfg = st.rcfg orelse return error.Inkling2StateMissing;
     const fresh = try cloneState(xfm.allocator, rcfg, &st.snap.?);
     st.gpu.?.deinit(xfm.allocator);
