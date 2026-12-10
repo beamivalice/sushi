@@ -113,6 +113,9 @@ pub const GroupCache = struct {
     freq_ops: u32 = 0,
     freq_window: u32 = 256,
     tick: u64 = 0,
+    /// Number of slots whose `ages[slot]` carries `PROTECTED_BIT`. Maintained incrementally by `setAge`
+    /// so `rebalanceProtected` is an O(1) no-op whenever the protected tier fits `protectedCap(n)`.
+    protected_count: usize = 0,
 
     pub fn empty(allocator: std.mem.Allocator) GroupCache {
         return .{
@@ -171,6 +174,7 @@ pub const GroupCache = struct {
     pub fn reset(self: *GroupCache) void {
         self.tick = 0;
         self.freq_ops = 0;
+        self.protected_count = 0;
         @memset(self.expert_to_slot, -1);
         @memset(self.slot_to_expert, std.math.maxInt(u16));
         @memset(self.ages, 0);
@@ -212,7 +216,7 @@ pub const GroupCache = struct {
         if (old != std.math.maxInt(u16)) self.expert_to_slot[old] = -1;
         self.slot_to_expert[slot] = std.math.maxInt(u16);
         self.ready[slot] = false;
-        self.ages[slot] = 0;
+        self.setAge(slot, 0);
     }
 
     inline fn bumpFreq(self: *GroupCache, expert: u16, delta: u8) void {
@@ -234,14 +238,14 @@ pub const GroupCache = struct {
     }
 
     fn touchProbationary(self: *GroupCache, slot: u16) void {
-        self.ages[slot] = self.nextTick();
+        self.setAge(slot, self.nextTick());
     }
 
     /// Hot-path hit update: promotes slot to the SLRU protected tier (bit 63) and increments TinyLFU sketch.
     /// Mutates only `ages[slot]`, `tick`, and `freq[expert]` so `CacheUndo.touched` remains zero-allocation and exact.
     pub fn touchHit(self: *GroupCache, slot: u16) void {
         const t = self.nextTick();
-        self.ages[slot] = PROTECTED_BIT | t;
+        self.setAge(slot, PROTECTED_BIT | t);
         const expert = self.slot_to_expert[slot];
         if (expert != std.math.maxInt(u16)) self.bumpFreq(expert, 1);
     }
@@ -266,39 +270,109 @@ pub const GroupCache = struct {
         return if (n <= 1) 0 else @max(@as(usize, 1), (n * 4) / 5);
     }
 
+    /// The only writer of a slot's age word. Keeps `protected_count` in sync so the SLRU tier size is known
+    /// in O(1) instead of being recounted by a full scan.
+    inline fn setAge(self: *GroupCache, slot: u16, age: u64) void {
+        const was = (self.ages[slot] & PROTECTED_BIT) != 0;
+        const now = (age & PROTECTED_BIT) != 0;
+        if (was != now) self.protected_count = if (now) self.protected_count + 1 else self.protected_count - 1;
+        self.ages[slot] = age;
+    }
+
     inline fn isPinned(self: *const GroupCache, slot: usize, pinned_last: []const usize) bool {
         const e = self.slot_to_expert[slot];
         return e != std.math.maxInt(u16) and pinned_last[e] != std.math.maxInt(usize);
     }
 
+    inline fn slotFreq(self: *const GroupCache, slot: usize) u8 {
+        const e = self.slot_to_expert[slot];
+        return if (e < self.freq.len) self.freq[e] else 0;
+    }
+
+    /// The single demotion predicate, expressed as the historical "is `cand` a strictly better victim than
+    /// `best`" test: lower TinyLFU frequency wins, then lower raw age, and a candidate only displaces an
+    /// incumbent when strictly better, so equal `(freq, age)` keeps the lower slot index.
+    inline fn demoteBefore(cand_freq: u8, cand_age: u64, best_freq: u8, best_age: u64) bool {
+        return cand_freq < best_freq or (cand_freq == best_freq and cand_age < best_age);
+    }
+
+    /// Upper bound on the stack-collected demotion batch; beyond it the tier falls back to one-slot scans.
+    const DEMOTE_BATCH = 64;
+
+    /// One protected-tier demotion candidate. The tier demotes the `excess` smallest of these.
+    const DemoteKey = struct {
+        freq: u8,
+        age: u64,
+        slot: usize,
+
+        /// Lower TinyLFU frequency, then lower raw age, then lower slot index — the historical predicate, which
+        /// only lets a candidate displace an incumbent when strictly better.
+        fn betterThan(a: DemoteKey, b: DemoteKey) bool {
+            if (a.freq != b.freq) return a.freq < b.freq;
+            if (a.age != b.age) return a.age < b.age;
+            return a.slot < b.slot;
+        }
+    };
+
     /// Demotes lowest-frequency (tie-broken by oldest) unpinned protected slots to probationary until the
     /// protected tier fits within `protectedCap(n)` (or all remaining protected slots are pinned in this step).
+    ///
+    /// `protected_count <= cap` is the overwhelmingly common case and now costs a single comparison. When the
+    /// tier overflows, demotion keys are stable for the whole rebalance (clearing the tier bit changes neither
+    /// frequency nor raw age), so one ascending pass collects the exact same victims the old rescan-per-demotion
+    /// loop picked, instead of rescanning every slot for every demotion.
     fn rebalanceProtected(self: *GroupCache, pinned_last: []const usize) void {
         const n = self.slot_to_expert.len;
         const cap = protectedCap(n);
-        var n_prot: usize = 0;
-        for (self.ages) |a| {
-            if ((a & PROTECTED_BIT) != 0) n_prot += 1;
-        }
-        while (n_prot > cap) : (n_prot -= 1) {
-            var victim_slot: ?usize = null;
-            var victim_freq: u8 = std.math.maxInt(u8);
-            var victim_age: u64 = std.math.maxInt(u64);
-            for (self.ages, 0..) |a, i| {
-                if ((a & PROTECTED_BIT) == 0) continue;
+        const excess = self.protected_count -| cap;
+        if (excess == 0) return;
+        if (excess <= DEMOTE_BATCH) {
+            var batch: [DEMOTE_BATCH]DemoteKey = undefined;
+            var count: usize = 0;
+            for (0..n) |i| {
+                if ((self.ages[i] & PROTECTED_BIT) == 0) continue;
                 if (self.isPinned(i, pinned_last)) continue;
-                const e = self.slot_to_expert[i];
-                const f: u8 = if (e < self.freq.len) self.freq[e] else 0;
-                const raw = a & AGE_MASK;
-                if (victim_slot == null or f < victim_freq or (f == victim_freq and raw < victim_age)) {
-                    victim_freq = f;
-                    victim_age = raw;
-                    victim_slot = i;
+                const key = DemoteKey{ .freq = self.slotFreq(i), .age = self.ages[i] & AGE_MASK, .slot = i };
+                if (count == excess and !DemoteKey.betterThan(key, batch[excess - 1])) continue;
+                var j: usize = @min(count, excess - 1);
+                while (j > 0 and DemoteKey.betterThan(key, batch[j - 1])) : (j -= 1) {}
+                if (count < excess) {
+                    std.mem.copyBackwards(DemoteKey, batch[j + 1 .. count + 1], batch[j..count]);
+                    count += 1;
+                } else {
+                    std.mem.copyBackwards(DemoteKey, batch[j + 1 .. excess], batch[j .. excess - 1]);
                 }
+                batch[j] = key;
             }
-            const vs = victim_slot orelse break;
-            self.ages[vs] &= AGE_MASK;
+            for (batch[0..count]) |key| self.setAge(@intCast(key.slot), self.ages[key.slot] & AGE_MASK);
+            return;
         }
+        // More excess than the stack batch can hold: demote one slot at a time. Each demotion clears the tier bit,
+        // so `protected_count` strictly decreases and the loop terminates.
+        while (self.protected_count > cap) {
+            const demoted = self.scanDemotion(pinned_last) orelse return;
+            self.setAge(@intCast(demoted), self.ages[demoted] & AGE_MASK);
+        }
+    }
+
+    /// Full rescan of the protected tier for its single worst unpinned slot; only used when the excess exceeds
+    /// `DEMOTE_BATCH`, so the hot path never pays for it.
+    fn scanDemotion(self: *const GroupCache, pinned_last: []const usize) ?usize {
+        var victim_slot: ?usize = null;
+        var victim_freq: u8 = std.math.maxInt(u8);
+        var victim_age: u64 = std.math.maxInt(u64);
+        for (self.ages, 0..) |age, i| {
+            if ((age & PROTECTED_BIT) == 0) continue;
+            if (self.isPinned(i, pinned_last)) continue;
+            const f = self.slotFreq(i);
+            const raw = age & AGE_MASK;
+            if (victim_slot == null or demoteBefore(f, raw, victim_freq, victim_age)) {
+                victim_freq = f;
+                victim_age = raw;
+                victim_slot = i;
+            }
+        }
+        return victim_slot;
     }
 
     /// Picks the lowest-`(freq, age)` unpinned probationary victim (falling back to unpinned protected only if
@@ -315,17 +389,16 @@ pub const GroupCache = struct {
         for (0..n) |i| {
             if (self.isPinned(i, pinned_last)) continue;
             if (skip_unready and !self.ready[i]) continue;
-            const e = self.slot_to_expert[i];
-            const f: u8 = if (e < self.freq.len) self.freq[e] else 0;
+            const f = self.slotFreq(i);
             const raw = self.ages[i] & AGE_MASK;
             if ((self.ages[i] & PROTECTED_BIT) == 0) {
-                if (best_prob == null or f < best_prob_freq or (f == best_prob_freq and raw < best_prob_age)) {
+                if (best_prob == null or demoteBefore(f, raw, best_prob_freq, best_prob_age)) {
                     best_prob = @intCast(i);
                     best_prob_freq = f;
                     best_prob_age = raw;
                 }
             } else {
-                if (best_prot == null or f < best_prot_freq or (f == best_prot_freq and raw < best_prot_age)) {
+                if (best_prot == null or demoteBefore(f, raw, best_prot_freq, best_prot_age)) {
                     best_prot = @intCast(i);
                     best_prot_freq = f;
                     best_prot_age = raw;
@@ -398,7 +471,7 @@ pub const GroupCache = struct {
         self.ready[slot] = false;
         if (lru_tail) {
             // Speculative prefetches enter at the probationary LRU tail so unused mispredictions are evicted first.
-            self.ages[slot] = 1;
+            self.setAge(slot, 1);
         } else {
             self.touchProbationary(slot);
         }
@@ -688,6 +761,10 @@ pub const CacheSnapshot = struct {
         @memcpy(cache.freq, self.freq);
         cache.freq_ops = self.freq_ops;
         cache.tick = self.tick;
+        cache.protected_count = 0;
+        for (cache.ages) |age| {
+            if ((age & GroupCache.PROTECTED_BIT) != 0) cache.protected_count += 1;
+        }
     }
 
     pub fn deinit(self: *CacheSnapshot, allocator: std.mem.Allocator) void {
@@ -733,7 +810,9 @@ pub const CacheUndo = union(enum) {
     pub fn restore(self: *const CacheUndo, aged: []const AgedSlot, cache: *GroupCache) void {
         switch (self.*) {
             .touched => |t| {
-                for (aged[t.first..t.end]) |entry| cache.ages[entry.slot] = entry.age;
+                // Via `setAge`: a hit may have promoted the slot to the protected tier, so restoring the logged
+                // age word must also roll `protected_count` back (a duplicate expert writes the same age twice).
+                for (aged[t.first..t.end]) |entry| cache.setAge(entry.slot, entry.age);
                 cache.tick = t.tick;
             },
             .full => |*snapshot| snapshot.restore(cache),
@@ -811,6 +890,77 @@ fn expectCacheIs(want: *const CacheSnapshot, cache: *const GroupCache) !void {
     try t.expectEqualSlices(u64, want.ages, cache.ages);
     try t.expectEqualSlices(bool, want.ready, cache.ready);
     try t.expectEqual(want.tick, cache.tick);
+    // Every observation of a cache is also a check that the O(1) tier counter still mirrors the age words.
+    try expectProtectedCountMatchesScan(cache);
+}
+
+/// The O(1) `protected_count` mirror must equal a fresh full scan of `PROTECTED_BIT` at every observation point.
+fn expectProtectedCountMatchesScan(cache: *const GroupCache) !void {
+    var scanned: usize = 0;
+    for (cache.ages) |age| {
+        if ((age & GroupCache.PROTECTED_BIT) != 0) scanned += 1;
+    }
+    try std.testing.expectEqual(scanned, cache.protected_count);
+}
+
+/// Reference implementation of the pre-optimization `rebalanceProtected`: recount the tier from scratch and
+/// rescan all slots for every single demotion. Used as the oracle for exact-equivalence tests.
+fn rebalanceProtectedScanOracle(cache: *GroupCache, pinned_last: []const usize) void {
+    const n = cache.slot_to_expert.len;
+    const cap = GroupCache.protectedCap(n);
+    var n_prot: usize = 0;
+    for (cache.ages) |age| {
+        if ((age & GroupCache.PROTECTED_BIT) != 0) n_prot += 1;
+    }
+    while (n_prot > cap) : (n_prot -= 1) {
+        var victim_slot: ?usize = null;
+        var victim_freq: u8 = std.math.maxInt(u8);
+        var victim_age: u64 = std.math.maxInt(u64);
+        for (cache.ages, 0..) |age, i| {
+            if ((age & GroupCache.PROTECTED_BIT) == 0) continue;
+            if (cache.isPinned(i, pinned_last)) continue;
+            const f = cache.slotFreq(i);
+            const raw = age & GroupCache.AGE_MASK;
+            if (victim_slot == null or f < victim_freq or (f == victim_freq and raw < victim_age)) {
+                victim_freq = f;
+                victim_age = raw;
+                victim_slot = i;
+            }
+        }
+        const slot = victim_slot orelse break;
+        cache.setAge(@intCast(slot), cache.ages[slot] & GroupCache.AGE_MASK);
+    }
+}
+
+/// Reference implementation of `pickProbationaryVictim` kept byte-for-byte equivalent to the hot path's predicate.
+fn pickVictimScanOracle(cache: *const GroupCache, pinned_last: []const usize, skip_unready: bool) ?u16 {
+    var best_prob: ?u16 = null;
+    var best_prob_freq: u8 = std.math.maxInt(u8);
+    var best_prob_age: u64 = std.math.maxInt(u64);
+    var best_prot: ?u16 = null;
+    var best_prot_freq: u8 = std.math.maxInt(u8);
+    var best_prot_age: u64 = std.math.maxInt(u64);
+    for (0..cache.slot_to_expert.len) |i| {
+        if (cache.isPinned(i, pinned_last)) continue;
+        if (skip_unready and !cache.ready[i]) continue;
+        const f = cache.slotFreq(i);
+        const raw = cache.ages[i] & GroupCache.AGE_MASK;
+        if ((cache.ages[i] & GroupCache.PROTECTED_BIT) == 0) {
+            if (best_prob == null or f < best_prob_freq or (f == best_prob_freq and raw < best_prob_age)) {
+                best_prob = @intCast(i);
+                best_prob_freq = f;
+                best_prob_age = raw;
+            }
+        } else {
+            if (best_prot == null or f < best_prot_freq or (f == best_prot_freq and raw < best_prot_age)) {
+                best_prot = @intCast(i);
+                best_prot_freq = f;
+                best_prot_age = raw;
+            }
+        }
+    }
+    if (best_prob) |s| return s;
+    return best_prot;
 }
 
 test "expert stream group exact LRU matches replay counts" {
@@ -2143,8 +2293,10 @@ test "C4 regression: GroupCache never evicts or aliases current-step hits or adm
         cache.freq[0] = 1;
         cache.freq[1] = 10;
         cache.freq[2] = 10;
-        cache.ages[@intCast(cache.expert_to_slot[1])] |= GroupCache.PROTECTED_BIT;
-        cache.ages[@intCast(cache.expert_to_slot[2])] |= GroupCache.PROTECTED_BIT;
+        for ([_]u16{ 1, 2 }) |expert| {
+            const slot = cache.expert_to_slot[expert];
+            cache.setAge(@intCast(slot), cache.ages[@intCast(slot)] | GroupCache.PROTECTED_BIT);
+        }
         try scratch.begin(t.allocator, 5, 8);
         const rw = try cache.resolveInto(&scratch, &.{ 0, 5, 6, 7, 3 }, false);
         try assertBindingInvariants(&cache, rw.bindings);
@@ -2159,9 +2311,9 @@ test "C4 regression: GroupCache never evicts or aliases current-step hits or adm
         for (init_r.bindings) |b| pf_cache.markReady(b.slot.?);
         scratch.end();
         // Make slot holding 0 oldest probationary, slots 1 & 2 protected.
-        pf_cache.ages[@intCast(pf_cache.expert_to_slot[0])] = 1;
-        pf_cache.ages[@intCast(pf_cache.expert_to_slot[1])] = GroupCache.PROTECTED_BIT | 100;
-        pf_cache.ages[@intCast(pf_cache.expert_to_slot[2])] = GroupCache.PROTECTED_BIT | 100;
+        pf_cache.setAge(@intCast(pf_cache.expert_to_slot[0]), 1);
+        pf_cache.setAge(@intCast(pf_cache.expert_to_slot[1]), GroupCache.PROTECTED_BIT | 100);
+        pf_cache.setAge(@intCast(pf_cache.expert_to_slot[2]), GroupCache.PROTECTED_BIT | 100);
         // Prefetch {5, 0}: 5 misses BEFORE 0 is visited; 0 is a current-batch hit so 5 must NOT evict 0!
         var pfr = try pf_cache.resolvePrefetch(t.allocator, &.{ 5, 0 });
         defer pfr.deinit(t.allocator);
@@ -2205,6 +2357,254 @@ test "C4 regression: GroupCache never evicts or aliases current-step hits or adm
                 for (r.bindings) |b| if (!b.hit) if (b.slot) |sl| cache.markReady(sl);
                 scratch.end();
             }
+        }
+    }
+}
+
+test "C3.2: protected_count tracks every tier flip across touchHit, evict, reset, install, and restore" {
+    const t = std.testing;
+    var cache = try GroupCache.init(t.allocator, 4, 8);
+    defer cache.deinit();
+    try t.expectEqual(@as(usize, 0), cache.protected_count);
+    try expectProtectedCountMatchesScan(&cache);
+
+    var scratch: RouteScratch = .{};
+    defer scratch.deinit(t.allocator);
+    try scratch.begin(t.allocator, 4, 8);
+    const r = try cache.resolveInto(&scratch, &.{ 0, 1, 2, 3 }, false);
+    for (r.bindings) |b| cache.markReady(b.slot.?);
+    scratch.end();
+    try t.expectEqual(@as(usize, 0), cache.protected_count);
+    try expectProtectedCountMatchesScan(&cache);
+
+    // A hit promotes the slot; a repeat hit keeps it protected (no double count).
+    for ([_]u16{ 0, 0, 1 }) |expert| {
+        try scratch.begin(t.allocator, 1, 8);
+        const hit = try cache.resolveInto(&scratch, &.{expert}, false);
+        try t.expectEqual(@as(usize, 1), hit.hits);
+        scratch.end();
+        try expectProtectedCountMatchesScan(&cache);
+    }
+    try t.expectEqual(@as(usize, 2), cache.protected_count);
+
+    // Evicting a protected slot drops the count; evicting an empty slot is a no-op.
+    const prot_slot: u16 = @intCast(cache.expert_to_slot[1]);
+    cache.evict(prot_slot);
+    try t.expectEqual(@as(usize, 1), cache.protected_count);
+    try expectProtectedCountMatchesScan(&cache);
+    cache.evict(prot_slot);
+    try t.expectEqual(@as(usize, 1), cache.protected_count);
+    try expectProtectedCountMatchesScan(&cache);
+
+    // A snapshot round-trip rebuilds the mirror from the restored ages.
+    var snap = try CacheSnapshot.take(t.allocator, &cache);
+    defer snap.deinit(t.allocator);
+    try scratch.begin(t.allocator, 1, 8);
+    const back = try cache.resolveInto(&scratch, &.{2}, false);
+    try t.expectEqual(@as(usize, 1), back.hits);
+    scratch.end();
+    try t.expectEqual(@as(usize, 2), cache.protected_count);
+    snap.restore(&cache);
+    try t.expectEqual(@as(usize, 1), cache.protected_count);
+    try expectProtectedCountMatchesScan(&cache);
+
+    // reset zeroes the mirror along with every age word.
+    cache.reset();
+    try t.expectEqual(@as(usize, 0), cache.protected_count);
+    try expectProtectedCountMatchesScan(&cache);
+}
+
+test "C3.2: rebalanceProtected matches the rescan-per-demotion oracle for k > 1 and honors pinned slots" {
+    const t = std.testing;
+    const capacity: usize = 8;
+    const cap = GroupCache.protectedCap(capacity);
+    try t.expectEqual(@as(usize, 6), cap);
+
+    var prng = std.Random.DefaultPrng.init(0xC32_C0DE);
+    const rng = prng.random();
+    var ages: [capacity]u64 = undefined;
+    var pinned_last: [capacity + 4]usize = undefined;
+
+    // `slots * 6` random layouts: distinct `(freq, age)` pairs, ties on both keys, and pinned subsets so the
+    // incremental cursor has to reproduce the oracle's lowest-`(freq, age)`, lowest-index choice every time.
+    for (0..96) |case| {
+        var cache = try GroupCache.init(t.allocator, capacity, capacity + 4);
+        defer cache.deinit();
+
+        for (&ages, 0..) |*age, slot| {
+            const protected = case % 3 != 0 or slot % 2 == 0;
+            const raw = rng.uintLessThan(u64, 4) + 1; // coarse ages force frequent ties
+            age.* = if (protected) GroupCache.PROTECTED_BIT | raw else raw;
+        }
+        @memcpy(cache.ages, &ages);
+        for (cache.ages) |age| {
+            if ((age & GroupCache.PROTECTED_BIT) != 0) cache.protected_count += 1;
+        }
+        try expectProtectedCountMatchesScan(&cache);
+
+        // Fill slots with experts (frequency lookup goes through `slot_to_expert`), leave slot 0 expertless.
+        for (cache.slot_to_expert, 0..) |*e, slot| e.* = if (slot == 0) std.math.maxInt(u16) else @intCast(slot);
+        for (cache.freq) |*f| f.* = @intCast(rng.uintLessThan(u8, 4));
+        for (&pinned_last) |*p| p.* = std.math.maxInt(usize);
+        for (1..capacity) |slot| {
+            if (rng.boolean() and case % 2 == 0) pinned_last[slot] = slot;
+        }
+
+        const before = cache.protected_count;
+        rebalanceProtectedScanOracle(&cache, &pinned_last);
+        var want = try CacheSnapshot.take(t.allocator, &cache);
+        defer want.deinit(t.allocator);
+        const want_count = cache.protected_count;
+
+        // Replay the same layout against the incremental implementation.
+        @memcpy(cache.ages, &ages);
+        cache.protected_count = before;
+        cache.rebalanceProtected(&pinned_last);
+        try expectCacheIs(&want, &cache);
+        try t.expectEqual(want_count, cache.protected_count);
+        try expectProtectedCountMatchesScan(&cache);
+    }
+}
+
+test "C3.2: rebalanceProtected matches the oracle when the excess exceeds DEMOTE_BATCH" {
+    const t = std.testing;
+    const capacity: usize = 400;
+    const cap = GroupCache.protectedCap(capacity);
+    try t.expect(capacity - cap > GroupCache.DEMOTE_BATCH);
+
+    var prng = std.Random.DefaultPrng.init(0xC32_BA7C);
+    const rng = prng.random();
+    var pinned_last: [capacity + 4]usize = undefined;
+
+    for (0..8) |case| {
+        var cache = try GroupCache.init(t.allocator, capacity, capacity + 4);
+        defer cache.deinit();
+        // Every slot protected with coarse ages (ties on both keys), a few pinned slots in the odd cases.
+        for (cache.ages) |*age| age.* = GroupCache.PROTECTED_BIT | (rng.uintLessThan(u64, 6) + 1);
+        cache.protected_count = capacity;
+        for (cache.slot_to_expert, 0..) |*e, slot| e.* = @intCast(slot);
+        for (cache.freq) |*f| f.* = @intCast(rng.uintLessThan(u8, 4));
+        for (&pinned_last) |*p| p.* = std.math.maxInt(usize);
+        if (case % 2 == 1) {
+            for (0..capacity) |slot| {
+                if (rng.uintLessThan(u8, 8) == 0) pinned_last[slot] = slot;
+            }
+        }
+        try expectProtectedCountMatchesScan(&cache);
+
+        const ages = try t.allocator.dupe(u64, cache.ages);
+        defer t.allocator.free(ages);
+        rebalanceProtectedScanOracle(&cache, &pinned_last);
+        var want = try CacheSnapshot.take(t.allocator, &cache);
+        defer want.deinit(t.allocator);
+        const want_count = cache.protected_count;
+
+        @memcpy(cache.ages, ages);
+        cache.protected_count = capacity;
+        cache.rebalanceProtected(&pinned_last);
+        try expectCacheIs(&want, &cache);
+        try t.expectEqual(want_count, cache.protected_count);
+    }
+}
+
+test "C3.2: rebalanceProtected is an O(1) no-op when the tier fits and still demotes all excess slots" {
+    const t = std.testing;
+    var cache = try GroupCache.init(t.allocator, 8, 8);
+    defer cache.deinit();
+    var scratch: RouteScratch = .{};
+    defer scratch.deinit(t.allocator);
+    try scratch.begin(t.allocator, 8, 8);
+    const r = try cache.resolveInto(&scratch, &.{ 0, 1, 2, 3, 4, 5, 6, 7 }, false);
+    for (r.bindings) |b| cache.markReady(b.slot.?);
+    scratch.end();
+
+    // Every slot protected: 8 > cap(8) == 6, so exactly two demotions happen.
+    for (cache.ages) |*age| age.* |= GroupCache.PROTECTED_BIT;
+    cache.protected_count = 8;
+    try expectProtectedCountMatchesScan(&cache);
+    var no_pins: [8]usize = undefined;
+    for (&no_pins) |*p| p.* = std.math.maxInt(usize);
+    var all_protected: [8]u64 = undefined;
+    @memcpy(&all_protected, cache.ages);
+    rebalanceProtectedScanOracle(&cache, &no_pins);
+    var want = try CacheSnapshot.take(t.allocator, &cache);
+    defer want.deinit(t.allocator);
+    try t.expectEqual(GroupCache.protectedCap(8), cache.protected_count);
+    // The oracle demoted `cache` in place: put the over-full tier back so the incremental path has excess to demote.
+    @memcpy(cache.ages, &all_protected);
+    cache.protected_count = 8;
+    try expectProtectedCountMatchesScan(&cache);
+    cache.rebalanceProtected(&no_pins);
+    try expectCacheIs(&want, &cache);
+    try t.expectEqual(GroupCache.protectedCap(8), cache.protected_count);
+
+    // Tier already at capacity: the second call must not touch a single age word.
+    var quiet = try CacheSnapshot.take(t.allocator, &cache);
+    defer quiet.deinit(t.allocator);
+    cache.rebalanceProtected(&no_pins);
+    try expectCacheIs(&quiet, &cache);
+
+    // All protected slots pinned: the tier stays over capacity and nothing is demoted.
+    for (cache.ages) |*age| age.* |= GroupCache.PROTECTED_BIT;
+    cache.protected_count = 8;
+    var pinned: [8]usize = undefined;
+    for (&pinned) |*p| p.* = 0;
+    var frozen = try CacheSnapshot.take(t.allocator, &cache);
+    defer frozen.deinit(t.allocator);
+    cache.rebalanceProtected(&pinned);
+    try expectCacheIs(&frozen, &cache);
+    try expectProtectedCountMatchesScan(&cache);
+}
+
+test "C3.2: pickProbationaryVictim keeps exact lowest-(freq, age) and lowest-index tie-breaking" {
+    const t = std.testing;
+    const capacity: usize = 6;
+
+    // Hand-built layouts covering every branch: probationary beats protected, freq beats age, age breaks a
+    // freq tie, a full `(freq, age)` tie keeps the lower slot index, and skip_unready removes candidates.
+    const Case = struct {
+        ages: [capacity]u64,
+        freqs: [capacity + 2]u8,
+        pinned: [capacity + 2]usize,
+        ready: [capacity]bool,
+        skip_unready: bool,
+    };
+    const P = GroupCache.PROTECTED_BIT;
+    const no_pin = std.math.maxInt(usize);
+    const cases = [_]Case{
+        // Probationary wins on age even though a protected slot has the same freq.
+        .{ .ages = .{ 5, P | 9, 3, P | 1, 7, P | 2 }, .freqs = .{ 4, 4, 4, 4, 4, 4, 4, 4 }, .pinned = .{ no_pin, no_pin, no_pin, no_pin, no_pin, no_pin, no_pin, no_pin }, .ready = .{ true, true, true, true, true, true }, .skip_unready = false },
+        // Lowest freq wins over a younger age; slot 2 holds freq 0 with the oldest age.
+        .{ .ages = .{ 1, 2, 9, 3, 4, 5 }, .freqs = .{ 3, 2, 0, 5, 6, 7, 8, 9 }, .pinned = .{ no_pin, no_pin, no_pin, no_pin, no_pin, no_pin, no_pin, no_pin }, .ready = .{ true, true, true, true, true, true }, .skip_unready = false },
+        // Full tie on (freq, age): lowest slot index wins.
+        .{ .ages = .{ 4, 4, 4, 4, 4, 4 }, .freqs = .{ 2, 2, 2, 2, 2, 2, 2, 2 }, .pinned = .{ no_pin, no_pin, no_pin, no_pin, no_pin, no_pin, no_pin, no_pin }, .ready = .{ true, true, true, true, true, true }, .skip_unready = false },
+        // Slot 0 pinned, so the tie moves to slot 1; slot 3 pinned as well.
+        .{ .ages = .{ 4, 4, 4, 4, 4, 4 }, .freqs = .{ 2, 2, 2, 2, 2, 2, 2, 2 }, .pinned = .{ 0, no_pin, no_pin, 0, no_pin, no_pin, no_pin, no_pin }, .ready = .{ true, true, true, true, true, true }, .skip_unready = false },
+        // skip_unready prunes slot 0 and slot 2, promoting slot 4.
+        .{ .ages = .{ 1, 2, 3, 4, 5, 6 }, .freqs = .{ 1, 1, 1, 1, 1, 1, 1, 1 }, .pinned = .{ no_pin, no_pin, no_pin, no_pin, no_pin, no_pin, no_pin, no_pin }, .ready = .{ false, true, false, true, true, true }, .skip_unready = true },
+        // Only protected candidates remain: the protected tier is chosen as the fallback.
+        .{ .ages = .{ P | 2, P | 1, P | 9, P | 3, P | 4, P | 5 }, .freqs = .{ 1, 0, 9, 9, 9, 9, 9, 9 }, .pinned = .{ no_pin, no_pin, no_pin, no_pin, no_pin, no_pin, no_pin, no_pin }, .ready = .{ true, true, true, true, true, true }, .skip_unready = false },
+    };
+
+    for (cases) |case| {
+        var cache = try GroupCache.init(t.allocator, capacity, capacity + 2);
+        defer cache.deinit();
+        @memcpy(cache.ages, &case.ages);
+        @memcpy(cache.freq, &case.freqs);
+        @memcpy(cache.ready, &case.ready);
+        for (cache.slot_to_expert, 0..) |*e, slot| e.* = @intCast(slot);
+        cache.protected_count = 0;
+        for (cache.ages) |age| {
+            if ((age & P) != 0) cache.protected_count += 1;
+        }
+        try expectProtectedCountMatchesScan(&cache);
+
+        const got = cache.pickProbationaryVictim(&case.pinned, case.skip_unready);
+        const want = pickVictimScanOracle(&cache, &case.pinned, case.skip_unready);
+        try t.expectEqual(want, if (got) |c| c.slot else null);
+        if (got) |c| {
+            try t.expectEqual((case.ages[c.slot] & P) != 0, c.protected);
+            try t.expectEqual(case.freqs[c.slot], c.freq);
         }
     }
 }

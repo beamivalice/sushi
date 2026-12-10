@@ -50,6 +50,7 @@ fn resetGroupCache(c: *expert_cache.GroupCache) void {
     @memset(c.ready, false);
     @memset(c.swap_starved, 0);
     c.tick = 0;
+    c.protected_count = 0;
 }
 
 fn resetEngineCaches(engine: *expert_stream.Engine) void {
