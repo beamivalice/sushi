@@ -1992,7 +1992,7 @@ pub const NativeWorker = struct {
                             self.mailbox_mu.unlock(self.io);
                             break;
                         }
-                        const steer_item = self.steer_queue.popFront();
+                        const steer_item = self.steer_queue.popFront().?;
                         self.mailbox_mu.unlock(self.io);
                         steered_any = true;
                         if (steer_item.board_seq) |bs| self.recordDeliveredBoardSeq(bs, steer_item.board_clear_gen);
@@ -2086,7 +2086,7 @@ pub const NativeWorker = struct {
                     if (can_continue) self.tel.turn_budget = next_budget;
                     self.tel.mu.unlock(self.io);
                     if (can_continue) {
-                        const sm = self.steer_queue.popFront();
+                        const sm = self.steer_queue.popFront().?;
                         self.mailbox_mu.unlock(self.io);
                         if (sm.board_seq) |bs| self.recordDeliveredBoardSeq(bs, sm.board_clear_gen);
                         history.append(a, .{ .user = sm.text }) catch a.free(sm.text);
@@ -2097,7 +2097,7 @@ pub const NativeWorker = struct {
                     continue;
                 }
                 if (self.follow_up_queue.len > 0) {
-                    const fm = self.follow_up_queue.popFront();
+                    const fm = self.follow_up_queue.popFront().?;
                     self.tel.mu.lockUncancelable(self.io);
                     self.tel.burst_turns = 0;
                     self.tel.turn_budget = self.max_turns;

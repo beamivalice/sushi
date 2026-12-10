@@ -559,7 +559,7 @@ pub const Board = struct {
 
     /// Caller holds `mu`. True when some message after `since` matches `mention` (any message
     /// when `mention` is null).
-    fn hasMatchingAfterLocked(self: *Board, since: u64, mention: ?[]const u8) bool {
+    pub fn hasMatchingAfterLocked(self: *Board, since: u64, mention: ?[]const u8) bool {
         var i = self.firstIndexAfterLocked(since);
         while (i < self.messages.len) : (i += 1) {
             const m = self.messages.at(i);
@@ -577,7 +577,7 @@ pub const Board = struct {
     /// position is a plain O(1) subtraction. The binary-search fallback keeps the lookup correct
     /// even if a future edit ever introduces a gap.
     pub fn firstIndexAfterLocked(self: *const Board, since_seq: u64) usize {
-        const front_seq = self.messages.front() orelse return 0;
+        const front_seq = (self.messages.front() orelse return 0).seq;
         if (since_seq < front_seq) return 0;
         const delta = since_seq - front_seq;
         if (delta >= self.messages.len) return self.messages.len;
