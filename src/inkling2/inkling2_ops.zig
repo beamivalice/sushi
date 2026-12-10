@@ -849,17 +849,111 @@ test "inkling2_ops: softcapSwiGLU matches ref_ops" {
     try expectClose(ref_out, (mlx.mlx_array_data_float32(r) orelse return error.HostRead)[0..n]);
 }
 
+/// Salidas de `route`: `picks [T, k]` u32 y `weights [T, k]` f32, propiedad de `ops`.
+const Routed = struct { picks: Arr, weights: Arr };
+
+/// Kernel Metal fusionado de bloques cortos (`1 <= T <= 16`): todo lo que sigue al matmul en un
+/// solo dispatch — `scores = sigmoid(logits)`, `key = scores + bias`, los `top_k` de mayor `key`
+/// (desempate: índice menor primero, igual que el argsort de MLX), `w = scores[picks] / (sum + 1e-20) * scale`.
+/// Salidas `picks [T, k]` u32 y `weights [T, k]` f32; `logits` y `bias` ya contiguos `.float32`,
+/// con `E`, `K`, `TG` y `scale` (en bits) como template args. Un threadgroup por fila: cada hilo
+/// saca el score de sus expertos, los rankea contando cuántos le ganan (mayor key, o igual con
+/// índice menor) y escribe sus picks y pesos.
+const ROUTE_DECODE_SOURCE: [:0]const u8 =
+    \\const int tid = thread_position_in_threadgroup.x;
+    \\const int row = threadgroup_position_in_grid.x;
+    \\const float scale = as_type<float>(SCALE_BITS);
+    \\threadgroup float sc[E];
+    \\threadgroup float ky[E];
+    \\threadgroup uint pk[K];
+    \\const size_t base = size_t(row) * E;
+    \\for (int j = tid; j < E; j += TG) {
+    \\  const float s = 1.0f / (1.0f + exp(-logits[base + j]));
+    \\  sc[j] = s;
+    \\  ky[j] = s + bias[j];
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\for (int j = tid; j < E; j += TG) {
+    \\  int rank = 0;
+    \\  for (int f = 0; f < E; ++f) {
+    \\    if (f != j && (ky[f] > ky[j] || (ky[f] == ky[j] && f < j))) ++rank;
+    \\  }
+    \\  if (rank < K) pk[rank] = uint(j);
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\float sum = 0.0f;
+    \\for (int i = 0; i < K; ++i) sum += sc[pk[i]];
+    \\sum += 1e-20f;
+    \\for (int i = tid; i < K; i += TG) {
+    \\  picks[size_t(row) * K + i] = pk[i];
+    \\  weights[size_t(row) * K + i] = sc[pk[i]] / sum * scale;
+    \\}
+;
+
+var route_decode_def = metal_def.Def{
+    .name = "inkling2_route_decode",
+    .ins = &.{ "logits", "bias" },
+    .outs = &.{ "picks", "weights" },
+    .source = ROUTE_DECODE_SOURCE,
+};
+
+/// `route` por el kernel fusionado (`1 <= T <= 16`, ya validadas las formas): el matmul
+/// `logits = x @ router^T` queda como está y todo lo demás sale de un solo dispatch.
+fn routeKernel(ops: *Ops, x: Arr, router: Arr, bias: Arr, top_k: c_int, scale: f32) !Routed {
+    const xs = mlx.getShape(x);
+    const rs = mlx.getShape(router);
+    const t: c_int = xs[0];
+    const e: c_int = rs[0];
+    const logits = try ops.binary(.mm, x, try ops.transpose(router, &[_]c_int{ 1, 0 }));
+    const l32 = try ops.contiguous(try ops.cast(logits, .float32));
+    const b32 = try ops.contiguous(try ops.cast(bias, .float32));
+    const tg: usize = @min((@as(usize, @intCast(e)) + 31) / 32 * 32, 1024);
+    const shape_out = [_]c_int{ t, top_k };
+    const ints = [_]metal_def.Tmpl{
+        .{ .name = "E", .v = e },
+        .{ .name = "K", .v = top_k },
+        .{ .name = "TG", .v = @intCast(tg) },
+        .{ .name = "SCALE_BITS", .v = @as(c_int, @bitCast(scale)) },
+    };
+    var result: [2]Arr = undefined;
+    try metal_def.launch(
+        ops.s,
+        &route_decode_def,
+        &.{ l32, b32 },
+        &.{
+            .{ .shape = &shape_out, .dt = .uint32 },
+            .{ .shape = &shape_out, .dt = .float32 },
+        },
+        // El `grid` de MLX es en HILOS (dispatch_threads), no en threadgroups: T grupos de TG.
+        .{ @as(usize, @intCast(t)) * tg, 1, 1 },
+        .{ tg, 1, 1 },
+        &ints,
+        &.{},
+        &result,
+    );
+    return .{ .picks = try ops.own(result[0]), .weights = try ops.own(result[1]) };
+}
+
 /// `ref_ops.route` for a sequence: `scores = sigmoid(x @ router^T)` (`x` `[T, H]`, `router`
 /// `[E, H]`), the top-`k` experts picked by `scores + bias` (ties: lower index first, output
 /// sorted by descending key), and the weights from the unbiased scores over their sum plus
-/// 1e-20, times `scale`. Ops only: an arch never reaches into another arch's folder.
+/// 1e-20, times `scale`. Bloques cortos (`1 <= T <= 16`, `E <= 2048`) van por el kernel Metal
+/// fusionado (`routeKernel`); con más filas, la ruta de ops (`routeOps`). An arch never reaches
+/// into another arch's folder.
 /// The returned `picks` `[T, k]` u32 and `weights` `[T, k]` f32 are owned by `ops`.
-pub fn route(ops: *Ops, x: Arr, router: Arr, bias: Arr, top_k: c_int, scale: f32) !struct { picks: Arr, weights: Arr } {
+pub fn route(ops: *Ops, x: Arr, router: Arr, bias: Arr, top_k: c_int, scale: f32) !Routed {
     const xs = mlx.getShape(x);
     const rs = mlx.getShape(router);
     const bs = mlx.getShape(bias);
     if (xs.len != 2 or rs.len != 2 or bs.len != 1) return error.ShapeMismatch;
     if (xs[1] != rs[1] or rs[0] != bs[0] or top_k < 1 or top_k > rs[0]) return error.ShapeMismatch;
+    // El kernel guarda `sc`/`ky` de E floats en threadgroup memory: E <= 2048 cabe con margen.
+    if (xs[0] >= 1 and xs[0] <= 16 and rs[0] <= 2048) return routeKernel(ops, x, router, bias, top_k, scale);
+    return routeOps(ops, x, router, bias, top_k, scale);
+}
+
+/// La ruta de ops MLX de `route` (cualquier T), ya validadas las formas.
+fn routeOps(ops: *Ops, x: Arr, router: Arr, bias: Arr, top_k: c_int, scale: f32) !Routed {
     const logits = try ops.binary(.mm, x, try ops.transpose(router, &[_]c_int{ 1, 0 }));
     const scores = try ops.unary(.sigmoid, logits);
     // Descending key: argsort the negated key (MLX's sort keeps equal keys in index order).
@@ -911,6 +1005,62 @@ test "inkling2_ops: route matches ref_ops per row" {
     }
     try testing.expectEqualSlices(u32, ref_idx, got_idx);
     try expectClose(ref_w, got_w);
+}
+
+test "inkling2_ops: route decode kernel matches the ops route, T=1,5,16, 128 experts k=8, ties by lower index" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    const a = testing.allocator;
+    var ops = Ops{ .s = s };
+    defer ops.deinit();
+    const hidden: usize = 2304;
+    const experts: usize = 128;
+    const top_k: c_int = 8;
+    const kt: usize = @intCast(top_k);
+    const scale: f32 = 2.5;
+    const router = try gpuRand(a, experts * hidden, 72);
+    defer a.free(router);
+    const bias = try gpuRand(a, experts, 73);
+    defer a.free(bias);
+    // Empate forzado: los expertos 10 y 77 comparten fila de router y sesgo, así sus `key` son
+    // idénticos y el orden debe quedar por índice menor (10 antes que 77), como el argsort de MLX.
+    @memcpy(router[77 * hidden ..][0..hidden], router[10 * hidden ..][0..hidden]);
+    bias[10] = 5.0;
+    bias[77] = 5.0;
+    const rh = try f32Data(router, &.{ @intCast(experts), @intCast(hidden) });
+    defer _ = mlx.mlx_array_free(rh);
+    const bh = try f32Data(bias, &.{@intCast(experts)});
+    defer _ = mlx.mlx_array_free(bh);
+    for ([_]usize{ 1, 5, 16 }) |t| {
+        const x = try gpuRand(a, t * hidden, 71 + t);
+        defer a.free(x);
+        const xh = try f32Data(x, &.{ @intCast(t), @intCast(hidden) });
+        defer _ = mlx.mlx_array_free(xh);
+        const kern = try route(&ops, xh, rh, bh, top_k, scale);
+        const orut = try routeOps(&ops, xh, rh, bh, top_k, scale);
+        try mlx.check(mlx.mlx_array_eval(kern.picks));
+        try mlx.check(mlx.mlx_array_eval(kern.weights));
+        try mlx.check(mlx.mlx_array_eval(orut.picks));
+        try mlx.check(mlx.mlx_array_eval(orut.weights));
+        const n = t * kt;
+        const k_idx = (mlx.mlx_array_data_uint32(kern.picks) orelse return error.HostRead)[0..n];
+        const o_idx = (mlx.mlx_array_data_uint32(orut.picks) orelse return error.HostRead)[0..n];
+        const k_w = (mlx.mlx_array_data_float32(kern.weights) orelse return error.HostRead)[0..n];
+        const o_w = (mlx.mlx_array_data_float32(orut.weights) orelse return error.HostRead)[0..n];
+        try testing.expectEqualSlices(u32, o_idx, k_idx);
+        for (k_w, o_w) |w, g| try testing.expectApproxEqAbs(w, g, 1e-6);
+        for (0..t) |row| {
+            var pos10: usize = kt;
+            var pos77: usize = kt;
+            for (0..kt) |j| {
+                if (k_idx[row * kt + j] == 10) pos10 = j;
+                if (k_idx[row * kt + j] == 77) pos77 = j;
+            }
+            try testing.expect(pos10 < kt and pos77 < kt);
+            try testing.expect(pos10 < pos77);
+        }
+    }
 }
 
 const ref_attn = @import("inkling2_ref_attn.zig");
