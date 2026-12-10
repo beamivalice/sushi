@@ -448,6 +448,12 @@ pub const forwardIds = SampleHost.forwardIds;
 /// Output logit dtypes emitted by forward passes, preserving sample-arena sizing contracts during warm.
 pub const warm_logits_dtypes: []const mlx.mlx_dtype = &.{.float32};
 
+/// Dry-discovers served Metal pipelines for `cooler_warm` across narrow, wide, beside, and deep-context shapes.
+pub fn warmDryPipelines(xfm: Model, chunk: u32, beside: u32) !bool {
+    const m = xfm.arch_state.dsv41.model orelse return false;
+    return dsv41_plan.makeWarmPipelines(m, xfm.allocator, chunk, beside);
+}
+
 /// Tensor-parallel follower loop (`arch/serve.zig` `followLoop`), dispatching incoming TP commands on rank > 0.
 pub fn followLoop(xfm: Model) !void {
     return serving.followLoop(xfm);
@@ -726,6 +732,7 @@ pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTrait
     .lm_head_for_draft = lmHeadForDraft,
     .owns_module_decode_state = ownsModuleDecodeState,
     .follow_loop = followLoop,
+    .warm_dry_pipelines = warmDryPipelines,
     .warm_logits_dtypes = warm_logits_dtypes,
     .plan_record = planRecord,
     .plan_arena = planArena,

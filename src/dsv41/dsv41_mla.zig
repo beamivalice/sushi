@@ -1984,6 +1984,15 @@ pub fn attnQuery(sc: *Scope, ctx: AttnCtx, ly: *const Layer, h: A, max_rows: usi
     return in;
 }
 
+/// Whether `dsparkAttention` takes the NAX kernel (`attnDsparkNax`, where `B` and `nw` are runtime `meta` args)
+/// rather than falling back to `attnCore`. Shared by `dsparkAttention`, `GroupTicks.covering`, and `warmOwnFills`.
+pub fn dsparkNaxFits(c: *const Config, act: mlx.mlx_dtype, attn_nax: bool, fused: bool) bool {
+    return attn_nax and fused and c.rope_dim > 0 and act == .bfloat16 and
+        kernels.attnDecodeNaxFits(c.heads, c.head_dim, act, act, false, 0) and
+        kernels.attnEpilogueFits(c.heads, c.head_dim, c.o_groups) and
+        kernels.kvRowFits(c.head_dim);
+}
+
 /// A DSpark stage's attention for the draft block `h` `[B, dim]`: every row sees the stage's window of committed main
 /// rows and every row of the block, its own too (there is no causal mask). With `ds.batch`, hoists `attnQuery`,
 /// `wq_b`, RoPE, `windowRow`, and `attnOut` once across all requests' draft blocks.
@@ -2005,11 +2014,9 @@ pub fn dsparkAttention(sc: *Scope, ctx: AttnCtx, li: usize, h: A, ds: DsKeys, p0
                 break;
             }
         };
-        const can_nax_b = ctx.attn_nax and ctx.tap == null and ctx.trace == null and
-            ctx.fusedOn(sc) and mlx.engine.isStream(sc.s) and c.rope_dim > 0 and
-            ctx.act == .bfloat16 and all_bf16 and
-            kernels.attnDecodeNaxFits(c.heads, hd, ctx.act, ctx.act, false, 0) and
-            kernels.attnEpilogueFits(c.heads, hd, c.o_groups) and kernels.kvRowFits(hd);
+        const can_nax_b = ctx.tap == null and ctx.trace == null and
+            mlx.engine.isStream(sc.s) and all_bf16 and
+            dsparkNaxFits(c, ctx.act, ctx.attn_nax, ctx.fusedOn(sc));
         if (can_nax_b) {
             const q_flat = if (ly.wq_b.stq) |qb|
                 (if (try exl3.linear.linearRope(sc.s, qr, qb.p, qb.dec, .{ .rows = sc.rows }, .{ .freqs = rope, .pos = batch.pos, .hd = ci(hd), .rd = ci(c.rope_dim) })) |y| try sc.keep(y) else null)
@@ -2050,10 +2057,9 @@ pub fn dsparkAttention(sc: *Scope, ctx: AttnCtx, li: usize, h: A, ds: DsKeys, p0
     const qr = in[0];
     try tapInput(ctx, li, .q_lora, qr);
     const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
-    const can_nax = ctx.attn_nax and ds.pos.ctx == null and ds.band.ctx == null and ctx.tap == null and ctx.trace == null and
-        ctx.fusedOn(sc) and mlx.engine.isStream(sc.s) and c.rope_dim > 0 and
-        ctx.act == .bfloat16 and mlx.mlx_array_dtype(ds.keys) == .bfloat16 and
-        kernels.attnDecodeNaxFits(c.heads, hd, ctx.act, ctx.act, false, 0) and kernels.attnEpilogueFits(c.heads, hd, c.o_groups) and kernels.kvRowFits(hd);
+    const can_nax = ds.pos.ctx == null and ds.band.ctx == null and ctx.tap == null and ctx.trace == null and
+        mlx.engine.isStream(sc.s) and mlx.mlx_array_dtype(ds.keys) == .bfloat16 and
+        dsparkNaxFits(c, ctx.act, ctx.attn_nax, ctx.fusedOn(sc));
     if (can_nax) {
         const q_flat = if (ly.wq_b.stq) |qb|
             (if (try exl3.linear.linearRope(sc.s, qr, qb.p, qb.dec, .{ .rows = sc.rows }, .{ .freqs = rope, .pos = pos, .hd = ci(hd), .rd = ci(c.rope_dim) })) |y| try sc.keep(y) else null)

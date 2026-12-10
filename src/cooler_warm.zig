@@ -303,7 +303,11 @@ pub fn warmServed(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, drafter: ?gener
         const held0 = mlx.engine.poolTotal();
         const refusals0 = mlx.engine.poolRefusals();
         mlx.engine.resetPoolPeak(.process);
-        const ran = request(io, a, xfm, ids[0..longest], spec, .{ .temperature = 0 }, bills_policy.WARM_REPLY_TOKENS, @import("server_state.zig").ssm_checkpoint_stride);
+        // When `dry_covered` already discovered every decode/verify/draft pipeline and no head-based `mtp_policy.warm_plans`
+        // sweep needs 96 reply tokens, keep the full `longest`-token billed prefill (preserving `WarmOverBill` peak
+        // working-set measurement and checkpoints) with 8 reply tokens instead of `WARM_REPLY_TOKENS` (96).
+        const longest_reply: u32 = if (dry_covered and spec.drafter == null) 8 else bills_policy.WARM_REPLY_TOKENS;
+        const ran = request(io, a, xfm, ids[0..longest], spec, .{ .temperature = 0 }, longest_reply, @import("server_state.zig").ssm_checkpoint_stride);
         mlx.engine.close();
         const asked = mlx.engine.poolPeak(.process) -| in_use0;
         const held = mlx.engine.poolHeldPeak(.process) -| held0;

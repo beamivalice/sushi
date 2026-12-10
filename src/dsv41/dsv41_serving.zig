@@ -479,6 +479,45 @@ pub fn warmWide(self: *Trunk, m: *dsv41_model.Model, stq: ?*dsv41_stream.StqStre
     if (stq) |st| try st.warmSplit(m, eff_width, true);
     const plans = try widePlans(m.gpa, eff_width, m.layers[0].top_k, m.cfg.ratios[0..m.cfg.layers]);
     defer m.gpa.free(plans);
+    const core = @import("../tensor/core.zig");
+    if (m.onEngine() and !tp.on() and !core.sealed) if (m.plans) |p| {
+        try p.releaseAliasLease();
+        {
+            const was_dry = core.dry_makes;
+            core.dry_makes = true;
+            defer core.dry_makes = was_dry;
+            var session = try dsv41_plan.DrySession.init(m, m.gpa, p.reach);
+            defer session.deinit();
+            const WideKey = struct { rows: usize, n: usize, ced_skip: bool };
+            var seen: std.AutoHashMapUnmanaged(WideKey, void) = .empty;
+            defer seen.deinit(m.gpa);
+            for (plans) |plan| {
+                const chunks = if (plan[1] == 0) plan[0..1] else plan[0..2];
+                if (!planFits(chunks, eff_width)) continue;
+                var pos: usize = 0;
+                for (chunks, 0..) |w, i| {
+                    const ahead_min = if (i + 1 < chunks.len) chunks[i + 1] else 0;
+                    const ced_skip = m.ced_split != null and tailUnread(m.cfg.window, w, ahead_min, false);
+                    const n_at = @min(pos, p.reach -| w);
+                    const key: WideKey = .{ .rows = w, .n = n_at, .ced_skip = ced_skip };
+                    const gop = try seen.getOrPut(m.gpa, key);
+                    if (!gop.found_existing) {
+                        try session.runProbe(.{
+                            .phase = .wide,
+                            .rows = w,
+                            .n = n_at,
+                            .want = .last,
+                            .ced_skip = ced_skip,
+                            .route_spec = m.route_spec,
+                        }, .spread);
+                    }
+                    pos += w;
+                }
+            }
+        }
+        try self.resetCache();
+        return;
+    };
     const ids = try m.gpa.alloc(i32, eff_width);
     defer m.gpa.free(ids);
     for (ids, 0..) |*t, i| t.* = @intCast((i * 7 + 3) % m.cfg.vocab);

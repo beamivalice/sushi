@@ -1478,3 +1478,105 @@ test "dsv41 plan: verifyMax covers solo copy-round verify widths inside the narr
     try testing.expectEqual(ref0, core.pool_refusals);
     try testing.expect(core.refused_wide == null);
 }
+
+test "dsv41 plan: GroupTicks.covering collapses 3D Cartesian product to 1D orthogonal axes covering every specialization" {
+    const dsv41_cfg = @import("dsv41_config.zig");
+    const dsv41_mla = @import("dsv41_mla.zig");
+    const own = try dsv41_cfg.parseText(dsv41_cfg.release_config);
+    var m: dsv41_model.Model = undefined;
+    m.cfg = own;
+    m.act = .bfloat16;
+    m.fused = true;
+    m.lazy_head = true;
+    m.route_spec = true;
+    m.dspark_exact = true;
+    m.attn_nax = true;
+    try testing.expect(dsv41_mla.dsparkNaxFits(&m.cfg, m.act, m.attn_nax, m.fused));
+
+    const Recorder = struct {
+        fwd_total: [33]bool = @splat(false),
+        fwd_nax: [33]bool = @splat(false),
+        fin_kept: [33]bool = @splat(false),
+        fin_k1: [17]bool = @splat(false),
+        drf_total: [33]bool = @splat(false),
+        drf_k: [10]bool = @splat(false),
+        drf_first_k1: [10]bool = @splat(false),
+        drf_first_k2: [10]bool = @splat(false),
+        saw_plain0: bool = false,
+        saw_plain2: bool = false,
+        saw_n9: bool = false,
+        saw_n10: bool = false,
+        fwd_calls: usize = 0,
+        fin_calls: usize = 0,
+        drf_calls: usize = 0,
+
+        pub fn run(self: *@This(), _: *dsv41_model.Model, _: std.mem.Allocator, _: usize, probe: dsv41_plan.Probe) !void {
+            switch (probe.phase) {
+                .joined => {
+                    self.fwd_calls += 1;
+                    if (probe.lm_head_nax) {
+                        self.fwd_nax[probe.rows] = true;
+                    } else {
+                        self.fwd_total[probe.rows] = true;
+                    }
+                    var plain: usize = 0;
+                    for (probe.groups) |g| if (g == 1) {
+                        plain += 1;
+                    };
+                    if (plain == 0) self.saw_plain0 = true;
+                    if (plain >= 2) self.saw_plain2 = true;
+                    if (probe.groups.len == 9) self.saw_n9 = true;
+                    if (probe.groups.len == 10) self.saw_n10 = true;
+                },
+                .finish_verify_joined => {
+                    self.fin_calls += 1;
+                    var kept: usize = 0;
+                    for (probe.accepteds) |acc| kept += acc + 1;
+                    if (probe.groups.len == 1) {
+                        self.fin_k1[kept] = true;
+                    } else {
+                        self.fin_kept[kept] = true;
+                    }
+                },
+                .draft_batch => {
+                    self.drf_calls += 1;
+                    if (probe.groups.len >= 2) self.drf_total[probe.rows] = true;
+                    if (probe.groups.len < self.drf_k.len) self.drf_k[probe.groups.len] = true;
+                    if (probe.ns.len > 0 and probe.ns[0] == 1) {
+                        if (probe.groups.len == 1 and probe.groups[0] < self.drf_first_k1.len) self.drf_first_k1[probe.groups[0]] = true;
+                        if (probe.groups.len == 2 and probe.groups[0] < self.drf_first_k2.len) self.drf_first_k2[probe.groups[0]] = true;
+                    }
+                },
+                else => {},
+            }
+        }
+    };
+
+    var rec: Recorder = .{};
+    var ticks: dsv41_plan.GroupTicks = .{ .m = &m, .gpa = testing.allocator, .reach = 1_000_000, .joined = 32 };
+    try ticks.covering(&rec);
+
+    // Collapsed from 3,852 3D Cartesian dry executions to ~174 1D orthogonal dry executions.
+    try testing.expect(ticks.ran <= 250);
+    try testing.expect(ticks.ran >= 100);
+    try testing.expect(rec.saw_plain0);
+    try testing.expect(rec.saw_plain2);
+    try testing.expect(rec.saw_n9);
+    try testing.expect(rec.saw_n10);
+    for (3..33) |tot| try testing.expect(rec.fwd_total[tot]);
+    for (2..33) |kept| try testing.expect(rec.fin_kept[kept]);
+    for (1..ticks.blockMax() + 1) |k1| try testing.expect(rec.fin_k1[k1]);
+    for (2..33) |tb| try testing.expect(rec.drf_total[tb]);
+    for (1..10) |k| try testing.expect(rec.drf_k[k]);
+
+    // Under composed fallback (`m.fused = false`, e.g. SUSHI_DSV41_COMPOSED=1), `dsparkNaxFits` is false
+    // even when `m.attn_nax == true`, so `covering` must emit every `1..draftMax` width at `first` depth.
+    m.fused = false;
+    try testing.expect(!dsv41_mla.dsparkNaxFits(&m.cfg, m.act, m.attn_nax, m.fused));
+    var rec_comp: Recorder = .{};
+    var ticks_comp: dsv41_plan.GroupTicks = .{ .m = &m, .gpa = testing.allocator, .reach = 1_000_000, .joined = 32 };
+    try ticks_comp.covering(&rec_comp);
+    try testing.expect(ticks_comp.ran > ticks.ran);
+    for (1..ticks_comp.draftMax(1) + 1) |w| try testing.expect(rec_comp.drf_first_k1[w]);
+    for (1..ticks_comp.draftMax(2) + 1) |w| try testing.expect(rec_comp.drf_first_k2[w]);
+}
