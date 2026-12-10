@@ -236,6 +236,11 @@ pub const RuntimeTraits = struct {
     adaptive_stamp_identity: ?*const fn (*ModelConfig, *Trunk, KVQuantConfig) void = null,
     adaptive_capture: ?*const fn (*model_registry.LoadedModel, std.mem.Allocator, []const u8, cache_transfer.Budget) anyerror!cache_transfer.Snapshot = null,
     adaptive_attach: ?*const fn (*model_registry.LoadedModel, []const u8, cache_transfer.Decoded, cache_transfer.Budget, ?*const ablation.Registry) anyerror!void = null,
+
+    // Optional live hot-reconfig hooks (zero-reload parameter updates on an idle ready model).
+    reconfig_seats: ?*const fn (*Trunk, u32) bool = null,
+    reconfig_loop_params: ?*const fn (std.mem.Allocator, *Trunk, *ModelConfig, ?u32, ?f64, ?@import("../loop_spec.zig").CdRef, ?f64) bool = null,
+    prefetch_lead_rows: u8 = 0,
 };
 
 /// Compile-time checked prefix-cache contract parameterized by the arch's associated types (`Mod(t).prefix_traits`).

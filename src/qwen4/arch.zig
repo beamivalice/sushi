@@ -222,19 +222,16 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
     // The loop as the launch asked for it + probed/loaded adapter identity: `stampLoopAvailability` stamps the
     // manifest digest, `delta_rms_match`, `w_dtype`, and `core_start..core_end` before `beginPipelinesAsync`
     // reads this scope, and `loadForConfig` stamps the exact same values once loaded, so in-place `<model>/loop/`
-    // adapter upgrades always invalidate cached pipeline manifests and warm markers.
+    // adapter upgrades always invalidate cached pipeline manifests and warm markers while pure scalar/pass
+    // runtime knobs (`depth`, `cd_omega`, `cd_ref`, `dir`) share compiled MSL kernels.
     const lp = config.loop;
     if (lp.spec.isRequested() or lp.active) {
         d.addInt("loop active", 1);
-        d.addInt("loop depth", lp.spec.depth orelse 0);
-        d.addInt("loop cd omega", @as(u32, @bitCast(lp.spec.cd_omega)));
-        d.addInt("loop cd ref", @backingInt(lp.spec.cd_ref));
         d.addInt("loop digest", lp.digest);
         d.addInt("loop delta rms match", @intFromBool(lp.delta_rms_match));
         d.addInt("loop w dtype", lp.w_dtype_tag);
         d.addInt("loop core start", lp.core_start);
         d.addInt("loop core end", lp.core_end);
-        if (lp.spec.dir) |ldir| d.add("loop dir", ldir);
     }
     @import("../arch/cooler_pipelines.zig").addRecipeEnv(&d);
     return d.hex();
@@ -481,6 +478,53 @@ pub const kernel_traits: traits.KernelTraits = traits.make(traits.KernelTraits, 
     .warm_env_caches = kernels.warmEnvCaches,
 });
 
+pub fn reconfigLoopParams(
+    _: std.mem.Allocator,
+    xfm: Model,
+    config: *Config,
+    depth_opt: ?u32,
+    cd_omega_opt: ?f64,
+    cd_ref_opt: ?@import("../loop_spec.zig").CdRef,
+    exit_cos_opt: ?f64,
+) bool {
+    const loop_spec = @import("../loop_spec.zig");
+    const qwen4_loop = @import("qwen4_loop.zig");
+    if (exit_cos_opt) |ec| if (ec < loop_spec.default_exit_cos) return false;
+    const qs = &xfm.arch_state.qwen4;
+    const lp = qs.loop orelse return false;
+    const spec: loop_spec.LoopSpec = .{
+        .enabled = true,
+        .depth = depth_opt,
+        .cd_omega = if (cd_omega_opt) |o| @floatCast(o) else 0,
+        .cd_omega_given = cd_omega_opt != null,
+        .cd_ref = cd_ref_opt orelse .prev,
+        .cd_ref_given = cd_ref_opt != null,
+    };
+    if (qwen4_loop.refusal(spec, lp.meta, config.num_hidden_layers) != null) return false;
+    const eff_depth: u32 = @intCast(lp.meta.effectiveDepth(spec));
+    const eff_omega: f32 = lp.meta.effectiveCdOmega(spec, eff_depth);
+    const eff_ref = lp.meta.effectiveCdRef(spec);
+    if (qs.plans != null) {
+        const cur_cd_armed = lp.cd_omega != 0.0 and lp.depth >= 2;
+        const next_cd_armed = eff_omega != 0.0 and eff_depth >= 2;
+        if (eff_depth != lp.depth or next_cd_armed != cur_cd_armed or eff_ref != lp.cd_ref) {
+            return false;
+        }
+        lp.cd_omega = if (eff_depth > 1) eff_omega else 0;
+    } else {
+        xfm.resetTrunk() catch return false;
+        lp.depth = eff_depth;
+        lp.cd_omega = if (eff_depth > 1) eff_omega else 0;
+        lp.cd_ref = eff_ref;
+    }
+    xfm.config.loop.active = lp.depth > 1;
+    xfm.config.loop.depth = lp.depth;
+    xfm.config.loop.cd_omega = lp.cd_omega;
+    xfm.config.loop.cd_ref = lp.cd_ref;
+    config.loop = xfm.config.loop;
+    return true;
+}
+
 pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTraits, .{
     .init = init,
     .deinit = deinit,
@@ -511,6 +555,7 @@ pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTrait
     .load_bind_dflash = load.bindDflash,
     .load_dflash_row_bounds = load.dflashRowBounds,
     .load_log_dflash_ready = load.logDflashReady,
+    .reconfig_loop_params = reconfigLoopParams,
 });
 
 pub const PrefixTypes = traits.PrefixTraits(void, void, void);
@@ -554,35 +599,34 @@ pub const spec_round_traits: traits.SpecRoundTraits = traits.make(traits.SpecRou
     .next_dflash = spec_rounds.nextDflash,
 });
 
-test "qwen4 coolerPipelineScope keys a looped load apart from stock before the loop loads, and the same after" {
+test "qwen4 coolerPipelineScope keys a looped load apart from stock before the loop loads, and shares scope across runtime loop knobs" {
     const base: Config = .{ .model_type = "qwen4_exp", .num_hidden_layers = 4, .hidden_size = 256, .num_experts = 8 };
+    const stock_key = coolerPipelineScope(&base);
     const specs = [_]@import("../loop_spec.zig").LoopSpec{
-        .{},
         .{ .enabled = true, .dir = "/loops/default_t2", .depth = 2 },
         .{ .enabled = true, .dir = "/loops/default_t2", .depth = 3 },
         .{ .enabled = true, .dir = "/loops/default_t2", .cd_omega = 0.3, .cd_omega_given = true },
-        .{ .enabled = true, .dir = "/loops/other", .depth = 2 },
+        .{ .enabled = true, .dir = "/loops/other", .depth = 2, .cd_ref = .first, .cd_ref_given = true },
     };
-    var keys: [specs.len][16]u8 = undefined;
-    for (specs, &keys) |spec, *key| {
+    var looped_key: ?[16]u8 = null;
+    for (specs) |spec| {
         var cfg = base;
         cfg.loop.spec = spec;
         // `model_load.beginPipelinesAsync` reads the scope here: no loop is active yet.
         try std.testing.expect(!cfg.loop.active);
-        key.* = coolerPipelineScope(&cfg);
+        const key = coolerPipelineScope(&cfg);
+        try std.testing.expect(!std.mem.eql(u8, &stock_key, &key));
+        if (looped_key) |k| try std.testing.expectEqualSlices(u8, &k, &key) else looped_key = key;
         // The loaded loop leaves the key as the load began it (the manifest the warm writes is the one it read).
-        if (spec.isRequested()) {
-            cfg.loop.active = true;
-            cfg.loop.depth = spec.depth orelse 2;
-            cfg.loop.trained_passes = 3;
-            cfg.loop.cd_omega = spec.cd_omega;
-            try std.testing.expectEqualSlices(u8, key, &coolerPipelineScope(&cfg));
-        }
+        cfg.loop.active = true;
+        cfg.loop.depth = spec.depth orelse 2;
+        cfg.loop.trained_passes = 3;
+        cfg.loop.cd_omega = spec.cd_omega;
+        try std.testing.expectEqualSlices(u8, &key, &coolerPipelineScope(&cfg));
     }
-    for (keys, 0..) |a, i| for (keys[i + 1 ..]) |b| try std.testing.expect(!std.mem.eql(u8, &a, &b));
     // Stock and looped warm markers follow their scopes apart.
     const kv = @import("../kv_quant.zig").KVQuantConfig.engine_default;
-    try std.testing.expect(!std.mem.eql(u8, &trunkWarmMarker(keys[0], kv), &trunkWarmMarker(keys[1], kv)));
+    try std.testing.expect(!std.mem.eql(u8, &trunkWarmMarker(stock_key, kv), &trunkWarmMarker(looped_key.?, kv)));
 }
 
 test "issue #483: qwen4 coolerPipelineScope invalidates across in-place loop adapter v3 vs v4 delta_rms_match swap" {

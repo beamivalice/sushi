@@ -179,11 +179,11 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
     shell.expert_stream = engine;
     if (dsv41_borrow.keepsScales(&config) and !engine.plan.resident) try engine.keepScales();
     // Overlap bulk expert SSD reads with `prepareGemmNax` and `dsv41_model.init()` (neither reads routed expert slabs).
-    // When STQ expert prefetch is enabled (`ssdPrefetchPct() > 0`), defer cache warming until after `probeReadRate()`
-    // so the read-rate probe runs on an empty layer-0 cache and leaves counters/cache state bit-identical.
+    // `probeReadRate()` safely probes layer 0 even after async cache warming (`warm_done_async` is cleared so
+    // `warmCache()` repairs only layer 0's displaced slots while layers 1..N-1 stay 100% hit).
     if (engine.plan.resident) {
         try engine.startAsyncResidentLoad();
-    } else if (!skip_warm and (!stq or config.ssdPrefetchPct() == 0)) {
+    } else if (!skip_warm) {
         try engine.startAsyncWarmCache();
     }
     if (own_decode) {

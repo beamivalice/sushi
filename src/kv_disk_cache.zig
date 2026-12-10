@@ -200,6 +200,8 @@ pub const DiskTier = struct {
     store_declined: bool = false,
     /// `<base>` (the parent of `root`), for the root-wide sweep. Null when the dupe failed.
     base_dir: ?[]u8 = null,
+    /// Optional background startup sibling-sweep thread (`startBackgroundSiblingSweep`), joined in `deinit`.
+    sibling_sweep_thread: ?std.Thread = null,
     entries: std.ArrayList(IndexEntry),
     next_id: u64,
     total_bytes: u64,
@@ -368,7 +370,63 @@ pub const DiskTier = struct {
     }
 
 
+    /// Joins any background sibling-directory sweep started at attach time. Safe to call repeatedly.
+    pub fn joinSiblingSweep(self: *DiskTier) void {
+        if (self.sibling_sweep_thread) |t| {
+            t.join();
+            self.sibling_sweep_thread = null;
+        }
+    }
+
+    const SiblingSweepJob = struct {
+        io: std.Io,
+        base: []u8,
+        root: []u8,
+        max_bytes: u64,
+
+        fn run(job: *SiblingSweepJob) void {
+            defer {
+                std.heap.c_allocator.free(job.base);
+                std.heap.c_allocator.free(job.root);
+                std.heap.c_allocator.destroy(job);
+            }
+            disk_placement.sweepBase(std.heap.c_allocator, job.io, job.base, job.root, job.max_bytes);
+        }
+    };
+
+    /// Runs sibling-fingerprint stray/LRU cleanup off the boot-to-ready critical path without touching
+    /// `self.entries` or `self.fs`. Joined cleanly before `sweepSiblings()` or `deinit()`.
+    pub fn startBackgroundSiblingSweep(self: *DiskTier) void {
+        if (!self.ssd_first) return;
+        const base = self.base_dir orelse return;
+        self.joinSiblingSweep();
+        const job = std.heap.c_allocator.create(SiblingSweepJob) catch {
+            self.sweepSiblings();
+            return;
+        };
+        const base_copy = std.heap.c_allocator.dupe(u8, base) catch {
+            std.heap.c_allocator.destroy(job);
+            self.sweepSiblings();
+            return;
+        };
+        const root_copy = std.heap.c_allocator.dupe(u8, self.root) catch {
+            std.heap.c_allocator.free(base_copy);
+            std.heap.c_allocator.destroy(job);
+            self.sweepSiblings();
+            return;
+        };
+        job.* = .{ .io = self.io, .base = base_copy, .root = root_copy, .max_bytes = self.max_bytes };
+        self.sibling_sweep_thread = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, SiblingSweepJob.run, .{job}) catch {
+            std.heap.c_allocator.free(base_copy);
+            std.heap.c_allocator.free(root_copy);
+            std.heap.c_allocator.destroy(job);
+            self.sweepSiblings();
+            return;
+        };
+    }
+
     pub fn deinit(self: *DiskTier) void {
+        self.joinSiblingSweep();
         for (self.held.items) |h| self.allocator.free(h.bytes);
         self.held.deinit(self.allocator);
         if (self.grown) |g| self.allocator.free(g.divs);

@@ -11,6 +11,7 @@ pub const version: u32 = 3;
 const magic = "SUSHIPLM";
 pub const file_name = "manifest.bin";
 pub const archive_file_name = "archive.bin";
+pub const archives_dir_name = "archives";
 /// A writer's temp file is its own (process and write), so two writers of one manifest never share bytes.
 var temp_seq = std.atomic.Value(u32).init(0);
 
@@ -289,6 +290,20 @@ pub fn addBuild(d: *Digest, a: std.mem.Allocator, io: std.Io, gpu_arch: []const 
     d.add("os build", os[0..len]);
 }
 
+/// What turns a `sushi.metallib` recipe into GPU machine code inside an `MTLBinaryArchive`:
+/// ONLY the metal library bytes (SHA-256), GPU architecture, and OS build — NEVER the host
+/// executable's Mach-O `LC_UUID`. Rebuilding `sushi` with an identical `sushi.metallib` keeps
+/// the exact same archive build key and gets 100% `MTLBinaryArchive` hit rate.
+pub fn addArchiveBuild(d: *Digest, io: std.Io, gpu_arch: []const u8, metallib_path: []const u8) !void {
+    d.addInt("archive version", version);
+    d.add("metallib", &try fileSha256(io, metallib_path));
+    d.add("gpu", gpu_arch);
+    var os: [64]u8 = undefined;
+    var len: usize = os.len;
+    if (sysctlbyname("kern.osversion", &os, &len, null, 0) != 0) return error.OsBuildUnknown;
+    d.add("os build", os[0..len]);
+}
+
 /// SHA-256 of the file at `path`, read in pieces with no allocation.
 fn fileSha256(io: std.Io, path: []const u8) ![digest_len]u8 {
     const file = try std.Io.Dir.cwd().openFile(io, path, .{});
@@ -436,10 +451,15 @@ pub fn rootPath(buf: []u8, home: []const u8) ![]const u8 {
     return std.fmt.bufPrint(buf, "{s}/.sushi/cache/pipelines", .{home});
 }
 
-/// `<root>/<scope>-<build>/archive.bin`, keyed beside `manifest.bin` by the same build/GPU/OS digest.
+/// `<root>/<scope>-<build>/archive.bin`, legacy per-binary archive path.
 pub fn archivePath(buf: []u8, root_path: []const u8, key: Key) ![:0]const u8 {
     var name_buf: [Key.dir_len]u8 = undefined;
     return std.fmt.bufPrintSentinel(buf, "{s}/{s}/{s}", .{ root_path, key.dirName(&name_buf), archive_file_name }, 0);
+}
+
+/// `<root>/archives/<scope>-<archive_build>.bin`, keyed by `(scope, metallib+GPU+OS)` without host `LC_UUID`.
+pub fn archiveKeyPath(buf: []u8, root_path: []const u8, scope: [16]u8, archive_build: [16]u8) ![:0]const u8 {
+    return std.fmt.bufPrintSentinel(buf, "{s}/{s}/{s}-{s}.bin", .{ root_path, archives_dir_name, scope, archive_build }, 0);
 }
 
 var configured_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -1758,4 +1778,48 @@ test "pipeline manifest: symlinked shard size changes pack key across root, subd
     var d_cat: Digest = .{};
     try addPackFromCatalog(&d_cat, a, io, &cat);
     try testing.expectEqualSlices(u8, &direct, &d_cat.hex());
+}
+
+test "pipeline manifest: addArchiveBuild excludes LC_UUID, tracks metallib/gpu/os, and archiveKeyPath isolates archives dir" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "lib_a.metallib", .data = "metallib-v1" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "lib_b.metallib", .data = "metallib-v2" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &root_buf);
+    var a_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var b_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const lib_a = try std.fmt.bufPrint(&a_buf, "{s}/lib_a.metallib", .{root_buf[0..n]});
+    const lib_b = try std.fmt.bufPrint(&b_buf, "{s}/lib_b.metallib", .{root_buf[0..n]});
+
+    // Zero heap allocations and deterministic for identical (metallib, gpu, os).
+    var d1: Digest = .{};
+    try addArchiveBuild(&d1, io, "applegpu_g13d", lib_a);
+    const k1 = d1.hex();
+    var d2: Digest = .{};
+    try addArchiveBuild(&d2, io, "applegpu_g13d", lib_a);
+    try testing.expectEqualSlices(u8, &k1, &d2.hex());
+
+    // Changing metallib bytes or GPU arch invalidates the archive build key.
+    var d_lib: Digest = .{};
+    try addArchiveBuild(&d_lib, io, "applegpu_g13d", lib_b);
+    try testing.expect(!std.mem.eql(u8, &k1, &d_lib.hex()));
+
+    var d_gpu: Digest = .{};
+    try addArchiveBuild(&d_gpu, io, "applegpu_g17s", lib_a);
+    try testing.expect(!std.mem.eql(u8, &k1, &d_gpu.hex()));
+
+    // Differs from `addBuild` (which includes Mach-O LC_UUID / binary hash).
+    var d_full: Digest = .{};
+    try addBuild(&d_full, testing.allocator, io, "applegpu_g13d", lib_a);
+    try testing.expect(!std.mem.eql(u8, &k1, &d_full.hex()));
+
+    // `archiveKeyPath` isolates under `<root>/archives/<scope>-<archive_build>.bin`.
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const scope: [16]u8 = @splat('a');
+    const apath = try archiveKeyPath(&pbuf, "/tmp/root", scope, k1);
+    const expected = try std.fmt.allocPrint(testing.allocator, "/tmp/root/archives/{s}-{s}.bin", .{ scope, k1 });
+    defer testing.allocator.free(expected);
+    try testing.expectEqualStrings(expected, apath);
 }

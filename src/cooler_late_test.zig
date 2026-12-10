@@ -78,6 +78,10 @@ fn checkLateFixture(comptime C: type, dir: []const u8, ids: []const u32) !void {
     const Tokenizer = @import("text/tokenizer.zig").Tokenizer;
     var cooler: Load = undefined;
     try cooler.prepare(C, dir, true);
+    // This contract test exercises concurrent joined rounds and image splicing after `warmServed`;
+    // opt into both paths explicitly since `warmServed` skips them on single-stream text-only loads.
+    cooler.config.max_concurrent = @max(cooler.config.max_concurrent, 4);
+    if (cooler.config.image_token_id != 0) cooler.config.keeps_tower = true;
     const verify_cap: ?usize = if (@hasDecl(C, "specTokens")) mtp_policy.mtpVerifyDraftsMax(&cooler.config) else null;
     const warms = @import("cooler_warm.zig").runs_for_test;
     try cooler.loadServedWith(dir, verify_cap);

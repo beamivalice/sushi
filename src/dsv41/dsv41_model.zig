@@ -1463,10 +1463,13 @@ pub const Request = struct {
 pub const Seat = arch_seats.Seat(Request);
 
 /// Fixes the load's seats: `n` conversations stay live between their turns (a load that joins rows: its
-/// `max_concurrent`).
+/// `max_concurrent`). Seats fixed before are refitted in place when none is held or parks live state.
 pub fn setSeats(m: *Model, n: usize) !void {
-    std.debug.assert(m.seats.len == 0);
-    const seats = try m.gpa.alloc(Seat, @min(n, arch_seats.max));
+    for (m.seats) |*seat| if (seat.holder != null or seat.req.state != null) return error.Dsv41SeatsInUse;
+    const want = @min(n, arch_seats.max);
+    if (m.seats.len == want and want > 0) return;
+    const seats = try m.gpa.alloc(Seat, want);
+    if (m.seats.len > 0) m.gpa.free(m.seats);
     for (seats, 0..) |*seat, i| seat.* = .{ .req = .{ .seat = @intCast(i) } };
     m.seats = seats;
 }

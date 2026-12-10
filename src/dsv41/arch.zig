@@ -300,21 +300,17 @@ pub fn archWarmMarker(
         (@as(u64, @intFromBool(wa.expand_fused)) | (@as(u64, @intFromBool(wa.engram_fused)) << 1) | (@as(u64, @intFromBool(wa.grouped_heads)) << 2))
     else
         0xff);
-    d.addInt("expert cache", config.expert_cache_bytes);
-    d.addInt("ssd budget", config.expert_ssd_budget_bytes);
     if (tp.on()) {
         d.addInt("tp rank", tp.rank);
         d.addInt("tp world_size", tp.size);
     }
     if (m.loop) |lp| {
         d.addInt("loop active", 1);
-        d.addInt("loop depth", lp.depth);
         d.addInt("loop core start", lp.meta.core_start);
         d.addInt("loop core end", lp.meta.core_end);
         d.addInt("loop entry rank", lp.meta.entry_rank);
         d.addInt("loop round", @backingInt(lp.meta.round));
         d.addInt("loop control", @intFromBool(lp.meta.control));
-        d.addInt("loop cd armed", @intFromBool(lp.cdArmed()));
         d.addInt("loop digest", lp.digest);
         if (lp.earlyExitActive()) d.addInt("loop early exit", 1);
         if (lp.ring_window != 0) d.addInt("loop ring window", lp.ring_window);
@@ -608,6 +604,87 @@ test "dsv41 arch: residentExtra bills Engram headroom tiers and honors --memory-
     try std.testing.expectEqual(plan_128.totalBytes(), residentExtra(&cfg));
 }
 
+pub fn reconfigSeats(xfm: Model, n: u32) bool {
+    const dsv41_model = @import("dsv41_model.zig");
+    const m = xfm.arch_state.dsv41.model orelse return true;
+    if (!m.serves_rows) return n <= 1;
+    const max_rows = m.servedJoinedRows();
+    if (max_rows > 0 and n > max_rows) return false;
+    dsv41_model.setSeats(m, n) catch return false;
+    return true;
+}
+
+pub fn reconfigLoopParams(
+    allocator: std.mem.Allocator,
+    xfm: Model,
+    config: *Config,
+    depth_opt: ?u32,
+    cd_omega_opt: ?f64,
+    cd_ref_opt: ?@import("../loop_spec.zig").CdRef,
+    exit_cos_opt: ?f64,
+) bool {
+    const loop_spec = @import("../loop_spec.zig");
+    const dsv41_loop = @import("dsv41_loop.zig");
+    const dsv41_model = @import("dsv41_model.zig");
+    const m = xfm.arch_state.dsv41.model orelse return false;
+    const lp = m.loop orelse return false;
+    const spec: loop_spec.LoopSpec = .{
+        .enabled = true,
+        .depth = depth_opt,
+        .cd_omega = if (cd_omega_opt) |o| @floatCast(o) else 0,
+        .cd_omega_given = cd_omega_opt != null,
+        .cd_ref = cd_ref_opt orelse .prev,
+        .cd_ref_given = cd_ref_opt != null,
+        .exit_cos = if (exit_cos_opt) |ec| @floatCast(ec) else loop_spec.default_exit_cos,
+        .exit_cos_given = exit_cos_opt != null,
+    };
+    if (dsv41_loop.refusal(spec, lp.meta, m.cfg.layers) != null) return false;
+    const eff_depth = lp.meta.effectiveDepth(spec);
+    const eff_omega = lp.meta.effectiveCdOmega(spec, eff_depth);
+    const eff_ref = lp.meta.effectiveCdRef(spec);
+    const raw_exit: f32 = if (exit_cos_opt) |ec| @floatCast(ec) else loop_spec.default_exit_cos;
+    const eff_exit: f32 = if (eff_depth >= 3 and !tp.on() and std.math.isFinite(raw_exit) and raw_exit > 0.0 and raw_exit < loop_spec.default_exit_cos)
+        raw_exit
+    else
+        0;
+    if (m.plans != null) {
+        // Under sealed Cooler plans, depth/cd_armed/cd_ref/early_exit_active shape the recorded plan envelope;
+        // pure scalar changes (`cd_omega` while cd_armed unchanged, `exit_cos` while early_exit unchanged) apply in place.
+        const next_cd_armed = eff_depth > 1 and eff_omega > 0;
+        const next_early_exit = eff_exit > 0;
+        if (eff_depth != lp.depth or next_cd_armed != lp.cdArmed() or eff_ref != lp.cd_ref or next_early_exit != lp.earlyExitActive()) {
+            return false;
+        }
+        lp.cd_omega = if (eff_depth > 1) eff_omega else 0;
+        lp.early_exit_cos = eff_exit;
+        lp.resetEarlyExitStats();
+    } else {
+        xfm.resetCache() catch return false;
+        dsv41_model.setLoopParams(m, eff_depth, eff_omega, eff_ref, raw_exit) catch return false;
+        if (xfm.expert_stream) |engine| {
+            if (lp.depth > 1) {
+                const n_visits = dsv41_loop.visits(lp.meta, m.cfg.layers, lp.depth);
+                const visit_sched = allocator.alloc(u16, n_visits) catch return false;
+                defer allocator.free(visit_sched);
+                for (visit_sched, 0..) |*dst, v| dst.* = @intCast(dsv41_loop.visitLayer(lp.meta, lp.depth, v));
+                engine.setVisitSchedule(visit_sched) catch return false;
+            } else {
+                engine.setVisitSchedule(null) catch return false;
+            }
+        }
+    }
+    const active = lp.depth > 1 or lp.meta.control;
+    xfm.config.loop.active = active;
+    xfm.config.loop.depth = @intCast(lp.depth);
+    xfm.config.loop.cd_omega = lp.cd_omega;
+    xfm.config.loop.cd_ref = lp.cd_ref;
+    xfm.config.loop.exit_cos = if (lp.earlyExitActive()) lp.early_exit_cos else loop_spec.default_exit_cos;
+    if (xfm.config.dsv41) |*c| c.setLoopStats(m.cfg.loopExtraLayers(), m.cfg.loopResidentBytes());
+    config.loop = xfm.config.loop;
+    if (config.dsv41) |*c| if (xfm.config.dsv41) |xc| c.setLoopStats(xc.loopExtraLayers(), xc.loopResidentBytes());
+    return true;
+}
+
 pub const adaptive = @import("dsv41_adaptive.zig");
 
 pub const billing_traits: traits.BillingTraits = traits.make(traits.BillingTraits, .{
@@ -678,6 +755,9 @@ pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTrait
     .adaptive_stamp_identity = adaptive.stampIdentity,
     .adaptive_capture = adaptive.snapshots.capture,
     .adaptive_attach = adaptive.snapshots.attach,
+    .reconfig_seats = reconfigSeats,
+    .reconfig_loop_params = reconfigLoopParams,
+    .prefetch_lead_rows = 3,
 });
 
 pub const PrefixTypes = traits.PrefixTraits(prefix.State, void, prefix.CacheState);

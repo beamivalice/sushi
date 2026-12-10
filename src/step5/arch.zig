@@ -254,7 +254,6 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
         .{ "tile order", @backingInt(config.expert_tile_order) },
         .{ "streamed", @intFromBool(config.expert_streaming) },
         .{ "expert resident", @intFromBool(config.expert_resident) },
-        .{ "drop expert", config.drop_expert },
         .{ "mtp", @intFromBool(drafterOn(config)) },
         .{ "mtp layers", if (drafterOn(config)) @min(c.num_nextn_predict_layers, step5_mtp.max_layers) else 0 },
         .{ "trunk quant rate", if (config.trunk_quant_rate) |r| r.n else 0 },
@@ -270,7 +269,6 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
         .{ "vision mlp inter", if (c.vision_config) |v| v.mlp_inter else 0 },
         .{ "vision quant bits", vq_bits },
         .{ "vision quant group", vq_group },
-        .{ "start width", config.prefillStartWidth() },
         .{ "rms norm eps", @as(u32, @bitCast(c.rms_norm_eps)) },
         .{ "router scale", @as(u32, @bitCast(c.moe_router_scaling_factor)) },
     }) |f| d.addInt(f[0], f[1]);
@@ -555,6 +553,12 @@ pub const billing_traits: traits.BillingTraits = traits.make(traits.BillingTrait
 
 pub const kernel_traits: traits.KernelTraits = .{};
 
+pub fn reconfigSeats(xfm: Model, n: u32) bool {
+    const m = xfm.arch_state.step5.model orelse return true;
+    m.setSeats(n) catch return false;
+    return true;
+}
+
 pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTraits, .{
     .init = init,
     .deinit = deinit,
@@ -580,6 +584,8 @@ pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTrait
     .load_ubench_mark = load.ubenchMark,
     .load_ubench_rollback = load.ubenchRollback,
     .load_ubench_drop_mark = load.ubenchDropMark,
+    .reconfig_seats = reconfigSeats,
+    .prefetch_lead_rows = prefetch_lead_rows,
 });
 
 pub const PrefixTypes = traits.PrefixTraits(prefix.State, void, prefix.CacheState);

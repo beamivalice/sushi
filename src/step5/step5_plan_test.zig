@@ -143,7 +143,8 @@ test "step5 plan: coolerPipelineScope, archWarmMarker, and envelopeKey distingui
 
         var c_drop = base_cfg;
         c_drop.drop_expert = 4;
-        try testing.expect(!std.mem.eql(u8, &base_scope, &arch.coolerPipelineScope(&c_drop)));
+        // `drop_expert` does not specialize compiled MSL shaders (shared scope), while `archWarmMarker` tracks it.
+        try testing.expectEqualSlices(u8, &base_scope, &arch.coolerPipelineScope(&c_drop));
         try testing.expect(!std.mem.eql(u8, &base_mark, &arch.archWarmMarker(base_scope, &c_drop, 4, kv, &.{ 80, 80 })));
 
         var c_pf = base_cfg;

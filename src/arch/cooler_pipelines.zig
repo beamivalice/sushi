@@ -32,6 +32,7 @@ pub fn addRecipeEnv(d: *manifest.Digest) void {
 }
 
 var cached_build_key: ?[16]u8 = null;
+var cached_archive_key: ?[16]u8 = null;
 
 pub fn buildKey(a: std.mem.Allocator, io: std.Io) ![16]u8 {
     if (!@import("builtin").is_test) {
@@ -43,6 +44,21 @@ pub fn buildKey(a: std.mem.Allocator, io: std.Io) ![16]u8 {
     try manifest.addBuild(&d, a, io, device.archName(&arch_buf), try mlx.engine.metallibPath(&path_buf));
     const key = d.hex();
     if (!@import("builtin").is_test) cached_build_key = key;
+    return key;
+}
+
+/// Build digest for `MTLBinaryArchive` (`metallib` SHA-256 + GPU arch + OS build, NO host `LC_UUID`),
+/// so rebuilding `sushi` with an unchanged `sushi.metallib` hits the precompiled binary archive at 100%.
+pub fn archiveBuildKey(io: std.Io) ![16]u8 {
+    if (!@import("builtin").is_test) {
+        if (cached_archive_key) |k| return k;
+    }
+    var d: manifest.Digest = .{};
+    var arch_buf: [64]u8 = undefined;
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    try manifest.addArchiveBuild(&d, io, device.archName(&arch_buf), try mlx.engine.metallibPath(&path_buf));
+    const key = d.hex();
+    if (!@import("builtin").is_test) cached_archive_key = key;
     return key;
 }
 
@@ -77,6 +93,7 @@ pub const PublishedManifest = struct {
     root: std.Io.Dir,
     from_path: bool,
     key: manifest.Key,
+    archive_build: ?[16]u8 = null,
     written_gen: ?u64 = null,
     archive_loaded: bool = false,
     archive_recipes: usize = 0,
@@ -114,6 +131,8 @@ pub const Plan = struct {
     from_path: bool = false,
     /// Whether `root` is a handle this plan opened, which it closes.
     owns_root: bool = false,
+    /// `LC_UUID`-independent `MTLBinaryArchive` build key (`metallib` SHA-256 + GPU + OS).
+    archive_build: ?[16]u8 = null,
     /// What the last `settle` spent making pipelines ahead, and how many it made.
     made_ns: u64 = 0,
     made_count: u64 = 0,
@@ -171,20 +190,31 @@ pub const Plan = struct {
             else => &.{},
         };
         if (recipes.len == 0) return;
-        if (p.case == .same and p.from_path) {
+        if ((p.case == .same or p.case == .other_build) and p.from_path) {
             if (manifest.configuredRoot()) |root_path| {
                 var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-                if (manifest.archivePath(&path_buf, root_path, p.key)) |apath| {
-                    if (std.c.access(apath.ptr, std.c.F_OK) == 0) {
-                        if (cache.openArchive(apath)) |a| {
-                            p.async_archive = a;
-                            p.archive_loaded = true;
-                            p.archive_recipes = recipes.len;
-                        } else |_| {
-                            log.warn("[pipelines] binary archive {s} unreadable ({s}); building from sushi.metallib\n", .{ dir, cache.lastMetalError() });
-                        }
+                const candidate: ?[:0]const u8 = blk: {
+                    if (p.archive_build) |ab| {
+                        if (manifest.archiveKeyPath(&path_buf, root_path, p.key.scope, ab)) |apath| {
+                            if (std.c.access(apath.ptr, std.c.F_OK) == 0) break :blk apath;
+                        } else |_| {}
                     }
-                } else |_| {}
+                    if (p.case == .same) {
+                        if (manifest.archivePath(&path_buf, root_path, p.key)) |legacy| {
+                            if (std.c.access(legacy.ptr, std.c.F_OK) == 0) break :blk legacy;
+                        } else |_| {}
+                    }
+                    break :blk null;
+                };
+                if (candidate) |apath| {
+                    if (cache.openArchive(apath)) |a| {
+                        p.async_archive = a;
+                        p.archive_loaded = true;
+                        p.archive_recipes = recipes.len;
+                    } else |_| {
+                        log.warn("[pipelines] binary archive {s} unreadable ({s}); building from sushi.metallib\n", .{ dir, cache.lastMetalError() });
+                    }
+                }
             }
         }
         p.async_t0 = load_clock.now();
@@ -213,10 +243,106 @@ pub const Plan = struct {
         return p.owner.settle(p);
     }
 
-    /// After a complete warm: writes the manifest and binary archive only when changed, and removes older builds of
-    /// this scope. A failure is a warning, not a failed load.
+    /// After a complete warm: writes the manifest and binary archive synchronously when changed, and removes older
+    /// builds of this scope. A failure is a warning, not a failed load.
     pub fn store(p: *Plan) void {
         p.owner.store(p);
+    }
+
+    /// After a complete warm on a serving boot: writes `manifest.bin` and prunes older builds synchronously, then
+    /// offloads `MTLBinaryArchive` compilation/serialization onto a background thread managed by `p.owner`
+    /// (joined cleanly on next load, unload, or teardown) so `markReadyLocked` / `/health 200` is never blocked.
+    pub fn storeAsync(p: *Plan) void {
+        p.owner.storeAsync(p);
+    }
+};
+
+const ArchiveWriteJob = struct {
+    arena: std.heap.ArenaAllocator,
+    io: std.Io,
+    key: manifest.Key,
+    total_recipes: usize,
+    archives_dir: ?[]const u8,
+    apath: [:0]const u8,
+    dir: []const u8,
+    recipes: []const manifest.Recipe,
+    written: ?usize = null,
+
+    fn create(
+        io: std.Io,
+        key: manifest.Key,
+        archive_build: ?[16]u8,
+        dir_label: []const u8,
+        src_recipes: []const manifest.Recipe,
+    ) !*ArchiveWriteJob {
+        const root_path = manifest.configuredRoot() orelse return error.NoManifestRoot;
+        const job = try std.heap.c_allocator.create(ArchiveWriteJob);
+        errdefer std.heap.c_allocator.destroy(job);
+        var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const raw_path = if (archive_build) |ab|
+            try manifest.archiveKeyPath(&path_buf, root_path, key.scope, ab)
+        else
+            try manifest.archivePath(&path_buf, root_path, key);
+        const apath = try a.allocSentinel(u8, raw_path.len, 0);
+        @memcpy(apath, raw_path);
+        const archives_dir: ?[]const u8 = if (archive_build != null)
+            try std.fmt.allocPrint(a, "{s}/{s}", .{ root_path, manifest.archives_dir_name })
+        else
+            null;
+        const dir_copy = try a.dupe(u8, dir_label);
+
+        var list: std.ArrayList(manifest.Recipe) = .empty;
+        for (src_recipes) |r| {
+            if (r.kind != .stock and r.kind != .stock_flags) continue;
+            const func = try a.dupe(u8, r.function);
+            const rkey = try a.dupe(u8, r.key);
+            const rflags = try a.dupe(@import("../metal.zig").Flag, r.flags);
+            const rints = try a.dupe(@import("../metal.zig").IntConstant, r.ints);
+            try list.append(a, .{
+                .kind = r.kind,
+                .function = func,
+                .key = rkey,
+                .flags = rflags,
+                .ints = rints,
+            });
+        }
+        job.* = .{
+            .arena = arena,
+            .io = io,
+            .key = key,
+            .total_recipes = src_recipes.len,
+            .archives_dir = archives_dir,
+            .apath = apath,
+            .dir = dir_copy,
+            .recipes = try list.toOwnedSlice(a),
+        };
+        return job;
+    }
+
+    fn run(job: *ArchiveWriteJob) void {
+        if (job.archives_dir) |adir| {
+            io_util.makeDirPath(job.io, adir) catch |e| {
+                log.warn("[pipelines] binary archive dir {s} not created ({s})\n", .{ adir, @errorName(e) });
+                return;
+            };
+        }
+        const t0 = load_clock.now();
+        if (cache.writeArchive(job.io, job.recipes, job.apath)) |n| {
+            log.info("[pipelines] binary archive {s} written: {d} pipelines in {d} ms\n", .{ job.dir, n, (load_clock.now() - t0) / std.time.ns_per_ms });
+            if (n < job.recipes.len) log.warn("[pipelines] binary archive {s}: {d} pipelines were not added; every load makes them from sushi.metallib and writes the archive again\n", .{ job.dir, job.recipes.len - n });
+            job.written = n;
+        } else |e| {
+            log.warn("[pipelines] binary archive {s} not written ({s}: {s})\n", .{ job.dir, @errorName(e), cache.lastMetalError() });
+        }
+    }
+
+    fn destroy(job: *ArchiveWriteJob) void {
+        job.arena.deinit();
+        std.heap.c_allocator.destroy(job);
     }
 };
 
@@ -229,6 +355,26 @@ pub const LoadPipelines = struct {
     settled_scope: ?[16]u8 = null,
     late_written: u64 = 0,
     next_seq: u64 = 1,
+    archive_thread: ?std.Thread = null,
+    archive_job: ?*ArchiveWriteJob = null,
+
+    /// Joins any in-flight background `archive.bin` writer thread and frees its owned snapshot.
+    pub fn joinArchiveWrite(self: *LoadPipelines) void {
+        if (self.archive_thread) |t| {
+            t.join();
+            self.archive_thread = null;
+        }
+        if (self.archive_job) |job| {
+            if (job.written != null) {
+                if (self.published) |*l| if (std.meta.eql(l.key, job.key)) {
+                    l.archive_loaded = true;
+                    l.archive_recipes = job.total_recipes;
+                };
+            }
+            job.destroy();
+            self.archive_job = null;
+        }
+    }
 
     /// Looks up this key's manifest bound to `self`. A problem with the directory or file is a case, never an error.
     pub fn begin(self: *LoadPipelines, a: std.mem.Allocator, io: std.Io, root: ?std.Io.Dir, why_no_root: []const u8, key: manifest.Key, key_ms: u64) Plan {
@@ -269,12 +415,14 @@ pub const LoadPipelines = struct {
         const t0 = load_clock.now();
         const s = scope catch |e| return self.begin(a, io, null, @errorName(e), none, 0);
         const build = buildKey(a, io) catch |e| return self.begin(a, io, null, @errorName(e), none, 0);
+        const arch_build = archiveBuildKey(io) catch null;
         const key_ms = (load_clock.now() - t0) / std.time.ns_per_ms;
         var reason: []const u8 = "";
         const root = openRoot(io, &reason);
         var plan = self.begin(a, io, root, reason, .{ .scope = s, .build = build }, key_ms);
         plan.from_path = root != null;
         plan.owns_root = root != null and root_hook == null;
+        plan.archive_build = arch_build;
         return plan;
     }
 
@@ -293,6 +441,7 @@ pub const LoadPipelines = struct {
     /// clears any prior load's `published` manifest handle (since `pipeline_registry` and `settled_scope` now
     /// belong to this load), and marks `p` active in flight until `store()` commits a completed warm.
     pub fn await(self: *LoadPipelines, p: *Plan) bool {
+        self.joinArchiveWrite();
         p.owner = self;
         if (!p.async_started) p.startAsync();
         // A later warm adds to a manifest only where a complete one stands: once this load settles `pipeline_registry`
@@ -382,16 +531,16 @@ pub const LoadPipelines = struct {
                 return false;
             }
             trusted = p.case == .same;
+            var missed_buf: [64]u8 = undefined;
+            const from: []const u8 = if (!archive_used) "" else if (report.archive_missed == 0) " (binary archive)" else std.fmt.bufPrint(&missed_buf, " (binary archive, {d} not in it)", .{report.archive_missed}) catch " (binary archive)";
             if (p.case == .same) {
                 // Every recipe of the file made, so every one is a pipeline of this process: a manifest rewritten
                 // after a late warm keeps the ones this load never launched.
                 for (recipes) |r| registry.record(r);
-                var missed_buf: [64]u8 = undefined;
-                const from: []const u8 = if (!archive_used) "" else if (report.archive_missed == 0) " (binary archive)" else std.fmt.bufPrint(&missed_buf, " (binary archive, {d} not in it)", .{report.archive_missed}) catch " (binary archive)";
                 log.info("[pipelines] made {d} pipelines from the manifest {s}{s} on {d} threads in {d} ms; an arch may skip its warm forwards (key {d} ms)\n", .{ report.made, dir, from, p.threads, wall_ms, p.key_ms });
                 return true;
             }
-            log.info("[pipelines] manifest of another build, recompiled {d} on {d} threads in {d} ms; the warm forwards run and the manifest {s} is rewritten (key {d} ms)\n", .{ report.made, p.threads, wall_ms, dir, p.key_ms });
+            log.info("[pipelines] manifest of another build, made {d}{s} on {d} threads in {d} ms; the warm forwards run and the manifest {s} is rewritten (key {d} ms)\n", .{ report.made, from, p.threads, wall_ms, dir, p.key_ms });
             return false;
         }
         if (recipes.len > 0) return false;
@@ -414,6 +563,17 @@ pub const LoadPipelines = struct {
     /// deferred mid-load `rewriteLate()` dirtiness), publishes `self.published`, clears the in-flight flag, and
     /// prunes older builds of this scope. A failure is a warning, not a failed load.
     pub fn store(self: *LoadPipelines, p: *Plan) void {
+        self.storeImpl(p, false);
+    }
+
+    /// Same as `store`, but offloads `MTLBinaryArchive` serialization onto a background thread managed by `self`
+    /// so post-load readiness (`/health 200`) never blocks on Metal archive compilation/disk I/O.
+    pub fn storeAsync(self: *LoadPipelines, p: *Plan) void {
+        self.storeImpl(p, true);
+    }
+
+    fn storeImpl(self: *LoadPipelines, p: *Plan, async_archive: bool) void {
+        self.joinArchiveWrite();
         p.owner = self;
         defer {
             if (self.active) |*act| if (p.active_seq != 0 and act.seq == p.active_seq) {
@@ -452,7 +612,19 @@ pub const LoadPipelines = struct {
         self.remember(p);
         pruneOlder(p, root);
         if (archive_needed) {
-            if (writeArchiveForKey(p.io, p.key, dir)) |n| {
+            if (async_archive) {
+                if (ArchiveWriteJob.create(p.io, p.key, p.archive_build, dir, registry.recipes())) |job| {
+                    if (std.Thread.spawn(.{ .stack_size = 512 * 1024 }, ArchiveWriteJob.run, .{job})) |th| {
+                        self.archive_job = job;
+                        self.archive_thread = th;
+                        return;
+                    } else |e| {
+                        log.warn("[pipelines] background archive writer spawn failed ({s}); writing synchronously\n", .{@errorName(e)});
+                        job.destroy();
+                    }
+                } else |_| {}
+            }
+            if (writeArchiveForKey(p.io, p.key, p.archive_build, dir)) |n| {
                 p.archive_loaded = true;
                 p.archive_recipes = total;
                 if (self.published) |*l| {
@@ -471,6 +643,7 @@ pub const LoadPipelines = struct {
             .root = root,
             .from_path = p.from_path,
             .key = p.key,
+            .archive_build = p.archive_build,
             .written_gen = registry.generation,
             .archive_loaded = p.archive_loaded,
             .archive_recipes = p.archive_recipes,
@@ -542,6 +715,7 @@ pub const LoadPipelines = struct {
     /// The model whose manifest this is unloaded: no manifest is rewritten until a load settles the next, and a marker
     /// recorded meanwhile (a vision tower's) is that load's.
     pub fn modelUnloaded(self: *LoadPipelines) void {
+        self.joinArchiveWrite();
         self.published = null;
         self.settled_scope = null;
         self.active = null;
@@ -550,6 +724,7 @@ pub const LoadPipelines = struct {
 
     /// A test's directory is gone with the test: nothing is rewritten after it.
     pub fn forget(self: *LoadPipelines) void {
+        self.joinArchiveWrite();
         self.published = null;
         self.active = null;
     }
@@ -574,6 +749,7 @@ pub const LoadPipelines = struct {
     }
 
     fn rewriteLateImpl(self: *LoadPipelines, with_archive: bool) void {
+        if (with_archive) self.joinArchiveWrite();
         const l = &(self.published orelse return);
         const total = registry.recipes().len;
         const archive_needed = with_archive and l.from_path and (!l.archive_loaded or total > l.archive_recipes);
@@ -593,7 +769,7 @@ pub const LoadPipelines = struct {
             log.info("[pipelines] manifest {s} written again with a later warm: {d} recipes\n", .{ dir, total });
         }
         if (archive_needed) {
-            if (writeArchiveForKey(l.io, l.key, dir) != null) {
+            if (writeArchiveForKey(l.io, l.key, l.archive_build, dir) != null) {
                 l.archive_loaded = true;
                 l.archive_recipes = total;
             }
@@ -619,10 +795,18 @@ fn pruneOlder(p: *const Plan, root: std.Io.Dir) void {
     for (removed.items) |name| log.info("[pipelines] removed the manifest {s} of an older build\n", .{name});
 }
 
-fn writeArchiveForKey(io: std.Io, key: manifest.Key, dir: []const u8) ?usize {
+fn writeArchiveForKey(io: std.Io, key: manifest.Key, archive_build: ?[16]u8, dir: []const u8) ?usize {
     const root_path = manifest.configuredRoot() orelse return null;
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const apath = manifest.archivePath(&path_buf, root_path, key) catch return null;
+    const apath = if (archive_build) |ab| blk: {
+        var dir_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const adir = std.fmt.bufPrint(&dir_path_buf, "{s}/{s}", .{ root_path, manifest.archives_dir_name }) catch return null;
+        io_util.makeDirPath(io, adir) catch |e| {
+            log.warn("[pipelines] binary archive dir {s} not created ({s})\n", .{ adir, @errorName(e) });
+            return null;
+        };
+        break :blk manifest.archiveKeyPath(&path_buf, root_path, key.scope, ab) catch return null;
+    } else (manifest.archivePath(&path_buf, root_path, key) catch return null);
     const t0 = load_clock.now();
     if (cache.writeArchive(io, registry.recipes(), apath)) |n| {
         log.info("[pipelines] binary archive {s} written: {d} pipelines in {d} ms\n", .{ dir, n, (load_clock.now() - t0) / std.time.ns_per_ms });
@@ -634,6 +818,10 @@ fn writeArchiveForKey(io: std.Io, key: manifest.Key, dir: []const u8) ?usize {
         log.warn("[pipelines] binary archive {s} not written ({s}: {s})\n", .{ dir, @errorName(e), cache.lastMetalError() });
         return null;
     }
+}
+
+pub fn joinArchiveWrite() void {
+    state.joinArchiveWrite();
 }
 
 const OpenedRoot = struct { dir: std.Io.Dir, owned: bool };
@@ -963,7 +1151,8 @@ test "pipelines: a recipe a request compiled late and wrote into the manifest is
         p.store();
     }
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const arch = try cache.openArchive(try manifest.archivePath(&path_buf, manifest.configuredRoot().?, key));
+    const ab = try archiveBuildKey(t.io);
+    const arch = try cache.openArchive(try manifest.archiveKeyPath(&path_buf, manifest.configuredRoot().?, key.scope, ab));
     defer arch.release();
     const dev = try metal.device();
     const lib = try stock.lib(dev);
@@ -1588,4 +1777,52 @@ test "pipelines: stqDecodeCode, beginEnvelopeDigest, and hashStruct distinguish 
     var s_rates = base;
     s_rates.rates[2] = '9';
     try t.expect(!std.mem.eql(u8, &h0, &digestOf(key, s_rates)));
+}
+
+test "pipelines: storeAsync writes archive off-path and other_build hits archive via LC_UUID-independent key" {
+    const t = std.testing;
+    const stock = mlx.engine.stock_kernels;
+    try mlx.requireGpu();
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var home_buf: [std.fs.max_path_bytes]u8 = undefined;
+    try manifest.setRootFromHome(home_buf[0..try tmp.dir.realPath(t.io, &home_buf)]);
+    defer manifest.clearRootForTest();
+    defer forget();
+
+    const scope: [16]u8 = @splat('e');
+    const r1: manifest.Recipe = .{ .kind = .stock, .function = "rms_loopedbfloat16", .key = "rms_loopedbfloat16" };
+    const r2: manifest.Recipe = .{ .kind = .stock, .function = "rms_loopedfloat16", .key = "rms_loopedfloat16" };
+
+    // 1. Cold load writes manifest + offloads archive serialization via `storeAsync`, joined cleanly via `modelUnloaded`.
+    registry.resetForTest();
+    const ab = try archiveBuildKey(t.io);
+    {
+        var p = beginScope(t.allocator, t.io, scope);
+        defer p.deinit();
+        try t.expect(!p.settle());
+        registry.record(r1);
+        registry.record(r2);
+        p.storeAsync();
+    }
+    modelUnloaded();
+
+    // 2. Simulate a binary rebuild (`key.build` changed -> `Case.other_build`) with the SAME `archive_build` (same metallib).
+    registry.resetForTest();
+    for ([_]manifest.Recipe{ r1, r2 }) |r| stock.forget(r.key);
+    {
+        var reason: []const u8 = "";
+        const root = openRoot(t.io, &reason);
+        var p = state.begin(t.allocator, t.io, root, reason, .{ .scope = scope, .build = "ffffffffffffffff".* }, 0);
+        p.from_path = root != null;
+        p.owns_root = root != null and root_hook == null;
+        p.archive_build = ab;
+        defer p.deinit();
+        try t.expectEqual(Case.other_build, p.case);
+        // `settle` returns false for `.other_build` (warm markers aren't trusted across binary rebuilds),
+        // yet `p.archive_loaded` MUST be true with 0 archive misses because `archive.bin` is decoupled from LC_UUID.
+        try t.expect(!p.settle());
+        try t.expect(p.archive_loaded);
+        try t.expectEqual(@as(u64, 2), p.made_count);
+    }
 }

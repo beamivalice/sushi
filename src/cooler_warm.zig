@@ -62,12 +62,27 @@ pub var arch_warm_runs_for_test: u32 = 0;
 /// The manifest's name for a served warm that ran whole.
 const marker_function = "served warm";
 
+/// True when `warmServed` needs to warm multi-request joined decode/speculative paths.
+pub fn warmJoinedNeeded(c: *const @import("model.zig").ModelConfig) bool {
+    return c.max_concurrent > 1;
+}
+
+/// True when `warmServed` needs to run the vision `imageRequest` warm stage.
+pub fn warmImageNeeded(c: *const @import("model.zig").ModelConfig) bool {
+    return c.keeps_tower and c.image_token_id != 0 and c.image_token_id < c.vocab_size and c.mrope_section[0] != 0;
+}
+
+/// True when `warmServed` needs to run the vision `spliceAhead` warm stage.
+pub fn warmSpliceNeeded(c: *const @import("model.zig").ModelConfig) bool {
+    return c.keeps_tower and c.image_token_id != 0;
+}
+
 /// What the served warm's requests are made of, as the key of its manifest marker: the manifest's scope (the pack, and
 /// what selects its kernels), the widths, the KV scheme, the drafter and the MTP settings its rounds read (lookup, the
 /// context ceiling, the depth bounds), the bill of its widest request (which reads the whole config) and what the pool
 /// and the checkpoints hold around it. A load that differs in any of them makes or measures what these requests would
 /// not, so it warms in full.
-fn warmMarker(scope: [16]u8, c: *const @import("model.zig").ModelConfig, drafter: ?generate.MtpHeadRef, chunk: u32, top: u32, longest: usize, kv: trunk_mod.KVQuantConfig) [16]u8 {
+pub fn warmMarker(scope: [16]u8, c: *const @import("model.zig").ModelConfig, drafter: ?generate.MtpHeadRef, chunk: u32, top: u32, longest: usize, kv: trunk_mod.KVQuantConfig) [16]u8 {
     var d: manifest.Digest = .{};
     d.add("scope", &scope);
     d.addInt("rung", top);
@@ -90,11 +105,11 @@ fn warmMarker(scope: [16]u8, c: *const @import("model.zig").ModelConfig, drafter
     d.addInt("checkpoint stride", @import("server_state.zig").ssm_checkpoint_stride);
     d.addInt("indexer budget", c.indexer_budget);
     d.addInt("vocab", c.vocab_size);
-    d.addInt("image", @intFromBool(c.image_token_id != 0 and c.image_token_id < c.vocab_size and c.mrope_section[0] != 0));
+    d.addInt("image", @intFromBool(warmImageNeeded(c)));
+    d.addInt("splice", @intFromBool(warmSpliceNeeded(c)));
+    d.addInt("joined warm", @intFromBool(warmJoinedNeeded(c)));
     d.addInt("streaming", @intFromBool(c.expert_streaming));
     d.addInt("resident", @intFromBool(c.expert_resident));
-    d.addInt("expert cache", c.expert_cache_bytes);
-    d.addInt("ssd budget", c.expert_ssd_budget_bytes);
     return d.hex();
 }
 
@@ -329,20 +344,22 @@ pub fn warmServed(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, drafter: ?gener
         try request(io, a, xfm, ids[0 .. c.indexer_budget - 8], spec, .{ .temperature = 0 }, 48, 0);
         stages.record("indexer");
     }
-    if (spec.drafter) |d| {
-        for ([_]sampler.SamplingParams{ .{ .temperature = 0 }, sampled[3] }) |sp| {
-            for (2..4) |rows| {
-                const prompts = [_][]const u32{ ids[0..9], ids[0..40], ids[0..23] };
-                try joinedRounds(io, a, xfm, d, prompts[0..rows], sp, 12);
+    if (warmJoinedNeeded(c)) {
+        if (spec.drafter) |d| {
+            for ([_]sampler.SamplingParams{ .{ .temperature = 0 }, sampled[3] }) |sp| {
+                for (2..4) |rows| {
+                    const prompts = [_][]const u32{ ids[0..9], ids[0..40], ids[0..23] };
+                    try joinedRounds(io, a, xfm, d, prompts[0..rows], sp, 12);
+                }
             }
+            stages.record("joined_rounds");
         }
-        stages.record("joined_rounds");
+        try joinedRows(io, a, xfm, ids);
+        stages.record("joined_rows");
     }
-    try joinedRows(io, a, xfm, ids);
-    stages.record("joined_rows");
-    if (c.image_token_id != 0 and c.image_token_id < c.vocab_size and c.mrope_section[0] != 0) try imageRequest(io, a, xfm, spec.drafter, .{ .temperature = 0 }, 40, 16, 16);
+    if (warmImageNeeded(c)) try imageRequest(io, a, xfm, spec.drafter, .{ .temperature = 0 }, 40, 16, 16);
     const added_ms = added.read() / std.time.ns_per_ms;
-    if (c.image_token_id != 0) try spliceAhead(xfm);
+    if (warmSpliceNeeded(c)) try spliceAhead(xfm);
     stages.record("image");
     try mlx.engine.makeCopiesAhead();
     stages.record("copies");
@@ -1203,4 +1220,46 @@ test "cooler warm: warmSamplerPipelines and warmGlueVerdict exercise greedy, fil
         defer _ = mlx.mlx_array_free(committed);
         try warmGlueVerdict(&xfm, eng, logits_r, row_ids, row_ids_i64, committed, 9, &flt, &pens);
     }
+}
+
+test "cooler warm: warmMarker ignores expert cache/SSD budgets and gates joined/image stages on max_concurrent/keeps_tower" {
+    const t = std.testing;
+    const kv = trunk_mod.KVQuantConfig.dense;
+    const scope: [16]u8 = @splat('7');
+
+    var base: @import("model.zig").ModelConfig = .{
+        .model_type = "qwen4_exp",
+        .vocab_size = 152064,
+        .max_concurrent = 1,
+        .keeps_tower = false,
+        .image_token_id = 151655,
+        .mrope_section = .{ 16, 24, 24 },
+        .expert_streaming = true,
+        .expert_cache_bytes = 4 << 30,
+        .expert_ssd_budget_bytes = 10 << 30,
+    };
+    try t.expect(!warmJoinedNeeded(&base));
+    try t.expect(!warmImageNeeded(&base));
+    try t.expect(!warmSpliceNeeded(&base));
+
+    const m0 = warmMarker(scope, &base, null, 2048, 2048, 2048, kv);
+
+    // Changing expert cache / SSD budget must NOT invalidate `warmMarker`.
+    var diff_budget = base;
+    diff_budget.expert_cache_bytes = 12 << 30;
+    diff_budget.expert_ssd_budget_bytes = 32 << 30;
+    try t.expectEqualSlices(u8, &m0, &warmMarker(scope, &diff_budget, null, 2048, 2048, 2048, kv));
+
+    // Enabling concurrency (>1) enables joined warm stages and distinguishes the marker.
+    var conc = base;
+    conc.max_concurrent = 4;
+    try t.expect(warmJoinedNeeded(&conc));
+    try t.expect(!std.mem.eql(u8, &m0, &warmMarker(scope, &conc, null, 2048, 2048, 2048, kv)));
+
+    // Enabling vision tower (`keeps_tower = true`) enables image/splice stages and distinguishes the marker.
+    var vis = base;
+    vis.keeps_tower = true;
+    try t.expect(warmImageNeeded(&vis));
+    try t.expect(warmSpliceNeeded(&vis));
+    try t.expect(!std.mem.eql(u8, &m0, &warmMarker(scope, &vis, null, 2048, 2048, 2048, kv)));
 }
