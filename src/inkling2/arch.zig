@@ -253,6 +253,7 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
     st.trunk = try inkling2_load.loadTrunk(allocator, s, dir, &cfg, null);
     st.rcfg = try inkling2_real.refConfig(cfg, allocator);
     st.gw = try inkling2_real.gpuWeightsFromTrunk(allocator, &st.trunk.?, cfg);
+    try inkling2_real.quantizeTrunk(allocator, &st.gw.?);
     st.experts = try inkling2_real.StqExperts.init(allocator, pack);
     st.gpu = try forward_ops.GpuState.initState(allocator, st.rcfg.?);
     if (cfg.has_mtp and cfg.mtp_n_targets > 0 and cfg.mtp_block > 1 and mtpOn()) {

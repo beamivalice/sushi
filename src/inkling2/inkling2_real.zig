@@ -235,6 +235,50 @@ fn nullList(a: std.mem.Allocator, n: usize) ![]?Arr {
 /// `[(n-1)*3, h]`. `w13`/`w2` quedan `null` por capa: el MoE del modelo real es STQ. El handle de
 /// `attn_queries` es propio del llamador (`mlx_array_free`); las listas las libera
 /// `GpuWeights.deinit`, los arrays siguen siendo del tronco.
+/// Quantizes `w` `[out, in]` (affine, group 128, `bits`) on `s` and evaluates it.
+fn quantize(s: mlx.mlx_stream, w: Arr, bits: c_int) !forward_ops.QW {
+    var triple = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(triple);
+    try mlx.check(mlx.mlx_quantize(&triple, w, mlx.mlx_optional_int.some(128), mlx.mlx_optional_int.some(bits), "affine", .{}, s));
+    var q: forward_ops.QW = .{ .w = mlx.mlx_array_new(), .s = mlx.mlx_array_new(), .b = mlx.mlx_array_new(), .bits = bits };
+    errdefer q.free();
+    try mlx.check(mlx.mlx_vector_array_get(&q.w, triple, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&q.s, triple, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&q.b, triple, 2));
+    for ([_]Arr{ q.w, q.s, q.b }) |a| try mlx.check(mlx.mlx_array_eval(a));
+    return q;
+}
+
+/// Bits for the trunk's big projections (`SUSHI_INKLING2_QTRUNK`: 0 keeps bf16; default 8).
+fn qtrunkBits() c_int {
+    const raw = std.c.getenv("SUSHI_INKLING2_QTRUNK") orelse return 8;
+    const v = std.fmt.parseInt(c_int, std.mem.span(raw), 10) catch return 8;
+    return switch (v) {
+        0, 4, 5, 6, 8 => v,
+        else => 8,
+    };
+}
+
+/// Adds affine-quantized copies of `kvqr`, `wo` and the LM head to `gw` (see `GpuWeights.kvqr_q`).
+pub fn quantizeTrunk(allocator: std.mem.Allocator, gw: *GpuWeights) !void {
+    const bits = qtrunkBits();
+    if (bits == 0) return;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    const n = gw.kvqr.len;
+    const kq = try allocator.alloc(?forward_ops.QW, n);
+    @memset(kq, null);
+    gw.kvqr_q = kq;
+    const wq = try allocator.alloc(?forward_ops.QW, n);
+    @memset(wq, null);
+    gw.wo_q = wq;
+    for (0..n) |l| {
+        if (gw.kvqr[l]) |w| kq[l] = try quantize(s, w, bits);
+        if (gw.wo[l]) |w| wq[l] = try quantize(s, w, bits);
+    }
+    gw.lm_head_q = try quantize(s, gw.lm_head, bits);
+}
+
 pub fn gpuWeightsFromTrunk(allocator: std.mem.Allocator, t: *const inkling2_load.TrunkArrays, cfg: inkling2_config.Config) !GpuWeights {
     const n: usize = cfg.num_hidden_layers;
     if (n == 0) return error.ShapeMismatch;
@@ -535,7 +579,8 @@ pub fn generate(
     defer trunk.deinit(a);
     const rcfg = try refConfig(cfg, a);
     defer a.free(rcfg.local);
-    const gw = try gpuWeightsFromTrunk(a, &trunk, cfg);
+    var gw = try gpuWeightsFromTrunk(a, &trunk, cfg);
+    try quantizeTrunk(a, &gw);
     defer gw.deinit(a);
     defer _ = mlx.mlx_array_free(gw.attn_queries);
     var state = try forward_ops.GpuState.initState(a, rcfg);

@@ -68,6 +68,11 @@ pub const GpuWeights = struct {
     ctrl_down: []?Arr = &.{}, // [4, gate_rank, 2 * hidden] en capas del núcleo
     ctrl_gain: []?Arr = &.{}, // [4, hidden, gate_rank] en capas del núcleo
     ctrl_forget: []?Arr = &.{}, // [4, hidden, gate_rank] en capas del núcleo
+    /// Affine-quantized copies of the big trunk projections (real path only; `SUSHI_INKLING2_QTRUNK`): `kvqr`, `wo`
+    /// and the LM head. Decode reads every byte of them each visit, so their width is the decode budget.
+    kvqr_q: []?QW = &.{},
+    wo_q: []?QW = &.{},
+    lm_head_q: ?QW = null,
 
     /// Frees the list containers; the arrays belong to the `Ops` `upload` ran on.
     pub fn deinit(self: GpuWeights, allocator: std.mem.Allocator) void {
@@ -83,8 +88,40 @@ pub const GpuWeights = struct {
         for (lists) |list| {
             if (list.len > 0) allocator.free(list);
         }
+        for ([_][]?QW{ self.kvqr_q, self.wo_q }) |list| {
+            for (list) |opt| if (opt) |q| q.free();
+            if (list.len > 0) allocator.free(list);
+        }
+        if (self.lm_head_q) |q| q.free();
     }
 };
+
+/// An affine-quantized weight `[out, in]` (`mlx_quantize`, group 128): packed values, scales, biases.
+pub const QW = struct {
+    w: Arr,
+    s: Arr,
+    b: Arr,
+    bits: c_int,
+
+    pub fn free(q: QW) void {
+        for ([_]Arr{ q.w, q.s, q.b }) |a| _ = mlx.mlx_array_free(a);
+    }
+
+    /// Rows `r0..r1` of the weight (quantization runs along the input axis, so rows cut cleanly).
+    fn rows(q: QW, o: *Ops, r0: c_int, r1: c_int) !QW {
+        return .{ .w = try o.slice(q.w, 0, r0, r1), .s = try o.slice(q.s, 0, r0, r1), .b = try o.slice(q.b, 0, r0, r1), .bits = q.bits };
+    }
+};
+
+/// `x @ wᵀ` with a quantized `w` (bf16 activations in, f32 out, like `linear`).
+fn qlinear(o: *Ops, x: Arr, q: QW) !Arr {
+    const xb = if (mlx.mlx_array_dtype(x) != .bfloat16) try o.cast(x, .bfloat16) else x;
+    return o.cast(try o.qmmBits(xb, q.w, q.s, q.b, true, q.bits), .float32);
+}
+
+fn optQ(list: []const ?QW, l: usize) ?QW {
+    return if (l < list.len) list[l] else null;
+}
 
 fn ci(v: usize) c_int {
     return @intCast(v);
@@ -589,7 +626,7 @@ fn attnLayer(cfg: Config, l: usize) ref_attn.Layer {
 /// resultado es un handle propio del `Ops`: lo libera su `deinit`.
 fn logitHead(o: *Ops, cfg: Config, gw: GpuWeights, hidden: Arr) !Arr {
     const c = cfg.logit_softcap;
-    const raw = try linear(o, hidden, gw.lm_head);
+    const raw = if (gw.lm_head_q) |q| try qlinear(o, hidden, q) else try linear(o, hidden, gw.lm_head);
     const capped = try o.binary(.mul, try o.scalar(c, .float32), try raw1(o, mlx.mlx_tanh, try o.binary(.mul, raw, try o.scalar(1.0 / c, .float32))));
     if (cfg.unpadded_vocab >= cfg.vocab) return capped;
     const t = mlx.getShape(capped)[0];
@@ -752,7 +789,17 @@ fn runLayer(
     var kc: Arr = undefined;
     var vc: Arr = undefined;
     var pq: Arr = undefined;
-    if (n_streams == 1) {
+    if (optQ(gw.kvqr_q, l)) |kq| {
+        if (n_streams == 1) {
+            pq = try qlinear(&lo, streams[0], kq);
+            kc = try lo.slice(pq, 1, 0, kvhd);
+            vc = try lo.slice(pq, 1, kvhd, 2 * kvhd);
+        } else {
+            kc = try qlinear(&lo, streams[1], try kq.rows(&lo, 0, kvhd));
+            vc = try qlinear(&lo, streams[2], try kq.rows(&lo, kvhd, 2 * kvhd));
+            pq = try qlinear(&lo, streams[0], try kq.rows(&lo, 2 * kvhd, split_sum));
+        }
+    } else if (n_streams == 1) {
         pq = try linear(&lo, streams[0], kvqr);
         kc = try lo.slice(pq, 1, 0, kvhd);
         vc = try lo.slice(pq, 1, kvhd, 2 * kvhd);
@@ -813,7 +860,7 @@ fn runLayer(
     const pp = try ctx.pos.get(ctx.so, alayer, win_start, ctx.q_pos, ctx.kv_pos[win_start..ctx.total]);
     const attn_out = try prim.attentionPreppedPos(&lo, alayer, q, k_view, v_view, r, gate, sinks, scales, try need(gw.rel_proj[l]), ctx.q_pos, ctx.kv_pos[win_start..ctx.total], pp);
     try real.profile.lap(2, attn_out); // fase 2: atención
-    const attn_in = try linear(&lo, attn_out, try need(gw.wo[l]));
+    const attn_in = if (optQ(gw.wo_q, l)) |woq| try qlinear(&lo, attn_out, woq) else try linear(&lo, attn_out, try need(gw.wo[l]));
     const aco = try prim.shortConv(&lo, attn_in, try need(gw.attn_sconv[l]), state.attn_state[visit]);
     if (state.spec) try stashWindow(&state.stash_attn[visit], &lo, state.attn_state[visit], attn_in, K);
     try putState(&state.attn_state[visit], aco.tail);
