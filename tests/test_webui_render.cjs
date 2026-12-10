@@ -9,6 +9,30 @@ const app = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 const purifier = html.match(/<script id="dompurify">([\s\S]*?)<\/script>/)?.[1] || '';
 const helpers = app.slice(app.indexOf('function icon('), app.indexOf('async function copyText('));
 const renderer = app.slice(app.indexOf('function inlineNodes('), app.indexOf('function readSsePayloads('));
+// Node-level checks for the Board Workers "Active" time formatters (pure functions, no DOM).
+{
+  const vm = require('node:vm');
+  const sandbox = { window: {} };
+  vm.runInNewContext(fs.readFileSync(path.resolve(__dirname, '../src/webui/js/board_workers.js'), 'utf8'), sandbox);
+  const { formatActiveTime, formatActiveTooltip } = sandbox.window.SushiBoardModules;
+  const cases = [
+    [undefined, '—'], [null, '—'], ['', '—'], [NaN, '—'], [-1, '—'], [0, '00:00'], [59, '00:00'], [60, '00:01'],
+    [3660, '01:01'], [3900, '01:05'], [86399, '23:59'], [86400, '1d 0h'], [169200, '1d 23h'],
+    [8553599, '98d 23h'], [8553600, '99d'], [200 * 86400, '99d'],
+  ];
+  for (const [input, want] of cases) {
+    const got = formatActiveTime(input);
+    if (got !== want) throw new Error(`formatActiveTime(${String(input)}) = ${got}, want ${want}`);
+  }
+  const tips = [
+    [undefined, 'Active time unavailable'], [4980, 'Active time: 1h 23m'], [169200, 'Active time: 1d 23h'],
+    [120 * 86400 + 5 * 3600, 'Active time: 120d 5h (capped at 99d)'],
+  ];
+  for (const [input, want] of tips) {
+    const got = formatActiveTooltip(input);
+    if (got !== want) throw new Error(`formatActiveTooltip(${String(input)}) = ${got}, want ${want}`);
+  }
+}
 const checks = async function () {
   const results = document.getElementById('results');
   let failures = 0;

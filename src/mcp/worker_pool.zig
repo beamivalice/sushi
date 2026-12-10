@@ -507,6 +507,7 @@ pub const WorkerPool = struct {
             .tel = .{
                 .allocator = a,
                 .io = self.io,
+                .active_started_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds(),
                 .last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds(),
             },
         };
@@ -1197,6 +1198,7 @@ pub const WorkerPool = struct {
             try out.print(a, ",\"cwd\":{f}", .{json_text.Str{ .s = w.cwd }});
         }
         const stall_sec = w.tel.refreshStallSecLocked();
+        const active_sec = w.tel.activeSecLocked();
         const last_cm = w.tel.lastCompactModelLocked();
         try out.print(
             a,
@@ -1228,9 +1230,10 @@ pub const WorkerPool = struct {
         }
         try out.print(
             a,
-            ",\"stall_sec\":{d},\"prompt_tokens\":{d},\"completion_tokens\":{d},\"cached_tokens\":{d}",
+            ",\"stall_sec\":{d},\"active_sec\":{d},\"prompt_tokens\":{d},\"completion_tokens\":{d},\"cached_tokens\":{d}",
             .{
                 stall_sec,
+                active_sec,
                 w.tel.prompt_tokens,
                 w.tel.completion_tokens,
                 w.tel.cached_tokens,

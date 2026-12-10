@@ -26,6 +26,38 @@
     return !/worker not found|not_found_error/i.test(String(raw || ""));
   }
 
+  function activeSecOrNull(sec) {
+    if (sec === null || sec === undefined || sec === "") return null;
+    const n = Number(sec);
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
+  }
+
+  /** Compact active time: `HH:MM` below 24h, `Dd Hh` up to 98d, then capped `99d`; `—` when unavailable. */
+  function formatActiveTime(sec) {
+    const s = activeSecOrNull(sec);
+    if (s === null) return "—";
+    const totalMin = Math.floor(s / 60);
+    if (totalMin < 24 * 60) {
+      return `${String(Math.floor(totalMin / 60)).padStart(2, "0")}:${String(totalMin % 60).padStart(2, "0")}`;
+    }
+    const days = Math.floor(totalMin / (24 * 60));
+    if (days >= 99) return "99d";
+    return `${days}d ${Math.floor((totalMin % (24 * 60)) / 60)}h`;
+  }
+
+  function formatActiveTooltip(sec) {
+    const s = activeSecOrNull(sec);
+    if (s === null) return "Active time unavailable";
+    const totalMin = Math.floor(s / 60);
+    const days = Math.floor(totalMin / (24 * 60));
+    const hours = Math.floor((totalMin % (24 * 60)) / 60);
+    const mins = totalMin % 60;
+    if (days >= 99) return `Active time: ${days}d ${hours}h (capped at 99d)`;
+    if (days >= 1) return `Active time: ${days}d ${hours}h`;
+    if (hours >= 1) return `Active time: ${hours}h ${mins}m`;
+    return `Active time: ${mins}m ${s % 60}s`;
+  }
+
   function sanitizeStateSlug(raw) {
     return String(raw || "").toLowerCase().replace(/[^a-z0-9_-]/g, "-") || "unknown";
   }
@@ -114,6 +146,7 @@
       } else {
         title += `\nTurns: ${ts.turns}`;
       }
+      if (activeSecOrNull(w.active_sec) !== null) title += `\n${formatActiveTooltip(w.active_sec)}`;
       if (activeTool) title += `\nTool: ${activeTool}`;
       if (state === "running" || state === "working") {
         const thinkPreview = typeof w.thinking_preview === "string" ? w.thinking_preview.trim() : "";
@@ -669,6 +702,7 @@
         activity: colOf("activity"),
         context: colOf("context"),
         turns: colOf("turns"),
+        active: colOf("active"),
         actions: colOf("actions"),
       };
 
@@ -769,6 +803,7 @@
         actCell, stPill, toolChip, snippet, lastStateSlug: "",
         compactionsPill, compactBtn, rightSlot, capLeftText, capPctEl, ctxMeter, tokLeft, tokWrap, ctxMode: "",
         turnsSig: "",
+        activeSpan: null,
         actionsWrap, mentionBtn, pauseBtn, abortBtn, deleteBtn, actionsDead: null,
       };
       tr._ui = ui;
@@ -834,6 +869,7 @@
       const pendingAction = pendingActionWorkers.has(wid);
       const off = ctx.isOffline();
 
+      const activeText = formatActiveTime(w.active_sec);
       const rowSig = [
         wid, name, state, dead ? 1 : 0, crashed ? 1 : 0, exitDetail, lastError, activeTool,
         isLogActive ? 1 : 0, isPreserved ? 1 : 0, accessRaw, cwdText, cwdTip, stallMins, w.pid || "",
@@ -841,7 +877,7 @@
         thinkPrev, streamCh, thinkCh,
         Number.isFinite(ptok) ? ptok : "", Number.isFinite(ctok) ? ctok : "", Number.isFinite(cached) ? cached : "",
         maxCtx, w.context_tokens ?? "", w.ctx_pct ?? "", compactions, w.last_compact_model || "",
-        ts.turns, ts.burst, ts.budget, ts.maxTurns,
+        ts.turns, ts.burst, ts.budget, ts.maxTurns, activeText,
         isEditing ? 1 : 0, isEditing && !isPreserved ? editingBudgetDraft : "",
         pendingBudget ? 1 : 0, pendingAction ? 1 : 0, off ? 1 : 0,
         w.stderr_preview || "",
@@ -1078,6 +1114,18 @@
         }
       }
 
+      // 5b. Active time cell (keyed by formatted text: no DOM churn between minute ticks)
+      if (ui.cols.active) {
+        if (!ui.activeSpan) {
+          ui.activeSpan = UI.el("span", { class: "bw-active num" });
+          ui.cols.active.replaceChildren(ui.activeSpan);
+        }
+        UI.patchText(ui.activeSpan, activeText);
+        const nextCls = "bw-active num" + (activeText === "—" || dead ? " is-muted" : "");
+        if (ui.activeSpan.className !== nextCls) ui.activeSpan.className = nextCls;
+        UI.patchAttr(ui.activeSpan, "title", formatActiveTooltip(w.active_sec));
+      }
+
       // 6. Actions cell (@ + Pause/Resume + Abort -> Delete once ended)
       if (ui.cols.actions) {
         const busy = pendingAction || off;
@@ -1125,6 +1173,7 @@
         { key: "activity", label: "State & Activity", className: "bw-activity-td" },
         { key: "context", label: "Context", className: "bw-ctx-td" },
         { key: "turns", label: "Turns / Budget" },
+        { key: "active", label: "Active", className: "bw-active-td", align: "right" },
         { key: "actions", label: "Actions", align: "right" },
       ],
       rowKey: (w) => String(w.worker_id || w.name || "worker"),
@@ -1255,4 +1304,6 @@
   }
 
   mods.createWorkers = createWorkers;
+  mods.formatActiveTime = formatActiveTime;
+  mods.formatActiveTooltip = formatActiveTooltip;
 })();
