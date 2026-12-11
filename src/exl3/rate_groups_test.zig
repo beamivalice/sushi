@@ -2848,6 +2848,159 @@ test "exl3 fold_gated and rate_groups gatedFold run with shared logit on engine"
     try t.expectEqualSlices(u8, ragged_bytes[0], ragged_bytes[1]);
 }
 
+test "exl3 fold_gated and rate_groups trellis shared expert fz_tg_slab Cooler metallib matches MLX bit-for-bit across down_prepared and down" {
+    try mlx.requireGpu();
+    const fold_gated = @import("fold_gated.zig");
+    const t = std.testing;
+    const was = mlx.engine.enabled;
+    defer mlx.engine.enabled = was;
+
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const hidden: c_int = 256;
+    const inter: c_int = 128;
+    const width: c_int = 256;
+    const gs: c_int = 64;
+    const rows: c_int = 2;
+    const topk: c_int = 2;
+    const dec: exl3.Decode = .{ .codebook = .mcg, .window = .w16 };
+    kernels.setDecodeParams(dec);
+    defer kernels.setDecodeParams(.mul1);
+
+    var prng = std.Random.DefaultPrng.init(0xf01d_7731);
+    const rnd = prng.random();
+    const gu_tiles: usize = @intCast(@divExact(hidden, 16) * @divExact(2 * width, 16) * 64);
+    const gu_codes_h = try alloc.alloc(u16, gu_tiles);
+    for (gu_codes_h) |*v| v.* = rnd.int(u16);
+    const gu_su_h = try alloc.alloc(u16, @intCast(2 * hidden));
+    for (gu_su_h) |*v| v.* = exl3.f32ToF16Bits((rnd.float(f32) - 0.5) * 0.25);
+    const gu_sv_h = try alloc.alloc(u16, @intCast(2 * width));
+    for (gu_sv_h) |*v| v.* = exl3.f32ToF16Bits((rnd.float(f32) - 0.5) * 0.125);
+
+    const dn_tiles: usize = @intCast(@divExact(width, 16) * @divExact(hidden, 16) * 64);
+    const dn_codes_h = try alloc.alloc(u16, dn_tiles);
+    for (dn_codes_h) |*v| v.* = rnd.int(u16);
+    const dn_su_h = try alloc.alloc(u16, @intCast(width));
+    for (dn_su_h) |*v| v.* = exl3.f32ToF16Bits((rnd.float(f32) - 0.5) * 0.25);
+    const dn_sv_h = try alloc.alloc(u16, @intCast(hidden));
+    for (dn_sv_h) |*v| v.* = exl3.f32ToF16Bits((rnd.float(f32) - 0.5) * 0.125);
+
+    const lw_h = try alloc.alloc(u32, @intCast(@divExact(hidden, 4)));
+    for (lw_h) |*v| v.* = rnd.int(u32);
+    const lsc_h = try alloc.alloc(u16, @intCast(@divExact(hidden, gs)));
+    for (lsc_h) |*v| v.* = exl3.f32ToF16Bits(0.01);
+    const lbi_h = try alloc.alloc(u16, @intCast(@divExact(hidden, gs)));
+    @memset(lbi_h, 0);
+    const sig_h = try alloc.alloc(u16, 65536);
+    for (sig_h, 0..) |*v, i| {
+        const x_f: f32 = @bitCast(@as(u32, @intCast(i)) << 16);
+        const s_f: f32 = if (std.math.isFinite(x_f)) 1.0 / (1.0 + @exp(-std.math.clamp(x_f, -20.0, 20.0))) else 0.5;
+        v.* = @truncate(@as(u32, @bitCast(s_f)) >> 16);
+    }
+
+    var single_prep_bytes: [2][]u8 = undefined;
+    var single_fused_bytes: [2][]u8 = undefined;
+    var ragged_bytes: [2][]u8 = undefined;
+
+    for ([_]bool{ false, true }, 0..) |on_engine, pass_i| {
+        mlx.engine.enabled = on_engine;
+        const s = if (on_engine) mlx.engine.stream() else mlx.gpuStream();
+        const scope = host_side.enter(s);
+        defer scope.end();
+
+        const rates = [_][3]u32{ .{ 64, 64, 64 }, .{ 32, 32, 32 } };
+        const experts = [_]u32{ 2, 2 };
+        var f = try Fixture.init(alloc, s, .{ .hidden = @intCast(hidden), .inter = @intCast(inter), .rates = &rates, .experts = &experts, .rows = @intCast(rows), .topk = @intCast(topk), .seed = 0x7732 });
+        defer f.deinit();
+
+        const x_bf = try rg.cast(s, f.x, .bfloat16);
+        defer _ = mlx.mlx_array_free(x_bf);
+        var x3 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x3);
+        try mlx.check(mlx.mlx_reshape(&x3, x_bf, &[_]c_int{ 1, rows, hidden }, 3, s));
+        var inds3 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(inds3);
+        try mlx.check(mlx.mlx_reshape(&inds3, f.slots, &[_]c_int{ 1, rows, topk }, 3, s));
+        var scores3 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(scores3);
+        try mlx.check(mlx.mlx_reshape(&scores3, f.scores, &[_]c_int{ 1, rows, topk }, 3, s));
+
+        const s_ids = [_]u32{ 0, 1, 1, 0 };
+        const s_inds = try host_side.made(mlx.mlx_array_new_data(&s_ids, &.{ 1, rows, topk }, 3, .uint32));
+        defer _ = mlx.mlx_array_free(s_inds);
+
+        const mkBf = struct {
+            fn f16ToBf(st: mlx.mlx_stream, src: []const u16, shape: []const c_int) !mlx.mlx_array {
+                const h = try host_side.made(mlx.mlx_array_new_data(src.ptr, shape.ptr, @intCast(shape.len), .float16));
+                defer _ = mlx.mlx_array_free(h);
+                return rg.cast(st, h, .bfloat16);
+            }
+        }.f16ToBf;
+
+        const gu_w = try host_side.made(mlx.mlx_array_new_data(gu_codes_h.ptr, &.{ 1, @divExact(hidden, 16), @divExact(2 * width, 16), 64 }, 4, .uint16));
+        defer _ = mlx.mlx_array_free(gu_w);
+        const gu_su = try host_side.made(mlx.mlx_array_new_data(gu_su_h.ptr, &.{ 2, hidden }, 2, .float16));
+        defer _ = mlx.mlx_array_free(gu_su);
+        const gu_sv = try host_side.made(mlx.mlx_array_new_data(gu_sv_h.ptr, &.{ 1, 2 * width }, 2, .float16));
+        defer _ = mlx.mlx_array_free(gu_sv);
+
+        const dn_w = try host_side.made(mlx.mlx_array_new_data(dn_codes_h.ptr, &.{ 1, @divExact(width, 16), @divExact(hidden, 16), 64 }, 4, .uint16));
+        defer _ = mlx.mlx_array_free(dn_w);
+        const dn_su = try host_side.made(mlx.mlx_array_new_data(dn_su_h.ptr, &.{ 1, width }, 2, .float16));
+        defer _ = mlx.mlx_array_free(dn_su);
+        const dn_sv = try host_side.made(mlx.mlx_array_new_data(dn_sv_h.ptr, &.{ 1, hidden }, 2, .float16));
+        defer _ = mlx.mlx_array_free(dn_sv);
+
+        const lw = try host_side.made(mlx.mlx_array_new_data(lw_h.ptr, &.{ 1, @divExact(hidden, 4) }, 2, .uint32));
+        defer _ = mlx.mlx_array_free(lw);
+        const lsc = try mkBf(s, lsc_h, &.{ 1, @divExact(hidden, gs) });
+        defer _ = mlx.mlx_array_free(lsc);
+        const lbi = try mkBf(s, lbi_h, &.{ 1, @divExact(hidden, gs) });
+        defer _ = mlx.mlx_array_free(lbi);
+        const sig = try host_side.made(mlx.mlx_array_new_data(sig_h.ptr, &.{65536}, 1, .bfloat16));
+        defer _ = mlx.mlx_array_free(sig);
+
+        const sh: riders.Shared = .{
+            .sigmoid = sig,
+            .logit = .{ .weight = lw, .scales = lsc, .biases = lbi },
+            .trellis = .{
+                .gate_up = .{ .trellis = gu_w, .suh = gu_su, .svh = gu_sv },
+                .down = .{ .trellis = dn_w, .suh = dn_su, .svh = dn_sv },
+                .dec = dec,
+            },
+        };
+
+        fold_gated.down_prep_override = null;
+        defer fold_gated.down_prep_override = null;
+        const y_prep = (try fold_gated.moeGatedSharedFolded(s, x3, f.banks[0], s_inds, scores3, dec, sh, null)) orelse return error.TestUnexpectedResult;
+        defer _ = mlx.mlx_array_free(y_prep);
+
+        fold_gated.down_prep_override = false;
+        const y_fused = (try fold_gated.moeGatedSharedFolded(s, x3, f.banks[0], s_inds, scores3, dec, sh, null)) orelse return error.TestUnexpectedResult;
+        defer _ = mlx.mlx_array_free(y_fused);
+        fold_gated.down_prep_override = null;
+
+        const y_rg = (try rg.moeGatedSharedFolded(s, x3, &f.rb, inds3, scores3, dec, sh, null)) orelse return error.TestUnexpectedResult;
+        defer _ = mlx.mlx_array_free(y_rg);
+
+        var c1 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(c1);
+        var c2 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(c2);
+        var c3 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(c3);
+        single_prep_bytes[pass_i] = try alloc.dupe(u8, try bytesOf(s, y_prep, &c1));
+        single_fused_bytes[pass_i] = try alloc.dupe(u8, try bytesOf(s, y_fused, &c2));
+        ragged_bytes[pass_i] = try alloc.dupe(u8, try bytesOf(s, y_rg, &c3));
+    }
+    try t.expectEqualSlices(u8, single_prep_bytes[0], single_prep_bytes[1]);
+    try t.expectEqualSlices(u8, single_fused_bytes[0], single_fused_bytes[1]);
+    try t.expectEqualSlices(u8, single_prep_bytes[0], single_fused_bytes[0]);
+    try t.expectEqualSlices(u8, ragged_bytes[0], ragged_bytes[1]);
+}
+
 test "exl3 rate groups: gated fold prepared modes are bit-identical to fused on MLX and Cooler" {
     const t = std.testing;
     try mlx.requireGpu();

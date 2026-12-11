@@ -324,7 +324,7 @@ test "Qwen shared expert folded into the one-bank routed launches is bit exact t
                 try weights(&wops, std.testing.allocator, rnd, s, hidden, inter, group, 1, 0);
             var scope = Ops{ .s = s };
             defer scope.deinit();
-            var pairs: [fold_rows.len * 2]SameBitsPair = undefined;
+            var pairs: [fold_rows.len * 4]SameBitsPair = undefined;
             var n_pairs: usize = 0;
             defer freeSameBitsPairs(pairs[0..n_pairs]);
             for (fold_rows) |rows| {
@@ -338,15 +338,20 @@ test "Qwen shared expert folded into the one-bank routed launches is bit exact t
                     if (router_logit) {
                         gate = try scope.own(try trunk_mod.qmatmulBits(x, w.logit.weight, w.logit.scales, w.logit.biases, 8, 64, .affine, s));
                     } else sh.logit = w.logit;
-                    const folded_before = api.fold_gated.foldedCount();
-                    const launches_before = api.fold_gated.launchCount();
-                    const dispatches_before = api.kernels.fusedDispatchCount();
-                    const got = try scope.own((try api.fold_gated.moeGatedSharedFolded(s, x, bank, route.ids, route.scores, kind.dec, sh, gate)) orelse return error.TestExpectedFold);
-                    try std.testing.expectEqual(folded_before + 1, api.fold_gated.foldedCount());
-                    try std.testing.expectEqual(launches_before + 3, api.fold_gated.launchCount());
-                    try std.testing.expectEqual(dispatches_before + 3, api.kernels.fusedDispatchCount());
-                    pairs[n_pairs] = try queueSameBits(s, want, got);
-                    n_pairs += 1;
+                    for ([_]?bool{ null, false }) |prep_ov| {
+                        api.fold_gated.down_prep_override = prep_ov;
+                        defer api.fold_gated.down_prep_override = null;
+                        const expected_launches: usize = if (prep_ov == null) 4 else 3;
+                        const folded_before = api.fold_gated.foldedCount();
+                        const launches_before = api.fold_gated.launchCount();
+                        const dispatches_before = api.kernels.fusedDispatchCount();
+                        const got = try scope.own((try api.fold_gated.moeGatedSharedFolded(s, x, bank, route.ids, route.scores, kind.dec, sh, gate)) orelse return error.TestExpectedFold);
+                        try std.testing.expectEqual(folded_before + 1, api.fold_gated.foldedCount());
+                        try std.testing.expectEqual(launches_before + expected_launches, api.fold_gated.launchCount());
+                        try std.testing.expectEqual(dispatches_before + @as(u32, @intCast(expected_launches)), api.kernels.fusedDispatchCount());
+                        pairs[n_pairs] = try queueSameBits(s, want, got);
+                        n_pairs += 1;
+                    }
                 }
             }
             try evalSameBitsPairs(pairs[0..n_pairs]);
@@ -514,7 +519,7 @@ test "Qwen trellis shared expert folded into the routed launches is bit exact to
         const w: *const TrellisShared = if (bits == 96) try sharedTrellis96(s) else try test_shared_cache.getTrellis64(s);
         var ops = Ops{ .s = s };
         defer ops.deinit();
-        var pairs: [fold_rows.len * 2]SameBitsPair = undefined;
+        var pairs: [fold_rows.len * 4]SameBitsPair = undefined;
         var n_pairs: usize = 0;
         defer freeSameBitsPairs(pairs[0..n_pairs]);
         for (fold_rows) |rows| {
@@ -529,15 +534,25 @@ test "Qwen trellis shared expert folded into the routed launches is bit exact to
                 if (router_logit) {
                     gate = try ops.own(try trunk_mod.qmatmulBits(x, w.logit.weight, w.logit.scales, w.logit.biases, 8, 64, .affine, s));
                 } else sh.logit = w.logit;
-                const dispatches_before = api.kernels.fusedDispatchCount();
-                const expected_dispatches: usize = if (chain_kind == 0) 3 else if (rows == 1) 4 else 5;
-                const got = try ops.own((if (chain_kind == 0)
-                    try api.fold_gated.moeGatedSharedFolded(s, x, bank, route.ids, route.scores, dec, sh, gate)
-                else
-                    try api.rate_groups.moeGatedSharedFolded(s, x, rb, route.ids, route.scores, dec, sh, gate)) orelse return error.TestExpectedFold);
-                try std.testing.expectEqual(dispatches_before + expected_dispatches, api.kernels.fusedDispatchCount());
-                pairs[n_pairs] = try queueSameBits(s, want, got);
-                n_pairs += 1;
+                const prep_modes: []const ?bool = if (chain_kind == 0) &.{ null, false } else &.{null};
+                for (prep_modes) |prep_ov| {
+                    api.fold_gated.down_prep_override = prep_ov;
+                    defer api.fold_gated.down_prep_override = null;
+                    const dispatches_before = api.kernels.fusedDispatchCount();
+                    const expected_dispatches: u32 = if (chain_kind == 0)
+                        (if (prep_ov == null) 4 else 3)
+                    else if (rows == 1)
+                        4
+                    else
+                        5;
+                    const got = try ops.own((if (chain_kind == 0)
+                        try api.fold_gated.moeGatedSharedFolded(s, x, bank, route.ids, route.scores, dec, sh, gate)
+                    else
+                        try api.rate_groups.moeGatedSharedFolded(s, x, rb, route.ids, route.scores, dec, sh, gate)) orelse return error.TestExpectedFold);
+                    try std.testing.expectEqual(dispatches_before + expected_dispatches, api.kernels.fusedDispatchCount());
+                    pairs[n_pairs] = try queueSameBits(s, want, got);
+                    n_pairs += 1;
+                }
             }
         }
         try evalSameBitsPairs(pairs[0..n_pairs]);

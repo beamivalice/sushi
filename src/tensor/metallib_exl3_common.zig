@@ -64,6 +64,11 @@ pub fn capDownPrepared(targs: []const RuntimeTarg) bool {
     return idim > 0 and idim <= tg_caps.down_prepared;
 }
 
+pub fn capDownDevicePrepared(targs: []const RuntimeTarg) bool {
+    const idim = findIntTarg(targs, "IDIM") orelse return false;
+    return idim > 0 and @rem(idim, 128) == 0;
+}
+
 pub fn capClampedMidDown(targs: []const RuntimeTarg) bool {
     const idim = findIntTarg(targs, "IDIM") orelse return false;
     return idim > 0 and idim <= tg_caps.clamped_mid_prepared;
@@ -204,6 +209,7 @@ pub const bf_f32 = [_]Dtype{ .bfloat16, .float32 };
 
 pub fn replaceOnceAlloc(a: std.mem.Allocator, src: []const u8, old: []const u8, new: []const u8) ![]u8 {
     const at = std.mem.indexOf(u8, src, old) orelse std.debug.panic("metallib_exl3: missing anchor '{s}'", .{old});
+    if (std.mem.indexOf(u8, src[at + old.len ..], old) != null) std.debug.panic("metallib_exl3: duplicate anchor '{s}'", .{old});
     return std.mem.concat(a, u8, &.{ src[0..at], new, src[at + old.len ..] });
 }
 
