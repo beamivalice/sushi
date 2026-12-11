@@ -521,20 +521,20 @@ pub fn mtpRowRerankMode(g: *Generator, c: *const MtpPreDraft, step: u32) bool {
 
 pub fn mtpChainBuildBatched(gens: []const *Generator, chains: []MtpPreDraft, from: u32, to: u32) !void {
     if (gens.len != chains.len) return error.MtpBatchLengthMismatch;
-    if (gens.len > 32) return error.MtpBatchTooWide;
+    if (gens.len > trunk.MAX_BATCH_ROWS) return error.MtpBatchTooWide;
     var step = from;
     while (step < to) : (step += 1) {
-        var indices: [32]usize = undefined;
+        var indices: [trunk.MAX_BATCH_ROWS]usize = undefined;
         const n = mtpDraftActiveRows(chains, step, &indices);
         if (n == 0) break;
-        var modes: [32]bool = undefined;
+        var modes: [trunk.MAX_BATCH_ROWS]bool = undefined;
         for (indices[0..n], 0..) |row, i| {
             modes[i] = mtpRowRerankMode(gens[row], &chains[row], step);
         }
         for ([_]bool{ true, false }) |mode| {
-            var active_gens: [32]*Generator = undefined;
-            var active_chains: [32]MtpPreDraft = undefined;
-            var row_map: [32]usize = undefined;
+            var active_gens: [trunk.MAX_BATCH_ROWS]*Generator = undefined;
+            var active_chains: [trunk.MAX_BATCH_ROWS]MtpPreDraft = undefined;
+            var row_map: [trunk.MAX_BATCH_ROWS]usize = undefined;
             var count: usize = 0;
             for (indices[0..n], 0..) |row, i| {
                 if (modes[i] != mode) continue;
@@ -599,7 +599,7 @@ pub fn mtpGroupSampledDrafts(
     const xfm = gens[0].xfm;
     const s = xfm.s;
     const n = gens.len;
-    var shortlists: [32]mtp_mod.Shortlist = undefined;
+    var shortlists: [trunk.MAX_BATCH_ROWS]mtp_mod.Shortlist = undefined;
     const have = try arch_state.draftShortlists(xfm, stacked_x, gens[0].sampling.suppress_mask, shortlists[0..n]);
     if (!have) {
         // No coarse head: every row proposes greedily and hands the verify
@@ -621,9 +621,9 @@ pub fn mtpGroupSampledDrafts(
     const glue_grp = try arch_cooler.beginGlue(xfm);
     errdefer glue_grp.abort();
     // Which rows sample, and whether one batched draw can serve them all. A row that draws by position draws alone.
-    var sampled: [32]usize = undefined;
-    var params: [32]sampler.SamplingParams = undefined;
-    var samples: [32]bool = @splat(false);
+    var sampled: [trunk.MAX_BATCH_ROWS]usize = undefined;
+    var params: [trunk.MAX_BATCH_ROWS]sampler.SamplingParams = undefined;
+    var samples: [trunk.MAX_BATCH_ROWS]bool = @splat(false);
     var k_sampled: usize = 0;
     for (gens, chains, 0..) |g, *c, row| {
         const row_params = mtp_policy.mtpDraftSampling(g);
@@ -662,7 +662,7 @@ pub fn mtpGroupSampledDrafts(
         try glue_grp.end();
         return;
     }
-    var draws: [32]sampler.SamplingParams = undefined;
+    var draws: [trunk.MAX_BATCH_ROWS]sampler.SamplingParams = undefined;
     for (sampled[0..k_sampled], params[0..k_sampled], draws[0..k_sampled]) |row, row_params, *d| d.* = mtpSamplingDraw(gens[row], row_params);
     const group = try sampler.shortlistProposalRows(shortlists[0..n], sampled[0..k_sampled], params[0], draws[0..k_sampled], s);
     // Transfer every returned handle to its chain before any `keep` can fail.
@@ -697,15 +697,15 @@ pub fn mtpChainBuildBatchedActive(gens: []const *Generator, chains: []MtpPreDraf
         return;
     }
     const n = gens.len;
-    if (n > 32) return error.MtpBatchTooWide;
+    if (n > trunk.MAX_BATCH_ROWS) return error.MtpBatchTooWide;
     const xfm = gens[0].xfm;
     const head = gens[0].mtp.?;
     var i: u32 = from;
     while (i < to) : (i += 1) {
         const use_rerank = mtpRowRerankMode(gens[0], &chains[0], i);
         const want: mtp_mod.StepWant = if (use_rerank) .mixed else .logits;
-        var caches: [32]*const generate_mod.MtpCacheRef = undefined;
-        var rows: [32]spec_types.MtpBatchRowView = undefined;
+        var caches: [trunk.MAX_BATCH_ROWS]*const generate_mod.MtpCacheRef = undefined;
+        var rows: [trunk.MAX_BATCH_ROWS]spec_types.MtpBatchRowView = undefined;
         for (gens, chains, 0..) |g, *c, k| {
             caches[k] = &g.mtp_cache.?;
             rows[k] = .{
@@ -714,7 +714,7 @@ pub fn mtpChainBuildBatchedActive(gens: []const *Generator, chains: []MtpPreDraf
                 .hist_stash = &g.mtp_hist_stash,
             };
         }
-        var outs: [32]mtp_mod.StepOut = @splat(.{
+        var outs: [trunk.MAX_BATCH_ROWS]mtp_mod.StepOut = @splat(.{
             .logits = .{ .ctx = null },
             .hidden_next = .{ .ctx = null },
             .rerank_x = .{ .ctx = null },
@@ -726,7 +726,7 @@ pub fn mtpChainBuildBatchedActive(gens: []const *Generator, chains: []MtpPreDraf
         };
         try head.forwardBatchedStep(xfm, caches[0..n], rows[0..n], i, to, want, outs[0..n]);
         if (use_rerank) {
-            var mixed_parts: [32]mlx.mlx_array = undefined;
+            var mixed_parts: [trunk.MAX_BATCH_ROWS]mlx.mlx_array = undefined;
             const glue_stack = try arch_cooler.beginGlue(xfm);
             errdefer glue_stack.abort();
             for (outs[0..n], 0..) |o, k| mixed_parts[k] = o.rerank_x;
@@ -3704,4 +3704,19 @@ test "recordChainProposal tracks draft_arrs[i] before glue.keep error so deinit 
     try testing.expectEqual(@as(u32, 1), chain.n_qp);
     try testing.expect(chain.draft_arrs[0].ctx == id_arr.ctx);
     try testing.expect(q_probs[0].ctx == q_arr.ctx);
+}
+
+test "hunt repro: PR #861 MAX_BATCH_ROWS=64 rejected by mtpChainBuildBatched hardcoded 32-row ceiling" {
+    const N = trunk.MAX_BATCH_ROWS; // 64
+    var dummy_gens: [N]*Generator = undefined;
+    var dummy_storage: [N]Generator = undefined;
+    var chains: [N]MtpPreDraft = undefined;
+    for (&dummy_storage, &chains, 0..) |*g, *c, i| {
+        g.* = undefined;
+        g.mtp = null;
+        c.* = undefined;
+        c.m = 0; // 0 drafts to build: mtpDraftActiveRows returns 0 if admitted past the 32-row ceiling
+        dummy_gens[i] = g;
+    }
+    try mtpChainBuildBatched(&dummy_gens, &chains, 0, 1);
 }

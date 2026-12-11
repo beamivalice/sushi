@@ -37,3 +37,13 @@ pub fn stageBlock(xfm: *const Trunk) u32 {
     };
     return @intCast(step5_mtp.max_layers);
 }
+
+/// Resident Step-5 MTP-3 marginal verify cost (step5_sched's resident `CostPriors`): without it
+/// `SoloCost` keeps `drafter_rows.Cost`'s streamed default prior (`step_ms = 9 ms`), and PR #866's
+/// `SoloPolicy.isStreamedCost()` (`prior >= 5.0`) would misclassify a resident load as streamed
+/// (dead `calib_tail`, `short_drafts` clamping on `accepted == 1`, `step_ms >= 1.0` floors).
+/// A streamed load keeps the defaults (`null`).
+pub fn soloCostPriors(xfm: *const Trunk) ?drafter_rows.CostPriors {
+    if (!xfm.config.expert_resident) return null;
+    return drafter_rows.CostPriors{ .plain_ms = 14.0, .step_ms = 2.8, .draft_ms = 4.5 };
+}

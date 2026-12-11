@@ -16,6 +16,8 @@ pub const Cell = struct {
     ms: f32 = 0,
     tok: f32 = 0,
     n: u32 = 0,
+    /// EMA variance of the folded samples (0 on a reseed or a sibling extrapolation).
+    variance: f32 = 0,
     /// Observations folded since cold start or the last stale reseed past `RESEED_GAP`.
     fresh: u32 = 0,
     /// `Table.shape_seq` at the last fold — the reseed clock.
@@ -349,7 +351,7 @@ pub const SizeTable = struct {
         if (n == 0 or n > SIZE_SLOTS) return null;
         const cell = &self.cells[n - 1];
         if (cell.n == 0 or cell.samples < MIN_SAMPLES) return null;
-        return .{ .ms = cell.ms, .tok = @floatFromInt(n), .n = cell.samples, .fresh = cell.samples, .last_seen = cell.last_seen };
+        return .{ .ms = cell.ms, .tok = @floatFromInt(n), .n = cell.samples, .variance = cell.variance, .fresh = cell.samples, .last_seen = cell.last_seen };
     }
 
     /// The plain tick an unpriced `n`-row burst prices its probe from: this row count's own, else the

@@ -168,7 +168,7 @@ pub const Drafter = struct {
     ) !void {
         return if (no_heads) unreachable else switch (self.u) {
             inline else => |h, t| if (comptime S(t).forward_batched_step) |f| blk: {
-                var arch_caches: [32]*const SpecType(@tagName(t)).Cache = undefined;
+                var arch_caches: [trunk.MAX_BATCH_ROWS]*const SpecType(@tagName(t)).Cache = undefined;
                 if (caches.len > arch_caches.len) return error.MtpBatchTooWide;
                 for (caches, arch_caches[0..caches.len]) |c, *dst| dst.* = &@field(c.u, @tagName(t));
                 break :blk f(h, target, arch_caches[0..caches.len], rows, step, to, want, outs);
@@ -544,5 +544,25 @@ test "each arch's drafter kind is its own and names its own drafter, and only th
         try std.testing.expectEqualStrings(w.kind, @tagName(kinds[0]));
         try std.testing.expectEqualStrings(w.label, kinds[0].label());
         try std.testing.expectEqual(std.mem.eql(u8, w.kind, "dspark") or std.mem.eql(u8, w.kind, "dfly2"), kinds[0].blockDrafter());
+    }
+}
+
+test "hunt repro: PR #861 Drafter.forwardBatchedStep still hardcodes [32] arch_caches despite MAX_BATCH_ROWS=64" {
+    inline for (comptime std.meta.tags(registry.Tag)) |arch_tag| {
+        if (comptime specOfTag(arch_tag).forward_batched_step != null) {
+            var xfm: Trunk = undefined;
+            xfm.arch_state = .{};
+            const d = Drafter.of(@tagName(arch_tag), &xfm);
+            const N = trunk.MAX_BATCH_ROWS; // 64
+            var dummy_cache: Drafter.Cache = undefined;
+            var caches: [N]*const Drafter.Cache = @splat(&dummy_cache);
+            var rows: [N]spec_types.MtpBatchRowView = undefined;
+            var outs: [N]mtp_mod.StepOut = undefined;
+            // With `rows.len == 0` mismatch, a 64-capable dispatcher reaches the arch's `forwardBatchedStep` ->
+            // `error.MtpBatchLengthMismatch`; instead `arch/drafter.zig:172` rejects N=64 up front with
+            // `error.MtpBatchTooWide` because `arch_caches` is still `[32]`!
+            const err = d.forwardBatchedStep(&xfm, &caches, rows[0..0], 0, 1, .none, outs[0..0]);
+            try std.testing.expectError(error.MtpBatchLengthMismatch, err);
+        }
     }
 }

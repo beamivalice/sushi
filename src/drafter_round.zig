@@ -3270,3 +3270,46 @@ test "drafter_round: measuredRound stochastic rejection accepts 100% when Q == P
     try testing.expectEqual(@as(usize, 10), State.sampled_calls);
     try testing.expectEqual(@as(usize, 1), State.greedy_calls);
 }
+
+test "hunt repro: PR #866 SoloPolicy.isStreamedCost misclassifies resident block-drafter arches without solo_cost_priors as streamed" {
+    const drafter_arch = @import("arch/drafter.zig");
+    const registry = @import("arch/registry.zig");
+    const logit = struct {
+        fn f(p: f32) f32 {
+            return @log(p / (1.0 - p));
+        }
+    }.f;
+
+    // Every resident block-drafter arch (dspark / dfly2 / native block MTP) initializes
+    // `drafter_rows.Policy.initWithPriors(..., drafter.soloCostPriors(xfm))` in `prefill_job.zig`.
+    // Non-DS4.1 block-drafter arches omit `.solo_cost_priors`, so `soloCostPriors` returns null
+    // even when `expert_resident == true` and PR #866's `SoloPolicy.isStreamedCost()` (`prior >= 5.0`)
+    // falsely classifies them as streamed SSD loads (disabling `calib_tail`, clamping on accepted==1,
+    // and flooring `step_ms >= 1.0` with drift toward `9.0 ms`).
+    inline for (comptime std.meta.tags(registry.Tag)) |arch_tag| {
+        const has_block_drafter = comptime blk: {
+            const Mod = registry.Mod(arch_tag);
+            if (!@hasDecl(Mod, "spec_traits")) break :blk false;
+            for (Mod.spec_traits.kinds) |k| {
+                if (k.blockDrafter()) break :blk true;
+            }
+            break :blk false;
+        };
+        if (comptime has_block_drafter) {
+            var xfm: Trunk = undefined;
+            xfm.arch = arch_tag;
+            xfm.arch_state = .{};
+            xfm.config = .{ .expert_resident = true };
+            const priors = drafter_arch.soloCostPriors(&xfm);
+            try testing.expect(priors != null);
+
+            var p = drafter_rows.Policy.initWithPriors(.{}, 5, priors);
+            const conf = [_]f32{ logit(0.75), logit(0.55), logit(0.55), logit(0.55), logit(0.55) };
+            p.observePlain(12.4);
+            const tail_before = p.calib_tail.seen;
+            for (0..3) |_| p.observeRound(&conf, 4, 1, 1.5, 13.9);
+            try testing.expectEqual(@as(?u32, null), p.draftLimit());
+            try testing.expect(!std.mem.eql(f32, &tail_before, &p.calib_tail.seen));
+        }
+    }
+}

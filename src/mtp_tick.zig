@@ -513,7 +513,17 @@ const PlannerPrices = struct {
         const basis = prefill_rows.probeBasis(table.tick(n) != null, prefill_rows.siblingRows(n, measured[0..n_measured]) != null);
         if (basis == .cold) return null;
         const cell = table.priceFor(n, measured[0..n_measured]) orelse return null;
-        return .{ .price = .{ .ms = cell.ms, .variance = 0, .samples = @max(cell.n, Planner.MIN_SAMPLES) }, .basis = basis };
+        return .{ .price = .{ .ms = cell.ms, .variance = cell.variance, .samples = @max(cell.n, Planner.MIN_SAMPLES) }, .basis = basis };
+    }
+
+    /// The trusted own-`n` plain tick a `Planner.choose` decision may price from: a direct `.trusted`
+    /// shape sample or a `.priced` own-`n` `SizeTable` tick, never a zero-variance `.unpriced_sibling`
+    /// linear extrapolation (a `n / m` sibling scaling fabricates a trusted `n`-row baseline that
+    /// starves the real unmeasured plain tick; BUG-03). Null until the table holds `MIN_SAMPLES` of `n`.
+    fn plainOwn(self: *const PlannerPrices, n: usize) ?Planner.Price {
+        const priced = self.plainFromSize(n) orelse return null;
+        if (priced.basis != .priced) return null;
+        return priced.price;
     }
 
     pub fn price(self: *PlannerPrices, widths: []const u8) ?Planner.Price {
@@ -533,20 +543,20 @@ const PlannerPrices = struct {
                 pn += 1;
             }
         }
-        if (pn == 0) return self.sample(self.slots, widths, .trusted) orelse (if (self.plainFromSize(self.slots.len)) |priced| priced.price else null);
+        if (pn == 0) return self.sample(self.slots, widths, .trusted) orelse self.plainOwn(self.slots.len);
         // 1. Direct or pooled recurring measurement of the full group shape (including fused mixed shapes).
         if (self.sample(self.slots, widths, .trusted)) |direct| return direct;
         // 2. Analytical/interpolated fused estimate anchored on measured `plain(n)` + empirical per-draft cost.
         // Mixed shapes (`zn > 0`) only use the fused model when plain riders actually fuse into verify.
         if (zn == 0 or self.fused_plain) {
-            if (self.sample(self.slots, zero_widths[0..self.slots.len], .trusted) orelse (if (self.plainFromSize(self.slots.len)) |priced| priced.price else null)) |plain_all| {
+            if (self.sample(self.slots, zero_widths[0..self.slots.len], .trusted) orelse self.plainOwn(self.slots.len)) |plain_all| {
                 if (self.interpolatedPrice(widths, plain_all)) |interp| return interp;
             }
         }
         // 3. Legacy split fallback (non-fused plain + verify) when full plain(n) is not measured.
         if (zn == 0) return null;
         const plain = self.sample(zeros[0..zn], zero_widths[0..zn], .trusted) orelse
-            (if (self.plainFromSize(zn)) |priced| priced.price else null) orelse return null;
+            self.plainOwn(zn) orelse return null;
         const spec = self.sample(positive[0..pn], drafts[0..pn], .trusted) orelse return null;
         const deviation = @sqrt(plain.variance) + @sqrt(spec.variance);
         return .{ .ms = plain.ms + spec.ms, .variance = deviation * deviation, .samples = @min(plain.samples, spec.samples), .mean_upper_ms = if (spec.mean_upper_ms) |bound| plain.ms + 2 * @sqrt(plain.variance) + bound else null, .mean_lower_ms = null };
@@ -711,7 +721,9 @@ fn planProbe(
     if (!probing) return false;
     // A burst that admits a row count the table never priced still probes: `price` falls back to the size table
     // (#1662), and a probe resting on a sibling row count's tick may not refuse the round (`binding`).
-    const plain = prices.price(zero_widths[0..active.len]) orelse return false;
+    // `.unpriced_sibling` seeds are allowed ONLY here, never inside `PlannerPrices.price()` for `Planner.choose`.
+    const plain = prices.price(zero_widths[0..active.len]) orelse
+        (if (prices.plainFromSize(active.len)) |seed| seed.price else return false);
     const estimate = prices.probeEstimate(candidate[0..active.len], plain);
     var latency_limit: f32 = std.math.floatMax(f32);
     for (rows) |row| latency_limit = @min(latency_limit, row.latency_ms);
@@ -1422,8 +1434,10 @@ fn observeGroupRound(live: []*Slot, states: []const mtp_round.MtpRoundState, exp
     const pool = &xfm.spec.mtp_pooled_acceptance;
     for (live, states) |slot, st| {
         if (st.plain_rider or slot.decodeState().?.completion_tokens == 0) continue;
-        // `retained` counts the row's own next token too.
-        pool.observe(st.chain.n_drafted, st.retained -| 1);
+        // `retained` counts the row's own next token too. Only the verify pass's `m` drafted rows are
+        // observed: depths `m..n_drafted-1` were never verified, so feeding `n_drafted` would record
+        // phantom rejections (#852).
+        pool.observe(st.chain.m, st.retained -| 1);
     }
 }
 
@@ -2962,4 +2976,105 @@ test "PlannerPrices.probeEstimate: cold head history prices from warm pool and o
     xfm.spec.mtp_group_cost.shape_seq +%= group_cost_mod.RESEED_GAP + 1;
     const est_stale = prices.probeEstimate(&.{ 1, 1, 1, 1 }, plain);
     try testing.expect(!est_stale.binding);
+}
+
+test "hunt repro: PR #863 plainFromSize injects unmeasured 4x sibling-extrapolated zero-variance plain price into Planner.choose" {
+    var xfm: Trunk = undefined;
+    xfm.arch_state = .{};
+    xfm.spec = .{ .round_cost = .{ .layout = .long } };
+    var model: LoadedModel = undefined;
+    model.handle = arch_handle.fixtureHandle(&xfm);
+
+    var slots_storage: [8]Slot = @splat(Slot.initForTest(std.testing.io, std.testing.allocator, &model));
+    var slots: [8]*Slot = undefined;
+    for (&slots_storage, 0..) |*slot, i| {
+        slot.bindCtxForTest();
+        slot.model = &model;
+        slots[i] = slot;
+    }
+
+    // 2-row plain was measured at 20 ms (10 ms/tok). True 8-row plain (sublinear GPU batching) is ~30 ms (3.75 ms/tok),
+    // but 8-row plain has NEVER been measured yet.
+    for (1..4) |clk| _ = xfm.spec.group_size_cost.observe(2, 20.0, @intCast(clk));
+    try testing.expect(xfm.spec.group_size_cost.tick(8) == null);
+
+    // 8-row speculative shape {2,...,2} was measured at 60 ms emitting 12 tok/round (5.0 ms/tok — 33% SLOWER than true 30 ms plain!).
+    var spec8 = group_cost_mod.GroupShape{ .n = 8, .kv_format = 8, .head_format = 8 };
+    @memset(spec8.rows[0..8], group_cost_mod.GroupShape.row(2, 2, 2, 2, 1, 2, 1));
+    for (0..Planner.MIN_SAMPLES) |_| {
+        _ = xfm.spec.mtp_group_cost.observeShape(spec8, 60.0, &.{ 2, 2, 2, 2, 1, 1, 1, 1 }, .round);
+    }
+
+    var geom = group_cost_mod.GroupShape{ .n = 8, .kv_format = 8, .head_format = 8 };
+    @memset(geom.rows[0..8], group_cost_mod.GroupShape.row(0, 0, 0, 2, 1, 2, 1));
+    var prices = PlannerPrices{ .slots = &slots, .geometry = geom };
+
+    var hist: Planner.History = .{};
+    for (0..10) |_| hist.observe(2, 1); // expected(2) ~= 1.96 -> 8 * 1.96 ~= 15.7 tok in 60ms = 3.82 ms/tok
+    var rows: [8]Planner.Row = @splat(.{ .history = &hist, .cap = 2, .latency_ms = 500.0 });
+
+    // Without a real 8-row plain measurement, `Planner.choose` MUST NOT commit to speculation on a
+    // fabricated 4x linear sibling extrapolation (80 ms, variance = 0) — it should return plain {0..0}
+    // so 8-row plain is measured first.
+    const decision = Planner.choose(&rows, &prices);
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 0, 0, 0 }, decision.widths[0..8]);
+}
+
+test "hunt repro: PR #852 observeGroupRound feeds chain.n_drafted instead of verified chain.m into mtp_pooled_acceptance" {
+    if (comptime !@import("arch/drafter.zig").Drafter.has("dsv41")) return error.SkipZigTest;
+    var xfm: Trunk = undefined;
+    xfm.arch_state = .{};
+    xfm.spec = .{ .round_cost = .{ .layout = .long } };
+    var model: LoadedModel = undefined;
+    model.handle = arch_handle.fixtureHandle(&xfm);
+
+    var slot = Slot.initForTest(testing.io, testing.allocator, &model);
+    slot.bindCtxForTest();
+    slot.model = &model;
+    slot.state = .decoding;
+    slot.ensureDecoding().planner_price_transition = false;
+    slot.ensureDecoding().planner_plain_transition = false;
+
+    var gen: Generator = undefined;
+    gen.work_epoch = 1;
+    gen.epoch_moved = false;
+    gen.completion_tokens = 10;
+    gen.mtp = generate_mod.MtpHeadRef.of("dsv41", undefined);
+    gen.sampling = .{ .temperature = 0 };
+    gen.mtp_planner_probe = false;
+    gen.mtp_planner_recovering = false;
+    gen.mtp_planner_recovery = .{};
+    gen.mtp_planner_probes = 0;
+    _ = slot.installDecodeState(gen);
+
+    // Pre-drafted 4 drafts (n_drafted = 4), verified only m = 2 drafts (both accepted -> retained = 3).
+    // Depths 2 and 3 were NEVER verified, so `mtp_pooled_acceptance` must NOT record trials/rejections at j=2,3!
+    var st: mtp_round.MtpRoundState = undefined;
+    st.plain_rider = false;
+    st.retained = 3; // t1 + 2 accepted drafts (100% of verified m=2)
+    st.verify_len = 3;
+    st.moe_seq_offset_snap = 100;
+    st.chain = undefined;
+    st.chain.lookup = false;
+    st.chain.m = 2;
+    st.chain.n_drafted = 4;
+    st.chain.off0 = 100;
+    st.chain.head_input_rows = 2;
+    st.chain.plan = .{ .m_lo = 2, .m_hi = 4, .tau_ln = 0, .width_trial = false };
+    st.chain.conf_arrs = null;
+    st.chain.q_probs = null;
+
+    var sw = io_util.Stopwatch.init(testing.io);
+    while (sw.read() == 0) {}
+    var live = [_]*Slot{&slot};
+    const states = [_]mtp_round.MtpRoundState{st};
+    observeGroupRound(&live, &states, 1, &sw, moe_gqmv.mtp_head_row_dispatches);
+
+    // Verified depths 0 and 1 should have 1 trial / 1 accept; unverified depths 2 and 3 MUST have 0 trials!
+    try testing.expectEqual(@as(u16, 1), xfm.spec.mtp_pooled_acceptance.trials[0]);
+    try testing.expectEqual(@as(u16, 1), xfm.spec.mtp_pooled_acceptance.accepted[0]);
+    try testing.expectEqual(@as(u16, 1), xfm.spec.mtp_pooled_acceptance.trials[1]);
+    try testing.expectEqual(@as(u16, 1), xfm.spec.mtp_pooled_acceptance.accepted[1]);
+    try testing.expectEqual(@as(u16, 0), xfm.spec.mtp_pooled_acceptance.trials[2]);
+    try testing.expectEqual(@as(u16, 0), xfm.spec.mtp_pooled_acceptance.trials[3]);
 }

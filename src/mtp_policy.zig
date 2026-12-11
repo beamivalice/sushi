@@ -1519,13 +1519,17 @@ pub const MtpCostSource = struct {
             // a narrower width cannot physically cost more than a wider steady-state width
             // (an inversion means the narrower cell caught a cold/contended spike, and would
             // otherwise lock the plan at the wider width even at 0% tail acceptance).
+            // The cap decays the wider trusted cost by the prior ratio `prior(m) / prior(hi)`:
+            // it is guaranteed strictly positive and below `hi_ms * scale` for any spike
+            // magnitude (a `step` accumulated from unscaled prior marginals could drive
+            // `cap_c <= 0` on a >=2x narrow cold spike and silently abandon the envelope).
+            const prior_m = mtpEvRoundCostAt(self.costs, m, false, self.kv_len);
             var hi: u32 = m + 1;
-            var step: f32 = 0.0;
             while (hi <= mtp_mod.MAX_DEPTH) : (hi += 1) {
-                step += @max(MTP_EV_TABLE_MIN_MARGINAL, 0.5 * mtpEvMarginalCostAt(self.costs, hi, self.kv_len));
                 if (self.table.?.measuredMs(hi, self.bucket)) |hi_ms| {
                     if (std.math.isFinite(hi_ms) and hi_ms > 0) {
-                        const cap_c = hi_ms * self.scale - step;
+                        const prior_hi = mtpEvRoundCostAt(self.costs, hi, false, self.kv_len);
+                        const cap_c = hi_ms * self.scale * (prior_m / prior_hi);
                         if (cap_c > 0 and (std.math.isNan(c) or cap_c < c)) c = cap_c;
                     }
                 }
@@ -3249,4 +3253,21 @@ test "mtpAcceptPlan: .accept collapses an extending plan to its single chunk" {
     try testing.expectEqual(@as(u32, 3), plan.m_lo);
     try testing.expectEqual(@as(u32, 3), plan.m_hi);
     try testing.expectEqual(@as(f32, 0), plan.tau_ln);
+}
+
+test "hunt repro: PR #850 MtpCostSource.roundCost monotone lower envelope collapses when narrow spike makes cap_c <= 0" {
+    var tbl = round_cost.Table{ .layout = .long };
+    const kv: u32 = 262_144;
+    // Narrowest measured cell w=2 caught a 2x cold/contended spike (45 ms) beside clean w=8 (22 ms).
+    // `self.scale = prior(2) / 45.0 ~= 0.0311`, so `hi_ms * scale = 0.684`, while unscaled `step(3..8) ~= 1.18`,
+    // making `cap_c = 0.684 - 1.18 = -0.496 <= 0`. Because `if (cap_c > 0 ...)` skips `cap_c <= 0`,
+    // the monotone envelope silently abandons the cap and leaves `roundCost(2) > 2 * roundCost(8)`!
+    for (0..4) |_| _ = tbl.observe(2, kv, 45.0, 2.0, true, false);
+    for (0..4) |_| _ = tbl.observe(8, kv, 22.0, 2.5, true, false);
+
+    const src = MtpCostSource.initWithLongAccept(MTP_EV_DEFAULT_COSTS, kv, &tbl, true);
+    const c2 = src.roundCost(2, false);
+    const c8 = src.roundCost(8, false);
+    try testing.expect(std.math.isFinite(c2) and std.math.isFinite(c8));
+    try testing.expect(c2 < c8);
 }
