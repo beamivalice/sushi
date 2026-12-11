@@ -1612,8 +1612,8 @@ pub fn mropeCosSinAt(self: *Trunk, positions: mrope.PositionContext, start: usiz
     const sf = try mlx.newData(sin_buf.ptr, &shape, .float32);
     defer _ = mlx.mlx_array_free(sf);
     var cos = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_astype(&cos, cf, dtype, self.s));
     errdefer _ = mlx.mlx_array_free(cos);
+    try mlx.check(mlx.mlx_astype(&cos, cf, dtype, self.s));
     var sin = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(sin);
     try mlx.check(mlx.mlx_astype(&sin, sf, dtype, self.s));

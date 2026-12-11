@@ -1086,7 +1086,11 @@ fn qwen4MtpForwardSlot(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stream_p
         try qwen4_store.reserveMtpLive(self, live, @max(live.cache.end_tokens, live.seq_offset.* + @as(usize, @intCast(in_seq))));
     }
     const narrow_max: c_int = qwen4_plan.narrowMaxRows(self);
-    var ex = try qwen4_plan.beginExec(self, in_seq > narrow_max);
+    const active_mrope_chunk = in_seq > 1 and if (mrope_ctx) |mc|
+        @as(usize, @intCast(@max(pos_offset, 0))) + @as(usize, @intCast(in_seq)) <= mc.total
+    else
+        false;
+    var ex = try qwen4_plan.beginExec(self, in_seq > narrow_max or active_mrope_chunk);
     errdefer qwen4_plan.abortExec(&ex);
     const out: Qwen4MtpOut = blk: {
         qwen4_common.qwen4_mtp_head_graphs += 1;
