@@ -140,6 +140,10 @@
         : null;
       const pidSuffix = typeof w.pid === "number" && w.pid > 0 ? `, pid ${w.pid}` : "";
       let title = `Click to open @${name} live session (${wid}${pidSuffix}) · ${state}`;
+      if (typeof w.flavor === "string" && w.flavor.trim() === "external") {
+        title += `\nExternal worker${typeof w.model === "string" && w.model.trim() ? ` · ${w.model.trim()}` : ""}`;
+        if (Number.isFinite(Number(w.ttl_ms)) && Number(w.ttl_ms) > 0) title += `\nHeartbeat TTL: ${Math.round(Number(w.ttl_ms) / 1000)}s`;
+      }
       if (ts.budget > 0) {
         title += `\nTurns: ${ts.burst}/${ts.budget}`;
         if (ts.turns !== ts.burst) title += ` (${ts.turns} total)`;
@@ -722,6 +726,7 @@
       const accessPill = UI.StatusPill.create({ label: "Read Only", tone: "ro", mono: true });
       const topRow = UI.el("div", { class: "bw-worker-top" }, pickBtn);
       const stallPill = UI.StatusPill.create({ label: "", tone: "warn", mono: true });
+      const extPill = UI.StatusPill.create({ label: "EXT", tone: "info", mono: true });
       const workerCell = UI.el("div", { class: "bw-worker-cell" },
         avatar.el,
         UI.el("div", { class: "bw-worker-meta" }, topRow),
@@ -798,7 +803,7 @@
 
       const ui = {
         cols,
-        avatar, pickBtn, pickNameSpan, accessPill, topRow, stallPill, workerCell,
+        avatar, pickBtn, pickNameSpan, accessPill, topRow, stallPill, extPill, workerCell,
         modelSpan,
         actCell, stPill, toolChip, snippet, lastStateSlug: "",
         compactionsPill, compactBtn, rightSlot, capLeftText, capPctEl, ctxMeter, tokLeft, tokWrap, ctxMode: "",
@@ -869,6 +874,7 @@
       const pendingAction = pendingActionWorkers.has(wid);
       const off = ctx.isOffline();
 
+      const isExternal = typeof w.flavor === "string" && w.flavor.trim() === "external";
       const activeText = formatActiveTime(w.active_sec);
       const rowSig = [
         wid, name, state, dead ? 1 : 0, crashed ? 1 : 0, exitDetail, lastError, activeTool,
@@ -880,7 +886,7 @@
         ts.turns, ts.burst, ts.budget, ts.maxTurns, activeText,
         isEditing ? 1 : 0, isEditing && !isPreserved ? editingBudgetDraft : "",
         pendingBudget ? 1 : 0, pendingAction ? 1 : 0, off ? 1 : 0,
-        w.stderr_preview || "",
+        w.stderr_preview || "", (typeof w.flavor === "string" ? w.flavor : ""), w.ttl_ms ?? "",
       ].join("\0");
       if (tr._sig === rowSig) return;
       tr._sig = rowSig;
@@ -925,6 +931,14 @@
           if (ui.stallPill.el.parentNode !== ui.topRow) ui.topRow.appendChild(ui.stallPill.el);
         } else if (ui.stallPill.el.parentNode === ui.topRow) {
           ui.stallPill.el.remove();
+        }
+
+        // External (out-of-process) workers: subtle EXT tag next to the name.
+        if (isExternal) {
+          ui.extPill.update({ label: "EXT", tone: "info", title: "External worker: registered out-of-process, reports via heartbeat" });
+          if (ui.extPill.el.parentNode !== ui.topRow) ui.topRow.appendChild(ui.extPill.el);
+        } else if (ui.extPill.el.parentNode === ui.topRow) {
+          ui.extPill.el.remove();
         }
       }
 
@@ -1032,7 +1046,7 @@
           ui.compactionsPill.el.remove();
         }
 
-        if (!dead) {
+        if (!dead && !isExternal) {
           if (typeof ui.compactBtn.setBusy === "function") {
             ui.compactBtn.setLabel("Compact");
             ui.compactBtn.setBusy(compactingBusy, compactingBusy ? "Compacting…" : "");

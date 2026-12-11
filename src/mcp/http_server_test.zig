@@ -1904,3 +1904,314 @@ test "mcp/http_server: stopAndDeinit cancels in-flight POST /board/workers/spawn
         try std.testing.expect(std.mem.indexOf(u8, resp, "no_model_loaded") == null);
     }
 }
+
+test "mcp/http_server: external register/heartbeat/merged workers/log/pause/abort/delete over HTTP" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    const srv = try HttpMcpServer.start(a, io, .{
+        .listen_port = 0,
+        .sushi_url = "http://127.0.0.1:1",
+        .mcp_root = root_real,
+    });
+    defer srv.stopAndDeinit();
+    const p = srv.port();
+
+    const post = struct {
+        fn call(alloc: std.mem.Allocator, port_num: u16, method: []const u8, path: []const u8, body: []const u8) ![]u8 {
+            const req = if (body.len == 0 and std.mem.eql(u8, method, "DELETE"))
+                try std.fmt.allocPrint(alloc, "{s} {s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .{ method, path, port_num })
+            else
+                try std.fmt.allocPrint(alloc, "{s} {s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ method, path, port_num, body.len, body });
+            defer alloc.free(req);
+            return sendRawHttp(alloc, port_num, req);
+        }
+    }.call;
+
+    // Register, duplicate rejection.
+    {
+        const resp = try post(a, p, "POST", "/board/workers/external/register", "{\"name\":\"ext-http\",\"model\":\"demo/ext-1\",\"access_mode\":\"full_access\"}");
+        defer a.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "200 OK") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"flavor\":\"external\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"worker_id\":\"ext-1\"") != null);
+    }
+    {
+        const resp = try post(a, p, "POST", "/board/workers/external/register", "{\"name\":\"ext-http\"}");
+        defer a.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "409 Conflict") != null);
+    }
+    // Heartbeat with telemetry + log entries.
+    {
+        const resp = try post(a, p, "POST", "/board/workers/external/ext-1/heartbeat", "{\"state\":\"running\",\"turns\":2,\"tool_calls\":3,\"prompt_tokens\":900,\"context_tokens\":4000,\"max_context_tokens\":16000,\"thinking_text\":\"working\",\"logs\":[{\"turn\":1,\"category\":\"thinking\",\"kind\":\"thinking\",\"text\":\"step one\"}]}");
+        defer a.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "200 OK") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"commands\":[]") != null);
+    }
+    // Merged into GET /board/workers with native row shape.
+    {
+        const resp = try post(a, p, "GET", "/board/workers", "");
+        defer a.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"name\":\"ext-http\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"flavor\":\"external\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"ctx_pct\":25") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"turn_budget\":96") != null);
+    }
+    // Log drawer endpoint.
+    {
+        const resp = try post(a, p, "GET", "/board/workers/ext-1/log", "");
+        defer a.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "200 OK") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"flavor\":\"external\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "step one") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"thinking_text\"") != null);
+    }
+    // Unknown ext id log -> 404; unknown heartbeat -> 404.
+    {
+        const resp = try post(a, p, "GET", "/board/workers/ext-999/log", "");
+        defer a.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "404 Not Found") != null);
+    }
+    {
+        const resp = try post(a, p, "POST", "/board/workers/external/ext-999/heartbeat", "{}");
+        defer a.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "404 Not Found") != null);
+    }
+    // Pause (queued) then heartbeat drains it; resume same way.
+    {
+        const resp = try post(a, p, "POST", "/board/workers/pause", "{\"worker_id\":\"ext-1\"}");
+        defer a.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"command\":\"pause\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"state\":\"paused\"") != null);
+    }
+    {
+        const resp = try post(a, p, "POST", "/board/workers/external/ext-1/heartbeat", "{\"state\":\"paused\"}");
+        defer a.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"command\":\"pause\"") != null);
+    }
+    {
+        const resp = try post(a, p, "POST", "/board/workers/resume", "{\"worker_id\":\"ext-1\"}");
+        defer a.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"command\":\"resume\"") != null);
+    }
+    // Delete refuses live worker; abort queues exit; then delete succeeds.
+    {
+        const resp = try post(a, p, "POST", "/board/workers/delete", "{\"worker_id\":\"ext-1\"}");
+        defer a.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "409 Conflict") != null);
+    }
+    {
+        const resp = try post(a, p, "POST", "/board/workers/abort", "{\"worker_id\":\"ext-1\",\"terminate\":true}");
+        defer a.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"command\":\"abort\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"state\":\"exited\"") != null);
+    }
+    {
+        const resp = try post(a, p, "POST", "/board/workers/external/ext-1/heartbeat", "{}");
+        defer a.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"command\":\"abort\"") != null);
+    }
+    {
+        const resp = try post(a, p, "POST", "/board/workers/delete", "{\"worker_id\":\"ext-1\"}");
+        defer a.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"deleted\":1") != null);
+    }
+    // DELETE route (unregister + drop) on a fresh worker.
+    {
+        const resp = try post(a, p, "POST", "/board/workers/external/register", "{\"name\":\"ext-del\"}");
+        defer a.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"worker_id\":\"ext-2\"") != null);
+    }
+    {
+        const resp = try post(a, p, "DELETE", "/board/workers/external/ext-2", "");
+        defer a.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "200 OK") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"deleted\":1") != null);
+    }
+    {
+        const resp = try post(a, p, "GET", "/board/workers/ext-2/log", "");
+        defer a.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "404 Not Found") != null);
+    }
+}
+
+test "mcp/http_server: external path extractors" {
+    try std.testing.expectEqualStrings("ext-7", sut.extractExternalWorkerId("/board/workers/external/ext-7").?);
+    try std.testing.expectEqualStrings("ext-7", sut.extractExternalHeartbeatId("/board/workers/external/ext-7/heartbeat").?);
+    try std.testing.expect(sut.extractExternalHeartbeatId("/board/workers/external/register") == null);
+    try std.testing.expect(sut.extractExternalWorkerId("/board/workers/external/register") != null); // id == "register" (guarded by route order)
+    try std.testing.expect(sut.extractExternalWorkerId("/board/workers/external/") == null);
+    try std.testing.expect(sut.extractExternalWorkerId("/board/workers/external/a/b") == null);
+}
+
+test "mcp/http_server: external handlers isolate response allocator, enforce auth/405/root, support abort-all & max-turns" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Without `--mcp-root`, external register/heartbeat/delete all fail with 403 Forbidden.
+    {
+        const srv_no_root = try HttpMcpServer.start(a, io, .{
+            .listen_port = 0,
+            .sushi_url = "http://127.0.0.1:1",
+            .auth_key = "ext-secret",
+        });
+        defer srv_no_root.stopAndDeinit();
+        const p0 = srv_no_root.port();
+        const b = "{\"name\":\"ext-blocked\"}";
+        const r_no_auth = try std.fmt.allocPrint(a, "POST /board/workers/external/register HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Length: {d}\r\n\r\n{s}", .{ p0, b.len, b });
+        defer a.free(r_no_auth);
+        const resp_401 = try sendRawHttp(a, p0, r_no_auth);
+        defer a.free(resp_401);
+        try std.testing.expect(std.mem.startsWith(u8, resp_401, "HTTP/1.1 401 "));
+
+        const r_no_root = try std.fmt.allocPrint(a, "POST /board/workers/external/register HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer ext-secret\r\nContent-Length: {d}\r\n\r\n{s}", .{ p0, b.len, b });
+        defer a.free(r_no_root);
+        const resp_403 = try sendRawHttp(a, p0, r_no_root);
+        defer a.free(resp_403);
+        try std.testing.expect(std.mem.startsWith(u8, resp_403, "HTTP/1.1 403 "));
+    }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    const srv = try HttpMcpServer.start(a, io, .{
+        .listen_port = 0,
+        .sushi_url = "http://127.0.0.1:1",
+        .auth_key = "ext-secret",
+        .mcp_root = root_real,
+    });
+    defer srv.stopAndDeinit();
+    const p = srv.port();
+
+    // 2. Method & Origin gates on external routes: POST /board/workers/external/<id> must return 405 (never fall through to /mcp).
+    {
+        const bad_post = try std.fmt.allocPrint(a, "POST /board/workers/external/ext-1 HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer ext-secret\r\nContent-Length: 2\r\n\r\n{{}}", .{p});
+        defer a.free(bad_post);
+        const r_405_post = try sendRawHttp(a, p, bad_post);
+        defer a.free(r_405_post);
+        try std.testing.expect(std.mem.startsWith(u8, r_405_post, "HTTP/1.1 405 "));
+
+        const bad_del_hb = try std.fmt.allocPrint(a, "DELETE /board/workers/external/ext-1/heartbeat HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer ext-secret\r\n\r\n", .{p});
+        defer a.free(bad_del_hb);
+        const r_405_hb = try sendRawHttp(a, p, bad_del_hb);
+        defer a.free(r_405_hb);
+        try std.testing.expect(std.mem.startsWith(u8, r_405_hb, "HTTP/1.1 405 "));
+
+        const bad_origin = try std.fmt.allocPrint(a, "POST /board/workers/external/register HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: https://evil.example\r\nAuthorization: Bearer ext-secret\r\nContent-Length: 18\r\n\r\n{{\"name\":\"ext-bad\"}}", .{p});
+        defer a.free(bad_origin);
+        const r_403_orig = try sendRawHttp(a, p, bad_origin);
+        defer a.free(r_403_orig);
+        try std.testing.expect(std.mem.startsWith(u8, r_403_orig, "HTTP/1.1 403 "));
+    }
+
+    // 3. Distinct request allocator test: every direct handler invoked by `server.zig` must allocate its
+    //    `BoardHttpResponse` strictly with the passed `req_alloc` (NOT `srv.allocator`) and leak zero bytes.
+    var req_gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer std.testing.expect(req_gpa.deinit() == .ok) catch @panic("external handler leaked or mismatched allocator");
+    const ra = req_gpa.allocator();
+
+    // Register validation: invalid state and max_turns=0 return 400.
+    {
+        const bad_st = srv.handleBoardWorkerExternalRegister(ra, "{\"name\":\"ext-x\",\"state\":\"bogus\"}");
+        defer bad_st.deinit(ra);
+        try std.testing.expectEqual(@as(u16, 400), bad_st.status_code);
+
+        const bad_mt = srv.handleBoardWorkerExternalRegister(ra, "{\"name\":\"ext-x\",\"max_turns\":0}");
+        defer bad_mt.deinit(ra);
+        try std.testing.expectEqual(@as(u16, 400), bad_mt.status_code);
+    }
+
+    // Register ext-a and ext-b using distinct `ra`.
+    {
+        const r1 = srv.handleBoardWorkerExternalRegister(ra, "{\"name\":\"ext-a\",\"model\":\"m/a\",\"max_turns\":10}");
+        defer r1.deinit(ra);
+        try std.testing.expectEqual(@as(u16, 200), r1.status_code);
+        try std.testing.expect(std.mem.indexOf(u8, r1.body, "\"worker_id\":\"ext-1\"") != null);
+
+        const r2 = srv.handleBoardWorkerExternalRegister(ra, "{\"name\":\"ext-b\",\"model\":\"m/b\",\"state\":\"idle\"}");
+        defer r2.deinit(ra);
+        try std.testing.expectEqual(@as(u16, 200), r2.status_code);
+    }
+
+    // Heartbeat, max-turns, pause, resume, log, workers with distinct `ra`.
+    {
+        const hb = srv.handleBoardWorkerExternalHeartbeat(ra, "ext-1", "{\"turns\":2,\"active_sec\":12}");
+        defer hb.deinit(ra);
+        try std.testing.expectEqual(@as(u16, 200), hb.status_code);
+
+        const mt = srv.handleBoardWorkerMaxTurns(ra, "{\"worker\":\"ext-b\",\"delta\":5,\"resume\":true}");
+        defer mt.deinit(ra);
+        try std.testing.expectEqual(@as(u16, 200), mt.status_code);
+        try std.testing.expect(std.mem.indexOf(u8, mt.body, "\"turn_budget\":101") != null);
+        try std.testing.expect(std.mem.indexOf(u8, mt.body, "\"resumed\":true") != null);
+
+        const ps = srv.handleBoardWorkerPause(ra, "{\"worker_id\":\"ext-1\"}");
+        defer ps.deinit(ra);
+        try std.testing.expectEqual(@as(u16, 200), ps.status_code);
+
+        const rs = srv.handleBoardWorkerResume(ra, "{\"worker_id\":\"ext-1\"}");
+        defer rs.deinit(ra);
+        try std.testing.expectEqual(@as(u16, 200), rs.status_code);
+
+        const ws = srv.handleBoardWorkers(ra);
+        defer ws.deinit(ra);
+        try std.testing.expectEqual(@as(u16, 200), ws.status_code);
+        try std.testing.expect(std.mem.indexOf(u8, ws.body, "\"name\":\"ext-a\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, ws.body, "\"name\":\"ext-b\"") != null);
+
+        const lg = srv.handleBoardWorkerLog(ra, "ext-1", "since=0&limit=10");
+        defer lg.deinit(ra);
+        try std.testing.expectEqual(@as(u16, 200), lg.status_code);
+    }
+
+    // `abort-all` aborts BOTH active external workers and queues `.abort` on each!
+    {
+        const aa = srv.handleBoardWorkerAbortAll(ra);
+        defer aa.deinit(ra);
+        try std.testing.expectEqual(@as(u16, 200), aa.status_code);
+        try std.testing.expect(std.mem.indexOf(u8, aa.body, "\"aborted\":2") != null);
+
+        const hb1 = srv.handleBoardWorkerExternalHeartbeat(ra, "ext-1", "{}");
+        defer hb1.deinit(ra);
+        try std.testing.expect(std.mem.indexOf(u8, hb1.body, "\"command\":\"abort\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, hb1.body, "\"state\":\"exited\"") != null);
+    }
+
+    // Name reuse after exit: registering a new `ext-a` shadows the exited `ext-a` on name lookups!
+    {
+        const r3 = srv.handleBoardWorkerExternalRegister(ra, "{\"name\":\"ext-a\",\"model\":\"m/a2\"}");
+        defer r3.deinit(ra);
+        try std.testing.expectEqual(@as(u16, 200), r3.status_code);
+        try std.testing.expect(std.mem.indexOf(u8, r3.body, "\"worker_id\":\"ext-3\"") != null);
+
+        const ps_live = srv.handleBoardWorkerPause(ra, "{\"worker_id\":\"ext-a\"}");
+        defer ps_live.deinit(ra);
+        try std.testing.expectEqual(@as(u16, 200), ps_live.status_code);
+        try std.testing.expect(std.mem.indexOf(u8, ps_live.body, "\"worker_id\":\"ext-3\"") != null);
+
+        const ab_live = srv.handleBoardWorkerAbort(ra, "{\"worker_id\":\"ext-a\"}");
+        defer ab_live.deinit(ra);
+        try std.testing.expectEqual(@as(u16, 200), ab_live.status_code);
+        try std.testing.expect(std.mem.indexOf(u8, ab_live.body, "\"worker_id\":\"ext-3\"") != null);
+    }
+
+    // External DELETE and bulk ended delete both free strictly via `ra`.
+    {
+        const del_ext = srv.handleBoardWorkerExternalDelete(ra, "ext-3", "");
+        defer del_ext.deinit(ra);
+        try std.testing.expectEqual(@as(u16, 200), del_ext.status_code);
+        try std.testing.expect(std.mem.indexOf(u8, del_ext.body, "\"deleted\":1") != null);
+
+        const del_ended = srv.handleBoardWorkerDelete(ra, "{\"target\":\"ended\"}");
+        defer del_ended.deinit(ra);
+        try std.testing.expectEqual(@as(u16, 200), del_ended.status_code);
+        try std.testing.expect(std.mem.indexOf(u8, del_ended.body, "\"deleted\":2") != null);
+        try std.testing.expect(std.mem.indexOf(u8, del_ended.body, "\"remaining\":0") != null);
+    }
+}
