@@ -620,6 +620,29 @@ const static_specs = [_]KernelSpec{
             .{ .name = "H", .kind = .fc_int },
         },
     },
+    .{
+        // The NAX up projection with the mix in its epilogue: MLX's qmm_t_nax tile loop in its K order, so the
+        // [rows, 4 * hidden] product is never written and the result is bit-equal to the mix over it.
+        .name = "sushi_hc_prefill_upmix",
+        .nax = true,
+        .header = if (custom.is_codegen) @embedFile("../kernels/hc_prefill_nax_header.metal") else "",
+        .source = if (custom.is_codegen) @embedFile("../kernels/hc_prefill_upmix.metal") else "",
+        .inputs = &.{
+            .{ .name = "act", .ty = par("T") },
+            .{ .name = "w", .ty = fix(.uint32) },
+            .{ .name = "scales", .ty = par("T") },
+            .{ .name = "biases", .ty = par("T") },
+            .{ .name = "xn", .ty = par("T") },
+            .{ .name = "sigtab", .ty = par("T") },
+        },
+        .outputs = &.{.{ .name = "mixed", .ty = par("T") }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "BITS", .kind = .ct_int, .ints = &.{ 4, 5, 6, 8 } },
+            .{ .name = "R", .kind = .fc_int },
+            .{ .name = "H", .kind = .fc_int },
+        },
+    },
 
     // ── src/sparse_select.zig (5 shared kernels; DSv41 index_tile kernels live in src/dsv41/metallib.zig) ──
     .{

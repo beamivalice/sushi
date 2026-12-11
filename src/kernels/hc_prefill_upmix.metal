@@ -2,11 +2,13 @@
 // Ported from oMLX (jundot/omlx) hc_prefill_nax.py `_UP_SOURCE` @ 94363f89, the mix taken from hc_prefill_mix.metal.
 // Up projection over column tiles {s * H + h0 + j : s < 4, j < 16}: simdgroup column half 0 holds streams 0 and 1,
 // half 1 streams 2 and 3. The epilogue is hc_prefill_mix per element, so only mixed [rows, H] is written.
+// BITS is a template (the loader's pack factor is constexpr); R and H are template ints under JIT and function
+// constants in sushi.metallib, so the values derived from them stay `const int`.
 constexpr int BKP = 64 + 16 / sizeof(T);
 using L = HcnLoader<BITS>;
-constexpr int KW = R * L::BPP / L::PF;
-constexpr int KG = R / 64;
-constexpr int WIDTH = 4 * H;
+const int KW = R * L::BPP / L::PF;
+const int KG = R / 64;
+const int WIDTH = 4 * H;
 threadgroup T Ws[64 * BKP];
 threadgroup T half01[64 * 16];
 const int M = int(act_shape[0]);
