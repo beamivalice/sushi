@@ -5,6 +5,8 @@ const testing = std.testing;
 const prefill_plan = @import("prefill_plan.zig");
 
 const settings_resolve = @import("settings_resolve.zig");
+const naxAvailable = @import("nax_gate.zig").verifyQmmNaxAvailable;
+const MAX_BATCH_ROWS = @import("kv_cache.zig").MAX_BATCH_ROWS;
 
 var kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 /// The NAX up projection with the mix in its epilogue (`upMix`), built once.
@@ -22,6 +24,9 @@ pub fn eligible(batch: c_int, seq: c_int, hc: u32, hidden: u32, inject: mlx.mlx_
 }
 
 fn geometry(batch: c_int, seq: c_int) bool {
+    // Batched-decode admission (mlx-serve #1673): B=17..64 S=1 rows ride the same
+    // norm/mix kernels on NAX; non-NAX keeps the prefill geometry below.
+    if (seq == 1) return naxAvailable() and batch > 16 and batch <= MAX_BATCH_ROWS;
     return batch >= 1 and batch <= 2 and seq > 16 and seq <= @divTrunc(max_seq, batch);
 }
 
@@ -283,8 +288,70 @@ test "hc prefill: unsupported configuration and coalesced chunk bounds decline" 
     try testing.expect(hp.eligible(2, half_max, 4, 128, inject, .bfloat16));
     try testing.expect(!hp.eligible(2, half_max + 1, 4, 128, inject, .bfloat16));
     try testing.expect(hp.eligible(1, hp.max_seq, 4, 2560, inject, .bfloat16));
+    // Batched-decode admission: B=32/64 S=1 ride on NAX only; B=16 S=1 and B=65 never.
+    const nax = @import("nax_gate.zig").verifyQmmNaxAvailable();
+    try testing.expectEqual(nax, hp.eligible(32, 1, 4, 2048, inject, .bfloat16));
+    try testing.expectEqual(nax, hp.eligible(64, 1, 4, 2048, inject, .bfloat16));
+    try testing.expect(!hp.eligible(16, 1, 4, 2048, inject, .bfloat16));
+    try testing.expect(!hp.eligible(65, 1, 4, 2048, inject, .bfloat16));
     for ([_][4]u32{ .{ 0, 17, 4, 2560 }, .{ 3, 17, 4, 2560 }, .{ 1, 16, 4, 2560 }, .{ 1, @intCast(hp.max_seq + 1), 4, 2560 }, .{ 1, 17, 0, 2560 }, .{ 1, 17, 9, 2560 }, .{ 1, 17, 4, 64 }, .{ 1, 17, 4, 4097 }, .{ 1, 17, 4, 129 } }) |shape| {
         try testing.expect(!hp.eligible(@intCast(shape[0]), @intCast(shape[1]), shape[2], shape[3], inject, .bfloat16));
     }
     try testing.expectEqual(@as(usize, @intCast(hp.max_seq)), prefill_plan.nextChunkEnd(0, @intCast(hp.max_seq), settings_resolve.max_chunk_rung, false, 0, 0, true));
+}
+
+test "hc prefill: B=32 and B=64 S=1 batched decode match unfused hcGroupNorm + mix on NAX" {
+    try mlx.requireGpu();
+    const nax_gate = @import("nax_gate.zig");
+    if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const hp = @import("hc_prefill.zig");
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0x64B1);
+    const rnd = prng.random();
+    const rand = @import("test_support.zig").attn256RandBf16;
+    const maxDiff = @import("test_support.zig").attn256MaxDiff;
+    const HC: c_int = 4;
+    const H: c_int = 128;
+    const nw = try rand(rnd, &.{ HC, H }, s);
+    defer _ = mlx.mlx_array_free(nw);
+    const iw = try rand(rnd, &.{ HC * H, HC }, s);
+    defer _ = mlx.mlx_array_free(iw);
+    const eps = try mlx.newFloat(1e-6);
+    defer _ = mlx.mlx_array_free(eps);
+    for ([_]c_int{ 32, 64 }) |B| {
+        const x = try rand(rnd, &.{ B, 1, HC * H }, s);
+        defer _ = mlx.mlx_array_free(x);
+        const up = try rand(rnd, &.{ B, 1, HC * H }, s);
+        defer _ = mlx.mlx_array_free(up);
+        var normed = (try hp.norm(s, x, nw, iw, eps, B, 1, null)) orelse return error.HcPrefillDeclined;
+        defer normed.deinit();
+        const mixed = (try hp.mix(s, up, normed.normalized, B, 1)) orelse return error.HcPrefillDeclined;
+        defer _ = mlx.mlx_array_free(mixed);
+        var x4 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x4);
+        try mlx.check(mlx.mlx_reshape(&x4, x, &.{ B, 1, HC, H }, 4, s));
+        var ones = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ones);
+        try mlx.check(mlx.mlx_ones(&ones, &.{H}, 1, .bfloat16, s));
+        var n_ref = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(n_ref);
+        try mlx.check(mlx.mlx_fast_rms_norm(&n_ref, x4, ones, 1e-6, s));
+        var nw_ref = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(nw_ref);
+        try mlx.check(mlx.mlx_multiply(&nw_ref, n_ref, nw, s));
+        try testing.expect((try maxDiff(normed.normalized, nw_ref, s)) <= 0.0625);
+        var up4 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(up4);
+        try mlx.check(mlx.mlx_reshape(&up4, up, &.{ B, 1, HC, H }, 4, s));
+        var sig = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sig);
+        try mlx.check(mlx.mlx_sigmoid(&sig, up4, s));
+        var prod = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(prod);
+        try mlx.check(mlx.mlx_multiply(&prod, sig, normed.normalized, s));
+        var ref_mix = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref_mix);
+        try mlx.check(mlx.mlx_mean_axis(&ref_mix, prod, 2, false, s));
+        try testing.expect((try maxDiff(mixed, ref_mix, s)) <= 0.0625);
+    }
 }

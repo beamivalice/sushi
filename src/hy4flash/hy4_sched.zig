@@ -188,7 +188,7 @@ test "hy4 rows: a resident Cooler load declares the shared ops' joined rows, its
     const testTrunk = @import("../test_support.zig").testTrunk;
     const want: usize = @intCast(@import("hy4_forward.zig").joinedRowsMax());
     const want_slots: usize = @min(want, max_concurrent_slots);
-    try std.testing.expectEqual(if (@import("sushi_exl3").kernels.gemmNaxOn()) @as(usize, 32) else 8, want);
+    try std.testing.expectEqual(if (@import("sushi_exl3").kernels.gemmNaxOn()) @as(usize, 64) else 8, want);
     var config = model.ModelConfig{ .model_type = "hy_v4_flash" };
     config.expert_resident = true;
     config.cooler.for_test = true;
@@ -227,15 +227,15 @@ test "hy4 rows: a resident Cooler load declares the shared ops' joined rows, its
     try std.testing.expectEqual(@min(want, @as(usize, 15)), coolerRows(&config).rows);
     try std.testing.expectEqual(@as(?usize, @min(want_slots, @as(usize, 15))), rowCap(&config));
     config.expert_cache_slots = 512;
-    try std.testing.expectEqual(want, coolerRows(&config).rows);
-    try std.testing.expectEqual(@as(?usize, want_slots), rowCap(&config));
+    try std.testing.expectEqual(@min(want, @as(usize, 32)), coolerRows(&config).rows);
+    try std.testing.expectEqual(@as(?usize, @min(want_slots, @as(usize, 32))), rowCap(&config));
     var xfm = testTrunk("hy_v4_flash");
     var lm: @import("../model_registry.zig").LoadedModel = undefined;
     var slot = sched.testSlot(&xfm, &lm, .{ .model_type = "hy_v4_flash" });
     try std.testing.expectEqual(sched.TickClass.none, sched.tickClass(&slot));
 }
 
-test "hy4 rows: without matrix units the joined rows reach 16 (SIMD smat arm), and with them 32 across up to 16 concurrent slots" {
+test "hy4 rows: without matrix units the joined rows reach 16 (SIMD smat arm), and with them 64 across up to 16 concurrent slots" {
     var config = model.ModelConfig{ .model_type = "hy_v4_flash" };
     config.expert_resident = true;
     config.cooler.for_test = true;
@@ -248,8 +248,8 @@ test "hy4 rows: without matrix units the joined rows reach 16 (SIMD smat arm), a
     }
     const scope = @import("sushi_exl3").device.forceMatrix(true);
     defer scope.end();
-    try std.testing.expectEqual(@as(usize, 32), sched.hwJoinedRowsMax());
-    try std.testing.expectEqual(@as(usize, 32), @import("hy4_plan.zig").joinedRows(&config));
+    try std.testing.expectEqual(@as(usize, 64), sched.hwJoinedRowsMax());
+    try std.testing.expectEqual(@as(usize, 64), @import("hy4_plan.zig").joinedRows(&config));
     try std.testing.expectEqual(@as(?usize, max_concurrent_slots), rowCap(&config));
     try std.testing.expectEqual(@as(?usize, max_concurrent_slots), sched.staticRowCap(&config));
 }

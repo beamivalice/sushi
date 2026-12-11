@@ -22,7 +22,18 @@ const qsaArraysAllEqual = test_support.qsaArraysAllEqual;
 const SSMCacheEntry = trunk_mod.SSMCacheEntry;
 
 const HEADER = @import("../trunk.zig").GDN_KERNEL_HEADER;
+const nax_gate = @import("../nax_gate.zig");
 
+/// Batch ceiling for the S=1 decode `step` (`recur`): NAX Macs scale up to
+/// `MAX_BATCH_ROWS` (64); non-NAX Macs keep the measured 16-row ceiling
+/// (mlx-serve #1673).
+pub fn recurMaxBatch() c_int {
+    return if (nax_gate.verifyQmmNaxAvailable()) @intCast(trunk_mod.MAX_BATCH_ROWS) else 16;
+}
+
+// Grid.y is the batch row (S=1 only, B=1..recurMaxBatch): every per-row
+// pointer is offset by batch_idx, so each row's arithmetic is bit-identical
+// to its solo B=1 dispatch (mlx-serve #1673 decode_k1.metal port).
 pub const K1_SOURCE =
     \\constexpr int NSG = NT / 32;
     \\constexpr int RB = DV / SPLIT;       // dv rows per threadgroup
@@ -33,13 +44,20 @@ pub const K1_SOURCE =
     \\uint hv = threadgroup_position_in_grid.x / SPLIT;
     \\uint part = threadgroup_position_in_grid.x % SPLIT;
     \\uint hk = hv / GRP;
+    \\uint batch_idx = threadgroup_position_in_grid.y;
+    \\const device T* qkv_b = qkv + size_t(batch_idx) * C;
+    \\const device T* cs_b = conv_state + size_t(batch_idx) * 3 * C;
+    \\device T* co_b = conv_out + size_t(batch_idx) * 3 * C;
+    \\const device StT* si_b = state_in + size_t(batch_idx) * HV * DV * DK;
+    \\device StT* so_b = state_out + size_t(batch_idx) * HV * DV * DK;
+    \\device T* y_b = y + size_t(batch_idx) * HV * DV;
     \\threadgroup float qs[DK], ks[DK], vs[DV];
     \\threadgroup float gb[2];
     \\uint row0 = part * RB + sg * R;
     \\float st[R][4];
     \\for (int j = 0; j < R; ++j) {
     \\  uint base = (hv * DV + row0 + j) * DK + lane * 4;
-    \\  for (int i = 0; i < 4; ++i) st[j][i] = float(state_in[base + i]);
+    \\  for (int i = 0; i < 4; ++i) st[j][i] = float(si_b[base + i]);
     \\}
     \\if (sg < 3) {
     \\  uint cb = sg == 0 ? hk * DK : (sg == 1 ? HK * DK + hk * DK : 2 * HK * DK + hv * DV);
@@ -48,8 +66,8 @@ pub const K1_SOURCE =
     \\  for (int i = 0; i < 4; ++i) {
     \\    uint ch = cb + lane * 4 + i;
     \\    float acc = 0.0f;
-    \\    for (int tap = 0; tap < 3; ++tap) acc += float(conv_state[tap * C + ch]) * float(conv_w[ch * 4 + tap]);
-    \\    acc += float(qkv[ch]) * float(conv_w[ch * 4 + 3]);
+    \\    for (int tap = 0; tap < 3; ++tap) acc += float(cs_b[tap * C + ch]) * float(conv_w[ch * 4 + tap]);
+    \\    acc += float(qkv_b[ch]) * float(conv_w[ch * 4 + 3]);
     \\    const T conv = T(acc);
     \\    T sy = T(1) / (T(1) + metal::exp(metal::abs(conv))); T sig = conv < T(0) ? sy : T(1) - sy;
     \\    act[i] = conv * sig;
@@ -68,18 +86,19 @@ pub const K1_SOURCE =
     \\  if (part == 0 && (sg == 2 || hv % GRP == 0)) {
     \\    for (int i = 0; i < 4; ++i) {
     \\      uint ch = cb + lane * 4 + i;
-    \\      conv_out[ch] = conv_state[C + ch];
-    \\      conv_out[C + ch] = conv_state[2 * C + ch];
-    \\      conv_out[2 * C + ch] = qkv[ch];
+    \\      co_b[ch] = cs_b[C + ch];
+    \\      co_b[C + ch] = cs_b[2 * C + ch];
+    \\      co_b[2 * C + ch] = qkv_b[ch];
     \\    }
     \\  }
     \\}
     \\if (sg == (NSG > 3 ? 3 : 0) && lane == 31) {
     \\  const bool ab_packed = (a_in_shape[2] == 2 * HV);
-    \\  const T bv = ab_packed ? a_in[HV + hv] : b_in[hv];
+    \\  const size_t ab_off = size_t(batch_idx) * uint(a_in_shape[2]);
+    \\  const T bv = ab_packed ? a_in[ab_off + HV + hv] : b_in[ab_off + hv];
     \\  T by = T(1) / (T(1) + metal::exp(metal::abs(bv))); T bsig = bv < T(0) ? by : T(1) - by;
     \\  gb[1] = float(bsig);
-    \\  const float apd_raw = float(a_in[hv]) + float(dt_bias[hv]);
+    \\  const float apd_raw = float(a_in[ab_off + hv]) + float(dt_bias[hv]);
     \\  const float apd = GATE_F32 ? apd_raw : float(T(apd_raw));
     \\  float sp = sushi_log1p(metal::precise::exp(apd));
     \\  float ea = metal::precise::exp(float(A_log[hv]));
@@ -100,8 +119,8 @@ pub const K1_SOURCE =
     \\  for (int i = 0; i < 4; ++i) { st[j][i] = st[j][i] + kk[i] * delta; out += st[j][i] * qq[i]; }
     \\  out = simd_sum(out);
     \\  uint base = (hv * DV + dv) * DK + lane * 4;
-    \\  for (int i = 0; i < 4; ++i) state_out[base + i] = static_cast<StT>(st[j][i]);
-    \\  if (lane == 0) y[hv * DV + dv] = static_cast<T>(out);
+    \\  for (int i = 0; i < 4; ++i) so_b[base + i] = static_cast<StT>(st[j][i]);
+    \\  if (lane == 0) y_b[hv * DV + dv] = static_cast<T>(out);
     \\}
 ;
 
@@ -555,6 +574,8 @@ const Widths = struct { g: Geometry, state: mlx.mlx_dtype, gate: mlx.mlx_dtype, 
 var cfg_key: ?Widths = null;
 /// Index = token count; 1 is the decode kernel's, 2..MAX_SEQ the verify kernel's; [1] holds the uncaptured ones.
 var cfgs: [2][MAX_SEQ + 1]?mlx.mlx_fast_metal_kernel_config = @splat(@splat(null));
+/// Decode (t_len == 1) configs by batch row B, index = B (B=1 uses cfgs[1][1]).
+var cfgs_decode: [trunk_mod.MAX_BATCH_ROWS + 1]?mlx.mlx_fast_metal_kernel_config = @splat(null);
 
 fn makeKernel(name: [*:0]const u8, outs: []const [*:0]const u8, source: [*:0]const u8) !mlx.mlx_fast_metal_kernel {
     const ins = [_][*:0]const u8{ "qkv", "a_in", "b_in", "conv_state", "state_in", "conv_w", "A_log", "dt_bias", "q_scale", "k_scale" };
@@ -567,15 +588,15 @@ fn makeKernel(name: [*:0]const u8, outs: []const [*:0]const u8, source: [*:0]con
     return k;
 }
 
-fn buildConfig(g: Geometry, t_len: c_int, state: mlx.mlx_dtype, gate: mlx.mlx_dtype, capture: bool) !mlx.mlx_fast_metal_kernel_config {
+fn buildConfig(g: Geometry, t_len: c_int, state: mlx.mlx_dtype, gate: mlx.mlx_dtype, capture: bool, batch: c_int) !mlx.mlx_fast_metal_kernel_config {
     const c = 2 * g.hk * g.dk + g.hv * g.dv;
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, t_len, g.hv, g.dv }, 4, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, 3, c }, 3, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, g.hv, g.dv, g.dk }, 4, state));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ batch, t_len, g.hv, g.dv }, 4, .bfloat16));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ batch, 3, c }, 3, .bfloat16));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ batch, g.hv, g.dv, g.dk }, 4, state));
     if (capture and t_len > 1) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ t_len, 1, g.hv, g.dv, g.dk }, 5, state));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, g.hv * SPLIT * NT, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, g.hv * SPLIT * NT, batch, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, NT, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "StT", state));
@@ -594,16 +615,22 @@ fn isStateWidth(dt: mlx.mlx_dtype) bool {
 }
 
 fn inputsFit(g: Geometry, t_len: c_int, in: Inputs) bool {
-    if (t_len < 1 or t_len > MAX_SEQ) return false;
+    return inputsFitBatch(g, 1, t_len, in);
+}
+
+fn inputsFitBatch(g: Geometry, batch: c_int, t_len: c_int, in: Inputs) bool {
+    if (t_len < 1 or t_len > MAX_SEQ or batch < 1) return false;
+    // Batched rows are S=1 decode only; verify widths stay B=1.
+    if (batch > 1 and (t_len != 1 or batch > recurMaxBatch())) return false;
     if (g.dk != 128 or g.dv != 128 or g.hk < 1 or @rem(g.hv, g.hk) != 0) return false;
     for ([_]mlx.mlx_array{ in.qkv, in.a, in.b, in.conv_state, in.conv_w, in.dt_bias, in.q_scale, in.k_scale }) |arr|
         if (mlx.mlx_array_dtype(arr) != .bfloat16) return false;
     if (!isStateWidth(mlx.mlx_array_dtype(in.ssm_state)) or !isStateWidth(in.gate_dtype)) return false;
     const c = 2 * g.hk * g.dk + g.hv * g.dv;
-    const ab_split = shapeIs(in.a, &.{ 1, t_len, g.hv }) and shapeIs(in.b, &.{ 1, t_len, g.hv });
-    const ab_packed = shapeIs(in.a, &.{ 1, t_len, 2 * g.hv }) and shapeIs(in.b, &.{ 1, t_len, 2 * g.hv });
-    if (!shapeIs(in.qkv, &.{ 1, t_len, c }) or (!ab_split and !ab_packed) or
-        !shapeIs(in.conv_state, &.{ 1, 3, c }) or !shapeIs(in.ssm_state, &.{ 1, g.hv, g.dv, g.dk }) or
+    const ab_split = shapeIs(in.a, &.{ batch, t_len, g.hv }) and shapeIs(in.b, &.{ batch, t_len, g.hv });
+    const ab_packed = shapeIs(in.a, &.{ batch, t_len, 2 * g.hv }) and shapeIs(in.b, &.{ batch, t_len, 2 * g.hv });
+    if (!shapeIs(in.qkv, &.{ batch, t_len, c }) or (!ab_split and !ab_packed) or
+        !shapeIs(in.conv_state, &.{ batch, 3, c }) or !shapeIs(in.ssm_state, &.{ batch, g.hv, g.dv, g.dk }) or
         mlx.mlx_array_size(in.conv_w) != @as(usize, @intCast(c * 4)) or mlx.getShape(in.conv_w)[0] != c) return false;
 
     return mlx.mlx_array_size(in.A_log) == @as(usize, @intCast(g.hv)) and
@@ -666,7 +693,10 @@ pub fn step(g: Geometry, t_len: c_int, in: Inputs, capture: bool, s: mlx.mlx_str
 
 /// `step` writing any non-null `dsts` directly into sole Cooler ring owners via `kernelApplyInPlace`.
 pub fn stepInto(g: Geometry, t_len: c_int, in: Inputs, capture: bool, dsts: DirectDsts, s: mlx.mlx_stream) !?Recur {
-    if (!mlx.streamIsGpu(s) or !inputsFit(g, t_len, in)) return null;
+    const batch: c_int = if (mlx.getShape(in.qkv).len >= 1) mlx.getShape(in.qkv)[0] else 1;
+    if (!mlx.streamIsGpu(s) or !inputsFitBatch(g, batch, t_len, in)) return null;
+    // Batched decode rows take the plain fast-kernel apply (no ring direct writes).
+    const dsts_eff = if (batch > 1) DirectDsts{} else dsts;
     // Either verify can be rebuilt at a shorter accepted count: from its per-step states or from a Replay.
     if (t_len > 1) try makeReplayAhead(g, t_len, in, s);
 
@@ -693,17 +723,47 @@ pub fn stepInto(g: Geometry, t_len: c_int, in: Inputs, capture: bool, dsts: Dire
             _ = mlx.mlx_fast_metal_kernel_config_free(cf);
             slot.* = null;
         };
+        for (&cfgs_decode) |*slot| if (slot.*) |cf| {
+            _ = mlx.mlx_fast_metal_kernel_config_free(cf);
+            slot.* = null;
+        };
         cfg_key = widths;
     }
     const idx: usize = @intCast(t_len);
     const arm: usize = @intFromBool(!capture);
-    if (cfgs[arm][idx] == null) cfgs[arm][idx] = try buildConfig(g, t_len, widths.state, widths.gate, capture);
+    const cfg_ptr: *?mlx.mlx_fast_metal_kernel_config = blk: {
+        if (t_len == 1 and batch > 1) {
+            const bi: usize = @intCast(batch);
+            break :blk &cfgs_decode[bi];
+        }
+        break :blk &cfgs[arm][idx];
+    };
+    if (cfg_ptr.* == null) cfg_ptr.* = try buildConfig(g, t_len, widths.state, widths.gate, capture, batch);
+    const the_cfg = cfg_ptr.*.?;
 
-    const ins = [_]mlx.mlx_array{ in.qkv, in.a, in.b, in.conv_state, in.ssm_state, in.conv_w, in.A_log, in.dt_bias, in.q_scale, in.k_scale };
+    // Batched rows must be contiguous for the kernel's row-major indexing.
+    var qkv_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(qkv_c);
+    var a_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(a_c);
+    var b_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(b_c);
+    var cs_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cs_c);
+    var ss_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ss_c);
+    if (batch > 1) {
+        try mlx.check(mlx.mlx_contiguous(&qkv_c, in.qkv, false, s));
+        try mlx.check(mlx.mlx_contiguous(&a_c, in.a, false, s));
+        try mlx.check(mlx.mlx_contiguous(&b_c, in.b, false, s));
+        try mlx.check(mlx.mlx_contiguous(&cs_c, in.conv_state, false, s));
+        try mlx.check(mlx.mlx_contiguous(&ss_c, in.ssm_state, false, s));
+    }
+    const ins = [_]mlx.mlx_array{ if (batch > 1) qkv_c else in.qkv, if (batch > 1) a_c else in.a, if (batch > 1) b_c else in.b, if (batch > 1) cs_c else in.conv_state, if (batch > 1) ss_c else in.ssm_state, in.conv_w, in.A_log, in.dt_bias, in.q_scale, in.k_scale };
     const v = mlx.mlx_vector_array_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_array_free(v);
-    const direct_seq = if (seq) dsts.state_seq else null;
-    if ((dsts.conv_out != null or dsts.ssm_out != null or direct_seq != null) and mlx.engine.isStream(s)) {
+    const direct_seq = if (seq) dsts_eff.state_seq else null;
+    if ((dsts_eff.conv_out != null or dsts_eff.ssm_out != null or direct_seq != null) and mlx.engine.isStream(s)) {
         const c = 2 * g.hk * g.dk + g.hv * g.dv;
         var y_arr = mlx.mlx_array_new();
         errdefer if (y_arr.ctx != null) {
@@ -734,9 +794,9 @@ pub fn stepInto(g: Geometry, t_len: c_int, in: Inputs, capture: bool, dsts: Dire
             seq_tmp = mlx.mlx_array_new();
             try mlx.check(mlx.engine.freshArray(&seq_tmp, &[_]c_int{ t_len, 1, g.hv, g.dv, g.dk }, widths.state));
         }
-        const out_buf = [_]mlx.mlx_array{ y_arr, dsts.conv_out orelse conv_tmp, dsts.ssm_out orelse ssm_tmp, direct_seq orelse seq_tmp };
+        const out_buf = [_]mlx.mlx_array{ y_arr, dsts_eff.conv_out orelse conv_tmp, dsts_eff.ssm_out orelse ssm_tmp, direct_seq orelse seq_tmp };
         const n_out: usize = if (seq) 4 else 3;
-        if (mlx.kernelApplyInPlace(kernel, v, cfgs[arm][idx].?, s, out_buf[0..n_out])) |rc| {
+        if (mlx.kernelApplyInPlace(kernel, v, the_cfg, s, out_buf[0..n_out])) |rc| {
             try mlx.check(rc);
             var out = Recur{ .y = y_arr, .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null } };
             y_arr = .{ .ctx = null };
@@ -751,7 +811,7 @@ pub fn stepInto(g: Geometry, t_len: c_int, in: Inputs, capture: bool, dsts: Dire
     }
     var o = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(o);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&o, kernel, v, cfgs[arm][idx].?, s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&o, kernel, v, the_cfg, s));
     var out = Recur{ .y = mlx.mlx_array_new(), .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new() };
     if (seq) out.state_seq = mlx.mlx_array_new();
     errdefer out.deinit();
@@ -1800,7 +1860,7 @@ test "gdn recur FC: TL > 9 resolves via sushi.metallib and matches serial decode
         const v10 = mlx.mlx_vector_array_new_data(&ins10, ins10.len);
         defer _ = mlx.mlx_vector_array_free(v10);
         for ([_]bool{ true, false }) |cap| {
-            const cfg = try buildConfig(g, tl, tc.state, tc.gate, cap);
+            const cfg = try buildConfig(g, tl, tc.state, tc.gate, cap, 1);
             defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
             var ov = mlx.mlx_vector_array_new();
             defer _ = mlx.mlx_vector_array_free(ov);

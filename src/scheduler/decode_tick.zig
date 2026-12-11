@@ -300,7 +300,7 @@ pub fn runSideTick(sch: *Scheduler, all: []*Slot, own: bool) anyerror!void {
         // they need. Sort ascending by kv_len and let `batchedKvKeepCount` say
         // how many still fit; the tail decodes serially this tick.
         if (pads and group.len >= 2) {
-            var kv_lens: [32]u32 = undefined;
+            var kv_lens: [sched_policy.MAX_BATCH_GROUP]u32 = undefined;
             const keep = slot_admission.padWasteKeepCount(group, gate_batch_kv_len, &kv_lens);
             if (keep < group.len) {
                 if (!kv_skew_split_logged) {

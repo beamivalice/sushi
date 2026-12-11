@@ -14,8 +14,9 @@ pub const PROJECT_ROWS_MAX: c_int = 8;
 pub const ROWS_NAX_BF16_MAX: c_int = 16;
 /// Maximum rows a single SIMD `simdgroup_matrix<half,8,8>` multi-row launch serves (`ROWS_SMAT_SOURCE`).
 pub const ROWS_SMAT_MAX: c_int = ROWS_NAX_BF16_MAX;
-/// Maximum joined decode rows served on NAX hardware (`1..16` BF16 NAX tile, `17..32` INT8 NAX row-32 or 2x16 BF16 fallback).
-pub const NAX_ROWS_MAX: c_int = 32;
+/// Maximum joined decode rows served on NAX hardware (`1..16` BF16 NAX tile, `17..32` INT8 NAX row-32 or 2x16 BF16
+/// fallback, `33..64` as 2-4 chunks of the same arms; mlx-serve #1673 64-slot port). Non-NAX keeps `ROWS_SMAT_MAX`.
+pub const NAX_ROWS_MAX: c_int = 64;
 /// Minimum rows for redirecting narrow ragged MoE decode onto the sorted BF16 NAX GEMM arm
 /// (strictly above `PROJECT_ROWS_MAX` so `1..8`-row verify blocks keep SIMD decode exactness).
 pub const ROUTED_NAX_MIN_ROWS: c_int = PROJECT_ROWS_MAX + 1;
@@ -1172,7 +1173,7 @@ test "exl3 policy: NAX_TUNED and NAX_ULTRA_K6 dense-rows geometry across GPU cla
         const scope = device.withProfile(prof_m5_max);
         defer scope.end();
         const p = device.current();
-        try t.expectEqual(@as(c_int, 32), rowsMax(exact_wide, p, .{}));
+        try t.expectEqual(@as(c_int, 64), rowsMax(exact_wide, p, .{}));
         try t.expectEqual(@as(c_int, 16), rowsMax(exact_wide, p, .{ .gemm_nax_failed = true }));
 
         const g_5120 = rowsGeometry(5120, 1792, 4, 1, 80, exact_wide, p, null, null, .{});
@@ -1308,10 +1309,10 @@ test "exl3 policy: routed NAX prefill gate enforces rows>=9, slots>=96, hardware
     const g_wide8: Geometry = .{ .hidden = 5120, .inter = 1536, .experts = 256, .topk = 8, .tile_major = true };
     const g_wide6: Geometry = .{ .hidden = 5120, .inter = 2304, .experts = 384, .topk = 6, .tile_major = true };
 
-    // Row and slot crossover thresholds on matrix-unit GPUs (.none up to NAX_ROWS_MAX=32, .ungated_fused up to 16).
-    for ([_]c_int{ 1, 4, 8, 9, 12, 16, 17, 24, 32, 33 }) |rows| {
-        try t.expectEqual(rows >= 9 and rows <= 32, decodePolicy(.none, g_lat, rows, rows * 16, prof_m5_ultra, false, .{}).routed_nax_prefill);
-        try t.expectEqual(rows >= 12 and rows <= 32, decodePolicy(.none, g_mid, rows, rows * 8, prof_m5_max, false, .{}).routed_nax_prefill);
+    // Row and slot crossover thresholds on matrix-unit GPUs (.none up to NAX_ROWS_MAX=64, .ungated_fused up to 16).
+    for ([_]c_int{ 1, 4, 8, 9, 12, 16, 17, 24, 32, 33, 64, 65 }) |rows| {
+        try t.expectEqual(rows >= 9 and rows <= 64, decodePolicy(.none, g_lat, rows, rows * 16, prof_m5_ultra, false, .{}).routed_nax_prefill);
+        try t.expectEqual(rows >= 12 and rows <= 64, decodePolicy(.none, g_mid, rows, rows * 8, prof_m5_max, false, .{}).routed_nax_prefill);
         try t.expectEqual(rows >= 12 and rows <= 16, decodePolicy(.ungated_fused, g_wide8, rows, rows * 8, prof_m5_ultra, true, .{}).routed_nax_prefill);
         try t.expectEqual(rows == 16, decodePolicy(.ungated_fused, g_wide6, rows, rows * 6, prof_m5_max, true, .{}).routed_nax_prefill);
         // On Class.d (64-core Ultra), sparse E=384 topk=6 stays on SIMD decode at rows=16 (96 < 128 slots).

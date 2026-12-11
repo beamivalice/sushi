@@ -4113,8 +4113,8 @@ test "hy4 rows: linearF32 chunks 17..32 rows across 2x16 hy4_row dispatches bit-
         const yt = try fwd.linearF32(&ro, xt, w);
         try mlx.check(mlx.mlx_array_eval(yt));
         const d_used = mlx.engine.stats().dispatches - d0;
-        // 2 hy4_row dispatches + 1 concatenate = <= 3 dispatches (never per-row R dispatches).
-        try testing.expect(d_used <= 4);
+        // ceil(t/16) hy4_row dispatches + 1 concatenate (never per-row R dispatches).
+        try testing.expect(d_used <= @as(u64, @intCast(@divTrunc(t + 15, 16) + 2)));
         const got_bytes = try copyF32Bytes(a, yt);
         defer a.free(got_bytes);
         const want_len = @as(usize, @intCast(t)) * @as(usize, @intCast(out_dim));

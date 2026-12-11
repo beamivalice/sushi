@@ -8,7 +8,9 @@ const spec_kind = @import("spec_kind.zig");
 const testing = std.testing;
 
 /// Slots one batched forward can carry; the tail decodes serial this tick.
-pub const MAX_BATCH_GROUP = 32;
+/// 64 since the Qwen4 64-slot port (mlx-serve #1673): archs whose joined-row
+/// kernels stop at 16/32 rows keep their own `row_cap` below this ceiling.
+pub const MAX_BATCH_GROUP = 64;
 
 /// A short prompt's burst prefill: what the pick needs to recognise one.
 pub const BurstPrefillCand = struct {

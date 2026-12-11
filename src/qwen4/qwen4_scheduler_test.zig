@@ -84,7 +84,7 @@ test "a resident qwen4_exp decodes rows of one forward without padding; a stream
     try testing.expect(qwen4_config.supportsBatchedRows(&cfg));
     // Legacy MLX load stays capped at 16 rows on NAX (8 on SIMD).
     try testing.expectEqual(@min(hw_cap, @as(usize, @intCast(@import("qwen4_common.zig").MLX_JOINED_MAX_ROWS))), batchGroupCap(&cfg));
-    // Cooler STQ load widens to full hardware joined-row cap (32 on M5 NAX, 8 on SIMD).
+    // Cooler STQ load widens to full hardware joined-row cap (64 on M5 NAX, 16 on SIMD).
     cfg.expert_layout = .exl3_k4;
     cfg.expert_quant_codebook = .spec1;
     cooler_side.forTest(&cfg, true);

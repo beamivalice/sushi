@@ -7,6 +7,7 @@ pub const tests = .{
     @import("qwen4_store_test.zig"),
     @import("qwen_vision.zig"),
     @import("qwen4_gdn.zig"),
+    @import("qwen4_attn.zig"),
     @import("qwen4_config.zig"),
     @import("qwen4_forward.zig"),
     @import("qwen4_forward_test.zig"),

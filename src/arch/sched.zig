@@ -117,7 +117,7 @@ pub const RowCapOverride = struct {
 };
 
 /// Hardware ceiling on joined decode rows:
-/// 32 with matrix units (NAX), 16 without (SIMD `simdgroup_matrix<half,8,8>`).
+/// 64 with matrix units (NAX; EXL3 chunks 17..64 over its 16-row BF16 / 32-row INT8 arms), 16 without (SIMD).
 pub fn hwJoinedRowsMax() usize {
     return @intCast(@import("sushi_exl3").project_rows.rowsMax(.{ .exact = true, .wide = true }));
 }
@@ -1038,7 +1038,7 @@ test "row-width policy: hwJoinedRowsMax matches matrix-unit capability" {
     }
     const scope = exl3.device.forceMatrix(true);
     defer scope.end();
-    try std.testing.expectEqual(@as(usize, 32), hwJoinedRowsMax());
+    try std.testing.expectEqual(@as(usize, 64), hwJoinedRowsMax());
 }
 
 test "row-width policy: streamedRowsCap bounds streamed caches across edge cases" {

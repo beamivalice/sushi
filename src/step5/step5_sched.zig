@@ -178,18 +178,18 @@ test "step5 rows: resident Cooler joins up to joinedRowsMax, streamed joins with
     config.expert_cache_slots = 256;
     try std.testing.expectEqual(@min(want, @as(usize, 18)), coolerRows(&config).rows);
     config.expert_cache_slots = 320;
-    try std.testing.expectEqual(want, coolerRows(&config).rows);
+    try std.testing.expectEqual(@min(want, @as(usize, 35)), coolerRows(&config).rows);
 
-    // On M5 NAX, Step-5 joins up to 32 total rows (c = 8 x 4 or 16 x 2 MTP-3) while capping concurrent slots at 16.
+    // On M5 NAX, Step-5 joins up to 64 total rows (c = 16 x 4 or 16 x 2 MTP-3 at the 32-row worked examples below) while capping concurrent slots at 16.
     {
         const scope = @import("sushi_exl3").device.forceMatrix(true);
         defer scope.end();
         var na_cfg = model.ModelConfig{ .model_type = "step5_vl", .expert_resident = true, .cooler = .{ .for_test = true } };
-        try std.testing.expectEqual(@as(usize, 32), sched.hwJoinedRowsMax());
-        try std.testing.expectEqual(@as(usize, 32), coolerRows(&na_cfg).rows);
+        try std.testing.expectEqual(@as(usize, 64), sched.hwJoinedRowsMax());
+        try std.testing.expectEqual(@as(usize, 64), coolerRows(&na_cfg).rows);
         try std.testing.expectEqual(@as(?usize, max_concurrent_slots), rowCap(&na_cfg));
         try std.testing.expectEqual(@as(usize, 16), max_concurrent_slots);
-        try std.testing.expectEqual(@as(c_int, 32), step5_forward.joinedRowsMax());
+        try std.testing.expectEqual(@as(c_int, 64), step5_forward.joinedRowsMax());
         try std.testing.expectEqual(@as(usize, 4), step5_forward.groupRows(3, 32, 8));
         try std.testing.expectEqual(@as(usize, 2), step5_forward.groupRows(3, 32, 16));
         try std.testing.expectEqual(@as(usize, 1), step5_forward.groupRows(3, 32, 17));
@@ -201,7 +201,7 @@ test "step5 rows: resident Cooler joins up to joinedRowsMax, streamed joins with
         try std.testing.expectEqual(@as(usize, 18), coolerRows(&na_cfg).rows);
         try std.testing.expectEqual(@as(?usize, 16), rowCap(&na_cfg));
         na_cfg.expert_cache_slots = 320;
-        try std.testing.expectEqual(@as(usize, 32), coolerRows(&na_cfg).rows);
+        try std.testing.expectEqual(@as(usize, 35), coolerRows(&na_cfg).rows);
         try std.testing.expectEqual(@as(?usize, 16), rowCap(&na_cfg));
     }
 
