@@ -622,4 +622,19 @@ test "hunt repro: external worker id 'log' is shadowed by board_worker_log prefi
     try testing.expectEqual(RouteId.board_workers_external_item, spec.id);
     try testing.expect(methodAllowed(spec.allow, "DELETE"));
     try testing.expectEqualStrings("log", boardWorkerExternalId("/api/board/workers/external/log").?);
+    try testing.expect(boardWorkerLogId("/api/board/workers/external/log") == null);
+
+    const hb = find("/api/board/workers/external/log/heartbeat") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(RouteId.board_workers_external_item, hb.id);
+    try testing.expectEqualStrings("log", boardWorkerExternalHeartbeatId("/api/board/workers/external/log/heartbeat").?);
+
+    const hb_item = find("/api/board/workers/external/heartbeat") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(RouteId.board_workers_external_item, hb_item.id);
+    try testing.expectEqualStrings("heartbeat", boardWorkerExternalId("/api/board/workers/external/heartbeat").?);
+    try testing.expect(boardWorkerExternalHeartbeatId("/api/board/workers/external/heartbeat") == null);
+
+    try testing.expectEqual(RouteId.board_workers_external_register, find("/api/board/workers/external/register").?.id);
+    try testing.expect(find("/api/board/workers/external/ext-1/log") == null);
+    try testing.expect(find("/api/board/workers/external/") == null);
+    try testing.expect(find("/api/board/workers/external") == null);
 }

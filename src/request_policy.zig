@@ -379,17 +379,8 @@ pub fn clampMaxTokensFor(stream: *Conn, max_tokens: u32, client_asked: bool, pro
 
 pub fn withEffortNoticeJson(allocator: std.mem.Allocator, json: []const u8, field: ?[]const u8) ![]u8 {
     const extra = field orelse return allocator.dupe(u8, json);
-    if (extra.len == 0 or json.len == 0) return allocator.dupe(u8, json);
-    if (std.mem.indexOf(u8, json, "\"effort_notice\":") != null) return allocator.dupe(u8, json);
-    // The field carries a leading comma; splice before the closing brace, dropping
-    // trailing whitespace inside the object, and omit the comma for an empty object
-    // ("{}") or the result is invalid JSON: `{,"effort_notice":...}`.
-    const trimmed = std.mem.trimEnd(u8, json, " \t\r\n");
-    if (trimmed.len <= 1 or trimmed[trimmed.len - 1] != '}') return allocator.dupe(u8, json);
-    const inner = std.mem.trimEnd(u8, trimmed[0 .. trimmed.len - 1], " \t\r\n");
-    const empty = inner.len > 0 and inner[inner.len - 1] == '{';
-    const field_text = if (empty and extra[0] == ',') extra[1..] else extra;
-    return std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ inner, field_text, json[trimmed.len - 1 ..] });
+    const s = http_conn.planEffortNoticeSplice(json, extra) orelse return allocator.dupe(u8, json);
+    return std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ json[0..s.insert_at], s.extra, json[s.insert_at..] });
 }
 
 /// The 400 text for an effort word the model's table refuses; caller frees.
@@ -1079,6 +1070,23 @@ test "withEffortNoticeJson appends the notice and leaves the answer bytes" {
     const twice = try withEffortNoticeJson(a, out, field);
     defer a.free(twice);
     try std.testing.expectEqualStrings(out, twice);
+
+    const short_notice = ",\"effort_notice\":\"rerouted\"";
+    for ([_][]const u8{ "{}", "{   }", "  {\n\t}\r\n", "{\"a\":1}\n", "{\"a\": 1 }\r\n", "{\"a\":{}}" }) |valid_json| {
+        const spliced = try withEffortNoticeJson(a, valid_json, short_notice);
+        defer a.free(spliced);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, spliced, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("rerouted", parsed.value.object.get("effort_notice").?.string);
+    }
+    for ([_][]const u8{ "", "{", "}", " }", "abc}", "[]", "{\"a\":1,}", "{\"a\":{}" }) |unchanged| {
+        const got = try withEffortNoticeJson(a, unchanged, short_notice);
+        defer a.free(got);
+        try std.testing.expectEqualStrings(unchanged, got);
+    }
+    const comma_only = try withEffortNoticeJson(a, "{}", ",");
+    defer a.free(comma_only);
+    try std.testing.expectEqualStrings("{}", comma_only);
 }
 
 test "effort refusal and /v1/models list name the model's accepted words" {

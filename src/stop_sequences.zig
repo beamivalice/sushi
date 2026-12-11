@@ -201,6 +201,10 @@ pub const Gate = struct {
     /// In the common no-stop, clean-UTF-8 case, returns `text` directly with zero copies and zero allocations;
     /// callers must not mutate `text` before consuming the returned slice.
     pub fn pushInto(self: *Gate, allocator: std.mem.Allocator, text: []const u8, out: *std.ArrayList(u8)) ![]const u8 {
+        if (self.matched != null) {
+            out.clearRetainingCapacity();
+            return out.items;
+        }
         if (self.stops.len == 0 and self.carry_len == 0 and self.held.items.len == 0 and utf8TrailingIncomplete(text) == 0) {
             out.clearRetainingCapacity();
             self.released += text.len;
@@ -802,18 +806,79 @@ test "ReplyDecoder.decodeInto + Gate.pushInto: O(1) allocations over 1,000 strea
 test "hunt repro: stop_sequences.Gate leaks trailing incomplete UTF-8 carry bytes after stop match" {
     const a = std.testing.allocator;
     const stops = [_][]const u8{"STOP"};
-    var gate = Gate{ .stops = &stops };
-    defer gate.deinit(a);
 
-    // Single token contains text before stop, the stop sequence, and a trailing incomplete UTF-8 lead byte after the stop.
-    const piece = try gate.push(a, "helloSTOP\xE2");
-    defer a.free(piece);
-    try std.testing.expectEqualStrings("hello", piece);
-    try std.testing.expectEqualStrings("STOP", gate.matched.?);
+    // 1-, 2-, and 3-byte incomplete UTF-8 sequences trailing a stop match must all be discarded.
+    for ([_][]const u8{ "\xC3", "\xE2", "\xE2\x82", "\xF0\x9F\x8E" }) |trailing_carry| {
+        var gate = Gate{ .stops = &stops };
+        defer gate.deinit(a);
+        const tok = try std.mem.concat(a, u8, &.{ "helloSTOP", trailing_carry });
+        defer a.free(tok);
 
-    // Once matched, the gate must hold nothing and finish() must not emit post-stop bytes.
-    try std.testing.expect(!gate.hasHeld());
-    const tail = try gate.finish(a);
-    defer a.free(tail);
-    try std.testing.expectEqualStrings("", tail);
+        const piece = try gate.push(a, tok);
+        defer a.free(piece);
+        try std.testing.expectEqualStrings("hello", piece);
+        try std.testing.expectEqualStrings("STOP", gate.matched.?);
+        try std.testing.expectEqual(@as(usize, 5), gate.released);
+        try std.testing.expect(!gate.hasHeld());
+
+        // Subsequent push/pushInto and finish/finishWith/finishWithInto must all remain silent.
+        const extra_push = try gate.push(a, "after-stop\xE2");
+        defer a.free(extra_push);
+        try std.testing.expectEqualStrings("", extra_push);
+        try std.testing.expect(!gate.hasHeld());
+        try std.testing.expectEqual(@as(usize, 5), gate.released);
+
+        const tail = try gate.finish(a);
+        defer a.free(tail);
+        try std.testing.expectEqualStrings("", tail);
+
+        const tail_extra = try gate.finishWith(a, "decoder-tail");
+        defer a.free(tail_extra);
+        try std.testing.expectEqualStrings("", tail_extra);
+        try std.testing.expectEqual(@as(usize, 5), gate.released);
+    }
+
+    // Multi-byte UTF-8 stop split across tokens with trailing incomplete UTF-8 carry after the match.
+    {
+        const utf8_stops = [_][]const u8{"X\xE2\x82\xAC"};
+        var gate = Gate{ .stops = &utf8_stops };
+        defer gate.deinit(a);
+        const p1 = try gate.push(a, "hiX\xE2");
+        defer a.free(p1);
+        try std.testing.expectEqualStrings("hi", p1);
+        try std.testing.expect(gate.matched == null);
+        try std.testing.expect(gate.hasHeld());
+
+        const p2 = try gate.push(a, "\x82\xAC\xF0\x9F");
+        defer a.free(p2);
+        try std.testing.expectEqualStrings("", p2);
+        try std.testing.expectEqualStrings("X\xE2\x82\xAC", gate.matched.?);
+        try std.testing.expect(!gate.hasHeld());
+
+        const tail = try gate.finishWith(a, "\x8E\x89");
+        defer a.free(tail);
+        try std.testing.expectEqualStrings("", tail);
+    }
+
+    // Overlapping stops with incomplete carry resolved at EOF must still discard post-stop carry.
+    {
+        const overlap = [_][]const u8{ "ABCD", "BC" };
+        var gate = Gate{ .stops = &overlap };
+        defer gate.deinit(a);
+        const p1 = try gate.push(a, "xABC\xE2");
+        defer a.free(p1);
+        try std.testing.expectEqualStrings("x", p1);
+        try std.testing.expect(gate.matched == null);
+        try std.testing.expect(gate.hasHeld());
+
+        const tail = try gate.finish(a);
+        defer a.free(tail);
+        try std.testing.expectEqualStrings("A", tail);
+        try std.testing.expectEqualStrings("BC", gate.matched.?);
+        try std.testing.expect(!gate.hasHeld());
+
+        const tail2 = try gate.finish(a);
+        defer a.free(tail2);
+        try std.testing.expectEqualStrings("", tail2);
+    }
 }

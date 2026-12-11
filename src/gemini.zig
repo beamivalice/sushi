@@ -2625,4 +2625,60 @@ test "hunt repro: explicit JSON null parametersJsonSchema and responseJsonSchema
     // Structured output responseSchema must not be dropped when responseJsonSchema is JSON null.
     try testing.expect(req.gen.response_schema_json != null);
     try testing.expect(std.mem.indexOf(u8, req.gen.response_schema_json.?, "\"answer\"") != null);
+
+    // Explicit JSON null on camelCase keys falls through to snake_case aliases across all alias lookups.
+    const alias_body =
+        \\{
+        \\  "systemInstruction": null,
+        \\  "system_instruction": {"parts": [{"text": "be concise"}]},
+        \\  "contents": [{"role": "user", "parts": [
+        \\    {"text": "look"},
+        \\    {"inlineData": null, "inline_data": {"mimeType": null, "mime_type": "image/png", "data": "AA=="}}
+        \\  ]}],
+        \\  "tools": [{
+        \\    "functionDeclarations": null,
+        \\    "function_declarations": [{
+        \\      "name": "lookup",
+        \\      "parametersJsonSchema": null,
+        \\      "parameters_json_schema": {"type": "object", "properties": {"q": {"type": "string"}}}
+        \\    }]
+        \\  }],
+        \\  "generationConfig": null,
+        \\  "generation_config": {
+        \\    "responseMimeType": null,
+        \\    "response_mime_type": "application/json",
+        \\    "responseJsonSchema": null,
+        \\    "response_json_schema": null,
+        \\    "responseSchema": null,
+        \\    "response_schema": {"type": "OBJECT", "properties": {"ok": {"type": "BOOLEAN"}}},
+        \\    "thinkingConfig": null,
+        \\    "thinking_config": {
+        \\      "includeThoughts": null,
+        \\      "include_thoughts": false,
+        \\      "thinkingBudget": null,
+        \\      "thinking_budget": 256
+        \\    }
+        \\  }
+        \\}
+    ;
+    var tp_alias = try parseTestRequest(alias_body, null);
+    defer tp_alias.deinit();
+    const alias_req = switch (tp_alias.outcome) {
+        .ok => |*r| r,
+        .fault => return error.UnexpectedFault,
+    };
+    try testing.expectEqualStrings("system", alias_req.messages.items[0].role);
+    try testing.expectEqualStrings("be concise", alias_req.messages.items[0].content);
+    try testing.expectEqual(@as(usize, 1), alias_req.n_images);
+    try testing.expect(std.mem.indexOf(u8, alias_req.tools_json.?, "\"q\"") != null);
+    try testing.expect(std.mem.indexOf(u8, alias_req.gen.response_schema_json.?, "\"ok\"") != null);
+    try testing.expect(alias_req.gen.thinking.present);
+    try testing.expect(!alias_req.gen.thinking.include_thoughts);
+    try testing.expectEqual(@as(?i32, 256), alias_req.gen.thinking.budget);
+
+    // Explicit null on required inlineData.mimeType without mime_type still faults 400.
+    try expectParseFault(
+        "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"inlineData\":{\"mimeType\":null,\"data\":\"AA==\"}}]}]}",
+        "mimeType",
+    );
 }
