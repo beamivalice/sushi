@@ -2610,3 +2610,36 @@ test "H5: readHeadWithin finds CRLFCRLF across fragmented TCP reads at every bou
         try t.expectEqualStrings("5", h.parsed.?.content_length_first.?);
     }
 }
+
+test "hunt repro: crossOriginRefusedForPeerParsed and crossOriginRefusedForPeer ignore duplicate malicious Origin headers" {
+    const t = std.testing;
+    const raw_head =
+        "POST /v1/load-model HTTP/1.1\r\n" ++
+        "Host: 127.0.0.1:12345\r\n" ++
+        "Origin: http://127.0.0.1:12345\r\n" ++
+        "Origin: https://evil.example\r\n" ++
+        "\r\n";
+    const parsed = try http_head.parse(raw_head);
+    try t.expect(parsed.origin_multi);
+    // A second non-matching Origin header must be refused on CSRF-guarded routes
+    // (mirroring src/mcp/http_server.zig:1738-1754), never masked by a leading loopback Origin.
+    try t.expect(sut.crossOriginRefusedForPeerParsed("POST", "/v1/load-model", parsed, "127.0.0.1", 12345, true, null));
+    try t.expect(crossOriginRefusedForPeer("POST", "/v1/load-model", raw_head, "127.0.0.1", 12345, true, null));
+}
+
+test "hunt repro: sendResponseFramed injects effort_notice with leading comma into empty JSON object producing invalid JSON" {
+    const a = std.testing.allocator;
+    const t = std.testing;
+    var wire: TestWire = undefined;
+    try wire.init();
+    defer wire.deinit();
+    wire.conn.effort_notice_json = ",\"effort_notice\":\"rerouted\"";
+    try sut.sendResponseFramed(&wire.conn, "200 OK", "application/json", "{}");
+    var buf: [1024]u8 = undefined;
+    const raw = wire.read(&buf);
+    const body = http.responseBody(raw);
+    // Body must remain valid JSON (not `{,"effort_notice":"rerouted"}`).
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+    defer parsed.deinit();
+    try t.expectEqualStrings("rerouted", parsed.value.object.get("effort_notice").?.string);
+}

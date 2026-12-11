@@ -234,6 +234,12 @@ pub const Gate = struct {
     /// `finish`, appending any trailing plain bytes a streaming decoder held (`reply_tags.ReplyDecoder.flush`),
     /// writing released bytes into `out` (reusing its capacity) and returning `out.items`.
     pub fn finishWithInto(self: *Gate, allocator: std.mem.Allocator, extra: []const u8, out: *std.ArrayList(u8)) ![]const u8 {
+        // A stop already fired: nothing more is delivered (post-stop bytes, including
+        // any incomplete UTF-8 carry, were discarded by `releaseInto`).
+        if (self.matched != null) {
+            out.clearRetainingCapacity();
+            return out.items;
+        }
         try self.held.appendSlice(allocator, self.carry[0..self.carry_len]);
         self.carry_len = 0;
         try self.held.appendSlice(allocator, extra);
@@ -270,6 +276,10 @@ pub const Gate = struct {
         self.released += n;
         if (self.matched != null) {
             self.held.clearRetainingCapacity();
+            // Discard post-stop bytes too: `pushInto` parked a trailing incomplete
+            // UTF-8 sequence in `carry` before this release; it must not leak out
+            // via a later `finish()`/`finishWith()`.
+            self.carry_len = 0;
         } else {
             std.mem.copyForwards(u8, buf[0 .. buf.len - n], buf[n..]);
             self.held.shrinkRetainingCapacity(buf.len - n);
@@ -787,4 +797,23 @@ test "ReplyDecoder.decodeInto + Gate.pushInto: O(1) allocations over 1,000 strea
             try std.testing.expectEqual(@as(usize, 0), gate.held.capacity);
         }
     }
+}
+
+test "hunt repro: stop_sequences.Gate leaks trailing incomplete UTF-8 carry bytes after stop match" {
+    const a = std.testing.allocator;
+    const stops = [_][]const u8{"STOP"};
+    var gate = Gate{ .stops = &stops };
+    defer gate.deinit(a);
+
+    // Single token contains text before stop, the stop sequence, and a trailing incomplete UTF-8 lead byte after the stop.
+    const piece = try gate.push(a, "helloSTOP\xE2");
+    defer a.free(piece);
+    try std.testing.expectEqualStrings("hello", piece);
+    try std.testing.expectEqualStrings("STOP", gate.matched.?);
+
+    // Once matched, the gate must hold nothing and finish() must not emit post-stop bytes.
+    try std.testing.expect(!gate.hasHeld());
+    const tail = try gate.finish(a);
+    defer a.free(tail);
+    try std.testing.expectEqualStrings("", tail);
 }

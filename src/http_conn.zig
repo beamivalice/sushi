@@ -761,10 +761,25 @@ pub fn sendResponseQuiet(stream: *Conn, status: []const u8, content_type: []cons
 }
 
 pub fn sendResponseFramed(stream: *Conn, status: []const u8, content_type: []const u8, body: []const u8) !void {
-    if (stream.head_only) return sendHeadOnly(stream, status, content_type, body.len);
     const extra = stream.effort_notice_json orelse "";
-    const inject = extra.len > 0 and body.len > 0 and body[body.len - 1] == '}' and std.mem.indexOf(u8, body, "\"effort_notice\":") == null;
-    const out_len = body.len + if (inject) extra.len else 0;
+    // Only splice the notice into JSON object bodies. The notice carries a leading
+    // comma, so an empty object ("{}", possibly whitespace-padded) takes it without
+    // the comma or the result is invalid JSON: `{,"effort_notice":...}`.
+    const is_json = std.ascii.startsWithIgnoreCase(content_type, "application/json");
+    const trimmed = std.mem.trimEnd(u8, body, " \t\r\n");
+    var splice: ?struct { insert_at: usize, extra: []const u8 } = null;
+    if (extra.len > 0 and is_json and trimmed.len > 1 and trimmed[trimmed.len - 1] == '}' and
+        std.mem.indexOf(u8, body, "\"effort_notice\":") == null)
+    {
+        const inner = std.mem.trimEnd(u8, trimmed[0 .. trimmed.len - 1], " \t\r\n");
+        const empty = inner.len > 0 and inner[inner.len - 1] == '{';
+        splice = .{
+            .insert_at = inner.len,
+            .extra = if (empty and extra[0] == ',') extra[1..] else extra,
+        };
+    }
+    const out_len = body.len + if (splice) |s| s.extra.len else 0;
+    if (stream.head_only) return sendHeadOnly(stream, status, content_type, out_len);
     if (stream.ws_mode) |bridge| {
         if (body.len > 0) try bridge.sendText(body);
         return;
@@ -790,10 +805,10 @@ pub fn sendResponseFramed(stream: *Conn, status: []const u8, content_type: []con
     try writeMaxTokensCutHeader(stream);
     try stream.writeAllNoFlush("\r\n");
     stream.length_framed = true;
-    if (inject) {
-        try stream.writeAllNoFlush(body[0 .. body.len - 1]);
-        try stream.writeAllNoFlush(extra);
-        try stream.writeAll("}");
+    if (splice) |s| {
+        try stream.writeAllNoFlush(body[0..s.insert_at]);
+        try stream.writeAllNoFlush(s.extra);
+        try stream.writeAll(body[s.insert_at..]);
     } else if (body.len > 0) {
         try stream.writeAll(body);
     } else try stream.flush();
@@ -1057,6 +1072,9 @@ pub fn crossOriginRefusedForPeerParsed(
         .ws_upgrade => std.mem.eql(u8, method, "GET") and parsed.isWsUpgrade(),
     };
     if (!guarded) return false;
+    // Duplicate Origin headers fail closed: a leading loopback Origin must never
+    // mask a second, malicious one (mirrors the MCP server's per-value check).
+    if (parsed.origin_multi) return true;
     const origin = parsed.origin orelse return false;
     return crossOriginRefusedCore(origin, parsed.host, parsed.host, host, port, peer_is_loopback, own_local_host);
 }
@@ -1082,7 +1100,11 @@ pub fn crossOriginRefusedForPeer(
         .ws_upgrade => std.mem.eql(u8, method, "GET") and ws_mod.isUpgrade(headers),
     };
     if (!guarded) return false;
-    const origin = http_head.value(headers, "origin") orelse return false;
+    var origin_it = http_head.fields(headers, "origin");
+    const origin = origin_it.next() orelse return false;
+    // Duplicate Origin headers fail closed: a leading loopback Origin must never
+    // mask a malicious second one. Validate every value, not just the first.
+    if (origin_it.next() != null) return true;
     var host_it = http_head.fields(headers, "host");
     const first_host = host_it.next();
     const unique_host = if (host_it.next() == null) first_host else null;

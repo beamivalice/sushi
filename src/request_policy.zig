@@ -379,9 +379,17 @@ pub fn clampMaxTokensFor(stream: *Conn, max_tokens: u32, client_asked: bool, pro
 
 pub fn withEffortNoticeJson(allocator: std.mem.Allocator, json: []const u8, field: ?[]const u8) ![]u8 {
     const extra = field orelse return allocator.dupe(u8, json);
-    if (extra.len == 0 or json.len == 0 or json[json.len - 1] != '}') return allocator.dupe(u8, json);
+    if (extra.len == 0 or json.len == 0) return allocator.dupe(u8, json);
     if (std.mem.indexOf(u8, json, "\"effort_notice\":") != null) return allocator.dupe(u8, json);
-    return std.fmt.allocPrint(allocator, "{s}{s}}}", .{ json[0 .. json.len - 1], extra });
+    // The field carries a leading comma; splice before the closing brace, dropping
+    // trailing whitespace inside the object, and omit the comma for an empty object
+    // ("{}") or the result is invalid JSON: `{,"effort_notice":...}`.
+    const trimmed = std.mem.trimEnd(u8, json, " \t\r\n");
+    if (trimmed.len <= 1 or trimmed[trimmed.len - 1] != '}') return allocator.dupe(u8, json);
+    const inner = std.mem.trimEnd(u8, trimmed[0 .. trimmed.len - 1], " \t\r\n");
+    const empty = inner.len > 0 and inner[inner.len - 1] == '{';
+    const field_text = if (empty and extra[0] == ',') extra[1..] else extra;
+    return std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ inner, field_text, json[trimmed.len - 1 ..] });
 }
 
 /// The 400 text for an effort word the model's table refuses; caller frees.
