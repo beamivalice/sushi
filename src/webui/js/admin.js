@@ -479,7 +479,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     get cache() { return this.stores.cache.value; },
     // The cache's failure counts only while the page wants the cache.
     get error() { const e = this.stores.settings.error ?? (needCache() ? this.stores.cache.error : null); return e && adminErrorText(e); },
-    sel: null, auto: null, leaving: false, passNav: false, form: null, listFilter: "all", per: new Map(), props: new Map(), propsSig: new Map(), propsSeq: new Map(), propsApplied: new Map(), previews: new Map(), previewSig: "", previewSeq: 0, previewApplied: 0, rowsRev: 0, savingServer: new Set(), cacheText: null, cacheMemText: null, dirText: null, portText: null, mcpPortText: null, mcpWorkspaceText: null, wiredText: null, requestText: null, concurrentText: null, marginText: null, serr: {}, timer: null, retry: null, loopTimer: null, loopWatching: new Map(), tbody: "",
+    sel: null, auto: null, leaving: false, passNav: false, form: null, listFilter: "all", per: new Map(), props: new Map(), propsSig: new Map(), propsSeq: new Map(), propsApplied: new Map(), previews: new Map(), previewSig: "", previewSeq: 0, previewApplied: 0, rowsRev: 0, savingServer: new Set(), cacheText: null, cacheMemText: null, dirText: null, portText: null, mcpPortText: null, mcpWorkspaceText: null, wiredText: null, requestText: null, concurrentText: null, marginText: null, serr: {}, timer: null, retry: null, loopTimer: null, loopWatching: new Map(), tbody: "", staleExpanded: false, staleLimit: 20,
     busy: new Set(), wsample: null, rates: new Map() };
   const per = (id) => { if (!A.per.has(id)) A.per.set(id, { texts: {}, errors: {}, refused: {}, badInput: {}, domainOpen: {}, tuningOpen: {}, domainFilter: "all", saveError: "" }); return A.per.get(id); };
   // Fields owned by live `/v1/settings` (polled for all models) that must never be shadowed by a stale `/props` snapshot.
@@ -2619,7 +2619,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     setText(cacheWarn, want > room ? `More than this disk has free (${adminBytes(room)}, counting this cache's own use).` : "");
     setHidden(cacheWarn, want <= room);
     // The table is rebuilt only when the answer or the loaded set changed.
-    const sig = A.stores.cache.text + rowsOf().filter((m) => m.state === "ready").map((m) => m.id) + [...A.busy] + JSON.stringify([...A.rates]);
+    const sig = A.stores.cache.text + rowsOf().filter((m) => m.state === "ready").map((m) => m.id) + [...A.busy] + JSON.stringify([...A.rates]) + A.staleExpanded + A.staleLimit;
     if (A.tbody !== sig) {
       A.tbody = sig;
       const now = Date.now(), td = (text, cls, extra) => h("td", { class: cls, text, ...extra });
@@ -2627,12 +2627,57 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       const act = (n) => n.model ? clear(() => clearModel(n.model), reqModel(n.model)) : n.held_by_other_process ? h("span", { class: "muted", text: "kept: in use" })
         : clear(() => clearNamespace(n), { scope: "namespace", id: n.id });
       const perSec = (n) => { const r = A.rates.get(n.id); return r === undefined ? "-" : r ? `${adminBytes(r)}/s` : "idle"; };
-      q("cacheRows").replaceChildren(...(c.namespaces.length ? c.namespaces.map((n) => h("tr", {},
+      const nsRow = (n) => h("tr", {},
         h("td", { class: "wrap" }, h("span", { class: `dot ${n.model ? "ok" : "off"}`, style: "display:inline-block;margin-right:6px" }), n.model || (n.held_by_other_process ? "Other sushi server" : h("span", { class: "tip-u", tabindex: "0", text: "Unused", "data-tip": "No loaded model uses this cache: an older sushi version, a changed model, or a model that is not loaded.", "data-term": "stale prefix cache namespace" }))),
         td(adminBytes(n.bytes), "n"), td(adminAgo(n.newest_mtime, now)), td(String(n.entries), "n adv"), td(n.id.slice(0, 8), "adv mono", { title: n.id }),
         td(n.tier ? `${adminBytes(n.tier.used_bytes)} / ${adminBytes(n.tier.cap_bytes)}` : "-", "n adv"), td(n.tier ? adminBytes(n.tier.written_bytes) : "-", "n adv"), td(perSec(n), "n adv"),
-        h("td", { class: "n" }, act(n))))
-        : [h("tr", {}, h("td", { colspan: 9, class: "muted", text: "Nothing cached yet. Caches appear after a loaded model answers." }))]));
+        h("td", { class: "n" }, act(n)));
+      // Many unused namespaces would make the page grow without bound: collapse them behind one summary row.
+      const STALE_INLINE_LIMIT = 5;
+      const STALE_PAGE_SIZE = 20;
+      const active = c.namespaces.filter((n) => n.model || n.held_by_other_process);
+      const stale = c.namespaces.filter((n) => !n.model && !n.held_by_other_process);
+      let rows;
+      if (stale.length <= STALE_INLINE_LIMIT) {
+        A.staleExpanded = false;
+        A.staleLimit = STALE_PAGE_SIZE;
+        rows = c.namespaces.length ? c.namespaces.map(nsRow) : [h("tr", {}, h("td", { colspan: 9, class: "muted", text: "Nothing cached yet. Caches appear after a loaded model answers." }))];
+      } else {
+        const totalStaleBytes = stale.reduce((a, n) => a + (Number(n.bytes) || 0), 0);
+        const totalStaleEntries = stale.reduce((a, n) => a + (Number(n.entries) || 0), 0);
+        const newestStaleMtime = stale.reduce((a, n) => Math.max(a, Number(n.newest_mtime) || 0), 0);
+        const mine = A.busy.has(JSON.stringify({ scope: "stale" }));
+        const toggleStale = () => {
+          if (A.staleExpanded) { A.staleExpanded = false; A.staleLimit = STALE_PAGE_SIZE; } else A.staleExpanded = true;
+          renderSettings();
+        };
+        const summary = h("tr", { class: "cache-stale-summary", "data-role": "stale-summary" },
+          h("td", { class: "wrap" },
+            h("span", { class: "dot off", style: "display:inline-block;margin-right:6px" }),
+            `${stale.length} unused caches`,
+            " ",
+            h("button", { class: "btn sm", type: "button", "data-action": "toggle-stale", text: A.staleExpanded ? "Hide list" : "Show list", onclick: toggleStale })),
+          td(adminBytes(totalStaleBytes), "n"),
+          td(adminAgo(newestStaleMtime, now)),
+          td(String(totalStaleEntries), "n adv"),
+          td("-", "adv"), td("-", "n adv"), td("-", "n adv"), td("-", "n adv"),
+          h("td", { class: "n" }, h("button", { class: "btn sm danger", type: "button", text: mine ? "Clearing…" : "Clear all…", disabled: clearing, "aria-busy": mine ? "true" : null, onclick: () => clearScope("stale") })));
+        rows = [...active.map(nsRow), summary];
+        if (A.staleExpanded) {
+          const shownStale = stale.slice(0, Math.min(stale.length, A.staleLimit));
+          rows.push(...shownStale.map(nsRow));
+          if (stale.length > A.staleLimit) {
+            const remaining = stale.length - A.staleLimit;
+            const show = Math.min(STALE_PAGE_SIZE, remaining);
+            rows.push(h("tr", { class: "cache-stale-more", "data-role": "stale-more" },
+              h("td", { colspan: 9 },
+                h("button", { class: "btn sm", type: "button", text: `Show ${show} more (${remaining} remaining)`, onclick: () => { A.staleLimit += STALE_PAGE_SIZE; renderSettings(); } }),
+                " ",
+                h("button", { class: "btn sm", type: "button", text: "Hide list", onclick: toggleStale }))));
+          }
+        }
+      }
+      q("cacheRows").replaceChildren(...rows);
     }
     setHidden(q("clearBox"), allBytes(c) === 0);
     setHidden(q("clearNote"), staleBytes(c) === 0);

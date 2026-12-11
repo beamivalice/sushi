@@ -552,6 +552,11 @@ body[data-mode="advanced"] .cmp { display: none !important; }
 .tbl .n { text-align: right; }
 .tbl tr:last-child td { border-bottom: 0; }
 .tablewrap { overflow-x: auto; }
+.cache-tablewrap { max-height: 420px; overflow-y: auto; }
+.cache-tablewrap thead th { position: sticky; top: 0; background: var(--surface); z-index: 1; }
+.cache-stale-summary .btn.sm { margin-left: 6px; }
+.cache-stale-more td { text-align: center; }
+.cache-stale-more .btn.sm { margin: 2px 3px; }
 .tbl td.wrap { white-space: normal; overflow-wrap: anywhere; }
 .kv { display: grid; grid-template-columns: max-content 1fr; gap: var(--s1) var(--s4); font-variant-numeric: tabular-nums; font-size: var(--fs-md); }
 .kv > :nth-child(odd) { color: var(--text-2); }
