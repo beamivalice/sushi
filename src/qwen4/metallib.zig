@@ -87,18 +87,6 @@ fn gdnDecodeSeqFilter(targs: []const custom.RuntimeTarg) bool {
     return tl >= 1;
 }
 
-/// A paired NAX tile only holds GQA 8's two queries of 8 heads; GQA 12's 24 heads fill the tile.
-fn qsaNaxPairFilter(vals: []const custom.CtVal) bool {
-    var pair = false;
-    var gqa: i32 = 0;
-    for (vals) |v| switch (v) {
-        .boolean => |b| pair = b,
-        .int => |i| gqa = i,
-        .dtype => {},
-    };
-    return !pair or gqa == 8;
-}
-
 fn qsaRatioFilter(targs: []const custom.RuntimeTarg) bool {
     const ratio = findIntTarg(targs, "RATIO") orelse return false;
     return ratio >= 1;
@@ -116,9 +104,11 @@ fn qsaSelectFcFilter(targs: []const custom.RuntimeTarg) bool {
     return tgs >= 32 and tgs <= 1024 and @rem(tgs, 32) == 0 and k >= 1;
 }
 
-fn qsaScoreFcFilter(targs: []const custom.RuntimeTarg) bool {
-    const nsg = findIntTarg(targs, "NSGVAL") orelse return false;
-    const useh4 = findIntTarg(targs, "USEH4VAL") orelse return false;
+/// Compile-time filter for `sushi_qsa_score`: base layout uses 4 simdgroups, h4 uses 8.
+fn qsaScoreFilter(vals: []const custom.CtVal) bool {
+    // vals: [NSGVAL, USEH4VAL, KDIMVAL, SLABVAL]
+    const nsg = vals[0].int;
+    const useh4 = vals[1].int;
     return (nsg == 4 and useh4 == 0) or (nsg == 8 and useh4 == 1);
 }
 
@@ -701,7 +691,7 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "KDIMVAL", .kind = .ct_int, .ints = &.{ 128, 256 } },
             .{ .name = "SLABVAL", .kind = .ct_int, .ints = &.{qsel.QSA_SCORE_SLAB_BLOCKS} },
         },
-        .fc_filter = qsaScoreFcFilter,
+        .filter = qsaScoreFilter,
     },
     .{
         .name = "sushi_qsa_score_simd",
@@ -876,10 +866,8 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "BK", .kind = .ignored },
             .{ .name = "RATIO", .kind = .ignored },
             // The 16-row tile holds two queries of 8 heads (GQA 8) instead of leaving rows 8..15 idle.
-            .{ .name = "GQA", .kind = .ct_int, .ints = &.{ 8, 12 } },
             .{ .name = "PAIR", .kind = .ct_bool, .bools = &.{ false, true } },
         },
-        .filter = qsaNaxPairFilter,
     },
     .{
         .name = "sushi_qsa_nax_packed",

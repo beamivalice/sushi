@@ -1011,7 +1011,6 @@ fn qsaGatherProbeDispatch(
     if (mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BK", bk) != 0) return null;
     if (mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RATIO", ratio) != 0) return null;
     if (nax and packed_kv == null) {
-        if (mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GQA", gqa) != 0) return null;
         if (mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(config, "PAIR", paired) != 0) return null;
     }
     var inputs_arr = [_]mlx.mlx_array{ q, k, v, scl, blocks, .{}, .{}, .{}, .{} };
@@ -1369,7 +1368,6 @@ fn gatherQsa256Impl(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NSG", nsg));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BK", bk));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RATIO", ratio));
-        if (use_nax and !is_packed) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GQA", gqa));
         if (use_nax and !is_packed) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(config, "PAIR", paired));
         if (is_packed) {
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BITS", @intCast(view.bits)));

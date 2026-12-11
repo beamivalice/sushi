@@ -316,9 +316,11 @@ if (nsteps > 0) {
       krow[r] = (IS_FULL) ? uint(nrow_b[r] * 4 + (fm & 3)) : uint(min(nrow_b[r] * 4 + (fm & 3), kL - 1)); \
     } \
     int nvis[2][2]; \
-    UNROLL for (short f = 0; f < 2; ++f) { \
-      nvis[f][0] = ncol_n[f][0]; \
-      nvis[f][1] = ncol_n[f][1]; \
+    if (!(IS_FULL)) { \
+      UNROLL for (short f = 0; f < 2; ++f) { \
+        nvis[f][0] = ncol_n[f][0]; \
+        nvis[f][1] = ncol_n[f][1]; \
+      } \
     } \
     if (step + 1 < nsteps) { \
       fetch((step + 1) * SB); \
@@ -367,10 +369,16 @@ if (nsteps > 0) {
       } \
       threadgroup_barrier(mem_flags::mem_threadgroup); \
     } \
-    UNROLL for (short f = 0; f < 2; ++f) { \
-      UNROLL for (short j = 0; j < 4; ++j) { \
-        s[f][j] = j < nvis[f][0] ? s[f][j] * scale2 : -INFINITY; \
-        s[f][4 + j] = j < nvis[f][1] ? s[f][4 + j] * scale2 : -INFINITY; \
+    if (IS_FULL) { \
+      UNROLL for (short f = 0; f < 2; ++f) { \
+        s[f] *= scale2; \
+      } \
+    } else { \
+      UNROLL for (short f = 0; f < 2; ++f) { \
+        UNROLL for (short j = 0; j < 4; ++j) { \
+          s[f][j] = j < nvis[f][0] ? s[f][j] * scale2 : -INFINITY; \
+          s[f][4 + j] = j < nvis[f][1] ? s[f][4 + j] * scale2 : -INFINITY; \
+        } \
       } \
     } \
     float factor[2]; \
