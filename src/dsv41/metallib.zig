@@ -2256,6 +2256,33 @@ pub const specs: []const KernelSpec = &.{
         .params = &.{},
     },
     .{
+        .name = "dsv41_hc_pre_all_nax",
+        .nax = true,
+        .header = if (custom.is_codegen) k.HC_PRE_NAX_HEADER else "",
+        .source = if (custom.is_codegen) k.HC_PRE_ALL_NAX_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = fix(.bfloat16) },
+            .{ .name = "fnp", .ty = fix(.float16) },
+            .{ .name = "scale", .ty = fix(.float32) },
+            .{ .name = "base", .ty = fix(.float32) },
+            .{ .name = "eps", .ty = fix(.float32) },
+            .{ .name = "cpre", .ty = fix(.float32) },
+            .{ .name = "w", .ty = fix(.bfloat16) },
+        },
+        .outputs = &.{
+            .{ .name = "z", .ty = fix(.float32) },
+            .{ .name = "h_tmp", .ty = fix(.bfloat16) },
+            .{ .name = "inv_h", .ty = fix(.float32) },
+            .{ .name = "pre", .ty = fix(.float32) },
+            .{ .name = "post", .ty = fix(.float32) },
+            .{ .name = "comb", .ty = fix(.float32) },
+            .{ .name = "h_out", .ty = fix(.bfloat16) },
+        },
+        .params = &.{
+            .{ .name = "ITERS", .kind = .fc_int },
+        },
+    },
+    .{
         .name = "dsv41_hc_expand_mix_collapse_nax",
         .nax = true,
         .header = if (custom.is_codegen) k.HC_PRE_NAX_HEADER else "",

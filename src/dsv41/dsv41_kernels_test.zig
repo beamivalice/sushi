@@ -4383,6 +4383,39 @@ test "dsv41 hcPre NAX: matches hcExpand + hcMix + hcNorm and is bit-exact width-
     }
 }
 
+test "dsv41 hc pre fused NAX (up+mix epilogue port): one launch matches hcMix + hcNorm at hc_mult 4, dim 5120, and hcPreNax runs it" {
+    try mlx.requireGpu();
+    if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
+    if (!kernels.hcPreAllNaxReady(20)) return error.SkipZigTest; // non-NAX OS declines; the two-kernel arm still serves
+    var sc = Scope.plain(testing.allocator, mlx.gpuStream());
+    defer sc.deinit();
+    const L_max: usize = 256;
+    const d = try hcData(&sc, L_max, .bfloat16);
+    try testing.expect(kernels.hcPreNaxFits(d.x, d.w, d.hw));
+
+    // The unfused reference: hcMix then hcNorm (the mix kernel + the split/rms kernel it replaces).
+    const ref_z = try hcMix(&sc, d.x, d.hw, d.eps);
+    const ref_n = try hcNorm(&sc, ref_z, d.x, d.cpre, d.w, 20, d.eps);
+
+    const fused = try kernels.hcPreAllNax(&sc, d.x, d.cpre, d.w, d.hw, 20, d.eps);
+    try expectLe("hcPreAllNax pre", maxRelDiff(try sc_mod.hostF32(fused.sp.pre), try sc_mod.hostF32(ref_n.sp.pre)), 1e-5);
+    try expectLe("hcPreAllNax post", maxRelDiff(try sc_mod.hostF32(fused.sp.post), try sc_mod.hostF32(ref_n.sp.post)), 1e-5);
+    try expectLe("hcPreAllNax comb", maxRelDiff(try sc_mod.hostF32(fused.sp.comb), try sc_mod.hostF32(ref_n.sp.comb)), 1e-5);
+    try expectLe("hcPreAllNax h", maxRelDiff(try hostOf(&sc, fused.h), try hostOf(&sc, ref_n.h)), 1e-2);
+
+    // hcPreNax takes the fused arm on this GPU and is bit-exact width-invariant (16-row tiles with tails).
+    const routed = try kernels.hcPreNax(&sc, d.x, d.cpre, d.w, d.hw, 20, d.eps);
+    try expectBitEqual("hcPreNax routed h", try hostOf(&sc, routed.h), try hostOf(&sc, fused.h));
+    try expectBitEqual("hcPreNax routed comb", try sc_mod.hostF32(routed.sp.comb), try sc_mod.hostF32(fused.sp.comb));
+    const fused_h = try hostOf(&sc, fused.h);
+    const fused_comb = try sc_mod.hostF32(fused.sp.comb);
+    for ([_]usize{ 17, 40, 64 }) |L| {
+        const sub = try kernels.hcPreAllNax(&sc, try sc.slice(d.x, 0, 0, L), try sc.slice(d.cpre, 0, 0, L), d.w, d.hw, 20, d.eps);
+        try expectBitEqual("hcPreAllNax h width", try hostOf(&sc, sub.h), fused_h[0 .. L * d.d]);
+        try expectBitEqual("hcPreAllNax comb width", try sc_mod.hostF32(sub.sp.comb), fused_comb[0 .. L * 16]);
+    }
+}
+
 test "dsv41 engram abl: fused ablated kernel matches gate(..., active) within 1e-5 across shapes and dtypes" {
     try mlx.requireGpu();
     var sc = Scope.plain(testing.allocator, mlx.gpuStream());
