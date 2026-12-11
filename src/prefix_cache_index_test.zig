@@ -3166,6 +3166,65 @@ test "HotPrefixCache: an entry grown in place past the byte share demotes cleanl
     // the next victim is picked.
     hc.entries.items[0].protected = true;
     hc.entries.items[0].last_used = 3;
-    _ = hc.lruIndexExcluding(null, null);
+    // The oversized entry demotes alone: the healthy small protected entry keeps its tier and the
+    // oversized one (the more recently used) is the probationary victim.
+    try testing.expectEqual(@as(?usize, 0), hc.lruIndexExcluding(null, null));
     try testing.expect(!hc.entries.items[0].protected);
+    try testing.expect(hc.entries.items[1].protected);
+}
+
+test "HotPrefixCache: setBudget shrink demotes the oversized protected entry, not the healthy small ones" {
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 8, 2000);
+    defer hc.deinit();
+    try slruAppend(&hc, &.{ 1, 1 }, 600, 100);
+    try slruAppend(&hc, &.{ 2, 2 }, 200, 90);
+    try slruAppend(&hc, &.{ 3, 3 }, 200, 95);
+    for (hc.entries.items) |*e| e.protected = true;
+
+    // Share becomes 500: the 600-byte entry can never fit; the two 200-byte entries (400) can.
+    hc.setBudget(900);
+    try testing.expectEqual(@as(usize, 2), hc.entries.items.len);
+    try testing.expectEqual(@as(u64, 400), hc.current_kv_bytes);
+    for (hc.entries.items) |*e| {
+        try testing.expectEqual(@as(u64, 200), e.kv_bytes);
+        try testing.expect(e.protected);
+    }
+
+    // Without the shrink-eviction (budget equal to residency) the demotion is still per entry.
+    var keep = HotPrefixCache.initWithMem(testing.allocator, 8, 4000);
+    defer keep.deinit();
+    try slruAppend(&keep, &.{ 4, 4 }, 600, 100);
+    try slruAppend(&keep, &.{ 5, 5 }, 200, 90);
+    try slruAppend(&keep, &.{ 6, 6 }, 200, 95);
+    for (keep.entries.items) |*e| e.protected = true;
+    keep.setBudget(1000);
+    try testing.expect(!keep.entries.items[0].protected);
+    try testing.expect(keep.entries.items[1].protected and keep.entries.items[2].protected);
+    try testing.expectEqual(@as(?usize, 0), keep.lruIndexExcluding(null, null));
+}
+
+test "HotPrefixCache: protected demotion handles last_used at u64 max" {
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 8, 1000);
+    defer hc.deinit();
+    try slruAppend(&hc, &.{ 1, 1 }, 300, std.math.maxInt(u64));
+    try slruAppend(&hc, &.{ 2, 2 }, 300, 5);
+    for (hc.entries.items) |*e| e.protected = true;
+
+    // 600 protected over the 500-byte share: the older entry demotes; the maxInt one survives.
+    _ = hc.lruIndexExcluding(null, null);
+    try testing.expect(hc.entries.items[0].protected);
+    try testing.expect(!hc.entries.items[1].protected);
+
+    // Every candidate at maxInt still terminates and lands within the share.
+    var tied = HotPrefixCache.initWithMem(testing.allocator, 8, 1000);
+    defer tied.deinit();
+    try slruAppend(&tied, &.{ 3, 3 }, 300, std.math.maxInt(u64));
+    try slruAppend(&tied, &.{ 4, 4 }, 300, std.math.maxInt(u64));
+    for (tied.entries.items) |*e| e.protected = true;
+    _ = tied.lruIndexExcluding(null, null);
+    var protected_bytes: u64 = 0;
+    for (tied.entries.items) |*e| if (e.protected) {
+        protected_bytes += e.kv_bytes;
+    };
+    try testing.expectEqual(@as(u64, 300), protected_bytes);
 }

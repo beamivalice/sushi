@@ -416,27 +416,36 @@ fn promoteEligible(e: *const Entry, max_kv_bytes: u64) bool {
     return true;
 }
 
-/// Demote protected entries, least recently used first, until the segment is within its share.
-/// Demotion only returns them to probationary: they stay cached until the budget evicts them. A
-/// checked-out entry demotes too (it only flips the flag); eviction still skips it.
+/// Demote protected entries until the segment is within its share. An entry that alone exceeds the
+/// share goes first (it can never fit, so it must not push healthy small members out ahead of it);
+/// the rest demote least recently used first. Demotion only returns them to probationary: they stay
+/// cached until the budget evicts them. A checked-out entry demotes too (it only flips the flag);
+/// eviction still skips it.
 fn demoteProtectedOver(entries: []Entry, max_kv_bytes: u64) void {
     const cap = protectedByteCap(max_kv_bytes) orelse return;
-    var bytes: u64 = 0;
+    var bytes: u128 = 0;
     for (entries) |*e| {
-        if (e.protected) bytes +|= e.kv_bytes;
+        if (!e.protected) continue;
+        if (e.kv_bytes > cap) {
+            e.protected = false;
+            continue;
+        }
+        bytes += e.kv_bytes;
     }
     while (bytes > cap) {
         var victim: ?usize = null;
-        var victim_used: u64 = std.math.maxInt(u64);
+        var victim_used: u64 = 0;
         for (entries, 0..) |*e, i| {
-            if (!e.protected or e.last_used >= victim_used) continue;
-            victim = i;
-            victim_used = e.last_used;
+            if (!e.protected) continue;
+            if (victim == null or e.last_used < victim_used) {
+                victim = i;
+                victim_used = e.last_used;
+            }
         }
         const idx = victim orelse break;
         const e = &entries[idx];
         e.protected = false;
-        bytes -|= e.kv_bytes;
+        bytes -= e.kv_bytes;
     }
 }
 
@@ -783,6 +792,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
         }
 
         pub fn shedCheckpointsToFit(self: *HotPrefixCache) void {
+            demoteProtectedOver(self.entries.items, self.max_kv_bytes);
             if (self.max_kv_bytes == 0 or self.current_kv_bytes <= self.max_kv_bytes) return;
             // Never mutate a checked-out entry (its slot owns its buffers/checkpoints); shed oldest idle entries first
             // so the hottest active conversations keep their fine-grained restore points under RAM pressure.
