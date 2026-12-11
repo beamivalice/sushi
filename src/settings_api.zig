@@ -28,7 +28,9 @@ const trunk_mod = @import("trunk.zig");
 const model_discovery = @import("model_discovery.zig");
 const expert_quant = @import("expert_quant.zig");
 const model_mod = @import("model.zig");
+const model_parse = @import("model_parse.zig");
 const arch_config = @import("arch/config.zig");
+const arch_kv_offload = @import("arch/kv_offload.zig");
 const model_load = @import("model_load.zig");
 const models_api = @import("models_api.zig");
 const request_policy = @import("request_policy.zig");
@@ -50,6 +52,17 @@ const Edit = model_settings.Edit;
 
 /// A running SSD tier as the inference thread last published it.
 pub const TierView = struct { cap_bytes: u64, used_bytes: u64 };
+
+/// Per-model SSD KV-offload byte rates so the WebUI can live-calculate SSD spill for any `(ctx_size, kv_quant, mtp, max_concurrent)`.
+pub const KvOffloadRates = struct {
+    supported: bool = false,
+    bpt_16: u64 = 0,
+    bpt_8: u64 = 0,
+    bpt_6: u64 = 0,
+    bpt_4: u64 = 0,
+    mtp_bpt_16: u64 = 0,
+    slab_bytes: u64 = 0,
+};
 
 pub const ModelRow = struct {
     id: []const u8,
@@ -74,6 +87,8 @@ pub const ModelRow = struct {
     hidden_size: u32 = 0,
     /// Arch-neutral looped-decoder status for this model (loaded or stub).
     loop: models_api.LoopProps = .{},
+    /// SSD KV-offload bytes-per-token rates for this model (zeroed when unsupported).
+    kv_offload: KvOffloadRates = .{},
 };
 
 pub const ServerView = struct {
@@ -97,6 +112,10 @@ pub const ServerView = struct {
     default_workspace_root: []const u8 = "",
     /// True when the loopback HTTP MCP listener / Board is actively running in this server process.
     board_active: bool = false,
+    /// Resolved live SSD KV-offload directory and its probed free/usable bytes (after the 4 GiB reserve).
+    kv_offload_dir: ?[]const u8 = null,
+    kv_offload_free_bytes: ?u64 = null,
+    kv_offload_avail_bytes: ?u64 = null,
 };
 
 /// The file value of one key as a JSON value, or null when the file had none.
@@ -545,6 +564,9 @@ pub fn render(
             try jw.fieldStr("source", if (locks_arg.kv_offload.set) "flag" else if (srv.kv_offload != null) "file" else "default");
             try jw.fieldBool("locked", locks_arg.kv_offload.set);
             try jw.fieldStr("applies", if (locks_arg.kv_offload.set) kv_offload_flag_applies else kv_offload_applies);
+            if (view_arg.kv_offload_dir) |d| try jw.fieldStr("dir", d);
+            if (view_arg.kv_offload_free_bytes) |f| try jw.fieldInt("free_bytes", f);
+            if (view_arg.kv_offload_avail_bytes) |a| try jw.fieldInt("avail_bytes", a);
             try jw.endObject();
 
             try jw.beginObjectField("kv_offload_dir");
@@ -670,6 +692,19 @@ pub fn render(
                 try jw.key("loop");
                 try models_api.writeLoopPropsJson(jw.w, row.loop);
                 jw.markValueWritten();
+                if (row.kv_offload.supported) {
+                    try jw.beginObjectField("kv_offload");
+                    try jw.fieldBool("supported", true);
+                    try jw.beginObjectField("bytes_per_token");
+                    try jw.fieldInt("16", row.kv_offload.bpt_16);
+                    try jw.fieldInt("8", row.kv_offload.bpt_8);
+                    try jw.fieldInt("6", row.kv_offload.bpt_6);
+                    try jw.fieldInt("4", row.kv_offload.bpt_4);
+                    try jw.endObject();
+                    try jw.fieldInt("mtp_bytes_per_token", row.kv_offload.mtp_bpt_16);
+                    try jw.fieldInt("slab_bytes", row.kv_offload.slab_bytes);
+                    try jw.endObject();
+                } else try jw.fieldNull("kv_offload");
                 if (row.loaded) |o| {
                     try jw.beginObjectField("loaded_with");
                     for (model_settings.model_keys) |k| try jw.fieldValue(k.name, overrideValue(o, k.name));
@@ -957,6 +992,28 @@ fn stubFit(io: std.Io, allocator: std.mem.Allocator, row: *const ModelRow) model
 }
 
 /// The facts only the pack's files hold, read for a loaded model as for a stub: its head, baked loop adapter, and for a stub its chat template.
+fn kvOffloadRatesFromConfig(cfg: *const model_mod.ModelConfig) KvOffloadRates {
+    if (!arch_kv_offload.supported(cfg)) return .{};
+    var no_mtp = cfg.*;
+    no_mtp.stream_mtp_head = false;
+    var with_mtp = cfg.*;
+    with_mtp.stream_mtp_head = true;
+    const b16 = arch_kv_offload.bytesPerTokenRate(&no_mtp, 16);
+    const b8 = arch_kv_offload.bytesPerTokenRate(&no_mtp, 8);
+    const b6 = arch_kv_offload.bytesPerTokenRate(&no_mtp, 6);
+    const b4 = arch_kv_offload.bytesPerTokenRate(&no_mtp, 4);
+    const mtp_b16 = arch_kv_offload.bytesPerTokenRate(&with_mtp, 16) -| b16;
+    return .{
+        .supported = b16 > 0 or b8 > 0 or b4 > 0,
+        .bpt_16 = b16,
+        .bpt_8 = b8,
+        .bpt_6 = b6,
+        .bpt_4 = b4,
+        .mtp_bpt_16 = mtp_b16,
+        .slab_bytes = cfg.kv_offload_slab_bytes,
+    };
+}
+
 fn readPackFacts(io: std.Io, allocator: std.mem.Allocator, row: *ModelRow, override: model_settings.Override) void {
     var sm_buf: model_discovery.StubMeta = .{};
     const arch: []const u8 = if (row.loaded == null) blk: {
@@ -992,6 +1049,13 @@ fn readPackFacts(io: std.Io, allocator: std.mem.Allocator, row: *ModelRow, overr
     row.fit.window_native = row.rope.native;
     row.fit.window_default = row.rope.cap();
     if (row.loaded != null) return;
+    if (!row.kv_offload.supported and arch_kv_offload.archDeclared(arch)) {
+        if (model_parse.parseConfig(io, allocator, row.path)) |parsed_val| {
+            var parsed = parsed_val;
+            defer parsed.deinit(allocator);
+            row.kv_offload = kvOffloadRatesFromConfig(&parsed);
+        } else |_| {}
+    }
     var chat_config = chat.peekChatConfig(io, allocator, row.path, if (arch.len > 0) arch else null) catch return;
     defer chat_config.deinit();
     row.fit.template_preserves_thinking = chat.templateTakesPreserveThinking(&chat_config);
@@ -1010,6 +1074,7 @@ fn heldRow(allocator: std.mem.Allocator, e: *model_registry_mod.LoadedModel) !Mo
         row.num_hidden_layers = std.math.cast(u32, c.num_hidden_layers) orelse 0;
         row.hidden_size = std.math.cast(u32, c.hidden_size) orelse 0;
         row.loop = models_api.loopPropsFor(c);
+        row.kv_offload = kvOffloadRatesFromConfig(c);
         if (e.chat_config) |cc| {
             row.fit.template_preserves_thinking = chat.templateTakesPreserveThinking(cc);
         }
@@ -1074,6 +1139,10 @@ pub fn handleGet(allocator: std.mem.Allocator, stream: *http_conn.Conn) !void {
     var default_ws_buf: [std.fs.max_path_bytes]u8 = undefined;
     const default_ws = model_settings.defaultWorkspaceRoot(&default_ws_buf);
     const roots: []const []const u8 = if (registry.discovery) |d| d.roots else &.{};
+    var offload_ovr_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var offload_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const offload_dir = disk_placement.kvOffloadDir(server_state.activeKvOffloadDir(stream.io, &offload_ovr_buf), &offload_dir_buf);
+    const offload_space = disk_placement.volumeSpaceNear(offload_dir);
     const body = try render(allocator, path, &file, rows, &model_settings.launch_locks, .{
         .default_models_dir = default_dir,
         .boot_roots = roots,
@@ -1087,6 +1156,9 @@ pub fn handleGet(allocator: std.mem.Allocator, stream: *http_conn.Conn) !void {
         .mcp_root = server_state.mcp_root,
         .default_workspace_root = default_ws,
         .board_active = server_state.global_mcp_server != null,
+        .kv_offload_dir = offload_dir,
+        .kv_offload_free_bytes = if (offload_space) |sp| sp.free else null,
+        .kv_offload_avail_bytes = if (offload_space) |sp| disk_placement.freeDiskRoom(sp.free) else null,
     });
     defer allocator.free(body);
     try http_conn.sendResponse(stream, "200 OK", "application/json", body);

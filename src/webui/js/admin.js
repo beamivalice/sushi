@@ -120,6 +120,13 @@ function adminLoadPreviewNote(preview, otherReadyIds) {
   if (preview.already_loaded) return "";
   if (preview.in_transition) return preview.state === "loading" ? "Already loading" : "Unloading in progress";
   if (!preview.fits) {
+    if (preview.reason === "insufficient_disk_space" && preview.kv_offload_ssd) {
+      const s = preview.kv_offload_ssd;
+      const need = adminBytes(s.live_spill_bytes);
+      const avail = s.avail_bytes != null ? adminBytes(s.avail_bytes) : "0 B";
+      const maxCtx = s.max_fitting_context > 0 ? ` (max fitting ctx: ${adminTokens(s.max_fitting_context)})` : "";
+      return `Cannot load now: SSD KV offload needs ${need} for ${s.max_concurrent}×${adminTokens(s.context_tokens)} ctx, only ${avail} available after 4 GiB reserve${maxCtx}`;
+    }
     const pinned = (preview.pinned ?? []).filter(Boolean);
     const why = preview.reason === "count_cap" ? "active model limit reached" : "not enough resident memory";
     return pinned.length ? `Cannot load now: ${why} (in use: ${pinned.join(", ")})` : `Cannot load now: ${why}`;
@@ -133,6 +140,11 @@ function adminLoadPreviewNote(preview, otherReadyIds) {
     const parked = cedes.some((x) => x.flushes_parked || Number(x.parked_bytes) > 0);
     const names = cedes.map((x) => x.id).join(", ");
     parts.push(`${names} will cede ${adminBytes(totalCede)}${parked ? " (flushing cached prompts)" : ""}`);
+  }
+  if (preview.kv_offload_ssd && Number(preview.kv_offload_ssd.live_spill_bytes) > 0) {
+    const s = preview.kv_offload_ssd;
+    const avail = s.avail_bytes != null ? ` / ${adminBytes(s.avail_bytes)} free` : "";
+    parts.push(`SSD KV offload: up to ${adminBytes(s.live_spill_bytes)} (${s.max_concurrent}×${adminTokens(s.context_tokens)} ctx${avail})`);
   }
   if (parts.length) return parts.join(" · ");
   return others.length ? `Co-resides alongside ${others.join(", ")} (no unload needed)` : "";
@@ -1135,10 +1147,29 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
         hint = effDepth != null && effDepth < 3 ? "Inactive below pass depth 3" : "Active at pass depth ≥ 3";
       }
     }
+    if (key === "ctx_size" && !P.errors[key]) {
+      const ssd = SM.estimateKvOffloadSsd(m, P.texts, A.settings?.server);
+      if (ssd) {
+        const ssdNote = ssd.liveSpillBytes === 0
+          ? `SSD KV offload: 0 B spill (fits RAM pool)`
+          : ssd.fits
+            ? `SSD KV offload: up to ${adminBytes(ssd.liveSpillBytes)} (${ssd.maxConcurrent}×${adminBytes(ssd.perReqBytes)}${ssd.availBytes != null ? `; ${adminBytes(ssd.availBytes)} free` : ""})`
+            : `SSD KV offload needs ${adminBytes(ssd.liveSpillBytes)} for ${ssd.maxConcurrent}×${adminTokens(ssd.contextTokens)} ctx, only ${adminBytes(ssd.availBytes)} free (max ~${adminTokens(ssd.maxCtx)} ctx — load will be refused)`;
+        hint = [hint, ssdNote].filter(Boolean).join(" · ");
+      }
+    }
     if (changed) hint = [hint, `was ${saved ? (PCT_KEYS[key] ? `${saved}%` : saved) : "Default"}`].filter(Boolean).join(" · ");
     setText(S.hint, hint);
     const ignored = s.invalid ? `The saved value ${JSON.stringify(s.invalid.value)} is not valid (expected ${s.invalid.expected}), so it is ignored until you change it.` : "";
-    setText(S.bad, why ? "" : P.errors[key] || P.refused[key] || ignored);
+    const ssdErr = key === "ctx_size" && !why && !P.errors[key] && !P.refused[key]
+      ? (() => {
+          const ssd = SM.estimateKvOffloadSsd(m, P.texts, A.settings?.server);
+          return ssd && !ssd.fits && ssd.availBytes != null
+            ? `Not enough free SSD space for KV offload: needs ${adminBytes(ssd.liveSpillBytes)}, only ${adminBytes(ssd.availBytes)} available after 4 GiB reserve (max ~${adminTokens(ssd.maxCtx)} ctx).`
+            : "";
+        })()
+      : "";
+    setText(S.bad, why ? "" : P.errors[key] || P.refused[key] || ssdErr || ignored);
   }
 
   function destroyForm(F) {

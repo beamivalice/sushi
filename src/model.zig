@@ -619,6 +619,8 @@ pub const ModelConfig = struct {
     kv_offload_active: bool = false,
     /// Bytes of the slab pool the load plan reserved for offload (0 when off); the `kv_slab` ledger line commits it.
     kv_offload_slab_bytes: u64 = 0,
+    /// Auto-context ceiling imposed by available SSD space on `--kv-offload-dir` when `--ctx-size` is auto (`0` = uncapped).
+    kv_offload_ssd_ctx_cap: u32 = 0,
 
     // Stop tokens (populated from config.json)
     eos_token_ids: [8]u32 = @splat(0),
@@ -834,7 +836,9 @@ pub const ModelConfig = struct {
 
     /// The window held to `max_kv_tokens`.
     pub fn contextCap(self: *const ModelConfig) u32 {
-        return self.heldToKvTokens(self.contextWindow());
+        const base = self.heldToKvTokens(self.contextWindow());
+        if (self.kv_offload_ssd_ctx_cap > 0 and self.kv_offload_ssd_ctx_cap < base) return self.kv_offload_ssd_ctx_cap;
+        return base;
     }
 
     /// No request holds more than the tokens all the model's requests may hold together (`max_kv_tokens`).

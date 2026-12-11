@@ -516,6 +516,24 @@ pub const kv_offload = struct {
     pub fn pageGeometry(config: *const model_mod.ModelConfig, kv_bits: u8) kv_offload_types.PageGeometry {
         return pageGeometryFor(config, kv_bits);
     }
+
+    /// Exact worst-case `.kvp` bytes for one Qwen4 slot at `ctx_tokens`: sums trunk QSA layers at `kv_bits`
+    /// plus the optional MTP head layer (BF16 `page_tokens = 8` unless `--mtp-head-kv-quant` is active).
+    pub fn spillBytesPerRequest(config: *const model_mod.ModelConfig, kv_bits: u8, ctx_tokens: u64) u64 {
+        if (ctx_tokens == 0) return 0;
+        const trunk_layout = slabLayoutOf(config, kv_bits) orelse return 0;
+        const trunk_layers: u64 = config.attnCacheLayerCount();
+        const has_mtp = config.stream_mtp_head;
+        if (trunk_layers == 0 and !has_mtp) return 0;
+        const trunk_pages = (ctx_tokens +| (trunk_layout.page_tokens - 1)) / trunk_layout.page_tokens;
+        var bytes: u64 = kv_offload_types.kvp_header_bytes +| (trunk_layers *| trunk_pages *| @as(u64, trunk_layout.page_bytes));
+        if (has_mtp) {
+            const mtp_layout = slabLayoutOf(config, 16) orelse trunk_layout;
+            const mtp_pages = (ctx_tokens +| (mtp_layout.page_tokens - 1)) / mtp_layout.page_tokens;
+            bytes +|= mtp_pages *| @as(u64, mtp_layout.page_bytes);
+        }
+        return bytes;
+    }
 };
 
 /// Closed-form static-ledger request terms with SSD KV-offload active:

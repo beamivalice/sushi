@@ -14,6 +14,7 @@ const warmup_mod = @import("model_load/warmup.zig");
 const settings_resolve = @import("settings_resolve.zig");
 const server_state = @import("server_state.zig");
 const arch_config = @import("arch/config.zig");
+const arch_kv_offload = @import("arch/kv_offload.zig");
 const arch_handle = @import("arch/handle.zig");
 const arch_load = @import("arch/handle.zig");
 const arch_sched = @import("arch/sched.zig");
@@ -38,6 +39,7 @@ const log = @import("log.zig");
 const load_clock = @import("load_clock.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
 const gpu_mem = @import("gpu_mem.zig");
+const disk_placement = @import("disk_placement.zig");
 const io_util = @import("io_util.zig");
 const status = @import("status.zig");
 const dflash_mod = @import("dflash.zig");
@@ -786,6 +788,40 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         const weights_bytes = streaming_resident_bytes orelse streaming.modelDiskBytes(sch.io, params.model_dir);
         var reader = streaming.PreflightReader{ .io = sch.io, .config = params.config };
         settings.replanKvOffloadForHeadroom(params.config, weights_bytes, reader.read());
+    }
+
+    if (params.config.kv_offload_active) {
+        var dir_override_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const offload_dir = disk_placement.kvOffloadDir(server_state.activeKvOffloadDir(sch.io, &dir_override_buf), &dir_buf);
+        const free_bytes: ?u64 = if (disk_placement.volumeSpaceNear(offload_dir)) |v| v.free else null;
+        const kv_launch = bills_policy.kvCacheForLaunch(params.config, params.kv_quant);
+        const kv_bits: u8 = if (kv_launch.config.isQuant()) kv_launch.config.bits else 16;
+        const conc: u32 = @max(params.config.max_concurrent, 1);
+        const load_ctx = model_settings.contextPick(sch.ctx_size_flag, params.config.overrides.ctx);
+        const explicit_ctx = load_ctx.value > 0;
+        const target_ctx: u32 = if (explicit_ctx)
+            load_ctx.value
+        else
+            @min(params.config.contextCap(), bills_ledger.ledgerAutoWindow(params.config));
+        var ssd_bill = arch_kv_offload.ssdSpillBill(params.config, kv_bits, target_ctx, conc, free_bytes);
+        var auto_capped_to: u32 = 0;
+        if (!ssd_bill.fits) {
+            if (!explicit_ctx and ssd_bill.max_fitting_context >= 256) {
+                params.config.kv_offload_ssd_ctx_cap = ssd_bill.max_fitting_context;
+                auto_capped_to = ssd_bill.max_fitting_context;
+                ssd_bill = arch_kv_offload.ssdSpillBill(params.config, kv_bits, auto_capped_to, conc, free_bytes);
+            } else if (!scheduler_mod.skipMemPreflight()) {
+                var text_buf: [2048]u8 = undefined;
+                const text = bills_refusal.kvOffloadDiskRefusalText(&text_buf, ssd_bill, offload_dir);
+                log.err("{s}\n", .{text});
+                if (@TypeOf(params) == *LoadRequest) params.recordRefusalText(text);
+                return error.KvOffloadDiskInsufficient;
+            }
+        }
+        var line_buf: [384]u8 = undefined;
+        const line = bills_refusal.kvOffloadDiskLine(&line_buf, ssd_bill, offload_dir, auto_capped_to);
+        if (line.len > 0) log.info("[kv-offload] {s}\n", .{line});
     }
 
     if (try arch_load.prepareDrafter(sch.io, sch.allocator, params.config, params.model_dir, drafter_dir, streaming_resident_bytes)) |prepared| {

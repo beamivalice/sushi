@@ -122,6 +122,30 @@ pub const kv_offload = struct {
         const c = config.dsv41 orelse return .{};
         return pageGeometryFor(&c);
     }
+
+    /// Exact worst-case `.kvp` bytes for one DeepSeek-V4.1 slot at `ctx_tokens`: sums every `isKvSource`
+    /// layer using its actual `ratios[li]` compression ratio and `56 rows / 16 KiB` slab layout.
+    pub fn spillBytesPerRequest(config: *const model_mod.ModelConfig, kv_bits: u8, ctx_tokens: u64) u64 {
+        _ = kv_bits;
+        if (ctx_tokens == 0) return 0;
+        const c = config.dsv41 orelse return 0;
+        if (c.index_topk == 0) return 0;
+        const layout = dsv41_slab_layout.SlabLayout.init(c.head_dim, 16) catch return 0;
+        const rps: u64 = layout.rows_per_slab;
+        if (rps == 0) return 0;
+        var total_pages: u64 = 0;
+        var n_src: u32 = 0;
+        for (0..c.layers) |li| {
+            if (!c.isKvSource(li)) continue;
+            n_src += 1;
+            const r: u64 = c.ratios[li];
+            if (r == 0) continue;
+            const rows: u64 = ctx_tokens / r;
+            if (rows > 0) total_pages +|= (rows +| (rps - 1)) / rps;
+        }
+        if (n_src == 0) return 0;
+        return kv_offload_types.kvp_header_bytes +| (total_pages *| @as(u64, layout.page_bytes));
+    }
 };
 
 comptime {

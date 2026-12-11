@@ -345,15 +345,9 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
                 const max_ctx: u64 = @max(@as(u64, config.contextCap()), @as(u64, mdl.cfg.max_pos));
                 const max_pages: u32 = @intCast(@max(@as(u64, 32768), (max_ctx + @as(u64, geom.page_tokens) - 1) / @as(u64, geom.page_tokens) + 64));
                 const io_ = std.Io.Threaded.global_single_threaded.io();
+                var override_buf: [std.fs.max_path_bytes]u8 = undefined;
                 var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-                const dir: []const u8 = blk: {
-                    if (@import("../server_state.zig").activeKvOffloadDir(io_, &dir_buf)) |d| break :blk d;
-                    if (std.c.getenv("HOME")) |home_z| {
-                        const home = std.mem.span(home_z);
-                        if (std.fmt.bufPrint(&dir_buf, "{s}/.cache/sushi/kv_offload", .{home})) |p| break :blk p else |_| {}
-                    }
-                    break :blk "/tmp/sushi-kv-offload";
-                };
+                const dir: []const u8 = @import("../disk_placement.zig").kvOffloadDir(@import("../server_state.zig").activeKvOffloadDir(io_, &override_buf), &dir_buf);
                 @import("../io_util.zig").makeDirPath(io_, dir) catch {};
                 const rt = try dsv41_offload.Runtime.create(allocator, .{
                     .cfg = mdl.cfg,

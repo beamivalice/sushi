@@ -265,12 +265,8 @@ pub fn deinit(xfm: Model) void {
 }
 
 fn resolveOffloadDir(io: std.Io, buf: *[std.fs.max_path_bytes]u8) []const u8 {
-    if (@import("../server_state.zig").activeKvOffloadDir(io, buf)) |d| return d;
-    if (std.c.getenv("HOME")) |home_z| {
-        const home = std.mem.span(home_z);
-        if (std.fmt.bufPrint(buf, "{s}/.cache/sushi/kv_offload", .{home})) |p| return p else |_| {}
-    }
-    return "/tmp/sushi-kv-offload";
+    var override_buf: [std.fs.max_path_bytes]u8 = undefined;
+    return @import("../disk_placement.zig").kvOffloadDir(@import("../server_state.zig").activeKvOffloadDir(io, &override_buf), buf);
 }
 
 /// Attaches every sparse layer of `req` to `rt` under `req_slot`, starting the slot if inactive.

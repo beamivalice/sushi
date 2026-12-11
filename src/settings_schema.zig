@@ -617,6 +617,8 @@ pub const BillFlagState = struct {
     wired_margin_bytes: ?u64 = null,
     drop_expert: u16 = 0,
     loop: loop_spec.LoopSpec = .{},
+    kv_offload_mode: kv_offload_types.Mode = .off,
+    kv_offload_dir: ?[]const u8 = null,
     plan_envelope_path: ?[]const u8 = null,
     json: bool = false,
 };
@@ -642,6 +644,17 @@ pub const BillFlagSpec = struct {
     help_desc: []const u8 = "",
     apply: *const fn (state: *BillFlagState, value: []const u8) bool,
 };
+
+fn setKvOffloadMode(s: *BillFlagState, v: []const u8) bool {
+    s.kv_offload_mode = parseKvOffloadMode(v) orelse return false;
+    return true;
+}
+
+fn setKvOffloadDir(s: *BillFlagState, v: []const u8) bool {
+    if (!isValidKvOffloadDirCli(v)) return false;
+    s.kv_offload_dir = v;
+    return true;
+}
 
 fn setJson(s: *BillFlagState, _: []const u8) bool {
     s.json = true;
@@ -771,6 +784,24 @@ pub const memory_bill_flags = [_]BillFlagSpec{
         .help_synopsis = "--kv-quant <spec>",
         .help_desc = "KV width: 16/off (BF16), 8, 6, or 4",
         .apply = setKvQuant,
+    },
+    .{
+        .name = "--kv-offload",
+        .takes_value = true,
+        .missing_detail = "expected 'off' or 'on'",
+        .bad_detail = "expected 'off' or 'on'",
+        .help_synopsis = "--kv-offload <mode>",
+        .help_desc = "SSD KV-cache offload: off (default) or on",
+        .apply = setKvOffloadMode,
+    },
+    .{
+        .name = "--kv-offload-dir",
+        .takes_value = true,
+        .missing_detail = "expected absolute directory path",
+        .bad_detail = "expected a valid directory path",
+        .help_synopsis = "--kv-offload-dir <dir>",
+        .help_desc = "Directory for offloaded live .kvp pages",
+        .apply = setKvOffloadDir,
     },
     .{
         .name = "--mtp-head-kv-quant",

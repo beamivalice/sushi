@@ -77,6 +77,41 @@ pub const PageGeometry = struct {
     pub fn valid(g: PageGeometry) bool {
         return g.page_bytes >= 4096 and g.page_bytes % 4096 == 0 and g.page_tokens > 0 and g.pinned_tail_slabs_per_layer > 0;
     }
+
+    /// Exact worst-case `.kvp` file size for one active request at `ctx_tokens` when every offloaded layer
+    /// shares this uniform geometry (`4096 B` header + `offloaded_layers * ceil(ctx / page_tokens) * page_bytes`).
+    pub fn spillBytesPerRequest(g: PageGeometry, ctx_tokens: u64) u64 {
+        if (g.offloaded_layers == 0 or g.page_bytes == 0 or g.page_tokens == 0 or ctx_tokens == 0) return 0;
+        const pages = (ctx_tokens +| (g.page_tokens - 1)) / g.page_tokens;
+        return kvp_header_bytes +| (@as(u64, g.offloaded_layers) *| pages *| @as(u64, g.page_bytes));
+    }
+};
+
+/// Leading 4 KiB header of every `.kvp` file (`store.header_bytes`).
+pub const kvp_header_bytes: u64 = 4096;
+/// Free space left untouched on the SSD volume beside live `.kvp` spills (matches `disk_placement.DISK_FREE_RESERVE`).
+pub const disk_free_reserve_bytes: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Worst-case SSD spill bill for `--kv-offload on` at `(context_tokens, max_concurrent)`.
+/// Pure data: shared across startup CLI preflight, `sushi memory-bill`, `/v1/models/load-preview`, and WebUI.
+pub const SsdSpillBill = struct {
+    active: bool = false,
+    /// Worst-case `.kvp` bytes for a single slot at `context_tokens`.
+    per_request_bytes: u64 = 0,
+    /// Worst-case `.kvp` bytes across all `max_concurrent` slots (`max_concurrent * per_request_bytes`).
+    total_bytes: u64 = 0,
+    /// Worst-case bytes that actually spill to SSD (`0` when `total_bytes <= slab_pool_bytes`, i.e. stays Direct-LUT in RAM).
+    live_spill_bytes: u64 = 0,
+    slab_pool_bytes: u64 = 0,
+    context_tokens: u32 = 0,
+    max_concurrent: u32 = 1,
+    /// Raw volume free bytes before the 4 GiB reserve (`null` when volume space could not be probed).
+    free_bytes: ?u64 = null,
+    /// Usable volume bytes after subtracting the 4 GiB reserve (`null` when unreadable).
+    avail_bytes: ?u64 = null,
+    /// Largest context token count that fits in `max(avail_bytes, slab_pool_bytes)` at `max_concurrent`.
+    max_fitting_context: u32 = 0,
+    fits: bool = true,
 };
 
 pub const Config = struct {
