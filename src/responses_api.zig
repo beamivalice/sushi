@@ -392,6 +392,7 @@ const ResponsesRequest = struct {
     safety_identifier_echo: ?[]const u8 = null,
     prompt_cache_key_echo: ?[]const u8 = null,
     seed: ?u64 = null,
+    ignore_eos: bool = false,
     stop_sequences: std.ArrayList([]const u8) = .empty,
     effort_notice: ?EffortNotice = null,
     enable_thinking: bool = false,
@@ -610,6 +611,7 @@ fn parseResponsesRequest(
     out.safety_identifier_echo = req.text("safety_identifier");
     out.prompt_cache_key_echo = req.text("prompt_cache_key");
     out.seed = req.seed();
+    out.ignore_eos = req.flag("ignore_eos") orelse false;
 
     try req.stops(allocator, &out.stop_sequences);
 
@@ -1184,7 +1186,7 @@ fn handleResponsesInner(
             .frequency_penalty = cfg.frequency_penalty,
             .seed = cfg.seed,
         },
-        .eos_slice = config.eosTokenSlice(),
+        .eos_slice = if (cfg.ignore_eos) &.{} else config.eosTokenSlice(),
         .kv_quant_override = cfg.kv_quant_override,
         .enable_drafter = cfg.spec_flags.enable_drafter,
         .enable_mtp = cfg.spec_flags.enable_mtp,
