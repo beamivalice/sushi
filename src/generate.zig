@@ -878,6 +878,13 @@ pub const Generator = struct {
         adaptive_chunk_width: bool = false,
         /// Per-token top-k logprobs (`0..2048`) to record; null = disabled.
         top_logprobs: ?u32 = null,
+        /// Packed multi-prompt prefill (`*prefill_job.PackedGroup`, type-erased to respect layer rank):
+        /// this prompt forwards jointly with the group's others when admitted. Null runs solo prefill.
+        packed_group: ?*anyopaque = null,
+        /// The scheduler's recruit chain: runs the next queued member's prefill unit (which arrives in turn) before
+        /// the joint forwards. Called by `PackedGroup.arrive` with `packed_recruit_ctx`.
+        packed_recruit: ?*const fn (ctx: *anyopaque) void = null,
+        packed_recruit_ctx: *anyopaque = undefined,
     };
 
     /// Wakes a reader parked on the slot's live prefill progress, once per chunk right after its stores.

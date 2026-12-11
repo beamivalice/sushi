@@ -77,7 +77,8 @@ pub const Plans = struct {
     hidden_turn: usize = 0,
     hidden_all_fixed: [hidden_all_slots]?Arr = @splat(null),
     hidden_all_turn: usize = 0,
-    wide_hidden_all_fixed: ?Arr = null,
+    wide_hidden_all_fixed: [2]?Arr = @splat(null),
+    wide_hidden_all_turn: u1 = 0,
     capture_layers_fixed: [capture_layers_slots]?Arr = @splat(null),
     capture_layers_turn: usize = 0,
     stream_fixed: [4]?Arr = @splat(null),
@@ -131,7 +132,7 @@ pub const Plans = struct {
         fixed_ring.freeSlice(&p.verify_logits_fixed);
         fixed_ring.freeSlice(&p.hidden_fixed);
         fixed_ring.freeSlice(&p.hidden_all_fixed);
-        fixed_ring.freeOne(&p.wide_hidden_all_fixed);
+        fixed_ring.freeSlice(&p.wide_hidden_all_fixed);
         fixed_ring.freeSlice(&p.capture_layers_fixed);
         fixed_ring.freeSlice(&p.stream_fixed);
         fixed_ring.freeSlice(&p.verify_joined_fixed);
@@ -165,7 +166,8 @@ pub const Plans = struct {
         hidden_turn: usize,
         hidden_all_fixed: [hidden_all_slots]?Arr,
         hidden_all_turn: usize,
-        wide_hidden_all_fixed: ?Arr,
+        wide_hidden_all_fixed: [2]?Arr,
+        wide_hidden_all_turn: u1,
         capture_layers_fixed: [capture_layers_slots]?Arr,
         capture_layers_turn: usize,
         stream_fixed: [4]?Arr,
@@ -218,6 +220,7 @@ pub const Plans = struct {
             .hidden_all_fixed = p.hidden_all_fixed,
             .hidden_all_turn = p.hidden_all_turn,
             .wide_hidden_all_fixed = p.wide_hidden_all_fixed,
+            .wide_hidden_all_turn = p.wide_hidden_all_turn,
             .capture_layers_fixed = p.capture_layers_fixed,
             .capture_layers_turn = p.capture_layers_turn,
             .stream_fixed = p.stream_fixed,
@@ -264,7 +267,8 @@ pub const Plans = struct {
         p.hidden_turn = 0;
         p.hidden_all_fixed = @splat(null);
         p.hidden_all_turn = 0;
-        p.wide_hidden_all_fixed = null;
+        p.wide_hidden_all_fixed = @splat(null);
+        p.wide_hidden_all_turn = 0;
         p.capture_layers_fixed = @splat(null);
         p.capture_layers_turn = 0;
         p.stream_fixed = @splat(null);
@@ -317,6 +321,7 @@ pub const Plans = struct {
         p.hidden_all_fixed = snap.hidden_all_fixed;
         p.hidden_all_turn = snap.hidden_all_turn;
         p.wide_hidden_all_fixed = snap.wide_hidden_all_fixed;
+        p.wide_hidden_all_turn = snap.wide_hidden_all_turn;
         p.capture_layers_fixed = snap.capture_layers_fixed;
         p.capture_layers_turn = snap.capture_layers_turn;
         p.stream_fixed = snap.stream_fixed;
@@ -431,7 +436,7 @@ pub const Plans = struct {
         try fixed_ring.ensureSlice(&p.capture_layers_fixed, cap_rows * hc_hidden, .bfloat16, s);
         try fixed_ring.ensureSlice(&p.stream_fixed, stream_rows * hc_hidden, .bfloat16, s);
         if (p.has_mtp) {
-            try fixed_ring.ensureCap(&p.wide_hidden_all_fixed, wide_cap * hc_hidden, .bfloat16, s);
+            try fixed_ring.ensureSlice(&p.wide_hidden_all_fixed, wide_cap * hc_hidden, .bfloat16, s);
         }
         if (p.joined > 1) {
             const joined_verify_rows: c_int = @min(qwen4_common.JOIN_LMHEAD_MAX_ROWS, @max(@as(c_int, @intCast(p.joined)), verify_max));

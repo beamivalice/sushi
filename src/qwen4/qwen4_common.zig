@@ -55,6 +55,8 @@ pub var mtp_verify_hc_prepared_calls: u64 = 0;
 pub var qwen4_rows_logged: bool = false;
 pub var verify_fault_after_ple_row: ?usize = null;
 pub var qwen4_batched_ladder_engaged = false;
+/// One-shot `[batched-prefill]` engaged line for packed multi-prompt prefill (`forwardQwen4PrefillRows`).
+pub var qwen4_packed_prefill_logged: bool = false;
 
 // ── Pointers to one MTP head's live runtime (shared with qwen4_store) ──
 

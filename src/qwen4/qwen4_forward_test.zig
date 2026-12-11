@@ -72,6 +72,7 @@ const qkvIdentityArray = test_support.qkvIdentityArray;
 const qwen4ReadF32 = test_support.qwen4ReadF32;
 
 const forwardQwen4With = qwen4_forward.forwardQwen4With;
+const forwardQwen4PrefillRows = qwen4_forward.forwardQwen4PrefillRows;
 const forwardMoeBatchedRows = qwen4_forward.forwardMoeBatchedRows;
 const qwen4DecodeLadderStride = qwen4_common.qwen4DecodeLadderStride;
 const Qwen4AttnProf = qwen4_common.Qwen4AttnProf;
@@ -3776,4 +3777,133 @@ test "splitMaskedSdpa256: enforces sdpa_split envelope guards (gqa > 32, gqa=3 q
         defer _ = mlx.mlx_array_free(ref);
         try t.expect(try attn256MaxDiff(split, ref, s) < 0.005);
     }
+}
+
+test "packed prefill: three prompts forward jointly identical (logits, hiddens, state) to solo — both qwen4 packs" {
+    try mlx.requireGpu();
+    // The stand-in override silences HC/GDN/attn/mlp sub-kernels exactly as the ladder tests do; both arms run the
+    // same composed chain, so the packed concat/slice discipline is what the equality pins.
+    qwen4_common.qwen4_standin_override = .{ .gdn = true, .attn = true, .mlp = true, .hc = true };
+    defer qwen4_common.qwen4_standin_override = null;
+    const alloc = testing.allocator;
+    const prompts = [_][]const i32{ &.{ 5, 17, 42, 9, 3 }, &.{ 11, 4, 19, 60 }, &.{ 2, 7, 13, 21, 8, 33 } };
+    for ([_][]const u8{ "qwen4_exp", "qwen4_moe" }) |model_type| {
+        var rig: Qwen4LadderRig = undefined;
+        try rig.init();
+        defer rig.deinit();
+        const x = rig.fx.xfm();
+        x.config.model_type = model_type;
+        const s = x.s;
+        // Solo arms.
+        var solo: [prompts.len]*Qwen4TestSlot = undefined;
+        for (&solo, prompts) |*sl, p| {
+            sl.* = try Qwen4TestSlot.init(alloc, Qwen4LadderRig.LAYERS);
+            try rig.prefill(sl.*, p);
+        }
+        defer for (solo) |sl| sl.deinit(alloc);
+        // Packed arm: one joint forward over the three prompts' token rows.
+        var packed_slots: [prompts.len]*Qwen4TestSlot = undefined;
+        for (&packed_slots) |*sl| sl.* = try Qwen4TestSlot.init(alloc, Qwen4LadderRig.LAYERS);
+        defer for (packed_slots) |sl| sl.deinit(alloc);
+        var token_rows: [prompts.len]mlx.mlx_array = undefined;
+        var ctxs: [prompts.len]*ForwardCtx = undefined;
+        var rows: [prompts.len]@import("../model_handle.zig").PrefilledRow = @splat(.{});
+        defer for (&rows) |*row| row.deinit();
+        var row_ptrs: [prompts.len]*@import("../model_handle.zig").PrefilledRow = undefined;
+        for (&packed_slots, prompts, 0..) |*sl, p, i| {
+            sl.*.bindPass(p.len);
+            const shape = [_]c_int{ 1, @intCast(p.len) };
+            token_rows[i] = try mlx.newData(@ptrCast(p.ptr), &shape, .int32);
+            ctxs[i] = &sl.*.ctx;
+            row_ptrs[i] = &rows[i];
+        }
+        defer for (token_rows) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        try forwardQwen4PrefillRows(x, &token_rows, &ctxs, &row_ptrs);
+        for (&rows, prompts) |*row, p| try testing.expectEqual(p.len, row.spans[0].len);
+        // Full state comparison against the solo arms.
+        for (&packed_slots, &solo, 0..) |*ps, *ss, row| try expectSlotStateEqual(alloc, s, ps.*, ss.*, row);
+    }
+}
+
+test "packed prefill: PrefilledRow.take hands spans in order, fills captures, refuses wrong widths" {
+    var off: usize = 0;
+    var cache = try trunk_mod.KVCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    var ctx: ForwardCtx = .{
+        .cache = &cache,
+        .moe_seq_offset = &off,
+        .ssm_entries = null,
+        .capture_hidden = null,
+        .vision_embeddings = null,
+    };
+    const PrefilledRow = @import("../model_handle.zig").PrefilledRow;
+    var row: PrefilledRow = .{};
+    defer row.deinit();
+    const vals = [_]f32{ 1, 2, 3 };
+    for (&row.spans, [_]usize{ 5, 2 }) |*span, len| {
+        span.* = .{
+            .len = len,
+            .logits = mlx.mlx_array_new_data(@ptrCast(&vals), &[_]c_int{ 1, 1, 3 }, 3, .float32),
+            .last = mlx.mlx_array_new_data(@ptrCast(&vals), &[_]c_int{ 1, 1, 3 }, 3, .float32),
+            .all = mlx.mlx_array_new_data(@ptrCast(&vals), &[_]c_int{ 1, 1, 3 }, 3, .float32),
+        };
+    }
+    row.n_spans = 2;
+    ctx.prefilled = &row;
+    try testing.expectError(error.PrefilledSpanMismatch, row.take(&ctx, 2));
+    try testing.expect(ctx.prefilled != null);
+    var all = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(all);
+    ctx.capture_hidden_all = &all;
+    const l0 = try row.take(&ctx, 5);
+    _ = mlx.mlx_array_free(l0);
+    try testing.expect(all.ctx != null and mlx.mlx_array_size(all) == 3);
+    try testing.expect(ctx.prefilled != null);
+    ctx.capture_hidden_all = null;
+    const l1 = try row.take(&ctx, 2);
+    _ = mlx.mlx_array_free(l1);
+    try testing.expect(ctx.prefilled == null);
+    try testing.expectError(error.PrefilledSpanMismatch, row.take(&ctx, 2));
+
+    // Chunk spans run with `ctx.skip_lm_head = true` and null `span.logits`; non-skip refuses null logits.
+    var skip_row: PrefilledRow = .{};
+    defer skip_row.deinit();
+    skip_row.spans[0] = .{ .len = 4 };
+    skip_row.n_spans = 1;
+    ctx.prefilled = &skip_row;
+    ctx.skip_lm_head = false;
+    try testing.expectError(error.PrefilledSpanMismatch, skip_row.take(&ctx, 4));
+    skip_row.next = 0;
+    ctx.prefilled = &skip_row;
+    ctx.skip_lm_head = true;
+    const empty_lg = try skip_row.take(&ctx, 4);
+    _ = mlx.mlx_array_free(empty_lg);
+    try testing.expect(ctx.prefilled == null);
+}
+
+test "packed prefill: PackedGroup generation reset and mid-group row deinit unblock group close" {
+    const prefill_job = @import("../prefill_job.zig");
+    var group: prefill_job.PackedGroup = .{};
+    defer group.deinit();
+    group.resetForOpen(2048);
+    const g1 = group.gen;
+    try testing.expect(g1 != 0);
+    try testing.expectEqual(@as(usize, 2048), group.max_tokens);
+    // Simulate a row whose tail span was never taken because its job aborted mid-group.
+    const vals = [_]f32{ 1, 2, 3 };
+    group.n = 1;
+    group.done = true;
+    group.rows[0].prefilled.spans[0] = .{
+        .len = 3,
+        .logits = mlx.mlx_array_new_data(@ptrCast(&vals), &[_]c_int{ 1, 1, 3 }, 3, .float32),
+    };
+    group.rows[0].prefilled.n_spans = 1;
+    try testing.expect(group.rows[0].prefilled.next < group.rows[0].prefilled.n_spans);
+    group.rows[0].deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), group.rows[0].prefilled.n_spans);
+    try testing.expectEqual(@as(usize, 0), group.rows[0].prefilled.next);
+    group.resetForOpen(4096);
+    try testing.expect(group.gen != g1);
 }

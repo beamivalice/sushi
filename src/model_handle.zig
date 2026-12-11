@@ -118,6 +118,75 @@ pub const ForwardCtx = struct {
     /// Served slot's thinking mode for recurrent-depth reasoning (LoopCD-Hidden): `null` for unserved warm/KLD/direct
     /// forwards (treated as thinking-on when armed); `true`/`false` when stamped from `Slot.enable_thinking`.
     enable_thinking: ?bool = null,
+    /// A packed (batched) prefill already forwarded this prompt's spans jointly with other prompts' (`qwen4_forward.forwardQwen4PrefillRows`):
+    /// `forward*` arms read their logits/hidden from this row instead of running the trunk, span by span. Set only on the
+    /// inference thread between a group's joint forwards and each member's resumed `PrefillJob` units; null otherwise.
+    prefilled: ?*PrefilledRow = null,
+};
+
+/// One prompt's spans inside a packed prefill group, after the joint forwards ran (`forwardQwen4PrefillRows`): the chunk
+/// span then the tail span, each with its logits and its captured hiddens. `PrefillJob` (via `forwardWith`) takes them in
+/// order with `take`; a span whose width disagrees with the forward asked for is refused.
+pub const PrefilledRow = struct {
+    pub const Span = struct {
+        len: usize = 0,
+        logits: mlx.mlx_array = .{ .ctx = null },
+        last: mlx.mlx_array = .{ .ctx = null },
+        all: mlx.mlx_array = .{ .ctx = null },
+
+        pub fn deinit(span: *Span) void {
+            inline for (.{ &span.logits, &span.last, &span.all }) |a| {
+                if (a.ctx != null) _ = mlx.mlx_array_free(a.*);
+                a.* = .{ .ctx = null };
+            }
+            span.* = .{};
+        }
+    };
+
+    spans: [2]Span = .{ .{}, .{} },
+    n_spans: usize = 0,
+    next: usize = 0,
+
+    /// The forward `forwardWith` was asked for, read from the joint forward's rows: hands the span's logits to the caller
+    /// (ownership transfers), fills `capture_hidden`/`capture_hidden_all` from the span's slices, and releases `ctx.prefilled`
+    /// after the last span. `seq` is the token row's width (axis 1 of `token_ids`) the caller asked to forward.
+    pub fn take(row: *PrefilledRow, ctx: *ForwardCtx, seq: usize) !mlx.mlx_array {
+        if (row.next >= row.n_spans) return error.PrefilledSpanMismatch;
+        const span = &row.spans[row.next];
+        if (seq != span.len) return error.PrefilledSpanMismatch;
+        row.next += 1;
+        if (row.next == row.n_spans) ctx.prefilled = null;
+        if (ctx.capture_hidden) |target| {
+            if (span.last.ctx == null) return error.PrefilledSpanMismatch;
+            try mlx.check(mlx.mlx_array_set(target, span.last));
+        }
+        if (ctx.capture_hidden_all) |target| {
+            if (span.all.ctx == null) return error.PrefilledSpanMismatch;
+            try mlx.check(mlx.mlx_array_set(target, span.all));
+        }
+        if (span.last.ctx != null) {
+            _ = mlx.mlx_array_free(span.last);
+            span.last = .{ .ctx = null };
+        }
+        if (span.all.ctx != null) {
+            _ = mlx.mlx_array_free(span.all);
+            span.all = .{ .ctx = null };
+        }
+        const out = if (span.logits.ctx != null) blk: {
+            const lg = span.logits;
+            span.logits = .{ .ctx = null };
+            break :blk lg;
+        } else if (ctx.skip_lm_head)
+            mlx.mlx_array_new()
+        else
+            return error.PrefilledSpanMismatch;
+        return out;
+    }
+
+    pub fn deinit(row: *PrefilledRow) void {
+        for (&row.spans) |*span| span.deinit();
+        row.* = .{};
+    }
 };
 
 // ── The loaded model's operations: each dispatches over the arch the model was loaded as ──
@@ -203,6 +272,13 @@ pub fn forward(self: *Trunk, token_ids: mlx.mlx_array) !mlx.mlx_array {
 }
 
 pub fn forwardWith(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array) !mlx.mlx_array {
+    // A packed prefill already ran this span jointly (`forwardQwen4PrefillRows`): the trunk does not run again, the
+    // span's logits and captured hiddens are read from the row. Only `PrefillJob` chunk/tail forwards arm `ctx.prefilled`.
+    if (ctx.prefilled) |row| {
+        const shape = mlx.getShape(token_ids);
+        const seq: usize = if (shape.len == 0) 1 else @intCast(shape[shape.len - 1]);
+        return row.take(ctx, seq);
+    }
     // A decode or verify forward past its cache's capacity grows it here, a layer per eval, not inside its graph: the KV
     // cache's buffers, then an arch's history buffers.
     // A prefill chunk takes its reservation (`KVCache.reserve`) at the first grow and is left to it.
