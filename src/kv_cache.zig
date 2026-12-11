@@ -118,6 +118,11 @@ pub const DenseKVView = struct {
     /// The dense pair is not built yet (`KVCache.updatePacked`): `dense` builds it.
     deferred: bool = false,
 
+    /// Buffer capacity along the kv axis of the triples this view borrows
+    /// (0 = unknown: a hand-built fixture view). The batched slots split-K
+    /// launch derives every stride from it; the solo arm reads real strides.
+    kv_cap: c_int = 0,
+
     /// Builds the dense pair of a deferred view; a view that has it is left as it is. MLX would skip an unread dequant;
     /// the engine runs every op it is given, so a reader that needs the pair asks for it here.
     pub fn dense(self: *DenseKVView, s: mlx.mlx_stream) !void {
@@ -1630,6 +1635,7 @@ pub const KVCache = struct {
                     .v = .{ .ctx = null },
                     .owned = false,
                     .deferred = true,
+                    .kv_cap = sharedQuantBufferCap(entry),
                     .k_triple_q = entry.key_view,
                     .k_triple_scales = entry.key_scales_view,
                     .k_triple_biases = entry.key_biases_view,
@@ -1647,6 +1653,7 @@ pub const KVCache = struct {
                     .k = dense_k,
                     .v = dense_v,
                     .owned = true,
+                    .kv_cap = sharedQuantBufferCap(entry),
                     // Borrow the cache's quant triples so fused-attn call
                     // sites can skip the dense materialization above (the
                     // dequant arrays still get computed — mlx is lazy, so
@@ -1669,6 +1676,28 @@ pub const KVCache = struct {
         const shape = mlx.getShape(arr);
         if (shape.len < 3) return 0;
         return @intCast(shape[2]);
+    }
+
+    /// Buffer capacity along axis 2 shared identically by all 6 affine quant buffers of `entry`
+    /// (0 when ringed, incomplete, or mismatched across buffers). Unlike `inPlaceCapacity`, this
+    /// reflects the physical head stride of `buildSliceView` even for off-grid buffers.
+    fn sharedQuantBufferCap(entry: *const KVCacheEntry) c_int {
+        if (entry.ringed) return 0;
+        const bufs = [_]mlx.mlx_array{
+            entry.keys.array,
+            entry.keys_scales.array,
+            entry.keys_biases.array,
+            entry.values.array,
+            entry.values_scales.array,
+            entry.values_biases.array,
+        };
+        if (bufs[0].ctx == null) return 0;
+        const cap0 = bufferCapacity(bufs[0]);
+        if (cap0 == 0) return 0;
+        for (bufs[1..]) |b| {
+            if (b.ctx == null or bufferCapacity(b) != cap0) return 0;
+        }
+        return @intCast(cap0);
     }
 
     /// Rows an entry takes in place: the minimum capacity across all present buffers (so a partial grow
