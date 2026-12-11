@@ -1,0 +1,155 @@
+//! Page-aligned positioned reads for F_NOCACHE descriptors, with bounded scratch space.
+const std = @import("std");
+const io_util = @import("io_util.zig");
+
+pub const scratch_bytes: usize = 2 << 20;
+
+const FileReader = struct {
+    fd: std.c.fd_t,
+    fn pread(self: FileReader, dst: []u8, offset: u64) !usize {
+        _ = io_util.checkedOffT(offset, dst.len) orelse return error.FillReadFailed;
+        const off = io_util.checkedOffT(offset, 0) orelse return error.FillReadFailed;
+        while (true) {
+            const n = std.c.pread(self.fd, dst.ptr, dst.len, off);
+            if (n >= 0) return @intCast(n);
+            if (std.c._errno().* != @backingInt(std.c.E.INTR)) return error.FillReadFailed;
+        }
+    }
+};
+
+pub fn read(fd: std.c.fd_t, dst: []u8, offset: u64, scratch: []u8) !void {
+    try readWith(FileReader{ .fd = fd }, dst, offset, scratch);
+}
+
+fn readWith(reader: anytype, dst: []u8, offset: u64, scratch: []u8) !void {
+    if (dst.len == 0) return;
+    _ = io_util.checkedOffT(offset, dst.len) orelse return error.FillReadFailed;
+    const page = std.heap.pageSize();
+    std.debug.assert(scratch.len >= page and scratch.len % page == 0);
+    std.debug.assert(@intFromPtr(scratch.ptr) % page == 0);
+    var done: usize = 0;
+    while (done < dst.len) {
+        const at = offset + done;
+        const rest = dst[done..];
+        if (at % page == 0 and @intFromPtr(rest.ptr) % page == 0 and rest.len >= page) {
+            const len = rest.len - rest.len % page;
+            const n = try reader.pread(rest[0..len], at);
+            if (n == 0) return error.FillShortRead;
+            done += n;
+            continue;
+        }
+        const head: usize = @intCast(at % page);
+        const take = @min(rest.len, scratch.len - head);
+        const span = std.mem.alignForward(usize, head + take, page);
+        const n = try reader.pread(scratch[0..span], at - head);
+        // EOF may truncate alignment padding, but must not truncate the requested payload.
+        if (n <= head) return error.FillShortRead;
+        const copied = @min(take, n - head);
+        @memcpy(rest[0..copied], scratch[head..][0..copied]);
+        done += copied;
+    }
+}
+
+const CheckedReader = struct {
+    bytes: []const u8,
+    calls: usize = 0,
+    direct_calls: usize = 0,
+    destination: usize = 0,
+    short_once: bool = false,
+
+    fn pread(self: *CheckedReader, dst: []u8, offset: u64) !usize {
+        const page = std.heap.pageSize();
+        try std.testing.expectEqual(@as(usize, 0), @intFromPtr(dst.ptr) % page);
+        try std.testing.expectEqual(@as(u64, 0), offset % page);
+        try std.testing.expectEqual(@as(usize, 0), dst.len % page);
+        self.calls += 1;
+        if (@intFromPtr(dst.ptr) == self.destination) self.direct_calls += 1;
+        if (offset >= self.bytes.len) return 0;
+        var n = @min(dst.len, self.bytes.len - @as(usize, @intCast(offset)));
+        if (self.short_once) {
+            self.short_once = false;
+            n = @min(n, 37);
+        }
+        @memcpy(dst[0..n], self.bytes[@intCast(offset)..][0..n]);
+        return n;
+    }
+};
+
+test "uncached reads align every syscall and preserve unaligned payloads and EOF" {
+    const a = std.testing.allocator;
+    const page = std.heap.pageSize();
+    const source = try a.alloc(u8, page * 5 + 31);
+    defer a.free(source);
+    var rng = std.Random.DefaultPrng.init(0x91ac_ed53);
+    rng.random().bytes(source);
+    const backing = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_max), source.len + page);
+    defer a.free(backing);
+    const scratch = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_max), page * 2);
+    defer a.free(scratch);
+
+    for ([_]usize{ 0, 1, 8, page - 1, page, page + 13 }) |offset| {
+        for ([_]usize{ 0, 3, 256 }) |misalignment| {
+            for ([_]usize{ 1, page - 1, page, page * 2 + 17, source.len - offset }) |len| {
+                if (len > source.len - offset) continue;
+                @memset(backing, 0xA5);
+                const dst = backing[misalignment..][0..len];
+                var reader = CheckedReader{ .bytes = source, .destination = @intFromPtr(dst.ptr) };
+                try readWith(&reader, dst, offset, scratch);
+                try std.testing.expectEqualSlices(u8, source[offset..][0..len], dst);
+                for (backing[0..misalignment]) |b| try std.testing.expectEqual(@as(u8, 0xA5), b);
+                for (backing[misalignment + len ..]) |b| try std.testing.expectEqual(@as(u8, 0xA5), b);
+            }
+        }
+    }
+    var empty = CheckedReader{ .bytes = source };
+    try readWith(&empty, backing[0..0], std.math.maxInt(u64), &.{});
+    try std.testing.expectEqual(@as(usize, 0), empty.calls);
+
+    var aligned = CheckedReader{ .bytes = source, .destination = @intFromPtr(backing.ptr) };
+    try readWith(&aligned, backing[0 .. page * 2], 0, scratch);
+    try std.testing.expectEqual(@as(usize, 1), aligned.direct_calls);
+
+    var short = CheckedReader{ .bytes = source, .short_once = true };
+    try readWith(&short, backing[3..][0 .. page * 3], 13, scratch);
+    try std.testing.expectEqualSlices(u8, source[13..][0 .. page * 3], backing[3..][0 .. page * 3]);
+    try std.testing.expectError(error.FillShortRead, readWith(&short, backing[0..32], source.len - 31, scratch));
+    try std.testing.expectError(error.FillReadFailed, readWith(&short, backing[0..32], std.math.maxInt(u64) - 4, scratch));
+}
+
+test "uncached file reads preserve offsets across scratch windows and a partial EOF page" {
+    const t = std.testing;
+    const a = t.allocator;
+    const page = std.heap.pageSize();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const source = try a.alloc(u8, scratch_bytes + page + 37);
+    defer a.free(source);
+    var rng = std.Random.DefaultPrng.init(0x1fea_53d7);
+    rng.random().bytes(source);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "weights.bin", .data = source });
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(t.io, &dir_buf);
+    const path = try std.fmt.allocPrintSentinel(a, "{s}/weights.bin", .{dir_buf[0..n]}, 0);
+    defer a.free(path);
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    try t.expect(fd >= 0);
+    defer _ = std.c.close(fd);
+    if (@import("builtin").os.tag == .macos) {
+        try t.expectEqual(@as(c_int, 0), std.c.fcntl(fd, std.c.F.NOCACHE, @as(c_int, 1)));
+    }
+    const scratch = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_max), scratch_bytes);
+    defer a.free(scratch);
+    const backing = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_max), source.len + page);
+    defer a.free(backing);
+    @memset(backing, 0xA5);
+    const offset = page + 13;
+    const len = source.len - offset;
+    try read(fd, backing[3..][0..len], offset, scratch);
+    try t.expectEqualSlices(u8, source[offset..], backing[3..][0..len]);
+    for (backing[0..3]) |b| try t.expectEqual(@as(u8, 0xA5), b);
+    for (backing[3 + len ..]) |b| try t.expectEqual(@as(u8, 0xA5), b);
+    try read(fd, backing[0..page], page, scratch);
+    try t.expectEqualSlices(u8, source[page..][0..page], backing[0..page]);
+    try t.expectError(error.FillShortRead, read(fd, backing[0..38], source.len - 37, scratch));
+    try t.expectError(error.FillReadFailed, read(-1, backing[0..page], 0, scratch));
+}

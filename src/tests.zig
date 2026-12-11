@@ -21,6 +21,7 @@ test {
     _ = @import("engram.zig");
     _ = @import("exl3_flat_layout_test.zig");
     _ = @import("expert_io.zig");
+    _ = @import("uncached_read.zig");
     _ = @import("expert_store.zig");
     _ = @import("expert_stream_test.zig");
     _ = @import("expert_stream/store.zig");

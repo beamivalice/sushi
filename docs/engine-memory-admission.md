@@ -837,10 +837,12 @@ physical free-memory ceiling.
 
 GLM uploads only indexed payloads from one shard at a time, preserving their stored
 dtypes. It closes each shard before opening the next. Each tensor is read through a page-aligned
-window on an `F_NOCACHE` descriptor (`model.readTensorArray`; macOS ignores `F_NOCACHE` unless the file offset, length
-and buffer are all page-aligned). Four workers each read the next 16 MiB chunk into their own scratch and copy it
-into place (`expert_io.ParallelReader`); a tensor of 1 MiB or more lands at offset 0 of its own mapping, imported by MLX
-without a copy (a view at an offset inside a buffer gave NaN logits). Same settings, H N H N per pack, sequential aligned reads → the
+window on an `F_NOCACHE` descriptor (`model.readTensorArray`): file offsets, lengths and destinations
+are page-aligned. `expert_io.IoPool` uses direct reads for aligned spans and reusable 2 MiB aligned scratch
+per worker for unaligned spans, at most 16 MiB per pool. Strided coalescing keeps its separate bounce
+buffers, and FP8 validation still runs on the final payload. EOF may shorten padding, never payload.
+The mappings are imported without another full-weight copy. Historical measurements of the aligned reader,
+same settings, H N H N per pack, sequential aligned reads → the
 overlapped reader: GLM upload 13.6/13.9 → 9.0/8.8 s (listening 18.4/15.9 → 12.1/10.7 s), Qwen 4bpw 12.0/10.5 → 9.5/7.7 s
 (14.8/12.3 → 11.9/9.3 s); no compression or swap in any arm.
 Four workers instead of one read-ahead thread, file cache evicted before each arm: GLM upload 9.0/9.3 → 8.0/8.0 s

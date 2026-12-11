@@ -1,5 +1,6 @@
 const std = @import("std");
 const io_util = @import("io_util.zig");
+const uncached_read = @import("uncached_read.zig");
 const mlx = @import("mlx.zig");
 const log = @import("log.zig");
 const wired_pin = @import("wired_pin.zig");
@@ -1565,7 +1566,7 @@ fn readOpLess(_: void, a: ReadOp, b: ReadOp) bool {
     return a.offset < b.offset;
 }
 
-/// Persistent worker pool for sequential offset-sorted direct `pread` batches (`io_util.readExact`).
+/// Persistent worker pool for sequential offset-sorted, page-aligned `F_NOCACHE` reads.
 /// Sorts jobs by `(fd, offset)` for NVMe throughput, splits reads larger than `chunk_bytes` so huge
 /// tensors parallelize across workers, coalesces small strided TP reads into 2 MiB bounce chunks,
 /// optionally runs SIMD FP8 validation inside workers while bytes are hot in L1/L2, and reuses
@@ -1600,6 +1601,7 @@ pub const IoPool = struct {
     err: anyerror = error.FillReadFailed,
 
     chunks: std.ArrayList(ReadOp) = .empty,
+    scratch: []align(align_bytes) u8 = &.{},
 
     pub fn init(allocator: std.mem.Allocator, workers_in: usize) IoPool {
         return initWithChunk(allocator, workers_in, default_chunk);
@@ -1625,9 +1627,10 @@ pub const IoPool = struct {
             self.spawned = 0;
         }
         self.chunks.deinit(self.allocator);
+        self.allocator.free(self.scratch);
     }
 
-    /// Reads `dst.len` bytes from `fd` at `offset` directly into `dst`, splitting huge reads across workers.
+    /// Reads `dst.len` bytes from `fd` at `offset`, splitting huge reads across workers.
     pub fn readOne(self: *IoPool, fd: std.c.fd_t, dst: []u8, offset: u64) !void {
         if (dst.len == 0) return;
         return self.readBatch(&.{.{ .fd = fd, .offset = offset, .dst = dst }});
@@ -1653,14 +1656,14 @@ pub const IoPool = struct {
         }
     }
 
-    fn executeReadOp(item: ReadOp, bounce: []u8) !void {
+    fn executeReadOp(item: ReadOp, bounce: []u8, scratch: []u8) !void {
         if (item.outer <= 1) {
-            try readExact(item.fd, item.dst, item.offset);
+            try uncached_read.read(item.fd, item.dst, item.offset, scratch);
         } else {
             const stride: usize = @intCast(item.run_bytes);
             const piece = item.piece_bytes;
             const span = (item.outer - 1) * stride + piece;
-            try readExact(item.fd, bounce[0..span], item.offset);
+            try uncached_read.read(item.fd, bounce[0..span], item.offset, scratch);
             for (0..item.outer) |k| {
                 io_util.fastCopy(item.dst[k * piece ..][0..piece], bounce[k * stride ..][0..piece]);
             }
@@ -1674,8 +1677,7 @@ pub const IoPool = struct {
 
     /// Validates all `(offset, dst.len)` via `io_util.checkedOffT`, splits reads > `chunk_bytes`,
     /// coalesces small strided reads into 2 MiB bounce chunks, sorts all chunks by `(fd, offset)`,
-    /// and reads directly into destination buffers across persistent workers (with optional in-worker
-    /// SIMD FP8 validation).
+    /// and reads aligned windows across persistent workers (with optional in-worker SIMD FP8 validation).
     pub fn readBatch(self: *IoPool, reads: []const ReadOp) !void {
         if (reads.len == 0) return;
         self.chunks.clearRetainingCapacity();
@@ -1753,6 +1755,9 @@ pub const IoPool = struct {
             }
         }
         if (self.chunks.items.len == 0) return;
+        if (self.scratch.len == 0) {
+            self.scratch = try self.allocator.alignedAlloc(u8, .fromByteUnits(align_bytes), (self.max_threads + 1) * uncached_read.scratch_bytes);
+        }
 
         if (self.chunks.items.len > 1) {
             std.mem.sort(ReadOp, self.chunks.items, {}, readOpLess);
@@ -1762,7 +1767,7 @@ pub const IoPool = struct {
             const bounce: []u8 = if (max_span > 0) try self.allocator.alloc(u8, max_span) else &.{};
             defer if (bounce.len > 0) self.allocator.free(bounce);
             for (self.chunks.items) |item| {
-                try executeReadOp(item, bounce);
+                try executeReadOp(item, bounce, self.scratchFor(0));
             }
             return;
         }
@@ -1780,7 +1785,7 @@ pub const IoPool = struct {
             const bounce: []u8 = if (max_span > 0) try self.allocator.alloc(u8, max_span) else &.{};
             defer if (bounce.len > 0) self.allocator.free(bounce);
             for (self.chunks.items) |item| {
-                try executeReadOp(item, bounce);
+                try executeReadOp(item, bounce, self.scratchFor(0));
             }
             return;
         }
@@ -1818,6 +1823,10 @@ pub const IoPool = struct {
         if (failed) return first_err;
     }
 
+    fn scratchFor(self: *IoPool, worker_slot: usize) []u8 {
+        return self.scratch[worker_slot * uncached_read.scratch_bytes ..][0..uncached_read.scratch_bytes];
+    }
+
     fn claimAndRun(self: *IoPool, worker_slot: usize) void {
         const items = self.items;
         const bounce: []u8 = if (self.bounce_stride > 0)
@@ -1827,7 +1836,7 @@ pub const IoPool = struct {
         while (!self.failed.load(.acquire)) {
             const idx = self.next.fetchAdd(1, .monotonic);
             if (idx >= items.len) return;
-            executeReadOp(items[idx], bounce) catch |e| {
+            executeReadOp(items[idx], bounce, self.scratchFor(worker_slot)) catch |e| {
                 if (self.failed.cmpxchgStrong(false, true, .acq_rel, .acquire) == null) self.err = e;
                 return;
             };
