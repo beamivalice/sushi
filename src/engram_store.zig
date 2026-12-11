@@ -2566,6 +2566,134 @@ pub fn readParts(n: usize) usize {
     return readPartsFor(n, false);
 }
 
+// ------------------------------------------------- headroom-gated page-cache / mmap gather
+
+/// Headroom the OS page-cache warm insists on beyond an `engram.Table`'s own bytes, so a warm
+/// pass never pushes a machine toward swap: the table must fit with 32 GiB to spare.
+/// Ports the proven Qwen4 `#849`/`#855` `WARM_HEADROOM_BYTES` rule to `deepseek_v41`.
+pub const WARM_HEADROOM_BYTES: u64 = 32 << 30;
+
+/// Page-aligned read-only mapping slice returned by `std.posix.mmap`.
+pub const MappedSlice = []align(std.heap.page_size_min) const u8;
+
+/// Read-only `mmap` is available on macOS and Linux; elsewhere gathers stay on `pread`.
+pub const mmap_supported = builtin.os.tag == .macos or builtin.os.tag == .linux;
+
+/// `DSV41_ENGRAM_WARM` overrides the page-cache arm: `0` disables it, `1` forces it (tests).
+pub var engram_warm_override: ?bool = null;
+
+pub fn envEngramWarmOverride() ?bool {
+    const raw = std.c.getenv("DSV41_ENGRAM_WARM") orelse return null;
+    return parseEnvBool(std.mem.span(raw));
+}
+
+/// Pure budget guard (explicit override, so tests never touch the process environment):
+/// a table may live in the OS page cache only when the host has the whole table plus
+/// `WARM_HEADROOM_BYTES` free. Small-RAM Macs answer `false`, so nothing warms.
+pub fn pageCacheEligibleWithEnv(free_bytes: u64, table_bytes: u64, override: ?bool) bool {
+    if (table_bytes == 0) return false;
+    if (override) |force| return force;
+    return free_bytes > table_bytes +| WARM_HEADROOM_BYTES;
+}
+
+/// The guard with the process override (`DSV41_ENGRAM_WARM` / test seam) applied.
+pub fn pageCacheEligible(free_bytes: u64, table_bytes: u64) bool {
+    const override = if (comptime builtin.is_test) engram_warm_override else envEngramWarmOverride();
+    if (comptime builtin.is_test) {
+        return pageCacheEligibleWithEnv(free_bytes, table_bytes, override orelse envEngramWarmOverride());
+    }
+    return pageCacheEligibleWithEnv(free_bytes, table_bytes, override);
+}
+
+pub fn tryMmap(fd: std.c.fd_t, file_len: u64) ?MappedSlice {
+    if (!mmap_supported) return null;
+    if (file_len == 0 or fd < 0) return null;
+    const len = std.math.cast(usize, file_len) orelse return null;
+    return std.posix.mmap(null, len, .{ .READ = true }, .{ .TYPE = .SHARED }, fd, 0) catch null;
+}
+
+pub fn fileLenOf(fd: std.c.fd_t) ?u64 {
+    if (fd < 0) return null;
+    var st: std.c.Stat = undefined;
+    if (std.c.fstat(fd, &st) != 0 or st.size <= 0) return null;
+    return @intCast(st.size);
+}
+
+/// Overflow-safe bounds-checked slice `base + r * stride` inside `map`
+/// (`null` if unmapped, overflowing, or out of bounds).
+pub fn mappedSlice(map: ?MappedSlice, base: u64, r: u64, stride: usize) ?[]const u8 {
+    const m = map orelse return null;
+    const off128 = @as(u128, base) + @as(u128, r) * @as(u128, stride);
+    const start = std.math.cast(usize, off128) orelse return null;
+    if (stride > m.len or start > m.len - stride) return null;
+    return m[start..][0..stride];
+}
+
+/// `MADV_RANDOM` on a whole mapping, best-effort: random row gathers must not drag sequential
+/// readahead behind them (Linux/macOS only).
+pub fn adviseRandomMapped(map: ?MappedSlice) void {
+    const m = map orelse return;
+    if (!mmap_supported) return;
+    _ = std.posix.madvise(@constCast(m.ptr), m.len, std.c.MADV.RANDOM) catch {};
+}
+
+/// One wide mapped gather: copies rows `ids[begin..end]` (ids gather into `out`
+/// at `dst_stride` bytes/row) through the caller's `copy_row` callback, which
+/// returns `false` on any out-of-bounds row (no fault, no partial row copy).
+pub const MapGather = struct {
+    ids: []const u32,
+    /// Caller reads this back through `copy_row`'s `dst` pointer; kept opaque.
+    out: []u8,
+    dst_stride: usize,
+    copy_ctx: *anyopaque,
+    copy_row: *const fn (ctx: *anyopaque, r: u64, dst: []u8) bool,
+
+    fn runPart(raw: *anyopaque, slot: usize, stride: usize, _: usize) bool {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        const n = self.ids.len;
+        const begin = slot * n / stride;
+        const end = if (slot + 1 == stride) n else (slot + 1) * n / stride;
+        return self.runRange(begin, end);
+    }
+
+    pub fn runRange(self: *const MapGather, begin: usize, end: usize) bool {
+        for (self.ids[begin..end], begin..) |id, i| {
+            const dst = self.out[i * self.dst_stride ..][0..self.dst_stride];
+            if (!self.copy_row(self.copy_ctx, id, dst)) return false;
+        }
+        return true;
+    }
+};
+
+/// Minimum rows for which a mapped gather fans out across persistent readers.
+pub const MAP_PAR_MIN: usize = 512;
+/// Cap on mapped gather fan-out threads (persistent `ReadPool` workers).
+pub const MAP_PAR_THREADS: usize = 4;
+
+var cached_cpu_count = std.atomic.Value(usize).init(0);
+
+pub fn mapChunkCount(row_ids_len: usize) usize {
+    if (row_ids_len < MAP_PAR_MIN) return 1;
+    var cpu = cached_cpu_count.load(.monotonic);
+    if (cpu == 0) {
+        cpu = @max(@as(usize, 1), std.Thread.getCpuCount() catch 1);
+        cached_cpu_count.store(cpu, .monotonic);
+    }
+    return @min(@min(MAP_PAR_THREADS, cpu), @min(row_ids_len, maxParThreads()));
+}
+
+/// Zero-syscall parallel mapped gather over disjoint chunks of `ids` on the existing
+/// persistent `ReadPool` (zero per-call `pthread_create`/`pthread_join`, zero `runs` /
+/// `wide_preads` mutations; the caller participates as part 0). Falls back to a serial
+/// range when no pool exists. Returns `false` on the first bad row id; rows already
+/// written stay written (matching the serial gather's partial-write-on-error contract).
+pub fn runMapGather(pool: ?*ReadPool, gather: *MapGather) bool {
+    const nch = mapChunkCount(gather.ids.len);
+    if (nch <= 1) return gather.runRange(0, gather.ids.len);
+    const rp = pool orelse return gather.runRange(0, gather.ids.len);
+    return rp.runTasks(gather, MapGather.runPart, null, nch, true, null);
+}
+
 /// Sets or clears `F_NOCACHE` on `fd` on Darwin (notifying `test_hooks.on_fcntl_nocache` in test builds).
 pub fn setFdNoCache(fd: c_int, enable: bool) void {
     if (comptime builtin.is_test) {
@@ -4144,4 +4272,139 @@ test "RowCache setIndex worst-case u32 spread and exhaustive victimScore wrappin
         const want: u64 = (dist << 8) / (freq + 1);
         try testing.expectEqual(want, RowCache.victimScore(now, packed_age));
     }
+}
+
+test "engram_store page-cache guard: only a host with table + 32 GiB free keeps the table resident" {
+    const gib: u64 = 1 << 30;
+    const table: u64 = 20 * gib;
+    // Small-RAM Mac: never warm (zero swap/pressure).
+    try std.testing.expect(!pageCacheEligibleWithEnv(16 * gib, table, null));
+    try std.testing.expect(!pageCacheEligibleWithEnv(32 * gib, table, null));
+    // Exactly table + headroom is not enough: the guard wants room to spare.
+    try std.testing.expect(!pageCacheEligibleWithEnv(table + WARM_HEADROOM_BYTES, table, null));
+    try std.testing.expect(pageCacheEligibleWithEnv(table + WARM_HEADROOM_BYTES + 1, table, null));
+    try std.testing.expect(pageCacheEligibleWithEnv(128 * gib, table, null));
+    // An empty table never warms, whatever the host has free or whatever override asks.
+    try std.testing.expect(!pageCacheEligibleWithEnv(128 * gib, 0, null));
+    try std.testing.expect(!pageCacheEligibleWithEnv(128 * gib, 0, true));
+    // The DSV41_ENGRAM_WARM override wins in both directions for non-empty tables.
+    try std.testing.expect(pageCacheEligibleWithEnv(0, table, true));
+    try std.testing.expect(!pageCacheEligibleWithEnv(128 * gib, table, false));
+    // Env parsing: 0/off disables, 1 forces, junk is not an override.
+    try std.testing.expectEqual(@as(?bool, false), parseEnvBool("0"));
+    try std.testing.expectEqual(@as(?bool, false), parseEnvBool("off"));
+    try std.testing.expectEqual(@as(?bool, true), parseEnvBool("1"));
+    try std.testing.expectEqual(@as(?bool, null), parseEnvBool("junk"));
+}
+
+test "engram_store page-cache guard: test seam override wins over the budget guard" {
+    const gib: u64 = 1 << 30;
+    const saved = engram_warm_override;
+    defer engram_warm_override = saved;
+    engram_warm_override = true;
+    try std.testing.expect(pageCacheEligible(0, 20 * gib));
+    engram_warm_override = false;
+    try std.testing.expect(!pageCacheEligible(128 * gib, 20 * gib));
+    engram_warm_override = null;
+    try std.testing.expect(!pageCacheEligible(16 * gib, 20 * gib));
+    try std.testing.expect(pageCacheEligible(128 * gib, 20 * gib));
+}
+
+test "engram_store mappedSlice: u128 overflow-safe bounds and OOB nulls" {
+    const backing = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const map: MappedSlice = backing[0..];
+    // In-bounds slice.
+    try std.testing.expectEqualSlices(u8, &.{ 3, 4 }, mappedSlice(map, 2, 0, 2).?);
+    try std.testing.expectEqualSlices(u8, &.{ 5, 6, 7, 8 }, mappedSlice(map, 4, 1, 4).?);
+    // Exact-fit at the end is allowed; one past is not.
+    try std.testing.expect(mappedSlice(map, 6, 0, 2) != null);
+    try std.testing.expect(mappedSlice(map, 7, 0, 2) == null);
+    // Stride larger than the whole map.
+    try std.testing.expect(mappedSlice(map, 0, 0, 16) == null);
+    // u128 overflow guard: huge row indices never wrap into a false in-bounds hit.
+    try std.testing.expect(mappedSlice(map, 0, std.math.maxInt(u64), 512) == null);
+    try std.testing.expect(mappedSlice(map, std.math.maxInt(u64), std.math.maxInt(u64), 512) == null);
+    try std.testing.expect(mappedSlice(map, std.math.maxInt(u64), 1, 8) == null);
+    // Unmapped never faults.
+    try std.testing.expect(mappedSlice(null, 0, 0, 8) == null);
+}
+
+test "engram_store runMapGather: parallel mapped gather is bit-identical to serial pread" {
+    if (!mmap_supported) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = std.testing.tmpDir(.{});
+    defer td.cleanup();
+    // Tiny table: 128 rows of 8 weight bytes + 1 scale byte per row, one shard file.
+    const rows: usize = 128;
+    const wl: usize = 8;
+    const sl: usize = 1;
+    const file = try a.alloc(u8, rows * wl + rows * sl);
+    defer a.free(file);
+    for (file, 0..) |*b, i| b.* = @truncate(i *% 31 +% 7);
+    try td.dir.writeFile(io, .{ .sub_path = "table.bin", .data = file });
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try td.dir.realPath(io, &pbuf);
+    const path = try std.fmt.bufPrint(&pbuf, "{s}/table.bin", .{pbuf[0..root_len]});
+    const fd = try openUncachedFd(path[0..path.len :0]);
+    defer _ = std.c.close(fd);
+    const map = tryMmap(fd, file.len) orelse return error.SkipZigTest;
+    defer std.posix.munmap(map);
+
+    const Ctx = struct {
+        map: MappedSlice,
+        rows: u64,
+        w_off: u64,
+        s_off: u64,
+        const wl2: usize = 8;
+        const sl2: usize = 1;
+        fn copy(raw: *anyopaque, r: u64, dst: []u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (r >= self.rows) return false;
+            const w = mappedSlice(self.map, self.w_off, r, wl2) orelse return false;
+            const s = mappedSlice(self.map, self.s_off, r, sl2) orelse return false;
+            @memcpy(dst[0..wl2], w);
+            @memcpy(dst[wl2..][0..sl2], s);
+            return true;
+        }
+    };
+    var ctx: Ctx = .{ .map = map, .rows = rows, .w_off = 0, .s_off = rows * wl };
+
+    const n: usize = 700; // > MAP_PAR_MIN: exercises chunked parallel mapped copy
+    const ids = try a.alloc(u32, n);
+    defer a.free(ids);
+    for (ids, 0..) |*id, i| id.* = @intCast((i *% 1237) % rows);
+    const got = try a.alloc(u8, n * (wl + sl));
+    defer a.free(got);
+    const want = try a.alloc(u8, n * (wl + sl));
+    defer a.free(want);
+
+    // Serial reference straight off the map (also the definition of correctness).
+    for (ids, 0..) |id, i| {
+        try std.testing.expect(ctx.copy(&ctx, id, want[i * (wl + sl) ..][0.. wl + sl]));
+    }
+
+    const pool = try ReadPool.create(a);
+    defer pool.destroy();
+    var gather: MapGather = .{
+        .ids = ids,
+        .out = got,
+        .dst_stride = wl + sl,
+        .copy_ctx = &ctx,
+        .copy_row = Ctx.copy,
+    };
+    try std.testing.expect(runMapGather(pool, &gather));
+    try std.testing.expectEqualSlices(u8, want, got);
+
+    // Bad row id fails cleanly (never a fault on the mapping).
+    var bad_ids = [_]u32{ 3, @intCast(rows) };
+    var bad_gather: MapGather = .{
+        .ids = &bad_ids,
+        .out = got,
+        .dst_stride = wl + sl,
+        .copy_ctx = &ctx,
+        .copy_row = Ctx.copy,
+    };
+    try std.testing.expect(!runMapGather(pool, &bad_gather));
+    try std.testing.expect(!ctx.copy(&ctx, std.math.maxInt(u64), got[0.. wl + sl]));
 }
