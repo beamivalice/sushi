@@ -182,6 +182,24 @@ const RowLoopState = struct {
     }
 };
 
+
+/// Swaps the folded slice into `lw` for this visit (adapted passes/coda) and returns a
+/// restore closure state: `true` when the slice must be restored to stock at visit end.
+/// Leaves `lw` untouched when no folded trunk is active. Zero GPU work (field copies only).
+fn bindFoldedVisit(lp_opt: ?*const qwen4_loop_rt.LoopRuntime, lw: *trunk_mod.MoeLayerWeights, vi: VisitInfo) bool {
+    const lp = lp_opt orelse return false;
+    if (!lp.folded_active) return false;
+    const folded_here = if (vi.pass >= 1) lp.coreFoldedAt(vi.pass, vi.layer_idx) else if (vi.layer_idx >= lp.meta.core_end) lp.codaFoldedAt(vi.layer_idx) else false;
+    if (!folded_here) return false;
+    lp.applyFoldedVisit(lw, vi.layer_idx, vi.pass, true);
+    return true;
+}
+
+fn restoreFoldedVisit(lp_opt: ?*const qwen4_loop_rt.LoopRuntime, lw: *trunk_mod.MoeLayerWeights, vi: VisitInfo) void {
+    const lp = lp_opt orelse return;
+    lp.applyFoldedVisit(lw, vi.layer_idx, vi.pass, false);
+}
+
 fn activeLoopOf(self: *const Trunk) ?*const qwen4_loop_rt.LoopRuntime {
     const lp = self.arch_state.qwen4.loop orelse return null;
     return if (lp.isActive()) lp else null;
@@ -756,6 +774,8 @@ pub fn forwardQwen4VerifyRows(
             }
             self.arch_state.qwen4.active_lora = vi.lora;
             defer self.arch_state.qwen4.active_lora = null;
+            const folded_bound = bindFoldedVisit(loop_rt, layer, vi);
+            defer if (folded_bound) restoreFoldedVisit(loop_rt, layer, vi);
 
             var group_projection = true;
             if (group_projection) {
@@ -1131,6 +1151,8 @@ pub fn forwardQwen4DecodeRows(
             }
             self.arch_state.qwen4.active_lora = vi.lora;
             defer self.arch_state.qwen4.active_lora = null;
+            const folded_bound = bindFoldedVisit(loop_rt, layer, vi);
+            defer if (folded_bound) restoreFoldedVisit(loop_rt, layer, vi);
 
             if (vi.pass == 0) if (layer.ple) |*pw| for (live, 0..) |*row, i| {
                 self.fwd_gen = row.generation;
@@ -1425,6 +1447,8 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
             }
             self.arch_state.qwen4.active_lora = vi.lora;
             defer self.arch_state.qwen4.active_lora = null;
+            const folded_bound = bindFoldedVisit(loop_rt, lw, vi);
+            defer if (folded_bound) restoreFoldedVisit(loop_rt, lw, vi);
 
             const entry: *SSMCacheEntry = if (vi.pass >= 1)
                 &qwen4_qsa_state.loopExtraOf(&entries[layer_idx]).?.extra_ssm[vi.pass - 1]

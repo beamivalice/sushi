@@ -120,7 +120,46 @@ pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, 
     const mt = qwen4_loop.readMetaFromDir(gpa, io, dir) catch return;
     const eff_depth: u32 = mt.effectiveDepth(config.loop.spec);
     const planned = eff_depth >= 2;
-    const resident = if (planned) (qwen4_loop.estimateResidentBytesFromDir(gpa, io, dir) catch 0) else 0;
+    var folded_rate_n: u32 = 0;
+    const resident = if (planned) blk_res: {
+        // Folded trunk (when present + verified header-only) bills entry/mixers + folded
+        // banks instead of every live LoRA; live estimate otherwise. Header-only probe
+        // uses the config-derived reps (STQ trunk packs) and never hashes the base pack.
+        const geom: qwen4_loop.Geometry = .{
+            .layers = config.num_hidden_layers,
+            .hidden_size = config.hidden_size,
+            .hc_count = config.hc_count,
+            .full_attention_interval = config.full_attention_interval,
+            .num_attention_heads = config.num_attention_heads,
+            .num_key_value_heads = config.num_key_value_heads,
+            .head_dim = config.head_dim,
+            .attn_output_gate = config.attn_output_gate,
+            .linear_num_key_heads = config.linear_num_key_heads,
+            .linear_key_head_dim = config.linear_key_head_dim,
+            .linear_num_value_heads = config.linear_num_value_heads,
+            .linear_value_head_dim = config.linear_value_head_dim,
+            .num_experts = config.num_experts,
+            .shared_expert_intermediate_size = config.shared_expert_intermediate_size,
+        };
+        const RepAll = struct {
+            fn rep(_: *anyopaque, lid: u32, tgt: qwen4_loop.Target) ?qwen4_loop.FoldedRep {
+                _ = lid;
+                return if (tgt == .moe_gate) .bf16 else if (tgt == .gdn_a or tgt == .gdn_b) .affine8 else .stq;
+            }
+        };
+        var dummy: u8 = 0;
+        if (qwen4_loop.foldedProjList(gpa, mt, geom, RepAll.rep, @ptrCast(&dummy))) |projs| {
+            defer gpa.free(projs);
+            if (qwen4_loop.probeFoldedTrunk(gpa, io, dir, mt, geom, projs)) |fp| {
+                folded_rate_n = fp.rate_n;
+                // entry+mixers estimate: live total minus live LoRA bytes is not header-derivable
+                // cheaply, so bill folded banks + 16 MiB entry/mixer allowance (loadForConfig
+                // stamps the exact resident after upload; probe only gates the budget).
+                break :blk_res fp.resident_bytes +| (16 << 20);
+            }
+        } else |_| {}
+        break :blk_res (qwen4_loop.estimateResidentBytesFromDir(gpa, io, dir) catch 0);
+    };
     config.loop.planned_active = planned;
     config.loop.probed = true;
     config.loop.depth = eff_depth;
@@ -132,6 +171,7 @@ pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, 
     config.loop.delta_rms_match = mt.delta_rms_match;
     config.loop.cd_omega = mt.effectiveCdOmega(config.loop.spec, eff_depth);
     config.loop.cd_ref = mt.effectiveCdRef(config.loop.spec);
+    config.loop.folded_rate_n = folded_rate_n;
     config.loop.w_dtype_tag = switch (mt.dtype) {
         .bfloat16 => 1,
         .float16 => 2,
