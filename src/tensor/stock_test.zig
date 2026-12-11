@@ -1085,6 +1085,66 @@ test "stock metallib: shared SIMD FC specs resolve valid parameters, reject OOB,
     qsplit_bk32[9] = .{ .name = "DV", .value = .{ .int = 64 } };
     try testing.expect(catalog.resolve("sushi_attn_qsa256_qsplit", &qsplit_ins, &.{ .float32, .float32 }, &qsplit_bk32, &res));
     try checkPso(&pso_batch, &res, min_narrow);
+    {
+        const checkQsplitTgMem = struct {
+            fn run(d: *const metal.Device, lib: metal.Library, r: *const catalog.Resolved, max_tg: usize) !void {
+                var fc_ints: [catalog.max_fc_ints]metal.IntConstant = undefined;
+                for (r.intSlice(), 0..) |ci, ii| fc_ints[ii] = .{ .index = ci.index, .value = ci.value };
+                var fc_flags: [catalog.max_fc_bools]metal.Flag = undefined;
+                for (r.flagSlice(), 0..) |fi, ii| fc_flags[ii] = .{ .index = fi.index, .value = fi.value };
+                var fn_z_buf: [256]u8 = undefined;
+                const fn_s = r.fnName();
+                @memcpy(fn_z_buf[0..fn_s.len], fn_s);
+                fn_z_buf[fn_s.len] = 0;
+                const pso = try d.pipelineOfConstants(lib, fn_z_buf[0..fn_s.len :0], fc_flags[0..r.n_flags], fc_ints[0..r.n_ints]);
+                defer pso.release();
+                try testing.expect(pso.max_threads >= 256);
+                try testing.expect(pso.static_tg_mem > 0 and pso.static_tg_mem <= max_tg);
+            }
+        }.run;
+
+        try testing.expect(catalog.resolve("sushi_attn_qsa256_qsplit", &qsplit_ins, &.{ .float32, .float32 }, &qsplit_ok, &res));
+        try checkQsplitTgMem(dev, l, &res, 8192);
+
+        const qsplit_dense_ins = [_]catalog.RuntimeInput{
+            .{ .name = "q", .dtype = .bfloat16 },
+            .{ .name = "scl", .dtype = .float32 },
+            .{ .name = "blocks", .dtype = .int32 },
+            .{ .name = "kq", .dtype = .bfloat16 },
+            .{ .name = "ksc", .dtype = .bfloat16 },
+            .{ .name = "kbi", .dtype = .bfloat16 },
+            .{ .name = "vq", .dtype = .bfloat16 },
+            .{ .name = "vsc", .dtype = .bfloat16 },
+            .{ .name = "vbi", .dtype = .bfloat16 },
+        };
+        var qsplit_dense_ok = qsplit_ok;
+        qsplit_dense_ok[7] = .{ .name = "QUANT", .value = .{ .int = 0 } };
+        try testing.expect(catalog.resolve("sushi_attn_qsa256_qsplit", &qsplit_dense_ins, &.{ .float32, .float32 }, &qsplit_dense_ok, &res));
+        try checkQsplitTgMem(dev, l, &res, 8192);
+
+        var qsplit_bk32_256 = qsplit_ok;
+        qsplit_bk32_256[3] = .{ .name = "BK", .value = .{ .int = 32 } };
+        try testing.expect(catalog.resolve("sushi_attn_qsa256_qsplit", &qsplit_ins, &.{ .float32, .float32 }, &qsplit_bk32_256, &res));
+        try checkQsplitTgMem(dev, l, &res, 16384);
+
+        const qsplit_slots_ins = comptime blk: {
+            var ins: [28]catalog.RuntimeInput = undefined;
+            ins[0..3].* = .{
+                .{ .name = "q", .dtype = .bfloat16 },
+                .{ .name = "scl", .dtype = .float32 },
+                .{ .name = "blocks", .dtype = .int32 },
+            };
+            const trip = [_][]const u8{ "kq", "ksc", "kbi", "vq", "vsc", "vbi" };
+            for (0..24) |i| {
+                const nm = std.fmt.comptimePrint("{s}{d}", .{ trip[i % 6], i / 6 });
+                ins[3 + i] = .{ .name = nm, .dtype = if (i % 3 == 0) .uint32 else .bfloat16 };
+            }
+            ins[27] = .{ .name = "meta", .dtype = .int32 };
+            break :blk ins;
+        };
+        try testing.expect(catalog.resolve("sushi_attn_qsa256_qsplit_slots", &qsplit_slots_ins, &.{ .float32, .float32 }, &qsplit_ok, &res));
+        try checkQsplitTgMem(dev, l, &res, 8192);
+    }
     for ([_][4]i32{ .{ 5, 64, 256, 256 }, .{ 8, 64, 320, 256 }, .{ 8, 64, 256, 264 }, .{ 8, 12, 256, 256 }, .{ 8, 64, 252, 256 } }) |bad| {
         const targs = [_]catalog.RuntimeTarg{
             .{ .name = "T", .value = .{ .dtype = .bfloat16 } },

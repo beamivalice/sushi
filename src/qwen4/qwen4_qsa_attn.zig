@@ -148,15 +148,15 @@ pub fn qsaAttnNSplitFor(seq_len: c_int, h_kv: c_int) c_int {
 pub var qsa_attn_simdgroups_override: ?c_int = null;
 
 /// Simdgroups per QSA split-K threadgroup: scale loader simdgroups inversely with grid size
-/// (`seq_len * h_kv * nsplit`) to keep total resident simdgroups around 512..768 on verify widths.
+/// (`seq_len * h_kv * nsplit`) so verify widths fit 4 resident 8 KiB threadgroups per 32 KiB core.
 pub fn qsaAttnSimdgroups(seq_len: c_int, h_kv: c_int, nsg: c_int, nsplit: c_int) c_int {
     const tgs = seq_len * h_kv * nsplit;
     const fallback: c_int = if (tgs <= 32)
         16
     else if (tgs <= 96)
-        8
-    else if (tgs <= 192)
         4
+    else if (tgs <= 192)
+        2
     else
         nsg;
     return @max(nsg, @min(qsa_attn_simdgroups_override orelse fallback, 32));
@@ -3608,13 +3608,14 @@ const test_request_end: usize = 1 << 20;
 test "qsa sparse attn: loader simdgroup ladder scales inversely with grid size and stays bit-exact" {
     defer qsa_attn_simdgroups_override = null;
     qsa_attn_simdgroups_override = null;
-    // h_kv=2, nsg=2, nsplit=16 -> tgs = 32 * S.
+    // h_kv=2, nsplit=16 -> tgs = 32 * S across nsg in {2, 1}.
     try std.testing.expectEqual(@as(c_int, 16), qsaAttnSimdgroups(1, 2, 2, 16));
-    try std.testing.expectEqual(@as(c_int, 8), qsaAttnSimdgroups(2, 2, 2, 16));
-    try std.testing.expectEqual(@as(c_int, 8), qsaAttnSimdgroups(3, 2, 2, 16));
-    try std.testing.expectEqual(@as(c_int, 4), qsaAttnSimdgroups(4, 2, 2, 16));
-    try std.testing.expectEqual(@as(c_int, 4), qsaAttnSimdgroups(6, 2, 2, 16));
+    try std.testing.expectEqual(@as(c_int, 4), qsaAttnSimdgroups(2, 2, 2, 16));
+    try std.testing.expectEqual(@as(c_int, 4), qsaAttnSimdgroups(3, 2, 2, 16));
+    try std.testing.expectEqual(@as(c_int, 2), qsaAttnSimdgroups(4, 2, 2, 16));
+    try std.testing.expectEqual(@as(c_int, 2), qsaAttnSimdgroups(6, 2, 2, 16));
     try std.testing.expectEqual(@as(c_int, 2), qsaAttnSimdgroups(8, 2, 2, 16));
+    try std.testing.expectEqual(@as(c_int, 1), qsaAttnSimdgroups(7, 2, 1, 16));
     // Floor at computing simdgroups (`nsg`).
     try std.testing.expectEqual(@as(c_int, 6), qsaAttnSimdgroups(4, 2, 6, 16));
 
