@@ -6823,9 +6823,10 @@ fn hcRmsSplit(sc: *Scope, mix: A, col: A, rss: A, norm_w: A, eps: A, L: usize, D
 /// Whether the fused one-launch pre-stage (`dsv41_hc_pre_all_nax`: mix+collapse+rms+split in one kernel, the
 /// `#854` up+mix epilogue port) serves: the NAX OS gate, the runtime catalog (metallib or JIT), and `hcFastOn`.
 pub fn hcPreAllNaxReady(iters: usize) bool {
-    if (!hcFastOn() or !nax_gate.qsaNaxOsOk()) return false;
+    if (!hcFastOn() or !nax_gate.verifyQmmNaxAvailable() or !nax_gate.qsaNaxOsOk()) return false;
     const catalog = @import("../metallib_catalog.zig");
     var r: catalog.Resolved = undefined;
+    if (!catalog.resolve("dsv41_hc_fn_split", &.{.{ .name = "fn", .dtype = .float32 }}, &.{.float16}, &.{}, &r)) return false;
     return catalog.resolve(
         "dsv41_hc_pre_all_nax",
         &.{
