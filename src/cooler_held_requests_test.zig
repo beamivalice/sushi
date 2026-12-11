@@ -953,6 +953,65 @@ test "cooler contract: a greedy request's thought closed by its budget says the 
     }.run);
 }
 
+test "cooler contract: commitForcedTokens past verify_max releases final_span_logits_fixed before a concurrent wide prefill finishes" {
+    try qwenTinyServed(struct {
+        fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
+            const a = testing.allocator;
+            const ld = try heldLoad(Q, dir);
+            var sv: Served = undefined;
+            try sv.init(ld, dir);
+            defer sv.deinit();
+            sv.sch.queue_cap = 3;
+            const scheduler = Served.scheduler;
+            const sch = &sv.sch;
+            defer sch.deinitCleanupQueueForTest();
+
+            var prompt_a: [40]u32 = undefined;
+            var prompt_b: [31]u32 = undefined;
+            var forced: [24]u32 = undefined;
+            for (&prompt_a, 0..) |*t, i| t.* = ids[(i * 3 + 1) % ids.len];
+            for (&prompt_b, 0..) |*t, i| t.* = ids[(i * 7 + 2) % ids.len];
+            for (&forced, 0..) |*t, i| t.* = ids[(i * 5 + 3) % ids.len];
+
+            const slot_a = try sch.submit(.{ .model = sv.entry, .prompt_ids = &prompt_a, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 48 });
+            defer sch.complete(slot_a);
+            _ = sch.pending.orderedRemove(0);
+            try scheduler.runPrefill(sch, slot_a);
+            try testing.expect(slot_a.error_code == null);
+            try sch.decoding.append(a, slot_a);
+            var active = [_]*scheduler.Slot{slot_a};
+            try scheduler.runDecodeTick(sch, &active);
+
+            // Request A fires a 24-token forced close (> verify_max, <= logits_rows) and leaves `pending.logits` alive.
+            const gen_a = slot_a.decodeState() orelse return error.MissingDecodeState;
+            const r = try gen_a.commitForcedTokens(a, &forced);
+            defer a.free(r.emitted);
+            try testing.expect(!r.stopped);
+            try testing.expect(gen_a.pending != null);
+            if (ld.xfm.arch_state.qwen4.plans) |p| {
+                if (p.final_span_logits_fixed) |fs| {
+                    try testing.expect(try mlx.engine.sole(fs));
+                }
+            }
+
+            // While `slot_a`'s pending logits are STILL live, two concurrent 31-token wide prefills finish cleanly
+            // (reproducing the req=94 forced close -> req=105 PlanEscape -> req=106 escaped-store panic sequence).
+            for (0..2) |_| {
+                const slot_w = try sch.submit(.{ .model = sv.entry, .prompt_ids = &prompt_b, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 8 });
+                defer sch.complete(slot_w);
+                _ = sch.pending.orderedRemove(0);
+                try scheduler.runPrefill(sch, slot_w);
+                try testing.expect(slot_w.error_code == null);
+                try testing.expect(slot_w.hasDecodeState());
+            }
+
+            // Request A still consumes its glued pending logits cleanly on its next decode step.
+            const tok = try gen_a.next(a);
+            try testing.expect(tok != null);
+        }
+    }.run);
+}
+
 test "cooler contract: an exact Cooler speculative request says its greedy tokens, over one row, past the verify edge and a chunk" {
     try eachLayout(struct {
         fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {

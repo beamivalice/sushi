@@ -742,8 +742,9 @@ pub fn sliceUpdate(base: *Tensor, update: *Tensor, start: []const c_int, stop: [
 /// Writes `t`'s pending slice update.
 pub fn settle(t: *Tensor) Error!void {
     const p = t.pending orelse return;
-    // An update from an execution's store that ended with it alive reads another execution's bytes.
+    // An update from or into an execution's store that ended with it alive reads/writes another execution's bytes.
     if (p.update.store.escaped) return core.refusing("a slice update owed from an arena store its execution left alive", error.PlanEscape);
+    if (t.store.escaped) return core.refusing("a slice update into an arena store its execution left alive", error.PlanEscape);
     // Off while the ops below read `t`; a write that fails leaves the update owed, for the next read to make.
     t.pending = null;
     errdefer t.pending = p;

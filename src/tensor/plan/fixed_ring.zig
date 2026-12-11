@@ -28,9 +28,16 @@ pub fn freeSlice(blocks: []?Arr) void {
 /// shape and dtype already cover `cap`. No-op when `cap <= 0`.
 pub fn ensureCap(slot: *?Arr, cap: c_int, dtype: mlx.mlx_dtype, s: mlx.mlx_stream) !void {
     if (cap <= 0) return;
-    if (slot.*) |b| {
+    const fits = if (slot.*) |b| blk: {
         const sh = mlx.getShape(b);
-        if (mlx.mlx_array_dtype(b) == dtype and sh.len == 2 and sh[1] == 1 and sh[0] >= cap) return;
+        break :blk mlx.mlx_array_dtype(b) == dtype and sh.len == 2 and sh[1] == 1 and sh[0] >= cap;
+    } else false;
+    if (fits) return;
+    if (plan.fixedWriteAction(mlx.engine.isStream(s), plan.arenaActive(), false, true) == .refuse_missing_in_arena) {
+        core.setRefusal("fixed_ring.ensureCap: fixed block missing or undersized during an arena execution");
+        return error.FixedBlocksHeld;
+    }
+    if (slot.*) |b| {
         _ = mlx.mlx_array_free(b);
         slot.* = null;
     }
@@ -45,8 +52,16 @@ pub fn ensureSlice(slots: []?Arr, cap: c_int, dtype: mlx.mlx_dtype, s: mlx.mlx_s
 /// Ensures `slot.*` holds a ring buffer with exact `shape` and `dtype`, reusing an existing owner when
 /// both already match.
 pub fn ensureShape(slot: *?Arr, shape: []const c_int, dtype: mlx.mlx_dtype, s: mlx.mlx_stream) !void {
+    const fits = if (slot.*) |b|
+        mlx.mlx_array_dtype(b) == dtype and std.mem.eql(c_int, mlx.getShape(b), shape)
+    else
+        false;
+    if (fits) return;
+    if (plan.fixedWriteAction(mlx.engine.isStream(s), plan.arenaActive(), false, true) == .refuse_missing_in_arena) {
+        core.setRefusal("fixed_ring.ensureShape: fixed block missing or mismatched during an arena execution");
+        return error.FixedBlocksHeld;
+    }
     if (slot.*) |b| {
-        if (mlx.mlx_array_dtype(b) == dtype and std.mem.eql(c_int, mlx.getShape(b), shape)) return;
         _ = mlx.mlx_array_free(b);
         slot.* = null;
     }
@@ -79,6 +94,15 @@ pub fn writeFixed(buf: *?Arr, value: Arr, full: []const c_int, s: mlx.mlx_stream
     const dt = mlx.mlx_array_dtype(value);
     try ensureShape(buf, full, dt, s);
     if (mlx.mlx_array_size(value) == 0) return;
+    const is_cooler = mlx.engine.isStream(s);
+    if (is_cooler and plan.arenaActive()) {
+        const b = buf.*.?;
+        const is_sole = !mlx.engine.isOurs(b) or try mlx.engine.sole(b);
+        if (plan.fixedWriteAction(true, true, true, is_sole) == .refuse_held) {
+            core.setRefusal("fixed_ring.writeFixed: fixed block is held by another live view during an arena execution");
+            return error.FixedBlocksHeld;
+        }
+    }
     const next = blk: {
         var up = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(up);
@@ -100,12 +124,32 @@ pub fn storeFixed(buf: *?Arr, value: Arr, cap_elems: c_int, s: mlx.mlx_stream) !
     const n: c_int = @intCast(n_usize);
     const target_cap = @max(cap_elems, n);
     const dt = mlx.mlx_array_dtype(value);
-    if (buf.*) |b| {
+    const is_cooler = mlx.engine.isStream(s);
+    const arena_on = plan.arenaActive();
+    const fits = if (buf.*) |b| blk: {
         const bsh = mlx.getShape(b);
-        if (mlx.mlx_array_dtype(b) != dt or bsh.len != 2 or bsh[1] != 1 or bsh[0] < target_cap) {
-            _ = mlx.mlx_array_free(b);
-            buf.* = null;
-        }
+        break :blk mlx.mlx_array_dtype(b) == dt and bsh.len == 2 and bsh[1] == 1 and bsh[0] >= target_cap;
+    } else false;
+    const is_sole = if (fits and n > 0 and is_cooler and arena_on) blk: {
+        const b = buf.*.?;
+        break :blk !mlx.engine.isOurs(b) or try mlx.engine.sole(b);
+    } else true;
+    switch (plan.fixedWriteAction(is_cooler, arena_on, fits, is_sole)) {
+        .refuse_missing_in_arena => {
+            core.setRefusal("fixed_ring.storeFixed: fixed block missing or undersized during an arena execution");
+            return error.FixedBlocksHeld;
+        },
+        .refuse_held => {
+            core.setRefusal("fixed_ring.storeFixed: fixed block is held by another live view during an arena execution");
+            return error.FixedBlocksHeld;
+        },
+        .allocate => {
+            if (buf.*) |b| {
+                _ = mlx.mlx_array_free(b);
+                buf.* = null;
+            }
+        },
+        .in_place => {},
     }
     const actual_cap = if (buf.*) |b| mlx.getShape(b)[0] else target_cap;
     if (n == 0) {
@@ -150,7 +194,7 @@ pub fn pickSoleSlice(blocks: []?Arr, turn_ptr: *usize, s: mlx.mlx_stream) !usize
                 return idx;
             }
         }
-        if (core.poolGate() == .open) {
+        if (plan.fixedRingAllowsNull(core.poolGate() == .open, plan.arenaActive(), true)) {
             for (0..n) |off| {
                 const idx = (first + off) % n;
                 if (blocks[idx] == null) {
@@ -168,11 +212,11 @@ pub fn pickSoleSlice(blocks: []?Arr, turn_ptr: *usize, s: mlx.mlx_stream) !usize
 /// Picks a sole slot from a rotating 2-slot pair, preferring `turn_ptr.*` and falling back to
 /// `turn_ptr.* ^ 1` when another view retains the preferred slot. When `refuse_when_held` is true,
 /// refuses with `error.FixedBlocksHeld` if no sole slot is available (and skips `null` slots while the
-/// Cooler pool is sealed).
+/// Cooler pool is sealed or a transient D97 arena is active).
 pub fn pickSolePair(blocks: *[2]?Arr, turn_ptr: *u1, s: mlx.mlx_stream, refuse_when_held: bool) !u1 {
     const first = turn_ptr.*;
     if (mlx.engine.isStream(s)) {
-        const allow_null = core.poolGate() == .open or !refuse_when_held;
+        const allow_null = plan.fixedRingAllowsNull(core.poolGate() == .open, plan.arenaActive(), refuse_when_held);
         for ([2]u1{ first, first ^ 1 }) |idx| {
             const b = blocks[idx] orelse {
                 if (!allow_null) continue;
@@ -184,7 +228,7 @@ pub fn pickSolePair(blocks: *[2]?Arr, turn_ptr: *u1, s: mlx.mlx_stream, refuse_w
                 return idx;
             }
         }
-        if (refuse_when_held) return error.FixedBlocksHeld;
+        if (refuse_when_held or plan.arenaActive()) return error.FixedBlocksHeld;
     }
     turn_ptr.* = first ^ 1;
     return first;
@@ -448,4 +492,123 @@ test "fixed_ring: writeFixed, storeFixed, keepPair, keepOne validate shapes, pre
         try mlx.check(mlx.mlx_array_eval(a2));
         try t.expectEqualSlices(f32, &v2_data, mlx.mlx_array_data_float32(a2).?[0..6]);
     }
+}
+
+test "fixed_ring: writeFixed, storeFixed, keepOne, ensureCap, ensureShape refuse held or missing slots inside active arena without PlanEscape or poisoning" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const s = mlx.engine.stream();
+    const eng_was = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer mlx.engine.enabled = eng_was;
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    const page: u64 = 1 << 20;
+    try core.arenaFor(.{ .g = page, .h = page });
+    defer core.arenaRelease() catch {};
+
+    var single: ?Arr = null;
+    defer freeOne(&single);
+    var shape_slot: ?Arr = null;
+    defer freeOne(&shape_slot);
+    var partial_bank: [2]?Arr = .{ null, null };
+    defer freeSlice(&partial_bank);
+    {
+        const w = core.widePhase();
+        defer w.end();
+        try ensureCap(&single, 8, .float32, s);
+        try ensureShape(&shape_slot, &.{ 2, 2 }, .float32, s);
+        try ensureCap(&partial_bank[0], 8, .float32, s);
+    }
+    const single_ptr0 = mlx.engine.storePointer(single.?);
+    const shape_ptr0 = mlx.engine.storePointer(shape_slot.?);
+
+    // Pin external views on `single`, `shape_slot`, and `partial_bank[0]`.
+    var held_single = mlx.mlx_array_new();
+    defer if (held_single.ctx != null) {
+        _ = mlx.mlx_array_free(held_single);
+    };
+    var held_shape = mlx.mlx_array_new();
+    defer if (held_shape.ctx != null) {
+        _ = mlx.mlx_array_free(held_shape);
+    };
+    var held_bank0 = mlx.mlx_array_new();
+    defer if (held_bank0.ctx != null) {
+        _ = mlx.mlx_array_free(held_bank0);
+    };
+    try mlx.check(mlx.mlx_slice(&held_single, single.?, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 4, 1 }, 2, &[_]c_int{ 1, 1 }, 2, s));
+    try mlx.check(mlx.mlx_slice(&held_shape, shape_slot.?, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 1, 2 }, 2, &[_]c_int{ 1, 1 }, 2, s));
+    try mlx.check(mlx.mlx_slice(&held_bank0, partial_bank[0].?, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 4, 1 }, 2, &[_]c_int{ 1, 1 }, 2, s));
+
+    // Inside an active wide arena (even with an open pool gate), every held / missing / undersized /
+    // mismatched fixed-ring write MUST refuse with `FixedBlocksHeld` WITHOUT mutating owners or
+    // escaping any transient arena store (`endWide()` must succeed with 0 escaped stores!).
+    {
+        try core.beginWide();
+        errdefer core.abortWide();
+        {
+            const vals = [_]f32{ 10, 20, 30, 40 };
+            var src = try mlx.newData(&vals, &[_]c_int{ 2, 2 }, .float32);
+            defer _ = mlx.mlx_array_free(src);
+
+            try t.expectError(error.FixedBlocksHeld, keepOne(&single, &src, 4, s));
+            try t.expectError(error.FixedBlocksHeld, storeFixed(&single, src, 4, s));
+            try t.expectError(error.FixedBlocksHeld, writeFixed(&shape_slot, src, &.{ 2, 2 }, s));
+
+            // Null, undersized, and dtype-mismatched slots must refuse without clobbering existing owners.
+            var empty_slot: ?Arr = null;
+            defer freeOne(&empty_slot);
+            try t.expectError(error.FixedBlocksHeld, ensureCap(&empty_slot, 8, .float32, s));
+            try t.expect(empty_slot == null);
+            try t.expectError(error.FixedBlocksHeld, ensureShape(&empty_slot, &.{ 2, 2 }, .float32, s));
+            try t.expect(empty_slot == null);
+            try t.expectError(error.FixedBlocksHeld, ensureCap(&single, 16, .float32, s));
+            try t.expectError(error.FixedBlocksHeld, ensureCap(&single, 4, .bfloat16, s));
+            try t.expectError(error.FixedBlocksHeld, ensureShape(&shape_slot, &.{ 4, 2 }, .float32, s));
+            try t.expectError(error.FixedBlocksHeld, storeFixed(&empty_slot, src, 4, s));
+            try t.expect(empty_slot == null);
+            try t.expectError(error.FixedBlocksHeld, storeFixed(&single, src, 16, s));
+
+            // Even with an open pool gate, pickSoleSlice / pickSolePair must never select null slots inside an arena.
+            var bank_turn: usize = 0;
+            var pair_turn: u1 = 0;
+            try t.expectError(error.FixedBlocksHeld, pickSoleSlice(&partial_bank, &bank_turn, s));
+            try t.expectError(error.FixedBlocksHeld, pickSolePair(&partial_bank, &pair_turn, s, false));
+            try t.expect(partial_bank[1] == null);
+
+            // Backing owners are completely intact (never replaced by transient arena stores).
+            try t.expectEqual(single_ptr0, mlx.engine.storePointer(single.?));
+            try t.expectEqual(shape_ptr0, mlx.engine.storePointer(shape_slot.?));
+            _ = core.takeRefusal();
+        }
+        try core.endWide();
+    }
+
+    // Release the held views and verify the next wide execution writes in place cleanly (no poison / no panic).
+    _ = mlx.mlx_array_free(held_single);
+    held_single = .{ .ctx = null };
+    _ = mlx.mlx_array_free(held_shape);
+    held_shape = .{ .ctx = null };
+    _ = mlx.mlx_array_free(held_bank0);
+    held_bank0 = .{ .ctx = null };
+
+    const vals2 = [_]f32{ 5, 6, 7, 8 };
+    const out_view = blk: {
+        try core.beginWide();
+        errdefer core.abortWide();
+        var src2 = try mlx.newData(&vals2, &[_]c_int{ 2, 2 }, .float32);
+        errdefer _ = mlx.mlx_array_free(src2);
+        try writeFixed(&shape_slot, src2, &.{ 2, 2 }, s);
+        try keepOne(&single, &src2, 4, s);
+        try core.endWide();
+        break :blk src2;
+    };
+    defer _ = mlx.mlx_array_free(out_view);
+    try t.expectEqual(single_ptr0, mlx.engine.storePointer(single.?));
+    try t.expectEqual(shape_ptr0, mlx.engine.storePointer(shape_slot.?));
+    try mlx.check(mlx.mlx_array_eval(out_view));
+    try t.expectEqualSlices(f32, &vals2, mlx.mlx_array_data_float32(out_view).?[0..4]);
+    try mlx.check(mlx.mlx_array_eval(shape_slot.?));
+    try t.expectEqualSlices(f32, &vals2, mlx.mlx_array_data_float32(shape_slot.?).?[0..4]);
 }

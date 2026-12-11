@@ -770,7 +770,7 @@ pub fn gemmInputs(groups: usize, rows: usize, win: c_int) !GemmInputs {
     }
     const ring = &gemm_cache[host_side.making()];
     for (ring.entries) |e| if (e) |hit| if (std.meta.eql(hit.key, key)) return hit.inputs;
-    if (host_side.dry()) return error.CacheFillDry;
+    if (host_side.dry() or host_side.arenaActive()) return error.CacheFillDry;
     const made = try buildGemmInputs(groups, rows, win);
     const at = ring.next;
     if (ring.entries[at]) |old| for ([_]mlx.mlx_array{ old.inputs.slots, old.inputs.tab.starts, old.inputs.tab.nlives }) |a| {

@@ -31,14 +31,35 @@ fn ci(v: usize) c_int {
 /// already holds a compatible `shape` / dtype ring buffer (zero allocation inside forward!).
 pub fn writeFixedAt(slot: *?Arr, src: Arr, row0: usize, shape: []const c_int, s: api.Stream) !void {
     const dt = api.dtype(src);
-    if (slot.*) |b| if (api.dtype(b) != dt or !std.mem.eql(c_int, api.getShape(b), shape)) {
-        api.free(b);
-        slot.* = null;
-    };
-    if (slot.* == null) {
-        const owned = if (api.isStream(s)) api.engine.widePhase() else null;
-        defer if (owned) |w| w.end();
-        slot.* = (try mlx_pages.ringBuffer(shape, dt, s)).array;
+    const is_cooler = api.isStream(s);
+    const arena_on = plan.arenaActive();
+    const fits = if (slot.*) |b|
+        api.dtype(b) == dt and std.mem.eql(c_int, api.getShape(b), shape)
+    else
+        false;
+    const is_sole = if (fits and is_cooler and arena_on) blk: {
+        const b = slot.*.?;
+        break :blk !api.engine.isOurs(b) or try api.engine.sole(b);
+    } else true;
+    switch (plan.fixedWriteAction(is_cooler, arena_on, fits, is_sole)) {
+        .refuse_missing_in_arena => {
+            api.engine.setRefusal("step5_store.writeFixedAt: fixed block missing or mismatched during an arena execution");
+            return error.FixedBlocksHeld;
+        },
+        .refuse_held => {
+            api.engine.setRefusal("step5_store.writeFixedAt: fixed block is held by another live view during an arena execution");
+            return error.FixedBlocksHeld;
+        },
+        .allocate => {
+            if (slot.*) |b| {
+                api.free(b);
+                slot.* = null;
+            }
+            const owned = if (is_cooler) api.engine.widePhase() else null;
+            defer if (owned) |w| w.end();
+            slot.* = (try mlx_pages.ringBuffer(shape, dt, s)).array;
+        },
+        .in_place => {},
     }
     const src_sh = api.getShape(src);
     if (src_sh.len != shape.len) return error.Step5PointMismatch;

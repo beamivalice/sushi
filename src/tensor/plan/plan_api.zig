@@ -70,6 +70,33 @@ pub fn arenaActive() bool {
     return session.mode == .narrow or session.mode == .wide;
 }
 
+/// Decision for writing into a persistent fixed-ring owner slot (`fixed_ring.writeFixed` / `storeFixed` /
+/// `step5_store.writeFixedAt`): while executing inside a transient D97 arena on a Cooler stream, a fixed ring
+/// owner MUST neither allocate/reallocate onto the transient arena nor silently CoW a non-sole block onto it
+/// (both would outlive `endNarrow`/`endWide`, trigger `error.PlanEscape`, and leave the slot permanently poisoned
+/// with `store.escaped = true`).
+pub const FixedWriteAction = enum {
+    in_place,
+    allocate,
+    refuse_held,
+    refuse_missing_in_arena,
+};
+
+pub fn fixedWriteAction(cooler_stream: bool, arena_active: bool, has_matching_buf: bool, is_sole: bool) FixedWriteAction {
+    if (!has_matching_buf) {
+        return if (cooler_stream and arena_active) .refuse_missing_in_arena else .allocate;
+    }
+    if (cooler_stream and arena_active and !is_sole) return .refuse_held;
+    return .in_place;
+}
+
+/// Whether fixed-ring slot selection may pick an unallocated (`null`) slot to materialize on demand.
+/// Never allowed while a transient D97 arena is active on a Cooler stream (even if the pool gate is open).
+pub fn fixedRingAllowsNull(pool_open: bool, arena_active: bool, refuse_when_held: bool) bool {
+    if (arena_active) return false;
+    return pool_open or !refuse_when_held;
+}
+
 /// A structure branch that data decides: `real` during serving/wide/real-record, and the driver's value in dry probes.
 pub fn choose(comptime src: std.builtin.SourceLocation, comptime T: type, real: T) T {
     if (session.mode != .dry) return real;
@@ -921,4 +948,32 @@ test "sample_arena.joinedSampleCap clamps to logits_rows, joined, sample_rows_ma
 
     try t.expectEqual(sample_arena.token_slots, sample_arena.joinedSampleCap(64, 64, 64, 64));
     try t.expectEqual(sample_arena.token_slots, sample_arena.joinedSampleCap(64, 64, 0, 64));
+}
+
+test "fixedWriteAction and fixedRingAllowsNull refuse held or missing fixed slots inside active arenas without blocking pool or MLX paths" {
+    const t = std.testing;
+    // Active Cooler arena: matching + sole writes in place; held refuses without CoW; missing/mismatched refuses without arena alloc.
+    try t.expectEqual(FixedWriteAction.in_place, fixedWriteAction(true, true, true, true));
+    try t.expectEqual(FixedWriteAction.refuse_held, fixedWriteAction(true, true, true, false));
+    try t.expectEqual(FixedWriteAction.refuse_missing_in_arena, fixedWriteAction(true, true, false, true));
+    try t.expectEqual(FixedWriteAction.refuse_missing_in_arena, fixedWriteAction(true, true, false, false));
+
+    // Outside arena on Cooler stream (pool/dry/off) or on MLX stream: missing allocates, matching writes in place (CoW allowed off-arena).
+    for ([_][2]bool{ .{ true, false }, .{ false, true }, .{ false, false } }) |env| {
+        try t.expectEqual(FixedWriteAction.allocate, fixedWriteAction(env[0], env[1], false, true));
+        try t.expectEqual(FixedWriteAction.allocate, fixedWriteAction(env[0], env[1], false, false));
+        try t.expectEqual(FixedWriteAction.in_place, fixedWriteAction(env[0], env[1], true, true));
+        try t.expectEqual(FixedWriteAction.in_place, fixedWriteAction(env[0], env[1], true, false));
+    }
+
+    // Null-slot materialization is unconditionally forbidden under an active arena even when pool gate is open.
+    try t.expect(!fixedRingAllowsNull(true, true, false));
+    try t.expect(!fixedRingAllowsNull(true, true, true));
+    try t.expect(!fixedRingAllowsNull(false, true, false));
+    try t.expect(!fixedRingAllowsNull(false, true, true));
+    // Off-arena preserves sealed-pool refusal when refuse_when_held=true and allows allocation when pool is open.
+    try t.expect(fixedRingAllowsNull(true, false, true));
+    try t.expect(fixedRingAllowsNull(true, false, false));
+    try t.expect(fixedRingAllowsNull(false, false, false));
+    try t.expect(!fixedRingAllowsNull(false, false, true));
 }

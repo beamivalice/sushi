@@ -1214,12 +1214,12 @@ pub const PrefillJob = struct {
                 a.* = .{ .ctx = null };
             }
         }
-        // Slice to the last position when the span is longer than one token,
-        // so downstream sampling/grammar paths see the classic shape.
-        const logits = if (tail_len == 1) raw_logits else blk: {
+        // Slice to the last position when the returned logits span more than one row,
+        // copying into a decode-sized fixed ring so wide/final-span logits buffers release immediately.
+        const lshape = mlx.getShape(raw_logits);
+        const logits = if (tail_len == 1 or lshape[1] == 1) raw_logits else blk: {
             defer _ = mlx.mlx_array_free(raw_logits);
             held = .{ .ctx = null };
-            const lshape = mlx.getShape(raw_logits);
             const glue = try arch_cooler.beginGlue(xfm);
             errdefer glue.abort();
             var sliced = mlx.mlx_array_new();

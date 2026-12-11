@@ -43,6 +43,7 @@ pub const DtypeCastCache = struct {
 pub fn constTableAs(table: mlx.mlx_array, want: mlx.mlx_dtype, cache: *DtypeCastCache, s: mlx.mlx_stream) !mlx.mlx_array {
     if (mlx.mlx_array_dtype(table) == want) return table;
     if (cache.arr.ctx != null and cache.dtype == want) return cache.arr;
+    if (mlx.engine.isStream(s) and mlx.engine.planActive()) return error.CacheFillDry;
     cache.deinit();
     var cast = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(cast);
@@ -74,20 +75,21 @@ var decode_prof_enabled: ?bool = null;
 var standin_ones: ?mlx.mlx_array = null;
 pub fn standinOnes(shape: []const c_int, s: mlx.mlx_stream) !mlx.mlx_array {
     if (standin_ones) |a| {
-        if (std.mem.eql(c_int, mlx.getShape(a), shape)) {
+        if (std.mem.eql(c_int, mlx.getShape(a), shape) and mlx.engine.isOurs(a) == mlx.engine.isStream(s)) {
             var r = mlx.mlx_array_new();
             errdefer _ = mlx.mlx_array_free(r);
             try mlx.check(mlx.mlx_array_set(&r, a));
             return r;
         }
-        _ = mlx.mlx_array_free(a);
     }
     var a = mlx.mlx_array_new();
     {
         errdefer _ = mlx.mlx_array_free(a);
         try mlx.check(mlx.mlx_ones(&a, shape.ptr, @intCast(shape.len), .bfloat16, s));
+        if (mlx.engine.isStream(s) and mlx.engine.planActive()) return a;
         try mlx.check(mlx.mlx_array_eval(a));
     }
+    if (standin_ones) |old| _ = mlx.mlx_array_free(old);
     standin_ones = a;
     var r = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(r);
@@ -360,4 +362,50 @@ test "diagEnvValueOn: absent, empty or 0 is off" {
     try testing.expectEqual(false, diagEnvValueOn(""));
     try testing.expectEqual(true, diagEnvValueOn("1"));
     try testing.expectEqual(true, diagEnvValueOn("on"));
+}
+
+test "constTableAs and standinOnes never capture arena stores under planActive" {
+    try mlx.requireGpu();
+    const core = @import("tensor/core.zig");
+    const was = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer @import("test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    const page: u64 = 1 << 20;
+    try core.arenaFor(.{ .g = page, .h = page });
+    defer core.arenaRelease() catch {};
+
+    const mvals = [_]f32{ 1.25, 1.0, 0.75, 0.5 };
+    const table = blk: {
+        const w = core.widePhase();
+        defer w.end();
+        break :blk try mlx.newData(&mvals, &[_]c_int{4}, .float32);
+    };
+    defer _ = mlx.mlx_array_free(table);
+
+    var cache: DtypeCastCache = .{};
+    defer cache.deinit();
+    const prev_standin = standin_ones;
+    standin_ones = null;
+    defer {
+        if (standin_ones) |a| _ = mlx.mlx_array_free(a);
+        standin_ones = prev_standin;
+    }
+
+    try core.beginNarrow();
+    errdefer core.abortNarrow();
+    // Cache miss in constTableAs refuses with CacheFillDry instead of capturing an arena store in cache.arr.
+    try testing.expectError(error.CacheFillDry, constTableAs(table, .bfloat16, &cache, s));
+    try testing.expect(cache.arr.ctx == null);
+    // standinOnes returns a transient owned tensor on miss without populating global `standin_ones`.
+    {
+        const ones = try standinOnes(&.{ 2, 3 }, s);
+        defer _ = mlx.mlx_array_free(ones);
+        try testing.expect(mlx.engine.isOurs(ones));
+        try testing.expect(standin_ones == null);
+    }
+    try core.endNarrow();
 }

@@ -717,6 +717,12 @@ test "arena: a store alive when its narrow execution ends escapes, and a read of
     core.release(owner);
     try t.expectError(error.PlanEscape, ops.settle(owed));
     core.release(owed);
+    // A write owed INTO an escaped destination store is likewise refused by settle instead of panicking in bindOut.
+    const fresh_src = try core.fromHost(std.mem.sliceAsBytes(&zeros), .float32, &.{8});
+    const owed_dst = try ops.sliceUpdate(kept.?, fresh_src, &.{0}, &.{8});
+    core.release(fresh_src);
+    try t.expectError(error.PlanEscape, ops.settle(owed_dst));
+    core.release(owed_dst);
     // The arena does not go while the escaped store is alive.
     try t.expectError(error.TensorUnsupported, core.arenaRelease());
     core.release(kept.?);
@@ -3948,6 +3954,41 @@ test "SideCache.put refuses arena-active modes so D97 arena stores never escape 
     const kept = try cache.put(0, 7, mlx.mlx_array_new_int(7));
     try t.expect(kept.ctx != null);
     try t.expectEqual(kept.ctx, cache.get(0, 7).?.ctx);
+}
+
+test "exl3 linear.gemmInputs refuses arena-active cache miss without GemmScope and allows GemmScope inside wide arena" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const exl3 = @import("sushi_exl3");
+    const was = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer {
+        exl3.linear.dropGemmInputs(1);
+        mlx.engine.enabled = was;
+    }
+    const es = mlx.engine.stream();
+    const scope = mlx.engine.enter(es);
+    defer scope.end();
+
+    const page: u64 = 1 << 20;
+    try core.arenaFor(.{ .g = page, .h = page });
+    defer core.arenaRelease() catch {};
+
+    exl3.linear.dropGemmInputs(1);
+    {
+        try core.beginWide();
+        errdefer core.abortWide();
+        try t.expect(core.arenaActive());
+        try t.expectError(error.CacheFillDry, exl3.linear.gemmInputs(2, 919, 32));
+        // With an open GemmScope, arena-backed inputs are freed on scope.end() before endWide() so zero stores escape.
+        {
+            const gs = try exl3.linear.GemmScope.begin();
+            defer gs.end();
+            const made = try exl3.linear.gemmInputs(2, 919, 32);
+            try t.expect(mlx.engine.isOurs(made.slots));
+        }
+        try core.endWide();
+    }
 }
 
 test "core: wrapMappedAliasedFillable borrows bound arena tail MTLBuffer without duplicate Metal allocation or UAF" {
