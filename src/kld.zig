@@ -965,7 +965,7 @@ fn printMassBuckets(allocator: std.mem.Allocator, out: *Out, label: []const u8, 
     var line: std.Io.Writer.Allocating = .init(allocator);
     defer line.deinit();
     try writeMassBucketLine(&line.writer, label, b);
-    out.print("{s}", .{line.written()});
+    if (!out.silent) fixture_mod.writeAllFd(1, line.written()) catch {};
 }
 
 pub const CompareSummary = struct {

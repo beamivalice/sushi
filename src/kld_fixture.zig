@@ -2219,6 +2219,7 @@ fn scoreRowScalarRef(teacher: []const f32, model: []const f32, token: u32) !RowS
         .top1 = candidate_top == token,
         .cosine_similarity = cosine_similarity,
         .cosine_loss = 1.0 - cosine_similarity,
+        .teacher_top_mass = refTopMass(teacher, TOP_MASS_K),
     };
 }
 
@@ -2320,6 +2321,7 @@ test "kld_fixture: expNegF64x4, scoreRow, and rowNllAndEntropy match scalar acro
                 try t.expectApproxEqAbs(want_score.nll, got_score.nll, 1e-12);
                 try t.expectApproxEqAbs(want_score.cosine_similarity, got_score.cosine_similarity, 1e-12);
                 try t.expectApproxEqAbs(want_score.cosine_loss, got_score.cosine_loss, 1e-12);
+                try t.expectApproxEqAbs(want_score.teacher_top_mass, got_score.teacher_top_mass, 1e-12);
             } else {
                 try t.expectError(error.ZeroNorm, scoreRow(teacher, model, tok));
             }
