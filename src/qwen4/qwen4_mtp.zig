@@ -608,7 +608,6 @@ fn prepareTruncatedPooled(pooled: mlx.mlx_array, keep: c_int, ratio: c_int, s: m
     };
     try mlx.check(mlx.mlx_slice(&view, pooled, &start, 3, &stop, 3, &strides, 3, s));
     const owned = try materializedOwnedCopy(s, view);
-    errdefer _ = mlx.mlx_array_free(owned);
     _ = mlx.mlx_array_free(view);
     view = .{ .ctx = null };
     return owned;
@@ -1433,9 +1432,8 @@ test "qwen4 MTP head: pooled-bank clamp slices once and matches truncatePooled" 
         try mlx.check(mlx.mlx_array_set(&ref, pooled));
         try truncatePooled(&ref, keep, ratio, s, true);
         if (want_blocks >= blocks) {
-            // No block drops: a detach keeps the whole bank.
+            // No block drops: a detach keeps the whole bank with exact value parity.
             try std.testing.expectEqual(blocks, gsh[1]);
-            continue;
         }
         var diff = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(diff);

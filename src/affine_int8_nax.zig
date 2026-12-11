@@ -78,21 +78,37 @@ pub const GatherFloors = struct {
     min_avg: usize = GATHER_MIN_AVG_ROWS,
 };
 pub var gather_floors_override: ?GatherFloors = null;
-var gather_floors_env: ?GatherFloors = null;
+/// Atomically cached `(min_total << 32) | min_avg` parsed from `SUSHI_MOE_NAX_GATHER_MIN_ROWS` (0 = uncached).
+var gather_floors_env_packed: std.atomic.Value(u64) = .init(0);
+
+/// Parses `SUSHI_MOE_NAX_GATHER_MIN_ROWS` into sorted-gather row floors.
+/// Only strictly positive values `< 64` lower the floors for the decode band; `0`, invalid,
+/// negative, overflowing, or `>= 64` values keep the tested prefill-safe defaults (`64`, `16`).
+pub fn parseGatherFloors(raw_opt: ?[]const u8) GatherFloors {
+    var floors = GatherFloors{};
+    const raw = raw_opt orelse return floors;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    const v = std.fmt.parseInt(usize, trimmed, 10) catch return floors;
+    if (v > 0 and v < 64) {
+        floors.min_total = v;
+        floors.min_avg = @min(floors.min_avg, @max(@divTrunc(v, 8), 1));
+    }
+    return floors;
+}
 
 fn gatherFloors() GatherFloors {
     if (gather_floors_override) |f| return f;
-    if (gather_floors_env) |f| return f;
-    var floors = GatherFloors{};
-    if (std.c.getenv("SUSHI_MOE_NAX_GATHER_MIN_ROWS")) |raw| {
-        const v = std.fmt.parseInt(usize, std.mem.sliceTo(raw, 0), 10) catch 0;
-        // Only LOWER the floors for the decode band, never raise them past the tested prefill widths.
-        if (v > 0 and v < 64) {
-            floors.min_total = v;
-            floors.min_avg = @min(floors.min_avg, @max(@divTrunc(v, 8), 1));
-        }
+    const cached = gather_floors_env_packed.load(.acquire);
+    if (cached != 0) {
+        return .{
+            .min_total = @intCast(cached >> 32),
+            .min_avg = @intCast(cached & 0xffff_ffff),
+        };
     }
-    gather_floors_env = floors;
+    const raw: ?[]const u8 = if (std.c.getenv("SUSHI_MOE_NAX_GATHER_MIN_ROWS")) |p| std.mem.sliceTo(p, 0) else null;
+    const floors = parseGatherFloors(raw);
+    const packed_val: u64 = (@as(u64, @intCast(floors.min_total)) << 32) | @as(u64, @intCast(floors.min_avg));
+    gather_floors_env_packed.store(packed_val, .release);
     return floors;
 }
 
@@ -2360,6 +2376,20 @@ test "affine_int8_nax: sorted-gather row floors (#1678 decode band) gate takesGa
     try testing.expect(takesGather(128, 64, 4, 64, true)); // C=16 verify band
     try testing.expect(takesGather(512, 64, 8, 128, true)); // C=64
     try testing.expect(!takesGather(512, 64, 3, 64, true)); // bits outside `covers`
+
+    // Env parsing: defaults preserved on null/0/negative/invalid/overflow/>=64; lowers cleanly on 1..63.
+    const def = GatherFloors{};
+    try testing.expectEqual(def, parseGatherFloors(null));
+    try testing.expectEqual(def, parseGatherFloors(""));
+    try testing.expectEqual(def, parseGatherFloors("0"));
+    try testing.expectEqual(def, parseGatherFloors("-16"));
+    try testing.expectEqual(def, parseGatherFloors("abc"));
+    try testing.expectEqual(def, parseGatherFloors("64"));
+    try testing.expectEqual(def, parseGatherFloors("99999999999999999999999999"));
+    try testing.expectEqual(GatherFloors{ .min_total = 1, .min_avg = 1 }, parseGatherFloors("1"));
+    try testing.expectEqual(GatherFloors{ .min_total = 16, .min_avg = 2 }, parseGatherFloors(" 16\n"));
+    try testing.expectEqual(GatherFloors{ .min_total = 32, .min_avg = 4 }, parseGatherFloors("32"));
+    try testing.expectEqual(GatherFloors{ .min_total = 63, .min_avg = 7 }, parseGatherFloors("63"));
 }
 
 test "affine_int8_nax: decode-band sorted gather (rows=128, experts=64) matches stock gather_qmm" {
