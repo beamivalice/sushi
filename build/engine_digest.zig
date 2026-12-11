@@ -6,7 +6,7 @@
 //! while ANY edit to shared engine/kernel/billing/arena code or the target arch invalidates the digest.
 //!
 //! Fail-closed invariant:
-//! - Every `.zig`, `.metal`, `.h`, and `.c` file under `src/` is hashed BY DEFAULT unless it is a test/fixture
+//! - Every `.zig`, `.metal`, `.h`, `.c`, and `.json` file under `src/` is hashed BY DEFAULT unless it is a test/fixture
 //!   file or matches the explicitly audited non-engine allowlist below.
 //! - Any future engine file added under `src/` is automatically included without touching this file.
 //! - Arch folders (`src/<arch>/` containing `arch.zig`, plus `src/kernels/<arch>/`) are discovered dynamically

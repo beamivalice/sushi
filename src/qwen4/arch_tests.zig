@@ -53,5 +53,6 @@ pub const tests = .{
 pub const host_tests = .{
     @import("qwen4_bill_test.zig"),
     @import("qwen4_chat.zig"),
+    @import("qwen4_hc_pick.zig"),
     @import("qwen4_loop.zig"),
 };

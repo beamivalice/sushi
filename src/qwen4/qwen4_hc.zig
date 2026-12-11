@@ -1,6 +1,7 @@
 //! Flash-Next hyper-connections and the n-gram PLE table.
 
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
+const hc_d8_pick = @import("qwen4_hc_pick.zig");
 const hc_d8_builtin = @import("builtin");
 const hc_d8_device = @import("sushi_device");
 const hc_d8_metal = @import("../metal.zig");
@@ -2104,23 +2105,7 @@ pub const HC_FUSED8_U_SOURCE =
 
 pub const HcFusedKey = struct { cooler: bool = false, hc: c_int, h: c_int, r: c_int, inj: c_int, wr: c_int, bits: u32, gs: u32, dtype: mlx.mlx_dtype, rows: c_int };
 
-pub const HcD8Variant = enum(u1) {
-    unroll_full = 0,
-    unroll_disable = 1,
-
-    pub fn label(self: HcD8Variant) []const u8 {
-        return switch (self) {
-            .unroll_full => "unroll-full",
-            .unroll_disable => "unroll-disable",
-        };
-    }
-
-    pub fn fromLabel(s: []const u8) ?HcD8Variant {
-        if (std.mem.eql(u8, s, "unroll-full")) return .unroll_full;
-        if (std.mem.eql(u8, s, "unroll-disable")) return .unroll_disable;
-        return null;
-    }
-};
+pub const HcD8Variant = hc_d8_pick.HcD8Variant;
 
 pub var hc_fused_kernels: [3]?mlx.mlx_fast_metal_kernel = .{ null, null, null };
 pub var hc_fused8_kernels: [3]?mlx.mlx_fast_metal_kernel = .{ null, null, null };
@@ -2255,11 +2240,7 @@ pub var hc_fused_slots: [2][HC_FUSED_MAX_ROWS + 1][2][2]?HcFusedSlot = @splat(@s
 
 var hc_d8_mu: std.c.pthread_mutex_t = .{};
 var hc_d8_pick_cursor: usize = 0;
-var hc_d8_tmp_seq: usize = 0;
 
-extern "c" fn flock(fd: c_int, operation: c_int) c_int;
-const hc_d8_flock_ex: c_int = 2;
-const hc_d8_shipped_picks_json = @embedFile("qwen4_hc_picks.json");
 const hc_d8_cooler_pipelines = @import("../arch/cooler_pipelines.zig");
 
 fn hcD8EngineDigest() []const u8 {
@@ -2276,11 +2257,12 @@ const HcD8PickKey = struct {
     rows_per: c_int,
 };
 
-const HcD8PsoCaps = struct { full: usize, nu: usize };
+const HcD8PsoCaps = hc_d8_pick.HcD8PsoCaps;
 
 const HcD8PickSlot = struct {
     key: HcD8PickKey,
     variant: HcD8Variant,
+    authoritative: bool = true,
 };
 
 const hc_d8_max_pick_slots: usize = 64;
@@ -2345,51 +2327,6 @@ fn hcD8DeviceRegistryId(dev: *const hc_d8_metal.Device) u64 {
     return dev.registryId();
 }
 
-fn hcD8JsonObj(v: std.json.Value) ?std.json.ObjectMap {
-    return switch (v) {
-        .object => |o| o,
-        else => null,
-    };
-}
-
-fn hcD8JsonStr(v: std.json.Value) ?[]const u8 {
-    return switch (v) {
-        .string => |s| s,
-        else => null,
-    };
-}
-
-fn hcD8JsonArr(v: std.json.Value) ?[]const std.json.Value {
-    return switch (v) {
-        .array => |a| a.items,
-        else => null,
-    };
-}
-
-fn hcD8JsonU64(v: std.json.Value) ?u64 {
-    return switch (v) {
-        .integer => |i| std.math.cast(u64, i),
-        .string => |s| std.fmt.parseInt(u64, s, 10) catch null,
-        else => null,
-    };
-}
-
-fn hcD8JsonU32(v: std.json.Value) ?u32 {
-    return switch (v) {
-        .integer => |i| std.math.cast(u32, i),
-        else => null,
-    };
-}
-
-fn hcD8JsonUsize(v: std.json.Value) ?usize {
-    return switch (v) {
-        .integer => |i| std.math.cast(usize, i),
-        else => null,
-    };
-}
-
-/// Pure JSON reader for `metal-xray` v1 pick tables. Returns `null` on any malformed shape,
-/// unknown winner arm, mismatched device identity, or mismatched PSO `max_threads_per_tg` — never guesses.
 pub fn readHcD8PickFromJson(
     a: std.mem.Allocator,
     json_bytes: []const u8,
@@ -2400,76 +2337,21 @@ pub fn readHcD8PickFromJson(
     want_nu_max_threads: ?usize,
     require_registry_id: bool,
 ) ?HcD8Variant {
-    const parsed = std.json.parseFromSlice(std.json.Value, a, json_bytes, .{}) catch return null;
-    defer parsed.deinit();
-    const root_val = parsed.value;
-    const root = hcD8JsonObj(root_val) orelse return null;
-    const picks_val = root.get("picks") orelse return null;
-    const picks = hcD8JsonObj(picks_val) orelse return null;
-
-    var best_variant: ?HcD8Variant = null;
-    var best_recorded_at: u64 = 0;
-    var found_any = false;
-
-    var it = picks.iterator();
-    while (it.next()) |entry| {
-        const rec_val = entry.value_ptr.*;
-        const rec = hcD8JsonObj(rec_val) orelse continue;
-        const id_val = rec.get("id") orelse continue;
-        const id_str = hcD8JsonStr(id_val) orelse continue;
-        if (!std.mem.eql(u8, id_str, want_id)) continue;
-
-        const winner_val = rec.get("winner") orelse continue;
-        const winner_str = hcD8JsonStr(winner_val) orelse continue;
-        const variant = HcD8Variant.fromLabel(winner_str) orelse continue;
-
-        const ident_val = rec.get("identity") orelse continue;
-        const ident = hcD8JsonObj(ident_val) orelse continue;
-        if (require_registry_id) {
-            const reg_val = ident.get("registry_id") orelse continue;
-            const reg_id = hcD8JsonU64(reg_val) orelse continue;
-            if (reg_id == 0 or reg_id != want_registry_id) continue;
-            if (ident.get("engine_digest")) |ed_val| {
-                const ed_str = hcD8JsonStr(ed_val) orelse continue;
-                if (!std.mem.eql(u8, ed_str, hcD8EngineDigest())) continue;
-            }
-        } else {
-            const gen_val = ident.get("apple_gpu_generation") orelse continue;
-            const rec_gen = hcD8JsonU32(gen_val) orelse continue;
-            if (want_generation == 0 or rec_gen != want_generation) continue;
-        }
-
-        const vars_val = rec.get("variants") orelse continue;
-        const vars = hcD8JsonArr(vars_val) orelse continue;
-        var cap_full: ?usize = null;
-        var cap_nu: ?usize = null;
-        for (vars) |vv| {
-            const vo = hcD8JsonObj(vv) orelse continue;
-            const lbl = hcD8JsonStr(vo.get("label") orelse continue) orelse continue;
-            const cap = hcD8JsonUsize(vo.get("max_threads_per_tg") orelse continue) orelse continue;
-            if (std.mem.eql(u8, lbl, "unroll-full")) cap_full = cap;
-            if (std.mem.eql(u8, lbl, "unroll-disable")) cap_nu = cap;
-        }
-        if (cap_full == null or cap_nu == null) continue;
-        if (want_full_max_threads) |wf| if (cap_full.? != wf) continue;
-        if (want_nu_max_threads) |wn| if (cap_nu.? != wn) continue;
-
-        const rec_at: u64 = if (rec.get("recorded_at")) |rv| (hcD8JsonU64(rv) orelse 0) else 0;
-        if (!found_any or rec_at >= best_recorded_at) {
-            best_variant = variant;
-            best_recorded_at = rec_at;
-            found_any = true;
-        }
-    }
-    return best_variant;
+    return hc_d8_pick.readPickFromJson(
+        a,
+        json_bytes,
+        want_id,
+        want_registry_id,
+        want_generation,
+        hcD8EngineDigest(),
+        want_full_max_threads,
+        want_nu_max_threads,
+        require_registry_id,
+    );
 }
 
 fn formatHcD8PickId(buf: []u8, hidden: c_int, r: c_int, gs: c_int, inj: c_int, dtype: mlx.mlx_dtype, rows_per: c_int) ![]const u8 {
-    if (hidden == 2048 and r == 256 and gs == 64 and inj == 1 and dtype == .bfloat16) {
-        return std.fmt.bufPrint(buf, "sushi_hc_read_d8.rows{d}", .{rows_per});
-    }
-    const dt_name = if (dtype == .float16) "f16" else "bf16";
-    return std.fmt.bufPrint(buf, "sushi_hc_read_d8.h{d}_r{d}_gs{d}_inj{d}_{s}.rows{d}", .{ hidden, r, gs, inj, dt_name, rows_per });
+    return hc_d8_pick.formatPickId(buf, hidden, r, gs, inj, dtype == .float16, rows_per);
 }
 
 fn hcD8CatalogDtype(dtype: mlx.mlx_dtype) ?hc_d8_catalog.Dtype {
@@ -2480,7 +2362,8 @@ fn hcD8CatalogDtype(dtype: mlx.mlx_dtype) ?hc_d8_catalog.Dtype {
     };
 }
 
-fn queryHcD8CoolerPsoCaps(
+fn queryHcD8CoolerPsoCap(
+    variant: HcD8Variant,
     hidden: c_int,
     r: c_int,
     gs: c_int,
@@ -2488,7 +2371,7 @@ fn queryHcD8CoolerPsoCaps(
     dtype: mlx.mlx_dtype,
     rows_per: c_int,
     nrows: c_int,
-) !HcD8PsoCaps {
+) !usize {
     const cat_dt = hcD8CatalogDtype(dtype) orelse return error.MetalKernelBadDtype;
     const d8_in = [_]hc_d8_catalog.RuntimeInput{
         .{ .name = "xn_in", .dtype = cat_dt },
@@ -2507,35 +2390,39 @@ fn queryHcD8CoolerPsoCaps(
         .{ .name = "ROWS", .value = .{ .int = rows_per } },
         .{ .name = "NROWS", .value = .{ .int = nrows } },
     };
-    var res_full: hc_d8_catalog.Resolved = .{};
-    var res_nu: hc_d8_catalog.Resolved = .{};
-    if (!hc_d8_catalog.resolve("sushi_hc_read_d8", &d8_in, &d8_out, &targs, &res_full)) return error.MetalKernelCompileFailed;
-    if (!hc_d8_catalog.resolve("sushi_hc_read_d8_nu", &d8_in, &d8_out, &targs, &res_nu)) return error.MetalKernelCompileFailed;
+    var res: hc_d8_catalog.Resolved = .{};
+    const kname = if (variant == .unroll_disable) "sushi_hc_read_d8_nu" else "sushi_hc_read_d8";
+    if (!hc_d8_catalog.resolve(kname, &d8_in, &d8_out, &targs, &res)) return error.MetalKernelCompileFailed;
 
     const dev = try hc_d8_metal.device();
     const lib = try hc_d8_stock.lib(dev);
-    var fn_full_buf: [256]u8 = undefined;
-    const fn_full_s = res_full.fnName();
-    if (fn_full_s.len >= fn_full_buf.len) return error.NameTooLong;
-    @memcpy(fn_full_buf[0..fn_full_s.len], fn_full_s);
-    fn_full_buf[fn_full_s.len] = 0;
-    const fn_full_z: [:0]const u8 = fn_full_buf[0..fn_full_s.len :0];
-    var ints_full: [hc_d8_catalog.max_fc_ints]hc_d8_metal.IntConstant = undefined;
-    for (res_full.intSlice(), 0..) |ci, i| ints_full[i] = .{ .index = ci.index, .value = ci.value };
-    const p_full = try dev.pipelineOfConstants(lib, fn_full_z, &.{}, ints_full[0..res_full.n_ints]);
-    defer p_full.release();
+    var fn_buf: [256]u8 = undefined;
+    const fn_s = res.fnName();
+    if (fn_s.len >= fn_buf.len) return error.NameTooLong;
+    @memcpy(fn_buf[0..fn_s.len], fn_s);
+    fn_buf[fn_s.len] = 0;
+    const fn_z: [:0]const u8 = fn_buf[0..fn_s.len :0];
+    var ints: [hc_d8_catalog.max_fc_ints]hc_d8_metal.IntConstant = undefined;
+    for (res.intSlice(), 0..) |ci, i| ints[i] = .{ .index = ci.index, .value = ci.value };
+    const p = try dev.pipelineOfConstants(lib, fn_z, &.{}, ints[0..res.n_ints]);
+    defer p.release();
+    return p.max_threads;
+}
 
-    var fn_nu_buf: [256]u8 = undefined;
-    const fn_nu_s = res_nu.fnName();
-    if (fn_nu_s.len >= fn_nu_buf.len) return error.NameTooLong;
-    @memcpy(fn_nu_buf[0..fn_nu_s.len], fn_nu_s);
-    fn_nu_buf[fn_nu_s.len] = 0;
-    const fn_nu_z: [:0]const u8 = fn_nu_buf[0..fn_nu_s.len :0];
-    var ints_nu: [hc_d8_catalog.max_fc_ints]hc_d8_metal.IntConstant = undefined;
-    for (res_nu.intSlice(), 0..) |ci, i| ints_nu[i] = .{ .index = ci.index, .value = ci.value };
-    const p_nu = try dev.pipelineOfConstants(lib, fn_nu_z, &.{}, ints_nu[0..res_nu.n_ints]);
-    defer p_nu.release();
-    return .{ .full = p_full.max_threads, .nu = p_nu.max_threads };
+fn queryHcD8CoolerPsoCaps(
+    hidden: c_int,
+    r: c_int,
+    gs: c_int,
+    inj: c_int,
+    dtype: mlx.mlx_dtype,
+    rows_per: c_int,
+    nrows: c_int,
+    has_user_cache: bool,
+) !HcD8PsoCaps {
+    const full = try queryHcD8CoolerPsoCap(.unroll_full, hidden, r, gs, inj, dtype, rows_per, nrows);
+    if (hc_d8_pick.shouldSkipNuProbe(full, has_user_cache)) return .{ .full = full, .nu = full };
+    const nu = try queryHcD8CoolerPsoCap(.unroll_disable, hidden, r, gs, inj, dtype, rows_per, nrows);
+    return .{ .full = full, .nu = nu };
 }
 
 fn warmHcD8CoolerPso(
@@ -2548,7 +2435,7 @@ fn warmHcD8CoolerPso(
     rows_per: c_int,
     nrows: c_int,
 ) !void {
-    if (hc_d8_core.dryNoPipeline() or hc_d8_stock.noting != null) return;
+    if (hc_d8_core.sealed or hc_d8_core.dryNoPipeline() or hc_d8_stock.noting != null) return;
     const cat_dt = hcD8CatalogDtype(dtype) orelse return;
     const d8_in = [_]hc_d8_catalog.RuntimeInput{
         .{ .name = "xn_in", .dtype = cat_dt },
@@ -2575,180 +2462,6 @@ fn warmHcD8CoolerPso(
     _ = try hc_d8_stock.kernelConstantsMade(res.fnName(), res.hashKey(), &.{}, ints[0..res.n_ints]);
 }
 
-fn resolveHcD8UserCachePath(buf: *[std.fs.max_path_bytes]u8) ?[]const u8 {
-    if (hc_d8_test_cache_path) |p| return p;
-    if (comptime hc_d8_builtin.is_test) return null;
-    if (std.c.getenv("METAL_XRAY_PICK_CACHE")) |raw| {
-        const s = std.mem.span(raw);
-        if (s.len > 0 and s.len <= buf.len) {
-            @memcpy(buf[0..s.len], s);
-            return buf[0..s.len];
-        }
-    }
-    const home = io_util_mod.homeDir() orelse return null;
-    return std.fmt.bufPrint(buf, "{s}/.sushi/cache/qwen4_hc_picks.json", .{home}) catch null;
-}
-
-fn writeEscapedJsonStr(out: *std.ArrayList(u8), a: std.mem.Allocator, s: []const u8) !void {
-    try out.append(a, '"');
-    for (s) |ch| {
-        switch (ch) {
-            '"' => try out.appendSlice(a, "\\\""),
-            '\\' => try out.appendSlice(a, "\\\\"),
-            '\n' => try out.appendSlice(a, "\\n"),
-            '\r' => try out.appendSlice(a, "\\r"),
-            '\t' => try out.appendSlice(a, "\\t"),
-            else => {
-                if (ch < 0x20) {
-                    var esc: [6]u8 = undefined;
-                    const slice = std.fmt.bufPrint(&esc, "\\u{x:0>4}", .{ch}) catch unreachable;
-                    try out.appendSlice(a, slice);
-                } else {
-                    try out.append(a, ch);
-                }
-            },
-        }
-    }
-    try out.append(a, '"');
-}
-
-fn writeJsonVal(out: *std.ArrayList(u8), a: std.mem.Allocator, v: std.json.Value) !void {
-    switch (v) {
-        .null => try out.appendSlice(a, "null"),
-        .bool => |b| try out.appendSlice(a, if (b) "true" else "false"),
-        .integer => |i| {
-            var nb: [32]u8 = undefined;
-            const s = std.fmt.bufPrint(&nb, "{d}", .{i}) catch unreachable;
-            try out.appendSlice(a, s);
-        },
-        .float => |f| {
-            if (!std.math.isFinite(f)) {
-                try out.appendSlice(a, "null");
-            } else {
-                const s = try std.fmt.allocPrint(a, "{e}", .{f});
-                defer a.free(s);
-                try out.appendSlice(a, s);
-            }
-        },
-        .number_string => |ns| try out.appendSlice(a, ns),
-        .string => |s| try writeEscapedJsonStr(out, a, s),
-        .array => |arr| {
-            try out.append(a, '[');
-            for (arr.items, 0..) |item, idx| {
-                if (idx > 0) try out.append(a, ',');
-                try writeJsonVal(out, a, item);
-            }
-            try out.append(a, ']');
-        },
-        .object => |obj| {
-            try out.append(a, '{');
-            var it = obj.iterator();
-            var first = true;
-            while (it.next()) |e| {
-                if (!first) try out.append(a, ',');
-                first = false;
-                try writeEscapedJsonStr(out, a, e.key_ptr.*);
-                try out.append(a, ':');
-                try writeJsonVal(out, a, e.value_ptr.*);
-            }
-            try out.append(a, '}');
-        },
-    }
-}
-
-fn recordHcD8PickToCache(
-    cache_path: []const u8,
-    id_str: []const u8,
-    reg_id: u64,
-    gen: u32,
-    winner: HcD8Variant,
-    full_cap: usize,
-    nu_cap: usize,
-    full_ns: u64,
-    nu_ns: u64,
-) void {
-    const a = std.heap.c_allocator;
-    const io = std.Io.Threaded.global_single_threaded.io();
-    if (std.fs.path.dirname(cache_path)) |parent| {
-        io_util_mod.makeDirPath(io, parent) catch return;
-    }
-    var lock_buf: [std.fs.max_path_bytes + 8]u8 = undefined;
-    const lock_path = std.fmt.bufPrint(&lock_buf, "{s}.lock", .{cache_path}) catch return;
-    const lock_file = std.Io.Dir.cwd().createFile(io, lock_path, .{ .truncate = false }) catch return;
-    defer lock_file.close(io);
-    while (true) {
-        if (flock(lock_file.handle, hc_d8_flock_ex) == 0) break;
-        if (std.c._errno().* != @backingInt(std.c.E.INTR)) return;
-    }
-
-    var key_hash = std.crypto.hash.sha2.Sha256.init(.{});
-    key_hash.update("sushi-cooler-pick-v1:");
-    key_hash.update(id_str);
-    var rb: [8]u8 = undefined;
-    std.mem.writeInt(u64, &rb, reg_id, .little);
-    key_hash.update(&rb);
-    var digest: [32]u8 = undefined;
-    key_hash.final(&digest);
-    const cache_key = std.fmt.bytesToHex(digest, .lower);
-
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(a);
-    out.appendSlice(a, "{\n \"version\": 1,\n \"picks\": {\n") catch return;
-
-    var wrote_existing = false;
-    const existing_bytes: ?[]u8 = std.Io.Dir.cwd().readFileAlloc(io, cache_path, a, .limited(16 << 20)) catch null;
-    defer if (existing_bytes) |eb| a.free(eb);
-    if (existing_bytes) |eb| {
-        if (std.json.parseFromSlice(std.json.Value, a, eb, .{})) |parsed| {
-            defer parsed.deinit();
-            const root_val = parsed.value;
-            if (hcD8JsonObj(root_val)) |root| {
-                if (root.get("picks")) |pv| {
-                    if (hcD8JsonObj(pv)) |picks_obj| {
-                        var it = picks_obj.iterator();
-                        while (it.next()) |e| {
-                            if (std.mem.eql(u8, e.key_ptr.*, &cache_key)) continue;
-                            if (hcD8JsonObj(e.value_ptr.*)) |ro| {
-                                if (ro.get("id")) |iv| if (hcD8JsonStr(iv)) |is| if (std.mem.eql(u8, is, id_str)) {
-                                    if (ro.get("identity")) |idv| if (hcD8JsonObj(idv)) |ido| {
-                                        if (ido.get("registry_id")) |rv| if (hcD8JsonU64(rv)) |rid| if (rid == reg_id) continue;
-                                    };
-                                };
-                            }
-                            if (wrote_existing) out.appendSlice(a, ",\n") catch return;
-                            out.appendSlice(a, "  ") catch return;
-                            writeEscapedJsonStr(&out, a, e.key_ptr.*) catch return;
-                            out.appendSlice(a, ": ") catch return;
-                            writeJsonVal(&out, a, e.value_ptr.*) catch return;
-                            wrote_existing = true;
-                        }
-                    }
-                }
-            }
-        } else |_| {}
-    }
-
-    if (wrote_existing) out.appendSlice(a, ",\n") catch return;
-    const full_us: f64 = @as(f64, @floatFromInt(full_ns)) / 1000.0;
-    const nu_us: f64 = @as(f64, @floatFromInt(nu_ns)) / 1000.0;
-    const now_s = io_util_mod.nowSecs(io);
-    const entry_json = std.fmt.allocPrint(
-        a,
-        "  \"{s}\": {{\"id\": \"{s}\", \"winner\": \"{s}\", \"identity\": {{\"registry_id\": \"{d}\", \"apple_gpu_generation\": {d}, \"engine_digest\": \"{s}\"}}, \"variants\": [{{\"label\": \"unroll-full\", \"max_threads_per_tg\": {d}, \"median_us\": {d:.3}}}, {{\"label\": \"unroll-disable\", \"max_threads_per_tg\": {d}, \"median_us\": {d:.3}}}], \"recorded_at\": {d}}}\n }}\n}}\n",
-        .{ &cache_key, id_str, winner.label(), reg_id, gen, hcD8EngineDigest(), full_cap, full_us, nu_cap, nu_us, now_s },
-    ) catch return;
-    defer a.free(entry_json);
-    out.appendSlice(a, entry_json) catch return;
-
-    const seq = @atomicRmw(usize, &hc_d8_tmp_seq, .Add, 1, .monotonic);
-    var tmp_buf: [std.fs.max_path_bytes + 48]u8 = undefined;
-    const tmp_path = std.fmt.bufPrint(&tmp_buf, "{s}.{d}.{d}.tmp", .{ cache_path, std.c.getpid(), seq }) catch return;
-    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp_path, .data = out.items }) catch return;
-    std.Io.Dir.cwd().rename(tmp_path, std.Io.Dir.cwd(), cache_path, io) catch {
-        std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
-    };
-}
-
 fn readHcD8Pick(
     s: mlx.mlx_stream,
     hidden: c_int,
@@ -2757,6 +2470,8 @@ fn readHcD8Pick(
     inj: c_int,
     dtype: mlx.mlx_dtype,
     rows_per: c_int,
+    test_cache_path: ?[]const u8,
+    use_shipped_in_test: bool,
     out_caps: *?HcD8PsoCaps,
 ) ?HcD8Variant {
     const reg_id = hc_d8_metal.rawRegistryId() orelse return null;
@@ -2765,28 +2480,30 @@ fn readHcD8Pick(
     var id_buf: [128]u8 = undefined;
     const want_id = formatHcD8PickId(&id_buf, hidden, r, gs, inj, dtype, rows_per) catch return null;
 
-    const can_query_pso = mlx.engine.isStream(s) and !hc_d8_core.dryNoPipeline() and hc_d8_stock.noting == null;
+    const a = std.heap.c_allocator;
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const user_bytes: ?[]u8 = if (hc_d8_pick.resolveUserCachePath(&path_buf, test_cache_path)) |cache_path| blk: {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        break :blk std.Io.Dir.cwd().readFileAlloc(io, cache_path, a, .limited(16 << 20)) catch null;
+    } else null;
+    defer if (user_bytes) |ub| a.free(ub);
+
+    const can_query_pso = mlx.engine.isStream(s) and !hc_d8_core.sealed and !hc_d8_core.dryNoPipeline() and hc_d8_stock.noting == null;
     const caps: ?HcD8PsoCaps = if (can_query_pso)
-        (queryHcD8CoolerPsoCaps(hidden, r, gs, inj, dtype, rows_per, rows_per) catch null)
+        (queryHcD8CoolerPsoCaps(hidden, r, gs, inj, dtype, rows_per, rows_per, user_bytes != null) catch null)
     else
         null;
     out_caps.* = caps;
     const want_full = if (caps) |c| c.full else null;
     const want_nu = if (caps) |c| c.nu else null;
 
-    const a = std.heap.c_allocator;
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    if (resolveHcD8UserCachePath(&path_buf)) |cache_path| {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        if (std.Io.Dir.cwd().readFileAlloc(io, cache_path, a, .limited(16 << 20))) |bytes| {
-            defer a.free(bytes);
-            if (readHcD8PickFromJson(a, bytes, want_id, reg_id, gen, want_full, want_nu, true)) |v| return v;
-        } else |_| {}
+    if (user_bytes) |bytes| {
+        if (readHcD8PickFromJson(a, bytes, want_id, reg_id, gen, want_full, want_nu, true)) |v| return v;
     }
 
-    const allow_shipped = if (comptime hc_d8_builtin.is_test) hc_d8_use_shipped_in_test else true;
+    const allow_shipped = if (comptime hc_d8_builtin.is_test) use_shipped_in_test else true;
     if (allow_shipped) {
-        if (readHcD8PickFromJson(a, hc_d8_shipped_picks_json, want_id, reg_id, gen, want_full, want_nu, false)) |v| return v;
+        if (readHcD8PickFromJson(a, hc_d8_pick.shipped_picks_json, want_id, reg_id, gen, want_full, want_nu, false)) |v| return v;
     }
     return null;
 }
@@ -2823,11 +2540,12 @@ fn probeAndRecordHcD8Variant(
     dtype: mlx.mlx_dtype,
     rows_per: c_int,
     known_caps: ?HcD8PsoCaps,
+    test_cache_path: ?[]const u8,
 ) !HcD8Variant {
-    if (!mlx.engine.isStream(s) or hc_d8_plan_api.planned() or hc_d8_stock.noting != null or hc_d8_core.dryOn() or hc_d8_core.dryNoPipeline()) {
-        return .unroll_full;
+    if (!mlx.engine.isStream(s) or hc_d8_plan_api.planned() or hc_d8_stock.noting != null or hc_d8_core.sealed or hc_d8_core.dryOn() or hc_d8_core.dryNoPipeline()) {
+        return hc_d8_pick.staticFallback(known_caps);
     }
-    const caps_now = known_caps orelse (queryHcD8CoolerPsoCaps(hidden, r, gs, inj, dtype, rows_per, rows_per) catch null);
+    const caps_now = known_caps orelse (queryHcD8CoolerPsoCaps(hidden, r, gs, inj, dtype, rows_per, rows_per, true) catch null);
     if (caps_now) |c| {
         if (c.full >= c.nu) return .unroll_full;
     }
@@ -2970,16 +2688,16 @@ fn probeAndRecordHcD8Variant(
     std.mem.sort(u64, &samples_nu, {}, std.sort.asc(u64));
     const med_full = (samples_full[2] + samples_full[3]) / 2;
     const med_nu = (samples_nu[2] + samples_nu[3]) / 2;
-    const winner: HcD8Variant = if (med_nu *| 100 < med_full *| 93) .unroll_disable else .unroll_full;
+    const winner = hc_d8_pick.decideWinner(med_full, med_nu);
 
     // 3. Persist to user/test pick.json when a cache path is active and PSO caps are known.
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    if (resolveHcD8UserCachePath(&path_buf)) |cache_path| {
+    if (hc_d8_pick.resolveUserCachePath(&path_buf, test_cache_path)) |cache_path| {
         if (caps_now) |c| {
             if (hc_d8_metal.rawRegistryId()) |reg_id| {
                 var id_buf: [128]u8 = undefined;
                 if (formatHcD8PickId(&id_buf, hidden, r, gs, inj, dtype, rows_per)) |id_str| {
-                    recordHcD8PickToCache(cache_path, id_str, reg_id, hc_d8_device.current().generation, winner, c.full, c.nu, med_full, med_nu);
+                    hc_d8_pick.recordPickToCache(cache_path, id_str, reg_id, hc_d8_device.current().generation, hcD8EngineDigest(), winner, c.full, c.nu, med_full, med_nu);
                 } else |_| {}
             }
         }
@@ -3008,48 +2726,68 @@ fn chooseHcFused8DVariantImpl(
         .dtype = dtype,
         .rows_per = rows_per,
     };
-    {
+    const test_cache_path, const use_shipped_in_test = blk_snap: {
         _ = std.c.pthread_mutex_lock(&hc_d8_mu);
         defer _ = std.c.pthread_mutex_unlock(&hc_d8_mu);
         if (hc_d8_forced_variant) |forced| return forced;
         for (hc_d8_picks) |entry_opt| {
             if (entry_opt) |entry| {
-                if (std.meta.eql(entry.key, pkey)) return entry.variant;
+                if (std.meta.eql(entry.key, pkey) and (entry.authoritative or !allow_live_probe)) {
+                    return entry.variant;
+                }
             }
         }
-    }
+        break :blk_snap .{ hc_d8_test_cache_path, hc_d8_use_shipped_in_test };
+    };
 
     var caps: ?HcD8PsoCaps = null;
-    const chosen: HcD8Variant = if (readHcD8Pick(s, hidden, r, gs, inj, dtype, rows_per, &caps)) |cached|
-        cached
+    var authoritative = true;
+    const chosen: HcD8Variant = if (readHcD8Pick(s, hidden, r, gs, inj, dtype, rows_per, test_cache_path, use_shipped_in_test, &caps)) |cached| blk_cached: {
+        if (pkey.cooler and caps == null) {
+            if (hc_d8_core.sealed or hc_d8_core.dryNoPipeline() or hc_d8_stock.noting != null) return cached;
+            authoritative = false;
+        }
+        break :blk_cached cached;
+    } else if (caps != null and caps.?.full >= caps.?.nu)
+        .unroll_full
     else if (!allow_live_probe) blk_static: {
-        if (caps) |c| {
-            if (c.full < 512 and c.nu > c.full) break :blk_static .unroll_disable;
-        }
-        break :blk_static .unroll_full;
+        const fb = hc_d8_pick.staticFallback(caps);
+        if (hc_d8_core.sealed or hc_d8_core.dryNoPipeline() or hc_d8_stock.noting != null) return fb;
+        authoritative = false;
+        break :blk_static fb;
     } else blk_probe: {
-        if (!mlx.engine.isStream(s) or hc_d8_plan_api.planned() or hc_d8_stock.noting != null or hc_d8_core.dryOn() or hc_d8_core.dryNoPipeline()) {
-            return .unroll_full;
+        if (!mlx.engine.isStream(s) or hc_d8_plan_api.planned() or hc_d8_stock.noting != null or hc_d8_core.sealed or hc_d8_core.dryOn() or hc_d8_core.dryNoPipeline()) {
+            return hc_d8_pick.staticFallback(caps);
         }
-        if (caps) |c| {
-            if (c.full >= c.nu) break :blk_probe .unroll_full;
-        }
-        break :blk_probe try probeAndRecordHcD8Variant(s, hidden, r, gs, inj, dtype, rows_per, caps);
+        break :blk_probe try probeAndRecordHcD8Variant(s, hidden, r, gs, inj, dtype, rows_per, caps, test_cache_path);
     };
 
     {
         _ = std.c.pthread_mutex_lock(&hc_d8_mu);
         defer _ = std.c.pthread_mutex_unlock(&hc_d8_mu);
+        if (hc_d8_forced_variant) |forced| return forced;
+        for (&hc_d8_picks) |*slot| {
+            if (slot.*) |*existing| {
+                if (std.meta.eql(existing.key, pkey)) {
+                    if (!authoritative and existing.authoritative) return existing.variant;
+                    const changed = existing.variant != chosen;
+                    existing.variant = chosen;
+                    existing.authoritative = authoritative;
+                    if (changed) clearHcFusedSlotsLocked();
+                    return chosen;
+                }
+            }
+        }
         var stored = false;
         for (&hc_d8_picks) |*slot| {
             if (slot.* == null) {
-                slot.* = .{ .key = pkey, .variant = chosen };
+                slot.* = .{ .key = pkey, .variant = chosen, .authoritative = authoritative };
                 stored = true;
                 break;
             }
         }
         if (!stored) {
-            hc_d8_picks[hc_d8_pick_cursor % hc_d8_max_pick_slots] = .{ .key = pkey, .variant = chosen };
+            hc_d8_picks[hc_d8_pick_cursor % hc_d8_max_pick_slots] = .{ .key = pkey, .variant = chosen, .authoritative = authoritative };
             hc_d8_pick_cursor +%= 1;
         }
     }
@@ -3068,6 +2806,46 @@ pub fn chooseHcFused8DVariant(
     return chooseHcFused8DVariantImpl(s, hidden, r, gs, inj, dtype, rows_per, true);
 }
 
+const HcD8SettleShape = struct {
+    r: c_int,
+    gs: c_int,
+    dt: mlx.mlx_dtype,
+    inj: c_int,
+};
+
+fn collectHcD8SettleShape(
+    xfm: *const Trunk,
+    hc: c_int,
+    hidden: c_int,
+    hw: *const HcWeights,
+    shapes: *[16]HcD8SettleShape,
+    n_shapes: *usize,
+) void {
+    if (hw.down_w.ctx == null or hw.up_w.ctx == null or hw.norm_w.ctx == null or hw.down_s.ctx == null or hw.down_b.ctx == null or hw.up_s.ctx == null or hw.up_b.ctx == null) return;
+    if (hw.inject != .absent and hw.inject_flat.ctx == null) return;
+    const dsh = mlx.getShape(hw.down_w);
+    if (dsh.len != 2) return;
+    const r: c_int = dsh[0];
+    const dqp = fusedQuant(xfm, hw) orelse return;
+    const gs: c_int = @intCast(dqp.group_size);
+    if (!hcFused8Eligible(hc, hidden, r, dqp.bits, gs)) return;
+    const norm_dt = mlx.mlx_array_dtype(hw.norm_w);
+    if (norm_dt != .bfloat16 and norm_dt != .float16) return;
+    const item: HcD8SettleShape = .{
+        .r = r,
+        .gs = gs,
+        .dt = norm_dt,
+        .inj = @intFromBool(hw.inject_flat.ctx != null),
+    };
+    for (shapes[0..n_shapes.*]) |existing| {
+        if (std.meta.eql(existing, item)) return;
+    }
+    if (n_shapes.* < shapes.len) {
+        shapes[n_shapes.*] = item;
+        n_shapes.* += 1;
+    }
+}
+
 /// Settles per-device `sushi_hc_read_d8` vs `sushi_hc_read_d8_nu` across group widths `2..8`
 /// before D97 plan recording / envelope restore so dry pipeline discovery and sealed live
 /// execution always choose the identical pre-warmed Cooler pipeline (`latePipelines() == 0`).
@@ -3076,53 +2854,34 @@ pub fn settleHcFused8D(xfm: *Trunk) !void {
     const hc: c_int = @intCast(xfm.config.hc_count);
     const hidden: c_int = @intCast(xfm.config.hidden_size);
 
-    var sample_hw: ?*const HcWeights = null;
-    var has_inj1 = false;
-    var has_inj0 = false;
+    var shapes: [16]HcD8SettleShape = undefined;
+    var n_shapes: usize = 0;
     if (xfm.moe_layers) |layers| {
         for (layers) |*lw| {
-            if (lw.hc_attn) |*hw| {
-                if (sample_hw == null) sample_hw = hw;
-                if (hw.inject_flat.ctx != null) has_inj1 = true else has_inj0 = true;
-            }
-            if (lw.hc_mlp) |*hw| {
-                if (sample_hw == null) sample_hw = hw;
-                if (hw.inject_flat.ctx != null) has_inj1 = true else has_inj0 = true;
-            }
+            if (lw.hc_attn) |*hw| collectHcD8SettleShape(xfm, hc, hidden, hw, &shapes, &n_shapes);
+            if (lw.hc_mlp) |*hw| collectHcD8SettleShape(xfm, hc, hidden, hw, &shapes, &n_shapes);
         }
     }
     if (xfm.arch_state.qwen4.mixer) |*mx| {
-        if (sample_hw == null) sample_hw = mx;
-        if (mx.inject_flat.ctx != null) has_inj1 = true else has_inj0 = true;
+        collectHcD8SettleShape(xfm, hc, hidden, mx, &shapes, &n_shapes);
     }
     if (xfm.arch_state.qwen4.mtp) |*mtp| {
-        if (sample_hw == null) sample_hw = &mtp.mixer;
-        if (mtp.mixer.inject_flat.ctx != null) has_inj1 = true else has_inj0 = true;
+        if (mtp.layer.hc_attn) |*hw| collectHcD8SettleShape(xfm, hc, hidden, hw, &shapes, &n_shapes);
+        if (mtp.layer.hc_mlp) |*hw| collectHcD8SettleShape(xfm, hc, hidden, hw, &shapes, &n_shapes);
+        collectHcD8SettleShape(xfm, hc, hidden, &mtp.mixer, &shapes, &n_shapes);
     }
-    const hw = sample_hw orelse return;
-    if (hw.down_w.ctx == null) return;
-    const dsh = mlx.getShape(hw.down_w);
-    if (dsh.len != 2) return;
-    const r: c_int = dsh[0];
-    const dqp = fusedQuant(xfm, hw) orelse return;
-    const gs: c_int = @intCast(dqp.group_size);
-    if (!hcFused8Eligible(hc, hidden, r, dqp.bits, gs)) return;
 
-    const norm_dt = mlx.mlx_array_dtype(hw.norm_w);
-    const dt: mlx.mlx_dtype = if (norm_dt == .float16) .float16 else .bfloat16;
-    for ([_]c_int{ 1, 0 }) |inj| {
-        if (inj == 1 and !has_inj1) continue;
-        if (inj == 0 and !has_inj0) continue;
+    for (shapes[0..n_shapes]) |sh| {
         var chosen_by_rp: [HC_ROW_GROUP + 1]HcD8Variant = @splat(.unroll_full);
         var rows_per: c_int = 2;
         while (rows_per <= HC_ROW_GROUP) : (rows_per += 1) {
-            chosen_by_rp[@intCast(rows_per)] = try chooseHcFused8DVariant(xfm.s, hidden, r, gs, inj, dt, rows_per);
+            chosen_by_rp[@intCast(rows_per)] = try chooseHcFused8DVariant(xfm.s, hidden, sh.r, sh.gs, sh.inj, sh.dt, rows_per);
         }
         var nrows: c_int = 2;
         while (nrows <= HC_FUSED_MAX_ROWS) : (nrows += 1) {
             const groups = @divTrunc(nrows + HC_ROW_GROUP - 1, HC_ROW_GROUP);
             const rp = @divTrunc(nrows + groups - 1, groups);
-            try warmHcD8CoolerPso(chosen_by_rp[@intCast(rp)], hidden, r, gs, inj, dt, rp, nrows);
+            try warmHcD8CoolerPso(chosen_by_rp[@intCast(rp)], hidden, sh.r, sh.gs, sh.inj, sh.dt, rp, nrows);
         }
     }
 }
@@ -3419,117 +3178,139 @@ pub fn hcReadFused(
     const side: u1 = @intFromBool(is_cooler);
     const fast8 = hcFused8Eligible(hc, hidden, R, bits, gsi);
     const key = HcFusedKey{ .cooler = is_cooler, .hc = hc, .h = hidden, .r = R, .inj = inj, .wr = wr, .bits = bits, .gs = group_size, .dtype = xd, .rows = rows };
-    _ = std.c.pthread_mutex_lock(&hc_d8_mu);
+    const groups = @divTrunc(rows + HC_ROW_GROUP - 1, HC_ROW_GROUP);
+    const rows_per = @divTrunc(rows + groups - 1, groups);
+    const slot = &hc_fused_slots[side][@intCast(rows)][@intCast(inj)][@intCast(wr)];
     const active_slot: HcFusedSlot = blk_slot: {
-        defer _ = std.c.pthread_mutex_unlock(&hc_d8_mu);
-        const slot = &hc_fused_slots[side][@intCast(rows)][@intCast(inj)][@intCast(wr)];
-        if (slot.* == null or !std.meta.eql(slot.*.?.key, key)) {
-            if (slot.*) |old| for (old.cfgs) |cfg| {
-                if (cfg.ctx != null) _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-            };
-            slot.* = null;
-            const groups = @divTrunc(rows + HC_ROW_GROUP - 1, HC_ROW_GROUP);
-            const rows_per = @divTrunc(rows + groups - 1, groups);
-            const k_shape = [_]c_int{rows * K};
-            const hc_shape = [_]c_int{rows * hc};
-            const xs_shape = [_]c_int{if (wr == 1) rows * K else 1};
-            const act_shape = [_]c_int{rows * R};
-            const mixed_shape = [_]c_int{rows * hidden};
-            if (fast8) {
-                const nip_blks = @divExact(hidden, 32);
-                const ipart_shape = [_]c_int{if (inj == 1) rows * nip_blks * 4 else 1};
-                const inj_shape = [_]c_int{if (inj == 1) rows * 4 else 1};
-
-                const cn = mlx.mlx_fast_metal_kernel_config_new();
-                errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cn);
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cn, &k_shape, 1, xd));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cn, &xs_shape, 1, xd));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cn, 128 * 4, rows, 1));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cn, 128, 1, 1));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cn, "T", xd));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cn, "H", hidden));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cn, "WR", wr));
-
-                const cd = mlx.mlx_fast_metal_kernel_config_new();
-                errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cd);
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cd, &act_shape, 1, xd));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cd, &ipart_shape, 1, .float32));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cd, 128, if (rows == 1) @divExact(R, 2) else R, groups));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cd, 128, 1, 1));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cd, "T", xd));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "GS", gsi));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "H", hidden));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "R", R));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "INJ", inj));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "ROWS", rows_per));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "NROWS", rows));
-
-                const cu = mlx.mlx_fast_metal_kernel_config_new();
-                errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cu);
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cu, &mixed_shape, 1, xd));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cu, &inj_shape, 1, xd));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cu, 32, @divExact(hidden, 4), groups));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cu, 32, 4, 1));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cu, "T", xd));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "GS", gsi));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "H", hidden));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "R", R));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "INJ", inj));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "ROWS", rows_per));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "NROWS", rows));
-
-                _ = std.c.pthread_mutex_unlock(&hc_d8_mu);
-                const d8_variant = chooseHcFused8DVariantImpl(s, hidden, R, gsi, inj, xd, rows_per, false) catch |err| {
-                    _ = std.c.pthread_mutex_lock(&hc_d8_mu);
-                    return err;
-                };
-                _ = std.c.pthread_mutex_lock(&hc_d8_mu);
-                slot.* = .{ .key = key, .cfgs = .{ cn, cd, cu }, .d8_variant = d8_variant };
-            } else {
-                const cn = mlx.mlx_fast_metal_kernel_config_new();
-                errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cn);
-                const hchc_shape = [_]c_int{rows * hc * hc};
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cn, &k_shape, 1, xd));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cn, &hchc_shape, 1, .float32));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cn, &xs_shape, 1, xd));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cn, 256 * hc, rows, 1));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cn, 256, 1, 1));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cn, "T", xd));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cn, "HC", hc));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cn, "H", hidden));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cn, "INJ", inj));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cn, "WR", wr));
-                const cd = mlx.mlx_fast_metal_kernel_config_new();
-                errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cd);
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cd, &act_shape, 1, xd));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cd, &hc_shape, 1, xd));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cd, 256, R + inj * hc, groups));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cd, 256, 1, 1));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cd, "T", xd));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "GS", gsi));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "BITS", @intCast(bits)));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "HC", hc));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "H", hidden));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "R", R));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "ROWS", rows_per));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "NROWS", rows));
-                const cu = mlx.mlx_fast_metal_kernel_config_new();
-                errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cu);
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cu, &mixed_shape, 1, xd));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cu, 32, hidden, groups));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cu, 32, 8, 1));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cu, "T", xd));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "GS", gsi));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "BITS", @intCast(bits)));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "HC", hc));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "H", hidden));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "R", R));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "ROWS", rows_per));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "NROWS", rows));
-                slot.* = .{ .key = key, .cfgs = .{ cn, cd, cu } };
+        {
+            _ = std.c.pthread_mutex_lock(&hc_d8_mu);
+            defer _ = std.c.pthread_mutex_unlock(&hc_d8_mu);
+            if (slot.*) |existing| {
+                if (std.meta.eql(existing.key, key)) break :blk_slot existing;
             }
-            hc_fused_cfg_builds += 1;
         }
+        var d8_variant: HcD8Variant = if (fast8)
+            try chooseHcFused8DVariantImpl(s, hidden, R, gsi, inj, xd, rows_per, false)
+        else
+            .unroll_full;
+
+        _ = std.c.pthread_mutex_lock(&hc_d8_mu);
+        defer _ = std.c.pthread_mutex_unlock(&hc_d8_mu);
+        if (fast8 and rows_per > 1) {
+            if (hc_d8_forced_variant) |forced| {
+                d8_variant = forced;
+            } else {
+                const pkey = HcD8PickKey{ .cooler = is_cooler, .h = hidden, .r = R, .gs = gsi, .inj = inj, .dtype = xd, .rows_per = rows_per };
+                for (hc_d8_picks) |entry_opt| {
+                    if (entry_opt) |entry| {
+                        if (std.meta.eql(entry.key, pkey)) {
+                            d8_variant = entry.variant;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (slot.*) |existing| {
+            if (std.meta.eql(existing.key, key)) break :blk_slot existing;
+            for (existing.cfgs) |cfg| {
+                if (cfg.ctx != null) _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+            }
+            slot.* = null;
+        }
+        const k_shape = [_]c_int{rows * K};
+        const hc_shape = [_]c_int{rows * hc};
+        const xs_shape = [_]c_int{if (wr == 1) rows * K else 1};
+        const act_shape = [_]c_int{rows * R};
+        const mixed_shape = [_]c_int{rows * hidden};
+        if (fast8) {
+            const nip_blks = @divExact(hidden, 32);
+            const ipart_shape = [_]c_int{if (inj == 1) rows * nip_blks * 4 else 1};
+            const inj_shape = [_]c_int{if (inj == 1) rows * 4 else 1};
+
+            const cn = mlx.mlx_fast_metal_kernel_config_new();
+            errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cn);
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cn, &k_shape, 1, xd));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cn, &xs_shape, 1, xd));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cn, 128 * 4, rows, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cn, 128, 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cn, "T", xd));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cn, "H", hidden));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cn, "WR", wr));
+
+            const cd = mlx.mlx_fast_metal_kernel_config_new();
+            errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cd);
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cd, &act_shape, 1, xd));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cd, &ipart_shape, 1, .float32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cd, 128, if (rows == 1) @divExact(R, 2) else R, groups));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cd, 128, 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cd, "T", xd));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "GS", gsi));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "H", hidden));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "R", R));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "INJ", inj));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "ROWS", rows_per));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "NROWS", rows));
+
+            const cu = mlx.mlx_fast_metal_kernel_config_new();
+            errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cu);
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cu, &mixed_shape, 1, xd));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cu, &inj_shape, 1, xd));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cu, 32, @divExact(hidden, 4), groups));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cu, 32, 4, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cu, "T", xd));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "GS", gsi));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "H", hidden));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "R", R));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "INJ", inj));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "ROWS", rows_per));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "NROWS", rows));
+
+            slot.* = .{ .key = key, .cfgs = .{ cn, cd, cu }, .d8_variant = d8_variant };
+        } else {
+            const cn = mlx.mlx_fast_metal_kernel_config_new();
+            errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cn);
+            const hchc_shape = [_]c_int{rows * hc * hc};
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cn, &k_shape, 1, xd));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cn, &hchc_shape, 1, .float32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cn, &xs_shape, 1, xd));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cn, 256 * hc, rows, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cn, 256, 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cn, "T", xd));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cn, "HC", hc));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cn, "H", hidden));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cn, "INJ", inj));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cn, "WR", wr));
+            const cd = mlx.mlx_fast_metal_kernel_config_new();
+            errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cd);
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cd, &act_shape, 1, xd));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cd, &hc_shape, 1, xd));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cd, 256, R + inj * hc, groups));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cd, 256, 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cd, "T", xd));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "GS", gsi));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "BITS", @intCast(bits)));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "HC", hc));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "H", hidden));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "R", R));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "ROWS", rows_per));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "NROWS", rows));
+            const cu = mlx.mlx_fast_metal_kernel_config_new();
+            errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cu);
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cu, &mixed_shape, 1, xd));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cu, 32, hidden, groups));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cu, 32, 8, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cu, "T", xd));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "GS", gsi));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "BITS", @intCast(bits)));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "HC", hc));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "H", hidden));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "R", R));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "ROWS", rows_per));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "NROWS", rows));
+            slot.* = .{ .key = key, .cfgs = .{ cn, cd, cu } };
+        }
+        hc_fused_cfg_builds += 1;
         break :blk_slot slot.*.?;
     };
     const cfgs = active_slot.cfgs;
@@ -6335,5 +6116,5 @@ test "sushi_hc_read_d8_nu: catalog registration, bit-exactness across rows and i
         break :blk_cached try chooseHcFused8DVariant(eng, H, R, 64, 1, .bfloat16, 7);
     };
     try testing.expectEqual(chosen1, chosen2);
-    try testing.expectEqual(probes_after_first, hc_d8_live_probes);
+    try testing.expectEqual(probes_after_first, @atomicLoad(usize, &hc_d8_live_probes, .monotonic));
 }
