@@ -458,6 +458,8 @@ if (nsteps > 0) {
   } while (0)
 
 // Peeled interior loop: every block u < full_steps * SB <= nsel has 4 valid keys strictly < kL.
+// In PAIR mode blocks in `uni` can be visible to only one query half, so every step uses IS_FULL=0.
+const int full_steps = PAIR ? 0 : (nsel / SB);
 for (int step = 0; step < full_steps; ++step) {
   QSA_NAX_STEP(1);
 }
