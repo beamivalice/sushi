@@ -739,7 +739,7 @@ pub fn diskLayoutKeyWithLoop(allocator: std.mem.Allocator, config: *const @impor
         pl.size
     else
         1;
-    const key = try layoutKeyWithLoop(allocator, config.drafterOn(), m.attn_nax, m.fused, m.dspark_exact, if (drop) |*d| d else null, @import("../expert_plan.zig").pick_tolerance, m.hc_mix_nax, config.effectiveExpertCacheBias(), tp_world_size, loop_key);
+    const key = try layoutKeyWithLoopOffload(allocator, config.drafterOn(), m.attn_nax, m.fused, m.dspark_exact, if (drop) |*d| d else null, @import("../expert_plan.zig").pick_tolerance, m.hc_mix_nax, config.effectiveExpertCacheBias(), tp_world_size, loop_key, m.kv_offload != null or config.kv_offload_active);
     if (m.token_map.len == 0) return key;
     defer allocator.free(key);
     return try std.fmt.allocPrint(allocator, "{s}-map{x:0>16}", .{ key, std.hash.XxHash64.hash(0, std.mem.sliceAsBytes(m.token_map)) });
@@ -758,6 +758,12 @@ pub fn layoutKey(allocator: std.mem.Allocator, dspark: bool, attn_nax: bool, fus
 
 /// `layoutKey` salted with `loop_key`. Bit-exact identical to `layoutKey` when `loop_key.depth <= 1 and loop_key.digest == 0`.
 pub fn layoutKeyWithLoop(allocator: std.mem.Allocator, dspark: bool, attn_nax: bool, fused: bool, dspark_exact: bool, drop: ?*const expert_usage.Drop, pick_tolerance: f32, hc_mix_nax: bool, cache_bias: f32, tp_world_size: u32, loop_key: LoopKey) ![]u8 {
+    return layoutKeyWithLoopOffload(allocator, dspark, attn_nax, fused, dspark_exact, drop, pick_tolerance, hc_mix_nax, cache_bias, tp_world_size, loop_key, false);
+}
+
+/// `layoutKeyWithLoop` salted with KV-offload state: an offloaded boot's compact rows live in slabs, so its
+/// prefix entries never collide with an all-RAM boot's (`-kvoff1`, matching `qwen4_prefix`).
+pub fn layoutKeyWithLoopOffload(allocator: std.mem.Allocator, dspark: bool, attn_nax: bool, fused: bool, dspark_exact: bool, drop: ?*const expert_usage.Drop, pick_tolerance: f32, hc_mix_nax: bool, cache_bias: f32, tp_world_size: u32, loop_key: LoopKey, kv_offload_on: bool) ![]u8 {
     var key = std.ArrayList(u8).empty;
     errdefer key.deinit(allocator);
     try key.appendSlice(allocator, namespaceTag(dspark));
@@ -769,6 +775,7 @@ pub fn layoutKeyWithLoop(allocator: std.mem.Allocator, dspark: bool, attn_nax: b
     if (pick_tolerance > 0) try key.print(allocator, "-pick{x:0>8}", .{@as(u32, @bitCast(pick_tolerance))});
     if (cache_bias > 0) try key.print(allocator, "-cbias{x:0>8}", .{@as(u32, @bitCast(cache_bias))});
     if (tp_world_size > 1) try key.print(allocator, "-tp{d}", .{tp_world_size});
+    if (kv_offload_on) try key.appendSlice(allocator, "-kvoff1");
     if (loop_key.active()) {
         try key.print(allocator, "-loop{x:0>16}-T{d}", .{ loop_key.digest, loop_key.depth });
         if (loop_key.cd_omega_bits != 0 or loop_key.cd_ref != 0) {

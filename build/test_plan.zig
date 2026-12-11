@@ -188,6 +188,7 @@ pub const test_domains = [_]TestDomain{
         .run_gib = 9,
         .needs_encoder = true,
         .steps = &.{
+            .{ .name = "test-dsv41-kv-offload", .files = &.{"dsv41/dsv41_offload_test"}, .holds_cut = false, .run_gib = 2, .lane = .gpu, .weight = 10 },
             .{ .name = "test-deepseek-generate", .group = "test-deepseek-generate", .files = &.{"dsv41/dsv41_generate_test"}, .run_gib = 3, .weight = 62 },
             .{ .name = "test-deepseek-generate-kld", .group = "test-deepseek-generate", .files = &.{"dsv41/kld_capture"}, .run_gib = 3, .weight = 33 },
             .{ .name = "test-deepseek-core-model", .group = "test-deepseek-core", .files = &.{ "dsv41/dsv41_model_test", "dsv41/dsv41_kernels_test", "dsv41/dsv41_vision" }, .run_gib = 9, .weight = 34 },

@@ -9,6 +9,7 @@ const fixed_ring = plan_api.fixed_ring;
 const cfg_mod = @import("dsv41_config.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const qat_mod = @import("dsv41_qat.zig");
+const dsv41_offload = @import("dsv41_offload.zig");
 const exl3 = @import("sushi_exl3");
 
 pub const A = sc_mod.A;
@@ -546,6 +547,15 @@ pub const State = struct {
     bound_fresh: bool = false,
     /// Rank 0 restored/rolled back this state since its last forward; the next TP forward syncs Rank 1+.
     tp_sync_needed: bool = false,
+    /// SSD KV-offload runtime (model-owned) and this state's lazy slot in it; null slot allocates on first use.
+    offload_rt: ?*dsv41_offload.Runtime = null,
+    offload_slot: ?u8 = null,
+
+    pub fn ensureOffloadSlot(self: *State) !?u8 {
+        const rt = self.offload_rt orelse return null;
+        if (self.offload_slot == null) self.offload_slot = try rt.allocSlot();
+        return self.offload_slot;
+    }
 
     /// Allocates `count` heap-owned pass window rings (`extra_rings`) for looped passes `q >= 1` using `self.gpa`.
     /// When `count == 0`, releases any existing extra rings and performs zero allocations.
@@ -622,6 +632,12 @@ pub const State = struct {
 
     /// Resets per-request state fields in place (backbone layers and `extra_rings`), keeping buffer allocations.
     pub fn reset(self: *State) void {
+        if (self.offload_slot) |slot| if (self.offload_rt) |rt| {
+            rt.resetSlot(slot) catch {};
+            for (self.layers) |*ls| if (ls.comp) |*r| {
+                r.used = 0;
+            };
+        };
         self.dropVerify();
         self.n = 0;
         self.owner = 0;
@@ -780,6 +796,10 @@ pub const State = struct {
         fixed_ring.freeSlice(self.verify_pend_gate[0..nl]);
         fixed_ring.freeOne(&self.verify_mh);
         self.spec_undo.deinit();
+        if (self.offload_slot) |slot| {
+            if (self.offload_rt) |rt| rt.freeSlot(slot);
+            self.offload_slot = null;
+        }
         for (self.layers) |*l| l.deinit();
         self.gpa.free(self.layers);
         for (self.ds) |*r| r.deinit();
@@ -1113,7 +1133,12 @@ pub fn reserveState(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtype, ha
     for (st.layers, 0..) |*ls, li| {
         const goal: usize = @intCast(c.storeRows(li, reach));
         if (ls.comp) |*rows| {
-            if (on_engine) try rows.reserveFor(goal, s) else try rows.bind(goal, s);
+            if (st.offload_rt != null) {
+                rows.buf = .none;
+                rows.sbuf = .none;
+                rows.cap = 0;
+                rows.goal = 0;
+            } else if (on_engine) try rows.reserveFor(goal, s) else try rows.bind(goal, s);
         }
         if (ls.idx_k) |*rows| {
             if (on_engine) try rows.reserveFor(goal, s) else try rows.bind(goal, s);
@@ -1368,6 +1393,15 @@ pub fn rollbackExtraSlots(st: *State, src_extra: []const Slot, on_engine: bool, 
 /// `DiskTier.beginPoint` writes into `st`'s own buffers with zero pool asks.
 pub fn emptyForRestore(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtype, has_dspark: bool, on_engine: bool, pos: usize, s: S) !void {
     st.reset();
+    if (st.offload_rt != null) {
+        for (st.layers) |*ls| if (ls.comp) |*r| {
+            r.buf = .none;
+            r.sbuf = .none;
+            r.cap = 0;
+            r.goal = 0;
+            r.used = 0;
+        };
+    }
     const need_reach = @max(pos, st.reach);
     try reserveState(st, c, act, has_dspark, on_engine, need_reach, s);
     // Replace any shared live rings so hostWritable writes into sole buffers.

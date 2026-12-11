@@ -40,6 +40,7 @@ pub const tests = .{
     @import("dsv41_scope.zig"),
     @import("dsv41_generate_test.zig"),
     @import("dsv41_mla.zig"),
+    @import("dsv41_offload_test.zig"),
 };
 
 /// The MLX-free test files `src/tests_host.zig` runs for this arch.
@@ -54,4 +55,5 @@ pub const host_tests = .{
     @import("dsv41_lora.zig"),
     @import("dsv41_replay_test.zig"),
     @import("dsv41_chat.zig"),
+    @import("dsv41_slab_layout.zig"),
 };

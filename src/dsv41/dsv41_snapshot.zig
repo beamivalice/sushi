@@ -9,6 +9,8 @@ const sc_mod = @import("dsv41_scope.zig");
 const store_mod = @import("dsv41_store.zig");
 const moe_mod = @import("dsv41_moe.zig");
 const dsv41_model = @import("dsv41_model.zig");
+const dsv41_offload = @import("dsv41_offload.zig");
+const core = @import("../tensor/core.zig");
 
 const A = sc_mod.A;
 const S = sc_mod.S;
@@ -21,6 +23,27 @@ const State = store_mod.State;
 const Slot = store_mod.Slot;
 const present = store_mod.present;
 const Model = dsv41_model.Model;
+
+/// Host row-piece byte widths of an offloaded `ls.comp` store: packed FP4 codes + scales
+/// (mirroring `Rows.growTo`'s packed shapes); unpacked stores use the row's own dtype width.
+fn offloadRowWidths(r: Rows, layout: dsv41_offload.SlabLayout) struct { codes: usize, scales: usize } {
+    if (r.pack != null) return .{ .codes = layout.codes_bytes, .scales = layout.scales_bytes };
+    const item: usize = @intCast(@import("../tensor/core.zig").itemSize(r.dtype));
+    return .{ .codes = r.width * item, .scales = 0 };
+}
+
+fn offloadOrd(m: *const Model, li: usize) ?u8 {
+    return dsv41_offload.kvSourceOrdinal(&m.cfg, li);
+}
+
+/// Host bytes of `arr` (a checkpoint slot array) routed to `dst`, or a mismatch.
+fn hostBytesOf(arr: A, dst: []u8) !void {
+    if (dst.len == 0) return;
+    if (!present(arr)) return error.Dsv41CheckpointMismatch;
+    const raw = try mlx.engine.hostWritable(arr);
+    if (raw.len < dst.len) return error.Dsv41CheckpointMismatch;
+    @memcpy(dst, raw[0..dst.len]);
+}
 
 /// Slots a restore point holds: per layer the window ring with the open pooling group, then the compressed and
 /// index rows; then one per DSpark stage window.
@@ -63,6 +86,13 @@ fn captureInto(m: *Model, out: []Slot, share: bool) !void {
             of[1] = store_mod.rowBytes(ls.pend_kv, store_mod.rowsOf(ls.pend_kv));
             of[2] = store_mod.rowBytes(ls.pend_gate, store_mod.rowsOf(ls.pend_gate));
             for ([_]?Rows{ ls.comp, ls.idx_k }, 0..) |rows, k| if (rows) |r| {
+                if (k == 0 and st.offload_rt != null) {
+                    // `ls.comp` lives in the slab pool, not a Cooler pool array: no room ask.
+                    const w = offloadRowWidths(r, st.offload_rt.?.layout);
+                    of[3] = r.used * w.codes;
+                    of[4] = r.used * w.scales;
+                    continue;
+                }
                 of[3 + 2 * k] = store_mod.rowBytes(r.buf.array, r.used);
                 of[4 + 2 * k] = store_mod.rowBytes(r.sbuf.array, r.used);
             };
@@ -85,8 +115,25 @@ fn captureInto(m: *Model, out: []Slot, share: bool) !void {
         }
         const b = &out[2 * li + 1];
         if (ls.comp) |r| {
-            b[0] = try if (share) store_mod.headRows(r.buf.array, r.used, s) else store_mod.ownedRows(r.buf.array, r.used, s);
-            b[1] = try if (share) store_mod.headRows(r.sbuf.array, r.used, s) else store_mod.ownedRows(r.sbuf.array, r.used, s);
+            if (st.offload_rt) |rt| blk: {
+                if (r.used == 0) break :blk;
+                const ord = offloadOrd(m, li) orelse break :blk;
+                const slot = if (core.dryOn()) 0 else (try st.ensureOffloadSlot()) orelse break :blk;
+                const w = offloadRowWidths(r, rt.layout);
+                const gpa = m.gpa;
+                const codes_buf = try gpa.alloc(u8, r.used * w.codes);
+                defer gpa.free(codes_buf);
+                const scales_buf: []u8 = if (w.scales > 0) try gpa.alloc(u8, r.used * w.scales) else &.{};
+                defer if (scales_buf.len > 0) gpa.free(scales_buf);
+                try rt.readRowsHost(slot, ord, r.used, codes_buf, scales_buf);
+                b[0] = try mlx.newData(codes_buf.ptr, &.{ ci(r.used), ci(w.codes) }, .uint8);
+                if (w.scales > 0) {
+                    b[1] = try mlx.newData(scales_buf.ptr, &.{ ci(r.used), ci(w.scales) }, .uint8);
+                }
+            } else {
+                b[0] = try if (share) store_mod.headRows(r.buf.array, r.used, s) else store_mod.ownedRows(r.buf.array, r.used, s);
+                b[1] = try if (share) store_mod.headRows(r.sbuf.array, r.used, s) else store_mod.ownedRows(r.sbuf.array, r.used, s);
+            }
         }
         if (ls.idx_k) |r| {
             b[2] = try if (share) store_mod.headRows(r.buf.array, r.used, s) else store_mod.ownedRows(r.buf.array, r.used, s);
@@ -218,7 +265,31 @@ pub fn restoreStateWithDspark(m: *Model, slots: []const Slot, saved_has_ds: bool
             try store_mod.shareInto(&ls.pend_gate, a[2]);
         }
         const r = m.ratio(li);
-        if (ls.comp) |*rows| try restoreRows(rows, b[0], b[1], n / r, s, m.onEngine());
+        if (ls.comp) |*rows| {
+            const want: usize = n / r;
+            var restored = false;
+            if (st.offload_rt) |rt| if (offloadOrd(m, li)) |ord| {
+                const slot = if (core.dryOn()) 0 else (try st.ensureOffloadSlot()) orelse return error.Dsv41CheckpointMismatch;
+                const w = offloadRowWidths(rows.*, rt.layout);
+                const used: usize = if (present(b[0])) dim(b[0], 0) else 0;
+                if (used != want) return error.Dsv41CheckpointMismatch;
+                if (want > 0) {
+                    const gpa = m.gpa;
+                    const codes_bytes = try gpa.alloc(u8, want * w.codes);
+                    defer gpa.free(codes_bytes);
+                    const scales_bytes: []u8 = if (w.scales > 0) try gpa.alloc(u8, want * w.scales) else &.{};
+                    defer if (scales_bytes.len > 0) gpa.free(scales_bytes);
+                    try hostBytesOf(b[0], codes_bytes);
+                    if (w.scales > 0) try hostBytesOf(b[1], scales_bytes);
+                    try rt.writeRowsHost(slot, ord, want, codes_bytes, scales_bytes);
+                } else {
+                    try rt.writeRowsHost(slot, ord, 0, &.{}, &.{});
+                }
+                rows.used = want;
+                restored = true;
+            };
+            if (!restored) try restoreRows(rows, b[0], b[1], want, s, m.onEngine());
+        }
         if (ls.idx_k) |*rows| try restoreRows(rows, b[2], b[3], n / r, s, m.onEngine());
     }
     if (saved_has_ds) {
@@ -313,8 +384,21 @@ pub fn packState(gpa: std.mem.Allocator, m: *Model, st: *const State, scrub: boo
             try appendHostBytes(gpa, &out, gate_src, store_mod.rowBytes(gate_src, open_want));
         }
         if (ls.comp) |rows| if (used_rows > 0) {
-            try appendHostBytes(gpa, &out, rows.buf.array, store_mod.rowBytes(rows.buf.array, used_rows));
-            if (rows.pack != null) try appendHostBytes(gpa, &out, rows.sbuf.array, store_mod.rowBytes(rows.sbuf.array, used_rows));
+            if (st.offload_rt) |rt| blk: {
+                const ord = offloadOrd(m, li) orelse break :blk;
+                const slot = if (core.dryOn()) 0 else st.offload_slot orelse break :blk;
+                const w = offloadRowWidths(rows, rt.layout);
+                const codes_buf = try gpa.alloc(u8, used_rows * w.codes);
+                defer gpa.free(codes_buf);
+                const scales_buf: []u8 = if (w.scales > 0) try gpa.alloc(u8, used_rows * w.scales) else &.{};
+                defer if (scales_buf.len > 0) gpa.free(scales_buf);
+                try rt.readRowsHost(slot, ord, used_rows, codes_buf, scales_buf);
+                try out.appendSlice(gpa, codes_buf);
+                if (scales_buf.len > 0) try out.appendSlice(gpa, scales_buf);
+            } else {
+                try appendHostBytes(gpa, &out, rows.buf.array, store_mod.rowBytes(rows.buf.array, used_rows));
+                if (rows.pack != null) try appendHostBytes(gpa, &out, rows.sbuf.array, store_mod.rowBytes(rows.sbuf.array, used_rows));
+            }
         };
         if (ls.idx_k) |rows| if (used_rows > 0) {
             try appendHostBytes(gpa, &out, rows.buf.array, store_mod.rowBytes(rows.buf.array, used_rows));
@@ -341,8 +425,13 @@ fn packedStateBytes(m: *const Model, st: *const State, pos: usize, has_ds: bool)
             if (ls.pend_gate_buf) |b| total += store_mod.rowBytes(b, open_want);
         }
         if (ls.comp) |rows| if (used_rows > 0) {
-            total += store_mod.rowBytes(rows.buf.array, used_rows);
-            if (rows.pack != null) total += store_mod.rowBytes(rows.sbuf.array, used_rows);
+            if (st.offload_rt) |rt| {
+                const w = offloadRowWidths(rows, rt.layout);
+                total += used_rows * (w.codes + w.scales);
+            } else {
+                total += store_mod.rowBytes(rows.buf.array, used_rows);
+                if (rows.pack != null) total += store_mod.rowBytes(rows.sbuf.array, used_rows);
+            }
         };
         if (ls.idx_k) |rows| if (used_rows > 0) {
             total += store_mod.rowBytes(rows.buf.array, used_rows);
@@ -404,11 +493,37 @@ pub fn unpackRestoredState(m: *Model, pos: usize, goal: usize, hist: []const u32
             ls.pend_gate = try store_mod.headRows(gate_dst, open_want, s);
         }
         if (ls.comp) |*rows| {
-            if (used_rows > 0) {
-                try copyHostBytes(rows.buf.array, src, &at, store_mod.rowBytes(rows.buf.array, used_rows));
-                if (rows.pack != null) try copyHostBytes(rows.sbuf.array, src, &at, store_mod.rowBytes(rows.sbuf.array, used_rows));
+            var unpacked = false;
+            if (st.offload_rt) |rt| if (offloadOrd(m, li)) |ord| {
+                const slot = if (core.dryOn()) 0 else (try st.ensureOffloadSlot()) orelse return error.Dsv41CheckpointMismatch;
+                const w = offloadRowWidths(rows.*, rt.layout);
+                if (used_rows > 0) {
+                    if (at + used_rows * (w.codes + w.scales) > src.len) return error.Dsv41CheckpointMismatch;
+                    const gpa = m.gpa;
+                    const codes_bytes = try gpa.alloc(u8, used_rows * w.codes);
+                    defer gpa.free(codes_bytes);
+                    @memcpy(codes_bytes, src[at..][0..codes_bytes.len]);
+                    at += codes_bytes.len;
+                    const scales_bytes: []u8 = if (w.scales > 0) try gpa.alloc(u8, used_rows * w.scales) else &.{};
+                    defer if (scales_bytes.len > 0) gpa.free(scales_bytes);
+                    if (w.scales > 0) {
+                        @memcpy(scales_bytes, src[at..][0..scales_bytes.len]);
+                        at += scales_bytes.len;
+                    }
+                    try rt.writeRowsHost(slot, ord, used_rows, codes_bytes, scales_bytes);
+                } else {
+                    try rt.writeRowsHost(slot, ord, 0, &.{}, &.{});
+                }
+                rows.used = used_rows;
+                unpacked = true;
+            };
+            if (!unpacked) {
+                if (used_rows > 0) {
+                    try copyHostBytes(rows.buf.array, src, &at, store_mod.rowBytes(rows.buf.array, used_rows));
+                    if (rows.pack != null) try copyHostBytes(rows.sbuf.array, src, &at, store_mod.rowBytes(rows.sbuf.array, used_rows));
+                }
+                rows.used = used_rows;
             }
-            rows.used = used_rows;
         }
         if (ls.idx_k) |*rows| {
             if (used_rows > 0) {
@@ -448,7 +563,7 @@ pub fn storesExceed(m: *const Model, reach: usize) bool {
     const s = dsv41_model.stateStream(m);
     for (st.layers, 0..) |*ls, li| {
         const billed: usize = @intCast(m.cfg.storeRows(li, reach));
-        if (ls.comp) |r| if (!r.fitsBill(billed, s)) return true;
+        if (ls.comp) |r| if (st.offload_rt == null and !r.fitsBill(billed, s)) return true;
         if (ls.idx_k) |r| if (!r.fitsBill(billed, s)) return true;
     }
     return false;
@@ -459,7 +574,8 @@ pub fn storesExceed(m: *const Model, reach: usize) bool {
 pub fn liveRowsFit(m: *const Model, prompt_len: usize) !bool {
     const st = (try dsv41_model.currentState(m)) orelse return false;
     const keep = @max(prompt_len, st.reach);
-    for (st.layers, 0..) |*ls, li| for ([_]?Rows{ ls.comp, ls.idx_k }) |rows_| if (rows_) |r| {
+    for (st.layers, 0..) |*ls, li| for ([_]?Rows{ ls.comp, ls.idx_k }, 0..) |rows_, k| if (rows_) |r| {
+        if (k == 0 and st.offload_rt != null) continue;
         if (!r.fitsBill(billedRows(m.ratio(li), keep), dsv41_model.stateStream(m))) return false;
     };
     return true;

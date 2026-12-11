@@ -2015,3 +2015,66 @@ test "DeepSeek Engram host plan: 256 GiB unlocks 16M RowCache, 64-192 GiB and --
     try t.expectEqual(engram_store.cache_rows, live_6.cache_rows_per_table);
     try t.expect(live_6.totalBytes() <= p_256.totalBytes());
 }
+
+test "DeepSeek: arch/kv_offload dispatches DS4.1 -- supported, pageGeometry, policy, planOnConfig (host tier)" {
+    const t = std.testing;
+    const arch_kv_offload = @import("../arch/kv_offload.zig");
+    const kv_offload_types = @import("../kv_offload/types.zig");
+    const c = try dsv41_config.parseText(dsv41_config.release_config);
+    var cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41", .dsv41 = c };
+    try t.expect(arch_kv_offload.supported(&cfg));
+    try t.expectEqual(kv_offload_types.Policy.host_predictive_exact, arch_kv_offload.policyOf(&cfg));
+    const g = arch_kv_offload.pageGeometry(&cfg, 16);
+    try t.expectEqual(dsv41_bill.pageGeometryFor(&c), g);
+    // Release: the 4 `ls.comp` stores (layers 2/8/14/20) offload as 16 KiB slabs of 56 rows.
+    try t.expectEqual(@as(u16, 4), g.offloaded_layers);
+    try t.expectEqual(@as(u32, 16384), g.page_bytes);
+    try t.expectEqual(@as(u32, 56), g.page_tokens);
+    try t.expectEqual(@as(u16, dsv41_bill.offload_max_pinned_windows), g.max_pinned_windows);
+    // The pre-load plan stamps `kv_offload_active` + slab pool bytes only in `.on` mode, and clears stale plans.
+    arch_kv_offload.planOnConfig(&cfg, .{ .mode = .on }, 8, 32 << 30, 0);
+    try t.expect(cfg.kv_offload_active);
+    try t.expect(cfg.kv_offload_slab_bytes > 0);
+    try t.expectEqual(@as(u64, 0), cfg.kv_offload_slab_bytes % g.page_bytes);
+    arch_kv_offload.planOnConfig(&cfg, .{ .mode = .off }, 8, 32 << 30, 0);
+    try t.expect(!cfg.kv_offload_active);
+    try t.expectEqual(@as(u64, 0), cfg.kv_offload_slab_bytes);
+    // No DS4.1 config parsed: nothing offloadable, plan stays inactive.
+    var empty = model_mod.ModelConfig{ .model_type = "deepseek_v41" };
+    try t.expect(!arch_kv_offload.supported(&empty));
+    arch_kv_offload.planOnConfig(&empty, .{ .mode = .on }, 8, 32 << 30, 0);
+    try t.expect(!empty.kv_offload_active);
+}
+
+test "DeepSeek: ledgerTerms with kv_offload_active drops the compressed rows per token and adds the pinned active tail to fixed" {
+    const t = std.testing;
+    const c = try dsv41_config.parseText(dsv41_config.release_config);
+    var cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41", .dsv41 = c };
+    const ram = dsv41_bill.ledgerTerms(&cfg, 16, 4096).?;
+    const ram_cps = dsv41_bill.ramCheckpointCount(&cfg, 4096);
+    cfg.kv_offload_active = true;
+    const off = dsv41_bill.ledgerTerms(&cfg, 16, 4096).?;
+    const off_cps = dsv41_bill.ramCheckpointCount(&cfg, 4096);
+    // Per-token: only the resident `idx_k` rows + the 4 B/page index entry bill in RAM (the `ls.comp`
+    // rows live in the slab pool): release 890 B/tok -> ~137 B/tok, i.e. over 80% cheaper per token.
+    try t.expect(off.per_token * 5 < ram.per_token);
+    const g = dsv41_bill.pageGeometryFor(&c);
+    const rate_off: u64 = @divExact(off.per_token, 1 + off_cps);
+    try t.expectEqual(dsv41_bill.indexBytesPerToken(&c) + g.page_index_bytes_per_token + (std.math.divCeil(u64, dsv41_bill.indexBytesPerToken(&c) + g.page_index_bytes_per_token, 16) catch unreachable), rate_off);
+    // Fixed: the offloaded stores' pool-page floors and their share of the verify-rows floor go, and the
+    // per-layer pinned active-tail slabs (3 slabs x 4 layers x 16 KiB on release) are added instead.
+    const rate_ram: u64 = @divExact(ram.per_token, 1 + ram_cps);
+    var kv_bufs: u64 = 0;
+    for (0..c.layers) |l| if (c.isKvSource(l)) {
+        kv_bufs += 2;
+    };
+    const gone: u64 = kv_bufs * (16 << 10) + (rate_ram - rate_off) * dsv41_config.verify_rows;
+    const tail: u64 = @as(u64, g.offloaded_layers) * g.pinned_tail_slabs_per_layer * g.page_bytes;
+    try t.expect(tail > 0);
+    try t.expectEqual(ram.fixed - gone + tail, off.fixed);
+    // Toggling the plan back off restores the all-RAM terms exactly.
+    cfg.kv_offload_active = false;
+    const back = dsv41_bill.ledgerTerms(&cfg, 16, 4096).?;
+    try t.expectEqual(ram.per_token, back.per_token);
+    try t.expectEqual(ram.fixed, back.fixed);
+}

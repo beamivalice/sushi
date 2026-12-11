@@ -41,6 +41,7 @@ pub const sched = @import("dsv41_sched.zig"); // slot:sched (S2b)
 pub const prefix = @import("dsv41_prefix.zig"); // slot:prefix (S2c)
 
 pub const bill = @import("dsv41_bill.zig"); // slot:bill (S2d)
+pub const kv_offload = bill.kv_offload;
 
 const config_file = @import("dsv41_config.zig");
 const arch_config = @import("../arch/config.zig");
@@ -153,6 +154,8 @@ pub fn adoptPlan(config: *Config) void {
 /// The wide forward's arms and loop metadata the load recorded, which admission and billing read.
 pub fn adoptLoaded(config: *Config, loaded: *const Config) void {
     config.loop = loaded.loop;
+    config.kv_offload_active = loaded.kv_offload_active;
+    config.kv_offload_slab_bytes = loaded.kv_offload_slab_bytes;
     if (config.dsv41) |*c| {
         c.wide_arms = loaded.dsv41.?.wide_arms;
         c.spill_pools = loaded.dsv41.?.spill_pools;
@@ -225,6 +228,7 @@ pub fn resetCache(xfm: Model) !void {
     if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
         try tp.lead(.reset_cache, .{}, &.{});
     }
+    if (xfm.arch_state.dsv41.model) |m| if (m.kv_offload) |rt| rt.resetAllSlots();
     xfm.arch_state.dsv41.reset();
     return arch_host.resetHost(xfm);
 }
@@ -287,6 +291,11 @@ pub fn archWarmMarker(
         }
     }
     for (m.engrams) |*eg| d.addInt("engram wkv", linRateTag(eg.wkv));
+    d.addInt("kv offload", @intFromBool(m.kv_offload != null));
+    if (m.kv_offload) |rt| {
+        d.addInt("kv offload page bytes", rt.geometry.page_bytes);
+        d.addInt("kv offload slabs", rt.n_slabs);
+    }
     d.addInt("dspark", @intFromBool(m.dspark != null));
     if (m.dspark) |ds_w| {
         d.addInt("dspark main_proj", linRateTag(ds_w.main_proj));

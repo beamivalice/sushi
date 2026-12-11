@@ -15,8 +15,10 @@ const store_mod = @import("dsv41_store.zig");
 const loop_mod = @import("dsv41_loop.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
 const plan_api = @import("../tensor/plan/plan_api.zig");
+const core = @import("../tensor/core.zig");
 const tp = @import("../tp.zig");
 const w_mod = @import("dsv41_weights.zig");
+const dsv41_offload = @import("dsv41_offload.zig");
 
 const A = sc_mod.A;
 const S = sc_mod.S;
@@ -89,6 +91,8 @@ pub const AttnCtx = struct {
     profile: ?*Profile,
     /// Row-sharded index picks across TP ranks (`SUSHI_DSV41_TP_SP_INDEXER`).
     sp_index: ?SpRows = null,
+    /// SSD KV-offload runtime (model-owned); null keeps compressed rows in `ls.comp`.
+    kv_offload: ?*dsv41_offload.Runtime = null,
 
     pub fn scope(self: AttnCtx) Scope {
         return .{ .a = self.gpa, .s = self.s, .rows = self.rows, .prefill_int8 = self.prefill_int8 };
@@ -164,6 +168,28 @@ fn denseLin(sc: *Scope, ctx: AttnCtx, l: *const Lin, x: A) !A {
 pub fn indexWeights(sc: *Scope, fused: bool, l: *const Lin, x: A) !A {
     if (denseNarrow(fused, l, x)) return kernels.denseF32x(sc, x, l.w);
     return l.apply(sc, x);
+}
+
+/// Appends compressed rows `rot` to layer `li`'s store: into the SSD offload runtime when `st` is
+/// offload-backed (packed FP4 rows at logical `rows.used`, which still advances so verify rollback
+/// counts line up), else the local packed store as stock. Non-packed offload rows fall through to
+/// the local append (offload only carries the packed FP4 store).
+fn appendCompRow(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, ls: *store_mod.LState, rot: A) !void {
+    if (st.offload_rt) |rt| {
+        if (ls.comp) |*rows| {
+            if (rows.pack) |pk| {
+                const n = dim(rot, 0);
+                if (n == 0) return;
+                const p = try qat_mod.packFp4(sc, try sc.astype(rot, rows.dtype), pk.mode, pk.group);
+                const ord = dsv41_offload.kvSourceOrdinal(ctx.cfg, li) orelse return error.Dsv41OffloadInvalidLayer;
+                const slot: u8 = if (plan_api.session.mode == .dry or core.dryOn()) 0 else (try st.ensureOffloadSlot()) orelse return error.Dsv41OffloadNoSlot;
+                try rt.appendComp(sc, slot, ord, p.codes, p.scales, rows.used);
+                rows.used += n;
+                return;
+            }
+        }
+    }
+    try ls.comp.?.append(sc, rot);
 }
 
 /// A KV source's compressor: pools each completed group of `ratio` tokens into one latent (a softmax
@@ -280,7 +306,7 @@ pub fn compress(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, x: A, p0: usize
         try ls.idx_k.?.append(sc, k);
     };
     const rot = try ropeQ(sc, ctx, latent, rope, pos, false, .fp4_e4m3, null);
-    try ls.comp.?.append(sc, rot);
+    try appendCompRow(sc, ctx, st, li, ls, rot);
     sh.clearUnpackedAll();
 }
 
@@ -776,17 +802,13 @@ pub fn canCacheUnpacked(pf_opt: ?*const store_mod.PassFixed, c: *const Config, s
     return pf.canCacheUnpacked(c, slot, rows);
 }
 
-/// The compressed rows span `si` (chunk rows [a, b)) attends to and the groups it picked: the indexer's top-k
-/// when this layer owns one, else the one a layer above handed down (`sh`). `raw`: a packed store is handed over
-/// as it is, for the kernel that decodes the picks itself. `sp_picked`: `spIndexSpans` already made this layer's picks.
-pub fn compressedPicks(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, qr: A, p0: usize, a: usize, b: usize, sh: *Shared, si: usize, raw: bool, pre_idx: ?PreIdx, sp_picked: bool) !Picks {
-    const c = ctx.cfg;
+/// Ensures span `si` (chunk rows [a, b)) has its index picks in `sh.topk[si]`: runs this layer's indexer
+/// when it owns one (unless `sp_picked`), else applies the loop-window filter to picks handed down from
+/// above. The top-k half of `compressedPicks`, factored out so the offload wide-prefill sub-tiling can
+/// make a span's picks once and then unpack them in sub-span slices.
+fn ensureSpanTopk(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, qr: A, p0: usize, a: usize, b: usize, sh: *Shared, si: usize, pre_idx: ?PreIdx, sp_picked: bool) !void {
     const ly = &ctx.layers[li];
     const r = ly.ratio;
-    if (r == 0) return .{};
-    // Opt-in sliding/capped KV window for extra loop passes (q >= 1): when `loop_window <= c.window`,
-    // all retained tokens already live in the SWA ring, so skip both the indexer and compressed KV.
-    if (sh.loop_window > 0 and sh.loop_window <= c.window) return .{};
     const clen = (p0 + b) / r;
     if (ly.idx != null and clen > 0 and !sp_picked) {
         const sp = try indexer(sc, ctx, st, li, try sc.slice(h, 0, a, b), try sc.slice(qr, 0, a, b), p0 + a, p0 + b, &sh.cand[si], sh, pre_idx);
@@ -813,18 +835,43 @@ pub fn compressedPicks(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, qr
         }
         if (si < sh.topk_windowed.len) sh.topk_windowed[si] = true;
     }
+}
+
+/// The compressed rows span `si` (chunk rows [a, b)) attends to and the groups it picked: the indexer's top-k
+/// when this layer owns one, else the one a layer above handed down (`sh`). `raw`: a packed store is handed over
+/// as it is, for the kernel that decodes the picks itself. `sp_picked`: `spIndexSpans` already made this layer's picks.
+pub fn compressedPicks(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, qr: A, p0: usize, a: usize, b: usize, sh: *Shared, si: usize, raw: bool, pre_idx: ?PreIdx, sp_picked: bool) !Picks {
+    const c = ctx.cfg;
+    const ly = &ctx.layers[li];
+    const r = ly.ratio;
+    if (r == 0) return .{};
+    // Opt-in sliding/capped KV window for extra loop passes (q >= 1): when `loop_window <= c.window`,
+    // all retained tokens already live in the SWA ring, so skip both the indexer and compressed KV.
+    if (sh.loop_window > 0 and sh.loop_window <= c.window) return .{};
+    const clen = (p0 + b) / r;
+    try ensureSpanTopk(sc, ctx, st, li, h, qr, p0, a, b, sh, si, pre_idx, sp_picked);
     if (clen == 0 or sh.topk[si].ctx == null) return .{};
     const src = c.latest(li, Config.isKvSource);
     const comp = &st.layers[src].comp.?;
     const cache_unpacked = canCacheUnpacked(ctx.activePassFixed(), c, sh.slot, si, b - a);
+    // SSD KV offload: the packed rows live in the runtime (`comp.buf` is `.none`), so `raw` can
+    // never hand the store over and the unpack goes through the runtime instead of the local
+    // store. Unpacked rows cache into `sh.urows`/`sh.uids` exactly as the stock path below.
+    const off_rt: ?*dsv41_offload.Runtime = if (comp.pack != null) st.offload_rt else null;
     var picks: Picks = if (comp.pack == null)
         .{ .topk = sh.topk[si], .comp_rows = try comp.rows(sc, clen) }
-    else if (raw)
+    else if (off_rt == null and raw)
         .{ .topk = sh.topk[si], .store = comp }
     else if (cache_unpacked and sh.usrc[si] == src and sh.uclen[si] == clen and sh.urows[si].ctx != null)
         .{ .topk = sh.uids[si], .comp_rows = sh.urows[si] }
     else blk: {
-        const p = try packedPicksWithNc(sc, comp, sh.topk[si], clen, false);
+        const pk = comp.pack.?;
+        const p: Picks = if (off_rt) |rt| blk_rt: {
+            const ord = dsv41_offload.kvSourceOrdinal(c, src) orelse return error.Dsv41OffloadInvalidLayer;
+            const slot: u8 = if (plan_api.session.mode == .dry or core.dryOn()) 0 else (try st.ensureOffloadSlot()) orelse return error.Dsv41OffloadNoSlot;
+            const u = try rt.unpackPicks(sc, slot, ord, try sc.astype(sh.topk[si], .int32), clen, pk.mode, pk.group, comp.dtype, (b - a) > NARROW_ROWS);
+            break :blk_rt .{ .topk = u.ids, .comp_rows = u.rows };
+        } else try packedPicksWithNc(sc, comp, sh.topk[si], clen, false);
         if (cache_unpacked) {
             sh.clearUnpacked(si);
             if (ctx.activePassFixed()) |pf| if (si == 0 and sh.slot < store_mod.max_joined_slots and pf.urows[sh.slot] != null and pf.uids[sh.slot] != null) {
@@ -1134,7 +1181,77 @@ pub fn attention(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, p0: usiz
             const lo = windowLo(p0 + a, window, sh.floor);
             const wk = p0 + b - lo;
             const keys_w = try windowKeys(&ssc, ls, kv, lo, p0, b);
-            const raw_wide = one_pass and (if (ly.ratio > 0) st.layers[c.latest(li, Config.isKvSource)].comp.?.dtype == .bfloat16 else false);
+            // With SSD KV offload a wide span is unpacked in runtime-sized sub-tiles (the offload
+            // window can't hold a whole wide span's picks); at or under the sub-span the span goes
+            // through `compressedPicks` with `raw_wide = false` so it unpacks via the runtime.
+            const off_rt: ?*dsv41_offload.Runtime = if (ly.ratio > 0) st.offload_rt else null;
+            const sub_span: usize = if (off_rt) |rt| rt.maxPrefillSubSpan(c.index_topk) else 0;
+            if (off_rt != null and ly.ratio > 0 and Ls > sub_span) {
+                const rt = off_rt.?;
+                const src = c.latest(li, Config.isKvSource);
+                const comp = &st.layers[src].comp.?;
+                const pk = comp.pack.?;
+                const clen = (p0 + b) / ly.ratio;
+                // The span's picks are made once over [a, b), then sliced per sub-tile below.
+                try ensureSpanTopk(&ssc, ctx, st, li, h, qr, p0, a, b, sh, si, null, sp_picked);
+                const ord = dsv41_offload.kvSourceOrdinal(c, src) orelse return error.Dsv41OffloadInvalidLayer;
+                const slot: u8 = if (plan_api.session.mode == .dry or core.dryOn()) 0 else (try st.ensureOffloadSlot()) orelse return error.Dsv41OffloadNoSlot;
+                const ratio = sh.topk_ratio[si];
+                var any_picks = false;
+                var sa = a;
+                while (sa < b) {
+                    const sb = @min(b, sa + sub_span);
+                    const sLs = sb - sa;
+                    var sub_sc = ssc.child();
+                    defer sub_sc.deinit();
+                    var sub_picks: Picks = .{ .ratio = ratio };
+                    if (clen > 0 and sh.topk[si].ctx != null) {
+                        any_picks = true;
+                        const topk_sub = try sub_sc.astype(try sub_sc.slice(sh.topk[si], 0, sa - a, sb - a), .int32);
+                        const u = try rt.unpackPicks(&sub_sc, slot, ord, topk_sub, clen, pk.mode, pk.group, comp.dtype, true);
+                        sub_picks = .{ .topk = u.ids, .comp_rows = u.rows, .ratio = ratio };
+                    }
+                    if (pf) |p| try p.mark(.indexer, &.{ keys_w, sub_picks.comp_rows, sub_picks.topk });
+                    const sK = if (sub_picks.any()) dim(sub_picks.topk, 1) else 0;
+                    const s_wk = p0 + sb - lo;
+                    const sub_epi: ?kernels.Epilogue = if (fold) .{
+                        .freqs = rope,
+                        .rd = rd,
+                        .pos0 = p0 + sa,
+                        .qat = ctx.qat_on,
+                        .og = c.o_groups,
+                        .span = if (write_grouped) .{ .into = if (si == 0 and sa == a) none else heads[0], .first = sa, .rows = L } else null,
+                    } else null;
+                    const sub_head = if (one_pass)
+                        try fusedHeads(&sub_sc, ly.sink, try sub_sc.slice(q, 0, sa, sb), keys_w, p0 + sa - lo, window, sub_picks, scale, ctx.act, sub_epi, ctx.attn_nax and kernels.attnNaxFits(H, hd))
+                    else if (ctx.attn_f16 and fus and (ctx.act == .bfloat16 or ctx.act == .float16) and s_wk + sK <= kernels.attn_softmax_max_cols)
+                        try kernels.attnWide(&sub_sc, ly.sink, try sub_sc.slice(q, 0, sa, sb), keys_w, p0 + sa - lo, window, sub_picks.comp_rows, sub_picks.topk, scale, ctx.act)
+                    else blk: {
+                        // Only this fallback reads the band: the fused and wide arms build it in the kernel.
+                        const kpos = try sub_sc.add(try sub_sc.reshape(try sub_sc.arange(0, s_wk), &.{ 1, ci(s_wk) }), try sub_sc.i(ci(lo)));
+                        const qpos = try sub_sc.add(try sub_sc.reshape(try sub_sc.arange(0, sLs), &.{ ci(sLs), 1 }), try sub_sc.i(ci(p0 + sa)));
+                        const band = try sub_sc.op2(mlx.mlx_logical_and, try sub_sc.op2(mlx.mlx_less_equal, kpos, qpos), try sub_sc.op2(mlx.mlx_greater, kpos, try sub_sc.sub(qpos, try sub_sc.i(ci(window)))));
+                        break :blk try attnCore(&sub_sc, ly.sink, try sub_sc.slice(q, 0, sa, sb), keys_w, band, sub_picks.comp_rows, sub_picks.topk, scale, ctx.act);
+                    };
+                    if (write_grouped) {
+                        if (si == 0 and sa == a) heads[0] = try sc.share(sub_head);
+                    } else if (sa == a) {
+                        heads[si] = try sc.share(sub_head);
+                    } else {
+                        heads[si] = try sc.concat(&.{ heads[si], try sc.share(sub_head) }, if (fold) 1 else 0);
+                    }
+                    if (L > NARROW_ROWS) try w_mod.submit(sub_head);
+                    if (pf) |p| try p.mark(.core, &.{sub_head});
+                    if (ctx.trace) |t| if (si == 0 and sa == a) {
+                        try t.put("sa_q_{d}", .{li}, try sub_sc.slice(q, 0, sa, sb));
+                        try t.put("sa_kv_{d}", .{li}, keys_w);
+                        try t.put("sa_o_{d}", .{li}, sub_head);
+                    };
+                    sa = sb;
+                }
+                continue;
+            }
+            const raw_wide = off_rt == null and one_pass and (if (ly.ratio > 0) st.layers[c.latest(li, Config.isKvSource)].comp.?.dtype == .bfloat16 else false);
             var picks = try compressedPicks(&ssc, ctx, st, li, h, qr, p0, a, b, sh, si, raw_wide, null, sp_picked);
             if (hoisted_comp.ctx != null and picks.store != null) {
                 picks.comp_rows = hoisted_comp;
@@ -1201,6 +1318,8 @@ pub fn attnFullSpanOn() bool {
 /// Whether every span's picks index one table the kernel reads whole (no store, the raw packed store, or unpacked
 /// rows), so the spans' picks join into one `[L, K]` list.
 fn picksDirect(ctx: AttnCtx, st: *const State, li: usize) bool {
+    // Offload-backed picks resolve through the runtime per span/sub-span, never one joined table.
+    if (st.offload_rt != null) return false;
     if (ctx.layers[li].ratio == 0) return true;
     const comp = st.layers[ctx.cfg.latest(li, Config.isKvSource)].comp orelse return false;
     return comp.pack == null or comp.dtype == .bfloat16;
@@ -1329,7 +1448,6 @@ fn attentionDecodeFused(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, p
         }
     }
     const qout_ip: A = if (use_ip) blk: {
-        const core = @import("../tensor/core.zig");
         const qt = try core.freshOut(mlx.mlx_array_dtype(h), &.{ ci(L), sh_in.cols[1] });
         break :blk try sc.keep(core.handle(qt));
     } else none;
@@ -1595,7 +1713,7 @@ fn attentionRowsJoined(sc: *Scope, ctx: AttnCtx, li: usize, h: A, segs: []const 
                     const r1 = sg.row + sg.rows;
                     const ls = &sg.st.layers[li];
                     if (k_all.ctx != null) try ls.idx_k.?.append(sc, try sc.slice(k_all, 0, r0, r1));
-                    try ls.comp.?.append(sc, try sc.slice(rot_all, 0, r0, r1));
+                    try appendCompRow(sc, ctx, sg.st, li, ls, try sc.slice(rot_all, 0, r0, r1));
                 }
                 comp_done_all = true;
             }
@@ -2841,6 +2959,8 @@ fn tryHoistFp4Comp(
     const c = ctx.cfg;
     const H = c.heads;
     const hd = c.head_dim;
+    // Offload-backed rows have no local packed store to hoist (`comp.buf` is `.none`).
+    if (st.offload_rt != null) return none;
     if (!one_pass or !ctx.attn_nax or !kernels.attnQtileOn() or ly.ratio == 0 or !kernels.attnNaxFits(H, hd) or n_spans <= 1) return none;
     if (sh.loop_window > 0 and sh.loop_window <= c.window) return none;
     const comp_ref = &(st.layers[c.latest(li, Config.isKvSource)].comp orelse return none);
