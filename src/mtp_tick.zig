@@ -289,6 +289,19 @@ const PlannerPrices = struct {
     }
 
     fn sample(self: *const PlannerPrices, slots: []const *Slot, widths: []const u8, need: Need) ?Planner.Price {
+        return self.samplePool(slots, widths, need);
+    }
+
+    /// A probe's price: the standing measurement first, then the same pool read as `any` round. A plain
+    /// tick or a prime resets a row's head history to `1`, and the recurring cohort records only warm
+    /// (`>= 2`) rounds: without the second read an 8-user group re-estimates its probe every plain tick,
+    /// and the estimates oscillate enough to flip the choice between plain and speculative widths tick
+    /// by tick (the 8-user MTP planner oscillation).
+    fn sampleForProbe(self: *const PlannerPrices, slots: []const *Slot, widths: []const u8) ?Planner.Price {
+        return self.samplePool(slots, widths, .standing) orelse self.samplePool(slots, widths, .any);
+    }
+
+    fn samplePool(self: *const PlannerPrices, slots: []const *Slot, widths: []const u8, need: Need) ?Planner.Price {
         if (slots.len == 0) return .{ .ms = 0, .samples = std.math.maxInt(u32) };
         const query = self.queryFor(slots, widths);
         const table = &arch_handle.trunk(slots[0].model.handle.?).spec.mtp_group_cost;
@@ -539,8 +552,9 @@ const PlannerPrices = struct {
     const ProbeEstimate = struct { ms: f32, binding: bool };
 
     fn probeEstimate(self: *PlannerPrices, widths: []const u8, plain: Planner.Price) ProbeEstimate {
-        // Direct standing measurement of a fused mixed or uniform shape takes precedence.
-        if (self.sample(self.slots, widths, .standing)) |direct| {
+        // Direct standing measurement of a fused mixed or uniform shape takes precedence, then the
+        // recurring pool even when a plain tick reset the query key's head history to cold.
+        if (self.sampleForProbe(self.slots, widths)) |direct| {
             return .{ .ms = upperOf(direct), .binding = true };
         }
         var drafting: [Planner.MAX_ROWS]*Slot = undefined;
@@ -564,16 +578,39 @@ const PlannerPrices = struct {
         const standing_ride: ?f32 = if (rn == 0) 0 else if (self.sample(riding[0..rn], zero_widths[0..rn], .standing) orelse
             self.sample(self.slots, zero_widths[0..self.slots.len], .standing)) |v| upperOf(v) else null;
         if (standing_ride) |r| if (self.draftingEstimate(drafting[0..dn], drafts[0..dn], plain, .standing)) |ms| return .{ .ms = ms + r, .binding = true };
-        if (self.sample(self.slots, widths, .any)) |direct| {
+        if (self.sampleForProbe(self.slots, widths)) |direct| {
             return .{ .ms = upperOf(direct), .binding = false };
         }
         const ride = if (rn == 0) 0 else upperOf(self.sample(riding[0..rn], zero_widths[0..rn], .any) orelse plain);
-        if (self.draftingEstimate(drafting[0..dn], drafts[0..dn], plain, .any)) |ms| return .{ .ms = ms + ride, .binding = false };
+        if (self.draftingEstimateForProbe(drafting[0..dn], drafts[0..dn], plain)) |ms| return .{ .ms = ms + ride, .binding = false };
         return .{ .ms = self.probeFallbackEstimate(widths, plain), .binding = false };
     }
 
     fn upperOf(value: Planner.Price) f32 {
         return value.ms + 2 * @sqrt(value.variance);
+    }
+
+    /// The drafting rows' round for a PROBE: the recurring pool's price stands in even when the query
+    /// key carries a cold head history, so a plain tick between probes cannot re-estimate from scratch.
+    fn draftingEstimateForProbe(self: *PlannerPrices, slots: []const *Slot, widths: []const u8, plain: Planner.Price) ?f32 {
+        if (self.sampleForProbe(slots, widths)) |value| return upperOf(value);
+        var widest: u8 = 0;
+        for (widths) |width| widest = @max(widest, width);
+        var lower: [Planner.MAX_ROWS]u8 = undefined;
+        for ([_]u8{ 3, 2, 1 }) |cap| {
+            if (cap >= widest) continue;
+            for (widths, 0..) |width, i| lower[i] = @min(width, cap);
+            if (self.sampleForProbe(slots, lower[0..widths.len])) |value| {
+                return scaledProbeEstimate(value, widths, lower[0..widths.len], plain);
+            }
+        }
+        if (slots.len >= 4 and slots.len % 2 == 0) {
+            const half = slots.len / 2;
+            if (self.sampleForProbe(slots[0..half], widths[0..half])) |a| {
+                if (self.sampleForProbe(slots[half..], widths[half..])) |b| return a.ms + b.ms + 2 * (@sqrt(a.variance) + @sqrt(b.variance));
+            }
+        }
+        return null;
     }
 
     /// The drafting rows' round from the rounds the table holds of them: this shape, a narrower one scaled
@@ -2871,4 +2908,27 @@ test "memoized shape summaries answer the planner's comparisons bit-identically 
             );
         }
     }
+}
+
+test "PlannerPrices.sampleForProbe: a plain tick's cold head history still prices from the warm pool" {
+    var xfm: trunk.Transformer = undefined;
+    xfm.spec = .{ .round_cost = .{ .layout = .long } };
+    xfm.spec.mtp_group_cost = .{};
+    var model: LoadedModel = undefined;
+    model.transformer = &xfm;
+    var slots_storage: [4]Slot = undefined;
+    var slots: [4]*Slot = undefined;
+    for (&slots_storage, 0..) |*slot, i| {
+        slot.model = &model;
+        slots[i] = slot;
+    }
+    var geometry = group_cost_mod.GroupShape{ .n = 4, .kv_format = 8, .head_format = 8 };
+    @memset(geometry.rows[0..4], group_cost_mod.GroupShape.row(1, 1, 1, 2, 1, 2, 1));
+    for (0..3) |_| _ = xfm.spec.mtp_group_cost.observeShape(geometry, 75, &.{ 1, 1, 1, 1 }, &.{ 75, 75, 75, 75 }, .round);
+
+    var cold_geometry = group_cost_mod.GroupShape{ .n = 4, .kv_format = 8, .head_format = 8 };
+    @memset(cold_geometry.rows[0..4], group_cost_mod.GroupShape.row(1, 1, 1, 2, 1, 1, 1));
+    var prices = PlannerPrices{ .slots = &slots, .geometry = cold_geometry };
+    const plain = Planner.Price{ .ms = 27, .variance = 1, .samples = 10 };
+    try testing.expect(prices.probeEstimate(&.{ 2, 2, 2, 2 }, plain).ms > 100);
 }

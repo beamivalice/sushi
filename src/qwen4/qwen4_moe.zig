@@ -4,6 +4,7 @@
 
 const sushi_exl3 = @import("sushi_exl3");
 const mlx = @import("../mlx.zig");
+const moe_gqmv = @import("../moe_gqmv.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
 const trunk_mod = @import("../trunk.zig");
 const qwen4_common = @import("qwen4_common.zig");
@@ -23,6 +24,33 @@ const qwen4Standin = qwen4_common.qwen4Standin;
 pub var expert_deferred_layers: u64 = 0;
 pub var expert_deferred_rollbacks: u64 = 0;
 
+/// Qwen4's rows-arm selector: the SDK's `moeDecodeDispatchArm` for single-axis decode rows, extended
+/// to merged `[N, S]` multi-slot verify shapes (`B >= 2, S >= 2, B * S <= 8`) that the same fused
+/// rows MoE kernel serves. Scoped here so no other in-tree MoE model changes path.
+pub fn qwen4MoeRowsArm(B: c_int, S: c_int, K: c_int, clamped: bool) bool {
+    if (clamped) return false;
+    if (moe_gqmv.moeDecodeDispatchArm(B, S, K) == .rows) return true;
+    return B >= 2 and S >= 2 and B * S <= 8 and moe_gqmv.moeRowsFusedEnabled() and
+        moe_gqmv.moeDecodeDispatchArm(1, B * S, K) == .rows;
+}
+
+/// The shared-expert gate tail for merged `[N, S]` rows: the router folds its gate logit to 1-D
+/// `[B*S]` while the expert sum and the shared down projection are 3-D `[B, S, hidden]`, and
+/// broadcasting the two is a shape error. Reshape the logit to `[B, S, 1]` (a no-op for 3-D input).
+pub fn sharedGateTailRows(self: *Trunk, expert_sum: mlx.mlx_array, gate_logit: mlx.mlx_array, down: mlx.mlx_array) !mlx.mlx_array {
+    const gl_shape = mlx.getShape(gate_logit);
+    if (gl_shape.len == 1) {
+        const es_shape = mlx.getShape(expert_sum);
+        if (es_shape.len == 3) {
+            var gl3 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(gl3);
+            try mlx.check(mlx.mlx_reshape(&gl3, gate_logit, &[_]c_int{ es_shape[0], es_shape[1], 1 }, 3, self.s));
+            return self.moeSharedGateTail(expert_sum, gl3, down);
+        }
+    }
+    return self.moeSharedGateTail(expert_sum, gate_logit, down);
+}
+
 pub fn mtpMoeRows(self: *Trunk, x: mlx.mlx_array, mw: *const MoeMlpWeights) !mlx.mlx_array {
     if (self.config.expert_layout == .exl3_k4) {
         if (expert_exl3_kernels.usesPrefillArm(expert_exl3_kernels.rowsOfShape(mlx.getShape(x))))
@@ -38,7 +66,7 @@ pub fn mtpMoeRows(self: *Trunk, x: mlx.mlx_array, mw: *const MoeMlpWeights) !mlx
     defer _ = mlx.mlx_array_free(down);
     const gate_logit = try self.mtpProjectionRows(x, &mw.shared_expert_gate, false);
     defer _ = mlx.mlx_array_free(gate_logit);
-    return self.moeSharedGateTail(expert_sum, gate_logit, down);
+    return sharedGateTailRows(self, expert_sum, gate_logit, down);
 }
 
 /// Flash-Next MoE + shared-expert forward with optional Cooler-native loop LoRAs:
@@ -144,7 +172,7 @@ fn moeMlpWithLoraMode(
     if (mw.shared_expert_gate != .absent) {
         const gate_logit = try self.moeSharedGateLogit(x, mw);
         defer _ = mlx.mlx_array_free(gate_logit);
-        return self.moeSharedGateTail(routed_out, gate_logit, sd);
+        return sharedGateTailRows(self, routed_out, gate_logit, sd);
     }
     var sum = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(sum);
@@ -479,3 +507,4 @@ pub const StreamGdnUndo = struct {
 pub fn streamedSuccessorSafe(layer: *const MoeLayerWeights) bool {
     return layer.attn == .linear and layer.ple == null and layer.mlp == .moe;
 }
+
