@@ -821,7 +821,9 @@ pub fn drainSlots(sch: *Scheduler, slots: []const *Slot) void {
     };
     dropSsmGroupsBeforeDeinit(sch, slots);
     // Company still decoding (or prefilling) re-allocates the pool on its next tick: only the last finisher returns it.
-    deinitSlotsReturningPoolWith(slots, liveWorkCount(sch) > 0);
+    // Carry deferred return flags on `sch` so if a later finisher does not itself set `returns_pool` (multi-model,
+    // cancelled/errored, or abandoned), the deferred return still runs when live work drains to zero.
+    deinitSlotsReturningPoolDeferred(slots, liveWorkCount(sch) > 0, &sch.deferred_mlx_pool_return, &sch.deferred_engine_pool_trim);
     for (models[0..n]) |c| arch_handle.rest(c);
     for (extra.items) |c| arch_handle.rest(c);
     if (overflow_rest_cfg) |c| arch_handle.rest(c);
@@ -907,8 +909,19 @@ pub fn deinitSlotsReturningPool(slots: []const *Slot) void {
 }
 
 pub fn deinitSlotsReturningPoolWith(slots: []const *Slot, has_live_work: bool) void {
-    var returns_pool = false;
-    var returns_engine_pool = false;
+    var pending_mlx = false;
+    var pending_engine = false;
+    deinitSlotsReturningPoolDeferred(slots, has_live_work, &pending_mlx, &pending_engine);
+}
+
+pub fn deinitSlotsReturningPoolDeferred(
+    slots: []const *Slot,
+    has_live_work: bool,
+    pending_mlx: *bool,
+    pending_engine: *bool,
+) void {
+    var returns_pool = pending_mlx.*;
+    var returns_engine_pool = pending_engine.*;
     for (slots) |s| {
         const turn = arch_handle.turnFor(s.model.handle, s.model.config);
         defer turn.end();
@@ -920,8 +933,31 @@ pub fn deinitSlotsReturningPoolWith(slots: []const *Slot, has_live_work: bool) v
         }
         s.deinit();
     }
-    if (returns_engine_pool and !has_live_work) mlx.engine.trim();
-    if (!returns_pool or has_live_work) return;
+    if (has_live_work) {
+        pending_mlx.* = returns_pool;
+        pending_engine.* = returns_engine_pool;
+        return;
+    }
+    pending_mlx.* = false;
+    pending_engine.* = false;
+    if (returns_engine_pool) mlx.engine.trim();
+    if (!returns_pool) return;
+    const turn = mlx.engine.turnTo(false);
+    defer turn.end();
+    _ = mlx.mlx_clear_cache();
+}
+
+/// Flushes any pool return deferred while other slots were live once live work reaches zero (e.g. after
+/// an abandoned slot is destroyed or before parking idle). Inference thread only.
+pub fn flushDeferredPoolReturn(sch: *Scheduler) void {
+    if (!sch.deferred_mlx_pool_return and !sch.deferred_engine_pool_trim) return;
+    if (liveWorkCount(sch) > 0) return;
+    const trim_engine = sch.deferred_engine_pool_trim;
+    const clear_mlx = sch.deferred_mlx_pool_return;
+    sch.deferred_engine_pool_trim = false;
+    sch.deferred_mlx_pool_return = false;
+    if (trim_engine) mlx.engine.trim();
+    if (!clear_mlx) return;
     const turn = mlx.engine.turnTo(false);
     defer turn.end();
     _ = mlx.mlx_clear_cache();

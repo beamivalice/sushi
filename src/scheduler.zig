@@ -763,6 +763,10 @@ pub const Scheduler = struct {
     /// True while running a hosted narrow decode tick inside another model's fill wait. Suppresses top-level
     /// finalization side effects (`finishSlot` defers commit/release/flush/cache-clear to `cullDecodingWith`).
     in_hosted_tick: bool = false,
+    /// Pool returns deferred because live work remained when a reserving/engine slot drained; flushed when
+    /// live work reaches 0 so multi-model or cancelled/abandoned finishers never leak pooled KV buffers.
+    deferred_mlx_pool_return: bool = false,
+    deferred_engine_pool_trim: bool = false,
     /// Lifetime counters for hosted narrow decode ticks executed during fill waits (inference thread).
     hosted_ticks_total: u64 = 0,
     hosted_ns_total: u64 = 0,
@@ -1462,6 +1466,7 @@ pub fn cullDecodingWith(sch: *Scheduler, commit: *const fn (*Scheduler, *Slot) v
 }
 
 pub const drainSlots = queue_ops.drainSlots;
+pub const flushDeferredPoolReturn = queue_ops.flushDeferredPoolReturn;
 const evictFailedSsmGroupSlots = queue_ops.evictFailedSsmGroupSlots;
 const evictFailedSsmGroupSlotsWith = queue_ops.evictFailedSsmGroupSlotsWith;
 
@@ -1619,11 +1624,14 @@ pub const test_hooks = if (builtin.is_test) struct {
     pub const decodeTickWith = self_mod.decodeTickWith;
     pub const decodeTickWithHosted = self_mod.decodeTickWithHosted;
     pub const deinitSlotsReturningPool = self_mod.deinitSlotsReturningPool;
+    pub const deinitSlotsReturningPoolDeferred = queue_ops.deinitSlotsReturningPoolDeferred;
+    pub const liveWorkCount = queue_ops.liveWorkCount;
     pub const endPrefillPass = self_mod.endPrefillPass;
     pub const evictFailedSsmGroupSlots = self_mod.evictFailedSsmGroupSlots;
     pub const evictFailedSsmGroupSlotsWith = self_mod.evictFailedSsmGroupSlotsWith;
     pub const handoverToken = self_mod.handoverToken;
     pub const hasWorkPendingLocked = self_mod.hasWorkPendingLocked;
+    pub const pickBurstPrefillSlot = inference_loop_ops.pickBurstPrefillSlot;
     pub const pickPrefillSlot = self_mod.pickPrefillSlot;
     pub const prefillUnitWithHosted = inference_loop_ops.prefillUnitWithHosted;
     pub const prefillUnitSettledWith = inference_loop_ops.prefillUnitSettledWith;

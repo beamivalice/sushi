@@ -101,11 +101,15 @@ const decodeTick = sched_hooks.decodeTick;
 const decodeTickWith = sched_hooks.decodeTickWith;
 const decodeTickWithHosted = sched_hooks.decodeTickWithHosted;
 const deinitSlotsReturningPool = sched_hooks.deinitSlotsReturningPool;
+const deinitSlotsReturningPoolDeferred = sched_hooks.deinitSlotsReturningPoolDeferred;
+const flushDeferredPoolReturn = scheduler.flushDeferredPoolReturn;
+const liveWorkCount = sched_hooks.liveWorkCount;
 const endPrefillPass = sched_hooks.endPrefillPass;
 const evictFailedSsmGroupSlots = sched_hooks.evictFailedSsmGroupSlots;
 const evictFailedSsmGroupSlotsWith = sched_hooks.evictFailedSsmGroupSlotsWith;
 const handoverToken = sched_hooks.handoverToken;
 const hasWorkPendingLocked = sched_hooks.hasWorkPendingLocked;
+const pickBurstPrefillSlot = sched_hooks.pickBurstPrefillSlot;
 const pickPrefillSlot = sched_hooks.pickPrefillSlot;
 const prefillUnitsLeft = sched_hooks.prefillUnitsLeft;
 const publishLiveKvResidency = sched_hooks.publishLiveKvResidency;
@@ -765,6 +769,65 @@ test "a freed MiMo slot returns its KV to the OS, not to MLX's pool" {
             try testing.expect(pooled >= kv_bytes);
         }
     }
+    _ = mlx.mlx_clear_cache();
+}
+
+test "deferred pool return survives multi-model teardown when last finisher does not reserve KV" {
+    try test_note.needArchs(&.{"mimo2"});
+    try mlx.requireGpu();
+    const allocator = testing.allocator;
+    var sch = submitTestScheduler(allocator, 4);
+    defer sch.pending.deinit(allocator);
+    defer sch.decoding.deinit(allocator);
+    defer sch.deinitCleanupQueueForTest();
+    defer sch.prefilling.deinit(allocator);
+    const s = mlx.gpuStream();
+    const kv_bytes: usize = 64 << 20;
+    var mimo = ModelConfig{ .model_type = "mimo_v2", .num_hidden_layers = 1, .has_sliding_window = true, .sliding_window = 128, .head_dim = 192 };
+    var plain = ModelConfig{ .model_type = "not_a_served_arch", .num_hidden_layers = 1 };
+    var model_a: LoadedModel = undefined;
+    model_a.config = &mimo;
+    model_a.handle = null;
+    model_a.prefix_cache = null;
+    var model_b: LoadedModel = undefined;
+    model_b.config = &plain;
+    model_b.handle = null;
+    model_b.prefix_cache = null;
+
+    _ = mlx.mlx_clear_cache();
+    const slot_a = try sch.submit(.{ .model = &model_a, .prompt_ids = &.{1}, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 1 });
+    const slot_b = try sch.submit(.{ .model = &model_b, .prompt_ids = &.{1}, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 1 });
+    sch.complete(slot_a);
+    const done_a = sch.popCleanupLocked().?;
+    var kv = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_arange(&kv, 0, @floatFromInt(kv_bytes / 4), 1, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(kv));
+    _ = mlx.mlx_synchronize(s);
+    _ = mlx.mlx_array_free(done_a.cache.entries[0].keys.array);
+    done_a.cache.entries[0].keys = mlx_pages.InPlace.adopt(kv, .paged);
+
+    // Slot A drains while slot B is live: pool is NOT cleared yet, but deferred_mlx_pool_return is latched.
+    var pending_mlx = false;
+    var pending_engine = false;
+    deinitSlotsReturningPoolDeferred(&.{done_a}, true, &pending_mlx, &pending_engine);
+    try testing.expect(pending_mlx);
+    var pooled: usize = 0;
+    _ = mlx.mlx_get_cache_memory(&pooled);
+    try testing.expect(pooled >= kv_bytes);
+
+    // Slot B (non-reserving model) finishes last: deferred return flushes MLX cache cleanly.
+    sch.complete(slot_b);
+    const done_b = sch.popCleanupLocked().?;
+    deinitSlotsReturningPoolDeferred(&.{done_b}, false, &pending_mlx, &pending_engine);
+    try testing.expect(!pending_mlx);
+    _ = mlx.mlx_get_cache_memory(&pooled);
+    try testing.expectEqual(@as(usize, 0), pooled);
+
+    // flushDeferredPoolReturn honors liveWorkCount and clears once live work hits zero.
+    try testing.expectEqual(@as(usize, 0), liveWorkCount(&sch));
+    sch.deferred_mlx_pool_return = true;
+    flushDeferredPoolReturn(&sch);
+    try testing.expect(!sch.deferred_mlx_pool_return);
     _ = mlx.mlx_clear_cache();
 }
 
@@ -1881,6 +1944,52 @@ test "pickPrefillSlot finds cancelled and unstarted slots past the candidate sli
     // Cancelled slot past MAX_BATCH_GROUP * 2 must beat even an unstarted slot.
     slots[N - 2].cancelled.store(true, .release);
     try testing.expectEqual(slots[N - 2], pickPrefillSlot(&sch).?);
+}
+
+test "pickBurstPrefillSlot scans past 64 slots and defers to cancelled slots or whole-prefill mode" {
+    const allocator = testing.allocator;
+    const N = sched_policy.MAX_BATCH_GROUP * 2 + 2;
+    var cfg = ModelConfig{ .num_hidden_layers = 0 };
+    cfg.pinned_prefill_chunk = 100;
+    var model: LoadedModel = undefined;
+    model.config = &cfg;
+    model.handle = null;
+    model.prefix_cache = null;
+    var sch = submitTestScheduler(allocator, N + 2);
+    defer sch.pending.deinit(allocator);
+    defer sch.decoding.deinit(allocator);
+    defer sch.deinitCleanupQueueForTest();
+    defer sch.prefilling.deinit(allocator);
+
+    var slots: [N]*Slot = undefined;
+    for (&slots) |*slot| {
+        slot.* = try sch.submit(.{ .model = &model, .prompt_ids = &.{ 1, 2, 3 }, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 1 });
+        sch.queue_mu.lockUncancelable(sch.io);
+        _ = admitForPrefillLocked(&sch, slot.*);
+        _ = sch.pending.orderedRemove(0);
+        sch.queue_mu.unlock(sch.io);
+        (try slotPrefillOf(&sch, slot.*)).phase = .plan;
+    }
+    defer for (slots) |slot| {
+        endPrefillPass(&sch, slot);
+        sch.complete(slot);
+        sch.deinitCleanupQueueForTest();
+    };
+
+    // Unstarted short prompt past MAX_BATCH_GROUP * 2 is found when decode wait is under cap.
+    closePrefill(slots[N - 1]);
+    try testing.expectEqual(slots[N - 1], pickBurstPrefillSlot(&sch, 0).?);
+    try testing.expectEqual(@as(?*Slot, null), pickBurstPrefillSlot(&sch, sched_policy.BURST_DECODE_WAIT_NS));
+
+    // Whole-prefill mode (!interleave) with a started prefill must not be preempted by a burst prompt.
+    const prev_interleave = swapPrefillInterleaveForTest(false);
+    defer _ = swapPrefillInterleaveForTest(prev_interleave);
+    try testing.expectEqual(@as(?*Slot, null), pickBurstPrefillSlot(&sch, 0));
+    _ = swapPrefillInterleaveForTest(true);
+
+    // Any cancelled prefill defers burst selection immediately.
+    slots[N - 2].cancelled.store(true, .release);
+    try testing.expectEqual(@as(?*Slot, null), pickBurstPrefillSlot(&sch, 0));
 }
 
 test "prefillUnitsLeft does not add a phantom media unit in plan phase" {

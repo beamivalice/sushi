@@ -66,7 +66,9 @@ pub const LoopState = struct {
     /// The slot that unit was, while its prefill still runs.
     paid_for: ?*Slot = null,
     /// Since the streams decoding last ticked: the burst-prefill gate serves them once they waited too long.
-    decode_idle: io_util.Stopwatch = .{ .io = undefined, .started_at = undefined },
+    /// Null while no decoders are active; started when decoders first wait behind a burst and reset only when
+    /// a decode tick actually runs.
+    decode_idle: ?io_util.Stopwatch = null,
 };
 
 pub const FillWaitCtx = struct {
@@ -158,7 +160,7 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
     var live_idle_since: ?io_util.Stopwatch = null;
     // A model that just loaded opens the warm window, as a finished request does: idle, the pack's wired pages go.
     var worked = !params.no_initial_load;
-    var loop: LoopState = .{ .decode_idle = io_util.Stopwatch.init(sch.io) };
+    var loop: LoopState = .{};
     defer loop.active.deinit(sch.allocator);
     while (!sch.shutdown.load(.acquire)) {
         // 0a. Drain slots queued for cleanup. Conn threads hand finished
@@ -185,6 +187,7 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
         }
         scheduler_mod.drainSlots(sch, cleanup_batch[0..cleanup_n]);
         scheduler_mod.destroyAbandoned(abandoned);
+        if (abandoned != null) scheduler_mod.flushDeferredPoolReturn(sch);
         if (orphan_vision_n > 0) {
             // An orphaned encode has no model left to turn to: an array of MLX's is freed in a turn of MLX's, and one
             // of the engine's is freed by the engine on either side.
@@ -314,6 +317,7 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
             // If only vision/embed/cleanup/load work is pending, loop back to drain it.
             if (sch.pending.items.len == 0 and sch.decoding.items.len == 0 and sch.prefilling.items.len == 0) continue;
         }
+        if (sch.deferred_mlx_pool_return or sch.deferred_engine_pool_trim) scheduler_mod.flushDeferredPoolReturn(sch);
         n_prefill = scheduler_mod.admitPending(sch);
 
         if (sch.model_runtime.budget_revise_sw) |sw| {
@@ -373,21 +377,23 @@ pub fn loopUnit(sch: *Scheduler, loop: *LoopState) bool {
     if (!waiting.any) {
         loop.paid_for = null;
         const ran = decodeTick(sch, &loop.active, &loop.share, &loop.model_share, &loop.last_decode_model, null);
-        loop.decode_idle.reset();
+        loop.decode_idle = if (ran) io_util.Stopwatch.init(sch.io) else null;
         return ran;
     }
     // A burst of short prompts drains first: eight arriving together then reach decode together instead of each one
     // paying a repayment round before the next starts (the x8 worst-TTFT slope). The streams decoding are served
     // once they waited past `BURST_DECODE_WAIT_NS`, so a steady decode set never starves behind the burst.
-    if (!waiting.left and waiting.n_dec > 0) {
-        if (pickBurstPrefillSlot(sch, loop.decode_idle.read())) |burst| {
-            loop.decode_idle.reset();
+    if (waiting.n_dec == 0) {
+        loop.decode_idle = null;
+    } else if (!waiting.left) {
+        if (loop.decode_idle == null) loop.decode_idle = io_util.Stopwatch.init(sch.io);
+        if (pickBurstPrefillSlot(sch, loop.decode_idle.?.read())) |burst| {
             return runPrefillSlot(sch, loop, burst);
         }
     }
     // The streams decoding are paid first, unless a client left its prefill: its connection waits on the next unit.
     if (!waiting.left and loop.share.owed(scheduler_mod.prefillDecodeShareFor(waiting.n_dec, waiting.n_pref)) and decodeTick(sch, &loop.active, &loop.share, &loop.model_share, &loop.last_decode_model, loop.paid_for)) {
-        loop.decode_idle.reset();
+        loop.decode_idle = io_util.Stopwatch.init(sch.io);
         return true;
     }
     const slot = pickPrefillSlot(sch) orelse {
@@ -398,23 +404,26 @@ pub fn loopUnit(sch: *Scheduler, loop: *LoopState) bool {
 }
 
 /// The earliest unstarted short prompt of the queued burst, if any (`sched_policy.burstPrefillWins`).
+/// Defers to any cancelled prefill, any in-flight SSD restore (`lookup != null`), or any started prefill
+/// when interleave is disabled (`!prefillInterleaveEnabled()`).
 pub fn pickBurstPrefillSlot(sch: *Scheduler, decode_wait_ns: ?u64) ?*Slot {
     sch.queue_mu.lockUncancelable(sch.io);
     defer sch.queue_mu.unlock(sch.io);
     const all = sch.prefilling.items;
     if (all.len == 0) return null;
-    const n = @min(all.len, sched_policy.MAX_BATCH_GROUP * 2);
-    var cands: [sched_policy.MAX_BATCH_GROUP * 2]sched_policy.BurstPrefillCand = undefined;
-    for (all[0..n], 0..) |slot, i| {
+    const whole = !prefillInterleaveEnabled();
+    var best: ?*Slot = null;
+    for (all) |slot| {
+        if (slot.cancelled.load(.acquire)) return null;
         const sp = slot.prefillDriver();
-        cands[i] = .{
-            .unstarted = sp == null,
-            .uncached = slot.full_prompt.len -| (if (sp) |d| d.hot_matched else 0),
-            .arrival = slot.request_id,
-        };
+        if (sp) |d| {
+            if (d.lookup != null or whole) return null;
+            continue;
+        }
+        if (!sched_policy.burstPrefillWins(true, slot.full_prompt.len, decode_wait_ns)) continue;
+        if (best == null or slot.request_id < best.?.request_id) best = slot;
     }
-    const at = sched_policy.pickBurstPrefill(cands[0..n], decode_wait_ns) orelse return null;
-    return all[at];
+    return best;
 }
 
 /// One prefill unit of `slot`, then the loop's bookkeeping for it.
