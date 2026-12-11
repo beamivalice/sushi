@@ -31,8 +31,18 @@ pub const point_slots: usize = 12;
 /// Maximum concurrent requests joined in one forward (`PassFixed` slot count, decoupled from total joined rows).
 pub const max_joined_slots: usize = 16;
 
-/// Maximum rows of one narrow/joined forward pass (`x`, `cpre`, `targets`, `engram_rows`).
-pub const narrow_cap: usize = @max(cfg_mod.verify_rows, @as(usize, @intCast(exl3.project_rows.NAX_ROWS_MAX)));
+/// Maximum rows of one narrow/joined forward pass (`x`, `cpre`, `targets`, `engram_rows`) that the fixed
+/// owners are sized for: the live hardware ceiling (`sched.hwJoinedRowsMax()`: 32 on NAX, 16 without, 64 on
+/// wider matrix units), never below the verify width. Sizing from the live ceiling rather than the
+/// compile-time `NAX_ROWS_MAX` keeps a 64-slot joined tick landing in the fixed owners instead of failing
+/// `storeFixed`'s cap check with `Dsv41FixedOverflow`.
+pub fn narrowCap() usize {
+    return @max(@as(usize, cfg_mod.verify_rows), @import("../arch/sched.zig").hwJoinedRowsMax());
+}
+
+/// The widest `narrowCap()` can be: every fixed-owner cap below is computed from the live one, so this only
+/// documents the ceiling.
+pub const narrow_cap_max: usize = 64;
 
 /// Maximum rows of one speculative-routed pass (`specOn` / `specOnRows` disable route-spec past `DECODE_ROWS_MAX`).
 pub const spec_cap: usize = @max(cfg_mod.verify_rows, exl3.kernels.DECODE_ROWS_MAX);
@@ -1633,17 +1643,17 @@ pub const PassFixed = struct {
         var self: PassFixed = .{};
         errdefer self.deinit();
 
-        self.x_cap = ci(narrow_cap * c.hc_mult * c.dim);
-        self.cpre_cap = ci(narrow_cap * c.hc_mult);
+        self.x_cap = ci(narrowCap() * c.hc_mult * c.dim);
+        self.cpre_cap = ci(narrowCap() * c.hc_mult);
         try fixed_ring.ensureSlice(&self.x, self.x_cap, act, s);
         try fixed_ring.ensureSlice(&self.cpre, self.cpre_cap, .float32, s);
 
         if (has_dspark) {
-            self.target_cap = ci(narrow_cap * c.dim);
+            self.target_cap = ci(narrowCap() * c.dim);
             try fixed_ring.ensureSlice(self.targets[0..c.dspark.n_targets], self.target_cap, act, s);
         }
         if (has_engram and engram_cols > 0) {
-            self.engram_cap = ci(narrow_cap * engram_cols * c.engram.head_dim);
+            self.engram_cap = ci(narrowCap() * engram_cols * c.engram.head_dim);
             try fixed_ring.ensureSlice(self.engram_rows[0..c.engram.n], self.engram_cap, act, s);
         }
         if (has_spec) {
@@ -1923,9 +1933,20 @@ test "dsv41 store: ensureFixedOwners sizes spec_undo.win to window without DSpar
     try testing.expect(st.points.?.slots[0].layers[1][1] == null);
 }
 
-test "dsv41 store: PassFixed decouples 16 joined slots from NAX_ROWS_MAX narrow buffers" {
+test "dsv41 store: PassFixed decouples 16 joined slots from live hwJoinedRowsMax narrow buffers" {
+    const sched = @import("../arch/sched.zig");
     try testing.expectEqual(@as(usize, 16), max_joined_slots);
-    try testing.expectEqual(@max(@as(usize, cfg_mod.verify_rows), @as(usize, @intCast(exl3.project_rows.NAX_ROWS_MAX))), narrow_cap);
+    try testing.expectEqual(@max(@as(usize, cfg_mod.verify_rows), sched.hwJoinedRowsMax()), narrowCap());
+    {
+        const scope = exl3.device.forceMatrix(false);
+        defer scope.end();
+        try testing.expectEqual(@as(usize, cfg_mod.verify_rows), narrowCap());
+    }
+    {
+        const scope = exl3.device.forceMatrix(true);
+        defer scope.end();
+        try testing.expectEqual(@max(@as(usize, cfg_mod.verify_rows), @as(usize, @intCast(exl3.project_rows.NAX_ROWS_MAX))), narrowCap());
+    }
     try testing.expectEqual(@as(usize, 17), spec_cap);
     try testing.expectEqual(@as(usize, 17), slot_row_cap);
     try testing.expectEqual(slot_row_cap, PassFixed.urowsSlotRows());

@@ -15,6 +15,7 @@ const qat_mod = @import("dsv41_qat.zig");
 const kernels = @import("dsv41_kernels.zig");
 const engram = @import("dsv41_engram.zig");
 const engram_core = @import("../engram.zig");
+const engram_store = @import("../engram_store.zig");
 const status = @import("../status.zig");
 const source = @import("dsv41_source.zig");
 const owned_mod = @import("../owned_weights.zig");
@@ -2606,24 +2607,54 @@ pub fn initEngramWithPreload(lc: *LoadCtx, w: *model_weights.Weights, dir_path: 
         const cache_sdim: u32 = if (table.hasResidentScales()) 0 else e.head_dim / 32;
         const rows = @min(plan.cache_rows_per_table, e.rows[i]);
         const rc_bytes = engram.RowCache.bytesFor(rows, e.head_dim, cache_sdim);
-        if (rc_bytes > 0) {
-            table.cache = try engram.RowCache.create(lc.gpa, rows, e.head_dim, cache_sdim);
-            row_cache_bytes +|= rc_bytes;
-        }
+        table.row_cache_gpa = lc.gpa;
+        table.row_cache_cap_rows = rows;
+        table.cache_sdim = cache_sdim;
+        table.had_cache = rc_bytes > 0;
         table.pool = engram_pool;
         engrams[i] = .{ .layer = l, .wkv = wkv, .qk = prod, .table = table };
         opened = i + 1;
     }
-    log.info("[engram] {d} table(s): row_cache={d} rows/table ({d:.0} MB, scan-resist=2hit), e8m0 scales={s} ({d:.2} GB, F_NOCACHE=1, threads={d})\n", .{
+    // Flush staged evals while `temps` still hold `qw`/`kw` alive so MLX allocates `e.qk` fresh rather than donating,
+    // and so `status.getAvailableMemBytes()` reflects post-load resident memory before the page-cache headroom gate.
+    if (lc.init_batch) |batch| try batch.flush();
+    // Headroom-gated OS page-cache + zero-syscall read-only mmap arm (mirroring Qwen4 #849/#855):
+    // activate ONLY when post-load headroom fits the sum of ALL Engram tables plus WARM_HEADROOM_BYTES
+    // (32 GiB), keeping 256 GB full-resident DS4.1 safely on F_NOCACHE=1 + RowCache.
+    var total_engram_bytes: u64 = 0;
+    for (engrams[0..opened]) |*eg| total_engram_bytes +|= eg.table.tableBytes();
+    const avail_for_engram = @min(status.getAvailableMemBytes(), lc.engram_headroom_bytes orelse status.getTotalMemBytes());
+    const use_page_cache = total_engram_bytes > 0 and engram_store.pageCacheEligible(avail_for_engram, total_engram_bytes);
+    var mapped_tables: usize = 0;
+    for (engrams[0..opened]) |*eg| {
+        if (use_page_cache and eg.table.fd >= 0) {
+            engram_store.setFdNoCache(eg.table.fd, false);
+            eg.table.page_cache = true;
+            eg.table.enableMappedArm(lc.gpa);
+            if (eg.table.isMapped()) {
+                mapped_tables += 1;
+                eg.table.startWarm();
+                continue;
+            }
+            eg.table.disablePageCache();
+        }
+        if (eg.table.had_cache and eg.table.cache == null) {
+            const rc_bytes = engram.RowCache.bytesFor(eg.table.row_cache_cap_rows, e.head_dim, eg.table.cache_sdim);
+            if (rc_bytes > 0) {
+                eg.table.cache = try engram.RowCache.create(lc.gpa, eg.table.row_cache_cap_rows, e.head_dim, eg.table.cache_sdim);
+                row_cache_bytes +|= rc_bytes;
+            }
+        }
+    }
+    log.info("[engram] {d} table(s): row_cache={d} rows/table ({d:.0} MB, scan-resist=2hit), e8m0 scales={s} ({d:.2} GB, io={s}, threads={d})\n", .{
         e.n,
-        plan.cache_rows_per_table,
+        if (mapped_tables == e.n and e.n > 0) @as(u32, 0) else plan.cache_rows_per_table,
         @as(f64, @floatFromInt(row_cache_bytes)) / 1e6,
         if (tables_with_resident_scales == e.n and e.n > 0) "RAM-resident" else if (tables_with_resident_scales > 0) "partial-RAM" else "disk",
         @as(f64, @floatFromInt(scales_resident_bytes)) / 1e9,
+        if (mapped_tables == e.n and e.n > 0) "mmap+page_cache" else if (mapped_tables > 0) "partial-mmap" else "F_NOCACHE=1",
         engram_core.maxParThreads(),
     });
-    // Flush staged evals while `temps` still hold `qw`/`kw` alive so MLX allocates `e.qk` fresh rather than donating.
-    if (lc.init_batch) |batch| try batch.flush();
     lc.token_map.* = token_map;
     lc.hash.* = hash;
     lc.engram_pool.* = engram_pool;
@@ -2631,7 +2662,10 @@ pub fn initEngramWithPreload(lc: *LoadCtx, w: *model_weights.Weights, dir_path: 
 }
 
 pub fn closeEngram(e: *EngramLayer) void {
-    if (e.table.cache) |c| c.destroy();
+    if (e.table.cache) |c| {
+        c.destroy();
+        e.table.cache = null;
+    }
     e.table.close();
 }
 

@@ -610,6 +610,24 @@ pub const Table = struct {
     pool: ?*ReadPool = null,
     /// A counter of the rows `pread` from the shard, for a test to point at its own cell.
     rows_read: ?*std.atomic.Value(u64) = null,
+    /// This table's gathers ride the OS page cache: the descriptor carries no `F_NOCACHE`
+    /// because the host had room for the table plus `WARM_HEADROOM_BYTES` (see `engram_store`).
+    page_cache: bool = false,
+    /// Read-only shared whole-file `mmap` of the shard when `page_cache` holds (0 GPU wired
+    /// bytes, 100% reclaimable). `null` => gathers use `pread`.
+    mapped: ?engram_store.MappedSlice = null,
+    /// The background page-cache warm: the whole table read once through the kept fd so the
+    /// first prompt's gathers hit resident pages instead of faulting them off the SSD.
+    warm_thread: ?std.Thread = null,
+    warm_stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    warm_bytes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    /// Remembered allocator + billed host plan so `disablePageCache` (e.g.
+    /// `enforcePageCacheHeadroom`) can restore the `RowCache` it evicted when downgrading
+    /// from `mmap` back to `F_NOCACHE=1` + `pread`.
+    row_cache_gpa: ?std.mem.Allocator = null,
+    row_cache_cap_rows: u64 = 0,
+    cache_sdim: u32 = 0,
+    had_cache: bool = false,
 
     pub fn hasResidentScales(self: *const Table) bool {
         return self.scales_buf != null;
@@ -647,12 +665,172 @@ pub const Table = struct {
         self.scales_buf = sb;
     }
 
+    /// Bytes one weight row occupies on disk (`w_row`; FP8 codes or BF16 bytes).
+    pub fn rowBytes(self: *const Table) u32 {
+        return self.w_row;
+    }
+
+    /// Bytes the warm / page-cache eligibility must cover: every weight row plus every scale row.
+    pub fn tableBytes(self: *const Table) u64 {
+        return self.rows *| @as(u64, self.w_row) +| self.rows *| @as(u64, self.sdim);
+    }
+
+    /// Headroom the page-cache warm insists on beyond the table itself (32 GiB; see `engram_store`).
+    pub const WARM_HEADROOM_BYTES: u64 = engram_store.WARM_HEADROOM_BYTES;
+
+    /// True when a read-only mapping covers this table (zero-syscall mapped gather is live).
+    pub inline fn isMapped(self: *const Table) bool {
+        return self.mapped != null;
+    }
+
+    /// Overflow-safe bounds-checked slice `base + r * stride` inside the shard mapping.
+    inline fn mappedRowSlice(self: *const Table, base: u64, r: u64, stride: usize) ?[]const u8 {
+        return engram_store.mappedSlice(self.mapped, base, r, stride);
+    }
+
+    /// Stops any running warm thread (the only reader that may touch the mapping's pages
+    /// sequentially), then unmaps the read-only mapping and clears the pointer.
+    pub fn unmapAll(self: *Table) void {
+        self.stopWarm();
+        if (self.mapped) |m| {
+            std.posix.munmap(m);
+            self.mapped = null;
+        }
+    }
+
+    /// Switches an eligible table onto the zero-syscall mapped arm. Maps first and only
+    /// evicts an existing RAM `RowCache` once the mapping succeeds, so a failed `mmap`
+    /// degrades cleanly to `pread` + `RowCache`. No-op unless `page_cache` holds.
+    pub fn enableMappedArm(self: *Table, gpa: std.mem.Allocator) void {
+        _ = gpa; // the read-only mapping itself needs no allocator
+        if (!self.page_cache or !engram_store.mmap_supported) return;
+        if (self.mapped == null) {
+            const flen = engram_store.fileLenOf(self.fd) orelse return;
+            self.mapped = engram_store.tryMmap(self.fd, flen) orelse return;
+        }
+        if (self.cache) |c| {
+            // Mapped gathers never consult the RowCache; holding both wastes live RAM.
+            c.destroy();
+            self.cache = null;
+        }
+        engram_store.adviseRandomMapped(self.mapped);
+    }
+
+    /// Re-enables `F_NOCACHE=1` on the open descriptor, unmaps the read-only mapping,
+    /// disables page-cache warming, and restores the headroom-gated `RowCache` if the
+    /// mapped arm had suppressed it. Afterwards gathers fall back to `pread` (and the
+    /// pool) with bit-identical output.
+    pub fn disablePageCache(self: *Table) void {
+        self.stopWarm();
+        const was_mapped = self.isMapped();
+        self.unmapAll();
+        if (self.fd >= 0) engram_store.setFdNoCache(self.fd, true);
+        self.page_cache = false;
+        if (was_mapped and self.cache == null and self.had_cache) {
+            if (self.row_cache_gpa) |gpa| {
+                const rows = self.row_cache_cap_rows;
+                if (rows > 0 and RowCache.bytesFor(rows, self.w_row, self.cache_sdim) > 0) {
+                    self.cache = RowCache.create(gpa, rows, self.w_row, self.cache_sdim) catch null;
+                }
+            }
+        }
+    }
+
+    /// Re-checks page-cache eligibility once subsequent allocations (e.g. streamed expert
+    /// slabs) are planned: if `free - upcoming` (capped by `ram_bytes`) no longer covers
+    /// the table plus headroom, re-enables `F_NOCACHE=1` so tight-RAM streamed hosts never
+    /// warm into swap. No-op when not `page_cache` or when the override forces the warm.
+    pub fn enforcePageCacheHeadroom(self: *Table, upcoming_bytes: u64, ram_bytes: u64) void {
+        if (!self.page_cache) return;
+        const budget_free = @min(status.getAvailableMemBytes() -| upcoming_bytes, ram_bytes);
+        if (engram_store.pageCacheEligible(budget_free, self.tableBytes())) return;
+        self.disablePageCache();
+    }
+
+    /// Reads the whole table once, in the background, so the first long prompt's gathers
+    /// hit resident pages instead of faulting them in off the SSD one row at a time.
+    /// No-op (with a log) unless `page_cache` holds.
+    pub fn startWarm(self: *Table) void {
+        if (self.warm_thread != null) return;
+        const total = self.tableBytes();
+        if (total == 0) return;
+        if (!self.page_cache) {
+            log.info("[engram] table warm: skipped, {d:.1} GB needs {d:.0} GB headroom the host does not have free (page cache)\n", .{ @as(f64, @floatFromInt(total)) / 1073741824.0, @as(f64, @floatFromInt(WARM_HEADROOM_BYTES)) / 1073741824.0 });
+            return;
+        }
+        self.warm_stop.store(false, .release);
+        self.warm_bytes.store(0, .release);
+        self.warm_thread = std.Thread.spawn(.{}, warmMain, .{ self, total }) catch null;
+        if (self.warm_thread == null) {
+            log.info("[engram] table warm: skipped - no thread\n", .{});
+            return;
+        }
+        log.info("[engram] table warm: started, {d:.1} GB in the background (page cache)\n", .{@as(f64, @floatFromInt(total)) / 1073741824.0});
+    }
+
+    const WARM_CHUNK: usize = 8 << 20;
+
+    /// One byte range the warm reads: the weight payload, then (when present) the scale payload.
+    fn warmRegion(self: *const Table, i: usize) ?struct { off: u64, len: u64 } {
+        if (self.fd < 0) return null;
+        return switch (i) {
+            0 => .{ .off = self.w_off, .len = self.rows *| @as(u64, self.w_row) },
+            1 => if (self.sdim > 0) .{ .off = self.s_off, .len = self.rows *| @as(u64, self.sdim) } else null,
+            else => null,
+        };
+    }
+
+    fn warmMain(self: *Table, total: u64) void {
+        // Heap-allocate the 8 MiB warm buffer: macOS secondary pthreads default to a 512 KiB stack.
+        const scratch = std.heap.page_allocator.alloc(u8, WARM_CHUNK) catch {
+            log.warn("[engram] table warm: aborted - failed to allocate 8 MiB scratch buffer\n", .{});
+            return;
+        };
+        defer std.heap.page_allocator.free(scratch);
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const t0 = std.Io.Timestamp.now(io, .boot);
+        var done: u64 = 0;
+        var region: usize = 0;
+        while (self.warmRegion(region)) |r| : (region += 1) {
+            var off: u64 = 0;
+            while (off < r.len) {
+                if (self.warm_stop.load(.acquire)) return;
+                const want: usize = @intCast(@min(r.len - off, WARM_CHUNK));
+                if (!engram_store.preadExact(self.fd, scratch[0..want], r.off + off)) {
+                    log.warn("[engram] table warm: stopped early after {d:.1}/{d:.1} GB (read error)\n", .{ @as(f64, @floatFromInt(done)) / 1073741824.0, @as(f64, @floatFromInt(total)) / 1073741824.0 });
+                    return;
+                }
+                off += want;
+                done += want;
+                self.warm_bytes.store(done, .release);
+            }
+        }
+        const secs: f64 = @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io, .boot)).nanoseconds)) / 1e9;
+        log.info("[engram] table warm: done, {d:.1} GB in {d:.1} s (page cache)\n", .{ @as(f64, @floatFromInt(total)) / 1073741824.0, secs });
+        engram_store.adviseRandomMapped(self.mapped);
+    }
+
+    /// Stops and joins a running warm; `close` calls it so the thread never outlives the fd/mapping.
+    pub fn stopWarm(self: *Table) void {
+        if (self.warm_thread) |th| {
+            self.warm_stop.store(true, .release);
+            th.join();
+            self.warm_thread = null;
+        }
+    }
+
     pub fn close(self: *Table) void {
+        self.stopWarm();
+        self.unmapAll();
+        self.page_cache = false;
         if (self.scales_buf) |sb| {
             sb.release();
             self.scales_buf = null;
         }
-        _ = std.c.close(self.fd);
+        if (self.fd >= 0) {
+            _ = std.c.close(self.fd);
+            self.fd = -1;
+        }
     }
 
     /// `dtype` is the position of the stored dtype among the ones `locate` was offered.
@@ -923,6 +1101,7 @@ pub const Table = struct {
             cache: ?*RowCache,
             pool: ?*ReadPool,
             rows_read: ?*std.atomic.Value(u64),
+            mapped: ?engram_store.MappedSlice = null,
         };
         const snap: Snap = blk: {
             if (ctx.table_mu) |mu| mu.lockUncancelable(io);
@@ -941,6 +1120,7 @@ pub const Table = struct {
                 .cache = self.cache,
                 .pool = if (ctx.core != null or ctx.table_mu != null) null else self.pool,
                 .rows_read = self.rows_read,
+                .mapped = self.mapped,
             };
         };
         defer if (snap.scales_buf) |sb| sb.release();
@@ -953,7 +1133,7 @@ pub const Table = struct {
 
         const cache = snap.cache orelse {
             if (n <= 1) {
-                try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.scales_buf, snap.pool, snap.rows_read, ctx, ids, null, w, sc);
+                try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.scales_buf, snap.pool, snap.rows_read, snap.mapped, ctx, ids, null, w, sc);
                 return .{ .w = w, .s = sc };
             }
             var stack_only: [16 * MAX_COLS]u32 = undefined;
@@ -994,7 +1174,7 @@ pub const Table = struct {
                 Stripe.fillIotaU32(only);
                 sortPositionsByRowId(ids, only);
             }
-            try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.scales_buf, snap.pool, snap.rows_read, ctx, ids, only[0..unique_n], w, sc);
+            try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.scales_buf, snap.pool, snap.rows_read, snap.mapped, ctx, ids, only[0..unique_n], w, sc);
             if (repeat_pairs.len > 0) scatterRepeatPairs(snap.w_row, snap.sdim, repeat_pairs, w, sc);
             return .{ .w = w, .s = sc };
         };
@@ -1049,7 +1229,7 @@ pub const Table = struct {
                 sortPositionsByRowId(ids, missed[0..k]);
             }
         }
-        try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.scales_buf, snap.pool, snap.rows_read, ctx, ids, missed[0..unique_k], w, sc);
+        try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.scales_buf, snap.pool, snap.rows_read, snap.mapped, ctx, ids, missed[0..unique_k], w, sc);
         {
             if (ctx.table_mu) |mu| mu.lockUncancelable(io);
             defer if (ctx.table_mu) |mu| mu.unlock(io);
@@ -1131,7 +1311,7 @@ pub const Table = struct {
 
     /// Reads `ids[i]` into row i of `w` and `sc` for every i of `only` (all of them when null).
     fn readInto(self: *const Table, ids: []const u32, only: ?[]const u32, w: []u8, sc: []u8) !void {
-        return readIntoSnap(self.fd, self.rows, self.w_off, self.s_off, self.w_row, self.sdim, self.scales_buf, self.pool, self.rows_read, .{}, ids, only, w, sc);
+        return readIntoSnap(self.fd, self.rows, self.w_off, self.s_off, self.w_row, self.sdim, self.scales_buf, self.pool, self.rows_read, self.mapped, .{}, ids, only, w, sc);
     }
 
     fn readIntoSnap(
@@ -1144,6 +1324,7 @@ pub const Table = struct {
         scales_buf: ?*ScaleBuf,
         pool: ?*ReadPool,
         rows_read: ?*std.atomic.Value(u64),
+        mapped: ?engram_store.MappedSlice,
         ctx: ReadCtx,
         ids: []const u32,
         only: ?[]const u32,
@@ -1175,8 +1356,10 @@ pub const Table = struct {
             .only = only,
             .w = w,
             .s = sc,
+            .mapped = mapped,
         };
         if (n == 0) return;
+        if (mapped != null) return job.readRange(0, n, engram_store.mapChunkCount(n));
         const disk_scales = sdim > 0 and scales_buf == null;
         if (n >= WIDE_READ_ROWS and builtin.os.tag.isDarwin()) return job.readWide(n, expert_io.processDiskBytesRead);
         return job.readRange(0, n, readPartsFor(n, disk_scales));
@@ -1253,6 +1436,7 @@ pub const Table = struct {
         only: ?[]const u32 = null,
         w: []u8,
         s: []u8,
+        mapped: ?engram_store.MappedSlice = null,
         bad: std.atomic.Value(bool) = .init(false),
 
         fn fromTable(t: *const Table, ids: []const u32, only: ?[]const u32, w: []u8, s: []u8) Job {
@@ -1269,6 +1453,7 @@ pub const Table = struct {
                 .only = only,
                 .w = w,
                 .s = s,
+                .mapped = t.mapped,
             };
         }
 
@@ -1370,9 +1555,47 @@ pub const Table = struct {
         }
 
         /// Contiguous `[lo, hi)` partition of rows (ascending file offsets when sorted by caller).
+        fn runMapped(self: *Job, lo: usize, hi: usize) bool {
+            if (self.isStopped()) return false;
+            const wl = self.w_row;
+            const sl = self.sdim;
+            const scales_ram: ?[]const u8 = if (self.scales_buf) |sb| sb.data else null;
+            const map = self.mapped orelse return false;
+            var j = lo;
+            while (j < hi) : (j += 1) {
+                if (self.isStopped()) return false;
+                const i = if (self.only) |o| o[j] else j;
+                const r: u64 = self.ids[i];
+                if (r >= self.rows) {
+                    self.bad.store(true, .release);
+                    return false;
+                }
+                const wsrc = engram_store.mappedSlice(map, self.w_off, r, wl) orelse {
+                    self.bad.store(true, .release);
+                    return false;
+                };
+                @memcpy(self.w[i * wl ..][0..wl], wsrc);
+                if (sl > 0) {
+                    if (scales_ram) |ram| {
+                        @memcpy(self.s[i * sl ..][0..sl], ram[@intCast(r * sl)..][0..sl]);
+                    } else {
+                        const ssrc = engram_store.mappedSlice(map, self.s_off, r, sl) orelse {
+                            self.bad.store(true, .release);
+                            return false;
+                        };
+                        @memcpy(self.s[i * sl ..][0..sl], ssrc);
+                    }
+                }
+            }
+            return true;
+        }
+
         fn run(self: *Job, lo: usize, hi: usize, _: usize, slot_idx: usize) bool {
             if (self.isStopped()) return false;
             if (lo >= hi) return true;
+            // Zero-syscall mapped arm: byte-identical rows straight out of the read-only
+            // mapping (scales still honour RAM-resident `scales_buf` when present).
+            if (self.mapped != null) return self.runMapped(lo, hi);
             const wl = self.w_row;
             const sl = self.sdim;
             const scales_ram: ?[]const u8 = if (self.scales_buf) |sb| sb.data else null;
@@ -4613,4 +4836,132 @@ test "engram Hash.fastRem exhaustive near-pow2 primes and worst-case maxInt(u64)
             try testing.expectEqual(rng % p, got);
         }
     }
+}
+
+test "engram Table page-cache arm: zero-syscall mmap gather is bit-identical to pread; disable restores RowCache" {
+    if (!engram_store.mmap_supported) return error.SkipZigTest;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    try writeFp8Fixture(io, td.dir, true);
+    var buf: [512]u8 = undefined;
+    const dir = buf[0..try td.dir.realPath(io, &buf)];
+
+    const saved_override = engram_store.engram_warm_override;
+    defer engram_store.engram_warm_override = saved_override;
+    const saved_avail = status.available_mem_override;
+    defer status.available_mem_override = saved_avail;
+    const saved_hooks = engram_store.test_hooks;
+    defer engram_store.test_hooks = saved_hooks;
+
+    const Hook = struct {
+        var enabled_true: usize = 0;
+        var enabled_false: usize = 0;
+        fn on(_: c_int, enable: bool) void {
+            if (enable) enabled_true += 1 else enabled_false += 1;
+        }
+    };
+    engram_store.test_hooks.on_fcntl_nocache = Hook.on;
+
+    // 1. Tight RAM: F_NOCACHE + pread + RowCache (never warms on a 256 GB full-resident host).
+    engram_store.engram_warm_override = null;
+    status.available_mem_override = 20 * (@as(u64, 1) << 30);
+    {
+        var t = try Table.open(testing.allocator, dir, layer1, 4, 64);
+        defer t.close();
+        const bytes = t.tableBytes();
+        try testing.expectEqual(@as(u64, 4 * 64 + 4 * 2), bytes);
+        try testing.expect(!engram_store.pageCacheEligible(status.available_mem_override.?, bytes));
+        // Full-resident DS4.1 on 256 GB (~40 GiB free, ~20 GiB total Engram tables) also stays off page cache.
+        try testing.expect(!engram_store.pageCacheEligible(40 * (@as(u64, 1) << 30), 20 * (@as(u64, 1) << 30)));
+        try testing.expect(!t.page_cache);
+        t.startWarm();
+        try testing.expect(t.warm_thread == null);
+        try testing.expect(!t.isMapped());
+    }
+
+    // 2. SUSHI_ENGRAM_WARM=1 forces the mapped arm even on a tiny "host".
+    Hook.enabled_true = 0;
+    Hook.enabled_false = 0;
+    engram_store.engram_warm_override = true;
+    var t = try Table.open(testing.allocator, dir, layer1, 4, 64);
+    defer t.close();
+    // Remember the billed cache plan exactly as dsv41_weights does, then enable.
+    t.row_cache_gpa = testing.allocator;
+    t.row_cache_cap_rows = 4 * RowCache.WAYS;
+    t.cache_sdim = 2;
+    t.had_cache = true;
+    t.cache = try RowCache.create(testing.allocator, 4 * RowCache.WAYS, 64, 2);
+    t.page_cache = true;
+    engram_store.setFdNoCache(t.fd, false);
+    t.enableMappedArm(testing.allocator);
+    try testing.expect(t.isMapped());
+    try testing.expect(t.mapped != null);
+    try testing.expect(t.cache == null); // mapped arm evicts the RAM cache
+
+    const Watch = struct {
+        var calls: usize = 0;
+        fn hook(fd: c_int, dst: []u8, off: u64) bool {
+            _ = fd;
+            _ = dst;
+            _ = off;
+            calls += 1;
+            return false; // any pread attempt fails the gather: the mapped arm must not pread
+        }
+    };
+    Watch.calls = 0;
+    engram_store.test_hooks.pread_fn = Watch.hook;
+    defer engram_store.test_hooks.pread_fn = null;
+
+    const ids = [_]u32{ 3, 0, 1, 2, 3, 0, 2 };
+    const got = try t.read(testing.allocator, &ids);
+    defer got.deinit(testing.allocator);
+    for (ids, 0..) |id, i| {
+        try testing.expectEqual(@as(u8, @intCast(127 + id)), got.s[2 * i]);
+        try testing.expectEqual(@as(u8, 126), got.s[2 * i + 1]);
+        try testing.expect(std.mem.allEqual(u8, got.w[64 * i ..][0..64], 0x38));
+    }
+    // Zero-syscall: the mapped gather never touched pread.
+    try testing.expectEqual(@as(usize, 0), Watch.calls);
+    // Bad ids fail cleanly on the mapping (never a fault).
+    try testing.expectError(error.EngramRead, t.read(testing.allocator, &.{7}));
+    try testing.expectError(error.EngramRead, t.read(testing.allocator, &.{std.math.maxInt(u32)}));
+    try testing.expect(t.mappedRowSlice(t.w_off, std.math.maxInt(u64), 64) == null);
+
+    // 3. Warm touches every byte of both regions, then disablePageCache restores pread.
+    const total = t.tableBytes();
+    t.startWarm();
+    try testing.expect(t.warm_thread != null);
+    var spins: usize = 0;
+    while (t.warm_bytes.load(.acquire) != total) : (spins += 1) {
+        if (spins > 20_000) return error.WarmNeverFinished;
+        var ts: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+        _ = std.c.nanosleep(&ts, null);
+    }
+    t.stopWarm();
+
+    const true_before = Hook.enabled_true;
+    t.disablePageCache();
+    try testing.expect(!t.page_cache);
+    try testing.expect(!t.isMapped());
+    try testing.expect(t.mapped == null);
+    engram_store.test_hooks.pread_fn = null;
+    try testing.expect(t.cache != null); // restored for the pread arm
+    try testing.expect(Hook.enabled_true > true_before);
+    defer if (t.cache) |c| c.destroy();
+    const again = try t.read(testing.allocator, &ids);
+    defer again.deinit(testing.allocator);
+    try testing.expectEqualSlices(u8, got.w, again.w);
+    try testing.expectEqualSlices(u8, got.s, again.s);
+
+    // 4. enforcePageCacheHeadroom downgrades when planned expert slabs eat the headroom.
+    engram_store.engram_warm_override = null;
+    status.available_mem_override = 128 * (@as(u64, 1) << 30);
+    try testing.expect(engram_store.pageCacheEligible(status.available_mem_override.?, total));
+    t.page_cache = true;
+    t.enableMappedArm(testing.allocator);
+    try testing.expect(t.isMapped());
+    t.enforcePageCacheHeadroom(110 * (@as(u64, 1) << 30), 128 * (@as(u64, 1) << 30));
+    try testing.expect(!t.page_cache);
+    try testing.expect(!t.isMapped());
 }
