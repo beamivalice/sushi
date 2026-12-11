@@ -540,7 +540,8 @@ test "dsv41 plan: mid-wide abort and sample_plan.begin both release the wide-are
         try dsv41_plan.makeArenaWithBorrow(m, plans, engine);
         try testing.expect(core.arenaTail() != null);
         try testing.expect(plans.host.alias_bytes > 0);
-        try testing.expectEqual(aliased0 + plans.host.alias_bytes, core.aliasedMappedTotal());
+        // Aliased expert slabs borrow the wide arena's single MTLBuffer at Store.at: zero duplicate Metal bytes.
+        try testing.expectEqual(aliased0, core.aliasedMappedTotal());
         try testing.expect(core.mappedTotal() < mapped_before);
         try testing.expect(engine.layers[4].aliased);
         try testing.expect(!core.arenaLeaseHeld());

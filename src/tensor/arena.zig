@@ -73,6 +73,11 @@ pub const Arena = struct {
     pin_len: usize = 0,
     /// True while a borrower (e.g. `expert_stream.Engine`) has aliased slabs over the tail past `layout.keep`.
     tail_bound: bool = false,
+    /// True once `arenaUnbindTail` has released the borrower's claim; clears `layout.keep` once both `tail_leased`
+    /// and `tail_borrows` reach 0 so unbind/return-lease/retired-drain order can never strand `layout.keep`.
+    tail_unbound: bool = false,
+    /// Live `.mapped` stores borrowing `buffer` over the bound tail past `layout.keep`: the arena may not drop while non-zero.
+    tail_borrows: u32 = 0,
     /// True while the tail past `layout.keep` is leased from its borrower for GPU use.
     tail_leased: bool = false,
     /// Highest pass sequence that bound bytes reaching into `[h * replicas + keep ..)`: waited before returning lease.
@@ -492,12 +497,14 @@ pub const Manager = struct {
         if (self.suspended_depth > 0) return refusal.refusing("the arena dropped while an execution is suspended", error.TensorUnsupported);
         if (arena_active and self.active_arena == ar) return refusal.refusing("the arena dropped inside an execution", error.TensorUnsupported);
         if (ar.tail_bound) return refusal.refusing("the arena dropped while its tail is bound by a borrower", error.TensorUnsupported);
+        if (ar.tail_borrows > 0) return refusal.refusing("the arena dropped while its tail buffer is borrowed by a mapped store", error.TensorUnsupported);
         if (ar.tail_leased) return refusal.refusing("the arena dropped while its tail lease is held", error.TensorUnsupported);
         if (ar.live.items.len > 0 or ar.escaped > 0) return refusal.refusing("the arena dropped while a store of it is alive", error.TensorUnsupported);
     }
 
     fn arenaDrop(self: *Manager, sched: *Scheduler, env: ExecEnv, guards: *GuardCheck) void {
         const ar = &self.arena.?;
+        std.debug.assert(ar.tail_borrows == 0);
         // The passes that bind it run before it goes; a pass that failed still ran.
         sched.syncState(env) catch {};
         if (comptime builtin.is_test) guards.purge(ar);
@@ -527,9 +534,51 @@ pub const Manager = struct {
         if (self.suspended_depth > 0) return refusal.refusing("arena tail bound while an execution is suspended", error.TensorUnsupported);
         const ar = &(self.arena orelse return refusal.refusing("no arena held to bind its tail", error.TensorUnsupported));
         if (ar.tail_bound) return refusal.refusing("the arena tail is already bound by another borrower", error.TensorUnsupported);
+        if (ar.tail_borrows > 0) return refusal.refusing("the arena tail still has borrowed mapped stores alive", error.TensorUnsupported);
         const tail = self.arenaTail() orelse return refusal.refusing("the arena has no mapped tail to bind", error.TensorUnsupported);
         ar.tail_bound = true;
+        ar.tail_unbound = false;
         return tail;
+    }
+
+    /// True while any `.mapped` store is borrowing the shared wide arena's `metal.Buffer` over its tail.
+    pub fn hasTailBorrows(self: *const Manager) bool {
+        const ar = &(self.arena orelse return false);
+        return ar.tail_borrows > 0;
+    }
+
+    /// Borrows the shared wide arena's `metal.Buffer` at the matching byte offset when `[ptr .. ptr + len)`
+    /// lies page-aligned inside the bound mapped tail past `Layout.keep`. Avoids creating a duplicate `MTLBuffer`
+    /// (which macOS IOGPU double-charges against `iogpu.wired_limit_mb` and `MTLDevice.currentAllocatedSize`).
+    pub fn borrowTailBuffer(self: *Manager, ptr: [*]u8, len: usize) ?storage.TailBorrow {
+        if (len == 0) return null;
+        const ar = &(self.arena orelse return null);
+        if (!ar.tail_bound) return null;
+        const keep = ar.layout.keep orelse return null;
+        const mapped = ar.mapped orelse return null;
+        const base_addr = @intFromPtr(mapped.ptr);
+        const tail_off: usize = @intCast(ar.layout.h * ar.layout.replicas + keep);
+        const tail_start = base_addr + tail_off;
+        const tail_end = base_addr + mapped.len;
+        const req_start = @intFromPtr(ptr);
+        if (req_start % std.heap.pageSize() != 0) return null;
+        const req_end = std.math.add(usize, req_start, len) catch return null;
+        if (req_start < tail_start or req_end > tail_end) return null;
+        std.debug.assert(@intFromPtr(ar.base) == base_addr);
+        ar.tail_borrows += 1;
+        return .{
+            .buffer = ar.buffer,
+            .at = req_start - base_addr,
+            .owner = ar.asHandle(),
+        };
+    }
+
+    /// Releases one borrowed-tail reference when a `.mapped` store backed by the arena tail is destroyed.
+    pub fn releaseTailBorrow(_: *Manager, owner: *ArenaHandle) void {
+        const ar = Arena.fromHandle(owner);
+        std.debug.assert(ar.tail_borrows > 0);
+        ar.tail_borrows -= 1;
+        if (ar.tail_unbound and !ar.tail_bound and !ar.tail_leased and ar.tail_borrows == 0) ar.layout.keep = null;
     }
 
     /// Releases the borrower's claim on the mapped arena tail after all aliased slabs have been destroyed.
@@ -537,7 +586,8 @@ pub const Manager = struct {
         std.debug.assert(self.suspended_depth == 0);
         const ar = &(self.arena orelse return);
         ar.tail_bound = false;
-        if (!ar.tail_leased) ar.layout.keep = null;
+        ar.tail_unbound = true;
+        if (!ar.tail_leased and ar.tail_borrows == 0) ar.layout.keep = null;
     }
 
     /// True while the tail past `Layout.keep` is leased from its borrower for GPU use.
@@ -576,10 +626,14 @@ pub const Manager = struct {
         }
         if (sched.pass != null and ar.tail_end_seq >= sched.seq) try sched.submit(env);
         if (ar.tail_end_seq > sched.done) sched.waitFor(ar.tail_end_seq, env) catch |e| {
-            if (ar.tail_end_seq <= sched.done) ar.tail_leased = false;
+            if (ar.tail_end_seq <= sched.done) {
+                ar.tail_leased = false;
+                if (ar.tail_unbound and !ar.tail_bound and ar.tail_borrows == 0) ar.layout.keep = null;
+            }
             return e;
         };
         ar.tail_leased = false;
+        if (ar.tail_unbound and !ar.tail_bound and ar.tail_borrows == 0) ar.layout.keep = null;
     }
 
     /// Swaps out live region state for execution suspension (preconditions already verified by caller).
@@ -1422,7 +1476,7 @@ test "issue #790: Manager.retryUnpinned re-pins wide and narrow arenas after tra
         var fail: bool = true;
         var unlocks: usize = 0;
         fn lock(_: [*]const u8, _: usize) i32 {
-            return if (fail) @intCast(@intFromEnum(std.c.E.AGAIN)) else 0;
+            return if (fail) @intCast(@backingInt(std.c.E.AGAIN)) else 0;
         }
         fn unlock(_: [*]const u8, _: usize) void {
             unlocks += 1;
@@ -1495,7 +1549,7 @@ test "issue #790: narrowArenaCreate/Destroy unlinks failed narrow arena and pins
         var unlocks: usize = 0;
         fn lock(_: [*]const u8, _: usize) i32 {
             locks += 1;
-            return if (fail) @intCast(@intFromEnum(std.c.E.AGAIN)) else 0;
+            return if (fail) @intCast(@backingInt(std.c.E.AGAIN)) else 0;
         }
         fn unlock(_: [*]const u8, _: usize) void {
             unlocks += 1;

@@ -3949,3 +3949,251 @@ test "SideCache.put refuses arena-active modes so D97 arena stores never escape 
     try t.expect(kept.ctx != null);
     try t.expectEqual(kept.ctx, cache.get(0, 7).?.ctx);
 }
+
+test "core: wrapMappedAliasedFillable borrows bound arena tail MTLBuffer without duplicate Metal allocation or UAF" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const ops = @import("ops.zig");
+    if (core.arenaLayout() != null) return error.SkipZigTest;
+    try core.sync();
+
+    const page: usize = @max(std.heap.pageSize(), std.heap.page_size_max);
+    const keep_bytes: u64 = page;
+    const part0_len: usize = 2 * page;
+    const part1_len: usize = 2 * page;
+    const tail_bytes: u64 = part0_len + part1_len;
+    const tail_off: usize = @intCast(2 * page + keep_bytes);
+
+    try core.arenaFor(.{ .g = keep_bytes + tail_bytes, .h = page, .replicas = 2, .alignment = 256, .keep = keep_bytes });
+    var arena_released = false;
+    defer if (!arena_released) {
+        core.close();
+        core.arenaRelease() catch {};
+    };
+    const tail = try core.arenaBindTail();
+    var tail_bound = true;
+    defer if (tail_bound) core.arenaUnbindTail();
+
+    const metal_before = metal.allocatedBytes();
+    const aliased_before = core.aliasedMappedTotal();
+    const ar = &(core.test_hooks.arenaMgrPtr().arena.?);
+
+    const Rel = struct {
+        count: std.atomic.Value(u32) = .init(0),
+        fn cb(p: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(p.?));
+            _ = self.count.fetchAdd(1, .release);
+        }
+    };
+    var rel0: Rel = .{};
+    var rel1: Rel = .{};
+
+    // Write distinct float patterns into two disjoint sub-slices of the arena tail.
+    const f0: [*]f32 = @ptrCast(@alignCast(tail.ptr));
+    const f1: [*]f32 = @ptrCast(@alignCast(tail.ptr + part0_len));
+    for (0..16) |i| {
+        f0[i] = @floatFromInt(i + 1);
+        f1[i] = @floatFromInt((i + 1) * 10);
+    }
+
+    const t0 = try core.wrapMappedAliasedFillable(tail.ptr, .float32, &.{16}, &rel0, Rel.cb);
+    var t0_live = true;
+    defer if (t0_live) core.release(t0);
+    const t1 = try core.wrapMappedAliasedFillable(tail.ptr + part0_len, .float32, &.{16}, &rel1, Rel.cb);
+    var t1_live = true;
+    defer if (t1_live) core.release(t1);
+
+    // 1. Both stores borrow the arena's single MTLBuffer at their exact byte offsets with zero Metal growth.
+    try t.expectEqual(ar.buffer.raw, t0.store.buffer.raw);
+    try t.expectEqual(ar.buffer.raw, t1.store.buffer.raw);
+    try t.expectEqual(tail_off, t0.store.at);
+    try t.expectEqual(tail_off + part0_len, t1.store.at);
+    try t.expect(t0.store.origin.mapped.tail_owner != null);
+    try t.expect(t1.store.origin.mapped.tail_owner != null);
+    try t.expectEqual(@as(u32, 2), ar.tail_borrows);
+    try t.expectEqual(metal_before, metal.allocatedBytes());
+    try t.expectEqual(aliased_before, core.aliasedMappedTotal());
+
+    // 2. GPU reads both borrowed tensors at their non-zero offsets and produces exact results.
+    const neg0 = try ops.unary(.negative, t0);
+    defer core.release(neg0);
+    const neg1 = try ops.unary(.negative, t1);
+    defer core.release(neg1);
+    const out0 = std.mem.bytesAsSlice(f32, try core.hostRead(neg0));
+    const out1 = std.mem.bytesAsSlice(f32, try core.hostRead(neg1));
+    for (0..16) |i| {
+        try t.expectEqual(-@as(f32, @floatFromInt(i + 1)), out0[i]);
+        try t.expectEqual(-@as(f32, @floatFromInt((i + 1) * 10)), out1[i]);
+    }
+
+    // 3. Releasing `t1` while an open pass still binds it retires it; unbinding early keeps the arena undroppable
+    //    until `core.sync()` drains `retired` and drops `tail_borrows` to 0.
+    const keep_pass = try ops.unary(.negative, t1);
+    defer core.release(keep_pass);
+    const metal_before_release = metal.allocatedBytes();
+    core.release(t1);
+    t1_live = false;
+    try t.expectEqual(@as(u32, 0), rel1.count.load(.acquire));
+    try t.expectEqual(@as(u32, 2), ar.tail_borrows);
+
+    core.release(t0);
+    t0_live = false;
+    try t.expectEqual(@as(u32, 1), rel0.count.load(.acquire));
+    try t.expectEqual(@as(u32, 1), ar.tail_borrows);
+
+    core.arenaUnbindTail();
+    tail_bound = false;
+    // Arena must refuse drop and re-bind while the retired borrowed store is still pending GPU completion.
+    try t.expectError(error.TensorUnsupported, core.arenaRelease());
+    try t.expectError(error.TensorUnsupported, core.arenaBindTail());
+
+    try core.sync();
+    try t.expectEqual(@as(u32, 1), rel1.count.load(.acquire));
+    try t.expectEqual(@as(u32, 0), ar.tail_borrows);
+    // Dropping borrowed stores must NOT release the arena's MTLBuffer.
+    try t.expectEqual(metal_before_release, metal.allocatedBytes());
+    try t.expectEqual(@as(?u64, null), core.arenaLayout().?.keep);
+
+    try core.arenaRelease();
+    arena_released = true;
+    try t.expectEqual(@as(?plan.region.Layout, null), core.arenaLayout());
+
+    // 4. Standalone non-arena `wrapMappedAliased` still wraps via `dev.wrap` and tracks `aliasedMappedTotal`.
+    const ext = try std.posix.mmap(null, page, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(ext);
+    @memset(ext, 0);
+    var rel_ext: Rel = .{};
+    const ext_t = try core.wrapMappedAliased(ext.ptr, .uint8, &.{@intCast(page)}, &rel_ext, Rel.cb);
+    try t.expect(ext_t.store.origin.mapped.tail_owner == null);
+    try t.expect(ext_t.store.origin.mapped.aliased_metal != null);
+    try t.expectEqual(aliased_before + page, core.aliasedMappedTotal());
+    core.release(ext_t);
+    try core.sync();
+    try t.expectEqual(@as(u32, 1), rel_ext.count.load(.acquire));
+    try t.expectEqual(aliased_before, core.aliasedMappedTotal());
+}
+
+test "core: tail-borrowed store handles MLX lend drain on idle sync, misaligned ptr rejection, discardOpenPass, touch, and unbind-before-return-lease" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const ops = @import("ops.zig");
+    if (core.arenaLayout() != null) return error.SkipZigTest;
+    try core.sync();
+
+    const page: usize = @max(std.heap.pageSize(), std.heap.page_size_max);
+    const keep_bytes: u64 = page;
+    const tail_bytes: u64 = 2 * page;
+
+    try core.arenaFor(.{ .g = keep_bytes + tail_bytes, .h = page, .replicas = 2, .alignment = 256, .keep = keep_bytes });
+    var arena_released = false;
+    defer if (!arena_released) {
+        core.close();
+        core.arenaReturnLease() catch {};
+        core.arenaUnbindTail();
+        core.arenaRelease() catch {};
+    };
+    const tail = try core.arenaBindTail();
+    const ar = &(core.test_hooks.arenaMgrPtr().arena.?);
+
+    const Rel = struct {
+        count: std.atomic.Value(u32) = .init(0),
+        fn cb(p: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(p.?));
+            _ = self.count.fetchAdd(1, .release);
+        }
+    };
+
+    // 1. Misaligned pointer inside the bound tail must NOT borrow the arena buffer (guaranteed page-aligned `Store.at`).
+    var rel_bad: Rel = .{};
+    if (core.wrapMappedAliasedFillable(tail.ptr + 1, .uint8, &.{64}, &rel_bad, Rel.cb)) |t_bad| {
+        defer {
+            core.release(t_bad);
+            core.sync() catch {};
+        }
+        try t.expect(t_bad.store.origin.mapped.tail_owner == null);
+        try t.expectEqual(@as(usize, 0), t_bad.store.at);
+        try t.expectEqual(@as(u32, 0), ar.tail_borrows);
+    } else |err| {
+        try t.expectEqual(error.MetalBuffer, err);
+        try t.expectEqual(@as(u32, 0), ar.tail_borrows);
+    }
+
+    // 2. MLX lend -> twinGone -> lend_queue -> core.release -> idle core.sync() must drain lend_queue & release tail_borrows.
+    const f0: [*]f32 = @ptrCast(@alignCast(tail.ptr));
+    for (0..16) |i| f0[i] = @floatFromInt(i + 1);
+    var rel_lend: Rel = .{};
+    const t_lend = try core.wrapMappedAliasedFillable(tail.ptr, .float32, &.{16}, &rel_lend, Rel.cb);
+    try t.expectEqual(@as(u32, 1), ar.tail_borrows);
+
+    // 2a. core.touch() must keep the arena's .mapped residency set live even when mapped_bytes == 0.
+    if (core.stats().mapped_bytes == 0 and core.stats().aliased_mapped_bytes == 0) {
+        const touches0 = metal.touchesCount();
+        core.touch();
+        try t.expectEqual(touches0 + 1, metal.touchesCount());
+    }
+
+    const gpu = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(gpu);
+    {
+        const lent_arr = try core.lend(t_lend);
+        defer _ = mlx.raw.mlx_array_free(lent_arr);
+        var out = mlx.raw.mlx_array_new();
+        defer _ = mlx.raw.mlx_array_free(out);
+        try mlx.check(mlx.mlx_add(&out, lent_arr, lent_arr, gpu));
+        try mlx.check(mlx.mlx_array_eval(out));
+        _ = mlx.mlx_synchronize(gpu);
+    }
+    _ = mlx.mlx_synchronize(gpu);
+    // Cooler is idle (`upto <= done`): releasing `t_lend` leaves refs==1 until lend_queue drains.
+    core.release(t_lend);
+    try core.sync();
+    try t.expectEqual(@as(u32, 1), rel_lend.count.load(.acquire));
+    try t.expectEqual(@as(u32, 0), ar.tail_borrows);
+
+    // 3. discardOpenPass (ReadsFillingSlab) on a retired tail-borrowed store cleanly rolls back seq and releases borrow on sync.
+    var rel_fill: Rel = .{};
+    const t_fill = try core.wrapMappedAliasedFillable(tail.ptr, .float32, &.{16}, &rel_fill, Rel.cb);
+    const read_fill = try ops.unary(.negative, t_fill);
+    defer core.release(read_fill);
+    core.release(t_fill);
+    try t.expectEqual(@as(u32, 0), rel_fill.count.load(.acquire));
+    try t.expectEqual(@as(u32, 1), ar.tail_borrows);
+    fill_marks.add(@intFromPtr(tail.ptr), page);
+    const sub_res = core.submit();
+    fill_marks.remove(@intFromPtr(tail.ptr));
+    try t.expectError(error.ReadsFillingSlab, sub_res);
+    try core.sync();
+    try t.expectEqual(@as(u32, 1), rel_fill.count.load(.acquire));
+    try t.expectEqual(@as(u32, 0), ar.tail_borrows);
+
+    // 4. arenaTakeLease + arenaUnbindTail while a retired tail-borrow is still pending -> arenaReturnLease drains retired
+    //    and clears Layout.keep once both tail_leased and tail_borrows reach 0.
+    var rel_lease: Rel = .{};
+    const t_lease = try core.wrapMappedAliasedFillable(tail.ptr, .float32, &.{16}, &rel_lease, Rel.cb);
+    const keep_op = try ops.unary(.negative, t_lease);
+    defer core.release(keep_op);
+    core.release(t_lease);
+    try t.expectEqual(@as(u32, 1), ar.tail_borrows);
+    try core.arenaTakeLease();
+    try core.beginWide();
+    const w0 = try core.fresh(.uint8, &.{page});
+    const w1 = try core.fresh(.uint8, &.{page});
+    const p_wide = try core.pass();
+    core.bind(p_wide, w1, 0);
+    core.release(w1);
+    core.release(w0);
+    try core.endWide();
+
+    core.arenaUnbindTail();
+    // Keep must stay non-null while tail_leased is true.
+    try t.expect(core.arenaLayout().?.keep != null);
+    try core.arenaReturnLease();
+    try t.expect(!core.arenaLeaseHeld());
+    try t.expectEqual(@as(u32, 1), rel_lease.count.load(.acquire));
+    try t.expectEqual(@as(u32, 0), ar.tail_borrows);
+    try t.expectEqual(@as(?u64, null), core.arenaLayout().?.keep);
+
+    try core.arenaRelease();
+    arena_released = true;
+    try t.expectEqual(@as(?plan.region.Layout, null), core.arenaLayout());
+}
