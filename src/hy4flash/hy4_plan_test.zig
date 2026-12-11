@@ -258,7 +258,6 @@ fn resetGroupCache(c: *@import("../expert_stream/cache.zig").GroupCache) void {
     @memset(c.ready, false);
     @memset(c.swap_starved, 0);
     c.tick = 0;
-    c.protected_count = 0;
 }
 
 fn resetExpertCaches(engine: *@import("../expert_stream.zig").Engine) void {
