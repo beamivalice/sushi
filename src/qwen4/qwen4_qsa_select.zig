@@ -4291,7 +4291,7 @@ test "qsa score fused: chunked NAX sheets align down to the 128-row h4 tile" {
     // A sheet that already fits the whole forward is not chunked at all.
     try testing.expectEqual(@as(u64, 8192), qsaScoreRowsPerChunkFused(4, 4096, 8192, true));
     // The composed arm keeps its raw chunk: its sheet is per-head, not the fused one.
-    try testing.expectEqual(@as(u64, 64), qsaScoreRowsPerChunkFused(4, 128_000, 8192, false));
+    try testing.expectEqual(qsaScoreRowsPerChunkFor(4 * 128_000 * 4, 8192), qsaScoreRowsPerChunkFused(4, 128_000, 8192, false));
 }
 
 test "qsa score/select policy: qwen4_moe (gqa 8) and qwen4_exp (gqa 12) land the same lever" {
