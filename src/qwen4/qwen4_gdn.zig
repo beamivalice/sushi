@@ -6325,9 +6325,9 @@ test "gdn decode recur + normGate: B=32 and B=64 S=1 match solo B=1 and unfused 
     defer _ = mlx.mlx_array_free(db);
     const nw = try attn256RandBf16(rnd, &.{dv}, s);
     defer _ = mlx.mlx_array_free(nw);
-    const qs = try mlx.bf16Scalar(1.0 / 128.0, s);
+    const qs = try bf16Scalar(1.0 / 128.0, s);
     defer _ = mlx.mlx_array_free(qs);
-    const ks = try mlx.bf16Scalar(1.0 / @sqrt(128.0), s);
+    const ks = try bf16Scalar(1.0 / @sqrt(128.0), s);
     defer _ = mlx.mlx_array_free(ks);
     const eps = try mlx.newFloat(1e-6);
     defer _ = mlx.mlx_array_free(eps);

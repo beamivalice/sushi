@@ -739,7 +739,7 @@ pub fn stepInto(g: Geometry, t_len: c_int, in: Inputs, capture: bool, dsts: Dire
         break :blk &cfgs[arm][idx];
     };
     if (cfg_ptr.* == null) cfg_ptr.* = try buildConfig(g, t_len, widths.state, widths.gate, capture, batch);
-    const the_cfg = cfg_ptr.*;
+    const the_cfg = cfg_ptr.*.?;
 
     // Batched rows must be contiguous for the kernel's row-major indexing.
     var qkv_c = mlx.mlx_array_new();

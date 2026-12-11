@@ -585,14 +585,14 @@ test "step5 bill: ledgerTerms upper-bounds pool-classed stateBytes + logitsBytes
         }
     }
 
-    // `joinedRowsCap` matches NAX = 32 vs SIMD = 16 (and streamed cache scaling).
+    // `joinedRowsCap` matches NAX = 64 vs SIMD = 16 (and streamed cache scaling).
     {
         const exl3 = @import("sushi_exl3");
         var cfg = model_mod.ModelConfig{ .model_type = "step5_vl", .expert_resident = true, .cooler = .{ .for_test = true }, .step5 = release };
         {
             const scope = exl3.device.forceMatrix(true);
             defer scope.end();
-            try testing.expectEqual(@as(u64, 32), joinedRowsCap(&cfg));
+            try testing.expectEqual(@as(u64, 64), joinedRowsCap(&cfg));
             cfg.expert_resident = false;
             cfg.expert_cache_slots = 53;
             try testing.expectEqual(@as(u64, 1), joinedRowsCap(&cfg));
@@ -601,7 +601,7 @@ test "step5 bill: ledgerTerms upper-bounds pool-classed stateBytes + logitsBytes
             cfg.expert_cache_slots = 256;
             try testing.expectEqual(@as(u64, 18), joinedRowsCap(&cfg));
             cfg.expert_cache_slots = 320;
-            try testing.expectEqual(@as(u64, 32), joinedRowsCap(&cfg));
+            try testing.expectEqual(@as(u64, 35), joinedRowsCap(&cfg));
         }
         {
             const scope = exl3.device.forceMatrix(false);

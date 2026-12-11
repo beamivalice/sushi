@@ -201,7 +201,7 @@ test "step5 rows: resident Cooler joins up to joinedRowsMax, streamed joins with
         try std.testing.expectEqual(@as(usize, 18), coolerRows(&na_cfg).rows);
         try std.testing.expectEqual(@as(?usize, 16), rowCap(&na_cfg));
         na_cfg.expert_cache_slots = 320;
-        try std.testing.expectEqual(@as(usize, 64), coolerRows(&na_cfg).rows);
+        try std.testing.expectEqual(@as(usize, 35), coolerRows(&na_cfg).rows);
         try std.testing.expectEqual(@as(?usize, 16), rowCap(&na_cfg));
     }
 

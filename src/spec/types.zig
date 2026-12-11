@@ -249,7 +249,7 @@ pub fn exactPrefix(p: []const f32, q: ?[]const f32, prng: *std.Random.DefaultPrn
 // ── Shared block-drafter & group-spec descriptor types ──
 
 /// Maximum concurrent joined decode rows supported by grouped speculation (`NAX_ROWS_MAX`).
-pub const max_rows: usize = 32;
+pub const max_rows: usize = 64;
 
 /// Drafts a sampled drafter round can verify, with room past a stage block.
 pub const max_drafts: usize = 16;
