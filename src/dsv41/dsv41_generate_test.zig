@@ -3871,47 +3871,87 @@ test "dsv41 engine: the widest joined head keeps every request's solo logits and
     const fx = try heldStq();
     fx.model().serves_rows = true;
     defer fx.model().serves_rows = false;
-    const n = @min(fx.model().maxJoinedRows(), dsv41_store.max_joined_slots);
-    const exact_join = n <= fx.model().exactVerifyRows();
-    var prompt_buf: [64]u32 = undefined;
+    const n_wide = @min(fx.model().maxJoinedRows(), dsv41_store.joinedSlotsCap());
+    const n_exact = @min(fx.model().exactVerifyRows(), n_wide);
+    var prompt_buf: [dsv41_store.max_joined_slots * 2 + 8]u32 = undefined;
     const tokens = fx.prompt(&prompt_buf);
-    var solo: [dsv41_store.max_joined_slots]dsv.Request = @splat(.{});
-    defer for (&solo) |*r| r.deinit();
-    var joined: [dsv41_store.max_joined_slots]dsv.Request = @splat(.{});
-    defer for (&joined) |*r| r.deinit();
-    var ids: [dsv41_store.max_joined_slots]u32 = undefined;
-    var segs: [dsv41_store.max_joined_slots]dsv41_forward.Seg = undefined;
-    for (0..n) |i| {
-        const prompt = tokens[i .. i + 5 + i % 3];
-        _ = mlx.mlx_array_free(try forwardOn(fx, &solo[i], prompt));
-        _ = mlx.mlx_array_free(try forwardOn(fx, &joined[i], prompt));
-        ids[i] = tokens[n + i];
-        segs[n - 1 - i] = .{ .request = &joined[i], .ids = ids[i .. i + 1] };
-    }
-    for (0..2) |_| {
-        const reads = dsv41_weights.readsAt(.head);
-        const rows = try dsv41_serving.forwardRows(&fx.xfm, segs[0..n]);
-        defer _ = mlx.mlx_array_free(rows);
-        try testing.expectEqual(@as(u64, 1), dsv41_weights.readsAt(.head) - reads);
-        var got: std.ArrayList(u8) = .empty;
-        defer got.deinit(testing.allocator);
-        try logitBytes(testing.allocator, &got, rows);
-        const stride = @divExact(got.items.len, n);
+
+    // Run bit-exact joined parity at `exactVerifyRows()` (16 NAX / 8 SIMD) and wide joined parity at
+    // `maxJoinedRows()` (64 NAX / 16 SIMD) when wider than `n_exact`.
+    const widths = [_]usize{ n_exact, n_wide };
+    for (widths, 0..) |n, wi| {
+        if (wi > 0 and n == n_exact) continue;
+        const exact_join = n <= fx.model().exactVerifyRows();
+        const solo = try testing.allocator.alloc(dsv.Request, n);
+        defer testing.allocator.free(solo);
+        @memset(solo, .{});
+        defer for (solo) |*r| r.deinit();
+        const joined = try testing.allocator.alloc(dsv.Request, n);
+        defer testing.allocator.free(joined);
+        @memset(joined, .{});
+        defer for (joined) |*r| r.deinit();
+        var ids: [dsv41_store.max_joined_slots]u32 = undefined;
+        var segs: [dsv41_store.max_joined_slots]dsv41_forward.Seg = undefined;
         for (0..n) |i| {
-            const one = try forwardOn(fx, &solo[i], ids[i .. i + 1]);
-            defer _ = mlx.mlx_array_free(one);
-            var want: std.ArrayList(u8) = .empty;
-            defer want.deinit(testing.allocator);
-            try logitBytes(testing.allocator, &want, one);
-            const got_row = got.items[(n - 1 - i) * stride ..][0..stride];
-            if (exact_join) {
-                try testing.expectEqualSlices(u8, want.items, got_row);
-            } else {
-                // Off-NAX `9..16` rows use `ROWS_SMAT` (`simdgroup_matrix<half,8,8>`) vs 1-row scalar `ROWS_SOURCE`.
-                try expectLogitBytesClose(mlx.mlx_array_dtype(one), want.items, got_row);
+            const prompt = tokens[i .. i + 5 + i % 3];
+            _ = mlx.mlx_array_free(try forwardOn(fx, &solo[i], prompt));
+            _ = mlx.mlx_array_free(try forwardOn(fx, &joined[i], prompt));
+            ids[i] = tokens[n + i];
+            segs[n - 1 - i] = .{ .request = &joined[i], .ids = ids[i .. i + 1] };
+        }
+        var total_cos: f64 = 0;
+        var high_cos: usize = 0;
+        var total_rows_checked: usize = 0;
+        for (0..2) |_| {
+            const reads = dsv41_weights.readsAt(.head);
+            const rows = try dsv41_serving.forwardRows(&fx.xfm, segs[0..n]);
+            defer _ = mlx.mlx_array_free(rows);
+            try testing.expectEqual(@as(u64, 1), dsv41_weights.readsAt(.head) - reads);
+            var got: std.ArrayList(u8) = .empty;
+            defer got.deinit(testing.allocator);
+            try logitBytes(testing.allocator, &got, rows);
+            const stride = @divExact(got.items.len, n);
+            for (0..n) |i| {
+                const one = try forwardOn(fx, &solo[i], ids[i .. i + 1]);
+                defer _ = mlx.mlx_array_free(one);
+                var want: std.ArrayList(u8) = .empty;
+                defer want.deinit(testing.allocator);
+                try logitBytes(testing.allocator, &want, one);
+                const got_row = got.items[(n - 1 - i) * stride ..][0..stride];
+                if (exact_join) {
+                    try testing.expectEqualSlices(u8, want.items, got_row);
+                } else if (n <= @import("sushi_exl3").kernels.DECODE_ROWS_MAX) {
+                    // Off-NAX `9..16` rows use `ROWS_SMAT` (`simdgroup_matrix<half,8,8>`) vs 1-row scalar `ROWS_SOURCE`.
+                    try expectLogitBytesClose(mlx.mlx_array_dtype(one), want.items, got_row);
+                } else {
+                    // NAX `17..64` rows take sorted-NAX MoE + `projectRowsI8` vs 1-row SIMD decode; on random tiny
+                    // weights a few near-tied top-3 routes can flip, so assert finite logits on every row plus
+                    // tight aggregate cosine across all `2 * n` rows (any misaligned slot/chunk collapses cosine).
+                    const wf = std.mem.bytesAsSlice(f32, want.items);
+                    const gf = std.mem.bytesAsSlice(f32, got_row);
+                    var dot: f64 = 0;
+                    var wn: f64 = 0;
+                    var gn: f64 = 0;
+                    for (wf, gf) |wv, gv| {
+                        try testing.expect(std.math.isFinite(gv));
+                        dot += @as(f64, gv) * wv;
+                        wn += @as(f64, wv) * wv;
+                        gn += @as(f64, gv) * gv;
+                    }
+                    const cos = dot / @sqrt(gn * wn);
+                    try testing.expect(std.math.isFinite(cos) and cos > 0.4);
+                    total_cos += cos;
+                    if (cos > 0.95) high_cos += 1;
+                    total_rows_checked += 1;
+                }
+                try testing.expectEqual(solo[i].position(), joined[i].position());
+                ids[i] = try argmaxHost(&fx.xfm, one);
             }
-            try testing.expectEqual(solo[i].position(), joined[i].position());
-            ids[i] = try argmaxHost(&fx.xfm, one);
+        }
+        if (total_rows_checked > 0) {
+            const mean_cos = total_cos / @as(f64, @floatFromInt(total_rows_checked));
+            try testing.expect(mean_cos > 0.92);
+            try testing.expect(high_cos * 4 >= total_rows_checked * 3);
         }
     }
 }
@@ -3923,7 +3963,7 @@ test "dsv41 engine: 24-row and 32-row joined verify and draftBatch run on projec
     const fx = try heldStqWarmed();
     const m = fx.model();
     try testing.expect(m.dspark != null);
-    try testing.expectEqual(@as(usize, 32), m.maxJoinedRows());
+    try testing.expectEqual(@as(usize, 64), m.maxJoinedRows());
     fx.xfm.config.expert_resident = true;
     defer fx.xfm.config.expert_resident = false;
     m.serves_rows = true;
@@ -4009,7 +4049,7 @@ test "dsv41 engine: planned 24-row and 32-row runDraftBatch, runJoined, and runF
     defer fx.deinit();
     const m = fx.model();
     try testing.expect(m.dspark != null);
-    try testing.expectEqual(@as(usize, 32), m.maxJoinedRows());
+    try testing.expectEqual(@as(usize, 64), m.maxJoinedRows());
     m.serves_rows = true;
     defer m.serves_rows = false;
 
@@ -7679,5 +7719,148 @@ fn checkPlannedAblation(dir: []const u8, adaptive: bool) !void {
             for (views) |v| try mlx.check(mlx.mlx_array_eval(v));
         }
         try Peak.check(base, limit);
+    }
+}
+
+test "dsv41 serving: 64-slot joined decode executes B=20, B=32, B=64 via forwardRowsDeferred, forwardRowsViews, draftBatch, and finishGroupVerify without Dsv41RowsWidth, and caps at 16 on SIMD (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    const exl3 = @import("sushi_exl3");
+    if (!exl3.kernels.gemmNaxOn()) return error.SkipZigTest;
+    const dsv = @import("dsv41_model.zig");
+    const dsv41_plan = @import("dsv41_plan.zig");
+    const dsv41_sample_plan = @import("dsv41_sample_plan.zig");
+
+    const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+    var fx: EngineFixture = undefined;
+    try fx.prepare(dir, null, 64 << 20);
+    fx.config.stream_mtp_head = true;
+    fx.config.overrides.mtp = true;
+    fx.config.expert_resident = true;
+    try fx.load(dir);
+    defer fx.deinit();
+
+    const m = fx.model();
+    try testing.expect(m.dspark != null);
+    try testing.expectEqual(@as(usize, 64), m.maxJoinedRows());
+    m.serves_rows = true;
+    m.joined_rows_cap = 0;
+    defer m.serves_rows = false;
+
+    const reach: usize = @min(@as(usize, m.cfg.max_pos), 64);
+    const n_max: usize = dsv41_store.max_joined_slots;
+    var buf: [96]u32 = undefined;
+    const tokens = fx.prompt(&buf);
+
+    var reqs: [n_max]dsv.Request = @splat(.{});
+    defer for (&reqs) |*r| r.deinit();
+    var seg_ids: [n_max][1]u32 = undefined;
+    var segs: [n_max]dsv41_forward.Seg = undefined;
+    var rptrs: [n_max]*dsv.Request = undefined;
+    var t1s: [n_max]u32 = undefined;
+
+    // Seed all 64 requests with live states in the wide region first.
+    {
+        const own = dsv.ownBegin(m);
+        defer dsv.ownEnd(m, own);
+        for (0..n_max) |i| {
+            const lent = dsv.lend(m, &reqs[i]);
+            defer lent.end();
+            try dsv.reserveNew(m, reach);
+            const pre = try dsv.extend(m, tokens[i % 16 .. i % 16 + 4], .last);
+            try mlx.check(mlx.mlx_array_eval(pre));
+            _ = mlx.mlx_array_free(pre);
+            seg_ids[i] = .{tokens[20 + (i % 32)]};
+            segs[i] = .{ .request = &reqs[i], .ids = &seg_ids[i] };
+            rptrs[i] = &reqs[i];
+            t1s[i] = tokens[20 + (i % 32)];
+        }
+    }
+
+    // 1. Wide (unplanned) serving entrypoints: B=20, B=32, B=64 via forwardRowsDeferred, dsv41DraftBatch, dsv41FinishGroupVerify.
+    for ([_]usize{ 20, 32, 64 }) |B| {
+        const lg = try dsv41_serving.forwardRowsDeferred(&fx.xfm, segs[0..B]);
+        defer _ = mlx.mlx_array_free(lg);
+        try mlx.check(mlx.mlx_array_eval(lg));
+        const sh = mlx.getShape(lg);
+        try testing.expectEqual(@as(usize, 2), sh.len);
+        try testing.expectEqual(@as(c_int, @intCast(B)), sh[0]);
+        try testing.expectEqual(@as(c_int, @intCast(m.cfg.vocab)), sh[1]);
+        const data = (mlx.mlx_array_data_float32(lg) orelse return error.NoLogits)[0 .. B * m.cfg.vocab];
+        for (data[0..@min(data.len, 64)]) |v| try testing.expect(std.math.isFinite(v));
+    }
+
+    // 20-slot grouped DSpark draftBatch + verify + finishGroupVerify through dsv41_serving (1 row/slot draft -> 2 rows/slot verify = 40 total rows).
+    {
+        const B_grp: usize = 20;
+        var widths: [B_grp]u32 = @splat(1);
+        var drafts: [B_grp]dsv41_forward.Draft = undefined;
+        var made_d: usize = 0;
+        defer for (drafts[0..made_d]) |*d| d.deinit();
+        try dsv41_serving.dsv41DraftBatch(&fx.xfm, rptrs[0..B_grp], t1s[0..B_grp], &widths, &drafts, false);
+        made_d = B_grp;
+
+        var v_segs: [B_grp]dsv41_forward.Seg = undefined;
+        var opened: usize = 0;
+        errdefer for (0..opened) |i| dsv41_forward.dropVerifyReq(&reqs[i]);
+        for (0..B_grp) |i| {
+            try dsv41_forward.beginVerifyReq(m, &reqs[i], 2);
+            opened = i + 1;
+            v_segs[i] = .{ .request = &reqs[i], .ids = drafts[i].ids[0..2] };
+        }
+        const v_lg = try dsv41_serving.forwardRowsDeferred(&fx.xfm, &v_segs);
+        defer _ = mlx.mlx_array_free(v_lg);
+        try mlx.check(mlx.mlx_array_eval(v_lg));
+        try testing.expectEqual(@as(c_int, @intCast(B_grp * 2)), mlx.getShape(v_lg)[0]);
+
+        var accepteds: [B_grp]usize = @splat(1);
+        try dsv41_serving.dsv41FinishGroupVerify(&fx.xfm, rptrs[0..B_grp], &accepteds, false);
+        opened = 0;
+    }
+
+    // 2. Planned serving path (dsv41_plan.record + makeArena + forwardRowsViews -> runJoined) at B=20, B=32, B=64.
+    {
+        const own_rec = dsv.ownBegin(m);
+        defer dsv.ownEnd(m, own_rec);
+        const p = try dsv41_plan.record(m, m.gpa, reach, reach, m.servedJoinedRows());
+        m.plans = p;
+        try dsv41_sample_plan.record(m, p, .{});
+        try dsv41_plan.makeArena(m, p);
+        try testing.expectEqual(@as(usize, 64), p.joined);
+        for (0..n_max) |i| try m.makeRequestLogits(&reqs[i]);
+    }
+    for ([_]usize{ 20, 32, 64 }) |B| {
+        var views: [n_max]mlx.mlx_array = @splat(.{ .ctx = null });
+        defer for (views[0..B]) |*v| if (v.ctx != null) {
+            _ = mlx.mlx_array_free(v.*);
+            v.* = .{ .ctx = null };
+        };
+        try dsv41_serving.forwardRowsViews(&fx.xfm, segs[0..B], false, views[0..B]);
+        try mlx.check(mlx.mlx_array_eval(views[0]));
+        for (views[0..B]) |v| {
+            const sh = mlx.getShape(v);
+            try testing.expectEqual(@as(usize, 3), sh.len);
+            try testing.expectEqual(@as(c_int, 1), sh[0]);
+            try testing.expectEqual(@as(c_int, 1), sh[1]);
+            try testing.expectEqual(@as(c_int, @intCast(m.cfg.vocab)), sh[2]);
+        }
+    }
+
+    // 3. Non-NAX SIMD gate (`forceMatrix(false)`): cleanly caps at 16 slots and returns `Dsv41RowsWidth` at B=17.
+    {
+        const simd_scope = exl3.device.forceMatrix(false);
+        defer simd_scope.end();
+        try testing.expectEqual(@as(usize, 16), dsv41_store.joinedSlotsCap());
+        try testing.expectEqual(@as(usize, 16), m.maxJoinedRows());
+        try testing.expectError(error.Dsv41RowsWidth, dsv41_serving.forwardRowsDeferred(&fx.xfm, segs[0..17]));
+        var views17: [17]mlx.mlx_array = @splat(.{ .ctx = null });
+        try testing.expectError(error.Dsv41RowsWidth, dsv41_serving.forwardRowsViews(&fx.xfm, segs[0..17], false, &views17));
+        try testing.expectError(error.Dsv41RowsWidth, dsv41_plan.runJoined(m, segs[0..17], false, &views17));
+        var views16: [16]mlx.mlx_array = @splat(.{ .ctx = null });
+        defer for (&views16) |*v| if (v.ctx != null) {
+            _ = mlx.mlx_array_free(v.*);
+            v.* = .{ .ctx = null };
+        };
+        try dsv41_serving.forwardRowsViews(&fx.xfm, segs[0..16], false, &views16);
+        try mlx.check(mlx.mlx_array_eval(views16[0]));
     }
 }

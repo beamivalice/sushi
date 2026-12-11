@@ -5,7 +5,22 @@
 //!   and inter-segment output barriers.
 //! - Batched in-place KV window ring writer (`kvRowRingBatchInPlace`) collapsing up to 8 requests'
 //!   `kvRowRingInPlace` launches into a single Cooler `launchInPlace` dispatch with full per-ring
-//!   CoW/alias/dependency tracking.
+//!   CoW/alias/dependency tracking (chunked ceil(n/8) for n>8, so B=32/64 slots stay one booking per
+//!   8-ring chunk with full upfront validation).
+//!
+//! Multi-slot sparse DSA decode packing (#1677 Qwen4 analogue): `attnDecodeSpan` already batches
+//! every joined segment into ONE launch per segment into a shared disjoint output (no per-slot
+//! concat), and `effectiveSplits` caps split-K at high concurrency, so B=32/64 joined slots ride
+//! the same single dispatch per segment/layer. The remaining per-slot cost is the per-segment
+//! sparse top-k *gather* of compressed KV (`compressedPicks` in `dsv41_mla.zig`): each slot still
+//! scans its own indexer scores. Exact next steps to pack that gather like #1677: (1) hoist the
+//! indexer Q/weight projections across slots (already done in `attentionRowsJoined` via `idx_all`
+//! when `L <= JOINED_NARROW_ROWS`); (2) add a batched top-k kernel taking `[slots, nc]` scores +
+//! per-slot `clen` and emitting one packed `[slots*K]` picks tensor + offsets, replacing the
+//! per-slot `indexTopk` loop; (3) feed that packed tensor to a span kernel with a per-row
+//! `comp_base` meta (packed FP4 code/scale stride differs per slot only by `nc`, so a single
+//! `slot_stride` meta suffices when stores are slot-major). Until (2) lands, B=17..64 correctness
+//! rides the existing per-segment span path unchanged.
 //!
 //! Leaf helper below `dsv41_mla.zig`: imports only `dsv41_kernels.zig`, `dsv41_qat.zig`,
 //! `dsv41_scope.zig`, `metal_def.zig`, `nax_gate.zig`, and `mlx.zig`.
@@ -2252,5 +2267,154 @@ test "dsv41_mla_joined: kvRowRingBatchInPlace handles n=9,10 multi-chunk writes 
         const of = try sc_mod.hostF32(try sc.astype(orig_rings[i], .float32));
         const tf = try sc_mod.hostF32(try sc.astype(test_rings[i], .float32));
         try testing.expectEqualSlices(f32, of, tf);
+    }
+}
+
+test "dsv41_mla_joined: 64-slot joined decode B=32,64 attnDecodeSpan matches per-slot attnDecode (packed sparse DSA)" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was;
+    const s = mlx.engine.stream();
+    var sc = Scope.plain(testing.allocator, s);
+    defer sc.deinit();
+    var prng = std.Random.DefaultPrng.init(0x64_32);
+    const rnd = prng.random();
+    const H: usize = 32;
+    const D: usize = 256;
+    const rd: usize = 64;
+    const window: usize = 64;
+    const cap: usize = 80;
+    const K: usize = 200;
+    const nc: usize = 240;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+    const sink = try makeF32(&sc, rnd, &.{ 1, H, 1 }, 0.5);
+    const freqs = try makeF32(&sc, rnd, &.{rd / 2}, 0.05);
+    // B=32 and B=64 single-row slots (plain joined decode) + a multi-row tail segment past 32 slots.
+    for ([_]usize{ 32, 64 }) |B| {
+        const total_rows: usize = B;
+        const q_all = try makeBf16(&sc, rnd, &.{ ci(total_rows), H, D }, 0.5);
+        const rings = try sc.a.alloc(A, B);
+        defer sc.a.free(rings);
+        const comps = try sc.a.alloc(A, B);
+        defer sc.a.free(comps);
+        const topks = try sc.a.alloc(A, B);
+        defer sc.a.free(topks);
+        for (0..B) |i| {
+            rings[i] = try makeBf16(&sc, rnd, &.{ cap, D }, 0.5);
+            comps[i] = try makeBf16(&sc, rnd, &.{ nc, D }, 0.5);
+            const p = try sc.a.alloc(i32, K);
+            defer sc.a.free(p);
+            for (p, 0..) |*v, j| v.* = if (j % 17 == 0) -1 else @intCast((j * 7 + i * 13) % nc);
+            topks[i] = try sc.ints(p, &.{ 1, ci(K) });
+        }
+        for ([_]bool{ false, nax_gate.verifyQmmNaxAvailable() }) |use_nax| {
+            for ([_]usize{ 4, 0 }) |groups| {
+                var ref_parts = try sc.a.alloc(A, B);
+                defer sc.a.free(ref_parts);
+                var span_out: A = sc_mod.none;
+                for (0..B) |i| {
+                    var grouped_ref = false;
+                    var grouped_span = false;
+                    const args: kernels.DecodeArgs = .{
+                        .q = try sc.slice(q_all, 0, i, i + 1),
+                        .ring = rings[i],
+                        .comp = comps[i],
+                        .topk = topks[i],
+                        .sink = sink,
+                        .p0 = 5 + i * 3,
+                        .window = window,
+                        .scale = scale,
+                        .freqs = freqs,
+                        .rd = rd,
+                        .qat_fp8 = true,
+                        .out_dt = .bfloat16,
+                        .groups = groups,
+                        .grouped = &grouped_ref,
+                        .nax = use_nax,
+                    };
+                    ref_parts[i] = try kernels.attnDecode(&sc, args);
+                    try testing.expectEqual(groups > 0, grouped_ref);
+                    var span_args = args;
+                    span_args.grouped = &grouped_span;
+                    const out = try attnDecodeSpan(&sc, span_args, .{ .into = span_out, .first = i, .rows = total_rows });
+                    try testing.expectEqual(groups > 0, grouped_span);
+                    if (span_out.ctx == null) span_out = out;
+                }
+                const ref_cat = try sc.concat(ref_parts, if (groups > 0) 1 else 0);
+                const got_f = try sc_mod.hostF32(try sc.astype(span_out, .float32));
+                const ref_f = try sc_mod.hostF32(try sc.astype(ref_cat, .float32));
+                try testing.expectEqual(ref_f.len, got_f.len);
+                var peak: f64 = 1e-6;
+                var max_err: f64 = 0.0;
+                for (ref_f, got_f) |r, g| {
+                    try testing.expect(!std.math.isNan(g) and !std.math.isInf(g));
+                    peak = @max(peak, @abs(@as(f64, r)));
+                    max_err = @max(max_err, @abs(@as(f64, r) - @as(f64, g)));
+                }
+                if (!use_nax) {
+                    try testing.expectEqualSlices(f32, ref_f, got_f);
+                } else {
+                    // Solo `B=1` NAX uses split-K (`splits > 1`) while wide `B=32/64` NAX uses `splits = 1`;
+                    // BF16 reduction order differs by <= 4e-3 while non-NAX above is bit-identical.
+                    try testing.expect(max_err <= 5e-3);
+                }
+            }
+        }
+    }
+}
+
+test "dsv41_mla_joined: kvRowRingBatchInPlace B=32,64 joined slots matches per-slot kvRowRingInPlace" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was;
+    const s = mlx.engine.stream();
+    var sc = Scope.plain(testing.allocator, s);
+    defer sc.deinit();
+    var prng = std.Random.DefaultPrng.init(0x64_33);
+    const rnd = prng.random();
+    const D: usize = 256;
+    const rd: usize = 64;
+    const eps: f32 = 1e-6;
+    const w = try makeBf16(&sc, rnd, &.{D}, 0.5);
+    const freqs = try makeF32(&sc, rnd, &.{rd / 2}, 0.05);
+    for ([_]usize{ 32, 64 }) |B| {
+        const cap: usize = 32;
+        const kv_all = try makeBf16(&sc, rnd, &.{ ci(B), D }, 0.5);
+        const pos_host = try sc.a.alloc(i32, B);
+        defer sc.a.free(pos_host);
+        for (pos_host, 0..) |*v, i| v.* = @intCast(i * 7);
+        const pos_all = try sc.ints(pos_host, &.{ci(B)});
+        const ref_rings = try sc.a.alloc(A, B);
+        defer sc.a.free(ref_rings);
+        const got_rings = try sc.a.alloc(A, B);
+        defer sc.a.free(got_rings);
+        const targets = try sc.a.alloc(RingTarget, B);
+        defer sc.a.free(targets);
+        for (0..B) |i| {
+            const init_r = try makeBf16(&sc, rnd, &.{ ci(cap), D }, 0.5);
+            ref_rings[i] = try sc.contiguous(init_r);
+            got_rings[i] = try sc.contiguous(init_r);
+            targets[i] = .{ .ring = got_rings[i], .cap = cap, .row = i, .rows = 1 };
+            try testing.expect(try kernels.kvRowRingInPlace(
+                &sc,
+                try sc.slice(kv_all, 0, i, i + 1),
+                w,
+                freqs,
+                try sc.slice(pos_all, 0, i, i + 1),
+                rd,
+                eps,
+                true,
+                ref_rings[i],
+                cap,
+            ));
+        }
+        try testing.expect(try kvRowRingBatchInPlace(&sc, kv_all, w, freqs, pos_all, rd, eps, true, targets));
+        for (0..B) |i| {
+            const rf = try sc_mod.hostF32(try sc.astype(ref_rings[i], .float32));
+            const gf = try sc_mod.hostF32(try sc.astype(got_rings[i], .float32));
+            try testing.expectEqualSlices(f32, rf, gf);
+        }
     }
 }

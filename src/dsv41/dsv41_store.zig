@@ -28,21 +28,33 @@ pub const nil_slot: Slot = @splat(none);
 /// Point slots a state owns: a live record's points (`dsv41_prefix.live_point_cap`) and a prefill's
 /// (`dsv41_prefix.checkpoint_cap`), at one row and on a seat alike.
 pub const point_slots: usize = 12;
-/// Maximum concurrent requests joined in one forward (`PassFixed` slot count, decoupled from total joined rows).
-pub const max_joined_slots: usize = 16;
+/// Compile-time capacity of per-slot fixed owners (`PassFixed` slot arrays); the live admission is
+/// `joinedSlotsCap()` (hardware-gated), so the arrays are sized for the widest future joined tick
+/// without letting a non-NAX GPU admit more than its row ceiling.
+pub const max_joined_slots: usize = 64;
 
-/// Maximum rows of one narrow/joined forward pass (`x`, `cpre`, `targets`, `engram_rows`) that the fixed
-/// owners are sized for: the live hardware ceiling (`sched.hwJoinedRowsMax()`: 32 on NAX, 16 without, 64 on
-/// wider matrix units), never below the verify width. Sizing from the live ceiling rather than the
-/// compile-time `NAX_ROWS_MAX` keeps a 64-slot joined tick landing in the fixed owners instead of failing
-/// `storeFixed`'s cap check with `Dsv41FixedOverflow`.
-pub fn narrowCap() usize {
-    return @max(@as(usize, cfg_mod.verify_rows), @import("../arch/sched.zig").hwJoinedRowsMax());
+/// Compile-time ceiling of one narrow/joined forward pass's fixed owners (`x`, `cpre`, `targets`,
+/// `engram_rows`): sized from `exl3.project_rows.NAX_ROWS_MAX` (64 since the Qwen4/Dsv4.1 64-slot port,
+/// 32 before), covering every hardware the binary may run on; the live per-pass sizes come from
+/// `narrowCap()`.
+pub const narrow_cap: usize = @max(cfg_mod.verify_rows, @as(usize, @intCast(exl3.project_rows.NAX_ROWS_MAX)));
+
+/// SIMD-ceiling slots (16) on hardware without matrix units, where the joined tick stays narrow.
+pub const simd_joined_slots: usize = 16;
+
+/// The live hardware ceiling on one joined forward's rows AND concurrent slots on this GPU:
+/// `NAX_ROWS_MAX` (64) with matrix units, `ROWS_SMAT_MAX` (16) on the SIMD arm. This is the runtime
+/// gate that keeps `B=17..64` joined decode NAX-only while every fixed array above stays sized at the
+/// compile-time ceiling, so no slot index, stack array, or scratch buffer can clip or OOB at 17..64.
+pub fn joinedSlotsCap() usize {
+    return @intCast(exl3.project_rows.rowsMax(.{ .exact = true, .wide = true }));
 }
 
-/// The widest `narrowCap()` can be: every fixed-owner cap below is computed from the live one, so this only
-/// documents the ceiling.
-pub const narrow_cap_max: usize = 64;
+/// Rows of one narrow/joined pass the fixed owners are actually sized for on this GPU: the live joined
+/// ceiling, floored at one slot's verify width so solo verify never needs the wide owners.
+pub fn narrowCap() usize {
+    return @max(@as(usize, @intCast(cfg_mod.verify_rows)), joinedSlotsCap());
+}
 
 /// Maximum rows of one speculative-routed pass (`specOn` / `specOnRows` disable route-spec past `DECODE_ROWS_MAX`).
 pub const spec_cap: usize = @max(cfg_mod.verify_rows, exl3.kernels.DECODE_ROWS_MAX);
@@ -1610,8 +1622,9 @@ pub const PassFixed = struct {
     urows_cap: [max_joined_slots]c_int = @splat(0),
     cand_i32_cap: c_int = 0,
     cand_bool_cap: c_int = 0,
+    slot_cap: usize = 0,
 
-    /// Row capacity allocated per active joined slot in `PassFixed.urows`: every slot (`0..max_joined_slots`)
+    /// Row capacity allocated per active joined slot in `PassFixed.urows`: every live slot (`0..joinedSlotsCap()`)
     /// gets `slot_row_cap` rows so multi-row grouped verify keeps `cache_unpacked` enabled across all slots,
     /// matching `topk`, `uids`, and `cand_*`.
     pub fn urowsSlotRows() usize {
@@ -1638,22 +1651,27 @@ pub const PassFixed = struct {
     }
 
     pub fn init(c: *const cfg_mod.Config, act: mlx.mlx_dtype, has_dspark: bool, has_spec: bool, has_engram: bool, engram_cols: usize, serves_rows: bool, reach: usize, s: S) !PassFixed {
+        return initWithSlots(c, act, has_dspark, has_spec, has_engram, engram_cols, if (serves_rows) joinedSlotsCap() else 1, reach, s);
+    }
+
+    pub fn initWithSlots(c: *const cfg_mod.Config, act: mlx.mlx_dtype, has_dspark: bool, has_spec: bool, has_engram: bool, engram_cols: usize, slot_cap: usize, reach: usize, s: S) !PassFixed {
         const owned = mlx.engine.widePhase();
         defer owned.end();
         var self: PassFixed = .{};
         errdefer self.deinit();
 
-        self.x_cap = ci(narrowCap() * c.hc_mult * c.dim);
-        self.cpre_cap = ci(narrowCap() * c.hc_mult);
+        const ncap = narrowCap();
+        self.x_cap = ci(ncap * c.hc_mult * c.dim);
+        self.cpre_cap = ci(ncap * c.hc_mult);
         try fixed_ring.ensureSlice(&self.x, self.x_cap, act, s);
         try fixed_ring.ensureSlice(&self.cpre, self.cpre_cap, .float32, s);
 
         if (has_dspark) {
-            self.target_cap = ci(narrowCap() * c.dim);
+            self.target_cap = ci(ncap * c.dim);
             try fixed_ring.ensureSlice(self.targets[0..c.dspark.n_targets], self.target_cap, act, s);
         }
         if (has_engram and engram_cols > 0) {
-            self.engram_cap = ci(narrowCap() * engram_cols * c.engram.head_dim);
+            self.engram_cap = ci(ncap * engram_cols * c.engram.head_dim);
             try fixed_ring.ensureSlice(self.engram_rows[0..c.engram.n], self.engram_cap, act, s);
         }
         if (has_spec) {
@@ -1689,7 +1707,8 @@ pub const PassFixed = struct {
             }
         }
 
-        const n_slots: usize = if (serves_rows) max_joined_slots else 1;
+        const n_slots: usize = std.math.clamp(slot_cap, 1, joinedSlotsCap());
+        self.slot_cap = n_slots;
         if (c.index_topk > 0) {
             self.topk_cap = ci(slot_row_cap * c.index_topk);
             const ur_cap = ci(urowsSlotElems(c));
@@ -1737,6 +1756,8 @@ pub const PassFixed = struct {
         fixed_ring.freeSlice(&self.sel_topk);
         fixed_ring.freeSlice(&self.sel_cand_i32);
         fixed_ring.freeSlice(&self.sel_cand_bool);
+        self.urows_cap = @splat(0);
+        self.slot_cap = 0;
     }
 
     pub fn bytes(self: *const PassFixed) u64 {
@@ -1933,32 +1954,32 @@ test "dsv41 store: ensureFixedOwners sizes spec_undo.win to window without DSpar
     try testing.expect(st.points.?.slots[0].layers[1][1] == null);
 }
 
-test "dsv41 store: PassFixed decouples 16 joined slots from live hwJoinedRowsMax narrow buffers" {
-    const sched = @import("../arch/sched.zig");
-    try testing.expectEqual(@as(usize, 16), max_joined_slots);
-    try testing.expectEqual(@max(@as(usize, cfg_mod.verify_rows), sched.hwJoinedRowsMax()), narrowCap());
-    {
-        const scope = exl3.device.forceMatrix(false);
-        defer scope.end();
-        try testing.expectEqual(@as(usize, cfg_mod.verify_rows), narrowCap());
-    }
-    {
-        const scope = exl3.device.forceMatrix(true);
-        defer scope.end();
-        try testing.expectEqual(@max(@as(usize, cfg_mod.verify_rows), @as(usize, @intCast(exl3.project_rows.NAX_ROWS_MAX))), narrowCap());
-    }
+test "dsv41 store: PassFixed decouples 64 joined slots from the live narrow ceiling" {
+    try testing.expectEqual(@as(usize, 64), max_joined_slots);
+    try testing.expectEqual(@as(usize, 16), simd_joined_slots);
+    try testing.expectEqual(@max(@as(usize, 17), @as(usize, @intCast(exl3.project_rows.NAX_ROWS_MAX))), narrow_cap);
     try testing.expectEqual(@as(usize, 17), spec_cap);
     try testing.expectEqual(@as(usize, 17), slot_row_cap);
     try testing.expectEqual(slot_row_cap, PassFixed.urowsSlotRows());
     const pf: PassFixed = .{};
-    try testing.expectEqual(@as(usize, 16), pf.topk.len);
-    try testing.expectEqual(@as(usize, 16), pf.uids.len);
-    try testing.expectEqual(@as(usize, 16), pf.urows.len);
-    try testing.expectEqual(@as(usize, 16), pf.cand_i32.len);
-    try testing.expectEqual(@as(usize, 16), pf.cand_bool.len);
+    try testing.expectEqual(@as(usize, 64), pf.topk.len);
+    try testing.expectEqual(@as(usize, 64), pf.uids.len);
+    try testing.expectEqual(@as(usize, 64), pf.urows.len);
+    try testing.expectEqual(@as(usize, 64), pf.cand_i32.len);
+    try testing.expectEqual(@as(usize, 64), pf.cand_bool.len);
+    try testing.expectEqual(@as(usize, 64), pf.sel_topk.len);
+    try testing.expectEqual(@as(usize, 64), pf.urows_cap.len);
+    // Live gate: NAX serves the full 64-slot capacity, SIMD stays at the 16-slot ceiling.
+    try testing.expect(joinedSlotsCap() == @as(usize, @intCast(exl3.project_rows.NAX_ROWS_MAX)) or
+        joinedSlotsCap() == simd_joined_slots);
+    try testing.expectEqual(@max(@as(usize, 17), joinedSlotsCap()), narrowCap());
+    try testing.expect(pf.canCacheUnpacked(&.{
+        .index_topk = 512,
+        .head_dim = 512,
+    }, max_joined_slots, 1) == false);
 }
 
-test "dsv41 store: PassFixed.urows enables cache_unpacked on slots 1..15 at rows_slot=2..6 and rejects undersized slots" {
+test "dsv41 store: PassFixed.urows enables cache_unpacked on slots 1..63 at rows_slot=2..6 and rejects undersized slots" {
     var c: cfg_mod.Config = .{ .index_topk = 512, .head_dim = 512 };
     const want_elems = slot_row_cap * 512 * 512;
     try testing.expectEqual(want_elems, PassFixed.urowsSlotElems(&c));
@@ -2014,7 +2035,8 @@ test "dsv41 store: PassFixed.init allocates full slot_row_cap urows across all j
 
     var pf_joined = try PassFixed.init(&c, .bfloat16, false, false, false, 0, true, 64, s);
     defer pf_joined.deinit();
-    for (0..max_joined_slots) |slot| {
+    try testing.expectEqual(joinedSlotsCap(), pf_joined.slot_cap);
+    for (0..joinedSlotsCap()) |slot| {
         try testing.expect(pf_joined.urows[slot] != null);
         try testing.expect(pf_joined.uids[slot] != null);
         try testing.expectEqual(want_cap, pf_joined.urows_cap[slot]);
@@ -2023,12 +2045,41 @@ test "dsv41 store: PassFixed.init allocates full slot_row_cap urows across all j
 
     var pf_solo = try PassFixed.init(&c, .bfloat16, false, false, false, 0, false, 64, s);
     defer pf_solo.deinit();
+    try testing.expectEqual(@as(usize, 1), pf_solo.slot_cap);
     try testing.expect(pf_solo.urows[0] != null);
     try testing.expectEqual(want_cap, pf_solo.urows_cap[0]);
+    if (joinedSlotsCap() > 1 and joinedSlotsCap() < max_joined_slots) {
+        // Joined owns slots `0..joinedSlotsCap()`; the rest of the 64-slot capacity stays empty (SIMD-safe).
+        try testing.expect(pf_joined.urows[joinedSlotsCap() - 1] != null);
+        try testing.expect(pf_joined.urows[joinedSlotsCap()] == null);
+    }
     for (1..max_joined_slots) |slot| {
         try testing.expect(pf_solo.urows[slot] == null);
         try testing.expectEqual(@as(c_int, 0), pf_solo.urows_cap[slot]);
         try testing.expect(!pf_solo.canCacheUnpacked(&c, slot, 2));
+    }
+
+    // Bounded active slot ceiling (`initWithSlots`): allocates only `slot_cap` slots (clamped to `joinedSlotsCap()`)
+    // so lower-concurrency loads do not allocate 64 full `urows` buffers needlessly.
+    {
+        var pf_20 = try PassFixed.initWithSlots(&c, .bfloat16, false, false, false, 0, 20, 64, s);
+        errdefer pf_20.deinit();
+        const want_n = @min(@as(usize, 20), joinedSlotsCap());
+        try testing.expectEqual(want_n, pf_20.slot_cap);
+        for (0..want_n) |slot| try testing.expect(pf_20.urows[slot] != null);
+        for (want_n..max_joined_slots) |slot| try testing.expect(pf_20.urows[slot] == null);
+        pf_20.deinit();
+        try testing.expectEqual(@as(usize, 0), pf_20.slot_cap);
+        try testing.expectEqual(@as(c_int, 0), pf_20.urows_cap[0]);
+    }
+    {
+        const simd_scope = exl3.device.forceMatrix(false);
+        defer simd_scope.end();
+        var pf_simd = try PassFixed.initWithSlots(&c, .bfloat16, false, false, false, 0, 24, 64, s);
+        defer pf_simd.deinit();
+        try testing.expectEqual(simd_joined_slots, pf_simd.slot_cap);
+        for (0..simd_joined_slots) |slot| try testing.expect(pf_simd.urows[slot] != null);
+        for (simd_joined_slots..max_joined_slots) |slot| try testing.expect(pf_simd.urows[slot] == null);
     }
 }
 

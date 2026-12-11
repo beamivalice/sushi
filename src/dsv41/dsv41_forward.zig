@@ -60,7 +60,7 @@ pub const Seg = struct { request: *Request, ids: []const u32, loop_cd: bool = tr
 pub fn extendRows(m: *Model, segs: []const Seg) !A {
     const n = segs.len;
     const cap = m.servedJoinedRows();
-    if (n == 0 or n > store_mod.max_joined_slots or n > cap) return error.Dsv41RowsWidth;
+    if (n == 0 or n > store_mod.max_joined_slots or n > store_mod.joinedSlotsCap() or n > cap) return error.Dsv41RowsWidth;
     var variants: [store_mod.max_joined_slots]projection.Span = undefined;
     const previous = projection.spans;
     defer projection.spans = previous;
@@ -214,9 +214,14 @@ fn captureJoinedTargets(sc: *Scope, m: *const Model, ps: []Pass, segs: []const A
     };
 }
 
+/// Maximum segments eligible for speculative joined routing (`specEligibleRows` disables past `DECODE_ROWS_MAX`
+/// total rows, and each segment has >= 1 row, so `ps.len <= DECODE_ROWS_MAX`). Keeping undo arrays sized here
+/// avoids 4x stack-frame bloat on `JoinedRows` at 64-slot joined decode.
+const spec_undo_cap: usize = exl3.kernels.DECODE_ROWS_MAX;
+
 const JoinedSpecEntry = struct {
     u: Unresolved,
-    undos: [store_mod.max_joined_slots]Undo = undefined,
+    undos: [spec_undo_cap]Undo = undefined,
     n_undo: usize = 0,
     uses_fixed_undo: bool = false,
     visit: usize = 0,
@@ -852,9 +857,10 @@ fn passLayerRowsWithAnchor(m: *Model, ps: []Pass, joined: *Shared, li: usize, ro
         const use_fixed_undo = rows.spec_ring.acquireFixedUndo();
         var undo_slot_held = use_fixed_undo;
         defer if (undo_slot_held) rows.spec_ring.releaseFixedUndo(true);
-        var undos: [store_mod.max_joined_slots]Undo = undefined;
+        var undos: [spec_undo_cap]Undo = undefined;
         var n_undo: usize = 0;
         defer for (undos[0..n_undo]) |*u| u.deinit();
+        std.debug.assert(ps.len <= undos.len);
         for (ps) |*p| {
             undos[n_undo] = try Undo.takeAt(&m.cfg, p.st, li, p.ids.len, m.s, use_fixed_undo);
             n_undo += 1;
@@ -945,13 +951,14 @@ fn passLayerRowsWithAnchor(m: *Model, ps: []Pass, joined: *Shared, li: usize, ro
     const cb_stride = rows.spec_gate.cbStride(max_depth);
     const ride_cb = moe_mod.shouldRideSpecCB(mlx.engine.isStream(m.s), cb_stride, rows.spec_ring.cb_batch_pos, canNextSpecRows(m, total_rows, li));
 
-    var undos: [store_mod.max_joined_slots]Undo = undefined;
+    var undos: [spec_undo_cap]Undo = undefined;
     var n_undo: usize = 0;
     var use_fixed_undo = false;
     var undo_slot_held = false;
     defer for (undos[0..n_undo]) |*u| u.deinit();
     defer if (undo_slot_held) rows.spec_ring.releaseFixedUndo(true);
     if (!rows.spec_ring.isEmpty()) {
+        std.debug.assert(ps.len <= undos.len);
         use_fixed_undo = rows.spec_ring.acquireFixedUndo();
         undo_slot_held = use_fixed_undo;
         for (ps) |*p| {
@@ -1511,7 +1518,7 @@ pub fn draftBatch(
     const cap = m.servedJoinedRows();
     var total_b: usize = 0;
     var rows_usize: [store_mod.max_joined_slots]usize = undefined;
-    if (n_reqs > rows_usize.len) return error.Dsv41RowsWidth;
+    if (n_reqs > rows_usize.len or n_reqs > store_mod.joinedSlotsCap()) return error.Dsv41RowsWidth;
     for (reqs, widths, 0..) |req, b, i| {
         if (b == 0 or b > c.dspark.block) return error.Dsv41RowsWidth;
         if (req.state == null) return error.Dsv41NoLiveState;
@@ -1826,7 +1833,7 @@ pub fn abortVerifyReq(m: *Model, req: *Request) void {
 /// Cuts back every request's open verify snapshot to `accepteds[i] + 1` rows in O(1), and joins all kept main-row
 /// commits into ONE `ds.main_proj` + stage `wkv` pass (reading the ~40 MB `ds.main_proj` once instead of N times).
 pub fn finishVerifyJoined(m: *Model, reqs: []const *Request, accepteds: []const usize) !void {
-    if (reqs.len != accepteds.len or reqs.len > store_mod.max_joined_slots) return error.Dsv41RowsWidth;
+    if (reqs.len != accepteds.len or reqs.len > store_mod.max_joined_slots or reqs.len > store_mod.joinedSlotsCap()) return error.Dsv41RowsWidth;
     for (reqs, accepteds) |req, accepted| {
         const st = &(req.state orelse return error.Dsv41NoLiveState);
         if (st.verify) |v| {

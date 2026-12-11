@@ -3935,21 +3935,24 @@ test "dsv41 hcStageFast & hcStageFastEx: L=17, 24, 32 parity against wide fallba
     }
 }
 
-test "dsv41 moe: joinedDecodeMoeRow gates 17..32 joined .rows cleanly without touching solo prefill" {
+test "dsv41 moe: joinedDecodeMoeRow gates 17..64 joined .rows cleanly without touching solo prefill" {
     const prefill_mode: @import("sushi_exl3").project_rows.Mode = .{};
     const rows_mode: @import("sushi_exl3").project_rows.Mode = .{ .exact = true, .wide = true, .i8_row32 = true };
-    // <= 16 and > 32 stay off joinedDecodeMoeRow.
+    // <= 16 and > JOINED_NARROW_ROWS (64) stay off joinedDecodeMoeRow.
     try testing.expect(!moe_mod.joinedDecodeMoeRow(1, 6, rows_mode));
     try testing.expect(!moe_mod.joinedDecodeMoeRow(16, 6, rows_mode));
-    try testing.expect(!moe_mod.joinedDecodeMoeRow(33, 6, rows_mode));
+    try testing.expect(!moe_mod.joinedDecodeMoeRow(65, 6, rows_mode));
     // Solo prefill (i8_row32 == false) never enters joinedDecodeMoeRow.
-    for ([_]usize{ 17, 20, 24, 32 }) |r| {
+    for ([_]usize{ 17, 20, 24, 32, 48, 64 }) |r| {
         try testing.expect(!moe_mod.joinedDecodeMoeRow(r, 6, prefill_mode));
         try testing.expect(moe_mod.joinedDecodeMoeRow(r, 6, rows_mode));
     }
-    // Slot ceiling guard (`DECODE_GROUP_MAX_SLOTS = 512`): 32 * 16 = 512 ok, 32 * 17 = 544 rejected.
+    // Slot ceiling guard (`DECODE_GROUP_MAX_SLOTS = 512`): 32 * 16 = 512 ok, 32 * 17 = 544 rejected;
+    // 64 * 8 = 512 ok, 64 * 9 = 576 rejected.
     try testing.expect(moe_mod.joinedDecodeMoeRow(32, 16, rows_mode));
     try testing.expect(!moe_mod.joinedDecodeMoeRow(32, 17, rows_mode));
+    try testing.expect(moe_mod.joinedDecodeMoeRow(64, 8, rows_mode));
+    try testing.expect(!moe_mod.joinedDecodeMoeRow(64, 9, rows_mode));
 }
 
 test "dsv41 moe: joinedDecodeMoeDispatch selects sorted NAX + shared-expand on M5 and group=4 SIMD fallback off-NAX for rows=17,24,32" {
@@ -3966,7 +3969,7 @@ test "dsv41 moe: joinedDecodeMoeDispatch selects sorted NAX + shared-expand on M
     try testing.expectEqual(@as(?@TypeOf(moe_mod.joinedDecodeMoeDispatch(17, 6, 384, 5120, 2304, true, true, rows_mode, m5_ultra, .{}).?), null), moe_mod.joinedDecodeMoeDispatch(16, 6, 384, 5120, 2304, true, true, rows_mode, m5_ultra, .{}));
     try testing.expectEqual(@as(?@TypeOf(moe_mod.joinedDecodeMoeDispatch(17, 6, 384, 5120, 2304, true, true, rows_mode, m5_ultra, .{}).?), null), moe_mod.joinedDecodeMoeDispatch(32, 6, 384, 5120, 2304, true, true, prefill_mode, m5_ultra, .{}));
 
-    for ([_]usize{ 17, 24, 32 }) |rows| {
+    for ([_]usize{ 17, 24, 32, 48, 64 }) |rows| {
         // M5 Ultra NAX with opts.expand != null -> sorted_nax_shared_expand.
         const nax_exp = moe_mod.joinedDecodeMoeDispatch(rows, 6, 384, 5120, 2304, true, true, rows_mode, m5_ultra, .{}).?;
         try testing.expect(nax_exp.dp.routed_nax_prefill);

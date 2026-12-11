@@ -1757,3 +1757,76 @@ test "plannedRamDefaultBeside: min-only prefill_chunk_min = 16384 matches explic
     try testing.expectEqual(@as(u64, 16384), bills_ledger.chunkBeforeLoad(&cfg));
     try testing.expectEqual(explicit_16k, min_only_16k);
 }
+
+test "plannedRamDefaultBeside: auto-ctx conc floor preserves single-request, explicit --ctx-size, ledger, and off-ledger MLX transient+margin" {
+    try test_note.needArchs(&.{"qwen4"});
+    const server_state = @import("../server_state.zig");
+    const saved_ctx = server_state.server_config.max_context_size;
+    defer server_state.server_config.max_context_size = saved_ctx;
+
+    // 1. Ledger arch (qwen4_exp Cooler): auto-ctx conc > 1 takes max(terms.at(def_ctx), conc * terms.at(floor)),
+    //    single-request keeps terms.at(def_ctx), and explicit --ctx-size returns exact expertStreamingBesideBudgetBytes.
+    var qcfg: ModelConfig = .{
+        .model_type = "qwen4_exp",
+        .max_position_embeddings = 1_048_576,
+        .num_hidden_layers = 48,
+        .full_attention_interval = 4,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .linear_num_key_heads = 16,
+        .linear_num_value_heads = 32,
+        .linear_key_head_dim = 128,
+        .linear_value_head_dim = 128,
+        .linear_conv_kernel_dim = 4,
+        .serve_defaults = .{ .context = 262_144 },
+        .expert_streaming = true,
+        .expert_resident = true,
+        .cooler = .{ .for_test = true },
+    };
+    qcfg.prefix_cache.stamped = true;
+    qcfg.prefix_cache.plan = .{
+        .disk = .{ .mode = .off, .bytes = 0, .source = .flag },
+        .ram = .{ .enabled = false, .bytes = 0, .source = .flag },
+    };
+    server_state.server_config.max_context_size = 0;
+    qcfg.max_concurrent = 1;
+    const q_c1 = plannedRamDefaultBeside(&qcfg);
+    qcfg.max_concurrent = 4;
+    const q_c4 = plannedRamDefaultBeside(&qcfg);
+    qcfg.max_concurrent = 16;
+    const q_c16 = plannedRamDefaultBeside(&qcfg);
+    try testing.expect(q_c4 >= q_c1);
+    try testing.expect(q_c16 > q_c4);
+    const q_terms = bills_ledger.ledgerTermsAt(&qcfg, bills_policy.defaultKvBits(&qcfg), bills_ledger.chunkBoundsOf(&qcfg).max).?;
+    try testing.expectEqual(@max(q_terms.at(262_144), 16 *| q_terms.at(bills_ledger.AUTO_CONC_FLOOR_TOKENS)), q_c16);
+
+    // Explicit --ctx-size bypasses auto-ctx math completely.
+    server_state.server_config.max_context_size = 32_768;
+    try testing.expectEqual(budget_mod.expertStreamingBesideBudgetBytes(&qcfg), plannedRamDefaultBeside(&qcfg));
+
+    // 2. Off-ledger MLX path (`cooler = false`): auto-ctx conc > 1 keeps prefill working set + billMargin alongside
+    //    concurrent slots (both when def_ctx <= AUTO_CONC_FLOOR_TOKENS and when def_ctx > AUTO_CONC_FLOOR_TOKENS).
+    server_state.server_config.max_context_size = 0;
+    var mcfg = qcfg;
+    mcfg.cooler = .{ .for_test = false };
+    mcfg.serve_defaults = .{ .context = 32_768 };
+    mcfg.pinned_context = 32_768;
+    mcfg.max_concurrent = 1;
+    const m_c1 = plannedRamDefaultBeside(&mcfg);
+    mcfg.max_concurrent = 4;
+    const m_c4 = plannedRamDefaultBeside(&mcfg);
+    const m_kv = bills_policy.defaultKvBits(&mcfg);
+    const m_slot = bills_policy.sessionBytesPerToken(&mcfg, m_kv) *| 32_768 +| bills_policy.slotRingBytes(&mcfg, m_kv);
+    try testing.expectEqual(m_c1 +| 3 *| m_slot, m_c4);
+    try testing.expect(m_c4 > 4 *| m_slot);
+
+    // Above AUTO_CONC_FLOOR_TOKENS (262K default context, conc = 8): still strictly above bare 8 * 64K KV/ring
+    // because prefill working set + billMargin stay reserved alongside concurrent slots.
+    mcfg.serve_defaults = .{ .context = 262_144 };
+    mcfg.pinned_context = 65_536;
+    mcfg.max_concurrent = 8;
+    const m_wide = plannedRamDefaultBeside(&mcfg);
+    const m_slot_64k = bills_policy.sessionBytesPerToken(&mcfg, m_kv) *| bills_ledger.AUTO_CONC_FLOOR_TOKENS +| bills_policy.slotRingBytes(&mcfg, m_kv);
+    try testing.expect(m_wide > 8 *| m_slot_64k);
+}

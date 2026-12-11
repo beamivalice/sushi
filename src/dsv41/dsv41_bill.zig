@@ -79,22 +79,37 @@ pub fn passFixedUrowsSlotBytes(c: *const dsv41_config.Config) u64 {
     return pool_class.poolBytes(@intCast(elems *| dsv41_config.act_bytes));
 }
 
-/// Total pool-classed GPU bytes held by `PassFixed.urows[0..n_slots]` (`max_joined_slots` when
-/// `serves_rows` is true, else 1).
-pub fn passFixedUrowsBytes(c: *const dsv41_config.Config, serves_rows: bool) u64 {
-    const n_slots: u64 = if (serves_rows) @import("dsv41_store.zig").max_joined_slots else 1;
+/// Total pool-classed GPU bytes held by `PassFixed.urows[0..n_slots]` for `slot_cap` active slots
+/// (clamped to `[1, joinedSlotsCap()]`).
+pub fn passFixedUrowsBytesForSlots(c: *const dsv41_config.Config, slot_cap: usize) u64 {
+    const n_slots: u64 = std.math.clamp(slot_cap, 1, @import("dsv41_store.zig").joinedSlotsCap());
     return n_slots *| passFixedUrowsSlotBytes(c);
+}
+
+/// Total pool-classed GPU bytes held by `PassFixed.urows[0..n_slots]` (`joinedSlotsCap()` when
+/// `serves_rows` is true — 64 on NAX, 16 on SIMD — else 1).
+pub fn passFixedUrowsBytes(c: *const dsv41_config.Config, serves_rows: bool) u64 {
+    const n_slots: usize = if (serves_rows) @import("dsv41_store.zig").joinedSlotsCap() else 1;
+    return passFixedUrowsBytesForSlots(c, n_slots);
+}
+
+/// Exact pool-classed GPU byte delta of sizing `PassFixed.urows[1..n_slots]` for full `slot_row_cap`
+/// rows instead of 1 row per secondary slot, for `slot_cap` active slots (clamped to `[1, joinedSlotsCap()]`).
+pub fn passFixedUrowsDeltaBytesForSlots(c: *const dsv41_config.Config, slot_cap: usize) u64 {
+    if (c.index_topk == 0 or c.head_dim == 0) return 0;
+    const store = @import("dsv41_store.zig");
+    const n_slots: usize = std.math.clamp(slot_cap, 1, store.joinedSlotsCap());
+    if (n_slots <= 1) return 0;
+    const full_slot = passFixedUrowsSlotBytes(c);
+    const one_row_slot = pool_class.poolBytes(@intCast(@as(u64, c.index_topk) *| @as(u64, c.head_dim) *| dsv41_config.act_bytes));
+    return (@as(u64, n_slots) - 1) *| (full_slot -| one_row_slot);
 }
 
 /// Exact pool-classed GPU byte delta of sizing `PassFixed.urows[1..n_slots]` for full `slot_row_cap`
 /// rows instead of 1 row per secondary slot (0 when `!serves_rows` or `c.index_topk == 0`).
 pub fn passFixedUrowsDeltaBytes(c: *const dsv41_config.Config, serves_rows: bool) u64 {
-    if (!serves_rows or c.index_topk == 0 or c.head_dim == 0) return 0;
-    const store = @import("dsv41_store.zig");
-    if (store.max_joined_slots <= 1) return 0;
-    const full_slot = passFixedUrowsSlotBytes(c);
-    const one_row_slot = pool_class.poolBytes(@intCast(@as(u64, c.index_topk) *| @as(u64, c.head_dim) *| dsv41_config.act_bytes));
-    return (@as(u64, store.max_joined_slots) - 1) *| (full_slot -| one_row_slot);
+    if (!serves_rows) return 0;
+    return passFixedUrowsDeltaBytesForSlots(c, @import("dsv41_store.zig").joinedSlotsCap());
 }
 
 fn activeExtraLayers(config: *const model_mod.ModelConfig, c: *const dsv41_config.Config) usize {
@@ -168,7 +183,7 @@ pub fn ablationWorkspace(config: *const model_mod.ModelConfig, prompt_len: usize
     var peak = @max(prefill, forwardCapOnWith(c, true, verify, end, true));
 
     const row_cap = coolerJoinedMax(config);
-    const slots = @min(config.max_concurrent, @import("dsv41_store.zig").max_joined_slots, row_cap);
+    const slots = @min(config.max_concurrent, @import("dsv41_store.zig").joinedSlotsCap(), row_cap);
     if (slots < 2) return peak;
     // Plain peers bring no extra pool reservation and may already be near the load's context limit.
     const context = if (config.static_ledger) |l| l.served_context.load(.acquire) else 0;

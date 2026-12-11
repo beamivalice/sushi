@@ -1661,12 +1661,13 @@ test "DeepSeek RAM default: per-candidate concurrency honors streamedRowsCap and
     const d128_auto_def = streaming_budget.ramDefaultBudgetForPlan(.gb128, resident_need, resBeside(&cfg, res_plan), lim128_def, plan_src, preflight);
     try t.expect(d128_short_def.bytes > d128_auto_def.bytes);
     const d128_auto_raised = streaming_budget.ramDefaultBudgetForPlan(.gb128, resident_need, resBeside(&cfg, res_plan), lim128_raised, plan_src, preflight);
-    try t.expect(d128_auto_raised.bytes < 108 * GiB);
+    try t.expect(d128_auto_raised.bytes <= 108 * GiB);
     const at128_auto = plan.planAt(d128_auto_raised.bytes).?;
     try t.expect(d128_auto_raised.bytes +| streaming_budget.plannedRamDefaultBeside(&at128_auto.config) <= (125_000 << 20) - (512 << 20));
 
-    // 2. 256 GB Mac: a pack with 15 GiB ceiling headroom above resident stays resident under --ctx-size 32768,
-    //    steps down to streamed under auto-ctx when 16 * 1M does not fit beside resident, and steps down further
+    // 2. 256 GB Mac: a pack with 15 GiB ceiling headroom above resident stays resident under both --ctx-size 32768
+    //    and auto-ctx at --max-concurrent 16 (AUTO_CONC_FLOOR_TOKENS preserves 1x1M + 16x64K without demoting to
+    //    streamed), steps down to streamed when headroom is below the auto-ctx floor (5 GiB), and steps down further
     //    under ramDefaultAtLoadForPlan when another model holds 45 GiB active.
     const ceil256 = resident_need + 15 * GiB;
     const lim256_tight = mkLim(ceil256, 0, 0);
@@ -1678,7 +1679,14 @@ test "DeepSeek RAM default: per-candidate concurrency honors streamedRowsCap and
     try t.expectEqual(resident_need, d256_short.bytes);
 
     bills_server_state.server_config.max_context_size = 0;
-    const d256_auto = streaming_budget.ramDefaultBudgetForPlan(.gb256, resident_need, resBeside(&cfg, res_plan), lim256_tight, plan_src, preflight);
+    const d256_auto_fits = streaming_budget.ramDefaultBudgetForPlan(.gb256, resident_need, resBeside(&cfg, res_plan), lim256_tight, plan_src, preflight);
+    try t.expect(d256_auto_fits.resident);
+    try t.expectEqual(resident_need, d256_auto_fits.bytes);
+
+    const res_beside_auto = resBeside(&cfg, res_plan);
+    const ceil256_narrow = resident_need + (res_beside_auto -| GiB);
+    const lim256_narrow = mkLim(ceil256_narrow, 0, 0);
+    const d256_auto = streaming_budget.ramDefaultBudgetForPlan(.gb256, resident_need, res_beside_auto, lim256_narrow, plan_src, preflight);
     try t.expect(!d256_auto.resident);
     try t.expect(d256_auto.bytes < resident_need);
 
@@ -1900,21 +1908,23 @@ test "DeepSeek PassFixed.urows bill: exact pool-classed sizing and cache_unpacke
     const mla = @import("dsv41_mla.zig");
     const c = try dsv41_config.parseText(dsv41_config.release_config);
 
-    // Release geometry: index_topk=512, head_dim=512, act_bytes=2, slot_row_cap=17, max_joined_slots=16.
+    // Release geometry: index_topk=512, head_dim=512, act_bytes=2, slot_row_cap=17, live joined slots
+    // (`joinedSlotsCap()`: 64 on NAX, 16 on SIMD; compile-time capacity 64).
     const raw_slot: usize = store.slot_row_cap * @as(usize, c.index_topk) * @as(usize, c.head_dim) * dsv41_config.act_bytes;
     const want_slot = pool_class.poolBytes(raw_slot);
     const want_one_row = pool_class.poolBytes(@as(usize, c.index_topk) * @as(usize, c.head_dim) * dsv41_config.act_bytes);
+    const live_slots: u64 = store.joinedSlotsCap();
     try t.expectEqual(want_slot, dsv41_bill.passFixedUrowsSlotBytes(&c));
     try t.expectEqual(want_slot, dsv41_bill.passFixedUrowsBytes(&c, false));
-    try t.expectEqual(@as(u64, store.max_joined_slots) * want_slot, dsv41_bill.passFixedUrowsBytes(&c, true));
+    try t.expectEqual(live_slots * want_slot, dsv41_bill.passFixedUrowsBytes(&c, true));
     try t.expectEqual(@as(u64, 0), dsv41_bill.passFixedUrowsDeltaBytes(&c, false));
     try t.expectEqual(
-        (@as(u64, store.max_joined_slots) - 1) * (want_slot - want_one_row),
+        (live_slots - 1) * (want_slot - want_one_row),
         dsv41_bill.passFixedUrowsDeltaBytes(&c, true),
     );
     try t.expectEqual(
         dsv41_bill.passFixedUrowsBytes(&c, true),
-        want_slot + (@as(u64, store.max_joined_slots) - 1) * want_one_row + dsv41_bill.passFixedUrowsDeltaBytes(&c, true),
+        want_slot + (live_slots - 1) * want_one_row + dsv41_bill.passFixedUrowsDeltaBytes(&c, true),
     );
 
     // Zero when compressed-KV indexing is disabled.
@@ -2014,4 +2024,155 @@ test "DeepSeek Engram host plan: 256 GiB unlocks 16M RowCache, 64-192 GiB and --
     try t.expect(!live_6.resident_scales);
     try t.expectEqual(engram_store.cache_rows, live_6.cache_rows_per_table);
     try t.expect(live_6.totalBytes() <= p_256.totalBytes());
+}
+
+test "DSv4.1 64-slot resident bill: 1.75bpw (C=16,24) and 2.7bpw (C=8,16) stay 100% resident without streaming demotion or PassFixed bloat" {
+    const t = std.testing;
+    const status = @import("../status.zig");
+    const exl3 = @import("sushi_exl3");
+    const store = @import("dsv41_store.zig");
+    const GiB: u64 = 1 << 30;
+
+    const saved_ctx = bills_server_state.server_config.max_context_size;
+    const saved_conc = bills_server_state.max_concurrent_flag;
+    const saved_total = status.total_mem_override;
+    const saved_ceil = bills_machine.static_ceiling_override.*;
+    const saved_wired = bills_machine.wired_limit_mb_override.*;
+    defer {
+        bills_server_state.server_config.max_context_size = saved_ctx;
+        bills_server_state.max_concurrent_flag = saved_conc;
+        status.total_mem_override = saved_total;
+        bills_machine.static_ceiling_override.* = saved_ceil;
+        bills_machine.wired_limit_mb_override.* = saved_wired;
+    }
+
+    const own = try dsv41_config.releaseStqForTest();
+    var base_cfg = model_mod.ModelConfig{
+        .model_type = "deepseek_v41",
+        .expert_streaming = true,
+        .expert_layout = .exl3_k4,
+        .stream_mtp_head = false,
+        .has_vision = true,
+        .keeps_tower = true,
+        .dsv41 = own,
+        .num_hidden_layers = own.layers,
+        .first_k_dense_replace = 0,
+        .num_experts = own.experts,
+        .num_experts_per_tok = own.top_k,
+        .hidden_size = own.dim,
+        .moe_intermediate_size = own.moe_inter,
+        .expert_hidden = own.moe_inter,
+        .max_position_embeddings = own.max_pos,
+        .serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults),
+    };
+    @import("../cooler_side.zig").forTest(&base_cfg, true);
+    defer @import("../cooler_side.zig").forTest(&base_cfg, false);
+
+    status.total_mem_override = 256 * GiB;
+    bills_server_state.server_config.max_context_size = 0; // auto-context (1M default)
+
+    const wired_256: u64 = 248_000 << 20; // 242.19 GiB M5 Ultra iogpu.wired_limit_mb
+    const lim256: bills_machine.BudgetLimits = .{
+        .wired_limit = wired_256,
+        .ceiling = wired_256,
+        .ceiling_name = "iogpu.wired_limit_mb",
+        .margin = 0,
+        .user_wire = 0,
+        .user_wire_name = "",
+        .user_wire_margin = GiB,
+    };
+    const readings256: bills_machine.FitReadings = .{
+        .ceiling = .{ .declared = wired_256, .working_set = 192 * GiB, .total_ram = 256 * GiB },
+        .active = 0,
+        .free = wired_256,
+    };
+
+    const Case = struct {
+        per_expert: u64,
+        trunk: u64,
+        vision: u64,
+        concs: []const u32,
+    };
+    const cases = [_]Case{
+        // DS4.1 STQ 1.75bpw (~24.0 GB weights + ~111.4 GB expert cache = ~135.4 GB resident): C=16, 24, 32 stay resident.
+        .{ .per_expert = 4_850_000, .trunk = 23 * GiB, .vision = 1 * GiB, .concs = &.{ 16, 24, 32 } },
+        // DS4.1 STQ 2.7bpw (~24.0 GB weights + ~164 GB expert cache = ~188 GB resident): C=8, 16 stay resident.
+        .{ .per_expert = 7_150_000, .trunk = 23 * GiB, .vision = 1 * GiB, .concs = &.{ 8, 16 } },
+    };
+
+    const nax_scope = exl3.device.forceMatrix(true);
+    defer nax_scope.end();
+
+    const layers: u64 = base_cfg.expertLayerCount();
+    const experts: u64 = base_cfg.keptExperts();
+    for (cases) |tc| {
+        const geom: streaming_budget.StreamingGeometry = .{
+            .layout = .exl3_k4,
+            .raw_split = .{ .trunk = tc.trunk, .mtp = 0, .vision = tc.vision },
+            .bill = .{
+                .expert_bytes = tc.per_expert,
+                .shape = .{
+                    .union_sets = 2,
+                    .all_bytes = layers * experts * tc.per_expert,
+                    .pool_bytes = base_cfg.expertPoolBytes(),
+                },
+            },
+        };
+        const res_plan = try streaming_budget.planFromGeometry(&geom, &base_cfg, 1 << 50, true, 0, false);
+        const led = res_plan.resolved.ledger.?;
+        try t.expect(led.resident);
+        const resident_need = led.trunk_bytes +| led.mtp_bytes +| led.vision_bytes +| led.pool_bytes +| led.cache_bytes;
+        const plan = streaming_budget.PreparedBudgetPlanner{
+            .config = &base_cfg,
+            .geom = geom,
+            .vision = true,
+            .assistant = 0,
+            .beside = 0,
+            .mtp_on = false,
+        };
+        const plan_src = streaming_budget.BudgetPlanSource.from(streaming_budget.PreparedBudgetPlanner, &plan);
+        const preflight = streaming_budget.NeedPlanner.from(streaming_budget.PreparedBudgetPlanner, &plan);
+
+        for (tc.concs) |conc| {
+            bills_server_state.max_concurrent_flag = conc;
+            var probe_cfg = base_cfg;
+            streaming_budget.applyStreamingPlan(&probe_cfg, res_plan, 1 << 50);
+            try t.expectEqual(conc, probe_cfg.max_concurrent);
+            const res_beside = streaming_budget.plannedRamDefaultBeside(&probe_cfg);
+
+            const d = streaming_budget.ramDefaultBudgetForPlan(.gb256, resident_need, res_beside, lim256, plan_src, preflight);
+            try t.expect(d.resident);
+            try t.expectEqual(resident_need, d.bytes);
+
+            const d_load = streaming_budget.ramDefaultAtLoadForPlan(.gb256, resident_need, res_beside, lim256, plan_src, readings256);
+            try t.expect(d_load.resident);
+            try t.expectEqual(resident_need, d_load.bytes);
+
+            const at = plan.planAt(d_load.bytes).?;
+            try t.expect(at.config.expert_resident);
+            try t.expectEqual(@as(u64, 0), at.config.expert_workspace_bytes);
+            try t.expectEqual(@as(u64, 0), at.config.expert_bounce_bytes);
+            try t.expectEqual(@as(u64, 0), at.config.expert_fill_peak_bytes);
+            const req_bytes = bills_mlx.loadRequirementBytes(&at.config, at.resident, false, 0);
+            const warmup_and_ctx = req_bytes -| at.resident -| at.config.expert_cache_bytes;
+            // Must remain minimal (~0.6 GB warm request), never jumping to 4.8 GB streaming staging.
+            try t.expect(warmup_and_ctx < 1500 * (1 << 20));
+        }
+    }
+
+    // PassFixed per-slot billing scales linearly with active slots (never bloating to 64 slots at C=8/16/24)
+    // and clamps to 16 on non-NAX SIMD.
+    const slot_b = dsv41_bill.passFixedUrowsSlotBytes(&own);
+    try t.expect(slot_b > 0);
+    try t.expectEqual(@as(u64, 8) * slot_b, dsv41_bill.passFixedUrowsBytesForSlots(&own, 8));
+    try t.expectEqual(@as(u64, 16) * slot_b, dsv41_bill.passFixedUrowsBytesForSlots(&own, 16));
+    try t.expectEqual(@as(u64, 24) * slot_b, dsv41_bill.passFixedUrowsBytesForSlots(&own, 24));
+    try t.expectEqual(@as(u64, 64) * slot_b, dsv41_bill.passFixedUrowsBytesForSlots(&own, 64));
+    try t.expect(dsv41_bill.passFixedUrowsBytesForSlots(&own, 24) < dsv41_bill.passFixedUrowsBytesForSlots(&own, 64));
+    {
+        const simd_scope = exl3.device.forceMatrix(false);
+        defer simd_scope.end();
+        try t.expectEqual(@as(u64, 16), store.joinedSlotsCap());
+        try t.expectEqual(@as(u64, 16) * slot_b, dsv41_bill.passFixedUrowsBytesForSlots(&own, 24));
+    }
 }

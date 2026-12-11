@@ -452,9 +452,9 @@ pub const Model = struct {
         };
     }
 
-    /// The most requests one joined forward takes on this GPU: `32` on NAX (`1..16` bit-exact BF16 NAX, `17..32`
-    /// `projectRowsI8`) and `16` on SIMD (`1..8` bit-exact scalar `ROWS_SOURCE`, `9..16` `ROWS_SMAT`). Reads no runtime
-    /// cap field so uninitialized-model unit tests remain valid.
+    /// The most requests one joined forward takes on this GPU: `64` on NAX (`1..16` bit-exact BF16 NAX, `17..32`
+    /// `projectRowsI8`, `33..64` chunked over the same arms) and `16` on SIMD (`1..8` bit-exact scalar
+    /// `ROWS_SOURCE`, `9..16` `ROWS_SMAT`). Reads no runtime cap field so uninitialized-model unit tests remain valid.
     pub fn maxJoinedRows(self: *const Model) usize {
         return @intCast(exl3.project_rows.rowsMax(self.rowsOf(.rows)));
     }
@@ -838,6 +838,16 @@ pub const Model = struct {
         }
     }
 
+    /// Active joined-slot count for `PassFixed` / loop coda-selection owners: bounded by live seats
+    /// (`config.max_concurrent` when installed) and the served/hardware joined ceiling so lower-concurrency
+    /// loads do not allocate 64 full `urows` slots (~576 MiB) needlessly.
+    pub fn passFixedSlots(self: *const Model) usize {
+        if (!self.serves_rows) return 1;
+        const cap = @max(@as(usize, 1), @min(self.servedJoinedRows(), store_mod.joinedSlotsCap()));
+        if (self.seats.len > 0) return @max(@as(usize, 1), @min(self.seats.len, cap));
+        return cap;
+    }
+
     pub fn makePassFixed(self: *Model, reach: usize) !void {
         self.freePassFixed();
         const has_spec = self.cfg.expert_dec != null and switch (self.experts) {
@@ -845,27 +855,40 @@ pub const Model = struct {
             .resident => false,
         };
         const engram_cols = if (self.hash) |*hs| hs.cols() else 0;
+        const n_slots = self.passFixedSlots();
         const pf = try self.gpa.create(store_mod.PassFixed);
         errdefer self.gpa.destroy(pf);
         var scratch_cfg = self.cfg;
         if (self.adaptive_modes) |modes| scratch_cfg.moe_inter = modes.full_inter;
-        pf.* = try store_mod.PassFixed.init(&scratch_cfg, self.act, self.dspark != null, has_spec, self.hash != null, engram_cols, self.serves_rows, reach, stateStream(self));
-        self.pass_fixed = pf;
+        pf.* = try store_mod.PassFixed.initWithSlots(&scratch_cfg, self.act, self.dspark != null, has_spec, self.hash != null, engram_cols, n_slots, reach, stateStream(self));
+        errdefer pf.deinit();
         if (self.loop) |lp| {
             const need_coda = lp.needsCodaSelection(&self.cfg);
+            const active_slots = pf.slot_cap;
             if (lp.earlyExitActive() or need_coda) {
                 const wide = mlx.engine.widePhase();
                 defer wide.end();
                 const s = stateStream(self);
+                errdefer {
+                    fixed_ring.freeOne(&lp.early_exit_prev_x);
+                    fixed_ring.freeSlice(&lp.coda_sel_topk);
+                    fixed_ring.freeSlice(&lp.coda_sel_cand_i32);
+                    fixed_ring.freeSlice(&lp.coda_sel_cand_bool);
+                }
                 if (lp.earlyExitActive()) try fixed_ring.ensureCap(&lp.early_exit_prev_x, pf.x_cap, self.act, s);
                 if (need_coda) {
-                    const n_slots: usize = if (self.serves_rows) store_mod.max_joined_slots else 1;
-                    if (pf.topk_cap > 0) try fixed_ring.ensureSlice(lp.coda_sel_topk[0..n_slots], pf.topk_cap, .int32, s);
-                    if (pf.cand_i32_cap > 0) try fixed_ring.ensureSlice(lp.coda_sel_cand_i32[0..n_slots], pf.cand_i32_cap, .int32, s);
-                    if (pf.cand_bool_cap > 0) try fixed_ring.ensureSlice(lp.coda_sel_cand_bool[0..n_slots], pf.cand_bool_cap, .bool_, s);
+                    if (pf.topk_cap > 0) try fixed_ring.ensureSlice(lp.coda_sel_topk[0..active_slots], pf.topk_cap, .int32, s);
+                    if (pf.cand_i32_cap > 0) try fixed_ring.ensureSlice(lp.coda_sel_cand_i32[0..active_slots], pf.cand_i32_cap, .int32, s);
+                    if (pf.cand_bool_cap > 0) try fixed_ring.ensureSlice(lp.coda_sel_cand_bool[0..active_slots], pf.cand_bool_cap, .bool_, s);
+                    if (active_slots < store_mod.max_joined_slots) {
+                        fixed_ring.freeSlice(lp.coda_sel_topk[active_slots..]);
+                        fixed_ring.freeSlice(lp.coda_sel_cand_i32[active_slots..]);
+                        fixed_ring.freeSlice(lp.coda_sel_cand_bool[active_slots..]);
+                    }
                 }
             }
         }
+        self.pass_fixed = pf;
     }
 
     pub fn freePassFixed(self: *Model) void {

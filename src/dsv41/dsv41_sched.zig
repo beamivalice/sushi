@@ -92,11 +92,18 @@ pub fn sampleJoinedRows(
     return @import("../arch/handle.zig").sampleJoinedRows(xfm, &p.sample, 0, gens, rows, params, out);
 }
 
-/// Maximum concurrent request slots (decoupled from the 32-row grouped DSpark verify ceiling).
+/// Compile-time capacity of concurrent request slots (decoupled from the grouped DSpark verify
+/// ceiling); the live admission is `joinedSlotsCap()` below, hardware-gated at 64 on NAX / 16 on SIMD.
 pub const max_concurrent_slots: usize = @import("dsv41_store.zig").max_joined_slots;
 
+/// Live hardware ceiling on concurrent joined decode slots for this GPU: 64 with matrix units, 16 on
+/// the SIMD arm. `B=17..64` joined ticks admit only where `joinedSlotsCap() >= B`.
+fn joinedSlotsCap() usize {
+    return @import("dsv41_store.zig").joinedSlotsCap();
+}
+
 pub fn rowCap(config: *const ModelConfig) ?usize {
-    return group_sched.rowCapFrom(@min(joinedRows(config), max_concurrent_slots));
+    return group_sched.rowCapFrom(@min(joinedRows(config), joinedSlotsCap()));
 }
 
 pub fn modelBatches(xfm: *const Trunk) bool {
@@ -440,7 +447,7 @@ const GroupTraits = struct {
     }
 
     pub fn plainRowsCap(_: Model) usize {
-        return @import("dsv41_store.zig").max_joined_slots;
+        return @import("dsv41_store.zig").joinedSlotsCap();
     }
 
     pub fn draftBlockLen(m: Model) usize {
@@ -448,7 +455,7 @@ const GroupTraits = struct {
     }
 
     pub fn groupFitsCap(m: Model, cap: usize, n: usize) bool {
-        return m.cfg.dspark.block > 0 and n <= @import("dsv41_store.zig").max_joined_slots and n < cap;
+        return m.cfg.dspark.block > 0 and n <= @import("dsv41_store.zig").joinedSlotsCap() and n < cap;
     }
 
     pub fn groupEligible(gen: *const Generator) bool {
@@ -1542,6 +1549,8 @@ test "streamed DeepSeek coolerRows joins rows with working-set headroom and repo
     cfg.expert_cache_slots = 113;
     try std.testing.expectEqual(@min(sched.hwJoinedRowsMax(), @as(usize, 6)), coolerRows(&cfg).rows);
     cfg.expert_cache_slots = 320;
+    try std.testing.expectEqual(@min(sched.hwJoinedRowsMax(), @as(usize, 40)), coolerRows(&cfg).rows);
+    cfg.expert_cache_slots = 384;
     try std.testing.expectEqual(sched.hwJoinedRowsMax(), coolerRows(&cfg).rows);
     try std.testing.expect(batches(&cfg));
     // Single-request streamed load (`max_concurrent == 1`) logs 1-row line; `max_concurrent > 1` logs joined rows.
@@ -2351,19 +2360,34 @@ test "dsv41 evalGroupVerdicts batches multi-slot verdicts with greedy and seeded
     }
 }
 
-test "dsv41 rows: c = 8 grouped DSpark allocates up to 32 rows while rowCap caps concurrent slots at 16" {
+test "dsv41 rows: c = 8 grouped DSpark allocates up to the hardware joined ceiling while rowCap caps concurrent slots at it (64 NAX / 16 SIMD)" {
     const testing = std.testing;
     const store_mod = @import("dsv41_store.zig");
 
-    // On matrix hardware, DSv4.1 joins up to 32 total rows across at most 16 concurrent slots.
+    // On matrix hardware, DSv4.1 joins up to `hwJoinedRowsMax()` total rows across at most that many
+    // concurrent slots (64 on NAX post the 64-slot port, 16 on SIMD); the compile-time capacity is 64.
     {
         const scope = @import("sushi_exl3").device.forceMatrix(true);
         defer scope.end();
         var cfg = ModelConfig{ .model_type = "deepseek_v41", .expert_resident = true, .cooler = .{ .for_test = true } };
         cfg.dsv41 = try dsv41_config.releaseStqForTest();
-        try testing.expectEqual(@as(usize, 32), coolerRows(&cfg).rows);
-        try testing.expectEqual(@as(?usize, store_mod.max_joined_slots), rowCap(&cfg));
-        try testing.expectEqual(@as(usize, 16), store_mod.max_joined_slots);
+        const hw = sched.hwJoinedRowsMax();
+        try testing.expectEqual(hw, coolerRows(&cfg).rows);
+        try testing.expectEqual(@as(?usize, sched.hwJoinedRowsMax()), rowCap(&cfg));
+        try testing.expectEqual(@as(usize, 64), store_mod.max_joined_slots);
+        try testing.expectEqual(hw, store_mod.joinedSlotsCap());
+        try testing.expect(hw == 64 or hw == 16);
+    }
+    {
+        // SIMD fallback: no matrix units, so admission stays at the 16-slot ceiling.
+        const scope = @import("sushi_exl3").device.forceMatrix(false);
+        defer scope.end();
+        var cfg = ModelConfig{ .model_type = "deepseek_v41", .expert_resident = true, .cooler = .{ .for_test = true } };
+        cfg.dsv41 = try dsv41_config.releaseStqForTest();
+        try testing.expectEqual(@as(usize, 16), coolerRows(&cfg).rows);
+        try testing.expectEqual(@as(?usize, 16), rowCap(&cfg));
+        try testing.expectEqual(@as(usize, 16), store_mod.joinedSlotsCap());
+        try testing.expectEqual(@as(usize, 16), joinedSlotsCap());
     }
 
     // c = 8 grouped DSpark with cap = 32 and block = 5 allocates 4 verify rows/slot (32 total, > 16)

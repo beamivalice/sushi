@@ -675,10 +675,11 @@ fn indexer(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, x: A, qr: A, p0: usi
                 cand.* = none;
             }
             if (picks.ctx != null) {
-                cand.* = if (ctx.activePassFixed()) |pf| if (Ls <= store_mod.slot_row_cap and sh.cand.len == 1 and sh.slot < store_mod.max_joined_slots and pf.cand_i32[sh.slot] != null) blk: {
+                cand.* = if (ctx.activePassFixed()) |pf| if (Ls <= store_mod.slot_row_cap and sh.cand.len == 1 and sh.slot < store_mod.max_joined_slots) blk: {
                     const dt = mlx.mlx_array_dtype(picks);
                     const cap = if (dt == .int32) pf.cand_i32_cap else pf.cand_bool_cap;
                     const buf = if (dt == .int32) &pf.cand_i32[sh.slot] else &pf.cand_bool[sh.slot];
+                    if (buf.* == null) break :blk sc.out(picks);
                     break :blk try store_mod.storeFixed(buf, picks, cap, sc.s);
                 } else sc.out(picks) else sc.out(picks);
             }
@@ -2501,7 +2502,7 @@ test "dsv41 attnIn: stacked STQ in_shared matches unsharded bit-exact for shared
             .attn_apart = false,
             .rows = .{},
             .prefill_int8 = false,
-            .max_joined_rows = 16,
+            .max_joined_rows = 64,
             .pass_fixed = null,
             .trace = null,
             .tap = null,
@@ -2590,7 +2591,7 @@ test "dsv41 attnInWideShared: respects DENSE_I8_FAST_MIN_ROWS (rows=24)" {
             .attn_apart = false,
             .rows = .{},
             .prefill_int8 = false,
-            .max_joined_rows = 16,
+            .max_joined_rows = 64,
             .pass_fixed = null,
             .trace = null,
             .tap = null,
@@ -2656,7 +2657,7 @@ test "dsv41 attnInWideShared: supports 3-proj in_shared (sh.count == 3)" {
             .attn_apart = false,
             .rows = .{},
             .prefill_int8 = false,
-            .max_joined_rows = 16,
+            .max_joined_rows = 64,
             .pass_fixed = null,
             .trace = null,
             .tap = null,
@@ -2782,7 +2783,7 @@ test "dsv41 spIndexSpans: fault during shard j>0 does not leak cands[0] owned ha
         .attn_apart = false,
         .rows = .{},
         .prefill_int8 = false,
-        .max_joined_rows = 16,
+        .max_joined_rows = 64,
         .pass_fixed = null,
         .trace = null,
         .tap = null,
@@ -2910,7 +2911,7 @@ test "dsv41_mla: tryHoistFp4Comp returns none cleanly when nc_total == 0 and com
         .attn_apart = false,
         .rows = .{},
         .prefill_int8 = false,
-        .max_joined_rows = 16,
+        .max_joined_rows = 64,
         .pass_fixed = null,
         .trace = null,
         .tap = null,
