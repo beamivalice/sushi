@@ -2048,10 +2048,12 @@ pub fn record(xfm: *Trunk, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConf
     const cfg = &xfm.config;
     {
         const qsa_attn = @import("qwen4_qsa_attn.zig");
+        const qhc = @import("qwen4_hc.zig");
         const scope = mlx.engine.enter(xfm.s);
         defer scope.end();
         try qsa_attn.settleQsaAttnWidth(xfm.s, cfg, kv);
         if (xfm.arch_state.qwen4.mtp != null) try qsa_attn.settleQsaAttnWidth(xfm.s, cfg, qwen4_common.qwen4MtpHeadKvConfig(kv));
+        try qhc.settleHcFused8D(xfm);
     }
     const p = try gpa.create(Plans);
     errdefer gpa.destroy(p);
@@ -2759,10 +2761,12 @@ pub fn restoreFromEnvelope(
     const cfg = &xfm.config;
     {
         const qsa_attn = @import("qwen4_qsa_attn.zig");
+        const qhc = @import("qwen4_hc.zig");
         const scope = mlx.engine.enter(xfm.s);
         defer scope.end();
         try qsa_attn.settleQsaAttnWidth(xfm.s, cfg, kv);
         if (xfm.arch_state.qwen4.mtp != null) try qsa_attn.settleQsaAttnWidth(xfm.s, cfg, qwen4_common.qwen4MtpHeadKvConfig(kv));
+        try qhc.settleHcFused8D(xfm);
     }
     const p = try gpa.create(Plans);
     errdefer gpa.destroy(p);

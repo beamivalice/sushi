@@ -25,6 +25,7 @@ const recipe_env = [_][*:0]const u8{
     "SUSHI_FORCE_GPU_FAMILY_FALLBACK",
     "MLX_METAL_GPU_ARCH",
     "MLX_ENABLE_TF32",
+    "METAL_XRAY_PICK_CACHE",
 };
 
 pub fn addRecipeEnv(d: *manifest.Digest) void {

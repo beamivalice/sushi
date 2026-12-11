@@ -73,7 +73,6 @@ fn gdnStepSeqFcFilter(targs: []const custom.RuntimeTarg) bool {
     return gdnStepFcFilter(targs);
 }
 
-
 fn gdnDecodeRecurFilter(targs: []const custom.RuntimeTarg) bool {
     const hk = findIntTarg(targs, "HK") orelse return false;
     const hv = findIntTarg(targs, "HV") orelse return false;
@@ -952,7 +951,7 @@ pub const specs: []const KernelSpec = &.{
         .fc_filter = idxQNormRopeFcFilter,
     },
 
-    // ── qwen4_hc.zig (7 SIMD kernels) ──
+    // ── qwen4_hc.zig (8 SIMD kernels) ──
     .{
         .name = "sushi_hc_read_n",
         .source = qhc.HC_FUSED_N_SOURCE,
@@ -1035,6 +1034,32 @@ pub const specs: []const KernelSpec = &.{
         .name = "sushi_hc_read_d8",
         .header = qhc.HC_FUSED8_HEADER,
         .source = qhc.HC_FUSED8_D_SOURCE,
+        .inputs = &.{
+            .{ .name = "xn_in", .ty = par("T") },
+            .{ .name = "dw_q", .ty = fix(.uint32) },
+            .{ .name = "dw_s", .ty = par("T") },
+            .{ .name = "dw_b", .ty = par("T") },
+            .{ .name = "iw", .ty = par("T") },
+        },
+        .outputs = &.{
+            .{ .name = "act_out", .ty = par("T") },
+            .{ .name = "ipart_out", .ty = fix(.float32) },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .fc_dtype, .dtypes = &f16s },
+            .{ .name = "GS", .kind = .fc_int },
+            .{ .name = "H", .kind = .fc_int },
+            .{ .name = "R", .kind = .fc_int },
+            .{ .name = "INJ", .kind = .fc_int, .ints = &.{ 0, 1 } },
+            .{ .name = "ROWS", .kind = .fc_int },
+            .{ .name = "NROWS", .kind = .fc_int },
+        },
+        .fc_filter = hcReadD8Filter,
+    },
+    .{
+        .name = "sushi_hc_read_d8_nu",
+        .header = qhc.HC_FUSED8_HEADER,
+        .source = qhc.HC_FUSED8_D_NOUNROLL_SOURCE,
         .inputs = &.{
             .{ .name = "xn_in", .ty = par("T") },
             .{ .name = "dw_q", .ty = fix(.uint32) },

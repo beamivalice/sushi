@@ -502,7 +502,8 @@ pub fn isSourceExtension(name: []const u8) bool {
     return std.mem.endsWith(u8, name, ".zig") or
         std.mem.endsWith(u8, name, ".metal") or
         std.mem.endsWith(u8, name, ".h") or
-        std.mem.endsWith(u8, name, ".c");
+        std.mem.endsWith(u8, name, ".c") or
+        std.mem.endsWith(u8, name, ".json");
 }
 
 pub fn isTestFile(rel_under_src: []const u8) bool {
