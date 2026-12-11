@@ -411,6 +411,15 @@ const PlannerPrices = struct {
         return .{ .ms = @floatCast(mean), .variance = @floatCast(variance), .samples = pooled_n, .mean_upper_ms = @floatCast(mean + 2 * @sqrt(mean_variance)) };
     }
 
+    fn plainMeanLower(ms: f32, variance: f32, mean_weight_sq: f32) f32 {
+        return @max(@as(f32, 0), ms - 2 * @sqrt(@max(@as(f32, 0), variance * mean_weight_sq)));
+    }
+
+    fn plainMeanSigma(plain: Planner.Price) f32 {
+        if (plain.mean_lower_ms) |lo| return @max(@as(f32, 0), plain.ms - lo) * 0.5;
+        return @sqrt(@max(@as(f32, 0), plain.variance));
+    }
+
     /// Analytical/interpolated fused latency fallback anchored on measured `plain_ms(n)` plus
     /// the empirical marginal per-draft verify cost from trusted speculative rounds in the same
     /// format/KV/mode cohort (`plain_ms(n) + row_ms * sum(widths)`). Prevents `price=null` stalls
@@ -453,6 +462,7 @@ const PlannerPrices = struct {
                 const ms = plain.ms + delta * ratio * slope_guard;
                 const std_dev = @sqrt(plain.variance) + @sqrt(entry.variance) * ratio;
                 const mean_dev = @sqrt(@max(@as(f32, 0), entry.variance * entry.mean_weight_sq)) * ratio;
+                const plain_mean_sigma = plainMeanSigma(plain);
                 const upper = ms + 2 * std_dev;
                 if (!std.math.isFinite(upper)) continue;
                 if (best_same_n == null or upper > best_same_upper) {
@@ -461,7 +471,7 @@ const PlannerPrices = struct {
                         .ms = ms,
                         .variance = std_dev * std_dev,
                         .samples = @min(plain.samples, entry.cell.n),
-                        .mean_upper_ms = ms + 2 * (@sqrt(plain.variance) + mean_dev),
+                        .mean_upper_ms = ms + 2 * (plain_mean_sigma + mean_dev),
                     };
                 }
             } else if (w_cand <= w_ref) {
@@ -486,6 +496,7 @@ const PlannerPrices = struct {
                 const ms = plain.ms + delta * ratio * 1.05;
                 const std_dev = @sqrt(plain.variance) + @sqrt(entry.variance) * ratio;
                 const mean_dev = @sqrt(@max(@as(f32, 0), entry.variance * entry.mean_weight_sq)) * ratio;
+                const plain_mean_sigma = plainMeanSigma(plain);
                 const upper = ms + 2 * std_dev;
                 if (!std.math.isFinite(upper)) continue;
                 if (best_cross_n == null or upper > best_cross_upper) {
@@ -494,7 +505,7 @@ const PlannerPrices = struct {
                         .ms = ms,
                         .variance = std_dev * std_dev,
                         .samples = @min(@min(plain.samples, entry.cell.n), plain_m_samples),
-                        .mean_upper_ms = ms + 2 * (@sqrt(plain.variance) + mean_dev),
+                        .mean_upper_ms = ms + 2 * (plain_mean_sigma + mean_dev),
                     };
                 }
             }
@@ -513,7 +524,12 @@ const PlannerPrices = struct {
         const basis = prefill_rows.probeBasis(table.tick(n) != null, prefill_rows.siblingRows(n, measured[0..n_measured]) != null);
         if (basis == .cold) return null;
         const cell = table.priceFor(n, measured[0..n_measured]) orelse return null;
-        return .{ .price = .{ .ms = cell.ms, .variance = cell.variance, .samples = @max(cell.n, Planner.MIN_SAMPLES) }, .basis = basis };
+        return .{ .price = .{
+            .ms = cell.ms,
+            .variance = cell.variance,
+            .samples = @max(cell.n, Planner.MIN_SAMPLES),
+            .mean_lower_ms = plainMeanLower(cell.ms, cell.variance, cell.mean_weight_sq),
+        }, .basis = basis };
     }
 
     /// Own-`n` plain tick from `SizeTable`, excluding sibling extrapolations so `Planner.choose`
@@ -522,7 +538,12 @@ const PlannerPrices = struct {
         if (self.slots.len == 0) return null;
         const handle = self.slots[0].model.handle orelse return null;
         const cell = arch_handle.trunk(handle).spec.group_size_cost.tick(n) orelse return null;
-        return .{ .ms = cell.ms, .variance = cell.variance, .samples = @max(cell.n, Planner.MIN_SAMPLES) };
+        return .{
+            .ms = cell.ms,
+            .variance = cell.variance,
+            .samples = @max(cell.n, Planner.MIN_SAMPLES),
+            .mean_lower_ms = plainMeanLower(cell.ms, cell.variance, cell.mean_weight_sq),
+        };
     }
 
     pub fn price(self: *PlannerPrices, widths: []const u8) ?Planner.Price {
@@ -558,7 +579,8 @@ const PlannerPrices = struct {
             self.plainOwn(zn) orelse return null;
         const spec = self.sample(positive[0..pn], drafts[0..pn], .trusted) orelse return null;
         const deviation = @sqrt(plain.variance) + @sqrt(spec.variance);
-        return .{ .ms = plain.ms + spec.ms, .variance = deviation * deviation, .samples = @min(plain.samples, spec.samples), .mean_upper_ms = if (spec.mean_upper_ms) |bound| plain.ms + 2 * @sqrt(plain.variance) + bound else null, .mean_lower_ms = null };
+        const plain_mean_dev = 2 * plainMeanSigma(plain);
+        return .{ .ms = plain.ms + spec.ms, .variance = deviation * deviation, .samples = @min(plain.samples, spec.samples), .mean_upper_ms = if (spec.mean_upper_ms) |bound| plain.ms + plain_mean_dev + bound else null, .mean_lower_ms = null };
     }
 
     /// A probe round's predicted upper bound. `binding`: it rests on standing prices of both the drafting rows and
@@ -3032,13 +3054,22 @@ test "PlannerPrices.price: ignores sibling extrapolation in Planner.choose, prop
     try testing.expectEqualSlices(u8, &.{ 4, 4, 4, 4, 4, 4, 4, 4 }, probe_dec.widths[0..8]);
     try testing.expectEqual(Planner.CALIBRATION_WIDE_START, slots[0].decodeState().?.mtp_planner_probes);
 
-    // Once own-8 plain is measured with non-zero variance, `price` returns it with variance intact.
+    // Once own-8 plain is measured with non-zero variance, `price` returns it with variance intact
+    // and an SEM-tightened `mean_lower_ms` (matching `Table.sample`, not a full 2*sigma sample bound).
     _ = xfm.spec.group_size_cost.observe(8, 28.0, 4);
     _ = xfm.spec.group_size_cost.observe(8, 30.0, 5);
     _ = xfm.spec.group_size_cost.observe(8, 32.0, 6);
+    const own_cell = xfm.spec.group_size_cost.tick(8).?;
     const own_plain = prices.price(&.{ 0, 0, 0, 0, 0, 0, 0, 0 }).?;
     try testing.expect(own_plain.variance > 0);
-    try testing.expectEqual(xfm.spec.group_size_cost.tick(8).?.variance, own_plain.variance);
+    try testing.expectEqual(own_cell.variance, own_plain.variance);
+    const want_lower = own_cell.ms - 2 * @sqrt(own_cell.variance * own_cell.mean_weight_sq);
+    try testing.expectApproxEqAbs(want_lower, own_plain.mean_lower_ms.?, 1e-4);
+    try testing.expect(own_plain.mean_lower_ms.? > own_cell.ms - 2 * @sqrt(own_cell.variance));
+    // Interpolated price uses `plain`'s SEM (via `mean_lower_ms`) rather than raw single-sample stddev.
+    const interp = prices.interpolatedPrice(&.{ 1, 1, 1, 1, 1, 1, 1, 1 }, own_plain).?;
+    const raw_upper = interp.ms + 2 * @sqrt(own_plain.variance);
+    try testing.expect(interp.mean_upper_ms.? < raw_upper);
 }
 
 test "observeGroupRound records only verified chain.m depths in mtp_pooled_acceptance" {
