@@ -1278,7 +1278,7 @@ pub fn qsaBatchedSlotsAttn(
     if (!qsaAttnKernelEnabled()) return null;
     const qs = mlx.getShape(q_rope);
     const n: usize = @intCast(qs[0]);
-    if (n < 2 or n > trunk_mod.MAX_BATCH_ROWS) return null;
+    if (n < 2 or n > attn_kernels.QSA_ATTN_SLOTS_MAX) return null;
     if (qs[2] != 1 or qs[3] != 256) return null;
     if (mlx.mlx_array_dtype(q_rope) != .bfloat16) return null;
     if (views.len != n or blocks.len != n) return null;
@@ -1307,17 +1307,14 @@ pub fn qsaBatchedSlotsAttn(
         .ratio = ratio,
         .dtype = .bfloat16,
     };
-    const alloc = std.heap.page_allocator;
-    var arrays = try alloc.alloc([6]mlx.mlx_array, n);
-    defer alloc.free(arrays);
-    var caps = try alloc.alloc(c_int, n);
-    defer alloc.free(caps);
+    var arrays: [attn_kernels.QSA_ATTN_SLOTS_MAX][6]mlx.mlx_array = undefined;
+    var caps: [attn_kernels.QSA_ATTN_SLOTS_MAX]c_int = undefined;
     for (views, 0..) |*v, i| {
         if (!v.has_quant_triple or v.bits != bits or v.group_size != gs or v.kv_cap <= 0) return null;
         arrays[i] = .{ v.k_triple_q, v.k_triple_scales, v.k_triple_biases, v.v_triple_q, v.v_triple_scales, v.v_triple_biases };
         caps[i] = v.kv_cap;
     }
-    const out = (try attn_kernels.splitKAttnBatchedDispatch(s, q_rope, blocks, arrays, caps, attn_scale, key)) orelse return null;
+    const out = (try attn_kernels.splitKAttnBatchedDispatch(s, q_rope, blocks, arrays[0..n], caps[0..n], attn_scale, key)) orelse return null;
     if (qsa_attn_engaged_bits.take(8)) {
         log.info("[qsa-attn] engaged (slots={d} S=1 gqa={d} bk={d} nsplit={d})\n", .{ n, gqa, key.bk, key.nsplit });
     }
@@ -1944,66 +1941,70 @@ test "qsa batched slots S=1: one slots launch is byte-identical to per-slot spar
     const hkv: c_int = 2;
     const hd: c_int = 256;
     const scale: f32 = 1.0 / 16.0;
-    const geoms = [_]struct { hq: c_int, label: []const u8 }{
-        .{ .hq = 16, .label = "qwen4_moe gqa=8" },
-        .{ .hq = 24, .label = "qwen4_exp gqa=12" },
+    const geoms = [_]struct { hq: c_int, n: usize, bits: u8, eval_slices: bool, label: []const u8 }{
+        .{ .hq = 16, .n = 2, .bits = 8, .eval_slices = true, .label = "qwen4_moe gqa=8 n=2 8b" },
+        .{ .hq = 24, .n = 2, .bits = 8, .eval_slices = true, .label = "qwen4_exp gqa=12 n=2 8b" },
+        .{ .hq = 16, .n = 3, .bits = 6, .eval_slices = false, .label = "qwen4_moe gqa=8 n=3 6b lazy" },
+        .{ .hq = 24, .n = 4, .bits = 4, .eval_slices = true, .label = "qwen4_exp gqa=12 n=4 4b" },
     };
+    const all_caps = [_]c_int{ 384, 320, 448, 352 };
+    const all_kvs = [_]c_int{ 300, 257, 333, 289 };
     for (geoms) |g| {
         const hq = g.hq;
-        // Slot 0: kv 300 in a 384-capacity buffer; slot 1: kv 257 in 320.
-        const caps = [_]c_int{ 384, 320 };
-        const kvs = [_]c_int{ 300, 257 };
-        var qs: [2]mlx.mlx_array = undefined;
-        var views: [2]DenseKVView = undefined;
-        var quants: [2]struct { kq: kv_quant.QuantizedKV, vq: kv_quant.QuantizedKV } = undefined;
-        var fxs: [2]QsaBlockFixture = undefined;
-        var dense_kv: [2]struct { k: mlx.mlx_array, v: mlx.mlx_array } = undefined;
-        for (0..2) |i| {
+        const n = g.n;
+        var qs: [4]mlx.mlx_array = undefined;
+        var views: [4]DenseKVView = undefined;
+        var quants: [4]struct { kq: kv_quant.QuantizedKV, vq: kv_quant.QuantizedKV } = undefined;
+        var fxs: [4]QsaBlockFixture = undefined;
+        var dense_kv: [4]struct { k: mlx.mlx_array, v: mlx.mlx_array } = undefined;
+        for (0..n) |i| {
             qs[i] = try attn256RandBf16(rnd, &[_]c_int{ 1, hq, 1, hd }, s);
-            const kfull = try attn256RandBf16(rnd, &[_]c_int{ 1, hkv, caps[i], hd }, s);
+            const kfull = try attn256RandBf16(rnd, &[_]c_int{ 1, hkv, all_caps[i], hd }, s);
             defer _ = mlx.mlx_array_free(kfull);
-            const vfull = try attn256RandBf16(rnd, &[_]c_int{ 1, hkv, caps[i], hd }, s);
+            const vfull = try attn256RandBf16(rnd, &[_]c_int{ 1, hkv, all_caps[i], hd }, s);
             defer _ = mlx.mlx_array_free(vfull);
             var kslice = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_slice(&kslice, kfull, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, hkv, kvs[i], hd }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+            try mlx.check(mlx.mlx_slice(&kslice, kfull, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, hkv, all_kvs[i], hd }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
             var vslice = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_slice(&vslice, vfull, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, hkv, kvs[i], hd }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+            try mlx.check(mlx.mlx_slice(&vslice, vfull, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, hkv, all_kvs[i], hd }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
             // Quantize and materialize the full-capacity buffer before slicing to the
             // live length so the slice preserves the true pre-allocated capacity stride
             // (matching production KVCache buffers).
-            var kq_full = try kv_quant.quantizeAffine(s, kfull, 64, 8);
+            var kq_full = try kv_quant.quantizeAffine(s, kfull, 64, g.bits);
             defer kq_full.deinit();
-            var vq_full = try kv_quant.quantizeAffine(s, vfull, 64, 8);
+            var vq_full = try kv_quant.quantizeAffine(s, vfull, 64, g.bits);
             defer vq_full.deinit();
             for ([_]mlx.mlx_array{ kq_full.q, kq_full.scales, kq_full.biases, vq_full.q, vq_full.scales, vq_full.biases }) |arr| try mlx.check(mlx.mlx_array_eval(arr));
             quants[i].kq = .{
-                .q = try sliceKv(s, kq_full.q, kvs[i]),
-                .scales = try sliceKv(s, kq_full.scales, kvs[i]),
-                .biases = try sliceKv(s, kq_full.biases, kvs[i]),
+                .q = try sliceKv(s, kq_full.q, all_kvs[i]),
+                .scales = try sliceKv(s, kq_full.scales, all_kvs[i]),
+                .biases = try sliceKv(s, kq_full.biases, all_kvs[i]),
             };
             quants[i].vq = .{
-                .q = try sliceKv(s, vq_full.q, kvs[i]),
-                .scales = try sliceKv(s, vq_full.scales, kvs[i]),
-                .biases = try sliceKv(s, vq_full.biases, kvs[i]),
+                .q = try sliceKv(s, vq_full.q, all_kvs[i]),
+                .scales = try sliceKv(s, vq_full.scales, all_kvs[i]),
+                .biases = try sliceKv(s, vq_full.biases, all_kvs[i]),
             };
-            for ([_]mlx.mlx_array{ quants[i].kq.q, quants[i].kq.scales, quants[i].kq.biases, quants[i].vq.q, quants[i].vq.scales, quants[i].vq.biases }) |arr| try mlx.check(mlx.mlx_array_eval(arr));
+            if (g.eval_slices) {
+                for ([_]mlx.mlx_array{ quants[i].kq.q, quants[i].kq.scales, quants[i].kq.biases, quants[i].vq.q, quants[i].vq.scales, quants[i].vq.biases }) |arr| try mlx.check(mlx.mlx_array_eval(arr));
+            }
             dense_kv[i].k = kslice;
             dense_kv[i].v = vslice;
         }
-        defer for (0..2) |i| {
+        defer for (0..n) |i| {
             _ = mlx.mlx_array_free(qs[i]);
             quants[i].kq.deinit();
             quants[i].vq.deinit();
             _ = mlx.mlx_array_free(dense_kv[i].k);
             _ = mlx.mlx_array_free(dense_kv[i].v);
         };
-        for (0..2) |i| {
-            fxs[i] = try QsaBlockFixture.build(rnd, 1, kvs[i], kb, ratio);
+        for (0..n) |i| {
+            fxs[i] = try QsaBlockFixture.build(rnd, 1, all_kvs[i], kb, ratio);
             views[i] = .{
                 .k = dense_kv[i].k,
                 .v = dense_kv[i].v,
                 .owned = false,
-                .kv_cap = caps[i],
+                .kv_cap = all_caps[i],
                 .k_triple_q = quants[i].kq.q,
                 .k_triple_scales = quants[i].kq.scales,
                 .k_triple_biases = quants[i].kq.biases,
@@ -2011,37 +2012,45 @@ test "qsa batched slots S=1: one slots launch is byte-identical to per-slot spar
                 .v_triple_scales = quants[i].vq.scales,
                 .v_triple_biases = quants[i].vq.biases,
                 .has_quant_triple = true,
-                .bits = 8,
+                .bits = g.bits,
                 .group_size = 64,
             };
         }
-        defer for (0..2) |i| fxs[i].deinit();
+        defer for (0..n) |i| fxs[i].deinit();
+
+        // One batched step BEFORE solo eval (so the lazy case exercises unevaluated slices).
+        var q_bat = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_bat);
+        const qvec = mlx.mlx_vector_array_new_data(&qs, n);
+        defer _ = mlx.mlx_vector_array_free(qvec);
+        try mlx.check(mlx.mlx_concatenate_axis(&q_bat, qvec, 0, s));
+        var blks: [4]mlx.mlx_array = undefined;
+        for (0..n) |i| blks[i] = fxs[i].blocks;
+        // Call `qsaBatchedSlotsAttn` directly so a silent fallback to per-slot solo can never mask a failure.
+        const bat = (try qsaBatchedSlotsAttn(s, q_bat, views[0..n], blks[0..n], ratio, scale, false)) orelse return error.SlotsDeclined;
+        defer _ = mlx.mlx_array_free(bat);
+        try mlx.check(mlx.mlx_array_eval(bat));
+        if (n == 2) {
+            var arms: [2]QsaArm = undefined;
+            const via_gather = try qsaBatchedGatherAttn(ta, s, q_bat, views[0..2], blks[0..2], &.{}, ratio, scale, &arms, 0);
+            defer _ = mlx.mlx_array_free(via_gather);
+            try std.testing.expectEqual(QsaArm.decode_gather, arms[0]);
+            try std.testing.expectEqual(QsaArm.decode_gather, arms[1]);
+            try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(via_gather, bat, s));
+        }
 
         // Solo reference per slot (the fused sparse arm over its own triples).
-        var solos: [2]mlx.mlx_array = undefined;
-        for (0..2) |i| {
+        var solos: [4]mlx.mlx_array = undefined;
+        for (0..n) |i| {
             solos[i] = (try qsaSparseAttn(s, qs[i], &views[i], fxs[i].blocks, ratio, scale)) orelse return error.SlotsDeclined;
         }
-        defer for (solos) |a| {
+        defer for (solos[0..n]) |a| {
             _ = mlx.mlx_array_free(a);
         };
 
-        // One batched step: q stacked [2,Hq,1,256], both views/blocks.
-        var q_n2 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(q_n2);
-        const qvec = mlx.mlx_vector_array_new_data(&qs, 2);
-        defer _ = mlx.mlx_vector_array_free(qvec);
-        try mlx.check(mlx.mlx_concatenate_axis(&q_n2, qvec, 0, s));
-        const blks = [_]mlx.mlx_array{ fxs[0].blocks, fxs[1].blocks };
-        var arms: [2]QsaArm = undefined;
-        const bat = try qsaBatchedGatherAttn(ta, s, q_n2, &views, &blks, &.{}, ratio, scale, &arms, 0);
-        defer _ = mlx.mlx_array_free(bat);
-        try std.testing.expectEqual(QsaArm.decode_gather, arms[0]);
-        try std.testing.expectEqual(QsaArm.decode_gather, arms[1]);
-
         var want = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(want);
-        const wvec = mlx.mlx_vector_array_new_data(&solos, 2);
+        const wvec = mlx.mlx_vector_array_new_data(&solos, n);
         defer _ = mlx.mlx_vector_array_free(wvec);
         try mlx.check(mlx.mlx_concatenate_axis(&want, wvec, 0, s));
         const diff = try attn256MaxDiff(bat, want, s);

@@ -1177,11 +1177,12 @@ pub const QSA_ATTN_SLOTS_GRID =
     \\const device auto* vbi = bb == 1 ? vbi1 : bb == 2 ? vbi2 : bb == 3 ? vbi3 : vbi0;
     \\const long qS[4] = {(long)Hq * qL * DK, (long)qL * DK, DK, 1};
     \\const long blS[3] = {(long)qL * KB, KB, 1};
-    \\const int VPW_SLOT = 32 / BITS;
-    \\const long kqS[3] = {0, cap * (DK / VPW_SLOT), DK / VPW_SLOT};
+    \\const long KW = (DK * BITS + 31) / 32;
+    \\const long VW = (DV * BITS + 31) / 32;
+    \\const long kqS[3] = {0, cap * KW, KW};
     \\const long kscS[3] = {0, cap * (DK / GS), DK / GS};
     \\const long kbiS[3] = {0, cap * (DK / GS), DK / GS};
-    \\const long vqS[3] = {0, cap * (DV / VPW_SLOT), DV / VPW_SLOT};
+    \\const long vqS[3] = {0, cap * VW, VW};
     \\const long vscS[3] = {0, cap * (DV / GS), DV / GS};
     \\const long vbiS[3] = {0, cap * (DV / GS), DV / GS};
     \\pacc += (long)bb * Hq * qL * NSPLIT * DV;
@@ -1191,211 +1192,7 @@ pub const QSA_ATTN_SLOTS_GRID =
     \\const int tix = int(thread_index_in_threadgroup);
 ;
 
-/// Slot-batched per-head bases from the `meta` capacities.
-pub const QSA_ATTN_SLOTS_BASES =
-    \\
-    \\const long block_base = (long)bb * blS[0] + (long)s * blS[1];
-    \\const long kq_base  = (long)bb * kqS[0]  + (long)hk * kqS[1];
-    \\const long ksc_base = (long)bb * kscS[0] + (long)hk * kscS[1];
-    \\const long kbi_base = (long)bb * kbiS[0] + (long)hk * kbiS[1];
-    \\const long vq_base  = (long)bb * vqS[0]  + (long)hk * vqS[1];
-    \\const long vsc_base = (long)bb * vscS[0] + (long)hk * vscS[1];
-    \\const long vbi_base = (long)bb * vbiS[0] + (long)hk * vbiS[1];
-    \\
-;
-
-/// Slot-batched body: identical staging/math, stride arrays from `meta`.
-pub const QSA_ATTN_SLOTS_BODY =
-    \\#ifdef SUSHI_METALLIB
-    \\threadgroup T KVs16[256 * 24];
-    \\threadgroup T KVs32[256 * 40];
-    \\threadgroup T* KVs = (BK <= 16) ? KVs16 : KVs32;
-    \\#else
-    \\threadgroup T KVs[KV_ELEMS];
-    \\#endif
-    \\threadgroup T* Ks = KVs;
-    \\threadgroup T* Vs = KVs;
-    \\
-    \\const short2 sc = sushi_coord(lane);
-    \\const short sn = sc.x;
-    \\const short sm = sc.y;
-    \\const short tm = 8 * short(warp);
-    \\const int Ks_off = sm * LDK + sn;
-    \\const int Vs_off = sm * LDV + sn;
-    \\const int row = tm + sm;
-    \\const bool row_ok = row < gqa;
-    \\const bool mma_sg = int(warp) < NSG;
-    \\
-    \\float2 Qfrag[KC_CAP];
-    \\if (row_ok) {
-    \\  const device T* Qrow = q + bb * qS[0] + (long)(hk * gqa + row) * qS[1] + (long)s * qS[2];
-    \\  #pragma clang loop unroll(full)
-    \\  for (int dd = 0; dd < KC_CAP; ++dd) {
-    \\    if (dd >= KC) break;
-    \\    const vec<T, 2> pr = *((const device vec<T, 2>*)(Qrow + dd * 8 + sn));
-    \\    Qfrag[dd] = float2(float(pr.x), float(pr.y));
-    \\  }
-    \\} else {
-    \\  #pragma clang loop unroll(full)
-    \\  for (int dd = 0; dd < KC_CAP; ++dd) { if (dd >= KC) break; Qfrag[dd] = float2(0.0f); }
-    \\}
-    \\float2 Ofrag[VC_CAP];
-    \\#pragma clang loop unroll(full)
-    \\for (int i = 0; i < VC_CAP; ++i) { if (i >= VC) break; Ofrag[i] = float2(0.0f); }
-    \\float max_score = -3.0e38f;
-    \\float sum_score = 0.0f;
-    \\
-    \\for (int t0 = t_lo; t0 < t_hi; t0 += BK) {
-    \\  const int rows_k = metal::min(BK, t_hi - t0);
-    \\
-    \\  // K tile: dequantize into the SAME transposed staging the dense
-    \\  // kernel fills, so the fragment math below is untouched. The 8 dims of
-    \\  // one chunk share a quant group (GS is a multiple of 8), so the
-    \\  // scale/bias pair is read once per chunk, not per element.
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  for (int i = tix; i < BK * KC; i += NT) {
-    \\    const int r = i / KC;
-    \\    const int c8 = i % KC;
-    \\    const int cb = c8 * 8;
-    \\    T ev[8];
-    \\    if (r < rows_k) {
-    \\      const int vi = t0 + r;
-    \\      const int bi = vi / RATIO;
-    \\      const int pos = vi < sel_len ? blocks[block_base + bi] * RATIO + (vi - bi * RATIO) : tail_start + vi - sel_len;
-    \\      if (QUANT) {
-    \\      const long wrow = kq_base + (long)pos * kqS[2];
-    \\      const int g = cb / GS;
-    \\      const float sj = float(ksc[ksc_base + (long)pos * kscS[2] + (long)g]);
-    \\      const float bj = float(kbi[kbi_base + (long)pos * kbiS[2] + (long)g]);
-    \\      sushi_kv_unpack8_fc<T>((const device uint32_t*)(kq + wrow), c8, sj, bj, ev, BITS);
-    \\      } else {
-    \\        for (int j = 0; j < 8; ++j) ev[j] = T(kq[kq_base + (long)pos * kqS[2] + cb + j]);
-    \\      }
-    \\    } else {
-    \\      for (int j = 0; j < 8; ++j) ev[j] = T(0.0f);
-    \\    }
-    \\    for (int j = 0; j < 8; ++j) Ks[(cb + j) * LDK + r] = ev[j];
-    \\  }
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\
-    \\  float2 Sfrag[KT_CAP];
-    \\  #pragma clang loop unroll(full)
-    \\  for (int i = 0; i < KT_CAP; ++i) { if (i >= KT) break; Sfrag[i] = float2(0.0f); }
-    \\  if (mma_sg) {
-    \\  #pragma clang loop unroll(full)
-    \\  for (int dd = 0; dd < KC_CAP; ++dd) {
-    \\    if (dd >= KC) break;
-    \\    const float2 qf = Qfrag[dd];
-    \\    const int kbase = Ks_off + dd * 8 * LDK;
-    \\    #pragma clang loop unroll(full)
-    \\    for (int kt = 0; kt < KT_CAP; ++kt) {
-    \\      if (kt >= KT) break;
-    \\      const float2 kf = float2(float(Ks[kbase + kt * 8]), float(Ks[kbase + kt * 8 + 1]));
-    \\      sushi_mma(Sfrag[kt], qf, kf);
-    \\    }
-    \\  }
-    \\  #pragma clang loop unroll(full)
-    \\  for (int kt = 0; kt < KT_CAP; ++kt) { if (kt >= KT) break; Sfrag[kt] *= scale_log2e; }
-    \\  if (rows_k < BK) {
-    \\    #pragma clang loop unroll(full)
-    \\    for (int kt = 0; kt < KT_CAP; ++kt) {
-    \\      if (kt >= KT) break;
-    \\      if (kt * 8 + sn >= rows_k) Sfrag[kt].x = -INFINITY;
-    \\      if (kt * 8 + sn + 1 >= rows_k) Sfrag[kt].y = -INFINITY;
-    \\    }
-    \\  }
-    \\  }
-    \\
-    \\  // V tile: dequantize straight into the row-major staging.
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  for (int i = tix; i < BK * VC; i += NT) {
-    \\    const int r = i / VC;
-    \\    const int c8 = i % VC;
-    \\    const int cb = c8 * 8;
-    \\    T ev[8];
-    \\    if (r < rows_k) {
-    \\      const int vi = t0 + r;
-    \\      const int bi = vi / RATIO;
-    \\      const int pos = vi < sel_len ? blocks[block_base + bi] * RATIO + (vi - bi * RATIO) : tail_start + vi - sel_len;
-    \\      if (QUANT) {
-    \\      const long wrow = vq_base + (long)pos * vqS[2];
-    \\      const int g = cb / GS;
-    \\      const float sj = float(vsc[vsc_base + (long)pos * vscS[2] + (long)g]);
-    \\      const float bj = float(vbi[vbi_base + (long)pos * vbiS[2] + (long)g]);
-    \\      sushi_kv_unpack8_fc<T>((const device uint32_t*)(vq + wrow), c8, sj, bj, ev, BITS);
-    \\      } else {
-    \\        for (int j = 0; j < 8; ++j) ev[j] = T(vq[vq_base + (long)pos * vqS[2] + cb + j]);
-    \\      }
-    \\    } else {
-    \\      for (int j = 0; j < 8; ++j) ev[j] = T(0.0f);
-    \\    }
-    \\    for (int j = 0; j < 8; ++j) Vs[r * LDV + cb + j] = ev[j];
-    \\  }
-    \\
-    \\  if (mma_sg) {
-    \\  float new_max = max_score;
-    \\  #pragma clang loop unroll(full)
-    \\  for (int kt = 0; kt < KT_CAP; ++kt) { if (kt >= KT) break; new_max = metal::max(new_max, sushi_row_max(Sfrag[kt])); }
-    \\  float rowsum = 0.0f;
-    \\  #pragma clang loop unroll(full)
-    \\  for (int kt = 0; kt < KT_CAP; ++kt) {
-    \\    if (kt >= KT) break;
-    \\    Sfrag[kt] = metal::exp2(Sfrag[kt] - new_max);
-    \\    rowsum += sushi_row_sum(Sfrag[kt]);
-    \\  }
-    \\  const float factor = metal::exp2(max_score - new_max);
-    \\  max_score = new_max;
-    \\  sum_score = sum_score * factor + rowsum;
-    \\  #pragma clang loop unroll(full)
-    \\  for (int i = 0; i < VC_CAP; ++i) { if (i >= VC) break; Ofrag[i] *= factor; }
-    \\  }
-    \\
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  if (mma_sg) {
-    \\  #pragma clang loop unroll(full)
-    \\  for (int id = 0; id < VC_CAP; ++id) {
-    \\    if (id >= VC) break;
-    \\    const int vbase = Vs_off + id * 8;
-    \\    #pragma clang loop unroll(full)
-    \\    for (int kt = 0; kt < KT_CAP; ++kt) {
-    \\      if (kt >= KT) break;
-    \\      const float2 vf = float2(float(Vs[vbase + kt * 8 * LDV]), float(Vs[vbase + kt * 8 * LDV + 1]));
-    \\      sushi_mma(Ofrag[id], Sfrag[kt], vf);
-    \\    }
-    \\  }
-    \\  }
-    \\}
-    \\
-    \\// Partials for the merge pass, UNNORMALIZED: the running max and the
-    \\// running sum belong to this split alone, and only the merge knows the
-    \\// row's global max. `sushi_row_max`/`sushi_row_sum` reduce across the four
-    \\// lanes holding a row, so every lane of the row carries the same m/l
-    \\// and exactly one of them (sn == 0) writes the pair.
-    \\//
-    \\// An empty split writes l = 0, which is the merge's skip flag: a
-    \\// NON-empty split always has l >= 1, because its own maximum element
-    \\// contributes exp2(max - max) = 1. So l == 0 identifies emptiness
-    \\// exactly, and the merge never evaluates (-inf) - (-inf).
-    \\if (row_ok) {
-    \\  const int hq = hk * gqa + row;
-    \\  const long pidx = ((long)hq * (long)qL + (long)s) * NSPLIT + jsp;
-    \\  device float* Aptr = pacc + pidx * DV + sn;
-    \\  #pragma clang loop unroll(full)
-    \\  for (int id = 0; id < VC_CAP; ++id) {
-    \\    if (id >= VC) break;
-    \\    Aptr[id * 8] = Ofrag[id].x;
-    \\    Aptr[id * 8 + 1] = Ofrag[id].y;
-    \\  }
-    \\  if (sn == 0) {
-    \\    const bool empty = (t_lo >= t_hi);
-    \\    pml[pidx * 2] = empty ? -INFINITY : max_score;
-    \\    pml[pidx * 2 + 1] = empty ? 0.0f : sum_score;
-    \\  }
-    \\}
-    \\
-;
-
-pub const QSA_ATTN_SLOTS_SOURCE = QSA_ATTN_CONSTS ++ QSA_ATTN_SLOTS_GRID ++ QSA_ATTN_ROW ++ QSA_ATTN_SLOTS_BASES ++ QSA_ATTN_SLOTS_BODY;
+pub const QSA_ATTN_SLOTS_SOURCE = QSA_ATTN_CONSTS ++ QSA_ATTN_SLOTS_GRID ++ QSA_ATTN_ROW ++ QSA_ATTN_SOLO_BASES ++ QSA_ATTN_BODY;
 
 /// sushi_attn_qsa256_qmerge: the split-K reduction, split across `DV / tg_n` threadgroups per
 /// (q head, query row) so wide GPUs stay occupied (`64` TGs at `DV=256, hq=16, tg_n=64`).
@@ -1971,6 +1768,7 @@ pub fn splitKAttnBatchedDispatch(
         if (kq_shape[2] != vq_shape[2] or kq_shape[2] > cap or kq_shape[2] < 1) return null;
         var eff_cap: c_int = cap;
         var seen_avail_cap: ?c_int = null;
+        var avail_count: usize = 0;
         for (arr) |a| {
             if (a.ctx == null or mlx.mlx_array_ndim(a) != 4) return null;
             // A lazy view reports contiguous strides until evaluated; only an available
@@ -1978,6 +1776,7 @@ pub fn splitKAttnBatchedDispatch(
             // derive the actual per-head row stride and verify all 6 triples agree on it.
             var avail = false;
             if (mlx._mlx_array_is_available(&avail, a) == 0 and avail) {
+                avail_count += 1;
                 const st = mlx.mlx_array_strides(a);
                 const sh = mlx.getShape(a);
                 if (st[3] != 1 or sh[3] <= 0) return null;
@@ -1992,7 +1791,12 @@ pub fn splitKAttnBatchedDispatch(
                 }
             }
         }
-        if (seen_avail_cap) |sc| eff_cap = sc;
+        if (seen_avail_cap) |sc| {
+            // Only override `cap` when all 6 arrays are available and agree; a mixed
+            // available/lazy tuple whose available stride disagrees with `cap` declines.
+            if (avail_count != arr.len and sc != cap) return null;
+            eff_cap = sc;
+        }
         if (mlx.mlx_array_size(arr[0]) < 8) return null;
         meta[3 + 2 * i] = kq_shape[2];
         meta[4 + 2 * i] = eff_cap;
@@ -2002,7 +1806,8 @@ pub fn splitKAttnBatchedDispatch(
     for (n..QSA_ATTN_SLOTS_MAX) |i| inputs_arr[3 + 6 * i ..][0..6].* = arrays[0];
 
     var k = key;
-    k.nsgt = try grantedNsgtSlots(s, key, qs[3]);
+    k.q_shape = ShapeKey.from(qs);
+    k.nsgt = try grantedNsgtSlots(s, k, qs[3]);
     const slots_key = k;
     const kernel = getQsaAttnSlotsKernel() catch return null;
     const merge_kernel = getQsaAttnMergeKernel() catch return null;
