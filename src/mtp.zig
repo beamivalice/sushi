@@ -663,7 +663,7 @@ pub fn rerankSelect(
 
 fn rerankCoarseRows(s: mlx.mlx_stream, x: mlx.mlx_array, rc: *const RerankCoarse) !mlx.mlx_array {
     const shape = mlx.getShape(x);
-    if (shape.len < 2 or shape.len > 3 or shape[0] < 1 or shape[0] > 32) return error.MtpRerankBatchTooWide;
+    if (shape.len < 2 or shape.len > 3 or shape[0] < 1 or shape[0] > transformer_mod.MAX_BATCH_ROWS) return error.MtpRerankBatchTooWide;
     if (shape.len == 3 and shape[1] != 1) return error.MtpRerankInputShape;
     if (try transformer_mod.mtpCoarsePairs(s, x, rc.q.w, rc.q.s, rc.q.b, rc.bits, rc.group_size)) |out| return out;
     if (try @import("trunk.zig").msvQmvRows(s, x, rc.q.w, rc.q.s, rc.q.b, rc.bits, rc.group_size)) |out| return out;
@@ -678,7 +678,7 @@ fn rerankCoarseRows(s: mlx.mlx_stream, x: mlx.mlx_array, rc: *const RerankCoarse
         return out;
     }
     const n: usize = @intCast(shape[0]);
-    var parts: [32]mlx.mlx_array = @splat(.{ .ctx = null });
+    var parts: [transformer_mod.MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{ .ctx = null });
     defer for (parts[0..n]) |p| {
         if (p.ctx != null) _ = mlx.mlx_array_free(p);
     };
@@ -716,9 +716,10 @@ pub fn rerankShortlistsBatched(
 ) !bool {
     const rc = if (coarse.*) |*p| p else return false;
     const xsh = mlx.getShape(x);
+    if (xsh.len < 2 or xsh.len > 3 or xsh[0] < 1) return error.MtpRerankInputShape;
     const N: usize = @intCast(xsh[0]);
     if (N != out.len) return error.MtpRerankBatchLengthMismatch;
-    if (N > 32) return error.MtpRerankBatchTooWide;
+    if (N > transformer_mod.MAX_BATCH_ROWS) return error.MtpRerankBatchTooWide;
 
     var coarse_logits = try rerankCoarseRows(s, x, rc);
     defer _ = mlx.mlx_array_free(coarse_logits);
@@ -770,15 +771,16 @@ pub fn rerankSelectBatched(
     suppress_mask: ?mlx.mlx_array,
 ) !?mlx.mlx_array {
     const xsh = mlx.getShape(x);
+    if (xsh.len < 2 or xsh.len > 3 or xsh[0] < 1) return error.MtpRerankInputShape;
     const N: usize = @intCast(xsh[0]);
     if (N <= 1) return rerankSelect(s, target, coarse, logged, x, suppress_mask);
-    if (N > 32) return error.MtpRerankBatchTooWide;
+    if (N > transformer_mod.MAX_BATCH_ROWS) return error.MtpRerankBatchTooWide;
 
-    var shortlists: [32]Shortlist = undefined;
+    var shortlists: [transformer_mod.MAX_BATCH_ROWS]Shortlist = undefined;
     if (!try rerankShortlistsBatched(s, target, coarse, logged, x, suppress_mask, shortlists[0..N])) return null;
     defer for (shortlists[0..N]) |*sl| sl.deinit();
 
-    var id_parts: [32]mlx.mlx_array = @splat(.{ .ctx = null });
+    var id_parts: [transformer_mod.MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{ .ctx = null });
     defer for (id_parts[0..N]) |p| {
         if (p.ctx != null) _ = mlx.mlx_array_free(p);
     };
@@ -2853,4 +2855,41 @@ test "mtp: MLX coarse build frees arrays cleanly on every fault including final 
     try testing.expectEqual(@as(c_int, 0), mlx.mlx_get_active_memory(&after_active));
     // Every failed MLX build (including the final mlx_eval fault on k == faults_seen) must free rc.w/s/b.
     try testing.expect(after_active <= base_active);
+}
+
+test "rerankCoarseRows accepts MAX_BATCH_ROWS input rows" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const K: c_int = 256;
+    const V: c_int = 64;
+    const N: c_int = @intCast(@import("trunk.zig").MAX_BATCH_ROWS);
+    var w_bf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w_bf);
+    try mlx.check(mlx.mlx_zeros(&w_bf, &.{ V, K }, 2, .bfloat16, s));
+    var triple = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(triple);
+    try mlx.check(mlx.mlx_quantize(&triple, w_bf, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(2), "affine", .{}, s));
+    var rc = RerankCoarse{
+        .q = .{ .w = mlx.mlx_array_new(), .s = mlx.mlx_array_new(), .b = mlx.mlx_array_new() },
+        .bits = 2,
+        .group_size = 64,
+        .rows = @intCast(V),
+    };
+    defer rc.deinit();
+    try mlx.check(mlx.mlx_vector_array_get(&rc.q.w, triple, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&rc.q.s, triple, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&rc.q.b, triple, 2));
+
+    var x = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x);
+    try mlx.check(mlx.mlx_zeros(&x, &.{ N, 1, K }, 3, .bfloat16, s));
+
+    const out = try rerankCoarseRows(s, x, &rc);
+    defer _ = mlx.mlx_array_free(out);
+    try testing.expectEqual(N, mlx.getShape(out)[0]);
+
+    var x_wide = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x_wide);
+    try mlx.check(mlx.mlx_zeros(&x_wide, &.{ N + 1, 1, K }, 3, .bfloat16, s));
+    try testing.expectError(error.MtpRerankBatchTooWide, rerankCoarseRows(s, x_wide, &rc));
 }

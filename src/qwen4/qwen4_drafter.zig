@@ -53,6 +53,7 @@ pub fn forwardBatchedStep(
 ) !void {
     var states: [trunk_mod.MAX_BATCH_ROWS]*qwen4_mtp.Qwen4MtpState = undefined;
     if (caches.len > states.len) return error.MtpBatchTooWide;
+    if (caches.len != rows.len or caches.len != outs.len) return error.MtpBatchLengthMismatch;
     for (caches, states[0..caches.len]) |c, *dst| dst.* = c.batchState();
     return qwen4_mtp_batch.forwardStep(target, states[0..caches.len], rows, step_idx, to, want, outs);
 }

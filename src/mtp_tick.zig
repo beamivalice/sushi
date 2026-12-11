@@ -513,7 +513,16 @@ const PlannerPrices = struct {
         const basis = prefill_rows.probeBasis(table.tick(n) != null, prefill_rows.siblingRows(n, measured[0..n_measured]) != null);
         if (basis == .cold) return null;
         const cell = table.priceFor(n, measured[0..n_measured]) orelse return null;
-        return .{ .price = .{ .ms = cell.ms, .variance = 0, .samples = @max(cell.n, Planner.MIN_SAMPLES) }, .basis = basis };
+        return .{ .price = .{ .ms = cell.ms, .variance = cell.variance, .samples = @max(cell.n, Planner.MIN_SAMPLES) }, .basis = basis };
+    }
+
+    /// Own-`n` plain tick from `SizeTable`, excluding sibling extrapolations so `Planner.choose`
+    /// never commits on a fabricated baseline before measuring `n` rows directly.
+    fn plainOwn(self: *const PlannerPrices, n: usize) ?Planner.Price {
+        if (self.slots.len == 0) return null;
+        const handle = self.slots[0].model.handle orelse return null;
+        const cell = arch_handle.trunk(handle).spec.group_size_cost.tick(n) orelse return null;
+        return .{ .ms = cell.ms, .variance = cell.variance, .samples = @max(cell.n, Planner.MIN_SAMPLES) };
     }
 
     pub fn price(self: *PlannerPrices, widths: []const u8) ?Planner.Price {
@@ -533,20 +542,20 @@ const PlannerPrices = struct {
                 pn += 1;
             }
         }
-        if (pn == 0) return self.sample(self.slots, widths, .trusted) orelse (if (self.plainFromSize(self.slots.len)) |priced| priced.price else null);
+        if (pn == 0) return self.sample(self.slots, widths, .trusted) orelse self.plainOwn(self.slots.len);
         // 1. Direct or pooled recurring measurement of the full group shape (including fused mixed shapes).
         if (self.sample(self.slots, widths, .trusted)) |direct| return direct;
         // 2. Analytical/interpolated fused estimate anchored on measured `plain(n)` + empirical per-draft cost.
         // Mixed shapes (`zn > 0`) only use the fused model when plain riders actually fuse into verify.
         if (zn == 0 or self.fused_plain) {
-            if (self.sample(self.slots, zero_widths[0..self.slots.len], .trusted) orelse (if (self.plainFromSize(self.slots.len)) |priced| priced.price else null)) |plain_all| {
+            if (self.sample(self.slots, zero_widths[0..self.slots.len], .trusted) orelse self.plainOwn(self.slots.len)) |plain_all| {
                 if (self.interpolatedPrice(widths, plain_all)) |interp| return interp;
             }
         }
         // 3. Legacy split fallback (non-fused plain + verify) when full plain(n) is not measured.
         if (zn == 0) return null;
         const plain = self.sample(zeros[0..zn], zero_widths[0..zn], .trusted) orelse
-            (if (self.plainFromSize(zn)) |priced| priced.price else null) orelse return null;
+            self.plainOwn(zn) orelse return null;
         const spec = self.sample(positive[0..pn], drafts[0..pn], .trusted) orelse return null;
         const deviation = @sqrt(plain.variance) + @sqrt(spec.variance);
         return .{ .ms = plain.ms + spec.ms, .variance = deviation * deviation, .samples = @min(plain.samples, spec.samples), .mean_upper_ms = if (spec.mean_upper_ms) |bound| plain.ms + 2 * @sqrt(plain.variance) + bound else null, .mean_lower_ms = null };
@@ -558,6 +567,10 @@ const PlannerPrices = struct {
     const ProbeEstimate = struct { ms: f32, binding: bool };
 
     fn probeEstimate(self: *PlannerPrices, widths: []const u8, plain: Planner.Price) ProbeEstimate {
+        return self.probeEstimateWithBasis(widths, plain, true);
+    }
+
+    fn probeEstimateWithBasis(self: *PlannerPrices, widths: []const u8, plain: Planner.Price, plain_trusted: bool) ProbeEstimate {
         // Direct standing measurement of a fused mixed or uniform shape takes precedence.
         if (self.sample(self.slots, widths, .standing)) |direct| {
             return .{ .ms = upperOf(direct), .binding = true };
@@ -579,15 +592,16 @@ const PlannerPrices = struct {
             }
         }
         // The rows that ride the round at width 0 tick plain beside it when unfused: their own tick's price, else the
-        // whole group's plain tick, which bounds it. A binding refusal requires standing prices on both halves.
+        // whole group's plain tick, which bounds it. A binding refusal requires standing prices on both halves,
+        // and any scaled estimate resting on `plain` binds only when `plain` is own-`n` trusted.
         const standing_ride: ?f32 = if (rn == 0) 0 else if (self.sample(riding[0..rn], zero_widths[0..rn], .standing) orelse
             self.sample(self.slots, zero_widths[0..self.slots.len], .standing)) |v| upperOf(v) else null;
-        if (standing_ride) |r| if (self.draftingEstimate(drafting[0..dn], drafts[0..dn], plain, .standing)) |ms| return .{ .ms = ms + r, .binding = true };
+        if (standing_ride) |r| if (self.draftingEstimate(drafting[0..dn], drafts[0..dn], plain, .standing, plain_trusted)) |ms| return .{ .ms = ms + r, .binding = true };
         if (self.sample(self.slots, widths, .any)) |direct| {
             return .{ .ms = upperOf(direct), .binding = false };
         }
         const ride = if (rn == 0) 0 else upperOf(self.sample(riding[0..rn], zero_widths[0..rn], .any) orelse plain);
-        if (self.draftingEstimate(drafting[0..dn], drafts[0..dn], plain, .any)) |ms| return .{ .ms = ms + ride, .binding = false };
+        if (self.draftingEstimate(drafting[0..dn], drafts[0..dn], plain, .any, true)) |ms| return .{ .ms = ms + ride, .binding = false };
         return .{ .ms = self.probeFallbackEstimate(widths, plain), .binding = false };
     }
 
@@ -597,16 +611,18 @@ const PlannerPrices = struct {
 
     /// The drafting rows' round from the rounds the table holds of them: this shape, a narrower one scaled
     /// above the fixed trunk floor (`plain`), or its halves. Null when it holds none.
-    fn draftingEstimate(self: *PlannerPrices, slots: []const *Slot, widths: []const u8, plain: Planner.Price, need: Need) ?f32 {
+    fn draftingEstimate(self: *PlannerPrices, slots: []const *Slot, widths: []const u8, plain: Planner.Price, need: Need, allow_scaled: bool) ?f32 {
         if (self.sample(slots, widths, need)) |value| return upperOf(value);
-        var widest: u8 = 0;
-        for (widths) |width| widest = @max(widest, width);
-        var lower: [Planner.MAX_ROWS]u8 = undefined;
-        for ([_]u8{ 3, 2, 1 }) |cap| {
-            if (cap >= widest) continue;
-            for (widths, 0..) |width, i| lower[i] = @min(width, cap);
-            if (self.sample(slots, lower[0..widths.len], need)) |value| {
-                return scaledProbeEstimate(value, widths, lower[0..widths.len], plain);
+        if (allow_scaled) {
+            var widest: u8 = 0;
+            for (widths) |width| widest = @max(widest, width);
+            var lower: [Planner.MAX_ROWS]u8 = undefined;
+            for ([_]u8{ 3, 2, 1 }) |cap| {
+                if (cap >= widest) continue;
+                for (widths, 0..) |width, i| lower[i] = @min(width, cap);
+                if (self.sample(slots, lower[0..widths.len], need)) |value| {
+                    return scaledProbeEstimate(value, widths, lower[0..widths.len], plain);
+                }
             }
         }
         if (slots.len >= 4 and slots.len % 2 == 0) {
@@ -709,10 +725,11 @@ fn planProbe(
         }
     }
     if (!probing) return false;
-    // A burst that admits a row count the table never priced still probes: `price` falls back to the size table
-    // (#1662), and a probe resting on a sibling row count's tick may not refuse the round (`binding`).
-    const plain = prices.price(zero_widths[0..active.len]) orelse return false;
-    const estimate = prices.probeEstimate(candidate[0..active.len], plain);
+    // An unpriced row count still probes using a sibling SizeTable seed, which may never bind a refusal.
+    const own_plain = prices.price(zero_widths[0..active.len]);
+    const plain = own_plain orelse (if (prices.plainFromSize(active.len)) |seed| seed.price else return false);
+    const plain_trusted = own_plain != null;
+    const estimate = prices.probeEstimateWithBasis(candidate[0..active.len], plain, plain_trusted);
     var latency_limit: f32 = std.math.floatMax(f32);
     for (rows) |row| latency_limit = @min(latency_limit, row.latency_ms);
     if (estimate.binding and estimate.ms > latency_limit) {
@@ -726,7 +743,7 @@ fn planProbe(
                 const step_slice = stepped[0..active.len];
                 if (std.mem.eql(u8, step_slice, decision.widths[0..active.len])) continue;
                 if (prices.sample(active, step_slice, .trusted) != null) continue;
-                const step_est = prices.probeEstimate(step_slice, plain);
+                const step_est = prices.probeEstimateWithBasis(step_slice, plain, plain_trusted);
                 if (step_est.binding and step_est.ms > latency_limit) continue;
                 if (!steppedCandidatePromising(rows, step_slice, plain)) continue;
                 decision.widths = stepped;
@@ -1422,8 +1439,8 @@ fn observeGroupRound(live: []*Slot, states: []const mtp_round.MtpRoundState, exp
     const pool = &xfm.spec.mtp_pooled_acceptance;
     for (live, states) |slot, st| {
         if (st.plain_rider or slot.decodeState().?.completion_tokens == 0) continue;
-        // `retained` counts the row's own next token too.
-        pool.observe(st.chain.n_drafted, st.retained -| 1);
+        // `retained` includes the anchor token; only the `m` verified drafts count as observed trials.
+        pool.observe(st.chain.m, st.retained -| 1);
     }
 }
 
@@ -2545,8 +2562,9 @@ test "groupLookupDraftMax honors rowCap, probe suppression, lookup_disabled, and
     {
         const scope = exl3.device.forceMatrix(true);
         defer scope.end();
-        // Cooler NAX rowCap=32, 4 slots, planned m=2 (8 rows -> 20 slack): fair_drafts = 32/4 - 1 = 7.
-        try testing.expectEqual(@as(u32, 7), groupLookupDraftMax(&xfm, &gen, 2, 4, 0, 20));
+        // Cooler NAX rowCap=64: 8 slots -> fair_drafts = 64/8 - 1 = 7; 4 slots clamps at MAX_DEPTH (8).
+        try testing.expectEqual(@as(u32, 7), groupLookupDraftMax(&xfm, &gen, 2, 8, 0, 40));
+        try testing.expectEqual(@as(u32, 8), groupLookupDraftMax(&xfm, &gen, 2, 4, 0, 20));
         // Solo (n=1): full lookup cap (8).
         try testing.expectEqual(@as(u32, 8), groupLookupDraftMax(&xfm, &gen, 2, 1, 0, 29));
         // Calibration probe active -> 0 (never skip calibration probes).
@@ -2962,4 +2980,130 @@ test "PlannerPrices.probeEstimate: cold head history prices from warm pool and o
     xfm.spec.mtp_group_cost.shape_seq +%= group_cost_mod.RESEED_GAP + 1;
     const est_stale = prices.probeEstimate(&.{ 1, 1, 1, 1 }, plain);
     try testing.expect(!est_stale.binding);
+}
+
+test "PlannerPrices.price: ignores sibling extrapolation in Planner.choose, propagates own-n variance, and keeps sibling probe estimates non-binding" {
+    var xfm: Trunk = undefined;
+    xfm.arch_state = .{};
+    xfm.spec = .{ .round_cost = .{ .layout = .long } };
+    var model: LoadedModel = undefined;
+    model.handle = arch_handle.fixtureHandle(&xfm);
+
+    var slots_storage: [8]Slot = @splat(Slot.initForTest(std.testing.io, std.testing.allocator, &model));
+    var slots: [8]*Slot = undefined;
+    for (&slots_storage, 0..) |*slot, i| {
+        slot.bindCtxForTest();
+        slot.model = &model;
+        var gen: Generator = undefined;
+        gen.max_tokens = 256;
+        gen.completion_tokens = 10;
+        gen.mtp_planner_probes = Planner.CALIBRATION_WIDE_START;
+        gen.mtp_planner_recovery = .{};
+        _ = slot.installDecodeState(gen);
+        slots[i] = slot;
+    }
+
+    // Only 2-row plain is measured (20 ms); 8-row plain has not been measured yet.
+    for (1..4) |clk| _ = xfm.spec.group_size_cost.observe(2, 20.0, @intCast(clk));
+    try testing.expect(xfm.spec.group_size_cost.tick(8) == null);
+
+    var spec8 = group_cost_mod.GroupShape{ .n = 8, .kv_format = 8, .head_format = 8 };
+    @memset(spec8.rows[0..8], group_cost_mod.GroupShape.row(2, 2, 2, 2, 1, 2, 1));
+    for (0..Planner.MIN_SAMPLES) |_| {
+        _ = xfm.spec.mtp_group_cost.observeShape(spec8, 35.0, &.{ 2, 2, 2, 2, 1, 1, 1, 1 }, .round);
+    }
+
+    var geom = group_cost_mod.GroupShape{ .n = 8, .kv_format = 8, .head_format = 8 };
+    @memset(geom.rows[0..8], group_cost_mod.GroupShape.row(0, 0, 0, 2, 1, 2, 1));
+    var prices = PlannerPrices{ .slots = &slots, .geometry = geom };
+
+    var hist: Planner.History = .{};
+    for (0..10) |_| hist.observe(2, 1);
+    var rows: [8]Planner.Row = @splat(.{ .history = &hist, .cap = 4, .latency_ms = 50.0 });
+
+    // Without an own-8 plain tick, `Planner.choose` stays plain rather than committing on a 4x sibling seed.
+    const decision = Planner.choose(&rows, &prices);
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 0, 0, 0 }, decision.widths[0..8]);
+
+    // `planProbe` still probes on the sibling seed and must not binding-refuse a width-4 probe scaled from
+    // standing width-2 (35 ms) against the 80 ms sibling seed when latency_ms is 50 ms.
+    var probe_dec = decision;
+    try testing.expect(planProbe(&prices, &slots, &rows, &probe_dec, .calibrate));
+    try testing.expectEqualSlices(u8, &.{ 4, 4, 4, 4, 4, 4, 4, 4 }, probe_dec.widths[0..8]);
+    try testing.expectEqual(Planner.CALIBRATION_WIDE_START, slots[0].decodeState().?.mtp_planner_probes);
+
+    // Once own-8 plain is measured with non-zero variance, `price` returns it with variance intact.
+    _ = xfm.spec.group_size_cost.observe(8, 28.0, 4);
+    _ = xfm.spec.group_size_cost.observe(8, 30.0, 5);
+    _ = xfm.spec.group_size_cost.observe(8, 32.0, 6);
+    const own_plain = prices.price(&.{ 0, 0, 0, 0, 0, 0, 0, 0 }).?;
+    try testing.expect(own_plain.variance > 0);
+    try testing.expectEqual(xfm.spec.group_size_cost.tick(8).?.variance, own_plain.variance);
+}
+
+test "observeGroupRound records only verified chain.m depths in mtp_pooled_acceptance" {
+    const drafter_arch = @import("arch/drafter.zig");
+    var xfm: Trunk = undefined;
+    xfm.arch_state = .{};
+    xfm.spec = .{ .round_cost = .{ .layout = .long } };
+    const head_ref: generate_mod.MtpHeadRef = if (comptime drafter_arch.Drafter.has("qwen4"))
+        generate_mod.MtpHeadRef.of("qwen4", &xfm)
+    else if (comptime drafter_arch.Drafter.has("dsv41"))
+        generate_mod.MtpHeadRef.of("dsv41", &xfm)
+    else if (comptime drafter_arch.Drafter.has("hy4flash"))
+        generate_mod.MtpHeadRef.of("hy4flash", &xfm)
+    else if (comptime drafter_arch.Drafter.has("step5"))
+        generate_mod.MtpHeadRef.of("step5", &xfm)
+    else
+        return error.SkipZigTest;
+
+    var model: LoadedModel = undefined;
+    model.handle = arch_handle.fixtureHandle(&xfm);
+
+    var slot = Slot.initForTest(testing.io, testing.allocator, &model);
+    slot.bindCtxForTest();
+    slot.model = &model;
+    slot.state = .decoding;
+    slot.ensureDecoding().planner_price_transition = false;
+    slot.ensureDecoding().planner_plain_transition = false;
+
+    var gen: Generator = undefined;
+    gen.work_epoch = 1;
+    gen.epoch_moved = false;
+    gen.completion_tokens = 10;
+    gen.mtp = head_ref;
+    gen.sampling = .{ .temperature = 0 };
+    gen.mtp_planner_probe = false;
+    gen.mtp_planner_recovering = false;
+    gen.mtp_planner_recovery = .{};
+    gen.mtp_planner_probes = 0;
+    _ = slot.installDecodeState(gen);
+
+    var st: mtp_round.MtpRoundState = undefined;
+    st.plain_rider = false;
+    st.retained = 3; // anchor token + 2 accepted verified drafts
+    st.verify_len = 3;
+    st.moe_seq_offset_snap = 100;
+    st.chain = undefined;
+    st.chain.lookup = false;
+    st.chain.m = 2;
+    st.chain.n_drafted = 4;
+    st.chain.off0 = 100;
+    st.chain.head_input_rows = 2;
+    st.chain.plan = .{ .m_lo = 2, .m_hi = 4, .tau_ln = 0, .width_trial = false };
+    st.chain.conf_arrs = null;
+    st.chain.q_probs = null;
+
+    var sw = io_util.Stopwatch.init(testing.io);
+    while (sw.read() == 0) {}
+    var live = [_]*Slot{&slot};
+    const states = [_]mtp_round.MtpRoundState{st};
+    observeGroupRound(&live, &states, 1, &sw, moe_gqmv.mtp_head_row_dispatches);
+
+    try testing.expectEqual(@as(u16, 1), xfm.spec.mtp_pooled_acceptance.trials[0]);
+    try testing.expectEqual(@as(u16, 1), xfm.spec.mtp_pooled_acceptance.accepted[0]);
+    try testing.expectEqual(@as(u16, 1), xfm.spec.mtp_pooled_acceptance.trials[1]);
+    try testing.expectEqual(@as(u16, 1), xfm.spec.mtp_pooled_acceptance.accepted[1]);
+    try testing.expectEqual(@as(u16, 0), xfm.spec.mtp_pooled_acceptance.trials[2]);
+    try testing.expectEqual(@as(u16, 0), xfm.spec.mtp_pooled_acceptance.trials[3]);
 }

@@ -482,6 +482,7 @@ pub const spec_traits: SpecTypes = traits.make(
         .head_of = drafter.headOf,
         .drafter_diag = drafter.drafterDiag,
         .stage_block = drafter.stageBlock,
+        .solo_cost_priors = drafter.soloCostPriors,
     },
 );
 

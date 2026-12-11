@@ -35,3 +35,10 @@ pub fn drafterDiag() drafter_rows.Diag {
 pub fn stageBlock(xfm: *const Trunk) u32 {
     return if (xfm.arch_state.hy4flash.model) |m| m.config.dfly.draft else drafter_rows.default_block;
 }
+
+/// Resident Hy4-Flash DFly2 verify/draft cost priors (`hy4_sched` resident `CostPriors`);
+/// streamed loads return null to keep `SoloCost`'s streamed defaults.
+pub fn soloCostPriors(xfm: *const Trunk) ?drafter_rows.CostPriors {
+    if (!xfm.config.expert_resident) return null;
+    return drafter_rows.CostPriors{ .plain_ms = 12.4, .step_ms = 2.5, .draft_ms = 4.5 };
+}

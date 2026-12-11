@@ -1514,19 +1514,23 @@ pub const MtpCostSource = struct {
     pub fn roundCost(self: MtpCostSource, m: u32, with_sync: bool) f32 {
         const sync: f32 = if (with_sync) self.costs.sync else 0.0;
         var c = self.rawRoundCost(m);
-        if (self.scale > 0 and self.long_accept) {
+        if (self.scale > 0 and self.long_accept and m < mtp_mod.MAX_DEPTH) {
             // Backward min-envelope over wider trusted widths on sparse long-context tables:
-            // a narrower width cannot physically cost more than a wider steady-state width
-            // (an inversion means the narrower cell caught a cold/contended spike, and would
-            // otherwise lock the plan at the wider width even at 0% tail acceptance).
+            // scale the 0.5x-marginal floor down whenever a narrow cold spike compresses
+            // `hi_ms * self.scale` below `prior_hi`, keeping `cap_c` strictly positive and
+            // monotone without over-shrinking normal flat-cost tables.
             var hi: u32 = m + 1;
             var step: f32 = 0.0;
             while (hi <= mtp_mod.MAX_DEPTH) : (hi += 1) {
                 step += @max(MTP_EV_TABLE_MIN_MARGINAL, 0.5 * mtpEvMarginalCostAt(self.costs, hi, self.kv_len));
                 if (self.table.?.measuredMs(hi, self.bucket)) |hi_ms| {
                     if (std.math.isFinite(hi_ms) and hi_ms > 0) {
-                        const cap_c = hi_ms * self.scale - step;
-                        if (cap_c > 0 and (std.math.isNan(c) or cap_c < c)) c = cap_c;
+                        const hi_scaled = hi_ms * self.scale;
+                        const prior_hi = mtpEvRoundCostAt(self.costs, hi, false, self.kv_len);
+                        const step_scale = @min(@as(f32, 1.0), hi_scaled / prior_hi);
+                        const scaled_step = @min(step * step_scale, 0.5 * hi_scaled);
+                        const cap_c = hi_scaled - scaled_step;
+                        if (std.math.isFinite(cap_c) and cap_c > 0 and (std.math.isNan(c) or cap_c < c)) c = cap_c;
                     }
                 }
             }
@@ -3249,4 +3253,27 @@ test "mtpAcceptPlan: .accept collapses an extending plan to its single chunk" {
     try testing.expectEqual(@as(u32, 3), plan.m_lo);
     try testing.expectEqual(@as(u32, 3), plan.m_hi);
     try testing.expectEqual(@as(f32, 0), plan.tau_ln);
+}
+
+test "MtpCostSource.roundCost: monotone lower envelope stays positive and ordered under severe narrow spikes" {
+    const kv: u32 = 262_144;
+    for ([_]f32{ 45.0, 220.0 }) |spike_ms| {
+        var tbl = round_cost.Table{ .layout = .long };
+        for (0..4) |_| _ = tbl.observe(2, kv, spike_ms, 2.0, true, false);
+        for (0..4) |_| _ = tbl.observe(8, kv, 22.0, 2.5, true, false);
+
+        const src = MtpCostSource.initWithLongAccept(MTP_EV_DEFAULT_COSTS, kv, &tbl, true);
+        var prev = src.roundCost(1, false);
+        try testing.expect(std.math.isFinite(prev) and prev > 0);
+        for (2..9) |w| {
+            const cur = src.roundCost(@intCast(w), false);
+            try testing.expect(std.math.isFinite(cur) and cur > prev);
+            prev = cur;
+        }
+        var accept_only_src = src;
+        accept_only_src.table_tokens = false;
+        const a = [_]f32{ 0.85, 0.80, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+        const plan = mtpEvPlanSrc(&a, 8, accept_only_src, 8);
+        try testing.expect(plan.m_lo <= 2);
+    }
 }

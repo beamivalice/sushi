@@ -155,7 +155,7 @@ pub const Drafter = struct {
         };
     }
 
-    /// One batched head-forward step for `caches.len` requests (`<= 32`), populating `outs[0..caches.len]`.
+    /// One batched head-forward step for `caches.len` requests (`<= trunk.MAX_BATCH_ROWS`), populating `outs[0..caches.len]`.
     pub fn forwardBatchedStep(
         self: Drafter,
         target: *Trunk,
@@ -168,7 +168,7 @@ pub const Drafter = struct {
     ) !void {
         return if (no_heads) unreachable else switch (self.u) {
             inline else => |h, t| if (comptime S(t).forward_batched_step) |f| blk: {
-                var arch_caches: [32]*const SpecType(@tagName(t)).Cache = undefined;
+                var arch_caches: [trunk.MAX_BATCH_ROWS]*const SpecType(@tagName(t)).Cache = undefined;
                 if (caches.len > arch_caches.len) return error.MtpBatchTooWide;
                 for (caches, arch_caches[0..caches.len]) |c, *dst| dst.* = &@field(c.u, @tagName(t));
                 break :blk f(h, target, arch_caches[0..caches.len], rows, step, to, want, outs);
@@ -544,5 +544,33 @@ test "each arch's drafter kind is its own and names its own drafter, and only th
         try std.testing.expectEqualStrings(w.kind, @tagName(kinds[0]));
         try std.testing.expectEqualStrings(w.label, kinds[0].label());
         try std.testing.expectEqual(std.mem.eql(u8, w.kind, "dspark") or std.mem.eql(u8, w.kind, "dfly2"), kinds[0].blockDrafter());
+    }
+}
+
+test "Drafter.forwardBatchedStep admits MAX_BATCH_ROWS caches and rejects wider batches" {
+    inline for (comptime std.meta.tags(registry.Tag)) |arch_tag| {
+        if (comptime specOfTag(arch_tag).forward_batched_step != null) {
+            var xfm: Trunk = undefined;
+            xfm.arch_state = .{};
+            const d = Drafter.of(@tagName(arch_tag), &xfm);
+            const N = trunk.MAX_BATCH_ROWS;
+            const ArchCache = SpecType(@tagName(arch_tag)).Cache;
+            var payload: ArchCache = undefined;
+            if (comptime @hasField(ArchCache, "t")) payload.t = &xfm;
+            const dummy_cache = Drafter.Cache.of(@tagName(arch_tag), payload);
+            var caches: [N]*const Drafter.Cache = @splat(&dummy_cache);
+            var rows: [N]spec_types.MtpBatchRowView = undefined;
+            var outs: [N]mtp_mod.StepOut = undefined;
+            // With `rows.len == 0`, an admitted `N = MAX_BATCH_ROWS` batch reaches the arch step's length check.
+            try std.testing.expectError(
+                error.MtpBatchLengthMismatch,
+                d.forwardBatchedStep(&xfm, &caches, rows[0..0], 0, 1, .none, outs[0..0]),
+            );
+            var too_wide: [N + 1]*const Drafter.Cache = @splat(&dummy_cache);
+            try std.testing.expectError(
+                error.MtpBatchTooWide,
+                d.forwardBatchedStep(&xfm, &too_wide, rows[0..0], 0, 1, .none, outs[0..0]),
+            );
+        }
     }
 }

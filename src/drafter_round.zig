@@ -3270,3 +3270,49 @@ test "drafter_round: measuredRound stochastic rejection accepts 100% when Q == P
     try testing.expectEqual(@as(usize, 10), State.sampled_calls);
     try testing.expectEqual(@as(usize, 1), State.greedy_calls);
 }
+
+test "drafter_round: resident drafter-round arches provide non-streamed SoloPolicy priors while streamed loads keep defaults" {
+    const drafter_arch = @import("arch/drafter.zig");
+    const registry = @import("arch/registry.zig");
+    const logit = struct {
+        fn f(p: f32) f32 {
+            return @log(p / (1.0 - p));
+        }
+    }.f;
+
+    const conf = [_]f32{ logit(0.75), logit(0.55), logit(0.55), logit(0.55), logit(0.55) };
+    inline for (comptime std.meta.tags(registry.Tag)) |arch_tag| {
+        const uses_rounds = comptime blk: {
+            const Mod = registry.Mod(arch_tag);
+            if (!@hasDecl(Mod, "spec_traits")) break :blk false;
+            const st = Mod.spec_traits;
+            const hk = st.head_kind orelse break :blk false;
+            break :blk hk.blockDrafter() or st.uses_drafter_rounds;
+        };
+        if (comptime uses_rounds) {
+            var xfm: Trunk = undefined;
+            xfm.arch = arch_tag;
+            xfm.arch_state = .{};
+
+            xfm.config = .{ .expert_resident = true };
+            const priors = drafter_arch.soloCostPriors(&xfm) orelse return error.MissingResidentSoloPriors;
+            try testing.expect(priors.step_ms < 5.0);
+
+            var res = drafter_rows.Policy.initWithPriors(.{}, 5, priors);
+            res.observePlain(priors.plain_ms);
+            const res_tail_before = res.calib_tail.seen;
+            for (0..3) |_| res.observeRound(&conf, 4, 1, 1.5, priors.plain_ms + 1.5);
+            try testing.expectEqual(@as(?u32, null), res.draftLimit());
+            try testing.expect(!std.mem.eql(f32, &res_tail_before, &res.calib_tail.seen));
+
+            xfm.config = .{ .expert_resident = false };
+            try testing.expectEqual(@as(?drafter_rows.CostPriors, null), drafter_arch.soloCostPriors(&xfm));
+
+            var streamed = drafter_rows.Policy.initWithPriors(.{}, 5, null);
+            const str_tail_before = streamed.calib_tail.seen;
+            for (0..3) |_| streamed.observeRound(&conf, 4, 1, 6.0, 55.0);
+            try testing.expect(streamed.draftLimit() != null);
+            try testing.expectEqualSlices(f32, &str_tail_before, &streamed.calib_tail.seen);
+        }
+    }
+}

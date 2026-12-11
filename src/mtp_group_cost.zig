@@ -16,6 +16,8 @@ pub const Cell = struct {
     ms: f32 = 0,
     tok: f32 = 0,
     n: u32 = 0,
+    /// EMA variance of the folded samples (0 on a reseed or a sibling extrapolation).
+    variance: f32 = 0,
     /// Observations folded since cold start or the last stale reseed past `RESEED_GAP`.
     fresh: u32 = 0,
     /// `Table.shape_seq` at the last fold — the reseed clock.
@@ -349,7 +351,7 @@ pub const SizeTable = struct {
         if (n == 0 or n > SIZE_SLOTS) return null;
         const cell = &self.cells[n - 1];
         if (cell.n == 0 or cell.samples < MIN_SAMPLES) return null;
-        return .{ .ms = cell.ms, .tok = @floatFromInt(n), .n = cell.samples, .fresh = cell.samples, .last_seen = cell.last_seen };
+        return .{ .ms = cell.ms, .tok = @floatFromInt(n), .n = cell.samples, .variance = cell.variance, .fresh = cell.samples, .last_seen = cell.last_seen };
     }
 
     /// The plain tick an unpriced `n`-row burst prices its probe from: this row count's own, else the
@@ -363,6 +365,7 @@ pub const SizeTable = struct {
         const ratio = @as(f32, @floatFromInt(n)) / @as(f32, @floatFromInt(m));
         sibling.ms *= @max(ratio, 1.0);
         sibling.tok = @floatFromInt(n);
+        sibling.variance = 0;
         sibling.fresh = 1;
         return sibling;
     }
@@ -619,4 +622,26 @@ test "group-size probe: a burst row count with no trusted tick of its own is pro
     try testing.expectEqual(@as(f32, 120), table.priceFor(8, measured[0..n_measured]).?.ms);
     for (4..7) |clock| _ = table.observe(8, 100, @intCast(clock));
     try testing.expect(!table.needsProbe(8, measured[0..n_measured]));
+}
+
+test "group-size variance: tick propagates own variance while sibling extrapolation zeros variance" {
+    var table: SizeTable = .{};
+    _ = table.observe(4, 36.0, 1);
+    _ = table.observe(4, 40.0, 2);
+    _ = table.observe(4, 44.0, 3);
+    const own4 = table.tick(4).?;
+    try testing.expect(own4.variance > 0);
+
+    var measured: [SIZE_SLOTS]usize = undefined;
+    const n_measured = table.measured(&measured);
+    const sib8 = table.priceFor(8, measured[0..n_measured]).?;
+    try testing.expectEqual(@as(f32, 0), sib8.variance);
+    try testing.expectEqual(@as(f32, own4.ms * 2.0), sib8.ms);
+
+    _ = table.observe(8, 55.0, 4);
+    _ = table.observe(8, 60.0, 5);
+    _ = table.observe(8, 65.0, 6);
+    const own8 = table.tick(8).?;
+    try testing.expect(own8.variance > 0);
+    try testing.expectEqual(own8.variance, table.priceFor(8, measured[0..n_measured]).?.variance);
 }

@@ -60,7 +60,7 @@ fn getKernel(which: usize) !mlx.mlx_fast_metal_kernel {
 }
 
 pub fn norm(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, iw: mlx.mlx_array, eps: mlx.mlx_array, batch: c_int, seq: c_int, pending: ?Pending) !?Norm {
-    if (!geometry(batch, seq) or iw.ctx == null) return null;
+    if (!geometry(batch, seq) or iw.ctx == null or eps.ctx == null) return null;
     const ws = mlx.getShape(w);
     if (ws.len != 2) return null;
     const hc = ws[0];

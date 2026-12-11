@@ -37,3 +37,10 @@ pub fn stageBlock(xfm: *const Trunk) u32 {
     };
     return @intCast(step5_mtp.max_layers);
 }
+
+/// Resident Step-5 MTP-3 verify/draft cost priors (`step5_sched` resident `CostPriors`);
+/// streamed loads return null to keep `SoloCost`'s streamed defaults.
+pub fn soloCostPriors(xfm: *const Trunk) ?drafter_rows.CostPriors {
+    if (!xfm.config.expert_resident) return null;
+    return drafter_rows.CostPriors{ .plain_ms = 14.0, .step_ms = 2.8, .draft_ms = 4.5 };
+}
