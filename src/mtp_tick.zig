@@ -2562,8 +2562,9 @@ test "groupLookupDraftMax honors rowCap, probe suppression, lookup_disabled, and
     {
         const scope = exl3.device.forceMatrix(true);
         defer scope.end();
-        // Cooler NAX rowCap=32, 4 slots, planned m=2 (8 rows -> 20 slack): fair_drafts = 32/4 - 1 = 7.
-        try testing.expectEqual(@as(u32, 7), groupLookupDraftMax(&xfm, &gen, 2, 4, 0, 20));
+        // Cooler NAX rowCap=64: 8 slots -> fair_drafts = 64/8 - 1 = 7; 4 slots clamps at MAX_DEPTH (8).
+        try testing.expectEqual(@as(u32, 7), groupLookupDraftMax(&xfm, &gen, 2, 8, 0, 40));
+        try testing.expectEqual(@as(u32, 8), groupLookupDraftMax(&xfm, &gen, 2, 4, 0, 20));
         // Solo (n=1): full lookup cap (8).
         try testing.expectEqual(@as(u32, 8), groupLookupDraftMax(&xfm, &gen, 2, 1, 0, 29));
         // Calibration probe active -> 0 (never skip calibration probes).
