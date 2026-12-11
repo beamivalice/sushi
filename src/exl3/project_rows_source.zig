@@ -989,19 +989,22 @@ pub const COUNTED_STORE: [:0]const u8 =
 
 /// A counted launch's count-in: every threadgroup counts itself in at its 128-wide output block's counter in the
 /// counter page `ctr`, fenced at device scope either side; all but the block's last of `ARRIVALS` return.
+/// The last-threadgroup flag aliases dead `tgm[0]` (after a threadgroup+device barrier, followed by a post-read
+/// threadgroup barrier before `COUNTED_SUM` writes `tgm`) so static threadgroup memory stays <= 8,192 B (4 TG/core).
 const COUNTED_ENTER: [:0]const u8 =
     \\  constexpr uint BT = 128u / (TGT * TILE);
-    \\  threadgroup bool t_last[1];
     \\  const uint blk = uint(threadgroup_position_in_grid.x) / BT;
     \\  metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
-    \\  threadgroup_barrier(mem_flags::mem_device);
+    \\  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     \\  if (lid == 0u) {
     \\    metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
-    \\    t_last[0] = metal::atomic_fetch_add_explicit((device metal::atomic_uint *)ctr + blk, 1u, metal::memory_order_relaxed) == ARRIVALS - 1u;
+    \\    ((threadgroup uint *)tgm)[0] = metal::atomic_fetch_add_explicit((device metal::atomic_uint *)ctr + blk, 1u, metal::memory_order_relaxed) == ARRIVALS - 1u ? 1u : 0u;
     \\    metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
     \\  }
     \\  threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\  if (!t_last[0]) return;
+    \\  const bool t_is_last = ((threadgroup uint *)tgm)[0] != 0u;
+    \\  if (!t_is_last) return;
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
     \\  metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
     \\
 ;
@@ -1074,14 +1077,16 @@ const COUNTED_NORM: [:0]const u8 =
     \\    threadgroup float t_sums[uint(ROWS) * 32u];
     \\    threadgroup float t_inv[ROWS];
     \\    metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
-    \\    threadgroup_barrier(mem_flags::mem_device);
+    \\    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     \\    if (lid == 0u) {
     \\      metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
-    \\      t_last[0] = metal::atomic_fetch_add_explicit((device metal::atomic_uint *)ctr + NB, 1u, metal::memory_order_relaxed) == NB - 1u;
+    \\      ((threadgroup uint *)tgm)[0] = metal::atomic_fetch_add_explicit((device metal::atomic_uint *)ctr + NB, 1u, metal::memory_order_relaxed) == NB - 1u ? 1u : 0u;
     \\      metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
     \\    }
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    if (!t_last[0]) return;
+    \\    const bool t_norm_last = ((threadgroup uint *)tgm)[0] != 0u;
+    \\    if (!t_norm_last) return;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
     \\    for (uint i = lid; i < uint(ROWS) * 32u; i += SGS * 32u) t_sums[i] = 0.0f;
     \\    float tx[PP][4];
