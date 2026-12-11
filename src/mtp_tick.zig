@@ -2911,24 +2911,26 @@ test "memoized shape summaries answer the planner's comparisons bit-identically 
 }
 
 test "PlannerPrices.sampleForProbe: a plain tick's cold head history still prices from the warm pool" {
-    var xfm: trunk.Transformer = undefined;
+    var xfm: Trunk = undefined;
     xfm.spec = .{ .round_cost = .{ .layout = .long } };
-    xfm.spec.mtp_group_cost = .{};
     var model: LoadedModel = undefined;
-    model.transformer = &xfm;
-    var slots_storage: [4]Slot = undefined;
+    model.handle = arch_handle.fixtureHandle(&xfm);
+    var slots_storage: [4]Slot = @splat(Slot.initForTest(std.testing.io, std.testing.allocator, &model));
     var slots: [4]*Slot = undefined;
     for (&slots_storage, 0..) |*slot, i| {
+        slot.bindCtxForTest();
         slot.model = &model;
         slots[i] = slot;
     }
-    var geometry = group_cost_mod.GroupShape{ .n = 4, .kv_format = 8, .head_format = 8 };
-    @memset(geometry.rows[0..4], group_cost_mod.GroupShape.row(1, 1, 1, 2, 1, 2, 1));
-    for (0..3) |_| _ = xfm.spec.mtp_group_cost.observeShape(geometry, 75, &.{ 1, 1, 1, 1 }, &.{ 75, 75, 75, 75 }, .round);
-
-    var cold_geometry = group_cost_mod.GroupShape{ .n = 4, .kv_format = 8, .head_format = 8 };
-    @memset(cold_geometry.rows[0..4], group_cost_mod.GroupShape.row(1, 1, 1, 2, 1, 1, 1));
-    var prices = PlannerPrices{ .slots = &slots, .geometry = cold_geometry };
+    // The warm recurring rounds of a width-1 group; the query key below carries cold history `1`.
+    var warm = group_cost_mod.GroupShape{ .n = 4, .kv_format = 8, .head_format = 8 };
+    @memset(warm.rows[0..4], group_cost_mod.GroupShape.row(1, 1, 1, 2, 1, 2, 1));
+    for (0..3) |_| _ = xfm.spec.mtp_group_cost.observeShape(warm, 75, &.{ 1, 1, 1, 1 }, .round);
+    var cold = group_cost_mod.GroupShape{ .n = 4, .kv_format = 8, .head_format = 8 };
+    @memset(cold.rows[0..4], group_cost_mod.GroupShape.row(1, 1, 1, 2, 1, 1, 1));
+    var prices = PlannerPrices{ .slots = &slots, .geometry = cold };
     const plain = Planner.Price{ .ms = 27, .variance = 1, .samples = 10 };
+    // Without the pool read the probe falls back to the plain-tick prior; with it the warm
+    // 75 ms group stands in, so the estimate is a wide-width multiple of it, never the prior.
     try testing.expect(prices.probeEstimate(&.{ 2, 2, 2, 2 }, plain).ms > 100);
 }

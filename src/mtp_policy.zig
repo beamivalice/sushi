@@ -706,6 +706,13 @@ pub fn mtpAcceptPlan(plan: MtpRoundPlan) MtpRoundPlan {
     return .{ .m_lo = plan.m_lo, .m_hi = plan.m_lo, .tau_ln = 0.0, .width_trial = plan.width_trial };
 }
 
+/// The depth policy a round plans under at `kv_len` for a table of `layout`: sparse long-context
+/// models on NAX keep `.accept` past `MTP_ACCEPT_MAX_KV`, every dense pack and non-NAX Mac falls back
+/// to `.legacy` there.
+pub fn mtpDepthPolicyAt(layout: round_cost.Layout, kv_len: u32) MtpDepthPolicy {
+    return mtpDepthPolicyForModel(.accept, kv_len, mtpLongCtxAccept(layout));
+}
+
 /// A lookup's drafts are verify rows too, so MiMo's stop at its decode-row budget.
 pub fn mtpLookupDraftCap(config: *const model_mod.ModelConfig) u32 {
     return @min(mtp_lookup.MAX_DRAFT_STRONG, mtpVerifyDraftsMax(config));
@@ -1138,7 +1145,7 @@ pub fn mtpRoundPlanInner(self: *Generator) MtpRoundPlan {
     // chunk-A sync, live per-request EMAs — keeps running there. Dense `.legacy` packs and non-NAX
     // Macs keep the 8K fallback and the EV plan's extension unchanged.
     const long_accept = mtpLongCtxAccept(self.xfm.spec.round_cost.layout);
-    if (long_accept and mtpDepthPolicyForModel(.accept, kv_len, long_accept) == .accept) plan = mtpAcceptPlan(plan);
+    if (long_accept) plan = mtpAcceptPlan(plan);
     // Live-cost lever: shorten dry exploration bursts when the MEASURED
     // chunk-A sync is an expensive fraction of the round (mtpExtDryThresholdFor).
     const dry_threshold = mtpExtDryThresholdFor(self.mtp_ev_sync_ms, self.mtp_ev_round_ms);
@@ -3153,4 +3160,24 @@ test "Table.probeBlockFor: a trusted, recently seen width takes a 1-round warm p
     // A stale cell past RESEED_GAP keeps the block.
     tbl.seq +%= round_cost.RESEED_GAP;
     try testing.expectEqual(round_cost.EXPLORE_BLOCK, tbl.probeBlockFor(5, b, true));
+}
+
+test "mtpDepthPolicyAt: sparse long-context on NAX keeps .accept past 8K, dense and non-NAX fall back" {
+    // The gate itself: a `.long` table is long-context accept material only when the box is NAX.
+    if (mtpLongCtxAccept(.long)) {
+        try testing.expectEqual(MtpDepthPolicy.accept, mtpDepthPolicyAt(.long, 65_536));
+        try testing.expectEqual(MtpDepthPolicy.accept, mtpDepthPolicyAt(.long, 262_144));
+    } else {
+        try testing.expectEqual(MtpDepthPolicy.legacy, mtpDepthPolicyAt(.long, 65_536));
+    }
+    // A dense `.legacy` pack is byte-identical either way.
+    try testing.expectEqual(MtpDepthPolicy.legacy, mtpDepthPolicyAt(.legacy, 65_536));
+    try testing.expectEqual(MtpDepthPolicy.accept, mtpDepthPolicyAt(.legacy, 4_096));
+}
+
+test "mtpAcceptPlan: .accept collapses an extending plan to its single chunk" {
+    const plan = mtpAcceptPlan(.{ .m_lo = 3, .m_hi = 6, .tau_ln = -1.2 });
+    try testing.expectEqual(@as(u32, 3), plan.m_lo);
+    try testing.expectEqual(@as(u32, 3), plan.m_hi);
+    try testing.expectEqual(@as(f32, 0), plan.tau_ln);
 }
