@@ -1557,13 +1557,13 @@ test "qwen4 offload: hydrateBenchLayer bulk-hydrates SSD KV and GPU decode gathe
 }
 
 test "qwen4 offload: SIMD blockToPageSubVec8 matches exact scalar division across all quant bps and sentinels" {
-    const inputs: [8]i32 = .{ 0, 1, 2, 7, 199_999, 1_000_000, -1, qwen4_offload.invalid_block };
+    const inputs: [8]i32 = .{ 0, 1, 2, 7, 199_999, 1_000_000, -1, std.math.maxInt(i32) };
     const max_valid: u32 = 1_000_001;
     for ([_]u32{ 2, 3, 4, 6, 7, 5 }) |bps| {
         const res = qwen4_offload.Runtime.blockToPageSubVec8(inputs, max_valid, bps);
         for (0..8) |k| {
             const raw = inputs[k];
-            const expect_valid = raw >= 0 and raw != qwen4_offload.invalid_block and @as(u32, @intCast(raw)) < max_valid;
+            const expect_valid = raw >= 0 and raw != std.math.maxInt(i32) and @as(u32, @intCast(raw)) < max_valid;
             try testing.expectEqual(expect_valid, res.valid[k]);
             if (expect_valid) {
                 const u: u32 = @intCast(raw);

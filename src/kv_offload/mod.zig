@@ -103,6 +103,7 @@ pub const Manager = struct {
     mu: std.Io.Mutex = .init,
     flush_cv: std.Io.Condition = .init,
     flush_inflight: u32 = 0,
+    destroying: bool = false,
     /// Fetches/hydrations past their slot check: they hold file descriptors of the slot's delta, so `endRequest`
     /// (which closes them) waits for these to finish.
     read_inflight: u32 = 0,
@@ -185,6 +186,20 @@ pub const Manager = struct {
     /// Stops the workers, abandons any request still open (its live file is deleted), and frees everything.
     pub fn destroy(self: *Manager) void {
         self.gov.setKvOffloadActive(false);
+        // Quiesce the flush worker before freeing pool/store/slots: it may be mid-`flushStep`
+        // appending to a delta file. Acquiring `flush_mu` waits out any in-flight pass, and
+        // `flush_inflight == 0` under `mu` proves no flush still references the delta/pool.
+        {
+            const io_ = io();
+            self.mu.lockUncancelable(io_);
+            self.destroying = true;
+            self.mu.unlock(io_);
+            self.flush_mu.lockUncancelable(io_);
+            self.mu.lockUncancelable(io_);
+            while (self.flush_inflight != 0) self.flush_cv.wait(io_, &self.mu) catch {};
+            self.mu.unlock(io_);
+            self.flush_mu.unlock(io_);
+        }
         self.engine.destroy();
         self.ring.deinit();
         for (self.slots) |*s| {
@@ -854,6 +869,7 @@ pub const Manager = struct {
     /// One flush pass: pops up to `flush_batch` dirty pages and appends them to their requests' delta files.
     /// `.blocked` when the governor made it yield (or a write failed), `.more` after progress, `.idle` otherwise.
     pub fn flushStep(self: *Manager, ignore_watermark: bool) io_engine.FlushStatus {
+        if (self.destroying) return .idle;
         if (self.pool.dirtyCount() == 0) return .idle;
         if (!ignore_watermark) {
             const occ = @as(u64, self.pool.occupiedCount()) * 100;
@@ -862,6 +878,7 @@ pub const Manager = struct {
         const io_ = io();
         self.flush_mu.lockUncancelable(io_);
         defer self.flush_mu.unlock(io_);
+        if (self.destroying) return .idle;
         self.mu.lockUncancelable(io_);
         self.flush_inflight += 1;
         self.mu.unlock(io_);

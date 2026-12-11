@@ -12,7 +12,7 @@
 //!   - `BF16` (`hkv=2, D=256`): `blk_bytes = 8,192 B` -> `2` blocks (`8` tok = `16,384 B` / `16 KiB`, `sub_blk ∈ 0..1`)
 //!   - `kv8`  (`hkv=2, D=256`): `blk_bytes = 4,352 B` -> `3` blocks (`12` tok = `13,056 B` / `16 KiB`, `sub_blk ∈ 0..2`)
 //!   - `kv6`  (`hkv=2, D=256`): `blk_bytes = 3,328 B` -> `4` blocks (`16` tok = `13,312 B` / `16 KiB`, `sub_blk ∈ 0..3`)
-//!   - `kv4`  (`hkv=2, D=256`): `blk_bytes = 2,304 B` -> `6` blocks (`24` tok = `13,824 B` / `16 KiB`, `sub_blk ∈ 0..5`)
+//!   - `kv4`  (`hkv=2, D=256`): `blk_bytes = 2,304 B` -> `7` blocks (`28` tok = `16,128 B` / `16 KiB`, `sub_blk ∈ 0..6`)
 //! - Physical block addressing uses bit-packed `phys_blk = (slab_id << 4) | sub_blk` (`sub_blk < 16`):
 //!   Metal computes `blk_base = ulong(uint(phys_blk) >> 4) * page_bytes + ulong(uint(phys_blk) & 0xFu) * blk_bytes`
 //!   (shift + mask, zero division, zero padding collision!).

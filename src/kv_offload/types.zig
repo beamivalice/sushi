@@ -15,12 +15,6 @@ pub const Mode = enum(u8) { off, on };
 /// How a sparse layer's page set reaches the slab pool before its attention reads it (plan §5).
 pub const Policy = enum(u8) { exact_lookahead, host_predictive_exact, inline_cached };
 
-/// Where an `exact_lookahead` arch taps its indices.
-pub const TapSite = enum(u8) { pre_attn, pre_ffn, post_layer };
-
-/// When an `exact_lookahead` arch commits a tap.
-pub const CommitSite = enum(u8) { immediate, end_of_layer };
-
 /// Index of a slab inside the pool's single flat buffer.
 pub const SlabId = u32;
 pub const invalid_slab: SlabId = std.math.maxInt(SlabId);

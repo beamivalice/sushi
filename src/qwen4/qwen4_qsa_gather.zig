@@ -1744,9 +1744,9 @@ pub const SLAB_LUT_REMAP_SOURCE =
     \\      const int pg = complete / bps;
     \\      const int sub = complete - pg * bps;
     \\      const int slab = (pg < lut_stride) ? page_lut[pg] : -1;
-    \\      tail_out[row] = (slab >= 0) ? ((slab << 4) | sub) : 0;
+    \\      tail_out[row] = (slab >= 0) ? ((slab << 4) | sub) : -1;
     \\    } else {
-    \\      tail_out[row] = 0;
+    \\      tail_out[row] = -1;
     \\    }
     \\  }
     \\} else {
@@ -1759,7 +1759,7 @@ pub const SLAB_LUT_REMAP_SOURCE =
     \\  } else {
     \\    phys_out[out_idx] = -1;
     \\  }
-    \\  if (col == 0) tail_out[row] = 0;
+    \\  if (col == 0) tail_out[row] = -1;
     \\}
 ;
 

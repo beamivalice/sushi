@@ -201,7 +201,7 @@ pub fn leftByTest(w: *std.Io.Writer, kept: u32, kept_lights: usize) bool {
     }
     if (core.isKvOffloadActive()) {
         w.writeAll(" kv_offload_active left set;") catch {};
-        core.setKvOffloadActive(false);
+        core.resetKvOffloadForTest();
         left = true;
     }
     if (core.hasExternalEventAbort()) {
@@ -853,6 +853,7 @@ pub const WaitOutcome = core.WaitOutcome;
 pub const newSharedEvent = core.newSharedEvent;
 pub const maxBufferLength = core.maxBufferLength;
 pub const setKvOffloadActive = core.setKvOffloadActive;
+pub const resetKvOffloadForTest = core.resetKvOffloadForTest;
 pub const isKvOffloadActive = core.isKvOffloadActive;
 pub const setExternalEventAbort = core.setExternalEventAbort;
 pub const encodeExternalSignal = core.encodeExternalSignal;

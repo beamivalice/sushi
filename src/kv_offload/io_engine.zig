@@ -452,12 +452,6 @@ pub const IoEngine = struct {
         return self.readRun(run);
     }
 
-    /// Reads one background page directly on the caller's thread without touching `part_mu` or the P0 worker pool.
-    /// Caller must hold a governor background read slot (`gov.tryAcquireBgRead` / `gov.releaseBgRead`).
-    pub fn readOneDirectBg(self: *IoEngine, r: ReadReq) bool {
-        return self.readRunDirectBg(&.{r});
-    }
-
     fn readRun(self: *IoEngine, run: []const ReadReq) bool {
         var total_bytes: usize = 0;
         for (run) |r| total_bytes += r.dst.len;

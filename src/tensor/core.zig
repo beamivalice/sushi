@@ -164,6 +164,7 @@ pub var rdma_cb_stride: u32 = 1;
 pub var use_input_coherent: bool = false;
 var rdma_sync: ?RdmaSync = null;
 var kv_offload_active: bool = false;
+var kv_offload_refs: std.atomic.Value(u32) = .init(0);
 var ext_event_abort: ?ExternalEventAbort = null;
 var external_slab_bytes: std.atomic.Value(u64) = .init(0);
 var failed_external_slabs: std.ArrayList(*ExternalSlab) = .empty;
@@ -258,17 +259,41 @@ pub fn setRdmaSync(cfg: ?RdmaSync) void {
 
 /// Raises Cooler's flying-pass cap above `PassBounds.passes` (`16`) so Metal 4 Split-CB
 /// KV offload (`24-46` CBs/token) incurs zero host `waitFor` stalls.
+/// Refcounted global activation: `true` acquires, `false` releases; clears only at zero refs
+/// (and clears the abort hook) so one runtime's teardown never disarms a co-live runtime.
 pub fn setKvOffloadActive(active: bool) void {
-    kv_offload_active = active;
+    if (active) {
+        _ = kv_offload_refs.fetchAdd(1, .acq_rel);
+        kv_offload_active = true;
+    } else {
+        var cur = kv_offload_refs.load(.acquire);
+        while (cur > 0) {
+            cur = kv_offload_refs.cmpxchgWeak(cur, cur - 1, .acq_rel, .monotonic) orelse break;
+        }
+        if (kv_offload_refs.load(.acquire) == 0) {
+            kv_offload_active = false;
+            ext_event_abort = null;
+            if (state) |*sx| sx.sched.setExternalEventAbort(null);
+        }
+    }
 }
 
 pub fn isKvOffloadActive() bool {
     return kv_offload_active;
 }
 
+/// Test/leak-cleanup path (`route`): force-clears refs + hook regardless of refcount.
+pub fn resetKvOffloadForTest() void {
+    kv_offload_refs.store(0, .release);
+    kv_offload_active = false;
+    ext_event_abort = null;
+    if (state) |*sx| sx.sched.setExternalEventAbort(null);
+}
+
 /// Registers (or clears) the external GPU<->CPU `MTLSharedEvent` abort/poison and
 /// suspension-drain hook (`ExternalEventAbort`).
 pub fn setExternalEventAbort(cfg: ?ExternalEventAbort) void {
+    if (cfg == null and kv_offload_refs.load(.acquire) > 1) return; // co-live runtime still owns the hook
     ext_event_abort = cfg;
     if (state) |*s| s.sched.setExternalEventAbort(cfg);
 }
@@ -362,8 +387,21 @@ pub fn allocExternalSlab(len: usize) Error!*ExternalSlab {
 
 /// Syncs any GPU passes binding `slab`, unpins wired memory, decrements `kv_offload_types.slab_bytes`,
 /// and releases the underlying Metal buffer from its `.arena` residency set.
+/// Batch-teardown variant: frees without a per-slab GPU sync; caller issues one `sync()` after
+/// the batch (e.g. `Runtime.deinit` frees ~9 slabs). Safe because callers already synchronized
+/// (`api.synchronize` in `deinit`) before the batch.
+pub fn freeExternalSlabNoSync(slab: *ExternalSlab) void {
+    freeExternalSlabInner(slab, false);
+}
+
 pub fn freeExternalSlab(slab: *ExternalSlab) void {
-    if (state) |*s| s.sched.syncState(execEnv(s)) catch {};
+    freeExternalSlabInner(slab, true);
+}
+
+fn freeExternalSlabInner(slab: *ExternalSlab, do_sync: bool) void {
+    if (do_sync) {
+        if (state) |*s| s.sched.syncState(execEnv(s)) catch {};
+    }
     for (failed_external_slabs.items, 0..) |item, idx| {
         if (item == slab) {
             _ = failed_external_slabs.swapRemove(idx);

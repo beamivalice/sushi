@@ -514,8 +514,43 @@ pub const Store = struct {
         return self.openBaseDepth(entry_id, 0);
     }
 
-    fn openBaseDepth(self: *Store, entry_id: u64, depth: u32) Error!*Base {
-        if (depth >= max_chain_depth) return error.ChainTooDeep;
+    fn openBaseDepth(self: *Store, entry_id0: u64, _: u32) Error!*Base {
+        // Iterative chain walk (was recursive): collect ids child->root with a seen guard, then
+        // open root-first so `parent` links build bottom-up without recursion depth risk.
+        var chain: [max_chain_depth]u64 = @splat(0);
+        var n_chain: usize = 0;
+        var cur_id: u64 = entry_id0;
+        while (true) {
+            if (n_chain >= max_chain_depth) return error.ChainTooDeep;
+            for (chain[0..n_chain]) |seen| if (seen == cur_id) return error.ChainTooDeep;
+            chain[n_chain] = cur_id;
+            n_chain += 1;
+            const peek = try self.peekBaseId(cur_id);
+            if (peek == 0) break;
+            cur_id = peek;
+        }
+        var parent: ?*Base = null;
+        errdefer if (parent) |pp| pp.close();
+        var ci: usize = n_chain;
+        while (ci > 0) {
+            ci -= 1;
+            parent = try self.openBaseOne(chain[ci], parent);
+        }
+        return parent.?;
+    }
+
+    fn peekBaseId(self: *Store, entry_id: u64) Error!u64 {
+        var nb: NameBuf = undefined;
+        const kvp_name = try nameZ(&nb, "e{d}.kvp", .{entry_id});
+        const fd = try self.openNoFollow(kvp_name, .{ .ACCMODE = .RDONLY });
+        defer _ = c.close(fd);
+        var hdr_buf: [header_bytes]u8 = undefined;
+        if (!preadAll(fd, &hdr_buf, 0)) return error.Truncated;
+        const hdr = try KvpHeader.decode(&hdr_buf);
+        return hdr.base_entry_id;
+    }
+
+    fn openBaseOne(self: *Store, entry_id: u64, parent_in: ?*Base) Error!*Base {
         var nb: NameBuf = undefined;
         const kvp_name = try nameZ(&nb, "e{d}.kvp", .{entry_id});
         const fd = try self.openNoFollow(kvp_name, .{ .ACCMODE = .RDONLY });
@@ -565,8 +600,7 @@ pub const Store = struct {
         for (index, 0..) |*v, i| v.* = rd32(kbuf[kvi_header_bytes + i * 4 ..]);
         for (crcs, 0..) |*v, i| v.* = rd32(kbuf[kvi_header_bytes + idx_bytes + i * 4 ..]);
         for (index) |v| if (v > hdr.file_pages) return error.BadChecksum;
-        var parent: ?*Base = null;
-        if (hdr.base_entry_id != 0) parent = try self.openBaseDepth(hdr.base_entry_id, depth + 1);
+        const parent = parent_in;
         b.* = .{
             .gpa = self.gpa,
             .fd = fd,
@@ -607,8 +641,39 @@ pub const Store = struct {
         return openBaseAtDirFd(gpa, dir_fd, entry_id, 0);
     }
 
-    fn openBaseAtDirFd(gpa: std.mem.Allocator, dir_fd: c_int, entry_id: u64, depth: usize) Error!*Base {
-        if (depth >= 8) return error.BadVersion;
+    fn openBaseAtDirFd(gpa: std.mem.Allocator, dir_fd: c_int, entry_id0: u64, _: usize) Error!*Base {
+        var chain: [max_chain_depth]u64 = @splat(0);
+        var n_chain: usize = 0;
+        var cur_id: u64 = entry_id0;
+        while (true) {
+            if (n_chain >= max_chain_depth) return error.ChainTooDeep;
+            for (chain[0..n_chain]) |seen| if (seen == cur_id) return error.ChainTooDeep;
+            chain[n_chain] = cur_id;
+            n_chain += 1;
+            const peek = blk: {
+                var nb0: NameBuf = undefined;
+                const kn = try nameZ(&nb0, "e{d}.kvp", .{cur_id});
+                const pfd = try openAtNoFollow(dir_fd, kn, .{ .ACCMODE = .RDONLY });
+                defer _ = c.close(pfd);
+                var hb0: [header_bytes]u8 = undefined;
+                if (!preadAll(pfd, &hb0, 0)) return error.Truncated;
+                const hh = try KvpHeader.decode(&hb0);
+                break :blk hh.base_entry_id;
+            };
+            if (peek == 0) break;
+            cur_id = peek;
+        }
+        var parent: ?*Base = null;
+        errdefer if (parent) |pp| pp.close();
+        var ci: usize = n_chain;
+        while (ci > 0) {
+            ci -= 1;
+            parent = try openBaseAtDirOne(gpa, dir_fd, chain[ci], parent);
+        }
+        return parent.?;
+    }
+
+    fn openBaseAtDirOne(gpa: std.mem.Allocator, dir_fd: c_int, entry_id: u64, parent_in: ?*Base) Error!*Base {
         var nb: NameBuf = undefined;
         const kvp_name = try nameZ(&nb, "e{d}.kvp", .{entry_id});
         const fd = try openAtNoFollow(dir_fd, kvp_name, .{ .ACCMODE = .RDONLY });
@@ -657,8 +722,7 @@ pub const Store = struct {
         for (index, 0..) |*v, i| v.* = rd32(kbuf[kvi_header_bytes + i * 4 ..]);
         for (crcs, 0..) |*v, i| v.* = rd32(kbuf[kvi_header_bytes + idx_bytes + i * 4 ..]);
         for (index) |v| if (v > hdr.file_pages) return error.BadChecksum;
-        var parent: ?*Base = null;
-        if (hdr.base_entry_id != 0) parent = try openBaseAtDirFd(gpa, dir_fd, hdr.base_entry_id, depth + 1);
+        const parent = parent_in;
         b.* = .{
             .gpa = gpa,
             .fd = fd,

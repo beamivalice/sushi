@@ -437,8 +437,9 @@ pub const Runtime = struct {
         self.ev_cpu_ready.release();
         self.ev_gpu_step.release();
         api.free(self.slab_pool_arr);
-        api.freeExternalSlab(self.phys_slab_ext);
-        api.freeExternalSlab(self.slab_pool_ext);
+        api.freeExternalSlabNoSync(self.phys_slab_ext);
+        api.freeExternalSlabNoSync(self.slab_pool_ext);
+        api.synchronize(api.stream()) catch {};
         const gpa = self.gpa;
         gpa.free(self.prev_pages_buf);
         gpa.free(self.prev_pages_len);
@@ -963,7 +964,9 @@ pub const Runtime = struct {
     /// Strict no-op during `plan.Mode.dry`.
     pub fn waitReady(self: *Runtime, win: *const ResolvedWindow) !void {
         if (api.core_mod.dryOn() or win.seq == 0) return;
+        if (self.poisoned.load(.acquire)) return error.Poisoned;
         try api.flushEncoderAndWaitEvent(self.ev_cpu_ready, win.seq);
+        if (self.poisoned.load(.acquire)) return error.Poisoned;
     }
 
     /// Emits a barrier signal `ev_gpu_step` + syncs the GPU + waits for the CPU listener to
@@ -1089,6 +1092,10 @@ pub const Runtime = struct {
             };
         }
 
+        if (!ok) {
+            self.poisoned.store(true, .release);
+            self.manager.poison();
+        }
         // (C) Signal GPU Encoder 2 unconditionally (even on error, so Metal never hangs!).
         self.ev_cpu_ready.setSignaledValue(job.seq);
         _ = self.jobs_resolved.fetchAdd(1, .acq_rel);

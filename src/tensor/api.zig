@@ -139,6 +139,11 @@ pub fn freeExternalSlab(slab: *ExternalSlab) void {
     core.freeExternalSlab(slab);
 }
 
+/// Batch free without per-slab sync; pair with one `synchronize` after the batch.
+pub fn freeExternalSlabNoSync(slab: *ExternalSlab) void {
+    core.freeExternalSlabNoSync(slab);
+}
+
 pub fn externalSlabTotal() u64 {
     return core.externalSlabTotal();
 }

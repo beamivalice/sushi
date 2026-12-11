@@ -22,6 +22,7 @@ pub const Governor = struct {
     inflight_bg: std.atomic.Value(u32) = .init(0),
     expert_active: std.atomic.Value(u32) = .init(0),
     kv_offload_active: std.atomic.Value(bool) = .init(false),
+    kv_offload_refs: std.atomic.Value(u32) = .init(0),
 
     /// A P0 read (a decode step's miss, or an expert read someone waits on) starts.
     pub fn enterP0(self: *Governor) void {
@@ -69,8 +70,27 @@ pub const Governor = struct {
         return default_max;
     }
 
+    /// Refcounted: `true` acquires, `false` releases; the flag clears only at zero refs so
+    /// destroying one of several live KV-offload managers never disarms the others.
     pub fn setKvOffloadActive(self: *Governor, active: bool) void {
-        self.kv_offload_active.store(active, .release);
+        if (active) {
+            _ = self.kv_offload_refs.fetchAdd(1, .acq_rel);
+            self.kv_offload_active.store(true, .release);
+        } else {
+            var cur = self.kv_offload_refs.load(.acquire);
+            while (cur > 0) {
+                cur = self.kv_offload_refs.cmpxchgWeak(cur, cur - 1, .acq_rel, .monotonic) orelse break;
+            }
+            if (cur == 0 or self.kv_offload_refs.load(.acquire) == 0) self.kv_offload_active.store(false, .release);
+        }
+    }
+
+    pub fn acquireKvOffload(self: *Governor) void {
+        self.setKvOffloadActive(true);
+    }
+
+    pub fn releaseKvOffload(self: *Governor) void {
+        self.setKvOffloadActive(false);
     }
 
     pub fn isKvOffloadActive(self: *const Governor) bool {
@@ -82,6 +102,7 @@ pub const Governor = struct {
         self.inflight_bg.store(0, .release);
         self.expert_active.store(0, .release);
         self.kv_offload_active.store(false, .release);
+        self.kv_offload_refs.store(0, .release);
     }
 };
 

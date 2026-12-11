@@ -35,7 +35,8 @@ pub const max_tail_blocks: usize = 384;
 /// Keep 2 unsealed tail pages pinned per `(req_slot, layer_ord)` so unaccepted MTP / DFlash drafts write 0 SSD bytes.
 pub const default_keep_unsealed_tails: u8 = 2;
 
-pub const invalid_block: i32 = std.math.maxInt(i32);
+/// Unified invalid physical-block sentinel (`-1`, never `0` which aliases slab 0 / `packPhysBlk(0,0)`).
+pub const invalid_block: i32 = -1;
 
 /// Computes the compact `0..n_trunk_qsa-1` ordinal for trunk full-attention (QSA) layer `layer_idx`.
 pub fn trunkQsaOrdinal(cfg: *const model_mod.ModelConfig, layer_idx: u32) ?u8 {
@@ -338,7 +339,7 @@ pub const Runtime = struct {
     page_lut_ext: *api.ExternalSlab,
     lut_stride: u32,
     allow_direct_lut: bool = true,
-    direct_lut_active: bool = false,
+    direct_lut_active: std.atomic.Value(bool) = .init(false),
 
     /// Persistent `W_INFLIGHT = 32` remapped physical block ID ring (`(slab_id << 4) | sub_blk`, int32).
     phys_slab_ext: *api.ExternalSlab,
@@ -353,6 +354,11 @@ pub const Runtime = struct {
     /// Dedicated `W_INFLIGHT = 32` ring buffer for Early-Residual QSA Lookahead logical blocks (`int32`).
     la_blocks_ext: *api.ExternalSlab,
     la_ring_next: u64 = 0,
+    /// Per-la-slot last scheduled seq; worker completion is `q_done_seq >= seq`. Guards ring reuse.
+    la_slot_seq: [W_INFLIGHT]u64 = @splat(0),
+    la_slot_done: [W_INFLIGHT]std.atomic.Value(u64) = @splat(.init(0)),
+    /// Last prefill job seq using the single-slot `prefill_*_ext` buffers (0 = none).
+    last_prefill_seq: u64 = 0,
     lookahead_k: u8 = 1,
     lookahead_rows: u8 = 1,
     /// Dedicated lookahead pin window holding freshly fetched pages until `ExactResolve(L)` acquires them.
@@ -628,9 +634,10 @@ pub const Runtime = struct {
         const predict_scratch = try gpa.alloc(u32, @min(@as(usize, prev_cap) * 2, @as(usize, max_fetch)));
         errdefer gpa.free(predict_scratch);
 
-        const dedup_pages = try gpa.alloc(u32, max_fetch);
+        const dedup_cap: usize = @max(@as(usize, max_fetch), @as(usize, prefill_entries));
+        const dedup_pages = try gpa.alloc(u32, dedup_cap);
         errdefer gpa.free(dedup_pages);
-        const dedup_phys = try gpa.alloc(SlabId, max_fetch);
+        const dedup_phys = try gpa.alloc(SlabId, dedup_cap);
         errdefer gpa.free(dedup_phys);
         const max_dedup_entries: usize = @max(@as(usize, entries_per_window), @as(usize, prefill_entries));
         const dedup_remap = try gpa.alloc(u32, max_dedup_entries);
@@ -644,7 +651,7 @@ pub const Runtime = struct {
         errdefer gpa.free(dedup_tail_sub);
 
         var ht_cap: usize = 64;
-        while (ht_cap < @as(usize, max_fetch) * 2) ht_cap *= 2;
+        while (ht_cap < dedup_cap * 2) ht_cap *= 2;
         const dedup_ht_keys = try gpa.alloc(u32, ht_cap);
         errdefer gpa.free(dedup_ht_keys);
         const dedup_ht_vals = try gpa.alloc(u32, ht_cap);
@@ -653,9 +660,9 @@ pub const Runtime = struct {
         errdefer gpa.free(dedup_ht_gen);
         @memset(dedup_ht_gen, 0);
 
-        const la_win_pins = try gpa.alloc(SlabId, max_fetch);
+        const la_win_pins = try gpa.alloc(SlabId, dedup_cap);
         errdefer gpa.free(la_win_pins);
-        const la_win_phys = try gpa.alloc(u32, max_fetch);
+        const la_win_phys = try gpa.alloc(u32, dedup_cap);
         errdefer gpa.free(la_win_phys);
         const la_pred_ht_keys = try gpa.alloc(u32, ht_cap);
         errdefer gpa.free(la_pred_ht_keys);
@@ -682,7 +689,7 @@ pub const Runtime = struct {
             .page_lut_ext = page_lut_ext,
             .lut_stride = lut_stride,
             .allow_direct_lut = allow_direct_lut,
-            .direct_lut_active = allow_direct_lut,
+            .direct_lut_active = .init(allow_direct_lut),
             .phys_slab_ext = phys_slab_ext,
             .entries_per_window = entries_per_window,
             .tail_slab_ext = tail_slab_ext,
@@ -757,16 +764,17 @@ pub const Runtime = struct {
         self.ev_cpu_ready.release();
         self.ev_gpu_step.release();
         api.free(self.slab_pool_arr);
-        if (self.prefill_counts_ext) |s_| api.freeExternalSlab(s_);
-        if (self.prefill_phys_ext) |s_| api.freeExternalSlab(s_);
-        if (self.prefill_blocks_ext) |s_| api.freeExternalSlab(s_);
-        api.freeExternalSlab(self.counts_slab_ext);
-        api.freeExternalSlab(self.la_blocks_ext);
-        api.freeExternalSlab(self.blocks_slab_ext);
-        api.freeExternalSlab(self.tail_slab_ext);
-        api.freeExternalSlab(self.phys_slab_ext);
-        api.freeExternalSlab(self.page_lut_ext);
-        api.freeExternalSlab(self.slab_pool_ext);
+        if (self.prefill_counts_ext) |s_| api.freeExternalSlabNoSync(s_);
+        if (self.prefill_phys_ext) |s_| api.freeExternalSlabNoSync(s_);
+        if (self.prefill_blocks_ext) |s_| api.freeExternalSlabNoSync(s_);
+        api.freeExternalSlabNoSync(self.counts_slab_ext);
+        api.freeExternalSlabNoSync(self.la_blocks_ext);
+        api.freeExternalSlabNoSync(self.blocks_slab_ext);
+        api.freeExternalSlabNoSync(self.tail_slab_ext);
+        api.freeExternalSlabNoSync(self.phys_slab_ext);
+        api.freeExternalSlabNoSync(self.page_lut_ext);
+        api.freeExternalSlabNoSync(self.slab_pool_ext);
+        api.synchronize(api.stream()) catch {};
         const gpa = self.gpa;
         gpa.free(self.la_pred_ht_gen);
         gpa.free(self.la_pred_ht_keys);
@@ -840,7 +848,7 @@ pub const Runtime = struct {
     }
 
     pub fn isDirectLutActive(self: *const Runtime) bool {
-        return self.direct_lut_active;
+        return self.direct_lut_active.load(.acquire);
     }
 
     pub fn recordDirectLutDispatch(self: *Runtime) void {
@@ -873,7 +881,7 @@ pub const Runtime = struct {
     }
 
     fn canKeepDirectLut(self: *const Runtime, extra_slabs: usize, last_page: u32) bool {
-        if (!self.direct_lut_active) return false;
+        if (!self.direct_lut_active.load(.acquire)) return false;
         if (last_page >= self.lut_stride) return false;
         return self.manager.pool.occupiedCount() + extra_slabs + self.directLutMargin() < self.n_slabs;
     }
@@ -882,10 +890,11 @@ pub const Runtime = struct {
     /// Split-CB SSD offload: syncs GPU once so every in-flight Direct LUT CB finishes before any
     /// slab can be evicted, seals all completed unsealed pages to SLRU/SSD, and flushes dirty batches.
     pub fn transitionFromDirectLut(self: *Runtime, s: api.Stream) !void {
-        if (!self.direct_lut_active) return;
-        self.direct_lut_active = false;
+        if (!self.direct_lut_active.load(.acquire)) return;
         _ = self.direct_lut_transitions.fetchAdd(1, .acq_rel);
+        // Flip only AFTER sync: in-flight Direct-LUT CBs must drain before any slab can be evicted.
         try api.synchronize(s);
+        self.direct_lut_active.store(false, .release);
         for (0..self.max_slots) |slot| {
             if (!self.slot_active[slot]) continue;
             for (0..self.offloaded_layers) |l| {
@@ -1003,6 +1012,9 @@ pub const Runtime = struct {
         self.listener.resetAbort();
         self.poisoned.store(false, .release);
         self.q_done_seq = base_seq;
+        self.last_prefill_seq = 0;
+        for (&self.la_slot_seq) |*v| v.* = 0;
+        for (&self.la_slot_done) |*d| d.store(base_seq, .release);
         self.q_mu.unlock(io_);
     }
 
@@ -1040,7 +1052,7 @@ pub const Runtime = struct {
             if (ema == 0) {
                 if (misses > 0) self.cold_round_ema = misses;
             } else {
-                self.cold_round_ema = @intCast((@as(u64, ema) * 3 + misses) / 4);
+                self.cold_round_ema = @intCast(@min((@as(u64, ema) * 3 + misses) / 4, @as(u64, std.math.maxInt(u32))));
             }
         }
         if (is_outlier and self.cold_round_consec_skips < 4) {
@@ -1053,7 +1065,7 @@ pub const Runtime = struct {
 
     pub fn beginRequest(self: *Runtime, req_slot: u8, req_gen: u32, base: ?kv_offload.Manager.Base) !void {
         if (req_slot >= self.max_slots) return error.InvalidSlot;
-        if (base != null and self.direct_lut_active) {
+        if (base != null and self.direct_lut_active.load(.acquire)) {
             try self.transitionFromDirectLut(api.stream());
         }
         try self.manager.beginRequest(req_slot, req_gen, base);
@@ -1113,7 +1125,7 @@ pub const Runtime = struct {
         self.bound_mask[req_slot] = 0;
         self.last_decode_layer[req_slot] = std.math.maxInt(u8);
         if (self.last_trunk_slot == req_slot) self.last_trunk_slot = null;
-        if (self.allow_direct_lut and !self.direct_lut_active and self.manager.pool.occupiedCount() == 0) {
+        if (self.allow_direct_lut and !self.direct_lut_active.load(.acquire) and self.manager.pool.occupiedCount() == 0) {
             var any_active = false;
             for (0..self.max_slots) |i| {
                 if (self.slot_active[i]) {
@@ -1121,7 +1133,7 @@ pub const Runtime = struct {
                     break;
                 }
             }
-            if (!any_active) self.direct_lut_active = true;
+            if (!any_active) self.direct_lut_active.store(true, .release);
         }
         if (self.jobs_resolved.load(.acquire) > 0 or self.direct_lut_dispatches.load(.acquire) > 0) self.logTelemetryWithCensus("req", live_census);
         return bytes;
@@ -1475,11 +1487,11 @@ pub const Runtime = struct {
         while (p <= last_page) : (p += 1) {
             if (st.tails.find(p) == null) missing += 1;
         }
-        if (self.direct_lut_active and !self.canKeepDirectLut(missing, last_page)) {
+        if (self.direct_lut_active.load(.acquire) and !self.canKeepDirectLut(missing, last_page)) {
             try self.transitionFromDirectLut(s);
         }
         if (st.tails.len + missing > max_tail_frames) {
-            if (self.direct_lut_active) {
+            if (self.direct_lut_active.load(.acquire)) {
                 self.ageDirectTails(st, first_page, 0);
             } else {
                 try self.flushEpoch(s);
@@ -1490,7 +1502,7 @@ pub const Runtime = struct {
         // Proactively seal any completed deferred tail slabs BEFORE `allocTail` so the background
         // flusher receives dirty pages continuously and `Manager.allocTail` never stalls waiting
         // on unsealed `pinned_tail` frames!
-        if (missing > 0 and !self.direct_lut_active) {
+        if (missing > 0 and !self.direct_lut_active.load(.acquire)) {
             self.drainReadyDeferredSeals(self.ev_gpu_step.signaledValue());
             if (self.manager.pool.occupiedCount() + missing >= self.n_slabs and self.hasDeferredSeals(req_slot)) {
                 try self.flushEpoch(s);
@@ -1503,7 +1515,7 @@ pub const Runtime = struct {
             if (st.tails.find(p) == null) {
                 const slab = self.manager.allocTail(req_slot, layer_ord, p) catch |e| retry: {
                     if (e == error.PoolExhausted) {
-                        if (self.direct_lut_active) try self.transitionFromDirectLut(s);
+                        if (self.direct_lut_active.load(.acquire)) try self.transitionFromDirectLut(s);
                         try self.flushEpoch(s);
                         self.flushDeferredSealsForSlot(req_slot, null, null, false);
                         for (0..8) |_| {
@@ -1514,7 +1526,7 @@ pub const Runtime = struct {
                     return e;
                 };
                 errdefer self.manager.releaseTail(slab);
-                if (self.direct_lut_active and p < self.lut_stride) {
+                if (self.direct_lut_active.load(.acquire) and p < self.lut_stride) {
                     self.pageLutSlice(req_slot, layer_ord)[p] = @intCast(slab);
                 }
                 try st.tails.append(.{ .page_id = p, .slab = slab, .write_seq = 0 });
@@ -1561,7 +1573,7 @@ pub const Runtime = struct {
         }
         const cur_page: u32 = @intCast((st.pos / layout.ratio) / layout.blocks_per_slab);
         const keep: usize = self.keep_unsealed_tails;
-        if (self.direct_lut_active) {
+        if (self.direct_lut_active.load(.acquire)) {
             self.ageDirectTails(st, cur_page, keep);
             return;
         }
@@ -1593,7 +1605,7 @@ pub const Runtime = struct {
     /// Seals all pinned tail slabs of `(req_slot, layer_ord)` after GPU sync (used prior to `.kvp` commit).
     pub fn sealAllLayerTails(self: *Runtime, req_slot: u8, layer_ord: u8, s: api.Stream) !void {
         if (api.core_mod.dryOn()) return;
-        if (self.direct_lut_active) try self.transitionFromDirectLut(s);
+        if (self.direct_lut_active.load(.acquire)) try self.transitionFromDirectLut(s);
         try self.flushEpoch(s);
         const st = &self.layers[req_slot][layer_ord];
         while (st.tails.len > 0) {
@@ -1673,7 +1685,7 @@ pub const Runtime = struct {
         const drop_from: u32 = if (rem == 0) keep_pages else keep_pages + 1;
 
         // Direct LUT path: every page is `.pinned_tail` in RAM & `page_lut` (zero SSD I/O, zero `hydrateBoundary`).
-        if (self.direct_lut_active) {
+        if (self.direct_lut_active.load(.acquire)) {
             var need_drop = drop_from < st.direct_unsealed_hi;
             for (0..st.tails.len) |ti| {
                 if (st.tails.frames[ti].page_id >= drop_from) {
@@ -1824,7 +1836,7 @@ pub const Runtime = struct {
         };
 
         try api.synchronize(s);
-        if (!self.direct_lut_active) {
+        if (!self.direct_lut_active.load(.acquire)) {
             self.drainReadyDeferredSeals(self.ev_gpu_step.signaledValue());
         }
 
@@ -1877,7 +1889,7 @@ pub const Runtime = struct {
             var pg: u32 = 0;
             while (pg < np) : (pg += 1) {
                 const dst = scratch[n_batch * page_bytes ..][0..page_bytes];
-                if (self.direct_lut_active and pg < self.lut_stride) {
+                if (self.direct_lut_active.load(.acquire) and pg < self.lut_stride) {
                     const raw_slab = self.pageLutSlice(req_slot, lo)[pg];
                     if (raw_slab < 0) return error.PageNotOnDisk;
                     @memcpy(dst, self.manager.pool.slabBytes(@intCast(raw_slab)));
@@ -1969,7 +1981,19 @@ pub const Runtime = struct {
         errdefer _ = self.endRequest(req_slot, null) catch {};
         if (mtp_cache_key != 0) self.pairMtpKey(trunk_cache_key, mtp_cache_key);
 
-        if (self.direct_lut_active and self.canKeepDirectLut(total_pages, max_page_id)) {
+        if (self.direct_lut_active.load(.acquire) and self.canKeepDirectLut(total_pages, max_page_id)) {
+            // On any mid-loop pread/append error, release every slab allocated so far in this
+            // restore (direct_unsealed_hi was bumped per page) instead of leaking pinned tails.
+            errdefer {
+                for (0..self.offloaded_layers) |el| {
+                    self.releaseDirectUnsealedPages(req_slot, @intCast(el), 0, false);
+                    const est = &self.layers[req_slot][el];
+                    while (est.tails.len > 0) {
+                        const rm = est.tails.orderedRemove(0);
+                        self.manager.releaseTail(rm.slab);
+                    }
+                }
+            }
             const read_batch_cap: usize = 64;
             var reqs: [read_batch_cap]kv_offload.io_engine.ReadReq = undefined;
             var n_req: usize = 0;
@@ -1984,6 +2008,7 @@ pub const Runtime = struct {
                 while (pg < np) : (pg += 1) {
                     const loc = base.locate(@intCast(l), pg).?;
                     const slab = try self.manager.allocTail(req_slot, lo, pg);
+                    st.direct_unsealed_hi = pg + 1;
                     lut[pg] = @intCast(slab);
                     if (pg + keep >= np) {
                         try st.tails.append(.{ .page_id = pg, .slab = slab, .write_seq = 0 });
@@ -2048,7 +2073,7 @@ pub const Runtime = struct {
             var elem_off: u32 = 0;
             var tail_off: u32 = 0;
             for (reqs, 0..) |r, i| {
-                const elems: u32 = r.rows * r.cols;
+                const elems: u32 = std.math.mul(u32, r.rows, r.cols) catch continue;
                 const use_pf = reqs.len == 1 and self.prefill_phys_ext != null and
                     (elems > self.entries_per_window or r.rows > self.max_tail_rows_per_window) and
                     elems <= self.prefill_entries and r.rows <= self.prefill_max_tiles;
@@ -2082,7 +2107,9 @@ pub const Runtime = struct {
         // Supports BOTH `.tiled` (non-NAX) and `.rows` (M5 Max NAX) wide prefill via the dedicated
         // single-slot `prefill_*_ext` buffers (`prefill_counts_ext` carries `.rows` `tail_phys`).
         const use_prefill_slab = reqs.len == 1 and self.prefill_blocks_ext != null and
-            (reqs[0].rows * reqs[0].cols > self.entries_per_window or reqs[0].rows > self.max_tail_rows_per_window);
+            ((std.math.mul(u32, reqs[0].rows, reqs[0].cols) catch std.math.maxInt(u32)) > self.entries_per_window or reqs[0].rows > self.max_tail_rows_per_window);
+        // Single-slot prefill buffers: drain the prior prefill job before overwriting at win_base=0.
+        if (use_prefill_slab and self.last_prefill_seq > 0) try self.waitReady(self.last_prefill_seq);
         var job: ResolveJob = .{
             .n_reqs = @intCast(reqs.len),
             .is_prefill = true,
@@ -2093,9 +2120,9 @@ pub const Runtime = struct {
         const max_e: u32 = if (use_prefill_slab) self.prefill_entries else self.entries_per_window;
         const max_r: u32 = if (use_prefill_slab) self.prefill_max_tiles else self.max_tail_rows_per_window;
         for (reqs, 0..) |r, i| {
-            const elems: u32 = r.rows * r.cols;
-            if (elem_off + elems > max_e) return error.TooManyPhys;
-            if (tail_off + r.rows > max_r) return error.TooManyPhys;
+            const elems: u32 = std.math.mul(u32, r.rows, r.cols) catch return error.TooManyPhys;
+            if ((std.math.add(u32, elem_off, elems) catch std.math.maxInt(u32)) > max_e) return error.TooManyPhys;
+            if ((std.math.add(u32, tail_off, r.rows) catch std.math.maxInt(u32)) > max_r) return error.TooManyPhys;
             if (!r.is_prefill) job.is_prefill = false;
             job.reqs[i] = .{
                 .req_slot = r.req_slot,
@@ -2164,6 +2191,7 @@ pub const Runtime = struct {
         self.next_seq = seq;
 
         job.seq = seq;
+        if (use_prefill_slab) self.last_prefill_seq = seq;
         job.win_idx = win_idx;
         job.win_slot = win_slot;
         out.seq = seq;
@@ -2187,7 +2215,7 @@ pub const Runtime = struct {
     /// actually spilled to SSD (skipping 4K in-RAM workloads with zero overhead).
     pub fn shouldLookahead(self: *const Runtime, layer_ord: u8, logical_pos: usize) bool {
         if (api.core_mod.dryOn()) return self.lookahead_k > 0;
-        if (self.direct_lut_active or self.lookahead_k == 0 or layer_ord >= self.offloaded_layers) return false;
+        if (self.direct_lut_active.load(.acquire) or self.lookahead_k == 0 or layer_ord >= self.offloaded_layers) return false;
         const layout = self.layer_layouts[layer_ord];
         const layer_pages: usize = logical_pos / layout.page_tokens;
         const est_total_pages: usize = layer_pages * @as(usize, self.offloaded_layers);
@@ -2224,10 +2252,12 @@ pub const Runtime = struct {
         if (api.core_mod.dryOn()) return 0;
         if (self.poisoned.load(.acquire)) return error.Poisoned;
         if (r.req_slot >= self.max_slots or r.layer_ord >= self.offloaded_layers) return error.InvalidSlot;
-        const elems: u32 = r.rows * r.cols;
+        const elems: u32 = std.math.mul(u32, r.rows, r.cols) catch return 0;
         if (elems == 0 or elems > self.entries_per_window or r.rows > self.max_tail_rows_per_window) return 0;
 
         const la_idx: usize = @intCast(self.la_ring_next % W_INFLIGHT);
+        // Ring-reuse race: never overwrite a lookahead slot the worker may still be reading.
+        if (self.la_slot_seq[la_idx] != 0 and self.la_slot_done[la_idx].load(.acquire) < self.la_slot_seq[la_idx]) return 0;
         self.la_ring_next += 1;
         const byte_off: usize = la_idx * @as(usize, self.entries_per_window) * @sizeOf(i32);
         const blk_t = try api.core_mod.ready(r.blocks_arr);
@@ -2254,6 +2284,7 @@ pub const Runtime = struct {
             .blocks_ptr = @intFromPtr(self.la_blocks_ext.ptr) + byte_off,
             .is_prefill = false,
         };
+        self.la_slot_seq[la_idx] = seq;
         try self.enqueueJob(job);
         try api.encodeExternalSignal(self.ev_gpu_step, seq);
         return seq;
@@ -2261,8 +2292,10 @@ pub const Runtime = struct {
 
     pub fn waitReady(self: *Runtime, seq: u64) !void {
         if (api.core_mod.dryOn() or seq == 0) return;
+        if (self.poisoned.load(.acquire)) return error.Poisoned;
         _ = self.wait_ready_calls.fetchAdd(1, .monotonic);
         try api.flushEncoderAndWaitEvent(self.ev_cpu_ready, seq);
+        if (self.poisoned.load(.acquire)) return error.Poisoned;
     }
 
     pub fn flushEpoch(self: *Runtime, s: api.Stream) !void {
@@ -2289,6 +2322,7 @@ pub const Runtime = struct {
             } }) catch {};
         }
         self.releaseLookaheadPins();
+        if (self.poisoned.load(.acquire)) return error.Poisoned;
         if (self.worker_errors.load(.acquire) != 0) return error.Qwen4OffloadWorkerError;
     }
 
@@ -2648,6 +2682,12 @@ pub const Runtime = struct {
             self.q_mu.unlock(io_);
 
             self.processJob(job);
+            if (job.is_lookahead) {
+                // Any slot whose scheduled seq <= this completed seq is done (worker is FIFO).
+                for (&self.la_slot_seq, &self.la_slot_done) |sq, *d| {
+                    if (sq != 0 and sq <= job.seq and d.load(.acquire) < sq) d.store(sq, .release);
+                }
+            }
 
             self.q_mu.lockUncancelable(io_);
             if (self.poisoned.load(.acquire)) {
@@ -2711,6 +2751,12 @@ pub const Runtime = struct {
                 ok = false;
                 break;
             };
+        }
+        if (!ok) {
+            // Poison BEFORE signaling ev_cpu_ready: waitReady/next scheduleResolve must see
+            // Poisoned instead of silently consuming stale/0xFF phys entries.
+            self.poisoned.store(true, .release);
+            self.manager.poison();
         }
 
         // (C) Signal GPU Encoder 2 unconditionally so Metal never hangs on error, then release P1 gate.
@@ -3296,7 +3342,7 @@ pub const Runtime = struct {
             for (0..rows) |s_row| {
                 const uid = self.dedup_tail_remap[s_row];
                 tail_dst[s_row] = if (uid == sentinel)
-                    0
+                    invalid_block
                 else
                     SlabLayout.packPhysBlk(self.dedup_phys[uid], self.dedup_tail_sub[s_row]);
             }

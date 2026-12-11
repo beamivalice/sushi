@@ -20,6 +20,7 @@
 //! MLX-free and arch-free.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const types = @import("types.zig");
 
 pub const PageKey = types.PageKey;
@@ -838,20 +839,6 @@ pub const Pool = struct {
         return id;
     }
 
-    /// Pins the page's slab if it is resident without aging, promoting to `protected`, or bumping `hit_count`
-    /// (used for prefill/diagnostic lookups that must not displace the active decode working set).
-    pub fn lookupPinNoPromote(self: *Pool, key: PageKey) ?SlabId {
-        self.lock();
-        defer self.unlock();
-        const pos = self.tableFind(key) orelse return null;
-        const id = self.table[pos];
-        const s = &self.slabs[id];
-        if (s.state == .filling) return null;
-        _ = s.pin_count.fetchAdd(1, .acq_rel);
-        self.counters.hits += 1;
-        return id;
-    }
-
     /// Fast resident check without pinning or modifying tier/frequency state (used by P1 prefetch filtering).
     pub fn isResident(self: *Pool, key: PageKey) bool {
         self.lock();
@@ -1503,6 +1490,7 @@ pub const Pool = struct {
 
     /// Checks every structural invariant (tests and debug builds): hash/LRU/free/dirty agree with slab state.
     pub fn verify(self: *Pool) !void {
+        if (!builtin.is_test and builtin.mode == .ReleaseFast) return;
         self.lock();
         defer self.unlock();
         var hashed: u32 = 0;
@@ -2152,7 +2140,7 @@ test "pool: prefill sealTail residue transitions immediately to >= 85% cyclic de
     try testing.expect(steady_hits * 100 / steady_total >= 85);
 }
 
-test "pool: acquireNoPromote and lookupPinNoPromote keep prefill pages in probation; demoteAllToProbation resets protected" {
+test "pool: acquireNoPromote keeps prefill pages in probation; demoteAllToProbation resets protected" {
     var p = try Pool.init(testing.allocator, .{ .n_slabs = 64, .page_bytes = 4096 });
     defer p.deinit();
     // Multi-chunk prefill accesses pages 0..31 repeatedly without promoting into protected.
@@ -2161,7 +2149,6 @@ test "pool: acquireNoPromote and lookupPinNoPromote keep prefill pages in probat
             const a = try p.acquireNoPromote(pk(0, 0, 1, @intCast(pg)));
             if (!a.hit) p.fillDone(a.slab);
             p.unpinSlab(a.slab);
-            if (p.lookupPinNoPromote(pk(0, 0, 1, @intCast(pg)))) |s| p.unpinSlab(s);
         }
     }
     try testing.expectEqual(@as(u32, 0), p.prot_n);
