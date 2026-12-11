@@ -3350,10 +3350,16 @@ fn conv1dTwoChunk(batch: c_int, t1: c_int, t2: c_int, cdim: c_int, kernel: c_int
 pub fn prepareSharedConstants(self: *Trunk) !void {
     const cfg = &self.config;
     if (cfg.linear_num_key_heads == 0 or cfg.linear_key_head_dim == 0) return;
+    const qs = &self.arch_state.qwen4;
+    const need_zs = qs.gdn_zero_state == null and cfg.linear_num_value_heads > 0 and cfg.linear_value_head_dim > 0 and cfg.linear_key_head_dim > 0;
+    const need_zc = qs.gdn_zero_conv == null and cfg.linear_conv_kernel_dim > 1;
+    if (qs.gdn_q_scale != null and qs.gdn_ones_w != null and qs.gdn_eps != null and !need_zs and !need_zc) return;
+    if (mlx.engine.isStream(self.s) and mlx.engine.planActive()) return error.CacheFillDry;
     const owned = if (mlx.engine.isStream(self.s)) mlx.engine.widePhase() else null;
     defer if (owned) |w| w.end();
     const s = self.s;
-    const qs = &self.arch_state.qwen4;
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
     if (qs.gdn_q_scale == null) {
         const inv_scale = 1.0 / @as(f32, @floatFromInt(cfg.linear_key_head_dim));
         const q = try bf16Scalar(inv_scale, s);
@@ -3371,7 +3377,7 @@ pub fn prepareSharedConstants(self: *Trunk) !void {
     if (qs.gdn_eps == null) {
         qs.gdn_eps = try mlx.newFloat(cfg.rms_norm_eps);
     }
-    if (qs.gdn_zero_state == null and cfg.linear_num_value_heads > 0 and cfg.linear_value_head_dim > 0 and cfg.linear_key_head_dim > 0) {
+    if (need_zs) {
         const zs_shape = [_]c_int{ 1, @intCast(cfg.linear_num_value_heads), @intCast(cfg.linear_value_head_dim), @intCast(cfg.linear_key_head_dim) };
         var zs = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(zs);
@@ -3379,7 +3385,7 @@ pub fn prepareSharedConstants(self: *Trunk) !void {
         try mlx.check(mlx.mlx_array_eval(zs));
         qs.gdn_zero_state = zs;
     }
-    if (qs.gdn_zero_conv == null and cfg.linear_conv_kernel_dim > 1) {
+    if (need_zc) {
         const km1: c_int = @intCast(cfg.linear_conv_kernel_dim - 1);
         const key_dim: c_int = @intCast(cfg.linear_key_head_dim * cfg.linear_num_key_heads);
         const value_dim: c_int = @intCast(cfg.linear_value_head_dim * cfg.linear_num_value_heads);
@@ -3391,6 +3397,27 @@ pub fn prepareSharedConstants(self: *Trunk) !void {
         try mlx.check(mlx.mlx_array_eval(zc));
         qs.gdn_zero_conv = zc;
     }
+}
+
+fn getGdnEps(self: *Trunk) !CachedScalar {
+    if (self.arch_state.qwen4.gdn_eps) |eps| return .{ .arr = eps, .owned = false };
+    const scope = mlx.engine.enter(self.s);
+    defer scope.end();
+    const eps = try mlx.newFloat(self.config.rms_norm_eps);
+    if (mlx.engine.isStream(self.s) and mlx.engine.planActive()) return .{ .arr = eps, .owned = true };
+    self.arch_state.qwen4.gdn_eps = eps;
+    return .{ .arr = eps, .owned = false };
+}
+
+fn getGdnOnesW(self: *Trunk, dk: c_int) !CachedScalar {
+    if (self.arch_state.qwen4.gdn_ones_w) |w| return .{ .arr = w, .owned = false };
+    const ones_shape = [_]c_int{dk};
+    var w = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(w);
+    try mlx.check(mlx.mlx_ones(&w, &ones_shape, 1, .bfloat16, self.s));
+    if (mlx.engine.isStream(self.s) and mlx.engine.planActive()) return .{ .arr = w, .owned = true };
+    self.arch_state.qwen4.gdn_ones_w = w;
+    return .{ .arr = w, .owned = false };
 }
 
 const GdnStageDims = struct {
@@ -3755,8 +3782,11 @@ fn tryGdnDecodeRecur(
         .k_scale = inv_sqrt_sc,
         .gate_dtype = cfg.gdnGateDtype(),
     };
-    if (self.arch_state.qwen4.gdn_eps == null) self.arch_state.qwen4.gdn_eps = try mlx.newFloat(cfg.rms_norm_eps);
-    const eps = self.arch_state.qwen4.gdn_eps.?;
+    const eps_ref = try getGdnEps(self);
+    defer if (eps_ref.owned) {
+        _ = mlx.mlx_array_free(eps_ref.arr);
+    };
+    const eps = eps_ref.arr;
     const batched_decode = dims.batch > 1 and dims.seq_len == 1 and !capture;
     const conv_elems: usize = @as(usize, @intCast(dims.batch)) * 3 * @as(usize, @intCast(dims.conv_dim));
     const ssm_elems: usize = @as(usize, @intCast(dims.batch)) * @as(usize, @intCast(dims.num_v_heads)) * @as(usize, @intCast(dims.dv)) * @as(usize, @intCast(dims.dk));
@@ -4047,14 +4077,11 @@ fn runGdnPrework(
         out.v_heads = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_reshape(&out.v_heads, v_flat, &v_shape, 4, self.s));
 
-        if (self.arch_state.qwen4.gdn_ones_w == null) {
-            const ones_shape = [_]c_int{dims.dk};
-            var w = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(w);
-            try mlx.check(mlx.mlx_ones(&w, &ones_shape, 1, .bfloat16, self.s));
-            self.arch_state.qwen4.gdn_ones_w = w;
-        }
-        const ones_w = self.arch_state.qwen4.gdn_ones_w.?;
+        const ones_w_ref = try getGdnOnesW(self, dims.dk);
+        defer if (ones_w_ref.owned) {
+            _ = mlx.mlx_array_free(ones_w_ref.arr);
+        };
+        const ones_w = ones_w_ref.arr;
 
         var q_norm = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(q_norm);
@@ -4129,9 +4156,9 @@ const CachedScalar = struct {
 fn getGdnIntScalar(s: mlx.mlx_stream, v: c_int) !CachedScalar {
     const side: u1 = @intFromBool(mlx.engine.isStream(s));
     if (gdn_seq_scalars.get(side, v)) |arr| return .{ .arr = arr, .owned = false };
-    if (mlx.engine.planActive()) return .{ .arr = try mlx.newInt(v), .owned = true };
     const scope = mlx.engine.enter(s);
     defer scope.end();
+    if (mlx.engine.planActive()) return .{ .arr = try mlx.newInt(v), .owned = true };
     const arr = try gdn_seq_scalars.put(side, v, mlx.mlx_array_new_int(v));
     return .{ .arr = arr, .owned = false };
 }
@@ -4332,8 +4359,11 @@ fn finishGdnOutput(
         const lctx = self.linearCtx();
         const plan = la.out.preQuantPlan(lctx, rows, dims.value_dim, .bfloat16, false);
         if (plan != .none) {
-            if (self.arch_state.qwen4.gdn_eps == null) self.arch_state.qwen4.gdn_eps = try mlx.newFloat(cfg.rms_norm_eps);
-            if (try gdnNormGatePreQuant(self.s, y_bthd.*, z_proj.*, 0, dims.value_dim, la.norm_w, self.arch_state.qwen4.gdn_eps.?, !cfg.kda_sigmoid_out_gate, dims.num_v_heads, dims.dv, dims.batch, dims.seq_len, plan)) |qa| {
+            const eps_ref = try getGdnEps(self);
+            defer if (eps_ref.owned) {
+                _ = mlx.mlx_array_free(eps_ref.arr);
+            };
+            if (try gdnNormGatePreQuant(self.s, y_bthd.*, z_proj.*, 0, dims.value_dim, la.norm_w, eps_ref.arr, !cfg.kda_sigmoid_out_gate, dims.num_v_heads, dims.dv, dims.batch, dims.seq_len, plan)) |qa| {
                 defer qa.deinit();
                 _ = mlx.mlx_array_free(y_bthd.*);
                 y_bthd.* = .{};
@@ -4346,8 +4376,11 @@ fn finishGdnOutput(
     }
 
     if (fused_prework) {
-        if (self.arch_state.qwen4.gdn_eps == null) self.arch_state.qwen4.gdn_eps = try mlx.newFloat(cfg.rms_norm_eps);
-        if (try gdnNormGateFused(self.s, y_bthd.*, z_proj.*, 0, dims.value_dim, la.norm_w, self.arch_state.qwen4.gdn_eps.?, !cfg.kda_sigmoid_out_gate, dims.num_v_heads, dims.dv, dims.batch, dims.seq_len)) |flat| {
+        const eps_ref = try getGdnEps(self);
+        defer if (eps_ref.owned) {
+            _ = mlx.mlx_array_free(eps_ref.arr);
+        };
+        if (try gdnNormGateFused(self.s, y_bthd.*, z_proj.*, 0, dims.value_dim, la.norm_w, eps_ref.arr, !cfg.kda_sigmoid_out_gate, dims.num_v_heads, dims.dv, dims.batch, dims.seq_len)) |flat| {
             defer _ = mlx.mlx_array_free(flat);
             if (!dims.skip_output) {
                 _ = mlx.mlx_array_free(y_bthd.*);
@@ -4570,12 +4603,10 @@ pub fn gdnCheckFused(self: *Trunk, la: *const LinearAttnWeights, qkv: mlx.mlx_ar
     const key_dim = hk * dk;
     const value_dim = hv * dv;
     const c_dim = key_dim * 2 + value_dim;
-    if (self.arch_state.qwen4.gdn_ones_w == null) {
-        var w = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(w);
-        try mlx.check(mlx.mlx_ones(&w, &[_]c_int{dk}, 1, .bfloat16, s));
-        self.arch_state.qwen4.gdn_ones_w = w;
-    }
+    const ones_w_ref = try getGdnOnesW(self, dk);
+    defer if (ones_w_ref.owned) {
+        _ = mlx.mlx_array_free(ones_w_ref.arr);
+    };
     var conv_input = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(conv_input);
     {
@@ -4611,7 +4642,7 @@ pub fn gdnCheckFused(self: *Trunk, la: *const LinearAttnWeights, qkv: mlx.mlx_ar
         try mlx.check(mlx.mlx_reshape(&heads, flat, &[_]c_int{ batch, seq, hk, dk }, 4, s));
         var nrm = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(nrm);
-        try mlx.check(mlx.mlx_fast_rms_norm(&nrm, heads, self.arch_state.qwen4.gdn_ones_w.?, 1e-6, s));
+        try mlx.check(mlx.mlx_fast_rms_norm(&nrm, heads, ones_w_ref.arr, 1e-6, s));
         var scaled = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(scaled);
         try mlx.check(mlx.mlx_multiply(&scaled, nrm, case[2], s));
@@ -6392,4 +6423,39 @@ test "gdn decode recur + normGate: B=32 and B=64 S=1 match solo B=1 and unfused 
             try testing.expect((try attn256MaxDiff(got_ng, ref_ng, s)) <= 0.0625);
         }
     }
+}
+
+test "qwen4_gdn: getGdnIntScalar enters Cooler stream under planActive without leaking into gdn_seq_scalars" {
+    try mlx.requireGpu();
+    const core = @import("../tensor/core.zig");
+    const plan_api = @import("../tensor/plan/plan_api.zig");
+    const was = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer @import("../test_support.zig").restoreEngine(was);
+
+    const s = mlx.engine.stream();
+    const off_scope = mlx.engine.makers(false);
+    defer off_scope.end();
+    const page: u64 = 1 << 20;
+    try core.arenaFor(.{ .g = page, .h = page });
+    defer core.arenaRelease() catch {};
+
+    const unique_v: c_int = 77_771;
+    try testing.expect(gdn_seq_scalars.get(1, unique_v) == null);
+    {
+        try core.beginNarrow();
+        errdefer core.abortNarrow();
+        try testing.expect(plan_api.arenaActive());
+        {
+            // Called WITHOUT an outer `mlx.engine.enter(s)`: must still allocate on Cooler's arena and stay `.owned`.
+            const sc = try getGdnIntScalar(s, unique_v);
+            defer if (sc.owned) {
+                _ = mlx.mlx_array_free(sc.arr);
+            };
+            try testing.expect(sc.owned);
+            try testing.expect(mlx.engine.isOurs(sc.arr));
+        }
+        try core.endNarrow();
+    }
+    try testing.expect(gdn_seq_scalars.get(1, unique_v) == null);
 }

@@ -1499,13 +1499,28 @@ pub const Generator = struct {
         const tok_input = try idsArray(self.xfm, ids_i32.ptr, &shape);
         defer _ = mlx.mlx_array_free(tok_input);
         const all_logits = try self.xfm.forwardWith(&self.ctx, tok_input);
-        defer _ = mlx.mlx_array_free(all_logits);
         const shp = mlx.getShape(all_logits);
-        var logits = mlx.mlx_array_new();
-        const start = [_]c_int{ 0, shp[1] - 1, 0 };
-        const stop = [_]c_int{ shp[0], shp[1], shp[2] };
-        const strides = [_]c_int{ 1, 1, 1 };
-        try mlx.check(mlx.mlx_slice(&logits, all_logits, &start, 3, &stop, 3, &strides, 3, self.xfm.outStream()));
+        // Copy last-row logits into a decode-sized fixed ring via `beginGlue`/`glue.keep` when
+        // `all_logits` spans multiple rows so single-slot wide rings (`Plans.final_span_logits_fixed`)
+        // and verify rings are released immediately rather than pinned across ticks in `self.pending.logits`
+        // (mirrors `prefill_job.zig:finish`).
+        const logits = if (shp[1] == 1) all_logits else blk: {
+            defer _ = mlx.mlx_array_free(all_logits);
+            const glue = try arch_cooler.beginGlue(self.xfm);
+            errdefer glue.abort();
+            var sliced = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(sliced);
+            const start = [_]c_int{ 0, shp[1] - 1, 0 };
+            const stop = [_]c_int{ shp[0], shp[1], shp[2] };
+            const strides = [_]c_int{ 1, 1, 1 };
+            try mlx.check(mlx.mlx_slice(&sliced, all_logits, &start, 3, &stop, 3, &strides, 3, self.xfm.outStream()));
+            try glue.keep(&sliced);
+            try glue.end();
+            break :blk sliced;
+        };
+        errdefer _ = mlx.mlx_array_free(logits);
+        const emitted_slice = try emitted.toOwnedSlice(allocator);
+        errdefer allocator.free(emitted_slice);
         const arr = [_]mlx.mlx_array{logits};
         const host = mlx.engine.enter(self.xfm.outStream());
         const vec = mlx.mlx_vector_array_new_data(&arr, 1);
@@ -1515,7 +1530,7 @@ pub const Generator = struct {
         self.pending = .{ .logits = logits };
         self.next_token_id = forced[forced.len - 1];
         self.mtp_hidden_stale = true;
-        return .{ .emitted = try emitted.toOwnedSlice(allocator), .stopped = false };
+        return .{ .emitted = emitted_slice, .stopped = false };
     }
 
     /// The absolute position the request's state stands at: GLM's request offset, else the model's position counter.

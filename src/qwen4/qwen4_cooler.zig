@@ -1159,3 +1159,81 @@ test "qwen4 plan_exec (issue #661): concurrent solo MTP rows spill across all pr
     }
     try t.expectEqual(asks0, core.stats().closed_asks);
 }
+
+test "qwen4 plan_exec: held final_span_logits_fixed refuses inside active wide arena without PlanEscape or poison across qwen4_exp and qwen4_moe" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const core = @import("../tensor/core.zig");
+    const qwen4_plan = @import("qwen4_plan.zig");
+
+    const s = mlx.engine.stream();
+    const eng_was = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer @import("../test_support.zig").restoreEngine(eng_was);
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    const page: u64 = 1 << 20;
+    try core.arenaFor(.{ .g = page, .h = page });
+    defer core.arenaRelease() catch {};
+
+    inline for ([_][]const u8{ "qwen4_exp", "qwen4_moe" }) |model_type| {
+        var xfm = @import("../test_support.zig").testTrunk(model_type);
+        xfm.s = s;
+        xfm.config.vocab_size = 64;
+        xfm.config.hidden_size = 32;
+        xfm.config.hc_count = 4;
+        xfm.config.max_concurrent = 4;
+
+        const p = try t.allocator.create(qwen4_plan.Plans);
+        p.* = .{ .gpa = t.allocator, .reach = 128, .joined = 2, .has_mtp = true, .logits_rows = 64 };
+        defer {
+            p.deinit();
+            t.allocator.destroy(p);
+        }
+        try p.makeLogitsBlocks(&xfm);
+        try t.expect(p.final_span_logits_fixed != null);
+        const orig_ptr = mlx.engine.storePointer(p.final_span_logits_fixed.?);
+
+        // Simulate a stale external view pinning `final_span_logits_fixed` (e.g., an un-glued slice across ticks).
+        var held_view = mlx.mlx_array_new();
+        defer if (held_view.ctx != null) {
+            _ = mlx.mlx_array_free(held_view);
+        };
+        try mlx.check(mlx.mlx_slice(&held_view, p.final_span_logits_fixed.?, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 64, 1 }, 2, &[_]c_int{ 1, 1 }, 2, s));
+
+        // Active wide execution (like req=105 finish()) MUST refuse with Qwen4FixedBlocksHeld BEFORE
+        // mutating `p.final_span_logits_fixed`, and `endWide()` MUST succeed with 0 escaped stores.
+        {
+            try core.beginWide();
+            errdefer core.abortWide();
+            {
+                var lgs = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(lgs);
+                try mlx.check(mlx.mlx_zeros(&lgs, &[_]c_int{ 1, 24, 64 }, 3, .bfloat16, s));
+                try t.expectError(error.Qwen4FixedBlocksHeld, qwen4_plan.keepInFixedOne(&p.final_span_logits_fixed, &lgs, 1, s));
+                _ = core.takeRefusal();
+            }
+            try core.endWide();
+        }
+        try t.expectEqual(orig_ptr, mlx.engine.storePointer(p.final_span_logits_fixed.?));
+
+        // Once the external view drops, the next wide execution (like req=106 finish()) writes cleanly with no poison/panic.
+        _ = mlx.mlx_array_free(held_view);
+        held_view = .{ .ctx = null };
+        const kept = blk: {
+            try core.beginWide();
+            errdefer core.abortWide();
+            var lgs2 = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(lgs2);
+            try mlx.check(mlx.mlx_zeros(&lgs2, &[_]c_int{ 1, 31, 64 }, 3, .bfloat16, s));
+            try qwen4_plan.keepInFixedOne(&p.final_span_logits_fixed, &lgs2, 1, s);
+            try core.endWide();
+            break :blk lgs2;
+        };
+        defer _ = mlx.mlx_array_free(kept);
+        try t.expectEqual(orig_ptr, mlx.engine.storePointer(p.final_span_logits_fixed.?));
+        try t.expectEqualSlices(c_int, &.{ 1, 31, 64 }, mlx.getShape(kept));
+        try mlx.check(mlx.mlx_array_eval(kept));
+    }
+}
