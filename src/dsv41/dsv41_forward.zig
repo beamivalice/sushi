@@ -60,7 +60,7 @@ pub const Seg = struct { request: *Request, ids: []const u32, loop_cd: bool = tr
 pub fn extendRows(m: *Model, segs: []const Seg) !A {
     const n = segs.len;
     const cap = m.servedJoinedRows();
-    if (n == 0 or n > store_mod.max_joined_slots or n > cap) return error.Dsv41RowsWidth;
+    if (n == 0 or n > store_mod.max_joined_slots or n > store_mod.joinedSlotsCap() or n > cap) return error.Dsv41RowsWidth;
     var variants: [store_mod.max_joined_slots]projection.Span = undefined;
     const previous = projection.spans;
     defer projection.spans = previous;

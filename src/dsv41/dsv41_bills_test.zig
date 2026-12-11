@@ -1900,21 +1900,23 @@ test "DeepSeek PassFixed.urows bill: exact pool-classed sizing and cache_unpacke
     const mla = @import("dsv41_mla.zig");
     const c = try dsv41_config.parseText(dsv41_config.release_config);
 
-    // Release geometry: index_topk=512, head_dim=512, act_bytes=2, slot_row_cap=17, max_joined_slots=16.
+    // Release geometry: index_topk=512, head_dim=512, act_bytes=2, slot_row_cap=17, live joined slots
+    // (`joinedSlotsCap()`: 64 on NAX, 16 on SIMD; compile-time capacity 64).
     const raw_slot: usize = store.slot_row_cap * @as(usize, c.index_topk) * @as(usize, c.head_dim) * dsv41_config.act_bytes;
     const want_slot = pool_class.poolBytes(raw_slot);
     const want_one_row = pool_class.poolBytes(@as(usize, c.index_topk) * @as(usize, c.head_dim) * dsv41_config.act_bytes);
+    const live_slots: u64 = store.joinedSlotsCap();
     try t.expectEqual(want_slot, dsv41_bill.passFixedUrowsSlotBytes(&c));
     try t.expectEqual(want_slot, dsv41_bill.passFixedUrowsBytes(&c, false));
-    try t.expectEqual(@as(u64, store.max_joined_slots) * want_slot, dsv41_bill.passFixedUrowsBytes(&c, true));
+    try t.expectEqual(live_slots * want_slot, dsv41_bill.passFixedUrowsBytes(&c, true));
     try t.expectEqual(@as(u64, 0), dsv41_bill.passFixedUrowsDeltaBytes(&c, false));
     try t.expectEqual(
-        (@as(u64, store.max_joined_slots) - 1) * (want_slot - want_one_row),
+        (live_slots - 1) * (want_slot - want_one_row),
         dsv41_bill.passFixedUrowsDeltaBytes(&c, true),
     );
     try t.expectEqual(
         dsv41_bill.passFixedUrowsBytes(&c, true),
-        want_slot + (@as(u64, store.max_joined_slots) - 1) * want_one_row + dsv41_bill.passFixedUrowsDeltaBytes(&c, true),
+        want_slot + (live_slots - 1) * want_one_row + dsv41_bill.passFixedUrowsDeltaBytes(&c, true),
     );
 
     // Zero when compressed-KV indexing is disabled.

@@ -3923,7 +3923,7 @@ test "dsv41 engine: 24-row and 32-row joined verify and draftBatch run on projec
     const fx = try heldStqWarmed();
     const m = fx.model();
     try testing.expect(m.dspark != null);
-    try testing.expectEqual(@as(usize, 32), m.maxJoinedRows());
+    try testing.expectEqual(@as(usize, 64), m.maxJoinedRows());
     fx.xfm.config.expert_resident = true;
     defer fx.xfm.config.expert_resident = false;
     m.serves_rows = true;
@@ -4009,7 +4009,7 @@ test "dsv41 engine: planned 24-row and 32-row runDraftBatch, runJoined, and runF
     defer fx.deinit();
     const m = fx.model();
     try testing.expect(m.dspark != null);
-    try testing.expectEqual(@as(usize, 32), m.maxJoinedRows());
+    try testing.expectEqual(@as(usize, 64), m.maxJoinedRows());
     m.serves_rows = true;
     defer m.serves_rows = false;
 
