@@ -3942,3 +3942,176 @@ test "R2P-03: commitImpl OOM on normal commit does not wipe an unrelated prior o
     try testing.expectEqual(saved_pending_seq, hc.pending_disk.?.commit_seq);
     try testing.expect(hc.disk_dirty);
 }
+
+test "HotPrefixCache: in-place replacement self-eviction over byte budget declines, spills intact checkpoints, and skips lazy_deferred_commits" {
+    try mlx.requireGpu();
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    const saved_wt = pc.disk_write_through_override;
+    defer pc.disk_write_through_override = saved_wt;
+    pc.disk_write_through_override = false;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    var toks1: [512]u32 = undefined;
+    var toks2: [540]u32 = undefined;
+    for (0..512) |i| toks1[i] = @intCast(5000 + i);
+    @memcpy(toks2[0..512], &toks1);
+    for (512..540) |i| toks2[i] = @intCast(5000 + i);
+
+    var c1 = try KVCache.init(testing.allocator, 2);
+    defer c1.deinit();
+    try testFillCache(&c1, s, 2, 512);
+    var snap1 = try c1.snapshot();
+    const kv1_bytes = HotPrefixCache.snapshotBytes(&snap1);
+    snap1.deinit();
+
+    var c2 = try KVCache.init(testing.allocator, 2);
+    defer c2.deinit();
+    try testFillCache(&c2, s, 2, 540);
+    var snap2 = try c2.snapshot();
+    const kv2_bytes = HotPrefixCache.snapshotBytes(&snap2);
+    snap2.deinit();
+
+    var src_ssm = pcBuildHybrid(s, 1.0, 2.0);
+    defer pcFreeHybrid(&src_ssm);
+
+    // 1. Sole merged checkpoint cannot be shed: replacement evicts itself, returns .declined,
+    // spills to SSD, and leaves lazy_deferred_commits unchanged.
+    {
+        const cps1 = try testing.allocator.alloc(SSMCheckpoint, 1);
+        cps1[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src_ssm, 512, s);
+        const cp_bytes = ssmCheckpointBytes(&cps1[0]);
+
+        try testing.expect(kv2_bytes > kv1_bytes);
+        const budget = @max(kv1_bytes + cp_bytes, kv2_bytes);
+        try testing.expect(kv2_bytes + cp_bytes > budget);
+
+        var hc = HotPrefixCache.initWithMem(testing.allocator, 4, budget);
+        hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-self-evict-one", 0, 128);
+        hc.lazy_disk_persist = true;
+        defer hc.deinit();
+
+        const st1 = try hc.commitWithSsm(&c1, &toks1, false, cps1, null, null);
+        try testing.expectEqual(CommitStatus{ .ok = 512 }, st1);
+        try testing.expectEqual(@as(usize, 1), hc.entryCount());
+        const deferred_after_t1 = hc.lazy_deferred_commits;
+
+        const st2 = try hc.commitWithSsm(&c2, &toks2, false, null, null, null);
+        try testing.expectEqual(CommitStatus.declined, st2);
+        try testing.expectEqual(@as(usize, 0), hc.entryCount());
+        try testing.expectEqual(@as(u64, 0), hc.current_kv_bytes);
+        try testing.expectEqual(deferred_after_t1, hc.lazy_deferred_commits);
+        try testing.expectEqual(@as(u64, 1), hc.lazy_eviction_spills);
+        try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+    }
+
+    // 2. Multiple merged checkpoints where even a single survivor still exceeds budget:
+    // skip destructive shedding so the lazy SSD spill preserves all checkpoints intact.
+    {
+        const cps1 = try testing.allocator.alloc(SSMCheckpoint, 2);
+        cps1[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src_ssm, 256, s);
+        cps1[1] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src_ssm, 512, s);
+        const cp_bytes = ssmCheckpointBytes(&cps1[0]);
+
+        const budget = @max(kv1_bytes + 2 * cp_bytes, kv2_bytes);
+        try testing.expect(kv2_bytes + cp_bytes > budget);
+
+        var hc = HotPrefixCache.initWithMem(testing.allocator, 4, budget);
+        hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-self-evict-multi", 0, 128);
+        hc.lazy_disk_persist = true;
+        defer hc.deinit();
+
+        try testing.expectEqual(CommitStatus{ .ok = 512 }, try hc.commitWithSsm(&c1, &toks1, false, cps1, null, null));
+        const deferred_after_t1 = hc.lazy_deferred_commits;
+
+        try testing.expectEqual(CommitStatus.declined, try hc.commitWithSsm(&c2, &toks2, false, null, null, null));
+        try testing.expectEqual(@as(usize, 0), hc.entryCount());
+        try testing.expectEqual(@as(u64, 0), hc.current_kv_bytes);
+        try testing.expectEqual(deferred_after_t1, hc.lazy_deferred_commits);
+        try testing.expectEqual(@as(u64, 1), hc.lazy_eviction_spills);
+        try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+        try testing.expectEqualSlices(u32, &.{ 256, 512 }, hc.disk.?.entries.items[0].ssm_positions);
+    }
+}
+
+test "DiskTier.holdsFullPrefixMedia: enforces vision identity while preserving text-only and pre-media hits" {
+    try mlx.requireGpu();
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    var tokens: [512]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(100 + i);
+    var long_tokens: [640]u32 = undefined;
+    for (&long_tokens, 0..) |*t, i| t.* = @intCast(100 + i);
+
+    var cache = try KVCache.init(testing.allocator, 2);
+    defer cache.deinit();
+    try testFillCache(&cache, s, 2, tokens.len);
+
+    var tier = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-vis-fullprefix", 0, 128);
+    defer tier.deinit();
+
+    const vis_a: u64 = 0xAAAA_BBBB_CCCC_DDDD;
+    const vis_b: u64 = 0x1111_2222_3333_4444;
+
+    // Persist an image entry starting at position 0.
+    try testing.expectEqual(kv_disk_cache.PersistOutcome.persisted, try tier.appendCommitWith(.{
+        .kv_entries = cache.entries,
+        .step = cache.step,
+        .config = cache.config,
+        .tokens = &tokens,
+        .has_tools = false,
+        .vision_key = vis_a,
+        .media_start = 0,
+    }, s, .{ .whole = true }));
+    const vis_a_id = tier.entries.items[0].id;
+
+    // Text-only, foreign-vision, and shifted-start queries must not match the (vis_a, 0) entry.
+    const text_rule: pc.MediaRule = .{ .vision_key = 0, .media_start = null, .chain = &.{} };
+    try testing.expect(tier.bestMatch(&tokens, false, cache.config, text_rule.limits()) == null);
+    try testing.expect(!tier.holdsFullPrefix(cache.entries, cache.step, &tokens, false, cache.config));
+    try testing.expect(!tier.holdsFullPrefixMedia(cache.entries, cache.step, &tokens, false, cache.config, .{ .key = vis_b, .start = 0 }));
+    try testing.expect(!tier.holdsFullPrefixMedia(cache.entries, cache.step, &tokens, false, cache.config, .{ .key = vis_a, .start = 100 }));
+    // Same-vision, same-start query must resolve the exact disk entry id.
+    try testing.expect(tier.holdsFullPrefixMedia(cache.entries, cache.step, &tokens, false, cache.config, .{ .key = vis_a, .start = 0 }));
+    try testing.expectEqual(@as(?u64, vis_a_id), tier.fullPrefixEntryIdMedia(cache.entries, cache.step, &tokens, false, cache.config, .{ .key = vis_a, .start = 0 }));
+
+    // A vision entry whose media starts past `tokens.len` (600 >= 512) still covers the 512-token text prefix.
+    var long_cache = try KVCache.init(testing.allocator, 2);
+    defer long_cache.deinit();
+    try testFillCache(&long_cache, s, 2, long_tokens.len);
+    try testing.expectEqual(kv_disk_cache.PersistOutcome.persisted, try tier.appendCommitWith(.{
+        .kv_entries = long_cache.entries,
+        .step = long_cache.step,
+        .config = long_cache.config,
+        .tokens = &long_tokens,
+        .has_tools = false,
+        .vision_key = vis_b,
+        .media_start = 600,
+    }, s, .{ .whole = true }));
+    try testing.expect(tier.holdsFullPrefix(cache.entries, cache.step, &tokens, false, cache.config));
+
+    // Separate tier with a text-only entry: text-only hits cleanly, while a vision prompt starting at 100 does not.
+    var text_tier = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-text-fullprefix", 0, 128);
+    defer text_tier.deinit();
+    try testing.expectEqual(kv_disk_cache.PersistOutcome.persisted, try text_tier.appendCommitWith(.{
+        .kv_entries = cache.entries,
+        .step = cache.step,
+        .config = cache.config,
+        .tokens = &tokens,
+        .has_tools = false,
+        .vision_key = 0,
+        .media_start = null,
+    }, s, .{ .whole = true }));
+    try testing.expect(text_tier.holdsFullPrefix(cache.entries, cache.step, &tokens, false, cache.config));
+    try testing.expect(!text_tier.holdsFullPrefixMedia(cache.entries, cache.step, &tokens, false, cache.config, .{ .key = vis_a, .start = 100 }));
+}

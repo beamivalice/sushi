@@ -235,12 +235,15 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
                 const text_len = prefix_cache_mod.diskTextLen(e.tokens.len, e.vision_key, e.media_start);
                 if (text_len < kv_disk_cache.MIN_PERSIST_TOKENS) continue;
                 if (e.disk_restored) |r| if (e.tokens.len <= r.rows) continue;
+                const stamp = prefix_cache_mod.MediaStamp.of(e.vision_key, e.media_start);
+                const media: kv_disk_cache.DiskTier.CommitMedia = .{ .key = stamp.key, .start = stamp.start };
                 const covered_on_disk = if (e.rows == null)
-                    d.fullPrefixEntryId(e.snapshot.entries, e.snapshot.step, e.tokens[0..text_len], e.has_tools, e.snapshot.config) != null
+                    d.fullPrefixEntryIdMedia(e.snapshot.entries, e.snapshot.step, e.tokens[0..text_len], e.has_tools, e.snapshot.config, media) != null
                 else blk: {
                     for (d.entries.items) |*de| {
                         if (!de.poisoned and std.meta.eql(de.quant, e.quant_config) and
                             de.tokens.len >= text_len and std.mem.eql(u32, de.tokens[0..text_len], e.tokens[0..text_len]) and
+                            kv_disk_cache.DiskTier.commitShares(de, media) >= text_len and
                             de.kv_len >= e.rows.?.len())
                             break :blk true;
                     }
@@ -1041,4 +1044,79 @@ test "prefix attach: load mode defers startup enforceBudget and runs background 
     // Calling `enforceBudget()` clears `budget_deferred`.
     d2.enforceBudget();
     try testing.expect(!d2.budget_deferred);
+}
+
+test "rearmDiskTier: media identity distinguishes foreign vision disk entries from text-only and same-vision RAM entries" {
+    const mlx = @import("../mlx.zig");
+    try mlx.requireGpu();
+    const saved_wt = prefix_cache_mod.disk_write_through_override;
+    const saved_disk_flag = server_state.prefix_cache_disk_flag;
+    const saved_srv_disk = server_state.serverDiskCacheGb();
+    defer {
+        prefix_cache_mod.disk_write_through_override = saved_wt;
+        server_state.prefix_cache_disk_flag = saved_disk_flag;
+        server_state.setServerDiskCacheGb(saved_srv_disk);
+    }
+    prefix_cache_mod.disk_write_through_override = false;
+    server_state.prefix_cache_disk_flag = null;
+    server_state.setServerDiskCacheGb(null);
+
+    const s_gpu = mlx.gpuStream();
+    var f: AttachFixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    var toks_a: [512]u32 = undefined;
+    var toks_b: [512]u32 = undefined;
+    for (0..512) |i| {
+        toks_a[i] = @intCast(7100 + i);
+        toks_b[i] = @intCast(9100 + i);
+    }
+    var kv = try trunk.KVCache.init(testing.allocator, 2);
+    defer kv.deinit();
+    try prefix_cache_mod.testFillCache(&kv, s_gpu, 2, 512);
+
+    // Seed the fingerprint's SSD tier with a vision entry for `toks_a` and a text-only entry for `toks_b`.
+    f.setPlan(true, 1 << 30, 1 << 30);
+    attachPrefixCache(testing.allocator, testing.io, f.entry, AttachFixture.settings(), .load);
+    {
+        const d = &f.entry.prefix_cache.?.disk.?;
+        try testing.expectEqual(kv_disk_cache.PersistOutcome.persisted, try d.appendCommitWith(.{
+            .kv_entries = kv.entries,
+            .step = kv.step,
+            .config = kv.config,
+            .tokens = &toks_a,
+            .has_tools = false,
+            .vision_key = 0xAAAA_BBBB_CCCC_DDDD,
+            .media_start = 0,
+        }, s_gpu, .{ .whole = true }));
+        try testing.expectEqual(kv_disk_cache.PersistOutcome.persisted, try d.appendCommitWith(.{
+            .kv_entries = kv.entries,
+            .step = kv.step,
+            .config = kv.config,
+            .tokens = &toks_b,
+            .has_tools = false,
+            .vision_key = 0,
+            .media_start = null,
+        }, s_gpu, .{ .whole = true }));
+        d.drainWriter();
+    }
+    f.entry.prefix_cache.?.deinit();
+    f.entry.prefix_cache = null;
+
+    // Reload with SSD declined, commit text-only `toks_a`, same-vision `toks_a`, and text-only `toks_b` into RAM.
+    const cfg_s = try declinedFixture(&f, true, 1 << 30, disk_placement.DISK_FREE_RESERVE + (8 << 30));
+    const hc = &f.entry.prefix_cache.?;
+    _ = try hc.commit(&kv, &toks_a, false);
+    _ = try hc.commitWithMediaState(&kv, &toks_a, false, 0xAAAA_BBBB_CCCC_DDDD, 0, 0, null, null, null, toks_a.len);
+    _ = try hc.commit(&kv, &toks_b, false);
+    try testing.expectEqual(@as(usize, 3), hc.entryCount());
+
+    // Re-arming must mark text-only `toks_a` dirty (not covered by the foreign vision disk entry),
+    // while keeping same-vision `toks_a` and text-only `toks_b` clean.
+    try testing.expect(rearmDiskTier(testing.allocator, testing.io, f.entry, cfg_s, "test"));
+    try testing.expect(hc.entries.items[0].disk_dirty);
+    try testing.expect(!hc.entries.items[1].disk_dirty);
+    try testing.expect(!hc.entries.items[2].disk_dirty);
+    try testing.expectEqual(@as(u64, 1), hc.lazy_deferred_commits);
 }

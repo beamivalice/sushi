@@ -609,6 +609,7 @@ test "residency_policy: rankDonors, collectPinnedBlockers and planDonorCede keep
             return true;
         }
         fn rank(entries: []const Entry, target: ?usize, evicted: []const usize, out: []usize) usize {
+            if (out.len == 0) return 0;
             var count: usize = 0;
             for (entries) |e| {
                 if (!eligible(e, target, evicted)) continue;
@@ -639,28 +640,34 @@ test "residency_policy: rankDonors, collectPinnedBlockers and planDonorCede keep
             return undefined;
         }
         fn pinned(entries: []const Entry, target: ?usize, out: []usize) usize {
+            // Collect ALL pinned entries, sort by (last_used_ns asc, index asc), then truncate to out.len,
+            // so the oldest blockers are kept regardless of array order.
+            var all: [256]usize = undefined;
             var count: usize = 0;
             for (entries) |e| {
                 if (e.state != .ready or !e.pinned) continue;
                 if (target) |t| if (e.index == t) continue;
-                if (count >= out.len) break;
-                out[count] = e.index;
-                count += 1;
+                if (count < all.len) {
+                    all[count] = e.index;
+                    count += 1;
+                }
             }
             var i: usize = 1;
             while (i < count) : (i += 1) {
-                const key = out[i];
+                const key = all[i];
                 const key_e = byIdx(entries, key);
                 var j = i;
                 while (j > 0) : (j -= 1) {
-                    const prev = byIdx(entries, out[j - 1]);
+                    const prev = byIdx(entries, all[j - 1]);
                     if (prev.last_used_ns < key_e.last_used_ns or
                         (prev.last_used_ns == key_e.last_used_ns and prev.index <= key_e.index)) break;
-                    out[j] = out[j - 1];
+                    all[j] = all[j - 1];
                 }
-                out[j] = key;
+                all[j] = key;
             }
-            return count;
+            const n = @min(count, out.len);
+            for (all[0..n], 0..) |idx, k| out[k] = idx;
+            return n;
         }
     };
 
@@ -669,7 +676,7 @@ test "residency_policy: rankDonors, collectPinnedBlockers and planDonorCede keep
         for (0..n_evicted) |i| evicted_buf[i] = fleet[i * 6].index;
         const evicted = evicted_buf[0..n_evicted];
         for ([_]?usize{ null, 0, 7, 39 }) |target| {
-            for ([_]usize{ 1, 2, 5, 16, 64 }) |cap| {
+            for ([_]usize{ 0, 1, 2, 5, 16, 64 }) |cap| {
                 var got: [64]usize = undefined;
                 var want: [64]usize = undefined;
                 const n_got = rankDonors(&fleet, target, evicted, got[0..cap]);
@@ -806,4 +813,52 @@ test "residency_policy: rankDonors and planDonorCede keep the exact top donors p
     const plan = planDonorCede(&fleet, null, &.{}, 1, &out);
     try testing.expectEqual(@as(usize, 1), plan.len);
     try testing.expectEqual(@as(usize, 599), out[0].index);
+}
+
+test "residency_policy: collectPinnedBlockers returns exact oldest top-K across ties, empty out, states, target exclusion, and past 256-entry compaction" {
+    // Small slice: oldest blockers sit at the end, ties break by smallest index, non-ready entries are ignored.
+    const entries = [_]Entry{
+        .{ .index = 0, .state = .ready, .pinned = true, .last_used_ns = 300 },
+        .{ .index = 1, .state = .ready, .pinned = true, .last_used_ns = 200 },
+        .{ .index = 2, .state = .ready, .pinned = true, .last_used_ns = 100 },
+        .{ .index = 3, .state = .ready, .pinned = true, .last_used_ns = 200 },
+        .{ .index = 4, .state = .loading, .pinned = true, .last_used_ns = 1 },
+        .{ .index = 5, .state = .evicting, .pinned = true, .last_used_ns = 2 },
+        .{ .index = 6, .state = .error_state, .pinned = true, .last_used_ns = 3 },
+        .{ .index = 7, .state = .ready, .pinned = false, .last_used_ns = 4 },
+        .{ .index = 8, .state = .ready, .pinned = true, .last_used_ns = 100 },
+    };
+    var empty: [0]usize = .{};
+    try testing.expectEqual(@as(usize, 0), collectPinnedBlockers(&entries, null, &empty));
+
+    var out: [3]usize = undefined;
+    const n = collectPinnedBlockers(&entries, null, &out);
+    try testing.expectEqual(@as(usize, 3), n);
+    try testing.expectEqualSlices(usize, &.{ 2, 8, 1 }, out[0..n]);
+
+    // Excluding target_index 2 promotes index 3 into the top 3.
+    const n_excl = collectPinnedBlockers(&entries, 2, &out);
+    try testing.expectEqual(@as(usize, 3), n_excl);
+    try testing.expectEqualSlices(usize, &.{ 8, 1, 3 }, out[0..n_excl]);
+
+    // 600 pinned ready entries with oldest timestamps at the tail: exercises compaction past the 256-entry stack.
+    var fleet: [600]Entry = undefined;
+    for (&fleet, 0..) |*e, i| {
+        e.* = .{
+            .index = i,
+            .state = .ready,
+            .pinned = true,
+            // Descending timestamps with pairs tied so index order breaks every pair.
+            .last_used_ns = @intCast((600 - i) / 2),
+        };
+    }
+    var top8: [8]usize = undefined;
+    const n_big = collectPinnedBlockers(&fleet, null, &top8);
+    try testing.expectEqual(@as(usize, 8), n_big);
+    // Smallest last_used_ns = 0 at index 599, then 1 at (597, 598), 2 at (595, 596), 3 at (593, 594), 4 at 591.
+    try testing.expectEqualSlices(usize, &.{ 599, 597, 598, 595, 596, 593, 594, 591 }, top8[0..n_big]);
+
+    const n_big_excl = collectPinnedBlockers(&fleet, 599, &top8);
+    try testing.expectEqual(@as(usize, 8), n_big_excl);
+    try testing.expectEqualSlices(usize, &.{ 597, 598, 595, 596, 593, 594, 591, 592 }, top8[0..n_big_excl]);
 }
