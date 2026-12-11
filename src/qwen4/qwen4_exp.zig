@@ -927,9 +927,10 @@ pub const NgramTable = struct {
         const row_bytes: usize = @as(usize, store.dim) * 2;
         if (store.rows_per_shard == 0) return null;
         const shard_index: usize = @intCast(r / store.rows_per_shard);
-        if (shard_index >= store.shards.len or shard_index >= arr.len) return null;
+        if (shard_index >= store.shards.len) return null;
         const local = r % store.rows_per_shard;
         const s = store.shards[shard_index];
+        if (s.file >= arr.len) return null;
         const file_map = arr[s.file] orelse return null;
         const off128 = (@as(u128, s.offset) + @as(u128, local) * row_bytes);
         const off = std.math.cast(usize, off128) orelse return null;
