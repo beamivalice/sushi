@@ -188,7 +188,7 @@ test "hy4 rows: a resident Cooler load declares the shared ops' joined rows, its
     const testTrunk = @import("../test_support.zig").testTrunk;
     const want: usize = @intCast(@import("hy4_forward.zig").joinedRowsMax());
     const want_slots: usize = @min(want, max_concurrent_slots);
-    try std.testing.expectEqual(if (@import("sushi_exl3").kernels.gemmNaxOn()) @as(usize, 64) else 8, want);
+    try std.testing.expectEqual(if (@import("sushi_exl3").kernels.gemmNaxOn()) @as(usize, 64) else 16, want);
     var config = model.ModelConfig{ .model_type = "hy_v4_flash" };
     config.expert_resident = true;
     config.cooler.for_test = true;
@@ -1305,5 +1305,18 @@ test "hy4 streamed c=4 recovers from transient row_ms spike via finalizeTemplate
         }
         try t.expect(spec_rounds >= 10);
         try t.expect(gs.cost.row_ms < 8.0);
+    }
+}
+
+test "hy4 rows: joinedRowsMax matches 64 on NAX and 16 on SIMD" {
+    {
+        const scope = @import("sushi_exl3").device.forceMatrix(false);
+        defer scope.end();
+        try std.testing.expectEqual(@as(c_int, 16), @import("hy4_forward.zig").joinedRowsMax());
+    }
+    {
+        const scope = @import("sushi_exl3").device.forceMatrix(true);
+        defer scope.end();
+        try std.testing.expectEqual(@as(c_int, 64), @import("hy4_forward.zig").joinedRowsMax());
     }
 }

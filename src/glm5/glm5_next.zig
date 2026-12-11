@@ -32,6 +32,8 @@ fn makeKernel(slot: *?mlx.mlx_fast_metal_kernel, name: [*:0]const u8, inputs: []
 }
 
 fn applyKernel(kernel: mlx.mlx_fast_metal_kernel, inputs: []const mlx.mlx_array, config: mlx.mlx_fast_metal_kernel_config, s: mlx.mlx_stream) !mlx.mlx_vector_array {
+    const host = mlx.engine.enter(s);
+    defer host.end();
     const iv = mlx.mlx_vector_array_new_data(inputs.ptr, inputs.len);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
@@ -114,9 +116,9 @@ fn getHcEps(s: mlx.mlx_stream, epsilon: f32) !ScalarRef {
     const side: u1 = @intFromBool(mlx.engine.isStream(s));
     const key: u32 = @bitCast(epsilon);
     if (hc_eps_cache.get(side, key)) |arr| return .{ .arr = arr, .owned = false };
-    if (mlx.engine.planActive()) return .{ .arr = mlx.mlx_array_new_float(epsilon), .owned = true };
     const scope = mlx.engine.enter(s);
     defer scope.end();
+    if (mlx.engine.planActive()) return .{ .arr = try mlx.newFloat(epsilon), .owned = true };
     return .{ .arr = try hc_eps_cache.put(side, key, mlx.mlx_array_new_float(epsilon)), .owned = false };
 }
 
@@ -421,7 +423,9 @@ pub fn kda(in: KdaInputs, s: mlx.mlx_stream) !KdaResult {
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "Dv", v[3]));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "Hk", q[2]));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "Hv", q[2]));
-    const length = mlx.mlx_array_new_int(q[1]);
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    const length = try mlx.newInt(q[1]);
     defer _ = mlx.mlx_array_free(length);
     const arrays = [_]mlx.mlx_array{ in.q, in.k, in.v, in.decay, in.beta, in.state, length };
     const inputs = mlx.mlx_vector_array_new_data(&arrays, arrays.len);
@@ -627,4 +631,33 @@ test "GLM HC expansion rounds residual contraction before branch addition" {
     // Independently rounded FP32 residual dot product plus FP32 branch product,
     // then BF16 round-to-nearest-even. Starting the sum with the branch differs.
     for (mlx.mlx_array_data_float32(out).?[0..4]) |v| try std.testing.expectEqual(@as(f32, -0.0654296875), v);
+}
+
+test "glm5_next: getHcEps allocates on Cooler under planActive without outer engine.enter and leaves active balanced" {
+    try mlx.requireGpu();
+    const core = @import("../tensor/core.zig");
+    const plan_api = @import("../tensor/plan/plan_api.zig");
+    const s = mlx.engine.stream();
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer @import("../test_support.zig").restoreEngine(was_enabled);
+
+    try std.testing.expect(!mlx.engine.active);
+
+    var driver: plan_api.Driver = .{ .gpa = std.testing.allocator };
+    defer driver.deinit();
+    var rec = plan_api.Recorder.begin(std.testing.allocator);
+    defer rec.deinit();
+    try core.beginRecording(.{ .dry = .{ .driver = &driver } }, &rec);
+    defer core.endRecording() catch {};
+
+    const eps_uncached: f32 = 1.234567e-5;
+    const ref = try getHcEps(s, eps_uncached);
+    defer if (ref.owned) {
+        _ = mlx.mlx_array_free(ref.arr);
+    };
+    try std.testing.expect(ref.owned);
+    try std.testing.expect(mlx.engine.isOurs(ref.arr));
+    try std.testing.expect(!mlx.engine.active);
+    try std.testing.expect(hc_eps_cache.get(1, @bitCast(eps_uncached)) == null);
 }

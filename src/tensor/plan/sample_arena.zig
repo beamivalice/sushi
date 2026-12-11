@@ -825,6 +825,22 @@ fn recordJoinedSamplesChecked(
     narrow_need.* = narrow_need.max(try plan.region.needWithGuard(gpa, &zeros, alignment, guard));
 }
 
+/// Maximum joined decode rows probed by `recordJoinedSamples` and eligible for batched narrow sampling:
+/// bounded by `joined`, `logits_rows`, `max_rows_cap`, `token_slots`, and (when set) `sample_rows_max`.
+/// Returns 0 when fewer than 2 rows can be batched.
+pub fn joinedSampleCap(
+    joined: usize,
+    logits_rows: c_int,
+    sample_rows_max: u8,
+    max_rows_cap: usize,
+) usize {
+    if (joined < 2 or logits_rows < 2) return 0;
+    const logits_cap: usize = @intCast(logits_rows);
+    const row_cap: usize = if (sample_rows_max >= 2) @min(@as(usize, sample_rows_max), logits_cap) else logits_cap;
+    const n_rows = @min(@min(joined, @min(max_rows_cap, token_slots)), row_cap);
+    return if (n_rows < 2) 0 else n_rows;
+}
+
 /// Measures worst-case batched and heterogeneous joined-row sampling envelopes and folds demand
 /// into `narrow_need`.
 pub fn recordJoinedSamples(
@@ -842,9 +858,7 @@ pub fn recordJoinedSamples(
     max_rows_cap: usize,
     masks: Masks,
 ) !void {
-    if (joined < 2 or logits_rows < 2) return;
-    const row_cap: usize = if (sample_rows_max >= 2) @as(usize, sample_rows_max) else @as(usize, @intCast(logits_rows));
-    const n_rows = @min(@min(joined, @min(max_rows_cap, token_slots)), row_cap);
+    const n_rows = joinedSampleCap(joined, logits_rows, sample_rows_max, max_rows_cap);
     if (n_rows < 2) return;
     try recordJoinedSamplesChecked(log_tag, logits_block, vocab_size, s, gpa, narrow_need, alignment, guard, n_rows, masks, true, false);
     try recordJoinedSamplesChecked(log_tag, logits_block, vocab_size, s, gpa, narrow_need, alignment, guard, n_rows, masks, true, true);

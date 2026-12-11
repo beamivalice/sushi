@@ -152,9 +152,9 @@ fn getPrefillEps(s: mlx.mlx_stream, epsilon: f32) !ScalarRef {
     const side: u1 = @intFromBool(mlx.engine.isStream(s));
     const key: u32 = @bitCast(epsilon);
     if (eps_cache.get(side, key)) |arr| return .{ .arr = arr, .owned = false };
-    if (mlx.engine.planActive()) return .{ .arr = mlx.mlx_array_new_float(epsilon), .owned = true };
     const scope = mlx.engine.enter(s);
     defer scope.end();
+    if (mlx.engine.planActive()) return .{ .arr = try mlx.newFloat(epsilon), .owned = true };
     return .{ .arr = try eps_cache.put(side, key, mlx.mlx_array_new_float(epsilon)), .owned = false };
 }
 
@@ -169,12 +169,14 @@ fn runRows(s: mlx.mlx_stream, x: Arr, w: Arr, epsilon: f32) !Arr {
         &.{},
     );
     defer acq.release();
+    const host = mlx.engine.enter(s);
+    defer host.end();
     const eps = try getPrefillEps(s, epsilon);
     defer if (eps.owned) {
         _ = mlx.mlx_array_free(eps.arr);
     };
     const count: u32 = @intCast(rows);
-    const nrows = mlx.mlx_array_new_data(&count, &.{1}, 1, .uint32);
+    const nrows = try mlx.newData(&count, &.{1}, .uint32);
     defer _ = mlx.mlx_array_free(nrows);
     const iv = mlx.mlx_vector_array_new_data(&.{ x, w, eps.arr, nrows }, 4);
     defer _ = mlx.mlx_vector_array_free(iv);
@@ -214,6 +216,8 @@ fn runMode(s: mlx.mlx_stream, x: Arr, w: Arr, cols: c_int, epsilon: ?f32) !Arr {
         &.{},
     );
     defer acq.release();
+    const host = mlx.engine.enter(s);
+    defer host.end();
     const eps = if (epsilon) |e| try getPrefillEps(s, e) else ScalarRef{ .arr = .{ .ctx = null }, .owned = false };
     defer if (eps.owned) {
         _ = mlx.mlx_array_free(eps.arr);

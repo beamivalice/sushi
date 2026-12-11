@@ -77,7 +77,9 @@ pub fn applyTree(s: mlx.mlx_stream, in: Inputs, parents: []const i32) !?TreeResu
         }
         windows[row * 4 + tap] = if (at >= 0) 3 + at else 2 - @as(i32, @intCast(back));
     };
-    const window_ids = mlx.mlx_array_new_data(&windows, &[_]c_int{rows * 4}, 1, .int32);
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    const window_ids = try mlx.newData(&windows, &[_]c_int{rows * 4}, .int32);
     defer _ = mlx.mlx_array_free(window_ids);
     const mode = (try unary.unaryModes(s)) orelse return null;
     const s4 = [_]c_int{ 1, rows, in.heads, 128 };
@@ -107,7 +109,7 @@ pub fn applyTree(s: mlx.mlx_stream, in: Inputs, parents: []const i32) !?TreeResu
     defer if (length_ref.owned) {
         _ = mlx.mlx_array_free(length_ref.arr);
     };
-    const constants = mlx.mlx_array_new_data(&[_]f32{ 1 / @sqrt(@as(f32, 128)), 1e-6, in.lower, 0 }, &[_]c_int{4}, 1, .float32);
+    const constants = try mlx.newData(&[_]f32{ 1 / @sqrt(@as(f32, 128)), 1e-6, in.lower, 0 }, &[_]c_int{4}, .float32);
     defer _ = mlx.mlx_array_free(constants);
     const iv = mlx.mlx_vector_array_new_data(&.{ in.qkv, in.a, in.beta, in.conv_weight, in.exp_a, in.dt_bias, in.conv_state orelse in.qkv, length_ref.arr, constants, window_ids }, 10);
     defer _ = mlx.mlx_vector_array_free(iv);
@@ -136,9 +138,9 @@ const ScalarRef = struct { arr: Arr, owned: bool };
 fn getPreworkLen(s: mlx.mlx_stream, rows: c_int) !ScalarRef {
     const side: u1 = @intFromBool(mlx.engine.isStream(s));
     if (prework_len_cache.get(side, rows)) |arr| return .{ .arr = arr, .owned = false };
-    if (mlx.engine.planActive()) return .{ .arr = mlx.mlx_array_new_int(rows), .owned = true };
     const scope = mlx.engine.enter(s);
     defer scope.end();
+    if (mlx.engine.planActive()) return .{ .arr = try mlx.newInt(rows), .owned = true };
     return .{ .arr = try prework_len_cache.put(side, rows, mlx.mlx_array_new_int(rows)), .owned = false };
 }
 
@@ -337,12 +339,14 @@ pub fn apply(s: mlx.mlx_stream, in: Inputs) !?Result {
         &.{.{ .name = "T", .dt = .bfloat16 }},
     );
     defer acq.release();
+    const host = mlx.engine.enter(s);
+    defer host.end();
     const length_ref = try getPreworkLen(s, rows);
     defer if (length_ref.owned) {
         _ = mlx.mlx_array_free(length_ref.arr);
     };
     // constants[3] is added to a copied tail row, and -0.0 keeps the sign of a zero as `materializedOwnedCopy` does.
-    const constants = mlx.mlx_array_new_data(&[_]f32{ 1 / @sqrt(@as(f32, 128)), 1e-6, in.lower, -0.0 }, &[_]c_int{4}, 1, .float32);
+    const constants = try mlx.newData(&[_]f32{ 1 / @sqrt(@as(f32, 128)), 1e-6, in.lower, -0.0 }, &[_]c_int{4}, .float32);
     defer _ = mlx.mlx_array_free(constants);
     const rest = [_]Arr{ in.a, in.beta, in.conv_weight, in.exp_a, in.dt_bias, in.conv_state orelse sources[0], length_ref.arr, constants };
     var args: [3 + rest.len]Arr = undefined;

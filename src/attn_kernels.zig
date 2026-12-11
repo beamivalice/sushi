@@ -466,6 +466,8 @@ pub fn attnPdNaxRunProbe() bool {
 }
 
 fn attnPdNaxProbeCase(s: mlx.mlx_stream, banded: bool, had_error: bool) bool {
+    const host = mlx.engine.enter(s);
+    defer host.end();
     // A ragged simdgroup (40 rows) and a partial key block (72 keys), gqa 2.
     const ql: c_int = 40;
     const kl: c_int = 72;
@@ -764,6 +766,8 @@ pub fn attn256Base16Aligned(a: mlx.mlx_array) bool {
 /// Per-(batch, q tile, key block) any-visible table for the QSA arm:
 /// [B, ceil(qL/64), ceil(kL/32)] bool.
 fn qsaSkipTable(s: mlx.mlx_stream, mask: mlx.mlx_array) !mlx.mlx_array {
+    const host = mlx.engine.enter(s);
+    defer host.end();
     const ms = mlx.getShape(mask);
     const nq: c_int = @divTrunc(ms[2] + 63, 64);
     const nk: c_int = @divTrunc(ms[3] + 31, 32);
@@ -1573,9 +1577,9 @@ fn getAttnF32Scalar(s: mlx.mlx_stream, v: f32) !ScalarRef {
     if (attn_f32_scalars.get(side, key)) |arr| return .{ .arr = arr, .owned = false };
     const one = [_]c_int{1};
     const data = [_]f32{v};
-    if (mlx.engine.planActive()) return .{ .arr = try mlx.newData(&data, &one, .float32), .owned = true };
     const scope = mlx.engine.enter(s);
     defer scope.end();
+    if (mlx.engine.planActive()) return .{ .arr = try mlx.newData(&data, &one, .float32), .owned = true };
     return .{ .arr = try attn_f32_scalars.put(side, key, mlx.mlx_array_new_data(&data, &one, 1, .float32)), .owned = false };
 }
 
@@ -1584,9 +1588,9 @@ fn getAttnI32Scalar(s: mlx.mlx_stream, v: i32) !ScalarRef {
     if (attn_i32_scalars.get(side, v)) |arr| return .{ .arr = arr, .owned = false };
     const one = [_]c_int{1};
     const data = [_]i32{v};
-    if (mlx.engine.planActive()) return .{ .arr = try mlx.newData(&data, &one, .int32), .owned = true };
     const scope = mlx.engine.enter(s);
     defer scope.end();
+    if (mlx.engine.planActive()) return .{ .arr = try mlx.newData(&data, &one, .int32), .owned = true };
     return .{ .arr = try attn_i32_scalars.put(side, v, mlx.mlx_array_new_data(&data, &one, 1, .int32)), .owned = false };
 }
 
@@ -1595,9 +1599,9 @@ fn getAttnDummyBool4(s: mlx.mlx_stream) !ScalarRef {
     if (attn_dummy_bools.get(side, {})) |arr| return .{ .arr = arr, .owned = false };
     const data = [_]bool{false};
     const shape = [_]c_int{ 1, 1, 1, 1 };
-    if (mlx.engine.planActive()) return .{ .arr = try mlx.newData(&data, &shape, .bool_), .owned = true };
     const scope = mlx.engine.enter(s);
     defer scope.end();
+    if (mlx.engine.planActive()) return .{ .arr = try mlx.newData(&data, &shape, .bool_), .owned = true };
     return .{ .arr = try attn_dummy_bools.put(side, {}, mlx.mlx_array_new_data(&data, &shape, 4, .bool_)), .owned = false };
 }
 
@@ -1654,6 +1658,8 @@ fn getAttnPdCfg(key: AttnPdCfgKey) !mlx.mlx_fast_metal_kernel_config {
 }
 
 fn splitKAttnLaunch(s: mlx.mlx_stream, q: mlx.mlx_array, blocks: mlx.mlx_array, arrays: [6]mlx.mlx_array, attn_scale: f32, key: QsaAttnCfgKey) !?mlx.mlx_array {
+    const host = mlx.engine.enter(s);
+    defer host.end();
     const qs = mlx.getShape(q);
     const kernel = getQsaAttnQKernel() catch return null;
     const merge_kernel = getQsaAttnMergeKernel() catch return null;
@@ -1857,6 +1863,8 @@ pub fn splitKAttnBatchedDispatch(
         break :blk .{ config, mconfig };
     };
 
+    const host = mlx.engine.enter(s);
+    defer host.end();
     var qc = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(qc);
     try mlx.check(mlx.mlx_contiguous(&qc, q, false, s));
@@ -2015,6 +2023,8 @@ fn attnPdDispatch(
     sinks: mlx.mlx_array,
     dispatches: *u32,
 ) !?mlx.mlx_array {
+    const host = mlx.engine.enter(s);
+    defer host.end();
     const qs = mlx.getShape(q);
     const ks = mlx.getShape(k);
     const vs = mlx.getShape(v);
@@ -3445,4 +3455,54 @@ test "metal_def: config cache hits on matching key, misses on field changes, evi
     def.deinit();
     try testing.expectEqual(@as(u8, 0), def.cfgs.len);
     try testing.expect(def.built == null);
+}
+
+test "attn_kernels: scalar SideCache helpers allocate on Cooler under planActive without outer engine.enter and leave active balanced" {
+    const testing = std.testing;
+    try mlx.requireGpu();
+    const core = @import("tensor/core.zig");
+    const plan_api = @import("tensor/plan/plan_api.zig");
+    const s = mlx.engine.stream();
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer @import("test_support.zig").restoreEngine(was_enabled);
+
+    try testing.expect(!mlx.engine.active);
+    attn_dummy_bools.drop(1);
+
+    var driver: plan_api.Driver = .{ .gpa = testing.allocator };
+    defer driver.deinit();
+    var rec = plan_api.Recorder.begin(testing.allocator);
+    defer rec.deinit();
+    try core.beginRecording(.{ .dry = .{ .driver = &driver } }, &rec);
+    defer core.endRecording() catch {};
+
+    const f_val: f32 = 0.1234567;
+    const f_ref = try getAttnF32Scalar(s, f_val);
+    defer if (f_ref.owned) {
+        _ = mlx.mlx_array_free(f_ref.arr);
+    };
+    try testing.expect(f_ref.owned);
+    try testing.expect(mlx.engine.isOurs(f_ref.arr));
+    try testing.expect(!mlx.engine.active);
+    try testing.expect(attn_f32_scalars.get(1, @bitCast(f_val)) == null);
+
+    const i_val: i32 = 987654;
+    const i_ref = try getAttnI32Scalar(s, i_val);
+    defer if (i_ref.owned) {
+        _ = mlx.mlx_array_free(i_ref.arr);
+    };
+    try testing.expect(i_ref.owned);
+    try testing.expect(mlx.engine.isOurs(i_ref.arr));
+    try testing.expect(!mlx.engine.active);
+    try testing.expect(attn_i32_scalars.get(1, i_val) == null);
+
+    const b_ref = try getAttnDummyBool4(s);
+    defer if (b_ref.owned) {
+        _ = mlx.mlx_array_free(b_ref.arr);
+    };
+    try testing.expect(b_ref.owned);
+    try testing.expect(mlx.engine.isOurs(b_ref.arr));
+    try testing.expect(!mlx.engine.active);
+    try testing.expect(attn_dummy_bools.get(1, {}) == null);
 }

@@ -89,11 +89,15 @@ test "hy4 sample plan: sampleRowsMax covers grouped joined rows without clamping
     p.drafter = &dummy_drafter;
     try testing.expectEqual(@as(u8, 16), sampleRowsMax(&m, &p));
 
-    // Grouped DFly2 verdicts widen to 32 rows while solo `mixes` stays capped at `max_verdict_rows` (16).
+    // Grouped DFly2 verdicts widen up to NAX_ROWS_MAX (64) while solo `mixes` stays capped at `max_verdict_rows` (16).
     p.joined = 32;
     try testing.expectEqual(@as(u8, 32), sampleRowsMax(&m, &p));
-    var st_32: State = .{ .rows_max = 32, .planned = true };
-    const solo_mixes = try mixes(testing.allocator, &st_32);
+    p.joined = 64;
+    try testing.expectEqual(@as(u8, 64), sampleRowsMax(&m, &p));
+    p.joined = 128;
+    try testing.expectEqual(@as(u8, @intCast(max_group_verdict_rows)), sampleRowsMax(&m, &p));
+    var st_64: State = .{ .rows_max = 64, .planned = true };
+    const solo_mixes = try mixes(testing.allocator, &st_64);
     defer testing.allocator.free(solo_mixes);
     for (solo_mixes) |mx| try testing.expect(mx.rows <= max_verdict_rows);
 
@@ -106,4 +110,44 @@ test "hy4 sample plan: sampleRowsMax covers grouped joined rows without clamping
     try testing.expectEqualSlices(usize, &.{ 2, 3, 4, 5 }, cuts[0..n]);
     const n32 = sample_arena.fillAscendingCuts(32, 6, &cuts);
     try testing.expectEqualSlices(usize, &.{ 2, 3, 4, 5, 6 }, cuts[0..n32]);
+}
+
+test "hy4 sample plan: recordJoinedSamples clamps rows to logits_rows and skips sub-2-row inputs" {
+    const testing = std.testing;
+    try api.requireGpu();
+    const s = api.stream();
+    const eng_was = api.engine.enabled;
+    api.engine.enable();
+    defer @import("../test_support.zig").restoreEngine(eng_was);
+    const scope = api.enter(s);
+    defer scope.end();
+
+    const vocab: c_int = 64;
+    const logits_rows: c_int = 8;
+    const logits_blk = try api.zeros(&[_]c_int{ logits_rows, vocab }, .float32);
+    defer api.free(logits_blk);
+
+    var empty_need: plan.region.Need = .{};
+    try sample_arena.recordJoinedSamples("[plan]", logits_blk, @intCast(vocab), s, testing.allocator, &empty_need, plan.region.default_alignment, plan.region.test_guard, 0, logits_rows, 16, 16, .{});
+    try sample_arena.recordJoinedSamples("[plan]", logits_blk, @intCast(vocab), s, testing.allocator, &empty_need, plan.region.default_alignment, plan.region.test_guard, 16, 0, 16, 16, .{});
+    try sample_arena.recordJoinedSamples("[plan]", logits_blk, @intCast(vocab), s, testing.allocator, &empty_need, plan.region.default_alignment, plan.region.test_guard, 16, logits_rows, 16, 1, .{});
+    try testing.expectEqual(@as(u64, 0), empty_need.scratch);
+
+    var narrow_need: plan.region.Need = .{};
+    try sample_arena.recordJoinedSamples(
+        "[plan]",
+        logits_blk,
+        @intCast(vocab),
+        s,
+        testing.allocator,
+        &narrow_need,
+        plan.region.default_alignment,
+        plan.region.test_guard,
+        16,
+        logits_rows,
+        16,
+        16,
+        .{},
+    );
+    try testing.expect(narrow_need.scratch > 0);
 }
