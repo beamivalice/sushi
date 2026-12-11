@@ -383,7 +383,14 @@ test "qwen4 offload: bit-exact BF16/kv8/kv4 parity across split-K decode/verify,
             const got_out = (try qwen4_qsa_gather.gatherQsa256Slab(s, q, rt.slab_pool_arr, scale, rw.phys_arrs[0], rw.tail_arrs[0], meta, layout.bits, ratio)) orelse return error.TestUnexpectedResult;
             defer _ = mlx.mlx_array_free(got_out);
 
-            try testing.expectEqual(@as(f32, 0.0), try maxAbsDiffBf16(got_out, ref_out));
+            const max_diff = try maxAbsDiffBf16(got_out, ref_out);
+            if (!ref_view.has_quant_triple and qwen4_qsa_gather.qsaNaxEnabled() and qwen4_qsa_gather.qsaNaxPaired(@divExact(hq, hkv), 4, false)) {
+                // Dense GQA-8 NAX pairs two adjacent queries per tile (#853), changing online-softmax
+                // step boundaries vs the unpaired slab gather kernel by at most 1 BF16 ULP (<= 4.9e-4).
+                try testing.expect(max_diff <= 4.9e-4);
+            } else {
+                try testing.expectEqual(@as(f32, 0.0), max_diff);
+            }
         }
 
         // 3c. 4q Tiled Prefill (`QSA_TILE_UNION` + dual `unique_blocks`/`phys_blocks`) bit-exact parity!
