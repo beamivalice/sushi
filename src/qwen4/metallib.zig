@@ -87,6 +87,18 @@ fn gdnDecodeSeqFilter(targs: []const custom.RuntimeTarg) bool {
     return tl >= 1;
 }
 
+/// A paired NAX tile only holds GQA 8's two queries of 8 heads; GQA 12's 24 heads fill the tile.
+fn qsaNaxPairFilter(vals: []const custom.CtVal) bool {
+    var pair = false;
+    var gqa: i32 = 0;
+    for (vals) |v| switch (v) {
+        .boolean => |b| pair = b,
+        .int => |i| gqa = i,
+        .dtype => {},
+    };
+    return !pair or gqa == 8;
+}
+
 fn qsaRatioFilter(targs: []const custom.RuntimeTarg) bool {
     const ratio = findIntTarg(targs, "RATIO") orelse return false;
     return ratio >= 1;
@@ -682,11 +694,12 @@ pub const specs: []const KernelSpec = &.{
         },
         .outputs = &.{.{ .name = "OUT", .ty = fix(.float32) }},
         .params = &.{
-            .{ .name = "NSGVAL", .kind = .fc_int, .ints = &.{ 4, 8 } },
-            .{ .name = "USEH4VAL", .kind = .fc_int, .ints = &.{ 0, 1 } },
+            // Compile-time: NSG sizes the cooperative matmul2d's simdgroup count and USEH4 its
+            // row tile, both of which are constexpr in the kernel.
+            .{ .name = "NSGVAL", .kind = .ct_int, .ints = &.{ 4, 8 } },
+            .{ .name = "USEH4VAL", .kind = .ct_int, .ints = &.{ 0, 1 } },
             .{ .name = "KDIMVAL", .kind = .ct_int, .ints = &.{ 128, 256 } },
             .{ .name = "SLABVAL", .kind = .ct_int, .ints = &.{qsel.QSA_SCORE_SLAB_BLOCKS} },
-            .{ .name = "TSTRIDEVAL", .kind = .ct_int, .ints = &.{qsel.QSA_SCORE_TILE_STRIDE} },
         },
         .fc_filter = qsaScoreFcFilter,
     },
@@ -862,7 +875,11 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "NSG", .kind = .ignored },
             .{ .name = "BK", .kind = .ignored },
             .{ .name = "RATIO", .kind = .ignored },
+            // The 16-row tile holds two queries of 8 heads (GQA 8) instead of leaving rows 8..15 idle.
+            .{ .name = "GQA", .kind = .ct_int, .ints = &.{ 8, 12 } },
+            .{ .name = "PAIR", .kind = .ct_bool, .bools = &.{ false, true } },
         },
+        .filter = qsaNaxPairFilter,
     },
     .{
         .name = "sushi_qsa_nax_packed",
@@ -888,6 +905,8 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "RATIO", .kind = .fc_int },
             .{ .name = "BITS", .kind = .fc_int, .ints = &.{ 2, 3, 4, 6, 8 } },
             .{ .name = "GS", .kind = .fc_int, .ints = &.{ 32, 64, 128 } },
+            // The packed tile walks one query a threadgroup; PAIR is fixed off.
+            .{ .name = "PAIR", .kind = .ct_bool, .bools = &.{false} },
         },
         .fc_filter = qsaRatioFilter,
     },
