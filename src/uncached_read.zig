@@ -13,14 +13,17 @@ const std = @import("std");
 const io_util = @import("io_util.zig");
 
 pub const scratch_bytes: usize = 2 << 20;
+/// Cap single `pread(2)` calls well below macOS `INT_MAX` (2 GiB - 1), where `pread` returns `EINVAL`.
+pub const max_pread_bytes: usize = 1 << 30;
 
 const FileReader = struct {
     fd: std.c.fd_t,
     fn pread(self: FileReader, dst: []u8, offset: u64) !usize {
-        _ = io_util.checkedOffT(offset, dst.len) orelse return error.FillReadFailed;
+        const req_len = @min(dst.len, max_pread_bytes);
+        _ = io_util.checkedOffT(offset, req_len) orelse return error.FillReadFailed;
         const off = io_util.checkedOffT(offset, 0) orelse return error.FillReadFailed;
         while (true) {
-            const n = std.c.pread(self.fd, dst.ptr, dst.len, off);
+            const n = std.c.pread(self.fd, dst.ptr, req_len, off);
             if (n >= 0) return @intCast(n);
             if (std.c._errno().* != @backingInt(std.c.E.INTR)) return error.FillReadFailed;
         }
@@ -28,20 +31,35 @@ const FileReader = struct {
 };
 
 pub fn read(fd: std.c.fd_t, dst: []u8, offset: u64, scratch: []u8) !void {
-    try readWith(FileReader{ .fd = fd }, dst, offset, scratch);
+    var done: usize = 0;
+    try readWithPartial(FileReader{ .fd = fd }, dst, offset, scratch, &done);
+}
+
+/// Like `read`, but records the exact number of payload bytes copied into `dst` in `out_done`
+/// even when returning `error.FillShortRead` or `error.FillReadFailed`.
+pub fn readPartial(fd: std.c.fd_t, dst: []u8, offset: u64, scratch: []u8, out_done: *usize) !void {
+    try readWithPartial(FileReader{ .fd = fd }, dst, offset, scratch, out_done);
 }
 
 fn readWith(reader: anytype, dst: []u8, offset: u64, scratch: []u8) !void {
+    var done: usize = 0;
+    try readWithPartial(reader, dst, offset, scratch, &done);
+}
+
+fn readWithPartial(reader: anytype, dst: []u8, offset: u64, scratch: []u8, out_done: *usize) !void {
+    out_done.* = 0;
     if (dst.len == 0) return;
     _ = io_util.checkedOffT(offset, dst.len) orelse return error.FillReadFailed;
     const page = std.heap.pageSize();
     if (scratch.len < page or scratch.len % page != 0 or @intFromPtr(scratch.ptr) % page != 0) return error.FillReadFailed;
     var done: usize = 0;
+    errdefer out_done.* = done;
     while (done < dst.len) {
         const at = offset + done;
         const rest = dst[done..];
         if (at % page == 0 and @intFromPtr(rest.ptr) % page == 0 and rest.len >= page) {
-            const len = rest.len - rest.len % page;
+            const capped = @min(rest.len, max_pread_bytes);
+            const len = capped - capped % page;
             const n = try reader.pread(rest[0..len], at);
             if (n == 0) return error.FillShortRead;
             done += n;
@@ -53,13 +71,20 @@ fn readWith(reader: anytype, dst: []u8, offset: u64, scratch: []u8) !void {
         // whenever x <= scratch.len.
         const take = @min(rest.len, scratch.len - head);
         const span = std.mem.alignForward(usize, head + take, page);
-        const n = try reader.pread(scratch[0..span], at - head);
-        // EOF may truncate alignment padding, but must not truncate the requested payload.
-        if (n <= head) return error.FillShortRead;
-        const copied = @min(take, n - head);
+        const base_off = at - head;
+        // Loop if a non-EOF short read returns <= head bytes so we distinguish
+        // true EOF (n == 0) from short partial reads on FUSE/network filesystems.
+        var filled: usize = 0;
+        while (filled <= head) {
+            const n = try reader.pread(scratch[filled..span], base_off + filled);
+            if (n == 0) return error.FillShortRead;
+            filled += n;
+        }
+        const copied = @min(take, filled - head);
         @memcpy(rest[0..copied], scratch[head..][0..copied]);
         done += copied;
     }
+    out_done.* = done;
 }
 
 const CheckedReader = struct {
@@ -68,12 +93,16 @@ const CheckedReader = struct {
     direct_calls: usize = 0,
     destination: usize = 0,
     short_once: bool = false,
+    allow_unaligned_retry: bool = false,
 
     fn pread(self: *CheckedReader, dst: []u8, offset: u64) !usize {
         const page = std.heap.pageSize();
-        try std.testing.expectEqual(@as(usize, 0), @intFromPtr(dst.ptr) % page);
-        try std.testing.expectEqual(@as(u64, 0), offset % page);
-        try std.testing.expectEqual(@as(usize, 0), dst.len % page);
+        if (!self.allow_unaligned_retry) {
+            try std.testing.expectEqual(@as(usize, 0), @intFromPtr(dst.ptr) % page);
+            try std.testing.expectEqual(@as(u64, 0), offset % page);
+            try std.testing.expectEqual(@as(usize, 0), dst.len % page);
+        }
+        try std.testing.expect(dst.len <= max_pread_bytes);
         self.calls += 1;
         if (@intFromPtr(dst.ptr) == self.destination) self.direct_calls += 1;
         if (offset >= self.bytes.len) return 0;
@@ -138,6 +167,19 @@ test "uncached reads align every syscall and preserve unaligned payloads and EOF
     var short = CheckedReader{ .bytes = source, .short_once = true };
     try readWith(&short, backing[3..][0 .. page * 3], 13, scratch);
     try std.testing.expectEqualSlices(u8, source[13..][0 .. page * 3], backing[3..][0 .. page * 3]);
+
+    // Non-EOF short read returning fewer bytes than `head` (37 <= 50) must continue
+    // filling rather than falsely failing with FillShortRead.
+    var sub_head = CheckedReader{ .bytes = source, .short_once = true, .allow_unaligned_retry = true };
+    try readWith(&sub_head, backing[3..][0..100], 50, scratch);
+    try std.testing.expectEqualSlices(u8, source[50..][0..100], backing[3..][0..100]);
+
+    // Partial read before EOF reports exact payload bytes delivered in out_done.
+    var partial_done: usize = 0;
+    try std.testing.expectError(error.FillShortRead, readWithPartial(&short, backing[3..][0..64], source.len - 25, scratch, &partial_done));
+    try std.testing.expectEqual(@as(usize, 25), partial_done);
+    try std.testing.expectEqualSlices(u8, source[source.len - 25 ..], backing[3..][0..25]);
+
     try std.testing.expectError(error.FillShortRead, readWith(&short, backing[0..32], source.len - 31, scratch));
     try std.testing.expectError(error.FillReadFailed, readWith(&short, backing[0..32], std.math.maxInt(u64) - 4, scratch));
 }
@@ -176,6 +218,8 @@ test "uncached file reads preserve offsets across scratch windows and a partial 
     for (backing[3 + len ..]) |b| try t.expectEqual(@as(u8, 0xA5), b);
     try read(fd, backing[0..page], page, scratch);
     try t.expectEqualSlices(u8, source[page..][0..page], backing[0..page]);
-    try t.expectError(error.FillShortRead, read(fd, backing[0..38], source.len - 37, scratch));
+    var partial: usize = 0;
+    try t.expectError(error.FillShortRead, readPartial(fd, backing[0..38], source.len - 37, scratch, &partial));
+    try t.expectEqual(@as(usize, 37), partial);
     try t.expectError(error.FillReadFailed, read(-1, backing[0..page], 0, scratch));
 }

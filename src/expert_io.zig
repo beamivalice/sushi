@@ -499,10 +499,9 @@ pub const FillPool = struct {
     }
 
     /// Like `preadInto`, but when `scratch` is usable and the read is not already
-    /// page-aligned (offset AND buffer), payload windows go through the aligned
-    /// scratch so an `F_NOCACHE` fd never sees an unaligned pread. `done` counts
-    /// bytes delivered into `dst` (payload bytes, padding excluded) when scratch
-    /// is used; with empty scratch it is the raw byte count (legacy semantics).
+    /// page-aligned (offset AND buffer), routes through `uncached_read.readPartial`
+    /// so an `F_NOCACHE` fd never sees an unaligned pread. Always preserves the
+    /// exact delivered byte count on error and tolerates EOF past `required`.
     fn preadIntoScratch(fd: std.c.fd_t, dst: []u8, offset: u64, required: usize, scratch: []u8) ReadResult {
         const page = pageSize();
         const usable = scratch.len >= page and scratch.len % page == 0 and @intFromPtr(scratch.ptr) % page == 0;
@@ -514,7 +513,8 @@ pub const FillPool = struct {
             while (done < dst.len) {
                 const off = io_util.checkedOffT(offset, done) orelse
                     return .{ .done = done, .reason = if (done < required) .read_failed else null };
-                const got = std.c.pread(fd, dst[done..].ptr, dst.len - done, off);
+                const req_len = @min(dst.len - done, uncached_read.max_pread_bytes);
+                const got = std.c.pread(fd, dst[done..].ptr, req_len, off);
                 if (got < 0) {
                     if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
                     return .{ .done = done, .reason = if (done < required) .read_failed else null };
@@ -524,13 +524,19 @@ pub const FillPool = struct {
             }
             return .{ .done = done, .reason = null };
         }
-        // Aligned path: dst.len is the full window (head pad + payload + tail pad).
-        _ = io_util.checkedOffT(offset, required) orelse return .{ .done = 0, .reason = .read_failed };
-        uncached_read.read(fd, dst, offset, scratch) catch |e| {
+        // Unaligned read through aligned scratch: only `required` payload bytes are
+        // mandatory (trailing alignment padding in `dst[required..]` is never needed
+        // when `uncached_read` already handles page-rounded syscalls internally).
+        const target = dst[0..@min(dst.len, required)];
+        if (target.len > 0 and io_util.checkedOffT(offset, target.len) == null) {
+            return .{ .done = 0, .reason = .read_failed };
+        }
+        var done: usize = 0;
+        uncached_read.readPartial(fd, target, offset, scratch, &done) catch |e| {
             const reason: FailureReason = if (e == error.FillShortRead) .past_eof else .read_failed;
-            return .{ .done = 0, .reason = reason };
+            return .{ .done = done, .reason = if (done < required) reason else null };
         };
-        return .{ .done = dst.len, .reason = null };
+        return .{ .done = done, .reason = if (done < required) .past_eof else null };
     }
 
     fn runJob(self: *FillPool, worker: usize, files: []const std.c.fd_t, plan: *const FillPlan, index: usize) void {
@@ -571,7 +577,8 @@ pub const FillPool = struct {
         }
         const required = head + len;
         const started = std.Io.Timestamp.now(io, .boot);
-        const aligned_window = !job.direct and head != 0;
+        const page = pageSize();
+        const aligned_window = read_offset % @as(u64, @intCast(page)) == 0 and @intFromPtr(target.ptr) % page == 0;
         const result = if (aligned_window) preadInto(files[job.file], target, read_offset, required) else blk: {
             self.mu.lockUncancelable(io);
             const scr = self.scratchFor(worker);
@@ -1798,8 +1805,15 @@ pub const IoPool = struct {
             }
         }
         if (self.chunks.items.len == 0) return;
-        if (self.scratch.len == 0) {
-            self.scratch = try self.allocator.alignedAlloc(u8, .fromByteUnits(align_bytes), (self.max_threads + 1) * uncached_read.scratch_bytes);
+        const need_slots: usize = if (self.chunks.items.len == 1 or self.max_threads == 0)
+            1
+        else
+            @min(self.max_threads, self.chunks.items.len - 1) + 1;
+        const need_scratch_bytes = need_slots * uncached_read.scratch_bytes;
+        if (self.scratch.len < need_scratch_bytes) {
+            const next = try self.allocator.alignedAlloc(u8, .fromByteUnits(align_bytes), need_scratch_bytes);
+            if (self.scratch.len > 0) self.allocator.free(self.scratch);
+            self.scratch = next;
         }
 
         if (self.chunks.items.len > 1) {
@@ -2690,4 +2704,91 @@ test "L2+L5 differential parity: IoPool.readBatch coalesced strided reads and in
         .dst = dst,
         .validate = .fp8_codes,
     }}));
+}
+
+test "FillPool skips scratch on aligned direct/bounced jobs and preserves partial EOF attribution on bounce-cap fallback" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    const page = pageSize();
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    // File ends mid-page (2.5 pages) so bounce-cap overflow + EOF attribution can be tested directly.
+    const file_len = page * 2 + page / 2;
+    const data = try a.alloc(u8, file_len);
+    defer a.free(data);
+    for (data, 0..) |*b, i| b.* = @truncate((i * 131 + 17) & 0xff);
+    try tmp.dir.writeFile(io, .{ .sub_path = "fill_scratch.bin", .data = data });
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buf);
+    const path = try std.fmt.allocPrintSentinel(a, "{s}/fill_scratch.bin", .{dir_buf[0..dir_len]}, 0);
+    defer a.free(path);
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    try t.expect(fd >= 0);
+    defer _ = std.c.close(fd);
+    applyReadHints(fd);
+
+    // 1. Aligned direct and aligned bounced jobs never allocate worker scratch.
+    const aligned_dst = try a.alignedAlloc(u8, .fromByteUnits(align_bytes), page * 2);
+    defer a.free(aligned_dst);
+    const small_dst = try a.alloc(u8, 128);
+    defer a.free(small_dst);
+    {
+        const pool = try FillPool.create(a, .{ .threads = 1, .bounce_cap = page * 2, .coalesce_max = page * 2 });
+        defer pool.destroy();
+        const spans = [_]FillSpan{
+            .{ .file = 0, .offset = 0, .len = page * 2, .dst = aligned_dst.ptr },
+            .{ .file = 0, .offset = page, .len = small_dst.len, .dst = small_dst.ptr },
+        };
+        var plan = try FillPlan.init(a, &spans, .{ .coalesce_max = page * 2 });
+        defer plan.deinit(a);
+        try pool.fill(&.{fd}, &plan);
+        try t.expectEqualSlices(u8, data[0 .. page * 2], aligned_dst);
+        try t.expectEqualSlices(u8, data[page..][0..small_dst.len], small_dst);
+        try t.expectEqual(@as(usize, 0), pool.workers[0].scratch.len);
+    }
+
+    // 2. Bounce-cap overflow (unaligned offset + len == bounce_cap so page-rounded want > bounce_cap)
+    //    routes through worker scratch, delivers Span 0 cleanly, and blames Span 1 on .past_eof.
+    {
+        const pool = try FillPool.create(a, .{ .threads = 1, .bounce_cap = page, .coalesce_max = page });
+        defer pool.destroy();
+        const s0_len = page / 2;
+        const s1_len = page - s0_len;
+        const off0: u64 = page * 2 - 64; // unaligned; Span 0 fits before EOF, Span 1 crosses EOF
+        const dst0 = try a.alloc(u8, s0_len);
+        defer a.free(dst0);
+        const dst1 = try a.alloc(u8, s1_len);
+        defer a.free(dst1);
+        @memset(dst0, 0xCC);
+        @memset(dst1, 0xDD);
+        const spans = [_]FillSpan{
+            .{ .file = 0, .offset = off0, .len = s0_len, .dst = dst0.ptr },
+            .{ .file = 0, .offset = off0 + s0_len, .len = s1_len, .dst = dst1.ptr },
+        };
+        var plan = try FillPlan.init(a, &spans, .{ .coalesce_max = page });
+        defer plan.deinit(a);
+        try t.expectEqual(@as(usize, 1), plan.jobs.len);
+        try t.expectError(error.FillShortRead, pool.fill(&.{fd}, &plan));
+        try t.expect(pool.workers[0].scratch.len >= page);
+        try t.expectEqualSlices(u8, data[@intCast(off0)..][0..s0_len], dst0);
+        const fail = pool.lastFailure().?;
+        try t.expectEqual(FailureReason.past_eof, fail.reason);
+        try t.expectEqual(@as(usize, 1), fail.span);
+    }
+
+    // 3. preadIntoScratch with required < dst.len succeeds when EOF falls in trailing padding.
+    {
+        const scratch = try a.alignedAlloc(u8, .fromByteUnits(align_bytes), page * 2);
+        defer a.free(scratch);
+        const buf = try a.alloc(u8, page);
+        defer a.free(buf);
+        const req_len: usize = 64;
+        const off = file_len - req_len; // unaligned offset, exactly req_len bytes before EOF
+        const res = FillPool.preadIntoScratch(fd, buf, off, req_len, scratch);
+        try t.expectEqual(@as(?FailureReason, null), res.reason);
+        try t.expectEqual(req_len, res.done);
+        try t.expectEqualSlices(u8, data[off..][0..req_len], buf[0..req_len]);
+    }
 }
