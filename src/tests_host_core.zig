@@ -58,6 +58,14 @@ test {
     _ = @import("kv_disk_types.zig");
     _ = @import("kv_disk_writer.zig");
     _ = @import("disk_write_stats.zig");
+    _ = @import("kv_offload/mod.zig");
+    _ = @import("kv_offload/types.zig");
+    _ = @import("kv_offload/pool.zig");
+    _ = @import("kv_offload/store.zig");
+    _ = @import("kv_offload/io_engine.zig");
+    _ = @import("kv_offload/window.zig");
+    _ = @import("kv_offload/warmup.zig");
+    _ = @import("ssd_io_governor.zig");
     _ = @import("prefix/store_test.zig");
     _ = @import("fd_limits.zig");
     _ = @import("xxh3.zig");

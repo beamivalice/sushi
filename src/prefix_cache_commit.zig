@@ -1540,6 +1540,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
         /// persistence, where RAM-retained entries stay dirty in RAM until eviction, idle, or shutdown.
         pub fn capturesLiveForDisk(self: *const HotPrefixCache) bool {
             const d = if (self.disk) |*dd| dd else return false;
+            if (d.kvp_required) return true;
             if (self.lazyDiskPersist()) return false;
             return self.ssd_first or d.writer != null;
         }
@@ -1646,7 +1647,8 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 self.disk_dirty = false;
             };
 
-            if (!self.ram_enabled or (tier_rows.disk != null and new_rows == null)) {
+            const kvp_disk_only = if (self.disk) |*d| d.kvp_required else false;
+            if (!self.ram_enabled or kvp_disk_only or (tier_rows.disk != null and new_rows == null)) {
                 self.disk_only_written_id = null;
                 self.disk_only_written_seq = 0;
                 if (ssm_cps) |cps| {

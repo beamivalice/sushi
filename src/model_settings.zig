@@ -14,6 +14,7 @@ const settings_schema = @import("settings_schema.zig");
 const sched_policy = @import("sched_policy.zig");
 const loop_spec = @import("loop_spec.zig");
 const script_ban = @import("text/script_ban.zig");
+const kv_offload_types = @import("kv_offload/types.zig");
 
 const Source = setting_source.Source;
 
@@ -1323,6 +1324,10 @@ pub const Server = struct {
     hf_cache: ?bool = null,
     /// Output script suppression mode (`off` | `cjk`); null = off.
     ban_script: ?script_ban.Script = null,
+    /// SSD KV-offload mode (`off` | `on`); null = `off`.
+    kv_offload: ?kv_offload_types.Mode = null,
+    /// Absolute directory that holds the KV-offload `kvp/` sidecars; null = under the prefix-cache disk dir.
+    kv_offload_dir: ?[]const u8 = null,
     /// MCP Board settings (`server.board.*`).
     board: Board = .{},
 };
@@ -1330,6 +1335,16 @@ pub const Server = struct {
 /// Output script suppression: `--ban-script` > `server.ban_script` > `off`.
 pub fn banScript(flag: ?script_ban.Script, file: ?script_ban.Script) setting_source.Setting(script_ban.Script) {
     return setting_source.resolve(script_ban.Script, flag, file, .off);
+}
+
+/// SSD KV-offload mode: `--kv-offload` > `server.kv_offload` > `off`.
+pub fn kvOffloadMode(flag: ?kv_offload_types.Mode, file: ?kv_offload_types.Mode) setting_source.Setting(kv_offload_types.Mode) {
+    return setting_source.resolve(kv_offload_types.Mode, flag, file, .off);
+}
+
+/// The resolved offload `Config` handed to billing/load (`dir` borrows from the arguments).
+pub fn kvOffloadConfig(mode: kv_offload_types.Mode, dir: ?[]const u8) kv_offload_types.Config {
+    return .{ .mode = mode, .dir = dir };
 }
 
 /// An automatic network look is on unless `--no-update-check` or the file turns it off.
@@ -1375,6 +1390,10 @@ pub fn server(self: *const Settings) Server {
                     out.port = default_port.fromValue(val);
                 } else if (comptime std.mem.eql(u8, spec.name, "ban_script")) {
                     if (val == .string) out.ban_script = script_ban.Script.parse(val.string);
+                } else if (comptime std.mem.eql(u8, spec.name, "kv_offload")) {
+                    if (val == .string) out.kv_offload = settings_schema.parseKvOffloadMode(val.string);
+                } else if (comptime std.mem.eql(u8, spec.name, "kv_offload_dir")) {
+                    if (val == .string and std.fs.path.isAbsolute(val.string)) out.kv_offload_dir = val.string;
                 } else if (comptime FieldT == ?bool) {
                     if (val == .bool) @field(out, fname) = val.bool;
                 } else {
@@ -1511,6 +1530,8 @@ pub const LaunchLocks = struct {
     max_concurrent: Lock = .{},
     hf_cache: Lock = .{},
     ban_script: Lock = .{},
+    kv_offload: Lock = .{},
+    kv_offload_dir: Lock = .{},
     fast_model: Lock = .{},
     mcp_root: Lock = .{},
 
@@ -2405,6 +2426,43 @@ test "model_settings: ban_script defaults off, honors file setting, validates ch
     try validate(spec, .{ .string = "cjk" });
     try t.expectError(error.InvalidSetting, validate(spec, .{ .string = "latin" }));
     try t.expectError(error.InvalidSetting, validate(spec, .{ .bool = true }));
+}
+
+test "model_settings: kv_offload keys default to off/unset, honor the file, validate, and flags outrank the file" {
+    const t = std.testing;
+    try t.expectEqual(kv_offload_types.Mode.off, kvOffloadMode(null, null).value);
+    try t.expectEqual(Source.default, kvOffloadMode(null, null).source);
+    try t.expectEqual(kv_offload_types.Mode.on, kvOffloadMode(null, .on).value);
+    try t.expectEqual(Source.model_settings, kvOffloadMode(null, .on).source);
+    try t.expectEqual(kv_offload_types.Mode.off, kvOffloadMode(.off, .on).value);
+    try t.expectEqual(Source.flag, kvOffloadMode(.off, .on).source);
+    const cfg = kvOffloadConfig(.on, "/x");
+    try t.expectEqual(kv_offload_types.Mode.on, cfg.mode);
+    try t.expectEqualStrings("/x", cfg.dir.?);
+
+    var s = try parse(t.allocator, "{\"server\":{\"kv_offload\":\"on\",\"kv_offload_dir\":\"/var/kv\"}}");
+    defer s.deinit();
+    try t.expectEqual(@as(?kv_offload_types.Mode, .on), server(&s).kv_offload);
+    try t.expectEqualStrings("/var/kv", server(&s).kv_offload_dir.?);
+
+    var bad = try parse(t.allocator, "{\"server\":{\"kv_offload\":\"maybe\",\"kv_offload_dir\":\"relative\"}}");
+    defer bad.deinit();
+    try t.expectEqual(@as(?kv_offload_types.Mode, null), server(&bad).kv_offload);
+    try t.expectEqual(@as(?[]const u8, null), server(&bad).kv_offload_dir);
+    // `auto` and the removed pool-size key are not settings any more.
+    var gone = try parse(t.allocator, "{\"server\":{\"kv_offload\":\"auto\",\"kv_offload_ram_gb\":4}}");
+    defer gone.deinit();
+    try t.expectEqual(@as(?kv_offload_types.Mode, null), server(&gone).kv_offload);
+    try t.expect(findKey(&server_keys, "kv_offload_ram_gb") == null);
+
+    const mode_spec = findKey(&server_keys, "kv_offload").?;
+    for ([_][]const u8{ "off", "on" }) |w| try validate(mode_spec, .{ .string = w });
+    try t.expectError(error.InvalidSetting, validate(mode_spec, .{ .string = "auto" }));
+    try t.expectError(error.InvalidSetting, validate(mode_spec, .{ .string = "maybe" }));
+    try t.expectError(error.InvalidSetting, validate(mode_spec, .{ .bool = true }));
+    const dir_spec = findKey(&server_keys, "kv_offload_dir").?;
+    try validate(dir_spec, .{ .string = "/var/kv" });
+    try t.expectError(error.InvalidSetting, validate(dir_spec, .{ .string = "relative/kv" }));
 }
 
 test "model_settings: memory_budget_gb accepts 1-decimal-digit GiB and is mutually exclusive with ssd_budget_gb" {

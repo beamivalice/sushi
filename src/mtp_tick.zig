@@ -1358,10 +1358,30 @@ fn cacheCostFormat(config: trunk.KVQuantConfig) u64 {
     return (@as(u64, config.group_size) << 16) | (@as(u64, config.bits) << 8) | @backingInt(config.scheme);
 }
 
+/// Returns whether any active arch KV-offload runtime flagged the just-finished decode round
+/// as a cold-warmup P0-miss outlier (so `observeGroupRound` skips folding that outlier wall
+/// time into `mtp_group_cost`). Zero-cost nullable pointer check when offload is inactive.
+fn consumeKvOffloadColdRound(s: *arch_state.State) bool {
+    var cold = false;
+    inline for (std.enums.values(registry.Tag)) |t| {
+        const field = &@field(s, @tagName(t));
+        const F = @TypeOf(field.*);
+        if (comptime F != void and @hasField(F, "kv_offload")) {
+            if (field.kv_offload) |rt| {
+                if (comptime @hasDecl(@TypeOf(rt.*), "consumeColdRoundFlag")) {
+                    if (rt.consumeColdRoundFlag()) cold = true;
+                }
+            }
+        }
+    }
+    return cold;
+}
+
 /// One wall for the group grid: from the tick's first round-begin to its last publish.
 /// Both group sites hand their tick stopwatch here rather than starting one of their own.
 fn observeGroupRound(live: []*Slot, states: []const mtp_round.MtpRoundState, expected: usize, tick_sw: *io_util.Stopwatch, head_calls_before: u64) void {
     const xfm = arch_handle.trunk(live[0].model.handle orelse return);
+    const offload_cold = consumeKvOffloadColdRound(&xfm.arch_state);
     if (live.len > group_cost_mod.MAX_GROUP_ROWS) return;
     var price_transition = false;
     for (live, states) |slot, st| {
@@ -1386,7 +1406,7 @@ fn observeGroupRound(live: []*Slot, states: []const mtp_round.MtpRoundState, exp
         published[i] = slot.state == .decoding and !slot.cancelled.load(.acquire);
     }
     if (!groupCostSampleComplete(expected, emitted[0..live.len], published[0..live.len])) return;
-    if (price_transition) return;
+    if (price_transition or offload_cold) return;
     var key = group_cost_mod.GroupShape{
         .n = @intCast(live.len),
         .kv_format = cacheCostFormat(live[0].cache.config),

@@ -14,8 +14,139 @@ const engram = @import("../engram_store.zig");
 const pool_class = @import("../tensor/pool_class.zig");
 const sched = @import("../arch/sched.zig");
 const Room = @import("../kv_cache.zig").Room;
+const kv_offload_types = @import("../kv_offload/types.zig");
+const dsv41_slab_layout = @import("dsv41_slab_layout.zig");
 
 pub const Terms = ledger.RequestTerms;
+
+/// Pinned tail slabs kept in-pool per offloaded `(req_slot, kv_source)` layer.
+pub const offload_pinned_tail_slabs: u8 = 3;
+/// Resolution windows pinned per offloaded layer (`PageGeometry.max_pinned_windows`).
+pub const offload_max_pinned_windows: u16 = 2;
+
+/// Number of `isKvSource` compressed stores (`ls.comp`) offloaded to the slab pool.
+pub fn kvSourceCount(c: *const dsv41_config.Config) u16 {
+    var n: u16 = 0;
+    for (0..c.layers) |l| {
+        if (c.isKvSource(l)) n += 1;
+    }
+    return n;
+}
+
+/// RAM-resident index-key bytes/token: only `isOwner` layers grow `idx_k` in RAM under offload
+/// (dense-scanned every decode step, never offloaded). Mirrors `Config.stateBytesPerToken`'s
+/// index term (`indexRowBytes = width/2 + width/32` per `ratio` tokens).
+pub fn indexBytesPerToken(c: *const dsv41_config.Config) u64 {
+    var raw: u64 = 0;
+    for (0..c.layers) |l| {
+        if (!c.isOwner(l)) continue;
+        const r: u64 = @max(c.ratios[l], 1);
+        raw += (c.index_head_dim / 2 + c.index_head_dim / 32) / r;
+    }
+    return raw;
+}
+
+/// Per-token RAM rate while SSD offload is active: resident `idx_k` + the 4 B/page-index term.
+pub fn offloadedBytesPerToken(c: *const dsv41_config.Config) u64 {
+    const g = pageGeometryFor(c);
+    if (g.offloaded_layers == 0) return c.stateBytesPerToken();
+    return indexBytesPerToken(c) + g.page_index_bytes_per_token;
+}
+
+/// Active-tail pool bytes one request pins per offloaded layer (billed in `fixed`, not per-token).
+fn activeTailBytes(c: *const dsv41_config.Config) u64 {
+    const g = pageGeometryFor(c);
+    return @as(u64, g.offloaded_layers) * g.pinned_tail_slabs_per_layer * g.page_bytes;
+}
+
+/// `indexRowBytes` twin for the offloaded reserved/growth math below (pool-classed on engine).
+fn offloadPackedStoreBytes(rows: u64, width: u32) u64 {
+    return pool_class.poolBytes(@intCast(rows * (width / 2))) + pool_class.poolBytes(@intCast(rows * (width / 32)));
+}
+
+/// Row-store bytes a request ending at `end` reserves in RAM while offload is active: only the
+/// `isOwner` `idx_k` stores (the `ls.comp` stores live in the slab pool, billed on `kv_slab`).
+fn offloadStateReservedBytes(c: *const dsv41_config.Config, engine: bool, end: u64) u64 {
+    var bytes: u64 = 0;
+    for (0..c.layers) |l| {
+        if (!c.isOwner(l)) continue;
+        const rows = c.storeRows(l, end);
+        bytes += if (engine) offloadPackedStoreBytes(rows, c.index_head_dim) else rows * (c.index_head_dim / 2 + c.index_head_dim / 32);
+    }
+    return bytes;
+}
+
+fn offloadActive(config: *const model_mod.ModelConfig, c: *const dsv41_config.Config) bool {
+    return config.kv_offload_active and pageGeometryFor(c).offloaded_layers > 0;
+}
+
+/// DS4.1 slab page geometry for the SSD offload core: 16 KiB pages of 56 compressed rows
+/// (`head_dim=512, group=16`), one window = `index_topk` unique pages per offloaded layer.
+pub fn pageGeometryFor(c: *const dsv41_config.Config) kv_offload_types.PageGeometry {
+    const n_src = kvSourceCount(c);
+    if (n_src == 0 or c.index_topk == 0) return .{};
+    const layout = dsv41_slab_layout.SlabLayout.init(c.head_dim, 16) catch return .{};
+    const offloaded: u32 = n_src;
+    return .{
+        .page_bytes = layout.page_bytes,
+        .page_tokens = @intCast(layout.rows_per_slab),
+        .offloaded_layers = @intCast(offloaded),
+        .pinned_tail_slabs_per_layer = offload_pinned_tail_slabs,
+        .max_unique_pages_per_window = c.index_topk,
+        .max_pinned_windows = offload_max_pinned_windows,
+        .page_index_bytes_per_token = @intCast(std.math.divCeil(u32, offloaded * @sizeOf(u32), layout.rows_per_slab) catch unreachable),
+        .summary_bytes_per_token = @intCast(indexBytesPerToken(c)),
+    };
+}
+
+/// Minimum `slab_pool` bytes to statically admit `conc` requests without evictor deadlock.
+pub fn offloadRequiredPoolBytes(c: *const dsv41_config.Config, conc: u32, lru_headroom_slabs: u32) u64 {
+    const g = pageGeometryFor(c);
+    if (g.offloaded_layers == 0) return 0;
+    return g.requiredSlabs(@max(conc, 1), lru_headroom_slabs) *| g.page_bytes;
+}
+
+/// Largest concurrency statically admitted by `pool_bytes` of slab pool.
+pub fn offloadAdmittedConcurrency(c: *const dsv41_config.Config, pool_bytes: u64, max_conc: u32, lru_headroom_slabs: u32) u32 {
+    const g = pageGeometryFor(c);
+    if (g.offloaded_layers == 0) return 0;
+    return kv_offload_types.HostPlan.compute(g, pool_bytes, max_conc, lru_headroom_slabs).admitted_c;
+}
+
+/// Host-tier MLX-free KV-offload hook re-exported by `src/dsv41/arch.zig` for `src/arch/kv_offload.zig`.
+pub const kv_offload = struct {
+    pub const policy: kv_offload_types.Policy = .host_predictive_exact;
+
+    pub fn pageGeometry(config: *const model_mod.ModelConfig, kv_bits: u8) kv_offload_types.PageGeometry {
+        _ = kv_bits;
+        const c = config.dsv41 orelse return .{};
+        return pageGeometryFor(&c);
+    }
+
+    /// Exact worst-case `.kvp` bytes for one DeepSeek-V4.1 slot at `ctx_tokens`: sums every `isKvSource`
+    /// layer using its actual `ratios[li]` compression ratio and `56 rows / 16 KiB` slab layout.
+    pub fn spillBytesPerRequest(config: *const model_mod.ModelConfig, kv_bits: u8, ctx_tokens: u64) u64 {
+        _ = kv_bits;
+        if (ctx_tokens == 0) return 0;
+        const c = config.dsv41 orelse return 0;
+        if (c.index_topk == 0) return 0;
+        const layout = dsv41_slab_layout.SlabLayout.init(c.head_dim, 16) catch return 0;
+        const rps: u64 = layout.rows_per_slab;
+        if (rps == 0) return 0;
+        var total_pages: u64 = 0;
+        var n_src: u32 = 0;
+        for (0..c.layers) |li| {
+            if (!c.isKvSource(li)) continue;
+            n_src += 1;
+            const r: u64 = c.ratios[li];
+            if (r == 0) continue;
+            const rows: u64 = ctx_tokens / r;
+            if (rows > 0) total_pages +|= (rows +| (rps - 1)) / rps;
+        }
+        if (n_src == 0) return 0;
+        return kv_offload_types.kvp_header_bytes +| (total_pages *| @as(u64, layout.page_bytes));
+    }
+};
 
 comptime {
     std.debug.assert(dsv41_config.max_layers == @import("../kv_cache.zig").store_layers_max);
@@ -121,7 +252,8 @@ pub fn checkpointReserve(config: *const model_mod.ModelConfig, seq: u64, chunk: 
     const stride = bills_ledger.walkStride(config, base, chunk);
     if (stride == 0) return 0;
     const fixed = fixedWithLoop(config, &c);
-    const one = fixed +| seq *| c.stateBytesPerToken();
+    const per_tok = if (offloadActive(config, &c)) offloadedBytesPerToken(&c) else c.stateBytesPerToken();
+    const one = fixed +| seq *| per_tok;
     // SSD-first, a point the tier takes shares the request's rows and leaves RAM as the writer copies it: what is in
     // flight is the writer's bounded host buffer, and the fixed rings each point copies; the deepest few of those
     // stay in RAM as the next turn's rollback points (`dsv41_prefix.Live`).
@@ -142,7 +274,7 @@ pub fn requestBillWith(config: *const model_mod.ModelConfig, seq: u64, max_token
     const c = config.dsv41 orelse return null;
     // The row stores are made at the request's last row, so it holds them whole from its first chunk on.
     const engine = @import("../cooler_side.zig").onEngine(config);
-    const held = c.stateReservedBytes(engine, @as(u64, seq) +| max_tokens) +| fixedWithLoop(config, &c);
+    const held = (if (offloadActive(config, &c)) offloadStateReservedBytes(&c, engine, @as(u64, seq) +| max_tokens) else c.stateReservedBytes(engine, @as(u64, seq) +| max_tokens)) +| fixedWithLoop(config, &c) +| (if (offloadActive(config, &c)) activeTailBytes(&c) else 0);
     // The cap a forward runs under (`Config.forwardCap`) is its bill. The prefill's comes out of the decoder pools it
     // may release or already holds lent (`bills_policy.lendableBytes`, `dsv41_borrow`); a decode forward's never does, and the
     // last runs at the reply's end, its verify block past it. On MLX the decode pool is parked beside either. On a
@@ -209,7 +341,8 @@ pub fn commitBytes(config: *const model_mod.ModelConfig, prompt_len: usize, max_
     if (!@import("../cooler_side.zig").onEngine(config) or !c.widthExactLayout()) return null;
     const joins = config.expert_resident or (!sched.singleRequestStreamedOneRow(config) and sched.streamedRowsCap(c.experts, c.top_k, config.expert_cache_slots, 2) > 1);
     if (!joins) return null;
-    return c.stateReservedBytes(true, @as(u64, prompt_len) +| max_tokens) +| fixedWithLoop(config, &c);
+    const reserved = if (offloadActive(config, &c)) offloadStateReservedBytes(&c, true, @as(u64, prompt_len) +| max_tokens) else c.stateReservedBytes(true, @as(u64, prompt_len) +| max_tokens);
+    return reserved +| fixedWithLoop(config, &c) +| (if (offloadActive(config, &c)) activeTailBytes(&c) else 0);
 }
 
 pub fn transientReserve(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64, seq: u64) ?u64 {
@@ -234,11 +367,29 @@ fn boundEnd(room: Room) ?u64 {
 
 /// What a prefill chunk of `width` rows from `kv_len` adds to the cache on a Cooler load: the row stores its rows overflow,
 /// regrown from the rows each holds (`room.rows`) by the rule `Rows.append` grows them by. Not the KV cache's policy.
+/// Index-only twin of `Config.growRowStores` while offload is active: `ls.comp` growth lands in
+/// the slab pool (billed on `kv_slab`), only the resident `idx_k` stores regrow in RAM.
+fn offloadGrowRowStores(c: *const dsv41_config.Config, caps: *[dsv41_config.max_layers]u32, kv_len: u64, rows: u64, end: ?u64) u64 {
+    var bytes: u64 = 0;
+    for (0..c.layers) |l| {
+        if (!c.isOwner(l)) continue;
+        const r: u64 = @max(c.ratios[l], 1);
+        const used = kv_len / r;
+        const n = (kv_len +| rows) / r - used;
+        if (used + n <= caps[l]) continue;
+        const grown = dsv41_config.grownRows(caps[l], used, n, if (end) |e| c.storeRows(l, e) else 0);
+        caps[l] = @intCast(grown);
+        bytes += offloadPackedStoreBytes(grown, c.index_head_dim);
+    }
+    return bytes;
+}
+
 pub fn chunkGrowthBytes(config: *const model_mod.ModelConfig, kv_bits: u64, width: u64, kv_len: u64, room: Room) ?u64 {
     _ = kv_bits; // DeepSeek's row stores keep their own formats.
     const c = config.dsv41 orelse return null;
     if (!@import("../cooler_side.zig").onEngine(config)) return null;
     var caps = room.rows;
+    if (offloadActive(config, &c)) return offloadGrowRowStores(&c, &caps, kv_len, width, boundEnd(room));
     return c.growRowStores(&caps, kv_len, width, boundEnd(room));
 }
 
@@ -247,13 +398,18 @@ pub fn roomAfter(config: *const model_mod.ModelConfig, width: u64, kv_len: u64, 
     const c = config.dsv41 orelse return null;
     if (!@import("../cooler_side.zig").onEngine(config)) return null;
     var after = room;
-    _ = c.growRowStores(&after.rows, kv_len, width, boundEnd(room));
+    if (offloadActive(config, &c)) {
+        _ = offloadGrowRowStores(&c, &after.rows, kv_len, width, boundEnd(room));
+    } else {
+        _ = c.growRowStores(&after.rows, kv_len, width, boundEnd(room));
+    }
     return after;
 }
 
 pub fn sessionBytes(config: *const model_mod.ModelConfig, kv_bits: u64) ?u64 {
     _ = kv_bits;
     const c = config.dsv41 orelse return null;
+    if (offloadActive(config, &c)) return offloadedBytesPerToken(&c);
     return c.stateBytesPerToken();
 }
 
@@ -364,11 +520,13 @@ pub fn hotEntryCheckpointsKept(config: *const model_mod.ModelConfig, chunk: u64)
 pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64) ?Terms {
     _ = kv_bits;
     const c = config.dsv41 orelse return null;
-    const raw_rate = c.stateBytesPerToken();
+    const offloaded = offloadActive(config, &c);
+    const g = pageGeometryFor(&c);
+    const raw_rate = if (offloaded) indexBytesPerToken(&c) + g.page_index_bytes_per_token else c.stateBytesPerToken();
     const rate = raw_rate +| (std.math.divCeil(u64, raw_rate, pool_class.steps) catch unreachable);
     var store_bufs: u64 = 0;
     for (0..c.layers) |l| {
-        if (c.isKvSource(l)) store_bufs += 2;
+        if (!offloaded and c.isKvSource(l)) store_bufs += 2;
         if (c.isOwner(l)) store_bufs += 2;
     }
     const floors = store_bufs * pool_class.page_bytes +| rate *| dsv41_config.verify_rows;
@@ -424,9 +582,10 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
     const base = bills_policy.launchCheckpointStride(config);
     const stride: u64 = bills_ledger.walkStride(config, base, chunk);
     const copy_cap: u64 = if (stride == 0 or bills_policy.ramTierOn(config) or bills_policy.diskBytesFor(config) == 0) 0 else bills_server_state.disk_writer_permit_bytes;
+    const active_tail: u64 = if (offloaded) @as(u64, g.offloaded_layers) * g.pinned_tail_slabs_per_layer * g.page_bytes else 0;
     return .{
         .per_token = (1 +| ram_cps) *| rate,
-        .fixed = live_rings +| floors +| logits_fixed +| owners_fixed,
+        .fixed = live_rings +| floors +| logits_fixed +| owners_fixed +| active_tail,
         .points = points,
         .copy_cap = copy_cap,
     };

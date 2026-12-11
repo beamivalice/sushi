@@ -11,6 +11,9 @@ const dsv41_stream = @import("dsv41_stream.zig");
 const kernels = @import("dsv41_kernels.zig");
 const dsv41_borrow = @import("dsv41_borrow.zig");
 const dsv41_config = @import("dsv41_config.zig");
+const dsv41_offload = @import("dsv41_offload.zig");
+const dsv41_bill = @import("dsv41_bill.zig");
+const governor_mod = @import("../ssd_io_governor.zig");
 const dsv41_engram = @import("dsv41_engram.zig");
 const dsv41_loop = @import("dsv41_loop.zig");
 const dsv41_lora = @import("dsv41_lora.zig");
@@ -332,6 +335,41 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
         ds.experts = experts;
         mdl.experts = .{ .hook = experts.hook() };
         if (prefetchIgnoredLine(&config)) |line| log.info("{s}\n", .{line});
+    }
+    if (own_decode and config.kv_offload_active and config.kv_offload_slab_bytes > 0) {
+        const geom = dsv41_bill.pageGeometryFor(&mdl.cfg);
+        if (geom.offloaded_layers > 0 and geom.page_bytes > 0) {
+            const n_slabs: u32 = @intCast(config.kv_offload_slab_bytes / @as(u64, geom.page_bytes));
+            if (n_slabs > 0) {
+                const admitted_c = dsv41_bill.offloadAdmittedConcurrency(&mdl.cfg, config.kv_offload_slab_bytes, @max(config.max_concurrent, 1), 4);
+                const max_ctx: u64 = @max(@as(u64, config.contextCap()), @as(u64, mdl.cfg.max_pos));
+                const max_pages: u32 = @intCast(@max(@as(u64, 32768), (max_ctx + @as(u64, geom.page_tokens) - 1) / @as(u64, geom.page_tokens) + 64));
+                const io_ = std.Io.Threaded.global_single_threaded.io();
+                var override_buf: [std.fs.max_path_bytes]u8 = undefined;
+                var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+                const dir: []const u8 = @import("../disk_placement.zig").kvOffloadDir(@import("../server_state.zig").activeKvOffloadDir(io_, &override_buf), &dir_buf);
+                @import("../io_util.zig").makeDirPath(io_, dir) catch {};
+                const rt = try dsv41_offload.Runtime.create(allocator, .{
+                    .cfg = mdl.cfg,
+                    .geometry = geom,
+                    .n_slabs = n_slabs,
+                    .max_slots = @intCast(@min(@max(admitted_c, 1), dsv41_offload.max_slots_cap)),
+                    .max_pages = max_pages,
+                    .dir = dir,
+                    .max_window_rows = @intCast(@max(mdl.servedJoinedRows(), @as(usize, dsv41_config.ring_slack))),
+                    .gov = governor_mod.global(),
+                });
+                mdl.kv_offload = rt;
+                shell.config.kv_offload_active = true;
+                shell.config.kv_offload_slab_bytes = @as(u64, n_slabs) * @as(u64, geom.page_bytes);
+                var wsc = mdl.scope();
+                defer wsc.deinit();
+                try rt.warmKernels(&wsc, mdl.act);
+                log.info("[dsv41] kv_offload: {d} slabs ({d} MiB, {d} KV sources, {d} rows/slab, admitted_c={d}, max_pages={d})\n", .{
+                    n_slabs, shell.config.kv_offload_slab_bytes >> 20, geom.offloaded_layers, geom.page_tokens, admitted_c, max_pages,
+                });
+            }
+        }
     }
     if (own_decode) {
         // Commit and synchronously wire Metal residency sets for weights + resident/warmed expert slabs before returning.
@@ -2453,7 +2491,6 @@ test "dsv41 widthExact and copyArm gate early_exit_cos and pick_tolerance while 
 
 test "dsv41_bill: Cooler static-bill defaults to 8192 chunk, steps down 8192->4096->2048->1024->512, and honors explicit max" {
     const t = std.testing;
-    const dsv41_bill = @import("dsv41_bill.zig");
     const bills_ledger = @import("../billing/ledger_plan.zig");
     const bills_policy = @import("../billing/policy.zig");
     const bills_server_state = @import("../server_state.zig");

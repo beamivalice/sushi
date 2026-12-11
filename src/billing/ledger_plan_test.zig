@@ -399,3 +399,86 @@ test "bills_ledger: chooseLedgerPrefillChunk probes b.max first and skips b.min 
         try testing.expectEqualSlices(u32, &.{16384}, spy.calls[0..spy.n]);
     }
 }
+
+test "bills_ledger: chooseLedgerPrefillChunk deducts the kv_offload slab once and stays monotonic across the b.max-first and b.min probes" {
+    if (comptime !@hasField(arch_config.Tag, "dsv41")) return;
+    const saved_ctx = launch_state.server_config.max_context_size;
+    defer launch_state.server_config.max_context_size = saved_ctx;
+    launch_state.server_config.max_context_size = 0;
+
+    var cfg = model_mod.ModelConfig{
+        .model_type = "deepseek_v41",
+        .max_position_embeddings = 1_000_000,
+        .serve_defaults = .{ .context = 262_144 },
+        .max_concurrent = 1,
+        .dsv41 = .{
+            .layers = 32,
+            .heads = 16,
+            .head_dim = 128,
+            .rope_dim = 64,
+            .window = 4096,
+            .kv_sources = (@as(u64, 1) << 32) - 1,
+        },
+    };
+    cooler_side.forTest(&cfg, true);
+    defer cooler_side.forTest(&cfg, false);
+
+    const bills_policy = @import("policy.zig");
+    const kv = bills_policy.defaultKvBits(&cfg);
+    const bounds: ChunkBounds = .{ .min = 8192, .max = 16384 };
+    const t_max = ledger_plan.ledgerTermsAt(&cfg, kv, bounds.max).?;
+    const t_min = ledger_plan.ledgerTermsAt(&cfg, kv, bounds.min).?;
+    const auto_win = ledger_plan.ledgerAutoWindow(&cfg);
+
+    const Arena = struct {
+        calls: [64]u32 = undefined,
+        n: usize = 0,
+        fn arenaBytes(chunk: u32) u64 {
+            return (512 << 20) + @as(u64, chunk) * (128 << 10);
+        }
+        pub fn of(self: *@This(), chunk: u32) anyerror!u64 {
+            self.calls[self.n] = chunk;
+            self.n += 1;
+            return arenaBytes(chunk);
+        }
+    };
+
+    const slab: u64 = 3 << 30;
+    const lo = Arena.arenaBytes(8192) + t_min.at(1) -| 1;
+    const hi = Arena.arenaBytes(16384) + t_max.at(auto_win) + 1;
+    const steps: u64 = 96;
+    var prev: u32 = 0;
+    var i: u64 = 0;
+    while (i <= steps) : (i += 1) {
+        const room_with_slab = lo + (hi - lo) * i / steps + slab;
+        var spy_slab = Arena{};
+        var spy_plain = Arena{};
+        const with_slab = try ledger_plan.chooseLedgerPrefillChunk(&cfg, bounds, .{ .room = room_with_slab, .arena = &spy_slab, .kv_slab = slab });
+        const plain = try ledger_plan.chooseLedgerPrefillChunk(&cfg, bounds, .{ .room = room_with_slab - slab, .arena = &spy_plain });
+        // Deducting the slab is exactly a smaller room: same pick, same probe order (b.max first, then b.min).
+        try testing.expectEqual(std.meta.activeTag(plain), std.meta.activeTag(with_slab));
+        try testing.expectEqualSlices(u32, spy_plain.calls[0..spy_plain.n], spy_slab.calls[0..spy_slab.n]);
+        const chunk: u32 = switch (with_slab) {
+            .chunk => |c| c,
+            .refused => 0,
+        };
+        // Monotonic in room: a bigger room never picks a narrower chunk or flips back to a refusal.
+        try testing.expect(chunk >= prev);
+        prev = chunk;
+        // An un-deducted slab must never be mistaken for room: the same room with no slab deduction is no narrower.
+        var spy_free = Arena{};
+        const undeducted = try ledger_plan.chooseLedgerPrefillChunk(&cfg, bounds, .{ .room = room_with_slab, .arena = &spy_free });
+        const undeducted_chunk: u32 = switch (undeducted) {
+            .chunk => |c| c,
+            .refused => 0,
+        };
+        try testing.expect(undeducted_chunk >= chunk);
+    }
+    try testing.expectEqual(@as(u32, 16384), prev);
+
+    // A slab as large as the whole room leaves nothing: refused by name, never a panic on the underflow.
+    var spy_all = Arena{};
+    const all = try ledger_plan.chooseLedgerPrefillChunk(&cfg, bounds, .{ .room = slab, .arena = &spy_all, .kv_slab = slab * 2 });
+    try testing.expectEqual(ledger_plan.ContextSource.auto, all.refused.context);
+    try testing.expectEqual(@as(u64, 0), all.refused.free);
+}

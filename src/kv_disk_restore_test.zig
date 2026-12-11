@@ -2155,3 +2155,251 @@ test "C2: DiskTier restoreCheckpointIntoWithAlt accepts alternate cross-dspark l
     // Unrelated alt_n_layers (e.g. 8) still fails cleanly with DiskCacheSsmLayerMismatch.
     try testing.expectError(error.DiskCacheSsmLayerMismatch, tier.restoreCheckpointIntoWithAlt(&restored, 0, 512, 4, 8, s));
 }
+
+fn expectKvCachesBitExact(a: *const KVCache, b: *const KVCache, s: mlx.mlx_stream) !void {
+    const safetensors = @import("safetensors.zig");
+    try testing.expectEqual(a.step, b.step);
+    try testing.expectEqual(a.entries.len, b.entries.len);
+    const scope = if (mlx.engine.isStream(s)) mlx.engine.enter(s) else null;
+    defer if (scope) |sc| sc.end();
+
+    for (a.entries, b.entries) |*ea, *eb| {
+        try testing.expectEqual(ea.initialized, eb.initialized);
+        try testing.expectEqual(ea.offset, eb.offset);
+        if (!ea.initialized) continue;
+        const sa = [_]mlx.mlx_array{ ea.keys.array, ea.values.array, ea.keys_scales.array, ea.keys_biases.array, ea.values_scales.array, ea.values_biases.array };
+        const sb = [_]mlx.mlx_array{ eb.keys.array, eb.values.array, eb.keys_scales.array, eb.keys_biases.array, eb.values_scales.array, eb.values_biases.array };
+        const n_slots: usize = if (a.config.scheme == .off) 2 else 6;
+        for (sa[0..n_slots], sb[0..n_slots]) |arr_a, arr_b| {
+            try testing.expectEqual(mlx.mlx_array_dtype(arr_a), mlx.mlx_array_dtype(arr_b));
+            const shape_a = mlx.getShape(arr_a);
+            const shape_b = mlx.getShape(arr_b);
+            try testing.expectEqualSlices(c_int, shape_a, shape_b);
+            var ca = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ca);
+            var cb = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(cb);
+            try mlx.check(mlx.mlx_contiguous(&ca, arr_a, false, s));
+            try mlx.check(mlx.mlx_contiguous(&cb, arr_b, false, s));
+            try mlx.check(mlx.mlx_array_eval(ca));
+            try mlx.check(mlx.mlx_array_eval(cb));
+            const ba = safetensors.bytesOf(ca) orelse return error.TestExpectedEqual;
+            const bb = safetensors.bytesOf(cb) orelse return error.TestExpectedEqual;
+            try testing.expectEqualSlices(u8, ba, bb);
+        }
+    }
+}
+
+test "kv_disk_restore: parallel direct-pread matches sequential restore bit-for-bit across dense, quantized, partial-chunk, EMFILE fallback, and Cooler" {
+    try mlx.requireGpu();
+    const kv_disk_restore = @import("kv_disk_restore.zig");
+    const io = testing.io;
+    const s = mlx.gpuStream();
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    // 1. Dense multi-chunk (6 chunks x 128 = 768 tokens, 3 layers, 4 heads, dim 32).
+    {
+        var tier = try DiskTier.init(testing.allocator, io, base, "fp-par-dense", 0, 128);
+        defer tier.deinit();
+
+        var src = try KVCache.init(testing.allocator, 3);
+        defer src.deinit();
+        src.bound(768);
+        // Fill with distinct per-token, per-head values across 768 tokens.
+        for (0..3) |li| {
+            var k_vals = try testing.allocator.alloc(f32, 4 * 768 * 32);
+            defer testing.allocator.free(k_vals);
+            var v_vals = try testing.allocator.alloc(f32, 4 * 768 * 32);
+            defer testing.allocator.free(v_vals);
+            for (0..4) |h| {
+                for (0..768) |t| {
+                    for (0..32) |d| {
+                        const idx = (h * 768 + t) * 32 + d;
+                        k_vals[idx] = @floatFromInt(li * 100000 + h * 10000 + t * 32 + d);
+                        v_vals[idx] = -@as(f32, @floatFromInt(li * 50000 + h * 7000 + t * 17 + d + 1));
+                    }
+                }
+            }
+            const ka = try mlx.newData(k_vals.ptr, &.{ 1, 4, 768, 32 }, .float32);
+            defer _ = mlx.mlx_array_free(ka);
+            const va = try mlx.newData(v_vals.ptr, &.{ 1, 4, 768, 32 }, .float32);
+            defer _ = mlx.mlx_array_free(va);
+            var view = try src.update(@intCast(li), ka, va, s, 0);
+            view.deinit();
+        }
+        src.step = 768;
+        var tokens: [768]u32 = undefined;
+        for (&tokens, 0..) |*tk, i| tk.* = @intCast(100 + i);
+        _ = try tier.appendCommit(src.entries, src.step, src.config, &tokens, false, null, s);
+
+        // Full (768) and partial mid-chunk (600) restores: parallel vs sequential bit-exact parity.
+        for ([_]u32{ 768, 600 }) |limit| {
+            const waves_before = kv_disk_restore.parallel_restore_stats.waves.load(.monotonic);
+            const nocache_before = kv_disk_restore.parallel_restore_stats.nocache_fds.load(.monotonic);
+            const rdahead_before = kv_disk_restore.parallel_restore_stats.readahead_off_fds.load(.monotonic);
+
+            var par_cache = try KVCache.init(testing.allocator, 3);
+            defer par_cache.deinit();
+            kv_disk_restore.setForceSequentialForTest(false);
+            try tier.restorePrefixInto(&par_cache, 0, limit, s);
+
+            try testing.expectEqual(waves_before + 1, kv_disk_restore.parallel_restore_stats.waves.load(.monotonic));
+            try testing.expect(kv_disk_restore.parallel_restore_stats.nocache_fds.load(.monotonic) > nocache_before);
+            try testing.expect(kv_disk_restore.parallel_restore_stats.readahead_off_fds.load(.monotonic) > rdahead_before);
+
+            var seq_cache = try KVCache.init(testing.allocator, 3);
+            defer seq_cache.deinit();
+            kv_disk_restore.setForceSequentialForTest(true);
+            defer kv_disk_restore.setForceSequentialForTest(false);
+            try tier.restorePrefixInto(&seq_cache, 0, limit, s);
+
+            try expectKvCachesBitExact(&seq_cache, &par_cache, s);
+        }
+
+        // Synthetic EMFILE in parallel wave -> clean 1-FD sequential fallback with bit-exact output.
+        {
+            const emfile_before = kv_disk_restore.parallel_restore_stats.emfile_fallbacks.load(.monotonic);
+            var emfile_cache = try KVCache.init(testing.allocator, 3);
+            defer emfile_cache.deinit();
+            kv_disk_restore.setForceEmfileForTest(true);
+            defer kv_disk_restore.setForceEmfileForTest(false);
+            try tier.restorePrefixInto(&emfile_cache, 0, 600, s);
+            try testing.expectEqual(emfile_before + 1, kv_disk_restore.parallel_restore_stats.emfile_fallbacks.load(.monotonic));
+
+            var seq_cache = try KVCache.init(testing.allocator, 3);
+            defer seq_cache.deinit();
+            kv_disk_restore.setForceSequentialForTest(true);
+            defer kv_disk_restore.setForceSequentialForTest(false);
+            try tier.restorePrefixInto(&seq_cache, 0, 600, s);
+            try expectKvCachesBitExact(&seq_cache, &emfile_cache, s);
+        }
+
+        // Cooler stream: parallel direct-pread writes directly into Cooler Metal buffers bit-identically.
+        {
+            const was_enabled = mlx.engine.enabled;
+            mlx.engine.enable();
+            defer @import("test_support.zig").restoreEngine(was_enabled);
+            const cs = mlx.engine.stream();
+            const sc = mlx.engine.enter(cs);
+            defer sc.end();
+            tier.arrays_on = cs;
+            defer tier.arrays_on = null;
+
+            var par_cooler = try KVCache.init(testing.allocator, 3);
+            defer par_cooler.deinit();
+            kv_disk_restore.setForceSequentialForTest(false);
+            try tier.restorePrefixInto(&par_cooler, 0, 600, cs);
+            try testing.expect(mlx.engine.isOurs(par_cooler.entries[0].keys.array));
+
+            var seq_cooler = try KVCache.init(testing.allocator, 3);
+            defer seq_cooler.deinit();
+            kv_disk_restore.setForceSequentialForTest(true);
+            defer kv_disk_restore.setForceSequentialForTest(false);
+            try tier.restorePrefixInto(&seq_cooler, 0, 600, cs);
+
+            try expectKvCachesBitExact(&seq_cooler, &par_cooler, cs);
+        }
+    }
+
+    // 2. Quantized (q8: k, v, ks, kb, vs, vb) multi-chunk partial restore bit-exact parity.
+    {
+        const qcfg: kv_quant.KVQuantConfig = .{ .scheme = .affine, .bits = 8, .group_size = 64 };
+        var tier = try DiskTier.init(testing.allocator, io, base, "fp-par-quant", 0, 128);
+        defer tier.deinit();
+
+        var src = try KVCache.initWithConfig(testing.allocator, 2, qcfg);
+        defer src.deinit();
+        try fillCache(&src, s, 2, 512, 64, 2.5, .bfloat16);
+        var tokens: [512]u32 = undefined;
+        for (&tokens, 0..) |*tk, i| tk.* = @intCast(500 + i);
+        _ = try tier.appendCommit(src.entries, src.step, src.config, &tokens, false, null, s);
+
+        var par_q = try KVCache.initWithConfig(testing.allocator, 2, qcfg);
+        defer par_q.deinit();
+        kv_disk_restore.setForceSequentialForTest(false);
+        try tier.restorePrefixInto(&par_q, 0, 420, s);
+
+        var seq_q = try KVCache.initWithConfig(testing.allocator, 2, qcfg);
+        defer seq_q.deinit();
+        kv_disk_restore.setForceSequentialForTest(true);
+        defer kv_disk_restore.setForceSequentialForTest(false);
+        try tier.restorePrefixInto(&seq_q, 0, 420, s);
+
+        try expectKvCachesBitExact(&seq_q, &par_q, s);
+    }
+}
+
+test "kv_disk_restore: parallel direct-pread refuses symlinks via O_NOFOLLOW and detects Phase 2 bit-rot without mutating cache" {
+    try mlx.requireGpu();
+    const kv_disk_restore = @import("kv_disk_restore.zig");
+    const io = testing.io;
+    const s = mlx.gpuStream();
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    // 1. Phase 2 XXH3 bit-rot detection leaves target cache untouched.
+    {
+        var tier = try DiskTier.init(testing.allocator, io, base, "fp-par-rot", 0, 128);
+        defer tier.deinit();
+        var src = try KVCache.init(testing.allocator, 2);
+        defer src.deinit();
+        try fillCache(&src, s, 2, 512, 8, 1.0, .float32);
+        var tokens: [512]u32 = undefined;
+        for (&tokens, 0..) |*tk, i| tk.* = @intCast(700 + i);
+        _ = try tier.appendCommit(src.entries, src.step, src.config, &tokens, false, null, s);
+
+        const c2_path = try std.fmt.allocPrint(testing.allocator, "{s}/e{d}/c000002.safetensors", .{ tier.root, tier.entries.items[0].id });
+        defer testing.allocator.free(c2_path);
+        try kv_disk_fs.testFlipTensorByte(&tier.fs, c2_path);
+        kv_disk_fs.testClearVerified(&tier.fs);
+
+        var bad_cache = try KVCache.init(testing.allocator, 2);
+        defer bad_cache.deinit();
+        try testing.expectError(error.MlxError, tier.restorePrefixInto(&bad_cache, 0, 512, s));
+        try testing.expectEqual(@as(usize, 0), bad_cache.step);
+        try testing.expect(!bad_cache.entries[0].initialized);
+    }
+
+    // 2. O_NOFOLLOW symlink rejection on pack file and packs directory.
+    {
+        var tier = try DiskTier.init(testing.allocator, io, base, "fp-par-symlink", 0, 128);
+        defer tier.deinit();
+        var src = try KVCache.init(testing.allocator, 2);
+        defer src.deinit();
+        try fillCache(&src, s, 2, 512, 8, 1.0, .float32);
+        var tokens: [512]u32 = undefined;
+        for (&tokens, 0..) |*tk, i| tk.* = @intCast(900 + i);
+        _ = try tier.appendCommit(src.entries, src.step, src.config, &tokens, false, null, s);
+
+        // Replace `<root>/v/packs/0.pack` with a symlink to a real copy of its bytes.
+        var pdir = try tier.fs.vfs.vdir.openDir(io, "packs", .{ .follow_symlinks = false });
+        defer pdir.close(io);
+        try pdir.rename("0.pack", pdir, "0.pack.real", io);
+        try pdir.symLink(io, "0.pack.real", "0.pack", .{});
+
+        const rej_before = kv_disk_restore.parallel_restore_stats.symlink_rejections.load(.monotonic);
+        try testing.expectError(error.SymlinkRejected, kv_disk_restore.openPackNoFollowNoCache(tier.fs.vfs.vdir.handle, 0));
+        try testing.expectEqual(rej_before + 1, kv_disk_restore.parallel_restore_stats.symlink_rejections.load(.monotonic));
+
+        var sym_cache = try KVCache.init(testing.allocator, 2);
+        defer sym_cache.deinit();
+        try testing.expectError(error.MlxError, tier.restorePrefixInto(&sym_cache, 0, 512, s));
+        try testing.expectEqual(@as(usize, 0), sym_cache.step);
+        try testing.expect(!sym_cache.entries[0].initialized);
+        try testing.expect(kv_disk_restore.parallel_restore_stats.symlink_rejections.load(.monotonic) >= rej_before + 2);
+
+        // Also verify symlinked `packs/` directory is rejected via O_NOFOLLOW.
+        try tier.fs.vfs.vdir.rename("packs", tier.fs.vfs.vdir, "packs.real", io);
+        try tier.fs.vfs.vdir.symLink(io, "packs.real", "packs", .{ .is_directory = true });
+        const rej_dir = kv_disk_restore.parallel_restore_stats.symlink_rejections.load(.monotonic);
+        try testing.expectError(error.SymlinkRejected, kv_disk_restore.openPackNoFollowNoCache(tier.fs.vfs.vdir.handle, 0));
+        try testing.expectEqual(rej_dir + 1, kv_disk_restore.parallel_restore_stats.symlink_rejections.load(.monotonic));
+    }
+}

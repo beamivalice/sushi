@@ -525,6 +525,39 @@ pub const specs: []const KernelSpec = &.{
         },
     },
     .{
+        .name = "dsv41_append_comp_slab",
+        .header = "",
+        .source = if (custom.is_codegen) @embedFile("../kernels/dsv41/dsv41_append_comp_slab.metal") else "",
+        .inputs = &.{
+            .{ .name = "codes", .ty = fix(.uint8) },
+            .{ .name = "scales", .ty = fix(.uint8) },
+            .{ .name = "phys_pages", .ty = fix(.int32) },
+            .{ .name = "meta", .ty = fix(.int32) },
+        },
+        .outputs = &.{.{ .name = "slab_pool", .ty = fix(.uint8) }},
+        .params = &.{},
+    },
+    .{
+        .name = "dsv41_unpack_picks_slab",
+        .header = if (custom.is_codegen) qat.PACK_HEADER else "",
+        .source = if (custom.is_codegen) @embedFile("../kernels/dsv41/dsv41_unpack_picks_slab.metal") else "",
+        .inputs = &.{
+            .{ .name = "slab_pool", .ty = fix(.uint8) },
+            .{ .name = "lut", .ty = fix(.int32) },
+            .{ .name = "topk", .ty = fix(.int32) },
+            .{ .name = "meta", .ty = fix(.int32) },
+        },
+        .outputs = &.{
+            .{ .name = "y", .ty = par("T") },
+            .{ .name = "ids", .ty = fix(.int32) },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .fc_dtype, .dtypes = &bf_f32 },
+            .{ .name = "G", .kind = .fc_int },
+            .{ .name = "MODE", .kind = .fc_int },
+        },
+    },
+    .{
         .name = "dsv41_hc_split",
         .disambig = "4in",
         .source = qat.HC_SPLIT_SOURCE,

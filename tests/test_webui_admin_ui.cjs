@@ -69,6 +69,7 @@ function makeServer(opts = {}) {
       wired_margin_gib: { file: null, flag: null, default: 0, min: 0, max: 32, source: 'default', locked: false, applies: 'applies at once: the next request and the next load use it' },
       max_concurrent: { file: null, flag: null, default: 1, min: 1, max: 32, source: 'default', locked: false, applies: "applies to each model's next load; a model's own value outranks it" },
       ban_script: { file: null, flag: null, default: 'off', choices: ['off', 'cjk'], source: 'default', locked: false, applies: "applies at each model's next load" },
+      kv_offload: { file: null, flag: null, default: 'off', choices: ['off', 'on'], source: 'default', locked: false, applies: "applies at each model's next load; a running offload keeps its slab pool and directory" },
       max_request_mb: { file: null, default: 128, min: 1, max: 1024, source: 'default', locked: false, applies: 'applies at once to new requests; uploads already in progress keep their limit' },
     },
     cache: {
@@ -120,6 +121,17 @@ function makeServer(opts = {}) {
       case '/v1/prefix-cache': return route.fulfill(json(state.cache));
       case '/v1/prefix-cache/clear': {
         if (body.scope === 'namespace') { const n = state.cache.namespaces.find((x) => x.id === body.id); state.cache.namespaces = state.cache.namespaces.filter((x) => x !== n); return route.fulfill(json({ stale_namespaces_removed: 1, stale_freed_bytes: n.bytes, skipped_live_namespaces: 0, refused_symlinks: 0 })); }
+        if (body.scope === 'kvp') {
+          const freed = state.cache.namespaces.filter((n) => !n.held_by_other_process).reduce((a, n) => a + (n.kvp_bytes || 0), 0);
+          for (const n of state.cache.namespaces) {
+            if (n.held_by_other_process) continue;
+            n.bytes -= (n.kvp_bytes || 0);
+            n.kvp_bytes = 0;
+          }
+          state.cache.total_bytes -= freed;
+          state.cache.total_kvp_bytes = (state.cache.total_kvp_bytes || 0) - freed;
+          return route.fulfill(json({ freed_bytes: freed }));
+        }
         const freed = body.scope === 'stale' ? state.cache.namespaces.filter((n) => n.stale).reduce((a, n) => a + n.bytes, 0) : 123;
         if (body.scope === 'stale') state.cache.namespaces = state.cache.namespaces.filter((n) => !n.stale);
         return route.fulfill(json({ freed_bytes: freed }));
@@ -1485,6 +1497,37 @@ async function main() {
       assert.match(await page.textContent('.detail'), /41\.2 GiB/);
       assert.ok(server.count('/v1/prefix-cache', 'GET') >= 1);
     });
+    await scenario('KV-offload .kvp sidecars show in Settings and Models, and clear with scope kvp', { path: '/settings', setup: (s) => {
+      s.state.cache.namespaces[0].kvp_bytes = Math.round(3.5 * GiB);
+      s.state.cache.namespaces[1].kvp_bytes = Math.round(1.25 * GiB);
+      s.state.cache.total_kvp_bytes = Math.round(4.75 * GiB);
+    } }, async ({ page, server }) => {
+      await page.waitForSelector('#clearKvp:not([disabled])');
+      assert.match(await page.textContent('#cacheKv'), /KV-offload \(\.kvp\)/, 'Settings names the KV-offload footprint');
+      assert.match(await page.textContent('#cacheKv'), /4\.75 GiB across 2 caches/);
+      assert.match(await page.textContent('#cacheRows'), /3\.50 GiB \.kvp/, 'the per-cache size cell carries its .kvp footprint');
+      assert.match(await page.textContent('#clearKvp'), /Clear \.kvp sidecars \(4\.75 GiB\)/, 'the bulk button carries the clearable .kvp size');
+      await page.click('#clearKvp');
+      assert.equal(await page.evaluate(() => document.getElementById('confirmDialog').open), true);
+      assert.match(await page.textContent('#confirmDialog'), /Clear \.kvp sidecars\?/);
+      assert.match(await page.textContent('#confirmDialog'), /4\.75 GiB/);
+      await page.click('#confirmDialog button.danger-fill');
+      await page.waitForFunction(() => /Freed 4\.75 GiB/.test(document.getElementById('toastHost').textContent));
+      assert.deepEqual(server.calls.find((c) => c.path === '/v1/prefix-cache/clear').body, { scope: 'kvp' });
+      await settle(page, 12_000);
+      assert.equal(await page.isVisible('#clearKvp'), false, 'with 0 .kvp bytes left the button hides');
+      assert.equal(server.state.cache.total_kvp_bytes, 0);
+      assert.equal(server.state.cache.namespaces[0].kvp_bytes, 0);
+      assert.equal(server.state.cache.namespaces[1].kvp_bytes, 0);
+    });
+    await scenario('the Models Prompt Cache meter names the model\'s .kvp footprint', { path: '/models#Qwen-A', setup: (s) => {
+      s.state.cache.namespaces[0].kvp_bytes = Math.round(3.5 * GiB);
+      s.state.cache.total_kvp_bytes = Math.round(3.5 * GiB);
+    } }, async ({ page }) => {
+      await page.waitForSelector('.detail >> text=Clear this model', { timeout: 3000 });
+      assert.match(await page.textContent('.detail'), /3\.50 GiB \.kvp/, 'the Prompt Cache meter caption shows the .kvp footprint');
+      assert.match(await page.textContent('.domain-cache-box'), /entries · 3\.50 GiB \.kvp · last used/, 'the .kvp size sits between entries and last used');
+    });
     await scenario('About shows the version as soon as /props answers', { path: '/settings', setup: (s) => {
       s.state.hooks['/props'] = async () => { await new Promise((resolve) => { s.releaseProps = resolve; }); return null; };
     } }, async ({ page, server }) => {
@@ -2419,6 +2462,29 @@ async function main() {
       assert.equal(await page.isDisabled('.set[data-key="ban_script"] button[data-value="cjk"]'), true);
       assert.equal(await page.getAttribute('.set[data-key="ban_script"] button[data-value="cjk"]', 'aria-pressed'), 'true');
       assert.match(await page.textContent('.set[data-key="ban_script"] .help'), /--ban-script cjk/);
+    });
+    await scenario('SSD KV offload lives under Settings Advanced, saves on/off/default, and locks under --kv-offload', { path: '/settings' }, async ({ page, server }) => {
+      await page.waitForSelector('#aboutCard:not([hidden])');
+      assert.equal(await page.isVisible('#kvOffloadCard'), false, 'hidden in Compact mode');
+      await page.click('#modeToggle button[data-mode="advanced"]');
+      await page.waitForSelector('#kvOffloadCard:visible');
+      assert.equal(await page.isVisible('#secAdvanced'), true);
+      assert.equal(await page.getAttribute('.set[data-key="kv_offload"] button[data-value="null"]', 'aria-pressed'), 'true');
+      assert.equal(await page.isVisible('.set[data-key="kv_offload_ram_gb"]'), false, 'no pool-size setting');
+      await page.click('.set[data-key="kv_offload"] button[data-value="on"]');
+      await page.waitForFunction(() => document.querySelector('.set[data-key="kv_offload"] button[data-value="on"]')?.getAttribute('aria-pressed') === 'true');
+      assert.deepEqual(server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings').at(-1).body, { server: { kv_offload: 'on' } });
+      await page.click('.set[data-key="kv_offload"] button[data-value="null"]');
+      await page.waitForFunction(() => document.querySelector('.set[data-key="kv_offload"] button[data-value="null"]')?.getAttribute('aria-pressed') === 'true');
+      assert.deepEqual(server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings').at(-1).body, { server: { kv_offload: null } });
+    });
+    await scenario('--kv-offload launch flag locks SSD KV offload on Settings Advanced', { path: '/settings', open: { mode: 'advanced' }, setup: (s) => {
+      s.state.server.kv_offload = { file: null, flag: 'on', default: 'off', choices: ['off', 'on'], source: 'flag', locked: true, applies: 'set by --kv-offload* flags until a start without them' };
+    } }, async ({ page }) => {
+      await page.waitForSelector('#kvOffloadCard:visible');
+      assert.equal(await page.isDisabled('.set[data-key="kv_offload"] button[data-value="on"]'), true);
+      assert.equal(await page.getAttribute('.set[data-key="kv_offload"] button[data-value="on"]', 'aria-pressed'), 'true');
+      assert.match(await page.textContent('.set[data-key="kv_offload"] .help'), /--kv-offload on/);
     });
     await scenario('Looped reasoning section stays hidden for unsupported arches and shows inline download panel when supported without /loop', { path: '/models#Qwen-A', mode: 'advanced', setup: (s) => {
       s.state.models[0].loop = { supported: false, baked_available: false, active: false, depth: 1, trained_passes: 1, cd_omega: 0, cd_ref: 'prev', source: 'default' };

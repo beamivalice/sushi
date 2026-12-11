@@ -396,6 +396,8 @@ const prefix_hooks: prefix_ops.PrefixHooks = .{
     .close_request = PrefixBridge.closeRequest,
     .publish_model_reserved = PrefixBridge.publishModelReserved,
     .mark_live_unflushed = PrefixBridge.markLiveUnflushed,
+    .commit_kv_offload_sidecar = arch_prefix.commitKvOffloadSidecar,
+    .restore_kv_offload_sidecar = arch_prefix.restoreKvOffloadSidecar,
 };
 
 const PrefillBridge = struct {

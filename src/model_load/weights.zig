@@ -116,6 +116,7 @@ pub fn retryWiredPin() void {
     model_weights.retryUnpinned();
     expert_io.retryUnpinned();
     tensor_core.retryUnpinnedArenas();
+    tensor_core.retryUnpinnedExternalSlabs();
 }
 
 /// Emits the `--wired auto` degradation warning when any live resident memory remains unpinned.

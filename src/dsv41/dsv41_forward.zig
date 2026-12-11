@@ -1777,6 +1777,13 @@ pub fn abortVerifyReq(m: *Model, req: *Request) void {
             var sc = mdl.scope();
             defer sc.deinit();
             const end = ver.n0;
+            // Pre-pass: rewind SSD-offloaded layers before any `rows.used` moves, so a truncate
+            // failure aborts the restore cleanly into `resetState` (which resets the slot).
+            for (state.layers, 0..) |*ls, li| {
+                const r = mdl.ratio(li);
+                if (r == 0) continue;
+                if (ls.comp) |rows| try state.rollbackOffloadComp(&mdl.cfg, li, rows.used, ver.comp_used[li]);
+            }
             for (state.layers, 0..) |*ls, li| {
                 const r = mdl.ratio(li);
                 if (r == 0) continue;
@@ -1854,6 +1861,14 @@ pub fn finishVerifyJoined(m: *Model, reqs: []const *Request, accepteds: []const 
         const keep = accepted + 1;
         const end = v.n0 + keep;
         if (keep < v.rows) {
+            // Pre-pass: rewind SSD-offloaded layers before any `rows.used` moves, so a truncate
+            // failure leaves this request's verify snapshot intact for `abortVerifyReq` (which
+            // re-runs this same rewind and falls back to `resetState` on repeated failure).
+            for (st.layers, 0..) |*ls, li| {
+                const r = m.ratio(li);
+                if (r == 0) continue;
+                if (ls.comp) |rows| try st.rollbackOffloadComp(c, li, rows.used, v.comp_used[li] + (end / r - v.n0 / r));
+            }
             for (st.layers, 0..) |*ls, li| {
                 const r = m.ratio(li);
                 if (r == 0) continue;
@@ -1972,6 +1987,13 @@ pub fn finishVerify(m: *Model, accepted: usize) !void {
     defer sc.deinit();
     const end = v.n0 + keep;
     if (keep < v.rows) {
+        // Pre-pass: rewind SSD-offloaded layers before any `rows.used` moves, so a truncate
+        // failure propagates with every layer's `rows.used` untouched (caller drops/resets).
+        for (st.layers, 0..) |*ls, li| {
+            const r = m.ratio(li);
+            if (r == 0) continue;
+            if (ls.comp) |rows| try st.rollbackOffloadComp(&m.cfg, li, rows.used, v.comp_used[li] + (end / r - v.n0 / r));
+        }
         for (st.layers, 0..) |*ls, li| {
             const r = m.ratio(li);
             if (r == 0) continue;

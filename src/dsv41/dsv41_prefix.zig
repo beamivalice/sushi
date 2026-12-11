@@ -22,6 +22,7 @@ const prefix_arch = @import("../arch/prefix.zig");
 const prefix_controller = @import("../arch/prefix_controller.zig");
 const restore_dump = @import("../restore_dump.zig");
 const dsv41_state = @import("dsv41_state.zig");
+const dsv41_offload = @import("dsv41_offload.zig");
 const store = @import("dsv41_store.zig");
 const cfg_mod = @import("dsv41_config.zig");
 const live_points = @import("../live_points.zig");
@@ -644,12 +645,34 @@ pub fn setDiskGrownSpec(allocator: std.mem.Allocator, config: *const @import("..
     return setDiskGrownSpecWithExtra(allocator, config, disk, extra);
 }
 
+/// RAM-resident bytes/token an SSD entry's `g*.safetensors` grows by under KV-offload: only the
+/// owner layers' `idx_k` rows ride there; the KV-source `ls.comp` rows ride the `.kvp` sidecar.
+/// (`dsv41_bill.indexBytesPerToken` — inlined: `dsv41_bill` imports this file, so this file cannot
+/// import it back. The formula is `indexRowBytes(index_head_dim) / ratio` per owner layer.)
+fn offloadIndexBytesPerToken(c: *const cfg_mod.Config) u64 {
+    var raw: u64 = 0;
+    for (0..c.layers) |l| {
+        if (!c.isOwner(l)) continue;
+        const r: u64 = @max(c.ratios[l], 1);
+        raw += (c.index_head_dim / 2 + c.index_head_dim / 32) / r;
+    }
+    return raw;
+}
+
 /// `setDiskGrownSpec` with `extra_layers` pass window rings (0 extra when loop is off).
 pub fn setDiskGrownSpecWithExtra(allocator: std.mem.Allocator, config: *const @import("../model.zig").ModelConfig, disk: *kv_disk_cache.DiskTier, extra_layers: usize) !void {
     if (@import("../cooler_side.zig").onEngine(config)) disk.points_hold_state = true;
     const c = config.dsv41 orelse return;
     const divs = try rowDivisorsWithExtra(allocator, &c, config.drafterOn(), extra_layers);
     defer allocator.free(divs);
+    if (config.kv_offload_active) {
+        // Offloaded `ls.comp` rows live in the `.kvp` sidecar, not `g*.safetensors`: zero their
+        // divisors (only `idx_k` at 4*li+3 stays grown) and require the sidecar for a match.
+        disk.kvp_required = true;
+        for (0..c.layers) |li| divs[4 * li + 2] = 0;
+        try disk.setGrownSpec(row_span, divs, offloadIndexBytesPerToken(&c));
+        return;
+    }
     try disk.setGrownSpec(row_span, divs, c.stateBytesPerToken());
 }
 
@@ -739,7 +762,7 @@ pub fn diskLayoutKeyWithLoop(allocator: std.mem.Allocator, config: *const @impor
         pl.size
     else
         1;
-    const key = try layoutKeyWithLoop(allocator, config.drafterOn(), m.attn_nax, m.fused, m.dspark_exact, if (drop) |*d| d else null, @import("../expert_plan.zig").pick_tolerance, m.hc_mix_nax, config.effectiveExpertCacheBias(), tp_world_size, loop_key);
+    const key = try layoutKeyWithLoopOffload(allocator, config.drafterOn(), m.attn_nax, m.fused, m.dspark_exact, if (drop) |*d| d else null, @import("../expert_plan.zig").pick_tolerance, m.hc_mix_nax, config.effectiveExpertCacheBias(), tp_world_size, loop_key, m.kv_offload != null or config.kv_offload_active);
     if (m.token_map.len == 0) return key;
     defer allocator.free(key);
     return try std.fmt.allocPrint(allocator, "{s}-map{x:0>16}", .{ key, std.hash.XxHash64.hash(0, std.mem.sliceAsBytes(m.token_map)) });
@@ -758,6 +781,12 @@ pub fn layoutKey(allocator: std.mem.Allocator, dspark: bool, attn_nax: bool, fus
 
 /// `layoutKey` salted with `loop_key`. Bit-exact identical to `layoutKey` when `loop_key.depth <= 1 and loop_key.digest == 0`.
 pub fn layoutKeyWithLoop(allocator: std.mem.Allocator, dspark: bool, attn_nax: bool, fused: bool, dspark_exact: bool, drop: ?*const expert_usage.Drop, pick_tolerance: f32, hc_mix_nax: bool, cache_bias: f32, tp_world_size: u32, loop_key: LoopKey) ![]u8 {
+    return layoutKeyWithLoopOffload(allocator, dspark, attn_nax, fused, dspark_exact, drop, pick_tolerance, hc_mix_nax, cache_bias, tp_world_size, loop_key, false);
+}
+
+/// `layoutKeyWithLoop` salted with KV-offload state: an offloaded boot's compact rows live in slabs, so its
+/// prefix entries never collide with an all-RAM boot's (`-kvoff2`: `.kvp` sidecars, comp divisor 0).
+pub fn layoutKeyWithLoopOffload(allocator: std.mem.Allocator, dspark: bool, attn_nax: bool, fused: bool, dspark_exact: bool, drop: ?*const expert_usage.Drop, pick_tolerance: f32, hc_mix_nax: bool, cache_bias: f32, tp_world_size: u32, loop_key: LoopKey, kv_offload_on: bool) ![]u8 {
     var key = std.ArrayList(u8).empty;
     errdefer key.deinit(allocator);
     try key.appendSlice(allocator, namespaceTag(dspark));
@@ -769,6 +798,7 @@ pub fn layoutKeyWithLoop(allocator: std.mem.Allocator, dspark: bool, attn_nax: b
     if (pick_tolerance > 0) try key.print(allocator, "-pick{x:0>8}", .{@as(u32, @bitCast(pick_tolerance))});
     if (cache_bias > 0) try key.print(allocator, "-cbias{x:0>8}", .{@as(u32, @bitCast(cache_bias))});
     if (tp_world_size > 1) try key.print(allocator, "-tp{d}", .{tp_world_size});
+    if (kv_offload_on) try key.appendSlice(allocator, "-kvoff2");
     if (loop_key.active()) {
         try key.print(allocator, "-loop{x:0>16}-T{d}", .{ loop_key.digest, loop_key.depth });
         if (loop_key.cd_omega_bits != 0 or loop_key.cd_ref != 0) {
@@ -952,6 +982,43 @@ fn altSnapshotLayers(m: *const model.Model) ?usize {
     return 2 * store.slotCountWithExtra(&m.cfg, m.dspark == null, extra);
 }
 
+/// Per-KV-source row counts at `pos` tokens, ordinal-ordered for the offload runtime's `.kvp` calls.
+fn kvOffloadRowCounts(m: *const dsv41_model.Model, pos: usize, counts: *[dsv41_offload.max_kv_sources]usize) usize {
+    @memset(counts, 0);
+    var n_kv: usize = 0;
+    for (0..m.cfg.layers) |li| {
+        if (!m.cfg.isKvSource(li)) continue;
+        const ord = dsv41_offload.kvSourceOrdinal(&m.cfg, li) orelse continue;
+        const r = m.cfg.ratios[li];
+        counts[ord] = if (r > 0) pos / r else 0;
+        n_kv = @max(n_kv, @as(usize, ord) + 1);
+    }
+    return n_kv;
+}
+
+/// Snapshots the live state's offloaded `ls.comp` rows at `pos` into the entry's `.kvp` sidecar and
+/// registers it with the tier; a no-op without a KV-offload runtime/slot. Called after the entry's
+/// index record exists (`entry_id`), from write-through and live-flush completion.
+fn commitKvOffloadSidecar(m: *dsv41_model.Model, disk: *kv_disk_cache.DiskTier, entry_id: u64, pos: usize) void {
+    const rt = m.kv_offload orelse return;
+    const st = (model.currentState(m) catch return) orelse return;
+    const slot = st.offload_slot orelse return;
+    var row_counts: [dsv41_offload.max_kv_sources]usize = @splat(0);
+    const n_kv = kvOffloadRowCounts(m, pos, &row_counts);
+    if (n_kv == 0) return;
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const kvp_dir = disk.kvpDirPath(&dir_buf) catch return;
+    const wrote = rt.snapshotSlotToKvp(slot, kvp_dir, entry_id, row_counts[0..n_kv]) catch |err| {
+        log.warn("  [dsv41-prefix] .kvp sidecar e{d} snapshot failed: {s}\n", .{ entry_id, @errorName(err) });
+        return;
+    };
+    if (!wrote) return;
+    disk.adoptSealedKvp(entry_id, null, 0, 0) catch |err| {
+        log.warn("  [dsv41-prefix] .kvp sidecar e{d} adopt failed: {s}\n", .{ entry_id, @errorName(err) });
+        disk.dropUnadoptedKvp(entry_id);
+    };
+}
+
 /// Zero-pool Cooler SSD restore, its plan: `m`'s buffers readied for entry `idx`'s point at `pos` (`restoreBegin`)
 /// and the reads that fill them planned, each into the state's own bytes (`restoreDest`).
 fn planDiskInto(d: *kv_disk_cache.DiskTier, m: State, idx: usize, pos: u32, into: *Into) !*kv_disk_cache.DiskTier.PointJob {
@@ -997,7 +1064,7 @@ fn installDisk(d: *kv_disk_cache.DiskTier, m: State, target_cache: *KVCache, job
         }
     }
     if (st.extra_rings.len == 0) {
-        try dsv41_snapshot.restoreEnd(m, job.pos, ids, counts_buf[0..base_snap]);
+        try finishDiskRestore(d, m, job, ids, counts_buf[0..base_snap]);
         return;
     }
     const total = base_snap + st.restore_extra_counts.len;
@@ -1005,7 +1072,32 @@ fn installDisk(d: *kv_disk_cache.DiskTier, m: State, target_cache: *KVCache, job
     defer m.gpa.free(all_counts);
     @memcpy(all_counts[0..base_snap], counts_buf[0..base_snap]);
     @memcpy(all_counts[base_snap..], st.restore_extra_counts);
-    try dsv41_snapshot.restoreEnd(m, job.pos, ids, all_counts);
+    try finishDiskRestore(d, m, job, ids, all_counts);
+}
+
+/// `restoreEnd` over `counts`, then — under KV-offload — the comp rows, which live only in the
+/// entry's `.kvp` sidecar: restore them into the state's offload slot (`restoreEnd` already set
+/// `ls.comp.used`; a sidecar failure resets the state).
+fn finishDiskRestore(d: *kv_disk_cache.DiskTier, m: State, job: *kv_disk_cache.DiskTier.PointJob, ids: []const u32, counts: []const [2]usize) !void {
+    m.last_kvp_restored_entry = 0;
+    errdefer {
+        m.last_kvp_restored_entry = 0;
+        dsv41_model.resetState(m);
+    }
+    try dsv41_snapshot.restoreEnd(m, job.pos, ids, counts);
+    const rt = m.kv_offload orelse return;
+    var row_counts: [dsv41_offload.max_kv_sources]usize = @splat(0);
+    const n_kv = kvOffloadRowCounts(m, job.pos, &row_counts);
+    if (n_kv == 0) {
+        m.last_kvp_restored_entry = job.id;
+        return;
+    }
+    const st = try model.ensureState(m);
+    const slot = (try st.ensureOffloadSlot()) orelse return error.Dsv41OffloadNoSlot;
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const kvp_dir = try d.kvpDirPath(&dir_buf);
+    try rt.restoreSlotFromKvp(slot, kvp_dir, job.id, row_counts[0..n_kv]);
+    m.last_kvp_restored_entry = job.id;
 }
 
 /// Entry `idx`'s point at `pos` read whole into `m`'s state, which then stands at it.
@@ -1048,6 +1140,30 @@ pub fn restoreDisk(
 /// Installs the entry's checkpoint under `restore_cap` into the model; 0 when none serves.
 pub fn restoreEntry(self: *pc.HotPrefixCache, m: State, e: *pc.Entry, restore_cap: usize, prompt_ids: []const u32) !usize {
     return Ctrl.restoreEntry(self, m, e, restore_cap, prompt_ids);
+}
+
+/// DeepSeek-V4.1 restores its `.kvp` sidecar inline inside `finishDiskRestore` / `restoreDiskFallback`
+/// while the request seat is lent. `prefill_driver` calls this hook after `restore_end` (which unbinds
+/// `m` in joined-rows mode), so verify the inline-restore receipt recorded on `m` without calling
+/// `currentState(m)` post-unbind.
+pub fn restoreKvOffloadSidecar(
+    xfm: *transformer.Trunk,
+    _: *KVCache,
+    _: ?[]transformer.SSMCacheEntry,
+    _: ?*KVCache,
+    _: *kv_disk_cache.DiskTier,
+    entry_id: u64,
+    _: usize,
+    _: usize,
+    _: mlx.mlx_stream,
+) !bool {
+    const m = dsv41_state.modelOf(xfm) orelse return false;
+    if (m.kv_offload == null) return false;
+    const restored_id = m.last_kvp_restored_entry;
+    m.last_kvp_restored_entry = 0;
+    if (m.serves_rows) return entry_id != 0 and restored_id == entry_id;
+    const st = (try model.currentState(m)) orelse return false;
+    return st.offload_slot != null or (entry_id != 0 and restored_id == entry_id);
 }
 
 /// DeepSeek's write-through: the request's restore points on the tier's row-segment grid go to the SSD tier and every
@@ -1325,6 +1441,14 @@ const Adapter = struct {
         live_points.markOnDisk(live.points.items, disk, id);
     }
 
+    pub fn afterWriteThrough(disk: *kv_disk_cache.DiskTier, m: State, id: u64, pos: usize) void {
+        commitKvOffloadSidecar(m, disk, id, pos);
+    }
+
+    pub fn afterFlush(disk: *kv_disk_cache.DiskTier, m: State, f: prefix_controller.FlushResult) void {
+        if (f.id) |id| if (f.top > 0) commitKvOffloadSidecar(m, disk, id, f.top);
+    }
+
     pub fn logWriteThrough(prompt_len: usize, stage: live_points.Stage, w: prefix_controller.WrittenResult) void {
         // The prefill waits here while the writer's bounded buffer is full: the stall a slow SSD costs.
         log.info("[dsv41-prefix] restore points to SSD at {d}: {d:.2} GB staged, {s} held {d} ms\n", .{ prompt_len, @as(f64, @floatFromInt(w.bytes)) / 1e9, if (stage == .decode) "decode" else "prefill", w.elapsed_ns / std.time.ns_per_ms });
@@ -1418,6 +1542,64 @@ const Adapter = struct {
             latch.drop();
             return null;
         };
+        // KV-offload: the comp rows of this checkpoint live in the `.kvp` sidecar, not in the
+        // safetensors the fallback just installed (`restoreState` skipped them); pull them in now
+        // the state stands at the point. A failure leaves the state reset, as above.
+        m.last_kvp_restored_entry = 0;
+        if (m.kv_offload) |rt| blk: {
+            if (d.kvp_required) {
+                var row_counts: [dsv41_offload.max_kv_sources]usize = @splat(0);
+                const n_kv = kvOffloadRowCounts(m, cp_pos, &row_counts);
+                if (n_kv == 0) {
+                    m.last_kvp_restored_entry = entry_id;
+                    break :blk;
+                }
+                const st = model.ensureState(m) catch |err| {
+                    log.warn("  [disk-cache] DeepSeek .kvp not restored: {s} — falling back to RAM/cold path\n", .{@errorName(err)});
+                    target_cache.truncate(0, s) catch {};
+                    reset(m);
+                    latch.drop();
+                    return null;
+                };
+                const slot = (st.ensureOffloadSlot() catch |err| {
+                    log.warn("  [disk-cache] DeepSeek .kvp not restored: {s} — falling back to RAM/cold path\n", .{@errorName(err)});
+                    target_cache.truncate(0, s) catch {};
+                    reset(m);
+                    latch.drop();
+                    return null;
+                }) orelse {
+                    log.warn("  [disk-cache] DeepSeek .kvp not restored: no offload slot — falling back to RAM/cold path\n", .{});
+                    target_cache.truncate(0, s) catch {};
+                    reset(m);
+                    latch.drop();
+                    return null;
+                };
+                var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+                const kvp_dir = d.kvpDirPath(&dir_buf) catch |err| {
+                    log.warn("  [disk-cache] DeepSeek .kvp not restored: {s} — falling back to RAM/cold path\n", .{@errorName(err)});
+                    target_cache.truncate(0, s) catch {};
+                    reset(m);
+                    latch.drop();
+                    return null;
+                };
+                rt.restoreSlotFromKvp(slot, kvp_dir, entry_id, row_counts[0..n_kv]) catch |err| {
+                    log.warn("  [disk-cache] DeepSeek .kvp not restored: {s} — falling back to RAM/cold path\n", .{@errorName(err)});
+                    target_cache.truncate(0, s) catch {};
+                    reset(m);
+                    latch.drop();
+                    return null;
+                };
+                m.last_kvp_restored_entry = entry_id;
+            } else {
+                // Offload live but the tier was not told to require sidecars: the checkpoint's
+                // safetensors hold no comp rows, so forbid this fallback rather than install garbage.
+                log.warn("  [disk-cache] DeepSeek .kvp required but tier has no sidecar — falling back to RAM/cold path\n", .{});
+                target_cache.truncate(0, s) catch {};
+                reset(m);
+                latch.drop();
+                return null;
+            }
+        }
         hc.last_restored_disk_id = entry_id;
         restoredAt(m, cp.pos);
         if (liveFor(hc, m)) |live| {

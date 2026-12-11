@@ -1426,6 +1426,7 @@ var qsa_grants: [32]?QsaGrant = @splat(null);
 /// Every settled width forgotten, as a fresh process holds none: a test seam.
 pub fn forgetQsaGrants() void {
     qsa_grants = @splat(null);
+    qsa_slab_grants = @splat(null);
 }
 
 /// The simdgroups a split pass launches with: `key.nsgt`, or the widest its variant ran where the GPU grants fewer
@@ -1866,6 +1867,463 @@ pub fn splitKAttnBatchedDispatch(
     inputs_arr[2] = bst;
     inputs_arr[27] = meta_arr;
 
+    const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
+    defer _ = mlx.mlx_vector_array_free(inputs_vec);
+    var parts_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(parts_vec);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&parts_vec, kernel, inputs_vec, cfgs[0], s));
+    if (mlx.mlx_vector_array_size(parts_vec) != 2) return error.MetalKernelBadOutputCount;
+    var pacc = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pacc);
+    var pml = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pml);
+    try mlx.check(mlx.mlx_vector_array_get(&pacc, parts_vec, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&pml, parts_vec, 1));
+
+    const merge_in = [_]mlx.mlx_array{ pacc, pml };
+    const merge_vec = mlx.mlx_vector_array_new_data(&merge_in, merge_in.len);
+    defer _ = mlx.mlx_vector_array_free(merge_vec);
+    var outputs_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outputs_vec);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, merge_kernel, merge_vec, cfgs[1], s));
+    if (mlx.mlx_vector_array_size(outputs_vec) != 1) return error.MetalKernelBadOutputCount;
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, outputs_vec, 0));
+    return out;
+}
+
+/// Slab-backed counterpart to `QSA_ATTN_Q_SOURCE` (`sushi_attn_qsa256_qsplit_slab`):
+/// reads K/V straight from a flat `uint8` 16 KiB slab pool addressed by bit-packed
+/// `phys_blk = (slab_id << 4) | sub_blk` in `blocks` (historical selected blocks) and `tail_phys[s]`
+/// (each query's active incomplete tail block). `meta` is `[11]i32`:
+/// `[0]=logical_kL, [1]=n_slabs, [2]=page_bytes, [3]=blk_bytes, [4..9]=k_q..v_b, [10]=Hk`.
+/// Reuses `sushi_attn_qsa256_qmerge` identically for the reduction pass.
+pub const QSA_ATTN_Q_SLAB_SOURCE =
+    \\const int KC = DK / 8;
+    \\const int VC = DV / 8;
+    \\const int LDK = BK + 8;
+    \\const int LDV = DV + 8;
+    \\const int NT = 32 * NSGT;
+    \\const int KT = BK / 8;
+    \\#ifdef SUSHI_METALLIB
+    \\constexpr int KC_CAP = 32;
+    \\constexpr int VC_CAP = 32;
+    \\constexpr int KT_CAP = 4;
+    \\#else
+    \\constexpr int KC_CAP = DK / 8;
+    \\constexpr int VC_CAP = DV / 8;
+    \\constexpr int KT_CAP = BK / 8;
+    \\constexpr int KV_ELEMS = (DK * LDK > BK * (DV + 8)) ? DK * LDK : BK * (DV + 8);
+    \\#endif
+    \\const int NSPLIT = int(threadgroups_per_grid.z);
+    \\
+    \\const int qL = q_shape[2];
+    \\const int kL = meta[0];
+    \\const int n_slabs = meta[1];
+    \\const int page_bytes = meta[2];
+    \\const int blk_bytes = meta[3];
+    \\const int off_kq = meta[4], off_ks = meta[5], off_kb = meta[6];
+    \\const int off_vq = meta[7], off_vs = meta[8], off_vb = meta[9];
+    \\const int Hq = q_shape[1];
+    \\const int Hk = meta[10];
+    \\const int gqa = Hq / Hk;
+    \\const int KB = blocks_shape[2];
+    \\
+    \\const int s = int(threadgroup_position_in_grid.x);
+    \\const int hk = int(threadgroup_position_in_grid.y);
+    \\const int bb = 0;
+    \\const int jsp = int(threadgroup_position_in_grid.z);
+    \\const ushort lane = ushort(thread_index_in_simdgroup);
+    \\const ushort warp = ushort(simdgroup_index_in_threadgroup);
+    \\const int tix = int(thread_index_in_threadgroup);
+    \\
+    \\const float scale_log2e = scl[0] * 1.44269504088896340736f;
+    \\const int p = (kL - qL) + s;
+    \\const int complete = (p + 1) / RATIO;
+    \\const int count = metal::min(complete, KB);
+    \\const int sel_len = count * RATIO;
+    \\const int tail_start = complete * RATIO;
+    \\const int L = sel_len + (p + 1 - tail_start);
+    \\const int tiles = (L + BK - 1) / BK;
+    \\const int tiles_per = (tiles + NSPLIT - 1) / NSPLIT;
+    \\const int t_lo = jsp * tiles_per * BK;
+    \\const int t_hi = metal::min(L, t_lo + tiles_per * BK);
+    \\
+    \\const long block_base = (long)bb * blocks_strides[0] + (long)s * blocks_strides[1];
+    \\const int s_tail_phys = tail_phys[s];
+    \\const ulong k_q_row_bytes = QUANT ? ulong((DK * BITS) / 8) : ulong(DK * 2);
+    \\const ulong k_s_row_bytes = ulong((DK / GS) * 2);
+    \\const ulong v_q_row_bytes = QUANT ? ulong((DV * BITS) / 8) : ulong(DV * 2);
+    \\const ulong v_s_row_bytes = ulong((DV / GS) * 2);
+    \\
+    \\#ifdef SUSHI_METALLIB
+    \\threadgroup T KVs16[256 * 24];
+    \\threadgroup T KVs32[256 * 40];
+    \\threadgroup T* KVs = (BK <= 16) ? KVs16 : KVs32;
+    \\#else
+    \\threadgroup T KVs[KV_ELEMS];
+    \\#endif
+    \\threadgroup T* Ks = KVs;
+    \\threadgroup T* Vs = KVs;
+    \\
+    \\const short2 sc = sushi_coord(lane);
+    \\const short sn = sc.x;
+    \\const short sm = sc.y;
+    \\const short tm = 8 * short(warp);
+    \\const int Ks_off = sm * LDK + sn;
+    \\const int Vs_off = sm * LDV + sn;
+    \\const int row = tm + sm;
+    \\const bool row_ok = row < gqa;
+    \\const bool mma_sg = int(warp) < NSG;
+    \\
+    \\float2 Qfrag[KC_CAP];
+    \\if (row_ok) {
+    \\  const device T* Qrow = q + bb * q_strides[0] + (long)(hk * gqa + row) * q_strides[1] + (long)s * q_strides[2];
+    \\  #pragma clang loop unroll(full)
+    \\  for (int dd = 0; dd < KC_CAP; ++dd) {
+    \\    if (dd >= KC) break;
+    \\    const vec<T, 2> pr = *((const device vec<T, 2>*)(Qrow + dd * 8 + sn));
+    \\    Qfrag[dd] = float2(float(pr.x), float(pr.y));
+    \\  }
+    \\} else {
+    \\  #pragma clang loop unroll(full)
+    \\  for (int dd = 0; dd < KC_CAP; ++dd) { if (dd >= KC) break; Qfrag[dd] = float2(0.0f); }
+    \\}
+    \\float2 Ofrag[VC_CAP];
+    \\#pragma clang loop unroll(full)
+    \\for (int i = 0; i < VC_CAP; ++i) { if (i >= VC) break; Ofrag[i] = float2(0.0f); }
+    \\float max_score = -3.0e38f;
+    \\float sum_score = 0.0f;
+    \\
+    \\for (int t0 = t_lo; t0 < t_hi; t0 += BK) {
+    \\  const int rows_k = metal::min(BK, t_hi - t0);
+    \\
+    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  for (int i = tix; i < BK * KC; i += NT) {
+    \\    const int r = i / KC;
+    \\    const int c8 = i % KC;
+    \\    const int cb = c8 * 8;
+    \\    T ev[8];
+    \\    for (int j = 0; j < 8; ++j) ev[j] = T(0.0f);
+    \\    if (r < rows_k) {
+    \\      const int vi = t0 + r;
+    \\      const int bi = vi / RATIO;
+    \\      const int pb = (vi < sel_len) ? blocks[block_base + bi] : s_tail_phys;
+    \\      const int in_blk = (vi < sel_len) ? (vi - bi * RATIO) : (vi - sel_len);
+    \\      if (pb >= 0 && (uint(pb) >> 4) < uint(n_slabs)) {
+    \\        const ulong bbase = ulong(uint(pb) >> 4) * ulong(page_bytes) + ulong(uint(pb) & 0xFu) * ulong(blk_bytes);
+    \\        const ulong ridx = ulong(hk * RATIO + in_blk);
+    \\        if (QUANT) {
+    \\          const device uint32_t* wq = (const device uint32_t*)(slab + bbase + ulong(off_kq) + ridx * k_q_row_bytes);
+    \\          const device T* ksc_p = (const device T*)(slab + bbase + ulong(off_ks) + ridx * k_s_row_bytes);
+    \\          const device T* kbi_p = (const device T*)(slab + bbase + ulong(off_kb) + ridx * k_s_row_bytes);
+    \\          const int g = cb / GS;
+    \\          sushi_kv_unpack8_fc<T>(wq, c8, float(ksc_p[g]), float(kbi_p[g]), ev, BITS);
+    \\        } else {
+    \\          const device T* kp = (const device T*)(slab + bbase + ulong(off_kq) + ridx * k_q_row_bytes);
+    \\          for (int j = 0; j < 8; ++j) ev[j] = kp[cb + j];
+    \\        }
+    \\      }
+    \\    }
+    \\    for (int j = 0; j < 8; ++j) Ks[(cb + j) * LDK + r] = ev[j];
+    \\  }
+    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\
+    \\  float2 Sfrag[KT_CAP];
+    \\  #pragma clang loop unroll(full)
+    \\  for (int i = 0; i < KT_CAP; ++i) { if (i >= KT) break; Sfrag[i] = float2(0.0f); }
+    \\  if (mma_sg) {
+    \\  #pragma clang loop unroll(full)
+    \\  for (int dd = 0; dd < KC_CAP; ++dd) {
+    \\    if (dd >= KC) break;
+    \\    const float2 qf = Qfrag[dd];
+    \\    const int kbase = Ks_off + dd * 8 * LDK;
+    \\    #pragma clang loop unroll(full)
+    \\    for (int kt = 0; kt < KT_CAP; ++kt) {
+    \\      if (kt >= KT) break;
+    \\      const float2 kf = float2(float(Ks[kbase + kt * 8]), float(Ks[kbase + kt * 8 + 1]));
+    \\      sushi_mma(Sfrag[kt], qf, kf);
+    \\    }
+    \\  }
+    \\  #pragma clang loop unroll(full)
+    \\  for (int kt = 0; kt < KT_CAP; ++kt) { if (kt >= KT) break; Sfrag[kt] *= scale_log2e; }
+    \\  if (rows_k < BK) {
+    \\    #pragma clang loop unroll(full)
+    \\    for (int kt = 0; kt < KT_CAP; ++kt) {
+    \\      if (kt >= KT) break;
+    \\      if (kt * 8 + sn >= rows_k) Sfrag[kt].x = -INFINITY;
+    \\      if (kt * 8 + sn + 1 >= rows_k) Sfrag[kt].y = -INFINITY;
+    \\    }
+    \\  }
+    \\  }
+    \\
+    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  for (int i = tix; i < BK * VC; i += NT) {
+    \\    const int r = i / VC;
+    \\    const int c8 = i % VC;
+    \\    const int cb = c8 * 8;
+    \\    T ev[8];
+    \\    for (int j = 0; j < 8; ++j) ev[j] = T(0.0f);
+    \\    if (r < rows_k) {
+    \\      const int vi = t0 + r;
+    \\      const int bi = vi / RATIO;
+    \\      const int pb = (vi < sel_len) ? blocks[block_base + bi] : s_tail_phys;
+    \\      const int in_blk = (vi < sel_len) ? (vi - bi * RATIO) : (vi - sel_len);
+    \\      if (pb >= 0 && (uint(pb) >> 4) < uint(n_slabs)) {
+    \\        const ulong bbase = ulong(uint(pb) >> 4) * ulong(page_bytes) + ulong(uint(pb) & 0xFu) * ulong(blk_bytes);
+    \\        const ulong ridx = ulong(hk * RATIO + in_blk);
+    \\        if (QUANT) {
+    \\          const device uint32_t* wq = (const device uint32_t*)(slab + bbase + ulong(off_vq) + ridx * v_q_row_bytes);
+    \\          const device T* vsc_p = (const device T*)(slab + bbase + ulong(off_vs) + ridx * v_s_row_bytes);
+    \\          const device T* vbi_p = (const device T*)(slab + bbase + ulong(off_vb) + ridx * v_s_row_bytes);
+    \\          const int g = cb / GS;
+    \\          sushi_kv_unpack8_fc<T>(wq, c8, float(vsc_p[g]), float(vbi_p[g]), ev, BITS);
+    \\        } else {
+    \\          const device T* vp = (const device T*)(slab + bbase + ulong(off_vq) + ridx * v_q_row_bytes);
+    \\          for (int j = 0; j < 8; ++j) ev[j] = vp[cb + j];
+    \\        }
+    \\      }
+    \\    }
+    \\    for (int j = 0; j < 8; ++j) Vs[r * LDV + cb + j] = ev[j];
+    \\  }
+    \\
+    \\  if (mma_sg) {
+    \\  float new_max = max_score;
+    \\  #pragma clang loop unroll(full)
+    \\  for (int kt = 0; kt < KT_CAP; ++kt) { if (kt >= KT) break; new_max = metal::max(new_max, sushi_row_max(Sfrag[kt])); }
+    \\  float rowsum = 0.0f;
+    \\  #pragma clang loop unroll(full)
+    \\  for (int kt = 0; kt < KT_CAP; ++kt) {
+    \\    if (kt >= KT) break;
+    \\    Sfrag[kt] = metal::exp2(Sfrag[kt] - new_max);
+    \\    rowsum += sushi_row_sum(Sfrag[kt]);
+    \\  }
+    \\  const float factor = metal::exp2(max_score - new_max);
+    \\  max_score = new_max;
+    \\  sum_score = sum_score * factor + rowsum;
+    \\  #pragma clang loop unroll(full)
+    \\  for (int i = 0; i < VC_CAP; ++i) { if (i >= VC) break; Ofrag[i] *= factor; }
+    \\  }
+    \\
+    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  if (mma_sg) {
+    \\  #pragma clang loop unroll(full)
+    \\  for (int id = 0; id < VC_CAP; ++id) {
+    \\    if (id >= VC) break;
+    \\    const int vbase = Vs_off + id * 8;
+    \\    #pragma clang loop unroll(full)
+    \\    for (int kt = 0; kt < KT_CAP; ++kt) {
+    \\      if (kt >= KT) break;
+    \\      const float2 vf = float2(float(Vs[vbase + kt * 8 * LDV]), float(Vs[vbase + kt * 8 * LDV + 1]));
+    \\      sushi_mma(Ofrag[id], Sfrag[kt], vf);
+    \\    }
+    \\  }
+    \\  }
+    \\}
+    \\
+    \\if (row_ok) {
+    \\  const int hq = hk * gqa + row;
+    \\  const long pidx = ((long)hq * (long)qL + (long)s) * NSPLIT + jsp;
+    \\  device float* Aptr = pacc + pidx * DV + sn;
+    \\  #pragma clang loop unroll(full)
+    \\  for (int id = 0; id < VC_CAP; ++id) {
+    \\    if (id >= VC) break;
+    \\    Aptr[id * 8] = Ofrag[id].x;
+    \\    Aptr[id * 8 + 1] = Ofrag[id].y;
+    \\  }
+    \\  if (sn == 0) {
+    \\    const bool empty = (t_lo >= t_hi);
+    \\    pml[pidx * 2] = empty ? -INFINITY : max_score;
+    \\    pml[pidx * 2 + 1] = empty ? 0.0f : sum_score;
+    \\  }
+    \\}
+;
+
+var qsa_attn_q_slab_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
+pub var qsa_attn_slab_cfgs = QsaCfgCache(QsaAttnCfgKey, 2){};
+var qsa_slab_grants: [32]?QsaGrant = @splat(null);
+
+fn getQsaAttnQSlabKernel() !mlx.mlx_fast_metal_kernel {
+    if (qsa_attn_q_slab_kernel_cached) |kk| return kk;
+    const input_names = [_][*:0]const u8{ "q", "slab", "scl", "blocks", "tail_phys", "meta" };
+    const output_names = [_][*:0]const u8{ "pacc", "pml" };
+    const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const kernel = mlx.mlx_fast_metal_kernel_new(
+        "sushi_attn_qsa256_qsplit_slab",
+        in_vec,
+        out_vec,
+        QSA_ATTN_Q_SLAB_SOURCE,
+        KV_UNPACK_HEADER ++ ATTN_QSA256_KERNEL_HEADER,
+        false,
+        false,
+    );
+    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
+    qsa_attn_q_slab_kernel_cached = kernel;
+    return kernel;
+}
+
+fn probeSplitKSlab(s: mlx.mlx_stream, key: QsaAttnCfgKey, dk: c_int, nsgt: c_int) !bool {
+    const kernel = getQsaAttnQSlabKernel() catch return true;
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    const hq: c_int = key.nsg * 8;
+    const one = [_]c_int{1};
+    var owned: [6]mlx.mlx_array = @splat(.{ .ctx = null });
+    defer for (owned) |a| {
+        if (a.ctx != null) _ = mlx.mlx_array_free(a);
+    };
+    const makeZero = struct {
+        fn run(slot: *mlx.mlx_array, sh: []const c_int, dt: mlx.mlx_dtype, st: mlx.mlx_stream) !void {
+            slot.* = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_zeros(slot, sh.ptr, sh.len, dt, st));
+        }
+    }.run;
+    try makeZero(&owned[0], &.{ 1, hq, 1, dk }, key.dtype, s);
+    try makeZero(&owned[1], &.{16384}, .uint8, s);
+    try makeZero(&owned[2], &one, .float32, s);
+    try makeZero(&owned[3], &.{ 1, 1, 1 }, .int32, s);
+    try makeZero(&owned[4], &one, .int32, s);
+    const mv = [_]i32{ 1, 1, 16384, 8192, 0, 0, 0, 4096, 0, 0, 1 };
+    owned[5] = try mlx.newData(&mv, &.{11}, .int32);
+
+    const config = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(config);
+    const acc_shape = [_]c_int{ hq, 1, 1, key.dv };
+    const ml_shape = [_]c_int{ hq, 1, 1, 2 };
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &acc_shape, 4, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &ml_shape, 4, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 32, nsgt, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 32, nsgt, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "T", key.dtype));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NSG", key.nsg));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NSGT", nsgt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BK", key.bk));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RATIO", key.ratio));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BITS", @intCast(key.bits)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GS", @intCast(key.gs)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "QUANT", @intFromBool(key.quant)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DK", dk));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DV", key.dv));
+
+    const inputs_vec = mlx.mlx_vector_array_new_data(&owned, owned.len);
+    defer _ = mlx.mlx_vector_array_free(inputs_vec);
+    var parts_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(parts_vec);
+    mlx.expected_refusal = "Thread group size";
+    defer mlx.expected_refusal = null;
+    const apply_rc = mlx.mlx_fast_metal_kernel_apply(&parts_vec, kernel, inputs_vec, config, s);
+    if (apply_rc != 0) {
+        if (mlx.takeErrorIf("Thread group size")) return false;
+        try mlx.check(apply_rc);
+    }
+    const eval_rc = mlx.mlx_eval(parts_vec);
+    if (mlx.takeErrorIf("Thread group size")) return false;
+    try mlx.check(eval_rc);
+    return true;
+}
+
+pub fn grantedNsgtSlab(s: mlx.mlx_stream, key: QsaAttnCfgKey, dk: c_int) !c_int {
+    if (key.nsg < 1 or key.nsgt <= key.nsg or key.nsgt > 32) return key.nsgt;
+    const pipe: QsaPipe = .{ .cooler = mlx.engine.isStream(s), .nsg = key.nsg, .bk = key.bk, .ratio = key.ratio, .bits = key.bits, .gs = key.gs, .quant = key.quant, .sparse = true, .dk = dk, .dv = key.dv, .dtype = key.dtype };
+    var slot: *?QsaGrant = &qsa_slab_grants[0];
+    for (&qsa_slab_grants) |*g| {
+        const v = g.* orelse {
+            slot = g;
+            break;
+        };
+        if (!std.meta.eql(v.pipe, pipe)) continue;
+        if (key.nsgt <= v.asked) return @max(key.nsg, @min(key.nsgt, v.nsgt));
+        slot = g;
+        break;
+    }
+    if (@import("tensor/plan/plan_api.zig").planned()) return key.nsg;
+    var nsgt = key.nsgt;
+    while (nsgt > key.nsg) : (nsgt = @max(key.nsg, @divTrunc(nsgt, 2))) {
+        if (try probeSplitKSlab(s, key, dk, nsgt)) break;
+    }
+    slot.* = .{ .pipe = pipe, .asked = key.nsgt, .nsgt = nsgt };
+    if (nsgt < key.nsgt) log.info("[engine] slab split-K attention (BK {d}) runs {d} simdgroups a group on this GPU (asked {d})\n", .{ key.bk, nsgt, key.nsgt });
+    return nsgt;
+}
+
+/// Compiles the slab split-K pipeline for `nsgt` simdgroups a group before pipeline seal so
+/// decode/verify widths under `--kv-offload on` run full loader parallelism with zero late compiles.
+pub fn warmSplitKSlabWidth(s: mlx.mlx_stream, key: QsaAttnCfgKey, dk: c_int, nsgt: c_int) !void {
+    if (nsgt < key.nsg or nsgt > 32) return;
+    if (@import("tensor/plan/plan_api.zig").planned()) return;
+    _ = try probeSplitKSlab(s, key, dk, nsgt);
+}
+
+/// Slab-backed split-K QSA decode/verify attention + merge (`sushi_attn_qsa256_qsplit_slab` + `qmerge`).
+pub fn splitKAttnSlabDispatch(
+    s: mlx.mlx_stream,
+    q: mlx.mlx_array,
+    slab: mlx.mlx_array,
+    phys_blocks: mlx.mlx_array,
+    tail_phys: mlx.mlx_array,
+    meta: [11]i32,
+    attn_scale: f32,
+    key: QsaAttnCfgKey,
+) !?mlx.mlx_array {
+    const qs = mlx.getShape(q);
+    if (qs.len != 4) return null;
+    if (qs[3] <= 0 or qs[3] > 256 or @rem(qs[3], 8) != 0 or key.dv <= 0 or key.dv > 256 or @rem(key.dv, 8) != 0) return null;
+    if (key.bk != 16 and key.bk != 32) return null;
+    if (key.nsg < 1 or key.nsgt < key.nsg or key.nsgt > 32 or key.ratio < 1) return null;
+    if (key.bits != 2 and key.bits != 3 and key.bits != 4 and key.bits != 6 and key.bits != 8) return null;
+    if (key.gs < 8 or key.gs % 8 != 0 or @rem(qs[3], @as(c_int, @intCast(key.gs))) != 0 or @rem(key.dv, @as(c_int, @intCast(key.gs))) != 0) return null;
+    var k = key;
+    k.sparse = true;
+    k.nsgt = try grantedNsgtSlab(s, k, qs[3]);
+    const kernel = getQsaAttnQSlabKernel() catch return null;
+    const merge_kernel = getQsaAttnMergeKernel() catch return null;
+    const seq_len = qs[2];
+    const scl_data = [_]f32{attn_scale};
+    const one = [_]c_int{1};
+    const scl = try mlx.newData(&scl_data, &one, .float32);
+    defer _ = mlx.mlx_array_free(scl);
+    const meta_shape = [_]c_int{11};
+    const meta_arr = try mlx.newData(&meta, &meta_shape, .int32);
+    defer _ = mlx.mlx_array_free(meta_arr);
+
+    const cfgs: [2]mlx.mlx_fast_metal_kernel_config = qsa_attn_slab_cfgs.get(k) orelse blk: {
+        const config = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(config);
+        const acc_shape = [_]c_int{ qs[1], seq_len, k.nsplit, k.dv };
+        const ml_shape = [_]c_int{ qs[1], seq_len, k.nsplit, 2 };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &acc_shape, 4, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &ml_shape, 4, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, seq_len * 32, k.h_kv * k.nsgt, k.nsplit));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 32, k.nsgt, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "T", k.dtype));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NSG", k.nsg));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NSGT", k.nsgt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BK", k.bk));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RATIO", k.ratio));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BITS", @intCast(k.bits)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GS", @intCast(k.gs)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "QUANT", @intFromBool(k.quant)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DK", qs[3]));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DV", k.dv));
+
+        const mconfig = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(mconfig);
+        const o_shape = [_]c_int{ qs[0], qs[1], seq_len, k.dv };
+        const merge_tg: c_int = if (k.dv >= 64 and @rem(k.dv, 64) == 0) 64 else k.dv;
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(mconfig, &o_shape, 4, k.dtype));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(mconfig, k.dv, seq_len, qs[1]));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(mconfig, merge_tg, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(mconfig, "T", k.dtype));
+
+        qsa_attn_slab_cfgs.put(k, .{ config, mconfig });
+        break :blk .{ config, mconfig };
+    };
+
+    const inputs_arr = [_]mlx.mlx_array{ q, slab, scl, phys_blocks, tail_phys, meta_arr };
     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
     defer _ = mlx.mlx_vector_array_free(inputs_vec);
     var parts_vec = mlx.mlx_vector_array_new();

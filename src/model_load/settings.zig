@@ -17,6 +17,8 @@ const spec_types = @import("../spec_types.zig");
 const catalog_mod = @import("../checkpoint_catalog.zig");
 const prefill_plan = @import("../prefill_plan.zig");
 const bills_policy = @import("../billing/policy.zig");
+const arch_kv_offload = @import("../arch/kv_offload.zig");
+const status = @import("../status.zig");
 const bills_ledger = @import("../billing/ledger_plan.zig");
 const bills_mlx = @import("../billing/legacy_mlx.zig");
 const bills_machine = @import("../billing/machine.zig");
@@ -66,6 +68,15 @@ pub fn applyModelSettings(config: *ModelConfig, o: model_settings.Override) void
     config.overrides.loop_cd_ref = o.loop_cd_ref;
     config.overrides.loop_exit_cos = o.loop_exit_cos;
     settings_resolve.resolveConcurrency(config);
+    // D97 plans the KV-offload slab pool here, once `max_concurrent` is known and before any ledger term is priced.
+    // Re-planned against post-weights headroom (`replanKvOffloadForHeadroom`) once shard bytes and machine ceiling are known.
+    arch_kv_offload.planOnConfig(
+        config,
+        .{ .mode = server_state.activeKvOffloadMode().value },
+        @intCast(bills_policy.defaultKvBits(config)),
+        status.getTotalMemBytes(),
+        server_state.kvOffloadRamOverrideBytes(),
+    );
     settings_resolve.resolvePrefixCache(config);
     settings_resolve.resolveLoop(config, arch_flags.supportsLoop(config));
     if (!arch_flags.supportsLoopExit(config)) {
@@ -78,6 +89,51 @@ pub fn applyModelSettings(config: *ModelConfig, o: model_settings.Override) void
             log.warn("[model-settings] memory_budget_gb ignored: this checkpoint does not stream experts from SSD\n", .{});
         if (config.overrides.ssd_budget_gb > 0)
             log.warn("[model-settings] ssd_budget_gb ignored: this checkpoint does not stream experts from SSD\n", .{});
+    }
+}
+
+/// Total load-time Metal-resident weight + expert-streaming cache/scratch bytes held before serving.
+pub fn streamedHeldBytes(config: *const ModelConfig, weights_bytes: u64) u64 {
+    if (!config.expert_streaming) return weights_bytes;
+    return weights_bytes +| config.expert_cache_bytes +| config.expert_workspace_bytes +| config.expert_bounce_bytes;
+}
+
+/// Sizes the KV-offload slab pool BEFORE `solveMemoryBudgetForPack` carves it out of the streamed expert
+/// cache: bounds headroom to `min(avail, budget) / 4` so a 32 GB streamed Mac never starves expert cache
+/// (even at `max_concurrent > 1`), while 128 GB Macs scale cleanly up to `conc * 1 GiB`.
+pub fn replanKvOffloadForStreamedBudget(config: *ModelConfig, budget_bytes: u64, avail_bytes: ?u64) void {
+    if (!config.kv_offload_active) return;
+    const ceiling = avail_bytes orelse status.getTotalMemBytes();
+    const eff = if (budget_bytes > 0) @min(ceiling, budget_bytes) else ceiling;
+    arch_kv_offload.planOnConfig(
+        config,
+        .{ .mode = server_state.activeKvOffloadMode().value },
+        @intCast(bills_policy.defaultKvBits(config)),
+        eff / 4,
+        server_state.kvOffloadRamOverrideBytes(),
+    );
+}
+
+/// Refines the D97 KV-offload slab pool against actual post-weights headroom (`avail_bytes - held_bytes`)
+/// before preflight and ledger billing, so `max_concurrent > 1` on a 32 GB Mac and expert-streamed models
+/// (where `held_bytes` includes `expert_cache + workspace + bounce`) never oversize past the GPU limit.
+pub fn replanKvOffloadForHeadroom(config: *ModelConfig, weights_bytes: u64, avail_bytes: ?u64) void {
+    if (!config.kv_offload_active) return;
+    const ceiling = avail_bytes orelse status.getTotalMemBytes();
+    const prev_slab = config.kv_offload_slab_bytes;
+    const held = streamedHeldBytes(config, weights_bytes);
+    const headroom = ceiling -| held;
+    arch_kv_offload.planOnConfig(
+        config,
+        .{ .mode = server_state.activeKvOffloadMode().value },
+        @intCast(bills_policy.defaultKvBits(config)),
+        headroom,
+        server_state.kvOffloadRamOverrideBytes(),
+    );
+    // When `solveMemoryBudgetForPack` already carved `prev_slab` out of the streamed expert cache,
+    // never grow past what was reserved for `kv_offload_slab_bytes` (only allow shrinking to fit `avail_bytes`).
+    if (config.expert_streaming and prev_slab > 0 and server_state.kvOffloadRamOverrideBytes() == 0 and config.kv_offload_slab_bytes > prev_slab) {
+        config.kv_offload_slab_bytes = prev_slab;
     }
 }
 
@@ -1106,4 +1162,97 @@ test "model_load/settings: loop launch flags refuse non-loop arches end-to-end, 
         try testing.expect(!stq.loop.baked_available);
         try testing.expect(arch_flags.settingsLoopIgnoredLine(&stq) != null);
     }
+}
+
+test "replanKvOffloadForHeadroom caps auto slab_pool using post-weights headroom on 32 GB conc=4" {
+    const saved_mode = server_state.kv_offload_flag;
+    defer server_state.kv_offload_flag = saved_mode;
+    server_state.kv_offload_flag = .on;
+
+    // Representative 32 GB Mac serving Qwen4-35B-A3B: avail_bytes = 25,559 MiB, weights = 19,507 MiB, conc = 4.
+    const mib: u64 = 1024 * 1024;
+    const avail_32g: u64 = 25_559 * mib;
+    const weights_qwen4: u64 = 19_507 * mib;
+    var cfg = ModelConfig{
+        .model_type = "qwen4_exp",
+        .num_hidden_layers = 40,
+        .full_attention_interval = 4,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .indexer_budget = 2048,
+        .indexer_compress_ratio = 4,
+        .max_concurrent = 4,
+        .cooler = .{ .for_test = true },
+        .kv_offload_active = true,
+    };
+
+    // First plan against full RAM (the old oversized pre-weights call) -> would size ~4 GiB.
+    replanKvOffloadForHeadroom(&cfg, 0, avail_32g);
+    const oversized_bytes = cfg.kv_offload_slab_bytes;
+    try testing.expect(oversized_bytes > 2048 * mib);
+
+    // Replan against post-weights headroom (6,052 MiB) -> must drop to <= 1,024 MiB, leaving > 4 GiB headroom!
+    replanKvOffloadForHeadroom(&cfg, weights_qwen4, avail_32g);
+    try testing.expect(cfg.kv_offload_active);
+    try testing.expect(cfg.kv_offload_slab_bytes <= 1024 * mib);
+    try testing.expect(cfg.kv_offload_slab_bytes >= 256 * mib);
+    try testing.expectEqual(@as(u64, 0), cfg.kv_offload_slab_bytes % 16384);
+    try testing.expect(weights_qwen4 + cfg.kv_offload_slab_bytes < avail_32g);
+    try testing.expect(avail_32g - (weights_qwen4 + cfg.kv_offload_slab_bytes) > 4096 * mib);
+
+    // On a 128 GB Mac (96 GiB avail, 20 GiB weights, conc=4), auto sizing naturally scales above 2 GiB
+    // (safe now with 2D `[n_slabs, page_bytes]` slab wrap).
+    replanKvOffloadForHeadroom(&cfg, 20 * 1024 * mib, 96 * 1024 * mib);
+    try testing.expect(cfg.kv_offload_slab_bytes > 2048 * mib);
+    try testing.expect(cfg.kv_offload_slab_bytes <= 4096 * mib);
+}
+
+test "replanKvOffloadForHeadroom accounts for streamed expert_cache + workspace + bounce under 32 GB GPU limit" {
+    const saved_mode = server_state.kv_offload_flag;
+    defer server_state.kv_offload_flag = saved_mode;
+    server_state.kv_offload_flag = .on;
+
+    const mib: u64 = 1024 * 1024;
+    const gpu_limit_32g: u64 = 24_900 * mib;
+    const budget_26g: u64 = 26 * 1024 * mib;
+    const trunk_mtp: u64 = 5_180 * mib; // 5.06 GiB trunk + MTP
+    const expert_cache: u64 = 15_688 * mib; // ~15.32 GiB (261 slots/layer)
+    const workspace: u64 = 642 * mib;
+    const bounce: u64 = 768 * mib;
+
+    var cfg = ModelConfig{
+        .model_type = "qwen4_exp",
+        .num_hidden_layers = 48,
+        .full_attention_interval = 4,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .indexer_budget = 2048,
+        .indexer_compress_ratio = 4,
+        .max_concurrent = 1,
+        .stream_mtp_head = true,
+        .expert_streaming = true,
+        .expert_cache_bytes = expert_cache,
+        .expert_workspace_bytes = workspace,
+        .expert_bounce_bytes = bounce,
+        .cooler = .{ .for_test = true },
+        .kv_offload_active = true,
+    };
+
+    // Pre-solve streamed budget cap keeps slab pool <= 1024 MiB even at mc=4 on 32 GB.
+    cfg.max_concurrent = 4;
+    replanKvOffloadForStreamedBudget(&cfg, budget_26g, gpu_limit_32g);
+    try testing.expect(cfg.kv_offload_slab_bytes <= 1088 * mib);
+    try testing.expect(cfg.kv_offload_slab_bytes >= 256 * mib);
+
+    // Post-solve headroom replan subtracts `trunk_mtp + expert_cache + workspace + bounce` (~22.28 GiB),
+    // leaving ~2.62 GiB headroom -> slab pool shrinks safely below 600 MiB so Metal stays well under 24.9 GiB!
+    cfg.max_concurrent = 1;
+    replanKvOffloadForStreamedBudget(&cfg, budget_26g, gpu_limit_32g);
+    const pre_solve_slab = cfg.kv_offload_slab_bytes;
+    replanKvOffloadForHeadroom(&cfg, trunk_mtp, gpu_limit_32g);
+    const held = streamedHeldBytes(&cfg, trunk_mtp);
+    try testing.expectEqual(trunk_mtp + expert_cache + workspace + bounce, held);
+    try testing.expect(cfg.kv_offload_slab_bytes <= pre_solve_slab);
+    try testing.expect(cfg.kv_offload_slab_bytes <= 600 * mib);
+    try testing.expect(held + cfg.kv_offload_slab_bytes + 1_700 * mib < gpu_limit_32g);
 }

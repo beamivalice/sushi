@@ -28,7 +28,9 @@ const trunk_mod = @import("trunk.zig");
 const model_discovery = @import("model_discovery.zig");
 const expert_quant = @import("expert_quant.zig");
 const model_mod = @import("model.zig");
+const model_parse = @import("model_parse.zig");
 const arch_config = @import("arch/config.zig");
+const arch_kv_offload = @import("arch/kv_offload.zig");
 const model_load = @import("model_load.zig");
 const models_api = @import("models_api.zig");
 const request_policy = @import("request_policy.zig");
@@ -44,11 +46,23 @@ const loop_spec = @import("loop_spec.zig");
 const loop_download = @import("loop_download.zig");
 const status_mod = @import("status.zig");
 const script_ban = @import("text/script_ban.zig");
+const kv_offload_types = @import("kv_offload/types.zig");
 
 const Edit = model_settings.Edit;
 
 /// A running SSD tier as the inference thread last published it.
 pub const TierView = struct { cap_bytes: u64, used_bytes: u64 };
+
+/// Per-model SSD KV-offload byte rates so the WebUI can live-calculate SSD spill for any `(ctx_size, kv_quant, mtp, max_concurrent)`.
+pub const KvOffloadRates = struct {
+    supported: bool = false,
+    bpt_16: u64 = 0,
+    bpt_8: u64 = 0,
+    bpt_6: u64 = 0,
+    bpt_4: u64 = 0,
+    mtp_bpt_16: u64 = 0,
+    slab_bytes: u64 = 0,
+};
 
 pub const ModelRow = struct {
     id: []const u8,
@@ -73,6 +87,8 @@ pub const ModelRow = struct {
     hidden_size: u32 = 0,
     /// Arch-neutral looped-decoder status for this model (loaded or stub).
     loop: models_api.LoopProps = .{},
+    /// SSD KV-offload bytes-per-token rates for this model (zeroed when unsupported).
+    kv_offload: KvOffloadRates = .{},
 };
 
 pub const ServerView = struct {
@@ -96,6 +112,10 @@ pub const ServerView = struct {
     default_workspace_root: []const u8 = "",
     /// True when the loopback HTTP MCP listener / Board is actively running in this server process.
     board_active: bool = false,
+    /// Resolved live SSD KV-offload directory and its probed free/usable bytes (after the 4 GiB reserve).
+    kv_offload_dir: ?[]const u8 = null,
+    kv_offload_free_bytes: ?u64 = null,
+    kv_offload_avail_bytes: ?u64 = null,
 };
 
 /// The file value of one key as a JSON value, or null when the file had none.
@@ -534,6 +554,27 @@ pub fn render(
             try jw.fieldStr("applies", if (locks_arg.ban_script.set) ban_script_flag_applies else ban_script_applies);
             try jw.endObject();
 
+            try jw.beginObjectField("kv_offload");
+            try jw.fieldOptStr("file", if (srv.kv_offload) |m| @tagName(m) else null);
+            if (locks_arg.kv_offload.set) try jw.fieldStr("flag", locks_arg.kv_offload.text()) else try jw.fieldNull("flag");
+            try jw.fieldStr("default", @tagName(kv_offload_types.Mode.off));
+            try jw.beginArrayField("choices");
+            for (settings_schema.kv_offload_mode_choices) |c| try jw.elemStr(c);
+            try jw.endArray();
+            try jw.fieldStr("source", if (locks_arg.kv_offload.set) "flag" else if (srv.kv_offload != null) "file" else "default");
+            try jw.fieldBool("locked", locks_arg.kv_offload.set);
+            try jw.fieldStr("applies", if (locks_arg.kv_offload.set) kv_offload_flag_applies else kv_offload_applies);
+            if (view_arg.kv_offload_dir) |d| try jw.fieldStr("dir", d);
+            if (view_arg.kv_offload_free_bytes) |f| try jw.fieldInt("free_bytes", f);
+            if (view_arg.kv_offload_avail_bytes) |a| try jw.fieldInt("avail_bytes", a);
+            try jw.endObject();
+
+            try jw.beginObjectField("kv_offload_dir");
+            try jw.fieldOptStr("file", srv.kv_offload_dir);
+            try writeLockMeta(jw, &locks_arg.kv_offload_dir, srv.kv_offload_dir != null);
+            try jw.fieldStr("applies", if (locks_arg.kv_offload_dir.set) kv_offload_flag_applies else kv_offload_applies);
+            try jw.endObject();
+
             try jw.beginObjectField("port");
             try jw.fieldOptInt("file", srv.port);
             if (locks_arg.port.set) try jw.fieldStr("flag", locks_arg.port.text()) else try jw.fieldNull("flag");
@@ -651,6 +692,19 @@ pub fn render(
                 try jw.key("loop");
                 try models_api.writeLoopPropsJson(jw.w, row.loop);
                 jw.markValueWritten();
+                if (row.kv_offload.supported) {
+                    try jw.beginObjectField("kv_offload");
+                    try jw.fieldBool("supported", true);
+                    try jw.beginObjectField("bytes_per_token");
+                    try jw.fieldInt("16", row.kv_offload.bpt_16);
+                    try jw.fieldInt("8", row.kv_offload.bpt_8);
+                    try jw.fieldInt("6", row.kv_offload.bpt_6);
+                    try jw.fieldInt("4", row.kv_offload.bpt_4);
+                    try jw.endObject();
+                    try jw.fieldInt("mtp_bytes_per_token", row.kv_offload.mtp_bpt_16);
+                    try jw.fieldInt("slab_bytes", row.kv_offload.slab_bytes);
+                    try jw.endObject();
+                } else try jw.fieldNull("kv_offload");
                 if (row.loaded) |o| {
                     try jw.beginObjectField("loaded_with");
                     for (model_settings.model_keys) |k| try jw.fieldValue(k.name, overrideValue(o, k.name));
@@ -938,6 +992,28 @@ fn stubFit(io: std.Io, allocator: std.mem.Allocator, row: *const ModelRow) model
 }
 
 /// The facts only the pack's files hold, read for a loaded model as for a stub: its head, baked loop adapter, and for a stub its chat template.
+fn kvOffloadRatesFromConfig(cfg: *const model_mod.ModelConfig) KvOffloadRates {
+    if (!arch_kv_offload.supported(cfg)) return .{};
+    var no_mtp = cfg.*;
+    no_mtp.stream_mtp_head = false;
+    var with_mtp = cfg.*;
+    with_mtp.stream_mtp_head = true;
+    const b16 = arch_kv_offload.bytesPerTokenRate(&no_mtp, 16);
+    const b8 = arch_kv_offload.bytesPerTokenRate(&no_mtp, 8);
+    const b6 = arch_kv_offload.bytesPerTokenRate(&no_mtp, 6);
+    const b4 = arch_kv_offload.bytesPerTokenRate(&no_mtp, 4);
+    const mtp_b16 = arch_kv_offload.bytesPerTokenRate(&with_mtp, 16) -| b16;
+    return .{
+        .supported = b16 > 0 or b8 > 0 or b4 > 0,
+        .bpt_16 = b16,
+        .bpt_8 = b8,
+        .bpt_6 = b6,
+        .bpt_4 = b4,
+        .mtp_bpt_16 = mtp_b16,
+        .slab_bytes = cfg.kv_offload_slab_bytes,
+    };
+}
+
 fn readPackFacts(io: std.Io, allocator: std.mem.Allocator, row: *ModelRow, override: model_settings.Override) void {
     var sm_buf: model_discovery.StubMeta = .{};
     const arch: []const u8 = if (row.loaded == null) blk: {
@@ -973,6 +1049,13 @@ fn readPackFacts(io: std.Io, allocator: std.mem.Allocator, row: *ModelRow, overr
     row.fit.window_native = row.rope.native;
     row.fit.window_default = row.rope.cap();
     if (row.loaded != null) return;
+    if (!row.kv_offload.supported and arch_kv_offload.archDeclared(arch)) {
+        if (model_parse.parseConfig(io, allocator, row.path)) |parsed_val| {
+            var parsed = parsed_val;
+            defer parsed.deinit(allocator);
+            row.kv_offload = kvOffloadRatesFromConfig(&parsed);
+        } else |_| {}
+    }
     var chat_config = chat.peekChatConfig(io, allocator, row.path, if (arch.len > 0) arch else null) catch return;
     defer chat_config.deinit();
     row.fit.template_preserves_thinking = chat.templateTakesPreserveThinking(&chat_config);
@@ -991,6 +1074,7 @@ fn heldRow(allocator: std.mem.Allocator, e: *model_registry_mod.LoadedModel) !Mo
         row.num_hidden_layers = std.math.cast(u32, c.num_hidden_layers) orelse 0;
         row.hidden_size = std.math.cast(u32, c.hidden_size) orelse 0;
         row.loop = models_api.loopPropsFor(c);
+        row.kv_offload = kvOffloadRatesFromConfig(c);
         if (e.chat_config) |cc| {
             row.fit.template_preserves_thinking = chat.templateTakesPreserveThinking(cc);
         }
@@ -1055,6 +1139,10 @@ pub fn handleGet(allocator: std.mem.Allocator, stream: *http_conn.Conn) !void {
     var default_ws_buf: [std.fs.max_path_bytes]u8 = undefined;
     const default_ws = model_settings.defaultWorkspaceRoot(&default_ws_buf);
     const roots: []const []const u8 = if (registry.discovery) |d| d.roots else &.{};
+    var offload_ovr_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var offload_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const offload_dir = disk_placement.kvOffloadDir(server_state.activeKvOffloadDir(stream.io, &offload_ovr_buf), &offload_dir_buf);
+    const offload_space = disk_placement.volumeSpaceNear(offload_dir);
     const body = try render(allocator, path, &file, rows, &model_settings.launch_locks, .{
         .default_models_dir = default_dir,
         .boot_roots = roots,
@@ -1068,6 +1156,9 @@ pub fn handleGet(allocator: std.mem.Allocator, stream: *http_conn.Conn) !void {
         .mcp_root = server_state.mcp_root,
         .default_workspace_root = default_ws,
         .board_active = server_state.global_mcp_server != null,
+        .kv_offload_dir = offload_dir,
+        .kv_offload_free_bytes = if (offload_space) |sp| sp.free else null,
+        .kv_offload_avail_bytes = if (offload_space) |sp| disk_placement.freeDiskRoom(sp.free) else null,
     });
     defer allocator.free(body);
     try http_conn.sendResponse(stream, "200 OK", "application/json", body);
@@ -1329,6 +1420,11 @@ fn serverKeyMoves(locks: *const model_settings.LaunchLocks, was: model_settings.
         const now_script: ?script_ban.Script = if (e.value) |v| script_ban.Script.parse(v.string) else null;
         return !locks.ban_script.set and differs(script_ban.Script, was.ban_script, now_script, .off);
     }
+    if (eql(u8, e.key, "kv_offload")) {
+        const now_mode: ?kv_offload_types.Mode = if (e.value) |v| settings_schema.parseKvOffloadMode(v.string) else null;
+        return !locks.kv_offload.set and differs(kv_offload_types.Mode, was.kv_offload, now_mode, .off);
+    }
+    if (eql(u8, e.key, "kv_offload_dir")) return !locks.kv_offload_dir.set and !sameText(was.kv_offload_dir, if (e.value) |v| v.string else null);
     if (eql(u8, e.key, "hf_cache")) return !locks.hf_cache.set and differs(bool, was.hf_cache, if (e.value) |v| v.bool else null, false);
     return false;
 }
@@ -1345,7 +1441,7 @@ fn modelKeyMoves(arena: std.mem.Allocator, locks: *const model_settings.LaunchLo
 }
 
 /// Applies one saved server key; `parseRequest` has checked its value, so nothing here fails after the write.
-fn applyServerEdit(host: anytype, arena: std.mem.Allocator, locks: *const model_settings.LaunchLocks, e: Edit, moved: bool) []const u8 {
+fn applyServerEdit(host: anytype, io: std.Io, arena: std.mem.Allocator, locks: *const model_settings.LaunchLocks, e: Edit, moved: bool) []const u8 {
     const eql = std.mem.eql;
     if (eql(u8, e.key, "prefix_cache_disk_gb")) return host.cacheBudget(e.value);
     if (eql(u8, e.key, "prefix_cache_mem_gb")) return applyServerRamCache(locks, e.value);
@@ -1361,6 +1457,8 @@ fn applyServerEdit(host: anytype, arena: std.mem.Allocator, locks: *const model_
     if (eql(u8, e.key, "mcp_port")) return mcpPortMessage(locks);
     if (eql(u8, e.key, "max_concurrent")) return applyMaxConcurrent(locks, e.value);
     if (eql(u8, e.key, "ban_script")) return applyBanScript(locks, e.value);
+    if (eql(u8, e.key, "kv_offload")) return applyKvOffloadMode(locks, e.value);
+    if (eql(u8, e.key, "kv_offload_dir")) return applyKvOffloadDir(locks, io, e.value);
     if (eql(u8, e.key, "hf_cache")) return host.hfCache(arena);
     return host.modelsDir(arena);
 }
@@ -1411,7 +1509,7 @@ fn save(host: anytype, arena: std.mem.Allocator, io: std.Io, path: []const u8, p
     var forget_all = false;
     for (plan.server_edits, messages) |e, *message| {
         const moved = serverKeyMoves(locks, was, e);
-        message.* = applyServerEdit(host, arena, locks, e, moved);
+        message.* = applyServerEdit(host, io, arena, locks, e, moved);
         if (moved and reachesLoad(e.key)) forget_all = true;
     }
     if (plan.board_reset) {
@@ -1461,7 +1559,7 @@ fn savesSsdTier(plan: Plan) bool {
 pub const reachesLoad = settings_schema.reachesLoad;
 
 test "settings api: every saved key is classified, and the ones a load reads clear a stored load failure" {
-    for ([_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "wired_margin_gib", "ban_script", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" }) |key| {
+    for ([_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "wired_margin_gib", "ban_script", "kv_offload", "kv_offload_dir", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" }) |key| {
         try std.testing.expect(reachesLoad(key));
     }
     for ([_][]const u8{ "preserve_thinking", "max_tokens", "update_check", "pack_update_check", "port", "mcp_port", "max_request_mb", "continue_after_thought", "hf_cache" }) |key| {
@@ -1481,7 +1579,7 @@ test "settings api: only the SSD size keys re-arm a declined SSD tier, and all r
 }
 
 fn classified(key: []const u8) bool {
-    const known = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "preserve_thinking", "max_tokens", "update_check", "pack_update_check", "port", "mcp_port", "max_request_mb", "wired_margin_gib", "continue_after_thought", "hf_cache", "ban_script", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" };
+    const known = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "preserve_thinking", "max_tokens", "update_check", "pack_update_check", "port", "mcp_port", "max_request_mb", "wired_margin_gib", "continue_after_thought", "hf_cache", "ban_script", "kv_offload", "kv_offload_dir", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" };
     for (known) |n| if (std.mem.eql(u8, n, key)) return true;
     return false;
 }
@@ -2106,6 +2204,19 @@ const ban_script_flag_applies = "set by --ban-script until a start without it";
 fn applyBanScript(locks: *const model_settings.LaunchLocks, value: ?std.json.Value) []const u8 {
     server_state.setBanScriptFile(if (value) |v| script_ban.Script.parse(v.string) else null);
     return if (locks.ban_script.set) "saved; --ban-script still sets it until a start without it" else ban_script_applies;
+}
+
+const kv_offload_applies = "applies at each model's next load; a running offload keeps its slab pool and directory";
+const kv_offload_flag_applies = "set by --kv-offload* flags until a start without them";
+
+fn applyKvOffloadMode(locks: *const model_settings.LaunchLocks, value: ?std.json.Value) []const u8 {
+    server_state.setKvOffloadFile(if (value) |v| settings_schema.parseKvOffloadMode(v.string) else null);
+    return if (locks.kv_offload.set) "saved; --kv-offload still sets it until a start without it" else kv_offload_applies;
+}
+
+fn applyKvOffloadDir(locks: *const model_settings.LaunchLocks, io: std.Io, value: ?std.json.Value) []const u8 {
+    server_state.setKvOffloadDirFile(io, if (value) |v| v.string else null);
+    return if (locks.kv_offload_dir.set) "saved; --kv-offload-dir still sets it until a start without it" else kv_offload_applies;
 }
 
 fn portMessage(locks: *const model_settings.LaunchLocks) []const u8 {
@@ -5295,4 +5406,110 @@ test "settings api: ban_script renders default off, choices, flag lock, saves to
     const active = server_state.activeBanScript();
     try testing.expectEqual(script_ban.Script.cjk, active.value);
     try testing.expect(active.source == .flag);
+}
+
+test "settings api: kv_offload keys render defaults and locks, save to server_state, and reject invalid values" {
+    const a = testing.allocator;
+    const saved_locks = model_settings.launch_locks;
+    const saved_mode = server_state.kvOffloadFile();
+    const saved_flag = server_state.kv_offload_flag;
+    const saved_dir_flag = server_state.kv_offload_dir_flag;
+    defer {
+        model_settings.launch_locks = saved_locks;
+        server_state.setKvOffloadFile(saved_mode);
+        server_state.setKvOffloadDirFile(testing.io, null);
+        server_state.kv_offload_flag = saved_flag;
+        server_state.kv_offload_dir_flag = saved_dir_flag;
+    }
+    model_settings.launch_locks = .{};
+    server_state.kv_offload_flag = null;
+    server_state.kv_offload_dir_flag = null;
+    server_state.setKvOffloadFile(null);
+    server_state.setKvOffloadDirFile(testing.io, null);
+
+    const view: ServerView = .{ .default_models_dir = "/h/.sushi/models", .boot_roots = &.{}, .ask_bytes = 20 << 30 };
+    var locks: model_settings.LaunchLocks = .{};
+    {
+        var file = try model_settings.parse(a, "{\"server\": {\"kv_offload\": \"on\", \"kv_offload_dir\": \"/var/kv\"}}");
+        defer file.deinit();
+        const body = try render(a, "/h/s.json", &file, &.{}, &locks, view);
+        defer a.free(body);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        const srv = parsed.value.object.get("server").?.object;
+        const mode = srv.get("kv_offload").?.object;
+        try testing.expectEqualStrings("on", mode.get("file").?.string);
+        try testing.expectEqualStrings("off", mode.get("default").?.string);
+        try testing.expectEqualStrings("file", mode.get("source").?.string);
+        try testing.expect(!mode.get("locked").?.bool);
+        try testing.expect(mode.get("flag").? == .null);
+        const choices = mode.get("choices").?.array.items;
+        try testing.expectEqual(@as(usize, 2), choices.len);
+        try testing.expectEqualStrings("off", choices[0].string);
+        try testing.expectEqualStrings("on", choices[1].string);
+        try testing.expectEqualStrings("/var/kv", srv.get("kv_offload_dir").?.object.get("file").?.string);
+        try testing.expect(srv.get("kv_offload_ram_gb") == null);
+    }
+    locks.kv_offload.pin("off", .{});
+    {
+        var empty = try model_settings.parse(a, "{}");
+        defer empty.deinit();
+        const body = try render(a, "/h/s.json", &empty, &.{}, &locks, view);
+        defer a.free(body);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        const mode = parsed.value.object.get("server").?.object.get("kv_offload").?.object;
+        try testing.expect(mode.get("file").? == .null);
+        try testing.expectEqualStrings("off", mode.get("flag").?.string);
+        try testing.expectEqualStrings("flag", mode.get("source").?.string);
+        try testing.expect(mode.get("locked").?.bool);
+    }
+
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const ar = arena_state.allocator();
+    try testing.expectEqualStrings("on", parseRequest(ar, "{\"server\":{\"kv_offload\":\"on\"}}").ok.server_edits[0].value.?.string);
+    try testing.expect(parseRequest(ar, "{\"server\":{\"kv_offload\":null}}").ok.server_edits[0].value == null);
+    try expectRejected("{\"server\":{\"kv_offload\":\"maybe\"}}", 400, "invalid_setting");
+    try expectRejected("{\"server\":{\"kv_offload\":true}}", 400, "invalid_setting");
+    try expectRejected("{\"server\":{\"kv_offload\":\"auto\"}}", 400, "invalid_setting");
+    try expectRejected("{\"server\":{\"kv_offload_ram_gb\":8}}", 400, "unknown_setting");
+    try expectRejected("{\"server\":{\"kv_offload_dir\":\"relative\"}}", 400, "invalid_setting");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [512]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(testing.io, &dir_buf)];
+    const path = try std.fmt.allocPrint(ar, "{s}/model-settings.json", .{dir});
+
+    model_settings.launch_locks = .{};
+    var host: TestHost = .{ .io = testing.io, .path = path };
+    const out1 = try save(&host, ar, testing.io, path, parseRequest(ar, "{\"server\":{\"kv_offload\":\"on\",\"kv_offload_dir\":\"/var/kv\"}}").ok, "", null);
+    try testing.expect(out1 == .saved);
+    try testing.expectEqual(@as(?kv_offload_types.Mode, .on), server_state.kvOffloadFile());
+    var dir_out: [std.fs.max_path_bytes]u8 = undefined;
+    try testing.expectEqualStrings("/var/kv", server_state.activeKvOffloadDir(testing.io, &dir_out).?);
+    const active = server_state.activeKvOffloadConfig(testing.io, &dir_out);
+    try testing.expectEqual(kv_offload_types.Mode.on, active.mode);
+    try testing.expectEqualSlices(TestHost.Event, &.{ .write, .forget_all }, host.events[0..host.n_events]);
+
+    host = .{ .io = testing.io, .path = path };
+    const out2 = try save(&host, ar, testing.io, path, parseRequest(ar, "{\"server\":{\"kv_offload\":null,\"kv_offload_dir\":null}}").ok, "", null);
+    try testing.expect(out2 == .saved);
+    try testing.expectEqual(@as(?kv_offload_types.Mode, null), server_state.kvOffloadFile());
+    try testing.expectEqual(@as(?[]const u8, null), server_state.activeKvOffloadDir(testing.io, &dir_out));
+    try testing.expectEqual(kv_offload_types.Mode.off, server_state.activeKvOffloadMode().value);
+
+    // A launch flag keeps outranking the saved value, and saving under it does not force a reload.
+    model_settings.launch_locks.kv_offload.pin("off", .{});
+    server_state.kv_offload_flag = .off;
+    host = .{ .io = testing.io, .path = path };
+    const out3 = try save(&host, ar, testing.io, path, parseRequest(ar, "{\"server\":{\"kv_offload\":\"on\"}}").ok, "", null);
+    try testing.expect(out3 == .saved);
+    try testing.expectEqualStrings("saved; --kv-offload still sets it until a start without it", out3.saved[0]);
+    try testing.expectEqualSlices(TestHost.Event, &.{.write}, host.events[0..host.n_events]);
+    try testing.expectEqual(@as(?kv_offload_types.Mode, .on), server_state.kvOffloadFile());
+    const flagged = server_state.activeKvOffloadMode();
+    try testing.expectEqual(kv_offload_types.Mode.off, flagged.value);
+    try testing.expect(flagged.source == .flag);
 }

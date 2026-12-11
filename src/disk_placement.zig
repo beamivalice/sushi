@@ -105,6 +105,21 @@ pub fn volumeSpaceNear(path: []const u8) ?VolumeSpace {
     }
 }
 
+/// Effective live SSD KV-offload directory: `override_dir` (`--kv-offload-dir` or `server.kv_offload_dir`)
+/// when set, else `$HOME/.cache/sushi/kv_offload`, else `/tmp/sushi-kv-offload`. Single source of truth
+/// shared by all offload runtimes, load preflight, `memory-bill`, `/v1/settings`, and `/v1/models/load-preview`.
+pub fn kvOffloadDir(override_dir: ?[]const u8, buf: *[std.fs.max_path_bytes]u8) []const u8 {
+    if (override_dir) |d| if (d.len > 0 and d.len <= buf.len) {
+        if (d.ptr != buf.ptr) @memcpy(buf[0..d.len], d);
+        return buf[0..d.len];
+    };
+    if (std.c.getenv("HOME")) |home_z| {
+        const home = std.mem.span(home_z);
+        if (std.fmt.bufPrint(buf, "{s}/.cache/sushi/kv_offload", .{home})) |p| return p else |_| {}
+    }
+    return "/tmp/sushi-kv-offload";
+}
+
 /// macOS `struct statfs`, leading fields only; the rest is slack. std has no binding for it.
 const DarwinStatfs = extern struct {
     f_bsize: u32,

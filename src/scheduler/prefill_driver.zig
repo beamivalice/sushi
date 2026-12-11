@@ -1006,6 +1006,42 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                 }
                 lk.mtp = null;
             }
+            if (hot_matched > 0) if (lookup.disk_restore) |dr| if (hc.disk) |*d| if (d.kvp_required) {
+                const mtp_kv_ptr: ?*trunk.KVCache = if (mtp_restored) |*mr| mr.cache.kv() else null;
+                const mtp_pos: usize = if (mtp_restored) |*mr| mr.cache.step() else 0;
+                const ok = host.hooks.prefix.restore_kv_offload_sidecar(
+                    slot.model.handle.?,
+                    slot.cache,
+                    slot.ssm_entries,
+                    mtp_kv_ptr,
+                    d,
+                    dr.id,
+                    hot_matched,
+                    mtp_pos,
+                    xfm_ptr.s,
+                ) catch |err| blk: {
+                    log.warn("[hot-cache] kv-offload .kvp restore e{d} failed: {s} — falling back to cold prefill\n", .{ dr.id, mlx.settledErrorName(err) });
+                    break :blk false;
+                };
+                if (!ok) {
+                    slot.cache.truncate(0, xfm_ptr.s) catch {};
+                    if (slot.ssm_entries) |ents| prefix_cache_mod.HotPrefixCache.resetSsmEntries(ents);
+                    if (dflash_restored) |*dc| {
+                        dc.deinit();
+                        dflash_restored = null;
+                    }
+                    if (mtp_restored) |*mr| {
+                        mr.cache.deinit();
+                        mtp_restored = null;
+                    }
+                    hot_matched = 0;
+                    hot_checked_out = false;
+                    slot.restored_entry.* = 0;
+                    slot.restored_whole.* = false;
+                    slot.restored_disk.* = null;
+                    publishRestoredPrefill(host, slot, 0, .hot, watch_prefill);
+                }
+            };
             // Return any rejected spec-snap or lookup scratch buffers to Metal before `plan()` reserves.
             if (mlx.engine.isStream(xfm_ptr.s)) mlx.engine.trim();
             if (restore_tape_emit.tapeOn()) restore_tape_emit.tapeLookup(.{

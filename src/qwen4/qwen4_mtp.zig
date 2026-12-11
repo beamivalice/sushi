@@ -489,8 +489,21 @@ const PreparedQsaTruncate = struct {
     }
 
     fn commit(self: PreparedQsaTruncate, entry: *SSMCacheEntry) void {
+        const prev = qwen4_qsa_state.qsaAccelConst(entry);
+        const saved_bound = prev.offload_bound;
+        const saved_ctx = prev.offload_ctx;
+        const saved_vt = prev.offload_vt;
+        const saved_slot = prev.offload_slot;
+        const saved_ord = prev.offload_ord;
+        if (saved_bound) {
+            const qa_pre = qwen4_qsa_state.qsaAccel(entry);
+            qa_pre.offload_bound = false;
+            qa_pre.offload_ctx = null;
+            qa_pre.offload_vt = null;
+        }
         ssmFreeQsaState(entry);
         const qa = qwen4_qsa_state.qsaAccel(entry);
+        if (saved_bound) qa.bindOffload(saved_ctx.?, saved_vt.?, saved_slot, saved_ord);
         entry.aux_state = self.aux;
         qa.key_rows = self.key_rows;
         entry.qsa_hist_rows = self.hist_rows;
@@ -504,7 +517,11 @@ pub fn qwen4MtpTruncateLive(self: *Trunk, live: *Qwen4MtpLive, len: usize) !void
     const has_qsa = live.entry.aux_state.ctx != null or live.entry.qsa_pooled.ctx != null;
     if (len == 0 or !has_qsa) {
         try live.cache.truncate(len, self.s);
-        if (len == 0 and has_qsa) ssmFreeQsaState(live.entry);
+        if (len == 0 and has_qsa) {
+            ssmFreeQsaState(live.entry);
+        } else {
+            try qwen4_qsa_state.qsaAccelConst(live.entry).truncateOffload(len);
+        }
         live.qsa_marks.dropAbove(@intCast(len));
         live.seq_offset.* = len;
         return;
@@ -520,6 +537,7 @@ pub fn qwen4MtpTruncateLive(self: *Trunk, live: *Qwen4MtpLive, len: usize) !void
         try live.cache.truncate(len, self.s);
         prep.commit(live.entry);
     }
+    try qwen4_qsa_state.qsaAccelConst(live.entry).truncateOffload(len);
     live.qsa_marks.dropAbove(keep);
     live.seq_offset.* = len;
 }

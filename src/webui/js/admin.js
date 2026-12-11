@@ -120,6 +120,13 @@ function adminLoadPreviewNote(preview, otherReadyIds) {
   if (preview.already_loaded) return "";
   if (preview.in_transition) return preview.state === "loading" ? "Already loading" : "Unloading in progress";
   if (!preview.fits) {
+    if (preview.reason === "insufficient_disk_space" && preview.kv_offload_ssd) {
+      const s = preview.kv_offload_ssd;
+      const need = adminBytes(s.live_spill_bytes);
+      const avail = s.avail_bytes != null ? adminBytes(s.avail_bytes) : "0 B";
+      const maxCtx = s.max_fitting_context > 0 ? ` (max fitting ctx: ${adminTokens(s.max_fitting_context)})` : "";
+      return `Cannot load now: SSD KV offload needs ${need} for ${s.max_concurrent}×${adminTokens(s.context_tokens)} ctx, only ${avail} available after 4 GiB reserve${maxCtx}`;
+    }
     const pinned = (preview.pinned ?? []).filter(Boolean);
     const why = preview.reason === "count_cap" ? "active model limit reached" : "not enough resident memory";
     return pinned.length ? `Cannot load now: ${why} (in use: ${pinned.join(", ")})` : `Cannot load now: ${why}`;
@@ -133,6 +140,11 @@ function adminLoadPreviewNote(preview, otherReadyIds) {
     const parked = cedes.some((x) => x.flushes_parked || Number(x.parked_bytes) > 0);
     const names = cedes.map((x) => x.id).join(", ");
     parts.push(`${names} will cede ${adminBytes(totalCede)}${parked ? " (flushing cached prompts)" : ""}`);
+  }
+  if (preview.kv_offload_ssd && Number(preview.kv_offload_ssd.live_spill_bytes) > 0) {
+    const s = preview.kv_offload_ssd;
+    const avail = s.avail_bytes != null ? ` / ${adminBytes(s.avail_bytes)} free` : "";
+    parts.push(`SSD KV offload: up to ${adminBytes(s.live_spill_bytes)} (${s.max_concurrent}×${adminTokens(s.context_tokens)} ctx${avail})`);
   }
   if (parts.length) return parts.join(" · ");
   return others.length ? `Co-resides alongside ${others.join(", ")} (no unload needed)` : "";
@@ -463,7 +475,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   };
   const isOff = (flag) => flag === "off" || flag === "false" || flag === "--loop off" || flag === "--loop-depth 1" || flag === "--ds41-mlx-engine" || flag === "--qwen-mlx-engine" || /^--no-/.test(flag);
   // The server may send a flag's whole spelling ("--qwen-mlx-engine") or just its value ("8").
-  const flagName = (key) => KEY[key]?.[2] ?? { prefix_cache_disk_gb: "--prefix-cache-disk", port: "--port", mcp_port: "--mcp-port", workspace_root: "--mcp-root", update_check: "--no-update-check", pack_update_check: "--no-update-check", skip_mem_preflight: "--skip-mem-preflight", wired_margin_gib: "--wired-margin-gib", continue_after_thought: "--no-continue-after-thought", hf_cache: "--hf-cache", ban_script: "--ban-script" }[key] ?? "";
+  const flagName = (key) => KEY[key]?.[2] ?? { prefix_cache_disk_gb: "--prefix-cache-disk", port: "--port", mcp_port: "--mcp-port", workspace_root: "--mcp-root", update_check: "--no-update-check", pack_update_check: "--no-update-check", skip_mem_preflight: "--skip-mem-preflight", wired_margin_gib: "--wired-margin-gib", continue_after_thought: "--no-continue-after-thought", hf_cache: "--hf-cache", ban_script: "--ban-script", kv_offload: "--kv-offload" }[key] ?? "";
   // The model-settings.json key beside its launch flag, after any engineering name the plain label replaced.
   const keyTerm = (key, eng = KEY[key]?.[4]) => `${[eng, key].filter(Boolean).join(", ")}${flagName(key) ? ` (${flagName(key)})` : ""}`;
   const flagText = (key, flag) => /^--/.test(flag) ? flag : key === "mtp" || key === "vision" || key === "loop" ? flagName(key).replace("--", isOff(flag) ? "--no-" : "--") : flagName(key) ? `${flagName(key)} ${flag}` : "";
@@ -1135,10 +1147,29 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
         hint = effDepth != null && effDepth < 3 ? "Inactive below pass depth 3" : "Active at pass depth ≥ 3";
       }
     }
+    if (key === "ctx_size" && !P.errors[key]) {
+      const ssd = SM.estimateKvOffloadSsd(m, P.texts, A.settings?.server);
+      if (ssd) {
+        const ssdNote = ssd.liveSpillBytes === 0
+          ? `SSD KV offload: 0 B spill (fits RAM pool)`
+          : ssd.fits
+            ? `SSD KV offload: up to ${adminBytes(ssd.liveSpillBytes)} (${ssd.maxConcurrent}×${adminBytes(ssd.perReqBytes)}${ssd.availBytes != null ? `; ${adminBytes(ssd.availBytes)} free` : ""})`
+            : `SSD KV offload needs ${adminBytes(ssd.liveSpillBytes)} for ${ssd.maxConcurrent}×${adminTokens(ssd.contextTokens)} ctx, only ${adminBytes(ssd.availBytes)} free (max ~${adminTokens(ssd.maxCtx)} ctx — load will be refused)`;
+        hint = [hint, ssdNote].filter(Boolean).join(" · ");
+      }
+    }
     if (changed) hint = [hint, `was ${saved ? (PCT_KEYS[key] ? `${saved}%` : saved) : "Default"}`].filter(Boolean).join(" · ");
     setText(S.hint, hint);
     const ignored = s.invalid ? `The saved value ${JSON.stringify(s.invalid.value)} is not valid (expected ${s.invalid.expected}), so it is ignored until you change it.` : "";
-    setText(S.bad, why ? "" : P.errors[key] || P.refused[key] || ignored);
+    const ssdErr = key === "ctx_size" && !why && !P.errors[key] && !P.refused[key]
+      ? (() => {
+          const ssd = SM.estimateKvOffloadSsd(m, P.texts, A.settings?.server);
+          return ssd && !ssd.fits && ssd.availBytes != null
+            ? `Not enough free SSD space for KV offload: needs ${adminBytes(ssd.liveSpillBytes)}, only ${adminBytes(ssd.availBytes)} available after 4 GiB reserve (max ~${adminTokens(ssd.maxCtx)} ctx).`
+            : "";
+        })()
+      : "";
+    setText(S.bad, why ? "" : P.errors[key] || P.refused[key] || ssdErr || ignored);
   }
 
   function destroyForm(F) {
@@ -1614,7 +1645,8 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       const rawCap = Number(ns.tier?.cap_bytes) || (Number.isFinite(savedDiskGb) && savedDiskGb > 0 ? savedDiskGb * GiB : 0) || Number(A.settings?.server?.prefix_cache_disk_gb?.effective_bytes) || 0;
       const hasCap = Number.isFinite(rawCap) && rawCap > 0;
       const agoStr = adminAgo(ns.newest_mtime, Date.now());
-      const cSig = `${ns.bytes}|${hasCap ? rawCap : 0}|${ns.entries}|${agoStr}`;
+      const nsKvp = Number(ns.kvp_bytes) || 0;
+      const cSig = `${ns.bytes}|${hasCap ? rawCap : 0}|${ns.entries}|${agoStr}|${nsKvp}`;
       if (F.cacheMeterSig !== cSig) {
         F.cacheMeterSig = cSig;
         F.cacheMeter.update({
@@ -1623,7 +1655,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
           thresholds: hasCap ? { warn: 80, err: 95 } : null,
           tone: "info",
           captionLeft: hasCap ? `SSD cache used: ${adminBytes(ns.bytes)} / ${adminBytes(rawCap)}` : `SSD cache used: ${adminBytes(ns.bytes)} (uncapped)`,
-          captionRight: `${ns.entries} ${ns.entries === 1 ? "entry" : "entries"} · last used ${agoStr}`,
+          captionRight: `${ns.entries} ${ns.entries === 1 ? "entry" : "entries"}${nsKvp > 0 ? ` · ${adminBytes(nsKvp)} .kvp` : ""} · last used ${agoStr}`,
         });
       }
       const mine = A.busy.has(JSON.stringify(reqModel(m.id)));
@@ -1851,20 +1883,22 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   const clearNamespace = (n) => clearCache({ title: "Clear this cache?", body: "Deletes a cache no loaded model uses. It cannot be restored.", bytes: n.bytes, req: { scope: "namespace", id: n.id } });
   const staleBytes = (c) => c.namespaces.filter((n) => !n.model && !n.held_by_other_process).reduce((a, n) => a + n.bytes, 0);
   const allBytes = (c) => c.namespaces.filter((n) => !n.held_by_other_process).reduce((a, n) => a + n.bytes, 0);
+  const kvpBytes = (c) => c.namespaces.filter((n) => !n.held_by_other_process).reduce((a, n) => a + (Number(n.kvp_bytes) || 0), 0);
   function clearScope(scope) {
-    const c = A.cache, all = scope === "all";
+    const c = A.cache, all = scope === "all", kvp = scope === "kvp";
     if (!c) return;
     const loaded = c.namespaces.filter((n) => n.model).map((n) => n.model), other = c.namespaces.filter((n) => n.held_by_other_process).length;
     return clearCache({
-      title: all ? "Clear all caches?" : "Clear unused caches?",
-      body: all ? `Deletes every cache${loaded.length ? `, including ${loaded.join(", ")}'s` : ""}. Requests re-read their prompts in full until they rebuild.` : "Deletes the caches no loaded model uses. A model rebuilds its cache as you chat; these cannot be restored.",
-      bytes: all ? allBytes(c) : staleBytes(c),
-      kept: [...(all ? [] : loaded.map((id) => `${id} (loaded)`)), ...(other ? [`${other} in use by another server`] : [])].join(", "),
+      title: kvp ? "Clear .kvp sidecars?" : all ? "Clear all caches?" : "Clear unused caches?",
+      body: kvp ? "Deletes SSD KV-offload .kvp page sidecars. Offloaded prompts will re-read from scratch until they rebuild." : all ? `Deletes every cache${loaded.length ? `, including ${loaded.join(", ")}'s` : ""}. Requests re-read their prompts in full until they rebuild.` : "Deletes the caches no loaded model uses. A model rebuilds its cache as you chat; these cannot be restored.",
+      bytes: kvp ? kvpBytes(c) : all ? allBytes(c) : staleBytes(c),
+      kept: kvp ? (other ? `${other} in use by another server` : "") : [...(all ? [] : loaded.map((id) => `${id} (loaded)`)), ...(other ? [`${other} in use by another server`] : [])].join(", "),
       req: { scope },
     });
   }
   q("clearStale").addEventListener("click", () => clearScope("stale"));
   q("clearAll").addEventListener("click", () => clearScope("all"));
+  q("clearKvp")?.addEventListener("click", () => clearScope("kvp"));
 
   // The wired-limit command: the limit in MB is the box (default: RAM in GB less 4), kept in this browser.
   const WIRED_KEY = "sushi-wired-limit-mb", WIRED_SPEC = { type: "int", min: 1, max: 4294967 };
@@ -2212,6 +2246,29 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   banScriptRow.ctl.append(banScriptTri, banScriptRow.bad);
   q("banScriptSet").replaceWith(banScriptRow.row);
 
+  const KV_OFFLOAD_CHOICES = [[null, "Default (Off)"], ["off", "Off"], ["on", "On"]];
+  const KV_OFFLOAD_HELP = "Spills KV-cache pages to the SSD and prefetches them behind decode so very long contexts fit in RAM; the memory bill sizes the RAM page pool itself. Applies at each model's next load; models with no offloadable KV ignore it.";
+  const kvOffloadRow = setRow(
+    "kv_offload",
+    "SSD KV offload",
+    null,
+    KV_OFFLOAD_HELP,
+    keyTerm("kv_offload", "SSD KV-cache offload"),
+  );
+  const kvOffloadBtns = KV_OFFLOAD_CHOICES.map(([value, text]) => h("button", {
+    type: "button",
+    "data-value": String(value),
+    text,
+    onclick: (e) => {
+      const button = e.currentTarget;
+      if (A.savingServer.has("kv_offload") || A.settings?.server?.kv_offload?.locked) return;
+      saveServer("kv_offload", value, "Saved.", button, "Saving…");
+    },
+  }));
+  const kvOffloadTri = h("div", { class: "tri", role: "group", "aria-label": "SSD KV offload", "data-ui": "segmented-control" }, ...kvOffloadBtns);
+  kvOffloadRow.ctl.append(kvOffloadTri, kvOffloadRow.bad);
+  q("kvOffloadSet").replaceWith(kvOffloadRow.row);
+
   // The thinking-effort card: one tab per family, a row per effort word.
   const E = { fam: null, drafts: {}, defaults: {}, sel: {}, errs: {}, serr: "", sig: {}, saving: false };
   const effFam = () => A.settings?.effort?.families?.find((f) => f.family === E.fam);
@@ -2419,7 +2476,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     adminAttempt(A.serr, key);
     A.savingServer.add(key);
     let saved = false;
-    const toggleEntry = TOGGLE_BY_KEY.get(key) || (key === "ban_script" ? { key: "ban_script", btns: banScriptBtns, tri: banScriptTri } : null);
+    const toggleEntry = TOGGLE_BY_KEY.get(key) || (key === "ban_script" ? { key: "ban_script", btns: banScriptBtns, tri: banScriptTri } : key === "kv_offload" ? { key: "kv_offload", btns: kvOffloadBtns, tri: kvOffloadTri } : null);
     const isMcp = key === "mcp_port";
     const runPost = async () => {
       try {
@@ -2480,6 +2537,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
         }
         if (A.settings?.server) {
           if (key === "ban_script" && A.settings.server.ban_script) renderBanScript(A.settings.server.ban_script);
+          else if (key === "kv_offload" && A.settings.server.kv_offload) renderKvOffload(A.settings.server.kv_offload);
           else renderToggles(A.settings.server);
         }
         if (A.view === "models" && !isToggleBtn) renderModels();
@@ -2529,10 +2587,37 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     if (s.server.max_request_mb) renderRequestLimit(s.server.max_request_mb);
     if (s.server.max_concurrent) renderConcurrent(s.server.max_concurrent);
     const hasBanScript = !!s.server.ban_script;
-    setHidden(q("secAdvanced"), !hasBanScript);
+    const hasKvOffload = !!s.server.kv_offload;
+    setHidden(q("secAdvanced"), !hasBanScript && !hasKvOffload);
     setHidden(q("banScriptCard"), !hasBanScript);
     if (hasBanScript) renderBanScript(s.server.ban_script);
+    setHidden(q("kvOffloadCard"), !hasKvOffload);
+    if (hasKvOffload) renderKvOffload(s.server.kv_offload);
     renderToggles(s.server);
+  }
+  function renderKvOffload(st) {
+    const locked = !!st.locked, saving = A.savingServer.has("kv_offload");
+    const shown = locked ? String(st.flag ?? "off") : String(st.file);
+    badges(kvOffloadRow.badge, st, st.applies);
+    if (!saving) UI?.patchData(kvOffloadTri, "value", shown);
+    UI?.patchData(kvOffloadTri, "locked", String(locked || saving));
+    for (const b of kvOffloadBtns) {
+      const sel = b.dataset.value === shown;
+      b.disabled = locked || saving;
+      if (!saving) {
+        b.setAttribute("aria-pressed", String(sel));
+        UI?.patchData(b, "selected", String(sel));
+      }
+    }
+    setText(kvOffloadRow.help, locked ? flagHelp("kv_offload", st.flag) : KV_OFFLOAD_HELP);
+    setText(kvOffloadRow.bad, A.serr.kv_offload || "");
+    syncFieldRowState(kvOffloadRow.row, {
+      source: locked ? "flag" : st.file != null ? "file" : "default",
+      applyMode: applyModeOf(st.applies),
+      dirty: false,
+      invalid: !!kvOffloadRow.bad.textContent,
+      locked,
+    });
   }
   function renderBanScript(st) {
     const locked = !!st.locked, saving = A.savingServer.has("ban_script");
@@ -2593,7 +2678,10 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     const volume = c.volume;
     const volumeLabel = volume?.name || "Cache disk not found";
     const cachePath = volume?.path || c.root || "-";
+    const totalKvp = Number(c.total_kvp_bytes) || c.namespaces.reduce((a, n) => a + (Number(n.kvp_bytes) || 0), 0);
+    const kvpNsCount = c.namespaces.filter((n) => (Number(n.kvp_bytes) || 0) > 0).length;
     const kv = [["Stored on", `${volumeLabel} · ${cachePath}`], ["Write rate", rate === null ? "-" : rate ? `${adminBytes(rate)}/s` : "idle"]];
+    if (totalKvp > 0) kv.push(["KV-offload (.kvp)", `${adminBytes(totalKvp)} across ${kvpNsCount} ${kvpNsCount === 1 ? "cache" : "caches"}`]);
     fill(q("cacheKv"), JSON.stringify(kv), () => kvRows(kv, ["Stored on"]));
     const folderRow = q("cacheKv").querySelectorAll("span");
     if (folderRow.length > 1 && folderRow[1].title !== cachePath) folderRow[1].title = cachePath;
@@ -2629,7 +2717,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       const perSec = (n) => { const r = A.rates.get(n.id); return r === undefined ? "-" : r ? `${adminBytes(r)}/s` : "idle"; };
       const nsRow = (n) => h("tr", {},
         h("td", { class: "wrap" }, h("span", { class: `dot ${n.model ? "ok" : "off"}`, style: "display:inline-block;margin-right:6px" }), n.model || (n.held_by_other_process ? "Other sushi server" : h("span", { class: "tip-u", tabindex: "0", text: "Unused", "data-tip": "No loaded model uses this cache: an older sushi version, a changed model, or a model that is not loaded.", "data-term": "stale prefix cache namespace" }))),
-        td(adminBytes(n.bytes), "n"), td(adminAgo(n.newest_mtime, now)), td(String(n.entries), "n adv"), td(n.id.slice(0, 8), "adv mono", { title: n.id }),
+        (Number(n.kvp_bytes) || 0) > 0 ? h("td", { class: "n" }, adminBytes(n.bytes), h("span", { class: "muted", style: "display:block;font-size:var(--fs-xs)", text: `${adminBytes(n.kvp_bytes)} .kvp` })) : td(adminBytes(n.bytes), "n"), td(adminAgo(n.newest_mtime, now)), td(String(n.entries), "n adv"), td(n.id.slice(0, 8), "adv mono", { title: n.id }),
         td(n.tier ? `${adminBytes(n.tier.used_bytes)} / ${adminBytes(n.tier.cap_bytes)}` : "-", "n adv"), td(n.tier ? adminBytes(n.tier.written_bytes) : "-", "n adv"), td(perSec(n), "n adv"),
         h("td", { class: "n" }, act(n)));
       // Many unused namespaces would make the page grow without bound: collapse them behind one summary row.
@@ -2681,7 +2769,8 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     }
     setHidden(q("clearBox"), allBytes(c) === 0);
     setHidden(q("clearNote"), staleBytes(c) === 0);
-    for (const [id, bytes, label, scope] of [["clearStale", staleBytes(c), "Clear unused caches", "stale"], ["clearAll", allBytes(c), "Clear all caches", "all"]]) {
+    for (const [id, bytes, label, scope] of [["clearStale", staleBytes(c), "Clear unused caches", "stale"], ["clearAll", allBytes(c), "Clear all caches", "all"], ["clearKvp", kvpBytes(c), "Clear .kvp sidecars", "kvp"]]) {
+      if (!q(id)) continue;
       const mine = A.busy.has(JSON.stringify({ scope }));
       setText(q(id), mine ? "Clearing…" : `${label} (${adminBytes(bytes)})…`);
       setHidden(q(id), bytes === 0);
@@ -2869,7 +2958,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     alertIn(q("modelsAlert"), msg, true);
     alertIn(q("settingsAlert"), msg, true);
     const off = !!msg && !!A.settings;
-    for (const id of ["modelsMd", "wiredCard", "hfCacheCard", "cacheCard", "effortCard", "concurrencyCard", "portCard", "mcpCard", "requestCard", "repliesCard", "memoryCard", "updatesCard", "aboutCard", "banScriptCard"]) {
+    for (const id of ["modelsMd", "wiredCard", "hfCacheCard", "cacheCard", "effortCard", "concurrencyCard", "portCard", "mcpCard", "requestCard", "repliesCard", "memoryCard", "updatesCard", "aboutCard", "banScriptCard", "kvOffloadCard"]) {
       q(id).classList.toggle("stale-view", off);
       if (q(id).inert !== off) q(id).inert = off;
     }

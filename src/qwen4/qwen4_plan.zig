@@ -2052,6 +2052,10 @@ pub fn record(xfm: *Trunk, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConf
         defer scope.end();
         try qsa_attn.settleQsaAttnWidth(xfm.s, cfg, kv);
         if (xfm.arch_state.qwen4.mtp != null) try qsa_attn.settleQsaAttnWidth(xfm.s, cfg, qwen4_common.qwen4MtpHeadKvConfig(kv));
+        if (xfm.arch_state.qwen4.kv_offload != null) {
+            try qsa_attn.settleQsaAttnSlabWidth(xfm.s, cfg, kv);
+            if (xfm.arch_state.qwen4.mtp != null) try qsa_attn.settleQsaAttnSlabWidth(xfm.s, cfg, qwen4_common.qwen4MtpHeadKvConfig(kv));
+        }
     }
     const p = try gpa.create(Plans);
     errdefer gpa.destroy(p);
@@ -2606,6 +2610,7 @@ pub const EnvelopeKeyInput = struct {
     ple_conv_kernel: u32 = 0,
     image_token_id: u32 = 0,
     streaming: cooler_pipelines.EnvelopeStreaming = .{},
+    kv_offload: cooler_pipelines.EnvelopeKvOffload = .{},
     dflash_loaded: bool = false,
     stream_f32: bool = false,
     decode_async_ladder: u32 = 0,
@@ -2664,6 +2669,20 @@ pub fn envelopeKeyFor(
     max_patches: u64,
     has_suppress: bool,
 ) [32]u8 {
+    return envelopeKeyForOffload(manifest_key, xfm, reach, kv, joined, tower, max_patches, has_suppress, .off);
+}
+
+pub fn envelopeKeyForOffload(
+    manifest_key: manifest.Key,
+    xfm: *const Trunk,
+    reach: usize,
+    kv: KVQuantConfig,
+    joined: usize,
+    tower: ?*const qwen_vision.QwenVision,
+    max_patches: u64,
+    has_suppress: bool,
+    offload: cooler_pipelines.EnvelopeKvOffload,
+) [32]u8 {
     const cfg = &xfm.config;
     const has_mtp = xfm.arch_state.qwen4.mtp != null;
     const loop_active = if (xfm.arch_state.qwen4.loop) |lp| lp.isActive() else false;
@@ -2721,6 +2740,7 @@ pub fn envelopeKeyFor(
         .ple_conv_kernel = cfg.ple_conv_kernel,
         .image_token_id = cfg.image_token_id,
         .streaming = cooler_pipelines.EnvelopeStreaming.fromEngine(cfg.expert_streaming, xfm.expert_stream),
+        .kv_offload = offload,
         .dflash_loaded = cfg.dflash.loaded,
         .stream_f32 = xfm.arch_state.qwen4.stream_f32 or trunk_mod.diagEnvOn("QWEN4_STREAM_F32"),
         .decode_async_ladder = xfm.arch_state.qwen4.decode_async_ladder,
@@ -2763,6 +2783,10 @@ pub fn restoreFromEnvelope(
         defer scope.end();
         try qsa_attn.settleQsaAttnWidth(xfm.s, cfg, kv);
         if (xfm.arch_state.qwen4.mtp != null) try qsa_attn.settleQsaAttnWidth(xfm.s, cfg, qwen4_common.qwen4MtpHeadKvConfig(kv));
+        if (xfm.arch_state.qwen4.kv_offload != null) {
+            try qsa_attn.settleQsaAttnSlabWidth(xfm.s, cfg, kv);
+            if (xfm.arch_state.qwen4.mtp != null) try qsa_attn.settleQsaAttnSlabWidth(xfm.s, cfg, qwen4_common.qwen4MtpHeadKvConfig(kv));
+        }
     }
     const p = try gpa.create(Plans);
     errdefer gpa.destroy(p);

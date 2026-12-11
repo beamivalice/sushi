@@ -27,6 +27,9 @@ const arch_admission = @import("arch/config.zig");
 const arch_flags = @import("arch/flags.zig");
 const arch_media = @import("arch/media.zig");
 const arch_memory_bill = @import("arch/memory_bill.zig");
+const arch_kv_offload = @import("arch/kv_offload.zig");
+const kv_offload_types = @import("kv_offload/types.zig");
+const disk_placement = @import("disk_placement.zig");
 const kv_quant = @import("kv_quant.zig");
 const model_settings = @import("model_settings.zig");
 const settings_schema = @import("settings_schema.zig");
@@ -71,6 +74,10 @@ pub const Options = struct {
     wired_margin_bytes: ?u64 = null,
     drop_expert: u16 = 0,
     loop: loop_spec.LoopSpec = .{},
+    kv_offload_mode: kv_offload_types.Mode = .off,
+    kv_offload_dir: ?[]const u8 = null,
+    /// Optional synthetic free-bytes override for deterministic unit tests (null = probe host volume).
+    kv_offload_free_bytes_override: ?u64 = null,
     arch: arch_memory_bill.Options = .{},
     plan_envelope_path: ?[]const u8 = null,
     json: bool = false,
@@ -213,6 +220,8 @@ pub fn parseArgs(args: []const []const u8) ParseResult {
     opts.wired_margin_bytes = flags.wired_margin_bytes;
     opts.drop_expert = flags.drop_expert;
     opts.loop = flags.loop;
+    opts.kv_offload_mode = flags.kv_offload_mode;
+    opts.kv_offload_dir = flags.kv_offload_dir;
     opts.plan_envelope_path = flags.plan_envelope_path;
     opts.json = flags.json;
     return .{ .ok = opts };
@@ -372,6 +381,10 @@ pub const Report = struct {
     kv_bytes_per_token: u64 = 0,
     kv_per_request_bytes: u64 = 0,
     kv_total_bytes: u64 = 0,
+    kv_offload_active: bool = false,
+    kv_offload_slab_bytes: u64 = 0,
+    kv_offload_ssd: kv_offload_types.SsdSpillBill = .{},
+    kv_offload_dir: ?[]u8 = null,
 
     window_tokens: u32 = 0,
     requested_context_tokens: u32 = 0,
@@ -394,6 +407,7 @@ pub const Report = struct {
         allocator.free(self.gpu_arch);
         allocator.free(self.budget_source);
         allocator.free(self.kv_quant_name);
+        if (self.kv_offload_dir) |d| allocator.free(d);
         if (self.refusal_reason) |r| allocator.free(r);
         self.* = undefined;
     }
@@ -1074,7 +1088,7 @@ fn sizeLedgerAdmission(
     early_refusal: *?[]u8,
 ) !void {
     const conc: u64 = @max(1, report.max_concurrent);
-    const fixed_before_arena = report.weights_and_slots_total_bytes +| report.host_restore_points_bytes +| report.margin_bytes;
+    const fixed_before_arena = report.weights_and_slots_total_bytes +| report.kv_offload_slab_bytes +| report.host_restore_points_bytes +| report.margin_bytes;
     const room_before_arena = effective_budget -| fixed_before_arena;
 
     const narrow_terms = bills_ledger.ledgerTermsAt(config, kv_bits, chunk_bounds.min).?;
@@ -1295,7 +1309,10 @@ pub fn compute(
 
     var config = try model_parse.parseConfig(io, allocator, abs_dir);
     defer config.deinit(allocator);
-    const bill_env = arch_memory_bill.BillEnv.fromOptions(opts.arch, opts.kv_quant_flag != null, opts.mtp_head_kv_quant, opts.drop_expert != 0, opts.loop);
+    const bill_env = arch_memory_bill.BillEnv.fromOptions(opts.arch, opts.kv_quant_flag != null, opts.mtp_head_kv_quant, opts.drop_expert != 0, opts.loop).withKvOffload(.{
+        .mode = opts.kv_offload_mode,
+        .dir = opts.kv_offload_dir,
+    });
     const resolve_env = resolveEnvFor(opts, machine);
     applyBillOptions(&config, opts, machine, bill_env, resolve_env);
 
@@ -1368,6 +1385,7 @@ pub fn compute(
     const vision_on = config.has_vision and vision_choice.on;
     config.keeps_tower = vision_on;
     settings_resolve.resolveConcurrencyWith(&config, resolve_env);
+    bill_env.planKvOffload(&config, @intCast(bills_policy.defaultKvBits(&config)), resolve_env.total_mem_bytes orelse status.getTotalMemBytes());
 
     const kv_cfg = bills_policy.configuredKvQuantFor(&config);
     const kv_bits = bills_policy.defaultKvBits(&config);
@@ -1436,8 +1454,11 @@ pub fn compute(
     );
 
     settings_resolve.resolveConcurrencyWith(&config, resolve_env);
+    bill_env.planKvOffload(&config, @intCast(bills_policy.defaultKvBits(&config)), resolve_env.total_mem_bytes orelse status.getTotalMemBytes());
     settings_resolve.resolvePrefixCacheWith(&config, resolve_env);
     report.max_concurrent = @max(1, config.max_concurrent);
+    report.kv_offload_active = config.kv_offload_active;
+    report.kv_offload_slab_bytes = config.kv_offload_slab_bytes;
 
     report.weights_and_slots_total_bytes = report.weights_resident_total_bytes +| report.expert_cache_bytes +| report.expert_stream_scratch_bytes;
     report.host_restore_points_bytes = if (is_ledger) bills_policy.heldPointsBill(&config) else 0;
@@ -1490,6 +1511,27 @@ pub fn compute(
             chunk_bounds,
             &early_refusal,
         );
+    }
+
+    if (config.kv_offload_active) {
+        var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const offload_dir = disk_placement.kvOffloadDir(opts.kv_offload_dir, &dir_buf);
+        report.kv_offload_dir = try allocator.dupe(u8, offload_dir);
+        const free_bytes: ?u64 = opts.kv_offload_free_bytes_override orelse (if (disk_placement.volumeSpaceNear(offload_dir)) |v| v.free else null);
+        var ssd_bill = arch_kv_offload.ssdSpillBill(&config, @intCast(kv_bits), report.effective_context_tokens, report.max_concurrent, free_bytes);
+        if (!ssd_bill.fits and report.fits) {
+            if (opts.ctx_size == 0 and ssd_bill.max_fitting_context >= 256) {
+                report.effective_context_tokens = ssd_bill.max_fitting_context;
+                report.max_fitting_context_tokens = @min(report.max_fitting_context_tokens, ssd_bill.max_fitting_context);
+                ssd_bill = arch_kv_offload.ssdSpillBill(&config, @intCast(kv_bits), report.effective_context_tokens, report.max_concurrent, free_bytes);
+            } else {
+                report.fits = false;
+                var rbuf: [2048]u8 = undefined;
+                const rtext = bills_refusal.kvOffloadDiskRefusalText(&rbuf, ssd_bill, offload_dir);
+                if (report.refusal_reason == null) report.refusal_reason = try allocator.dupe(u8, rtext);
+            }
+        }
+        report.kv_offload_ssd = ssd_bill;
     }
 
     report.remaining_bytes = report.effective_budget_bytes -| report.total_need_bytes;
@@ -1571,6 +1613,9 @@ pub fn writeText(r: *const Report, w: *std.Io.Writer) !void {
         }
     }
 
+    if (r.kv_offload_active and r.kv_offload_slab_bytes > 0) {
+        try w.print("  KV offload slab pool: {s:>10}  (RAM page pool for --kv-offload on)\n", .{fmtSize(&b1, r.kv_offload_slab_bytes)});
+    }
     try w.print("  arenas / scratch:     {s:>10}  ({s}", .{ fmtSize(&b1, r.arena_total_bytes), r.arena_source.label() });
     if (r.narrow_arena_bytes > 0) {
         try w.print(": narrow {s} + wide {s}", .{ fmtSize(&b1, r.narrow_arena_bytes), fmtSize(&b2, r.wide_arena_bytes) });
@@ -1612,6 +1657,33 @@ pub fn writeText(r: *const Report, w: *std.Io.Writer) !void {
     });
     if (r.requested_context_tokens > 0) try w.print(", requested {d}", .{r.requested_context_tokens});
     try w.print(")\n", .{});
+    if (r.kv_offload_active) {
+        const s = r.kv_offload_ssd;
+        const dir = r.kv_offload_dir orelse "";
+        if (s.live_spill_bytes == 0) {
+            try w.print("  SSD KV offload:       0 B spill  ({d}x{d} ctx needs {s}, fits in {s} RAM pool; dir={s})\n", .{
+                s.max_concurrent,
+                s.context_tokens,
+                fmtSize(&b1, s.total_bytes),
+                fmtSize(&b2, s.slab_pool_bytes),
+                dir,
+            });
+        } else if (s.avail_bytes) |avail| {
+            try w.print("  SSD KV offload:       up to {s}  ({s}/req, {s} available after 4 GiB reserve, max ctx {d}; dir={s})\n", .{
+                fmtSize(&b1, s.live_spill_bytes),
+                fmtSize(&b2, s.per_request_bytes),
+                fmtSize(&b3, avail),
+                s.max_fitting_context,
+                dir,
+            });
+        } else {
+            try w.print("  SSD KV offload:       up to {s}  ({s}/req; dir={s})\n", .{
+                fmtSize(&b1, s.live_spill_bytes),
+                fmtSize(&b2, s.per_request_bytes),
+                dir,
+            });
+        }
+    }
 
     if (r.fits) {
         try w.print("  verdict:              FITS  (total {s} / budget {s}, headroom {s})\n", .{
@@ -1683,6 +1755,7 @@ pub fn writeJson(r: *const Report, w: *std.Io.Writer) !void {
     try jw.fieldInt("kv_bytes_per_token", r.kv_bytes_per_token);
     try jw.fieldInt("kv_per_request_bytes", r.kv_per_request_bytes);
     try jw.fieldInt("kv_total_bytes", r.kv_total_bytes);
+    try jw.fieldInt("kv_offload_slab_bytes", r.kv_offload_slab_bytes);
     try jw.fieldInt("model_bill_bytes", r.model_bill_bytes);
     try jw.fieldInt("total_need_bytes", r.total_need_bytes);
     try jw.endObject();
@@ -1704,6 +1777,17 @@ pub fn writeJson(r: *const Report, w: *std.Io.Writer) !void {
         try jw.fieldNull("min_budget_gb");
     }
     try jw.fieldOptStr("refusal_reason", r.refusal_reason);
+    try jw.beginObjectField("kv_offload");
+    try jw.fieldBool("active", r.kv_offload_active);
+    try jw.fieldInt("slab_pool_bytes", r.kv_offload_slab_bytes);
+    try jw.fieldOptStr("dir", r.kv_offload_dir);
+    try jw.fieldInt("per_request_bytes", r.kv_offload_ssd.per_request_bytes);
+    try jw.fieldInt("total_bytes", r.kv_offload_ssd.total_bytes);
+    try jw.fieldInt("live_spill_bytes", r.kv_offload_ssd.live_spill_bytes);
+    try jw.fieldOptInt("avail_bytes", r.kv_offload_ssd.avail_bytes);
+    try jw.fieldInt("max_fitting_context", r.kv_offload_ssd.max_fitting_context);
+    try jw.fieldBool("fits", r.kv_offload_ssd.fits);
+    try jw.endObject();
     try jw.endObject();
     try jw.endObject();
     try w.writeByte('\n');
@@ -1817,6 +1901,12 @@ test "memory-bill: parseArgs handles flags, help, missing pack, invalid values, 
     try testing.expectEqual(error.BadValue, parseArgs(&.{ "/tmp/pack", "--ctx-size", "abc" }).err.code);
     try testing.expectEqual(error.BadValue, parseArgs(&.{ "/tmp/pack", "--memory-budget-gb", "12.34" }).err.code);
     try testing.expectEqual(error.BadValue, parseArgs(&.{ "/tmp/pack", "--kv-quant", "3" }).err.code);
+    try testing.expectEqual(error.BadValue, parseArgs(&.{ "/tmp/pack", "--kv-offload", "maybe" }).err.code);
+    try testing.expectEqual(error.MissingValue, parseArgs(&.{ "/tmp/pack", "--kv-offload" }).err.code);
+    try testing.expectEqual(error.MissingValue, parseArgs(&.{ "/tmp/pack", "--kv-offload-dir" }).err.code);
+    const kvo_ok = parseArgs(&.{ "/tmp/pack", "--kv-offload", "on", "--kv-offload-dir", "/tmp/kvo" }).ok;
+    try testing.expectEqual(kv_offload_types.Mode.on, kvo_ok.kv_offload_mode);
+    try testing.expectEqualStrings("/tmp/kvo", kvo_ok.kv_offload_dir.?);
     try testing.expectEqual(error.BadValue, parseArgs(&.{ "/tmp/pack", "--prefill-chunk-max", "777" }).err.code);
     try testing.expectEqual(error.BadValue, parseArgs(&.{ "/tmp/pack", "--max-concurrent", "0" }).err.code);
     try testing.expectEqual(error.MissingValue, parseArgs(&.{ "/tmp/pack", "--prefix-cache-disk" }).err.code);

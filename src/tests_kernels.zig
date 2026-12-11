@@ -20,6 +20,7 @@ test {
     _ = @import("fp8_block.zig");
     _ = @import("fp8_int8_nax.zig");
     _ = @import("hc_kernels.zig");
+    _ = @import("kv_offload_gpu_test.zig");
     _ = @import("linear.zig");
     _ = @import("metal.zig");
     _ = @import("metal_mlx.zig");

@@ -14,6 +14,7 @@ const loop_spec = @import("loop_spec.zig");
 const flag_value = @import("flag_value.zig");
 const prefix_policy = @import("prefix_policy.zig");
 const script_ban = @import("text/script_ban.zig");
+const kv_offload_types = @import("kv_offload/types.zig");
 
 // ── Shared Defaults & Bounds ──
 
@@ -353,6 +354,19 @@ pub fn parsePrefixCacheMemJsonTenths(v: std.json.Value) ?u32 {
     return parseTenthsJson(v, 0, 5120);
 }
 
+/// `--kv-offload` / `server.kv_offload` choices (default `off`; `on` lets D97 size the slab pool).
+pub const kv_offload_mode_choices = [_][]const u8{ "off", "on" };
+
+pub fn parseKvOffloadMode(s: []const u8) ?kv_offload_types.Mode {
+    return std.meta.stringToEnum(kv_offload_types.Mode, s);
+}
+
+/// `--kv-offload-dir <path>`: syntactic check only (non-empty, bounded, no control bytes); an unusable
+/// directory is refused at load as `KvOffloadDirInvalid`.
+pub fn isValidKvOffloadDirCli(s: []const u8) bool {
+    return s.len > 0 and s.len <= std.fs.max_path_bytes and !hasControlBytes(s);
+}
+
 /// Parse a JSON number for `loop_exit_cos` (`0.95..1.0` with at most 3 decimal digits) into exact f64.
 pub fn parseExitCosJson(v: std.json.Value) ?f64 {
     const scaled = parseScaledDecimalJson(v, 950, 1000, loop_spec.exit_cos_max_decimals) orelse return null;
@@ -438,6 +452,8 @@ pub const server_keys = [_]KeySpec{
     .{ .name = "max_concurrent", .kind = .int, .min = 1, .max = sched_policy.MAX_BATCH_GROUP, .reaches_load = true, .cli_flag = "--max-concurrent" },
     .{ .name = "hf_cache", .kind = .bool, .reaches_load = false, .cli_flag = "--hf-cache" },
     .{ .name = "ban_script", .kind = .choice, .choices = &script_ban.Script.choices, .reaches_load = true, .cli_flag = "--ban-script" },
+    .{ .name = "kv_offload", .kind = .choice, .choices = &kv_offload_mode_choices, .reaches_load = true, .cli_flag = "--kv-offload" },
+    .{ .name = "kv_offload_dir", .kind = .choice, .reaches_load = true, .cli_flag = "--kv-offload-dir" },
 };
 
 /// MCP Board keys, nested under the file's `"server"."board"` object.
@@ -601,6 +617,8 @@ pub const BillFlagState = struct {
     wired_margin_bytes: ?u64 = null,
     drop_expert: u16 = 0,
     loop: loop_spec.LoopSpec = .{},
+    kv_offload_mode: kv_offload_types.Mode = .off,
+    kv_offload_dir: ?[]const u8 = null,
     plan_envelope_path: ?[]const u8 = null,
     json: bool = false,
 };
@@ -626,6 +644,17 @@ pub const BillFlagSpec = struct {
     help_desc: []const u8 = "",
     apply: *const fn (state: *BillFlagState, value: []const u8) bool,
 };
+
+fn setKvOffloadMode(s: *BillFlagState, v: []const u8) bool {
+    s.kv_offload_mode = parseKvOffloadMode(v) orelse return false;
+    return true;
+}
+
+fn setKvOffloadDir(s: *BillFlagState, v: []const u8) bool {
+    if (!isValidKvOffloadDirCli(v)) return false;
+    s.kv_offload_dir = v;
+    return true;
+}
 
 fn setJson(s: *BillFlagState, _: []const u8) bool {
     s.json = true;
@@ -755,6 +784,24 @@ pub const memory_bill_flags = [_]BillFlagSpec{
         .help_synopsis = "--kv-quant <spec>",
         .help_desc = "KV width: 16/off (BF16), 8, 6, or 4",
         .apply = setKvQuant,
+    },
+    .{
+        .name = "--kv-offload",
+        .takes_value = true,
+        .missing_detail = "expected 'off' or 'on'",
+        .bad_detail = "expected 'off' or 'on'",
+        .help_synopsis = "--kv-offload <mode>",
+        .help_desc = "SSD KV-cache offload: off (default) or on",
+        .apply = setKvOffloadMode,
+    },
+    .{
+        .name = "--kv-offload-dir",
+        .takes_value = true,
+        .missing_detail = "expected absolute directory path",
+        .bad_detail = "expected a valid directory path",
+        .help_synopsis = "--kv-offload-dir <dir>",
+        .help_desc = "Directory for offloaded live .kvp pages",
+        .apply = setKvOffloadDir,
     },
     .{
         .name = "--mtp-head-kv-quant",

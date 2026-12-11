@@ -98,15 +98,17 @@ pub fn expertStreamingLoadFits(ceiling: u64, active_mem: u64, resident_bytes: u6
 }
 
 /// What a streamed load must leave under its ceiling beside what it holds: a request's working set at the planned
-/// context, the served warm's narrowest chunk (which lends no decoder pool), and an image encode.
+/// context, the served warm's narrowest chunk (which lends no decoder pool), an image encode, and the static
+/// KV-offload slab pool (`kv_offload_slab_bytes`) when `--kv-offload on` is active.
 fn expertStreamingBesideLoadBytes(config: *const model_mod.ModelConfig) u64 {
     const warm = if (bills_ledger.ledgerArch(config)) 0 else bills_mlx.warmFloorChunkBytes(config);
-    return @max(@max(bills_mlx.expertStreamingServingBytes(config), warm), config.expert_vision_encode_bytes);
+    return @max(@max(bills_mlx.expertStreamingServingBytes(config), warm), config.expert_vision_encode_bytes) +| config.kv_offload_slab_bytes;
 }
 
-/// What a streamed load holds beside its ssd budget: the planned KV and, under `--vision`, its largest image encode.
+/// What a streamed load holds beside its ssd budget: the planned KV, its largest image encode under `--vision`,
+/// and the static KV-offload slab pool (`kv_offload_slab_bytes`) when `--kv-offload on` is active.
 pub fn expertStreamingBesideBudgetBytes(config: *const model_mod.ModelConfig) u64 {
-    return bills_mlx.expertStreamingPlannedKvBytes(config) +| config.expert_vision_encode_bytes;
+    return bills_mlx.expertStreamingPlannedKvBytes(config) +| config.expert_vision_encode_bytes +| config.kv_offload_slab_bytes;
 }
 
 pub const ExpertCacheRefusal = struct {

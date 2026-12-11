@@ -716,7 +716,7 @@ const M4Slot = struct {
     /// (weights, mappings), so the linear scan over `ext_bufs` was O(B*E) per pass. Cleared wherever
     /// `ext_bufs` is cleared, so the two always hold the same set.
     ext_seen: std.AutoHashMapUnmanaged(usize, void) = .empty,
-    wait_events: [8]EventPoint = undefined,
+    wait_events: [16]EventPoint = undefined,
     wait_event_n: u8 = 0,
     cur_pipe: id = null,
     cur_addr: [max_buffer_slots]u64 = @splat(std.math.maxInt(u64)),
@@ -1261,6 +1261,7 @@ pub const Device = struct {
             .{ "name", "@@:" },
             .{ "currentAllocatedSize", "Q@:" },
             .{ "recommendedMaxWorkingSetSize", "Q@:" },
+            .{ "maxBufferLength", "Q@:" },
             .{ "newCommandQueueWithMaxCommandBufferCount:", "@@:Q" },
             .{ "newResidencySetWithDescriptor:error:", "@@:@^@" },
             .{ "newBinaryArchiveWithDescriptor:error:", "@@:@^@" },
@@ -1323,6 +1324,11 @@ pub const Device = struct {
     /// What Metal has allocated for this process on the device: every buffer, heap and resource, MLX's included.
     pub fn currentAllocatedSize(dev: *const Device) usize {
         return send(usize, dev.raw, "currentAllocatedSize", .{});
+    }
+
+    /// Maximum single `MTLBuffer` allocation length in bytes supported by this device (`MTLDevice.maxBufferLength`).
+    pub fn maxBufferLength(dev: *const Device) usize {
+        return send(usize, dev.raw, "maxBufferLength", .{});
     }
 
     /// The compiled library at `path` (a `.metallib`).
@@ -1598,9 +1604,202 @@ pub const Fence = struct {
     }
 };
 
-/// GPU <-> CPU shared counter event (`MTLSharedEvent`), polled directly without listener callbacks.
+pub const WaitOutcome = enum(u8) {
+    signaled,
+    aborted,
+    timed_out,
+};
+
+fn monotonicNs() u64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+const SharedEventWaitBox = struct {
+    refs: std.atomic.Value(u32) = .init(1),
+    aborted: std.atomic.Value(bool) = .init(false),
+    mu: std.c.pthread_mutex_t = .{},
+    cond: std.c.pthread_cond_t = .{},
+
+    fn retain(self: *SharedEventWaitBox) void {
+        _ = self.refs.fetchAdd(1, .monotonic);
+    }
+
+    fn release(self: *SharedEventWaitBox) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) {
+            _ = std.c.pthread_cond_destroy(&self.cond);
+            _ = std.c.pthread_mutex_destroy(&self.mu);
+            std.heap.c_allocator.destroy(self);
+        }
+    }
+
+    fn signalWake(self: *SharedEventWaitBox) void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        _ = std.c.pthread_cond_broadcast(&self.cond);
+        _ = std.c.pthread_mutex_unlock(&self.mu);
+    }
+
+    fn setAborted(self: *SharedEventWaitBox, on: bool) void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        self.aborted.store(on, .release);
+        if (on) _ = std.c.pthread_cond_broadcast(&self.cond);
+        _ = std.c.pthread_mutex_unlock(&self.mu);
+    }
+};
+
+const SharedEventNotifyBlock = extern struct {
+    isa: *const anyopaque,
+    flags: c_int,
+    reserved: c_int = 0,
+    invoke: *const fn (*const SharedEventNotifyBlock, id, u64) callconv(.c) void,
+    descriptor: *const BlockDescriptor,
+    box: *SharedEventWaitBox,
+};
+
+fn sharedEventBlockCopy(dst_raw: *anyopaque, src_raw: *const anyopaque) callconv(.c) void {
+    const dst: *SharedEventNotifyBlock = @ptrCast(@alignCast(dst_raw));
+    const src: *const SharedEventNotifyBlock = @ptrCast(@alignCast(src_raw));
+    dst.box = src.box;
+    src.box.retain();
+}
+
+fn sharedEventBlockDispose(src_raw: *const anyopaque) callconv(.c) void {
+    const src: *const SharedEventNotifyBlock = @ptrCast(@alignCast(src_raw));
+    src.box.release();
+}
+
+fn sharedEventBlockInvoke(blk: *const SharedEventNotifyBlock, _: id, _: u64) callconv(.c) void {
+    blk.box.signalWake();
+}
+
+const shared_event_block_descriptor: BlockDescriptor = .{
+    .size = @sizeOf(SharedEventNotifyBlock),
+    .copy = &sharedEventBlockCopy,
+    .dispose = &sharedEventBlockDispose,
+    .signature = "v24@?0@8Q16",
+};
+
+var shared_event_notify_abi: std.atomic.Value(u8) = .init(0); // 0=unchecked, 1=invalid, 2=valid
+
+fn hasSharedEventNotifyAbi(ev_raw: id) bool {
+    const cur = shared_event_notify_abi.load(.acquire);
+    if (cur != 0) return cur == 2;
+    const ok = verifyObjcMethod(ev_raw, sel("notifyListener:atValue:block:"), "v@:@Q@?", false);
+    shared_event_notify_abi.store(if (ok) 2 else 1, .release);
+    return ok;
+}
+
+/// Reusable `MTLSharedEventListener` + condition variable supporting hybrid spin + blocking
+/// waits with instant abort wakeup (zero polling delay on abort/poison).
+pub const SharedEventListener = struct {
+    raw: id,
+    box: *SharedEventWaitBox,
+
+    pub fn init() error{OutOfMemory}!SharedEventListener {
+        const box = try std.heap.c_allocator.create(SharedEventWaitBox);
+        box.* = .{};
+        var raw: id = null;
+        const pool = objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
+        if (objc_getClass("MTLSharedEventListener")) |cls| {
+            if (verifyObjcMethod(cls, sel("alloc"), "@@:", true)) {
+                if (send(id, cls, "alloc", .{})) |allocated| {
+                    if (verifyObjcMethod(allocated, sel("init"), "@@:", false)) {
+                        raw = send(id, allocated, "init", .{});
+                    } else {
+                        send(void, allocated, "release", .{});
+                    }
+                }
+            }
+        }
+        return .{ .raw = raw, .box = box };
+    }
+
+    pub fn deinit(self: *SharedEventListener) void {
+        self.abort();
+        if (self.raw) |r| {
+            send(void, r, "release", .{});
+            self.raw = null;
+        }
+        self.box.release();
+    }
+
+    /// Marks the listener aborted and immediately wakes any thread blocked in `waitHybrid`.
+    pub fn abort(self: *SharedEventListener) void {
+        self.box.setAborted(true);
+    }
+
+    /// Clears a previous abort state so the listener can be reused after recovery.
+    pub fn resetAbort(self: *SharedEventListener) void {
+        self.box.setAborted(false);
+    }
+
+    pub fn isAborted(self: *const SharedEventListener) bool {
+        return self.box.aborted.load(.acquire);
+    }
+
+    /// Waits for `ev.signaledValue() >= val` using a `spin_us` hybrid spin (default 50 us)
+    /// followed by a zero-CPU `MTLSharedEventListener` blocking wait (with instant abort wakeup).
+    pub fn waitHybrid(self: *SharedEventListener, ev: SharedEvent, val: u64, spin_us: u64, timeout_ms: u64) WaitOutcome {
+        if (ev.signaledValue() >= val) return .signaled;
+        if (self.box.aborted.load(.acquire)) return .aborted;
+
+        if (spin_us > 0) {
+            const spin_deadline = monotonicNs() +| (spin_us *| std.time.ns_per_us);
+            while (monotonicNs() < spin_deadline) {
+                if (ev.signaledValue() >= val) return .signaled;
+                if (self.box.aborted.load(.acquire)) return .aborted;
+                std.atomic.spinLoopHint();
+            }
+            if (ev.signaledValue() >= val) return .signaled;
+            if (self.box.aborted.load(.acquire)) return .aborted;
+        }
+
+        if (timeout_ms == 0) return .timed_out;
+
+        if (self.raw != null and hasSharedEventNotifyAbi(ev.raw)) {
+            const pool = objc_autoreleasePoolPush();
+            var blk: SharedEventNotifyBlock = .{
+                .isa = @ptrCast(&_NSConcreteStackBlock),
+                .flags = block_has_copy_dispose | block_has_signature,
+                .invoke = &sharedEventBlockInvoke,
+                .descriptor = &shared_event_block_descriptor,
+                .box = self.box,
+            };
+            send(void, ev.raw, "notifyListener:atValue:block:", .{ self.raw, val, @as(id, @ptrCast(&blk)) });
+            objc_autoreleasePoolPop(pool);
+
+            var ts: std.c.timespec = undefined;
+            _ = std.c.clock_gettime(.REALTIME, &ts);
+            const timeout_ns = timeout_ms *| std.time.ns_per_ms;
+            ts.sec += @intCast(timeout_ns / std.time.ns_per_s);
+            ts.nsec += @intCast(timeout_ns % std.time.ns_per_s);
+            if (ts.nsec >= std.time.ns_per_s) {
+                ts.sec += 1;
+                ts.nsec -= std.time.ns_per_s;
+            }
+
+            _ = std.c.pthread_mutex_lock(&self.box.mu);
+            defer _ = std.c.pthread_mutex_unlock(&self.box.mu);
+            while (ev.signaledValue() < val and !self.box.aborted.load(.acquire)) {
+                if (std.c.pthread_cond_timedwait(&self.box.cond, &self.box.mu, &ts) == .TIMEDOUT) break;
+            }
+            if (ev.signaledValue() >= val) return .signaled;
+            if (self.box.aborted.load(.acquire)) return .aborted;
+            return .timed_out;
+        }
+
+        return ev.waitHybrid(val, 0, timeout_ms, &self.box.aborted);
+    }
+};
+
+/// GPU <-> CPU shared counter event (`MTLSharedEvent`), supporting direct polling, native
+/// timed waits, and hybrid 50 us spin + blocking waits with abort wakeup.
 pub const SharedEvent = struct {
     raw: id,
+
+    pub const default_spin_us: u64 = 50;
 
     pub fn release(e: SharedEvent) void {
         send(void, e.raw, "release", .{});
@@ -1616,6 +1815,43 @@ pub const SharedEvent = struct {
 
     pub fn waitUntilSignaledValue(e: SharedEvent, val: u64, timeout_ms: u64) bool {
         return send(u8, e.raw, "waitUntilSignaledValue:timeoutMS:", .{ val, timeout_ms }) != 0;
+    }
+
+    /// Hybrid `spin_us` spin followed by bounded `waitUntilSignaledValue:timeoutMS:` slices
+    /// checking `abort_flag` so abort never hangs. Prefer `SharedEventListener.waitHybrid` for
+    /// instant condition-variable abort wakeups on dedicated worker threads.
+    pub fn waitHybrid(e: SharedEvent, val: u64, spin_us: u64, timeout_ms: u64, abort_flag: ?*const std.atomic.Value(bool)) WaitOutcome {
+        if (e.signaledValue() >= val) return .signaled;
+        if (abort_flag) |ab| if (ab.load(.acquire)) return .aborted;
+
+        if (spin_us > 0) {
+            const spin_deadline = monotonicNs() +| (spin_us *| std.time.ns_per_us);
+            while (monotonicNs() < spin_deadline) {
+                if (e.signaledValue() >= val) return .signaled;
+                if (abort_flag) |ab| if (ab.load(.acquire)) return .aborted;
+                std.atomic.spinLoopHint();
+            }
+            if (e.signaledValue() >= val) return .signaled;
+            if (abort_flag) |ab| if (ab.load(.acquire)) return .aborted;
+        }
+
+        if (timeout_ms == 0) return .timed_out;
+        if (abort_flag == null) {
+            return if (e.waitUntilSignaledValue(val, timeout_ms)) .signaled else .timed_out;
+        }
+
+        const slice_ms: u64 = 5;
+        var remaining = timeout_ms;
+        while (remaining > 0) {
+            if (e.signaledValue() >= val) return .signaled;
+            if (abort_flag.?.load(.acquire)) return .aborted;
+            const step = @min(remaining, slice_ms);
+            if (e.waitUntilSignaledValue(val, step)) return .signaled;
+            remaining -= step;
+        }
+        if (e.signaledValue() >= val) return .signaled;
+        if (abort_flag.?.load(.acquire)) return .aborted;
+        return .timed_out;
     }
 };
 
@@ -1980,6 +2216,25 @@ pub const Pass = struct {
             }
         }
         sendSel(void, p.encoder, replay_sels.dispatch_threads, .{ grid, group });
+    }
+
+    /// True when this pass runs on Metal 4 (`MTL4CommandBuffer`, queue-level events only).
+    pub fn isMetal4(p: Pass) bool {
+        return p.m4 != null;
+    }
+
+    /// Ends the open compute encoder without committing the command buffer.
+    /// On Metal 3 (`!isMetal4()`), allows encoding `waitSharedEvent` between Encoder 1 and
+    /// Encoder 2 in a single command buffer without stalling Encoder 1.
+    pub fn endEncoder(p: *Pass) void {
+        if (p.encoder) |enc| {
+            send(void, enc, "endEncoding", .{});
+            p.encoder = null;
+            if (p.m4) |slot| {
+                slot.cur_pipe = null;
+                slot.cur_addr = @splat(std.math.maxInt(u64));
+            }
+        }
     }
 
     /// Opens the compute encoder if it was deferred (e.g. `beginConcurrent`).

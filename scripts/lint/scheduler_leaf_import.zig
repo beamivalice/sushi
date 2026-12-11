@@ -65,6 +65,7 @@ const runtime_forbidden_files = [_][]const u8{
 /// concrete architecture folder and cannot be imported by a scheduler leaf module.
 const shared_subdirs = [_][]const u8{
     "billing",
+    "kv_offload",
     "prefix",
     "scheduler",
     "spec",

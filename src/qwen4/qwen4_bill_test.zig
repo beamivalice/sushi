@@ -3873,3 +3873,107 @@ test "chooseLedgerPrefillChunk: Qwen3.8-Flash-Next L3 c=4 picks 4096 at 71 GiB r
     cfg.pinned_context = 1_048_576;
     try t.expectEqual(@as(u32, 512), (try bills_ledger.chooseLedgerPrefillChunk(&cfg, bounds, .{ .room = 71 * GiB, .arena = arena })).chunk);
 }
+
+test "qwen4_bill: --kv-offload on lets D97 size the slab pool, accept or refuse an explicit 800K context, and auto-size the context" {
+    if (!archBuilt("qwen4")) return error.SkipZigTest;
+    const t = std.testing;
+    const cooler_side = @import("../cooler_side.zig");
+    const qb = @import("qwen4_bill.zig");
+    const arch_kv_offload = @import("../arch/kv_offload.zig");
+    const ledger_mod = @import("../billing/ledger.zig");
+    const GiB: u64 = 1 << 30;
+    const MiB: u64 = 1 << 20;
+
+    const saved_ctx = launch_state.server_config.max_context_size;
+    const saved_kv = launch_state.configured_kv_quant;
+    const saved_mode = launch_state.kv_offload_flag;
+    defer {
+        launch_state.server_config.max_context_size = saved_ctx;
+        launch_state.configured_kv_quant = saved_kv;
+        launch_state.kv_offload_flag = saved_mode;
+    }
+    launch_state.server_config.max_context_size = 0;
+    launch_state.configured_kv_quant = trunk.KVQuantConfig.affine(8);
+    launch_state.kv_offload_flag = null;
+
+    var cfg = fixtures.qwen4DeployedTestConfig();
+    cfg.expert_layout = .exl3_k4;
+    cfg.expert_quant_codebook = .spec1;
+    cfg.max_position_embeddings = 1_048_576;
+    cfg.max_concurrent = 1;
+    cfg.pinned_context = 0;
+    cfg.overrides.ctx = 0;
+    cooler_side.forTest(&cfg, true);
+    defer cooler_side.forTest(&cfg, false);
+
+    // 1. The plan is deterministic and pure: `off` plans nothing, `on` stamps a page-aligned pool between the static
+    //    admission minimum and a sixth of the room (~384-448 MiB at 4.5x on c=1), and the benchmark override replaces it.
+    arch_kv_offload.planOnConfig(&cfg, .{ .mode = .off }, 8, 32 * GiB, 0);
+    try t.expect(!cfg.kv_offload_active and cfg.kv_offload_slab_bytes == 0);
+    arch_kv_offload.planOnConfig(&cfg, .{ .mode = .on }, 8, 32 * GiB, 0);
+    try t.expect(cfg.kv_offload_active);
+    const pool = cfg.kv_offload_slab_bytes;
+    const geom = qb.pageGeometryFor(&cfg, 8);
+    try t.expect(geom.offloaded_layers > 0);
+    try t.expect(pool >= qb.offloadRequiredPoolBytes(&cfg, 8, 1, 4));
+    try t.expect(pool >= 384 * MiB and pool <= (32 * GiB) / 6 and pool % geom.page_bytes == 0);
+    const pool_again = blk: {
+        var c2 = cfg;
+        arch_kv_offload.planOnConfig(&c2, .{ .mode = .on }, 8, 32 * GiB, 0);
+        break :blk c2.kv_offload_slab_bytes;
+    };
+    try t.expectEqual(pool, pool_again);
+    arch_kv_offload.planOnConfig(&cfg, .{ .mode = .on }, 8, 32 * GiB, 100 * MiB);
+    try t.expectEqual(@max(100 * MiB, qb.offloadRequiredPoolBytes(&cfg, 8, 1, 4)), cfg.kv_offload_slab_bytes);
+    arch_kv_offload.planOnConfig(&cfg, .{ .mode = .on }, 8, 32 * GiB, 0);
+
+    // 2. With the plan stamped, a token bills its summary + page-index entry only, far below the all-RAM rate.
+    const on_terms = qb.ledgerTerms(&cfg, 8, 512).?;
+    var off_cfg = cfg;
+    off_cfg.kv_offload_active = false;
+    off_cfg.kv_offload_slab_bytes = 0;
+    const off_terms = qb.ledgerTerms(&off_cfg, 8, 512).?;
+    try t.expect(on_terms.per_token * 4 < off_terms.per_token);
+
+    // 3. Explicit 800K context on a box with `room` beside the load: the pool is deducted once (`kv_slab`), the offloaded
+    //    bill admits all 819,200 tokens where the all-RAM bill cannot.
+    const ctx_800k: u32 = 819_200;
+    const room: u64 = on_terms.fixed + pool + on_terms.per_token * ctx_800k + on_terms.points + on_terms.copy_cap + 256 * MiB;
+    try t.expect(ledger_mod.contextFor(room -| pool, on_terms, ctx_800k) == ctx_800k);
+    try t.expect(ledger_mod.contextFor(room, off_terms, ctx_800k) < ctx_800k);
+    // One byte short of the context's own bill refuses it (the D97 seal refuses a fixed context it cannot hold).
+    try t.expect(ledger_mod.contextFor(on_terms.at(ctx_800k) -| 1, on_terms, ctx_800k) < ctx_800k);
+
+    // 4. `--ctx-size` omitted: the auto window is the model's max (1,048,576); the context grows monotonically with the
+    //    room the pool leaves and is capped at that window, at the offloaded 753-class bytes per token.
+    const win = bills_ledger.ledgerAutoWindow(&cfg);
+    try t.expectEqual(@as(u32, 1_048_576), win);
+    var prev: u32 = 0;
+    for ([_]u64{ 1 * GiB, 2 * GiB, 3 * GiB, 4 * GiB, 8 * GiB, 64 * GiB }) |r| {
+        const fits = ledger_mod.contextFor(r -| pool, on_terms, win);
+        try t.expect(fits >= prev);
+        prev = fits;
+    }
+    try t.expectEqual(win, prev);
+    const ram_at_4: u32 = ledger_mod.contextFor(4 * GiB, off_terms, win);
+    const off_at_4: u32 = ledger_mod.contextFor(4 * GiB -| pool, on_terms, win);
+    try t.expect(ram_at_4 < win);
+    try t.expect(off_at_4 > 4 * ram_at_4);
+
+    // 5. Preflight (`bills.loadServingBill`) honors `kv_offload_active`: on a 32 GB box (~6.3 GB budget beside weights),
+    //    explicit `--ctx-size 819200` is admitted under `--kv-offload on` and still refused under `--kv-offload off`.
+    const budget_32g: u64 = 6300 * MiB;
+    var preflight_on = cfg;
+    preflight_on.overrides.ctx = ctx_800k;
+    const bill_on = bills.loadServingBill(&preflight_on, budget_32g).?;
+    try t.expectEqual(ctx_800k, bill_on.requested_context);
+    try t.expect(bill_on.needed <= budget_32g);
+    try t.expect(bill_on.max_context >= ctx_800k);
+
+    var preflight_off = off_cfg;
+    preflight_off.overrides.ctx = ctx_800k;
+    const bill_off = bills.loadServingBill(&preflight_off, budget_32g).?;
+    try t.expectEqual(ctx_800k, bill_off.requested_context);
+    try t.expect(bill_off.needed > budget_32g);
+    try t.expect(bill_off.max_context < ctx_800k);
+}

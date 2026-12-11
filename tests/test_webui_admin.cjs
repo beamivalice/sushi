@@ -453,6 +453,13 @@ storeChecks.then(() => console.log('Web UI admin views: passed'), (e) => { conso
   assert.match(source, /id="secAdvanced"[\s\S]*id="banScriptCard"[\s\S]*id="banScriptSet"/);
   assert.match(source, /ban_script:\s*"--ban-script"/);
   assert.match(source, /renderBanScript\(s\.server\.ban_script\)/);
+  // SSD KV offload (`kv_offload` / `--kv-offload on|off`, default off) sits in the same Advanced section; the pool
+  // size is never a setting (D97 sizes it).
+  assert.match(source, /id="secAdvanced"[\s\S]*id="kvOffloadCard"[\s\S]*id="kvOffloadSet"/);
+  assert.match(source, /kv_offload:\s*"--kv-offload"/);
+  assert.match(source, /renderKvOffload\(s\.server\.kv_offload\)/);
+  assert.match(source, /KV_OFFLOAD_CHOICES = \[\[null, "Default \(Off\)"\], \["off", "Off"\], \["on", "On"\]\]/);
+  assert.doesNotMatch(source, /kv_offload_ram_gb/);
 }
 
 // Pre-load eviction & donor-cede preview formatting (`adminLoadPreviewNote`).
@@ -488,4 +495,69 @@ storeChecks.then(() => console.log('Web UI admin views: passed'), (e) => { conso
     note({ fits: false, reason: 'memory_cap', pinned: ['Model-A', 'Model-B'] }, ['Model-A', 'Model-B']),
     'Cannot load now: not enough resident memory (in use: Model-A, Model-B)',
   );
+  // SSD KV-offload disk refusal & spill preview notes.
+  assert.match(
+    note({
+      fits: false,
+      reason: 'insufficient_disk_space',
+      kv_offload_ssd: {
+        live_spill_bytes: 60 * GiB,
+        avail_bytes: 26 * GiB,
+        context_tokens: 1_000_000,
+        max_concurrent: 4,
+        max_fitting_context: 430_000,
+        fits: false,
+      },
+    }, []),
+    /Cannot load now: SSD KV offload needs 60\.0 GiB for 4×.*only 26\.0 GiB available.*max fitting ctx/,
+  );
+  assert.match(
+    note({
+      fits: true,
+      unload: [],
+      cede: [],
+      kv_offload_ssd: {
+        live_spill_bytes: 15 * GiB,
+        avail_bytes: 96 * GiB,
+        context_tokens: 1_000_000,
+        max_concurrent: 1,
+        max_fitting_context: 1_000_000,
+        fits: true,
+      },
+    }, []),
+    /SSD KV offload: up to 15\.0 GiB \(1×.*96\.0 GiB free\)/,
+  );
+}
+
+// Live SSD KV-offload estimator in SushiModels (`estimateKvOffloadSsd` + Context domain summary).
+{
+  const SM = require('../src/webui/js/models.js');
+  const m = {
+    id: 'qwen4',
+    context_length: 1_000_000,
+    defaults: { kv_quant: '8', max_concurrent: 1, mtp: true },
+    settings: {},
+    kv_offload: {
+      supported: true,
+      bytes_per_token: { '16': 20480, '8': 13654, '6': 10240, '4': 5852 },
+      mtp_bytes_per_token: 2048,
+      slab_bytes: 1 * GiB,
+    },
+  };
+  const srvOff = { kv_offload: { file: 'off', default: 'off', locked: false, avail_bytes: 26 * GiB } };
+  const srvOn = { kv_offload: { file: 'on', default: 'off', locked: false, avail_bytes: 26 * GiB } };
+  assert.equal(SM.estimateKvOffloadSsd(m, {}, srvOff), null);
+  // Small context stays inside 1 GiB RAM slab pool -> 0 live spill.
+  const ramFit = SM.estimateKvOffloadSsd(m, { ctx_size: '16384', max_concurrent: '1' }, srvOn);
+  assert.equal(ramFit.liveSpillBytes, 0);
+  assert.equal(ramFit.fits, true);
+  // 4 x 1M @ kv8 + MTP -> ~58.5 GiB > 26 GiB available -> refuses & computes maxCtx.
+  const overflow = SM.estimateKvOffloadSsd(m, { ctx_size: '1000000', max_concurrent: '4' }, srvOn);
+  assert.equal(overflow.fits, false);
+  assert.ok(overflow.liveSpillBytes > 55 * GiB);
+  assert.ok(overflow.maxCtx > 350_000 && overflow.maxCtx < 500_000);
+  // Narrowing to kv4 + disabling MTP drops bytes/tok sharply.
+  const kv4NoMtp = SM.estimateKvOffloadSsd(m, { ctx_size: '1000000', kv_quant: '4', mtp: 'false', max_concurrent: '4' }, srvOn);
+  assert.ok(kv4NoMtp.liveSpillBytes < 25 * GiB);
+  assert.equal(kv4NoMtp.fits, true);
 }

@@ -105,9 +105,16 @@ pub const Cache = struct {
             return;
         }
         const kv_cache = &m.cache;
-        kv_cache.reserve(@intCast(hold.reserve));
-        kv_cache.bound(@intCast(hold.end));
-        try kv_cache.growToReservation(s);
+        if (self.t.arch_state.qwen4.kv_offload != null and self.t.config.indexer_budget > 0) {
+            const cap: usize = @min(@as(usize, @intCast(@max(hold.reserve, hold.end))), @as(usize, self.t.config.indexer_budget) + @as(usize, @max(self.t.config.indexer_compress_ratio, 1)));
+            kv_cache.reserve(cap);
+            kv_cache.bound(cap);
+            if (kv_cache.step <= cap) try kv_cache.growToReservation(s);
+        } else {
+            kv_cache.reserve(@intCast(hold.reserve));
+            kv_cache.bound(@intCast(hold.end));
+            try kv_cache.growToReservation(s);
+        }
         @import("qwen4_qsa_state.zig").reserveQsaHistory((&m.entry)[0..1], hold);
     }
 

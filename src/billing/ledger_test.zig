@@ -144,6 +144,23 @@ test "the model bill is the sum of its lines, committed whole or not at all" {
     try t.expectEqual(@as(u64, 10), l.of(.margin));
 }
 
+test "the model bill carries the KV-offload slab on its own kv_slab line, symmetric with slots and never as pipelines" {
+    const t = std.testing;
+    const bill: ModelBill = .{ .weights = 600, .slots = 50, .kv_slab = 200, .static = 30, .pipelines = 5, .arena = 70, .host = 15, .margin = 10 };
+    try t.expectEqual(@as(u64, 980), bill.sum());
+    var l: Ledger = .{};
+    l.setBudget(979);
+    try t.expectError(error.OverBudget, bill.reserveOn(&l, null));
+    try t.expectEqual(@as(u64, 0), l.of(.kv_slab));
+    l.setBudget(1000);
+    try bill.reserveOn(&l, null);
+    try t.expectEqual(@as(u64, 200), l.of(.kv_slab));
+    try t.expectEqual(@as(u64, 50), l.of(.slots));
+    try t.expectEqual(@as(u64, 5), l.of(.pipelines));
+    // A load's model bill (what its requests cannot take back) includes the slab pool.
+    try t.expectEqual(@as(u64, 980), l.snapshot().modelBill());
+}
+
 test "the context is the room less the request's fixed terms over its rate a token, capped by the window, and a request at it fits" {
     const t = std.testing;
     const terms: RequestTerms = .{ .per_token = 100, .fixed = 3500, .points = 500 };
@@ -255,7 +272,7 @@ test "the ledger's JSON lists every line, the budget and what is committed" {
     var buf: [512]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
     try writeJson(lineSnapshot(1000, &.{ .{ .weights, 600 }, .{ .arena, 70 }, .{ .parked, 30 } }), &w);
-    try t.expectEqualStrings("{\"lines\":{\"weights\":600,\"slots\":0,\"static\":0,\"pipelines\":0,\"arena\":70,\"margin\":0,\"state\":0,\"parked\":30,\"host\":0,\"media\":0},\"budget\":1000,\"committed\":700}", w.buffered());
+    try t.expectEqualStrings("{\"lines\":{\"weights\":600,\"slots\":0,\"kv_slab\":0,\"static\":0,\"pipelines\":0,\"arena\":70,\"margin\":0,\"state\":0,\"parked\":30,\"host\":0,\"media\":0},\"budget\":1000,\"committed\":700}", w.buffered());
 }
 
 test "a request at the context its room gives fits the room, and one token more does not, whatever its terms and its copy's cap" {

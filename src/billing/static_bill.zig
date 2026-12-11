@@ -13,6 +13,7 @@ const streaming_budget = @import("budget.zig");
 const gpu_mem = @import("../gpu_mem.zig");
 const model_mod = @import("../model.zig");
 const expert_io = @import("../expert_io.zig");
+const kv_offload_types = @import("../kv_offload/types.zig");
 const sched = @import("../arch/sched.zig");
 const log = @import("../log.zig");
 const metrics = @import("../status.zig");
@@ -35,6 +36,8 @@ pub const Before = struct {
     held: gpu_mem.EngineHeld,
     weights: u64,
     slots: u64,
+    /// `kv_offload_types.slab_bytes` at the load's start (the SSD KV-offload slab pool, symmetric with `slots`).
+    kv_slab: u64 = 0,
     metal: u64,
     mlx: u64,
     /// The active bytes (`gpu_mem.activeBytes`), MLX's and the engine's.
@@ -42,7 +45,7 @@ pub const Before = struct {
 
     pub fn now() Before {
         const m = gpu_mem.metalAllocated();
-        return .{ .held = gpu_mem.engineHeld(), .weights = model_mod.owned_bytes.load(.monotonic), .slots = expert_io.slab_bytes.load(.monotonic), .metal = m.metal, .mlx = m.mlx, .active = gpu_mem.activeBytes() };
+        return .{ .held = gpu_mem.engineHeld(), .weights = model_mod.owned_bytes.load(.monotonic), .slots = expert_io.slab_bytes.load(.monotonic), .kv_slab = kv_offload_types.slab_bytes.load(.monotonic), .metal = m.metal, .mlx = m.mlx, .active = gpu_mem.activeBytes() };
     }
 
     /// What Metal allocated for the load past every buffer the engine and MLX count: the pipelines the warm compiled
@@ -55,7 +58,7 @@ pub const Before = struct {
         const m = gpu_mem.metalAllocated();
         const h = gpu_mem.engineHeld();
         return pipelinesRemainder(
-            b.heldSinceFrom(h, model_mod.owned_bytes.load(.monotonic), expert_io.slab_bytes.load(.monotonic)),
+            b.heldSinceFrom(h, model_mod.owned_bytes.load(.monotonic), expert_io.slab_bytes.load(.monotonic), kv_offload_types.slab_bytes.load(.monotonic)),
             b.metal,
             m.metal,
             b.mlx,
@@ -66,8 +69,8 @@ pub const Before = struct {
         );
     }
 
-    fn heldSinceFrom(b: Before, h: gpu_mem.EngineHeld, weights_now: u64, slots_now: u64) u64 {
-        return (h.pool -| b.held.pool) +| (h.free -| b.held.free) +| (h.arena -| b.held.arena) +| (weights_now -| b.weights) +| (slots_now -| b.slots);
+    fn heldSinceFrom(b: Before, h: gpu_mem.EngineHeld, weights_now: u64, slots_now: u64, kv_slab_now: u64) u64 {
+        return (h.pool -| b.held.pool) +| (h.free -| b.held.free) +| (h.arena -| b.held.arena) +| (weights_now -| b.weights) +| (slots_now -| b.slots) +| (kv_slab_now -| b.kv_slab);
     }
 
     /// Pure remainder calculation behind `pipelinesSince`, kept pure so host-tier tests can verify every signed delta
@@ -96,7 +99,7 @@ pub const Before = struct {
     /// buffer it reused was the pool's before it), its arena, and the regions the loader mapped and the expert slabs,
     /// whole pages (the engine's mapped count is the arrays' bytes).
     pub fn heldSince(b: Before) u64 {
-        return b.heldSinceFrom(gpu_mem.engineHeld(), model_mod.owned_bytes.load(.monotonic), expert_io.slab_bytes.load(.monotonic));
+        return b.heldSinceFrom(gpu_mem.engineHeld(), model_mod.owned_bytes.load(.monotonic), expert_io.slab_bytes.load(.monotonic), kv_offload_types.slab_bytes.load(.monotonic));
     }
 
     /// What this load added to the active bytes (`gpu_mem.activeBytes`), whose mapped part is the arrays' bytes.
@@ -112,6 +115,7 @@ pub const Before = struct {
         return .{
             .weights = model_mod.owned_bytes.load(.monotonic) -| b.weights,
             .slots = expert_io.slab_bytes.load(.monotonic) -| b.slots,
+            .kv_slab = kv_offload_types.slab_bytes.load(.monotonic) -| b.kv_slab,
             .static = h.pool -| b.held.pool,
             .arena = h.arena -| b.held.arena,
             .pipelines = b.pipelinesSince(),
@@ -253,8 +257,8 @@ pub fn seal(config: *ModelConfig, b: Before, arena: bills.ArenaAt) !void {
         });
     }
     const margin_info = bills_machine.billMarginNow();
-    log.info("[ledger] model bill {d} MB: weights {d} MB, slots {d} MB, static {d} MB, pipelines {d} MB, arena {d} MB, host {d} MB, margin {d} MB ({s}); budget {d} MB (floor {d} MB, cedable {d} MB); context {d} tokens ({t}) at {d} B a token beside {d} MB fixed and {d} MB of restore points a request, chunk {d}; Metal holds {d} MB for the process, its footprint is {d} MB\n", .{
-        bill.sum() / mb,  bill.weights / mb,          bill.slots / mb,   bill.static / mb,            bill.pipelines / mb,                 bill.arena / mb,                bill.host / mb,
+    log.info("[ledger] model bill {d} MB: weights {d} MB, slots {d} MB, kv slab {d} MB, static {d} MB, pipelines {d} MB, arena {d} MB, host {d} MB, margin {d} MB ({s}); budget {d} MB (floor {d} MB, cedable {d} MB); context {d} tokens ({t}) at {d} B a token beside {d} MB fixed and {d} MB of restore points a request, chunk {d}; Metal holds {d} MB for the process, its footprint is {d} MB\n", .{
+        bill.sum() / mb,  bill.weights / mb,          bill.slots / mb,   bill.kv_slab / mb, bill.static / mb,            bill.pipelines / mb,                 bill.arena / mb,                bill.host / mb,
         bill.margin / mb, margin_info.source.label(), l.budget() / mb,   floor / mb,                  l.cedableNow() / mb,                 ctx.tokens,                     ctx.source,
         terms.per_token,  terms.fixed / mb,           terms.points / mb, config.static_prefill_chunk, gpu_mem.metalAllocated().metal / mb, metrics.getAppMemFootprintMb(),
     });

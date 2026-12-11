@@ -717,6 +717,9 @@ pub const PreservedLoadError = error{
     Exl3CodebookTableLegacyConfig,
     Exl3CodebookTableUndecodable,
     PackRevisionMixed,
+    KvOffloadSlabTooSmall,
+    KvOffloadDirInvalid,
+    KvOffloadDiskInsufficient,
 };
 
 pub const LoadErrorAlias = struct {
@@ -744,7 +747,7 @@ pub fn asPreservedLoadError(err: anyerror) ?PreservedLoadError {
 
 /// Load failures a setting or the memory limit decides: the entry goes back to `.unloaded`, so the next load re-reads
 /// model-settings.json. Every other failure is the pack's and is stored.
-pub const refusals = [_][]const u8{ "InsufficientMemory", "OutOfMemory", "ConflictingBudgetSettings", "SsdBudgetExceedsWiredLimit", "SsdBudgetBelowResident", "SsdBudgetBelowVision", "ExpertCacheDoesNotFit", "ContextSizeAboveWindow", "ContextSizeAboveKvTokens", "GlmKvQuantUnsupported", "ContextDoesNotFit", "ModelBillPastBudget", "PrefillChunkDoesNotFit", "PrefillChunkSettingRefused", "WarmChunkDoesNotFit" };
+pub const refusals = [_][]const u8{ "InsufficientMemory", "OutOfMemory", "ConflictingBudgetSettings", "SsdBudgetExceedsWiredLimit", "SsdBudgetBelowResident", "SsdBudgetBelowVision", "ExpertCacheDoesNotFit", "ContextSizeAboveWindow", "ContextSizeAboveKvTokens", "GlmKvQuantUnsupported", "ContextDoesNotFit", "ModelBillPastBudget", "PrefillChunkDoesNotFit", "PrefillChunkSettingRefused", "WarmChunkDoesNotFit", "KvOffloadDiskInsufficient" };
 
 /// The name of the stored failure a request was refused with, copied while the registry held it: by the time the answer
 /// is written an explicit retry may have claimed the entry.

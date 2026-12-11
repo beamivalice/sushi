@@ -26,6 +26,7 @@ const bills_refusal = @import("refusal.zig");
 const bills_policy = @import("policy.zig");
 const bills_ledger = @import("ledger_plan.zig");
 const bills_mlx = @import("legacy_mlx.zig");
+const ledger_mod = @import("ledger.zig");
 
 /// What the served warm's request (`cooler_warm`) needs at `chunk`: the static-bill ledger's
 /// pre-load bill when on the ledger, or the off-ledger MLX estimator otherwise.
@@ -190,7 +191,9 @@ pub const ArenaAt = struct {
 };
 
 /// A load on the ledger's choice: the room it is made in (`static_bill.open`) and its arena at each candidate.
-pub const LedgerChoice = struct { room: u64, arena: ArenaAt };
+/// `kv_slab`: the SSD KV-offload slab pool the load will hold (`kv_offload` pinned-tail + LRU frames) when it is not yet
+/// in `room`'s `held` count; deducted once, whatever the chunk, so the choice stays monotonic in `room`.
+pub const LedgerChoice = struct { room: u64, arena: ArenaAt, kv_slab: u64 = 0 };
 
 /// A static-bill load whose room holds no chunk even with no arena is refused by name before it records its plans
 /// (`refusedBeforePlans`); any other load goes on to record them.
@@ -249,6 +252,28 @@ pub fn loadServingBill(config: *const model_mod.ModelConfig, budget: u64) ?servi
     const context = bills_policy.manualContext(config);
     if (context == 0) return null;
     const bits = bills_policy.defaultKvBits(config);
+    if (config.kv_offload_active) {
+        const chunk = bills_ledger.sushiContextWidth(config, context);
+        if (bills_ledger.ledgerTermsAt(config, bits, chunk)) |terms| {
+            const fixed_beside = config.kv_offload_slab_bytes +| bills_policy.billMargin(config);
+            const needed = fixed_beside +| terms.at(context);
+            const room = budget -| fixed_beside;
+            const cap = if (config.contextCap() > 0) config.contextCap() else std.math.maxInt(u32);
+            const max_context: u32 = if (terms.per_token > 0)
+                ledger_mod.contextFor(room, terms, cap)
+            else if (room >= terms.at(context))
+                cap
+            else
+                0;
+            return .{
+                .requested_context = context,
+                .needed = needed,
+                .max_context = max_context,
+                .kv_bits = bits,
+                .chunk = chunk,
+            };
+        }
+    }
     const full = bills_mlx.sushiContextBytesAt(config, context, bits);
     return .{
         .requested_context = context,

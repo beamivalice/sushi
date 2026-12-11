@@ -24,6 +24,7 @@ const exl3 = @import("sushi_exl3");
 const expert_usage = @import("../expert_usage.zig");
 const transient_peak = @import("../transient_peak.zig");
 const store_mod = @import("dsv41_store.zig");
+const dsv41_offload = @import("dsv41_offload.zig");
 pub const loop_mod = @import("dsv41_loop.zig");
 pub const lora_mod = @import("dsv41_lora.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
@@ -43,7 +44,6 @@ const ci = sc_mod.ci;
 const evalAll = sc_mod.evalAll;
 const Config = cfg_mod.Config;
 
-const Rows = store_mod.Rows;
 const Ring = store_mod.Ring;
 const LState = store_mod.LState;
 const State = store_mod.State;
@@ -310,6 +310,11 @@ pub const Model = struct {
     /// The conversations a load that joins rows keeps live between their turns, fixed at load (`setSeats`); none at one
     /// row, where `dec_state` is the one.
     seats: []Seat = &.{},
+    /// SSD KV-offload runtime; attached by serving, destroyed after all states free their slots.
+    kv_offload: ?*dsv41_offload.Runtime = null,
+    /// Entry ID whose `.kvp` sidecar was restored inline during the most recent disk lookup
+    /// (verified and consumed by `dsv41_prefix.restoreKvOffloadSidecar` after `restore_end` unbinds).
+    last_kvp_restored_entry: u64 = 0,
     /// Counts each take and park of a seat (`Seat.used`).
     seat_clock: u64 = 0,
     /// The launch mode of the trellis linears of the pass in flight (`arm` sets it).
@@ -582,6 +587,7 @@ pub const Model = struct {
             .trace = self.trace,
             .tap = self.tapSink(),
             .profile = self.profile,
+            .kv_offload = self.kv_offload,
             .sp_index = spIndexRows(),
         };
     }
@@ -731,6 +737,10 @@ pub const Model = struct {
         }
         self.gpa.free(self.seats);
         self.seats = &.{};
+        if (self.kv_offload) |rt| {
+            rt.destroy();
+            self.kv_offload = null;
+        }
         self.dropAhead();
         if (self.engram_pool) |pool| pool.destroy();
         for (self.engrams) |*e| w_mod.closeEngram(e);
@@ -1145,7 +1155,7 @@ pub fn newState(m: *const Model) !State {
         }
     }
     state_ids += 1;
-    var st: State = .{ .gpa = m.gpa, .id = state_ids, .layers = layers, .ds = ds };
+    var st: State = .{ .gpa = m.gpa, .id = state_ids, .layers = layers, .ds = ds, .offload_rt = m.kv_offload };
     errdefer st.deinit();
     if (m.loop) |lp| {
         const extra = lp.extraLayers();
@@ -1439,10 +1449,18 @@ pub const Request = struct {
         const owned = mlx.engine.widePhase();
         defer owned.end();
         st.reach = 0;
-        for (st.layers) |*ls| for ([_]*?Rows{ &ls.comp, &ls.idx_k }) |slot| if (slot.*) |*rows| {
-            rows.goal = 0;
-            rows.trim(stateStream(m)) catch |e| log.warn("[dsv41] a row store was not trimmed as its request ended: {s}\n", .{@errorName(e)});
-        };
+        for (st.layers) |*ls| {
+            if (ls.idx_k) |*rows| {
+                rows.goal = 0;
+                rows.trim(stateStream(m)) catch |e| log.warn("[dsv41] a row store was not trimmed as its request ended: {s}\n", .{@errorName(e)});
+            }
+            // With SSD KV offload the compressed store lives in the offload runtime, not in
+            // `ls.comp` (its buffer is `.none`); only the index-key store is trimmed here.
+            if (st.offload_rt == null) if (ls.comp) |*rows| {
+                rows.goal = 0;
+                rows.trim(stateStream(m)) catch |e| log.warn("[dsv41] a row store was not trimmed as its request ended: {s}\n", .{@errorName(e)});
+            };
+        }
     }
 
     pub fn park(self: *Request) void {
@@ -1604,13 +1622,22 @@ pub fn prepareUnboundForward(m: *Model, n: usize) !void {
         if (r == 0) continue;
         const add = (st.n + n) / r - st.n / r;
         if (add == 0) continue;
-        inline for (.{ &ls.comp, &ls.idx_k }) |opt| if (opt.*) |*rows| {
+        // With SSD KV offload the compressed store lives in the offload runtime, not in
+        // `ls.comp` (its buffer is `.none`); only grow the index-key store.
+        if (st.offload_rt == null) if (ls.comp) |*rows| {
             if (rows.used + add > rows.cap) {
                 store_mod.store_grows += 1;
                 const cap = rows.pagedCap(cfg_mod.grownRows(rows.cap, rows.used, add, rows.goal), s);
                 try rows.growTo(cap, s, true);
             }
         };
+        if (ls.idx_k) |*rows| {
+            if (rows.used + add > rows.cap) {
+                store_mod.store_grows += 1;
+                const cap = rows.pagedCap(cfg_mod.grownRows(rows.cap, rows.used, add, rows.goal), s);
+                try rows.growTo(cap, s, true);
+            }
+        }
     }
 }
 
@@ -1631,7 +1658,9 @@ pub fn bindRequest(m: *Model, end: usize, fresh: bool) !void {
     }
     for (st.layers, 0..) |*ls, li| {
         const goal: usize = @intCast(m.cfg.storeRows(li, end));
-        if (ls.comp) |*rows| try rows.bind(goal, stateStream(m));
+        // With SSD KV offload `ls.comp`'s buffer is `.none` (rows live in the runtime); binding
+        // it would allocate a buffer the offload path never uses.
+        if (st.offload_rt == null) if (ls.comp) |*rows| try rows.bind(goal, stateStream(m));
         if (ls.idx_k) |*rows| try rows.bind(goal, stateStream(m));
     }
 }

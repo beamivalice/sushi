@@ -34,6 +34,8 @@ const metrics = @import("status.zig");
 const arch_chat = @import("arch/chat.zig");
 const arch_config = @import("arch/config.zig");
 const arch_flags = @import("arch/flags.zig");
+const arch_kv_offload = @import("arch/kv_offload.zig");
+const kv_offload_types = @import("kv_offload/types.zig");
 const arch_serve = @import("arch/handle.zig");
 const cooler_side = @import("cooler_side.zig");
 const residency_policy = @import("billing/residency.zig");
@@ -920,6 +922,7 @@ pub fn handleModelsRescan(allocator: std.mem.Allocator, stream: *Conn) !void {
 const PreviewEstimate = struct {
     estimate_bytes: u64,
     on_ledger: bool,
+    kv_offload_ssd: ?kv_offload_types.SsdSpillBill = null,
 };
 
 /// Lightweight pre-load estimate for dry-run preview (`GET /v1/models/load-preview`): reads only the tiny
@@ -979,7 +982,38 @@ fn estimateForPreview(
         budget.bytes
     else
         model_load.gateEstimateBytes(bytes_on_disk, sm.num_hidden_layers, sm.hidden_size);
-    return .{ .estimate_bytes = estimate_bytes, .on_ledger = on_ledger };
+    var kv_offload_ssd: ?kv_offload_types.SsdSpillBill = null;
+    if (server_state.activeKvOffloadMode().value == .on and arch_kv_offload.archDeclared(effective_arch)) {
+        if (model_parse.parseConfig(io, allocator, path)) |parsed_val| {
+            var cfg = parsed_val;
+            defer cfg.deinit(allocator);
+            cfg.overrides.ctx = o.ctx_size orelse 0;
+            cfg.overrides.kv_quant = o.kv_quant;
+            cfg.overrides.max_concurrent = o.max_concurrent;
+            cfg.overrides.max_kv_tokens = o.max_kv_tokens;
+            cfg.overrides.yarn_factor = o.yarn_factor;
+            cfg.overrides.mtp = o.mtp;
+            const conc: u32 = @max(o.max_concurrent orelse model_settings.server(settings).max_concurrent orelse 1, 1);
+            cfg.max_concurrent = conc;
+            const mtp_choice = model_settings.MtpChoice.resolve(if (server_state.global_scheduler) |sch| sch.mtp else null, o.mtp, model_settings.default_mtp);
+            cfg.stream_mtp_head = mtp_choice.on;
+            const kv_flag = if (server_state.global_scheduler) |sch| sch.kv_quant else null;
+            const kv_launch = bills_policy.kvCacheForLaunch(&cfg, kv_flag);
+            const kv_bits: u8 = if (kv_launch.config.isQuant()) kv_launch.config.bits else 16;
+            arch_kv_offload.planOnConfig(&cfg, .{ .mode = .on }, kv_bits, metrics.getTotalMemBytes(), server_state.kvOffloadRamOverrideBytes());
+            if (cfg.kv_offload_active) {
+                var ovr_buf: [std.fs.max_path_bytes]u8 = undefined;
+                var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+                const offload_dir = disk_placement.kvOffloadDir(server_state.activeKvOffloadDir(io, &ovr_buf), &dir_buf);
+                const free_bytes: ?u64 = if (disk_placement.volumeSpaceNear(offload_dir)) |v| v.free else null;
+                const ctx_flag: u32 = if (server_state.global_scheduler) |sch| sch.ctx_size_flag else 0;
+                const load_ctx = model_settings.contextPick(ctx_flag, cfg.overrides.ctx);
+                const target_ctx: u32 = if (load_ctx.value > 0) load_ctx.value else @min(cfg.contextCap(), bills_ledger.ledgerAutoWindow(&cfg));
+                kv_offload_ssd = arch_kv_offload.ssdSpillBill(&cfg, kv_bits, target_ctx, conc, free_bytes);
+            }
+        } else |_| {}
+    }
+    return .{ .estimate_bytes = estimate_bytes, .on_ledger = on_ledger, .kv_offload_ssd = kv_offload_ssd };
 }
 
 fn writePreviewCapsJson(w: *std.Io.Writer, policy: residency_policy.Policy) !void {
@@ -1007,6 +1041,9 @@ fn renderLoadPreviewEntry(
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
     const w = &out.writer;
+    const skip_pf: bool = scheduler_mod.skipMemPreflight();
+    const disk_blocked = !preview.already_loaded and !preview.in_transition and !skip_pf and if (est.kv_offload_ssd) |b| !b.fits else false;
+    const eff_fits = preview.fits and !disk_blocked;
     try w.print(
         "{{\"model\":{f},\"state\":\"{s}\",\"already_loaded\":{},\"in_transition\":{},\"other_loading\":{},\"fits\":{},\"loads_alone\":{},\"reason\":",
         .{
@@ -1015,12 +1052,14 @@ fn renderLoadPreviewEntry(
             preview.already_loaded,
             preview.in_transition,
             preview.other_loading,
-            preview.fits,
-            preview.loads_alone,
+            eff_fits,
+            preview.loads_alone and !disk_blocked,
         },
     );
     if (preview.refusal_reason) |reason| {
         try w.print("\"{s}\"", .{@tagName(reason)});
+    } else if (disk_blocked) {
+        try w.writeAll("\"insufficient_disk_space\"");
     } else {
         try w.writeAll("null");
     }
@@ -1058,6 +1097,17 @@ fn renderLoadPreviewEntry(
     try w.writeByte(']');
     if (!preview.fits and preview.refusal_reason != null) {
         try w.print(",\"bounds\":{{\"cap\":{d},\"held\":{d}}}", .{ preview.bounds.cap, preview.bounds.held });
+    }
+    if (est.kv_offload_ssd) |b| {
+        try w.print(
+            ",\"kv_offload_ssd\":{{\"per_request_bytes\":{d},\"total_bytes\":{d},\"live_spill_bytes\":{d},\"slab_pool_bytes\":{d},\"context_tokens\":{d},\"max_concurrent\":{d},\"max_fitting_context\":{d},\"fits\":{}",
+            .{ b.per_request_bytes, b.total_bytes, b.live_spill_bytes, b.slab_pool_bytes, b.context_tokens, b.max_concurrent, b.max_fitting_context, b.fits },
+        );
+        if (b.avail_bytes) |a| {
+            try w.print(",\"avail_bytes\":{d}}}", .{a});
+        } else {
+            try w.writeAll(",\"avail_bytes\":null}");
+        }
     }
     if (include_caps) {
         try w.writeAll(",\"caps\":");

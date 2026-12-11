@@ -3,6 +3,7 @@ const io_util = @import("io_util.zig");
 const mlx = @import("mlx.zig");
 const log = @import("log.zig");
 const wired_pin = @import("wired_pin.zig");
+const ssd_io_governor = @import("ssd_io_governor.zig");
 const fill_marks = @import("fill_marks.zig");
 const safetensors = @import("safetensors.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
@@ -211,6 +212,18 @@ pub fn partitionByMidpoint(allocator: std.mem.Allocator, jobs: []const ReadJob, 
     return bounds;
 }
 
+/// The merge bound a plan coalesces under: `max_bytes`, or the SSD governor's smaller expert cap while KV offload is
+/// active (a merged multi-MiB expert read would stall a 16 KiB KV miss queued behind it, plan section 2.4.3). It never
+/// drops below the largest lone span (clamped to `max_bytes`, so an oversize span still refuses exactly as before):
+/// the cap only stops neighbours merging, a single read is never split.
+fn effectiveCoalesceBound(spans: []const FillSpan, max_bytes: u64) u64 {
+    const eff = ssd_io_governor.global().effectiveExpertCoalesceMax(max_bytes);
+    if (eff >= max_bytes) return max_bytes;
+    var largest: u64 = 0;
+    for (spans) |s| largest = @max(largest, spanFileLen(s));
+    return @max(eff, @min(max_bytes, largest));
+}
+
 pub const FillPlan = struct {
     allocator: std.mem.Allocator,
     spans: []FillSpan,
@@ -227,7 +240,7 @@ pub const FillPlan = struct {
         const spans = try allocator.dupe(FillSpan, spans_in);
         errdefer allocator.free(spans);
         std.mem.sort(FillSpan, spans, {}, spanLess);
-        const jobs = try coalesceSpans(allocator, spans, max_bytes);
+        const jobs = try coalesceSpans(allocator, spans, effectiveCoalesceBound(spans, max_bytes));
         errdefer allocator.free(jobs);
         const page: u64 = @intCast(pageSize());
         for (jobs) |*j| j.direct = !force_bounce and jobIsDirect(spans, j.*, page);
@@ -290,6 +303,12 @@ pub const FillPool = struct {
     stats_acc: FillStats = .{},
     /// Test seam: runs on the worker after it takes job `index`, before it reads, so a test can hold a read open.
     job_hook: ?*const fn (*FillPool, usize) void = null,
+
+    /// The coalesce window a plan for this pool's reads may use right now: `opts.coalesce_max`, clamped to the SSD
+    /// governor's expert cap while KV offload is active (unchanged, 64 MiB by default, when it is not).
+    pub fn effectiveCoalesceMax(self: *const FillPool) u64 {
+        return ssd_io_governor.global().effectiveExpertCoalesceMax(self.opts.coalesce_max);
+    }
 
     pub fn create(allocator: std.mem.Allocator, opts: FillOptions) !*FillPool {
         if (opts.workers == 0 or opts.workers > 64) return error.InvalidFillPool;
@@ -534,7 +553,11 @@ pub const FillPool = struct {
         }
         const required = head + len;
         const started = std.Io.Timestamp.now(io, .boot);
+        // A streaming expert read is in flight: KV offload's P2 `pwrite` flushes yield until it returns.
+        const governor = ssd_io_governor.global();
+        governor.enterExpertRead();
         const result = preadInto(files[job.file], target, read_offset, required);
+        governor.exitExpertRead();
         const elapsed: u64 = @intCast(@max(@as(i96, 0), started.untilNow(io, .boot).nanoseconds));
         const delivered: usize = if (result.done > head) result.done - head else 0;
         if (!job.direct) {
@@ -2638,4 +2661,78 @@ test "L2+L5 differential parity: IoPool.readBatch coalesced strided reads and in
         .dst = dst,
         .validate = .fp8_codes,
     }}));
+}
+
+test "expert io coalescing: KV offload clamps merging to the governor cap but never splits or refuses a lone larger span" {
+    const t = std.testing;
+    const gov = ssd_io_governor.global();
+    gov.resetForTest();
+    defer gov.resetForTest();
+    const piece: usize = 256 * 1024;
+    var file = try TestFile.make(t.allocator, "kvcap.bin", piece * 4 + 2 * 1024 * 1024, 0xcafe);
+    defer file.deinit(t.allocator);
+    const dst = try alignedDest(t.allocator, piece * 4 + 2 * 1024 * 1024);
+    defer t.allocator.free(dst);
+    var adjacent: [4]FillSpan = undefined;
+    for (&adjacent, 0..) |*s, i| {
+        s.* = .{ .file = 0, .offset = @intCast(i * piece), .len = @intCast(piece), .dst = dst.ptr + i * piece };
+    }
+    const default_max: u64 = 64 * 1024 * 1024;
+
+    // KV offload inactive: the default 64 MiB window merges all four neighbours into one read.
+    var plan_off = try FillPlan.init(t.allocator, &adjacent, default_max, 1, false);
+    defer plan_off.deinit();
+    try t.expectEqual(@as(usize, 1), plan_off.jobs.len);
+    try t.expectEqual(@as(u64, piece * 4), plan_off.jobs[0].len);
+
+    // Active: merging stops at the 512 KiB cap, so no read a KV miss queues behind exceeds it.
+    gov.setKvOffloadActive(true);
+    var plan_on = try FillPlan.init(t.allocator, &adjacent, default_max, 1, false);
+    defer plan_on.deinit();
+    try t.expectEqual(@as(usize, 2), plan_on.jobs.len);
+    for (plan_on.jobs) |j| try t.expect(j.len <= ssd_io_governor.kv_expert_coalesce_cap);
+
+    // A lone span above the cap is one read, not a refusal and not a split.
+    const big: usize = 2 * 1024 * 1024;
+    const lone = [_]FillSpan{.{ .file = 0, .offset = @intCast(piece * 4), .len = @intCast(big), .dst = dst.ptr + piece * 4 }};
+    var plan_big = try FillPlan.init(t.allocator, &lone, default_max, 1, false);
+    defer plan_big.deinit();
+    try t.expectEqual(@as(usize, 1), plan_big.jobs.len);
+    try t.expectEqual(@as(u64, big), plan_big.jobs[0].len);
+    // A span above the caller's own bound still refuses exactly as before.
+    try t.expectError(error.InvalidFillSpan, FillPlan.init(t.allocator, &lone, @intCast(big - 1), 1, false));
+
+    const pool = try FillPool.create(t.allocator, .{ .workers = 1 });
+    defer pool.destroy();
+    try t.expectEqual(ssd_io_governor.kv_expert_coalesce_cap, pool.effectiveCoalesceMax());
+    gov.setKvOffloadActive(false);
+    try t.expectEqual(default_max, pool.effectiveCoalesceMax());
+}
+
+test "expert io fill brackets every read with the governor's expert_active count" {
+    const t = std.testing;
+    const gov = ssd_io_governor.global();
+    gov.resetForTest();
+    defer gov.resetForTest();
+    const chunk: usize = 1024 * 1024;
+    var file = try TestFile.make(t.allocator, "gov.bin", chunk * 2, 0x60d);
+    defer file.deinit(t.allocator);
+    const fd = try file.open(t.allocator);
+    defer _ = std.c.close(fd);
+    const dst = try alignedDest(t.allocator, chunk * 2);
+    defer t.allocator.free(dst);
+    var spans: [2]FillSpan = undefined;
+    for (&spans, 0..) |*s, i| {
+        s.* = .{ .file = 0, .offset = @intCast(i * chunk), .len = @intCast(chunk), .dst = dst.ptr + i * chunk };
+    }
+    var plan = try FillPlan.init(t.allocator, &spans, @intCast(chunk), 2, false);
+    defer plan.deinit();
+    const pool = try FillPool.create(t.allocator, .{ .workers = 2 });
+    defer pool.destroy();
+    try t.expect(gov.canIssuePwrite());
+    try pool.run(&.{fd}, &plan);
+    // Every enter was paired with an exit, so P2 pwrites resume once the reads end.
+    try t.expectEqual(@as(u32, 0), gov.expert_active.load(.acquire));
+    try t.expect(gov.canIssuePwrite());
+    try t.expectEqualSlices(u8, file.bytes[0 .. chunk * 2], dst[0 .. chunk * 2]);
 }

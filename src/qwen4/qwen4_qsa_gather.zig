@@ -4,6 +4,7 @@
 const trunk_mod = @import("../trunk.zig");
 const std = @import("std");
 const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const arm_trial = @import("../arm_trial.zig");
 const kv_quant = @import("../kv_quant.zig");
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
@@ -126,9 +127,24 @@ pub const ATTN_QSA256_KERNEL_SOURCE =
     \\constexpr int KT = BK / 8;
     \\
     \\const int qL = q_shape[2];
+    \\#ifdef QSA_SLAB
+    \\const int kL = meta[0];
+    \\const int n_slabs = meta[1];
+    \\const int page_bytes = meta[2];
+    \\const int blk_bytes = meta[3];
+    \\const int off_kq = meta[4], off_ks = meta[5], off_kb = meta[6];
+    \\const int off_vq = meta[7], off_vs = meta[8], off_vb = meta[9];
+    \\const int Hq = q_shape[1];
+    \\const int Hk = meta[10];
+    \\#if QSA_PACKED
+    \\const ulong q_row_bytes = ulong((BD * BITS) / 8);
+    \\const ulong s_row_bytes = ulong((BD / GS) * 2);
+    \\#endif
+    \\#else
     \\const int kL = k_shape[2];
     \\const int Hq = q_shape[1];
     \\const int Hk = k_shape[1];
+    \\#endif
     \\const int gqa = Hq / Hk;
     \\const int KB = blocks_shape[2];
     \\
@@ -150,7 +166,9 @@ pub const ATTN_QSA256_KERNEL_SOURCE =
     \\const int L = sel_len + (p + 1 - tail_start);
     \\
     \\const device int* blk = blocks + (long)bb * blocks_strides[0] + (long)s * blocks_strides[1];
-    \\#if QSA_PACKED
+    \\#ifdef QSA_SLAB
+    \\const int s_tail_phys = tail_phys[s];
+    \\#elif QSA_PACKED
     \\const device uint32_t* Kp = k + bb * k_strides[0] + hk * k_strides[1];
     \\const device uint32_t* Vp = v + bb * v_strides[0] + hk * v_strides[1];
     \\const device T* Kscp = ksc + bb * ksc_strides[0] + hk * ksc_strides[1];
@@ -199,11 +217,31 @@ pub const ATTN_QSA256_KERNEL_SOURCE =
     \\    const int c8 = i & 31;
     \\    uint4 w = uint4(0);
     \\    if (r < rows_k) {
+    \\#ifdef QSA_SLAB
+    \\      const int vi = t0 + r;
+    \\      const int bi = vi / RATIO;
+    \\      const int pb = (vi < sel_len) ? blk[bi] : s_tail_phys;
+    \\      const int in_blk = (vi < sel_len) ? (vi - bi * RATIO) : (vi - sel_len);
+    \\      if (pb >= 0 && (uint(pb) >> 4) < uint(n_slabs)) {
+    \\        const ulong bbase = ulong(uint(pb) >> 4) * ulong(page_bytes) + ulong(uint(pb) & 0xFu) * ulong(blk_bytes);
+    \\        const ulong ridx = ulong(hk * RATIO + in_blk);
+    \\#if QSA_PACKED
+    \\        const device uint32_t* kq_p = (const device uint32_t*)(slab + bbase + ulong(off_kq) + ridx * q_row_bytes);
+    \\        const device T* ks_p = (const device T*)(slab + bbase + ulong(off_ks) + ridx * s_row_bytes);
+    \\        const device T* kb_p = (const device T*)(slab + bbase + ulong(off_kb) + ridx * s_row_bytes);
+    \\        w = sushi_qsa_unpack8<T>(kq_p, ks_p, kb_p, c8, BITS, GS);
+    \\#else
+    \\        const device T* kp = (const device T*)(slab + bbase + ulong(off_kq) + ridx * ulong(BD * 2));
+    \\        w = *((const device uint4*)kp + c8);
+    \\#endif
+    \\      }
+    \\#else
     \\      const int pos = sushi_qsa_pos(blk, t0 + r, sel_len, tail_start, RATIO);
     \\#if QSA_PACKED
     \\      w = sushi_qsa_unpack8<T>(Kp + (long)pos * k_strides[2], Kscp + (long)pos * ksc_strides[2], Kbip + (long)pos * kbi_strides[2], c8, BITS, GS);
     \\#else
     \\      w = *((const device uint4*)(Kp + (long)pos * k_strides[2]) + c8);
+    \\#endif
     \\#endif
     \\    }
     \\    thread T* e = (thread T*)&w;
@@ -236,11 +274,31 @@ pub const ATTN_QSA256_KERNEL_SOURCE =
     \\    const int c8 = i & 31;
     \\    uint4 w = uint4(0);
     \\    if (r < rows_k) {
+    \\#ifdef QSA_SLAB
+    \\      const int vi = t0 + r;
+    \\      const int bi = vi / RATIO;
+    \\      const int pb = (vi < sel_len) ? blk[bi] : s_tail_phys;
+    \\      const int in_blk = (vi < sel_len) ? (vi - bi * RATIO) : (vi - sel_len);
+    \\      if (pb >= 0 && (uint(pb) >> 4) < uint(n_slabs)) {
+    \\        const ulong bbase = ulong(uint(pb) >> 4) * ulong(page_bytes) + ulong(uint(pb) & 0xFu) * ulong(blk_bytes);
+    \\        const ulong ridx = ulong(hk * RATIO + in_blk);
+    \\#if QSA_PACKED
+    \\        const device uint32_t* vq_p = (const device uint32_t*)(slab + bbase + ulong(off_vq) + ridx * q_row_bytes);
+    \\        const device T* vs_p = (const device T*)(slab + bbase + ulong(off_vs) + ridx * s_row_bytes);
+    \\        const device T* vb_p = (const device T*)(slab + bbase + ulong(off_vb) + ridx * s_row_bytes);
+    \\        w = sushi_qsa_unpack8<T>(vq_p, vs_p, vb_p, c8, BITS, GS);
+    \\#else
+    \\        const device T* vp = (const device T*)(slab + bbase + ulong(off_vq) + ridx * ulong(BD * 2));
+    \\        w = *((const device uint4*)vp + c8);
+    \\#endif
+    \\      }
+    \\#else
     \\      const int pos = sushi_qsa_pos(blk, t0 + r, sel_len, tail_start, RATIO);
     \\#if QSA_PACKED
     \\      w = sushi_qsa_unpack8<T>(Vp + (long)pos * v_strides[2], Vscp + (long)pos * vsc_strides[2], Vbip + (long)pos * vbi_strides[2], c8, BITS, GS);
     \\#else
     \\      w = *((const device uint4*)(Vp + (long)pos * v_strides[2]) + c8);
+    \\#endif
     \\#endif
     \\    }
     \\    *((threadgroup uint4*)(Vs + r * LDV) + c8) = w;
@@ -472,9 +530,24 @@ pub const ATTN_QSA256_TILED_KERNEL_SOURCE =
     \\const int SB = BK / RATIO;
     \\
     \\const int qL = q_shape[2];
+    \\#ifdef QSA_SLAB
+    \\const int kL = meta[0];
+    \\const int n_slabs = meta[1];
+    \\const int page_bytes = meta[2];
+    \\const int blk_bytes = meta[3];
+    \\const int off_kq = meta[4], off_ks = meta[5], off_kb = meta[6];
+    \\const int off_vq = meta[7], off_vs = meta[8], off_vb = meta[9];
+    \\const int Hq = q_shape[1];
+    \\const int Hk = meta[10];
+    \\#if QSA_PACKED
+    \\const ulong q_row_bytes = ulong((BD * BITS) / 8);
+    \\const ulong s_row_bytes = ulong((BD / GS) * 2);
+    \\#endif
+    \\#else
     \\const int kL = k_shape[2];
     \\const int Hq = q_shape[1];
     \\const int Hk = k_shape[1];
+    \\#endif
     \\const int gqa = Hq / Hk;
     \\
     \\const int t = int(threadgroup_position_in_grid.x);
@@ -491,7 +564,9 @@ pub const ATTN_QSA256_TILED_KERNEL_SOURCE =
     \\
     \\const device int* ublk = unique_blocks + (long)bb * unique_blocks_strides[0] + (long)t * unique_blocks_strides[1];
     \\const device uint8_t* umask = row_mask + (long)bb * row_mask_strides[0] + (long)t * row_mask_strides[1];
-    \\#if QSA_PACKED
+    \\#ifdef QSA_SLAB
+    \\const device int* pblk = phys_blocks + (long)bb * phys_blocks_strides[0] + (long)t * phys_blocks_strides[1];
+    \\#elif QSA_PACKED
     \\const device uint32_t* Kp = k + (long)bb * k_strides[0] + (long)hk * k_strides[1];
     \\const device uint32_t* Vp = v + (long)bb * v_strides[0] + (long)hk * v_strides[1];
     \\const device T* Kscp = ksc + (long)bb * ksc_strides[0] + (long)hk * ksc_strides[1];
@@ -505,6 +580,9 @@ pub const ATTN_QSA256_TILED_KERNEL_SOURCE =
     \\
     \\threadgroup T KVs[BK * LDV];
     \\threadgroup int tg_blk[BK];
+    \\#ifdef QSA_SLAB
+    \\threadgroup int tg_pblk[BK];
+    \\#endif
     \\threadgroup uint8_t tg_mask[BK];
     \\
     \\const short2 sc = sushi_coord(lane);
@@ -542,6 +620,9 @@ pub const ATTN_QSA256_TILED_KERNEL_SOURCE =
     \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\  if (tix < SB) {
     \\    tg_blk[tix] = (tix < nb_step) ? ublk[u0 + tix] : 0;
+    \\#ifdef QSA_SLAB
+    \\    tg_pblk[tix] = (tix < nb_step) ? pblk[u0 + tix] : -1;
+    \\#endif
     \\    tg_mask[tix] = (tix < nb_step) ? umask[u0 + tix] : uint8_t(0);
     \\  }
     \\  for (int i = tix; i < BK * (BD / 8); i += NT) {
@@ -550,9 +631,25 @@ pub const ATTN_QSA256_TILED_KERNEL_SOURCE =
     \\    uint4 w = uint4(0);
     \\    if (r < rows_k) {
     \\      const int bi = r / RATIO;
-    \\      const int pos = ublk[u0 + bi] * RATIO + (r - bi * RATIO);
+    \\      const int in_blk = r - bi * RATIO;
+    \\      const int pos = ublk[u0 + bi] * RATIO + in_blk;
     \\      if ((uint)pos < (uint)kL) {
+    \\#ifdef QSA_SLAB
+    \\        const int pb = pblk[u0 + bi];
+    \\        if (pb >= 0 && (uint(pb) >> 4) < uint(n_slabs)) {
+    \\          const ulong bbase = ulong(uint(pb) >> 4) * ulong(page_bytes) + ulong(uint(pb) & 0xFu) * ulong(blk_bytes);
+    \\          const ulong ridx = ulong(hk * RATIO + in_blk);
     \\#if QSA_PACKED
+    \\          const device uint32_t* kq_p = (const device uint32_t*)(slab + bbase + ulong(off_kq) + ridx * q_row_bytes);
+    \\          const device T* ks_p = (const device T*)(slab + bbase + ulong(off_ks) + ridx * s_row_bytes);
+    \\          const device T* kb_p = (const device T*)(slab + bbase + ulong(off_kb) + ridx * s_row_bytes);
+    \\          w = sushi_qsa_unpack8<T>(kq_p, ks_p, kb_p, c8, BITS, GS);
+    \\#else
+    \\          const device T* kp = (const device T*)(slab + bbase + ulong(off_kq) + ridx * ulong(BD * 2));
+    \\          w = *((const device uint4*)kp + c8);
+    \\#endif
+    \\        }
+    \\#elif QSA_PACKED
     \\        w = sushi_qsa_unpack8<T>(Kp + (long)pos * k_strides[2], Kscp + (long)pos * ksc_strides[2], Kbip + (long)pos * kbi_strides[2], c8, BITS, GS);
     \\#else
     \\        w = *((const device uint4*)(Kp + (long)pos * k_strides[2]) + c8);
@@ -633,9 +730,25 @@ pub const ATTN_QSA256_TILED_KERNEL_SOURCE =
     \\    uint4 w = uint4(0);
     \\    if (r < rows_k) {
     \\      const int bi = r / RATIO;
-    \\      const int pos = tg_blk[bi] * RATIO + (r - bi * RATIO);
+    \\      const int in_blk = r - bi * RATIO;
+    \\      const int pos = tg_blk[bi] * RATIO + in_blk;
     \\      if ((uint)pos < (uint)kL) {
+    \\#ifdef QSA_SLAB
+    \\        const int pb = tg_pblk[bi];
+    \\        if (pb >= 0 && (uint(pb) >> 4) < uint(n_slabs)) {
+    \\          const ulong bbase = ulong(uint(pb) >> 4) * ulong(page_bytes) + ulong(uint(pb) & 0xFu) * ulong(blk_bytes);
+    \\          const ulong ridx = ulong(hk * RATIO + in_blk);
     \\#if QSA_PACKED
+    \\          const device uint32_t* vq_p = (const device uint32_t*)(slab + bbase + ulong(off_vq) + ridx * q_row_bytes);
+    \\          const device T* vs_p = (const device T*)(slab + bbase + ulong(off_vs) + ridx * s_row_bytes);
+    \\          const device T* vb_p = (const device T*)(slab + bbase + ulong(off_vb) + ridx * s_row_bytes);
+    \\          w = sushi_qsa_unpack8<T>(vq_p, vs_p, vb_p, c8, BITS, GS);
+    \\#else
+    \\          const device T* vp = (const device T*)(slab + bbase + ulong(off_vq) + ridx * ulong(BD * 2));
+    \\          w = *((const device uint4*)vp + c8);
+    \\#endif
+    \\        }
+    \\#elif QSA_PACKED
     \\        w = sushi_qsa_unpack8<T>(Vp + (long)pos * v_strides[2], Vscp + (long)pos * vsc_strides[2], Vbip + (long)pos * vbi_strides[2], c8, BITS, GS);
     \\#else
     \\        w = *((const device uint4*)(Vp + (long)pos * v_strides[2]) + c8);
@@ -1428,6 +1541,741 @@ fn gatherQsa256Impl(
             log.info("[qsa-gather] engaged: {s} S={d} kv={d} blocks={d} bk={d} tgmem={d}\n", .{ kname, qs[2], ks[2], bs[2], bk, tgmem });
         }
     }
+    return out;
+}
+
+// ── SSD KV-Offload 16 KiB Multi-Block Slab Append & Gather Kernels ───────────────────────────────
+
+pub const QSA_SLAB_HEADER = "#define QSA_SLAB 1\n";
+
+/// In-place scatter of `[1, Hk, T, D]` BF16 K/V rows into 16 KiB multi-block slabs.
+/// `meta`: `[0]=pos0, [1]=first_blk, [2]=page_bytes, [3]=blk_bytes, [4]=off_kq, [5]=n_slabs, [6]=ratio, [7]=off_vq, [8]=T, [9]=D, [10]=Hk`.
+pub const SLAB_APPEND_BF16_SOURCE =
+    \\const int d = int(thread_position_in_grid.x);
+    \\const int r = int(thread_position_in_grid.y);
+    \\const int hk = int(thread_position_in_grid.z);
+    \\const int pos0 = meta[0];
+    \\const int first_blk = meta[1];
+    \\const int page_bytes = meta[2];
+    \\const int blk_bytes = meta[3];
+    \\const int off_kq = meta[4];
+    \\const int n_slabs = meta[5];
+    \\const int ratio = meta[6];
+    \\const int off_vq = meta[7];
+    \\const int T = meta[8];
+    \\const int D = meta[9];
+    \\const int Hk = meta[10];
+    \\if (d >= D || r >= T || hk >= Hk) return;
+    \\const int pos = pos0 + r;
+    \\const int blk_id = pos / ratio;
+    \\const int in_blk = pos - blk_id * ratio;
+    \\const int pb = tail_phys[blk_id - first_blk];
+    \\if (pb < 0 || (uint(pb) >> 4) >= uint(n_slabs)) return;
+    \\const ulong bbase = ulong(uint(pb) >> 4) * ulong(page_bytes) + ulong(uint(pb) & 0xFu) * ulong(blk_bytes);
+    \\const ulong ridx = ulong(hk * ratio + in_blk);
+    \\const ulong k_off = (ulong)hk * (ulong)k_strides[1] + (ulong)r * (ulong)k_strides[2] + (ulong)d;
+    \\const ulong v_off = (ulong)hk * (ulong)v_strides[1] + (ulong)r * (ulong)v_strides[2] + (ulong)d;
+    \\device bfloat16_t* kd = (device bfloat16_t*)(slab + bbase + ulong(off_kq) + ridx * ulong(D * 2));
+    \\device bfloat16_t* vd = (device bfloat16_t*)(slab + bbase + ulong(off_vq) + ridx * ulong(D * 2));
+    \\kd[d] = k[k_off];
+    \\vd[d] = v[v_off];
+;
+
+/// Fused paired K+V affine quantize-and-pack (`kv8`/`kv4`, `GS=64`) from strided BF16 `[1, Hk, T, D]`
+/// (last stride == 1) directly into 16 KiB multi-block slabs in 1 GPU dispatch (bit-identical to
+/// `kv_quant.quantizeAffine` + `SLAB_APPEND_Q_SOURCE`, eliminating 4 dispatches & 6 temp buffers/layer).
+/// `meta`: `[0]=pos0, [1]=first_blk, [2]=page_bytes, [3]=blk_bytes, [4..9]=off_kq..off_vb, [10]=n_slabs, [11]=ratio, [12]=T, [13]=Hk, [14]=D, [15]=BITS`.
+pub const SLAB_APPEND_QFUSED_SOURCE =
+    \\const uint tid = thread_position_in_grid.x;
+    \\const int r = int(thread_position_in_grid.y);
+    \\const int hk = int(thread_position_in_grid.z);
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint g_global = tid >> 5;
+    \\const int pos0 = meta[0];
+    \\const int first_blk = meta[1];
+    \\const int page_bytes = meta[2];
+    \\const int blk_bytes = meta[3];
+    \\const int off_kq = meta[4], off_ks = meta[5], off_kb = meta[6];
+    \\const int off_vq = meta[7], off_vs = meta[8], off_vb = meta[9];
+    \\const int n_slabs = meta[10];
+    \\const int ratio = meta[11];
+    \\const int T = meta[12];
+    \\const int Hk = meta[13];
+    \\const int D = meta[14];
+    \\const int bits = meta[15];
+    \\const uint n_groups = uint(D >> 6);
+    \\if (g_global >= 2u * n_groups || r >= T || hk >= Hk) return;
+    \\const int pos = pos0 + r;
+    \\const int blk_id = pos / ratio;
+    \\const int in_blk = pos - blk_id * ratio;
+    \\const int pb = tail_phys[blk_id - first_blk];
+    \\if (pb < 0 || (uint(pb) >> 4) >= uint(n_slabs)) return;
+    \\const bool is_v = g_global >= n_groups;
+    \\const uint g = is_v ? (g_global - n_groups) : g_global;
+    \\const size_t src_base = is_v
+    \\    ? (size_t(hk) * size_t(v_strides[1]) + size_t(r) * size_t(v_strides[2]))
+    \\    : (size_t(hk) * size_t(k_strides[1]) + size_t(r) * size_t(k_strides[2]));
+    \\const device bfloat16_t* src_row = (is_v ? v : k) + src_base;
+    \\constexpr float eps = 1e-7f;
+    \\const float n_bins = float((1 << bits) - 1);
+    \\const size_t in_off = size_t(g) * 64u + size_t(lane) * 2u;
+    \\float w0 = float(src_row[in_off]);
+    \\float w1 = float(src_row[in_off + 1u]);
+    \\float w_min = simd_min(min(w0, w1));
+    \\float w_max = simd_max(max(max(w0, w1), 0.0f));
+    \\float scale = max((w_max - w_min) / n_bins, eps);
+    \\bool side = abs(w_min) > abs(w_max);
+    \\scale = side ? scale : -scale;
+    \\float edge = side ? w_min : w_max;
+    \\float q0 = round(edge / scale);
+    \\bool at_zero = q0 == 0.0f;
+    \\scale = at_zero ? scale : edge / q0;
+    \\float bias = at_zero ? 0.0f : edge;
+    \\const ulong bbase = ulong(uint(pb) >> 4) * ulong(page_bytes) + ulong(uint(pb) & 0xFu) * ulong(blk_bytes);
+    \\const ulong ridx = ulong(hk * ratio + in_blk);
+    \\if (lane == 0u) {
+    \\  const int off_s = is_v ? off_vs : off_ks;
+    \\  const int off_b = is_v ? off_vb : off_kb;
+    \\  device bfloat16_t* sd = (device bfloat16_t*)(slab + bbase + ulong(off_s) + ridx * ulong(n_groups * 2u));
+    \\  device bfloat16_t* bd = (device bfloat16_t*)(slab + bbase + ulong(off_b) + ridx * ulong(n_groups * 2u));
+    \\  sd[g] = bfloat16_t(scale);
+    \\  bd[g] = bfloat16_t(bias);
+    \\}
+    \\uint8_t qv0 = uint8_t(min(round((w0 - bias) / scale), n_bins));
+    \\uint8_t qv1 = uint8_t(min(round((w1 - bias) / scale), n_bins));
+    \\const ulong row_words = (ulong(D) * ulong(bits)) >> 5;
+    \\const ulong g_words = (64ul * ulong(bits)) >> 5;
+    \\const int off_q = is_v ? off_vq : off_kq;
+    \\device uint32_t* qd = (device uint32_t*)(slab + bbase + ulong(off_q) + ridx * row_words * 4ul) + ulong(g) * g_words;
+    \\if (bits == 8) {
+    \\  uint32_t h0 = uint32_t(qv0) | (uint32_t(qv1) << 8);
+    \\  uint32_t h1 = simd_shuffle_down(h0, 1);
+    \\  if ((lane & 1u) == 0u) qd[lane >> 1] = h0 | (h1 << 16);
+    \\} else {
+    \\  uint32_t b0 = uint32_t(qv0) | (uint32_t(qv1) << 4);
+    \\  uint32_t h0 = b0 | (simd_shuffle_down(b0, 1) << 8);
+    \\  uint32_t h1 = simd_shuffle_down(h0, 2);
+    \\  if ((lane & 3u) == 0u) qd[lane >> 2] = h0 | (h1 << 16);
+    \\}
+;
+
+/// In-place scatter of affine-quantized (`kv8`/`kv6`/`kv4` g64) `[1, Hk, T, W]` U32 + `[1, Hk, T, G]` BF16
+/// K/V planes into 16 KiB multi-block slabs.
+/// `meta`: `[0]=pos0, [1]=first_blk, [2]=page_bytes, [3]=blk_bytes, [4..9]=off_kq..off_vb, [10]=n_slabs, [11]=ratio, [12]=T, [13]=Hk, [14]=W, [15]=G`.
+pub const SLAB_APPEND_Q_SOURCE =
+    \\const int w = int(thread_position_in_grid.x);
+    \\const int r = int(thread_position_in_grid.y);
+    \\const int hk = int(thread_position_in_grid.z);
+    \\const int pos0 = meta[0];
+    \\const int first_blk = meta[1];
+    \\const int page_bytes = meta[2];
+    \\const int blk_bytes = meta[3];
+    \\const int off_kq = meta[4], off_ks = meta[5], off_kb = meta[6];
+    \\const int off_vq = meta[7], off_vs = meta[8], off_vb = meta[9];
+    \\const int n_slabs = meta[10];
+    \\const int ratio = meta[11];
+    \\const int T = meta[12];
+    \\const int Hk = meta[13];
+    \\const int W = meta[14];
+    \\const int G = meta[15];
+    \\if (w >= W || r >= T || hk >= Hk) return;
+    \\const int pos = pos0 + r;
+    \\const int blk_id = pos / ratio;
+    \\const int in_blk = pos - blk_id * ratio;
+    \\const int pb = tail_phys[blk_id - first_blk];
+    \\if (pb < 0 || (uint(pb) >> 4) >= uint(n_slabs)) return;
+    \\const ulong bbase = ulong(uint(pb) >> 4) * ulong(page_bytes) + ulong(uint(pb) & 0xFu) * ulong(blk_bytes);
+    \\const ulong ridx = ulong(hk * ratio + in_blk);
+    \\const ulong row_id = (ulong)hk * (ulong)T + (ulong)r;
+    \\device uint32_t* kqd = (device uint32_t*)(slab + bbase + ulong(off_kq) + ridx * ulong(W * 4));
+    \\device uint32_t* vqd = (device uint32_t*)(slab + bbase + ulong(off_vq) + ridx * ulong(W * 4));
+    \\kqd[w] = kq[row_id * (ulong)W + (ulong)w];
+    \\vqd[w] = vq[row_id * (ulong)W + (ulong)w];
+    \\if (w < G) {
+    \\  device bfloat16_t* ksd = (device bfloat16_t*)(slab + bbase + ulong(off_ks) + ridx * ulong(G * 2));
+    \\  device bfloat16_t* kbd = (device bfloat16_t*)(slab + bbase + ulong(off_kb) + ridx * ulong(G * 2));
+    \\  device bfloat16_t* vsd = (device bfloat16_t*)(slab + bbase + ulong(off_vs) + ridx * ulong(G * 2));
+    \\  device bfloat16_t* vbd = (device bfloat16_t*)(slab + bbase + ulong(off_vb) + ridx * ulong(G * 2));
+    \\  const ulong sg_off = row_id * (ulong)G + (ulong)w;
+    \\  ksd[w] = ks[sg_off];
+    \\  kbd[w] = kb[sg_off];
+    \\  vsd[w] = vs[sg_off];
+    \\  vbd[w] = vb[sg_off];
+    \\}
+;
+
+/// Zero-Event GPU-Direct logical-block -> bit-packed `(slab_id << 4) | sub_blk` remapper using
+/// a flat per-(slot, layer) `page_lut` in `MTLStorageModeShared` (same Metal CB, zero Split-CBs,
+/// zero `MTLSharedEvent`s, bit-identical to `Runtime.resolveOneReq` for both `.rows` and `.tiled`).
+/// `meta`: `[0]=rows, [1]=cols, [2]=kL, [3]=ratio, [4]=bps, [5]=lut_stride, [6]=is_tiled`.
+pub const SLAB_LUT_REMAP_SOURCE =
+    \\const int col = int(thread_position_in_grid.x);
+    \\const int row = int(thread_position_in_grid.y);
+    \\const int rows = meta[0];
+    \\const int cols = meta[1];
+    \\const int kL = meta[2];
+    \\const int ratio = meta[3];
+    \\const int bps = meta[4];
+    \\const int lut_stride = meta[5];
+    \\const int is_tiled = meta[6];
+    \\if (col >= cols || row >= rows) return;
+    \\const int max_valid_blk = (kL + ratio - 1) / ratio;
+    \\const int out_idx = row * cols + col;
+    \\if (is_tiled == 0) {
+    \\  const int p = (kL - rows) + row;
+    \\  const int complete = (p + 1) / ratio;
+    \\  const int valid_cnt = metal::min(complete, cols);
+    \\  if (col < valid_cnt) {
+    \\    const int b = blocks[size_t(row) * size_t(blocks_strides[1]) + size_t(col) * size_t(blocks_strides[2])];
+    \\    if (b >= 0 && b < max_valid_blk) {
+    \\      const int pg = b / bps;
+    \\      const int sub = b - pg * bps;
+    \\      const int slab = (pg < lut_stride) ? page_lut[pg] : -1;
+    \\      phys_out[out_idx] = (slab >= 0) ? ((slab << 4) | sub) : -1;
+    \\    } else {
+    \\      phys_out[out_idx] = -1;
+    \\    }
+    \\  } else {
+    \\    phys_out[out_idx] = -1;
+    \\  }
+    \\  if (col == 0) {
+    \\    const int ntail = (p + 1) - complete * ratio;
+    \\    if (ntail > 0 && complete < max_valid_blk) {
+    \\      const int pg = complete / bps;
+    \\      const int sub = complete - pg * bps;
+    \\      const int slab = (pg < lut_stride) ? page_lut[pg] : -1;
+    \\      tail_out[row] = (slab >= 0) ? ((slab << 4) | sub) : -1;
+    \\    } else {
+    \\      tail_out[row] = -1;
+    \\    }
+    \\  }
+    \\} else {
+    \\  const int b = blocks[size_t(row) * size_t(blocks_strides[1]) + size_t(col) * size_t(blocks_strides[2])];
+    \\  if (b >= 0 && b < max_valid_blk) {
+    \\    const int pg = b / bps;
+    \\    const int sub = b - pg * bps;
+    \\    const int slab = (pg < lut_stride) ? page_lut[pg] : -1;
+    \\    phys_out[out_idx] = (slab >= 0) ? ((slab << 4) | sub) : -1;
+    \\  } else {
+    \\    phys_out[out_idx] = -1;
+    \\  }
+    \\  if (col == 0) tail_out[row] = -1;
+    \\}
+;
+
+var slab_append_bf16_kernel: ?api.Kernel = null;
+var slab_append_q_kernel: ?api.Kernel = null;
+var slab_append_qfused_kernel: ?api.Kernel = null;
+var slab_lut_remap_kernel: ?api.Kernel = null;
+var attn_qsa256_slab_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
+var attn_qsa256_tiled_slab_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
+var qsa_nax_slab_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
+var qsa_gather_slab_cfgs = QsaCfgCache(QsaGatherCfgKey, 1){};
+
+fn getSlabAppendBf16Kernel() !api.Kernel {
+    if (slab_append_bf16_kernel) |k| return k;
+    const k = try api.createKernel(
+        "sushi_qwen4_slab_append_bf16",
+        &.{ "k", "v", "tail_phys", "meta" },
+        &.{"slab"},
+        SLAB_APPEND_BF16_SOURCE,
+        "",
+        false,
+        false,
+    );
+    slab_append_bf16_kernel = k;
+    return k;
+}
+
+fn getSlabAppendQKernel() !api.Kernel {
+    if (slab_append_q_kernel) |k| return k;
+    const k = try api.createKernel(
+        "sushi_qwen4_slab_append_q",
+        &.{ "kq", "ks", "kb", "vq", "vs", "vb", "tail_phys", "meta" },
+        &.{"slab"},
+        SLAB_APPEND_Q_SOURCE,
+        "",
+        false,
+        false,
+    );
+    slab_append_q_kernel = k;
+    return k;
+}
+
+fn getSlabAppendQFusedKernel() !api.Kernel {
+    if (slab_append_qfused_kernel) |k| return k;
+    const k = try api.createKernel(
+        "sushi_qwen4_slab_append_qfused",
+        &.{ "k", "v", "tail_phys", "meta" },
+        &.{"slab"},
+        SLAB_APPEND_QFUSED_SOURCE,
+        "",
+        false,
+        false,
+    );
+    slab_append_qfused_kernel = k;
+    return k;
+}
+
+fn getSlabLutRemapKernel() !api.Kernel {
+    if (slab_lut_remap_kernel) |k| return k;
+    const k = try api.createKernel(
+        "sushi_qwen4_slab_lut_remap",
+        &.{ "blocks", "page_lut", "meta" },
+        &.{ "phys_out", "tail_out" },
+        SLAB_LUT_REMAP_SOURCE,
+        "",
+        false,
+        false,
+    );
+    slab_lut_remap_kernel = k;
+    return k;
+}
+
+pub const LutRemapResult = struct {
+    phys: mlx.mlx_array,
+    tail: mlx.mlx_array,
+
+    pub fn deinit(self: *LutRemapResult) void {
+        api.free(self.phys);
+        api.free(self.tail);
+        self.phys = api.none;
+        self.tail = api.none;
+    }
+};
+
+/// GPU-Direct logical-block -> bit-packed `(slab_id << 4) | sub_blk` remapper via `page_lut`.
+/// Runs inside the exact same Metal CB with zero Split-CBs and zero `MTLSharedEvent`s.
+pub fn remapSlabLut(
+    _: mlx.mlx_stream,
+    blocks: mlx.mlx_array,
+    page_lut: mlx.mlx_array,
+    logical_kL: i32,
+    ratio: c_int,
+    bps: u32,
+    lut_stride: u32,
+    is_tiled: bool,
+) !LutRemapResult {
+    const bsh = mlx.getShape(blocks);
+    if (bsh.len != 3 or bsh[0] != 1 or bsh[1] <= 0 or bsh[2] <= 0 or ratio <= 0 or bps == 0) {
+        return error.ShapeMismatch;
+    }
+    const rows: c_int = bsh[1];
+    const cols: c_int = bsh[2];
+    const mv = [_]i32{
+        @intCast(rows),
+        @intCast(cols),
+        logical_kL,
+        @intCast(ratio),
+        @intCast(bps),
+        @intCast(lut_stride),
+        if (is_tiled) 1 else 0,
+    };
+    const meta = try api.newData(&mv, &.{7}, .int32);
+    defer api.free(meta);
+
+    const cfg = try api.newKernelConfig();
+    defer api.freeKernelConfig(cfg);
+    try cfg.addOutput(&.{ 1, rows, cols }, .int32);
+    try cfg.addOutput(&.{rows}, .int32);
+    const tg_x: c_int = @min(@max(@divTrunc(cols + 31, 32) * 32, 32), 256);
+    cfg.grid = .{ @divTrunc(cols + tg_x - 1, tg_x) * tg_x, rows, 1 };
+    cfg.group = .{ tg_x, 1, 1 };
+    const outs = try api.launch2(try getSlabLutRemapKernel(), &.{ blocks, page_lut, meta }, cfg);
+    return .{ .phys = outs[0], .tail = outs[1] };
+}
+
+fn getAttnQsa256SlabKernel(is_packed: bool) !mlx.mlx_fast_metal_kernel {
+    const slot = &attn_qsa256_slab_kernels[@intFromBool(is_packed)];
+    if (slot.*) |k| return k;
+    const names = [_][*:0]const u8{ "q", "slab", "scl", "blocks", "tail_phys", "meta" };
+    const outputs = [_][*:0]const u8{"out"};
+    const in_vec = mlx.mlx_vector_string_new_data(&names, names.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&outputs, outputs.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const name: [*:0]const u8 = if (is_packed) "sushi_attn_qsa256_packed_slab" else "sushi_attn_qsa256_slab";
+    const header: [*:0]const u8 = if (is_packed)
+        QSA_SLAB_HEADER ++ QSA_PACKED_HEADER ++ ATTN_QSA256_KERNEL_HEADER
+    else
+        QSA_SLAB_HEADER ++ ATTN_QSA256_KERNEL_HEADER;
+    const kernel = mlx.mlx_fast_metal_kernel_new(name, in_vec, out_vec, ATTN_QSA256_KERNEL_SOURCE, header, false, false);
+    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
+    slot.* = kernel;
+    return kernel;
+}
+
+fn getAttnQsa256TiledSlabKernel(is_packed: bool) !mlx.mlx_fast_metal_kernel {
+    const slot = &attn_qsa256_tiled_slab_kernels[@intFromBool(is_packed)];
+    if (slot.*) |k| return k;
+    const names = [_][*:0]const u8{ "q", "slab", "scl", "unique_blocks", "phys_blocks", "row_mask", "tile_counts", "meta" };
+    const outputs = [_][*:0]const u8{"out"};
+    const in_vec = mlx.mlx_vector_string_new_data(&names, names.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&outputs, outputs.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const name: [*:0]const u8 = if (is_packed) "sushi_attn_qsa256_tiled_packed_slab" else "sushi_attn_qsa256_tiled_slab";
+    const header: [*:0]const u8 = if (is_packed)
+        QSA_SLAB_HEADER ++ QSA_PACKED_HEADER ++ ATTN_QSA256_KERNEL_HEADER
+    else
+        QSA_SLAB_HEADER ++ ATTN_QSA256_KERNEL_HEADER;
+    const kernel = mlx.mlx_fast_metal_kernel_new(name, in_vec, out_vec, ATTN_QSA256_TILED_KERNEL_SOURCE, header, false, false);
+    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
+    slot.* = kernel;
+    return kernel;
+}
+
+fn getQsaNaxSlabKernel(is_packed: bool) !mlx.mlx_fast_metal_kernel {
+    if (!verifyQmmNaxAvailable()) return error.NaxUnavailable;
+    const slot = &qsa_nax_slab_kernels[@intFromBool(is_packed)];
+    if (slot.*) |k| return k;
+    const names = [_][*:0]const u8{ "q", "slab", "scl", "blocks", "tail_phys", "meta" };
+    const outputs = [_][*:0]const u8{"out"};
+    const in_vec = mlx.mlx_vector_string_new_data(&names, names.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&outputs, outputs.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const name: [*:0]const u8 = if (is_packed) "sushi_qsa_nax_packed_slab" else "sushi_qsa_nax_slab";
+    const header: [*:0]const u8 = if (is_packed)
+        QSA_SLAB_HEADER ++ QSA_PACKED_HEADER ++ @embedFile("../kernels/qsa_nax_header.metal")
+    else
+        QSA_SLAB_HEADER ++ @embedFile("../kernels/qsa_nax_header.metal");
+    const kernel = mlx.mlx_fast_metal_kernel_new(name, in_vec, out_vec, @embedFile("../kernels/qsa_nax.metal"), header, false, false);
+    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
+    slot.* = kernel;
+    return kernel;
+}
+
+/// Appends `[1, Hk, T, D]` BF16 `k_in`/`v_in` into `slab` (`uint8` flat pool) at absolute token
+/// positions `[pos0, pos0 + T)` via `tail_phys[blk_id - first_blk]`. `slab_meta` is `SlabLayout.metaHeader`
+/// (`[1]=n_slabs, [2]=page_bytes, [3]=blk_bytes, [4..9]=k_q..v_b, [10]=hkv`). Quantized layouts run
+/// `kv_quant.quantizeAffine` so slab bytes are bit-identical to `KVCache`.
+pub fn appendKvSlab(
+    s: mlx.mlx_stream,
+    slab_meta: [11]i32,
+    bits: u8,
+    ratio: c_int,
+    slab: mlx.mlx_array,
+    tail_phys: mlx.mlx_array,
+    k_in: mlx.mlx_array,
+    v_in: mlx.mlx_array,
+    pos0: c_int,
+    first_blk: c_int,
+) !void {
+    const sh = mlx.getShape(k_in);
+    if (sh.len != 4 or sh[0] != 1 or sh[2] <= 0) return error.ShapeMismatch;
+    const hkv = sh[1];
+    const t = sh[2];
+    const d = sh[3];
+    if (hkv != slab_meta[10] or ratio <= 0) return error.ShapeMismatch;
+    const kst = mlx.mlx_array_strides(k_in);
+    const vst = mlx.mlx_array_strides(v_in);
+    const k_direct = kst[3] == 1 and mlx.mlx_array_dtype(k_in) == .bfloat16;
+    const v_direct = vst[3] == 1 and mlx.mlx_array_dtype(v_in) == .bfloat16;
+    const kc = if (k_direct) k_in else try api.contiguous(k_in);
+    defer if (!k_direct) api.free(kc);
+    const vc = if (v_direct) v_in else try api.contiguous(v_in);
+    defer if (!v_direct) api.free(vc);
+
+    const cfg = try api.newKernelConfig();
+    defer api.freeKernelConfig(cfg);
+    try cfg.addOutput(&.{1}, .uint8);
+
+    if (bits >= 16) {
+        const mv = [_]i32{
+            pos0,
+            first_blk,
+            slab_meta[2],
+            slab_meta[3],
+            slab_meta[4],
+            slab_meta[1],
+            ratio,
+            slab_meta[7],
+            t,
+            d,
+            hkv,
+        };
+        const meta = try api.newData(&mv, &.{11}, .int32);
+        defer api.free(meta);
+        const tg_x: c_int = @min(d, 256);
+        cfg.grid = .{ @divTrunc(d + tg_x - 1, tg_x) * tg_x, t, hkv };
+        cfg.group = .{ tg_x, 1, 1 };
+        try api.launchInPlace(try getSlabAppendBf16Kernel(), &.{ kc, vc, tail_phys, meta }, cfg, &.{slab});
+        return;
+    }
+
+    const gs: u32 = 64;
+    if ((bits == 8 or bits == 4) and @rem(d, @as(c_int, @intCast(gs))) == 0 and
+        mlx.mlx_array_dtype(kc) == .bfloat16 and mlx.mlx_array_dtype(vc) == .bfloat16)
+    {
+        const n_groups: c_int = @divExact(d, @as(c_int, @intCast(gs)));
+        const mv = [_]i32{
+            pos0,
+            first_blk,
+            slab_meta[2],
+            slab_meta[3],
+            slab_meta[4],
+            slab_meta[5],
+            slab_meta[6],
+            slab_meta[7],
+            slab_meta[8],
+            slab_meta[9],
+            slab_meta[1],
+            ratio,
+            t,
+            hkv,
+            d,
+            @intCast(bits),
+        };
+        const meta = try api.newData(&mv, &.{16}, .int32);
+        defer api.free(meta);
+        const total_threads: c_int = 2 * n_groups * 32;
+        const tg_x: c_int = @min(total_threads, 256);
+        cfg.grid = .{ @divTrunc(total_threads + tg_x - 1, tg_x) * tg_x, t, hkv };
+        cfg.group = .{ tg_x, 1, 1 };
+        try api.launchInPlace(try getSlabAppendQFusedKernel(), &.{ kc, vc, tail_phys, meta }, cfg, &.{slab});
+        return;
+    }
+
+    const kc_q = if (!k_direct) kc else try api.contiguous(k_in);
+    defer if (k_direct) api.free(kc_q);
+    const vc_q = if (!v_direct) vc else try api.contiguous(v_in);
+    defer if (v_direct) api.free(vc_q);
+    var kq = try kv_quant.quantizeAffine(s, kc_q, gs, bits);
+    defer kq.deinit();
+    var vq = try kv_quant.quantizeAffine(s, vc_q, gs, bits);
+    defer vq.deinit();
+    const w: c_int = @divExact(d * @as(c_int, bits), 32);
+    const g: c_int = @divExact(d, @as(c_int, @intCast(gs)));
+    const mv = [_]i32{
+        pos0,
+        first_blk,
+        slab_meta[2],
+        slab_meta[3],
+        slab_meta[4],
+        slab_meta[5],
+        slab_meta[6],
+        slab_meta[7],
+        slab_meta[8],
+        slab_meta[9],
+        slab_meta[1],
+        ratio,
+        t,
+        hkv,
+        w,
+        g,
+    };
+    const meta = try api.newData(&mv, &.{16}, .int32);
+    defer api.free(meta);
+    const tg_x: c_int = @min(w, 64);
+    cfg.grid = .{ @divTrunc(w + tg_x - 1, tg_x) * tg_x, t, hkv };
+    cfg.group = .{ tg_x, 1, 1 };
+    try api.launchInPlace(
+        try getSlabAppendQKernel(),
+        &.{ kq.q, kq.scales, kq.biases, vq.q, vq.scales, vq.biases, tail_phys, meta },
+        cfg,
+        &.{slab},
+    );
+}
+
+/// Whether `gatherQsa256TiledSlab` should be selected for `(q_len, h_q, h_kv, ratio)` when NAX does not serve.
+pub fn slabGatherPrefersTiled(s: mlx.mlx_stream, q: mlx.mlx_array, h_kv: c_int, ratio: c_int) !bool {
+    const qs = mlx.getShape(q);
+    if (qs.len != 4 or qs[0] != 1 or h_kv <= 0 or @rem(qs[1], h_kv) != 0) return false;
+    const gqa = @divTrunc(qs[1], h_kv);
+    try qsaNaxArm(s);
+    const qst = mlx.mlx_array_strides(q);
+    const q_nax_aligned = qst[1] % 8 == 0 and qst[2] % 8 == 0 and attn256Base16Aligned(q);
+    const use_nax = q_nax_aligned and ratio == 4 and qsaNaxEnabled() and
+        qsaNaxEligible(.bfloat16, .bfloat16, .bfloat16, qs[3], gqa, qs[2]);
+    if (use_nax) return false;
+    return qsaTiledGatherEnabled() and qs[2] >= 4 and gqa >= 1 and gqa <= 16 and @rem(QSA_GATHER_BK, ratio) == 0;
+}
+
+/// Slab-backed per-row QSA gather (`sushi_qsa_nax[_packed]_slab` on M5 NAX, else `sushi_attn_qsa256[_packed]_slab`).
+pub fn gatherQsa256Slab(
+    s: mlx.mlx_stream,
+    q: mlx.mlx_array,
+    slab: mlx.mlx_array,
+    scale: f32,
+    phys_blocks: mlx.mlx_array,
+    tail_phys: mlx.mlx_array,
+    meta: [11]i32,
+    bits: u8,
+    ratio: c_int,
+) !?mlx.mlx_array {
+    if (!qsaGatherEnabled() or !mlx.streamIsGpu(s)) return null;
+    if (mlx.mlx_array_ndim(q) != 4 or mlx.mlx_array_dtype(q) != .bfloat16) return null;
+    if (phys_blocks.ctx == null or mlx.mlx_array_ndim(phys_blocks) != 3 or mlx.mlx_array_dtype(phys_blocks) != .int32) return null;
+    const qs = mlx.getShape(q);
+    const bs = mlx.getShape(phys_blocks);
+    const h_kv: c_int = meta[10];
+    if (qs[0] != 1 or qs[3] != 256 or h_kv <= 0 or @rem(qs[1], h_kv) != 0) return null;
+    if (bs[0] != qs[0] or bs[1] != qs[2] or bs[2] <= 0 or ratio <= 0) return null;
+    const gqa = @divTrunc(qs[1], h_kv);
+    if (gqa > 64) return null;
+    const qst = mlx.mlx_array_strides(q);
+    const bst = mlx.mlx_array_strides(phys_blocks);
+    if (qst[3] != 1 or bst[2] != 1) return null;
+    if (!qsaBase4Aligned(q) or qst[1] % 2 != 0 or qst[2] % 2 != 0) return null;
+
+    const is_packed = bits < 16;
+    try qsaNaxArm(s);
+    const q_nax_aligned = qst[1] % 8 == 0 and qst[2] % 8 == 0 and attn256Base16Aligned(q);
+    var use_nax = q_nax_aligned and ratio == 4 and qsaNaxEnabled() and
+        qsaNaxEligible(.bfloat16, .bfloat16, .bfloat16, qs[3], gqa, qs[2]);
+    const kernel = blk: {
+        if (use_nax) {
+            break :blk getQsaNaxSlabKernel(is_packed) catch {
+                use_nax = false;
+                break :blk getAttnQsa256SlabKernel(is_packed) catch return null;
+            };
+        }
+        break :blk getAttnQsa256SlabKernel(is_packed) catch return null;
+    };
+
+    const one = [_]c_int{1};
+    const scl_data = [_]f32{scale};
+    const scl = try mlx.newData(&scl_data, &one, .float32);
+    defer _ = mlx.mlx_array_free(scl);
+    const meta_shape = [_]c_int{11};
+    const meta_arr = try mlx.newData(&meta, &meta_shape, .int32);
+    defer _ = mlx.mlx_array_free(meta_arr);
+
+    const nsg: c_int = if (use_nax) 2 else @divTrunc(gqa + 7, 8);
+    const bk: c_int = QSA_GATHER_BK;
+    const key = QsaGatherCfgKey{
+        .q_shape = ShapeKey.from(qs),
+        .h_kv = h_kv,
+        .nsg = nsg,
+        .bk = bk,
+        .ratio = ratio,
+        .nax = use_nax,
+        .tiled = false,
+        .dtype = .bfloat16,
+        .packed_bits = if (is_packed) bits else 0,
+        .packed_gs = if (is_packed) 64 else 0,
+    };
+    const cfgs: [1]mlx.mlx_fast_metal_kernel_config = qsa_gather_slab_cfgs.get(key) orelse blk: {
+        const config = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(config);
+        const o_shape = [_]c_int{ qs[0], qs[1], qs[2], 256 };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &o_shape, 4, .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, qs[2] * 32, h_kv * nsg, qs[0]));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 32, nsg, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "T", .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NSG", nsg));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BK", bk));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RATIO", ratio));
+        if (is_packed) {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BITS", @intCast(bits)));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GS", 64));
+        }
+        qsa_gather_slab_cfgs.put(key, .{config});
+        break :blk .{config};
+    };
+
+    const inputs = [_]mlx.mlx_array{ q, slab, scl, phys_blocks, tail_phys, meta_arr };
+    const inputs_vec = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
+    defer _ = mlx.mlx_vector_array_free(inputs_vec);
+    var outputs_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outputs_vec);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, cfgs[0], s));
+    if (mlx.mlx_vector_array_size(outputs_vec) != 1) return error.MetalKernelBadOutputCount;
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, outputs_vec, 0));
+    return out;
+}
+
+/// Slab-backed 4q tiled QSA prefill gather (`sushi_attn_qsa256_tiled[_packed]_slab`):
+/// takes BOTH logical `tile_union.unique_blocks` (for exact causal checks & `pos < kL`) AND
+/// CPU-resolved bit-packed `phys_blocks` (for slab reads).
+pub fn gatherQsa256TiledSlab(
+    s: mlx.mlx_stream,
+    q: mlx.mlx_array,
+    slab: mlx.mlx_array,
+    scale: f32,
+    tile_union: *const QsaTileUnionResult,
+    phys_blocks: mlx.mlx_array,
+    meta: [11]i32,
+    bits: u8,
+    ratio: c_int,
+) !?mlx.mlx_array {
+    if (!qsaGatherEnabled() or !qsaTiledGatherEnabled() or !mlx.streamIsGpu(s)) return null;
+    if (mlx.mlx_array_ndim(q) != 4 or mlx.mlx_array_dtype(q) != .bfloat16) return null;
+    const qs = mlx.getShape(q);
+    const h_kv: c_int = meta[10];
+    if (qs[0] != 1 or qs[3] != 256 or h_kv <= 0 or @rem(qs[1], h_kv) != 0) return null;
+    const gqa = @divTrunc(qs[1], h_kv);
+    if (gqa < 1 or gqa > 16 or ratio <= 0 or @rem(QSA_GATHER_BK, ratio) != 0) return null;
+    const qst = mlx.mlx_array_strides(q);
+    if (qst[3] != 1 or !qsaBase4Aligned(q) or qst[1] % 2 != 0 or qst[2] % 2 != 0) return null;
+
+    const is_packed = bits < 16;
+    const kernel = getAttnQsa256TiledSlabKernel(is_packed) catch return null;
+
+    const one = [_]c_int{1};
+    const scl_data = [_]f32{scale};
+    const scl = try mlx.newData(&scl_data, &one, .float32);
+    defer _ = mlx.mlx_array_free(scl);
+    const meta_shape = [_]c_int{11};
+    const meta_arr = try mlx.newData(&meta, &meta_shape, .int32);
+    defer _ = mlx.mlx_array_free(meta_arr);
+
+    const nsg: c_int = @divTrunc(4 * gqa + 7, 8);
+    const bk: c_int = QSA_GATHER_BK;
+    const grid_x_tiles: c_int = @divTrunc(qs[2] + 3, 4);
+    const key = QsaGatherCfgKey{
+        .q_shape = ShapeKey.from(qs),
+        .h_kv = h_kv,
+        .nsg = nsg,
+        .bk = bk,
+        .ratio = ratio,
+        .nax = false,
+        .tiled = true,
+        .dtype = .bfloat16,
+        .packed_bits = if (is_packed) bits else 0,
+        .packed_gs = if (is_packed) 64 else 0,
+    };
+    const cfgs: [1]mlx.mlx_fast_metal_kernel_config = qsa_gather_slab_cfgs.get(key) orelse blk: {
+        const config = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(config);
+        const o_shape = [_]c_int{ qs[0], qs[1], qs[2], 256 };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &o_shape, 4, .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, grid_x_tiles * 32, h_kv * nsg, qs[0]));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 32, nsg, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "T", .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NSG", nsg));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BK", bk));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RATIO", ratio));
+        if (is_packed) {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BITS", @intCast(bits)));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GS", 64));
+        }
+        qsa_gather_slab_cfgs.put(key, .{config});
+        break :blk .{config};
+    };
+
+    const inputs = [_]mlx.mlx_array{
+        q,
+        slab,
+        scl,
+        tile_union.unique_blocks,
+        phys_blocks,
+        tile_union.row_mask,
+        tile_union.tile_counts,
+        meta_arr,
+    };
+    const inputs_vec = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
+    defer _ = mlx.mlx_vector_array_free(inputs_vec);
+    var outputs_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outputs_vec);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, cfgs[0], s));
+    if (mlx.mlx_vector_array_size(outputs_vec) != 1) return error.MetalKernelBadOutputCount;
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, outputs_vec, 0));
     return out;
 }
 

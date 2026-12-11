@@ -57,6 +57,8 @@ pub const sched = @import("qwen4_sched.zig"); // slot:sched (S2b)
 pub const prefix = @import("qwen4_prefix.zig"); // slot:prefix (S2c)
 
 pub const bill = @import("qwen4_bill.zig"); // slot:bill (S2d)
+pub const kv_offload = bill.kv_offload;
+pub const offload = @import("qwen4_offload.zig");
 
 pub const kernels = struct {
     pub const batchedGatherOn = @import("qwen4_qsa_attn.zig").qsaBatchedGatherOn;
@@ -89,6 +91,14 @@ pub const samplingDefaults = config_file.samplingDefaults;
 /// from the loaded trunk's config back to the caller's `ModelConfig` for `/props`, `/v1/models`, and billing.
 pub fn adoptLoaded(config: *Config, loaded: *const Config) void {
     config.loop = loaded.loop;
+    config.kv_offload_active = loaded.kv_offload_active;
+    config.kv_offload_slab_bytes = loaded.kv_offload_slab_bytes;
+}
+
+fn kvOffloadEffective(config: *const Config) bool {
+    if (config.kv_offload_active) return true;
+    const mode = @import("../server_state.zig").activeKvOffloadMode().value;
+    return mode == .on and bill.slabLayoutOf(config, 16) != null;
 }
 
 /// Resident GPU weight bytes (loop adapter) and headroom-gated host PLE `NgramRowCache` bytes held beside the trunk.
@@ -162,6 +172,91 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
         }
     }
     if (held) try qwen4_cooler.ownBuiltWeights(&xfm);
+    if (held and kvOffloadEffective(&xfm.config)) {
+        const bills_policy = @import("../billing/policy.zig");
+        const kv = bills_policy.configuredKvQuantFor(&xfm.config);
+        const kv_bits: u8 = if (kv.isQuant()) kv.bits else 16;
+        var geom = bill.pageGeometryFor(&xfm.config, kv_bits);
+        const has_mtp = xfm.arch_state.qwen4.mtp != null;
+        const base_attn: u16 = @intCast(xfm.config.attnCacheLayerCount());
+        const loop_extra = bill.loopExtraLayerCounts(&xfm.config, null, null);
+        const off_layers: u16 = base_attn + @as(u16, @intCast(loop_extra.attn)) + @as(u16, if (has_mtp) 1 else 0);
+        geom.offloaded_layers = off_layers;
+        if (geom.offloaded_layers > 0) {
+            const conc: u32 = @max(xfm.config.max_concurrent, 1);
+            const min_slabs = geom.requiredSlabs(conc, 4);
+            const pool_bytes: u64 = if (xfm.config.kv_offload_slab_bytes > 0)
+                xfm.config.kv_offload_slab_bytes
+            else
+                @import("../server_state.zig").kvOffloadRamOverrideBytes();
+            const asked_slabs: u64 = if (pool_bytes > 0)
+                pool_bytes / geom.page_bytes
+            else
+                min_slabs;
+            const n_slabs: u32 = @intCast(@max(asked_slabs, min_slabs));
+            // Short warmup stages (`<= 256` tok) stay dense-only, so size `max_slots` directly to
+            // `conc` (maximizing per-window pin headroom on tight benchmark pools).
+            const max_slots: u8 = @intCast(@min(@max(conc, 1), offload.max_slots_cap));
+            // When `n_slabs` has headroom above `requiredSlabs(max_slots, 4)`, raise per-window pin budget
+            // up to `32768 / max_slots` (keeping total joined window pins <= 32768 = 4 MiB ring) so
+            // 4096-row wide prefill chunks (both tiled and M5 Max NAX `.rows`) run in 1 pass up to ~390K
+            // tokens (c=1) / ~98K tokens (c=4) and depth-6 MTP verify never hits `TooManyMisses`/`TooManyPins`.
+            const tail_slabs: u64 = geom.activeTailSlabs(max_slots);
+            const win_denom: u64 = @as(u64, max_slots) * @max(@as(u64, geom.max_pinned_windows), 1);
+            if (n_slabs > tail_slabs + 64 and win_denom > 0) {
+                const avail_per_win: u64 = (@as(u64, n_slabs) - tail_slabs - 64) / win_denom;
+                const per_slot_cap: u64 = @max(@as(u64, 32_768) / @as(u64, max_slots), 8192);
+                const boosted: u32 = @intCast(@min(per_slot_cap, avail_per_win));
+                if (boosted > geom.max_unique_pages_per_window) {
+                    geom.max_unique_pages_per_window = boosted;
+                }
+            }
+            const topk_blocks: u32 = @intCast(@max(xfm.config.indexer_budget / @max(xfm.config.indexer_compress_ratio, 1), 1));
+            var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const dir = resolveOffloadDir(io, &dir_buf);
+            try @import("../io_util.zig").makeDirPath(io, dir);
+            const mtp_kv: ?@import("../kv_quant.zig").KVQuantConfig = if (has_mtp)
+                qwen4_common.qwen4MtpHeadKvConfig(kv)
+            else
+                null;
+            // Scale `max_pages` dynamically with the model's context ceiling and the smallest page width
+            // across trunk & MTP layouts (e.g. BF16 MTP = 8 tok/page -> 4M context needs 524,288 pages).
+            const mtp_page_tokens: u32 = if (mtp_kv) |mkv| blk_mpt: {
+                const mbits: u8 = if (mkv.isQuant()) mkv.bits else 16;
+                if (bill.slabLayoutOf(&xfm.config, mbits)) |ml| break :blk_mpt ml.page_tokens;
+                break :blk_mpt geom.page_tokens;
+            } else geom.page_tokens;
+            const min_page_tokens: u64 = @max(@min(@as(u64, geom.page_tokens), @as(u64, mtp_page_tokens)), 1);
+            const ctx_cap: u64 = @max(@as(u64, xfm.config.contextWindow()), @as(u64, xfm.config.contextCap()));
+            const needed_pages: u32 = @intCast((ctx_cap + min_page_tokens - 1) / min_page_tokens + 64);
+            const max_pages: u32 = @max(@as(u32, 262_144), needed_pages);
+            const rt = try offload.Runtime.create(allocator, .{
+                .hkv = xfm.config.num_key_value_heads,
+                .head_dim = xfm.config.head_dim,
+                .ratio = @max(xfm.config.indexer_compress_ratio, 1),
+                .trunk_kv = kv,
+                .mtp_kv = mtp_kv,
+                .offloaded_layers = off_layers,
+                .mtp_layer_ord = if (has_mtp) @intCast(off_layers - 1) else null,
+                .geometry = geom,
+                .n_slabs = n_slabs,
+                .max_slots = max_slots,
+                .max_pages = max_pages,
+                .dir = dir,
+                .entries_per_window = @max(@as(u32, max_slots) * topk_blocks * 16, 8192),
+                .max_tail_rows_per_window = @max(@as(u32, max_slots) * 16, 128),
+                .prefill_entries = 2_113_536, // 4096 rows * 512 (NAX) or 1024 tiles * 2064 (tiled) in 1 pass (8 MiB x 2)!
+                .prefill_max_tiles = 4096,
+            });
+            xfm.arch_state.qwen4.kv_offload = rt;
+            xfm.config.kv_offload_active = true;
+            xfm.config.kv_offload_slab_bytes = @as(u64, n_slabs) * geom.page_bytes;
+            @import("../log.zig").info(
+                "[qwen4] SSD KV offload enabled: {d} layers, {d} x {d}B slabs ({d} MiB), dir={s}\n",
+                .{ off_layers, n_slabs, geom.page_bytes, (@as(u64, n_slabs) * geom.page_bytes) / (1024 * 1024), dir },
+            );
+        }
+    }
     if (xfm.expert_stream) |eng| {
         try eng.awaitAsyncResidentLoad();
         try eng.awaitAsyncWarmCache();
@@ -171,9 +266,18 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
     return xfm;
 }
 
+fn resolveOffloadDir(io: std.Io, buf: *[std.fs.max_path_bytes]u8) []const u8 {
+    var override_buf: [std.fs.max_path_bytes]u8 = undefined;
+    return @import("../disk_placement.zig").kvOffloadDir(@import("../server_state.zig").activeKvOffloadDir(io, &override_buf), buf);
+}
+
 pub fn deinit(xfm: Model) void {
+    const rt = xfm.arch_state.qwen4.kv_offload;
+    xfm.arch_state.qwen4.kv_offload = null;
+    _ = offload.unregisterForTrunk(xfm);
     xfm.arch_state.qwen4.deinit(xfm.allocator);
     xfm.deinitTrunk();
+    if (rt) |r| r.destroy();
 }
 
 const qwen4_cooler = @import("qwen4_cooler.zig");
@@ -218,6 +322,7 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
         .{ "trunk rate", if (config.trunk_quant_rate) |r| r.n else 0 },                      .{ "mtp codebook", if (config.mtp_expert_quant) |m| @backingInt(m.codebook) else 0xff },
         .{ "mtp window", if (config.mtp_expert_quant) |m| @backingInt(m.window) else 0xff }, .{ "mtp table", if (config.mtp_expert_quant) |m| m.table orelse 0xff else 0xff },
         .{ "mtp rate", if (config.mtp_expert_quant) |m| m.rate.n else 0 },                   .{ "mtp tile order", if (config.mtp_expert_quant) |m| @backingInt(m.tile_order) else 0xff },
+        .{ "kv offload", @intFromBool(kvOffloadEffective(config)) },
     }) |f| d.addInt(f[0], f[1]);
     // The loop as the launch asked for it + probed/loaded adapter identity: `stampLoopAvailability` stamps the
     // manifest digest, `delta_rms_match`, `w_dtype`, and `core_start..core_end` before `beginPipelinesAsync`
@@ -238,6 +343,7 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
 }
 
 pub fn resetCache(xfm: Model) !void {
+    if (xfm.arch_state.qwen4.kv_offload) |rt| rt.resetAllSlots();
     return xfm.resetTrunk();
 }
 
@@ -288,8 +394,12 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
     const max_patches: u64 = if (vision_tower != null) @import("../arch/media.zig").maxImagePatches(media.preproc(&xfm.config)) else 0;
 
     const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
+    const env_offload: cooler_pipelines.EnvelopeKvOffload = if (xfm.arch_state.qwen4.kv_offload) |rt|
+        cooler_pipelines.EnvelopeKvOffload.on(rt.geometry.page_bytes, @intFromEnum(kv_offload.policy), rt.n_slabs)
+    else
+        .off;
     const env_key: ?[32]u8 = if (cooler_pipelines.activeManifestKey()) |mk|
-        qwen4_plan.envelopeKeyFor(mk, xfm, reach, kv, joined, vision_tower, max_patches, masks.suppress != null)
+        qwen4_plan.envelopeKeyForOffload(mk, xfm, reach, kv, joined, vision_tower, max_patches, masks.suppress != null, env_offload)
     else
         null;
     if (cooler_pipelines.loadCachedPlanEnvelope(xfm.allocator, qwen4_plan.envelope_arch, env_key)) |loaded_in| {
@@ -527,6 +637,14 @@ pub fn reconfigLoopParams(
     return true;
 }
 
+pub fn reconfigSeats(xfm: Model, n: u32) bool {
+    if (n == 0) return false;
+    if (xfm.arch_state.qwen4.kv_offload) |rt| {
+        if (!rt.canAccommodateConcurrency(n)) return false;
+    }
+    return true;
+}
+
 pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTraits, .{
     .init = init,
     .deinit = deinit,
@@ -558,6 +676,7 @@ pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTrait
     .load_bind_dflash = load.bindDflash,
     .load_dflash_row_bounds = load.dflashRowBounds,
     .load_log_dflash_ready = load.logDflashReady,
+    .reconfig_seats = reconfigSeats,
     .reconfig_loop_params = reconfigLoopParams,
 });
 
@@ -568,6 +687,7 @@ pub const prefix_traits: PrefixTypes = traits.make(
         .capture_checkpoint = prefix.captureCheckpoint,
         .bind_rows = prefix.bindRows,
         .disk_layout_key = prefix.diskLayoutKey,
+        .set_disk_grown_spec = prefix.setDiskGrownSpec,
         .adopt_spec_head = prefix.adoptSpecHead,
         .head_digest = prefix.headDigest,
     },
