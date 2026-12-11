@@ -538,12 +538,9 @@ pub const HttpMcpServer = struct {
             const trimmed = std.mem.trim(u8, raw, " \t\r\n");
             if (trimmed.len >= 2 and trimmed[0] == '{' and trimmed[trimmed.len - 1] == '}') {
                 const inner = std.mem.trim(u8, trimmed[1 .. trimmed.len - 1], " \t\r\n");
-                const wpos = std.mem.indexOf(u8, inner, "\"workers\"");
-                if (wpos) |wp| {
-                    const bpos = std.mem.indexOfScalarPos(u8, inner, wp, '[') orelse std.mem.indexOfScalar(u8, inner, '[');
-                    if (bpos) |bp| {
-                        const epos = std.mem.lastIndexOfScalar(u8, inner, ']');
-                        if (epos) |ep| {
+                if (std.mem.indexOf(u8, inner, "\"workers\"")) |wp| {
+                    if (std.mem.indexOfScalarPos(u8, inner, wp, '[')) |bp| {
+                        if (findMatchingJsonArrayEnd(inner, bp)) |ep| {
                             (list.append(self.allocator, '{') catch return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error"));
                             (list.appendSlice(self.allocator, inner[0 .. bp + 1]) catch return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error"));
                             if (ep > bp + 1) (list.appendSlice(self.allocator, inner[bp + 1 .. ep]) catch return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error"));
@@ -844,7 +841,7 @@ pub const HttpMcpServer = struct {
         if (external_workers.isExternalId(target) or (self.ext_workers_inited and self.ext_workers.hasWorker(target))) {
             const kind: external_workers.CommandKind = if (do_resume) .resume_cmd else .pause;
             const ej = self.ensureExtRegistry().queueCommand(target, kind, null) catch |err| return extErrorResponse(allocator, err);
-            return .{ .status_code = 200, .status_line = "200 OK", .body = ej, .owned = true };
+            return self.forwardSelfOwnedJson(allocator, ej);
         }
         const raw = (if (do_resume) self.ctx.pool.resumeWorker(target) else self.ctx.pool.pauseWorker(target)) catch |err| return switch (err) {
             error.WorkerNotFound => boardError(allocator, 404, "404 Not Found", "not_found_error", "worker not found"),
@@ -873,7 +870,7 @@ pub const HttpMcpServer = struct {
         };
         if (external_workers.isExternalId(target) or (self.ext_workers_inited and self.ext_workers.hasWorker(target))) {
             const ej = self.ensureExtRegistry().queueCommand(target, .resume_cmd, null) catch |err| return extErrorResponse(allocator, err);
-            return .{ .status_code = 200, .status_line = "200 OK", .body = ej, .owned = true };
+            return self.forwardSelfOwnedJson(allocator, ej);
         }
         const raw = self.ctx.pool.resumeWorker(target) catch |err| return switch (err) {
             error.WorkerNotFound => boardError(allocator, 404, "404 Not Found", "not_found_error", "worker not found"),
@@ -896,10 +893,24 @@ pub const HttpMcpServer = struct {
             return boardError(allocator, 500, "500 Internal Server Error", "server_error", "abort-all failed");
         };
         defer self.allocator.free(raw);
-        const dup = allocator.dupe(u8, raw) catch {
+        const ext_aborted: u64 = if (self.ext_workers_inited) self.ext_workers.abortAll() else 0;
+        if (ext_aborted == 0) {
+            const dup = allocator.dupe(u8, raw) catch {
+                return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error");
+            };
+            return .{ .status_code = 200, .status_line = "200 OK", .body = dup, .owned = true };
+        }
+        var nat_aborted: u64 = 0;
+        if (std.json.parseFromSlice(std.json.Value, allocator, raw, .{})) |p| {
+            defer p.deinit();
+            if (p.value == .object) {
+                if (extOptU64(p.value.object, "aborted")) |n| nat_aborted = n;
+            }
+        } else |_| {}
+        const merged = std.fmt.allocPrint(allocator, "{{\"command\":\"abort_all\",\"aborted\":{d}}}", .{nat_aborted + ext_aborted}) catch {
             return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error");
         };
-        return .{ .status_code = 200, .status_line = "200 OK", .body = dup, .owned = true };
+        return .{ .status_code = 200, .status_line = "200 OK", .body = merged, .owned = true };
     }
 
     pub fn handleBoardWorkerDelete(self: *HttpMcpServer, allocator: std.mem.Allocator, body: []const u8) BoardHttpResponse {
@@ -941,9 +952,7 @@ pub const HttpMcpServer = struct {
         }
         if (external_workers.isExternalId(target) or (self.ext_workers_inited and self.ext_workers.hasWorker(target))) {
             const ej = self.ensureExtRegistry().deleteWorker(target) catch |err| return extErrorResponse(allocator, err);
-            defer self.allocator.free(ej);
-            const dup = allocator.dupe(u8, ej) catch return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error");
-            return .{ .status_code = 200, .status_line = "200 OK", .body = dup, .owned = true };
+            return self.forwardSelfOwnedJson(allocator, ej);
         }
         const raw = self.ctx.pool.deleteWorker(target) catch |err| return switch (err) {
             error.WorkerNotFound => boardError(allocator, 404, "404 Not Found", "not_found_error", "worker not found"),
@@ -983,7 +992,7 @@ pub const HttpMcpServer = struct {
 
         if (external_workers.isExternalId(wid_v.string) or (self.ext_workers_inited and self.ext_workers.hasWorker(wid_v.string))) {
             const ej = self.ensureExtRegistry().queueCommand(wid_v.string, .abort, null) catch |err| return extErrorResponse(allocator, err);
-            return .{ .status_code = 200, .status_line = "200 OK", .body = ej, .owned = true };
+            return self.forwardSelfOwnedJson(allocator, ej);
         }
         const raw = self.ctx.pool.abort(wid_v.string, terminate) catch |err| return switch (err) {
             error.WorkerNotFound => boardError(allocator, 404, "404 Not Found", "not_found_error", "worker not found"),
@@ -1061,6 +1070,11 @@ pub const HttpMcpServer = struct {
             }
         }
 
+        if (external_workers.isExternalId(worker_v.string) or (self.ext_workers_inited and self.ext_workers.hasWorker(worker_v.string))) {
+            const ej = self.ensureExtRegistry().updateTurnBudget(worker_v.string, delta, max_turns, resume_if_idle) catch |err| return extErrorResponse(allocator, err);
+            return self.forwardSelfOwnedJson(allocator, ej);
+        }
+
         const raw = self.ctx.pool.updateTurnBudget(worker_v.string, .{
             .delta = delta,
             .max_turns = max_turns,
@@ -1071,6 +1085,16 @@ pub const HttpMcpServer = struct {
             error.WorkerNotRunning => boardError(allocator, 409, "409 Conflict", "conflict_error", "worker has exited"),
             else => boardError(allocator, 500, "500 Internal Server Error", "server_error", "worker max_turns update failed"),
         };
+        defer self.allocator.free(raw);
+        const dup = allocator.dupe(u8, raw) catch {
+            return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error");
+        };
+        return .{ .status_code = 200, .status_line = "200 OK", .body = dup, .owned = true };
+    }
+
+    /// Transfers a JSON slice allocated with `self.allocator` into `allocator` so
+    /// `BoardHttpResponse.deinit(allocator)` always frees with the handler's allocator.
+    fn forwardSelfOwnedJson(self: *HttpMcpServer, allocator: std.mem.Allocator, raw: []u8) BoardHttpResponse {
         defer self.allocator.free(raw);
         const dup = allocator.dupe(u8, raw) catch {
             return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error");
@@ -1095,6 +1119,7 @@ pub const HttpMcpServer = struct {
         return switch (err) {
             error.InvalidWorkerName => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "invalid worker name (need 1..32 lowercase [a-z0-9_-], not reserved)"),
             error.InvalidWorkerId => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "invalid worker id (need ext-<suffix>)"),
+            error.InvalidWorkerState => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'state' must be one of: running, idle, paused, exited, error"),
             error.InvalidAccessMode => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'access_mode' must be 'read_only' or 'full_access'"),
             error.DuplicateWorkerName => boardError(allocator, 409, "409 Conflict", "conflict_error", "a live external worker with that name already exists"),
             error.DuplicateWorkerId => boardError(allocator, 409, "409 Conflict", "conflict_error", "a worker with that id already exists"),
@@ -1127,6 +1152,24 @@ pub const HttpMcpServer = struct {
         return if (v == .integer) v.integer else null;
     }
 
+    fn getOptBoardU64(obj: std.json.ObjectMap, key: []const u8) error{InvalidType}!?u64 {
+        const v = obj.get(key) orelse return null;
+        return switch (v) {
+            .null => null,
+            .integer => |n| std.math.cast(u64, n) orelse error.InvalidType,
+            else => error.InvalidType,
+        };
+    }
+
+    fn getOptBoardI64(obj: std.json.ObjectMap, key: []const u8) error{InvalidType}!?i64 {
+        const v = obj.get(key) orelse return null;
+        return switch (v) {
+            .null => null,
+            .integer => |n| n,
+            else => error.InvalidType,
+        };
+    }
+
     /// `POST /api/board/workers/external/register` (and `/board/workers/external/register`).
     pub fn handleBoardWorkerExternalRegister(self: *HttpMcpServer, allocator: std.mem.Allocator, body: []const u8) BoardHttpResponse {
         if (!self.ctx.allow_files) {
@@ -1143,29 +1186,67 @@ pub const HttpMcpServer = struct {
         if (name_v != .string or name_v.string.len == 0) {
             return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'name' must be a non-empty string");
         }
+        const worker_id_opt = getOptBoardString(req.obj, "worker_id") catch {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'worker_id' must be a string");
+        };
+        const model_opt = getOptBoardString(req.obj, "model") catch {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'model' must be a string");
+        };
+        const access_opt = getOptBoardString(req.obj, "access_mode") catch {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'access_mode' must be a string");
+        };
+        const cwd_opt = getOptBoardString(req.obj, "cwd") catch {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'cwd' must be a string");
+        };
+        const cwd_rel_opt = getOptBoardString(req.obj, "cwd_rel") catch {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'cwd_rel' must be a string");
+        };
+        const state_opt = getOptBoardString(req.obj, "state") catch {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'state' must be a string");
+        };
+        const max_ctx_opt = getOptBoardU64(req.obj, "max_context_tokens") catch {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'max_context_tokens' must be a non-negative integer");
+        };
+        const compact_pct_opt = getOptBoardU64(req.obj, "compact_threshold_pct") catch {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'compact_threshold_pct' must be a non-negative integer");
+        };
+        const max_turns_opt = getOptBoardU64(req.obj, "max_turns") catch {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'max_turns' must be an integer in 1..512");
+        };
+        const ttl_ms_opt = getOptBoardI64(req.obj, "ttl_ms") catch {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'ttl_ms' must be an integer");
+        };
         const json = self.ensureExtRegistry().register(.{
             .name = name_v.string,
-            .worker_id = extOptStr(req.obj, "worker_id"),
-            .model = extOptStr(req.obj, "model") orelse "",
-            .access_mode = extOptStr(req.obj, "access_mode") orelse "full_access",
-            .cwd = extOptStr(req.obj, "cwd") orelse "",
-            .cwd_rel = extOptStr(req.obj, "cwd_rel") orelse "",
-            .max_context_tokens = extOptU64(req.obj, "max_context_tokens") orelse worker_types.DEFAULT_MAX_CONTEXT_TOKENS,
+            .worker_id = worker_id_opt,
+            .model = model_opt orelse "",
+            .access_mode = access_opt orelse "full_access",
+            .cwd = cwd_opt orelse "",
+            .cwd_rel = cwd_rel_opt orelse "",
+            .max_context_tokens = max_ctx_opt orelse worker_types.DEFAULT_MAX_CONTEXT_TOKENS,
             .compact_threshold_pct = blk: {
-                const v = extOptU64(req.obj, "compact_threshold_pct") orelse worker_types.DEFAULT_COMPACT_THRESHOLD_PCT;
+                const v = compact_pct_opt orelse worker_types.DEFAULT_COMPACT_THRESHOLD_PCT;
                 break :blk @as(u8, @intCast(@min(v, 255)));
             },
-            .max_turns = extOptU64(req.obj, "max_turns") orelse worker_types.MAX_TURNS_PER_BURST,
-            .ttl_ms = extOptI64(req.obj, "ttl_ms"),
-            .state = extOptStr(req.obj, "state"),
+            .max_turns = max_turns_opt orelse worker_types.MAX_TURNS_PER_BURST,
+            .ttl_ms = ttl_ms_opt,
+            .state = state_opt,
         }) catch |err| return extErrorResponse(allocator, err);
-        return .{ .status_code = 200, .status_line = "200 OK", .body = json, .owned = true };
+        return self.forwardSelfOwnedJson(allocator, json);
     }
 
     /// `POST /api/board/workers/external/{id}/heartbeat` (and `/board/...` form).
-    pub fn handleBoardWorkerExternalHeartbeat(self: *HttpMcpServer, allocator: std.mem.Allocator, worker_id: []const u8, body: []const u8) BoardHttpResponse {
+    pub fn handleBoardWorkerExternalHeartbeat(self: *HttpMcpServer, allocator: std.mem.Allocator, raw_worker_id: []const u8, body: []const u8) BoardHttpResponse {
         if (!self.ctx.allow_files) {
             return boardError(allocator, 403, "403 Forbidden", "permission_error", "worker control requires --mcp-root");
+        }
+        var wid_buf: [128]u8 = undefined;
+        const wid_len = decodePercentInto(&wid_buf, raw_worker_id) catch {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "invalid worker id");
+        };
+        const worker_id = wid_buf[0..wid_len];
+        if (worker_id.len == 0) {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "missing worker id");
         }
         var req = switch (parseBoardJsonObject(allocator, body, "payload too large")) {
             .ok => |p| p,
@@ -1270,23 +1351,25 @@ pub const HttpMcpServer = struct {
             }
         }
         const json = self.ensureExtRegistry().heartbeat(worker_id, input) catch |err| return extErrorResponse(allocator, err);
-        return .{ .status_code = 200, .status_line = "200 OK", .body = json, .owned = true };
+        return self.forwardSelfOwnedJson(allocator, json);
     }
 
-    /// `DELETE /api/board/workers/external/{id}` (and `/board/...` form): unregister + drop.
-    pub fn handleBoardWorkerExternalDelete(self: *HttpMcpServer, allocator: std.mem.Allocator, worker_id: []const u8, body: []const u8) BoardHttpResponse {
+    /// `DELETE /api/board/workers/external/{id}` (and `/board/...` form): atomic unregister + drop.
+    pub fn handleBoardWorkerExternalDelete(self: *HttpMcpServer, allocator: std.mem.Allocator, raw_worker_id: []const u8, body: []const u8) BoardHttpResponse {
         _ = body;
         if (!self.ctx.allow_files) {
             return boardError(allocator, 403, "403 Forbidden", "permission_error", "worker control requires --mcp-root");
         }
-        const reg = self.ensureExtRegistry();
-        // Best-effort graceful unregister (no-op if unknown), then remove the row.
-        if (reg.hasWorker(worker_id)) {
-            const u = reg.unregister(worker_id) catch null;
-            if (u) |uj| allocator.free(uj);
+        var wid_buf: [128]u8 = undefined;
+        const wid_len = decodePercentInto(&wid_buf, raw_worker_id) catch {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "invalid worker id");
+        };
+        const worker_id = wid_buf[0..wid_len];
+        if (worker_id.len == 0) {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "missing worker id");
         }
-        const json = reg.deleteWorker(worker_id) catch |err| return extErrorResponse(allocator, err);
-        return .{ .status_code = 200, .status_line = "200 OK", .body = json, .owned = true };
+        const json = self.ensureExtRegistry().unregisterAndDelete(worker_id) catch |err| return extErrorResponse(allocator, err);
+        return self.forwardSelfOwnedJson(allocator, json);
     }
 
     pub fn handleBoardWorkerLog(
@@ -1341,6 +1424,39 @@ pub fn extractWorkerLogId(path: []const u8, prefix: []const u8) ?[]const u8 {
     const id = path[prefix.len .. path.len - suffix.len];
     if (std.mem.indexOfScalar(u8, id, '/') != null) return null;
     return id;
+}
+
+/// Finds the matching `]` closing the JSON array starting at `open_pos`, respecting
+/// string literals and escape sequences so embedded `]` characters never mis-match.
+fn findMatchingJsonArrayEnd(buf: []const u8, open_pos: usize) ?usize {
+    if (open_pos >= buf.len or buf[open_pos] != '[') return null;
+    var depth: usize = 0;
+    var in_string = false;
+    var escaped = false;
+    var i = open_pos;
+    while (i < buf.len) : (i += 1) {
+        const c = buf[i];
+        if (in_string) {
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                in_string = false;
+            }
+            continue;
+        }
+        if (c == '"') {
+            in_string = true;
+        } else if (c == '[') {
+            depth += 1;
+        } else if (c == ']') {
+            if (depth == 0) return null;
+            depth -= 1;
+            if (depth == 0) return i;
+        }
+    }
+    return null;
 }
 
 /// Extracts `<id>` from `/board/workers/external/<id>/heartbeat`.
@@ -1726,6 +1842,12 @@ pub fn handleConnection(self: *HttpMcpServer, fd: posix.socket_t) void {
             self.handleBoardWorkers(a);
         defer resp.deinit(a);
         sendSimpleResponse(fd, resp.status_line, "application/json", resp.body);
+        return;
+    }
+
+    // `/board/workers/external/<id>` (item delete route) only allows DELETE (never fall through to POST /mcp).
+    if (ext_worker_id != null and ext_heartbeat_id == null and !is_board_ext_register) {
+        sendSimpleResponse(fd, "405 Method Not Allowed", "text/plain", "Method Not Allowed (use DELETE)");
         return;
     }
 

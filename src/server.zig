@@ -1275,9 +1275,18 @@ pub fn handleConnection(
                 try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "mcp_disabled", "MCP message board is off (start with --mcp-port 12346)", 503);
                 return;
             };
-            if (r.id == .board_workers_external_item and std.mem.eql(u8, method, "GET")) {
-                try http_conn.sendMethodNotAllowed(allocator, stream, path, r.allow);
-                return;
+            if (r.id == .board_workers_external_item) {
+                if (http_routes.boardWorkerExternalHeartbeatId(path) != null) {
+                    if (!std.mem.eql(u8, method, "POST")) {
+                        try http_conn.sendMethodNotAllowed(allocator, stream, path, "POST");
+                        return;
+                    }
+                } else {
+                    if (!std.mem.eql(u8, method, "DELETE")) {
+                        try http_conn.sendMethodNotAllowed(allocator, stream, path, "DELETE");
+                        return;
+                    }
+                }
             }
             const query = if (std.mem.indexOfScalar(u8, raw_path, '?')) |qpos| raw_path[qpos + 1 ..] else "";
             const res = switch (r.id) {

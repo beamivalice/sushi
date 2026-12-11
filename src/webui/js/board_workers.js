@@ -874,6 +874,7 @@
       const pendingAction = pendingActionWorkers.has(wid);
       const off = ctx.isOffline();
 
+      const isExternal = typeof w.flavor === "string" && w.flavor.trim() === "external";
       const activeText = formatActiveTime(w.active_sec);
       const rowSig = [
         wid, name, state, dead ? 1 : 0, crashed ? 1 : 0, exitDetail, lastError, activeTool,
@@ -885,7 +886,7 @@
         ts.turns, ts.burst, ts.budget, ts.maxTurns, activeText,
         isEditing ? 1 : 0, isEditing && !isPreserved ? editingBudgetDraft : "",
         pendingBudget ? 1 : 0, pendingAction ? 1 : 0, off ? 1 : 0,
-        w.stderr_preview || "", (typeof w.flavor === "string" ? w.flavor : ""),
+        w.stderr_preview || "", (typeof w.flavor === "string" ? w.flavor : ""), w.ttl_ms ?? "",
       ].join("\0");
       if (tr._sig === rowSig) return;
       tr._sig = rowSig;
@@ -933,7 +934,7 @@
         }
 
         // External (out-of-process) workers: subtle EXT tag next to the name.
-        if (typeof w.flavor === "string" && w.flavor.trim() === "external") {
+        if (isExternal) {
           ui.extPill.update({ label: "EXT", tone: "info", title: "External worker: registered out-of-process, reports via heartbeat" });
           if (ui.extPill.el.parentNode !== ui.topRow) ui.topRow.appendChild(ui.extPill.el);
         } else if (ui.extPill.el.parentNode === ui.topRow) {
@@ -1045,7 +1046,7 @@
           ui.compactionsPill.el.remove();
         }
 
-        if (!dead) {
+        if (!dead && !isExternal) {
           if (typeof ui.compactBtn.setBusy === "function") {
             ui.compactBtn.setLabel("Compact");
             ui.compactBtn.setBusy(compactingBusy, compactingBusy ? "Compacting…" : "");

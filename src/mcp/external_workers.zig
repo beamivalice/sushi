@@ -41,6 +41,7 @@ pub const MAX_RECENT_EVENTS: usize = worker_types.MAX_RECENT_EVENTS;
 pub const Errors = error{
     InvalidWorkerName,
     InvalidWorkerId,
+    InvalidWorkerState,
     InvalidAccessMode,
     DuplicateWorkerName,
     DuplicateWorkerId,
@@ -212,10 +213,10 @@ const OwnedLogEntry = struct {
     text: ?[]u8 = null,
 
     fn deinit(self: OwnedLogEntry, allocator: std.mem.Allocator) void {
-        allocator.free(self.kind);
-        if (self.tool) |t| allocator.free(t);
-        if (self.summary) |s| allocator.free(s);
-        if (self.text) |t| allocator.free(t);
+        if (self.kind.len > 0) allocator.free(self.kind);
+        if (self.tool) |t| if (t.len > 0) allocator.free(t);
+        if (self.summary) |s| if (s.len > 0) allocator.free(s);
+        if (self.text) |t| if (t.len > 0) allocator.free(t);
     }
 };
 
@@ -327,8 +328,16 @@ pub const ExternalWorker = struct {
     }
 };
 
-fn dupeCap(a: std.mem.Allocator, s: []const u8, cap: usize) []u8 {
-    return a.dupe(u8, worker_log.truncateUtf8(s, cap)) catch a.dupe(u8, "") catch @panic("oom");
+fn dupeCapOrEmpty(a: std.mem.Allocator, s: []const u8, cap: usize) []u8 {
+    const t = worker_log.truncateUtf8(s, cap);
+    if (t.len == 0) return &.{};
+    return a.dupe(u8, t) catch &.{};
+}
+
+fn dupeCapAlloc(a: std.mem.Allocator, s: []const u8, cap: usize) error{OutOfMemory}![]u8 {
+    const t = worker_log.truncateUtf8(s, cap);
+    if (t.len == 0) return &.{};
+    return try a.dupe(u8, t);
 }
 
 fn replaceOwned(a: std.mem.Allocator, slot: *[]u8, s: []const u8, cap: usize) void {
@@ -394,13 +403,29 @@ pub const ExternalWorkerRegistry = struct {
         }
     }
 
+    /// Caller holds `mu`. Resolves target with `WorkerPool` priority:
+    /// exact `id` match -> live (`!= .exited`) `name` match -> latest exited `name` match.
+    fn findIndexLocked(self: *const ExternalWorkerRegistry, target: []const u8) ?usize {
+        var live_name_idx: ?usize = null;
+        var exited_name_idx: ?usize = null;
+        for (self.workers.items, 0..) |*w, i| {
+            if (std.mem.eql(u8, w.id, target)) return i;
+            if (std.mem.eql(u8, w.name, target)) {
+                if (w.state != .exited) {
+                    live_name_idx = i;
+                } else {
+                    exited_name_idx = i;
+                }
+            }
+        }
+        return live_name_idx orelse exited_name_idx;
+    }
+
     /// Caller holds `mu`; runs TTL expiry first so lookups observe fresh state.
     fn findLocked(self: *ExternalWorkerRegistry, target: []const u8) ?*ExternalWorker {
         self.expireLocked(self.nowMs());
-        for (self.workers.items) |*w| {
-            if (std.mem.eql(u8, w.id, target) or std.mem.eql(u8, w.name, target)) return w;
-        }
-        return null;
+        const idx = self.findIndexLocked(target) orelse return null;
+        return &self.workers.items[idx];
     }
 
     fn isNameTakenLocked(self: *const ExternalWorkerRegistry, name: []const u8) bool {
@@ -425,8 +450,8 @@ pub const ExternalWorkerRegistry = struct {
             if (!isValidExternalId(wid)) return error.InvalidWorkerId;
         }
         const ttl_ms: i64 = if (input.ttl_ms) |t| clampTtlMs(t) else clampTtlMs(self.default_ttl_ms);
-        const init_state: WorkerState = if (input.state) |s| (parseStateName(s) orelse return error.InvalidWorkerName) else .running;
-        if (input.max_turns > worker_types.MAX_TURNS_TOPUP_LIMIT) return error.InvalidTurnBudget;
+        const init_state: WorkerState = if (input.state) |s| (parseStateName(s) orelse return error.InvalidWorkerState) else .running;
+        if (input.max_turns == 0 or input.max_turns > worker_types.MAX_TURNS_TOPUP_LIMIT) return error.InvalidTurnBudget;
 
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
@@ -468,12 +493,12 @@ pub const ExternalWorkerRegistry = struct {
 
         const st_exited = init_state == .exited;
         var w: ExternalWorker = .{
-            .id = try a.dupe(u8, id_slice),
-            .name = try a.dupe(u8, input.name),
-            .model = try a.dupe(u8, worker_log.truncateUtf8(input.model, 256)),
+            .id = &.{},
+            .name = &.{},
+            .model = &.{},
             .access_mode = mode,
-            .cwd = try a.dupe(u8, worker_log.truncateUtf8(input.cwd, 1024)),
-            .cwd_rel = try a.dupe(u8, worker_log.truncateUtf8(input.cwd_rel, worker_types.MAX_CWD_REL_BYTES)),
+            .cwd = &.{},
+            .cwd_rel = &.{},
             .state = init_state,
             .exit_reason = if (st_exited) .unregistered else .none,
             .max_context_tokens = if (input.max_context_tokens == 0) worker_types.DEFAULT_MAX_CONTEXT_TOKENS else input.max_context_tokens,
@@ -486,7 +511,12 @@ pub const ExternalWorkerRegistry = struct {
             .active_started_ms = if (init_state == .running) now_ms else null,
             .ttl_ms = ttl_ms,
         };
-        errdefer if (w.id.len > 0) w.deinit(a);
+        errdefer w.deinit(a);
+        w.id = try a.dupe(u8, id_slice);
+        w.name = try a.dupe(u8, input.name);
+        w.model = try dupeCapAlloc(a, input.model, 256);
+        w.cwd = try dupeCapAlloc(a, input.cwd, 1024);
+        w.cwd_rel = try dupeCapAlloc(a, input.cwd_rel, worker_types.MAX_CWD_REL_BYTES);
         try self.workers.append(a, w);
         // Row is now owned by the list; neutralize the local copy so the
         // errdefer above cannot double-free on a later OOM.
@@ -495,13 +525,6 @@ pub const ExternalWorkerRegistry = struct {
         w.model = &.{};
         w.cwd = &.{};
         w.cwd_rel = &.{};
-        w.last_compact_model = &.{};
-        w.thinking_text = &.{};
-        w.assistant_text = &.{};
-        w.latest_assistant_text = &.{};
-        w.recent_events = .empty;
-        w.logs = .empty;
-        w.commands = .empty;
 
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(a);
@@ -563,9 +586,16 @@ pub const ExternalWorkerRegistry = struct {
         if (input.compactions) |v| w.compactions = v;
         if (input.compacting) |v| w.compacting = v;
         if (input.active_sec) |v| {
-            // Fold reported lifetime active time in; never rewind the stopwatch.
+            // Fold reported lifetime active time in without double-counting the live stretch.
             const reported_ms = @min(v, std.math.maxInt(u64) / 1000) * 1000;
-            if (reported_ms > w.active_ms) w.active_ms = reported_ms;
+            const live_ms: u64 = if (w.state == .running)
+                (if (w.active_started_ms) |started| @as(u64, @intCast(@max(@as(i64, 0), now_ms - started))) else 0)
+            else
+                0;
+            if (reported_ms > w.active_ms +| live_ms) {
+                w.active_ms = reported_ms;
+                if (w.state == .running) w.active_started_ms = now_ms;
+            }
         }
         if (input.exit_code) |v| w.exit_code = v;
 
@@ -592,7 +622,7 @@ pub const ExternalWorkerRegistry = struct {
 
         for (input.events) |ev| {
             if (ev.len == 0) continue;
-            const copy = dupeCap(a, ev, 4096);
+            const copy = dupeCapAlloc(a, ev, 4096) catch break;
             if (w.recent_events.items.len >= MAX_RECENT_EVENTS) {
                 const old = w.recent_events.orderedRemove(0);
                 a.free(old);
@@ -621,7 +651,8 @@ pub const ExternalWorkerRegistry = struct {
             }
         }
 
-        // Drain queued commands (FIFO) into the heartbeat response body.
+        // Serialize queued commands (FIFO) into the heartbeat response body first,
+        // then drain the queue once the response slice is built (atomic on OOM, O(N)).
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(a);
         try out.print(a, "{{\"worker_id\":{f},\"name\":{f},\"flavor\":\"external\",\"state\":{f},\"ttl_ms\":{d},\"last_heartbeat_ms\":{d},\"commands\":[", .{
@@ -631,17 +662,17 @@ pub const ExternalWorkerRegistry = struct {
             w.ttl_ms,
             w.last_heartbeat_ms,
         });
-        var drained: usize = 0;
-        while (w.commands.items.len > 0) : (drained += 1) {
-            var cmd = w.commands.orderedRemove(0);
-            defer cmd.deinit(a);
-            if (drained > 0) try out.append(a, ',');
+        for (w.commands.items, 0..) |cmd, idx| {
+            if (idx > 0) try out.append(a, ',');
             try out.print(a, "{{\"seq\":{d},\"command\":{f}", .{ cmd.seq, json_text.Str{ .s = cmd.kind.name() } });
             if (cmd.text) |t| try out.print(a, ",\"text\":{f}", .{json_text.Str{ .s = t }});
             try out.append(a, '}');
         }
         try out.appendSlice(a, "]}");
-        return out.toOwnedSlice(a);
+        const owned = try out.toOwnedSlice(a);
+        for (w.commands.items) |*cmd| cmd.deinit(a);
+        w.commands.clearRetainingCapacity();
+        return owned;
     }
 
     fn appendLogsLocked(self: *ExternalWorkerRegistry, w: *ExternalWorker, logs: []const LogInput, now_ms: i64) void {
@@ -655,12 +686,12 @@ pub const ExternalWorkerRegistry = struct {
                 .ts_ms = self.nowRealMs(),
                 .turn = inp.turn,
                 .category = inp.category,
-                .kind = dupeCap(a, inp.kind, worker_log.MAX_KIND_BYTES),
-                .tool = if (inp.tool) |t| (if (t.len > 0) dupeCap(a, t, worker_log.MAX_TOOL_BYTES) else null) else null,
+                .kind = dupeCapOrEmpty(a, inp.kind, worker_log.MAX_KIND_BYTES),
+                .tool = if (inp.tool) |t| (if (t.len > 0) dupeCapOrEmpty(a, t, worker_log.MAX_TOOL_BYTES) else null) else null,
                 .is_error = inp.is_error,
                 .duration_ms = inp.duration_ms,
-                .summary = if (inp.summary) |s| (if (s.len > 0) dupeCap(a, s, worker_log.MAX_SUMMARY_BYTES) else null) else null,
-                .text = if (inp.text) |t| (if (t.len > 0) dupeCap(a, t, worker_log.MAX_MEM_TEXT_BYTES) else null) else null,
+                .summary = if (inp.summary) |s| (if (s.len > 0) dupeCapOrEmpty(a, s, worker_log.MAX_SUMMARY_BYTES) else null) else null,
+                .text = if (inp.text) |t| (if (t.len > 0) dupeCapOrEmpty(a, t, worker_log.MAX_MEM_TEXT_BYTES) else null) else null,
             };
             w.counts[@intFromEnum(inp.category)] += 1;
             if (std.mem.eql(u8, entry.kind, worker_log.KIND_COMPACTION)) w.compaction_count += 1;
@@ -713,7 +744,7 @@ pub const ExternalWorkerRegistry = struct {
         var cmd: QueuedCommand = .{
             .seq = seq,
             .kind = kind,
-            .text = if (text_opt) |t| (if (t.len > 0) dupeCap(a, t, worker_log.MAX_MEM_TEXT_BYTES) else null) else null,
+            .text = if (text_opt) |t| (if (t.len > 0) try dupeCapAlloc(a, t, worker_log.MAX_MEM_TEXT_BYTES) else null) else null,
         };
         errdefer cmd.deinit(a);
         try w.commands.append(a, cmd);
@@ -734,6 +765,110 @@ pub const ExternalWorkerRegistry = struct {
         });
     }
 
+    /// Emergency fleet kill switch for external workers: queues `.abort` on every
+    /// non-exited external worker and marks it `.exited` (`exit_reason = .aborted`).
+    /// Returns the number of active external workers aborted.
+    pub fn abortAll(self: *ExternalWorkerRegistry) usize {
+        const a = self.allocator;
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const now_ms = self.nowMs();
+        self.expireLocked(now_ms);
+        var aborted_count: usize = 0;
+        for (self.workers.items) |*w| {
+            if (w.state == .exited) continue;
+            if (w.commands.items.len >= MAX_PENDING_COMMANDS) {
+                var oldest = w.commands.orderedRemove(0);
+                oldest.deinit(a);
+            }
+            w.next_cmd_seq += 1;
+            const cmd: QueuedCommand = .{ .seq = w.next_cmd_seq, .kind = .abort, .text = null };
+            w.commands.append(a, cmd) catch {
+                // Emergency abort must be delivered even under OOM if any slot already exists.
+                if (w.commands.items.len > 0) {
+                    var last = &w.commands.items[w.commands.items.len - 1];
+                    last.deinit(a);
+                    last.* = cmd;
+                }
+            };
+            w.aborted = true;
+            w.transitionTo(.exited, now_ms);
+            w.exit_reason = .aborted;
+            aborted_count += 1;
+        }
+        return aborted_count;
+    }
+
+    /// Updates the turn budget (`delta` or `max_turns` in `1..=MAX_TURNS_TOPUP_LIMIT`)
+    /// on a live external worker, returning the same JSON shape as `WorkerPool.updateTurnBudget`.
+    pub fn updateTurnBudget(
+        self: *ExternalWorkerRegistry,
+        target: []const u8,
+        delta: ?u64,
+        max_turns: ?u64,
+        resume_if_idle: bool,
+    ) anyerror![]u8 {
+        const a = self.allocator;
+        if ((delta != null) == (max_turns != null)) return error.InvalidTurnBudget;
+        if (delta) |d| if (d < 1 or d > worker_types.MAX_TURNS_TOPUP_LIMIT) return error.InvalidTurnBudget;
+        if (max_turns) |m| if (m < 1 or m > worker_types.MAX_TURNS_TOPUP_LIMIT) return error.InvalidTurnBudget;
+
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const now_ms = self.nowMs();
+        const w = self.findLocked(target) orelse return error.WorkerNotFound;
+        if (w.state == .exited) return error.WorkerNotRunning;
+
+        const next_budget: u64 = if (delta) |d|
+            @min(w.turn_budget +| d, worker_types.MAX_TURNS_TOPUP_LIMIT)
+        else
+            max_turns.?;
+        w.turn_budget = next_budget;
+        w.max_turns = next_budget;
+        var resumed = false;
+        if (resume_if_idle and w.state == .idle) {
+            w.transitionTo(.running, now_ms);
+            resumed = true;
+        }
+        return std.fmt.allocPrint(
+            a,
+            "{{\"worker_id\":{f},\"name\":{f},\"flavor\":\"external\",\"state\":{f},\"burst_turns\":{d},\"turn_budget\":{d},\"max_turns\":{d},\"turns\":{d},\"resumed\":{s}}}",
+            .{
+                json_text.Str{ .s = w.id },
+                json_text.Str{ .s = w.name },
+                json_text.Str{ .s = w.stateName() },
+                w.burst_turns,
+                w.turn_budget,
+                w.max_turns,
+                w.turns,
+                if (resumed) "true" else "false",
+            },
+        );
+    }
+
+    /// Atomically unregisters and removes one worker (active or exited) under `mu`.
+    /// Used by `DELETE /api/board/workers/external/<id>`.
+    pub fn unregisterAndDelete(self: *ExternalWorkerRegistry, target: []const u8) anyerror![]u8 {
+        const a = self.allocator;
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.expireLocked(self.nowMs());
+        const at = self.findIndexLocked(target) orelse return error.WorkerNotFound;
+        var dead = self.workers.orderedRemove(at);
+        const remaining = self.workers.items.len;
+        const wid = a.dupe(u8, dead.id) catch "";
+        const nm = a.dupe(u8, dead.name) catch "";
+        dead.exit_reason = .deleted;
+        dead.deinit(a);
+        defer if (wid.len > 0) a.free(wid);
+        defer if (nm.len > 0) a.free(nm);
+        return std.fmt.allocPrint(a, "{{\"command\":\"delete\",\"flavor\":\"external\",\"worker_id\":{f},\"name\":{f},\"deleted\":1,\"remaining\":{d}}}", .{
+            json_text.Str{ .s = wid },
+            json_text.Str{ .s = nm },
+            remaining,
+        });
+    }
+
     /// Removes one worker. Refuses live rows with `error.WorkerStillActive`
     /// (mirrors `WorkerPool.deleteWorker`); exited rows are freed immediately.
     pub fn deleteWorker(self: *ExternalWorkerRegistry, target: []const u8) anyerror![]u8 {
@@ -741,14 +876,7 @@ pub const ExternalWorkerRegistry = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         self.expireLocked(self.nowMs());
-        var idx: ?usize = null;
-        for (self.workers.items, 0..) |*w, i| {
-            if (std.mem.eql(u8, w.id, target) or std.mem.eql(u8, w.name, target)) {
-                idx = i;
-                break;
-            }
-        }
-        const at = idx orelse return error.WorkerNotFound;
+        const at = self.findIndexLocked(target) orelse return error.WorkerNotFound;
         if (self.workers.items[at].state != .exited) return error.WorkerStillActive;
         var dead = self.workers.orderedRemove(at);
         const remaining = self.workers.items.len;
