@@ -1902,24 +1902,35 @@ pub fn forwardQwen4PrefillRows(
         try qwen4_hc.hcFlush(self, &h, 1, total, &pending);
         for (ctxs) |c| try qwen4_hc.plePreEval(self, c);
         for (ctxs, 0..) |ctx, i| ctx.moe_seq_offset.* += @intCast(seqs[i]);
-        var last_idx: [MAX_BATCH_ROWS]i32 = undefined;
-        for (0..n) |i| last_idx[i] = starts[i] + seqs[i] - 1;
-        const idx = blk_idx: {
-            const h_idx = mlx.engine.enter(self.s);
-            defer h_idx.end();
-            break :blk_idx try mlx.newData(@ptrCast(&last_idx), &.{@intCast(n)}, .int32);
+        var all_skip_lm_head = true;
+        for (ctxs) |c| if (!c.skip_lm_head) {
+            all_skip_lm_head = false;
+            break;
         };
-        defer _ = mlx.mlx_array_free(idx);
-        var lasts = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(lasts);
-        try mlx.check(mlx.mlx_take_axis(&lasts, h, idx, 1, self.s));
-        var no_pending: ?HcPending = null;
-        const mix = if (si.hc) try qwen4_hc.hcReadStandin(self, lasts, 1, @intCast(n)) else try qwen4_hc.hcReadPending(self, &lasts, &self.arch_state.qwen4.mixer.?, 1, @intCast(n), &no_pending);
-        if (mix.inj.ctx != null) _ = mlx.mlx_array_free(mix.inj);
-        defer _ = mlx.mlx_array_free(mix.mixed);
-        const logits = try self.lmHeadProject(mix.mixed, false);
-        defer _ = mlx.mlx_array_free(logits);
-        const vocab = mlx.getShape(logits)[2];
+        var logits: mlx.mlx_array = .{ .ctx = null };
+        defer if (logits.ctx != null) {
+            _ = mlx.mlx_array_free(logits);
+        };
+        var vocab: c_int = 0;
+        if (!all_skip_lm_head) {
+            var last_idx: [MAX_BATCH_ROWS]i32 = undefined;
+            for (0..n) |i| last_idx[i] = starts[i] + seqs[i] - 1;
+            const idx = blk_idx: {
+                const h_idx = mlx.engine.enter(self.s);
+                defer h_idx.end();
+                break :blk_idx try mlx.newData(@ptrCast(&last_idx), &.{@intCast(n)}, .int32);
+            };
+            defer _ = mlx.mlx_array_free(idx);
+            var lasts = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(lasts);
+            try mlx.check(mlx.mlx_take_axis(&lasts, h, idx, 1, self.s));
+            var no_pending: ?HcPending = null;
+            const mix = if (si.hc) try qwen4_hc.hcReadStandin(self, lasts, 1, @intCast(n)) else try qwen4_hc.hcReadPending(self, &lasts, &self.arch_state.qwen4.mixer.?, 1, @intCast(n), &no_pending);
+            if (mix.inj.ctx != null) _ = mlx.mlx_array_free(mix.inj);
+            defer _ = mlx.mlx_array_free(mix.mixed);
+            logits = try self.lmHeadProject(mix.mixed, false);
+            vocab = mlx.getShape(logits)[2];
+        }
 
         // Move every output span (`all`, `last`, `logits`) into Cooler's pre-allocated fixed
         // rings before `endExec(&ex)` so zero wide-arena stores escape (no `PlanEscape`).
@@ -1956,41 +1967,51 @@ pub fn forwardQwen4PrefillRows(
                         };
                     }
                 }
-                span.last = blk_last: {
-                    var last = try rowSlice(self.s, h_src, starts[i] + seqs[i] - 1, 1);
-                    errdefer _ = mlx.mlx_array_free(last);
-                    try qwen4_plan.keepInFixedSlice(&p.hidden_fixed, &p.hidden_turn, &last, 1, self.s);
-                    break :blk_last last;
-                };
-                const r: c_int = @intCast(i);
-                span.logits = blk_lg: {
-                    var sl = mlx.mlx_array_new();
-                    errdefer _ = mlx.mlx_array_free(sl);
-                    try mlx.check(mlx.mlx_slice(&sl, logits, &.{ 0, r, 0 }, 3, &.{ 1, r + 1, vocab }, 3, &.{ 1, 1, 1 }, 3, self.s));
-                    if (mlx.mlx_array_dtype(sl) != .bfloat16) {
-                        try qwen4_plan.keepGlue(self, &sl);
-                    } else {
-                        try qwen4_plan.keepInFixedSlice(&p.decode_logits_fixed, &p.decode_logits_turn, &sl, 1, self.s);
-                    }
-                    break :blk_lg sl;
-                };
+                if (p.has_mtp or !all_skip_lm_head) {
+                    span.last = blk_last: {
+                        var last = try rowSlice(self.s, h_src, starts[i] + seqs[i] - 1, 1);
+                        errdefer _ = mlx.mlx_array_free(last);
+                        try qwen4_plan.keepInFixedSlice(&p.hidden_fixed, &p.hidden_turn, &last, 1, self.s);
+                        break :blk_last last;
+                    };
+                }
+                if (!all_skip_lm_head) {
+                    const r: c_int = @intCast(i);
+                    span.logits = blk_lg: {
+                        var sl = mlx.mlx_array_new();
+                        errdefer _ = mlx.mlx_array_free(sl);
+                        try mlx.check(mlx.mlx_slice(&sl, logits, &.{ 0, r, 0 }, 3, &.{ 1, r + 1, vocab }, 3, &.{ 1, 1, 1 }, 3, self.s));
+                        if (mlx.mlx_array_dtype(sl) != .bfloat16) {
+                            try qwen4_plan.keepGlue(self, &sl);
+                        } else {
+                            try qwen4_plan.keepInFixedSlice(&p.decode_logits_fixed, &p.decode_logits_turn, &sl, 1, self.s);
+                        }
+                        break :blk_lg sl;
+                    };
+                }
             }
         } else {
             for (rows, 0..) |row, i| {
                 const span = &row.spans[row.n_spans];
                 row.n_spans += 1;
                 span.len = @intCast(seqs[i]);
-                const all = try rowSlice(self.s, h, starts[i], seqs[i]);
-                span.all = try materializedOwnedCopy(self.s, all);
-                _ = mlx.mlx_array_free(all);
-                const last = try rowSlice(self.s, h, starts[i] + seqs[i] - 1, 1);
-                span.last = try materializedOwnedCopy(self.s, last);
-                _ = mlx.mlx_array_free(last);
-                const r: c_int = @intCast(i);
-                var sl = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(sl);
-                try mlx.check(mlx.mlx_slice(&sl, logits, &.{ 0, r, 0 }, 3, &.{ 1, r + 1, vocab }, 3, &.{ 1, 1, 1 }, 3, self.s));
-                span.logits = try materializedOwnedCopy(self.s, sl);
+                {
+                    const all = try rowSlice(self.s, h, starts[i], seqs[i]);
+                    defer _ = mlx.mlx_array_free(all);
+                    span.all = try materializedOwnedCopy(self.s, all);
+                }
+                {
+                    const last = try rowSlice(self.s, h, starts[i] + seqs[i] - 1, 1);
+                    defer _ = mlx.mlx_array_free(last);
+                    span.last = try materializedOwnedCopy(self.s, last);
+                }
+                if (!all_skip_lm_head) {
+                    const r: c_int = @intCast(i);
+                    var sl = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(sl);
+                    try mlx.check(mlx.mlx_slice(&sl, logits, &.{ 0, r, 0 }, 3, &.{ 1, r + 1, vocab }, 3, &.{ 1, 1, 1 }, 3, self.s));
+                    span.logits = try materializedOwnedCopy(self.s, sl);
+                }
             }
         }
         break :blk_exec {};

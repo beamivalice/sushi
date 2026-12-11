@@ -419,22 +419,6 @@ pub fn loopUnit(sch: *Scheduler, loop: *LoopState) bool {
             return ran;
         }
     }
-    // Packed prefill: a burst of eligible short prompts on one model forwards jointly in one pass instead of
-    // `PACKED_GROUP_MIN_ROWS` serial prefills. Formation happens before the decode share is paid (the burst
-    // gate's own discipline); the recruit chain runs each member's unit reentrantly inside the first arrival.
-    if (!waiting.left and loop.packed_recruit_depth == 0) {
-        sch.queue_mu.lockUncancelable(sch.io);
-        const forming = sch.packed_group == null and packedGroupWorthForming(sch.prefilling.items);
-        const lead = if (forming) sched.packedGroupLeadModel(sch.prefilling.items) else null;
-        sch.queue_mu.unlock(sch.io);
-        if (forming) if (lead) |lead_model| {
-            _ = openPackedGroup(sch, loop) catch null;
-            loop.packed_visited_n = 0;
-            loop.packed_recruit_ctx = .{ .sch = sch, .loop = loop, .lead = lead_model };
-            sch.packed_recruit_ctx = loop.packed_recruit_ctx;
-            log.info("[batched-prefill] group forming (lead model queued)\n", .{});
-        };
-    }
     // The streams decoding are paid first, unless a client left its prefill: its connection waits on the next unit.
     if (!waiting.left and loop.share.owed(scheduler_mod.prefillDecodeShareFor(waiting.n_dec, waiting.n_pref)) and decodeTick(sch, &loop.active, &loop.share, &loop.model_share, &loop.last_decode_model, loop.paid_for)) {
         loop.decode_idle = io_util.Stopwatch.init(sch.io);
@@ -444,6 +428,24 @@ pub fn loopUnit(sch: *Scheduler, loop: *LoopState) bool {
         loop.paid_for = null;
         return false;
     };
+    // Packed prefill: a burst of eligible short prompts on `slot`'s model forwards jointly in one pass instead of
+    // `PACKED_GROUP_MIN_ROWS` serial prefills. Opened only when the picked slot itself can lead the group (never
+    // across a decode tick or around an ineligible/wrong-model slot); the recruit chain runs the other members
+    // reentrantly inside the first arrival.
+    if (!waiting.left and loop.packed_recruit_depth == 0 and sch.packed_group == null and sched.packedPrefillEligible(slot)) {
+        sch.queue_mu.lockUncancelable(sch.io);
+        const forming = packedGroupWorthFormingFor(sch.prefilling.items, slot.model);
+        sch.queue_mu.unlock(sch.io);
+        if (forming) {
+            const max_tok: usize = if (slot.model.handle) |h| sched.packedMaxTokens(arch_handle.trunk(h)) else 0;
+            if (openPackedGroup(sch, loop, max_tok) catch null) |_| {
+                loop.packed_visited_n = 0;
+                loop.packed_recruit_ctx = .{ .sch = sch, .loop = loop, .lead = slot.model };
+                sch.packed_recruit_ctx = loop.packed_recruit_ctx;
+                log.info("[batched-prefill] group forming (lead model queued, max_tokens={d})\n", .{max_tok});
+            }
+        }
+    }
     return runPrefillSlot(sch, loop, slot);
 }
 
@@ -896,11 +898,10 @@ pub fn prefillUnit(sch: *Scheduler, slot: *Slot) !PrefillStep {
     return prefillUnitWithHosted(sch, slot, null, null) catch |e| return mlx.settledError(e);
 }
 
-/// Whether a packed prefill group should form for the queued burst now: at least `PACKED_GROUP_MIN_ROWS`
-/// eligible prompts of one model (the lead model's) are admitted and unstarted. The group's joint forward then
-/// replaces `PACKED_GROUP_MIN_ROWS` serial short prefills — the x8 worst-TTFT slope.
-fn packedGroupWorthForming(slots: []const *Slot) bool {
-    const lead = sched.packedGroupLeadModel(slots) orelse return false;
+/// Whether a packed prefill group should form for `lead`'s queued burst now: at least `PACKED_GROUP_MIN_ROWS`
+/// eligible unstarted prompts of `lead` are admitted. The group's joint forward then replaces
+/// `PACKED_GROUP_MIN_ROWS` serial short prefills — the x8 worst-TTFT slope.
+fn packedGroupWorthFormingFor(slots: []const *Slot, lead: *const LoadedModel) bool {
     var n: usize = 0;
     for (slots) |slot| {
         if (slot.model != lead) continue;
@@ -927,13 +928,15 @@ fn packedRecruit(ctx_raw: *anyopaque) void {
     const sch = ctx.sch;
     const loop = ctx.loop;
     const group = loop.packed_group orelse return;
-    while (!group.done and group.n < trunk_max_batch_rows and loop.packed_visited_n < trunk_max_batch_rows) {
+    while (!group.done and group.n < prefill_job.PACKED_GROUP_MAX_ROWS and loop.packed_visited_n < trunk_max_batch_rows) {
         const next: ?*Slot = blk: {
             sch.queue_mu.lockUncancelable(sch.io);
             defer sch.queue_mu.unlock(sch.io);
             for (sch.prefilling.items) |slot| {
                 if (slot.model != ctx.lead) continue;
                 if (!sched.packedPrefillEligible(slot)) continue;
+                const est_tok = slot.full_prompt.len -| slot.cached_tokens;
+                if (group.max_tokens > 0 and group.n > 0 and group.chunk_tokens + est_tok > group.max_tokens) continue;
                 var seen = false;
                 for (loop.packed_visited[0..loop.packed_visited_n]) |v| {
                     if (v == slot) {
@@ -963,23 +966,30 @@ const trunk_max_batch_rows: usize = @import("../trunk.zig").MAX_BATCH_ROWS;
 /// Opens a fresh packed group in `loop` (reusing its storage) and wires it into `sch` so the jobs about to be
 /// planned carry it. The group stays open across members' yield-before-finish until every span is read; the
 /// caller clears `sch.packed_group` when the last member's prefill ends (`closePackedGroupIfDone`).
-fn openPackedGroup(sch: *Scheduler, loop: *LoopState) !*prefill_job.PackedGroup {
+fn openPackedGroup(sch: *Scheduler, loop: *LoopState, max_tokens: usize) !*prefill_job.PackedGroup {
     const group = loop.packed_group orelse blk: {
         const g = try sch.allocator.create(prefill_job.PackedGroup);
         g.* = .{};
         break :blk g;
     };
-    group.deinit();
+    group.resetForOpen(max_tokens);
     loop.packed_group = group;
     sch.packed_group = group;
     return group;
 }
 
 /// Clears the scheduler's packed-group pointer once the group is done and every member's spans were taken
-/// (checked inline on `row.prefilled`, never dereferencing `row.job` which dies when a member enters decode).
+/// (checked inline on `row.prefilled`, never dereferencing `row.job` which dies when a member enters decode),
+/// or when an opened group never recruited any member (e.g. lead cancelled or 1-token prompt).
 fn closePackedGroupIfDone(sch: *Scheduler, loop: *LoopState) void {
     const group = loop.packed_group orelse return;
-    if (!group.done) return;
+    if (!group.done) {
+        if (loop.packed_recruit_depth == 0 and group.n == 0 and sch.packed_group == group) {
+            group.deinit();
+            sch.packed_group = null;
+        }
+        return;
+    }
     for (group.rows[0..group.n]) |*row| {
         if (row.prefilled.next < row.prefilled.n_spans) return;
     }
@@ -994,11 +1004,15 @@ pub fn prefillUnitWithHosted(
     hosted_ns_out: ?*u64,
 ) !PrefillStep {
     var host = sch.prefillHost();
-    if (host.packed_group != null) {
-        // This unit's job joins the open group: wire the recruit chain so the first arrival pulls the rest in.
-        // The context lives on the Scheduler (set at formation); a reentrant recruited unit reuses it.
-        host.packed_recruit = packedRecruit;
-        host.packed_recruit_ctx = &sch.packed_recruit_ctx;
+    if (host.packed_group) |group| {
+        // Only hand the open packed group to an eligible unstarted slot of the lead model; ineligible
+        // (vision/M-RoPE/logprobs/dflash/long) or other-model slots must never contaminate the group.
+        if (!group.done and slot.model == sch.packed_recruit_ctx.lead and sched.packedPrefillEligible(slot)) {
+            host.packed_recruit = packedRecruit;
+            host.packed_recruit_ctx = &sch.packed_recruit_ctx;
+        } else {
+            host.packed_group = null;
+        }
     }
     const sv = scheduler_mod.slotPrefillView(slot);
     const sp = try SlotPrefill.of(&host, &sv);

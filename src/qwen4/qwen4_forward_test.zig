@@ -3866,4 +3866,44 @@ test "packed prefill: PrefilledRow.take hands spans in order, fills captures, re
     _ = mlx.mlx_array_free(l1);
     try testing.expect(ctx.prefilled == null);
     try testing.expectError(error.PrefilledSpanMismatch, row.take(&ctx, 2));
+
+    // Chunk spans run with `ctx.skip_lm_head = true` and null `span.logits`; non-skip refuses null logits.
+    var skip_row: PrefilledRow = .{};
+    defer skip_row.deinit();
+    skip_row.spans[0] = .{ .len = 4 };
+    skip_row.n_spans = 1;
+    ctx.prefilled = &skip_row;
+    ctx.skip_lm_head = false;
+    try testing.expectError(error.PrefilledSpanMismatch, skip_row.take(&ctx, 4));
+    skip_row.next = 0;
+    ctx.prefilled = &skip_row;
+    ctx.skip_lm_head = true;
+    const empty_lg = try skip_row.take(&ctx, 4);
+    _ = mlx.mlx_array_free(empty_lg);
+    try testing.expect(ctx.prefilled == null);
+}
+
+test "packed prefill: PackedGroup generation reset and mid-group row deinit unblock group close" {
+    const prefill_job = @import("../prefill_job.zig");
+    var group: prefill_job.PackedGroup = .{};
+    defer group.deinit();
+    group.resetForOpen(2048);
+    const g1 = group.gen;
+    try testing.expect(g1 != 0);
+    try testing.expectEqual(@as(usize, 2048), group.max_tokens);
+    // Simulate a row whose tail span was never taken because its job aborted mid-group.
+    const vals = [_]f32{ 1, 2, 3 };
+    group.n = 1;
+    group.done = true;
+    group.rows[0].prefilled.spans[0] = .{
+        .len = 3,
+        .logits = mlx.mlx_array_new_data(@ptrCast(&vals), &[_]c_int{ 1, 1, 3 }, 3, .float32),
+    };
+    group.rows[0].prefilled.n_spans = 1;
+    try testing.expect(group.rows[0].prefilled.next < group.rows[0].prefilled.n_spans);
+    group.rows[0].deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), group.rows[0].prefilled.n_spans);
+    try testing.expectEqual(@as(usize, 0), group.rows[0].prefilled.next);
+    group.resetForOpen(4096);
+    try testing.expect(group.gen != g1);
 }

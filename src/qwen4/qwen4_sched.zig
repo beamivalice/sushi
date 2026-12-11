@@ -125,19 +125,23 @@ pub fn packedPrefillEligible(slot: *const Slot) bool {
     if (slot.dflash != null) return false;
     if (slot.enable_drafter and slot.mtp != null) return false;
     if (slot.prefillDriver()) |sp| {
-        if (sp.lookup != null) return false;
+        if (sp.lookup != null or sp.job != null) return false;
     }
     if (slot.full_prompt.len == 0 or slot.full_prompt.len -| slot.cached_tokens > @import("../prefill_job.zig").PACKED_GROUP_MAX_TAIL) return false;
     return true;
 }
 
-/// The model a packed group leads with: the first eligible queued slot's model; every other eligible slot of a
-/// different model keeps its own solo prefill. Returns null when no queued slot is eligible.
-pub fn packedGroupLeadModel(slots: []const *Slot) ?*const @import("../model_registry.zig").LoadedModel {
-    for (slots) |slot| {
-        if (packedPrefillEligible(slot)) return slot.model;
+/// Maximum total tokens one packed prefill group may pack on `xfm`: bounded by Cooler's pre-billed wide arena
+/// (`region_rows` / `wide_rows_cap`) and `ids_cap` so a packed batch never overflows the wide arena or fixed rings.
+pub fn packedMaxTokens(xfm: *const Trunk) usize {
+    const prefill_job = @import("../prefill_job.zig");
+    if (xfm.arch_state.qwen4.plans) |p| {
+        const wide_cap: usize = @max(p.region_rows, @as(usize, @intCast(@max(p.wide_rows_cap, 0))));
+        const ids_cap: usize = @intCast(@max(p.ids_cap, 1));
+        if (wide_cap > 0) return @min(wide_cap, ids_cap);
+        return @min(prefill_job.PACKED_GROUP_MAX_TAIL * 4, ids_cap);
     }
-    return null;
+    return prefill_job.PACKED_GROUP_MAX_TAIL * 4;
 }
 
 pub fn forwardPrefillRows(

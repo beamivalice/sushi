@@ -96,15 +96,11 @@ pub fn packedPrefillEligible(slot: *const Slot) bool {
     };
 }
 
-/// The model a packed group leads with: the first eligible queued slot's model (its arch's ordering); null when
-/// no queued slot is eligible for a packed prefill.
-pub fn packedGroupLeadModel(slots: []const *Slot) ?*const model_registry.LoadedModel {
-    const tag = for (slots) |slot| {
-        if (packedPrefillEligible(slot)) break tagOfSlot(slot);
-    } else return null;
-    const t = tag orelse return null;
-    return switch (t) {
-        inline else => |tt| if (comptime has(tt, "packedGroupLeadModel")) S(tt).packedGroupLeadModel(slots) else null,
+/// Maximum total tokens one packed prefill group may pack for `xfm` without exceeding Cooler's wide arena / ids cap.
+pub fn packedMaxTokens(xfm: *const Trunk) usize {
+    const tag = tagOfModel(xfm) orelse return 0;
+    return switch (tag) {
+        inline else => |t| if (comptime has(t, "packedMaxTokens")) S(t).packedMaxTokens(xfm) else 0,
     };
 }
 
