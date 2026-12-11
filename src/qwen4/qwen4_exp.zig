@@ -220,7 +220,7 @@ pub const NgramTable = struct {
         t.fd = fd;
         log.info("[qwen4] ngram table: {d} rows x {d} at {d} bits ({d:.1} GB)\n", .{ t.rows, t.dim, t.bits, asGb(size) });
         // A host with room to spare keeps the table in the OS page cache instead of bypassing it.
-        const free = status_mod.getAvailableMemBytes();
+        const free = @min(status_mod.getAvailableMemBytes(), ram_bytes);
         if (pageCacheEligibleWithEnv(free, size, page_cache_override orelse envPageCacheOverride())) {
             // The n-gram arm bypasses the page cache only to protect RAM; with room to spare
             // the OS keeps the table resident and the gathers hit memory instead of the SSD.
@@ -253,7 +253,8 @@ pub const NgramTable = struct {
         };
         log.info("[qwen4] ngram table (bf16 safetensors): {d} rows x {d} across {d} shards ({d:.1} GB)\n", .{ table.rows, table.dim, store.shards.len, asGb(store.totalBytes()) });
         // Same budget guard as the quantized arm: keep the shards in the page cache only when RAM is ample.
-        if (pageCacheEligibleWithEnv(status_mod.getAvailableMemBytes(), store.totalBytes(), page_cache_override orelse envPageCacheOverride())) {
+        const free = @min(status_mod.getAvailableMemBytes(), ram_bytes);
+        if (pageCacheEligibleWithEnv(free, store.totalBytes(), page_cache_override orelse envPageCacheOverride())) {
             for (store.files) |file| engram_store.setFdNoCache(file.fd, false);
             table.page_cache = true;
             log.info("[qwen4] ngram shards: {d:.1} GB fits free RAM plus {d:.0} GB headroom, so the OS page cache keeps them (no F_NOCACHE)\n", .{ asGb(store.totalBytes()), asGb(WARM_HEADROOM_BYTES) });
@@ -414,6 +415,7 @@ pub const NgramTable = struct {
         if (self.bf16) |*store| {
             store.deinit();
             self.bf16 = null;
+            self.page_cache = false;
             return;
         }
         if (self.fd >= 0) _ = std.c.close(self.fd);
@@ -445,9 +447,30 @@ pub const NgramTable = struct {
 
     /// The guard with its override made explicit, so tests never touch the process environment.
     pub fn pageCacheEligibleWithEnv(free_bytes: u64, table_bytes: u64, override: ?bool) bool {
-        if (override) |force| return force;
         if (table_bytes == 0) return false;
+        if (override) |force| return force;
         return free_bytes > table_bytes +| WARM_HEADROOM_BYTES;
+    }
+
+    /// Re-enables `F_NOCACHE=1` on the open descriptor(s) and disables page-cache warming.
+    pub fn disablePageCache(self: *NgramTable) void {
+        self.stopWarm();
+        if (self.bf16) |*store| {
+            for (store.files) |file| engram_store.setFdNoCache(file.fd, true);
+        } else if (self.fd >= 0) {
+            engram_store.setFdNoCache(self.fd, true);
+        }
+        self.page_cache = false;
+    }
+
+    /// Re-checks page-cache eligibility once subsequent allocations (e.g., streamed expert slabs)
+    /// are planned: if `free - upcoming` (capped by `ram_bytes`) no longer covers the table plus
+    /// headroom, re-enables `F_NOCACHE=1` so tight-RAM streamed hosts never warm into swap.
+    pub fn enforcePageCacheHeadroom(self: *NgramTable, upcoming_bytes: u64, ram_bytes: u64) void {
+        if (!self.page_cache) return;
+        const budget_free = @min(status_mod.getAvailableMemBytes() -| upcoming_bytes, ram_bytes);
+        if (pageCacheEligibleWithEnv(budget_free, self.tableBytes(), page_cache_override orelse envPageCacheOverride())) return;
+        self.disablePageCache();
     }
 
     /// Reads the whole table once, in the background, so the first long prompt's gathers hit
@@ -470,13 +493,9 @@ pub const NgramTable = struct {
         log.info("[qwen4] ngram table warm: started, {d:.1} GB in the background (page cache)\n", .{asGb(total)});
     }
 
-    /// Bytes the warm must touch: every shard's whole file, or the quantized table's file.
+    /// Bytes the warm must touch: every shard's tensor payload, or the quantized table's regions.
     fn tableBytes(self: *const NgramTable) u64 {
-        if (self.bf16) |*store| {
-            var total: u64 = 0;
-            for (store.shards) |_| total += @as(u64, store.rows_per_shard) * @as(u64, store.dim) * 2;
-            return total;
-        }
+        if (self.bf16) |*store| return store.totalBytes();
         return if (self.fd >= 0) self.rows * @as(u64, @intCast(self.rowBytes())) else 0;
     }
 
@@ -485,8 +504,11 @@ pub const NgramTable = struct {
     fn warmRegion(self: *const NgramTable, i: usize) ?struct { fd: std.c.fd_t, off: u64, len: u64 } {
         if (self.bf16) |*store| {
             if (i >= store.shards.len) return null;
+            const start_row = @as(u64, i) * store.rows_per_shard;
+            if (start_row >= store.rows) return null;
+            const shard_rows = @min(store.rows_per_shard, store.rows - start_row);
             const s = store.shards[i];
-            return .{ .fd = store.files[s.file].fd, .off = s.offset, .len = store.rows_per_shard * @as(u64, store.dim) * 2 };
+            return .{ .fd = store.files[s.file].fd, .off = s.offset, .len = shard_rows * @as(u64, store.dim) * 2 };
         }
         if (self.fd < 0) return null;
         if (self.bits == 16) {
@@ -507,7 +529,10 @@ pub const NgramTable = struct {
 
     fn warmMain(self: *NgramTable, total: u64) void {
         // Heap-allocate the 8 MiB warm buffer: macOS secondary pthreads default to a 512 KiB stack.
-        const scratch = std.heap.page_allocator.alloc(u8, WARM_CHUNK) catch return;
+        const scratch = std.heap.page_allocator.alloc(u8, WARM_CHUNK) catch {
+            log.warn("[qwen4] ngram table warm: aborted - failed to allocate 8 MiB scratch buffer\n", .{});
+            return;
+        };
         defer std.heap.page_allocator.free(scratch);
         const io = std.Io.Threaded.global_single_threaded.io();
         const t0 = std.Io.Timestamp.now(io, .boot);
@@ -518,7 +543,10 @@ pub const NgramTable = struct {
             while (off < r.len) {
                 if (self.warm_stop.load(.acquire)) return;
                 const want: usize = @intCast(@min(r.len - off, WARM_CHUNK));
-                if (!engram_store.preadExact(r.fd, scratch[0..want], r.off + off)) return;
+                if (!engram_store.preadExact(r.fd, scratch[0..want], r.off + off)) {
+                    log.warn("[qwen4] ngram table warm: stopped early after {d:.1}/{d:.1} GB (read error)\n", .{ asGb(done), asGb(total) });
+                    return;
+                }
                 off += want;
                 done += want;
                 self.warm_bytes.store(done, .release);
@@ -3043,11 +3071,103 @@ test "qwen4 ngram page-cache guard: only a host with table + 32 GiB free keeps t
     try testing.expect(!NgramTable.pageCacheEligibleWithEnv(table + NgramTable.WARM_HEADROOM_BYTES, table, null));
     try testing.expect(NgramTable.pageCacheEligibleWithEnv(table + NgramTable.WARM_HEADROOM_BYTES + 1, table, null));
     try testing.expect(NgramTable.pageCacheEligibleWithEnv(128 * gib, table, null));
-    // An empty table never warms, whatever the host has free.
+    // An empty table never warms, whatever the host has free or whatever override asks.
     try testing.expect(!NgramTable.pageCacheEligibleWithEnv(128 * gib, 0, null));
-    // The override wins in both directions (tests, QWEN4_NGRAM_WARM).
+    try testing.expect(!NgramTable.pageCacheEligibleWithEnv(128 * gib, 0, true));
+    // The override wins in both directions for non-empty tables (tests, QWEN4_NGRAM_WARM).
     try testing.expect(NgramTable.pageCacheEligibleWithEnv(0, table, true));
     try testing.expect(!NgramTable.pageCacheEligibleWithEnv(128 * gib, table, false));
+}
+
+test "qwen4 ngram page-cache warm: sharded bf16 warms all shards, respects budget, and resets state on close" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+
+    const bf_rows: usize = 32;
+    const bf_dim: usize = 8;
+    const shard_bytes = bf_rows * bf_dim * 2;
+    const key0 = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight";
+    const key1 = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight";
+    const hdr = try std.fmt.allocPrint(
+        a,
+        "{{\"{s}\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[0,{d}]}},\"{s}\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}}}",
+        .{ key0, bf_rows, bf_dim, shard_bytes, key1, bf_rows, bf_dim, shard_bytes, shard_bytes * 2 },
+    );
+    defer a.free(hdr);
+    const file_buf = try a.alloc(u8, 8 + hdr.len + shard_bytes * 2);
+    defer a.free(file_buf);
+    std.mem.writeInt(u64, file_buf[0..8], hdr.len, .little);
+    @memcpy(file_buf[8 .. 8 + hdr.len], hdr);
+    @memset(file_buf[8 + hdr.len ..], 0x3F);
+    try td.dir.writeFile(io, .{ .sub_path = "shards.safetensors", .data = file_buf });
+    const index = try std.fmt.allocPrint(a, "{{\"weight_map\":{{\"{s}\":\"shards.safetensors\",\"{s}\":\"shards.safetensors\"}}}}", .{ key0, key1 });
+    defer a.free(index);
+    try td.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = index });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try td.dir.realPath(io, &root_buf);
+    const dir = root_buf[0..root_len];
+
+    const saved_override = NgramTable.page_cache_override;
+    defer NgramTable.page_cache_override = saved_override;
+    const saved_avail = status_mod.available_mem_override;
+    defer status_mod.available_mem_override = saved_avail;
+    const saved_hook = engram_store.test_hooks.on_fcntl_nocache;
+    defer engram_store.test_hooks.on_fcntl_nocache = saved_hook;
+
+    const Hook = struct {
+        var enabled_true: usize = 0;
+        var enabled_false: usize = 0;
+        fn on(_: c_int, enable: bool) void {
+            if (enable) enabled_true += 1 else enabled_false += 1;
+        }
+    };
+    engram_store.test_hooks.on_fcntl_nocache = Hook.on;
+
+    // 1. Tight --memory-budget-gb caps eligibility even when OS reports ample free RAM.
+    NgramTable.page_cache_override = null;
+    status_mod.available_mem_override = 128 * (@as(u64, 1) << 30);
+    {
+        var t_budget = try NgramTable.openBf16WithRamBytes(a, dir, 16 * (@as(u64, 1) << 30));
+        defer t_budget.close();
+        try testing.expect(!t_budget.page_cache);
+    }
+
+    // 2. Ample RAM + budget: clears F_NOCACHE on shard fd, warms both shards, and close() resets page_cache.
+    Hook.enabled_true = 0;
+    Hook.enabled_false = 0;
+    {
+        var t = try NgramTable.openBf16WithRamBytes(a, dir, 128 * (@as(u64, 1) << 30));
+        try testing.expect(t.page_cache);
+        try testing.expect(Hook.enabled_false > 0);
+        const total = t.tableBytes();
+        try testing.expectEqual(@as(u64, shard_bytes * 2), total);
+        t.startWarm();
+        var spins: usize = 0;
+        while (t.warm_bytes.load(.acquire) != total) : (spins += 1) {
+            if (spins > 20_000) return error.WarmNeverFinished;
+            var ts: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+            _ = std.c.nanosleep(&ts, null);
+        }
+        t.close();
+        try testing.expect(t.warm_thread == null);
+        try testing.expect(!t.page_cache);
+    }
+
+    // 3. enforcePageCacheHeadroom downgrades when planned streamed expert slabs consume headroom.
+    Hook.enabled_true = 0;
+    Hook.enabled_false = 0;
+    {
+        var t = try NgramTable.openBf16WithRamBytes(a, dir, 128 * (@as(u64, 1) << 30));
+        defer t.close();
+        try testing.expect(t.page_cache);
+        const true_before = Hook.enabled_true;
+        t.enforcePageCacheHeadroom(110 * (@as(u64, 1) << 30), 128 * (@as(u64, 1) << 30));
+        try testing.expect(!t.page_cache);
+        try testing.expect(Hook.enabled_true > true_before);
+    }
 }
 
 test "qwen4 ngram page-cache warm: touches the whole table in the background; close() joins mid-warm" {
