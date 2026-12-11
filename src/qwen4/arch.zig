@@ -863,6 +863,7 @@ test "qwen4 residentExtra bills NgramRowCache host RAM and honors memory-budget-
     status_mod.total_mem_override = 128 * gib;
     var tbl = try qwen4_exp.NgramTable.openBf16(t.allocator, dir);
     defer tbl.close();
+    tbl.disablePageCache();
     const rc = tbl.row_cache orelse return error.TestUnexpectedResult;
     const alloc_bytes = engram_store.RowCache.bytesFor(rc.keys.len, rc.wl, rc.sl);
 
