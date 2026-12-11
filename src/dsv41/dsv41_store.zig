@@ -1622,6 +1622,7 @@ pub const PassFixed = struct {
     urows_cap: [max_joined_slots]c_int = @splat(0),
     cand_i32_cap: c_int = 0,
     cand_bool_cap: c_int = 0,
+    slot_cap: usize = 0,
 
     /// Row capacity allocated per active joined slot in `PassFixed.urows`: every live slot (`0..joinedSlotsCap()`)
     /// gets `slot_row_cap` rows so multi-row grouped verify keeps `cache_unpacked` enabled across all slots,
@@ -1707,6 +1708,7 @@ pub const PassFixed = struct {
         }
 
         const n_slots: usize = std.math.clamp(slot_cap, 1, joinedSlotsCap());
+        self.slot_cap = n_slots;
         if (c.index_topk > 0) {
             self.topk_cap = ci(slot_row_cap * c.index_topk);
             const ur_cap = ci(urowsSlotElems(c));
@@ -1754,6 +1756,8 @@ pub const PassFixed = struct {
         fixed_ring.freeSlice(&self.sel_topk);
         fixed_ring.freeSlice(&self.sel_cand_i32);
         fixed_ring.freeSlice(&self.sel_cand_bool);
+        self.urows_cap = @splat(0);
+        self.slot_cap = 0;
     }
 
     pub fn bytes(self: *const PassFixed) u64 {
@@ -2031,6 +2035,7 @@ test "dsv41 store: PassFixed.init allocates full slot_row_cap urows across all j
 
     var pf_joined = try PassFixed.init(&c, .bfloat16, false, false, false, 0, true, 64, s);
     defer pf_joined.deinit();
+    try testing.expectEqual(joinedSlotsCap(), pf_joined.slot_cap);
     for (0..joinedSlotsCap()) |slot| {
         try testing.expect(pf_joined.urows[slot] != null);
         try testing.expect(pf_joined.uids[slot] != null);
@@ -2040,6 +2045,7 @@ test "dsv41 store: PassFixed.init allocates full slot_row_cap urows across all j
 
     var pf_solo = try PassFixed.init(&c, .bfloat16, false, false, false, 0, false, 64, s);
     defer pf_solo.deinit();
+    try testing.expectEqual(@as(usize, 1), pf_solo.slot_cap);
     try testing.expect(pf_solo.urows[0] != null);
     try testing.expectEqual(want_cap, pf_solo.urows_cap[0]);
     if (joinedSlotsCap() > 1 and joinedSlotsCap() < max_joined_slots) {
@@ -2057,16 +2063,21 @@ test "dsv41 store: PassFixed.init allocates full slot_row_cap urows across all j
     // so lower-concurrency loads do not allocate 64 full `urows` buffers needlessly.
     {
         var pf_20 = try PassFixed.initWithSlots(&c, .bfloat16, false, false, false, 0, 20, 64, s);
-        defer pf_20.deinit();
+        errdefer pf_20.deinit();
         const want_n = @min(@as(usize, 20), joinedSlotsCap());
+        try testing.expectEqual(want_n, pf_20.slot_cap);
         for (0..want_n) |slot| try testing.expect(pf_20.urows[slot] != null);
         for (want_n..max_joined_slots) |slot| try testing.expect(pf_20.urows[slot] == null);
+        pf_20.deinit();
+        try testing.expectEqual(@as(usize, 0), pf_20.slot_cap);
+        try testing.expectEqual(@as(c_int, 0), pf_20.urows_cap[0]);
     }
     {
         const simd_scope = exl3.device.forceMatrix(false);
         defer simd_scope.end();
         var pf_simd = try PassFixed.initWithSlots(&c, .bfloat16, false, false, false, 0, 24, 64, s);
         defer pf_simd.deinit();
+        try testing.expectEqual(simd_joined_slots, pf_simd.slot_cap);
         for (0..simd_joined_slots) |slot| try testing.expect(pf_simd.urows[slot] != null);
         for (simd_joined_slots..max_joined_slots) |slot| try testing.expect(pf_simd.urows[slot] == null);
     }

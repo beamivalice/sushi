@@ -327,14 +327,16 @@ fn warmOwnRows(m: *Model, t1: u32) !void {
 }
 
 fn warmOwnRowsPlain(m: *Model, t1: u32, dry: bool) !void {
-    var reqs: [store_mod.max_joined_slots]Request = @splat(.{});
-    defer for (&reqs) |*r| {
-        if (dry) r.model = null;
-        r.deinit();
-    };
     const most = m.servedJoinedRows();
     if (most == 0 or most > m.maxJoinedRows()) return error.Dsv41RowsWidth;
     const req_cap = @min(most, store_mod.max_joined_slots);
+    const reqs = try m.gpa.alloc(Request, req_cap);
+    defer m.gpa.free(reqs);
+    @memset(reqs, .{});
+    defer for (reqs) |*r| {
+        if (dry) r.model = null;
+        r.deinit();
+    };
     const was = dsv41_model.ownBegin(m);
     defer dsv41_model.ownEnd(m, was);
     const ids = [1]u32{t1};
@@ -366,12 +368,14 @@ fn warmOwnRowsPlain(m: *Model, t1: u32, dry: bool) !void {
 fn warmOwnRowsOffPlan(m: *Model, t1: u32, dry: bool) !void {
     const most = m.servedJoinedRows();
     if (m.dspark == null or most < 2) return;
-    var reqs: [store_mod.max_joined_slots]Request = @splat(.{});
-    defer for (&reqs) |*r| {
+    const req_cap = @min(most, store_mod.max_joined_slots);
+    const reqs = try m.gpa.alloc(Request, req_cap);
+    defer m.gpa.free(reqs);
+    @memset(reqs, .{});
+    defer for (reqs) |*r| {
         if (dry) r.model = null;
         r.deinit();
     };
-    const req_cap = @min(most, store_mod.max_joined_slots);
     const was = dsv41_model.ownBegin(m);
     defer dsv41_model.ownEnd(m, was);
     const ids = [1]u32{t1};

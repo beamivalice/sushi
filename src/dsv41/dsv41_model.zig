@@ -861,21 +861,34 @@ pub const Model = struct {
         var scratch_cfg = self.cfg;
         if (self.adaptive_modes) |modes| scratch_cfg.moe_inter = modes.full_inter;
         pf.* = try store_mod.PassFixed.initWithSlots(&scratch_cfg, self.act, self.dspark != null, has_spec, self.hash != null, engram_cols, n_slots, reach, stateStream(self));
-        self.pass_fixed = pf;
+        errdefer pf.deinit();
         if (self.loop) |lp| {
             const need_coda = lp.needsCodaSelection(&self.cfg);
+            const active_slots = pf.slot_cap;
             if (lp.earlyExitActive() or need_coda) {
                 const wide = mlx.engine.widePhase();
                 defer wide.end();
                 const s = stateStream(self);
+                errdefer {
+                    fixed_ring.freeOne(&lp.early_exit_prev_x);
+                    fixed_ring.freeSlice(&lp.coda_sel_topk);
+                    fixed_ring.freeSlice(&lp.coda_sel_cand_i32);
+                    fixed_ring.freeSlice(&lp.coda_sel_cand_bool);
+                }
                 if (lp.earlyExitActive()) try fixed_ring.ensureCap(&lp.early_exit_prev_x, pf.x_cap, self.act, s);
                 if (need_coda) {
-                    if (pf.topk_cap > 0) try fixed_ring.ensureSlice(lp.coda_sel_topk[0..n_slots], pf.topk_cap, .int32, s);
-                    if (pf.cand_i32_cap > 0) try fixed_ring.ensureSlice(lp.coda_sel_cand_i32[0..n_slots], pf.cand_i32_cap, .int32, s);
-                    if (pf.cand_bool_cap > 0) try fixed_ring.ensureSlice(lp.coda_sel_cand_bool[0..n_slots], pf.cand_bool_cap, .bool_, s);
+                    if (pf.topk_cap > 0) try fixed_ring.ensureSlice(lp.coda_sel_topk[0..active_slots], pf.topk_cap, .int32, s);
+                    if (pf.cand_i32_cap > 0) try fixed_ring.ensureSlice(lp.coda_sel_cand_i32[0..active_slots], pf.cand_i32_cap, .int32, s);
+                    if (pf.cand_bool_cap > 0) try fixed_ring.ensureSlice(lp.coda_sel_cand_bool[0..active_slots], pf.cand_bool_cap, .bool_, s);
+                    if (active_slots < store_mod.max_joined_slots) {
+                        fixed_ring.freeSlice(lp.coda_sel_topk[active_slots..]);
+                        fixed_ring.freeSlice(lp.coda_sel_cand_i32[active_slots..]);
+                        fixed_ring.freeSlice(lp.coda_sel_cand_bool[active_slots..]);
+                    }
                 }
             }
         }
+        self.pass_fixed = pf;
     }
 
     pub fn freePassFixed(self: *Model) void {

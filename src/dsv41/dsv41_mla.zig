@@ -675,10 +675,11 @@ fn indexer(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, x: A, qr: A, p0: usi
                 cand.* = none;
             }
             if (picks.ctx != null) {
-                cand.* = if (ctx.activePassFixed()) |pf| if (Ls <= store_mod.slot_row_cap and sh.cand.len == 1 and sh.slot < store_mod.max_joined_slots and pf.cand_i32[sh.slot] != null) blk: {
+                cand.* = if (ctx.activePassFixed()) |pf| if (Ls <= store_mod.slot_row_cap and sh.cand.len == 1 and sh.slot < store_mod.max_joined_slots) blk: {
                     const dt = mlx.mlx_array_dtype(picks);
                     const cap = if (dt == .int32) pf.cand_i32_cap else pf.cand_bool_cap;
                     const buf = if (dt == .int32) &pf.cand_i32[sh.slot] else &pf.cand_bool[sh.slot];
+                    if (buf.* == null) break :blk sc.out(picks);
                     break :blk try store_mod.storeFixed(buf, picks, cap, sc.s);
                 } else sc.out(picks) else sc.out(picks);
             }

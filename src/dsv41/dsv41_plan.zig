@@ -293,7 +293,8 @@ fn recordOnePass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, 
         m.pass_fixed = held_pf;
     }
 
-    var reqs: [store_mod.max_joined_slots]dsv41_model.Request = undefined;
+    const reqs: []dsv41_model.Request = if (probe.groups.len > 0) try gpa.alloc(dsv41_model.Request, probe.groups.len) else &.{};
+    defer if (reqs.len > 0) gpa.free(reqs);
     var req_made: usize = 0;
     defer for (reqs[0..req_made]) |*r| {
         // Dry probe requests must never trim or park their dry stores onto `m` on teardown.
@@ -1838,7 +1839,7 @@ pub const DrySession = struct {
     held_pick_turn: u1,
     held_ids: ?mlx.mlx_array,
     held_pf: ?*store_mod.PassFixed,
-    reqs: [store_mod.max_joined_slots]dsv41_model.Request = undefined,
+    reqs: []dsv41_model.Request = &.{},
     req_made: usize = 0,
     own_seeded: bool = false,
     ids_buf: []u32 = &.{},
@@ -1875,6 +1876,7 @@ pub const DrySession = struct {
         m.pass_fixed = null;
         dsv41_model.resetState(m);
         errdefer self.deinit();
+        self.reqs = try gpa.alloc(dsv41_model.Request, store_mod.max_joined_slots);
 
         var prep_driver: plan.Driver = .{ .gpa = gpa };
         defer prep_driver.deinit();
@@ -1894,6 +1896,10 @@ pub const DrySession = struct {
             r.deinit();
         }
         self.req_made = 0;
+        if (self.reqs.len > 0) {
+            self.gpa.free(self.reqs);
+            self.reqs = &.{};
+        }
         dsv41_model.resetState(m);
         if (self.probe_suppress) |a| {
             _ = mlx.mlx_array_free(a);
@@ -2946,7 +2952,7 @@ pub fn restoreFromEnvelope(
     p.* = .{
         .gpa = gpa,
         .reach = reach,
-        .joined = if (joined > 1) @min(joined, @as(usize, @intCast(exl3.project_rows.NAX_ROWS_MAX))) else 0,
+        .joined = if (joined > 1) @min(joined, store_mod.joinedSlotsCap()) else 0,
         .narrow = .{ .scratch = env.narrow.scratch, .host = env.narrow.host },
         .encode = .{ .scratch = env.encode.scratch, .host = env.encode.host },
         .envelope_key = env.key,

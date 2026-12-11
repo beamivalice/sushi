@@ -3871,47 +3871,87 @@ test "dsv41 engine: the widest joined head keeps every request's solo logits and
     const fx = try heldStq();
     fx.model().serves_rows = true;
     defer fx.model().serves_rows = false;
-    const n = @min(fx.model().maxJoinedRows(), dsv41_store.max_joined_slots);
-    const exact_join = n <= fx.model().exactVerifyRows();
-    var prompt_buf: [64]u32 = undefined;
+    const n_wide = @min(fx.model().maxJoinedRows(), dsv41_store.joinedSlotsCap());
+    const n_exact = @min(fx.model().exactVerifyRows(), n_wide);
+    var prompt_buf: [dsv41_store.max_joined_slots * 2 + 8]u32 = undefined;
     const tokens = fx.prompt(&prompt_buf);
-    var solo: [dsv41_store.max_joined_slots]dsv.Request = @splat(.{});
-    defer for (&solo) |*r| r.deinit();
-    var joined: [dsv41_store.max_joined_slots]dsv.Request = @splat(.{});
-    defer for (&joined) |*r| r.deinit();
-    var ids: [dsv41_store.max_joined_slots]u32 = undefined;
-    var segs: [dsv41_store.max_joined_slots]dsv41_forward.Seg = undefined;
-    for (0..n) |i| {
-        const prompt = tokens[i .. i + 5 + i % 3];
-        _ = mlx.mlx_array_free(try forwardOn(fx, &solo[i], prompt));
-        _ = mlx.mlx_array_free(try forwardOn(fx, &joined[i], prompt));
-        ids[i] = tokens[n + i];
-        segs[n - 1 - i] = .{ .request = &joined[i], .ids = ids[i .. i + 1] };
-    }
-    for (0..2) |_| {
-        const reads = dsv41_weights.readsAt(.head);
-        const rows = try dsv41_serving.forwardRows(&fx.xfm, segs[0..n]);
-        defer _ = mlx.mlx_array_free(rows);
-        try testing.expectEqual(@as(u64, 1), dsv41_weights.readsAt(.head) - reads);
-        var got: std.ArrayList(u8) = .empty;
-        defer got.deinit(testing.allocator);
-        try logitBytes(testing.allocator, &got, rows);
-        const stride = @divExact(got.items.len, n);
+
+    // Run bit-exact joined parity at `exactVerifyRows()` (16 NAX / 8 SIMD) and wide joined parity at
+    // `maxJoinedRows()` (64 NAX / 16 SIMD) when wider than `n_exact`.
+    const widths = [_]usize{ n_exact, n_wide };
+    for (widths, 0..) |n, wi| {
+        if (wi > 0 and n == n_exact) continue;
+        const exact_join = n <= fx.model().exactVerifyRows();
+        const solo = try testing.allocator.alloc(dsv.Request, n);
+        defer testing.allocator.free(solo);
+        @memset(solo, .{});
+        defer for (solo) |*r| r.deinit();
+        const joined = try testing.allocator.alloc(dsv.Request, n);
+        defer testing.allocator.free(joined);
+        @memset(joined, .{});
+        defer for (joined) |*r| r.deinit();
+        var ids: [dsv41_store.max_joined_slots]u32 = undefined;
+        var segs: [dsv41_store.max_joined_slots]dsv41_forward.Seg = undefined;
         for (0..n) |i| {
-            const one = try forwardOn(fx, &solo[i], ids[i .. i + 1]);
-            defer _ = mlx.mlx_array_free(one);
-            var want: std.ArrayList(u8) = .empty;
-            defer want.deinit(testing.allocator);
-            try logitBytes(testing.allocator, &want, one);
-            const got_row = got.items[(n - 1 - i) * stride ..][0..stride];
-            if (exact_join) {
-                try testing.expectEqualSlices(u8, want.items, got_row);
-            } else {
-                // Off-NAX `9..16` rows use `ROWS_SMAT` (`simdgroup_matrix<half,8,8>`) vs 1-row scalar `ROWS_SOURCE`.
-                try expectLogitBytesClose(mlx.mlx_array_dtype(one), want.items, got_row);
+            const prompt = tokens[i .. i + 5 + i % 3];
+            _ = mlx.mlx_array_free(try forwardOn(fx, &solo[i], prompt));
+            _ = mlx.mlx_array_free(try forwardOn(fx, &joined[i], prompt));
+            ids[i] = tokens[n + i];
+            segs[n - 1 - i] = .{ .request = &joined[i], .ids = ids[i .. i + 1] };
+        }
+        var total_cos: f64 = 0;
+        var high_cos: usize = 0;
+        var total_rows_checked: usize = 0;
+        for (0..2) |_| {
+            const reads = dsv41_weights.readsAt(.head);
+            const rows = try dsv41_serving.forwardRows(&fx.xfm, segs[0..n]);
+            defer _ = mlx.mlx_array_free(rows);
+            try testing.expectEqual(@as(u64, 1), dsv41_weights.readsAt(.head) - reads);
+            var got: std.ArrayList(u8) = .empty;
+            defer got.deinit(testing.allocator);
+            try logitBytes(testing.allocator, &got, rows);
+            const stride = @divExact(got.items.len, n);
+            for (0..n) |i| {
+                const one = try forwardOn(fx, &solo[i], ids[i .. i + 1]);
+                defer _ = mlx.mlx_array_free(one);
+                var want: std.ArrayList(u8) = .empty;
+                defer want.deinit(testing.allocator);
+                try logitBytes(testing.allocator, &want, one);
+                const got_row = got.items[(n - 1 - i) * stride ..][0..stride];
+                if (exact_join) {
+                    try testing.expectEqualSlices(u8, want.items, got_row);
+                } else if (n <= @import("sushi_exl3").kernels.DECODE_ROWS_MAX) {
+                    // Off-NAX `9..16` rows use `ROWS_SMAT` (`simdgroup_matrix<half,8,8>`) vs 1-row scalar `ROWS_SOURCE`.
+                    try expectLogitBytesClose(mlx.mlx_array_dtype(one), want.items, got_row);
+                } else {
+                    // NAX `17..64` rows take sorted-NAX MoE + `projectRowsI8` vs 1-row SIMD decode; on random tiny
+                    // weights a few near-tied top-3 routes can flip, so assert finite logits on every row plus
+                    // tight aggregate cosine across all `2 * n` rows (any misaligned slot/chunk collapses cosine).
+                    const wf = std.mem.bytesAsSlice(f32, want.items);
+                    const gf = std.mem.bytesAsSlice(f32, got_row);
+                    var dot: f64 = 0;
+                    var wn: f64 = 0;
+                    var gn: f64 = 0;
+                    for (wf, gf) |wv, gv| {
+                        try testing.expect(std.math.isFinite(gv));
+                        dot += @as(f64, gv) * wv;
+                        wn += @as(f64, wv) * wv;
+                        gn += @as(f64, gv) * gv;
+                    }
+                    const cos = dot / @sqrt(gn * wn);
+                    try testing.expect(std.math.isFinite(cos) and cos > 0.4);
+                    total_cos += cos;
+                    if (cos > 0.95) high_cos += 1;
+                    total_rows_checked += 1;
+                }
+                try testing.expectEqual(solo[i].position(), joined[i].position());
+                ids[i] = try argmaxHost(&fx.xfm, one);
             }
-            try testing.expectEqual(solo[i].position(), joined[i].position());
-            ids[i] = try argmaxHost(&fx.xfm, one);
+        }
+        if (total_rows_checked > 0) {
+            const mean_cos = total_cos / @as(f64, @floatFromInt(total_rows_checked));
+            try testing.expect(mean_cos > 0.92);
+            try testing.expect(high_cos * 4 >= total_rows_checked * 3);
         }
     }
 }

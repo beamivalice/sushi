@@ -505,17 +505,22 @@ pub fn plannedRamDefaultBeside(config: *const ModelConfig) u64 {
         var probe = config.*;
         probe.expert_streaming = false;
         probe.expert_borrow_bytes = std.math.maxInt(u64) / 2;
+        const floor_chunk = bills_policy.PREFILL_CHUNK_LADDER[bills_policy.PREFILL_CHUNK_LADDER.len - 1];
         const one = bills_mlx.prefillNeededAtChunk(
             &probe,
             def_ctx,
             0,
             16,
-            bills_policy.PREFILL_CHUNK_LADDER[bills_policy.PREFILL_CHUNK_LADDER.len - 1],
+            floor_chunk,
             .{},
         );
         const kv_bits = bills_policy.defaultKvBits(config);
         const slot_floor = bills_policy.sessionBytesPerToken(config, kv_bits) *| auto_conc_floor +| bills_policy.slotRingBytes(config, kv_bits);
-        break :blk if (conc > 1) @max(one, conc *| slot_floor) else one;
+        const conc_floor = if (conc > 1)
+            bills_mlx.prefillNeededAtChunk(&probe, auto_conc_floor, 0, 16, floor_chunk, .{}) +| (conc -| 1) *| slot_floor
+        else
+            0;
+        break :blk @max(one, conc_floor);
     };
     return @max(reqs +| config.expert_vision_encode_bytes, budget_beside);
 }

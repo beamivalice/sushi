@@ -214,9 +214,14 @@ fn captureJoinedTargets(sc: *Scope, m: *const Model, ps: []Pass, segs: []const A
     };
 }
 
+/// Maximum segments eligible for speculative joined routing (`specEligibleRows` disables past `DECODE_ROWS_MAX`
+/// total rows, and each segment has >= 1 row, so `ps.len <= DECODE_ROWS_MAX`). Keeping undo arrays sized here
+/// avoids 4x stack-frame bloat on `JoinedRows` at 64-slot joined decode.
+const spec_undo_cap: usize = exl3.kernels.DECODE_ROWS_MAX;
+
 const JoinedSpecEntry = struct {
     u: Unresolved,
-    undos: [store_mod.max_joined_slots]Undo = undefined,
+    undos: [spec_undo_cap]Undo = undefined,
     n_undo: usize = 0,
     uses_fixed_undo: bool = false,
     visit: usize = 0,
@@ -852,9 +857,10 @@ fn passLayerRowsWithAnchor(m: *Model, ps: []Pass, joined: *Shared, li: usize, ro
         const use_fixed_undo = rows.spec_ring.acquireFixedUndo();
         var undo_slot_held = use_fixed_undo;
         defer if (undo_slot_held) rows.spec_ring.releaseFixedUndo(true);
-        var undos: [store_mod.max_joined_slots]Undo = undefined;
+        var undos: [spec_undo_cap]Undo = undefined;
         var n_undo: usize = 0;
         defer for (undos[0..n_undo]) |*u| u.deinit();
+        std.debug.assert(ps.len <= undos.len);
         for (ps) |*p| {
             undos[n_undo] = try Undo.takeAt(&m.cfg, p.st, li, p.ids.len, m.s, use_fixed_undo);
             n_undo += 1;
@@ -945,13 +951,14 @@ fn passLayerRowsWithAnchor(m: *Model, ps: []Pass, joined: *Shared, li: usize, ro
     const cb_stride = rows.spec_gate.cbStride(max_depth);
     const ride_cb = moe_mod.shouldRideSpecCB(mlx.engine.isStream(m.s), cb_stride, rows.spec_ring.cb_batch_pos, canNextSpecRows(m, total_rows, li));
 
-    var undos: [store_mod.max_joined_slots]Undo = undefined;
+    var undos: [spec_undo_cap]Undo = undefined;
     var n_undo: usize = 0;
     var use_fixed_undo = false;
     var undo_slot_held = false;
     defer for (undos[0..n_undo]) |*u| u.deinit();
     defer if (undo_slot_held) rows.spec_ring.releaseFixedUndo(true);
     if (!rows.spec_ring.isEmpty()) {
+        std.debug.assert(ps.len <= undos.len);
         use_fixed_undo = rows.spec_ring.acquireFixedUndo();
         undo_slot_held = use_fixed_undo;
         for (ps) |*p| {

@@ -98,7 +98,7 @@ pub const max_concurrent_slots: usize = @import("dsv41_store.zig").max_joined_sl
 
 /// Live hardware ceiling on concurrent joined decode slots for this GPU: 64 with matrix units, 16 on
 /// the SIMD arm. `B=17..64` joined ticks admit only where `joinedSlotsCap() >= B`.
-pub fn joinedSlotsCap() usize {
+fn joinedSlotsCap() usize {
     return @import("dsv41_store.zig").joinedSlotsCap();
 }
 
@@ -1549,6 +1549,8 @@ test "streamed DeepSeek coolerRows joins rows with working-set headroom and repo
     cfg.expert_cache_slots = 113;
     try std.testing.expectEqual(@min(sched.hwJoinedRowsMax(), @as(usize, 6)), coolerRows(&cfg).rows);
     cfg.expert_cache_slots = 320;
+    try std.testing.expectEqual(@min(sched.hwJoinedRowsMax(), @as(usize, 40)), coolerRows(&cfg).rows);
+    cfg.expert_cache_slots = 384;
     try std.testing.expectEqual(sched.hwJoinedRowsMax(), coolerRows(&cfg).rows);
     try std.testing.expect(batches(&cfg));
     // Single-request streamed load (`max_concurrent == 1`) logs 1-row line; `max_concurrent > 1` logs joined rows.

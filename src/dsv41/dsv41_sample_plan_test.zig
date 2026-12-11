@@ -225,14 +225,15 @@ test "dsv41 sample plan: multi-slot batched verdicts run as ONE narrow execution
     try testing.expect(st.rows_max >= joined);
     try fillLogits(a, m);
 
+    const max_slots = @import("dsv41_store.zig").max_joined_slots;
     const Case = struct {
-        cuts: [cfg_mod.ring_slack]usize,
+        cuts: [max_slots]usize,
         n: usize,
     };
     var cases: [2]Case = undefined;
     var n_cases: usize = 0;
 
-    // Case 0: max verifying slots (joined / 2 slots x 2 rows = 8 slots on 16-row GPU).
+    // Case 0: max verifying slots (joined / 2 slots x 2 rows = 32 slots on 64-row NAX GPU, 8 on 16-row SIMD).
     const n_max = joined / 2;
     @memset(cases[0].cuts[0..n_max], 2);
     cases[0].n = n_max;
@@ -255,14 +256,15 @@ test "dsv41 sample plan: multi-slot batched verdicts run as ONE narrow execution
     for (&ids_buf, 0..) |*id, i| id.* = @intCast(i + 1);
 
     for (cases[0..n_cases]) |cs| {
-        var views: [cfg_mod.ring_slack]mlx.mlx_array = @splat(mlx.mlx_array_new());
+        var views: [max_slots]mlx.mlx_array = @splat(mlx.mlx_array_new());
         defer for (views[0..cs.n]) |v| if (v.ctx != null) {
             _ = mlx.mlx_array_free(v);
         };
-        var slots: [cfg_mod.ring_slack]scheduler.Slot = undefined;
-        var batch: [cfg_mod.ring_slack]*scheduler.Slot = undefined;
-        var segs: [cfg_mod.ring_slack]dsv41_forward.Seg = undefined;
-        var verify_idx: [cfg_mod.ring_slack]usize = undefined;
+        const slots = try a.alloc(scheduler.Slot, cs.n);
+        defer a.free(slots);
+        var batch: [max_slots]*scheduler.Slot = undefined;
+        var segs: [max_slots]dsv41_forward.Seg = undefined;
+        var verify_idx: [max_slots]usize = undefined;
         var row_off: usize = 0;
         for (cs.cuts[0..cs.n], 0..) |cut, si| {
             if (row_off + cut > @as(usize, @intCast(m.logits_rows))) row_off = 0;
@@ -283,7 +285,7 @@ test "dsv41 sample plan: multi-slot batched verdicts run as ONE narrow execution
         }
 
         // Reference pool verdicts.
-        var want: [cfg_mod.ring_slack]dsv41_dspark.Verdict = undefined;
+        var want: [max_slots]dsv41_dspark.Verdict = undefined;
         for (0..cs.n) |si| {
             want[si] = try dsv41_dspark.verdictOf(dsv41_dspark.verdictInFor(&slots[si].legacy_gen.?, views[si], segs[si].ids, null));
         }
@@ -297,8 +299,8 @@ test "dsv41 sample plan: multi-slot batched verdicts run as ONE narrow execution
         const hits = core.arena_check.hits;
         const before = core.stats();
 
-        var got: [cfg_mod.ring_slack]dsv41_dspark.Verdict = undefined;
-        var accepteds: [cfg_mod.ring_slack]usize = undefined;
+        var got: [max_slots]dsv41_dspark.Verdict = undefined;
+        var accepteds: [max_slots]usize = undefined;
         try dsv41_sched.evalGroupVerdicts(
             pack.loaded.xfm,
             batch[0..cs.n],
