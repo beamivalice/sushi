@@ -53,6 +53,9 @@ pub fn applyModelSettings(config: *ModelConfig, o: model_settings.Override) void
     config.overrides.preserve_thinking = o.preserve_thinking;
     config.overrides.vision = o.vision;
     config.overrides.max_tokens = o.max_tokens;
+    config.overrides.temperature = o.temperature;
+    config.overrides.top_p = o.top_p;
+    config.overrides.top_k = o.top_k;
     config.overrides.expert_cache_bias = o.expert_cache_bias;
     config.overrides.prefill_chunk_max = o.prefill_chunk_max;
     config.overrides.prefill_chunk_min = o.prefill_chunk_min;

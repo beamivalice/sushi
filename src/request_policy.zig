@@ -28,23 +28,26 @@ const Conn = http_conn.Conn;
 pub const tokenize_cache_entries: u32 = 32;
 
 /// Sampling-default resolution chain: request body > CLI launch flag >
-/// model generation_config.json > hardcoded fallback. An explicit request
-/// value of 0 (greedy / disabled) is a value, not an omission.
-pub fn resolveSamplingDefault(comptime T: type, request: ?T, cli: ?T, gen_config: ?T, fallback: T) T {
-    return request orelse cli orelse gen_config orelse fallback;
+/// per-model model-settings.json > model generation_config.json > hardcoded
+/// fallback. An explicit request value of 0 (greedy / disabled) is a value,
+/// not an omission.
+pub fn resolveSamplingDefault(comptime T: type, request: ?T, cli: ?T, model_setting: ?T, gen_config: ?T, fallback: T) T {
+    return request orelse cli orelse model_setting orelse gen_config orelse fallback;
 }
 
 /// The sampler values a request that omits them gets on this model; `request` is the body's own value.
 pub fn samplingTemperature(config: *const model_mod.ModelConfig, request: ?f32) f32 {
-    return resolveSamplingDefault(f32, request, server_state.server_config.default_temperature, config.gen_temperature, 1.0);
+    const model_setting: ?f32 = if (config.overrides.temperature) |t| @floatCast(t) else null;
+    return resolveSamplingDefault(f32, request, server_state.server_config.default_temperature, model_setting, config.gen_temperature, 1.0);
 }
 
 pub fn samplingTopP(config: *const model_mod.ModelConfig, request: ?f32) f32 {
-    return resolveSamplingDefault(f32, request, server_state.server_config.default_top_p, config.gen_top_p, 1.0);
+    const model_setting: ?f32 = if (config.overrides.top_p) |p| @floatCast(p) else null;
+    return resolveSamplingDefault(f32, request, server_state.server_config.default_top_p, model_setting, config.gen_top_p, 1.0);
 }
 
 pub fn samplingTopK(config: *const model_mod.ModelConfig, request: ?u32) u32 {
-    return resolveSamplingDefault(u32, request, server_state.server_config.default_top_k, config.gen_top_k, 0);
+    return resolveSamplingDefault(u32, request, server_state.server_config.default_top_k, config.overrides.top_k, config.gen_top_k, 0);
 }
 
 /// What `tool_choice: "none"` does at decode: ends the turn at the call opener. `eos_ids` is the generation's stop
@@ -1159,17 +1162,23 @@ test "schema thinking policy defers only a resolved reasoning protocol" {
     }
 }
 
-test "resolveSamplingDefault: request > CLI > generation_config > fallback" {
+test "resolveSamplingDefault: request > CLI > model-settings > generation_config > fallback" {
     // Request value always wins.
-    try std.testing.expectEqual(@as(f32, 0.2), resolveSamplingDefault(f32, 0.2, 0.7, 1.0, 1.0));
+    try std.testing.expectEqual(@as(f32, 0.2), resolveSamplingDefault(f32, 0.2, 0.7, 0.5, 1.0, 1.0));
     // Omitted in request -> CLI launch flag (the app passes Settings here).
-    try std.testing.expectEqual(@as(f32, 0.7), resolveSamplingDefault(f32, null, 0.7, 1.0, 1.0));
-    // No CLI flag -> the model's generation_config.json recommendation.
-    try std.testing.expectEqual(@as(u32, 20), resolveSamplingDefault(u32, null, null, 20, 0));
+    try std.testing.expectEqual(@as(f32, 0.7), resolveSamplingDefault(f32, null, 0.7, 0.5, 1.0, 1.0));
+    // No CLI flag -> the per-model model-settings.json value outranks generation_config.
+    try std.testing.expectEqual(@as(f32, 0.5), resolveSamplingDefault(f32, null, null, 0.5, 1.0, 1.0));
+    try std.testing.expectEqual(@as(u32, 40), resolveSamplingDefault(u32, null, null, 40, 20, 0));
+    // No CLI flag or model setting -> the model's generation_config.json recommendation.
+    try std.testing.expectEqual(@as(u32, 20), resolveSamplingDefault(u32, null, null, null, 20, 0));
     // Nothing anywhere -> hardcoded fallback (pre-existing behavior).
-    try std.testing.expectEqual(@as(f32, 1.0), resolveSamplingDefault(f32, null, null, null, 1.0));
+    try std.testing.expectEqual(@as(f32, 1.0), resolveSamplingDefault(f32, null, null, null, null, 1.0));
     // Explicit request 0 (greedy) must not be treated as omitted.
-    try std.testing.expectEqual(@as(f32, 0.0), resolveSamplingDefault(f32, 0.0, 0.7, 1.0, 1.0));
+    try std.testing.expectEqual(@as(f32, 0.0), resolveSamplingDefault(f32, 0.0, 0.7, 0.5, 1.0, 1.0));
+    // Explicit model-setting 0 is a real value too.
+    try std.testing.expectEqual(@as(f32, 0.0), resolveSamplingDefault(f32, null, null, 0.0, 1.0, 1.0));
+    try std.testing.expectEqual(@as(u32, 0), resolveSamplingDefault(u32, null, null, 0, 20, 0));
 }
 
 test "optSamplingRecJson emits number when present, null when absent" {
@@ -1310,7 +1319,7 @@ test "thinking policy HTTP: Qwen and GLM re-route the missing graded words, MiMo
     try std.testing.expectError(error.EffortRefused, reasoningEffortFromWord("ultra", true, mimo));
 }
 
-test "the sampler values an omitted field gets: launch flag, else the model's generation_config, else the fallback" {
+test "the sampler values an omitted field gets: launch flag, else the per-model setting, else generation_config, else the fallback" {
     const t = std.testing;
     const cfg_slot = &server_state.server_config;
     const saved = .{ cfg_slot.default_temperature, cfg_slot.default_top_p, cfg_slot.default_top_k };
@@ -1326,7 +1335,20 @@ test "the sampler values an omitted field gets: launch flag, else the model's ge
     try t.expectEqual(@as(u32, 0), samplingTopK(&bare, null));
     var tuned = model_mod.ModelConfig{ .gen_temperature = 0.6, .gen_top_p = 0.95, .gen_top_k = 20 };
     try t.expectEqual(@as(f32, 0.6), samplingTemperature(&tuned, null));
+    try t.expectEqual(@as(f32, 0.95), samplingTopP(&tuned, null));
     try t.expectEqual(@as(u32, 20), samplingTopK(&tuned, null));
+    // The per-model setting outranks generation_config but not the CLI flag or the request.
+    tuned.overrides.temperature = 0.4;
+    tuned.overrides.top_p = 0.8;
+    tuned.overrides.top_k = 40;
+    try t.expectEqual(@as(f32, 0.4), samplingTemperature(&tuned, null));
+    try t.expectEqual(@as(f32, 0.8), samplingTopP(&tuned, null));
+    try t.expectEqual(@as(u32, 40), samplingTopK(&tuned, null));
+    // Explicit per-model 0 (greedy / top_k off) is a real value.
+    tuned.overrides.temperature = 0;
+    tuned.overrides.top_k = 0;
+    try t.expectEqual(@as(f32, 0.0), samplingTemperature(&tuned, null));
+    try t.expectEqual(@as(u32, 0), samplingTopK(&tuned, null));
     cfg_slot.default_temperature = 0.3;
     try t.expectEqual(@as(f32, 0.3), samplingTemperature(&tuned, null));
     try t.expectEqual(@as(f32, 0.9), samplingTemperature(&tuned, 0.9));

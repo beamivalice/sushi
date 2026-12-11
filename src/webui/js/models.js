@@ -2,7 +2,7 @@
    SushiModels — Pure Domain Taxonomy, Filtering, Hero & Savebar Helpers
    ============================================================================
    Zero side effects, zero DOM dependency, zero external imports.
-   Organizes 100% of the 24 per-model keys from `src/settings_schema.zig` into
+   Organizes 100% of the 27 per-model keys from `src/settings_schema.zig` into
    6 mutually exclusive domains (`context`, `generation`, `memory`,
    `prompt-cache`, `loop`, `runtime`) for both `admin.js` and pure-Node tests.
    ============================================================================ */
@@ -26,7 +26,7 @@
       id: "generation",
       legacyGroup: null,
       title: "Generation & Thinking",
-      quick: ["mtp", "max_tokens"],
+      quick: ["mtp", "max_tokens", "temperature", "top_p", "top_k"],
       tuning: ["preserve_thinking"],
     },
     {
@@ -207,7 +207,7 @@
   function keyApplyMode(m, key, effectiveText) {
     if (m?.state !== "ready") return "next-load";
     if (m.settings?.[key]?.locked) return "next-load";
-    if (key === "preserve_thinking" || key === "max_tokens" || key === "max_kv_tokens") return "now";
+    if (key === "preserve_thinking" || key === "max_tokens" || key === "max_kv_tokens" || key === "temperature" || key === "top_p" || key === "top_k") return "now";
     if (key === "prefix_cache_mem_gb") return "now";
     if (key === "prefix_cache_disk_gb" && canLiveResizeDiskCache(m)) {
       const t = String(effectiveText ?? "").trim();
