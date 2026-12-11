@@ -359,7 +359,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
                     .cfg = mdl.cfg,
                     .geometry = geom,
                     .n_slabs = n_slabs,
-                    .max_slots = @intCast(@min(@max(admitted_c, 1) + 2, 32)),
+                    .max_slots = @intCast(@min(@max(admitted_c, 1), dsv41_offload.max_slots_cap)),
                     .max_pages = max_pages,
                     .dir = dir,
                     .max_window_rows = @intCast(@max(mdl.servedJoinedRows(), @as(usize, dsv41_config.ring_slack))),

@@ -557,6 +557,29 @@ pub const State = struct {
         return self.offload_slot;
     }
 
+    /// Rolls this state's SSD-offloaded `comp` rows for layer `li` back from `old_used` to `new_used`
+    /// (DSpark verify rejection / restore rewind), releasing offload pages past the new end via
+    /// `Runtime.truncateLayer`. No-ops when nothing shrinks (`new_used >= old_used`: full accepts pay
+    /// zero flush), when the layer is not offload-backed (null runtime/slot, unpacked store, or not a
+    /// KV source), or during dry plan recordings. In Direct-LUT mode an intra-page shrink to a
+    /// non-zero end also skips the truncate: the boundary page stays pinned in `tails`/`page_lut` and
+    /// the next `appendComp` overwrites the rejected sub-rows in place on the GPU stream, so the
+    /// common c=1/c=4 DSpark rejection path pays no `flushEpoch`. Callers run this BEFORE rewinding
+    /// `rows.used` so a failure leaves every layer's `rows.used` untouched for abort/reset handling.
+    pub fn rollbackOffloadComp(self: *State, c: *const cfg_mod.Config, li: usize, old_used: usize, new_used: usize) !void {
+        if (new_used >= old_used) return;
+        const rt = self.offload_rt orelse return;
+        const slot = self.offload_slot orelse return;
+        if (plan_api.session.mode == .dry) return;
+        if (li >= self.layers.len) return;
+        const rows = self.layers[li].comp orelse return;
+        if (rows.pack == null) return;
+        const rps: usize = rt.layout.rows_per_slab;
+        if (rt.direct_lut_enabled and new_used > 0 and (new_used - 1) / rps == (old_used - 1) / rps) return;
+        const ord = dsv41_offload.kvSourceOrdinal(c, li) orelse return;
+        try rt.truncateLayer(slot, ord, new_used);
+    }
+
     /// Allocates `count` heap-owned pass window rings (`extra_rings`) for looped passes `q >= 1` using `self.gpa`.
     /// When `count == 0`, releases any existing extra rings and performs zero allocations.
     pub fn initExtraRings(self: *State, count: usize, cap: usize, width: usize, dt: mlx.mlx_dtype, s: S) !void {
@@ -633,7 +656,10 @@ pub const State = struct {
     /// Resets per-request state fields in place (backbone layers and `extra_rings`), keeping buffer allocations.
     pub fn reset(self: *State) void {
         if (self.offload_slot) |slot| if (self.offload_rt) |rt| {
-            rt.resetSlot(slot) catch {};
+            if (plan_api.session.mode != .dry) {
+                rt.freeSlot(slot);
+                self.offload_slot = null;
+            }
             for (self.layers) |*ls| if (ls.comp) |*r| {
                 r.used = 0;
             };
@@ -1553,6 +1579,15 @@ pub fn restoreEnd(st: *State, c: *const cfg_mod.Config, has_hash: bool, compress
             pend_kv[li] = try headRows(ls.pend_kv_buf.?, open_want, s);
             pend_gate[li] = try headRows(ls.pend_gate_buf.?, open_want, s);
         }
+    }
+    // Offload rewind first (per layer, before any `rows.used` moves): a failure here leaves every
+    // layer's store counts untouched, so the errdefer reset in the caller stays clean. No-op when
+    // `st` is not offload-backed or the restore grows/keeps rows (snapshot restores rewrite via
+    // `writeRowsHost` before this point).
+    for (st.layers, 0..) |*ls, li| {
+        const r = c.ratios[li];
+        const want_rows = if (r > 0) pos / r else 0;
+        if (ls.comp) |rows| try st.rollbackOffloadComp(c, li, rows.used, want_rows);
     }
     for (st.layers, 0..) |*ls, li| {
         const r = c.ratios[li];

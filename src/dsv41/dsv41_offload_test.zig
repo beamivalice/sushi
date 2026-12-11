@@ -9,6 +9,8 @@
 //! 6. `plan.Mode.dry` no-op + governor coexistence (P0 succeeds, P1 yields).
 //! 7. Host snapshot bridge (`readRowsHost` / `writeRowsHost`) round-trip.
 //! 8. Prefill direct-LUT + Split-CB prefill spillover + dryOn host-op guards.
+//! 9. c=4 Direct-LUT -> Split-CB transition, 16-row wide prefill, SSD spillover,
+//!    and mid-slab truncate isolation across slots.
 //!
 //! Bit-exactness note: `qat.unpackPicks` reads row 0 for invalid picks (`t < 0`
 //! or `t == nc` alias), whereas the slab kernel masks invalid picks to zero rows
@@ -601,7 +603,7 @@ test "dsv41_offload: prefill direct-LUT, Split-CB prefill spillover, and dryOn h
         try appendPackedChunked(rt, &sc, slot, pk.codes, pk.scales, n_rows, 56);
 
         // Direct-LUT mode never sub-tiles prefill (full DS4.1 span of 16).
-        try testing.expectEqual(@as(usize, 16), rt.maxPrefillSubSpan(64));
+        try testing.expectEqual(@as(usize, 16), rt.maxPrefillSubSpan(64, n_rows));
 
         const jobs0 = rt.counters().jobs_resolved;
         const hits0 = rt.counters().direct_lut_hits;
@@ -632,9 +634,13 @@ test "dsv41_offload: prefill direct-LUT, Split-CB prefill spillover, and dryOn h
         try rt.flushEpoch();
         _ = rt.manager.flushAll(5000);
         try testing.expect(rt.stats().pwrites > 0);
-        // Split-CB sub-tiling is prefill/pool-budget bounded: prefill_entries=64
-        // at topk=64 admits exactly one query row per sub-span here.
-        try testing.expectEqual(@as(usize, 1), rt.maxPrefillSubSpan(64));
+        // Decoupled caps: prefill_slab_cap=64 bounds unique pages, while
+        // prefill_phys_cap = max(64, 16*64) = 1024 bounds topk elements, so a
+        // 16-row sub-tile fits the phys buffer. But 2400 rows = 43 pages and
+        // the 32-slab pool leaves usable=32-12-2=18 slabs, page_budget =
+        // min(64,18)=18 < 43 pages, so the worst-case page bound
+        // page_budget/64 = 0 -> clamped 1 row per sub-span here.
+        try testing.expectEqual(@as(usize, 1), rt.maxPrefillSubSpan(64, n_rows));
 
         const jobs0 = rt.counters().jobs_resolved;
         const pwrites0 = rt.stats().pwrites;
@@ -743,4 +749,93 @@ test "dsv41_offload: prefill direct-LUT, Split-CB prefill spillover, and dryOn h
         try expectParity(rt, &sc, slot, ca, sa, &base_picks, .{ 2, 2 }, n_rows);
         try testing.expectEqual(@as(u64, 0), rt.counters().worker_errors);
     }
+}
+
+// ── Test 9: c=4 transition + 16-row wide Split-CB prefill + truncate isolation ──
+
+test "dsv41 offload: c=4 multi-slot Direct-LUT to Split-CB transition, 16-row Split-CB prefill, and SSD spillover parity" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer gpuOff(was);
+    const eng_scope = api.enter(mlx.engine.stream());
+    defer eng_scope.end();
+    var sc = Scope.plain(testing.allocator, mlx.engine.stream());
+    defer sc.deinit();
+
+    const dir = try tmpPath(testing.allocator, "t9");
+    defer testing.allocator.free(dir);
+    defer wipeDir(dir);
+    try freshDir(dir);
+
+    var gov: governor_mod.Governor = .{};
+    // Tight pool vs admission (c=4 needs 114 slabs; 120/16KiB): four slots
+    // appending distinct streams exhaust direct-LUT headroom and force the
+    // transition, SSD spill and evictions. Direct-LUT starts ON.
+    const rt = try makeRt(dir, &gov, 120, 4, true, 64);
+    defer rt.destroy();
+
+    const n_rows: usize = 2400; // 43 pages/slot, 172 total vs 120 pool
+    var slots: [4]u8 = undefined;
+    var pks: [4]PackedRows = undefined;
+    var cas: [4]A = undefined;
+    var sas: [4]A = undefined;
+    for (0..4) |s| {
+        slots[s] = try rt.allocSlot();
+        pks[s] = try makePacked(testing.allocator, 0xD541_0900 + @as(u64, @intCast(s)), n_rows);
+        cas[s] = try codesArr(&sc, pks[s].codes, n_rows);
+        sas[s] = try scalesArr(&sc, pks[s].scales, n_rows);
+    }
+    defer for (slots) |sl| rt.freeSlot(sl);
+    defer for (pks) |pk| {
+        testing.allocator.free(pk.codes);
+        testing.allocator.free(pk.scales);
+    };
+
+    // Interleave appends (one page at a time) so the multi-slot headroom check
+    // in appendComp observes pool pressure mid-stream and transitions cleanly.
+    for (0..4) |s| try appendPackedChunked(rt, &sc, slots[s], pks[s].codes, pks[s].scales, n_rows, 56);
+    try testing.expect(rt.counters().direct_to_ssd_transitions >= 1);
+    try rt.flushEpoch();
+    _ = rt.manager.flushAll(5000);
+    try testing.expect(rt.stats().pwrites > 0);
+    try testing.expect(rt.stats().evictions > 0);
+
+    // Wide Split-CB prefill: decoupled phys cap admits 16 rows x topk=64 =
+    // 1024 elems; total_pages(2400)=43 <= page_budget=min(64, usable=
+    // 120-48-2=70)=64, so the span is phys-bounded at 16.
+    try testing.expectEqual(@as(usize, 16), rt.maxPrefillSubSpan(64, n_rows));
+    const preads0 = rt.stats().preads;
+    const wide_picks = [_]i32{ 0, 55, 56, 111, 112, 500, 1000, 1500, 2000, 2300, 2399, -1, @intCast(n_rows), 7, 7, 2399 };
+    // Shape [1,16]: one full 16-row prefill sub-tile in a single job.
+    try expectParityMode(rt, &sc, slots[0], cas[0], sas[0], &wide_picks, .{ 1, 16 }, n_rows, true);
+    try testing.expect(rt.stats().preads > preads0);
+
+    // Bit-exact parity across all 4 slots on the post-transition Split-CB path.
+    const picks = [_]i32{ 0, 55, 56, 111, 112, 500, 1000, 1500, 2000, 2399, -1, @intCast(n_rows) };
+    for (0..4) |s| try expectParity(rt, &sc, slots[s], cas[s], sas[s], &picks, .{ 3, 4 }, n_rows);
+
+    // Mid-slab truncate on slot 2 only (row 118, mid page 2), then fresh rows
+    // from a distinct stream; slots 0, 1, 3 must stay bit-identical.
+    try rt.truncateLayer(slots[2], KV_SRC, 118);
+    const pk_v2 = try makePacked(testing.allocator, 0xD541_0902, 32);
+    defer testing.allocator.free(pk_v2.codes);
+    defer testing.allocator.free(pk_v2.scales);
+    try appendPacked(rt, &sc, slots[2], pk_v2.codes, pk_v2.scales, 32, 118);
+
+    const exp_codes = try testing.allocator.alloc(u8, 150 * CODES_BYTES);
+    defer testing.allocator.free(exp_codes);
+    const exp_scales = try testing.allocator.alloc(u8, 150 * SCALES_BYTES);
+    defer testing.allocator.free(exp_scales);
+    @memcpy(exp_codes[0 .. 118 * CODES_BYTES], pks[2].codes[0 .. 118 * CODES_BYTES]);
+    @memcpy(exp_codes[118 * CODES_BYTES ..], pk_v2.codes);
+    @memcpy(exp_scales[0 .. 118 * SCALES_BYTES], pks[2].scales[0 .. 118 * SCALES_BYTES]);
+    @memcpy(exp_scales[118 * SCALES_BYTES ..], pk_v2.scales);
+    const ca2 = try codesArr(&sc, exp_codes, 150);
+    const sa2 = try scalesArr(&sc, exp_scales, 150);
+    const trunc_picks = [_]i32{ 0, 55, 56, 111, 112, 117, 118, 119, 148, 149, 149, 117 };
+    try expectParity(rt, &sc, slots[2], ca2, sa2, &trunc_picks, .{ 3, 4 }, 150);
+
+    for ([_]usize{ 0, 1, 3 }) |s| try expectParity(rt, &sc, slots[s], cas[s], sas[s], &picks, .{ 3, 4 }, n_rows);
+    try testing.expectEqual(@as(u64, 0), rt.counters().worker_errors);
 }

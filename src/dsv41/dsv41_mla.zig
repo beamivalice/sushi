@@ -1185,13 +1185,13 @@ pub fn attention(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, p0: usiz
             // window can't hold a whole wide span's picks); at or under the sub-span the span goes
             // through `compressedPicks` with `raw_wide = false` so it unpacks via the runtime.
             const off_rt: ?*dsv41_offload.Runtime = if (ly.ratio > 0) st.offload_rt else null;
-            const sub_span: usize = if (off_rt) |rt| rt.maxPrefillSubSpan(c.index_topk) else 0;
+            const clen: usize = if (ly.ratio > 0) (p0 + b) / ly.ratio else 0;
+            const sub_span: usize = if (off_rt) |rt| rt.maxPrefillSubSpan(c.index_topk, clen) else 0;
             if (off_rt != null and ly.ratio > 0 and Ls > sub_span) {
                 const rt = off_rt.?;
                 const src = c.latest(li, Config.isKvSource);
                 const comp = &st.layers[src].comp.?;
                 const pk = comp.pack.?;
-                const clen = (p0 + b) / ly.ratio;
                 // The span's picks are made once over [a, b), then sliced per sub-tile below.
                 try ensureSpanTopk(&ssc, ctx, st, li, h, qr, p0, a, b, sh, si, null, sp_picked);
                 const ord = dsv41_offload.kvSourceOrdinal(c, src) orelse return error.Dsv41OffloadInvalidLayer;

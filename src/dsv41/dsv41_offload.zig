@@ -106,7 +106,10 @@ pub const RuntimeOptions = struct {
     flush_watermark_percent: u8 = 75,
     verify_reads: bool = false,
     max_window_rows: u32 = 16,
-    prefill_entries: u32 = 8192,
+    /// Cap on prefill materialized SLABS (pages staged in `prefill_slab_ext`).
+    /// The phys/topk staging cap derives from `16 * index_topk` in `create`
+    /// (see `prefill_phys_cap`), so this no longer also sizes the i32 buffers.
+    prefill_entries: u32 = 2048,
     keep_unsealed_tails: u8 = default_keep_unsealed_tails,
     w_max: usize = kv_offload.io_engine.default_workers,
     gov: ?*governor_mod.Governor = null,
@@ -196,7 +199,8 @@ pub const Runtime = struct {
     max_slots: u8,
     max_pages: u32,
     max_window_rows: u32,
-    prefill_entries: u32,
+    prefill_slab_cap: u32, // = @max(opts.prefill_entries, 1) (default 2048 slabs = 32 MiB)
+    prefill_phys_cap: u32, // = @max(prefill_slab_cap, 16 * @max(opts.cfg.index_topk, 1)) (32768 i32s = 128 KiB!)
     keep_unsealed_tails: u8,
     register_cooler_hooks: bool,
     lru_headroom_slabs: u32,
@@ -215,7 +219,7 @@ pub const Runtime = struct {
     /// Dedicated single-slot phys slab for prefill windows (not multiplied by `W_INFLIGHT`).
     prefill_phys_ext: *api.ExternalSlab,
     prefill_phys_arr: Arr,
-    /// Dedicated single-slot materialized slab for prefill fetches (`prefill_entries` pages' worth).
+    /// Dedicated single-slot materialized slab for prefill fetches (`prefill_slab_cap` pages' worth).
     prefill_slab_ext: *api.ExternalSlab,
     prefill_slab_arr: Arr,
     /// Persistent `.mapped` GPU->CPU staging rings for `topk_i32` so `scheduleResolve`
@@ -257,6 +261,12 @@ pub const Runtime = struct {
 
     /// Seq of the in-flight prefill staged job (0 = idle); guards `drainPrefillWindow`.
     prefill_retain_seq: u64 = 0,
+    /// Last prefill job seq using the single-slot `prefill_*_ext` buffers (0 = none).
+    /// `prefill_retain_seq` alone is cleared by `drainPrefillWindow` *before* the GPU
+    /// unpack CB consuming the staged pages is guaranteed retired, so the next prefill
+    /// `scheduleResolve` must still `waitReady(last_prefill_seq)` before overwriting
+    /// `prefill_phys_ext`/`prefill_slab_ext` at offset 0 (PR #848 `last_prefill_seq` port).
+    last_prefill_seq: u64 = 0,
 
     /// Worker-exclusive scratch (zero heap allocs after create).
     dedup_pages: []u32,
@@ -286,6 +296,15 @@ pub const Runtime = struct {
 
     fn io() std.Io {
         return std.Io.Threaded.global_single_threaded.io();
+    }
+
+    /// Number of currently allocated request slots (at least 1 for headroom math).
+    fn activeSlotCount(self: *const Runtime) u32 {
+        var n: u32 = 0;
+        for (self.slot_free[0..self.max_slots]) |free| {
+            if (!free) n += 1;
+        }
+        return @max(n, 1);
     }
 
     fn lutIndex(self: *const Runtime, req_slot: u8, kv_src_ord: u8, page: u32) usize {
@@ -318,9 +337,30 @@ pub const Runtime = struct {
         _ = need_rows;
         const max_window_rows: u32 = @max(opts.max_window_rows, 1);
         const phys_per_window: u32 = max_window_rows * @max(opts.cfg.index_topk, 1);
-        const prefill_entries: u32 = @max(opts.prefill_entries, 1);
-        const max_elems: u32 = @max(phys_per_window, prefill_entries);
+        // Decoupled prefill caps (16x wider Split-CB sub-tiles at zero extra slab RAM):
+        // - `prefill_slab_cap` bounds unique PAGES staged in `prefill_slab_ext`
+        //   (16 KiB each) and the Manager's fetch batch. It is the ONLY cap the
+        //   slab buffer needs: a wide sub-tile's picks touch at most
+        //   `total_pages(nc)` distinct pages, and `maxPrefillSubSpan` widens only
+        //   while that stays within the pool-usable slab budget.
+        // - `prefill_phys_cap` bounds topk ELEMENTS (4 B i32s) per prefill job:
+        //   16 query rows * `index_topk` picks. Coupled sizing forced
+        //   `prefill_entries/topk` = 1 row/job; decoupling admits 16 rows/job.
+        const prefill_slab_cap: u32 = @max(opts.prefill_entries, 1);
+        const prefill_phys_cap: u32 = @max(prefill_slab_cap, @as(u32, 16) * @max(opts.cfg.index_topk, 1));
+        const max_elems: u32 = @max(phys_per_window, prefill_phys_cap);
+        // Manager fetch scratch (`reqs`/`miss_*`/ring pins) holds UNIQUE PAGES only:
+        // decode pages <= `max_unique_pages_per_window`, prefill pages <=
+        // `prefill_slab_cap` (`resolveJob` guards the latter before fetching).
+        // Never size it by `prefill_phys_cap` (32768) -- unique pages never reach it.
+        const manager_max_fetch: u32 = @max(opts.geometry.max_unique_pages_per_window, @max(prefill_slab_cap, 1));
+        // Worker scratch: unique ROWS (`dedup_pages`, `dedup_phys`, `upage_rowidx`)
+        // can reach `max_elems` = `prefill_phys_cap` on a 16-row sub-tile, while
+        // unique PAGES (`upage_list`, `upage_phys`) stay <= pages bound. Sizing
+        // every parallel array (and the dedup hash table) from `max_fetch =
+        // @max(max_unique_pages_per_window, max_elems)` guarantees zero overflow.
         const max_fetch: u32 = @max(opts.geometry.max_unique_pages_per_window, max_elems);
+        const dedup_cap: u32 = @max(max_fetch, prefill_phys_cap);
 
         const pool_bytes: usize = @as(usize, opts.n_slabs) * @as(usize, opts.geometry.page_bytes);
         const slab_pool_ext = try api.allocExternalSlab(pool_bytes);
@@ -343,17 +383,17 @@ pub const Runtime = struct {
         const phys_arr_template = try api.wrapExternalSlab(phys_ext, 0, &.{ ci(phys_per_window) }, .int32);
         errdefer api.free(phys_arr_template);
 
-        const prefill_phys_bytes: usize = @as(usize, prefill_entries) * @sizeOf(i32);
+        const prefill_phys_bytes: usize = @as(usize, prefill_phys_cap) * @sizeOf(i32);
         const prefill_phys_ext = try api.allocExternalSlab(@max(prefill_phys_bytes, 4096));
         errdefer api.freeExternalSlab(prefill_phys_ext);
         @memset(prefill_phys_ext.bytes(), 0xFF);
-        const prefill_phys_arr = try api.wrapExternalSlab(prefill_phys_ext, 0, &.{ ci(prefill_entries) }, .int32);
+        const prefill_phys_arr = try api.wrapExternalSlab(prefill_phys_ext, 0, &.{ ci(prefill_phys_cap) }, .int32);
         errdefer api.free(prefill_phys_arr);
 
-        const prefill_slab_bytes: usize = @as(usize, prefill_entries) * @as(usize, opts.geometry.page_bytes);
+        const prefill_slab_bytes: usize = @as(usize, prefill_slab_cap) * @as(usize, opts.geometry.page_bytes);
         const prefill_slab_ext = try api.allocExternalSlab(@max(prefill_slab_bytes, 4096));
         errdefer api.freeExternalSlab(prefill_slab_ext);
-        const prefill_slab_arr = try api.wrapExternalSlab(prefill_slab_ext, 0, &.{ ci(prefill_entries), ci(opts.geometry.page_bytes) }, .uint8);
+        const prefill_slab_arr = try api.wrapExternalSlab(prefill_slab_ext, 0, &.{ ci(prefill_slab_cap), ci(opts.geometry.page_bytes) }, .uint8);
         errdefer api.free(prefill_slab_arr);
 
         const topk_stage_ext = try api.allocExternalSlab(@max(phys_bytes, 4096));
@@ -374,7 +414,7 @@ pub const Runtime = struct {
             .lru_headroom_slabs = opts.lru_headroom_slabs,
             .flush_watermark_percent = opts.flush_watermark_percent,
             .verify_reads = opts.verify_reads,
-            .max_fetch = max_fetch,
+            .max_fetch = manager_max_fetch,
             .gov = gov,
             .backing = slab_pool_ext.alignedBytes(),
         });
@@ -398,20 +438,20 @@ pub const Runtime = struct {
             @memset(ls.prev_pages, 0);
         }
 
-        const dedup_pages = try gpa.alloc(u32, max_fetch);
+        const dedup_pages = try gpa.alloc(u32, dedup_cap);
         errdefer gpa.free(dedup_pages);
-        const dedup_phys = try gpa.alloc(SlabId, max_fetch);
+        const dedup_phys = try gpa.alloc(SlabId, dedup_cap);
         errdefer gpa.free(dedup_phys);
         const dedup_remap = try gpa.alloc(i32, max_elems);
         errdefer gpa.free(dedup_remap);
-        const upage_list = try gpa.alloc(u32, max_fetch);
+        const upage_list = try gpa.alloc(u32, dedup_cap);
         errdefer gpa.free(upage_list);
-        const upage_phys = try gpa.alloc(SlabId, max_fetch);
+        const upage_phys = try gpa.alloc(SlabId, dedup_cap);
         errdefer gpa.free(upage_phys);
-        const upage_rowidx = try gpa.alloc(u32, max_fetch);
+        const upage_rowidx = try gpa.alloc(u32, dedup_cap);
         errdefer gpa.free(upage_rowidx);
         var ht_cap: usize = 64;
-        while (ht_cap < @as(usize, max_fetch) * 2) ht_cap *= 2;
+        while (ht_cap < @as(usize, dedup_cap) * 2) ht_cap *= 2;
         const dedup_ht_keys = try gpa.alloc(u32, ht_cap);
         errdefer gpa.free(dedup_ht_keys);
         const dedup_ht_vals = try gpa.alloc(u32, ht_cap);
@@ -419,7 +459,7 @@ pub const Runtime = struct {
         const dedup_ht_gen = try gpa.alloc(u32, ht_cap);
         errdefer gpa.free(dedup_ht_gen);
         @memset(dedup_ht_gen, 0);
-        const predict_scratch = try gpa.alloc(u32, @min(@as(usize, prev_cap) * 2, @as(usize, max_fetch) + 2));
+        const predict_scratch = try gpa.alloc(u32, @min(@as(usize, prev_cap) * 2, @as(usize, manager_max_fetch) + 2));
         errdefer gpa.free(predict_scratch);
 
         const self = try gpa.create(Runtime);
@@ -434,7 +474,8 @@ pub const Runtime = struct {
             .max_slots = opts.max_slots,
             .max_pages = opts.max_pages,
             .max_window_rows = max_window_rows,
-            .prefill_entries = prefill_entries,
+            .prefill_slab_cap = prefill_slab_cap,
+            .prefill_phys_cap = prefill_phys_cap,
             .keep_unsealed_tails = opts.keep_unsealed_tails,
             .register_cooler_hooks = opts.register_cooler_hooks,
             .lru_headroom_slabs = opts.lru_headroom_slabs,
@@ -490,6 +531,8 @@ pub const Runtime = struct {
 
     fn deinit(self: *Runtime) void {
         if (self.register_cooler_hooks) {
+            // Refcounted (PR #848): clearing the abort hook / kv_offload flag here must
+            // not disarm a co-live runtime (e.g. a second model still serving requests).
             api.setExternalEventAbort(null);
             api.setKvOffloadActive(false);
         }
@@ -505,13 +548,16 @@ pub const Runtime = struct {
         api.free(self.phys_arr_template);
         api.free(self.prefill_phys_arr);
         api.free(self.prefill_slab_arr);
-        api.freeExternalSlab(self.prefill_slab_ext);
-        api.freeExternalSlab(self.prefill_topk_stage_ext);
-        api.freeExternalSlab(self.topk_stage_ext);
-        api.freeExternalSlab(self.prefill_phys_ext);
-        api.freeExternalSlab(self.phys_ext);
-        api.freeExternalSlab(self.page_lut_ext);
-        api.freeExternalSlab(self.slab_pool_ext);
+        // PR #848 batch teardown: one sync above covers the whole batch (no per-slab
+        // `syncState` stalls); a single trailing sync guards the last frees.
+        api.freeExternalSlabNoSync(self.prefill_slab_ext);
+        api.freeExternalSlabNoSync(self.prefill_topk_stage_ext);
+        api.freeExternalSlabNoSync(self.topk_stage_ext);
+        api.freeExternalSlabNoSync(self.prefill_phys_ext);
+        api.freeExternalSlabNoSync(self.phys_ext);
+        api.freeExternalSlabNoSync(self.page_lut_ext);
+        api.freeExternalSlabNoSync(self.slab_pool_ext);
+        api.synchronize(api.stream()) catch {};
         const gpa = self.gpa;
         for (self.layers) |*ls| if (ls.prev_pages.len != 0) gpa.free(ls.prev_pages);
         gpa.free(self.layers);
@@ -687,7 +733,14 @@ pub const Runtime = struct {
                 .clock = .awake,
             } }) catch {};
         }
+        // Release every pending deferred seal (per slot) BEFORE `manager.abort()`
+        // nulls the ring: seal/release on a poisoned/aborted ring would assert or
+        // live-lock, and stale seals must never survive into the restarted epoch.
+        for (0..@as(usize, self.max_slots)) |slot| {
+            self.flushDeferredSealsForSlot(@intCast(slot), null, true);
+        }
         self.manager.abort();
+        self.last_prefill_seq = 0;
         self.prefill_retain_seq = 0;
         const base_seq = @max(self.next_seq, self.ev_gpu_step.signaledValue()) + 1;
         self.ev_gpu_step.setSignaledValue(base_seq);
@@ -827,16 +880,25 @@ pub const Runtime = struct {
     /// After this `canDirectLut` is false and reads use Split-CB SSD resolution.
     pub fn transitionDirectToSsd(self: *Runtime) void {
         if (!self.direct_lut_enabled) return;
-        self.direct_lut_enabled = false;
-        _ = self.direct_to_ssd_transitions.fetchAdd(1, .acq_rel);
+        // Flip-after-sync: keep `direct_lut_enabled` true (and the page LUT intact)
+        // until the GPU queue is drained, so no in-flight Direct-LUT kernel can read
+        // a cleared LUT. Only then seal tails, clear LUT entries and flip the flag.
         self.flushEpoch() catch {};
         self.flushAllDeferredSeals();
         const keep: u32 = self.keep_unsealed_tails;
         for (0..@as(usize, self.max_slots)) |slot| {
-            if (self.slot_free[slot]) continue;
+            const slot_u8: u8 = @intCast(slot);
             for (0..@as(usize, self.n_kv_sources)) |k| {
                 const ord: u8 = @intCast(k);
-                const ls = self.layerState(@intCast(slot), ord);
+                const ls = self.layerState(slot_u8, ord);
+                // Clear LUT entries for ALL slots (incl. free ones with stale state).
+                const lut = self.lutBase(slot_u8, ord);
+                const all_lut: [*]i32 = @ptrCast(@alignCast(self.page_lut_ext.ptr));
+                @memset(all_lut[lut..][0..self.max_pages], -1);
+                if (self.slot_free[slot]) {
+                    ls.direct_unsealed_hi = 0;
+                    continue;
+                }
                 if (ls.direct_unsealed_hi == 0 and ls.tails.len == 0) continue;
                 const seal_below: u32 = if (ls.direct_unsealed_hi > keep) ls.direct_unsealed_hi - keep else 0;
                 var i: usize = 0;
@@ -853,6 +915,8 @@ pub const Runtime = struct {
                 ls.direct_unsealed_hi = 0;
             }
         }
+        self.direct_lut_enabled = false;
+        _ = self.direct_to_ssd_transitions.fetchAdd(1, .acq_rel);
     }
 
     /// Flushes deferred seals (caller synced GPU first) so host reads see every appended page.
@@ -907,7 +971,12 @@ pub const Runtime = struct {
                 if (ls.tails.find(pp) == null) need_new += 1;
             }
             const stats_now = self.manager.stats();
-            const window_slabs: u64 = @as(u64, self.geometry.max_unique_pages_per_window) * @as(u64, self.geometry.max_pinned_windows);
+            // Multi-slot headroom: reserve window pins for EVERY active concurrent
+            // slot, so a c=4 pool transitions Direct-LUT -> Split-CB cleanly
+            // (sealing tails while slabs remain for all slots' windows) instead
+            // of starving late slots mid-append.
+            const active_slots: u64 = @max(@as(u64, self.activeSlotCount()), 1);
+            const window_slabs: u64 = active_slots * @as(u64, self.geometry.max_unique_pages_per_window) * @as(u64, self.geometry.max_pinned_windows);
             const headroom: u64 = @as(u64, need_new) + window_slabs + @as(u64, self.lru_headroom_slabs);
             if (self.direct_lut_enabled) {
                 if (@as(u64, stats_now.free_slabs) <= headroom) self.transitionDirectToSsd();
@@ -1016,16 +1085,23 @@ pub const Runtime = struct {
         return true;
     }
 
-    pub fn maxPrefillSubSpan(self: *const Runtime, topk: usize) usize {
-        // `prefill_entries` counts max `topk` entries per sub-tile (NOT pages), so the
-        // prefill slab/phys budget admits `prefill_entries / topk` query rows per sub-span.
-        const k = @max(topk, 1);
-        const by_prefill = @max(self.prefill_entries / k, 1);
+    /// Widest Split-CB prefill sub-span (query rows/job, <= 16). The phys budget
+    /// admits `prefill_phys_cap/topk` rows; pages touched cannot exceed
+    /// `total_pages(nc)`, so when the whole compressed context fits the usable
+    /// slab budget (`min(prefill_slab_cap, usable)`) the span is phys-bounded
+    /// (16 rows) -- otherwise it is additionally page-bounded by `page_budget/k`
+    /// (worst case: every pick lands on a distinct page).
+    pub fn maxPrefillSubSpan(self: *const Runtime, topk: usize, nc: usize) usize {
         if (self.direct_lut_enabled) return 16;
+        const k = @max(topk, 1);
+        const by_phys = @max(@as(usize, self.prefill_phys_cap) / k, 1);
+        const total_pages: usize = if (nc == 0) 1 else (nc + self.layout.rows_per_slab - 1) / self.layout.rows_per_slab;
         const tails = self.geometry.activeTailSlabs(self.max_slots);
         const usable: usize = @intCast(self.n_slabs -| @as(u32, @intCast(@min(tails, self.n_slabs))) -| self.lru_headroom_slabs);
-        const by_pool = @max(usable / k, 1);
-        return @min(@min(by_prefill, by_pool), 16);
+        const page_budget: usize = @min(@as(usize, self.prefill_slab_cap), usable);
+        if (total_pages <= page_budget) return @min(by_phys, 16);
+        const by_pages = @max(page_budget / k, 1);
+        return @min(@min(by_phys, by_pages), 16);
     }
 
     // ── Unpack path ─────────────────────────────────────────────────────────────────────────────
@@ -1087,7 +1163,7 @@ pub const Runtime = struct {
         //   [3] meta: 10 int32 (see `dsv41_unpack_picks_slab.metal`).
         const use_prefill_pool = !direct and is_prefill;
         const pool_arg = if (use_prefill_pool) self.prefill_slab_arr else self.slab_pool_arr;
-        const pool_slabs: u32 = if (use_prefill_pool) self.prefill_entries else self.n_slabs;
+        const pool_slabs: u32 = if (use_prefill_pool) self.prefill_slab_cap else self.n_slabs;
         const use_lut: i32 = if (direct) 1 else 0;
         const lut_off: i32 = if (direct) @intCast(self.lutBase(req_slot, kv_src_ord)) else 0;
         const meta_v = [_]i32{
@@ -1136,12 +1212,14 @@ pub const Runtime = struct {
         if (self.poisoned.load(.acquire)) return error.Poisoned;
         _ = sc;
         const n: usize = mlx.mlx_array_size(topk_i32);
-        const elems: u32 = @intCast(n);
         const topk_shape = mlx.getShape(topk_i32);
 
         const use_prefill = is_prefill;
-        const cap: u32 = if (use_prefill) self.prefill_entries else self.phys_per_window;
-        if (elems > cap) return error.TooManyPhys;
+        const cap: u32 = if (use_prefill) self.prefill_phys_cap else self.phys_per_window;
+        // Checked cast: validate `n <= cap` BEFORE `@intCast(n)` to u32 so an oversized
+        // `n` returns `error.TooManyPhys` instead of panicking in ReleaseSafe.
+        if (n > cap) return error.TooManyPhys;
+        const elems: u32 = @intCast(n);
 
         var job: QueuedJob = .{
             .req_slot = req_slot,
@@ -1162,6 +1240,10 @@ pub const Runtime = struct {
             win_slot = ws;
             win_idx = ws.index;
         }
+
+        // 1b. Prefill reuses the single-slot `prefill_*_ext` buffers at offset 0: the prior
+        //     prefill job must be fully resolved (CPU-ready) before staging overwrites them.
+        if (use_prefill and self.last_prefill_seq != 0) try self.waitReady(self.last_prefill_seq);
 
         // 2. Stage `topk_i32` into the persistent `.mapped` staging slab on GPU (ephemeral
         //    wrapper freed immediately -> zero arena retains, no `PlanEscape` across
@@ -1194,7 +1276,10 @@ pub const Runtime = struct {
         out.seq = seq;
         out.win_idx = win_idx;
 
-        if (use_prefill) self.prefill_retain_seq = seq;
+        if (use_prefill) {
+            self.prefill_retain_seq = seq;
+            self.last_prefill_seq = seq;
+        }
 
         try self.enqueueJob(job);
         try api.encodeExternalSignal(self.ev_gpu_step, seq);
@@ -1202,15 +1287,17 @@ pub const Runtime = struct {
     }
 
     pub fn waitReady(self: *Runtime, seq: u64) !void {
+        if (self.poisoned.load(.acquire)) return error.Poisoned;
         if (api.core_mod.dryOn() or seq == 0) return;
         try api.flushEncoderAndWaitEvent(self.ev_cpu_ready, seq);
+        if (self.poisoned.load(.acquire)) return error.Poisoned;
     }
 
     pub fn flushEpoch(self: *Runtime) !void {
         if (api.core_mod.dryOn()) return;
         if (self.poisoned.load(.acquire)) {
-            try api.synchronize(api.stream());
-            return;
+            api.synchronize(api.stream()) catch {};
+            return error.Poisoned;
         }
         const seq = self.next_seq + 1;
         try self.enqueueJob(.{ .seq = seq, .drain_only = true });
@@ -1229,6 +1316,7 @@ pub const Runtime = struct {
                 .clock = .awake,
             } }) catch {};
         }
+        if (self.poisoned.load(.acquire)) return error.Poisoned;
         if (self.worker_errors.load(.acquire) != 0) return error.Dsv41OffloadWorkerError;
     }
 
@@ -1297,6 +1385,10 @@ pub const Runtime = struct {
 
         var ok = true;
         self.resolveJob(job) catch {
+            // Poison BEFORE signaling CPU-ready so `waitReady`/`flushEpoch` never
+            // consume garbage phys buffers silently on a failed resolve.
+            self.poisoned.store(true, .release);
+            self.manager.poison();
             _ = self.worker_errors.fetchAdd(1, .acq_rel);
             ok = false;
         };
@@ -1409,7 +1501,7 @@ pub const Runtime = struct {
                 }
             }
         }
-        if (job.use_prefill_slab and n_pages > self.prefill_entries) return error.TooManyMisses;
+        if (job.use_prefill_slab and n_pages > self.prefill_slab_cap) return error.TooManyMisses;
 
         // 3. Fetch compact pages (prefill: stage into dedicated slab; decode: pool + pins).
         if (job.use_prefill_slab) {
@@ -1506,28 +1598,49 @@ pub const Runtime = struct {
             }
         }
 
-        // Invalidate manager pages > last_page and clear their LUT entries.
-        _ = try self.manager.truncateLayer(req_slot, kv_src_ord, last_page + 1);
+        const need_hydrate = (rem != 0 and ls.tails.find(last_page) == null);
+
+        // Partial boundary page not currently pinned: hydrate BEFORE
+        // manager.truncateLayer drops it, so hydrateBoundary can read
+        // last_page from pool or disk first.
+        var hydrated_buf: ?[]u8 = null;
+        defer if (hydrated_buf) |b| self.gpa.free(b);
+        if (need_hydrate) {
+            const tmp = try self.gpa.alloc(u8, self.geometry.page_bytes);
+            const h = self.manager.hydrateBoundary(req_slot, kv_src_ord, last_page, tmp) catch |e| {
+                self.gpa.free(tmp);
+                return e;
+            };
+            if (h != .absent) {
+                hydrated_buf = tmp;
+            } else {
+                self.gpa.free(tmp);
+            }
+        }
+
+        // Invalidate manager pages >= trunc_from and clear their LUT
+        // entries. When need_hydrate, trunc_from == last_page cleanly
+        // unhashes any old resident/dirty copy of last_page (and drops
+        // it from delta) BEFORE allocTail inserts a fresh tail.
+        const trunc_from: u32 = if (need_hydrate) last_page else last_page + 1;
+        _ = try self.manager.truncateLayer(req_slot, kv_src_ord, trunc_from);
         var pg: u32 = last_page + 1;
         while (pg < self.max_pages) : (pg += 1) {
             all_lut[lut + pg] = -1;
         }
-        ls.direct_unsealed_hi = @min(ls.direct_unsealed_hi, last_page + 1);
+        if (need_hydrate) {
+            all_lut[lut + last_page] = -1;
+        }
+        ls.direct_unsealed_hi = @min(ls.direct_unsealed_hi, trunc_from);
 
-        // Partial boundary page not currently pinned: hydrate BEFORE allocTail.
-        if (rem != 0 and ls.tails.find(last_page) == null) {
-            const tmp = try self.gpa.alloc(u8, self.geometry.page_bytes);
-            defer self.gpa.free(tmp);
-            const h = try self.manager.hydrateBoundary(req_slot, kv_src_ord, last_page, tmp);
-            if (h != .absent) {
-                const slab = try self.manager.allocTail(req_slot, kv_src_ord, last_page);
-                errdefer self.manager.releaseTail(slab);
-                @memcpy(self.manager.pool.slabBytes(slab), tmp);
-                try ls.tails.append(.{ .page_id = last_page, .slab = slab, .mode = if (self.direct_lut_enabled) .pinned_direct else .sealed_file });
-                if (self.direct_lut_enabled) {
-                    all_lut[lut + last_page] = @intCast(slab);
-                    ls.direct_unsealed_hi = @max(ls.direct_unsealed_hi, last_page + 1);
-                }
+        if (hydrated_buf) |tmp| {
+            const slab = try self.manager.allocTail(req_slot, kv_src_ord, last_page);
+            errdefer self.manager.releaseTail(slab);
+            @memcpy(self.manager.pool.slabBytes(slab), tmp);
+            try ls.tails.append(.{ .page_id = last_page, .slab = slab, .mode = if (self.direct_lut_enabled) .pinned_direct else .sealed_file });
+            if (self.direct_lut_enabled) {
+                all_lut[lut + last_page] = @intCast(slab);
+                ls.direct_unsealed_hi = @max(ls.direct_unsealed_hi, last_page + 1);
             }
         }
 
