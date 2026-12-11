@@ -104,9 +104,11 @@ fn qsaSelectFcFilter(targs: []const custom.RuntimeTarg) bool {
     return tgs >= 32 and tgs <= 1024 and @rem(tgs, 32) == 0 and k >= 1;
 }
 
-fn qsaScoreFcFilter(targs: []const custom.RuntimeTarg) bool {
-    const nsg = findIntTarg(targs, "NSGVAL") orelse return false;
-    const useh4 = findIntTarg(targs, "USEH4VAL") orelse return false;
+/// Compile-time filter for `sushi_qsa_score`: base layout uses 4 simdgroups, h4 uses 8.
+fn qsaScoreFilter(vals: []const custom.CtVal) bool {
+    // vals: [NSGVAL, USEH4VAL, KDIMVAL, SLABVAL]
+    const nsg = vals[0].int;
+    const useh4 = vals[1].int;
     return (nsg == 4 and useh4 == 0) or (nsg == 8 and useh4 == 1);
 }
 
@@ -682,13 +684,14 @@ pub const specs: []const KernelSpec = &.{
         },
         .outputs = &.{.{ .name = "OUT", .ty = fix(.float32) }},
         .params = &.{
-            .{ .name = "NSGVAL", .kind = .fc_int, .ints = &.{ 4, 8 } },
-            .{ .name = "USEH4VAL", .kind = .fc_int, .ints = &.{ 0, 1 } },
+            // Compile-time: NSG sizes the cooperative matmul2d's simdgroup count and USEH4 its
+            // row tile, both of which are constexpr in the kernel.
+            .{ .name = "NSGVAL", .kind = .ct_int, .ints = &.{ 4, 8 } },
+            .{ .name = "USEH4VAL", .kind = .ct_int, .ints = &.{ 0, 1 } },
             .{ .name = "KDIMVAL", .kind = .ct_int, .ints = &.{ 128, 256 } },
             .{ .name = "SLABVAL", .kind = .ct_int, .ints = &.{qsel.QSA_SCORE_SLAB_BLOCKS} },
-            .{ .name = "TSTRIDEVAL", .kind = .ct_int, .ints = &.{qsel.QSA_SCORE_TILE_STRIDE} },
         },
-        .fc_filter = qsaScoreFcFilter,
+        .filter = qsaScoreFilter,
     },
     .{
         .name = "sushi_qsa_score_simd",
@@ -862,6 +865,8 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "NSG", .kind = .ignored },
             .{ .name = "BK", .kind = .ignored },
             .{ .name = "RATIO", .kind = .ignored },
+            // The 16-row tile holds two queries of 8 heads (GQA 8) instead of leaving rows 8..15 idle.
+            .{ .name = "PAIR", .kind = .ct_bool, .bools = &.{ false, true } },
         },
     },
     .{

@@ -71,6 +71,9 @@ const gatherQsa256 = qwen4_qsa_gather.gatherQsa256;
 const gatherQsa256Packed = qwen4_qsa_gather.gatherQsa256Packed;
 const qsaNaxEnabled = qwen4_qsa_gather.qsaNaxEnabled;
 const qsaNaxAssertNoWorseThanStock = qwen4_qsa_gather.qsaNaxAssertNoWorseThanStock;
+const qsaNaxPaired = qwen4_qsa_gather.qsaNaxPaired;
+const qsaGatherGroups = qwen4_qsa_gather.qsaGatherGroups;
+const qsaNaxTgBytes = qwen4_qsa_gather.qsaNaxTgBytes;
 const attn256SliceLastDim = qwen4_qsa_gather.attn256SliceLastDim;
 const attn256Contiguous = qwen4_qsa_gather.attn256Contiguous;
 const attn256ReferenceRows = qwen4_qsa_gather.attn256ReferenceRows;
@@ -736,6 +739,129 @@ test "gatherQsa256 NAX: online softmax rescale across 32-key tiles vs f32 gather
     defer _ = mlx.mlx_array_free(k);
     const scale: f32 = 1.0 / 16.0;
     try qsaNaxAssertNoWorseThanStock(s, q, k, v, scale, fx.blocks, 4, 4.9e-4);
+}
+
+test "gatherQsa256 NAX: a GQA-8 tile pairs two adjacent queries (odd counts, 8k keys) and GQA-12 does not" {
+    try mlx.requireGpu();
+    if (!verifyQmmNaxAvailable()) return error.SkipZigTest;
+    if (!qsaNaxOsOk()) return error.SkipZigTest;
+    qwen4_qsa_gather.qsa_nax_override = true;
+    defer qwen4_qsa_gather.qsa_nax_override = null;
+    if (!qsaNaxEnabled()) return error.SkipZigTest;
+
+    // The launch geometry: GQA 8 pairs, GQA 12 keeps one query a threadgroup.
+    try testing.expect(qsaNaxPaired(8, 512, false));
+    try testing.expect(!qsaNaxPaired(8, 512, true));
+    try testing.expect(!qsaNaxPaired(12, 512, false));
+    try testing.expectEqual(@as(c_int, 21), qsaGatherGroups(41, true));
+    try testing.expectEqual(@as(c_int, 41), qsaGatherGroups(41, false));
+    try testing.expectEqual(@as(usize, 2 * 8 * 32 * 4), qsaNaxTgBytes(false));
+    try testing.expect(qsaNaxTgBytes(true) > qsaNaxTgBytes(false));
+
+    const s = mlx.gpuStream();
+    qwen4_qsa_gather.qsa_gather_override = true;
+    defer qwen4_qsa_gather.qsa_gather_override = null;
+    var prng = std.Random.DefaultPrng.init(0x8a8a);
+    const rnd = prng.random();
+    const kb: c_int = 512;
+    // 41 rows: the last tile holds one query (its row 8..15 half has no second query). 16 and 17 rows
+    // cross the 16-row tile boundary; 17/17 exercises complete==0 and ntail in {1,2,3}; 8192 keys deep selection.
+    for ([_][3]c_int{ .{ 17, 17, 16 }, .{ 41, 101, 16 }, .{ 16, 2153, 16 }, .{ 17, 8192, 16 } }) |dims| {
+        const qL = dims[0];
+        const kL = dims[1];
+        const hq = dims[2];
+        const q = try attn256RandBf16(rnd, &[_]c_int{ 1, hq, qL, 256 }, s);
+        defer _ = mlx.mlx_array_free(q);
+        const k = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, kL, 256 }, s);
+        defer _ = mlx.mlx_array_free(k);
+        const v = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, kL, 256 }, s);
+        defer _ = mlx.mlx_array_free(v);
+        var fx = try QsaBlockFixture.build(rnd, qL, kL, kb, 4);
+        defer fx.deinit();
+        try qsaNaxAssertNoWorseThanStock(s, q, k, v, 1.0 / 16.0, fx.blocks, 4, 4.9e-4);
+        try testing.expect(qwen4_qsa_gather.qsa_gather_used_nax);
+        try testing.expect(qwen4_qsa_gather.qsa_gather_used_pair);
+    }
+
+    // Completely disjoint adjacent block lists in PAIR mode (row 0 picks blocks 0..7, row 1 picks 8..15,
+    // so step 0 is all -INFINITY for row 1 and step 1 is all -INFINITY for row 0).
+    {
+        const qL: c_int = 17;
+        const kL: c_int = 256;
+        const kb_d: c_int = 8;
+        const q = try attn256RandBf16(rnd, &[_]c_int{ 1, 16, qL, 256 }, s);
+        defer _ = mlx.mlx_array_free(q);
+        const k = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, kL, 256 }, s);
+        defer _ = mlx.mlx_array_free(k);
+        const v = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, kL, 256 }, s);
+        defer _ = mlx.mlx_array_free(v);
+        var bhost: [17 * 8]i32 = undefined;
+        for (0..17) |r| {
+            const base: i32 = if ((r & 1) == 0) 0 else 8;
+            for (0..8) |j| bhost[r * 8 + j] = base + @as(i32, @intCast(j));
+        }
+        const blks = try mlx.newData(&bhost, &[_]c_int{ 1, qL, kb_d }, .int32);
+        defer _ = mlx.mlx_array_free(blks);
+        try qsaNaxAssertNoWorseThanStock(s, q, k, v, 1.0 / 16.0, blks, 4, 4.9e-4);
+        try testing.expect(qwen4_qsa_gather.qsa_gather_used_nax);
+        try testing.expect(qwen4_qsa_gather.qsa_gather_used_pair);
+    }
+
+    // GQA 12 (Flash-Next 24/2) and GQA 16 (32/2) do not pair and match stock/f32 reference.
+    for ([_]c_int{ 24, 32 }) |hq| {
+        const qL24: c_int = 41;
+        const kL24: c_int = 2153;
+        const q24 = try attn256RandBf16(rnd, &[_]c_int{ 1, hq, qL24, 256 }, s);
+        defer _ = mlx.mlx_array_free(q24);
+        const k24 = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, kL24, 256 }, s);
+        defer _ = mlx.mlx_array_free(k24);
+        const v24 = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, kL24, 256 }, s);
+        defer _ = mlx.mlx_array_free(v24);
+        var fx24 = try QsaBlockFixture.build(rnd, qL24, kL24, kb, 4);
+        defer fx24.deinit();
+        try qsaNaxAssertNoWorseThanStock(s, q24, k24, v24, 1.0 / 16.0, fx24.blocks, 4, 4.9e-4);
+        try testing.expect(qwen4_qsa_gather.qsa_gather_used_nax);
+        try testing.expect(!qwen4_qsa_gather.qsa_gather_used_pair);
+    }
+}
+
+test "qsaScoreFusedDispatch NAX: partial slabs and odd row counts bit-equal to composed across KDIM 128 and 256" {
+    try mlx.requireGpu();
+    if (!verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const qsel = @import("qwen4_qsa_select.zig");
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0x5C04);
+    const rnd = prng.random();
+    const strides3 = [_]c_int{ 1, 1, 1 };
+    const strides4 = [_]c_int{ 1, 1, 1, 1 };
+    for ([_]c_int{ 128, 256 }) |kdim| {
+        // Compute the NAX-backed composed reference once at full width (129x701) so slicing stays on
+        // MLX's NAX matmul path even at tiny rows=1 / nb=1 where standalone matmul uses scalar GEMV.
+        const q_full = try attn256RandBf16(rnd, &[_]c_int{ 1, 4, 129, kdim }, s);
+        defer _ = mlx.mlx_array_free(q_full);
+        const pool_full = try attn256RandBf16(rnd, &[_]c_int{ 1, 701, kdim }, s);
+        defer _ = mlx.mlx_array_free(pool_full);
+        const k32t_full = try qsel.qsaScoreK32tFromPooled(s, pool_full);
+        defer _ = mlx.mlx_array_free(k32t_full);
+        const want_full = try qsel.qsaScoreSheetComposed(s, q_full, k32t_full);
+        defer _ = mlx.mlx_array_free(want_full);
+        for ([_][2]c_int{ .{ 1, 1 }, .{ 17, 63 }, .{ 17, 65 }, .{ 129, 701 } }) |geo| {
+            const rows = geo[0];
+            const nb = geo[1];
+            var q = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q);
+            try mlx.check(mlx.mlx_slice(&q, q_full, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, 4, rows, kdim }, 4, &strides4, 4, s));
+            var pooled = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(pooled);
+            try mlx.check(mlx.mlx_slice(&pooled, pool_full, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, nb, kdim }, 3, &strides3, 3, s));
+            var want = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(want);
+            try mlx.check(mlx.mlx_slice(&want, want_full, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, rows, nb }, 3, &strides3, 3, s));
+            const got = try qsel.qsaScoreFusedDispatch(s, q, pooled);
+            defer _ = mlx.mlx_array_free(got);
+            try testing.expectEqual(@as(f32, 0), try attn256MaxDiff(got, want, s));
+        }
+    }
 }
 
 test "gatherQsa256: block-gathered QSA parity vs composed 'array' SDPA over the expanded mask (gqa 12, sentinel rows)" {

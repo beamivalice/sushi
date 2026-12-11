@@ -135,11 +135,21 @@ O.template row_bin_op<QsaMul>(inv);
 device T* Op=out+(((long)bb*Hq+hk*gqa)*qL+s)*BD+warp*128;
 O.store_rows(Op,qL*BD,short(gqa));
 #else
+// One query and KV head per threadgroup; selected blocks ascend before the causal tail.
+// PAIRED (GQA 8): rows fm + 8 of the tile are query t + 1's heads, so a 16-row tile carries two
+// queries' 8 heads instead of leaving rows 8..15 idle. The pair walks the ascending union of the
+// two rows' block lists (merged in threadgroup memory) and each row half masks the keys its query
+// did not select. `PAIR` is a template argument: 1 only for the GQA-8 dense launch, so the GQA-12
+// tile and the packed tile keep their threadgroup footprint.
 constexpr int D = 256;
 constexpr int TDH = 8;
 constexpr int SB = 8;
 constexpr int PV_K = PV_TERMS == 2 ? 32 : 16;
+constexpr int UNI_CAP = 512;  // blocks a paired tile can union (QSA's top-k block count)
 threadgroup float xchg[2][8 * 32];
+threadgroup uint uni[PAIR ? 2 * UNI_CAP + 2 : 1];   // block | row 0's tokens << 24 | row 1's << 27
+threadgroup ushort dpre[PAIR ? UNI_CAP + 2 : 1];    // row 1's entries before j that row 0 also lists
+threadgroup int sg_tot[2];
 
 const int tq = int(threadgroup_position_in_grid.x);
 const int kvh = int(threadgroup_position_in_grid.y);
@@ -153,24 +163,100 @@ const int qL = q_shape[2], kL = k_shape[2], KB = blocks_shape[2];
 const int Hq = q_shape[1], Hk = k_shape[1], gqa = Hq / Hk;
 const int bb = int(threadgroup_position_in_grid.z);
 const float scale2 = scl[0] * 1.44269504089f;
-const int p = kL - qL + tq;
+// A 16-row tile holds 16 heads; at GQA 8 its rows 8..15 are idle, so a paired tile carries the
+// heads of queries t0 and t0 + 1 and walks the union of their block picks.
+const int t0 = PAIR ? 2 * tq : tq;
+const bool has1 = PAIR && t0 + 1 < qL;
+const int p = kL - qL + t0;
 const int complete = (p + 1) >> 2;
 const int nsel = min(KB, complete);
 const int ntail = p + 1 - (complete << 2);
-const int U = nsel + (ntail > 0 ? 1 : 0);
-const int nsteps = (U + SB - 1) / SB;
-const bool r1_ok = fm + 8 < gqa;
+int U = nsel + (ntail > 0 ? 1 : 0);
+const bool r1_ok = PAIR ? has1 : fm + 8 < gqa;
 const int h0 = kvh * gqa + fm;
-const int h1 = kvh * gqa + (r1_ok ? fm + 8 : fm);
+const int h1 = PAIR ? h0 : kvh * gqa + (r1_ok ? fm + 8 : fm);
+const int t1 = has1 ? t0 + 1 : t0;
 
 const int64_t sqh = q_strides[1], sql = q_strides[2];
 const uint skl = uint(k_strides[2]), svl = uint(v_strides[2]);
 const short fcol = 2 * fn;
 const device bfloat* kb = (const device bfloat*)k + bb * k_strides[0] + kvh * k_strides[1] + dh * 128 + fcol;
 const device bfloat* vb = (const device bfloat*)v + bb * v_strides[0] + kvh * v_strides[1] + dh * 128 + fcol;
-const device bfloat* qp0 = (const device bfloat*)q + bb * q_strides[0] + h0 * sqh + tq * sql + dh * 128 + fcol;
-const device bfloat* qp1 = (const device bfloat*)q + bb * q_strides[0] + h1 * sqh + tq * sql + dh * 128 + fcol;
-const device int* blk = blocks + bb * blocks_strides[0] + tq * blocks_strides[1];
+const device bfloat* qp0 = (const device bfloat*)q + bb * q_strides[0] + h0 * sqh + t0 * sql + dh * 128 + fcol;
+const device bfloat* qp1 = (const device bfloat*)q + bb * q_strides[0] + h1 * sqh + t1 * sql + dh * 128 + fcol;
+const device int* blk = blocks + bb * blocks_strides[0] + t0 * blocks_strides[1];
+
+// Paired: merge the two rows' ascending lists (each the selection then the tail) into `uni`, an
+// entry the block | row 0's visible tokens << 24 | row 1's << 27. Both rows mask what they skipped.
+if (PAIR) {
+  const int tid = dh * 32 + lane;
+  const device int* blk1 = blk + blocks_strides[1];
+  const int c1 = (p + 2) >> 2;
+  const int nsel1 = has1 ? min(KB, c1) : 0;
+  const int ntail1 = has1 ? p + 2 - (c1 << 2) : 0;
+  const int LA = U;
+  const int LB = nsel1 + (ntail1 > 0 ? 1 : 0);
+  auto ea = [&](int i) -> int { return i < nsel ? blk[i] : complete; };
+  auto eb = [&](int j) -> int { return j < nsel1 ? blk1[j] : c1; };
+  auto lowA = [&](int x) -> int {
+    int lo = 0, hi = LA;
+    while (lo < hi) {
+      const int m = (lo + hi) >> 1;
+      if (ea(m) < x) lo = m + 1; else hi = m;
+    }
+    return lo;
+  };
+  auto lowB = [&](int x) -> int {
+    int lo = 0, hi = LB;
+    while (lo < hi) {
+      const int m = (lo + hi) >> 1;
+      if (eb(m) < x) lo = m + 1; else hi = m;
+    }
+    return lo;
+  };
+  // dpre[j]: row 1's entries before j that row 0 also lists (a run of RUN entries a thread).
+  constexpr int RUN = (UNI_CAP + 1 + 63) / 64;
+  const int j0 = tid * RUN;
+  uint dup = 0;
+  int c = 0;
+  for (int r = 0; r < RUN && j0 + r < LB; ++r) {
+    const int x = eb(j0 + r);
+    const int l = lowA(x);
+    if (l < LA && ea(l) == x) {
+      dup |= 1u << r;
+      ++c;
+    }
+  }
+  int pre = simd_prefix_exclusive_sum(c);
+  const int tot = simd_sum(c);
+  if (lane == 0) sg_tot[dh] = tot;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (dh == 1) pre += sg_tot[0];
+  const int dups = sg_tot[0] + sg_tot[1];
+  for (int r = 0; r < RUN && j0 + r < LB; ++r) {
+    dpre[j0 + r] = ushort(pre);
+    pre += (dup >> r) & 1;
+  }
+  if (tid == 0) dpre[LB] = ushort(dups);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int i = tid; i < LA; i += 64) {
+    const int x = ea(i);
+    const int l = lowB(x);
+    const bool both = l < LB && eb(l) == x;
+    const uint n0 = i < nsel ? 4 : ntail;
+    const uint n1 = both ? (l < nsel1 ? 4 : ntail1) : 0;
+    uni[i + l - dpre[l]] = uint(x) | n0 << 24 | n1 << 27;
+  }
+  for (int j = tid; j < LB; j += 64) {
+    const int x = eb(j);
+    const int l = lowA(x);
+    if (l < LA && ea(l) == x) continue;
+    uni[j - dpre[j] + l] = uint(x) | uint(j < nsel1 ? 4 : ntail1) << 27;
+  }
+  U = LA + LB - dups;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+const int nsteps = (U + SB - 1) / SB;
 
 constexpr auto qk_desc = mpp::tensor_ops::matmul2d_descriptor(
     16, 32, 32, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
@@ -199,30 +285,28 @@ UNROLL for (short i = 0; i < 16; ++i) {
 float max_s[2] = {-FLT_MAX, -FLT_MAX};
 float sum_s[2] = {0.0f, 0.0f};
 
-const int full_steps = nsel / SB;
-auto blk_at = [&](int u) -> int { return u < nsel ? blk[u] : complete; };
+auto blk_at = [&](int u) -> int { return PAIR ? int(uni[u] & 0xFFFFFFu) : (u < nsel ? blk[u] : complete); };
 int nrow_b[4];
-int ncol_n[2];
-auto fetch_full = [&](int u0) {
-  UNROLL for (short r = 0; r < 4; ++r) {
-    const int u = u0 + ((16 * (r >> 1) + fm + 8 * (r & 1)) >> 2);
-    nrow_b[r] = blk[u];
-  }
-};
-auto fetch_tail = [&](int u0) {
+int ncol_n[2][2];  // [fragment][row half]
+auto fetch = [&](int u0) {
   UNROLL for (short r = 0; r < 4; ++r) {
     const int u = u0 + ((16 * (r >> 1) + fm + 8 * (r & 1)) >> 2);
     nrow_b[r] = u < U ? blk_at(u) : 0;
   }
   UNROLL for (short f = 0; f < 2; ++f) {
     const int u = u0 + 4 * f + (fn >> 2);
-    ncol_n[f] = u < nsel ? 4 : (u < U ? ntail : 0);
+    if (PAIR) {
+      const uint e = u < U ? uni[u] : 0u;
+      ncol_n[f][0] = int((e >> 24) & 7u);
+      ncol_n[f][1] = int((e >> 27) & 7u);
+    } else {
+      ncol_n[f][0] = u < nsel ? 4 : (u < U ? ntail : 0);
+      ncol_n[f][1] = ncol_n[f][0];
+    }
   }
 };
-if (full_steps > 0) {
-  fetch_full(0);
-} else if (nsteps > 0) {
-  fetch_tail(0);
+if (nsteps > 0) {
+  fetch(0);
 }
 
 #define QSA_NAX_STEP(IS_FULL) \
@@ -231,20 +315,15 @@ if (full_steps > 0) {
     UNROLL for (short r = 0; r < 4; ++r) { \
       krow[r] = (IS_FULL) ? uint(nrow_b[r] * 4 + (fm & 3)) : uint(min(nrow_b[r] * 4 + (fm & 3), kL - 1)); \
     } \
-    int nvis[2]; \
+    int nvis[2][2]; \
     if (!(IS_FULL)) { \
       UNROLL for (short f = 0; f < 2; ++f) { \
-        nvis[f] = ncol_n[f]; \
+        nvis[f][0] = ncol_n[f][0]; \
+        nvis[f][1] = ncol_n[f][1]; \
       } \
     } \
-    if (IS_FULL) { \
-      if (step + 1 < full_steps) { \
-        fetch_full((step + 1) * SB); \
-      } else if (step + 1 < nsteps) { \
-        fetch_tail((step + 1) * SB); \
-      } \
-    } else if (step + 1 < nsteps) { \
-      fetch_tail((step + 1) * SB); \
+    if (step + 1 < nsteps) { \
+      fetch((step + 1) * SB); \
     } \
     auto s_ct = qk_op.template get_destination_cooperative_tensor<qa_t, kb_t, float>(); \
     UNROLL for (short i = 0; i < 16; ++i) { \
@@ -297,9 +376,8 @@ if (full_steps > 0) {
     } else { \
       UNROLL for (short f = 0; f < 2; ++f) { \
         UNROLL for (short j = 0; j < 4; ++j) { \
-          const bool ok = j < nvis[f]; \
-          s[f][j] = ok ? s[f][j] * scale2 : -INFINITY; \
-          s[f][4 + j] = ok ? s[f][4 + j] * scale2 : -INFINITY; \
+          s[f][j] = j < nvis[f][0] ? s[f][j] * scale2 : -INFINITY; \
+          s[f][4 + j] = j < nvis[f][1] ? s[f][4 + j] * scale2 : -INFINITY; \
         } \
       } \
     } \
@@ -388,6 +466,8 @@ if (full_steps > 0) {
   } while (0)
 
 // Peeled interior loop: every block u < full_steps * SB <= nsel has 4 valid keys strictly < kL.
+// In PAIR mode blocks in `uni` can be visible to only one query half, so every step uses IS_FULL=0.
+const int full_steps = PAIR ? 0 : (nsel / SB);
 for (int step = 0; step < full_steps; ++step) {
   QSA_NAX_STEP(1);
 }
@@ -401,7 +481,7 @@ UNROLL for (short i = 0; i < 2; ++i) {
     continue;
   }
   const float rr = 1.0f / sum_s[i];
-  device bfloat* o = (device bfloat*)out + ((size_t(bb) * size_t(Hq) + (i == 0 ? h0 : h1)) * qL + tq) * D + dh * 128 + fcol;
+  device bfloat* o = (device bfloat*)out + ((size_t(bb) * size_t(Hq) + (i == 0 ? h0 : h1)) * qL + (i == 0 ? t0 : t1)) * D + dh * 128 + fcol;
   UNROLL for (short jj = 0; jj < TDH / 2; ++jj) {
     vec<bfloat, 8> w;
     UNROLL for (short j = 0; j < 4; ++j) {
