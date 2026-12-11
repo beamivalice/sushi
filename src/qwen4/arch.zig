@@ -146,6 +146,9 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
             "";
         const loop_layers: ?[]trunk.MoeLayerWeights = xfm.moe_layers;
         var loop_owned = std.ArrayList(mlx.mlx_array).empty;
+        errdefer for (loop_owned.items) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
         defer loop_owned.deinit(allocator);
         if (try qwen4_loop_rt.loadForConfigLayers(io, allocator, &xfm.config, model_dir, s, loop_layers, &loop_owned)) |rt| {
             xfm.arch_state.qwen4.loop = rt;
@@ -161,6 +164,7 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
                 } else {
                     xfm.moe_owned_bf16 = try allocator.dupe(mlx.mlx_array, loop_owned.items);
                 }
+                loop_owned.clearRetainingCapacity();
             }
             var loop_line_buf: [256]u8 = undefined;
             if (flags.loopBootLine(&xfm.config, .{ .loop = xfm.config.loop.spec }, rt.meta, &loop_line_buf)) |ll| {

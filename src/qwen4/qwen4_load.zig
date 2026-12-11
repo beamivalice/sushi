@@ -69,13 +69,17 @@ pub fn residentLoadBytes(
             .shared_expert_intermediate_size = config.shared_expert_intermediate_size,
         };
         const RepAll = struct {
-            fn rep(_: *anyopaque, lid: u32, tgt: qwen4_loop.Target) ?qwen4_loop.FoldedRep {
+            has_stq: bool,
+            fn rep(ctx: *anyopaque, lid: u32, tgt: qwen4_loop.Target) ?qwen4_loop.FoldedRep {
                 _ = lid;
-                return if (tgt == .moe_gate) .bf16 else if (tgt == .gdn_a or tgt == .gdn_b) .affine8 else .stq;
+                const self: *const @This() = @ptrCast(@alignCast(ctx));
+                if (tgt == .moe_gate) return .bf16;
+                if (tgt == .gdn_a or tgt == .gdn_b) return .affine8;
+                return if (self.has_stq) .stq else .affine8;
             }
         };
-        var dummy: u8 = 0;
-        if (qwen4_loop.foldedProjList(allocator, mt, geom, RepAll.rep, @ptrCast(&dummy))) |projs| {
+        var rep_ctx: RepAll = .{ .has_stq = config.trunk_quant != null };
+        if (qwen4_loop.foldedProjList(allocator, mt, geom, RepAll.rep, @ptrCast(&rep_ctx))) |projs| {
             defer allocator.free(projs);
             if (qwen4_loop.probeFoldedTrunk(allocator, io, dir, mt, geom, projs)) |fp| {
                 return base +| fp.resident_bytes +| (16 << 20);

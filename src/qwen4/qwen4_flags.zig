@@ -121,10 +121,12 @@ pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, 
     const eff_depth: u32 = mt.effectiveDepth(config.loop.spec);
     const planned = eff_depth >= 2;
     var folded_rate_n: u32 = 0;
+    var folded_digest: ?u64 = null;
     const resident = if (planned) blk_res: {
         // Folded trunk (when present + verified header-only) bills entry/mixers + folded
         // banks instead of every live LoRA; live estimate otherwise. Header-only probe
-        // uses the config-derived reps (STQ trunk packs) and never hashes the base pack.
+        // uses config-derived reps (STQ trunk vs affine8 trunk for qwen4_exp/qwen4_moe parity)
+        // and never hashes the base pack.
         const geom: qwen4_loop.Geometry = .{
             .layers = config.num_hidden_layers,
             .hidden_size = config.hidden_size,
@@ -142,16 +144,21 @@ pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, 
             .shared_expert_intermediate_size = config.shared_expert_intermediate_size,
         };
         const RepAll = struct {
-            fn rep(_: *anyopaque, lid: u32, tgt: qwen4_loop.Target) ?qwen4_loop.FoldedRep {
+            has_stq: bool,
+            fn rep(ctx: *anyopaque, lid: u32, tgt: qwen4_loop.Target) ?qwen4_loop.FoldedRep {
                 _ = lid;
-                return if (tgt == .moe_gate) .bf16 else if (tgt == .gdn_a or tgt == .gdn_b) .affine8 else .stq;
+                const self: *const @This() = @ptrCast(@alignCast(ctx));
+                if (tgt == .moe_gate) return .bf16;
+                if (tgt == .gdn_a or tgt == .gdn_b) return .affine8;
+                return if (self.has_stq) .stq else .affine8;
             }
         };
-        var dummy: u8 = 0;
-        if (qwen4_loop.foldedProjList(gpa, mt, geom, RepAll.rep, @ptrCast(&dummy))) |projs| {
+        var rep_ctx: RepAll = .{ .has_stq = config.trunk_quant != null };
+        if (qwen4_loop.foldedProjList(gpa, mt, geom, RepAll.rep, @ptrCast(&rep_ctx))) |projs| {
             defer gpa.free(projs);
             if (qwen4_loop.probeFoldedTrunk(gpa, io, dir, mt, geom, projs)) |fp| {
                 folded_rate_n = fp.rate_n;
+                folded_digest = fp.digest;
                 // entry+mixers estimate: live total minus live LoRA bytes is not header-derivable
                 // cheaply, so bill folded banks + 16 MiB entry/mixer allowance (loadForConfig
                 // stamps the exact resident after upload; probe only gates the budget).
@@ -167,7 +174,7 @@ pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, 
     config.loop.core_start = mt.core_start;
     config.loop.core_end = mt.core_end;
     config.loop.resident_bytes = resident;
-    config.loop.digest = mt.runtimeDigest(config.loop.spec);
+    config.loop.digest = mt.runtimeDigestWithFolded(config.loop.spec, folded_digest);
     config.loop.delta_rms_match = mt.delta_rms_match;
     config.loop.cd_omega = mt.effectiveCdOmega(config.loop.spec, eff_depth);
     config.loop.cd_ref = mt.effectiveCdRef(config.loop.spec);

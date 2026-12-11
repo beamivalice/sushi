@@ -156,23 +156,6 @@ const PackReader = struct {
         }
         return error.BaseTrunkTensorMissing;
     }
-
-    fn has(self: *PackReader, key: []const u8) bool {
-        if (self.index_map.contains(key)) return true;
-        var kb: [256]u8 = undefined;
-        const layer_of = struct {
-            fn f(k: []const u8) ?u32 {
-                const marker = ".layers.";
-                const idx = std.mem.indexOf(u8, k, marker) orelse return null;
-                const rest = k[idx + marker.len ..];
-                const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
-                return std.fmt.parseInt(u32, rest[0..dot], 10) catch null;
-            }
-        }.f;
-        _ = &kb;
-        _ = layer_of;
-        return false;
-    }
 };
 
 fn copyU16(a: std.mem.Allocator, bytes: []const u8) ![]u16 {
@@ -267,12 +250,15 @@ fn decodeBase(
             };
             defer _ = mlx.mlx_array_free(bi_arr);
             var dense = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(dense);
+            defer if (dense.ctx != null) {
+                _ = mlx.mlx_array_free(dense);
+            };
             try mlx.check(mlx.mlx_dequantize(&dense, w_arr, sc_arr, bi_arr, .{ .value = @intCast(gs), .has_value = true }, .{ .value = 8, .has_value = true }, "affine", .{ .ctx = null }, .{ .has_value = true, .value = .float32 }, s));
             var dense32 = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(dense32);
+            defer _ = mlx.mlx_array_free(dense32);
             try mlx.check(mlx.mlx_astype(&dense32, dense, .float32, s));
             _ = mlx.mlx_array_free(dense);
+            dense = .{ .ctx = null };
             try mlx.check(mlx.mlx_contiguous(&dense32, dense32, false, s));
             try mlx.check(mlx.mlx_array_eval(dense32));
             const ptr = mlx.mlx_array_data_float32(dense32) orelse return error.MlxArrayDataNull;
@@ -284,7 +270,6 @@ fn decodeBase(
                     dst[i * out_dim + o] = stored[o * in_dim + i];
                 }
             }
-            _ = mlx.mlx_array_free(dense32);
             return dst;
         },
         .bf16 => {
@@ -356,8 +341,10 @@ fn encodeAffine8(a: std.mem.Allocator, w: []const f32, in_dim: usize, out_dim: u
     for (0..out_dim) |o| {
         for (0..in_dim) |i| stored[o * in_dim + i] = w[i * out_dim + o];
     }
-    var dense = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(dense);
+    var dense: mlx.mlx_array = .{ .ctx = null };
+    defer if (dense.ctx != null) {
+        _ = mlx.mlx_array_free(dense);
+    };
     {
         const h = mlx.engine.enter(s);
         defer h.end();
@@ -377,6 +364,7 @@ fn encodeAffine8(a: std.mem.Allocator, w: []const f32, in_dim: usize, out_dim: u
     try mlx.check(mlx.mlx_vector_array_get(&codes_arr, parts, 0));
     try mlx.check(mlx.mlx_vector_array_get(&scales_arr, parts, 1));
     try mlx.check(mlx.mlx_vector_array_get(&biases_arr, parts, 2));
+    try mlx.check(mlx.mlx_contiguous(&codes_arr, codes_arr, false, s));
     try mlx.check(mlx.mlx_array_eval(codes_arr));
     try mlx.check(mlx.mlx_array_eval(scales_arr));
     try mlx.check(mlx.mlx_array_eval(biases_arr));
@@ -387,24 +375,22 @@ fn encodeAffine8(a: std.mem.Allocator, w: []const f32, in_dim: usize, out_dim: u
     // else convert through f32.
     const sc_f32 = blk: {
         var t = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(t);
+        defer _ = mlx.mlx_array_free(t);
         try mlx.check(mlx.mlx_astype(&t, scales_arr, .float32, s));
+        try mlx.check(mlx.mlx_contiguous(&t, t, false, s));
         try mlx.check(mlx.mlx_array_eval(t));
         const p = mlx.mlx_array_data_float32(t) orelse return error.MlxArrayDataNull;
-        const owned = try a.dupe(f32, p[0 .. out_dim * groups]);
-        _ = mlx.mlx_array_free(t);
-        break :blk owned;
+        break :blk try a.dupe(f32, p[0 .. out_dim * groups]);
     };
     defer a.free(sc_f32);
     const bi_f32 = blk: {
         var t = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(t);
+        defer _ = mlx.mlx_array_free(t);
         try mlx.check(mlx.mlx_astype(&t, biases_arr, .float32, s));
+        try mlx.check(mlx.mlx_contiguous(&t, t, false, s));
         try mlx.check(mlx.mlx_array_eval(t));
         const p = mlx.mlx_array_data_float32(t) orelse return error.MlxArrayDataNull;
-        const owned = try a.dupe(f32, p[0 .. out_dim * groups]);
-        _ = mlx.mlx_array_free(t);
-        break :blk owned;
+        break :blk try a.dupe(f32, p[0 .. out_dim * groups]);
     };
     defer a.free(bi_f32);
     const scales = try a.alloc(u16, sc_f32.len);
@@ -478,6 +464,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
     var builder = pack.ShardBuilder.init(a);
     defer builder.deinit();
     const s_gpu = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s_gpu);
 
     // Per-bank rep tags for `__metadata__` (must match verifyFoldedProj's `<base>.rep`).
     var rep_tags = std.ArrayList([2][]const u8).empty;
@@ -522,8 +509,10 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
         else
             try std.fmt.bufPrint(&ob, "pass.{d}.language_model.model.layers.{d}.{s}", .{ p.pass, p.layer, p.target.baseSuffix() });
         const rep_owned = try std.fmt.allocPrint(a, "{s}.rep", .{out_base});
-        errdefer a.free(rep_owned);
+        var rep_pushed = false;
+        errdefer if (!rep_pushed) a.free(rep_owned);
         try rep_tags.append(a, .{ rep_owned, p.rep.tag() });
+        rep_pushed = true;
 
         switch (p.rep) {
             .stq => {

@@ -1133,7 +1133,7 @@ fn verifyFoldedProj(root: std.json.ObjectMap, md: std.json.ObjectMap, p: FoldedP
     var bb: [256]u8 = undefined;
     const base = foldedTensorBase(&bb, p) orelse return false;
     // Required representation tag: `<base>.rep` in the global `__metadata__` (encoder-written).
-    var rk: [224]u8 = undefined;
+    var rk: [320]u8 = undefined;
     const rep_name = std.fmt.bufPrint(&rk, "{s}.rep", .{base}) catch return false;
     const rep_s = bundle.metaStr(md, rep_name) orelse return false;
     const rep = FoldedRep.fromTag(rep_s) orelse return false;
@@ -1142,11 +1142,11 @@ fn verifyFoldedProj(root: std.json.ObjectMap, md: std.json.ObjectMap, p: FoldedP
         .stq => {
             if (p.in_dim % 16 != 0 or p.out_dim % 16 != 0) return false;
             const rn: usize = rate_n;
-            var tb: [224]u8 = undefined;
+            var tb: [320]u8 = undefined;
             const t_name = std.fmt.bufPrint(&tb, "{s}.trellis", .{base}) catch return false;
-            var ub: [224]u8 = undefined;
+            var ub: [320]u8 = undefined;
             const u_name = std.fmt.bufPrint(&ub, "{s}.suh", .{base}) catch return false;
-            var vb: [224]u8 = undefined;
+            var vb: [320]u8 = undefined;
             const v_name = std.fmt.bufPrint(&vb, "{s}.svh", .{base}) catch return false;
             const t_sh = [3]usize{ p.in_dim / 16, p.out_dim / 16, rn };
             const u_sh = [1]usize{p.in_dim};
@@ -1158,11 +1158,11 @@ fn verifyFoldedProj(root: std.json.ObjectMap, md: std.json.ObjectMap, p: FoldedP
         .affine8 => {
             const gs: usize = 128;
             if (p.in_dim % gs != 0) return false;
-            var wb: [224]u8 = undefined;
+            var wb: [320]u8 = undefined;
             const w_name = std.fmt.bufPrint(&wb, "{s}.weight", .{base}) catch return false;
-            var sb: [224]u8 = undefined;
+            var sb: [320]u8 = undefined;
             const s_name = std.fmt.bufPrint(&sb, "{s}.scales", .{base}) catch return false;
-            var ib: [224]u8 = undefined;
+            var ib: [320]u8 = undefined;
             const i_name = std.fmt.bufPrint(&ib, "{s}.biases", .{base}) catch return false;
             const w_sh = [2]usize{ p.out_dim, p.in_dim / 4 };
             const s_sh = [2]usize{ p.out_dim, p.in_dim / gs };
@@ -1171,7 +1171,7 @@ fn verifyFoldedProj(root: std.json.ObjectMap, md: std.json.ObjectMap, p: FoldedP
                 checkFoldedEntry(root, i_name, "BF16", &s_sh, data_len, bytes_out);
         },
         .bf16 => {
-            var wb: [224]u8 = undefined;
+            var wb: [320]u8 = undefined;
             const w_name = std.fmt.bufPrint(&wb, "{s}.weight", .{base}) catch return false;
             const w_sh = [2]usize{ p.out_dim, p.in_dim };
             return checkFoldedEntry(root, w_name, "BF16", &w_sh, data_len, bytes_out);
@@ -1296,7 +1296,7 @@ pub fn probeFoldedTrunk(
     mt: Meta,
     geom: Geometry,
     projs: []const FoldedProj,
-) ?struct { resident_bytes: u64, rate_n: u32 } {
+) ?struct { resident_bytes: u64, rate_n: u32, digest: u64 } {
     if (liveOverrideOn()) return null;
     if (projs.len == 0) return null;
     var d = std.Io.Dir.cwd().openDir(io, loop_dir, .{}) catch return null;
@@ -1321,13 +1321,26 @@ pub fn probeFoldedTrunk(
     _ = bundle.metaU64(md, "calib_rows") orelse return null;
     const want_adapter = bundle.jsonHex32(md, "adapter_sha256") orelse return null;
     if (!std.mem.eql(u8, &want_adapter, &mt.sha256)) return null;
-    _ = bundle.jsonHex32(md, "base_trunk_sha256") orelse return null;
+    const want_base = bundle.jsonHex32(md, "base_trunk_sha256") orelse return null;
     var total_bytes: u64 = 0;
     for (projs) |p| {
         if (!verifyFoldedProj(root, md, p, rate_n, st_hdr.data_len, &total_bytes)) return null;
     }
+    var hdr_sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(st_hdr.headerBytes(), &hdr_sha, .{});
+    const fm: FoldedMeta = .{
+        .adapter_sha256 = want_adapter,
+        .base_trunk_sha256 = want_base,
+        .rate_n = rate_n,
+        .core_start = mt.core_start,
+        .core_end = mt.core_end,
+        .coda_layers = mt.coda_lora_layers,
+        .calib_rows = 0,
+        .header_sha256 = hdr_sha,
+        .resident_bytes = total_bytes,
+    };
     _ = geom;
-    return .{ .resident_bytes = total_bytes, .rate_n = rate_n };
+    return .{ .resident_bytes = total_bytes, .rate_n = rate_n, .digest = fm.digest() };
 }
 
 /// Builds the exact adapted-projection list for `geom`/`mt`, deriving each projection's base

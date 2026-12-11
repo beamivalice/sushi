@@ -13,6 +13,7 @@ const model_mod = @import("../model.zig");
 const qwen4_loop = @import("qwen4_loop.zig");
 const qwen4_common = @import("qwen4_common.zig");
 const model_weights = @import("../model_weights.zig");
+const layer_weights = @import("../layer_weights.zig");
 const trunk_mod = @import("../trunk.zig");
 const trunk_stq = @import("../trunk_stq.zig");
 const linear_mod = @import("../linear.zig");
@@ -1035,30 +1036,42 @@ pub fn loadForConfigLayers(
         return null;
     }
 
-    // Folded trunk first: verified against the live bound Linears + base pack. On any
-    // mismatch/absent/live-env the whole folded attempt is skipped and live LoRA runs.
+    // Folded trunk first: verify header + base-trunk SHA BEFORE uploading anything so an
+    // absent or mismatched `folded_trunk.safetensors` never wastes a GPU upload or emits a
+    // spurious warning on standard live-LoRA loads.
     var rt = blk_rt: {
         if (layers_opt) |layers| {
             if (owned_opt) |owned| {
-                if (!qwen4_loop.liveOverrideOn() and (config.tp.size orelse 1) <= 1) {
-                    const probe_rt = try initFromLoadedFolded(gpa, &loaded, spec, s, true);
-                    errdefer {
-                        probe_rt.deinit();
-                        gpa.destroy(probe_rt);
-                    }
-                    if (loadFoldedSlots(gpa, io, probe_rt, layers, config, dir, model_dir, s, owned)) |fmeta| {
-                        probe_rt.resident_bytes += fmeta.resident_bytes;
-                        probe_rt.digest = loaded.meta.runtimeDigestWithFolded(spec, fmeta.digest());
-                        const mb: f64 = @as(f64, @floatFromInt(probe_rt.folded_resident_bytes)) / (1024.0 * 1024.0);
-                        log.info("[qwen4] loop: folded_trunk.safetensors active (spec1-w15 rate_n={d}, {d}..{d} core + {d} coda layers, {d:.1} MB folded, zero live LoRA tax)\n", .{ fmeta.rate_n, fmeta.core_start, fmeta.core_end, fmeta.coda_layers, mb });
-                        break :blk_rt probe_rt;
-                    } else |err| {
-                        log.warn("[qwen4] loop: folded_trunk.safetensors unusable ({s}); falling back to live LoRA\n", .{@errorName(err)});
-                        probe_rt.deinit();
-                        gpa.destroy(probe_rt);
-                    }
-                } else if (qwen4_loop.liveOverrideOn()) {
+                if (qwen4_loop.liveOverrideOn()) {
                     log.info("[qwen4] loop: SUSHI_LOOP_LIVE=1 set, bypassing folded_trunk.safetensors (live LoRA)\n", .{});
+                } else if ((config.tp.size orelse 1) <= 1) {
+                    var rctx: RepCtx = .{ .layers = layers };
+                    const projs = try qwen4_loop.foldedProjList(gpa, loaded.meta, geom, RepCtx.rep, @ptrCast(&rctx));
+                    defer gpa.free(projs);
+                    switch (qwen4_loop.inspectFoldedTrunk(gpa, io, dir, model_dir, loaded.meta, geom, projs)) {
+                        .absent, .skipped_live_env => {},
+                        .mismatch => |why| {
+                            log.warn("[qwen4] loop: folded_trunk.safetensors unusable ({s}); falling back to live LoRA\n", .{why});
+                        },
+                        .verified => |fmeta| {
+                            const probe_rt = try initFromLoadedFolded(gpa, &loaded, spec, s, true);
+                            errdefer {
+                                probe_rt.deinit();
+                                gpa.destroy(probe_rt);
+                            }
+                            if (loadFoldedSlotsVerified(gpa, io, probe_rt, layers, config, dir, s, owned, projs, fmeta)) |_| {
+                                probe_rt.resident_bytes += fmeta.resident_bytes;
+                                probe_rt.digest = loaded.meta.runtimeDigestWithFolded(spec, fmeta.digest());
+                                const mb: f64 = @as(f64, @floatFromInt(probe_rt.folded_resident_bytes)) / (1024.0 * 1024.0);
+                                log.info("[qwen4] loop: folded_trunk.safetensors active (spec1-w15 rate_n={d}, {d}..{d} core + {d} coda layers, {d:.1} MB folded, zero live LoRA tax)\n", .{ fmeta.rate_n, fmeta.core_start, fmeta.core_end, fmeta.coda_layers, mb });
+                                break :blk_rt probe_rt;
+                            } else |err| {
+                                log.warn("[qwen4] loop: folded_trunk.safetensors load failed ({s}); falling back to live LoRA\n", .{@errorName(err)});
+                                probe_rt.deinit();
+                                gpa.destroy(probe_rt);
+                            }
+                        },
+                    }
                 }
             }
         }
@@ -1170,18 +1183,22 @@ fn loadFoldedTriple(
             const w_src = weights.get(wname) orelse return error.MissingWeight;
             const sc_src = weights.get(sname) orelse return error.MissingWeight;
             const bi_src = weights.get(bname) orelse return error.MissingWeight;
-            var w = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(w);
-            try mlx.check(mlx.mlx_copy(&w, w_src, s));
-            try owned.append(gpa, w);
-            var sc = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(sc);
-            try mlx.check(mlx.mlx_copy(&sc, sc_src, s));
-            try owned.append(gpa, sc);
-            var bi = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(bi);
-            try mlx.check(mlx.mlx_copy(&bi, bi_src, s));
-            try owned.append(gpa, bi);
+            const copyOwned = struct {
+                fn f(src: A, own: *std.ArrayList(A), alloc: std.mem.Allocator, st: S) !A {
+                    var copy = mlx.mlx_array_new();
+                    var pushed = false;
+                    errdefer if (!pushed) {
+                        _ = mlx.mlx_array_free(copy);
+                    };
+                    try mlx.check(mlx.mlx_copy(&copy, src, st));
+                    try own.append(alloc, copy);
+                    pushed = true;
+                    return copy;
+                }
+            }.f;
+            const w = try copyOwned(w_src, owned, gpa, s);
+            const sc = try copyOwned(sc_src, owned, gpa, s);
+            const bi = try copyOwned(bi_src, owned, gpa, s);
             bytes_out.* += @as(u64, @intCast(mlx.mlx_array_size(w) * mlx.mlx_array_itemsize(w) + mlx.mlx_array_size(sc) * mlx.mlx_array_itemsize(sc) + mlx.mlx_array_size(bi) * mlx.mlx_array_itemsize(bi)));
             try putTriple(dst_w, dst_s, dst_b, dst_lin, config, w, sc, bi);
         },
@@ -1191,10 +1208,14 @@ fn loadFoldedTriple(
             // Router dense weights are stored [out, in] and transposed at load by the trunk
             // loader (`[in, out]`); folded BF16 keeps the stored [out, in] and transposes here.
             var wt = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(wt);
+            var pushed = false;
+            errdefer if (!pushed) {
+                _ = mlx.mlx_array_free(wt);
+            };
             try mlx.check(mlx.mlx_transpose(&wt, w, s));
             try mlx.check(mlx.mlx_contiguous(&wt, wt, false, s));
             try owned.append(gpa, wt);
+            pushed = true;
             bytes_out.* += @as(u64, @intCast(mlx.mlx_array_size(wt) * mlx.mlx_array_itemsize(wt)));
             try putTriple(dst_w, dst_s, dst_b, dst_lin, config, wt, .{ .ctx = null }, .{ .ctx = null });
         },
@@ -1226,6 +1247,22 @@ pub fn loadFoldedSlots(
         .mismatch => return error.LoopMissing,
         .verified => |m| m,
     };
+    return loadFoldedSlotsVerified(gpa, io, rt, layers, config, loop_dir, s, owned, projs, fmeta);
+}
+
+fn loadFoldedSlotsVerified(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    rt: *LoopRuntime,
+    layers: []trunk_mod.MoeLayerWeights,
+    config: *const model_mod.ModelConfig,
+    loop_dir: []const u8,
+    s: S,
+    owned: *std.ArrayList(A),
+    projs: []const qwen4_loop.FoldedProj,
+    fmeta: qwen4_loop.FoldedMeta,
+) !qwen4_loop.FoldedMeta {
+    const mt = rt.meta;
 
     const pass_slots: usize = mt.num_passes - 1;
     const core_len: usize = mt.coreLen();
@@ -1280,6 +1317,7 @@ pub fn loadFoldedSlots(
         slot.folded.qkv_idx_b = .{ .ctx = null };
         slot.folded.qkv_idx = .absent;
         slot.folded.shared_gate_up_stack = null;
+        slot.folded.shared_geo = @splat(null);
         var j = idx;
         while (j < projs.len and projs[j].pass == first.pass and projs[j].layer == lid) : (j += 1) {
             const p = projs[j];
@@ -1359,6 +1397,27 @@ pub fn loadFoldedSlots(
                 try putTriple(&slot.folded.shared_gate_w, &slot.folded.shared_gate_s, &slot.folded.shared_gate_b, &slot.folded.shared_gate, config, t_sg.w, t_sg.s, t_sg.b);
                 try putTriple(&slot.folded.shared_up_w, &slot.folded.shared_up_s, &slot.folded.shared_up_b, &slot.folded.shared_up, config, t_su.w, t_su.s, t_su.b);
             }
+        }
+        // Recompute `shared_geo` against the folded shared-expert banks so a folded rate_n
+        // differing from the base trunk never launches riders with stale `NHW`/`RowsGeom`.
+        if (layers[lid].mlp == .moe) {
+            var tmp_mw = layers[lid].mlp.moe;
+            tmp_mw.shared_gate_w = slot.folded.shared_gate_w;
+            tmp_mw.shared_gate_s = slot.folded.shared_gate_s;
+            tmp_mw.shared_gate_b = slot.folded.shared_gate_b;
+            tmp_mw.shared_up_w = slot.folded.shared_up_w;
+            tmp_mw.shared_up_s = slot.folded.shared_up_s;
+            tmp_mw.shared_up_b = slot.folded.shared_up_b;
+            tmp_mw.shared_down_w = slot.folded.shared_down_w;
+            tmp_mw.shared_down_s = slot.folded.shared_down_s;
+            tmp_mw.shared_down_b = slot.folded.shared_down_b;
+            tmp_mw.shared_gate = slot.folded.shared_gate;
+            tmp_mw.shared_up = slot.folded.shared_up;
+            tmp_mw.shared_down = slot.folded.shared_down;
+            tmp_mw.shared_gate_up_stack = slot.folded.shared_gate_up_stack;
+            tmp_mw.shared_geo = @splat(null);
+            try layer_weights.bindSharedGeometry(&tmp_mw, config, s);
+            slot.folded.shared_geo = tmp_mw.shared_geo;
         }
         if (first.pass == 0) {
             rt.coda_folded[lid - mt.core_end] = slot;
