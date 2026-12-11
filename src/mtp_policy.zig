@@ -1516,15 +1516,20 @@ pub const MtpCostSource = struct {
         var c = self.rawRoundCost(m);
         if (self.scale > 0 and self.long_accept and m < mtp_mod.MAX_DEPTH) {
             // Backward min-envelope over wider trusted widths on sparse long-context tables:
-            // decay each wider cost by `prior(m) / prior(hi)` so the cap stays strictly positive
-            // and scale-consistent under arbitrary narrow spikes.
-            const prior_m = mtpEvRoundCostAt(self.costs, m, false, self.kv_len);
+            // scale the 0.5x-marginal floor down whenever a narrow cold spike compresses
+            // `hi_ms * self.scale` below `prior_hi`, keeping `cap_c` strictly positive and
+            // monotone without over-shrinking normal flat-cost tables.
             var hi: u32 = m + 1;
+            var step: f32 = 0.0;
             while (hi <= mtp_mod.MAX_DEPTH) : (hi += 1) {
+                step += @max(MTP_EV_TABLE_MIN_MARGINAL, 0.5 * mtpEvMarginalCostAt(self.costs, hi, self.kv_len));
                 if (self.table.?.measuredMs(hi, self.bucket)) |hi_ms| {
                     if (std.math.isFinite(hi_ms) and hi_ms > 0) {
+                        const hi_scaled = hi_ms * self.scale;
                         const prior_hi = mtpEvRoundCostAt(self.costs, hi, false, self.kv_len);
-                        const cap_c = hi_ms * self.scale * (prior_m / prior_hi);
+                        const step_scale = @min(@as(f32, 1.0), hi_scaled / prior_hi);
+                        const scaled_step = @min(step * step_scale, 0.5 * hi_scaled);
+                        const cap_c = hi_scaled - scaled_step;
                         if (std.math.isFinite(cap_c) and cap_c > 0 and (std.math.isNan(c) or cap_c < c)) c = cap_c;
                     }
                 }
