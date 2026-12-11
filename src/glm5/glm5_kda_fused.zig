@@ -488,9 +488,9 @@ fn getKdaPostEps(s: mlx.mlx_stream, epsilon: f32) !ScalarRef {
     const side: u1 = @intFromBool(mlx.engine.isStream(s));
     const key: u32 = @bitCast(epsilon);
     if (post_eps_cache.get(side, key)) |arr| return .{ .arr = arr, .owned = false };
-    if (mlx.engine.planActive()) return .{ .arr = mlx.mlx_array_new_data(&epsilon, &.{1}, 1, .float32), .owned = true };
     const scope = mlx.engine.enter(s);
     defer scope.end();
+    if (mlx.engine.planActive()) return .{ .arr = try mlx.newData(&epsilon, &.{1}, .float32), .owned = true };
     return .{ .arr = try post_eps_cache.put(side, key, mlx.mlx_array_new_data(&epsilon, &.{1}, 1, .float32)), .owned = false };
 }
 var post_quant_kernel: ?mlx.mlx_fast_metal_kernel = null;

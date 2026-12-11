@@ -843,7 +843,8 @@ pub fn recordJoinedSamples(
     masks: Masks,
 ) !void {
     if (joined < 2 or logits_rows < 2) return;
-    const row_cap: usize = if (sample_rows_max >= 2) @as(usize, sample_rows_max) else @as(usize, @intCast(logits_rows));
+    const logits_cap: usize = @intCast(logits_rows);
+    const row_cap: usize = if (sample_rows_max >= 2) @min(@as(usize, sample_rows_max), logits_cap) else logits_cap;
     const n_rows = @min(@min(joined, @min(max_rows_cap, token_slots)), row_cap);
     if (n_rows < 2) return;
     try recordJoinedSamplesChecked(log_tag, logits_block, vocab_size, s, gpa, narrow_need, alignment, guard, n_rows, masks, true, false);

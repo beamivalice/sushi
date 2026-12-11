@@ -909,9 +909,9 @@ test "step5 mtp: 32-row grouped MTP-3 verify (8x4 and 16x2) and 24-row draftBatc
     const m = cooler.xfm.arch_state.step5.model.?;
     const joined = @import("step5_plan.zig").joinedRows(&cooler.config);
     const on_nax = @import("sushi_exl3").kernels.gemmNaxOn();
-    try testing.expectEqual(@as(usize, if (on_nax) 32 else 8), joined);
-    try testing.expectEqual(@as(?usize, if (on_nax) 16 else 8), @import("step5_sched.zig").rowCap(&cooler.config));
-    try testing.expectEqual(@as(c_int, if (on_nax) 16 else 8), m.logits_rows);
+    try testing.expectEqual(@as(usize, if (on_nax) 64 else 16), joined);
+    try testing.expectEqual(@as(?usize, fwd.max_joined_slots), @import("step5_sched.zig").rowCap(&cooler.config));
+    try testing.expectEqual(@as(c_int, fwd.max_joined_slots), m.logits_rows);
     try testing.expectEqual(fwd.verify_rows_max, m.requestLogitsRows());
 
     const prompt_ids = try step5_contract.prompt(a, dir);
@@ -2093,4 +2093,16 @@ test "step5 stq widthExact: every verify width 2..4 matches single-row serial de
     errdefer std.debug.print("step5 stq widthExact: late pipelines:\n{f}", .{mlx.engine.late_names.snapshot()});
     try testing.expectEqual(late0, mlx.engine.latePipelines());
     try testing.expectEqual(asks0, core.stats().closed_asks);
+}
+
+test "hunt repro: step5_mtp_test lines 912-914 stale joined/rowCap expectations (32/8) fail on both NAX (64) and non-NAX (16)" {
+    var cfg = @import("../model.zig").ModelConfig{ .model_type = "step5_vl" };
+    cfg.expert_resident = true;
+    cfg.cooler.for_test = true;
+    const on_nax = @import("sushi_exl3").kernels.gemmNaxOn();
+    const joined = @import("step5_plan.zig").joinedRows(&cfg);
+    // Fixed assertions from `step5_mtp_test.zig:912-913`: `joinedRows` is 64 on NAX and 16 on SIMD,
+    // and `rowCap` stays pinned at `max_joined_slots` (16) on both.
+    try testing.expectEqual(@as(usize, if (on_nax) 64 else 16), joined);
+    try testing.expectEqual(@as(?usize, fwd.max_joined_slots), @import("step5_sched.zig").rowCap(&cfg));
 }

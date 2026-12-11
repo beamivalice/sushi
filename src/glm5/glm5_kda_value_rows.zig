@@ -72,9 +72,9 @@ const ScalarRef = struct { arr: Arr, owned: bool };
 fn getValueRowsLen(s: mlx.mlx_stream, len: c_int) !ScalarRef {
     const side: u1 = @intFromBool(mlx.engine.isStream(s));
     if (value_rows_len_cache.get(side, len)) |arr| return .{ .arr = arr, .owned = false };
-    if (mlx.engine.planActive()) return .{ .arr = mlx.mlx_array_new_int(len), .owned = true };
     const scope = mlx.engine.enter(s);
     defer scope.end();
+    if (mlx.engine.planActive()) return .{ .arr = try mlx.newInt(len), .owned = true };
     return .{ .arr = try value_rows_len_cache.put(side, len, mlx.mlx_array_new_int(len)), .owned = false };
 }
 

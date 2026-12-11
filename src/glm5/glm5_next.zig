@@ -114,9 +114,9 @@ fn getHcEps(s: mlx.mlx_stream, epsilon: f32) !ScalarRef {
     const side: u1 = @intFromBool(mlx.engine.isStream(s));
     const key: u32 = @bitCast(epsilon);
     if (hc_eps_cache.get(side, key)) |arr| return .{ .arr = arr, .owned = false };
-    if (mlx.engine.planActive()) return .{ .arr = mlx.mlx_array_new_float(epsilon), .owned = true };
     const scope = mlx.engine.enter(s);
     defer scope.end();
+    if (mlx.engine.planActive()) return .{ .arr = try mlx.newFloat(epsilon), .owned = true };
     return .{ .arr = try hc_eps_cache.put(side, key, mlx.mlx_array_new_float(epsilon)), .owned = false };
 }
 
@@ -627,4 +627,63 @@ test "GLM HC expansion rounds residual contraction before branch addition" {
     // Independently rounded FP32 residual dot product plus FP32 branch product,
     // then BF16 round-to-nearest-even. Starting the sum with the branch differs.
     for (mlx.mlx_array_data_float32(out).?[0..4]) |v| try std.testing.expectEqual(@as(f32, -0.0654296875), v);
+}
+
+test "hunt repro: glm5_next getHcEps under planActive without outer engine.enter must allocate on Cooler stream, not MLX" {
+    try mlx.requireGpu();
+    const core = @import("../tensor/core.zig");
+    const plan_api = @import("../tensor/plan/plan_api.zig");
+    const s = mlx.engine.stream();
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer @import("../test_support.zig").restoreEngine(was_enabled);
+
+    // Ensure `mlx.engine.active` is false outside `enter(s)` (the exact condition when a helper is invoked directly on stream `s`).
+    try std.testing.expect(!mlx.engine.active);
+
+    // Build Cooler inputs on stream `s` (entering only for input creation, then exiting so `active == false`).
+    const x_arr = blk: {
+        const sc = mlx.engine.enter(s);
+        defer sc.end();
+        const x_data: [16]f32 = @splat(0.25);
+        break :blk mlx.mlx_array_new_data(&x_data, &[_]c_int{ 1, 1, 4, 4 }, 4, .float32);
+    };
+    defer _ = mlx.mlx_array_free(x_arr);
+    const mixes_arr = blk: {
+        const sc = mlx.engine.enter(s);
+        defer sc.end();
+        const m_data: [24]f32 = @splat(0.1);
+        break :blk mlx.mlx_array_new_data(&m_data, &[_]c_int{ 1, 1, 24 }, 3, .float32);
+    };
+    defer _ = mlx.mlx_array_free(mixes_arr);
+    const scale_arr = blk: {
+        const sc = mlx.engine.enter(s);
+        defer sc.end();
+        const s_data = [_]f32{ 1.0, 1.0, 1.0 };
+        break :blk mlx.mlx_array_new_data(&s_data, &[_]c_int{3}, 1, .float32);
+    };
+    defer _ = mlx.mlx_array_free(scale_arr);
+    const base_arr = blk: {
+        const sc = mlx.engine.enter(s);
+        defer sc.end();
+        const b_data: [24]f32 = @splat(0.0);
+        break :blk mlx.mlx_array_new_data(&b_data, &[_]c_int{24}, 1, .float32);
+    };
+    defer _ = mlx.mlx_array_free(base_arr);
+
+    // Enter a dry recording (planActive() == true) with `mlx.engine.active == false`, using an uncached epsilon.
+    var driver: plan_api.Driver = .{ .gpa = std.testing.allocator };
+    defer driver.deinit();
+    var rec = plan_api.Recorder.begin(std.testing.allocator);
+    defer rec.deinit();
+    try core.beginRecording(.{ .dry = .{ .driver = &driver } }, &rec);
+    defer core.endRecording() catch {};
+
+    // Must allocate the scalar on Cooler stream `s` (NOT MLX), so `hcCollapse` succeeds cleanly in dry recording!
+    const eps_uncached: f32 = 1.234567e-5;
+    const ref = try getHcEps(s, eps_uncached);
+    defer if (ref.owned) {
+        _ = mlx.mlx_array_free(ref.arr);
+    };
+    try std.testing.expect(mlx.engine.isOurs(ref.arr));
 }

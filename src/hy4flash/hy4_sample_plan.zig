@@ -107,3 +107,38 @@ test "hy4 sample plan: sampleRowsMax covers grouped joined rows without clamping
     const n32 = sample_arena.fillAscendingCuts(32, 6, &cuts);
     try testing.expectEqualSlices(usize, &.{ 2, 3, 4, 5, 6 }, cuts[0..n32]);
 }
+
+test "hunt repro: sample_arena.recordJoinedSamples must clamp n_rows to logits_rows when sample_rows_max > logits_rows" {
+    const testing = std.testing;
+    try api.requireGpu();
+    const s = api.stream();
+    const eng_was = api.engine.enabled;
+    api.engine.enable();
+    defer @import("../test_support.zig").restoreEngine(eng_was);
+    const scope = api.enter(s);
+    defer scope.end();
+
+    // logits_block has 8 rows (verify_rows_max), while joined=16 and sample_rows_max=16.
+    const vocab: c_int = 64;
+    const logits_rows: c_int = 8;
+    const logits_blk = try api.zeros(&[_]c_int{ logits_rows, vocab }, .float32);
+    defer api.free(logits_blk);
+
+    var narrow_need: plan.region.Need = .{};
+    // Must clamp n_rows <= logits_rows (8) instead of slicing rows 8..15 out of bounds on [8, 64].
+    try sample_arena.recordJoinedSamples(
+        "[hunt]",
+        logits_blk,
+        @intCast(vocab),
+        s,
+        testing.allocator,
+        &narrow_need,
+        plan.region.default_alignment,
+        plan.region.test_guard,
+        16, // joined
+        logits_rows, // 8
+        16, // sample_rows_max
+        16, // max_rows_cap
+        .{},
+    );
+}

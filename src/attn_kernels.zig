@@ -1573,9 +1573,9 @@ fn getAttnF32Scalar(s: mlx.mlx_stream, v: f32) !ScalarRef {
     if (attn_f32_scalars.get(side, key)) |arr| return .{ .arr = arr, .owned = false };
     const one = [_]c_int{1};
     const data = [_]f32{v};
-    if (mlx.engine.planActive()) return .{ .arr = try mlx.newData(&data, &one, .float32), .owned = true };
     const scope = mlx.engine.enter(s);
     defer scope.end();
+    if (mlx.engine.planActive()) return .{ .arr = try mlx.newData(&data, &one, .float32), .owned = true };
     return .{ .arr = try attn_f32_scalars.put(side, key, mlx.mlx_array_new_data(&data, &one, 1, .float32)), .owned = false };
 }
 
@@ -1584,9 +1584,9 @@ fn getAttnI32Scalar(s: mlx.mlx_stream, v: i32) !ScalarRef {
     if (attn_i32_scalars.get(side, v)) |arr| return .{ .arr = arr, .owned = false };
     const one = [_]c_int{1};
     const data = [_]i32{v};
-    if (mlx.engine.planActive()) return .{ .arr = try mlx.newData(&data, &one, .int32), .owned = true };
     const scope = mlx.engine.enter(s);
     defer scope.end();
+    if (mlx.engine.planActive()) return .{ .arr = try mlx.newData(&data, &one, .int32), .owned = true };
     return .{ .arr = try attn_i32_scalars.put(side, v, mlx.mlx_array_new_data(&data, &one, 1, .int32)), .owned = false };
 }
 
@@ -1595,9 +1595,9 @@ fn getAttnDummyBool4(s: mlx.mlx_stream) !ScalarRef {
     if (attn_dummy_bools.get(side, {})) |arr| return .{ .arr = arr, .owned = false };
     const data = [_]bool{false};
     const shape = [_]c_int{ 1, 1, 1, 1 };
-    if (mlx.engine.planActive()) return .{ .arr = try mlx.newData(&data, &shape, .bool_), .owned = true };
     const scope = mlx.engine.enter(s);
     defer scope.end();
+    if (mlx.engine.planActive()) return .{ .arr = try mlx.newData(&data, &shape, .bool_), .owned = true };
     return .{ .arr = try attn_dummy_bools.put(side, {}, mlx.mlx_array_new_data(&data, &shape, 4, .bool_)), .owned = false };
 }
 
@@ -3445,4 +3445,36 @@ test "metal_def: config cache hits on matching key, misses on field changes, evi
     def.deinit();
     try testing.expectEqual(@as(u8, 0), def.cfgs.len);
     try testing.expect(def.built == null);
+}
+
+test "hunt repro: attn_kernels scalar SideCache helpers under planActive without outer engine.enter must allocate on Cooler, not MLX" {
+    const testing = std.testing;
+    try mlx.requireGpu();
+    const core = @import("tensor/core.zig");
+    const plan_api = @import("tensor/plan/plan_api.zig");
+    const s = mlx.engine.stream();
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer @import("test_support.zig").restoreEngine(was_enabled);
+
+    try testing.expect(!mlx.engine.active);
+
+    var driver: plan_api.Driver = .{ .gpa = testing.allocator };
+    defer driver.deinit();
+    var rec = plan_api.Recorder.begin(testing.allocator);
+    defer rec.deinit();
+    try core.beginRecording(.{ .dry = .{ .driver = &driver } }, &rec);
+    defer core.endRecording() catch {};
+
+    const f_ref = try getAttnF32Scalar(s, 0.1234567);
+    defer if (f_ref.owned) {
+        _ = mlx.mlx_array_free(f_ref.arr);
+    };
+    try testing.expect(mlx.engine.isOurs(f_ref.arr));
+
+    const i_ref = try getAttnI32Scalar(s, 987654);
+    defer if (i_ref.owned) {
+        _ = mlx.mlx_array_free(i_ref.arr);
+    };
+    try testing.expect(mlx.engine.isOurs(i_ref.arr));
 }
