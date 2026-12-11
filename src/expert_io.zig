@@ -1,5 +1,6 @@
 const std = @import("std");
 const io_util = @import("io_util.zig");
+const uncached_read = @import("uncached_read.zig");
 const mlx = @import("mlx.zig");
 const log = @import("log.zig");
 const wired_pin = @import("wired_pin.zig");
@@ -271,6 +272,9 @@ const Worker = struct {
     completed: usize = 0,
     bytes: u64 = 0,
     bounce: []align(align_bytes) u8 = &.{},
+    /// Page-aligned window for `uncached_read` when a job's payload does not fit
+    /// the bounce capacity with its alignment padding (see `runJob`).
+    scratch: []align(align_bytes) u8 = &.{},
 };
 
 pub const FillPool = struct {
@@ -324,7 +328,10 @@ pub const FillPool = struct {
     pub fn destroy(self: *FillPool) void {
         const allocator = self.allocator;
         self.shutdown(self.threads.len);
-        for (self.workers) |w| if (w.bounce.len != 0) allocator.free(w.bounce);
+        for (self.workers) |w| {
+            if (w.bounce.len != 0) allocator.free(w.bounce);
+            if (w.scratch.len != 0) allocator.free(w.scratch);
+        }
         allocator.free(self.workers);
         allocator.free(self.threads);
         allocator.destroy(self);
@@ -466,6 +473,14 @@ pub const FillPool = struct {
         self.failure = f;
     }
 
+    fn scratchFor(self: *FillPool, worker: usize) ?[]align(align_bytes) u8 {
+        const w = &self.workers[worker];
+        if (w.scratch.len != 0) return w.scratch;
+        const fresh = self.allocator.alignedAlloc(u8, .fromByteUnits(align_bytes), uncached_read.scratch_bytes) catch return null;
+        w.scratch = fresh;
+        return w.scratch;
+    }
+
     fn bounceFor(self: *FillPool, worker: usize, len: usize) ?[]align(align_bytes) u8 {
         const w = &self.workers[worker];
         if (w.bounce.len >= len) return w.bounce;
@@ -480,22 +495,42 @@ pub const FillPool = struct {
     const ReadResult = struct { done: usize, reason: ?FailureReason };
 
     fn preadInto(fd: std.c.fd_t, dst: []u8, offset: u64, required: usize) ReadResult {
-        if (required > 0 and io_util.checkedOffT(offset, required) == null) {
-            return .{ .done = 0, .reason = .read_failed };
-        }
-        var done: usize = 0;
-        while (done < dst.len) {
-            const off = io_util.checkedOffT(offset, done) orelse
-                return .{ .done = done, .reason = if (done < required) .read_failed else null };
-            const got = std.c.pread(fd, dst[done..].ptr, dst.len - done, off);
-            if (got < 0) {
-                if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
-                return .{ .done = done, .reason = if (done < required) .read_failed else null };
+        return preadIntoScratch(fd, dst, offset, required, &.{});
+    }
+
+    /// Like `preadInto`, but when `scratch` is usable and the read is not already
+    /// page-aligned (offset AND buffer), payload windows go through the aligned
+    /// scratch so an `F_NOCACHE` fd never sees an unaligned pread. `done` counts
+    /// bytes delivered into `dst` (payload bytes, padding excluded) when scratch
+    /// is used; with empty scratch it is the raw byte count (legacy semantics).
+    fn preadIntoScratch(fd: std.c.fd_t, dst: []u8, offset: u64, required: usize, scratch: []u8) ReadResult {
+        const page = pageSize();
+        const usable = scratch.len >= page and scratch.len % page == 0 and @intFromPtr(scratch.ptr) % page == 0;
+        if (!usable or (offset % @as(u64, @intCast(page)) == 0 and @intFromPtr(dst.ptr) % page == 0)) {
+            if (required > 0 and io_util.checkedOffT(offset, required) == null) {
+                return .{ .done = 0, .reason = .read_failed };
             }
-            if (got == 0) return .{ .done = done, .reason = if (done < required) .past_eof else null };
-            done += @intCast(got);
+            var done: usize = 0;
+            while (done < dst.len) {
+                const off = io_util.checkedOffT(offset, done) orelse
+                    return .{ .done = done, .reason = if (done < required) .read_failed else null };
+                const got = std.c.pread(fd, dst[done..].ptr, dst.len - done, off);
+                if (got < 0) {
+                    if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
+                    return .{ .done = done, .reason = if (done < required) .read_failed else null };
+                }
+                if (got == 0) return .{ .done = done, .reason = if (done < required) .past_eof else null };
+                done += @intCast(got);
+            }
+            return .{ .done = done, .reason = null };
         }
-        return .{ .done = done, .reason = null };
+        // Aligned path: dst.len is the full window (head pad + payload + tail pad).
+        _ = io_util.checkedOffT(offset, required) orelse return .{ .done = 0, .reason = .read_failed };
+        uncached_read.read(fd, dst, offset, scratch) catch |e| {
+            const reason: FailureReason = if (e == error.FillShortRead) .past_eof else .read_failed;
+            return .{ .done = 0, .reason = reason };
+        };
+        return .{ .done = dst.len, .reason = null };
     }
 
     fn runJob(self: *FillPool, worker: usize, files: []const std.c.fd_t, plan: *const FillPlan, index: usize) void {
@@ -516,15 +551,17 @@ pub const FillPool = struct {
             read_offset = pageRoundDown(job.offset);
             head = @intCast(job.offset - read_offset);
             var want: usize = @intCast(pageRoundUp(@as(u64, head) + job.len));
-            // Alignment padding must not reject a payload that fits the buffer.
-            // F_NOCACHE permits an exact positioned read at an unaligned offset.
-            if (want > self.opts.bounce_cap) {
+            self.mu.lockUncancelable(io);
+            var buf = self.bounceFor(worker, want);
+            if (buf == null and want > self.opts.bounce_cap) {
+                // Alignment padding pushed the window past the bounce cap: read
+                // the exact payload through the aligned scratch instead (the
+                // landing copy below still runs; `want` shrinks to the payload).
                 read_offset = job.offset;
                 head = 0;
                 want = len;
+                buf = self.bounceFor(worker, want);
             }
-            self.mu.lockUncancelable(io);
-            const buf = self.bounceFor(worker, want);
             self.mu.unlock(io);
             if (buf == null) {
                 self.finishFailed(worker, plan, job, .bounce_unavailable);
@@ -534,7 +571,14 @@ pub const FillPool = struct {
         }
         const required = head + len;
         const started = std.Io.Timestamp.now(io, .boot);
-        const result = preadInto(files[job.file], target, read_offset, required);
+        const aligned_window = !job.direct and head != 0;
+        const result = if (aligned_window) preadInto(files[job.file], target, read_offset, required) else blk: {
+            self.mu.lockUncancelable(io);
+            const scr = self.scratchFor(worker);
+            self.mu.unlock(io);
+            const sc: []u8 = if (scr) |b| b else &.{};
+            break :blk preadIntoScratch(files[job.file], target, read_offset, required, sc);
+        };
         const elapsed: u64 = @intCast(@max(@as(i96, 0), started.untilNow(io, .boot).nanoseconds));
         const delivered: usize = if (result.done > head) result.done - head else 0;
         if (!job.direct) {
@@ -1565,7 +1609,7 @@ fn readOpLess(_: void, a: ReadOp, b: ReadOp) bool {
     return a.offset < b.offset;
 }
 
-/// Persistent worker pool for sequential offset-sorted direct `pread` batches (`io_util.readExact`).
+/// Persistent worker pool for sequential offset-sorted, page-aligned `F_NOCACHE` reads.
 /// Sorts jobs by `(fd, offset)` for NVMe throughput, splits reads larger than `chunk_bytes` so huge
 /// tensors parallelize across workers, coalesces small strided TP reads into 2 MiB bounce chunks,
 /// optionally runs SIMD FP8 validation inside workers while bytes are hot in L1/L2, and reuses
@@ -1600,6 +1644,7 @@ pub const IoPool = struct {
     err: anyerror = error.FillReadFailed,
 
     chunks: std.ArrayList(ReadOp) = .empty,
+    scratch: []align(align_bytes) u8 = &.{},
 
     pub fn init(allocator: std.mem.Allocator, workers_in: usize) IoPool {
         return initWithChunk(allocator, workers_in, default_chunk);
@@ -1625,9 +1670,10 @@ pub const IoPool = struct {
             self.spawned = 0;
         }
         self.chunks.deinit(self.allocator);
+        self.allocator.free(self.scratch);
     }
 
-    /// Reads `dst.len` bytes from `fd` at `offset` directly into `dst`, splitting huge reads across workers.
+    /// Reads `dst.len` bytes from `fd` at `offset`, splitting huge reads across workers.
     pub fn readOne(self: *IoPool, fd: std.c.fd_t, dst: []u8, offset: u64) !void {
         if (dst.len == 0) return;
         return self.readBatch(&.{.{ .fd = fd, .offset = offset, .dst = dst }});
@@ -1653,14 +1699,14 @@ pub const IoPool = struct {
         }
     }
 
-    fn executeReadOp(item: ReadOp, bounce: []u8) !void {
+    fn executeReadOp(item: ReadOp, bounce: []u8, scratch: []u8) !void {
         if (item.outer <= 1) {
-            try readExact(item.fd, item.dst, item.offset);
+            try uncached_read.read(item.fd, item.dst, item.offset, scratch);
         } else {
             const stride: usize = @intCast(item.run_bytes);
             const piece = item.piece_bytes;
             const span = (item.outer - 1) * stride + piece;
-            try readExact(item.fd, bounce[0..span], item.offset);
+            try uncached_read.read(item.fd, bounce[0..span], item.offset, scratch);
             for (0..item.outer) |k| {
                 io_util.fastCopy(item.dst[k * piece ..][0..piece], bounce[k * stride ..][0..piece]);
             }
@@ -1674,8 +1720,7 @@ pub const IoPool = struct {
 
     /// Validates all `(offset, dst.len)` via `io_util.checkedOffT`, splits reads > `chunk_bytes`,
     /// coalesces small strided reads into 2 MiB bounce chunks, sorts all chunks by `(fd, offset)`,
-    /// and reads directly into destination buffers across persistent workers (with optional in-worker
-    /// SIMD FP8 validation).
+    /// and reads aligned windows across persistent workers (with optional in-worker SIMD FP8 validation).
     pub fn readBatch(self: *IoPool, reads: []const ReadOp) !void {
         if (reads.len == 0) return;
         self.chunks.clearRetainingCapacity();
@@ -1753,6 +1798,9 @@ pub const IoPool = struct {
             }
         }
         if (self.chunks.items.len == 0) return;
+        if (self.scratch.len == 0) {
+            self.scratch = try self.allocator.alignedAlloc(u8, .fromByteUnits(align_bytes), (self.max_threads + 1) * uncached_read.scratch_bytes);
+        }
 
         if (self.chunks.items.len > 1) {
             std.mem.sort(ReadOp, self.chunks.items, {}, readOpLess);
@@ -1762,7 +1810,7 @@ pub const IoPool = struct {
             const bounce: []u8 = if (max_span > 0) try self.allocator.alloc(u8, max_span) else &.{};
             defer if (bounce.len > 0) self.allocator.free(bounce);
             for (self.chunks.items) |item| {
-                try executeReadOp(item, bounce);
+                try executeReadOp(item, bounce, self.scratchFor(0));
             }
             return;
         }
@@ -1780,7 +1828,7 @@ pub const IoPool = struct {
             const bounce: []u8 = if (max_span > 0) try self.allocator.alloc(u8, max_span) else &.{};
             defer if (bounce.len > 0) self.allocator.free(bounce);
             for (self.chunks.items) |item| {
-                try executeReadOp(item, bounce);
+                try executeReadOp(item, bounce, self.scratchFor(0));
             }
             return;
         }
@@ -1818,6 +1866,10 @@ pub const IoPool = struct {
         if (failed) return first_err;
     }
 
+    fn scratchFor(self: *IoPool, worker_slot: usize) []u8 {
+        return self.scratch[worker_slot * uncached_read.scratch_bytes ..][0..uncached_read.scratch_bytes];
+    }
+
     fn claimAndRun(self: *IoPool, worker_slot: usize) void {
         const items = self.items;
         const bounce: []u8 = if (self.bounce_stride > 0)
@@ -1827,7 +1879,7 @@ pub const IoPool = struct {
         while (!self.failed.load(.acquire)) {
             const idx = self.next.fetchAdd(1, .monotonic);
             if (idx >= items.len) return;
-            executeReadOp(items[idx], bounce) catch |e| {
+            executeReadOp(items[idx], bounce, self.scratchFor(worker_slot)) catch |e| {
                 if (self.failed.cmpxchgStrong(false, true, .acq_rel, .acquire) == null) self.err = e;
                 return;
             };
