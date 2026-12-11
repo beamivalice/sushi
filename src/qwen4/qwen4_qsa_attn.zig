@@ -1242,6 +1242,88 @@ pub fn qsaAlignedSparseAttnWith(s: mlx.mlx_stream, q: mlx.mlx_array, view: *Dens
     return result;
 }
 
+/// Slice a `[1,H,T,D]` triple (or dense pair) to its first `len` kv rows.
+fn sliceKv(s: mlx.mlx_stream, arr: mlx.mlx_array, len: c_int) !mlx.mlx_array {
+    const sh = mlx.getShape(arr);
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_slice(&out, arr, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, sh[1], len, sh[3] }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+    return out;
+}
+
+pub var qsa_batched_slots_override: ?bool = null;
+
+/// Whether S=1 batched-decode slots on quantized caches share ONE split-K launch
+/// (`attn_kernels.splitKAttnBatchedDispatch`) instead of N per-slot dispatches.
+/// Default on; the override restores the per-slot arms (bit-identical either way —
+/// the slots launch runs each slot's rows through the same tiles/splits).
+pub fn qsaBatchedSlotsEnabled() bool {
+    return qsa_batched_slots_override orelse true;
+}
+
+/// One batched decode step's sparse attention for slots whose rows all sit past the
+/// indexer budget (the aligned arm's `cut == 0` case): a single slots split-K launch
+/// over the packed triples. Dense caches keep the per-slot solo dispatch (the slots
+/// kernel binds packed triples only). Null = declined; the caller keeps its arms.
+pub fn qsaBatchedSlotsAttn(
+    s: mlx.mlx_stream,
+    q_rope: mlx.mlx_array, // [N, Hq, 1, 256] bf16
+    views: []DenseKVView,
+    blocks: []const mlx.mlx_array,
+    ratio: c_int,
+    attn_scale: f32,
+    adaptive_nsplit: bool,
+) !?mlx.mlx_array {
+    if (!qsaBatchedSlotsEnabled()) return null;
+    if (!qsaAttnKernelEnabled()) return null;
+    const qs = mlx.getShape(q_rope);
+    const n: usize = @intCast(qs[0]);
+    if (n < 2 or n > trunk_mod.MAX_BATCH_ROWS) return null;
+    if (qs[2] != 1 or qs[3] != 256) return null;
+    if (mlx.mlx_array_dtype(q_rope) != .bfloat16) return null;
+    if (views.len != n or blocks.len != n) return null;
+    if (views[0].kv_cap <= 0) return null; // capacity unknown: per-slot strides win
+    const bits: u8 = views[0].bits;
+    const gs: u32 = views[0].group_size;
+    if (!KVQuantConfig.supportedBits(bits) or gs == 0 or @rem(@as(u32, 256), gs) != 0 or gs % 8 != 0) return null;
+    const h_kv0 = mlx.getShape(views[0].k_triple_q)[1];
+    if (h_kv0 <= 0 or @rem(qs[1], h_kv0) != 0) return null;
+    const gqa = @divExact(qs[1], h_kv0);
+    if (gqa <= 0 or gqa > 64) return null;
+    // The key's q_shape[0] is the slot count; the solo key it embeds carries batch 1.
+    const nsplit = if (adaptive_nsplit) qsaAttnNSplitFor(1, h_kv0) else qsaAttnNSplit();
+    const key = QsaAttnCfgKey{
+        .q_shape = ShapeKey.from(qs),
+        .h_kv = h_kv0,
+        .dv = 256,
+        .bits = bits,
+        .gs = gs,
+        .quant = true,
+        .sparse = true,
+        .nsg = @divTrunc(gqa + 7, 8),
+        .nsgt = qsaAttnSimdgroups(1, h_kv0, @divTrunc(gqa + 7, 8), nsplit),
+        .nsplit = nsplit,
+        .bk = qsaAttnBk(),
+        .ratio = ratio,
+        .dtype = .bfloat16,
+    };
+    const alloc = std.heap.page_allocator;
+    var arrays = try alloc.alloc([6]mlx.mlx_array, n);
+    defer alloc.free(arrays);
+    var caps = try alloc.alloc(c_int, n);
+    defer alloc.free(caps);
+    for (views, 0..) |*v, i| {
+        if (!v.has_quant_triple or v.bits != bits or v.group_size != gs or v.kv_cap <= 0) return null;
+        arrays[i] = .{ v.k_triple_q, v.k_triple_scales, v.k_triple_biases, v.v_triple_q, v.v_triple_scales, v.v_triple_biases };
+        caps[i] = v.kv_cap;
+    }
+    const out = (try attn_kernels.splitKAttnBatchedDispatch(s, q_rope, blocks, arrays, caps, attn_scale, key)) orelse return null;
+    if (qsa_attn_engaged_bits.take(8)) {
+        log.info("[qsa-attn] engaged (slots={d} S=1 gqa={d} bk={d} nsplit={d})\n", .{ n, gqa, key.bk, key.nsplit });
+    }
+    return out;
+}
+
 pub fn qsaBatchedGatherAttn(
     allocator: std.mem.Allocator,
     s: mlx.mlx_stream,
@@ -1279,6 +1361,24 @@ pub fn qsaBatchedGatherAttnWith(
     if (masks.len != 0 and masks.len != n) return error.QsaBatchedGatherLen;
     if (out_arms.len != 0 and out_arms.len != n) return error.QsaBatchedGatherLen;
     const standin_sdpa = qwen4Standin().attn_sdpa;
+    // S=1 slots on block lists over quantized caches share ONE fused launch
+    // (the slots split-K kernel); a decline keeps the per-slot arms below.
+    // Eligibility mirrors the aligned arm's `cut == 0`: every slot's rows sit
+    // past the indexer budget, so no dense-prefix rows need the solo arm.
+    const all_blocks = for (blocks, 0..) |b, i| {
+        if (b.ctx == null or (i < masks.len and masks[i].ctx != null)) break false;
+    } else true;
+    const all_past_budget = for (views) |*v| {
+        if (budget > 0 and v.kShape()[2] - seq_len < budget + ratio - 1) break false;
+    } else true;
+    if (seq_len == 1 and n >= 2 and n <= attn_kernels.QSA_ATTN_SLOTS_MAX and all_blocks and all_past_budget and !standin_sdpa) {
+        if (try qsaBatchedSlotsAttn(s, q_rope, views, blocks, ratio, attn_scale, adaptive_nsplit)) |out| {
+            if (out_arms.len == n) {
+                for (out_arms) |*a| a.* = .decode_gather;
+            }
+            return out;
+        }
+    }
     var outs = try allocator.alloc(mlx.mlx_array, n);
     defer allocator.free(outs);
     var built: usize = 0;
@@ -1820,6 +1920,134 @@ test "qsa batched gather S=2 and S=4: N=1 is byte-identical to solo verify, N=2 
         defer _ = mlx.mlx_vector_array_free(wvec);
         try mlx.check(mlx.mlx_concatenate_axis(&want, wvec, 0, s));
         try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(bat2, want, s));
+    }
+}
+
+test "qsa batched slots S=1: one slots launch is byte-identical to per-slot sparse solos (gqa 8 and 12)" {
+    // The multi-slot split-K launch (#1677): 2 slots at S=1 over quantized caches
+    // with DIFFERENT kv lengths and buffer capacities (capacity > length exercises
+    // the `meta` stride derivation). Each slot's rows run the same tiles/splits as
+    // its solo dispatch, so the batched output must equal the stacked solos bit for
+    // bit — at both production geometries (qwen4_moe gqa=8: 16 q / 2 kv heads;
+    // qwen4_exp gqa=12: 24 q / 2 kv heads).
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const ta = std.testing.allocator;
+    qsa_batched_slots_override = true;
+    defer qsa_batched_slots_override = null;
+    qwen4_qsa_gather.qsa_batched_gather_override = true;
+    defer qwen4_qsa_gather.qsa_batched_gather_override = null;
+    var prng = std.Random.DefaultPrng.init(0x51a75);
+    const rnd = prng.random();
+    const ratio: c_int = 4;
+    const kb: c_int = 5;
+    const hkv: c_int = 2;
+    const hd: c_int = 256;
+    const scale: f32 = 1.0 / 16.0;
+    const geoms = [_]struct { hq: c_int, label: []const u8 }{
+        .{ .hq = 16, .label = "qwen4_moe gqa=8" },
+        .{ .hq = 24, .label = "qwen4_exp gqa=12" },
+    };
+    for (geoms) |g| {
+        const hq = g.hq;
+        // Slot 0: kv 300 in a 384-capacity buffer; slot 1: kv 257 in 320.
+        const caps = [_]c_int{ 384, 320 };
+        const kvs = [_]c_int{ 300, 257 };
+        var qs: [2]mlx.mlx_array = undefined;
+        var views: [2]DenseKVView = undefined;
+        var quants: [2]struct { kq: kv_quant.QuantizedKV, vq: kv_quant.QuantizedKV } = undefined;
+        var fxs: [2]QsaBlockFixture = undefined;
+        var dense_kv: [2]struct { k: mlx.mlx_array, v: mlx.mlx_array } = undefined;
+        for (0..2) |i| {
+            qs[i] = try attn256RandBf16(rnd, &[_]c_int{ 1, hq, 1, hd }, s);
+            const kfull = try attn256RandBf16(rnd, &[_]c_int{ 1, hkv, caps[i], hd }, s);
+            defer _ = mlx.mlx_array_free(kfull);
+            const vfull = try attn256RandBf16(rnd, &[_]c_int{ 1, hkv, caps[i], hd }, s);
+            defer _ = mlx.mlx_array_free(vfull);
+            var kslice = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(kslice);
+            try mlx.check(mlx.mlx_slice(&kslice, kfull, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, hkv, kvs[i], hd }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+            var vslice = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(vslice);
+            try mlx.check(mlx.mlx_slice(&vslice, vfull, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, hkv, kvs[i], hd }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+            // Quantize the full-capacity buffer, then slice the triples to the
+            // live length: rows 0..kv are the same codes either way (quantization
+            // is per-row), and the slice keeps the capacity stride — exactly the
+            // production cache layout the slots kernel derives strides from.
+            var kq_full = try kv_quant.quantizeAffine(s, kfull, 64, 8);
+            defer kq_full.deinit();
+            var vq_full = try kv_quant.quantizeAffine(s, vfull, 64, 8);
+            defer vq_full.deinit();
+            quants[i].kq = .{
+                .q = try sliceKv(s, kq_full.q, kvs[i]),
+                .scales = try sliceKv(s, kq_full.scales, kvs[i]),
+                .biases = try sliceKv(s, kq_full.biases, kvs[i]),
+            };
+            quants[i].vq = .{
+                .q = try sliceKv(s, vq_full.q, kvs[i]),
+                .scales = try sliceKv(s, vq_full.scales, kvs[i]),
+                .biases = try sliceKv(s, vq_full.biases, kvs[i]),
+            };
+            dense_kv[i].k = kslice;
+            dense_kv[i].v = vslice;
+        }
+        defer for (0..2) |i| {
+            _ = mlx.mlx_array_free(qs[i]);
+            quants[i].kq.deinit();
+            quants[i].vq.deinit();
+            _ = mlx.mlx_array_free(dense_kv[i].k);
+            _ = mlx.mlx_array_free(dense_kv[i].v);
+        };
+        for (0..2) |i| {
+            fxs[i] = try QsaBlockFixture.build(rnd, 1, kvs[i], kb, ratio);
+            views[i] = .{
+                .k = dense_kv[i].k,
+                .v = dense_kv[i].v,
+                .owned = false,
+                .kv_cap = caps[i],
+                .k_triple_q = quants[i].kq.q,
+                .k_triple_scales = quants[i].kq.scales,
+                .k_triple_biases = quants[i].kq.biases,
+                .v_triple_q = quants[i].vq.q,
+                .v_triple_scales = quants[i].vq.scales,
+                .v_triple_biases = quants[i].vq.biases,
+                .has_quant_triple = true,
+                .bits = 8,
+                .group_size = 64,
+            };
+        }
+        defer for (0..2) |i| fxs[i].deinit();
+
+        // Solo reference per slot (the fused sparse arm over its own triples).
+        var solos: [2]mlx.mlx_array = undefined;
+        for (0..2) |i| {
+            solos[i] = (try qsaSparseAttn(s, qs[i], &views[i], fxs[i].blocks, ratio, scale)) orelse return error.SlotsDeclined;
+        }
+        defer for (solos) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+
+        // One batched step: q stacked [2,Hq,1,256], both views/blocks.
+        var q_n2 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_n2);
+        const qvec = mlx.mlx_vector_array_new_data(&qs, 2);
+        defer _ = mlx.mlx_vector_array_free(qvec);
+        try mlx.check(mlx.mlx_concatenate_axis(&q_n2, qvec, 0, s));
+        const blks = [_]mlx.mlx_array{ fxs[0].blocks, fxs[1].blocks };
+        var arms: [2]QsaArm = undefined;
+        const bat = try qsaBatchedGatherAttn(ta, s, q_n2, &views, &blks, &.{}, ratio, scale, &arms, 0);
+        defer _ = mlx.mlx_array_free(bat);
+        try std.testing.expectEqual(QsaArm.decode_gather, arms[0]);
+        try std.testing.expectEqual(QsaArm.decode_gather, arms[1]);
+
+        var want = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(want);
+        const wvec = mlx.mlx_vector_array_new_data(&solos, 2);
+        defer _ = mlx.mlx_vector_array_free(wvec);
+        try mlx.check(mlx.mlx_concatenate_axis(&want, wvec, 0, s));
+        const diff = try attn256MaxDiff(bat, want, s);
+        errdefer std.debug.print("[qsa-batched-slots] {s} max diff {d}\n", .{ g.label, diff });
+        try std.testing.expectEqual(@as(f32, 0), diff);
     }
 }
 

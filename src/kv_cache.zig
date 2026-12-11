@@ -118,6 +118,11 @@ pub const DenseKVView = struct {
     /// The dense pair is not built yet (`KVCache.updatePacked`): `dense` builds it.
     deferred: bool = false,
 
+    /// Buffer capacity along the kv axis of the triples this view borrows
+    /// (0 = unknown: a hand-built fixture view). The batched slots split-K
+    /// launch derives every stride from it; the solo arm reads real strides.
+    kv_cap: c_int = 0,
+
     /// Builds the dense pair of a deferred view; a view that has it is left as it is. MLX would skip an unread dequant;
     /// the engine runs every op it is given, so a reader that needs the pair asks for it here.
     pub fn dense(self: *DenseKVView, s: mlx.mlx_stream) !void {
@@ -1630,6 +1635,7 @@ pub const KVCache = struct {
                     .v = .{ .ctx = null },
                     .owned = false,
                     .deferred = true,
+                    .kv_cap = @intCast(inPlaceCapacity(entry)),
                     .k_triple_q = entry.key_view,
                     .k_triple_scales = entry.key_scales_view,
                     .k_triple_biases = entry.key_biases_view,
