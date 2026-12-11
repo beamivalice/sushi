@@ -71,6 +71,14 @@ pub fn layoutFor(input: LayoutInput) Layout {
     return input.layout;
 }
 
+/// Sparse long-context `.accept` planning (keeping the single-chunk policy past 8K, the monotone
+/// lower envelope, 1-round warm probes, and skipping post-lookup width trials) applies only on
+/// `.long` tables running on NAX hardware, where QSA attention stays O(budget) and verify has a
+/// flat width knee. Dense `.legacy` packs and non-NAX Macs keep the planning unchanged.
+pub fn longCtxAcceptFor(layout: Layout, has_nax: bool) bool {
+    return layout == .long and has_nax;
+}
+
 /// Buckets the layout uses; cells past it are never written and never active.
 pub fn nBuckets(layout: Layout) usize {
     return switch (layout) {
@@ -402,7 +410,9 @@ pub const Table = struct {
     }
 
     fn trusted(self: *const Table, width: u32, bucket: usize) bool {
-        return width <= MAX_WIDTH and self.cells[width][bucket].n >= MIN_SAMPLES;
+        if (width > MAX_WIDTH or bucket >= N_BUCKETS) return false;
+        const c = self.cells[width][bucket];
+        return c.n >= MIN_SAMPLES and std.math.isFinite(c.ms) and c.ms > 0;
     }
 
     /// Measured round ms at exactly this width (MIN_SAMPLES folded), or null.
@@ -523,6 +533,20 @@ pub const Table = struct {
         return null;
     }
 
+    /// Probe block length for a width trial on `target` in `bucket`: once a NAX `.long` (sparse
+    /// long-context) table already trusts `target`'s `round_ms` and saw it within `RESEED_GAP`,
+    /// 1 round refreshes the acceptance EMAs without paying the 3-round block drag; dense
+    /// (`.legacy`) tables, non-NAX devices, and unmeasured/stale widths keep `EXPLORE_BLOCK`.
+    pub fn probeBlockFor(self: *const Table, target: u32, bucket: usize, allow_short: bool) u32 {
+        if (allow_short and target <= MAX_WIDTH and bucket < nBuckets(self.layout) and
+            self.measuredMs(target, bucket) != null and
+            self.seq -| self.cells[target][bucket].last_seen < RESEED_GAP)
+        {
+            return 1;
+        }
+        return EXPLORE_BLOCK;
+    }
+
     pub fn widestMeasured(self: *const Table, bucket: usize) ?u32 {
         var i: usize = MAX_WIDTH + 1;
         while (i > 0) {
@@ -620,6 +644,12 @@ pub const TrialSchedule = struct {
     last_force: bool = false,
 
     pub fn force(t: *TrialSchedule, round_idx: u32, period: u32, reread: bool) bool {
+        return t.forceBlock(round_idx, period, EXPLORE_BLOCK, reread);
+    }
+
+    /// `force` with the block length a layout asks for (`Table.probeBlockFor`): a 1-round warm
+    /// probe on a trusted sparse long-context width refreshes the EMAs without the 3-round drag.
+    pub fn forceBlock(t: *TrialSchedule, round_idx: u32, period: u32, block: u32, reread: bool) bool {
         if (t.last_idx == round_idx) return t.last_force;
         t.last_idx = round_idx;
         t.last_force = blk: {
@@ -632,7 +662,7 @@ pub const TrialSchedule = struct {
             if (reread) t.next_trial = @min(t.next_trial, t.armed_at + period);
             if (round_idx >= t.next_trial) {
                 t.trials += 1;
-                t.trial_end = round_idx + EXPLORE_BLOCK;
+                t.trial_end = round_idx + @max(@as(u32, 1), block);
                 t.armed_at = t.trial_end;
                 t.next_trial = t.trial_end + period;
                 break :blk true;
@@ -1764,4 +1794,38 @@ test "round_cost: trialPeriod clamps huge timing ratios before integer conversio
 test "round_cost: trialPeriod guards non-finite inputs without panicking" {
     const p = trialPeriod(std.math.inf(f32), 1.0);
     try testing.expect(p >= EXPLORE_PERIOD and p <= EXPLORE_PERIOD_MAX);
+}
+
+test "longCtxAcceptFor: only a .long layout on NAX keeps the sparse long-context accept policy" {
+    try testing.expect(longCtxAcceptFor(.long, true));
+    try testing.expect(!longCtxAcceptFor(.long, false));
+    try testing.expect(!longCtxAcceptFor(.legacy, true));
+    try testing.expect(!longCtxAcceptFor(.full_attention, true));
+}
+
+test "Table.probeBlockFor: a trusted, recently seen width takes a 1-round warm probe" {
+    var t = Table{ .layout = .long };
+    const kv: u32 = 262144;
+    for (0..MIN_SAMPLES) |_| _ = t.observe(5, kv, 22.0, 2.2, true, false);
+    const b = t.bucketToRead(kv).?;
+    try testing.expectEqual(@as(u32, 1), t.probeBlockFor(5, b, true));
+    // Unmeasured width, a disallowed (dense/non-NAX) table, and a stale cell all keep the block.
+    try testing.expectEqual(EXPLORE_BLOCK, t.probeBlockFor(6, b, true));
+    try testing.expectEqual(EXPLORE_BLOCK, t.probeBlockFor(5, b, false));
+    t.seq +%= RESEED_GAP;
+    try testing.expectEqual(EXPLORE_BLOCK, t.probeBlockFor(5, b, true));
+}
+
+test "TrialSchedule.forceBlock: a 1-round probe ends its block where force's 3-round one does not" {
+    var warm: TrialSchedule = .{};
+    var block: TrialSchedule = .{};
+    warm.startAt(10);
+    block.startAt(10);
+    try testing.expect(warm.forceBlock(10, 8, 1, false));
+    try testing.expectEqual(@as(u32, 11), warm.trial_end);
+    try testing.expect(block.forceBlock(10, 8, EXPLORE_BLOCK, false));
+    try testing.expectEqual(@as(u32, 13), block.trial_end);
+    // The idempotent re-ask inside the block answers the same either way.
+    try testing.expect(warm.forceBlock(10, 8, 1, false));
+    try testing.expect(block.forceBlock(10, 8, EXPLORE_BLOCK, false));
 }

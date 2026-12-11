@@ -2872,3 +2872,43 @@ test "memoized shape summaries answer the planner's comparisons bit-identically 
         }
     }
 }
+
+test "PlannerPrices.probeEstimate: cold head history prices from warm pool and only standing samples bind" {
+    var xfm: Trunk = undefined;
+    xfm.spec = .{ .round_cost = .{ .layout = .long } };
+    var model: LoadedModel = undefined;
+    model.handle = arch_handle.fixtureHandle(&xfm);
+    var slots_storage: [4]Slot = @splat(Slot.initForTest(std.testing.io, std.testing.allocator, &model));
+    var slots: [4]*Slot = undefined;
+    for (&slots_storage, 0..) |*slot, i| {
+        slot.bindCtxForTest();
+        slot.model = &model;
+        slots[i] = slot;
+    }
+    var warm = group_cost_mod.GroupShape{ .n = 4, .kv_format = 8, .head_format = 8 };
+    @memset(warm.rows[0..4], group_cost_mod.GroupShape.row(1, 1, 1, 2, 1, 2, 1));
+    var cold = group_cost_mod.GroupShape{ .n = 4, .kv_format = 8, .head_format = 8 };
+    @memset(cold.rows[0..4], group_cost_mod.GroupShape.row(1, 1, 1, 2, 1, 1, 1));
+    var prices = PlannerPrices{ .slots = &slots, .geometry = cold };
+    const plain = Planner.Price{ .ms = 27, .variance = 1, .samples = 10 };
+
+    // 1. Single (non-standing) warm sample still prices the probe from the pool, but MUST NOT bind.
+    _ = xfm.spec.mtp_group_cost.observeShape(warm, 75, &.{ 1, 1, 1, 1 }, .round);
+    const est_one_direct = prices.probeEstimate(&.{ 1, 1, 1, 1 }, plain);
+    try testing.expect(!est_one_direct.binding);
+    try testing.expect(est_one_direct.ms >= 75);
+    const est_one_scaled = prices.probeEstimate(&.{ 2, 2, 2, 2 }, plain);
+    try testing.expect(!est_one_scaled.binding);
+    try testing.expect(est_one_scaled.ms > 100);
+
+    // 2. Once standing (MIN_SAMPLES fresh rounds), cold head history still hits the warm pool and binds.
+    for (0..Planner.MIN_SAMPLES - 1) |_| _ = xfm.spec.mtp_group_cost.observeShape(warm, 75, &.{ 1, 1, 1, 1 }, .round);
+    const est_standing = prices.probeEstimate(&.{ 2, 2, 2, 2 }, plain);
+    try testing.expect(est_standing.binding);
+    try testing.expect(est_standing.ms > 100);
+
+    // 3. Once stale past RESEED_GAP, the refusal lapses (`binding = false`).
+    xfm.spec.mtp_group_cost.shape_seq +%= group_cost_mod.RESEED_GAP + 1;
+    const est_stale = prices.probeEstimate(&.{ 1, 1, 1, 1 }, plain);
+    try testing.expect(!est_stale.binding);
+}

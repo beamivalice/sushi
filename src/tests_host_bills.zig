@@ -83,3 +83,20 @@ test {
     _ = @import("tensor/plan/probe_driver.zig");
     _ = @import("tensor/plan/envelope_hash.zig");
 }
+
+test "round_cost: sparse long-context accept policy leaves dense .legacy packs byte-identical" {
+    const round_cost = @import("round_cost.zig");
+    const testing = @import("std").testing;
+    try testing.expect(round_cost.longCtxAcceptFor(.long, true));
+    try testing.expect(!round_cost.longCtxAcceptFor(.legacy, true));
+    // A dense `.legacy` pack never takes the warm 1-round probe, whatever the box.
+    var t = round_cost.Table{ .layout = .legacy };
+    for (0..round_cost.MIN_SAMPLES) |_| _ = t.observe(4, 1000, 20.0, 4.0, true, false);
+    const b = t.bucketToRead(1000).?;
+    try testing.expectEqual(round_cost.EXPLORE_BLOCK, t.probeBlockFor(4, b, round_cost.longCtxAcceptFor(t.layout, true)));
+    // The `.long` grid does, once the width is trusted and fresh.
+    var long = round_cost.Table{ .layout = .long };
+    for (0..round_cost.MIN_SAMPLES) |_| _ = long.observe(4, 262144, 20.0, 4.0, true, false);
+    const lb = long.bucketToRead(262144).?;
+    try testing.expectEqual(@as(u32, 1), long.probeBlockFor(4, lb, round_cost.longCtxAcceptFor(long.layout, true)));
+}

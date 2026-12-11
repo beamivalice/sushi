@@ -11,6 +11,7 @@ const io_util = @import("io_util.zig");
 const log = @import("log.zig");
 const mtp_lookup = @import("mtp_lookup.zig");
 const mtp_mod = @import("mtp.zig");
+const nax_gate = @import("nax_gate.zig");
 const round_cost = @import("round_cost.zig");
 const sampler = @import("sampler.zig");
 const arch_state = @import("arch/handle.zig");
@@ -671,6 +672,48 @@ pub fn mtpVerifyDraftsMax(config: *const model_mod.ModelConfig) u32 {
     return if (arch_state.verifyRowsMax(config)) |rows| @intCast(rows - 1) else mtp_mod.MAX_DEPTH;
 }
 
+/// Sparse long-context planning on NAX (`round_cost.longCtxAcceptFor`): the single-chunk depth
+/// policy stays past 8K, cost inversions are capped, and 1-round warm probes replace the block.
+pub fn mtpLongCtxAccept(layout: round_cost.Layout) bool {
+    return round_cost.longCtxAcceptFor(layout, nax_gate.verifyQmmNaxAvailable());
+}
+
+/// The round's depth policy: `.accept` plans a single chunk (zero chunk-A sync, live per-request
+/// EMAs), `.legacy` lets the EV plan extend into a second chunk. Past `MTP_ACCEPT_MAX_KV` the
+/// verify forward dominates on a dense KV and `.legacy` takes over.
+pub const MtpDepthPolicy = enum { accept, legacy };
+
+/// `.accept` serves KV lengths below this: it was fitted where a round is CPU-build bound and the
+/// chunk-A confidence read costs its whole wait. From here up the verify forward dominates on a
+/// dense KV, the read overlaps GPU work, and a shallow base + chunk B undercuts every single-chunk
+/// depth, so the legacy planner stays.
+pub const MTP_ACCEPT_MAX_KV: u32 = 8192;
+
+pub fn mtpDepthPolicyFor(configured: MtpDepthPolicy, kv_len: u32) MtpDepthPolicy {
+    return if (kv_len >= MTP_ACCEPT_MAX_KV) .legacy else configured;
+}
+
+/// Models with O(budget) sparse long-context attention stay draft-bound past 8K (unlike dense-KV
+/// models, where verify dominates), so `.accept` stays active across all KV lengths. `long_ctx_gated`
+/// is `mtpLongCtxAccept(layout)`: dense `.legacy` packs and non-NAX Macs keep the 8K fallback.
+pub fn mtpDepthPolicyForModel(configured: MtpDepthPolicy, kv_len: u32, long_ctx_gated: bool) MtpDepthPolicy {
+    if (long_ctx_gated) return configured;
+    return mtpDepthPolicyFor(configured, kv_len);
+}
+
+/// Collapse an EV plan to the single chunk `.accept` runs: no extension, no tau.
+pub fn mtpAcceptPlan(plan: MtpRoundPlan) MtpRoundPlan {
+    return .{ .m_lo = plan.m_lo, .m_hi = plan.m_lo, .tau_ln = 0.0, .width_trial = plan.width_trial };
+}
+
+/// The depth policy a round plans under at `kv_len` for a table of `layout`: sparse long-context
+/// models on NAX run single-chunk `.accept` across all KV lengths (including past `MTP_ACCEPT_MAX_KV`),
+/// while dense `.legacy` packs and non-NAX Macs keep `.legacy` unchanged.
+pub fn mtpDepthPolicyAt(layout: round_cost.Layout, kv_len: u32) MtpDepthPolicy {
+    const long_accept = mtpLongCtxAccept(layout);
+    return mtpDepthPolicyForModel(if (long_accept) .accept else .legacy, kv_len, long_accept);
+}
+
 /// A lookup's drafts are verify rows too, so MiMo's stop at its decode-row budget.
 pub fn mtpLookupDraftCap(config: *const model_mod.ModelConfig) u32 {
     return @min(mtp_lookup.MAX_DRAFT_STRONG, mtpVerifyDraftsMax(config));
@@ -1098,6 +1141,12 @@ pub fn mtpRoundPlanInner(self: *Generator) MtpRoundPlan {
     );
     if (plan.m_lo == self.mtp_ev_m_lo_prev) self.mtp_m_lo_streak +|= 1 else self.mtp_m_lo_streak = 0;
     self.mtp_ev_m_lo_prev = plan.m_lo;
+    // Depth policy: sparse long-context models on NAX stay draft-bound past 8K (QSA attention is
+    // O(budget) and NAX verify has a flat width knee), so the single-chunk `.accept` plan — no
+    // chunk-A sync — keeps running there. Dense `.legacy` packs and non-NAX Macs keep the EV plan's
+    // extension unchanged.
+    const long_accept = mtpLongCtxAccept(self.xfm.spec.round_cost.layout);
+    if (mtpDepthPolicyAt(self.xfm.spec.round_cost.layout, kv_len) == .accept) plan = mtpAcceptPlan(plan);
     // Live-cost lever: shorten dry exploration bursts when the MEASURED
     // chunk-A sync is an expensive fraction of the round (mtpExtDryThresholdFor).
     const dry_threshold = mtpExtDryThresholdFor(self.mtp_ev_sync_ms, self.mtp_ev_round_ms);
@@ -1124,13 +1173,22 @@ pub fn mtpRoundPlanInner(self: *Generator) MtpRoundPlan {
     // Width trial: a single-chunk round at the width the table needs
     // next (`mtpWidthTrialTarget`), one 2-round block per period. Never
     // inside a regime trial block (that block is the regime's own
-    // measurement), and only while solo.
-    if (mtpCostTableEnabled() and self.spec_cost_solo and self.mtp_ev_rounds >= self.mtp_regime.trial_end) {
+    // measurement), and only while solo. On sparse long-context (NAX
+    // `.accept`) rounds after a prompt-lookup round the trial is skipped:
+    // the round is not a width sample (`times_round`), so a probe there
+    // measures nothing.
+    const skip_post_lookup = self.mtp_lookup.after_lookup and long_accept;
+    if (mtpCostTableEnabled() and self.spec_cost_solo and !skip_post_lookup and self.mtp_ev_rounds >= self.mtp_regime.trial_end) {
         const base_settled = self.mtp_m_lo_streak >= 2;
         if (mtpWidthTrialTarget(&self.xfm.spec.round_cost, kv_len, plan, cap_free, base_settled)) |target| {
             const period = mtpWidthTrialPeriod(&self.xfm.spec.round_cost, kv_len, plan.m_lo);
             const reread = round_cost.schedulePeriodReread(self.xfm.spec.round_cost.layout);
-            if (mtpWidthTrialForce(&self.mtp_width_trial, self.mtp_ev_rounds, period, reread)) {
+            // Check `bucketOf(kv_len)` (the bucket the trial's samples actually land in), never
+            // `src.bucket` or a borrowed neighbor from `bucketToRead`: a cold long-context bucket
+            // must run a full `EXPLORE_BLOCK` even when a warm short-context bucket trusts `target`.
+            const own_b = self.xfm.spec.round_cost.bucketOf(kv_len);
+            const block = self.xfm.spec.round_cost.probeBlockFor(target, own_b, long_accept);
+            if (self.mtp_width_trial.forceBlock(self.mtp_ev_rounds, period, block, reread)) {
                 plan = mtpWidthTrialPlan(target);
             }
         }
@@ -1384,9 +1442,19 @@ pub const MtpCostSource = struct {
     table: ?*const round_cost.Table = null,
     bucket: usize = 0,
     scale: f32 = 0,
+    /// False = the table prices round TIME only and tokens come from the acceptance EMAs.
+    table_tokens: bool = true,
+    /// True on NAX + sparse long-context (`.long`) tables: enables monotone lower-envelope
+    /// capping and `@max` untrusted-sample flooring without changing dense or non-NAX plans.
+    long_accept: bool = false,
 
     pub fn init(costs: MtpEvCosts, kv_len: u32, table: ?*const round_cost.Table) MtpCostSource {
-        var src = MtpCostSource{ .costs = costs, .kv_len = kv_len, .table = table };
+        const has_nax = if (table) |t| mtpLongCtxAccept(t.layout) else false;
+        return initWithLongAccept(costs, kv_len, table, has_nax);
+    }
+
+    pub fn initWithLongAccept(costs: MtpEvCosts, kv_len: u32, table: ?*const round_cost.Table, long_accept: bool) MtpCostSource {
+        var src = MtpCostSource{ .costs = costs, .kv_len = kv_len, .table = table, .long_accept = long_accept };
         const t = table orelse return src;
         const b = t.bucketToRead(kv_len) orelse return src;
         const ref = t.narrowestMeasured(b) orelse return src;
@@ -1407,15 +1475,14 @@ pub const MtpCostSource = struct {
     /// 6.0 — the 6th draft's rejections cost a rollback the model cannot
     /// see, and the table can.
     pub fn measuredTokens(self: MtpCostSource, m: u32) ?f32 {
-        if (self.scale <= 0) return null;
+        if (!self.table_tokens or self.scale <= 0) return null;
         return self.table.?.measuredTok(m, self.bucket);
     }
 
-    pub fn roundCost(self: MtpCostSource, m: u32, with_sync: bool) f32 {
+    fn rawRoundCost(self: MtpCostSource, m: u32) f32 {
         if (self.scale > 0) {
-            const sync: f32 = if (with_sync) self.costs.sync else 0.0;
             const t = self.table.?;
-            if (t.roundMs(m, self.bucket)) |ms| return ms * self.scale + sync;
+            if (t.roundMs(m, self.bucket)) |ms| return ms * self.scale;
             // Past the widest measured width every extra position costs
             // max(last measured slope, prior marginal): continuous with
             // the table, never more optimistic than the prior (a shallow
@@ -1427,16 +1494,46 @@ pub const MtpCostSource = struct {
                     var k: u32 = w + 1;
                     while (k <= m) : (k += 1) {
                         c += @max(slope, mtpEvMarginalCostAt(self.costs, k, self.kv_len));
-                        // One sample is evidence for WORSE, never for
-                        // cheaper: an untrusted cell floors the cost.
-                        if (t.rawMs(k, self.bucket)) |raw| c = @max(c, raw * self.scale);
+                        // One sample is evidence for WORSE, never for cheaper: an untrusted
+                        // cell floors the cost. Dense and non-NAX `.accept` keep raw-time
+                        // pricing; NAX sparse long-context keeps `@max` so a noisy sample
+                        // cannot invert the envelope.
+                        if (t.rawMs(k, self.bucket)) |raw| {
+                            if (std.math.isFinite(raw) and raw > 0) {
+                                c = if (self.table_tokens or self.long_accept) @max(c, raw * self.scale) else raw * self.scale;
+                            }
+                        }
                     }
-                    return c + sync;
+                    return c;
                 }
             }
         }
-        return mtpEvRoundCostAt(self.costs, m, with_sync, self.kv_len);
+        return mtpEvRoundCostAt(self.costs, m, false, self.kv_len);
     }
+
+    pub fn roundCost(self: MtpCostSource, m: u32, with_sync: bool) f32 {
+        const sync: f32 = if (with_sync) self.costs.sync else 0.0;
+        var c = self.rawRoundCost(m);
+        if (self.scale > 0 and self.long_accept) {
+            // Backward min-envelope over wider trusted widths on sparse long-context tables:
+            // a narrower width cannot physically cost more than a wider steady-state width
+            // (an inversion means the narrower cell caught a cold/contended spike, and would
+            // otherwise lock the plan at the wider width even at 0% tail acceptance).
+            var hi: u32 = m + 1;
+            var step: f32 = 0.0;
+            while (hi <= mtp_mod.MAX_DEPTH) : (hi += 1) {
+                step += @max(MTP_EV_TABLE_MIN_MARGINAL, 0.5 * mtpEvMarginalCostAt(self.costs, hi, self.kv_len));
+                if (self.table.?.measuredMs(hi, self.bucket)) |hi_ms| {
+                    if (std.math.isFinite(hi_ms) and hi_ms > 0) {
+                        const cap_c = hi_ms * self.scale - step;
+                        if (cap_c > 0 and (std.math.isNan(c) or cap_c < c)) c = cap_c;
+                    }
+                }
+            }
+        }
+        return c + sync;
+    }
+
 
     pub fn marginal(self: MtpCostSource, k: u32) f32 {
         if (self.scale > 0 and k >= 1) {
@@ -3030,4 +3127,126 @@ test "mtpRegimeExplorePeriod: huge timing ratios clamp before integer conversion
     };
     const period = mtpRegimeExplorePeriod(r);
     try testing.expect(period >= MTP_REGIME_EXPLORE_PERIOD and period <= MTP_REGIME_EXPLORE_PERIOD_MAX);
+}
+
+test "longCtxAcceptFor: sparse long-context accepts past 8K only on NAX" {
+    try testing.expect(round_cost.longCtxAcceptFor(.long, true));
+    try testing.expect(!round_cost.longCtxAcceptFor(.long, false));
+    try testing.expect(!round_cost.longCtxAcceptFor(.legacy, true));
+    try testing.expect(!round_cost.longCtxAcceptFor(.full_attention, true));
+}
+
+test "MtpCostSource: monotone lower envelope stops an inverted narrow cell locking the base wide" {
+    var tbl = round_cost.Table{ .layout = .long };
+    const kv: u32 = 262144;
+    // A cold/contended spike on w2 (25 ms) beside a clean w5 (22 ms): unfloored, the
+    // narrower width prices WORSE per round and the plan climbs past it.
+    for (0..4) |_| _ = tbl.observe(2, kv, 25.0, 2.0, true, false);
+    for (0..4) |_| _ = tbl.observe(5, kv, 22.0, 2.2, true, false);
+    // Active in production (default table_tokens = true) AND when table_tokens = false.
+    var src = MtpCostSource.initWithLongAccept(MTP_EV_DEFAULT_COSTS, kv, &tbl, true);
+    try testing.expect(src.measuredTokens(2) != null);
+    try testing.expect(src.roundCost(2, false) < src.roundCost(5, false));
+    src.table_tokens = false;
+    try testing.expectEqual(@as(?f32, null), src.measuredTokens(2));
+    try testing.expect(src.roundCost(2, false) < src.roundCost(5, false));
+
+    // Edge cases: empty table, NaN/zero/untrusted wider cells never corrupt or invert the envelope.
+    var empty = round_cost.Table{ .layout = .long };
+    const empty_src = MtpCostSource.initWithLongAccept(MTP_EV_DEFAULT_COSTS, kv, &empty, true);
+    try testing.expect(std.math.isFinite(empty_src.roundCost(2, false)));
+    try testing.expect(empty_src.roundCost(2, false) < empty_src.roundCost(5, false));
+
+    // Corrupt a wider cell directly with NaN and 0, and leave w6 untrusted (1 sample).
+    const b = tbl.bucketToRead(kv).?;
+    tbl.cells[6][b] = .{ .ms = 1.0, .tok = 2.0, .n = 1 }; // untrusted
+    tbl.cells[7][b] = .{ .ms = std.math.nan(f32), .tok = 2.0, .n = round_cost.MIN_SAMPLES };
+    tbl.cells[8][b] = .{ .ms = 0.0, .tok = 2.0, .n = round_cost.MIN_SAMPLES };
+    const c2 = src.roundCost(2, false);
+    const c5 = src.roundCost(5, false);
+    const c6 = src.roundCost(6, false);
+    try testing.expect(std.math.isFinite(c2) and c2 > 0);
+    try testing.expect(std.math.isFinite(c5) and c5 > c2);
+    // Untrusted w6 (1 ms < w5's 22 ms) floors at extrapolated cost (@max), never below w5.
+    try testing.expect(std.math.isFinite(c6) and c6 > c5);
+}
+
+test "MtpCostSource: without the long-context accept gate the raw narrow cell stands" {
+    var tbl = round_cost.Table{ .layout = .long };
+    const kv: u32 = 262144;
+    for (0..4) |_| _ = tbl.observe(2, kv, 25.0, 2.0, true, false);
+    for (0..4) |_| _ = tbl.observe(5, kv, 22.0, 2.2, true, false);
+    var src = MtpCostSource.initWithLongAccept(MTP_EV_DEFAULT_COSTS, kv, &tbl, false);
+    src.table_tokens = false;
+    try testing.expect(src.roundCost(2, false) > src.roundCost(5, false));
+    const b = tbl.bucketToRead(kv).?;
+    try testing.expectEqual(round_cost.EXPLORE_BLOCK, tbl.probeBlockFor(5, b, false));
+}
+
+test "Table.probeBlockFor: a trusted, recently seen width takes a 1-round warm probe" {
+    var tbl = round_cost.Table{ .layout = .long };
+    const kv: u32 = 262144;
+    for (0..round_cost.MIN_SAMPLES) |_| _ = tbl.observe(5, kv, 22.0, 2.2, true, false);
+    const b = tbl.bucketToRead(kv).?;
+    try testing.expectEqual(@as(u32, 1), tbl.probeBlockFor(5, b, true));
+    // An unmeasured width keeps the block.
+    try testing.expectEqual(round_cost.EXPLORE_BLOCK, tbl.probeBlockFor(6, b, true));
+    // A stale cell past RESEED_GAP keeps the block.
+    tbl.seq +%= round_cost.RESEED_GAP;
+    try testing.expectEqual(round_cost.EXPLORE_BLOCK, tbl.probeBlockFor(5, b, true));
+}
+
+test "mtpRoundPlanInner: cold long-context bucket keeps EXPLORE_BLOCK and skips post-lookup trials" {
+    var xfm: @import("trunk.zig").Trunk = undefined;
+    var prompt: [1000]u32 = @splat(0);
+    var gen = mtpBoundsPlanFixture(&xfm, "qwen4_exp", &prompt, 6);
+    // Warm bucket 0 only; query at 262K KV where bucket 8 is cold (`bucketToRead` borrows bucket 0,
+    // so `probeBlockFor` must check `bucketOf(kv_len)` = bucket 8 and keep EXPLORE_BLOCK).
+    var tbl = round_cost.Table{ .layout = .long, .first_use_logged = true };
+    for (0..round_cost.MIN_SAMPLES) |_| _ = tbl.observe(4, 1000, 30.0, 3.0, true, false);
+    const b0 = tbl.bucketOf(1000);
+    const b_long = tbl.bucketOf(262_144);
+    try testing.expect(b0 != b_long);
+    try testing.expectEqual(@as(u32, 1), tbl.probeBlockFor(4, b0, true));
+    try testing.expectEqual(round_cost.EXPLORE_BLOCK, tbl.probeBlockFor(4, b_long, true));
+
+    // Post-lookup width trial skip on `.long` + NAX: `after_lookup = true` suppresses trial forcing.
+    if (mtpLongCtxAccept(.long)) {
+        gen.spec_cost_solo = true;
+        gen.mtp_ev_rounds = 100;
+        gen.mtp_m_lo_streak = 4;
+        gen.mtp_width_trial.startAt(100);
+        gen.mtp_lookup.after_lookup = true;
+        const skipped = mtpRoundPlanInner(&gen);
+        try testing.expect(!skipped.width_trial);
+        gen.mtp_lookup.after_lookup = false;
+        const trialled = mtpRoundPlanInner(&gen);
+        try testing.expect(trialled.width_trial);
+    }
+}
+
+test "mtpDepthPolicyAt: sparse long-context on NAX keeps .accept past 8K, dense and non-NAX stay .legacy" {
+    // Pure model predicate: configured `.accept` falls back at >= 8K unless long_ctx_gated.
+    try testing.expectEqual(MtpDepthPolicy.accept, mtpDepthPolicyForModel(.accept, 4_096, false));
+    try testing.expectEqual(MtpDepthPolicy.legacy, mtpDepthPolicyForModel(.accept, MTP_ACCEPT_MAX_KV, false));
+    try testing.expectEqual(MtpDepthPolicy.accept, mtpDepthPolicyForModel(.accept, 262_144, true));
+    try testing.expectEqual(MtpDepthPolicy.legacy, mtpDepthPolicyForModel(.legacy, 4_096, true));
+    // Runtime policy matches `mtpRoundPlanInner`: `.long` + NAX is `.accept` everywhere; dense `.legacy` stays `.legacy`.
+    if (mtpLongCtxAccept(.long)) {
+        try testing.expectEqual(MtpDepthPolicy.accept, mtpDepthPolicyAt(.long, 4_096));
+        try testing.expectEqual(MtpDepthPolicy.accept, mtpDepthPolicyAt(.long, 65_536));
+        try testing.expectEqual(MtpDepthPolicy.accept, mtpDepthPolicyAt(.long, 262_144));
+    } else {
+        try testing.expectEqual(MtpDepthPolicy.legacy, mtpDepthPolicyAt(.long, 4_096));
+        try testing.expectEqual(MtpDepthPolicy.legacy, mtpDepthPolicyAt(.long, 65_536));
+    }
+    try testing.expectEqual(MtpDepthPolicy.legacy, mtpDepthPolicyAt(.legacy, 4_096));
+    try testing.expectEqual(MtpDepthPolicy.legacy, mtpDepthPolicyAt(.legacy, 65_536));
+}
+
+test "mtpAcceptPlan: .accept collapses an extending plan to its single chunk" {
+    const plan = mtpAcceptPlan(.{ .m_lo = 3, .m_hi = 6, .tau_ln = -1.2 });
+    try testing.expectEqual(@as(u32, 3), plan.m_lo);
+    try testing.expectEqual(@as(u32, 3), plan.m_hi);
+    try testing.expectEqual(@as(f32, 0), plan.tau_ln);
 }
