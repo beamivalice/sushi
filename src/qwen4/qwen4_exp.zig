@@ -942,11 +942,11 @@ pub const NgramTable = struct {
     fn adviseRandomMapped(self: *const NgramTable) void {
         if (!mmap_supported) return;
         if (self.mapped) |m| {
-            _ = std.posix.madvise(m.ptr, m.len, std.c.MADV.RANDOM) catch {};
+            _ = std.posix.madvise(@constCast(m.ptr), m.len, std.c.MADV.RANDOM) catch {};
         }
         if (self.shard_mapped) |arr| {
             for (arr) |m| {
-                if (m) |s| _ = std.posix.madvise(s.ptr, s.len, std.c.MADV.RANDOM) catch {};
+                if (m) |s| _ = std.posix.madvise(@constCast(s.ptr), s.len, std.c.MADV.RANDOM) catch {};
             }
         }
     }
@@ -1132,11 +1132,13 @@ pub const NgramTable = struct {
     /// Runs `fn` over disjoint `[begin,end)` chunks of `row_ids` on a few
     /// freshly spawned threads (chunk 0 on the caller). Returns false on any
     /// thread spawn failure or row error; rows already written stay written
+    const MapGatherKind = enum { f32, bf16_words, quant_bf16 };
+
     /// (matching the serial gather's partial-write-on-error contract).
     fn mapParRun(
         self: *const NgramTable,
         row_ids: []const i64,
-        comptime kind: enum { f32, bf16_words, quant_bf16 },
+        comptime kind: MapGatherKind,
         f32_out: []f32,
         u16_out: []u16,
     ) bool {
@@ -1151,24 +1153,23 @@ pub const NgramTable = struct {
         const Job = struct {
             tbl: *const NgramTable,
             ids: []const i64,
-            k: @TypeOf(kind),
             fo: []f32,
             uo: []u16,
             range: MapRange,
             ok: bool = true,
             fn run(j: *@This()) void {
-                j.ok = j.tbl.mapSerialRange(j.k, j.ids, j.range.begin, j.range.end, j.fo, j.uo);
+                j.ok = j.tbl.mapSerialRange(kind, j.ids, j.range.begin, j.range.end, j.fo, j.uo);
             }
         };
         var jobs: [MAP_PAR_THREADS]Job = undefined;
         var threads: [MAP_PAR_THREADS]?std.Thread = @splat(null);
         var failed_spawn: [MAP_PAR_THREADS]bool = @splat(false);
         for (1..nch) |c| {
-            jobs[c] = .{ .tbl = self, .ids = row_ids, .k = kind, .fo = f32_out, .uo = u16_out, .range = ranges[c] };
+            jobs[c] = .{ .tbl = self, .ids = row_ids, .fo = f32_out, .uo = u16_out, .range = ranges[c] };
             threads[c] = std.Thread.spawn(.{}, Job.run, .{&jobs[c]}) catch null;
             if (threads[c] == null) failed_spawn[c] = true;
         }
-        jobs[0] = .{ .tbl = self, .ids = row_ids, .k = kind, .fo = f32_out, .uo = u16_out, .range = ranges[0] };
+        jobs[0] = .{ .tbl = self, .ids = row_ids, .fo = f32_out, .uo = u16_out, .range = ranges[0] };
         var ok = self.mapSerialRange(kind, row_ids, 0, ranges[0].end, f32_out, u16_out);
         for (1..nch) |c| {
             if (threads[c]) |th| th.join();
@@ -1188,7 +1189,7 @@ pub const NgramTable = struct {
     /// fails cleanly instead of faulting a worker.
     fn mapSerialRange(
         self: *const NgramTable,
-        comptime kind: enum { f32, bf16_words, quant_bf16 },
+        comptime kind: MapGatherKind,
         row_ids: []const i64,
         begin: usize,
         end: usize,
@@ -1242,18 +1243,18 @@ pub const NgramTable = struct {
     }
 
     /// Try a mapped gather; returns null when unmapped (caller uses `pread`).
-    /// True = success; false = mapped but failed (bad id / truncated map).
+    /// Returns error.NgramReadFailed when mapped but failed (bad id / truncated map).
     pub fn gatherMappedCheckedF32(self: *const NgramTable, row_ids: []const i64, out: []f32) !?void {
         if (!self.isMapped()) return null;
-        return self.mapParRun(row_ids, .f32, out, &.{});
+        if (!self.mapParRun(row_ids, .f32, out, &.{})) return error.NgramReadFailed;
     }
     pub fn gatherMappedCheckedBf16Words(self: *const NgramTable, row_ids: []const i64, out: []u16) !?void {
         if (!self.isMapped()) return null;
-        return self.mapParRun(row_ids, .bf16_words, &.{}, out);
+        if (!self.mapParRun(row_ids, .bf16_words, &.{}, out)) return error.NgramReadFailed;
     }
     pub fn gatherMappedCheckedQuantBf16(self: *const NgramTable, row_ids: []const i64, out: []u16) !?void {
         if (!self.isMapped() or self.bits >= 16) return null;
-        return self.mapParRun(row_ids, .quant_bf16, &.{}, out);
+        if (!self.mapParRun(row_ids, .quant_bf16, &.{}, out)) return error.NgramReadFailed;
     }
 
     /// Gather + concatenate quantized rows directly into bf16 words (bit-identical to `gatherChecked`
@@ -1267,7 +1268,8 @@ pub const NgramTable = struct {
         }
         if (self.isMapped()) {
             if (row_ids.len >= MAP_PAR_MIN) notePrefillGatherArm(false, row_ids.len, engram_store.BatchPool.MAX_ROWS, false);
-            return self.gatherMappedCheckedQuantBf16(row_ids, out) orelse unreachable;
+            _ = (try self.gatherMappedCheckedQuantBf16(row_ids, out)) orelse unreachable;
+            return;
         }
         const need: usize = self.rowBytes();
         const wide = row_ids.len > engram_store.BatchPool.MAX_ROWS;
@@ -1302,7 +1304,8 @@ pub const NgramTable = struct {
         }
         if (self.isMapped()) {
             if (row_ids.len >= MAP_PAR_MIN) notePrefillGatherArm(false, row_ids.len, engram_store.BatchPool.MAX_ROWS, false);
-            return self.gatherMappedCheckedF32(row_ids, out) orelse unreachable;
+            _ = (try self.gatherMappedCheckedF32(row_ids, out)) orelse unreachable;
+            return;
         }
         const need: usize = self.rowBytes();
         const is_bf16 = self.bf16 != null or self.bits == 16;
@@ -1354,7 +1357,8 @@ pub const NgramTable = struct {
         }
         if (self.isMapped()) {
             if (row_ids.len >= MAP_PAR_MIN) notePrefillGatherArm(false, row_ids.len, engram_store.BatchPool.MAX_ROWS, false);
-            return self.gatherMappedCheckedBf16Words(row_ids, out) orelse unreachable;
+            _ = (try self.gatherMappedCheckedBf16Words(row_ids, out)) orelse unreachable;
+            return;
         }
         const need = self.rowBytes();
         const wide = row_ids.len > engram_store.BatchPool.MAX_ROWS;
