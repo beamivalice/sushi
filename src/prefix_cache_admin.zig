@@ -21,6 +21,7 @@ pub const namespaceOfRoot = disk_placement.namespaceOfRoot;
 pub const Namespace = struct {
     id: u64,
     bytes: u64 = 0,
+    kvp_bytes: u64 = 0,
     /// Complete entries (a directory holding `meta.json`).
     entries: u32 = 0,
     /// Newest `meta.json` mtime, unix nanoseconds; 0 with no entry.
@@ -61,7 +62,9 @@ fn scanRoot(allocator: std.mem.Allocator, io: std.Io, root_abs: []const u8, seen
             // The page-offload sidecar (`kvp/e<id>.kvp` + `.kvi`): plain files on the same volume the cap is measured
             // on. Not entries (the index names those), but bytes: a clear frees them and the listing reports them.
             'k' => if (std.mem.eql(u8, dent.name, "kvp")) {
-                out.bytes +|= disk_placement.dirBytes(io, sub, seen);
+                const kb = disk_placement.dirBytes(io, sub, seen);
+                out.bytes +|= kb;
+                out.kvp_bytes +|= kb;
             },
             else => {},
         }
@@ -186,11 +189,72 @@ pub fn deleteNamespaces(allocator: std.mem.Allocator, io: std.Io, base_abs: []co
     return res;
 }
 
+/// Deletes only the `kvp/` page-offload sidecars of every namespace whose id is not in `keep`, under the same
+/// gate + root + liveness protocol as `deleteNamespaces`, so a tier that loads meanwhile waits and a live one is
+/// skipped. Entries (`e*/`) and everything else in the namespace stay.
+pub fn deleteUnusedKvp(allocator: std.mem.Allocator, io: std.Io, base_abs: []const u8, keep: []const u64) Deleted {
+    var res: Deleted = .{};
+    var base = std.Io.Dir.openDirAbsolute(io, base_abs, .{ .iterate = true }) catch return res;
+    defer base.close(io);
+    var it = base.iterate();
+    while (it.next(io) catch null) |dent| {
+        const id = namespaceId(dent.name) orelse continue;
+        if (dent.kind == .sym_link) {
+            res.refused_links += 1;
+            continue;
+        }
+        if (dent.kind != .directory) continue;
+        if (std.mem.indexOfScalar(u64, keep, id) != null) continue;
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = std.fmt.bufPrint(&buf, "{s}/{s}", .{ base_abs, dent.name }) catch continue;
+        const gate = disk_placement.lockNamespaceGate(io, base_abs, dent.name) catch |err| {
+            log.warn("[prefix-cache-admin] could not take the gate of {s}: {s}\n", .{ path, @errorName(err) });
+            continue;
+        };
+        defer gate.close(io);
+        const lock = (disk_placement.lockRoot(io, path) catch continue) orelse {
+            res.skipped_live += 1;
+            continue;
+        };
+        defer lock.close(io);
+        if (disk_placement.privateRootIsLive(io, path)) {
+            res.skipped_live += 1;
+            continue;
+        }
+        const kvp_bytes = scanNamespace(allocator, io, base_abs, id).kvp_bytes;
+        if (kvp_bytes == 0) continue;
+        // Scan the namespace for its shared `kvp/` and each private root's `p*/kvp/` sidecar.
+        var ns_dir = std.Io.Dir.openDirAbsolute(io, path, .{ .iterate = true }) catch continue;
+        defer ns_dir.close(io);
+        var nit = ns_dir.iterate();
+        while (nit.next(io) catch null) |ndent| {
+            if (ndent.kind != .directory) continue;
+            const is_shared = std.mem.eql(u8, ndent.name, "kvp");
+            const is_private = disk_placement.isPrivateRootName(ndent.name);
+            if (!is_shared and !is_private) continue;
+            if (is_private) {
+                var pk_buf: [std.fs.max_path_bytes]u8 = undefined;
+                const rel = std.fmt.bufPrint(&pk_buf, "{s}/kvp", .{ndent.name}) catch continue;
+                ns_dir.deleteTree(io, rel) catch |err| {
+                    if (err != error.FileNotFound) log.warn("[prefix-cache-admin] could not delete {s}/{s}/kvp: {s}\n", .{ path, ndent.name, @errorName(err) });
+                };
+            } else {
+                ns_dir.deleteTree(io, ndent.name) catch |err| {
+                    if (err != error.FileNotFound) log.warn("[prefix-cache-admin] could not delete {s}/kvp: {s}\n", .{path, @errorName(err)});
+                };
+            }
+        }
+        res.namespaces += 1;
+        res.bytes +|= kvp_bytes;
+    }
+    return res;
+}
+
 pub const ClearOutcome = enum { cleared, busy, not_loaded };
 
 pub const ClearRequest = struct {
     entry: *model_registry_mod.LoadedModel,
-    action: enum { clear, set_cap } = .clear,
+    action: enum { clear, set_cap, clear_kvp } = .clear,
     /// `set_cap`: the new operator ceiling; the tier re-derives its budget and evicts down to it.
     cap_bytes: u64 = 0,
     /// `set_cap`: when set, published atomically onto `entry.config.prefix_cache` on the inference thread.
@@ -228,6 +292,26 @@ pub fn runClear(io: std.Io, req: *ClearRequest) void {
         };
         @import("billing/static_bill.zig").syncParked(entry);
         req.entries_removed = @intCast(entries -| d.entryCount());
+        req.outcome = .cleared;
+        return;
+    }
+    if (req.action == .clear_kvp) {
+        const ns_dir = if (d.private_root) std.fs.path.dirname(d.root) orelse d.root else d.root;
+        const base = std.fs.path.dirname(ns_dir) orelse ns_dir;
+        const before = scanNamespace(entry.allocator, io, base, namespaceOfRoot(d.root, d.private_root));
+        if (d.kvp_live_bytes == 0 and before.kvp_bytes == 0) {
+            req.outcome = .cleared;
+            return;
+        }
+        if (entry.refcount.load(.acquire) > 0 or d.kvpAnyPinned()) {
+            req.outcome = .busy;
+            return;
+        }
+        req.entries_removed = @intCast(d.entryCount());
+        hc.clearDisk();
+        @import("billing/static_bill.zig").syncParked(entry);
+        const after = scanNamespace(entry.allocator, io, base, namespaceOfRoot(d.root, d.private_root));
+        req.freed_bytes = before.bytes -| after.bytes;
         req.outcome = .cleared;
         return;
     }
@@ -306,13 +390,17 @@ pub fn renderList(
         try w.print("{{\"name\":{s},\"path\":{s},\"free_bytes\":{d},\"total_bytes\":{d}}}", .{ esc_name, esc_path, v.free, v.total });
     } else try w.writeAll("null");
     var total: u64 = 0;
-    for (namespaces) |n| total +|= n.bytes;
-    try w.print(",\"total_bytes\":{d},\"namespaces\":[", .{total});
+    var total_kvp: u64 = 0;
+    for (namespaces) |n| {
+        total +|= n.bytes;
+        total_kvp +|= n.kvp_bytes;
+    }
+    try w.print(",\"total_bytes\":{d},\"total_kvp_bytes\":{d},\"namespaces\":[", .{ total, total_kvp });
     for (namespaces, 0..) |n, i| {
         const owner = ownerOf(loaded, n.id);
         const other = live_elsewhere[i] and owner == null;
-        try w.print("{s}{{\"id\":\"{s}\",\"bytes\":{d},\"entries\":{d},\"newest_mtime\":{d},", .{
-            if (i == 0) "" else ",", n.nameBuf(), n.bytes, n.entries, @divTrunc(n.newest_ns, std.time.ns_per_s),
+        try w.print("{s}{{\"id\":\"{s}\",\"bytes\":{d},\"kvp_bytes\":{d},\"entries\":{d},\"newest_mtime\":{d},", .{
+            if (i == 0) "" else ",", n.nameBuf(), n.bytes, n.kvp_bytes, n.entries, @divTrunc(n.newest_ns, std.time.ns_per_s),
         });
         if (owner) |o| {
             const esc_id = try http.jsonEscape(allocator, o.id);
@@ -363,7 +451,7 @@ pub fn handleList(allocator: std.mem.Allocator, stream: *http_conn.Conn) !void {
     try http_conn.sendResponse(stream, "200 OK", "application/json", body);
 }
 
-const Scope = enum { model, stale, all, namespace };
+const Scope = enum { model, stale, all, namespace, kvp };
 
 /// The `id` of a namespace-scope clear: a namespace folder name.
 fn clearNamespaceId(obj: std.json.ObjectMap) ?u64 {
@@ -398,7 +486,7 @@ pub fn handleClear(allocator: std.mem.Allocator, stream: *http_conn.Conn, reques
     };
     const scope_name = if (obj.get("scope")) |s| (if (s == .string) s.string else "") else "";
     const scope = parseScope(scope_name) orelse {
-        try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "scope must be \"model\", \"namespace\", \"stale\" or \"all\"", 400);
+        try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "scope must be \"model\", \"namespace\", \"stale\", \"all\" or \"kvp\"", 400);
         return;
     };
     const root = cacheRoot(allocator) catch {
@@ -483,7 +571,35 @@ pub fn handleClear(allocator: std.mem.Allocator, stream: *http_conn.Conn, reques
         }
     }
 
+    if (scope == .kvp) {
+        const loaded = try loadedTiers(allocator, sch.registry);
+        defer allocator.free(loaded);
+        for (loaded) |l| {
+            if (!l.ready) {
+                try busy.append(allocator, l.id);
+                continue;
+            }
+            const r = sch.prefixAdmin(.{ .entry = l.entry, .action = .clear_kvp }) catch break;
+            switch (r.outcome) {
+                .cleared => {
+                    model_freed +|= r.freed_bytes;
+                    model_entries += r.entries_removed;
+                },
+                .busy => try busy.append(allocator, l.id),
+                .not_loaded => {},
+            }
+        }
+    }
+
     var stale: Deleted = namespace_result orelse .{};
+    if (scope == .kvp) {
+        const loaded = try loadedTiers(allocator, sch.registry);
+        defer allocator.free(loaded);
+        var keep = try allocator.alloc(u64, loaded.len);
+        defer allocator.free(keep);
+        for (loaded, 0..) |l, i| keep[i] = l.snap.namespace;
+        stale = deleteUnusedKvp(allocator, stream.io, root, keep);
+    }
     if (scope == .stale or scope == .all) {
         const loaded = try loadedTiers(allocator, sch.registry);
         defer allocator.free(loaded);
@@ -1026,4 +1142,56 @@ test "prefix_cache_admin: a clear waits for every reader of a page sidecar, the 
     try testing.expectEqual(@as(u64, 0), d.kvp_live_bytes);
     try testing.expect(req.freed_bytes >= 12 * 4096);
     try testing.expectEqual(@as(u64, 0), scanNamespace(a, io, base, 0xc1).bytes);
+}
+
+test "prefix cache admin: kvp scope parses, the listing carries kvp bytes, and deleteUnusedKvp removes only sidecars of unused namespaces" {
+    const io = testing.io;
+    const a = testing.allocator;
+    try testing.expectEqual(Scope.kvp, parseScope("kvp").?);
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    // Namespace a1 (kept): entry + shared sidecar + private-root sidecar. b2 (unused): entry + sidecars.
+    try put(&tmp, io, "root/00000000000000a1/e1/meta.json", "{}");
+    try put(&tmp, io, "root/00000000000000a1/kvp/e1.kvp", filler(100));
+    try put(&tmp, io, "root/00000000000000a1/p7-0/kvp/e1.kvp", filler(40));
+    try put(&tmp, io, "root/00000000000000b2/e1/meta.json", "{}");
+    try put(&tmp, io, "root/00000000000000b2/kvp/e1.kvp", filler(200));
+    try put(&tmp, io, "root/00000000000000b2/p9-0/kvp/e1.kvp", filler(60));
+
+    var rbuf: [1024]u8 = undefined;
+    const root = try std.fmt.bufPrint(&rbuf, "{s}/root", .{base});
+
+    const found = try scan(a, io, root);
+    defer a.free(found);
+    try testing.expectEqual(@as(usize, 2), found.len);
+    // Biggest first: b2 (2+200+60) before a1 (2+100+40).
+    try testing.expectEqual(@as(u64, 0xb2), found[0].id);
+    try testing.expectEqual(@as(u64, 260), found[0].kvp_bytes);
+    try testing.expectEqual(@as(u64, 0xa1), found[1].id);
+    try testing.expectEqual(@as(u64, 140), found[1].kvp_bytes);
+
+    const live = [_]bool{ false, false };
+    const body = try renderList(a, root, null, null, root, found, &.{}, &live);
+    defer a.free(body);
+    const t_kvp = std.mem.indexOf(u8, body, "\"total_kvp_bytes\":400") orelse return error.MissingTotalKvpBytes;
+    _ = t_kvp;
+    try testing.expect(std.mem.indexOf(u8, body, "\"kvp_bytes\":260") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "\"kvp_bytes\":140") != null);
+
+    const res = deleteUnusedKvp(a, io, root, &.{0xa1});
+    try testing.expectEqual(@as(u32, 1), res.namespaces);
+    try testing.expectEqual(@as(u64, 260), res.bytes);
+    try testing.expectEqual(@as(u32, 0), res.refused_links);
+
+    // The unused namespace keeps its entry; only its sidecars are gone. The kept one is untouched.
+    try tmp.dir.access(io, "root/00000000000000b2/e1/meta.json", .{});
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "root/00000000000000b2/kvp", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "root/00000000000000b2/p9-0/kvp", .{}));
+    try tmp.dir.access(io, "root/00000000000000a1/kvp/e1.kvp", .{});
+    try tmp.dir.access(io, "root/00000000000000a1/p7-0/kvp/e1.kvp", .{});
+    try testing.expectEqual(@as(u64, 0), scanNamespace(a, io, root, 0xb2).kvp_bytes);
 }

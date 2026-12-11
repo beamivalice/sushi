@@ -325,14 +325,17 @@ fn prefillWriteThroughImpl(
     const hc: *prefix_cache_mod.HotPrefixCache = if (slot.model.prefix_cache) |*p| p else return;
     if (!hc.ssd_first) return;
     const d = if (hc.disk) |*dd| dd else return;
-    if (d.kvp_required) return;
     if (d.writer == null) return;
     if (abs_kv_pos == 0 or abs_kv_pos > slot.full_prompt.len) return;
     const s = if (slot.model.handle) |h| arch_handle.stream(h) else return;
-    chunks.* += 1;
     // A chunk record covers a prefix, so it may claim only the media blocks inside it.
     const media = prefix_cache_mod.truncatedMediaKey(slot.media_chain, slot.vision_key, slot.media_start, abs_kv_pos);
-    if (hooks.write_through(hc, slot.raw, entry_id, slot.full_prompt[0..abs_kv_pos], media, cps, prompt_end, s)) return;
+    if (hooks.write_through(hc, slot.raw, entry_id, slot.full_prompt[0..abs_kv_pos], media, cps, prompt_end, s)) {
+        chunks.* += 1;
+        return;
+    }
+    if (d.kvp_required) return;
+    chunks.* += 1;
     hc.commit_media_chain = slot.media_chain;
     // RAM-backed mode banks one chunk as crash salvage. SSD-only mode must keep pace with
     // prefill or the first completed turn can leave most of its prefix unavailable after restart.

@@ -114,8 +114,12 @@ fn captureInto(m: *Model, out: []Slot, share: bool) !void {
             try store_mod.shareInto(&a[2], ls.pend_gate);
         }
         const b = &out[2 * li + 1];
+        // Shared capture into the SSD tier: an offloaded `ls.comp` rides the .kvp sidecar, so it
+        // stays absent here (no host copy); the owned (non-shared) path still reads rows host-side.
         if (ls.comp) |r| {
-            if (st.offload_rt) |rt| blk: {
+            if (share and st.offload_rt != null) {
+                // skipped: b[0]/b[1] stay none
+            } else if (st.offload_rt) |rt| blk: {
                 if (r.used == 0) break :blk;
                 const ord = offloadOrd(m, li) orelse break :blk;
                 const slot = if (core.dryOn()) 0 else (try st.ensureOffloadSlot()) orelse break :blk;
@@ -634,7 +638,10 @@ pub fn rollbackState(m: *Model, slots: []const Slot, n: usize, ids: []const u32)
             try store_mod.shareInto(&ls.pend_kv, a[1]);
             try store_mod.shareInto(&ls.pend_gate, a[2]);
         }
-        if (ls.comp) |*rows| rows.used = n / m.ratio(li);
+        if (ls.comp) |*rows| {
+            try st.rollbackOffloadComp(&m.cfg, li, rows.used, n / m.ratio(li));
+            rows.used = n / m.ratio(li);
+        }
         if (ls.idx_k) |*rows| rows.used = n / m.ratio(li);
     }
     for (st.ds, 0..) |*ring, si| {
@@ -653,7 +660,8 @@ pub fn rollbackState(m: *Model, slots: []const Slot, n: usize, ids: []const u32)
     const owned = mlx.engine.widePhase();
     defer owned.end();
     const keep = @max(ids.len, st.reach);
-    for (st.layers, 0..) |*ls, li| for ([_]*?Rows{ &ls.comp, &ls.idx_k }) |rows_| if (rows_.*) |*rows| {
+    for (st.layers, 0..) |*ls, li| for ([_]*?Rows{ &ls.comp, &ls.idx_k }, 0..) |rows_, k| if (rows_.*) |*rows| {
+        if (k == 0 and st.offload_rt != null) continue;
         if (!rows.fitsBill(billedRows(m.ratio(li), keep), s)) try rows.trim(s);
     };
 }
@@ -674,8 +682,14 @@ pub fn captureLiveShared(m: *Model, fixed: []const Slot, n: usize, out: []Slot) 
         const r = n / m.ratio(li);
         const b = &out[2 * li + 1];
         if (ls.comp) |rows| {
-            b[0] = try store_mod.headRows(rows.buf.array, r, s);
-            b[1] = try store_mod.headRows(rows.sbuf.array, r, s);
+            if (st.offload_rt != null) {
+                // Offloaded comp rows live in slabs (and, on disk, the .kvp sidecar): no host view.
+                b[0] = none;
+                b[1] = none;
+            } else {
+                b[0] = try store_mod.headRows(rows.buf.array, r, s);
+                b[1] = try store_mod.headRows(rows.sbuf.array, r, s);
+            }
         }
         if (ls.idx_k) |rows| {
             b[2] = try store_mod.headRows(rows.buf.array, r, s);

@@ -1614,7 +1614,8 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       const rawCap = Number(ns.tier?.cap_bytes) || (Number.isFinite(savedDiskGb) && savedDiskGb > 0 ? savedDiskGb * GiB : 0) || Number(A.settings?.server?.prefix_cache_disk_gb?.effective_bytes) || 0;
       const hasCap = Number.isFinite(rawCap) && rawCap > 0;
       const agoStr = adminAgo(ns.newest_mtime, Date.now());
-      const cSig = `${ns.bytes}|${hasCap ? rawCap : 0}|${ns.entries}|${agoStr}`;
+      const nsKvp = Number(ns.kvp_bytes) || 0;
+      const cSig = `${ns.bytes}|${hasCap ? rawCap : 0}|${ns.entries}|${agoStr}|${nsKvp}`;
       if (F.cacheMeterSig !== cSig) {
         F.cacheMeterSig = cSig;
         F.cacheMeter.update({
@@ -1623,7 +1624,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
           thresholds: hasCap ? { warn: 80, err: 95 } : null,
           tone: "info",
           captionLeft: hasCap ? `SSD cache used: ${adminBytes(ns.bytes)} / ${adminBytes(rawCap)}` : `SSD cache used: ${adminBytes(ns.bytes)} (uncapped)`,
-          captionRight: `${ns.entries} ${ns.entries === 1 ? "entry" : "entries"} · last used ${agoStr}`,
+          captionRight: `${ns.entries} ${ns.entries === 1 ? "entry" : "entries"}${nsKvp > 0 ? ` · ${adminBytes(nsKvp)} .kvp` : ""} · last used ${agoStr}`,
         });
       }
       const mine = A.busy.has(JSON.stringify(reqModel(m.id)));
@@ -1851,20 +1852,22 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   const clearNamespace = (n) => clearCache({ title: "Clear this cache?", body: "Deletes a cache no loaded model uses. It cannot be restored.", bytes: n.bytes, req: { scope: "namespace", id: n.id } });
   const staleBytes = (c) => c.namespaces.filter((n) => !n.model && !n.held_by_other_process).reduce((a, n) => a + n.bytes, 0);
   const allBytes = (c) => c.namespaces.filter((n) => !n.held_by_other_process).reduce((a, n) => a + n.bytes, 0);
+  const kvpBytes = (c) => c.namespaces.filter((n) => !n.held_by_other_process).reduce((a, n) => a + (Number(n.kvp_bytes) || 0), 0);
   function clearScope(scope) {
-    const c = A.cache, all = scope === "all";
+    const c = A.cache, all = scope === "all", kvp = scope === "kvp";
     if (!c) return;
     const loaded = c.namespaces.filter((n) => n.model).map((n) => n.model), other = c.namespaces.filter((n) => n.held_by_other_process).length;
     return clearCache({
-      title: all ? "Clear all caches?" : "Clear unused caches?",
-      body: all ? `Deletes every cache${loaded.length ? `, including ${loaded.join(", ")}'s` : ""}. Requests re-read their prompts in full until they rebuild.` : "Deletes the caches no loaded model uses. A model rebuilds its cache as you chat; these cannot be restored.",
-      bytes: all ? allBytes(c) : staleBytes(c),
-      kept: [...(all ? [] : loaded.map((id) => `${id} (loaded)`)), ...(other ? [`${other} in use by another server`] : [])].join(", "),
+      title: kvp ? "Clear .kvp sidecars?" : all ? "Clear all caches?" : "Clear unused caches?",
+      body: kvp ? "Deletes SSD KV-offload .kvp page sidecars. Offloaded prompts will re-read from scratch until they rebuild." : all ? `Deletes every cache${loaded.length ? `, including ${loaded.join(", ")}'s` : ""}. Requests re-read their prompts in full until they rebuild.` : "Deletes the caches no loaded model uses. A model rebuilds its cache as you chat; these cannot be restored.",
+      bytes: kvp ? kvpBytes(c) : all ? allBytes(c) : staleBytes(c),
+      kept: kvp ? (other ? `${other} in use by another server` : "") : [...(all ? [] : loaded.map((id) => `${id} (loaded)`)), ...(other ? [`${other} in use by another server`] : [])].join(", "),
       req: { scope },
     });
   }
   q("clearStale").addEventListener("click", () => clearScope("stale"));
   q("clearAll").addEventListener("click", () => clearScope("all"));
+  q("clearKvp")?.addEventListener("click", () => clearScope("kvp"));
 
   // The wired-limit command: the limit in MB is the box (default: RAM in GB less 4), kept in this browser.
   const WIRED_KEY = "sushi-wired-limit-mb", WIRED_SPEC = { type: "int", min: 1, max: 4294967 };
@@ -2644,7 +2647,10 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     const volume = c.volume;
     const volumeLabel = volume?.name || "Cache disk not found";
     const cachePath = volume?.path || c.root || "-";
+    const totalKvp = Number(c.total_kvp_bytes) || c.namespaces.reduce((a, n) => a + (Number(n.kvp_bytes) || 0), 0);
+    const kvpNsCount = c.namespaces.filter((n) => (Number(n.kvp_bytes) || 0) > 0).length;
     const kv = [["Stored on", `${volumeLabel} · ${cachePath}`], ["Write rate", rate === null ? "-" : rate ? `${adminBytes(rate)}/s` : "idle"]];
+    if (totalKvp > 0) kv.push(["KV-offload (.kvp)", `${adminBytes(totalKvp)} across ${kvpNsCount} ${kvpNsCount === 1 ? "cache" : "caches"}`]);
     fill(q("cacheKv"), JSON.stringify(kv), () => kvRows(kv, ["Stored on"]));
     const folderRow = q("cacheKv").querySelectorAll("span");
     if (folderRow.length > 1 && folderRow[1].title !== cachePath) folderRow[1].title = cachePath;
@@ -2680,7 +2686,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       const perSec = (n) => { const r = A.rates.get(n.id); return r === undefined ? "-" : r ? `${adminBytes(r)}/s` : "idle"; };
       const nsRow = (n) => h("tr", {},
         h("td", { class: "wrap" }, h("span", { class: `dot ${n.model ? "ok" : "off"}`, style: "display:inline-block;margin-right:6px" }), n.model || (n.held_by_other_process ? "Other sushi server" : h("span", { class: "tip-u", tabindex: "0", text: "Unused", "data-tip": "No loaded model uses this cache: an older sushi version, a changed model, or a model that is not loaded.", "data-term": "stale prefix cache namespace" }))),
-        td(adminBytes(n.bytes), "n"), td(adminAgo(n.newest_mtime, now)), td(String(n.entries), "n adv"), td(n.id.slice(0, 8), "adv mono", { title: n.id }),
+        (Number(n.kvp_bytes) || 0) > 0 ? h("td", { class: "n" }, adminBytes(n.bytes), h("span", { class: "muted", style: "display:block;font-size:var(--fs-xs)", text: `${adminBytes(n.kvp_bytes)} .kvp` })) : td(adminBytes(n.bytes), "n"), td(adminAgo(n.newest_mtime, now)), td(String(n.entries), "n adv"), td(n.id.slice(0, 8), "adv mono", { title: n.id }),
         td(n.tier ? `${adminBytes(n.tier.used_bytes)} / ${adminBytes(n.tier.cap_bytes)}` : "-", "n adv"), td(n.tier ? adminBytes(n.tier.written_bytes) : "-", "n adv"), td(perSec(n), "n adv"),
         h("td", { class: "n" }, act(n)));
       // Many unused namespaces would make the page grow without bound: collapse them behind one summary row.
@@ -2732,7 +2738,8 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     }
     setHidden(q("clearBox"), allBytes(c) === 0);
     setHidden(q("clearNote"), staleBytes(c) === 0);
-    for (const [id, bytes, label, scope] of [["clearStale", staleBytes(c), "Clear unused caches", "stale"], ["clearAll", allBytes(c), "Clear all caches", "all"]]) {
+    for (const [id, bytes, label, scope] of [["clearStale", staleBytes(c), "Clear unused caches", "stale"], ["clearAll", allBytes(c), "Clear all caches", "all"], ["clearKvp", kvpBytes(c), "Clear .kvp sidecars", "kvp"]]) {
+      if (!q(id)) continue;
       const mine = A.busy.has(JSON.stringify({ scope }));
       setText(q(id), mine ? "Clearing…" : `${label} (${adminBytes(bytes)})…`);
       setHidden(q(id), bytes === 0);

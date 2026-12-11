@@ -11,6 +11,9 @@
 //! 8. Prefill direct-LUT + Split-CB prefill spillover + dryOn host-op guards.
 //! 9. c=4 Direct-LUT -> Split-CB transition, 16-row wide prefill, SSD spillover,
 //!    and mid-slab truncate isolation across slots.
+//! 10. Two-FD `.kvp` prefix sidecar (`snapshotSlotToKvp`/`restoreSlotFromKvp`):
+//!    Direct-LUT fast-path restore + append continuation, and zero-copy overflow
+//!    restore (tight 32-slab pools, partial boundary hydration, concurrent slots).
 //!
 //! Bit-exactness note: `qat.unpackPicks` reads row 0 for invalid picks (`t < 0`
 //! or `t == nc` alias), whereas the slab kernel masks invalid picks to zero rows
@@ -837,5 +840,227 @@ test "dsv41 offload: c=4 multi-slot Direct-LUT to Split-CB transition, 16-row Sp
     try expectParity(rt, &sc, slots[2], ca2, sa2, &trunc_picks, .{ 3, 4 }, 150);
 
     for ([_]usize{ 0, 1, 3 }) |s| try expectParity(rt, &sc, slots[s], cas[s], sas[s], &picks, .{ 3, 4 }, n_rows);
+    try testing.expectEqual(@as(u64, 0), rt.counters().worker_errors);
+}
+
+// ── Test 10: Two-FD .kvp prefix sidecar snapshot + restore ─────────────────────
+
+test "dsv41 offload: Two-FD .kvp prefix sidecar snapshot + Direct-LUT and zero-copy overflow restore with append continuation" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer gpuOff(was);
+    const eng_scope = api.enter(mlx.engine.stream());
+    defer eng_scope.end();
+    var sc = Scope.plain(testing.allocator, mlx.engine.stream());
+    defer sc.deinit();
+
+    const dir = try tmpPath(testing.allocator, "t10");
+    defer testing.allocator.free(dir);
+    defer wipeDir(dir);
+    try freshDir(dir);
+    const kvp_dir = try std.fs.path.join(testing.allocator, &.{ dir, "kvp_sidecar" });
+    defer testing.allocator.free(kvp_dir);
+    try freshDir(kvp_dir);
+
+    // Only KV_SRC (ord 0) is ever appended/read; the other three kv sources ride
+    // along with zero rows in every row_counts vector below.
+    const counts150 = [_]usize{ 150, 0, 0, 0 };
+    const counts190 = [_]usize{ 190, 0, 0, 0 };
+    const counts2380 = [_]usize{ 2380, 0, 0, 0 };
+    const counts2420 = [_]usize{ 2420, 0, 0, 0 };
+
+    // (a) Direct-LUT fast path: 150 rows (mid-slab page 2) snapshot -> restore
+    // into a second slot of the SAME runtime while Direct-LUT stays live, then
+    // 40 continuation rows appended on top give bit-exact parity over 0..190.
+    {
+        var gov: governor_mod.Governor = .{};
+        // 64 slabs, c=2 admission = 1*4*3+... = 60 <= 64; Direct-LUT on. Total
+        // restored pages (3) + window headroom ((1 active)*16*1) + 2 = 21 << 64.
+        const rt = try makeRt(dir, &gov, 64, 2, true, 64);
+        defer rt.destroy();
+        const slot_src = try rt.allocSlot();
+        defer rt.freeSlot(slot_src);
+        const slot_dst = try rt.allocSlot();
+        defer rt.freeSlot(slot_dst);
+
+        const pk = try makePacked(testing.allocator, 0xD541_1000, 190);
+        defer testing.allocator.free(pk.codes);
+        defer testing.allocator.free(pk.scales);
+        const ca = try codesArr(&sc, pk.codes, 190);
+        const sa = try scalesArr(&sc, pk.scales, 190);
+
+        try appendPackedChunked(rt, &sc, slot_src, pk.codes, pk.scales, 150, 56);
+        try testing.expect(rt.direct_lut_enabled);
+        const wrote = try rt.snapshotSlotToKvp(slot_src, kvp_dir, 0xA001, &counts150);
+        try testing.expect(wrote);
+        try testing.expect(rt.direct_lut_enabled); // snapshot never breaks Direct-LUT
+
+        // Restore is into an ALLOCATED slot (allocSlot already ran beginRequest);
+        // resetSlot inside restore clears its empty state before the fast path.
+        const jobs0 = rt.counters().jobs_resolved;
+        const hits0 = rt.counters().direct_lut_hits;
+        try rt.restoreSlotFromKvp(slot_dst, kvp_dir, 0xA001, &counts150);
+        try testing.expect(rt.direct_lut_enabled);
+        const picks150 = [_]i32{ 0, 55, 56, 111, 112, 149, 149, 0, -1, 150 };
+        try expectParity(rt, &sc, slot_dst, ca, sa, &picks150, .{ 2, 5 }, 150);
+        try testing.expect(rt.counters().direct_lut_hits > hits0);
+        try testing.expectEqual(jobs0, rt.counters().jobs_resolved); // zero worker jobs
+
+        // Append continuation rows 150..190 onto the restored prefix (shares
+        // mid-slab page 2 rows 150..167, then page 3 rows 168..189).
+        try appendPacked(rt, &sc, slot_dst, pk.codes[150 * CODES_BYTES ..], pk.scales[150 * SCALES_BYTES ..], 40, 150);
+        try testing.expect(rt.direct_lut_enabled);
+        const picks190 = [_]i32{ 0, 55, 56, 111, 112, 149, 150, 167, 168, 189, 189, 0, -1, 190 };
+        try expectParity(rt, &sc, slot_dst, ca, sa, &picks190, .{ 2, 7 }, 190);
+        try testing.expectEqual(jobs0, rt.counters().jobs_resolved);
+        try testing.expectEqual(@as(u64, 0), rt.counters().worker_errors);
+    }
+
+    // (b) Zero-copy Two-FD overflow: builder spills 2380 rows and snapshots them;
+    // two INDEPENDENT tight 32-slab runtimes then restore the same .kvp
+    // concurrently. One runtime starts Direct-LUT-enabled (restore must flip it
+    // to Split-CB); the other starts Split-CB. b1 appends rows 2380..2420
+    // (mid-slab boundary: 2380 = 42*56+28) and reads back across base + delta.
+    const pk_big = try makePacked(testing.allocator, 0xD541_1001, 2420);
+    defer testing.allocator.free(pk_big.codes);
+    defer testing.allocator.free(pk_big.scales);
+    const ca_big = try codesArr(&sc, pk_big.codes, 2420);
+    const sa_big = try scalesArr(&sc, pk_big.scales, 2420);
+    {
+        var gov: governor_mod.Governor = .{};
+        const rt_b = try makeRt(dir, &gov, 32, 1, false, 64);
+        defer rt_b.destroy();
+        const slot_b = try rt_b.allocSlot();
+        defer rt_b.freeSlot(slot_b);
+        try appendPackedChunked(rt_b, &sc, slot_b, pk_big.codes, pk_big.scales, 2380, 112);
+        try rt_b.flushEpoch();
+        _ = rt_b.manager.flushAll(5000);
+        try testing.expect(rt_b.stats().pwrites > 0);
+        const wrote = try rt_b.snapshotSlotToKvp(slot_b, kvp_dir, 0xA002, &counts2380);
+        try testing.expect(wrote);
+    }
+
+    {
+        var gov1: governor_mod.Governor = .{};
+        var gov2: governor_mod.Governor = .{};
+        const dir1 = try std.fs.path.join(testing.allocator, &.{ dir, "rt1" });
+        defer testing.allocator.free(dir1);
+        try freshDir(dir1);
+        const dir2 = try std.fs.path.join(testing.allocator, &.{ dir, "rt2" });
+        defer testing.allocator.free(dir2);
+        try freshDir(dir2);
+        const rt1 = try makeRt(dir1, &gov1, 32, 1, true, 64); // Direct-LUT ON at restore
+        defer rt1.destroy();
+        const rt2 = try makeRt(dir2, &gov2, 32, 1, false, 64); // Split-CB at restore
+        defer rt2.destroy();
+        const s1 = try rt1.allocSlot();
+        defer rt1.freeSlot(s1);
+        const s2 = try rt2.allocSlot();
+        defer rt2.freeSlot(s2);
+        try testing.expect(rt1.direct_lut_enabled);
+
+        try rt1.restoreSlotFromKvp(s1, kvp_dir, 0xA002, &counts2380);
+        try rt2.restoreSlotFromKvp(s2, kvp_dir, 0xA002, &counts2380);
+        try testing.expect(!rt1.direct_lut_enabled); // overflow flipped to Split-CB
+        try testing.expectEqual(@as(u64, 1), rt1.counters().direct_to_ssd_transitions);
+
+        // Continuation on rt1 only: rows 2380..2420 land in the hydrated
+        // boundary tail (page 42) + fresh page 43 of rt1's delta.
+        try appendPacked(rt1, &sc, s1, pk_big.codes[2380 * CODES_BYTES ..], pk_big.scales[2380 * SCALES_BYTES ..], 40, 2380);
+        try rt1.flushEpoch();
+        _ = rt1.manager.flushAll(5000);
+
+        const preads1_pre = rt1.stats().preads;
+        const picks2380 = [_]i32{ 0, 55, 56, 111, 112, 500, 1000, 1500, 2000, 2300, 2351, 2352, 2379, -1, 2380 };
+        try expectParity(rt1, &sc, s1, ca_big, sa_big, &picks2380, .{ 3, 5 }, 2380);
+        try testing.expect(rt1.stats().preads > preads1_pre); // served from .kvp base FDs
+
+        const preads1b_pre = rt1.stats().preads;
+        const picks2420 = [_]i32{ 0, 55, 56, 111, 112, 1800, 2352, 2379, 2380, 2390, 2407, 2408, 2419, -1, 2420 };
+        try expectParity(rt1, &sc, s1, ca_big, sa_big, &picks2420, .{ 3, 5 }, 2420);
+        try testing.expect(rt1.stats().preads > preads1b_pre);
+
+        // Second slot restoring the SAME .kvp concurrently: bit-exact at 2380,
+        // no appends, no worker errors on either runtime.
+        const preads2_pre = rt2.stats().preads;
+        try expectParity(rt2, &sc, s2, ca_big, sa_big, &picks2380, .{ 3, 5 }, 2380);
+        try testing.expect(rt2.stats().preads > preads2_pre);
+        try testing.expectEqual(@as(u64, 0), rt1.counters().worker_errors);
+        try testing.expectEqual(@as(u64, 0), rt2.counters().worker_errors);
+        _ = counts190;
+        _ = counts2420;
+    }
+}
+
+// ── Test 11: Direct-LUT >128 pages tail aging + .kvp restore + truncate + zero-leak free ──
+
+test "dsv41 offload: Direct-LUT >128 pages (161 pages / 9000 rows) append, .kvp snapshot/restore, truncate, and zero-leak free" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer gpuOff(was);
+    const eng_scope = api.enter(mlx.engine.stream());
+    defer eng_scope.end();
+    var sc = Scope.plain(testing.allocator, mlx.engine.stream());
+    defer sc.deinit();
+
+    const dir = try tmpPath(testing.allocator, "t11");
+    defer testing.allocator.free(dir);
+    defer wipeDir(dir);
+    try freshDir(dir);
+    const kvp_dir = try std.fs.path.join(testing.allocator, &.{ dir, "kvp_sidecar" });
+    defer testing.allocator.free(kvp_dir);
+    try freshDir(kvp_dir);
+
+    var gov: governor_mod.Governor = .{};
+    const rt = try makeRt(dir, &gov, 512, 2, true, 512);
+    defer rt.destroy();
+    const s0 = try rt.allocSlot();
+    const s1 = try rt.allocSlot();
+
+    const n_rows: usize = 9000; // 161 pages > max_tail_frames (128)
+    const pk = try makePacked(testing.allocator, 0xD541_1100, n_rows);
+    defer testing.allocator.free(pk.codes);
+    defer testing.allocator.free(pk.scales);
+    const ca = try codesArr(&sc, pk.codes, n_rows);
+    const sa = try scalesArr(&sc, pk.scales, n_rows);
+
+    try appendPackedChunked(rt, &sc, s0, pk.codes, pk.scales, n_rows, 224);
+    try testing.expect(rt.direct_lut_enabled);
+    try testing.expect(rt.layerState(s0, KV_SRC).tails.len <= offload.default_keep_unsealed_tails);
+    const picks9000 = [_]i32{ 0, 55, 56, 2000, 4000, 7168, 7200, 8959, 8960, 8999, -1, 9000 };
+    try expectParity(rt, &sc, s0, ca, sa, &picks9000, .{ 3, 4 }, n_rows);
+
+    const counts9000 = [_]usize{ n_rows, 0, 0, 0 };
+    try testing.expect(try rt.snapshotSlotToKvp(s0, kvp_dir, 0xB001, &counts9000));
+    try rt.restoreSlotFromKvp(s1, kvp_dir, 0xB001, &counts9000);
+    try testing.expect(rt.direct_lut_enabled);
+    try testing.expect(rt.layerState(s1, KV_SRC).tails.len <= offload.default_keep_unsealed_tails);
+    try expectParity(rt, &sc, s1, ca, sa, &picks9000, .{ 3, 4 }, n_rows);
+
+    // Truncate s1 to row 3000 (page 53, mid-slab, previously aged out of tails) and append 80 new rows.
+    try rt.truncateLayer(s1, KV_SRC, 3000);
+    const pk2 = try makePacked(testing.allocator, 0xD541_1101, 80);
+    defer testing.allocator.free(pk2.codes);
+    defer testing.allocator.free(pk2.scales);
+    try appendPacked(rt, &sc, s1, pk2.codes, pk2.scales, 80, 3000);
+
+    const exp_codes = try testing.allocator.alloc(u8, 3080 * CODES_BYTES);
+    defer testing.allocator.free(exp_codes);
+    const exp_scales = try testing.allocator.alloc(u8, 3080 * SCALES_BYTES);
+    defer testing.allocator.free(exp_scales);
+    @memcpy(exp_codes[0 .. 3000 * CODES_BYTES], pk.codes[0 .. 3000 * CODES_BYTES]);
+    @memcpy(exp_codes[3000 * CODES_BYTES ..], pk2.codes);
+    @memcpy(exp_scales[0 .. 3000 * SCALES_BYTES], pk.scales[0 .. 3000 * SCALES_BYTES]);
+    @memcpy(exp_scales[3000 * SCALES_BYTES ..], pk2.scales);
+    const ca2 = try codesArr(&sc, exp_codes, 3080);
+    const sa2 = try scalesArr(&sc, exp_scales, 3080);
+    const picks3080 = [_]i32{ 0, 55, 1500, 2967, 2968, 2999, 3000, 3023, 3024, 3079, -1, 3080 };
+    try expectParity(rt, &sc, s1, ca2, sa2, &picks3080, .{ 3, 4 }, 3080);
+
+    rt.freeSlot(s0);
+    rt.freeSlot(s1);
+    try testing.expectEqual(@as(u32, 512), rt.stats().free_slabs);
     try testing.expectEqual(@as(u64, 0), rt.counters().worker_errors);
 }

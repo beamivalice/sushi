@@ -173,7 +173,7 @@ const DeferredSeal = struct {
 /// Per-(req_slot, kv_src_ord) bookkeeping. `tails` is the source of truth for pinned
 /// append frames; `direct_unsealed_hi` is the first page NOT in the direct LUT (pages
 /// `[0, hi)` are pinned tails recorded in `page_lut` while direct mode is live).
-const LayerState = struct {
+pub const LayerState = struct {
     used_rows: usize = 0,
     direct_unsealed_hi: u32 = 0,
     active: bool = false,
@@ -311,7 +311,7 @@ pub const Runtime = struct {
         return ((@as(usize, req_slot) * @as(usize, self.n_kv_sources)) + kv_src_ord) * @as(usize, self.max_pages) + page;
     }
 
-    fn layerState(self: *Runtime, req_slot: u8, kv_src_ord: u8) *LayerState {
+    pub fn layerState(self: *Runtime, req_slot: u8, kv_src_ord: u8) *LayerState {
         return &self.layers[@as(usize, req_slot) * @as(usize, self.n_kv_sources) + kv_src_ord];
     }
 
@@ -319,6 +319,38 @@ pub const Runtime = struct {
         const all: [*]i32 = @ptrCast(@alignCast(self.page_lut_ext.ptr));
         return &all[self.lutIndex(req_slot, kv_src_ord, page)];
     }
+
+    fn releaseDirectUnsealedPages(self: *Runtime, req_slot: u8, kv_src_ord: u8, from_page: u32, commit_seal: bool) void {
+        const ls = self.layerState(req_slot, kv_src_ord);
+        const lut_base = self.lutBase(req_slot, kv_src_ord);
+        const all_lut: [*]i32 = @ptrCast(@alignCast(self.page_lut_ext.ptr));
+        const hi: usize = @min(@as(usize, ls.direct_unsealed_hi), @as(usize, self.max_pages));
+        if (@as(usize, from_page) < hi) {
+            var pg: usize = from_page;
+            while (pg < hi) : (pg += 1) {
+                const raw_id = all_lut[lut_base + pg];
+                if (raw_id >= 0 and ls.tails.find(@intCast(pg)) == null) {
+                    if (commit_seal) self.manager.sealTail(@intCast(raw_id)) else self.manager.releaseTail(@intCast(raw_id));
+                }
+                all_lut[lut_base + pg] = -1;
+            }
+        }
+        if (from_page < ls.direct_unsealed_hi) ls.direct_unsealed_hi = from_page;
+    }
+
+    fn ageDirectTails(ls: *LayerState, before_page: u32, keep: usize) void {
+        var i: usize = 0;
+        while (i < ls.tails.len and @as(usize, ls.tails.len) > keep) {
+            const f = ls.tails.frames[i];
+            if (f.page_id < before_page) {
+                const removed = ls.tails.orderedRemove(i);
+                ls.direct_unsealed_hi = @max(ls.direct_unsealed_hi, removed.page_id + 1);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
 
     // ── Lifecycle ────────────────────────────────────────────────────────────────────────────────
 
@@ -628,7 +660,9 @@ pub const Runtime = struct {
         self.flushEpoch() catch {};
         self.flushDeferredSealsForSlot(req_slot, null, true);
         for (0..@as(usize, self.n_kv_sources)) |k| {
-            const ls = self.layerState(req_slot, @intCast(k));
+            const ord: u8 = @intCast(k);
+            self.releaseDirectUnsealedPages(req_slot, ord, 0, false);
+            const ls = self.layerState(req_slot, ord);
             for (ls.tails.frames[0..ls.tails.len]) |f| {
                 if (f.mode == .pinned_direct) self.manager.releaseTail(f.slab) else self.manager.releaseTail(f.slab);
             }
@@ -676,6 +710,7 @@ pub const Runtime = struct {
         self.flushDeferredSealsForSlot(req_slot, null, true);
         for (0..@as(usize, self.n_kv_sources)) |k| {
             const ord: u8 = @intCast(k);
+            self.releaseDirectUnsealedPages(req_slot, ord, 0, false);
             const ls = self.layerState(req_slot, ord);
             for (ls.tails.frames[0..ls.tails.len]) |f| self.manager.releaseTail(f.slab);
             ls.tails = .{};
@@ -891,16 +926,21 @@ pub const Runtime = struct {
             for (0..@as(usize, self.n_kv_sources)) |k| {
                 const ord: u8 = @intCast(k);
                 const ls = self.layerState(slot_u8, ord);
-                // Clear LUT entries for ALL slots (incl. free ones with stale state).
                 const lut = self.lutBase(slot_u8, ord);
                 const all_lut: [*]i32 = @ptrCast(@alignCast(self.page_lut_ext.ptr));
-                @memset(all_lut[lut..][0..self.max_pages], -1);
                 if (self.slot_free[slot]) {
+                    @memset(all_lut[lut..][0..self.max_pages], -1);
                     ls.direct_unsealed_hi = 0;
                     continue;
                 }
-                if (ls.direct_unsealed_hi == 0 and ls.tails.len == 0) continue;
-                const seal_below: u32 = if (ls.direct_unsealed_hi > keep) ls.direct_unsealed_hi - keep else 0;
+                if (ls.direct_unsealed_hi == 0 and ls.tails.len == 0) {
+                    @memset(all_lut[lut..][0..self.max_pages], -1);
+                    ls.direct_unsealed_hi = 0;
+                    continue;
+                }
+                const orig_hi = ls.direct_unsealed_hi;
+                self.releaseDirectUnsealedPages(slot_u8, ord, 0, true);
+                const seal_below: u32 = if (orig_hi > keep) orig_hi - keep else 0;
                 var i: usize = 0;
                 while (i < ls.tails.len) {
                     const f = ls.tails.frames[i];
@@ -912,6 +952,7 @@ pub const Runtime = struct {
                         i += 1;
                     }
                 }
+                @memset(all_lut[lut..][0..self.max_pages], -1);
                 ls.direct_unsealed_hi = 0;
             }
         }
@@ -968,7 +1009,9 @@ pub const Runtime = struct {
             var need_new: u32 = 0;
             var pp: u32 = start_page;
             while (pp <= end_page) : (pp += 1) {
-                if (ls.tails.find(pp) == null) need_new += 1;
+                if (ls.tails.find(pp) != null) continue;
+                if (self.direct_lut_enabled and pp < self.max_pages and self.lutPtr(req_slot, kv_src_ord, pp).* >= 0) continue;
+                need_new += 1;
             }
             const stats_now = self.manager.stats();
             // Multi-slot headroom: reserve window pins for EVERY active concurrent
@@ -1002,6 +1045,8 @@ pub const Runtime = struct {
             }
             if (ls.tails.find(p)) |idx| {
                 phys_pages[n_phys] = @intCast(ls.tails.frames[idx].slab);
+            } else if (self.direct_lut_enabled and p < self.max_pages and self.lutPtr(req_slot, kv_src_ord, p).* >= 0) {
+                phys_pages[n_phys] = self.lutPtr(req_slot, kv_src_ord, p).*;
             } else {
                 const slab = self.manager.allocTail(req_slot, kv_src_ord, p) catch |e| blk: {
                     if (e != error.PoolExhausted) return e;
@@ -1011,6 +1056,9 @@ pub const Runtime = struct {
                     break :blk try self.manager.allocTail(req_slot, kv_src_ord, p);
                 };
                 errdefer self.manager.releaseTail(slab);
+                if (self.direct_lut_enabled and @as(usize, ls.tails.len) >= max_tail_frames) {
+                    ageDirectTails(ls, start_page, @min(@as(usize, self.keep_unsealed_tails), max_tail_frames - 1));
+                }
                 try ls.tails.append(.{ .page_id = p, .slab = slab, .mode = if (self.direct_lut_enabled) .pinned_direct else .sealed_file });
                 phys_pages[n_phys] = @intCast(slab);
                 if (self.direct_lut_enabled) {
@@ -1024,6 +1072,12 @@ pub const Runtime = struct {
         try self.launchAppendChunk(sc, codes, scales, start_row, n_rows, phys_pages[0..n_phys], start_page);
 
         ls.used_rows = @max(ls.used_rows, end_row);
+
+        if (self.direct_lut_enabled) {
+            const keep: u32 = self.keep_unsealed_tails;
+            const age_below: u32 = if (end_page + 1 > keep) end_page + 1 - keep else 0;
+            ageDirectTails(ls, age_below, keep);
+        }
 
         // Seal completed pages beyond the unsealed tail window (Split-CB mode only; in direct
         // mode pages stay pinned in the LUT until transition/truncate).
@@ -1573,6 +1627,7 @@ pub const Runtime = struct {
         const all_lut: [*]i32 = @ptrCast(@alignCast(self.page_lut_ext.ptr));
 
         if (new_rows == 0) {
+            self.releaseDirectUnsealedPages(req_slot, kv_src_ord, 0, false);
             for (ls.tails.frames[0..ls.tails.len]) |f| self.manager.releaseTail(f.slab);
             ls.tails = .{};
             _ = try self.manager.truncateLayer(req_slot, kv_src_ord, 0);
@@ -1592,9 +1647,22 @@ pub const Runtime = struct {
             const f = ls.tails.frames[i];
             if (f.page_id > last_page) {
                 const removed = ls.tails.orderedRemove(i);
+                if (removed.page_id < self.max_pages) all_lut[lut + removed.page_id] = -1;
                 self.manager.releaseTail(removed.slab);
             } else {
                 i += 1;
+            }
+        }
+
+        if (self.direct_lut_enabled) {
+            self.releaseDirectUnsealedPages(req_slot, kv_src_ord, last_page + 1, false);
+        }
+
+        if (self.direct_lut_enabled and rem != 0 and ls.tails.find(last_page) == null and last_page < self.max_pages) {
+            const raw_id = all_lut[lut + last_page];
+            if (raw_id >= 0) {
+                if (@as(usize, ls.tails.len) >= max_tail_frames) ageDirectTails(ls, last_page, max_tail_frames - 1);
+                try ls.tails.append(.{ .page_id = last_page, .slab = @intCast(raw_id), .mode = .pinned_direct });
             }
         }
 
@@ -1677,6 +1745,9 @@ pub const Runtime = struct {
             if (ls.tails.find(page)) |idx| {
                 slab_opt = ls.tails.frames[idx].slab;
                 pinned_tail = true;
+            } else if (self.direct_lut_enabled and page < self.max_pages and self.lutPtr(req_slot, kv_src_ord, page).* >= 0) {
+                slab_opt = @intCast(self.lutPtr(req_slot, kv_src_ord, page).*);
+                pinned_tail = true;
             }
             var fetched: [1]SlabId = undefined;
             if (slab_opt == null) {
@@ -1732,9 +1803,11 @@ pub const Runtime = struct {
             const keep_tail = is_last or (page + 1 > n_pages -| @as(usize, self.keep_unsealed_tails) and !self.direct_lut_enabled);
             _ = keep_tail;
             if (self.direct_lut_enabled) {
-                try ls.tails.append(.{ .page_id = page, .slab = slab, .mode = .pinned_direct });
                 all_lut[lut + page] = @intCast(slab);
                 ls.direct_unsealed_hi = @max(ls.direct_unsealed_hi, page + 1);
+                if (@as(u32, page) + self.keep_unsealed_tails >= n_pages) {
+                    try ls.tails.append(.{ .page_id = page, .slab = slab, .mode = .pinned_direct });
+                }
             } else if (is_last) {
                 try ls.tails.append(.{ .page_id = page, .slab = slab, .mode = .sealed_file });
             } else {
@@ -1809,6 +1882,209 @@ pub const Runtime = struct {
             .worker_errors = self.worker_errors.load(.acquire),
             .direct_to_ssd_transitions = self.direct_to_ssd_transitions.load(.acquire),
         };
+    }
+
+    // ── Two-FD .kvp sidecar snapshot / restore ───────────────────────────────────────────────────
+    // Mirrors `qwen4_offload.snapshotSlotToKvp/restoreSlotFromKvp`, adapted to DSv41's
+    // per-`kv_src_ord` row counts, `direct_lut_enabled` bool and `TailTracker` tails.
+
+    /// Streams `min(row_counts[ord], ls.used_rows)` rows of every kv source of `req_slot` into a
+    /// sealed `e<entry_id>.kvp` + `e<entry_id>.kvi` sidecar in `kvp_dir`, in 16-page (256 KiB)
+    /// batches so the full KV is never copied into RAM. Never leaves Direct-LUT mode and never
+    /// mutates the live request. Returns `false` on dry mode / free slot / short `row_counts` / empty.
+    pub fn snapshotSlotToKvp(self: *Runtime, req_slot: u8, kvp_dir: []const u8, entry_id: u64, row_counts: []const usize) !bool {
+        if (api.core_mod.dryOn() or req_slot >= self.max_slots or self.slot_free[req_slot] or row_counts.len < self.n_kv_sources) return false;
+        try self.flushEpoch();
+        self.flushAllDeferredSeals();
+
+        const rps: usize = self.layout.rows_per_slab;
+        var n_pages: [max_kv_sources]u32 = @splat(0);
+        var max_pages_snap: u32 = 0;
+        for (0..@as(usize, self.n_kv_sources)) |ord| {
+            const ls = self.layerState(req_slot, @intCast(ord));
+            const rows = @min(row_counts[ord], ls.used_rows);
+            if (rows > 0) {
+                n_pages[ord] = @intCast((rows + rps - 1) / rps);
+                max_pages_snap = @max(max_pages_snap, n_pages[ord]);
+            }
+        }
+        if (max_pages_snap == 0) return false;
+
+        try @import("../io_util.zig").makeDirPath(io(), kvp_dir);
+        var snap_store = try kv_offload.store.Store.openAtDir(self.gpa, kvp_dir, .{
+            .page_bytes = self.geometry.page_bytes,
+            .layers = self.n_kv_sources,
+            .max_pages = max_pages_snap,
+            .gov = self.gov,
+            .verify_reads = false,
+        });
+        defer snap_store.close();
+
+        const snap_gen: u32 = @truncate(entry_id +% 1);
+        const delta = try snap_store.createDelta(0, if (snap_gen == 0) 1 else snap_gen, null, 0);
+        var sealed = false;
+        errdefer if (!sealed) delta.abandon();
+
+        const page_bytes: usize = self.geometry.page_bytes;
+        const batch_cap: usize = 16;
+        const scratch = try self.gpa.alloc(u8, batch_cap * page_bytes);
+        defer self.gpa.free(scratch);
+        var slices: [batch_cap][]const u8 = undefined;
+        var crcs: [batch_cap]u32 = undefined;
+        var batch_l: [batch_cap]u32 = undefined;
+        var batch_pg: [batch_cap]u32 = undefined;
+        var n_batch: usize = 0;
+
+        for (0..@as(usize, self.n_kv_sources)) |ord| {
+            const ord8: u8 = @intCast(ord);
+            const ls = self.layerState(req_slot, ord8);
+            var pg: u32 = 0;
+            while (pg < n_pages[ord]) : (pg += 1) {
+                const dst = scratch[n_batch * page_bytes ..][0..page_bytes];
+                if (self.direct_lut_enabled and pg < self.max_pages and self.lutPtr(req_slot, ord8, pg).* >= 0) {
+                    @memcpy(dst, self.manager.pool.slabBytes(@intCast(self.lutPtr(req_slot, ord8, pg).*)));
+                } else if (ls.tails.find(pg)) |idx| {
+                    @memcpy(dst, self.manager.pool.slabBytes(ls.tails.frames[idx].slab));
+                } else {
+                    const h = try self.manager.hydrateBoundary(req_slot, ord8, pg, dst);
+                    if (h == .absent) return error.PageNotOnDisk;
+                }
+                slices[n_batch] = dst;
+                batch_l[n_batch] = @intCast(ord);
+                batch_pg[n_batch] = pg;
+                n_batch += 1;
+                if (n_batch == batch_cap) {
+                    const wres = try delta.appendPages(slices[0..n_batch], crcs[0..n_batch], true);
+                    if (wres.written != n_batch) return error.IoFailed;
+                    for (0..n_batch) |k| {
+                        delta.commit(batch_l[k], batch_pg[k], wres.first_file_idx + @as(u32, @intCast(k)), crcs[k]);
+                    }
+                    n_batch = 0;
+                }
+            }
+        }
+        if (n_batch > 0) {
+            const wres = try delta.appendPages(slices[0..n_batch], crcs[0..n_batch], true);
+            if (wres.written != n_batch) return error.IoFailed;
+            for (0..n_batch) |k| {
+                delta.commit(batch_l[k], batch_pg[k], wres.first_file_idx + @as(u32, @intCast(k)), crcs[k]);
+            }
+        }
+        _ = try delta.seal(entry_id);
+        sealed = true;
+        delta.destroy();
+        return true;
+    }
+
+    /// Restores sealed `e<entry_id>.kvp` + `e<entry_id>.kvi` from `kvp_dir` into allocated `req_slot`.
+    /// - Direct-LUT fast path (fits pool AND every layer fits `max_tail_frames` in `ls.tails`):
+    ///   `preadBatch` straight into tail slabs + `page_lut`, staying in zero-event Direct-LUT mode.
+    ///   The tail-capacity gate matters: in Direct-LUT mode `appendComp` puts EVERY page in
+    ///   `ls.tails` and `freeSlot`/`transitionDirectToSsd` iterate it, so a layer over
+    ///   `max_tail_frames` taken here would later hit `Dsv41TailOverflow` — the Two-FD path avoids it.
+    /// - Zero-copy overflow path: transitions to Split-CB, `attachExternalBase` reads prefix pages
+    ///   straight from the `.kvp` FD on demand, partial boundary page hydrated into a pinned tail.
+    pub fn restoreSlotFromKvp(self: *Runtime, req_slot: u8, kvp_dir: []const u8, entry_id: u64, row_counts: []const usize) !void {
+        if (api.core_mod.dryOn() or req_slot >= self.max_slots or self.slot_free[req_slot] or row_counts.len < self.n_kv_sources) return error.InvalidSlot;
+        const base = try kv_offload.store.Store.openBaseAtDir(self.gpa, kvp_dir, entry_id);
+        var base_owned = true;
+        errdefer if (base_owned) base.close();
+        if (base.page_bytes != self.geometry.page_bytes or base.layers != self.n_kv_sources) return error.InvalidGeometry;
+
+        const rps: usize = self.layout.rows_per_slab;
+        var n_pages: [max_kv_sources]u32 = @splat(0);
+        var total_pages: usize = 0;
+        var max_page_id: u32 = 0;
+        var max_layer_pages: u32 = 0;
+        for (0..@as(usize, self.n_kv_sources)) |ord| {
+            const rows = row_counts[ord];
+            if (rows == 0) continue;
+            const np: u32 = @intCast((rows + rps - 1) / rps);
+            var pg: u32 = 0;
+            while (pg < np) : (pg += 1) {
+                if (base.locate(@intCast(ord), pg) == null) return error.PageNotOnDisk;
+            }
+            n_pages[ord] = np;
+            total_pages += np;
+            max_layer_pages = @max(max_layer_pages, np);
+            if (np > 0) max_page_id = @max(max_page_id, np - 1);
+        }
+        if (total_pages == 0) {
+            base.close();
+            base_owned = false;
+            try self.resetSlot(req_slot);
+            return;
+        }
+
+        try self.resetSlot(req_slot);
+
+        // Direct-LUT fast path: every restored page becomes a pinned-direct tail + LUT entry.
+        const direct_fits = self.direct_lut_enabled and max_page_id < self.max_pages and
+            self.manager.stats().free_slabs > total_pages + @max(@as(u64, self.activeSlotCount()), 1) * @as(u64, self.geometry.max_unique_pages_per_window) * @as(u64, self.geometry.max_pinned_windows) + @as(u64, self.lru_headroom_slabs);
+        if (direct_fits) {
+            errdefer self.resetSlot(req_slot) catch {};
+            const read_batch_cap: usize = 64;
+            var reqs: [read_batch_cap]kv_offload.io_engine.ReadReq = undefined;
+            var n_req: usize = 0;
+            for (0..@as(usize, self.n_kv_sources)) |ord| {
+                const ord8: u8 = @intCast(ord);
+                const np = n_pages[ord];
+                if (np == 0) continue;
+                const ls = self.layerState(req_slot, ord8);
+                var pg: u32 = 0;
+                while (pg < np) : (pg += 1) {
+                    const loc = base.locate(@intCast(ord), pg).?;
+                    const slab = try self.manager.allocTail(req_slot, ord8, pg);
+                    ls.direct_unsealed_hi = pg + 1;
+                    self.lutPtr(req_slot, ord8, pg).* = @intCast(slab);
+                    if (pg + self.keep_unsealed_tails >= np) {
+                        try ls.tails.append(.{ .page_id = pg, .slab = slab, .mode = .pinned_direct });
+                    }
+                    reqs[n_req] = .{ .fd = loc.fd, .offset = loc.offset, .dst = self.manager.pool.slabBytes(slab) };
+                    n_req += 1;
+                    if (n_req == read_batch_cap) {
+                        const r = self.manager.engine.preadBatch(reqs[0..n_req], .p0);
+                        if (r != .ok) return error.IoFailed;
+                        n_req = 0;
+                    }
+                }
+                ls.used_rows = row_counts[ord];
+                ls.direct_unsealed_hi = np;
+                ls.prev_pages_len = 0;
+            }
+            if (n_req > 0) {
+                const r = self.manager.engine.preadBatch(reqs[0..n_req], .p0);
+                if (r != .ok) return error.IoFailed;
+            }
+            base.close();
+            base_owned = false;
+            return;
+        }
+
+        // Zero-copy Two-FD overflow path: prefix pages stay on the read-only base FD.
+        if (self.direct_lut_enabled) self.transitionDirectToSsd();
+        try self.manager.attachExternalBase(req_slot, base, base.max_pages);
+        base_owned = false;
+        errdefer self.resetSlot(req_slot) catch {};
+        for (0..@as(usize, self.n_kv_sources)) |ord| {
+            const ord8: u8 = @intCast(ord);
+            const rows = row_counts[ord];
+            const ls = self.layerState(req_slot, ord8);
+            ls.used_rows = rows;
+            ls.direct_unsealed_hi = 0;
+            ls.prev_pages_len = 0;
+            if (rows > 0 and rows % rps != 0) {
+                const partial_pg: u32 = @intCast(rows / rps);
+                const tmp = try self.gpa.alloc(u8, self.geometry.page_bytes);
+                defer self.gpa.free(tmp);
+                const h = try self.manager.hydrateBoundary(req_slot, ord8, partial_pg, tmp);
+                if (h == .absent) return error.PageNotOnDisk;
+                const slab = try self.manager.allocTail(req_slot, ord8, partial_pg);
+                errdefer self.manager.releaseTail(slab);
+                @memcpy(self.manager.pool.slabBytes(slab), tmp);
+                try ls.tails.append(.{ .page_id = partial_pg, .slab = slab, .mode = .sealed_file });
+            }
+        }
     }
 
     pub fn logStats(self: *Runtime) void {

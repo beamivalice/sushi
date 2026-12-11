@@ -1543,8 +1543,14 @@ pub fn restoreEnd(st: *State, c: *const cfg_mod.Config, has_hash: bool, compress
         const b1 = counts[4 * li + 3];
         const want_rows = if (r > 0) pos / r else 0;
         if (ls.comp) |rows| {
-            const want_s = if (rows.pack != null) want_rows else 0;
-            if (b0[0] != want_rows or b0[1] != want_s or want_rows > rows.cap) return error.Dsv41CheckpointMismatch;
+            // Offloaded: the comp rows live in the .kvp sidecar, not c*.safetensors/g*.safetensors,
+            // so both count fields stay zero (installDisk restores the sidecar right after restoreEnd).
+            if (st.offload_rt != null) {
+                if (b0[0] != 0 or b0[1] != 0) return error.Dsv41CheckpointMismatch;
+            } else {
+                const want_s = if (rows.pack != null) want_rows else 0;
+                if (b0[0] != want_rows or b0[1] != want_s or want_rows > rows.cap) return error.Dsv41CheckpointMismatch;
+            }
         } else if (b0[0] != 0 or b0[1] != 0) return error.Dsv41CheckpointMismatch;
         if (ls.idx_k) |rows| {
             const want_s = if (rows.pack != null) want_rows else 0;
