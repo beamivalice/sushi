@@ -22,6 +22,7 @@ test {
     _ = @import("group_sched.zig");
     _ = @import("hc_prefill.zig");
     _ = @import("kv_cache_test.zig");
+    _ = @import("kv_cache.zig");
     _ = @import("kv_quant.zig");
     _ = @import("mtp.zig");
     _ = @import("mtp_plan.zig");

@@ -316,11 +316,11 @@ pub const SizeTable = struct {
         return &self.cells[n - 1];
     }
 
-    /// The row counts this table priced.
+    /// The row counts this table priced (with at least `MIN_SAMPLES` samples).
     pub fn measured(self: *const SizeTable, out: []usize) usize {
         var count: usize = 0;
         for (self.cells, 0..) |cell, i| {
-            if (cell.n == 0 or count >= out.len) continue;
+            if (cell.n == 0 or cell.samples < MIN_SAMPLES or count >= out.len) continue;
             out[count] = i + 1;
             count += 1;
         }
@@ -346,7 +346,8 @@ pub const SizeTable = struct {
 
     /// The `n`-row plain tick, if this table holds `MIN_SAMPLES` of it.
     pub fn tick(self: *const SizeTable, n: usize) ?Cell {
-        const cell = self.cellFor(n) orelse return null;
+        if (n == 0 or n > SIZE_SLOTS) return null;
+        const cell = &self.cells[n - 1];
         if (cell.n == 0 or cell.samples < MIN_SAMPLES) return null;
         return .{ .ms = cell.ms, .tok = @floatFromInt(n), .n = cell.samples, .fresh = cell.samples, .last_seen = cell.last_seen };
     }
@@ -578,6 +579,8 @@ test "group-size table: a burst's row count folds, reseeds on a stale gap, and r
     try testing.expectEqual(Verdict.out_of_range, table.observe(SIZE_SLOTS + 1, 5, 5));
     // A gap past RESEED_GAP begins a fresh regime: the old mean does not carry over.
     try testing.expectEqual(Verdict.reseeded, table.observe(8, 200, 5 + RESEED_GAP + 1));
+    try testing.expect(table.tick(8) == null);
+    for (2..4) |k| try testing.expectEqual(Verdict.folded, table.observe(8, 200, 5 + RESEED_GAP + @as(u32, @intCast(k))));
     try testing.expectEqual(@as(f32, 200), table.tick(8).?.ms);
 }
 
@@ -597,7 +600,7 @@ test "group-size price: an unpriced row count prices from its nearest measured s
     for (3..6) |clock| _ = table.observe(8, 70, @intCast(clock));
     try testing.expectEqual(@as(f32, 70), table.priceFor(8, measured[0..n_measured]).?.ms);
     // A row count narrower than its sibling never prices below the sibling's own tick.
-    try testing.expect(table.priceFor(2, measured[0..n_measured]) == null);
+    try testing.expectEqual(@as(f32, 40), table.priceFor(2, measured[0..n_measured]).?.ms);
     // Nothing measured: no price at all, and no probe to run.
     var cold: SizeTable = .{};
     try testing.expect(cold.priceFor(8, &.{}) == null);
@@ -607,13 +610,13 @@ test "group-size price: an unpriced row count prices from its nearest measured s
 test "group-size probe: a burst row count with no trusted tick of its own is probed" {
     var table: SizeTable = .{};
     var measured: [SIZE_SLOTS]usize = undefined;
-    _ = table.observe(2, 30, 1);
+    for (1..4) |clock| _ = table.observe(2, 30, @intCast(clock));
     const n_measured = table.measured(&measured);
     try testing.expectEqual(@as(usize, 1), n_measured);
     // Two rows are priced; eight are not and must probe on the two-row prior.
     try testing.expect(!table.needsProbe(2, measured[0..n_measured]));
     try testing.expect(table.needsProbe(8, measured[0..n_measured]));
     try testing.expectEqual(@as(f32, 120), table.priceFor(8, measured[0..n_measured]).?.ms);
-    for (2..4) |clock| _ = table.observe(8, 100, @intCast(clock));
+    for (4..7) |clock| _ = table.observe(8, 100, @intCast(clock));
     try testing.expect(!table.needsProbe(8, measured[0..n_measured]));
 }
