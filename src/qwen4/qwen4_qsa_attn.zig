@@ -1,6 +1,6 @@
 //! Tier 2 QSA attention kernels: split-K sparse attention, decode/verify/batched gather
-//! orchestration, and block-to-mask expansion. Imports only Tiers 0-1 (`qwen4_qsa_state`,
-//! `qwen4_qsa_select`, `qwen4_qsa_gather`), `qwen4_common`, and `qwen4_attn_kernels`.
+//! orchestration, and block-to-mask expansion. Within `src/qwen4/`, imports only Tiers 0-1
+//! (`qwen4_qsa_state`, `qwen4_qsa_select`, `qwen4_qsa_gather`), `qwen4_common`, and `qwen4_attn_kernels`.
 
 const trunk_mod = @import("../trunk.zig");
 const qwen4_attn_kernels = @import("qwen4_attn_kernels.zig");
@@ -11,12 +11,12 @@ const attn_kernels = @import("../attn_kernels.zig");
 const qwen4_qsa_select = @import("qwen4_qsa_select.zig");
 const qwen4_qsa_gather = @import("qwen4_qsa_gather.zig");
 const std = @import("std");
+const device = @import("sushi_device");
 const mlx = @import("../mlx.zig");
 const kv_quant = @import("../kv_quant.zig");
 const KVQuantConfig = kv_quant.KVQuantConfig;
 const model_mod = @import("../model.zig");
 const log = @import("../log.zig");
-const status = @import("../status.zig");
 const testing = std.testing;
 const test_support = @import("../test_support.zig");
 const testTrunk = test_support.testTrunk;
@@ -104,7 +104,7 @@ pub var qsa_attn_nsplit_override: ?c_int = null;
 /// thread exists: first touch of a `?bool`/`?c_int` from two threads is a race.
 pub fn warmQsaEnvCaches() void {
     _ = qsaScoreSheetBudget();
-    _ = status.getGpuCoreCount();
+    _ = device.current();
 }
 
 pub fn qsaAttnNSplit() c_int {
@@ -117,22 +117,21 @@ pub fn qsaAttnNSplit() c_int {
     return QSA_ATTN_NSPLIT_DEFAULT;
 }
 
-/// Adaptive split-K count for `(seq_len, h_kv)`: on 32+ core Max/Ultra Apple Silicon GPUs,
-/// doubles from `QSA_ATTN_NSPLIT_DEFAULT` (16) up to `QSA_ATTN_MAX_NSPLIT` (64) while
-/// `seq_len * h_kv * (nsplit * 2) <= cap`, where `cap = 128` on 32..59 core Max GPUs (`S=1 -> 64`,
-/// `S=2 -> 32`, `S>=3 -> 16` at `h_kv=2`) and `cap = 256` on 60+ core `Class.d` Ultra GPUs (`S=1..2 -> 64`,
-/// `S=3..4 -> 32`, `S>=5 -> 16` at `h_kv=2`, `4 TGs/core` on 64-core M5 Ultra). Base/Pro Macs (< 32 cores)
-/// and unavailable core counts stay at 16 everywhere.
-pub fn qsaAttnNSplitFor(seq_len: c_int, h_kv: c_int) c_int {
+/// Adaptive split-K count for `(seq_len, h_kv)` given physical `gpu_cores`: on 32+ core Max/Ultra
+/// Apple Silicon GPUs, doubles from `QSA_ATTN_NSPLIT_DEFAULT` (16) up to `QSA_ATTN_MAX_NSPLIT` (64)
+/// while `seq_len * h_kv * (nsplit * 2) <= cap`, where `cap = 128` on 32..59 core Max GPUs
+/// (`S=1 -> 64`, `S=2 -> 32`, `S>=3 -> 16` at `h_kv=2`) and `cap = 256` on 60+ core `Class.d`
+/// Ultra GPUs (`S=1..2 -> 64`, `S=3..4 -> 32`, `S>=5 -> 16` at `h_kv=2`, `4 TGs/core` on 64-core
+/// Ultra). Base/Pro Macs (< 32 cores) and unavailable core counts stay at 16 everywhere.
+pub fn qsaAttnNSplitForCores(seq_len: c_int, h_kv: c_int, gpu_cores: u32) c_int {
     const forced = qsa_attn_nsplit_override orelse 0;
     if (forced > 0) {
         var f: c_int = 1;
         while (f < forced and f < QSA_ATTN_MAX_NSPLIT) f *= 2;
         return f;
     }
-    const cores = status.getGpuCoreCount();
-    if (cores < 32) return QSA_ATTN_NSPLIT_DEFAULT;
-    const target_cap: c_int = if (cores >= 60) QSA_ATTN_ULTRA_TARGET_TGS_CAP else QSA_ATTN_TARGET_TGS_CAP;
+    if (gpu_cores < 32) return QSA_ATTN_NSPLIT_DEFAULT;
+    const target_cap: c_int = if (gpu_cores >= 60) QSA_ATTN_ULTRA_TARGET_TGS_CAP else QSA_ATTN_TARGET_TGS_CAP;
     if (seq_len > target_cap or h_kv > target_cap) return QSA_ATTN_NSPLIT_DEFAULT;
     var nsplit: c_int = QSA_ATTN_NSPLIT_DEFAULT;
     const rows: u64 = @intCast(@max(seq_len, 1));
@@ -144,40 +143,62 @@ pub fn qsaAttnNSplitFor(seq_len: c_int, h_kv: c_int) c_int {
     return nsplit;
 }
 
+pub fn qsaAttnNSplitFor(seq_len: c_int, h_kv: c_int) c_int {
+    return qsaAttnNSplitForCores(seq_len, h_kv, device.current().gpu_cores);
+}
+
 /// Test and microbench seam: forces the simdgroups per threadgroup (floored at the computing ones).
 pub var qsa_attn_simdgroups_override: ?c_int = null;
 
 /// Simdgroups per QSA split-K threadgroup: scale loader simdgroups inversely with grid size
-/// (`seq_len * h_kv * nsplit`) so verify widths fit 4 resident 8 KiB threadgroups per 32 KiB core.
-pub fn qsaAttnSimdgroups(seq_len: c_int, h_kv: c_int, nsg: c_int, nsplit: c_int) c_int {
-    const tgs = seq_len * h_kv * nsplit;
-    const fallback: c_int = if (tgs <= 32)
+/// (`seq_len * h_kv * nsplit`) across `1x / 3x / 6x` waves of `@max(gpu_cores, 32)` so 64/76/80-core
+/// Ultra GPUs keep wide loader groups at 1-6 TGs/core while 32-40 core Max GPUs step down smoothly
+/// into 4 resident 8 KiB threadgroups per 32 KiB core. Base/Pro GPUs (< 32 cores) intentionally floor
+/// `cores` at 32 so `S = 1` (`tgs = 32`) keeps full 16-simdgroup single-TG loader MLP before stepping
+/// down at `S >= 2` (`tgs >= 64`).
+pub fn qsaAttnSimdgroupsForCores(seq_len: c_int, h_kv: c_int, nsg: c_int, nsplit: c_int, gpu_cores: u32) c_int {
+    const tgs: u64 = @as(u64, @intCast(@max(seq_len, 1))) *|
+        @as(u64, @intCast(@max(h_kv, 1))) *|
+        @as(u64, @intCast(@max(nsplit, 1)));
+    const cores: u64 = if (gpu_cores > 32) @min(@as(u64, gpu_cores), 256) else 32;
+    const nsg_clamped: c_int = std.math.clamp(nsg, 1, 32);
+    const fallback: c_int = if (tgs <= cores)
         16
-    else if (tgs <= 96)
+    else if (tgs <= 3 * cores)
         4
-    else if (tgs <= 192)
+    else if (tgs <= 6 * cores)
         2
     else
-        nsg;
-    return @max(nsg, @min(qsa_attn_simdgroups_override orelse fallback, 32));
+        nsg_clamped;
+    return @max(nsg_clamped, @min(qsa_attn_simdgroups_override orelse fallback, 32));
+}
+
+pub fn qsaAttnSimdgroups(seq_len: c_int, h_kv: c_int, nsg: c_int, nsplit: c_int) c_int {
+    return qsaAttnSimdgroupsForCores(seq_len, h_kv, nsg, nsplit, device.current().gpu_cores);
 }
 
 /// Settles the decode split pass's width over a cache stored as `kv` (`attn_kernels.grantedNsgt`)
-/// and pre-warms every distinct `nsgt` variant the ladder selects across packed widths before
-/// pipeline seal so no verify width compiles a pipeline late.
+/// and pre-warms every distinct `nsgt` variant the ladder can select across packed widths before
+/// pipeline seal so no served width compiles a pipeline late.
 pub fn settleQsaAttnWidth(s: mlx.mlx_stream, cfg: *const model_mod.ModelConfig, kv: KVQuantConfig) !void {
     if (!qsaAttnKernelEnabled() or !mlx.streamIsGpu(s) or cfg.head_dim != 256 or cfg.indexer_compress_ratio == 0) return;
     const h_kv: c_int = @intCast(cfg.num_key_value_heads);
     if (h_kv <= 0 or @rem(@as(c_int, @intCast(cfg.num_attention_heads)), h_kv) != 0) return;
     const gqa = @divExact(@as(c_int, @intCast(cfg.num_attention_heads)), h_kv);
+    if (gqa <= 0 or gqa > 64) return;
     const quant = kv.scheme != .off;
     const nsg = @divTrunc(gqa + 7, 8);
-    // Probe the widest `nsgt` any packed width `1..QSA_ATTN_PACKED_MAX_S` can ask for under both
+    const max_s: c_int = std.math.clamp(
+        qsa_attn_packed_max_s_override orelse QSA_ATTN_PACKED_MAX_S,
+        QSA_ATTN_PACKED_MAX_S,
+        512,
+    );
+    // Probe the widest `nsgt` any packed width `1..max_s` or ladder rung can ask for under both
     // width-invariant (MTP) and adaptive (non-MTP) split counts so `grantedNsgt` covers every served width.
-    var max_nsgt: c_int = nsg;
+    var max_nsgt: c_int = @max(nsg, 16);
     {
         var seq: c_int = 1;
-        while (seq <= QSA_ATTN_PACKED_MAX_S) : (seq += 1) {
+        while (seq <= max_s) : (seq += 1) {
             max_nsgt = @max(max_nsgt, qsaAttnSimdgroups(seq, h_kv, nsg, qsaAttnNSplit()));
             max_nsgt = @max(max_nsgt, qsaAttnSimdgroups(seq, h_kv, nsg, qsaAttnNSplitFor(seq, h_kv)));
         }
@@ -199,9 +220,15 @@ pub fn settleQsaAttnWidth(s: mlx.mlx_stream, cfg: *const model_mod.ModelConfig, 
     };
     const granted = try attn_kernels.grantedNsgt(s, base_key, 256);
     var warmed: u64 = 0;
-    if (granted > nsg and granted <= 32) warmed |= @as(u64, 1) << @intCast(granted);
+    for ([_]c_int{ 16, 4, 2, nsg }) |rung| {
+        const nsgt = @max(nsg, @min(rung, granted));
+        const bit = @as(u64, 1) << @intCast(nsgt);
+        if ((warmed & bit) != 0) continue;
+        warmed |= bit;
+        try attn_kernels.warmSplitKWidth(s, base_key, 256, nsgt);
+    }
     var seq: c_int = 1;
-    while (seq <= QSA_ATTN_PACKED_MAX_S) : (seq += 1) {
+    while (seq <= max_s) : (seq += 1) {
         for ([_]c_int{ qsaAttnNSplit(), qsaAttnNSplitFor(seq, h_kv) }) |nsplit| {
             const nsgt = @max(nsg, @min(qsaAttnSimdgroups(seq, h_kv, nsg, nsplit), granted));
             const bit = @as(u64, 1) << @intCast(nsgt);
@@ -2790,8 +2817,7 @@ test "qsa sparse attn: the split-K merge is invariant in the split count (1, 8, 
 
 test "qsa sparse attn: adaptive NSPLIT scales with gpu_cores and seq_len, override wins, and BK binds the DISPATCH" {
     defer qsa_attn_nsplit_override = null;
-    const prev_cores = status.gpu_core_count_override;
-    defer status.gpu_core_count_override = prev_cores;
+    const host_prof = device.current();
 
     qsa_attn_nsplit_override = null;
     try std.testing.expectEqual(QSA_ATTN_NSPLIT_DEFAULT, qsaAttnNSplit());
@@ -2799,13 +2825,19 @@ test "qsa sparse attn: adaptive NSPLIT scales with gpu_cores and seq_len, overri
 
     // Base/Pro (< 32 cores: 0, 10, 16, 20, 24) stay at 16 across all widths.
     for ([_]u32{ 0, 10, 16, 20, 24 }) |c| {
-        status.gpu_core_count_override = c;
+        var prof = host_prof;
+        prof.gpu_cores = c;
+        const dev_scope = device.withProfile(prof);
+        defer dev_scope.end();
         for ([_]c_int{ 1, 2, 4, 6 }) |seq| try std.testing.expectEqual(@as(c_int, 16), qsaAttnNSplitFor(seq, 2));
     }
     // Max (32..40 cores: 32c M1/M2 Max, 40c M3/M4/M5 Max):
     // target 128 TGs -> 64 at S=1, 32 at S=2, 16 at S>=3.
     for ([_]u32{ 32, 40 }) |c| {
-        status.gpu_core_count_override = c;
+        var prof = host_prof;
+        prof.gpu_cores = c;
+        const dev_scope = device.withProfile(prof);
+        defer dev_scope.end();
         try std.testing.expectEqual(@as(c_int, 64), qsaAttnNSplitFor(1, 2));
         try std.testing.expectEqual(@as(c_int, 32), qsaAttnNSplitFor(2, 2));
         try std.testing.expectEqual(@as(c_int, 16), qsaAttnNSplitFor(3, 2));
@@ -2819,9 +2851,12 @@ test "qsa sparse attn: adaptive NSPLIT scales with gpu_cores and seq_len, overri
         try std.testing.expectEqual(@as(c_int, 64), qsaAttnNSplitFor(1, std.math.minInt(c_int)));
     }
     // Ultra / Class.d (60+ cores: 60-80c Ultra):
-    // target 256 TGs (4 TGs/core on 64-core M5 Ultra) -> 64 at S=1..2, 32 at S=3..4, 16 at S>=5.
-    for ([_]u32{ 60, 64, 80 }) |c| {
-        status.gpu_core_count_override = c;
+    // target 256 TGs (4 TGs/core on 64-core Ultra) -> 64 at S=1..2, 32 at S=3..4, 16 at S>=5.
+    for ([_]u32{ 60, 64, 76, 80 }) |c| {
+        var prof = host_prof;
+        prof.gpu_cores = c;
+        const dev_scope = device.withProfile(prof);
+        defer dev_scope.end();
         try std.testing.expectEqual(@as(c_int, 64), qsaAttnNSplitFor(1, 2));
         try std.testing.expectEqual(@as(c_int, 64), qsaAttnNSplitFor(2, 2));
         try std.testing.expectEqual(@as(c_int, 32), qsaAttnNSplitFor(3, 2));
@@ -2832,7 +2867,6 @@ test "qsa sparse attn: adaptive NSPLIT scales with gpu_cores and seq_len, overri
         try std.testing.expectEqual(@as(c_int, 16), qsaAttnNSplitFor(2, std.math.maxInt(c_int)));
         try std.testing.expectEqual(@as(c_int, 64), qsaAttnNSplitFor(std.math.minInt(c_int), 2));
     }
-    status.gpu_core_count_override = null;
 
     qsa_attn_nsplit_override = 8;
     try std.testing.expectEqual(@as(c_int, 8), qsaAttnNSplit());
@@ -3608,18 +3642,76 @@ const test_request_end: usize = 1 << 20;
 test "qsa sparse attn: loader simdgroup ladder scales inversely with grid size and stays bit-exact" {
     defer qsa_attn_simdgroups_override = null;
     qsa_attn_simdgroups_override = null;
-    // h_kv=2, nsplit=16 -> tgs = 32 * S across nsg in {2, 1}.
-    try std.testing.expectEqual(@as(c_int, 16), qsaAttnSimdgroups(1, 2, 2, 16));
-    try std.testing.expectEqual(@as(c_int, 4), qsaAttnSimdgroups(2, 2, 2, 16));
-    try std.testing.expectEqual(@as(c_int, 4), qsaAttnSimdgroups(3, 2, 2, 16));
-    try std.testing.expectEqual(@as(c_int, 2), qsaAttnSimdgroups(4, 2, 2, 16));
-    try std.testing.expectEqual(@as(c_int, 2), qsaAttnSimdgroups(6, 2, 2, 16));
-    try std.testing.expectEqual(@as(c_int, 2), qsaAttnSimdgroups(8, 2, 2, 16));
-    try std.testing.expectEqual(@as(c_int, 1), qsaAttnSimdgroups(7, 2, 1, 16));
-    // Floor at computing simdgroups (`nsg`).
-    try std.testing.expectEqual(@as(c_int, 6), qsaAttnSimdgroups(4, 2, 6, 16));
+    const host_prof = device.current();
 
-    // GPU parity across NSGT in {16, 8, 4, 2} and zero late compiles after settleQsaAttnWidth under grant_cap = 384.
+    // Unknown / Base / Pro / 32c Max (0, 8, 14, 32 -> floored at 32 cores: tiers at 32, 96, 192 TGs).
+    for ([_]u32{ 0, 8, 14, 32 }) |c| {
+        try std.testing.expectEqual(@as(c_int, 16), qsaAttnSimdgroupsForCores(1, 2, 2, 16, c));
+        try std.testing.expectEqual(@as(c_int, 4), qsaAttnSimdgroupsForCores(2, 2, 2, 16, c));
+        try std.testing.expectEqual(@as(c_int, 4), qsaAttnSimdgroupsForCores(3, 2, 2, 16, c));
+        try std.testing.expectEqual(@as(c_int, 2), qsaAttnSimdgroupsForCores(4, 2, 1, 16, c));
+        try std.testing.expectEqual(@as(c_int, 2), qsaAttnSimdgroupsForCores(6, 2, 1, 16, c));
+        try std.testing.expectEqual(@as(c_int, 1), qsaAttnSimdgroupsForCores(7, 2, 1, 16, c));
+        try std.testing.expectEqual(@as(c_int, 2), qsaAttnSimdgroupsForCores(8, 2, 2, 16, c));
+    }
+    // 38c M2 Max / 40c M5 Max (tiers at 38..40, 114..120, 228..240 TGs):
+    for ([_]u32{ 38, 40 }) |c| {
+        try std.testing.expectEqual(@as(c_int, 16), qsaAttnSimdgroupsForCores(1, 2, 2, 16, c));
+        try std.testing.expectEqual(@as(c_int, 4), qsaAttnSimdgroupsForCores(2, 2, 2, 16, c));
+        try std.testing.expectEqual(@as(c_int, 4), qsaAttnSimdgroupsForCores(3, 2, 2, 16, c));
+        try std.testing.expectEqual(@as(c_int, 2), qsaAttnSimdgroupsForCores(4, 2, 1, 16, c));
+        try std.testing.expectEqual(@as(c_int, 2), qsaAttnSimdgroupsForCores(7, 2, 1, 16, c));
+        try std.testing.expectEqual(@as(c_int, 1), qsaAttnSimdgroupsForCores(8, 2, 1, 16, c));
+    }
+    // 64c M1/M5 Ultra (tiers at 64, 192, 384 TGs):
+    try std.testing.expectEqual(@as(c_int, 16), qsaAttnSimdgroupsForCores(2, 2, 1, 16, 64));
+    try std.testing.expectEqual(@as(c_int, 4), qsaAttnSimdgroupsForCores(3, 2, 1, 16, 64));
+    try std.testing.expectEqual(@as(c_int, 4), qsaAttnSimdgroupsForCores(6, 2, 1, 16, 64));
+    try std.testing.expectEqual(@as(c_int, 2), qsaAttnSimdgroupsForCores(7, 2, 1, 16, 64));
+    try std.testing.expectEqual(@as(c_int, 2), qsaAttnSimdgroupsForCores(12, 2, 1, 16, 64));
+    try std.testing.expectEqual(@as(c_int, 1), qsaAttnSimdgroupsForCores(13, 2, 1, 16, 64));
+    // 76c M2 Ultra & 80c M3/M4/M5 Ultra (tiers at 76..80, 228..240, 456..480 TGs):
+    for ([_]u32{ 76, 80 }) |c| {
+        try std.testing.expectEqual(@as(c_int, 16), qsaAttnSimdgroupsForCores(2, 2, 1, 16, c));
+        try std.testing.expectEqual(@as(c_int, 4), qsaAttnSimdgroupsForCores(3, 2, 1, 16, c));
+        try std.testing.expectEqual(@as(c_int, 4), qsaAttnSimdgroupsForCores(7, 2, 1, 16, c));
+        try std.testing.expectEqual(@as(c_int, 2), qsaAttnSimdgroupsForCores(8, 2, 1, 16, c));
+        try std.testing.expectEqual(@as(c_int, 2), qsaAttnSimdgroupsForCores(14, 2, 1, 16, c));
+        try std.testing.expectEqual(@as(c_int, 1), qsaAttnSimdgroupsForCores(16, 2, 1, 16, c));
+    }
+    // >256-core cap (512 -> capped at 256 cores: 256, 768, 1536 TGs):
+    try std.testing.expectEqual(@as(c_int, 16), qsaAttnSimdgroupsForCores(8, 2, 1, 16, 512));
+    try std.testing.expectEqual(@as(c_int, 4), qsaAttnSimdgroupsForCores(9, 2, 1, 16, 512));
+    try std.testing.expectEqual(@as(c_int, 2), qsaAttnSimdgroupsForCores(25, 2, 1, 16, 512));
+    try std.testing.expectEqual(@as(c_int, 1), qsaAttnSimdgroupsForCores(49, 2, 1, 16, 512));
+
+    // Deterministic device.withProfile routing for qsaAttnSimdgroups:
+    {
+        var prof80 = host_prof;
+        prof80.gpu_cores = 80;
+        const s80 = device.withProfile(prof80);
+        defer s80.end();
+        try std.testing.expectEqual(@as(c_int, 16), qsaAttnSimdgroups(2, 2, 1, 16));
+        try std.testing.expectEqual(@as(c_int, 2), qsaAttnSimdgroups(2, 2, 1, qsaAttnNSplitFor(2, 2)));
+    }
+
+    // Overflow, non-positive, nsg floor/ceiling, and override clamping:
+    try std.testing.expectEqual(@as(c_int, 6), qsaAttnSimdgroupsForCores(4, 2, 6, 16, 38));
+    try std.testing.expectEqual(@as(c_int, 2), qsaAttnSimdgroupsForCores(std.math.maxInt(c_int), 2, 2, 16, 40));
+    try std.testing.expectEqual(@as(c_int, 2), qsaAttnSimdgroupsForCores(65536, 1024, 2, 64, 80));
+    try std.testing.expectEqual(@as(c_int, 16), qsaAttnSimdgroupsForCores(std.math.minInt(c_int), -1, 2, 1, 40));
+    try std.testing.expectEqual(@as(c_int, 16), qsaAttnSimdgroupsForCores(0, 0, 0, 0, 0));
+    try std.testing.expectEqual(@as(c_int, 1), qsaAttnSimdgroupsForCores(100, 2, -3, 16, 40));
+    try std.testing.expectEqual(@as(c_int, 32), qsaAttnSimdgroupsForCores(100, 2, 64, 16, 40));
+    qsa_attn_simdgroups_override = 1;
+    try std.testing.expectEqual(@as(c_int, 4), qsaAttnSimdgroupsForCores(1, 2, 4, 16, 40));
+    qsa_attn_simdgroups_override = -5;
+    try std.testing.expectEqual(@as(c_int, 2), qsaAttnSimdgroupsForCores(1, 2, 2, 16, 40));
+    qsa_attn_simdgroups_override = 64;
+    try std.testing.expectEqual(@as(c_int, 32), qsaAttnSimdgroupsForCores(1, 2, 2, 16, 40));
+    qsa_attn_simdgroups_override = null;
+
+    // GPU parity across NSGT in {16, 8, 4, 2} on affine(8), plus non-vacuous zero-late-compiles seal check on untouched affine(4).
     try mlx.requireGpu();
     const core = @import("../tensor/core.zig");
     const was_eng = mlx.engine.enabled;
@@ -3662,7 +3754,14 @@ test "qsa sparse attn: loader simdgroup ladder scales inversely with grid size a
     }
     qsa_attn_simdgroups_override = null;
 
-    // Verify settleQsaAttnWidth warms all distinct nsgt values under grant_cap = 384 with zero late compiles after seal.
+    // Non-vacuous D97 seal check on untouched KVQuantConfig.affine(4) (NSG=1 so all 4 ladder rungs {12/16, 4, 2, 1}
+    // are exercised under grant_cap = 384 -> granted = 12 across simulated 0..80-core profiles & adaptive/static nsplit).
+    var cache4 = try KVCache.initWithConfig(a, 1, KVQuantConfig.affine(4));
+    defer cache4.deinit();
+    cache4.bound(test_request_end);
+    var view4 = try cache4.updatePacked(0, kd, vd, s, 0);
+    defer view4.deinit();
+
     attn_kernels.forgetQsaGrants();
     defer attn_kernels.forgetQsaGrants();
     defer {
@@ -3673,12 +3772,17 @@ test "qsa sparse attn: loader simdgroup ladder scales inversely with grid size a
     mlx.engine.kernel.grant_cap_name = "sushi_attn_qsa256_qsplit";
     var cfg: model_mod.ModelConfig = .{};
     cfg.head_dim = 256;
-    cfg.num_attention_heads = 24;
+    cfg.num_attention_heads = 16;
     cfg.num_key_value_heads = 2;
     cfg.indexer_compress_ratio = 4;
-    try settleQsaAttnWidth(s, &cfg, KVQuantConfig.affine(8));
+    // Degenerate gqa > 64 must return cleanly without panicking or warming unserved variants.
+    var bad_cfg = cfg;
+    bad_cfg.num_attention_heads = 1024;
+    try settleQsaAttnWidth(s, &bad_cfg, KVQuantConfig.affine(4));
 
-    const test_widths = [_]c_int{ 1, 2, 3, 4, 6, 8 };
+    try settleQsaAttnWidth(s, &cfg, KVQuantConfig.affine(4));
+
+    const test_widths = [_]c_int{ 1, 2, 3, 4, 7, 8, 13, 16 };
     var qws: [test_widths.len]mlx.mlx_array = undefined;
     var bws: [test_widths.len]mlx.mlx_array = undefined;
     var built_w: usize = 0;
@@ -3687,7 +3791,7 @@ test "qsa sparse attn: loader simdgroup ladder scales inversely with grid size a
         _ = mlx.mlx_array_free(bws[i]);
     };
     for (test_widths, 0..) |w, i| {
-        qws[i] = try qkvIdentityArray(s, 24, w, 256, 0.31, .bfloat16);
+        qws[i] = try qkvIdentityArray(s, 16, w, 256, 0.31, .bfloat16);
         errdefer _ = mlx.mlx_array_free(qws[i]);
         const bhw = try qsaVerifyBlocksHost(a, random.random(), w, length, budget / ratio, ratio);
         defer a.free(bhw);
@@ -3702,10 +3806,18 @@ test "qsa sparse attn: loader simdgroup ladder scales inversely with grid size a
         mlx.engine.late_names.clear();
     }
     const late0 = mlx.engine.latePipelines();
-    for (0..test_widths.len) |i| {
-        const out = (try qsaAlignedSparseAttn(s, qws[i], &view, bws[i], ratio, 1.0 / 16.0, budget)) orelse return error.QsaDeclined;
-        defer _ = mlx.mlx_array_free(out);
-        try mlx.check(mlx.mlx_array_eval(out));
+    for ([_]u32{ 0, 14, 40, 64, 76, 80 }) |sim_cores| {
+        var sim_prof = host_prof;
+        sim_prof.gpu_cores = sim_cores;
+        const sim_scope = device.withProfile(sim_prof);
+        defer sim_scope.end();
+        for ([_]bool{ false, true }) |adaptive| {
+            for (0..test_widths.len) |i| {
+                const out = (try qsaAlignedSparseAttnWith(s, qws[i], &view4, bws[i], ratio, 1.0 / 16.0, budget, adaptive)) orelse return error.QsaDeclined;
+                defer _ = mlx.mlx_array_free(out);
+                try mlx.check(mlx.mlx_array_eval(out));
+            }
+        }
     }
     try testing.expectEqual(late0, mlx.engine.latePipelines());
 }
