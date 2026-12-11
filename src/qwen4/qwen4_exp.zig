@@ -596,7 +596,7 @@ pub const NgramTable = struct {
     /// headroom, re-enables `F_NOCACHE=1` so tight-RAM streamed hosts never warm into swap.
     pub fn enforcePageCacheHeadroom(self: *NgramTable, upcoming_bytes: u64, ram_bytes: u64) void {
         if (!self.page_cache) return;
-        const budget_free = @min(status_mod.getAvailableMemBytes() -| upcoming_bytes, ram_bytes);
+        const budget_free = @min(status_mod.getAvailableMemBytes(), ram_bytes) -| upcoming_bytes;
         if (pageCacheEligibleWithEnv(budget_free, self.tableBytes(), page_cache_override orelse envPageCacheOverride())) return;
         self.disablePageCache();
     }
@@ -3940,4 +3940,38 @@ test "ngram mmap arm: multi-file sharded bf16, single-file bf16 .bin, RowCache r
         try testing.expect(!f.table.isMapped());
         try testing.expect(f.table.row_cache != null);
     }
+}
+
+test "hunt repro: PR #849/#855 NgramTable.enforcePageCacheHeadroom ignores upcoming_bytes against ram_bytes cap (--memory-budget-gb)" {
+    if (!NgramTable.mmap_supported) return error.SkipZigTest;
+    const buf = try QuantTableImage.build();
+    defer testing.allocator.free(buf);
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    try td.dir.writeFile(io, .{ .sub_path = "ngram_table.bin", .data = buf });
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try td.dir.realPath(io, &pbuf);
+    var full: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&full, "{s}/ngram_table.bin", .{pbuf[0..root_len]});
+
+    const saved_override = NgramTable.page_cache_override;
+    defer NgramTable.page_cache_override = saved_override;
+    const saved_avail = status_mod.available_mem_override;
+    defer status_mod.available_mem_override = saved_avail;
+
+    const gib: u64 = 1 << 30;
+    NgramTable.page_cache_override = null;
+    // Host has 200 GiB free, user set --memory-budget-gb 64 (ram_bytes = 64 GiB),
+    // and planned expert slabs take 40 GiB -> only 24 GiB remains inside the 64 GiB cap (< 32 GiB headroom!).
+    // Bug: `@min(avail -| upcoming, ram_bytes)` yields `@min(160, 64) = 64 GiB`, failing to downgrade!
+    status_mod.available_mem_override = 200 * gib;
+    var t = try NgramTable.openWithRamBytes(path, 64 * gib);
+    defer t.close();
+    try testing.expect(t.page_cache);
+    try testing.expect(t.isMapped());
+
+    t.enforcePageCacheHeadroom(40 * gib, 64 * gib);
+    try testing.expect(!t.page_cache);
+    try testing.expect(!t.isMapped());
 }

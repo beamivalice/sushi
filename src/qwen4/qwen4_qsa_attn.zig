@@ -1309,7 +1309,9 @@ pub fn qsaBatchedSlotsAttn(
     if (qs[2] != 1 or qs[3] != 256) return null;
     if (mlx.mlx_array_dtype(q_rope) != .bfloat16) return null;
     if (views.len != n or blocks.len != n) return null;
-    if (views[0].kv_cap <= 0) return null; // capacity unknown: per-slot strides win
+    // Dense views carry a null `k_triple_q` whose `getShape` is empty: check `has_quant_triple`
+    // (and `ctx != null`) BEFORE indexing `k_triple_q`'s shape below, or `kv_cap > 0` panics OOB.
+    if (!views[0].has_quant_triple or views[0].k_triple_q.ctx == null or views[0].kv_cap <= 0) return null; // capacity unknown: per-slot strides win
     const bits: u8 = views[0].bits;
     const gs: u32 = views[0].group_size;
     if (!KVQuantConfig.supportedBits(bits) or gs == 0 or @rem(@as(u32, 256), gs) != 0 or gs % 8 != 0) return null;
@@ -3820,4 +3822,28 @@ test "qsa sparse attn: loader simdgroup ladder scales inversely with grid size a
         }
     }
     try testing.expectEqual(late0, mlx.engine.latePipelines());
+}
+
+test "hunt repro: PR #862 qsaBatchedSlotsAttn crashes or fails on dense view with kv_cap > 0 and probe Cooler + 2/3-bit" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    qsa_batched_slots_override = true;
+    defer qsa_batched_slots_override = null;
+
+    var prng = std.Random.DefaultPrng.init(0x51a76);
+    const rnd = prng.random();
+    const q = try attn256RandBf16(rnd, &[_]c_int{ 2, 16, 1, 256 }, s);
+    defer _ = mlx.mlx_array_free(q);
+    var fx = try QsaBlockFixture.build(rnd, 1, 300, 5, 4);
+    defer fx.deinit();
+    const blks = [_]mlx.mlx_array{ fx.blocks, fx.blocks };
+
+    // Dense view (has_quant_triple == false, k_triple_q.ctx == null) with kv_cap > 0 must decline cleanly (return null),
+    // NOT index out of bounds on `mlx.getShape(views[0].k_triple_q)[1]` before checking `has_quant_triple`!
+    var dense_views = [_]DenseKVView{
+        .{ .k = .{ .ctx = null }, .v = .{ .ctx = null }, .owned = false, .kv_cap = 384, .has_quant_triple = false, .bits = 8, .group_size = 64 },
+        .{ .k = .{ .ctx = null }, .v = .{ .ctx = null }, .owned = false, .kv_cap = 384, .has_quant_triple = false, .bits = 8, .group_size = 64 },
+    };
+    const res = try qsaBatchedSlotsAttn(s, q, &dense_views, &blks, 4, 1.0 / 16.0, false);
+    try std.testing.expect(res == null);
 }

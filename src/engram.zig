@@ -344,6 +344,33 @@ pub const MAX_COLS = engram_store.MAX_COLS;
 
 pub const Geometry = engram_store.Geometry;
 pub const ScaleBuf = engram_store.ScaleBuf;
+
+/// Reference-counted wrapper around the read-only `mmap` slice (PR #865 fix), mirroring
+/// `ScaleBuf`: `Table.readWithCtx` / `Job.fromTable` `retain()` under `table_mu`, and
+/// `unmapAll()` / `close()` / `disablePageCache()` only `munmap` once the last in-flight
+/// or quarantined `Prefetch` reader drops its reference via `release()` after `runMapped`.
+pub const MappedBuf = struct {
+    refs: std.atomic.Value(u32) = .init(1),
+    data: engram_store.MappedSlice,
+
+    fn create(data: engram_store.MappedSlice) !*MappedBuf {
+        const self = try std.heap.page_allocator.create(MappedBuf);
+        self.* = .{ .data = data };
+        return self;
+    }
+
+    pub fn retain(self: *MappedBuf) void {
+        const prev = self.refs.fetchAdd(1, .monotonic);
+        std.debug.assert(prev > 0);
+    }
+
+    pub fn release(self: *MappedBuf) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) {
+            std.posix.munmap(self.data);
+            std.heap.page_allocator.destroy(self);
+        }
+    }
+};
 pub const RowCache = engram_store.RowCache;
 pub const ReadPool = engram_store.ReadPool;
 pub const PoolCore = engram_store.PoolCore;
@@ -615,7 +642,7 @@ pub const Table = struct {
     page_cache: bool = false,
     /// Read-only shared whole-file `mmap` of the shard when `page_cache` holds (0 GPU wired
     /// bytes, 100% reclaimable). `null` => gathers use `pread`.
-    mapped: ?engram_store.MappedSlice = null,
+    mapped: ?*MappedBuf = null,
     /// The background page-cache warm: the whole table read once through the kept fd so the
     /// first prompt's gathers hit resident pages instead of faulting them off the SSD.
     warm_thread: ?std.Thread = null,
@@ -685,15 +712,16 @@ pub const Table = struct {
 
     /// Overflow-safe bounds-checked slice `base + r * stride` inside the shard mapping.
     inline fn mappedRowSlice(self: *const Table, base: u64, r: u64, stride: usize) ?[]const u8 {
-        return engram_store.mappedSlice(self.mapped, base, r, stride);
+        return engram_store.mappedSlice(if (self.mapped) |mb| mb.data else null, base, r, stride);
     }
 
     /// Stops any running warm thread (the only reader that may touch the mapping's pages
-    /// sequentially), then unmaps the read-only mapping and clears the pointer.
+    /// sequentially), then drops this table's refcount on the read-only mapping and clears
+    /// the pointer. `munmap` runs only when the last in-flight reader releases it too.
     pub fn unmapAll(self: *Table) void {
         self.stopWarm();
         if (self.mapped) |m| {
-            std.posix.munmap(m);
+            m.release();
             self.mapped = null;
         }
     }
@@ -702,18 +730,22 @@ pub const Table = struct {
     /// evicts an existing RAM `RowCache` once the mapping succeeds, so a failed `mmap`
     /// degrades cleanly to `pread` + `RowCache`. No-op unless `page_cache` holds.
     pub fn enableMappedArm(self: *Table, gpa: std.mem.Allocator) void {
-        _ = gpa; // the read-only mapping itself needs no allocator
+        _ = gpa; // the read-only mapping itself needs no allocator (page_allocator refcount cell)
         if (!self.page_cache or !engram_store.mmap_supported) return;
         if (self.mapped == null) {
             const flen = engram_store.fileLenOf(self.fd) orelse return;
-            self.mapped = engram_store.tryMmap(self.fd, flen) orelse return;
+            const map = engram_store.tryMmap(self.fd, flen) orelse return;
+            self.mapped = MappedBuf.create(map) catch {
+                std.posix.munmap(map);
+                return;
+            };
         }
         if (self.cache) |c| {
             // Mapped gathers never consult the RowCache; holding both wastes live RAM.
             c.destroy();
             self.cache = null;
         }
-        engram_store.adviseRandomMapped(self.mapped);
+        engram_store.adviseRandomMapped(self.mapped.?.data);
     }
 
     /// Re-enables `F_NOCACHE=1` on the open descriptor, unmaps the read-only mapping,
@@ -742,7 +774,7 @@ pub const Table = struct {
     /// warm into swap. No-op when not `page_cache` or when the override forces the warm.
     pub fn enforcePageCacheHeadroom(self: *Table, upcoming_bytes: u64, ram_bytes: u64) void {
         if (!self.page_cache) return;
-        const budget_free = @min(status.getAvailableMemBytes() -| upcoming_bytes, ram_bytes);
+        const budget_free = @min(status.getAvailableMemBytes(), ram_bytes) -| upcoming_bytes;
         if (engram_store.pageCacheEligible(budget_free, self.tableBytes())) return;
         self.disablePageCache();
     }
@@ -807,7 +839,7 @@ pub const Table = struct {
         }
         const secs: f64 = @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io, .boot)).nanoseconds)) / 1e9;
         log.info("[engram] table warm: done, {d:.1} GB in {d:.1} s (page cache)\n", .{ @as(f64, @floatFromInt(total)) / 1073741824.0, secs });
-        engram_store.adviseRandomMapped(self.mapped);
+        engram_store.adviseRandomMapped(if (self.mapped) |mb| mb.data else null);
     }
 
     /// Stops and joins a running warm; `close` calls it so the thread never outlives the fd/mapping.
@@ -1101,7 +1133,7 @@ pub const Table = struct {
             cache: ?*RowCache,
             pool: ?*ReadPool,
             rows_read: ?*std.atomic.Value(u64),
-            mapped: ?engram_store.MappedSlice = null,
+            mapped: ?*MappedBuf = null,
         };
         const snap: Snap = blk: {
             if (ctx.table_mu) |mu| mu.lockUncancelable(io);
@@ -1109,6 +1141,11 @@ pub const Table = struct {
             if (ctx.stop) |s| if (s.load(.acquire)) return error.EngramRead;
             const sb = self.scales_buf;
             if (sb) |b| b.retain();
+            // Refcount the mapping under table_mu too: a concurrent unmapAll()/close()/
+            // disablePageCache() may drop the table's reference while this snapshot is in
+            // flight, but munmap only runs when this reader's defer below releases last.
+            const mb = self.mapped;
+            if (mb) |m| m.retain();
             break :blk .{
                 .fd = self.fd,
                 .rows = self.rows,
@@ -1124,6 +1161,7 @@ pub const Table = struct {
             };
         };
         defer if (snap.scales_buf) |sb| sb.release();
+        defer if (snap.mapped) |mb| mb.release();
 
         const n = ids.len;
         const w = try gpa.alignedAlloc(u8, .@"4", n * snap.w_row);
@@ -1324,7 +1362,7 @@ pub const Table = struct {
         scales_buf: ?*ScaleBuf,
         pool: ?*ReadPool,
         rows_read: ?*std.atomic.Value(u64),
-        mapped: ?engram_store.MappedSlice,
+        mapped: ?*MappedBuf,
         ctx: ReadCtx,
         ids: []const u32,
         only: ?[]const u32,
@@ -1436,7 +1474,7 @@ pub const Table = struct {
         only: ?[]const u32 = null,
         w: []u8,
         s: []u8,
-        mapped: ?engram_store.MappedSlice = null,
+        mapped: ?*MappedBuf = null,
         bad: std.atomic.Value(bool) = .init(false),
 
         fn fromTable(t: *const Table, ids: []const u32, only: ?[]const u32, w: []u8, s: []u8) Job {
@@ -1453,8 +1491,18 @@ pub const Table = struct {
                 .only = only,
                 .w = w,
                 .s = s,
-                .mapped = t.mapped,
+                .mapped = blk: {
+                    const mb = t.mapped;
+                    if (mb) |m| m.retain();
+                    break :blk mb;
+                },
             };
+        }
+
+        /// Drops the job's retained reference on the mapped slice taken by `fromTable`;
+        /// safe to call exactly once after the final `run` (mirrors `ScaleBuf` release).
+        fn deinit(self: *Job) void {
+            if (self.mapped) |mb| mb.release();
         }
 
         const RangeTask = struct {
@@ -1560,7 +1608,7 @@ pub const Table = struct {
             const wl = self.w_row;
             const sl = self.sdim;
             const scales_ram: ?[]const u8 = if (self.scales_buf) |sb| sb.data else null;
-            const map = self.mapped orelse return false;
+            const map = (self.mapped orelse return false).data;
             var j = lo;
             while (j < hi) : (j += 1) {
                 if (self.isStopped()) return false;
@@ -2929,6 +2977,7 @@ test "engram reads a page-cached wide shard without fanning out to the SSD queue
     @memset(raw.s, 0);
     MixedPages.samples = 0;
     var job = Table.Job.fromTable(&table, &ids, null, raw.w, raw.s);
+    defer job.deinit();
     try job.readWide(ids.len, MixedPages.bytes);
     try testing.expectEqual(maxParThreads(), peak_readers_for_test);
     try testing.expectEqual(@as(usize, 3), MixedPages.samples);
@@ -3149,6 +3198,7 @@ test "engram: Prefetch.take wakes and returns EngramRead when stopped or submitt
     var sc: [4 * 2]u8 align(4) = undefined;
     const ids = [_]u32{ 0, 1, 2, 3 };
     var job = Table.Job.fromTable(&table, &ids, null, &w, &sc);
+    defer job.deinit();
     try testing.expect(Table.Job.runRangeOnPool(active_pool, &job, 0, 4, 0));
     try testing.expect(Table.Job.runRangeOnPool(active_pool, &job, 0, 4, PAR_THREADS_MAX + 4));
     try expectPatternRows(.{ .w = &w, .s = &sc }, &ids);
@@ -3868,6 +3918,7 @@ test "engram: ReadPool exact-count wakeup avoids 63-thread broadcast herd across
     // Warm the pool up to all 63 worker threads (parts = 64).
     {
         var warm_job = Table.Job.fromTable(&table, &ids, null, &w, &sc);
+        defer warm_job.deinit();
         try testing.expect(Table.Job.runRangeOnPool(pool, &warm_job, 0, rows, PAR_THREADS_MAX));
         try testing.expectEqual(@as(usize, PAR_THREADS_MAX - 1), core.n_workers);
         try expectPatternRows(.{ .w = &w, .s = &sc }, &ids);
@@ -3881,6 +3932,7 @@ test "engram: ReadPool exact-count wakeup avoids 63-thread broadcast herd across
             @memset(&sc, 0);
             const before = core.workers_entered_for_test.load(.monotonic);
             var job = Table.Job.fromTable(&table, &ids, null, &w, &sc);
+            defer job.deinit();
             try testing.expect(Table.Job.runRangeOnPool(pool, &job, 0, rows, parts));
             const entered = core.workers_entered_for_test.load(.monotonic) - before;
             try testing.expect(entered <= parts - 1);
@@ -4964,4 +5016,106 @@ test "engram Table page-cache arm: zero-syscall mmap gather is bit-identical to 
     t.enforcePageCacheHeadroom(110 * (@as(u64, 1) << 30), 128 * (@as(u64, 1) << 30));
     try testing.expect(!t.page_cache);
     try testing.expect(!t.isMapped());
+}
+
+test "hunt repro: PR #865 engram.Table.enforcePageCacheHeadroom ignores upcoming_bytes against ram_bytes cap" {
+    if (!engram_store.mmap_supported) return error.SkipZigTest;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    try writeFp8Fixture(io, td.dir, true);
+    var buf: [512]u8 = undefined;
+    const dir = buf[0..try td.dir.realPath(io, &buf)];
+
+    const saved_override = engram_store.engram_warm_override;
+    defer engram_store.engram_warm_override = saved_override;
+    const saved_avail = status.available_mem_override;
+    defer status.available_mem_override = saved_avail;
+
+    const gib: u64 = 1 << 30;
+    engram_store.engram_warm_override = null;
+    status.available_mem_override = 200 * gib;
+    var t = try Table.open(testing.allocator, dir, layer1, 4, 64);
+    defer t.close();
+    t.page_cache = true;
+    t.enableMappedArm(testing.allocator);
+    try testing.expect(t.isMapped());
+
+    // Host has 200 GiB free, ram_bytes budget is 64 GiB, upcoming expert slabs take 40 GiB ->
+    // remaining budgeted RAM is 24 GiB (< 32 GiB WARM_HEADROOM_BYTES), yet `@min(200 - 40, 64) = 64 GiB`
+    // fails to downgrade page_cache/mmap!
+    t.enforcePageCacheHeadroom(40 * gib, 64 * gib);
+    try testing.expect(!t.page_cache);
+    try testing.expect(!t.isMapped());
+}
+
+test "hunt repro: PR #865 engram Table.unmapAll/close must not munmap mapped slice while an abandoned Prefetch worker reads it (UAF SIGSEGV)" {
+    if (!engram_store.mmap_supported) return error.SkipZigTest;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    try writeFp8Fixture(io, td.dir, true);
+    var buf: [512]u8 = undefined;
+    const dir = buf[0..try td.dir.realPath(io, &buf)];
+
+    const saved_override = engram_store.engram_warm_override;
+    defer engram_store.engram_warm_override = saved_override;
+    engram_store.engram_warm_override = true;
+
+    // Fork so an unguarded use-after-munmap SIGSEGV/SIGBUS is observed cleanly via waitpid instead of killing the runner.
+    const pid = std.c.fork();
+    if (pid < 0) return error.ForkFailed;
+    if (pid == 0) {
+        var t = Table.open(std.heap.page_allocator, dir, layer1, 4, 64) catch std.c._exit(2);
+        t.page_cache = true;
+        engram_store.setFdNoCache(t.fd, false);
+        t.enableMappedArm(std.heap.page_allocator);
+        if (!t.isMapped()) std.c._exit(3);
+
+        // Simulate exactly what Table.readWithCtx does when a Prefetch worker snapshots under table_mu:
+        // hold a refcount on the mapping so a concurrent close()/disablePageCache() cannot munmap
+        // the pages before this (abandoned/quarantined) reader finishes runMapped.
+        const snap_mapped = t.mapped;
+        if (snap_mapped) |m| m.retain();
+        const snap_rows = t.rows;
+        const snap_w_off = t.w_off;
+        const snap_s_off = t.s_off;
+        const snap_w_row = t.w_row;
+        const snap_sdim = t.sdim;
+        const snap_fd = t.fd;
+
+        // Caller closes / disables page cache after abandoning a timed-out Prefetch worker.
+        t.close();
+
+        // Now the quarantined Prefetch worker resumes readIntoSnap -> Job.runMapped on the snapshotted mapping.
+        const ids = [_]u32{ 0, 1, 2, 3 };
+        var w_out: [4 * 64]u8 = undefined;
+        var s_out: [4 * 2]u8 = undefined;
+        Table.readIntoSnap(
+            snap_fd,
+            snap_rows,
+            snap_w_off,
+            snap_s_off,
+            snap_w_row,
+            snap_sdim,
+            null,
+            null,
+            null,
+            snap_mapped,
+            .{},
+            &ids,
+            null,
+            &w_out,
+            &s_out,
+        ) catch std.c._exit(0);
+        if (snap_mapped) |m| m.release();
+        std.c._exit(0);
+    }
+
+    var wait_status: c_int = 0;
+    const wrc = std.c.waitpid(pid, &wait_status, 0);
+    try testing.expectEqual(pid, wrc);
+    // Child MUST exit cleanly (not die from SIGSEGV/SIGBUS dereferencing unmapped Table.mapped)!
+    const exited_cleanly = (wait_status & 0x7f) == 0 and ((wait_status >> 8) & 0xff) == 0;
+    try testing.expect(exited_cleanly);
 }
