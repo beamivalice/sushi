@@ -923,7 +923,8 @@ pub fn gdnNormGateFused(
 /// the `[B, S, Hv*128]` BF16 buffer and standalone `quantizeRows` pass before `la.out`.
 pub const GDN_NORMGATE_INT8_SOURCE: [:0]const u8 =
     \\const uint lane = thread_position_in_threadgroup.x;
-    \\const int row = int(threadgroup_position_in_grid.y);
+    \\// Thread row (not threadgroup row): the launch runs two rows per threadgroup at prefill widths.
+    \\const int row = int(thread_position_in_grid.y);
     \\const int head = int(threadgroup_position_in_grid.z);
     \\const int M = y_shape[0] * y_shape[1];
     \\const int K = HV * DV;
@@ -1135,7 +1136,8 @@ pub fn gdnNormGatePreQuant(
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ 1, rpad, kg }, 3, .float32));
         }
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32, rpad, hv));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, 1, 1));
+        // Two rows per threadgroup at prefill widths: one simdgroup each, the same sums, more groups in flight.
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, if (use_tab) 2 else 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", .bfloat16));
         const ints = .{
             .{ "HV", hv },
