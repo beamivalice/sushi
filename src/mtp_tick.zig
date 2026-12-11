@@ -29,8 +29,59 @@ const testing = std.testing;
 const scheduler_mod = @import("scheduler.zig");
 const slot_outcome = @import("slot_outcome.zig");
 const spec_cost_gate = @import("spec_cost_gate.zig");
-const group_spec_policy = @import("group_spec_policy.zig");
 const mtp_round = @import("mtp_round.zig");
+
+/// A probe round needs this many tokens left, not the 96 the per-request planner first asked for: a short stream
+/// could never calibrate, so every two-stream tick ran plain batched decode (2 users 201 -> 242-249 tok/s).
+pub const PROBE_MIN_ROOM: u32 = 32;
+
+/// `probeWidth` with the 32-token room floor: stage 1 anchors depth 1/2, stage 2 explores depth 3/4.
+pub fn probeWidthAtRoom(rounds: u8, remaining: u32, cap: u8) ?u8 {
+    if (remaining < PROBE_MIN_ROOM or rounds >= Planner.CALIBRATION_DONE or cap == 0) return null;
+    if (rounds < Planner.CALIBRATION_WIDE_START) return @min(@as(u8, 2), cap);
+    if (cap <= 2) return null;
+    return @min(@as(u8, 4), cap);
+}
+
+/// The model's pooled acceptance across every grouped round (warm-up requests excluded), so a request the planner
+/// takes over starts from what the model measured instead of spending three trials per depth on its own.
+pub const PooledAcceptance = struct {
+    /// A prior is trusted up to this many trials per depth; past it a request's own rounds take over.
+    pub const PRIOR_CAP: u16 = 8;
+
+    trials: [Planner.MAX_DEPTH]u16 = @splat(0),
+    accepted: [Planner.MAX_DEPTH]u16 = @splat(0),
+
+    pub fn observe(self: *PooledAcceptance, drafted: u32, retained: u32) void {
+        const count: usize = @min(drafted, Planner.MAX_DEPTH);
+        if (count == 0) return;
+        const kept: usize = @min(retained, count);
+        for (0..count) |j| {
+            if (self.trials[j] >= 64) {
+                self.trials[j] /= 2;
+                self.accepted[j] /= 2;
+            }
+            self.trials[j] += 1;
+            if (j < kept) self.accepted[j] += 1;
+        }
+    }
+
+    /// The pooled trials and acceptances a fresh request starts from: capped at `PRIOR_CAP` per depth so its own
+    /// rounds decide within a few ticks.
+    pub fn prior(self: PooledAcceptance, trials: *[Planner.MAX_DEPTH]u16, accepted: *[Planner.MAX_DEPTH]u16) void {
+        for (0..Planner.MAX_DEPTH) |j| {
+            const t = @min(self.trials[j], PRIOR_CAP);
+            const a = @min(self.accepted[j], t);
+            trials[j] = t;
+            accepted[j] = a;
+        }
+    }
+
+    /// Whether the pool measured the narrow widths a probe would price (depth 1 and 2).
+    pub fn calibratedNarrow(self: PooledAcceptance) bool {
+        return self.trials[0] >= PRIOR_CAP and self.trials[1] >= PRIOR_CAP;
+    }
+};
 const mtp_policy = @import("mtp_policy.zig");
 const spec_types = @import("spec_types.zig");
 const decode_constraints = @import("text/decode_constraints.zig");
@@ -636,16 +687,16 @@ const PlannerPrices = struct {
 /// (`group_spec_policy.PooledAcceptance`).
 const pooled_acceptance_max = 4;
 var pooled_acceptance_models: [pooled_acceptance_max]usize = @splat(0);
-var pooled_acceptance_pools: [pooled_acceptance_max]group_spec_policy.PooledAcceptance = @splat(.{});
+var pooled_acceptance_pools: [pooled_acceptance_max]PooledAcceptance = @splat(.{});
 
-fn pooledAcceptanceFor(model: usize) *group_spec_policy.PooledAcceptance {
+fn pooledAcceptanceFor(model: usize) *PooledAcceptance {
     for (pooled_acceptance_models, 0..) |known, i| {
         if (known == model) return &pooled_acceptance_pools[i];
     }
     // The oldest entry yields its slot: a model's pool is a prior, and a new model starts one.
     const at = pooled_acceptance_models.len - 1;
     std.mem.copyForwards(usize, pooled_acceptance_models[0..at], pooled_acceptance_models[1..]);
-    std.mem.copyForwards(group_spec_policy.PooledAcceptance, pooled_acceptance_pools[0..at], pooled_acceptance_pools[1..]);
+    std.mem.copyForwards(PooledAcceptance, pooled_acceptance_pools[0..at], pooled_acceptance_pools[1..]);
     pooled_acceptance_models[at] = model;
     pooled_acceptance_pools[at] = .{};
     return &pooled_acceptance_pools[at];
@@ -699,7 +750,7 @@ fn planProbe(
         // A row that cannot probe (a plain row, a room of 1, a budget under the probe's floor) rides the round plain
         // unless it already won a speculative width from `choose` (preserving calibrated peers when a new slot joins).
         const probed = switch (source) {
-            .calibrate => group_spec_policy.probeWidthAtRoom(gen.mtp_planner_probes, gen.max_tokens -| gen.completion_tokens, row.cap),
+            .calibrate => probeWidthAtRoom(gen.mtp_planner_probes, gen.max_tokens -| gen.completion_tokens, row.cap),
             .recovery => gen.mtp_planner_recovery.width(gen.completion_tokens, gen.max_tokens -| gen.completion_tokens, row.cap, gen.mtp_planner_probes),
         };
         if (probed) |w| {
