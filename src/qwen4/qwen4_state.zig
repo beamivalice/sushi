@@ -406,6 +406,10 @@ fn load(self: *State, args: arch_state.InitArgs) !?Trunk.ExpertStreamParts {
     }
     if (config.ple_layer_idx >= 0) {
         log.info("[qwen4] n-gram table {d} rows x {d} ({d}-bit, {s}), PLE at layer {d}, QSA budget {d}/{d}\n", .{ st.table.rows, st.table.dim, st.table.bits, if (st.table.bf16 != null) "sharded pread" else "direct pread", config.ple_layer_idx, config.indexer_budget, config.indexer_compress_ratio });
+        // The weights load just evicted the n-gram table from the page cache; a host with
+        // table + 32 GiB free warms it back in, in the background, so the first long prompt
+        // hits resident pages instead of faulting them in off the SSD.
+        if (!skip_warm) st.table.startWarm();
     } else {
         log.info("[qwen4] PLE disabled, QSA budget {d}/{d}\n", .{ config.indexer_budget, config.indexer_compress_ratio });
     }
