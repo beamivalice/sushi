@@ -2130,3 +2130,57 @@ test "sampleStep: counted penalties under rollback/truncation/rewind/vocab-chang
         }
     }
 }
+
+test "shortlistProposalRows: supports MAX_BATCH_ROWS rows on MLX and Cooler and rejects empty or wider batches" {
+    try mlx.requireGpu();
+    const N: usize = @import("trunk.zig").MAX_BATCH_ROWS;
+    const M: usize = 32;
+    const V: c_int = 256;
+
+    const sampling = SamplingParams{ .temperature = 0.7, .top_p = 0.95, .top_k = 16, .draw_root = 1 };
+    var too_many_rows: [N + 1]usize = @splat(0);
+    var too_many_draws: [N + 1]SamplingParams = @splat(sampling);
+    try testing.expectError(error.BatchTooWide, shortlistProposalRows(&.{}, &.{}, sampling, &.{}, mlx.gpuStream()));
+    try testing.expectError(error.BatchTooWide, shortlistProposalRows(&.{}, &too_many_rows, sampling, &too_many_draws, mlx.gpuStream()));
+
+    var cands_host: [M]u32 = undefined;
+    var exact_host: [M]f32 = undefined;
+    for (0..M) |i| {
+        cands_host[i] = @intCast(i * 4 + 1);
+        exact_host[i] = if (i == 5) 4.0 else 0.1;
+    }
+    const id_shape = [_]c_int{@intCast(M)};
+    const ex_shape = [_]c_int{ 1, 1, @intCast(M) };
+    const rows: [N]usize = @splat(0);
+    var draws: [N]SamplingParams = @splat(sampling);
+    for (&draws, 0..) |*d, j| {
+        d.draw_root = 100 + j;
+        d.draw = j;
+    }
+
+    for ([_]bool{ false, true }) |use_engine| {
+        const was_enabled = mlx.engine.enabled;
+        mlx.engine.enabled = use_engine;
+        defer @import("test_support.zig").restoreEngine(was_enabled);
+        const s = if (use_engine) mlx.engine.stream() else mlx.gpuStream();
+        const host = mlx.engine.enter(s);
+        defer host.end();
+
+        var sl0: mtp_mod.Shortlist = .{
+            .cands = mlx.mlx_array_new_data(&cands_host, &id_shape, 1, .uint32),
+            .exact = mlx.mlx_array_new_data(&exact_host, &ex_shape, 3, .float32),
+            .rows = V,
+        };
+        defer sl0.deinit();
+
+        const sls = [_]mtp_mod.Shortlist{sl0};
+        const out = try shortlistProposalRows(&sls, &rows, sampling, &draws, s);
+        defer for (0..N) |j| {
+            _ = mlx.mlx_array_free(out.ids[j]);
+            _ = mlx.mlx_array_free(out.qs[j]);
+        };
+        try testing.expect(out.ids[N - 1].ctx != null);
+        try testing.expect(out.qs[N - 1].ctx != null);
+        try mlx.check(mlx.mlx_array_eval(out.ids[N - 1]));
+    }
+}

@@ -36,11 +36,8 @@ pub fn stageBlock(xfm: *const Trunk) u32 {
     return if (xfm.arch_state.hy4flash.model) |m| m.config.dfly.draft else drafter_rows.default_block;
 }
 
-/// Resident Hy4-Flash DFly2 marginal verify cost (hy4_sched's resident `CostPriors`): without it
-/// `SoloCost` keeps `drafter_rows.Cost`'s streamed default prior (`step_ms = 9 ms`), and PR #866's
-/// `SoloPolicy.isStreamedCost()` (`prior >= 5.0`) would misclassify a resident load as streamed
-/// (dead `calib_tail`, `short_drafts` clamping on `accepted == 1`, `step_ms >= 1.0` floors).
-/// A streamed load keeps the defaults (`null`).
+/// Resident Hy4-Flash DFly2 verify/draft cost priors (`hy4_sched` resident `CostPriors`);
+/// streamed loads return null to keep `SoloCost`'s streamed defaults.
 pub fn soloCostPriors(xfm: *const Trunk) ?drafter_rows.CostPriors {
     if (!xfm.config.expert_resident) return null;
     return drafter_rows.CostPriors{ .plain_ms = 12.4, .step_ms = 2.5, .draft_ms = 4.5 };

@@ -516,14 +516,13 @@ const PlannerPrices = struct {
         return .{ .price = .{ .ms = cell.ms, .variance = cell.variance, .samples = @max(cell.n, Planner.MIN_SAMPLES) }, .basis = basis };
     }
 
-    /// The trusted own-`n` plain tick a `Planner.choose` decision may price from: a direct `.trusted`
-    /// shape sample or a `.priced` own-`n` `SizeTable` tick, never a zero-variance `.unpriced_sibling`
-    /// linear extrapolation (a `n / m` sibling scaling fabricates a trusted `n`-row baseline that
-    /// starves the real unmeasured plain tick; BUG-03). Null until the table holds `MIN_SAMPLES` of `n`.
+    /// Own-`n` plain tick from `SizeTable`, excluding sibling extrapolations so `Planner.choose`
+    /// never commits on a fabricated baseline before measuring `n` rows directly.
     fn plainOwn(self: *const PlannerPrices, n: usize) ?Planner.Price {
-        const priced = self.plainFromSize(n) orelse return null;
-        if (priced.basis != .priced) return null;
-        return priced.price;
+        if (self.slots.len == 0) return null;
+        const handle = self.slots[0].model.handle orelse return null;
+        const cell = arch_handle.trunk(handle).spec.group_size_cost.tick(n) orelse return null;
+        return .{ .ms = cell.ms, .variance = cell.variance, .samples = @max(cell.n, Planner.MIN_SAMPLES) };
     }
 
     pub fn price(self: *PlannerPrices, widths: []const u8) ?Planner.Price {
@@ -568,6 +567,10 @@ const PlannerPrices = struct {
     const ProbeEstimate = struct { ms: f32, binding: bool };
 
     fn probeEstimate(self: *PlannerPrices, widths: []const u8, plain: Planner.Price) ProbeEstimate {
+        return self.probeEstimateWithBasis(widths, plain, true);
+    }
+
+    fn probeEstimateWithBasis(self: *PlannerPrices, widths: []const u8, plain: Planner.Price, plain_trusted: bool) ProbeEstimate {
         // Direct standing measurement of a fused mixed or uniform shape takes precedence.
         if (self.sample(self.slots, widths, .standing)) |direct| {
             return .{ .ms = upperOf(direct), .binding = true };
@@ -589,15 +592,16 @@ const PlannerPrices = struct {
             }
         }
         // The rows that ride the round at width 0 tick plain beside it when unfused: their own tick's price, else the
-        // whole group's plain tick, which bounds it. A binding refusal requires standing prices on both halves.
+        // whole group's plain tick, which bounds it. A binding refusal requires standing prices on both halves,
+        // and any scaled estimate resting on `plain` binds only when `plain` is own-`n` trusted.
         const standing_ride: ?f32 = if (rn == 0) 0 else if (self.sample(riding[0..rn], zero_widths[0..rn], .standing) orelse
             self.sample(self.slots, zero_widths[0..self.slots.len], .standing)) |v| upperOf(v) else null;
-        if (standing_ride) |r| if (self.draftingEstimate(drafting[0..dn], drafts[0..dn], plain, .standing)) |ms| return .{ .ms = ms + r, .binding = true };
+        if (standing_ride) |r| if (self.draftingEstimate(drafting[0..dn], drafts[0..dn], plain, .standing, plain_trusted)) |ms| return .{ .ms = ms + r, .binding = true };
         if (self.sample(self.slots, widths, .any)) |direct| {
             return .{ .ms = upperOf(direct), .binding = false };
         }
         const ride = if (rn == 0) 0 else upperOf(self.sample(riding[0..rn], zero_widths[0..rn], .any) orelse plain);
-        if (self.draftingEstimate(drafting[0..dn], drafts[0..dn], plain, .any)) |ms| return .{ .ms = ms + ride, .binding = false };
+        if (self.draftingEstimate(drafting[0..dn], drafts[0..dn], plain, .any, true)) |ms| return .{ .ms = ms + ride, .binding = false };
         return .{ .ms = self.probeFallbackEstimate(widths, plain), .binding = false };
     }
 
@@ -607,16 +611,18 @@ const PlannerPrices = struct {
 
     /// The drafting rows' round from the rounds the table holds of them: this shape, a narrower one scaled
     /// above the fixed trunk floor (`plain`), or its halves. Null when it holds none.
-    fn draftingEstimate(self: *PlannerPrices, slots: []const *Slot, widths: []const u8, plain: Planner.Price, need: Need) ?f32 {
+    fn draftingEstimate(self: *PlannerPrices, slots: []const *Slot, widths: []const u8, plain: Planner.Price, need: Need, allow_scaled: bool) ?f32 {
         if (self.sample(slots, widths, need)) |value| return upperOf(value);
-        var widest: u8 = 0;
-        for (widths) |width| widest = @max(widest, width);
-        var lower: [Planner.MAX_ROWS]u8 = undefined;
-        for ([_]u8{ 3, 2, 1 }) |cap| {
-            if (cap >= widest) continue;
-            for (widths, 0..) |width, i| lower[i] = @min(width, cap);
-            if (self.sample(slots, lower[0..widths.len], need)) |value| {
-                return scaledProbeEstimate(value, widths, lower[0..widths.len], plain);
+        if (allow_scaled) {
+            var widest: u8 = 0;
+            for (widths) |width| widest = @max(widest, width);
+            var lower: [Planner.MAX_ROWS]u8 = undefined;
+            for ([_]u8{ 3, 2, 1 }) |cap| {
+                if (cap >= widest) continue;
+                for (widths, 0..) |width, i| lower[i] = @min(width, cap);
+                if (self.sample(slots, lower[0..widths.len], need)) |value| {
+                    return scaledProbeEstimate(value, widths, lower[0..widths.len], plain);
+                }
             }
         }
         if (slots.len >= 4 and slots.len % 2 == 0) {
@@ -719,12 +725,11 @@ fn planProbe(
         }
     }
     if (!probing) return false;
-    // A burst that admits a row count the table never priced still probes: `price` falls back to the size table
-    // (#1662), and a probe resting on a sibling row count's tick may not refuse the round (`binding`).
-    // `.unpriced_sibling` seeds are allowed ONLY here, never inside `PlannerPrices.price()` for `Planner.choose`.
-    const plain = prices.price(zero_widths[0..active.len]) orelse
-        (if (prices.plainFromSize(active.len)) |seed| seed.price else return false);
-    const estimate = prices.probeEstimate(candidate[0..active.len], plain);
+    // An unpriced row count still probes using a sibling SizeTable seed, which may never bind a refusal.
+    const own_plain = prices.price(zero_widths[0..active.len]);
+    const plain = own_plain orelse (if (prices.plainFromSize(active.len)) |seed| seed.price else return false);
+    const plain_trusted = own_plain != null;
+    const estimate = prices.probeEstimateWithBasis(candidate[0..active.len], plain, plain_trusted);
     var latency_limit: f32 = std.math.floatMax(f32);
     for (rows) |row| latency_limit = @min(latency_limit, row.latency_ms);
     if (estimate.binding and estimate.ms > latency_limit) {
@@ -738,7 +743,7 @@ fn planProbe(
                 const step_slice = stepped[0..active.len];
                 if (std.mem.eql(u8, step_slice, decision.widths[0..active.len])) continue;
                 if (prices.sample(active, step_slice, .trusted) != null) continue;
-                const step_est = prices.probeEstimate(step_slice, plain);
+                const step_est = prices.probeEstimateWithBasis(step_slice, plain, plain_trusted);
                 if (step_est.binding and step_est.ms > latency_limit) continue;
                 if (!steppedCandidatePromising(rows, step_slice, plain)) continue;
                 decision.widths = stepped;
@@ -1434,9 +1439,7 @@ fn observeGroupRound(live: []*Slot, states: []const mtp_round.MtpRoundState, exp
     const pool = &xfm.spec.mtp_pooled_acceptance;
     for (live, states) |slot, st| {
         if (st.plain_rider or slot.decodeState().?.completion_tokens == 0) continue;
-        // `retained` counts the row's own next token too. Only the verify pass's `m` drafted rows are
-        // observed: depths `m..n_drafted-1` were never verified, so feeding `n_drafted` would record
-        // phantom rejections (#852).
+        // `retained` includes the anchor token; only the `m` verified drafts count as observed trials.
         pool.observe(st.chain.m, st.retained -| 1);
     }
 }
@@ -2978,7 +2981,7 @@ test "PlannerPrices.probeEstimate: cold head history prices from warm pool and o
     try testing.expect(!est_stale.binding);
 }
 
-test "hunt repro: PR #863 plainFromSize injects unmeasured 4x sibling-extrapolated zero-variance plain price into Planner.choose" {
+test "PlannerPrices.price: ignores sibling extrapolation in Planner.choose, propagates own-n variance, and keeps sibling probe estimates non-binding" {
     var xfm: Trunk = undefined;
     xfm.arch_state = .{};
     xfm.spec = .{ .round_cost = .{ .layout = .long } };
@@ -2990,19 +2993,23 @@ test "hunt repro: PR #863 plainFromSize injects unmeasured 4x sibling-extrapolat
     for (&slots_storage, 0..) |*slot, i| {
         slot.bindCtxForTest();
         slot.model = &model;
+        var gen: Generator = undefined;
+        gen.max_tokens = 256;
+        gen.completion_tokens = 10;
+        gen.mtp_planner_probes = Planner.CALIBRATION_WIDE_START;
+        gen.mtp_planner_recovery = .{};
+        _ = slot.installDecodeState(gen);
         slots[i] = slot;
     }
 
-    // 2-row plain was measured at 20 ms (10 ms/tok). True 8-row plain (sublinear GPU batching) is ~30 ms (3.75 ms/tok),
-    // but 8-row plain has NEVER been measured yet.
+    // Only 2-row plain is measured (20 ms); 8-row plain has not been measured yet.
     for (1..4) |clk| _ = xfm.spec.group_size_cost.observe(2, 20.0, @intCast(clk));
     try testing.expect(xfm.spec.group_size_cost.tick(8) == null);
 
-    // 8-row speculative shape {2,...,2} was measured at 60 ms emitting 12 tok/round (5.0 ms/tok — 33% SLOWER than true 30 ms plain!).
     var spec8 = group_cost_mod.GroupShape{ .n = 8, .kv_format = 8, .head_format = 8 };
     @memset(spec8.rows[0..8], group_cost_mod.GroupShape.row(2, 2, 2, 2, 1, 2, 1));
     for (0..Planner.MIN_SAMPLES) |_| {
-        _ = xfm.spec.mtp_group_cost.observeShape(spec8, 60.0, &.{ 2, 2, 2, 2, 1, 1, 1, 1 }, .round);
+        _ = xfm.spec.mtp_group_cost.observeShape(spec8, 35.0, &.{ 2, 2, 2, 2, 1, 1, 1, 1 }, .round);
     }
 
     var geom = group_cost_mod.GroupShape{ .n = 8, .kv_format = 8, .head_format = 8 };
@@ -3010,21 +3017,45 @@ test "hunt repro: PR #863 plainFromSize injects unmeasured 4x sibling-extrapolat
     var prices = PlannerPrices{ .slots = &slots, .geometry = geom };
 
     var hist: Planner.History = .{};
-    for (0..10) |_| hist.observe(2, 1); // expected(2) ~= 1.96 -> 8 * 1.96 ~= 15.7 tok in 60ms = 3.82 ms/tok
-    var rows: [8]Planner.Row = @splat(.{ .history = &hist, .cap = 2, .latency_ms = 500.0 });
+    for (0..10) |_| hist.observe(2, 1);
+    var rows: [8]Planner.Row = @splat(.{ .history = &hist, .cap = 4, .latency_ms = 50.0 });
 
-    // Without a real 8-row plain measurement, `Planner.choose` MUST NOT commit to speculation on a
-    // fabricated 4x linear sibling extrapolation (80 ms, variance = 0) — it should return plain {0..0}
-    // so 8-row plain is measured first.
+    // Without an own-8 plain tick, `Planner.choose` stays plain rather than committing on a 4x sibling seed.
     const decision = Planner.choose(&rows, &prices);
     try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 0, 0, 0 }, decision.widths[0..8]);
+
+    // `planProbe` still probes on the sibling seed and must not binding-refuse a width-4 probe scaled from
+    // standing width-2 (35 ms) against the 80 ms sibling seed when latency_ms is 50 ms.
+    var probe_dec = decision;
+    try testing.expect(planProbe(&prices, &slots, &rows, &probe_dec, .calibrate));
+    try testing.expectEqualSlices(u8, &.{ 4, 4, 4, 4, 4, 4, 4, 4 }, probe_dec.widths[0..8]);
+    try testing.expectEqual(Planner.CALIBRATION_WIDE_START, slots[0].decodeState().?.mtp_planner_probes);
+
+    // Once own-8 plain is measured with non-zero variance, `price` returns it with variance intact.
+    _ = xfm.spec.group_size_cost.observe(8, 28.0, 4);
+    _ = xfm.spec.group_size_cost.observe(8, 30.0, 5);
+    _ = xfm.spec.group_size_cost.observe(8, 32.0, 6);
+    const own_plain = prices.price(&.{ 0, 0, 0, 0, 0, 0, 0, 0 }).?;
+    try testing.expect(own_plain.variance > 0);
+    try testing.expectEqual(xfm.spec.group_size_cost.tick(8).?.variance, own_plain.variance);
 }
 
-test "hunt repro: PR #852 observeGroupRound feeds chain.n_drafted instead of verified chain.m into mtp_pooled_acceptance" {
-    if (comptime !@import("arch/drafter.zig").Drafter.has("dsv41")) return error.SkipZigTest;
+test "observeGroupRound records only verified chain.m depths in mtp_pooled_acceptance" {
+    const drafter_arch = @import("arch/drafter.zig");
     var xfm: Trunk = undefined;
     xfm.arch_state = .{};
     xfm.spec = .{ .round_cost = .{ .layout = .long } };
+    const head_ref: generate_mod.MtpHeadRef = if (comptime drafter_arch.Drafter.has("qwen4"))
+        generate_mod.MtpHeadRef.of("qwen4", &xfm)
+    else if (comptime drafter_arch.Drafter.has("dsv41"))
+        generate_mod.MtpHeadRef.of("dsv41", &xfm)
+    else if (comptime drafter_arch.Drafter.has("hy4flash"))
+        generate_mod.MtpHeadRef.of("hy4flash", &xfm)
+    else if (comptime drafter_arch.Drafter.has("step5"))
+        generate_mod.MtpHeadRef.of("step5", &xfm)
+    else
+        return error.SkipZigTest;
+
     var model: LoadedModel = undefined;
     model.handle = arch_handle.fixtureHandle(&xfm);
 
@@ -3039,7 +3070,7 @@ test "hunt repro: PR #852 observeGroupRound feeds chain.n_drafted instead of ver
     gen.work_epoch = 1;
     gen.epoch_moved = false;
     gen.completion_tokens = 10;
-    gen.mtp = generate_mod.MtpHeadRef.of("dsv41", undefined);
+    gen.mtp = head_ref;
     gen.sampling = .{ .temperature = 0 };
     gen.mtp_planner_probe = false;
     gen.mtp_planner_recovering = false;
@@ -3047,11 +3078,9 @@ test "hunt repro: PR #852 observeGroupRound feeds chain.n_drafted instead of ver
     gen.mtp_planner_probes = 0;
     _ = slot.installDecodeState(gen);
 
-    // Pre-drafted 4 drafts (n_drafted = 4), verified only m = 2 drafts (both accepted -> retained = 3).
-    // Depths 2 and 3 were NEVER verified, so `mtp_pooled_acceptance` must NOT record trials/rejections at j=2,3!
     var st: mtp_round.MtpRoundState = undefined;
     st.plain_rider = false;
-    st.retained = 3; // t1 + 2 accepted drafts (100% of verified m=2)
+    st.retained = 3; // anchor token + 2 accepted verified drafts
     st.verify_len = 3;
     st.moe_seq_offset_snap = 100;
     st.chain = undefined;
@@ -3070,7 +3099,6 @@ test "hunt repro: PR #852 observeGroupRound feeds chain.n_drafted instead of ver
     const states = [_]mtp_round.MtpRoundState{st};
     observeGroupRound(&live, &states, 1, &sw, moe_gqmv.mtp_head_row_dispatches);
 
-    // Verified depths 0 and 1 should have 1 trial / 1 accept; unverified depths 2 and 3 MUST have 0 trials!
     try testing.expectEqual(@as(u16, 1), xfm.spec.mtp_pooled_acceptance.trials[0]);
     try testing.expectEqual(@as(u16, 1), xfm.spec.mtp_pooled_acceptance.accepted[0]);
     try testing.expectEqual(@as(u16, 1), xfm.spec.mtp_pooled_acceptance.trials[1]);

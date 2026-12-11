@@ -365,6 +365,7 @@ pub const SizeTable = struct {
         const ratio = @as(f32, @floatFromInt(n)) / @as(f32, @floatFromInt(m));
         sibling.ms *= @max(ratio, 1.0);
         sibling.tok = @floatFromInt(n);
+        sibling.variance = 0;
         sibling.fresh = 1;
         return sibling;
     }
@@ -621,4 +622,26 @@ test "group-size probe: a burst row count with no trusted tick of its own is pro
     try testing.expectEqual(@as(f32, 120), table.priceFor(8, measured[0..n_measured]).?.ms);
     for (4..7) |clock| _ = table.observe(8, 100, @intCast(clock));
     try testing.expect(!table.needsProbe(8, measured[0..n_measured]));
+}
+
+test "group-size variance: tick propagates own variance while sibling extrapolation zeros variance" {
+    var table: SizeTable = .{};
+    _ = table.observe(4, 36.0, 1);
+    _ = table.observe(4, 40.0, 2);
+    _ = table.observe(4, 44.0, 3);
+    const own4 = table.tick(4).?;
+    try testing.expect(own4.variance > 0);
+
+    var measured: [SIZE_SLOTS]usize = undefined;
+    const n_measured = table.measured(&measured);
+    const sib8 = table.priceFor(8, measured[0..n_measured]).?;
+    try testing.expectEqual(@as(f32, 0), sib8.variance);
+    try testing.expectEqual(@as(f32, own4.ms * 2.0), sib8.ms);
+
+    _ = table.observe(8, 55.0, 4);
+    _ = table.observe(8, 60.0, 5);
+    _ = table.observe(8, 65.0, 6);
+    const own8 = table.tick(8).?;
+    try testing.expect(own8.variance > 0);
+    try testing.expectEqual(own8.variance, table.priceFor(8, measured[0..n_measured]).?.variance);
 }

@@ -596,6 +596,9 @@ pub fn mtpGroupSampledDrafts(
     stacked_x: mlx.mlx_array,
     step: u32,
 ) !void {
+    if (gens.len != chains.len) return error.MtpBatchLengthMismatch;
+    if (gens.len > trunk.MAX_BATCH_ROWS) return error.MtpBatchTooWide;
+    if (gens.len == 0) return;
     const xfm = gens[0].xfm;
     const s = xfm.s;
     const n = gens.len;
@@ -1498,8 +1501,8 @@ pub fn mtpRoundVerify(self: *Generator, st: *MtpRoundState) !void {
 
 pub fn mtpGroupVerify(gens: []const *Generator, states: []const *MtpRoundState) !void {
     const n = gens.len;
-    std.debug.assert(n == states.len);
-    std.debug.assert(n >= 1 and n <= MTP_GROUP_ROWS_MAX);
+    if (n != states.len) return error.MtpBatchLengthMismatch;
+    if (n == 0 or n > MTP_GROUP_ROWS_MAX) return error.MtpBatchTooWide;
     const xfm = gens[0].xfm;
     for (gens[1..n]) |gen| {
         if (gen.xfm != xfm) return error.MtpGroupModelMismatch;
@@ -1630,6 +1633,8 @@ pub fn mtpGroupSampledAccept(
     s: mlx.mlx_stream,
 ) !void {
     _ = eval_vec;
+    if (gens.len != states.len) return error.MtpBatchLengthMismatch;
+    if (gens.len > MTP_GROUP_ROWS_MAX) return error.MtpBatchTooWide;
     var rows: [MTP_GROUP_ROWS_MAX]usize = undefined;
     var params: [MTP_GROUP_ROWS_MAX]sampler.SamplingParams = undefined;
     var k: usize = 0;
@@ -2487,7 +2492,7 @@ pub const MtpRoundState = struct {
 
 pub const MtpRowVerdict = struct { accepted: u32, next_pending: u32 };
 
-pub const MTP_GROUP_ROWS_MAX = 32;
+pub const MTP_GROUP_ROWS_MAX = trunk.MAX_BATCH_ROWS;
 
 pub const MtpRoundOpen = struct {
     chain: MtpPreDraft,
@@ -3706,17 +3711,28 @@ test "recordChainProposal tracks draft_arrs[i] before glue.keep error so deinit 
     try testing.expect(q_probs[0].ctx == q_arr.ctx);
 }
 
-test "hunt repro: PR #861 MAX_BATCH_ROWS=64 rejected by mtpChainBuildBatched hardcoded 32-row ceiling" {
-    const N = trunk.MAX_BATCH_ROWS; // 64
-    var dummy_gens: [N]*Generator = undefined;
-    var dummy_storage: [N]Generator = undefined;
+test "mtpChainBuildBatched and group batch helpers admit MAX_BATCH_ROWS and reject wider batches" {
+    const N = trunk.MAX_BATCH_ROWS;
+    try testing.expectEqual(N, MTP_GROUP_ROWS_MAX);
+    var dummy_gen: Generator = undefined;
+    dummy_gen.mtp = null;
+    var dummy_gens: [N]*Generator = @splat(&dummy_gen);
     var chains: [N]MtpPreDraft = undefined;
-    for (&dummy_storage, &chains, 0..) |*g, *c, i| {
-        g.* = undefined;
-        g.mtp = null;
+    for (&chains) |*c| {
         c.* = undefined;
-        c.m = 0; // 0 drafts to build: mtpDraftActiveRows returns 0 if admitted past the 32-row ceiling
-        dummy_gens[i] = g;
+        c.m = 0;
+        c.lookup = false;
+        c.n_drafted = 0;
     }
     try mtpChainBuildBatched(&dummy_gens, &chains, 0, 1);
+
+    var wide_gens: [N + 1]*Generator = @splat(&dummy_gen);
+    var wide_chains: [N + 1]MtpPreDraft = undefined;
+    try testing.expectError(error.MtpBatchTooWide, mtpChainBuildBatched(&wide_gens, &wide_chains, 0, 1));
+    try testing.expectError(error.MtpBatchTooWide, mtpGroupSampledDrafts(&wide_gens, &wide_chains, .{ .ctx = null }, 0));
+
+    var dummy_state: MtpRoundState = undefined;
+    var wide_states: [N + 1]*MtpRoundState = @splat(&dummy_state);
+    try testing.expectError(error.MtpBatchTooWide, mtpGroupVerify(&wide_gens, &wide_states));
+    try testing.expectError(error.MtpBatchTooWide, mtpGroupSampledAccept(&wide_gens, &wide_states, .{ .ctx = null }, .{ .ctx = null }));
 }

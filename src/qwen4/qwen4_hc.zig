@@ -2937,8 +2937,8 @@ pub inline fn hcFusedMaxRows(s: mlx.mlx_stream) c_int {
 
 pub const HcPrepared = struct {
     // Mutable tensors stay explicit inputs so the cached graph can outlive a model.
-    const Key = struct { width: c_int, eps: f32, hidden: c_int, pending: bool };
-    key: Key = .{ .width = 0, .eps = 0, .hidden = 0, .pending = false },
+    const Key = struct { width: c_int, eps: f32, hidden: c_int, lowrank: c_int, pending: bool };
+    key: Key = .{ .width = 0, .eps = 0, .hidden = 0, .lowrank = 0, .pending = false },
     stream: mlx.mlx_stream = .{},
     closure: mlx.mlx_closure = .{},
     traces: usize = 0,
@@ -2980,25 +2980,26 @@ pub fn hcReadPrepared(s: mlx.mlx_stream, x: mlx.mlx_array, w: HcWeights, width: 
 pub fn hcReadPreparedWidth(s: mlx.mlx_stream, x: mlx.mlx_array, w: HcWeights, width: c_int, eps: f32, pending: ?HcPending, max_width: c_int) !?HcFusedOut {
     // An MLX closure would leave the engine of our own; the caller's fallback is the closure's own body.
     if (!mlx.streamIsGpu(s) or mlx.engine.isStream(s) or !verifySharedHardware() or width < 2 or width > max_width) return null;
-    // Derive the geometry from the weights themselves (`qwen4_exp` H=2560/R=320 and `qwen4_moe`
-    // H=2048/R=256 share the fused kernel): `norm_w` is `[4, hidden]`, `down_w` `[R, hidden]` packed.
+    // Derive geometry from `norm_w` `[4, hidden]` and packed 8-bit `down_w` `[R, hidden]`.
     const nw_shape = mlx.getShape(w.norm_w);
     if (nw_shape.len != 2 or nw_shape[0] != 4) return null;
     const hidden: c_int = nw_shape[1];
+    if (hidden < 256 or hidden > 4096 or @rem(hidden, 256) != 0) return null;
     const K: c_int = 4 * hidden;
     const dw_shape = mlx.getShape(w.down_w);
-    if (dw_shape.len != 2 or dw_shape[0] < 1) return null;
+    if (dw_shape.len != 2) return null;
     const R: c_int = dw_shape[0];
+    if (R < 64 or @rem(R, 64) != 0) return null;
     if (x.ctx == null or mlx.mlx_array_dtype(x) != .bfloat16 or !std.mem.eql(c_int, mlx.getShape(x), &.{ 1, width, K })) return null;
     const arrays = [_]mlx.mlx_array{ x, w.norm_w, w.down_w, w.down_s, w.down_b, w.up_w, w.up_s, w.up_b, w.inject_flat, if (pending) |pd| pd.out else x, if (pending) |pd| pd.inj else x };
     const shapes = .{
         &[_]c_int{ 4, hidden },
         &[_]c_int{ R, hidden },
-        &[_]c_int{ R, @divTrunc(K, 64) },
-        &[_]c_int{ R, @divTrunc(K, 64) },
-        &[_]c_int{ K, @divTrunc(R, 4) },
-        &[_]c_int{ K, @divTrunc(R, 64) },
-        &[_]c_int{ K, @divTrunc(R, 64) },
+        &[_]c_int{ R, @divExact(K, 64) },
+        &[_]c_int{ R, @divExact(K, 64) },
+        &[_]c_int{ K, @divExact(R, 4) },
+        &[_]c_int{ K, @divExact(R, 64) },
+        &[_]c_int{ K, @divExact(R, 64) },
         &[_]c_int{ K, 4 },
     };
     inline for (shapes, 1..) |shape, i| {
@@ -3009,7 +3010,7 @@ pub fn hcReadPreparedWidth(s: mlx.mlx_stream, x: mlx.mlx_array, w: HcWeights, wi
         if (pd.out.ctx == null or pd.inj.ctx == null or mlx.mlx_array_dtype(pd.out) != .bfloat16 or mlx.mlx_array_dtype(pd.inj) != .bfloat16 or
             !std.mem.eql(c_int, mlx.getShape(pd.out), &.{ 1, width, hidden }) or !std.mem.eql(c_int, mlx.getShape(pd.inj), &.{ 1, width, 4, 1 })) return null;
     }
-    const key = HcPrepared.Key{ .width = width, .eps = eps, .hidden = hidden, .pending = pending != null };
+    const key = HcPrepared.Key{ .width = width, .eps = eps, .hidden = hidden, .lowrank = R, .pending = pending != null };
     var chosen: ?*HcPrepared = null;
     var victim = &hc_prepared_entries[0];
     for (&hc_prepared_entries) |*entry| {
@@ -3064,11 +3065,11 @@ pub fn hcReadJoinedWidths(a: std.mem.Allocator, s: mlx.mlx_stream, inputs: []con
     if (!mlx.streamIsGpu(s) or !verifySharedHardware() or inputs.len < 2 or inputs.len != widths.len or inputs.len > @as(usize, @intCast(max_rows))) return null;
     if (w.inject_flat.ctx == null) return null;
     var total: c_int = 0;
-    // Derive the geometry from the weights themselves (`qwen4_exp` H=2560/R=320 and `qwen4_moe`
-    // H=2048/R=256 share the fused kernel): `norm_w` is `[4, hidden]`, `down_w` `[R, hidden]`.
+    // Derive geometry from `norm_w` `[4, hidden]`.
     const nw_shape = mlx.getShape(w.norm_w);
     if (nw_shape.len != 2 or nw_shape[0] != 4) return null;
     const hidden: c_int = nw_shape[1];
+    if (hidden < 256 or hidden > 4096 or @rem(hidden, 256) != 0) return null;
     const K: c_int = 4 * hidden;
     for (inputs, widths) |input, width| {
         if (width < 1 or width > max_rows - total or input.ctx == null or mlx.mlx_array_dtype(input) != .bfloat16 or !std.mem.eql(c_int, mlx.getShape(input), &.{ 1, width, K })) return null;
@@ -6143,22 +6144,20 @@ test "sushi_hc_read_d8_nu: catalog registration, bit-exactness across rows and i
     try testing.expectEqual(probes_after_first, @atomicLoad(usize, &hc_d8_live_probes, .monotonic));
 }
 
-test "hunt repro: qwen4_moe (H=2048, R=256) locked out of hcReadVerifyRows and hcReadFusedFor null rms_eps_arr at B=32 S=1" {
+test "qwen4 hc: qwen4_moe (H=2048, R=256) joined verify reads match per-row hcReadFused and HcPrepared keys on lowrank" {
     try mlx.requireGpu();
     const s = mlx.gpuStream();
     const a = testing.allocator;
 
-    // 1. qwen4_moe (H=2048, R=256, hc=4, 8-bit g64) should engage joined HC verify reads just like qwen4_exp (H=2560, R=320),
-    //    but qwen4_hc.zig:506,2351,2384 hardcode hidden_size == 2560.
     var xfm = testTrunk("qwen4_moe");
     xfm.s = s;
     xfm.allocator = a;
-    xfm.cells = .{}; // hand-built trunk: null caches, quant params resolve directly
+    xfm.cells = .{};
     xfm.config.hc_count = 4;
     xfm.config.hidden_size = 2048;
     xfm.config.hc_lowrank = 256;
     xfm.config.rms_norm_eps = 1e-6;
-    xfm.arch_state.qwen4.model = @ptrFromInt(0x1000); // non-null sentinel (never dereferenced by hcReadVerifyRows)
+    xfm.arch_state.qwen4.model = @ptrFromInt(0x1000);
 
     var owned = std.ArrayList(mlx.mlx_array).empty;
     defer {
@@ -6168,40 +6167,47 @@ test "hunt repro: qwen4_moe (H=2048, R=256) locked out of hcReadVerifyRows and h
     var prng = std.Random.DefaultPrng.init(0x2048);
     const rnd = prng.random();
     const rand = test_support.attn256RandBf16;
-    const nw = try rand(rnd, &.{ 4, 2048 }, s);
-    try owned.append(a, nw);
-    const iw = try rand(rnd, &.{ 8192, 4 }, s);
-    try owned.append(a, iw);
-    const down_f = try rand(rnd, &.{ 256, 8192 }, s);
-    defer _ = mlx.mlx_array_free(down_f);
-    var dq = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(dq);
-    try mlx.check(mlx.mlx_quantize(&dq, down_f, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(8), "affine", .{}, s));
-    var down: [3]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new() };
-    for (&down, 0..) |*dst, i| {
-        try mlx.check(mlx.mlx_vector_array_get(dst, dq, i));
-        try owned.append(a, dst.*);
-    }
-    const up_f = try rand(rnd, &.{ 8192, 256 }, s);
-    defer _ = mlx.mlx_array_free(up_f);
-    var uq = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(uq);
-    try mlx.check(mlx.mlx_quantize(&uq, up_f, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(8), "affine", .{}, s));
-    var up: [3]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new() };
-    for (&up, 0..) |*dst, i| {
-        try mlx.check(mlx.mlx_vector_array_get(dst, uq, i));
-        try owned.append(a, dst.*);
-    }
-    const w: HcWeights = .{
-        .norm_w = nw,
-        .down_w = down[0],
-        .down_s = down[1],
-        .down_b = down[2],
-        .up_w = up[0],
-        .up_s = up[1],
-        .up_b = up[2],
-        .inject_flat = iw,
+    const MakeWeights = struct {
+        fn build(alloc: std.mem.Allocator, list: *std.ArrayList(mlx.mlx_array), r: std.Random, st: mlx.mlx_stream, h: c_int, rank: c_int) !HcWeights {
+            const k = 4 * h;
+            const nw = try rand(r, &.{ 4, h }, st);
+            try list.append(alloc, nw);
+            const iw = try rand(r, &.{ k, 4 }, st);
+            try list.append(alloc, iw);
+            const down_f = try rand(r, &.{ rank, k }, st);
+            defer _ = mlx.mlx_array_free(down_f);
+            var dq = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(dq);
+            try mlx.check(mlx.mlx_quantize(&dq, down_f, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(8), "affine", .{}, st));
+            var down: [3]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new() };
+            for (&down, 0..) |*dst, i| {
+                try mlx.check(mlx.mlx_vector_array_get(dst, dq, i));
+                try list.append(alloc, dst.*);
+            }
+            const up_f = try rand(r, &.{ k, rank }, st);
+            defer _ = mlx.mlx_array_free(up_f);
+            var uq = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(uq);
+            try mlx.check(mlx.mlx_quantize(&uq, up_f, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(8), "affine", .{}, st));
+            var up: [3]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new() };
+            for (&up, 0..) |*dst, i| {
+                try mlx.check(mlx.mlx_vector_array_get(dst, uq, i));
+                try list.append(alloc, dst.*);
+            }
+            return .{
+                .norm_w = nw,
+                .down_w = down[0],
+                .down_s = down[1],
+                .down_b = down[2],
+                .up_w = up[0],
+                .up_s = up[1],
+                .up_b = up[2],
+                .inject_flat = iw,
+            };
+        }
     };
+
+    const w256 = try MakeWeights.build(a, &owned, rnd, s, 2048, 256);
     const h0 = try rand(rnd, &.{ 1, 2, 8192 }, s);
     try owned.append(a, h0);
     const h1 = try rand(rnd, &.{ 1, 2, 8192 }, s);
@@ -6212,17 +6218,63 @@ test "hunt repro: qwen4_moe (H=2048, R=256) locked out of hcReadVerifyRows and h
         .{ .h = h1, .seq = 2, .pending = null },
     };
     const verify_moe_mod = @import("../verify_moe.zig");
-    verify_moe_mod.group_rows = 2; // joined group: verifySharedHardware() gates the read outside one
+    verify_moe_mod.group_rows = 2;
     defer verify_moe_mod.group_rows = 1;
-    const got = try hcReadVerifyRows(&xfm, &rows, &w);
-    defer if (got) |reads| {
-        for (reads) |*r| r.deinit();
-        a.free(reads);
-    };
-    try testing.expect(got != null);
+    const got = (try hcReadVerifyRows(&xfm, &rows, &w256)) orelse return error.VerifyRowsDeclined;
+    defer {
+        for (got) |*r| r.deinit();
+        a.free(got);
+    }
+    for (rows, got) |row, actual| {
+        const want = (try hcReadFused(s, row.h, 1, row.seq, w256.norm_w, w256.down_w, w256.down_s, w256.down_b, w256.up_w, w256.up_s, w256.up_b, w256.inject_flat, 1e-6, 4, 2048, 8, 64, null)) orelse return error.HcFusedDeclined;
+        defer {
+            _ = mlx.mlx_array_free(want.mixed);
+            _ = mlx.mlx_array_free(want.inj);
+        }
+        try test_support.qkvExpectBitsEqual(s, actual.mixed, want.mixed);
+        try test_support.qkvExpectBitsEqual(s, actual.inj, want.inj);
+    }
+
+    // Same width=2 and hidden=2048 with distinct lowrank (256 vs 512) must not alias a cached prepared closure.
+    if (verifySharedHardware() and !mlx.engine.isStream(s)) {
+        const p256 = (try hcReadPreparedWidth(s, h0, w256, 2, 1e-6, null, 16)) orelse return error.Prepared256Declined;
+        defer {
+            _ = mlx.mlx_array_free(p256.mixed);
+            _ = mlx.mlx_array_free(p256.inj);
+        }
+        const w512 = try MakeWeights.build(a, &owned, rnd, s, 2048, 512);
+        const p512 = (try hcReadPreparedWidth(s, h0, w512, 2, 1e-6, null, 16)) orelse return error.Prepared512Declined;
+        defer {
+            _ = mlx.mlx_array_free(p512.mixed);
+            _ = mlx.mlx_array_free(p512.inj);
+        }
+        const want512 = (try hcReadFused(s, h0, 1, 2, w512.norm_w, w512.down_w, w512.down_s, w512.down_b, w512.up_w, w512.up_s, w512.up_b, w512.inject_flat, 1e-6, 4, 2048, 8, 64, null)) orelse return error.HcFused512Declined;
+        defer {
+            _ = mlx.mlx_array_free(want512.mixed);
+            _ = mlx.mlx_array_free(want512.inj);
+        }
+        try test_support.qkvExpectBitsEqual(s, p512.mixed, want512.mixed);
+        try test_support.qkvExpectBitsEqual(s, p512.inj, want512.inj);
+
+        // Unaligned hidden=128 or lowrank=32 must decline cleanly (null) rather than failing inside the closure callback.
+        const nw_bad = try rand(rnd, &.{ 4, 128 }, s);
+        try owned.append(a, nw_bad);
+        const x_bad = try rand(rnd, &.{ 1, 2, 512 }, s);
+        try owned.append(a, x_bad);
+        var w_bad = w256;
+        w_bad.norm_w = nw_bad;
+        try testing.expect((try hcReadPreparedWidth(s, x_bad, w_bad, 2, 1e-6, null, 16)) == null);
+
+        var dw_bad = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(dw_bad);
+        try mlx.check(mlx.mlx_zeros(&dw_bad, &.{ 32, 2048 }, 2, .uint32, s));
+        var w_bad_r = w256;
+        w_bad_r.down_w = dw_bad;
+        try testing.expect((try hcReadPreparedWidth(s, h0, w_bad_r, 2, 1e-6, null, 16)) == null);
+    }
 }
 
-test "hunt repro: PR #861 hcReadFusedFor at B=32 S=1 fails when scalars.rms_eps_arr is null (missing guard vs hcReadPendingPreQuant)" {
+test "qwen4 hc: hcReadFusedFor declines cleanly at B=32 S=1 when scalars.rms_eps_arr is null" {
     try mlx.requireGpu();
     if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
@@ -6235,9 +6287,6 @@ test "hunt repro: PR #861 hcReadFusedFor at B=32 S=1 fails when scalars.rms_eps_
     xfm.config.hidden_size = 2048;
     xfm.config.hc_lowrank = 256;
     xfm.config.rms_norm_eps = 1e-6;
-    // Leave xfm.scalars.rms_eps_arr uninitialized (.ctx == null) as in hand-built trunks / tests:
-    // hcReadPendingPreQuant checks `self.scalars.rms_eps_arr.ctx != null` (line 386),
-    // but hcReadFusedFor (line 465) calls hc_prefill.norm with a null handle!
     xfm.scalars.rms_eps_arr = .{ .ctx = null };
 
     var prng = std.Random.DefaultPrng.init(0x3201);
@@ -6260,7 +6309,6 @@ test "hunt repro: PR #861 hcReadFusedFor at B=32 S=1 fails when scalars.rms_eps_
         .inject_flat = iw,
     };
 
-    // Must decline cleanly (return null), not crash/error inside mlx_fast_metal_kernel_apply!
     const got = try hcReadFusedFor(&xfm, stream, &w, 32, 1, null);
     defer if (got) |o| {
         if (o.stream.ctx != null) _ = mlx.mlx_array_free(o.stream);
@@ -6268,4 +6316,5 @@ test "hunt repro: PR #861 hcReadFusedFor at B=32 S=1 fails when scalars.rms_eps_
         if (o.inj.ctx != null) _ = mlx.mlx_array_free(o.inj);
     };
     try testing.expect(got == null);
+    try testing.expect((try hc_prefill.norm(s, stream, nw, iw, .{ .ctx = null }, 32, 1, null)) == null);
 }

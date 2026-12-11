@@ -3271,7 +3271,7 @@ test "drafter_round: measuredRound stochastic rejection accepts 100% when Q == P
     try testing.expectEqual(@as(usize, 1), State.greedy_calls);
 }
 
-test "hunt repro: PR #866 SoloPolicy.isStreamedCost misclassifies resident block-drafter arches without solo_cost_priors as streamed" {
+test "drafter_round: resident drafter-round arches provide non-streamed SoloPolicy priors while streamed loads keep defaults" {
     const drafter_arch = @import("arch/drafter.zig");
     const registry = @import("arch/registry.zig");
     const logit = struct {
@@ -3280,36 +3280,39 @@ test "hunt repro: PR #866 SoloPolicy.isStreamedCost misclassifies resident block
         }
     }.f;
 
-    // Every resident block-drafter arch (dspark / dfly2 / native block MTP) initializes
-    // `drafter_rows.Policy.initWithPriors(..., drafter.soloCostPriors(xfm))` in `prefill_job.zig`.
-    // Non-DS4.1 block-drafter arches omit `.solo_cost_priors`, so `soloCostPriors` returns null
-    // even when `expert_resident == true` and PR #866's `SoloPolicy.isStreamedCost()` (`prior >= 5.0`)
-    // falsely classifies them as streamed SSD loads (disabling `calib_tail`, clamping on accepted==1,
-    // and flooring `step_ms >= 1.0` with drift toward `9.0 ms`).
+    const conf = [_]f32{ logit(0.75), logit(0.55), logit(0.55), logit(0.55), logit(0.55) };
     inline for (comptime std.meta.tags(registry.Tag)) |arch_tag| {
-        const has_block_drafter = comptime blk: {
+        const uses_rounds = comptime blk: {
             const Mod = registry.Mod(arch_tag);
             if (!@hasDecl(Mod, "spec_traits")) break :blk false;
-            for (Mod.spec_traits.kinds) |k| {
-                if (k.blockDrafter()) break :blk true;
-            }
-            break :blk false;
+            const st = Mod.spec_traits;
+            const hk = st.head_kind orelse break :blk false;
+            break :blk hk.blockDrafter() or st.uses_drafter_rounds;
         };
-        if (comptime has_block_drafter) {
+        if (comptime uses_rounds) {
             var xfm: Trunk = undefined;
             xfm.arch = arch_tag;
             xfm.arch_state = .{};
-            xfm.config = .{ .expert_resident = true };
-            const priors = drafter_arch.soloCostPriors(&xfm);
-            try testing.expect(priors != null);
 
-            var p = drafter_rows.Policy.initWithPriors(.{}, 5, priors);
-            const conf = [_]f32{ logit(0.75), logit(0.55), logit(0.55), logit(0.55), logit(0.55) };
-            p.observePlain(12.4);
-            const tail_before = p.calib_tail.seen;
-            for (0..3) |_| p.observeRound(&conf, 4, 1, 1.5, 13.9);
-            try testing.expectEqual(@as(?u32, null), p.draftLimit());
-            try testing.expect(!std.mem.eql(f32, &tail_before, &p.calib_tail.seen));
+            xfm.config = .{ .expert_resident = true };
+            const priors = drafter_arch.soloCostPriors(&xfm) orelse return error.MissingResidentSoloPriors;
+            try testing.expect(priors.step_ms < 5.0);
+
+            var res = drafter_rows.Policy.initWithPriors(.{}, 5, priors);
+            res.observePlain(priors.plain_ms);
+            const res_tail_before = res.calib_tail.seen;
+            for (0..3) |_| res.observeRound(&conf, 4, 1, 1.5, priors.plain_ms + 1.5);
+            try testing.expectEqual(@as(?u32, null), res.draftLimit());
+            try testing.expect(!std.mem.eql(f32, &res_tail_before, &res.calib_tail.seen));
+
+            xfm.config = .{ .expert_resident = false };
+            try testing.expectEqual(@as(?drafter_rows.CostPriors, null), drafter_arch.soloCostPriors(&xfm));
+
+            var streamed = drafter_rows.Policy.initWithPriors(.{}, 5, null);
+            const str_tail_before = streamed.calib_tail.seen;
+            for (0..3) |_| streamed.observeRound(&conf, 4, 1, 6.0, 55.0);
+            try testing.expect(streamed.draftLimit() != null);
+            try testing.expectEqualSlices(f32, &str_tail_before, &streamed.calib_tail.seen);
         }
     }
 }

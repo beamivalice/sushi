@@ -155,7 +155,7 @@ pub const Drafter = struct {
         };
     }
 
-    /// One batched head-forward step for `caches.len` requests (`<= 32`), populating `outs[0..caches.len]`.
+    /// One batched head-forward step for `caches.len` requests (`<= trunk.MAX_BATCH_ROWS`), populating `outs[0..caches.len]`.
     pub fn forwardBatchedStep(
         self: Drafter,
         target: *Trunk,
@@ -547,22 +547,30 @@ test "each arch's drafter kind is its own and names its own drafter, and only th
     }
 }
 
-test "hunt repro: PR #861 Drafter.forwardBatchedStep still hardcodes [32] arch_caches despite MAX_BATCH_ROWS=64" {
+test "Drafter.forwardBatchedStep admits MAX_BATCH_ROWS caches and rejects wider batches" {
     inline for (comptime std.meta.tags(registry.Tag)) |arch_tag| {
         if (comptime specOfTag(arch_tag).forward_batched_step != null) {
             var xfm: Trunk = undefined;
             xfm.arch_state = .{};
             const d = Drafter.of(@tagName(arch_tag), &xfm);
-            const N = trunk.MAX_BATCH_ROWS; // 64
-            var dummy_cache: Drafter.Cache = undefined;
+            const N = trunk.MAX_BATCH_ROWS;
+            const ArchCache = SpecType(@tagName(arch_tag)).Cache;
+            var payload: ArchCache = undefined;
+            if (comptime @hasField(ArchCache, "t")) payload.t = &xfm;
+            const dummy_cache = Drafter.Cache.of(@tagName(arch_tag), payload);
             var caches: [N]*const Drafter.Cache = @splat(&dummy_cache);
             var rows: [N]spec_types.MtpBatchRowView = undefined;
             var outs: [N]mtp_mod.StepOut = undefined;
-            // With `rows.len == 0` mismatch, a 64-capable dispatcher reaches the arch's `forwardBatchedStep` ->
-            // `error.MtpBatchLengthMismatch`; instead `arch/drafter.zig:172` rejects N=64 up front with
-            // `error.MtpBatchTooWide` because `arch_caches` is still `[32]`!
-            const err = d.forwardBatchedStep(&xfm, &caches, rows[0..0], 0, 1, .none, outs[0..0]);
-            try std.testing.expectError(error.MtpBatchLengthMismatch, err);
+            // With `rows.len == 0`, an admitted `N = MAX_BATCH_ROWS` batch reaches the arch step's length check.
+            try std.testing.expectError(
+                error.MtpBatchLengthMismatch,
+                d.forwardBatchedStep(&xfm, &caches, rows[0..0], 0, 1, .none, outs[0..0]),
+            );
+            var too_wide: [N + 1]*const Drafter.Cache = @splat(&dummy_cache);
+            try std.testing.expectError(
+                error.MtpBatchTooWide,
+                d.forwardBatchedStep(&xfm, &too_wide, rows[0..0], 0, 1, .none, outs[0..0]),
+            );
         }
     }
 }

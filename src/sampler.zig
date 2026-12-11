@@ -558,17 +558,21 @@ pub fn shortlistProposalRows(
     draws: []const SamplingParams,
     s: mlx.mlx_stream,
 ) !struct {
-    ids: [32]mlx.mlx_array,
-    qs: [32]mlx.mlx_array,
+    ids: [trunk.MAX_BATCH_ROWS]mlx.mlx_array,
+    qs: [trunk.MAX_BATCH_ROWS]mlx.mlx_array,
 } {
     const K = rows.len;
-    std.debug.assert(K > 0 and K <= 32);
+    if (K == 0 or K > trunk.MAX_BATCH_ROWS or draws.len != K) return error.BatchTooWide;
     const n = mlx.getShape(shortlists[rows[0]].exact)[mlx.getShape(shortlists[rows[0]].exact).len - 1];
 
     // [K, 32] f32, for the same reason as the single-row proposal.
     var block = mlx.mlx_array_new();
+    var block_owned = true;
+    errdefer if (block_owned) {
+        _ = mlx.mlx_array_free(block);
+    };
     {
-        var parts: [32]mlx.mlx_array = @splat(.{ .ctx = null });
+        var parts: [trunk.MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{ .ctx = null });
         defer for (parts[0..K]) |a| {
             if (a.ctx != null) _ = mlx.mlx_array_free(a);
         };
@@ -581,12 +585,12 @@ pub fn shortlistProposalRows(
         var cat = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(cat);
         try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 0, s));
-        errdefer _ = mlx.mlx_array_free(block);
         try mlx.check(mlx.mlx_astype(&block, cat, .float32, s));
     }
     // The suppress mask already applied to the coarse readout.
     var draft = sampling;
     draft.suppress_mask = null;
+    block_owned = false; // `filteredProbsRows` takes ownership of `block`.
     const q_block = try filteredProbsRows(block, draft, s);
     defer _ = mlx.mlx_array_free(q_block);
 
@@ -600,8 +604,8 @@ pub fn shortlistProposalRows(
         picks = try drawRowsEach(logq, draws, s);
     }
 
-    var ids: [32]mlx.mlx_array = @splat(.{ .ctx = null });
-    var qs: [32]mlx.mlx_array = @splat(.{ .ctx = null });
+    var ids: [trunk.MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{ .ctx = null });
+    var qs: [trunk.MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{ .ctx = null });
     var done: usize = 0;
     errdefer for (0..done) |j| {
         if (ids[j].ctx != null) _ = mlx.mlx_array_free(ids[j]);
@@ -1221,7 +1225,29 @@ fn rowKeys(params: []const SamplingParams, keys: *[sampler_draw.max_rows][2]u32)
 fn drawRowsEach(logp2d: mlx.mlx_array, draws: []const SamplingParams, s: mlx.mlx_stream) !mlx.mlx_array {
     if (mlx.engine.isStream(s)) {
         var keys: [sampler_draw.max_rows][2]u32 = undefined;
-        return sampler_draw.rows(logp2d, 1.0, 1.0, 0, 0, try rowKeys(draws, &keys), s);
+        if (draws.len <= sampler_draw.max_rows) {
+            return sampler_draw.rows(logp2d, 1.0, 1.0, 0, 0, try rowKeys(draws, &keys), s);
+        }
+        const sh = mlx.getShape(logp2d);
+        if (sh.len != 2 or sh[0] != @as(c_int, @intCast(draws.len))) return error.SamplerDrawUnsupported;
+        const max_chunks = (trunk.MAX_BATCH_ROWS + sampler_draw.max_rows - 1) / sampler_draw.max_rows;
+        var chunks: [max_chunks]mlx.mlx_array = @splat(.{ .ctx = null });
+        var n_chunks: usize = 0;
+        defer for (chunks[0..n_chunks]) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        var off: usize = 0;
+        while (off < draws.len) {
+            if (n_chunks >= chunks.len) return error.SamplerDrawUnsupported;
+            const len = @min(sampler_draw.max_rows, draws.len - off);
+            var slice = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(slice);
+            try mlx.check(mlx.mlx_slice(&slice, logp2d, &[_]c_int{ @intCast(off), 0 }, 2, &[_]c_int{ @intCast(off + len), sh[1] }, 2, &[_]c_int{ 1, 1 }, 2, s));
+            chunks[n_chunks] = try sampler_draw.rows(slice, 1.0, 1.0, 0, 0, try rowKeys(draws[off..][0..len], &keys), s);
+            n_chunks += 1;
+            off += len;
+        }
+        return concatLogitRows(chunks[0..n_chunks], s);
     }
     var sampled = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(sampled);
