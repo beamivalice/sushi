@@ -2579,11 +2579,11 @@ pub const MappedSlice = []align(std.heap.page_size_min) const u8;
 /// Read-only `mmap` is available on macOS and Linux; elsewhere gathers stay on `pread`.
 pub const mmap_supported = builtin.os.tag == .macos or builtin.os.tag == .linux;
 
-/// `DSV41_ENGRAM_WARM` overrides the page-cache arm: `0` disables it, `1` forces it (tests).
+/// `SUSHI_ENGRAM_WARM` overrides the page-cache arm: `0` disables it, `1` forces it (tests).
 pub var engram_warm_override: ?bool = null;
 
 pub fn envEngramWarmOverride() ?bool {
-    const raw = std.c.getenv("DSV41_ENGRAM_WARM") orelse return null;
+    const raw = std.c.getenv("SUSHI_ENGRAM_WARM") orelse return null;
     return parseEnvBool(std.mem.span(raw));
 }
 
@@ -2596,7 +2596,7 @@ pub fn pageCacheEligibleWithEnv(free_bytes: u64, table_bytes: u64, override: ?bo
     return free_bytes > table_bytes +| WARM_HEADROOM_BYTES;
 }
 
-/// The guard with the process override (`DSV41_ENGRAM_WARM` / test seam) applied.
+/// The guard with the process override (`SUSHI_ENGRAM_WARM` / test seam) applied.
 pub fn pageCacheEligible(free_bytes: u64, table_bytes: u64) bool {
     const override = if (comptime builtin.is_test) engram_warm_override else envEngramWarmOverride();
     if (comptime builtin.is_test) {
@@ -4287,7 +4287,7 @@ test "engram_store page-cache guard: only a host with table + 32 GiB free keeps 
     // An empty table never warms, whatever the host has free or whatever override asks.
     try std.testing.expect(!pageCacheEligibleWithEnv(128 * gib, 0, null));
     try std.testing.expect(!pageCacheEligibleWithEnv(128 * gib, 0, true));
-    // The DSV41_ENGRAM_WARM override wins in both directions for non-empty tables.
+    // The SUSHI_ENGRAM_WARM override wins in both directions for non-empty tables.
     try std.testing.expect(pageCacheEligibleWithEnv(0, table, true));
     try std.testing.expect(!pageCacheEligibleWithEnv(128 * gib, table, false));
     // Env parsing: 0/off disables, 1 forces, junk is not an override.
@@ -4311,11 +4311,11 @@ test "engram_store page-cache guard: test seam override wins over the budget gua
 }
 
 test "engram_store mappedSlice: u128 overflow-safe bounds and OOB nulls" {
-    const backing = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const backing align(std.heap.page_size_min) = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
     const map: MappedSlice = backing[0..];
     // In-bounds slice.
     try std.testing.expectEqualSlices(u8, &.{ 3, 4 }, mappedSlice(map, 2, 0, 2).?);
-    try std.testing.expectEqualSlices(u8, &.{ 5, 6, 7, 8 }, mappedSlice(map, 4, 1, 4).?);
+    try std.testing.expectEqualSlices(u8, &.{ 5, 6, 7, 8 }, mappedSlice(map, 0, 1, 4).?);
     // Exact-fit at the end is allowed; one past is not.
     try std.testing.expect(mappedSlice(map, 6, 0, 2) != null);
     try std.testing.expect(mappedSlice(map, 7, 0, 2) == null);
@@ -4345,8 +4345,10 @@ test "engram_store runMapGather: parallel mapped gather is bit-identical to seri
     try td.dir.writeFile(io, .{ .sub_path = "table.bin", .data = file });
     var pbuf: [std.fs.max_path_bytes]u8 = undefined;
     const root_len = try td.dir.realPath(io, &pbuf);
-    const path = try std.fmt.bufPrint(&pbuf, "{s}/table.bin", .{pbuf[0..root_len]});
-    const fd = try openUncachedFd(path[0..path.len :0]);
+    var pbuf2: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = try std.fmt.bufPrint(&pbuf2, "{s}/table.bin", .{pbuf[0..root_len]});
+    pbuf2[path.len] = 0;
+    const fd = try openUncachedFd(pbuf2[0..path.len :0]);
     defer _ = std.c.close(fd);
     const map = tryMmap(fd, file.len) orelse return error.SkipZigTest;
     defer std.posix.munmap(map);
@@ -4381,7 +4383,7 @@ test "engram_store runMapGather: parallel mapped gather is bit-identical to seri
 
     // Serial reference straight off the map (also the definition of correctness).
     for (ids, 0..) |id, i| {
-        try std.testing.expect(ctx.copy(&ctx, id, want[i * (wl + sl) ..][0.. wl + sl]));
+        try std.testing.expect(Ctx.copy(&ctx, id, want[i * (wl + sl) ..][0.. wl + sl]));
     }
 
     const pool = try ReadPool.create(a);
@@ -4406,5 +4408,5 @@ test "engram_store runMapGather: parallel mapped gather is bit-identical to seri
         .copy_row = Ctx.copy,
     };
     try std.testing.expect(!runMapGather(pool, &bad_gather));
-    try std.testing.expect(!ctx.copy(&ctx, std.math.maxInt(u64), got[0.. wl + sl]));
+    try std.testing.expect(!Ctx.copy(&ctx, std.math.maxInt(u64), got[0.. wl + sl]));
 }

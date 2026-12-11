@@ -4877,7 +4877,7 @@ test "engram Table page-cache arm: zero-syscall mmap gather is bit-identical to 
         try testing.expect(!t.isMapped());
     }
 
-    // 2. DSV41_ENGRAM_WARM=1 forces the mapped arm even on a tiny "host".
+    // 2. SUSHI_ENGRAM_WARM=1 forces the mapped arm even on a tiny "host".
     Hook.enabled_true = 0;
     Hook.enabled_false = 0;
     engram_store.engram_warm_override = true;
