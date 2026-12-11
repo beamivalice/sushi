@@ -140,6 +140,15 @@ pub fn packedGroupLeadModel(slots: []const *Slot) ?*const @import("../model_regi
     return null;
 }
 
+pub fn forwardPrefillRows(
+    xfm: *Trunk,
+    token_rows: []const mlx.mlx_array,
+    ctxs: []const *ForwardCtx,
+    rows: []const *@import("../model_handle.zig").PrefilledRow,
+) !void {
+    return qwen4_forward.forwardQwen4PrefillRows(xfm, token_rows, ctxs, rows);
+}
+
 const arm_padded: u8 = 0;
 const arm_rows: u8 = 1;
 

@@ -164,6 +164,14 @@ pub const PrefilledRow = struct {
             if (span.all.ctx == null) return error.PrefilledSpanMismatch;
             try mlx.check(mlx.mlx_array_set(target, span.all));
         }
+        if (span.last.ctx != null) {
+            _ = mlx.mlx_array_free(span.last);
+            span.last = .{ .ctx = null };
+        }
+        if (span.all.ctx != null) {
+            _ = mlx.mlx_array_free(span.all);
+            span.all = .{ .ctx = null };
+        }
         const out = span.logits;
         span.logits = .{ .ctx = null };
         return out;

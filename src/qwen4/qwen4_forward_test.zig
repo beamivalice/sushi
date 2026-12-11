@@ -3800,11 +3800,11 @@ test "packed prefill: three prompts forward jointly identical (logits, hiddens, 
             sl.* = try Qwen4TestSlot.init(alloc, Qwen4LadderRig.LAYERS);
             try rig.prefill(sl.*, p);
         }
-        defer for (&solo) |*sl| sl.deinit(alloc);
+        defer for (solo) |sl| sl.deinit(alloc);
         // Packed arm: one joint forward over the three prompts' token rows.
         var packed_slots: [prompts.len]*Qwen4TestSlot = undefined;
         for (&packed_slots) |*sl| sl.* = try Qwen4TestSlot.init(alloc, Qwen4LadderRig.LAYERS);
-        defer for (&packed_slots) |*sl| sl.deinit(alloc);
+        defer for (packed_slots) |sl| sl.deinit(alloc);
         var token_rows: [prompts.len]mlx.mlx_array = undefined;
         var ctxs: [prompts.len]*ForwardCtx = undefined;
         var rows: [prompts.len]@import("../model_handle.zig").PrefilledRow = @splat(.{});

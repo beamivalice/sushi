@@ -108,6 +108,22 @@ pub fn packedGroupLeadModel(slots: []const *Slot) ?*const model_registry.LoadedM
     };
 }
 
+/// Packed multi-prompt prefill dispatch routed through the model's arch.
+pub fn forwardPrefillRows(
+    xfm: *Trunk,
+    token_rows: []const mlx.mlx_array,
+    ctxs: []const *ForwardCtx,
+    rows: []const *@import("../model_handle.zig").PrefilledRow,
+) !void {
+    const tag = tagOfModel(xfm) orelse return error.PackedPrefillUnsupported;
+    return switch (tag) {
+        inline else => |t| if (comptime has(t, "forwardPrefillRows"))
+            S(t).forwardPrefillRows(xfm, token_rows, ctxs, rows)
+        else
+            error.PackedPrefillUnsupported,
+    };
+}
+
 fn tagOfModel(xfm: *const Trunk) ?Tag {
     return tagOfConfig(&xfm.config);
 }
