@@ -2615,6 +2615,9 @@ pub fn initEngramWithPreload(lc: *LoadCtx, w: *model_weights.Weights, dir_path: 
         engrams[i] = .{ .layer = l, .wkv = wkv, .qk = prod, .table = table };
         opened = i + 1;
     }
+    // Flush staged evals while `temps` still hold `qw`/`kw` alive so MLX allocates `e.qk` fresh rather than donating,
+    // and so `status.getAvailableMemBytes()` reflects post-load resident memory before the page-cache headroom gate.
+    if (lc.init_batch) |batch| try batch.flush();
     // Headroom-gated OS page-cache + zero-syscall read-only mmap arm (mirroring Qwen4 #849/#855):
     // activate ONLY when post-load headroom fits the sum of ALL Engram tables plus WARM_HEADROOM_BYTES
     // (32 GiB), keeping 256 GB full-resident DS4.1 safely on F_NOCACHE=1 + RowCache.
@@ -2649,11 +2652,9 @@ pub fn initEngramWithPreload(lc: *LoadCtx, w: *model_weights.Weights, dir_path: 
         @as(f64, @floatFromInt(row_cache_bytes)) / 1e6,
         if (tables_with_resident_scales == e.n and e.n > 0) "RAM-resident" else if (tables_with_resident_scales > 0) "partial-RAM" else "disk",
         @as(f64, @floatFromInt(scales_resident_bytes)) / 1e9,
-        if (mapped_tables == e.n and e.n > 0) "mmap+page_cache" else "F_NOCACHE=1",
+        if (mapped_tables == e.n and e.n > 0) "mmap+page_cache" else if (mapped_tables > 0) "partial-mmap" else "F_NOCACHE=1",
         engram_core.maxParThreads(),
     });
-    // Flush staged evals while `temps` still hold `qw`/`kw` alive so MLX allocates `e.qk` fresh rather than donating.
-    if (lc.init_batch) |batch| try batch.flush();
     lc.token_map.* = token_map;
     lc.hash.* = hash;
     lc.engram_pool.* = engram_pool;

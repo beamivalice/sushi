@@ -728,11 +728,9 @@ pub const Table = struct {
         self.page_cache = false;
         if (was_mapped and self.cache == null and self.had_cache) {
             if (self.row_cache_gpa) |gpa| {
-                const rows = @min(self.row_cache_cap_rows, self.rows);
-                if (rows > 0) {
-                    if (RowCache.bytesFor(rows, self.head_dim, self.cache_sdim) > 0) {
-                        self.cache = RowCache.create(gpa, rows, self.head_dim, self.cache_sdim) catch null;
-                    }
+                const rows = self.row_cache_cap_rows;
+                if (rows > 0 and RowCache.bytesFor(rows, self.w_row, self.cache_sdim) > 0) {
+                    self.cache = RowCache.create(gpa, rows, self.w_row, self.cache_sdim) catch null;
                 }
             }
         }
@@ -829,8 +827,10 @@ pub const Table = struct {
             sb.release();
             self.scales_buf = null;
         }
-        _ = std.c.close(self.fd);
-        self.fd = -1;
+        if (self.fd >= 0) {
+            _ = std.c.close(self.fd);
+            self.fd = -1;
+        }
     }
 
     /// `dtype` is the position of the stored dtype among the ones `locate` was offered.
@@ -1359,6 +1359,7 @@ pub const Table = struct {
             .mapped = mapped,
         };
         if (n == 0) return;
+        if (mapped != null) return job.readRange(0, n, engram_store.mapChunkCount(n));
         const disk_scales = sdim > 0 and scales_buf == null;
         if (n >= WIDE_READ_ROWS and builtin.os.tag.isDarwin()) return job.readWide(n, expert_io.processDiskBytesRead);
         return job.readRange(0, n, readPartsFor(n, disk_scales));
@@ -4864,14 +4865,15 @@ test "engram Table page-cache arm: zero-syscall mmap gather is bit-identical to 
 
     // 1. Tight RAM: F_NOCACHE + pread + RowCache (never warms on a 256 GB full-resident host).
     engram_store.engram_warm_override = null;
-    status.available_mem_override = 200 * (@as(u64, 1) << 30);
+    status.available_mem_override = 20 * (@as(u64, 1) << 30);
     {
         var t = try Table.open(testing.allocator, dir, layer1, 4, 64);
         defer t.close();
         const bytes = t.tableBytes();
         try testing.expectEqual(@as(u64, 4 * 64 + 4 * 2), bytes);
-        engram_store.setFdNoCache(t.fd, false);
         try testing.expect(!engram_store.pageCacheEligible(status.available_mem_override.?, bytes));
+        // Full-resident DS4.1 on 256 GB (~40 GiB free, ~20 GiB total Engram tables) also stays off page cache.
+        try testing.expect(!engram_store.pageCacheEligible(40 * (@as(u64, 1) << 30), 20 * (@as(u64, 1) << 30)));
         try testing.expect(!t.page_cache);
         t.startWarm();
         try testing.expect(t.warm_thread == null);
