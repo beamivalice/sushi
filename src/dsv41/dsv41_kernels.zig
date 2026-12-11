@@ -6646,6 +6646,57 @@ pub const HC_RMS_SPLIT_SOURCE: [:0]const u8 =
 pub const HC_MIX_COLLAPSE_NAX_SOURCE: [:0]const u8 = hcMixCollapseNaxSource(false);
 pub const HC_EXPAND_MIX_COLLAPSE_NAX_SOURCE: [:0]const u8 = hcMixCollapseNaxSource(true);
 
+/// Port of the Qwen4 `#854` fused up+mix prefill epilogue to the dsv41 mHC pre-stage: the wide NAX
+/// `hcMix + hcCollapse` kernel with `hcRmsSplit` fused into its epilogue in one launch — the mix/collapse
+/// threadgroup already holds every row it touches, so after its barrier the same threads rms-scale
+/// `h_tmp -> h_out` and the simdgroups split `z` into `pre/post/comb` (Sinkhorn `HC_SPLIT_BODY`), never
+/// bouncing `z`, `h_tmp`, `inv_h` through DRAM. Plain arm only (`ex == null`, the per-layer attention
+/// pre-stage every prefill block runs at `hc_mult = 4, D = 5120`).
+const HC_PRE_ALL_EPILOGUE: [:0]const u8 =
+    \\{
+    \\#pragma clang fp contract(off)
+    \\threadgroup_barrier(metal::mem_flags::mem_device);
+    \\constexpr int HC = 4;
+    \\for (int idx = int(tid); idx < 16 * (D / 8); idx += NSG * 32) {
+    \\  const int r = idx / (D / 8);
+    \\  const int l = l0 + r;
+    \\  if (l >= L) break;
+    \\  const int d = (idx % (D / 8)) * 8;
+    \\  const float inv = inv_h[l];
+    \\  const size_t h_off = size_t(l) * D + d;
+    \\  const uint4 hq = dsv41_ld_u4(h_tmp + h_off);
+    \\  const uint4 wq = dsv41_ld_u4(w + d);
+    \\  const uint hw[4] = { hq.x, hq.y, hq.z, hq.w };
+    \\  const uint ww[4] = { wq.x, wq.y, wq.z, wq.w };
+    \\  uint ow[4];
+    \\  #pragma clang loop unroll(full)
+    \\  for (int p = 0; p < 4; ++p) {
+    \\    const float a = as_type<float>(hw[p] << 16), bv = as_type<float>(hw[p] & 0xffff0000u);
+    \\    const float wa = as_type<float>(ww[p] << 16), wb = as_type<float>(ww[p] & 0xffff0000u);
+    \\    const bfloat oa = bfloat(wa) * bfloat(a * inv);
+    \\    const bfloat ob = bfloat(wb) * bfloat(bv * inv);
+    \\    ow[p] = uint(as_type<ushort>(oa)) | (uint(as_type<ushort>(ob)) << 16);
+    \\  }
+    \\  *(device uint4*)(h_out + h_off) = uint4(ow[0], ow[1], ow[2], ow[3]);
+    \\}
+    \\for (int rr = int(sg); rr < 16; rr += NSG) {
+    \\  const int l = l0 + rr;
+    \\  if (l >= L) break;
+    \\  const device float* zr = z + size_t(l) * MIX;
+    \\  #define HC_SPLIT_PRE(i, v) pre[size_t(l) * 4 + (i)] = (v)
+    \\  #define HC_SPLIT_POST(i, v) post[size_t(l) * 4 + (i)] = (v)
+    \\  #define HC_SPLIT_COMB(i, v) comb[size_t(l) * 16 + (i)] = (v)
+    ++ "\n" ++ hck.HC_SPLIT_BODY ++ "\n" ++
+    \\  #undef HC_SPLIT_PRE
+    \\  #undef HC_SPLIT_POST
+    \\  #undef HC_SPLIT_COMB
+    \\}
+    \\}
+;
+
+/// `hcMixCollapseNaxSource(false)` plus the rms/split epilogue: one launch for the whole plain pre-stage.
+pub const HC_PRE_ALL_NAX_SOURCE: [:0]const u8 = hcMixCollapseNaxSource(false) ++ "\n" ++ HC_PRE_ALL_EPILOGUE;
+
 var hc_fn_split_def = Def{
     .name = "dsv41_hc_fn_split",
     .ins = &.{"fn"},
@@ -6676,6 +6727,14 @@ var hc_expand_mix_collapse_nax_def = Def{
     .ins = &.{ "x", "y", "spost", "scomb", "fnp", "scale", "base", "eps", "cpre" },
     .outs = &.{ "z", "h_tmp", "inv_h", "x1_out" },
     .source = HC_EXPAND_MIX_COLLAPSE_NAX_SOURCE,
+    .header = HC_PRE_NAX_HEADER,
+};
+
+var hc_pre_all_nax_def = Def{
+    .name = "dsv41_hc_pre_all_nax",
+    .ins = &.{ "x", "fnp", "scale", "base", "eps", "cpre", "w" },
+    .outs = &.{ "z", "h_tmp", "inv_h", "pre", "post", "comb", "h_out" },
+    .source = HC_PRE_ALL_NAX_SOURCE,
     .header = HC_PRE_NAX_HEADER,
 };
 
@@ -6761,12 +6820,59 @@ fn hcRmsSplit(sc: *Scope, mix: A, col: A, rss: A, norm_w: A, eps: A, L: usize, D
     return rso;
 }
 
+/// Whether the fused one-launch pre-stage (`dsv41_hc_pre_all_nax`: mix+collapse+rms+split in one kernel, the
+/// `#854` up+mix epilogue port) serves: the NAX OS gate, the runtime catalog (metallib or JIT), and `hcFastOn`.
+pub fn hcPreAllNaxReady(iters: usize) bool {
+    if (!hcFastOn() or !nax_gate.verifyQmmNaxAvailable() or !nax_gate.qsaNaxOsOk()) return false;
+    const catalog = @import("../metallib_catalog.zig");
+    var r: catalog.Resolved = undefined;
+    if (!catalog.resolve("dsv41_hc_fn_split", &.{.{ .name = "fn", .dtype = .float32 }}, &.{.float16}, &.{}, &r)) return false;
+    return catalog.resolve(
+        "dsv41_hc_pre_all_nax",
+        &.{
+            .{ .name = "x", .dtype = .bfloat16 },
+            .{ .name = "fnp", .dtype = .float16 },
+            .{ .name = "scale", .dtype = .float32 },
+            .{ .name = "base", .dtype = .float32 },
+            .{ .name = "eps", .dtype = .float32 },
+            .{ .name = "cpre", .dtype = .float32 },
+            .{ .name = "w", .dtype = .bfloat16 },
+        },
+        &.{ .float32, .bfloat16, .float32, .float32, .float32, .float32, .bfloat16 },
+        &.{.{ .name = "ITERS", .value = .{ .int = @intCast(iters) } }},
+        &r,
+    );
+}
+
+/// Fused wide NAX `hcMix + hcCollapse + rms + hcSplit` in ONE launch (plain arm, `ex == null`).
+pub fn hcPreAllNax(sc: *Scope, x: A, cpre: A, norm_w: A, hw: HcWeights, iters: usize, eps: A) !HcPreWideOut {
+    const L = dim(x, 0);
+    const D = dim(x, 2);
+    var sub = sc.child();
+    defer sub.deinit();
+    const fns = try hcFnSplit(&sub, hw.fn_w);
+    var o: [7]A = undefined;
+    try launch(&sub, &hc_pre_all_nax_def, &.{ x, fns, hw.scale, hw.base, eps, cpre, norm_w }, &.{
+        .{ .shape = &.{ ci(L), 24 }, .dt = .float32 },
+        .{ .shape = &.{ ci(L), ci(D) }, .dt = .bfloat16 },
+        .{ .shape = &.{ci(L)}, .dt = .float32 },
+        .{ .shape = &.{ ci(L), 4 }, .dt = .float32 },
+        .{ .shape = &.{ ci(L), 4 }, .dt = .float32 },
+        .{ .shape = &.{ ci(L), 4, 4 }, .dt = .float32 },
+        .{ .shape = &.{ ci(L), ci(D) }, .dt = .bfloat16 },
+    }, .{ ((L + 15) / 16) * 256, 1, 1 }, .{ 256, 1, 1 }, &.{.{ .name = "ITERS", .v = ci(iters) }}, &.{}, &o);
+    return .{ .h = try sc.share(o[6]), .sp = .{ .pre = try sc.share(o[3]), .post = try sc.share(o[4]), .comb = try sc.share(o[5]) }, .x1 = x };
+}
+
 /// Fused wide NAX `hcMix + hcCollapse + rmsSplit` (no expand, `ex == null`).
 /// Runs `hcFnSplit` and the pre-RMS mix/collapse in a child scope so `fns`, `mix`, `col`, and `rss`
 /// are released immediately after `hcRmsSplit` instead of staying pinned across attention and MoE.
+/// Where the fused one-launch pre-stage (`hcPreAllNaxReady`) serves — the prefill widths — it runs instead,
+/// so `z`, `h_tmp` and `inv_h` never round-trip through DRAM.
 pub fn hcPreNax(sc: *Scope, x: A, cpre: A, norm_w: A, hw: HcWeights, iters: usize, eps: A) !HcPreWideOut {
     const L = dim(x, 0);
     const D = dim(x, 2);
+    if (iters >= 1 and hcPreAllNaxReady(iters)) return hcPreAllNax(sc, x, cpre, norm_w, hw, iters, eps);
     var sub = sc.child();
     defer sub.deinit();
     const fns = try hcFnSplit(&sub, hw.fn_w);
