@@ -926,6 +926,48 @@ fn writeMemoryReportFields(w: *std.Io.Writer, report: MemoryReport) !void {
     });
 }
 
+fn writeMassBucketFields(w: *std.Io.Writer, b: fixture_mod.MassBuckets) !void {
+    try w.print("\"confident_positions\": {d}, \"confident_mean_kld\": {d}, \"confident_mean_top1\": {d}, \"confident_mean_nll\": {d}, \"confident_worst_kld\": {d}, ", .{
+        b.confident.positions,
+        b.confident.meanKld(),
+        b.confident.meanTop1(),
+        b.confident.meanNll(),
+        b.confident.worst_kld,
+    });
+    try w.print("\"uncertain_positions\": {d}, \"uncertain_mean_kld\": {d}, \"uncertain_mean_top1\": {d}, \"uncertain_mean_nll\": {d}, \"uncertain_worst_kld\": {d}, \"worst_kld\": {d}", .{
+        b.uncertain.positions,
+        b.uncertain.meanKld(),
+        b.uncertain.meanTop1(),
+        b.uncertain.meanNll(),
+        b.uncertain.worst_kld,
+        b.worstKld(),
+    });
+}
+
+fn writeMassBucketLine(w: *std.Io.Writer, label: []const u8, b: fixture_mod.MassBuckets) !void {
+    try w.print("[kld] {s}: teacher top-{d} mass >= {d:.3} confident={d} KLD={d:.9} top1={d:.6} NLL={d:.9} uncertain={d} KLD={d:.9} top1={d:.6} NLL={d:.9} worst_kld={d:.9}\n", .{
+        label,
+        fixture_mod.TOP_MASS_K,
+        fixture_mod.CONFIDENT_MASS,
+        b.confident.positions,
+        b.confident.meanKld(),
+        b.confident.meanTop1(),
+        b.confident.meanNll(),
+        b.uncertain.positions,
+        b.uncertain.meanKld(),
+        b.uncertain.meanTop1(),
+        b.uncertain.meanNll(),
+        b.worstKld(),
+    });
+}
+
+fn printMassBuckets(allocator: std.mem.Allocator, out: *Out, label: []const u8, b: fixture_mod.MassBuckets) !void {
+    var line: std.Io.Writer.Allocating = .init(allocator);
+    defer line.deinit();
+    try writeMassBucketLine(&line.writer, label, b);
+    if (!out.silent) fixture_mod.writeAllFd(1, line.written()) catch {};
+}
+
 pub const CompareSummary = struct {
     prompts: usize,
     positions: usize,
@@ -981,6 +1023,7 @@ pub fn runCompareSummary(io: std.Io, allocator: std.mem.Allocator, l: *Loaded, o
     var total_nll: f64 = 0;
     var total_top1: usize = 0;
     var total_positions: usize = 0;
+    var buckets: fixture_mod.MassBuckets = .{};
 
     out.print("{s:<48} {s:>14} {s:>10} {s:>14}\n", .{ "prompt", "KLD", "top1", "NLL" });
     for (base.prompts[0..count]) |fp| {
@@ -1029,6 +1072,7 @@ pub fn runCompareSummary(io: std.Io, allocator: std.mem.Allocator, l: *Loaded, o
             }
             try readLastRow(&l.xfm, logits, model_row);
             const score = try fixture_mod.scoreRow(teacher_row, model_row, token);
+            buckets.add(score);
             prompt_kld += score.kld;
             prompt_nll += score.nll;
             prompt_cosine_similarity += score.cosine_similarity;
@@ -1131,6 +1175,7 @@ pub fn runCompareSummary(io: std.Io, allocator: std.mem.Allocator, l: *Loaded, o
         scores.items.len,
         total_positions,
     });
+    try printMassBuckets(allocator, out, opts.label, buckets);
 
     if (opts.json_out.len > 0) {
         var f = try std.Io.Dir.cwd().createFile(io, opts.json_out, .{});
@@ -1174,6 +1219,8 @@ pub fn runCompareSummary(io: std.Io, allocator: std.mem.Allocator, l: *Loaded, o
             worst_cosine_loss_eos,
             total_positions_eos,
         });
+        try w.writeAll(",\n  ");
+        try writeMassBucketFields(w, buckets);
         try w.writeAll(",\n  \"prompts\": [\n");
         for (scores.items, 0..) |s, i| {
             try w.writeAll("    {\"id\": ");
@@ -1595,6 +1642,41 @@ test "kld: --help states the wired margin range its parser takes" {
     _ = try bills_machine.parseWiredMarginGib(std.fmt.comptimePrint("{d}", .{lo}));
     _ = try bills_machine.parseWiredMarginGib(std.fmt.comptimePrint("{d}", .{hi}));
     try testing.expectError(error.InvalidWiredMargin, bills_machine.parseWiredMarginGib(std.fmt.comptimePrint("{d}", .{hi + 1})));
+}
+
+const sample_buckets: fixture_mod.MassBuckets = .{
+    .confident = .{ .positions = 4, .top1 = 3, .kld_sum = 1.0, .nll_sum = 3.0, .worst_kld = 0.5 },
+    .uncertain = .{ .positions = 2, .top1 = 1, .kld_sum = 3.0, .nll_sum = 5.0, .worst_kld = 2.5 },
+};
+
+test "kld: compare JSON adds the teacher-mass bucket fields without touching the existing ones" {
+    var buf: [1024]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try writeMassBucketFields(&w, sample_buckets);
+    try testing.expectEqualStrings(
+        "\"confident_positions\": 4, \"confident_mean_kld\": 0.25, \"confident_mean_top1\": 0.75, \"confident_mean_nll\": 0.75, \"confident_worst_kld\": 0.5, " ++
+            "\"uncertain_positions\": 2, \"uncertain_mean_kld\": 1.5, \"uncertain_mean_top1\": 0.5, \"uncertain_mean_nll\": 2.5, \"uncertain_worst_kld\": 2.5, \"worst_kld\": 2.5",
+        w.buffered(),
+    );
+}
+
+test "kld: the teacher-mass summary line names both buckets and the worst row, apart from the mean KLD lines" {
+    var buf: [1024]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try writeMassBucketLine(&w, "arm", sample_buckets);
+    try testing.expectEqualStrings(
+        "[kld] arm: teacher top-256 mass >= 0.995 confident=4 KLD=0.250000000 top1=0.750000 NLL=0.750000000 " ++
+            "uncertain=2 KLD=1.500000000 top1=0.500000 NLL=2.500000000 worst_kld=2.500000000\n",
+        w.buffered(),
+    );
+}
+
+test "kld: printing the teacher-mass summary takes any label length" {
+    const label = try testing.allocator.alloc(u8, 5000);
+    defer testing.allocator.free(label);
+    @memset(label, 'x');
+    var out: Out = .{ .silent = true };
+    try printMassBuckets(testing.allocator, &out, label, sample_buckets);
 }
 
 test "kld: compare memory report serializes aggregate MLX byte counters" {

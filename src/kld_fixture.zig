@@ -10,12 +10,69 @@ pub const SCHEMA = "mlx-serve-kld-baseline-v1";
 pub const COMPARE_SCHEMA = "mlx-serve-kld-compare-v1";
 pub const TOOL = "sushi";
 
+/// A teacher position is `confident` when its top `TOP_MASS_K` logits hold at least `CONFIDENT_MASS` of the softmax:
+/// loss-masked chat-template prompt tokens sit far below it and swamp an all-positions mean.
+pub const TOP_MASS_K = 256;
+pub const CONFIDENT_MASS: f64 = 0.995;
+
 pub const RowScore = struct {
     kld: f64,
     nll: f64,
     top1: bool,
     cosine_similarity: f64,
     cosine_loss: f64,
+    teacher_top_mass: f64,
+};
+
+/// Running totals of the positions in one teacher-confidence bucket.
+pub const Bucket = struct {
+    positions: usize = 0,
+    top1: usize = 0,
+    kld_sum: f64 = 0,
+    nll_sum: f64 = 0,
+    worst_kld: f64 = 0,
+
+    fn add(self: *Bucket, s: RowScore) void {
+        if (self.positions == 0 or s.kld > self.worst_kld) self.worst_kld = s.kld;
+        self.positions += 1;
+        self.kld_sum += s.kld;
+        self.nll_sum += s.nll;
+        if (s.top1) self.top1 += 1;
+    }
+
+    fn mean(self: Bucket, sum: f64) f64 {
+        return if (self.positions == 0) 0 else sum / @as(f64, @floatFromInt(self.positions));
+    }
+
+    pub fn meanKld(self: Bucket) f64 {
+        return self.mean(self.kld_sum);
+    }
+
+    pub fn meanNll(self: Bucket) f64 {
+        return self.mean(self.nll_sum);
+    }
+
+    pub fn meanTop1(self: Bucket) f64 {
+        return self.mean(@floatFromInt(self.top1));
+    }
+};
+
+/// Scored positions split by the teacher's top-`TOP_MASS_K` mass at each one.
+pub const MassBuckets = struct {
+    confident: Bucket = .{},
+    uncertain: Bucket = .{},
+
+    pub fn add(self: *MassBuckets, s: RowScore) void {
+        const bucket = if (s.teacher_top_mass >= CONFIDENT_MASS) &self.confident else &self.uncertain;
+        bucket.add(s);
+    }
+
+    /// The largest KLD of any scored position; 0 when none was scored.
+    pub fn worstKld(self: MassBuckets) f64 {
+        if (self.confident.positions == 0) return self.uncertain.worst_kld;
+        if (self.uncertain.positions == 0) return self.confident.worst_kld;
+        return @max(self.confident.worst_kld, self.uncertain.worst_kld);
+    }
 };
 
 pub fn scoreRow(teacher: []const f32, model: []const f32, token: u32) !RowScore {
@@ -75,8 +132,10 @@ pub fn scoreRow(teacher: []const f32, model: []const f32, token: u32) !RowScore 
         .top1 = scan.candidate_top == token,
         .cosine_similarity = cosine_similarity,
         .cosine_loss = 1.0 - cosine_similarity,
+        .teacher_top_mass = topKMass(teacher, TOP_MASS_K, teacher_max, teacher_sum),
     };
 }
+
 
 /// 4-lane f64 `exp(x)` for finite `x <= 0`: Cody-Waite range reduction (`ln2_hi` exact for `|k| <= 1024`)
 /// plus degree-13 Estrin polynomial (< 1 ULP on `[-708, 0]`, exact `1.0` at `0.0`). Values `<= -708.0`
@@ -114,6 +173,57 @@ inline fn expNegF64x4(x: @Vector(4, f64)) @Vector(4, f64) {
     const scale_bits: U = @bitCast((ki + @as(I, @splat(1023))) << @as(S, @splat(52)));
     const res = poly * @as(F, @bitCast(scale_bits));
     return @select(f64, x <= min_x, @as(F, @splat(0.0)), res);
+}
+
+fn siftDownMin(heap: []f32, start: usize) void {
+    var i = start;
+    while (true) {
+        const left = 2 * i + 1;
+        if (left >= heap.len) return;
+        const right = left + 1;
+        const child = if (right < heap.len and heap[right] < heap[left]) right else left;
+        if (heap[child] >= heap[i]) return;
+        std.mem.swap(f32, &heap[i], &heap[child]);
+        i = child;
+    }
+}
+
+/// Exact softmax mass of the `k` largest entries of a finite `row`: `sum_top exp(v - row_max) / sum`, where `sum` is
+/// the row's `sum exp(v - row_max)`. A min-heap holds the running top `k`; an 8-wide compare against its floor skips
+/// every chunk that cannot enter it, so the pass costs one read of the row.
+fn topKMass(row: []const f32, comptime k: usize, row_max: f64, sum: f64) f64 {
+    if (row.len <= k) return 1.0;
+    var heap: [k]f32 = undefined;
+    @memcpy(&heap, row[0..k]);
+    var h = k / 2;
+    while (h > 0) {
+        h -= 1;
+        siftDownMin(&heap, h);
+    }
+    const F32 = @Vector(8, f32);
+    var floor: F32 = @splat(heap[0]);
+    var i: usize = k;
+    while (i + 8 <= row.len) : (i += 8) {
+        const chunk = row[i..][0..8];
+        if (!@reduce(.Or, @as(F32, chunk.*) > floor)) continue;
+        for (chunk) |v| {
+            if (v > heap[0]) {
+                heap[0] = v;
+                siftDownMin(&heap, 0);
+            }
+        }
+        floor = @splat(heap[0]);
+    }
+    while (i < row.len) : (i += 1) {
+        if (row[i] > heap[0]) {
+            heap[0] = row[i];
+            siftDownMin(&heap, 0);
+        }
+    }
+    var top: f64 = 0;
+    for (heap) |v| top += @exp(@as(f64, v) - row_max);
+    return @min(1.0, top / sum);
+
 }
 
 /// Fused first pass for `scoreRow`: checks finiteness, computes both row maxima and candidate's lowest-index
@@ -1265,7 +1375,7 @@ test "kld fixture: scoreRow rejects nonfinite and zero-norm cosine rows" {
 
 test "kld fixture: fused scoreRow matches 3-pass refScore across edge lengths, ties and shifts" {
     const a = testing.allocator;
-    const lens = [_]usize{ 1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 127, 1024 };
+    const lens = [_]usize{ 1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 127, 256, 257, 264, 515, 1024 };
     var prng = std.Random.DefaultPrng.init(0x51a7_2b0f);
     const rnd = prng.random();
     for (lens) |n| {
@@ -1311,6 +1421,7 @@ test "kld fixture: fused scoreRow matches 3-pass refScore across edge lengths, t
             try testing.expectEqual(want.top1, got.top1);
             try testing.expectApproxEqAbs(want.cosine_similarity, got.cosine_similarity, 1e-12);
             try testing.expectApproxEqAbs(want.cosine_loss, got.cosine_loss, 1e-12);
+            try testing.expectApproxEqAbs(want.teacher_top_mass, got.teacher_top_mass, 1e-12);
             if (kind == 4) try testing.expectEqual(@as(f64, 0.0), got.kld);
         }
     }
@@ -1356,7 +1467,24 @@ fn refScore(teacher: []const f32, model: []const f32, token: usize) RowScore {
         .top1 = mtop == token,
         .cosine_similarity = cosine_similarity,
         .cosine_loss = 1.0 - cosine_similarity,
+        .teacher_top_mass = refTopMass(teacher, TOP_MASS_K),
     };
+}
+
+fn refTopMass(teacher: []const f32, k: usize) f64 {
+    if (teacher.len <= k) return 1.0;
+    const sorted = testing.allocator.dupe(f32, teacher) catch @panic("out of memory");
+    defer testing.allocator.free(sorted);
+    std.mem.sort(f32, sorted, {}, std.sort.desc(f32));
+    const peak: f64 = sorted[0];
+    var top: f64 = 0;
+    var all: f64 = 0;
+    for (sorted, 0..) |v, i| {
+        const e = @exp(@as(f64, v) - peak);
+        all += e;
+        if (i < k) top += e;
+    }
+    return top / all;
 }
 
 test "kld fixture: scoreRow matches the closed form on two 8-vocab rows" {
@@ -1391,6 +1519,128 @@ test "kld fixture: scoreRow is log-sum-exp stable on large logits" {
     try testing.expect(std.math.isFinite(shifted.nll));
     try testing.expectApproxEqAbs(base.kld, shifted.kld, 1e-9);
     try testing.expectApproxEqAbs(base.nll, shifted.nll, 1e-9);
+}
+
+const BUCKET_VOCAB = 512;
+
+/// A teacher row whose softmax puts its mass on `hot` (peaked) or spreads it evenly (flat).
+fn bucketRow(peaked: bool, hot: usize) [BUCKET_VOCAB]f32 {
+    var row: [BUCKET_VOCAB]f32 = @splat(0.5);
+    if (peaked) row[hot] = 14.0;
+    return row;
+}
+
+/// The student's row for `teacher`: `bump` extra logit on index 0.
+fn bucketStudent(teacher: [BUCKET_VOCAB]f32, bump: f32) [BUCKET_VOCAB]f32 {
+    var row = teacher;
+    row[0] += bump;
+    return row;
+}
+
+test "kld fixture: a peaked teacher row is confident, a flat loss-masked row is uncertain" {
+    const peaked = bucketRow(true, 3);
+    const flat = bucketRow(false, 0);
+    const peaked_score = try scoreRow(&peaked, &bucketStudent(peaked, 0.5), 3);
+    const flat_score = try scoreRow(&flat, &bucketStudent(flat, 0.5), 3);
+    try testing.expect(peaked_score.teacher_top_mass >= CONFIDENT_MASS);
+    try testing.expect(flat_score.teacher_top_mass < CONFIDENT_MASS);
+    try testing.expectApproxEqAbs(@as(f64, TOP_MASS_K) / BUCKET_VOCAB, flat_score.teacher_top_mass, 1e-12);
+
+    var buckets: MassBuckets = .{};
+    buckets.add(peaked_score);
+    buckets.add(flat_score);
+    try testing.expectEqual(@as(usize, 1), buckets.confident.positions);
+    try testing.expectEqual(@as(usize, 1), buckets.uncertain.positions);
+}
+
+test "kld fixture: a row no wider than the top-k window holds all its mass" {
+    const teacher = [_]f32{ 0.5, 0.25, -1.0, 2.0 };
+    const s = try scoreRow(&teacher, &teacher, 3);
+    try testing.expectEqual(@as(f64, 1.0), s.teacher_top_mass);
+}
+
+test "kld fixture: the confident bucket ranks two students by their confident rows whatever the masked rows do" {
+    // A is the better student where the teacher is confident and the worse one on the noisy masked rows; B is the
+    // reverse. The all-positions mean ranks B first, the confident bucket ranks A first.
+    var a: MassBuckets = .{};
+    var b: MassBuckets = .{};
+    const peaked = bucketRow(true, 3);
+    const flat = bucketRow(false, 0);
+    for (0..6) |_| {
+        a.add(try scoreRow(&peaked, &bucketStudent(peaked, 0.05), 3));
+        b.add(try scoreRow(&peaked, &bucketStudent(peaked, 0.2), 3));
+    }
+    for (0..4) |_| {
+        a.add(try scoreRow(&flat, &bucketStudent(flat, 6.0), 0));
+        b.add(try scoreRow(&flat, &bucketStudent(flat, 1.0), 0));
+    }
+    try testing.expectEqual(@as(usize, 6), a.confident.positions);
+    try testing.expectEqual(@as(usize, 4), a.uncertain.positions);
+    try testing.expectEqual(@as(usize, 6), b.confident.positions);
+    try testing.expectEqual(@as(usize, 4), b.uncertain.positions);
+
+    const a_all = (a.confident.kld_sum + a.uncertain.kld_sum) / 10.0;
+    const b_all = (b.confident.kld_sum + b.uncertain.kld_sum) / 10.0;
+    try testing.expect(a_all > b_all);
+    try testing.expect(a.confident.meanKld() < b.confident.meanKld());
+    try testing.expect(a.uncertain.meanKld() > b.uncertain.meanKld());
+    try testing.expect(a.uncertain.meanKld() > 10 * a.confident.meanKld());
+}
+
+test "kld fixture: worst_kld is the exact maximum row and each bucket keeps its own" {
+    const peaked = bucketRow(true, 3);
+    const flat = bucketRow(false, 0);
+    var buckets: MassBuckets = .{};
+    var want_all: f64 = 0;
+    var want_confident: f64 = 0;
+    var want_uncertain: f64 = 0;
+    const bumps = [_]f32{ 0.1, 2.5, 0.4, 1.7 };
+    for (bumps) |bump| {
+        const c = try scoreRow(&peaked, &bucketStudent(peaked, bump), 3);
+        const u = try scoreRow(&flat, &bucketStudent(flat, bump * 0.5), 0);
+        buckets.add(c);
+        buckets.add(u);
+        want_confident = @max(want_confident, c.kld);
+        want_uncertain = @max(want_uncertain, u.kld);
+        want_all = @max(want_all, @max(c.kld, u.kld));
+    }
+    try testing.expectEqual(want_confident, buckets.confident.worst_kld);
+    try testing.expectEqual(want_uncertain, buckets.uncertain.worst_kld);
+    try testing.expectEqual(want_all, buckets.worstKld());
+    try testing.expect(buckets.worstKld() > buckets.confident.meanKld());
+}
+
+test "kld fixture: a row exactly at the cutoff is confident, the next float down is not" {
+    const at: RowScore = .{ .kld = 0, .nll = 0, .top1 = true, .cosine_similarity = 1, .cosine_loss = 0, .teacher_top_mass = CONFIDENT_MASS };
+    var below = at;
+    below.teacher_top_mass = std.math.nextAfter(f64, CONFIDENT_MASS, 0);
+    var buckets: MassBuckets = .{};
+    buckets.add(at);
+    buckets.add(below);
+    try testing.expectEqual(@as(usize, 1), buckets.confident.positions);
+    try testing.expectEqual(@as(usize, 1), buckets.uncertain.positions);
+}
+
+test "kld fixture: worst_kld of negative-noise rows is their maximum, not the empty zero" {
+    const teacher = [_]f32{ 0, -51 };
+    const model = [_]f32{ 0, -50 };
+    const s = try scoreRow(&teacher, &model, 0);
+    var buckets: MassBuckets = .{};
+    buckets.add(s);
+    try testing.expectEqual(s.kld, buckets.worstKld());
+    try testing.expectEqual(s.kld, buckets.confident.worst_kld);
+}
+
+test "kld fixture: an empty bucket reads zero, never NaN" {
+    const peaked = bucketRow(true, 3);
+    var buckets: MassBuckets = .{};
+    buckets.add(try scoreRow(&peaked, &peaked, 3));
+    try testing.expectEqual(@as(usize, 0), buckets.uncertain.positions);
+    try testing.expectEqual(@as(f64, 0), buckets.uncertain.meanKld());
+    try testing.expectEqual(@as(f64, 0), buckets.uncertain.meanTop1());
+    try testing.expectEqual(@as(f64, 0), buckets.uncertain.meanNll());
+    try testing.expectEqual(@as(f64, 1), buckets.confident.meanTop1());
+    try testing.expectEqual(@as(f64, 0), MassBuckets.worstKld(.{}));
 }
 
 test "kld fixture: a captured fixture round-trips through the reader byte for byte" {
@@ -1969,6 +2219,7 @@ fn scoreRowScalarRef(teacher: []const f32, model: []const f32, token: u32) !RowS
         .top1 = candidate_top == token,
         .cosine_similarity = cosine_similarity,
         .cosine_loss = 1.0 - cosine_similarity,
+        .teacher_top_mass = refTopMass(teacher, TOP_MASS_K),
     };
 }
 
@@ -2070,6 +2321,7 @@ test "kld_fixture: expNegF64x4, scoreRow, and rowNllAndEntropy match scalar acro
                 try t.expectApproxEqAbs(want_score.nll, got_score.nll, 1e-12);
                 try t.expectApproxEqAbs(want_score.cosine_similarity, got_score.cosine_similarity, 1e-12);
                 try t.expectApproxEqAbs(want_score.cosine_loss, got_score.cosine_loss, 1e-12);
+                try t.expectApproxEqAbs(want_score.teacher_top_mass, got_score.teacher_top_mass, 1e-12);
             } else {
                 try t.expectError(error.ZeroNorm, scoreRow(teacher, model, tok));
             }

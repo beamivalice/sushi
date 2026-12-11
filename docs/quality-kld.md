@@ -23,7 +23,10 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [perf-baselines](perf-base
   the teacher's and the student's and writes `teacher_rope` and `student_rope` to `--json`. A YaRN teacher is allowed;
   it is never unseen. A fixture captured before the stamp reads "not recorded".
 - `compare` prints two lines: "to-first-EOS" and all-positions. **Quote the first-EOS number** (the owner's tables);
-  give the all-positions number beside it when comparing with older records.
+  give the all-positions number beside it when comparing with older records. A third line splits every position by the
+  teacher's top-256 softmax mass (`confident` >= 0.995, else `uncertain`, which holds loss-masked chat-template prompt
+  tokens) with each bucket's count, mean KLD, top-1, NLL and the worst KLD; `--json` carries the same as `confident_*`,
+  `uncertain_*` and `worst_kld`. Gate on the confident bucket when a fixture mixes chat-templated prompts with prose.
 - `kld` takes the SERVED weight loader (`model.loadWeightsForConfig`); a second loader once bound a MiMo pack's raw FP8
   QKV and made every pack score the same.
 - Teacher captures run the KV cache dense (`--kv-quant off`); students are scored at kv8 unless the row says so.
