@@ -32,6 +32,8 @@ fn makeKernel(slot: *?mlx.mlx_fast_metal_kernel, name: [*:0]const u8, inputs: []
 }
 
 fn applyKernel(kernel: mlx.mlx_fast_metal_kernel, inputs: []const mlx.mlx_array, config: mlx.mlx_fast_metal_kernel_config, s: mlx.mlx_stream) !mlx.mlx_vector_array {
+    const host = mlx.engine.enter(s);
+    defer host.end();
     const iv = mlx.mlx_vector_array_new_data(inputs.ptr, inputs.len);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
@@ -421,7 +423,9 @@ pub fn kda(in: KdaInputs, s: mlx.mlx_stream) !KdaResult {
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "Dv", v[3]));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "Hk", q[2]));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "Hv", q[2]));
-    const length = mlx.mlx_array_new_int(q[1]);
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    const length = try mlx.newInt(q[1]);
     defer _ = mlx.mlx_array_free(length);
     const arrays = [_]mlx.mlx_array{ in.q, in.k, in.v, in.decay, in.beta, in.state, length };
     const inputs = mlx.mlx_vector_array_new_data(&arrays, arrays.len);
@@ -629,7 +633,7 @@ test "GLM HC expansion rounds residual contraction before branch addition" {
     for (mlx.mlx_array_data_float32(out).?[0..4]) |v| try std.testing.expectEqual(@as(f32, -0.0654296875), v);
 }
 
-test "hunt repro: glm5_next getHcEps under planActive without outer engine.enter must allocate on Cooler stream, not MLX" {
+test "glm5_next: getHcEps allocates on Cooler under planActive without outer engine.enter and leaves active balanced" {
     try mlx.requireGpu();
     const core = @import("../tensor/core.zig");
     const plan_api = @import("../tensor/plan/plan_api.zig");
@@ -638,40 +642,8 @@ test "hunt repro: glm5_next getHcEps under planActive without outer engine.enter
     mlx.engine.enable();
     defer @import("../test_support.zig").restoreEngine(was_enabled);
 
-    // Ensure `mlx.engine.active` is false outside `enter(s)` (the exact condition when a helper is invoked directly on stream `s`).
     try std.testing.expect(!mlx.engine.active);
 
-    // Build Cooler inputs on stream `s` (entering only for input creation, then exiting so `active == false`).
-    const x_arr = blk: {
-        const sc = mlx.engine.enter(s);
-        defer sc.end();
-        const x_data: [16]f32 = @splat(0.25);
-        break :blk mlx.mlx_array_new_data(&x_data, &[_]c_int{ 1, 1, 4, 4 }, 4, .float32);
-    };
-    defer _ = mlx.mlx_array_free(x_arr);
-    const mixes_arr = blk: {
-        const sc = mlx.engine.enter(s);
-        defer sc.end();
-        const m_data: [24]f32 = @splat(0.1);
-        break :blk mlx.mlx_array_new_data(&m_data, &[_]c_int{ 1, 1, 24 }, 3, .float32);
-    };
-    defer _ = mlx.mlx_array_free(mixes_arr);
-    const scale_arr = blk: {
-        const sc = mlx.engine.enter(s);
-        defer sc.end();
-        const s_data = [_]f32{ 1.0, 1.0, 1.0 };
-        break :blk mlx.mlx_array_new_data(&s_data, &[_]c_int{3}, 1, .float32);
-    };
-    defer _ = mlx.mlx_array_free(scale_arr);
-    const base_arr = blk: {
-        const sc = mlx.engine.enter(s);
-        defer sc.end();
-        const b_data: [24]f32 = @splat(0.0);
-        break :blk mlx.mlx_array_new_data(&b_data, &[_]c_int{24}, 1, .float32);
-    };
-    defer _ = mlx.mlx_array_free(base_arr);
-
-    // Enter a dry recording (planActive() == true) with `mlx.engine.active == false`, using an uncached epsilon.
     var driver: plan_api.Driver = .{ .gpa = std.testing.allocator };
     defer driver.deinit();
     var rec = plan_api.Recorder.begin(std.testing.allocator);
@@ -679,11 +651,13 @@ test "hunt repro: glm5_next getHcEps under planActive without outer engine.enter
     try core.beginRecording(.{ .dry = .{ .driver = &driver } }, &rec);
     defer core.endRecording() catch {};
 
-    // Must allocate the scalar on Cooler stream `s` (NOT MLX), so `hcCollapse` succeeds cleanly in dry recording!
     const eps_uncached: f32 = 1.234567e-5;
     const ref = try getHcEps(s, eps_uncached);
     defer if (ref.owned) {
         _ = mlx.mlx_array_free(ref.arr);
     };
+    try std.testing.expect(ref.owned);
     try std.testing.expect(mlx.engine.isOurs(ref.arr));
+    try std.testing.expect(!mlx.engine.active);
+    try std.testing.expect(hc_eps_cache.get(1, @bitCast(eps_uncached)) == null);
 }

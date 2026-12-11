@@ -899,3 +899,26 @@ test "arena_host: WideGuard abort/error releases lease, beginNarrow releases lea
     try t.expectEqual(@as(u64, 0), MockCore.wide_total_bytes);
     try t.expectEqual(@as(u64, 0), MockCore.narrow_total_bytes);
 }
+
+test "sample_arena.joinedSampleCap clamps to logits_rows, joined, sample_rows_max, max_rows_cap, and token_slots" {
+    const t = std.testing;
+    try t.expectEqual(@as(usize, 0), sample_arena.joinedSampleCap(0, 16, 16, 16));
+    try t.expectEqual(@as(usize, 0), sample_arena.joinedSampleCap(1, 16, 16, 16));
+    try t.expectEqual(@as(usize, 0), sample_arena.joinedSampleCap(16, -4, 16, 16));
+    try t.expectEqual(@as(usize, 0), sample_arena.joinedSampleCap(16, 0, 16, 16));
+    try t.expectEqual(@as(usize, 0), sample_arena.joinedSampleCap(16, 1, 16, 16));
+    try t.expectEqual(@as(usize, 0), sample_arena.joinedSampleCap(16, 16, 16, 0));
+    try t.expectEqual(@as(usize, 0), sample_arena.joinedSampleCap(16, 16, 16, 1));
+
+    try t.expectEqual(@as(usize, 8), sample_arena.joinedSampleCap(16, 8, 16, 16));
+    try t.expectEqual(@as(usize, 8), sample_arena.joinedSampleCap(64, 8, 64, 16));
+    try t.expectEqual(@as(usize, 16), sample_arena.joinedSampleCap(64, 16, 64, 16));
+
+    try t.expectEqual(@as(usize, 4), sample_arena.joinedSampleCap(16, 8, 4, 16));
+    try t.expectEqual(@as(usize, 5), sample_arena.joinedSampleCap(5, 8, 8, 16));
+    try t.expectEqual(@as(usize, 8), sample_arena.joinedSampleCap(16, 8, 0, 16));
+    try t.expectEqual(@as(usize, 8), sample_arena.joinedSampleCap(16, 8, 1, 16));
+
+    try t.expectEqual(sample_arena.token_slots, sample_arena.joinedSampleCap(64, 64, 64, 64));
+    try t.expectEqual(sample_arena.token_slots, sample_arena.joinedSampleCap(64, 64, 0, 64));
+}

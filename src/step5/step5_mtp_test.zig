@@ -2095,14 +2095,20 @@ test "step5 stq widthExact: every verify width 2..4 matches single-row serial de
     try testing.expectEqual(asks0, core.stats().closed_asks);
 }
 
-test "hunt repro: step5_mtp_test lines 912-914 stale joined/rowCap expectations (32/8) fail on both NAX (64) and non-NAX (16)" {
+test "step5 mtp: resident joinedRows is 64 on NAX and 16 on SIMD while rowCap stays at max_joined_slots" {
     var cfg = @import("../model.zig").ModelConfig{ .model_type = "step5_vl" };
     cfg.expert_resident = true;
     cfg.cooler.for_test = true;
-    const on_nax = @import("sushi_exl3").kernels.gemmNaxOn();
-    const joined = @import("step5_plan.zig").joinedRows(&cfg);
-    // Fixed assertions from `step5_mtp_test.zig:912-913`: `joinedRows` is 64 on NAX and 16 on SIMD,
-    // and `rowCap` stays pinned at `max_joined_slots` (16) on both.
-    try testing.expectEqual(@as(usize, if (on_nax) 64 else 16), joined);
-    try testing.expectEqual(@as(?usize, fwd.max_joined_slots), @import("step5_sched.zig").rowCap(&cfg));
+    {
+        const scope = @import("sushi_exl3").device.forceMatrix(false);
+        defer scope.end();
+        try testing.expectEqual(@as(usize, 16), @import("step5_plan.zig").joinedRows(&cfg));
+        try testing.expectEqual(@as(?usize, fwd.max_joined_slots), @import("step5_sched.zig").rowCap(&cfg));
+    }
+    {
+        const scope = @import("sushi_exl3").device.forceMatrix(true);
+        defer scope.end();
+        try testing.expectEqual(@as(usize, 64), @import("step5_plan.zig").joinedRows(&cfg));
+        try testing.expectEqual(@as(?usize, fwd.max_joined_slots), @import("step5_sched.zig").rowCap(&cfg));
+    }
 }

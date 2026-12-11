@@ -84,11 +84,15 @@ test "step5 sample plan: sampleRowsMax covers solo verify_rows_max and grouped j
     p.drafter = &dummy_drafter;
     try testing.expectEqual(@as(u8, 16), sampleRowsMax(&m, &p));
 
-    // At joined = 32 on NAX (with m.logits_rows decoupled at 16), sampleRowsMax widens to 32 while solo mixes stay <= 16.
+    // Grouped MTP verdicts widen up to NAX_ROWS_MAX (64) while solo mixes stay capped at max_verdict_rows (16).
     p.joined = 32;
     try testing.expectEqual(@as(u8, 32), sampleRowsMax(&m, &p));
-    const st32: State = .{ .rows_max = 32 };
-    const ms = try mixes(testing.allocator, &st32);
+    p.joined = 64;
+    try testing.expectEqual(@as(u8, 64), sampleRowsMax(&m, &p));
+    p.joined = 128;
+    try testing.expectEqual(@as(u8, @intCast(Binding.max_group_verdict_rows)), sampleRowsMax(&m, &p));
+    const st64: State = .{ .rows_max = 64 };
+    const ms = try mixes(testing.allocator, &st64);
     defer testing.allocator.free(ms);
     for (ms) |mx| try testing.expect(mx.rows <= max_verdict_rows);
 

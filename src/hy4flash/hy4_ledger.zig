@@ -491,7 +491,7 @@ test "hy4 bill: a request's copy of its state is billed at its own size up to th
     try testing.expectEqual(@as(u64, 0), ledgerTerms(&ram_only, kv, 8192).?.copy_cap);
 }
 
-test "hy4 bill: a joining load's per-request logits pair caps at max_concurrent_slots (16) even when joined reaches 32" {
+test "hy4 bill: a joining load's per-request logits pair caps at max_concurrent_slots (16) even when joined reaches 64" {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     var config = try model_parse.parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
@@ -508,7 +508,7 @@ test "hy4 bill: a joining load's per-request logits pair caps at max_concurrent_
         joined = @intCast(@import("hy4_plan.zig").joinedRows(&config));
         break :blk ledgerTerms(&config, kv, 4096).?;
     };
-    try testing.expectEqual(@as(u64, 32), joined);
+    try testing.expectEqual(@as(u64, 64), joined);
     const simd = blk: {
         const scope = @import("sushi_exl3").device.forceMatrix(false);
         defer scope.end();

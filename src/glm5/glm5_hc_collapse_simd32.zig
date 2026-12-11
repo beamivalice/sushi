@@ -148,6 +148,8 @@ fn run(x: Arr, mixes: Arr, scale: Arr, base: Arr, iters: c_int, epsilon: f32, s:
         &.{.{ .name = "OutT", .dt = .bfloat16 }},
     );
     defer acq.release();
+    const host = mlx.engine.enter(s);
+    defer host.end();
     const eps = try getCollapseEps(s, epsilon);
     defer if (eps.owned) {
         _ = mlx.mlx_array_free(eps.arr);

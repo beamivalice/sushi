@@ -1308,11 +1308,15 @@ test "hy4 streamed c=4 recovers from transient row_ms spike via finalizeTemplate
     }
 }
 
-test "hunt repro: hy4_sched line 191 non-NAX expectation (8) breaks against hwJoinedRowsMax (16) on M1-M4" {
-    // Reproduces the exact assertion in `hy4_sched.zig:189-191` under non-NAX (`forceMatrix(false)`).
-    const scope = @import("sushi_exl3").device.forceMatrix(false);
-    defer scope.end();
-    const want: usize = @intCast(@import("hy4_forward.zig").joinedRowsMax());
-    // Line 191 previously asserted `if (gemmNaxOn()) 64 else 8`, which failed with expected 8, found 16 on non-NAX Macs.
-    try std.testing.expectEqual(if (@import("sushi_exl3").kernels.gemmNaxOn()) @as(usize, 64) else 16, want);
+test "hy4 rows: joinedRowsMax matches 64 on NAX and 16 on SIMD" {
+    {
+        const scope = @import("sushi_exl3").device.forceMatrix(false);
+        defer scope.end();
+        try std.testing.expectEqual(@as(c_int, 16), @import("hy4_forward.zig").joinedRowsMax());
+    }
+    {
+        const scope = @import("sushi_exl3").device.forceMatrix(true);
+        defer scope.end();
+        try std.testing.expectEqual(@as(c_int, 64), @import("hy4_forward.zig").joinedRowsMax());
+    }
 }

@@ -116,6 +116,8 @@ pub fn run(input: primitive.KdaInputs, rows_per_simd: u32, s: mlx.mlx_stream) !?
         &.{ .{ .name = "InT", .dt = dtype }, .{ .name = "OutT", .dt = dtype } },
     );
     defer acq.release();
+    const host = mlx.engine.enter(s);
+    defer host.end();
     const len_ref = try getValueRowsLen(s, shape[1]);
     defer if (len_ref.owned) {
         _ = mlx.mlx_array_free(len_ref.arr);

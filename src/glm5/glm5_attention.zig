@@ -85,8 +85,15 @@ pub const Scope = struct {
         try mlx.check(mlx.mlx_slice(out, a, &lo, sh.len, &hi, sh.len, &step, sh.len, self.s));
         return out.*;
     }
+    pub fn int(self: *Scope, v: c_int) !Arr {
+        const host = mlx.engine.enter(self.s);
+        defer host.end();
+        return self.own(try mlx.newInt(v));
+    }
     fn join(self: *Scope, a: Arr, b: Arr) !Arr {
         if (a.ctx == null or mlx.getShape(a)[0] == 0) return b;
+        const host = mlx.engine.enter(self.s);
+        defer host.end();
         const parts = [_]Arr{ a, b };
         const vec = mlx.mlx_vector_array_new_data(&parts, 2);
         defer _ = mlx.mlx_vector_array_free(vec);
@@ -354,6 +361,8 @@ fn kernelWithHeader(slot: *?mlx.mlx_fast_metal_kernel, name: [*:0]const u8, inpu
     return k;
 }
 fn apply(k: mlx.mlx_fast_metal_kernel, inputs: []const Arr, cfg: mlx.mlx_fast_metal_kernel_config, s: mlx.mlx_stream) !mlx.mlx_vector_array {
+    const host = mlx.engine.enter(s);
+    defer host.end();
     const iv = mlx.mlx_vector_array_new_data(inputs.ptr, inputs.len);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
@@ -527,13 +536,13 @@ fn treeScoresTail(scope: *Scope, pooled: Arr, tail: Arr, tail_base: c_int, index
         &.{.{ .name = "InT", .dt = mlx.mlx_array_dtype(index_q) }},
     );
     defer acq.release();
-    const off = try scope.own(mlx.mlx_array_new_int(@intCast(offset)));
-    const count = try scope.own(mlx.mlx_array_new_int(pools));
+    const off = try scope.int(@intCast(offset));
+    const count = try scope.int(pools);
     const ov = if (tail.ctx == null) blk: {
         const k = try kernelWithHeader(&score_kernel, "sushi_glm_index_scores_tree", &.{ "q", "keys", "weights", "offset", "count" }, &.{"out"}, SCORE, SCORE_HEADER ++ SCORE_KEYS);
         break :blk try apply(k, &.{ index_q, pooled, weights, off, count }, acq.cfg, scope.s);
     } else blk: {
-        const first = try scope.own(mlx.mlx_array_new_int(tail_base));
+        const first = try scope.int(tail_base);
         const k = try kernelWithHeader(&score_tail_kernel, "sushi_glm_index_scores_tree_tail", &.{ "q", "keys", "tail", "weights", "offset", "count", "tail_base" }, &.{"out"}, SCORE, SCORE_HEADER ++ SCORE_TAIL_KEYS);
         break :blk try apply(k, &.{ index_q, pooled, tail, weights, off, count, first }, acq.cfg, scope.s);
     };
@@ -657,7 +666,7 @@ fn rankTop(scope: *Scope, scores: Arr, key_bits: u8) !Arr {
         &.{},
     );
     defer acq.release();
-    const count = try scope.own(mlx.mlx_array_new_int(sh[1]));
+    const count = try scope.int(sh[1]);
     const k = try kernelWithHeader(&rank_kernel, "sushi_glm_rank_top512", &.{ "scores", "count" }, &.{"out"}, RANK, RANK_HEADER);
     const ov = try apply(k, &.{ scores, count }, acq.cfg, scope.s);
     defer _ = mlx.mlx_vector_array_free(ov);
@@ -680,7 +689,7 @@ fn selectPools(scope: *Scope, state: *const State, index_q: Arr, weights: Arr, o
 pub fn selectChunk(scope: *Scope, state: *const State, index_q: Arr, weights: Arr, offset: usize) !Arr {
     const rows = mlx.getShape(index_q)[0];
     const pools: c_int = @intCast(state.processed / 4);
-    const off = try scope.own(mlx.mlx_array_new_int(@intCast(offset)));
+    const off = try scope.int(@intCast(offset));
     const selected = try selectPools(scope, state, index_q, weights, offset);
     const out_sh = [_]c_int{ rows, selected_width };
     const acq = try expand_cfgs.acquire(
@@ -795,7 +804,11 @@ fn selectGroup(rows: []const SelectRow, members: []const usize, out: []Arr, s: m
     }
     const keys = first.state.indexKeys();
     const tail = if (tail_rows > 0) try scope.shape(try stacked(&scope, tails[0..members.len]), &.{ g, tail_rows, mlx.getShape(keys)[1] }) else keys;
-    const offset_array = try scope.own(mlx.mlx_array_new_data(&offsets, &.{g}, 1, .uint32));
+    const offset_array = blk: {
+        const host = mlx.engine.enter(scope.s);
+        defer host.end();
+        break :blk try scope.own(try mlx.newData(&offsets, &.{g}, .uint32));
+    };
     const scores = try treeScoresRows(&scope, keys, tail, tail_rows, try stacked(&scope, queries[0..members.len]), try stacked(&scope, weights[0..members.len]), offset_array, pools);
     const pools_top = try partitionTop(&scope, scores, g);
     const out_sh = [_]c_int{ g, selected_width };
@@ -829,8 +842,8 @@ fn treeScoresRows(scope: *Scope, pooled: Arr, tail: Arr, tail_rows: c_int, index
         &.{.{ .name = "InT", .dt = mlx.mlx_array_dtype(index_q) }},
     );
     defer acq.release();
-    const count = try scope.own(mlx.mlx_array_new_int(pools));
-    const first = try scope.own(mlx.mlx_array_new_int(pools - tail_rows));
+    const count = try scope.int(pools);
+    const first = try scope.int(pools - tail_rows);
     const k = try kernelWithHeader(&score_rows_kernel, "sushi_glm_index_scores_tree_rows", &.{ "q", "keys", "tail", "weights", "offsets", "count", "tail_base" }, &.{"out"}, SCORE_ROWS, SCORE_HEADER ++ SCORE_ROWS_KEYS);
     const ov = try apply(k, &.{ index_q, pooled, tail, weights, offsets, count, first }, acq.cfg, scope.s);
     defer _ = mlx.mlx_vector_array_free(ov);
@@ -854,8 +867,8 @@ pub fn attentionChunk(scope: *Scope, state: *const State, q: Arr, selected: ?Arr
     const rows = sh[0];
     const heads = sh[1];
     const dim = sh[2];
-    const off = try scope.own(mlx.mlx_array_new_int(@intCast(offset)));
-    const length = try scope.own(mlx.mlx_array_new_int(@intCast(state.processed)));
+    const off = try scope.int(@intCast(offset));
+    const length = try scope.int(@intCast(state.processed));
     const scaling_ref = try getAttnScale(scope.s, scale);
     defer if (scaling_ref.owned) {
         _ = mlx.mlx_array_free(scaling_ref.arr);

@@ -252,6 +252,8 @@ fn makeKernel(name: [*:0]const u8, ins: []const [*:0]const u8, outs: []const [*:
     return k;
 }
 fn applyKernel(k: mlx.mlx_fast_metal_kernel, inputs: []const Arr, cfg: mlx.mlx_fast_metal_kernel_config, s: mlx.mlx_stream) !mlx.mlx_vector_array {
+    const host = mlx.engine.enter(s);
+    defer host.end();
     const iv = mlx.mlx_vector_array_new_data(inputs.ptr, inputs.len);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
@@ -437,6 +439,8 @@ pub fn step(s: mlx.mlx_stream, in: Inputs) !?Result {
         !std.mem.eql(c_int, &.{ 1, 3, d * 3 }, mlx.getShape(in.conv_state)) or mlx.mlx_array_dtype(in.conv_state) != .bfloat16 or
         !std.mem.eql(c_int, &.{ 1, in.heads, 128, 128 }, mlx.getShape(in.state)) or mlx.mlx_array_dtype(in.state) != .float32) return null;
     const mode = (try modes(s)) orelse return null;
+    const host = mlx.engine.enter(s);
+    defer host.end();
     var projection = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(projection);
     if (in.joined.ctx != null) {
@@ -447,7 +451,7 @@ pub fn step(s: mlx.mlx_stream, in: Inputs) !?Result {
         try mlx.check(mlx.mlx_concatenate_axis(&projection, parts, -1, s));
     }
     const constants = [_]f32{ 1 / @sqrt(@as(f32, 128)), 1e-6, in.norm_eps, in.lower, 1.0 / 128.0 };
-    const consts = mlx.mlx_array_new_data(&constants, &[_]c_int{5}, 1, .float32);
+    const consts = try mlx.newData(&constants, &[_]c_int{5}, .float32);
     defer _ = mlx.mlx_array_free(consts);
     const common = [_]Arr{ projection, in.conv_weight, in.exp_a, in.dt_bias, in.norm, consts, in.conv_state, in.state };
     const selected = try configuration(in.heads, mode);
@@ -560,6 +564,8 @@ pub fn post(s: mlx.mlx_stream, y: Arr, gate: Arr, norm: Arr, epsilon: f32) !?Arr
         &.{},
     );
     defer acq.release();
+    const host = mlx.engine.enter(s);
+    defer host.end();
     const eps = try getKdaPostEps(s, epsilon);
     defer if (eps.owned) {
         _ = mlx.mlx_array_free(eps.arr);
@@ -736,6 +742,8 @@ fn postQuantRun(s: mlx.mlx_stream, y: Arr, gate: Arr, norm: Arr, epsilon: f32, c
         &.{},
     );
     defer acq.release();
+    const host = mlx.engine.enter(s);
+    defer host.end();
     const eps = try getKdaPostEps(s, epsilon);
     defer if (eps.owned) {
         _ = mlx.mlx_array_free(eps.arr);

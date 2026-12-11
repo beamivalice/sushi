@@ -369,7 +369,7 @@ pub fn allowsHostedNarrow(
 }
 
 /// Shared `sampleJoinedRows` wrapper for Cooler loads that cap batched narrow sampling to
-/// `min(sample.rows_max, sample_cap)` (or `min(joined, sample_cap)` when `logits_rows >= 2`).
+/// `sample_arena.joinedSampleCap`, matching the envelope recorded by `recordJoinedSamples`.
 pub fn sampleJoinedRowsWithCap(
     xfm: *Trunk,
     sample: *const sample_arena.State,
@@ -381,12 +381,7 @@ pub fn sampleJoinedRowsWithCap(
     params: []sampler.SamplingParams,
     out: []i32,
 ) !bool {
-    const batch_cap: usize = if (sample.rows_max >= 2)
-        @min(@as(usize, sample.rows_max), sample_cap)
-    else if (logits_rows >= 2)
-        @min(joined, sample_cap)
-    else
-        0;
+    const batch_cap = sample_arena.joinedSampleCap(joined, logits_rows, sample.rows_max, sample_cap);
     return arch_cooler.sampleJoinedRows(xfm, sample, batch_cap, gens, rows, params, out);
 }
 
