@@ -2496,6 +2496,7 @@ test "H2: requestAuthorizedParsed, keyMatchesParsed, and crossOriginRefusedForPe
         "POST /v1beta/models/m:generateContent HTTP/1.1\r\nHost: 192.168.1.5:12345\r\nX-Goog-Api-Key: adm-key\r\nOrigin: http://192.168.1.5:12345\r\n\r\n",
         "POST /v1/load-model HTTP/1.1\r\nHost: mymac.local:12345\r\nAuthorization: Basic dXNlcjpzM2NyZXQ=\r\nOrigin: http://mymac.local:12345\r\n\r\n",
         "POST /v1/load-model HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nOrigin: http://evil.test\r\n\r\n",
+        "POST /v1/load-model HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nOrigin: http://127.0.0.1:12345\r\nORIGIN: https://evil.test\r\n\r\n",
         "GET /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nOrigin: http://evil.test\r\n\r\n",
         "GET /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nOrigin: http://evil.test\r\n\r\n",
         "GET /metrics?api_key=s3cret HTTP/1.1\r\nHost: 127.0.0.1:12345\r\n\r\n",
@@ -2608,5 +2609,133 @@ test "H5: readHeadWithin finds CRLFCRLF across fragmented TCP reads at every bou
         try t.expectEqualStrings("/v1/responses", h.parsed.?.request_line.target);
         try t.expectEqualStrings("127.0.0.1:8080", h.parsed.?.host.?);
         try t.expectEqualStrings("5", h.parsed.?.content_length_first.?);
+    }
+}
+
+test "hunt repro: crossOriginRefusedForPeerParsed and crossOriginRefusedForPeer ignore duplicate malicious Origin headers" {
+    const t = std.testing;
+    const Case = struct {
+        method: []const u8,
+        path: []const u8,
+        head: []const u8,
+        refused: bool,
+    };
+    for ([_]Case{
+        .{
+            .method = "POST",
+            .path = "/v1/load-model",
+            .head = "POST /v1/load-model HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nOrigin: http://127.0.0.1:12345\r\nOrigin: https://evil.example\r\n\r\n",
+            .refused = true,
+        },
+        .{
+            .method = "POST",
+            .path = "/v1/load-model",
+            .head = "POST /v1/load-model HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nOrigin:\t http://127.0.0.1:12345 \t\r\noRiGiN:  http://127.0.0.1:12345 \r\n\r\n",
+            .refused = true,
+        },
+        .{
+            .method = "POST",
+            .path = "/v1/load-model",
+            .head = "POST /v1/load-model HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nOrigin: \r\nORIGIN: http://127.0.0.1:12345\r\n\r\n",
+            .refused = true,
+        },
+        .{
+            .method = "GET",
+            .path = "/v1/responses",
+            .head = "GET /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nOrigin: http://127.0.0.1:12345\r\norigin: https://evil.example\r\n\r\n",
+            .refused = true,
+        },
+        // Non-CSRF routes and non-upgrade GET /v1/responses must not fail on duplicate Origin headers.
+        .{
+            .method = "POST",
+            .path = "/v1/chat/completions",
+            .head = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nOrigin: http://127.0.0.1:12345\r\nOrigin: https://evil.example\r\n\r\n",
+            .refused = false,
+        },
+        .{
+            .method = "GET",
+            .path = "/v1/responses",
+            .head = "GET /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nOrigin: http://127.0.0.1:12345\r\nOrigin: https://evil.example\r\n\r\n",
+            .refused = false,
+        },
+    }) |c| {
+        const parsed = try http_head.parse(c.head);
+        try t.expect(parsed.origin_multi);
+        try t.expectEqual(c.refused, sut.crossOriginRefusedForPeerParsed(c.method, c.path, parsed, "127.0.0.1", 12345, true, null));
+        try t.expectEqual(c.refused, crossOriginRefusedForPeer(c.method, c.path, c.head, "127.0.0.1", 12345, true, null));
+    }
+}
+
+test "hunt repro: sendResponseFramed injects effort_notice with leading comma into empty JSON object producing invalid JSON" {
+    const a = std.testing.allocator;
+    const t = std.testing;
+    const notice_json = ",\"effort_notice\":\"rerouted\"";
+
+    // Valid JSON objects (empty, whitespace-padded, nested empty object, media-type params) remain valid JSON with matching Content-Length.
+    const SpliceCase = struct { content_type: []const u8, body: []const u8 };
+    for ([_]SpliceCase{
+        .{ .content_type = "application/json", .body = "{}" },
+        .{ .content_type = "application/json", .body = "{   }" },
+        .{ .content_type = "application/json; charset=utf-8", .body = "  {\n\t}\r\n" },
+        .{ .content_type = "APPLICATION/JSON ; charset=utf-8", .body = "{\"ok\":true }\n" },
+        .{ .content_type = "application/json", .body = "{\"nested\":{}}" },
+    }) |c| {
+        var wire: TestWire = undefined;
+        try wire.init();
+        defer wire.deinit();
+        wire.conn.effort_notice_json = notice_json;
+        try sut.sendResponseFramed(&wire.conn, "200 OK", c.content_type, c.body);
+        var buf: [2048]u8 = undefined;
+        const raw = wire.read(&buf);
+        const body = http.responseBody(raw);
+        var cl_buf: [64]u8 = undefined;
+        const want_cl = try std.fmt.bufPrint(&cl_buf, "Content-Length: {d}\r\n", .{body.len});
+        try t.expect(std.mem.indexOf(u8, raw, want_cl) != null);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        try t.expectEqualStrings("rerouted", parsed.value.object.get("effort_notice").?.string);
+    }
+
+    // Non-JSON content types and non-object / malformed JSON bodies must pass through unchanged.
+    const PassCase = struct { content_type: []const u8, body: []const u8 };
+    for ([_]PassCase{
+        .{ .content_type = "text/plain", .body = "{}" },
+        .{ .content_type = "application/jsonl", .body = "{}" },
+        .{ .content_type = "application/json", .body = "[]" },
+        .{ .content_type = "application/json", .body = " }" },
+        .{ .content_type = "application/json", .body = "abc}" },
+        .{ .content_type = "application/json", .body = "{\"a\":1,}" },
+        .{ .content_type = "application/json", .body = "{\"a\":{}" },
+    }) |c| {
+        var wire: TestWire = undefined;
+        try wire.init();
+        defer wire.deinit();
+        wire.conn.effort_notice_json = notice_json;
+        try sut.sendResponseFramed(&wire.conn, "200 OK", c.content_type, c.body);
+        var buf: [2048]u8 = undefined;
+        const raw = wire.read(&buf);
+        try t.expectEqualStrings(c.body, http.responseBody(raw));
+    }
+
+    // HEAD reports the spliced Content-Length (and notice header) without sending a body.
+    for ([_]struct { content_type: []const u8, body: []const u8, want_len: usize }{
+        .{ .content_type = "application/json", .body = "{}", .want_len = 2 + notice_json.len - 1 },
+        .{ .content_type = "application/json", .body = "{\"ok\":true}", .want_len = 11 + notice_json.len },
+        .{ .content_type = "text/plain", .body = "{}", .want_len = 2 },
+    }) |c| {
+        var wire: TestWire = undefined;
+        try wire.init();
+        defer wire.deinit();
+        wire.conn.head_only = true;
+        wire.conn.effort_notice = "rerouted";
+        wire.conn.effort_notice_json = notice_json;
+        try sut.sendResponseFramed(&wire.conn, "200 OK", c.content_type, c.body);
+        var buf: [1024]u8 = undefined;
+        const raw = wire.read(&buf);
+        var cl_buf: [64]u8 = undefined;
+        const want_cl = try std.fmt.bufPrint(&cl_buf, "Content-Length: {d}\r\n", .{c.want_len});
+        try t.expect(std.mem.indexOf(u8, raw, want_cl) != null);
+        try t.expect(std.mem.indexOf(u8, raw, "X-Sushi-Effort-Notice: rerouted\r\n") != null);
+        try t.expectEqualStrings("", http.responseBody(raw));
     }
 }

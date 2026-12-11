@@ -1942,11 +1942,14 @@ fn handleUpdate(allocator: std.mem.Allocator, stream: *http_conn.Conn, headers: 
     var vbuf: [64]u8 = undefined;
     const latest = update_mod.availableVersion(&vbuf);
     const update_key = server_state.g_admin_key orelse server_state.g_api_key;
+    var origin_it = http_head.fields(headers, "origin");
+    const first_origin = origin_it.next();
+    const single_origin: ?[]const u8 = if (origin_it.next() != null) "" else first_origin;
     const ask: update_mod.Ask = .{
         .bind_host = server_state.listen_host,
         .port = server_state.listen_port,
         .peer_loopback = http_conn.peerIsLoopback(stream),
-        .origin = http_head.value(headers, "origin"),
+        .origin = single_origin,
         .key_set = update_key != null,
         .key_ok = if (update_key) |k| http_conn.keyMatches(k, headers, raw_path) else true,
         .host_managed = server_state.host_managed,

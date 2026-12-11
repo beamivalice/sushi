@@ -12,6 +12,15 @@ const request_parse = @import("request_parse.zig");
 const stop_sequences = @import("stop_sequences.zig");
 const tool_calls_mod = @import("tool_calls.zig");
 
+/// First non-null JSON value among aliased keys (`a`, then `b`): an explicit JSON
+/// `null` under the camelCase key must not shadow a snake_case (or legacy) alias
+/// that SDKs/proxies filled in, and vice versa.
+fn getNonNull(obj: std.json.ObjectMap, a: []const u8, b: []const u8) ?std.json.Value {
+    if (obj.get(a)) |v| if (v != .null) return v;
+    if (obj.get(b)) |v| if (v != .null) return v;
+    return null;
+}
+
 pub const MODELS_PREFIX = "/v1beta/models/";
 
 pub const Action = enum {
@@ -259,7 +268,7 @@ pub fn parseRequest(
     errdefer req.deinit();
 
     // 1. Optional `systemInstruction` (or `system_instruction`) -> leading system turn.
-    if (root.get("systemInstruction") orelse root.get("system_instruction")) |sys_val| {
+    if (getNonNull(root, "systemInstruction", "system_instruction")) |sys_val| {
         if (try parseSystemInstruction(allocator, &req, sys_val)) |fault| {
             req.deinit();
             return .{ .fault = fault };
@@ -323,7 +332,7 @@ pub fn parseRequest(
     // 4. Optional `toolConfig`.
     var allowed_set = std.StringHashMap(void).init(allocator);
     defer allowed_set.deinit();
-    if (root.get("toolConfig") orelse root.get("tool_config")) |tc_val| {
+    if (getNonNull(root, "toolConfig", "tool_config")) |tc_val| {
         if (try parseToolConfig(allocator, &req, tc_val, &declared, &allowed_set)) |fault| {
             req.deinit();
             return .{ .fault = fault };
@@ -353,7 +362,7 @@ pub fn parseRequest(
     }
 
     // 5. Optional `generationConfig`.
-    if (root.get("generationConfig") orelse root.get("generation_config")) |gc_val| {
+    if (getNonNull(root, "generationConfig", "generation_config")) |gc_val| {
         if (try parseGenerationConfig(allocator, &req, gc_val)) |fault| {
             req.deinit();
             return .{ .fault = fault };
@@ -544,7 +553,7 @@ fn parseContentItem(
         // `agy` sends `functionResponse` parts under `role: "model"` (while standard Gemini
         // SDKs send them under `role: "user"`), and places parallel responses in one `parts[]`.
         // Always flush prior turn parts and emit one `role: "tool"` message per `functionResponse`.
-        if (pobj.get("functionResponse") orelse pobj.get("function_response")) |fr_val| {
+        if (getNonNull(pobj, "functionResponse", "function_response")) |fr_val| {
             switch (fr_val) {
                 .null => {},
                 .object => |fr| {
@@ -556,7 +565,7 @@ fn parseContentItem(
             }
         }
 
-        if (pobj.get("functionCall") orelse pobj.get("function_call")) |fc_val| {
+        if (getNonNull(pobj, "functionCall", "function_call")) |fc_val| {
             switch (fc_val) {
                 .null => {},
                 .object => |fc| {
@@ -574,7 +583,7 @@ fn parseContentItem(
             }
         }
 
-        if (pobj.get("inlineData") orelse pobj.get("inline_data")) |id_val| {
+        if (getNonNull(pobj, "inlineData", "inline_data")) |id_val| {
             switch (id_val) {
                 .null => {},
                 .object => |inl| {
@@ -585,7 +594,7 @@ fn parseContentItem(
             }
         }
 
-        if (pobj.get("fileData") orelse pobj.get("file_data")) |fd_val| {
+        if (getNonNull(pobj, "fileData", "file_data")) |fd_val| {
             switch (fd_val) {
                 .null => {},
                 else => {
@@ -771,7 +780,7 @@ fn appendInlineData(
     // DecodeGate acquisition on remaining parts; the request will 400 on `req.media_fault`).
     if (req.media_fault != null) return null;
 
-    const mime_val = inl.get("mimeType") orelse inl.get("mime_type") orelse
+    const mime_val = getNonNull(inl, "mimeType", "mime_type") orelse
         return try std.fmt.allocPrint(allocator, "'contents[{d}].parts[{d}].inlineData.mimeType' is required", .{ idx, pidx });
     const mime = switch (mime_val) {
         .string => |s| if (s.len > 0) s else return try std.fmt.allocPrint(allocator, "'contents[{d}].parts[{d}].inlineData.mimeType' must be non-empty", .{ idx, pidx }),
@@ -853,7 +862,7 @@ fn parseTools(
             .object => |o| o,
             else => return try std.fmt.allocPrint(allocator, "'tools[{d}]' must be an object", .{ti}),
         };
-        const decls_val = tobj.get("functionDeclarations") orelse tobj.get("function_declarations") orelse continue;
+        const decls_val = getNonNull(tobj, "functionDeclarations", "function_declarations") orelse continue;
         const decls = switch (decls_val) {
             .null => continue,
             .array => |a| a.items,
@@ -909,7 +918,7 @@ fn parseTools(
             try json_text.appendJsonString(allocator, &entry_buf, desc);
             try entry_buf.appendSlice(allocator, ",\"parameters\":");
 
-            if (decl.get("parametersJsonSchema") orelse decl.get("parameters_json_schema")) |pjs| {
+            if (getNonNull(decl, "parametersJsonSchema", "parameters_json_schema")) |pjs| {
                 switch (pjs) {
                     .null => try entry_buf.appendSlice(allocator, "{\"type\":\"object\",\"properties\":{}}"),
                     .object, .bool => {
@@ -956,7 +965,7 @@ fn parseToolConfig(
         .object => |o| o,
         else => return try std.fmt.allocPrint(allocator, "'toolConfig' must be an object", .{}),
     };
-    const fcc_val = obj.get("functionCallingConfig") orelse obj.get("function_calling_config") orelse return null;
+    const fcc_val = getNonNull(obj, "functionCallingConfig", "function_calling_config") orelse return null;
     const fcc = switch (fcc_val) {
         .null => return null,
         .object => |o| o,
@@ -982,7 +991,7 @@ fn parseToolConfig(
         }
     }
 
-    if (fcc.get("allowedFunctionNames") orelse fcc.get("allowed_function_names")) |afn_val| {
+    if (getNonNull(fcc, "allowedFunctionNames", "allowed_function_names")) |afn_val| {
         const arr = switch (afn_val) {
             .null => &[_]std.json.Value{},
             .array => |a| a.items,
@@ -1043,7 +1052,7 @@ fn parseGenerationConfig(
         },
     };
 
-    if (gc.get("topP") orelse gc.get("top_p")) |v| switch (v) {
+    if (getNonNull(gc, "topP", "top_p")) |v| switch (v) {
         .null => {},
         else => {
             const n = request_parse.jsonNumber(v) orelse
@@ -1055,7 +1064,7 @@ fn parseGenerationConfig(
         },
     };
 
-    if (gc.get("topK") orelse gc.get("top_k")) |v| switch (v) {
+    if (getNonNull(gc, "topK", "top_k")) |v| switch (v) {
         .null => {},
         else => {
             const n = request_parse.wholeNumber(v) orelse
@@ -1068,7 +1077,7 @@ fn parseGenerationConfig(
         },
     };
 
-    if (gc.get("maxOutputTokens") orelse gc.get("max_output_tokens")) |v| switch (v) {
+    if (getNonNull(gc, "maxOutputTokens", "max_output_tokens")) |v| switch (v) {
         .null => {},
         else => {
             const n = request_parse.wholeNumber(v) orelse
@@ -1094,7 +1103,7 @@ fn parseGenerationConfig(
         },
     };
 
-    if (gc.get("candidateCount") orelse gc.get("candidate_count")) |v| switch (v) {
+    if (getNonNull(gc, "candidateCount", "candidate_count")) |v| switch (v) {
         .null => {},
         else => {
             const n = request_parse.wholeNumber(v) orelse
@@ -1105,7 +1114,7 @@ fn parseGenerationConfig(
         },
     };
 
-    if (gc.get("stopSequences") orelse gc.get("stop_sequences")) |v| switch (v) {
+    if (getNonNull(gc, "stopSequences", "stop_sequences")) |v| switch (v) {
         .null => {},
         .array => |arr| {
             if (arr.items.len > stop_sequences.max_stops) {
@@ -1123,7 +1132,7 @@ fn parseGenerationConfig(
     };
 
     var explicit_mime: ?[]const u8 = null;
-    if (gc.get("responseMimeType") orelse gc.get("response_mime_type")) |v| switch (v) {
+    if (getNonNull(gc, "responseMimeType", "response_mime_type")) |v| switch (v) {
         .null => {},
         .string => |s| {
             explicit_mime = s;
@@ -1138,7 +1147,7 @@ fn parseGenerationConfig(
         else => return try std.fmt.allocPrint(allocator, "'generationConfig.responseMimeType' must be a string", .{}),
     };
 
-    if (gc.get("responseJsonSchema") orelse gc.get("response_json_schema")) |rjs| {
+    if (getNonNull(gc, "responseJsonSchema", "response_json_schema")) |rjs| {
         switch (rjs) {
             .null => {},
             .object, .bool => {
@@ -1157,7 +1166,7 @@ fn parseGenerationConfig(
             },
             else => return try std.fmt.allocPrint(allocator, "'generationConfig.responseJsonSchema' must be a JSON schema object", .{}),
         }
-    } else if (gc.get("responseSchema") orelse gc.get("response_schema")) |rs| {
+    } else if (getNonNull(gc, "responseSchema", "response_schema")) |rs| {
         switch (rs) {
             .null => {},
             .object => {
@@ -1177,17 +1186,17 @@ fn parseGenerationConfig(
         }
     }
 
-    if (gc.get("thinkingConfig") orelse gc.get("thinking_config")) |tc_val| {
+    if (getNonNull(gc, "thinkingConfig", "thinking_config")) |tc_val| {
         switch (tc_val) {
             .null => {},
             .object => |tc| {
                 req.gen.thinking.present = true;
-                if (tc.get("includeThoughts") orelse tc.get("include_thoughts")) |iv| switch (iv) {
+                if (getNonNull(tc, "includeThoughts", "include_thoughts")) |iv| switch (iv) {
                     .null => {},
                     .bool => |b| req.gen.thinking.include_thoughts = b,
                     else => return try std.fmt.allocPrint(allocator, "'generationConfig.thinkingConfig.includeThoughts' must be a boolean", .{}),
                 };
-                if (tc.get("thinkingBudget") orelse tc.get("thinking_budget")) |bv| switch (bv) {
+                if (getNonNull(tc, "thinkingBudget", "thinking_budget")) |bv| switch (bv) {
                     .null => {},
                     else => {
                         const n = request_parse.wholeNumber(bv) orelse
@@ -1199,7 +1208,7 @@ fn parseGenerationConfig(
                             return try std.fmt.allocPrint(allocator, "'generationConfig.thinkingConfig.thinkingBudget' is out of range", .{});
                     },
                 };
-                if (tc.get("thinkingLevel") orelse tc.get("thinking_level")) |lv| switch (lv) {
+                if (getNonNull(tc, "thinkingLevel", "thinking_level")) |lv| switch (lv) {
                     .null => {},
                     .string => |s| {
                         if (s.len == 0) {
@@ -2576,4 +2585,100 @@ test "writeChunk: zero heap allocations on normal text/thought deltas and bit-ex
     defer out.deinit();
     try writeChunk(&out.writer, a, big_spec);
     try testing.expectEqualStrings(expected_big, out.written());
+}
+
+test "hunt repro: explicit JSON null parametersJsonSchema and responseJsonSchema must not shadow legacy parameters and responseSchema" {
+    const body =
+        \\{
+        \\  "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+        \\  "tools": [{
+        \\    "functionDeclarations": [{
+        \\      "name": "get_weather",
+        \\      "parametersJsonSchema": null,
+        \\      "parameters": {
+        \\        "type": "OBJECT",
+        \\        "properties": {"city": {"type": "STRING"}},
+        \\        "required": ["city"]
+        \\      }
+        \\    }]
+        \\  }],
+        \\  "generationConfig": {
+        \\    "responseMimeType": "application/json",
+        \\    "responseJsonSchema": null,
+        \\    "responseSchema": {
+        \\      "type": "OBJECT",
+        \\      "properties": {"answer": {"type": "STRING"}},
+        \\      "required": ["answer"]
+        \\    }
+        \\  }
+        \\}
+    ;
+    var tp = try parseTestRequest(body, null);
+    defer tp.deinit();
+    const req = switch (tp.outcome) {
+        .ok => |*r| r,
+        .fault => return error.UnexpectedFault,
+    };
+    // Tool parameters must not be erased to empty properties when parametersJsonSchema is JSON null.
+    try testing.expect(req.tools_json != null);
+    try testing.expect(std.mem.indexOf(u8, req.tools_json.?, "\"city\"") != null);
+    // Structured output responseSchema must not be dropped when responseJsonSchema is JSON null.
+    try testing.expect(req.gen.response_schema_json != null);
+    try testing.expect(std.mem.indexOf(u8, req.gen.response_schema_json.?, "\"answer\"") != null);
+
+    // Explicit JSON null on camelCase keys falls through to snake_case aliases across all alias lookups.
+    const alias_body =
+        \\{
+        \\  "systemInstruction": null,
+        \\  "system_instruction": {"parts": [{"text": "be concise"}]},
+        \\  "contents": [{"role": "user", "parts": [
+        \\    {"text": "look"},
+        \\    {"inlineData": null, "inline_data": {"mimeType": null, "mime_type": "image/png", "data": "AA=="}}
+        \\  ]}],
+        \\  "tools": [{
+        \\    "functionDeclarations": null,
+        \\    "function_declarations": [{
+        \\      "name": "lookup",
+        \\      "parametersJsonSchema": null,
+        \\      "parameters_json_schema": {"type": "object", "properties": {"q": {"type": "string"}}}
+        \\    }]
+        \\  }],
+        \\  "generationConfig": null,
+        \\  "generation_config": {
+        \\    "responseMimeType": null,
+        \\    "response_mime_type": "application/json",
+        \\    "responseJsonSchema": null,
+        \\    "response_json_schema": null,
+        \\    "responseSchema": null,
+        \\    "response_schema": {"type": "OBJECT", "properties": {"ok": {"type": "BOOLEAN"}}},
+        \\    "thinkingConfig": null,
+        \\    "thinking_config": {
+        \\      "includeThoughts": null,
+        \\      "include_thoughts": false,
+        \\      "thinkingBudget": null,
+        \\      "thinking_budget": 256
+        \\    }
+        \\  }
+        \\}
+    ;
+    var tp_alias = try parseTestRequest(alias_body, null);
+    defer tp_alias.deinit();
+    const alias_req = switch (tp_alias.outcome) {
+        .ok => |*r| r,
+        .fault => return error.UnexpectedFault,
+    };
+    try testing.expectEqualStrings("system", alias_req.messages.items[0].role);
+    try testing.expectEqualStrings("be concise", alias_req.messages.items[0].content);
+    try testing.expectEqual(@as(usize, 1), alias_req.n_images);
+    try testing.expect(std.mem.indexOf(u8, alias_req.tools_json.?, "\"q\"") != null);
+    try testing.expect(std.mem.indexOf(u8, alias_req.gen.response_schema_json.?, "\"ok\"") != null);
+    try testing.expect(alias_req.gen.thinking.present);
+    try testing.expect(!alias_req.gen.thinking.include_thoughts);
+    try testing.expectEqual(@as(?i32, 256), alias_req.gen.thinking.budget);
+
+    // Explicit null on required inlineData.mimeType without mime_type still faults 400.
+    try expectParseFault(
+        "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"inlineData\":{\"mimeType\":null,\"data\":\"AA==\"}}]}]}",
+        "mimeType",
+    );
 }

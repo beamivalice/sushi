@@ -173,8 +173,10 @@ pub const table = [_]Spec{
     .{ .id = .responses_item, .pattern = "/v1/responses/", .match = .prefix, .allow = "GET, HEAD, DELETE", .admin_delete = true, .cross_origin = .always },
     .{ .id = .models_item, .pattern = "/v1/models/", .match = .prefix, .allow = "GET, HEAD" },
     .{ .id = .gemini_models, .pattern = "/v1beta/models/", .match = .prefix, .allow = "POST", .text_gen_post = true },
-    .{ .id = .board_worker_log, .pattern = "/api/board/workers/", .match = .prefix, .allow = "GET, HEAD", .admin = true, .cross_origin = .always },
+    // More specific external-item prefix first, or an external worker with id
+    // "log" (`/api/board/workers/external/log`) would be claimed by the log route.
     .{ .id = .board_workers_external_item, .pattern = "/api/board/workers/external/", .match = .prefix, .allow = "POST, DELETE", .admin = true, .cross_origin = .always },
+    .{ .id = .board_worker_log, .pattern = "/api/board/workers/", .match = .prefix, .allow = "GET, HEAD", .admin = true, .cross_origin = .always },
 };
 
 /// Extracts `<id>` from `/api/board/workers/<id>/log` (rejecting empty or multi-segment ids).
@@ -186,6 +188,8 @@ pub fn boardWorkerLogId(path: []const u8) ?[]const u8 {
     if (path.len <= prefix.len + suffix.len) return null;
     const id = path[prefix.len .. path.len - suffix.len];
     if (std.mem.indexOfScalar(u8, id, '/') != null) return null;
+    // `external` heads the external-worker namespace, never a log worker id.
+    if (std.mem.eql(u8, id, "external")) return null;
     return id;
 }
 
@@ -611,4 +615,26 @@ test "http_routes: 1.10 fleet endpoints enforce admin=true, CrossOriginGuard.alw
     }
     // Prefix `/api/board/workers/<id>/log` still works alongside the new exact worker endpoints.
     try testing.expectEqual(RouteId.board_worker_log, find("/api/board/workers/honey-bee-2/log").?.id);
+}
+
+test "hunt repro: external worker id 'log' is shadowed by board_worker_log prefix route" {
+    const spec = find("/api/board/workers/external/log") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(RouteId.board_workers_external_item, spec.id);
+    try testing.expect(methodAllowed(spec.allow, "DELETE"));
+    try testing.expectEqualStrings("log", boardWorkerExternalId("/api/board/workers/external/log").?);
+    try testing.expect(boardWorkerLogId("/api/board/workers/external/log") == null);
+
+    const hb = find("/api/board/workers/external/log/heartbeat") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(RouteId.board_workers_external_item, hb.id);
+    try testing.expectEqualStrings("log", boardWorkerExternalHeartbeatId("/api/board/workers/external/log/heartbeat").?);
+
+    const hb_item = find("/api/board/workers/external/heartbeat") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(RouteId.board_workers_external_item, hb_item.id);
+    try testing.expectEqualStrings("heartbeat", boardWorkerExternalId("/api/board/workers/external/heartbeat").?);
+    try testing.expect(boardWorkerExternalHeartbeatId("/api/board/workers/external/heartbeat") == null);
+
+    try testing.expectEqual(RouteId.board_workers_external_register, find("/api/board/workers/external/register").?.id);
+    try testing.expect(find("/api/board/workers/external/ext-1/log") == null);
+    try testing.expect(find("/api/board/workers/external/") == null);
+    try testing.expect(find("/api/board/workers/external") == null);
 }

@@ -741,9 +741,47 @@ fn sendHeadOnly(stream: *Conn, status: []const u8, content_type: []const u8, bod
     const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n{s}", .{ status, content_type, body_len, cors }) catch return error.Overflow;
     try stream.writeAllNoFlush(hdr);
     if (status.len > 0 and status[0] == '2') try writeServedModelHeader(stream);
+    try writeEffortNoticeHeader(stream);
+    try writeMaxTokensCutHeader(stream);
     try stream.writeAllNoFlush("\r\n");
     stream.length_framed = true;
     try stream.flush();
+}
+
+pub const EffortNoticeSplice = struct {
+    insert_at: usize,
+    extra: []const u8,
+};
+
+fn isJsonContentType(content_type: []const u8) bool {
+    const media = "application/json";
+    if (content_type.len < media.len or !std.ascii.eqlIgnoreCase(content_type[0..media.len], media)) return false;
+    const rest = std.mem.trimStart(u8, content_type[media.len..], " \t");
+    return rest.len == 0 or rest[0] == ';';
+}
+
+fn endsJsonValue(b: u8) bool {
+    return switch (b) {
+        '"', '}', ']', 'e', 'l', '0'...'9' => true,
+        else => false,
+    };
+}
+
+/// Computes where to splice `extra` (typically `,"effort_notice":...`) into a JSON object body.
+/// Returns null for non-object or malformed bodies and strips a leading comma on an empty `{}` object.
+pub fn planEffortNoticeSplice(body: []const u8, extra: []const u8) ?EffortNoticeSplice {
+    if (extra.len == 0 or body.len < 2) return null;
+    if (std.mem.indexOf(u8, body, "\"effort_notice\":") != null) return null;
+    const trimmed_end = std.mem.trimEnd(u8, body, " \t\r\n");
+    if (trimmed_end.len < 2 or trimmed_end[trimmed_end.len - 1] != '}') return null;
+    const trimmed = std.mem.trimStart(u8, trimmed_end, " \t\r\n");
+    if (trimmed.len < 2 or trimmed[0] != '{') return null;
+    const inner_end = std.mem.trimEnd(u8, trimmed_end[0 .. trimmed_end.len - 1], " \t\r\n");
+    const empty = std.mem.trim(u8, trimmed[1 .. trimmed.len - 1], " \t\r\n").len == 0;
+    if (!empty and !endsJsonValue(inner_end[inner_end.len - 1])) return null;
+    const spliced_extra = if (empty and extra[0] == ',') extra[1..] else extra;
+    if (spliced_extra.len == 0) return null;
+    return .{ .insert_at = inner_end.len, .extra = spliced_extra };
 }
 
 pub fn sendResponse(stream: *Conn, status: []const u8, content_type: []const u8, body: []const u8) !void {
@@ -761,10 +799,10 @@ pub fn sendResponseQuiet(stream: *Conn, status: []const u8, content_type: []cons
 }
 
 pub fn sendResponseFramed(stream: *Conn, status: []const u8, content_type: []const u8, body: []const u8) !void {
-    if (stream.head_only) return sendHeadOnly(stream, status, content_type, body.len);
     const extra = stream.effort_notice_json orelse "";
-    const inject = extra.len > 0 and body.len > 0 and body[body.len - 1] == '}' and std.mem.indexOf(u8, body, "\"effort_notice\":") == null;
-    const out_len = body.len + if (inject) extra.len else 0;
+    const splice = if (isJsonContentType(content_type)) planEffortNoticeSplice(body, extra) else null;
+    const out_len = body.len + if (splice) |s| s.extra.len else 0;
+    if (stream.head_only) return sendHeadOnly(stream, status, content_type, out_len);
     if (stream.ws_mode) |bridge| {
         if (body.len > 0) try bridge.sendText(body);
         return;
@@ -790,10 +828,10 @@ pub fn sendResponseFramed(stream: *Conn, status: []const u8, content_type: []con
     try writeMaxTokensCutHeader(stream);
     try stream.writeAllNoFlush("\r\n");
     stream.length_framed = true;
-    if (inject) {
-        try stream.writeAllNoFlush(body[0 .. body.len - 1]);
-        try stream.writeAllNoFlush(extra);
-        try stream.writeAll("}");
+    if (splice) |s| {
+        try stream.writeAllNoFlush(body[0..s.insert_at]);
+        try stream.writeAllNoFlush(s.extra);
+        try stream.writeAll(body[s.insert_at..]);
     } else if (body.len > 0) {
         try stream.writeAll(body);
     } else try stream.flush();
@@ -1057,6 +1095,8 @@ pub fn crossOriginRefusedForPeerParsed(
         .ws_upgrade => std.mem.eql(u8, method, "GET") and parsed.isWsUpgrade(),
     };
     if (!guarded) return false;
+    // RFC 6454 Origin is single-valued; fail closed on duplicates so a leading loopback Origin cannot mask another.
+    if (parsed.origin_multi) return true;
     const origin = parsed.origin orelse return false;
     return crossOriginRefusedCore(origin, parsed.host, parsed.host, host, port, peer_is_loopback, own_local_host);
 }
@@ -1082,7 +1122,10 @@ pub fn crossOriginRefusedForPeer(
         .ws_upgrade => std.mem.eql(u8, method, "GET") and ws_mod.isUpgrade(headers),
     };
     if (!guarded) return false;
-    const origin = http_head.value(headers, "origin") orelse return false;
+    var origin_it = http_head.fields(headers, "origin");
+    const origin = origin_it.next() orelse return false;
+    // RFC 6454 Origin is single-valued; fail closed on duplicates so a leading loopback Origin cannot mask another.
+    if (origin_it.next() != null) return true;
     var host_it = http_head.fields(headers, "host");
     const first_host = host_it.next();
     const unique_host = if (host_it.next() == null) first_host else null;
