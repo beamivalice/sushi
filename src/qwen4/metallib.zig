@@ -905,8 +905,6 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "RATIO", .kind = .fc_int },
             .{ .name = "BITS", .kind = .fc_int, .ints = &.{ 2, 3, 4, 6, 8 } },
             .{ .name = "GS", .kind = .fc_int, .ints = &.{ 32, 64, 128 } },
-            // The packed tile walks one query a threadgroup; PAIR is fixed off.
-            .{ .name = "PAIR", .kind = .ct_bool, .bools = &.{false} },
         },
         .fc_filter = qsaRatioFilter,
     },
