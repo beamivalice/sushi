@@ -144,7 +144,7 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
             std.fs.path.dirname(p) orelse ""
         else
             "";
-        const loop_layers: ?[]Trunk.MoeLayerWeights = xfm.moe_layers;
+        const loop_layers: ?[]trunk.MoeLayerWeights = xfm.moe_layers;
         var loop_owned = std.ArrayList(mlx.mlx_array).empty;
         defer loop_owned.deinit(allocator);
         if (try qwen4_loop_rt.loadForConfigLayers(io, allocator, &xfm.config, model_dir, s, loop_layers, &loop_owned)) |rt| {

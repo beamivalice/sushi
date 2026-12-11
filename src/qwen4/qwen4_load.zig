@@ -78,7 +78,6 @@ pub fn residentLoadBytes(
         if (qwen4_loop.foldedProjList(allocator, mt, geom, RepAll.rep, @ptrCast(&dummy))) |projs| {
             defer allocator.free(projs);
             if (qwen4_loop.probeFoldedTrunk(allocator, io, dir, mt, geom, projs)) |fp| {
-                config.loop.folded_rate_n = fp.rate_n;
                 return base +| fp.resident_bytes +| (16 << 20);
             }
         } else |_| {}

@@ -97,6 +97,7 @@ shared-arch-seam src/main.zig:hy4_census encoder converter re-export for legacy 
 shared-arch-seam src/main.zig:has_step5 encoder converter arch-presence flag for legacy 1.x sushi convert
 shared-arch-seam src/main.zig:step5_config encoder converter re-export for legacy 1.x sushi convert
 shared-arch-seam src/main.zig:step5_census encoder converter re-export for legacy 1.x sushi convert
+shared-arch-seam src/main.zig:qwen4_loop encoder converter re-export for sushi convert stq fold-loop
 shared-arch-seam src/model.zig:dsv41 ModelConfig OwnConfig optional arch geometry slot (docs/engine-arch-seam.md)
 shared-arch-seam src/model.zig:hy4flash ModelConfig OwnConfig optional arch geometry slot (docs/engine-arch-seam.md)
 shared-arch-seam src/model.zig:step5 ModelConfig OwnConfig optional arch geometry slot (docs/engine-arch-seam.md)

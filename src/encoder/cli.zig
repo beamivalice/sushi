@@ -1225,8 +1225,8 @@ fn convertVisionAffine(allocator: std.mem.Allocator, io: std.Io, opts: Options) 
 }
 
 fn isQwen4Pack(io: std.Io, allocator: std.mem.Allocator, pack_dir: []const u8) bool {
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = std.fs.path.join(&path_buf, &.{ pack_dir, "config.json" }) catch return false;
+    const path = std.fs.path.join(allocator, &.{ pack_dir, "config.json" }) catch return false;
+    defer allocator.free(path);
     const raw = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1 << 20)) catch return false;
     defer allocator.free(raw);
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return false;

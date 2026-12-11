@@ -6,6 +6,9 @@ const std = @import("std");
 const mlx = @import("../mlx.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
 const trunk_mod = @import("../trunk.zig");
+const trunk_stq = @import("../trunk_stq.zig");
+const sushi_exl3 = @import("sushi_exl3");
+const Linear = @import("../linear.zig").Linear;
 const kv_quant = @import("../kv_quant.zig");
 const moe_gqmv = @import("../moe_gqmv.zig");
 
@@ -468,11 +471,20 @@ pub const FoldedSlice = struct {
     out_w: mlx.mlx_array = .{ .ctx = null },
     out_s: mlx.mlx_array = .{ .ctx = null },
     out_b: mlx.mlx_array = .{ .ctx = null },
-    qkv: trunk_mod.Linear = .absent,
-    z: trunk_mod.Linear = .absent,
-    a: trunk_mod.Linear = .absent,
-    b: trunk_mod.Linear = .absent,
-    out: trunk_mod.Linear = .absent,
+    qkv: Linear = .absent,
+    z: Linear = .absent,
+    a: Linear = .absent,
+    b: Linear = .absent,
+    out: Linear = .absent,
+    qkvz_stack: ?trunk_stq.Shared = null,
+    qkvzab_w: mlx.mlx_array = .{ .ctx = null },
+    qkvzab_s: mlx.mlx_array = .{ .ctx = null },
+    qkvzab_b: mlx.mlx_array = .{ .ctx = null },
+    qkvzab: Linear = .absent,
+    ab_w: mlx.mlx_array = .{ .ctx = null },
+    ab_s: mlx.mlx_array = .{ .ctx = null },
+    ab_b: mlx.mlx_array = .{ .ctx = null },
+    ab: Linear = .absent,
     // QSA (full attention)
     q_w: mlx.mlx_array = .{ .ctx = null },
     q_s: mlx.mlx_array = .{ .ctx = null },
@@ -486,15 +498,20 @@ pub const FoldedSlice = struct {
     o_w: mlx.mlx_array = .{ .ctx = null },
     o_s: mlx.mlx_array = .{ .ctx = null },
     o_b: mlx.mlx_array = .{ .ctx = null },
-    q: trunk_mod.Linear = .absent,
-    k: trunk_mod.Linear = .absent,
-    v: trunk_mod.Linear = .absent,
-    o: trunk_mod.Linear = .absent,
+    q: Linear = .absent,
+    k: Linear = .absent,
+    v: Linear = .absent,
+    o: Linear = .absent,
+    qkv_stack: ?trunk_stq.Shared = null,
+    qkv_idx_w: mlx.mlx_array = .{ .ctx = null },
+    qkv_idx_s: mlx.mlx_array = .{ .ctx = null },
+    qkv_idx_b: mlx.mlx_array = .{ .ctx = null },
+    qkv_idx: Linear = .absent,
     // MoE router + shared expert
     router_w: mlx.mlx_array = .{ .ctx = null },
     router_s: mlx.mlx_array = .{ .ctx = null },
     router_b: mlx.mlx_array = .{ .ctx = null },
-    router: trunk_mod.Linear = .absent,
+    router: Linear = .absent,
     shared_gate_w: mlx.mlx_array = .{ .ctx = null },
     shared_gate_s: mlx.mlx_array = .{ .ctx = null },
     shared_gate_b: mlx.mlx_array = .{ .ctx = null },
@@ -504,9 +521,11 @@ pub const FoldedSlice = struct {
     shared_down_w: mlx.mlx_array = .{ .ctx = null },
     shared_down_s: mlx.mlx_array = .{ .ctx = null },
     shared_down_b: mlx.mlx_array = .{ .ctx = null },
-    shared_gate: trunk_mod.Linear = .absent,
-    shared_up: trunk_mod.Linear = .absent,
-    shared_down: trunk_mod.Linear = .absent,
+    shared_gate: Linear = .absent,
+    shared_up: Linear = .absent,
+    shared_down: Linear = .absent,
+    shared_gate_up_stack: ?trunk_stq.Shared = null,
+    shared_geo: [@intCast(sushi_exl3.policy.GATED_FOLD_MAX_ROWS)]?sushi_exl3.riders_gated.Geometry = @splat(null),
     has_gdn: bool = false,
     has_attn: bool = false,
 
@@ -535,6 +554,15 @@ pub const FoldedSlice = struct {
                 s.a = la.a;
                 s.b = la.b;
                 s.out = la.out;
+                s.qkvz_stack = la.qkvz_stack;
+                s.qkvzab_w = la.qkvzab_w;
+                s.qkvzab_s = la.qkvzab_s;
+                s.qkvzab_b = la.qkvzab_b;
+                s.qkvzab = la.qkvzab;
+                s.ab_w = la.ab_w;
+                s.ab_s = la.ab_s;
+                s.ab_b = la.ab_b;
+                s.ab = la.ab;
             },
             .full => |*fa| {
                 s.has_attn = true;
@@ -554,6 +582,11 @@ pub const FoldedSlice = struct {
                 s.k = fa.k;
                 s.v = fa.v;
                 s.o = fa.o;
+                s.qkv_stack = fa.qkv_stack;
+                s.qkv_idx_w = fa.qkv_idx_w;
+                s.qkv_idx_s = fa.qkv_idx_s;
+                s.qkv_idx_b = fa.qkv_idx_b;
+                s.qkv_idx = fa.qkv_idx;
             },
         }
         if (lw.mlp == .moe) {
@@ -574,12 +607,13 @@ pub const FoldedSlice = struct {
             s.shared_gate = mw.shared_gate;
             s.shared_up = mw.shared_up;
             s.shared_down = mw.shared_down;
+            s.shared_gate_up_stack = mw.shared_gate_up_stack;
+            s.shared_geo = mw.shared_geo;
         }
         return s;
     }
 
-    /// Writes this slice into `lw`, nulling every stacked fast path so decode/verify/prefill
-    /// arms read the (folded or stock) per-projection banks.
+    /// Writes this slice (including its stacked fast paths and `shared_geo`) into `lw`.
     pub fn applyTo(self: *const FoldedSlice, lw: *trunk_mod.MoeLayerWeights) void {
         if (self.has_gdn) {
             if (lw.attn == .linear) {
@@ -604,15 +638,15 @@ pub const FoldedSlice = struct {
                 la.a = self.a;
                 la.b = self.b;
                 la.out = self.out;
-                la.qkvz_stack = null;
-                la.qkvzab_w = .{ .ctx = null };
-                la.qkvzab_s = .{ .ctx = null };
-                la.qkvzab_b = .{ .ctx = null };
-                la.qkvzab = .absent;
-                la.ab_w = .{ .ctx = null };
-                la.ab_s = .{ .ctx = null };
-                la.ab_b = .{ .ctx = null };
-                la.ab = .absent;
+                la.qkvz_stack = self.qkvz_stack;
+                la.qkvzab_w = self.qkvzab_w;
+                la.qkvzab_s = self.qkvzab_s;
+                la.qkvzab_b = self.qkvzab_b;
+                la.qkvzab = self.qkvzab;
+                la.ab_w = self.ab_w;
+                la.ab_s = self.ab_s;
+                la.ab_b = self.ab_b;
+                la.ab = self.ab;
             }
         } else if (self.has_attn) {
             if (lw.attn == .full) {
@@ -633,11 +667,11 @@ pub const FoldedSlice = struct {
                 fa.k = self.k;
                 fa.v = self.v;
                 fa.o = self.o;
-                fa.qkv_stack = null;
-                fa.qkv_idx_w = .{ .ctx = null };
-                fa.qkv_idx_s = .{ .ctx = null };
-                fa.qkv_idx_b = .{ .ctx = null };
-                fa.qkv_idx = .absent;
+                fa.qkv_stack = self.qkv_stack;
+                fa.qkv_idx_w = self.qkv_idx_w;
+                fa.qkv_idx_s = self.qkv_idx_s;
+                fa.qkv_idx_b = self.qkv_idx_b;
+                fa.qkv_idx = self.qkv_idx;
             }
         }
         if (lw.mlp == .moe) {
@@ -655,8 +689,8 @@ pub const FoldedSlice = struct {
             mw.shared_gate = self.shared_gate;
             mw.shared_up = self.shared_up;
             mw.shared_down = self.shared_down;
-            mw.shared_gate_up_stack = null;
-            mw.shared_geo = @splat(null);
+            mw.shared_gate_up_stack = self.shared_gate_up_stack;
+            mw.shared_geo = self.shared_geo;
         }
     }
 };

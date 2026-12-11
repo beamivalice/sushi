@@ -444,7 +444,7 @@ pub fn f16ToF32(bits: u16) f32 {
     } else if (exp == 31) {
         out |= 0x7F80_0000 | (frac << 13);
     } else {
-        out |= (@as(u32, exp - 15 + 127) << 23) | (frac << 13);
+        out |= ((exp + 112) << 23) | (frac << 13);
     }
     return @bitCast(out);
 }
@@ -1007,7 +1007,7 @@ pub const FoldedProj = struct {
     rep: FoldedRep,
 };
 
-fn computeBaseTrunkSha256Qwen4(
+pub fn computeBaseTrunkSha256Qwen4(
     gpa: std.mem.Allocator,
     io: std.Io,
     pack_dir: []const u8,
@@ -1076,10 +1076,6 @@ fn computeBaseTrunkSha256Qwen4(
                 const stq_name = std.fmt.bufPrint(&nb, "trunk-stq-L{d:0>2}.safetensors", .{li}) catch "";
                 var nb2: [48]u8 = undefined;
                 const aff_name = std.fmt.bufPrint(&nb2, "trunk-L{d:0>2}.safetensors", .{li}) catch "";
-                const has_stq = dir.statFile(io, stq_name, .{}) catch true;
-                const has_aff = dir.statFile(io, aff_name, .{}) catch true;
-                _ = has_stq;
-                _ = has_aff;
                 if ((dir.statFile(io, stq_name, .{}) catch null) == null and (dir.statFile(io, aff_name, .{}) catch null) == null) {
                     all_per_layer = false;
                     break;
@@ -2913,7 +2909,7 @@ test "qwen4_loop fold: runtime digest folds folded digest distinctly, live diges
     const fd = folded.digest();
     try t.expect(fd != 0);
     try t.expect(mt.runtimeDigestWithFolded(spec, fd) != live);
-    try t.expect(mt.runtimeDigestWithFolded(spec, fd) != mt.runtimeDigestWithFolded(spec, fd | 2));
+    try t.expect(mt.runtimeDigestWithFolded(spec, fd) != mt.runtimeDigestWithFolded(spec, fd ^ 2));
     // Bare --loop --loop-depth 2 --loopcd-omega 0.25 resolves to the same live digest.
     const bare: LoopSpec = .{ .enabled = true };
     try t.expectEqual(live, blk: {

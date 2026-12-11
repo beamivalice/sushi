@@ -14,7 +14,6 @@ const qwen4_loop = @import("qwen4_loop.zig");
 const qwen4_common = @import("qwen4_common.zig");
 const model_weights = @import("../model_weights.zig");
 const trunk_mod = @import("../trunk.zig");
-const layer_weights = @import("../layer_weights.zig");
 const trunk_stq = @import("../trunk_stq.zig");
 const linear_mod = @import("../linear.zig");
 
@@ -158,8 +157,15 @@ pub const LoopRuntime = struct {
         for (self.coda_loras) |*l| appendLayerLora(vec, l);
         const appendSlice = struct {
             fn f(v: mlx.mlx_vector_array, sl: *const qwen4_common.FoldedSlice) void {
-                inline for (.{ &sl.qkv_w, &sl.qkv_s, &sl.qkv_b, &sl.z_w, &sl.z_s, &sl.z_b, &sl.a_w, &sl.a_s, &sl.a_b, &sl.b_w, &sl.b_s, &sl.b_b, &sl.out_w, &sl.out_s, &sl.out_b, &sl.q_w, &sl.q_s, &sl.q_b, &sl.k_w, &sl.k_s, &sl.k_b, &sl.v_w, &sl.v_s, &sl.v_b, &sl.o_w, &sl.o_s, &sl.o_b, &sl.router_w, &sl.router_s, &sl.router_b, &sl.shared_gate_w, &sl.shared_gate_s, &sl.shared_gate_b, &sl.shared_up_w, &sl.shared_up_s, &sl.shared_up_b, &sl.shared_down_w, &sl.shared_down_s, &sl.shared_down_b }) |arr| {
+                inline for (.{ &sl.qkv_w, &sl.qkv_s, &sl.qkv_b, &sl.z_w, &sl.z_s, &sl.z_b, &sl.a_w, &sl.a_s, &sl.a_b, &sl.b_w, &sl.b_s, &sl.b_b, &sl.ab_w, &sl.ab_s, &sl.ab_b, &sl.out_w, &sl.out_s, &sl.out_b, &sl.q_w, &sl.q_s, &sl.q_b, &sl.k_w, &sl.k_s, &sl.k_b, &sl.v_w, &sl.v_s, &sl.v_b, &sl.o_w, &sl.o_s, &sl.o_b, &sl.router_w, &sl.router_s, &sl.router_b, &sl.shared_gate_w, &sl.shared_gate_s, &sl.shared_gate_b, &sl.shared_up_w, &sl.shared_up_s, &sl.shared_up_b, &sl.shared_down_w, &sl.shared_down_s, &sl.shared_down_b }) |arr| {
                     if (arr.*.ctx != null) _ = mlx.mlx_vector_array_append_value(v, arr.*);
+                }
+                inline for (.{ sl.qkvz_stack, sl.qkv_stack, sl.shared_gate_up_stack }) |st_opt| {
+                    if (st_opt) |st| {
+                        inline for (.{ st.p.trellis, st.p.suh, st.p.svh }) |arr| {
+                            if (arr.ctx != null) _ = mlx.mlx_vector_array_append_value(v, arr);
+                        }
+                    }
                 }
             }
         }.f;
@@ -1146,44 +1152,36 @@ fn loadFoldedTriple(
     switch (rep) {
         .stq => {
             const tname = std.fmt.bufPrint(&nb[0], "{s}.trellis", .{base}) catch return error.NameTooLong;
-            const uname = std.fmt.bufPrint(&nb[1], "{s}.suh", .{base}) catch return error.NameTooLong;
-            const vname = std.fmt.bufPrint(&nb[2], "{s}.svh", .{base}) catch return error.NameTooLong;
-            _ = try trunk_stq.load(weights, base, config.trunk_quant, owned, gpa, s) orelse {
+            const triple = try trunk_stq.load(weights, base, config.trunk_quant, owned, gpa, s) orelse {
                 log.err("[qwen4] folded_trunk: missing STQ bank {s}\n", .{tname});
                 return error.MissingWeight;
             };
-            // `trunk_stq.load` already appended the views; re-read them by name.
-            const tr = weights.get(tname) orelse return error.MissingWeight;
-            const su = weights.get(uname) orelse return error.MissingWeight;
-            const sv = weights.get(vname) orelse return error.MissingWeight;
-            // The views were reshaped by load(); recover them via the triple it built is
-            // not exposed, so rebuild the same views here (owned by `owned`).
-            const tsh = mlx.getShape(tr);
-            if (tsh.len != 3) return error.MissingWeight;
-            const in_dim: c_int = tsh[0] * 16;
-            const out_dim: c_int = tsh[1] * 16;
-            var wv = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(wv);
-            try mlx.check(mlx.mlx_reshape(&wv, tr, &[_]c_int{ 1, tsh[0], tsh[1], tsh[2] }, 4, s));
-            try owned.append(gpa, wv);
-            var sv2 = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(sv2);
-            try mlx.check(mlx.mlx_reshape(&sv2, su, &[_]c_int{ 1, in_dim }, 2, s));
-            try owned.append(gpa, sv2);
-            var bv2 = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(bv2);
-            try mlx.check(mlx.mlx_reshape(&bv2, sv, &[_]c_int{ 1, out_dim }, 2, s));
-            try owned.append(gpa, bv2);
-            bytes_out.* += @as(u64, @intCast(mlx.mlx_array_size(wv) * mlx.mlx_array_itemsize(wv) + mlx.mlx_array_size(sv2) * mlx.mlx_array_itemsize(sv2) + mlx.mlx_array_size(bv2) * mlx.mlx_array_itemsize(bv2)));
-            try putTriple(dst_w, dst_s, dst_b, dst_lin, config, wv, sv2, bv2);
+            bytes_out.* += @as(u64, @intCast(
+                mlx.mlx_array_size(triple.w) * mlx.mlx_array_itemsize(triple.w) +
+                    mlx.mlx_array_size(triple.s) * mlx.mlx_array_itemsize(triple.s) +
+                    mlx.mlx_array_size(triple.b) * mlx.mlx_array_itemsize(triple.b),
+            ));
+            try putTriple(dst_w, dst_s, dst_b, dst_lin, config, triple.w, triple.s, triple.b);
         },
         .affine8 => {
             const wname = std.fmt.bufPrint(&nb[0], "{s}.weight", .{base}) catch return error.NameTooLong;
             const sname = std.fmt.bufPrint(&nb[1], "{s}.scales", .{base}) catch return error.NameTooLong;
             const bname = std.fmt.bufPrint(&nb[2], "{s}.biases", .{base}) catch return error.NameTooLong;
-            const w = weights.get(wname) orelse return error.MissingWeight;
-            const sc = weights.get(sname) orelse return error.MissingWeight;
-            const bi = weights.get(bname) orelse return error.MissingWeight;
+            const w_src = weights.get(wname) orelse return error.MissingWeight;
+            const sc_src = weights.get(sname) orelse return error.MissingWeight;
+            const bi_src = weights.get(bname) orelse return error.MissingWeight;
+            var w = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(w);
+            try mlx.check(mlx.mlx_copy(&w, w_src, s));
+            try owned.append(gpa, w);
+            var sc = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(sc);
+            try mlx.check(mlx.mlx_copy(&sc, sc_src, s));
+            try owned.append(gpa, sc);
+            var bi = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(bi);
+            try mlx.check(mlx.mlx_copy(&bi, bi_src, s));
+            try owned.append(gpa, bi);
             bytes_out.* += @as(u64, @intCast(mlx.mlx_array_size(w) * mlx.mlx_array_itemsize(w) + mlx.mlx_array_size(sc) * mlx.mlx_array_itemsize(sc) + mlx.mlx_array_size(bi) * mlx.mlx_array_itemsize(bi)));
             try putTriple(dst_w, dst_s, dst_b, dst_lin, config, w, sc, bi);
         },
@@ -1194,7 +1192,7 @@ fn loadFoldedTriple(
             // loader (`[in, out]`); folded BF16 keeps the stored [out, in] and transposes here.
             var wt = mlx.mlx_array_new();
             errdefer _ = mlx.mlx_array_free(wt);
-            try mlx.check(mlx.mlx_transpose(&wt, w, &[_]c_int{ 1, 0 }, 2, s));
+            try mlx.check(mlx.mlx_transpose(&wt, w, s));
             try mlx.check(mlx.mlx_contiguous(&wt, wt, false, s));
             try owned.append(gpa, wt);
             bytes_out.* += @as(u64, @intCast(mlx.mlx_array_size(wt) * mlx.mlx_array_itemsize(wt)));
@@ -1263,8 +1261,25 @@ pub fn loadFoldedSlots(
         var slot: qwen4_common.FoldedSlot = .{ .stock = qwen4_common.FoldedSlice.capture(&layers[lid]), .folded = .{} };
         slot.folded.has_gdn = slot.stock.has_gdn;
         slot.folded.has_attn = slot.stock.has_attn;
-        // Start folded from stock, overwrite each adapted projection below.
+        // Start folded from stock, clearing stock's stacked fast paths so we never alias
+        // stock's stacked GEMMs on adapted passes; below we re-fuse folded banks identically
+        // (`qkvz_stack`, `ab`, `qkv_stack`, `shared_gate_up_stack`) while keeping `shared_geo`.
         slot.folded = slot.stock;
+        slot.folded.qkvz_stack = null;
+        slot.folded.qkvzab_w = .{ .ctx = null };
+        slot.folded.qkvzab_s = .{ .ctx = null };
+        slot.folded.qkvzab_b = .{ .ctx = null };
+        slot.folded.qkvzab = .absent;
+        slot.folded.ab_w = .{ .ctx = null };
+        slot.folded.ab_s = .{ .ctx = null };
+        slot.folded.ab_b = .{ .ctx = null };
+        slot.folded.ab = .absent;
+        slot.folded.qkv_stack = null;
+        slot.folded.qkv_idx_w = .{ .ctx = null };
+        slot.folded.qkv_idx_s = .{ .ctx = null };
+        slot.folded.qkv_idx_b = .{ .ctx = null };
+        slot.folded.qkv_idx = .absent;
+        slot.folded.shared_gate_up_stack = null;
         var j = idx;
         while (j < projs.len and projs[j].pass == first.pass and projs[j].layer == lid) : (j += 1) {
             const p = projs[j];
@@ -1289,12 +1304,76 @@ pub fn loadFoldedSlots(
                 .shared_down => try loadFoldedTriple(&folded_w, base, p.rep, config, owned, gpa, s, &slot.folded.shared_down_w, &slot.folded.shared_down_s, &slot.folded.shared_down_b, &slot.folded.shared_down, &added),
             }
         }
+        // Re-fuse stacked fast paths on the folded slice so adapted passes execute the exact
+        // same single-GEMM stacks as pass 0 (0% adapter tax): qkvz_stack, ab, qkv_stack,
+        // and shared_gate_up_stack.
+        if (slot.folded.has_gdn) {
+            if (slot.folded.qkv == .trellis and slot.folded.z == .trellis) {
+                var t_qkv: trunk_stq.Triple = .{ .w = slot.folded.qkv_w, .s = slot.folded.qkv_s, .b = slot.folded.qkv_b };
+                var t_z: trunk_stq.Triple = .{ .w = slot.folded.z_w, .s = slot.folded.z_s, .b = slot.folded.z_b };
+                if (try trunk_stq.fuse(&.{ &t_qkv, &t_z }, owned, gpa, s)) |st| {
+                    slot.folded.qkvz_stack = st;
+                    try putTriple(&slot.folded.qkv_w, &slot.folded.qkv_s, &slot.folded.qkv_b, &slot.folded.qkv, config, t_qkv.w, t_qkv.s, t_qkv.b);
+                    try putTriple(&slot.folded.z_w, &slot.folded.z_s, &slot.folded.z_b, &slot.folded.z, config, t_z.w, t_z.s, t_z.b);
+                }
+            }
+            if (slot.folded.a == .affine and slot.folded.b == .affine) {
+                const cat2 = struct {
+                    fn run(a0: A, b0: A, own: *std.ArrayList(A), alloc: std.mem.Allocator, st: S) !A {
+                        var out = mlx.mlx_array_new();
+                        errdefer _ = mlx.mlx_array_free(out);
+                        const pair = [_]A{ a0, b0 };
+                        const v = mlx.mlx_vector_array_new_data(&pair, 2);
+                        defer _ = mlx.mlx_vector_array_free(v);
+                        try mlx.check(mlx.mlx_concatenate_axis(&out, v, 0, st));
+                        try own.append(alloc, out);
+                        return out;
+                    }
+                }.run;
+                const ab_w = try cat2(slot.folded.a_w, slot.folded.b_w, owned, gpa, s);
+                const ab_s = try cat2(slot.folded.a_s, slot.folded.b_s, owned, gpa, s);
+                const ab_b = if (slot.folded.a_b.ctx != null and slot.folded.b_b.ctx != null)
+                    try cat2(slot.folded.a_b, slot.folded.b_b, owned, gpa, s)
+                else
+                    A{ .ctx = null };
+                try putTriple(&slot.folded.ab_w, &slot.folded.ab_s, &slot.folded.ab_b, &slot.folded.ab, config, ab_w, ab_s, ab_b);
+            }
+        } else if (slot.folded.has_attn) {
+            if (slot.folded.q == .trellis and slot.folded.k == .trellis and slot.folded.v == .trellis) {
+                var t_q: trunk_stq.Triple = .{ .w = slot.folded.q_w, .s = slot.folded.q_s, .b = slot.folded.q_b };
+                var t_k: trunk_stq.Triple = .{ .w = slot.folded.k_w, .s = slot.folded.k_s, .b = slot.folded.k_b };
+                var t_v: trunk_stq.Triple = .{ .w = slot.folded.v_w, .s = slot.folded.v_s, .b = slot.folded.v_b };
+                if (try trunk_stq.fuse(&.{ &t_q, &t_k, &t_v }, owned, gpa, s)) |st| {
+                    slot.folded.qkv_stack = st;
+                    try putTriple(&slot.folded.q_w, &slot.folded.q_s, &slot.folded.q_b, &slot.folded.q, config, t_q.w, t_q.s, t_q.b);
+                    try putTriple(&slot.folded.k_w, &slot.folded.k_s, &slot.folded.k_b, &slot.folded.k, config, t_k.w, t_k.s, t_k.b);
+                    try putTriple(&slot.folded.v_w, &slot.folded.v_s, &slot.folded.v_b, &slot.folded.v, config, t_v.w, t_v.s, t_v.b);
+                }
+            }
+        }
+        if (slot.folded.shared_gate == .trellis and slot.folded.shared_up == .trellis) {
+            var t_sg: trunk_stq.Triple = .{ .w = slot.folded.shared_gate_w, .s = slot.folded.shared_gate_s, .b = slot.folded.shared_gate_b };
+            var t_su: trunk_stq.Triple = .{ .w = slot.folded.shared_up_w, .s = slot.folded.shared_up_s, .b = slot.folded.shared_up_b };
+            if (try trunk_stq.fuse(&.{ &t_sg, &t_su }, owned, gpa, s)) |st| {
+                slot.folded.shared_gate_up_stack = st;
+                try putTriple(&slot.folded.shared_gate_w, &slot.folded.shared_gate_s, &slot.folded.shared_gate_b, &slot.folded.shared_gate, config, t_sg.w, t_sg.s, t_sg.b);
+                try putTriple(&slot.folded.shared_up_w, &slot.folded.shared_up_s, &slot.folded.shared_up_b, &slot.folded.shared_up, config, t_su.w, t_su.s, t_su.b);
+            }
+        }
         if (first.pass == 0) {
             rt.coda_folded[lid - mt.core_end] = slot;
         } else {
             rt.core_folded[(first.pass - 1) * core_len + (lid - mt.core_start)] = slot;
         }
         idx = j;
+    }
+    // Materialize every reshaped/copied/transposed folded tensor before `folded_w.deinit()`
+    // so all Metal buffers are standalone and resident prior to Cooler `core.seal()`.
+    if (owned.items.len > owned_start) {
+        const eval_slice = owned.items[owned_start..];
+        const vec = mlx.mlx_vector_array_new_data(eval_slice.ptr, eval_slice.len);
+        defer _ = mlx.mlx_vector_array_free(vec);
+        try mlx.check(mlx.mlx_eval(vec));
     }
     rt.folded_resident_bytes = added;
     rt.folded_active = true;

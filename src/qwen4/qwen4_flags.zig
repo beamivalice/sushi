@@ -159,7 +159,7 @@ pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, 
             }
         } else |_| {}
         break :blk_res (qwen4_loop.estimateResidentBytesFromDir(gpa, io, dir) catch 0);
-    };
+    } else 0;
     config.loop.planned_active = planned;
     config.loop.probed = true;
     config.loop.depth = eff_depth;

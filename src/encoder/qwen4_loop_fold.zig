@@ -29,9 +29,7 @@ const pack = @import("pack.zig");
 const pool_mod = @import("pool.zig");
 const st = @import("safetensors.zig");
 const stages_mod = @import("stages.zig");
-const qwen4_loop = @import("../qwen4/qwen4_loop.zig");
-
-const A = mlx.mlx_array;
+const qwen4_loop = host.qwen4_loop;
 
 pub const Options = struct {
     pack_dir: []const u8,
@@ -191,10 +189,8 @@ fn copyU32(a: std.mem.Allocator, bytes: []const u8) ![]u32 {
     return out;
 }
 
-/// Stored BF16/F16 word bytes -> f32 words in the manifest dtype.
-fn wordsToF32(a: std.mem.Allocator, bytes: []const u8, wdt: qwen4_loop.WeightDtype) ![]f32 {
-    const words = try copyU16(a, bytes);
-    defer a.free(words);
+/// Stored BF16/F16 words -> f32 in the manifest dtype.
+fn wordsToF32(a: std.mem.Allocator, words: []const u16, wdt: qwen4_loop.WeightDtype) ![]f32 {
     const out = try a.alloc(f32, words.len);
     for (out, words) |*o, w| o.* = qwen4_loop.wordToF32(wdt, w);
     return out;
@@ -329,9 +325,9 @@ const RepProbe = struct {
         }
         // No index: probe by attempting a shard lookup (STQ first, then affine, then bf16).
         if (r.tensor(trellis_key)) |_| return .stq else |_| {}
-        if (r.tensor(w_key)) |tv| {
+        if (r.tensor(w_key)) |_| {
             var sb: [384]u8 = undefined;
-            const s_key = std.fmt.bufPrint(&sb, "{s}.scales", .{base}) catch return tv.dtype.len;
+            const s_key = std.fmt.bufPrint(&sb, "{s}.scales", .{base}) catch return null;
             _ = r.tensor(s_key) catch return .bf16;
             return .affine8;
         } else |_| {}
@@ -367,25 +363,26 @@ fn encodeAffine8(a: std.mem.Allocator, w: []const f32, in_dim: usize, out_dim: u
         defer h.end();
         dense = try mlx.newData(stored.ptr, &.{ @intCast(out_dim), @intCast(in_dim) }, .float32);
     }
-    errdefer _ = mlx.mlx_array_free(dense);
-    var parts = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(parts);
+    var parts = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(parts);
     try mlx.check(mlx.mlx_quantize(&parts, dense, .{ .value = @intCast(gs), .has_value = true }, .{ .value = 8, .has_value = true }, "affine", .{ .ctx = null }, s));
     _ = mlx.mlx_array_free(dense);
+    dense = .{ .ctx = null };
     var codes_arr = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(codes_arr);
+    defer _ = mlx.mlx_array_free(codes_arr);
     var scales_arr = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(scales_arr);
+    defer _ = mlx.mlx_array_free(scales_arr);
     var biases_arr = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(biases_arr);
+    defer _ = mlx.mlx_array_free(biases_arr);
     try mlx.check(mlx.mlx_vector_array_get(&codes_arr, parts, 0));
     try mlx.check(mlx.mlx_vector_array_get(&scales_arr, parts, 1));
     try mlx.check(mlx.mlx_vector_array_get(&biases_arr, parts, 2));
-    try mlx.check(mlx.mlx_eval(codes_arr));
-    try mlx.check(mlx.mlx_eval(scales_arr));
-    try mlx.check(mlx.mlx_eval(biases_arr));
+    try mlx.check(mlx.mlx_array_eval(codes_arr));
+    try mlx.check(mlx.mlx_array_eval(scales_arr));
+    try mlx.check(mlx.mlx_array_eval(biases_arr));
     const cp = mlx.mlx_array_data_uint32(codes_arr) orelse return error.MlxArrayDataNull;
     const codes = try a.dupe(u32, cp[0 .. out_dim * (in_dim / 4)]);
+    errdefer a.free(codes);
     // scales/biases come back BF16; read as u16 words via a BF16 data view if present,
     // else convert through f32.
     const sc_f32 = blk: {
@@ -410,10 +407,6 @@ fn encodeAffine8(a: std.mem.Allocator, w: []const f32, in_dim: usize, out_dim: u
         break :blk owned;
     };
     defer a.free(bi_f32);
-    _ = mlx.mlx_array_free(parts);
-    _ = mlx.mlx_array_free(codes_arr);
-    _ = mlx.mlx_array_free(scales_arr);
-    _ = mlx.mlx_array_free(biases_arr);
     const scales = try a.alloc(u16, sc_f32.len);
     errdefer a.free(scales);
     for (scales, sc_f32) |*o, v| o.* = bf16FromF32(v);
@@ -426,8 +419,10 @@ fn encodeAffine8(a: std.mem.Allocator, w: []const f32, in_dim: usize, out_dim: u
 fn bf16FromF32(v: f32) u16 {
     const bits: u32 = @bitCast(v);
     // Round-to-nearest-even on the dropped low 16 bits.
-    var out: u32 = (bits + 0x7FFF + ((bits >> 16) & 1)) >> 16;
-    if ((bits & 0xFFFF) == 0x8000) out = (bits >> 16); // exact tie stays (handled above)
+    if ((bits & 0x7F80_0000) == 0x7F80_0000 and (bits & 0x007F_FFFF) != 0) {
+        return @truncate((bits >> 16) | 0x0040); // preserve quiet NaN
+    }
+    const out: u32 = (bits +% 0x7FFF +% ((bits >> 16) & 1)) >> 16;
     return @truncate(out);
 }
 
@@ -526,7 +521,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
             try std.fmt.bufPrint(&ob, "coda.language_model.model.layers.{d}.{s}", .{ p.layer, p.target.baseSuffix() })
         else
             try std.fmt.bufPrint(&ob, "pass.{d}.language_model.model.layers.{d}.{s}", .{ p.pass, p.layer, p.target.baseSuffix() });
-        const rep_owned = try a.dupe(u8, try std.fmt.allocPrint(a, "{s}.rep", .{out_base}));
+        const rep_owned = try std.fmt.allocPrint(a, "{s}.rep", .{out_base});
         errdefer a.free(rep_owned);
         try rep_tags.append(a, .{ rep_owned, p.rep.tag() });
 
@@ -580,10 +575,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
             try adapted.append(a, p.layer);
         };
     }
-    // `computeBaseTrunkSha256Qwen4` is private to qwen4_loop; recompute via the public
-    // inspect path is impossible here, so hash identically: same domain string, sorted
-    // layers, index-resolved (or per-layer) shard headers in sorted filename order.
-    const base_sha = try computeBaseSha(a, io, opts.pack_dir, adapted.items, geom.layers);
+    const base_sha = try qwen4_loop.computeBaseTrunkSha256Qwen4(a, io, opts.pack_dir, adapted.items, geom.layers);
     const base_hex = std.fmt.bytesToHex(base_sha, .lower);
     const adapter_hex = std.fmt.bytesToHex(mt.sha256, .lower);
 
@@ -621,6 +613,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
         .{ "model_type", model_type },
     });
     for (rep_tags.items) |kv| try meta_pairs.append(a, kv);
+    const out_bytes = builder.size();
     try builder.flush(io, out_dir, out_file_name, meta_pairs.items);
 
     say(sink, "qwen4 fold-loop: wrote {s} ({d} matrices: {d} stq + {d} affine + {d} bf16, rate_n={d})", .{ out_full, matrices, n_stq, n_aff, n_bf, opts.rate.n });
@@ -633,91 +626,8 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
         .bf16_banks = n_bf,
         .passes_folded = passes_seen.count(),
         .rate_n = opts.rate.n,
-        .out_bytes = builder.size(),
+        .out_bytes = out_bytes,
     };
-}
-
-fn computeBaseSha(a: std.mem.Allocator, io: std.Io, pack_dir: []const u8, adapted_layers: []const u32, geom_layers: u32) ![32]u8 {
-    // Mirrors `qwen4_loop.computeBaseTrunkSha256Qwen4` byte for byte.
-    const bundle = @import("../loop_bundle.zig");
-    if (pack_dir.len == 0 or adapted_layers.len == 0) return error.BaseTrunkMissing;
-    var dir = try std.Io.Dir.cwd().openDir(io, pack_dir, .{ .iterate = true });
-    defer dir.close(io);
-    const sorted_layers = try a.dupe(u32, adapted_layers);
-    defer a.free(sorted_layers);
-    std.mem.sort(u32, sorted_layers, {}, std.sort.asc(u32));
-    var shards: std.ArrayList([]u8) = .empty;
-    defer {
-        for (shards.items) |s| a.free(s);
-        shards.deinit(a);
-    }
-    var seen = std.StringHashMap(void).init(a);
-    defer seen.deinit();
-    var resolved_all = true;
-    if (dir.readFileAlloc(io, "model.safetensors.index.json", a, .limited(64 << 20))) |idx_raw| {
-        defer a.free(idx_raw);
-        const parsed = try std.json.parseFromSlice(std.json.Value, a, idx_raw, .{});
-        defer parsed.deinit();
-        if (parsed.value == .object) {
-            if (parsed.value.object.get("weight_map")) |wm_v| {
-                if (wm_v == .object) {
-                wm: for (sorted_layers) |li| {
-                    var kb: [192]u8 = undefined;
-                    inline for (std.enums.values(qwen4_loop.Target)) |tgt| {
-                        const k = std.fmt.bufPrint(&kb, "language_model.model.layers.{d}.{s}", .{ li, tgt.baseSuffix() }) catch "";
-                        for ([_][]const u8{ ".trellis", ".suh", ".weight" }) |leaf| {
-                            var kk: [224]u8 = undefined;
-                            const full = std.fmt.bufPrint(&kk, "{s}{s}", .{ k, leaf }) catch continue;
-                            if (wm_v.object.get(full)) |fv| if (fv == .string) {
-                                bundle.addUniqueShard(a, &shards, &seen, fv.string) catch {
-                                    resolved_all = false;
-                                    break :wm;
-                                };
-                            };
-                        }
-                    }
-                }
-                } else resolved_all = false;
-            } else resolved_all = false;
-        } else resolved_all = false;
-    } else |_| {
-        resolved_all = false;
-    }
-    if (!resolved_all or shards.items.len == 0) {
-        if (shards.items.len == 0) {
-            for (sorted_layers) |li| {
-                if (li >= geom_layers) return error.BaseTrunkMissing;
-                var nb: [48]u8 = undefined;
-                const stq_name = try std.fmt.bufPrint(&nb, "trunk-stq-L{d:0>2}.safetensors", .{li});
-                if (dir.statFile(io, stq_name, .{})) |_| {
-                    bundle.addUniqueShard(a, &shards, &seen, stq_name) catch return error.OutOfMemory;
-                } else |_| {}
-                var nb2: [48]u8 = undefined;
-                const aff_name = try std.fmt.bufPrint(&nb2, "trunk-L{d:0>2}.safetensors", .{li});
-                if (dir.statFile(io, aff_name, .{})) |_| {
-                    bundle.addUniqueShard(a, &shards, &seen, aff_name) catch return error.OutOfMemory;
-                } else |_| {}
-            }
-        }
-        if (shards.items.len == 0) {
-            try bundle.collectModelShards(a, io, dir, &shards, &seen);
-        }
-    }
-    if (shards.items.len == 0) return error.BaseTrunkMissing;
-    var h = std.crypto.hash.sha2.Sha256.init(.{});
-    h.update("sushi-qwen4-base-trunk-v1\n");
-    var len_buf: [8]u8 = undefined;
-    std.mem.writeInt(u64, &len_buf, sorted_layers.len, .little);
-    h.update(&len_buf);
-    for (sorted_layers) |li| {
-        var lb: [4]u8 = undefined;
-        std.mem.writeInt(u32, &lb, li, .little);
-        h.update(&lb);
-    }
-    try bundle.hashSafetensorsShardHeaders(a, io, dir, shards.items, 16 << 20, &h);
-    var out: [32]u8 = undefined;
-    h.final(&out);
-    return out;
 }
 
 const testing = std.testing;
