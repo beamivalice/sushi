@@ -30,6 +30,9 @@ const scheduler_mod = @import("scheduler.zig");
 const slot_outcome = @import("slot_outcome.zig");
 const spec_cost_gate = @import("spec_cost_gate.zig");
 const mtp_round = @import("mtp_round.zig");
+pub const PROBE_MIN_ROOM = Planner.PROBE_MIN_ROOM;
+pub const probeWidthAtRoom = Planner.probeWidthAtRoom;
+pub const PooledAcceptance = Planner.PooledAcceptance;
 const mtp_policy = @import("mtp_policy.zig");
 const spec_types = @import("spec_types.zig");
 const decode_constraints = @import("text/decode_constraints.zig");
@@ -678,7 +681,7 @@ fn planProbe(
         // A row that cannot probe (a plain row, a room of 1, a budget under the probe's floor) rides the round plain
         // unless it already won a speculative width from `choose` (preserving calibrated peers when a new slot joins).
         const probed = switch (source) {
-            .calibrate => Planner.probeWidth(gen.mtp_planner_probes, gen.max_tokens -| gen.completion_tokens, row.cap),
+            .calibrate => probeWidthAtRoom(gen.mtp_planner_probes, gen.max_tokens -| gen.completion_tokens, row.cap),
             .recovery => gen.mtp_planner_recovery.width(gen.completion_tokens, gen.max_tokens -| gen.completion_tokens, row.cap, gen.mtp_planner_probes),
         };
         if (probed) |w| {
@@ -941,6 +944,12 @@ fn plannerTickRows(sch: *Scheduler, active: []*Slot) anyerror!bool {
         has_mtp = has_mtp or mtp_row;
         if (gen.sampling.think_bound) |tb| tb.observe(gen.generated_ids.items);
         const cap = if (mtp_row) plannerRowCap(gen) else 0;
+        // A row with no trials of its own starts from the model's pooled prior (capped at eight per depth), so a short
+        // stream calibrates without spending its whole budget on probes.
+        if (cap > 0 and gen.mtp_planner_history.trials[0] == 0) {
+            const xfm = arch_handle.trunk(slot.model.handle.?);
+            xfm.spec.mtp_pooled_acceptance.prior(&gen.mtp_planner_history.trials, &gen.mtp_planner_history.accepted);
+        }
         rows[i] = .{ .history = &gen.mtp_planner_history, .cap = @intCast(cap), .latency_ms = sched_policy.STALL_CEILING_MS };
     }
     if (!has_mtp) return false;
@@ -1387,6 +1396,14 @@ fn observeGroupRound(live: []*Slot, states: []const mtp_round.MtpRoundState, exp
     }
     const ms = @as(f32, @floatFromInt(tick_sw.read())) / @as(f32, std.time.ns_per_ms);
     recordRound(&xfm.spec.mtp_group_cost, key, ms, emitted[0..live.len], probe_rows[0..probe_n]);
+    // The model's pool takes every grouped round (warm-up requests excluded), so a request the planner takes over
+    // starts from what the model measured.
+    const pool = &xfm.spec.mtp_pooled_acceptance;
+    for (live, states) |slot, st| {
+        if (st.plain_rider or slot.decodeState().?.completion_tokens == 0) continue;
+        // `retained` counts the row's own next token too.
+        pool.observe(st.chain.n_drafted, st.retained -| 1);
+    }
 }
 
 /// Folds a round's measured wall into the cost table. A probe counts here, where its sample is recorded: a round the
@@ -2108,6 +2125,19 @@ test "a probe counts where the cost table records its round, and a round it does
     try testing.expectEqual(@as(u8, 1), r.probes(0).*);
     // The row beside it was not probing.
     try testing.expectEqual(@as(u8, 0), r.probes(1).*);
+}
+
+test "pooled acceptance lives on Trunk.SpecState: isolated per model and reset across reloads" {
+    var xfm_a: Trunk = undefined;
+    xfm_a.spec = .{};
+    var xfm_b: Trunk = undefined;
+    xfm_b.spec = .{};
+    for (0..10) |_| xfm_a.spec.mtp_pooled_acceptance.observe(2, 2);
+    try testing.expect(xfm_a.spec.mtp_pooled_acceptance.calibratedNarrow());
+    try testing.expect(!xfm_b.spec.mtp_pooled_acceptance.calibratedNarrow());
+    // Simulating a reload at the same Trunk address starts with a clean SpecState.
+    xfm_a.spec = .{};
+    try testing.expect(!xfm_a.spec.mtp_pooled_acceptance.calibratedNarrow());
 }
 
 test "transition pricing skips the first realized round after prime or width change" {

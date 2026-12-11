@@ -38,6 +38,65 @@ pub const History = struct {
     }
 };
 
+/// A probe round needs this many tokens left, not the 96 the per-request planner first asked for: a short stream
+/// could never calibrate, so every two-stream tick ran plain batched decode (2 users 201 -> 242-249 tok/s).
+pub const PROBE_MIN_ROOM: u32 = 32;
+
+/// `probeWidth` with the 32-token room floor: stage 1 anchors depth 1/2, stage 2 explores depth 3/4.
+pub fn probeWidthAtRoom(rounds: u8, remaining: u32, cap: u8) ?u8 {
+    if (remaining < PROBE_MIN_ROOM or rounds >= CALIBRATION_DONE or cap == 0) return null;
+    if (rounds < CALIBRATION_WIDE_START) return @min(@as(u8, 2), cap);
+    if (cap <= 2) return null;
+    return @min(@as(u8, 4), cap);
+}
+
+/// The model's pooled acceptance across every grouped round (warm-up requests excluded), owned by `Trunk.SpecState`
+/// so its lifetime matches the loaded model and a request the planner takes over starts from what the model measured
+/// instead of spending three trials per depth on its own.
+pub const PooledAcceptance = struct {
+    /// A prior is trusted up to this many trials per depth; past it a request's own rounds take over.
+    pub const PRIOR_CAP: u16 = 8;
+
+    trials: [MAX_DEPTH]u16 = @splat(0),
+    accepted: [MAX_DEPTH]u16 = @splat(0),
+
+    pub fn observe(self: *PooledAcceptance, drafted: u32, retained: u32) void {
+        const count: usize = @min(drafted, MAX_DEPTH);
+        if (count == 0) return;
+        const kept: usize = @min(retained, count);
+        for (0..count) |j| {
+            if (self.trials[j] >= 64) {
+                self.trials[j] /= 2;
+                self.accepted[j] /= 2;
+            }
+            self.trials[j] += 1;
+            if (j < kept) self.accepted[j] += 1;
+        }
+    }
+
+    /// The pooled trials and acceptances a fresh request starts from: scaled proportionally to `PRIOR_CAP` trials
+    /// per depth so the measured acceptance rate is preserved while the request's own rounds take over within ticks.
+    pub fn prior(self: PooledAcceptance, trials: *[MAX_DEPTH]u16, accepted: *[MAX_DEPTH]u16) void {
+        for (0..MAX_DEPTH) |j| {
+            const raw_t = self.trials[j];
+            const raw_a = @min(self.accepted[j], raw_t);
+            if (raw_t <= PRIOR_CAP) {
+                trials[j] = raw_t;
+                accepted[j] = raw_a;
+            } else {
+                trials[j] = PRIOR_CAP;
+                const scaled: u32 = (@as(u32, raw_a) * PRIOR_CAP + raw_t / 2) / raw_t;
+                accepted[j] = @intCast(@min(PRIOR_CAP, scaled));
+            }
+        }
+    }
+
+    /// Whether the pool measured the narrow widths a probe would price (depth 1 and 2).
+    pub fn calibratedNarrow(self: PooledAcceptance) bool {
+        return self.trials[0] >= PRIOR_CAP and self.trials[1] >= PRIOR_CAP;
+    }
+};
+
 pub const Row = struct {
     history: *const History,
     cap: u8 = 4,
@@ -633,4 +692,46 @@ test "chooseWithIncumbent applies switching hysteresis and deadband while bailin
     // 7. Infeasible incumbent (exceeds row.cap) falls back to normal search.
     rows[1].cap = 1;
     try testing.expectEqualSlices(u8, &.{ 1, 1 }, chooseWithIncumbent(&rows, &provider, &.{ 1, 2 }).widths[0..2]);
+}
+
+test "probeWidthAtRoom: short streams calibrate once 32 tokens remain, not 96" {
+    try testing.expectEqual(@as(?u8, null), probeWidthAtRoom(0, PROBE_MIN_ROOM - 1, 4));
+    try testing.expectEqual(@as(?u8, 2), probeWidthAtRoom(0, PROBE_MIN_ROOM, 4));
+    try testing.expectEqual(@as(?u8, 2), probeWidthAtRoom(CALIBRATION_WIDE_START - 1, 64, 4));
+    try testing.expectEqual(@as(?u8, 4), probeWidthAtRoom(CALIBRATION_WIDE_START, 64, 4));
+    try testing.expectEqual(@as(?u8, null), probeWidthAtRoom(CALIBRATION_WIDE_START, 64, 2));
+    try testing.expectEqual(@as(?u8, null), probeWidthAtRoom(CALIBRATION_DONE, 64, 4));
+    try testing.expectEqual(@as(?u8, null), probeWidthAtRoom(0, 64, 0));
+}
+
+test "PooledAcceptance: caps prior trials proportionally so low-acceptance models are never inflated to 100%" {
+    var pool: PooledAcceptance = .{};
+    try testing.expect(!pool.calibratedNarrow());
+    // 64 trials with 12.5% acceptance at depth 1 (8/64) and 0% at depth 2 (0/64):
+    // prior() must scale 8/64 -> 1/8 (not min(8, 8) = 8/8 = 100%).
+    for (0..8) |_| pool.observe(2, 1);
+    for (0..56) |_| pool.observe(2, 0);
+    try testing.expect(pool.calibratedNarrow());
+    var trials: [MAX_DEPTH]u16 = @splat(0);
+    var accepted: [MAX_DEPTH]u16 = @splat(0);
+    pool.prior(&trials, &accepted);
+    try testing.expectEqual(PooledAcceptance.PRIOR_CAP, trials[0]);
+    try testing.expectEqual(@as(u16, 1), accepted[0]);
+    try testing.expectEqual(PooledAcceptance.PRIOR_CAP, trials[1]);
+    try testing.expectEqual(@as(u16, 0), accepted[1]);
+
+    // Exact copy below PRIOR_CAP and 100% preservation above PRIOR_CAP.
+    var high: PooledAcceptance = .{};
+    for (0..5) |_| high.observe(2, 1);
+    high.prior(&trials, &accepted);
+    try testing.expectEqual(@as(u16, 5), trials[0]);
+    try testing.expectEqual(@as(u16, 5), accepted[0]);
+    try testing.expectEqual(@as(u16, 5), trials[1]);
+    try testing.expectEqual(@as(u16, 0), accepted[1]);
+    for (0..30) |_| high.observe(2, 2);
+    high.prior(&trials, &accepted);
+    try testing.expectEqual(PooledAcceptance.PRIOR_CAP, trials[0]);
+    try testing.expectEqual(PooledAcceptance.PRIOR_CAP, accepted[0]);
+    try testing.expectEqual(PooledAcceptance.PRIOR_CAP, trials[1]);
+    try testing.expectEqual(@as(u16, 7), accepted[1]); // 30/35 * 8 = 6.86 -> 7
 }

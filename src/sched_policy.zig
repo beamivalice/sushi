@@ -10,6 +10,47 @@ const testing = std.testing;
 /// Slots one batched forward can carry; the tail decodes serial this tick.
 pub const MAX_BATCH_GROUP = 32;
 
+/// A short prompt's burst prefill: what the pick needs to recognise one.
+pub const BurstPrefillCand = struct {
+    /// The request's first unit has not run yet.
+    unstarted: bool,
+    /// Prompt tokens not served from a hot-cache entry.
+    uncached: usize,
+    /// The request arrived first (admission order).
+    arrival: u64,
+};
+
+/// The earliest-arrived unstarted short prompt of a burst, if any.
+pub fn pickBurstPrefill(cands: []const BurstPrefillCand, decode_wait_ns: ?u64) ?usize {
+    var best: ?usize = null;
+    for (cands, 0..) |c, i| {
+        if (!burstPrefillWins(c.unstarted, c.uncached, decode_wait_ns)) continue;
+        const b = cands[best orelse {
+            best = i;
+            continue;
+        }];
+        if (c.arrival < b.arrival) best = i;
+    }
+    return best;
+}
+
+/// A short prompt whose prefill fits this many tokens runs as one unit: it joins the decode set in one step.
+pub const BURST_PREFILL_TOKENS: usize = 2048;
+
+/// A stream decoding for this long without a tick is served before a further burst prefill, so a steady decode set
+/// never starves behind a burst.
+pub const BURST_DECODE_WAIT_NS: u64 = 150 * std.time.ns_per_ms;
+
+/// Whether a queued short prompt preempts the decoding streams' share repayment: an unstarted prompt (no unit of it
+/// ran yet) whose prefill fits one unit. Eight such prompts arriving together then all reach decode together instead
+/// of staggering a repayment round each, which is the x8 worst-TTFT slope. A long prompt repays the share as before,
+/// and the streams decoding are served once they waited `BURST_DECODE_WAIT_NS` so the burst never starves them.
+pub fn burstPrefillWins(unstarted: bool, uncached_tokens: usize, decode_wait_ns: ?u64) bool {
+    if (!unstarted or uncached_tokens > BURST_PREFILL_TOKENS) return false;
+    if (decode_wait_ns) |wait| return wait < BURST_DECODE_WAIT_NS;
+    return true;
+}
+
 /// The longest a round the MTP planner chooses may hold a row's next token back, in ms, read against the round's
 /// measured upper bound (`engine-mtp.md#batched-mtp`). A probe with no standing price may pass it, and a prefill
 /// unit's width is its arch's own, fixed at load.
@@ -1736,6 +1777,33 @@ test "prefill pick: a long prefill behind a stream of one-unit turns waits at mo
         try testing.expect(waited <= 5);
     }
     try testing.expectEqual(@as(u32, 4), waited);
+}
+
+test "burst prefill: an unstarted short prompt wins the unit over the streams' repayment" {
+    // Eight short prompts arriving together: every one of them is a burst prefill.
+    try testing.expect(burstPrefillWins(true, 512, null));
+    try testing.expect(burstPrefillWins(true, BURST_PREFILL_TOKENS, null));
+    // Past the burst width, started already, or the streams waited too long: the share is repaid as before.
+    try testing.expect(!burstPrefillWins(true, BURST_PREFILL_TOKENS + 1, null));
+    try testing.expect(!burstPrefillWins(false, 512, null));
+    try testing.expect(!burstPrefillWins(true, 512, BURST_DECODE_WAIT_NS));
+    try testing.expect(burstPrefillWins(true, 512, BURST_DECODE_WAIT_NS - 1));
+}
+
+test "burst prefill pick: the earliest arrival of the burst, and none once a stream waited too long" {
+    const burst = [_]BurstPrefillCand{
+        .{ .unstarted = false, .uncached = 100, .arrival = 1 }, // already prefilling: not a burst candidate
+        .{ .unstarted = true, .uncached = 9000, .arrival = 2 }, // long: repays the share first
+        .{ .unstarted = true, .uncached = 512, .arrival = 7 },
+        .{ .unstarted = true, .uncached = 512, .arrival = 3 },
+    };
+    try testing.expectEqual(@as(?usize, 3), pickBurstPrefill(&burst, null));
+    try testing.expectEqual(@as(?usize, null), pickBurstPrefill(&burst, BURST_DECODE_WAIT_NS));
+    try testing.expectEqual(@as(?usize, null), pickBurstPrefill(&.{}, null));
+    // A burst of one short prompt behind started prefills still wins its unit.
+    try testing.expectEqual(@as(?usize, 0), pickBurstPrefill(&.{
+        .{ .unstarted = true, .uncached = BURST_PREFILL_TOKENS, .arrival = 1 },
+    }, 0));
 }
 
 test "epoch clock: a lap has a sample only inside one epoch" {
