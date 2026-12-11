@@ -228,13 +228,13 @@ test "hc mix -> int8: bit-exact parity across HC 1..8, affine/fp8/mxfp8, tiny/Na
 test "hc prefill up+mix NAX: bit-equal to quantized up projection then the mix across Qwen4 shapes" {
     try mlx.requireGpu();
     const nax_gate = @import("../nax_gate.zig");
-    if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
+    if (!nax_gate.verifyQmmNaxAvailable() or !nax_gate.qsaNaxOsOk()) return error.SkipZigTest;
     const hp = @import("../hc_prefill.zig");
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x4D1F);
     const rnd = prng.random();
-    // seq, hidden, low rank (4 * hidden / 8), bits: the Qwen4-35B-A3B prefill widths and the 4bpw / 8bpw packs.
-    for ([_][4]c_int{ .{ 65, 2048, 256, 8 }, .{ 300, 2048, 256, 4 }, .{ 2048, 2560, 320, 8 }, .{ 4097, 2048, 256, 6 }, .{ 8703, 2048, 256, 8 } }) |geo| {
+    // seq, hidden, low rank (4 * hidden / 8), bits: Qwen4-35B-A3B and Flash-Next (H=2560, R=320) across 4/5/6/8-bit.
+    for ([_][4]c_int{ .{ 65, 2048, 256, 8 }, .{ 300, 2048, 256, 4 }, .{ 2048, 2560, 320, 8 }, .{ 131, 2560, 320, 5 }, .{ 4097, 2048, 256, 6 }, .{ 8703, 2048, 256, 8 } }) |geo| {
         const seq = geo[0];
         const hidden = geo[1];
         const r = geo[2];

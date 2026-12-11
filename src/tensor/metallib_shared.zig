@@ -78,6 +78,12 @@ fn hcMixFcFilter(targs: []const custom.RuntimeTarg) bool {
     return tg >= 32 and tg <= 1024 and @rem(tg, 32) == 0 and r * m <= tg;
 }
 
+fn hcPrefillUpMixFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const r = findIntTarg(targs, "R") orelse return false;
+    const h = findIntTarg(targs, "H") orelse return false;
+    return r > 0 and @rem(r, 64) == 0 and h > 0 and @rem(h, 16) == 0;
+}
+
 fn hcIdentFilter(vals: []const CtVal) bool {
     // vals: [T, WT]
     return vals[1].dtype == vals[0].dtype or vals[0].dtype == .float32;
@@ -582,7 +588,7 @@ const static_specs = [_]KernelSpec{
         .fc_filter = hcMixFcFilter,
     },
 
-    // ── src/hc_prefill.zig (2 kernels) ──
+    // ── src/hc_prefill.zig (3 kernels) ──
     .{
         .name = "sushi_hc_prefill_norm",
         .source = if (custom.is_codegen) @embedFile("../kernels/hc_prefill_norm.metal") else "",
@@ -642,6 +648,7 @@ const static_specs = [_]KernelSpec{
             .{ .name = "R", .kind = .fc_int },
             .{ .name = "H", .kind = .fc_int },
         },
+        .fc_filter = hcPrefillUpMixFcFilter,
     },
 
     // ── src/sparse_select.zig (5 shared kernels; DSv41 index_tile kernels live in src/dsv41/metallib.zig) ──

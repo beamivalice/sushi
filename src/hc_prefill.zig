@@ -154,30 +154,35 @@ pub fn mix(s: mlx.mlx_stream, up: mlx.mlx_array, normalized: mlx.mlx_array, batc
 /// Whether MLX's quantized matmul takes its unsplit NAX tile loop at this shape (MLX splits K for few output tiles,
 /// which sums in another order): only there does `upMix` reproduce its bits.
 pub fn plainQmmNax(rows: c_int, n: c_int) bool {
+    if (rows <= 64 or n <= 0) return false;
     const t64 = @divTrunc(n + 63, 64) * @divTrunc(rows + 63, 64);
     const t32 = @divTrunc(n + 31, 32) * @divTrunc(rows + 31, 32);
-    return rows > 64 and t64 >= 256 and @divTrunc(512, t32) <= 1;
+    return t64 >= 256 and @divTrunc(512, t32) <= 1;
 }
 
 /// The up projection with `mix` in its epilogue on the tensor units (4 streams, group 64): MLX's qmm_t_nax tile loop
 /// in its K order, so the result is bit-equal to `qmatmul` then `mix` and the `[rows, 4 * hidden]` product is never
 /// written. Null where MLX itself would take another kernel or the layout is not served.
 pub fn upMix(s: mlx.mlx_stream, act: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, normalized: mlx.mlx_array, bits: u32, group: u32, batch: c_int, seq: c_int) !?mlx.mlx_array {
-    if (!mlx.streamIsGpu(s) or !geometry(batch, seq) or !@import("nax_gate.zig").verifyQmmNaxAvailable()) return null;
+    const nax_gate = @import("nax_gate.zig");
+    if (!mlx.streamIsGpu(s) or !geometry(batch, seq) or !nax_gate.verifyQmmNaxAvailable() or !nax_gate.qsaNaxOsOk()) return null;
     if (group != 64 or (bits != 4 and bits != 5 and bits != 6 and bits != 8) or bi.ctx == null) return null;
     const n4 = mlx.getShape(normalized);
     const as = mlx.getShape(act);
-    if (n4.len != 4 or n4[2] != 4 or as.len < 2) return null;
+    if (n4.len != 4 or n4[0] != batch or n4[1] != seq or n4[2] != 4 or as.len < 2) return null;
     const hidden = n4[3];
     const r = as[as.len - 1];
     const rows = batch * seq;
-    if (@mod(hidden, 16) != 0 or @mod(r, 64) != 0 or mlx.mlx_array_size(act) != @as(usize, @intCast(rows * r))) return null;
+    if (hidden <= 0 or r <= 0 or @mod(hidden, 16) != 0 or @mod(r, 64) != 0 or mlx.mlx_array_size(act) != @as(usize, @intCast(rows * r))) return null;
     if (!plainQmmNax(rows, 4 * hidden)) return null;
     if (mlx.mlx_array_dtype(act) != .bfloat16 or mlx.mlx_array_dtype(normalized) != .bfloat16 or mlx.mlx_array_dtype(w) != .uint32 or
         mlx.mlx_array_dtype(sc) != .bfloat16 or mlx.mlx_array_dtype(bi) != .bfloat16) return null;
     const ws = mlx.getShape(w);
     const ss = mlx.getShape(sc);
-    if (ws.len != 2 or ws[0] != 4 * hidden or @as(i64, ws[1]) * 32 != @as(i64, r) * bits or ss.len != 2 or ss[0] != 4 * hidden or ss[1] != @divExact(r, 64)) return null;
+    const bs = mlx.getShape(bi);
+    if (ws.len != 2 or ws[0] != 4 * hidden or @as(i64, ws[1]) * 32 != @as(i64, r) * bits or
+        ss.len != 2 or ss[0] != 4 * hidden or ss[1] != @divExact(r, 64) or
+        bs.len != 2 or bs[0] != ss[0] or bs[1] != ss[1]) return null;
     if (upmix_kernel == null) {
         const ins = [_][*:0]const u8{ "act", "w", "scales", "biases", "xn", "sigtab" };
         const outs = [_][*:0]const u8{"mixed"};
@@ -217,23 +222,28 @@ pub fn upMix(s: mlx.mlx_stream, act: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.ml
 }
 
 test "hc prefill up+mix: bit-equal to the quantized up projection then the mix, declines off its shapes" {
+    try testing.expect(!plainQmmNax(65, 0));
+    try testing.expect(!plainQmmNax(64, 8192));
+    try testing.expect(plainQmmNax(65, 8192));
+    try testing.expect(plainQmmNax(65, 10240));
     try mlx.requireGpu();
     const nax_gate = @import("nax_gate.zig");
-    if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
+    if (!nax_gate.verifyQmmNaxAvailable() or !nax_gate.qsaNaxOsOk()) return error.SkipZigTest;
     const rand = @import("test_support.zig").attn256RandBf16;
     const maxDiff = @import("test_support.zig").attn256MaxDiff;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x7e5d);
     const rnd = prng.random();
-    // seq, hidden, low rank, bits: Qwen4 (4 x 2048, 256) and Flash Next (4 x 2560, 320) at prefill widths.
-    for ([_][4]c_int{ .{ 65, 2048, 256, 8 }, .{ 300, 2048, 256, 4 }, .{ 2048, 2560, 320, 8 }, .{ 4097, 2048, 256, 6 }, .{ 8703, 2048, 256, 8 } }) |c| {
-        const seq = c[0];
-        const hidden = c[1];
-        const r = c[2];
-        const bits: u32 = @intCast(c[3]);
-        const act = try rand(rnd, &.{ 1, seq, r }, s);
+    // batch, seq, hidden, low rank, bits: Qwen4 (4x2048, 256) and Flash-Next (4x2560, 320) across 4/5/6/8-bit and batch=2.
+    for ([_][5]c_int{ .{ 1, 65, 2048, 256, 8 }, .{ 1, 300, 2048, 256, 4 }, .{ 1, 129, 2560, 320, 5 }, .{ 2, 70, 2560, 320, 8 }, .{ 1, 1025, 2048, 256, 6 } }) |c| {
+        const batch = c[0];
+        const seq = c[1];
+        const hidden = c[2];
+        const r = c[3];
+        const bits: u32 = @intCast(c[4]);
+        const act = try rand(rnd, &.{ batch, seq, r }, s);
         defer _ = mlx.mlx_array_free(act);
-        const normed = try rand(rnd, &.{ 1, seq, 4, hidden }, s);
+        const normed = try rand(rnd, &.{ batch, seq, 4, hidden }, s);
         defer _ = mlx.mlx_array_free(normed);
         const wf = try rand(rnd, &.{ 4 * hidden, r }, s);
         defer _ = mlx.mlx_array_free(wf);
@@ -250,13 +260,18 @@ test "hc prefill up+mix: bit-equal to the quantized up projection then the mix, 
         try mlx.check(mlx.mlx_quantized_matmul(&up, act, q[0], q[1], q[2], true, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(@intCast(bits)), "affine", s));
         var up4 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(up4);
-        try mlx.check(mlx.mlx_reshape(&up4, up, &[_]c_int{ 1, seq, 4, hidden }, 4, s));
-        const want = (try mix(s, up4, normed, 1, seq)).?;
+        try mlx.check(mlx.mlx_reshape(&up4, up, &[_]c_int{ batch, seq, 4, hidden }, 4, s));
+        const want = (try mix(s, up4, normed, batch, seq)).?;
         defer _ = mlx.mlx_array_free(want);
-        const got = (try upMix(s, act, q[0], q[1], q[2], normed, bits, 64, 1, seq)) orelse return error.UpMixDeclined;
+        const got = (try upMix(s, act, q[0], q[1], q[2], normed, bits, 64, batch, seq)) orelse return error.UpMixDeclined;
         defer _ = mlx.mlx_array_free(got);
         try testing.expectEqual(@as(f32, 0), try maxDiff(got, want, s));
-        try testing.expect((try upMix(s, act, q[0], q[1], q[2], normed, bits, 32, 1, seq)) == null);
+        try testing.expect((try upMix(s, act, q[0], q[1], q[2], normed, bits, 32, batch, seq)) == null);
+        // Non-NAX / mismatched normalized seq decline cleanly.
+        try testing.expect((try upMix(s, act, q[0], q[1], q[2], normed, bits, 64, batch, seq + 1)) == null);
+        const no_nax = @import("sushi_exl3").device.forceMatrix(false);
+        defer no_nax.end();
+        try testing.expect((try upMix(s, act, q[0], q[1], q[2], normed, bits, 64, batch, seq)) == null);
     }
 }
 

@@ -610,7 +610,7 @@ fn hcReadUpMix(self: *Trunk, act: mlx.mlx_array, n4: mlx.mlx_array, w: *const Hc
     };
     if (!hp.eligible(batch, seq_len, self.config.hc_count, self.config.hidden_size, w.inject_flat, mlx.mlx_array_dtype(n4))) return null;
     const as = mlx.getShape(act);
-    if (as.len < 2) return null;
+    if (as.len < 2 or as[as.len - 1] <= 0) return null;
     // The bank's own (bits, group): solved on the first projection, else solved now from the activation's inner dim.
     const qp = try up.solve(&self.config, @intCast(as[as.len - 1]));
     return hp.upMix(self.s, act, up.w, up.s, up.b, n4, qp.bits, qp.group_size, batch, seq_len);
