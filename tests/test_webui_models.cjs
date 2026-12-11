@@ -1,7 +1,7 @@
 // sushi-test: tier=hermetic needs=node
 // Pure-Node headless contract tests for the 1.10 Models Page Redesign
 // (`src/webui/js/models.js` + `src/webui/js/admin.js` + `src/webui/body.html` + `src/webui/styles.css`):
-// 100% 24/24 key coverage from `src/settings_schema.zig` across 6 mutually exclusive domains,
+// 100% 27/27 key coverage from `src/settings_schema.zig` across 6 mutually exclusive domains,
 // arch gating, customized/unsaved/locked counts, All vs Customized filter, live SSD resize vs
 // reload Savebar, deprecated `ssd_budget_gb` 1-click remove & migrate, Model Hero meters & preview
 // banner tones, Available catalog filters, and CSS/XSS hygiene.
@@ -27,7 +27,7 @@ const schemaZig = fs.readFileSync(path.join(REPO_ROOT, 'src/settings_schema.zig'
 
 const GiB = 1024 ** 3;
 
-const ALL_24_SPECS = [
+const ALL_27_SPECS = [
   { name: 'ctx_size', type: 'int', min: 1, max: 4294967295 },
   { name: 'kv_quant', type: 'choice', choices: ['off', '4', '6', '8'] },
   { name: 'mtp', type: 'bool' },
@@ -39,6 +39,9 @@ const ALL_24_SPECS = [
   { name: 'ds41_cooler', type: 'bool' },
   { name: 'qwen_cooler', type: 'bool' },
   { name: 'max_tokens', type: 'int', min: 1, max: 4294967295 },
+  { name: 'temperature', type: 'number', min: 0, max: 2 },
+  { name: 'top_p', type: 'number', min: 0, max: 1, min_exclusive: true },
+  { name: 'top_k', type: 'int', min: 0, max: 1000 },
   { name: 'yarn_factor', type: 'choice', choices: ['1', '2', '4'] },
   { name: 'expert_cache_bias', type: 'choice', choices: ['off', 'low', 'medium', 'high', 'max'], min: 0, max: 2 },
   { name: 'prefill_chunk_max', type: 'choice', choices: ['512', '1024', '2048', '4096', '8192', '16384'] },
@@ -55,7 +58,7 @@ const ALL_24_SPECS = [
 ];
 
 const keyState = (over = {}) => ({ file: null, flag: null, source: 'default', locked: false, ...over });
-const allSettings = (over = {}) => Object.fromEntries(ALL_24_SPECS.map((s) => [s.name, over[s.name] ?? keyState()]));
+const allSettings = (over = {}) => Object.fromEntries(ALL_27_SPECS.map((s) => [s.name, over[s.name] ?? keyState()]));
 
 function extractSection(id) {
   const start = bodyHtml.indexOf(`<section id="${id}"`);
@@ -190,7 +193,7 @@ function bootModelsHarness({ models = [], settingsModels = [], previews = [], ca
       return makeResp(200, {
         file: '/h/.sushi/model-settings.json',
         applies: 'next load of the model',
-        model_keys: ALL_24_SPECS,
+        model_keys: ALL_27_SPECS,
         gpu_limit: { total_ram_bytes: state.ramGb * GiB, in_use_mb: Math.round(state.ramGb * 0.85 * 1024), standard_mb: Math.round(state.ramGb * 0.85 * 1024), iogpu_mb: Math.round(state.ramGb * 0.85 * 1024), global_user_wire_bytes: state.ramGb * GiB, user_wire_bytes: state.ramGb * GiB, command: 'sudo sysctl ...', applies: 'restart' },
         server: {
           models_dir: { default: '/h/.sushi/models', boot_roots: ['/models'], file: null, flag: '', source: 'default', locked: false, applies: 'models are rescanned at once' },
@@ -316,20 +319,20 @@ function bootModelsHarness({ models = [], settingsModels = [], previews = [], ca
 }
 
 async function main() {
-  // 1. 100% 24/24 Setting Coverage against `src/settings_schema.zig` (`pub const model_keys`)
+  // 1. 100% 27/27 Setting Coverage against `src/settings_schema.zig` (`pub const model_keys`)
   {
     const block = schemaZig.match(/pub const model_keys = \[_\]KeySpec\{([\s\S]*?)\n\};/);
     assert.ok(block, 'src/settings_schema.zig must define pub const model_keys');
     const schemaKeys = [...block[1].matchAll(/\.name\s*=\s*"([^"]+)"/g)].map((m) => m[1]);
-    assert.equal(schemaKeys.length, 24, `expected 24 model_keys in settings_schema.zig, found ${schemaKeys.length}`);
+    assert.equal(schemaKeys.length, 27, `expected 27 model_keys in settings_schema.zig, found ${schemaKeys.length}`);
 
     const ctx = vm.createContext({});
     vm.runInContext(modelsCode, ctx);
     const SM = ctx.SushiModels;
     assert.equal(SM.DOMAINS.length, 6, 'Models page must define exactly 6 domains');
     assert.deepEqual([...SM.DOMAINS.map((d) => d.id)], ['context', 'generation', 'memory', 'prompt-cache', 'loop', 'runtime']);
-    assert.equal(SM.ALL_DOMAIN_KEYS.length, 24, '6 domains must cover exactly 24 keys');
-    assert.equal(new Set(SM.ALL_DOMAIN_KEYS).size, 24, 'domains must be mutually exclusive (zero duplicates)');
+    assert.equal(SM.ALL_DOMAIN_KEYS.length, 27, '6 domains must cover exactly 27 keys');
+    assert.equal(new Set(SM.ALL_DOMAIN_KEYS).size, 27, 'domains must be mutually exclusive (zero duplicates)');
     assert.deepEqual([...SM.ALL_DOMAIN_KEYS].sort(), [...schemaKeys].sort(), '100% 1:1 coverage of settings_schema.zig model_keys');
   }
 
@@ -342,10 +345,10 @@ async function main() {
     // Dense / generic model -> only 3 domains (context, generation, prompt-cache)
     const dense = {
       id: 'Dense-8B', state: 'unloaded',
-      keys: ['ctx_size', 'kv_quant', 'max_kv_tokens', 'max_concurrent', 'prefill_chunk_max', 'prefill_chunk_min', 'max_tokens', 'prefix_cache_disk_gb', 'prefix_cache_mem_gb'],
+      keys: ['ctx_size', 'kv_quant', 'max_kv_tokens', 'max_concurrent', 'prefill_chunk_max', 'prefill_chunk_min', 'max_tokens', 'temperature', 'top_p', 'top_k', 'prefix_cache_disk_gb', 'prefix_cache_mem_gb'],
       settings: allSettings(),
     };
-    const denseSpecs = SM.filterVisibleSpecs(ALL_24_SPECS, dense, { loopControlsVisible: false });
+    const denseSpecs = SM.filterVisibleSpecs(ALL_27_SPECS, dense, { loopControlsVisible: false });
     const denseDomains = SM.partitionDomains(dense, denseSpecs, { loopVisible: false, streamsExperts: false });
     assert.deepEqual([...denseDomains.map((d) => d.id)], ['context', 'generation', 'prompt-cache']);
 
@@ -355,7 +358,7 @@ async function main() {
       keys: ['ctx_size', 'kv_quant', 'memory_budget_gb', 'ssd_budget_gb', 'ssd_prefetch', 'expert_cache_bias', 'prefix_cache_disk_gb'],
       settings: allSettings(),
     };
-    const cleanSpecs = SM.filterVisibleSpecs(ALL_24_SPECS, streamClean, {});
+    const cleanSpecs = SM.filterVisibleSpecs(ALL_27_SPECS, streamClean, {});
     assert.equal(cleanSpecs.some((s) => s.name === 'ssd_budget_gb'), false, 'unset deprecated ssd_budget_gb must stay hidden');
     assert.equal(cleanSpecs.some((s) => s.name === 'memory_budget_gb'), true);
 
@@ -364,7 +367,7 @@ async function main() {
       ...streamClean,
       settings: allSettings({ ssd_budget_gb: keyState({ file: 32, source: 'file' }) }),
     };
-    const legacySpecs = SM.filterVisibleSpecs(ALL_24_SPECS, streamLegacy, {});
+    const legacySpecs = SM.filterVisibleSpecs(ALL_27_SPECS, streamLegacy, {});
     assert.equal(legacySpecs.some((s) => s.name === 'ssd_budget_gb'), true, 'saved deprecated ssd_budget_gb must surface for migration');
     const legacyDomains = SM.partitionDomains(streamLegacy, legacySpecs, { streamsExperts: true });
     const memDomain = legacyDomains.find((d) => d.id === 'memory');
@@ -375,10 +378,10 @@ async function main() {
     // Flagship DS4.1 with all 6 domains
     const ds41 = {
       id: 'DS41-Flash', state: 'ready', streaming: true, streaming_required: true,
-      keys: ALL_24_SPECS.map((s) => s.name).filter((k) => k !== 'qwen_cooler' && k !== 'yarn_factor'),
+      keys: ALL_27_SPECS.map((s) => s.name).filter((k) => k !== 'qwen_cooler' && k !== 'yarn_factor'),
       settings: allSettings({ ctx_size: keyState({ file: 131072, source: 'file' }), kv_quant: keyState({ flag: '8', locked: true, source: 'flag' }) }),
     };
-    const dsSpecs = SM.filterVisibleSpecs(ALL_24_SPECS, ds41, { loopControlsVisible: true, loopMeta: { supported: true, baked_available: true, exit_supported: true } });
+    const dsSpecs = SM.filterVisibleSpecs(ALL_27_SPECS, ds41, { loopControlsVisible: true, loopMeta: { supported: true, baked_available: true, exit_supported: true } });
     const dsDomains = SM.partitionDomains(ds41, dsSpecs, { loopVisible: true, loopMeta: { supported: true, baked_available: true, exit_supported: true }, streamsExperts: true });
     assert.deepEqual([...dsDomains.map((d) => d.id)], ['context', 'generation', 'memory', 'prompt-cache', 'loop', 'runtime']);
     assert.equal(dsDomains[0].customizedCount, 1);
@@ -398,7 +401,7 @@ async function main() {
     };
     const dsSettings = {
       id: 'DeepSeek-V4.1-Flash', path: '/models/DeepSeek-V4.1-Flash', state: 'ready', bytes_on_disk: 96 * GiB,
-      keys: ALL_24_SPECS.map((s) => s.name).filter((k) => k !== 'qwen_cooler' && k !== 'yarn_factor' && k !== 'vision'),
+      keys: ALL_27_SPECS.map((s) => s.name).filter((k) => k !== 'qwen_cooler' && k !== 'yarn_factor' && k !== 'vision'),
       defaults: { kv_quant: '8', mtp: true, max_concurrent: 1, prefix_cache_disk_gb: 20, prefix_cache_mem_gb: 0 },
       loaded_with: { ctx_size: 131072, kv_quant: null, prefix_cache_disk_gb: 20 },
       loop: { supported: true, baked_available: true, exit_supported: true, active: true, depth: 3, trained_passes: 3, cd_omega: 0.15, cd_ref: 'prev', installed_version: 'v41-000120' },
@@ -416,7 +419,7 @@ async function main() {
     };
     const unloadedSettings = {
       id: 'GLM-5-Next', path: '/models/GLM-5-Next', state: 'unloaded', bytes_on_disk: 54 * GiB,
-      keys: ['ctx_size', 'kv_quant', 'max_kv_tokens', 'max_concurrent', 'prefill_chunk_max', 'prefill_chunk_min', 'max_tokens', 'prefix_cache_disk_gb', 'prefix_cache_mem_gb'],
+      keys: ['ctx_size', 'kv_quant', 'max_kv_tokens', 'max_concurrent', 'prefill_chunk_max', 'prefill_chunk_min', 'max_tokens', 'temperature', 'top_p', 'top_k', 'prefix_cache_disk_gb', 'prefix_cache_mem_gb'],
       settings: allSettings(),
     };
 
@@ -573,7 +576,7 @@ async function main() {
         loop_depth: keyState({ flag: '4', locked: true, source: 'flag' }),
       }),
     };
-    const specs = SM.filterVisibleSpecs(ALL_24_SPECS, modernFlagModel, {
+    const specs = SM.filterVisibleSpecs(ALL_27_SPECS, modernFlagModel, {
       loopControlsVisible: true,
       loopMeta: { supported: true, baked_available: true, active: true },
     });
@@ -606,7 +609,7 @@ async function main() {
         ssd_budget_gb: keyState({ flag: '40', locked: true, source: 'flag' }),
       }),
     };
-    const lSpecs = SM.filterVisibleSpecs(ALL_24_SPECS, legacyFlagModel, {});
+    const lSpecs = SM.filterVisibleSpecs(ALL_27_SPECS, legacyFlagModel, {});
     assert.equal(lSpecs.some((s) => s.name === 'ssd_budget_gb'), true, 'direct --ssd-budget-gb lock surfaces ssd_budget_gb');
     const lDoms = SM.partitionDomains(legacyFlagModel, lSpecs, { streamsExperts: true });
     assert.match(lDoms.find((d) => d.id === 'memory').summary, /Legacy SSD budget: 40 GiB/);
@@ -618,7 +621,7 @@ async function main() {
       keys: ['ctx_size', 'memory_budget_gb', 'ssd_budget_gb'],
       settings: allSettings({ ssd_budget_gb: keyState({ invalid: { value: -5, expected: 'int 1..512' } }) }),
     };
-    assert.equal(SM.filterVisibleSpecs(ALL_24_SPECS, invalidSsdModel, {}).some((s) => s.name === 'ssd_budget_gb'), true);
+    assert.equal(SM.filterVisibleSpecs(ALL_27_SPECS, invalidSsdModel, {}).some((s) => s.name === 'ssd_budget_gb'), true);
 
     // loaded_with.prefix_cache_disk_gb === 0 (0 -> >0 transition): must NOT classify as live resize!
     const diskOffLoaded = {
@@ -632,6 +635,27 @@ async function main() {
     assert.equal(impact0.reloadNeeded, true);
     assert.equal(impact0.canSaveAndReload, true);
     assert.equal(SM.keyApplyMode({ state: 'ready', settings: allSettings() }, 'prefix_cache_disk_gb', '12.5'), 'next-load', 'non-integer disk GB is not live-resizable');
+
+    // Per-model sampling defaults apply live on a ready model (like max_tokens),
+    // and fall back to next-load when unloaded or launch-flag locked.
+    const genReady = { id: 'Gen-Ready', state: 'ready', settings: allSettings() };
+    for (const k of ['temperature', 'top_p', 'top_k']) {
+      assert.equal(SM.keyApplyMode(genReady, k, '0.6'), 'now', `${k} applies at once on a ready model`);
+      assert.equal(SM.keyApplyMode({ ...genReady, state: 'unloaded' }, k, '0.6'), 'next-load', `${k} on an unloaded model applies next load`);
+      const lockedModel = { ...genReady, settings: allSettings({ [k]: keyState({ flag: '0.6', locked: true, source: 'flag' }) }) };
+      assert.equal(SM.keyApplyMode(lockedModel, k, '0.6'), 'next-load', `${k} locked by a launch flag is not live`);
+    }
+    const samplingImpact = SM.computeSaveImpact(genReady, ['temperature', 'top_p', 'top_k'], [], { temperature: '0', top_p: '0.95', top_k: '0' });
+    assert.equal(samplingImpact.mode, 'live', 'a sampling-only save on a ready model applies immediately');
+    // The three new keys live in the generation domain.
+    const genDomain = SM.DOMAINS.find((d) => d.id === 'generation');
+    assert.deepEqual([...genDomain.quick], ['mtp', 'max_tokens', 'temperature', 'top_p', 'top_k']);
+    assert.equal(SM.DOMAIN_OF_KEY.temperature, 'generation');
+    assert.equal(SM.DOMAIN_OF_KEY.top_p, 'generation');
+    assert.equal(SM.DOMAIN_OF_KEY.top_k, 'generation');
+    // top_p spec carries min_exclusive so admin validation rejects 0 (checked in test_webui_admin.cjs).
+    const topPSpec = ALL_27_SPECS.find((s) => s.name === 'top_p');
+    assert.equal(topPSpec.min_exclusive, true, 'top_p spec must advertise min_exclusive for (0, 1] validation');
   }
 
   // 6. Headless DOM: Live Meter Draft Isolation, Refusal Auto-Open, Collapse-All Under Customized,
@@ -799,7 +823,7 @@ async function main() {
         'GET /v1/settings': () => makeResp(200, {
           file: '/h/.sushi/model-settings.json',
           applies: 'next load of the model',
-          model_keys: ALL_24_SPECS,
+          model_keys: ALL_27_SPECS,
           effort: effortFixture,
           gpu_limit: { total_ram_bytes: 128 * GiB, in_use_mb: 100000, standard_mb: 100000, iogpu_mb: 100000, global_user_wire_bytes: 128 * GiB, user_wire_bytes: 128 * GiB },
           server: {
@@ -1023,7 +1047,7 @@ async function main() {
             max_request_mb: { file: null, default: 128, min: 1, max: 1024 },
             board: { enabled: { file: null, flag: null, locked: false, default: false } },
           },
-          model_keys: ALL_24_SPECS.filter((s) => s.name !== 'max_kv_tokens'),
+          model_keys: ALL_27_SPECS.filter((s) => s.name !== 'max_kv_tokens'),
           models: state.settingsModels,
         }),
         'POST /v1/settings': ({ body }) => {
@@ -1113,7 +1137,7 @@ async function main() {
       handlers: {
         'GET /v1/settings': () => makeResp(200, {
           file: '/h/.sushi/model-settings.json',
-          model_keys: ALL_24_SPECS,
+          model_keys: ALL_27_SPECS,
           applies: 'next load',
           server: {
             models_dir: { default: '/h/.sushi/models', boot_roots: ['/models'], file: null, flag: '', source: 'default', locked: false, applies: 'models are rescanned at once' },
@@ -1291,7 +1315,7 @@ async function main() {
     assert.doesNotMatch(redesignCss, /font-size:\s*\d+px/, 'Models 1.10 CSS must use --fs-* type scale tokens only');
   }
 
-  console.log('Web UI models (headless Node): passed (24/24 schema keys, 6 domains, cli_flags locks, live-resize/meter isolation, refusal auto-open, customized collapse persistence, installed & catalog filters, weird IDs, ARIA, hygiene)');
+  console.log('Web UI models (headless Node): passed (27/27 schema keys, 6 domains, cli_flags locks, live-resize/meter isolation, refusal auto-open, customized collapse persistence, installed & catalog filters, weird IDs, ARIA, hygiene)');
 }
 
 main().catch((err) => {

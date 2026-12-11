@@ -181,14 +181,18 @@ function adminControlValue(spec, text, badInput) {
     if (!/^\d+(\.\d)?$/.test(text)) return { ok: false };
   } else if (!(spec.type === "int" ? /^[+-]?\d+$/ : /^[+-]?(\d+\.?\d*|\.\d+)$/).test(text)) return { ok: false };
   const x = Number(text);
-  if (!Number.isFinite(x) || x < spec.min || x > spec.max) return { ok: false };
-  return { ok: true, value: x };
+  const belowMin = spec.min_exclusive
+    ? (x <= spec.min || Math.fround(x) <= Math.fround(spec.min))
+    : x < spec.min;
+  if (!Number.isFinite(x) || belowMin || x > spec.max) return { ok: false };
+  return { ok: true, value: x === 0 ? 0 : x };
 }
 // What is wrong with a typed value, or null.
 function adminProblem(spec, text) {
   if (adminControlValue(spec, text).ok) return null;
   const ui = adminUiSpec(spec);
   if (ui.max_decimals === 1) return `Enter a number from ${ui.min} to ${ui.max} (at most 1 decimal digit)`;
+  if (ui.min_exclusive) return `Enter a number above ${ui.min} and at most ${ui.max}`;
   const noun = ui.type === "int" ? "a whole number" : "a number";
   return ui.max >= 4294967295 ? `Enter ${noun} of ${ui.min} or more` : `Enter ${noun} from ${ui.min} to ${ui.max}`;
 }
@@ -371,6 +375,12 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       "Ticked is the default and the better choice. Untick it only if Qwen3.8 answers wrongly or crashes, then report the issue so it can be fixed. It takes effect the next time the model loads.", "Sushi Cooler engine"],
     max_tokens: ["Max generated tokens", "The most tokens a request may generate, thinking included, when an app sets no limit of its own. An app's own limit wins.", "--max-tokens",
       "A token is about three quarters of a word. Empty uses the model's default.", ""],
+    temperature: ["Temperature", "How much randomness sampling has when an app sets no temperature of its own. 0 is greedy (always the most likely next token); higher is more varied. An app's own value wins, then the --temp launch flag.", "--temp",
+      "0 always picks the single most likely token (deterministic). Around 0.6–0.8 is a common creative default; 1.0 leaves the model's own distribution alone. Applies at once.", ""],
+    top_p: ["Top-p (nucleus sampling)", "The smallest set of most-likely tokens whose total probability reaches this share, when an app sets no top_p of its own. Must be above 0 and at most 1. An app's own value wins, then the --top-p launch flag.", "--top-p",
+      "0.95 keeps 95% of the probability mass. Lower values cut the long tail and make output steadier. Applies at once.", ""],
+    top_k: ["Top-k", "Only the k most likely next tokens are considered, when an app sets no top_k of its own. 0 turns top-k off. An app's own value wins, then the --top-k launch flag.", "--top-k",
+      "20–40 is a common cap. 0 (off) leaves the choice to temperature and top-p alone. Applies at once.", ""],
     expert_cache_bias: ["Expert cache bias", "Approximate routing for faster SSD streaming: biases the MoE router toward experts already cached in RAM instead of reading uncached experts from SSD (DeepSeek, Qwen, Hy4-Flash, Step-5). Faster, but routing is not exact and quality may drop. Off is exact (default).", "--expert-cache-bias",
       "Only useful when generation is slow because routed experts stream from SSD. Higher levels bias harder toward cached experts (faster, less exact), calibrated per model. Leave Off for exact output or when the model fits in memory. Takes effect the next time the model loads.", "expert cache bias"],
     yarn_factor: ["Context extension", "Stretches the model's context window with YaRN. It can lower quality on short prompts, and a longer context needs more memory.", "",
@@ -451,6 +461,8 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     if (v == null) return "Default";
     if (spec.type === "bool") return `Default (${v ? "On" : "Off"})`;
     if (spec.type === "choice") return `Default (${choiceLabel(spec.name, String(v)).replace(/ \(.*\)$/, "")})`;
+    // Fractional sampling defaults (0.6, 0.95) read clean as-is; whole counts take grouping.
+    if (spec.type === "number") return `Default (${String(v)})`;
     return `Default (${Number(v).toLocaleString("en-US")})`;
   };
   // The RoPE and window a Context extension choice leaves the model with, from the config.json's own `rope` (native window first).
@@ -1000,7 +1012,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   // The page that takes a report of a breaking bug.
   const ISSUES_URL = "https://github.com/beamivalice/sushi/issues/new";
   // Number keys rendered as `<input type="number">` with an explicit step attribute.
-  const STEP_KEYS = { loop_cd_omega: "0.05", loop_exit_cos: "0.1" };
+  const STEP_KEYS = { loop_cd_omega: "0.05", loop_exit_cos: "0.1", temperature: "0.05", top_p: "0.05" };
   // A control for one key: a segmented Default/On/Off, a select, or a text box. `lock` disables it (showing the launch flag's
   // value when it has one); `allow` limits a select to the choices this model supports.
   function control(spec, onChange) {

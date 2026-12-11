@@ -308,6 +308,12 @@ pub const Override = struct {
     qwen_cooler: ?bool = null,
     /// The omitted-`max_tokens` budget.
     max_tokens: ?u32 = null,
+    /// The omitted-`temperature` sampling default (`0` = greedy, stored as f64 to avoid f32->f64 JSON drift).
+    temperature: ?f64 = null,
+    /// The omitted-`top_p` sampling default (`(0, 1]`, stored as f64 to avoid f32->f64 JSON drift).
+    top_p: ?f64 = null,
+    /// The omitted-`top_k` sampling default (`0` = off).
+    top_k: ?u32 = null,
     /// The YaRN factor the config is parsed with (`1` = native RoPE, `2` / `4` = YaRN); null = the config.json's own RoPE.
     yarn_factor: ?u8 = null,
     /// The cache-favoring pick (`--expert-cache-bias`), lossy; `off` / `0` = exact routing.
@@ -407,10 +413,14 @@ fn fromValue(v: std.json.Value) Override {
                 } else if (comptime std.mem.eql(u8, spec.name, "yarn_factor")) {
                     if (accepts(spec.name, val)) o.yarn_factor = std.fmt.parseInt(u8, yarnChoice(val).?, 10) catch unreachable;
                 } else if (comptime FieldT == ?f64) {
-                    if (accepts(spec.name, val)) @field(o, fname) = switch (val) {
-                        .float => |flt| flt,
-                        .integer => |i| @as(f64, @floatFromInt(i)),
-                        else => unreachable,
+                    if (accepts(spec.name, val)) @field(o, fname) = blk: {
+                        const f: f64 = switch (val) {
+                            .float => |flt| flt,
+                            .integer => |i| @as(f64, @floatFromInt(i)),
+                            .number_string => |s| std.fmt.parseFloat(f64, s) catch unreachable,
+                            else => unreachable,
+                        };
+                        break :blk if (f == 0) 0.0 else f;
                     };
                 } else {
                     if (accepts(spec.name, val)) @field(o, fname) = @intCast(val.integer);
@@ -432,7 +442,9 @@ pub fn expectedText(buf: []u8, spec: KeySpec) []const u8 {
     return (switch (spec.kind) {
         .bool => std.fmt.bufPrint(buf, "true or false", .{}),
         .int => std.fmt.bufPrint(buf, "a whole number from {d} to {d}", .{ spec.min, spec.max }),
-        .number => if (spec.max_decimals) |d|
+        .number => if (spec.min_exclusive)
+            std.fmt.bufPrint(buf, "a number above {d} and at most {d}", .{ spec.min, spec.max })
+        else if (spec.max_decimals) |d|
             std.fmt.bufPrint(buf, "a number from {d} to {d} with at most {d} decimal digit{s}", .{ spec.min, spec.max, d, if (d == 1) "" else "s" })
         else
             std.fmt.bufPrint(buf, "a number from {d} to {d}", .{ spec.min, spec.max }),
@@ -683,7 +695,7 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
         _ = warnRemoved(model_path, obj);
     }
     var bias_buf: [32]u8 = undefined;
-    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} memory_budget_gb={d}.{d} ssd_budget_gb={d} ssd_prefetch={?d} preserve_thinking={s} vision={s} ds41_cooler={s} qwen_cooler={s} max_tokens={d} yarn_factor={d} expert_cache_bias={s} prefill_chunk_max={?d} prefill_chunk_min={?d} prefix_cache_disk_gb={?d} prefix_cache_mem_gb={?d}.{?d} loop={s} loop_depth={?d} loop_cd_omega={?d} loop_cd_ref={s} loop_exit_cos={?d}\n", .{
+    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} memory_budget_gb={d}.{d} ssd_budget_gb={d} ssd_prefetch={?d} preserve_thinking={s} vision={s} ds41_cooler={s} qwen_cooler={s} max_tokens={d} temperature={?d} top_p={?d} top_k={?d} yarn_factor={d} expert_cache_bias={s} prefill_chunk_max={?d} prefill_chunk_min={?d} prefix_cache_disk_gb={?d} prefix_cache_mem_gb={?d}.{?d} loop={s} loop_depth={?d} loop_cd_omega={?d} loop_cd_ref={s} loop_exit_cos={?d}\n", .{
         model_path,
         o.ctx_size orelse 0,
         if (o.kv_quant) |k| k.wireName() else "default",
@@ -697,6 +709,9 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
         if (o.ds41_cooler) |v| (if (v) "on" else "off") else "default",
         if (o.qwen_cooler) |v| (if (v) "on" else "off") else "default",
         o.max_tokens orelse 0,
+        o.temperature,
+        o.top_p,
+        o.top_k,
         o.yarn_factor orelse 0,
         if (o.expert_cache_bias) |b| b.formatLabel(&bias_buf) else "default",
         o.prefill_chunk_max,
@@ -1106,6 +1121,13 @@ pub fn canonicalValue(spec: KeySpec, v: std.json.Value) std.json.Value {
         .float => |f| if (f == 0) return .{ .string = "off" },
         else => {},
     };
+    if (spec.kind == .number and spec.max_decimals == null) switch (v) {
+        .float => |f| if (f == 0) return .{ .integer = 0 },
+        .number_string => |s| if (std.fmt.parseFloat(f64, s)) |f| {
+            return if (f == 0) .{ .integer = 0 } else .{ .float = f };
+        } else |_| {},
+        else => {},
+    };
     return v;
 }
 
@@ -1144,9 +1166,14 @@ pub fn validate(spec: KeySpec, v: std.json.Value) EditError!void {
             const x: f64 = switch (v) {
                 .integer => |i| @floatFromInt(i),
                 .float => |f| f,
+                .number_string => |s| std.fmt.parseFloat(f64, s) catch return error.InvalidSetting,
                 else => return error.InvalidSetting,
             };
-            if (!std.math.isFinite(x) or x < spec.min or x > spec.max) return error.InvalidSetting;
+            const below_min = if (spec.min_exclusive)
+                x <= spec.min or @as(f32, @floatCast(x)) <= @as(f32, @floatCast(spec.min))
+            else
+                x < spec.min;
+            if (!std.math.isFinite(x) or below_min or x > spec.max) return error.InvalidSetting;
         },
         .choice => {
             if (spec.allow_number) switch (v) {
@@ -2037,6 +2064,53 @@ test "model_settings: max_tokens is a positive integer the model's window bounds
     try t.expectEqualStrings("max_tokens", over.key);
     try t.expect(refuseEdits(fit, null, &.{.{ .key = "max_tokens", .value = .{ .integer = 65536 } }}, &buf) == null);
     try t.expect((Override{ .max_tokens = 1 }).isEmpty() == false);
+}
+
+test "model_settings: temperature, top_p and top_k bounds, parsing, and applies on every arch" {
+    const t = std.testing;
+    var s = try parse(t.allocator,
+        \\{"/m/a": {"temperature": 0, "top_p": 0.95, "top_k": 0}, "/m/b": {"temperature": 0.6, "top_p": 0, "top_k": 40}, "/m/c": {"temperature": 2.5, "top_p": 1.5, "top_k": 1001}, "/m/d": {"temperature": -0.0, "top_p": 1, "top_k": 1000}}
+    );
+    defer s.deinit();
+    // Explicit 0 is a real value (greedy / top-k off), never treated as omitted.
+    try t.expectEqual(@as(?f64, 0), s.lookup("/m/a").temperature);
+    try t.expectEqual(@as(?f64, 0.95), s.lookup("/m/a").top_p);
+    try t.expectEqual(@as(?u32, 0), s.lookup("/m/a").top_k);
+    try t.expectEqual(@as(?f64, 0.6), s.lookup("/m/b").temperature);
+    try t.expectEqual(@as(?f64, null), s.lookup("/m/b").top_p); // top_p 0 rejected: (0, 1]
+    try t.expectEqual(@as(?u32, 40), s.lookup("/m/b").top_k);
+    try t.expectEqual(@as(?f64, null), s.lookup("/m/c").temperature);
+    try t.expectEqual(@as(?f64, null), s.lookup("/m/c").top_p);
+    try t.expectEqual(@as(?u32, null), s.lookup("/m/c").top_k);
+    // -0.0 canonicalizes to 0.0 so it never serializes with a sign.
+    try t.expectEqual(@as(?f64, 0), s.lookup("/m/d").temperature);
+    try t.expect(!std.math.signbit(s.lookup("/m/d").temperature.?));
+    try t.expectEqual(@as(?f64, 1), s.lookup("/m/d").top_p);
+    try t.expectEqual(@as(?u32, 1000), s.lookup("/m/d").top_k);
+    // validate enforces the same bounds the loader applies, including number_string.
+    const temp_k = findKey(&model_keys, "temperature").?;
+    const top_p_k = findKey(&model_keys, "top_p").?;
+    const top_k_k = findKey(&model_keys, "top_k").?;
+    try validate(temp_k, .{ .integer = 0 });
+    try validate(temp_k, .{ .float = 2 });
+    try t.expectError(error.InvalidSetting, validate(temp_k, .{ .float = 2.01 }));
+    try validate(top_p_k, .{ .float = 1 });
+    try t.expectError(error.InvalidSetting, validate(top_p_k, .{ .integer = 0 }));
+    try t.expectError(error.InvalidSetting, validate(top_p_k, .{ .float = 0 }));
+    try t.expectError(error.InvalidSetting, validate(top_p_k, .{ .number_string = "0" }));
+    try validate(top_p_k, .{ .number_string = "0.95" });
+    try validate(top_k_k, .{ .integer = 0 });
+    try t.expectError(error.InvalidSetting, validate(top_k_k, .{ .integer = 1001 }));
+    var ebuf: [160]u8 = undefined;
+    try t.expectEqualStrings("a number above 0 and at most 1", expectedText(&ebuf, top_p_k));
+    // Like max_tokens and preserve_thinking, all three apply on every architecture.
+    const plain: Fit = .{ .arch = "x", .streams_experts = false, .has_vision = false };
+    for ([_][]const u8{ "temperature", "top_p", "top_k" }) |k| {
+        try t.expect(applies(k, plain));
+        try t.expect(!limit(k, plain).disabled);
+    }
+    try t.expect((Override{ .temperature = 0 }).isEmpty() == false);
+    try t.expect((Override{ .top_k = 0 }).isEmpty() == false);
 }
 
 test "model_settings: server.port is a whole port from 1 to 65535, anything else is ignored" {

@@ -208,6 +208,8 @@ pub const KeySpec = struct {
     kind: enum { int, bool, number, choice, string },
     min: f64 = 0,
     max: f64 = 0,
+    /// When true, `min` itself is excluded: valid values are `(min, max]` (e.g. `top_p`).
+    min_exclusive: bool = false,
     max_decimals: ?u8 = null,
     choices: []const []const u8 = &.{},
     /// For a `.choice` key that also accepts a bounded JSON number in `[min, max]` (e.g. `expert_cache_bias`).
@@ -407,6 +409,9 @@ pub const model_keys = [_]KeySpec{
     .{ .name = "ds41_cooler", .kind = .bool, .reaches_load = true },
     .{ .name = "qwen_cooler", .kind = .bool, .reaches_load = true },
     .{ .name = "max_tokens", .kind = .int, .min = 1, .max = std.math.maxInt(u32), .reaches_load = false, .cli_flag = "--max-tokens" },
+    .{ .name = "temperature", .kind = .number, .min = 0, .max = 2, .reaches_load = false, .cli_flag = "--temp" },
+    .{ .name = "top_p", .kind = .number, .min = 0, .max = 1, .min_exclusive = true, .reaches_load = false, .cli_flag = "--top-p" },
+    .{ .name = "top_k", .kind = .int, .min = 0, .max = 1000, .reaches_load = false, .cli_flag = "--top-k" },
     .{ .name = "yarn_factor", .kind = .choice, .choices = &.{ "1", "2", "4" }, .normalize = yarnChoice, .reaches_load = true },
     .{ .name = "expert_cache_bias", .kind = .choice, .choices = &cache_bias_choices, .min = 0, .max = expert_cache_bias_max, .allow_number = true, .reaches_load = true, .cli_flag = "--expert-cache-bias" },
     .{ .name = "prefill_chunk_max", .kind = .choice, .choices = &chunk_choices, .normalize = chunkChoice, .reaches_load = true, .cli_flag = "--prefill-chunk-max" },

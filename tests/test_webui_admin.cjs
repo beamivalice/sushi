@@ -158,6 +158,28 @@ assert.equal(page.adminProblem(int, '1e'), 'Enter a whole number from 0 to 100')
 assert.equal(page.adminProblem(int, '5'), null);
 assert.equal(page.adminProblem({ name: 'ctx_size', type: 'int', min: 1, max: 4294967295 }, 'x'), 'Enter a whole number of 1 or more', 'a u32 bound is "or more"');
 assert.equal(page.adminProblem({ name: 'expert_cache_bias', type: 'number', min: 0, max: 2 }, 'x'), 'Enter a number from 0 to 2');
+// Per-model sampling defaults: temperature 0 (greedy) and top_k 0 (off) are real
+// values, while top_p strictly enforces (0, 1] via min_exclusive.
+const temperature = { name: 'temperature', type: 'number', min: 0, max: 2 };
+const topP = { name: 'top_p', type: 'number', min: 0, max: 1, min_exclusive: true };
+const topK = { name: 'top_k', type: 'int', min: 0, max: 1000 };
+assert.deepEqual(value(temperature, '0'), { ok: true, value: 0 }, 'temperature 0 is greedy, not omitted');
+assert.deepEqual(value(temperature, '0.6'), { ok: true, value: 0.6 });
+assert.deepEqual(value(temperature, '2'), { ok: true, value: 2 });
+assert.equal(value(temperature, '2.01').ok, false);
+assert.equal(value(temperature, '-0.1').ok, false);
+assert.equal(value(topP, '0').ok, false, 'top_p 0 rejected: (0, 1]');
+assert.equal(value(topP, '0.0').ok, false, 'top_p 0.0 rejected: (0, 1]');
+assert.deepEqual(value(topP, '0.95'), { ok: true, value: 0.95 });
+assert.deepEqual(value(topP, '1'), { ok: true, value: 1 });
+assert.equal(value(topP, '1.01').ok, false);
+assert.equal(page.adminProblem(topP, '0'), 'Enter a number above 0 and at most 1');
+assert.deepEqual(value(topK, '0'), { ok: true, value: 0 }, 'top_k 0 is off, not omitted');
+assert.deepEqual(value(topK, '40'), { ok: true, value: 40 });
+assert.deepEqual(value(topK, '1000'), { ok: true, value: 1000 });
+assert.equal(value(topK, '1001').ok, false);
+assert.equal(value(topK, '1.5').ok, false);
+assert.deepEqual(value(topK, ''), { ok: true, value: null }, 'empty clears the key back to the default');
 assert.equal(page.adminFileText('8'), '8');
 assert.equal(page.adminFileText('off'), 'off');
 assert.equal(page.adminFileText(null), '');

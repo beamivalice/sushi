@@ -781,6 +781,9 @@ pub fn tryValidateAndFinalize(
         .memory_budget_tenths = parsed.memory_budget_tenths,
         .ssd_budget_bytes = parsed.ssd_budget_bytes,
         .serve_default_max_tokens = parsed.serve_default_max_tokens,
+        .temp_flag = parsed.temp_flag,
+        .top_p_flag = parsed.top_p_flag,
+        .top_k_flag = parsed.top_k_flag,
         .loop = parsed.loop,
         .ban_script = parsed.ban_script_flag,
     });
@@ -847,6 +850,9 @@ pub fn pinLaunchFlags(given: struct {
     memory_budget_tenths: u32 = 0,
     ssd_budget_bytes: u64 = 0,
     serve_default_max_tokens: u32 = 0,
+    temp_flag: ?f32 = null,
+    top_p_flag: ?f32 = null,
+    top_k_flag: ?u32 = null,
     loop: loop_spec.LoopSpec = .{},
     ban_script: ?script_ban.Script = null,
 }) void {
@@ -876,6 +882,9 @@ pub fn pinLaunchFlags(given: struct {
     if (settings_resolve.launch.prefill_chunk_max) |n| locks.modelMut("prefill_chunk_max").pin("{d}", .{n});
     if (settings_resolve.launch.prefill_chunk_min) |n| locks.modelMut("prefill_chunk_min").pin("{d}", .{n});
     if (given.serve_default_max_tokens > 0) locks.modelMut("max_tokens").pin("{d}", .{given.serve_default_max_tokens});
+    if (given.temp_flag) |t| locks.modelMut("temperature").pin("{d}", .{if (t == 0) @as(f32, 0.0) else t});
+    if (given.top_p_flag) |p| locks.modelMut("top_p").pin("{d}", .{if (p == 0) @as(f32, 0.0) else p});
+    if (given.top_k_flag) |k| locks.modelMut("top_k").pin("{d}", .{k});
     if (given.vision) |v| locks.modelMut("vision").pin("{s}", .{if (v) "on" else "off"});
     if (model_parse.configOverridesSetRope()) locks.modelMut("yarn_factor").pin("--config-overrides", .{});
     if (server_state.prefix_cache_disk_flag) |disk| {
@@ -1016,6 +1025,25 @@ test "launch flags: --prefill-chunk-max and --prefill-chunk-min pin their keys, 
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
     try std.testing.expectEqualStrings("4096", model_settings_mod.launch_locks.model("prefill_chunk_max").?.text());
     try std.testing.expectEqualStrings("512", model_settings_mod.launch_locks.model("prefill_chunk_min").?.text());
+}
+
+test "launch flags: --temp, --top-p and --top-k pin their keys, and no flag leaves them free" {
+    const saved = model_settings_mod.launch_locks;
+    defer model_settings_mod.launch_locks = saved;
+    model_settings_mod.launch_locks = .{};
+    pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
+    try std.testing.expect(!model_settings_mod.launch_locks.model("temperature").?.set);
+    try std.testing.expect(!model_settings_mod.launch_locks.model("top_p").?.set);
+    try std.testing.expect(!model_settings_mod.launch_locks.model("top_k").?.set);
+    pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false, .temp_flag = 0.6, .top_p_flag = 0.95, .top_k_flag = 40 });
+    try std.testing.expectEqualStrings("0.6", model_settings_mod.launch_locks.model("temperature").?.text());
+    try std.testing.expectEqualStrings("0.95", model_settings_mod.launch_locks.model("top_p").?.text());
+    try std.testing.expectEqualStrings("40", model_settings_mod.launch_locks.model("top_k").?.text());
+    // Explicit 0 flags pin too: greedy / top-k off are real values.
+    model_settings_mod.launch_locks = .{};
+    pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false, .temp_flag = 0, .top_k_flag = 0 });
+    try std.testing.expectEqualStrings("0", model_settings_mod.launch_locks.model("temperature").?.text());
+    try std.testing.expectEqualStrings("0", model_settings_mod.launch_locks.model("top_k").?.text());
 }
 
 test "launch flags: --port pins server.port as typed, and no flag leaves it free" {
