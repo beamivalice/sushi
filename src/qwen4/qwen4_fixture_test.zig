@@ -3879,3 +3879,212 @@ test "qwen4 BF16 loads resident by default with PLE on SSD, matches streamed BF1
         try t.expectEqual(@as(usize, 3), no_ple.tokens.len);
     }
 }
+
+test "qwen4 cooler: batched MTP head (s_max=1 fused mixer + unpadded per-slot SDPA + QSA gather) matches solo with zero PlanEscape and zero late pipelines (QWEN4_STQ_TINY)" {
+    const contract = @import("../cooler_contract_test.zig");
+    const core = @import("../tensor/core.zig");
+    const arch_handle = @import("../arch/handle.zig");
+    const arch_sched = @import("../arch/sched.zig");
+    const mtp_policy = @import("../mtp_policy.zig");
+    const qwen4_store = @import("qwen4_store.zig");
+
+    const Runner = struct {
+        fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {
+            const qwen4_plan = @import("qwen4_plan.zig");
+            const a = testing.allocator;
+            var ld: contract.Load = undefined;
+            try ld.prepare(C, dir, true);
+            const verify_cap: ?usize = if (@hasDecl(C, "specTokens")) mtp_policy.mtpVerifyDraftsMax(&ld.config) else null;
+            try ld.loadServedWith(dir, verify_cap);
+            defer _ = ld.close();
+
+            const xfm = ld.xfm;
+            const s = xfm.s;
+            try testing.expect(xfm.arch_state.qwen4.mtp != null);
+
+            const turn = arch_handle.turnFor(ld.h, &ld.config);
+            defer turn.end();
+            defer arch_sched.endRequest(&ld.config);
+            try testing.expect(core.poolGate() == .refuse);
+
+            const N: usize = 4;
+            const budget: usize = xfm.config.indexer_budget;
+            const ratio: usize = xfm.config.indexer_compress_ratio;
+            // Start slots below QSA budget with ragged depths, then step across budget+ratio into QSA batched gather.
+            const seed_lens = [N]usize{ 2, 4, 3, 5 };
+            const extra_steps: usize = (budget + ratio) - 2 + 2;
+            const max_kv: usize = 5 + extra_steps + 6;
+
+            // Capture a real trunk stream sequence on Cooler to feed the MTP head.
+            var cap_slot = try Trunk.SpecWarmSlot.init(xfm, xfm.cache.config, max_kv);
+            defer {
+                arch_handle.releaseGroup(xfm, &cap_slot.ctx) catch {};
+                cap_slot.deinit(xfm.allocator);
+            }
+            try qwen4_store.reserveFor(xfm, &cap_slot.cache, cap_slot.entries, max_kv, null);
+            const p_len: usize = @min(ids.len, 16);
+            const p_i32 = try a.alloc(i32, p_len);
+            defer a.free(p_i32);
+            for (p_i32, 0..) |*dst, idx| dst.* = @intCast(ids[idx]);
+            var cap_stream = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(cap_stream);
+            {
+                const p_arr = (try qwen4_plan.idsInput(xfm, p_i32)) orelse return error.UnexpectedNull;
+                defer _ = mlx.mlx_array_free(p_arr);
+                cap_slot.ctx.skip_lm_head = true;
+                cap_slot.ctx.arch_ctx.qwen4.capture_stream_all = &cap_stream;
+                defer {
+                    cap_slot.ctx.skip_lm_head = false;
+                    cap_slot.ctx.arch_ctx.qwen4.capture_stream_all = null;
+                }
+                const lg = try xfm.forwardWith(&cap_slot.ctx, p_arr);
+                defer _ = mlx.mlx_array_free(lg);
+                try mlx.check(mlx.mlx_array_eval(cap_stream));
+            }
+
+            var solo: [N]qwen4_mtp.Qwen4MtpState = undefined;
+            var bat: [N]qwen4_mtp.Qwen4MtpState = undefined;
+            var solo_h: [N]mlx.mlx_array = @splat(.{ .ctx = null });
+            var bat_h: [N]mlx.mlx_array = @splat(.{ .ctx = null });
+            for (0..N) |k| {
+                solo[k] = try qwen4_mtp.qwen4MtpStateNew(xfm);
+                bat[k] = try qwen4_mtp.qwen4MtpStateNew(xfm);
+                solo[k].pos_base = @intCast(1 + (k % 2) * 5);
+                bat[k].pos_base = solo[k].pos_base;
+                for ([_]*qwen4_mtp.Qwen4MtpState{ &solo[k], &bat[k] }) |st| {
+                    var live = qwen4_mtp.qwen4MtpLiveState(st);
+                    try qwen4_store.reserveMtpLive(xfm, &live, max_kv);
+                }
+                // Seed each slot to its ragged initial length via solo history append (still below QSA budget).
+                const slen: c_int = @intCast(seed_lens[k]);
+                const csh = mlx.getShape(cap_stream);
+                var seed_stream = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(seed_stream);
+                const glue = try arch_handle.beginGlue(xfm);
+                errdefer glue.abort();
+                try mlx.check(mlx.mlx_slice(&seed_stream, cap_stream, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, slen, csh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+                try glue.keep(&seed_stream);
+                try glue.end();
+                const seed_toks = (try qwen4_plan.idsInput(xfm, p_i32[0..seed_lens[k]])) orelse return error.UnexpectedNull;
+                defer _ = mlx.mlx_array_free(seed_toks);
+                const os = try qwen4_mtp.qwen4MtpForwardOn(xfm, &solo[k], seed_stream, seed_toks, solo[k].pos_base, null, .last_row);
+                defer if (os.logits.ctx != null) {
+                    _ = mlx.mlx_array_free(os.logits);
+                };
+                const ob = try qwen4_mtp.qwen4MtpForwardOn(xfm, &bat[k], seed_stream, seed_toks, bat[k].pos_base, null, .last_row);
+                defer if (ob.logits.ctx != null) {
+                    _ = mlx.mlx_array_free(ob.logits);
+                };
+                solo_h[k] = os.stream;
+                bat_h[k] = ob.stream;
+            }
+            defer for (0..N) |k| {
+                solo[k].deinit();
+                bat[k].deinit();
+                if (solo_h[k].ctx != null) _ = mlx.mlx_array_free(solo_h[k]);
+                if (bat_h[k].ctx != null) _ = mlx.mlx_array_free(bat_h[k]);
+            };
+
+            const eqBf16 = struct {
+                fn check(a_arr: mlx.mlx_array, b_arr: mlx.mlx_array) !bool {
+                    try mlx.check(mlx.mlx_array_eval(a_arr));
+                    try mlx.check(mlx.mlx_array_eval(b_arr));
+                    const na = mlx.mlx_array_size(a_arr);
+                    const nb = mlx.mlx_array_size(b_arr);
+                    if (na != nb) return false;
+                    const pa = mlx.mlx_array_data_bfloat16(a_arr) orelse return error.Unreadable;
+                    const pb = mlx.mlx_array_data_bfloat16(b_arr) orelse return error.Unreadable;
+                    return std.mem.eql(u16, pa[0..na], pb[0..nb]);
+                }
+            }.check;
+
+            const late0 = mlx.engine.latePipelines();
+            const asks0 = core.stats().closed_asks;
+
+            // Step through:
+            // - below QSA budget (hits Cooler unpadded per-slot SDPA + s_max=1 fused mixer),
+            // - straddling QSA budget and past budget+ratio (hits qsaBatchedAttn + s_max=1 fused mixer),
+            // - all 3 project modes (.mixed_last_row, .last_row, .none).
+            const projs = [_]qwen4_mtp.Qwen4MtpProject{ .mixed_last_row, .last_row, .none };
+            for (0..extra_steps) |step| {
+                const proj = projs[step % projs.len];
+                var tok_arrs: [N]mlx.mlx_array = @splat(.{ .ctx = null });
+                defer for (tok_arrs) |arr| {
+                    if (arr.ctx != null) _ = mlx.mlx_array_free(arr);
+                };
+                var solo_outs: [N]qwen4_mtp.Qwen4MtpOut = undefined;
+                var solo_built: usize = 0;
+                defer for (solo_outs[0..solo_built]) |o| {
+                    if (o.logits.ctx != null) _ = mlx.mlx_array_free(o.logits);
+                    if (o.stream.ctx != null) _ = mlx.mlx_array_free(o.stream);
+                    if (o.mixed.ctx != null) _ = mlx.mlx_array_free(o.mixed);
+                };
+                var brows: [N]qwen4_mtp.Qwen4MtpBatchRow = undefined;
+                for (0..N) |k| {
+                    const tid = [_]i32{p_i32[(step + k) % p_len]};
+                    tok_arrs[k] = (try qwen4_plan.idsInput(xfm, &tid)) orelse return error.UnexpectedNull;
+                    const pos_s = solo[k].pos_base + @as(c_int, @intCast(solo[k].seq_offset));
+                    const pos_b = bat[k].pos_base + @as(c_int, @intCast(bat[k].seq_offset));
+                    try testing.expectEqual(pos_s, pos_b);
+                    solo_outs[k] = try qwen4_mtp.qwen4MtpForwardOn(xfm, &solo[k], solo_h[k], tok_arrs[k], pos_s, null, proj);
+                    solo_built = k + 1;
+                    brows[k] = .{ .st = &bat[k], .stream = bat_h[k], .token_ids = tok_arrs[k], .pos_offset = pos_b };
+                }
+                const bat_outs = try qwen4_mtp.qwen4MtpForwardBatched(xfm, &brows, proj, 3);
+                defer {
+                    for (bat_outs) |o| {
+                        if (o.logits.ctx != null) _ = mlx.mlx_array_free(o.logits);
+                        if (o.stream.ctx != null) _ = mlx.mlx_array_free(o.stream);
+                        if (o.mixed.ctx != null) _ = mlx.mlx_array_free(o.mixed);
+                    }
+                    xfm.allocator.free(bat_outs);
+                }
+
+                // Every slot's post-MLP stream AND projection output must match solo bit-for-bit.
+                for (0..N) |k| {
+                    const eq_s = try eqBf16(solo_outs[k].stream, bat_outs[k].stream);
+                    if (!eq_s) {
+                        std.debug.print("[cooler mtp batch] step={d} proj={s} row={d} kv={d} stream MISMATCH\n", .{ step, @tagName(proj), k, bat[k].seq_offset });
+                    }
+                    try testing.expect(eq_s);
+                    switch (proj) {
+                        .last_row => {
+                            const eq_l = try eqBf16(solo_outs[k].logits, bat_outs[k].logits);
+                            if (!eq_l) {
+                                std.debug.print("[cooler mtp batch] step={d} proj=last_row row={d} kv={d} logits MISMATCH\n", .{ step, k, bat[k].seq_offset });
+                            }
+                            try testing.expect(eq_l);
+                        },
+                        .mixed_last_row => {
+                            const eq_m = try eqBf16(solo_outs[k].mixed, bat_outs[k].mixed);
+                            if (!eq_m) {
+                                std.debug.print("[cooler mtp batch] step={d} proj=mixed_last_row row={d} kv={d} mixed MISMATCH\n", .{ step, k, bat[k].seq_offset });
+                            }
+                            try testing.expect(eq_m);
+                        },
+                        .none => {
+                            try testing.expect(bat_outs[k].logits.ctx == null);
+                            try testing.expect(bat_outs[k].mixed.ctx == null);
+                        },
+                        .all_rows => unreachable,
+                    }
+                    _ = mlx.mlx_array_free(solo_h[k]);
+                    _ = mlx.mlx_array_free(bat_h[k]);
+                    solo_h[k] = mlx.mlx_array_new();
+                    bat_h[k] = mlx.mlx_array_new();
+                    try mlx.check(mlx.mlx_array_set(&solo_h[k], solo_outs[k].stream));
+                    try mlx.check(mlx.mlx_array_set(&bat_h[k], bat_outs[k].stream));
+                }
+            }
+
+            const late1 = mlx.engine.latePipelines();
+            const asks1 = core.stats().closed_asks;
+            if (late1 != late0 or asks1 != asks0) {
+                std.debug.print("[cooler mtp batch] latePipelines {d}->{d} closed_asks {d}->{d}\n", .{ late0, late1, asks0, asks1 });
+            }
+            try testing.expectEqual(late0, late1);
+            try testing.expectEqual(asks0, asks1);
+        }
+    };
+    try contract.servedOn("qwen4", &.{"QWEN4_STQ_TINY"}, Runner.run);
+}

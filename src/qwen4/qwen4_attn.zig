@@ -637,6 +637,40 @@ fn gatedFullAttnImpl(
             if (try qwen4_qsa.qsaBatchedAttn(self, ctx, slots, q_rope, layer, seq_len, attn_scale)) |gathered| {
                 _ = mlx.mlx_array_free(attn_out_b);
                 attn_out_b = gathered;
+            } else if (self.arch_state.qwen4.model != null and ctx.arch_ctx.qwen4.qsa_mask.ctx == null) {
+                // Cooler has no fused array-mask SDPA kernel for `.vector` rows; when all slots
+                // are below QSA budget (no `qsa_blocks` / `qsa_mask`), run unpadded per-slot
+                // SDPA on each slot's exact KV slice and stack back to `[N, H, S, D]` while
+                // keeping Q/K/V projections, QK-norm/RoPE, KV append, gate, and `o` batched.
+                var out_parts: [MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{ .ctx = null });
+                defer for (out_parts[0..slots.len]) |p| {
+                    if (p.ctx != null) _ = mlx.mlx_array_free(p);
+                };
+                const qsh = mlx.getShape(q_rope);
+                const none_mask = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(none_mask);
+                for (slots, 0..) |slot_ctx, i| {
+                    const i_c: c_int = @intCast(i);
+                    var q_i = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(q_i);
+                    try mlx.check(mlx.mlx_slice(&q_i, q_rope, &[_]c_int{ i_c, 0, 0, 0 }, 4, &[_]c_int{ i_c + 1, qsh[1], qsh[2], qsh[3] }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, self.s));
+                    var dv = try slot_ctx.cache.denseView(layer, self.s);
+                    defer dv.deinit();
+                    if (seq_len > 1) {
+                        if (try splitCausalSdpa(self.s, q_i, dv.k, dv.v, attn_scale)) |split_out| {
+                            out_parts[i] = split_out;
+                        } else {
+                            out_parts[i] = mlx.mlx_array_new();
+                            try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&out_parts[i], q_i, dv.k, dv.v, attn_scale, "causal", none_mask, .{ .ctx = null }, sdpaForceFused(q_i, dv.k), self.s));
+                        }
+                    } else {
+                        out_parts[i] = mlx.mlx_array_new();
+                        try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&out_parts[i], q_i, dv.k, dv.v, attn_scale, "", none_mask, .{ .ctx = null }, false, self.s));
+                    }
+                }
+                const stacked_out = try Trunk.concatAxis0(self.s, out_parts[0..slots.len]);
+                _ = mlx.mlx_array_free(attn_out_b);
+                attn_out_b = stacked_out;
             } else {
                 const dense_views = try self.allocator.alloc(DenseKVView, slots.len);
                 defer {

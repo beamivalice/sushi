@@ -667,6 +667,16 @@ fn rerankCoarseRows(s: mlx.mlx_stream, x: mlx.mlx_array, rc: *const RerankCoarse
     if (shape.len == 3 and shape[1] != 1) return error.MtpRerankInputShape;
     if (try transformer_mod.mtpCoarsePairs(s, x, rc.q.w, rc.q.s, rc.q.b, rc.bits, rc.group_size)) |out| return out;
     if (try @import("trunk.zig").msvQmvRows(s, x, rc.q.w, rc.q.s, rc.q.b, rc.bits, rc.group_size)) |out| return out;
+    // Neither kernel above covers 2-bit (`mtpCoarsePairs` is 3-bit only,
+    // `msvQmvRows` takes 3/4/8), so without this a 2-bit head falls to the
+    // per-row loop below and reads the ~159 MB coarse weight N times. One
+    // batched qmm reads it once for the whole [N, 1, K] block.
+    if (rc.bits == 2) {
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_quantized_matmul(&out, x, rc.q.w, rc.q.s, rc.q.b, true, mlx.mlx_optional_int.some(@intCast(rc.group_size)), mlx.mlx_optional_int.some(@intCast(rc.bits)), "affine", s));
+        return out;
+    }
     const n: usize = @intCast(shape[0]);
     var parts: [32]mlx.mlx_array = @splat(.{ .ctx = null });
     defer for (parts[0..n]) |p| {
@@ -2289,6 +2299,124 @@ test "mtp: row-axis coarse logits equal each solo readout" {
                 try mlx.check(mlx.mlx_array_item_bool(&equal, same));
                 if (!equal) std.debug.print("coarse logits differ: N={d} row={d}\n", .{ n, i });
                 try testing.expect(equal);
+            }
+        }
+    }
+}
+
+test "rerankCoarseRows: 2-bit batched readout matches per-row qmm" {
+    try mlx.requireGpu();
+    const K: usize = 256;
+    const V: usize = 64;
+    const bits: u32 = 2;
+    const group_size: u32 = 64;
+
+    var prng = std.Random.DefaultPrng.init(0x2b17);
+    const rand = prng.random();
+
+    const w_f32 = try testing.allocator.alloc(f32, V * K);
+    defer testing.allocator.free(w_f32);
+    for (w_f32) |*v| v.* = rand.float(f32) * 2.0 - 1.0;
+
+    const x_f32 = try testing.allocator.alloc(f32, 32 * K);
+    defer testing.allocator.free(x_f32);
+    for (x_f32) |*v| v.* = rand.float(f32) * 2.0 - 1.0;
+
+    for ([_]bool{ false, true }) |on_engine| {
+        const was = mlx.engine.enabled;
+        mlx.engine.enabled = on_engine;
+        defer @import("test_support.zig").restoreEngine(was);
+        const s = if (on_engine) mlx.engine.stream() else mlx.gpuStream();
+        const scope = mlx.engine.enter(s);
+        defer scope.end();
+
+        const w_shape = [_]c_int{ @intCast(V), @intCast(K) };
+        const w_f32_arr = try mlx.newData(w_f32.ptr, &w_shape, .float32);
+        defer _ = mlx.mlx_array_free(w_f32_arr);
+        var w_bf = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_astype(&w_bf, w_f32_arr, .bfloat16, s));
+        defer _ = mlx.mlx_array_free(w_bf);
+
+        var triple = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(triple);
+        try mlx.check(mlx.mlx_quantize(&triple, w_bf, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(2), "affine", .{}, s));
+
+        var rc = RerankCoarse{
+            .q = .{ .w = mlx.mlx_array_new(), .s = mlx.mlx_array_new(), .b = mlx.mlx_array_new() },
+            .bits = bits,
+            .group_size = group_size,
+            .rows = @intCast(V),
+        };
+        defer rc.deinit();
+        try mlx.check(mlx.mlx_vector_array_get(&rc.q.w, triple, 0));
+        try mlx.check(mlx.mlx_vector_array_get(&rc.q.s, triple, 1));
+        try mlx.check(mlx.mlx_vector_array_get(&rc.q.b, triple, 2));
+
+        // Cover 1-row qmv, multi-row qmvWide, and >=vlimit qmm/splitK for both 2D [N, K] and 3D [N, 1, K].
+        for ([_]usize{ 1, 4, 8, 16, 32 }) |N| {
+            for ([_]bool{ false, true }) |is_2d| {
+                const x_f32_arr = if (is_2d) blk: {
+                    const sh2 = [_]c_int{ @intCast(N), @intCast(K) };
+                    break :blk try mlx.newData(x_f32[0 .. N * K].ptr, &sh2, .float32);
+                } else blk: {
+                    const sh3 = [_]c_int{ @intCast(N), 1, @intCast(K) };
+                    break :blk try mlx.newData(x_f32[0 .. N * K].ptr, &sh3, .float32);
+                };
+                defer _ = mlx.mlx_array_free(x_f32_arr);
+                var x_bf = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_astype(&x_bf, x_f32_arr, .bfloat16, s));
+                defer _ = mlx.mlx_array_free(x_bf);
+
+                const got = try rerankCoarseRows(s, x_bf, &rc);
+                defer _ = mlx.mlx_array_free(got);
+                const gsh = mlx.getShape(got);
+                if (is_2d) {
+                    try testing.expectEqual(@as(usize, 2), gsh.len);
+                    try testing.expectEqual(@as(c_int, @intCast(N)), gsh[0]);
+                    try testing.expectEqual(@as(c_int, @intCast(V)), gsh[1]);
+                } else {
+                    try testing.expectEqual(@as(usize, 3), gsh.len);
+                    try testing.expectEqual(@as(c_int, @intCast(N)), gsh[0]);
+                    try testing.expectEqual(@as(c_int, 1), gsh[1]);
+                    try testing.expectEqual(@as(c_int, @intCast(V)), gsh[2]);
+                }
+                var got_f32 = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(got_f32);
+                try mlx.check(mlx.mlx_astype(&got_f32, got, .float32, s));
+                try mlx.check(mlx.mlx_array_eval(got_f32));
+                const got_ptr = mlx.mlx_array_data_float32(got_f32) orelse return error.NoData;
+
+                // Compare first, middle, and last rows against solo qmm (covers all 32 without 32x eval overhead).
+                const check_rows = [_]usize{ 0, N / 2, N - 1 };
+                for (check_rows) |i| {
+                    const row_shape = [_]c_int{ 1, 1, @intCast(K) };
+                    const row_x = try mlx.newData(x_f32[i * K ..][0..K].ptr, &row_shape, .float32);
+                    defer _ = mlx.mlx_array_free(row_x);
+                    var row_x_bf = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(row_x_bf);
+                    try mlx.check(mlx.mlx_astype(&row_x_bf, row_x, .bfloat16, s));
+
+                    var want = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(want);
+                    try mlx.check(mlx.mlx_quantized_matmul(&want, row_x_bf, rc.q.w, rc.q.s, rc.q.b, true, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(2), "affine", s));
+                    var want_f32 = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(want_f32);
+                    try mlx.check(mlx.mlx_astype(&want_f32, want, .float32, s));
+                    try mlx.check(mlx.mlx_array_eval(want_f32));
+                    const want_ptr = mlx.mlx_array_data_float32(want_f32) orelse return error.NoData;
+
+                    // BF16 accumulation order differs between qmv (solo), qmvWide, and NAX qmm/splitK;
+                    // across K=256 U[-1,1] terms (L1 norm ~64) 1-2 BF16 ULPs of partial sums is <= 0.125.
+                    for (0..V) |v| {
+                        const g = got_ptr[i * V + v];
+                        const w = want_ptr[v];
+                        const tol: f32 = 0.15;
+                        if (@abs(g - w) > tol) {
+                            std.debug.print("2-bit rerank diff: engine={} N={d} is_2d={} row={d} col={d} got={d} want={d} diff={d}\n", .{ on_engine, N, is_2d, i, v, g, w, @abs(g - w) });
+                        }
+                        try testing.expect(@abs(g - w) <= tol);
+                    }
+                }
             }
         }
     }
