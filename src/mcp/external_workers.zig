@@ -391,10 +391,10 @@ pub const ExternalWorkerRegistry = struct {
         return std.Io.Timestamp.now(self.io, .real).toMilliseconds();
     }
 
-    /// Caller holds `mu`. Transitions stale `running`/`idle` workers to `exited`.
+    /// Caller holds `mu`. Transitions stale `running`/`idle`/`error` workers to `exited`.
     fn expireLocked(self: *ExternalWorkerRegistry, now_ms: i64) void {
         for (self.workers.items) |*w| {
-            if ((w.state == .running or w.state == .idle) and w.ttl_ms > 0 and
+            if ((w.state == .running or w.state == .idle or w.state == .@"error") and w.ttl_ms > 0 and
                 now_ms - w.last_heartbeat_ms > w.ttl_ms)
             {
                 w.transitionTo(.exited, now_ms);
@@ -474,11 +474,11 @@ pub const ExternalWorkerRegistry = struct {
             }
         }
         if (self.workers.items.len >= MAX_EXTERNAL_WORKERS) {
-            // Evict the oldest exited row to make room, like the native pool.
+            // Evict the oldest exited/error row to make room, like the native pool.
             var evict_idx: ?usize = null;
             var evict_hb: i64 = std.math.maxInt(i64);
             for (self.workers.items, 0..) |*w, idx| {
-                if (w.state == .exited and w.last_heartbeat_ms < evict_hb) {
+                if ((w.state == .exited or w.state == .@"error") and w.last_heartbeat_ms < evict_hb) {
                     evict_hb = w.last_heartbeat_ms;
                     evict_idx = idx;
                 }
@@ -551,8 +551,10 @@ pub const ExternalWorkerRegistry = struct {
         const now_ms = self.nowMs();
         const w = self.findLocked(target) orelse return error.WorkerNotFound;
 
-        // A late heartbeat revives a TTL-expired (but not aborted/unregistered) worker.
+        // A late heartbeat revives a TTL-expired (but not aborted/unregistered) worker,
+        // unless a replacement live worker has already taken its name.
         if (w.state == .exited and w.exit_reason == .ttl) {
+            if (self.isNameTakenLocked(w.name)) return error.DuplicateWorkerName;
             w.exit_reason = .none;
             w.state = .running;
             w.active_started_ms = now_ms;
@@ -562,11 +564,11 @@ pub const ExternalWorkerRegistry = struct {
         if (input.model) |m| replaceOwned(a, &w.model, m, 256);
         if (input.turns) |v| w.turns = v;
         if (input.burst_turns) |v| w.burst_turns = v;
-        if (input.turn_budget) |v| w.turn_budget = v;
         if (input.max_turns) |v| {
             w.max_turns = v;
-            w.turn_budget = v;
+            if (input.turn_budget == null) w.turn_budget = v;
         }
+        if (input.turn_budget) |v| w.turn_budget = v;
         if (input.tool_calls) |v| w.tool_calls = v;
         if (input.prompt_tokens) |v| w.prompt_tokens = v;
         if (input.completion_tokens) |v| w.completion_tokens = v;
@@ -870,14 +872,14 @@ pub const ExternalWorkerRegistry = struct {
     }
 
     /// Removes one worker. Refuses live rows with `error.WorkerStillActive`
-    /// (mirrors `WorkerPool.deleteWorker`); exited rows are freed immediately.
+    /// (mirrors `WorkerPool.deleteWorker`); exited and error rows are freed immediately.
     pub fn deleteWorker(self: *ExternalWorkerRegistry, target: []const u8) anyerror![]u8 {
         const a = self.allocator;
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         self.expireLocked(self.nowMs());
         const at = self.findIndexLocked(target) orelse return error.WorkerNotFound;
-        if (self.workers.items[at].state != .exited) return error.WorkerStillActive;
+        if (self.workers.items[at].state != .exited and self.workers.items[at].state != .@"error") return error.WorkerStillActive;
         var dead = self.workers.orderedRemove(at);
         const remaining = self.workers.items.len;
         const wid = a.dupe(u8, dead.id) catch "";
@@ -893,7 +895,7 @@ pub const ExternalWorkerRegistry = struct {
         });
     }
 
-    /// Removes every exited row (`target == "ended"` bulk semantics).
+    /// Removes every exited/error row (`target == "ended"` bulk semantics).
     pub fn deleteEnded(self: *ExternalWorkerRegistry) anyerror![]u8 {
         const a = self.allocator;
         self.mu.lockUncancelable(self.io);
@@ -903,7 +905,7 @@ pub const ExternalWorkerRegistry = struct {
         var deleted: usize = 0;
         var i: usize = 0;
         while (i < self.workers.items.len) : (i += 1) {
-            if (self.workers.items[i].state == .exited) {
+            if (self.workers.items[i].state == .exited or self.workers.items[i].state == .@"error") {
                 var dead = self.workers.items[i];
                 dead.exit_reason = .deleted;
                 dead.deinit(a);
@@ -924,6 +926,17 @@ pub const ExternalWorkerRegistry = struct {
         // follow-up registry call (queueCommand/logJson/heartbeat) itself.
         for (self.workers.items) |*w| {
             if (std.mem.eql(u8, w.id, target) or std.mem.eql(u8, w.name, target)) return true;
+        }
+        return false;
+    }
+
+    /// True only when `target` exactly matches a stored external worker `id`
+    /// (never a bare `ext-` prefix or a name match).
+    pub fn hasWorkerId(self: *ExternalWorkerRegistry, target: []const u8) bool {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        for (self.workers.items) |*w| {
+            if (std.mem.eql(u8, w.id, target)) return true;
         }
         return false;
     }
@@ -1349,4 +1362,81 @@ test "external_workers: formatExternalId + isExternalId" {
     try std.testing.expect(!isExternalId("rev-sushi-1"));
     try std.testing.expect(CommandKind.parse("resume") == .resume_cmd);
     try std.testing.expect(CommandKind.parse("bogus") == null);
+}
+
+test "hunt repro: external_workers TTL revival must not duplicate a live worker name" {
+    const a = std.testing.allocator;
+    var reg = ExternalWorkerRegistry.init(a, std.testing.io);
+    defer reg.deinit();
+
+    const r1 = try reg.register(.{ .name = "alpha", .ttl_ms = 1_000 });
+    defer a.free(r1);
+    try expectContains(r1, "\"worker_id\":\"ext-1\"");
+
+    // Expire ext-1 via TTL.
+    {
+        reg.mu.lockUncancelable(reg.io);
+        reg.workers.items[0].last_heartbeat_ms = reg.nowMs() - 5_000;
+        reg.mu.unlock(reg.io);
+    }
+
+    // Reusing name "alpha" succeeds because ext-1 expired to .exited.
+    const r2 = try reg.register(.{ .name = "alpha", .ttl_ms = 60_000 });
+    defer a.free(r2);
+    try expectContains(r2, "\"worker_id\":\"ext-2\"");
+
+    // Late heartbeat from expired ext-1 must NOT revive it into a second live "alpha".
+    const hb = reg.heartbeat("ext-1", .{ .turns = 2 }) catch |err| {
+        try std.testing.expectEqual(error.DuplicateWorkerName, err);
+        return;
+    };
+    defer a.free(hb);
+    // If heartbeat succeeded without error, ext-1 must remain exited (never two live "alpha" rows).
+    var live_alpha: usize = 0;
+    {
+        reg.mu.lockUncancelable(reg.io);
+        defer reg.mu.unlock(reg.io);
+        for (reg.workers.items) |*w| {
+            if (w.state != .exited and std.mem.eql(u8, w.name, "alpha")) live_alpha += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), live_alpha);
+}
+
+test "hunt repro: external_workers heartbeat with both turn_budget and max_turns preserves explicit turn_budget" {
+    const a = std.testing.allocator;
+    var reg = ExternalWorkerRegistry.init(a, std.testing.io);
+    defer reg.deinit();
+
+    const r1 = try reg.register(.{ .name = "budget-check", .max_turns = 96 });
+    defer a.free(r1);
+
+    const hb = try reg.heartbeat("ext-1", .{ .turn_budget = 20, .max_turns = 96 });
+    defer a.free(hb);
+
+    const rows = try reg.workersJson();
+    defer a.free(rows);
+    try expectContains(rows, "\"turn_budget\":20");
+    try expectContains(rows, "\"max_turns\":96");
+}
+
+test "hunt repro: external_workers error-state worker must TTL-expire or be deletable to avoid permanent slot leak" {
+    const a = std.testing.allocator;
+    var reg = ExternalWorkerRegistry.init(a, std.testing.io);
+    defer reg.deinit();
+
+    const r1 = try reg.register(.{ .name = "err-worker", .ttl_ms = 1_000 });
+    defer a.free(r1);
+    const hb = try reg.heartbeat("ext-1", .{ .state = "error", .last_error = "fatal crash", .has_last_error = true });
+    defer a.free(hb);
+
+    // Backdate past TTL: a dead worker that reported state="error" and stopped heartbeating must expire.
+    {
+        reg.mu.lockUncancelable(reg.io);
+        reg.workers.items[0].last_heartbeat_ms = reg.nowMs() - 5_000;
+        reg.mu.unlock(reg.io);
+    }
+    const del = try reg.deleteWorker("ext-1");
+    defer a.free(del);
+    try expectContains(del, "\"deleted\":1");
 }

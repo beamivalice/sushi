@@ -2215,3 +2215,54 @@ test "mcp/http_server: external handlers isolate response allocator, enforce aut
         try std.testing.expect(std.mem.indexOf(u8, del_ended.body, "\"remaining\":0") != null);
     }
 }
+
+test "hunt repro: mcp/http_server native worker named ext-* must not be hijacked to external registry 404" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    const srv = try HttpMcpServer.start(a, io, .{
+        .listen_port = 0,
+        .sushi_url = "http://127.0.0.1:1",
+        .mcp_root = root_real,
+    });
+    defer srv.stopAndDeinit();
+
+    // Spawn a valid NATIVE worker whose name happens to start with "ext-" (allowed by isValidWorkerName).
+    const spawn_json = try srv.ctx.pool.spawn(.{
+        .prompt = "quick check",
+        .name = "ext-native",
+        .model = "mock-model",
+    }, null);
+    defer a.free(spawn_json);
+    try std.testing.expect(std.mem.indexOf(u8, spawn_json, "\"name\":\"ext-native\"") != null);
+
+    // HTTP worker-control and log endpoints must route "ext-native" to the native pool, NOT 404 in ext_workers.
+    const log_resp = srv.handleBoardWorkerLog(a, "ext-native", "since=0&limit=10");
+    defer log_resp.deinit(a);
+    try std.testing.expectEqual(@as(u16, 200), log_resp.status_code);
+
+    const mt_resp = srv.handleBoardWorkerMaxTurns(a, "{\"worker\":\"ext-native\",\"delta\":5}");
+    defer mt_resp.deinit(a);
+    try std.testing.expectEqual(@as(u16, 200), mt_resp.status_code);
+
+    const pause_resp = srv.handleBoardWorkerPause(a, "{\"worker_id\":\"ext-native\"}");
+    defer pause_resp.deinit(a);
+    try std.testing.expectEqual(@as(u16, 200), pause_resp.status_code);
+
+    const resume_resp = srv.handleBoardWorkerResume(a, "{\"worker_id\":\"ext-native\"}");
+    defer resume_resp.deinit(a);
+    try std.testing.expectEqual(@as(u16, 200), resume_resp.status_code);
+
+    const abort_resp = srv.handleBoardWorkerAbort(a, "{\"worker_id\":\"ext-native\",\"terminate\":true}");
+    defer abort_resp.deinit(a);
+    try std.testing.expectEqual(@as(u16, 200), abort_resp.status_code);
+
+    const del_resp = srv.handleBoardWorkerDelete(a, "{\"target\":\"ext-native\"}");
+    defer del_resp.deinit(a);
+    try std.testing.expectEqual(@as(u16, 200), del_resp.status_code);
+}
