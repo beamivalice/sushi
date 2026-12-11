@@ -1015,6 +1015,39 @@ async function main() {
       await settle(page, 1000);
       assert.equal(server.count('/v1/prefix-cache/clear'), 1);
     });
+    await scenario('many unused caches collapse behind a summary row instead of growing the page without bound', { path: '/settings', setup: (s) => {
+      const nowSec = Date.now() / 1000;
+      s.state.cache.namespaces = [
+        { id: 'aaaaaaaa11111111', bytes: Math.round(41.2 * GiB), entries: 37, newest_mtime: nowSec - 2 * 86400, model: 'Qwen-A', stale: false, held_by_other_process: false, tier: { used_bytes: 41 * GiB, cap_bytes: 100 * GiB, entries: 37, written_bytes: 5 * GiB } },
+        ...Array.from({ length: 50 }, (_, i) => ({ id: `stale${String(i).padStart(4, '0')}xxxxxxxx`, bytes: Math.round(0.1 * GiB), entries: 1, newest_mtime: nowSec - (i + 1) * 86400, model: null, stale: true, held_by_other_process: false, tier: null })),
+      ];
+      s.state.cache.total_bytes = s.state.cache.namespaces.reduce((a, n) => a + n.bytes, 0);
+    } }, async ({ page, server }) => {
+      await page.waitForSelector('#cacheRows tr[data-role="stale-summary"]');
+      assert.equal(await page.locator('#cacheRows tr').count(), 2, 'only the loaded model and the summary render, not 51 rows');
+      assert.match(await page.locator('#cacheRows tr.cache-stale-summary').textContent(), /50 unused caches/);
+      assert.equal(await page.locator('#cacheRows [data-action="toggle-stale"]:text-is("Show list")').count(), 1);
+      await page.locator('#cacheRows [data-action="toggle-stale"]').click();
+      await page.waitForFunction(() => document.querySelectorAll('#cacheRows tr').length === 23);
+      assert.equal(await page.locator('#cacheRows tr').count(), 23, '1 active + 1 summary + 20 stale + 1 more row');
+      assert.match(await page.locator('#cacheRows tr.cache-stale-more').textContent(), /Show 20 more \(30 remaining\)/);
+      const box = await page.locator('.cache-tablewrap').boundingBox();
+      assert.ok(box && box.height <= 460, `the cache table stays bounded (height ${box?.height})`);
+      await page.locator('.cache-stale-more button').first().click();
+      await page.waitForFunction(() => document.querySelectorAll('#cacheRows tr').length === 43);
+      assert.equal(await page.locator('#cacheRows tr').count(), 43, '40 stale rows are now shown');
+      assert.match(await page.locator('#cacheRows tr.cache-stale-more').textContent(), /10 remaining/);
+      await page.locator('#cacheRows [data-action="toggle-stale"]').click();
+      await page.waitForFunction(() => document.querySelectorAll('#cacheRows tr').length === 2);
+      assert.equal(await page.locator('#cacheRows tr').count(), 2, 'Hide list collapses back to the summary');
+      await page.locator('#cacheRows tr.cache-stale-summary button:text-is("Clear all…")').click();
+      await page.click('#confirmDialog button.danger-fill');
+      await page.waitForFunction(() => /Freed/.test(document.getElementById('toastHost').textContent));
+      assert.deepEqual(server.calls.find((c) => c.path === '/v1/prefix-cache/clear').body, { scope: 'stale' });
+      assert.equal(server.state.cache.namespaces.filter((n) => n.stale).length, 0, 'all 50 stale namespaces are cleared');
+      await page.waitForFunction(() => document.querySelectorAll('#cacheRows tr').length === 1);
+      assert.equal(await page.locator('#cacheRows tr[data-role="stale-summary"]').count(), 0, 'the summary goes once nothing is stale');
+    });
     await scenario('the zero-size toast quotes the server', { path: '/settings' }, async ({ page }) => {
       await page.waitForSelector('#cacheGb');
       await page.fill('#cacheGb', '0');
