@@ -4107,7 +4107,7 @@ const CachedScalar = struct {
 fn getGdnIntScalar(s: mlx.mlx_stream, v: c_int) !CachedScalar {
     const side: u1 = @intFromBool(mlx.engine.isStream(s));
     if (gdn_seq_scalars.get(side, v)) |arr| return .{ .arr = arr, .owned = false };
-    if (mlx.engine.dryOn()) return .{ .arr = try mlx.newInt(v), .owned = true };
+    if (mlx.engine.planActive()) return .{ .arr = try mlx.newInt(v), .owned = true };
     const scope = mlx.engine.enter(s);
     defer scope.end();
     const arr = try gdn_seq_scalars.put(side, v, mlx.mlx_array_new_int(v));

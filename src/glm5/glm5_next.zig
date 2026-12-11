@@ -114,7 +114,7 @@ fn getHcEps(s: mlx.mlx_stream, epsilon: f32) !ScalarRef {
     const side: u1 = @intFromBool(mlx.engine.isStream(s));
     const key: u32 = @bitCast(epsilon);
     if (hc_eps_cache.get(side, key)) |arr| return .{ .arr = arr, .owned = false };
-    if (mlx.engine.dryOn()) return .{ .arr = mlx.mlx_array_new_float(epsilon), .owned = true };
+    if (mlx.engine.planActive()) return .{ .arr = mlx.mlx_array_new_float(epsilon), .owned = true };
     const scope = mlx.engine.enter(s);
     defer scope.end();
     return .{ .arr = try hc_eps_cache.put(side, key, mlx.mlx_array_new_float(epsilon)), .owned = false };

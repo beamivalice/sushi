@@ -1465,7 +1465,7 @@ fn getAttnF32Scalar(s: mlx.mlx_stream, v: f32) !ScalarRef {
     if (attn_f32_scalars.get(side, key)) |arr| return .{ .arr = arr, .owned = false };
     const one = [_]c_int{1};
     const data = [_]f32{v};
-    if (mlx.engine.dryOn()) return .{ .arr = try mlx.newData(&data, &one, .float32), .owned = true };
+    if (mlx.engine.planActive()) return .{ .arr = try mlx.newData(&data, &one, .float32), .owned = true };
     const scope = mlx.engine.enter(s);
     defer scope.end();
     return .{ .arr = try attn_f32_scalars.put(side, key, mlx.mlx_array_new_data(&data, &one, 1, .float32)), .owned = false };
@@ -1476,7 +1476,7 @@ fn getAttnI32Scalar(s: mlx.mlx_stream, v: i32) !ScalarRef {
     if (attn_i32_scalars.get(side, v)) |arr| return .{ .arr = arr, .owned = false };
     const one = [_]c_int{1};
     const data = [_]i32{v};
-    if (mlx.engine.dryOn()) return .{ .arr = try mlx.newData(&data, &one, .int32), .owned = true };
+    if (mlx.engine.planActive()) return .{ .arr = try mlx.newData(&data, &one, .int32), .owned = true };
     const scope = mlx.engine.enter(s);
     defer scope.end();
     return .{ .arr = try attn_i32_scalars.put(side, v, mlx.mlx_array_new_data(&data, &one, 1, .int32)), .owned = false };
@@ -1487,7 +1487,7 @@ fn getAttnDummyBool4(s: mlx.mlx_stream) !ScalarRef {
     if (attn_dummy_bools.get(side, {})) |arr| return .{ .arr = arr, .owned = false };
     const data = [_]bool{false};
     const shape = [_]c_int{ 1, 1, 1, 1 };
-    if (mlx.engine.dryOn()) return .{ .arr = try mlx.newData(&data, &shape, .bool_), .owned = true };
+    if (mlx.engine.planActive()) return .{ .arr = try mlx.newData(&data, &shape, .bool_), .owned = true };
     const scope = mlx.engine.enter(s);
     defer scope.end();
     return .{ .arr = try attn_dummy_bools.put(side, {}, mlx.mlx_array_new_data(&data, &shape, 4, .bool_)), .owned = false };

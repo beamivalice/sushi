@@ -24,6 +24,12 @@ pub fn dry() bool {
     return if (two and @hasDecl(mlx.engine, "dryOn")) mlx.engine.dryOn() else false;
 }
 
+/// Whether the host engine is executing inside a transient D97 arena (`.narrow` or `.wide`): a process-wide cache must
+/// never capture an arena-backed store, which would outlive `arena.end()` and trigger `error.PlanEscape`.
+pub fn arenaActive() bool {
+    return if (two and @hasDecl(mlx.engine, "arenaActive")) mlx.engine.arenaActive() else false;
+}
+
 /// The side an array made now, with no stream to say, belongs to.
 pub fn making() u1 {
     return if (two) @intFromBool(mlx.engine.active) else 0;

@@ -136,7 +136,7 @@ const ScalarRef = struct { arr: Arr, owned: bool };
 fn getPreworkLen(s: mlx.mlx_stream, rows: c_int) !ScalarRef {
     const side: u1 = @intFromBool(mlx.engine.isStream(s));
     if (prework_len_cache.get(side, rows)) |arr| return .{ .arr = arr, .owned = false };
-    if (mlx.engine.dryOn()) return .{ .arr = mlx.mlx_array_new_int(rows), .owned = true };
+    if (mlx.engine.planActive()) return .{ .arr = mlx.mlx_array_new_int(rows), .owned = true };
     const scope = mlx.engine.enter(s);
     defer scope.end();
     return .{ .arr = try prework_len_cache.put(side, rows, mlx.mlx_array_new_int(rows)), .owned = false };

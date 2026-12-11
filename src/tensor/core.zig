@@ -696,6 +696,17 @@ pub fn dryOn() bool {
     return plan.session.mode == .dry;
 }
 
+/// True under any planned mode (`.real`, `.dry`, `.narrow`, or `.wide`): a process-global
+/// cache must not capture transient recorded or arena-backed allocations here.
+pub fn planActive() bool {
+    return plan.planned();
+}
+
+/// True while executing on `core`'s first-fit arena region (`.narrow` or `.wide`).
+pub fn arenaActive() bool {
+    return plan.arenaActive();
+}
+
 /// A dry pass that makes the pipelines its dispatches name, as a real launch would, and still drops every dispatch:
 /// a warm read off recorded plans, with no forward run.
 pub var dry_makes: bool = false;

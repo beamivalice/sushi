@@ -3921,3 +3921,31 @@ test "core: Tensor.row_contiguous cached flag matches computeRowContiguous acros
     try t.expect(holder.row_contiguous);
     try t.expectEqual(holder.computeRowContiguous(), holder.rowContiguous());
 }
+
+test "SideCache.put refuses arena-active modes so D97 arena stores never escape into process caches" {
+    const t = std.testing;
+    const exl3 = @import("sushi_exl3");
+    var cache: exl3.side_cache.SideCache(u32, 2) = .{};
+    defer cache.deinit();
+
+    const prev = plan.session;
+    defer plan.session = prev;
+
+    try t.expect(!core.planActive());
+    try t.expect(!core.arenaActive());
+
+    for ([_]plan.Mode{ .dry, .narrow, .wide }) |m| {
+        plan.session = .{ .mode = m };
+        try t.expect(core.planActive());
+        try t.expectEqual(m != .dry, core.arenaActive());
+        try t.expectError(error.CacheFillDry, cache.put(0, 7, mlx.mlx_array_new_int(7)));
+    }
+    plan.session = .{ .mode = .real };
+    try t.expect(core.planActive());
+    try t.expect(!core.arenaActive());
+
+    plan.session = .{ .mode = .off };
+    const kept = try cache.put(0, 7, mlx.mlx_array_new_int(7));
+    try t.expect(kept.ctx != null);
+    try t.expectEqual(kept.ctx, cache.get(0, 7).?.ctx);
+}
