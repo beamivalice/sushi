@@ -747,6 +747,7 @@ pub fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !?*Slot {
         price_key.moe = xfm_ptr.spec.cost_trace.moe;
         const emitted: [Planner.MAX_ROWS]u32 = @splat(1);
         const ms = @as(f32, @floatFromInt(price_watch.read())) / std.time.ns_per_ms;
+        _ = xfm_ptr.spec.group_size_cost.observe(N, ms, xfm_ptr.spec.mtp_group_cost.shape_seq);
         _ = xfm_ptr.spec.mtp_group_cost.observeShape(price_key, ms, emitted[0..N], .round);
     }
     for (batch) |slot| slot.clearEpochMoved();
