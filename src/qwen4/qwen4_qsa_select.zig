@@ -662,28 +662,8 @@ pub fn makeSelectAhead(s: mlx.mlx_stream, kb: c_int) anyerror!void {
         defer _ = mlx.mlx_array_free(bounds);
         if (try qsaSelectTopBlocks(s, scores, bounds, kb)) |picks| _ = mlx.mlx_array_free(picks);
     }
-    // A long-context sheet of 256..1023 rows widens to 512 threads; warm those classes too so a
-    // first prefill past `QSA_SELECT_COMPACT_MIN_NB` compiles no late pipeline.
-    if (verifyQmmNaxAvailable()) {
-        for ([_]c_int{ 256, 512 }) |lc_rows| {
-            if (qsaSelectCompactFor(lc_rows, QSA_SELECT_COMPACT_MIN_NB, true) == 0) continue;
-            if (qsaSelectTgForSheet(lc_rows, QSA_SELECT_COMPACT_MIN_NB, true) == qsaSelectTgFor(lc_rows)) continue;
-            const n: usize = @intCast(lc_rows * QSA_SELECT_COMPACT_MIN_NB);
-            const sheet = try std.heap.page_allocator.alloc(f32, n);
-            defer std.heap.page_allocator.free(sheet);
-            @memset(sheet, 0);
-            const bound = try std.heap.page_allocator.alloc(i32, @intCast(lc_rows));
-            defer std.heap.page_allocator.free(bound);
-            @memset(bound, QSA_SELECT_COMPACT_MIN_NB);
-            const mk = mlx.engine.makers(true);
-            defer mk.end();
-            const scores = try mlx.newData(sheet.ptr, &[_]c_int{ 1, lc_rows, QSA_SELECT_COMPACT_MIN_NB }, .float32);
-            defer _ = mlx.mlx_array_free(scores);
-            const bounds = try mlx.newData(bound.ptr, &[_]c_int{lc_rows}, .int32);
-            defer _ = mlx.mlx_array_free(bounds);
-            if (try qsaSelectTopBlocks(s, scores, bounds, kb)) |picks| _ = mlx.mlx_array_free(picks);
-        }
-    }
+    // Note: long-context NAX sheets (256..1023 rows, nb >= QSA_SELECT_COMPACT_MIN_NB) widen to
+    // TGS=512 with DIGITS=11, which the loop above already compiled at rows=64 with zero 75 MiB sheet alloc.
 }
 
 var select_made: [8]c_int = @splat(0);
@@ -4288,6 +4268,9 @@ test "qsa score fused: chunked NAX sheets align down to the 128-row h4 tile" {
     // A sheet-budget remainder never launches a nearly-empty extra .h4 row-group wave.
     try testing.expectEqual(@as(u64, 512), qsaScoreRowsPerChunkFused(4, 128_000, 8192, true));
     try testing.expectEqual(@as(u64, 256), qsaScoreRowsPerChunkFused(4, 245_000, 8192, true));
+    // Budget < 128 rows keeps the raw chunk (never rounds down to 0!).
+    try testing.expectEqual(@as(u64, 67), qsaScoreRowsPerChunkFused(4, 1_000_000, 8192, true));
+    try testing.expectEqual(@as(u64, 16), qsaScoreRowsPerChunkFused(4, 10_000_000, 8192, true));
     // A sheet that already fits the whole forward is not chunked at all.
     try testing.expectEqual(@as(u64, 8192), qsaScoreRowsPerChunkFused(4, 4096, 8192, true));
     // The composed arm keeps its raw chunk: its sheet is per-head, not the fused one.
@@ -4477,6 +4460,9 @@ test "qsa select sheet width: a long-context NAX sheet widens to 512 threads" {
     // Rows outside 64..1023 keep the row-count policy.
     try testing.expectEqual(@as(c_int, 256), qsaSelectTgForSheet(1024, QSA_SELECT_COMPACT_MIN_NB, true));
     try testing.expectEqual(@as(c_int, 256), qsaSelectTgForSheet(256, QSA_SELECT_COMPACT_MIN_NB, false));
+    // Pre-warm invariant: makeSelectAhead warms rows=64 -> (tg=512, digits=11), covering widened long-context sheets.
+    try testing.expectEqual(qsaSelectTgFor(64), qsaSelectTgForSheet(256, QSA_SELECT_COMPACT_MIN_NB, true));
+    try testing.expectEqual(qsaSelectDigitBits(64), qsaSelectDigitBits(256));
 }
 
 fn qsaScoreHostRefF32(
