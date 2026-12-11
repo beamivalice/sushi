@@ -1659,9 +1659,10 @@ pub const Generator = struct {
     /// Decision for a pending grammar-constrained token before committing it.
     pub const DrafterPending = union(enum) { commit, stop, forced: u32 };
 
-    /// Prompt + committed-output n-gram lookup index, lazily initialized and caught up to `generated_ids`.
+    /// Prompt + committed-output n-gram lookup index, lazily initialized (with the prompt's shadow views) and caught up to `generated_ids`.
     pub fn ensureLookupIndex(self: *Generator, allocator: std.mem.Allocator) !*mtp_lookup.Index {
-        return spec_commit.ensureLookupIndex(
+        const fresh = self.mtp_lookup.idx == null;
+        const idx = try spec_commit.ensureLookupIndex(
             &self.mtp_lookup.idx,
             &self.mtp_lookup.gen,
             self.tok,
@@ -1669,6 +1670,9 @@ pub const Generator = struct {
             self.generated_ids.items,
             allocator,
         );
+        if (fresh) idx.buildShadow(self.tok, spec_commit.LookupLines{ .tok = self.tok }, self.prompt_ids_owned) catch
+            log.debug("[lookup] shadow views skipped\n", .{});
+        return idx;
     }
 
     /// Wall time since the previous speculative round ended, or `round_ms` on the first round / epoch move.
