@@ -1103,16 +1103,20 @@ pub const HttpMcpServer = struct {
     }
 
     /// Routes `target` to the external registry only when it owns the target:
-    /// an exact external `id` (`ext-<seq>`) always wins, then a live native
-    /// name match wins over an external name match, and only otherwise does
-    /// an exact external name match route externally. A bare `ext-` prefix
-    /// (native workers may be named `ext-*`) never hijacks routing by itself.
+    /// exact external `id` -> exact native `id` -> live native `name` ->
+    /// live external `name` -> exited native `name` -> exited external `name`.
+    /// A bare `ext-` prefix never hijacks routing by itself.
     fn isExternalTarget(self: *HttpMcpServer, target: []const u8) bool {
         if (!self.ext_workers_inited) return false;
         if (self.ext_workers.hasWorkerId(target)) return true;
         if (self.ctx.pool.findWorker(target)) |nw| {
+            const is_id_match = std.mem.eql(u8, nw.id, target);
+            nw.tel.mu.lockUncancelable(self.io);
+            const nw_live = nw.tel.state != .exited;
+            nw.tel.mu.unlock(self.io);
             nw.release();
-            return false;
+            if (is_id_match or nw_live) return false;
+            return self.ext_workers.hasLiveWorkerName(target);
         }
         return self.ext_workers.hasWorker(target);
     }
