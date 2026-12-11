@@ -97,7 +97,7 @@ pub fn noteSerial(sch: *Scheduler, slot: *Slot, why: sched_policy.BatchVerdict) 
     log.info("[batched] slot serial: {s} (model={s}) req={d}\n", .{ @tagName(why), slot.model.id, slot.request_id });
 }
 
-pub fn padWasteKeepCount(group: []*Slot, gate_batch_kv_len: bool, kv_lens: *[32]u32) usize {
+pub fn padWasteKeepCount(group: []*Slot, gate_batch_kv_len: bool, kv_lens: *[sched_policy.MAX_BATCH_GROUP]u32) usize {
     var ctx_max: u32 = 0;
     // The stable insertion sort is part of the change: `std.sort.pdq` is unstable and
     // off qwen4_exp every key is `cache.step` == 0, so the sort decides the ordering.
@@ -1058,7 +1058,7 @@ test "the batched group is capped by padding waste: the longest slot sorts last 
         slot.cache = .{ .entries = &.{}, .step = step, .allocator = testing.allocator, .config = .dense };
         g.* = slot;
     }
-    var kv_lens: [32]u32 = undefined;
+    var kv_lens: [sched_policy.MAX_BATCH_GROUP]u32 = undefined;
     try testing.expectEqual(@as(usize, 2), padWasteKeepCount(&group, false, &kv_lens));
     try testing.expectEqualSlices(*Slot, &.{ &slots[1], &slots[2], &slots[0] }, &group);
     try testing.expectEqualSlices(u32, &.{ 1_000, 1_200, 90_000 }, kv_lens[0..3]);

@@ -5,6 +5,8 @@ const testing = std.testing;
 const prefill_plan = @import("prefill_plan.zig");
 
 const settings_resolve = @import("settings_resolve.zig");
+const naxAvailable = @import("nax_gate.zig").verifyQmmNaxAvailable;
+const MAX_BATCH_ROWS = @import("kv_cache.zig").MAX_BATCH_ROWS;
 
 var kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 /// The NAX up projection with the mix in its epilogue (`upMix`), built once.
@@ -22,6 +24,9 @@ pub fn eligible(batch: c_int, seq: c_int, hc: u32, hidden: u32, inject: mlx.mlx_
 }
 
 fn geometry(batch: c_int, seq: c_int) bool {
+    // Batched-decode admission (mlx-serve #1673): B=17..64 S=1 rows ride the same
+    // norm/mix kernels on NAX; non-NAX keeps the prefill geometry below.
+    if (seq == 1) return naxAvailable() and batch > 16 and batch <= MAX_BATCH_ROWS;
     return batch >= 1 and batch <= 2 and seq > 16 and seq <= @divTrunc(max_seq, batch);
 }
 
@@ -283,6 +288,12 @@ test "hc prefill: unsupported configuration and coalesced chunk bounds decline" 
     try testing.expect(hp.eligible(2, half_max, 4, 128, inject, .bfloat16));
     try testing.expect(!hp.eligible(2, half_max + 1, 4, 128, inject, .bfloat16));
     try testing.expect(hp.eligible(1, hp.max_seq, 4, 2560, inject, .bfloat16));
+    // Batched-decode admission: B=32/64 S=1 ride on NAX only; B=16 S=1 and B=65 never.
+    const nax = @import("nax_gate.zig").verifyQmmNaxAvailable();
+    try testing.expectEqual(nax, hp.eligible(32, 1, 4, 2048, inject, .bfloat16));
+    try testing.expectEqual(nax, hp.eligible(64, 1, 4, 2048, inject, .bfloat16));
+    try testing.expect(!hp.eligible(16, 1, 4, 2048, inject, .bfloat16));
+    try testing.expect(!hp.eligible(65, 1, 4, 2048, inject, .bfloat16));
     for ([_][4]u32{ .{ 0, 17, 4, 2560 }, .{ 3, 17, 4, 2560 }, .{ 1, 16, 4, 2560 }, .{ 1, @intCast(hp.max_seq + 1), 4, 2560 }, .{ 1, 17, 0, 2560 }, .{ 1, 17, 9, 2560 }, .{ 1, 17, 4, 64 }, .{ 1, 17, 4, 4097 }, .{ 1, 17, 4, 129 } }) |shape| {
         try testing.expect(!hp.eligible(@intCast(shape[0]), @intCast(shape[1]), shape[2], shape[3], inject, .bfloat16));
     }

@@ -9,7 +9,7 @@ const trunk = @import("../trunk.zig");
 const qwen4_mtp = @import("qwen4_mtp.zig");
 const Trunk = trunk.Trunk;
 
-/// Runs one batched MTP head forward across `states.len` requests (`<= 32`), folding any pending
+/// Runs one batched MTP head forward across `states.len` requests (`<= MAX_BATCH_ROWS`), folding any pending
 /// history stash on `step == 0`, and writes each row's `StepOut` handles into `outs`.
 pub fn forwardStep(
     xfm: *Trunk,
@@ -21,12 +21,12 @@ pub fn forwardStep(
     outs: []mtp_mod.StepOut,
 ) !void {
     const n = states.len;
-    if (n == 0 or n > 32 or rows_in.len != n or outs.len != n) return error.MtpBatchLengthMismatch;
-    var rows: [32]qwen4_mtp.Qwen4MtpBatchRow = undefined;
-    var merged_ids: [32]mlx.mlx_array = @splat(.{ .ctx = null });
-    var merged_hidden: [32]mlx.mlx_array = @splat(.{ .ctx = null });
-    var own_ids: [32]bool = @splat(false);
-    var own_h: [32]bool = @splat(false);
+    if (n == 0 or n > trunk.MAX_BATCH_ROWS or rows_in.len != n or outs.len != n) return error.MtpBatchLengthMismatch;
+    var rows: [trunk.MAX_BATCH_ROWS]qwen4_mtp.Qwen4MtpBatchRow = undefined;
+    var merged_ids: [trunk.MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{ .ctx = null });
+    var merged_hidden: [trunk.MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{ .ctx = null });
+    var own_ids: [trunk.MAX_BATCH_ROWS]bool = @splat(false);
+    var own_h: [trunk.MAX_BATCH_ROWS]bool = @splat(false);
     defer for (0..n) |k| {
         if (own_ids[k] and merged_ids[k].ctx != null) _ = mlx.mlx_array_free(merged_ids[k]);
         if (own_h[k] and merged_hidden[k].ctx != null) _ = mlx.mlx_array_free(merged_hidden[k]);
