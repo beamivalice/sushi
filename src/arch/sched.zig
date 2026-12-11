@@ -87,6 +87,27 @@ fn tagOfSlot(slot: *const Slot) ?Tag {
     return tagOfConfig(slot.model.config);
 }
 
+/// Whether `slot`'s queued prompt may join a packed multi-prompt prefill group (the arch's own eligibility,
+/// `packedPrefillEligible`); false for archs that declare none. Read by the inference loop's group formation.
+pub fn packedPrefillEligible(slot: *const Slot) bool {
+    const tag = tagOfSlot(slot) orelse return false;
+    return switch (tag) {
+        inline else => |t| if (comptime has(t, "packedPrefillEligible")) S(t).packedPrefillEligible(slot) else false,
+    };
+}
+
+/// The model a packed group leads with: the first eligible queued slot's model (its arch's ordering); null when
+/// no queued slot is eligible for a packed prefill.
+pub fn packedGroupLeadModel(slots: []const *Slot) ?*const model_registry.LoadedModel {
+    const tag = for (slots) |slot| {
+        if (packedPrefillEligible(slot)) break tagOfSlot(slot);
+    } else return null;
+    const t = tag orelse return null;
+    return switch (t) {
+        inline else => |tt| if (comptime has(tt, "packedGroupLeadModel")) S(tt).packedGroupLeadModel(slots) else null,
+    };
+}
+
 fn tagOfModel(xfm: *const Trunk) ?Tag {
     return tagOfConfig(&xfm.config);
 }

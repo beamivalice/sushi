@@ -811,6 +811,11 @@ pub const Scheduler = struct {
     /// Metrics sink. Null while metrics are off. Populated from LoadParams, and adopted by the inference thread
     /// (its only writer) once `POST /metrics/enable` publishes one. Read once per REQUEST in `finishSlot`.
     metrics: ?*metrics_mod.Metrics,
+    /// The packed multi-prompt prefill group forming on the inference thread (`prefill_job.PackedGroup`): live
+    /// between the first member's arrival and the joint forwards; null outside a group. Inference thread only.
+    packed_group: ?*@import("prefill_job.zig").PackedGroup = null,
+    /// The recruit chain context for the forming group (scheduler + lead model); set at formation, inference thread only.
+    packed_recruit_ctx: inference_loop_mod.PackedRecruitCtx = undefined,
     /// Tokens forwarded so far by the prefill currently running on the inference thread; 0 when no prefill is in flight.
     inflight_prefill_tokens: std.atomic.Value(u64),
     /// Post-cache tail the in-flight prefill will forward, same scale as `inflight_prefill_tokens`; 0 when none is running.
@@ -1151,6 +1156,7 @@ pub const Scheduler = struct {
             .work_epoch = self.work_epoch,
             .cancel_after_chunks_for_test = self.cancel_after_chunks_for_test,
             .hooks = &prefill_hooks,
+            .packed_group = self.packed_group,
         };
     }
 

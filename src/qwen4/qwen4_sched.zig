@@ -101,6 +101,45 @@ pub fn plannerObservesPlainRows(xfm: *const Trunk) bool {
     return xfm.arch_state.qwen4.model != null;
 }
 
+/// Whether `slot`'s queued prompt may join a packed multi-prompt prefill group (`PrefillJob.step` arrival +
+/// `qwen4_forward.forwardQwen4PrefillRows`). Both `qwen4_moe` (H=2048/R=256/gqa=8) and `qwen4_exp`
+/// (H=2560/R=320/gqa=12) take this same path — the joint forward is geometry-free over `cfg`, and eligibility
+/// reads only config/trunk facts, never per-arch dimensions.
+///
+/// Eligible: a text-only, unstarted, uncancelled prompt on a resident-expert qwen4 trunk with no LoopCD runtime,
+/// whose remaining (uncached) tail fits one joint chunk span. Refused: warm/replayed slots, vision/media/M-RoPE,
+/// deferred drafter/DFlash wiring, per-token logprobs, speech, a restores-in-flight driver, streamed experts
+/// (their per-row fill engines cannot ride the joined stream), and any prompt past `PACKED_GROUP_MAX_TAIL`.
+pub fn packedPrefillEligible(slot: *const Slot) bool {
+    const cfg = slot.model.config orelse return false;
+    if (!qwen4_config.supportsBatchedRows(cfg)) return false;
+    const handle = slot.model.handle orelse return false;
+    const xfm = arch_handle.trunk(handle);
+    if (xfm.expert_stream != null) return false;
+    if (xfm.arch_state.qwen4.loop) |lp| if (lp.isActive()) return false;
+    if (slot.cancelled.load(.acquire)) return false;
+    if (slot.vision_embeddings != null or slot.deferred_media != null or slot.media_start != null) return false;
+    if (slot.media_chain.len != 0) return false;
+    if (slot.mrope.pos != null) return false;
+    if (slot.top_logprobs != null) return false;
+    if (slot.dflash != null) return false;
+    if (slot.enable_drafter and slot.mtp != null) return false;
+    if (slot.prefillDriver()) |sp| {
+        if (sp.lookup != null) return false;
+    }
+    if (slot.full_prompt.len == 0 or slot.full_prompt.len -| slot.cached_tokens > @import("../prefill_job.zig").PACKED_GROUP_MAX_TAIL) return false;
+    return true;
+}
+
+/// The model a packed group leads with: the first eligible queued slot's model; every other eligible slot of a
+/// different model keeps its own solo prefill. Returns null when no queued slot is eligible.
+pub fn packedGroupLeadModel(slots: []const *Slot) ?*const @import("../model_registry.zig").LoadedModel {
+    for (slots) |slot| {
+        if (packedPrefillEligible(slot)) return slot.model;
+    }
+    return null;
+}
+
 const arm_padded: u8 = 0;
 const arm_rows: u8 = 1;
 

@@ -21,6 +21,7 @@ const metrics_mod = @import("../metrics.zig");
 const mlx = @import("../mlx.zig");
 const model_registry_mod = @import("../model_registry.zig");
 const prefill_driver = @import("prefill_driver.zig");
+const prefill_job = @import("../prefill_job.zig");
 const prefix_cache_admin = @import("../prefix_cache_admin.zig");
 const sched_policy = @import("../sched_policy.zig");
 const sleep_inhibit = @import("../sleep_inhibit.zig");
@@ -70,6 +71,13 @@ pub const LoopState = struct {
     /// Null while no decoders are active; started when decoders first wait behind a burst and reset only when
     /// a decode tick actually runs.
     decode_idle: ?io_util.Stopwatch = null,
+    /// The packed prefill group's storage, held here so it outlives a member's yield-before-finish (its spans are
+    /// read on later units). Allocated on first formation, freed at loop end. Inference thread only.
+    packed_group: ?*prefill_job.PackedGroup = null,
+    /// Set while a recruit chain is running a member's unit reentrantly (guards against nested formation).
+    packed_recruiting: bool = false,
+    /// The recruit chain's context (scheduler + this loop + lead model), alive while a group is forming.
+    packed_recruit_ctx: PackedRecruitCtx = undefined,
 };
 
 pub const FillWaitCtx = struct {
@@ -163,6 +171,10 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
     var worked = !params.no_initial_load;
     var loop: LoopState = .{};
     defer loop.active.deinit(sch.allocator);
+    defer if (loop.packed_group) |g| {
+        g.deinit();
+        sch.allocator.destroy(g);
+    };
     while (!sch.shutdown.load(.acquire)) {
         // 0a. Drain slots queued for cleanup. Conn threads hand finished
         //     slots here in `complete()` — we own the mlx stream binding,
@@ -404,6 +416,21 @@ pub fn loopUnit(sch: *Scheduler, loop: *LoopState) bool {
             return ran;
         }
     }
+    // Packed prefill: a burst of eligible short prompts on one model forwards jointly in one pass instead of
+    // `PACKED_GROUP_MIN_ROWS` serial prefills. Formation happens before the decode share is paid (the burst
+    // gate's own discipline); the recruit chain runs each member's unit reentrantly inside the first arrival.
+    if (!waiting.left and !loop.packed_recruiting) {
+        sch.queue_mu.lockUncancelable(sch.io);
+        const forming = sch.packed_group == null and packedGroupWorthForming(sch.prefilling.items);
+        const lead = if (forming) sched.packedGroupLeadModel(sch.prefilling.items) else null;
+        sch.queue_mu.unlock(sch.io);
+        if (forming) if (lead) |lead_model| {
+            _ = openPackedGroup(sch, loop) catch null;
+            loop.packed_recruit_ctx = .{ .sch = sch, .loop = loop, .lead = lead_model };
+            sch.packed_recruit_ctx = loop.packed_recruit_ctx;
+            log.info("[batched-prefill] group forming (lead model queued)\n", .{});
+        };
+    }
     // The streams decoding are paid first, unless a client left its prefill: its connection waits on the next unit.
     if (!waiting.left and loop.share.owed(scheduler_mod.prefillDecodeShareFor(waiting.n_dec, waiting.n_pref)) and decodeTick(sch, &loop.active, &loop.share, &loop.model_share, &loop.last_decode_model, loop.paid_for)) {
         loop.decode_idle = io_util.Stopwatch.init(sch.io);
@@ -490,6 +517,7 @@ fn runPrefillSlot(sch: *Scheduler, loop: *LoopState, slot: *Slot) bool {
     }
     // A stream that ended outside a tick (cancelled, or finished by its connection) leaves `decoding` now.
     scheduler_mod.cullDecoding(sch);
+    closePackedGroupIfDone(sch, loop);
     return true;
 }
 
@@ -864,13 +892,99 @@ pub fn prefillUnit(sch: *Scheduler, slot: *Slot) !PrefillStep {
     return prefillUnitWithHosted(sch, slot, null, null) catch |e| return mlx.settledError(e);
 }
 
+/// Whether a packed prefill group should form for the queued burst now: at least `PACKED_GROUP_MIN_ROWS`
+/// eligible prompts of one model (the lead model's) are admitted and unstarted. The group's joint forward then
+/// replaces `PACKED_GROUP_MIN_ROWS` serial short prefills — the x8 worst-TTFT slope.
+fn packedGroupWorthForming(slots: []const *Slot) bool {
+    const lead = sched.packedGroupLeadModel(slots) orelse return false;
+    var n: usize = 0;
+    for (slots) |slot| {
+        if (slot.model != lead) continue;
+        if (!sched.packedPrefillEligible(slot)) continue;
+        n += 1;
+        if (n >= prefill_job.PACKED_GROUP_MIN_ROWS) return true;
+    }
+    return false;
+}
+
+/// The recruit chain's context: the scheduler, the loop state, and the lead model whose members may still join.
+/// Stored on `Scheduler.packed_recruit_ctx` (set at formation) so `prefillUnitWithHosted` can hand its address
+/// to every member job without threading `LoopState` through the settled-unit path.
+pub const PackedRecruitCtx = struct {
+    sch: *Scheduler,
+    loop: *LoopState,
+    lead: *const LoadedModel,
+};
+
+/// Runs the next queued member's prefill unit so its `PrefillJob.step` arrives at the group (which then holds its
+/// spans) before the joint forwards run. One unit exactly — the member's own chunk step arrives and reads its span.
+fn packedRecruit(ctx_raw: *anyopaque) void {
+    const ctx: *PackedRecruitCtx = @ptrCast(@alignCast(ctx_raw));
+    const sch = ctx.sch;
+    const loop = ctx.loop;
+    if (loop.packed_recruiting) return;
+    const group = loop.packed_group orelse return;
+    if (group.done or group.n >= trunk_max_batch_rows) return;
+    const next: ?*Slot = blk: {
+        sch.queue_mu.lockUncancelable(sch.io);
+        defer sch.queue_mu.unlock(sch.io);
+        for (sch.prefilling.items) |slot| {
+            if (slot.model != ctx.lead) continue;
+            if (!sched.packedPrefillEligible(slot)) continue;
+            const sp = slot.prefillDriver() orelse continue;
+            const job = sp.job orelse continue;
+            if (group.member(&job)) continue;
+            break :blk slot;
+        }
+        break :blk null;
+    };
+    const slot = next orelse return;
+    loop.packed_recruiting = true;
+    defer loop.packed_recruiting = false;
+    _ = runPrefillSlot(sch, loop, slot);
+}
+
+const trunk_max_batch_rows: usize = @import("../trunk.zig").MAX_BATCH_ROWS;
+
+/// Opens a fresh packed group in `loop` (reusing its storage) and wires it into `sch` so the jobs about to be
+/// planned carry it. The group stays open across members' yield-before-finish until every span is read; the
+/// caller clears `sch.packed_group` when the last member's prefill ends (`closePackedGroupIfDone`).
+fn openPackedGroup(sch: *Scheduler, loop: *LoopState) !*prefill_job.PackedGroup {
+    const group = loop.packed_group orelse blk: {
+        const g = try sch.allocator.create(prefill_job.PackedGroup);
+        g.* = .{};
+        break :blk g;
+    };
+    group.* = .{};
+    loop.packed_group = group;
+    sch.packed_group = group;
+    return group;
+}
+
+/// Clears the scheduler's packed-group pointer once the group is done and every member's spans were taken
+/// (no member's `ctx.prefilled` still armed). The storage itself lives in `LoopState` until loop end.
+fn closePackedGroupIfDone(sch: *Scheduler, loop: *LoopState) void {
+    const group = loop.packed_group orelse return;
+    if (!group.done) return;
+    for (group.rows[0..group.n]) |*row| {
+        if (row.job.ctx.prefilled != null) return;
+    }
+    sch.packed_group = null;
+}
+
 pub fn prefillUnitWithHosted(
     sch: *Scheduler,
     slot: *Slot,
     model_share_opt: ?*sched_policy.ModelDecodeShare,
     hosted_ns_out: ?*u64,
 ) !PrefillStep {
-    const host = sch.prefillHost();
+    var host = sch.prefillHost();
+    if (host.packed_group != null) {
+        // This unit's job joins the open group: wire the recruit chain so the first arrival pulls the rest in.
+        // The context lives on the Scheduler (set at formation); a reentrant recruited unit reuses it.
+        host.packed_recruit = packedRecruit;
+        host.packed_recruit_ctx = &sch.packed_recruit_ctx;
+    }
     const sv = scheduler_mod.slotPrefillView(slot);
     const sp = try SlotPrefill.of(&host, &sv);
     var local_share: sched_policy.ModelDecodeShare = .{};

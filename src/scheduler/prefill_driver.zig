@@ -262,6 +262,12 @@ pub const PrefillHost = struct {
     work_epoch: u64 = 0,
     cancel_after_chunks_for_test: ?u32 = null,
     hooks: *const PrefillHooks,
+    /// The packed prefill group this host's prefill jobs may join (`PackedGroup.arrive`), and the scheduler's
+    /// recruit chain that runs the next queued member's unit before the joint forwards. Live only while a group
+    /// is forming on the inference thread; null runs every prefill solo.
+    packed_group: ?*prefill_job.PackedGroup = null,
+    packed_recruit: ?*const fn (ctx: *anyopaque) void = null,
+    packed_recruit_ctx: *anyopaque = undefined,
 };
 
 /// Kill switch for prefill-side interleaving (`SUSHI_PREFILL_INTERLEAVE=0`: a prefill that started
@@ -1263,6 +1269,9 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                     .width_priced = pricing_opt != null,
                     .adaptive_chunk_width = host.hooks.adaptive_chunk_width_for(host.admission, sp.width.cfg),
                     .top_logprobs = slot.top_logprobs,
+                    .packed_group = host.packed_group,
+                    .packed_recruit = host.packed_recruit,
+                    .packed_recruit_ctx = host.packed_recruit_ctx,
                 },
             );
         }
