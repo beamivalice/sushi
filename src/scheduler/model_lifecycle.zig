@@ -237,11 +237,6 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
     // inference-thread load (`req.catalog` borrows `&gate_catalog` until `req.done`).
     var gate_catalog = load_settings.openLoadCatalog(self.io, self.allocator, entry.path, owned_cfg);
     defer if (gate_catalog) |*c| c.deinit();
-    if (owned_cfg.kv_offload_active) {
-        const w_est = if (gate_catalog) |*c| load_settings.modelDiskBytesFromCatalog(c) else load_streaming.modelDiskBytes(self.io, entry.path);
-        var pf_reader = load_streaming.PreflightReader{ .io = self.io, .config = owned_cfg };
-        load_settings.replanKvOffloadForHeadroom(owned_cfg, w_est, pf_reader.read());
-    }
 
     const settings_choice = streaming_budget.resolveBudget(
         self.memory_budget_tenths,
@@ -251,14 +246,24 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
         owned_cfg.supportsExpertStreaming(),
     );
     const settings_budget = settings_choice.bytes;
+    const is_streamed_gate = expert_plan.expertStreamingEngaged(
+        owned_cfg.supportsExpertStreaming(),
+        owned_cfg.expertStreamingRequired(),
+        settings_budget,
+    );
+    if (owned_cfg.kv_offload_active) {
+        var pf_reader = load_streaming.PreflightReader{ .io = self.io, .config = owned_cfg };
+        if (is_streamed_gate) {
+            load_settings.replanKvOffloadForStreamedBudget(owned_cfg, settings_budget, pf_reader.read());
+        } else {
+            const w_est = if (gate_catalog) |*c| load_settings.modelDiskBytesFromCatalog(c) else load_streaming.modelDiskBytes(self.io, entry.path);
+            load_settings.replanKvOffloadForHeadroom(owned_cfg, w_est, pf_reader.read());
+        }
+    }
     const streaming_gate_bytes: ?u64 = blk_gate: {
         const gate_scope = if (gate_catalog) |*c| c.enter() else null;
         defer if (gate_scope) |s| s.end();
-        break :blk_gate if (expert_plan.expertStreamingEngaged(
-            owned_cfg.supportsExpertStreaming(),
-            owned_cfg.expertStreamingRequired(),
-            settings_budget,
-        )) blk: {
+        break :blk_gate if (is_streamed_gate) blk: {
             if (settings_budget == 0 and streaming_budget.ramDefaultTierFor(owned_cfg) == null) return error.ExpertStreamingRequired;
             const mtp = load_settings.mtpChoiceFor(self.mtp, owned_cfg);
             const head_supported = if (gate_catalog) |*c|

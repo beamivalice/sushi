@@ -595,6 +595,10 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         }
     }
     if (streamed) {
+        if (params.config.kv_offload_active) {
+            var pf_reader = streaming.PreflightReader{ .io = sch.io, .config = params.config };
+            settings.replanKvOffloadForStreamedBudget(params.config, streaming_budget.bytes, pf_reader.read());
+        }
         refusal_len = 0;
         const rs = streaming.resolveStreamingBudgetPlan(sch.io, sch.allocator, .{
             .profile = .serve,
