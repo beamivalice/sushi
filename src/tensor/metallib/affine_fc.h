@@ -510,6 +510,13 @@ METAL_FUNC void qmv_quad_impl_fc(
   }
 }
 
+template <typename T>
+AFFINE_FC_INLINE void load_t8_fc(const device T* p, thread metal::vec<T, 4>& lo, thread metal::vec<T, 4>& hi) {
+  const uint4 raw = *reinterpret_cast<const device uint4*>(p);
+  lo = as_type<metal::vec<T, 4>>(raw.xy);
+  hi = as_type<metal::vec<T, 4>>(raw.zw);
+}
+
 template <typename T, typename U, bool FAST, int BITS>
 AFFINE_FC_INLINE void qmv_fast_block_bits(
     const device uint8_t* ws,
@@ -518,6 +525,7 @@ AFFINE_FC_INLINE void qmv_fast_block_bits(
     const device T* x,
     int in_vec_size_w,
     int in_vec_size_g,
+    uint simd_lid,
     thread U* result) {
   constexpr int vpt = (BITS == 2) ? 16
       : ((BITS == 3 || BITS == 4 || BITS == 5) ? (FAST ? 16 : 8) : (FAST ? 8 : 4));
@@ -525,61 +533,100 @@ AFFINE_FC_INLINE void qmv_fast_block_bits(
   U sum = 0;
 
   if constexpr (BITS == 2) {
-    for (int i = 0; i < vpt; i += 4) {
-      sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
-      x_thread[i] = x[i];
-      x_thread[i + 1] = x[i + 1] / 4.0f;
-      x_thread[i + 2] = x[i + 2] / 16.0f;
-      x_thread[i + 3] = x[i + 3] / 64.0f;
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < vpt; i += 8) {
+      metal::vec<T, 4> xv0, xv1;
+      load_t8_fc(x + i, xv0, xv1);
+      sum += xv0[0] + xv0[1] + xv0[2] + xv0[3];
+      x_thread[i] = xv0[0];
+      x_thread[i + 1] = xv0[1] / 4.0f;
+      x_thread[i + 2] = xv0[2] / 16.0f;
+      x_thread[i + 3] = xv0[3] / 64.0f;
+      sum += xv1[0] + xv1[1] + xv1[2] + xv1[3];
+      x_thread[i + 4] = xv1[0];
+      x_thread[i + 5] = xv1[1] / 4.0f;
+      x_thread[i + 6] = xv1[2] / 16.0f;
+      x_thread[i + 7] = xv1[3] / 64.0f;
     }
   } else if constexpr (BITS == 3) {
+    #pragma clang loop unroll(full)
     for (int i = 0; i < vpt; i += 8) {
-      sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3] + x[i + 4] + x[i + 5] +
-          x[i + 6] + x[i + 7];
-      x_thread[i] = x[i];
-      x_thread[i + 1] = x[i + 1] / 8.0f;
-      x_thread[i + 2] = x[i + 2] / 64.0f;
-      x_thread[i + 3] = x[i + 3] / 2.0f;
-      x_thread[i + 4] = x[i + 4] / 16.0f;
-      x_thread[i + 5] = x[i + 5] / 128.0f;
-      x_thread[i + 6] = x[i + 6] / 4.0f;
-      x_thread[i + 7] = x[i + 7] / 32.0f;
+      metal::vec<T, 4> xv0, xv1;
+      load_t8_fc(x + i, xv0, xv1);
+      sum += xv0[0] + xv0[1] + xv0[2] + xv0[3] + xv1[0] + xv1[1] + xv1[2] + xv1[3];
+      x_thread[i] = xv0[0];
+      x_thread[i + 1] = xv0[1] / 8.0f;
+      x_thread[i + 2] = xv0[2] / 64.0f;
+      x_thread[i + 3] = xv0[3] / 2.0f;
+      x_thread[i + 4] = xv1[0] / 16.0f;
+      x_thread[i + 5] = xv1[1] / 128.0f;
+      x_thread[i + 6] = xv1[2] / 4.0f;
+      x_thread[i + 7] = xv1[3] / 32.0f;
     }
   } else if constexpr (BITS == 4) {
-    for (int i = 0; i < vpt; i += 4) {
-      sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
-      x_thread[i] = x[i];
-      x_thread[i + 1] = x[i + 1] / 16.0f;
-      x_thread[i + 2] = x[i + 2] / 256.0f;
-      x_thread[i + 3] = x[i + 3] / 4096.0f;
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < vpt; i += 8) {
+      metal::vec<T, 4> xv0, xv1;
+      load_t8_fc(x + i, xv0, xv1);
+      sum += xv0[0] + xv0[1] + xv0[2] + xv0[3];
+      x_thread[i] = xv0[0];
+      x_thread[i + 1] = xv0[1] / 16.0f;
+      x_thread[i + 2] = xv0[2] / 256.0f;
+      x_thread[i + 3] = xv0[3] / 4096.0f;
+      sum += xv1[0] + xv1[1] + xv1[2] + xv1[3];
+      x_thread[i + 4] = xv1[0];
+      x_thread[i + 5] = xv1[1] / 16.0f;
+      x_thread[i + 6] = xv1[2] / 256.0f;
+      x_thread[i + 7] = xv1[3] / 4096.0f;
     }
   } else if constexpr (BITS == 5) {
+    #pragma clang loop unroll(full)
     for (int i = 0; i < vpt; i += 8) {
-      sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3] + x[i + 4] + x[i + 5] +
-          x[i + 6] + x[i + 7];
-      x_thread[i] = x[i];
-      x_thread[i + 1] = x[i + 1] / 32.0f;
-      x_thread[i + 2] = x[i + 2] / 4.0f;
-      x_thread[i + 3] = x[i + 3] / 128.0f;
-      x_thread[i + 4] = x[i + 4] / 16.0f;
-      x_thread[i + 5] = x[i + 5] / 2.0f;
-      x_thread[i + 6] = x[i + 6] / 64.0f;
-      x_thread[i + 7] = x[i + 7] / 8.0f;
+      metal::vec<T, 4> xv0, xv1;
+      load_t8_fc(x + i, xv0, xv1);
+      sum += xv0[0] + xv0[1] + xv0[2] + xv0[3] + xv1[0] + xv1[1] + xv1[2] + xv1[3];
+      x_thread[i] = xv0[0];
+      x_thread[i + 1] = xv0[1] / 32.0f;
+      x_thread[i + 2] = xv0[2] / 4.0f;
+      x_thread[i + 3] = xv0[3] / 128.0f;
+      x_thread[i + 4] = xv1[0] / 16.0f;
+      x_thread[i + 5] = xv1[1] / 2.0f;
+      x_thread[i + 6] = xv1[2] / 64.0f;
+      x_thread[i + 7] = xv1[3] / 8.0f;
     }
   } else if constexpr (BITS == 6) {
-    for (int i = 0; i < vpt; i += 4) {
-      sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
-      x_thread[i] = x[i];
-      x_thread[i + 1] = x[i + 1] / 64.0f;
-      x_thread[i + 2] = x[i + 2] / 16.0f;
-      x_thread[i + 3] = x[i + 3] / 4.0f;
-    }
+    metal::vec<T, 4> xv0, xv1;
+    load_t8_fc(x, xv0, xv1);
+    sum += xv0[0] + xv0[1] + xv0[2] + xv0[3];
+    x_thread[0] = xv0[0];
+    x_thread[1] = xv0[1] / 64.0f;
+    x_thread[2] = xv0[2] / 16.0f;
+    x_thread[3] = xv0[3] / 4.0f;
+    sum += xv1[0] + xv1[1] + xv1[2] + xv1[3];
+    x_thread[4] = xv1[0];
+    x_thread[5] = xv1[1] / 64.0f;
+    x_thread[6] = xv1[2] / 16.0f;
+    x_thread[7] = xv1[3] / 4.0f;
   } else if constexpr (BITS == 8) {
-    for (int i = 0; i < vpt; i++) {
-      sum += x[i];
-      x_thread[i] = x[i];
-    }
+    metal::vec<T, 4> xv0, xv1;
+    load_t8_fc(x, xv0, xv1);
+    sum += xv0[0]; x_thread[0] = xv0[0];
+    sum += xv0[1]; x_thread[1] = xv0[1];
+    sum += xv0[2]; x_thread[2] = xv0[2];
+    sum += xv0[3]; x_thread[3] = xv0[3];
+    sum += xv1[0]; x_thread[4] = xv1[0];
+    sum += xv1[1]; x_thread[5] = xv1[1];
+    sum += xv1[2]; x_thread[6] = xv1[2];
+    sum += xv1[3]; x_thread[7] = xv1[3];
   }
+
+  const U xt2_256 = (BITS == 3) ? (x_thread[2] * 256.0f) : U(0);
+  const U xt5_256 = (BITS == 3 || BITS == 6) ? (x_thread[5] * 256.0f) : U(0);
+  const U xt10_256 = (BITS == 3) ? (x_thread[10] * 256.0f) : U(0);
+  const U xt13_256 = (BITS == 3) ? (x_thread[13] * 256.0f) : U(0);
+  const U xt1_256 = (BITS == 6) ? (x_thread[1] * 256.0f) : U(0);
+  const U xt6_256 = (BITS == 6) ? (x_thread[6] * 256.0f) : U(0);
+  const U xt2_6_256 = (BITS == 6) ? (x_thread[2] * 256.0f) : U(0);
 
   for (int row = 0; row < 4; row++) {
     const device uint8_t* w = ws + row * in_vec_size_w;
@@ -588,31 +635,54 @@ AFFINE_FC_INLINE void qmv_fast_block_bits(
     U accum = 0;
 
     if constexpr (BITS == 2) {
-      for (int i = 0; i < (vpt / 4); i++) {
+      const uint32_t w32 = *reinterpret_cast<const device uint32_t*>(w);
+      const uchar4 wb = as_type<uchar4>(w32);
+      #pragma clang loop unroll(full)
+      for (int i = 0; i < 4; i++) {
         accum +=
-            (x_thread[4 * i] * (w[i] & 0x03) +
-             x_thread[4 * i + 1] * (w[i] & 0x0c) +
-             x_thread[4 * i + 2] * (w[i] & 0x30) +
-             x_thread[4 * i + 3] * (w[i] & 0xc0));
+            (x_thread[4 * i] * (wb[i] & 0x03) +
+             x_thread[4 * i + 1] * (wb[i] & 0x0c) +
+             x_thread[4 * i + 2] * (wb[i] & 0x30) +
+             x_thread[4 * i + 3] * (wb[i] & 0xc0));
       }
     } else if constexpr (BITS == 3) {
-      for (int i = 0; i < (vpt / 8); i++) {
-        const thread U* xt = x_thread + 8 * i;
-        const device uint8_t* wt = w + 3 * i;
-        accum += (wt[0] & 0x07) * xt[0];
-        accum += (wt[0] & 0x38) * xt[1];
-        accum += (wt[0] & 0xc0) * xt[2];
-        accum += (wt[1] & 0x01) * (xt[2] * 256.0f);
-        accum += (wt[1] & 0x0e) * xt[3];
-        accum += (wt[1] & 0x70) * xt[4];
-        accum += (wt[1] & 0x80) * xt[5];
-        accum += (wt[2] & 0x03) * (xt[5] * 256.0f);
-        accum += (wt[2] & 0x1c) * xt[6];
-        accum += (wt[2] & 0xe0) * xt[7];
-      }
+      // 32 lanes x 6 B = 192 B (48 u32s). Align back by 2 B on odd lanes so every
+      // lane fetches its 6 bytes in two 4B-aligned u32 loads instead of six 1B loads.
+      const uint odd = simd_lid & 1u;
+      const device uint32_t* wp = reinterpret_cast<const device uint32_t*>(w - odd * 2u);
+      const uint32_t w0 = wp[0];
+      const uint32_t w1 = wp[1];
+      const uint32_t lo = odd ? ((w0 >> 16) | (w1 << 16)) : w0;
+      const uint32_t hi = odd ? (w1 >> 16) : (w1 & 0xffffu);
+      const uchar4 b0 = as_type<uchar4>(lo);
+      const uchar2 b1 = as_type<uchar2>(uint16_t(hi));
+      accum += (b0[0] & 0x07) * x_thread[0];
+      accum += (b0[0] & 0x38) * x_thread[1];
+      accum += (b0[0] & 0xc0) * x_thread[2];
+      accum += (b0[1] & 0x01) * xt2_256;
+      accum += (b0[1] & 0x0e) * x_thread[3];
+      accum += (b0[1] & 0x70) * x_thread[4];
+      accum += (b0[1] & 0x80) * x_thread[5];
+      accum += (b0[2] & 0x03) * xt5_256;
+      accum += (b0[2] & 0x1c) * x_thread[6];
+      accum += (b0[2] & 0xe0) * x_thread[7];
+      accum += (b0[3] & 0x07) * x_thread[8];
+      accum += (b0[3] & 0x38) * x_thread[9];
+      accum += (b0[3] & 0xc0) * x_thread[10];
+      accum += (b1[0] & 0x01) * xt10_256;
+      accum += (b1[0] & 0x0e) * x_thread[11];
+      accum += (b1[0] & 0x70) * x_thread[12];
+      accum += (b1[0] & 0x80) * x_thread[13];
+      accum += (b1[1] & 0x03) * xt13_256;
+      accum += (b1[1] & 0x1c) * x_thread[14];
+      accum += (b1[1] & 0xe0) * x_thread[15];
     } else if constexpr (BITS == 4) {
-      const device uint16_t* w16 = (const device uint16_t*)w;
-      for (int i = 0; i < (vpt / 4); i++) {
+      const uint2 w2 = *reinterpret_cast<const device uint2*>(w);
+      const ushort2 h0 = as_type<ushort2>(w2.x);
+      const ushort2 h1 = as_type<ushort2>(w2.y);
+      const uint16_t w16[4] = { h0[0], h0[1], h1[0], h1[1] };
+      #pragma clang loop unroll(full)
+      for (int i = 0; i < 4; i++) {
         accum +=
             (x_thread[4 * i] * (w16[i] & 0x000f) +
              x_thread[4 * i + 1] * (w16[i] & 0x00f0) +
@@ -637,20 +707,38 @@ AFFINE_FC_INLINE void qmv_fast_block_bits(
         accum += (wt[4] & 0xf8) * xt[7];
       }
     } else if constexpr (BITS == 6) {
-      for (int i = 0; i < (vpt / 4); i++) {
-        const thread U* xt = x_thread + 4 * i;
-        const device uint8_t* wt = w + 3 * i;
-        accum += (wt[0] & 0x3f) * xt[0];
-        accum += (wt[0] & 0xc0) * xt[1];
-        accum += (wt[1] & 0x0f) * (xt[1] * 256.0f);
-        accum += (wt[1] & 0xf0) * xt[2];
-        accum += (wt[2] & 0x03) * (xt[2] * 256.0f);
-        accum += (wt[2] & 0xfc) * xt[3];
-      }
+      const uint odd = simd_lid & 1u;
+      const device uint32_t* wp = reinterpret_cast<const device uint32_t*>(w - odd * 2u);
+      const uint32_t w0 = wp[0];
+      const uint32_t w1 = wp[1];
+      const uint32_t lo = odd ? ((w0 >> 16) | (w1 << 16)) : w0;
+      const uint32_t hi = odd ? (w1 >> 16) : (w1 & 0xffffu);
+      const uchar4 b0 = as_type<uchar4>(lo);
+      const uchar2 b1 = as_type<uchar2>(uint16_t(hi));
+      accum += (b0[0] & 0x3f) * x_thread[0];
+      accum += (b0[0] & 0xc0) * x_thread[1];
+      accum += (b0[1] & 0x0f) * xt1_256;
+      accum += (b0[1] & 0xf0) * x_thread[2];
+      accum += (b0[2] & 0x03) * xt2_6_256;
+      accum += (b0[2] & 0xfc) * x_thread[3];
+      accum += (b0[3] & 0x3f) * x_thread[4];
+      accum += (b0[3] & 0xc0) * x_thread[5];
+      accum += (b1[0] & 0x0f) * xt5_256;
+      accum += (b1[0] & 0xf0) * x_thread[6];
+      accum += (b1[1] & 0x03) * xt6_256;
+      accum += (b1[1] & 0xfc) * x_thread[7];
     } else if constexpr (BITS == 8) {
-      for (int i = 0; i < vpt; i++) {
-        accum += x_thread[i] * w[i];
-      }
+      const uint2 w2 = *reinterpret_cast<const device uint2*>(w);
+      const uchar4 c0 = as_type<uchar4>(w2.x);
+      const uchar4 c1 = as_type<uchar4>(w2.y);
+      accum += x_thread[0] * c0[0];
+      accum += x_thread[1] * c0[1];
+      accum += x_thread[2] * c0[2];
+      accum += x_thread[3] * c0[3];
+      accum += x_thread[4] * c1[0];
+      accum += x_thread[5] * c1[1];
+      accum += x_thread[6] * c1[2];
+      accum += x_thread[7] * c1[3];
     }
 
     result[row] += scale * accum + sum * bias;
@@ -703,22 +791,22 @@ METAL_FUNC void qmv_fast_impl_fc(
   for (int k = 0; k < K; k += block_size) {
     if (FC_BITS == 2) {
       qmv_fast_block_bits<T, U, true, 2>(
-          ws, scales, biases, x, in_vec_size_w, in_vec_size_g, result);
+          ws, scales, biases, x, in_vec_size_w, in_vec_size_g, simd_lid, result);
     } else if (FC_BITS == 3) {
       qmv_fast_block_bits<T, U, true, 3>(
-          ws, scales, biases, x, in_vec_size_w, in_vec_size_g, result);
+          ws, scales, biases, x, in_vec_size_w, in_vec_size_g, simd_lid, result);
     } else if (FC_BITS == 4) {
       qmv_fast_block_bits<T, U, true, 4>(
-          ws, scales, biases, x, in_vec_size_w, in_vec_size_g, result);
+          ws, scales, biases, x, in_vec_size_w, in_vec_size_g, simd_lid, result);
     } else if (FC_BITS == 5) {
       qmv_fast_block_bits<T, U, true, 5>(
-          ws, scales, biases, x, in_vec_size_w, in_vec_size_g, result);
+          ws, scales, biases, x, in_vec_size_w, in_vec_size_g, simd_lid, result);
     } else if (FC_BITS == 6) {
       qmv_fast_block_bits<T, U, true, 6>(
-          ws, scales, biases, x, in_vec_size_w, in_vec_size_g, result);
+          ws, scales, biases, x, in_vec_size_w, in_vec_size_g, simd_lid, result);
     } else if (FC_BITS == 8) {
       qmv_fast_block_bits<T, U, true, 8>(
-          ws, scales, biases, x, in_vec_size_w, in_vec_size_g, result);
+          ws, scales, biases, x, in_vec_size_w, in_vec_size_g, simd_lid, result);
     }
 
     ws += block_w_stride;

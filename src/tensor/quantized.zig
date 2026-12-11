@@ -364,7 +364,7 @@ fn affineGroupBits(pr: *const Product) [2]metal.IntConstant {
 
 fn gatherQmv(pr: *const Product, lhs: *const Tensor, rhs: *const Tensor) Error!void {
     const bn = 8;
-    const fast = pr.n % bn == 0 and pr.k % fastKAlignment(pr.bits) == 0;
+    const fast = pr.n % bn == 0 and pr.k % fastKAlignment(pr.bits) == 0 and pr.x.offset % 16 == 0 and pr.w.offset % 8 == 0;
     const key = (stock.StockKey.Quant{
         .kind = .q_gather_qmv,
         .mode = @backingInt(pr.mode),
@@ -601,7 +601,7 @@ fn qmvQuad(pr: *const Product) Error!void {
 }
 
 fn qmv(pr: *const Product) Error!void {
-    const fast = pr.n % 8 == 0 and pr.k % fastKAlignment(pr.bits) == 0;
+    const fast = pr.n % 8 == 0 and pr.k % fastKAlignment(pr.bits) == 0 and pr.x.offset % 16 == 0 and pr.w.offset % 8 == 0;
     // The narrow tile MLX keeps for `nvfp4` only; no other mode takes it.
     const bn = 2 * 4;
     const key = (stock.StockKey.Quant{
