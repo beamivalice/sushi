@@ -631,9 +631,6 @@ pub fn hcReadNormed(self: *Trunk, n4: mlx.mlx_array, w: *const HcWeights, batch:
     defer _ = mlx.mlx_array_free(act);
     const hp = @import("../hc_prefill.zig");
     const up_mix = try hcReadUpMix(self, act, n4, w, batch, seq_len);
-    defer if (up_mix) |m| {
-        _ = mlx.mlx_array_free(m);
-    };
     var mixed: mlx.mlx_array = undefined;
     if (up_mix) |m| {
         mixed = m;
