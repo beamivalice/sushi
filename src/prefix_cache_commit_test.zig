@@ -1020,7 +1020,7 @@ test "RAM and SSD: a fork inherits the donor's newest checkpoints, and the donor
     try testing.expectEqualSlices(usize, &.{ prompt, fork_prompt }, ringCpSteps(&hc, fork_idx, &steps));
 
     // Promote fork to match donor's SLRU tier so an unrelated commit under the count cap evicts the older donor.
-    hc.entries.items[fork_idx].hit_count = 1;
+    hc.entries.items[fork_idx].protected = true;
     // An unrelated request under the count cap evicts the donor from RAM.
     var other = try KVCache.init(testing.allocator, n_layers);
     defer other.deinit();

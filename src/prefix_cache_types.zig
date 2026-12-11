@@ -295,8 +295,12 @@ pub const Entry = struct {
     snapshot_gen: u64 = 0,
     snapshot: KVCacheSnapshot,
     last_used: u64,
-    /// Number of successful RAM hits / in-place session extensions; `> 0` promotes the entry into SLRU protected tier.
+    /// Number of successful RAM hits / in-place session extensions.
     hit_count: u32 = 0,
+    /// SLRU protected segment: a reused prefix a one-shot scan's probationary victims cannot displace.
+    /// Demoted (cleared) when the segment exceeds half the byte budget, so an entry that grows past the
+    /// share returns to probationary instead of monopolizing it.
+    protected: bool = false,
     quant_config: kv_quant.KVQuantConfig,
     spill_durable: bool = false,
     /// True when this RAM entry has changes not yet persisted to the SSD tier (lazy/on-eviction persistence).

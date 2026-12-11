@@ -397,6 +397,72 @@ pub const RESTORE_PIN_MIN_BYTES = prefix_policy.RESTORE_PIN_MIN_BYTES;
 pub const RESTORE_PIN_RATIO = prefix_policy.RESTORE_PIN_RATIO;
 pub const restoreWouldPinEntry = prefix_policy.restoreWouldPinEntry;
 
+// SLRU: new entries enter probationary and are a cold scan's first victims; a reused entry is
+// promoted into the protected segment, which holds at most half the byte budget. A hit on an entry
+// larger than that share — the oversized restore, or an in-place continuation that grew past it —
+// demotes it back to probationary, so one long session cannot monopolize the segment. SLRU governs
+// RAM LRU victim selection only: SSD-first idle spill keeps its durability-first contract.
+
+/// The protected segment's byte share: half the byte budget; none when bytes are uncapped.
+fn protectedByteCap(max_kv_bytes: u64) ?u64 {
+    if (max_kv_bytes == 0) return null;
+    return max_kv_bytes / 2;
+}
+
+/// A hit may protect an entry only when it fits the share: an entry larger than half the budget
+/// would monopolize the segment and be a lien on the request that restores it.
+fn promoteEligible(e: *const Entry, max_kv_bytes: u64) bool {
+    if (protectedByteCap(max_kv_bytes)) |cap| if (e.kv_bytes > cap) return false;
+    return true;
+}
+
+/// Demote protected entries until the segment is within its share. An entry that alone exceeds the
+/// share goes first (it can never fit, so it must not push healthy small members out ahead of it);
+/// the rest demote least recently used first. Demotion only returns them to probationary: they stay
+/// cached until the budget evicts them. A checked-out entry demotes too (it only flips the flag);
+/// eviction still skips it.
+fn demoteProtectedOver(entries: []Entry, max_kv_bytes: u64) void {
+    const cap = protectedByteCap(max_kv_bytes) orelse return;
+    var bytes: u128 = 0;
+    for (entries) |*e| {
+        if (!e.protected) continue;
+        if (e.kv_bytes > cap) {
+            e.protected = false;
+            continue;
+        }
+        bytes += e.kv_bytes;
+    }
+    while (bytes > cap) {
+        var victim: ?usize = null;
+        var victim_used: u64 = 0;
+        for (entries, 0..) |*e, i| {
+            if (!e.protected) continue;
+            if (victim == null or e.last_used < victim_used) {
+                victim = i;
+                victim_used = e.last_used;
+            }
+        }
+        const idx = victim orelse break;
+        const e = &entries[idx];
+        e.protected = false;
+        bytes -= e.kv_bytes;
+    }
+}
+
+/// Record a hit on `entries[idx]`: it promotes into the protected segment when it fits the share,
+/// demoting the segment's least recently used members if it does not, and demoting itself when it
+/// grew past the share (an in-place continuation that would otherwise keep the protection).
+fn noteHit(entries: []Entry, idx: usize, max_kv_bytes: u64) void {
+    const e = &entries[idx];
+    e.hit_count +|= 1;
+    if (!promoteEligible(e, max_kv_bytes)) {
+        e.protected = false;
+        return;
+    }
+    e.protected = true;
+    demoteProtectedOver(entries, max_kv_bytes);
+}
+
 /// Result of a best-effort lazy spill/flush of one RAM entry to the SSD tier.
 pub const LazyPersistResult = enum { persisted, skipped, failed };
 
@@ -726,6 +792,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
         }
 
         pub fn shedCheckpointsToFit(self: *HotPrefixCache) void {
+            demoteProtectedOver(self.entries.items, self.max_kv_bytes);
             if (self.max_kv_bytes == 0 or self.current_kv_bytes <= self.max_kv_bytes) return;
             // Never mutate a checked-out entry (its slot owns its buffers/checkpoints); shed oldest idle entries first
             // so the hottest active conversations keep their fine-grained restore points under RAM pressure.
@@ -740,7 +807,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     const has_ring = e.ring_cps != null and e.ring_cps.?.len > 0;
                     const has_ssm = e.ssm_checkpoints != null and e.ssm_checkpoints.?.len > 1;
                     if (!has_ring and !has_ssm) continue;
-                    const prot = e.hit_count > 0;
+                    const prot = e.protected;
                     const better = if (victim_idx == null)
                         true
                     else if (prot != victim_prot)
@@ -831,6 +898,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 log.info("  [hot-cache] budget revised {d} -> {d} MB\n", .{ self.max_kv_bytes >> 20, max_kv_bytes >> 20 });
             const shrank = max_kv_bytes != 0 and (self.max_kv_bytes == 0 or max_kv_bytes < self.max_kv_bytes);
             self.max_kv_bytes = max_kv_bytes;
+            demoteProtectedOver(self.entries.items, self.max_kv_bytes);
             if (!shrank) return;
             while (self.current_kv_bytes > max_kv_bytes and self.entries.items.len > 0) {
                 if (!reclaimFromLru(self, "budget revised", null, self.current_kv_bytes - max_kv_bytes)) break;
@@ -1255,12 +1323,23 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             return report;
         }
 
-        pub fn lruIndexExcluding(self: *const HotPrefixCache, protect: ?u64, incoming_key: ?u64) ?usize {
+        /// The SLRU victim: an over-share protected segment demotes its LRU members first (an entry
+        /// that grew past the byte share included), then the probationary segment pays.
+        pub fn lruIndexExcluding(self: *HotPrefixCache, protect: ?u64, incoming_key: ?u64) ?usize {
+            demoteProtectedOver(self.entries.items, self.max_kv_bytes);
             return prefix_policy.lruIndexExcluding(Entry, self.entries.items, protect, incoming_key);
         }
 
-        pub fn lruIndexExcludingIds(self: *const HotPrefixCache, protect_ids: []const u64, incoming_key: ?u64) ?usize {
+        /// `lruIndexExcluding`, skipping every entry whose immutable `id` is in `protect_ids`.
+        pub fn lruIndexExcludingIds(self: *HotPrefixCache, protect_ids: []const u64, incoming_key: ?u64) ?usize {
+            demoteProtectedOver(self.entries.items, self.max_kv_bytes);
             return prefix_policy.lruIndexExcludingIds(Entry, self.entries.items, protect_ids, incoming_key);
+        }
+
+        /// A successful restore or in-place continuation is this entry's hit; it promotes into the
+        /// protected segment when it fits the byte share, demoting an oversized segment if it does not.
+        pub fn recordHit(self: *HotPrefixCache, idx: usize) void {
+            noteHit(self.entries.items, idx, self.max_kv_bytes);
         }
     };
 }

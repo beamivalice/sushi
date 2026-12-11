@@ -2073,7 +2073,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 const replaced_id = e.id;
                 const replaced_gen = e.snapshot_gen;
                 e.last_used = replaced_used;
-                e.hit_count +|= 1;
+                evict.recordHit(self, idx);
                 self.disk_only_written_id = null;
                 self.disk_only_written_seq = 0;
                 self.current_kv_bytes += e.kv_bytes;
