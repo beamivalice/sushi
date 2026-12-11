@@ -53,8 +53,9 @@ pub fn SideCache(comptime K: type, comptime n: usize) type {
 
         /// Keeps `arr` for `key` on `side` and hands it back, or refuses an empty handle and keeps nothing.
         pub fn put(self: *Self, side: u1, key: K, arr: mlx.mlx_array) error{ HostArrayRefused, CacheFillDry }!mlx.mlx_array {
-            // A miss while a forward records dry: the entry is made at load instead (docs/bill_redesign.md#caches).
-            if (host_side.dry()) {
+            // A miss while a forward records dry or runs inside a transient D97 arena: the entry is made at load
+            // instead (docs/bill_redesign.md#caches); capturing an arena store here would leak past `arena.end()`.
+            if (host_side.dry() or host_side.arenaActive()) {
                 _ = mlx.mlx_array_free(arr);
                 return error.CacheFillDry;
             }

@@ -765,6 +765,8 @@ pub fn settleNow(a: A) !void {
 }
 
 pub const dryOn = core.dryOn;
+pub const planActive = core.planActive;
+pub const arenaActive = core.arenaActive;
 pub const isOurs = core.isOurs;
 pub const isMapped = core.isMapped;
 pub const poolBytes = pool_class.poolBytes;
