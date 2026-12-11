@@ -1,6 +1,14 @@
 //! Flash-Next hyper-connections and the n-gram PLE table.
 
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
+const hc_d8_pick = @import("qwen4_hc_pick.zig");
+const hc_d8_builtin = @import("builtin");
+const hc_d8_device = @import("sushi_device");
+const hc_d8_metal = @import("../metal.zig");
+const hc_d8_catalog = @import("../metallib_catalog.zig");
+const hc_d8_stock = @import("../tensor/stock.zig");
+const hc_d8_core = @import("../tensor/core.zig");
+const hc_d8_plan_api = @import("../tensor/plan/plan_api.zig");
 const trunk = @import("../trunk.zig");
 const kv_cache = @import("../kv_cache.zig");
 const io_util_mod = @import("../io_util.zig");
@@ -1524,7 +1532,23 @@ pub const HC_FUSED8_N_SOURCE =
 // ROWS==1: Grid (128, R/2, 1), TG (128, 1, 1) -> 2 down rows/TG.
 // ROWS>=2: Grid (128, R, groups), TG (128, 1, 1) -> 1 down row/TG sharing dw_q and iw across ROWS.
 // Both paths use the exact same 128-thread uint4 reduction tree so ROWS==1 and ROWS>=2 are bit-identical.
-pub const HC_FUSED8_D_SOURCE =
+fn hcFused8DSource(comptime unroll_rows: bool) [:0]const u8 {
+    const metallib_row_loop = if (unroll_rows)
+        \\    #pragma clang loop unroll(full)
+        \\    for (int r = 0; r < 8; ++r) {
+        \\      if (r >= ROWS) break;
+    else
+        \\    #pragma clang loop unroll(disable)
+        \\    for (int r = 0; r < ROWS; ++r) {
+    ;
+    const jit_row_loop = if (unroll_rows)
+        \\    #pragma clang loop unroll(full)
+        \\    for (int r = 0; r < ROWS; ++r) {
+    else
+        \\    #pragma clang loop unroll(disable)
+        \\    for (int r = 0; r < ROWS; ++r) {
+    ;
+    return
     \\#ifdef SUSHI_METALLIB
     \\const uint tid = thread_index_in_threadgroup;
     \\const uint lane = thread_index_in_simdgroup;
@@ -1632,200 +1656,203 @@ pub const HC_FUSED8_D_SOURCE =
     \\      iw2 = sushi_fc_ld4(iw, iw_off + 8u, T_DT);
     \\      iw3 = sushi_fc_ld4(iw, iw_off + 12u, T_DT);
     \\    }
-    \\    #pragma clang loop unroll(full)
-    \\    for (int r = 0; r < 8; ++r) {
-    \\      if (r >= ROWS) break;
-    \\      const int rr = (ROWS == 1) ? int(row0) : metal::min(int(row0) + r, NROWS - 1);
-    \\      const size_t xp_off = (size_t)rr * (size_t)K + (size_t)k;
-    \\      const float4 xa0 = sushi_fc_ld4(xn_in, xp_off, T_DT);
-    \\      const float4 xa1 = sushi_fc_ld4(xn_in, xp_off + 4u, T_DT);
-    \\      const float4 xa2 = sushi_fc_ld4(xn_in, xp_off + 8u, T_DT);
-    \\      const float4 xa3 = sushi_fc_ld4(xn_in, xp_off + 12u, T_DT);
-    \\      if (do_inj) {
-    \\        const float4 nv = (inj_q == 0) ? xa0 : (inj_q == 1) ? xa1 : (inj_q == 2) ? xa2 : xa3;
-    \\        const float4 ip = hc8_inj_dot4(nv, iw0, iw1, iw2, iw3);
-    \\        const float s0 = metal::simd_sum(ip.x);
-    \\        const float s1 = metal::simd_sum(ip.y);
-    \\        const float s2 = metal::simd_sum(ip.z);
-    \\        const float s3 = metal::simd_sum(ip.w);
-    \\        if (lane == 0 && row0 + uint(r) < uint(NROWS)) {
-    \\          const size_t base_ip = (size_t)(row0 + uint(r)) * (size_t)(NIPART * 4) + (size_t)blk * 4u;
-    \\          ipart_out[base_ip + 0u] = s0;
-    \\          ipart_out[base_ip + 1u] = s1;
-    \\          ipart_out[base_ip + 2u] = s2;
-    \\          ipart_out[base_ip + 3u] = s3;
-    \\        }
-    \\      }
-    \\      const float xsum = (xa0.x + xa0.y + xa0.z + xa0.w) + (xa1.x + xa1.y + xa1.z + xa1.w)
-    \\                       + (xa2.x + xa2.y + xa2.z + xa2.w) + (xa3.x + xa3.y + xa3.z + xa3.w);
-    \\      const float dq = metal::dot(xa0, q0) + metal::dot(xa1, q1) + metal::dot(xa2, q2) + metal::dot(xa3, q3);
-    \\      acc[r] = metal::fma(dq, sj, metal::fma(xsum, bj, acc[r]));
-    \\    }
-    \\  }
-    \\  threadgroup float part[64];
-    \\  #pragma clang loop unroll(full)
-    \\  for (int r = 0; r < 8; ++r) {
-    \\    if (r >= ROWS) break;
-    \\    const float v = metal::simd_sum(acc[r]);
-    \\    if (lane == 0) part[r * 4 + int(sg)] = v;
-    \\  }
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  if (tid < uint(ROWS) && row0 + tid < uint(NROWS)) {
-    \\    const float tt = (part[tid * 4u + 0u] + part[tid * 4u + 1u]) + (part[tid * 4u + 2u] + part[tid * 4u + 3u]);
-    \\    const float v = sushi_fc_round(tt, T_DT);
-    \\    const float sig = sushi_fc_round(1.0f / (1.0f + metal::exp(-v)), T_DT);
-    \\    sushi_fc_st(act_out, (size_t)(row0 + tid) * (size_t)R + blk, sushi_fc_round(v * sig, T_DT), T_DT);
-    \\  }
-    \\}
-    \\#else
-    \\const uint tid = thread_index_in_threadgroup;
-    \\const uint lane = thread_index_in_simdgroup;
-    \\const uint sg = simdgroup_index_in_threadgroup;
-    \\const uint blk = threadgroup_position_in_grid.y;
-    \\const uint row0 = threadgroup_position_in_grid.z * uint(ROWS);
-    \\const int K = 4 * H;
-    \\const int K_by_p = K / 4;
-    \\const int K_by_gs = K / GS;
-    \\const int NSTEPS = H / 512;
-    \\const int NIPART = NSTEPS * 16;
-    \\const int inj_sg = int(blk & 3u);
-    \\const int inj_q = int((blk >> 2) & 3u);
-    \\const int inj_s = int(blk >> 4);
-    \\if (ROWS == 1) {
-    \\  if (row0 >= uint(NROWS)) return;
-    \\  const device T* xn = xn_in + (size_t)row0 * (size_t)K;
-    \\  const uint n0 = blk * 2u;
-    \\  float acc0 = 0.0f, acc1 = 0.0f;
-    \\  for (int s = 0; s < NSTEPS; ++s) {
-    \\    const int k = (s * 128 + int(tid)) * 16;
-    \\    const int p = k / 4;
-    \\    const int gi = k / GS;
-    \\    const float4 xa0 = hc8_load_f4<T>(xn + k);
-    \\    const float4 xa1 = hc8_load_f4<T>(xn + k + 4);
-    \\    const float4 xa2 = hc8_load_f4<T>(xn + k + 8);
-    \\    const float4 xa3 = hc8_load_f4<T>(xn + k + 12);
-    \\    if (INJ && blk < uint(NIPART) && int(sg) == inj_sg && s == inj_s) {
-    \\      const device T* iwp = iw + (size_t)(k + inj_q * 4) * 4;
-    \\      const float4 w0 = hc8_load_f4<T>(iwp);
-    \\      const float4 w1 = hc8_load_f4<T>(iwp + 4);
-    \\      const float4 w2 = hc8_load_f4<T>(iwp + 8);
-    \\      const float4 w3 = hc8_load_f4<T>(iwp + 12);
-    \\      const float4 nv = (inj_q == 0) ? xa0 : (inj_q == 1) ? xa1 : (inj_q == 2) ? xa2 : xa3;
-    \\      const float4 ip = hc8_inj_dot4(nv, w0, w1, w2, w3);
-    \\      const float s0 = metal::simd_sum(ip.x);
-    \\      const float s1 = metal::simd_sum(ip.y);
-    \\      const float s2 = metal::simd_sum(ip.z);
-    \\      const float s3 = metal::simd_sum(ip.w);
-    \\      if (lane == 0) {
-    \\        const size_t base_ip = (size_t)row0 * (size_t)(NIPART * 4) + (size_t)blk * 4u;
-    \\        ipart_out[base_ip + 0u] = s0;
-    \\        ipart_out[base_ip + 1u] = s1;
-    \\        ipart_out[base_ip + 2u] = s2;
-    \\        ipart_out[base_ip + 3u] = s3;
-    \\      }
-    \\    }
-    \\    const float xsum = (xa0.x + xa0.y + xa0.z + xa0.w) + (xa1.x + xa1.y + xa1.z + xa1.w)
-    \\                     + (xa2.x + xa2.y + xa2.z + xa2.w) + (xa3.x + xa3.y + xa3.z + xa3.w);
-    \\    {
-    \\      const uint4 w = *(const device uint4*)(dw_q + (size_t)(n0 + 0u) * (size_t)K_by_p + (size_t)p);
-    \\      const size_t go = (size_t)(n0 + 0u) * (size_t)K_by_gs + (size_t)gi;
-    \\      const float dq = metal::dot(xa0, float4(as_type<uchar4>(w.x))) + metal::dot(xa1, float4(as_type<uchar4>(w.y)))
-    \\                     + metal::dot(xa2, float4(as_type<uchar4>(w.z))) + metal::dot(xa3, float4(as_type<uchar4>(w.w)));
-    \\      acc0 = metal::fma(dq, float(dw_s[go]), metal::fma(xsum, float(dw_b[go]), acc0));
-    \\    }
-    \\    {
-    \\      const uint4 w = *(const device uint4*)(dw_q + (size_t)(n0 + 1u) * (size_t)K_by_p + (size_t)p);
-    \\      const size_t go = (size_t)(n0 + 1u) * (size_t)K_by_gs + (size_t)gi;
-    \\      const float dq = metal::dot(xa0, float4(as_type<uchar4>(w.x))) + metal::dot(xa1, float4(as_type<uchar4>(w.y)))
-    \\                     + metal::dot(xa2, float4(as_type<uchar4>(w.z))) + metal::dot(xa3, float4(as_type<uchar4>(w.w)));
-    \\      acc1 = metal::fma(dq, float(dw_s[go]), metal::fma(xsum, float(dw_b[go]), acc1));
-    \\    }
-    \\  }
-    \\  threadgroup float part[8];
-    \\  const float r0 = metal::simd_sum(acc0);
-    \\  const float r1 = metal::simd_sum(acc1);
-    \\  if (lane == 0) {
-    \\    part[0 * 4 + int(sg)] = r0;
-    \\    part[1 * 4 + int(sg)] = r1;
-    \\  }
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  if (tid < 2u) {
-    \\    const float tt = (part[tid * 4u + 0u] + part[tid * 4u + 1u]) + (part[tid * 4u + 2u] + part[tid * 4u + 3u]);
-    \\    const T v = T(tt);
-    \\    const T sig = T(1.0f / (1.0f + metal::exp(-float(v))));
-    \\    act_out[(size_t)row0 * (size_t)R + n0 + tid] = v * sig;
-    \\  }
-    \\} else {
-    \\  const size_t wbase = (size_t)blk * (size_t)K_by_p;
-    \\  const size_t gbase = (size_t)blk * (size_t)K_by_gs;
-    \\  float acc[ROWS];
-    \\  #pragma clang loop unroll(full)
-    \\  for (int r = 0; r < ROWS; ++r) acc[r] = 0.0f;
-    \\  for (int s = 0; s < NSTEPS; ++s) {
-    \\    const int k = (s * 128 + int(tid)) * 16;
-    \\    const int p = k / 4;
-    \\    const int gi = k / GS;
-    \\    const uint4 w = *(const device uint4*)(dw_q + wbase + (size_t)p);
-    \\    const float sj = float(dw_s[gbase + (size_t)gi]);
-    \\    const float bj = float(dw_b[gbase + (size_t)gi]);
-    \\    const float4 q0 = float4(as_type<uchar4>(w.x));
-    \\    const float4 q1 = float4(as_type<uchar4>(w.y));
-    \\    const float4 q2 = float4(as_type<uchar4>(w.z));
-    \\    const float4 q3 = float4(as_type<uchar4>(w.w));
-    \\    const bool do_inj = (INJ && blk < uint(NIPART) && int(sg) == inj_sg && s == inj_s);
-    \\    float4 iw0, iw1, iw2, iw3;
-    \\    if (do_inj) {
-    \\      const device T* iwp = iw + (size_t)(k + inj_q * 4) * 4;
-    \\      iw0 = hc8_load_f4<T>(iwp);
-    \\      iw1 = hc8_load_f4<T>(iwp + 4);
-    \\      iw2 = hc8_load_f4<T>(iwp + 8);
-    \\      iw3 = hc8_load_f4<T>(iwp + 12);
-    \\    }
-    \\    #pragma clang loop unroll(full)
-    \\    for (int r = 0; r < ROWS; ++r) {
-    \\      const uint rr = metal::min(row0 + uint(r), uint(NROWS - 1));
-    \\      const device T* xp = xn_in + (size_t)rr * (size_t)K + k;
-    \\      const float4 xa0 = hc8_load_f4<T>(xp);
-    \\      const float4 xa1 = hc8_load_f4<T>(xp + 4);
-    \\      const float4 xa2 = hc8_load_f4<T>(xp + 8);
-    \\      const float4 xa3 = hc8_load_f4<T>(xp + 12);
-    \\      if (do_inj) {
-    \\        const float4 nv = (inj_q == 0) ? xa0 : (inj_q == 1) ? xa1 : (inj_q == 2) ? xa2 : xa3;
-    \\        const float4 ip = hc8_inj_dot4(nv, iw0, iw1, iw2, iw3);
-    \\        const float s0 = metal::simd_sum(ip.x);
-    \\        const float s1 = metal::simd_sum(ip.y);
-    \\        const float s2 = metal::simd_sum(ip.z);
-    \\        const float s3 = metal::simd_sum(ip.w);
-    \\        if (lane == 0 && row0 + uint(r) < uint(NROWS)) {
-    \\          const size_t base_ip = (size_t)(row0 + uint(r)) * (size_t)(NIPART * 4) + (size_t)blk * 4u;
-    \\          ipart_out[base_ip + 0u] = s0;
-    \\          ipart_out[base_ip + 1u] = s1;
-    \\          ipart_out[base_ip + 2u] = s2;
-    \\          ipart_out[base_ip + 3u] = s3;
-    \\        }
-    \\      }
-    \\      const float xsum = (xa0.x + xa0.y + xa0.z + xa0.w) + (xa1.x + xa1.y + xa1.z + xa1.w)
-    \\                       + (xa2.x + xa2.y + xa2.z + xa2.w) + (xa3.x + xa3.y + xa3.z + xa3.w);
-    \\      const float dq = metal::dot(xa0, q0) + metal::dot(xa1, q1) + metal::dot(xa2, q2) + metal::dot(xa3, q3);
-    \\      acc[r] = metal::fma(dq, sj, metal::fma(xsum, bj, acc[r]));
-    \\    }
-    \\  }
-    \\  threadgroup float part[ROWS * 4];
-    \\  #pragma clang loop unroll(full)
-    \\  for (int r = 0; r < ROWS; ++r) {
-    \\    const float v = metal::simd_sum(acc[r]);
-    \\    if (lane == 0) part[r * 4 + int(sg)] = v;
-    \\  }
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  if (tid < uint(ROWS) && row0 + tid < uint(NROWS)) {
-    \\    const float tt = (part[tid * 4u + 0u] + part[tid * 4u + 1u]) + (part[tid * 4u + 2u] + part[tid * 4u + 3u]);
-    \\    const T v = T(tt);
-    \\    const T sig = T(1.0f / (1.0f + metal::exp(-float(v))));
-    \\    act_out[(size_t)(row0 + tid) * (size_t)R + blk] = v * sig;
-    \\  }
-    \\}
-    \\#endif
-;
+    \\
+    ++ metallib_row_loop ++ "\n" ++
+        \\      const int rr = (ROWS == 1) ? int(row0) : metal::min(int(row0) + r, NROWS - 1);
+        \\      const size_t xp_off = (size_t)rr * (size_t)K + (size_t)k;
+        \\      const float4 xa0 = sushi_fc_ld4(xn_in, xp_off, T_DT);
+        \\      const float4 xa1 = sushi_fc_ld4(xn_in, xp_off + 4u, T_DT);
+        \\      const float4 xa2 = sushi_fc_ld4(xn_in, xp_off + 8u, T_DT);
+        \\      const float4 xa3 = sushi_fc_ld4(xn_in, xp_off + 12u, T_DT);
+        \\      if (do_inj) {
+        \\        const float4 nv = (inj_q == 0) ? xa0 : (inj_q == 1) ? xa1 : (inj_q == 2) ? xa2 : xa3;
+        \\        const float4 ip = hc8_inj_dot4(nv, iw0, iw1, iw2, iw3);
+        \\        const float s0 = metal::simd_sum(ip.x);
+        \\        const float s1 = metal::simd_sum(ip.y);
+        \\        const float s2 = metal::simd_sum(ip.z);
+        \\        const float s3 = metal::simd_sum(ip.w);
+        \\        if (lane == 0 && row0 + uint(r) < uint(NROWS)) {
+        \\          const size_t base_ip = (size_t)(row0 + uint(r)) * (size_t)(NIPART * 4) + (size_t)blk * 4u;
+        \\          ipart_out[base_ip + 0u] = s0;
+        \\          ipart_out[base_ip + 1u] = s1;
+        \\          ipart_out[base_ip + 2u] = s2;
+        \\          ipart_out[base_ip + 3u] = s3;
+        \\        }
+        \\      }
+        \\      const float xsum = (xa0.x + xa0.y + xa0.z + xa0.w) + (xa1.x + xa1.y + xa1.z + xa1.w)
+        \\                       + (xa2.x + xa2.y + xa2.z + xa2.w) + (xa3.x + xa3.y + xa3.z + xa3.w);
+        \\      const float dq = metal::dot(xa0, q0) + metal::dot(xa1, q1) + metal::dot(xa2, q2) + metal::dot(xa3, q3);
+        \\      acc[r] = metal::fma(dq, sj, metal::fma(xsum, bj, acc[r]));
+        \\    }
+        \\  }
+        \\  threadgroup float part[64];
+        \\  #pragma clang loop unroll(full)
+        \\  for (int r = 0; r < 8; ++r) {
+        \\    if (r >= ROWS) break;
+        \\    const float v = metal::simd_sum(acc[r]);
+        \\    if (lane == 0) part[r * 4 + int(sg)] = v;
+        \\  }
+        \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        \\  if (tid < uint(ROWS) && row0 + tid < uint(NROWS)) {
+        \\    const float tt = (part[tid * 4u + 0u] + part[tid * 4u + 1u]) + (part[tid * 4u + 2u] + part[tid * 4u + 3u]);
+        \\    const float v = sushi_fc_round(tt, T_DT);
+        \\    const float sig = sushi_fc_round(1.0f / (1.0f + metal::exp(-v)), T_DT);
+        \\    sushi_fc_st(act_out, (size_t)(row0 + tid) * (size_t)R + blk, sushi_fc_round(v * sig, T_DT), T_DT);
+        \\  }
+        \\}
+        \\#else
+        \\const uint tid = thread_index_in_threadgroup;
+        \\const uint lane = thread_index_in_simdgroup;
+        \\const uint sg = simdgroup_index_in_threadgroup;
+        \\const uint blk = threadgroup_position_in_grid.y;
+        \\const uint row0 = threadgroup_position_in_grid.z * uint(ROWS);
+        \\const int K = 4 * H;
+        \\const int K_by_p = K / 4;
+        \\const int K_by_gs = K / GS;
+        \\const int NSTEPS = H / 512;
+        \\const int NIPART = NSTEPS * 16;
+        \\const int inj_sg = int(blk & 3u);
+        \\const int inj_q = int((blk >> 2) & 3u);
+        \\const int inj_s = int(blk >> 4);
+        \\if (ROWS == 1) {
+        \\  if (row0 >= uint(NROWS)) return;
+        \\  const device T* xn = xn_in + (size_t)row0 * (size_t)K;
+        \\  const uint n0 = blk * 2u;
+        \\  float acc0 = 0.0f, acc1 = 0.0f;
+        \\  for (int s = 0; s < NSTEPS; ++s) {
+        \\    const int k = (s * 128 + int(tid)) * 16;
+        \\    const int p = k / 4;
+        \\    const int gi = k / GS;
+        \\    const float4 xa0 = hc8_load_f4<T>(xn + k);
+        \\    const float4 xa1 = hc8_load_f4<T>(xn + k + 4);
+        \\    const float4 xa2 = hc8_load_f4<T>(xn + k + 8);
+        \\    const float4 xa3 = hc8_load_f4<T>(xn + k + 12);
+        \\    if (INJ && blk < uint(NIPART) && int(sg) == inj_sg && s == inj_s) {
+        \\      const device T* iwp = iw + (size_t)(k + inj_q * 4) * 4;
+        \\      const float4 w0 = hc8_load_f4<T>(iwp);
+        \\      const float4 w1 = hc8_load_f4<T>(iwp + 4);
+        \\      const float4 w2 = hc8_load_f4<T>(iwp + 8);
+        \\      const float4 w3 = hc8_load_f4<T>(iwp + 12);
+        \\      const float4 nv = (inj_q == 0) ? xa0 : (inj_q == 1) ? xa1 : (inj_q == 2) ? xa2 : xa3;
+        \\      const float4 ip = hc8_inj_dot4(nv, w0, w1, w2, w3);
+        \\      const float s0 = metal::simd_sum(ip.x);
+        \\      const float s1 = metal::simd_sum(ip.y);
+        \\      const float s2 = metal::simd_sum(ip.z);
+        \\      const float s3 = metal::simd_sum(ip.w);
+        \\      if (lane == 0) {
+        \\        const size_t base_ip = (size_t)row0 * (size_t)(NIPART * 4) + (size_t)blk * 4u;
+        \\        ipart_out[base_ip + 0u] = s0;
+        \\        ipart_out[base_ip + 1u] = s1;
+        \\        ipart_out[base_ip + 2u] = s2;
+        \\        ipart_out[base_ip + 3u] = s3;
+        \\      }
+        \\    }
+        \\    const float xsum = (xa0.x + xa0.y + xa0.z + xa0.w) + (xa1.x + xa1.y + xa1.z + xa1.w)
+        \\                     + (xa2.x + xa2.y + xa2.z + xa2.w) + (xa3.x + xa3.y + xa3.z + xa3.w);
+        \\    {
+        \\      const uint4 w = *(const device uint4*)(dw_q + (size_t)(n0 + 0u) * (size_t)K_by_p + (size_t)p);
+        \\      const size_t go = (size_t)(n0 + 0u) * (size_t)K_by_gs + (size_t)gi;
+        \\      const float dq = metal::dot(xa0, float4(as_type<uchar4>(w.x))) + metal::dot(xa1, float4(as_type<uchar4>(w.y)))
+        \\                     + metal::dot(xa2, float4(as_type<uchar4>(w.z))) + metal::dot(xa3, float4(as_type<uchar4>(w.w)));
+        \\      acc0 = metal::fma(dq, float(dw_s[go]), metal::fma(xsum, float(dw_b[go]), acc0));
+        \\    }
+        \\    {
+        \\      const uint4 w = *(const device uint4*)(dw_q + (size_t)(n0 + 1u) * (size_t)K_by_p + (size_t)p);
+        \\      const size_t go = (size_t)(n0 + 1u) * (size_t)K_by_gs + (size_t)gi;
+        \\      const float dq = metal::dot(xa0, float4(as_type<uchar4>(w.x))) + metal::dot(xa1, float4(as_type<uchar4>(w.y)))
+        \\                     + metal::dot(xa2, float4(as_type<uchar4>(w.z))) + metal::dot(xa3, float4(as_type<uchar4>(w.w)));
+        \\      acc1 = metal::fma(dq, float(dw_s[go]), metal::fma(xsum, float(dw_b[go]), acc1));
+        \\    }
+        \\  }
+        \\  threadgroup float part[8];
+        \\  const float r0 = metal::simd_sum(acc0);
+        \\  const float r1 = metal::simd_sum(acc1);
+        \\  if (lane == 0) {
+        \\    part[0 * 4 + int(sg)] = r0;
+        \\    part[1 * 4 + int(sg)] = r1;
+        \\  }
+        \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        \\  if (tid < 2u) {
+        \\    const float tt = (part[tid * 4u + 0u] + part[tid * 4u + 1u]) + (part[tid * 4u + 2u] + part[tid * 4u + 3u]);
+        \\    const T v = T(tt);
+        \\    const T sig = T(1.0f / (1.0f + metal::exp(-float(v))));
+        \\    act_out[(size_t)row0 * (size_t)R + n0 + tid] = v * sig;
+        \\  }
+        \\} else {
+        \\  const size_t wbase = (size_t)blk * (size_t)K_by_p;
+        \\  const size_t gbase = (size_t)blk * (size_t)K_by_gs;
+        \\  float acc[ROWS];
+        \\  #pragma clang loop unroll(full)
+        \\  for (int r = 0; r < ROWS; ++r) acc[r] = 0.0f;
+        \\  for (int s = 0; s < NSTEPS; ++s) {
+        \\    const int k = (s * 128 + int(tid)) * 16;
+        \\    const int p = k / 4;
+        \\    const int gi = k / GS;
+        \\    const uint4 w = *(const device uint4*)(dw_q + wbase + (size_t)p);
+        \\    const float sj = float(dw_s[gbase + (size_t)gi]);
+        \\    const float bj = float(dw_b[gbase + (size_t)gi]);
+        \\    const float4 q0 = float4(as_type<uchar4>(w.x));
+        \\    const float4 q1 = float4(as_type<uchar4>(w.y));
+        \\    const float4 q2 = float4(as_type<uchar4>(w.z));
+        \\    const float4 q3 = float4(as_type<uchar4>(w.w));
+        \\    const bool do_inj = (INJ && blk < uint(NIPART) && int(sg) == inj_sg && s == inj_s);
+        \\    float4 iw0, iw1, iw2, iw3;
+        \\    if (do_inj) {
+        \\      const device T* iwp = iw + (size_t)(k + inj_q * 4) * 4;
+        \\      iw0 = hc8_load_f4<T>(iwp);
+        \\      iw1 = hc8_load_f4<T>(iwp + 4);
+        \\      iw2 = hc8_load_f4<T>(iwp + 8);
+        \\      iw3 = hc8_load_f4<T>(iwp + 12);
+        \\    }
+        \\
+    ++ jit_row_loop ++ "\n" ++
+        \\      const uint rr = metal::min(row0 + uint(r), uint(NROWS - 1));
+        \\      const device T* xp = xn_in + (size_t)rr * (size_t)K + k;
+        \\      const float4 xa0 = hc8_load_f4<T>(xp);
+        \\      const float4 xa1 = hc8_load_f4<T>(xp + 4);
+        \\      const float4 xa2 = hc8_load_f4<T>(xp + 8);
+        \\      const float4 xa3 = hc8_load_f4<T>(xp + 12);
+        \\      if (do_inj) {
+        \\        const float4 nv = (inj_q == 0) ? xa0 : (inj_q == 1) ? xa1 : (inj_q == 2) ? xa2 : xa3;
+        \\        const float4 ip = hc8_inj_dot4(nv, iw0, iw1, iw2, iw3);
+        \\        const float s0 = metal::simd_sum(ip.x);
+        \\        const float s1 = metal::simd_sum(ip.y);
+        \\        const float s2 = metal::simd_sum(ip.z);
+        \\        const float s3 = metal::simd_sum(ip.w);
+        \\        if (lane == 0 && row0 + uint(r) < uint(NROWS)) {
+        \\          const size_t base_ip = (size_t)(row0 + uint(r)) * (size_t)(NIPART * 4) + (size_t)blk * 4u;
+        \\          ipart_out[base_ip + 0u] = s0;
+        \\          ipart_out[base_ip + 1u] = s1;
+        \\          ipart_out[base_ip + 2u] = s2;
+        \\          ipart_out[base_ip + 3u] = s3;
+        \\        }
+        \\      }
+        \\      const float xsum = (xa0.x + xa0.y + xa0.z + xa0.w) + (xa1.x + xa1.y + xa1.z + xa1.w)
+        \\                       + (xa2.x + xa2.y + xa2.z + xa2.w) + (xa3.x + xa3.y + xa3.z + xa3.w);
+        \\      const float dq = metal::dot(xa0, q0) + metal::dot(xa1, q1) + metal::dot(xa2, q2) + metal::dot(xa3, q3);
+        \\      acc[r] = metal::fma(dq, sj, metal::fma(xsum, bj, acc[r]));
+        \\    }
+        \\  }
+        \\  threadgroup float part[ROWS * 4];
+        \\  #pragma clang loop unroll(full)
+        \\  for (int r = 0; r < ROWS; ++r) {
+        \\    const float v = metal::simd_sum(acc[r]);
+        \\    if (lane == 0) part[r * 4 + int(sg)] = v;
+        \\  }
+        \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        \\  if (tid < uint(ROWS) && row0 + tid < uint(NROWS)) {
+        \\    const float tt = (part[tid * 4u + 0u] + part[tid * 4u + 1u]) + (part[tid * 4u + 2u] + part[tid * 4u + 3u]);
+        \\    const T v = T(tt);
+        \\    const T sig = T(1.0f / (1.0f + metal::exp(-float(v))));
+        \\    act_out[(size_t)(row0 + tid) * (size_t)R + blk] = v * sig;
+        \\  }
+        \\}
+        \\#endif
+    ;
+}
+
+pub const HC_FUSED8_D_SOURCE = hcFused8DSource(true);
+pub const HC_FUSED8_D_NOUNROLL_SOURCE = hcFused8DSource(false);
 
 // Fast 8-lane-per-column U + ipart->inj_out reduction for HC=4, BITS=8, H%512==0, R%64==0, ROWS in 1..8.
 // Grid: (32, H/4, groups), TG: (32, 4, 1) (4 sgs/TG, 4 cols/sg = 16 cols/TG).
@@ -2076,14 +2103,18 @@ pub const HC_FUSED8_U_SOURCE =
     \\#endif
 ;
 
-pub const HcFusedKey = struct { hc: c_int, h: c_int, r: c_int, inj: c_int, wr: c_int, bits: u32, gs: u32, dtype: mlx.mlx_dtype, rows: c_int };
+pub const HcFusedKey = struct { cooler: bool = false, hc: c_int, h: c_int, r: c_int, inj: c_int, wr: c_int, bits: u32, gs: u32, dtype: mlx.mlx_dtype, rows: c_int };
+
+pub const HcD8Variant = hc_d8_pick.HcD8Variant;
 
 pub var hc_fused_kernels: [3]?mlx.mlx_fast_metal_kernel = .{ null, null, null };
 pub var hc_fused8_kernels: [3]?mlx.mlx_fast_metal_kernel = .{ null, null, null };
+pub var hc_fused8_d_nu_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 pub fn hcFused8Eligible(hc: c_int, hidden: c_int, r: c_int, bits: u32, gs: c_int) bool {
     return hc == 4 and bits == 8 and hidden >= 512 and hidden <= 4096 and @rem(hidden, 512) == 0 and
-        r >= 64 and @rem(r, 64) == 0 and @as(i64, r) * 16 >= @as(i64, hidden) and gs >= 16 and @rem(gs, 16) == 0;
+        r >= 64 and @rem(r, 64) == 0 and @as(i64, r) * 16 >= @as(i64, hidden) and
+        gs >= 16 and @rem(gs, 16) == 0 and @rem(4 * hidden, gs) == 0 and @rem(r, gs) == 0;
 }
 
 pub fn getHcFused8Kernel(which: usize) !mlx.mlx_fast_metal_kernel {
@@ -2127,6 +2158,29 @@ pub fn getHcFused8Kernel(which: usize) !mlx.mlx_fast_metal_kernel {
     );
     if (kernel.ctx == null) return error.MetalKernelCompileFailed;
     hc_fused8_kernels[which] = kernel;
+    return kernel;
+}
+
+pub fn getHcFused8DKernel(variant: HcD8Variant) !mlx.mlx_fast_metal_kernel {
+    if (variant == .unroll_full) return getHcFused8Kernel(1);
+    if (hc_fused8_d_nu_kernel) |k| return k;
+    const d_inputs = [_][*:0]const u8{ "xn_in", "dw_q", "dw_s", "dw_b", "iw" };
+    const d_outputs = [_][*:0]const u8{ "act_out", "ipart_out" };
+    const in_vec = mlx.mlx_vector_string_new_data(&d_inputs, d_inputs.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&d_outputs, d_outputs.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const kernel = mlx.mlx_fast_metal_kernel_new(
+        "sushi_hc_read_d8_nu",
+        in_vec,
+        out_vec,
+        HC_FUSED8_D_NOUNROLL_SOURCE,
+        HC_FUSED8_HEADER,
+        true,
+        false,
+    );
+    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
+    hc_fused8_d_nu_kernel = kernel;
     return kernel;
 }
 
@@ -2176,9 +2230,661 @@ pub fn getHcFusedKernel(which: usize) !mlx.mlx_fast_metal_kernel {
 
 /// One config set per row count, inject and pending write: MTP alternates widths every round, a
 /// forward's first read and any read after a flush have no pending write, and the mixer no inject.
-pub const HcFusedSlot = struct { key: HcFusedKey, cfgs: [3]mlx.mlx_fast_metal_kernel_config };
+pub const HcFusedSlot = struct {
+    key: HcFusedKey,
+    cfgs: [3]mlx.mlx_fast_metal_kernel_config,
+    d8_variant: HcD8Variant = .unroll_full,
+};
 
-pub var hc_fused_slots: [HC_FUSED_MAX_ROWS + 1][2][2]?HcFusedSlot = @splat(@splat(@splat(null)));
+pub var hc_fused_slots: [2][HC_FUSED_MAX_ROWS + 1][2][2]?HcFusedSlot = @splat(@splat(@splat(@splat(null))));
+
+var hc_d8_mu: std.c.pthread_mutex_t = .{};
+var hc_d8_pick_cursor: usize = 0;
+
+const hc_d8_cooler_pipelines = @import("../arch/cooler_pipelines.zig");
+
+fn hcD8EngineDigest() []const u8 {
+    return hc_d8_cooler_pipelines.engineDigestFor("qwen4");
+}
+
+const HcD8PickKey = struct {
+    cooler: bool,
+    h: c_int,
+    r: c_int,
+    gs: c_int,
+    inj: c_int,
+    dtype: mlx.mlx_dtype,
+    rows_per: c_int,
+};
+
+const HcD8PsoCaps = hc_d8_pick.HcD8PsoCaps;
+
+const HcD8PickSlot = struct {
+    key: HcD8PickKey,
+    variant: HcD8Variant,
+    authoritative: bool = true,
+};
+
+const hc_d8_max_pick_slots: usize = 64;
+var hc_d8_picks: [hc_d8_max_pick_slots]?HcD8PickSlot = @splat(null);
+var hc_d8_forced_variant: ?HcD8Variant = null;
+var hc_d8_test_cache_path: ?[]const u8 = null;
+var hc_d8_use_shipped_in_test: bool = true;
+pub var hc_d8_live_probes: usize = 0;
+
+fn clearHcFusedSlotsLocked() void {
+    for (&hc_fused_slots) |*by_side| {
+        for (by_side) |*by_rows| {
+            for (by_rows) |*by_inj| {
+                for (by_inj) |*slot| {
+                    if (slot.*) |old| {
+                        for (old.cfgs) |cfg| {
+                            if (cfg.ctx != null) _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+                        }
+                        slot.* = null;
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn forceHcD8VariantForTest(v: ?HcD8Variant) void {
+    _ = std.c.pthread_mutex_lock(&hc_d8_mu);
+    defer _ = std.c.pthread_mutex_unlock(&hc_d8_mu);
+    hc_d8_forced_variant = v;
+    clearHcFusedSlotsLocked();
+}
+
+pub fn setHcD8TestCacheForTest(path: ?[]const u8, use_shipped: bool) void {
+    _ = std.c.pthread_mutex_lock(&hc_d8_mu);
+    defer _ = std.c.pthread_mutex_unlock(&hc_d8_mu);
+    hc_d8_test_cache_path = path;
+    hc_d8_use_shipped_in_test = use_shipped;
+}
+
+pub fn clearHcD8MemorySlotsForTest() void {
+    _ = std.c.pthread_mutex_lock(&hc_d8_mu);
+    defer _ = std.c.pthread_mutex_unlock(&hc_d8_mu);
+    hc_d8_picks = @splat(null);
+    hc_d8_pick_cursor = 0;
+    clearHcFusedSlotsLocked();
+}
+
+pub fn resetHcD8PickStateForTest() void {
+    _ = std.c.pthread_mutex_lock(&hc_d8_mu);
+    defer _ = std.c.pthread_mutex_unlock(&hc_d8_mu);
+    hc_d8_forced_variant = null;
+    hc_d8_test_cache_path = null;
+    hc_d8_use_shipped_in_test = true;
+    @atomicStore(usize, &hc_d8_live_probes, 0, .monotonic);
+    hc_d8_picks = @splat(null);
+    hc_d8_pick_cursor = 0;
+    clearHcFusedSlotsLocked();
+}
+
+fn hcD8DeviceRegistryId(dev: *const hc_d8_metal.Device) u64 {
+    return dev.registryId();
+}
+
+pub fn readHcD8PickFromJson(
+    a: std.mem.Allocator,
+    json_bytes: []const u8,
+    want_id: []const u8,
+    want_registry_id: u64,
+    want_generation: u32,
+    want_full_max_threads: ?usize,
+    want_nu_max_threads: ?usize,
+    require_registry_id: bool,
+) ?HcD8Variant {
+    return hc_d8_pick.readPickFromJson(
+        a,
+        json_bytes,
+        want_id,
+        want_registry_id,
+        want_generation,
+        hcD8EngineDigest(),
+        want_full_max_threads,
+        want_nu_max_threads,
+        require_registry_id,
+    );
+}
+
+fn formatHcD8PickId(buf: []u8, hidden: c_int, r: c_int, gs: c_int, inj: c_int, dtype: mlx.mlx_dtype, rows_per: c_int) ![]const u8 {
+    return hc_d8_pick.formatPickId(buf, hidden, r, gs, inj, dtype == .float16, rows_per);
+}
+
+fn hcD8CatalogDtype(dtype: mlx.mlx_dtype) ?hc_d8_catalog.Dtype {
+    return switch (dtype) {
+        .bfloat16 => .bfloat16,
+        .float16 => .float16,
+        else => null,
+    };
+}
+
+fn queryHcD8CoolerPsoCap(
+    variant: HcD8Variant,
+    hidden: c_int,
+    r: c_int,
+    gs: c_int,
+    inj: c_int,
+    dtype: mlx.mlx_dtype,
+    rows_per: c_int,
+    nrows: c_int,
+) !usize {
+    const cat_dt = hcD8CatalogDtype(dtype) orelse return error.MetalKernelBadDtype;
+    const d8_in = [_]hc_d8_catalog.RuntimeInput{
+        .{ .name = "xn_in", .dtype = cat_dt },
+        .{ .name = "dw_q", .dtype = .uint32 },
+        .{ .name = "dw_s", .dtype = cat_dt },
+        .{ .name = "dw_b", .dtype = cat_dt },
+        .{ .name = "iw", .dtype = cat_dt },
+    };
+    const d8_out = [_]hc_d8_catalog.Dtype{ cat_dt, .float32 };
+    const targs = [_]hc_d8_catalog.RuntimeTarg{
+        .{ .name = "T", .value = .{ .dtype = cat_dt } },
+        .{ .name = "GS", .value = .{ .int = gs } },
+        .{ .name = "H", .value = .{ .int = hidden } },
+        .{ .name = "R", .value = .{ .int = r } },
+        .{ .name = "INJ", .value = .{ .int = inj } },
+        .{ .name = "ROWS", .value = .{ .int = rows_per } },
+        .{ .name = "NROWS", .value = .{ .int = nrows } },
+    };
+    var res: hc_d8_catalog.Resolved = .{};
+    const kname = if (variant == .unroll_disable) "sushi_hc_read_d8_nu" else "sushi_hc_read_d8";
+    if (!hc_d8_catalog.resolve(kname, &d8_in, &d8_out, &targs, &res)) return error.MetalKernelCompileFailed;
+
+    const dev = try hc_d8_metal.device();
+    const lib = try hc_d8_stock.lib(dev);
+    var fn_buf: [256]u8 = undefined;
+    const fn_s = res.fnName();
+    if (fn_s.len >= fn_buf.len) return error.NameTooLong;
+    @memcpy(fn_buf[0..fn_s.len], fn_s);
+    fn_buf[fn_s.len] = 0;
+    const fn_z: [:0]const u8 = fn_buf[0..fn_s.len :0];
+    var ints: [hc_d8_catalog.max_fc_ints]hc_d8_metal.IntConstant = undefined;
+    for (res.intSlice(), 0..) |ci, i| ints[i] = .{ .index = ci.index, .value = ci.value };
+    const p = try dev.pipelineOfConstants(lib, fn_z, &.{}, ints[0..res.n_ints]);
+    defer p.release();
+    return p.max_threads;
+}
+
+fn queryHcD8CoolerPsoCaps(
+    hidden: c_int,
+    r: c_int,
+    gs: c_int,
+    inj: c_int,
+    dtype: mlx.mlx_dtype,
+    rows_per: c_int,
+    nrows: c_int,
+    has_user_cache: bool,
+) !HcD8PsoCaps {
+    const full = try queryHcD8CoolerPsoCap(.unroll_full, hidden, r, gs, inj, dtype, rows_per, nrows);
+    if (hc_d8_pick.shouldSkipNuProbe(full, has_user_cache)) return .{ .full = full, .nu = full };
+    const nu = try queryHcD8CoolerPsoCap(.unroll_disable, hidden, r, gs, inj, dtype, rows_per, nrows);
+    return .{ .full = full, .nu = nu };
+}
+
+fn warmHcD8CoolerPso(
+    variant: HcD8Variant,
+    hidden: c_int,
+    r: c_int,
+    gs: c_int,
+    inj: c_int,
+    dtype: mlx.mlx_dtype,
+    rows_per: c_int,
+    nrows: c_int,
+) !void {
+    if (hc_d8_core.sealed or hc_d8_core.dryNoPipeline() or hc_d8_stock.noting != null) return;
+    const cat_dt = hcD8CatalogDtype(dtype) orelse return;
+    const d8_in = [_]hc_d8_catalog.RuntimeInput{
+        .{ .name = "xn_in", .dtype = cat_dt },
+        .{ .name = "dw_q", .dtype = .uint32 },
+        .{ .name = "dw_s", .dtype = cat_dt },
+        .{ .name = "dw_b", .dtype = cat_dt },
+        .{ .name = "iw", .dtype = cat_dt },
+    };
+    const d8_out = [_]hc_d8_catalog.Dtype{ cat_dt, .float32 };
+    const targs = [_]hc_d8_catalog.RuntimeTarg{
+        .{ .name = "T", .value = .{ .dtype = cat_dt } },
+        .{ .name = "GS", .value = .{ .int = gs } },
+        .{ .name = "H", .value = .{ .int = hidden } },
+        .{ .name = "R", .value = .{ .int = r } },
+        .{ .name = "INJ", .value = .{ .int = inj } },
+        .{ .name = "ROWS", .value = .{ .int = rows_per } },
+        .{ .name = "NROWS", .value = .{ .int = nrows } },
+    };
+    var res: hc_d8_catalog.Resolved = .{};
+    const kname = if (variant == .unroll_disable) "sushi_hc_read_d8_nu" else "sushi_hc_read_d8";
+    if (!hc_d8_catalog.resolve(kname, &d8_in, &d8_out, &targs, &res)) return;
+    var ints: [hc_d8_catalog.max_fc_ints]hc_d8_metal.IntConstant = undefined;
+    for (res.intSlice(), 0..) |ci, i| ints[i] = .{ .index = ci.index, .value = ci.value };
+    _ = try hc_d8_stock.kernelConstantsMade(res.fnName(), res.hashKey(), &.{}, ints[0..res.n_ints]);
+}
+
+fn readHcD8Pick(
+    s: mlx.mlx_stream,
+    hidden: c_int,
+    r: c_int,
+    gs: c_int,
+    inj: c_int,
+    dtype: mlx.mlx_dtype,
+    rows_per: c_int,
+    test_cache_path: ?[]const u8,
+    use_shipped_in_test: bool,
+    out_caps: *?HcD8PsoCaps,
+) ?HcD8Variant {
+    const reg_id = hc_d8_metal.rawRegistryId() orelse return null;
+    const gen = hc_d8_device.current().generation;
+
+    var id_buf: [128]u8 = undefined;
+    const want_id = formatHcD8PickId(&id_buf, hidden, r, gs, inj, dtype, rows_per) catch return null;
+
+    const a = std.heap.c_allocator;
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const user_bytes: ?[]u8 = if (hc_d8_pick.resolveUserCachePath(&path_buf, test_cache_path)) |cache_path| blk: {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        break :blk std.Io.Dir.cwd().readFileAlloc(io, cache_path, a, .limited(16 << 20)) catch null;
+    } else null;
+    defer if (user_bytes) |ub| a.free(ub);
+
+    const can_query_pso = mlx.engine.isStream(s) and !hc_d8_core.sealed and !hc_d8_core.dryNoPipeline() and hc_d8_stock.noting == null;
+    const caps: ?HcD8PsoCaps = if (can_query_pso)
+        (queryHcD8CoolerPsoCaps(hidden, r, gs, inj, dtype, rows_per, rows_per, user_bytes != null) catch null)
+    else
+        null;
+    out_caps.* = caps;
+    const want_full = if (caps) |c| c.full else null;
+    const want_nu = if (caps) |c| c.nu else null;
+
+    if (user_bytes) |bytes| {
+        if (readHcD8PickFromJson(a, bytes, want_id, reg_id, gen, want_full, want_nu, true)) |v| return v;
+    }
+
+    const allow_shipped = if (comptime hc_d8_builtin.is_test) use_shipped_in_test else true;
+    if (allow_shipped) {
+        if (readHcD8PickFromJson(a, hc_d8_pick.shipped_picks_json, want_id, reg_id, gen, want_full, want_nu, false)) |v| return v;
+    }
+    return null;
+}
+
+fn hcD8ArrayBytesEqual(a: mlx.mlx_array, b: mlx.mlx_array, dtype: mlx.mlx_dtype, elems: usize) !bool {
+    try mlx.check(mlx.mlx_array_eval(a));
+    try mlx.check(mlx.mlx_array_eval(b));
+    switch (dtype) {
+        .bfloat16 => {
+            const pa = mlx.mlx_array_data_bfloat16(a) orelse return false;
+            const pb = mlx.mlx_array_data_bfloat16(b) orelse return false;
+            return std.mem.eql(u16, pa[0..elems], pb[0..elems]);
+        },
+        .float16 => {
+            const pa: [*]const u16 = @ptrCast(mlx.mlx_array_data_float16(a) orelse return false);
+            const pb: [*]const u16 = @ptrCast(mlx.mlx_array_data_float16(b) orelse return false);
+            return std.mem.eql(u16, pa[0..elems], pb[0..elems]);
+        },
+        .float32 => {
+            const pa: [*]const u32 = @ptrCast(mlx.mlx_array_data_float32(a) orelse return false);
+            const pb: [*]const u32 = @ptrCast(mlx.mlx_array_data_float32(b) orelse return false);
+            return std.mem.eql(u32, pa[0..elems], pb[0..elems]);
+        },
+        else => return false,
+    }
+}
+
+fn probeAndRecordHcD8Variant(
+    s: mlx.mlx_stream,
+    hidden: c_int,
+    r: c_int,
+    gs: c_int,
+    inj: c_int,
+    dtype: mlx.mlx_dtype,
+    rows_per: c_int,
+    known_caps: ?HcD8PsoCaps,
+    test_cache_path: ?[]const u8,
+) !HcD8Variant {
+    if (!mlx.engine.isStream(s) or hc_d8_plan_api.planned() or hc_d8_stock.noting != null or hc_d8_core.sealed or hc_d8_core.dryOn() or hc_d8_core.dryNoPipeline()) {
+        return hc_d8_pick.staticFallback(known_caps);
+    }
+    const caps_now = known_caps orelse (queryHcD8CoolerPsoCaps(hidden, r, gs, inj, dtype, rows_per, rows_per, true) catch null);
+    if (caps_now) |c| {
+        if (c.full >= c.nu) return .unroll_full;
+    }
+    _ = @atomicRmw(usize, &hc_d8_live_probes, .Add, 1, .monotonic);
+    const a = std.heap.c_allocator;
+    const K: c_int = 4 * hidden;
+    const k_by_p: c_int = @divExact(K, 4);
+    const k_by_gs: c_int = @divExact(K, gs);
+    const nip_blks: c_int = @divExact(hidden, 32);
+    const act_elems: usize = @intCast(rows_per * r);
+    const ipart_elems: usize = @intCast(if (inj == 1) rows_per * nip_blks * 4 else 1);
+
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    const makeDetermHalf = struct {
+        fn f(alloc: std.mem.Allocator, st: mlx.mlx_stream, dt: mlx.mlx_dtype, shape: []const c_int, seed: u64, scale: f32) !mlx.mlx_array {
+            var prng = std.Random.DefaultPrng.init(seed);
+            const rnd = prng.random();
+            var n: usize = 1;
+            for (shape) |d| n *= @intCast(d);
+            const host = try alloc.alloc(f32, n);
+            defer alloc.free(host);
+            for (host) |*v| v.* = (rnd.float(f32) - 0.5) * scale;
+            const f_arr = try mlx.newData(host.ptr, shape, .float32);
+            defer _ = mlx.mlx_array_free(f_arr);
+            var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_astype(&out, f_arr, dt, st));
+            try mlx.check(mlx.mlx_array_eval(out));
+            return out;
+        }
+    }.f;
+
+    const xn = try makeDetermHalf(a, s, dtype, &.{rows_per * K}, 0x4843_d801 ^ @as(u64, @intCast(rows_per)), 1.0);
+    defer _ = mlx.mlx_array_free(xn);
+    const dw_n: usize = @intCast(r * k_by_p);
+    const dw_host = try a.alloc(u32, dw_n);
+    defer a.free(dw_host);
+    {
+        var prng = std.Random.DefaultPrng.init(0x4843_d802);
+        const rnd = prng.random();
+        for (dw_host) |*w| w.* = rnd.int(u32);
+    }
+    const dw = try mlx.newData(dw_host.ptr, &[_]c_int{ r, k_by_p }, .uint32);
+    defer _ = mlx.mlx_array_free(dw);
+    try mlx.check(mlx.mlx_array_eval(dw));
+
+    const ds = try makeDetermHalf(a, s, dtype, &.{ r, k_by_gs }, 0x4843_d803, 0.125);
+    defer _ = mlx.mlx_array_free(ds);
+    const db = try makeDetermHalf(a, s, dtype, &.{ r, k_by_gs }, 0x4843_d804, 0.125);
+    defer _ = mlx.mlx_array_free(db);
+    const iw = try makeDetermHalf(a, s, dtype, &.{ if (inj == 1) K else 4, 4 }, 0x4843_d805, 0.25);
+    defer _ = mlx.mlx_array_free(iw);
+
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    const act_shape = [_]c_int{rows_per * r};
+    const ipart_shape = [_]c_int{@intCast(ipart_elems)};
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &act_shape, 1, dtype));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &ipart_shape, 1, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 128, r, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dtype));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "GS", gs));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "H", hidden));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "R", r));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "INJ", inj));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ROWS", rows_per));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NROWS", rows_per));
+
+    const k_full = try getHcFused8DKernel(.unroll_full);
+    const k_nu = try getHcFused8DKernel(.unroll_disable);
+    const ins = [_]mlx.mlx_array{ xn, dw, ds, db, iw };
+
+    const runOnce = struct {
+        fn f(st: mlx.mlx_stream, kern: mlx.mlx_fast_metal_kernel, c: mlx.mlx_fast_metal_kernel_config, inputs: []const mlx.mlx_array) !struct { act: mlx.mlx_array, ipart: mlx.mlx_array } {
+            const vec = mlx.mlx_vector_array_new_data(inputs.ptr, inputs.len);
+            defer _ = mlx.mlx_vector_array_free(vec);
+            var res = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(res);
+            try mlx.check(mlx.mlx_fast_metal_kernel_apply(&res, kern, vec, c, st));
+            var act = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(act);
+            try mlx.check(mlx.mlx_vector_array_get(&act, res, 0));
+            var ipart = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(ipart);
+            try mlx.check(mlx.mlx_vector_array_get(&ipart, res, 1));
+            return .{ .act = act, .ipart = ipart };
+        }
+    }.f;
+
+    // 1. Bit-exactness gate on both output buffers (`act` and `ipart`).
+    const ref_out = try runOnce(s, k_full, cfg, &ins);
+    defer {
+        _ = mlx.mlx_array_free(ref_out.act);
+        _ = mlx.mlx_array_free(ref_out.ipart);
+    }
+    const nu_out = try runOnce(s, k_nu, cfg, &ins);
+    defer {
+        _ = mlx.mlx_array_free(nu_out.act);
+        _ = mlx.mlx_array_free(nu_out.ipart);
+    }
+    const act_ok = try hcD8ArrayBytesEqual(ref_out.act, nu_out.act, dtype, act_elems);
+    const ipart_ok = if (inj == 1) try hcD8ArrayBytesEqual(ref_out.ipart, nu_out.ipart, .float32, ipart_elems) else true;
+    if (!act_ok or !ipart_ok) return .unroll_full;
+
+    // 2. Paired ABBA timing (3 rounds, 4 dispatches per sample, median per arm).
+    const timeSample = struct {
+        fn f(st: mlx.mlx_stream, kern: mlx.mlx_fast_metal_kernel, c: mlx.mlx_fast_metal_kernel_config, inputs: []const mlx.mlx_array) !u64 {
+            const t0 = hc_d8_core.nowNs();
+            var last: mlx.mlx_array = .{ .ctx = null };
+            defer if (last.ctx != null) {
+                _ = mlx.mlx_array_free(last);
+            };
+            for (0..4) |_| {
+                const o = try runOnce(st, kern, c, inputs);
+                _ = mlx.mlx_array_free(o.ipart);
+                if (last.ctx != null) _ = mlx.mlx_array_free(last);
+                last = o.act;
+            }
+            try mlx.check(mlx.mlx_array_eval(last));
+            return (hc_d8_core.nowNs() - t0) / 4;
+        }
+    }.f;
+
+    // Warm GPU clocks before timed paired ABBA rounds.
+    _ = try timeSample(s, k_full, cfg, &ins);
+    _ = try timeSample(s, k_nu, cfg, &ins);
+
+    var samples_full: [6]u64 = undefined;
+    var samples_nu: [6]u64 = undefined;
+    for (0..3) |round| {
+        samples_full[round * 2 + 0] = try timeSample(s, k_full, cfg, &ins);
+        samples_nu[round * 2 + 0] = try timeSample(s, k_nu, cfg, &ins);
+        samples_nu[round * 2 + 1] = try timeSample(s, k_nu, cfg, &ins);
+        samples_full[round * 2 + 1] = try timeSample(s, k_full, cfg, &ins);
+    }
+    std.mem.sort(u64, &samples_full, {}, std.sort.asc(u64));
+    std.mem.sort(u64, &samples_nu, {}, std.sort.asc(u64));
+    const med_full = (samples_full[2] + samples_full[3]) / 2;
+    const med_nu = (samples_nu[2] + samples_nu[3]) / 2;
+    const winner = hc_d8_pick.decideWinner(med_full, med_nu);
+
+    // 3. Persist to user/test pick.json when a cache path is active and PSO caps are known.
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (hc_d8_pick.resolveUserCachePath(&path_buf, test_cache_path)) |cache_path| {
+        if (caps_now) |c| {
+            if (hc_d8_metal.rawRegistryId()) |reg_id| {
+                var id_buf: [128]u8 = undefined;
+                if (formatHcD8PickId(&id_buf, hidden, r, gs, inj, dtype, rows_per)) |id_str| {
+                    hc_d8_pick.recordPickToCache(cache_path, id_str, reg_id, hc_d8_device.current().generation, hcD8EngineDigest(), winner, c.full, c.nu, med_full, med_nu);
+                } else |_| {}
+            }
+        }
+    }
+    return winner;
+}
+
+fn chooseHcFused8DVariantImpl(
+    s: mlx.mlx_stream,
+    hidden: c_int,
+    r: c_int,
+    gs: c_int,
+    inj: c_int,
+    dtype: mlx.mlx_dtype,
+    rows_per: c_int,
+    allow_live_probe: bool,
+) !HcD8Variant {
+    if (rows_per <= 1 or !hcFused8Eligible(4, hidden, r, 8, gs)) return .unroll_full;
+
+    const pkey = HcD8PickKey{
+        .cooler = mlx.engine.isStream(s),
+        .h = hidden,
+        .r = r,
+        .gs = gs,
+        .inj = inj,
+        .dtype = dtype,
+        .rows_per = rows_per,
+    };
+    const test_cache_path, const use_shipped_in_test = blk_snap: {
+        _ = std.c.pthread_mutex_lock(&hc_d8_mu);
+        defer _ = std.c.pthread_mutex_unlock(&hc_d8_mu);
+        if (hc_d8_forced_variant) |forced| return forced;
+        for (hc_d8_picks) |entry_opt| {
+            if (entry_opt) |entry| {
+                if (std.meta.eql(entry.key, pkey) and (entry.authoritative or !allow_live_probe)) {
+                    return entry.variant;
+                }
+            }
+        }
+        break :blk_snap .{ hc_d8_test_cache_path, hc_d8_use_shipped_in_test };
+    };
+
+    var caps: ?HcD8PsoCaps = null;
+    var authoritative = true;
+    const chosen: HcD8Variant = if (readHcD8Pick(s, hidden, r, gs, inj, dtype, rows_per, test_cache_path, use_shipped_in_test, &caps)) |cached| blk_cached: {
+        if (pkey.cooler and caps == null) {
+            if (hc_d8_core.sealed or hc_d8_core.dryNoPipeline() or hc_d8_stock.noting != null) return cached;
+            authoritative = false;
+        }
+        break :blk_cached cached;
+    } else if (caps != null and caps.?.full >= caps.?.nu)
+        .unroll_full
+    else if (!allow_live_probe) blk_static: {
+        const fb = hc_d8_pick.staticFallback(caps);
+        if (hc_d8_core.sealed or hc_d8_core.dryNoPipeline() or hc_d8_stock.noting != null) return fb;
+        authoritative = false;
+        break :blk_static fb;
+    } else blk_probe: {
+        if (!mlx.engine.isStream(s) or hc_d8_plan_api.planned() or hc_d8_stock.noting != null or hc_d8_core.sealed or hc_d8_core.dryOn() or hc_d8_core.dryNoPipeline()) {
+            return hc_d8_pick.staticFallback(caps);
+        }
+        break :blk_probe try probeAndRecordHcD8Variant(s, hidden, r, gs, inj, dtype, rows_per, caps, test_cache_path);
+    };
+
+    {
+        _ = std.c.pthread_mutex_lock(&hc_d8_mu);
+        defer _ = std.c.pthread_mutex_unlock(&hc_d8_mu);
+        if (hc_d8_forced_variant) |forced| return forced;
+        for (&hc_d8_picks) |*slot| {
+            if (slot.*) |*existing| {
+                if (std.meta.eql(existing.key, pkey)) {
+                    if (!authoritative and existing.authoritative) return existing.variant;
+                    const changed = existing.variant != chosen;
+                    existing.variant = chosen;
+                    existing.authoritative = authoritative;
+                    if (changed) clearHcFusedSlotsLocked();
+                    return chosen;
+                }
+            }
+        }
+        var stored = false;
+        for (&hc_d8_picks) |*slot| {
+            if (slot.* == null) {
+                slot.* = .{ .key = pkey, .variant = chosen, .authoritative = authoritative };
+                stored = true;
+                break;
+            }
+        }
+        if (!stored) {
+            hc_d8_picks[hc_d8_pick_cursor % hc_d8_max_pick_slots] = .{ .key = pkey, .variant = chosen, .authoritative = authoritative };
+            hc_d8_pick_cursor +%= 1;
+        }
+    }
+    return chosen;
+}
+
+pub fn chooseHcFused8DVariant(
+    s: mlx.mlx_stream,
+    hidden: c_int,
+    r: c_int,
+    gs: c_int,
+    inj: c_int,
+    dtype: mlx.mlx_dtype,
+    rows_per: c_int,
+) !HcD8Variant {
+    return chooseHcFused8DVariantImpl(s, hidden, r, gs, inj, dtype, rows_per, true);
+}
+
+const HcD8SettleShape = struct {
+    r: c_int,
+    gs: c_int,
+    dt: mlx.mlx_dtype,
+    inj: c_int,
+};
+
+fn collectHcD8SettleShape(
+    xfm: *const Trunk,
+    hc: c_int,
+    hidden: c_int,
+    hw: *const HcWeights,
+    shapes: *[16]HcD8SettleShape,
+    n_shapes: *usize,
+) void {
+    if (hw.down_w.ctx == null or hw.up_w.ctx == null or hw.norm_w.ctx == null or hw.down_s.ctx == null or hw.down_b.ctx == null or hw.up_s.ctx == null or hw.up_b.ctx == null) return;
+    if (hw.inject != .absent and hw.inject_flat.ctx == null) return;
+    const dsh = mlx.getShape(hw.down_w);
+    if (dsh.len != 2) return;
+    const r: c_int = dsh[0];
+    const dqp = fusedQuant(xfm, hw) orelse return;
+    const gs: c_int = @intCast(dqp.group_size);
+    if (!hcFused8Eligible(hc, hidden, r, dqp.bits, gs)) return;
+    const norm_dt = mlx.mlx_array_dtype(hw.norm_w);
+    if (norm_dt != .bfloat16 and norm_dt != .float16) return;
+    const item: HcD8SettleShape = .{
+        .r = r,
+        .gs = gs,
+        .dt = norm_dt,
+        .inj = @intFromBool(hw.inject_flat.ctx != null),
+    };
+    for (shapes[0..n_shapes.*]) |existing| {
+        if (std.meta.eql(existing, item)) return;
+    }
+    if (n_shapes.* < shapes.len) {
+        shapes[n_shapes.*] = item;
+        n_shapes.* += 1;
+    }
+}
+
+/// Settles per-device `sushi_hc_read_d8` vs `sushi_hc_read_d8_nu` across group widths `2..8`
+/// before D97 plan recording / envelope restore so dry pipeline discovery and sealed live
+/// execution always choose the identical pre-warmed Cooler pipeline (`latePipelines() == 0`).
+pub fn settleHcFused8D(xfm: *Trunk) !void {
+    if (!mlx.streamIsGpu(xfm.s) or !mlx.engine.isStream(xfm.s)) return;
+    const hc: c_int = @intCast(xfm.config.hc_count);
+    const hidden: c_int = @intCast(xfm.config.hidden_size);
+
+    var shapes: [16]HcD8SettleShape = undefined;
+    var n_shapes: usize = 0;
+    if (xfm.moe_layers) |layers| {
+        for (layers) |*lw| {
+            if (lw.hc_attn) |*hw| collectHcD8SettleShape(xfm, hc, hidden, hw, &shapes, &n_shapes);
+            if (lw.hc_mlp) |*hw| collectHcD8SettleShape(xfm, hc, hidden, hw, &shapes, &n_shapes);
+        }
+    }
+    if (xfm.arch_state.qwen4.mixer) |*mx| {
+        collectHcD8SettleShape(xfm, hc, hidden, mx, &shapes, &n_shapes);
+    }
+    if (xfm.arch_state.qwen4.mtp) |*mtp| {
+        if (mtp.layer.hc_attn) |*hw| collectHcD8SettleShape(xfm, hc, hidden, hw, &shapes, &n_shapes);
+        if (mtp.layer.hc_mlp) |*hw| collectHcD8SettleShape(xfm, hc, hidden, hw, &shapes, &n_shapes);
+        collectHcD8SettleShape(xfm, hc, hidden, &mtp.mixer, &shapes, &n_shapes);
+    }
+
+    for (shapes[0..n_shapes]) |sh| {
+        var chosen_by_rp: [HC_ROW_GROUP + 1]HcD8Variant = @splat(.unroll_full);
+        var rows_per: c_int = 2;
+        while (rows_per <= HC_ROW_GROUP) : (rows_per += 1) {
+            chosen_by_rp[@intCast(rows_per)] = try chooseHcFused8DVariant(xfm.s, hidden, sh.r, sh.gs, sh.inj, sh.dt, rows_per);
+        }
+        var nrows: c_int = 2;
+        while (nrows <= HC_FUSED_MAX_ROWS) : (nrows += 1) {
+            const groups = @divTrunc(nrows + HC_ROW_GROUP - 1, HC_ROW_GROUP);
+            const rp = @divTrunc(nrows + groups - 1, groups);
+            try warmHcD8CoolerPso(chosen_by_rp[@intCast(rp)], hidden, sh.r, sh.gs, sh.inj, sh.dt, rp, nrows);
+        }
+    }
+}
 
 /// Config sets built, for the slot test.
 pub var hc_fused_cfg_builds: usize = 0;
@@ -2468,16 +3174,50 @@ pub fn hcReadFused(
         if (ish.len != 2 or ish[0] != K or ish[1] != hc) return null;
     }
 
+    const is_cooler = mlx.engine.isStream(s);
+    const side: u1 = @intFromBool(is_cooler);
     const fast8 = hcFused8Eligible(hc, hidden, R, bits, gsi);
-    const key = HcFusedKey{ .hc = hc, .h = hidden, .r = R, .inj = inj, .wr = wr, .bits = bits, .gs = group_size, .dtype = xd, .rows = rows };
-    const slot = &hc_fused_slots[@intCast(rows)][@intCast(inj)][@intCast(wr)];
-    if (slot.* == null or !std.meta.eql(slot.*.?.key, key)) {
-        if (slot.*) |old| for (old.cfgs) |cfg| {
-            if (cfg.ctx != null) _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-        };
-        slot.* = null;
-        const groups = @divTrunc(rows + HC_ROW_GROUP - 1, HC_ROW_GROUP);
-        const rows_per = @divTrunc(rows + groups - 1, groups);
+    const key = HcFusedKey{ .cooler = is_cooler, .hc = hc, .h = hidden, .r = R, .inj = inj, .wr = wr, .bits = bits, .gs = group_size, .dtype = xd, .rows = rows };
+    const groups = @divTrunc(rows + HC_ROW_GROUP - 1, HC_ROW_GROUP);
+    const rows_per = @divTrunc(rows + groups - 1, groups);
+    const slot = &hc_fused_slots[side][@intCast(rows)][@intCast(inj)][@intCast(wr)];
+    const active_slot: HcFusedSlot = blk_slot: {
+        {
+            _ = std.c.pthread_mutex_lock(&hc_d8_mu);
+            defer _ = std.c.pthread_mutex_unlock(&hc_d8_mu);
+            if (slot.*) |existing| {
+                if (std.meta.eql(existing.key, key)) break :blk_slot existing;
+            }
+        }
+        var d8_variant: HcD8Variant = if (fast8)
+            try chooseHcFused8DVariantImpl(s, hidden, R, gsi, inj, xd, rows_per, false)
+        else
+            .unroll_full;
+
+        _ = std.c.pthread_mutex_lock(&hc_d8_mu);
+        defer _ = std.c.pthread_mutex_unlock(&hc_d8_mu);
+        if (fast8 and rows_per > 1) {
+            if (hc_d8_forced_variant) |forced| {
+                d8_variant = forced;
+            } else {
+                const pkey = HcD8PickKey{ .cooler = is_cooler, .h = hidden, .r = R, .gs = gsi, .inj = inj, .dtype = xd, .rows_per = rows_per };
+                for (hc_d8_picks) |entry_opt| {
+                    if (entry_opt) |entry| {
+                        if (std.meta.eql(entry.key, pkey)) {
+                            d8_variant = entry.variant;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (slot.*) |existing| {
+            if (std.meta.eql(existing.key, key)) break :blk_slot existing;
+            for (existing.cfgs) |cfg| {
+                if (cfg.ctx != null) _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+            }
+            slot.* = null;
+        }
         const k_shape = [_]c_int{rows * K};
         const hc_shape = [_]c_int{rows * hc};
         const xs_shape = [_]c_int{if (wr == 1) rows * K else 1};
@@ -2526,7 +3266,7 @@ pub fn hcReadFused(
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "ROWS", rows_per));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "NROWS", rows));
 
-            slot.* = .{ .key = key, .cfgs = .{ cn, cd, cu } };
+            slot.* = .{ .key = key, .cfgs = .{ cn, cd, cu }, .d8_variant = d8_variant };
         } else {
             const cn = mlx.mlx_fast_metal_kernel_config_new();
             errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cn);
@@ -2571,9 +3311,9 @@ pub fn hcReadFused(
             slot.* = .{ .key = key, .cfgs = .{ cn, cd, cu } };
         }
         hc_fused_cfg_builds += 1;
-    }
-    const cfgs = slot.*.?.cfgs;
-    const side: u1 = @intFromBool(mlx.engine.isStream(s));
+        break :blk_slot slot.*.?;
+    };
+    const cfgs = active_slot.cfgs;
     const eps_arr = hc_fused_eps.get(side, eps) orelse blk: {
         const scope = mlx.engine.enter(s);
         defer scope.end();
@@ -2635,7 +3375,7 @@ pub fn hcReadFused(
             stream_out = shaped;
         }
         var d_out: [2]mlx.mlx_array = undefined;
-        try applyK(s, try getHcFused8Kernel(1), cfgs[1], &.{ xn, dw, ds, db, iw_in }, 2, &d_out);
+        try applyK(s, try getHcFused8DKernel(active_slot.d8_variant), cfgs[1], &.{ xn, dw, ds, db, iw_in }, 2, &d_out);
         const act = d_out[0];
         defer _ = mlx.mlx_array_free(act);
         const ipart = d_out[1];
@@ -5191,4 +5931,190 @@ test "pleForward preserves LoopLayerExtra on a looped PLE layer without ple_fixe
     try testing.expect(le_after.extra_ssm[0].initialized);
     try testing.expect(le_after.extra_ssm[0].conv_state.ctx != null);
     try testing.expect(entry.aux_state.ctx != null);
+}
+
+test "sushi_hc_read_d8_nu: catalog registration, bit-exactness across rows and inj, and probe-and-pick contract" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    const allocator = testing.allocator;
+
+    // 1. Catalog resolution & Cooler PSO reflection for both d8 variants.
+    const d8_in = [_]hc_d8_catalog.RuntimeInput{
+        .{ .name = "xn_in", .dtype = .bfloat16 },
+        .{ .name = "dw_q", .dtype = .uint32 },
+        .{ .name = "dw_s", .dtype = .bfloat16 },
+        .{ .name = "dw_b", .dtype = .bfloat16 },
+        .{ .name = "iw", .dtype = .bfloat16 },
+    };
+    const d8_out = [_]hc_d8_catalog.Dtype{ .bfloat16, .float32 };
+    const targs8 = [_]hc_d8_catalog.RuntimeTarg{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "GS", .value = .{ .int = 64 } },
+        .{ .name = "H", .value = .{ .int = 2048 } },
+        .{ .name = "R", .value = .{ .int = 256 } },
+        .{ .name = "INJ", .value = .{ .int = 1 } },
+        .{ .name = "ROWS", .value = .{ .int = 8 } },
+        .{ .name = "NROWS", .value = .{ .int = 8 } },
+    };
+    var res_full: hc_d8_catalog.Resolved = .{};
+    var res_nu: hc_d8_catalog.Resolved = .{};
+    try testing.expect(hc_d8_catalog.resolve("sushi_hc_read_d8", &d8_in, &d8_out, &targs8, &res_full));
+    try testing.expect(hc_d8_catalog.resolve("sushi_hc_read_d8_nu", &d8_in, &d8_out, &targs8, &res_nu));
+
+    var ints_full: [hc_d8_catalog.max_fc_ints]hc_d8_metal.IntConstant = undefined;
+    for (res_full.intSlice(), 0..) |ci, i| ints_full[i] = .{ .index = ci.index, .value = ci.value };
+    const p_full = try hc_d8_stock.kernelConstantsMade(res_full.fnName(), res_full.hashKey(), &.{}, ints_full[0..res_full.n_ints]);
+
+    var ints_nu: [hc_d8_catalog.max_fc_ints]hc_d8_metal.IntConstant = undefined;
+    for (res_nu.intSlice(), 0..) |ci, i| ints_nu[i] = .{ .index = ci.index, .value = ci.value };
+    const p_nu = try hc_d8_stock.kernelConstantsMade(res_nu.fnName(), res_nu.hashKey(), &.{}, ints_nu[0..res_nu.n_ints]);
+    try testing.expect(p_nu.max_threads >= p_full.max_threads);
+    if (p_full.max_threads == 384) try testing.expect(p_nu.max_threads >= 640);
+
+    // 2. No-guess JSON pick contract: malformed, foreign device, and mismatched PSO caps all return null.
+    const dev = try hc_d8_metal.device();
+    const reg_id = hcD8DeviceRegistryId(dev);
+    const gen = hc_d8_device.current().generation;
+    for ([_][]const u8{
+        "[]",
+        "{\"picks\":[]}",
+        "{\"picks\":{\"k\":{\"id\":\"sushi_hc_read_d8.rows8\",\"winner\":123}}}",
+        "{\"picks\":{\"k\":{\"id\":\"sushi_hc_read_d8.rows8\",\"winner\":\"unknown-arm\",\"identity\":{\"registry_id\":\"1\"}}}}",
+    }) |bad_json| {
+        try testing.expectEqual(@as(?HcD8Variant, null), readHcD8PickFromJson(allocator, bad_json, "sushi_hc_read_d8.rows8", reg_id, gen, p_full.max_threads, p_nu.max_threads, true));
+    }
+    const foreign_json =
+        \\{"version":1,"picks":{"foreign":{"id":"sushi_hc_read_d8.rows8","winner":"unroll-disable","identity":{"registry_id":"999999999999"},"variants":[{"label":"unroll-full","max_threads_per_tg":384},{"label":"unroll-disable","max_threads_per_tg":640}]}}}
+    ;
+    try testing.expectEqual(@as(?HcD8Variant, null), readHcD8PickFromJson(allocator, foreign_json, "sushi_hc_read_d8.rows8", reg_id, gen, p_full.max_threads, p_nu.max_threads, true));
+
+    const wrong_cap_json = try std.fmt.allocPrint(
+        allocator,
+        "{{\"version\":1,\"picks\":{{\"cap\":{{\"id\":\"sushi_hc_read_d8.rows8\",\"winner\":\"unroll-disable\",\"identity\":{{\"registry_id\":\"{d}\"}},\"variants\":[{{\"label\":\"unroll-full\",\"max_threads_per_tg\":999}},{{\"label\":\"unroll-disable\",\"max_threads_per_tg\":{d}}}]}}}}}}",
+        .{ reg_id, p_nu.max_threads },
+    );
+    defer allocator.free(wrong_cap_json);
+    try testing.expectEqual(@as(?HcD8Variant, null), readHcD8PickFromJson(allocator, wrong_cap_json, "sushi_hc_read_d8.rows8", reg_id, gen, p_full.max_threads, p_nu.max_threads, true));
+
+    const match_json = try std.fmt.allocPrint(
+        allocator,
+        "{{\"version\":1,\"picks\":{{\"hit\":{{\"id\":\"sushi_hc_read_d8.rows8\",\"winner\":\"unroll-disable\",\"identity\":{{\"registry_id\":\"{d}\"}},\"variants\":[{{\"label\":\"unroll-full\",\"max_threads_per_tg\":{d}}},{{\"label\":\"unroll-disable\",\"max_threads_per_tg\":{d}}}]}}}}}}",
+        .{ reg_id, p_full.max_threads, p_nu.max_threads },
+    );
+    defer allocator.free(match_json);
+    try testing.expectEqual(@as(?HcD8Variant, .unroll_disable), readHcD8PickFromJson(allocator, match_json, "sushi_hc_read_d8.rows8", reg_id, gen, p_full.max_threads, p_nu.max_threads, true));
+
+    // 3. Bit-exactness between unroll-full and unroll-disable on Sushi Cooler across ROWS and INJ.
+    const gpu = mlx.gpuStream();
+    const eng = mlx.engine.stream();
+    var prng = std.Random.DefaultPrng.init(0x51a8_d808);
+    const rnd = prng.random();
+    const H: c_int = 2048;
+    const R: c_int = 256;
+    const HC: c_int = 4;
+    const K: c_int = HC * H;
+    const gs: u32 = 64;
+
+    const makeRandBf16 = struct {
+        fn f(a: std.mem.Allocator, r: std.Random, st: mlx.mlx_stream, shape: []const c_int, scale: f32) !mlx.mlx_array {
+            var n: usize = 1;
+            for (shape) |d| n *= @intCast(d);
+            const buf = try a.alloc(f32, n);
+            defer a.free(buf);
+            for (buf) |*v| v.* = (r.float(f32) - 0.5) * scale;
+            const a32 = mlx.mlx_array_new_data(buf.ptr, shape.ptr, @intCast(shape.len), .float32);
+            defer _ = mlx.mlx_array_free(a32);
+            var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_astype(&out, a32, .bfloat16, st));
+            return out;
+        }
+    }.f;
+
+    const nw = try makeRandBf16(allocator, rnd, gpu, &.{ HC, H }, 0.5);
+    defer _ = mlx.mlx_array_free(nw);
+    const iw = try makeRandBf16(allocator, rnd, gpu, &.{ K, HC }, 0.25);
+    defer _ = mlx.mlx_array_free(iw);
+    const dw_elems: usize = @intCast(R * @divExact(K, 4));
+    const dw_host = try allocator.alloc(u32, dw_elems);
+    defer allocator.free(dw_host);
+    for (dw_host) |*w| w.* = rnd.int(u32);
+    const dw = mlx.mlx_array_new_data(dw_host.ptr, &[_]c_int{ R, @divExact(K, 4) }, 2, .uint32);
+    defer _ = mlx.mlx_array_free(dw);
+    const ds = try makeRandBf16(allocator, rnd, gpu, &.{ R, @divExact(K, 64) }, 0.125);
+    defer _ = mlx.mlx_array_free(ds);
+    const db = try makeRandBf16(allocator, rnd, gpu, &.{ R, @divExact(K, 64) }, 0.125);
+    defer _ = mlx.mlx_array_free(db);
+    const uw_elems: usize = @intCast(K * @divExact(R, 4));
+    const uw_host = try allocator.alloc(u32, uw_elems);
+    defer allocator.free(uw_host);
+    for (uw_host) |*w| w.* = rnd.int(u32);
+    const uw = mlx.mlx_array_new_data(uw_host.ptr, &[_]c_int{ K, @divExact(R, 4) }, 2, .uint32);
+    defer _ = mlx.mlx_array_free(uw);
+    const us = try makeRandBf16(allocator, rnd, gpu, &.{ K, @divExact(R, 64) }, 0.125);
+    defer _ = mlx.mlx_array_free(us);
+    const ub = try makeRandBf16(allocator, rnd, gpu, &.{ K, @divExact(R, 64) }, 0.125);
+    defer _ = mlx.mlx_array_free(ub);
+    for ([_]mlx.mlx_array{ nw, iw, dw, ds, db, uw, us, ub }) |arr| try mlx.check(mlx.mlx_array_eval(arr));
+
+    defer resetHcD8PickStateForTest();
+    for ([_]c_int{ 2, 7, 8, 9, 13 }) |rows| {
+        const x = try makeRandBf16(allocator, rnd, gpu, &.{ 1, rows, K }, 1.0);
+        defer _ = mlx.mlx_array_free(x);
+        try mlx.check(mlx.mlx_array_eval(x));
+        for ([_]bool{ true, false }) |with_inj| {
+            const iw_arg: mlx.mlx_array = if (with_inj) iw else .{ .ctx = null };
+            const scope = mlx.engine.enter(eng);
+            defer scope.end();
+
+            forceHcD8VariantForTest(.unroll_full);
+            const out_full = (try hcReadFused(eng, x, 1, rows, nw, dw, ds, db, uw, us, ub, iw_arg, 1e-6, HC, H, 8, gs, null)) orelse return error.HcFusedDeclined;
+            defer {
+                _ = mlx.mlx_array_free(out_full.mixed);
+                if (out_full.inj.ctx != null) _ = mlx.mlx_array_free(out_full.inj);
+            }
+
+            forceHcD8VariantForTest(.unroll_disable);
+            const out_nu = (try hcReadFused(eng, x, 1, rows, nw, dw, ds, db, uw, us, ub, iw_arg, 1e-6, HC, H, 8, gs, null)) orelse return error.HcFusedDeclined;
+            defer {
+                _ = mlx.mlx_array_free(out_nu.mixed);
+                if (out_nu.inj.ctx != null) _ = mlx.mlx_array_free(out_nu.inj);
+            }
+
+            try testing.expect(try hcD8ArrayBytesEqual(out_full.mixed, out_nu.mixed, .bfloat16, @intCast(rows * H)));
+            if (with_inj) try testing.expect(try hcD8ArrayBytesEqual(out_full.inj, out_nu.inj, .bfloat16, @intCast(rows * HC)));
+        }
+    }
+
+    // 4. Cold-cache probe-and-record writes a valid pick entry and hits cache on subsequent settle.
+    resetHcD8PickStateForTest();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_root = tmp_buf[0..try tmp.dir.realPath(testing.io, &tmp_buf)];
+    const cache_file = try std.fs.path.join(allocator, &.{ tmp_root, "pick.json" });
+    defer allocator.free(cache_file);
+
+    setHcD8TestCacheForTest(cache_file, false);
+    defer resetHcD8PickStateForTest();
+    const chosen1 = blk_probe: {
+        const scope = mlx.engine.enter(eng);
+        defer scope.end();
+        break :blk_probe try chooseHcFused8DVariant(eng, H, R, 64, 1, .bfloat16, 7);
+    };
+    const probes_after_first = @atomicLoad(usize, &hc_d8_live_probes, .monotonic);
+    const want_probes: usize = if (p_nu.max_threads > p_full.max_threads) 1 else 0;
+    try testing.expectEqual(want_probes, probes_after_first);
+
+    // Clear in-memory slots only: second lookup must hit the written pick.json without re-probing.
+    clearHcD8MemorySlotsForTest();
+    const chosen2 = blk_cached: {
+        const scope = mlx.engine.enter(eng);
+        defer scope.end();
+        break :blk_cached try chooseHcFused8DVariant(eng, H, R, 64, 1, .bfloat16, 7);
+    };
+    try testing.expectEqual(chosen1, chosen2);
+    try testing.expectEqual(probes_after_first, @atomicLoad(usize, &hc_d8_live_probes, .monotonic));
 }

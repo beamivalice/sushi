@@ -246,7 +246,12 @@ fn rawDevice() id {
     defer _ = std.c.pthread_mutex_unlock(&raw_device_mu);
     if (raw_device_cached.load(.monotonic)) |raw| return raw;
     const raw = MTLCreateSystemDefaultDevice() orelse return null;
-    if (!verifyObjcMethod(raw, sel("currentAllocatedSize"), "Q@:", false)) return null;
+    if (!verifyObjcMethod(raw, sel("currentAllocatedSize"), "Q@:", false) or
+        !verifyObjcMethod(raw, sel("registryID"), "Q@:", false))
+    {
+        send(void, raw, "release", .{});
+        return null;
+    }
     raw_device_cached.store(raw, .release);
     return raw;
 }
@@ -257,6 +262,12 @@ fn rawDevice() id {
 pub fn allocatedBytes() u64 {
     const raw = rawDevice() orelse return 0;
     return send(usize, raw, "currentAllocatedSize", .{});
+}
+
+/// IOKit `MTLDevice.registryID` queried via `rawDevice()` without initializing Cooler's queue or residency sets.
+pub fn rawRegistryId() ?u64 {
+    const raw = rawDevice() orelse return null;
+    return send(u64, raw, "registryID", .{});
 }
 
 var shared_mu: std.c.pthread_mutex_t = .{};
@@ -347,6 +358,8 @@ pub fn touchesCount() u64 {
 
 fn addSet(dev: *const Device, kind: Kind) ?u8 {
     if (n_sets == max_sets) return null;
+    const pool = objc_autoreleasePoolPush();
+    defer objc_autoreleasePoolPop(pool);
     var ns_error: id = null;
     const descriptor = send(id, send(id, objc_getClass("MTLResidencySetDescriptor"), "alloc", .{}), "init", .{});
     defer send(void, descriptor, "release", .{});
@@ -1259,6 +1272,7 @@ pub const Device = struct {
     fn checkAbi(raw: id) Error!void {
         const dev_methods = .{
             .{ "name", "@@:" },
+            .{ "registryID", "Q@:" },
             .{ "currentAllocatedSize", "Q@:" },
             .{ "recommendedMaxWorkingSetSize", "Q@:" },
             .{ "newCommandQueueWithMaxCommandBufferCount:", "@@:Q" },
@@ -1323,6 +1337,11 @@ pub const Device = struct {
     /// What Metal has allocated for this process on the device: every buffer, heap and resource, MLX's included.
     pub fn currentAllocatedSize(dev: *const Device) usize {
         return send(usize, dev.raw, "currentAllocatedSize", .{});
+    }
+
+    /// The IOKit registry identifier (`MTLDevice.registryID`) for per-device variant caches.
+    pub fn registryId(dev: *const Device) u64 {
+        return send(u64, dev.raw, "registryID", .{});
     }
 
     /// The compiled library at `path` (a `.metallib`).
@@ -2239,6 +2258,8 @@ pub const Committed = struct {
         }
         const errored = 5;
         if (send(usize, c.cmd, "status", .{}) != errored) return false;
+        const pool = objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
         noteError(send(id, c.cmd, "error", .{}), "the command buffer failed");
         return true;
     }
@@ -2305,6 +2326,8 @@ pub const Committed = struct {
         send(void, c.cmd, "waitUntilCompleted", .{});
         const completed = 4;
         if (send(usize, c.cmd, "status", .{}) == completed) return;
+        const pool = objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
         noteError(send(id, c.cmd, "error", .{}), "the command buffer failed");
         return error.MetalCommand;
     }
@@ -2337,6 +2360,7 @@ fn loadTestLibrary(dev: *const Device) !Library {
 fn loadTestScale(dev: *const Device) !Pipeline {
     const spec = @import("tensor/metallib_spec.zig");
     const lib = try loadTestLibrary(dev);
+    defer lib.release();
     return dev.pipelineOfConstants(
         lib,
         test_scale_fn,

@@ -6,7 +6,7 @@
 //! while ANY edit to shared engine/kernel/billing/arena code or the target arch invalidates the digest.
 //!
 //! Fail-closed invariant:
-//! - Every `.zig`, `.metal`, `.h`, and `.c` file under `src/` is hashed BY DEFAULT unless it is a test/fixture
+//! - Every `.zig`, `.metal`, `.h`, `.c`, and `.json` file under `src/` is hashed BY DEFAULT unless it is a test/fixture
 //!   file or matches the explicitly audited non-engine allowlist below.
 //! - Any future engine file added under `src/` is automatically included without touching this file.
 //! - Arch folders (`src/<arch>/` containing `arch.zig`, plus `src/kernels/<arch>/`) are discovered dynamically
@@ -502,7 +502,8 @@ pub fn isSourceExtension(name: []const u8) bool {
     return std.mem.endsWith(u8, name, ".zig") or
         std.mem.endsWith(u8, name, ".metal") or
         std.mem.endsWith(u8, name, ".h") or
-        std.mem.endsWith(u8, name, ".c");
+        std.mem.endsWith(u8, name, ".c") or
+        std.mem.endsWith(u8, name, ".json");
 }
 
 pub fn isTestFile(rel_under_src: []const u8) bool {

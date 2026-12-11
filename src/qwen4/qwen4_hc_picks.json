@@ -1,0 +1,285 @@
+{
+ "version": 1,
+ "picks": {
+  "shipped_g13_rows2": {
+   "id": "sushi_hc_read_d8.rows2",
+   "winner": "unroll-full",
+   "identity": {
+    "apple_gpu_generation": 13,
+    "families": ["apple7"],
+    "max_threadgroup_memory_bytes": 32768
+   },
+   "variants": [
+    {"label": "unroll-full", "max_threads_per_tg": 640, "static_tg_bytes": 256, "median_us": 64.9},
+    {"label": "unroll-disable", "max_threads_per_tg": 704, "static_tg_bytes": 256, "median_us": 67.4}
+   ],
+   "recorded_at": 1797017376
+  },
+  "shipped_g13_rows3": {
+   "id": "sushi_hc_read_d8.rows3",
+   "winner": "unroll-full",
+   "identity": {
+    "apple_gpu_generation": 13,
+    "families": ["apple7"],
+    "max_threadgroup_memory_bytes": 32768
+   },
+   "variants": [
+    {"label": "unroll-full", "max_threads_per_tg": 512, "static_tg_bytes": 256, "median_us": 82.1},
+    {"label": "unroll-disable", "max_threads_per_tg": 640, "static_tg_bytes": 256, "median_us": 83.4}
+   ],
+   "recorded_at": 1797017376
+  },
+  "shipped_g13_rows4": {
+   "id": "sushi_hc_read_d8.rows4",
+   "winner": "unroll-disable",
+   "identity": {
+    "apple_gpu_generation": 13,
+    "families": ["apple7"],
+    "max_threadgroup_memory_bytes": 32768
+   },
+   "variants": [
+    {"label": "unroll-full", "max_threads_per_tg": 448, "static_tg_bytes": 256, "median_us": 129.1},
+    {"label": "unroll-disable", "max_threads_per_tg": 640, "static_tg_bytes": 256, "median_us": 106.9}
+   ],
+   "recorded_at": 1797017376
+  },
+  "shipped_g13_rows5": {
+   "id": "sushi_hc_read_d8.rows5",
+   "winner": "unroll-disable",
+   "identity": {
+    "apple_gpu_generation": 13,
+    "families": ["apple7"],
+    "max_threadgroup_memory_bytes": 32768
+   },
+   "variants": [
+    {"label": "unroll-full", "max_threads_per_tg": 384, "static_tg_bytes": 256, "median_us": 176.3},
+    {"label": "unroll-disable", "max_threads_per_tg": 640, "static_tg_bytes": 256, "median_us": 134.4}
+   ],
+   "recorded_at": 1797017376
+  },
+  "shipped_g13_rows6": {
+   "id": "sushi_hc_read_d8.rows6",
+   "winner": "unroll-disable",
+   "identity": {
+    "apple_gpu_generation": 13,
+    "families": ["apple7"],
+    "max_threadgroup_memory_bytes": 32768
+   },
+   "variants": [
+    {"label": "unroll-full", "max_threads_per_tg": 384, "static_tg_bytes": 256, "median_us": 220.4},
+    {"label": "unroll-disable", "max_threads_per_tg": 640, "static_tg_bytes": 256, "median_us": 142.1}
+   ],
+   "recorded_at": 1797017376
+  },
+  "shipped_g13_rows7": {
+   "id": "sushi_hc_read_d8.rows7",
+   "winner": "unroll-disable",
+   "identity": {
+    "apple_gpu_generation": 13,
+    "families": ["apple7"],
+    "max_threadgroup_memory_bytes": 32768
+   },
+   "variants": [
+    {"label": "unroll-full", "max_threads_per_tg": 384, "static_tg_bytes": 256, "median_us": 373.05},
+    {"label": "unroll-disable", "max_threads_per_tg": 640, "static_tg_bytes": 256, "median_us": 116.84}
+   ],
+   "recorded_at": 1796958651
+  },
+  "shipped_g13_rows8": {
+   "id": "sushi_hc_read_d8.rows8",
+   "winner": "unroll-disable",
+   "identity": {
+    "apple_gpu_generation": 13,
+    "families": ["apple7"],
+    "max_threadgroup_memory_bytes": 32768
+   },
+   "variants": [
+    {"label": "unroll-full", "max_threads_per_tg": 384, "static_tg_bytes": 256, "median_us": 434.84},
+    {"label": "unroll-disable", "max_threads_per_tg": 640, "static_tg_bytes": 256, "median_us": 131.06}
+   ],
+   "recorded_at": 1796956550
+  },
+  "shipped_g13_inj0_rows6": {
+   "id": "sushi_hc_read_d8.h2048_r256_gs64_inj0_bf16.rows6",
+   "winner": "unroll-disable",
+   "identity": {
+    "apple_gpu_generation": 13,
+    "families": ["apple7"],
+    "max_threadgroup_memory_bytes": 32768
+   },
+   "variants": [
+    {"label": "unroll-full", "max_threads_per_tg": 448, "static_tg_bytes": 256, "median_us": 122.0},
+    {"label": "unroll-disable", "max_threads_per_tg": 896, "static_tg_bytes": 256, "median_us": 107.4}
+   ],
+   "recorded_at": 1797017376
+  },
+  "shipped_g13_inj0_rows7": {
+   "id": "sushi_hc_read_d8.h2048_r256_gs64_inj0_bf16.rows7",
+   "winner": "unroll-disable",
+   "identity": {
+    "apple_gpu_generation": 13,
+    "families": ["apple7"],
+    "max_threadgroup_memory_bytes": 32768
+   },
+   "variants": [
+    {"label": "unroll-full", "max_threads_per_tg": 384, "static_tg_bytes": 256, "median_us": 172.8},
+    {"label": "unroll-disable", "max_threads_per_tg": 896, "static_tg_bytes": 256, "median_us": 141.8}
+   ],
+   "recorded_at": 1797017376
+  },
+  "shipped_g14_rows2": {
+   "id": "sushi_hc_read_d8.rows2",
+   "winner": "unroll-full",
+   "identity": {
+    "apple_gpu_generation": 14,
+    "families": ["apple7", "apple8"],
+    "max_threadgroup_memory_bytes": 32768
+   },
+   "variants": [
+    {"label": "unroll-full", "max_threads_per_tg": 640, "static_tg_bytes": 256, "median_us": 34.79},
+    {"label": "unroll-disable", "max_threads_per_tg": 640, "static_tg_bytes": 256, "median_us": 38.74}
+   ],
+   "recorded_at": 1796962011
+  },
+  "shipped_g14_rows3": {
+   "id": "sushi_hc_read_d8.rows3",
+   "winner": "unroll-full",
+   "identity": {
+    "apple_gpu_generation": 14,
+    "families": ["apple7", "apple8"],
+    "max_threadgroup_memory_bytes": 32768
+   },
+   "variants": [
+    {"label": "unroll-full", "max_threads_per_tg": 512, "static_tg_bytes": 256, "median_us": 45.54},
+    {"label": "unroll-disable", "max_threads_per_tg": 640, "static_tg_bytes": 256, "median_us": 51.23}
+   ],
+   "recorded_at": 1796962014
+  },
+  "shipped_g14_rows4": {
+   "id": "sushi_hc_read_d8.rows4",
+   "winner": "unroll-disable",
+   "identity": {
+    "apple_gpu_generation": 14,
+    "families": ["apple7", "apple8"],
+    "max_threadgroup_memory_bytes": 32768
+   },
+   "variants": [
+    {"label": "unroll-full", "max_threads_per_tg": 448, "static_tg_bytes": 256, "median_us": 61.47},
+    {"label": "unroll-disable", "max_threads_per_tg": 640, "static_tg_bytes": 256, "median_us": 59.24}
+   ],
+   "recorded_at": 1796962016
+  },
+  "shipped_g14_rows5": {
+   "id": "sushi_hc_read_d8.rows5",
+   "winner": "unroll-disable",
+   "identity": {
+    "apple_gpu_generation": 14,
+    "families": ["apple7", "apple8"],
+    "max_threadgroup_memory_bytes": 32768
+   },
+   "variants": [
+    {"label": "unroll-full", "max_threads_per_tg": 384, "static_tg_bytes": 256, "median_us": 78.84},
+    {"label": "unroll-disable", "max_threads_per_tg": 640, "static_tg_bytes": 256, "median_us": 73.77}
+   ],
+   "recorded_at": 1796962019
+  },
+  "shipped_g14_rows6": {
+   "id": "sushi_hc_read_d8.rows6",
+   "winner": "unroll-disable",
+   "identity": {
+    "apple_gpu_generation": 14,
+    "families": ["apple7", "apple8"],
+    "max_threadgroup_memory_bytes": 32768
+   },
+   "variants": [
+    {"label": "unroll-full", "max_threads_per_tg": 384, "static_tg_bytes": 256, "median_us": 150.37},
+    {"label": "unroll-disable", "max_threads_per_tg": 640, "static_tg_bytes": 256, "median_us": 85.22}
+   ],
+   "recorded_at": 1796962022
+  },
+  "shipped_g14_rows7": {
+   "id": "sushi_hc_read_d8.rows7",
+   "winner": "unroll-disable",
+   "identity": {
+    "apple_gpu_generation": 14,
+    "families": ["apple7", "apple8"],
+    "max_threadgroup_memory_bytes": 32768
+   },
+   "variants": [
+    {"label": "unroll-full", "max_threads_per_tg": 384, "static_tg_bytes": 256, "median_us": 243.74},
+    {"label": "unroll-disable", "max_threads_per_tg": 640, "static_tg_bytes": 256, "median_us": 96.29}
+   ],
+   "recorded_at": 1796958627
+  },
+  "shipped_g14_rows8": {
+   "id": "sushi_hc_read_d8.rows8",
+   "winner": "unroll-disable",
+   "identity": {
+    "apple_gpu_generation": 14,
+    "families": ["apple7", "apple8"],
+    "max_threadgroup_memory_bytes": 32768
+   },
+   "variants": [
+    {"label": "unroll-full", "max_threads_per_tg": 384, "static_tg_bytes": 256, "median_us": 248.62},
+    {"label": "unroll-disable", "max_threads_per_tg": 640, "static_tg_bytes": 256, "median_us": 53.12}
+   ],
+   "recorded_at": 1796955971
+  },
+  "shipped_g16_rows7": {
+   "id": "sushi_hc_read_d8.rows7",
+   "winner": "unroll-full",
+   "identity": {
+    "apple_gpu_generation": 16,
+    "families": ["apple7", "apple8", "apple9"],
+    "max_threadgroup_memory_bytes": 32768
+   },
+   "variants": [
+    {"label": "unroll-full", "max_threads_per_tg": 1024, "static_tg_bytes": 256, "median_us": 114.79},
+    {"label": "unroll-disable", "max_threads_per_tg": 1024, "static_tg_bytes": 256, "median_us": 131.19}
+   ],
+   "recorded_at": 1796958696
+  },
+  "shipped_g16_rows8": {
+   "id": "sushi_hc_read_d8.rows8",
+   "winner": "unroll-full",
+   "identity": {
+    "apple_gpu_generation": 16,
+    "families": ["apple7", "apple8", "apple9"],
+    "max_threadgroup_memory_bytes": 32768
+   },
+   "variants": [
+    {"label": "unroll-full", "max_threads_per_tg": 1024, "static_tg_bytes": 256, "median_us": 48.68},
+    {"label": "unroll-disable", "max_threads_per_tg": 1024, "static_tg_bytes": 256, "median_us": 52.08}
+   ],
+   "recorded_at": 1796958603
+  },
+  "shipped_g17_rows7": {
+   "id": "sushi_hc_read_d8.rows7",
+   "winner": "unroll-full",
+   "identity": {
+    "apple_gpu_generation": 17,
+    "families": ["apple7", "apple8", "apple9", "apple10"],
+    "max_threadgroup_memory_bytes": 32768
+   },
+   "variants": [
+    {"label": "unroll-full", "max_threads_per_tg": 1024, "static_tg_bytes": 256, "median_us": 10.66},
+    {"label": "unroll-disable", "max_threads_per_tg": 1024, "static_tg_bytes": 256, "median_us": 12.35}
+   ],
+   "recorded_at": 1796959441
+  },
+  "shipped_g17_rows8": {
+   "id": "sushi_hc_read_d8.rows8",
+   "winner": "unroll-full",
+   "identity": {
+    "apple_gpu_generation": 17,
+    "families": ["apple7", "apple8", "apple9", "apple10"],
+    "max_threadgroup_memory_bytes": 32768
+   },
+   "variants": [
+    {"label": "unroll-full", "max_threads_per_tg": 1024, "static_tg_bytes": 256, "median_us": 28.23},
+    {"label": "unroll-disable", "max_threads_per_tg": 1024, "static_tg_bytes": 256, "median_us": 75.22}
+   ],
+   "recorded_at": 1796956548
+  }
+ }
+}
