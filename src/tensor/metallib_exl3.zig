@@ -692,7 +692,7 @@ fn resolveFoldGatedOrRg(
     const kind: common.RgKind = if (mixed and std.mem.startsWith(u8, rest, "pair_prepared_")) blk: {
         rest = rest["pair_prepared_".len..];
         break :blk .pair_prepared;
-    } else if (mixed and std.mem.startsWith(u8, rest, "down_prepared_")) blk: {
+    } else if (std.mem.startsWith(u8, rest, "down_prepared_")) blk: {
         rest = rest["down_prepared_".len..];
         break :blk .down_prepared;
     } else if (mixed and std.mem.startsWith(u8, rest, "pair_split_")) blk: {
@@ -821,10 +821,11 @@ pub fn resolveFoldTyped(
         if (!q.tr_simd and common.findIntTarg(targs, "S_UNR") != 2) return false;
         if (common.findIntTarg(targs, "S_GROUPS") != 1 or common.findIntTarg(targs, "S_FOLD") != 0) return false;
         const s_idim = common.findIntTarg(targs, "S_IDIM") orelse return false;
+        const s_odim = common.findIntTarg(targs, "S_ODIM") orelse return false;
         const s_nsplit = common.findIntTarg(targs, "S_NSPLIT") orelse return false;
-        if (s_idim <= 0 or s_nsplit <= 0 or @rem(@as(i64, s_idim), @as(i64, s_nsplit) * 32) != 0) return false;
+        if (s_idim <= 0 or s_odim <= 0 or s_nsplit <= 0 or @rem(s_idim, 128) != 0 or @rem(s_odim, 128) != 0 or @rem(@as(i64, s_idim), @as(i64, s_nsplit) * 32) != 0) return false;
         const s_chunk = common.findIntTarg(targs, "S_CHUNK") orelse return false;
-        if (s_chunk <= 0 or @rem(s_chunk, 32) != 0 or @as(i64, s_rows) * @as(i64, s_chunk) > common.tg_caps.rows_prep_halves) return false;
+        if (s_chunk < 128 or @rem(s_chunk, 128) != 0 or @as(i64, s_rows) * @as(i64, s_chunk) > common.tg_caps.rows_prep_halves) return false;
         if (!common.admittedSingleRate(q.b_codec.cb, q.b_rate_n)) return false;
         if (common.findIntTarg(targs, "S_NHW") != @as(i32, @intCast(q.b_rate_n))) return false;
         const spec_name = std.fmt.bufPrint(&spec_buf, "{s}{s}{s}{s}", .{

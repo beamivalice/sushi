@@ -1379,7 +1379,11 @@ pub const Device = struct {
             noteError(ns_error, "the pipeline did not build");
             return error.MetalCompile;
         };
-        return .{ .raw = state, .max_threads = send(usize, state, "maxTotalThreadsPerThreadgroup", .{}) };
+        return .{
+            .raw = state,
+            .max_threads = send(usize, state, "maxTotalThreadsPerThreadgroup", .{}),
+            .static_tg_mem = send(usize, state, "staticThreadgroupMemoryLength", .{}),
+        };
     }
 
     /// Opens an existing `MTLBinaryArchive` from `path`, or creates an empty one when `path` is null.
@@ -1443,7 +1447,11 @@ pub const Device = struct {
             noteError(ns_error, "the pipeline did not build from archive");
             return error.MetalCompile;
         };
-        return .{ .raw = state, .max_threads = send(usize, state, "maxTotalThreadsPerThreadgroup", .{}) };
+        return .{
+            .raw = state,
+            .max_threads = send(usize, state, "maxTotalThreadsPerThreadgroup", .{}),
+            .static_tg_mem = send(usize, state, "staticThreadgroupMemoryLength", .{}),
+        };
     }
 
     /// A zeroed buffer of `len` bytes that Metal allocates.
@@ -1644,6 +1652,8 @@ pub const Pipeline = struct {
     raw: id,
     /// The most threads a threadgroup of this pipeline may hold.
     max_threads: usize,
+    /// Static `threadgroup` memory bytes allocated by the specialized pipeline (`staticThreadgroupMemoryLength`).
+    static_tg_mem: usize = 0,
 
     pub fn release(p: Pipeline) void {
         send(void, p.raw, "release", .{});

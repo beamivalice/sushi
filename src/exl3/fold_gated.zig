@@ -14,7 +14,7 @@ const riders = @import("riders_gated.zig");
 const shared_trellis = @import("shared_trellis.zig");
 const root = @import("root.zig");
 
-const Stage = enum { pair, down };
+const Stage = enum { pair, down, down_prepared };
 
 /// What shapes a fused stage's kernel and launch.
 const Key = struct {
@@ -39,6 +39,8 @@ const Built = struct { kernel: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_meta
 var stages: std.AutoHashMapUnmanaged(Key, Built) = .empty;
 /// Test and bench arm: which part's threadgroups the fused grid lists first.
 pub var shared_first: bool = false;
+/// Test and bench arm: overrides prepared-mid down selection (`null` = engage on 128-multiple `inter`).
+pub var down_prep_override: ?bool = null;
 var folded_layers: usize = 0;
 var folded_launches: usize = 0;
 /// Layers run folded, and the GPU launches they issued; test seams.
@@ -81,6 +83,13 @@ fn routedParts(alloc: std.mem.Allocator, stage: Stage, hidden: c_int, inter: c_i
             .outs = &.{"y"},
             .header = header,
         },
+        .down_prepared => return .{
+            .launch = .{ .tgs = .{ @divExact(@divExact(hidden, 16), layout.tiles), nslots, 1 }, .threads = 128, .ints = try ints(alloc, .{ .{ "IDIM", inter }, .{ "ODIM", hidden }, .{ "NSPLIT", nsplit }, .{ "NHW", @as(c_int, @intCast(n)) }, .{ "FUNNEL", funnel }, .{ "OTPT", layout.tiles } }), .outs = try outs(alloc, 1, .{&.{ nslots, hidden }}, .{.float16}) },
+            .body = src_fused.DOWN_PREPARED_SOURCE,
+            .ins = &.{ "middle", "trellis", "slots" },
+            .outs = &.{"y"},
+            .header = header,
+        },
     }
 }
 
@@ -93,7 +102,7 @@ fn stageFor(k: Key) !*const Built {
     const a = try routedParts(alloc, k.stage, k.hidden, k.inter, k.topk, k.rows, k.nsplit, k.n, k.layout, try rate_groups.headerOf(alloc, k.dec));
     const b = switch (k.stage) {
         .pair => try riders.gateUpPart(alloc, geo, k.rows, k.logit),
-        .down => try riders.downPart(alloc, geo, k.rows),
+        .down, .down_prepared => try riders.downPart(alloc, geo, k.rows),
     };
     const src = try fuse.source(alloc, a, b);
     const head = try fuse.header(alloc, a, b);
@@ -176,14 +185,21 @@ fn fold(s: mlx.mlx_stream, x: mlx.mlx_array, bank: root.Bank, shape: BankShape, 
     const rows = route.rows;
     const topk = route.topk;
     const hidden = mlx.getShape(x)[2];
-    if (geo.hidden != hidden or shape.hidden != hidden) return null;
     const inter = shape.inter;
+    if (geo.hidden != hidden or shape.hidden != hidden or inter <= 0 or @rem(inter, 128) != 0) return null;
+    const use_down_prep = (@rem(inter, 128) == 0) and (down_prep_override orelse true);
+    if (!use_down_prep and inter > 4096) return null;
+    const nsplit_u = kernels.pairSplitCountFor(hidden);
+    const nsplit_i: c_int = @intCast(nsplit_u);
+    if (@rem(hidden, nsplit_i * 128) != 0 or 2 * @divExact(hidden, nsplit_i) > @as(c_int, @intCast(kernels.PAIR_PREPARED_CAP))) return null;
     const want_logit = sh.logit != null;
     if (!want_logit) {
         const g = gate orelse return null;
         if (mlx.mlx_array_dtype(g) != .bfloat16 or mlx.mlx_array_size(g) != @as(usize, @intCast(rows))) return null;
     }
     dec.requireTable() catch return null;
+    if (dec.codebook == .pair1 and (dec.codebook.pair(.{ .n = shape.n }) == null or dec.codebook.pair(.{ .n = shape.down_n }) == null)) return null;
+    if (dec.codebook.isHashMask() and (dec.hashMask(.{ .n = shape.n }) == null or dec.hashMask(.{ .n = shape.down_n }) == null)) return null;
 
     kernels.setDecodeParams(dec);
     const nslots = rows * topk;
@@ -200,7 +216,7 @@ fn fold(s: mlx.mlx_stream, x: mlx.mlx_array, bank: root.Bank, shape: BankShape, 
     defer _ = mlx.mlx_array_free(sc);
     try mlx.check(mlx.mlx_reshape(&sc, scores, &[_]c_int{nslots}, 1, s));
 
-    const nsplit: c_int = @intCast(kernels.pairSplitCountFor(hidden));
+    const nsplit: c_int = nsplit_i;
     var key: Key = .{ .stage = .pair, .hidden = hidden, .inter = inter, .width = geo.width, .topk = topk, .rows = rows, .nsplit = nsplit, .n = shape.n, .group = geo.group, .logit_group = geo.logit_group, .logit = want_logit, .tr = geo.tr, .layout = kernels.gemvLayout(@divExact(inter, 16)), .dec = dec, .shared_first = shared_first };
     const pair = try stageFor(key);
     var buf: [11]mlx.mlx_array = undefined;
@@ -221,17 +237,32 @@ fn fold(s: mlx.mlx_stream, x: mlx.mlx_array, bank: root.Bank, shape: BankShape, 
         _ = mlx.mlx_array_free(l);
     };
 
-    key.stage = .down;
+    key.stage = if (use_down_prep) .down_prepared else .down;
     key.logit = false;
     key.n = shape.down_n;
     key.layout = kernels.gemvLayout(@divExact(hidden, 16));
     const down_stage = try stageFor(key);
     var down_buf: [7]mlx.mlx_array = undefined;
     const rider_down = riders.downInputs(sh, x2, mid, &down_buf);
+    var middle_arr: ?mlx.mlx_array = null;
+    errdefer if (middle_arr) |m| {
+        _ = mlx.mlx_array_free(m);
+    };
     var down_in: [14]mlx.mlx_array = undefined;
-    down_in[0..7].* = .{ ig, iu, bank.down.trellis, bank.gate.svh, bank.up.svh, bank.down.suh, slots };
-    @memcpy(down_in[7..][0..rider_down.len], rider_down);
-    const down_ov = try kernels.applyOuts(s, down_stage.kernel, down_in[0 .. 7 + rider_down.len], down_stage.cfg, 2);
+    const down_a_len: usize = if (use_down_prep) blk: {
+        middle_arr = try kernels.prepareDecodeMid(s, ig, iu, bank.gate.svh, bank.up.svh, bank.down.suh, slots, inter, nslots, nsplit);
+        down_in[0..3].* = .{ middle_arr.?, bank.down.trellis, slots };
+        break :blk 3;
+    } else blk: {
+        down_in[0..7].* = .{ ig, iu, bank.down.trellis, bank.gate.svh, bank.up.svh, bank.down.suh, slots };
+        break :blk 7;
+    };
+    @memcpy(down_in[down_a_len..][0..rider_down.len], rider_down);
+    const down_ov = try kernels.applyOuts(s, down_stage.kernel, down_in[0 .. down_a_len + rider_down.len], down_stage.cfg, 2);
+    if (middle_arr) |m| {
+        _ = mlx.mlx_array_free(m);
+        middle_arr = null;
+    }
     defer _ = mlx.mlx_vector_array_free(down_ov);
     const down = try get(down_ov, 0);
     defer _ = mlx.mlx_array_free(down);
@@ -239,8 +270,8 @@ fn fold(s: mlx.mlx_stream, x: mlx.mlx_array, bank: root.Bank, shape: BankShape, 
     defer _ = mlx.mlx_array_free(shared_out);
 
     folded_layers += 1;
-    // Pair, down, reduce.
-    folded_launches += 3;
+    // Pair, [decode_mid,] down, reduce.
+    folded_launches += if (use_down_prep) 4 else 3;
     const y = try riders.reduce(s, sh, geo, down, bank.down.svh, slots, sc, hidden, rows, topk, shared_out, logit_out orelse gate.?);
     defer _ = mlx.mlx_array_free(y);
     var out = mlx.mlx_array_new();

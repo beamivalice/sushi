@@ -1544,6 +1544,99 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                     if (bn == ab.b_rates[0]) {
                         try pso_batch.addResolved(testing.allocator, &res, 640);
                     }
+
+                    const gated_down_prep_ins = [_]catalog.RuntimeInput{
+                        .{ .name = "middle", .dtype = .float16 },
+                        .{ .name = "trellis", .dtype = .uint16 },
+                        .{ .name = "slots", .dtype = .uint32 },
+                        .{ .name = "s_x", .dtype = .bfloat16 },
+                        .{ .name = "s_trellis", .dtype = .uint16 },
+                        .{ .name = "s_suh", .dtype = .float16 },
+                        .{ .name = "s_svh", .dtype = .float16 },
+                        .{ .name = "s_g1", .dtype = .float32 },
+                        .{ .name = "s_g1svh", .dtype = .float16 },
+                        .{ .name = "s_sigmoid", .dtype = .bfloat16 },
+                    };
+                    const nm_p_nax = try std.fmt.bufPrint(&nbuf, "sushi_gated_fold_down_prepared_{s}_tr_{s}_n{d}_{d}{s}", .{ ab.a_tag, ab.b_tag, bn, bn, b_dig });
+                    try testing.expect(catalog.resolve(nm_p_nax, &gated_down_prep_ins, &.{ .float16, .float32 }, &targs, &res));
+                    try testing.expect(have.contains(res.fnName()));
+                    try assertDisjointFcs(&res);
+                    if (bn == ab.b_rates[0]) {
+                        try pso_batch.addResolved(testing.allocator, &res, 640);
+                    }
+                }
+            }
+
+            // Pure-SIMD `gated_fold_down_prepared_*_tr_simd_*` resolves on ALL Apple GPUs (`!has_nax` M1-M4 included)
+            // and must specialize `fz_tg_slab` to <= 8,192 B (`4 TGs/core`), plus admit `IDIM > 4096` (`6144`).
+            {
+                const an_s: i32 = if (std.mem.startsWith(u8, ab.a_tag, "pair1")) 40 else 34;
+                const gated_down_prep_ins = [_]catalog.RuntimeInput{
+                    .{ .name = "middle", .dtype = .float16 },
+                    .{ .name = "trellis", .dtype = .uint16 },
+                    .{ .name = "slots", .dtype = .uint32 },
+                    .{ .name = "s_x", .dtype = .bfloat16 },
+                    .{ .name = "s_trellis", .dtype = .uint16 },
+                    .{ .name = "s_suh", .dtype = .float16 },
+                    .{ .name = "s_svh", .dtype = .float16 },
+                    .{ .name = "s_g1", .dtype = .float32 },
+                    .{ .name = "s_g1svh", .dtype = .float16 },
+                    .{ .name = "s_sigmoid", .dtype = .bfloat16 },
+                };
+                for ([_]i32{ 640, 6144 }) |idim_v| {
+                    const targs = [_]catalog.RuntimeTarg{
+                        .{ .name = "OTPT", .value = .{ .int = 2 } },
+                        .{ .name = "IDIM", .value = .{ .int = idim_v } },
+                        .{ .name = "ODIM", .value = .{ .int = 2560 } },
+                        .{ .name = "NSPLIT", .value = .{ .int = 2 } },
+                        .{ .name = "NHW", .value = .{ .int = an_s } },
+                        .{ .name = "FUNNEL", .value = .{ .int = 1 } },
+                        .{ .name = "S_IDIM", .value = .{ .int = 640 } },
+                        .{ .name = "S_ODIM", .value = .{ .int = 2560 } },
+                        .{ .name = "S_ROWS", .value = .{ .int = 4 } },
+                        .{ .name = "S_GROUPS", .value = .{ .int = 1 } },
+                        .{ .name = "S_TGRP", .value = .{ .int = 4 } },
+                        .{ .name = "S_KPH", .value = .{ .int = 1 } },
+                        .{ .name = "S_NSPLIT", .value = .{ .int = 2 } },
+                        .{ .name = "S_CHUNK", .value = .{ .int = 256 } },
+                        .{ .name = "S_FOLD", .value = .{ .int = 0 } },
+                        .{ .name = "S_NHW", .value = .{ .int = bn } },
+                        .{ .name = "S_SB1", .value = .{ .int = 2560 } },
+                        .{ .name = "S_SB2", .value = .{ .int = 2560 } },
+                        .{ .name = "S_SB3", .value = .{ .int = 2560 } },
+                        .{ .name = "S_UNR", .value = .{ .int = 2 } },
+                        .{ .name = "S_R32", .value = .{ .int = 1 } },
+                        .{ .name = "S_SW", .value = .{ .int = 1 } },
+                        .{ .name = "S_GNSPLIT", .value = .{ .int = 2 } },
+                        .{ .name = "S_GODIM", .value = .{ .int = 1280 } },
+                        .{ .name = "S_GWIDTH", .value = .{ .int = 640 } },
+                        .{ .name = "FZ_AX", .value = .{ .int = 80 } },
+                        .{ .name = "FZ_AY", .value = .{ .int = 10 } },
+                        .{ .name = "FZ_BX", .value = .{ .int = 20 } },
+                        .{ .name = "FZ_BY", .value = .{ .int = 2 } },
+                        .{ .name = "FZ_NA", .value = .{ .int = 800 } },
+                        .{ .name = "FZ_NB", .value = .{ .int = 40 } },
+                        .{ .name = "FZ_B_FIRST", .value = .{ .int = 0 } },
+                    };
+                    const nm_p = try std.fmt.bufPrint(&nbuf, "sushi_gated_fold_down_prepared_{s}_tr_simd_{s}_n{d}_{d}{s}", .{ ab.a_tag, ab.b_tag, bn, bn, b_dig });
+                    try testing.expect(catalog.resolve(nm_p, &gated_down_prep_ins, &.{ .float16, .float32 }, &targs, &res));
+                    try testing.expect(have.contains(res.fnName()));
+                    try assertDisjointFcs(&res);
+                    if (bn == ab.b_rates[0] and idim_v == 640) {
+                        var fc_ints: [catalog.max_fc_ints]metal.IntConstant = undefined;
+                        for (res.intSlice(), 0..) |ci, ii| fc_ints[ii] = .{ .index = ci.index, .value = ci.value };
+                        var fc_flags: [catalog.max_fc_bools]metal.Flag = undefined;
+                        for (res.flagSlice(), 0..) |fi, ii| fc_flags[ii] = .{ .index = fi.index, .value = fi.value };
+                        var fn_z_buf: [256]u8 = undefined;
+                        const fn_s = res.fnName();
+                        @memcpy(fn_z_buf[0..fn_s.len], fn_s);
+                        fn_z_buf[fn_s.len] = 0;
+                        const fn_z: [:0]const u8 = fn_z_buf[0..fn_s.len :0];
+                        const pso = try dev.pipelineOfConstants(l, fn_z, fc_flags[0..res.n_flags], fc_ints[0..res.n_ints]);
+                        defer pso.release();
+                        try testing.expect(pso.max_threads >= 640);
+                        try testing.expect(pso.static_tg_mem <= 8192);
+                    }
                 }
             }
         }
@@ -1578,6 +1671,89 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
             if (p1_n == 24 or p1_n == 42 or p1_n == 56 or p1_n == 64) {
                 try pso_batch.addResolved(testing.allocator, &res, 640);
             }
+            const gated_aff_prep_ins = [_]catalog.RuntimeInput{
+                .{ .name = "middle", .dtype = .float16 },
+                .{ .name = "trellis", .dtype = .uint16 },
+                .{ .name = "slots", .dtype = .uint32 },
+                .{ .name = "s_x", .dtype = .bfloat16 },
+                .{ .name = "s_w", .dtype = .uint32 },
+                .{ .name = "s_sc", .dtype = .bfloat16 },
+                .{ .name = "s_bi", .dtype = .bfloat16 },
+            };
+            try testing.expect(catalog.resolve("sushi_gated_fold_down_prepared_pair1_w16", &gated_aff_prep_ins, &.{ .float16, .bfloat16 }, &targs, &res));
+            try testing.expect(have.contains(res.fnName()));
+            try assertDisjointFcs(&res);
+            if (p1_n == 24 or p1_n == 64) {
+                try pso_batch.addResolved(testing.allocator, &res, 640);
+            }
+        }
+    }
+
+    // Verify `fz_tg_slab` FC-tiered DCE on `sushi_gated_fold_pair_*_tr_simd_*` (`<= 8192 B` at KSPAN<=1920,
+    // `<= 15872 B` at KSPAN=2048) and `sushi_gated_fold_down_*_tr_simd_*` (`<= 8192 B` at IDIM<=3840).
+    {
+        const pair_tr_ins = [_]catalog.RuntimeInput{
+            .{ .name = "x", .dtype = .bfloat16 },
+            .{ .name = "suhg", .dtype = .float16 },
+            .{ .name = "suhu", .dtype = .float16 },
+            .{ .name = "tg", .dtype = .uint16 },
+            .{ .name = "tu", .dtype = .uint16 },
+            .{ .name = "slots", .dtype = .uint32 },
+            .{ .name = "s_x", .dtype = .bfloat16 },
+            .{ .name = "s_trellis", .dtype = .uint16 },
+            .{ .name = "s_suh", .dtype = .float16 },
+            .{ .name = "s_svh", .dtype = .float16 },
+        };
+        for ([_]struct { idim: i32, nsplit: i32, max_tg: usize }{
+            .{ .idim = 2048, .nsplit = 2, .max_tg = 8192 },
+            .{ .idim = 2048, .nsplit = 1, .max_tg = 15872 },
+        }) |tc| {
+            const p_targs = [_]catalog.RuntimeTarg{
+                .{ .name = "OTPT", .value = .{ .int = 2 } },
+                .{ .name = "IDIM", .value = .{ .int = tc.idim } },
+                .{ .name = "ODIM", .value = .{ .int = 512 } },
+                .{ .name = "NSPLIT", .value = .{ .int = tc.nsplit } },
+                .{ .name = "NHW", .value = .{ .int = 40 } },
+                .{ .name = "TOPK", .value = .{ .int = 8 } },
+                .{ .name = "FUNNEL", .value = .{ .int = 1 } },
+                .{ .name = "S_IDIM", .value = .{ .int = 2048 } },
+                .{ .name = "S_ODIM", .value = .{ .int = 1024 } },
+                .{ .name = "S_ROWS", .value = .{ .int = 4 } },
+                .{ .name = "S_GROUPS", .value = .{ .int = 1 } },
+                .{ .name = "S_TGRP", .value = .{ .int = 4 } },
+                .{ .name = "S_KPH", .value = .{ .int = 1 } },
+                .{ .name = "S_NSPLIT", .value = .{ .int = 2 } },
+                .{ .name = "S_CHUNK", .value = .{ .int = 512 } },
+                .{ .name = "S_FOLD", .value = .{ .int = 0 } },
+                .{ .name = "S_NHW", .value = .{ .int = 64 } },
+                .{ .name = "S_SB1", .value = .{ .int = 1024 } },
+                .{ .name = "S_SB2", .value = .{ .int = 1024 } },
+                .{ .name = "S_SB3", .value = .{ .int = 1024 } },
+                .{ .name = "S_UNR", .value = .{ .int = 2 } },
+                .{ .name = "S_R32", .value = .{ .int = 1 } },
+                .{ .name = "S_SW", .value = .{ .int = 1 } },
+                .{ .name = "FZ_AX", .value = .{ .int = 16 } },
+                .{ .name = "FZ_AY", .value = .{ .int = 8 } },
+                .{ .name = "FZ_BX", .value = .{ .int = 8 } },
+                .{ .name = "FZ_BY", .value = .{ .int = 2 } },
+                .{ .name = "FZ_NA", .value = .{ .int = 128 } },
+                .{ .name = "FZ_NB", .value = .{ .int = 16 } },
+                .{ .name = "FZ_B_FIRST", .value = .{ .int = 0 } },
+            };
+            try testing.expect(catalog.resolve("sushi_gated_fold_pair_pair1_w16_tr_simd_mcg_w16_n64_64", &pair_tr_ins, &.{ .float32, .float32, .float32 }, &p_targs, &res));
+            var fc_ints: [catalog.max_fc_ints]metal.IntConstant = undefined;
+            for (res.intSlice(), 0..) |ci, ii| fc_ints[ii] = .{ .index = ci.index, .value = ci.value };
+            var fc_flags: [catalog.max_fc_bools]metal.Flag = undefined;
+            for (res.flagSlice(), 0..) |fi, ii| fc_flags[ii] = .{ .index = fi.index, .value = fi.value };
+            var fn_z_buf: [256]u8 = undefined;
+            const fn_s = res.fnName();
+            @memcpy(fn_z_buf[0..fn_s.len], fn_s);
+            fn_z_buf[fn_s.len] = 0;
+            const fn_z: [:0]const u8 = fn_z_buf[0..fn_s.len :0];
+            const pso = try dev.pipelineOfConstants(l, fn_z, fc_flags[0..res.n_flags], fc_ints[0..res.n_ints]);
+            defer pso.release();
+            try testing.expect(pso.max_threads >= 640);
+            try testing.expect(pso.static_tg_mem <= tc.max_tg);
         }
     }
 
