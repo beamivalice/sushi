@@ -1557,13 +1557,17 @@ test "loop spec: official catalog matches exact arch + layer + hidden geometry a
     if (catalogEntryFor("qwen4_moe", 40, 2048)) |qwen_moe| {
         try testing.expectEqualStrings("sliderforthewin/Looped-Qwen4-35B-A3B", qwen_moe.repo);
         try testing.expectEqual(@as(u64, 23_924_759), qwen_moe.approx_bytes);
-        try testing.expectEqual(@as(usize, 2), qwen_moe.files.len);
+        try testing.expectEqual(@as(usize, 3), qwen_moe.files.len);
+        try testing.expect(qwen_moe.files[2].optional);
+        try testing.expectEqualStrings("folded_trunk.safetensors", qwen_moe.files[2].local_path);
         try testing.expectEqual(qwen_moe, catalogEntryFor("qwen4_moe_text", 40, 2048).?);
     }
     if (catalogEntryFor("qwen4_exp", 48, 2560)) |qwen_exp| {
         try testing.expectEqualStrings("sliderforthewin/Looped-Qwen3.8-Flash-Next", qwen_exp.repo);
         try testing.expectEqual(@as(u64, 157_095_622), qwen_exp.approx_bytes);
-        try testing.expectEqual(@as(usize, 2), qwen_exp.files.len);
+        try testing.expectEqual(@as(usize, 3), qwen_exp.files.len);
+        try testing.expect(qwen_exp.files[2].optional);
+        try testing.expectEqualStrings("folded_trunk.safetensors", qwen_exp.files[2].local_path);
         try testing.expectEqual(qwen_exp, catalogEntryFor("qwen4_exp_text", 48, 2560).?);
     }
     if (catalogEntryFor("deepseek_v41", 40, 5120)) |dsv41| {

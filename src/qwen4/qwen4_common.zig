@@ -6,6 +6,9 @@ const std = @import("std");
 const mlx = @import("../mlx.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
 const trunk_mod = @import("../trunk.zig");
+const trunk_stq = @import("../trunk_stq.zig");
+const sushi_exl3 = @import("sushi_exl3");
+const Linear = @import("../linear.zig").Linear;
 const kv_quant = @import("../kv_quant.zig");
 const moe_gqmv = @import("../moe_gqmv.zig");
 
@@ -442,6 +445,260 @@ pub const Qwen4AttnProf = struct {
         ns = @splat(0);
         layers = 0;
     }
+};
+
+// ── Folded-trunk layer slices (zero live-LoRA tax on adapted passes) ──
+
+/// One layer's adapted projection fields as a self-contained snapshot swapped as a unit
+/// (mirrors DeepSeek-V4.1's `TrunkSlice`/`FoldedSlot`). `applyTo` writes the fields back;
+/// the stacked fast paths are nulled on folded slices so the per-projection (unstacked)
+/// arms read the folded banks instead. All arrays stay owned by the trunk's weight vec;
+/// slices only borrow them.
+pub const FoldedSlice = struct {
+    // GDN (linear attention)
+    qkv_w: mlx.mlx_array = .{ .ctx = null },
+    qkv_s: mlx.mlx_array = .{ .ctx = null },
+    qkv_b: mlx.mlx_array = .{ .ctx = null },
+    z_w: mlx.mlx_array = .{ .ctx = null },
+    z_s: mlx.mlx_array = .{ .ctx = null },
+    z_b: mlx.mlx_array = .{ .ctx = null },
+    a_w: mlx.mlx_array = .{ .ctx = null },
+    a_s: mlx.mlx_array = .{ .ctx = null },
+    a_b: mlx.mlx_array = .{ .ctx = null },
+    b_w: mlx.mlx_array = .{ .ctx = null },
+    b_s: mlx.mlx_array = .{ .ctx = null },
+    b_b: mlx.mlx_array = .{ .ctx = null },
+    out_w: mlx.mlx_array = .{ .ctx = null },
+    out_s: mlx.mlx_array = .{ .ctx = null },
+    out_b: mlx.mlx_array = .{ .ctx = null },
+    qkv: Linear = .absent,
+    z: Linear = .absent,
+    a: Linear = .absent,
+    b: Linear = .absent,
+    out: Linear = .absent,
+    qkvz_stack: ?trunk_stq.Shared = null,
+    qkvzab_w: mlx.mlx_array = .{ .ctx = null },
+    qkvzab_s: mlx.mlx_array = .{ .ctx = null },
+    qkvzab_b: mlx.mlx_array = .{ .ctx = null },
+    qkvzab: Linear = .absent,
+    ab_w: mlx.mlx_array = .{ .ctx = null },
+    ab_s: mlx.mlx_array = .{ .ctx = null },
+    ab_b: mlx.mlx_array = .{ .ctx = null },
+    ab: Linear = .absent,
+    // QSA (full attention)
+    q_w: mlx.mlx_array = .{ .ctx = null },
+    q_s: mlx.mlx_array = .{ .ctx = null },
+    q_b: mlx.mlx_array = .{ .ctx = null },
+    k_w: mlx.mlx_array = .{ .ctx = null },
+    k_s: mlx.mlx_array = .{ .ctx = null },
+    k_b: mlx.mlx_array = .{ .ctx = null },
+    v_w: mlx.mlx_array = .{ .ctx = null },
+    v_s: mlx.mlx_array = .{ .ctx = null },
+    v_b: mlx.mlx_array = .{ .ctx = null },
+    o_w: mlx.mlx_array = .{ .ctx = null },
+    o_s: mlx.mlx_array = .{ .ctx = null },
+    o_b: mlx.mlx_array = .{ .ctx = null },
+    q: Linear = .absent,
+    k: Linear = .absent,
+    v: Linear = .absent,
+    o: Linear = .absent,
+    qkv_stack: ?trunk_stq.Shared = null,
+    qkv_idx_w: mlx.mlx_array = .{ .ctx = null },
+    qkv_idx_s: mlx.mlx_array = .{ .ctx = null },
+    qkv_idx_b: mlx.mlx_array = .{ .ctx = null },
+    qkv_idx: Linear = .absent,
+    // MoE router + shared expert
+    router_w: mlx.mlx_array = .{ .ctx = null },
+    router_s: mlx.mlx_array = .{ .ctx = null },
+    router_b: mlx.mlx_array = .{ .ctx = null },
+    router: Linear = .absent,
+    shared_gate_w: mlx.mlx_array = .{ .ctx = null },
+    shared_gate_s: mlx.mlx_array = .{ .ctx = null },
+    shared_gate_b: mlx.mlx_array = .{ .ctx = null },
+    shared_up_w: mlx.mlx_array = .{ .ctx = null },
+    shared_up_s: mlx.mlx_array = .{ .ctx = null },
+    shared_up_b: mlx.mlx_array = .{ .ctx = null },
+    shared_down_w: mlx.mlx_array = .{ .ctx = null },
+    shared_down_s: mlx.mlx_array = .{ .ctx = null },
+    shared_down_b: mlx.mlx_array = .{ .ctx = null },
+    shared_gate: Linear = .absent,
+    shared_up: Linear = .absent,
+    shared_down: Linear = .absent,
+    shared_gate_up_stack: ?trunk_stq.Shared = null,
+    shared_geo: [@intCast(sushi_exl3.policy.GATED_FOLD_MAX_ROWS)]?sushi_exl3.riders_gated.Geometry = @splat(null),
+    has_gdn: bool = false,
+    has_attn: bool = false,
+
+    pub fn capture(lw: *const trunk_mod.MoeLayerWeights) FoldedSlice {
+        var s: FoldedSlice = .{};
+        switch (lw.attn) {
+            .linear => |*la| {
+                s.has_gdn = true;
+                s.qkv_w = la.qkv_w;
+                s.qkv_s = la.qkv_s;
+                s.qkv_b = la.qkv_b;
+                s.z_w = la.z_w;
+                s.z_s = la.z_s;
+                s.z_b = la.z_b;
+                s.a_w = la.a_w;
+                s.a_s = la.a_s;
+                s.a_b = la.a_b;
+                s.b_w = la.b_w;
+                s.b_s = la.b_s;
+                s.b_b = la.b_b;
+                s.out_w = la.out_w;
+                s.out_s = la.out_s;
+                s.out_b = la.out_b;
+                s.qkv = la.qkv;
+                s.z = la.z;
+                s.a = la.a;
+                s.b = la.b;
+                s.out = la.out;
+                s.qkvz_stack = la.qkvz_stack;
+                s.qkvzab_w = la.qkvzab_w;
+                s.qkvzab_s = la.qkvzab_s;
+                s.qkvzab_b = la.qkvzab_b;
+                s.qkvzab = la.qkvzab;
+                s.ab_w = la.ab_w;
+                s.ab_s = la.ab_s;
+                s.ab_b = la.ab_b;
+                s.ab = la.ab;
+            },
+            .full => |*fa| {
+                s.has_attn = true;
+                s.q_w = fa.q_w;
+                s.q_s = fa.q_s;
+                s.q_b = fa.q_b;
+                s.k_w = fa.k_w;
+                s.k_s = fa.k_s;
+                s.k_b = fa.k_b;
+                s.v_w = fa.v_w;
+                s.v_s = fa.v_s;
+                s.v_b = fa.v_b;
+                s.o_w = fa.o_w;
+                s.o_s = fa.o_s;
+                s.o_b = fa.o_b;
+                s.q = fa.q;
+                s.k = fa.k;
+                s.v = fa.v;
+                s.o = fa.o;
+                s.qkv_stack = fa.qkv_stack;
+                s.qkv_idx_w = fa.qkv_idx_w;
+                s.qkv_idx_s = fa.qkv_idx_s;
+                s.qkv_idx_b = fa.qkv_idx_b;
+                s.qkv_idx = fa.qkv_idx;
+            },
+        }
+        if (lw.mlp == .moe) {
+            const mw = &lw.mlp.moe;
+            s.router = mw.router;
+            s.router_w = mw.router.weight();
+            s.router_s = mw.router.scales();
+            s.router_b = mw.router.biases();
+            s.shared_gate_w = mw.shared_gate_w;
+            s.shared_gate_s = mw.shared_gate_s;
+            s.shared_gate_b = mw.shared_gate_b;
+            s.shared_up_w = mw.shared_up_w;
+            s.shared_up_s = mw.shared_up_s;
+            s.shared_up_b = mw.shared_up_b;
+            s.shared_down_w = mw.shared_down_w;
+            s.shared_down_s = mw.shared_down_s;
+            s.shared_down_b = mw.shared_down_b;
+            s.shared_gate = mw.shared_gate;
+            s.shared_up = mw.shared_up;
+            s.shared_down = mw.shared_down;
+            s.shared_gate_up_stack = mw.shared_gate_up_stack;
+            s.shared_geo = mw.shared_geo;
+        }
+        return s;
+    }
+
+    /// Writes this slice (including its stacked fast paths and `shared_geo`) into `lw`.
+    pub fn applyTo(self: *const FoldedSlice, lw: *trunk_mod.MoeLayerWeights) void {
+        if (self.has_gdn) {
+            if (lw.attn == .linear) {
+                const la = &lw.attn.linear;
+                la.qkv_w = self.qkv_w;
+                la.qkv_s = self.qkv_s;
+                la.qkv_b = self.qkv_b;
+                la.z_w = self.z_w;
+                la.z_s = self.z_s;
+                la.z_b = self.z_b;
+                la.a_w = self.a_w;
+                la.a_s = self.a_s;
+                la.a_b = self.a_b;
+                la.b_w = self.b_w;
+                la.b_s = self.b_s;
+                la.b_b = self.b_b;
+                la.out_w = self.out_w;
+                la.out_s = self.out_s;
+                la.out_b = self.out_b;
+                la.qkv = self.qkv;
+                la.z = self.z;
+                la.a = self.a;
+                la.b = self.b;
+                la.out = self.out;
+                la.qkvz_stack = self.qkvz_stack;
+                la.qkvzab_w = self.qkvzab_w;
+                la.qkvzab_s = self.qkvzab_s;
+                la.qkvzab_b = self.qkvzab_b;
+                la.qkvzab = self.qkvzab;
+                la.ab_w = self.ab_w;
+                la.ab_s = self.ab_s;
+                la.ab_b = self.ab_b;
+                la.ab = self.ab;
+            }
+        } else if (self.has_attn) {
+            if (lw.attn == .full) {
+                const fa = &lw.attn.full;
+                fa.q_w = self.q_w;
+                fa.q_s = self.q_s;
+                fa.q_b = self.q_b;
+                fa.k_w = self.k_w;
+                fa.k_s = self.k_s;
+                fa.k_b = self.k_b;
+                fa.v_w = self.v_w;
+                fa.v_s = self.v_s;
+                fa.v_b = self.v_b;
+                fa.o_w = self.o_w;
+                fa.o_s = self.o_s;
+                fa.o_b = self.o_b;
+                fa.q = self.q;
+                fa.k = self.k;
+                fa.v = self.v;
+                fa.o = self.o;
+                fa.qkv_stack = self.qkv_stack;
+                fa.qkv_idx_w = self.qkv_idx_w;
+                fa.qkv_idx_s = self.qkv_idx_s;
+                fa.qkv_idx_b = self.qkv_idx_b;
+                fa.qkv_idx = self.qkv_idx;
+            }
+        }
+        if (lw.mlp == .moe) {
+            const mw = &lw.mlp.moe;
+            mw.router = self.router;
+            mw.shared_gate_w = self.shared_gate_w;
+            mw.shared_gate_s = self.shared_gate_s;
+            mw.shared_gate_b = self.shared_gate_b;
+            mw.shared_up_w = self.shared_up_w;
+            mw.shared_up_s = self.shared_up_s;
+            mw.shared_up_b = self.shared_up_b;
+            mw.shared_down_w = self.shared_down_w;
+            mw.shared_down_s = self.shared_down_s;
+            mw.shared_down_b = self.shared_down_b;
+            mw.shared_gate = self.shared_gate;
+            mw.shared_up = self.shared_up;
+            mw.shared_down = self.shared_down;
+            mw.shared_gate_up_stack = self.shared_gate_up_stack;
+            mw.shared_geo = self.shared_geo;
+        }
+    }
+};
+
+/// Paired stock + folded `FoldedSlice` for one adapted layer (zero-allocation pass swaps).
+pub const FoldedSlot = struct {
+    stock: FoldedSlice,
+    folded: FoldedSlice,
 };
 
 // ── Cooler-native looped reasoning GPU LoRA views (Tier-0 leaf, zero sibling imports) ──

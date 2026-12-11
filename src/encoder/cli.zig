@@ -13,6 +13,7 @@ const source = @import("source.zig");
 const dsv41 = @import("dsv41.zig");
 const dsv41_dspark_fold = @import("dsv41_dspark_fold.zig");
 const dsv41_loop_fold = @import("dsv41_loop_fold.zig");
+const qwen4_loop_fold = @import("qwen4_loop_fold.zig");
 const hy4 = @import("hy4.zig");
 const step5 = @import("step5.zig");
 const hessians = @import("hessians.zig");
@@ -102,6 +103,9 @@ pub const Options = struct {
     cpu_threads: ?u32 = null,
     /// `sushi convert stq fold-loop` options (strictly internal encoder command).
     fold_loop: dsv41_loop_fold.Options = .{ .pack_dir = "" },
+    /// Qwen4 (`qwen4_exp`/`qwen4_moe`) arm of `stq fold-loop` (auto-detected from
+    /// `<pack-dir>/config.json` `model_type` at dispatch; shares pack/loop/out args).
+    qwen4_fold_loop: qwen4_loop_fold.Options = .{ .pack_dir = "" },
     /// `sushi convert stq fold-dspark` options (strictly internal encoder command).
     fold_dspark: dsv41_dspark_fold.Options = .{ .pack_dir = "", .adapter_dir = "" },
     /// `sushi convert stq` options; include/exclude globs and CLI rules live in the fixed buffers below.
@@ -414,6 +418,7 @@ fn parseFoldLoopArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
         if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) return .{ .help = true, .subcommand = .stq_fold_loop };
         if (!std.mem.startsWith(u8, a, "-") and o.fold_loop.pack_dir.len == 0) {
             o.fold_loop.pack_dir = a;
+            o.qwen4_fold_loop.pack_dir = a;
             continue;
         }
         if (i + 1 >= args.len) {
@@ -424,14 +429,18 @@ fn parseFoldLoopArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
         const v = args[i];
         if (std.mem.eql(u8, a, "--pack") or std.mem.eql(u8, a, "--model")) {
             o.fold_loop.pack_dir = v;
+            o.qwen4_fold_loop.pack_dir = v;
         } else if (std.mem.eql(u8, a, "--loop")) {
             o.fold_loop.loop_dir = v;
+            o.qwen4_fold_loop.loop_dir = v;
         } else if (std.mem.eql(u8, a, "--base-model")) {
             o.fold_loop.base_model_dir = v;
         } else if (std.mem.eql(u8, a, "--calib")) {
             o.fold_loop.calib_path = v;
+            o.qwen4_fold_loop.calib_path = v;
         } else if (std.mem.eql(u8, a, "--out")) {
             o.fold_loop.out_path = v;
+            o.qwen4_fold_loop.out_path = v;
         } else if (std.mem.eql(u8, a, "--rate")) {
             const rn = std.fmt.parseInt(u32, v, 10) catch {
                 if (diag) |d| d.flag = a;
@@ -442,6 +451,7 @@ fn parseFoldLoopArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
                 return error.BadFlagValue;
             }
             o.fold_loop.rate = .{ .n = rn };
+            o.qwen4_fold_loop.rate = .{ .n = rn };
         } else if (std.mem.eql(u8, a, "--max-tokens")) {
             const mt = std.fmt.parseInt(u32, v, 10) catch {
                 if (diag) |d| d.flag = a;
@@ -462,6 +472,7 @@ fn parseFoldLoopArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
                 return error.BadFlagValue;
             }
             o.fold_loop.pin_pass = pp;
+            o.qwen4_fold_loop.pin_pass = pp;
         } else {
             if (diag) |d| d.flag = a;
             return error.UnknownFlag;
@@ -1213,7 +1224,42 @@ fn convertVisionAffine(allocator: std.mem.Allocator, io: std.Io, opts: Options) 
     printOut("wrote {s} into {s}: {d} matrices affine 8 at group {d}, {d} matrices kept BF16 ({d} bytes, named in vision_quant.bf16_kept), {d} tensors as stored in all, {d} -> {d} bytes; {d} shards rewritten without the tower, {d} files cloned\n", .{ vision_affine.vision_file, opts.out, s.quantized, s.group, s.kept, s.kept_bytes, s.stored, s.bytes_before, s.bytes_after, s.rewritten, s.cloned });
 }
 
+fn isQwen4Pack(io: std.Io, allocator: std.mem.Allocator, pack_dir: []const u8) bool {
+    const path = std.fs.path.join(allocator, &.{ pack_dir, "config.json" }) catch return false;
+    defer allocator.free(path);
+    const raw = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1 << 20)) catch return false;
+    defer allocator.free(raw);
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const mt = parsed.value.object.get("model_type") orelse return false;
+    if (mt != .string) return false;
+    return std.mem.eql(u8, mt.string, "qwen4_exp") or std.mem.eql(u8, mt.string, "qwen4_exp_text") or
+        std.mem.eql(u8, mt.string, "qwen4_moe") or std.mem.eql(u8, mt.string, "qwen4_moe_text");
+}
+
 fn convertFoldLoop(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
+    // Auto-detect: Qwen4 packs (`qwen4_exp`/`qwen4_moe` in config.json) fold via the
+    // Qwen4 encoder; everything else runs the proven DeepSeek-V4.1 fold.
+    if (isQwen4Pack(io, allocator, opts.fold_loop.pack_dir)) {
+        var q_opts = opts.qwen4_fold_loop;
+        q_opts.version = version;
+        const s = qwen4_loop_fold.run(allocator, io, q_opts, .{ .write = progress }) catch |err| {
+            printOut("sushi convert stq fold-loop (qwen4): {s}\n", .{@errorName(err)});
+            return err;
+        };
+        printOut("fold-loop done (qwen4): {d} core + {d} coda layers ({d} matrices folded [{d} stq + {d} affine + {d} bf16], rate_n={d}, {d:.1} MB, zero live LoRA tax)\n", .{
+            s.core_layers,
+            s.coda_layers,
+            s.matrices_folded,
+            s.stq_banks,
+            s.affine_banks,
+            s.bf16_banks,
+            s.rate_n,
+            @as(f64, @floatFromInt(s.out_bytes)) / (1024.0 * 1024.0),
+        });
+        return;
+    }
     var fl_opts = opts.fold_loop;
     fl_opts.version = version;
     const s = dsv41_loop_fold.run(allocator, io, fl_opts, .{ .write = progress }) catch |err| {
@@ -1952,6 +1998,11 @@ test "convert cli: internal stq fold-loop parses pack, loop, base-model, calib, 
     try t.expectError(error.BadFlagValue, parseArgs(&.{ "stq", "fold-loop", "/tmp/pack", "--rate", "16" }, null));
     try t.expectError(error.BadFlagValue, parseArgs(&.{ "stq", "fold-loop", "/tmp/pack", "--max-tokens", "0" }, null));
     try t.expectError(error.UnknownFlag, parseArgs(&.{ "stq", "fold-loop", "/tmp/pack", "--bogus", "1" }, null));
+    // Qwen4 arm mirrors the same pack/loop/out/rate args for auto-dispatch.
+    try t.expectEqualStrings("/tmp/pack", o.qwen4_fold_loop.pack_dir);
+    try t.expectEqualStrings("/tmp/loop", o.qwen4_fold_loop.loop_dir.?);
+    try t.expectEqualStrings("/tmp/f.st", o.qwen4_fold_loop.out_path.?);
+    try t.expectEqual(@as(u32, 80), o.qwen4_fold_loop.rate.n);
 }
 
 test "convert cli: internal stq fold-dspark parses pack, adapter, loop, base-model, grams, out, and rate" {

@@ -26,6 +26,7 @@ pub const expert_io = @import("expert_io.zig");
 pub const model = @import("model.zig");
 pub const model_parse = @import("model_parse.zig");
 pub const model_weights = @import("model_weights.zig");
+pub const qwen4_loop = @import("qwen4/qwen4_loop.zig");
 const cli_dispatch = @import("cli_dispatch.zig");
 const cli_flags = @import("cli_flags.zig");
 const cli_serve = @import("cli_serve.zig");

@@ -50,6 +50,42 @@ pub fn residentLoadBytes(
     };
     const dir = dir_opt orelse return base;
     defer allocator.free(dir);
+    // Folded trunk (header-only probe) bills folded banks instead of live LoRAs when present.
+    if (qwen4_loop.readMetaFromDir(allocator, io, dir)) |mt| {
+        const geom: qwen4_loop.Geometry = .{
+            .layers = config.num_hidden_layers,
+            .hidden_size = config.hidden_size,
+            .hc_count = config.hc_count,
+            .full_attention_interval = config.full_attention_interval,
+            .num_attention_heads = config.num_attention_heads,
+            .num_key_value_heads = config.num_key_value_heads,
+            .head_dim = config.head_dim,
+            .attn_output_gate = config.attn_output_gate,
+            .linear_num_key_heads = config.linear_num_key_heads,
+            .linear_key_head_dim = config.linear_key_head_dim,
+            .linear_num_value_heads = config.linear_num_value_heads,
+            .linear_value_head_dim = config.linear_value_head_dim,
+            .num_experts = config.num_experts,
+            .shared_expert_intermediate_size = config.shared_expert_intermediate_size,
+        };
+        const RepAll = struct {
+            has_stq: bool,
+            fn rep(ctx: *anyopaque, lid: u32, tgt: qwen4_loop.Target) ?qwen4_loop.FoldedRep {
+                _ = lid;
+                const self: *const @This() = @ptrCast(@alignCast(ctx));
+                if (tgt == .moe_gate) return .bf16;
+                if (tgt == .gdn_a or tgt == .gdn_b) return .affine8;
+                return if (self.has_stq) .stq else .affine8;
+            }
+        };
+        var rep_ctx: RepAll = .{ .has_stq = config.trunk_quant != null };
+        if (qwen4_loop.foldedProjList(allocator, mt, geom, RepAll.rep, @ptrCast(&rep_ctx))) |projs| {
+            defer allocator.free(projs);
+            if (qwen4_loop.probeFoldedTrunk(allocator, io, dir, mt, geom, projs)) |fp| {
+                return base +| fp.resident_bytes +| (16 << 20);
+            }
+        } else |_| {}
+    } else |_| {}
     const extra = qwen4_loop.estimateResidentBytesFromDir(allocator, io, dir) catch |err| switch (err) {
         error.LoopMissing => 0,
         else => return err,
