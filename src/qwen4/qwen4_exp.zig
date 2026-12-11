@@ -12,6 +12,7 @@
 //! [R, dim] region.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const engram_store = @import("../engram_store.zig");
 const ngram_store = @import("../ngram_store.zig");
 const log = @import("../log.zig");
@@ -173,11 +174,115 @@ pub const NgramTable = struct {
     /// This table's gathers ride the OS page cache: the descriptor carries no `F_NOCACHE`
     /// because the host had room for the table plus `WARM_HEADROOM_BYTES` at open.
     page_cache: bool = false,
+    /// Read-only shared whole-file `mmap` of the single-file descriptor when `page_cache`
+    /// holds (0 GPU wired bytes, 100% reclaimable). `null` => gathers use `pread`.
+    mapped: ?[]align(std.heap.page_size_min) const u8 = null,
+    /// Per-distinct-file read-only mappings for the sharded BF16 arm, indexed like
+    /// `bf16.files` (only non-empty entries; a half-mapped set degrades to all-null +
+    /// `pread`). Allocated/owned here; `null` when unmapped or single-file.
+    shard_mapped: ?[]?[]align(std.heap.page_size_min) const u8 = null,
+    shard_map_allocator: ?std.mem.Allocator = null,
+    /// Row cache evicted by the mapped arm (owned here once created).
+    mapped_row_cache_owned: bool = false,
     /// The background page-cache warm: the whole table read once through the kept fds so
     /// the first prompt's gathers hit resident pages instead of faulting them off the SSD.
     warm_thread: ?std.Thread = null,
     warm_stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     warm_bytes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+
+    /// Read-only `mmap` is available on macOS and Linux; elsewhere gathers stay on `pread`.
+    pub const mmap_supported = builtin.os.tag == .macos or builtin.os.tag == .linux;
+
+    fn tryMmap(fd: std.c.fd_t, file_len: u64) ?[]align(std.heap.page_size_min) const u8 {
+        if (!mmap_supported) return null;
+        if (file_len == 0 or fd < 0) return null;
+        const len = std.math.cast(usize, file_len) orelse return null;
+        return std.posix.mmap(null, len, .{ .READ = true }, .{ .TYPE = .SHARED }, fd, 0) catch null;
+    }
+
+    fn fileLenOf(fd: std.c.fd_t) ?u64 {
+        if (fd < 0) return null;
+        var st: std.c.Stat = undefined;
+        if (std.c.fstat(fd, &st) != 0 or st.size <= 0) return null;
+        return @intCast(st.size);
+    }
+
+    /// Whole-file read-only map (single file), all-or-nothing; failure keeps `pread`.
+    fn tryMapSingle(self: *NgramTable) void {
+        if (self.mapped != null or self.fd < 0) return;
+        self.mapped = tryMmap(self.fd, fileLenOf(self.fd) orelse return);
+    }
+
+    /// Per-file maps for the BF16 arm. Any failure (or zero-length file) unmaps
+    /// everything already mapped and leaves the arm on `pread`.
+    fn tryMapShards(self: *NgramTable, gpa: std.mem.Allocator) void {
+        if (!mmap_supported) return;
+        if (self.shard_mapped != null) return;
+        const store = &(self.bf16 orelse return);
+        if (store.files.len == 0) return;
+        const arr = gpa.alloc(?[]align(std.heap.page_size_min) const u8, store.files.len) catch return;
+        @memset(arr, null);
+        self.shard_mapped = arr;
+        self.shard_map_allocator = gpa;
+        for (store.files, 0..) |file, i| {
+            const len = fileLenOf(file.fd) orelse {
+                self.unmapAll();
+                return;
+            };
+            const m = tryMmap(file.fd, len) orelse {
+                self.unmapAll();
+                return;
+            };
+            arr[i] = m;
+        }
+    }
+
+    fn unmapSlice(m: ?[]align(std.heap.page_size_min) const u8) void {
+        if (m) |s| std.posix.munmap(s);
+    }
+
+    /// Unmaps every mapping (single + sharded) and clears the pointers/array.
+    /// Caller must have stopped the warm thread first (`close`/`disablePageCache`).
+    pub fn unmapAll(self: *NgramTable) void {
+        if (self.mapped) |m| {
+            std.posix.munmap(m);
+            self.mapped = null;
+        }
+        if (self.shard_mapped) |arr| {
+            for (arr) |m| unmapSlice(m);
+            if (self.shard_map_allocator) |gpa| gpa.free(arr);
+            self.shard_mapped = null;
+            self.shard_map_allocator = null;
+        }
+    }
+
+    /// True when a read-only mapping covers this table (single or every shard file).
+    pub fn isMapped(self: *const NgramTable) bool {
+        if (self.bf16 != null) {
+            const arr = self.shard_mapped orelse return false;
+            for (arr) |m| if (m == null) return false;
+            return arr.len > 0;
+        }
+        return self.mapped != null;
+    }
+
+    /// Switches an eligible table onto the zero-syscall mapped arm: evicts the
+    /// RAM `RowCache` (mmap supersedes it; `free()` before return) and maps it.
+    /// No-op unless `page_cache` holds. `gpa` owns the shard-pointer array.
+    pub fn enableMappedArm(self: *NgramTable, gpa: std.mem.Allocator) void {
+        if (!self.page_cache or !mmap_supported) return;
+        if (self.row_cache) |c| {
+            // Mapped gathers never consult the RowCache; holding both doubles live RAM.
+            c.destroy();
+            self.row_cache = null;
+            self.mapped_row_cache_owned = false;
+        }
+        if (self.bf16 != null) {
+            self.tryMapShards(gpa);
+        } else {
+            self.tryMapSingle();
+        }
+    }
 
     pub fn empty() NgramTable {
         return .{
@@ -230,6 +335,7 @@ pub const NgramTable = struct {
         }
         t.pool = engram_store.BatchPool.create(std.heap.page_allocator) catch null;
         _ = t.enableRowCache(std.heap.page_allocator, effectiveNgramRowCacheCapRows(ram_bytes));
+        if (t.page_cache) t.enableMappedArm(std.heap.page_allocator);
         return t;
     }
 
@@ -261,6 +367,7 @@ pub const NgramTable = struct {
         }
         table.pool = engram_store.BatchPool.create(allocator) catch null;
         _ = table.enableRowCache(allocator, effectiveNgramRowCacheCapRows(ram_bytes));
+        if (table.page_cache) table.enableMappedArm(allocator);
         return table;
     }
 
@@ -408,6 +515,7 @@ pub const NgramTable = struct {
 
     pub fn close(self: *NgramTable) void {
         self.stopWarm();
+        self.unmapAll();
         if (self.pool) |p| p.destroy();
         self.pool = null;
         if (self.row_cache) |c| c.destroy();
@@ -452,9 +560,12 @@ pub const NgramTable = struct {
         return free_bytes > table_bytes +| WARM_HEADROOM_BYTES;
     }
 
-    /// Re-enables `F_NOCACHE=1` on the open descriptor(s) and disables page-cache warming.
+    /// Re-enables `F_NOCACHE=1` on the open descriptor(s), unmaps the read-only
+    /// mappings, and disables page-cache warming. Afterwards gathers fall back
+    /// to `pread` (and the `BatchPool`) with bit-identical output.
     pub fn disablePageCache(self: *NgramTable) void {
         self.stopWarm();
+        self.unmapAll();
         if (self.bf16) |*store| {
             for (store.files) |file| engram_store.setFdNoCache(file.fd, true);
         } else if (self.fd >= 0) {
@@ -554,6 +665,7 @@ pub const NgramTable = struct {
         }
         const secs: f64 = @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io, .boot)).nanoseconds)) / 1e9;
         log.info("[qwen4] ngram table warm: done, {d:.1} GB in {d:.1} s (page cache)\n", .{ asGb(total), secs });
+        self.adviseRandomMapped();
     }
 
     /// Stops and joins a running warm; `close` calls it so the thread never outlives the fds.
@@ -799,9 +911,76 @@ pub const NgramTable = struct {
         return self.inline_bytes[start..][0..len];
     }
 
+    /// Bounds-checked slice of the single-file read-only mapping (`null` if unmapped).
+    /// Gathers slice here directly: zero `pread` syscalls, never `mlock`.
+    fn mappedSlice(self: *const NgramTable, off: u64, len: usize) ?[]const u8 {
+        const m = self.mapped orelse return null;
+        const start = std.math.cast(usize, off) orelse return null;
+        if (len > m.len or start > m.len - len) return null;
+        return m[start..][0..len];
+    }
+
+    /// Bounds-checked slice of the mapped BF16 row. `null` if unmapped/out of range.
+    fn mappedBf16Row(self: *const NgramTable, r: u64) ?[]const u8 {
+        const arr = self.shard_mapped orelse return null;
+        const store = &(self.bf16 orelse return null);
+        const row_bytes: usize = @as(usize, store.dim) * 2;
+        if (store.rows_per_shard == 0) return null;
+        const shard_index: usize = @intCast(r / store.rows_per_shard);
+        if (shard_index >= store.shards.len or shard_index >= arr.len) return null;
+        const local = r % store.rows_per_shard;
+        const s = store.shards[shard_index];
+        const file_map = arr[s.file] orelse return null;
+        const off128 = (@as(u128, s.offset) + @as(u128, local) * row_bytes);
+        const off = std.math.cast(usize, off128) orelse return null;
+        if (row_bytes > file_map.len or off > file_map.len - row_bytes) return null;
+        return file_map[off..][0..row_bytes];
+    }
+
+    /// Adaptive `madvise(MADV_RANDOM)` on the whole mapping, best-effort: random
+    /// row gathers should not drag sequential readahead behind them. Linux/macOS only.
+    fn adviseRandomMapped(self: *const NgramTable) void {
+        if (!mmap_supported) return;
+        if (self.mapped) |m| {
+            _ = std.posix.madvise(m.ptr, m.len, std.c.MADV.RANDOM) catch {};
+        }
+        if (self.shard_mapped) |arr| {
+            for (arr) |m| {
+                if (m) |s| _ = std.posix.madvise(s.ptr, s.len, std.c.MADV.RANDOM) catch {};
+            }
+        }
+    }
+
+    /// Copies one row's raw bytes from the read-only mapping(s) into `dst`.
+    /// Returns false when unmapped or out of range (caller falls back / fails).
+    fn readRowRawMapped(self: *const NgramTable, r: u64, dst: []u8) bool {
+        const need = self.rowBytes();
+        if (dst.len < need) return false;
+        if (self.bf16 != null) {
+            const src = self.mappedBf16Row(r) orelse return false;
+            @memcpy(dst[0..need], src);
+            return true;
+        }
+        if (self.bits == 16) {
+            const src = self.mappedSlice(self.w_off + r * need, need) orelse return false;
+            @memcpy(dst[0..need], src);
+            return true;
+        }
+        const wl: usize = @as(usize, self.wcols) * 4;
+        const sl: usize = @as(usize, self.scols) * 2;
+        const wsrc = self.mappedSlice(self.w_off + r * wl, wl) orelse return false;
+        const ssrc = self.mappedSlice(self.s_off + r * sl, sl) orelse return false;
+        const bsrc = self.mappedSlice(self.b_off + r * sl, sl) orelse return false;
+        @memcpy(dst[0..wl], wsrc);
+        @memcpy(dst[wl .. wl + sl], ssrc);
+        @memcpy(dst[wl + sl .. wl + 2 * sl], bsrc);
+        return true;
+    }
+
     fn readRowRaw(self: *const NgramTable, r: u64, dst: []u8) !void {
         const need = self.rowBytes();
         if (dst.len < need) return error.NgramReadFailed;
+        if (self.readRowRawMapped(r, dst)) return;
         if (self.bf16) |*store| {
             store.readRowBytes(@intCast(r), dst[0..need]) catch return error.NgramReadFailed;
             return;
@@ -827,10 +1006,24 @@ pub const NgramTable = struct {
         }
     }
 
-    /// Reads and decodes one row (`bits == 16` or quantized) into `out[0..dim]` via `pread` or `inline_bytes`.
+    /// Reads and decodes one row (`bits == 16` or quantized) into `out[0..dim]`
+    /// straight from the mapping when mapped, else via `pread`/`inline_bytes`.
     pub fn row(self: *const NgramTable, r: u64, out: []f32) !void {
         std.debug.assert(out.len >= self.dim);
         if (r >= self.rows) return error.NgramReadFailed;
+        if (self.bf16 == null and self.bits == 16 and self.isMapped()) {
+            const src = self.mappedSlice(self.w_off + r * @as(usize, self.dim) * 2, @as(usize, self.dim) * 2) orelse return error.NgramReadFailed;
+            decodeBf16Row(src, out[0..self.dim]);
+            return;
+        }
+        if (self.bf16 != null and self.isMapped()) {
+            const src = self.mappedBf16Row(r) orelse return error.NgramReadFailed;
+            decodeBf16Row(src, out[0..self.dim]);
+            return;
+        }
+        if (self.bf16 == null and self.bits < 16 and self.isMapped()) {
+            return self.mappedQuantRowF32(r, out);
+        }
         const need = self.rowBytes();
         var stack_buf: [engram_store.BatchPool.ROW_BUF]u8 = undefined;
         const heap_buf = if (need > stack_buf.len) try std.heap.page_allocator.alloc(u8, need) else null;
@@ -846,9 +1039,29 @@ pub const NgramTable = struct {
         self.dequantRow(raw[0..wl], raw[wl .. wl + sl], raw[wl + sl .. wl + 2 * sl], out);
     }
 
+    /// Decodes one quantized row straight out of the mapping (zero pread).
+    fn mappedQuantRowF32(self: *const NgramTable, r: u64, out: []f32) !void {
+        const wl: usize = @as(usize, self.wcols) * 4;
+        const sl: usize = @as(usize, self.scols) * 2;
+        const wsrc = self.mappedSlice(self.w_off + r * wl, wl) orelse return error.NgramReadFailed;
+        const ssrc = self.mappedSlice(self.s_off + r * sl, sl) orelse return error.NgramReadFailed;
+        const bsrc = self.mappedSlice(self.b_off + r * sl, sl) orelse return error.NgramReadFailed;
+        self.dequantRow(wsrc, ssrc, bsrc, out);
+    }
+
+    fn mappedQuantRowBf16(self: *const NgramTable, r: u64, out: []u16) !void {
+        const wl: usize = @as(usize, self.wcols) * 4;
+        const sl: usize = @as(usize, self.scols) * 2;
+        const wsrc = self.mappedSlice(self.w_off + r * wl, wl) orelse return error.NgramReadFailed;
+        const ssrc = self.mappedSlice(self.s_off + r * sl, sl) orelse return error.NgramReadFailed;
+        const bsrc = self.mappedSlice(self.b_off + r * sl, sl) orelse return error.NgramReadFailed;
+        self.dequantRowBf16(wsrc, ssrc, bsrc, out);
+    }
+
     fn rowQuantBf16(self: *const NgramTable, r: u64, out: []u16) !void {
         std.debug.assert(self.bits < 16 and out.len >= self.dim);
         if (r >= self.rows) return error.NgramReadFailed;
+        if (self.isMapped()) return self.mappedQuantRowBf16(r, out);
         const need = self.rowBytes();
         var stack_buf: [engram_store.BatchPool.ROW_BUF]u8 = undefined;
         const heap_buf = if (need > stack_buf.len) try std.heap.page_allocator.alloc(u8, need) else null;
@@ -903,6 +1116,146 @@ pub const NgramTable = struct {
         return ok;
     }
 
+    /// Slices routed to dedicated worker threads for wide mapped gathers.
+    const MAP_PAR_MIN: usize = 512;
+    const MAP_PAR_THREADS: usize = 4;
+
+    const MapRange = struct { begin: usize, end: usize };
+
+    fn mapChunkCount(row_ids: []const i64) usize {
+        if (row_ids.len < MAP_PAR_MIN) return 1;
+        const cpu = std.Thread.getCpuCount() catch 1;
+        const want = @min(MAP_PAR_THREADS, @max(@as(usize, 1), cpu));
+        return @min(want, row_ids.len);
+    }
+
+    /// Runs `fn` over disjoint `[begin,end)` chunks of `row_ids` on a few
+    /// freshly spawned threads (chunk 0 on the caller). Returns false on any
+    /// thread spawn failure or row error; rows already written stay written
+    /// (matching the serial gather's partial-write-on-error contract).
+    fn mapParRun(
+        self: *const NgramTable,
+        row_ids: []const i64,
+        comptime kind: enum { f32, bf16_words, quant_bf16 },
+        f32_out: []f32,
+        u16_out: []u16,
+    ) bool {
+        const nch = mapChunkCount(row_ids);
+        if (nch <= 1) return self.mapSerialRange(kind, row_ids, 0, row_ids.len, f32_out, u16_out);
+        var ranges: [MAP_PAR_THREADS]MapRange = undefined;
+        for (0..nch) |c| {
+            const b = c * row_ids.len / nch;
+            const e = if (c + 1 == nch) row_ids.len else (c + 1) * row_ids.len / nch;
+            ranges[c] = .{ .begin = b, .end = e };
+        }
+        const Job = struct {
+            tbl: *const NgramTable,
+            ids: []const i64,
+            k: @TypeOf(kind),
+            fo: []f32,
+            uo: []u16,
+            range: MapRange,
+            ok: bool = true,
+            fn run(j: *@This()) void {
+                j.ok = j.tbl.mapSerialRange(j.k, j.ids, j.range.begin, j.range.end, j.fo, j.uo);
+            }
+        };
+        var jobs: [MAP_PAR_THREADS]Job = undefined;
+        var threads: [MAP_PAR_THREADS]?std.Thread = @splat(null);
+        var failed_spawn: [MAP_PAR_THREADS]bool = @splat(false);
+        for (1..nch) |c| {
+            jobs[c] = .{ .tbl = self, .ids = row_ids, .k = kind, .fo = f32_out, .uo = u16_out, .range = ranges[c] };
+            threads[c] = std.Thread.spawn(.{}, Job.run, .{&jobs[c]}) catch null;
+            if (threads[c] == null) failed_spawn[c] = true;
+        }
+        jobs[0] = .{ .tbl = self, .ids = row_ids, .k = kind, .fo = f32_out, .uo = u16_out, .range = ranges[0] };
+        var ok = self.mapSerialRange(kind, row_ids, 0, ranges[0].end, f32_out, u16_out);
+        for (1..nch) |c| {
+            if (threads[c]) |th| th.join();
+            if (threads[c] != null and !jobs[c].ok) ok = false;
+        }
+        // Chunks that failed to spawn run here, on the caller, after the joins.
+        for (1..nch) |c| {
+            if (failed_spawn[c]) {
+                if (!self.mapSerialRange(kind, row_ids, ranges[c].begin, ranges[c].end, f32_out, u16_out)) ok = false;
+            }
+        }
+        return ok;
+    }
+
+    /// Zero-syscall mapped gather over one contiguous range of `row_ids`.
+    /// Validates every id first (bounds + mapping coverage) so a bad id
+    /// fails cleanly instead of faulting a worker.
+    fn mapSerialRange(
+        self: *const NgramTable,
+        comptime kind: enum { f32, bf16_words, quant_bf16 },
+        row_ids: []const i64,
+        begin: usize,
+        end: usize,
+        f32_out: []f32,
+        u16_out: []u16,
+    ) bool {
+        const is_bf16 = self.bf16 != null or self.bits == 16;
+        for (row_ids[begin..end]) |raw| {
+            const r = self.checkedRow(raw) catch return false;
+            if (is_bf16) {
+                if (self.bf16 != null) {
+                    _ = self.mappedBf16Row(r) orelse return false;
+                } else {
+                    _ = self.mappedSlice(self.w_off + r * @as(usize, self.dim) * 2, @as(usize, self.dim) * 2) orelse return false;
+                }
+            } else {
+                const wl: usize = @as(usize, self.wcols) * 4;
+                const sl: usize = @as(usize, self.scols) * 2;
+                _ = self.mappedSlice(self.w_off + r * wl, wl) orelse return false;
+                _ = self.mappedSlice(self.s_off + r * sl, sl) orelse return false;
+                _ = self.mappedSlice(self.b_off + r * sl, sl) orelse return false;
+            }
+        }
+        for (row_ids[begin..end], begin..) |raw, i| {
+            const r: u64 = @intCast(raw);
+            switch (kind) {
+                .f32 => {
+                    if (is_bf16) {
+                        const src: []const u8 = if (self.bf16 != null)
+                            self.mappedBf16Row(r).?
+                        else
+                            self.mappedSlice(self.w_off + r * @as(usize, self.dim) * 2, @as(usize, self.dim) * 2).?;
+                        decodeBf16Row(src, f32_out[i * self.dim ..][0..self.dim]);
+                    } else {
+                        self.mappedQuantRowF32(r, f32_out[i * self.dim ..][0..self.dim]) catch return false;
+                    }
+                },
+                .bf16_words => {
+                    const src: []const u8 = if (self.bf16 != null)
+                        self.mappedBf16Row(r).?
+                    else
+                        self.mappedSlice(self.w_off + r * @as(usize, self.dim) * 2, @as(usize, self.dim) * 2).?;
+                    copyBf16Words(src, u16_out[i * self.dim ..][0..self.dim]);
+                },
+                .quant_bf16 => {
+                    self.mappedQuantRowBf16(r, u16_out[i * self.dim ..][0..self.dim]) catch return false;
+                },
+            }
+        }
+        return true;
+    }
+
+    /// Try a mapped gather; returns null when unmapped (caller uses `pread`).
+    /// True = success; false = mapped but failed (bad id / truncated map).
+    pub fn gatherMappedCheckedF32(self: *const NgramTable, row_ids: []const i64, out: []f32) !?void {
+        if (!self.isMapped()) return null;
+        return self.mapParRun(row_ids, .f32, out, &.{});
+    }
+    pub fn gatherMappedCheckedBf16Words(self: *const NgramTable, row_ids: []const i64, out: []u16) !?void {
+        if (!self.isMapped()) return null;
+        return self.mapParRun(row_ids, .bf16_words, &.{}, out);
+    }
+    pub fn gatherMappedCheckedQuantBf16(self: *const NgramTable, row_ids: []const i64, out: []u16) !?void {
+        if (!self.isMapped() or self.bits >= 16) return null;
+        return self.mapParRun(row_ids, .quant_bf16, &.{}, out);
+    }
+
     /// Gather + concatenate quantized rows directly into bf16 words (bit-identical to `gatherChecked`
     /// followed by round-to-nearest-even bf16 conversion, with zero intermediate f32 buffer).
     pub fn gatherQuantToBf16Checked(self: *const NgramTable, row_ids: []const i64, out: []u16) !void {
@@ -911,6 +1264,10 @@ pub const NgramTable = struct {
         if (plan_api.session.mode == .dry) {
             @memset(out[0 .. row_ids.len * self.dim], 0);
             return;
+        }
+        if (self.isMapped()) {
+            if (row_ids.len >= MAP_PAR_MIN) notePrefillGatherArm(false, row_ids.len, engram_store.BatchPool.MAX_ROWS, false);
+            return self.gatherMappedCheckedQuantBf16(row_ids, out) orelse unreachable;
         }
         const need: usize = self.rowBytes();
         const wide = row_ids.len > engram_store.BatchPool.MAX_ROWS;
@@ -942,6 +1299,10 @@ pub const NgramTable = struct {
             const dim: usize = if (self.bf16) |*store| store.dim else self.dim;
             @memset(out[0 .. row_ids.len * dim], 0);
             return;
+        }
+        if (self.isMapped()) {
+            if (row_ids.len >= MAP_PAR_MIN) notePrefillGatherArm(false, row_ids.len, engram_store.BatchPool.MAX_ROWS, false);
+            return self.gatherMappedCheckedF32(row_ids, out) orelse unreachable;
         }
         const need: usize = self.rowBytes();
         const is_bf16 = self.bf16 != null or self.bits == 16;
@@ -990,6 +1351,10 @@ pub const NgramTable = struct {
         if (plan_api.session.mode == .dry) {
             @memset(out[0 .. row_ids.len * self.dim], 0);
             return;
+        }
+        if (self.isMapped()) {
+            if (row_ids.len >= MAP_PAR_MIN) notePrefillGatherArm(false, row_ids.len, engram_store.BatchPool.MAX_ROWS, false);
+            return self.gatherMappedCheckedBf16Words(row_ids, out) orelse unreachable;
         }
         const need = self.rowBytes();
         const wide = row_ids.len > engram_store.BatchPool.MAX_ROWS;
@@ -1269,6 +1634,7 @@ const QuantTableImage = struct {
 test "ngram oversized bf16: first chunk uses one pool round and preserves every row bit" {
     var f = try Bf16GatherFixture.init();
     defer f.deinit();
+    f.table.disablePageCache();
     const pool = f.table.pool orelse return error.TestExpectedPool;
     var ids: [4099]i64 = undefined;
     for (&ids, 0..) |*r, i| r.* = @intCast((i * 53) % Bf16GatherFixture.ROWS);
@@ -1310,6 +1676,7 @@ test "ngram oversized bf16: first chunk uses one pool round and preserves every 
 test "ngram oversized bf16: each unique row is read once and duplicates keep their positions" {
     var f = try Bf16GatherFixture.init();
     defer f.deinit();
+    f.table.disablePageCache();
     if (f.table.row_cache) |rc| {
         rc.destroy();
         f.table.row_cache = null;
@@ -1340,6 +1707,7 @@ test "ngram oversized bf16: each unique row is read once and duplicates keep the
 test "ngram raw bf16 gather needs only row references as workspace" {
     var f = try Bf16GatherFixture.init();
     defer f.deinit();
+    f.table.disablePageCache();
     if (f.table.row_cache) |rc| {
         rc.destroy();
         f.table.row_cache = null;
@@ -1529,6 +1897,7 @@ test "ngram prefill gather: 4096 rows through the pool equal the direct pread wa
 
     var t = try NgramTable.open(path);
     defer t.close();
+    t.disablePageCache();
     if (t.row_cache) |rc| {
         rc.destroy();
         t.row_cache = null;
@@ -1643,6 +2012,7 @@ test "ngram prefill gather: unconditional F_NOCACHE=1 pools on first miss and se
 
     var t = try NgramTable.open(path);
     defer t.close();
+    t.disablePageCache();
     const pool = t.pool orelse return error.SkipZigTest;
     try testing.expect(t.row_cache != null);
     const ids = try testing.allocator.alloc(i64, ROWS);
@@ -1690,6 +2060,7 @@ test "ngram table: a bf16 .bin gathers rows serially and through the pool" {
 
     var t = try NgramTable.open(path);
     defer t.close();
+    t.disablePageCache();
     try testing.expectEqual(@as(u32, DIM), t.dim);
     try testing.expectEqual(@as(u32, 16), t.bits);
     try testing.expectEqual(@as(u64, ROWS), t.rows);
@@ -1743,6 +2114,7 @@ test "qwen4 bf16 ngram table opens checkpoint shards" {
     const path_len = try tmp.dir.realPath(io, &path_buf);
     var table = try NgramTable.openBf16(t.allocator, path_buf[0..path_len]);
     defer table.close();
+    table.disablePageCache();
     try t.expectEqual(@as(u32, 16), table.bits);
     try t.expect(table.pool != null);
     const runs_before = table.pool.?.runs.load(.monotonic);
@@ -1785,6 +2157,7 @@ test "ngram narrow decode/verify gather: pooled preads and RowCache match serial
 
     var t = try NgramTable.open(path);
     defer t.close();
+    t.disablePageCache();
     const pool = t.pool orelse return error.SkipZigTest;
 
     const small_ids = [_]i64{ 0, 17, 1024, 4095 };
@@ -2019,6 +2392,7 @@ test "ngram gatherChecked handles bf16 safetensors shard with dim > 256 without 
     const path_len = try tmp.dir.realPath(io, &path_buf);
     var table = try NgramTable.openBf16(a, path_buf[0..path_len]);
     defer table.close();
+    table.disablePageCache();
 
     const out_u16 = try a.alloc(u16, 2 * dim);
     defer a.free(out_u16);
@@ -2047,6 +2421,7 @@ test "ngram BatchPool: condvar completion handles 1..48 concurrent workers with 
     defer ple_prefill_prefetch_override = null;
     var t = try NgramTable.open(path);
     defer t.close();
+    t.disablePageCache();
     if (t.row_cache) |rc| {
         rc.destroy();
         t.row_cache = null;
@@ -2100,6 +2475,7 @@ test "ngram BatchPool: narrow pooled batch sorts and dedups row IDs ascending an
     defer ple_prefill_prefetch_override = null;
     var t = try NgramTable.open(path);
     defer t.close();
+    t.disablePageCache();
     const pool = t.pool orelse return error.TestExpectedPool;
 
     const palette = [_]i64{ 3999, 17, 2048, 0, 1024, 513, 3000 };
@@ -2241,6 +2617,7 @@ test "ngram row cache: headroom gating and quantized and bf16 caches eliminate r
         status_mod.total_mem_override = 64 * gib;
         var tbl = try NgramTable.openBf16(a, root2[0..len2]);
         defer tbl.close();
+        tbl.disablePageCache();
         try testing.expect(tbl.row_cache != null);
         const pool = tbl.pool orelse return error.TestExpectedPool;
 
@@ -2291,6 +2668,7 @@ test "ngram EngramStore integration: scan-resistant RowCache, SUSHI_ENGRAM_THREA
     {
         var opened = try NgramTable.open(path);
         defer opened.close();
+        opened.disablePageCache();
         try testing.expect(opened.row_cache != null);
         const core = opened.pool.?.read_pool.core.?;
         try testing.expectEqual(@as(usize, 0), core.n_workers);
@@ -2303,6 +2681,7 @@ test "ngram EngramStore integration: scan-resistant RowCache, SUSHI_ENGRAM_THREA
     {
         var t = try NgramTable.open(path);
         defer t.close();
+        t.disablePageCache();
         try testing.expect(t.enableRowCache(testing.allocator, NgramRowCache.WAYS));
         const cache = t.row_cache.?;
         const pool = t.pool.?;
@@ -2731,6 +3110,7 @@ test "qwen4 ngram wide bf16 batched RowCache insert populates cache across worke
 
     var tbl = try NgramTable.openBf16WithRamBytes(a, root[0..root_len], 128 * (@as(u64, 1) << 30));
     defer tbl.close();
+    tbl.disablePageCache();
     try testing.expect(tbl.enableRowCache(a, 512)); // 300 rows -> 37 sets x 8 ways = 296 slots; all 260 unique rows fit without eviction
     const pool = tbl.pool orelse return error.TestExpectedPool;
 
@@ -3219,4 +3599,205 @@ test "qwen4 ngram page-cache warm: touches the whole table in the background; cl
     t2.startWarm();
     t2.close();
     try testing.expect(t2.warm_thread == null);
+}
+
+test "ngram mmap arm: quantized single-file gathers are bit-identical to pread with zero pool runs" {
+    if (!NgramTable.mmap_supported) return error.SkipZigTest;
+    const buf = try QuantTableImage.build();
+    defer testing.allocator.free(buf);
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    try td.dir.writeFile(io, .{ .sub_path = "ngram_table.bin", .data = buf });
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try td.dir.realPath(io, &pbuf);
+    var full: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&full, "{s}/ngram_table.bin", .{pbuf[0..root_len]});
+
+    const saved_override = NgramTable.page_cache_override;
+    defer NgramTable.page_cache_override = saved_override;
+    NgramTable.page_cache_override = true;
+
+    var t = try NgramTable.open(path);
+    defer t.close();
+    // Eligible tiny table still maps; the RowCache is evicted by the mapped arm.
+    try testing.expect(t.page_cache);
+    try testing.expect(t.isMapped());
+    try testing.expect(t.mapped != null);
+    try testing.expect(t.row_cache == null);
+    const pool = t.pool orelse return error.TestExpectedPool;
+
+    const n: usize = 700; // > MAP_PAR_MIN: exercises chunked parallel mapped copy
+    const ids = try testing.allocator.alloc(i64, n);
+    defer testing.allocator.free(ids);
+    for (ids, 0..) |*r, i| r.* = @intCast((i *% 1237) % QuantTableImage.ROWS);
+    const got_f32 = try testing.allocator.alloc(f32, n * t.dim);
+    defer testing.allocator.free(got_f32);
+    const ref_f32 = try testing.allocator.alloc(f32, n * t.dim);
+    defer testing.allocator.free(ref_f32);
+    const got_bf16 = try testing.allocator.alloc(u16, n * t.dim);
+    defer testing.allocator.free(got_bf16);
+    const ref_bf16 = try testing.allocator.alloc(u16, n * t.dim);
+    defer testing.allocator.free(ref_bf16);
+
+    const runs0 = pool.runs.load(.monotonic);
+    const wp0 = pool.wide_preads.load(.monotonic);
+    const np0 = pool.narrow_preads.load(.monotonic);
+    try t.gatherChecked(ids, got_f32);
+    try t.gatherQuantToBf16Checked(ids, got_bf16);
+    // Zero-syscall: no pool runs and no pread counters moved.
+    try testing.expectEqual(runs0, pool.runs.load(.monotonic));
+    try testing.expectEqual(wp0, pool.wide_preads.load(.monotonic));
+    try testing.expectEqual(np0, pool.narrow_preads.load(.monotonic));
+
+    // `row`/`rowQuantBf16` also read the mapping: identical bytes, and their
+    // outputs define the reference the pooled `pread` path must match after unmap.
+    for (ids, 0..) |r, i| {
+        try t.row(@intCast(r), ref_f32[i * t.dim ..][0..t.dim]);
+        try t.rowQuantBf16(@intCast(r), ref_bf16[i * t.dim ..][0..t.dim]);
+    }
+    try testing.expectEqualSlices(f32, ref_f32, got_f32);
+    try testing.expectEqualSlices(u16, ref_bf16, got_bf16);
+
+    // Bad ids fail cleanly (never a fault on the mapping).
+    try testing.expectError(error.NgramReadFailed, t.gatherChecked(&.{-1}, got_f32[0..t.dim]));
+    try testing.expectError(error.NgramReadFailed, t.gatherQuantToBf16Checked(&.{@intCast(t.rows)}, got_bf16[0..t.dim]));
+
+    // disablePageCache unmaps + restores F_NOCACHE; the pool path is bit-identical.
+    t.disablePageCache();
+    try testing.expect(!t.page_cache);
+    try testing.expect(t.mapped == null);
+    try testing.expect(!t.isMapped());
+    @memset(got_f32, 0);
+    @memset(got_bf16, 0);
+    try t.gatherChecked(ids, got_f32);
+    try t.gatherQuantToBf16Checked(ids, got_bf16);
+    try testing.expect(pool.runs.load(.monotonic) > runs0);
+    try testing.expectEqualSlices(f32, ref_f32, got_f32);
+    try testing.expectEqualSlices(u16, ref_bf16, got_bf16);
+}
+
+test "ngram mmap arm: sharded bf16 gathers are bit-identical to pread with zero pool runs" {
+    if (!NgramTable.mmap_supported) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+
+    const rows_per: usize = 64;
+    const dim: usize = 8;
+    const data_bytes = rows_per * dim * 2;
+    const key0 = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight";
+    const key1 = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight";
+    const hdr = try std.fmt.allocPrint(a, "{{\"{s}\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[0,{d}]}},\"{s}\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}}}", .{ key0, rows_per, dim, data_bytes, key1, rows_per, dim, data_bytes, data_bytes * 2 });
+    defer a.free(hdr);
+    const file_buf = try a.alloc(u8, 8 + hdr.len + data_bytes * 2);
+    defer a.free(file_buf);
+    std.mem.writeInt(u64, file_buf[0..8], hdr.len, .little);
+    @memcpy(file_buf[8 .. 8 + hdr.len], hdr);
+    for (0..rows_per * 2 * dim) |idx| std.mem.writeInt(u16, file_buf[8 + hdr.len + idx * 2 ..][0..2], @truncate(0x3F80 +% idx *% 13), .little);
+    try td.dir.writeFile(io, .{ .sub_path = "shards.safetensors", .data = file_buf });
+    const index = try std.fmt.allocPrint(a, "{{\"weight_map\":{{\"{s}\":\"shards.safetensors\",\"{s}\":\"shards.safetensors\"}}}}", .{ key0, key1 });
+    defer a.free(index);
+    try td.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = index });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try td.dir.realPath(io, &root_buf);
+
+    const saved_override = NgramTable.page_cache_override;
+    defer NgramTable.page_cache_override = saved_override;
+    NgramTable.page_cache_override = true;
+
+    var tbl = try NgramTable.openBf16(a, root_buf[0..root_len]);
+    defer tbl.close();
+    try testing.expect(tbl.page_cache);
+    try testing.expect(tbl.isMapped());
+    try testing.expect(tbl.shard_mapped != null);
+    try testing.expect(tbl.row_cache == null);
+    try testing.expectEqual(@as(u64, rows_per * 2), tbl.rows);
+    const pool = tbl.pool orelse return error.TestExpectedPool;
+
+    const n: usize = 600;
+    var ids: [n]i64 = undefined;
+    for (&ids, 0..) |*r, i| r.* = @intCast((i *% 37) % (rows_per * 2));
+    const got_f32 = try a.alloc(f32, n * dim);
+    defer a.free(got_f32);
+    const ref_f32 = try a.alloc(f32, n * dim);
+    defer a.free(ref_f32);
+    const got_w = try a.alloc(u16, n * dim);
+    defer a.free(got_w);
+    const ref_w = try a.alloc(u16, n * dim);
+    defer a.free(ref_w);
+
+    const runs0 = pool.runs.load(.monotonic);
+    const wp0 = pool.wide_preads.load(.monotonic);
+    const np0 = pool.narrow_preads.load(.monotonic);
+    try tbl.gatherChecked(&ids, got_f32);
+    try tbl.gatherBf16Checked(a, &ids, got_w);
+    try testing.expectEqual(runs0, pool.runs.load(.monotonic));
+    try testing.expectEqual(wp0, pool.wide_preads.load(.monotonic));
+    try testing.expectEqual(np0, pool.narrow_preads.load(.monotonic));
+
+    for (ids, 0..) |r, i| {
+        try tbl.row(@intCast(r), ref_f32[i * dim ..][0..dim]);
+        for (0..dim) |c| {
+            const at = 8 + hdr.len + (@as(usize, @intCast(r)) * dim + c) * 2;
+            ref_w[i * dim + c] = std.mem.readInt(u16, file_buf[at..][0..2], .little);
+        }
+    }
+    try testing.expectEqualSlices(f32, ref_f32, got_f32);
+    try testing.expectEqualSlices(u16, ref_w, got_w);
+    try testing.expectError(error.NgramReadFailed, tbl.gatherChecked(&.{-1}, got_f32[0..dim]));
+
+    // disablePageCache unmaps every shard mapping and restores the pread path.
+    tbl.disablePageCache();
+    try testing.expect(!tbl.page_cache);
+    try testing.expect(tbl.shard_mapped == null);
+    try testing.expect(!tbl.isMapped());
+    @memset(got_f32, 0);
+    @memset(got_w, 0);
+    try tbl.gatherChecked(&ids, got_f32);
+    try tbl.gatherBf16Checked(a, &ids, got_w);
+    try testing.expect(pool.runs.load(.monotonic) > runs0);
+    try testing.expectEqualSlices(f32, ref_f32, got_f32);
+    try testing.expectEqualSlices(u16, ref_w, got_w);
+}
+
+test "ngram mmap arm: close stops the warm thread and unmaps without leaks" {
+    if (!NgramTable.mmap_supported) return error.SkipZigTest;
+    const buf = try QuantTableImage.build();
+    defer testing.allocator.free(buf);
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    try td.dir.writeFile(io, .{ .sub_path = "ngram_table.bin", .data = buf });
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try td.dir.realPath(io, &pbuf);
+    var full: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&full, "{s}/ngram_table.bin", .{pbuf[0..root_len]});
+
+    const saved_override = NgramTable.page_cache_override;
+    defer NgramTable.page_cache_override = saved_override;
+    NgramTable.page_cache_override = true;
+
+    // Open (maps), start the warm, then close mid-warm: close must stopWarm
+    // first, munmap, and leave no mapping or thread behind.
+    var t = try NgramTable.open(path);
+    try testing.expect(t.isMapped());
+    t.startWarm();
+    try testing.expect(t.warm_thread != null);
+    t.close();
+    try testing.expect(t.warm_thread == null);
+    try testing.expect(t.mapped == null);
+    try testing.expect(!t.page_cache);
+    try testing.expect(t.fd == -1);
+
+    // Open where mmap fails (fd closed first) stays on pread without crashing.
+    var t2 = try NgramTable.open(path);
+    defer t2.close();
+    _ = std.c.close(t2.fd);
+    t2.fd = -1;
+    t2.mapped = null;
+    t2.tryMapSingle();
+    try testing.expect(t2.mapped == null);
+    try testing.expect(!t2.isMapped());
 }
