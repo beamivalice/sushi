@@ -726,8 +726,8 @@ test "drafter rows: split calib (k=0) and calib_tail (k>=1) learn tail under-con
     try testing.expect(p.calib_tail.probability(0.55) > 0.80);
     try testing.expect(p.rows(&block) > before_rows);
 
-    // Stopping-time isolation: accepted == 0 updates only k=0 (calib); accepted == 1 updates k=0 and k=1 only.
-    var iso = Policy{};
+    // Stopping-time isolation on resident priors: accepted == 0 updates only k=0 (calib); accepted == 1 updates k=0 and k=1 only.
+    var iso = Policy.initWithPriors(.{}, 5, .{ .plain_ms = 24.0, .step_ms = 2.5, .draft_ms = 3.0 });
     const c0 = logit(0.95);
     const c1 = logit(0.55);
     const c2 = logit(0.20);
@@ -739,30 +739,37 @@ test "drafter rows: split calib (k=0) and calib_tail (k>=1) learn tail under-con
     try testing.expectEqual(tail_bin0_before, iso.calib_tail.seen[0]);
     try testing.expect(iso.calib_tail.seen[1] > tail_seen_before[1]);
 
-    // Unbiased tail prior on a fresh Policy starts at raw confidence and adapts downward when tail drafts miss.
-    var over = Policy{};
+    // Unbiased tail prior on a fresh resident Policy starts at raw confidence and adapts downward when tail drafts miss.
+    var over = Policy.initWithPriors(.{}, 5, .{ .plain_ms = 24.0, .step_ms = 2.5, .draft_ms = 3.0 });
     try testing.expectApproxEqAbs(@as(f32, 0.55), over.calib_tail.probability(0.55), 1e-4);
     for (0..20) |_| over.observeRound(&.{ c0, c1, c1 }, 4, 1, 3.0, 31.5);
     try testing.expect(over.calib_tail.probability(0.55) < 0.40);
+
+    // Streamed priors (default prior_step = 9 ms) keep unified calibration so low k=0 acceptance cools tail widths.
+    var streamed = Policy{};
+    const s_tail_before = streamed.calib_tail.seen;
+    for (0..20) |_| streamed.observeRound(&.{ c1, c1, c1 }, 4, 0, 3.2, 35.0);
+    try testing.expectEqual(s_tail_before, streamed.calib_tail.seen);
+    try testing.expect(streamed.calib.probability(0.55) < 0.40);
 }
 
-test "drafter rows: draftLimit skips short_drafts clamping on fast resident drafters and only counts zero-accept rounds" {
+test "drafter rows: draftLimit skips short_drafts clamping on fast resident drafters and clamps streamed loads" {
     const conf = [_]f32{ 0.5, 0.5, 0.5, 0.5, 0.5 };
-    // Fast TP4 resident drafter (draft_ms / plain_ms = 1.4 / 11.5 < 0.20): never clamps to short_drafts.
+    // Fast TP4 resident drafter (prior = 0.65, draft_ms / plain_ms < 0.20): only counts accepted == 0 and never clamps.
     var tp4 = Policy.initWithPriors(.{}, 5, .{ .plain_ms = 11.5, .step_ms = 0.65, .draft_ms = 1.4 });
+    for (0..6) |_| tp4.observeRound(&conf, 4, 1, 1.2, 13.5);
+    try testing.expectEqual(@as(u2, 0), tp4.low_stages);
     for (0..5) |_| tp4.observeRound(&conf, 4, 0, 1.2, 13.5);
     try testing.expectEqual(@as(u2, 3), tp4.low_stages);
     try testing.expectEqual(@as(?u32, null), tp4.draftLimit());
 
-    // Slow/streamed drafter (draft_ms / plain_ms = 6 / 28 >= 0.20): accepted == 1 never advances low_stages,
-    // 3 consecutive zero-accept rounds clamp to short_drafts, and a single accepted draft clears the clamp.
+    // Streamed drafter (default prior_step = 9 ms): clamps to short_drafts after 3 consecutive accepted < short_drafts
+    // rounds even when draft_ms is ~3.2 ms (< 0.20 * plain_ms), and clears once accepted >= short_drafts.
     var slow = Policy.init(.{}, 5);
-    for (0..6) |_| slow.observeRound(&conf, 4, 1, 6.0, 55.0);
-    try testing.expectEqual(@as(u2, 0), slow.low_stages);
-    try testing.expectEqual(@as(?u32, null), slow.draftLimit());
-    for (0..3) |_| slow.observeRound(&conf, 4, 0, 6.0, 55.0);
+    for (0..3) |_| slow.observeRound(&conf, 4, 1, 3.2, 35.0);
+    try testing.expectEqual(@as(u2, 3), slow.low_stages);
     try testing.expectEqual(@as(?u32, Policy.short_drafts), slow.draftLimit());
-    slow.observeRound(&conf, 3, 1, 6.0, 46.0);
+    slow.observeRound(&conf, 3, 2, 3.2, 32.0);
     try testing.expectEqual(@as(u2, 0), slow.low_stages);
     try testing.expectEqual(@as(?u32, null), slow.draftLimit());
 }
