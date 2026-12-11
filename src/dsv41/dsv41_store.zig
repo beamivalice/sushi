@@ -1923,9 +1923,9 @@ test "dsv41 store: ensureFixedOwners sizes spec_undo.win to window without DSpar
     try testing.expect(st.points.?.slots[0].layers[1][1] == null);
 }
 
-test "dsv41 store: PassFixed decouples 16 joined slots from 32-row narrow buffers" {
+test "dsv41 store: PassFixed decouples 16 joined slots from NAX_ROWS_MAX narrow buffers" {
     try testing.expectEqual(@as(usize, 16), max_joined_slots);
-    try testing.expectEqual(@as(usize, 32), narrow_cap);
+    try testing.expectEqual(@max(@as(usize, cfg_mod.verify_rows), @as(usize, @intCast(exl3.project_rows.NAX_ROWS_MAX))), narrow_cap);
     try testing.expectEqual(@as(usize, 17), spec_cap);
     try testing.expectEqual(@as(usize, 17), slot_row_cap);
     try testing.expectEqual(slot_row_cap, PassFixed.urowsSlotRows());

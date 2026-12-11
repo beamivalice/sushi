@@ -488,7 +488,7 @@ fn resolveCapVerdictsLocked(
     defer live_ids.deinit(sch.allocator);
     var pass: u8 = 0;
     while (true) : (pass += 1) {
-        var live_buf: [32]sched_policy.AdmitCand = undefined;
+        var live_buf: [sched_policy.MAX_BATCH_GROUP]sched_policy.AdmitCand = undefined;
         const n_live = heldExclusive(&live_buf, &.{ sch.prefilling.items, sch.decoding.items }, sch.cleanup_head, slotExclusiveDecode);
         for (sch.pending.items[0..n_cands], 0..) |s, i| {
             const model = @as(usize, @intFromPtr(s.model));

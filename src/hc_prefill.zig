@@ -314,7 +314,7 @@ test "hc prefill: B=32 and B=64 S=1 batched decode match unfused hcGroupNorm + m
     const H: c_int = 128;
     const nw = try rand(rnd, &.{ HC, H }, s);
     defer _ = mlx.mlx_array_free(nw);
-    const iw = try rand(rnd, &.{ HC, HC * H }, s);
+    const iw = try rand(rnd, &.{ HC * H, HC }, s);
     defer _ = mlx.mlx_array_free(iw);
     const eps = try mlx.newFloat(1e-6);
     defer _ = mlx.mlx_array_free(eps);

@@ -638,7 +638,7 @@ fn gatedFullAttnImpl(
             if (try qwen4_qsa.qsaBatchedAttn(self, ctx, slots, q_rope, layer, seq_len, attn_scale)) |gathered| {
                 _ = mlx.mlx_array_free(attn_out_b);
                 attn_out_b = gathered;
-            } else if (self.arch_state.qwen4.model != null and ctx.arch_ctx.qwen4.qsa_mask.ctx == null and batchedAttnUsesPerSlot(&self.config, slots, nax_gate.verifyQmmNaxAvailable())) {
+            } else if (self.arch_state.qwen4.model != null and ctx.arch_ctx.qwen4.qsa_mask.ctx == null and batchedAttnUsesPerSlot(&self.config, mlx.engine.isStream(self.s), nax_gate.verifyQmmNaxAvailable())) {
                 // Cooler has no fused array-mask SDPA kernel for `.vector` rows; when all slots
                 // are below QSA budget (no `qsa_blocks` / `qsa_mask`), run unpadded per-slot
                 // SDPA on each slot's exact KV slice and stack back to `[N, H, S, D]` while
@@ -1207,30 +1207,31 @@ pub fn gatedDeltaNet(
 }
 
 /// Below 1024 KV tokens the stacked arm pads/stacks KV and builds a
-/// per-layer additive mask. On NAX Macs at `head_dim == 256` (both
-/// `qwen4_exp` and `qwen4_moe` full-attention layers), attending each
-/// slot's own view beats that even below the floor (mlx-serve #1666);
-/// non-NAX and non-256 keep the stacked arm. The caller keeps the QSA
-/// pad-waste cap intact by only taking this arm when no QSA mask is active.
-pub fn batchedAttnUsesPerSlot(cfg: *const trunk_mod.ModelConfig, slots: []const *ForwardCtx, nax: bool) bool {
-    _ = slots;
+/// per-layer additive mask. On Cooler (`on_engine`), there is no fused
+/// array-mask SDPA kernel for `.vector` rows so per-slot SDPA always wins.
+/// On legacy MLX (`!on_engine`), NAX Macs at `head_dim == 256` (both
+/// `qwen4_exp` and `qwen4_moe` full-attention layers) also beat the stacked
+/// arm even below 1024 KV (mlx-serve #1666); non-NAX and non-256 keep the
+/// stacked arm. The caller keeps the QSA pad-waste cap intact by only taking
+/// this arm when no QSA mask is active.
+pub fn batchedAttnUsesPerSlot(cfg: *const trunk_mod.ModelConfig, on_engine: bool, nax: bool) bool {
+    if (on_engine) return true;
     const is_qwen4 = std.mem.eql(u8, cfg.model_type, "qwen4_exp") or std.mem.eql(u8, cfg.model_type, "qwen4_moe") or std.mem.eql(u8, cfg.model_type, "qwen4_moe_text");
-    if (!is_qwen4) return false;
-    if (nax and cfg.head_dim == 256) return true;
-    // No NAX 1024-floor helper exists in this trunk: without NAX hd=256 the
-    // stacked arm stays authoritative below 1024, so only the NAX branch fires.
-    return false;
+    return is_qwen4 and nax and cfg.head_dim == 256;
 }
 
-test "batchedAttnUsesPerSlot: NAX hd=256 engages per-slot below 1024, non-NAX/non-256 keep stacked" {
+test "batchedAttnUsesPerSlot: Cooler always uses per-slot; legacy MLX engages per-slot on NAX hd=256 only" {
     var cfg256 = trunk_mod.ModelConfig{ .model_type = "qwen4_exp", .head_dim = 256 };
-    try testing.expect(batchedAttnUsesPerSlot(&cfg256, &.{}, true));
-    try testing.expect(!batchedAttnUsesPerSlot(&cfg256, &.{}, false));
+    try testing.expect(batchedAttnUsesPerSlot(&cfg256, true, false));
+    try testing.expect(batchedAttnUsesPerSlot(&cfg256, false, true));
+    try testing.expect(!batchedAttnUsesPerSlot(&cfg256, false, false));
     cfg256.model_type = "qwen4_moe";
-    try testing.expect(batchedAttnUsesPerSlot(&cfg256, &.{}, true));
-    try testing.expect(!batchedAttnUsesPerSlot(&cfg256, &.{}, false));
+    try testing.expect(batchedAttnUsesPerSlot(&cfg256, true, false));
+    try testing.expect(batchedAttnUsesPerSlot(&cfg256, false, true));
+    try testing.expect(!batchedAttnUsesPerSlot(&cfg256, false, false));
     var cfg128 = trunk_mod.ModelConfig{ .model_type = "qwen4_exp", .head_dim = 128 };
-    try testing.expect(!batchedAttnUsesPerSlot(&cfg128, &.{}, true));
+    try testing.expect(batchedAttnUsesPerSlot(&cfg128, true, false));
+    try testing.expect(!batchedAttnUsesPerSlot(&cfg128, false, true));
     var other = trunk_mod.ModelConfig{ .model_type = "llama", .head_dim = 256 };
-    try testing.expect(!batchedAttnUsesPerSlot(&other, &.{}, true));
+    try testing.expect(!batchedAttnUsesPerSlot(&other, false, true));
 }

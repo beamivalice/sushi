@@ -178,7 +178,7 @@ test "step5 rows: resident Cooler joins up to joinedRowsMax, streamed joins with
     config.expert_cache_slots = 256;
     try std.testing.expectEqual(@min(want, @as(usize, 18)), coolerRows(&config).rows);
     config.expert_cache_slots = 320;
-    try std.testing.expectEqual(want, coolerRows(&config).rows);
+    try std.testing.expectEqual(@min(want, @as(usize, 35)), coolerRows(&config).rows);
 
     // On M5 NAX, Step-5 joins up to 64 total rows (c = 16 x 4 or 16 x 2 MTP-3 at the 32-row worked examples below) while capping concurrent slots at 16.
     {

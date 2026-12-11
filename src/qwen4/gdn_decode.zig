@@ -575,7 +575,7 @@ var cfg_key: ?Widths = null;
 /// Index = token count; 1 is the decode kernel's, 2..MAX_SEQ the verify kernel's; [1] holds the uncaptured ones.
 var cfgs: [2][MAX_SEQ + 1]?mlx.mlx_fast_metal_kernel_config = @splat(@splat(null));
 /// Decode (t_len == 1) configs by batch row B, index = B (B=1 uses cfgs[1][1]).
-var cfgs_decode: [65]?mlx.mlx_fast_metal_kernel_config = @splat(null);
+var cfgs_decode: [trunk_mod.MAX_BATCH_ROWS + 1]?mlx.mlx_fast_metal_kernel_config = @splat(null);
 
 fn makeKernel(name: [*:0]const u8, outs: []const [*:0]const u8, source: [*:0]const u8) !mlx.mlx_fast_metal_kernel {
     const ins = [_][*:0]const u8{ "qkv", "a_in", "b_in", "conv_state", "state_in", "conv_w", "A_log", "dt_bias", "q_scale", "k_scale" };

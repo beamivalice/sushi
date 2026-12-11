@@ -3790,7 +3790,7 @@ fn tryGdnDecodeRecur(
             return if (dims.skip_output) try standinRef(f.gated) else try applyGdnOutProj(self, f.gated, la);
         }
     }
-    if (dims.seq_len == 1 and !capture and gdnDecodeFusedEnabled()) {
+    if (!batched_decode and dims.seq_len == 1 and !capture and gdnDecodeFusedEnabled()) {
         const dsts = gdn_decode.DirectDsts{
             .conv_out = if (direct_conv) |d| d.owner else null,
             .ssm_out = if (direct_ssm) |d| d.owner else null,
