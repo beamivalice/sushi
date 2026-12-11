@@ -1506,3 +1506,182 @@ test "R2L-02: VerifyRollback.capture and restore preserve QsaEntryAccel.loop_ext
     try mlx.check(mlx.mlx_array_item_float32(&val, sum_f32));
     try testing.expectApproxEqAbs(@as(f32, 8.0), val, 1e-3);
 }
+
+test "qwen4AttnWith: Cooler batched unpadded per-slot SDPA matches solo across ragged KV lengths (S=1 and S>1)" {
+    try mlx.requireGpu();
+    const qwen4_attn = @import("qwen4_attn.zig");
+
+    const N: usize = 3;
+    const hidden: c_int = 64;
+    const hq: c_int = 8;
+    const hkv: c_int = 2;
+    const hd: c_int = 256;
+    const init_kvs = [N]c_int{ 7, 13, 5 };
+
+    for ([_]bool{ false, true }) |on_engine| {
+        const was = mlx.engine.enabled;
+        mlx.engine.enabled = on_engine;
+        defer test_support.restoreEngine(was);
+        const s = if (on_engine) mlx.engine.stream() else mlx.gpuStream();
+        const scope = mlx.engine.enter(s);
+        defer scope.end();
+
+        var prng = std.Random.DefaultPrng.init(0x1668_A77A);
+        const rnd = prng.random();
+
+        var dummy_cache = try KVCache.init(testing.allocator, 0);
+        defer dummy_cache.deinit();
+        var xfm = std.mem.zeroInit(Trunk, .{
+            .s = s,
+            .allocator = testing.allocator,
+            .cache = dummy_cache,
+            .config = .{ .model_type = "qwen4_exp" },
+        });
+        defer xfm.clearQkAngleCache();
+        xfm.config.num_hidden_layers = 1;
+        xfm.config.hidden_size = @intCast(hidden);
+        xfm.config.num_attention_heads = @intCast(hq);
+        xfm.config.num_key_value_heads = @intCast(hkv);
+        xfm.config.head_dim = @intCast(hd);
+        xfm.config.query_pre_attn_scalar = @intCast(hd);
+        xfm.config.partial_rotary_factor = 0.25;
+        xfm.config.rope_theta = 10000.0;
+        xfm.config.rms_norm_eps = 1e-6;
+        xfm.config.attn_output_gate = true;
+        var q4_bytes: [@sizeOf(qwen4_exp.Qwen4State)]u8 align(@alignOf(qwen4_exp.Qwen4State)) = @splat(0);
+        xfm.arch_state.qwen4.model = @ptrCast(&q4_bytes);
+
+        const q_w = try testRandWeightBf16(rnd, &[_]c_int{ hidden, hq * hd * 2 }, s);
+        defer _ = mlx.mlx_array_free(q_w);
+        const k_w = try testRandWeightBf16(rnd, &[_]c_int{ hidden, hkv * hd }, s);
+        defer _ = mlx.mlx_array_free(k_w);
+        const v_w = try testRandWeightBf16(rnd, &[_]c_int{ hidden, hkv * hd }, s);
+        defer _ = mlx.mlx_array_free(v_w);
+        const o_w = try testRandWeightBf16(rnd, &[_]c_int{ hq * hd, hidden }, s);
+        defer _ = mlx.mlx_array_free(o_w);
+        const q_norm = try testRandUniformBf16(rnd, &[_]c_int{hd}, 0.5, 1.5, s);
+        defer _ = mlx.mlx_array_free(q_norm);
+        const k_norm = try testRandUniformBf16(rnd, &[_]c_int{hd}, 0.5, 1.5, s);
+        defer _ = mlx.mlx_array_free(k_norm);
+
+        const none: mlx.mlx_array = .{ .ctx = null };
+        const fa = FullAttnWeights{
+            .q_w = q_w,
+            .q_s = none,
+            .q_b = none,
+            .k_w = k_w,
+            .k_s = none,
+            .k_b = none,
+            .v_w = v_w,
+            .v_s = none,
+            .v_b = none,
+            .o_w = o_w,
+            .o_s = none,
+            .o_b = none,
+            .q = .{ .dense = q_w },
+            .k = .{ .dense = k_w },
+            .v = .{ .dense = v_w },
+            .o = .{ .dense = o_w },
+            .q_norm = q_norm,
+            .k_norm = k_norm,
+        };
+
+        var solo_caches: [N]KVCache = undefined;
+        var bat_caches: [N]KVCache = undefined;
+        var solo_entries: [N]SSMCacheEntry = undefined;
+        var bat_entries: [N]SSMCacheEntry = undefined;
+        var solo_offs: [N]usize = undefined;
+        var bat_offs: [N]usize = undefined;
+        for (0..N) |i| {
+            solo_caches[i] = try KVCache.init(testing.allocator, 1);
+            solo_caches[i].bound(64);
+            bat_caches[i] = try KVCache.init(testing.allocator, 1);
+            bat_caches[i].bound(64);
+            solo_entries[i] = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false };
+            bat_entries[i] = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false };
+            const k0 = try attn256RandBf16(rnd, &[_]c_int{ 1, hkv, init_kvs[i], hd }, s);
+            defer _ = mlx.mlx_array_free(k0);
+            const v0 = try attn256RandBf16(rnd, &[_]c_int{ 1, hkv, init_kvs[i], hd }, s);
+            defer _ = mlx.mlx_array_free(v0);
+            var sv = try solo_caches[i].update(0, k0, v0, s, 64);
+            sv.deinit();
+            var bv = try bat_caches[i].update(0, k0, v0, s, 64);
+            bv.deinit();
+            solo_offs[i] = @intCast(init_kvs[i]);
+            bat_offs[i] = @intCast(init_kvs[i]);
+        }
+        defer for (0..N) |i| {
+            solo_caches[i].deinit();
+            bat_caches[i].deinit();
+            ssmFreeQsaState(&solo_entries[i]);
+            ssmFreeQsaState(&bat_entries[i]);
+        };
+
+        // Cover both decode width (S=1) and multi-row causal width (S=3).
+        for ([_]c_int{ 1, 3 }) |seq_len| {
+            var x_slots: [N]mlx.mlx_array = @splat(.{ .ctx = null });
+            defer for (x_slots) |a| {
+                if (a.ctx != null) _ = mlx.mlx_array_free(a);
+            };
+            var solo_outs: [N]mlx.mlx_array = @splat(.{ .ctx = null });
+            defer for (solo_outs) |a| {
+                if (a.ctx != null) _ = mlx.mlx_array_free(a);
+            };
+            var slot_ctxs: [N]ForwardCtx = undefined;
+            var slot_ptrs: [N]*ForwardCtx = undefined;
+            var off_buf: [N]i32 = undefined;
+            for (0..N) |i| {
+                x_slots[i] = try attn256RandBf16(rnd, &[_]c_int{ 1, seq_len, hidden }, s);
+                var sctx: ForwardCtx = .{
+                    .cache = &solo_caches[i],
+                    .moe_seq_offset = &solo_offs[i],
+                    .ssm_entries = null,
+                    .capture_hidden = null,
+                    .vision_embeddings = null,
+                };
+                solo_outs[i] = try qwen4_attn.qwen4AttnWith(&xfm, &sctx, x_slots[i], &fa, &solo_entries[i], 0, @intCast(solo_offs[i]), 0, 1, seq_len, seq_len > 1);
+                solo_offs[i] += @intCast(seq_len);
+
+                slot_ctxs[i] = .{
+                    .cache = &bat_caches[i],
+                    .moe_seq_offset = &bat_offs[i],
+                    .ssm_entries = null,
+                    .capture_hidden = null,
+                    .vision_embeddings = null,
+                };
+                slot_ptrs[i] = &slot_ctxs[i];
+                off_buf[i] = @intCast(bat_offs[i]);
+            }
+
+            const x_bat = try Trunk.concatAxis0(s, &x_slots);
+            defer _ = mlx.mlx_array_free(x_bat);
+            const off_shape = [_]c_int{@intCast(N)};
+            const rope_offs = try mlx.newData(&off_buf, &off_shape, .int32);
+            defer _ = mlx.mlx_array_free(rope_offs);
+            var scratch_off: usize = bat_offs[0];
+            var bctx: ForwardCtx = .{
+                .cache = &bat_caches[0],
+                .moe_seq_offset = &scratch_off,
+                .ssm_entries = null,
+                .capture_hidden = null,
+                .vision_embeddings = null,
+                .batch_slots = &slot_ptrs,
+                .batch_rope_offsets = rope_offs,
+            };
+
+            const bat_out = try qwen4_attn.qwen4AttnWith(&xfm, &bctx, x_bat, &fa, &bat_entries[0], 0, 0, 0, @intCast(N), seq_len, seq_len > 1);
+            defer _ = mlx.mlx_array_free(bat_out);
+            for (0..N) |i| {
+                bat_offs[i] += @intCast(seq_len);
+                try testing.expect(slot_ctxs[i].arch_ctx.qwen4.qsa_mask.ctx == null);
+                try testing.expect(slot_ctxs[i].arch_ctx.qwen4.qsa_blocks.ctx == null);
+            }
+            try testing.expect(bctx.arch_ctx.qwen4.qsa_mask.ctx == null);
+            try testing.expect(bctx.arch_ctx.qwen4.qsa_blocks.ctx == null);
+
+            const want = try Trunk.concatAxis0(s, &solo_outs);
+            defer _ = mlx.mlx_array_free(want);
+            try testing.expect((try attn256MaxDiff(bat_out, want, s)) <= 2e-2);
+        }
+    }
+}
