@@ -18,6 +18,8 @@ pub const Cell = struct {
     n: u32 = 0,
     /// EMA variance of the folded samples (0 on a reseed or a sibling extrapolation).
     variance: f32 = 0,
+    /// Sum of squared sample weights (`1/n` during the running-mean window, EMA thereafter) for SEM bounds.
+    mean_weight_sq: f32 = 1,
     /// Observations folded since cold start or the last stale reseed past `RESEED_GAP`.
     fresh: u32 = 0,
     /// `Table.shape_seq` at the last fold — the reseed clock.
@@ -305,6 +307,7 @@ pub const SizeCell = struct {
     n: u8 = 0,
     ms: f32 = 0,
     variance: f32 = 0,
+    mean_weight_sq: f32 = 1,
     samples: u32 = 0,
     /// `Table.shape_seq` at the last fold — the reseed clock.
     last_seen: u32 = 0,
@@ -334,12 +337,13 @@ pub const SizeTable = struct {
         if (!std.math.isFinite(ms) or ms <= 0) return .bad_sample;
         const cell = self.cellFor(n) orelse return .out_of_range;
         if (cell.n == 0 or clock -% cell.last_seen > RESEED_GAP) {
-            cell.* = .{ .n = @intCast(n), .ms = ms, .variance = 0, .samples = 1, .last_seen = clock };
+            cell.* = .{ .n = @intCast(n), .ms = ms, .variance = 0, .mean_weight_sq = 1, .samples = 1, .last_seen = clock };
             return .reseeded;
         }
         const beta: f32 = if (cell.samples < MIN_SAMPLES) 1.0 / @as(f32, @floatFromInt(cell.samples + 1)) else BETA;
         const delta = ms - cell.ms;
         cell.variance = (1 - beta) * (cell.variance + beta * delta * delta);
+        cell.mean_weight_sq = (1 - beta) * (1 - beta) * cell.mean_weight_sq + beta * beta;
         cell.ms += beta * delta;
         cell.samples +|= 1;
         cell.last_seen = clock;
@@ -351,7 +355,7 @@ pub const SizeTable = struct {
         if (n == 0 or n > SIZE_SLOTS) return null;
         const cell = &self.cells[n - 1];
         if (cell.n == 0 or cell.samples < MIN_SAMPLES) return null;
-        return .{ .ms = cell.ms, .tok = @floatFromInt(n), .n = cell.samples, .variance = cell.variance, .fresh = cell.samples, .last_seen = cell.last_seen };
+        return .{ .ms = cell.ms, .tok = @floatFromInt(n), .n = cell.samples, .variance = cell.variance, .mean_weight_sq = cell.mean_weight_sq, .fresh = cell.samples, .last_seen = cell.last_seen };
     }
 
     /// The plain tick an unpriced `n`-row burst prices its probe from: this row count's own, else the
@@ -366,6 +370,7 @@ pub const SizeTable = struct {
         sibling.ms *= @max(ratio, 1.0);
         sibling.tok = @floatFromInt(n);
         sibling.variance = 0;
+        sibling.mean_weight_sq = 1;
         sibling.fresh = 1;
         return sibling;
     }
@@ -631,11 +636,13 @@ test "group-size variance: tick propagates own variance while sibling extrapolat
     _ = table.observe(4, 44.0, 3);
     const own4 = table.tick(4).?;
     try testing.expect(own4.variance > 0);
+    try testing.expectApproxEqAbs(@as(f32, 1.0 / 3.0), own4.mean_weight_sq, 1e-5);
 
     var measured: [SIZE_SLOTS]usize = undefined;
     const n_measured = table.measured(&measured);
     const sib8 = table.priceFor(8, measured[0..n_measured]).?;
     try testing.expectEqual(@as(f32, 0), sib8.variance);
+    try testing.expectEqual(@as(f32, 1), sib8.mean_weight_sq);
     try testing.expectEqual(@as(f32, own4.ms * 2.0), sib8.ms);
 
     _ = table.observe(8, 55.0, 4);
@@ -643,5 +650,8 @@ test "group-size variance: tick propagates own variance while sibling extrapolat
     _ = table.observe(8, 65.0, 6);
     const own8 = table.tick(8).?;
     try testing.expect(own8.variance > 0);
+    try testing.expectApproxEqAbs(@as(f32, 1.0 / 3.0), own8.mean_weight_sq, 1e-5);
     try testing.expectEqual(own8.variance, table.priceFor(8, measured[0..n_measured]).?.variance);
+    _ = table.observe(8, 60.0, 7);
+    try testing.expect(table.tick(8).?.mean_weight_sq < own8.mean_weight_sq);
 }
