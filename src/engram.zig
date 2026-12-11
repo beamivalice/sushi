@@ -705,7 +705,8 @@ pub const Table = struct {
         _ = gpa; // the read-only mapping itself needs no allocator
         if (!self.page_cache or !engram_store.mmap_supported) return;
         if (self.mapped == null) {
-            self.mapped = engram_store.tryMmap(self.fd, engram_store.fileLenOf(self.fd)) orelse return;
+            const flen = engram_store.fileLenOf(self.fd) orelse return;
+            self.mapped = engram_store.tryMmap(self.fd, flen) orelse return;
         }
         if (self.cache) |c| {
             // Mapped gathers never consult the RowCache; holding both wastes live RAM.
