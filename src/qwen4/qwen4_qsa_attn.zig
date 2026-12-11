@@ -1965,19 +1965,17 @@ test "qsa batched slots S=1: one slots launch is byte-identical to per-slot spar
             const vfull = try attn256RandBf16(rnd, &[_]c_int{ 1, hkv, caps[i], hd }, s);
             defer _ = mlx.mlx_array_free(vfull);
             var kslice = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(kslice);
             try mlx.check(mlx.mlx_slice(&kslice, kfull, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, hkv, kvs[i], hd }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
             var vslice = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(vslice);
             try mlx.check(mlx.mlx_slice(&vslice, vfull, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, hkv, kvs[i], hd }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
-            // Quantize the full-capacity buffer, then slice the triples to the
-            // live length: rows 0..kv are the same codes either way (quantization
-            // is per-row), and the slice keeps the capacity stride — exactly the
-            // production cache layout the slots kernel derives strides from.
+            // Quantize and materialize the full-capacity buffer before slicing to the
+            // live length so the slice preserves the true pre-allocated capacity stride
+            // (matching production KVCache buffers).
             var kq_full = try kv_quant.quantizeAffine(s, kfull, 64, 8);
             defer kq_full.deinit();
             var vq_full = try kv_quant.quantizeAffine(s, vfull, 64, 8);
             defer vq_full.deinit();
+            for ([_]mlx.mlx_array{ kq_full.q, kq_full.scales, kq_full.biases, vq_full.q, vq_full.scales, vq_full.biases }) |arr| try mlx.check(mlx.mlx_array_eval(arr));
             quants[i].kq = .{
                 .q = try sliceKv(s, kq_full.q, kvs[i]),
                 .scales = try sliceKv(s, kq_full.scales, kvs[i]),
@@ -1988,6 +1986,7 @@ test "qsa batched slots S=1: one slots launch is byte-identical to per-slot spar
                 .scales = try sliceKv(s, vq_full.scales, kvs[i]),
                 .biases = try sliceKv(s, vq_full.biases, kvs[i]),
             };
+            for ([_]mlx.mlx_array{ quants[i].kq.q, quants[i].kq.scales, quants[i].kq.biases, quants[i].vq.q, quants[i].vq.scales, quants[i].vq.biases }) |arr| try mlx.check(mlx.mlx_array_eval(arr));
             dense_kv[i].k = kslice;
             dense_kv[i].v = vslice;
         }

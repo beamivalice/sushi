@@ -882,13 +882,13 @@ pub const QSA_ATTN_CONSTS =
     \\constexpr int KT_CAP = BK / 8;
     \\constexpr int KV_ELEMS = (DK * LDK > BK * (DV + 8)) ? DK * LDK : BK * (DV + 8);
     \\#endif
-    \\// Per-length split counts ride the grid, never a template.
-    \\const int NSPLIT = int(threadgroups_per_grid.z);
 ;
 
 /// Solo split pass prologue: batch pinned to 1, grid z carries the split index.
 pub const QSA_ATTN_SOLO_GRID =
     \\
+    \\// Per-length split counts ride the grid, never a template.
+    \\const int NSPLIT = int(threadgroups_per_grid.z);
     \\const int qL = q_shape[2];
     \\const int kL = kq_shape[2];
     \\const int Hq = q_shape[1];
@@ -1157,6 +1157,7 @@ pub const QSA_ATTN_Q_SOURCE = QSA_ATTN_CONSTS ++ QSA_ATTN_SOLO_GRID ++ QSA_ATTN_
 /// plain names; absent slots repeat slot 0 buffers and never run.
 pub const QSA_ATTN_SLOTS_GRID =
     \\
+    \\const int NSPLIT = meta[11];
     \\const int bb = int(threadgroup_position_in_grid.z) / NSPLIT;
     \\const int jsp = int(threadgroup_position_in_grid.z) - bb * NSPLIT;
     \\const int s = int(threadgroup_position_in_grid.x);
@@ -1176,10 +1177,11 @@ pub const QSA_ATTN_SLOTS_GRID =
     \\const device auto* vbi = bb == 1 ? vbi1 : bb == 2 ? vbi2 : bb == 3 ? vbi3 : vbi0;
     \\const long qS[4] = {(long)Hq * qL * DK, (long)qL * DK, DK, 1};
     \\const long blS[3] = {(long)qL * KB, KB, 1};
-    \\const long kqS[3] = {0, cap * (DK / VPW), DK / VPW};
+    \\const int VPW_SLOT = 32 / BITS;
+    \\const long kqS[3] = {0, cap * (DK / VPW_SLOT), DK / VPW_SLOT};
     \\const long kscS[3] = {0, cap * (DK / GS), DK / GS};
     \\const long kbiS[3] = {0, cap * (DK / GS), DK / GS};
-    \\const long vqS[3] = {0, cap * (DV / VPW), DV / VPW};
+    \\const long vqS[3] = {0, cap * (DV / VPW_SLOT), DV / VPW_SLOT};
     \\const long vscS[3] = {0, cap * (DV / GS), DV / GS};
     \\const long vbiS[3] = {0, cap * (DV / GS), DV / GS};
     \\pacc += (long)bb * Hq * qL * NSPLIT * DV;
@@ -1957,7 +1959,7 @@ pub fn splitKAttnBatchedDispatch(
     if (mlx.mlx_array_dtype(q) != .bfloat16 or mlx.mlx_array_dtype(blocks[0]) != .int32) return null;
     // Every slot: same block-list shape and geometry as slot 0, row-contiguous triples
     // (the kernel indexes the innermost axis with unit stride), capacity >= kv.
-    var meta: [11]i32 = .{ qs[1], key.h_kv, bs0[2] } ++ @as([8]i32, @splat(0));
+    var meta: [12]i32 = .{ qs[1], key.h_kv, bs0[2], 0, 0, 0, 0, 0, 0, 0, 0, key.nsplit };
     var inputs_arr: [28]mlx.mlx_array = undefined;
     for (arrays, blocks, kv_caps, 0..) |arr, blk, cap, i| {
         if (blk.ctx == null or mlx.mlx_array_dtype(blk) != .int32 or !std.mem.eql(c_int, mlx.getShape(blk), bs0)) return null;
@@ -1967,16 +1969,33 @@ pub fn splitKAttnBatchedDispatch(
         if (kq_shape.len != 4 or vq_shape.len != 4 or kq_shape[0] != 1 or vq_shape[0] != 1 or kq_shape[1] != key.h_kv or vq_shape[1] != key.h_kv) return null;
         if (kq_shape[3] != kv_quant.packedWords(qs[3], key.bits) or vq_shape[3] != kv_quant.packedWords(key.dv, key.bits)) return null;
         if (kq_shape[2] != vq_shape[2] or kq_shape[2] > cap or kq_shape[2] < 1) return null;
+        var eff_cap: c_int = cap;
+        var seen_avail_cap: ?c_int = null;
         for (arr) |a| {
             if (a.ctx == null or mlx.mlx_array_ndim(a) != 4) return null;
             // A lazy view reports contiguous strides until evaluated; only an available
-            // array's real innermost stride can be judged (the solo arm's discipline).
+            // array's real strides can be judged (the solo arm's discipline). When available,
+            // derive the actual per-head row stride and verify all 6 triples agree on it.
             var avail = false;
-            if (mlx._mlx_array_is_available(&avail, a) == 0 and avail and mlx.mlx_array_strides(a)[3] != 1) return null;
+            if (mlx._mlx_array_is_available(&avail, a) == 0 and avail) {
+                const st = mlx.mlx_array_strides(a);
+                const sh = mlx.getShape(a);
+                if (st[3] != 1 or sh[3] <= 0) return null;
+                const row_elems: usize = @intCast(sh[3]);
+                if (st[2] != row_elems or @rem(st[1], row_elems) != 0) return null;
+                const sc: c_int = @intCast(@divExact(st[1], row_elems));
+                if (sc < sh[2]) return null;
+                if (seen_avail_cap) |prev| {
+                    if (prev != sc) return null;
+                } else {
+                    seen_avail_cap = sc;
+                }
+            }
         }
+        if (seen_avail_cap) |sc| eff_cap = sc;
         if (mlx.mlx_array_size(arr[0]) < 8) return null;
         meta[3 + 2 * i] = kq_shape[2];
-        meta[4 + 2 * i] = cap;
+        meta[4 + 2 * i] = eff_cap;
         inputs_arr[3 + 6 * i ..][0..6].* = arr;
     }
     // Absent slots repeat slot 0's buffers (they never run: grid z is bounded by n).
@@ -2035,7 +2054,7 @@ pub fn splitKAttnBatchedDispatch(
     const bvec = mlx.mlx_vector_array_new_data(blocks.ptr, n);
     defer _ = mlx.mlx_vector_array_free(bvec);
     try mlx.check(mlx.mlx_concatenate_axis(&bst, bvec, 0, s));
-    const meta_arr = mlx.mlx_array_new_data(&meta, &[_]c_int{meta.len}, 1, .int32);
+    const meta_arr = try mlx.newData(&meta, &[_]c_int{meta.len}, .int32);
     defer _ = mlx.mlx_array_free(meta_arr);
     inputs_arr[0] = qc;
     inputs_arr[1] = scl_ref.arr;
