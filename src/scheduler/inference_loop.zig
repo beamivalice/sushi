@@ -404,6 +404,7 @@ pub fn loopUnit(sch: *Scheduler, loop: *LoopState) bool {
     } else if (!waiting.left) {
         if (loop.decode_idle == null) loop.decode_idle = io_util.Stopwatch.init(sch.io);
         if (pickBurstPrefillSlot(sch, loop.decode_idle.?.read())) |burst| {
+            tryOpenPackedGroup(sch, loop, burst, false);
             var ran = runPrefillSlot(sch, loop, burst);
             // A burst of short prompts is a group: the next unstarted ones of the same model run their first unit
             // in this pass too, so all eight reach decode together instead of one arriving per loop turn
@@ -428,25 +429,28 @@ pub fn loopUnit(sch: *Scheduler, loop: *LoopState) bool {
         loop.paid_for = null;
         return false;
     };
-    // Packed prefill: a burst of eligible short prompts on `slot`'s model forwards jointly in one pass instead of
-    // `PACKED_GROUP_MIN_ROWS` serial prefills. Opened only when the picked slot itself can lead the group (never
-    // across a decode tick or around an ineligible/wrong-model slot); the recruit chain runs the other members
-    // reentrantly inside the first arrival.
-    if (!waiting.left and loop.packed_recruit_depth == 0 and sch.packed_group == null and sched.packedPrefillEligible(slot)) {
-        sch.queue_mu.lockUncancelable(sch.io);
-        const forming = packedGroupWorthFormingFor(sch.prefilling.items, slot.model);
-        sch.queue_mu.unlock(sch.io);
-        if (forming) {
-            const max_tok: usize = if (slot.model.handle) |h| sched.packedMaxTokens(arch_handle.trunk(h)) else 0;
-            if (openPackedGroup(sch, loop, max_tok) catch null) |_| {
-                loop.packed_visited_n = 0;
-                loop.packed_recruit_ctx = .{ .sch = sch, .loop = loop, .lead = slot.model };
-                sch.packed_recruit_ctx = loop.packed_recruit_ctx;
-                log.info("[batched-prefill] group forming (lead model queued, max_tokens={d})\n", .{max_tok});
-            }
-        }
-    }
+    tryOpenPackedGroup(sch, loop, slot, waiting.left);
     return runPrefillSlot(sch, loop, slot);
+}
+
+/// Opens a packed multi-prompt prefill group when `lead` is an eligible unstarted short prompt and at least
+/// `PACKED_GROUP_MIN_ROWS` eligible prompts of `lead.model` are queued. Called immediately before running `lead`
+/// (in both the burst-drain path when `n_dec > 0` and the regular prefill path when `n_dec == 0`) so a group is
+/// never stranded across a decode tick or around an ineligible/wrong-model slot.
+fn tryOpenPackedGroup(sch: *Scheduler, loop: *LoopState, lead: *Slot, waiting_left: bool) void {
+    if (waiting_left or loop.packed_recruit_depth != 0 or sch.packed_group != null) return;
+    if (!sched.packedPrefillEligible(lead)) return;
+    sch.queue_mu.lockUncancelable(sch.io);
+    const forming = packedGroupWorthFormingFor(sch.prefilling.items, lead.model);
+    sch.queue_mu.unlock(sch.io);
+    if (!forming) return;
+    const max_tok: usize = if (lead.model.handle) |h| sched.packedMaxTokens(arch_handle.trunk(h)) else 0;
+    if (openPackedGroup(sch, loop, max_tok) catch null) |_| {
+        loop.packed_visited_n = 0;
+        loop.packed_recruit_ctx = .{ .sch = sch, .loop = loop, .lead = lead.model };
+        sch.packed_recruit_ctx = loop.packed_recruit_ctx;
+        log.info("[batched-prefill] group forming (lead model queued, max_tokens={d})\n", .{max_tok});
+    }
 }
 
 /// The earliest unstarted short prompt of the queued burst, if any (`sched_policy.burstPrefillWins`).
