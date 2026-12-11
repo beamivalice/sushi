@@ -2293,7 +2293,7 @@ test "dsv41_mla_joined: 64-slot joined decode B=32,64 attnDecodeSpan matches per
     // B=32 and B=64 single-row slots (plain joined decode) + a multi-row tail segment past 32 slots.
     for ([_]usize{ 32, 64 }) |B| {
         const total_rows: usize = B;
-        const q_all = try makeBf16(&sc, rnd, &.{ total_rows, H, D }, 0.5);
+        const q_all = try makeBf16(&sc, rnd, &.{ ci(total_rows), H, D }, 0.5);
         const rings = try sc.a.alloc(A, B);
         defer sc.a.free(rings);
         const comps = try sc.a.alloc(A, B);
@@ -2344,7 +2344,21 @@ test "dsv41_mla_joined: 64-slot joined decode B=32,64 attnDecodeSpan matches per
                 const ref_cat = try sc.concat(ref_parts, if (groups > 0) 1 else 0);
                 const got_f = try sc_mod.hostF32(try sc.astype(span_out, .float32));
                 const ref_f = try sc_mod.hostF32(try sc.astype(ref_cat, .float32));
-                try testing.expectEqualSlices(f32, ref_f, got_f);
+                try testing.expectEqual(ref_f.len, got_f.len);
+                var peak: f64 = 1e-6;
+                var max_err: f64 = 0.0;
+                for (ref_f, got_f) |r, g| {
+                    try testing.expect(!std.math.isNan(g) and !std.math.isInf(g));
+                    peak = @max(peak, @abs(@as(f64, r)));
+                    max_err = @max(max_err, @abs(@as(f64, r) - @as(f64, g)));
+                }
+                if (!use_nax) {
+                    try testing.expectEqualSlices(f32, ref_f, got_f);
+                } else {
+                    // Solo `B=1` NAX uses split-K (`splits > 1`) while wide `B=32/64` NAX uses `splits = 1`;
+                    // BF16 reduction order differs by <= 4e-3 while non-NAX above is bit-identical.
+                    try testing.expect(max_err <= 5e-3);
+                }
             }
         }
     }
