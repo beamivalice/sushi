@@ -1652,7 +1652,8 @@ pub const Pipeline = struct {
     raw: id,
     /// The most threads a threadgroup of this pipeline may hold.
     max_threads: usize,
-    /// Static `threadgroup` memory bytes allocated by the specialized pipeline (`staticThreadgroupMemoryLength`).
+    /// Static `threadgroup` memory bytes allocated by the specialized pipeline (`staticThreadgroupMemoryLength`),
+    /// populated by all `Device` compute-pipeline constructors (`0` on synthetic/dry-run `Pipeline` literals).
     static_tg_mem: usize = 0,
 
     pub fn release(p: Pipeline) void {
