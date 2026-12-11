@@ -46,15 +46,37 @@ pub const SOURCE =
     \\  for (int v = 0; v < NV_CAP; ++v) {
     \\    if (v >= NV) break;
     \\    sums[v] = 0.0f;
-    \\    #pragma clang loop unroll(full)
-    \\    for (int i = 0; i < VPT_CAP; ++i) { if (i >= VPT) break; sums[v] += xp[v][i]; xt[v][i] = xp[v][i]; }
+    \\    if (FAST) {
+    \\      const uint4 raw = *reinterpret_cast<const device uint4*>(xp[v]);
+    \\      const metal::vec<T, 4> v0 = as_type<metal::vec<T, 4>>(raw.xy);
+    \\      const metal::vec<T, 4> v1 = as_type<metal::vec<T, 4>>(raw.zw);
+    \\      #pragma clang loop unroll(full)
+    \\      for (int i = 0; i < 4; ++i) { const float x0 = v0[i]; sums[v] += x0; xt[v][i] = x0; }
+    \\      #pragma clang loop unroll(full)
+    \\      for (int i = 0; i < 4; ++i) { const float x1 = v1[i]; sums[v] += x1; xt[v][4 + i] = x1; }
+    \\    } else {
+    \\      const uint2 raw = *reinterpret_cast<const device uint2*>(xp[v]);
+    \\      const metal::vec<T, 4> v0 = as_type<metal::vec<T, 4>>(raw);
+    \\      #pragma clang loop unroll(full)
+    \\      for (int i = 0; i < 4; ++i) { const float x0 = v0[i]; sums[v] += x0; xt[v][i] = x0; }
+    \\    }
     \\  }
     \\  #pragma clang loop unroll(full)
     \\  for (int row = 0; row < RPS_CAP; ++row) {
     \\    if (row >= RPS) break;
     \\    uchar codes[VPT_CAP];
-    \\    #pragma clang loop unroll(full)
-    \\    for (int i = 0; i < VPT_CAP; ++i) { if (i >= VPT) break; codes[i] = ws[row * K + i]; }
+    \\    if (FAST) {
+    \\      const uint2 qw = *reinterpret_cast<const device uint2*>(ws + size_t(row) * K);
+    \\      const uchar4 c0 = as_type<uchar4>(qw.x);
+    \\      const uchar4 c1 = as_type<uchar4>(qw.y);
+    \\      #pragma clang loop unroll(full)
+    \\      for (int i = 0; i < 4; ++i) { codes[i] = c0[i]; codes[4 + i] = c1[i]; }
+    \\    } else {
+    \\      const uint32_t qw = *reinterpret_cast<const device uint32_t*>(ws + size_t(row) * K);
+    \\      const uchar4 c0 = as_type<uchar4>(qw);
+    \\      #pragma clang loop unroll(full)
+    \\      for (int i = 0; i < 4; ++i) codes[i] = c0[i];
+    \\    }
     \\    const float scale = sp[row * groups];
     \\    const float bias = bp[row * groups];
     \\    #pragma clang loop unroll(full)
@@ -134,15 +156,17 @@ pub const STREAM_SOURCE =
     \\  for (int o = 0; o < O_CAP; ++o) { if (o >= O) break; result[m][o] = 0.0f; }
     \\}
     \\for (int k = 0; k < K; k += 256) {
-    \\  float codes[O_CAP][8];
+    \\  uchar4 codes0[O_CAP];
+    \\  uchar4 codes1[O_CAP];
     \\  float sc[O_CAP];
     \\  float bi[O_CAP];
     \\  #pragma clang loop unroll(full)
     \\  for (int o = 0; o < O_CAP; ++o) {
     \\    if (o >= O) break;
     \\    const device uint8_t* q = reinterpret_cast<const device uint8_t*>(w) + size_t(output0 + o) * K + k + lane * 8;
-    \\    #pragma clang loop unroll(full)
-    \\    for (int i = 0; i < 8; ++i) codes[o][i] = float(q[i]);
+    \\    const uint2 qw = *reinterpret_cast<const device uint2*>(q);
+    \\    codes0[o] = as_type<uchar4>(qw.x);
+    \\    codes1[o] = as_type<uchar4>(qw.y);
     \\    const int group = (output0 + o) * (K / GS) + (k + lane * 8) / GS;
     \\    sc[o] = float(scales[group]);
     \\    bi[o] = float(biases[group]);
@@ -151,17 +175,24 @@ pub const STREAM_SOURCE =
     \\  for (int m = 0; m < MT_CAP; ++m) {
     \\    if (m >= MT) break;
     \\    if (row0 + m >= M) break;
-    \\    const device bfloat16_t* xp = x + (row0 + m) * K + k + lane * 8;
+    \\    const device bfloat16_t* xp = x + size_t(row0 + m) * K + k + lane * 8;
+    \\    const uint4 raw = *reinterpret_cast<const device uint4*>(xp);
+    \\    const metal::vec<bfloat16_t, 4> v0 = as_type<metal::vec<bfloat16_t, 4>>(raw.xy);
+    \\    const metal::vec<bfloat16_t, 4> v1 = as_type<metal::vec<bfloat16_t, 4>>(raw.zw);
     \\    float xt[8];
     \\    float sum = 0.0f;
     \\    #pragma clang loop unroll(full)
-    \\    for (int i = 0; i < 8; ++i) { sum += xp[i]; xt[i] = xp[i]; }
+    \\    for (int i = 0; i < 4; ++i) { const float x0 = v0[i]; sum += x0; xt[i] = x0; }
+    \\    #pragma clang loop unroll(full)
+    \\    for (int i = 0; i < 4; ++i) { const float x1 = v1[i]; sum += x1; xt[4 + i] = x1; }
     \\    #pragma clang loop unroll(full)
     \\    for (int o = 0; o < O_CAP; ++o) {
     \\      if (o >= O) break;
     \\      float accum = 0.0f;
     \\      #pragma clang loop unroll(full)
-    \\      for (int i = 0; i < 8; ++i) accum += xt[i] * codes[o][i];
+    \\      for (int i = 0; i < 4; ++i) accum += xt[i] * float(codes0[o][i]);
+    \\      #pragma clang loop unroll(full)
+    \\      for (int i = 0; i < 4; ++i) accum += xt[4 + i] * float(codes1[o][i]);
     \\      result[m][o] += sc[o] * accum + sum * bi[o];
     \\    }
     \\  }
