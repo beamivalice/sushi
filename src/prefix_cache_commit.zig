@@ -1229,8 +1229,8 @@ fn entryPersistedDiskId(d: *const kv_disk_cache.DiskTier, e: *const Entry) ?u64 
     for (d.entries.items) |*de| {
         if (de.poisoned) continue;
         if (!std.meta.eql(de.quant, e.quant_config)) continue;
-        if (de.vision_key != media.key or de.media_start != media.start) continue;
         if (de.tokens.len < tokens.len or !std.mem.eql(u32, de.tokens[0..tokens.len], tokens)) continue;
+        if (kv_disk_cache.DiskTier.commitShares(de, .{ .key = media.key, .start = media.start }) < tokens.len) continue;
         if (de.kv_len < kv_target) continue;
         if (e.rows != null) return de.id;
         if (state_only) {
@@ -2045,6 +2045,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 e.tokens_hash = disk_format.hashTokens(tokens_owned);
                 e.snapshot = new_snap;
                 e.snapshot_gen = types.bumpCounter(&self.counter);
+                if (e.id == 0) e.id = types.bumpCounter(&self.counter);
                 e.has_tools = has_tools;
                 e.vision_key = eff_vision_key;
                 e.cache_key = cache_key;
@@ -2081,17 +2082,23 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     while (self.current_kv_bytes > self.max_kv_bytes and self.entries.items.len > 1) {
                         if (!evict.reclaimFromLruProtecting(self, "byte budget", null, replaced_used, self.current_kv_bytes - self.max_kv_bytes)) break;
                     }
-                    evict.shedCheckpointsToFit(self);
+                    // Skip destructive checkpoint shedding if the replaced entry still cannot fit afterward,
+                    // so self-eviction lazy-spills its merged checkpoints intact to SSD.
+                    const rep_unfit = if (self.current_kv_bytes > self.max_kv_bytes)
+                        if (findEntryBySnapshot(self.entries.items, replaced_id, replaced_gen)) |rep|
+                            self.current_kv_bytes -| evict.sheddableCheckpointBytes(rep) > self.max_kv_bytes
+                        else
+                            false
+                    else
+                        false;
+                    if (!rep_unfit) evict.shedCheckpointsToFit(self);
                     while (self.current_kv_bytes > self.max_kv_bytes and self.entries.items.len > 0) {
                         if (!evict.evictOneLruProgress(self, "byte budget", null)) break;
                     }
                 }
                 const retained = findEntryBySnapshot(self.entries.items, replaced_id, replaced_gen) != null;
                 if (!retained) {
-                    // The budget eviction loop evicted the just-replaced entry itself (its sole
-                    // merged checkpoint cannot be shed): nothing was retained in RAM, so, like the
-                    // new-entry arm (`retainNewEntry`), report the decline and never count a
-                    // deferred lazy commit for an entry that was immediately spilled/freed.
+                    // Self-evicted under the byte budget: report `.declined` and skip `lazy_deferred_commits`.
                     types.logResident(self.current_kv_bytes, self.max_kv_bytes, self.entries.items.len, self.max_entries);
                     return .declined;
                 }

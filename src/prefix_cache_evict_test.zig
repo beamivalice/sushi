@@ -3202,41 +3202,78 @@ test "S5 trimLenBillingAllLower and victimTrimLen: O(K) running sum matches O(K^
         }
     }
 }
-test "hunt repro: evictOldestForTokens bypasses SLRU protected segment and omits hot eviction telemetry" {
+
+test "HotPrefixCache: evictOldestForTokens and evictOldestForTokensDeferringSpill honor SLRU order and record hot eviction stats" {
     try mlx.requireGpu();
     const s = mlx.gpuStream();
+    const hot_idx = @backingInt(cache_stats.Tier.hot);
 
-    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
-    defer hc.deinit();
-
-    // Commit entry A (older) and promote it to SLRU protected via a real lookupAndRestore hit.
-    try pcCommitPlain(&hc, s, 1000, 128);
+    // 1. Direct path (`evictOldestForTokens`): evicts newer probationary B before older protected A.
     {
-        var dst = try KVCache.init(testing.allocator, 3);
-        defer dst.deinit();
-        var off: usize = 0;
-        var q: [128]u32 = undefined;
-        for (&q, 0..) |*t, i| t.* = @intCast(1000 + i);
-        const hit = try hc.lookupAndRestore(&dst, &off, null, s, &q, false, 0, null, null);
-        try testing.expect(hit.matched > 0);
+        var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+        defer hc.deinit();
+
+        try pcCommitPlain(&hc, s, 1000, 128);
+        {
+            var dst = try KVCache.init(testing.allocator, 3);
+            defer dst.deinit();
+            var off: usize = 0;
+            var q: [128]u32 = undefined;
+            for (&q, 0..) |*t, i| t.* = @intCast(1000 + i);
+            const hit = try hc.lookupAndRestore(&dst, &off, null, s, &q, false, 0, null, null);
+            try testing.expect(hit.matched > 0);
+        }
+        try testing.expect(hc.entries.items[0].protected);
+        const id_protected = hc.entries.items[0].id;
+
+        try pcCommitPlain(&hc, s, 9000, 128);
+        try testing.expect(!hc.entries.items[1].protected);
+        const bytes_probationary = hc.entries.items[1].kv_bytes;
+        try testing.expect(hc.entries.items[0].last_used < hc.entries.items[1].last_used);
+
+        const snap_before = cache_stats.process.snapshot();
+        const freed = hc.evictOldestForTokens(128, &.{});
+        const snap_after = cache_stats.process.snapshot();
+        try testing.expectEqual(@as(u64, 128), freed);
+        try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
+        try testing.expectEqual(id_protected, hc.entries.items[0].id);
+        try testing.expectEqual(snap_before.evictions[hot_idx] + 1, snap_after.evictions[hot_idx]);
+        try testing.expectEqual(snap_before.evicted_bytes[hot_idx] + bytes_probationary, snap_after.evicted_bytes[hot_idx]);
     }
-    try testing.expect(hc.entries.items[0].protected);
-    const id_protected = hc.entries.items[0].id;
 
-    // Commit entry B (newer, probationary one-shot scan: hit_count == 0, protected == false).
-    try pcCommitPlain(&hc, s, 9000, 128);
-    try testing.expect(!hc.entries.items[1].protected);
-    const id_probationary = hc.entries.items[1].id;
-    try testing.expect(hc.entries.items[0].last_used < hc.entries.items[1].last_used);
+    // 2. Deferred path (`evictOldestForTokensDeferringSpill`): SLRU order, protect override, and exact stats.
+    {
+        var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+        defer hc.deinit();
 
-    const hot_idx = @intFromEnum(cache_stats.Tier.hot);
-    const evicts_before = cache_stats.process.snapshot().evictions[hot_idx];
-    // Evicting 128 tokens for max_kv_tokens must evict the probationary entry B first (SLRU)
-    // and record the hot eviction in process telemetry.
-    const freed = hc.evictOldestForTokens(128, &.{});
-    try testing.expectEqual(@as(u64, 128), freed);
-    try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
-    try testing.expectEqual(id_protected, hc.entries.items[0].id);
-    _ = id_probationary;
-    try testing.expect(cache_stats.process.snapshot().evictions[hot_idx] > evicts_before);
+        try appendTokenStub(&hc, &.{ 1, 2, 3, 4 }, 1);
+        hc.entries.items[0].id = 10;
+        hc.entries.items[0].protected = true;
+        const bytes_prot = hc.entries.items[0].kv_bytes;
+
+        try appendTokenStub(&hc, &.{ 5, 6, 7, 8 }, 2);
+        hc.entries.items[1].id = 20;
+        const bytes_prob = hc.entries.items[1].kv_bytes;
+
+        // Protecting the probationary entry forces eviction of the protected entry instead.
+        const before_protect = cache_stats.process.snapshot();
+        try testing.expectEqual(@as(u64, 4), hc.evictOldestForTokensDeferringSpill(4, &.{20}));
+        const after_protect = cache_stats.process.snapshot();
+        try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
+        try testing.expectEqual(@as(u64, 20), hc.entries.items[0].id);
+        try testing.expectEqual(before_protect.evictions[hot_idx] + 1, after_protect.evictions[hot_idx]);
+        try testing.expectEqual(before_protect.evicted_bytes[hot_idx] + bytes_prot, after_protect.evicted_bytes[hot_idx]);
+
+        // With an older protected entry and newer probationary entry both unprotected, probationary goes first.
+        try appendTokenStub(&hc, &.{ 9, 10, 11, 12 }, 1);
+        hc.entries.items[1].id = 30;
+        hc.entries.items[1].protected = true;
+        const before_slru = cache_stats.process.snapshot();
+        try testing.expectEqual(@as(u64, 4), hc.evictOldestForTokensDeferringSpill(4, &.{}));
+        const after_slru = cache_stats.process.snapshot();
+        try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
+        try testing.expectEqual(@as(u64, 30), hc.entries.items[0].id);
+        try testing.expectEqual(before_slru.evictions[hot_idx] + 1, after_slru.evictions[hot_idx]);
+        try testing.expectEqual(before_slru.evicted_bytes[hot_idx] + bytes_prob, after_slru.evicted_bytes[hot_idx]);
+    }
 }

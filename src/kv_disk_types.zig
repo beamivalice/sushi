@@ -326,3 +326,61 @@ test "kv_disk_types: commonPrefixLen bit-exact scalar parity across lengths, asy
         }
     }
 }
+
+test "kv_disk_types: commitShares preserves text-only hits and enforces vision boundaries" {
+    const testing = std.testing;
+    const makeEntry = struct {
+        fn build(vision_key: u64, media_start: ?u32) IndexEntry {
+            return .{
+                .id = 1,
+                .kv_len = 512,
+                .tokens = &.{},
+                .has_tools = false,
+                .quant = .dense,
+                .chunk_bytes = &.{},
+                .ssm_positions = &.{},
+                .ssm_bytes = &.{},
+                .vision_key = vision_key,
+                .media_start = media_start,
+                .last_used = 1,
+                .bytes = 0,
+            };
+        }
+    }.build;
+
+    const text_req: CommitMedia = .{ .key = 0, .start = null };
+    const vis_a0: CommitMedia = .{ .key = 0xAAAA, .start = 0 };
+    const vis_a300: CommitMedia = .{ .key = 0xAAAA, .start = 300 };
+    const vis_a350: CommitMedia = .{ .key = 0xAAAA, .start = 350 };
+    const vis_b300: CommitMedia = .{ .key = 0xBBBB, .start = 300 };
+
+    // Text-only entry covers text-only prompts without bound, and vision prompts only before media_start.
+    const e_text = makeEntry(0, null);
+    try testing.expectEqual(MediaLimits.UNBOUNDED, commitShares(&e_text, text_req));
+    try testing.expectEqual(@as(u32, 0), commitShares(&e_text, vis_a0));
+    try testing.expectEqual(@as(u32, 300), commitShares(&e_text, vis_a300));
+
+    // Vision entry starting at 0 never covers text-only or foreign vision prompts.
+    const e_vis0 = makeEntry(0xAAAA, 0);
+    try testing.expectEqual(@as(u32, 0), commitShares(&e_vis0, text_req));
+    try testing.expectEqual(MediaLimits.UNBOUNDED, commitShares(&e_vis0, vis_a0));
+    try testing.expectEqual(@as(u32, 0), commitShares(&e_vis0, vis_b300));
+    try testing.expectEqual(@as(u32, 0), commitShares(&e_vis0, vis_a300));
+
+    // Vision entry starting at 300 shares its pre-media text prefix (< 300) with text/other vision,
+    // and shares past 300 only with matching key + non-disagreeing start.
+    const e_vis300 = makeEntry(0xAAAA, 300);
+    try testing.expectEqual(@as(u32, 300), commitShares(&e_vis300, text_req));
+    try testing.expectEqual(MediaLimits.UNBOUNDED, commitShares(&e_vis300, vis_a300));
+    try testing.expectEqual(@as(u32, 300), commitShares(&e_vis300, vis_a350));
+    try testing.expectEqual(@as(u32, 300), commitShares(&e_vis300, vis_b300));
+
+    // Vision entry with media_start >= prompt length (600 >= 512) still covers a 512-token text prompt.
+    const e_vis600 = makeEntry(0xAAAA, 600);
+    try testing.expectEqual(@as(u32, 600), commitShares(&e_vis600, text_req));
+
+    // Vision entry lacking a media_start shares nothing with text or foreign vision.
+    const e_vis_null = makeEntry(0xAAAA, null);
+    try testing.expectEqual(@as(u32, 0), commitShares(&e_vis_null, text_req));
+    try testing.expectEqual(@as(u32, 0), commitShares(&e_vis_null, vis_b300));
+}

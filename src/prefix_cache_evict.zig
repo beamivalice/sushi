@@ -720,6 +720,19 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             e.ssm_bytes = bytes;
         }
 
+        /// Upper bound on bytes `shedCheckpointsToFit` can reclaim from `e` (all ring checkpoints plus
+        /// all SSM checkpoints except the smallest sole survivor).
+        pub fn sheddableCheckpointBytes(e: *const Entry) u64 {
+            const ring_shed = ringCpsBytes(e.ring_cps);
+            const ssm_shed: u64 = if (e.ssm_checkpoints) |cps| blk: {
+                if (cps.len <= 1) break :blk 0;
+                var min_cp: u64 = std.math.maxInt(u64);
+                for (cps) |*cp| min_cp = @min(min_cp, ssmCheckpointBytes(cp));
+                break :blk e.ssm_bytes -| min_cp;
+            } else 0;
+            return ring_shed +| ssm_shed;
+        }
+
         pub fn retainNewEntry(self: *HotPrefixCache, entry: Entry) !bool {
             var incoming = entry;
             errdefer freeEntryOwnedState(self.allocator, &incoming);
@@ -750,14 +763,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             // so `declineIncoming` lazy-spills the intact checkpoints to SSD.
             if (self.max_kv_bytes > 0 and self.current_kv_bytes > self.max_kv_bytes) {
                 const last_ptr = &self.entries.items[self.entries.items.len - 1];
-                const ring_shed = ringCpsBytes(last_ptr.ring_cps);
-                const ssm_shed: u64 = if (last_ptr.ssm_checkpoints) |cps| blk: {
-                    if (cps.len <= 1) break :blk 0;
-                    var min_cp: u64 = std.math.maxInt(u64);
-                    for (cps) |*cp| min_cp = @min(min_cp, ssmCheckpointBytes(cp));
-                    break :blk last_ptr.ssm_bytes -| min_cp;
-                } else 0;
-                if (self.current_kv_bytes -| (ring_shed +| ssm_shed) > self.max_kv_bytes) {
+                if (self.current_kv_bytes -| sheddableCheckpointBytes(last_ptr) > self.max_kv_bytes) {
                     var last = self.entries.pop().?;
                     self.current_kv_bytes -|= last.kv_bytes;
                     return declineIncoming(self, &last, "byte budget");
@@ -1181,8 +1187,8 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             }
         }
 
-        /// Evicts whole retained entries oldest-first until `tokens` are freed. `protect` names the entries a live slot
-        /// uses and the candidate's own restore match; nothing else is protected (a previous request's restore is not).
+        /// Evicts whole retained entries in SLRU order (`lruIndexExcludingIds`) until `tokens` are freed. `protect`
+        /// names the entries a live slot uses and the candidate's own restore match; nothing else is protected.
         /// Returns the tokens freed.
         pub fn evictOldestForTokens(self: *HotPrefixCache, tokens: u64, protect: []const u64) u64 {
             return evictOldestForTokensImpl(self, tokens, protect, false);
@@ -1198,8 +1204,6 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
         fn evictOldestForTokensImpl(self: *HotPrefixCache, tokens: u64, protect: []const u64, defer_spill: bool) u64 {
             var freed: u64 = 0;
             while (freed < tokens) {
-                // SLRU order like every other RAM eviction path: cold one-shot `probationary` entries
-                // go before reused `protected` ones (raw `last_used` scans bypass the protected tier).
                 const i = lruIndexExcludingIds(self, protect, null) orelse break;
                 const held: u64 = self.entries.items[i].tokens.len;
                 if (defer_spill) {

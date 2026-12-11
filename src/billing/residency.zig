@@ -186,9 +186,9 @@ pub fn countPinned(entries: []const Entry, target_index: ?usize) usize {
 
 /// Collects caller indices of `.ready` pinned entries (excluding `target_index`), ordered oldest-used first then index.
 pub fn collectPinnedBlockers(entries: []const Entry, target_index: ?usize, out: []usize) usize {
-    // One collection pass into positions, one sort, then the indices in order: no per-step rescan of `entries`.
-    // When the stack fills before `out.len` is reached, compact to the sorted top-K so every pinned entry is
-    // considered for the oldest `out.len` blockers regardless of array order (mirrors `collectDonors`).
+    if (out.len == 0) return 0;
+    // Compact to the sorted top-`keep` whenever `pos_stack` fills so every pinned entry past
+    // `out.len` competes for the oldest slots regardless of array order (mirrors `collectDonors`).
     var pos_stack: [max_donors]usize = undefined;
     const keep = @min(pos_stack.len, out.len);
     var count: usize = 0;
