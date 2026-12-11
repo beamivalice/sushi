@@ -801,7 +801,8 @@ pub fn gdnPreworkFused(s: mlx.mlx_stream, in: GdnPreworkArgs) !?GdnPrework {
 // z is read at (ZOFF, ZSTRIDE) so a wider projection row can hand it over.
 pub const GDN_NORMGATE_SOURCE =
     \\uint lane = thread_position_in_threadgroup.x;
-    \\uint row = threadgroup_position_in_grid.y;
+    \\// Thread row (not threadgroup row): the launch runs two rows per threadgroup at prefill widths.
+    \\uint row = thread_position_in_grid.y;
     \\uint head = threadgroup_position_in_grid.z;
     \\uint base = (row * uint(HV) + head) * uint(DV) + lane * 4;
     \\float xs[4];
@@ -889,7 +890,8 @@ pub fn gdnNormGateFused(
         const out_shape = [_]c_int{ batch, seq, hv * dv };
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &out_shape, 3, .bfloat16));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 32, batch * seq, hv));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 32, 1, 1));
+        // Two rows per threadgroup at prefill widths: one simdgroup each, the same sums, more groups in flight.
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 32, if (prefill) 2 else 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "T", .bfloat16));
         const ints = .{ .{ "HV", hv }, .{ "DV", dv }, .{ "ZSTRIDE", z_stride }, .{ "ZOFF", z_off }, .{ "TAB", @as(c_int, @intFromBool(seq >= 17)) } };
         inline for (ints) |kv| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, kv[0], kv[1]));

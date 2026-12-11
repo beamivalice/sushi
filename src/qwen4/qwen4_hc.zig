@@ -600,6 +600,22 @@ pub fn hcRead(self: *Trunk, stream: mlx.mlx_array, w: *const HcWeights, batch: c
     return hcReadNormed(self, n4, w, batch, seq_len, null);
 }
 
+/// The NAX fused up projection + mix epilogue for a prefill-width read: bit-equal to `qmatmul(act, up)` then
+/// `hc_prefill.mix`, with the `[rows, 4 * hidden]` product never written. Null → the projection then mix chain.
+fn hcReadUpMix(self: *Trunk, act: mlx.mlx_array, n4: mlx.mlx_array, w: *const HcWeights, batch: c_int, seq_len: c_int) !?mlx.mlx_array {
+    const hp = @import("../hc_prefill.zig");
+    const up = switch (w.up) {
+        .affine => |a| a,
+        else => return null,
+    };
+    if (!hp.eligible(batch, seq_len, self.config.hc_count, self.config.hidden_size, w.inject_flat, mlx.mlx_array_dtype(n4))) return null;
+    const as = mlx.getShape(act);
+    if (as.len < 2) return null;
+    // The bank's own (bits, group): solved on the first projection, else solved now from the activation's inner dim.
+    const qp = try up.solve(&self.config, @intCast(as[as.len - 1]));
+    return hp.upMix(self.s, act, up.w, up.s, up.b, n4, qp.bits, qp.group_size, batch, seq_len);
+}
+
 pub fn hcReadNormed(self: *Trunk, n4: mlx.mlx_array, w: *const HcWeights, batch: c_int, seq_len: c_int, raw_inject: ?mlx.mlx_array) !HcRead {
     const hc: c_int = @intCast(self.config.hc_count);
     const hidden: c_int = @intCast(self.config.hidden_size);
@@ -613,20 +629,29 @@ pub fn hcReadNormed(self: *Trunk, n4: mlx.mlx_array, w: *const HcWeights, batch:
     defer _ = mlx.mlx_array_free(down);
     const act = (try qwen4_common.applyClosure(self.arch_state.qwen4.compiled_hc_silu, &.{down})) orelse try self.silu(down);
     defer _ = mlx.mlx_array_free(act);
-    const up = try self.qmatmul(act, &w.up);
-    defer _ = mlx.mlx_array_free(up);
-    const shape4 = [_]c_int{ batch, seq_len, hc, hidden };
-    var up4 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(up4);
-    try mlx.check(mlx.mlx_reshape(&up4, up, &shape4, 4, self.s));
+    const hp = @import("../hc_prefill.zig");
+    const up_mix = try hcReadUpMix(self, act, n4, w, batch, seq_len);
+    defer if (up_mix) |m| {
+        _ = mlx.mlx_array_free(m);
+    };
     var mixed: mlx.mlx_array = undefined;
-    const prefill_mix = if (@import("../hc_prefill.zig").eligible(batch, seq_len, self.config.hc_count, self.config.hidden_size, w.inject_flat, mlx.mlx_array_dtype(n4))) try @import("../hc_prefill.zig").mix(self.s, up4, n4, batch, seq_len) else null;
-    if (prefill_mix) |m| {
-        mixed = m;
-    } else if (try qwen4_common.applyClosure(self.arch_state.qwen4.compiled_hc_mix, &.{ up4, n4 })) |m| {
+    if (up_mix) |m| {
         mixed = m;
     } else {
-        mixed = try hcMixChain(self, up4, n4);
+        const up = try self.qmatmul(act, &w.up);
+        defer _ = mlx.mlx_array_free(up);
+        const shape4 = [_]c_int{ batch, seq_len, hc, hidden };
+        var up4 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(up4);
+        try mlx.check(mlx.mlx_reshape(&up4, up, &shape4, 4, self.s));
+        const prefill_mix = if (hp.eligible(batch, seq_len, self.config.hc_count, self.config.hidden_size, w.inject_flat, mlx.mlx_array_dtype(n4))) try hp.mix(self.s, up4, n4, batch, seq_len) else null;
+        if (prefill_mix) |m| {
+            mixed = m;
+        } else if (try qwen4_common.applyClosure(self.arch_state.qwen4.compiled_hc_mix, &.{ up4, n4 })) |m| {
+            mixed = m;
+        } else {
+            mixed = try hcMixChain(self, up4, n4);
+        }
     }
     errdefer _ = mlx.mlx_array_free(mixed);
 
