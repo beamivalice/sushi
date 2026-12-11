@@ -6653,9 +6653,10 @@ pub const HC_EXPAND_MIX_COLLAPSE_NAX_SOURCE: [:0]const u8 = hcMixCollapseNaxSour
 /// bouncing `z`, `h_tmp`, `inv_h` through DRAM. Plain arm only (`ex == null`, the per-layer attention
 /// pre-stage every prefill block runs at `hc_mult = 4, D = 5120`).
 const HC_PRE_ALL_EPILOGUE: [:0]const u8 =
-    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\constexpr int HC = 4;
+    \\{
     \\#pragma clang fp contract(off)
+    \\threadgroup_barrier(metal::mem_flags::mem_device);
+    \\constexpr int HC = 4;
     \\for (int idx = int(tid); idx < 16 * (D / 8); idx += NSG * 32) {
     \\  const int r = idx / (D / 8);
     \\  const int l = l0 + r;
@@ -6686,6 +6687,10 @@ const HC_PRE_ALL_EPILOGUE: [:0]const u8 =
     \\  #define HC_SPLIT_POST(i, v) post[size_t(l) * 4 + (i)] = (v)
     \\  #define HC_SPLIT_COMB(i, v) comb[size_t(l) * 16 + (i)] = (v)
     ++ "\n" ++ hck.HC_SPLIT_BODY ++ "\n" ++
+    \\  #undef HC_SPLIT_PRE
+    \\  #undef HC_SPLIT_POST
+    \\  #undef HC_SPLIT_COMB
+    \\}
     \\}
 ;
 
