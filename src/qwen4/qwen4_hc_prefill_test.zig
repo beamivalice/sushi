@@ -225,6 +225,52 @@ test "hc mix -> int8: bit-exact parity across HC 1..8, affine/fp8/mxfp8, tiny/Na
     }
 }
 
+test "hc prefill up+mix NAX: bit-equal to quantized up projection then the mix across Qwen4 shapes" {
+    try mlx.requireGpu();
+    const nax_gate = @import("../nax_gate.zig");
+    if (!nax_gate.verifyQmmNaxAvailable() or !nax_gate.qsaNaxOsOk()) return error.SkipZigTest;
+    const hp = @import("../hc_prefill.zig");
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0x4D1F);
+    const rnd = prng.random();
+    // seq, hidden, low rank (4 * hidden / 8), bits: Qwen4-35B-A3B and Flash-Next (H=2560, R=320) across 4/5/6/8-bit.
+    for ([_][4]c_int{ .{ 65, 2048, 256, 8 }, .{ 300, 2048, 256, 4 }, .{ 2048, 2560, 320, 8 }, .{ 131, 2560, 320, 5 }, .{ 4097, 2048, 256, 6 }, .{ 8703, 2048, 256, 8 } }) |geo| {
+        const seq = geo[0];
+        const hidden = geo[1];
+        const r = geo[2];
+        const bits: u32 = @intCast(geo[3]);
+        const act = try attn256RandBf16(rnd, &.{ 1, seq, r }, s);
+        defer _ = mlx.mlx_array_free(act);
+        const normed = try attn256RandBf16(rnd, &.{ 1, seq, 4, hidden }, s);
+        defer _ = mlx.mlx_array_free(normed);
+        const wf = try attn256RandBf16(rnd, &.{ 4 * hidden, r }, s);
+        defer _ = mlx.mlx_array_free(wf);
+        var qv = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(qv);
+        try mlx.check(mlx.mlx_quantize(&qv, wf, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(@intCast(bits)), "affine", .{}, s));
+        var q: [3]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new() };
+        defer for (q) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        for (&q, 0..) |*a, i| try mlx.check(mlx.mlx_vector_array_get(a, qv, i));
+        // Reference: MLX's quantized matmul then the mix kernel, exactly what `upMix` replaces.
+        var up = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(up);
+        try mlx.check(mlx.mlx_quantized_matmul(&up, act, q[0], q[1], q[2], true, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(@intCast(bits)), "affine", s));
+        var up4 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(up4);
+        try mlx.check(mlx.mlx_reshape(&up4, up, &[_]c_int{ 1, seq, 4, hidden }, 4, s));
+        const want = (try hp.mix(s, up4, normed, 1, seq)) orelse return error.HcFusedDeclined;
+        defer _ = mlx.mlx_array_free(want);
+        const got = (try hp.upMix(s, act, q[0], q[1], q[2], normed, bits, 64, 1, seq)) orelse return error.UpMixDeclined;
+        defer _ = mlx.mlx_array_free(got);
+        try testing.expectEqual(@as(f32, 0), try attn256MaxDiff(got, want, s));
+        // Off its layout (group 32) and off prefill geometry (S=16) it declines rather than mis-summing.
+        try testing.expect((try hp.upMix(s, act, q[0], q[1], q[2], normed, bits, 32, 1, seq)) == null);
+        try testing.expect((try hp.upMix(s, act, q[0], q[1], q[2], normed, bits, 64, 1, 16)) == null);
+    }
+}
+
 test "hc prefill: hcReadPendingPreQuant declines non-bf16 norm_w cleanly without mutating h or pending" {
     try mlx.requireGpu();
     const nax_gate = @import("../nax_gate.zig");
