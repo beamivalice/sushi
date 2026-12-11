@@ -16,6 +16,7 @@ const Generator = generate_mod.Generator;
 const MtpHeadRef = generate_mod.MtpHeadRef;
 const round_cost_mod = @import("round_cost.zig");
 const group_cost_mod = @import("mtp_group_cost.zig");
+const prefill_rows = @import("prefill_rows.zig");
 const LoadedModel = model_registry_mod.LoadedModel;
 const MAX_BATCH_GROUP = sched_policy.MAX_BATCH_GROUP;
 const slot_admission = @import("slot_admission.zig");
@@ -501,6 +502,18 @@ const PlannerPrices = struct {
         return best_same_n orelse best_cross_n;
     }
 
+    /// The plain tick an unpriced row count prices from (#1662): the size table's own `n`-row tick, else its
+    /// nearest measured sibling's scaled by the row ratio. `basis` says which the planner may refuse a probe on.
+    fn plainFromSize(self: *const PlannerPrices, n: usize) ?struct { price: Planner.Price, basis: prefill_rows.ProbeBasis } {
+        const table = &arch_handle.trunk(self.slots[0].model.handle.?).spec.group_size_cost;
+        var measured: [group_cost_mod.SIZE_SLOTS]usize = undefined;
+        const n_measured = table.measured(&measured);
+        const basis = prefill_rows.probeBasis(table.tick(n) != null, prefill_rows.siblingRows(n, measured[0..n_measured]) != null);
+        if (basis == .cold) return null;
+        const cell = table.priceFor(n, measured[0..n_measured]) orelse return null;
+        return .{ .price = .{ .ms = cell.ms, .variance = 0, .samples = @max(cell.n, Planner.MIN_SAMPLES) }, .basis = basis };
+    }
+
     pub fn price(self: *PlannerPrices, widths: []const u8) ?Planner.Price {
         var positive: [Planner.MAX_ROWS]*Slot = undefined;
         var drafts: [Planner.MAX_ROWS]u8 = undefined;
@@ -518,19 +531,20 @@ const PlannerPrices = struct {
                 pn += 1;
             }
         }
-        if (pn == 0) return self.sample(self.slots, widths, .trusted);
+        if (pn == 0) return self.sample(self.slots, widths, .trusted) orelse (if (self.plainFromSize(self.slots.len)) |priced| priced.price else null);
         // 1. Direct or pooled recurring measurement of the full group shape (including fused mixed shapes).
         if (self.sample(self.slots, widths, .trusted)) |direct| return direct;
         // 2. Analytical/interpolated fused estimate anchored on measured `plain(n)` + empirical per-draft cost.
         // Mixed shapes (`zn > 0`) only use the fused model when plain riders actually fuse into verify.
         if (zn == 0 or self.fused_plain) {
-            if (self.sample(self.slots, zero_widths[0..self.slots.len], .trusted)) |plain_all| {
+            if (self.sample(self.slots, zero_widths[0..self.slots.len], .trusted) orelse (if (self.plainFromSize(self.slots.len)) |priced| priced.price else null)) |plain_all| {
                 if (self.interpolatedPrice(widths, plain_all)) |interp| return interp;
             }
         }
         // 3. Legacy split fallback (non-fused plain + verify) when full plain(n) is not measured.
         if (zn == 0) return null;
-        const plain = self.sample(zeros[0..zn], zero_widths[0..zn], .trusted) orelse return null;
+        const plain = self.sample(zeros[0..zn], zero_widths[0..zn], .trusted) orelse
+            (if (self.plainFromSize(zn)) |priced| priced.price else null) orelse return null;
         const spec = self.sample(positive[0..pn], drafts[0..pn], .trusted) orelse return null;
         const deviation = @sqrt(plain.variance) + @sqrt(spec.variance);
         return .{ .ms = plain.ms + spec.ms, .variance = deviation * deviation, .samples = @min(plain.samples, spec.samples), .mean_upper_ms = if (spec.mean_upper_ms) |bound| plain.ms + 2 * @sqrt(plain.variance) + bound else null, .mean_lower_ms = null };
@@ -693,6 +707,8 @@ fn planProbe(
         }
     }
     if (!probing) return false;
+    // A burst that admits a row count the table never priced still probes: `price` falls back to the size table
+    // (#1662), and a probe resting on a sibling row count's tick may not refuse the round (`binding`).
     const plain = prices.price(zero_widths[0..active.len]) orelse return false;
     const estimate = prices.probeEstimate(candidate[0..active.len], plain);
     var latency_limit: f32 = std.math.floatMax(f32);
@@ -1395,6 +1411,9 @@ fn observeGroupRound(live: []*Slot, states: []const mtp_round.MtpRoundState, exp
         key.padding += @intCast(st.verify_len - (1 + chain.m));
     }
     const ms = @as(f32, @floatFromInt(tick_sw.read())) / @as(f32, std.time.ns_per_ms);
+    // An all-plain round is a plain tick of its row count: fold it into the row-count-only table an unpriced
+    // burst prices its group-size calibration from (#1662).
+    if (probe_n == 0) _ = xfm.spec.group_size_cost.observe(live.len, ms, xfm.spec.mtp_group_cost.shape_seq);
     recordRound(&xfm.spec.mtp_group_cost, key, ms, emitted[0..live.len], probe_rows[0..probe_n]);
     // The model's pool takes every grouped round (warm-up requests excluded), so a request the planner takes over
     // starts from what the model measured.

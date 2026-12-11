@@ -24,6 +24,7 @@ const prefill_driver = @import("prefill_driver.zig");
 const prefix_cache_admin = @import("../prefix_cache_admin.zig");
 const sched_policy = @import("../sched_policy.zig");
 const sleep_inhibit = @import("../sleep_inhibit.zig");
+const prefill_rows = @import("../prefill_rows.zig");
 
 const LoadedModel = model_registry_mod.LoadedModel;
 const PrefillStep = prefill_driver.PrefillStep;
@@ -388,7 +389,17 @@ pub fn loopUnit(sch: *Scheduler, loop: *LoopState) bool {
     } else if (!waiting.left) {
         if (loop.decode_idle == null) loop.decode_idle = io_util.Stopwatch.init(sch.io);
         if (pickBurstPrefillSlot(sch, loop.decode_idle.?.read())) |burst| {
-            return runPrefillSlot(sch, loop, burst);
+            const ran = runPrefillSlot(sch, loop, burst);
+            // A burst of short prompts is a group: the next unstarted ones of the same model run their first unit
+            // in this pass too, so all eight reach decode together instead of one arriving per loop turn
+            // (`prefill_rows.burstDrain`).
+            const group = burstGroupSize(sch, burst);
+            for (0..prefill_rows.burstDrain(group, false)) |_| {
+                const next = pickBurstPrefillSlot(sch, null) orelse break;
+                if (next.model != burst.model) break;
+                _ = runPrefillSlot(sch, loop, next);
+            }
+            return ran;
         }
     }
     // The streams decoding are paid first, unless a client left its prefill: its connection waits on the next unit.
@@ -424,6 +435,20 @@ pub fn pickBurstPrefillSlot(sch: *Scheduler, decode_wait_ns: ?u64) ?*Slot {
         if (best == null or slot.request_id < best.?.request_id) best = slot;
     }
     return best;
+}
+
+/// How many unstarted short prompts of `lead`'s model the queue holds now: the group one burst pass drains.
+fn burstGroupSize(sch: *Scheduler, lead: *Slot) usize {
+    sch.queue_mu.lockUncancelable(sch.io);
+    defer sch.queue_mu.unlock(sch.io);
+    var n: usize = 1;
+    for (sch.prefilling.items) |slot| {
+        if (slot == lead or slot.model != lead.model) continue;
+        if (slot.prefillDriver() != null or slot.cancelled.load(.acquire)) continue;
+        if (!sched_policy.burstPrefillWins(true, slot.full_prompt.len, null)) continue;
+        n += 1;
+    }
+    return @min(n, prefill_rows.GROUP_MAX_ROWS);
 }
 
 /// One prefill unit of `slot`, then the loop's bookkeeping for it.

@@ -2128,6 +2128,32 @@ pub const KVCacheSnapshot = struct {
     }
 };
 
+/// One reservation for a whole group's KV instead of one per request: `n` slots take `n` contiguous rows of
+/// the capacity `roomAt` would grow to, so the group allocates once (`slotBlock`) instead of paying the per-request
+/// allocation (~28 ms) on each row's TTFT.
+pub const GroupReservation = struct {
+    /// Rows the group reserves for every member (its widest member's need).
+    rows: usize,
+    /// Members sharing the reservation.
+    slots: usize,
+    /// Rows that were already resident: the group pays only the growth.
+    grown_from: usize,
+
+    pub fn growthRows(self: GroupReservation) usize {
+        return if (self.rows > self.grown_from) self.rows - self.grown_from else 0;
+    }
+};
+
+/// The group's reservation over `n` slots whose needs are `needs`: one row span wide enough for the widest member,
+/// so every member's KV lands inside it and the group grows the buffers once.
+pub fn groupReservation(current_cap: usize, needs: []const usize) ?GroupReservation {
+    if (needs.len < 2) return null;
+    var widest: usize = 0;
+    for (needs) |need| widest = @max(widest, need);
+    if (widest == 0) return null;
+    return .{ .rows = widest, .slots = needs.len, .grown_from = @min(current_cap, widest) };
+}
+
 /// Slice `[0:rows]` on axis 2 and force a real copy (see
 /// `materializedOwnedCopy` for why a plain slice keeps the parent alive).
 fn trimRowsOwned(x: mlx.mlx_array, rows: usize, s: mlx.mlx_stream) !mlx.mlx_array {
@@ -2144,4 +2170,19 @@ fn rowsOwned(x: mlx.mlx_array, from: usize, to: usize, s: mlx.mlx_stream) !mlx.m
     const strides = [_]c_int{ 1, 1, 1, 1 };
     try mlx.check(mlx.mlx_slice(&sliced, x, &start, 4, &stop, 4, &strides, 4, s));
     return materializedOwnedCopy(s, sliced);
+}
+
+test "group reservation: one span covers every member, growth is only past the resident rows" {
+    const testing = std.testing;
+    const r = groupReservation(0, &[_]usize{ 512, 2048, 1024 }).?;
+    try testing.expectEqual(@as(usize, 2048), r.rows);
+    try testing.expectEqual(@as(usize, 3), r.slots);
+    try testing.expectEqual(@as(usize, 2048), r.growthRows());
+    // A group whose span is already resident pays no growth.
+    const warm = groupReservation(4096, &[_]usize{ 512, 2048 }).?;
+    try testing.expectEqual(@as(usize, 0), warm.growthRows());
+    const partial = groupReservation(1024, &[_]usize{ 512, 2048 }).?;
+    try testing.expectEqual(@as(usize, 1024), partial.growthRows());
+    try testing.expect(groupReservation(0, &[_]usize{512}) == null);
+    try testing.expect(groupReservation(0, &[_]usize{ 0, 0 }) == null);
 }
