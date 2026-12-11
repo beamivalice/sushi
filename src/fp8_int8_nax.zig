@@ -89,16 +89,19 @@ pub fn takesMxfp8BatchedDims(rows: usize, k: usize, n: usize) bool {
 }
 
 /// Whether a sorted grouped `fp8_block` MoE projection takes the grouped INT8 NAX route.
+/// `gather_min_total_rows` mirrors the affine INT8 route's `#1678` decode-band floor: at
+/// C=16..64 sorted decode/verify rows the grouped NAX tile beats the per-slot scatter.
+pub var gather_min_total_rows: usize = 64;
 pub fn takesBlockGather(total_rows: usize, experts: usize, sorted: bool) bool {
     if (!blockEnabled() or !nax_gate.verifyQmmNaxAvailable()) return false;
-    if (!sorted or experts == 0 or total_rows < 64) return false;
+    if (!sorted or experts == 0 or total_rows < gather_min_total_rows) return false;
     return total_rows / experts >= block_gather_min_avg_rows;
 }
 
 /// Whether a sorted grouped `mxfp8` MoE projection takes the grouped INT8 NAX route.
 pub fn takesMxfp8Gather(total_rows: usize, experts: usize, sorted: bool) bool {
     if (!mxfp8Enabled() or !nax_gate.verifyQmmNaxAvailable()) return false;
-    if (!sorted or experts == 0 or total_rows < 64) return false;
+    if (!sorted or experts == 0 or total_rows < gather_min_total_rows) return false;
     const avg = total_rows / experts;
     return avg >= mxfp8_gather_min_avg_rows and avg <= mxfp8_gather_max_avg_rows;
 }

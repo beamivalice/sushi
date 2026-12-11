@@ -46,6 +46,7 @@ pub const tests = .{
     @import("qwen4_plan.zig"),
     @import("qwen4_cache_bias_test.zig"),
     @import("qwen4_loop_test.zig"),
+    @import("qwen4_mtp.zig"),
 };
 
 /// The MLX-free test files `src/tests_host.zig` runs for this arch.

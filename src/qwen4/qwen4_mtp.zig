@@ -580,15 +580,37 @@ fn prepareTruncateToMarkLive(live: *const Qwen4MtpLive, keep: c_int, s: mlx.mlx_
     };
 }
 
+/// The pooled bank clamped to the blocks `keep` completes. The shared snapshot's bank is
+/// read-only here: when blocks actually drop, slice the kept prefix through a READ-ONLY VIEW
+/// and materialize exactly those rows ONCE (`#1654`); the previous detach-copy-then-truncate
+/// passed over the whole (mostly dead) bank before copying its prefix again — two full
+/// allocations and GPU passes per rollback/adopt clamp of the MTP head's QSA history. With no
+/// block dropping, a single owned detach is what the caller needs.
 fn prepareTruncatedPooled(pooled: mlx.mlx_array, keep: c_int, ratio: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
     if (pooled.ctx == null) return .{ .ctx = null };
-    var next = mlx.mlx_array_new();
-    errdefer if (next.ctx != null) {
-        _ = mlx.mlx_array_free(next);
+    const ps = mlx.getShape(pooled);
+    const keep_blocks = qwen4_qsa_state.keptPooledBlocks(keep, ratio);
+    if (keep_blocks >= ps[1]) {
+        var next = mlx.mlx_array_new();
+        errdefer if (next.ctx != null) {
+            _ = mlx.mlx_array_free(next);
+        };
+        try mlx.check(mlx.mlx_array_set(&next, pooled));
+        return next;
+    }
+    if (keep_blocks <= 0) return .{ .ctx = null };
+    const start = [_]c_int{ 0, 0, 0 };
+    const stop = [_]c_int{ ps[0], keep_blocks, ps[2] };
+    const strides = [_]c_int{ 1, 1, 1 };
+    var view = mlx.mlx_array_new();
+    errdefer if (view.ctx != null) {
+        _ = mlx.mlx_array_free(view);
     };
-    try mlx.check(mlx.mlx_array_set(&next, pooled));
-    try truncatePooled(&next, keep, ratio, s, true);
-    return next;
+    try mlx.check(mlx.mlx_slice(&view, pooled, &start, 3, &stop, 3, &strides, 3, s));
+    const owned = try materializedOwnedCopy(s, view);
+    _ = mlx.mlx_array_free(view);
+    view = .{ .ctx = null };
+    return owned;
 }
 
 /// Adopt a committed head history from the prefix cache: the head's KV plus the QSA aux
@@ -1367,6 +1389,66 @@ pub fn qwen4DraftShortlistsBatched(
     if (ok) for (out) |*sl| try qwen4_plan.keepShortlist(self, sl);
     try qwen4_plan.endExec(&ex);
     return ok;
+}
+
+// `#1654`: the read-only-view clamp of the MTP head's pooled bank equals the previous
+// detach-then-truncate result at every width (rollback/adopt correctness), allocates its
+// output once, and keeps a full-length bank by detach alone.
+test "qwen4 MTP head: pooled-bank clamp slices once and matches truncatePooled" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const al = std.testing.allocator;
+
+    // A pooled bank: [1, blocks, dim] rows with recognizable content (block b is all (b+1)*7).
+    const ratio: c_int = 4;
+    const blocks: c_int = 16;
+    const dim: c_int = 8;
+    var host: [128]f32 = undefined;
+    const n_blocks: usize = @intCast(blocks);
+    const n_dim: usize = @intCast(dim);
+    for (0..n_blocks) |b| for (0..n_dim) |d| {
+        host[b * n_dim + d] = @floatFromInt((b + 1) * 7);
+    };
+    const shape = [_]c_int{ 1, blocks, dim };
+    const pooled = try mlx.newData(&host, &shape, .float32);
+    defer _ = mlx.mlx_array_free(pooled);
+
+    for ([_]c_int{ 0, 3, 4, 8, 15, 16, 64 }) |keep| {
+        const got = try prepareTruncatedPooled(pooled, keep, ratio, s);
+        defer if (got.ctx != null) {
+            _ = mlx.mlx_array_free(got);
+        };
+        const want_blocks = qwen4_qsa_state.keptPooledBlocks(keep, ratio);
+        if (want_blocks <= 0) {
+            try std.testing.expect(got.ctx == null);
+            continue;
+        }
+        const gsh = mlx.getShape(got);
+        try std.testing.expectEqual(@as(usize, 3), gsh.len);
+        try std.testing.expectEqual(want_blocks, gsh[1]);
+        // Bit-parity against the reference: detach copy + materializing truncatePooled.
+        var ref = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref);
+        try mlx.check(mlx.mlx_array_set(&ref, pooled));
+        try truncatePooled(&ref, keep, ratio, s, true);
+        if (want_blocks >= blocks) {
+            // No block drops: a detach keeps the whole bank with exact value parity.
+            try std.testing.expectEqual(blocks, gsh[1]);
+        }
+        var diff = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(diff);
+        var abs = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(abs);
+        var sum = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sum);
+        try mlx.check(mlx.mlx_subtract(&diff, got, ref, s));
+        try mlx.check(mlx.mlx_abs(&abs, diff, s));
+        try mlx.check(mlx.mlx_sum(&sum, abs, false, s));
+        const ts = @import("../test_support.zig");
+        const total = try ts.evalToF32(al, sum, 1, s);
+        defer al.free(total);
+        try std.testing.expectEqual(@as(f32, 0), total[0]);
+    }
 }
 
 pub fn qwen4DraftSelectBatched(self: *Trunk, x: mlx.mlx_array, suppress_mask: ?mlx.mlx_array) !mlx.mlx_array {

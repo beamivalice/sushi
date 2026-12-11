@@ -67,11 +67,58 @@ pub fn takesShared(rows: usize, n: usize, bits: u32, group_size: u32) bool {
     return rows >= MIN_M and n >= MIN_SHARED_N and supportsShared(bits, group_size);
 }
 
+/// The sorted-gather route's row floors: a global row floor and a per-expert average floor.
+/// Defaults to the prefill-safe pair (>= 64 rows, >= 16 rows/expert). `SUSHI_MOE_NAX_GATHER_MIN_ROWS`
+/// lowers the floors for the sorted-MoE decode/verify band (`#1678`): at C=16..64 joined rows
+/// (rows = C*top_k, e.g. 128..512 at top_k 8) the BM=64 grouped tile streams one weight block
+/// per expert group and beats the per-slot scatter `mlx_gather_qmm` once NAX is live; a value
+/// of 0 disables the lowering (the default pair).
+pub const GatherFloors = struct {
+    min_total: usize = 64,
+    min_avg: usize = GATHER_MIN_AVG_ROWS,
+};
+pub var gather_floors_override: ?GatherFloors = null;
+/// Atomically cached `(min_total << 32) | min_avg` parsed from `SUSHI_MOE_NAX_GATHER_MIN_ROWS` (0 = uncached).
+var gather_floors_env_packed: std.atomic.Value(u64) = .init(0);
+
+/// Parses `SUSHI_MOE_NAX_GATHER_MIN_ROWS` into sorted-gather row floors.
+/// Only strictly positive values `< 64` lower the floors for the decode band; `0`, invalid,
+/// negative, overflowing, or `>= 64` values keep the tested prefill-safe defaults (`64`, `16`).
+pub fn parseGatherFloors(raw_opt: ?[]const u8) GatherFloors {
+    var floors = GatherFloors{};
+    const raw = raw_opt orelse return floors;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    const v = std.fmt.parseInt(usize, trimmed, 10) catch return floors;
+    if (v > 0 and v < 64) {
+        floors.min_total = v;
+        floors.min_avg = @min(floors.min_avg, @max(@divTrunc(v, 8), 1));
+    }
+    return floors;
+}
+
+fn gatherFloors() GatherFloors {
+    if (gather_floors_override) |f| return f;
+    const cached = gather_floors_env_packed.load(.acquire);
+    if (cached != 0) {
+        return .{
+            .min_total = @intCast(cached >> 32),
+            .min_avg = @intCast(cached & 0xffff_ffff),
+        };
+    }
+    const raw: ?[]const u8 = if (std.c.getenv("SUSHI_MOE_NAX_GATHER_MIN_ROWS")) |p| std.mem.sliceTo(p, 0) else null;
+    const floors = parseGatherFloors(raw);
+    const packed_val: u64 = (@as(u64, @intCast(floors.min_total)) << 32) | @as(u64, @intCast(floors.min_avg));
+    gather_floors_env_packed.store(packed_val, .release);
+    return floors;
+}
+
 /// Whether a sorted grouped expert projection (`gatherExpertMm`) takes the grouped INT8 NAX route.
 pub fn takesGather(total_rows: usize, experts: usize, bits: u32, group_size: u32, sorted: bool) bool {
     if (!enabled() or !nax_gate.verifyQmmNaxAvailable()) return false;
-    if (!sorted or experts == 0 or total_rows < 64) return false;
-    if (total_rows / experts < GATHER_MIN_AVG_ROWS) return false;
+    if (!sorted or experts == 0) return false;
+    const floors = gatherFloors();
+    if (total_rows < floors.min_total) return false;
+    if (total_rows / experts < floors.min_avg) return false;
     return covers(bits, group_size);
 }
 
@@ -2305,6 +2352,97 @@ test "affine_int8_nax: 4/5/6/8-bit dense parity across bf16/f16, gs=64/128, and 
         defer qa64.deinit();
         try testing.expect((try matmulQuantized(s, qa64, mlx.getShape(x256), q128[0], q128[1], q128[2], 4, 128)) == null);
     }
+}
+
+test "affine_int8_nax: sorted-gather row floors (#1678 decode band) gate takesGather" {
+    const floors = GatherFloors{};
+    try testing.expectEqual(@as(usize, 64), floors.min_total);
+    try testing.expectEqual(GATHER_MIN_AVG_ROWS, floors.min_avg);
+    const saved = gather_floors_override;
+    defer gather_floors_override = saved;
+
+    // Default: the prefill floors — 64 total rows and 16 rows/expert minimum.
+    gather_floors_override = floors;
+    try testing.expect(!takesGather(63, 8, 4, 64, true));
+    try testing.expect(takesGather(64, 4, 4, 64, true)); // avg 16
+    try testing.expect(!takesGather(128, 64, 4, 64, true)); // avg 2 < 16
+    try testing.expect(!takesGather(1024, 8, 4, 64, false)); // unsorted never takes
+
+    // The decode band C=16..64 (rows = C*top_k = 128..512 at top_k 8) on many-expert packs:
+    // lowering the floors admits exactly that band.
+    gather_floors_override = .{ .min_total = 32, .min_avg = 1 };
+    try testing.expect(!takesGather(31, 8, 4, 64, true));
+    try testing.expect(takesGather(32, 8, 4, 64, true));
+    try testing.expect(takesGather(128, 64, 4, 64, true)); // C=16 verify band
+    try testing.expect(takesGather(512, 64, 8, 128, true)); // C=64
+    try testing.expect(!takesGather(512, 64, 3, 64, true)); // bits outside `covers`
+
+    // Env parsing: defaults preserved on null/0/negative/invalid/overflow/>=64; lowers cleanly on 1..63.
+    const def = GatherFloors{};
+    try testing.expectEqual(def, parseGatherFloors(null));
+    try testing.expectEqual(def, parseGatherFloors(""));
+    try testing.expectEqual(def, parseGatherFloors("0"));
+    try testing.expectEqual(def, parseGatherFloors("-16"));
+    try testing.expectEqual(def, parseGatherFloors("abc"));
+    try testing.expectEqual(def, parseGatherFloors("64"));
+    try testing.expectEqual(def, parseGatherFloors("99999999999999999999999999"));
+    try testing.expectEqual(GatherFloors{ .min_total = 1, .min_avg = 1 }, parseGatherFloors("1"));
+    try testing.expectEqual(GatherFloors{ .min_total = 16, .min_avg = 2 }, parseGatherFloors(" 16\n"));
+    try testing.expectEqual(GatherFloors{ .min_total = 32, .min_avg = 4 }, parseGatherFloors("32"));
+    try testing.expectEqual(GatherFloors{ .min_total = 63, .min_avg = 7 }, parseGatherFloors("63"));
+}
+
+test "affine_int8_nax: decode-band sorted gather (rows=128, experts=64) matches stock gather_qmm" {
+    try mlx.requireGpu();
+    if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0x1678);
+    const rnd = prng.random();
+
+    const experts: c_int = 64; // C=16..64 band on a many-expert pack (qwen4_moe 64E, qwen4_exp 128E)
+    const rows: c_int = 128;
+    const k: c_int = 256;
+    const n: c_int = 192;
+    var host_inds: [rows]u32 = undefined;
+    for (&host_inds, 0..) |*id, i| id.* = @intCast(i / 2); // sorted, avg 2 rows/expert
+    const rhs = mlx.mlx_array_new_data(&host_inds, &.{rows}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(rhs);
+
+    const w_bf = try test_support.attn256RandBf16Scaled(rnd, &.{ experts, n, k }, 1.0, s);
+    defer _ = mlx.mlx_array_free(w_bf);
+    const x_bf = try test_support.attn256RandBf16Scaled(rnd, &.{ rows, 1, k }, 1.0, s);
+    defer _ = mlx.mlx_array_free(x_bf);
+
+    const saved = gather_floors_override;
+    defer gather_floors_override = saved;
+
+    var pairs: [2]RelL2Pair = undefined;
+    var n_pairs: usize = 0;
+    defer for (pairs[0..n_pairs]) |p| {
+        _ = mlx.mlx_array_free(p.got);
+        _ = mlx.mlx_array_free(p.ref);
+    };
+    for ([_]u32{ 64, 128 }) |gs| {
+        const q = try quantizeAffineWeight(s, w_bf, .bfloat16, gs, 4);
+        defer freeTriple(q);
+
+        // The default floors decline this width (avg 2 < 16): the band is opt-in.
+        gather_floors_override = GatherFloors{};
+        try testing.expect((try gatherMatmul(s, x_bf, q[0], q[1], q[2], .{}, rhs, 4, gs, true)) == null);
+
+        gather_floors_override = .{ .min_total = 32, .min_avg = 1 };
+        const before = gather_engaged;
+        const got = (try gatherMatmul(s, x_bf, q[0], q[1], q[2], .{}, rhs, 4, gs, true)) orelse return error.ExpectedGatherInt8Nax;
+        errdefer _ = mlx.mlx_array_free(got);
+        try testing.expectEqual(before + 1, gather_engaged);
+
+        var stock_y = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(stock_y);
+        try mlx.check(mlx.mlx_gather_qmm(&stock_y, x_bf, q[0], q[1], q[2], .{}, rhs, true, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(4), "affine", true, s));
+        pairs[n_pairs] = .{ .got = got, .ref = stock_y, .limit = 2.0e-2 };
+        n_pairs += 1;
+    }
+    try expectRelL2Batch(s, pairs[0..n_pairs]);
 }
 
 test "affine_int8_nax: grouped MoE prefill matches stock gather_qmm_rhs across 4/5/6/8-bit, gs=64/128, and unaligned tails" {
