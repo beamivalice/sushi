@@ -3942,3 +3942,107 @@ test "R2P-03: commitImpl OOM on normal commit does not wipe an unrelated prior o
     try testing.expectEqual(saved_pending_seq, hc.pending_disk.?.commit_seq);
     try testing.expect(hc.disk_dirty);
 }
+test "hunt repro: in-place replacement self-eviction over byte budget returns .ok and inflates lazy_deferred_commits" {
+    try mlx.requireGpu();
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    const saved_wt = pc.disk_write_through_override;
+    defer pc.disk_write_through_override = saved_wt;
+    pc.disk_write_through_override = false;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    var toks1: [512]u32 = undefined;
+    var toks2: [540]u32 = undefined;
+    for (0..512) |i| toks1[i] = @intCast(5000 + i);
+    @memcpy(toks2[0..512], &toks1);
+    for (512..540) |i| toks2[i] = @intCast(5000 + i);
+
+    var c1 = try KVCache.init(testing.allocator, 2);
+    defer c1.deinit();
+    try testFillCache(&c1, s, 2, 512);
+    var snap1 = try c1.snapshot();
+    const kv1_bytes = HotPrefixCache.snapshotBytes(&snap1);
+    snap1.deinit();
+
+    var c2 = try KVCache.init(testing.allocator, 2);
+    defer c2.deinit();
+    try testFillCache(&c2, s, 2, 540);
+    var snap2 = try c2.snapshot();
+    const kv2_bytes = HotPrefixCache.snapshotBytes(&snap2);
+    snap2.deinit();
+
+    var src_ssm = pcBuildHybrid(s, 1.0, 2.0);
+    defer pcFreeHybrid(&src_ssm);
+    const cps1 = try testing.allocator.alloc(SSMCheckpoint, 1);
+    cps1[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src_ssm, 512, s);
+    const cp_bytes = ssmCheckpointBytes(&cps1[0]);
+
+    // Budget holds Turn 1 (kv1 + cp) and holds kv2 alone (so Turn 2 does not trim before replace_idx),
+    // but does NOT hold Turn 2 after replace_idx merges Turn 1's sole checkpoint (kv2 + cp > budget).
+    try testing.expect(kv2_bytes > kv1_bytes);
+    const budget = @max(kv1_bytes + cp_bytes, kv2_bytes);
+    try testing.expect(kv2_bytes + cp_bytes > budget);
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, budget);
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-self-evict", 0, 128);
+    hc.lazy_disk_persist = true;
+    defer hc.deinit();
+
+    const st1 = try hc.commitWithSsm(&c1, &toks1, false, cps1, null, null);
+    try testing.expectEqual(CommitStatus{ .ok = 512 }, st1);
+    try testing.expectEqual(@as(usize, 1), hc.entryCount());
+    const deferred_after_t1 = hc.lazy_deferred_commits;
+
+    // Turn 2 extends Turn 1 without a new checkpoint (between strides): replaces in-place, inherits cps1,
+    // exceeds budget (sole checkpoint cannot be shed), and evicts itself via evictOneLruProgress!
+    const st2 = try hc.commitWithSsm(&c2, &toks2, false, null, null, null);
+    try testing.expectEqual(@as(usize, 0), hc.entryCount());
+    // Because the replaced entry was evicted from RAM (never retained), commit must return .declined
+    // and must NOT increment lazy_deferred_commits (it was already spilled during eviction).
+    try testing.expectEqual(CommitStatus.declined, st2);
+    try testing.expectEqual(deferred_after_t1, hc.lazy_deferred_commits);
+}
+
+test "hunt repro: DiskTier.holdsFullPrefix ignores vision_key/media_start and misclassifies unrestorable vision entry as covering text prompt" {
+    try mlx.requireGpu();
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    var tokens: [512]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(100 + i);
+
+    var cache = try KVCache.init(testing.allocator, 2);
+    defer cache.deinit();
+    try testFillCache(&cache, s, 2, tokens.len);
+
+    var tier = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-vis-fullprefix", 0, 128);
+    defer tier.deinit();
+
+    // Persist an image entry starting at position 0 (vision_key = 0xAAAA, media_start = 0).
+    const outcome = try tier.appendCommitWith(.{
+        .kv_entries = cache.entries,
+        .step = cache.step,
+        .config = cache.config,
+        .tokens = &tokens,
+        .has_tools = false,
+        .vision_key = 0xAAAA_BBBB_CCCC_DDDD,
+        .media_start = 0,
+    }, s, .{ .whole = true });
+    try testing.expectEqual(kv_disk_cache.PersistOutcome.persisted, outcome);
+
+    // Lookup for a text-only prompt (vision_key = 0, media_start = null) with the same token IDs
+    // refuses this disk entry completely (0 restorable tokens).
+    const text_rule: pc.MediaRule = .{ .vision_key = 0, .media_start = null, .chain = &.{} };
+    try testing.expect(tier.bestMatch(&tokens, false, cache.config, text_rule.limits()) == null);
+    // Yet holdsFullPrefix falsely claims disk holds a complete, restorable copy of the text-only prefix!
+    try testing.expect(!tier.holdsFullPrefix(cache.entries, cache.step, &tokens, false, cache.config));
+}

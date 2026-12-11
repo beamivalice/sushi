@@ -235,12 +235,17 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
                 const text_len = prefix_cache_mod.diskTextLen(e.tokens.len, e.vision_key, e.media_start);
                 if (text_len < kv_disk_cache.MIN_PERSIST_TOKENS) continue;
                 if (e.disk_restored) |r| if (e.tokens.len <= r.rows) continue;
+                const media: kv_disk_cache.DiskTier.CommitMedia = .{
+                    .key = e.vision_key,
+                    .start = if (e.media_start) |v| @intCast(@min(v, kv_disk_cache.MediaLimits.UNBOUNDED)) else null,
+                };
                 const covered_on_disk = if (e.rows == null)
-                    d.fullPrefixEntryId(e.snapshot.entries, e.snapshot.step, e.tokens[0..text_len], e.has_tools, e.snapshot.config) != null
+                    d.fullPrefixEntryIdMedia(e.snapshot.entries, e.snapshot.step, e.tokens[0..text_len], e.has_tools, e.snapshot.config, media) != null
                 else blk: {
                     for (d.entries.items) |*de| {
                         if (!de.poisoned and std.meta.eql(de.quant, e.quant_config) and
                             de.tokens.len >= text_len and std.mem.eql(u32, de.tokens[0..text_len], e.tokens[0..text_len]) and
+                            kv_disk_cache.DiskTier.commitShares(de, media) >= text_len and
                             de.kv_len >= e.rows.?.len())
                             break :blk true;
                     }

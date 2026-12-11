@@ -2086,11 +2086,18 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                         if (!evict.evictOneLruProgress(self, "byte budget", null)) break;
                     }
                 }
+                const retained = findEntryBySnapshot(self.entries.items, replaced_id, replaced_gen) != null;
+                if (!retained) {
+                    // The budget eviction loop evicted the just-replaced entry itself (its sole
+                    // merged checkpoint cannot be shed): nothing was retained in RAM, so, like the
+                    // new-entry arm (`retainNewEntry`), report the decline and never count a
+                    // deferred lazy commit for an entry that was immediately spilled/freed.
+                    types.logResident(self.current_kv_bytes, self.max_kv_bytes, self.entries.items.len, self.max_entries);
+                    return .declined;
+                }
                 if (record_taken or oversized_pending) if (self.pending_disk) |*p| {
-                    if (findEntryBySnapshot(self.entries.items, replaced_id, replaced_gen) != null) {
-                        p.ram_entry_id = replaced_id;
-                        p.ram_snapshot_gen = replaced_gen;
-                    }
+                    p.ram_entry_id = replaced_id;
+                    p.ram_snapshot_gen = replaced_gen;
                 };
                 if (self.disk != null and !lazy_disk) {
                     self.disk_dirty = true;

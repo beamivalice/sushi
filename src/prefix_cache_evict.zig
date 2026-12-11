@@ -1198,19 +1198,12 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
         fn evictOldestForTokensImpl(self: *HotPrefixCache, tokens: u64, protect: []const u64, defer_spill: bool) u64 {
             var freed: u64 = 0;
             while (freed < tokens) {
-                var idx: ?usize = null;
-                var oldest: u64 = std.math.maxInt(u64);
-                for (self.entries.items, 0..) |e, i| {
-                    if (e.checkout != null) continue;
-                    if (std.mem.indexOfScalar(u64, protect, e.id) != null) continue;
-                    if (e.last_used < oldest) {
-                        oldest = e.last_used;
-                        idx = i;
-                    }
-                }
-                const i = idx orelse break;
+                // SLRU order like every other RAM eviction path: cold one-shot `probationary` entries
+                // go before reused `protected` ones (raw `last_used` scans bypass the protected tier).
+                const i = lruIndexExcludingIds(self, protect, null) orelse break;
                 const held: u64 = self.entries.items[i].tokens.len;
                 if (defer_spill) {
+                    cache_stats.process.recordEviction(.hot, self.entries.items[i].kv_bytes);
                     var evicted = self.entries.swapRemove(i);
                     const tokens_len = evicted.tokens.len;
                     const kv_mb = @as(f64, @floatFromInt(evicted.kv_bytes)) / (1024.0 * 1024.0);
@@ -1235,7 +1228,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                         });
                     }
                 } else {
-                    evictAt(self, i, "max_kv_tokens");
+                    evictForSpace(self, i, "max_kv_tokens");
                 }
                 freed +|= held;
             }

@@ -187,18 +187,25 @@ pub fn countPinned(entries: []const Entry, target_index: ?usize) usize {
 /// Collects caller indices of `.ready` pinned entries (excluding `target_index`), ordered oldest-used first then index.
 pub fn collectPinnedBlockers(entries: []const Entry, target_index: ?usize, out: []usize) usize {
     // One collection pass into positions, one sort, then the indices in order: no per-step rescan of `entries`.
+    // When the stack fills before `out.len` is reached, compact to the sorted top-K so every pinned entry is
+    // considered for the oldest `out.len` blockers regardless of array order (mirrors `collectDonors`).
     var pos_stack: [max_donors]usize = undefined;
-    const ranked = pos_stack[0..@min(pos_stack.len, out.len)];
+    const keep = @min(pos_stack.len, out.len);
     var count: usize = 0;
     for (entries, 0..) |e, pos| {
         if (e.state != .ready or !e.pinned or isExcluded(e.index, target_index)) continue;
-        if (count >= ranked.len) break;
-        ranked[count] = pos;
+        if (count == pos_stack.len) {
+            if (keep >= pos_stack.len) break;
+            std.sort.pdq(usize, pos_stack[0..count], entries, PinnedPos.before);
+            count = keep;
+        }
+        pos_stack[count] = pos;
         count += 1;
     }
-    std.sort.pdq(usize, ranked[0..count], entries, PinnedPos.before);
-    for (ranked[0..count], 0..) |pos, i| out[i] = entries[pos].index;
-    return count;
+    std.sort.pdq(usize, pos_stack[0..count], entries, PinnedPos.before);
+    const n = @min(count, keep);
+    for (pos_stack[0..n], 0..) |pos, i| out[i] = entries[pos].index;
+    return n;
 }
 
 /// `(last_used_ns asc, index asc)` over entry positions: the deterministic pinned-blocker order.

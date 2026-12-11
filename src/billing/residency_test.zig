@@ -639,28 +639,34 @@ test "residency_policy: rankDonors, collectPinnedBlockers and planDonorCede keep
             return undefined;
         }
         fn pinned(entries: []const Entry, target: ?usize, out: []usize) usize {
+            // Collect ALL pinned entries, sort by (last_used_ns asc, index asc), then truncate to out.len,
+            // so the oldest blockers are kept regardless of array order.
+            var all: [256]usize = undefined;
             var count: usize = 0;
             for (entries) |e| {
                 if (e.state != .ready or !e.pinned) continue;
                 if (target) |t| if (e.index == t) continue;
-                if (count >= out.len) break;
-                out[count] = e.index;
-                count += 1;
+                if (count < all.len) {
+                    all[count] = e.index;
+                    count += 1;
+                }
             }
             var i: usize = 1;
             while (i < count) : (i += 1) {
-                const key = out[i];
+                const key = all[i];
                 const key_e = byIdx(entries, key);
                 var j = i;
                 while (j > 0) : (j -= 1) {
-                    const prev = byIdx(entries, out[j - 1]);
+                    const prev = byIdx(entries, all[j - 1]);
                     if (prev.last_used_ns < key_e.last_used_ns or
                         (prev.last_used_ns == key_e.last_used_ns and prev.index <= key_e.index)) break;
-                    out[j] = out[j - 1];
+                    all[j] = all[j - 1];
                 }
-                out[j] = key;
+                all[j] = key;
             }
-            return count;
+            const n = @min(count, out.len);
+            for (all[0..n], 0..) |idx, k| out[k] = idx;
+            return n;
         }
     };
 
@@ -806,4 +812,17 @@ test "residency_policy: rankDonors and planDonorCede keep the exact top donors p
     const plan = planDonorCede(&fleet, null, &.{}, 1, &out);
     try testing.expectEqual(@as(usize, 1), plan.len);
     try testing.expectEqual(@as(usize, 599), out[0].index);
+}
+
+test "hunt repro: collectPinnedBlockers drops oldest pinned blockers when pinned count exceeds out.len" {
+    const entries = [_]Entry{
+        .{ .index = 0, .state = .ready, .pinned = true, .last_used_ns = 300 },
+        .{ .index = 1, .state = .ready, .pinned = true, .last_used_ns = 200 },
+        .{ .index = 2, .state = .ready, .pinned = true, .last_used_ns = 100 },
+    };
+    var out: [2]usize = undefined;
+    const n = collectPinnedBlockers(&entries, null, &out);
+    try testing.expectEqual(@as(usize, 2), n);
+    // Oldest-used pinned blockers are index 2 (100ns) then index 1 (200ns); index 0 (300ns) is newest.
+    try testing.expectEqualSlices(usize, &.{ 2, 1 }, out[0..n]);
 }

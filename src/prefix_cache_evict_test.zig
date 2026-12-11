@@ -3202,3 +3202,41 @@ test "S5 trimLenBillingAllLower and victimTrimLen: O(K) running sum matches O(K^
         }
     }
 }
+test "hunt repro: evictOldestForTokens bypasses SLRU protected segment and omits hot eviction telemetry" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer hc.deinit();
+
+    // Commit entry A (older) and promote it to SLRU protected via a real lookupAndRestore hit.
+    try pcCommitPlain(&hc, s, 1000, 128);
+    {
+        var dst = try KVCache.init(testing.allocator, 3);
+        defer dst.deinit();
+        var off: usize = 0;
+        var q: [128]u32 = undefined;
+        for (&q, 0..) |*t, i| t.* = @intCast(1000 + i);
+        const hit = try hc.lookupAndRestore(&dst, &off, null, s, &q, false, 0, null, null);
+        try testing.expect(hit.matched > 0);
+    }
+    try testing.expect(hc.entries.items[0].protected);
+    const id_protected = hc.entries.items[0].id;
+
+    // Commit entry B (newer, probationary one-shot scan: hit_count == 0, protected == false).
+    try pcCommitPlain(&hc, s, 9000, 128);
+    try testing.expect(!hc.entries.items[1].protected);
+    const id_probationary = hc.entries.items[1].id;
+    try testing.expect(hc.entries.items[0].last_used < hc.entries.items[1].last_used);
+
+    const hot_idx = @intFromEnum(cache_stats.Tier.hot);
+    const evicts_before = cache_stats.process.snapshot().evictions[hot_idx];
+    // Evicting 128 tokens for max_kv_tokens must evict the probationary entry B first (SLRU)
+    // and record the hot eviction in process telemetry.
+    const freed = hc.evictOldestForTokens(128, &.{});
+    try testing.expectEqual(@as(u64, 128), freed);
+    try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
+    try testing.expectEqual(id_protected, hc.entries.items[0].id);
+    _ = id_probationary;
+    try testing.expect(cache_stats.process.snapshot().evictions[hot_idx] > evicts_before);
+}

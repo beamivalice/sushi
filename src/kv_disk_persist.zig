@@ -439,6 +439,7 @@ pub fn budgetTargetFor(
 }
 
 /// Entry id holding a complete, restorable copy of `tokens` across `entries`, or null.
+/// Text-only view: equivalent to `fullPrefixEntryIdMedia` with `media = .{ .key = 0, .start = null }`.
 pub fn fullPrefixEntryIdIn(
     entries: []const IndexEntry,
     chunk_tokens: u32,
@@ -448,6 +449,23 @@ pub fn fullPrefixEntryIdIn(
     has_tools: bool,
     config: kv_quant.KVQuantConfig,
 ) ?u64 {
+    return fullPrefixEntryIdMedia(entries, chunk_tokens, kv_entries, step, tokens, has_tools, config, .{ .key = 0, .start = null });
+}
+
+/// Entry id holding a complete, restorable copy of `tokens` for the requesting turn's `media`
+/// identity `(vision_key, media_start)`, or null. An entry keyed to a foreign vision image shares
+/// no rows past its media boundary (`commitShares`), so it never counts as a full copy of a
+/// text-only (or different-image) prompt even when the token ids match.
+pub fn fullPrefixEntryIdMedia(
+    entries: []const IndexEntry,
+    chunk_tokens: u32,
+    kv_entries: []const trunk.KVCacheEntry,
+    step: usize,
+    tokens: []const u32,
+    has_tools: bool,
+    config: kv_quant.KVQuantConfig,
+    media: CommitMedia,
+) ?u64 {
     _ = has_tools;
     const target = persistTargetLen(kv_entries, step, tokens.len);
     if (target == 0) return null;
@@ -456,6 +474,7 @@ pub fn fullPrefixEntryIdIn(
         if (!std.meta.eql(e.quant, config)) continue;
         if (e.tokens.len < tokens.len) continue;
         if (!std.mem.eql(u32, e.tokens[0..tokens.len], tokens)) continue;
+        if (commitShares(e, media) < tokens.len) continue;
         if (e.kv_len < target) continue;
         if (chunk_tokens == 0) continue;
         const want: usize = (@as(usize, e.kv_len) + chunk_tokens - 1) / chunk_tokens;
@@ -2228,8 +2247,16 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             return fullPrefixEntryId(self, kv_entries, step, tokens, has_tools, config) != null;
         }
 
+        pub fn holdsFullPrefixMedia(self: *const DiskTier, kv_entries: []const trunk.KVCacheEntry, step: usize, tokens: []const u32, has_tools: bool, config: kv_quant.KVQuantConfig, media: CommitMedia) bool {
+            return mod.fullPrefixEntryIdMedia(self.entries.items, self.chunk_tokens, kv_entries, step, tokens, has_tools, config, media) != null;
+        }
+
         pub fn fullPrefixEntryId(self: *const DiskTier, kv_entries: []const trunk.KVCacheEntry, step: usize, tokens: []const u32, has_tools: bool, config: kv_quant.KVQuantConfig) ?u64 {
             return fullPrefixEntryIdIn(self.entries.items, self.chunk_tokens, kv_entries, step, tokens, has_tools, config);
+        }
+
+        pub fn fullPrefixEntryIdMedia(self: *const DiskTier, kv_entries: []const trunk.KVCacheEntry, step: usize, tokens: []const u32, has_tools: bool, config: kv_quant.KVQuantConfig, media: CommitMedia) ?u64 {
+            return mod.fullPrefixEntryIdMedia(self.entries.items, self.chunk_tokens, kv_entries, step, tokens, has_tools, config, media);
         }
 
         /// Sidecar-only append: KV chunks are already fully on disk (superseded
