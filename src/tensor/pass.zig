@@ -594,6 +594,7 @@ pub const ExecEnv = struct {
     retired: *std.ArrayList(*Store),
     mapped_counters: *storage.MappedCounters,
     take_back_fn: *const fn () void,
+    release_tail_borrow_fn: ?*const fn (*storage.ArenaHandle) void = null,
 };
 
 pub const TestPassEvent = enum { wait_fence, replay, encode_signal, update_fence };
@@ -1567,11 +1568,15 @@ pub const Scheduler = struct {
         var freed_any = false;
         const WriterRemover = struct {
             writers: *std.AutoHashMapUnmanaged(*Store, Flying),
+            release_tail_borrow_fn: ?*const fn (*storage.ArenaHandle) void,
             pub fn removeWriter(r: @This(), st: *Store) void {
                 _ = r.writers.remove(st);
             }
+            pub fn releaseTailBorrow(r: @This(), owner: *storage.ArenaHandle) void {
+                (r.release_tail_borrow_fn orelse unreachable)(owner);
+            }
         };
-        const remover: WriterRemover = .{ .writers = &self.writers };
+        const remover: WriterRemover = .{ .writers = &self.writers, .release_tail_borrow_fn = env.release_tail_borrow_fn };
         const rdma_done = RdmaState.doneCached(env.rdma_cfg);
         for (env.retired.items) |store| {
             const pending = store.rdma.get().last();
@@ -1635,6 +1640,12 @@ pub const Scheduler = struct {
         if (upto <= self.done) {
             if (!keep_warm and self.idle()) self.resetKickAfter();
             self.drainRetired(env);
+            if (self.committing_open) {
+                self.deferred_take_back = true;
+            } else {
+                env.take_back_fn();
+                metal.commitResident();
+            }
             if (commit_err) |e| return e;
             return;
         }
@@ -1720,12 +1731,12 @@ pub const Scheduler = struct {
         self.readGpuSpans(env.stats, env.profiler, 64);
         if (kept == 0) self.writers.clearRetainingCapacity();
         self.drainRetired(env);
-        metal.commitResident();
         if (self.committing_open) {
             self.deferred_take_back = true;
         } else {
             env.take_back_fn();
         }
+        metal.commitResident();
         if (commit_err) |e| return e;
         if (failed) |e| return e;
     }

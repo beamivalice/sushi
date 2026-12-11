@@ -1817,8 +1817,11 @@ test "static bill: aliased PageSlabs over a static arena tail are excluded from 
     const tail = try core.arenaBindTail();
     defer core.arenaUnbindTail();
     try testing.expect(tail.len >= tail_bytes);
+    const metal_after_arena = gpu_mem.metalAllocated().metal;
 
-    // 2. Alias two PageSlabs over the arena tail and import them via the engine path (`wrapMappedAliased`).
+    // 2. Alias two PageSlabs over the arena tail and import them via the engine path (`wrapMappedAliasedFillable`).
+    //    Because both ranges lie inside the bound arena tail, Cooler borrows the arena's existing `metal.Buffer` at
+    //    offset `Store.at` instead of calling `newBufferWithBytesNoCopy:` a second time (zero duplicate IOGPU wiring).
     const slab0 = try expert_io.PageSlab.createAliased(testing.allocator, @alignCast(tail[0..part0_len]));
     defer slab0.destroy();
     const slab1 = try expert_io.PageSlab.createAliased(testing.allocator, @alignCast(tail[part0_len..][0..part1_len]));
@@ -1841,14 +1844,14 @@ test "static bill: aliased PageSlabs over a static arena tail are excluded from 
     try testing.expect(op0.aliased and op1.aliased);
     core.close();
 
-    // 3. While aliased slabs are live, Metal counts both the arena buffer and the two aliased buffers,
-    //    but `slab_bytes`, `mappedTotal`, `activeBytes`, and `pipelinesSince` must NOT double-count them.
-    const expected_aliased: u64 = @as(u64, part0_len) + expert_io.pageRoundUp(@as(u64, part1_needed));
-    try testing.expectEqual(tail_bytes, expected_aliased);
+    // 3. While aliased slabs are live, borrowing the arena's `metal.Buffer` creates ZERO duplicate Metal bytes:
+    //    `MTLDevice.currentAllocatedSize`, `aliasedMappedTotal`, `slab_bytes`, `mappedTotal`, `activeBytes`, and
+    //    `pipelinesSince` all stay completely flat (issue #835: eliminates +6.5 GB IOGPU wired-limit double-charge).
+    try testing.expectEqual(metal_after_arena, gpu_mem.metalAllocated().metal);
     try testing.expectEqual(slabs_before, expert_io.slab_bytes.load(.monotonic));
     try testing.expectEqual(mapped_before, core.mappedTotal());
-    try testing.expectEqual(aliased_before + expected_aliased, core.aliasedMappedTotal());
-    try testing.expectEqual(aliased_before + expected_aliased, gpu_mem.engineHeld().aliased);
+    try testing.expectEqual(aliased_before, core.aliasedMappedTotal());
+    try testing.expectEqual(aliased_before, gpu_mem.engineHeld().aliased);
     try testing.expectEqual(core.arenaTotal(), @as(u64, gpu_mem.activeBytes()) -| before.active);
 
     const bill = before.modelBill();
@@ -1856,7 +1859,6 @@ test "static bill: aliased PageSlabs over a static arena tail are excluded from 
     try testing.expectEqual(core.arenaTotal(), bill.arena);
     try testing.expectEqual(@as(u64, 0), bill.slots);
     try testing.expectEqual(bill.pipelines, before.pipelinesSince());
-    // Regression gate: before the fix, Metal's double-count inflated `pipelines` by >= `tail_bytes` (16 MiB).
     try testing.expect(bill.pipelines < (1 << 20));
 
     // 4. Multi-model baseline taken while aliased slabs are live, followed by partial rollback and full teardown.
@@ -1867,7 +1869,8 @@ test "static bill: aliased PageSlabs over a static arena tail are excluded from 
     op1_live = false;
     core.close();
     try testing.expectEqual(@as(u32, 1), payload1.released.load(.acquire));
-    try testing.expectEqual(aliased_before + @as(u64, part0_len), core.aliasedMappedTotal());
+    try testing.expectEqual(metal_after_arena, gpu_mem.metalAllocated().metal);
+    try testing.expectEqual(aliased_before, core.aliasedMappedTotal());
     try testing.expectEqual(mapped_before, core.mappedTotal());
     try testing.expect(before.pipelinesSince() < (1 << 20));
     try testing.expect(mid.pipelinesSince() < (1 << 20));
@@ -1876,6 +1879,7 @@ test "static bill: aliased PageSlabs over a static arena tail are excluded from 
     op0_live = false;
     core.close();
     try testing.expectEqual(@as(u32, 1), payload0.released.load(.acquire));
+    try testing.expectEqual(metal_after_arena, gpu_mem.metalAllocated().metal);
     try testing.expectEqual(aliased_before, core.aliasedMappedTotal());
     try testing.expectEqual(mapped_before, core.mappedTotal());
 }

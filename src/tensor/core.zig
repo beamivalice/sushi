@@ -230,6 +230,7 @@ fn execEnv(s: *State) pass_mod.ExecEnv {
         .retired = &s.mapped.retired,
         .mapped_counters = &mapped_counters,
         .take_back_fn = takeBack,
+        .release_tail_borrow_fn = releaseTailBorrow,
     };
 }
 
@@ -271,13 +272,13 @@ pub fn aliasedMappedTotal() u64 {
 /// A pass on our queue when it keeps mappings resident (`metal.Device.touch`); nothing otherwise.
 pub fn touch() void {
     const s = &(state orelse return);
-    storage.MappedStorage.touch(&s.stats);
+    storage.MappedStorage.touch(&s.stats, arena_mgr.hasTailBorrows());
 }
 
 /// Like `touch`, waiting for Metal to finish wiring the committed residency sets before returning.
 pub fn touchSync() void {
     const s = &(state orelse return);
-    storage.MappedStorage.touchSync(&s.stats);
+    storage.MappedStorage.touchSync(&s.stats, arena_mgr.hasTailBorrows());
 }
 
 pub fn poolPeak(which: Peak) u64 {
@@ -494,11 +495,18 @@ pub fn capped(was: Uncapped) void {
 
 // ── Store lifecycle & MLX lending ──
 
+fn releaseTailBorrow(owner: *storage.ArenaHandle) void {
+    arena_mgr.releaseTailBorrow(owner);
+}
+
 fn freeAlias(s: *State, store: *Store) void {
     const Remover = struct {
         writers: *@TypeOf(s.sched.writers),
         pub fn removeWriter(r: @This(), st_ptr: *Store) void {
             _ = r.writers.remove(st_ptr);
+        }
+        pub fn releaseTailBorrow(_: @This(), owner: *storage.ArenaHandle) void {
+            arena_mgr.releaseTailBorrow(owner);
         }
     };
     storage.MappedStorage.freeAlias(&mapped_counters, &s.stats, store, Remover{ .writers = &s.sched.writers });
@@ -870,6 +878,7 @@ pub fn narrowArenaDestroy(na: *NarrowArena) Error!void {
 /// Makes the arena `layout` asks for, at a planned load's end, or keeps/grows the shared wide arena.
 pub fn arenaFor(layout: plan.region.Layout) Error!void {
     const s = try st();
+    takeBack();
     return arena_mgr.arenaFor(layout, plan.session.mode != .off, plan.arenaActive(), &s.sched, execEnv(s), &arena_check.inner, refusal());
 }
 
@@ -877,6 +886,7 @@ pub fn arenaFor(layout: plan.region.Layout) Error!void {
 pub fn arenaRelease() Error!void {
     if (arena_mgr.isSuspended()) return refusing("the arena released while an execution is suspended", error.TensorUnsupported);
     const s = &(state orelse return);
+    takeBack();
     return arena_mgr.arenaRelease(plan.arenaActive(), &s.sched, execEnv(s), &arena_check.inner, refusal());
 }
 
@@ -892,6 +902,7 @@ pub fn arenaTail() ?[]align(std.heap.page_size_max) u8 {
 
 /// Claims exclusive ownership of the mapped arena tail for aliasing (`expert_stream.installAliasedLayers`).
 pub fn arenaBindTail() Error![]align(std.heap.page_size_max) u8 {
+    takeBack();
     return arena_mgr.arenaBindTail(refusal());
 }
 
@@ -1138,28 +1149,34 @@ pub fn fromHost(bytes: []const u8, dtype: Dtype, shape: []const c_int) Error!*Te
     return t;
 }
 
+const TailBorrowHooks = struct {
+    pub fn borrow(_: @This(), ptr: [*]u8, len: usize) ?storage.TailBorrow {
+        return arena_mgr.borrowTailBuffer(ptr, len);
+    }
+};
+
 /// A tensor over `ptr`, page-aligned memory its maker mapped and filled: no copy, and the pages are wired once.
 pub fn wrapMapped(ptr: [*]u8, dtype: Dtype, shape: []const c_int, payload: ?*anyopaque, release_fn: MappedRelease) Error!*Tensor {
     const s = try st();
-    return storage.MappedStorage.wrapMappedInner(&s.boxes, &mapped_counters, &s.stats, ptr, dtype, shape, payload, release_fn, false, false);
+    return storage.MappedStorage.wrapMappedInner(&s.boxes, &mapped_counters, &s.stats, ptr, dtype, shape, payload, release_fn, false, false, TailBorrowHooks{});
 }
 
 /// Like `wrapMapped`, for pages already owned and accounted for under another Metal buffer (e.g. static arena tail).
 pub fn wrapMappedAliased(ptr: [*]u8, dtype: Dtype, shape: []const c_int, payload: ?*anyopaque, release_fn: MappedRelease) Error!*Tensor {
     const s = try st();
-    return storage.MappedStorage.wrapMappedInner(&s.boxes, &mapped_counters, &s.stats, ptr, dtype, shape, payload, release_fn, true, false);
+    return storage.MappedStorage.wrapMappedInner(&s.boxes, &mapped_counters, &s.stats, ptr, dtype, shape, payload, release_fn, true, false, TailBorrowHooks{});
 }
 
 /// Like `wrapMapped`, for streaming `PageSlab` mappings whose bytes may be asynchronously filled under `fill_marks`.
 pub fn wrapMappedFillable(ptr: [*]u8, dtype: Dtype, shape: []const c_int, payload: ?*anyopaque, release_fn: MappedRelease) Error!*Tensor {
     const s = try st();
-    return storage.MappedStorage.wrapMappedInner(&s.boxes, &mapped_counters, &s.stats, ptr, dtype, shape, payload, release_fn, false, true);
+    return storage.MappedStorage.wrapMappedInner(&s.boxes, &mapped_counters, &s.stats, ptr, dtype, shape, payload, release_fn, false, true, TailBorrowHooks{});
 }
 
 /// Like `wrapMappedAliased`, for streaming `PageSlab` mappings whose bytes may be asynchronously filled under `fill_marks`.
 pub fn wrapMappedAliasedFillable(ptr: [*]u8, dtype: Dtype, shape: []const c_int, payload: ?*anyopaque, release_fn: MappedRelease) Error!*Tensor {
     const s = try st();
-    return storage.MappedStorage.wrapMappedInner(&s.boxes, &mapped_counters, &s.stats, ptr, dtype, shape, payload, release_fn, true, true);
+    return storage.MappedStorage.wrapMappedInner(&s.boxes, &mapped_counters, &s.stats, ptr, dtype, shape, payload, release_fn, true, true, TailBorrowHooks{});
 }
 
 /// `wrapMapped` for a state owner's buffer (a request's `Media`): written in place by an op while it is sole.

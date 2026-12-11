@@ -93,6 +93,14 @@ pub fn itemSize(d: Dtype) usize {
 /// Opaque handle to an arena owner (`arena.Arena`) so `Store.Origin.arena` stays strictly acyclic with `arena.zig`.
 pub const ArenaHandle = opaque {};
 
+/// Borrowed slice of the shared wide arena's `metal.Buffer` at byte offset `at`, avoiding a duplicate
+/// `MTLBuffer` (which macOS IOGPU double-charges against `iogpu.wired_limit_mb`).
+pub const TailBorrow = struct {
+    buffer: metal.Buffer,
+    at: usize,
+    owner: *ArenaHandle,
+};
+
 pub const Range = struct { ptr: usize, len: usize };
 
 /// Gives back a mapping the engine wrapped. Called once, on the inference thread.
@@ -198,14 +206,18 @@ pub const Store = struct {
         /// Memory its maker mapped and the engine wrapped (`wrapMapped`): `release(payload)` gives it back. `owned`: a
         /// state owner's buffer (`wrapOwned`), written in place while it is sole; else its maker's (a weight), never.
         /// When `slab` is non-null, `buffer` is owned by `slab` and released when the slab's last store dies.
-        /// When `aliased_metal` is non-null (`wrapMappedAliased`), the pages are already owned and counted under
-        /// another Metal buffer (e.g., the static arena's mapped tail); `aliased_metal` holds `buffer.allocatedSize()`
-        /// so `aliasedMappedTotal()` tracks Metal's duplicate allocation without adding it to `mapped_bytes`.
+        /// When `tail_owner` is non-null, `buffer` is borrowed from the shared wide arena's `metal.Buffer` at byte
+        /// offset `Store.at` (zero duplicate `MTLBuffer` allocation); `tail_owner`'s borrow count is decremented on
+        /// store destruction without releasing `buffer`.
+        /// When `aliased_metal` is non-null (standalone `wrapMappedAliased` outside the arena tail), the pages are
+        /// already owned under another Metal buffer; `aliased_metal` holds `buffer.allocatedSize()` so
+        /// `aliasedMappedTotal()` tracks Metal's duplicate allocation without adding it to `mapped_bytes`.
         mapped: struct {
             payload: ?*anyopaque,
             release: MappedRelease,
             owned: bool = false,
             slab: ?*MappedSlab = null,
+            tail_owner: ?*ArenaHandle = null,
             aliased_metal: ?u64 = null,
         },
         /// A buffer the engine holds for the process (`counterPage`): never released, never written in place.
@@ -549,6 +561,7 @@ pub const MappedStorage = struct {
         release_fn: MappedRelease,
         aliased: bool,
         fillable: bool,
+        tail_borrow_hooks: anytype,
     ) Error!*Tensor {
         const t = try boxes.box();
         errdefer boxes.unbox(t);
@@ -559,6 +572,24 @@ pub const MappedStorage = struct {
         const len = @max(nbytes, 1);
         const store = gpa.create(Store) catch return error.OutOfMemory;
         errdefer gpa.destroy(store);
+        if (aliased) {
+            if (tail_borrow_hooks.borrow(ptr, len)) |borrowed| {
+                store.* = .{
+                    .buffer = borrowed.buffer,
+                    .at = borrowed.at,
+                    .ptr = ptr,
+                    .len = len,
+                    .fillable = fillable,
+                    .origin = .{ .mapped = .{
+                        .payload = payload,
+                        .release = release_fn,
+                        .tail_owner = borrowed.owner,
+                    } },
+                };
+                t.store = store;
+                return t;
+            }
+        }
         const buffer = try (try metal.device()).wrap(ptr, len);
         const aliased_metal: ?u64 = if (aliased) @as(u64, @intCast(buffer.allocatedSize())) else null;
         store.* = .{ .buffer = buffer, .at = 0, .ptr = ptr, .len = len, .fillable = fillable, .origin = .{ .mapped = .{
@@ -740,6 +771,9 @@ pub const MappedStorage = struct {
             .mapped => |m| {
                 if (m.slab) |slab| {
                     releaseMappedSlab(slab, counters, stats);
+                } else if (m.tail_owner) |owner| {
+                    hooks.releaseTailBorrow(owner);
+                    m.release(m.payload);
                 } else {
                     store.buffer.release();
                     if (m.aliased_metal) |aliased_bytes| {
@@ -764,15 +798,15 @@ pub const MappedStorage = struct {
     }
 
     /// A pass on our queue when it keeps mappings resident (`metal.Device.touch`); nothing otherwise.
-    pub fn touch(stats: *const Stats) void {
+    pub fn touch(stats: *const Stats, has_tail_borrows: bool) void {
         // With nothing wrapped there is no residency to keep, only a release since the last pass to tell the driver of.
-        if (stats.mapped_bytes == 0 and stats.aliased_mapped_bytes == 0) return metal.commitResident();
+        if (stats.mapped_bytes == 0 and stats.aliased_mapped_bytes == 0 and !has_tail_borrows) return metal.commitResident();
         (metal.device() catch return).touch();
     }
 
     /// Like `touch`, waiting for Metal to finish wiring the committed residency sets before returning.
-    pub fn touchSync(stats: *const Stats) void {
-        if (stats.mapped_bytes == 0 and stats.aliased_mapped_bytes == 0) return metal.commitResident();
+    pub fn touchSync(stats: *const Stats, has_tail_borrows: bool) void {
+        if (stats.mapped_bytes == 0 and stats.aliased_mapped_bytes == 0 and !has_tail_borrows) return metal.commitResident();
         (metal.device() catch return).touchSync();
     }
 

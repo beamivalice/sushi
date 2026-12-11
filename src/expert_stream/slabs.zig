@@ -121,6 +121,7 @@ pub const SlabOperand = struct {
         while (payload.released.load(.acquire) == 0 and attempt < 32) : (attempt += 1) {
             _ = mlx.mlx_synchronize(s);
             _ = mlx.mlx_clear_cache();
+            if (mlx.engine.enabled) mlx.engine.close();
             std.Thread.yield() catch {};
         }
         if (payload.released.load(.acquire) == 0) {
