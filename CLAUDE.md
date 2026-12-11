@@ -274,7 +274,7 @@ commit + settings beside every new number; raw-file paths go to `docs/private/me
 
 **PR & review** ([process-pr-review](docs/process-pr-review.md), [AGENTS.md](AGENTS.md)). Flow: `branch (worktree) -> PR -> DeepReview or FastTrack -> fix -> squash-merge -> cleanup`; authors never self-merge.
 - **Pre-PR test-speed pass** (≤ 10 min, mandatory): before submitting any PR, run one quick pass over added/touched tests to trim avoidable slowness (redundant warms/prefills, serial PSO compiles, excess loops) without weakening coverage.
-- **DeepReview** (default — all prod/build/lint/bugfix/kernel/structural PRs): independent reviewer audits diff & invariants, runs local builds/tests (`0B`), approves only at 0 open P0/P1/P2.
+- **DeepReview** (default — all prod/build/lint/bugfix/kernel/structural PRs): independent reviewer (not read-only: may write repro tests, fix bugs directly, & run micro-probes) audits diff/invariants, runs builds/tests (`0B`), approves at 0 open P0/P1/P2.
 - **FastTrack** (≤ 10 min — pure test-speed PRs, 0 prod edits): independent reviewer checks coverage integrity & correctness and runs targeted modified filters + `zig build lint` + `tests/suite_guards.py` (`0B`); 0 open P0/P1/P2.
 
 **Coordinator & workers.** Coordinator reports partial work every :00/:30, relays owner rules to ALL live workers, verifies doc/index updates, and merges approved PRs. Workers report progress/blockers, commit per step, never push/merge unless told, and update matching docs. Remote CI is `release.yml` only; tests run locally (`tests/gate.sh` on release cut).
