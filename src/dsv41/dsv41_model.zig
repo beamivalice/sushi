@@ -838,6 +838,16 @@ pub const Model = struct {
         }
     }
 
+    /// Active joined-slot count for `PassFixed` / loop coda-selection owners: bounded by live seats
+    /// (`config.max_concurrent` when installed) and the served/hardware joined ceiling so lower-concurrency
+    /// loads do not allocate 64 full `urows` slots (~576 MiB) needlessly.
+    pub fn passFixedSlots(self: *const Model) usize {
+        if (!self.serves_rows) return 1;
+        const cap = @max(@as(usize, 1), @min(self.servedJoinedRows(), store_mod.joinedSlotsCap()));
+        if (self.seats.len > 0) return @max(@as(usize, 1), @min(self.seats.len, cap));
+        return cap;
+    }
+
     pub fn makePassFixed(self: *Model, reach: usize) !void {
         self.freePassFixed();
         const has_spec = self.cfg.expert_dec != null and switch (self.experts) {
@@ -845,11 +855,12 @@ pub const Model = struct {
             .resident => false,
         };
         const engram_cols = if (self.hash) |*hs| hs.cols() else 0;
+        const n_slots = self.passFixedSlots();
         const pf = try self.gpa.create(store_mod.PassFixed);
         errdefer self.gpa.destroy(pf);
         var scratch_cfg = self.cfg;
         if (self.adaptive_modes) |modes| scratch_cfg.moe_inter = modes.full_inter;
-        pf.* = try store_mod.PassFixed.init(&scratch_cfg, self.act, self.dspark != null, has_spec, self.hash != null, engram_cols, self.serves_rows, reach, stateStream(self));
+        pf.* = try store_mod.PassFixed.initWithSlots(&scratch_cfg, self.act, self.dspark != null, has_spec, self.hash != null, engram_cols, n_slots, reach, stateStream(self));
         self.pass_fixed = pf;
         if (self.loop) |lp| {
             const need_coda = lp.needsCodaSelection(&self.cfg);
@@ -859,7 +870,6 @@ pub const Model = struct {
                 const s = stateStream(self);
                 if (lp.earlyExitActive()) try fixed_ring.ensureCap(&lp.early_exit_prev_x, pf.x_cap, self.act, s);
                 if (need_coda) {
-                    const n_slots: usize = if (self.serves_rows) store_mod.joinedSlotsCap() else 1;
                     if (pf.topk_cap > 0) try fixed_ring.ensureSlice(lp.coda_sel_topk[0..n_slots], pf.topk_cap, .int32, s);
                     if (pf.cand_i32_cap > 0) try fixed_ring.ensureSlice(lp.coda_sel_cand_i32[0..n_slots], pf.cand_i32_cap, .int32, s);
                     if (pf.cand_bool_cap > 0) try fixed_ring.ensureSlice(lp.coda_sel_cand_bool[0..n_slots], pf.cand_bool_cap, .bool_, s);

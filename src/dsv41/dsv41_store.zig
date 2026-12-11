@@ -1650,6 +1650,10 @@ pub const PassFixed = struct {
     }
 
     pub fn init(c: *const cfg_mod.Config, act: mlx.mlx_dtype, has_dspark: bool, has_spec: bool, has_engram: bool, engram_cols: usize, serves_rows: bool, reach: usize, s: S) !PassFixed {
+        return initWithSlots(c, act, has_dspark, has_spec, has_engram, engram_cols, if (serves_rows) joinedSlotsCap() else 1, reach, s);
+    }
+
+    pub fn initWithSlots(c: *const cfg_mod.Config, act: mlx.mlx_dtype, has_dspark: bool, has_spec: bool, has_engram: bool, engram_cols: usize, slot_cap: usize, reach: usize, s: S) !PassFixed {
         const owned = mlx.engine.widePhase();
         defer owned.end();
         var self: PassFixed = .{};
@@ -1702,7 +1706,7 @@ pub const PassFixed = struct {
             }
         }
 
-        const n_slots: usize = if (serves_rows) joinedSlotsCap() else 1;
+        const n_slots: usize = std.math.clamp(slot_cap, 1, joinedSlotsCap());
         if (c.index_topk > 0) {
             self.topk_cap = ci(slot_row_cap * c.index_topk);
             const ur_cap = ci(urowsSlotElems(c));
@@ -2047,6 +2051,24 @@ test "dsv41 store: PassFixed.init allocates full slot_row_cap urows across all j
         try testing.expect(pf_solo.urows[slot] == null);
         try testing.expectEqual(@as(c_int, 0), pf_solo.urows_cap[slot]);
         try testing.expect(!pf_solo.canCacheUnpacked(&c, slot, 2));
+    }
+
+    // Bounded active slot ceiling (`initWithSlots`): allocates only `slot_cap` slots (clamped to `joinedSlotsCap()`)
+    // so lower-concurrency loads do not allocate 64 full `urows` buffers needlessly.
+    {
+        var pf_20 = try PassFixed.initWithSlots(&c, .bfloat16, false, false, false, 0, 20, 64, s);
+        defer pf_20.deinit();
+        const want_n = @min(@as(usize, 20), joinedSlotsCap());
+        for (0..want_n) |slot| try testing.expect(pf_20.urows[slot] != null);
+        for (want_n..max_joined_slots) |slot| try testing.expect(pf_20.urows[slot] == null);
+    }
+    {
+        const simd_scope = exl3.device.forceMatrix(false);
+        defer simd_scope.end();
+        var pf_simd = try PassFixed.initWithSlots(&c, .bfloat16, false, false, false, 0, 24, 64, s);
+        defer pf_simd.deinit();
+        for (0..simd_joined_slots) |slot| try testing.expect(pf_simd.urows[slot] != null);
+        for (simd_joined_slots..max_joined_slots) |slot| try testing.expect(pf_simd.urows[slot] == null);
     }
 }
 

@@ -1511,7 +1511,7 @@ pub fn draftBatch(
     const cap = m.servedJoinedRows();
     var total_b: usize = 0;
     var rows_usize: [store_mod.max_joined_slots]usize = undefined;
-    if (n_reqs > rows_usize.len) return error.Dsv41RowsWidth;
+    if (n_reqs > rows_usize.len or n_reqs > store_mod.joinedSlotsCap()) return error.Dsv41RowsWidth;
     for (reqs, widths, 0..) |req, b, i| {
         if (b == 0 or b > c.dspark.block) return error.Dsv41RowsWidth;
         if (req.state == null) return error.Dsv41NoLiveState;
@@ -1826,7 +1826,7 @@ pub fn abortVerifyReq(m: *Model, req: *Request) void {
 /// Cuts back every request's open verify snapshot to `accepteds[i] + 1` rows in O(1), and joins all kept main-row
 /// commits into ONE `ds.main_proj` + stage `wkv` pass (reading the ~40 MB `ds.main_proj` once instead of N times).
 pub fn finishVerifyJoined(m: *Model, reqs: []const *Request, accepteds: []const usize) !void {
-    if (reqs.len != accepteds.len or reqs.len > store_mod.max_joined_slots) return error.Dsv41RowsWidth;
+    if (reqs.len != accepteds.len or reqs.len > store_mod.max_joined_slots or reqs.len > store_mod.joinedSlotsCap()) return error.Dsv41RowsWidth;
     for (reqs, accepteds) |req, accepted| {
         const st = &(req.state orelse return error.Dsv41NoLiveState);
         if (st.verify) |v| {

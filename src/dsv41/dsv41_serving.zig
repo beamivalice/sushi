@@ -801,9 +801,9 @@ const ProjectionBudget = struct {
     }
 
     fn group(m: *const dsv41_model.Model, reqs: []const *dsv41_model.Request, widths: []const u32) !ProjectionBudget {
-        var rows: [16]u64 = undefined;
-        var ends: [16]u64 = undefined;
-        if (reqs.len > rows.len or reqs.len != widths.len) return error.Dsv41RowsWidth;
+        var rows: [dsv41_store.max_joined_slots]u64 = undefined;
+        var ends: [dsv41_store.max_joined_slots]u64 = undefined;
+        if (reqs.len > rows.len or reqs.len > dsv41_store.joinedSlotsCap() or reqs.len != widths.len) return error.Dsv41RowsWidth;
         var active = false;
         for (reqs, widths, 0..) |r, w, i| {
             if (r.ablation != null) {
@@ -818,9 +818,9 @@ const ProjectionBudget = struct {
     }
 
     fn segments(m: *const dsv41_model.Model, segs: []const dsv41_forward.Seg) !ProjectionBudget {
-        var reqs: [16]*dsv41_model.Request = undefined;
-        var widths: [16]u32 = undefined;
-        if (segs.len > reqs.len) return error.Dsv41RowsWidth;
+        var reqs: [dsv41_store.max_joined_slots]*dsv41_model.Request = undefined;
+        var widths: [dsv41_store.max_joined_slots]u32 = undefined;
+        if (segs.len > reqs.len or segs.len > dsv41_store.joinedSlotsCap()) return error.Dsv41RowsWidth;
         for (segs, 0..) |seg, i| {
             reqs[i] = seg.request;
             widths[i] = @intCast(seg.ids.len);
@@ -1128,11 +1128,11 @@ fn forwardRowsWith(self: *Trunk, segs: []const dsv41_forward.Seg, lazy_head: boo
     }
     m.s = self.s;
     // The ledger bills each request's own terms at its position (`Config.joinedCap` / `joinedGroupsCap`).
-    var seqs: [16]u64 = undefined;
-    var row_counts: [16]u64 = undefined;
+    var seqs: [dsv41_store.max_joined_slots]u64 = undefined;
+    var row_counts: [dsv41_store.max_joined_slots]u64 = undefined;
     var total_rows: usize = 0;
     var multi_row = false;
-    if (segs.len > seqs.len) return error.Dsv41RowsWidth;
+    if (segs.len > seqs.len or segs.len > dsv41_store.joinedSlotsCap()) return error.Dsv41RowsWidth;
     for (segs, seqs[0..segs.len], row_counts[0..segs.len]) |sg, *seq, *rc| {
         seq.* = (sg.request.state orelse return error.Dsv41NoLiveState).n + sg.ids.len;
         rc.* = sg.ids.len;
@@ -1297,8 +1297,8 @@ pub fn dsv41DropGroupVerify(self: *Trunk, ctx: *ForwardCtx) void {
 pub fn dsv41FinishGroupVerify(self: *Trunk, reqs: []const *dsv41_model.Request, accepteds: []const usize, planned: bool) !void {
     const m = dsv41_state.modelOf(self) orelse return error.Dsv41NoDspark;
     ProjectionBudget.trimIfPending(m);
-    var widths: [16]u32 = undefined;
-    if (accepteds.len > widths.len) return error.Dsv41RowsWidth;
+    var widths: [dsv41_store.max_joined_slots]u32 = undefined;
+    if (accepteds.len > widths.len or accepteds.len > dsv41_store.joinedSlotsCap()) return error.Dsv41RowsWidth;
     for (accepteds, 0..) |accepted, i| widths[i] = std.math.cast(u32, accepted +| 1) orelse return error.Dsv41RowsWidth;
     const budget = try ProjectionBudget.group(m, reqs, widths[0..accepteds.len]);
     defer budget.end();
@@ -1993,10 +1993,10 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
             .finish_group => {
                 if (payload.len < 1) return error.Dsv41InvalidTpPayload;
                 const count: usize = payload[0];
-                if (count > 16) return error.Dsv41RowsWidth;
+                if (count > dsv41_store.max_joined_slots or count > dsv41_store.joinedSlotsCap()) return error.Dsv41RowsWidth;
                 if (payload.len < 1 + count * 3) return error.Dsv41InvalidTpPayload;
-                var reqs_buf: [16]*dsv41_model.Request = undefined;
-                var acc_buf: [16]usize = undefined;
+                var reqs_buf: [dsv41_store.max_joined_slots]*dsv41_model.Request = undefined;
+                var acc_buf: [dsv41_store.max_joined_slots]usize = undefined;
                 var at: usize = 1;
                 for (0..count) |i| {
                     const rid: u64 = @as(u64, payload[at]) | (@as(u64, payload[at + 1]) << 32);
@@ -2013,10 +2013,10 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
             .forward_rows => {
                 if (payload.len < 3) return error.Dsv41InvalidTpPayload;
                 const count: usize = payload[0];
-                if (count > 16) return error.Dsv41RowsWidth;
+                if (count > dsv41_store.max_joined_slots or count > dsv41_store.joinedSlotsCap()) return error.Dsv41RowsWidth;
                 const lazy_head = payload[1] != 0;
                 const views_mode = payload[2] != 0;
-                var segs_buf: [16]dsv41_forward.Seg = undefined;
+                var segs_buf: [dsv41_store.max_joined_slots]dsv41_forward.Seg = undefined;
                 var has_ablation = false;
                 var at: usize = 3;
                 for (0..count) |i| {
@@ -2029,7 +2029,7 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
                 }
                 if (at != payload.len) return error.Dsv41InvalidTpPayload;
                 if (views_mode) {
-                    var views: [16]mlx.mlx_array = undefined;
+                    var views: [dsv41_store.max_joined_slots]mlx.mlx_array = undefined;
                     try forwardRowsViews(self, segs_buf[0..count], lazy_head, views[0..count]);
                     defer for (views[0..count]) |v| {
                         _ = mlx.mlx_array_free(v);
@@ -2045,12 +2045,12 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
             .draft_batch => {
                 if (payload.len < 1) return error.Dsv41InvalidTpPayload;
                 const count: usize = payload[0];
-                if (count > 16) return error.Dsv41RowsWidth;
+                if (count > dsv41_store.max_joined_slots or count > dsv41_store.joinedSlotsCap()) return error.Dsv41RowsWidth;
                 if (payload.len - 1 != count * draft_batch_entry_words) return error.Dsv41InvalidTpPayload;
-                var reqs_buf: [16]*dsv41_model.Request = undefined;
-                var t1s_buf: [16]u32 = undefined;
-                var widths_buf: [16]u32 = undefined;
-                var drafts_buf: [16]dsv41_forward.Draft = undefined;
+                var reqs_buf: [dsv41_store.max_joined_slots]*dsv41_model.Request = undefined;
+                var t1s_buf: [dsv41_store.max_joined_slots]u32 = undefined;
+                var widths_buf: [dsv41_store.max_joined_slots]u32 = undefined;
+                var drafts_buf: [dsv41_store.max_joined_slots]dsv41_forward.Draft = undefined;
                 var has_ablation = false;
                 var at: usize = 1;
                 for (0..count) |i| {

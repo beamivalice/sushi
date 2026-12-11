@@ -134,6 +134,7 @@ test "dsv41 plans: the pipelines made for grouped DSpark ticks from the plans co
     const turn = arch_handle.turnFor(ld.h, &ld.config);
     defer turn.end();
 
+    const store_mod = @import("dsv41_store.zig");
     const ProbeKey = struct {
         phase: dsv41_plan.Phase,
         want: @FieldType(dsv41_plan.Probe, "want"),
@@ -146,11 +147,11 @@ test "dsv41 plans: the pipelines made for grouped DSpark ticks from the plans co
         len: u8,
         acc_len: u8,
         flags: u8,
-        groups: [16]u8 = @splat(0),
-        accepteds: [16]u8 = @splat(0),
+        groups: [store_mod.max_joined_slots]u8 = @splat(0),
+        accepteds: [store_mod.max_joined_slots]u8 = @splat(0),
 
         fn of(probe: dsv41_plan.Probe) ?@This() {
-            if (probe.groups.len > 16 or probe.accepteds.len > 16 or probe.ns.len > std.math.maxInt(u8) or probe.rows > std.math.maxInt(u16) or probe.keep > std.math.maxInt(u16)) return null;
+            if (probe.groups.len > store_mod.max_joined_slots or probe.accepteds.len > store_mod.max_joined_slots or probe.ns.len > std.math.maxInt(u8) or probe.rows > std.math.maxInt(u16) or probe.keep > std.math.maxInt(u16)) return null;
             const at: usize = if (probe.ns.len > 0) probe.ns[0] else 0;
             for (probe.ns) |x| if (x != at) return null;
             var k: @This() = .{

@@ -478,14 +478,16 @@ pub fn ramDefaultAtLoad(tier: RamTier, resident_need: u64, beside: u64, limits: 
 /// What a RAM-default load reserves beside a candidate weights budget `B`:
 /// - when `--ctx-size` / `ctx_size` is set, the candidate plan's exact concurrent KV + vision encode
 ///   (`expertStreamingBesideBudgetBytes`);
-/// - otherwise (auto context), `max(1, max_concurrent)` requests at the model's default context plus
-///   vision encode, floored at `expertStreamingBesideBudgetBytes`.
+/// - otherwise (auto context), one full default-context request and `max(1, max_concurrent)` concurrent
+///   requests at `min(default_context, AUTO_CONC_FLOOR_TOKENS)` (matching `chooseLedgerPrefillChunk`),
+///   plus vision encode, floored at `expertStreamingBesideBudgetBytes`.
 /// Reads `config.max_concurrent` after `applyStreamingPlan` so streamed candidates honor `streamedRowsCap`.
 pub fn plannedRamDefaultBeside(config: *const ModelConfig) u64 {
     const budget_beside = expertStreamingBesideBudgetBytes(config);
     if (bills_policy.manualContext(config) > 0) return budget_beside;
     const def_ctx = config.defaultContext();
     const conc: u64 = @max(1, config.max_concurrent);
+    const auto_conc_floor: u64 = @min(@as(u64, def_ctx), bills_ledger.AUTO_CONC_FLOOR_TOKENS);
     const chunk: u64 = if (config.static_prefill_chunk != 0)
         config.static_prefill_chunk
     else switch (settings_resolve.chunkBounds(config)) {
@@ -498,7 +500,7 @@ pub fn plannedRamDefaultBeside(config: *const ModelConfig) u64 {
         .refused => @min(arch_config.staticChunkMax(config), settings_resolve.chunk_rung_top),
     };
     const reqs: u64 = if (bills_ledger.ledgerTermsAt(config, bills_policy.defaultKvBits(config), chunk)) |terms|
-        conc *| terms.at(def_ctx)
+        if (conc > 1) @max(terms.at(def_ctx), conc *| terms.at(auto_conc_floor)) else terms.at(def_ctx)
     else blk: {
         var probe = config.*;
         probe.expert_streaming = false;
@@ -512,8 +514,8 @@ pub fn plannedRamDefaultBeside(config: *const ModelConfig) u64 {
             .{},
         );
         const kv_bits = bills_policy.defaultKvBits(config);
-        const extra = (conc -| 1) *| (bills_policy.sessionBytesPerToken(config, kv_bits) *| def_ctx +| bills_policy.slotRingBytes(config, kv_bits));
-        break :blk one +| extra;
+        const slot_floor = bills_policy.sessionBytesPerToken(config, kv_bits) *| auto_conc_floor +| bills_policy.slotRingBytes(config, kv_bits);
+        break :blk if (conc > 1) @max(one, conc *| slot_floor) else one;
     };
     return @max(reqs +| config.expert_vision_encode_bytes, budget_beside);
 }
