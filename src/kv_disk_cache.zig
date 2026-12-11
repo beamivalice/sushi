@@ -136,6 +136,9 @@ pub const DiskTier = struct {
     /// commit with no KV rows persists its points over its tokens. Elsewhere such a commit persists nothing (GLM's
     /// points hold only its KDA state; its rows persist through its own record).
     points_hold_state: bool = false,
+    /// True when the model's offloaded KV lives in per-entry `.kvp` sidecars (`e<id>.kvp` + `.kvi`):
+    /// skips RAM-tier KV-less snapshots and requires `e.kvp_bytes > 0` before hybrid restore matches.
+    kvp_required: bool = false,
     /// Bytes this commit's checkpoint files may take: nonzero only while one conversation alone outgrows
     /// the tier, when the oldest points go first (`ssmTargetPositions`). Set by each commit.
     ssm_budget: u64 = 0,
@@ -205,6 +208,11 @@ pub const DiskTier = struct {
     entries: std.ArrayList(IndexEntry),
     next_id: u64,
     total_bytes: u64,
+    /// Bytes of the page-offload sidecars (`<root>/kvp/e<id>.kvp` + `.kvi`) the index owns: billed beside, not in,
+    /// `total_bytes`, and counted by `budgetBytes` / `diskBytes` so the byte cap evicts for them too.
+    kvp_live_bytes: u64 = 0,
+    /// Restores reading a sidecar in place (`pinKvpEntry`): such an entry is spared by the byte budget and a clear.
+    kvp_pins: kv_disk_index.KvpPins = .{},
     counter: u64,
     /// Chunk count read by the most recent restore. Diagnostics + a
     /// red-on-revert guard that a short-prefix restore reads only the chunks
@@ -700,6 +708,20 @@ pub const DiskTier = struct {
     pub const scan = index_ops.scan;
     pub const billChunksOnce = index_ops.billChunksOnce;
     pub const loadEntry = index_ops.loadEntry;
+
+    // ── Page-offload sidecar (`<root>/kvp/`; the engine in `kv_offload/` writes, the tier owns the bill) ──
+    pub const kvpDirPath = index_ops.kvpDirPath;
+    pub const adoptSealedKvp = index_ops.adoptSealedKvp;
+    pub const openKvpBase = index_ops.openKvpBase;
+    pub const closeKvpBase = index_ops.closeKvpBase;
+    pub const pinKvpEntry = index_ops.pinKvpEntry;
+    pub const unpinKvpEntry = index_ops.unpinKvpEntry;
+    pub const isKvpPinned = index_ops.isKvpPinned;
+    pub const kvpAnyPinned = index_ops.kvpAnyPinned;
+    pub const dropKvpSidecar = index_ops.dropKvpSidecar;
+    pub const KvpBase = kv_disk_index.KvpBase;
+    pub const KvpPins = kv_disk_index.KvpPins;
+    pub const KvpError = kv_disk_index.KvpError;
 
     pub const linkInheritedQsa = prefix_arch.disk.linkInheritedQsa;
     pub const loadQsaHistoryFile = prefix_arch.disk.loadQsaHistoryFile;

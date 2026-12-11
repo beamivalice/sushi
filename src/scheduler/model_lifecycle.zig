@@ -237,6 +237,11 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
     // inference-thread load (`req.catalog` borrows `&gate_catalog` until `req.done`).
     var gate_catalog = load_settings.openLoadCatalog(self.io, self.allocator, entry.path, owned_cfg);
     defer if (gate_catalog) |*c| c.deinit();
+    if (owned_cfg.kv_offload_active) {
+        const w_est = if (gate_catalog) |*c| load_settings.modelDiskBytesFromCatalog(c) else load_streaming.modelDiskBytes(self.io, entry.path);
+        var pf_reader = load_streaming.PreflightReader{ .io = self.io, .config = owned_cfg };
+        load_settings.replanKvOffloadForHeadroom(owned_cfg, w_est, pf_reader.read());
+    }
 
     const settings_choice = streaming_budget.resolveBudget(
         self.memory_budget_tenths,

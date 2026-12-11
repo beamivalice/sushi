@@ -463,7 +463,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   };
   const isOff = (flag) => flag === "off" || flag === "false" || flag === "--loop off" || flag === "--loop-depth 1" || flag === "--ds41-mlx-engine" || flag === "--qwen-mlx-engine" || /^--no-/.test(flag);
   // The server may send a flag's whole spelling ("--qwen-mlx-engine") or just its value ("8").
-  const flagName = (key) => KEY[key]?.[2] ?? { prefix_cache_disk_gb: "--prefix-cache-disk", port: "--port", mcp_port: "--mcp-port", workspace_root: "--mcp-root", update_check: "--no-update-check", pack_update_check: "--no-update-check", skip_mem_preflight: "--skip-mem-preflight", wired_margin_gib: "--wired-margin-gib", continue_after_thought: "--no-continue-after-thought", hf_cache: "--hf-cache", ban_script: "--ban-script" }[key] ?? "";
+  const flagName = (key) => KEY[key]?.[2] ?? { prefix_cache_disk_gb: "--prefix-cache-disk", port: "--port", mcp_port: "--mcp-port", workspace_root: "--mcp-root", update_check: "--no-update-check", pack_update_check: "--no-update-check", skip_mem_preflight: "--skip-mem-preflight", wired_margin_gib: "--wired-margin-gib", continue_after_thought: "--no-continue-after-thought", hf_cache: "--hf-cache", ban_script: "--ban-script", kv_offload: "--kv-offload" }[key] ?? "";
   // The model-settings.json key beside its launch flag, after any engineering name the plain label replaced.
   const keyTerm = (key, eng = KEY[key]?.[4]) => `${[eng, key].filter(Boolean).join(", ")}${flagName(key) ? ` (${flagName(key)})` : ""}`;
   const flagText = (key, flag) => /^--/.test(flag) ? flag : key === "mtp" || key === "vision" || key === "loop" ? flagName(key).replace("--", isOff(flag) ? "--no-" : "--") : flagName(key) ? `${flagName(key)} ${flag}` : "";
@@ -2212,6 +2212,29 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   banScriptRow.ctl.append(banScriptTri, banScriptRow.bad);
   q("banScriptSet").replaceWith(banScriptRow.row);
 
+  const KV_OFFLOAD_CHOICES = [[null, "Default (Off)"], ["off", "Off"], ["on", "On"]];
+  const KV_OFFLOAD_HELP = "Spills KV-cache pages to the SSD and prefetches them behind decode so very long contexts fit in RAM; the memory bill sizes the RAM page pool itself. Applies at each model's next load; models with no offloadable KV ignore it.";
+  const kvOffloadRow = setRow(
+    "kv_offload",
+    "SSD KV offload",
+    null,
+    KV_OFFLOAD_HELP,
+    keyTerm("kv_offload", "SSD KV-cache offload"),
+  );
+  const kvOffloadBtns = KV_OFFLOAD_CHOICES.map(([value, text]) => h("button", {
+    type: "button",
+    "data-value": String(value),
+    text,
+    onclick: (e) => {
+      const button = e.currentTarget;
+      if (A.savingServer.has("kv_offload") || A.settings?.server?.kv_offload?.locked) return;
+      saveServer("kv_offload", value, "Saved.", button, "Saving…");
+    },
+  }));
+  const kvOffloadTri = h("div", { class: "tri", role: "group", "aria-label": "SSD KV offload", "data-ui": "segmented-control" }, ...kvOffloadBtns);
+  kvOffloadRow.ctl.append(kvOffloadTri, kvOffloadRow.bad);
+  q("kvOffloadSet").replaceWith(kvOffloadRow.row);
+
   // The thinking-effort card: one tab per family, a row per effort word.
   const E = { fam: null, drafts: {}, defaults: {}, sel: {}, errs: {}, serr: "", sig: {}, saving: false };
   const effFam = () => A.settings?.effort?.families?.find((f) => f.family === E.fam);
@@ -2419,7 +2442,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     adminAttempt(A.serr, key);
     A.savingServer.add(key);
     let saved = false;
-    const toggleEntry = TOGGLE_BY_KEY.get(key) || (key === "ban_script" ? { key: "ban_script", btns: banScriptBtns, tri: banScriptTri } : null);
+    const toggleEntry = TOGGLE_BY_KEY.get(key) || (key === "ban_script" ? { key: "ban_script", btns: banScriptBtns, tri: banScriptTri } : key === "kv_offload" ? { key: "kv_offload", btns: kvOffloadBtns, tri: kvOffloadTri } : null);
     const isMcp = key === "mcp_port";
     const runPost = async () => {
       try {
@@ -2480,6 +2503,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
         }
         if (A.settings?.server) {
           if (key === "ban_script" && A.settings.server.ban_script) renderBanScript(A.settings.server.ban_script);
+          else if (key === "kv_offload" && A.settings.server.kv_offload) renderKvOffload(A.settings.server.kv_offload);
           else renderToggles(A.settings.server);
         }
         if (A.view === "models" && !isToggleBtn) renderModels();
@@ -2529,10 +2553,37 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     if (s.server.max_request_mb) renderRequestLimit(s.server.max_request_mb);
     if (s.server.max_concurrent) renderConcurrent(s.server.max_concurrent);
     const hasBanScript = !!s.server.ban_script;
-    setHidden(q("secAdvanced"), !hasBanScript);
+    const hasKvOffload = !!s.server.kv_offload;
+    setHidden(q("secAdvanced"), !hasBanScript && !hasKvOffload);
     setHidden(q("banScriptCard"), !hasBanScript);
     if (hasBanScript) renderBanScript(s.server.ban_script);
+    setHidden(q("kvOffloadCard"), !hasKvOffload);
+    if (hasKvOffload) renderKvOffload(s.server.kv_offload);
     renderToggles(s.server);
+  }
+  function renderKvOffload(st) {
+    const locked = !!st.locked, saving = A.savingServer.has("kv_offload");
+    const shown = locked ? String(st.flag ?? "off") : String(st.file);
+    badges(kvOffloadRow.badge, st, st.applies);
+    if (!saving) UI?.patchData(kvOffloadTri, "value", shown);
+    UI?.patchData(kvOffloadTri, "locked", String(locked || saving));
+    for (const b of kvOffloadBtns) {
+      const sel = b.dataset.value === shown;
+      b.disabled = locked || saving;
+      if (!saving) {
+        b.setAttribute("aria-pressed", String(sel));
+        UI?.patchData(b, "selected", String(sel));
+      }
+    }
+    setText(kvOffloadRow.help, locked ? flagHelp("kv_offload", st.flag) : KV_OFFLOAD_HELP);
+    setText(kvOffloadRow.bad, A.serr.kv_offload || "");
+    syncFieldRowState(kvOffloadRow.row, {
+      source: locked ? "flag" : st.file != null ? "file" : "default",
+      applyMode: applyModeOf(st.applies),
+      dirty: false,
+      invalid: !!kvOffloadRow.bad.textContent,
+      locked,
+    });
   }
   function renderBanScript(st) {
     const locked = !!st.locked, saving = A.savingServer.has("ban_script");
@@ -2869,7 +2920,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     alertIn(q("modelsAlert"), msg, true);
     alertIn(q("settingsAlert"), msg, true);
     const off = !!msg && !!A.settings;
-    for (const id of ["modelsMd", "wiredCard", "hfCacheCard", "cacheCard", "effortCard", "concurrencyCard", "portCard", "mcpCard", "requestCard", "repliesCard", "memoryCard", "updatesCard", "aboutCard", "banScriptCard"]) {
+    for (const id of ["modelsMd", "wiredCard", "hfCacheCard", "cacheCard", "effortCard", "concurrencyCard", "portCard", "mcpCard", "requestCard", "repliesCard", "memoryCard", "updatesCard", "aboutCard", "banScriptCard", "kvOffloadCard"]) {
       q(id).classList.toggle("stale-view", off);
       if (q(id).inert !== off) q(id).inert = off;
     }

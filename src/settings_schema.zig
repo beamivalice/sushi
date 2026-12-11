@@ -14,6 +14,7 @@ const loop_spec = @import("loop_spec.zig");
 const flag_value = @import("flag_value.zig");
 const prefix_policy = @import("prefix_policy.zig");
 const script_ban = @import("text/script_ban.zig");
+const kv_offload_types = @import("kv_offload/types.zig");
 
 // ── Shared Defaults & Bounds ──
 
@@ -353,6 +354,19 @@ pub fn parsePrefixCacheMemJsonTenths(v: std.json.Value) ?u32 {
     return parseTenthsJson(v, 0, 5120);
 }
 
+/// `--kv-offload` / `server.kv_offload` choices (default `off`; `on` lets D97 size the slab pool).
+pub const kv_offload_mode_choices = [_][]const u8{ "off", "on" };
+
+pub fn parseKvOffloadMode(s: []const u8) ?kv_offload_types.Mode {
+    return std.meta.stringToEnum(kv_offload_types.Mode, s);
+}
+
+/// `--kv-offload-dir <path>`: syntactic check only (non-empty, bounded, no control bytes); an unusable
+/// directory is refused at load as `KvOffloadDirInvalid`.
+pub fn isValidKvOffloadDirCli(s: []const u8) bool {
+    return s.len > 0 and s.len <= std.fs.max_path_bytes and !hasControlBytes(s);
+}
+
 /// Parse a JSON number for `loop_exit_cos` (`0.95..1.0` with at most 3 decimal digits) into exact f64.
 pub fn parseExitCosJson(v: std.json.Value) ?f64 {
     const scaled = parseScaledDecimalJson(v, 950, 1000, loop_spec.exit_cos_max_decimals) orelse return null;
@@ -438,6 +452,8 @@ pub const server_keys = [_]KeySpec{
     .{ .name = "max_concurrent", .kind = .int, .min = 1, .max = sched_policy.MAX_BATCH_GROUP, .reaches_load = true, .cli_flag = "--max-concurrent" },
     .{ .name = "hf_cache", .kind = .bool, .reaches_load = false, .cli_flag = "--hf-cache" },
     .{ .name = "ban_script", .kind = .choice, .choices = &script_ban.Script.choices, .reaches_load = true, .cli_flag = "--ban-script" },
+    .{ .name = "kv_offload", .kind = .choice, .choices = &kv_offload_mode_choices, .reaches_load = true, .cli_flag = "--kv-offload" },
+    .{ .name = "kv_offload_dir", .kind = .choice, .reaches_load = true, .cli_flag = "--kv-offload-dir" },
 };
 
 /// MCP Board keys, nested under the file's `"server"."board"` object.

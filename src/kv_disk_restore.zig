@@ -5,6 +5,10 @@
 //! `kv_disk_persist.zig`, or `arch/prefix.zig`.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const io_util = @import("io_util.zig");
+const xxh3 = @import("xxh3.zig");
+const prefix_vfs = @import("prefix/store.zig");
 const mlx = @import("mlx.zig");
 const kv_quant = @import("kv_quant.zig");
 const trunk = @import("trunk.zig");
@@ -197,10 +201,23 @@ pub fn bestHybridMatchEntries(
     limit: u32,
     media: MediaLimits,
 ) ?HybridMatch {
+    return bestHybridMatchEntriesOpt(entries, prompt_ids, has_tools, quant, limit, media, false);
+}
+
+fn bestHybridMatchEntriesOpt(
+    entries: []const IndexEntry,
+    prompt_ids: []const u32,
+    has_tools: bool,
+    quant: kv_quant.KVQuantConfig,
+    limit: u32,
+    media: MediaLimits,
+    kvp_required: bool,
+) ?HybridMatch {
     _ = has_tools;
     var best: ?HybridMatch = null;
     for (entries, 0..) |*e, i| {
         if (e.poisoned) continue; // a failed write killed it: this is a MISS
+        if (kvp_required and e.kvp_bytes == 0) continue; // offloaded KV sidecar not adopted yet
         if (!std.meta.eql(e.quant, quant)) continue;
         const cap = media.at(e) orelse continue;
         const shared = commonPrefixLen(e.tokens, prompt_ids);
@@ -459,6 +476,791 @@ fn installRestoredKv(cache: *KVCache, dsts: []mlx_pages.InPlace, present: []cons
         dst.initialized = true;
     }
     cache.step = limit;
+}
+
+// ── Two-phase parallel header-prescan direct-pread KV chunk restore ──
+
+const MAX_PARALLEL_RESTORE_WORKERS: usize = 8;
+const VFS_AXIS_SHIFT: u5 = 24;
+const VFS_MAX_TENSORS_MASK: u32 = (1 << 24) - 1;
+
+/// Test-visible observability counters for parallel direct-pread DiskTier restores.
+pub const ParallelRestoreStats = struct {
+    waves: std.atomic.Value(u64) = .init(0),
+    nocache_fds: std.atomic.Value(u64) = .init(0),
+    readahead_off_fds: std.atomic.Value(u64) = .init(0),
+    symlink_rejections: std.atomic.Value(u64) = .init(0),
+    emfile_fallbacks: std.atomic.Value(u64) = .init(0),
+};
+pub var parallel_restore_stats: ParallelRestoreStats = .{};
+
+var test_force_sequential: std.atomic.Value(bool) = .init(false);
+var test_force_emfile: std.atomic.Value(bool) = .init(false);
+
+/// Test hook: force `restoreKvInto` onto the sequential `self.fs.loadTensors` path for parity checks.
+pub fn setForceSequentialForTest(v: bool) void {
+    test_force_sequential.store(v, .seq_cst);
+}
+
+/// Test hook: inject a synthetic `EMFILE` on the parallel wave to verify 1-FD sequential fallback.
+pub fn setForceEmfileForTest(v: bool) void {
+    test_force_emfile.store(v, .seq_cst);
+}
+
+pub const OpenPackError = error{
+    SymlinkRejected,
+    ProcessFdQuotaExceeded,
+    FileNotFound,
+    InputOutput,
+};
+
+/// Enforces `F_NOCACHE=1` and `F_RDAHEAD=0` on every pack FD opened for parallel direct-pread restore.
+fn configureNoCacheFd(fd: std.c.fd_t) void {
+    if (comptime builtin.os.tag.isDarwin()) {
+        _ = std.c.fcntl(fd, std.c.F.NOCACHE, @as(c_int, 1));
+        _ = std.c.fcntl(fd, std.c.F.RDAHEAD, @as(c_int, 0));
+    }
+    _ = parallel_restore_stats.nocache_fds.fetchAdd(1, .monotonic);
+    _ = parallel_restore_stats.readahead_off_fds.fetchAdd(1, .monotonic);
+}
+
+/// Opens `<vdir>/packs/<pack_id>.pack` read-only with `O_NOFOLLOW`, `O_CLOEXEC`, Darwin `F_NOCACHE=1`,
+/// and `F_RDAHEAD=0`. Refuses any symlink at either `packs` or `<pack_id>.pack` with `error.SymlinkRejected`.
+pub fn openPackNoFollowNoCache(vdir_fd: std.c.fd_t, pack_id: u32) OpenPackError!std.c.fd_t {
+    const dir_flags: std.c.O = .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true };
+    const packs_fd = std.c.openat(vdir_fd, "packs", dir_flags, @as(std.c.mode_t, 0));
+    if (packs_fd < 0) {
+        return switch (std.posix.errno(packs_fd)) {
+            .LOOP => blk: {
+                _ = parallel_restore_stats.symlink_rejections.fetchAdd(1, .monotonic);
+                break :blk error.SymlinkRejected;
+            },
+            .NOTDIR => blk: {
+                var st: std.c.Stat = undefined;
+                if (std.c.fstatat(vdir_fd, "packs", &st, std.c.AT.SYMLINK_NOFOLLOW) == 0 and (st.mode & std.c.S.IFMT) == std.c.S.IFLNK) {
+                    _ = parallel_restore_stats.symlink_rejections.fetchAdd(1, .monotonic);
+                    break :blk error.SymlinkRejected;
+                }
+                break :blk error.InputOutput;
+            },
+            .MFILE, .NFILE => error.ProcessFdQuotaExceeded,
+            .NOENT => error.FileNotFound,
+            else => error.InputOutput,
+        };
+    }
+    defer _ = std.c.close(packs_fd);
+
+    var name_buf: [32]u8 = undefined;
+    const name = std.fmt.bufPrintSentinel(&name_buf, "{d}.pack", .{pack_id}, 0) catch return error.InputOutput;
+    const file_flags: std.c.O = .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true };
+    const fd = std.c.openat(packs_fd, name.ptr, file_flags, @as(std.c.mode_t, 0));
+    if (fd < 0) {
+        return switch (std.posix.errno(fd)) {
+            .LOOP => blk: {
+                _ = parallel_restore_stats.symlink_rejections.fetchAdd(1, .monotonic);
+                break :blk error.SymlinkRejected;
+            },
+            .MFILE, .NFILE => error.ProcessFdQuotaExceeded,
+            .NOENT => error.FileNotFound,
+            else => error.InputOutput,
+        };
+    }
+    configureNoCacheFd(fd);
+    return fd;
+}
+
+fn preadAllFd(fd: std.c.fd_t, dst: []u8, offset: u64) bool {
+    var done: usize = 0;
+    while (done < dst.len) {
+        const off = io_util.checkedOffT(offset, done) orelse return false;
+        const n = std.c.pread(fd, dst[done..].ptr, dst.len - done, off);
+        if (n > 0) {
+            done += @intCast(n);
+            continue;
+        }
+        if (n == 0) return false;
+        if (std.posix.errno(n) == .INTR) continue;
+        return false;
+    }
+    return true;
+}
+
+fn preadvAllFd(fd: std.c.fd_t, slices: []const []u8, offset: u64) bool {
+    var iov: [64]std.posix.iovec = undefined;
+    var at: u64 = offset;
+    var next: usize = 0;
+    var head: []u8 = if (slices.len > 0) slices[0] else &.{};
+    while (true) {
+        while (head.len == 0) {
+            next += 1;
+            if (next >= slices.len) return true;
+            head = slices[next];
+        }
+        iov[0] = .{ .base = head.ptr, .len = @min(head.len, 1 << 30) };
+        var n: usize = 1;
+        var total: usize = iov[0].len;
+        var j: usize = if (total == head.len) next + 1 else slices.len;
+        while (j < slices.len and n < iov.len) : (j += 1) {
+            const d = slices[j];
+            if (d.len == 0) continue;
+            if (d.len > (1 << 30) - total) break;
+            iov[n] = .{ .base = d.ptr, .len = d.len };
+            n += 1;
+            total += d.len;
+        }
+        if (io_util.checkedOffT(at, total) == null) return false;
+        const start_off: std.c.off_t = @intCast(at);
+        const rc = std.c.preadv(fd, &iov, @intCast(n), start_off);
+        if (rc < 0) {
+            if (std.posix.errno(rc) == .INTR) continue;
+            return false;
+        }
+        if (rc == 0) return false;
+        var got: usize = @intCast(rc);
+        at += got;
+        while (got > 0) {
+            if (got < head.len) {
+                head = head[got..];
+                break;
+            }
+            got -= head.len;
+            next += 1;
+            if (next >= slices.len) return true;
+            head = slices[next];
+        }
+    }
+}
+
+const TensorBlockList = struct {
+    code: u32 = 0,
+    has_blocks: bool = false,
+    blocks: std.ArrayList(u32) = .empty,
+};
+
+const ChunkPin = struct {
+    pf: prefix_vfs.Store.PinnedFile,
+    checked: []bool,
+    parsed: safetensors.ParsedHeader,
+    tensor_blocks: []TensorBlockList,
+    /// Map from `l{li}.{kind}` tensor name to index in `parsed.entries` / `tensor_blocks`.
+    by_key: std.StringHashMapUnmanaged(usize) = .empty,
+    c0: u64,
+    need: u64,
+};
+
+const SlotSpec = struct {
+    present: bool = false,
+    dtype: mlx.mlx_dtype = .bfloat16,
+    elem_bytes: usize = 0,
+    heads: usize = 0,
+    dim: usize = 0,
+    rows_held: usize = 0,
+    row_bytes: usize = 0,
+    dst_buf: []u8 = &.{},
+    /// Heap staging buffer used only on the MLX stream; empty on Cooler (where `dst_buf` writes straight into the Metal buffer).
+    owned_stage: []u8 = &.{},
+};
+
+const BlockOp = struct {
+    pack: u32,
+    off: u64,
+    len: u32,
+    xxh: u64,
+    verified: bool,
+    checked_ptr: *bool,
+    dst_base: [*]u8,
+    heads: usize,
+    dst_head_stride: usize,
+    dst_row_off: usize,
+    disk_head_bytes: usize,
+    keep_head_bytes: usize,
+
+    fn before(_: void, a: BlockOp, b: BlockOp) bool {
+        if (a.pack != b.pack) return a.pack < b.pack;
+        return a.off < b.off;
+    }
+};
+
+const BlockExecOutcome = enum { ok, corrupt, io_err };
+
+fn executeBlockOp(
+    fd: std.c.fd_t,
+    op: BlockOp,
+    vfs: *prefix_vfs.Store,
+    allocator: std.mem.Allocator,
+    scratch: *std.ArrayList(u8),
+) BlockExecOutcome {
+    if (op.len == 0) return .ok;
+
+    // Fast path: full block (all rows kept) -> single preadv directly into disjoint per-head destination slices.
+    if (op.keep_head_bytes == op.disk_head_bytes and op.keep_head_bytes > 0) {
+        var stack_slices: [64][]u8 = undefined;
+        var heap_slices: ?[][]u8 = null;
+        defer if (heap_slices) |hs| allocator.free(hs);
+        const head_slices: [][]u8 = if (op.heads <= stack_slices.len)
+            stack_slices[0..op.heads]
+        else blk: {
+            heap_slices = allocator.alloc([]u8, op.heads) catch return .io_err;
+            break :blk heap_slices.?;
+        };
+        for (0..op.heads) |h| {
+            head_slices[h] = (op.dst_base + h * op.dst_head_stride + op.dst_row_off)[0..op.keep_head_bytes];
+        }
+        _ = vfs.pinned_reads.fetchAdd(1, .monotonic);
+        if (!preadvAllFd(fd, head_slices, op.off)) return .corrupt;
+        if (!op.verified) {
+            var hasher: xxh3.Stream = .{};
+            for (head_slices) |sl| hasher.update(sl);
+            if (hasher.final() != op.xxh) return .corrupt;
+            op.checked_ptr.* = true;
+        }
+        return .ok;
+    }
+
+    // Truncated / trailing block (only on final chunk when `have > need`):
+    // if already verified, read only the kept prefix per head; otherwise read whole block to verify XXH3 first.
+    if (op.verified) {
+        if (op.keep_head_bytes == 0) return .ok;
+        for (0..op.heads) |h| {
+            const dst = (op.dst_base + h * op.dst_head_stride + op.dst_row_off)[0..op.keep_head_bytes];
+            const src_off = std.math.add(u64, op.off, @as(u64, h) * @as(u64, op.disk_head_bytes)) catch return .corrupt;
+            _ = vfs.pinned_reads.fetchAdd(1, .monotonic);
+            if (!preadAllFd(fd, dst, src_off)) return .corrupt;
+        }
+        return .ok;
+    }
+
+    scratch.resize(allocator, op.len) catch return .io_err;
+    _ = vfs.pinned_reads.fetchAdd(1, .monotonic);
+    if (!preadAllFd(fd, scratch.items, op.off)) return .corrupt;
+    if (xxh3.hash(scratch.items) != op.xxh) return .corrupt;
+    op.checked_ptr.* = true;
+    if (op.keep_head_bytes > 0) {
+        for (0..op.heads) |h| {
+            const src_off = h * op.disk_head_bytes;
+            const dst = (op.dst_base + h * op.dst_head_stride + op.dst_row_off)[0..op.keep_head_bytes];
+            @memcpy(dst, scratch.items[src_off..][0..op.keep_head_bytes]);
+        }
+    }
+    return .ok;
+}
+
+const WaveStatus = enum { ok, symlink_rejected, corrupt, emfile, io_failed };
+
+fn executePlannedChunkReadsSequential(
+    allocator: std.mem.Allocator,
+    vfs: *prefix_vfs.Store,
+    per_chunk_ops: []const []const BlockOp,
+    chunk_done: []std.atomic.Value(bool),
+) WaveStatus {
+    var cur_pack: ?u32 = null;
+    var cur_fd: std.c.fd_t = -1;
+    defer if (cur_fd >= 0) {
+        _ = std.c.close(cur_fd);
+    };
+    var scratch: std.ArrayList(u8) = .empty;
+    defer scratch.deinit(allocator);
+
+    for (per_chunk_ops, 0..) |ops, ci| {
+        if (chunk_done[ci].load(.acquire)) continue;
+        for (ops) |op| {
+            if (cur_pack == null or cur_pack.? != op.pack) {
+                if (cur_fd >= 0) {
+                    _ = std.c.close(cur_fd);
+                    cur_fd = -1;
+                    cur_pack = null;
+                }
+                cur_fd = openPackNoFollowNoCache(vfs.vdir.handle, op.pack) catch |err| return switch (err) {
+                    error.SymlinkRejected => .symlink_rejected,
+                    error.ProcessFdQuotaExceeded => .emfile,
+                    error.FileNotFound, error.InputOutput => .io_failed,
+                };
+                cur_pack = op.pack;
+            }
+            switch (executeBlockOp(cur_fd, op, vfs, allocator, &scratch)) {
+                .ok => {},
+                .corrupt => return .corrupt,
+                .io_err => return .io_failed,
+            }
+        }
+        chunk_done[ci].store(true, .release);
+    }
+    return .ok;
+}
+
+fn executePlannedChunkReadsParallel(
+    allocator: std.mem.Allocator,
+    vfs: *prefix_vfs.Store,
+    per_chunk_ops: []const []const BlockOp,
+) WaveStatus {
+    const n_chunks = per_chunk_ops.len;
+    if (n_chunks == 0) return .ok;
+
+    const chunk_done = allocator.alloc(std.atomic.Value(bool), n_chunks) catch return .io_failed;
+    defer allocator.free(chunk_done);
+    for (chunk_done) |*d| d.* = .init(false);
+
+    const n_workers = @min(n_chunks, MAX_PARALLEL_RESTORE_WORKERS);
+    if (n_workers <= 1) return executePlannedChunkReadsSequential(allocator, vfs, per_chunk_ops, chunk_done);
+
+    const Ctx = struct {
+        allocator: std.mem.Allocator,
+        vfs: *prefix_vfs.Store,
+        per_chunk_ops: []const []const BlockOp,
+        chunk_done: []std.atomic.Value(bool),
+        next_chunk: std.atomic.Value(usize) = .init(0),
+        symlink_rejected: std.atomic.Value(bool) = .init(false),
+        corrupt: std.atomic.Value(bool) = .init(false),
+        emfile: std.atomic.Value(bool) = .init(false),
+        io_failed: std.atomic.Value(bool) = .init(false),
+        force_emfile: bool,
+
+        fn shouldStop(self: *@This()) bool {
+            return self.symlink_rejected.load(.acquire) or
+                self.corrupt.load(.acquire) or
+                self.emfile.load(.acquire) or
+                self.io_failed.load(.acquire);
+        }
+
+        fn run(self: *@This()) void {
+            var cur_pack: ?u32 = null;
+            var cur_fd: std.c.fd_t = -1;
+            defer if (cur_fd >= 0) {
+                _ = std.c.close(cur_fd);
+            };
+            var scratch: std.ArrayList(u8) = .empty;
+            defer scratch.deinit(self.allocator);
+
+            while (!self.shouldStop()) {
+                const ci = self.next_chunk.fetchAdd(1, .monotonic);
+                if (ci >= self.per_chunk_ops.len) break;
+                if (self.force_emfile and ci > 0) {
+                    self.emfile.store(true, .release);
+                    break;
+                }
+                const ops = self.per_chunk_ops[ci];
+                var chunk_ok = true;
+                for (ops) |op| {
+                    if (self.shouldStop()) {
+                        chunk_ok = false;
+                        break;
+                    }
+                    if (cur_pack == null or cur_pack.? != op.pack) {
+                        if (cur_fd >= 0) {
+                            _ = std.c.close(cur_fd);
+                            cur_fd = -1;
+                            cur_pack = null;
+                        }
+                        cur_fd = openPackNoFollowNoCache(self.vfs.vdir.handle, op.pack) catch |err| {
+                            switch (err) {
+                                error.SymlinkRejected => self.symlink_rejected.store(true, .release),
+                                error.ProcessFdQuotaExceeded => self.emfile.store(true, .release),
+                                error.FileNotFound, error.InputOutput => self.io_failed.store(true, .release),
+                            }
+                            chunk_ok = false;
+                            break;
+                        };
+                        cur_pack = op.pack;
+                    }
+                    switch (executeBlockOp(cur_fd, op, self.vfs, self.allocator, &scratch)) {
+                        .ok => {},
+                        .corrupt => {
+                            self.corrupt.store(true, .release);
+                            chunk_ok = false;
+                            break;
+                        },
+                        .io_err => {
+                            self.io_failed.store(true, .release);
+                            chunk_ok = false;
+                            break;
+                        },
+                    }
+                }
+                if (chunk_ok) self.chunk_done[ci].store(true, .release);
+            }
+        }
+    };
+
+    var ctx: Ctx = .{
+        .allocator = allocator,
+        .vfs = vfs,
+        .per_chunk_ops = per_chunk_ops,
+        .chunk_done = chunk_done,
+        .force_emfile = test_force_emfile.load(.acquire),
+    };
+
+    // Spawn up to `n_workers - 1` helper threads and participate on the calling thread;
+    // every spawned thread is unconditionally joined in `defer` before return.
+    var threads: [MAX_PARALLEL_RESTORE_WORKERS - 1]std.Thread = undefined;
+    var spawned: usize = 0;
+    {
+        defer for (threads[0..spawned]) |t| t.join();
+        for (0..n_workers - 1) |_| {
+            threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{&ctx}) catch break;
+            spawned += 1;
+        }
+        ctx.run();
+    }
+
+    if (ctx.symlink_rejected.load(.acquire)) return .symlink_rejected;
+    if (ctx.corrupt.load(.acquire)) return .corrupt;
+    if (ctx.emfile.load(.acquire)) {
+        _ = parallel_restore_stats.emfile_fallbacks.fetchAdd(1, .monotonic);
+        return executePlannedChunkReadsSequential(allocator, vfs, per_chunk_ops, chunk_done);
+    }
+    if (ctx.io_failed.load(.acquire)) return .io_failed;
+    return .ok;
+}
+
+const ParallelRestoreOutcome = enum {
+    done,
+    fallback_sequential,
+};
+
+/// Two-phase parallel header-prescan direct-pread restore for multi-chunk DiskTier KV entries.
+/// Phase 1 pre-scans and validates every chunk header (peak 1 open FD, zero destination allocation or cache mutation).
+/// Phase 2 allocates destination buffers once (directly into Cooler Metal buffers on Cooler, or flat host staging on MLX)
+/// and executes one parallel direct-`pread`/`preadv` wave across up to `min(n_chunks, 8)` workers with `O_NOFOLLOW`,
+/// `F_NOCACHE=1`, and `F_RDAHEAD=0`.
+fn tryParallelRestoreKv(
+    allocator: std.mem.Allocator,
+    vfs: *prefix_vfs.Store,
+    entry_id: u64,
+    chunk_tokens: u32,
+    n_chunks: u32,
+    limit: u32,
+    allow_empty_chunks: bool,
+    n_layers: usize,
+    kinds: []const []const u8,
+    dsts: []mlx_pages.InPlace,
+    present: []bool,
+    failed_chunk: *?u32,
+    s: mlx.mlx_stream,
+) !ParallelRestoreOutcome {
+    const gated = if (comptime builtin.is_test) vfs.gate != null else false;
+    if (n_chunks < 2 or test_force_sequential.load(.acquire) or gated) return .fallback_sequential;
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const pins = try aa.alloc(ChunkPin, n_chunks);
+    var pinned_count: usize = 0;
+    var mark_verified = false;
+    defer {
+        for (pins[0..pinned_count]) |*pin| {
+            vfs.unpinFile(allocator, pin.pf, if (mark_verified) pin.checked else &.{});
+        }
+    }
+
+    const slots = try aa.alloc(SlotSpec, n_layers * kinds.len);
+    @memset(slots, .{});
+    defer {
+        for (slots) |*sl| {
+            if (sl.owned_stage.len > 0) allocator.free(sl.owned_stage);
+        }
+    }
+
+    // ── Phase 1: pre-scan all chunk headers with peak 1 open FD and validate everything before allocating ──
+    var key_buf: [32]u8 = undefined;
+    for (0..n_chunks) |ci_usize| {
+        const ci: u32 = @intCast(ci_usize);
+        failed_chunk.* = ci;
+        const c0: u64 = @as(u64, ci) * chunk_tokens;
+        const need: u64 = @min(@as(u64, chunk_tokens), limit - c0);
+
+        const rel = try std.fmt.allocPrint(aa, "e{d}/c{d:0>6}.safetensors", .{ entry_id, ci });
+        const pf = vfs.pinFile(allocator, rel) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.MlxError,
+        };
+        const checked = aa.alloc(bool, pf.placed.len) catch |err| {
+            vfs.unpinFile(allocator, pf, &.{});
+            return err;
+        };
+        @memset(checked, false);
+        pins[ci_usize] = .{
+            .pf = pf,
+            .checked = checked,
+            .parsed = undefined,
+            .tensor_blocks = &.{},
+            .c0 = c0,
+            .need = need,
+        };
+        pinned_count = ci_usize + 1;
+
+        var head_idx_opt: ?usize = null;
+        for (pf.placed, 0..) |pl, bi| {
+            if (pl.tensor != prefix_vfs.UNTAGGED) continue;
+            if (head_idx_opt != null) return error.MlxError;
+            head_idx_opt = bi;
+        }
+        const hi = head_idx_opt orelse return error.MlxError;
+        const head_pl = pf.placed[hi];
+
+        // Peak 1 open FD during Phase 1 header pre-scan.
+        const head_bytes = try aa.alloc(u8, head_pl.len);
+        {
+            const hfd = openPackNoFollowNoCache(vfs.vdir.handle, head_pl.pack) catch |err| switch (err) {
+                error.SymlinkRejected => return error.MlxError,
+                error.ProcessFdQuotaExceeded => return .fallback_sequential,
+                error.FileNotFound, error.InputOutput => return error.MlxError,
+            };
+            defer _ = std.c.close(hfd);
+            _ = vfs.pinned_reads.fetchAdd(1, .monotonic);
+            if (!preadAllFd(hfd, head_bytes, head_pl.off)) return error.MlxError;
+        }
+        if (!head_pl.verified) {
+            if (xxh3.hash(head_bytes) != head_pl.xxh) return error.MlxError;
+            checked[hi] = true;
+        }
+
+        const parsed = safetensors.parseHeader(aa, head_bytes) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.MlxError,
+        };
+        const tblocks = try aa.alloc(TensorBlockList, parsed.entries.len);
+        @memset(tblocks, .{});
+        for (pf.placed, 0..) |pl, bi| {
+            if (bi == hi) continue;
+            const ti = pl.tensor & VFS_MAX_TENSORS_MASK;
+            const code = pl.tensor >> VFS_AXIS_SHIFT;
+            if (ti >= tblocks.len) return error.MlxError;
+            const tb = &tblocks[ti];
+            if (tb.has_blocks and tb.code != code) return error.MlxError;
+            tb.has_blocks = true;
+            tb.code = code;
+            try tb.blocks.append(aa, @intCast(bi));
+        }
+
+        var by_key: std.StringHashMapUnmanaged(usize) = .empty;
+        try by_key.ensureTotalCapacity(aa, @intCast(parsed.entries.len));
+        for (parsed.entries, 0..) |pe, ti| by_key.putAssumeCapacity(pe.key, ti);
+
+        pins[ci_usize].parsed = parsed;
+        pins[ci_usize].tensor_blocks = tblocks;
+        pins[ci_usize].by_key = by_key;
+
+        // Validate layer presence, 4D shapes, dtypes, bounds, and block layouts across all chunks.
+        for (0..n_layers) |li| {
+            for (kinds, 0..) |kind, ki| {
+                const key = try std.fmt.bufPrint(&key_buf, "l{d}.{s}", .{ li, kind });
+                const ti_opt = by_key.get(key);
+                if (ti_opt == null) {
+                    if (ki == 0 and !present[li]) break;
+                    return error.DiskCacheCorruptChunk;
+                }
+                if (ki == 0) {
+                    if (ci == 0) present[li] = true;
+                    if (!present[li]) return error.DiskCacheCorruptChunk;
+                }
+                const ti = ti_opt.?;
+                const pe = &parsed.entries[ti];
+                if (pe.shape.len != 4 or pe.shape[0] <= 0 or pe.shape[1] <= 0 or pe.shape[2] <= 0 or pe.shape[3] <= 0) {
+                    return error.DiskCacheCorruptChunk;
+                }
+                if (pe.shape[0] != 1) return .fallback_sequential;
+                const have: u64 = @intCast(pe.shape[2]);
+                if (have < need) return error.DiskCacheCorruptChunk;
+                const heads: usize = @intCast(pe.shape[1]);
+                const dim: usize = @intCast(pe.shape[3]);
+                const eb: usize = safetensors.itemSize(pe.dtype);
+                const row_bytes = std.math.mul(usize, dim, eb) catch return error.DiskCacheCorruptChunk;
+                const run_unit = std.math.mul(usize, heads, row_bytes) catch return error.DiskCacheCorruptChunk;
+                if (row_bytes == 0 or run_unit == 0) return error.DiskCacheCorruptChunk;
+
+                const sl = &slots[li * kinds.len + ki];
+                if (ci == 0) {
+                    sl.* = .{
+                        .present = true,
+                        .dtype = pe.dtype,
+                        .elem_bytes = eb,
+                        .heads = heads,
+                        .dim = dim,
+                        .row_bytes = row_bytes,
+                    };
+                } else {
+                    if (!sl.present or sl.dtype != pe.dtype or sl.heads != heads or sl.dim != dim) {
+                        return error.DiskCacheCorruptChunk;
+                    }
+                }
+
+                // Validate block structure for this tensor (row-mapped axis 2 or single-block fixed).
+                const tb = &tblocks[ti];
+                if (tb.code == 3) {
+                    var at: u64 = 0;
+                    var prev_group: ?u32 = null;
+                    for (tb.blocks.items) |bi| {
+                        const pl = pf.placed[bi];
+                        if (prev_group != null and pl.group <= prev_group.?) return error.MlxError;
+                        prev_group = pl.group;
+                        if (pl.len == 0 or pl.len % run_unit != 0) return error.MlxError;
+                        const n_rows: u64 = pl.len / run_unit;
+                        if (n_rows > have - at) return error.MlxError;
+                        at += n_rows;
+                    }
+                    if (at != have) return error.MlxError;
+                } else if (tb.code == 0 and tb.blocks.items.len == 1) {
+                    const pl = pf.placed[tb.blocks.items[0]];
+                    if (pl.len != pe.nbytes) return error.MlxError;
+                } else {
+                    return .fallback_sequential;
+                }
+            }
+        }
+        if (ci == 0 and !allow_empty_chunks and n_layers > 0) {
+            const any_present = for (present) |p| {
+                if (p) break true;
+            } else false;
+            if (!any_present) return error.DiskCacheCorruptChunk;
+        }
+    }
+    failed_chunk.* = null;
+
+    // ── Destination allocation (once per (layer, kind), zero intermediate chunk buffers) ──
+    const on_cooler = mlx.engine.isStream(s);
+    const dst_scope = if (on_cooler) mlx.engine.enter(s) else null;
+    defer if (dst_scope) |sc| sc.end();
+
+    for (0..n_layers) |li| {
+        if (!present[li]) continue;
+        const rows_held_u64: u64 = if (on_cooler) limit else blk: {
+            var parts: [6]u64 = @splat(0);
+            for (0..kinds.len) |ki| {
+                const sl = &slots[li * kinds.len + ki];
+                parts[ki] = std.math.mul(u64, @as(u64, sl.heads), @as(u64, sl.row_bytes)) catch return error.DiskCacheCorruptChunk;
+            }
+            break :blk trunk.KVCache.heldRows(0, limit, .{ .end = limit }, parts[0..kinds.len]);
+        };
+        const rows_held: usize = std.math.cast(usize, rows_held_u64) orelse return error.DiskCacheCorruptChunk;
+        const rows_held_c: c_int = std.math.cast(c_int, rows_held) orelse return error.DiskCacheCorruptChunk;
+
+        for (0..kinds.len) |ki| {
+            const idx = li * kinds.len + ki;
+            const sl = &slots[idx];
+            sl.rows_held = rows_held;
+            const head_stride = std.math.mul(usize, rows_held, sl.row_bytes) catch return error.DiskCacheCorruptChunk;
+            const total_bytes = std.math.mul(usize, sl.heads, head_stride) catch return error.DiskCacheCorruptChunk;
+            if (on_cooler) {
+                const shape = [_]c_int{ 1, @intCast(sl.heads), rows_held_c, @intCast(sl.dim) };
+                const made = try mlx_pages.reserveBuffer(&shape, sl.dtype, s);
+                dsts[idx].deinit();
+                dsts[idx] = made;
+                const bytes = mlx.engine.hostWritable(dsts[idx].array) catch return error.MlxError;
+                if (bytes.len != total_bytes) return error.DiskCacheCorruptChunk;
+                sl.dst_buf = bytes;
+            } else {
+                const stage = try allocator.alloc(u8, total_bytes);
+                sl.owned_stage = stage;
+                sl.dst_buf = stage;
+                // Zero only the unused capacity tail `[limit, rows_held)` per head.
+                if (rows_held > limit) {
+                    const tail_off = @as(usize, limit) * sl.row_bytes;
+                    const tail_len = (rows_held - limit) * sl.row_bytes;
+                    for (0..sl.heads) |h| {
+                        @memset(stage[h * head_stride + tail_off ..][0..tail_len], 0);
+                    }
+                }
+            }
+        }
+    }
+
+    // ── Plan per-chunk BlockOps sorted by (pack, off) ──
+    const per_chunk_ops = try aa.alloc([]const BlockOp, n_chunks);
+    for (pins, 0..) |*pin, ci_usize| {
+        var ops: std.ArrayList(BlockOp) = .empty;
+        for (0..n_layers) |li| {
+            if (!present[li]) continue;
+            for (kinds, 0..) |kind, ki| {
+                const key = try std.fmt.bufPrint(&key_buf, "l{d}.{s}", .{ li, kind });
+                const ti = pin.by_key.get(key).?;
+                const pe = &pin.parsed.entries[ti];
+                const tb = &pin.tensor_blocks[ti];
+                const sl = &slots[li * kinds.len + ki];
+                const head_stride = sl.rows_held * sl.row_bytes;
+                const have: u64 = @intCast(pe.shape[2]);
+
+                if (tb.code == 3) {
+                    const run_unit = sl.heads * sl.row_bytes;
+                    var at: u64 = 0;
+                    for (tb.blocks.items) |bi| {
+                        const pl = pin.pf.placed[bi];
+                        const n_rows: u64 = pl.len / run_unit;
+                        const keep_rows: u64 = if (at < pin.need) @min(n_rows, pin.need - at) else 0;
+                        if (keep_rows > 0 or !pl.verified) {
+                            try ops.append(aa, .{
+                                .pack = pl.pack,
+                                .off = pl.off,
+                                .len = pl.len,
+                                .xxh = pl.xxh,
+                                .verified = pl.verified,
+                                .checked_ptr = &pin.checked[bi],
+                                .dst_base = sl.dst_buf.ptr,
+                                .heads = sl.heads,
+                                .dst_head_stride = head_stride,
+                                .dst_row_off = @intCast((pin.c0 + at) * sl.row_bytes),
+                                .disk_head_bytes = @intCast(n_rows * sl.row_bytes),
+                                .keep_head_bytes = @intCast(keep_rows * sl.row_bytes),
+                            });
+                        }
+                        at += n_rows;
+                    }
+                } else {
+                    const bi = tb.blocks.items[0];
+                    const pl = pin.pf.placed[bi];
+                    try ops.append(aa, .{
+                        .pack = pl.pack,
+                        .off = pl.off,
+                        .len = pl.len,
+                        .xxh = pl.xxh,
+                        .verified = pl.verified,
+                        .checked_ptr = &pin.checked[bi],
+                        .dst_base = sl.dst_buf.ptr,
+                        .heads = sl.heads,
+                        .dst_head_stride = head_stride,
+                        .dst_row_off = @intCast(pin.c0 * sl.row_bytes),
+                        .disk_head_bytes = @intCast(have * sl.row_bytes),
+                        .keep_head_bytes = @intCast(pin.need * sl.row_bytes),
+                    });
+                }
+            }
+        }
+        std.mem.sort(BlockOp, ops.items, {}, BlockOp.before);
+        per_chunk_ops[ci_usize] = ops.items;
+    }
+
+    // ── Phase 2: execute one parallel direct-pread wave across up to min(n_chunks, 8) workers ──
+    switch (executePlannedChunkReadsParallel(allocator, vfs, per_chunk_ops)) {
+        .ok => {},
+        .symlink_rejected, .corrupt => return error.MlxError,
+        .emfile, .io_failed => return .fallback_sequential,
+    }
+
+    // On MLX, wrap the filled flat staging buffers once into page-grid InPlace arrays and run one checked eval
+    // so any MLX memory-budget error surfaces cleanly before `installRestoredKv`.
+    if (!on_cooler) {
+        const mk = mlx.engine.makers(false);
+        defer mk.end();
+        const vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(vec);
+        for (0..n_layers) |li| {
+            if (!present[li]) continue;
+            for (0..kinds.len) |ki| {
+                const idx = li * kinds.len + ki;
+                const sl = &slots[idx];
+                const shape = [_]c_int{ 1, @intCast(sl.heads), @intCast(sl.rows_held), @intCast(sl.dim) };
+                const arr = mlx.newData(sl.dst_buf.ptr, &shape, sl.dtype) catch return error.MlxError;
+                dsts[idx].deinit();
+                dsts[idx] = mlx_pages.InPlace.adopt(arr, .paged);
+                _ = mlx.mlx_vector_array_append_value(vec, arr);
+            }
+        }
+        if (mlx.mlx_vector_array_size(vec) > 0) try mlx.check(mlx.mlx_eval(vec));
+    }
+
+    mark_verified = true;
+    _ = parallel_restore_stats.waves.fetchAdd(1, .monotonic);
+    return .done;
 }
 
 /// Rebuilds a point's growing arrays: the entry's first `k` row segments in order, then the rows the point's own
@@ -929,7 +1731,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
         }
 
         pub fn bestHybridMatch(self: *const DiskTier, prompt_ids: []const u32, has_tools: bool, quant: kv_quant.KVQuantConfig, limit: u32, media: MediaLimits) ?HybridMatch {
-            return bestHybridMatchEntries(self.entries.items, prompt_ids, has_tools, quant, limit, media);
+            return bestHybridMatchEntriesOpt(self.entries.items, prompt_ids, has_tools, quant, limit, media, self.kvp_required);
         }
 
         pub fn bestRingMatch(self: *const DiskTier, prompt_ids: []const u32, has_tools: bool, quant: kv_quant.KVQuantConfig, limit: u32, window: u32, media: MediaLimits) ?RingMatch {
@@ -1313,6 +2115,41 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
             const present = try self.allocator.alloc(bool, n_layers);
             defer self.allocator.free(present);
             @memset(present, false);
+
+            // Two-phase parallel header-prescan direct-pread wave for multi-chunk restores (`O_NOFOLLOW`, `F_NOCACHE=1`,
+            // `F_RDAHEAD=0`, peak 1 open FD in Phase 1, up to `min(n_chunks, 8)` workers in Phase 2). Falls back cleanly
+            // to sequential `self.fs.loadTensors` for single-chunk restores, unsupported layouts, or exhausted FDs.
+            {
+                var failed_ci: ?u32 = null;
+                errdefer if (failed_ci) |ci| {
+                    if (!index.chunkOnDisk(self, e, ci)) index.poisonEntry(self, e, "chunk file missing or short");
+                };
+                const par = try mod.tryParallelRestoreKv(
+                    self.allocator,
+                    self.fs.vfs,
+                    e.id,
+                    self.chunk_tokens,
+                    n_chunks,
+                    limit,
+                    allow_empty_chunks,
+                    n_layers,
+                    kinds,
+                    dsts,
+                    present,
+                    &failed_ci,
+                    s,
+                );
+                switch (par) {
+                    .done => {
+                        installRestoredKv(cache, dsts, present, kinds.len, limit);
+                        return;
+                    },
+                    .fallback_sequential => {
+                        for (dsts) |*d| d.deinit();
+                        @memset(present, false);
+                    },
+                }
+            }
 
             var chunk_i: u32 = 0;
             while (chunk_i < n_chunks) : (chunk_i += 1) {

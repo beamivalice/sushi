@@ -199,6 +199,16 @@ pub fn leftByTest(w: *std.Io.Writer, kept: u32, kept_lights: usize) bool {
         core.resetSuspendedForTest();
         left = true;
     }
+    if (core.isKvOffloadActive()) {
+        w.writeAll(" kv_offload_active left set;") catch {};
+        core.setKvOffloadActive(false);
+        left = true;
+    }
+    if (core.hasExternalEventAbort()) {
+        w.writeAll(" an external event abort hook left registered;") catch {};
+        core.setExternalEventAbort(null);
+        left = true;
+    }
     if (core.takeLateUnallowed()) |late| {
         w.print(" {d} pipeline(s) compiled after the seal, the first {s} (a warm that misses it, or `allowLatePipelines`);", .{ late.count, late.first() }) catch {};
         left = true;
@@ -834,6 +844,30 @@ pub fn refusedBudget() @TypeOf(core.refused_budget) {
 }
 pub const mappedTotal = core.mappedTotal;
 pub const aliasedMappedTotal = core.aliasedMappedTotal;
+pub const externalSlabTotal = core.externalSlabTotal;
+pub const ExternalSlab = core.ExternalSlab;
+pub const ExternalEventAbort = core.ExternalEventAbort;
+pub const SharedEvent = core.SharedEvent;
+pub const SharedEventListener = core.SharedEventListener;
+pub const WaitOutcome = core.WaitOutcome;
+pub const newSharedEvent = core.newSharedEvent;
+pub const maxBufferLength = core.maxBufferLength;
+pub const setKvOffloadActive = core.setKvOffloadActive;
+pub const isKvOffloadActive = core.isKvOffloadActive;
+pub const setExternalEventAbort = core.setExternalEventAbort;
+pub const encodeExternalSignal = core.encodeExternalSignal;
+pub const flushEncoderAndWaitEvent = core.flushEncoderAndWaitEvent;
+pub const waitExternalEvent = core.waitExternalEvent;
+pub const allocExternalSlab = core.allocExternalSlab;
+pub const freeExternalSlab = core.freeExternalSlab;
+
+pub fn wrapExternalSlab(slab: *ExternalSlab, offset: usize, dims: []const c_int, dtype: mlx.mlx_dtype) A {
+    const t = core.wrapExternalSlabTensor(slab, offset, dtype, dims) catch |e| {
+        _ = fail("wrap_external_slab", e);
+        return .{};
+    };
+    return core.handle(t);
+}
 pub const arenaTotal = core.arenaTotal;
 pub const wideArenaTotal = core.wideArenaTotal;
 pub const narrowArenaTotal = core.narrowArenaTotal;

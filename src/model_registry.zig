@@ -717,6 +717,8 @@ pub const PreservedLoadError = error{
     Exl3CodebookTableLegacyConfig,
     Exl3CodebookTableUndecodable,
     PackRevisionMixed,
+    KvOffloadSlabTooSmall,
+    KvOffloadDirInvalid,
 };
 
 pub const LoadErrorAlias = struct {

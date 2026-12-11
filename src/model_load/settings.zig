@@ -17,6 +17,8 @@ const spec_types = @import("../spec_types.zig");
 const catalog_mod = @import("../checkpoint_catalog.zig");
 const prefill_plan = @import("../prefill_plan.zig");
 const bills_policy = @import("../billing/policy.zig");
+const arch_kv_offload = @import("../arch/kv_offload.zig");
+const status = @import("../status.zig");
 const bills_ledger = @import("../billing/ledger_plan.zig");
 const bills_mlx = @import("../billing/legacy_mlx.zig");
 const bills_machine = @import("../billing/machine.zig");
@@ -66,6 +68,15 @@ pub fn applyModelSettings(config: *ModelConfig, o: model_settings.Override) void
     config.overrides.loop_cd_ref = o.loop_cd_ref;
     config.overrides.loop_exit_cos = o.loop_exit_cos;
     settings_resolve.resolveConcurrency(config);
+    // D97 plans the KV-offload slab pool here, once `max_concurrent` is known and before any ledger term is priced.
+    // Re-planned against post-weights headroom (`replanKvOffloadForHeadroom`) once shard bytes and machine ceiling are known.
+    arch_kv_offload.planOnConfig(
+        config,
+        .{ .mode = server_state.activeKvOffloadMode().value },
+        @intCast(bills_policy.defaultKvBits(config)),
+        status.getTotalMemBytes(),
+        server_state.kvOffloadRamOverrideBytes(),
+    );
     settings_resolve.resolvePrefixCache(config);
     settings_resolve.resolveLoop(config, arch_flags.supportsLoop(config));
     if (!arch_flags.supportsLoopExit(config)) {
@@ -79,6 +90,21 @@ pub fn applyModelSettings(config: *ModelConfig, o: model_settings.Override) void
         if (config.overrides.ssd_budget_gb > 0)
             log.warn("[model-settings] ssd_budget_gb ignored: this checkpoint does not stream experts from SSD\n", .{});
     }
+}
+
+/// Refines the D97 KV-offload slab pool against actual post-weights headroom (`avail_bytes - weights_bytes`)
+/// before preflight and ledger billing, so `max_concurrent > 1` on a 32 GB Mac never oversizes against total RAM.
+pub fn replanKvOffloadForHeadroom(config: *ModelConfig, weights_bytes: u64, avail_bytes: ?u64) void {
+    if (!config.kv_offload_active) return;
+    const ceiling = avail_bytes orelse status.getTotalMemBytes();
+    const headroom = ceiling -| weights_bytes;
+    arch_kv_offload.planOnConfig(
+        config,
+        .{ .mode = server_state.activeKvOffloadMode().value },
+        @intCast(bills_policy.defaultKvBits(config)),
+        headroom,
+        server_state.kvOffloadRamOverrideBytes(),
+    );
 }
 
 /// The label a load line gives for who decided `max_concurrent`.
@@ -1106,4 +1132,47 @@ test "model_load/settings: loop launch flags refuse non-loop arches end-to-end, 
         try testing.expect(!stq.loop.baked_available);
         try testing.expect(arch_flags.settingsLoopIgnoredLine(&stq) != null);
     }
+}
+
+test "replanKvOffloadForHeadroom caps auto slab_pool using post-weights headroom on 32 GB conc=4" {
+    const saved_mode = server_state.kv_offload_flag;
+    defer server_state.kv_offload_flag = saved_mode;
+    server_state.kv_offload_flag = .on;
+
+    // Representative 32 GB Mac serving Qwen4-35B-A3B: avail_bytes = 25,559 MiB, weights = 19,507 MiB, conc = 4.
+    const mib: u64 = 1024 * 1024;
+    const avail_32g: u64 = 25_559 * mib;
+    const weights_qwen4: u64 = 19_507 * mib;
+    var cfg = ModelConfig{
+        .model_type = "qwen4_exp",
+        .num_hidden_layers = 40,
+        .full_attention_interval = 4,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .indexer_budget = 2048,
+        .indexer_compress_ratio = 4,
+        .max_concurrent = 4,
+        .cooler = .{ .for_test = true },
+        .kv_offload_active = true,
+    };
+
+    // First plan against full RAM (the old oversized pre-weights call) -> would size ~4 GiB.
+    replanKvOffloadForHeadroom(&cfg, 0, avail_32g);
+    const oversized_bytes = cfg.kv_offload_slab_bytes;
+    try testing.expect(oversized_bytes > 2048 * mib);
+
+    // Replan against post-weights headroom (6,052 MiB) -> must drop to <= 1,024 MiB, leaving > 4 GiB headroom!
+    replanKvOffloadForHeadroom(&cfg, weights_qwen4, avail_32g);
+    try testing.expect(cfg.kv_offload_active);
+    try testing.expect(cfg.kv_offload_slab_bytes <= 1024 * mib);
+    try testing.expect(cfg.kv_offload_slab_bytes >= 256 * mib);
+    try testing.expectEqual(@as(u64, 0), cfg.kv_offload_slab_bytes % 16384);
+    try testing.expect(weights_qwen4 + cfg.kv_offload_slab_bytes < avail_32g);
+    try testing.expect(avail_32g - (weights_qwen4 + cfg.kv_offload_slab_bytes) > 4096 * mib);
+
+    // On a 128 GB Mac (96 GiB avail, 20 GiB weights, conc=4), auto sizing naturally scales above 2 GiB
+    // (safe now with 2D `[n_slabs, page_bytes]` slab wrap).
+    replanKvOffloadForHeadroom(&cfg, 20 * 1024 * mib, 96 * 1024 * mib);
+    try testing.expect(cfg.kv_offload_slab_bytes > 2048 * mib);
+    try testing.expect(cfg.kv_offload_slab_bytes <= 4096 * mib);
 }

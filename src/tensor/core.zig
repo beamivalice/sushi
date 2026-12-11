@@ -16,6 +16,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const metal = @import("../metal.zig");
 const mlx = @import("../mlx.zig");
+const wired_pin = @import("../wired_pin.zig");
+const kv_offload_types = @import("../kv_offload/types.zig");
 const plan = @import("plan/plan_api.zig");
 const matmul = @import("matmul.zig");
 const storage = @import("storage.zig");
@@ -39,6 +41,10 @@ pub const counter_page_words = storage.counter_page_words;
 pub const counter_words = storage.counter_words;
 
 pub const RdmaSync = pass_mod.RdmaSync;
+pub const ExternalEventAbort = pass_mod.ExternalEventAbort;
+pub const SharedEvent = metal.SharedEvent;
+pub const SharedEventListener = metal.SharedEventListener;
+pub const WaitOutcome = metal.WaitOutcome;
 pub const KernelStat = pass_mod.KernelStat;
 pub const LateUnallowed = pass_mod.LateUnallowed;
 
@@ -157,6 +163,10 @@ pub var phase: u8 = 0;
 pub var rdma_cb_stride: u32 = 1;
 pub var use_input_coherent: bool = false;
 var rdma_sync: ?RdmaSync = null;
+var kv_offload_active: bool = false;
+var ext_event_abort: ?ExternalEventAbort = null;
+var external_slab_bytes: std.atomic.Value(u64) = .init(0);
+var failed_external_slabs: std.ArrayList(*ExternalSlab) = .empty;
 
 /// Tests set this; otherwise `SUSHI_ENGINE_KERNEL_PROF` decides, read once.
 pub var kernel_prof_hook: ?bool = null;
@@ -210,6 +220,7 @@ fn st() Error!*State {
     if (state == null) {
         try profiler.initDoubleEnv();
         state = .{ .dev = try metal.device(), .sched = .{ .rdma_active = rdma_sync != null } };
+        state.?.sched.setExternalEventAbort(ext_event_abort);
     }
     return &state.?;
 }
@@ -231,6 +242,8 @@ fn execEnv(s: *State) pass_mod.ExecEnv {
         .mapped_counters = &mapped_counters,
         .take_back_fn = takeBack,
         .release_tail_borrow_fn = releaseTailBorrow,
+        .kv_offload_active = kv_offload_active,
+        .ext_abort = ext_event_abort,
     };
 }
 
@@ -241,6 +254,155 @@ pub fn setRdmaSync(cfg: ?RdmaSync) void {
         s.sched.rdma_active = cfg != null;
     }
     storage.changeRdmaQueue();
+}
+
+/// Raises Cooler's flying-pass cap above `PassBounds.passes` (`16`) so Metal 4 Split-CB
+/// KV offload (`24-46` CBs/token) incurs zero host `waitFor` stalls.
+pub fn setKvOffloadActive(active: bool) void {
+    kv_offload_active = active;
+}
+
+pub fn isKvOffloadActive() bool {
+    return kv_offload_active;
+}
+
+/// Registers (or clears) the external GPU<->CPU `MTLSharedEvent` abort/poison and
+/// suspension-drain hook (`ExternalEventAbort`).
+pub fn setExternalEventAbort(cfg: ?ExternalEventAbort) void {
+    ext_event_abort = cfg;
+    if (state) |*s| s.sched.setExternalEventAbort(cfg);
+}
+
+pub fn hasExternalEventAbort() bool {
+    return ext_event_abort != null;
+}
+
+pub fn newSharedEvent() Error!metal.SharedEvent {
+    const s = try st();
+    return s.dev.sharedEvent();
+}
+
+pub fn maxBufferLength() Error!usize {
+    const s = try st();
+    return s.dev.maxBufferLength();
+}
+
+/// Contiguous `MTLStorageModeShared` buffer allocated on Metal's `.arena` residency set
+/// (never `.pool`), checked against `Device.maxBufferLength()`, and wired-pinned via `wired_pin`.
+/// Never enters `fill_marks`.
+pub const ExternalSlab = struct {
+    buffer: metal.Buffer,
+    ptr: [*]u8,
+    len: usize,
+    allocated_bytes: usize,
+    pin_len: usize,
+    pin_state: wired_pin.PinState = .none,
+    mapped_slab: *MappedSlab,
+
+    pub fn bytes(self: *const ExternalSlab) []u8 {
+        return self.ptr[0..self.len];
+    }
+
+    pub fn alignedBytes(self: *const ExternalSlab) []align(4096) u8 {
+        return @as([*]align(4096) u8, @alignCast(self.ptr))[0..self.len];
+    }
+};
+
+fn noopExternalSlabRelease(_: ?*anyopaque) callconv(.c) void {}
+
+/// Allocates a single contiguous `MTLStorageModeShared` slab pool buffer on the `.arena`
+/// residency set (never `.pool`), verifies `len <= dev.maxBufferLength()`, pins it via
+/// `wired_pin.pin`, and tracks its allocated bytes in `kv_offload_types.slab_bytes`.
+pub fn allocExternalSlab(len: usize) Error!*ExternalSlab {
+    if (len == 0) return error.TensorShape;
+    const s = try st();
+    const max_len = s.dev.maxBufferLength();
+    if (max_len > 0 and len > max_len) {
+        return refusing("external slab exceeds Metal Device.maxBufferLength", error.MetalBuffer);
+    }
+    const buffer = try s.dev.allocArena(len);
+    errdefer {
+        buffer.release();
+        metal.commitResident();
+    }
+    const buf_bytes = buffer.bytes();
+    const alloc_sz = buffer.allocatedSize();
+    const billed_len: usize = if (alloc_sz > 0) alloc_sz else len;
+    const pin_len: usize = if (alloc_sz > 0) alloc_sz else buf_bytes.len;
+
+    const mapped_slab = gpa.create(MappedSlab) catch return error.OutOfMemory;
+    errdefer gpa.destroy(mapped_slab);
+    const ext = gpa.create(ExternalSlab) catch return error.OutOfMemory;
+    errdefer gpa.destroy(ext);
+
+    const pin_state = wired_pin.pin(buf_bytes.ptr, pin_len);
+    mapped_slab.* = .{
+        .buffer = buffer,
+        .ptr = buf_bytes.ptr,
+        .len = len,
+        .payload = null,
+        .release_fn = noopExternalSlabRelease,
+    };
+    ext.* = .{
+        .buffer = buffer,
+        .ptr = buf_bytes.ptr,
+        .len = len,
+        .allocated_bytes = billed_len,
+        .pin_len = pin_len,
+        .pin_state = pin_state,
+        .mapped_slab = mapped_slab,
+    };
+    if (pin_state == .failed) failed_external_slabs.append(gpa, ext) catch {};
+    s.stats.mapped_bytes += len;
+    mapped_counters.mapped_total.store(s.stats.mapped_bytes, .monotonic);
+    _ = external_slab_bytes.fetchAdd(billed_len, .monotonic);
+    _ = kv_offload_types.slab_bytes.fetchAdd(billed_len, .monotonic);
+    return ext;
+}
+
+/// Syncs any GPU passes binding `slab`, unpins wired memory, decrements `kv_offload_types.slab_bytes`,
+/// and releases the underlying Metal buffer from its `.arena` residency set.
+pub fn freeExternalSlab(slab: *ExternalSlab) void {
+    if (state) |*s| s.sched.syncState(execEnv(s)) catch {};
+    for (failed_external_slabs.items, 0..) |item, idx| {
+        if (item == slab) {
+            _ = failed_external_slabs.swapRemove(idx);
+            break;
+        }
+    }
+    wired_pin.unpin(slab.ptr, slab.pin_len, &slab.pin_state);
+    _ = external_slab_bytes.fetchSub(slab.allocated_bytes, .monotonic);
+    _ = kv_offload_types.slab_bytes.fetchSub(slab.allocated_bytes, .monotonic);
+    storage.MappedStorage.releaseMappedSlab(slab.mapped_slab, &mapped_counters, if (state) |*s| &s.stats else null);
+    metal.commitResident();
+    gpa.destroy(slab);
+}
+
+/// Wraps `[offset .. offset + nbytes]` inside `slab` as a Cooler `Tensor` (`Origin.mapped`,
+/// `.owned = true`, zero copy, zero `fill_marks` registration, and resident in `.arena` set).
+pub fn wrapExternalSlabTensor(slab: *ExternalSlab, offset: usize, dtype: Dtype, shape: []const c_int) Error!*Tensor {
+    const s = try st();
+    const t = try storage.MappedStorage.wrapMappedSlice(&s.boxes, slab.mapped_slab, offset, dtype, shape);
+    t.store.origin.mapped.owned = true;
+    return t;
+}
+
+/// Retries `mlock` on any live external slabs whose initial pin failed under load-time pressure.
+pub fn retryUnpinnedExternalSlabs() void {
+    var i: usize = 0;
+    while (i < failed_external_slabs.items.len) {
+        const slab = failed_external_slabs.items[i];
+        if (wired_pin.retryPin(slab.ptr, slab.pin_len, &slab.pin_state)) {
+            _ = failed_external_slabs.swapRemove(i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Exact Metal-allocated bytes held across all live `ExternalSlab`s, readable off the inference thread.
+pub fn externalSlabTotal() u64 {
+    return external_slab_bytes.load(.monotonic);
 }
 
 pub fn stats() Stats {
@@ -983,6 +1145,7 @@ pub fn canSuspendExecution() bool {
     if (into_next != null or into_taken != null) return false;
     const s = &(state orelse return false);
     if (s.sched.pass != null or s.sched.next_in.count() != 0 or s.sched.next_out.count() != 0) return false;
+    if (s.sched.hasPendingExternalEvents(ext_event_abort)) return false;
     return true;
 }
 
@@ -998,6 +1161,15 @@ pub fn suspendExecution() Error!SavedExecution {
     const s = try st();
     if (s.sched.pass != null or s.sched.next_in.count() != 0 or s.sched.next_out.count() != 0)
         return refusing("suspendExecution with an open Metal compute pass", error.TensorUnsupported);
+    if (s.sched.hasPendingExternalEvents(ext_event_abort)) {
+        try s.sched.syncState(execEnv(s));
+        if (ext_event_abort) |ea| {
+            if (ea.drain_fn) |drain| drain(ea.ctx);
+        }
+        if (s.sched.hasPendingExternalEvents(ext_event_abort)) {
+            return refusing("suspendExecution with active external offload waits or pins", error.TensorUnsupported);
+        }
+    }
 
     const saved: SavedExecution = .{
         .session = plan.session,
@@ -1525,6 +1697,27 @@ pub fn rdmaStagePtr(src: *const Tensor, rdma_seq: u64) ?[*]const u8 {
 pub fn recordHostSyncedRdma(src: *const Tensor, dst: *Tensor, rdma_seq: u64) void {
     const s = &(state orelse return);
     s.sched.recordHostSyncedRdma(src, dst, rdma_seq);
+}
+
+/// Commits the open pass (opening one if needed) with a GPU->CPU `MTLSharedEvent` signal.
+/// Strict no-op during `plan.Mode.dry` recordings (`dryOn()`).
+pub fn encodeExternalSignal(ev: metal.SharedEvent, val: u64) Error!void {
+    if (dryOn()) return;
+    const s = try st();
+    return s.sched.encodeExternalSignal(ev, val, execEnv(s), kernelProfOn());
+}
+
+/// Dual-path GPU wait for `ev >= val` preserving Encoder 1 GPU overlap with CPU offload I/O
+/// (Metal 4 Split-CB vs Metal 3 Two-Encoder Same-CB). Strict no-op during `dryOn()`.
+pub fn flushEncoderAndWaitEvent(ev: metal.SharedEvent, val: u64) Error!void {
+    if (dryOn()) return;
+    const s = try st();
+    return s.sched.flushEncoderAndWaitEvent(ev, val, execEnv(s), kernelProfOn());
+}
+
+/// Convenience alias for `flushEncoderAndWaitEvent` (strict no-op during `dryOn()`).
+pub fn waitExternalEvent(ev: metal.SharedEvent, val: u64) Error!void {
+    return flushEncoderAndWaitEvent(ev, val);
 }
 
 /// Dispatches encoded into the open pass and not yet handed to the GPU.

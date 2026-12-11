@@ -18,6 +18,8 @@ const plan = @import("../tensor/plan/plan_api.zig");
 const ssm_cache = @import("../ssm_cache.zig");
 const step5_kv = @import("step5_kv.zig");
 const step5_index = @import("step5_index.zig");
+const step5_attn = @import("step5_attn.zig");
+const step5_offload = @import("step5_offload.zig");
 const Arr = api.Arr;
 
 /// Growth divisor for `row_store.Store` (matches `step5_bill.zig` `rows_grow_div = 16`).
@@ -379,6 +381,19 @@ pub const SlidingState = struct {
 
 // ── Full DSA Layer State ─────────────────────────────────────────────────────────────────────────
 
+pub const DsaOffload = struct {
+    rt: *step5_offload.Runtime,
+    req_slot: u8,
+    sparse_layer: u8,
+    tails: step5_offload.TailTracker = .{},
+};
+
+pub const PreparedTails = struct {
+    first_page: u32 = 0,
+    n_pages: u8 = 0,
+    phys: [step5_offload.max_tail_frames]i32 = @splat(-1),
+};
+
 pub const DsaState = struct {
     hkv: usize = 0,
     head_dim: usize = 0,
@@ -398,6 +413,9 @@ pub const DsaState = struct {
     pending_k_buf: ?Arr = null,
     pending_z_buf: ?Arr = null,
     pending_len: usize = 0,
+    /// Optional SSD KV-offload attachment for sparse layers (when non-null, KV lives in `slab_pool`
+    /// + SSD delta/kvp instead of `kv_bf16`/`k_qstore`/`v_qstore`).
+    offload: ?DsaOffload = null,
 
     pub fn init(hkv: usize, head_dim: usize, proxy_dim: usize, region_size: usize, kv_cfg: kv_quant.KVQuantConfig) DsaState {
         var st: DsaState = .{
@@ -429,7 +447,43 @@ pub const DsaState = struct {
         return st;
     }
 
+    /// Attaches this sparse DSA layer to a Step-5 SSD-offload runtime, freeing any RAM KV stores
+    /// so `reserveFor` / `needsReserve` / `stateArrays` keep zero RAM KV buffers for this layer.
+    pub fn attachOffload(self: *DsaState, rt: *step5_offload.Runtime, req_slot: u8, sparse_layer: u8) void {
+        self.detachOffload();
+        if (self.kv_bf16) |*st| {
+            st.deinit();
+            self.kv_bf16 = null;
+        }
+        if (self.k_qstore) |*st| {
+            st.deinit();
+            self.k_qstore = null;
+        }
+        if (self.v_qstore) |*st| {
+            st.deinit();
+            self.v_qstore = null;
+        }
+        self.offload = .{
+            .rt = rt,
+            .req_slot = req_slot,
+            .sparse_layer = sparse_layer,
+        };
+        rt.attachLayer(req_slot, sparse_layer);
+    }
+
+    pub fn detachOffload(self: *DsaState) void {
+        if (self.offload) |*off| {
+            for (0..off.tails.len) |i| {
+                off.rt.releaseTail(off.tails.frames[i].slab);
+            }
+            off.tails.len = 0;
+            off.rt.detachLayer(off.req_slot, off.sparse_layer);
+            self.offload = null;
+        }
+    }
+
     pub fn deinit(self: *DsaState) void {
+        self.detachOffload();
         if (self.kv_bf16) |*st| st.deinit();
         if (self.k_qstore) |*st| st.deinit();
         if (self.v_qstore) |*st| st.deinit();
@@ -445,6 +499,13 @@ pub const DsaState = struct {
     }
 
     pub fn empty(self: *DsaState) void {
+        if (self.offload) |*off| {
+            for (0..off.tails.len) |i| {
+                off.rt.releaseTail(off.tails.frames[i].slab);
+            }
+            off.tails.len = 0;
+            off.rt.noteLayerPos(off.req_slot, off.sparse_layer, 0);
+        }
         if (self.kv_bf16) |*st| st.used = 0;
         if (self.k_qstore) |*st| st.used = 0;
         if (self.v_qstore) |*st| st.used = 0;
@@ -561,8 +622,190 @@ pub const DsaState = struct {
         try writeFixed(&self.pending_z_buf, sz, &shape, s);
     }
 
-    /// Appends `k [T, hkv, head_dim]` and `v [T, hkv, head_dim]` BF16 into the DSA K/V row store.
+    /// Pre-allocates pinned tail slabs for `[self.pos .. self.pos + t)` BEFORE `encodeExternalSignal`
+    /// so the CPU listener always hits `.pinned_tail` for `curr_reg` instead of `PageNotOnDisk`.
+    pub fn prepareTailSlabs(self: *DsaState, t: usize, s: api.Stream) !PreparedTails {
+        const off = &(self.offload orelse return error.Step5OffloadInactive);
+        if (t == 0) return .{};
+        const first_page: u32 = @intCast(self.pos / self.region_size);
+        const last_page: u32 = @intCast((self.pos + t - 1) / self.region_size);
+        const n_pages_u32: u32 = last_page - first_page + 1;
+        if (n_pages_u32 > step5_offload.max_tail_frames) return error.Step5TailOverflow;
+
+        var out: PreparedTails = .{
+            .first_page = first_page,
+            .n_pages = @intCast(n_pages_u32),
+        };
+        if (api.core_mod.dryOn()) {
+            for (0..out.n_pages) |i| out.phys[i] = 0;
+            return out;
+        }
+
+        // Count how many new pages we need; if adding them would overflow `TailTracker`,
+        // sync GPU and seal completed older tail frames first.
+        var missing: usize = 0;
+        var p: u32 = first_page;
+        while (p <= last_page) : (p += 1) {
+            if (off.tails.find(p) == null) missing += 1;
+        }
+        if (off.tails.len + missing > step5_offload.max_tail_frames) {
+            try off.rt.flushEpoch(s);
+            self.sealCompletedTailsNow(off, first_page, 0);
+        }
+
+        p = first_page;
+        while (p <= last_page) : (p += 1) {
+            const slab = if (off.tails.find(p)) |idx|
+                off.tails.frames[idx].slab
+            else blk: {
+                const s_id = off.rt.allocTail(off.req_slot, off.sparse_layer, p) catch |e| retry: {
+                    if (e == error.PoolExhausted and off.rt.hasDeferredSeals(off.req_slot)) {
+                        try off.rt.flushEpoch(s);
+                        off.rt.flushDeferredSealsForSlot(off.req_slot, null, false);
+                        break :retry try off.rt.allocTail(off.req_slot, off.sparse_layer, p);
+                    }
+                    return e;
+                };
+                errdefer off.rt.releaseTail(s_id);
+                try off.tails.append(.{ .page_id = p, .slab = s_id, .write_seq = 0 });
+                break :blk s_id;
+            };
+            out.phys[p - first_page] = @intCast(slab);
+        }
+        return out;
+    }
+
+    /// Appends `k_in [T, hkv, D]` and `v_in [T, hkv, D]` directly into pre-allocated `slab_pool`
+    /// tail slabs via `step5_attn.appendKvSlab`, then defers sealing of completed pages past
+    /// `keep_unsealed_tails` until `ev_gpu_step` guarantees GPU write completion.
+    pub fn appendKvOffloadPrepared(
+        self: *DsaState,
+        k_in: Arr,
+        v_in: Arr,
+        s: api.Stream,
+        prep: PreparedTails,
+        signal_seq: u64,
+    ) !void {
+        const off = &(self.offload orelse return error.Step5OffloadInactive);
+        const sh = api.getShape(k_in);
+        const t: usize = @intCast(sh[0]);
+        if (t == 0) return;
+
+        const tail_phys = try api.newData(prep.phys[0..prep.n_pages].ptr, &.{@intCast(prep.n_pages)}, .int32);
+        defer api.free(tail_phys);
+        try step5_attn.appendKvSlab(
+            s,
+            off.rt.layout,
+            off.rt.slab_pool_arr,
+            tail_phys,
+            k_in,
+            v_in,
+            ci(self.pos),
+            ci(prep.first_page),
+        );
+
+        const old_pos = self.pos;
+        self.pos += t;
+        off.rt.noteLayerPos(off.req_slot, off.sparse_layer, self.pos);
+
+        if (!api.core_mod.dryOn()) {
+            const first_page: u32 = @intCast(old_pos / self.region_size);
+            const last_page: u32 = @intCast((self.pos - 1) / self.region_size);
+            const safe_seq: u64 = (if (signal_seq > 0) signal_seq else off.rt.next_seq) + 1;
+            for (0..off.tails.len) |i| {
+                const f = &off.tails.frames[i];
+                if (f.page_id >= first_page and f.page_id <= last_page) {
+                    f.write_seq = @max(f.write_seq, safe_seq);
+                }
+            }
+            self.sealAgedTails(off);
+        }
+    }
+
+    /// Chunked offload KV append supporting arbitrary `T` (including wide prefills `T = 64..4096`)
+    /// without exceeding `TailTracker` capacity or exhausting `slab_pool` tail pins.
+    pub fn appendKvOffloadChunked(self: *DsaState, k_in: Arr, v_in: Arr, s: api.Stream) !void {
+        const off = &(self.offload orelse return error.Step5OffloadInactive);
+        const sh = api.getShape(k_in);
+        const t: usize = @intCast(sh[0]);
+        if (t == 0) return;
+
+        const max_chunk: usize = self.region_size * 2;
+        if (t <= max_chunk) {
+            const prep = try self.prepareTailSlabs(t, s);
+            try self.appendKvOffloadPrepared(k_in, v_in, s, prep, 0);
+            return;
+        }
+
+        var o: Ops = .{ .s = s };
+        defer o.deinit();
+        var c0: usize = 0;
+        while (c0 < t) {
+            const c1 = @min(t, c0 + max_chunk);
+            const kc = try o.contiguous(try o.slice(k_in, 0, ci(c0), ci(c1)));
+            const vc = try o.contiguous(try o.slice(v_in, 0, ci(c0), ci(c1)));
+            const prep = try self.prepareTailSlabs(c1 - c0, s);
+            try self.appendKvOffloadPrepared(kc, vc, s, prep, 0);
+            if (!api.core_mod.dryOn() and
+                (off.tails.len >= step5_offload.max_tail_frames - 2 or
+                    (off.rt.hasDeferredSeals(off.req_slot) and off.rt.manager.pool.occupiedCount() + 4 >= off.rt.n_slabs)))
+            {
+                try off.rt.flushEpoch(s);
+                off.rt.flushDeferredSealsForSlot(off.req_slot, null, false);
+                const cur_page: u32 = @intCast(self.pos / self.region_size);
+                self.sealCompletedTailsNow(off, cur_page, off.rt.keep_unsealed_tails);
+            }
+            c0 = c1;
+        }
+    }
+
+    /// Seals all pinned tail slabs (including any partial boundary page) after syncing GPU,
+    /// used before `manager.endRequest(req_slot, commit_entry)` to persist 100% of pages to `.kvp`.
+    pub fn sealAllTails(self: *DsaState, s: api.Stream) !void {
+        const off = &(self.offload orelse return);
+        if (api.core_mod.dryOn()) return;
+        try off.rt.flushEpoch(s);
+        while (off.tails.len > 0) {
+            const removed = off.tails.orderedRemove(0);
+            off.rt.sealTailNow(removed.slab);
+        }
+    }
+
+    fn sealAgedTails(self: *DsaState, off: *DsaOffload) void {
+        const cur_page: u32 = @intCast(self.pos / self.region_size);
+        const keep: usize = off.rt.keep_unsealed_tails;
+        var i: usize = 0;
+        while (i < off.tails.len and off.tails.len > keep) {
+            const f = off.tails.frames[i];
+            if (f.page_id < cur_page) {
+                const removed = off.tails.orderedRemove(i);
+                off.rt.deferSeal(off.req_slot, removed.page_id, removed.slab, removed.write_seq);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn sealCompletedTailsNow(self: *DsaState, off: *DsaOffload, before_page: u32, keep: usize) void {
+        _ = self;
+        var i: usize = 0;
+        while (i < off.tails.len and off.tails.len > keep) {
+            const f = off.tails.frames[i];
+            if (f.page_id < before_page) {
+                const removed = off.tails.orderedRemove(i);
+                off.rt.sealTailNow(removed.slab);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Appends `k [T, hkv, head_dim]` and `v [T, hkv, head_dim]` BF16 into the DSA K/V row store
+    /// (or directly into `slab_pool` when SSD KV-offload is attached).
     pub fn appendKv(self: *DsaState, k_in: Arr, v_in: Arr, s: api.Stream) !void {
+        if (self.offload != null) {
+            return self.appendKvOffloadChunked(k_in, v_in, s);
+        }
         const sh = api.getShape(k_in);
         const t: usize = @intCast(sh[0]);
         if (t == 0) return;
@@ -769,6 +1012,9 @@ pub const DsaState = struct {
     }
 
     fn truncateUnchecked(self: *DsaState, new_pos: usize) !void {
+        if (self.offload) |*off| {
+            try off.rt.truncateLayer(off.req_slot, off.sparse_layer, new_pos, &off.tails, api.stream());
+        }
         if (self.kv_bf16) |*st| try st.truncate(new_pos);
         if (self.k_qstore) |*st| try st.truncate(new_pos);
         if (self.v_qstore) |*st| try st.truncate(new_pos);

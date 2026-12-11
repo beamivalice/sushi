@@ -212,6 +212,54 @@ pub fn settleQsaAttnWidth(s: mlx.mlx_stream, cfg: *const model_mod.ModelConfig, 
     }
 }
 
+/// Settles and pre-warms the slab-backed split-K decode pass's width (`attn_kernels.grantedNsgtSlab`)
+/// before pipeline seal so `--kv-offload on` decode/verify runs full GPU loader parallelism instead of
+/// falling back to `nsg` inside a sealed D97 plan.
+pub fn settleQsaAttnSlabWidth(s: mlx.mlx_stream, cfg: *const model_mod.ModelConfig, kv: KVQuantConfig) !void {
+    if (!qsaAttnKernelEnabled() or !mlx.streamIsGpu(s) or cfg.head_dim != 256 or cfg.indexer_compress_ratio == 0) return;
+    const h_kv: c_int = @intCast(cfg.num_key_value_heads);
+    if (h_kv <= 0 or @rem(@as(c_int, @intCast(cfg.num_attention_heads)), h_kv) != 0) return;
+    const gqa = @divExact(@as(c_int, @intCast(cfg.num_attention_heads)), h_kv);
+    const quant = kv.scheme != .off;
+    const nsg = @divTrunc(gqa + 7, 8);
+    var max_nsgt: c_int = nsg;
+    {
+        var seq: c_int = 1;
+        while (seq <= QSA_ATTN_PACKED_MAX_S) : (seq += 1) {
+            max_nsgt = @max(max_nsgt, qsaAttnSimdgroups(seq, h_kv, nsg, qsaAttnNSplit()));
+            max_nsgt = @max(max_nsgt, qsaAttnSimdgroups(seq, h_kv, nsg, qsaAttnNSplitFor(seq, h_kv)));
+        }
+    }
+    const base_key: QsaAttnCfgKey = .{
+        .q_shape = ShapeKey.from(&.{ 1, gqa * h_kv, 1, 256 }),
+        .h_kv = h_kv,
+        .dv = 256,
+        .bits = if (quant) kv.bits else 8,
+        .gs = if (quant) kv.group_size else 64,
+        .quant = quant,
+        .sparse = true,
+        .nsg = nsg,
+        .nsgt = max_nsgt,
+        .nsplit = qsaAttnNSplit(),
+        .bk = qsaAttnBk(),
+        .ratio = @intCast(cfg.indexer_compress_ratio),
+        .dtype = .bfloat16,
+    };
+    const granted = try attn_kernels.grantedNsgtSlab(s, base_key, 256);
+    var warmed: u64 = 0;
+    if (granted > nsg and granted <= 32) warmed |= @as(u64, 1) << @intCast(granted);
+    var seq: c_int = 1;
+    while (seq <= QSA_ATTN_PACKED_MAX_S) : (seq += 1) {
+        for ([_]c_int{ qsaAttnNSplit(), qsaAttnNSplitFor(seq, h_kv) }) |nsplit| {
+            const nsgt = @max(nsg, @min(qsaAttnSimdgroups(seq, h_kv, nsg, nsplit), granted));
+            const bit = @as(u64, 1) << @intCast(nsgt);
+            if ((warmed & bit) != 0) continue;
+            warmed |= bit;
+            try attn_kernels.warmSplitKSlabWidth(s, base_key, 256, nsgt);
+        }
+    }
+}
+
 /// Widest query width the split-K kernel serves on a PACKED cache: past it the gathers win
 /// (measured crossover, 8k-256k keys).
 pub const QSA_ATTN_PACKED_MAX_S: c_int = 40;

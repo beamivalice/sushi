@@ -14,6 +14,8 @@ const step5_model = @import("step5_model.zig");
 const step5_config = @import("step5_config.zig");
 const step5_flags = @import("step5_flags.zig");
 const step5_bill = @import("step5_bill.zig");
+const step5_store = @import("step5_store.zig");
+const step5_offload = @import("step5_offload.zig");
 const pool_class = @import("../tensor/pool_class.zig");
 const live_points = @import("../live_points.zig");
 const prefix_arch = @import("../arch/prefix.zig");
@@ -177,6 +179,108 @@ pub fn rowDivisors(allocator: std.mem.Allocator, c: *const step5_config.Config) 
         if (c.isSparseLayer(l)) divs[per_layer * l + 3] = c.sparse_config.region_block_size;
     };
     return divs;
+}
+
+// ── Two-FD SSD KV-Offload `.kvp` Sidecar Commit & Restore ───────────────────────────────────────
+
+/// Handle holding a pinned `.kvp` base sidecar open across a restored request's lifetime.
+/// Call `close()` after the request finishes (`rt.endRequest`) so `DiskTier` unpins the entry.
+pub const RestoredOffloadBase = struct {
+    tier: *kv_disk_cache.DiskTier,
+    base: kv_disk_cache.DiskTier.KvpBase,
+    req_slot: u8,
+    prefix_tokens: usize,
+    prefix_pages: u32,
+    boundary_hydrated_layers: u32 = 0,
+
+    pub fn close(self: *RestoredOffloadBase) void {
+        self.tier.closeKvpBase(&self.base);
+    }
+};
+
+/// Zero-double-write `.kvp` commit for an offloaded Step-5 request:
+/// 1. Caller commits the `DiskTier` index entry FIRST (producing `entry_id`).
+/// 2. Seals all pinned tail slabs of sparse layers in `states` after syncing the GPU.
+/// 3. Ends `req_slot` on `rt` with `commit_entry = entry_id` (flushes only dirty pages and
+///    atomically renames `live_r<slot>_g<gen>.kvp` -> `e<entry_id>.kvp` + `.kvi`).
+/// 4. Adopts the sealed sidecar into `tier` (updates `kvp_live_bytes`, `kvp_base`, `meta.json` v13).
+pub fn commitOffloadKvp(
+    tier: *kv_disk_cache.DiskTier,
+    rt: *step5_offload.Runtime,
+    states: []step5_store.LayerState,
+    cfg: *const step5_config.Config,
+    req_slot: u8,
+    entry_id: u64,
+    s: api.Stream,
+) !u64 {
+    for (states, 0..) |*st, l| {
+        if (!cfg.isSparseLayer(l)) continue;
+        if (st.* == .dsa) {
+            if (st.dsa.offload) |off| {
+                if (off.rt == rt and off.req_slot == req_slot) {
+                    try st.dsa.sealAllTails(s);
+                }
+            }
+        }
+    }
+    const kvp_bytes = try rt.endRequest(req_slot, entry_id);
+    try tier.adoptSealedKvp(entry_id, null, 0, 0);
+    return kvp_bytes;
+}
+
+/// Two-FD Base+Delta restore + `#640` arbitrary-position prefix truncation + boundary hydration:
+/// 1. Pins `entry_id` on `tier` via `openKvpBase` (prevents eviction/cut/clear while active).
+/// 2. Starts `req_slot` on `rt` backed by read-only `base = .{ .entry_id, .prefix_pages }`
+///    (zero page copies; pages `< prefix_pages` are served directly from `e<entry_id>.kvp`).
+/// 3. Attaches offload to every sparse layer in `states` and, when `prefix_tokens % page_tokens != 0`,
+///    hydrates the partial boundary page (`prefix_pages`) from `base` into a pinned tail slab.
+pub fn restoreOffloadKvp(
+    tier: *kv_disk_cache.DiskTier,
+    rt: *step5_offload.Runtime,
+    states: []step5_store.LayerState,
+    cfg: *const step5_config.Config,
+    req_slot: u8,
+    req_gen: u32,
+    entry_id: u64,
+    prefix_tokens: usize,
+) !RestoredOffloadBase {
+    var base = try tier.openKvpBase(entry_id);
+    errdefer tier.closeKvpBase(&base);
+
+    const rsize: usize = rt.geometry.page_tokens;
+    const prefix_pages: u32 = @intCast(prefix_tokens / rsize);
+    const rem: usize = prefix_tokens % rsize;
+
+    try rt.beginRequest(req_slot, req_gen, .{
+        .entry_id = entry_id,
+        .prefix_pages = prefix_pages,
+    });
+    errdefer _ = rt.endRequest(req_slot, null) catch {};
+
+    var hydrated: u32 = 0;
+    var ord: u8 = 0;
+    for (states, 0..) |*st, l| {
+        if (!cfg.isSparseLayer(l)) continue;
+        defer ord += 1;
+        if (st.* != .dsa) continue;
+        st.dsa.attachOffload(rt, req_slot, ord);
+        st.dsa.pos = prefix_tokens;
+        rt.noteLayerPos(req_slot, ord, prefix_tokens);
+        if (rem > 0) {
+            if (try rt.hydrateBoundaryTail(req_slot, ord, prefix_pages, &st.dsa.offload.?.tails)) {
+                hydrated += 1;
+            }
+        }
+    }
+
+    return .{
+        .tier = tier,
+        .base = base,
+        .req_slot = req_slot,
+        .prefix_tokens = prefix_tokens,
+        .prefix_pages = prefix_pages,
+        .boundary_hydrated_layers = hydrated,
+    };
 }
 
 test "step5 prefix: setDiskGrownSpec sets row_bytes across all supported KV widths (16, 8, 6, 4)" {

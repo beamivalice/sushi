@@ -255,6 +255,7 @@ const forbidden_hy4_warm = [_][]const u8{
 /// file's own architecture folder is a foreign concrete architecture folder and cannot be imported.
 const shared_subdirs = [_][]const u8{
     "billing",
+    "kv_offload",
     "prefix",
     "expert_stream",
     "model_load",

@@ -1368,6 +1368,7 @@ pub fn compute(
     const vision_on = config.has_vision and vision_choice.on;
     config.keeps_tower = vision_on;
     settings_resolve.resolveConcurrencyWith(&config, resolve_env);
+    bill_env.planKvOffload(&config, @intCast(bills_policy.defaultKvBits(&config)), resolve_env.total_mem_bytes orelse status.getTotalMemBytes());
 
     const kv_cfg = bills_policy.configuredKvQuantFor(&config);
     const kv_bits = bills_policy.defaultKvBits(&config);
@@ -1436,6 +1437,7 @@ pub fn compute(
     );
 
     settings_resolve.resolveConcurrencyWith(&config, resolve_env);
+    bill_env.planKvOffload(&config, @intCast(bills_policy.defaultKvBits(&config)), resolve_env.total_mem_bytes orelse status.getTotalMemBytes());
     settings_resolve.resolvePrefixCacheWith(&config, resolve_env);
     report.max_concurrent = @max(1, config.max_concurrent);
 

@@ -154,6 +154,11 @@ inline int sushi_qsa_pos(const device int* blk,int vi,int sel_len,int tail_start
   const int b=vi/ratio;
   return vi<sel_len ? blk[b]*ratio+vi-b*ratio : tail_start+vi-sel_len;
 }
+#ifdef QSA_SLAB
+inline ulong sushi_qsa_slab_blk_base(int phys_blk,int page_bytes,int blk_bytes) {
+  return ulong(uint(phys_blk)>>4)*ulong(page_bytes)+ulong(uint(phys_blk)&0xFu)*ulong(blk_bytes);
+}
+#endif
 struct QsaMax { template<typename T> static T apply(T a,T b) { return metal::max(a,b); } };
 struct QsaSum { template<typename T> static T apply(T a,T b) { return a+b; } };
 struct QsaMul { template<typename T> static T apply(T a,T b) { return a*b; } };
@@ -165,4 +170,9 @@ using namespace metal;
 #define UNROLL _Pragma("clang loop unroll(full)")
 constant int PV_TERMS = 2;
 using PT = half;
+#ifdef QSA_SLAB
+inline ulong sushi_qsa_slab_blk_base(int phys_blk,int page_bytes,int blk_bytes) {
+  return ulong(uint(phys_blk)>>4)*ulong(page_bytes)+ulong(uint(phys_blk)&0xFu)*ulong(blk_bytes);
+}
+#endif
 #endif

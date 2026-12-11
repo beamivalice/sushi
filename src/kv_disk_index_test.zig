@@ -3472,3 +3472,365 @@ test "DiskTier: cutEntryTo clamps kv_len to persisted chunks on partial entry" {
     try testing.expectEqual(max_persisted_kv, tier.entries.items[0].kv_len);
     try testing.expectEqual(@as(usize, 200), tier.entries.items[0].tokens.len);
 }
+
+// ── Page-offload sidecar (`<root>/kvp/`): budget, O_NOFOLLOW, reader refcounts, adopt-by-rename, cut, startup GC ──
+
+const kv_store = @import("kv_offload/store.zig");
+const kvp_governor = @import("ssd_io_governor.zig");
+
+const kvp_page: u32 = 4096;
+
+fn kvpToks(base_tok: u32) [200]u32 {
+    var t: [200]u32 = undefined;
+    for (&t, 0..) |*x, i| x.* = base_tok + @as(u32, @intCast(i));
+    return t;
+}
+
+/// A synthetic plain entry (two chunks) with distinct tokens; returns its id.
+fn kvpAddEntry(tier: *DiskTier, id: u64) !u64 {
+    const toks = kvpToks(@as(u32, @intCast(id)) * 1000);
+    const chunk: [4096]u8 = @splat(0x11);
+    _ = try addPlainAccountingEntry(tier, id, &toks, &chunk, 2, &.{}, &.{});
+    return id;
+}
+
+/// Seals `pages` pages of one layer as entry `entry_id`'s sidecar through the offload store, optionally chained on `base_id`.
+fn kvpSeal(tier: *DiskTier, entry_id: u64, base_id: ?u64, base_pages: u32, pages: u32) !void {
+    var gov: kvp_governor.Governor = .{};
+    var st = try kv_store.Store.open(testing.allocator, tier.root, .{ .page_bytes = kvp_page, .layers = 1, .max_pages = 64, .gov = &gov });
+    defer st.close();
+    var base: ?*kv_store.Base = null;
+    if (base_id) |b| base = try st.openBase(b);
+    const d = try st.createDelta(0, @intCast(entry_id), base, if (base_id != null) base_pages else 0);
+    defer d.destroy();
+    var buf: [kvp_page]u8 = undefined;
+    for (0..pages) |i| {
+        @memset(&buf, @truncate(entry_id *% 31 +% i));
+        var crc: [1]u32 = undefined;
+        const r = try d.appendPages(&[_][]const u8{&buf}, &crc, true);
+        d.commit(0, base_pages + @as(u32, @intCast(i)), r.first_file_idx, crc[0]);
+    }
+    _ = try d.seal(entry_id);
+}
+
+fn kvpFileExists(tier: *DiskTier, name: []const u8) bool {
+    var pb: [std.fs.max_path_bytes:0]u8 = undefined;
+    const p = std.fmt.bufPrintSentinel(&pb, "{s}/kvp/{s}", .{ tier.root, name }, 0) catch return false;
+    const fd = std.c.open(p.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    if (fd < 0) return false;
+    _ = std.c.close(fd);
+    return true;
+}
+
+fn kvpEntryHas(tier: *DiskTier, id: u64) bool {
+    for (tier.entries.items) |e| if (e.id == id) return e.kvp_bytes > 0;
+    return false;
+}
+
+fn kvpInode(tier: *DiskTier, name: []const u8) ?u64 {
+    var pb: [std.fs.max_path_bytes:0]u8 = undefined;
+    const p = std.fmt.bufPrintSentinel(&pb, "{s}/kvp/{s}", .{ tier.root, name }, 0) catch return null;
+    var st: std.c.Stat = undefined;
+    if (std.c.stat(p.ptr, &st) != 0) return null;
+    return @intCast(st.ino);
+}
+
+test "DiskTier kvp: budgetBytes counts the sidecar on both sides of the @min, so the cap evicts for it alone" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-kvp-budget", 0, 128);
+    defer tier.deinit();
+    const a = try kvpAddEntry(&tier, 1);
+    const b = try kvpAddEntry(&tier, 2);
+    try kvpSeal(&tier, a, null, 0, 40);
+    try kvpSeal(&tier, b, null, 0, 40);
+    try tier.adoptSealedKvp(a, null, 0, 0);
+    try tier.adoptSealedKvp(b, null, 0, 0);
+    try testing.expect(tier.kvp_live_bytes > 2 * 40 * kvp_page);
+    // The sidecar is on the bill in full: not clamped away by `on_volume` (which only sees the packs). What is left
+    // over is the entries' own bytes, which the sidecars' manifests grew by a few hundred.
+    const plain = tier.budgetBytes() - tier.kvp_live_bytes;
+    try testing.expect(plain < 40 * 1024);
+    try testing.expectEqual(tier.fs.heldBytes() + tier.kvp_live_bytes, tier.diskBytes());
+    const each = tier.kvp_live_bytes / 2;
+    // A cap that fits the plain bytes and one sidecar, not two: exactly the older entry goes, with its files.
+    tier.max_bytes = plain + each + each / 2;
+    tier.enforceBudget();
+    try testing.expectEqual(@as(usize, 1), tier.entryCount());
+    try testing.expectEqual(b, tier.entries.items[0].id);
+    try testing.expectEqual(each, tier.kvp_live_bytes);
+    try testing.expect(!kvpFileExists(&tier, "e1.kvp") and !kvpFileExists(&tier, "e1.kvi"));
+    try testing.expect(kvpFileExists(&tier, "e2.kvp") and kvpFileExists(&tier, "e2.kvi"));
+    try testing.expect(tier.budgetBytes() <= tier.max_bytes);
+}
+
+test "DiskTier kvp: a planted symlink anywhere under kvp/ is refused, never followed" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-kvp-nofollow", 0, 128);
+    defer tier.deinit();
+    const a = try kvpAddEntry(&tier, 1);
+    try kvpSeal(&tier, a, null, 0, 4);
+    // e1.kvp swapped for a symlink to a perfectly good sealed pair elsewhere in the directory.
+    var rn: [std.fs.max_path_bytes:0]u8 = undefined;
+    var rn2: [std.fs.max_path_bytes:0]u8 = undefined;
+    const real = try std.fmt.bufPrintSentinel(&rn, "{s}/kvp/e1.kvp", .{tier.root}, 0);
+    const moved = try std.fmt.bufPrintSentinel(&rn2, "{s}/kvp/real_copy", .{tier.root}, 0);
+    try testing.expectEqual(@as(c_int, 0), std.c.rename(real.ptr, moved.ptr));
+    try testing.expectEqual(@as(c_int, 0), std.c.symlink(moved.ptr, real.ptr));
+    try testing.expectError(error.SymlinkRejected, tier.adoptSealedKvp(a, null, 0, 0));
+    try testing.expectEqual(@as(u64, 0), tier.kvp_live_bytes);
+    try testing.expectEqual(@as(u64, 0), tier.entries.items[0].kvp_bytes);
+    // A live-file name that is a link is refused for the rename adoption too.
+    try testing.expectEqual(@as(c_int, 0), std.c.unlink(real.ptr));
+    try testing.expectEqual(@as(c_int, 0), std.c.rename(moved.ptr, real.ptr));
+    var lk: [std.fs.max_path_bytes:0]u8 = undefined;
+    const live = try std.fmt.bufPrintSentinel(&lk, "{s}/kvp/live_r1_g1.kvp", .{tier.root}, 0);
+    try testing.expectEqual(@as(c_int, 0), std.c.symlink(real.ptr, live.ptr));
+    try testing.expectError(error.SymlinkRejected, tier.adoptSealedKvp(a, "live_r1_g1.kvp", 0, 0));
+    // A name that is not a live page file never reaches rename.
+    try testing.expectError(error.InvalidArgument, tier.adoptSealedKvp(a, "../e1.kvp", 0, 0));
+    try testing.expectError(error.InvalidArgument, tier.adoptSealedKvp(a, "e1.kvp", 0, 0));
+    // The whole directory a link: every operation is refused.
+    var kd: [std.fs.max_path_bytes:0]u8 = undefined;
+    var kd2: [std.fs.max_path_bytes:0]u8 = undefined;
+    const kvp_dir = try std.fmt.bufPrintSentinel(&kd, "{s}/kvp", .{tier.root}, 0);
+    const kvp_away = try std.fmt.bufPrintSentinel(&kd2, "{s}/kvp_away", .{tier.root}, 0);
+    try testing.expectEqual(@as(c_int, 0), std.c.unlink(live.ptr));
+    try testing.expectEqual(@as(c_int, 0), std.c.rename(kvp_dir.ptr, kvp_away.ptr));
+    try testing.expectEqual(@as(c_int, 0), std.c.symlink(kvp_away.ptr, kvp_dir.ptr));
+    try testing.expectError(error.SymlinkRejected, tier.adoptSealedKvp(a, null, 0, 0));
+    try testing.expectError(error.KvpEntryNotFound, tier.openKvpBase(a));
+    try testing.expectEqual(@as(c_int, 0), std.c.unlink(kvp_dir.ptr));
+    try testing.expectEqual(@as(c_int, 0), std.c.rename(kvp_away.ptr, kvp_dir.ptr));
+    // And with the real directory back the same adopt now works.
+    try tier.adoptSealedKvp(a, null, 0, 0);
+    try testing.expect(tier.kvp_live_bytes > 0);
+}
+
+test "DiskTier kvp: c > 1 readers hold entries against the budget until every one unpins, then it evicts cleanly" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-kvp-readers", 0, 128);
+    defer tier.deinit();
+    for ([_]u64{ 1, 2, 3, 4 }) |id| {
+        _ = try kvpAddEntry(&tier, id);
+        try kvpSeal(&tier, id, null, 0, 8);
+        try tier.adoptSealedKvp(id, null, 0, 0);
+    }
+    // Readers: e1 twice (two requests restoring the same entry), e2 once, on handles with open files.
+    var r1a = try tier.openKvpBase(1);
+    var r1b = try tier.openKvpBase(1);
+    var r2 = try tier.openKvpBase(2);
+    try testing.expect(r1a.kvp_fd >= 0 and r1a.kvi_fd >= 0 and r1a.kvp_bytes > 0);
+    try testing.expect(tier.isKvpPinned(1) and tier.isKvpPinned(2) and !tier.isKvpPinned(3));
+    try testing.expectError(error.KvpEntryNotFound, tier.openKvpBase(99));
+    // The cap fits the newest entry's sidecar and no more: e3 (unpinned, not newest) goes at once; pinned e1/e2 stay.
+    tier.max_bytes = (tier.budgetBytes() - tier.kvp_live_bytes) + tier.kvp_live_bytes / 4;
+    tier.enforceBudget();
+    try testing.expect(!kvpEntryHas(&tier, 3));
+    try testing.expect(kvpEntryHas(&tier, 1) and kvpEntryHas(&tier, 2) and kvpEntryHas(&tier, 4));
+    try testing.expect(tier.budget_deferred);
+    try testing.expect(kvpFileExists(&tier, "e1.kvp") and kvpFileExists(&tier, "e2.kvp") and !kvpFileExists(&tier, "e3.kvp"));
+    // A clear's guard sees live readers.
+    try testing.expect(tier.kvpAnyPinned());
+    // One of e1's two readers leaves: still held.
+    tier.closeKvpBase(&r1a);
+    tier.enforceBudget();
+    try testing.expect(kvpEntryHas(&tier, 1));
+    // e2's only reader leaves: the deferred cap applies at once and e2 goes.
+    tier.closeKvpBase(&r2);
+    try testing.expect(!kvpEntryHas(&tier, 2));
+    try testing.expect(!kvpFileExists(&tier, "e2.kvp"));
+    try testing.expect(kvpEntryHas(&tier, 1));
+    // The last reader of e1 leaves: e1 goes; only the newest entry remains.
+    tier.closeKvpBase(&r1b);
+    try testing.expect(!tier.kvpAnyPinned());
+    try testing.expect(!kvpEntryHas(&tier, 1));
+    try testing.expect(!kvpFileExists(&tier, "e1.kvp"));
+    try testing.expectEqual(@as(usize, 1), tier.entryCount());
+    try testing.expect(kvpEntryHas(&tier, 4));
+    try testing.expectEqual(tier.entries.items[0].kvp_bytes, tier.kvp_live_bytes);
+}
+
+test "DiskTier kvp: a sidecar another entry chains on is never evicted before the entry on top of it" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-kvp-chain", 0, 128);
+    defer tier.deinit();
+    _ = try kvpAddEntry(&tier, 1);
+    try kvpSeal(&tier, 1, null, 0, 8);
+    try tier.adoptSealedKvp(1, null, 0, 0);
+    _ = try kvpAddEntry(&tier, 2);
+    try kvpSeal(&tier, 2, 1, 8, 4); // e2 reads e1's first 8 pages in place
+    try tier.adoptSealedKvp(2, null, 0, 0);
+    try testing.expectEqual(@as(u64, 1), tier.entries.items[1].kvp_base);
+    _ = try kvpAddEntry(&tier, 3);
+    try kvpSeal(&tier, 3, null, 0, 4);
+    try tier.adoptSealedKvp(3, null, 0, 0);
+    // e1 is the oldest, but e2 chains on it: the victim is e2 (older than newest e3), never e1.
+    const victim = tier.evictionVictim(1 << 30).?;
+    try testing.expectEqual(@as(u64, 2), tier.entries.items[victim].id);
+    tier.removeAt(victim);
+    try testing.expect(!kvpFileExists(&tier, "e2.kvp"));
+    // With the dependent gone, the base is free to go too.
+    const next = tier.evictionVictim(1 << 30).?;
+    try testing.expectEqual(@as(u64, 1), tier.entries.items[next].id);
+    tier.removeAt(next);
+    try testing.expectEqual(@as(usize, 1), tier.entryCount());
+    try testing.expectEqual(@as(u64, 3), tier.entries.items[0].id);
+    try testing.expectEqual(tier.entries.items[0].kvp_bytes, tier.kvp_live_bytes);
+}
+
+test "DiskTier kvp: adopt promotes a live page file by rename (same inode, no copy) and bills it; adopting an unknown entry or a wrong size is refused" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-kvp-adopt", 0, 128);
+    defer tier.deinit();
+    const id = try kvpAddEntry(&tier, 7);
+    // Seal under a scratch id, then dress the pair as a finished live file + final index.
+    try kvpSeal(&tier, 900, null, 0, 6);
+    var from: [std.fs.max_path_bytes:0]u8 = undefined;
+    var to: [std.fs.max_path_bytes:0]u8 = undefined;
+    const sealed = try std.fmt.bufPrintSentinel(&from, "{s}/kvp/e900.kvp", .{tier.root}, 0);
+    const live = try std.fmt.bufPrintSentinel(&to, "{s}/kvp/live_r2_g3.kvp", .{tier.root}, 0);
+    try testing.expectEqual(@as(c_int, 0), std.c.rename(sealed.ptr, live.ptr));
+    var f2: [std.fs.max_path_bytes:0]u8 = undefined;
+    var t2: [std.fs.max_path_bytes:0]u8 = undefined;
+    const kvi_from = try std.fmt.bufPrintSentinel(&f2, "{s}/kvp/e900.kvi", .{tier.root}, 0);
+    const kvi_to = try std.fmt.bufPrintSentinel(&t2, "{s}/kvp/e7.kvi", .{tier.root}, 0);
+    try testing.expectEqual(@as(c_int, 0), std.c.rename(kvi_from.ptr, kvi_to.ptr));
+    const inode = kvpInode(&tier, "live_r2_g3.kvp").?;
+    try testing.expectError(error.KvpEntryNotFound, tier.adoptSealedKvp(12345, "live_r2_g3.kvp", 0, 0));
+    try testing.expect(kvpFileExists(&tier, "live_r2_g3.kvp")); // the refused adopt moved nothing
+    try testing.expectError(error.KvpSizeMismatch, tier.adoptSealedKvp(id, "live_r2_g3.kvp", 0, 12345));
+    try testing.expectEqual(@as(u64, 0), tier.kvp_live_bytes);
+    try tier.adoptSealedKvp(id, "live_r2_g3.kvp", 0, 0);
+    try testing.expect(!kvpFileExists(&tier, "live_r2_g3.kvp"));
+    try testing.expectEqual(inode, kvpInode(&tier, "e7.kvp").?); // renamed, not copied
+    const e = tier.entries.items[0];
+    try testing.expect(e.kvp_bytes > 6 * kvp_page);
+    try testing.expectEqual(e.kvp_bytes, tier.kvp_live_bytes);
+    // Re-adopting the same entry replaces, never double-bills.
+    try tier.adoptSealedKvp(id, null, 0, 0);
+    try testing.expectEqual(e.kvp_bytes, tier.kvp_live_bytes);
+    // A reader opens the adopted pair.
+    var h = try tier.openKvpBase(id);
+    defer tier.closeKvpBase(&h);
+    try testing.expectEqual(e.kvp_bytes, h.kvp_bytes + h.kvi_bytes);
+}
+
+test "DiskTier kvp: cutEntryTo drops the sole survivor's sidecar and the manifest forgets it" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+    {
+        var tier = try DiskTier.init(testing.allocator, io, base, "fp-kvp-cut", 0, 128);
+        defer tier.deinit();
+        const id = try kvpAddEntry(&tier, 1);
+        try kvpSeal(&tier, id, null, 0, 6);
+        try tier.adoptSealedKvp(id, null, 0, 0);
+        try testing.expect(tier.kvp_live_bytes > 0);
+        tier.cutEntryTo(0, 128);
+        try testing.expectEqual(@as(u64, 0), tier.kvp_live_bytes);
+        try testing.expectEqual(@as(u64, 0), tier.entries.items[0].kvp_bytes);
+        try testing.expect(!kvpFileExists(&tier, "e1.kvp") and !kvpFileExists(&tier, "e1.kvi"));
+    }
+    var again = try DiskTier.init(testing.allocator, io, base, "fp-kvp-cut", 0, 128);
+    defer again.deinit();
+    try testing.expectEqual(@as(usize, 1), again.entryCount());
+    try testing.expectEqual(@as(u64, 0), again.entries.items[0].kvp_bytes);
+    try testing.expectEqual(@as(u64, 0), again.kvp_live_bytes);
+}
+
+test "DiskTier kvp: startup keeps good sidecars, forgets torn or dangling ones, and sweeps dead live files and strays" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+    var sum: u64 = 0;
+    {
+        var tier = try DiskTier.init(testing.allocator, io, base, "fp-kvp-boot", 0, 128);
+        defer tier.deinit();
+        _ = try kvpAddEntry(&tier, 1);
+        try kvpSeal(&tier, 1, null, 0, 8);
+        try tier.adoptSealedKvp(1, null, 0, 0);
+        _ = try kvpAddEntry(&tier, 2);
+        try kvpSeal(&tier, 2, 1, 8, 4);
+        try tier.adoptSealedKvp(2, null, 0, 0);
+        sum = tier.kvp_live_bytes;
+        // Leftovers a crash leaves: a dead request's live file, a temp, a kvi alone, a kvp alone.
+        inline for (.{ "live_r5_g9.kvp", "e9.kvi.tmp", "e500.kvi", "e600.kvp" }) |n| {
+            var pb: [std.fs.max_path_bytes:0]u8 = undefined;
+            const p = try std.fmt.bufPrintSentinel(&pb, "{s}/kvp/{s}", .{ tier.root, n }, 0);
+            const fd = std.c.open(p.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true }, @as(std.c.mode_t, 0o600));
+            try testing.expect(fd >= 0);
+            _ = std.c.close(fd);
+        }
+    }
+    {
+        var tier = try DiskTier.init(testing.allocator, io, base, "fp-kvp-boot", 0, 128);
+        defer tier.deinit();
+        try testing.expectEqual(@as(usize, 2), tier.entryCount());
+        try testing.expectEqual(sum, tier.kvp_live_bytes);
+        try testing.expect(kvpEntryHas(&tier, 1) and kvpEntryHas(&tier, 2));
+        try testing.expectEqual(@as(u64, 1), tier.entries.items[1].kvp_base);
+        inline for (.{ "live_r5_g9.kvp", "e9.kvi.tmp", "e500.kvi", "e600.kvp" }) |n| try testing.expect(!kvpFileExists(&tier, n));
+        try testing.expect(kvpFileExists(&tier, "e1.kvp") and kvpFileExists(&tier, "e2.kvi"));
+        // Tear the base: truncate e1.kvp.
+        var pb: [std.fs.max_path_bytes:0]u8 = undefined;
+        const p = try std.fmt.bufPrintSentinel(&pb, "{s}/kvp/e1.kvp", .{tier.root}, 0);
+        const fd = std.c.open(p.ptr, .{ .ACCMODE = .RDWR }, @as(std.c.mode_t, 0));
+        try testing.expect(fd >= 0);
+        try testing.expectEqual(@as(c_int, 0), std.c.ftruncate(fd, 100));
+        _ = std.c.close(fd);
+    }
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-kvp-boot", 0, 128);
+    defer tier.deinit();
+    // e1's sidecar is torn, so e2 (which chains on it) is no better: both entries survive, neither keeps a sidecar.
+    try testing.expectEqual(@as(usize, 2), tier.entryCount());
+    try testing.expect(!kvpEntryHas(&tier, 1) and !kvpEntryHas(&tier, 2));
+    try testing.expectEqual(@as(u64, 0), tier.kvp_live_bytes);
+    try testing.expect(!kvpFileExists(&tier, "e1.kvp") and !kvpFileExists(&tier, "e2.kvp") and !kvpFileExists(&tier, "e2.kvi"));
+}
+
+test "DiskTier kvp: invalidateAll deletes every sidecar and zeroes the bill" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-kvp-clear", 0, 128);
+    defer tier.deinit();
+    for ([_]u64{ 1, 2 }) |id| {
+        _ = try kvpAddEntry(&tier, id);
+        try kvpSeal(&tier, id, null, 0, 4);
+        try tier.adoptSealedKvp(id, null, 0, 0);
+    }
+    var h = try tier.openKvpBase(1);
+    try testing.expect(tier.kvpAnyPinned()); // what `runClear` consults before it calls this
+    tier.closeKvpBase(&h);
+    try testing.expect(!tier.kvpAnyPinned());
+    tier.invalidateAll();
+    try testing.expectEqual(@as(u64, 0), tier.kvp_live_bytes);
+    try testing.expectEqual(@as(usize, 0), tier.entryCount());
+    try testing.expect(!kvpFileExists(&tier, "e1.kvp") and !kvpFileExists(&tier, "e2.kvi"));
+}

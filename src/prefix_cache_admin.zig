@@ -58,6 +58,11 @@ fn scanRoot(allocator: std.mem.Allocator, io: std.Io, root_abs: []const u8, seen
                 out.newest_ns = @max(out.newest_ns, meta.mtime.nanoseconds);
             },
             'p' => scanRoot(allocator, io, sub, seen, out),
+            // The page-offload sidecar (`kvp/e<id>.kvp` + `.kvi`): plain files on the same volume the cap is measured
+            // on. Not entries (the index names those), but bytes: a clear frees them and the listing reports them.
+            'k' => if (std.mem.eql(u8, dent.name, "kvp")) {
+                out.bytes +|= disk_placement.dirBytes(io, sub, seen);
+            },
             else => {},
         }
     }
@@ -227,6 +232,11 @@ pub fn runClear(io: std.Io, req: *ClearRequest) void {
         return;
     }
     if (entry.refcount.load(.acquire) > 0) {
+        req.outcome = .busy;
+        return;
+    }
+    // A restore reading a page sidecar in place holds its entry: the clear waits for every such reader, however many.
+    if (d.kvpAnyPinned()) {
         req.outcome = .busy;
         return;
     }
@@ -930,4 +940,90 @@ test "prefix_cache_admin: a clear drops the tier's held restore points, which ar
     try testing.expectEqual(@as(u64, 0), l.of(.parked));
     try testing.expectEqual(@as(u64, 0), d.held_bytes);
     try testing.expectEqual(@as(usize, 0), d.held.items.len);
+}
+
+test "prefix_cache_admin: a clear waits for every reader of a page sidecar, the listing counts its bytes, and the clear then deletes it" {
+    try @import("mlx.zig").requireGpu();
+    const io = testing.io;
+    const a = testing.allocator;
+    const kv_disk_cache = @import("kv_disk_cache.zig");
+    const KVCache = @import("kv_cache.zig").KVCache;
+    const ledger = @import("billing/ledger.zig");
+    const kv_store = @import("kv_offload/store.zig");
+    const governor = @import("ssd_io_governor.zig");
+    const s = @import("mlx.zig").gpuStream();
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var pbuf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &pbuf);
+
+    const reg = try model_registry_mod.ModelRegistry.init(a, io, null, 3, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("admin-kvp", base, 1);
+    entry.state = .ready;
+    var l: ledger.Ledger = .{};
+    l.setBudget(1 << 30);
+    var cfg: @import("model.zig").ModelConfig = .{};
+    cfg.static_ledger = &l;
+    entry.config = &cfg;
+    defer {
+        if (entry.prefix_cache) |*hc| hc.deinit();
+        entry.prefix_cache = null;
+        entry.config = null;
+        entry.state = .unloaded;
+    }
+    entry.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(a, 4, 0);
+    entry.prefix_cache.?.disk = try kv_disk_cache.DiskTier.init(a, io, base, "00000000000000c1", 1 << 30, 128);
+    const hc = &entry.prefix_cache.?;
+    const d = &hc.disk.?;
+
+    var tokens: [600]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
+    var cache = try KVCache.init(a, 1);
+    defer cache.deinit();
+    try prefix_cache_mod.testFillCache(&cache, s, 1, 600);
+    _ = try hc.commit(&cache, &tokens, false);
+    hc.flushPendingDisk(s);
+    try testing.expectEqual(@as(usize, 1), d.entryCount());
+    const id = d.entries.items[0].id;
+    const plain = scanNamespace(a, io, base, 0xc1).bytes;
+
+    // The offload engine seals a 12-page sidecar for it; the tier adopts it.
+    {
+        var gov: governor.Governor = .{};
+        var st = try kv_store.Store.open(a, d.root, .{ .page_bytes = 4096, .layers = 1, .max_pages = 32, .gov = &gov });
+        defer st.close();
+        const delta = try st.createDelta(0, 1, null, 0);
+        defer delta.destroy();
+        var page: [4096]u8 = @splat(0x3C);
+        for (0..12) |p| {
+            var crc: [1]u32 = undefined;
+            const w = try delta.appendPages(&[_][]const u8{&page}, &crc, true);
+            delta.commit(0, @intCast(p), w.first_file_idx, crc[0]);
+        }
+        _ = try delta.seal(id);
+    }
+    try d.adoptSealedKvp(id, null, 0, 0);
+    const with_kvp = scanNamespace(a, io, base, 0xc1).bytes;
+    try testing.expect(with_kvp >= plain + 12 * 4096); // the listing counts the sidecar
+
+    var r1 = try d.openKvpBase(id);
+    var r2 = try d.openKvpBase(id);
+    var req: ClearRequest = .{ .entry = entry, .action = .clear };
+    runClear(io, &req);
+    try testing.expectEqual(ClearOutcome.busy, req.outcome);
+    try testing.expectEqual(@as(usize, 1), d.entryCount());
+    d.closeKvpBase(&r1);
+    req = .{ .entry = entry, .action = .clear };
+    runClear(io, &req); // one reader is still in
+    try testing.expectEqual(ClearOutcome.busy, req.outcome);
+    d.closeKvpBase(&r2);
+    req = .{ .entry = entry, .action = .clear };
+    runClear(io, &req);
+    try testing.expectEqual(ClearOutcome.cleared, req.outcome);
+    try testing.expectEqual(@as(usize, 0), d.entryCount());
+    try testing.expectEqual(@as(u64, 0), d.kvp_live_bytes);
+    try testing.expect(req.freed_bytes >= 12 * 4096);
+    try testing.expectEqual(@as(u64, 0), scanNamespace(a, io, base, 0xc1).bytes);
 }

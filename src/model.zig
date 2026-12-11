@@ -613,6 +613,12 @@ pub const ModelConfig = struct {
     /// The ledger of a load on the static bill that plans (`static_bill`, docs/bill_redesign.md part 9): its budget,
     /// its model bill and its requests' lines. Null for every other load: its bills are read from the allocators.
     static_ledger: ?*@import("billing/ledger.zig").Ledger = null,
+    /// SSD KV-offload decision of this load (`--kv-offload`, resolved by the arch's load plan): when true the arch's
+    /// closed-form `ledgerTerms` drop the offloaded layers' RAM KV rows (they live in the slab pool, billed on the
+    /// ledger's `kv_slab` line). Pure data, so offline `memory-bill` and a live load price the same plan.
+    kv_offload_active: bool = false,
+    /// Bytes of the slab pool the load plan reserved for offload (0 when off); the `kv_slab` ledger line commits it.
+    kv_offload_slab_bytes: u64 = 0,
 
     // Stop tokens (populated from config.json)
     eos_token_ids: [8]u32 = @splat(0),

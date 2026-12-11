@@ -13,6 +13,7 @@ const disk_placement = @import("disk_placement.zig");
 const disk_format = @import("disk_format.zig");
 const kv_disk_fs = @import("kv_disk_fs.zig");
 const types = @import("kv_disk_types.zig");
+const kv_store = @import("kv_offload/store.zig");
 
 const IndexEntry = types.IndexEntry;
 const HeldPoint = types.HeldPoint;
@@ -43,6 +44,101 @@ fn shouldWarnFailure(count: u64) bool {
     if (count <= 1024) return (count & (count - 1)) == 0;
     return count % 1024 == 0;
 }
+
+/// Readers of sealed page-offload sidecars, by entry id: a restore pins the entry it reads in place for as long as
+/// its request lives, so the byte budget, `/v1/cache/clear` and a cut leave those files alone. A table, not a single
+/// `restoring` key: `c > 1` requests restore from the same or different entries at once. Thread-safe: a reader may
+/// unpin from a different thread than the one that evicts.
+pub const KvpPins = struct {
+    pub const capacity = 64;
+    mu: std.Io.Mutex = .init,
+    ids: [capacity]u64 = @splat(0),
+    counts: [capacity]u32 = @splat(0),
+    used: usize = 0,
+
+    fn io() std.Io {
+        return std.Io.Threaded.global_single_threaded.io();
+    }
+
+    pub fn pin(self: *KvpPins, id: u64) error{TooManyKvpReaders}!void {
+        self.mu.lockUncancelable(io());
+        defer self.mu.unlock(io());
+        for (self.ids[0..self.used], self.counts[0..self.used]) |slot, *n| {
+            if (slot == id) {
+                n.* += 1;
+                return;
+            }
+        }
+        if (self.used == capacity) return error.TooManyKvpReaders;
+        self.ids[self.used] = id;
+        self.counts[self.used] = 1;
+        self.used += 1;
+    }
+
+    /// Releases one reader of `id`; true when that was the last.
+    pub fn unpin(self: *KvpPins, id: u64) bool {
+        self.mu.lockUncancelable(io());
+        defer self.mu.unlock(io());
+        for (self.ids[0..self.used], 0..) |slot, i| {
+            if (slot != id) continue;
+            std.debug.assert(self.counts[i] > 0);
+            self.counts[i] -= 1;
+            if (self.counts[i] != 0) return false;
+            self.used -= 1;
+            self.ids[i] = self.ids[self.used];
+            self.counts[i] = self.counts[self.used];
+            return true;
+        }
+        return false;
+    }
+
+    pub fn count(self: *KvpPins, id: u64) u32 {
+        self.mu.lockUncancelable(io());
+        defer self.mu.unlock(io());
+        for (self.ids[0..self.used], self.counts[0..self.used]) |slot, n| if (slot == id) return n;
+        return 0;
+    }
+
+    pub fn any(self: *KvpPins) bool {
+        self.mu.lockUncancelable(io());
+        defer self.mu.unlock(io());
+        return self.used != 0;
+    }
+
+    /// The pinned ids, copied out (the table moves under other threads).
+    pub fn snapshot(self: *KvpPins, out: *[capacity]u64) []const u64 {
+        self.mu.lockUncancelable(io());
+        defer self.mu.unlock(io());
+        @memcpy(out[0..self.used], self.ids[0..self.used]);
+        return out[0..self.used];
+    }
+};
+
+/// Whether `items[idx]` may not be evicted for room: a reader holds its sidecar, or another entry's sidecar chains on it.
+pub fn kvpBlockedIn(items: []const IndexEntry, pinned: []const u64, idx: usize) bool {
+    const id = items[idx].id;
+    if (items[idx].kvp_bytes == 0) return false;
+    if (std.mem.indexOfScalar(u64, pinned, id) != null) return true;
+    for (items, 0..) |*o, i| {
+        if (i != idx and o.kvp_base == id and o.kvp_bytes > 0) return true;
+    }
+    return false;
+}
+
+/// A restore's read-only hold on an entry's sidecar: the pin plus both files open (`O_NOFOLLOW`, `F_NOCACHE=1`,
+/// `F_RDAHEAD=0`). Close it with `closeKvpBase` when the request ends.
+pub const KvpBase = struct {
+    entry_id: u64,
+    kvp_fd: c_int,
+    kvi_fd: c_int,
+    kvp_bytes: u64,
+    kvi_bytes: u64,
+    /// The sealed entry these pages chain on (0 = none): its pages are read through it.
+    base_entry_id: u64,
+    base_pages: u32,
+};
+
+pub const KvpError = error{ KvpEntryNotFound, KvpSizeMismatch, KvpBaseMissing, TooManyKvpReaders } || kv_store.Error;
 
 /// Stack-buffered path builder for one entry directory (`<root>/e<id>/...`).
 /// Formats `<root>/e<id>/` once into `buf` and writes only the filename tail in place,
@@ -285,7 +381,7 @@ pub fn heldIndexIn(held: []const HeldPoint, id: u64, pos: u32) ?usize {
 /// chunk file nobody else links (`nlink == 1`). The filesystem is the refcount. Reads only.
 pub fn bytesFreedByRemovingAt(fs: *const kv_disk_fs.Fs, root: []const u8, e: *const IndexEntry) u64 {
     var ep_opt: ?EntryPath = EntryPath.init(root, e.id) catch null;
-    var freed: u64 = @as(u64, e.tokens.len) * 4 + e.spec_bytes;
+    var freed: u64 = @as(u64, e.tokens.len) * 4 + e.spec_bytes + e.kvp_bytes;
     for ([_][]const SideSeg{ e.spec_segs, e.qsa_segs }, [_]u32{ e.spec_segs_inherited, e.qsa_segs_inherited }, "pq") |segs, inh, letter| {
         for (segs, 0..) |sg, j| {
             const st = if (ep_opt) |*ep| statIfPath(fs, ep.seg(letter, j)) else null;
@@ -337,7 +433,7 @@ pub fn bytesFreedByRemovingAt(fs: *const kv_disk_fs.Fs, root: []const u8, e: *co
 /// scan-order-dependent `e.bytes` can misclassify a linked donor.
 pub fn diskBytesFreedAndLogicalAt(fs: *const kv_disk_fs.Fs, root: []const u8, held: []const HeldPoint, e: *const IndexEntry) DiskSizeReport {
     var ep_opt: ?EntryPath = EntryPath.init(root, e.id) catch null;
-    const own_base: u64 = @as(u64, e.tokens.len) * 4 + e.spec_bytes;
+    const own_base: u64 = @as(u64, e.tokens.len) * 4 + e.spec_bytes + e.kvp_bytes;
     var freed: u64 = own_base;
     var logical: u64 = own_base;
     for ([_][]const SideSeg{ e.spec_segs, e.qsa_segs }, [_]u32{ e.spec_segs_inherited, e.qsa_segs_inherited }, "pq") |segs, inh, letter| {
@@ -425,6 +521,7 @@ pub fn evictionVictimIn(
     held: []const HeldPoint,
     restoring_id: ?u64,
     need: u64,
+    kvp_pinned: []const u64,
 ) ?usize {
     if (items.len < 2) return null;
     var newest: usize = 0;
@@ -437,6 +534,8 @@ pub fn evictionVictimIn(
     var oldest: ?usize = null;
     for (items, 0..) |*e, i| {
         if (i == newest or (restoring_id != null and restoring_id.? == e.id)) continue;
+        // A reader holds its page sidecar, or another sidecar chains on it: going would break a live restore.
+        if (kvpBlockedIn(items, kvp_pinned, i)) continue;
         if (oldest == null or e.last_used < items[oldest.?].last_used) oldest = i;
         const rep = diskBytesFreedAndLogicalAt(fs, root, held, e);
         if (rep.freed == 0) continue;
@@ -1306,6 +1405,8 @@ pub fn loadEntryAt(allocator: std.mem.Allocator, fs: *const kv_disk_fs.Fs, root:
             .qsa_segs = qsa_segs,
             .qsa_segs_inherited = qsa_segs_inherited,
             .rings = rings,
+            .kvp_bytes = if (man.kvp) |k| k.bytes else 0,
+            .kvp_base = if (man.kvp) |k| k.base else 0,
             .last_used = 0,
         },
         .mtime = stat.mtime_ns,
@@ -1406,6 +1507,8 @@ fn validateHooks(comptime DiskTier: type) void {
         "total_bytes",
         "counter",
         "fs",
+        "kvp_live_bytes",
+        "kvp_pins",
     };
     inline for (required_fields) |field| {
         if (!@hasField(DiskTier, field)) {
@@ -1574,6 +1677,187 @@ pub fn Ops(comptime DiskTier: type) type {
             disk_placement.sweepBase(self.allocator, self.io, base, self.root, self.max_bytes);
         }
 
+        // ── Page-offload sidecar (`<root>/kvp/`, see `kv_offload/store.zig`) ──
+
+        /// `<root>/kvp`, where the offload engine spills pages and sealed entries live.
+        pub fn kvpDirPath(self: *const DiskTier, buf: *[std.fs.max_path_bytes]u8) error{NameTooLong}![]const u8 {
+            return std.fmt.bufPrint(buf, "{s}/{s}", .{ self.root, kv_store.sub_dir_name }) catch error.NameTooLong;
+        }
+
+        fn kvpEntryIdx(self: *const DiskTier, id: u64) ?usize {
+            for (self.entries.items, 0..) |*e, i| if (e.id == id) return i;
+            return null;
+        }
+
+        fn kvpIsBase(self: *const DiskTier, id: u64) bool {
+            for (self.entries.items) |*o| if (o.kvp_base == id and o.kvp_bytes > 0) return true;
+            return false;
+        }
+
+        fn unlinkKvpFiles(self: *DiskTier, id: u64) void {
+            const fd = kv_store.openKvpDirFd(self.root, false) catch return;
+            defer _ = std.c.close(fd);
+            kv_store.unlinkEntry(fd, id);
+        }
+
+        /// Deletes `e`'s sidecar files and takes its bytes off the bill. Readers that already hold the files open keep
+        /// reading them (an unlinked file lives until its last descriptor closes).
+        pub fn dropKvpSidecar(self: *DiskTier, e: *IndexEntry) void {
+            if (e.kvp_bytes == 0 and e.kvp_base == 0) return;
+            unlinkKvpFiles(self, e.id);
+            self.kvp_live_bytes -|= e.kvp_bytes;
+            e.kvp_bytes = 0;
+            e.kvp_base = 0;
+        }
+
+        /// Holds entry `id`'s sidecar against eviction, a cut and `/v1/cache/clear` until `unpinKvpEntry`.
+        pub fn pinKvpEntry(self: *DiskTier, id: u64) KvpError!void {
+            const i = kvpEntryIdx(self, id) orelse return error.KvpEntryNotFound;
+            if (self.entries.items[i].kvp_bytes == 0) return error.KvpEntryNotFound;
+            try self.kvp_pins.pin(id);
+        }
+
+        /// Releases one reader. When the last one leaves and the cap was waiting on it, the budget applies now.
+        pub fn unpinKvpEntry(self: *DiskTier, id: u64) void {
+            _ = self.kvp_pins.unpin(id);
+            if (self.budget_deferred) enforceBudget(self);
+        }
+
+        pub fn isKvpPinned(self: *DiskTier, id: u64) bool {
+            return self.kvp_pins.count(id) > 0;
+        }
+
+        pub fn kvpAnyPinned(self: *DiskTier) bool {
+            return self.kvp_pins.any();
+        }
+
+        /// Pins entry `id` and opens its two files read-only (`O_NOFOLLOW`, `F_NOCACHE=1`, `F_RDAHEAD=0`).
+        pub fn openKvpBase(self: *DiskTier, id: u64) KvpError!KvpBase {
+            try pinKvpEntry(self, id);
+            errdefer unpinKvpEntry(self, id);
+            const dir_fd = try kv_store.openKvpDirFd(self.root, false);
+            defer _ = std.c.close(dir_fd);
+            const info = try kv_store.statSealed(dir_fd, id);
+            const fds = try kv_store.openEntryRO(dir_fd, id);
+            return .{
+                .entry_id = id,
+                .kvp_fd = fds.kvp_fd,
+                .kvi_fd = fds.kvi_fd,
+                .kvp_bytes = info.kvp_bytes,
+                .kvi_bytes = info.kvi_bytes,
+                .base_entry_id = info.base_entry_id,
+                .base_pages = info.base_pages,
+            };
+        }
+
+        pub fn closeKvpBase(self: *DiskTier, h: *KvpBase) void {
+            _ = std.c.close(h.kvp_fd);
+            _ = std.c.close(h.kvi_fd);
+            h.kvp_fd = -1;
+            h.kvi_fd = -1;
+            unpinKvpEntry(self, h.entry_id);
+        }
+
+        /// Registers a sealed page-offload entry with the tier's index and bill, without copying a byte. The offload
+        /// engine sealed it in `<root>/kvp/` (`e<id>.kvp` + `e<id>.kvi`); with `live_kvp_name` (a `live_r<slot>_g<gen>.kvp`
+        /// file name in that directory) the data file is first promoted to `e<id>.kvp` by `rename()`. Entry `entry_id`
+        /// must already be in the index (its tokens and restore points are committed the usual way). `kvp_bytes` and
+        /// `kvi_bytes` are the sizes the caller expects (0 = take what the files say); a file that disagrees is refused.
+        pub fn adoptSealedKvp(self: *DiskTier, entry_id: u64, live_kvp_name: ?[]const u8, kvi_bytes: u64, kvp_bytes: u64) KvpError!void {
+            const idx = kvpEntryIdx(self, entry_id) orelse return error.KvpEntryNotFound;
+            const dir_fd = try kv_store.openKvpDirFd(self.root, false);
+            defer _ = std.c.close(dir_fd);
+            if (live_kvp_name) |name| try kv_store.adoptLive(dir_fd, name, entry_id);
+            // A refusal below leaves the live file where it was.
+            errdefer if (live_kvp_name) |name| kv_store.restoreLive(dir_fd, name, entry_id);
+            const info = try kv_store.statSealed(dir_fd, entry_id);
+            if ((kvp_bytes != 0 and kvp_bytes != info.kvp_bytes) or (kvi_bytes != 0 and kvi_bytes != info.kvi_bytes)) return error.KvpSizeMismatch;
+            if (info.base_entry_id != 0) {
+                const bi = kvpEntryIdx(self, info.base_entry_id) orelse return error.KvpBaseMissing;
+                if (self.entries.items[bi].kvp_bytes == 0 or info.base_entry_id == entry_id) return error.KvpBaseMissing;
+            }
+            const e = &self.entries.items[idx];
+            self.kvp_live_bytes -|= e.kvp_bytes;
+            e.kvp_bytes = info.totalBytes();
+            e.kvp_base = info.base_entry_id;
+            self.kvp_live_bytes +|= e.kvp_bytes;
+            e.last_used = bump(self);
+            writeMeta(self, e.*) catch |err| {
+                e.meta_dirty = true;
+                log.warn("  [disk-cache] e{d}: the record of its page sidecar was not written ({s})\n", .{ entry_id, @errorName(err) });
+            };
+            if (self.max_bytes != 0 and budgetBytes(self) > self.max_bytes) enforceBudget(self);
+        }
+
+        /// Startup: the sidecar each manifest names must be there, whole, and chain on a surviving entry; one that is
+        /// not is forgotten (its files go with the sweep). The sweep then removes what no entry owns: a dead request's
+        /// `live_*.kvp`, temp files, and `e<id>.kvp`/`.kvi` halves or strays. Runs under the root lock, once.
+        fn kvpValidateAndSweep(self: *DiskTier) void {
+            var any = false;
+            for (self.entries.items) |*e| {
+                if (e.kvp_bytes != 0 or e.kvp_base != 0) any = true;
+            }
+            const dir_fd = kv_store.openKvpDirFd(self.root, false) catch |err| {
+                if (err == error.SymlinkRejected) log.warn("  [disk-cache] {s}/kvp is a symlink: ignored, page sidecars off\n", .{self.root});
+                for (self.entries.items) |*e| {
+                    e.kvp_bytes = 0;
+                    e.kvp_base = 0;
+                }
+                self.kvp_live_bytes = 0;
+                return;
+            };
+            defer _ = std.c.close(dir_fd);
+            if (any) {
+                for (self.entries.items) |*e| {
+                    if (e.kvp_bytes == 0) {
+                        e.kvp_base = 0;
+                        continue;
+                    }
+                    const info = kv_store.statSealed(dir_fd, e.id) catch |err| {
+                        log.info("  [disk-cache] e{d}: page sidecar unusable ({s}) — dropping it\n", .{ e.id, @errorName(err) });
+                        e.kvp_bytes = 0;
+                        e.kvp_base = 0;
+                        continue;
+                    };
+                    if (info.totalBytes() != e.kvp_bytes) {
+                        log.info("  [disk-cache] e{d}: page sidecar size mismatch — dropping it\n", .{e.id});
+                        e.kvp_bytes = 0;
+                        e.kvp_base = 0;
+                        continue;
+                    }
+                    e.kvp_base = info.base_entry_id;
+                }
+                // A chain is only as good as its base: drop sidecars until every link resolves.
+                var changed = true;
+                while (changed) {
+                    changed = false;
+                    for (self.entries.items) |*e| {
+                        if (e.kvp_bytes == 0 or e.kvp_base == 0) continue;
+                        const ok = if (kvpEntryIdx(self, e.kvp_base)) |bi| self.entries.items[bi].kvp_bytes != 0 else false;
+                        if (!ok) {
+                            log.info("  [disk-cache] e{d}: page sidecar chains on a missing e{d} — dropping it\n", .{ e.id, e.kvp_base });
+                            e.kvp_bytes = 0;
+                            e.kvp_base = 0;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            var live: u64 = 0;
+            var keep: std.ArrayList(u64) = .empty;
+            defer keep.deinit(self.allocator);
+            for (self.entries.items) |*e| {
+                if (e.kvp_bytes == 0) continue;
+                live +|= e.kvp_bytes;
+                keep.append(self.allocator, e.id) catch return;
+            }
+            self.kvp_live_bytes = live;
+            const stats = kv_store.gcDir(self.allocator, dir_fd, &.{}, keep.items) catch return;
+            if (stats.removed_tmp + stats.removed_live + stats.removed_orphan_entries > 0) {
+                log.info("  [disk-cache] swept page sidecar leftovers: {d} temp, {d} live, {d} orphaned entry files\n", .{ stats.removed_tmp, stats.removed_live, stats.removed_orphan_entries });
+            }
+        }
+
         /// A new entry's id, claimed by creating its `e<id>`: an existing directory is never adopted.
         pub fn claimEntryId(self: *DiskTier) !u64 {
             while (true) {
@@ -1606,11 +1890,13 @@ pub fn Ops(comptime DiskTier: type) type {
                     self.total_bytes -|= held_freed;
                     all_deleted = false;
                 }
+                dropKvpSidecar(self, e);
                 freeIndexEntryOwned(self, e);
             }
             while (self.held.items.len > 0) dropHeldAt(self, 0);
             self.entries.clearRetainingCapacity();
             if (all_deleted) self.total_bytes = 0;
+            self.kvp_live_bytes = 0;
             self.budget_deferred = false;
             // An empty layer keeps only its snapshot's state record, not the journal of every delete.
             self.fs.compact();
@@ -1650,6 +1936,7 @@ pub fn Ops(comptime DiskTier: type) type {
             } else {
                 self.total_bytes -|= held_freed;
             }
+            dropKvpSidecar(self, &e);
             freeIndexEntryOwned(self, &e);
         }
 
@@ -1663,8 +1950,9 @@ pub fn Ops(comptime DiskTier: type) type {
         /// (RAM-held points or fenced staged writes). Falls back to zero-alloc `bytesFreedByRemoving`
         /// if listing the directory fails.
         fn bytesFreedByRemovingWithOrphans(self: *const DiskTier, e: *const IndexEntry) u64 {
-            const ep_dir = EntryPath.init(self.root, e.id) catch return bytesFreedByRemoving(self, e);
-            const files = self.fs.list(self.allocator, ep_dir.dir()) catch return bytesFreedByRemoving(self, e);
+            // `total_bytes` never held the page sidecar (`kvp_live_bytes` does), so it is not part of this credit.
+            const ep_dir = EntryPath.init(self.root, e.id) catch return bytesFreedByRemoving(self, e) -| e.kvp_bytes;
+            const files = self.fs.list(self.allocator, ep_dir.dir()) catch return bytesFreedByRemoving(self, e) -| e.kvp_bytes;
             defer kv_disk_fs.Fs.freeEntries(self.allocator, files);
             var freed: u64 = 0;
             for (files) |f| {
@@ -1719,7 +2007,7 @@ pub fn Ops(comptime DiskTier: type) type {
         /// What the tier holds on the volume: its files' bytes, which on the content-addressed layer are the packs,
         /// journal and snapshot.
         pub fn diskBytes(self: *const DiskTier) u64 {
-            return self.fs.heldBytes();
+            return self.fs.heldBytes() +| self.kvp_live_bytes;
         }
 
         /// What the byte cap is measured against, the one reading every budget decision takes (`gcToBudget`,
@@ -1728,13 +2016,18 @@ pub fn Ops(comptime DiskTier: type) type {
         /// brief overlap while an in-flight write lands before `inflight_bytes` clears). A deleted file's unpunched pages
         /// are excluded so evictions immediately see room.
         pub fn budgetBytes(self: *const DiskTier) u64 {
-            const on_volume = self.fs.liveBytes();
-            const logical_disk = self.total_bytes -| heldListedBytesOf(self.entries.items, self.held.items);
+            // The page sidecars (`<root>/kvp/`) are plain files the content-addressed layer never sees: they count on
+            // both sides of the `@min`, or the volume side (`liveBytes`, packs only) would clamp them to nothing and
+            // the cap would never evict for them.
+            const on_volume = self.fs.liveBytes() +| self.kvp_live_bytes;
+            const logical_disk = (self.total_bytes -| heldListedBytesOf(self.entries.items, self.held.items)) +| self.kvp_live_bytes;
             return @min(logical_disk, on_volume +| if (self.writer) |w| w.pendingBytes() else 0);
         }
 
-        pub fn evictionVictim(self: *const DiskTier, need: u64) ?usize {
-            return evictionVictimIn(&self.fs, self.root, self.entries.items, self.held.items, if (self.restoring) |r| r.id else null, need);
+        pub fn evictionVictim(self: *DiskTier, need: u64) ?usize {
+            var pins: [KvpPins.capacity]u64 = undefined;
+            const pinned = self.kvp_pins.snapshot(&pins);
+            return evictionVictimIn(&self.fs, self.root, self.entries.items, self.held.items, if (self.restoring) |r| r.id else null, need, pinned);
         }
 
         /// The one owner of the byte cap, called wherever a budget is applied (scan, `refreshDiskBudget`,
@@ -1758,7 +2051,7 @@ pub fn Ops(comptime DiskTier: type) type {
                 return;
             }
             if (self.entries.items.len != 1) {
-                if (self.restoring != null) self.budget_deferred = true;
+                if (self.restoring != null or self.kvp_pins.any()) self.budget_deferred = true;
                 return;
             }
             const e = &self.entries.items[0];
@@ -1770,7 +2063,7 @@ pub fn Ops(comptime DiskTier: type) type {
                 return;
             }
             // A restore is reading it (`restoring`): `HotPrefixCache.finishRestore` re-applies the cap when it ends.
-            if (isRestoringEntry(self, e.id)) {
+            if (isRestoringEntry(self, e.id) or self.kvp_pins.count(e.id) > 0) {
                 self.budget_deferred = true;
                 return;
             }
@@ -1819,6 +2112,8 @@ pub fn Ops(comptime DiskTier: type) type {
             var ep = ep_dir;
             const tokens = self.allocator.dupe(u32, e.tokens[0..p]) catch return;
             if (self.writer) |w| w.fence(ep_dir.dirSlash());
+            // The sidecar holds pages for the whole record: a cut one keeps none (unless another sidecar chains on it).
+            if (!kvpIsBase(self, e.id)) dropKvpSidecar(self, e);
             // Compute kept row segments BEFORE shrinking `e.ssm_positions` so an entry whose checkpoints are all
             // dropped (`pos > p`) keeps 0 segments rather than falling back to `p / grown_span`.
             const keep_grown = keepGrownForCut(e, p);
@@ -2056,7 +2351,7 @@ pub fn Ops(comptime DiskTier: type) type {
             evictToBudgetMulti(self);
             if (budgetBytes(self) <= self.max_bytes) {
                 self.budget_deferred = false;
-            } else if (self.restoring != null) {
+            } else if (self.restoring != null or self.kvp_pins.any()) {
                 self.budget_deferred = true;
             }
         }
@@ -2144,6 +2439,7 @@ pub fn Ops(comptime DiskTier: type) type {
                 };
                 self.total_bytes += p.e.bytes;
             }
+            kvpValidateAndSweep(self);
             if (self.entries.items.len > 0) {
                 log.info("  [disk-cache] scanned {d} persisted entries ({d:.1} MB) at {s}\n", .{
                     self.entries.items.len,

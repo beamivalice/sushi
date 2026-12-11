@@ -38,6 +38,28 @@ pub const ExpertEngineOpts = struct {
     catalog: ?*const catalog_mod.CheckpointCatalog = null,
 };
 
+/// Opaque typed lifecycle slot for a model's `KvOffload` manager (symmetrical with `expert_stream`
+/// on `ModelHost`, zero arch imports, MLX-free).
+pub const KvOffloadHandle = struct {
+    ptr: *anyopaque,
+    deinit_fn: *const fn (ptr: *anyopaque, allocator: std.mem.Allocator) void,
+
+    pub fn from(comptime T: type, value: *T) KvOffloadHandle {
+        const Adapter = struct {
+            fn destroy(raw: *anyopaque, allocator: std.mem.Allocator) void {
+                const typed: *T = @ptrCast(@alignCast(raw));
+                typed.deinit();
+                allocator.destroy(typed);
+            }
+        };
+        return .{ .ptr = value, .deinit_fn = &Adapter.destroy };
+    }
+
+    pub fn as(self: KvOffloadHandle, comptime T: type) *T {
+        return @ptrCast(@alignCast(self.ptr));
+    }
+};
+
 /// Minimal typed host shell for arch-owned models: zero legacy trunk weights,
 /// scalar constants, RoPE tables, JIT closures, or `TrunkCells`.
 pub const ModelHost = struct {
@@ -52,6 +74,7 @@ pub const ModelHost = struct {
     allocator: std.mem.Allocator,
     suppress_mask: ?mlx.mlx_array = null,
     expert_stream: ?*expert_stream_mod.Engine = null,
+    kv_offload: ?KvOffloadHandle = null,
     imatrix: ?*imatrix_capture.Collector = null,
     spec: trunk_mod.SpecState = .{},
 
@@ -83,6 +106,7 @@ pub const ModelHost = struct {
             self.suppress_mask = null;
         }
         self.cache.deinit();
+        destroyKvOffload(self.allocator, &self.kv_offload);
         destroyExpertEngine(self.allocator, &self.expert_stream);
         _ = mlx.mlx_stream_free(self.s);
     }
@@ -162,6 +186,14 @@ pub fn warmupHost(xfm: *Trunk) !void {
 
     try xfm.resetCache();
     if (mlx.engine.isStream(xfm.s)) mlx.engine.trim() else _ = mlx.mlx_clear_cache();
+}
+
+/// Destroys a `KvOffloadHandle` lifecycle slot, nulling the pointer.
+pub fn destroyKvOffload(allocator: std.mem.Allocator, slot: *?KvOffloadHandle) void {
+    if (slot.*) |handle| {
+        slot.* = null;
+        handle.deinit_fn(handle.ptr, allocator);
+    }
 }
 
 /// Joins and destroys a streamed expert engine slot, nulling the pointer.
@@ -337,5 +369,18 @@ test "ModelHost: rejects unsupported model_type cleanly and deinit frees standal
     };
     const s2 = mlx.mlx_default_cpu_stream_new();
     var host = try ModelHost.init(std.testing.allocator, .{ .model_type = model_type }, s2);
+    const MockOffload = struct {
+        destroyed: *bool,
+        pub fn deinit(self: *@This()) void {
+            self.destroyed.* = true;
+        }
+    };
+    var destroyed = false;
+    const mock = try std.testing.allocator.create(MockOffload);
+    mock.* = .{ .destroyed = &destroyed };
+    host.kv_offload = KvOffloadHandle.from(MockOffload, mock);
+    try std.testing.expectEqual(mock, host.kv_offload.?.as(MockOffload));
     host.deinit();
+    try std.testing.expect(destroyed);
+    try std.testing.expect(host.kv_offload == null);
 }

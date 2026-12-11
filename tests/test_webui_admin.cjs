@@ -453,6 +453,13 @@ storeChecks.then(() => console.log('Web UI admin views: passed'), (e) => { conso
   assert.match(source, /id="secAdvanced"[\s\S]*id="banScriptCard"[\s\S]*id="banScriptSet"/);
   assert.match(source, /ban_script:\s*"--ban-script"/);
   assert.match(source, /renderBanScript\(s\.server\.ban_script\)/);
+  // SSD KV offload (`kv_offload` / `--kv-offload on|off`, default off) sits in the same Advanced section; the pool
+  // size is never a setting (D97 sizes it).
+  assert.match(source, /id="secAdvanced"[\s\S]*id="kvOffloadCard"[\s\S]*id="kvOffloadSet"/);
+  assert.match(source, /kv_offload:\s*"--kv-offload"/);
+  assert.match(source, /renderKvOffload\(s\.server\.kv_offload\)/);
+  assert.match(source, /KV_OFFLOAD_CHOICES = \[\[null, "Default \(Off\)"\], \["off", "Off"\], \["on", "On"\]\]/);
+  assert.doesNotMatch(source, /kv_offload_ram_gb/);
 }
 
 // Pre-load eviction & donor-cede preview formatting (`adminLoadPreviewNote`).

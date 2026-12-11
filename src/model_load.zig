@@ -687,6 +687,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         const weights_bytes = streaming_resident_bytes orelse streaming.modelDiskBytes(sch.io, params.model_dir);
         var reader = streaming.PreflightReader{ .io = sch.io, .config = params.config };
         var avail_bytes = reader.read();
+        settings.replanKvOffloadForHeadroom(params.config, weights_bytes, avail_bytes);
         const mtp_on = settings.mtpChoiceFor(params.mtp, params.config).on;
         var priced = settings.preflightServing(params.config, weights_bytes, mtp_on, reader.last.?, sch.services.storage.load_serving_bill);
         var serving = priced.serving;
@@ -777,6 +778,10 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         if (deferred_expert_fit_need > 0) if (params.expert_cache_fit_resolver) |fit| if (fit(params.config, streaming_resident_bytes.?)) |refused| {
             return failExpertCacheRefusal(sch, params, refused, active_budget, planned_pack, load_vision, planned_assistant, if (streaming_geom) |*g| g else null);
         };
+    } else if (params.config.kv_offload_active) {
+        const weights_bytes = streaming_resident_bytes orelse streaming.modelDiskBytes(sch.io, params.model_dir);
+        var reader = streaming.PreflightReader{ .io = sch.io, .config = params.config };
+        settings.replanKvOffloadForHeadroom(params.config, weights_bytes, reader.read());
     }
 
     if (try arch_load.prepareDrafter(sch.io, sch.allocator, params.config, params.model_dir, drafter_dir, streaming_resident_bytes)) |prepared| {

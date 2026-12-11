@@ -29,6 +29,7 @@ pub const tests = .{
     @import("step5_layer_major.zig"),
     @import("step5_kld_capture.zig"),
     @import("step5_oracle_test.zig"),
+    @import("step5_offload_test.zig"),
 };
 
 /// The MLX-free test files `src/tests_host.zig` runs for this arch.
@@ -38,4 +39,5 @@ pub const host_tests = .{
     @import("step5_chat.zig"),
     @import("step5_flags.zig"),
     @import("step5_bill.zig"),
+    @import("step5_slab_layout.zig"),
 };

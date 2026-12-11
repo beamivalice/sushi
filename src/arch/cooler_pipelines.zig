@@ -1108,6 +1108,28 @@ pub const EnvelopeStreaming = struct {
     }
 };
 
+/// SSD KV-offload state hashed into every Cooler architecture's plan-envelope key (beside `EnvelopeStreaming`): offload
+/// changes the tap/indirection kernels an arch plans, so a `.plan.bin` or `MTLBinaryArchive` made with offload off must
+/// never be restored under offload on (or under a different page size, policy or slab pool). Value-typed and
+/// zero-default (`enabled = false` hashes identically for every load that never offloads); an arch embeds it in its
+/// `EnvelopeKeyInput` as `kv_offload: cooler_pipelines.EnvelopeKvOffload = .{}`.
+pub const EnvelopeKvOffload = struct {
+    enabled: bool = false,
+    /// Bytes per KV page (`kv_offload.PageGeometry.page_bytes`); 0 when off.
+    page_bytes: u32 = 0,
+    /// `@intFromEnum(kv_offload.Policy)`; 0 when off.
+    policy: u8 = 0,
+    /// Slabs in the pool the plan's indirection tables are sized for; 0 when off.
+    slab_count: u32 = 0,
+
+    /// The off value, spelled out so call sites read as intent.
+    pub const off: EnvelopeKvOffload = .{};
+
+    pub fn on(page_bytes: u32, policy: u8, slab_count: u32) EnvelopeKvOffload {
+        return .{ .enabled = true, .page_bytes = page_bytes, .policy = policy, .slab_count = slab_count };
+    }
+};
+
 /// Logs the standard cached plan-envelope restoration summary.
 pub fn logEnvelopeRestored(
     log_tag: []const u8,
@@ -1852,6 +1874,7 @@ test "pipelines: stqDecodeCode, beginEnvelopeDigest, and hashStruct distinguish 
     const SampleInput = struct {
         kv: kv_cfg = kv_cfg.dense,
         streaming: EnvelopeStreaming = .{},
+        kv_offload: EnvelopeKvOffload = .{},
         opt_val: ?u32 = null,
         mode: SubMode = .off,
         rates: [4]u8 = .{ '0', '1', '2', '3' },
@@ -1893,6 +1916,21 @@ test "pipelines: stqDecodeCode, beginEnvelopeDigest, and hashStruct distinguish 
     var s_per_res = base;
     s_per_res.streaming.resident_layer_hash = 0xdeadbeef;
     try t.expect(!std.mem.eql(u8, &h0, &digestOf(key, s_per_res)));
+
+    // SSD KV-offload state keys the plan: on vs off, page size, policy and slab count each distinguish it.
+    var s_off = base;
+    s_off.kv_offload = EnvelopeKvOffload.off;
+    try t.expectEqualSlices(u8, &h0, &digestOf(key, s_off));
+    var s_kvo = base;
+    s_kvo.kv_offload = EnvelopeKvOffload.on(16384, 1, 4096);
+    const h_kvo = digestOf(key, s_kvo);
+    try t.expect(!std.mem.eql(u8, &h0, &h_kvo));
+    s_kvo.kv_offload.page_bytes = 32768;
+    try t.expect(!std.mem.eql(u8, &h_kvo, &digestOf(key, s_kvo)));
+    s_kvo.kv_offload = EnvelopeKvOffload.on(16384, 2, 4096);
+    try t.expect(!std.mem.eql(u8, &h_kvo, &digestOf(key, s_kvo)));
+    s_kvo.kv_offload = EnvelopeKvOffload.on(16384, 1, 8192);
+    try t.expect(!std.mem.eql(u8, &h_kvo, &digestOf(key, s_kvo)));
 
     var s_opt = base;
     s_opt.opt_val = 0; // null vs Some(0) must differ

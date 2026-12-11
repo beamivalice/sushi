@@ -33,6 +33,12 @@ pub const Kernel = *kernel.Def;
 pub const KernelConfig = kernel.Config;
 pub const TemplateValue = kernel.TemplateValue;
 pub const QuantMode = quantized.Mode;
+pub const SharedEvent = metal.SharedEvent;
+pub const SharedEventListener = metal.SharedEventListener;
+pub const WaitOutcome = metal.WaitOutcome;
+pub const ExternalEventAbort = core.ExternalEventAbort;
+pub const ExternalSlab = core.ExternalSlab;
+pub const MappedRelease = core.MappedRelease;
 
 /// Direct Cooler engine surface (stream, scope, arena/pool/budget, matmul/host helpers).
 pub const engine = route;
@@ -89,6 +95,67 @@ pub fn enter(s: Stream) route.Scope {
 /// Waits for all submitted Cooler Metal GPU work to complete.
 pub fn synchronize(_: Stream) Error!void {
     return core.sync();
+}
+
+// ── External shared-event sync & slab pool (KvOffload, strictly MLX-free) ────────────────────────
+
+pub fn newSharedEvent() Error!SharedEvent {
+    return core.newSharedEvent();
+}
+
+pub fn maxBufferLength() Error!usize {
+    return core.maxBufferLength();
+}
+
+pub fn setKvOffloadActive(active: bool) void {
+    core.setKvOffloadActive(active);
+}
+
+pub fn isKvOffloadActive() bool {
+    return core.isKvOffloadActive();
+}
+
+pub fn setExternalEventAbort(cfg: ?ExternalEventAbort) void {
+    core.setExternalEventAbort(cfg);
+}
+
+pub fn encodeExternalSignal(ev: SharedEvent, val: u64) Error!void {
+    return core.encodeExternalSignal(ev, val);
+}
+
+pub fn flushEncoderAndWaitEvent(ev: SharedEvent, val: u64) Error!void {
+    return core.flushEncoderAndWaitEvent(ev, val);
+}
+
+pub fn waitExternalEvent(ev: SharedEvent, val: u64) Error!void {
+    return core.waitExternalEvent(ev, val);
+}
+
+pub fn allocExternalSlab(len: usize) Error!*ExternalSlab {
+    return core.allocExternalSlab(len);
+}
+
+pub fn freeExternalSlab(slab: *ExternalSlab) void {
+    core.freeExternalSlab(slab);
+}
+
+pub fn externalSlabTotal() u64 {
+    return core.externalSlabTotal();
+}
+
+pub fn wrapExternalSlab(slab: *ExternalSlab, offset: usize, dims: []const c_int, dt: Dtype) Error!Arr {
+    const t = try core.wrapExternalSlabTensor(slab, offset, dt, dims);
+    return core.handle(t);
+}
+
+pub fn wrapMapped(ptr: [*]u8, dims: []const c_int, dt: Dtype, payload: ?*anyopaque, release_fn: MappedRelease) Error!Arr {
+    const t = try core.wrapMapped(ptr, dt, dims, payload, release_fn);
+    return core.handle(t);
+}
+
+pub fn wrapOwned(ptr: [*]u8, dims: []const c_int, dt: Dtype, payload: ?*anyopaque, release_fn: MappedRelease) Error!Arr {
+    const t = try core.wrapOwned(ptr, dt, dims, payload, release_fn);
+    return core.handle(t);
 }
 
 /// Checks a C status code returned by a shared boundary helper (e.g. `engine.matmulGrouped`).
@@ -292,6 +359,17 @@ pub fn copyOwned(a: Arr) Error!Arr {
     const x = try core.take(a);
     defer core.release(x);
     return core.handle(try ops.contiguousCopy(x));
+}
+
+/// Copies `src` into pre-allocated Cooler tensor `dst` (same shape) in place on the GPU.
+pub fn copyInto(dst: Arr, src: Arr) Error!void {
+    if (!core.isOurs(dst)) return core.refusing("copyInto destination is not engine-owned", error.TensorUnsupported);
+    const td = try core.ready(dst);
+    const ts = try core.take(src);
+    defer core.release(ts);
+    try ops.settle(ts);
+    if (td.ndim != ts.ndim or td.size() != ts.size()) return error.TensorShape;
+    try ops.copyInto(td, ts);
 }
 
 pub fn contiguous(a: Arr) Error!Arr {

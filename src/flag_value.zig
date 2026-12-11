@@ -110,6 +110,8 @@ pub const LaunchFlag = enum {
     loopcd_ref,
     loop_exit_cos,
     ban_script,
+    kv_offload,
+    kv_offload_dir,
 };
 
 pub fn launchFlagSpec(flag: LaunchFlag) LaunchFlagSpec {
@@ -202,6 +204,8 @@ pub fn launchFlagSpec(flag: LaunchFlag) LaunchFlagSpec {
         .loopcd_ref => .{ .name = "--loopcd-ref", .takes_value = true },
         .loop_exit_cos => .{ .name = "--loop-exit-cos", .takes_value = true },
         .ban_script => .{ .name = "--ban-script", .takes_value = true },
+        .kv_offload => .{ .name = "--kv-offload", .takes_value = true },
+        .kv_offload_dir => .{ .name = "--kv-offload-dir", .takes_value = true },
     };
 }
 

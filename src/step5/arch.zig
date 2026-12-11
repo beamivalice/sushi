@@ -13,6 +13,7 @@ const config_file = @import("step5_config.zig");
 const step5_fixtures = @import("step5_fixtures.zig");
 const step5_model = @import("step5_model.zig");
 const step5_mtp = @import("step5_mtp.zig");
+const step5_offload = @import("step5_offload.zig");
 const step5_plan = @import("step5_plan.zig");
 const step5_state = @import("step5_state.zig");
 const step5_stq = @import("step5_stq.zig");
@@ -48,6 +49,8 @@ pub const sched = @import("step5_sched.zig");
 pub const chat = @import("step5_chat.zig");
 pub const prefix = @import("step5_prefix.zig");
 pub const bill = @import("step5_bill.zig");
+pub const kv_offload = bill.kv_offload;
+pub const offload = step5_offload;
 pub const media = @import("step5_media.zig");
 pub const load = @import("step5_load.zig");
 pub const step5_config = config_file;
@@ -154,6 +157,40 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
     st.model.?.own.reset();
     try st.model.?.setSeats(config.max_concurrent);
 
+    // Initialize Step-5 SSD KV-offload runtime when the load plan activated offload.
+    var offload_rt: ?*step5_offload.Runtime = null;
+    errdefer if (offload_rt) |rt| {
+        _ = step5_offload.unregisterForModel(st.model.?);
+        rt.destroy();
+    };
+    if (config.kv_offload_active and config.kv_offload_slab_bytes > 0) {
+        const kv_bits: u8 = if (st.model.?.own.kv.isQuant()) st.model.?.own.kv.bits else 16;
+        const geom = bill.pageGeometryFor(&own, kv_bits);
+        if (geom.offloaded_layers > 0 and geom.page_bytes > 0) {
+            const n_slabs_u64 = config.kv_offload_slab_bytes / geom.page_bytes;
+            if (n_slabs_u64 > 0 and n_slabs_u64 <= std.math.maxInt(u32)) {
+                var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+                const dir = resolveOffloadDir(io, &dir_buf);
+                @import("../io_util.zig").makeDirPath(io, dir) catch {};
+                const admitted_c = bill.offloadAdmittedConcurrency(&own, kv_bits, config.kv_offload_slab_bytes, @max(config.max_concurrent, 1), 4);
+                const max_slots: u8 = @intCast(@min(@max(admitted_c, 1), step5_offload.max_slots_cap));
+                const max_pages: u32 = @intCast(@max((config.max_position_embeddings + geom.page_tokens - 1) / geom.page_tokens, 64));
+                const rt = try step5_offload.Runtime.create(allocator, .{
+                    .cfg = own,
+                    .kv_cfg = st.model.?.own.kv,
+                    .geometry = geom,
+                    .n_slabs = @intCast(n_slabs_u64),
+                    .max_slots = max_slots,
+                    .max_pages = max_pages,
+                    .dir = dir,
+                });
+                offload_rt = rt;
+                try step5_offload.registerForModel(st.model.?, rt);
+                try attachModelRequests(st.model.?, rt);
+            }
+        }
+    }
+
     // Load MTP-3 drafter when enabled and present in checkpoint weights (gracefully null on packs without MTP).
     if (drafterOn(&config)) {
         st.drafter = try step5_mtp.Drafter.init(allocator, &own, st.weights.?, quant, model_stream);
@@ -192,6 +229,10 @@ const HostSpec = struct {
         r.kv = try kvWidth(kv, m.config.head_dim);
         m.reset();
         m.dropLive();
+        if (step5_offload.runtimeForModel(m)) |rt| {
+            const slot: u8 = r.seat orelse 0;
+            try attachRequestOffload(r, rt, slot);
+        }
     }
 
     pub fn imageTokenId(m: *const step5_model.Model) u32 {
@@ -218,7 +259,46 @@ fn planHost() type {
 }
 
 pub fn deinit(xfm: Model) void {
+    const rt = if (xfm.arch_state.step5.model) |m| step5_offload.unregisterForModel(m) else null;
     planHost().deinit(xfm);
+    if (rt) |r| r.destroy();
+}
+
+fn resolveOffloadDir(io: std.Io, buf: *[std.fs.max_path_bytes]u8) []const u8 {
+    if (@import("../server_state.zig").activeKvOffloadDir(io, buf)) |d| return d;
+    if (std.c.getenv("HOME")) |home_z| {
+        const home = std.mem.span(home_z);
+        if (std.fmt.bufPrint(buf, "{s}/.cache/sushi/kv_offload", .{home})) |p| return p else |_| {}
+    }
+    return "/tmp/sushi-kv-offload";
+}
+
+/// Attaches every sparse layer of `req` to `rt` under `req_slot`, starting the slot if inactive.
+pub fn attachRequestOffload(req: *step5_model.Request, rt: *step5_offload.Runtime, req_slot: u8) !void {
+    if (req_slot >= rt.max_slots) return error.InvalidSlot;
+    if (!rt.slot_active[req_slot]) {
+        const next_gen = rt.slot_gen[req_slot] +% 1;
+        try rt.beginRequest(req_slot, if (next_gen == 0) 1 else next_gen, null);
+    }
+    var ord: u8 = 0;
+    for (0..req.num_layers) |l| {
+        if (!req.config.isSparseLayer(l)) continue;
+        defer ord += 1;
+        if (req.state[l] == .dsa) {
+            req.state[l].dsa.attachOffload(rt, req_slot, ord);
+        }
+    }
+}
+
+fn attachModelRequests(m: *step5_model.Model, rt: *step5_offload.Runtime) !void {
+    if (m.seats.len == 0) {
+        try attachRequestOffload(&m.own, rt, 0);
+        return;
+    }
+    for (m.seats, 0..) |*seat, i| {
+        if (i >= rt.max_slots) break;
+        try attachRequestOffload(&seat.req, rt, @intCast(i));
+    }
 }
 
 pub fn resetCache(xfm: Model) !void {
@@ -257,6 +337,7 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
         .{ "mtp", @intFromBool(drafterOn(config)) },
         .{ "mtp layers", if (drafterOn(config)) @min(c.num_nextn_predict_layers, step5_mtp.max_layers) else 0 },
         .{ "ssd prefetch", @intFromBool(config.ssdPrefetchPct() > 0) },
+        .{ "kv offload", @intFromBool(config.kv_offload_active) },
         .{ "vision layers", if (c.vision_config) |v| v.layers else 0 },
         .{ "vision width", if (c.vision_config) |v| v.width else 0 },
         .{ "vision mlp inter", if (c.vision_config) |v| v.mlp_inter else 0 },
@@ -381,8 +462,18 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
     const masks: @import("step5_sample_plan.zig").Masks = .{ .suppress = xfm.suppress_mask };
 
     const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
+    const offload_env: cooler_pipelines.EnvelopeKvOffload = if (step5_offload.runtimeForModel(m)) |rt|
+        cooler_pipelines.EnvelopeKvOffload.on(rt.geometry.page_bytes, @intFromEnum(kv_offload.policy), rt.n_slabs)
+    else if (xfm.config.kv_offload_active and xfm.config.kv_offload_slab_bytes > 0) blk: {
+        const kv_bits: u8 = if (kv.isQuant()) kv.bits else 16;
+        const g = bill.pageGeometryFor(&m.config, kv_bits);
+        break :blk if (g.offloaded_layers > 0 and g.page_bytes > 0)
+            cooler_pipelines.EnvelopeKvOffload.on(g.page_bytes, @intFromEnum(kv_offload.policy), @intCast(xfm.config.kv_offload_slab_bytes / g.page_bytes))
+        else
+            .off;
+    } else .off;
     const env_key: ?[32]u8 = if (cooler_pipelines.activeManifestKey()) |mk|
-        step5_plan.envelopeKeyFor(mk, m, reach, drafter_ptr, kv, has_tower_weight, max_patches, joined, masks.suppress != null)
+        step5_plan.envelopeKeyForOffload(mk, m, reach, drafter_ptr, kv, has_tower_weight, max_patches, joined, masks.suppress != null, offload_env)
     else
         null;
     if (cooler_pipelines.loadCachedPlanEnvelope(xfm.allocator, step5_plan.envelope_arch, env_key)) |loaded_in| {
@@ -528,6 +619,12 @@ pub const kernel_traits: traits.KernelTraits = .{};
 
 pub fn reconfigSeats(xfm: Model, n: u32) bool {
     const m = xfm.arch_state.step5.model orelse return true;
+    if (step5_offload.runtimeForModel(m)) |rt| {
+        if (!rt.canAccommodateConcurrency(n)) return false;
+        m.setSeats(n) catch return false;
+        attachModelRequests(m, rt) catch return false;
+        return true;
+    }
     m.setSeats(n) catch return false;
     return true;
 }

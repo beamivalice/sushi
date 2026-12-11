@@ -759,7 +759,7 @@ pub fn settle(t: *Tensor) Error!void {
 }
 
 /// Writes `src` over the bytes `dst` views; the two have one shape.
-fn copyInto(dst: *Tensor, src: *Tensor) Error!void {
+pub fn copyInto(dst: *Tensor, src: *Tensor) Error!void {
     const pipeline = try copyIntoKernel(src.dtype, dst.dtype);
     const g = Grid.of(dst.dims());
     if (dst.size() == 0) return;

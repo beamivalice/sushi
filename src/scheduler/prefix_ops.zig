@@ -171,6 +171,8 @@ pub const PrefixHooks = struct {
     close_request: *const fn (cfg: *const model_mod.ModelConfig) void = noopConfig,
     publish_model_reserved: *const fn (sch: *anyopaque, model: *LoadedModel) void = noopSchModel,
     mark_live_unflushed: *const fn (sch: *anyopaque) void = noopSch,
+    commit_kv_offload_sidecar: *const fn (h: arch_handle.Handle, cache: *trunk.KVCache, mtp_cache: ?*const trunk.KVCache, mtp_pos: usize, tier: *kv_disk_cache.DiskTier, entry_id: u64, limit_pos: usize, s: mlx.mlx_stream) void = noopCommitKvOffloadSidecar,
+    restore_kv_offload_sidecar: *const fn (h: arch_handle.Handle, cache: *trunk.KVCache, ssm_entries: ?[]trunk.SSMCacheEntry, mtp_cache: ?*trunk.KVCache, tier: *kv_disk_cache.DiskTier, entry_id: u64, restored_tokens: usize, mtp_tokens: usize, s: mlx.mlx_stream) anyerror!bool = noopRestoreKvOffloadSidecar,
 
     fn noopPrepareCommit(_: *anyopaque) anyerror!void {}
     fn defaultLabel(_: *anyopaque) []const u8 {
@@ -198,6 +200,10 @@ pub const PrefixHooks = struct {
     fn noopTrunk(_: *trunk.Trunk) void {}
     fn noopConfig(_: *const model_mod.ModelConfig) void {}
     fn noopSchModel(_: *anyopaque, _: *LoadedModel) void {}
+    fn noopCommitKvOffloadSidecar(_: arch_handle.Handle, _: *trunk.KVCache, _: ?*const trunk.KVCache, _: usize, _: *kv_disk_cache.DiskTier, _: u64, _: usize, _: mlx.mlx_stream) void {}
+    fn noopRestoreKvOffloadSidecar(_: arch_handle.Handle, _: *trunk.KVCache, _: ?[]trunk.SSMCacheEntry, _: ?*trunk.KVCache, _: *kv_disk_cache.DiskTier, _: u64, _: usize, _: usize, _: mlx.mlx_stream) anyerror!bool {
+        return false;
+    }
 };
 
 /// Concrete scheduler view consumed by `prefix_ops` commit/finalize/cleanup paths.
@@ -252,6 +258,7 @@ pub fn coolerSlot(slot: *const PrefixSlot) bool {
 /// `slot.cache` is released when the slot drains.
 pub fn shrinkForCommit(slot: *const PrefixSlot, hc: *const prefix_cache_mod.HotPrefixCache) !void {
     if (!hc.ram_enabled or !coolerSlot(slot)) return;
+    if (hc.disk) |*d| if (d.kvp_required) return;
     try slot.cache.shrinkToRows(arch_handle.trunk(slot.model.handle.?).s);
 }
 
@@ -318,6 +325,7 @@ fn prefillWriteThroughImpl(
     const hc: *prefix_cache_mod.HotPrefixCache = if (slot.model.prefix_cache) |*p| p else return;
     if (!hc.ssd_first) return;
     const d = if (hc.disk) |*dd| dd else return;
+    if (d.kvp_required) return;
     if (d.writer == null) return;
     if (abs_kv_pos == 0 or abs_kv_pos > slot.full_prompt.len) return;
     const s = if (slot.model.handle) |h| arch_handle.stream(h) else return;
@@ -461,7 +469,16 @@ pub fn commitCancelledPrefillSlot(slot: *const PrefixSlot, hc: *prefix_cache_mod
     };
     switch (st) {
         .ok => |n| log.info("[hot-cache] committed {d}/{d} prompt tokens from a cancelled prefill\n", .{ n, slot.full_prompt.len }),
-        .disk_only => |n| log.info("[disk-cache] captured {d}/{d} prompt tokens from a cancelled prefill\n", .{ n, slot.full_prompt.len }),
+        .disk_only => |n| {
+            log.info("[disk-cache] captured {d}/{d} prompt tokens from a cancelled prefill\n", .{ n, slot.full_prompt.len });
+            if (hc.disk) |*d| if (d.kvp_required) if (slot.model.handle) |h| {
+                const s = arch_handle.stream(h);
+                hc.flushPendingDisk(s);
+                if (hc.disk_only_written_id orelse d.last_store_id) |eid| {
+                    hooks.commit_kv_offload_sidecar(h, slot.cache, null, 0, d, eid, len, s);
+                }
+            };
+        },
         .kept_resident => |n| log.info("[hot-cache] kept resident {d}-token entry; oversized candidate declined\n", .{n}),
         .declined => {},
     }
@@ -526,7 +543,8 @@ pub fn commitSlotIfApplicable(host: PrefixHost, slot: *const PrefixSlot) void {
             log.warn("[hot-cache] mtp history trim failed: {s} — not committed\n", .{mlx.settledErrorName(err)});
             break :blk null;
         };
-        const own_rows = hc.ram_enabled and coolerSlot(slot);
+        const kvp_required = if (hc.disk) |*d| d.kvp_required else false;
+        const own_rows = hc.ram_enabled and !kvp_required and coolerSlot(slot);
         if (own_rows) if (mc.kv()) |head_kv| head_kv.shrinkToRows(arch_handle.trunk(slot.model.handle.?).s) catch |err| {
             log.warn("[hot-cache] cutting the mtp history to its rows failed: {s} — not committed\n", .{mlx.settledErrorName(err)});
             break :blk null;
@@ -567,8 +585,18 @@ pub fn commitSlotIfApplicable(host: PrefixHost, slot: *const PrefixSlot) void {
         log.warn("[hot-cache] commit failed: {s}\n", .{mlx.settledErrorName(err)});
         return;
     };
+    if (finish_st == .disk_only) {
+        if (hc.disk) |*d| if (d.kvp_required) if (slot.model.handle) |h| {
+            const s = arch_handle.stream(h);
+            hc.flushPendingDisk(s);
+            if (hc.disk_only_written_id orelse d.last_store_id) |eid| {
+                const mtp_kv: ?*const trunk.KVCache = if (mtp_commit) |mc| mc.cache else null;
+                const mtp_pos: usize = if (mtp_commit) |mc| mc.cache.step else 0;
+                host.hooks.commit_kv_offload_sidecar(h, slot.cache, mtp_kv, mtp_pos, d, eid, total_len, s);
+            }
+        };
+    }
     host.hooks.publish_hot_cache_residency(host.raw);
-    _ = finish_st;
 }
 
 // ============================================================================

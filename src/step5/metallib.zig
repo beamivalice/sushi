@@ -1,7 +1,7 @@
 //! Step-5-Preview precompiled custom kernels catalog (`sushi.metallib`).
 //!
 //! Pure Zig — imports no MLX, Metal, or Apple framework symbols so `gen-metallib` compiles it directly.
-//! Follows function-constant-first (`fc_int` / `fc_bool` over `.ct_*`) across all 27 Step-5 kernels
+//! Follows function-constant-first (`fc_int` / `fc_bool` over `.ct_*`) across all 33 Step-5 kernels
 //! so tiny, STQ-tiny, and release geometries share the exact same precompiled metallib functions.
 const std = @import("std");
 const custom = @import("../tensor/metallib_custom.zig");
@@ -109,6 +109,65 @@ fn attnQuantSpec(comptime is_nax: bool) KernelSpec {
             .{ .name = "v_q", .ty = .{ .fixed = .uint32 } },
             .{ .name = "v_s", .ty = .{ .fixed = .bfloat16 } },
             .{ .name = "v_b", .ty = .{ .fixed = .bfloat16 } },
+            .{ .name = "packed", .ty = .{ .fixed = .int32 } },
+            .{ .name = "counts", .ty = .{ .fixed = .int32 } },
+            .{ .name = "meta", .ty = .{ .fixed = .int32 } },
+        },
+        .outputs = &.{
+            .{ .name = "out", .ty = .{ .param = "OT" } },
+            .{ .name = "lse", .ty = .{ .fixed = .float32 } },
+        },
+        .params = &.{
+            .{ .name = "NSG", .kind = .ct_int, .ints = &.{6} },
+            .{ .name = "G", .kind = .fc_int },
+            .{ .name = "HPG", .kind = .fc_int },
+            .{ .name = "BITS", .kind = .fc_int, .ints = &.{ 4, 6, 8 } },
+            .{ .name = "SPARSE", .kind = .fc_bool },
+            .{ .name = "SPLIT", .kind = .fc_bool },
+            .{ .name = "OT", .kind = .fc_dtype, .dtypes = f32_bf16 },
+        },
+        .fc_filter = step5AttnQuantFcFilter,
+    };
+}
+
+fn attnSlabSpec(comptime is_nax: bool) KernelSpec {
+    return .{
+        .name = if (is_nax) "sushi_step5_attn_nax_slab" else "sushi_step5_attn_simd_slab",
+        .nax = is_nax,
+        .header = if (is_nax) step5_attn.nax_header else step5_attn.simd_header,
+        .source = if (is_nax) step5_attn.nax_slab_source else step5_attn.simd_slab_source,
+        .inputs = &.{
+            .{ .name = "q", .ty = .{ .fixed = .bfloat16 } },
+            .{ .name = "slab", .ty = .{ .fixed = .uint8 } },
+            .{ .name = "packed", .ty = .{ .fixed = .int32 } },
+            .{ .name = "counts", .ty = .{ .fixed = .int32 } },
+            .{ .name = "meta", .ty = .{ .fixed = .int32 } },
+        },
+        .outputs = &.{
+            .{ .name = "out", .ty = .{ .param = "OT" } },
+            .{ .name = "lse", .ty = .{ .fixed = .float32 } },
+        },
+        .params = &.{
+            .{ .name = "NSG", .kind = .ct_int, .ints = &.{ 3, 6 } },
+            .{ .name = "G", .kind = .fc_int },
+            .{ .name = "HPG", .kind = .fc_int },
+            .{ .name = "SPARSE", .kind = .fc_bool },
+            .{ .name = "SPLIT", .kind = .fc_bool },
+            .{ .name = "OT", .kind = .fc_dtype, .dtypes = f32_bf16 },
+        },
+        .fc_filter = step5AttnFcFilter,
+    };
+}
+
+fn attnQuantSlabSpec(comptime is_nax: bool) KernelSpec {
+    return .{
+        .name = if (is_nax) "sushi_step5_attn_nax_q_slab" else "sushi_step5_attn_simd_q_slab",
+        .nax = is_nax,
+        .header = if (is_nax) step5_attn.nax_quant_header else step5_attn.simd_quant_header,
+        .source = if (is_nax) step5_attn.nax_quant_slab_source else step5_attn.simd_quant_slab_source,
+        .inputs = &.{
+            .{ .name = "q", .ty = .{ .fixed = .bfloat16 } },
+            .{ .name = "slab", .ty = .{ .fixed = .uint8 } },
             .{ .name = "packed", .ty = .{ .fixed = .int32 } },
             .{ .name = "counts", .ty = .{ .fixed = .int32 } },
             .{ .name = "meta", .ty = .{ .fixed = .int32 } },
@@ -469,6 +528,48 @@ pub const specs: []const KernelSpec = &.{
     attnSpec(false),
     attnQuantSpec(true),
     attnQuantSpec(false),
+    // SSD KV-offload: the RAM sparse kernels re-addressed through slab pages, and the tail pack kernels.
+    attnSlabSpec(true),
+    attnSlabSpec(false),
+    attnQuantSlabSpec(true),
+    attnQuantSlabSpec(false),
+    .{
+        .name = "sushi_step5_slab_append_bf16",
+        .source = step5_attn.slab_append_bf16_source,
+        .inputs = &.{
+            .{ .name = "k_src", .ty = .{ .fixed = .bfloat16 } },
+            .{ .name = "v_src", .ty = .{ .fixed = .bfloat16 } },
+            .{ .name = "tail", .ty = .{ .fixed = .int32 } },
+            .{ .name = "meta", .ty = .{ .fixed = .int32 } },
+        },
+        .outputs = &.{
+            .{ .name = "slab", .ty = .{ .fixed = .uint8 } },
+        },
+        .params = &.{
+            .{ .name = "COLS", .kind = .fc_int },
+        },
+    },
+    .{
+        .name = "sushi_step5_slab_append_q",
+        .source = step5_attn.slab_append_q_source,
+        .inputs = &.{
+            .{ .name = "k_q", .ty = .{ .fixed = .uint32 } },
+            .{ .name = "k_s", .ty = .{ .fixed = .bfloat16 } },
+            .{ .name = "k_b", .ty = .{ .fixed = .bfloat16 } },
+            .{ .name = "v_q", .ty = .{ .fixed = .uint32 } },
+            .{ .name = "v_s", .ty = .{ .fixed = .bfloat16 } },
+            .{ .name = "v_b", .ty = .{ .fixed = .bfloat16 } },
+            .{ .name = "tail", .ty = .{ .fixed = .int32 } },
+            .{ .name = "meta", .ty = .{ .fixed = .int32 } },
+        },
+        .outputs = &.{
+            .{ .name = "slab", .ty = .{ .fixed = .uint8 } },
+        },
+        .params = &.{
+            .{ .name = "WORDS", .kind = .fc_int },
+            .{ .name = "GROUPS", .kind = .fc_int },
+        },
+    },
     .{
         .name = "sushi_step5_attn_merge",
         .source = step5_attn.merge_source,
