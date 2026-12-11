@@ -649,6 +649,7 @@ pub const ExternalWorkerRegistry = struct {
         _ = now_ms;
         const take = @min(logs.len, MAX_LOGS_PER_HEARTBEAT);
         for (logs[0..take]) |inp| {
+            w.next_log_seq += 1;
             const entry: OwnedLogEntry = .{
                 .seq = w.next_log_seq,
                 .ts_ms = self.nowRealMs(),
@@ -661,7 +662,6 @@ pub const ExternalWorkerRegistry = struct {
                 .summary = if (inp.summary) |s| (if (s.len > 0) dupeCap(a, s, worker_log.MAX_SUMMARY_BYTES) else null) else null,
                 .text = if (inp.text) |t| (if (t.len > 0) dupeCap(a, t, worker_log.MAX_MEM_TEXT_BYTES) else null) else null,
             };
-            w.next_log_seq += 1;
             w.counts[@intFromEnum(inp.category)] += 1;
             if (std.mem.eql(u8, entry.kind, worker_log.KIND_COMPACTION)) w.compaction_count += 1;
             if (w.logs.items.len >= worker_log.MAX_LOG_ENTRIES) {

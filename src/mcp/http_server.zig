@@ -531,10 +531,10 @@ pub const HttpMcpServer = struct {
         // Merge external rows into the SAME {"workers":[...]} list the WebUI renders.
         var merged_raw: []u8 = raw;
         var merged_owned: ?[]u8 = null;
-        defer if (merged_owned) |m| allocator.free(m);
+        defer if (merged_owned) |m| self.allocator.free(m);
         if (self.ext_workers_inited and self.ext_workers.count() > 0) {
             var list: std.ArrayList(u8) = .empty;
-            defer list.deinit(allocator);
+            defer list.deinit(self.allocator);
             const trimmed = std.mem.trim(u8, raw, " \t\r\n");
             if (trimmed.len >= 2 and trimmed[0] == '{' and trimmed[trimmed.len - 1] == '}') {
                 const inner = std.mem.trim(u8, trimmed[1 .. trimmed.len - 1], " \t\r\n");
@@ -542,19 +542,23 @@ pub const HttpMcpServer = struct {
                 if (wpos) |wp| {
                     const bpos = std.mem.indexOfScalarPos(u8, inner, wp, '[') orelse std.mem.indexOfScalar(u8, inner, '[');
                     if (bpos) |bp| {
-                        (list.appendSlice(allocator, inner[0 .. bp + 1]) catch return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error"));
                         const epos = std.mem.lastIndexOfScalar(u8, inner, ']');
                         if (epos) |ep| {
-                            if (ep > bp + 1) (list.appendSlice(allocator, inner[bp + 1 .. ep]) catch return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error"));
-                            // External rows: leading-comma aware append.
+                            (list.append(self.allocator, '{') catch return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error"));
+                            (list.appendSlice(self.allocator, inner[0 .. bp + 1]) catch return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error"));
+                            if (ep > bp + 1) (list.appendSlice(self.allocator, inner[bp + 1 .. ep]) catch return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error"));
+                            // External rows: leading-comma aware append (uses self.allocator).
                             (self.ext_workers.appendWorkersJson(&list) catch return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error"));
-                            (list.appendSlice(allocator, inner[ep..]) catch return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error"));
+                            (list.appendSlice(self.allocator, inner[ep..]) catch return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error"));
+                            (list.append(self.allocator, '}') catch return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error"));
                         }
                     }
                 }
             }
-            merged_raw = list.toOwnedSlice(allocator) catch return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error");
-            merged_owned = merged_raw;
+            if (list.items.len > 0) {
+                merged_raw = list.toOwnedSlice(self.allocator) catch return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error");
+                merged_owned = merged_raw;
+            }
         }
         const json = formatBoardWorkersEnvelope(
             allocator,
@@ -911,12 +915,35 @@ pub const HttpMcpServer = struct {
             return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "missing non-empty string field 'target' (or 'worker_id'/'wid')");
         };
         if (std.mem.eql(u8, target, "ended") and self.ext_workers_inited) {
-            const ej = self.ext_workers.deleteEnded() catch |err| return extErrorResponse(allocator, err);
-            return .{ .status_code = 200, .status_line = "200 OK", .body = ej, .owned = true };
+            const raw_nat = self.ctx.pool.deleteWorker(target) catch |err| return switch (err) {
+                error.WorkerNotFound => boardError(allocator, 404, "404 Not Found", "not_found_error", "worker not found"),
+                error.WorkerStillActive => boardError(allocator, 409, "409 Conflict", "conflict_error", "cannot delete an active or paused worker; abort/terminate it first"),
+                else => boardError(allocator, 500, "500 Internal Server Error", "server_error", "worker delete failed"),
+            };
+            defer self.allocator.free(raw_nat);
+            const raw_ext = self.ext_workers.deleteEnded() catch |err| return extErrorResponse(allocator, err);
+            defer self.allocator.free(raw_ext);
+            var del_total: u64 = 0;
+            var rem_total: u64 = 0;
+            for ([_][]const u8{ raw_nat, raw_ext }) |part| {
+                if (std.json.parseFromSlice(std.json.Value, allocator, part, .{})) |p| {
+                    defer p.deinit();
+                    if (p.value == .object) {
+                        if (extOptU64(p.value.object, "deleted")) |d| del_total += d;
+                        if (extOptU64(p.value.object, "remaining")) |r| rem_total += r;
+                    }
+                } else |_| {}
+            }
+            const merged = std.fmt.allocPrint(allocator, "{{\"command\":\"delete\",\"target\":\"ended\",\"deleted\":{d},\"remaining\":{d}}}", .{ del_total, rem_total }) catch {
+                return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error");
+            };
+            return .{ .status_code = 200, .status_line = "200 OK", .body = merged, .owned = true };
         }
         if (external_workers.isExternalId(target) or (self.ext_workers_inited and self.ext_workers.hasWorker(target))) {
             const ej = self.ensureExtRegistry().deleteWorker(target) catch |err| return extErrorResponse(allocator, err);
-            return .{ .status_code = 200, .status_line = "200 OK", .body = ej, .owned = true };
+            defer self.allocator.free(ej);
+            const dup = allocator.dupe(u8, ej) catch return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error");
+            return .{ .status_code = 200, .status_line = "200 OK", .body = dup, .owned = true };
         }
         const raw = self.ctx.pool.deleteWorker(target) catch |err| return switch (err) {
             error.WorkerNotFound => boardError(allocator, 404, "404 Not Found", "not_found_error", "worker not found"),
