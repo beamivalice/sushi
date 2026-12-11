@@ -1432,7 +1432,6 @@ test "qwen4 MTP head: pooled-bank clamp slices once and matches truncatePooled" 
         defer _ = mlx.mlx_array_free(ref);
         try mlx.check(mlx.mlx_array_set(&ref, pooled));
         try truncatePooled(&ref, keep, ratio, s, true);
-        defer _ = mlx.mlx_array_free(ref);
         if (want_blocks >= blocks) {
             // No block drops: a detach keeps the whole bank.
             try std.testing.expectEqual(blocks, gsh[1]);
@@ -1445,7 +1444,7 @@ test "qwen4 MTP head: pooled-bank clamp slices once and matches truncatePooled" 
         var sum = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(sum);
         try mlx.check(mlx.mlx_subtract(&diff, got, ref, s));
-        try mlx.check(mlx.mlx_absolute(&abs, diff, s));
+        try mlx.check(mlx.mlx_abs(&abs, diff, s));
         try mlx.check(mlx.mlx_sum(&sum, abs, false, s));
         const ts = @import("../test_support.zig");
         const total = try ts.evalToF32(al, sum, 1, s);
