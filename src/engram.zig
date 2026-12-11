@@ -4551,3 +4551,66 @@ test "engram Hash.fastRem and peeled Hash.rows: bit-exact equality with u64 modu
     }
     try testing.expectEqualSlices(u32, &ref, &got);
 }
+
+test "engram Hash.fastRem exhaustive near-pow2 primes and worst-case maxInt(u64) remainders" {
+    // Test primes near every power of two from 2^2 up to 2^64-1!
+    var primes_buf: [140]u64 = undefined;
+    var n_primes: usize = 0;
+    for ([_]u64{ 2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31 }) |p| {
+        primes_buf[n_primes] = p;
+        n_primes += 1;
+    }
+    // For each bit k in 5..63, pick first prime > 2^k AND last prime < 2^k.
+    for (5..64) |k_usize| {
+        const k: u6 = @intCast(k_usize);
+        const p2: u64 = @as(u64, 1) << k;
+        var up: u64 = p2 + 1;
+        while (!isPrime(up)) up += 2;
+        primes_buf[n_primes] = up;
+        n_primes += 1;
+        var dn: u64 = p2 - 1;
+        while (!isPrime(dn)) dn -= 2;
+        primes_buf[n_primes] = dn;
+        n_primes += 1;
+    }
+    // Largest 64-bit prime: 2^64 - 59
+    primes_buf[n_primes] = std.math.maxInt(u64) - 58;
+    n_primes += 1;
+
+    const max64 = std.math.maxInt(u64);
+    var rng: u64 = 0xA5A5_5A5A_F0F0_0F0F;
+    for (primes_buf[0..n_primes]) |p| {
+        const rc = Hash.computeRecip(p);
+        const rem_max = max64 % p;
+        const edges = [_]u64{
+            0,
+            1,
+            2,
+            p - 1,
+            p,
+            p +% 1,
+            (p *% 2) -% 1,
+            p *% 2,
+            (@as(u64, 1) << 63) - 1,
+            @as(u64, 1) << 63,
+            (@as(u64, 1) << 63) + 1,
+            max64 - rem_max -| 1, // maximal n with r_true == p - 1
+            max64 - rem_max, // maximal n with r_true == 0
+            max64 - 1,
+            max64,
+        };
+        for (edges) |n| {
+            const got = Hash.fastRem(n, p, rc.m, rc.s);
+            try testing.expect(got < p);
+            try testing.expectEqual(n % p, got);
+        }
+        for (0..256) |_| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            const got = Hash.fastRem(rng, p, rc.m, rc.s);
+            try testing.expect(got < p);
+            try testing.expectEqual(rng % p, got);
+        }
+    }
+}

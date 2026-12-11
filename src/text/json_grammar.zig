@@ -276,8 +276,10 @@ pub const Grammar = struct {
     /// Inline seen-property words when `schema.max_seen_words <= seen_inline_cap` (zero heap alloc).
     seen_inline: [seen_inline_cap]u64 = undefined,
     /// Pre-allocated fixed backing slice when `schema.max_seen_words > seen_inline_cap`:
-    /// `[0..seen_cap)` stores live `seen` bits; `[seen_cap .. 4 * seen_cap)` stores 3 scratch
-    /// snapshot slots so `buildMask` and `acceptByte` never allocate or fail.
+    /// `[0..seen_cap)` stores live `seen` bits; `[seen_cap .. 4 * seen_cap)` stores 3 public
+    /// scratch snapshot slots (`0..2`) for callers such as `buildMask`, and
+    /// `[4 * seen_cap .. 5 * seen_cap)` is reserved for `acceptByte` so it never aliases a
+    /// caller-held slot-0 snapshot.
     seen_heap: ?[]u64 = null,
     seen_cap: u32 = seen_inline_cap,
     seen_len: u32 = 0,
@@ -285,12 +287,14 @@ pub const Grammar = struct {
     dead: bool = false,
     ws_run: u16 = 0,
 
+    const accept_byte_slot: u2 = 3;
+
     pub fn init(gpa: std.mem.Allocator, schema: *const Schema) std.mem.Allocator.Error!Grammar {
         const need: usize = schema.max_seen_words;
         var seen_heap: ?[]u64 = null;
         var seen_cap: u32 = seen_inline_cap;
         if (need > seen_inline_cap) {
-            seen_heap = try gpa.alloc(u64, need * 4);
+            seen_heap = try gpa.alloc(u64, need * 5);
             seen_cap = @intCast(need);
         }
         var g: Grammar = .{
@@ -550,11 +554,12 @@ pub const Grammar = struct {
     }
 
     /// Try to consume one byte. Returns true if accepted (state advanced),
-    /// false if rejected (state unchanged).
+    /// false if rejected (state unchanged). Uses the dedicated internal scratch slot so
+    /// caller-held `snapshotIntoSlot(0..2)` snapshots are never aliased.
     pub fn acceptByte(self: *Grammar, byte: u8) bool {
         if (self.dead) return false;
         var snap: Snapshot = undefined;
-        self.snapshotIntoSlot(0, &snap);
+        self.snapshotIntoSlotUnchecked(accept_byte_slot, &snap);
         const ok = self.tryAdvance(byte);
         if (!ok) self.restoreFromPtr(&snap);
         return ok;
@@ -606,6 +611,10 @@ pub const Grammar = struct {
     /// Valid while `self` is alive and until the same `slot` is overwritten.
     pub fn snapshotIntoSlot(self: *const Grammar, slot: u2, out: *Snapshot) void {
         std.debug.assert(slot < 3);
+        self.snapshotIntoSlotUnchecked(slot, out);
+    }
+
+    inline fn snapshotIntoSlotUnchecked(self: *const Grammar, slot: u2, out: *Snapshot) void {
         const slen = self.stack_len;
         std.debug.assert(slen >= 1 and slen <= MAX_STACK);
         out.stack_len = slen;
@@ -2676,6 +2685,180 @@ test "Grammar infallibility: zero heap allocs for inline seen, pre-allocated see
         // Close all 20 objects cleanly.
         try feed(&g, "{}");
         for (0..20) |_| try testing.expect(g.acceptByte('}'));
+        try testing.expect(g.isComplete());
+        try testing.expectEqual(@as(u32, 0), g.seen_len);
+    }
+}
+
+test "Grammar: MAX_STACK deep recursive multi-word seen, 512/513 boundary, mutual $ref, and acceptByte slot-0 isolation" {
+    const a = testing.allocator;
+
+    // 1. Recursive object with 130 properties (3 seen words per frame) descended all the way to MAX_STACK=64!
+    {
+        var sb: std.ArrayList(u8) = .empty;
+        defer sb.deinit(a);
+        try sb.appendSlice(a, "{\"type\":\"object\",\"properties\":{\"rec\":{\"$ref\":\"#\"}");
+        for (0..129) |i| {
+            try sb.print(a, ",\"p{d:0>3}\":{{\"type\":\"integer\"}}", .{i});
+        }
+        try sb.appendSlice(a, "},\"additionalProperties\":false}");
+
+        var schema = try parseSchema(a, sb.items);
+        defer schema.deinit();
+        // 130 properties -> ceil(130/64) = 3 seen words per object frame; max depth = 64 -> 192 words.
+        try testing.expectEqual(@as(u32, 3 * MAX_STACK), schema.max_seen_words);
+
+        var g = try Grammar.init(a, &schema);
+        defer g.deinit();
+        try testing.expect(g.seen_heap != null);
+        try testing.expectEqual(@as(u32, 3 * MAX_STACK), g.seen_cap);
+
+        // Open 62 nested objects via "rec": (frames 0..61 open; child frame 62 is pushed when '{' arrives).
+        for (0..MAX_STACK - 2) |_| {
+            try feed(&g, "{\"rec\":");
+        }
+        try testing.expectEqual(@as(u8, MAX_STACK - 2), g.stack_len);
+        try testing.expectEqual(@as(u32, 3 * (MAX_STACK - 2)), g.seen_len);
+
+        // Open the 63rd (deepest legal) object: pushes frame 62 (stack_len == 63) and uses words [186..189).
+        try testing.expect(g.acceptByte('{'));
+        try testing.expectEqual(@as(u8, MAX_STACK - 1), g.stack_len);
+        try testing.expectEqual(@as(u32, 3 * (MAX_STACK - 1)), g.seen_len);
+
+        // At depth 63, "rec" cannot open a 64th object (63 + 1 + 1 > 64),
+        // so opening "rec" must be rejected cleanly without overflowing stack or seen!
+        try testing.expect(!g.allowedBytes().contains('{'));
+        try feed(&g, "\"p000\":1,\"p064\":2,\"p128\":3");
+
+        // Exercise all 3 public scratch snapshot slots at max legal seen_len == 189 with distinct
+        // mutations across words 0/1/2, using acceptByte() (must NOT alias slot 0!).
+        var s0: Grammar.Snapshot = undefined;
+        var s1: Grammar.Snapshot = undefined;
+        var s2: Grammar.Snapshot = undefined;
+        g.snapshotIntoSlot(0, &s0);
+        try feed(&g, ",\"p001\":10");
+        g.snapshotIntoSlot(1, &s1);
+        try feed(&g, ",\"p065\":20");
+        g.snapshotIntoSlot(2, &s2);
+        try feed(&g, ",\"p127\":30");
+
+        // Verify out-of-order restores preserve exact seen bits across all 3 words of frame 62
+        // even after acceptByte() ran while s0/s1/s2 were live.
+        g.restoreFromPtr(&s0);
+        try testing.expectEqual(@as(u32, 3 * (MAX_STACK - 1)), g.seen_len);
+        // p001, p065, p127 must all be unseen again in s0!
+        try feed(&g, ",\"p001\":1,\"p065\":2,\"p127\":3}");
+        g.restoreFromPtr(&s2);
+        // In s2, p001 and p065 were seen, p127 was NOT seen yet!
+        try testing.expect(!g.acceptByte('x'));
+        try feed(&g, ",\"p127\":3}");
+        g.restoreFromPtr(&s2);
+        // Duplicate p065 must be rejected in s2!
+        {
+            var rejected = false;
+            for (",\"p065\"") |ch| {
+                if (!g.acceptByte(ch)) {
+                    rejected = true;
+                    break;
+                }
+            }
+            try testing.expect(rejected);
+        }
+        g.restoreFromPtr(&s1);
+        // In s1, p001 seen, p065 unseen!
+        try feed(&g, ",\"p065\":9}");
+        // Close all 63 objects cleanly from s0.
+        g.restoreFromPtr(&s0);
+        for (0..MAX_STACK - 1) |_| try testing.expect(g.acceptByte('}'));
+        try testing.expect(g.isComplete());
+        try testing.expectEqual(@as(u32, 0), g.seen_len);
+    }
+
+    // 2. Exact inline/heap boundary: 512 props (8 words -> inline!) vs 513 props (9 words -> heap!)
+    for ([_]usize{ 64, 65, 512, 513 }) |nprops| {
+        var sb: std.ArrayList(u8) = .empty;
+        defer sb.deinit(a);
+        try sb.appendSlice(a, "{\"type\":\"object\",\"properties\":{");
+        for (0..nprops) |i| {
+            if (i > 0) try sb.append(a, ',');
+            try sb.print(a, "\"k{d:0>4}\":{{\"type\":\"integer\"}}", .{i});
+        }
+        try sb.appendSlice(a, "},\"additionalProperties\":false}");
+        var schema = try parseSchema(a, sb.items);
+        defer schema.deinit();
+        const want_words: u32 = @intCast((nprops + 63) / 64);
+        try testing.expectEqual(want_words, schema.max_seen_words);
+
+        var g = try Grammar.init(a, &schema);
+        defer g.deinit();
+        try testing.expectEqual(nprops > 512, g.seen_heap != null);
+
+        var buf: [32]u8 = undefined;
+        const last_key = try std.fmt.bufPrint(&buf, "{{\"k{d:0>4}\":1", .{nprops - 1});
+        try feed(&g, last_key);
+        try testing.expectEqual(want_words, g.seen_len);
+
+        // Snapshot into slot 0, slot 1, slot 2, plus heap-owned snapshot().
+        var s0: Grammar.Snapshot = undefined;
+        g.snapshotIntoSlot(0, &s0);
+        const owned = try g.snapshot();
+        defer g.discardSnapshot(owned);
+        for (",\"k0000\":2}") |ch| try testing.expect(g.acceptByteFast(ch));
+        try testing.expect(g.isComplete());
+
+        g.restoreFromPtr(&s0);
+        try testing.expectEqual(want_words, g.seen_len);
+        // Last key was already seen in s0, so repeating it must fail.
+        var dup_buf: [32]u8 = undefined;
+        const dup_key = try std.fmt.bufPrint(&dup_buf, ",\"k{d:0>4}\"", .{nprops - 1});
+        var dup_rej = false;
+        for (dup_key) |ch| {
+            if (!g.acceptByteFast(ch)) {
+                dup_rej = true;
+                break;
+            }
+        }
+        try testing.expect(dup_rej);
+
+        g.restoreFrom(owned);
+        try testing.expect(g.acceptByte('}'));
+        try testing.expect(g.isComplete());
+    }
+
+    // 3. Mutually recursive $ref through array & additionalProperties to full MAX_STACK=64!
+    {
+        const src =
+            \\{
+            \\  "$defs": {
+            \\    "A": { "type": "object", "properties": { "arr": { "type": "array", "items": { "$ref": "#/$defs/B" } } }, "additionalProperties": { "$ref": "#/$defs/B" } },
+            \\    "B": { "type": "object", "properties": { "a": { "$ref": "#/$defs/A" }, "v": { "type": "integer" } }, "additionalProperties": false }
+            \\  },
+            \\  "$ref": "#/$defs/A"
+            \\}
+        ;
+        var schema = try parseSchema(a, src);
+        defer schema.deinit();
+        var g = try Grammar.init(a, &schema);
+        defer g.deinit();
+        // Alternate A -> additionalProperties("x") -> B -> "a" -> A -> "arr" -> [ B -> "a" -> A ... ]
+        var depth: usize = 0;
+        var close_stack: [MAX_STACK]u8 = undefined;
+        var close_len: usize = 0;
+        // Descend 30 A-B pairs (60 frames) via A."x":B."a":A, then A."x":B{} -> 62 objects total.
+        for (0..30) |_| {
+            try feed(&g, "{\"x\":{\"a\":");
+            close_stack[close_len] = '}';
+            close_len += 1;
+            close_stack[close_len] = '}';
+            close_len += 1;
+            depth += 2;
+        }
+        try feed(&g, "{\"x\":{}");
+        try testing.expect(g.acceptByte('}'));
+        while (close_len > 0) {
+            close_len -= 1;
+            try testing.expect(g.acceptByte(close_stack[close_len]));
+        }
         try testing.expect(g.isComplete());
         try testing.expectEqual(@as(u32, 0), g.seen_len);
     }

@@ -2591,3 +2591,49 @@ test "Tokenizer.tokenHasNewline: L1 bitset bit-exact parity across word boundari
     try testing.expect(tok.tokenHasNewline(299));
     try testing.expect(!tok.tokenHasNewline(298));
 }
+
+test "Tokenizer.tokenHasNewline: parity on special, added, <0x0A>, CR, LF, direct buildNewlineBitset, and maxInt(u32)" {
+    const a = testing.allocator;
+    var tok = Tokenizer.initEmpty(a);
+    defer deinitTestTokenizer(&tok);
+
+    const cases = [_]struct { id: u32, text: []const u8 }{
+        .{ .id = 0, .text = "<0x0A>" }, // literal byte-token spelling (NOT U+010A)
+        .{ .id = 1, .text = "\n" }, // raw LF (NOT U+010A)
+        .{ .id = 2, .text = "\r" }, // raw CR (NOT U+010A)
+        .{ .id = 3, .text = "\r\n" }, // raw CRLF (NOT U+010A)
+        .{ .id = 4, .text = "\u{010A}" }, // GPT-2 byte-level 0x0A
+        .{ .id = 5, .text = "<|im_end|>\u{010A}" }, // special carrying U+010A
+        .{ .id = 62, .text = "a\u{010A}" },
+        .{ .id = 63, .text = "b\u{010A}" },
+        .{ .id = 64, .text = "c\u{010A}" },
+        .{ .id = 65, .text = "d" },
+        .{ .id = 127, .text = "e\u{010A}" },
+        .{ .id = 128, .text = "f\u{010A}" },
+        .{ .id = 191, .text = "g" },
+        .{ .id = 192, .text = "h\u{010A}" },
+    };
+    for (cases) |c| try tok.id_to_token.put(c.id, c.text);
+    try tok.special_tokens.put("<|im_end|>\u{010A}", 5);
+
+    // Check parity before indexing, after direct buildNewlineBitset() without refreshDefinedVocabSize(),
+    // and after full indexSpecials() + late mutation + direct buildNewlineBitset() refresh.
+    for (0..3) |phase| {
+        if (phase == 1) {
+            try tok.buildNewlineBitset();
+            try testing.expectEqual(@as(usize, 193), tok.newline_vocab);
+        } else if (phase == 2) {
+            try tok.indexSpecials();
+            try tok.id_to_token.put(255, "late_high\u{010A}");
+            try tok.buildNewlineBitset();
+            try testing.expectEqual(@as(usize, 256), tok.newline_vocab);
+        }
+        for (0..260) |id_u| {
+            const id: u32 = @intCast(id_u);
+            const ref = if (tok.id_to_token.get(id)) |t| std.mem.indexOf(u8, t, "\u{010A}") != null else false;
+            try testing.expectEqual(ref, tok.tokenHasNewline(id));
+        }
+        try testing.expect(!tok.tokenHasNewline(std.math.maxInt(u32)));
+        try testing.expect(!tok.tokenHasNewline(std.math.maxInt(u32) - 1));
+    }
+}

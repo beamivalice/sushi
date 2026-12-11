@@ -3745,7 +3745,7 @@ test "dsv41 stq: StqStream caller scratch ensure and fill makes 0 steady-state a
     try testing.expectError(error.ExpertOutOfRange, st.fillPicks(failing.allocator(), &.{ 1, 16 }));
 }
 
-test "dsv41 stq: applyScored steady-state hit route makes zero caller-scratch allocations and 5 engine allocations (4 CacheSnapshot + 1 Prepared.remapped) (DSV41_STQ_TINY)" {
+test "dsv41 stq: applyScored steady-state hit route makes zero caller-scratch allocations and 4 engine allocations (4 CacheSnapshot + 0 inline Prepared.remapped) (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const dir = try stqDir();
     const s = mlx.gpuStream();
@@ -3794,7 +3794,7 @@ test "dsv41 stq: applyScored steady-state hit route makes zero caller-scratch al
     const picks_cap_before = st.picks.capacity;
     const slots_cap_before = st.slots.capacity;
     // Second call repeats the exact hit picks at steady state: 0 caller scratch allocations
-    // (only Engine's 4 CacheSnapshot slices + 1 Prepared.remapped allocate, vs 7 before caller scratch reuse).
+    // (only Engine's 4 CacheSnapshot slices allocate; Prepared.remapped is served from the inline pool).
     const allocs_before = failing.alloc_index;
     const resizes_before = failing.resize_index;
     const out2 = try st.applyScored(&sc, layer, x, idx, wts, .{ .ctx = null }, .{ .ctx = null }, shared);
@@ -3806,7 +3806,7 @@ test "dsv41 stq: applyScored steady-state hit route makes zero caller-scratch al
     try testing.expectEqual(slots_ptr_before, st.slots.items.ptr);
     try testing.expectEqual(picks_cap_before, st.picks.capacity);
     try testing.expectEqual(slots_cap_before, st.slots.capacity);
-    try testing.expectEqual(@as(usize, 5), alloc_delta);
+    try testing.expectEqual(@as(usize, 4), alloc_delta);
     try testing.expectEqual(@as(usize, 0), resize_delta);
 }
 

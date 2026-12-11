@@ -2182,3 +2182,80 @@ test "buildMask: deep recursive seen_heap (> 8 words) and padded-vocab mask pres
         try testing.expect(g.acceptByte(ch));
     }
 }
+
+test "StringBodyCache partial last word (len % 64 != 0) and second_two_end all-2 / all-3+ / mixed / empty buckets" {
+    const a = testing.allocator;
+
+    // 1. Construct vocabs with string_body_noquote.len in {0, 1, 63, 64, 65, 127, 129} to hammer @ctz bitset tail!
+    for ([_]usize{ 0, 1, 63, 64, 65, 127, 129 }) |n_nq| {
+        var arena = std.heap.ArenaAllocator.init(a);
+        const aa = arena.allocator();
+        var vocab: std.ArrayList(?[]const u8) = .empty;
+        // Core JSON tokens + second_two_end bucket edge cases:
+        // - ('{', '"'): all len == 2
+        // - ('{', ' '): all len >= 3
+        // - ('"', 'a'): mixed len == 2 and len >= 3
+        // - ('[', ']'): single 2-byte token
+        const base = [_][]const u8{
+            "{", "}", "[", "]", ":", ",", "\"", " ", "1", "true", "false", "null",
+            "{\"", // len 2 only in ('{', '"')
+            "{  ", "{   \"", // len >= 3 only in ('{', ' ')
+            "\"a", "\"ab", "\"a\":1", // mixed len 2 & >= 3 in ('"', 'a')
+            "[]", // single len 2
+            "a\"",   "\\\"\"", // quote-bearing string body tokens
+            "plain",
+        };
+        for (base) |t| try vocab.append(aa, try aa.dupe(u8, t));
+        // Add `n_nq` distinct quote-free non-plain string-body tokens (e.g. `\n`, `\t`, `\u0041`, truncated UTF-8 lead `\xC3`, etc.)
+        for (0..n_nq) |k| {
+            const tok = try std.fmt.allocPrint(aa, "\\n{d}", .{k});
+            try vocab.append(aa, tok);
+        }
+        try vocab.append(aa, null); // EOS
+
+        var tb = try TokenBytes.init(arena, vocab.items, @intCast(vocab.items.len - 1));
+        defer tb.deinit();
+        try testing.expectEqual(n_nq, tb.string_body_noquote.len);
+
+        // Verify second_two_end invariants across all (b, c).
+        for (0..256) |b| {
+            for (0..SECOND_BYTES) |c| {
+                const lo = tb.second_off[b][c];
+                const two_end = tb.second_two_end[b][c];
+                const hi = tb.second_off[b][c + 1];
+                try testing.expect(lo <= two_end and two_end <= hi);
+                const lens = tb.by_first_multi[b].items(.len);
+                for (lo..two_end) |idx| try testing.expectEqual(@as(u32, 2), lens[idx]);
+                for (two_end..hi) |idx| try testing.expect(lens[idx] >= 3);
+            }
+        }
+
+        // Compare buildMask vs bruteMask across string-body (cold fill + warm hit + room=0,1,2,3,unbounded) and non-string states!
+        var schema = try parseSchema(a, "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\",\"maxLength\":4}},\"additionalProperties\":false}");
+        defer schema.deinit();
+        var g = try Grammar.init(a, &schema);
+        defer g.deinit();
+
+        const fast = try a.alloc(bool, vocab.items.len);
+        defer a.free(fast);
+        const brute = try a.alloc(bool, vocab.items.len);
+        defer a.free(brute);
+
+        for ("{\"a\":\"hi\"}") |ch| {
+            // Run twice at each position: first fills StringBodyCache, second hits it!
+            for (0..2) |_| {
+                const res = buildMask(&g, &tb, fast);
+                try bruteMask(&g, &tb, brute);
+                try testing.expectEqualSlices(bool, brute, fast);
+                var want_allowed: u32 = 0;
+                for (brute) |ok| want_allowed += @intFromBool(ok);
+                try testing.expectEqual(want_allowed, res.allowed);
+            }
+            try testing.expect(g.acceptByte(ch));
+        }
+        // Also check complete state (EOS allowed).
+        _ = buildMask(&g, &tb, fast);
+        try bruteMask(&g, &tb, brute);
+        try testing.expectEqualSlices(bool, brute, fast);
+    }
+}

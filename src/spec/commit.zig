@@ -1946,3 +1946,162 @@ test "FilteredRow: SIMD scaledMax, dense softmax, min_p, top_p and residual pari
         }
     }
 }
+
+test "FilteredRow SIMD and sampleResidualFromRows: NaN/+inf/-inf/-0.0/floatMax, tail lengths, mismatched q/suppress" {
+    const a = std.testing.allocator;
+    const nan = std.math.nan(f32);
+    const pinf = std.math.inf(f32);
+    const ninf = -std.math.inf(f32);
+    const fmax = std.math.floatMax(f32);
+
+    // 1. Degenerate / empty / invalid temperatures / all-suppressed / all-NaN / all--inf
+    {
+        var r_empty = try FilteredRow.init(a, &.{}, null, .{ .temperature = 1.0 });
+        defer r_empty.deinit(a);
+        try std.testing.expectEqual(FilteredRow.Kind.degenerate, r_empty.kind);
+
+        const all_bad = [_]f32{ nan, ninf, nan, ninf, nan, ninf, nan, ninf, nan };
+        var r_bad = try FilteredRow.init(a, &all_bad, null, .{ .temperature = 1.0, .top_k = 4, .top_p = 0.9, .min_p = 0.05 });
+        defer r_bad.deinit(a);
+        try std.testing.expectEqual(FilteredRow.Kind.degenerate, r_bad.kind);
+
+        const finite_row = [_]f32{ 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0 };
+        const all_sup: [9]bool = @splat(true);
+        var r_sup = try FilteredRow.init(a, &finite_row, &all_sup, .{ .temperature = 1.0, .top_p = 0.8 });
+        defer r_sup.deinit(a);
+        try std.testing.expectEqual(FilteredRow.Kind.degenerate, r_sup.kind);
+
+        for ([_]f32{ 0.0, -1.0, pinf, nan }) |bad_t| {
+            var r_t = try FilteredRow.init(a, &finite_row, null, .{ .temperature = bad_t });
+            defer r_t.deinit(a);
+            try std.testing.expectEqual(FilteredRow.Kind.degenerate, r_t.kind);
+        }
+    }
+
+    // 2. Adversarial values (NaN, +inf, -inf, -0.0, +0.0, floatMax, -floatMax, normal mix) across lengths 1,7,8,9,15,16,17,1025
+    //    and suppress shapes (null, empty, shorter, equal, longer) across all (do_k, do_p, do_m) combos!
+    const lens = [_]usize{ 1, 7, 8, 9, 15, 16, 17, 1025 };
+    const combos = [_]sampler.SamplingParams{
+        .{ .temperature = 0.7, .top_k = 0, .top_p = 1.0, .min_p = 0.0 },
+        .{ .temperature = 0.7, .top_k = 0, .top_p = 1.0, .min_p = 0.05 },
+        .{ .temperature = 0.7, .top_k = 0, .top_p = 0.85, .min_p = 0.0 },
+        .{ .temperature = 0.7, .top_k = 0, .top_p = 0.85, .min_p = 0.05 },
+        .{ .temperature = 0.7, .top_k = 5, .top_p = 1.0, .min_p = 0.0 },
+        .{ .temperature = 0.7, .top_k = 5, .top_p = 1.0, .min_p = 0.05 },
+        .{ .temperature = 0.7, .top_k = 5, .top_p = 0.85, .min_p = 0.0 },
+        .{ .temperature = 0.7, .top_k = 5, .top_p = 0.85, .min_p = 0.05 },
+    };
+
+    var rng: u64 = 0xFACE_B00C_1337_C0DE;
+    for (lens) |n| {
+        const logits = try a.alloc(f32, n);
+        defer a.free(logits);
+        for (logits, 0..) |*v, i| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            v.* = switch (i % 19) {
+                0 => -0.0,
+                1 => 0.0,
+                3 => nan,
+                7 => ninf,
+                11 => if (n >= 16 and i == 11) pinf else 2.5,
+                13 => if (n >= 16 and i == 13) fmax else -120.0,
+                17 => -fmax,
+                else => @as(f32, @floatFromInt(@as(i32, @intCast(rng % 2000)) - 1000)) * 0.02,
+            };
+        }
+        // Build 5 suppress variants: null, empty, shorter, equal, longer
+        const sup_short_len = n / 2;
+        const sup_short = try a.alloc(bool, sup_short_len);
+        defer a.free(sup_short);
+        for (sup_short, 0..) |*b, i| b.* = (i % 5 == 0);
+        const sup_eq = try a.alloc(bool, n);
+        defer a.free(sup_eq);
+        for (sup_eq, 0..) |*b, i| b.* = (i % 7 == 2);
+        const sup_long = try a.alloc(bool, n + 11);
+        defer a.free(sup_long);
+        for (sup_long, 0..) |*b, i| b.* = (i % 9 == 4);
+
+        const sup_variants = [_]?[]const bool{ null, &.{}, sup_short, sup_eq, sup_long };
+        for (sup_variants) |sup| {
+            for (combos) |sp| {
+                const inv_t: f32 = 1.0 / sp.temperature;
+                var ref_max: f32 = ninf;
+                for (0..n) |i| ref_max = @max(ref_max, FilteredRow.scaledVal(logits, sup, i, inv_t));
+                var got = try FilteredRow.init(a, logits, sup, sp);
+                defer got.deinit(a);
+                if (!(ref_max > ninf)) {
+                    try std.testing.expectEqual(FilteredRow.Kind.degenerate, got.kind);
+                    continue;
+                }
+                const do_k = sp.top_k > 0 and sp.top_k < n;
+                const do_p = sp.top_p < 1.0;
+                const do_m = sp.min_p > 0.0;
+                if (!do_k and !do_p and !do_m) {
+                    try std.testing.expectEqual(FilteredRow.Kind.dense, got.kind);
+                    try std.testing.expectEqual(@as(u32, @bitCast(ref_max)), @as(u32, @bitCast(got.max_val)));
+                    var ref_z: f64 = 0.0;
+                    for (0..n) |i| {
+                        const sv = FilteredRow.scaledVal(logits, sup, i, inv_t);
+                        if (sv > ninf) {
+                            const d = @as(f64, ref_max) - @as(f64, sv);
+                            if (d < 89.0) ref_z += @exp(-d);
+                        }
+                    }
+                    try std.testing.expectApproxEqRel(1.0 / ref_z, got.inv_z, 1e-13);
+                } else {
+                    var want = try FilteredRow.buildFullSorted(a, logits, sup, sp, inv_t, ref_max, do_k, do_p, do_m);
+                    defer want.deinit(a);
+                    try std.testing.expectEqual(want.kind, got.kind);
+                    const we = want.entries();
+                    const ge = got.entries();
+                    try std.testing.expectEqual(we.len, ge.len);
+                    for (we, ge) |w, g| {
+                        try std.testing.expectEqual(w.id, g.id);
+                        try std.testing.expectApproxEqRel(@as(f64, w.prob), @as(f64, g.prob), 1e-6);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Mismatched q_logits.len < p_logits.len and q_logits.len > p_logits.len across dense/sparse/point_mass/degenerate!
+    {
+        var p_logits: [37]f32 = undefined;
+        var q_short: [19]f32 = undefined;
+        var q_long: [53]f32 = undefined;
+        var sup: [25]bool = undefined;
+        for (&p_logits, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 11)) * 0.3 - 1.5;
+        for (&q_short, 0..) |*v, i| v.* = @as(f32, @floatFromInt((i * 3) % 11)) * 0.25 - 1.0;
+        for (&q_long, 0..) |*v, i| v.* = @as(f32, @floatFromInt((i * 5) % 11)) * 0.25 - 1.0;
+        for (&sup, 0..) |*b, i| b.* = (i % 6 == 1);
+
+        const sp_d: sampler.SamplingParams = .{ .temperature = 0.8 };
+        const sp_s: sampler.SamplingParams = .{ .temperature = 0.8, .top_k = 7, .top_p = 0.9 };
+        var p_d = try FilteredRow.init(a, &p_logits, &sup, sp_d);
+        defer p_d.deinit(a);
+        var p_s = try FilteredRow.init(a, &p_logits, &sup, sp_s);
+        defer p_s.deinit(a);
+        var qs_d = try FilteredRow.init(a, &q_short, &sup, sp_d);
+        defer qs_d.deinit(a);
+        var ql_d = try FilteredRow.init(a, &q_long, &sup, sp_d);
+        defer ql_d.deinit(a);
+        var qs_s = try FilteredRow.init(a, &q_short, &sup, sp_s);
+        defer qs_s.deinit(a);
+        const q_pt = FilteredRow.pointMass(29);
+        const q_deg: FilteredRow = .{ .kind = .degenerate };
+
+        for ([_]f32{ 0.0, 0.01, 0.37, 0.73, 0.9999, 1.0 }) |u| {
+            try std.testing.expectEqual(refSampleResidual(&p_d, &p_logits, &qs_d, &q_short, &sup, u), sampleResidualFromRows(&p_d, &p_logits, &qs_d, &q_short, &sup, u));
+            try std.testing.expectEqual(refSampleResidual(&p_d, &p_logits, &ql_d, &q_long, &sup, u), sampleResidualFromRows(&p_d, &p_logits, &ql_d, &q_long, &sup, u));
+            try std.testing.expectEqual(refSampleResidual(&p_d, &p_logits, &qs_s, &q_short, &sup, u), sampleResidualFromRows(&p_d, &p_logits, &qs_s, &q_short, &sup, u));
+            try std.testing.expectEqual(refSampleResidual(&p_d, &p_logits, &q_pt, &q_short, &sup, u), sampleResidualFromRows(&p_d, &p_logits, &q_pt, &q_short, &sup, u));
+            try std.testing.expectEqual(refSampleResidual(&p_d, &p_logits, &q_deg, &q_short, &sup, u), sampleResidualFromRows(&p_d, &p_logits, &q_deg, &q_short, &sup, u));
+            try std.testing.expectEqual(refSampleResidual(&p_s, &p_logits, &qs_d, &q_short, &sup, u), sampleResidualFromRows(&p_s, &p_logits, &qs_d, &q_short, &sup, u));
+            try std.testing.expectEqual(refSampleResidual(&p_s, &p_logits, &qs_s, &q_short, &sup, u), sampleResidualFromRows(&p_s, &p_logits, &qs_s, &q_short, &sup, u));
+            try std.testing.expectEqual(refSampleResidual(&p_s, &p_logits, &q_pt, &q_short, &sup, u), sampleResidualFromRows(&p_s, &p_logits, &q_pt, &q_short, &sup, u));
+            try std.testing.expectEqual(refSampleResidual(&p_s, &p_logits, &q_deg, &q_short, &sup, u), sampleResidualFromRows(&p_s, &p_logits, &q_deg, &q_short, &sup, u));
+        }
+    }
+}

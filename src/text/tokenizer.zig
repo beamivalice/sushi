@@ -511,6 +511,7 @@ pub const Tokenizer = struct {
         }
         self.newline_vocab = 0;
         self.newline_token_count = 0;
+        if (self.defined_vocab_count != self.id_to_token.count()) self.refreshDefinedVocabSize();
         const vocab = self.defined_vocab_size;
         const count = self.id_to_token.count();
         if (vocab == 0 or count == 0) return;
