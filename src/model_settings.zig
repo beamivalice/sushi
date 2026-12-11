@@ -1121,6 +1121,13 @@ pub fn canonicalValue(spec: KeySpec, v: std.json.Value) std.json.Value {
         .float => |f| if (f == 0) return .{ .string = "off" },
         else => {},
     };
+    if (spec.kind == .number and spec.max_decimals == null) switch (v) {
+        .float => |f| if (f == 0) return .{ .integer = 0 },
+        .number_string => |s| if (std.fmt.parseFloat(f64, s)) |f| {
+            return if (f == 0) .{ .integer = 0 } else .{ .float = f };
+        } else |_| {},
+        else => {},
+    };
     return v;
 }
 
@@ -1162,7 +1169,11 @@ pub fn validate(spec: KeySpec, v: std.json.Value) EditError!void {
                 .number_string => |s| std.fmt.parseFloat(f64, s) catch return error.InvalidSetting,
                 else => return error.InvalidSetting,
             };
-            if (!std.math.isFinite(x) or (if (spec.min_exclusive) x <= spec.min else x < spec.min) or x > spec.max) return error.InvalidSetting;
+            const below_min = if (spec.min_exclusive)
+                x <= spec.min or @as(f32, @floatCast(x)) <= @as(f32, @floatCast(spec.min))
+            else
+                x < spec.min;
+            if (!std.math.isFinite(x) or below_min or x > spec.max) return error.InvalidSetting;
         },
         .choice => {
             if (spec.allow_number) switch (v) {

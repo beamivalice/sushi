@@ -174,9 +174,11 @@ fn loadedWith(config: *const model_mod.ModelConfig) model_settings.Override {
 /// Format-clean an f32 pack default into f64: print the f32 short, parse as f64,
 /// so 0.6 serializes as 0.6 instead of the f32->f64 drift 0.6000000238418579.
 fn cleanF64FromF32(v: f32) f64 {
+    const clean: f32 = if (v == 0) 0.0 else v;
     var buf: [64]u8 = undefined;
-    const text = std.fmt.bufPrint(&buf, "{d}", .{v}) catch return @floatCast(v);
-    return std.fmt.parseFloat(f64, text) catch @floatCast(v);
+    const text = std.fmt.bufPrint(&buf, "{d}", .{clean}) catch return @floatCast(clean);
+    const parsed = std.fmt.parseFloat(f64, text) catch @as(f64, @floatCast(clean));
+    return if (parsed == 0) 0.0 else parsed;
 }
 
 pub fn resolvedDefaults(config: *const model_mod.ModelConfig) model_settings.Override {
@@ -1655,7 +1657,7 @@ pub fn applyModelEditsOnEntry(
             const val: ?f64 = if (e.value) |v| switch (v) {
                 .integer => |i| @as(f64, @floatFromInt(i)),
                 .float => |f| if (f == 0) 0.0 else f,
-                .number_string => |s| std.fmt.parseFloat(f64, s) catch null,
+                .number_string => |s| if (std.fmt.parseFloat(f64, s)) |f| (if (f == 0) 0.0 else f) else |_| null,
                 else => null,
             } else null;
             if (eql(u8, e.key, "temperature")) {
@@ -2317,7 +2319,7 @@ test "settings api: a request names real keys with valid values, or is refused w
     try testing.expect(ok.ok.model_edits[1].value == null);
     try testing.expectEqualStrings("m", ok.ok.model_id.?);
 
-    try expectRejected("{\"model\":\"m\",\"set\":{\"temperature\":1}}", 400, "unknown_setting");
+    try expectRejected("{\"model\":\"m\",\"set\":{\"colour\":1}}", 400, "unknown_setting");
     try expectRejected("{\"server\":{\"colour\":1}}", 400, "unknown_setting");
     try expectRejected("{\"model\":\"m\",\"set\":{\"ssd_prefetch\":101}}", 400, "invalid_setting");
     try expectRejected("{\"server\":{\"models_dir\":\"relative\"}}", 400, "invalid_setting");
@@ -3219,14 +3221,19 @@ test "settings api: temperature, top_p and top_k bounds, clean defaults, and liv
     try testing.expectEqual(@as(i64, 0), overrideValue(loadedWith(&cfg), "top_k").?.integer);
 
     // Live hot-apply on a ready entry, including a null clear back to unset.
-    var entry: model_registry_mod.LoadedModel = .{ .state = .ready, .config = &cfg };
+    var reg = try model_registry_mod.ModelRegistry.init(a, testing.io, null, 2, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("m", "/tmp/m", 1);
+    entry.state = .ready;
+    entry.config = &cfg;
+    defer entry.config = null;
     const locks: model_settings.LaunchLocks = .{};
     const set_edits = [_]Edit{
         .{ .key = "temperature", .value = .{ .float = 0.3 } },
         .{ .key = "top_p", .value = .{ .float = 0.9 } },
         .{ .key = "top_k", .value = .{ .integer = 40 } },
     };
-    const res = applyModelEditsOnEntry(a, &entry, &set_edits, &locks);
+    const res = applyModelEditsOnEntry(a, entry, &set_edits, &locks);
     try testing.expectEqual(@as(usize, 3), res.applied);
     try testing.expectEqual(@as(?f64, 0.3), cfg.overrides.temperature);
     try testing.expectEqual(@as(?f64, 0.9), cfg.overrides.top_p);
@@ -3236,15 +3243,20 @@ test "settings api: temperature, top_p and top_k bounds, clean defaults, and liv
         .{ .key = "top_p", .value = null },
         .{ .key = "top_k", .value = null },
     };
-    const cleared = applyModelEditsOnEntry(a, &entry, &clear_edits, &locks);
+    const cleared = applyModelEditsOnEntry(a, entry, &clear_edits, &locks);
     try testing.expectEqual(@as(usize, 3), cleared.applied);
     try testing.expectEqual(@as(?f64, null), cfg.overrides.temperature);
     try testing.expectEqual(@as(?f64, null), cfg.overrides.top_p);
     try testing.expectEqual(@as(?u32, null), cfg.overrides.top_k);
+    // Reject f64->f32 underflow to 0.0 for exclusive-min top_p.
+    try expectRejected("{\"model\":\"m\",\"set\":{\"top_p\":1e-46}}", 400, "invalid_setting");
+    // Canonicalize -0.0 to 0 in canonicalValue and live edits.
+    const neg_zero = model_settings.canonicalValue(model_settings.findKey(&model_settings.model_keys, "temperature").?, .{ .float = -0.0 });
+    try testing.expectEqual(@as(i64, 0), neg_zero.integer);
     // A launch-flag lock keeps the live value: the save lands in the file only.
     var locked_locks: model_settings.LaunchLocks = .{};
-    locked_locks.modelMut("temperature").pin("{d}", .{0.7});
-    const blocked = applyModelEditsOnEntry(a, &entry, &.{.{ .key = "temperature", .value = .{ .float = 0.3 } }}, &locked_locks);
+    locked_locks.modelMut("temperature").pin("0.7", .{});
+    const blocked = applyModelEditsOnEntry(a, entry, &.{.{ .key = "temperature", .value = .{ .float = 0.3 } }}, &locked_locks);
     try testing.expectEqual(@as(usize, 0), blocked.applied);
     try testing.expectEqual(@as(?f64, null), cfg.overrides.temperature);
 }
@@ -5211,6 +5223,9 @@ test "settings api: writeSpec emits reaches_load=false for non-load keys and app
     defer parsed_specs.deinit();
     var seen_pt = false;
     var seen_mt = false;
+    var seen_temp = false;
+    var seen_top_p = false;
+    var seen_top_k = false;
     for (parsed_specs.value.array.items) |item| {
         const nm = item.object.get("name").?.string;
         if (std.mem.eql(u8, nm, "preserve_thinking")) {
@@ -5219,11 +5234,22 @@ test "settings api: writeSpec emits reaches_load=false for non-load keys and app
         } else if (std.mem.eql(u8, nm, "max_tokens")) {
             try testing.expectEqual(false, item.object.get("reaches_load").?.bool);
             seen_mt = true;
+        } else if (std.mem.eql(u8, nm, "temperature")) {
+            try testing.expectEqual(false, item.object.get("reaches_load").?.bool);
+            try testing.expect(item.object.get("min_exclusive") == null);
+            seen_temp = true;
+        } else if (std.mem.eql(u8, nm, "top_p")) {
+            try testing.expectEqual(false, item.object.get("reaches_load").?.bool);
+            try testing.expectEqual(true, item.object.get("min_exclusive").?.bool);
+            seen_top_p = true;
+        } else if (std.mem.eql(u8, nm, "top_k")) {
+            try testing.expectEqual(false, item.object.get("reaches_load").?.bool);
+            seen_top_k = true;
         } else {
             try testing.expect(item.object.get("reaches_load") == null);
         }
     }
-    try testing.expect(seen_pt and seen_mt);
+    try testing.expect(seen_pt and seen_mt and seen_temp and seen_top_p and seen_top_k);
 
     // 2. Live hot-reconfig on a ready entry with static ledger + RAM prefix cache.
     var reg = try model_registry_mod.ModelRegistry.init(a, io, null, 2, 0, null);

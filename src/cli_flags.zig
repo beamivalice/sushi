@@ -882,8 +882,8 @@ pub fn pinLaunchFlags(given: struct {
     if (settings_resolve.launch.prefill_chunk_max) |n| locks.modelMut("prefill_chunk_max").pin("{d}", .{n});
     if (settings_resolve.launch.prefill_chunk_min) |n| locks.modelMut("prefill_chunk_min").pin("{d}", .{n});
     if (given.serve_default_max_tokens > 0) locks.modelMut("max_tokens").pin("{d}", .{given.serve_default_max_tokens});
-    if (given.temp_flag) |t| locks.modelMut("temperature").pin("{d}", .{t});
-    if (given.top_p_flag) |p| locks.modelMut("top_p").pin("{d}", .{p});
+    if (given.temp_flag) |t| locks.modelMut("temperature").pin("{d}", .{if (t == 0) @as(f32, 0.0) else t});
+    if (given.top_p_flag) |p| locks.modelMut("top_p").pin("{d}", .{if (p == 0) @as(f32, 0.0) else p});
     if (given.top_k_flag) |k| locks.modelMut("top_k").pin("{d}", .{k});
     if (given.vision) |v| locks.modelMut("vision").pin("{s}", .{if (v) "on" else "off"});
     if (model_parse.configOverridesSetRope()) locks.modelMut("yarn_factor").pin("--config-overrides", .{});
