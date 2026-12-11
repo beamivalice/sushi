@@ -2656,3 +2656,47 @@ test "GroupCache.resolveInto sparse-clear: scratch.last and scratch.counts stay 
         scratch.end();
     }
 }
+
+test "GroupCache.resolveInto sparse-clear stress across random expert sets, spills, empties, and errors" {
+    const t = std.testing;
+    const E: u16 = 256;
+    var cache = try GroupCache.init(t.allocator, 16, E);
+    defer cache.deinit();
+    var scratch: RouteScratch = .{};
+    defer scratch.deinit(t.allocator);
+
+    var rng: u64 = 0x9E37_79B9_7F4A_7C15;
+    var occ_buf: [64]u16 = undefined;
+    for (0..200) |round| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        const len: usize = @intCast(rng % 40);
+        for (0..len) |j| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            occ_buf[j] = @intCast(rng % E);
+        }
+        try scratch.begin(t.allocator, len, E);
+        if (round % 17 == 0 and len > 0) {
+            // Inject ExpertOutOfRange at first, middle, or last index.
+            const bad_pos = (round / 17) % len;
+            occ_buf[bad_pos] = E + @as(u16, @intCast(round % 5));
+            const res_err = if ((round & 1) == 0)
+                cache.resolveInto(&scratch, occ_buf[0..len], true)
+            else
+                cache.resolveInto(&scratch, occ_buf[0..len], false);
+            try t.expectError(error.ExpertOutOfRange, res_err);
+        } else {
+            const res = if ((round & 1) == 0)
+                try cache.resolveInto(&scratch, occ_buf[0..len], true)
+            else
+                try cache.resolveInto(&scratch, occ_buf[0..len], false);
+            for (res.bindings) |b| if (!b.hit) if (b.slot) |sl| cache.markReady(sl);
+        }
+        for (scratch.last[0..E]) |v| try t.expectEqual(std.math.maxInt(usize), v);
+        for (scratch.counts[0..E]) |c| try t.expectEqual(@as(u32, 0), c);
+        scratch.end();
+    }
+}

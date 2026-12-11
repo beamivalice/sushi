@@ -2043,3 +2043,90 @@ test "sampleStep: counted penalties and pre-sized padded grammar mask match unco
     try mlx.check(mlx.mlx_array_item_int32(&fast2_tok, fast2));
     try testing.expectEqual(ref2_tok, fast2_tok);
 }
+
+test "sampleStep: counted penalties under rollback/truncation/rewind/vocab-change and short/equal/long grammar masks" {
+    const a = testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    var counter: seen_penalty.Counter = .{};
+    defer counter.deinit();
+
+    const sp: SamplingParams = .{
+        .temperature = 0.0,
+        .repeat_penalty = 1.6,
+        .presence_penalty = 0.5,
+        .frequency_penalty = 0.7,
+    };
+
+    const sequences = [_][]const u32{
+        &.{ 3, 3, 3, 5 }, // initial grow
+        &.{ 3, 3, 3, 5, 4, 4 }, // append
+        &.{ 3, 3 }, // rollback / truncation!
+        &.{ 2, 3, 5 }, // different first id (slot reuse)!
+        &.{ 2, 3, 6 }, // same length, different last id!
+        &.{}, // empty after non-empty
+        &.{ 4, 4, 4, 4, 4, 3, 3 }, // regrow
+    };
+
+    for ([_]usize{ 16, 24, 16 }) |vocab| {
+        const host_logits = try a.alloc(f32, vocab);
+        defer a.free(host_logits);
+        for (host_logits, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) * 0.1 - 1.0;
+        host_logits[3] = 5.0;
+        host_logits[4] = 4.9;
+        host_logits[5] = 4.8;
+        host_logits[vocab - 1] = 100.0; // must be masked out when outside mask
+
+        const shape = [_]c_int{ 1, 1, @intCast(vocab) };
+        const logits = try mlx.newData(host_logits.ptr, &shape, .float32);
+        defer _ = mlx.mlx_array_free(logits);
+
+        // Test short (< vocab), equal (== vocab), and longer (> vocab) grammar masks!
+        const m_short = try a.alloc(bool, vocab - 4);
+        defer a.free(m_short);
+        @memset(m_short, false);
+        m_short[3] = true;
+        m_short[4] = true;
+        m_short[5] = true;
+
+        const m_eq = try a.alloc(bool, vocab);
+        defer a.free(m_eq);
+        @memset(m_eq, false);
+        @memcpy(m_eq[0..m_short.len], m_short);
+
+        const m_long = try a.alloc(bool, vocab + 7);
+        defer a.free(m_long);
+        @memset(m_long, true); // even with true in tail > vocab, maskForLogitVocab truncates to vocab!
+        @memcpy(m_long[0..vocab], m_eq);
+
+        for (sequences) |seq| {
+            for ([_][]const bool{ m_short, m_eq, m_long }) |mask| {
+                const ref_lazy = try sut.sampleStep(a, .{
+                    .logits = logits,
+                    .sampling = sp,
+                    .generated = seq,
+                    .grammar = mask,
+                }, s);
+                defer _ = mlx.mlx_array_free(ref_lazy);
+                try mlx.check(mlx.mlx_array_eval(ref_lazy));
+                var ref_tok: i32 = -1;
+                try mlx.check(mlx.mlx_array_item_int32(&ref_tok, ref_lazy));
+
+                const fast_lazy = try sut.sampleStep(a, .{
+                    .logits = logits,
+                    .sampling = sp,
+                    .generated = seq,
+                    .grammar = mask,
+                    .counter = &counter,
+                }, s);
+                defer _ = mlx.mlx_array_free(fast_lazy);
+                try mlx.check(mlx.mlx_array_eval(fast_lazy));
+                var fast_tok: i32 = -1;
+                try mlx.check(mlx.mlx_array_item_int32(&fast_tok, fast_lazy));
+
+                try testing.expectEqual(ref_tok, fast_tok);
+            }
+        }
+    }
+}

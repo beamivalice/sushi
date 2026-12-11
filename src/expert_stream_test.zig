@@ -3586,3 +3586,117 @@ test "expert stream: Prepared inline remapped pool (K <= 32), heap fallback (K >
     }
     try t.expectEqual(std.math.maxInt(u32), eng.remapped_pool_free.load(.acquire));
 }
+
+test "expert stream: Engine remapped_pool >32 simultaneous buffers (64 alive), scrambled reuse, and 8-thread lock-free stress" {
+    const t = std.testing;
+    var fx: OneSlotPools = undefined;
+    try fx.open(t.allocator);
+    defer fx.close();
+    const eng = &fx.eng;
+
+    // 1. Hold 64 simultaneous remapped buffers (first 32 inline slots, next 32 heap fallback),
+    //    write unique patterns to verify zero aliasing, free in scrambled order, re-acquire 16 inline slots, then release all.
+    var bufs: [64]Engine.RemappedBuf = undefined;
+    var slot_seen: u32 = 0;
+    for (0..64) |i| {
+        const len: usize = (i % 32) + 1;
+        bufs[i] = try eng.allocRemapped(len);
+        if (i < 32) {
+            const sl = bufs[i].slot orelse return error.TestUnexpectedResult;
+            const bit: u32 = @as(u32, 1) << @intCast(sl);
+            try t.expect((slot_seen & bit) == 0);
+            slot_seen |= bit;
+        } else {
+            try t.expect(bufs[i].slot == null);
+        }
+        @memset(bufs[i].slice, @intCast(0x1000 + i));
+    }
+    try t.expectEqual(@as(u32, 0), eng.remapped_pool_free.load(.acquire));
+    // Verify no slot aliased any other buffer.
+    for (0..64) |i| {
+        for (bufs[i].slice) |v| try t.expectEqual(@as(u16, @intCast(0x1000 + i)), v);
+    }
+    // Free even indices first (releases 16 inline slots + 16 heap buffers).
+    var idx: usize = 0;
+    while (idx < 64) : (idx += 2) eng.releaseRemappedBuf(bufs[idx]);
+    try t.expectEqual(@as(u32, 16), @popCount(eng.remapped_pool_free.load(.acquire)));
+    // Re-allocate 16 buffers: all 16 must land in inline slots!
+    var reused: [16]Engine.RemappedBuf = undefined;
+    for (0..16) |i| {
+        reused[i] = try eng.allocRemapped(8);
+        try t.expect(reused[i].slot != null);
+        @memset(reused[i].slice, @intCast(0x2000 + i));
+    }
+    try t.expectEqual(@as(u32, 0), eng.remapped_pool_free.load(.acquire));
+    // Verify odd buffers still intact!
+    idx = 1;
+    while (idx < 64) : (idx += 2) {
+        for (bufs[idx].slice) |v| try t.expectEqual(@as(u16, @intCast(0x1000 + idx)), v);
+    }
+    for (reused) |b| eng.releaseRemappedBuf(b);
+    idx = 1;
+    while (idx < 64) : (idx += 2) eng.releaseRemappedBuf(bufs[idx]);
+    try t.expectEqual(std.math.maxInt(u32), eng.remapped_pool_free.load(.acquire));
+
+    // 2. 8-thread concurrent lock-free allocRemapped / releaseRemappedBuf stress with atomic double-claim detector!
+    // Note: pass page_allocator via thread-local heap fallback? Wait: eng.allocator is testing.allocator (which is thread-safe in Zig!).
+    const Ctx = struct {
+        eng: *Engine,
+        claimed: std.atomic.Value(u32) = .init(0),
+        collision: std.atomic.Value(bool) = .init(false),
+        corrupted: std.atomic.Value(bool) = .init(false),
+    };
+    var ctx: Ctx = .{ .eng = eng };
+    const worker = struct {
+        fn run(c: *Ctx, tid: usize) void {
+            var held: [6]?Engine.RemappedBuf = @splat(null);
+            var rng: u64 = 0x123456789ABCDEF0 ^ (@as(u64, tid + 1) *% 0x9E3779B97F4A7C15);
+            for (0..2000) |step| {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                const pos = step % held.len;
+                if (held[pos]) |old| {
+                    // Check our sentinel stayed intact before releasing.
+                    const want: u16 = @intCast(((tid & 0xF) << 12) | (pos & 0xF));
+                    for (old.slice) |v| {
+                        if (v != want) c.corrupted.store(true, .release);
+                    }
+                    if (old.slot) |sl| {
+                        const bit: u32 = @as(u32, 1) << @intCast(sl);
+                        _ = c.claimed.fetchAnd(~bit, .acq_rel);
+                    }
+                    c.eng.releaseRemappedBuf(old);
+                    held[pos] = null;
+                }
+                const len: usize = @intCast((rng % 36) + 1); // exercises both <= 32 inline and > 32 heap fallback!
+                const b = c.eng.allocRemapped(len) catch continue;
+                if (b.slot) |sl| {
+                    const bit: u32 = @as(u32, 1) << @intCast(sl);
+                    const prev = c.claimed.fetchOr(bit, .acq_rel);
+                    if ((prev & bit) != 0) c.collision.store(true, .release);
+                }
+                const want: u16 = @intCast(((tid & 0xF) << 12) | (pos & 0xF));
+                @memset(b.slice, want);
+                held[pos] = b;
+            }
+            for (held) |maybe| {
+                if (maybe) |old| {
+                    if (old.slot) |sl| {
+                        const bit: u32 = @as(u32, 1) << @intCast(sl);
+                        _ = c.claimed.fetchAnd(~bit, .acq_rel);
+                    }
+                    c.eng.releaseRemappedBuf(old);
+                }
+            }
+        }
+    }.run;
+
+    var threads: [8]std.Thread = undefined;
+    for (&threads, 0..) |*th, tid| th.* = try std.Thread.spawn(.{}, worker, .{ &ctx, tid });
+    for (threads) |th| th.join();
+    try t.expect(!ctx.collision.load(.acquire));
+    try t.expect(!ctx.corrupted.load(.acquire));
+    try t.expectEqual(@as(u32, 0), ctx.claimed.load(.acquire));
+    try t.expectEqual(std.math.maxInt(u32), eng.remapped_pool_free.load(.acquire));
+}

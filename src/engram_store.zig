@@ -4071,3 +4071,77 @@ test "engram_store RowCache division-free invariants: victimScore exactness, Lem
         try testing.expectEqualSlices(u8, &.{ 10, 11, 30, 31, 40, 41 }, s_out[0..6]);
     }
 }
+
+test "RowCache setIndex worst-case u32 spread and exhaustive victimScore wrapping deltas" {
+    const testing = std.testing;
+    // 1. Test non-power-of-2 & power-of-2 nsets across edge & worst-case spreads.
+    const test_nsets = [_]usize{ 1, 2, 3, 5, 6, 7, 9, 15, 16, 17, 31, 33, 63, 65, 127, 129, 255, 257, 1023, 1025, 4095, 4097, 65535, 65537 };
+    for (test_nsets) |nsets| {
+        var cache = try RowCache.init(testing.allocator, nsets * RowCache.WAYS, 4, 0);
+        defer cache.deinit();
+        const max32: u32 = std.math.maxInt(u32);
+        const n32: u32 = @intCast(nsets);
+        // Directly validate the exact reciprocal math for edge spreads including worst-case maxInt(u32) - (maxInt(u32) % nsets) - 1!
+        const rem_max: u32 = max32 % n32;
+        const edge_spreads = [_]u32{
+            0,
+            1,
+            n32 -| 1,
+            n32,
+            n32 +% 1,
+            (n32 *% 2) -% 1,
+            n32 *% 2,
+            (1 << 31) - 1,
+            1 << 31,
+            max32 - rem_max -| 1,
+            max32 - rem_max,
+            max32 - 1,
+            max32,
+        };
+        for (edge_spreads) |sp| {
+            const got: usize = if (cache.nsets_pow2)
+                @as(usize, sp & cache.nsets_mask)
+            else blk: {
+                const q: u64 = ((@as(u64, sp) * cache.nsets_rcp) >> 32) >> cache.nsets_shift;
+                const r: u64 = @as(u64, sp) - q * @as(u64, cache.nsets);
+                break :blk @intCast(if (r >= cache.nsets) r - cache.nsets else r);
+            };
+            try testing.expectEqual(@as(usize, sp) % nsets, got);
+        }
+        // Also fuzz setIndex on random u32 ids.
+        var rng: u32 = 0x1234_5678 ^ n32;
+        for (0..1024) |_| {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            const mixed: u32 = rng *% 0x9E37_79B1;
+            const spread: u32 = mixed ^ (mixed >> 16);
+            try testing.expectEqual(@as(usize, spread) % nsets, cache.setIndex(rng));
+        }
+    }
+
+    // 2. Exhaustive victimScore check across all 256 freq values and wrapping 24-bit tick pairs.
+    const edge_ticks = [_]u32{ 0, 1, 2, 255, 256, 0x7FFFFF, 0x800000, 0xFFFFFE, 0xFFFFFF };
+    for (edge_ticks) |now| {
+        for (edge_ticks) |age_tick| {
+            const dist: u64 = (now -% age_tick) & RowCache.AGE_TICK_MASK;
+            for (0..256) |freq| {
+                const packed_age: u32 = (@as(u32, @intCast(freq)) << RowCache.AGE_FREQ_SHIFT) | age_tick;
+                const want: u64 = (dist << 8) / (@as(u64, freq) + 1);
+                try testing.expectEqual(want, RowCache.victimScore(now, packed_age));
+            }
+        }
+    }
+    var rng64: u64 = 0xCAFE_BABE_DEAD_BEEF;
+    for (0..10000) |_| {
+        rng64 ^= rng64 << 13;
+        rng64 ^= rng64 >> 7;
+        rng64 ^= rng64 << 17;
+        const now: u32 = @truncate(rng64 & RowCache.AGE_TICK_MASK);
+        const packed_age: u32 = @truncate(rng64 >> 24);
+        const dist: u64 = (now -% (packed_age & RowCache.AGE_TICK_MASK)) & RowCache.AGE_TICK_MASK;
+        const freq: u64 = packed_age >> RowCache.AGE_FREQ_SHIFT;
+        const want: u64 = (dist << 8) / (freq + 1);
+        try testing.expectEqual(want, RowCache.victimScore(now, packed_age));
+    }
+}

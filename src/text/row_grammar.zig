@@ -57,19 +57,23 @@ pub fn advance(v: View, token: u32) Error!Advance {
 /// `open`: every token is legal and `out` was not written.
 pub const Mask = enum { open, masked };
 
-/// The tokens serial decode may sample next, written to `out` (`token_bytes.bytes.len` long) unless `open`.
+/// The tokens serial decode may sample next, written to `out[0..token_bytes.bytes.len]`
+/// (`out.len >= token_bytes.bytes.len`; any pre-zeroed padding tail past `token_bytes.bytes.len`
+/// is left untouched) unless `open`.
 pub fn maskFor(v: View, out: []bool) Error!Mask {
+    std.debug.assert(out.len >= v.token_bytes.bytes.len);
+    const active = out[0..v.token_bytes.bytes.len];
     switch (v.pstate.phase) {
         .reasoning => {
-            const excluded = try rp.applyReasoningMask(v.proto.?, v.pstate, v.grammar, v.token_bytes, out);
+            const excluded = try rp.applyReasoningMask(v.proto.?, v.pstate, v.grammar, v.token_bytes, active);
             return if (excluded == 0) .open else .masked;
         },
         .json_body => {
             if (v.grammar.dead) return .open;
-            var allowed = token_mask.buildMask(v.grammar, v.token_bytes, out).allowed;
+            var allowed = token_mask.buildMask(v.grammar, v.token_bytes, active).allowed;
             if (v.grammar.isComplete()) for (v.eos_ids) |eos| {
-                if (eos < out.len and !out[eos]) {
-                    out[eos] = true;
+                if (eos < active.len and !active[eos]) {
+                    active[eos] = true;
                     allowed += 1;
                 }
             };
@@ -637,4 +641,30 @@ test "R5C-10: stringBodyRoom returns null after high surrogate so token_mask for
     _ = try advance(v, tok_close);
     try testing.expect(!grammar.dead);
     try testing.expect(grammar.isComplete());
+}
+
+test "row_grammar.maskFor: padded logit-vocab mask preserves false tail in both reasoning and json_body phases" {
+    const a = testing.allocator;
+    var fx: Fixture = undefined;
+    try fx.init(.reasoning);
+    defer fx.deinit();
+
+    const padded_len = Fixture.words.len + 11;
+    const padded_mask = try a.alloc(bool, padded_len);
+    defer a.free(padded_mask);
+    @memset(padded_mask, false);
+
+    // In reasoning phase with an invalid close-crossing candidate (`think_close_bad`), maskFor must slice
+    // to `token_bytes.bytes.len` so `applyReasoningMask` neither asserts nor overwrites the false padding tail.
+    try testing.expectEqual(Mask.masked, try maskFor(fx.view(), padded_mask));
+    try testing.expect(!padded_mask[Fixture.think_close_bad]);
+    try testing.expect(padded_mask[Fixture.think_close_json]);
+    for (padded_mask[Fixture.words.len..]) |tail_bit| try testing.expect(!tail_bit);
+
+    // Transition to json_body and verify maskFor also preserves the false padding tail.
+    _ = try advance(fx.view(), Fixture.think_close_json);
+    try testing.expectEqual(rp.Phase.json_body, fx.pstate.phase);
+    try testing.expectEqual(Mask.masked, try maskFor(fx.view(), padded_mask));
+    try testing.expect(padded_mask[Fixture.quote]);
+    for (padded_mask[Fixture.words.len..]) |tail_bit| try testing.expect(!tail_bit);
 }
