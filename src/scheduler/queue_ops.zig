@@ -820,7 +820,8 @@ pub fn drainSlots(sch: *Scheduler, slots: []const *Slot) void {
         }
     };
     dropSsmGroupsBeforeDeinit(sch, slots);
-    deinitSlotsReturningPool(slots);
+    // Company still decoding (or prefilling) re-allocates the pool on its next tick: only the last finisher returns it.
+    deinitSlotsReturningPoolWith(slots, liveWorkCount(sch) > 0);
     for (models[0..n]) |c| arch_handle.rest(c);
     for (extra.items) |c| arch_handle.rest(c);
     if (overflow_rest_cfg) |c| arch_handle.rest(c);
@@ -898,7 +899,14 @@ fn dropSsmGroupsBeforeDeinit(sch: *Scheduler, slots: []const *Slot) void {
 /// Free finished slots on the inference thread. The request-end clear ran before this, so a
 /// slot that reserved its whole KV up front parked it in MLX's pool, sized to its own prompt
 /// (reused by no later request, and the admission bill never counts it back): return it.
+///
+/// The pool is returned only when nobody else decodes: a finish with company still decoding
+/// cleared MLX's buffer cache and the next tick re-allocated it (the x8 regression).
 pub fn deinitSlotsReturningPool(slots: []const *Slot) void {
+    deinitSlotsReturningPoolWith(slots, false);
+}
+
+pub fn deinitSlotsReturningPoolWith(slots: []const *Slot, has_live_work: bool) void {
     var returns_pool = false;
     var returns_engine_pool = false;
     for (slots) |s| {
@@ -912,11 +920,26 @@ pub fn deinitSlotsReturningPool(slots: []const *Slot) void {
         }
         s.deinit();
     }
-    if (returns_engine_pool) mlx.engine.trim();
-    if (!returns_pool) return;
+    if (returns_engine_pool and !has_live_work) mlx.engine.trim();
+    if (!returns_pool or has_live_work) return;
     const turn = mlx.engine.turnTo(false);
     defer turn.end();
     _ = mlx.mlx_clear_cache();
+}
+
+/// Slots still working on this scheduler: decoding (cancelled/finished/errored ones excluded, as the
+/// tick does) or prefilling (a cancelled prefill still holds buffers until its pass ends).
+pub fn liveWorkCount(sch: *Scheduler) usize {
+    sch.queue_mu.lockUncancelable(sch.io);
+    defer sch.queue_mu.unlock(sch.io);
+    var n: usize = 0;
+    for (sch.decoding.items) |s| {
+        if (s.joinsTick()) n += 1;
+    }
+    for (sch.prefilling.items) |p| {
+        if (!p.cancelled.load(.acquire)) n += 1;
+    }
+    return n;
 }
 
 /// Caller holds `queue_mu`; inference thread only (it owns the slots' arrays).

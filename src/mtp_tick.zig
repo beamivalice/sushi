@@ -29,6 +29,7 @@ const testing = std.testing;
 const scheduler_mod = @import("scheduler.zig");
 const slot_outcome = @import("slot_outcome.zig");
 const spec_cost_gate = @import("spec_cost_gate.zig");
+const group_spec_policy = @import("group_spec_policy.zig");
 const mtp_round = @import("mtp_round.zig");
 const mtp_policy = @import("mtp_policy.zig");
 const spec_types = @import("spec_types.zig");
@@ -630,6 +631,26 @@ const PlannerPrices = struct {
     }
 };
 
+/// The model's pooled acceptance across every grouped round, keyed by model identity, so a request the planner takes
+/// over starts from what the model measured instead of spending three trials per depth on its own
+/// (`group_spec_policy.PooledAcceptance`).
+const pooled_acceptance_max = 4;
+var pooled_acceptance_models: [pooled_acceptance_max]usize = @splat(0);
+var pooled_acceptance_pools: [pooled_acceptance_max]group_spec_policy.PooledAcceptance = @splat(.{});
+
+fn pooledAcceptanceFor(model: usize) *group_spec_policy.PooledAcceptance {
+    for (pooled_acceptance_models, 0..) |known, i| {
+        if (known == model) return &pooled_acceptance_pools[i];
+    }
+    // The oldest entry yields its slot: a model's pool is a prior, and a new model starts one.
+    const at = pooled_acceptance_models.len - 1;
+    std.mem.copyForwards(usize, pooled_acceptance_models[0..at], pooled_acceptance_models[1..]);
+    std.mem.copyForwards(group_spec_policy.PooledAcceptance, pooled_acceptance_pools[0..at], pooled_acceptance_pools[1..]);
+    pooled_acceptance_models[at] = model;
+    pooled_acceptance_pools[at] = .{};
+    return &pooled_acceptance_pools[at];
+}
+
 var planner_engaged_logged = false;
 var planner_calibration_block_logged = false;
 var planner_depth_two_reject_logged = false;
@@ -678,7 +699,7 @@ fn planProbe(
         // A row that cannot probe (a plain row, a room of 1, a budget under the probe's floor) rides the round plain
         // unless it already won a speculative width from `choose` (preserving calibrated peers when a new slot joins).
         const probed = switch (source) {
-            .calibrate => Planner.probeWidth(gen.mtp_planner_probes, gen.max_tokens -| gen.completion_tokens, row.cap),
+            .calibrate => group_spec_policy.probeWidthAtRoom(gen.mtp_planner_probes, gen.max_tokens -| gen.completion_tokens, row.cap),
             .recovery => gen.mtp_planner_recovery.width(gen.completion_tokens, gen.max_tokens -| gen.completion_tokens, row.cap, gen.mtp_planner_probes),
         };
         if (probed) |w| {
@@ -941,6 +962,12 @@ fn plannerTickRows(sch: *Scheduler, active: []*Slot) anyerror!bool {
         has_mtp = has_mtp or mtp_row;
         if (gen.sampling.think_bound) |tb| tb.observe(gen.generated_ids.items);
         const cap = if (mtp_row) plannerRowCap(gen) else 0;
+        // A row with no trials of its own starts from the model's pooled prior (capped at eight per depth), so a short
+        // stream calibrates without spending its whole budget on probes.
+        if (cap > 0 and gen.mtp_planner_history.trials[0] == 0) {
+            const pool = pooledAcceptanceFor(@intFromPtr(slot.model));
+            pool.prior(&gen.mtp_planner_history.trials, &gen.mtp_planner_history.accepted);
+        }
         rows[i] = .{ .history = &gen.mtp_planner_history, .cap = @intCast(cap), .latency_ms = sched_policy.STALL_CEILING_MS };
     }
     if (!has_mtp) return false;
@@ -1387,6 +1414,14 @@ fn observeGroupRound(live: []*Slot, states: []const mtp_round.MtpRoundState, exp
     }
     const ms = @as(f32, @floatFromInt(tick_sw.read())) / @as(f32, std.time.ns_per_ms);
     recordRound(&xfm.spec.mtp_group_cost, key, ms, emitted[0..live.len], probe_rows[0..probe_n]);
+    // The model's pool takes every grouped round (warm-up requests excluded), so a request the planner takes over
+    // starts from what the model measured.
+    const pool = pooledAcceptanceFor(@intFromPtr(live[0].model));
+    for (live, states) |slot, st| {
+        if (st.plain_rider or slot.decodeState().?.completion_tokens == 0) continue;
+        // `retained` counts the row's own next token too.
+        pool.observe(st.chain.n_drafted, st.retained -| 1);
+    }
 }
 
 /// Folds a round's measured wall into the cost table. A probe counts here, where its sample is recorded: a round the
@@ -2108,6 +2143,18 @@ test "a probe counts where the cost table records its round, and a round it does
     try testing.expectEqual(@as(u8, 1), r.probes(0).*);
     // The row beside it was not probing.
     try testing.expectEqual(@as(u8, 0), r.probes(1).*);
+}
+
+test "pooled acceptance: each model keeps its own prior and a new model starts one" {
+    const first = pooledAcceptanceFor(0xA000);
+    for (0..10) |_| first.observe(2, 2);
+    try testing.expect(first.calibratedNarrow());
+    const other = pooledAcceptanceFor(0xB000);
+    try testing.expect(!other.calibratedNarrow());
+    try testing.expectEqual(first, pooledAcceptanceFor(0xA000).*);
+    // Past the pool's slots the oldest yields: a fresh model never inherits another's acceptance.
+    for (0..8) |i| _ = pooledAcceptanceFor(0xC000 + i);
+    try testing.expect(!pooledAcceptanceFor(0xA000).calibratedNarrow());
 }
 
 test "transition pricing skips the first realized round after prime or width change" {

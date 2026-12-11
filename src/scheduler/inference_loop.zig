@@ -65,6 +65,8 @@ pub const LoopState = struct {
     last_decode_model: ?usize = null,
     /// The slot that unit was, while its prefill still runs.
     paid_for: ?*Slot = null,
+    /// Since the streams decoding last ticked: the burst-prefill gate serves them once they waited too long.
+    decode_idle: io_util.Stopwatch = .{ .io = undefined, .started_at = undefined },
 };
 
 pub const FillWaitCtx = struct {
@@ -156,7 +158,7 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
     var live_idle_since: ?io_util.Stopwatch = null;
     // A model that just loaded opens the warm window, as a finished request does: idle, the pack's wired pages go.
     var worked = !params.no_initial_load;
-    var loop: LoopState = .{};
+    var loop: LoopState = .{ .decode_idle = io_util.Stopwatch.init(sch.io) };
     defer loop.active.deinit(sch.allocator);
     while (!sch.shutdown.load(.acquire)) {
         // 0a. Drain slots queued for cleanup. Conn threads hand finished
@@ -370,14 +372,53 @@ pub fn loopUnit(sch: *Scheduler, loop: *LoopState) bool {
     };
     if (!waiting.any) {
         loop.paid_for = null;
-        return decodeTick(sch, &loop.active, &loop.share, &loop.model_share, &loop.last_decode_model, null);
+        const ran = decodeTick(sch, &loop.active, &loop.share, &loop.model_share, &loop.last_decode_model, null);
+        loop.decode_idle.reset();
+        return ran;
+    }
+    // A burst of short prompts drains first: eight arriving together then reach decode together instead of each one
+    // paying a repayment round before the next starts (the x8 worst-TTFT slope). The streams decoding are served
+    // once they waited past `BURST_DECODE_WAIT_NS`, so a steady decode set never starves behind the burst.
+    if (!waiting.left and waiting.n_dec > 0) {
+        if (pickBurstPrefillSlot(sch, loop.decode_idle.read())) |burst| {
+            loop.decode_idle.reset();
+            return runPrefillSlot(sch, loop, burst);
+        }
     }
     // The streams decoding are paid first, unless a client left its prefill: its connection waits on the next unit.
-    if (!waiting.left and loop.share.owed(scheduler_mod.prefillDecodeShareFor(waiting.n_dec, waiting.n_pref)) and decodeTick(sch, &loop.active, &loop.share, &loop.model_share, &loop.last_decode_model, loop.paid_for)) return true;
+    if (!waiting.left and loop.share.owed(scheduler_mod.prefillDecodeShareFor(waiting.n_dec, waiting.n_pref)) and decodeTick(sch, &loop.active, &loop.share, &loop.model_share, &loop.last_decode_model, loop.paid_for)) {
+        loop.decode_idle.reset();
+        return true;
+    }
     const slot = pickPrefillSlot(sch) orelse {
         loop.paid_for = null;
         return false;
     };
+    return runPrefillSlot(sch, loop, slot);
+}
+
+/// The earliest unstarted short prompt of the queued burst, if any (`sched_policy.burstPrefillWins`).
+pub fn pickBurstPrefillSlot(sch: *Scheduler, decode_wait_ns: ?u64) ?*Slot {
+    sch.queue_mu.lockUncancelable(sch.io);
+    defer sch.queue_mu.unlock(sch.io);
+    const all = sch.prefilling.items;
+    if (all.len == 0) return null;
+    const n = @min(all.len, sched_policy.MAX_BATCH_GROUP * 2);
+    var cands: [sched_policy.MAX_BATCH_GROUP * 2]sched_policy.BurstPrefillCand = undefined;
+    for (all[0..n], 0..) |slot, i| {
+        const sp = slot.prefillDriver();
+        cands[i] = .{
+            .unstarted = sp == null,
+            .uncached = slot.full_prompt.len -| (if (sp) |d| d.hot_matched else 0),
+            .arrival = slot.request_id,
+        };
+    }
+    const at = sched_policy.pickBurstPrefill(cands[0..n], decode_wait_ns) orelse return null;
+    return all[at];
+}
+
+/// One prefill unit of `slot`, then the loop's bookkeeping for it.
+fn runPrefillSlot(sch: *Scheduler, loop: *LoopState, slot: *Slot) bool {
     // A slot cancelled before its first unit: finishSlot (not raw markFinished) so the metrics sink counts the
     // cancellation; safe pre-prefill, since the commit no-ops with decodeState() == null.
     if (slot.prefillDriver() == null and slot.cancelled.load(.acquire)) {

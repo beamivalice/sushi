@@ -49,6 +49,58 @@ pub const probeGroupCopy = planner.probeGroupCopy;
 pub const probeGroupCopyExtend = planner.probeGroupCopyExtend;
 pub const GroupSchedState = planner.GroupSchedState;
 
+/// A probe round needs this many tokens left, not the 96 the per-request planner first asked for: a short stream
+/// could never calibrate, so every two-stream tick ran plain batched decode (2 users 201 -> 242-249 tok/s).
+pub const PROBE_MIN_ROOM: u32 = 32;
+
+/// `probeWidth` with the 32-token room floor: stage 1 anchors depth 1/2, stage 2 explores depth 3/4.
+pub fn probeWidthAtRoom(rounds: u8, remaining: u32, cap: u8) ?u8 {
+    if (remaining < PROBE_MIN_ROOM or rounds >= planner.CALIBRATION_DONE or cap == 0) return null;
+    if (rounds < planner.CALIBRATION_WIDE_START) return @min(@as(u8, 2), cap);
+    if (cap <= 2) return null;
+    return @min(@as(u8, 4), cap);
+}
+
+/// The model's pooled acceptance across every grouped round (warm-up requests excluded), so a request the planner
+/// takes over starts from what the model measured instead of spending three trials per depth on its own.
+pub const PooledAcceptance = struct {
+    /// A prior is trusted up to this many trials per depth; past it a request's own rounds take over.
+    pub const PRIOR_CAP: u16 = 8;
+
+    trials: [planner.MAX_DEPTH]u16 = @splat(0),
+    accepted: [planner.MAX_DEPTH]u16 = @splat(0),
+
+    pub fn observe(self: *PooledAcceptance, drafted: u32, retained: u32) void {
+        const count: usize = @min(drafted, planner.MAX_DEPTH);
+        if (count == 0) return;
+        const kept: usize = @min(retained, count);
+        for (0..count) |j| {
+            if (self.trials[j] >= 64) {
+                self.trials[j] /= 2;
+                self.accepted[j] /= 2;
+            }
+            self.trials[j] += 1;
+            if (j < kept) self.accepted[j] += 1;
+        }
+    }
+
+    /// The pooled trials and acceptances a fresh request starts from: capped at `PRIOR_CAP` per depth so its own
+    /// rounds decide within a few ticks.
+    pub fn prior(self: PooledAcceptance, trials: *[planner.MAX_DEPTH]u16, accepted: *[planner.MAX_DEPTH]u16) void {
+        for (0..planner.MAX_DEPTH) |j| {
+            const t = @min(self.trials[j], PRIOR_CAP);
+            const a = @min(self.accepted[j], t);
+            trials[j] = t;
+            accepted[j] = a;
+        }
+    }
+
+    /// Whether the pool measured the narrow widths a probe would price (depth 1 and 2).
+    pub fn calibratedNarrow(self: PooledAcceptance) bool {
+        return self.trials[0] >= PRIOR_CAP and self.trials[1] >= PRIOR_CAP;
+    }
+};
+
 const fast_test_policy: CostPolicy = .{
     .resident = .{ .base_ms = 12.5, .row_ms = 3.8, .draft_ms = 4.0 },
     .streamed = .{ .base_ms = 35.0, .row_ms = 14.0, .draft_ms = 5.0 },
@@ -66,6 +118,39 @@ const bounded_test_policy: CostPolicy = .{
     .guard_sparse_verify = true,
     .row_alpha = .{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } },
 };
+
+test "probe room: a short stream calibrates once 32 tokens are left, not 96" {
+    try std.testing.expectEqual(@as(?u8, null), probeWidthAtRoom(0, PROBE_MIN_ROOM - 1, 4));
+    try std.testing.expectEqual(@as(?u8, 2), probeWidthAtRoom(0, PROBE_MIN_ROOM, 4));
+    try std.testing.expectEqual(@as(?u8, 2), probeWidthAtRoom(planner.CALIBRATION_WIDE_START - 1, 64, 4));
+    try std.testing.expectEqual(@as(?u8, 4), probeWidthAtRoom(planner.CALIBRATION_WIDE_START, 64, 4));
+    try std.testing.expectEqual(@as(?u8, null), probeWidthAtRoom(planner.CALIBRATION_DONE, 64, 4));
+    try std.testing.expectEqual(@as(?u8, null), probeWidthAtRoom(0, 64, 0));
+}
+
+test "pooled acceptance: a fresh request starts from the model's prior, capped at eight trials per depth" {
+    var pool: PooledAcceptance = .{};
+    try std.testing.expect(!pool.calibratedNarrow());
+    for (0..20) |_| pool.observe(2, 2);
+    try std.testing.expect(pool.calibratedNarrow());
+    var trials: [planner.MAX_DEPTH]u16 = @splat(0);
+    var accepted: [planner.MAX_DEPTH]u16 = @splat(0);
+    pool.prior(&trials, &accepted);
+    try std.testing.expectEqual(PooledAcceptance.PRIOR_CAP, trials[0]);
+    try std.testing.expectEqual(PooledAcceptance.PRIOR_CAP, accepted[0]);
+    try std.testing.expectEqual(@as(u16, 0), trials[2]);
+    // A half-accepted depth keeps its ratio in the prior.
+    var pool2: PooledAcceptance = .{};
+    for (0..10) |_| pool2.observe(1, 1);
+    pool2.prior(&trials, &accepted);
+    try std.testing.expectEqual(PooledAcceptance.PRIOR_CAP, trials[0]);
+    try std.testing.expectEqual(PooledAcceptance.PRIOR_CAP, accepted[0]);
+    // The pool forgets old rounds, so a change of content class re-calibrates.
+    var pool3: PooledAcceptance = .{};
+    for (0..40) |_| pool3.observe(1, 0);
+    try std.testing.expectEqual(@as(u16, 0), pool3.accepted[0]);
+    try std.testing.expect(pool3.trials[0] < 64);
+}
 
 test "group spec policy: allocateGroupWidths concentrates verify rows on high-confidence slots and prunes low-confidence slots to 1" {
     // N=4 mixed: high-confidence slots get 4 rows, low-confidence slots prune to 1.
