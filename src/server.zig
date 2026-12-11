@@ -1264,6 +1264,8 @@ pub fn handleConnection(
         .board_workers_delete,
         .board_workers_max_turns,
         .board_worker_log,
+        .board_workers_external_register,
+        .board_workers_external_item,
         => {
             if (http_routes.boardRemoteRefused(http_conn.peerIsLoopback(stream), server_state.g_api_key != null or server_state.g_admin_key != null)) {
                 try http_conn.sendErrorResponse(allocator, stream, "403 Forbidden", "permission_error", "MCP message board access from another machine requires --api-key or --admin-key", 403);
@@ -1273,6 +1275,10 @@ pub fn handleConnection(
                 try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "mcp_disabled", "MCP message board is off (start with --mcp-port 12346)", 503);
                 return;
             };
+            if (r.id == .board_workers_external_item and std.mem.eql(u8, method, "GET")) {
+                try http_conn.sendMethodNotAllowed(allocator, stream, path, r.allow);
+                return;
+            }
             const query = if (std.mem.indexOfScalar(u8, raw_path, '?')) |qpos| raw_path[qpos + 1 ..] else "";
             const res = switch (r.id) {
                 .board_messages => ms.handleBoardMessages(allocator, query),
@@ -1290,6 +1296,13 @@ pub fn handleConnection(
                 .board_workers_delete => ms.handleBoardWorkerDelete(allocator, request_body),
                 .board_workers_max_turns => ms.handleBoardWorkerMaxTurns(allocator, request_body),
                 .board_worker_log => ms.handleBoardWorkerLog(allocator, http_routes.boardWorkerLogId(path) orelse "", query),
+                .board_workers_external_register => ms.handleBoardWorkerExternalRegister(allocator, request_body),
+                .board_workers_external_item => blk: {
+                    if (http_routes.boardWorkerExternalHeartbeatId(path)) |eid| {
+                        break :blk ms.handleBoardWorkerExternalHeartbeat(allocator, eid, request_body);
+                    }
+                    break :blk ms.handleBoardWorkerExternalDelete(allocator, http_routes.boardWorkerExternalId(path) orelse "", request_body);
+                },
                 else => unreachable,
             };
             defer res.deinit(allocator);

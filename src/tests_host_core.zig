@@ -38,6 +38,7 @@ test {
     _ = @import("mcp/worker_pool_test.zig");
     _ = @import("mcp/stdio_test.zig");
     _ = @import("mcp/worker_log.zig");
+    _ = @import("mcp/external_workers.zig");
     _ = @import("gemini.zig");
     _ = @import("request_arm.zig");
     _ = @import("request_model.zig");

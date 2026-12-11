@@ -1904,3 +1904,146 @@ test "mcp/http_server: stopAndDeinit cancels in-flight POST /board/workers/spawn
         try std.testing.expect(std.mem.indexOf(u8, resp, "no_model_loaded") == null);
     }
 }
+
+test "mcp/http_server: external register/heartbeat/merged workers/log/pause/abort/delete over HTTP" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    const srv = try HttpMcpServer.start(a, io, .{
+        .listen_port = 0,
+        .sushi_url = "http://127.0.0.1:1",
+        .mcp_root = root_real,
+    });
+    defer srv.stopAndDeinit();
+    const p = srv.port();
+
+    const post = struct {
+        fn call(alloc: std.mem.Allocator, port_num: u16, method: []const u8, path: []const u8, body: []const u8) ![]u8 {
+            const req = if (body.len == 0 and std.mem.eql(u8, method, "DELETE"))
+                try std.fmt.allocPrint(alloc, "{s} {s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .{ method, path, port_num })
+            else
+                try std.fmt.allocPrint(alloc, "{s} {s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ method, path, port_num, body.len, body });
+            defer alloc.free(req);
+            return sendRawHttp(alloc, port_num, req);
+        }
+    }.call;
+
+    // Register, duplicate rejection.
+    {
+        const resp = try post(a, p, "POST", "/board/workers/external/register", "{\"name\":\"ext-http\",\"model\":\"demo/ext-1\",\"access_mode\":\"full_access\"}");
+        defer a.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "200 OK") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"flavor\":\"external\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"worker_id\":\"ext-1\"") != null);
+    }
+    {
+        const resp = try post(a, p, "POST", "/board/workers/external/register", "{\"name\":\"ext-http\"}");
+        defer a.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "409 Conflict") != null);
+    }
+    // Heartbeat with telemetry + log entries.
+    {
+        const resp = try post(a, p, "POST", "/board/workers/external/ext-1/heartbeat", "{\"state\":\"running\",\"turns\":2,\"tool_calls\":3,\"prompt_tokens\":900,\"context_tokens\":4000,\"max_context_tokens\":16000,\"thinking_text\":\"working\",\"logs\":[{\"turn\":1,\"category\":\"thinking\",\"kind\":\"thinking\",\"text\":\"step one\"}]}");
+        defer a.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "200 OK") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"commands\":[]") != null);
+    }
+    // Merged into GET /board/workers with native row shape.
+    {
+        const resp = try post(a, p, "GET", "/board/workers", "");
+        defer a.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"name\":\"ext-http\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"flavor\":\"external\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"ctx_pct\":25") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"turn_budget\":96") != null);
+    }
+    // Log drawer endpoint.
+    {
+        const resp = try post(a, p, "GET", "/board/workers/ext-1/log", "");
+        defer a.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "200 OK") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"flavor\":\"external\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "step one") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"thinking_text\"") != null);
+    }
+    // Unknown ext id log -> 404; unknown heartbeat -> 404.
+    {
+        const resp = try post(a, p, "GET", "/board/workers/ext-999/log", "");
+        defer a.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "404 Not Found") != null);
+    }
+    {
+        const resp = try post(a, p, "POST", "/board/workers/external/ext-999/heartbeat", "{}");
+        defer a.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "404 Not Found") != null);
+    }
+    // Pause (queued) then heartbeat drains it; resume same way.
+    {
+        const resp = try post(a, p, "POST", "/board/workers/pause", "{\"worker_id\":\"ext-1\"}");
+        defer a.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"command\":\"pause\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"state\":\"paused\"") != null);
+    }
+    {
+        const resp = try post(a, p, "POST", "/board/workers/external/ext-1/heartbeat", "{\"state\":\"paused\"}");
+        defer a.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"command\":\"pause\"") != null);
+    }
+    {
+        const resp = try post(a, p, "POST", "/board/workers/resume", "{\"worker_id\":\"ext-1\"}");
+        defer a.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"command\":\"resume\"") != null);
+    }
+    // Delete refuses live worker; abort queues exit; then delete succeeds.
+    {
+        const resp = try post(a, p, "POST", "/board/workers/delete", "{\"worker_id\":\"ext-1\"}");
+        defer a.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "409 Conflict") != null);
+    }
+    {
+        const resp = try post(a, p, "POST", "/board/workers/abort", "{\"worker_id\":\"ext-1\",\"terminate\":true}");
+        defer a.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"command\":\"abort\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"state\":\"exited\"") != null);
+    }
+    {
+        const resp = try post(a, p, "POST", "/board/workers/external/ext-1/heartbeat", "{}");
+        defer a.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"command\":\"abort\"") != null);
+    }
+    {
+        const resp = try post(a, p, "POST", "/board/workers/delete", "{\"worker_id\":\"ext-1\"}");
+        defer a.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"deleted\":1") != null);
+    }
+    // DELETE route (unregister + drop) on a fresh worker.
+    {
+        const resp = try post(a, p, "POST", "/board/workers/external/register", "{\"name\":\"ext-del\"}");
+        defer a.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"worker_id\":\"ext-2\"") != null);
+    }
+    {
+        const resp = try post(a, p, "DELETE", "/board/workers/external/ext-2", "");
+        defer a.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "200 OK") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"deleted\":1") != null);
+    }
+    {
+        const resp = try post(a, p, "GET", "/board/workers/ext-2/log", "");
+        defer a.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "404 Not Found") != null);
+    }
+}
+
+test "mcp/http_server: external path extractors" {
+    try std.testing.expectEqualStrings("ext-7", sut.extractExternalWorkerId("/board/workers/external/ext-7").?);
+    try std.testing.expectEqualStrings("ext-7", sut.extractExternalHeartbeatId("/board/workers/external/ext-7/heartbeat").?);
+    try std.testing.expect(sut.extractExternalHeartbeatId("/board/workers/external/register") == null);
+    try std.testing.expect(sut.extractExternalWorkerId("/board/workers/external/register") != null); // id == "register" (guarded by route order)
+    try std.testing.expect(sut.extractExternalWorkerId("/board/workers/external/") == null);
+    try std.testing.expect(sut.extractExternalWorkerId("/board/workers/external/a/b") == null);
+}

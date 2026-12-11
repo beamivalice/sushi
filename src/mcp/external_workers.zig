@@ -1,0 +1,1224 @@
+//! Provider-agnostic registry for external board workers.
+//!
+//! An external worker is any out-of-process agent (script, CLI, or remote
+//! harness) that registers itself over HTTP, sends periodic heartbeats with
+//! telemetry + log entries, and drains queued control commands
+//! (`pause`/`resume`/`abort`/`steer`) from heartbeat responses. Sushi never
+//! launches, authenticates beyond the board's existing gates, or knows
+//! anything about the worker's provider/model backend: the worker merely
+//! reports its display `model` string in telemetry.
+//!
+//! Lock order: `ExternalWorkerRegistry.mu` is a leaf lock. Registry rows are
+//! rendered with exactly the same JSON shape as `WorkerPool` status rows
+//! (with `"flavor":"external"`), and the log renderer mirrors
+//! `WorkerLog.queryJsonWithLive`, so the WebUI board renders external rows
+//! through the same code paths as native `sushi` workers.
+const std = @import("std");
+const json_text = @import("../text/json_text.zig");
+const mcp_board = @import("board.zig");
+const mcp_namer = @import("namer.zig");
+const worker_log = @import("worker_log.zig");
+const worker_types = @import("worker_types.zig");
+
+pub const AccessMode = worker_types.AccessMode;
+pub const WorkerState = worker_types.WorkerState;
+pub const LogCategory = worker_log.LogCategory;
+
+/// Prefix of every server-generated external worker id (`ext-<base36 seq>`).
+pub const ID_PREFIX = "ext-";
+/// Default heartbeat TTL: a `running`/`idle` worker silent for longer than
+/// this transitions to `exited` (see `expireLocked`).
+pub const DEFAULT_TTL_MS: i64 = 45_000;
+/// Smallest accepted positive TTL (smaller positive values are clamped up).
+pub const MIN_TTL_MS: i64 = 1_000;
+/// Largest accepted TTL (larger values are clamped down). `ttl_ms == 0` disables expiry.
+pub const MAX_TTL_MS: i64 = 10 * 60 * 1000;
+pub const MAX_EXTERNAL_WORKERS: usize = 64;
+pub const MAX_PENDING_COMMANDS: usize = 64;
+pub const MAX_LOGS_PER_HEARTBEAT: usize = 512;
+pub const MAX_RECENT_EVENTS: usize = worker_types.MAX_RECENT_EVENTS;
+
+pub const Errors = error{
+    InvalidWorkerName,
+    InvalidWorkerId,
+    InvalidAccessMode,
+    DuplicateWorkerName,
+    DuplicateWorkerId,
+    TooManyWorkers,
+    WorkerNotFound,
+    WorkerNotRunning,
+    WorkerNotPaused,
+    WorkerStillActive,
+    EmptyMessage,
+    CommandQueueFull,
+    InvalidTurnBudget,
+};
+
+/// True when `id` carries the external-worker id prefix.
+pub fn isExternalId(id: []const u8) bool {
+    return std.mem.startsWith(u8, id, ID_PREFIX);
+}
+
+/// Formats `ext-<seq>` (lowercase base-36) into `buf`, returning the slice used.
+pub fn formatExternalId(seq: u64, buf: []u8) []const u8 {
+    const digits = "0123456789abcdefghijklmnopqrstuvwxyz";
+    var tmp: [20]u8 = undefined;
+    var n = seq;
+    var len: usize = 0;
+    if (n == 0) {
+        tmp[0] = '0';
+        len = 1;
+    }
+    while (n > 0) : (n /= 36) {
+        tmp[len] = digits[@intCast(n % 36)];
+        len += 1;
+    }
+    if (buf.len < ID_PREFIX.len + len) return "";
+    @memcpy(buf[0..ID_PREFIX.len], ID_PREFIX);
+    for (0..len) |i| buf[ID_PREFIX.len + i] = tmp[len - 1 - i];
+    return buf[0 .. ID_PREFIX.len + len];
+}
+
+fn isValidExternalId(id: []const u8) bool {
+    if (!isExternalId(id) or id.len <= ID_PREFIX.len or id.len > 48) return false;
+    for (id[ID_PREFIX.len..]) |c| {
+        if (!(std.ascii.isAlphanumeric(c) and !std.ascii.isUpper(c)) and c != '-' and c != '_') return false;
+    }
+    return true;
+}
+
+/// Same name rules as native workers: valid board sender, never reserved.
+pub fn isValidWorkerNameExt(name: []const u8) bool {
+    return mcp_board.isValidSender(name) and !mcp_namer.isReservedName(name);
+}
+
+fn clampTtlMs(ttl_ms: i64) i64 {
+    if (ttl_ms <= 0) return 0; // 0 (or negative input) disables expiry.
+    return @min(@max(ttl_ms, MIN_TTL_MS), MAX_TTL_MS);
+}
+
+pub const CommandKind = enum {
+    pause,
+    resume_cmd,
+    abort,
+    steer,
+
+    pub fn name(self: CommandKind) []const u8 {
+        return switch (self) {
+            .pause => "pause",
+            .resume_cmd => "resume",
+            .abort => "abort",
+            .steer => "steer",
+        };
+    }
+
+    pub fn parse(s: []const u8) ?CommandKind {
+        const t = std.mem.trim(u8, s, " \t\r\n");
+        if (std.mem.eql(u8, t, "pause")) return .pause;
+        if (std.mem.eql(u8, t, "resume")) return .resume_cmd;
+        if (std.mem.eql(u8, t, "abort")) return .abort;
+        if (std.mem.eql(u8, t, "steer")) return .steer;
+        return null;
+    }
+};
+
+const QueuedCommand = struct {
+    seq: u64,
+    kind: CommandKind,
+    text: ?[]u8 = null,
+
+    fn deinit(self: *QueuedCommand, allocator: std.mem.Allocator) void {
+        if (self.text) |t| allocator.free(t);
+        self.text = null;
+    }
+};
+
+/// Why a worker reached `.exited` (`ttl` expiry is revivable by a late heartbeat).
+const ExitReason = enum { none, ttl, aborted, unregistered, deleted };
+
+pub const RegisterInput = struct {
+    name: []const u8,
+    /// Optional client-proposed id; must look like `ext-<suffix>` when set.
+    worker_id: ?[]const u8 = null,
+    model: []const u8 = "",
+    access_mode: []const u8 = "full_access",
+    cwd: []const u8 = "",
+    cwd_rel: []const u8 = "",
+    max_context_tokens: u64 = worker_types.DEFAULT_MAX_CONTEXT_TOKENS,
+    compact_threshold_pct: u8 = worker_types.DEFAULT_COMPACT_THRESHOLD_PCT,
+    max_turns: u64 = worker_types.MAX_TURNS_PER_BURST,
+    /// Positive values clamp to `MIN_TTL_MS..=MAX_TTL_MS`; `0` disables expiry.
+    ttl_ms: ?i64 = null,
+    /// Initial state name (`running`/`idle`/`paused`); defaults to `running`.
+    state: ?[]const u8 = null,
+};
+
+pub const LogInput = struct {
+    turn: u64 = 0,
+    category: LogCategory,
+    kind: []const u8,
+    tool: ?[]const u8 = null,
+    is_error: ?bool = null,
+    duration_ms: ?i64 = null,
+    summary: ?[]const u8 = null,
+    text: ?[]const u8 = null,
+};
+
+pub const HeartbeatInput = struct {
+    state: ?[]const u8 = null,
+    model: ?[]const u8 = null,
+    turns: ?u64 = null,
+    burst_turns: ?u64 = null,
+    turn_budget: ?u64 = null,
+    max_turns: ?u64 = null,
+    tool_calls: ?u64 = null,
+    prompt_tokens: ?u64 = null,
+    completion_tokens: ?u64 = null,
+    cached_tokens: ?u64 = null,
+    context_tokens: ?u64 = null,
+    max_context_tokens: ?u64 = null,
+    ctx_pct: ?u8 = null,
+    compact_threshold_pct: ?u8 = null,
+    compactions: ?u32 = null,
+    compacting: ?bool = null,
+    /// Lifetime active seconds while running; folded into the stopwatch on apply.
+    active_sec: ?u64 = null,
+    active_tool: ?[]const u8 = null,
+    has_active_tool: bool = false,
+    active_tool_args: ?[]const u8 = null,
+    has_active_tool_args: bool = false,
+    last_error: ?[]const u8 = null,
+    has_last_error: bool = false,
+    thinking_text: ?[]const u8 = null,
+    thinking_chars: ?u64 = null,
+    assistant_text: ?[]const u8 = null,
+    latest_assistant_text: ?[]const u8 = null,
+    exit_code: ?i32 = null,
+    /// Pre-validated one-line event JSON objects appended to `recent_events`.
+    events: []const []const u8 = &.{},
+    logs: []const LogInput = &.{},
+};
+
+const OwnedLogEntry = struct {
+    seq: u64,
+    ts_ms: i64,
+    turn: u64,
+    category: LogCategory,
+    kind: []u8,
+    tool: ?[]u8 = null,
+    is_error: ?bool = null,
+    duration_ms: ?i64 = null,
+    summary: ?[]u8 = null,
+    text: ?[]u8 = null,
+
+    fn deinit(self: OwnedLogEntry, allocator: std.mem.Allocator) void {
+        allocator.free(self.kind);
+        if (self.tool) |t| allocator.free(t);
+        if (self.summary) |s| allocator.free(s);
+        if (self.text) |t| allocator.free(t);
+    }
+};
+
+pub const ExternalWorker = struct {
+    id: []u8,
+    name: []u8,
+    model: []u8,
+    access_mode: AccessMode = .full_access,
+    cwd: []u8,
+    cwd_rel: []u8,
+    state: WorkerState = .running,
+    exit_reason: ExitReason = .none,
+    exit_code: ?i32 = null,
+    aborted: bool = false,
+    turns: u64 = 0,
+    burst_turns: u64 = 0,
+    turn_budget: u64 = worker_types.MAX_TURNS_PER_BURST,
+    max_turns: u64 = worker_types.MAX_TURNS_PER_BURST,
+    tool_calls: u64 = 0,
+    prompt_tokens: u64 = 0,
+    completion_tokens: u64 = 0,
+    cached_tokens: u64 = 0,
+    max_context_tokens: u64 = worker_types.DEFAULT_MAX_CONTEXT_TOKENS,
+    context_tokens: u64 = 0,
+    ctx_pct: u8 = 0,
+    compact_threshold_pct: u8 = worker_types.DEFAULT_COMPACT_THRESHOLD_PCT,
+    compactions: u32 = 0,
+    compacting: bool = false,
+    last_compact_model: []u8 = &.{},
+    thinking_chars: u64 = 0,
+    streaming_chars: u64 = 0,
+    active_tool: ?[]u8 = null,
+    active_tool_args: ?[]u8 = null,
+    active_tool_started_ms: ?i64 = null,
+    last_error: ?[]u8 = null,
+    thinking_text: []u8 = &.{},
+    assistant_text: []u8 = &.{},
+    latest_assistant_text: []u8 = &.{},
+    recent_events: std.ArrayListUnmanaged([]u8) = .empty,
+    logs: std.ArrayListUnmanaged(OwnedLogEntry) = .empty,
+    log_ring_start: usize = 0,
+    next_log_seq: u64 = 0,
+    counts: [LogCategory.COUNT]u64 = @splat(0),
+    compaction_count: u64 = 0,
+    commands: std.ArrayListUnmanaged(QueuedCommand) = .empty,
+    next_cmd_seq: u64 = 0,
+    registered_ms: i64 = 0,
+    last_heartbeat_ms: i64 = 0,
+    /// Monotonic awake ms when the current `.running` stretch started.
+    active_started_ms: ?i64 = null,
+    /// Accumulated ms spent `.running` across closed stretches.
+    active_ms: u64 = 0,
+    last_event_ms: i64 = 0,
+    ttl_ms: i64 = DEFAULT_TTL_MS,
+
+    fn deinit(self: *ExternalWorker, a: std.mem.Allocator) void {
+        if (self.id.len > 0) a.free(self.id);
+        if (self.name.len > 0) a.free(self.name);
+        if (self.model.len > 0) a.free(self.model);
+        if (self.cwd.len > 0) a.free(self.cwd);
+        if (self.cwd_rel.len > 0) a.free(self.cwd_rel);
+        if (self.last_compact_model.len > 0) a.free(self.last_compact_model);
+        if (self.active_tool) |t| a.free(t);
+        if (self.active_tool_args) |t| a.free(t);
+        if (self.last_error) |t| a.free(t);
+        if (self.thinking_text.len > 0) a.free(self.thinking_text);
+        if (self.assistant_text.len > 0) a.free(self.assistant_text);
+        if (self.latest_assistant_text.len > 0) a.free(self.latest_assistant_text);
+        for (self.recent_events.items) |ev| a.free(ev);
+        self.recent_events.deinit(a);
+        for (self.logs.items) |e| e.deinit(a);
+        self.logs.deinit(a);
+        for (self.commands.items) |*c| c.deinit(a);
+        self.commands.deinit(a);
+    }
+
+    fn stateName(self: *const ExternalWorker) []const u8 {
+        return self.state.name();
+    }
+
+    fn activeSec(self: *ExternalWorker, now_ms: i64) u64 {
+        var live_ms: u64 = 0;
+        if (self.state == .running) {
+            if (self.active_started_ms) |started| {
+                live_ms = @intCast(@max(@as(i64, 0), now_ms - started));
+            }
+        }
+        return (self.active_ms + live_ms) / 1000;
+    }
+
+    fn stallSec(self: *const ExternalWorker, now_ms: i64) u64 {
+        if (self.active_tool_started_ms) |started| {
+            return @intCast(@max(@as(i64, 0), @divTrunc(now_ms - started, 1000)));
+        }
+        return 0;
+    }
+
+    /// Advances the active stopwatch across a state change. Caller holds registry `mu`.
+    fn transitionTo(self: *ExternalWorker, next: WorkerState, now_ms: i64) void {
+        if (self.state == next) return;
+        if (self.state == .running) {
+            if (self.active_started_ms) |started| {
+                self.active_ms +%= @intCast(@max(@as(i64, 0), now_ms - started));
+            }
+            self.active_started_ms = null;
+        }
+        self.state = next;
+        if (next == .running) self.active_started_ms = now_ms;
+    }
+};
+
+fn dupeCap(a: std.mem.Allocator, s: []const u8, cap: usize) []u8 {
+    return a.dupe(u8, worker_log.truncateUtf8(s, cap)) catch a.dupe(u8, "") catch @panic("oom");
+}
+
+fn replaceOwned(a: std.mem.Allocator, slot: *[]u8, s: []const u8, cap: usize) void {
+    const next = a.dupe(u8, worker_log.truncateUtf8(s, cap)) catch return;
+    if (slot.len > 0) a.free(slot.*);
+    slot.* = next;
+}
+
+fn replaceOpt(a: std.mem.Allocator, slot: *?[]u8, s: ?[]const u8, cap: usize) void {
+    const next: ?[]u8 = if (s) |v| (if (v.len == 0) null else (a.dupe(u8, worker_log.truncateUtf8(v, cap)) catch null)) else null;
+    if (slot.*) |old| a.free(old);
+    slot.* = next;
+}
+
+fn parseStateName(s: []const u8) ?WorkerState {
+    const t = std.mem.trim(u8, s, " \t\r\n");
+    if (std.mem.eql(u8, t, "running")) return .running;
+    if (std.mem.eql(u8, t, "idle")) return .idle;
+    if (std.mem.eql(u8, t, "paused")) return .paused;
+    if (std.mem.eql(u8, t, "exited")) return .exited;
+    if (std.mem.eql(u8, t, "error")) return .@"error";
+    return null;
+}
+
+pub const ExternalWorkerRegistry = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    mu: std.Io.Mutex = .init,
+    workers: std.ArrayListUnmanaged(ExternalWorker) = .empty,
+    next_seq: u64 = 0,
+    default_ttl_ms: i64 = DEFAULT_TTL_MS,
+
+    pub fn init(allocator: std.mem.Allocator, io: std.Io) ExternalWorkerRegistry {
+        return .{ .allocator = allocator, .io = io };
+    }
+
+    pub fn deinit(self: *ExternalWorkerRegistry) void {
+        self.mu.lockUncancelable(self.io);
+        var list = self.workers;
+        self.workers = .empty;
+        self.mu.unlock(self.io);
+        for (list.items) |*w| w.deinit(self.allocator);
+        list.deinit(self.allocator);
+    }
+
+    fn nowMs(self: *const ExternalWorkerRegistry) i64 {
+        return std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
+    }
+
+    fn nowRealMs(self: *const ExternalWorkerRegistry) i64 {
+        return std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+    }
+
+    /// Caller holds `mu`. Transitions stale `running`/`idle` workers to `exited`.
+    fn expireLocked(self: *ExternalWorkerRegistry, now_ms: i64) void {
+        for (self.workers.items) |*w| {
+            if ((w.state == .running or w.state == .idle) and w.ttl_ms > 0 and
+                now_ms - w.last_heartbeat_ms > w.ttl_ms)
+            {
+                w.transitionTo(.exited, now_ms);
+                w.exit_reason = .ttl;
+            }
+        }
+    }
+
+    /// Caller holds `mu`; runs TTL expiry first so lookups observe fresh state.
+    fn findLocked(self: *ExternalWorkerRegistry, target: []const u8) ?*ExternalWorker {
+        self.expireLocked(self.nowMs());
+        for (self.workers.items) |*w| {
+            if (std.mem.eql(u8, w.id, target) or std.mem.eql(u8, w.name, target)) return w;
+        }
+        return null;
+    }
+
+    fn isNameTakenLocked(self: *const ExternalWorkerRegistry, name: []const u8) bool {
+        for (self.workers.items) |*w| {
+            if (w.state != .exited and std.mem.eql(u8, w.name, name)) return true;
+        }
+        return false;
+    }
+
+    fn isIdTakenLocked(self: *const ExternalWorkerRegistry, id: []const u8) bool {
+        for (self.workers.items) |*w| {
+            if (std.mem.eql(u8, w.id, id)) return true;
+        }
+        return false;
+    }
+
+    pub fn register(self: *ExternalWorkerRegistry, input: RegisterInput) anyerror![]u8 {
+        const a = self.allocator;
+        if (!isValidWorkerNameExt(input.name)) return error.InvalidWorkerName;
+        const mode = AccessMode.parse(input.access_mode) orelse return error.InvalidAccessMode;
+        if (input.worker_id) |wid| {
+            if (!isValidExternalId(wid)) return error.InvalidWorkerId;
+        }
+        const ttl_ms: i64 = if (input.ttl_ms) |t| clampTtlMs(t) else clampTtlMs(self.default_ttl_ms);
+        const init_state: WorkerState = if (input.state) |s| (parseStateName(s) orelse return error.InvalidWorkerName) else .running;
+        if (input.max_turns > worker_types.MAX_TURNS_TOPUP_LIMIT) return error.InvalidTurnBudget;
+
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const now_ms = self.nowMs();
+        self.expireLocked(now_ms);
+
+        if (self.isNameTakenLocked(input.name)) return error.DuplicateWorkerName;
+
+        var id_buf: [48]u8 = undefined;
+        var id_slice: []const u8 = "";
+        if (input.worker_id) |wid| {
+            if (self.isIdTakenLocked(wid)) return error.DuplicateWorkerId;
+            id_slice = wid;
+        } else {
+            while (true) {
+                self.next_seq += 1;
+                id_slice = formatExternalId(self.next_seq, &id_buf);
+                if (id_slice.len == 0) return error.InvalidWorkerId;
+                if (!self.isIdTakenLocked(id_slice)) break;
+            }
+        }
+        if (self.workers.items.len >= MAX_EXTERNAL_WORKERS) {
+            // Evict the oldest exited row to make room, like the native pool.
+            var evict_idx: ?usize = null;
+            var evict_hb: i64 = std.math.maxInt(i64);
+            for (self.workers.items, 0..) |*w, idx| {
+                if (w.state == .exited and w.last_heartbeat_ms < evict_hb) {
+                    evict_hb = w.last_heartbeat_ms;
+                    evict_idx = idx;
+                }
+            }
+            if (evict_idx) |idx| {
+                var dead = self.workers.orderedRemove(idx);
+                dead.deinit(a);
+            } else {
+                return error.TooManyWorkers;
+            }
+        }
+
+        const st_exited = init_state == .exited;
+        var w: ExternalWorker = .{
+            .id = try a.dupe(u8, id_slice),
+            .name = try a.dupe(u8, input.name),
+            .model = try a.dupe(u8, worker_log.truncateUtf8(input.model, 256)),
+            .access_mode = mode,
+            .cwd = try a.dupe(u8, worker_log.truncateUtf8(input.cwd, 1024)),
+            .cwd_rel = try a.dupe(u8, worker_log.truncateUtf8(input.cwd_rel, worker_types.MAX_CWD_REL_BYTES)),
+            .state = init_state,
+            .exit_reason = if (st_exited) .unregistered else .none,
+            .max_context_tokens = if (input.max_context_tokens == 0) worker_types.DEFAULT_MAX_CONTEXT_TOKENS else input.max_context_tokens,
+            .compact_threshold_pct = input.compact_threshold_pct,
+            .turn_budget = input.max_turns,
+            .max_turns = input.max_turns,
+            .registered_ms = now_ms,
+            .last_heartbeat_ms = now_ms,
+            .last_event_ms = now_ms,
+            .active_started_ms = if (init_state == .running) now_ms else null,
+            .ttl_ms = ttl_ms,
+        };
+        errdefer if (w.id.len > 0) w.deinit(a);
+        try self.workers.append(a, w);
+        // Row is now owned by the list; neutralize the local copy so the
+        // errdefer above cannot double-free on a later OOM.
+        w.id = &.{};
+        w.name = &.{};
+        w.model = &.{};
+        w.cwd = &.{};
+        w.cwd_rel = &.{};
+        w.last_compact_model = &.{};
+        w.thinking_text = &.{};
+        w.assistant_text = &.{};
+        w.latest_assistant_text = &.{};
+        w.recent_events = .empty;
+        w.logs = .empty;
+        w.commands = .empty;
+
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(a);
+        // Name/id slices live in the stored row (stable until unregister).
+        const row = &self.workers.items[self.workers.items.len - 1];
+        try out.print(a, "{{\"worker_id\":{f},\"name\":{f},\"flavor\":\"external\",\"model\":{f},\"access_mode\":{f},\"state\":{f},\"ttl_ms\":{d},\"registered_ms\":{d}}}", .{
+            json_text.Str{ .s = row.id },
+            json_text.Str{ .s = row.name },
+            json_text.Str{ .s = row.model },
+            json_text.Str{ .s = row.access_mode.name() },
+            json_text.Str{ .s = row.stateName() },
+            row.ttl_ms,
+            row.registered_ms,
+        });
+        return out.toOwnedSlice(a);
+    }
+
+    /// Applies a heartbeat and drains queued commands into the returned JSON.
+    /// `events` must already be validated single-line JSON objects.
+    pub fn heartbeat(self: *ExternalWorkerRegistry, target: []const u8, input: HeartbeatInput) anyerror![]u8 {
+        const a = self.allocator;
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const now_ms = self.nowMs();
+        const w = self.findLocked(target) orelse return error.WorkerNotFound;
+
+        // A late heartbeat revives a TTL-expired (but not aborted/unregistered) worker.
+        if (w.state == .exited and w.exit_reason == .ttl) {
+            w.exit_reason = .none;
+            w.state = .running;
+            w.active_started_ms = now_ms;
+        }
+        w.last_heartbeat_ms = now_ms;
+
+        if (input.model) |m| replaceOwned(a, &w.model, m, 256);
+        if (input.turns) |v| w.turns = v;
+        if (input.burst_turns) |v| w.burst_turns = v;
+        if (input.turn_budget) |v| w.turn_budget = v;
+        if (input.max_turns) |v| {
+            w.max_turns = v;
+            w.turn_budget = v;
+        }
+        if (input.tool_calls) |v| w.tool_calls = v;
+        if (input.prompt_tokens) |v| w.prompt_tokens = v;
+        if (input.completion_tokens) |v| w.completion_tokens = v;
+        if (input.cached_tokens) |v| w.cached_tokens = v;
+        if (input.context_tokens) |v| {
+            w.context_tokens = v;
+            if (w.max_context_tokens > 0) w.ctx_pct = worker_types.computeCtxPct(v, w.max_context_tokens);
+        }
+        if (input.max_context_tokens) |v| {
+            if (v > 0) {
+                w.max_context_tokens = v;
+                w.ctx_pct = worker_types.computeCtxPct(w.context_tokens, v);
+            }
+        }
+        if (input.ctx_pct) |v| w.ctx_pct = @min(v, 100);
+        if (input.compact_threshold_pct) |v| w.compact_threshold_pct = v;
+        if (input.compactions) |v| w.compactions = v;
+        if (input.compacting) |v| w.compacting = v;
+        if (input.active_sec) |v| {
+            // Fold reported lifetime active time in; never rewind the stopwatch.
+            const reported_ms = @min(v, std.math.maxInt(u64) / 1000) * 1000;
+            if (reported_ms > w.active_ms) w.active_ms = reported_ms;
+        }
+        if (input.exit_code) |v| w.exit_code = v;
+
+        if (input.has_active_tool) {
+            replaceOpt(a, &w.active_tool, input.active_tool, worker_log.MAX_TOOL_BYTES);
+            if (w.active_tool != null) {
+                if (w.active_tool_started_ms == null) w.active_tool_started_ms = now_ms;
+            } else {
+                w.active_tool_started_ms = null;
+            }
+        }
+        if (input.has_active_tool_args) replaceOpt(a, &w.active_tool_args, input.active_tool_args, worker_log.MAX_SUMMARY_BYTES);
+        if (input.has_last_error) replaceOpt(a, &w.last_error, input.last_error, 1024);
+
+        if (input.thinking_text) |t| {
+            replaceOwned(a, &w.thinking_text, t, worker_log.MAX_LIVE_STREAM_BYTES);
+        }
+        if (input.thinking_chars) |v| w.thinking_chars = v;
+        if (input.assistant_text) |t| {
+            replaceOwned(a, &w.assistant_text, t, worker_log.MAX_LIVE_STREAM_BYTES);
+            w.streaming_chars = w.assistant_text.len;
+        }
+        if (input.latest_assistant_text) |t| replaceOwned(a, &w.latest_assistant_text, t, worker_log.MAX_MEM_TEXT_BYTES);
+
+        for (input.events) |ev| {
+            if (ev.len == 0) continue;
+            const copy = dupeCap(a, ev, 4096);
+            if (w.recent_events.items.len >= MAX_RECENT_EVENTS) {
+                const old = w.recent_events.orderedRemove(0);
+                a.free(old);
+            }
+            w.recent_events.append(a, copy) catch {
+                a.free(copy);
+                break;
+            };
+        }
+        if (input.events.len > 0 or input.logs.len > 0 or input.has_active_tool or input.has_active_tool_args or
+            input.has_last_error or input.thinking_text != null or input.assistant_text != null or input.state != null)
+        {
+            w.last_event_ms = now_ms;
+        }
+
+        appendLogsLocked(self, w, input.logs, now_ms);
+
+        if (input.state) |s| {
+            if (parseStateName(s)) |st| {
+                if (st == .exited) {
+                    w.transitionTo(.exited, now_ms);
+                    if (w.exit_reason == .none) w.exit_reason = .unregistered;
+                } else if (w.state != .exited) {
+                    w.transitionTo(st, now_ms);
+                }
+            }
+        }
+
+        // Drain queued commands (FIFO) into the heartbeat response body.
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(a);
+        try out.print(a, "{{\"worker_id\":{f},\"name\":{f},\"flavor\":\"external\",\"state\":{f},\"ttl_ms\":{d},\"last_heartbeat_ms\":{d},\"commands\":[", .{
+            json_text.Str{ .s = w.id },
+            json_text.Str{ .s = w.name },
+            json_text.Str{ .s = w.stateName() },
+            w.ttl_ms,
+            w.last_heartbeat_ms,
+        });
+        var drained: usize = 0;
+        while (w.commands.items.len > 0) : (drained += 1) {
+            var cmd = w.commands.orderedRemove(0);
+            defer cmd.deinit(a);
+            if (drained > 0) try out.append(a, ',');
+            try out.print(a, "{{\"seq\":{d},\"command\":{f}", .{ cmd.seq, json_text.Str{ .s = cmd.kind.name() } });
+            if (cmd.text) |t| try out.print(a, ",\"text\":{f}", .{json_text.Str{ .s = t }});
+            try out.append(a, '}');
+        }
+        try out.appendSlice(a, "]}");
+        return out.toOwnedSlice(a);
+    }
+
+    fn appendLogsLocked(self: *ExternalWorkerRegistry, w: *ExternalWorker, logs: []const LogInput, now_ms: i64) void {
+        const a = self.allocator;
+        _ = now_ms;
+        const take = @min(logs.len, MAX_LOGS_PER_HEARTBEAT);
+        for (logs[0..take]) |inp| {
+            const entry: OwnedLogEntry = .{
+                .seq = w.next_log_seq,
+                .ts_ms = self.nowRealMs(),
+                .turn = inp.turn,
+                .category = inp.category,
+                .kind = dupeCap(a, inp.kind, worker_log.MAX_KIND_BYTES),
+                .tool = if (inp.tool) |t| (if (t.len > 0) dupeCap(a, t, worker_log.MAX_TOOL_BYTES) else null) else null,
+                .is_error = inp.is_error,
+                .duration_ms = inp.duration_ms,
+                .summary = if (inp.summary) |s| (if (s.len > 0) dupeCap(a, s, worker_log.MAX_SUMMARY_BYTES) else null) else null,
+                .text = if (inp.text) |t| (if (t.len > 0) dupeCap(a, t, worker_log.MAX_MEM_TEXT_BYTES) else null) else null,
+            };
+            w.next_log_seq += 1;
+            w.counts[@intFromEnum(inp.category)] += 1;
+            if (std.mem.eql(u8, entry.kind, worker_log.KIND_COMPACTION)) w.compaction_count += 1;
+            if (w.logs.items.len >= worker_log.MAX_LOG_ENTRIES) {
+                var old = w.logs.items[w.log_ring_start];
+                w.logs.items[w.log_ring_start] = entry;
+                w.log_ring_start = (w.log_ring_start + 1) % worker_log.MAX_LOG_ENTRIES;
+                old.deinit(a);
+            } else {
+                w.logs.append(a, entry) catch {
+                    var e2 = entry;
+                    e2.deinit(a);
+                };
+            }
+        }
+    }
+
+
+    /// Marks a worker `exited` (graceful unregister); the row stays listed
+    /// until `deleteWorker`. Late heartbeats do not revive it (reason stays set).
+    pub fn unregister(self: *ExternalWorkerRegistry, target: []const u8) anyerror![]u8 {
+        const a = self.allocator;
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const now_ms = self.nowMs();
+        const w = self.findLocked(target) orelse return error.WorkerNotFound;
+        w.transitionTo(.exited, now_ms);
+        w.exit_reason = .unregistered;
+        w.last_heartbeat_ms = now_ms;
+        return std.fmt.allocPrint(a, "{{\"worker_id\":{f},\"name\":{f},\"flavor\":\"external\",\"command\":\"unregister\",\"state\":\"exited\"}}", .{
+            json_text.Str{ .s = w.id },
+            json_text.Str{ .s = w.name },
+        });
+    }
+
+    /// Queues a control command drained by the worker's next heartbeat.
+    /// `pause`/`resume` also flip the optimistic state immediately unless exited.
+    pub fn queueCommand(self: *ExternalWorkerRegistry, target: []const u8, kind: CommandKind, text_opt: ?[]const u8) anyerror![]u8 {
+        const a = self.allocator;
+        if (kind == .steer and (text_opt == null or text_opt.?.len == 0)) return error.EmptyMessage;
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const now_ms = self.nowMs();
+        const w = self.findLocked(target) orelse return error.WorkerNotFound;
+        if (w.state == .exited) return error.WorkerNotRunning;
+        if (kind == .resume_cmd and w.state != .paused) return error.WorkerNotPaused;
+        if (w.commands.items.len >= MAX_PENDING_COMMANDS) return error.CommandQueueFull;
+        w.next_cmd_seq += 1;
+        const seq = w.next_cmd_seq;
+        var cmd: QueuedCommand = .{
+            .seq = seq,
+            .kind = kind,
+            .text = if (text_opt) |t| (if (t.len > 0) dupeCap(a, t, worker_log.MAX_MEM_TEXT_BYTES) else null) else null,
+        };
+        errdefer cmd.deinit(a);
+        try w.commands.append(a, cmd);
+        cmd.text = null; // now owned by the queue; errdefer must not free it
+        if (kind == .pause) w.transitionTo(.paused, now_ms);
+        if (kind == .resume_cmd) w.transitionTo(.running, now_ms);
+        if (kind == .abort) {
+            w.aborted = true;
+            w.transitionTo(.exited, now_ms);
+            w.exit_reason = .aborted;
+        }
+        return std.fmt.allocPrint(a, "{{\"worker_id\":{f},\"name\":{f},\"flavor\":\"external\",\"command\":{f},\"command_id\":{d},\"queued\":true,\"state\":{f}}}", .{
+            json_text.Str{ .s = w.id },
+            json_text.Str{ .s = w.name },
+            json_text.Str{ .s = kind.name() },
+            seq,
+            json_text.Str{ .s = w.stateName() },
+        });
+    }
+
+    /// Removes one worker. Refuses live rows with `error.WorkerStillActive`
+    /// (mirrors `WorkerPool.deleteWorker`); exited rows are freed immediately.
+    pub fn deleteWorker(self: *ExternalWorkerRegistry, target: []const u8) anyerror![]u8 {
+        const a = self.allocator;
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.expireLocked(self.nowMs());
+        var idx: ?usize = null;
+        for (self.workers.items, 0..) |*w, i| {
+            if (std.mem.eql(u8, w.id, target) or std.mem.eql(u8, w.name, target)) {
+                idx = i;
+                break;
+            }
+        }
+        const at = idx orelse return error.WorkerNotFound;
+        if (self.workers.items[at].state != .exited) return error.WorkerStillActive;
+        var dead = self.workers.orderedRemove(at);
+        const remaining = self.workers.items.len;
+        const wid = a.dupe(u8, dead.id) catch "";
+        const nm = a.dupe(u8, dead.name) catch "";
+        dead.exit_reason = .deleted;
+        dead.deinit(a);
+        defer if (wid.len > 0) a.free(wid);
+        defer if (nm.len > 0) a.free(nm);
+        return std.fmt.allocPrint(a, "{{\"command\":\"delete\",\"flavor\":\"external\",\"worker_id\":{f},\"name\":{f},\"deleted\":1,\"remaining\":{d}}}", .{
+            json_text.Str{ .s = wid },
+            json_text.Str{ .s = nm },
+            remaining,
+        });
+    }
+
+    /// Removes every exited row (`target == "ended"` bulk semantics).
+    pub fn deleteEnded(self: *ExternalWorkerRegistry) anyerror![]u8 {
+        const a = self.allocator;
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.expireLocked(self.nowMs());
+        var write_idx: usize = 0;
+        var deleted: usize = 0;
+        var i: usize = 0;
+        while (i < self.workers.items.len) : (i += 1) {
+            if (self.workers.items[i].state == .exited) {
+                var dead = self.workers.items[i];
+                dead.exit_reason = .deleted;
+                dead.deinit(a);
+                deleted += 1;
+            } else {
+                self.workers.items[write_idx] = self.workers.items[i];
+                write_idx += 1;
+            }
+        }
+        self.workers.shrinkRetainingCapacity(write_idx);
+        return std.fmt.allocPrint(a, "{{\"command\":\"delete\",\"flavor\":\"external\",\"target\":\"ended\",\"deleted\":{d},\"remaining\":{d}}}", .{ deleted, write_idx });
+    }
+
+    pub fn hasWorker(self: *ExternalWorkerRegistry, target: []const u8) bool {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        // Name/id scan without expiry: TTL freshness is applied by the
+        // follow-up registry call (queueCommand/logJson/heartbeat) itself.
+        for (self.workers.items) |*w| {
+            if (std.mem.eql(u8, w.id, target) or std.mem.eql(u8, w.name, target)) return true;
+        }
+        return false;
+    }
+
+    pub fn count(self: *ExternalWorkerRegistry) usize {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.expireLocked(self.nowMs());
+        return self.workers.items.len;
+    }
+
+    fn appendWorkerRowLocked(self: *ExternalWorkerRegistry, out: *std.ArrayList(u8), w: *ExternalWorker, now_ms: i64) !void {
+        const a = self.allocator;
+        try out.print(a, "{{\"worker_id\":{f},\"name\":{f},\"flavor\":\"external\",\"model\":{f},\"access_mode\":{f},\"cwd_rel\":{f},\"worktree_rel\":null,\"state\":{f},\"turns\":{d},\"burst_turns\":{d},\"turn_budget\":{d},\"max_turns\":{d},\"tool_calls\":{d},\"thinking_chars\":{d},\"streaming_chars\":{d},\"last_event_ms\":{d},\"queued_steers\":{d},\"queued_follow_ups\":0,\"max_context_tokens\":{d},\"context_tokens\":{d},\"ctx_pct\":{d},\"compact_threshold_pct\":{d},\"compactions\":{d},\"compacting\":{s},\"last_compact_model\":", .{
+            json_text.Str{ .s = w.id },
+            json_text.Str{ .s = w.name },
+            json_text.Str{ .s = w.model },
+            json_text.Str{ .s = w.access_mode.name() },
+            json_text.Str{ .s = w.cwd_rel },
+            json_text.Str{ .s = w.stateName() },
+            w.turns,
+            w.burst_turns,
+            w.turn_budget,
+            w.max_turns,
+            w.tool_calls,
+            w.thinking_chars,
+            w.streaming_chars,
+            w.last_event_ms,
+            w.commands.items.len,
+            w.max_context_tokens,
+            w.context_tokens,
+            w.ctx_pct,
+            w.compact_threshold_pct,
+            w.compactions,
+            if (w.compacting) "true" else "false",
+        });
+        if (w.last_compact_model.len > 0) {
+            try out.print(a, "{f}", .{json_text.Str{ .s = w.last_compact_model }});
+        } else {
+            try out.appendSlice(a, "null");
+        }
+        try out.print(a, ",\"stall_sec\":{d},\"active_sec\":{d},\"prompt_tokens\":{d},\"completion_tokens\":{d},\"cached_tokens\":{d}", .{
+            w.stallSec(now_ms),
+            w.activeSec(now_ms),
+            w.prompt_tokens,
+            w.completion_tokens,
+            w.cached_tokens,
+        });
+        if (w.active_tool) |at| try out.print(a, ",\"active_tool\":{f}", .{json_text.Str{ .s = at }});
+        if (w.active_tool_args) |aa| if (aa.len > 0) try out.print(a, ",\"active_tool_args\":{f}", .{json_text.Str{ .s = aa }});
+        if (w.last_error) |le| try out.print(a, ",\"last_error\":{f}", .{json_text.Str{ .s = le }});
+        const think_prev = worker_log.tailUtf8(w.thinking_text, worker_log.MAX_THINKING_PREVIEW_BYTES);
+        if (think_prev.len > 0) try out.print(a, ",\"thinking_preview\":{f}", .{json_text.Str{ .s = think_prev }});
+        try out.print(a, ",\"ttl_ms\":{d},\"last_heartbeat_ms\":{d},\"registered_ms\":{d}", .{ w.ttl_ms, w.last_heartbeat_ms, w.registered_ms });
+        if (w.state == .exited) {
+            if (w.exit_code) |ec| try out.print(a, ",\"exit_code\":{d}", .{ec});
+        }
+        try out.append(a, '}');
+    }
+
+    /// Runs TTL expiry, then appends external rows as a comma-joined fragment
+    /// (no brackets) for splicing into a `{"workers":[...]}` envelope. When the
+    /// registry is empty the fragment is empty (caller emits `[]` unchanged).
+    /// `out` may be a fresh list or a list already holding prior worker rows.
+    pub fn appendWorkersJson(self: *ExternalWorkerRegistry, out: *std.ArrayList(u8)) anyerror!void {
+        const a = self.allocator;
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const now_ms = self.nowMs();
+        self.expireLocked(now_ms);
+        for (self.workers.items) |*w| {
+            if (out.items.len > 0) {
+                // Comma unless the buffer ends (ignoring whitespace) with '[' or ','.
+                var tail: u8 = 0;
+                var ti = out.items.len;
+                while (ti > 0) {
+                    ti -= 1;
+                    const c = out.items[ti];
+                    if (c == ' ' or c == '\t' or c == '\r' or c == '\n') continue;
+                    tail = c;
+                    break;
+                }
+                if (tail != '[' and tail != ',') try out.append(a, ',');
+            }
+            try appendWorkerRowLocked(self, out, w, now_ms);
+        }
+    }
+
+    /// Same shape as appending to a fresh list: `[{...},{...}]` (handles its own expiry).
+    pub fn workersJson(self: *ExternalWorkerRegistry) anyerror![]u8 {
+        const a = self.allocator;
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(a);
+        try out.appendSlice(a, "[");
+        try self.appendWorkersJson(&out);
+        try out.appendSlice(a, "]");
+        return out.toOwnedSlice(a);
+    }
+
+    /// Worker log JSON with the same shape as `WorkerLog.queryJsonWithLive`
+    /// (including the `live` streaming snapshot the Log drawer polls).
+    pub fn logJson(
+        self: *ExternalWorkerRegistry,
+        allocator: std.mem.Allocator,
+        target: []const u8,
+        category_filter: ?LogCategory,
+        since_seq: u64,
+        limit_raw: usize,
+    ) anyerror![]u8 {
+        const a = allocator;
+        const limit = @max(@as(usize, 1), @min(limit_raw, worker_log.MAX_LOG_ENTRIES));
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const now_ms = self.nowMs();
+        const w = self.findLocked(target) orelse return error.WorkerNotFound;
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(a);
+        const live_think = worker_log.tailUtf8(w.thinking_text, worker_log.MAX_LIVE_STREAM_BYTES);
+        const live_asst = worker_log.tailUtf8(w.assistant_text, worker_log.MAX_LIVE_STREAM_BYTES);
+        try out.print(a, "{{\"worker_id\":{f},\"name\":{f},\"flavor\":\"external\",\"state\":{f},\"turns\":{d},\"tool_calls\":{d}", .{
+            json_text.Str{ .s = w.id },
+            json_text.Str{ .s = w.name },
+            json_text.Str{ .s = w.stateName() },
+            w.turns,
+            w.tool_calls,
+        });
+        if (w.prompt_tokens > 0 or w.completion_tokens > 0) {
+            try out.print(a, ",\"prompt_tokens\":{d},\"completion_tokens\":{d},\"cached_tokens\":{d}", .{ w.prompt_tokens, w.completion_tokens, w.cached_tokens });
+        }
+        try out.print(a, ",\"head\":{d},\"counts\":{{\"lifecycle\":{d},\"thinking\":{d},\"assistant\":{d},\"tool\":{d},\"board\":{d},\"usage\":{d},\"compaction\":{d}}}", .{
+            w.next_log_seq,
+            w.counts[@intFromEnum(LogCategory.lifecycle)],
+            w.counts[@intFromEnum(LogCategory.thinking)],
+            w.counts[@intFromEnum(LogCategory.assistant)],
+            w.counts[@intFromEnum(LogCategory.tool)],
+            w.counts[@intFromEnum(LogCategory.board)],
+            w.counts[@intFromEnum(LogCategory.usage)],
+            w.compaction_count,
+        });
+        try out.print(a, ",\"live\":{{\"turn\":{d},\"thinking_text\":{f},\"thinking_chars\":{d},\"assistant_text\":{f},\"streaming_chars\":{d}", .{
+            w.turns,
+            json_text.Str{ .s = live_think },
+            w.thinking_chars,
+            json_text.Str{ .s = live_asst },
+            w.streaming_chars,
+        });
+        if (w.active_tool) |at| if (at.len > 0) {
+            try out.print(a, ",\"active_tool\":{f}", .{json_text.Str{ .s = at }});
+            if (w.active_tool_args) |ata| if (ata.len > 0) {
+                try out.print(a, ",\"active_tool_args\":{f}", .{json_text.Str{ .s = worker_log.truncateUtf8(ata, worker_log.MAX_SUMMARY_BYTES) }});
+            };
+        };
+        try out.appendSlice(a, "},\"entries\":[");
+
+        const total = w.logs.items.len;
+        var emitted: usize = 0;
+        var i: usize = 0;
+        while (i < total and emitted < limit) : (i += 1) {
+            const idx = (w.log_ring_start + i) % total;
+            const e = w.logs.items[idx];
+            if (e.seq <= since_seq) continue;
+            if (category_filter) |cf| if (e.category != cf) continue;
+            if (emitted > 0) try out.append(a, ',');
+            try out.print(a, "{{\"seq\":{d},\"ts_ms\":{d},\"turn\":{d},\"category\":{f},\"kind\":{f}", .{
+                e.seq,
+                e.ts_ms,
+                e.turn,
+                json_text.Str{ .s = e.category.name() },
+                json_text.Str{ .s = e.kind },
+            });
+            if (e.tool) |t| if (t.len > 0) try out.print(a, ",\"tool\":{f}", .{json_text.Str{ .s = t }});
+            if (e.is_error) |ie| try out.print(a, ",\"is_error\":{s}", .{if (ie) "true" else "false"});
+            if (e.duration_ms) |d| try out.print(a, ",\"duration_ms\":{d}", .{d});
+            if (e.summary) |s| if (s.len > 0) try out.print(a, ",\"summary\":{f}", .{json_text.Str{ .s = s }});
+            if (e.text) |t| if (t.len > 0) try out.print(a, ",\"text\":{f}", .{json_text.Str{ .s = t }});
+            try out.append(a, '}');
+            emitted += 1;
+        }
+        _ = now_ms;
+        try out.appendSlice(a, "]}");
+        return out.toOwnedSlice(a);
+    }
+};
+
+// ── Host Unit Tests ─────────────────────────────────────────────────────
+
+fn expectContains(haystack: []const u8, needle: []const u8) !void {
+    try std.testing.expect(std.mem.indexOf(u8, haystack, needle) != null);
+}
+
+test "external_workers: register rejects dup names, ids, bad names, too many" {
+    const a = std.testing.allocator;
+    var reg = ExternalWorkerRegistry.init(a, std.testing.io);
+    defer reg.deinit();
+
+    const j1 = try reg.register(.{ .name = "ext-alpha", .model = "demo/model-1", .access_mode = "full_access" });
+    defer a.free(j1);
+    try expectContains(j1, "\"flavor\":\"external\"");
+    try expectContains(j1, "\"name\":\"ext-alpha\"");
+    try expectContains(j1, "\"worker_id\":\"ext-1\"");
+
+    try std.testing.expectError(error.DuplicateWorkerName, reg.register(.{ .name = "ext-alpha" }));
+    try std.testing.expectError(error.DuplicateWorkerId, reg.register(.{ .name = "ext-beta", .worker_id = "ext-1" }));
+    try std.testing.expectError(error.InvalidWorkerId, reg.register(.{ .name = "ext-beta", .worker_id = "nope-1" }));
+    try std.testing.expectError(error.InvalidWorkerName, reg.register(.{ .name = "Bad Name" }));
+    try std.testing.expectError(error.InvalidWorkerName, reg.register(.{ .name = "all" }));
+    try std.testing.expectError(error.InvalidAccessMode, reg.register(.{ .name = "ext-beta", .access_mode = "root" }));
+
+    const j2 = try reg.register(.{ .name = "ext-beta", .worker_id = "ext-custom1", .state = "idle" });
+    defer a.free(j2);
+    try expectContains(j2, "\"worker_id\":\"ext-custom1\"");
+    try expectContains(j2, "\"state\":\"idle\"");
+    try std.testing.expectEqual(@as(usize, 2), reg.count());
+}
+
+test "external_workers: merged workers JSON matches native row shape" {
+    const a = std.testing.allocator;
+    var reg = ExternalWorkerRegistry.init(a, std.testing.io);
+    defer reg.deinit();
+
+    const r = try reg.register(.{
+        .name = "ext-gamma",
+        .model = "meta/muse-ember-1.1:free",
+        .access_mode = "read_only",
+        .cwd_rel = "packages/api",
+        .max_context_tokens = 200_000,
+        .max_turns = 42,
+    });
+    defer a.free(r);
+    const hb = try reg.heartbeat("ext-gamma", .{
+        .state = "running",
+        .turns = 3,
+        .burst_turns = 3,
+        .turn_budget = 42,
+        .tool_calls = 7,
+        .prompt_tokens = 1200,
+        .completion_tokens = 300,
+        .cached_tokens = 50,
+        .context_tokens = 50_000,
+        .thinking_text = "planning the fix",
+        .thinking_chars = 17,
+        .assistant_text = "hello",
+        .active_tool = "read_file",
+        .has_active_tool = true,
+    });
+    defer a.free(hb);
+    try expectContains(hb, "\"commands\":[]");
+
+    const merged = try reg.workersJson();
+    defer a.free(merged);
+    try expectContains(merged, "\"flavor\":\"external\"");
+    try expectContains(merged, "\"worktree_rel\":null");
+    try expectContains(merged, "\"turn_budget\":42");
+    try expectContains(merged, "\"ctx_pct\":25");
+    try expectContains(merged, "\"active_tool\":\"read_file\"");
+    try expectContains(merged, "\"thinking_preview\":\"planning the fix\"");
+    try expectContains(merged, "\"prompt_tokens\":1200");
+
+    // Fragment splice: appending to a list holding a prior row adds one comma.
+    var frag: std.ArrayList(u8) = .empty;
+    defer frag.deinit(a);
+    try frag.appendSlice(a, "[{\"worker_id\":\"w1\"}");
+    try reg.appendWorkersJson(&frag);
+    try frag.appendSlice(a, "]");
+    try expectContains(frag.items, ",{\"worker_id\":\"ext-1\"");
+}
+
+test "external_workers: heartbeat log ring + logJson filtering" {
+    const a = std.testing.allocator;
+    var reg = ExternalWorkerRegistry.init(a, std.testing.io);
+    defer reg.deinit();
+    const r = try reg.register(.{ .name = "ext-delta" });
+    defer a.free(r);
+
+    const hb = try reg.heartbeat("ext-1", .{
+        .turns = 2,
+        .logs = &.{
+            .{ .turn = 1, .category = .thinking, .kind = "thinking", .text = "pondering", .summary = "pondering" },
+            .{ .turn = 2, .category = .tool, .kind = "tool_call", .tool = "bash", .summary = "ls", .duration_ms = 12 },
+            .{ .turn = 2, .category = .assistant, .kind = "assistant", .text = "done thinking" },
+        },
+        .events = &.{"{\"event\":\"turn_end\"}"},
+    });
+    defer a.free(hb);
+
+    const all = try reg.logJson(a, "ext-delta", null, 0, 200);
+    defer a.free(all);
+    try expectContains(all, "\"flavor\":\"external\"");
+    try expectContains(all, "\"head\":3");
+    try expectContains(all, "\"thinking\":1");
+    try expectContains(all, "\"tool\":1");
+    try expectContains(all, "\"kind\":\"tool_call\"");
+    try expectContains(all, "\"summary\":\"ls\"");
+    try expectContains(all, "\"duration_ms\":12");
+    try expectContains(all, "\"live\":{");
+
+    const tools_only = try reg.logJson(a, "ext-1", .tool, 0, 200);
+    defer a.free(tools_only);
+    try expectContains(tools_only, "\"tool\":\"bash\"");
+    try std.testing.expect(std.mem.indexOf(u8, tools_only, "pondering") == null);
+
+    const since = try reg.logJson(a, "ext-1", null, 1, 200);
+    defer a.free(since);
+    try std.testing.expect(std.mem.indexOf(u8, since, "\"seq\":1") == null);
+    try expectContains(since, "\"seq\":2");
+
+    try std.testing.expectError(error.WorkerNotFound, reg.logJson(a, "ext-nope", null, 0, 10));
+}
+
+test "external_workers: pause/resume/abort/steer command drain on heartbeat" {
+    const a = std.testing.allocator;
+    var reg = ExternalWorkerRegistry.init(a, std.testing.io);
+    defer reg.deinit();
+    const r = try reg.register(.{ .name = "ext-epsilon" });
+    defer a.free(r);
+
+    const p = try reg.queueCommand("ext-epsilon", .pause, null);
+    defer a.free(p);
+    try expectContains(p, "\"command\":\"pause\"");
+    try expectContains(p, "\"state\":\"paused\"");
+    try expectContains(p, "\"queued\":true");
+
+    const s = try reg.queueCommand("ext-1", .steer, "focus on tests");
+    defer a.free(s);
+    try expectContains(s, "\"command\":\"steer\"");
+
+    try std.testing.expectError(error.EmptyMessage, reg.queueCommand("ext-1", .steer, ""));
+    try std.testing.expectError(error.WorkerNotFound, reg.queueCommand("ext-nope", .pause, null));
+
+    const hb1 = try reg.heartbeat("ext-1", .{ .state = "paused" });
+    defer a.free(hb1);
+    try expectContains(hb1, "\"commands\":[{\"seq\":1,\"command\":\"pause\"},{\"seq\":2,\"command\":\"steer\",\"text\":\"focus on tests\"}]");
+
+    // Drained: a second heartbeat sees an empty queue.
+    const hb2 = try reg.heartbeat("ext-1", .{});
+    defer a.free(hb2);
+    try expectContains(hb2, "\"commands\":[]");
+
+    const dup_resume = try reg.queueCommand("ext-1", .resume_cmd, null);
+    defer a.free(dup_resume);
+    try expectContains(dup_resume, "\"command\":\"resume\"");
+    try expectContains(dup_resume, "\"state\":\"running\"");
+    // Resume on a now-running worker is rejected.
+    try std.testing.expectError(error.WorkerNotPaused, reg.queueCommand("ext-1", .resume_cmd, null));
+
+    const ab = try reg.queueCommand("ext-1", .abort, null);
+    defer a.free(ab);
+    try expectContains(ab, "\"state\":\"exited\"");
+    try std.testing.expectError(error.WorkerNotRunning, reg.queueCommand("ext-1", .pause, null));
+
+    const rows = try reg.workersJson();
+    defer a.free(rows);
+    try expectContains(rows, "\"state\":\"exited\"");
+}
+
+test "external_workers: DELETE refuses live rows, frees exited rows, deleteEnded bulk" {
+    const a = std.testing.allocator;
+    var reg = ExternalWorkerRegistry.init(a, std.testing.io);
+    defer reg.deinit();
+    const r1 = try reg.register(.{ .name = "ext-zeta" });
+    defer a.free(r1);
+    const r2 = try reg.register(.{ .name = "ext-eta" });
+    defer a.free(r2);
+
+    try std.testing.expectError(error.WorkerStillActive, reg.deleteWorker("ext-1"));
+
+    const u = try reg.unregister("ext-1");
+    defer a.free(u);
+    try expectContains(u, "\"state\":\"exited\"");
+
+    const d = try reg.deleteWorker("ext-zeta");
+    defer a.free(d);
+    try expectContains(d, "\"deleted\":1");
+    try expectContains(d, "\"remaining\":1");
+    try std.testing.expectError(error.WorkerNotFound, reg.deleteWorker("ext-1"));
+
+    const d2 = try reg.unregister("ext-eta");
+    defer a.free(d2);
+    const bulk = try reg.deleteEnded();
+    defer a.free(bulk);
+    try expectContains(bulk, "\"deleted\":1");
+    try std.testing.expectEqual(@as(usize, 0), reg.count());
+}
+
+test "external_workers: TTL expiry transitions running/idle to exited and revives" {
+    const a = std.testing.allocator;
+    var reg = ExternalWorkerRegistry.init(a, std.testing.io);
+    defer reg.deinit();
+    const r = try reg.register(.{ .name = "ext-theta", .ttl_ms = 1_000 });
+    defer a.free(r);
+
+    // Backdate the heartbeat past the TTL, then any read path expires the row.
+    {
+        reg.mu.lockUncancelable(reg.io);
+        reg.workers.items[0].last_heartbeat_ms = reg.nowMs() - 5_000;
+        reg.mu.unlock(reg.io);
+    }
+    const rows = try reg.workersJson();
+    defer a.free(rows);
+    try expectContains(rows, "\"state\":\"exited\"");
+
+    // A late heartbeat revives a TTL-expired worker (exit_reason is ttl).
+    const hb = try reg.heartbeat("ext-1", .{ .turns = 9 });
+    defer a.free(hb);
+    try expectContains(hb, "\"state\":\"running\"");
+    try expectContains(hb, "\"ttl_ms\":1000");
+
+    // Explicit unregister is NOT revived by a late heartbeat.
+    const u = try reg.unregister("ext-1");
+    defer a.free(u);
+    const hb2 = try reg.heartbeat("ext-1", .{});
+    defer a.free(hb2);
+    try expectContains(hb2, "\"state\":\"exited\"");
+}
+
+test "external_workers: formatExternalId + isExternalId" {
+    var buf: [48]u8 = undefined;
+    try std.testing.expectEqualStrings("ext-0", formatExternalId(0, &buf));
+    try std.testing.expectEqualStrings("ext-1", formatExternalId(1, &buf));
+    try std.testing.expectEqualStrings("ext-z", formatExternalId(35, &buf));
+    try std.testing.expectEqualStrings("ext-10", formatExternalId(36, &buf));
+    try std.testing.expect(isExternalId("ext-9"));
+    try std.testing.expect(!isExternalId("rev-sushi-1"));
+    try std.testing.expect(CommandKind.parse("resume") == .resume_cmd);
+    try std.testing.expect(CommandKind.parse("bogus") == null);
+}
