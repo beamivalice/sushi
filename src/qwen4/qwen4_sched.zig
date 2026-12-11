@@ -12,7 +12,6 @@ const trunk_mod = @import("../trunk.zig");
 const scheduler = @import("../scheduler.zig");
 const sched = @import("../arch/sched.zig");
 const qsa_state = @import("qwen4_qsa_state.zig");
-const prefill_rows = @import("../prefill_rows.zig");
 
 /// The tier's held restore points are written where the process's copy is about to go (handover, unload, idle,
 /// shutdown).
@@ -96,30 +95,6 @@ pub fn readyToBatch(xfm: *const Trunk, ctx: *ForwardCtx) bool {
 
 pub fn padsBatch(config: *const ModelConfig) bool {
     return !qwen4_config.supportsBatchedRows(config);
-}
-
-/// What a queued prefill reads as, for the batched short-prompt group (`prefill_rows.groupOrder`): a text-only
-/// prompt of this pack that forwards nothing of its own.
-pub fn prefillRowsFact(slot: *const Slot) prefill_rows.Fact {
-    const cfg = slot.model.config orelse return .{ .model = @intFromPtr(slot.model) };
-    const tail = slot.full_prompt.len;
-    const eligible = qwen4_config.supportsBatchedRows(cfg) and
-        slot.vision_embeddings.* == null and slot.deferred_media == null and
-        slot.ctx.arch_ctx.qwen4.mrope_pos == null and slot.top_logprobs == null and
-        slot.dflash == null and !(slot.enable_drafter and slot.drafter != null) and
-        tail <= prefill_rows.GROUP_MAX_TAIL;
-    return .{ .model = @intFromPtr(slot.model), .eligible = eligible, .tail = tail };
-}
-
-/// The group a burst of queued prefills admits together: the eligible slots of the first eligible one's model, in
-/// arrival order, when there are at least `GROUP_MIN_ROWS` of them. Both `qwen4_moe` (H=2048/R=256/gqa=8) and
-/// `qwen4_exp` (H=2560/R=320/gqa=12) read this same answer: the group forwards joined rows, which both packs serve.
-pub fn prefillRowsGroup(slots: []const *Slot, order: []usize) usize {
-    var rows: [prefill_rows.GROUP_MAX_ROWS * 2]prefill_rows.Fact = undefined;
-    const n = @min(slots.len, rows.len);
-    for (slots[0..n], 0..) |slot, i| rows[i] = prefillRowsFact(slot);
-    const group = prefill_rows.groupOrder(rows[0..n], order);
-    return prefill_rows.fillGroup(group);
 }
 
 pub fn plannerObservesPlainRows(xfm: *const Trunk) bool {
@@ -372,59 +347,4 @@ test "qwen4_sched: non-thinking requests under LoopCD (cd_omega > 0) skip prefix
     slot.enable_thinking = false;
     xfm.config.loop.cd_omega = 0.0;
     try std.testing.expect(!loopCdSkipsPrefixCache(&slot));
-}
-
-test "qwen4_moe and qwen4_exp admit one burst group of the same rows (H=2048/gqa=8 and H=2560/gqa=12)" {
-    const test_support = @import("../test_support.zig");
-    var xfm = test_support.testTrunk("qwen4_exp");
-    var moe = ModelConfig{ .model_type = "qwen4_moe", .hidden_size = 2048, .moe_intermediate_size = 256, .num_attention_heads = 64, .num_key_value_heads = 8 };
-    var exp = ModelConfig{ .model_type = "qwen4_exp", .hidden_size = 2560, .moe_intermediate_size = 320, .num_attention_heads = 96, .num_key_value_heads = 12 };
-    for ([_]*ModelConfig{ &moe, &exp }) |cfg| {
-        var lm: @import("../model_registry.zig").LoadedModel = undefined;
-        var slots: [4]*Slot = undefined;
-        for (&slots, 0..) |*s, i| {
-            s.* = sched.testSlot(&xfm, &lm, cfg.*);
-            lm.config = cfg;
-            s.full_prompt = &.{ 1, 2, 3, 4 };
-            s.request_id = i + 1;
-        }
-        var order: [8]usize = undefined;
-        // Three short prompts of one pack are a group: they admit together, in arrival order.
-        try std.testing.expectEqual(@as(usize, 3), prefillRowsGroup(slots[0..3], &order));
-        try std.testing.expectEqualSlices(usize, &.{ 0, 1, 2 }, order[0..3]);
-        // A pair stays serial: its first row decodes while the second prefills.
-        try std.testing.expectEqual(@as(usize, 0), prefillRowsGroup(slots[0..2], &order));
-        // A prompt past one chunk is not a burst row.
-        slots[1].full_prompt = &.{};
-        try std.testing.expectEqual(@as(usize, 0), prefillRowsGroup(slots[0..2], &order));
-        // Eight rows is one group, the row count the x8 worst TTFT is about.
-        slots[1].full_prompt = &.{ 1, 2, 3, 4 };
-        try std.testing.expectEqual(@as(usize, 3), prefillRowsGroup(&slots, &order));
-    }
-}
-
-test "qwen4 prefill rows: a streamed pack, a media prompt and a logprob request stay out of the burst group" {
-    const test_support = @import("../test_support.zig");
-    var xfm = test_support.testTrunk("qwen4_exp");
-    var cfg = ModelConfig{ .model_type = "qwen4_exp" };
-    var lm: @import("../model_registry.zig").LoadedModel = undefined;
-    var slots: [3]*Slot = undefined;
-    for (&slots, 0..) |*s, i| {
-        s.* = sched.testSlot(&xfm, &lm, cfg);
-        lm.config = &cfg;
-        s.full_prompt = &.{ 1, 2 };
-        s.request_id = i + 1;
-    }
-    var order: [8]usize = undefined;
-    try std.testing.expectEqual(@as(usize, 3), prefillRowsGroup(&slots, &order));
-    // A streamed pack keeps the padded batch: no joined prefill rows.
-    cfg.expert_streaming = true;
-    try std.testing.expectEqual(@as(usize, 0), prefillRowsGroup(&slots, &order));
-    cfg.expert_streaming = false;
-    // A media prompt and a logprob request each leave two rows, and a pair stays serial.
-    slots[2].deferred_media = @ptrFromInt(8);
-    try std.testing.expectEqual(@as(usize, 0), prefillRowsGroup(&slots, &order));
-    slots[2].deferred_media = null;
-    slots[0].top_logprobs = 5;
-    try std.testing.expectEqual(@as(usize, 0), prefillRowsGroup(&slots, &order));
 }

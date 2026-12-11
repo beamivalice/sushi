@@ -505,7 +505,9 @@ const PlannerPrices = struct {
     /// The plain tick an unpriced row count prices from (#1662): the size table's own `n`-row tick, else its
     /// nearest measured sibling's scaled by the row ratio. `basis` says which the planner may refuse a probe on.
     fn plainFromSize(self: *const PlannerPrices, n: usize) ?struct { price: Planner.Price, basis: prefill_rows.ProbeBasis } {
-        const table = &arch_handle.trunk(self.slots[0].model.handle.?).spec.group_size_cost;
+        if (self.slots.len == 0) return null;
+        const handle = self.slots[0].model.handle orelse return null;
+        const table = &arch_handle.trunk(handle).spec.group_size_cost;
         var measured: [group_cost_mod.SIZE_SLOTS]usize = undefined;
         const n_measured = table.measured(&measured);
         const basis = prefill_rows.probeBasis(table.tick(n) != null, prefill_rows.siblingRows(n, measured[0..n_measured]) != null);

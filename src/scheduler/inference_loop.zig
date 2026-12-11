@@ -389,15 +389,17 @@ pub fn loopUnit(sch: *Scheduler, loop: *LoopState) bool {
     } else if (!waiting.left) {
         if (loop.decode_idle == null) loop.decode_idle = io_util.Stopwatch.init(sch.io);
         if (pickBurstPrefillSlot(sch, loop.decode_idle.?.read())) |burst| {
-            const ran = runPrefillSlot(sch, loop, burst);
+            var ran = runPrefillSlot(sch, loop, burst);
             // A burst of short prompts is a group: the next unstarted ones of the same model run their first unit
             // in this pass too, so all eight reach decode together instead of one arriving per loop turn
-            // (`prefill_rows.burstDrain`).
+            // (`prefill_rows.burstDrain`). Re-check `decode_idle` before every extra prompt so active decoders
+            // never wait past `BURST_DECODE_WAIT_NS` (150 ms).
             const group = burstGroupSize(sch, burst);
             for (0..prefill_rows.burstDrain(group, false)) |_| {
-                const next = pickBurstPrefillSlot(sch, null) orelse break;
+                const wait_ns: ?u64 = if (loop.decode_idle) |sw| sw.read() else null;
+                const next = pickBurstPrefillSlot(sch, wait_ns) orelse break;
                 if (next.model != burst.model) break;
-                _ = runPrefillSlot(sch, loop, next);
+                if (runPrefillSlot(sch, loop, next)) ran = true;
             }
             return ran;
         }
