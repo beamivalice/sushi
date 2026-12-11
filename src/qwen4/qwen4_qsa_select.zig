@@ -1128,6 +1128,7 @@ pub fn qsaScoreFusedProbeFailed() bool {
 pub fn qsaScoreFusedProbeReset() void {
     qsa_score_nax_trial.reset();
     qsa_score_simd_trial.reset();
+    qsa_score_nax_narrow_probe_ok = false;
 }
 
 /// Probes the active fused score kernel (NAX `sushi_qsa_score` on G17+ or pure-SIMD `sushi_qsa_score_simd`
@@ -1289,6 +1290,40 @@ pub const QSA_SCORE_SIMD_TILED_MIN_ROWS: c_int = 16;
 pub fn qsaScoreSimdArmFor(rows: c_int) QsaScoreSimdArm {
     if (qsa_score_simd_arm_override) |v| return v;
     return if (rows >= QSA_SCORE_SIMD_TILED_MIN_ROWS) .tiled else .warp;
+}
+
+/// Narrow NAX decode (#1655 concept): the `sushi_qsa_score` base layout tiles R_TG = 16 rows a
+/// threadgroup (4 simdgroups x 4 rows), so an S=1..4 long-context decode step pads the wide NAX
+/// matmul2d up to 16x and spends tensor-core rows on zeros. Route those rows onto the pure-SIMD
+/// warp arm instead: it stages POOL once into FP32 registers with zero barriers and loops over the
+/// few rows, which is strictly cheaper at decode widths for BOTH `qwen4_moe` (idx_hd 128) and
+/// `qwen4_exp` (idx_hd 256). Gated by its own tolerance probe against the composed tf32 sheet so a
+/// machine where the SIMD arm declines keeps the bit-exact NAX path.
+pub const QSA_SCORE_NAX_NARROW_MAX_ROWS: c_int = 4;
+pub var qsa_score_nax_narrow_override: ?bool = null;
+var qsa_score_nax_narrow_probe_ok: bool = false;
+
+pub fn qsaScoreNaxNarrowEnabled() bool {
+    if (qsa_score_nax_narrow_override) |v| return v;
+    return qsa_score_nax_narrow_probe_ok;
+}
+
+/// Whether a NAX fused-score launch of `rows` queries should take the narrow pure-SIMD path.
+pub fn qsaScoreNaxNarrowServes(rows: c_int) bool {
+    return rows >= 1 and rows <= QSA_SCORE_NAX_NARROW_MAX_ROWS and qsaScoreNaxNarrowEnabled();
+}
+
+/// Probe the narrow arm at every decode width it serves, both index-head dims (moe 128 / exp 256),
+/// and an odd nb to exercise tail lanes and unaligned scalar OUT stores.
+fn qsaScoreNaxNarrowProbe(s: mlx.mlx_stream) bool {
+    const widths = [_]c_int{ 1, 2, 3, 4 };
+    const dims = [_]c_int{ 128, 256 };
+    for (dims) |idx_hd| {
+        for (widths) |rows| {
+            if (!qsaScoreFusedProbeLayoutSimd(s, rows, 701, idx_hd, .warp)) return false;
+        }
+    }
+    return true;
 }
 
 /// Pure-Metal SIMD helpers for `sushi_qsa_score_simd` (zero MPP/NAX dependency):
@@ -1744,8 +1779,10 @@ pub fn qsaScoreSimdDispatch(s: mlx.mlx_stream, q: mlx.mlx_array, pooled: mlx.mlx
 
 fn qsaScoreFusedDispatchNax(s: mlx.mlx_stream, q: mlx.mlx_array, pooled: mlx.mlx_array) !mlx.mlx_array {
     const qs = mlx.getShape(q);
-    const ps = mlx.getShape(pooled);
     const rows = qs[2];
+    // S=1..4 decode: skip the 16-row wide NAX tile's padding and score on the pure-SIMD warp arm.
+    if (qsaScoreNaxNarrowServes(rows)) return qsaScoreSimdDispatchWithArm(s, q, pooled, .warp);
+    const ps = mlx.getShape(pooled);
     const idx_hd = qs[3];
     const nb = ps[1];
     const layout = qsaScoreLayoutFor(rows);
@@ -1865,6 +1902,9 @@ fn qsaScoreFusedRunProbeNax(s: mlx.mlx_stream) bool {
     if (!qsaScoreFusedProbeLayoutNax(s, 128, 700, 128)) return false;
     if (!qsaScoreFusedProbeLayoutNax(s, 16, 700, 256)) return false;
     if (!qsaScoreFusedProbeLayoutNax(s, 128, 700, 256)) return false;
+    // Narrow S=1..4 decode arm: probe the SIMD warp scorer at every width it will serve (permissive
+    // tolerance, not bit-exact) and latch independently of the wide NAX verdicts above.
+    qsa_score_nax_narrow_probe_ok = qsaScoreNaxNarrowProbe(s);
     return true;
 }
 
@@ -4496,6 +4536,68 @@ fn qsaScoreHostRefF32(
         }
     }
     return out;
+}
+
+test "qsa score narrow: S=1..4 decode routes off the wide NAX tile with parity at HD=128|256" {
+    // Pure routing policy (qwen4_moe idx_hd=128 and qwen4_exp idx_hd=256 share this gate).
+    try testing.expect(!qsaScoreNaxNarrowServes(0));
+    try testing.expect(!qsaScoreNaxNarrowServes(5));
+    try testing.expect(!qsaScoreNaxNarrowServes(16));
+    const saved_en = qsa_score_nax_narrow_override;
+    defer qsa_score_nax_narrow_override = saved_en;
+    qsa_score_nax_narrow_override = false;
+    try testing.expect(!qsaScoreNaxNarrowServes(1));
+    try testing.expect(!qsaScoreNaxNarrowServes(4));
+    qsa_score_nax_narrow_override = true;
+    for ([_]c_int{ 1, 2, 3, 4 }) |r| try testing.expect(qsaScoreNaxNarrowServes(r));
+    try testing.expect(!qsaScoreNaxNarrowServes(8));
+
+    try mlx.requireGpu();
+    if (!qsaScoreTf32Enabled()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
+    const saved_override = qsa_score_fused_override;
+    const saved_arm = qsa_score_simd_arm_override;
+    const saved_nax_kernel = qsa_score_kernel_cached;
+    defer {
+        qsa_score_fused_override = saved_override;
+        qsa_score_simd_arm_override = saved_arm;
+        qsa_score_kernel_cached = saved_nax_kernel;
+    }
+    qsa_score_fused_override = true;
+    qsa_score_simd_arm_override = null;
+
+    var prng = std.Random.DefaultPrng.init(0x9A7E_0165);
+    const rnd = prng.random();
+    const tol: f32 = 1e-4;
+    for ([_]c_int{ 128, 256 }) |hd| {
+        const pool = try attn256RandBf16(rnd, &[_]c_int{ 1, 131, hd }, s);
+        defer _ = mlx.mlx_array_free(pool);
+        try mlx.check(mlx.mlx_array_eval(pool));
+        const builds_before = qsaScoreKernelBuilds();
+        for ([_]c_int{ 1, 2, 3, 4 }) |rows| {
+            const q = try attn256RandBf16(rnd, &[_]c_int{ 1, 4, rows, hd }, s);
+            defer _ = mlx.mlx_array_free(q);
+            // Narrow dispatch must equal the pure-SIMD warp arm bit-exactly (same kernel, same cfg key)...
+            const narrow = try qsaScoreFusedDispatch(s, q, pool);
+            defer _ = mlx.mlx_array_free(narrow);
+            const warp = try qsaScoreSimdDispatchWithArm(s, q, pool, .warp);
+            defer _ = mlx.mlx_array_free(warp);
+            try mlx.check(mlx.mlx_array_eval(narrow));
+            try mlx.check(mlx.mlx_array_eval(warp));
+            try testing.expect(qsaProbeBitEqual(s, narrow, warp));
+            // ...and stay within the SIMD probe tolerance of the composed tf32 reference sheet.
+            const k32t = try qsaScoreK32tFromPooled(s, pool);
+            defer _ = mlx.mlx_array_free(k32t);
+            const composed = try qsaScoreSheetComposed(s, q, k32t);
+            defer _ = mlx.mlx_array_free(composed);
+            try mlx.check(mlx.mlx_array_eval(composed));
+            const diff = qsaProbeMaxAbsDiff(s, narrow, composed) orelse return error.ProbeFailed;
+            try testing.expect(diff <= tol);
+        }
+        // Routing S=1..4 through the narrow arm never builds the wide NAX score kernel.
+        try testing.expectEqual(builds_before, qsaScoreKernelBuilds());
+    }
 }
 
 test "qsa score simd: arm policy, probe pass, and mismatch latch under forceMatrix(false)" {
