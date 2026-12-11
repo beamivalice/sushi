@@ -183,7 +183,6 @@ const RowLoopState = struct {
     }
 };
 
-
 /// Swaps the folded slice into `lw` for this visit (adapted passes/coda) and returns a
 /// restore closure state: `true` when the slice must be restored to stock at visit end.
 /// Leaves `lw` untouched when no folded trunk is active. Zero GPU work (field copies only).
@@ -1344,11 +1343,15 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     const verify_max: c_int = @intCast(@min(mtp_mod.MAX_DEPTH + 1, 17));
     const narrow_max: c_int = qwen4_plan.narrowMaxRows(self);
     const kv_matches = if (self.arch_state.qwen4.plans) |p| std.meta.eql(ctx.cache.config, p.kv) else true;
+    const active_mrope_chunk = tok_seq > 1 and if (ctx.arch_ctx.qwen4.mrope()) |mc|
+        offset + @as(usize, @intCast(tok_seq)) <= mc.total
+    else
+        false;
     const is_wide = !plan_api.dispatch.narrowForwardFits(.{
         .rows = @intCast(@max(tok_seq, 0)),
         .max_narrow = @intCast(narrow_max),
         .kv_matches = kv_matches,
-        .has_vision = ctx.vision_embeddings != null,
+        .has_vision = ctx.vision_embeddings != null or active_mrope_chunk,
     });
     var ex = try qwen4_plan.beginExec(self, is_wide);
     errdefer {

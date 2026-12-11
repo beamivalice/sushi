@@ -413,6 +413,13 @@ fn dryMropeTotal(probe: Probe) usize {
     return if (probe.rows > 1) probe.n + probe.rows else if (probe.n == 0) 1 else @min(probe.n, 64);
 }
 
+fn fillDryMropePos(buf: []i32, mrope_total: usize) void {
+    for (0..3) |axis| {
+        const dst = buf[axis * mrope_total ..][0..mrope_total];
+        for (dst, 0..) |*slot, i| slot.* = @intCast(i);
+    }
+}
+
 fn runOneDryProbe(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, probe: Probe, fill: core.Fill, driver: *plan.Driver) !plan_trace.Trace {
     const s = xfm.s;
     const cfg = &xfm.config;
@@ -519,7 +526,7 @@ fn runOneDryProbe(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, probe: Probe, 
     if (probe.has_mrope and cfg.mrope_section[0] != 0) {
         const mrope_total = dryMropeTotal(probe);
         mrope_pos = try gpa.alloc(i32, 3 * mrope_total);
-        for (mrope_pos, 0..) |*dst, idx| dst.* = @intCast(idx % mrope_total);
+        fillDryMropePos(mrope_pos, mrope_total);
         mrope_ctx = .{ .pos = mrope_pos, .total = mrope_total, .delta = 0 };
     }
 
@@ -914,9 +921,7 @@ const DryWarmSession = struct {
                 if (self.mrope_pos_buf.len > 0) self.gpa.free(self.mrope_pos_buf);
                 self.mrope_pos_buf = next_pos;
             }
-            for (self.mrope_pos_buf[0..need_pos], 0..) |*dst, idx| {
-                dst.* = @intCast(idx % mrope_total);
-            }
+            fillDryMropePos(self.mrope_pos_buf[0..need_pos], mrope_total);
         }
 
         const PassCtx = struct { s: *DryWarmSession, probe: Probe };
@@ -2239,6 +2244,17 @@ pub fn record(xfm: *Trunk, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConf
         }
     }
 
+    // Cover 1-row multimodal QSA pooled-key M-RoPE (`qsaPooledKeys` triggers on every `ratio`-th token) inside `p.narrow`.
+    if (cfg.mrope_section[0] != 0 and cfg.indexer_budget > 0 and reach >= 2) {
+        const n_mrope: usize = if (reach > ratio) ((reach -| 1) / ratio) * ratio - 1 else reach -| 1;
+        try measureProbe(xfm, p, &p.narrow, .{ .kind = .decode, .rows = 1, .n = n_mrope, .has_mrope = true, .capture_hidden = p.has_mtp });
+        probes += 1;
+        if (p.has_mtp) {
+            try measureProbe(xfm, p, &p.narrow, .{ .kind = .mtp_head, .rows = 1, .n = n_mrope, .has_mrope = true, .mtp_project = .mixed_last_row });
+            probes += 1;
+        }
+    }
+
     const narrow_layout = plan.region.withNarrowHeadroom(p.narrow, p.alignment);
     const ms = (@import("../load_clock.zig").now() - t0) / std.time.ns_per_ms;
     log.info("[qwen4-plan] {d} worst-case probes to {d}: raw narrow scratch {d} KB (with headroom {d} KB), host ring {d} KB x 2; recorded in {d} ms\n", .{
@@ -2499,6 +2515,34 @@ pub fn regionAt(xfm: *Trunk, p: *Plans, rows: usize) !plan.region.Need {
             try measureProbe(xfm, p, &most, .{ .kind = .mtp_history, .rows = r, .n = p.reach -| r });
         }
     }
+    const use_mrope = cfg.mrope_section[0] != 0;
+    const probe_img = cfg.qwen_vision and cfg.image_token_id != 0 and r_use > 4;
+    if (cfg.dflash.loaded and use_mrope) {
+        try measureProbe(xfm, p, &most, .{ .kind = .wide, .rows = r_use, .n = p.reach -| r_use, .has_img = probe_img, .has_mrope = true, .skip_lm_head = true, .capture_layers = true });
+        const dflash_rows: usize = @min(@import("qwen4_gdn.zig").maxSpecVerifyRowsFor(cfg), p.reach);
+        if (dflash_rows >= 2) {
+            try measureProbe(xfm, p, &most, .{
+                .kind = .wide,
+                .rows = dflash_rows,
+                .n = p.reach -| dflash_rows,
+                .has_mrope = true,
+                .skip_lm_head = false,
+                .capture_layers = true,
+                .capture_ssm_seq = true,
+            });
+            if (p.reach > dflash_rows) {
+                try measureProbe(xfm, p, &most, .{
+                    .kind = .wide,
+                    .rows = dflash_rows,
+                    .n = 0,
+                    .has_mrope = true,
+                    .skip_lm_head = false,
+                    .capture_layers = true,
+                    .capture_ssm_seq = true,
+                });
+            }
+        }
+    }
     if (cfg.indexer_budget > 0) {
         const qsa_ceilings = [_]usize{
             @as(usize, @intCast(qwen4_qsa_gather.QSA_GATHER_MIN_KV_DEFAULT)),
@@ -2522,10 +2566,12 @@ pub fn regionAt(xfm: *Trunk, p: *Plans, rows: usize) !plan.region.Need {
             seen_mask_count += 1;
             try measureProbe(xfm, p, &most, .{ .kind = .wide, .rows = r_use, .n = n_mask, .skip_lm_head = true, .capture_hidden = p.has_mtp, .capture_hidden_all = p.has_mtp });
             if (p.has_mtp) try measureProbe(xfm, p, &most, .{ .kind = .mtp_history, .rows = r_use, .n = n_mask });
+            if (use_mrope) {
+                try measureProbe(xfm, p, &most, .{ .kind = .wide, .rows = r_use, .n = n_mask, .has_img = probe_img, .has_mrope = true, .skip_lm_head = true, .capture_hidden = p.has_mtp, .capture_hidden_all = p.has_mtp });
+                if (p.has_mtp) try measureProbe(xfm, p, &most, .{ .kind = .mtp_history, .rows = r_use, .n = n_mask, .has_mrope = true });
+            }
         }
     }
-    const use_mrope = cfg.mrope_section[0] != 0;
-    const probe_img = cfg.qwen_vision and cfg.image_token_id != 0 and r_use > 4;
     if ((probe_img or use_mrope) and p.reach >= r_use and r_use > 1) {
         try measureProbe(xfm, p, &most, .{
             .kind = .wide,
@@ -2537,44 +2583,72 @@ pub fn regionAt(xfm: *Trunk, p: *Plans, rows: usize) !plan.region.Need {
             .capture_hidden = p.has_mtp,
             .capture_hidden_all = p.has_mtp,
         });
-        if (use_mrope and p.reach > r_use) {
-            try measureProbe(xfm, p, &most, .{
-                .kind = .wide,
-                .rows = r_use,
-                .n = 0,
-                .has_img = probe_img,
-                .has_mrope = true,
-                .skip_lm_head = true,
-                .capture_hidden = p.has_mtp,
-                .capture_hidden_all = p.has_mtp,
-            });
-        }
-        if (use_mrope and r_use > @as(usize, @intCast(@max(p.logits_rows, 1)))) {
-            try measureProbe(xfm, p, &most, .{
-                .kind = .wide,
-                .rows = r_use,
-                .n = p.reach -| r_use,
-                .has_img = probe_img,
-                .has_mrope = true,
-                .skip_lm_head = false,
-                .capture_hidden = p.has_mtp,
-                .capture_hidden_all = p.has_mtp,
-            });
-        }
-        if (use_mrope and p.has_mtp) {
-            try measureProbe(xfm, p, &most, .{
-                .kind = .mtp_history,
-                .rows = r_use,
-                .n = p.reach -| r_use,
-                .has_mrope = true,
-            });
+        if (use_mrope) {
             if (p.reach > r_use) {
                 try measureProbe(xfm, p, &most, .{
-                    .kind = .mtp_history,
+                    .kind = .wide,
                     .rows = r_use,
                     .n = 0,
+                    .has_img = probe_img,
                     .has_mrope = true,
+                    .skip_lm_head = true,
+                    .capture_hidden = p.has_mtp,
+                    .capture_hidden_all = p.has_mtp,
                 });
+            }
+            // Cover final multimodal spans (`span_lm` / `no_cadence` / non-NAX widths) with `skip_lm_head = false`
+            // even when `r_use <= p.logits_rows`, plus full `r_use` tail projection when `r_use > p.logits_rows`.
+            var mrope_lm_buf: [5]usize = undefined;
+            for (lmSpanProbeWidths(ctx.r_use, ctx.span_lm, ctx.no_cadence, ctx.nax_avail, &mrope_lm_buf)) |sr| {
+                if (sr <= 1) continue;
+                try measureProbe(xfm, p, &most, .{
+                    .kind = .wide,
+                    .rows = sr,
+                    .n = p.reach -| sr,
+                    .has_img = probe_img and sr > 4,
+                    .has_mrope = true,
+                    .skip_lm_head = false,
+                    .capture_hidden = p.has_mtp,
+                    .capture_hidden_all = p.has_mtp,
+                });
+                if (p.reach > sr) {
+                    try measureProbe(xfm, p, &most, .{
+                        .kind = .wide,
+                        .rows = sr,
+                        .n = 0,
+                        .has_img = probe_img and sr > 4,
+                        .has_mrope = true,
+                        .skip_lm_head = false,
+                        .capture_hidden = p.has_mtp,
+                        .capture_hidden_all = p.has_mtp,
+                    });
+                }
+            }
+            if (r_use > @as(usize, @intCast(@max(p.logits_rows, 1)))) {
+                try measureProbe(xfm, p, &most, .{
+                    .kind = .wide,
+                    .rows = r_use,
+                    .n = p.reach -| r_use,
+                    .has_img = probe_img,
+                    .has_mrope = true,
+                    .skip_lm_head = false,
+                    .capture_hidden = p.has_mtp,
+                    .capture_hidden_all = p.has_mtp,
+                });
+            }
+            if (p.has_mtp) {
+                try measureProbe(xfm, p, &most, .{ .kind = .mtp_history, .rows = r_use, .n = p.reach -| r_use, .has_mrope = true });
+                if (p.reach > r_use) {
+                    try measureProbe(xfm, p, &most, .{ .kind = .mtp_history, .rows = r_use, .n = 0, .has_mrope = true });
+                }
+                if (span_lm != r_use and span_lm > 1) {
+                    try measureProbe(xfm, p, &most, .{ .kind = .mtp_history, .rows = span_lm, .n = p.reach -| span_lm, .has_mrope = true });
+                }
+                var mtp_mrope_buf: [3]usize = undefined;
+                for (mtpPreThresholdWidths(ctx.r_use, ctx.span_lm, ctx.nax_avail, ctx.affine_on, ctx.fp8_block_on, ctx.mxfp8_on, &mtp_mrope_buf)) |r| {
+                    if (r <= 1) continue;
+                    try measureProbe(xfm, p, &most, .{ .kind = .mtp_history, .rows = r, .n = p.reach -| r, .has_mrope = true });
+                }
             }
         }
     }
@@ -3515,7 +3589,7 @@ test "R5A-01b qwen4 plan: DFlash verify (dflash.loaded=true, MTP on, rows=16, ca
     try t.expectEqual(ref0, core.pool_refusals);
 }
 
-test "851 qwen4 plan: wide region sized without M-RoPE must cover live multimodal (M-RoPE) prefill without WideFull (QWEN4_STQ_TINY)" {
+test "851 qwen4 plan: wide region sized with M-RoPE covers live multimodal prefill and suffix without WideFull (QWEN4_STQ_TINY)" {
     const t = std.testing;
     const contract = @import("../cooler_contract_test.zig");
     const qwen4_contract = @import("qwen4_contract.zig");
@@ -3606,7 +3680,6 @@ test "851 qwen4 plan: wide region sized without M-RoPE must cover live multimoda
     // [3 x reach] M-RoPE table + a real vision-embedding splice source.
     const sl = try DrySlot.init(xfm, t.allocator, kv, false);
     defer sl.deinit();
-    try qwen4_store.reserveFor(xfm, &sl.cache, sl.entries, reach, null);
     const n0: usize = reach - trial_rows;
     try sl.seedAt(xfm, reach, n0);
     sl.ctx.skip_lm_head = true;
@@ -3614,7 +3687,7 @@ test "851 qwen4 plan: wide region sized without M-RoPE must cover live multimoda
     const mrope_total: usize = reach;
     const mrope_pos = try t.allocator.alloc(i32, 3 * mrope_total);
     defer t.allocator.free(mrope_pos);
-    for (mrope_pos, 0..) |*dst, idx| dst.* = @intCast(idx % mrope_total);
+    fillDryMropePos(mrope_pos, mrope_total);
     sl.ctx.arch_ctx.qwen4.setMrope(mrope_pos, mrope_total, 0);
 
     const hidden: c_int = @intCast(xfm.config.hidden_size);
@@ -3643,6 +3716,18 @@ test "851 qwen4 plan: wide region sized without M-RoPE must cover live multimoda
     };
     defer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_array_eval(out));
+    try t.expectEqual(ref0, core.pool_refusals);
+
+    // 4. Short multimodal text suffix (2 rows, vision_embeddings=null, mrope bound) with skip_lm_head=false:
+    //    must route to `.wide` rather than overflowing `.narrow`, and run with zero pool refusals.
+    sl.ctx.vision_embeddings = null;
+    sl.ctx.skip_lm_head = false;
+    try sl.seedAt(xfm, reach, reach - 2);
+    const suffix_arr = (try idsInput(xfm, &[_]i32{ 5, 9 })) orelse return error.ExpectedIdsInput;
+    defer _ = mlx.mlx_array_free(suffix_arr);
+    const suffix_out = try qwen4_forward.forwardQwen4With(xfm, &sl.ctx, suffix_arr);
+    defer _ = mlx.mlx_array_free(suffix_out);
+    try mlx.check(mlx.mlx_array_eval(suffix_out));
     try t.expectEqual(ref0, core.pool_refusals);
 }
 
