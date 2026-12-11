@@ -272,6 +272,11 @@ pub const NAX_TUNED = [_]NaxTuned{
     .{ .in_dim = 2560, .out_dim = 16384, .groups = 1, .kph = 4, .nsplit = 5, .skip_ultra = true },
     .{ .in_dim = 2560, .out_dim = 13312, .groups = 1, .kph = 4, .nsplit = 5, .skip_ultra = true },
     .{ .in_dim = 2560, .out_dim = 248320, .groups = 1, .kph = 2, .nsplit = 1, .skip_ultra = true },
+    // 2048-hidden trunk shapes on M5 Max (keeps Ultra fallback untouched via skip_ultra).
+    .{ .in_dim = 4096, .out_dim = 2048, .groups = 1, .kph = 4, .nsplit = 8, .skip_ultra = true },
+    .{ .in_dim = 2048, .out_dim = 12288, .groups = 1, .kph = 4, .nsplit = 4, .skip_ultra = true },
+    .{ .in_dim = 2048, .out_dim = 9216, .groups = 1, .kph = 4, .nsplit = 4, .skip_ultra = true },
+    .{ .in_dim = 2048, .out_dim = 248320, .groups = 1, .kph = 2, .nsplit = 1, .skip_ultra = true },
 };
 
 /// K5 (`n == 80`) TP2/TP4 dense trunk overrides on `Class.d` GPUs (measured on 64-core M5 Ultra).
@@ -1424,5 +1429,40 @@ test "exl3 policy: 17..32 joined rows unlock sorted NAX (with shared+expand) on 
         try t.expect(dp_exact.eligible);
         try t.expect(!dp_exact.shared_nax);
         try t.expect(!dp_exact.routed_nax_prefill);
+    }
+}
+
+test "exl3 policy: NAX_TUNED hidden=2048 trunk splits engage on M5 Max, guard M5 Ultra and shared experts" {
+    const t = std.testing;
+    const exact_wide: RowsMode = .{ .exact = true, .wide = true };
+    const tuned_2048 = [_]struct { in: c_int, out: c_int, kph: c_int, nsplit: c_int }{
+        .{ .in = 4096, .out = 2048, .kph = 4, .nsplit = 8 },
+        .{ .in = 2048, .out = 12288, .kph = 4, .nsplit = 4 },
+        .{ .in = 2048, .out = 9216, .kph = 4, .nsplit = 4 },
+        .{ .in = 2048, .out = 248320, .kph = 2, .nsplit = 1 },
+    };
+    for ([_]c_int{ 64, 96 }) |n| {
+        for (tuned_2048) |c| {
+            for ([_]c_int{ 1, 4, 8, 16 }) |rows| {
+                const g = rowsGeometry(c.in, c.out, rows, 1, n, exact_wide, prof_m5_max, null, null, .{});
+                try t.expect(g.nax);
+                try t.expectEqual(@as(c_int, 4), g.tgrp);
+                try t.expectEqual(c.kph, g.kph);
+                try t.expectEqual(c.nsplit, g.nsplit);
+                try t.expectEqual(@as(c_int, 2), g.unr);
+                try t.expectEqual(c.nsplit == 1, rowsFolds(g));
+            }
+            // skip_ultra keeps M5 Ultra on its heuristic kph == 1 fallback until measured on Class.d.
+            const g_ultra = rowsGeometry(c.in, c.out, 8, 1, n, exact_wide, prof_m5_ultra, null, null, .{});
+            try t.expect(g_ultra.nax);
+            try t.expectEqual(@as(c_int, 1), g_ultra.kph);
+        }
+        // Shared-expert shapes stay off NAX_TUNED (kph == 1, nsplit >= 2).
+        for ([_][2]c_int{ .{ 2048, 1024 }, .{ 512, 2048 } }) |sh| {
+            const g_sh = rowsGeometry(sh[0], sh[1], 8, 1, n, exact_wide, prof_m5_max, null, null, .{});
+            try t.expect(g_sh.nax);
+            try t.expectEqual(@as(c_int, 1), g_sh.kph);
+            try t.expect(g_sh.nsplit >= 2);
+        }
     }
 }
