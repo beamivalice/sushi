@@ -506,7 +506,9 @@ pub const NgramTable = struct {
     const WARM_CHUNK: usize = 8 << 20;
 
     fn warmMain(self: *NgramTable, total: u64) void {
-        var scratch: [WARM_CHUNK]u8 align(16) = undefined;
+        // Heap-allocate the 8 MiB warm buffer: macOS secondary pthreads default to a 512 KiB stack.
+        const scratch = std.heap.page_allocator.alloc(u8, WARM_CHUNK) catch return;
+        defer std.heap.page_allocator.free(scratch);
         const io = std.Io.Threaded.global_single_threaded.io();
         const t0 = std.Io.Timestamp.now(io, .boot);
         var done: u64 = 0;
