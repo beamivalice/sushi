@@ -367,7 +367,7 @@ pub fn handleChatCompletions(
             .frequency_penalty = frequency_penalty,
             .seed = seed,
         },
-        .eos_slice = config.eosTokenSlice(),
+        .eos_slice = if (req.flag("ignore_eos") orelse false) &.{} else config.eosTokenSlice(),
         .kv_quant_override = kv_quant_override,
         .enable_drafter = spec_flags.enable_drafter,
         .enable_mtp = spec_flags.enable_mtp,

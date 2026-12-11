@@ -945,7 +945,7 @@ test "ignore_eos: a completion's text past EOS drops the special turn markers, t
     try t.expectEqualStrings(skipped, streamed.items);
 }
 
-test "ignore_eos: a completion that sets it decodes past EOS; a chat request that sets it is refused by name" {
+test "ignore_eos: a completion that sets it decodes past EOS" {
     const t = std.testing;
     var config = model_mod.ModelConfig{};
     config.addEosToken(248044);
