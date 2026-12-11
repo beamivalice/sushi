@@ -592,7 +592,7 @@ pub const NgramTable = struct {
     }
 
     /// Re-checks page-cache eligibility once subsequent allocations (e.g., streamed expert slabs)
-    /// are planned: if `free - upcoming` (capped by `ram_bytes`) no longer covers the table plus
+    /// are planned: if `@min(free, ram_bytes) -| upcoming` no longer covers the table plus
     /// headroom, re-enables `F_NOCACHE=1` so tight-RAM streamed hosts never warm into swap.
     pub fn enforcePageCacheHeadroom(self: *NgramTable, upcoming_bytes: u64, ram_bytes: u64) void {
         if (!self.page_cache) return;
@@ -3942,7 +3942,7 @@ test "ngram mmap arm: multi-file sharded bf16, single-file bf16 .bin, RowCache r
     }
 }
 
-test "hunt repro: PR #849/#855 NgramTable.enforcePageCacheHeadroom ignores upcoming_bytes against ram_bytes cap (--memory-budget-gb)" {
+test "qwen4 NgramTable.enforcePageCacheHeadroom deducts upcoming_bytes against ram_bytes cap and saturates cleanly" {
     if (!NgramTable.mmap_supported) return error.SkipZigTest;
     const buf = try QuantTableImage.build();
     defer testing.allocator.free(buf);
@@ -3961,17 +3961,45 @@ test "hunt repro: PR #849/#855 NgramTable.enforcePageCacheHeadroom ignores upcom
     defer status_mod.available_mem_override = saved_avail;
 
     const gib: u64 = 1 << 30;
+    const budget: u64 = 64 * gib;
     NgramTable.page_cache_override = null;
-    // Host has 200 GiB free, user set --memory-budget-gb 64 (ram_bytes = 64 GiB),
-    // and planned expert slabs take 40 GiB -> only 24 GiB remains inside the 64 GiB cap (< 32 GiB headroom!).
-    // Bug: `@min(avail -| upcoming, ram_bytes)` yields `@min(160, 64) = 64 GiB`, failing to downgrade!
     status_mod.available_mem_override = 200 * gib;
-    var t = try NgramTable.openWithRamBytes(path, 64 * gib);
-    defer t.close();
-    try testing.expect(t.page_cache);
-    try testing.expect(t.isMapped());
 
-    t.enforcePageCacheHeadroom(40 * gib, 64 * gib);
-    try testing.expect(!t.page_cache);
-    try testing.expect(!t.isMapped());
+    // 1 byte above the headroom boundary stays page-cached and mapped; exact boundary downgrades.
+    {
+        var t = try NgramTable.openWithRamBytes(path, budget);
+        defer t.close();
+        try testing.expect(t.page_cache);
+        try testing.expect(t.isMapped());
+        const boundary_upcoming = budget - (t.tableBytes() + NgramTable.WARM_HEADROOM_BYTES);
+        t.enforcePageCacheHeadroom(boundary_upcoming - 1, budget);
+        try testing.expect(t.page_cache);
+        try testing.expect(t.isMapped());
+        t.enforcePageCacheHeadroom(boundary_upcoming, budget);
+        try testing.expect(!t.page_cache);
+        try testing.expect(!t.isMapped());
+    }
+
+    // Upcoming slabs exceeding remaining budgeted headroom downgrade and restore RowCache.
+    {
+        var t = try NgramTable.openWithRamBytes(path, budget);
+        defer t.close();
+        try testing.expect(t.page_cache);
+        try testing.expect(t.isMapped());
+        t.enforcePageCacheHeadroom(40 * gib, budget);
+        try testing.expect(!t.page_cache);
+        try testing.expect(!t.isMapped());
+        try testing.expect(t.row_cache != null);
+    }
+
+    // Overflowing upcoming_bytes saturates at 0 without underflow.
+    {
+        var t = try NgramTable.openWithRamBytes(path, budget);
+        defer t.close();
+        try testing.expect(t.page_cache);
+        try testing.expect(t.isMapped());
+        t.enforcePageCacheHeadroom(std.math.maxInt(u64), budget);
+        try testing.expect(!t.page_cache);
+        try testing.expect(!t.isMapped());
+    }
 }

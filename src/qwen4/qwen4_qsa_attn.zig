@@ -310,7 +310,7 @@ pub fn qsaSparseAttnWith(
 ) !?mlx.mlx_array {
     if (!qsaAttnKernelEnabled()) return null;
     if (!mlx.streamIsGpu(s)) return null;
-    if (mlx.mlx_array_ndim(q_rope) != 4 or mlx.mlx_array_ndim(blocks) != 3) return null;
+    if (q_rope.ctx == null or blocks.ctx == null or mlx.mlx_array_ndim(q_rope) != 4 or mlx.mlx_array_ndim(blocks) != 3) return null;
     const qs = mlx.getShape(q_rope);
     const seq_len = qs[2];
     if (!qsaSparseAttnServes(kv_view.has_quant_triple, seq_len)) return null;
@@ -420,7 +420,7 @@ pub fn qsaDecodeGatherAttn(
 ) !?mlx.mlx_array {
     var dq = QsaDecline{ .bits = &qsa_decode_decline_bits, .arm = "qsa-decode-gather" };
     if (!qsaDecodeGatherEnabled()) return dq.no(.disabled);
-    if (mlx.mlx_array_ndim(q_rope) != 4 or mlx.mlx_array_ndim(blocks) != 3) return dq.no(.geometry);
+    if (q_rope.ctx == null or blocks.ctx == null or mlx.mlx_array_ndim(q_rope) != 4 or mlx.mlx_array_ndim(blocks) != 3) return dq.no(.geometry);
     const qs = mlx.getShape(q_rope);
     dq.s = qs[2];
     if (qs[0] != 1) return dq.no(.geometry);
@@ -436,7 +436,13 @@ pub fn qsaDecodeGatherAttn(
     if (h_q <= 0 or head_dim <= 0) return dq.no(.geometry);
 
     // Cache geometry off the view's dense shapes, built or not (`kShape`).
-    if (!kv_view.deferred and (kv_view.k.ctx == null or kv_view.v.ctx == null)) return dq.no(.geometry);
+    if (kv_view.deferred) {
+        if (!kv_view.has_quant_triple or kv_view.k_triple_q.ctx == null or kv_view.k_triple_scales.ctx == null or
+            kv_view.v_triple_q.ctx == null or kv_view.v_triple_scales.ctx == null) return dq.no(.geometry);
+        if (mlx.mlx_array_ndim(kv_view.k_triple_q) != 4 or mlx.mlx_array_ndim(kv_view.k_triple_scales) != 4 or
+            mlx.mlx_array_ndim(kv_view.v_triple_q) != 4 or mlx.mlx_array_ndim(kv_view.v_triple_scales) != 4) return dq.no(.geometry);
+    } else if (kv_view.k.ctx == null or kv_view.v.ctx == null or
+        mlx.mlx_array_ndim(kv_view.k) != 4 or mlx.mlx_array_ndim(kv_view.v) != 4) return dq.no(.geometry);
     const ks = kv_view.kShape();
     if (ks[0] != 1) return dq.no(.geometry);
     const h_kv: c_int = ks[1];
@@ -551,7 +557,8 @@ pub fn qsaDecodeGatherAttn(
     if (kv_view.has_quant_triple and KVQuantConfig.supportedBits(kv_view.bits)) {
         const kq = kv_view.k_triple_q;
         const vq = kv_view.v_triple_q;
-        if (kq.ctx == null or vq.ctx == null) return dq.no(.quant_layout);
+        if (kq.ctx == null or vq.ctx == null or kv_view.k_triple_scales.ctx == null or kv_view.k_triple_biases.ctx == null or
+            kv_view.v_triple_scales.ctx == null or kv_view.v_triple_biases.ctx == null) return dq.no(.quant_layout);
         const kqs = mlx.getShape(kq);
         const vqs = mlx.getShape(vq);
         if (kqs.len != 4 or vqs.len != 4 or kqs[0] != 1 or vqs[0] != 1 or
@@ -845,7 +852,7 @@ pub fn qsaVerifyGatherAttn(
 ) !?mlx.mlx_array {
     var dq = QsaDecline{ .bits = &qsa_verify_decline_bits, .arm = "qsa-verify-gather" };
     if (!qsaVerifyGatherEnabled()) return dq.no(.disabled);
-    if (mlx.mlx_array_ndim(q_rope) != 4 or mlx.mlx_array_ndim(blocks) != 3) return dq.no(.geometry);
+    if (q_rope.ctx == null or blocks.ctx == null or mlx.mlx_array_ndim(q_rope) != 4 or mlx.mlx_array_ndim(blocks) != 3) return dq.no(.geometry);
     if (mlx.mlx_array_dtype(q_rope) != .bfloat16 or mlx.mlx_array_dtype(blocks) != .int32) return dq.no(.dtype);
     const qs = mlx.getShape(q_rope);
     if (qs[0] != 1) return dq.no(.geometry);
@@ -858,7 +865,13 @@ pub fn qsaVerifyGatherAttn(
     if (bs[0] != 1 or bs[1] != seq_len or bs[2] <= 0) return dq.no(.geometry);
     const kb: c_int = bs[2];
 
-    if (!kv_view.deferred and (kv_view.k.ctx == null or kv_view.v.ctx == null)) return dq.no(.geometry);
+    if (kv_view.deferred) {
+        if (!kv_view.has_quant_triple or kv_view.k_triple_q.ctx == null or kv_view.k_triple_scales.ctx == null or
+            kv_view.v_triple_q.ctx == null or kv_view.v_triple_scales.ctx == null) return dq.no(.geometry);
+        if (mlx.mlx_array_ndim(kv_view.k_triple_q) != 4 or mlx.mlx_array_ndim(kv_view.k_triple_scales) != 4 or
+            mlx.mlx_array_ndim(kv_view.v_triple_q) != 4 or mlx.mlx_array_ndim(kv_view.v_triple_scales) != 4) return dq.no(.geometry);
+    } else if (kv_view.k.ctx == null or kv_view.v.ctx == null or
+        mlx.mlx_array_ndim(kv_view.k) != 4 or mlx.mlx_array_ndim(kv_view.v) != 4) return dq.no(.geometry);
     const ks = kv_view.kShape();
     if (ks[0] != 1) return dq.no(.geometry);
     const h_kv: c_int = ks[1];
@@ -1038,7 +1051,8 @@ pub fn qsaVerifyGatherAttn(
     if (kv_view.has_quant_triple and KVQuantConfig.supportedBits(kv_view.bits)) {
         const kq = kv_view.k_triple_q;
         const vq = kv_view.v_triple_q;
-        if (kq.ctx == null or vq.ctx == null) return dq.no(.quant_layout);
+        if (kq.ctx == null or vq.ctx == null or kv_view.k_triple_scales.ctx == null or kv_view.k_triple_biases.ctx == null or
+            kv_view.v_triple_scales.ctx == null or kv_view.v_triple_biases.ctx == null) return dq.no(.quant_layout);
         const kqs = mlx.getShape(kq);
         const vqs = mlx.getShape(vq);
         if (kqs.len != 4 or vqs.len != 4 or kqs[0] != 1 or vqs[0] != 1 or
@@ -1065,6 +1079,7 @@ pub fn qsaVerifyGatherAttn(
         try mlx.check(mlx.mlx_array_set(&gk, gkd));
         try mlx.check(mlx.mlx_array_set(&gv, gvd));
     } else {
+        if (kv_view.k.ctx == null or kv_view.v.ctx == null) return dq.no(.geometry);
         try mlx.check(mlx.mlx_take_axis(&gk, kv_view.k, tok_u32, 2, s));
         try mlx.check(mlx.mlx_take_axis(&gv, kv_view.v, tok_u32, 2, s));
     }
@@ -1303,19 +1318,21 @@ pub fn qsaBatchedSlotsAttn(
 ) !?mlx.mlx_array {
     if (!qsaBatchedSlotsEnabled()) return null;
     if (!qsaAttnKernelEnabled()) return null;
+    if (!mlx.streamIsGpu(s)) return null;
     const qs = mlx.getShape(q_rope);
+    if (qs.len != 4 or qs[0] < 2 or qs[0] > attn_kernels.QSA_ATTN_SLOTS_MAX) return null;
     const n: usize = @intCast(qs[0]);
-    if (n < 2 or n > attn_kernels.QSA_ATTN_SLOTS_MAX) return null;
-    if (qs[2] != 1 or qs[3] != 256) return null;
+    if (qs[2] != 1 or qs[3] != 256 or ratio <= 0) return null;
     if (mlx.mlx_array_dtype(q_rope) != .bfloat16) return null;
     if (views.len != n or blocks.len != n) return null;
-    // Dense views carry a null `k_triple_q` whose `getShape` is empty: check `has_quant_triple`
-    // (and `ctx != null`) BEFORE indexing `k_triple_q`'s shape below, or `kv_cap > 0` panics OOB.
-    if (!views[0].has_quant_triple or views[0].k_triple_q.ctx == null or views[0].kv_cap <= 0) return null; // capacity unknown: per-slot strides win
+    // Dense views carry a null `k_triple_q` even when `kv_cap > 0`; guard before reading its shape.
+    if (!views[0].has_quant_triple or views[0].k_triple_q.ctx == null or views[0].kv_cap <= 0) return null;
     const bits: u8 = views[0].bits;
     const gs: u32 = views[0].group_size;
     if (!KVQuantConfig.supportedBits(bits) or gs == 0 or @rem(@as(u32, 256), gs) != 0 or gs % 8 != 0) return null;
-    const h_kv0 = mlx.getShape(views[0].k_triple_q)[1];
+    const kq0s = mlx.getShape(views[0].k_triple_q);
+    if (kq0s.len != 4) return null;
+    const h_kv0 = kq0s[1];
     if (h_kv0 <= 0 or @rem(qs[1], h_kv0) != 0) return null;
     const gqa = @divExact(qs[1], h_kv0);
     if (gqa <= 0 or gqa > 64) return null;
@@ -1339,7 +1356,7 @@ pub fn qsaBatchedSlotsAttn(
     var arrays: [attn_kernels.QSA_ATTN_SLOTS_MAX][6]mlx.mlx_array = undefined;
     var caps: [attn_kernels.QSA_ATTN_SLOTS_MAX]c_int = undefined;
     for (views, 0..) |*v, i| {
-        if (!v.has_quant_triple or v.bits != bits or v.group_size != gs or v.kv_cap <= 0) return null;
+        if (!v.has_quant_triple or v.k_triple_q.ctx == null or v.bits != bits or v.group_size != gs or v.kv_cap <= 0) return null;
         arrays[i] = .{ v.k_triple_q, v.k_triple_scales, v.k_triple_biases, v.v_triple_q, v.v_triple_scales, v.v_triple_biases };
         caps[i] = v.kv_cap;
     }
@@ -3824,11 +3841,12 @@ test "qsa sparse attn: loader simdgroup ladder scales inversely with grid size a
     try testing.expectEqual(late0, mlx.engine.latePipelines());
 }
 
-test "hunt repro: PR #862 qsaBatchedSlotsAttn crashes or fails on dense view with kv_cap > 0 and probe Cooler + 2/3-bit" {
+test "qsaBatchedSlotsAttn and gather arms decline dense, null-triple, malformed, and CPU inputs cleanly" {
     try mlx.requireGpu();
     const s = mlx.gpuStream();
+    const prev_override = qsa_batched_slots_override;
     qsa_batched_slots_override = true;
-    defer qsa_batched_slots_override = null;
+    defer qsa_batched_slots_override = prev_override;
 
     var prng = std.Random.DefaultPrng.init(0x51a76);
     const rnd = prng.random();
@@ -3838,12 +3856,57 @@ test "hunt repro: PR #862 qsaBatchedSlotsAttn crashes or fails on dense view wit
     defer fx.deinit();
     const blks = [_]mlx.mlx_array{ fx.blocks, fx.blocks };
 
-    // Dense view (has_quant_triple == false, k_triple_q.ctx == null) with kv_cap > 0 must decline cleanly (return null),
-    // NOT index out of bounds on `mlx.getShape(views[0].k_triple_q)[1]` before checking `has_quant_triple`!
+    // Dense view with kv_cap > 0 and null k_triple_q declines without OOB shape indexing.
     var dense_views = [_]DenseKVView{
         .{ .k = .{ .ctx = null }, .v = .{ .ctx = null }, .owned = false, .kv_cap = 384, .has_quant_triple = false, .bits = 8, .group_size = 64 },
         .{ .k = .{ .ctx = null }, .v = .{ .ctx = null }, .owned = false, .kv_cap = 384, .has_quant_triple = false, .bits = 8, .group_size = 64 },
     };
-    const res = try qsaBatchedSlotsAttn(s, q, &dense_views, &blks, 4, 1.0 / 16.0, false);
-    try std.testing.expect(res == null);
+    try std.testing.expect((try qsaBatchedSlotsAttn(s, q, &dense_views, &blks, 4, 1.0 / 16.0, false)) == null);
+
+    // Claimed quant view with null or non-4D k_triple_q also declines cleanly.
+    var null_triple_views = [_]DenseKVView{
+        .{ .k = .{ .ctx = null }, .v = .{ .ctx = null }, .owned = false, .kv_cap = 384, .has_quant_triple = true, .bits = 8, .group_size = 64 },
+        .{ .k = .{ .ctx = null }, .v = .{ .ctx = null }, .owned = false, .kv_cap = 384, .has_quant_triple = true, .bits = 8, .group_size = 64 },
+    };
+    try std.testing.expect((try qsaBatchedSlotsAttn(s, q, &null_triple_views, &blks, 4, 1.0 / 16.0, false)) == null);
+
+    var bad_rank_views = [_]DenseKVView{
+        .{ .k = .{ .ctx = null }, .v = .{ .ctx = null }, .owned = false, .kv_cap = 384, .has_quant_triple = true, .k_triple_q = fx.blocks, .bits = 8, .group_size = 64 },
+        .{ .k = .{ .ctx = null }, .v = .{ .ctx = null }, .owned = false, .kv_cap = 384, .has_quant_triple = true, .k_triple_q = fx.blocks, .bits = 8, .group_size = 64 },
+    };
+    try std.testing.expect((try qsaBatchedSlotsAttn(s, q, &bad_rank_views, &blks, 4, 1.0 / 16.0, false)) == null);
+
+    // Mixed slots (slot 0 4D k_triple_q, slot 1 dense) decline cleanly.
+    var mixed_views = [_]DenseKVView{
+        .{ .k = .{ .ctx = null }, .v = .{ .ctx = null }, .owned = false, .kv_cap = 384, .has_quant_triple = true, .k_triple_q = q, .bits = 8, .group_size = 64 },
+        .{ .k = .{ .ctx = null }, .v = .{ .ctx = null }, .owned = false, .kv_cap = 384, .has_quant_triple = false, .bits = 8, .group_size = 64 },
+    };
+    try std.testing.expect((try qsaBatchedSlotsAttn(s, q, &mixed_views, &blks, 4, 1.0 / 16.0, false)) == null);
+
+    // Null/non-4D q_rope and CPU streams decline cleanly.
+    try std.testing.expect((try qsaBatchedSlotsAttn(s, .{ .ctx = null }, &dense_views, &blks, 4, 1.0 / 16.0, false)) == null);
+    try std.testing.expect((try qsaBatchedSlotsAttn(s, fx.blocks, &dense_views, &blks, 4, 1.0 / 16.0, false)) == null);
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    try std.testing.expect((try qsaBatchedSlotsAttn(cpu, q, &dense_views, &blks, 4, 1.0 / 16.0, false)) == null);
+
+    // Sibling decode/verify gather arms also decline deferred/null-triple views cleanly.
+    const q1 = try attn256RandBf16(rnd, &[_]c_int{ 1, 16, 1, 256 }, s);
+    defer _ = mlx.mlx_array_free(q1);
+    const q2 = try attn256RandBf16(rnd, &[_]c_int{ 1, 16, 2, 256 }, s);
+    defer _ = mlx.mlx_array_free(q2);
+    var fx2 = try QsaBlockFixture.build(rnd, 2, 300, 5, 4);
+    defer fx2.deinit();
+    const deferred_empty: DenseKVView = .{
+        .k = .{ .ctx = null },
+        .v = .{ .ctx = null },
+        .owned = false,
+        .deferred = true,
+        .has_quant_triple = false,
+        .bits = 0,
+        .group_size = 64,
+    };
+    try std.testing.expect((try qsaDecodeGatherAttn(s, q1, &deferred_empty, fx.blocks, 4, 1.0 / 16.0)) == null);
+    try std.testing.expect((try qsaVerifyGatherAttn(s, q2, &deferred_empty, fx2.blocks, 4, 1.0 / 16.0)) == null);
+    try std.testing.expect((try qsaSparseAttn(s, .{ .ctx = null }, &deferred_empty, fx.blocks, 4, 1.0 / 16.0)) == null);
 }
