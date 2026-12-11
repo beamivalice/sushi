@@ -2727,7 +2727,7 @@ test "FillPool skips scratch on aligned direct/bounced jobs and preserves partia
     const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
     try t.expect(fd >= 0);
     defer _ = std.c.close(fd);
-    applyReadHints(fd);
+    applyReadHints(fd, .{});
 
     // 1. Aligned direct and aligned bounced jobs never allocate worker scratch.
     const aligned_dst = try a.alignedAlloc(u8, .fromByteUnits(align_bytes), page * 2);
@@ -2735,15 +2735,15 @@ test "FillPool skips scratch on aligned direct/bounced jobs and preserves partia
     const small_dst = try a.alloc(u8, 128);
     defer a.free(small_dst);
     {
-        const pool = try FillPool.create(a, .{ .threads = 1, .bounce_cap = page * 2, .coalesce_max = page * 2 });
+        const pool = try FillPool.create(a, .{ .workers = 1, .bounce_cap = page * 2, .coalesce_max = page * 2 });
         defer pool.destroy();
         const spans = [_]FillSpan{
             .{ .file = 0, .offset = 0, .len = page * 2, .dst = aligned_dst.ptr },
             .{ .file = 0, .offset = page, .len = small_dst.len, .dst = small_dst.ptr },
         };
-        var plan = try FillPlan.init(a, &spans, .{ .coalesce_max = page * 2 });
-        defer plan.deinit(a);
-        try pool.fill(&.{fd}, &plan);
+        var plan = try FillPlan.init(a, &spans, page * 2, 1, false);
+        defer plan.deinit();
+        try pool.run(&.{fd}, &plan);
         try t.expectEqualSlices(u8, data[0 .. page * 2], aligned_dst);
         try t.expectEqualSlices(u8, data[page..][0..small_dst.len], small_dst);
         try t.expectEqual(@as(usize, 0), pool.workers[0].scratch.len);
@@ -2752,7 +2752,7 @@ test "FillPool skips scratch on aligned direct/bounced jobs and preserves partia
     // 2. Bounce-cap overflow (unaligned offset + len == bounce_cap so page-rounded want > bounce_cap)
     //    routes through worker scratch, delivers Span 0 cleanly, and blames Span 1 on .past_eof.
     {
-        const pool = try FillPool.create(a, .{ .threads = 1, .bounce_cap = page, .coalesce_max = page });
+        const pool = try FillPool.create(a, .{ .workers = 1, .bounce_cap = page, .coalesce_max = page });
         defer pool.destroy();
         const s0_len = page / 2;
         const s1_len = page - s0_len;
@@ -2767,13 +2767,13 @@ test "FillPool skips scratch on aligned direct/bounced jobs and preserves partia
             .{ .file = 0, .offset = off0, .len = s0_len, .dst = dst0.ptr },
             .{ .file = 0, .offset = off0 + s0_len, .len = s1_len, .dst = dst1.ptr },
         };
-        var plan = try FillPlan.init(a, &spans, .{ .coalesce_max = page });
-        defer plan.deinit(a);
+        var plan = try FillPlan.init(a, &spans, page, 1, false);
+        defer plan.deinit();
         try t.expectEqual(@as(usize, 1), plan.jobs.len);
-        try t.expectError(error.FillShortRead, pool.fill(&.{fd}, &plan));
+        try t.expectError(error.FillSpanPastEof, pool.run(&.{fd}, &plan));
         try t.expect(pool.workers[0].scratch.len >= page);
         try t.expectEqualSlices(u8, data[@intCast(off0)..][0..s0_len], dst0);
-        const fail = pool.lastFailure().?;
+        const fail = pool.firstFailure().?;
         try t.expectEqual(FailureReason.past_eof, fail.reason);
         try t.expectEqual(@as(usize, 1), fail.span);
     }
