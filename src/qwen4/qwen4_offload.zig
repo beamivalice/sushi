@@ -26,9 +26,9 @@ const Arr = api.Arr;
 const SlabId = kv_offload.SlabId;
 const W_INFLIGHT = kv_offload.window.W_INFLIGHT;
 
-pub const max_joined_reqs: usize = 16;
-pub const max_offload_layers: usize = 64;
 pub const max_slots_cap: usize = 32;
+pub const max_joined_reqs: usize = max_slots_cap;
+pub const max_offload_layers: usize = 64;
 pub const max_tail_frames: usize = 128;
 /// Maximum consecutive QSA blocks prepared in one `appendKvSlab` launch.
 pub const max_tail_blocks: usize = 384;
@@ -2039,8 +2039,14 @@ pub const Runtime = struct {
         }
 
         // Overflow path: transition to Split-CB SSD offload and attach `base` zero-copy.
+        // Each layer's immutable base limit is its floor full-page count (excluding any partial
+        // boundary page hydrated into a tail slab, and respecting differing trunk vs MTP `page_tokens`).
         try self.transitionFromDirectLut(s);
-        try self.manager.attachExternalBase(req_slot, base, base.max_pages);
+        var layer_limits: [max_offload_layers]u32 = @splat(0);
+        for (0..self.offloaded_layers) |l| {
+            layer_limits[l] = @intCast(layer_tokens[l] / self.layer_layouts[l].page_tokens);
+        }
+        try self.manager.attachExternalBase(req_slot, base, layer_limits[0..self.offloaded_layers]);
         base_owned = false;
         for (0..self.offloaded_layers) |l| {
             const lo: u8 = @intCast(l);

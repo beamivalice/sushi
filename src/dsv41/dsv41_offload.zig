@@ -996,6 +996,7 @@ pub const Runtime = struct {
         const start_page: u32 = @intCast(start_row / rps);
         const end_row: usize = start_row + n_rows;
         const end_page: u32 = @intCast((end_row - 1) / rps);
+        if (end_page >= self.max_pages) return error.PageOutOfRange;
         const ls = self.layerState(req_slot, kv_src_ord);
 
         // Pre-allocation pressure handling:
@@ -1033,12 +1034,17 @@ pub const Runtime = struct {
         var n_phys: usize = 0;
         var p: u32 = start_page;
         while (p <= end_page) : (p += 1) {
-            if (n_phys >= max_batch_pages) {
-                // Long append: launch the covered prefix, then finish the tail pages in-loop.
+            const split_for_tails = !self.direct_lut_enabled and @as(usize, ls.tails.len) >= max_tail_frames and ls.tails.find(p) == null and n_phys > 0;
+            if (n_phys >= max_batch_pages or split_for_tails) {
+                // Long append: launch the covered prefix, seal/age its tails so `ls.tails`
+                // never overflows `max_tail_frames` in Split-CB mode, then finish the remainder.
                 const covered_rows: usize = n_phys * rps;
                 const chunk_rows: usize = @min(covered_rows - (start_row % rps), n_rows);
                 try self.launchAppendChunk(sc, codes, scales, start_row, chunk_rows, phys_pages[0..n_phys], start_page);
                 const rest_row = start_row + chunk_rows;
+                ls.used_rows = @max(ls.used_rows, rest_row);
+                const chunk_end_page: u32 = @intCast((rest_row - 1) / rps);
+                self.finishAppendTails(req_slot, kv_src_ord, ls, chunk_end_page);
                 const rest_codes = try sc.slice(codes, 0, chunk_rows, n_rows);
                 const rest_scales = try sc.slice(scales, 0, chunk_rows, n_rows);
                 return self.appendComp(sc, req_slot, kv_src_ord, rest_codes, rest_scales, rest_row);
@@ -1072,30 +1078,31 @@ pub const Runtime = struct {
         try self.launchAppendChunk(sc, codes, scales, start_row, n_rows, phys_pages[0..n_phys], start_page);
 
         ls.used_rows = @max(ls.used_rows, end_row);
+        self.finishAppendTails(req_slot, kv_src_ord, ls, end_page);
+    }
 
+    fn finishAppendTails(self: *Runtime, req_slot: u8, kv_src_ord: u8, ls: *LayerState, end_page: u32) void {
         if (self.direct_lut_enabled) {
             const keep: u32 = self.keep_unsealed_tails;
             const age_below: u32 = if (end_page + 1 > keep) end_page + 1 - keep else 0;
             ageDirectTails(ls, age_below, keep);
+            return;
         }
-
         // Seal completed pages beyond the unsealed tail window (Split-CB mode only; in direct
         // mode pages stay pinned in the LUT until transition/truncate).
-        if (!self.direct_lut_enabled) {
-            const keep: u32 = self.keep_unsealed_tails;
-            const seal_below: u32 = if (end_page + 1 > keep) end_page + 1 - keep else 0;
-            // ready_seq: appends already encoded; sealTail is deferred until ev_gpu_step passes
-            // `next_seq + 1` so GPU writes have landed before any flush reads the slab.
-            const ready_seq = self.next_seq + 1;
-            var i: usize = 0;
-            while (i < ls.tails.len) {
-                const f = ls.tails.frames[i];
-                if (f.page_id < seal_below and f.mode == .sealed_file) {
-                    const removed = ls.tails.orderedRemove(i);
-                    self.deferSeal(req_slot, kv_src_ord, removed.page_id, removed.slab, ready_seq);
-                } else {
-                    i += 1;
-                }
+        const keep: u32 = self.keep_unsealed_tails;
+        const seal_below: u32 = if (end_page + 1 > keep) end_page + 1 - keep else 0;
+        // ready_seq: appends already encoded; sealTail is deferred until ev_gpu_step passes
+        // `next_seq + 1` so GPU writes have landed before any flush reads the slab.
+        const ready_seq = self.next_seq + 1;
+        var i: usize = 0;
+        while (i < ls.tails.len) {
+            const f = ls.tails.frames[i];
+            if (f.page_id < seal_below and f.mode == .sealed_file) {
+                const removed = ls.tails.orderedRemove(i);
+                self.deferSeal(req_slot, kv_src_ord, removed.page_id, removed.slab, ready_seq);
+            } else {
+                i += 1;
             }
         }
     }
@@ -1736,6 +1743,7 @@ pub const Runtime = struct {
         const scales_off: usize = self.layout.scales_off;
         const scales_bytes: usize = self.layout.scales_bytes;
         const n_pages: usize = (n_rows + rps - 1) / rps;
+        if (n_pages > self.max_pages) return error.PageOutOfRange;
         const ls = self.layerState(req_slot, kv_src_ord);
 
         var page: u32 = 0;
@@ -1781,6 +1789,7 @@ pub const Runtime = struct {
         const scales_off: usize = self.layout.scales_off;
         const scales_bytes: usize = self.layout.scales_bytes;
         const n_pages: usize = (n_rows + rps - 1) / rps;
+        if (n_pages > self.max_pages) return error.PageOutOfRange;
         const ls = self.layerState(req_slot, kv_src_ord);
         const lut = self.lutBase(req_slot, kv_src_ord);
         const all_lut: [*]i32 = @ptrCast(@alignCast(self.page_lut_ext.ptr));
@@ -1803,11 +1812,11 @@ pub const Runtime = struct {
             const keep_tail = is_last or (page + 1 > n_pages -| @as(usize, self.keep_unsealed_tails) and !self.direct_lut_enabled);
             _ = keep_tail;
             if (self.direct_lut_enabled) {
-                all_lut[lut + page] = @intCast(slab);
-                ls.direct_unsealed_hi = @max(ls.direct_unsealed_hi, page + 1);
                 if (@as(u32, page) + self.keep_unsealed_tails >= n_pages) {
                     try ls.tails.append(.{ .page_id = page, .slab = slab, .mode = .pinned_direct });
                 }
+                all_lut[lut + page] = @intCast(slab);
+                ls.direct_unsealed_hi = @max(ls.direct_unsealed_hi, page + 1);
             } else if (is_last) {
                 try ls.tails.append(.{ .page_id = page, .slab = slab, .mode = .sealed_file });
             } else {
@@ -2062,8 +2071,14 @@ pub const Runtime = struct {
         }
 
         // Zero-copy Two-FD overflow path: prefix pages stay on the read-only base FD.
+        // Per-layer base limits use floor full-page counts (excluding partial tail pages and
+        // respecting differing per-layer `compress_ratios`).
         if (self.direct_lut_enabled) self.transitionDirectToSsd();
-        try self.manager.attachExternalBase(req_slot, base, base.max_pages);
+        var layer_limits: [max_kv_sources]u32 = @splat(0);
+        for (0..@as(usize, self.n_kv_sources)) |ord| {
+            layer_limits[ord] = @intCast(row_counts[ord] / rps);
+        }
+        try self.manager.attachExternalBase(req_slot, base, layer_limits[0..self.n_kv_sources]);
         base_owned = false;
         errdefer self.resetSlot(req_slot) catch {};
         for (0..@as(usize, self.n_kv_sources)) |ord| {

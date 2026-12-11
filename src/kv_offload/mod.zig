@@ -242,8 +242,10 @@ pub const Manager = struct {
 
     /// Attaches an externally opened sealed `store.Base` (e.g. from `DiskTier`'s `<root>/kvp/` sidecar)
     /// to an already-active `req_slot` so large prefix restores page directly from SSD with zero copy.
+    /// `layer_base_limits[l]` is the number of full immutable prefix pages served from `base` for layer `l`
+    /// (floor division, excluding any partial boundary page hydrated into a tail slab).
     /// Takes ownership of `base` (closed on `endRequest`).
-    pub fn attachExternalBase(self: *Manager, req_slot: u8, base: *store.Base, base_limit: u32) Error!void {
+    pub fn attachExternalBase(self: *Manager, req_slot: u8, base: *store.Base, layer_base_limits: []const u32) Error!void {
         if (req_slot >= self.slots.len) return error.InvalidSlot;
         const io_ = io();
         self.mu.lockUncancelable(io_);
@@ -253,7 +255,7 @@ pub const Manager = struct {
         const d = s.delta orelse return error.SlotInactive;
         if (d.base) |old| old.close();
         d.base = base;
-        d.base_limit = base_limit;
+        d.setBaseLimits(layer_base_limits);
     }
 
     /// Ends the request. With `commit_entry` its delta is flushed (what is still dirty, forced) and promoted by
@@ -818,7 +820,7 @@ pub const Manager = struct {
             self.flush_cv.broadcast(io_);
             self.mu.unlock(io_);
         }
-        var p: u32 = @max(first_page, d.base_limit);
+        var p: u32 = @max(first_page, d.layerBaseLimit(layer));
         _ = self.pool.invalidateFromPageLayer(req_slot, gen, layer, p);
         var written_bytes: u64 = 0;
         var pages: [64][]const u8 = undefined;

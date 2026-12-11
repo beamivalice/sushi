@@ -276,21 +276,28 @@ pub fn restoreStateWithDspark(m: *Model, slots: []const Slot, saved_has_ds: bool
                 const slot = if (core.dryOn()) 0 else (try st.ensureOffloadSlot()) orelse return error.Dsv41CheckpointMismatch;
                 const w = offloadRowWidths(rows.*, rt.layout);
                 const used: usize = if (present(b[0])) dim(b[0], 0) else 0;
-                if (used != want) return error.Dsv41CheckpointMismatch;
-                if (want > 0) {
-                    const gpa = m.gpa;
-                    const codes_bytes = try gpa.alloc(u8, want * w.codes);
-                    defer gpa.free(codes_bytes);
-                    const scales_bytes: []u8 = if (w.scales > 0) try gpa.alloc(u8, want * w.scales) else &.{};
-                    defer if (scales_bytes.len > 0) gpa.free(scales_bytes);
-                    try hostBytesOf(b[0], codes_bytes);
-                    if (w.scales > 0) try hostBytesOf(b[1], scales_bytes);
-                    try rt.writeRowsHost(slot, ord, want, codes_bytes, scales_bytes);
+                if (used == 0 and want > 0) {
+                    // DiskTier `.kvp` sidecar checkpoint: safetensors intentionally omits `ls.comp`
+                    // (1D placeholder); caller (`restoreDiskFallback`) restores the offload slot from `.kvp`.
+                    rows.used = want;
+                    restored = true;
                 } else {
-                    try rt.writeRowsHost(slot, ord, 0, &.{}, &.{});
+                    if (used != want) return error.Dsv41CheckpointMismatch;
+                    if (want > 0) {
+                        const gpa = m.gpa;
+                        const codes_bytes = try gpa.alloc(u8, want * w.codes);
+                        defer gpa.free(codes_bytes);
+                        const scales_bytes: []u8 = if (w.scales > 0) try gpa.alloc(u8, want * w.scales) else &.{};
+                        defer if (scales_bytes.len > 0) gpa.free(scales_bytes);
+                        try hostBytesOf(b[0], codes_bytes);
+                        if (w.scales > 0) try hostBytesOf(b[1], scales_bytes);
+                        try rt.writeRowsHost(slot, ord, want, codes_bytes, scales_bytes);
+                    } else {
+                        try rt.writeRowsHost(slot, ord, 0, &.{}, &.{});
+                    }
+                    rows.used = want;
+                    restored = true;
                 }
-                rows.used = want;
-                restored = true;
             };
             if (!restored) try restoreRows(rows, b[0], b[1], want, s, m.onEngine());
         }

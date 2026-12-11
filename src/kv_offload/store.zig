@@ -486,6 +486,9 @@ pub const Store = struct {
         const index_crc = try self.gpa.alloc(u32, self.indexLen());
         errdefer self.gpa.free(index_crc);
         @memset(index_crc, 0);
+        const base_limits = try self.gpa.alloc(u32, self.layers);
+        errdefer self.gpa.free(base_limits);
+        @memset(base_limits, if (base != null) base_limit else 0);
         d.* = .{
             .store = self,
             .fd = -1,
@@ -495,6 +498,7 @@ pub const Store = struct {
             .index_crc = index_crc,
             .base = base,
             .base_limit = if (base != null) base_limit else 0,
+            .base_limits = base_limits,
         };
         const nm = try nameZ(&d.name, "live_r{d}_g{d}.kvp", .{ req_slot, req_gen });
         d.fd = try self.openNoFollow(nm, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true });
@@ -896,8 +900,10 @@ pub const Delta = struct {
     index_crc: []u32,
     file_pages: u32 = 0,
     base: ?*Base,
-    /// Pages `< base_limit` are served by `base`.
+    /// Scalar summary of `base_limits` (minimum across layers; 0 without a base).
     base_limit: u32,
+    /// Per-layer page boundary: pages `< base_limits[layer]` (when not overridden in `index`) are served by `base`.
+    base_limits: []u32,
     /// One past the highest page index ever committed (bounds truncation scans).
     hi_page: u32 = 0,
     dead_pages: u32 = 0,
@@ -910,7 +916,26 @@ pub const Delta = struct {
         if (self.base) |b| b.close();
         gpa.free(self.index);
         gpa.free(self.index_crc);
+        gpa.free(self.base_limits);
         gpa.destroy(self);
+    }
+
+    pub fn layerBaseLimit(self: *const Delta, layer: u32) u32 {
+        if (self.base == null or layer >= self.base_limits.len) return 0;
+        return self.base_limits[layer];
+    }
+
+    pub fn setBaseLimits(self: *Delta, limits: []const u32) void {
+        const n = @min(limits.len, self.base_limits.len);
+        @memcpy(self.base_limits[0..n], limits[0..n]);
+        if (n < self.base_limits.len) @memset(self.base_limits[n..], 0);
+        if (self.base == null or self.base_limits.len == 0) {
+            self.base_limit = 0;
+            return;
+        }
+        var lo: u32 = self.base_limits[0];
+        for (self.base_limits[1..]) |lim| lo = @min(lo, lim);
+        self.base_limit = lo;
     }
 
     /// Deletes the live file (the request ended without committing) and releases everything.
@@ -998,7 +1023,7 @@ pub const Delta = struct {
     /// Records that `(layer, page)` lives at file page `file_idx`, whose CRC32C is `crc`.
     pub fn commit(self: *Delta, layer: u32, page: u32, file_idx: u32, crc: u32) void {
         std.debug.assert(layer < self.store.layers and page < self.store.max_pages and file_idx < self.file_pages);
-        std.debug.assert(page >= self.base_limit);
+        std.debug.assert(page >= self.layerBaseLimit(layer));
         const at = @as(usize, layer) * self.store.max_pages + page;
         self.index[at] = file_idx + 1;
         self.index_crc[at] = crc;
@@ -1006,8 +1031,8 @@ pub const Delta = struct {
     }
 
     /// Logical truncation to `first_page`: every page `>= first_page` of every layer is forgotten (the dead file
-    /// pages stay on disk, unreferenced); a base boundary below `base_limit` is lowered to match. Returns the pages
-    /// forgotten from this delta.
+    /// pages stay on disk, unreferenced); any layer base boundary above `first_page` is lowered to match. Returns
+    /// the pages forgotten from this delta.
     pub fn truncate(self: *Delta, first_page: u32) u32 {
         const s = self.store;
         var cleared: u32 = 0;
@@ -1021,6 +1046,7 @@ pub const Delta = struct {
                     cleared += 1;
                 }
             }
+            if (self.base_limits[layer] > first_page) self.base_limits[layer] = first_page;
         }
         self.hi_page = @min(self.hi_page, first_page);
         self.dead_pages += cleared;
@@ -1029,8 +1055,8 @@ pub const Delta = struct {
     }
 
     /// Per-layer logical truncation to `first_page`: forgets ONLY pages `>= first_page` of `layer`,
-    /// leaving every other layer's index entries (including layers with different `page_tokens` and
-    /// higher page counts) completely untouched. Returns the delta index entries forgotten.
+    /// leaving every other layer's index entries and base boundary (including layers with different
+    /// `page_tokens` and higher page counts) completely untouched. Returns the delta index entries forgotten.
     pub fn truncateLayer(self: *Delta, layer: u32, first_page: u32) u32 {
         const s = self.store;
         if (layer >= s.layers) return 0;
@@ -1044,18 +1070,24 @@ pub const Delta = struct {
             }
         }
         self.dead_pages += cleared;
-        if (self.base != null and self.base_limit > first_page) self.base_limit = first_page;
+        if (self.base != null and self.base_limits[layer] > first_page) {
+            self.base_limits[layer] = first_page;
+            if (self.base_limit > first_page) self.base_limit = first_page;
+        }
         return cleared;
     }
 
-    /// Where `(layer, page)` can be read: this delta's own pages at or above `base_limit`, else the base's.
+    /// Where `(layer, page)` can be read: this delta's own committed pages first, else `base` below `base_limits[layer]`.
     pub fn locate(self: *const Delta, layer: u32, page: u32) ?Loc {
         const s = self.store;
         if (layer >= s.layers or page >= s.max_pages) return null;
-        if (page < self.base_limit) return if (self.base) |b| b.locate(layer, page) else null;
-        const v = self.index[@as(usize, layer) * s.max_pages + page];
-        if (v == 0) return null;
-        return .{ .fd = self.fd, .offset = header_bytes + @as(u64, v - 1) * s.page_bytes, .crc = self.index_crc[@as(usize, layer) * s.max_pages + page] };
+        const at = @as(usize, layer) * s.max_pages + page;
+        const v = self.index[at];
+        if (v != 0) {
+            return .{ .fd = self.fd, .offset = header_bytes + @as(u64, v - 1) * s.page_bytes, .crc = self.index_crc[at] };
+        }
+        if (page < self.layerBaseLimit(layer)) return if (self.base) |b| b.locate(layer, page) else null;
+        return null;
     }
 
     /// Where the base holds `(layer, page)` regardless of `base_limit`: the partial boundary page a restore
@@ -1634,4 +1666,48 @@ test "store: statSealed reads a sealed pair's sizes and chain without a page rea
     try testing.expectError(error.InvalidArgument, adoptLive(st.dir_fd, "../x.kvp", 20));
     unlinkEntry(st.dir_fd, 11);
     try testing.expect(!pathExists(root, "e11.kvp") and !pathExists(root, "e11.kvi"));
+}
+
+test "store: per-layer base_limits allow committing partial boundary pages and isolate truncateLayer" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var rb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmpRoot(&tmp, &rb);
+    var gov: governor_mod.Governor = .{};
+    var st = try Store.open(testing.allocator, root, .{ .page_bytes = page_bytes, .layers = 2, .max_pages = 16, .gov = &gov, .verify_reads = true });
+    defer st.close();
+    // Base has 4 pages on layer 0 (e.g. ratio=2) and 8 pages on layer 1 (ratio=1).
+    {
+        const d0 = try st.createDelta(0, 1, null, 0);
+        defer d0.destroy();
+        _ = try writePages(d0, 0, 0, 4, false);
+        _ = try writePages(d0, 1, 0, 8, false);
+        _ = try d0.seal(1);
+    }
+    const base = try st.openBase(1);
+    const d = try st.createDelta(1, 2, base, 0);
+    defer d.destroy();
+    // Layer 0 restored 3 full pages + partial page 3; layer 1 restored 7 full pages + partial page 7.
+    d.setBaseLimits(&.{ 3, 7 });
+    // Committing updated partial page 3 on layer 0 (< layer 1's limit AND < max_pages) must succeed
+    // and override base's page 3 on locate, while layer 1's pages 0..6 still resolve from base.
+    var p_new: [page_bytes]u8 = undefined;
+    fillPage(&p_new, 99, 3);
+    var crcs: [1]u32 = undefined;
+    const w = try d.appendPages(&.{&p_new}, &crcs, true);
+    try testing.expectEqual(@as(usize, 1), w.written);
+    d.commit(0, 3, w.first_file_idx, crcs[0]);
+
+    var got: [page_bytes]u8 = undefined;
+    try d.readAt(d.locate(0, 3).?, &got);
+    try testing.expectEqualSlices(u8, &p_new, &got);
+    try testing.expect(d.locate(1, 6) != null);
+    try testing.expectEqual(@as(?Loc, null), d.locate(1, 7));
+
+    // Truncating layer 0 to page 2 must NOT disturb layer 1's base_limits[1] = 7.
+    _ = d.truncateLayer(0, 2);
+    try testing.expectEqual(@as(u32, 2), d.layerBaseLimit(0));
+    try testing.expectEqual(@as(u32, 7), d.layerBaseLimit(1));
+    try testing.expect(d.locate(1, 6) != null);
+    try testing.expectEqual(@as(?Loc, null), d.locate(0, 2));
 }

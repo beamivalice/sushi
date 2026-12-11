@@ -1015,6 +1015,7 @@ fn commitKvOffloadSidecar(m: *dsv41_model.Model, disk: *kv_disk_cache.DiskTier, 
     if (!wrote) return;
     disk.adoptSealedKvp(entry_id, null, 0, 0) catch |err| {
         log.warn("  [dsv41-prefix] .kvp sidecar e{d} adopt failed: {s}\n", .{ entry_id, @errorName(err) });
+        disk.dropUnadoptedKvp(entry_id);
     };
 }
 
@@ -1078,17 +1079,25 @@ fn installDisk(d: *kv_disk_cache.DiskTier, m: State, target_cache: *KVCache, job
 /// entry's `.kvp` sidecar: restore them into the state's offload slot (`restoreEnd` already set
 /// `ls.comp.used`; a sidecar failure resets the state).
 fn finishDiskRestore(d: *kv_disk_cache.DiskTier, m: State, job: *kv_disk_cache.DiskTier.PointJob, ids: []const u32, counts: []const [2]usize) !void {
-    errdefer dsv41_model.resetState(m);
+    m.last_kvp_restored_entry = 0;
+    errdefer {
+        m.last_kvp_restored_entry = 0;
+        dsv41_model.resetState(m);
+    }
     try dsv41_snapshot.restoreEnd(m, job.pos, ids, counts);
     const rt = m.kv_offload orelse return;
     var row_counts: [dsv41_offload.max_kv_sources]usize = @splat(0);
     const n_kv = kvOffloadRowCounts(m, job.pos, &row_counts);
-    if (n_kv == 0) return;
+    if (n_kv == 0) {
+        m.last_kvp_restored_entry = job.id;
+        return;
+    }
     const st = try model.ensureState(m);
     const slot = (try st.ensureOffloadSlot()) orelse return error.Dsv41OffloadNoSlot;
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     const kvp_dir = try d.kvpDirPath(&dir_buf);
     try rt.restoreSlotFromKvp(slot, kvp_dir, job.id, row_counts[0..n_kv]);
+    m.last_kvp_restored_entry = job.id;
 }
 
 /// Entry `idx`'s point at `pos` read whole into `m`'s state, which then stands at it.
@@ -1133,24 +1142,28 @@ pub fn restoreEntry(self: *pc.HotPrefixCache, m: State, e: *pc.Entry, restore_ca
     return Ctrl.restoreEntry(self, m, e, restore_cap, prompt_ids);
 }
 
-/// DeepSeek-V4.1 restores its `.kvp` sidecar inline inside `finishDiskRestore` / `restoreDiskFallback`.
-/// Called by `prefill_driver` after disk lookup when `tier.kvp_required` is set: confirms the live
-/// state holds an active offload slot so the generic post-lookup gate does not discard the match.
+/// DeepSeek-V4.1 restores its `.kvp` sidecar inline inside `finishDiskRestore` / `restoreDiskFallback`
+/// while the request seat is lent. `prefill_driver` calls this hook after `restore_end` (which unbinds
+/// `m` in joined-rows mode), so verify the inline-restore receipt recorded on `m` without calling
+/// `currentState(m)` post-unbind.
 pub fn restoreKvOffloadSidecar(
     xfm: *transformer.Trunk,
     _: *KVCache,
     _: ?[]transformer.SSMCacheEntry,
     _: ?*KVCache,
     _: *kv_disk_cache.DiskTier,
-    _: u64,
+    entry_id: u64,
     _: usize,
     _: usize,
     _: mlx.mlx_stream,
 ) !bool {
     const m = dsv41_state.modelOf(xfm) orelse return false;
     if (m.kv_offload == null) return false;
+    const restored_id = m.last_kvp_restored_entry;
+    m.last_kvp_restored_entry = 0;
+    if (m.serves_rows) return entry_id != 0 and restored_id == entry_id;
     const st = (try model.currentState(m)) orelse return false;
-    return st.offload_slot != null;
+    return st.offload_slot != null or (entry_id != 0 and restored_id == entry_id);
 }
 
 /// DeepSeek's write-through: the request's restore points on the tier's row-segment grid go to the SSD tier and every
@@ -1532,11 +1545,15 @@ const Adapter = struct {
         // KV-offload: the comp rows of this checkpoint live in the `.kvp` sidecar, not in the
         // safetensors the fallback just installed (`restoreState` skipped them); pull them in now
         // the state stands at the point. A failure leaves the state reset, as above.
+        m.last_kvp_restored_entry = 0;
         if (m.kv_offload) |rt| blk: {
             if (d.kvp_required) {
                 var row_counts: [dsv41_offload.max_kv_sources]usize = @splat(0);
                 const n_kv = kvOffloadRowCounts(m, cp_pos, &row_counts);
-                if (n_kv == 0) break :blk;
+                if (n_kv == 0) {
+                    m.last_kvp_restored_entry = entry_id;
+                    break :blk;
+                }
                 const st = model.ensureState(m) catch |err| {
                     log.warn("  [disk-cache] DeepSeek .kvp not restored: {s} — falling back to RAM/cold path\n", .{@errorName(err)});
                     target_cache.truncate(0, s) catch {};
@@ -1572,6 +1589,7 @@ const Adapter = struct {
                     latch.drop();
                     return null;
                 };
+                m.last_kvp_restored_entry = entry_id;
             } else {
                 // Offload live but the tier was not told to require sidecars: the checkpoint's
                 // safetensors hold no comp rows, so forbid this fallback rather than install garbage.

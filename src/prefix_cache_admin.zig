@@ -227,6 +227,7 @@ pub fn deleteUnusedKvp(allocator: std.mem.Allocator, io: std.Io, base_abs: []con
         var ns_dir = std.Io.Dir.openDirAbsolute(io, path, .{ .iterate = true }) catch continue;
         defer ns_dir.close(io);
         var nit = ns_dir.iterate();
+        var any_failed = false;
         while (nit.next(io) catch null) |ndent| {
             if (ndent.kind != .directory) continue;
             const is_shared = std.mem.eql(u8, ndent.name, "kvp");
@@ -236,16 +237,26 @@ pub fn deleteUnusedKvp(allocator: std.mem.Allocator, io: std.Io, base_abs: []con
                 var pk_buf: [std.fs.max_path_bytes]u8 = undefined;
                 const rel = std.fmt.bufPrint(&pk_buf, "{s}/kvp", .{ndent.name}) catch continue;
                 ns_dir.deleteTree(io, rel) catch |err| {
-                    if (err != error.FileNotFound) log.warn("[prefix-cache-admin] could not delete {s}/{s}/kvp: {s}\n", .{ path, ndent.name, @errorName(err) });
+                    if (err != error.FileNotFound) {
+                        any_failed = true;
+                        log.warn("[prefix-cache-admin] could not delete {s}/{s}/kvp: {s}\n", .{ path, ndent.name, @errorName(err) });
+                    }
                 };
             } else {
                 ns_dir.deleteTree(io, ndent.name) catch |err| {
-                    if (err != error.FileNotFound) log.warn("[prefix-cache-admin] could not delete {s}/kvp: {s}\n", .{path, @errorName(err)});
+                    if (err != error.FileNotFound) {
+                        any_failed = true;
+                        log.warn("[prefix-cache-admin] could not delete {s}/kvp: {s}\n", .{ path, @errorName(err) });
+                    }
                 };
             }
         }
-        res.namespaces += 1;
-        res.bytes +|= kvp_bytes;
+        const remaining = if (any_failed) scanNamespace(allocator, io, base_abs, id).kvp_bytes else 0;
+        const freed = kvp_bytes -| remaining;
+        if (freed > 0) {
+            res.namespaces += 1;
+            res.bytes +|= freed;
+        }
     }
     return res;
 }

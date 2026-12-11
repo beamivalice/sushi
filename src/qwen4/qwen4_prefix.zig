@@ -175,6 +175,7 @@ pub fn commitKvOffloadSidecar(
     if (!wrote) return;
     tier.adoptSealedKvp(entry_id, null, 0, 0) catch |err| {
         log.warn("  [qwen4-offload] prefix .kvp adopt e{d} failed: {s}\n", .{ entry_id, @errorName(err) });
+        tier.dropUnadoptedKvp(entry_id);
     };
 }
 

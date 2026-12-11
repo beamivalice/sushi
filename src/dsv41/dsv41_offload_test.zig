@@ -981,6 +981,33 @@ test "dsv41 offload: Two-FD .kvp prefix sidecar snapshot + Direct-LUT and zero-c
         try expectParity(rt1, &sc, s1, ca_big, sa_big, &picks2420, .{ 3, 5 }, 2420);
         try testing.expect(rt1.stats().preads > preads1b_pre);
 
+        // Seal & evict the hydrated partial boundary page (page 42, < base.max_pages) by appending
+        // 168 more rows (2420..2588 -> pages 43..46), forcing page 42 into rt1's delta file and
+        // evicting it under the tight 32-slab pool, then verifying bit-exact readback across both
+        // base pages (<42) and the delta-overridden boundary page (42, rows 2352..2407)!
+        const pk_cont = try makePacked(testing.allocator, 0xD541_10FF, 168);
+        defer testing.allocator.free(pk_cont.codes);
+        defer testing.allocator.free(pk_cont.scales);
+        try appendPacked(rt1, &sc, s1, pk_cont.codes, pk_cont.scales, 168, 2420);
+        try rt1.flushEpoch();
+        _ = rt1.manager.flushAll(5000);
+        const total_2588: usize = 2588;
+        const exp_c = try testing.allocator.alloc(u8, total_2588 * CODES_BYTES);
+        defer testing.allocator.free(exp_c);
+        const exp_s = try testing.allocator.alloc(u8, total_2588 * SCALES_BYTES);
+        defer testing.allocator.free(exp_s);
+        @memcpy(exp_c[0 .. 2420 * CODES_BYTES], pk_big.codes[0 .. 2420 * CODES_BYTES]);
+        @memcpy(exp_c[2420 * CODES_BYTES ..], pk_cont.codes);
+        @memcpy(exp_s[0 .. 2420 * SCALES_BYTES], pk_big.scales[0 .. 2420 * SCALES_BYTES]);
+        @memcpy(exp_s[2420 * SCALES_BYTES ..], pk_cont.scales);
+        const ca_2588 = try codesArr(&sc, exp_c, total_2588);
+        const sa_2588 = try scalesArr(&sc, exp_s, total_2588);
+        // Sweep earlier pages first to evict page 42 from the 32-slab pool, then read page 42 back from delta!
+        const evict_picks = [_]i32{ 0, 56, 112, 168, 224, 280, 336, 392, 448, 504, 560, 616, 672, 728, 784, 840, 896, 952, 1008, 1064, 1120, 1176, 1232, 1288 };
+        try expectParity(rt1, &sc, s1, ca_2588, sa_2588, &evict_picks, .{ 4, 6 }, total_2588);
+        const picks2588 = [_]i32{ 0, 55, 112, 2351, 2352, 2379, 2380, 2407, 2408, 2420, 2500, 2587, -1, 2588 };
+        try expectParity(rt1, &sc, s1, ca_2588, sa_2588, &picks2588, .{ 2, 7 }, total_2588);
+
         // Second slot restoring the SAME .kvp concurrently: bit-exact at 2380,
         // no appends, no worker errors on either runtime.
         const preads2_pre = rt2.stats().preads;

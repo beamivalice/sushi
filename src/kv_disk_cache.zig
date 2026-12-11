@@ -719,6 +719,7 @@ pub const DiskTier = struct {
     pub const isKvpPinned = index_ops.isKvpPinned;
     pub const kvpAnyPinned = index_ops.kvpAnyPinned;
     pub const dropKvpSidecar = index_ops.dropKvpSidecar;
+    pub const dropUnadoptedKvp = index_ops.dropUnadoptedKvp;
     pub const KvpBase = kv_disk_index.KvpBase;
     pub const KvpPins = kv_disk_index.KvpPins;
     pub const KvpError = kv_disk_index.KvpError;

@@ -1700,6 +1700,15 @@ pub fn Ops(comptime DiskTier: type) type {
             kv_store.unlinkEntry(fd, id);
         }
 
+        /// Unlinks `e<id>.kvp`/`.kvi` when a snapshot failed `adoptSealedKvp`, so failed/rejected
+        /// sidecars never linger as unbilled orphans on disk. No-op if the entry already holds an adopted sidecar.
+        pub fn dropUnadoptedKvp(self: *DiskTier, entry_id: u64) void {
+            if (kvpEntryIdx(self, entry_id)) |idx| {
+                if (self.entries.items[idx].kvp_bytes != 0) return;
+            }
+            unlinkKvpFiles(self, entry_id);
+        }
+
         /// Deletes `e`'s sidecar files and takes its bytes off the bill. Readers that already hold the files open keep
         /// reading them (an unlinked file lives until its last descriptor closes).
         pub fn dropKvpSidecar(self: *DiskTier, e: *IndexEntry) void {
@@ -1897,6 +1906,12 @@ pub fn Ops(comptime DiskTier: type) type {
             self.entries.clearRetainingCapacity();
             if (all_deleted) self.total_bytes = 0;
             self.kvp_live_bytes = 0;
+            if (!kvpAnyPinned(self)) {
+                if (kv_store.openKvpDirFd(self.root, false)) |dir_fd| {
+                    defer _ = std.c.close(dir_fd);
+                    _ = kv_store.gcDir(self.allocator, dir_fd, &.{}, &.{}) catch {};
+                } else |_| {}
+            }
             self.budget_deferred = false;
             // An empty layer keeps only its snapshot's state record, not the journal of every delete.
             self.fs.compact();

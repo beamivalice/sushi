@@ -312,6 +312,9 @@ pub const Model = struct {
     seats: []Seat = &.{},
     /// SSD KV-offload runtime; attached by serving, destroyed after all states free their slots.
     kv_offload: ?*dsv41_offload.Runtime = null,
+    /// Entry ID whose `.kvp` sidecar was restored inline during the most recent disk lookup
+    /// (verified and consumed by `dsv41_prefix.restoreKvOffloadSidecar` after `restore_end` unbinds).
+    last_kvp_restored_entry: u64 = 0,
     /// Counts each take and park of a seat (`Seat.used`).
     seat_clock: u64 = 0,
     /// The launch mode of the trellis linears of the pass in flight (`arm` sets it).

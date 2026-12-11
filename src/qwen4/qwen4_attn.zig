@@ -354,7 +354,8 @@ fn gatedFullAttnImpl(
                         const sc_len: usize = @intCast(sc.cache.seqLen(layer));
                         const pos0_i: usize = if (sc_len > 0) sc_len else rt.layerState(bind.req_slot, bind.layer_ord).pos;
                         offload_batch_preps[i] = try rt.prepareTailBlocks(bind.req_slot, bind.layer_ord, pos0_i, @intCast(seq_len), self.s);
-                        if (sc.arch_ctx.qwen4.qsa_blocks.ctx != null and n_reqs < OffloadRt.joined_reqs_max) {
+                        if (sc.arch_ctx.qwen4.qsa_blocks.ctx != null) {
+                            if (n_reqs >= OffloadRt.joined_reqs_max) return error.OffloadJoinedBatchFull;
                             const bsh = mlx.getShape(sc.arch_ctx.qwen4.qsa_blocks);
                             offload_batch_sparse_idx[i] = @intCast(n_reqs);
                             reqs[n_reqs] = .{
@@ -1986,6 +1987,7 @@ fn qwen4OffloadDispatchBatched(
                 sc.cache.step = @max(sc.cache.step, pos_after[i]);
             }
         } else {
+            if (st.dense_retired) return error.OffloadDenseRetired;
             var dv = try sc.cache.updatePacked(layer, k_i, v_i, self.s, 0);
             dv.deinit();
         }
