@@ -410,7 +410,9 @@ pub const Table = struct {
     }
 
     fn trusted(self: *const Table, width: u32, bucket: usize) bool {
-        return width <= MAX_WIDTH and self.cells[width][bucket].n >= MIN_SAMPLES;
+        if (width > MAX_WIDTH or bucket >= N_BUCKETS) return false;
+        const c = self.cells[width][bucket];
+        return c.n >= MIN_SAMPLES and std.math.isFinite(c.ms) and c.ms > 0;
     }
 
     /// Measured round ms at exactly this width (MIN_SAMPLES folded), or null.
@@ -511,20 +513,6 @@ pub const Table = struct {
     /// plan raced there in consecutive transition rounds, measuring nothing
     /// (the caller takes max(last slope, prior marginal) per extra width).
     /// Null while the bucket has fewer than MIN_WIDTHS measured widths.
-    /// Probe block length for a width trial on `target` in `bucket`: once a NAX `.long` (sparse
-    /// long-context) table already trusts `target`'s `round_ms` and saw it within `RESEED_GAP`,
-    /// 1 round refreshes the acceptance EMAs without paying the 3-round block drag; dense
-    /// (`.legacy`) tables, non-NAX devices, and unmeasured/stale widths keep `EXPLORE_BLOCK`.
-    pub fn probeBlockFor(self: *const Table, target: u32, bucket: usize, allow_short: bool) u32 {
-        if (allow_short and target <= MAX_WIDTH and bucket < nBuckets(self.layout) and
-            self.measuredMs(target, bucket) != null and
-            self.seq -| self.cells[target][bucket].last_seen < RESEED_GAP)
-        {
-            return 1;
-        }
-        return EXPLORE_BLOCK;
-    }
-
     pub fn roundMs(self: *const Table, width: u32, bucket: usize) ?f32 {
         if (!self.active(bucket)) return null;
         if (self.measuredMs(width, bucket)) |m| return m;
@@ -543,6 +531,20 @@ pub const Table = struct {
             return lerp(lo.?, self.cells[lo.?][bucket].ms, hi.?, self.cells[hi.?][bucket].ms, width);
         }
         return null;
+    }
+
+    /// Probe block length for a width trial on `target` in `bucket`: once a NAX `.long` (sparse
+    /// long-context) table already trusts `target`'s `round_ms` and saw it within `RESEED_GAP`,
+    /// 1 round refreshes the acceptance EMAs without paying the 3-round block drag; dense
+    /// (`.legacy`) tables, non-NAX devices, and unmeasured/stale widths keep `EXPLORE_BLOCK`.
+    pub fn probeBlockFor(self: *const Table, target: u32, bucket: usize, allow_short: bool) u32 {
+        if (allow_short and target <= MAX_WIDTH and bucket < nBuckets(self.layout) and
+            self.measuredMs(target, bucket) != null and
+            self.seq -| self.cells[target][bucket].last_seen < RESEED_GAP)
+        {
+            return 1;
+        }
+        return EXPLORE_BLOCK;
     }
 
     pub fn widestMeasured(self: *const Table, bucket: usize) ?u32 {
