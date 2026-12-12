@@ -3,7 +3,7 @@
 // Two bf16 terms retain enough softmax precision under relaxed NAX MMA.
 // D and block IDs are contiguous; KV rows are aligned for uint4 loads.
 using namespace mlx::steel;
-// Two simdgroups split D=256 (warp*128) and share exchange[2][512]; one 32-key tile per KV pass.
+// Two simdgroups split D=256 (warp*128) and share exchange[2][16][32] (lane stride-1); one 32-key tile per KV pass.
 static_assert(NSG == 2 && BK == 32, "sushi_qsa_nax_precise is written for 2 simdgroups and BK 32");
 constexpr int BD = 256, LD = 264, TDH = 8, TK = BK / 16;
 const int qL=q_shape[2], kL=k_shape[2], Hq=q_shape[1], Hk=k_shape[1];
@@ -32,7 +32,7 @@ const device T* Vp=v+bb*v_strides[0]+hk*v_strides[1];
 #endif
 const device T* Qp=q+bb*q_strides[0]+(long)(hk*gqa)*q_strides[1]+(long)s*q_strides[2]+warp*128;
 threadgroup T KV[BK*LD];
-threadgroup float exchange[2][512];
+threadgroup float exchange[2][16][32];
 using ST=NAXTile<float,1,TK>;
 using OT=NAXTile<float,1,TDH>;
 OT O; O.clear();
@@ -70,16 +70,18 @@ for(int t0=0;t0<L;t0+=BK) {
     }
     STEEL_PRAGMA_UNROLL
     for(short i=0;i<8;++i) {
-      exchange[warp][lane*16+i]=S.frag_at(0,ik)[i];
-      exchange[warp][lane*16+8+i]=S.frag_at(0,ik+1)[i];
+      exchange[warp][i][lane]=S.frag_at(0,ik)[i];
+      exchange[warp][8+i][lane]=S.frag_at(0,ik+1)[i];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     STEEL_PRAGMA_UNROLL
     for(short i=0;i<8;++i) {
-      S.frag_at(0,ik)[i]+=exchange[1-warp][lane*16+i];
-      S.frag_at(0,ik+1)[i]+=exchange[1-warp][lane*16+8+i];
+      S.frag_at(0,ik)[i]+=exchange[1-warp][i][lane];
+      S.frag_at(0,ik+1)[i]+=exchange[1-warp][8+i][lane];
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (ik + 2 < TK) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
   }
   STEEL_PRAGMA_UNROLL
   for(short ik=0;ik<TK;++ik) {
@@ -146,7 +148,14 @@ constexpr int TDH = 8;
 constexpr int SB = 8;
 constexpr int PV_K = PV_TERMS == 2 ? 32 : 16;
 constexpr int UNI_CAP = 512;  // blocks a paired tile can union (QSA's top-k block count)
-threadgroup float xchg[2][8 * 32];
+// Transposed exchange xchg[dh][f][i][lane]: lane is stride-1, so all 32 lanes hit distinct
+// banks on both store and load (the old lane*8+i layout had an 8-way bank conflict).
+// PAIR=0 stages both halves (4,096 B <= 8,192 B, 4 TG/core) with ONE barrier before the
+// reads; PAIR=1 keeps a single transposed buffer (2,048 B: 2,048+4,104+1,028+8 = 7,188 B,
+// PSO 7,200 B) so it stays under the 8,192 B cliff at 4 TG/core instead of crossing to
+// 3 TG/core (9,236 B) for the sake of halving its barriers. `PAIR` is a template argument,
+// so the dead branch of the exchange in QSA_NAX_STEP is eliminated at instantiation.
+threadgroup float xchg[2][PAIR ? 1 : 2][8][32];
 threadgroup uint uni[PAIR ? 2 * UNI_CAP + 2 : 1];   // block | row 0's tokens << 24 | row 1's << 27
 threadgroup ushort dpre[PAIR ? UNI_CAP + 2 : 1];    // row 1's entries before j that row 0 also lists
 threadgroup int sg_tot[2];
@@ -357,17 +366,32 @@ if (nsteps > 0) {
       s[0][i] = s_ct[i]; \
       s[1][i] = s_ct[8 + i]; \
     } \
-    UNROLL for (short f = 0; f < 2; ++f) { \
-      threadgroup float* mine = xchg[dh]; \
-      const threadgroup float* peer = xchg[1 - dh]; \
-      UNROLL for (short i = 0; i < 8; ++i) { \
-        mine[lane * 8 + i] = s[f][i]; \
+    if (PAIR) { \
+      UNROLL for (short f = 0; f < 2; ++f) { \
+        UNROLL for (short i = 0; i < 8; ++i) { \
+          xchg[dh][0][i][lane] = s[f][i]; \
+        } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        UNROLL for (short i = 0; i < 8; ++i) { \
+          s[f][i] += xchg[1 - dh][0][i][lane]; \
+        } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+      } \
+    } else { \
+      UNROLL for (short f = 0; f < 2; ++f) { \
+        UNROLL for (short i = 0; i < 8; ++i) { \
+          xchg[dh][f][i][lane] = s[f][i]; \
+        } \
       } \
       threadgroup_barrier(mem_flags::mem_threadgroup); \
-      UNROLL for (short i = 0; i < 8; ++i) { \
-        s[f][i] += peer[lane * 8 + i]; \
+      UNROLL for (short f = 0; f < 2; ++f) { \
+        UNROLL for (short i = 0; i < 8; ++i) { \
+          s[f][i] += xchg[1 - dh][f][i][lane]; \
+        } \
       } \
-      threadgroup_barrier(mem_flags::mem_threadgroup); \
+      if (step + 1 < nsteps) { \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+      } \
     } \
     if (IS_FULL) { \
       UNROLL for (short f = 0; f < 2; ++f) { \
