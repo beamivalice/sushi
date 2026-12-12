@@ -73,14 +73,29 @@ pub const ATTN_MERGE_SPAN_SOURCE: [:0]const u8 = replaceExact(
 
 // Q and all three partials use the joined row l. Only the pick list is
 // indexed by the slot-local row. Each cache is a separate buffer binding.
-pub const ATTN_SPLIT_NAX_MS4_SOURCE = replaceExact(replaceExact(kernels.ATTN_SPLIT_NAX_SOURCE, "const int p0 = meta[0],",
-    \\const auto meta = rows + l * 9;
-    \\const int stream = meta[7];
-    \\const auto ring = stream == 0 ? ring0 : stream == 1 ? ring1 : stream == 2 ? ring2 : ring3;
-    \\const auto comp = stream == 0 ? comp0 : stream == 1 ? comp1 : stream == 2 ? comp2 : comp3;
-    \\const auto topk = stream == 0 ? topk0 : stream == 1 ? topk1 : stream == 2 ? topk2 : topk3;
-    \\const int p0 = meta[0] - l,
-), "topk[size_t(l)", "topk[size_t(meta[8])");
+pub const ATTN_SPLIT_NAX_MS4_SOURCE = blk: {
+    const joined = replaceExact(kernels.ATTN_SPLIT_NAX_SOURCE, "const int p0 = meta[0],",
+        \\const auto meta = rows + l * 9;
+        \\const int stream = meta[7];
+        \\const auto ring = stream == 0 ? ring0 : stream == 1 ? ring1 : stream == 2 ? ring2 : ring3;
+        \\const auto comp = stream == 0 ? comp0 : stream == 1 ? comp1 : stream == 2 ? comp2 : comp3;
+        \\const auto topk = stream == 0 ? topk0 : stream == 1 ? topk1 : stream == 2 ? topk2 : topk3;
+        \\const int p0 = meta[0] - l,
+    );
+    const picks = replaceExact(joined, "topk[size_t(l) * K + t - nw]", "pick_row[t - nw]");
+    // Flatten only the tile loop so the NAX helpers inline and AIR can scalarize
+    // the address-taken Q, KV, score, probability and output fragments.
+    const tiles = replaceExact(picks, "for (int t0 = t_lo;",
+        \\const auto pick_row = topk + size_t(meta[8]) * K;
+        \\auto run_tiles = [&]() __attribute__((flatten, always_inline)) {
+        \\for (int t0 = t_lo;
+    );
+    break :blk replaceExact(tiles, "if (sub == 0) {",
+        \\};
+        \\run_tiles();
+        \\if (sub == 0) {
+    );
+};
 
 pub fn mergeMs4Source(comptime source: [:0]const u8) [:0]const u8 {
     return replaceExact(replaceExact(source, "meta[0] + i", "meta[i * 9]"), "meta[7] + i", "i");
