@@ -2887,12 +2887,16 @@ var attn_nax_fp4_kt32_def = Def{ .name = "dsv41_attn_nax_fp4_kt32", .ins = &.{ "
 /// either single-pass (`!split_k`, with inverse RoPE + optional FP8 QAT + grouped output) or split-K (`split_k`,
 /// writing `pacc`/`pm`/`pl` for `dsv41_attn_merge`). `meta = {p0, L, K, window, cap, nc, ratio}`.
 fn attnDecNaxSource(comptime packed_comp: bool, comptime split_k: bool, comptime ride: bool) [:0]const u8 {
-    return (if (ride)
+    // HC runs in a separate threadgroup and returns before the attention path.
+    return
+        \\threadgroup float sp[(NSG - 1) * KT * HB];
+    ++ "\n" ++ (if (ride)
         \\if (threadgroup_position_in_grid.x == uint(q_shape[1] / HB)) {
         \\#pragma clang fp contract(off)
         \\  if (simdgroup_index_in_threadgroup != 0u || threadgroup_position_in_grid.z != 0u) return;
         \\  const int l = threadgroup_position_in_grid.y;
-    ++ "\n" ++ HC_SPLIT_GLOBAL ++ HC_SPLIT_BODY ++
+        \\  threadgroup float* t_zr = sp;
+    ++ "\n" ++ HC_SPLIT_LOAD ++ HC_SPLIT_BODY ++
         \\  return;
         \\}
     else
@@ -2910,11 +2914,11 @@ fn attnDecNaxSource(comptime packed_comp: bool, comptime split_k: bool, comptime
         \\const int chunk = (nw + Ki + S - 1) / S;
         \\const int t_lo = sp_idx * chunk, t_hi = metal::min(nw + Ki, t_lo + chunk);
         \\const auto keys = ring;
-        // The score tile is `HB` (16) columns wide and the probability tiles `KT` (16): a row stride of the bare width
-        // would put every row on one of two banks (8-way conflict), so both carry a 2-column pad. That pad is half the
-        // old 4-column one, reclaiming 1024 B of score tile + 256 B of probability tiles — 10,560 B all told, under the
-        // 10,922 B / 3-threadgroups-per-core cliff — while the score transpose read improves from 2-way to 1-way.
-        \\constexpr int NT = NSG * 32, TPH = NT / HB, SP_STRIDE = HB + 2, PH_STRIDE = KT + 2;
+        // The two barriers separate producers from consumers, but neither protects an overlay
+        // from late readers. Keep each group's own two heads in registers and exchange only
+        // the seven remote pairs, leaving one independent word per probability.
+        \\constexpr int NT = NSG * 32, TPH = NT / HB;
+        \\static_assert(NSG == 8 && KT == 16 && HB == 16);
         \\const int DS = D / NSG, QS = DS / 32, OF = DS / 16;
         \\#ifdef SUSHI_METALLIB
         \\constexpr int QS_CAP = 2, OF_CAP = 4;
@@ -2922,9 +2926,8 @@ fn attnDecNaxSource(comptime packed_comp: bool, comptime split_k: bool, comptime
         \\constexpr int QS_CAP = QS, OF_CAP = OF;
         \\#endif
         \\const int d0 = int(sg) * DS;
-        \\threadgroup float sp[NSG * KT * SP_STRIDE];
-        \\threadgroup T t_ph[HB * PH_STRIDE], t_pl[HB * PH_STRIDE];
-        \\threadgroup float cr[HB];
+        \\threadgroup uint probs[HB * KT];
+        \\auto prob_index = [](int h, int k) { return (h * KT + k) ^ (h & 3) ^ ((h & 4) << 2); };
     ++ (if (split_k)
         ""
     else
@@ -2969,16 +2972,32 @@ fn attnDecNaxSource(comptime packed_comp: bool, comptime split_k: bool, comptime
         \\  for (int i = 0; i < 8; ++i) s[i] = 0.0f;
         \\  #pragma clang loop unroll(full)
         \\  for (int ks = 0; ks < QS_CAP; ++ks) { if (ks >= QS) break; sushi_nax_mma<16, 32>(s, kf[ks], qt[ks]); }
-        \\  *(threadgroup float2*)(sp + (int(sg) * KT + int(nr0)) * SP_STRIDE + int(nc0)) = float2(s[0], s[1]);
-        \\  *(threadgroup float2*)(sp + (int(sg) * KT + int(nr0)) * SP_STRIDE + int(nc0) + 2) = float2(s[2], s[3]);
-        \\  *(threadgroup float2*)(sp + (int(sg) * KT + int(nr0) + 8) * SP_STRIDE + int(nc0)) = float2(s[4], s[5]);
-        \\  *(threadgroup float2*)(sp + (int(sg) * KT + int(nr0) + 8) * SP_STRIDE + int(nc0) + 2) = float2(s[6], s[7]);
+        \\  // XOR maps the local pair to slot zero (omitted). Rotate the banks by
+        \\  // pair so both the NAX fragment stores and the transposed reads spread out.
+        \\  #pragma clang loop unroll(full)
+        \\  for (int i = 0; i < 8; i += 2) {
+        \\    const int pair = (int(nc0) + (i & 2)) / 2;
+        \\    const int slot = pair ^ int(sg);
+        \\    const int key = int(nr0) + (i >= 4 ? 8 : 0);
+        \\    if (slot != 0) {
+        \\      const int idx = ((slot - 1) * NSG + pair) * 32 + ((key * 2) ^ (pair * 4));
+        \\      *(threadgroup float2*)(sp + idx) = float2(s[i], s[i+1]);
+        \\    }
+        \\  }
         \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        \\  // Invert sushi_nax_r/c for the local pair, then select the key half and head.
+        \\  const ushort src = ushort(((sub & 3) << 1) | ((sub & 4) << 2) | ((sg & 2) >> 1) | ((sg & 4) << 1));
+        \\  const float4 local = metal::simd_shuffle((sg & 1) ? float4(s[2], s[3], s[6], s[7]) : float4(s[0], s[1], s[4], s[5]), src);
+        \\  const float own = local[(sub >> 3) * 2 + (hh & 1)];
         \\  float v = -INFINITY;
         \\  if (source_row(sub) != -1) {
+        \\    const int idx = int(sg) * 32 + ((sub * 2 + (hh & 1)) ^ (int(sg) * 4));
         \\    float a = 0.0f;
         \\    #pragma clang loop unroll(full)
-        \\    for (int g = 0; g < NSG; ++g) a += sp[(g * KT + sub) * SP_STRIDE + hh];
+        \\    for (int g = 0; g < NSG; ++g) {
+        \\      const int slot = g ^ int(sg);
+        \\      a += slot == 0 ? own : sp[(slot - 1) * NT + idx];
+        \\    }
         \\    v = a * scale;
         \\  }
         \\  float tmax = v;
@@ -2986,32 +3005,40 @@ fn attnDecNaxSource(comptime packed_comp: bool, comptime split_k: bool, comptime
         \\  const float mn = metal::max(m, tmax);
         \\  const float corr = (m > -INFINITY) ? metal::exp2(m - mn) : 0.0f;
         \\  const float p = (v > -INFINITY) ? metal::exp2(v - mn) : 0.0f;
-        \\  const T hi = T(p);
+        \\  // FP32 p is in [0,1], so its top two bits are zero. Each key carries
+        \\  // two bits of the head's FP32 rescale, preserving both values exactly.
+        \\  probs[prob_index(hh, sub)] = as_type<uint>(p) | ((as_type<uint>(corr) >> (2 * sub)) << 30);
         \\  float psum = p;
-        \\  t_ph[hh * PH_STRIDE + sub] = hi;
-        \\  t_pl[hh * PH_STRIDE + sub] = T(p - float(hi));
         \\  for (int off = TPH / 2; off > 0; off >>= 1) psum += metal::simd_shuffle_xor(psum, ushort(off));
         \\  lsum = lsum * corr + psum;
         \\  m = mn;
-        \\  if (sub == 0) cr[hh] = corr;
         \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-        \\  const float cr0 = cr[int(nr0)], cr1 = cr[int(nr0) + 8];
+        \\  T ah[8], al[8];
+        \\  float rescale[2];
+        \\  #pragma clang loop unroll(full)
+        \\  for (int r = 0; r < 2; ++r) {
+        \\    uint bits = 0;
+        \\    #pragma clang loop unroll(full)
+        \\    for (int j = 0; j < 4; ++j) {
+        \\      const uint word = probs[prob_index(int(nr0) + 8 * r, int(nc0) + j)];
+        \\      bits |= (word >> 30) << (2 * j);
+        \\      const float prob = as_type<float>(word & 0x3fffffffu);
+        \\      ah[4*r+j] = T(prob);
+        \\      al[4*r+j] = T(prob - float(ah[4*r+j]));
+        \\    }
+        \\    // Lanes differing in bits 0 and 3 cover the four key quads of a head.
+        \\    bits <<= 2 * int(nc0);
+        \\    bits |= metal::simd_shuffle_xor(bits, 1);
+        \\    bits |= metal::simd_shuffle_xor(bits, 8);
+        \\    rescale[r] = as_type<float>(bits);
+        \\  }
+        \\  const float cr0 = rescale[0], cr1 = rescale[1];
         \\  #pragma clang loop unroll(full)
         \\  for (int f = 0; f < OF_CAP; ++f) {
         \\    if (f >= OF) break;
         \\    o[f * 8 + 0] *= cr0; o[f * 8 + 1] *= cr0; o[f * 8 + 2] *= cr0; o[f * 8 + 3] *= cr0;
         \\    o[f * 8 + 4] *= cr1; o[f * 8 + 5] *= cr1; o[f * 8 + 6] *= cr1; o[f * 8 + 7] *= cr1;
         \\  }
-        \\  const metal::vec<T, 2> ah0 = *(const threadgroup metal::vec<T, 2>*)(t_ph + int(nr0) * PH_STRIDE + int(nc0));
-        \\  const metal::vec<T, 2> ah1 = *(const threadgroup metal::vec<T, 2>*)(t_ph + (int(nr0) + 8) * PH_STRIDE + int(nc0));
-        \\  const metal::vec<T, 2> ah2 = *(const threadgroup metal::vec<T, 2>*)(t_ph + int(nr0) * PH_STRIDE + int(nc0) + 2);
-        \\  const metal::vec<T, 2> ah3 = *(const threadgroup metal::vec<T, 2>*)(t_ph + (int(nr0) + 8) * PH_STRIDE + int(nc0) + 2);
-        \\  const metal::vec<T, 2> al0 = *(const threadgroup metal::vec<T, 2>*)(t_pl + int(nr0) * PH_STRIDE + int(nc0));
-        \\  const metal::vec<T, 2> al1 = *(const threadgroup metal::vec<T, 2>*)(t_pl + (int(nr0) + 8) * PH_STRIDE + int(nc0));
-        \\  const metal::vec<T, 2> al2 = *(const threadgroup metal::vec<T, 2>*)(t_pl + int(nr0) * PH_STRIDE + int(nc0) + 2);
-        \\  const metal::vec<T, 2> al3 = *(const threadgroup metal::vec<T, 2>*)(t_pl + (int(nr0) + 8) * PH_STRIDE + int(nc0) + 2);
-        \\  const T ah[8] = { ah0[0], ah0[1], ah2[0], ah2[1], ah1[0], ah1[1], ah3[0], ah3[1] };
-        \\  const T al[8] = { al0[0], al0[1], al2[0], al2[1], al1[0], al1[1], al3[0], al3[1] };
         \\  #pragma clang loop unroll(full)
         \\  for (int g = 0; g < QS_CAP; ++g) {
         \\    if (g >= QS) break;
@@ -5041,10 +5068,10 @@ pub fn globalPickU32Rows(sc: *Scope, gathered: A, rows: usize) !A {
 /// The split of row `l` of `z` into the output arrays. Accepts either materialized mixes `[L, (2+HC)*HC]` or
 /// stream-split partials `[L, ((2+HC)*HC + 1) * (HC + 1)]` produced by `HC_STAGE_FAST_SOURCE` (reducing the
 /// `HC` stream partials + `rsqrt` + `base` in simdgroup 0 with zero extra dispatch).
-const HC_SPLIT_GLOBAL =
+const HC_SPLIT_GLOBAL = "threadgroup float t_zr[64];\n" ++ HC_SPLIT_LOAD;
+const HC_SPLIT_LOAD =
     \\const uint lane = thread_index_in_simdgroup;
     \\const int hc_mix = (2 + HC) * HC;
-    \\threadgroup float t_zr[64];
     \\if (z_shape[1] == (hc_mix + 1) * (HC + 1)) {
     \\  const device float* zp = z + size_t(l) * size_t(z_shape[1]);
     \\  const device float* sp_row = zp + hc_mix * (HC + 1);

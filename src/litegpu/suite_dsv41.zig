@@ -529,14 +529,101 @@ fn testAttnNaxKt32(ctx: *Context) !void {
     }
 }
 
+fn testAttnSplitNax(ctx: *Context) !void {
+    const a = ctx.alloc();
+    const H = 16;
+    const D = 512;
+    const S = 2;
+    const N = 70;
+    const q = try a.alloc(u16, H * D);
+    const ring = try a.alloc(u16, N * D);
+    const acc = try a.alloc(f32, H * S * D);
+    var sums: [H * S]f32 = @splat(0);
+    const maxima: [H * S]f32 = @splat(0);
+    @memset(q, 0);
+    @memset(acc, 0);
+    // Each slice contributes to the score. A match scores zero, a miss underflows
+    // exp(-256) exactly. The two splits each include two full tiles and a tail.
+    for (0..H) |head| {
+        for (0..8) |g| q[head * D + g * 64 + head] = math.f32ToBf16Bits(1);
+    }
+    for (0..N) |t| {
+        const row = ring[t * D ..][0..D];
+        const match = if (t % (N / S) < H) t % (H / 2) else t % H;
+        for (row, 0..) |*v, d| {
+            const col = d % 64;
+            const x: f32 = if (col < H) (if (match == col) 0 else -32) else @floatFromInt((t + d) % 97);
+            v.* = math.f32ToBf16Bits(x);
+        }
+        const part = match * S + t / (N / S);
+        sums[part] += 1;
+        for (row, 0..) |v, d| acc[part * D + d] += math.bf16BitsToF32(v);
+    }
+
+    const res = try ctx.resolveCatalog("dsv41_attn_split_nax", &.{
+        .{ .name = "q", .dtype = .bfloat16 },
+        .{ .name = "ring", .dtype = .bfloat16 },
+        .{ .name = "comp", .dtype = .bfloat16 },
+        .{ .name = "topk", .dtype = .int32 },
+        .{ .name = "meta", .dtype = .int32 },
+        .{ .name = "scal", .dtype = .float32 },
+    }, &.{ .float32, .float32, .float32 }, &.{
+        .{ .name = "D", .value = .{ .int = D } },
+        .{ .name = "HB", .value = .{ .int = H } },
+        .{ .name = "NSG", .value = .{ .int = 8 } },
+        .{ .name = "KT", .value = .{ .int = 16 } },
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+    });
+    const pipe = try ctx.pipelineFromResolved(&res);
+    defer pipe.release();
+    if (pipe.static_tg_mem == 0 or pipe.static_tg_mem > 8192) {
+        ctx.setFail("dsv41_attn_split_nax static_tg_mem={d}B", .{pipe.static_tg_mem});
+        return error.InvalidPipelineMeta;
+    }
+    const bq = try ctx.allocInputSlice(u16, q);
+    defer bq.release();
+    const br = try ctx.allocInputSlice(u16, ring);
+    defer br.release();
+    const ids = try ctx.allocInputSlice(i32, &.{-1});
+    defer ids.release();
+    const meta = try ctx.allocInputSlice(i32, &.{ N - 1, 0, 0, N, N, 0, 0 });
+    defer meta.release();
+    const scale = try ctx.allocInputSlice(f32, &.{1});
+    defer scale.release();
+    const ba = try ctx.allocOutput(acc.len * 4);
+    defer ba.release();
+    const bm = try ctx.allocOutput(maxima.len * 4);
+    defer bm.release();
+    const bl = try ctx.allocOutput(sums.len * 4);
+    defer bl.release();
+    const pass = ctx.dev.begin();
+    pass.pipeline(pipe);
+    Context.bindBuffer(pass, bq, 0);
+    pass.bytes(std.mem.sliceAsBytes(&[_]i32{ 1, H, D }), 1);
+    Context.bindBuffer(pass, br, 2);
+    Context.bindBuffer(pass, br, 3);
+    Context.bindBuffer(pass, ids, 4);
+    Context.bindBuffer(pass, meta, 5);
+    Context.bindBuffer(pass, scale, 6);
+    Context.bindBuffer(pass, ba, 7);
+    Context.bindBuffer(pass, bm, 8);
+    Context.bindBuffer(pass, bl, 9);
+    pass.dispatchGroups(.{ .x = 1, .y = 1, .z = S }, .{ .x = 256, .y = 1, .z = 1 });
+    _ = try ctx.commitAndVerify(pass, &.{ bq, br, ids, meta, scale, ba, bm, bl });
+    try ctx.expectEqualBytes(std.mem.sliceAsBytes(ba.payloadConstAs(f32)), std.mem.sliceAsBytes(acc), "split pacc");
+    try ctx.expectEqualBytes(std.mem.sliceAsBytes(bm.payloadConstAs(f32)), std.mem.sliceAsBytes(&maxima), "split pm");
+    try ctx.expectEqualBytes(std.mem.sliceAsBytes(bl.payloadConstAs(f32)), std.mem.sliceAsBytes(&sums), "split pl");
+}
+
 pub const cases = [_]h.TestCase{
     .{ .suite = "dsv41", .name = "dsv41/gate_simd", .run = testGateSimd },
     .{ .suite = "dsv41", .name = "dsv41/gate_logits_nax", .run = testGateLogitsNax },
+    .{ .suite = "dsv41", .name = "dsv41/attn_split_nax", .run = testAttnSplitNax },
     .{ .suite = "dsv41", .name = "dsv41/attn_nax_kt32", .run = testAttnNaxKt32 },
 };
 
 pub const suite: h.SuiteSpec = .{
     .name = "dsv41",
-    .description = "DeepSeek-V4.1 router gate (SIMD + NAX) and KT=32 NAX attention",
+    .description = "DeepSeek-V4.1 router gate (SIMD + NAX) and split/KT=32 NAX attention",
     .cases = &cases,
 };
