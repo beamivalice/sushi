@@ -193,6 +193,13 @@ fn hcReadU8Filter(targs: []const custom.RuntimeTarg) bool {
         nrows >= 1;
 }
 
+fn hcReadU8NaxFilter(targs: []const custom.RuntimeTarg) bool {
+    const h = findIntTarg(targs, "H") orelse return false;
+    const r = findIntTarg(targs, "R") orelse return false;
+    return h >= 512 and h <= 4096 and @rem(h, 512) == 0 and
+        r >= 64 and @rem(r, 64) == 0;
+}
+
 fn int8QuantGsOk(targs: []const custom.RuntimeTarg) bool {
     const gs = findIntTarg(targs, "GS") orelse return false;
     const with_qsum = findIntTarg(targs, "WITH_QSUM") orelse return false;
@@ -1109,6 +1116,31 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "NROWS", .kind = .fc_int },
         },
         .fc_filter = hcReadU8Filter,
+    },
+    .{
+        .name = "sushi_hc_read_u8_nax",
+        .nax = true,
+        .header = if (custom.is_codegen) @embedFile("../kernels/hc_prefill_nax_header.metal") else "",
+        .source = if (custom.is_codegen) @embedFile("../kernels/hc_read_u8_nax.metal") else "",
+        .inputs = &.{
+            .{ .name = "xn_in", .ty = par("T") },
+            .{ .name = "act_in", .ty = par("T") },
+            .{ .name = "uw_q", .ty = fix(.uint32) },
+            .{ .name = "uw_s", .ty = par("T") },
+            .{ .name = "uw_b", .ty = par("T") },
+            .{ .name = "ipart_in", .ty = fix(.float32) },
+        },
+        .outputs = &.{
+            .{ .name = "mixed_out", .ty = par("T") },
+            .{ .name = "inj_out", .ty = par("T") },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "H", .kind = .fc_int },
+            .{ .name = "R", .kind = .fc_int },
+            .{ .name = "INJ", .kind = .fc_int, .ints = &.{ 0, 1 } },
+        },
+        .fc_filter = hcReadU8NaxFilter,
     },
     .{
         .name = "sushi_qwen4_hc_mix_int8",
