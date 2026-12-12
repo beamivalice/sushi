@@ -1983,7 +1983,6 @@ pub const MOE_GEMM_I8_BN64_SOURCE: [:0]const u8 =
     \\  const device uint *wp = trellis_e + ((size_t)(output_base / (2u * TILE) + dec_pair) * (size_t)IT * 2u + (size_t)dec_k * 2u) * PACKED_W;
     \\  const uint sg_row = sg * 16u;
     \\  const bool active = sg_row < nlive;
-    \\  const uint sg_nlive = active ? min(16u, nlive - sg_row) : 0u;
     \\  const uint row0 = run0 + sg_row;
     \\  const uint r0 = min(row0 + uint(origin.y), last_row);
     \\  const uint r1 = min(row0 + uint(origin.y) + 8u, last_row);
@@ -2150,6 +2149,7 @@ pub const MOE_GEMM_I8_BN64_SOURCE: [:0]const u8 =
     \\  if (active) {
     \\    const size_t o0 = (size_t)(row0 + uint(origin.y)) * (size_t)(ODIM);
     \\    const size_t o1 = o0 + 8u * (size_t)(ODIM);
+    \\    const uint sg_nlive = nlive - sg_row;
     \\    const bool l0 = uint(origin.y) < sg_nlive;
     \\    const bool l1 = uint(origin.y) + 8u < sg_nlive;
     \\    const uint col0 = output_base + 0u + uint(origin.x);
@@ -2173,7 +2173,8 @@ pub const MOE_GEMM_I8_BN64_SOURCE: [:0]const u8 =
     \\      if (l1) *(device half4 *)(y + o1 + col3) = half4(half(acc28 * sw_f32), half(acc29 * sw_f32), half(acc30 * sw_f32), half(acc31 * sw_f32));
     \\    }
     \\  }
-    \\  if (run_end < end) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  // The next run fills buffer 0. Only odd KB ends with readers still using it.
+    \\  if ((KB & 1u) != 0u && run_end < end) threadgroup_barrier(mem_flags::mem_threadgroup);
     \\  row = run_end;
     \\}
 ;
