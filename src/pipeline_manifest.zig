@@ -266,6 +266,45 @@ pub fn binaryUuid() ?[16]u8 {
     return parseMachoUuid(hdr, null);
 }
 
+/// Identity for host-sized arenas only. The physical directory still uses the pipeline build.
+/// The host digest covers dispatch and layout code. Shader bodies cannot size a dry host allocation.
+pub fn planIdentity(key: Key, engine: []const u8, gpu: []const u8, profile: @import("sushi_device").Profile, pack: [32]u8) !Key {
+    if (gpu.len == 0 or profile.generation == 0 or profile.ram_bytes == 0 or profile.gpu_cores == 0 or profile.os.major == 0)
+        return error.PlanDeviceUnknown;
+    var d: Digest = .{};
+    d.addInt("plan schema", envelope_version);
+    d.add("engine", engine);
+    d.add("gpu", gpu);
+    d.addInt("os major", profile.os.major);
+    d.addInt("os minor", profile.os.minor);
+    d.addInt("ram", profile.ram_bytes);
+    d.addInt("cores", profile.gpu_cores);
+    d.addInt("withheld", @intFromBool(profile.withheld));
+    d.add("pack", &pack);
+    try addOsBuild(&d);
+    return .{ .scope = key.scope, .build = d.final()[0..16].* };
+}
+
+pub fn planPack(a: std.mem.Allocator, io: std.Io, cat: *const CheckpointCatalog) ![32]u8 {
+    var d: Digest = .{};
+    try addPackFromCatalog(&d, a, io, cat);
+    for (cat.shards) |shard| {
+        d.add("shard", shard.name);
+        for (shard.meta) |pair| {
+            d.add("key", pair.key);
+            d.add("value", pair.value);
+        }
+    }
+    for (cat.tensors) |t| {
+        d.add("tensor", t.name);
+        d.addInt("shard", t.shard_idx);
+        d.add("dtype", @tagName(t.wire_dtype));
+        d.addInt("offset", t.file_offset);
+        d.add("shape", std.mem.sliceAsBytes(t.shapeSlice()));
+    }
+    return d.final();
+}
+
 /// What turns a recipe into code: the build-time deterministic `engine_digest` (covering non-test engine,
 /// dispatch, billing, and target-arch source files, replacing host-binary Mach-O `LC_UUID`), the metal
 /// library's bytes (SHA-256: a kernel whose body changed under its name, or a function that left, changes
@@ -275,6 +314,10 @@ pub fn addBuild(d: *Digest, io: std.Io, engine_digest: []const u8, gpu_arch: []c
     d.add("engine digest", engine_digest);
     d.add("metallib", &try fileSha256(io, metallib_path));
     d.add("gpu", gpu_arch);
+    try addOsBuild(d);
+}
+
+fn addOsBuild(d: *Digest) !void {
     var os: [64]u8 = undefined;
     var len: usize = os.len;
     if (sysctlbyname("kern.osversion", &os, &len, null, 0) != 0) return error.OsBuildUnknown;
@@ -537,6 +580,11 @@ pub fn lookup(a: std.mem.Allocator, io: std.Io, root: std.Io.Dir, key: Key) !Loo
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .unreadable = .{ .dir = dir, .same = false, .reason = @errorName(e) } },
     };
+    if (!std.mem.eql(u8, loaded.key, &dir)) {
+        var invalid = loaded;
+        invalid.deinit();
+        return .{ .unreadable = .{ .dir = dir, .same = false, .reason = @errorName(error.ManifestKey) } };
+    }
     return .{ .other = loaded };
 }
 
@@ -1428,7 +1476,7 @@ test "pipeline manifest: encoding a large manifest asks for its one buffer, neve
     try testing.expectEqual(out.len, Asked.bytes);
 }
 
-test "pipeline manifest: addPackFromCatalog and scoped addPack match addPack bit-for-bit across subdirs, stray shards, and symlinks" {
+test "pipeline manifest: plan pack tracks dtype, addPackFromCatalog and scoped addPack match addPack bit-for-bit across subdirs, stray shards, and symlinks" {
     const a = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{ .iterate = true });
@@ -1465,6 +1513,13 @@ test "pipeline manifest: addPackFromCatalog and scoped addPack match addPack bit
 
     var cat = try CheckpointCatalog.open(a, io, root);
     defer cat.deinit();
+    const original = try planPack(a, io, &cat);
+    var changed = cat;
+    var entries = [_]@TypeOf(cat.tensors[0]){cat.tensors[0]};
+    changed.tensors = &entries;
+    try testing.expectEqual(original, try planPack(a, io, &changed));
+    entries[0].wire_dtype = .i8;
+    try testing.expect(!std.mem.eql(u8, &original, &try planPack(a, io, &changed)));
     var d_cat: Digest = .{};
     try addPackFromCatalog(&d_cat, a, io, &cat);
     try testing.expectEqualSlices(u8, &direct, &d_cat.hex());
@@ -1822,4 +1877,39 @@ test "pipeline manifest: addArchiveBuild excludes LC_UUID, tracks metallib/gpu/o
     const expected = try std.fmt.allocPrint(testing.allocator, "/tmp/root/archives/{s}-{s}.bin", .{ scope, k1 });
     defer testing.allocator.free(expected);
     try testing.expectEqualStrings(expected, apath);
+}
+
+test "plan identity ignores pipeline builds but binds scope, engine, hardware and pack" {
+    const a = testKey("aaaaaaaaaaaaaaaa", "1111111111111111");
+    var b = a;
+    b.build = @splat('2');
+    const pack: [32]u8 = @splat(1);
+    const profile = @import("sushi_device").Profile.fromProbes(.{ .arch = "g17s", .os = "26.2", .ram_bytes = 64, .gpu_cores = 40 });
+    inline for (.{ "generation", "ram_bytes", "gpu_cores", "os" }) |field| {
+        var unknown = profile;
+        @field(unknown, field) = std.mem.zeroes(@TypeOf(@field(unknown, field)));
+        try testing.expectError(error.PlanDeviceUnknown, planIdentity(a, "engine", "g17s", unknown, pack));
+    }
+    try testing.expectError(error.PlanDeviceUnknown, planIdentity(a, "engine", "", profile, pack));
+    const key = try planIdentity(a, "engine", "g17s", profile, pack);
+    try testing.expectEqual(key, try planIdentity(b, "engine", "g17s", profile, pack));
+    b.scope = @splat('b');
+    var held = profile;
+    held.withheld = true;
+    var ram = profile;
+    ram.ram_bytes = 96;
+    var cores = profile;
+    cores.gpu_cores = 64;
+    var os = profile;
+    os.os.minor = 1;
+    for ([_]Key{
+        try planIdentity(a, "engine", "g17s", held, pack),
+        try planIdentity(b, "engine", "g17s", profile, pack),
+        try planIdentity(a, "changed", "g17s", profile, pack),
+        try planIdentity(a, "engine", "g17d", profile, pack),
+        try planIdentity(a, "engine", "g17s", ram, pack),
+        try planIdentity(a, "engine", "g17s", cores, pack),
+        try planIdentity(a, "engine", "g17s", os, pack),
+        try planIdentity(a, "engine", "g17s", profile, @splat(2)),
+    }) |changed| try testing.expect(!std.meta.eql(key, changed));
 }

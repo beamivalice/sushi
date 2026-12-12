@@ -802,6 +802,9 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     const skip_warm = comptime @import("builtin").is_test;
     txn.pipelines = if (params.warmup_eager and !(skip_warm and params.config.test_skip_warm)) cooler_lifecycle.beginPipelinesAsync(sch.io, sch.allocator, params.config) else null;
 
+    if (txn.pipelines) |*pipelines| {
+        if (load_catalog) |cat| pipelines.bindPlanPack(cat);
+    }
     try txn.loadTrunk(sch.io, params.model_dir, load_catalog, load_vision, settings.mtpChoiceFor(params.mtp, params.config).on);
     const weights_ptr = txn.weights_ptr.?;
     const xfm_ptr = txn.xfm_ptr.?;

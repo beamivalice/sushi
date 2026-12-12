@@ -5,6 +5,7 @@
 //! tests, or another model arch) preserves `.same` manifest hits (`0` warm forwards, `0` dry plan probes),
 //! while ANY edit to shared engine/kernel/billing/arena code or the target arch invalidates the digest.
 //!
+//! Host-sized plans also get a digest omitting only shader source from these inputs.
 //! Fail-closed invariant:
 //! - Every `.zig`, `.metal`, `.h`, `.c`, and `.json` file under `src/` is hashed BY DEFAULT unless it is a test/fixture
 //!   file or matches the explicitly audited non-engine allowlist below.
@@ -147,10 +148,12 @@ pub const BuildKnobs = struct {
 pub const ArchHash = struct {
     name: []const u8,
     hash: [Sha256.digest_length]u8,
+    plan: [Sha256.digest_length]u8,
 };
 
 pub const TreeHashes = struct {
     common: [Sha256.digest_length]u8,
+    plan_common: [Sha256.digest_length]u8,
     arches: []ArchHash,
     watched_dirs: [][]const u8,
     watched_files: [][]const u8,
@@ -218,12 +221,15 @@ pub fn addOptionsModule(
 
     const names = b.allocator.alloc([]const u8, resolved.arch_names.len) catch @panic("OOM");
     const digests = b.allocator.alloc([]const u8, resolved.arch_digests.len) catch @panic("OOM");
+    const plans = b.allocator.alloc([]const u8, resolved.arch_names.len) catch @panic("OOM");
     for (resolved.arch_names, resolved.arch_digests, 0..) |name, *digest, i| {
         names[i] = b.dupe(name);
         digests[i] = b.dupe(digest);
+        plans[i] = b.dupe(&planDigest(tree, knobs, i));
     }
     opts.addOption([]const []const u8, "arch_names", names);
     opts.addOption([]const []const u8, "arch_digests", digests);
+    opts.addOption([]const []const u8, "plan_digests", plans);
 
     const mod = opts.createModule();
     mod.strip = strip;
@@ -327,7 +333,8 @@ pub fn computeTree(io: std.Io, allocator: std.mem.Allocator, root_dir: std.Io.Di
     var read_buf: std.ArrayList(u8) = .empty;
     defer read_buf.deinit(allocator);
 
-    const common_hash = try hashFileList(io, allocator, src_dir, common_files.items, &read_buf);
+    var plan_common: [Sha256.digest_length]u8 = undefined;
+    const common_hash = try hashFileList(io, allocator, src_dir, common_files.items, &read_buf, &plan_common);
     var arches = try allocator.alloc(ArchHash, arch_names.items.len);
     var arches_init: usize = 0;
     errdefer {
@@ -337,8 +344,9 @@ pub fn computeTree(io: std.Io, allocator: std.mem.Allocator, root_dir: std.Io.Di
     for (arch_names.items, arch_file_lists, 0..) |name, l, i| {
         const duped = try allocator.dupe(u8, name);
         errdefer allocator.free(duped);
-        const h = try hashFileList(io, allocator, src_dir, l.items, &read_buf);
-        arches[i] = .{ .name = duped, .hash = h };
+        var plan: [Sha256.digest_length]u8 = undefined;
+        const h = try hashFileList(io, allocator, src_dir, l.items, &read_buf, &plan);
+        arches[i] = .{ .name = duped, .hash = h, .plan = plan };
         arches_init += 1;
     }
 
@@ -350,6 +358,7 @@ pub fn computeTree(io: std.Io, allocator: std.mem.Allocator, root_dir: std.Io.Di
     const owned_files = try watched_files.toOwnedSlice(allocator);
     return .{
         .common = common_hash,
+        .plan_common = plan_common,
         .arches = arches,
         .watched_dirs = owned_dirs,
         .watched_files = owned_files,
@@ -548,15 +557,30 @@ fn findArch(name: []const u8, arch_names: []const []const u8) ?usize {
     return null;
 }
 
+fn planDigest(tree: *const TreeHashes, knobs: BuildKnobs, index: usize) [64]u8 {
+    const arch = tree.arches[index];
+    var h = Sha256.init(.{});
+    h.update("sushi-host-plan-v1\x00");
+    updateKnobs(&h, knobs);
+    h.update(&tree.plan_common);
+    h.update(arch.name);
+    h.update(&arch.plan);
+    var sum: [Sha256.digest_length]u8 = undefined;
+    h.final(&sum);
+    return std.fmt.bytesToHex(sum, .lower);
+}
+
 fn hashFileList(
     io: std.Io,
     allocator: std.mem.Allocator,
     src_dir: std.Io.Dir,
     rel_paths: []const []const u8,
     read_buf: *std.ArrayList(u8),
+    plan: *[Sha256.digest_length]u8,
 ) ![Sha256.digest_length]u8 {
     var h = Sha256.init(.{});
     h.update(tree_domain);
+    var host = h;
     var io_buf: [64 * 1024]u8 = undefined;
     for (rel_paths) |rel| {
         read_buf.clearRetainingCapacity();
@@ -573,13 +597,18 @@ fn hashFileList(
             reader.interface.tossBuffered();
         }
 
-        h.update(rel);
-        h.update("\x00");
         var len_le: [8]u8 = undefined;
         std.mem.writeInt(u64, &len_le, read_buf.items.len, .little);
-        h.update(&len_le);
-        h.update(read_buf.items);
+        // Dry allocation traces execute host dispatch only. Keep every host file, including kernel wrappers.
+        for ([_]*Sha256{ &h, &host }) |digest| {
+            if (digest == &host and std.mem.endsWith(u8, rel, ".metal")) continue;
+            digest.update(rel);
+            digest.update("\x00");
+            digest.update(&len_le);
+            digest.update(read_buf.items);
+        }
     }
+    host.final(plan);
     var sum: [Sha256.digest_length]u8 = undefined;
     h.final(&sum);
     return sum;
@@ -674,10 +703,14 @@ test "engine digest: fail-closed common/per-arch isolation, non-engine exclusion
     try std.testing.expectEqualStrings(r_ds.forArch("qwen4"), r_dsk.forArch("qwen4"));
     try std.testing.expect(!std.mem.eql(u8, r_ds.forArch("dsv41"), r_dsk.forArch("dsv41")));
 
+    try std.testing.expect(!std.mem.eql(u8, &planDigest(&t0, knobs, 0), &planDigest(&t_ds, knobs, 0)));
+    try std.testing.expectEqual(planDigest(&t_ds, knobs, 0), planDigest(&t_dsk, knobs, 0));
+
     // Editing src/tensor/* changes common, all, AND every arch.
     try writeTestFile(io, tmp.dir, "src/tensor/kernel.zig", "pub const k = 2;\n");
     var t_shared = try computeTree(io, a, tmp.dir);
     defer t_shared.deinit(a);
+    try std.testing.expect(!std.mem.eql(u8, &planDigest(&t_shared, knobs, 0), &planDigest(&t_dsk, knobs, 0)));
     var r_shared = try resolve(a, &t_shared, knobs);
     defer r_shared.deinit(a);
     try std.testing.expect(!std.mem.eql(u8, &r_dsk.common, &r_shared.common));

@@ -300,6 +300,7 @@ pub fn archWarmMarker(
     }
     d.addInt("spill pools", @intFromBool(m.cfg.spill_pools));
     d.addInt("lent routes", @intFromBool(if (stq) |st| st.engine.borrow_from < st.engine.layers.len else false));
+    if (m.fused) d.add("hc expand", @tagName(@import("dsv41_kernels.zig").hcExpandMode()));
     d.addInt("wide arms", if (m.cfg.wide_arms) |wa|
         (@as(u64, @intFromBool(wa.expand_fused)) | (@as(u64, @intFromBool(wa.engram_fused)) << 1) | (@as(u64, @intFromBool(wa.grouped_heads)) << 2))
     else
@@ -351,6 +352,8 @@ pub fn warmup(xfm: Model) !void {
     mlx.engine.trim();
 }
 
+pub const host_sized_plan = true;
+
 /// Records narrow worst-case plans and sample draws before the warm (`planRecord`) so candidate prefill chunks price against them.
 pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower) !void {
     const m = xfm.arch_state.dsv41.model orelse return error.Dsv41NoModel;
@@ -376,14 +379,15 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
     const max_patches: u64 = if (vision_tower_ready) @import("../arch/media.zig").maxImagePatches(media.preproc(&xfm.config)) else 0;
 
     const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
-    const env_key: ?[32]u8 = if (cooler_pipelines.activeManifestKey()) |mk|
+    const env_key: ?[32]u8 = if (cooler_pipelines.hostPlanKey()) |mk|
         dsv41_plan.envelopeKeyFor(mk, m, xfm.expert_stream, reach, 0, joined, vision_tower_ready, vision_quantized, max_patches, masks.suppress != null)
     else
         null;
-    if (cooler_pipelines.loadCachedPlanEnvelope(xfm.allocator, dsv41_plan.envelope_arch, env_key)) |loaded_in| {
+    if (cooler_pipelines.loadHostPlan(xfm.allocator, dsv41_plan.envelope_arch, env_key)) |loaded_in| {
         var loaded = loaded_in;
         defer loaded.deinit(xfm.allocator);
         m.recorded = try dsv41_plan.restoreFromEnvelope(m, xfm.allocator, reach, joined, masks, &loaded);
+        if (!cooler_pipelines.planEnvelopeReadAllowed()) m.recorded.?.envelope_dirty = true;
         return;
     }
 
@@ -526,6 +530,7 @@ test "dsv41 arch: archWarmMarker distinguishes prefill width, joined rows, visio
     m.cfg = own;
     m.cfg.spill_pools = false;
     m.cfg.wide_arms = config_file.WideArms.kernels;
+    m.fused = true;
     m.act = .bfloat16;
     m.embed = .{ .w = none };
     m.head = .{ .w = none };
