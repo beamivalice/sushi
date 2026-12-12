@@ -562,29 +562,18 @@ fn verifyRowsJoinedMixed(
     };
     const prev_cap = self.spec_capture_ssm;
     defer self.spec_capture_ssm = prev_cap;
-    var offset: c_int = 0;
-    const batched_attn = if (kind == .attention) blk_ba: {
-        self.spec_capture_ssm = widths[0] >= 2;
-        break :blk_ba try qwen4_attn.qwen4AttnProjectedBatch(self, ctxs, inputs, w, entries, generations, widths[0..inputs.len], @intCast(layer), &projections, widths[0] > 1, flat[0..inputs.len]);
-    } else false;
-    if (!batched_attn) for (inputs, entries, generations, 0..) |input, entry, generation, i| {
-        self.spec_capture_ssm = widths[i] >= 2;
-        flat[i] = switch (kind) {
-            .attention => blk: {
-                var values = try projections.slice(self.s, offset, widths[i]);
-                defer values.deinit();
-                self.fwd_gen = generation;
-                const ctx = ctxs[i];
-                break :blk try qwen4_attn.qwen4AttnProjected(self, ctx, input, w, entry, @intCast(layer), @intCast(ctx.moe_seq_offset.*), 0, 1, widths[i], widths[i] > 1, &values, true);
-            },
-            .gdn => blk: {
-                const values = try projections.slice(self.s, offset, widths[i]);
-                self.fwd_gen = generation;
-                break :blk try qwen4_gdn.gatedDeltaNetProjected(self, input, w, entry, layer, 1, widths[i], widths[i] > 1, values, true);
-            },
-        };
-        offset += widths[i];
-    };
+    if (kind == .attention) {
+        try qwen4_attn.qwen4AttnProjectedSubBatched(self, ctxs, inputs, w, entries, generations, widths[0..inputs.len], @intCast(layer), &projections, null, flat[0..inputs.len]);
+    } else {
+        var offset: c_int = 0;
+        for (inputs, entries, generations, 0..) |input, entry, generation, i| {
+            self.spec_capture_ssm = widths[i] >= 2;
+            const values = try projections.slice(self.s, offset, widths[i]);
+            self.fwd_gen = generation;
+            flat[i] = try qwen4_gdn.gatedDeltaNetProjected(self, input, w, entry, layer, 1, widths[i], widths[i] > 1, values, true);
+            offset += widths[i];
+        }
+    }
     self.spec_capture_ssm = prev_cap;
 
     const out: *const linear_mod.Linear = switch (kind) {
@@ -614,7 +603,7 @@ fn verifyRowsJoinedMixed(
         for (result[0..built]) |value| _ = mlx.mlx_array_free(value);
         self.allocator.free(result);
     }
-    offset = 0;
+    var offset: c_int = 0;
     for (inputs, 0..) |_, i| {
         if (projected) |value| {
             result[i] = mlx.mlx_array_new();
