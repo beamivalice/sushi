@@ -234,6 +234,7 @@ pub const ActivePlan = struct {
     trusted_warm: bool,
     plan_identity: ?manifest.Key = null,
     previous: ?manifest.Key = null,
+    missing_manifest: bool = false,
     settled_gen: u64 = 0,
     in_flight: bool = true,
     dirty: bool = false,
@@ -652,6 +653,7 @@ pub const LoadPipelines = struct {
                 .trusted_warm = trusted and p.root != null,
                 .plan_identity = p.plan_identity,
                 .previous = previous,
+                .missing_manifest = p.case == .none or p.case == .other_build,
                 .settled_gen = p.settled_gen,
                 .in_flight = true,
                 .dirty = false,
@@ -1024,9 +1026,13 @@ pub fn hostPlanKey() ?manifest.Key {
 pub fn loadHostPlan(a: std.mem.Allocator, arch: []const u8, key: ?[32]u8) ?manifest.LoadedPlanEnvelope {
     const ek = key orelse return null;
     const act = state.active orelse return null;
-    const prior = act.previous orelse return loadPlanEnvelope(a, arch, ek);
+    if (!act.missing_manifest) return loadPlanEnvelope(a, arch, ek);
+    if (act.plan_identity == null) return null;
     if (verifyPlanEnabled() or (builtin.is_test and !plan_envelope_for_test)) return null;
-    return state.readEnvelope(a, arch, ek, prior);
+    // planBuild atomically publishes the envelope before warm forwards publish the
+    // manifest. A retry can recover it by full host digest without trusting any PSOs.
+    if (state.readEnvelope(a, arch, ek, act.key)) |hit| return hit;
+    return state.readEnvelope(a, arch, ek, act.previous orelse return null);
 }
 
 /// True when a warm load may read a verified cached plan envelope (trusted `.same` manifest hit, `SUSHI_VERIFY_PLAN`
@@ -1522,6 +1528,51 @@ test "pipelines: failed store write does not publish writtenKey, and empty same 
         has_early = true;
     };
     try t.expect(has_early);
+}
+
+test "pipelines: plan survives interrupted warm with no matching manifest" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const current: manifest.Key = .{ .scope = @splat('a'), .build = @splat('b') };
+    const prior: manifest.Key = .{ .scope = current.scope, .build = @splat('c') };
+    const digest: [32]u8 = @splat(1);
+    try manifest.writePlanEnvelope(t.allocator, t.io, tmp.dir, current, .{
+        .arch = "test_arch",
+        .key = digest,
+        .narrow = .{ .scratch = 8192, .host = 1024 },
+        .encode = .{ .scratch = 0, .host = 0 },
+    });
+    const saved = state.active;
+    defer state.active = saved;
+    state.active = .{
+        .seq = 1,
+        .io = t.io,
+        .root = tmp.dir,
+        .from_path = false,
+        .key = current,
+        .trusted_warm = false,
+        .plan_identity = current,
+        .missing_manifest = true,
+    };
+    plan_envelope_for_test = true;
+    defer plan_envelope_for_test = false;
+    try t.expect(loadHostPlan(t.allocator, "test_arch", @as([32]u8, @splat(2))) == null);
+    try t.expect(loadHostPlan(t.allocator, "wrong_arch", digest) == null);
+    verify_plan_for_test = true;
+    defer verify_plan_for_test = false;
+    try t.expect(loadHostPlan(t.allocator, "test_arch", digest) == null);
+    verify_plan_for_test = false;
+    var hit = loadHostPlan(t.allocator, "test_arch", digest) orelse return error.ExpectedEnvelopeHit;
+    defer hit.deinit(t.allocator);
+    try t.expectEqual(8192, hit.narrow.scratch);
+    try t.expect(!planEnvelopeReadAllowed());
+    state.active.?.previous = prior;
+    var retry = loadHostPlan(t.allocator, "test_arch", digest) orelse return error.ExpectedEnvelopeHit;
+    defer retry.deinit(t.allocator);
+    try t.expectEqual(8192, retry.narrow.scratch);
+    state.active.?.plan_identity = null;
+    try t.expect(loadHostPlan(t.allocator, "test_arch", digest) == null);
 }
 
 test "pipelines: plan envelope cache obeys cold/warm trust, test default-off, verify-plan bypass, and corrupt fallback" {
