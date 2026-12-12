@@ -2955,3 +2955,26 @@ pub fn testCase23() !void {
     try t.expect(outs[1].ctx == null);
     try t.expect(outs[2].ctx == null);
 }
+
+/// `ROWS_NAX_SOURCE` stages a chunk of every row in `prep` and reads it from the matrix units: the walk must
+/// keep both halves, funnel one fragment at a time without `wf[UNR][2]`, and double buffer `prep` whenever
+/// `tgm`'s partial block has the room without growing threadgroup memory.
+pub fn testCase24() !void {
+    const t = std.testing;
+    const ms = ROWS_NAX_SOURCE;
+    try t.expect(std.mem.indexOf(u8, ms, "constexpr uint PREP_F = uint(ROWS) * uint(CHUNK) / 2u;") != null);
+    try t.expect(std.mem.indexOf(u8, ms, "alignas(16) threadgroup float tgm[PREP_F > PART_F ? PREP_F : PART_F];") != null);
+    try t.expect(std.mem.indexOf(u8, ms, "constexpr uint NBUF = PART_F >= 2u * PREP_F ? 2u : 1u;") != null);
+    try t.expect(std.mem.indexOf(u8, ms, "if constexpr (NBUF == 1u) {") != null);
+    try t.expect(std.mem.indexOf(u8, ms, "threadgroup half *pb = prep + (buf * uint(ROWS) + r) * uint(CHUNK) + b;") != null);
+    try t.expect(std.mem.indexOf(u8, ms, "const threadgroup half *pl = prep + (buf * uint(ROWS) + xrow) * uint(CHUNK);") != null);
+    try t.expect(std.mem.indexOf(u8, ms, "const threadgroup half *pl8 = prep + (buf * uint(ROWS) + xrow8) * uint(CHUNK);") != null);
+    try t.expect(std.mem.indexOf(u8, ms, "nfrag wf[UNR][2];") == null);
+    try t.expect(std.mem.indexOf(u8, ms, "const nfrag wf0 = rows_wfrag<N, R32, SW>(wp, lane);") != null);
+    try t.expect(std.mem.indexOf(u8, ms, "const nfrag wf1 = rows_wfrag<N, R32, SW>(wp + PACKED_W, lane);") != null);
+    try t.expect(std.mem.indexOf(u8, ms, "tk += uint(UNR) * uint(KPH)") != null);
+    try t.expect(std.mem.indexOf(u8, src.ROWS_NAX_DYN_SOURCE, "prep + (buf * RN + r) * uint(CHUNK) + b;") != null);
+    try t.expect(std.mem.indexOf(u8, src.ROWS_NAX_DYN_SOURCE, "prep + (buf * RN + xrow) * uint(CHUNK);") != null);
+    try t.expect(std.mem.indexOf(u8, src.ROWS_NAX_ROPE_SOURCE, "if constexpr (NBUF == 1u) {") != null);
+    try t.expect(std.mem.indexOf(u8, src.ROWS_NAX_ROPE_SOURCE, "exl3_rope_lane<OutT>") != null);
+}

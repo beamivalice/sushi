@@ -287,3 +287,6 @@ test "exl3 project_rows: row-32 segmented dispatch selection and epilogue routin
 test "exl3 project_rows: freeZeroedArrays clears freed slots so caller defer free is idempotent" {
     try @import("project_rows_test.zig").testCase23();
 }
+test "exl3 project_rows: NAX walk double buffers its chunk staging without growing tgm" {
+    try @import("project_rows_test.zig").testCase24();
+}
