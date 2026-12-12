@@ -328,18 +328,44 @@ pub const Tokenizer = struct {
     /// special-token boundaries across growing multi-turn prompts; owned, dropped at unload.
     prompt_tok_cache: ?*prompt_tok_cache_mod.PromptTokCache = null,
 
+    // Loaded merges are immutable. Hand-built tokenizers populate merge_ranks
+    // directly and leave this index empty.
+    short_merges: std.HashMapUnmanaged(u64, u32, ShortContext, std.hash_map.default_max_load_percentage) = .empty,
+
+    const ShortContext = struct {
+        pub fn hash(_: ShortContext, key: u64) u64 {
+            return std.hash.int(key);
+        }
+        pub fn eql(_: ShortContext, a: u64, b: u64) bool {
+            return a == b;
+        }
+    };
+
     pub const MergePair = struct {
         left: []const u8,
         right: []const u8,
+
+        // Each half carries its own length, preserving split points and NULs.
+        // Symbols need not have vocab IDs, even after a successful merge.
+        inline fn pack(bytes: []const u8) u32 {
+            return switch (bytes.len) {
+                0 => 0,
+                1 => 0x01000000 | @as(u32, bytes[0]),
+                2 => 0x02000000 | @as(u32, std.mem.readInt(u16, bytes[0..2], .little)),
+                3 => 0x03000000 | @as(u32, std.mem.readInt(u24, bytes[0..3], .little)),
+                else => unreachable,
+            };
+        }
+
+        inline fn shortKey(pair: MergePair) ?u64 {
+            if (pair.left.len > 3 or pair.right.len > 3) return null;
+            return (@as(u64, pack(pair.left)) << 32) | pack(pair.right);
+        }
     };
 
     pub const MergePairContext = struct {
         pub fn hash(_: MergePairContext, key: MergePair) u64 {
-            var h = std.hash.Wyhash.init(0);
-            h.update(key.left);
-            h.update("\x00");
-            h.update(key.right);
-            return h.final();
+            return std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, key.left), key.right);
         }
         pub fn eql(_: MergePairContext, a: MergePair, b: MergePair) bool {
             return std.mem.eql(u8, a.left, b.left) and std.mem.eql(u8, a.right, b.right);
@@ -419,6 +445,8 @@ pub const Tokenizer = struct {
     }
 
     fn freeLoadIndexes(self: *Tokenizer) void {
+        self.short_merges.deinit(self.allocator);
+        self.short_merges = .empty;
         if (self.specials_index) |*scan| scan.deinit(self.allocator);
         self.specials_index = null;
         if (self.newline_bits.len > 0) self.allocator.free(self.newline_bits);
@@ -1042,6 +1070,10 @@ pub const Tokenizer = struct {
 
         // For each word: map bytes to unicode chars via comptime LUT, then BPE merge directly into `all_ids`.
         for (scratch.words.items) |word| {
+            if (isPrintableWord(word)) {
+                try self.bpeMergeInto(allocator, scratch, word, all_ids);
+                continue;
+            }
             scratch.unicode_str.clearRetainingCapacity();
             try scratch.unicode_str.ensureTotalCapacity(allocator, word.len * 2);
             const out_len = expandByteLevelWord(scratch.unicode_str.allocatedSlice(), word);
@@ -1049,6 +1081,15 @@ pub const Tokenizer = struct {
 
             try self.bpeMergeInto(allocator, scratch, scratch.unicode_str.items, all_ids);
         }
+    }
+
+    fn isPrintableWord(word: []const u8) bool {
+        var i: usize = 0;
+        while (i + 16 <= word.len) : (i += 16) {
+            if (!isPrintableBlock(word[i..][0..16].*)) return false;
+        }
+        for (word[i..]) |b| if (b < 0x21 or b > 0x7e) return false;
+        return true;
     }
 
     /// Writes the GPT-2 byte-level expansion of `word` into `dst` (which must hold `word.len * 2`
@@ -1496,12 +1537,19 @@ pub const Tokenizer = struct {
         }
     };
 
+    inline fn mergeRank(self: *const Tokenizer, pair: MergePair) ?u32 {
+        if (self.short_merges.count() != 0) {
+            if (pair.shortKey()) |key| return self.short_merges.get(key);
+        }
+        return self.merge_ranks.get(pair);
+    }
+
     fn bpePushCand(self: *const Tokenizer, allocator: std.mem.Allocator, heap: *BpeHeap, nodes: []const BpeNode, input: []const u8, l: u32, r: u32) !void {
         const pair = MergePair{
             .left = input[nodes[l].start..nodes[l].end],
             .right = input[nodes[r].start..nodes[r].end],
         };
-        if (self.merge_ranks.get(pair)) |rank| {
+        if (self.mergeRank(pair)) |rank| {
             try heap.push(allocator, .{ .rank = rank, .left = l, .right = r, .lver = nodes[l].ver, .rver = nodes[r].ver });
         }
     }
@@ -2296,6 +2344,7 @@ pub fn parseTokenizerContent(io: std.Io, allocator: std.mem.Allocator, content: 
             const left = tok.vocab.getKey(pair.left) orelse copyPool(pool, &cursor, pair.left);
             const right = tok.vocab.getKey(pair.right) orelse copyPool(pool, &cursor, pair.right);
             try tok.merge_ranks.put(.{ .left = left, .right = right }, @intCast(rank));
+            if (pair.shortKey()) |key| try tok.short_merges.put(allocator, key, @intCast(rank));
         }
         log.info("  loaded {d} merges in {d}ms\n", .{ tok.merge_ranks.count(), sw.read() / std.time.ns_per_ms });
     }

@@ -2637,3 +2637,25 @@ test "Tokenizer.tokenHasNewline: parity on special, added, <0x0A>, CR, LF, direc
         try testing.expect(!tok.tokenHasNewline(std.math.maxInt(u32) - 1));
     }
 }
+
+test "tokenizer BPE preserves missing intermediate symbols, duplicate ranks and long merges" {
+    const a = testing.allocator;
+    const json =
+        \\{"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false},
+        \\ "model":{"type":"BPE","vocab":{"abdef":0,"ab":1,"bc":2,"a":3,"c":4,"a\u0000":5,"b":6},
+        \\ "merges":["b c","a b","b c","ab d","abd e","abde f",["a","\u0000"]]}}
+    ;
+    var tok = try parseTokenizerContent(testing.io, a, json);
+    defer tok.deinit();
+    const ids = try tok.encode(a, "abc");
+    defer a.free(ids);
+    try testing.expectEqualSlices(u32, &.{ 1, 4 }, ids);
+    const long = try tok.encode(a, "abdef");
+    defer a.free(long);
+    try testing.expectEqualSlices(u32, &.{0}, long);
+
+    // The existing ("a", "b") rule must not match ("a\\0", "b").
+    const nul = try tok.bpeMerge(a, "a\x00b");
+    defer a.free(nul);
+    try testing.expectEqualSlices(u32, &.{ 5, 6 }, nul);
+}
