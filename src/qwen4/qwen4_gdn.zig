@@ -6674,14 +6674,14 @@ test "GDN packed-ab direct_ab ring: hv=32 zero copy_into, 2-round rollback parit
     core.kernel_prof_hook = true;
     defer core.kernel_prof_hook = old_prof;
 
-    // 2 consecutive verify rounds (accepted = 0, then accepted = 2) with sentinel-poisoned spec_ab_fixed.
+    // 3 consecutive verify rounds (accepted = 0, 2, 3 = verify_len-1) with sentinel-poisoned spec_ab_fixed.
     const sent_val = try mlx.newFloat(-7.5);
     defer _ = mlx.mlx_array_free(sent_val);
     var sent_ab = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(sent_ab);
     try mlx.check(mlx.mlx_full(&sent_ab, &.{ seq_v * 2 * hv, 1 }, 2, sent_val, .bfloat16, s));
 
-    const accepts = [_]u32{ 0, 2 };
+    const accepts = [_]u32{ 0, 2, 3 };
     for (accepts) |acc| {
         try fixed_ring.writeFixed(&ssm_dir.spec_ab_fixed, sent_ab, &.{ seq_v * 2 * hv, 1 }, s);
         const qkv_v = try attn256RandBf16(rnd, &.{ 1, seq_v, c_dim }, s);
@@ -6702,12 +6702,215 @@ test "GDN packed-ab direct_ab ring: hv=32 zero copy_into, 2-round rollback parit
         const rep = gdn_decode.replaySlot(&ssm_dir.spec_replay);
         try testing.expectEqual(mlx.engine.storeKey(ssm_dir.spec_ab_fixed.?), mlx.engine.storeKey(rep.a));
 
-        // Rollback after `acc` accepted drafts (`acc + 1` tokens kept) must match `acc + 1` serial steps bit-for-bit.
+        // Rollback after `acc` accepted drafts (`acc + 1` tokens kept) must match `acc + 1` serial steps bit-for-bit,
+        // and must write directly into `ssm_fixed` & `conv_fixed` with zero `copy_into` dispatches.
+        try mlx.check(mlx.mlx_synchronize(s));
+        core.resetKernelProfile();
         try ssm_cache.ssmRollbackFromCapture(&ssm_dir, acc, @intCast(seq_v), s);
+        try mlx.check(mlx.mlx_synchronize(s));
+        try testing.expectEqual(@as(u64, 0), countCopyInto());
         ssm_cache.ssmFreeSpecCapture(&ssm_dir);
 
         xfm.spec_capture_ssm = false;
         for (0..acc + 1) |tok| {
+            const t_c: c_int = @intCast(tok);
+            var q1 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q1);
+            var z1 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(z1);
+            var ab1 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ab1);
+            try mlx.check(mlx.mlx_slice(&q1, qkv_v, &.{ 0, t_c, 0 }, 3, &.{ 1, t_c + 1, c_dim }, 3, &.{ 1, 1, 1 }, 3, s));
+            try mlx.check(mlx.mlx_slice(&z1, z_v, &.{ 0, t_c, 0 }, 3, &.{ 1, t_c + 1, value_dim }, 3, &.{ 1, 1, 1 }, 3, s));
+            try mlx.check(mlx.mlx_slice(&ab1, ab_v, &.{ 0, t_c, 0 }, 3, &.{ 1, t_c + 1, 2 * hv }, 3, &.{ 1, 1, 1 }, 3, s));
+            const p1 = GdnProjected{ .qkv = q1, .z = z1, .a = ab1, .b = ab1, .ab_packed = true };
+            const yr = (try tryGdnDecodeRecur(&xfm, &la, &ssm_ref, dims1, &p1, q_scale, k_scale)) orelse return error.TestUnexpectedResult;
+            _ = mlx.mlx_array_free(yr);
+        }
+        try testing.expect(try test_support.qsaArraysAllEqual(ssm_ref.conv_state, ssm_dir.conv_state, s));
+        try testing.expect(try test_support.qsaArraysAllEqual(ssm_ref.ssm_state, ssm_dir.ssm_state, s));
+    }
+
+    // Non-sole snapshot safety during direct rollback:
+    // (a) Holding an external view on `conv_state` (post-verify slot) leaves the spare `conv_fixed` slot sole:
+    //     direct rollback must pick the spare slot, emit zero `copy_into`, leave `snap_conv` bit-intact,
+    //     and match serial decode bit-for-bit.
+    // (b) Holding an external view on `ssm_state` while `pre_state` holds the other `ssm_fixed` slot leaves
+    //     neither `ssm_fixed` slot sole: direct rollback must decline direct write, fall through to
+    //     `storeFixedPair` -> `error.FixedBlocksHeld`, and leave `snap_ssm` bit-intact.
+    {
+        const qkv_v = try attn256RandBf16(rnd, &.{ 1, seq_v, c_dim }, s);
+        defer _ = mlx.mlx_array_free(qkv_v);
+        const z_v = try attn256RandBf16(rnd, &.{ 1, seq_v, value_dim }, s);
+        defer _ = mlx.mlx_array_free(z_v);
+        const ab_v = try attn256RandBf16(rnd, &.{ 1, seq_v, 2 * hv }, s);
+        defer _ = mlx.mlx_array_free(ab_v);
+        const proj_v = GdnProjected{ .qkv = qkv_v, .z = z_v, .a = ab_v, .b = ab_v, .ab_packed = true };
+
+        xfm.spec_capture_ssm = true;
+        const y_v = (try tryGdnDecodeRecur(&xfm, &la, &ssm_dir, dims_v, &proj_v, q_scale, k_scale)) orelse return error.TestUnexpectedResult;
+        defer _ = mlx.mlx_array_free(y_v);
+
+        // (b) Both ssm_fixed slots held (pre_state + snap_ssm): must fail fast with FixedBlocksHeld without
+        //     mutating ssm_state, conv_state, turns, conv_fixed[0..2], rep.pre_state, or snap_ssm.
+        {
+            var snap_ssm = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(snap_ssm);
+            try mlx.check(mlx.mlx_array_set(&snap_ssm, ssm_dir.ssm_state));
+            const snap_ssm_copy = try materializedOwnedCopy(s, snap_ssm);
+            defer _ = mlx.mlx_array_free(snap_ssm_copy);
+            const snap_conv_before = try materializedOwnedCopy(s, ssm_dir.conv_state);
+            defer _ = mlx.mlx_array_free(snap_conv_before);
+            const snap_cf0 = try materializedOwnedCopy(s, ssm_dir.conv_fixed[0].?);
+            defer _ = mlx.mlx_array_free(snap_cf0);
+            const snap_cf1 = try materializedOwnedCopy(s, ssm_dir.conv_fixed[1].?);
+            defer _ = mlx.mlx_array_free(snap_cf1);
+            const rep_b = gdn_decode.replayConst(&ssm_dir.spec_replay).?;
+            const snap_pre = try materializedOwnedCopy(s, rep_b.pre_state);
+            defer _ = mlx.mlx_array_free(snap_pre);
+            const ssm_turn_before = ssm_dir.ssm_turn;
+            const conv_turn_before = ssm_dir.conv_turn;
+
+            try testing.expectError(error.FixedBlocksHeld, ssm_cache.ssmRollbackFromCapture(&ssm_dir, 1, @intCast(seq_v), s));
+            try testing.expect(ssm_dir.ssm_state.ctx != null);
+            try testing.expect(ssm_dir.conv_state.ctx != null);
+            try testing.expectEqual(ssm_turn_before, ssm_dir.ssm_turn);
+            try testing.expectEqual(conv_turn_before, ssm_dir.conv_turn);
+            try testing.expect(try test_support.qsaArraysAllEqual(snap_ssm_copy, snap_ssm, s));
+            try testing.expect(try test_support.qsaArraysAllEqual(snap_ssm_copy, ssm_dir.ssm_state, s));
+            try testing.expect(try test_support.qsaArraysAllEqual(snap_conv_before, ssm_dir.conv_state, s));
+            try testing.expect(try test_support.qsaArraysAllEqual(snap_cf0, ssm_dir.conv_fixed[0].?, s));
+            try testing.expect(try test_support.qsaArraysAllEqual(snap_cf1, ssm_dir.conv_fixed[1].?, s));
+            try testing.expect(try test_support.qsaArraysAllEqual(snap_pre, rep_b.pre_state, s));
+        }
+
+        // (a) Post-verify conv_state held while spare conv_fixed slot is sole: direct rollback succeeds with 0 copy_into.
+        var snap_conv = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(snap_conv);
+        try mlx.check(mlx.mlx_array_set(&snap_conv, ssm_dir.conv_state));
+        const snap_conv_copy = try materializedOwnedCopy(s, snap_conv);
+        defer _ = mlx.mlx_array_free(snap_conv_copy);
+
+        try mlx.check(mlx.mlx_synchronize(s));
+        core.resetKernelProfile();
+        try ssm_cache.ssmRollbackFromCapture(&ssm_dir, 1, @intCast(seq_v), s);
+        try mlx.check(mlx.mlx_synchronize(s));
+        try testing.expectEqual(@as(u64, 0), countCopyInto());
+        ssm_cache.ssmFreeSpecCapture(&ssm_dir);
+
+        try testing.expect(try test_support.qsaArraysAllEqual(snap_conv_copy, snap_conv, s));
+
+        xfm.spec_capture_ssm = false;
+        for (0..2) |tok| {
+            const t_c: c_int = @intCast(tok);
+            var q1 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q1);
+            var z1 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(z1);
+            var ab1 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ab1);
+            try mlx.check(mlx.mlx_slice(&q1, qkv_v, &.{ 0, t_c, 0 }, 3, &.{ 1, t_c + 1, c_dim }, 3, &.{ 1, 1, 1 }, 3, s));
+            try mlx.check(mlx.mlx_slice(&z1, z_v, &.{ 0, t_c, 0 }, 3, &.{ 1, t_c + 1, value_dim }, 3, &.{ 1, 1, 1 }, 3, s));
+            try mlx.check(mlx.mlx_slice(&ab1, ab_v, &.{ 0, t_c, 0 }, 3, &.{ 1, t_c + 1, 2 * hv }, 3, &.{ 1, 1, 1 }, 3, s));
+            const p1 = GdnProjected{ .qkv = q1, .z = z1, .a = ab1, .b = ab1, .ab_packed = true };
+            const yr = (try tryGdnDecodeRecur(&xfm, &la, &ssm_ref, dims1, &p1, q_scale, k_scale)) orelse return error.TestUnexpectedResult;
+            _ = mlx.mlx_array_free(yr);
+        }
+        try testing.expect(try test_support.qsaArraysAllEqual(ssm_ref.conv_state, ssm_dir.conv_state, s));
+        try testing.expect(try test_support.qsaArraysAllEqual(ssm_ref.ssm_state, ssm_dir.ssm_state, s));
+    }
+
+    // (c) Holding an external view on the spare/pre-verify `conv_fixed[conv_turn]` slot forces
+    //     `pickRollbackRingSlot` onto `conv_turn ^ 1` (held_by_view == true) with 0 copy_into,
+    //     leaving the spare conv snapshot bit-intact and matching serial decode bit-for-bit.
+    {
+        const qkv_v = try attn256RandBf16(rnd, &.{ 1, seq_v, c_dim }, s);
+        defer _ = mlx.mlx_array_free(qkv_v);
+        const z_v = try attn256RandBf16(rnd, &.{ 1, seq_v, value_dim }, s);
+        defer _ = mlx.mlx_array_free(z_v);
+        const ab_v = try attn256RandBf16(rnd, &.{ 1, seq_v, 2 * hv }, s);
+        defer _ = mlx.mlx_array_free(ab_v);
+        const proj_v = GdnProjected{ .qkv = qkv_v, .z = z_v, .a = ab_v, .b = ab_v, .ab_packed = true };
+
+        xfm.spec_capture_ssm = true;
+        const y_v = (try tryGdnDecodeRecur(&xfm, &la, &ssm_dir, dims_v, &proj_v, q_scale, k_scale)) orelse return error.TestUnexpectedResult;
+        defer _ = mlx.mlx_array_free(y_v);
+
+        var snap_spare_conv = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(snap_spare_conv);
+        try mlx.check(mlx.mlx_array_set(&snap_spare_conv, ssm_dir.conv_fixed[ssm_dir.conv_turn].?));
+        const snap_spare_copy = try materializedOwnedCopy(s, snap_spare_conv);
+        defer _ = mlx.mlx_array_free(snap_spare_copy);
+
+        try mlx.check(mlx.mlx_synchronize(s));
+        core.resetKernelProfile();
+        try ssm_cache.ssmRollbackFromCapture(&ssm_dir, 2, @intCast(seq_v), s);
+        try mlx.check(mlx.mlx_synchronize(s));
+        try testing.expectEqual(@as(u64, 0), countCopyInto());
+        ssm_cache.ssmFreeSpecCapture(&ssm_dir);
+
+        try testing.expect(try test_support.qsaArraysAllEqual(snap_spare_copy, snap_spare_conv, s));
+
+        xfm.spec_capture_ssm = false;
+        for (0..3) |tok| {
+            const t_c: c_int = @intCast(tok);
+            var q1 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q1);
+            var z1 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(z1);
+            var ab1 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ab1);
+            try mlx.check(mlx.mlx_slice(&q1, qkv_v, &.{ 0, t_c, 0 }, 3, &.{ 1, t_c + 1, c_dim }, 3, &.{ 1, 1, 1 }, 3, s));
+            try mlx.check(mlx.mlx_slice(&z1, z_v, &.{ 0, t_c, 0 }, 3, &.{ 1, t_c + 1, value_dim }, 3, &.{ 1, 1, 1 }, 3, s));
+            try mlx.check(mlx.mlx_slice(&ab1, ab_v, &.{ 0, t_c, 0 }, 3, &.{ 1, t_c + 1, 2 * hv }, 3, &.{ 1, 1, 1 }, 3, s));
+            const p1 = GdnProjected{ .qkv = q1, .z = z1, .a = ab1, .b = ab1, .ab_packed = true };
+            const yr = (try tryGdnDecodeRecur(&xfm, &la, &ssm_ref, dims1, &p1, q_scale, k_scale)) orelse return error.TestUnexpectedResult;
+            _ = mlx.mlx_array_free(yr);
+        }
+        try testing.expect(try test_support.qsaArraysAllEqual(ssm_ref.conv_state, ssm_dir.conv_state, s));
+        try testing.expect(try test_support.qsaArraysAllEqual(ssm_ref.ssm_state, ssm_dir.ssm_state, s));
+    }
+
+    // (d) Fault sweep over `ssmRollbackFromCapture`: zero double-releases and clean direct retry recovery.
+    {
+        const qkv_v = try attn256RandBf16(rnd, &.{ 1, seq_v, c_dim }, s);
+        defer _ = mlx.mlx_array_free(qkv_v);
+        const z_v = try attn256RandBf16(rnd, &.{ 1, seq_v, value_dim }, s);
+        defer _ = mlx.mlx_array_free(z_v);
+        const ab_v = try attn256RandBf16(rnd, &.{ 1, seq_v, 2 * hv }, s);
+        defer _ = mlx.mlx_array_free(ab_v);
+        const proj_v = GdnProjected{ .qkv = qkv_v, .z = z_v, .a = ab_v, .b = ab_v, .ab_packed = true };
+
+        xfm.spec_capture_ssm = true;
+        const y_v = (try tryGdnDecodeRecur(&xfm, &la, &ssm_dir, dims_v, &proj_v, q_scale, k_scale)) orelse return error.TestUnexpectedResult;
+        defer _ = mlx.mlx_array_free(y_v);
+
+        const dr0 = core.double_releases;
+        var hit_err = false;
+        var step_n: u32 = 1;
+        while (step_n <= 24) : (step_n += 1) {
+            mlx.fault.arm(step_n);
+            defer mlx.fault.disarm();
+            const res = ssm_cache.ssmRollbackFromCapture(&ssm_dir, 1, @intCast(seq_v), s);
+            mlx.fault.disarm();
+            if (res) |_| {
+                break;
+            } else |_| {
+                hit_err = true;
+            }
+        }
+        try testing.expect(hit_err);
+        try testing.expectEqual(dr0, core.double_releases);
+        // Retry without fault must succeed cleanly via direct rollback with 0 copy_into even if a prior fault nulled ssm_state.
+        try mlx.check(mlx.mlx_synchronize(s));
+        core.resetKernelProfile();
+        try ssm_cache.ssmRollbackFromCapture(&ssm_dir, 1, @intCast(seq_v), s);
+        try mlx.check(mlx.mlx_synchronize(s));
+        try testing.expectEqual(@as(u64, 0), countCopyInto());
+        ssm_cache.ssmFreeSpecCapture(&ssm_dir);
+
+        xfm.spec_capture_ssm = false;
+        for (0..2) |tok| {
             const t_c: c_int = @intCast(tok);
             var q1 = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(q1);
