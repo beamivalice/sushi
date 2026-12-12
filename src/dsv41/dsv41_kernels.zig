@@ -232,10 +232,15 @@ pub fn moeCombine(sc: *Scope, dn: A, inv: A, sh: A, k: usize) !A {
 
 // ── router, top-k, dense f32 ─────────────────────────────────────────────
 
-/// Router logits `[L, E]` in f32 from rows `x`: one simdgroup an expert, up to 8 rows per weight walk.
+/// Router logits `[L, E]` in f32 from rows `x`: one threadgroup an expert; its `SGS` simdgroups split
+/// the K range (`D=5120` needs 5 vector steps per lane at `SGS=4`, not 20), each simdgroup reduces its
+/// partials with `simd_sum`, and one thread writes the 4-way threadgroup sum per row (up to 8 rows per
+/// threadgroup, walked once per weight row). The threadgroup count is `E` (384 for the router), filling
+/// a 64-core GPU at ~6 threadgroups per core with 128 B of threadgroup SRAM.
 pub const GATE_SOURCE =
     \\const uint lane = thread_index_in_simdgroup;
-    \\const int e = threadgroup_position_in_grid.x * SGS + simdgroup_index_in_threadgroup;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const int e = int(threadgroup_position_in_grid.x);
     \\const int l0 = int(threadgroup_position_in_grid.y) * 8;
     \\const int L = x_shape[0], E = w_shape[0], D = w_shape[1];
     \\if (e >= E || l0 >= L) return;
@@ -243,10 +248,12 @@ pub const GATE_SOURCE =
     \\using XElem = metal::remove_const_t<metal::remove_addrspace_t<metal::remove_reference_t<decltype(x[0])>>>;
     \\using WElem = metal::remove_const_t<metal::remove_addrspace_t<metal::remove_reference_t<decltype(w[0])>>>;
     \\const device WElem* wr = w + size_t(e) * D;
+    \\const int k0 = int(sg) * 256;
+    \\threadgroup float t_part[4][8];
     \\if (nr == 1) {
     \\  const device XElem* xr = x + size_t(l0) * D;
     \\  float acc = 0.0f;
-    \\  for (int k = int(lane) * 8; k < D; k += 256) {
+    \\  for (int k = k0 + int(lane) * 8; k < D; k += SGS * 256) {
     \\    const metal::vec<XElem, 4> x0 = *(const device metal::vec<XElem, 4>*)(xr + k);
     \\    const metal::vec<XElem, 4> x1 = *(const device metal::vec<XElem, 4>*)(xr + k + 4);
     \\    const metal::vec<WElem, 4> w0 = *(const device metal::vec<WElem, 4>*)(wr + k);
@@ -261,11 +268,13 @@ pub const GATE_SOURCE =
     \\    acc += float(x1.w) * float(w1.w);
     \\  }
     \\  acc = metal::simd_sum(acc);
-    \\  if (lane == 0u) logits[size_t(l0) * E + e] = acc;
+    \\  if (lane == 0u) t_part[sg][0] = acc;
+    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  if (sg == 0u && lane == 0u) logits[size_t(l0) * E + e] = t_part[0][0] + t_part[1][0] + t_part[2][0] + t_part[3][0];
     \\  return;
     \\}
     \\float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
-    \\for (int k = int(lane) * 8; k < D; k += 256) {
+    \\for (int k = k0 + int(lane) * 8; k < D; k += SGS * 256) {
     \\  const metal::vec<WElem, 4> w0 = *(const device metal::vec<WElem, 4>*)(wr + k);
     \\  const metal::vec<WElem, 4> w1 = *(const device metal::vec<WElem, 4>*)(wr + k + 4);
     \\  const float fw0x = float(w0.x), fw0y = float(w0.y), fw0z = float(w0.z), fw0w = float(w0.w);
@@ -319,14 +328,25 @@ pub const GATE_SOURCE =
     \\    a7 += float(x1.x) * fw1x; a7 += float(x1.y) * fw1y; a7 += float(x1.z) * fw1z; a7 += float(x1.w) * fw1w;
     \\  }
     \\}
-    \\if (nr > 0) { const float v = metal::simd_sum(a0); if (lane == 0u) logits[size_t(l0) * E + e] = v; }
-    \\if (nr > 1) { const float v = metal::simd_sum(a1); if (lane == 0u) logits[size_t(l0 + 1) * E + e] = v; }
-    \\if (nr > 2) { const float v = metal::simd_sum(a2); if (lane == 0u) logits[size_t(l0 + 2) * E + e] = v; }
-    \\if (nr > 3) { const float v = metal::simd_sum(a3); if (lane == 0u) logits[size_t(l0 + 3) * E + e] = v; }
-    \\if (nr > 4) { const float v = metal::simd_sum(a4); if (lane == 0u) logits[size_t(l0 + 4) * E + e] = v; }
-    \\if (nr > 5) { const float v = metal::simd_sum(a5); if (lane == 0u) logits[size_t(l0 + 5) * E + e] = v; }
-    \\if (nr > 6) { const float v = metal::simd_sum(a6); if (lane == 0u) logits[size_t(l0 + 6) * E + e] = v; }
-    \\if (nr > 7) { const float v = metal::simd_sum(a7); if (lane == 0u) logits[size_t(l0 + 7) * E + e] = v; }
+    \\if (nr > 0) { const float v = metal::simd_sum(a0); if (lane == 0u) t_part[sg][0] = v; }
+    \\if (nr > 1) { const float v = metal::simd_sum(a1); if (lane == 0u) t_part[sg][1] = v; }
+    \\if (nr > 2) { const float v = metal::simd_sum(a2); if (lane == 0u) t_part[sg][2] = v; }
+    \\if (nr > 3) { const float v = metal::simd_sum(a3); if (lane == 0u) t_part[sg][3] = v; }
+    \\if (nr > 4) { const float v = metal::simd_sum(a4); if (lane == 0u) t_part[sg][4] = v; }
+    \\if (nr > 5) { const float v = metal::simd_sum(a5); if (lane == 0u) t_part[sg][5] = v; }
+    \\if (nr > 6) { const float v = metal::simd_sum(a6); if (lane == 0u) t_part[sg][6] = v; }
+    \\if (nr > 7) { const float v = metal::simd_sum(a7); if (lane == 0u) t_part[sg][7] = v; }
+    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\if (sg == 0u && lane == 0u) {
+    \\  if (nr > 0) logits[size_t(l0) * E + e] = t_part[0][0] + t_part[1][0] + t_part[2][0] + t_part[3][0];
+    \\  if (nr > 1) logits[size_t(l0 + 1) * E + e] = t_part[0][1] + t_part[1][1] + t_part[2][1] + t_part[3][1];
+    \\  if (nr > 2) logits[size_t(l0 + 2) * E + e] = t_part[0][2] + t_part[1][2] + t_part[2][2] + t_part[3][2];
+    \\  if (nr > 3) logits[size_t(l0 + 3) * E + e] = t_part[0][3] + t_part[1][3] + t_part[2][3] + t_part[3][3];
+    \\  if (nr > 4) logits[size_t(l0 + 4) * E + e] = t_part[0][4] + t_part[1][4] + t_part[2][4] + t_part[3][4];
+    \\  if (nr > 5) logits[size_t(l0 + 5) * E + e] = t_part[0][5] + t_part[1][5] + t_part[2][5] + t_part[3][5];
+    \\  if (nr > 6) logits[size_t(l0 + 6) * E + e] = t_part[0][6] + t_part[1][6] + t_part[2][6] + t_part[3][6];
+    \\  if (nr > 7) logits[size_t(l0 + 7) * E + e] = t_part[0][7] + t_part[1][7] + t_part[2][7] + t_part[3][7];
+    \\}
 ;
 
 /// One row a threadgroup, one expert a thread: sqrt-softplus scores, the bias-picked top K (lowest index on ties),
@@ -617,15 +637,19 @@ var route_split_def = Def{ .name = "dsv41_route_split", .ins = &.{ "logits", "bi
 var route_split_slots_def = Def{ .name = "dsv41_route_split_slots", .ins = &.{ "logits", "bias", "scal", "z", "eps", "map" }, .outs = &.{ "idx", "wts", "pre", "post", "comb", "local" }, .source = ROUTE_SPLIT_SLOTS_SOURCE };
 var dense_f32x_def = Def{ .name = "dsv41_dense_f32x", .ins = &.{ "x", "w" }, .outs = &.{"out"}, .source = DENSE_F32X_SOURCE, .header = VEC_LOAD_HEADER };
 
+/// Simdgroups per gate threadgroup: the K-split inside one expert's dot (`SGS` at launch). One expert
+/// per threadgroup at `E` threadgroups keeps a 64-core GPU busy where 4 experts per threadgroup
+/// (`E / 4` threadgroups) starved it.
 const gate_sgs = 4;
 const dense_f32x_rps = 4;
 
-/// `x` `[L, D]` times the router rows `w` `[E, D]` in f32 (`D` a multiple of 8).
+/// `x` `[L, D]` times the router rows `w` `[E, D]` in f32 (`D` a multiple of 8): one threadgroup per
+/// expert, `gate_sgs` simdgroups splitting K, up to 8 rows per weight walk.
 pub fn gateLogits(sc: *Scope, x: A, w: A) !A {
     const L = dim(x, 0);
     const E = dim(w, 0);
     var o: [1]A = undefined;
-    try launch(sc, &gate_def, &.{ x, w }, &.{.{ .shape = &.{ ci(L), ci(E) }, .dt = .float32 }}, .{ (E + gate_sgs - 1) / gate_sgs * 32, gate_sgs * ((L + 7) / 8), 1 }, .{ 32, gate_sgs, 1 }, &.{.{ .name = "SGS", .v = gate_sgs }}, &.{}, &o);
+    try launch(sc, &gate_def, &.{ x, w }, &.{.{ .shape = &.{ ci(L), ci(E) }, .dt = .float32 }}, .{ E * 32, gate_sgs * ((L + 7) / 8), 1 }, .{ 32, gate_sgs, 1 }, &.{.{ .name = "SGS", .v = gate_sgs }}, &.{}, &o);
     return o[0];
 }
 
