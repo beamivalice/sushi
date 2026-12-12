@@ -899,6 +899,9 @@ A complete warm leaves two files in `~/.sushi/cache/pipelines/<scope>-<build>/`:
 - **DeepSeek D97 across pipeline builds.** The plan uses the same scope and load facts, with a separate build
   digest covering host engine and arch sources (including dispatch wrappers), build knobs, schema, GPU profile,
   RAM, OS product version and build, and pack layout (config, index, shard sizes, metadata and tensor headers).
+  The host digest skips standalone Metal and multiline Metal runs in four audited EXL3 modules.
+  A change to the surrounding Zig restores full-file hashing until the compacted SHA-256 in
+  `build/engine_digest.zig` is re-audited. The pipeline digest always includes the original shader bytes.
   Unknown GPU architecture, core count, RAM or OS version disables plan reuse. Keep all buffer sizing in the
   hashed host code. Include shader probe results that change allocations in the envelope key and warm marker.
   DeepSeek distinguishes the HC expand chain, TF32 fusion and FP32 fusion even outside tensor parallelism.
