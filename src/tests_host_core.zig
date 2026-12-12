@@ -99,4 +99,7 @@ test {
     _ = @import("tp/jaccl_test.zig");
     _ = @import("tp/slice_plan.zig");
     _ = @import("tp/rpc.zig");
+    _ = @import("litegpu/canary.zig");
+    _ = @import("litegpu/math.zig");
+    _ = @import("litegpu/cli.zig");
 }
