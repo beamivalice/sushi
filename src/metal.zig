@@ -1937,21 +1937,30 @@ pub const Recorder = struct {
         r.trySetBytes(data, index) catch @panic("metal: buffer slot index out of range");
     }
 
+    // Grow the list once per snapshot. Only active slots are initialized.
+    inline fn snapshot(comptime T: type, dst: *std.ArrayList(T), src: *const [slots]T, mask: u32) [2]u32 {
+        const start: u32 = @intCast(dst.items.len);
+        if (mask == 0) return .{ start, start };
+        const out = dst.addManyAsSlice(std.heap.c_allocator, @popCount(mask)) catch
+            @panic("engine: out of memory recording a pass");
+        // Buffers commonly occupy slots 0..N before the inline constants.
+        if (T == Bind and mask & (mask +% 1) == 0) {
+            @memcpy(out, src[0..out.len]);
+        } else {
+            var remaining = mask;
+            for (out) |*entry| {
+                entry.* = src[@ctz(remaining)];
+                remaining &= remaining - 1;
+            }
+        }
+        return .{ start, @intCast(dst.items.len) };
+    }
+
     fn record(r: *Recorder, grid: Size, group: Size, groups: bool) void {
         const a = std.heap.c_allocator;
-        const b0: u32 = @intCast(r.binds.items.len);
-        const y0: u32 = @intCast(r.byte_recs.items.len);
-        var m = r.buf_set;
-        if (m != 0) {
-            r.binds.ensureUnusedCapacity(a, @popCount(m)) catch @panic("engine: out of memory recording a pass");
-            while (m != 0) : (m &= m - 1) r.binds.appendAssumeCapacity(r.buf[@ctz(m)]);
-        }
-        m = r.bytes_set;
-        if (m != 0) {
-            r.byte_recs.ensureUnusedCapacity(a, @popCount(m)) catch @panic("engine: out of memory recording a pass");
-            while (m != 0) : (m &= m - 1) r.byte_recs.appendAssumeCapacity(r.bytes_at[@ctz(m)]);
-        }
-        r.cmds.append(a, .{ .pipe = r.pipe, .pso_id = r.pipe_pso_id, .binds = .{ b0, @intCast(r.binds.items.len) }, .bytes = .{ y0, @intCast(r.byte_recs.items.len) }, .grid = grid, .group = group, .groups = groups, .level = r.next_level }) catch
+        const binds = snapshot(Bind, &r.binds, &r.buf, r.buf_set);
+        const bytes = snapshot(Bytes, &r.byte_recs, &r.bytes_at, r.bytes_set);
+        r.cmds.append(a, .{ .pipe = r.pipe, .pso_id = r.pipe_pso_id, .binds = binds, .bytes = bytes, .grid = grid, .group = group, .groups = groups, .level = r.next_level }) catch
             @panic("engine: out of memory recording a pass");
     }
 
@@ -2894,6 +2903,31 @@ test "a binary archive serializes compiled GPU pipelines and serves them with fa
     try t.expect(p2.max_threads > 0);
     // A function not added to the archive fails when fail_on_miss is enforced.
     try t.expectError(error.MetalCompile, dev.pipelineFromArchive(reader, lib, "rms_loopedfloat16", &.{}, &.{}, true));
+}
+
+test "metal recorder snapshots dense and sparse bindings across slot replacement" {
+    const t = std.testing;
+    const a = std.heap.c_allocator;
+    var r: Recorder = .{};
+    defer r.cmds.deinit(a);
+    defer r.binds.deinit(a);
+    defer r.byte_recs.deinit(a);
+    defer r.arena.deinit(a);
+
+    for (0..4) |i| try r.trySetBuffer(null, 16 * i, i);
+    r.record(.{ .x = 1 }, .{ .x = 1 }, false);
+    try r.trySetBytes(&.{42}, 1);
+    try r.trySetBuffer(null, 512, Recorder.slots - 1);
+    r.record(.{ .x = 2 }, .{ .x = 1 }, true);
+
+    try t.expectEqual([2]u32{ 0, 4 }, r.cmds.items[0].binds);
+    try t.expectEqual([2]u32{ 4, 8 }, r.cmds.items[1].binds);
+    try t.expectEqual([2]u32{ 0, 0 }, r.cmds.items[0].bytes);
+    try t.expectEqual([2]u32{ 0, 1 }, r.cmds.items[1].bytes);
+    for (r.binds.items, [_]u8{ 0, 1, 2, 3, 0, 2, 3, Recorder.slots - 1 }) |b, idx|
+        try t.expectEqual(idx, b.index);
+    try t.expectEqual(16, r.binds.items[1].offset);
+    try t.expectEqual(1, r.byte_recs.items[0].index);
 }
 
 test "Recorder rejects buffer and bytes indices at or past max_buffer_slots without OOB or shift UB" {
