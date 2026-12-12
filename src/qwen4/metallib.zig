@@ -529,6 +529,7 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "conv_out", .ty = par("T") },
             .{ .name = "state_out", .ty = par("StT") },
             .{ .name = "conv_in", .ty = par("T") },
+            .{ .name = "ab_out", .ty = par("T") },
         },
         .params = &.{
             .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },

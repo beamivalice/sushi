@@ -3611,6 +3611,20 @@ fn storeSpecStateSeq(ssm: *SSMCacheEntry, next: *mlx.mlx_array, s: mlx.mlx_strea
     }
 }
 
+fn holdSpecReplayDirect(ssm: *SSMCacheEntry, geo: gdn_decode.Geometry, inputs: gdn_decode.Inputs, packed_ab_view: mlx.mlx_array) !void {
+    if (ssm.spec_state_seq.ctx != null) _ = mlx.mlx_array_free(ssm.spec_state_seq);
+    ssm.spec_state_seq = .{ .ctx = null };
+    ssm.spec_replay.deinit();
+    var fixed_inputs = inputs;
+    fixed_inputs.a = packed_ab_view;
+    fixed_inputs.b = packed_ab_view;
+    const pre_state = ssm.ssm_state;
+    ssm.ssm_state = .{ .ctx = null };
+    // Borrows `packed_ab_view`: `hold` array_sets its own reference, and the caller's `defer f.deinit()`
+    // owns the single free on both success and error (no double-free on fault).
+    try gdn_decode.replaySlot(&ssm.spec_replay).hold(pre_state, geo, fixed_inputs);
+}
+
 fn holdSpecReplay(ssm: *SSMCacheEntry, geo: gdn_decode.Geometry, inputs: gdn_decode.Inputs, ab_packed: bool, s: mlx.mlx_stream) !void {
     if (ssm.spec_state_seq.ctx != null) _ = mlx.mlx_array_free(ssm.spec_state_seq);
     ssm.spec_state_seq = .{ .ctx = null };
@@ -3838,16 +3852,31 @@ fn tryGdnDecodeRecur(
     if (capture and dims.seq_len >= 2 and gdnDecodeFusedEnabled()) {
         const ci_elems: usize = @as(usize, @intCast(3 + dims.seq_len)) * @as(usize, @intCast(dims.conv_dim));
         const direct_ci = pickDirectSingleSlot(ssm.spec_conv_fixed, &.{ inputs.conv_state, inputs.qkv }, ci_elems, .bfloat16, self.s);
+        // The nocap kernel stashes the packed a/b verbatim into `ab_out` this dispatch, so
+        // spec-replay capture views the ring directly instead of a per-layer copy_into.
+        // No slot / not packed / aliasing a live input -> null here, and holdSpecReplay's
+        // storeFixed below keeps the exact fallback.
+        const direct_ab = if (proj.ab_packed)
+            pickDirectSingleSlot(ssm.spec_ab_fixed, &.{ inputs.a, inputs.b }, @as(usize, @intCast(dims.seq_len)) * 2 * @as(usize, @intCast(dims.num_v_heads)), .bfloat16, self.s)
+        else
+            null;
         const dsts = gdn_decode.DirectDsts{
             .conv_out = if (direct_conv) |d| d.owner else null,
             .ssm_out = if (direct_ssm) |d| d.owner else null,
             .conv_in = direct_ci,
+            .ab_out = direct_ab,
         };
         if (try gdn_decode.stepFoldNocapInto(geo, dims.seq_len, inputs, proj.z, la.norm_w, eps, !cfg.kda_sigmoid_out_gate, dsts, self.s)) |result| {
             var f = result;
             defer f.deinit();
             try commitSpecConvInput(ssm, &f.conv_input, direct_ci, self.s);
-            try holdSpecReplay(ssm, geo, inputs, proj.ab_packed, self.s);
+            if (direct_ab != null and f.ab_out.ctx != null) {
+                // `hold` array_sets the view, and `defer f.deinit()` frees our handle on both
+                // success and error; the kernel write is already queued ahead of any replay read.
+                try holdSpecReplayDirect(ssm, geo, inputs, f.ab_out);
+            } else {
+                try holdSpecReplay(ssm, geo, inputs, proj.ab_packed, self.s);
+            }
             try commitConvState(ssm, &f.conv_state, direct_conv, self.s);
             try commitSsmState(ssm, &f.ssm_state, direct_ssm, false, self.s);
             gdn_verify_recur_engaged = true;
@@ -6504,5 +6533,255 @@ test "qwen4_gdn: getGdnIntScalar enters Cooler stream under planActive without l
         errdefer core.abortNarrow();
         try prepareSharedConstants(&xfm);
         try core.endNarrow();
+    }
+}
+
+test "GDN packed-ab direct_ab ring: hv=32 zero copy_into, 2-round rollback parity, non-sole safety, fault safety" {
+    try mlx.requireGpu();
+    const core = @import("../tensor/core.zig");
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    const hk: c_int = 16;
+    const hv: c_int = 32;
+    const dk: c_int = 128;
+    const dv: c_int = 128;
+    const key_dim: c_int = hk * dk;
+    const value_dim: c_int = hv * dv;
+    const c_dim: c_int = key_dim * 2 + value_dim;
+    const conv_elems: c_int = 3 * c_dim;
+    const ssm_elems: c_int = hv * dv * dk;
+    const seq_v: c_int = 4;
+
+    var xfm: Trunk = undefined;
+    xfm.allocator = testing.allocator;
+    xfm.s = s;
+    xfm.spec_capture_ssm = true;
+    xfm.config = std.mem.zeroes(model.ModelConfig);
+    xfm.config.rms_norm_eps = 1e-6;
+    xfm.config.kda_vector_gate = false;
+    xfm.config.kda_sigmoid_out_gate = false;
+    xfm.config.gdn_state_f32 = true;
+    xfm.arch_state = .{};
+    defer if (xfm.arch_state.qwen4.gdn_eps) |e| {
+        _ = mlx.mlx_array_free(e);
+    };
+
+    var prng = std.Random.DefaultPrng.init(0xAB32_0004);
+    const rnd = prng.random();
+    const q_scale = try bf16Scalar(1.0 / 128.0, s);
+    defer _ = mlx.mlx_array_free(q_scale);
+    const k_scale = try bf16Scalar(@sqrt(1.0 / 128.0), s);
+    defer _ = mlx.mlx_array_free(k_scale);
+
+    var la: LinearAttnWeights = undefined;
+    const a_log_bf = try attn256RandBf16(rnd, &.{hv}, s);
+    defer _ = mlx.mlx_array_free(a_log_bf);
+    la.A_log = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(la.A_log);
+    try mlx.check(mlx.mlx_astype(&la.A_log, a_log_bf, .float32, s));
+    la.dt_bias = try attn256RandBf16(rnd, &.{hv}, s);
+    defer _ = mlx.mlx_array_free(la.dt_bias);
+    la.conv1d_w = try attn256RandBf16(rnd, &.{ c_dim, 4, 1 }, s);
+    defer _ = mlx.mlx_array_free(la.conv1d_w);
+    la.norm_w = try attn256RandBf16(rnd, &.{dv}, s);
+    defer _ = mlx.mlx_array_free(la.norm_w);
+
+    const init_conv = try attn256RandBf16(rnd, &.{ 1, 3, c_dim }, s);
+    defer _ = mlx.mlx_array_free(init_conv);
+    const init_ssm_bf = try attn256RandBf16(rnd, &.{ 1, hv, dv, dk }, s);
+    defer _ = mlx.mlx_array_free(init_ssm_bf);
+    var init_ssm = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(init_ssm);
+    try mlx.check(mlx.mlx_astype(&init_ssm, init_ssm_bf, .float32, s));
+
+    const countCopyInto = struct {
+        fn f() u64 {
+            var total: u64 = 0;
+            for (core.kernelProfile()) |k| {
+                if (std.mem.indexOf(u8, k.name, "sushi_ops_copy_into_") != null) total += k.dispatches;
+            }
+            return total;
+        }
+    }.f;
+
+    var ssm_dir: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
+    defer {
+        if (ssm_dir.conv_state.ctx != null) _ = mlx.mlx_array_free(ssm_dir.conv_state);
+        if (ssm_dir.ssm_state.ctx != null) _ = mlx.mlx_array_free(ssm_dir.ssm_state);
+        ssm_cache.ssmFreeSpecCapture(&ssm_dir);
+        ssm_cache.ssmFreeFixed(&ssm_dir);
+    }
+    try fixed_ring.ensureSlice(&ssm_dir.conv_fixed, conv_elems, .bfloat16, s);
+    try fixed_ring.ensureSlice(&ssm_dir.ssm_fixed, ssm_elems, .float32, s);
+    try fixed_ring.ensureCap(&ssm_dir.spec_conv_fixed, (3 + seq_v) * c_dim, .bfloat16, s);
+    try fixed_ring.ensureCap(&ssm_dir.spec_ab_fixed, seq_v * 2 * hv, .bfloat16, s);
+    ssm_dir.conv_state = try fixed_ring.storeFixedPair(&ssm_dir.conv_fixed, &ssm_dir.conv_turn, init_conv, conv_elems, s);
+    ssm_dir.ssm_state = try fixed_ring.storeFixedPair(&ssm_dir.ssm_fixed, &ssm_dir.ssm_turn, init_ssm, ssm_elems, s);
+
+    var ssm_ref: SSMCacheEntry = .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = true };
+    defer {
+        if (ssm_ref.conv_state.ctx != null) _ = mlx.mlx_array_free(ssm_ref.conv_state);
+        if (ssm_ref.ssm_state.ctx != null) _ = mlx.mlx_array_free(ssm_ref.ssm_state);
+        ssm_cache.ssmFreeSpecCapture(&ssm_ref);
+    }
+    try mlx.check(mlx.mlx_array_set(&ssm_ref.conv_state, init_conv));
+    try mlx.check(mlx.mlx_array_set(&ssm_ref.ssm_state, init_ssm));
+
+    const dims1 = GdnStageDims{
+        .num_k_heads = hk,
+        .num_v_heads = hv,
+        .dk = dk,
+        .dv = dv,
+        .key_dim = key_dim,
+        .value_dim = value_dim,
+        .conv_dim = c_dim,
+        .kernel = 4,
+        .batch = 1,
+        .seq_len = 1,
+        .is_prefill = false,
+        .skip_output = true,
+    };
+    var dims_v = dims1;
+    dims_v.seq_len = seq_v;
+
+    // Warm nocap kernel probe outside profile window.
+    {
+        const qw = try attn256RandBf16(rnd, &.{ 1, seq_v, c_dim }, s);
+        defer _ = mlx.mlx_array_free(qw);
+        const zw = try attn256RandBf16(rnd, &.{ 1, seq_v, value_dim }, s);
+        defer _ = mlx.mlx_array_free(zw);
+        const abw = try attn256RandBf16(rnd, &.{ 1, seq_v, 2 * hv }, s);
+        defer _ = mlx.mlx_array_free(abw);
+        var warm: SSMCacheEntry = .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = true };
+        defer {
+            if (warm.conv_state.ctx != null) _ = mlx.mlx_array_free(warm.conv_state);
+            if (warm.ssm_state.ctx != null) _ = mlx.mlx_array_free(warm.ssm_state);
+            ssm_cache.ssmFreeSpecCapture(&warm);
+        }
+        try mlx.check(mlx.mlx_array_set(&warm.conv_state, init_conv));
+        try mlx.check(mlx.mlx_array_set(&warm.ssm_state, init_ssm));
+        const pw = GdnProjected{ .qkv = qw, .z = zw, .a = abw, .b = abw, .ab_packed = true };
+        const yw = (try tryGdnDecodeRecur(&xfm, &la, &warm, dims_v, &pw, q_scale, k_scale)) orelse return error.TestUnexpectedResult;
+        _ = mlx.mlx_array_free(yw);
+    }
+
+    const old_prof = core.kernel_prof_hook;
+    core.kernel_prof_hook = true;
+    defer core.kernel_prof_hook = old_prof;
+
+    // 2 consecutive verify rounds (accepted = 0, then accepted = 2) with sentinel-poisoned spec_ab_fixed.
+    const sent_val = try mlx.newFloat(-7.5);
+    defer _ = mlx.mlx_array_free(sent_val);
+    var sent_ab = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sent_ab);
+    try mlx.check(mlx.mlx_full(&sent_ab, &.{ seq_v * 2 * hv, 1 }, 2, sent_val, .bfloat16, s));
+
+    const accepts = [_]u32{ 0, 2 };
+    for (accepts) |acc| {
+        try fixed_ring.writeFixed(&ssm_dir.spec_ab_fixed, sent_ab, &.{ seq_v * 2 * hv, 1 }, s);
+        const qkv_v = try attn256RandBf16(rnd, &.{ 1, seq_v, c_dim }, s);
+        defer _ = mlx.mlx_array_free(qkv_v);
+        const z_v = try attn256RandBf16(rnd, &.{ 1, seq_v, value_dim }, s);
+        defer _ = mlx.mlx_array_free(z_v);
+        const ab_v = try attn256RandBf16(rnd, &.{ 1, seq_v, 2 * hv }, s);
+        defer _ = mlx.mlx_array_free(ab_v);
+        const proj_v = GdnProjected{ .qkv = qkv_v, .z = z_v, .a = ab_v, .b = ab_v, .ab_packed = true };
+
+        try mlx.check(mlx.mlx_synchronize(s));
+        core.resetKernelProfile();
+        xfm.spec_capture_ssm = true;
+        const y_v = (try tryGdnDecodeRecur(&xfm, &la, &ssm_dir, dims_v, &proj_v, q_scale, k_scale)) orelse return error.TestUnexpectedResult;
+        defer _ = mlx.mlx_array_free(y_v);
+        try mlx.check(mlx.mlx_synchronize(s));
+        try testing.expectEqual(@as(u64, 0), countCopyInto());
+        const rep = gdn_decode.replaySlot(&ssm_dir.spec_replay);
+        try testing.expectEqual(mlx.engine.storeKey(ssm_dir.spec_ab_fixed.?), mlx.engine.storeKey(rep.a));
+
+        // Rollback after `acc` accepted drafts (`acc + 1` tokens kept) must match `acc + 1` serial steps bit-for-bit.
+        try ssm_cache.ssmRollbackFromCapture(&ssm_dir, acc, @intCast(seq_v), s);
+        ssm_cache.ssmFreeSpecCapture(&ssm_dir);
+
+        xfm.spec_capture_ssm = false;
+        for (0..acc + 1) |tok| {
+            const t_c: c_int = @intCast(tok);
+            var q1 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q1);
+            var z1 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(z1);
+            var ab1 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ab1);
+            try mlx.check(mlx.mlx_slice(&q1, qkv_v, &.{ 0, t_c, 0 }, 3, &.{ 1, t_c + 1, c_dim }, 3, &.{ 1, 1, 1 }, 3, s));
+            try mlx.check(mlx.mlx_slice(&z1, z_v, &.{ 0, t_c, 0 }, 3, &.{ 1, t_c + 1, value_dim }, 3, &.{ 1, 1, 1 }, 3, s));
+            try mlx.check(mlx.mlx_slice(&ab1, ab_v, &.{ 0, t_c, 0 }, 3, &.{ 1, t_c + 1, 2 * hv }, 3, &.{ 1, 1, 1 }, 3, s));
+            const p1 = GdnProjected{ .qkv = q1, .z = z1, .a = ab1, .b = ab1, .ab_packed = true };
+            const yr = (try tryGdnDecodeRecur(&xfm, &la, &ssm_ref, dims1, &p1, q_scale, k_scale)) orelse return error.TestUnexpectedResult;
+            _ = mlx.mlx_array_free(yr);
+        }
+        try testing.expect(try test_support.qsaArraysAllEqual(ssm_ref.conv_state, ssm_dir.conv_state, s));
+        try testing.expect(try test_support.qsaArraysAllEqual(ssm_ref.ssm_state, ssm_dir.ssm_state, s));
+    }
+
+    // Non-sole snapshot safety: holding an external view on spec_ab_fixed prevents direct_ab overwrite.
+    {
+        try fixed_ring.writeFixed(&ssm_dir.spec_ab_fixed, sent_ab, &.{ seq_v * 2 * hv, 1 }, s);
+        var ext_view = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ext_view);
+        try mlx.check(mlx.mlx_array_set(&ext_view, ssm_dir.spec_ab_fixed.?));
+
+        const qkv_v = try attn256RandBf16(rnd, &.{ 1, seq_v, c_dim }, s);
+        defer _ = mlx.mlx_array_free(qkv_v);
+        const z_v = try attn256RandBf16(rnd, &.{ 1, seq_v, value_dim }, s);
+        defer _ = mlx.mlx_array_free(z_v);
+        const ab_v = try attn256RandBf16(rnd, &.{ 1, seq_v, 2 * hv }, s);
+        defer _ = mlx.mlx_array_free(ab_v);
+        const proj_v = GdnProjected{ .qkv = qkv_v, .z = z_v, .a = ab_v, .b = ab_v, .ab_packed = true };
+
+        xfm.spec_capture_ssm = true;
+        const y_v = (try tryGdnDecodeRecur(&xfm, &la, &ssm_dir, dims_v, &proj_v, q_scale, k_scale)) orelse return error.TestUnexpectedResult;
+        defer _ = mlx.mlx_array_free(y_v);
+        try testing.expect(try test_support.qsaArraysAllEqual(sent_ab, ext_view, s));
+        ssm_cache.ssmFreeSpecCapture(&ssm_dir);
+    }
+
+    // Ownership safety: `holdSpecReplayDirect` borrows `view` without freeing it, so caller retains
+    // its ref cleanly (no double-free in `defer f.deinit()`) and `sole` returns once both refs drop.
+    {
+        var view = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_array_set(&view, ssm_dir.spec_ab_fixed.?));
+        const qkv_v = try attn256RandBf16(rnd, &.{ 1, seq_v, c_dim }, s);
+        defer _ = mlx.mlx_array_free(qkv_v);
+        const geo = gdn_decode.Geometry{ .hk = hk, .hv = hv, .dk = dk, .dv = dv };
+        const inputs = gdn_decode.Inputs{
+            .qkv = qkv_v,
+            .a = view,
+            .b = view,
+            .conv_state = ssm_dir.conv_state,
+            .ssm_state = ssm_dir.ssm_state,
+            .conv_w = la.conv1d_w,
+            .A_log = la.A_log,
+            .dt_bias = la.dt_bias,
+            .q_scale = q_scale,
+            .k_scale = k_scale,
+            .gate_dtype = .bfloat16,
+        };
+        var saved_ssm = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_array_set(&saved_ssm, ssm_dir.ssm_state));
+        defer if (ssm_dir.ssm_state.ctx == null) {
+            ssm_dir.ssm_state = saved_ssm;
+        } else {
+            _ = mlx.mlx_array_free(saved_ssm);
+        };
+        try holdSpecReplayDirect(&ssm_dir, geo, inputs, view);
+        ssm_cache.ssmFreeSpecCapture(&ssm_dir);
+        // Caller's `view` must still be live (not freed by `holdSpecReplayDirect`).
+        try testing.expect(!(try mlx.engine.sole(ssm_dir.spec_ab_fixed.?)));
+        try testing.expect(try test_support.qsaArraysAllEqual(ssm_dir.spec_ab_fixed.?, view, s));
+        _ = mlx.mlx_array_free(view);
+        try testing.expect(try mlx.engine.sole(ssm_dir.spec_ab_fixed.?));
     }
 }

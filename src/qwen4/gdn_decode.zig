@@ -449,6 +449,15 @@ const K1S_SETUP_PRE_CT =
 
 // Multi-token verify recurrence with norm-gate and conv_in folded, WITHOUT writing per-step state_seq.
 // Partial-accept rollback replays from pre-verify state + conv_in + a/b (`replayState`).
+// The packed a/b is stashed into `ab_out` in the same dispatch (see K1S_FOLD_NOCAP_AB),
+// so capture needs no separate copy_into.
+const K1S_FOLD_NOCAP_AB =
+    \\  if (part == 0 && hv == 0 && a_in_shape[2] == 2 * HV) {
+    \\    const uint tid = thread_position_in_threadgroup.x;
+    \\    const uint nab = metal::min(uint(TL) * 2 * HV, uint(a_in_shape[0]) * uint(a_in_shape[1]) * uint(a_in_shape[2]));
+    \\    for (uint i = tid; i < nab; i += NT) ab_out[i] = a_in[i];
+    \\  }
+;
 pub const K1S_FOLD_NOCAP_SOURCE =
     K1S_SETUP_PRE_CT ++ "\n" ++ K1S_FOLD_TG ++ "\n" ++ K1S_SETUP_POST ++ "\n" ++
     \\if (TL <= K1S_CAP) {
@@ -456,7 +465,7 @@ pub const K1S_FOLD_NOCAP_SOURCE =
     \\  const int tc = TL;
 ++ "\n" ++ K1S_STEP_BODY ++ "\n" ++
     \\      if (lane == 0) ys[lt][dv] = float(static_cast<T>(out));
-++ "\n" ++ K1S_NOCAP_STORE ++ "\n" ++ K1S_STATE_STORE ++ "\n" ++ K1S_FOLD_CONV_IN ++ "\n" ++ K1S_FOLD_GATE ++ "\n" ++
+++ "\n" ++ K1S_NOCAP_STORE ++ "\n" ++ K1S_STATE_STORE ++ "\n" ++ K1S_FOLD_CONV_IN ++ "\n" ++ K1S_FOLD_GATE ++ "\n" ++ K1S_FOLD_NOCAP_AB ++ "\n" ++
     \\} else {
     \\  for (int t0 = 0; t0 < TL; t0 += K1S_CAP) {
     \\    if (t0 > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -465,7 +474,7 @@ pub const K1S_FOLD_NOCAP_SOURCE =
     \\      if (lane == 0) ys[lt][dv] = float(static_cast<T>(out));
 ++ "\n" ++ K1S_NOCAP_STORE ++ "\n" ++
     \\    if (t0 + K1S_CAP >= TL) {
-++ "\n" ++ K1S_STATE_STORE ++ "\n" ++ K1S_FOLD_CONV_IN ++ "\n" ++
+++ "\n" ++ K1S_STATE_STORE ++ "\n" ++ K1S_FOLD_CONV_IN ++ "\n" ++ K1S_FOLD_NOCAP_AB ++ "\n" ++
     \\    }
 ++ "\n" ++ K1S_FOLD_GATE ++ "\n" ++
     \\  }
@@ -647,9 +656,12 @@ pub const DirectDsts = struct {
     ssm_out: ?mlx.mlx_array = null,
     conv_in: ?mlx.mlx_array = null,
     state_seq: ?mlx.mlx_array = null,
+    /// Packed a/b stash for `stepFoldNocapInto` only: receives `inputs.a` (`[1, t_len, 2*hv]`)
+    /// verbatim in the same dispatch, so spec-replay capture needs no separate copy_into.
+    ab_out: ?mlx.mlx_array = null,
 
     pub fn any(self: DirectDsts) bool {
-        return self.conv_out != null or self.ssm_out != null or self.conv_in != null or self.state_seq != null;
+        return self.conv_out != null or self.ssm_out != null or self.conv_in != null or self.state_seq != null or self.ab_out != null;
     }
 };
 
@@ -1060,7 +1072,7 @@ pub fn stepFoldInto(g: Geometry, t_len: c_int, in: Inputs, z: mlx.mlx_array, nor
     }
     const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_array_free(iv);
-    if (dsts.any() and mlx.engine.isStream(s)) {
+    if ((dsts.conv_out != null or dsts.ssm_out != null or dsts.conv_in != null or dsts.state_seq != null) and mlx.engine.isStream(s)) {
         const c = 2 * g.hk * g.dk + g.hv * g.dv;
         var gated_arr = mlx.mlx_array_new();
         errdefer if (gated_arr.ctx != null) {
@@ -1150,9 +1162,13 @@ pub const FoldNocap = struct {
     conv_state: mlx.mlx_array,
     ssm_state: mlx.mlx_array,
     conv_input: mlx.mlx_array,
+    /// Verbatim copy of the packed `inputs.a` (`[1, t_len, 2*hv]`) the kernel stashed this
+    /// dispatch; a view of the `DirectDsts.ab_out` ring when one was given, else a fresh
+    /// buffer. Meaningful only for packed a/b inputs (split inputs copy `a` padded/truncated).
+    ab_out: mlx.mlx_array = .{ .ctx = null },
 
     pub fn deinit(self: FoldNocap) void {
-        inline for (.{ self.gated, self.conv_state, self.ssm_state, self.conv_input }) |a| {
+        inline for (.{ self.gated, self.conv_state, self.ssm_state, self.conv_input, self.ab_out }) |a| {
             if (a.ctx != null) _ = mlx.mlx_array_free(a);
         }
     }
@@ -1197,8 +1213,8 @@ fn buildFoldNocapConfig(key: FoldKey, t_len: c_int) !mlx.mlx_fast_metal_kernel_c
     const c = 2 * g.hk * g.dk + g.hv * g.dv;
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    const out_dtypes = [_]mlx.mlx_dtype{ .bfloat16, .bfloat16, key.state, .bfloat16 };
-    inline for (.{ &[_]c_int{ 1, t_len, g.hv * g.dv }, &[_]c_int{ 1, 3, c }, &[_]c_int{ 1, g.hv, g.dv, g.dk }, &[_]c_int{ 1, 3 + t_len, c } }, 0..) |shape, i|
+    const out_dtypes = [_]mlx.mlx_dtype{ .bfloat16, .bfloat16, key.state, .bfloat16, .bfloat16 };
+    inline for (.{ &[_]c_int{ 1, t_len, g.hv * g.dv }, &[_]c_int{ 1, 3, c }, &[_]c_int{ 1, g.hv, g.dv, g.dk }, &[_]c_int{ 1, 3 + t_len, c }, &[_]c_int{ 1, t_len, 2 * g.hv } }, 0..) |shape, i|
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, shape, shape.len, out_dtypes[i]));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, g.hv * key.nt, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, key.nt, 1, 1));
@@ -1362,12 +1378,14 @@ pub fn stepFoldNocap(g: Geometry, t_len: c_int, in: Inputs, z: mlx.mlx_array, no
 pub fn stepFoldNocapInto(g: Geometry, t_len: c_int, in: Inputs, z: mlx.mlx_array, norm_w: mlx.mlx_array, eps: mlx.mlx_array, swish: bool, dsts: DirectDsts, s: mlx.mlx_stream) !?FoldNocap {
     const req_nt = resolveNocapFoldNt() orelse return null;
     if (!mlx.streamIsGpu(s) or t_len < 2 or !inputsFit(g, t_len, in)) return null;
+    // `ab_out` honors only packed a/b: a split input has no packed stash to mirror.
+    const ab_packed = shapeIs(in.a, &.{ 1, t_len, 2 * g.hv }) and shapeIs(in.b, &.{ 1, t_len, 2 * g.hv });
     if (mlx.mlx_array_dtype(z) != .bfloat16 or mlx.mlx_array_dtype(norm_w) != .bfloat16 or mlx.mlx_array_dtype(eps) != .float32) return null;
     if (!shapeIs(z, &.{ 1, t_len, g.hv * g.dv }) or !shapeIs(norm_w, &.{g.dv}) or mlx.mlx_array_size(eps) != 1) return null;
     try makeReplayAhead(g, t_len, in, s);
     if (fold_nocap_kernel == null) {
         const ins = [_][*:0]const u8{ "qkv", "a_in", "b_in", "conv_state", "state_in", "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "z", "norm_w", "eps" };
-        const outs = [_][*:0]const u8{ "gated", "conv_out", "state_out", "conv_in" };
+        const outs = [_][*:0]const u8{ "gated", "conv_out", "state_out", "conv_in", "ab_out" };
         const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
         defer _ = mlx.mlx_vector_string_free(iv);
         const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
@@ -1413,7 +1431,8 @@ pub fn stepFoldNocapInto(g: Geometry, t_len: c_int, in: Inputs, z: mlx.mlx_array
     }
     const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_array_free(iv);
-    if ((dsts.conv_out != null or dsts.ssm_out != null or dsts.conv_in != null) and mlx.engine.isStream(s)) {
+    const direct_ab = if (ab_packed) dsts.ab_out else null;
+    if ((dsts.conv_out != null or dsts.ssm_out != null or dsts.conv_in != null or direct_ab != null) and mlx.engine.isStream(s)) {
         const c = 2 * g.hk * g.dk + g.hv * g.dv;
         var gated_arr = mlx.mlx_array_new();
         errdefer if (gated_arr.ctx != null) {
@@ -1444,11 +1463,20 @@ pub fn stepFoldNocapInto(g: Geometry, t_len: c_int, in: Inputs, z: mlx.mlx_array
             ci_tmp = mlx.mlx_array_new();
             try mlx.check(mlx.engine.freshArray(&ci_tmp, &[_]c_int{ 1, 3 + t_len, c }, .bfloat16));
         }
+        var ab_tmp = mlx.mlx_array{ .ctx = null };
+        defer if (ab_tmp.ctx != null) {
+            _ = mlx.mlx_array_free(ab_tmp);
+        };
+        if (direct_ab == null) {
+            ab_tmp = mlx.mlx_array_new();
+            try mlx.check(mlx.engine.freshArray(&ab_tmp, &[_]c_int{ 1, t_len, 2 * g.hv }, .bfloat16));
+        }
         const out_buf = [_]mlx.mlx_array{
             gated_arr,
             dsts.conv_out orelse conv_tmp,
             dsts.ssm_out orelse ssm_tmp,
             dsts.conv_in orelse ci_tmp,
+            direct_ab orelse ab_tmp,
         };
         if (mlx.kernelApplyInPlace(fold_nocap_kernel.?, iv, fold_nocap_cfgs[idx].?, s, &out_buf)) |rc| {
             try mlx.check(rc);
@@ -1458,6 +1486,7 @@ pub fn stepFoldNocapInto(g: Geometry, t_len: c_int, in: Inputs, z: mlx.mlx_array
             out.conv_state = try viewOrTake(dsts.conv_out, &conv_tmp, &[_]c_int{ 1, 3, c }, s);
             out.ssm_state = try viewOrTake(dsts.ssm_out, &ssm_tmp, &[_]c_int{ 1, g.hv, g.dv, g.dk }, s);
             out.conv_input = try viewOrTake(dsts.conv_in, &ci_tmp, &[_]c_int{ 1, 3 + t_len, c }, s);
+            out.ab_out = try viewOrTake(direct_ab, &ab_tmp, &[_]c_int{ 1, t_len, 2 * g.hv }, s);
             return out;
         }
         _ = mlx.mlx_array_free(gated_arr);
@@ -1466,12 +1495,13 @@ pub fn stepFoldNocapInto(g: Geometry, t_len: c_int, in: Inputs, z: mlx.mlx_array
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, fold_nocap_kernel.?, iv, fold_nocap_cfgs[idx].?, s));
-    var out = FoldNocap{ .gated = mlx.mlx_array_new(), .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .conv_input = mlx.mlx_array_new() };
+    var out = FoldNocap{ .gated = mlx.mlx_array_new(), .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .conv_input = mlx.mlx_array_new(), .ab_out = mlx.mlx_array_new() };
     errdefer out.deinit();
     try mlx.check(mlx.mlx_vector_array_get(&out.gated, ov, 0));
     try mlx.check(mlx.mlx_vector_array_get(&out.conv_state, ov, 1));
     try mlx.check(mlx.mlx_vector_array_get(&out.ssm_state, ov, 2));
     try mlx.check(mlx.mlx_vector_array_get(&out.conv_input, ov, 3));
+    try mlx.check(mlx.mlx_vector_array_get(&out.ab_out, ov, 4));
     return out;
 }
 
@@ -2764,6 +2794,127 @@ test "gdn_decode direct ring writes match fresh outputs bit-for-bit across decod
             try testing.expect(try qsaArraysAllEqual(ref_fl.ssm_state, dir_fl.ssm_state, s));
             try testing.expect(try qsaArraysAllEqual(ref_fl.conv_input, dir_fl.conv_input, s));
             try testing.expect(try qsaArraysAllEqual(ref_fl.state_seq, dir_fl.state_seq, s));
+        }
+    }
+}
+
+test "gdn_decode stepFoldNocapInto direct ab_out: wide (>32, >NT, >K1S_CAP) parity and unpacked safety" {
+    try mlx.requireGpu();
+    const mlx_pages = @import("../mlx_pages.zig");
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    var prng = std.Random.DefaultPrng.init(0xAB00_5120);
+    const rnd = prng.random();
+    const randArr = struct {
+        fn make(r: std.Random, shape: []const c_int, dtype: mlx.mlx_dtype, st: mlx.mlx_stream) !mlx.mlx_array {
+            var n: usize = 1;
+            for (shape) |d| n *= @intCast(d);
+            const buf = try testing.allocator.alloc(f32, n);
+            defer testing.allocator.free(buf);
+            for (buf) |*v| v.* = (r.float(f32) - 0.5) * 0.5;
+            const a32 = try mlx.newData(buf.ptr, shape, .float32);
+            defer _ = mlx.mlx_array_free(a32);
+            var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_astype(&out, a32, dtype, st));
+            return out;
+        }
+    }.make;
+
+    const q_scale_f = try mlx.newFloat(1.0 / 128.0);
+    defer _ = mlx.mlx_array_free(q_scale_f);
+    var q_scale = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q_scale);
+    try mlx.check(mlx.mlx_astype(&q_scale, q_scale_f, .bfloat16, s));
+    const k_scale_f = try mlx.newFloat(1.0 / @sqrt(@as(f32, 128.0)));
+    defer _ = mlx.mlx_array_free(k_scale_f);
+    var k_scale = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(k_scale);
+    try mlx.check(mlx.mlx_astype(&k_scale, k_scale_f, .bfloat16, s));
+    const eps = try mlx.newFloat(1e-6);
+    defer _ = mlx.mlx_array_free(eps);
+
+    // Covers >32 (256), >NT=512 (576), and MAX_SEQ=9 (864).
+    const cases = [_]struct { hv: c_int, tl: c_int }{
+        .{ .hv = 32, .tl = 4 },
+        .{ .hv = 48, .tl = 6 },
+        .{ .hv = 48, .tl = MAX_SEQ },
+    };
+    for (cases) |tc| {
+        const g = Geometry{ .hk = 16, .hv = tc.hv, .dk = 128, .dv = 128 };
+        const c: c_int = 2 * g.hk * g.dk + g.hv * g.dv;
+        const t = tc.tl;
+        const nab: c_int = t * 2 * g.hv;
+
+        const qkv = try randArr(rnd, &.{ 1, t, c }, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(qkv);
+        const ab_packed = try randArr(rnd, &.{ 1, t, 2 * g.hv }, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(ab_packed);
+        const conv_state = try randArr(rnd, &.{ 1, 3, c }, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(conv_state);
+        const ssm_state = try randArr(rnd, &.{ 1, g.hv, g.dv, g.dk }, .float32, s);
+        defer _ = mlx.mlx_array_free(ssm_state);
+        const conv_w = try randArr(rnd, &.{ c, 4, 1 }, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(conv_w);
+        const a_log = try randArr(rnd, &.{g.hv}, .float32, s);
+        defer _ = mlx.mlx_array_free(a_log);
+        const dt_bias = try randArr(rnd, &.{g.hv}, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(dt_bias);
+        const norm_w = try randArr(rnd, &.{g.dv}, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(norm_w);
+        const z_in = try randArr(rnd, &.{ 1, t, g.hv * g.dv }, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(z_in);
+
+        // Pre-fill ab_ring with sentinel -7.5 so any unwritten lane fails equality immediately.
+        const fixed_ring = @import("../tensor/plan/fixed_ring.zig");
+        var ab_ring_slot: ?mlx.mlx_array = (try mlx_pages.ringBuffer(&.{ nab, 1 }, .bfloat16, s)).array;
+        defer fixed_ring.freeOne(&ab_ring_slot);
+        const sent_val = try mlx.newFloat(-7.5);
+        defer _ = mlx.mlx_array_free(sent_val);
+        var sent_buf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sent_buf);
+        try mlx.check(mlx.mlx_full(&sent_buf, &.{ nab, 1 }, 2, sent_val, .bfloat16, s));
+        try fixed_ring.writeFixed(&ab_ring_slot, sent_buf, &.{ nab, 1 }, s);
+        const ab_ring = ab_ring_slot.?;
+
+        const in_p = Inputs{
+            .qkv = qkv,
+            .a = ab_packed,
+            .b = ab_packed,
+            .conv_state = conv_state,
+            .ssm_state = ssm_state,
+            .conv_w = conv_w,
+            .A_log = a_log,
+            .dt_bias = dt_bias,
+            .q_scale = q_scale,
+            .k_scale = k_scale,
+            .gate_dtype = .bfloat16,
+        };
+        const dir = (try stepFoldNocapInto(g, t, in_p, z_in, norm_w, eps, true, .{ .ab_out = ab_ring }, s)) orelse return error.GdnFoldNocapDeclined;
+        defer dir.deinit();
+        try testing.expectEqual(mlx.engine.storeKey(ab_ring), mlx.engine.storeKey(dir.ab_out));
+        try testing.expect(try qsaArraysAllEqual(ab_packed, dir.ab_out, s));
+
+        // Verify unpacked split inputs with sentinel-filled ab_ring never touch ab_ring or OOB-read.
+        if (tc.hv == 32 and tc.tl == 4) {
+            try fixed_ring.writeFixed(&ab_ring_slot, sent_buf, &.{ nab, 1 }, s);
+            const ab_ring_s = ab_ring_slot.?;
+            const a_split = try randArr(rnd, &.{ 1, t, g.hv }, .bfloat16, s);
+            defer _ = mlx.mlx_array_free(a_split);
+            const b_split = try randArr(rnd, &.{ 1, t, g.hv }, .bfloat16, s);
+            defer _ = mlx.mlx_array_free(b_split);
+            var in_s = in_p;
+            in_s.a = a_split;
+            in_s.b = b_split;
+            const dir_s = (try stepFoldNocapInto(g, t, in_s, z_in, norm_w, eps, true, .{ .ab_out = ab_ring_s }, s)) orelse return error.GdnFoldNocapDeclined;
+            defer dir_s.deinit();
+            try testing.expect(mlx.engine.storeKey(ab_ring_s) != mlx.engine.storeKey(dir_s.ab_out));
+            try testing.expect(try qsaArraysAllEqual(sent_buf, ab_ring_s, s));
         }
     }
 }
