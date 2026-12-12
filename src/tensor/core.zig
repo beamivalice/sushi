@@ -719,6 +719,22 @@ pub fn arenaActive() bool {
     return plan.arenaActive();
 }
 
+/// Whether `ops.concatenate` may zero-copy alias `store` as a contiguous view:
+/// strictly transient GPU scratch matching the active Cooler mode (1-to-1 dry/real/arena parity,
+/// never aliasing persistent state owners, host rings, filling slabs, `.mlx`/`.held`/`.mapped`, or
+/// sub-ranges of un-planned `.pool` buffers).
+pub fn canCoalesceStore(store: *const Store, full_span: bool) bool {
+    if (store.escaped or store.fillable) return false;
+    return switch (plan.session.mode) {
+        .narrow, .wide => store.origin == .arena and !store.origin.arena.host and
+            if (arena_mgr.active_arena) |ar| store.origin.arena.owner == ar.asHandle() else false,
+        .dry => recording.gen != 0 and store.origin == .dry and store.origin.dry == null and store.plan_gen == recording.gen,
+        .real => recording.gen != 0 and store.origin == .pool and !store.dry_written and store.plan_gen == recording.gen and
+            if (plan.session.recorder) |rec| store.plan_ref < rec.asks.items.len and !rec.asks.items[store.plan_ref].host else false,
+        .off => store.origin == .pool and !store.dry_written and full_span,
+    };
+}
+
 /// A dry pass that makes the pipelines its dispatches name, as a real launch would, and still drops every dispatch:
 /// a warm read off recorded plans, with no forward run.
 pub var dry_makes: bool = false;
