@@ -6617,26 +6617,27 @@ pub const HC_FN_SPLIT_SOURCE: [:0]const u8 =
 ;
 
 /// Fused single-pass wide `hcMixNax + hcCollapse` (and `hcExpand` when `expand == true`):
-/// `BM = 16, NSG = 8` (`13.3 KB` TG memory -> 2-3 TGs/core), reading `x` (`[L, 4, D]`) ONCE instead of twice/thrice.
+/// The fused expand and pre-all launches use four SIMD groups (4 * 16 * 26 floats = 6656 B).
+/// The standalone mix retains eight groups. Each variant reads `x` (`[L, 4, D]`) once.
 /// Writes `z` (`[L, 24]`), unnormalized collapsed `h_tmp` (`[L, D]`), `inv_h` (`[L]`), and (`expand`) `x1_out`.
-fn hcMixCollapseNaxSource(comptime expand: bool) [:0]const u8 {
+fn hcMixCollapseNaxSource(comptime expand: bool, comptime compact: bool) [:0]const u8 {
     return
     \\#pragma clang fp contract(off)
-    \\constexpr int NSG = 8, MIX = 24;
-    \\const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup;
-    \\const ushort lane = thread_index_in_simdgroup;
-    \\const int L = x_shape[0], D = x_shape[2], d_steps = D / 16, NK = 4 * D;
-    \\const int l0 = int(threadgroup_position_in_grid.x) * 16;
-    \\const int s0 = (d_steps * int(sg)) / NSG;
-    \\const int s1 = (d_steps * (int(sg) + 1)) / NSG;
-    \\const int col0 = int(sushi_nax_c(lane, 0));
-    \\const int rl_a = l0 + int(sushi_nax_r(lane, 0));
-    \\const int rl_b = l0 + int(sushi_nax_r(lane, 4));
-    \\const bool va = rl_a < L, vb = rl_b < L;
-    \\const int ra = metal::min(rl_a, L - 1);
-    \\const int rb = metal::min(rl_b, L - 1);
-    \\const float4 pra = dsv41_ld4(cpre + size_t(ra) * 4);
-    \\const float4 prb = dsv41_ld4(cpre + size_t(rb) * 4);
+    ++ "\n" ++ (if (compact) "constexpr int NSG = 4, MIX = 24;" else "constexpr int NSG = 8, MIX = 24;") ++ "\n" ++
+        \\const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup;
+        \\const ushort lane = thread_index_in_simdgroup;
+        \\const int L = x_shape[0], D = x_shape[2], d_steps = D / 16, NK = 4 * D;
+        \\const int l0 = int(threadgroup_position_in_grid.x) * 16;
+        \\const int s0 = (d_steps * int(sg)) / NSG;
+        \\const int s1 = (d_steps * (int(sg) + 1)) / NSG;
+        \\const int col0 = int(sushi_nax_c(lane, 0));
+        \\const int rl_a = l0 + int(sushi_nax_r(lane, 0));
+        \\const int rl_b = l0 + int(sushi_nax_r(lane, 4));
+        \\const bool va = rl_a < L, vb = rl_b < L;
+        \\const int ra = metal::min(rl_a, L - 1);
+        \\const int rb = metal::min(rl_b, L - 1);
+        \\const float4 pra = dsv41_ld4(cpre + size_t(ra) * 4);
+        \\const float4 prb = dsv41_ld4(cpre + size_t(rb) * 4);
     ++ "\n" ++ (if (expand)
         \\const float4 poa = dsv41_ld4(spost + size_t(ra) * 4);
         \\const float4 pob = dsv41_ld4(spost + size_t(rb) * 4);
@@ -6655,6 +6656,7 @@ fn hcMixCollapseNaxSource(comptime expand: bool) [:0]const u8 {
         \\for (int i = 0; i < 16; ++i) d[i] = 0.0f;
         \\float ssa = 0.0f, ssb = 0.0f, sha = 0.0f, shb = 0.0f;
         \\const size_t x_ra = size_t(ra) * 4 * D + col0, x_rb = size_t(rb) * 4 * D + col0;
+    ++ "\n" ++ (if (compact) "auto accumulate = [&]() __attribute__((flatten, always_inline)) {\n" else "") ++
         \\for (int ds = s0; ds < s1; ++ds) {
         \\  const int d_off = ds * 16;
         \\  metal::vec<bfloat, 4> x1a[4], x1b[4];
@@ -6728,6 +6730,7 @@ fn hcMixCollapseNaxSource(comptime expand: bool) [:0]const u8 {
         \\    }
         \\  }
         \\}
+    ++ "\n" ++ (if (compact) "};\naccumulate();\n" else "") ++
         \\ssa += metal::simd_shuffle_xor(ssa, ushort(1)); ssa += metal::simd_shuffle_xor(ssa, ushort(8));
         \\ssb += metal::simd_shuffle_xor(ssb, ushort(1)); ssb += metal::simd_shuffle_xor(ssb, ushort(8));
         \\sha += metal::simd_shuffle_xor(sha, ushort(1)); sha += metal::simd_shuffle_xor(sha, ushort(8));
@@ -6798,8 +6801,8 @@ pub const HC_RMS_SPLIT_SOURCE: [:0]const u8 =
     \\}
 ;
 
-pub const HC_MIX_COLLAPSE_NAX_SOURCE: [:0]const u8 = hcMixCollapseNaxSource(false);
-pub const HC_EXPAND_MIX_COLLAPSE_NAX_SOURCE: [:0]const u8 = hcMixCollapseNaxSource(true);
+pub const HC_MIX_COLLAPSE_NAX_SOURCE: [:0]const u8 = hcMixCollapseNaxSource(false, false);
+pub const HC_EXPAND_MIX_COLLAPSE_NAX_SOURCE: [:0]const u8 = hcMixCollapseNaxSource(true, true);
 
 /// Port of the Qwen4 `#854` fused up+mix prefill epilogue to the dsv41 mHC pre-stage: the wide NAX
 /// `hcMix + hcCollapse` kernel with `hcRmsSplit` fused into its epilogue in one launch — the mix/collapse
@@ -6841,7 +6844,7 @@ const HC_PRE_ALL_EPILOGUE: [:0]const u8 =
     \\  #define HC_SPLIT_PRE(i, v) pre[size_t(l) * 4 + (i)] = (v)
     \\  #define HC_SPLIT_POST(i, v) post[size_t(l) * 4 + (i)] = (v)
     \\  #define HC_SPLIT_COMB(i, v) comb[size_t(l) * 16 + (i)] = (v)
-    ++ "\n" ++ hck.HC_SPLIT_BODY ++ "\n" ++
+++ "\n" ++ hck.HC_SPLIT_BODY ++ "\n" ++
     \\  #undef HC_SPLIT_PRE
     \\  #undef HC_SPLIT_POST
     \\  #undef HC_SPLIT_COMB
@@ -6849,8 +6852,8 @@ const HC_PRE_ALL_EPILOGUE: [:0]const u8 =
     \\}
 ;
 
-/// `hcMixCollapseNaxSource(false)` plus the rms/split epilogue: one launch for the whole plain pre-stage.
-pub const HC_PRE_ALL_NAX_SOURCE: [:0]const u8 = hcMixCollapseNaxSource(false) ++ "\n" ++ HC_PRE_ALL_EPILOGUE;
+/// `hcMixCollapseNaxSource(false, true)` plus the rms/split epilogue: one launch for the whole plain pre-stage.
+pub const HC_PRE_ALL_NAX_SOURCE: [:0]const u8 = hcMixCollapseNaxSource(false, true) ++ "\n" ++ HC_PRE_ALL_EPILOGUE;
 
 var hc_fn_split_def = Def{
     .name = "dsv41_hc_fn_split",
@@ -7015,7 +7018,7 @@ pub fn hcPreAllNax(sc: *Scope, x: A, cpre: A, norm_w: A, hw: HcWeights, iters: u
         .{ .shape = &.{ ci(L), 4 }, .dt = .float32 },
         .{ .shape = &.{ ci(L), 4, 4 }, .dt = .float32 },
         .{ .shape = &.{ ci(L), ci(D) }, .dt = .bfloat16 },
-    }, .{ ((L + 15) / 16) * 256, 1, 1 }, .{ 256, 1, 1 }, &.{.{ .name = "ITERS", .v = ci(iters) }}, &.{}, &o);
+    }, .{ ((L + 15) / 16) * 128, 1, 1 }, .{ 128, 1, 1 }, &.{.{ .name = "ITERS", .v = ci(iters) }}, &.{}, &o);
     return .{ .h = try sc.share(o[6]), .sp = .{ .pre = try sc.share(o[3]), .post = try sc.share(o[4]), .comb = try sc.share(o[5]) }, .x1 = x };
 }
 
@@ -7057,7 +7060,7 @@ pub fn hcPreExNax(sc: *Scope, x: A, y_in: A, spost: A, scomb: A, cpre: A, norm_w
         .{ .shape = &.{ ci(L), ci(D) }, .dt = .bfloat16 },
         .{ .shape = &.{ci(L)}, .dt = .float32 },
         .{ .shape = &.{ ci(L), 4, ci(D) }, .dt = .bfloat16 },
-    }, .{ ((L + 15) / 16) * 256, 1, 1 }, .{ 256, 1, 1 }, &.{}, &.{}, &mco);
+    }, .{ ((L + 15) / 16) * 128, 1, 1 }, .{ 128, 1, 1 }, &.{}, &.{}, &mco);
     const x1 = try sc.share(mco[3]);
     const rso = try hcRmsSplit(sc, mco[0], mco[1], mco[2], norm_w, eps, L, D, iters);
     return .{ .h = rso[3], .x1 = x1, .sp = .{ .pre = rso[0], .post = rso[1], .comb = rso[2] } };
