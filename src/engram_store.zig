@@ -1230,6 +1230,59 @@ pub const RowCache = struct {
         };
     }
 
+    // The caller holds the cache lock across the join. Each worker owns a contiguous
+    // output range and records slots in the existing miss buffer. Replay hits in
+    // order so duplicate rows across workers get exactly the serial LFU and tick.
+    fn lookupWideLocked(self: *RowCache, parts: usize, ids: []const u32, w: []u8, s: []u8, missed: []u32, scales_ram: ?[]const u8, sdim: u32) usize {
+        const Gather = struct {
+            cache: *const RowCache,
+            ids: []const u32,
+            w: []u8,
+            s: []u8,
+            slots: []u32,
+            ram: []const u8,
+            dim: usize,
+            limit: usize,
+
+            fn run(g: *const @This(), part: usize, count: usize) void {
+                const c = g.cache;
+                const bounds = partBounds(0, g.ids.len, part, count);
+                for (bounds.lo..bounds.hi) |i| {
+                    if (i + PREFETCH_DIST < bounds.hi) c.prefetchKeySet(g.ids[i + PREFETCH_DIST]);
+                    const id = g.ids[i];
+                    const slot = c.find(id) orelse {
+                        g.slots[i] = EMPTY;
+                        continue;
+                    };
+                    if (c.sl > 0) {
+                        io_util.fastCopy(g.s[i * c.sl ..][0..c.sl], c.s[slot * c.sl ..][0..c.sl]);
+                    } else if (g.dim > 0) {
+                        if (id >= g.limit) {
+                            g.slots[i] = EMPTY;
+                            continue;
+                        }
+                        io_util.fastCopy(g.s[i * g.dim ..][0..g.dim], g.ram[id * g.dim ..][0..g.dim]);
+                    }
+                    if (c.wl > 0) io_util.fastCopy(g.w[i * c.wl ..][0..c.wl], c.w[slot * c.wl ..][0..c.wl]);
+                    g.slots[i] = @intCast(slot);
+                }
+            }
+        };
+        const ram = scales_ram orelse &.{};
+        const gather: Gather = .{ .cache = self, .ids = ids, .w = w, .s = s, .slots = missed, .ram = ram, .dim = sdim, .limit = if (sdim > 0) ram.len / sdim else 0 };
+        fanOut(parts, &gather, Gather.run);
+        var k: usize = 0;
+        for (missed[0..ids.len], 0..) |slot, i| {
+            if (slot == EMPTY) {
+                missed[k] = @intCast(i);
+                k += 1;
+            } else self.bump(slot);
+        }
+        self.hits += ids.len - k;
+        self.misses += k;
+        return k;
+    }
+
     /// Copies each cached row of `ids` into its row of `w` and `s`; the positions of the others go to `missed`, whose
     /// count it returns.
     pub fn lookup(self: *RowCache, ids: []const u32, w: []u8, s: []u8, missed: []u32) usize {
@@ -1240,6 +1293,10 @@ pub const RowCache = struct {
     pub fn lookupWithScales(self: *RowCache, ids: []const u32, w: []u8, s: []u8, missed: []u32, scales_ram: ?[]const u8, sdim: u32) usize {
         self.lock();
         defer self.unlock();
+        const parts = hostParts(ids.len);
+        if (parts > 1 and missed.len >= ids.len and self.keys.len <= EMPTY) {
+            return self.lookupWideLocked(parts, ids, w, s, missed, scales_ram, sdim);
+        }
         if (self.keys.len >= PREFETCH_MIN_KEYS and ids.len > PREFETCH_DIST) {
             return self.lookupWithScalesLocked(true, ids, w, s, missed, scales_ram, sdim);
         }
@@ -2732,7 +2789,7 @@ pub const MapGather = struct {
 /// Minimum rows for which a mapped gather fans out across persistent readers.
 pub const MAP_PAR_MIN: usize = 512;
 /// Cap on mapped gather fan-out threads (persistent `ReadPool` workers).
-pub const MAP_PAR_THREADS: usize = 4;
+pub const MAP_PAR_THREADS: usize = 16;
 
 var cached_cpu_count = std.atomic.Value(usize).init(0);
 
@@ -2743,7 +2800,10 @@ pub fn mapChunkCount(row_ids_len: usize) usize {
         cpu = @max(@as(usize, 1), std.Thread.getCpuCount() catch 1);
         cached_cpu_count.store(cpu, .monotonic);
     }
-    return @min(@min(MAP_PAR_THREADS, cpu), @min(row_ids_len, maxParThreads()));
+    // Keep the four-reader budget for small gathers, then earn another
+    // persistent reader per 4096 unique rows on wide prefill spans.
+    const readers = std.math.clamp(row_ids_len / WIDE_READ_ROWS, 4, MAP_PAR_THREADS);
+    return @min(readers, cpu, maxParThreads());
 }
 
 /// Zero-syscall parallel mapped gather over disjoint chunks of `ids` on the existing
@@ -4448,7 +4508,7 @@ test "engram_store runMapGather: parallel mapped gather is bit-identical to seri
     };
     var ctx: Ctx = .{ .map = map, .rows = rows, .w_off = 0, .s_off = rows * wl };
 
-    const n: usize = 700; // > MAP_PAR_MIN: exercises chunked parallel mapped copy
+    const n = MAP_PAR_THREADS * WIDE_READ_ROWS + 3;
     const ids = try a.alloc(u32, n);
     defer a.free(ids);
     for (ids, 0..) |*id, i| id.* = @intCast((i *% 1237) % rows);
@@ -4459,7 +4519,7 @@ test "engram_store runMapGather: parallel mapped gather is bit-identical to seri
 
     // Serial reference straight off the map (also the definition of correctness).
     for (ids, 0..) |id, i| {
-        try std.testing.expect(Ctx.copy(&ctx, id, want[i * (wl + sl) ..][0.. wl + sl]));
+        try std.testing.expect(Ctx.copy(&ctx, id, want[i * (wl + sl) ..][0 .. wl + sl]));
     }
 
     const pool = try ReadPool.create(a);
@@ -4471,6 +4531,12 @@ test "engram_store runMapGather: parallel mapped gather is bit-identical to seri
         .copy_ctx = &ctx,
         .copy_row = Ctx.copy,
     };
+    // Fail in the uneven tail, then reuse the same pool and output immediately.
+    const last = ids[n - 1];
+    ids[n - 1] = rows;
+    try std.testing.expect(!runMapGather(pool, &gather));
+    ids[n - 1] = last;
+    @memset(got, 0xaa);
     try std.testing.expect(runMapGather(pool, &gather));
     try std.testing.expectEqualSlices(u8, want, got);
 
@@ -4484,7 +4550,7 @@ test "engram_store runMapGather: parallel mapped gather is bit-identical to seri
         .copy_row = Ctx.copy,
     };
     try std.testing.expect(!runMapGather(pool, &bad_gather));
-    try std.testing.expect(!Ctx.copy(&ctx, std.math.maxInt(u64), got[0.. wl + sl]));
+    try std.testing.expect(!Ctx.copy(&ctx, std.math.maxInt(u64), got[0 .. wl + sl]));
 }
 
 test "PoolCore priority prefetch: priority jobs and multiple runners overlap (c=4 L1 head-of-line)" {
@@ -4593,4 +4659,53 @@ test "PoolCore priority prefetch: priority jobs and multiple runners overlap (c=
     try testing.expectEqual(@as(u32, 1), prio.ran.load(.acquire));
     try testing.expectEqual(@as(usize, 3), released.load(.acquire));
     try testing.expect(core.pf_started_for_test.load(.monotonic) >= 2);
+}
+
+test "engram_store wide mapped prefill scales beyond four readers within CPU and pool limits" {
+    const old = par_threads_override;
+    defer par_threads_override = old;
+    par_threads_override = 16;
+    const cpu = std.Thread.getCpuCount() catch 1;
+    try std.testing.expectEqual(@as(usize, 1), mapChunkCount(MAP_PAR_MIN - 1));
+    try std.testing.expectEqual(@min(cpu, 4), mapChunkCount(MAP_PAR_MIN));
+    try std.testing.expectEqual(@min(cpu, 16), mapChunkCount(65536));
+    par_threads_override = 3;
+    try std.testing.expectEqual(@min(cpu, 3), mapChunkCount(65536));
+}
+
+test "engram_store wide mixed lookup preserves serial ages, repeated hits and ordered misses" {
+    const n = 2 * HOST_PART_ROWS + 3;
+    const a = std.testing.allocator;
+    const ids = try a.alloc(u32, n);
+    defer a.free(ids);
+    for (ids, 0..) |*id, i| id.* = ([_]u32{ 0, 1, 2, 0, RowCache.EMPTY, 3, 1 })[i % 7];
+    const scratch = try a.alloc(u32, 2 * n);
+    defer a.free(scratch);
+    const bytes = try a.alloc(u8, 4 * n);
+    defer a.free(bytes);
+    for (0..3) |mode| {
+        const sl: u32 = @intFromBool(mode == 1);
+        const dim: u32 = @intFromBool(mode != 0);
+        const ram: ?[]const u8 = if (mode == 2) &.{ 9, 8 } else null;
+        var cache = try RowCache.init(a, 8, 1, sl);
+        defer cache.deinit();
+        for (0..3) |i| cache.insertPairLocked(@intCast(i), &.{@intCast(i + 1)}, &.{@intCast(i + 4)});
+        cache.tick = RowCache.AGE_TICK_MASK - 5;
+        const initial = cache.ages[0..8].*;
+        @memset(bytes, 0xaa);
+        const k = cache.lookupWithScalesLocked(false, ids, bytes[0..n], bytes[n .. 2 * n], scratch[0..n], ram, dim);
+        const ages = cache.ages[0..8].*;
+        const tick = cache.tick;
+        cache.ages[0..8].* = initial;
+        cache.tick = RowCache.AGE_TICK_MASK - 5;
+        cache.hits = 0;
+        cache.misses = 0;
+        try std.testing.expectEqual(k, cache.lookupWithScales(ids, bytes[2 * n .. 3 * n], bytes[3 * n ..], scratch[n..], ram, dim));
+        try std.testing.expectEqualSlices(u32, scratch[0..k], scratch[n..][0..k]);
+        try std.testing.expectEqualSlices(u8, bytes[0 .. 2 * n], bytes[2 * n ..]);
+        try std.testing.expectEqualSlices(u32, &ages, cache.ages);
+        try std.testing.expectEqual(tick, cache.tick);
+        try std.testing.expectEqual(n - k, cache.hits);
+        try std.testing.expectEqual(k, cache.misses);
+    }
 }
