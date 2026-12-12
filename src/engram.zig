@@ -1120,6 +1120,7 @@ pub const Table = struct {
         table_mu: ?*std.Io.Mutex = null,
         diag: ?*InFlightDiag = null,
         layer: usize = 0,
+        imminent: bool = false,
     };
 
     fn readWithCtx(self: *const Table, gpa: std.mem.Allocator, ids: []const u32, ctx: ReadCtx) !Raw {
@@ -1401,7 +1402,10 @@ pub const Table = struct {
         if (mapped != null) return job.readRange(0, n, engram_store.mapChunkCount(n));
         const disk_scales = sdim > 0 and scales_buf == null;
         if (n >= WIDE_READ_ROWS and builtin.os.tag.isDarwin()) return job.readWide(n, expert_io.processDiskBytesRead);
-        return job.readRange(0, n, readPartsFor(n, disk_scales));
+        // A joined verify has only layer 0 to hide its first span. Give each
+        // independent miss a pool part up to the cap, after deduplication.
+        const parts = if (ctx.imminent) engram_store.imminentReadParts(n) else readPartsFor(n, disk_scales);
+        return job.readRange(0, n, parts);
     }
 
     /// The first `n` rows of `raw` dequantized to `dt`: `[n, head_dim]` (the caller frees).
@@ -1969,6 +1973,7 @@ pub const Prefetch = struct {
             .table_mu = &self.table_mu,
             .diag = &self.diag,
             .layer = layer,
+            .imminent = core != null and self.pf_node.priority and layer == 0 and k == 0,
         };
         if (self.shard_exchange) |ex| if (ex.size > 1) return .{ .shard = try Shard.initOwned(table, self.gpa, mine, ex, ctx) };
         defer self.gpa.free(mine);
@@ -3082,17 +3087,20 @@ test "engram: priority Prefetch multi-row gather is bit-exact vs Table.read (c=4
     for (&ids, 0..) |*id, i| id.* = @intCast((i * 7 + 5) % rows);
     const tables = [_]*const Table{ &table, &table };
 
-    // Reference: one plain read per (layer, all tokens) — what solo layerInput returns.
+    // Read the reference independently of the cache populated by the priority job.
+    var uncached = table;
+    uncached.cache = null;
     for (0..n_layers) |layer| {
         var mine: [total_tokens * nc]u32 = undefined;
         for (0..total_tokens) |t| @memcpy(mine[t * nc ..][0..nc], ids[(t * n_layers + layer) * nc ..][0..nc]);
-        const reference = try table.read(testing.allocator, &mine);
-        defer reference.deinit(testing.allocator);
-
+        // Keep the first priority gather cold so it exercises the disk path.
         const pf = try Prefetch.startPriority(pool, testing.allocator, &tables, &.{.{ .at = 0, .len = total_tokens, .ids = &ids }}, nc, total_tokens);
         defer pf.finish();
         const raw = try pf.take(0, layer, 0);
         defer raw.deinit(testing.allocator);
+        const reference = try uncached.read(testing.allocator, &mine);
+        defer reference.deinit(testing.allocator);
+
         try testing.expectEqualSlices(u8, reference.w, raw.w);
         try testing.expectEqualSlices(u8, reference.s, raw.s);
         try expectPatternRows(raw, &mine);

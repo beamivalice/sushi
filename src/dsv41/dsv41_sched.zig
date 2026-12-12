@@ -385,7 +385,7 @@ const GroupTraits = struct {
         draft_ns: u64 = 0,
         planned: bool = false,
         wide: ?@import("../tensor/core.zig").Wide = null,
-        /// Non-blocking early Engram Table 0 warm-up launched right after drafting; finished in `deinit`.
+        /// Non-blocking early Engram Table 0 warm-up launched before grouped DSpark; finished in `deinit`.
         engram_warm: ?*@import("dsv41_engram.zig").Prefetch = null,
 
         pub fn deinit(self: *DraftScope) void {
@@ -710,12 +710,16 @@ const GroupTraits = struct {
             try p.releaseAliasLease();
         };
 
+        // Copy spans and every other slot's next token are already known. Warm just
+        // those rows during DSpark. A full speculative warm after drafting can race
+        // the actual verify gather for the same misses and serialized pool batch.
+        warmDraftScopeEngram(m, batch, reqs, scope);
+
         // Every eligible slot was satisfied by free context copy (or no DSpark cap remained): skip `dsv41DraftBatch` completely.
         if (n_dspark == 0 or dspark_cap == 0) {
             scope.n_drafting = n_copy;
             scope.n_dspark_blocks = 0;
             scope.draft_ns = 0;
-            warmDraftScopeEngram(m, batch, reqs, scope);
             return null;
         }
         gs.draft_rr +%= 1;
@@ -764,7 +768,6 @@ const GroupTraits = struct {
             }
         }
         scope.n_drafting = n_copy + n_dspark;
-        warmDraftScopeEngram(m, batch, reqs, scope);
         return null;
     }
 

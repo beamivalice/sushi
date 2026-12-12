@@ -1187,15 +1187,15 @@ pub fn dsv41DraftBatch(self: *Trunk, reqs: []const *dsv41_model.Request, t1s: []
     try dsv41_forward.draftBatch(m, reqs, t1s, widths, .conf, out_drafts);
 }
 
-/// Non-blocking early Engram Table 0 warm-up right after grouped drafting (`dsv41DraftBatch` / copy draft):
-/// hashes the drafted token rows for every slot in the joined tick against each request's committed `st.hist`
+/// Non-blocking early Engram Table 0 warm-up before grouped DSpark:
+/// hashes the known rows (copy spans or next tokens) for every slot in the joined tick against each request's committed `st.hist`
 /// and launches an async `engram.Prefetch` on `m.engram_pool` to warm `engrams[0].table.cache` (`RowCache`)
-/// while `fillSlotBounds`, `finalizeWidths`, `beginGroupVerify`, `beginPassWith`, and Layer 0 run.
+/// while DSpark, `fillSlotBounds`, `finalizeWidths`, `beginGroupVerify`, `beginPassWith`, and Layer 0 run.
 ///
 /// Prefetches ONLY Table 0 (Layer 1) so Table 1 (Layer 14) never head-of-line blocks Layer 1's `rows.engram_pf`
 /// on `m.engram_pool`'s FIFO prefetch thread. Strictly gated: returns `null` with zero I/O when `m.engram_pool == null`,
 /// in dry recording, when Table 0 lacks a `RowCache`, or when all rows are already cached (`cache.hasAll`).
-/// Trimmed draft widths stay safe because any trimmed verify prefix is a subset of the drafted tokens warmed here.
+/// Verify gathers its exact rows independently, including newly predicted tokens and any cache misses.
 pub fn warmJoinedEngramEarly(
     m: *dsv41_model.Model,
     reqs: []const *const dsv41_model.Request,
