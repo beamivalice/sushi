@@ -1,6 +1,4 @@
 threadgroup float t_m[8][8];
-threadgroup float4 tg_po[8];
-threadgroup float4 tg_cb[8][4];
 auto stage = [&](int L, int D, int chunks) __attribute__((always_inline)) {
 #pragma clang fp contract(off)
 const uint role = threadgroup_position_in_grid.x;
@@ -12,14 +10,12 @@ if (int(role) < RBLK) {
   if (l >= L) return;
   const size_t x_off = size_t(l) * 4 * D;
   const size_t y_off = size_t(l) * D;
-  float cp[4], po[4], cb[4][4];
-  #pragma clang loop unroll(full)
-  for (int j = 0; j < 4; ++j) {
-    cp[j] = cpre[l * 4 + j];
-    po[j] = post[l * 4 + j];
-    #pragma clang loop unroll(full)
-    for (int i = 0; i < 4; ++i) cb[j][i] = comb[l * 16 + j * 4 + i];
-  }
+  const float4 cp = *(const device float4*)(cpre + l * 4);
+  const float4 po = *(const device float4*)(post + l * 4);
+  const float4 cb0 = *(const device float4*)(comb + l * 16 + 0);
+  const float4 cb1 = *(const device float4*)(comb + l * 16 + 4);
+  const float4 cb2 = *(const device float4*)(comb + l * 16 + 8);
+  const float4 cb3 = *(const device float4*)(comb + l * 16 + 12);
   float ss = 0.0f, sq0 = 0.0f, sq1 = 0.0f, sq2 = 0.0f, sq3 = 0.0f;
   float hv[8][4];
   #pragma clang loop unroll(full)
@@ -35,10 +31,10 @@ if (int(role) < RBLK) {
       #pragma clang loop unroll(full)
       for (int k = 0; k < 4; ++k) {
         const float u0 = x0[k], u1 = x1[k], u2 = x2[k], u3 = x3[k], yf = yv[k];
-        const float v0 = sushi_fc_round(po[0] * yf + ((cb[0][0] * u0 + cb[1][0] * u1) + (cb[2][0] * u2 + cb[3][0] * u3)), T_DT);
-        const float v1 = sushi_fc_round(po[1] * yf + ((cb[0][1] * u0 + cb[1][1] * u1) + (cb[2][1] * u2 + cb[3][1] * u3)), T_DT);
-        const float v2 = sushi_fc_round(po[2] * yf + ((cb[0][2] * u0 + cb[1][2] * u1) + (cb[2][2] * u2 + cb[3][2] * u3)), T_DT);
-        const float v3 = sushi_fc_round(po[3] * yf + ((cb[0][3] * u0 + cb[1][3] * u1) + (cb[2][3] * u2 + cb[3][3] * u3)), T_DT);
+        const float v0 = sushi_fc_round(po[0] * yf + ((cb0[0] * u0 + cb1[0] * u1) + (cb2[0] * u2 + cb3[0] * u3)), T_DT);
+        const float v1 = sushi_fc_round(po[1] * yf + ((cb0[1] * u0 + cb1[1] * u1) + (cb2[1] * u2 + cb3[1] * u3)), T_DT);
+        const float v2 = sushi_fc_round(po[2] * yf + ((cb0[2] * u0 + cb1[2] * u1) + (cb2[2] * u2 + cb3[2] * u3)), T_DT);
+        const float v3 = sushi_fc_round(po[3] * yf + ((cb0[3] * u0 + cb1[3] * u1) + (cb2[3] * u2 + cb3[3] * u3)), T_DT);
         n0[k] = v0; n1[k] = v1; n2[k] = v2; n3[k] = v3;
         sq0 = metal::fma(v0, v0, sq0);
         sq1 = metal::fma(v1, v1, sq1);
@@ -131,15 +127,6 @@ if (RBLK == 1) {
   }
   return;
 }
-if (int(tid) < nr) {
-  const int lr = l0 + int(tid);
-  tg_po[tid] = *(const device float4*)(post + lr * 4);
-  tg_cb[tid][0] = *(const device float4*)(comb + lr * 16 + 0);
-  tg_cb[tid][1] = *(const device float4*)(comb + lr * 16 + 4);
-  tg_cb[tid][2] = *(const device float4*)(comb + lr * 16 + 8);
-  tg_cb[tid][3] = *(const device float4*)(comb + lr * 16 + 12);
-}
-threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 float dd[8];
 #pragma clang loop unroll(full)
 for (int r = 0; r < 8; ++r) dd[r] = 0.0f;
@@ -151,11 +138,12 @@ for (int d = d_lo + int(tid) * 4; d < d_hi; d += 1024) {
   #pragma clang loop unroll(full)
   for (int r = 0; r < 8; ++r) {
     if (r < RBLK && l0 + r < L) {
-      const float4 po = tg_po[r];
-      const float4 cb0 = tg_cb[r][0];
-      const float4 cb1 = tg_cb[r][1];
-      const float4 cb2 = tg_cb[r][2];
-      const float4 cb3 = tg_cb[r][3];
+      // Uniform coefficient loads avoid a separate threadgroup staging barrier.
+      const float4 po = *(const device float4*)(post + (l0 + r) * 4);
+      const float4 cb0 = *(const device float4*)(comb + (l0 + r) * 16 + 0);
+      const float4 cb1 = *(const device float4*)(comb + (l0 + r) * 16 + 4);
+      const float4 cb2 = *(const device float4*)(comb + (l0 + r) * 16 + 8);
+      const float4 cb3 = *(const device float4*)(comb + (l0 + r) * 16 + 12);
       const size_t x_off = size_t(l0 + r) * 4 * D + d;
       const float4 x0 = sushi_fc_ld4(x, x_off, T_DT);
       const float4 x1 = sushi_fc_ld4(x, x_off + D, T_DT);
