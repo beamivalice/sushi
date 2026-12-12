@@ -10,7 +10,9 @@ const int KW = R * L::BPP / L::PF;
 const int KG = R / 64;
 const int WIDTH = 4 * H;
 threadgroup T Ws[64 * BKP];
-threadgroup T half01[64 * 16];
+// Epilogue staging for streams 0+1 aliases the weight tile, whose last read is fenced by the
+// epilogue barrier below, so static threadgroup memory is Ws alone.
+threadgroup T* half01 = Ws;
 const int M = int(act_shape[0]);
 const uint t = thread_index_in_threadgroup;
 const uint sg = simdgroup_index_in_threadgroup;
@@ -59,6 +61,8 @@ for (short mm = 0; mm < 2; mm++) {
     }
   }
 }
+// Fence the last Ws read inside hcn_gemm before s0 == 0 reuses Ws as half01.
+threadgroup_barrier(mem_flags::mem_threadgroup);
 if (s0 == 0) {
   for (short mm = 0; mm < 2; mm++) {
     for (short r = 0; r < 2; r++) {
