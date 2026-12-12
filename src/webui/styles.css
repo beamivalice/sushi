@@ -1412,7 +1412,7 @@ body.board-resizing, body.board-resizing * { cursor: col-resize !important; user
 #boardPanel .board-md h4 { font-size: var(--fs-sm); color: var(--text-2); }
 #boardPanel .board-md ul,
 #boardPanel .board-md ol { margin: 0 0 6px; padding-left: 20px; }
-#boardPanel .board-md li { margin: 2px 0; }
+#boardPanel .board-md li { margin: 2px 0; white-space: pre-wrap; }
 #boardPanel .board-md li > ul,
 #boardPanel .board-md li > ol { margin: 2px 0; }
 #boardPanel .board-md li.task { list-style: none; margin-left: -1.3em; }
@@ -1430,7 +1430,7 @@ body.board-resizing, body.board-resizing * { cursor: col-resize !important; user
 #boardPanel .board-md .table-wrap { max-width: 100%; overflow-x: auto; margin: 6px 0; border: 1px solid var(--border-strong); border-radius: var(--r-md); background: var(--surface); }
 #boardPanel .board-md table { border-collapse: collapse; width: 100%; font-size: var(--fs-xs); line-height: 1.4; font-variant-numeric: tabular-nums; }
 #boardPanel .board-md th,
-#boardPanel .board-md td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--border); border-right: 1px solid color-mix(in srgb, var(--border) 65%, transparent); vertical-align: top; overflow-wrap: normal; word-break: normal; }
+#boardPanel .board-md td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--border); border-right: 1px solid color-mix(in srgb, var(--border) 65%, transparent); vertical-align: top; overflow-wrap: normal; word-break: normal; white-space: pre-wrap; }
 #boardPanel .board-md th:last-child,
 #boardPanel .board-md td:last-child { border-right: 0; }
 #boardPanel .board-md th { background: var(--surface-3); color: var(--text); font-weight: 650; font-size: var(--fs-xs); white-space: nowrap; border-bottom: 1px solid var(--border-strong); }

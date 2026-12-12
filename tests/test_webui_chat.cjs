@@ -441,6 +441,16 @@ const CASES = [
   ['a numbered list right after a bullet list is its own list', '- one\n- two\n1. first\n2. second', { topLists: ['UL', 'OL'] }],
   ['setext headings', 'Title\n=====\n\nSub\n---\n\ntext', { headings: [['H1', 'Title'], ['H2', 'Sub']], paras: ['text'] }],
   ['an underline under a two-line paragraph is not a heading', 'one\ntwo\n---\nthree', { paras: ['one\ntwo\n---\nthree'], headings: [] }],
+  // Board-feed regressions (worker `board_post` tool-arg text): CRLF, literal escapes, code spans, underscore emphasis.
+  ['CRLF heading and list survive worker tool-arg newlines', '# Status\r\n\r\n**Done:** ok\r\n- one\r\n- two', { headings: [['H1', 'Status']], paras: ['Done: ok'], items: 2 }],
+  ['CR-only line endings normalize to lines', 'Line one\rLine two\r- item', { paras: ['Line one\nLine two'], items: 1 }],
+  ['literal backslash-n escapes unescape when no real newlines', '**Status:** done\\n- fixed board.js\\n- tests pass', { paras: ['Status: done'], items: 2 }],
+  ['literal escapes stay verbatim inside fencing and code spans', 'Run `echo hi\\nthere` now', { paras: ['Run echo hi\\nthere now'], ems: 0 }],
+  ['a Windows path mentioning an escape stays literal', 'Open C:\\new\\notes.txt please', { paras: ['Open C:\\new\\notes.txt please'] }],
+  ['multi-backtick code span keeps inner ticks', 'Use ``a ` b`` inline here.', { paras: ['Use a ` b inline here.'] }],
+  ['multi-line code span renders as code', 'Use `some\ncode` span here.', { paras: ['Use some\ncode span here.'] }],
+  ['underscore emphasis at word boundaries', 'This is _italic_ and __bold__ text.', { paras: ['This is italic and bold text.'], ems: 1, strongs: 1 }],
+  ['snake_case identifiers stay literal', 'Call foo_bar_baz() and set MAX_DOM_MESSAGES = 500.', { paras: ['Call foo_bar_baz() and set MAX_DOM_MESSAGES = 500.'], ems: 0, strongs: 0 }],
 ];
 test('the markdown the models write: fences, links, tables and escapes', async ({ browser }) => {
   const stub = await startStub();
