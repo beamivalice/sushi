@@ -1523,7 +1523,8 @@ pub const Scheduler = struct {
             if ((span[0] <= 0 or span[1] < span[0]) and self.untimed.items.len - n <= backlog) break;
             // An op's time starts where the buffer before it ended: a buffer begun early waits there for its fence.
             const from = @max(span[0], self.gpu_last_end);
-            self.noteGpuSpan(stats, span, done.phase);
+            const dropped = done.cmd.droppedDispatches();
+            self.noteGpuSpanWithDropped(stats, span, done.phase, dropped);
             if (timeline.dispatchEnabled()) done.cmd.emitDispatchTimeline(span, done.phase);
             if (done.kernels.n > 0 and span[0] > 0 and span[1] >= span[0])
                 profiler.noteKernels(done.kernels, if (span[1] > from) @intFromFloat((span[1] - from) * 1e9) else 0);
@@ -1534,13 +1535,17 @@ pub const Scheduler = struct {
     }
 
     pub fn noteGpuSpan(self: *Scheduler, stats: *Stats, span: [2]f64, before: u8) void {
+        self.noteGpuSpanWithDropped(stats, span, before, 0);
+    }
+
+    fn noteGpuSpanWithDropped(self: *Scheduler, stats: *Stats, span: [2]f64, before: u8, dropped_dispatches: u32) void {
         if (span[0] <= 0 or span[1] < span[0]) {
             stats.gpu_untimed += 1;
             self.gpu_last_end = 0;
             return;
         }
         const from = @max(span[0], self.gpu_last_end);
-        timeline.recordGpuPass(span[0], span[1], before);
+        timeline.recordGpuPassWithDropped(span[0], span[1], before, dropped_dispatches);
         if (span[1] > from) stats.gpu_busy_ns += @intFromFloat((span[1] - from) * 1e9);
         if (self.gpu_last_end > 0 and span[0] > self.gpu_last_end and span[0] - self.gpu_last_end < gap_limit_s) {
             const gap: u64 = @intFromFloat((span[0] - self.gpu_last_end) * 1e9);

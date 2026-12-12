@@ -29,7 +29,9 @@ const mtl_gpu_family_metal4: isize = 5002;
 const mtl_stage_dispatch: usize = 1 << 27;
 const mtl4_visibility_device: usize = 1 << 0;
 const mtl4_counter_heap_type_timestamp: isize = 1;
-const m4_counter_heap_cap: u32 = 4096;
+const m4_counter_heap_chunk: u32 = 4096;
+const m4_counter_heap_max_chunks: u32 = 8;
+const m4_counter_heap_cap: u32 = m4_counter_heap_chunk * m4_counter_heap_max_chunks;
 const m4_param_align: usize = 16;
 const m4_param_init_cap: usize = 64 * 1024;
 const m4_wait_timeout_ms: u64 = 60_000;
@@ -717,84 +719,30 @@ fn trackExternalDedup(
     };
 }
 
-const PipelineMeta = struct {
-    fn_name: []u8,
-    flags: []timeline.DispatchFlag,
-    ints: []timeline.DispatchInt,
-    max_threads: usize,
-    static_tg_mem: usize,
+var next_pso_id: std.atomic.Value(u32) = .init(1);
 
-    fn deinit(self: *PipelineMeta) void {
-        const alloc = std.heap.c_allocator;
-        alloc.free(self.fn_name);
-        if (self.flags.len > 0) alloc.free(self.flags);
-        if (self.ints.len > 0) alloc.free(self.ints);
-    }
-};
-
-var pipe_meta_mu: std.c.pthread_mutex_t = .{};
-var pipe_meta_map: std.AutoHashMapUnmanaged(usize, PipelineMeta) = .empty;
-var pipe_meta_count: std.atomic.Value(usize) = .init(0);
-
-fn registerPipelineMeta(
-    raw: id,
+fn registerPsoDef(
     function: []const u8,
     flags: []const Flag,
     ints: []const IntConstant,
     max_threads: usize,
     static_tg_mem: usize,
-) void {
-    if (!timeline.dispatchEnabled()) return;
-    const key = @intFromPtr(raw orelse return);
-    const alloc = std.heap.c_allocator;
-    const name_dup = alloc.dupe(u8, function) catch return;
-    errdefer alloc.free(name_dup);
-    const flags_dup: []timeline.DispatchFlag = if (flags.len > 0) blk: {
-        const dst = alloc.alloc(timeline.DispatchFlag, flags.len) catch return;
-        for (flags, dst) |f, *d| d.* = .{ .index = @intCast(f.index), .value = f.value };
-        break :blk dst;
-    } else &.{};
-    errdefer if (flags_dup.len > 0) alloc.free(flags_dup);
-    const ints_dup: []timeline.DispatchInt = if (ints.len > 0) blk: {
-        const dst = alloc.alloc(timeline.DispatchInt, ints.len) catch return;
-        for (ints, dst) |ci, *d| d.* = .{ .index = @intCast(ci.index), .value = ci.value };
-        break :blk dst;
-    } else &.{};
-    errdefer if (ints_dup.len > 0) alloc.free(ints_dup);
-
-    _ = std.c.pthread_mutex_lock(&pipe_meta_mu);
-    defer _ = std.c.pthread_mutex_unlock(&pipe_meta_mu);
-    const gop = pipe_meta_map.getOrPut(alloc, key) catch {
-        alloc.free(name_dup);
-        if (flags_dup.len > 0) alloc.free(flags_dup);
-        if (ints_dup.len > 0) alloc.free(ints_dup);
-        return;
-    };
-    if (gop.found_existing) gop.value_ptr.deinit();
-    gop.value_ptr.* = .{
-        .fn_name = name_dup,
-        .flags = flags_dup,
-        .ints = ints_dup,
-        .max_threads = max_threads,
-        .static_tg_mem = static_tg_mem,
-    };
-    pipe_meta_count.store(pipe_meta_map.count(), .release);
-}
-
-fn unregisterPipelineMeta(raw: id) void {
-    if (pipe_meta_count.load(.acquire) == 0) return;
-    const key = @intFromPtr(raw orelse return);
-    _ = std.c.pthread_mutex_lock(&pipe_meta_mu);
-    defer _ = std.c.pthread_mutex_unlock(&pipe_meta_mu);
-    if (pipe_meta_map.fetchRemove(key)) |kv| {
-        var val = kv.value;
-        val.deinit();
-        pipe_meta_count.store(pipe_meta_map.count(), .release);
-    }
+) u32 {
+    if (!timeline.dispatchEnabled()) return 0;
+    const pso_id = next_pso_id.fetchAdd(1, .monotonic);
+    var fbuf: [32]timeline.DispatchFlag = undefined;
+    var ibuf: [32]timeline.DispatchInt = undefined;
+    const nf = @min(flags.len, fbuf.len);
+    for (flags[0..nf], fbuf[0..nf]) |f, *d| d.* = .{ .index = @intCast(f.index), .value = f.value };
+    const ni = @min(ints.len, ibuf.len);
+    for (ints[0..ni], ibuf[0..ni]) |ci, *d| d.* = .{ .index = @intCast(ci.index), .value = ci.value };
+    timeline.recordPsoDef(pso_id, function, max_threads, static_tg_mem, fbuf[0..nf], ibuf[0..ni]);
+    return pso_id;
 }
 
 const M4DispatchRec = struct {
-    pipe: id,
+    pso_id: u32,
+    dag_level: u32,
     grid: Size,
     group: Size,
     groups: bool,
@@ -821,6 +769,7 @@ const M4Slot = struct {
     wait_events: [8]EventPoint = undefined,
     wait_event_n: u8 = 0,
     cur_pipe: id = null,
+    cur_pso_id: u32 = 0,
     cur_addr: [max_buffer_slots]u64 = @splat(std.math.maxInt(u64)),
     queue_barrier_done: bool = false,
     serial: bool = false,
@@ -830,50 +779,66 @@ const M4Slot = struct {
     has_err_fb: bool = false,
     failed_latched: bool = false,
     fb: ?*FeedbackBox = null,
-    counter_heap: id = null,
+    counter_heaps: [m4_counter_heap_max_chunks]id = @splat(null),
     dispatches: std.ArrayListUnmanaged(M4DispatchRec) = .empty,
+    dispatch_batch_buf: std.ArrayListUnmanaged(u8) = .empty,
     ts_next: u32 = 0,
     ts_gran: u8 = 0xFF,
+    dropped_dispatches: u32 = 0,
     state: *M4State,
     next_free: ?*M4Slot = null,
 
-    fn ensureCounterHeap(self: *M4Slot) id {
-        if (self.counter_heap != null) return self.counter_heap;
+    fn ensureCounterHeapChunk(self: *M4Slot, chunk_idx: u32) id {
+        if (chunk_idx >= m4_counter_heap_max_chunks) return null;
+        if (self.counter_heaps[chunk_idx] != null) return self.counter_heaps[chunk_idx];
         if (!self.state.counter_heap_ok) return null;
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
         const desc = send(id, send(id, objc_getClass("MTL4CounterHeapDescriptor"), "alloc", .{}), "init", .{}) orelse return null;
         defer send(void, desc, "release", .{});
         send(void, desc, "setType:", .{mtl4_counter_heap_type_timestamp});
-        send(void, desc, "setCount:", .{@as(usize, m4_counter_heap_cap)});
+        send(void, desc, "setCount:", .{@as(usize, m4_counter_heap_chunk)});
         var ns_error: id = null;
-        self.counter_heap = send(id, self.state.dev_raw, "newCounterHeapWithDescriptor:error:", .{ desc, &ns_error });
-        return self.counter_heap;
+        self.counter_heaps[chunk_idx] = send(id, self.state.dev_raw, "newCounterHeapWithDescriptor:error:", .{ desc, &ns_error });
+        return self.counter_heaps[chunk_idx];
     }
 
     inline fn beginDispatchTimestamp(self: *M4Slot, enc: id) ?u32 {
         if (self.ts_gran == 0xFF) return null;
-        if (self.ts_next + 2 > m4_counter_heap_cap) return null;
+        if (self.ts_next + 2 > m4_counter_heap_cap) {
+            self.dropped_dispatches += 1;
+            return null;
+        }
         const write_sel = replay_sels.m4_write_timestamp orelse return null;
-        const heap = self.ensureCounterHeap() orelse return null;
         const idx0 = self.ts_next;
-        sendSel(void, enc, write_sel, .{ @as(isize, self.ts_gran), heap, @as(usize, idx0) });
+        const chunk_idx = idx0 / m4_counter_heap_chunk;
+        const local_idx = idx0 % m4_counter_heap_chunk;
+        const heap = self.ensureCounterHeapChunk(chunk_idx) orelse {
+            self.dropped_dispatches += 1;
+            return null;
+        };
+        sendSel(void, enc, write_sel, .{ @as(isize, self.ts_gran), heap, @as(usize, local_idx) });
         return idx0;
     }
 
-    inline fn endDispatchTimestamp(self: *M4Slot, enc: id, idx0_opt: ?u32, pipe: id, grid: Size, group: Size, groups: bool) void {
+    inline fn endDispatchTimestamp(self: *M4Slot, enc: id, idx0_opt: ?u32, pso_id: u32, dag_level: u32, grid: Size, group: Size, groups: bool) void {
         const idx0 = idx0_opt orelse return;
         const write_sel = replay_sels.m4_write_timestamp orelse return;
-        const heap = self.counter_heap orelse return;
-        sendSel(void, enc, write_sel, .{ @as(isize, self.ts_gran), heap, @as(usize, idx0 + 1) });
+        const chunk_idx = idx0 / m4_counter_heap_chunk;
+        const local_idx = idx0 % m4_counter_heap_chunk;
+        const heap = self.counter_heaps[chunk_idx] orelse return;
+        sendSel(void, enc, write_sel, .{ @as(isize, self.ts_gran), heap, @as(usize, local_idx + 1) });
         self.ts_next = idx0 + 2;
         self.dispatches.append(std.heap.c_allocator, .{
-            .pipe = pipe,
+            .pso_id = pso_id,
+            .dag_level = dag_level,
             .grid = grid,
             .group = group,
             .groups = groups,
             .ts_idx = idx0,
-        }) catch {};
+        }) catch {
+            self.dropped_dispatches += 1;
+        };
     }
 
     fn trackExternal(self: *M4Slot, raw: id) void {
@@ -963,8 +928,14 @@ const M4Slot = struct {
         if (self.ext_res_set) |rs| send(void, rs, "release", .{});
         self.freeStaleBuffers();
         self.stale_bufs.deinit(std.heap.c_allocator);
-        if (self.counter_heap) |h| send(void, h, "release", .{});
+        for (&self.counter_heaps) |*h| {
+            if (h.*) |heap| {
+                send(void, heap, "release", .{});
+                h.* = null;
+            }
+        }
         self.dispatches.deinit(std.heap.c_allocator);
+        self.dispatch_batch_buf.deinit(std.heap.c_allocator);
         self.state.removeInternalBuffer(self.param_buf);
         send(void, self.param_buf, "release", .{});
         send(void, self.arg_table, "release", .{});
@@ -1004,7 +975,11 @@ const M4State = struct {
     touch_cb: id,
     touch_ev_val: u64 = 0,
     counter_heap_ok: bool = false,
+    has_sample_timestamps: bool = false,
     ts_freq: u64 = std.time.ns_per_s,
+    cal_cpu_ns: u64 = 0,
+    cal_gpu_ticks: u64 = 0,
+    cal_last_ns: u64 = 0,
     free_slots: ?*M4Slot = null,
     all_slots: std.ArrayList(*M4Slot) = .empty,
 
@@ -1181,6 +1156,7 @@ const M4State = struct {
         slot.param_used = 0;
         slot.wait_event_n = 0;
         slot.cur_pipe = null;
+        slot.cur_pso_id = 0;
         slot.cur_addr = @splat(std.math.maxInt(u64));
         slot.queue_barrier_done = false;
         slot.serial = false;
@@ -1192,7 +1168,21 @@ const M4State = struct {
         slot.fb = null;
         slot.dispatches.clearRetainingCapacity();
         slot.ts_next = 0;
+        slot.dropped_dispatches = 0;
         slot.ts_gran = if (self.counter_heap_ok) (timeline.dispatchGranularity() orelse 0xFF) else 0xFF;
+        if (slot.ts_gran != 0xFF and self.has_sample_timestamps) {
+            const now = timeline.nowNs();
+            if (self.cal_cpu_ns == 0 or now -| self.cal_last_ns >= 2 * std.time.ns_per_s) {
+                var cpu_ts: u64 = 0;
+                var gpu_ts: u64 = 0;
+                send(void, self.dev_raw, "sampleTimestamps:gpuTimestamp:", .{ &cpu_ts, &gpu_ts });
+                if (cpu_ts > 0 and gpu_ts > 0) {
+                    self.cal_cpu_ns = cpu_ts;
+                    self.cal_gpu_ticks = gpu_ts;
+                    self.cal_last_ns = now;
+                }
+            }
+        }
         slot.ext_bufs.clearRetainingCapacity();
         slot.ext_seen.clearRetainingCapacity();
         return slot;
@@ -1403,6 +1393,7 @@ fn probeMetal4Inner(raw: id) error{ MetalUnavailable, OutOfMemory }!*M4State {
         const f = send(u64, raw, "queryTimestampFrequency", .{});
         break :blk if (f > 0) f else std.time.ns_per_s;
     } else std.time.ns_per_s;
+    const has_sample_timestamps = verifyObjcMethod(raw, sel("sampleTimestamps:gpuTimestamp:"), "v@:^Q^Q", false);
 
     if (has_end_encoding) send(void, probe_enc, "endEncoding", .{});
     send(void, touch_cb, "endCommandBuffer", .{});
@@ -1417,6 +1408,7 @@ fn probeMetal4Inner(raw: id) error{ MetalUnavailable, OutOfMemory }!*M4State {
         .touch_alloc = touch_alloc,
         .touch_cb = touch_cb,
         .counter_heap_ok = counter_heap_ok,
+        .has_sample_timestamps = has_sample_timestamps,
         .ts_freq = ts_freq,
     };
     return m4;
@@ -1544,11 +1536,12 @@ pub const Device = struct {
         };
         const max_threads = send(usize, state, "maxTotalThreadsPerThreadgroup", .{});
         const static_tg_mem = send(usize, state, "staticThreadgroupMemoryLength", .{});
-        registerPipelineMeta(state, function, flags, ints, max_threads, static_tg_mem);
+        const pso_id = registerPsoDef(function, flags, ints, max_threads, static_tg_mem);
         return .{
             .raw = state,
             .max_threads = max_threads,
             .static_tg_mem = static_tg_mem,
+            .pso_id = pso_id,
         };
     }
 
@@ -1615,11 +1608,12 @@ pub const Device = struct {
         };
         const max_threads = send(usize, state, "maxTotalThreadsPerThreadgroup", .{});
         const static_tg_mem = send(usize, state, "staticThreadgroupMemoryLength", .{});
-        registerPipelineMeta(state, function, flags, ints, max_threads, static_tg_mem);
+        const pso_id = registerPsoDef(function, flags, ints, max_threads, static_tg_mem);
         return .{
             .raw = state,
             .max_threads = max_threads,
             .static_tg_mem = static_tg_mem,
+            .pso_id = pso_id,
         };
     }
 
@@ -1824,9 +1818,10 @@ pub const Pipeline = struct {
     /// Static `threadgroup` memory bytes allocated by the specialized pipeline (`staticThreadgroupMemoryLength`),
     /// populated by all `Device` compute-pipeline constructors (`0` on synthetic/dry-run `Pipeline` literals).
     static_tg_mem: usize = 0,
+    /// Immutable timeline dictionary ID emitted once via `gpu.pso_def` when `SUSHI_TIMELINE_DISPATCH` is active (`0` when off).
+    pso_id: u32 = 0,
 
     pub fn release(p: Pipeline) void {
-        unregisterPipelineMeta(p.raw);
         send(void, p.raw, "release", .{});
     }
 };
@@ -1895,9 +1890,10 @@ pub const Recorder = struct {
     pub const slots = max_buffer_slots;
     const Bind = struct { index: u8, set: u8 = no_set, raw: id, gpu_addr: u64 = 0, offset: usize };
     const Bytes = struct { index: u8, at: u32, len: u32 };
-    const Cmd = struct { pipe: id, binds: [2]u32, bytes: [2]u32, grid: Size, group: Size, groups: bool, level: u32 };
+    const Cmd = struct { pipe: id, pso_id: u32 = 0, binds: [2]u32, bytes: [2]u32, grid: Size, group: Size, groups: bool, level: u32 };
 
     pipe: id = null,
+    pipe_pso_id: u32 = 0,
     buf: [slots]Bind = undefined,
     bytes_at: [slots]Bytes = undefined,
     buf_set: u32 = 0,
@@ -1955,13 +1951,14 @@ pub const Recorder = struct {
             r.byte_recs.ensureUnusedCapacity(a, @popCount(m)) catch @panic("engine: out of memory recording a pass");
             while (m != 0) : (m &= m - 1) r.byte_recs.appendAssumeCapacity(r.bytes_at[@ctz(m)]);
         }
-        r.cmds.append(a, .{ .pipe = r.pipe, .binds = .{ b0, @intCast(r.binds.items.len) }, .bytes = .{ y0, @intCast(r.byte_recs.items.len) }, .grid = grid, .group = group, .groups = groups, .level = r.next_level }) catch
+        r.cmds.append(a, .{ .pipe = r.pipe, .pso_id = r.pipe_pso_id, .binds = .{ b0, @intCast(r.binds.items.len) }, .bytes = .{ y0, @intCast(r.byte_recs.items.len) }, .grid = grid, .group = group, .groups = groups, .level = r.next_level }) catch
             @panic("engine: out of memory recording a pass");
     }
 
     /// Drops what is held: the pass's encoder starts with nothing bound.
     pub fn clear(r: *Recorder) void {
         r.pipe = null;
+        r.pipe_pso_id = 0;
         r.buf_set = 0;
         r.bytes_set = 0;
         r.cmds.clearRetainingCapacity();
@@ -2088,7 +2085,7 @@ pub const Recorder = struct {
                 sendSel(void, enc, sels.dispatch_groups, .{ c.grid, c.group })
             else
                 sendSel(void, enc, sels.dispatch_threads, .{ c.grid, c.group });
-            slot.endDispatchTimestamp(enc, ts_idx0, c.pipe, c.grid, c.group, c.groups);
+            slot.endDispatchTimestamp(enc, ts_idx0, c.pso_id, c.level, c.grid, c.group, c.groups);
         }
         r.clear();
         return barriers;
@@ -2108,10 +2105,12 @@ pub const Pass = struct {
         bound_pipeline = state.raw;
         if (p.rec) |r| {
             r.pipe = state.raw;
+            r.pipe_pso_id = state.pso_id;
             return;
         }
         std.debug.assert(replay_sels_ready);
         if (p.m4) |slot| {
+            slot.cur_pso_id = state.pso_id;
             if (slot.cur_pipe != state.raw) {
                 sendSel(void, p.encoder, replay_sels.set_pipeline, .{state.raw});
                 slot.cur_pipe = state.raw;
@@ -2184,7 +2183,7 @@ pub const Pass = struct {
             ts_idx0 = slot.beginDispatchTimestamp(p.encoder);
         }
         sendSel(void, p.encoder, replay_sels.dispatch_threads, .{ grid, group });
-        if (p.m4) |slot| slot.endDispatchTimestamp(p.encoder, ts_idx0, slot.cur_pipe, grid, group, false);
+        if (p.m4) |slot| slot.endDispatchTimestamp(p.encoder, ts_idx0, slot.cur_pso_id, 0, grid, group, false);
     }
 
     /// Opens the compute encoder if it was deferred (e.g. `beginConcurrent`).
@@ -2283,7 +2282,7 @@ pub const Pass = struct {
             ts_idx0 = slot.beginDispatchTimestamp(p.encoder);
         }
         sendSel(void, p.encoder, replay_sels.dispatch_groups, .{ grid, group });
-        if (p.m4) |slot| slot.endDispatchTimestamp(p.encoder, ts_idx0, slot.cur_pipe, grid, group, true);
+        if (p.m4) |slot| slot.endDispatchTimestamp(p.encoder, ts_idx0, slot.cur_pso_id, 0, grid, group, true);
     }
 
     /// Ends the encoding and drops the command buffer without running it.
@@ -2502,13 +2501,19 @@ pub const Committed = struct {
         return .{ send(f64, c.cmd, "GPUStartTime", .{}), send(f64, c.cmd, "GPUEndTime", .{}) };
     }
 
-    /// Resolves per-dispatch Metal 4 `MTL4CounterHeap` timestamps and emits `gpu.dispatch` timeline events
-    /// carrying each pipeline's live `MTLFunctionConstantValues` and PSO limits. Call after GPU completion
-    /// and before `release()`.
+    /// Number of Metal 4 dispatches dropped due to `MTL4CounterHeap` saturation or OOM on this pass.
+    pub fn droppedDispatches(c: Committed) u32 {
+        if (c.m4) |slot| return slot.dropped_dispatches;
+        return 0;
+    }
+
+    /// Resolves per-dispatch Metal 4 `MTL4CounterHeap` timestamps and emits a batched sequence of compact
+    /// `gpu.dispatch` timeline events referencing `gpu.pso_def` dictionary entries (`pso_id`). Uses
+    /// `MTLDevice.sampleTimestamps:gpuTimestamp:` calibration (or back-anchors to `span[1]`) so queued CBs
+    /// waiting on fences never shift backward onto prior CBs. Call after GPU completion and before `release()`.
     pub fn emitDispatchTimeline(c: Committed, span: [2]f64, phase: u8) void {
         const slot = c.m4 orelse return;
         if (slot.timed_out or slot.dispatches.items.len == 0) return;
-        const heap = slot.counter_heap orelse return;
         if (!std.math.isFinite(span[0]) or !std.math.isFinite(span[1]) or span[0] <= 0 or span[1] < span[0] or span[1] >= 1e10) return;
         const count: usize = slot.ts_next;
         if (count < 2) return;
@@ -2516,69 +2521,68 @@ pub const Committed = struct {
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
         const Range = extern struct { location: usize, length: usize };
-        const data = send(id, heap, "resolveCounterRange:", .{Range{ .location = 0, .length = count }}) orelse return;
-        const byte_len = send(usize, data, "length", .{});
-        if (byte_len < count * @sizeOf(u64)) return;
-        const raw_ptr = send(?*const anyopaque, data, "bytes", .{}) orelse return;
-        const entries: [*]const u64 = @ptrCast(@alignCast(raw_ptr));
-
-        const freq: u128 = @max(@as(u128, slot.state.ts_freq), 1);
-        const pass_start_ns: u64 = @intFromFloat(span[0] * 1e9);
-        var first_tick: u64 = 0;
-        for (slot.dispatches.items) |rec| {
-            const t0 = entries[rec.ts_idx];
-            if (t0 > 0) {
-                first_tick = t0;
-                break;
-            }
+        const n_chunks: usize = (count + m4_counter_heap_chunk - 1) / m4_counter_heap_chunk;
+        var chunk_ptrs: [m4_counter_heap_max_chunks]?[*]const u64 = @splat(null);
+        for (0..n_chunks) |ci| {
+            const heap = slot.counter_heaps[ci] orelse return;
+            const remaining = count - ci * m4_counter_heap_chunk;
+            const chunk_len = @min(remaining, m4_counter_heap_chunk);
+            const data = send(id, heap, "resolveCounterRange:", .{Range{ .location = 0, .length = chunk_len }}) orelse return;
+            const byte_len = send(usize, data, "length", .{});
+            if (byte_len < chunk_len * @sizeOf(u64)) return;
+            const raw_ptr = send(?*const anyopaque, data, "bytes", .{}) orelse return;
+            chunk_ptrs[ci] = @ptrCast(@alignCast(raw_ptr));
         }
 
-        var name_buf: [256]u8 = undefined;
-        var flags_buf: [32]timeline.DispatchFlag = undefined;
-        var ints_buf: [32]timeline.DispatchInt = undefined;
+        const freq: i128 = @max(@as(i128, slot.state.ts_freq), 1);
+        const cal_offset_ns: i128 = if (slot.state.cal_cpu_ns > 0 and slot.state.cal_gpu_ticks > 0)
+            @as(i128, slot.state.cal_cpu_ns) - @as(i128, slot.state.cal_gpu_ticks)
+        else
+            0;
+        const pass_end_ns: u64 = @intFromFloat(span[1] * 1e9);
+
+        const alloc = std.heap.c_allocator;
+        slot.dispatch_batch_buf.clearRetainingCapacity();
+        slot.dispatch_batch_buf.ensureUnusedCapacity(alloc, slot.dispatches.items.len * 224) catch {};
+        var line_buf: [320]u8 = undefined;
 
         for (slot.dispatches.items) |rec| {
-            const t0 = entries[rec.ts_idx];
-            const t1 = entries[rec.ts_idx + 1];
+            const ci = rec.ts_idx / m4_counter_heap_chunk;
+            const li = rec.ts_idx % m4_counter_heap_chunk;
+            const entries = chunk_ptrs[ci].?;
+            const t0 = entries[li];
+            const t1 = entries[li + 1];
             const dt_ticks: u64 = if (t1 >= t0 and t0 > 0) t1 - t0 else 0;
-            const dur_ns: u64 = @intCast((@as(u128, dt_ticks) * std.time.ns_per_s) / freq);
-            const rel_ticks: u64 = if (first_tick > 0 and t0 >= first_tick) t0 - first_tick else 0;
-            const rel_ns: u64 = @intCast((@as(u128, rel_ticks) * std.time.ns_per_s) / freq);
-            const ts_ns: u64 = pass_start_ns + rel_ns;
+            const dur_ns: u64 = @intCast(@divTrunc(@as(i128, dt_ticks) * std.time.ns_per_s, freq));
 
-            var name_len: usize = 0;
-            var n_flags: usize = 0;
-            var n_ints: usize = 0;
-            var max_threads: usize = 0;
-            var static_tg_mem: usize = 0;
-            if (rec.pipe) |raw_pipe| {
-                _ = std.c.pthread_mutex_lock(&pipe_meta_mu);
-                if (pipe_meta_map.get(@intFromPtr(raw_pipe))) |meta| {
-                    name_len = @min(meta.fn_name.len, name_buf.len);
-                    @memcpy(name_buf[0..name_len], meta.fn_name[0..name_len]);
-                    n_flags = @min(meta.flags.len, flags_buf.len);
-                    @memcpy(flags_buf[0..n_flags], meta.flags[0..n_flags]);
-                    n_ints = @min(meta.ints.len, ints_buf.len);
-                    @memcpy(ints_buf[0..n_ints], meta.ints[0..n_ints]);
-                    max_threads = meta.max_threads;
-                    static_tg_mem = meta.static_tg_mem;
-                }
-                _ = std.c.pthread_mutex_unlock(&pipe_meta_mu);
-            }
-            const kname = if (name_len > 0) name_buf[0..name_len] else "unknown";
-            timeline.recordGpuDispatch(
+            // On Apple Silicon, `MTL4CounterHeap` entries are hardware ticks at `queryTimestampFrequency`
+            // (24 MHz = mach_absolute_time) and `sampleTimestamps:gpuTimestamp:` returns both CPU and GPU
+            // timestamps in nanoseconds, so `(t0 * 1e9 / freq) + (cal_cpu_ns - cal_gpu_ns)` yields exact
+            // `CLOCK_UPTIME_RAW` nanoseconds immune to pre-dispatch fence waits.
+            const ts_ns: u64 = if (t0 > 0) blk: {
+                const raw_ns: i128 = @divTrunc(@as(i128, t0) * std.time.ns_per_s, freq) + cal_offset_ns;
+                break :blk if (raw_ns > 0) @intCast(raw_ns) else pass_end_ns -| dur_ns;
+            } else pass_end_ns -| dur_ns;
+
+            if (timeline.formatGpuDispatchRef(
+                &line_buf,
                 ts_ns,
                 dur_ns,
                 phase,
-                kname,
+                rec.pso_id,
+                rec.dag_level,
+                slot.ts_gran,
                 .{ rec.grid.x, rec.grid.y, rec.grid.z },
                 .{ rec.group.x, rec.group.y, rec.group.z },
                 rec.groups,
-                max_threads,
-                static_tg_mem,
-                flags_buf[0..n_flags],
-                ints_buf[0..n_ints],
-            );
+            )) |line| {
+                slot.dispatch_batch_buf.appendSlice(alloc, line) catch {
+                    timeline.appendBatch(line);
+                };
+            }
+        }
+        if (slot.dispatch_batch_buf.items.len > 0) {
+            timeline.appendBatch(slot.dispatch_batch_buf.items);
         }
     }
 
@@ -3344,18 +3348,41 @@ test "metal: Metal 4 MTL4CounterHeap emits per-dispatch timestamps with live fun
 
     const data = try tmp_dir.dir.readFileAlloc(io, "m4_dispatch.jsonl", t.allocator, .limited(64 * 1024));
     defer t.allocator.free(data);
+    try t.expectEqual(@as(u64, 0), timeline.droppedCount());
+    try t.expect(std.mem.indexOf(u8, data, "\"event\":\"gpu.pso_def\"") != null);
     try t.expect(std.mem.indexOf(u8, data, "\"event\":\"gpu.dispatch\"") != null);
     try t.expect(std.mem.indexOf(u8, data, test_scale_fn) != null);
     try t.expect(std.mem.indexOf(u8, data, "\"phase\":2") != null);
     try t.expect(std.mem.indexOf(u8, data, "\"fc_flags\":{") != null);
     try t.expect(std.mem.indexOf(u8, data, "\"fc_ints\":{\"0\":") != null);
-    // Verify JSON parses cleanly and hardware timestamp dur_ns > 0 on Apple Silicon Metal 4!
+    try t.expect(std.mem.indexOf(u8, data, "\"dag_level\":0") != null);
+    try t.expect(std.mem.indexOf(u8, data, "\"granularity\":1") != null);
+
+    // Verify gpu.pso_def + gpu.dispatch link cleanly via pso_id and calibrated ts_ns aligns with CLOCK_UPTIME_RAW!
+    var pso_def_id: ?i64 = null;
+    var disp_pso_id: ?i64 = null;
+    var disp_dur_ns: i64 = 0;
+    var disp_ts_ns: i64 = 0;
     var it = std.mem.tokenizeScalar(u8, data, '\n');
-    const line = it.next().?;
-    const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, line, .{});
-    defer parsed.deinit();
-    const dur_ns = parsed.value.object.get("dur_ns").?.integer;
-    try t.expect(dur_ns > 0);
-    const meta = parsed.value.object.get("meta").?.object;
-    try t.expect(meta.get("pso_max_threads").?.integer > 0);
+    while (it.next()) |line| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, line, .{});
+        defer parsed.deinit();
+        const ev = parsed.value.object.get("event").?.string;
+        const meta = parsed.value.object.get("meta").?.object;
+        if (std.mem.eql(u8, ev, "gpu.pso_def")) {
+            pso_def_id = meta.get("pso_id").?.integer;
+            try t.expect(meta.get("pso_max_threads").?.integer > 0);
+        } else if (std.mem.eql(u8, ev, "gpu.dispatch")) {
+            disp_pso_id = meta.get("pso_id").?.integer;
+            disp_dur_ns = parsed.value.object.get("dur_ns").?.integer;
+            disp_ts_ns = parsed.value.object.get("ts_ns").?.integer;
+        }
+    }
+    try t.expect(pso_def_id != null and disp_pso_id != null);
+    try t.expectEqual(pso_def_id.?, disp_pso_id.?);
+    try t.expect(disp_dur_ns > 0);
+    // Calibrated timestamp must be within 100ms of span[0]..span[1] (proving CLOCK_UPTIME_RAW alignment!)
+    const span0_ns: i64 = @intFromFloat(span[0] * 1e9);
+    const diff_abs: i64 = @intCast(@abs(disp_ts_ns - span0_ns));
+    try t.expect(diff_abs < 100 * std.time.ns_per_ms);
 }

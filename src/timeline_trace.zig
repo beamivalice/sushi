@@ -31,8 +31,9 @@ pub const DispatchInt = struct {
 };
 var fd: c_int = -1;
 var atexit_registered: bool = false;
-var write_buf: [65536]u8 = undefined;
+var write_buf: [262144]u8 = undefined;
 var write_len: usize = 0;
+var dropped_records: std.atomic.Value(u64) = .init(0);
 
 /// Fast-path check: single acquire load once initialized.
 pub inline fn enabled() bool {
@@ -125,15 +126,31 @@ fn flushAtExit() callconv(.c) void {
     flush();
 }
 
-fn flushLocked() void {
-    if (fd < 0 or write_len == 0) return;
+fn writeAllFd(dst_fd: c_int, data: []const u8) bool {
     var off: usize = 0;
-    while (off < write_len) {
-        const n = std.c.write(fd, write_buf[off..write_len].ptr, write_len - off);
-        if (n <= 0) break;
+    while (off < data.len) {
+        const n = std.c.write(dst_fd, data[off..].ptr, data.len - off);
+        if (n < 0) {
+            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+            return false;
+        }
+        if (n == 0) return false;
         off += @intCast(n);
     }
+    return true;
+}
+
+fn flushLocked() void {
+    if (fd < 0 or write_len == 0) return;
+    if (!writeAllFd(fd, write_buf[0..write_len])) {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+    }
     write_len = 0;
+}
+
+/// Number of dropped records/flushes due to buffer overflow or I/O errors since process/test start.
+pub fn droppedCount() u64 {
+    return dropped_records.load(.acquire);
 }
 
 /// Flush any buffered JSONL records to disk. Safe to call when disabled.
@@ -144,33 +161,59 @@ pub fn flush() void {
     flushLocked();
 }
 
-fn appendLine(line: []const u8) void {
+/// Append a pre-formatted batch of complete JSONL lines under a single mutex acquisition.
+pub fn appendBatch(chunk: []const u8) void {
+    if (chunk.len == 0 or state.load(.acquire) != 2) return;
     _ = std.c.pthread_mutex_lock(&mu);
     defer _ = std.c.pthread_mutex_unlock(&mu);
     if (fd < 0) return;
-    if (line.len > write_buf.len) {
+    if (chunk.len > write_buf.len) {
         flushLocked();
-        _ = std.c.write(fd, line.ptr, line.len);
+        if (!writeAllFd(fd, chunk)) {
+            _ = dropped_records.fetchAdd(1, .monotonic);
+        }
         return;
     }
-    if (write_len + line.len > write_buf.len) flushLocked();
-    @memcpy(write_buf[write_len..][0..line.len], line);
-    write_len += line.len;
+    if (write_len + chunk.len > write_buf.len) flushLocked();
+    @memcpy(write_buf[write_len..][0..chunk.len], chunk);
+    write_len += chunk.len;
+}
+
+fn appendLine(line: []const u8) void {
+    appendBatch(line);
 }
 
 /// Record a GPU hardware command-buffer pass span (`span` in seconds from Metal `GPUStartTime`/`GPUEndTime`).
 pub fn recordGpuPass(start_s: f64, end_s: f64, phase: u8) void {
+    recordGpuPassWithDropped(start_s, end_s, phase, 0);
+}
+
+/// Record a GPU hardware command-buffer pass span plus optional dropped dispatch timestamp count.
+pub fn recordGpuPassWithDropped(start_s: f64, end_s: f64, phase: u8, dropped_dispatches: u32) void {
     if (!enabled()) return;
     if (!std.math.isFinite(start_s) or !std.math.isFinite(end_s)) return;
     if (start_s <= 0 or end_s <= start_s or end_s >= 1e10) return;
     const ts_ns: u64 = @intFromFloat(start_s * 1e9);
     const dur_ns: u64 = @intFromFloat((end_s - start_s) * 1e9);
-    var line_buf: [256]u8 = undefined;
-    const line = std.fmt.bufPrint(
-        &line_buf,
-        "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"gpu\",\"event\":\"gpu.pass\",\"tid\":\"gpu0\",\"layer\":-1,\"bytes\":0,\"meta\":{{\"phase\":{d}}}}}\n",
-        .{ ts_ns, dur_ns, phase },
-    ) catch return;
+    var line_buf: [320]u8 = undefined;
+    const line = if (dropped_dispatches > 0)
+        std.fmt.bufPrint(
+            &line_buf,
+            "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"gpu\",\"event\":\"gpu.pass\",\"tid\":\"gpu0\",\"layer\":-1,\"bytes\":0,\"meta\":{{\"phase\":{d},\"dropped_dispatches\":{d}}}}}\n",
+            .{ ts_ns, dur_ns, phase, dropped_dispatches },
+        ) catch {
+            _ = dropped_records.fetchAdd(1, .monotonic);
+            return;
+        }
+    else
+        std.fmt.bufPrint(
+            &line_buf,
+            "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"gpu\",\"event\":\"gpu.pass\",\"tid\":\"gpu0\",\"layer\":-1,\"bytes\":0,\"meta\":{{\"phase\":{d}}}}}\n",
+            .{ ts_ns, dur_ns, phase },
+        ) catch {
+            _ = dropped_records.fetchAdd(1, .monotonic);
+            return;
+        };
     appendLine(line);
 }
 
@@ -203,7 +246,112 @@ fn appendFmt(buf: []u8, pos: *usize, comptime fmt: []const u8, args: anytype) er
     pos.* += out.len;
 }
 
-/// Record a single hardware-timed Metal 4 compute dispatch with live FC and PSO metadata.
+/// Record a once-per-PSO dictionary definition (`gpu.pso_def`) mapping `pso_id` -> kernel name, live FCs, and PSO limits.
+pub fn recordPsoDef(
+    pso_id: u32,
+    kernel: []const u8,
+    pso_max_threads: usize,
+    pso_tg_bytes: usize,
+    fc_flags: []const DispatchFlag,
+    fc_ints: []const DispatchInt,
+) void {
+    if (!enabled()) return;
+    const ts_ns = nowNs();
+    var line_buf: [1536]u8 = undefined;
+    var pos: usize = 0;
+    appendFmt(
+        &line_buf,
+        &pos,
+        "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":0,\"lane\":\"gpu\",\"event\":\"gpu.pso_def\",\"tid\":\"gpu0\",\"layer\":-1,\"bytes\":0,\"meta\":{{\"pso_id\":{d},\"kernel\":\"",
+        .{ ts_ns, pso_id },
+    ) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    appendJsonEscaped(&line_buf, &pos, kernel) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    appendFmt(
+        &line_buf,
+        &pos,
+        "\",\"pso_max_threads\":{d},\"pso_tg_bytes\":{d}",
+        .{ pso_max_threads, pso_tg_bytes },
+    ) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    if (fc_flags.len > 0) {
+        appendFmt(&line_buf, &pos, ",\"fc_flags\":{{", .{}) catch {
+            _ = dropped_records.fetchAdd(1, .monotonic);
+            return;
+        };
+        for (fc_flags, 0..) |f, i| {
+            if (i > 0) appendFmt(&line_buf, &pos, ",", .{}) catch {
+                _ = dropped_records.fetchAdd(1, .monotonic);
+                return;
+            };
+            appendFmt(&line_buf, &pos, "\"{d}\":{}", .{ f.index, f.value }) catch {
+                _ = dropped_records.fetchAdd(1, .monotonic);
+                return;
+            };
+        }
+        appendFmt(&line_buf, &pos, "}}", .{}) catch {
+            _ = dropped_records.fetchAdd(1, .monotonic);
+            return;
+        };
+    }
+    if (fc_ints.len > 0) {
+        appendFmt(&line_buf, &pos, ",\"fc_ints\":{{", .{}) catch {
+            _ = dropped_records.fetchAdd(1, .monotonic);
+            return;
+        };
+        for (fc_ints, 0..) |ci, i| {
+            if (i > 0) appendFmt(&line_buf, &pos, ",", .{}) catch {
+                _ = dropped_records.fetchAdd(1, .monotonic);
+                return;
+            };
+            appendFmt(&line_buf, &pos, "\"{d}\":{d}", .{ ci.index, ci.value }) catch {
+                _ = dropped_records.fetchAdd(1, .monotonic);
+                return;
+            };
+        }
+        appendFmt(&line_buf, &pos, "}}", .{}) catch {
+            _ = dropped_records.fetchAdd(1, .monotonic);
+            return;
+        };
+    }
+    appendFmt(&line_buf, &pos, "}}}}\n", .{}) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    appendLine(line_buf[0..pos]);
+}
+
+/// Format a compact dictionary-referenced `gpu.dispatch` line into `buf` (for lock-free per-CB batching).
+pub fn formatGpuDispatchRef(
+    buf: []u8,
+    ts_ns: u64,
+    dur_ns: u64,
+    phase: u8,
+    pso_id: u32,
+    dag_level: u32,
+    granularity: u8,
+    grid: [3]usize,
+    tg: [3]usize,
+    groups: bool,
+) ?[]const u8 {
+    return std.fmt.bufPrint(
+        buf,
+        "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"gpu\",\"event\":\"gpu.dispatch\",\"tid\":\"gpu0\",\"layer\":-1,\"bytes\":0,\"meta\":{{\"pso_id\":{d},\"phase\":{d},\"dag_level\":{d},\"granularity\":{d},\"grid\":[{d},{d},{d}],\"tg\":[{d},{d},{d}],\"groups\":{}}}}}\n",
+        .{ ts_ns, dur_ns, pso_id, phase, dag_level, granularity, grid[0], grid[1], grid[2], tg[0], tg[1], tg[2], groups },
+    ) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return null;
+    };
+}
+
+/// Record a single hardware-timed Metal 4 compute dispatch with inline FC and PSO metadata.
 pub fn recordGpuDispatch(
     ts_ns: u64,
     dur_ns: u64,
@@ -308,13 +456,26 @@ pub fn recordCpuSpan(event: []const u8, dur_ns: u64, layer: i32) void {
     if (!enabled() or dur_ns == 0) return;
     const end_ns = nowNs();
     const ts_ns = if (end_ns >= dur_ns) end_ns - dur_ns else 0;
-    var line_buf: [256]u8 = undefined;
-    const line = std.fmt.bufPrint(
+    var line_buf: [320]u8 = undefined;
+    var pos: usize = 0;
+    appendFmt(
         &line_buf,
-        "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"cpu\",\"event\":\"{s}\",\"tid\":\"main\",\"layer\":{d},\"bytes\":0}}\n",
-        .{ ts_ns, dur_ns, event, layer },
-    ) catch return;
-    appendLine(line);
+        &pos,
+        "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"cpu\",\"event\":\"",
+        .{ ts_ns, dur_ns },
+    ) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    appendJsonEscaped(&line_buf, &pos, event) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    appendFmt(&line_buf, &pos, "\",\"tid\":\"main\",\"layer\":{d},\"bytes\":0}}\n", .{layer}) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    appendLine(line_buf[0..pos]);
 }
 
 /// Test-only helper to direct timeline output to an explicit file path and reset cleanly.
@@ -334,6 +495,7 @@ pub fn openPathForTest(path_z: [*:0]const u8) !void {
     if (opened < 0) return error.OpenFailed;
     fd = opened;
     write_len = 0;
+    dropped_records.store(0, .release);
     state.store(2, .release);
 }
 
@@ -371,22 +533,22 @@ test "timeline_trace emits valid sushi.timeline.v1 JSONL across gpu, cpu, and ss
     defer closeForTest();
 
     recordGpuPass(10.0, 10.004, 1);
+    recordGpuPassWithDropped(10.005, 10.008, 1, 3);
     recordGpuPass(std.math.nan(f64), 10.005, 1);
     recordGpuPass(10.0, std.math.inf(f64), 1);
     recordGpuPass(10.0, 1e12, 1);
-    recordGpuDispatch(
-        10_000_100_000,
-        42_000,
-        1,
+    recordPsoDef(
+        7,
         "sushi_rg_fold_test",
-        .{ 64, 1, 1 },
-        .{ 128, 1, 1 },
-        true,
         1024,
         4096,
         &.{.{ .index = 2, .value = true }},
         &.{ .{ .index = 0, .value = 64 }, .{ .index = 1, .value = 8 } },
     );
+    var ref_buf: [320]u8 = undefined;
+    if (formatGpuDispatchRef(&ref_buf, 10_000_100_000, 42_000, 1, 7, 3, 1, .{ 64, 1, 1 }, .{ 128, 1, 1 }, true)) |ref_line| {
+        appendBatch(ref_line);
+    }
     recordSsdPread(2, 10_002_000_000, 1_500_000, 1024 * 1024, true, 1024 * 1024);
     recordBounceCopy(2, 10_003_500_000, 120_000, 512 * 1024);
     recordSlabWait(18, 800_000, 1024 * 1024);
@@ -394,6 +556,7 @@ test "timeline_trace emits valid sushi.timeline.v1 JSONL across gpu, cpu, and ss
     recordCpuSpan("cpu.engram_wait", 250_000, 14);
     flush();
 
+    try t.expectEqual(@as(u64, 0), droppedCount());
     const data = try tmp_dir.dir.readFileAlloc(io, "trace.jsonl", t.allocator, .limited(64 * 1024));
     defer t.allocator.free(data);
 
@@ -407,8 +570,12 @@ test "timeline_trace emits valid sushi.timeline.v1 JSONL across gpu, cpu, and ss
         try t.expect(parsed.value.object.get("event") != null);
         lines += 1;
     }
-    try t.expectEqual(@as(usize, 7), lines);
+    try t.expectEqual(@as(usize, 9), lines);
     try t.expect(std.mem.indexOf(u8, data, "\"event\":\"gpu.pass\"") != null);
+    try t.expect(std.mem.indexOf(u8, data, "\"dropped_dispatches\":3") != null);
+    try t.expect(std.mem.indexOf(u8, data, "\"event\":\"gpu.pso_def\"") != null);
+    try t.expect(std.mem.indexOf(u8, data, "\"pso_id\":7") != null);
+    try t.expect(std.mem.indexOf(u8, data, "\"dag_level\":3") != null);
     try t.expect(std.mem.indexOf(u8, data, "\"event\":\"gpu.dispatch\"") != null);
     try t.expect(std.mem.indexOf(u8, data, "\"kernel\":\"sushi_rg_fold_test\"") != null);
     try t.expect(std.mem.indexOf(u8, data, "\"fc_flags\":{\"2\":true}") != null);
