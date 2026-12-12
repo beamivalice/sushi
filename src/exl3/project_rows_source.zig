@@ -156,7 +156,7 @@ const ROWS_NAX_FOLD_HALF: []const u8 =
     \\  for (uint r = sg; r < h_rows; r += SGS) {
     \\    float4 v = 0.0f;
     \\    for (uint k = 0u; k < KPARTS; k++) {
-    \\      const threadgroup float *pr = tgm + (r * KPARTS + k) * 128u + lane;
+    \\      const threadgroup float *pr = tgm + (r * KPARTS + k) * 128u + (lane ^ ((r & 3u) << 3u));
     \\      v += float4(pr[0], pr[32], pr[64], pr[96]);
     \\    }
     \\    v = exl3_h128(v, lane);
@@ -174,7 +174,7 @@ const ROWS_NAX_FOLD_HALF_ROPE: []const u8 =
     \\  for (uint r = sg; r < h_rows; r += SGS) {
     \\    float4 v = 0.0f;
     \\    for (uint k = 0u; k < KPARTS; k++) {
-    \\      const threadgroup float *pr = tgm + (r * KPARTS + k) * 128u + lane;
+    \\      const threadgroup float *pr = tgm + (r * KPARTS + k) * 128u + (lane ^ ((r & 3u) << 3u));
     \\      v += float4(pr[0], pr[32], pr[64], pr[96]);
     \\    }
     \\    v = exl3_h128(v, lane);
@@ -600,9 +600,12 @@ const ROWS_NAX_BODY: [:0]const u8 =
     \\  const uint row = uint(origin.y) + 8u * h;
     \\  if (row < uint(ROWS)) {
     \\    if constexpr (FOLD || KPARTS > 1u) {
-    \\      threadgroup float4 *const tp = (threadgroup float4 *)(tgm + (uint(origin.y) * KPARTS + kslice) * 128u + col0 * 32u + uint(origin.x));
-    \\      tp[0] = float4(destination[4u * h], destination[4u * h + 1u], destination[4u * h + 2u], destination[4u * h + 3u]);
-    \\      tp[4] = float4(destination[8u + 4u * h], destination[8u + 4u * h + 1u], destination[8u + 4u * h + 2u], destination[8u + 4u * h + 3u]);
+    \\      // Spread each eight-lane store across 32 banks. XOR within each 32-column
+    \\      // block keeps the fold reads contiguous as a set and preserves float4 alignment.
+    \\      const uint slot = (uint(origin.x) >> 2u) ^ ((uint(origin.y) & 3u) << 1u);
+    \\      threadgroup float4 *const tp = (threadgroup float4 *)(tgm + (uint(origin.y) * KPARTS + kslice) * 128u + col0 * 32u);
+    \\      tp[slot] = float4(destination[4u * h], destination[4u * h + 1u], destination[4u * h + 2u], destination[4u * h + 3u]);
+    \\      tp[slot ^ 4u] = float4(destination[8u + 4u * h], destination[8u + 4u * h + 1u], destination[8u + 4u * h + 2u], destination[8u + 4u * h + 3u]);
     \\    } else {
     \\      for (uint ct = 0u; ct < 2u; ct++) {
     \\        for (uint c = 0u; c < 4u; c++) {
@@ -627,7 +630,7 @@ const ROWS_NAX_BODY: [:0]const u8 =
     \\      const uint r = i / 128u;
     \\      const uint c = i - r * 128u;
     \\      float sum = 0.0f;
-    \\      for (uint k = 0u; k < KPARTS; k++) sum += tgm[(r * KPARTS + k) * 128u + c];
+    \\      for (uint k = 0u; k < KPARTS; k++) sum += tgm[(r * KPARTS + k) * 128u + (c ^ ((r & 3u) << 3u))];
     \\      exl3_store(y + (size_t)((r_base + r) * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + c, exl3_out(sum));
     \\    }
     \\  }
