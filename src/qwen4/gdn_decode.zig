@@ -149,7 +149,6 @@ const K1S_SETUP_PRE =
 
 const K1S_SETUP_TG =
     \\threadgroup float qs[K1S_CAP][DK], ks[K1S_CAP][DK], vs[K1S_CAP][DV];
-    \\threadgroup float gb[K1S_CAP][2];
 ;
 
 const K1S_SETUP_POST =
@@ -173,14 +172,22 @@ const K1S_STEP_BODY =
     \\    uint cb = kind == 0 ? hk * DK : (kind == 1 ? HK * DK + hk * DK : 2 * HK * DK + hv * DV);
     \\    T act[4];
     \\    float sumsq = 0.0f;
+    \\    metal::vec<T, 4> xt[4];
+    \\    #pragma clang loop unroll(full)
+    \\    for (int tap = 0; tap < 4; ++tap) {
+    \\      int w = t + tap;
+    \\      xt[tap] = w < 3
+    \\          ? *(const device metal::vec<T, 4>*)(conv_state + uint(w) * uint(C) + cb + lane * 4)
+    \\          : *(const device metal::vec<T, 4>*)(qkv + uint(w - 3) * uint(C) + cb + lane * 4);
+    \\    }
     \\    for (int i = 0; i < 4; ++i) {
     \\      uint ch = cb + lane * 4 + i;
+    \\      const metal::vec<T, 4> cw = *(const device metal::vec<T, 4>*)(conv_w + ch * 4);
     \\      float acc = 0.0f;
-    \\      for (int tap = 0; tap < 4; ++tap) {
-    \\        int w = t + tap;
-    \\        const T xv = w < 3 ? conv_state[w * C + ch] : qkv[(w - 3) * C + ch];
-    \\        acc += float(xv) * float(conv_w[ch * 4 + tap]);
-    \\      }
+    \\      acc += float(xt[0][i]) * float(cw.x);
+    \\      acc += float(xt[1][i]) * float(cw.y);
+    \\      acc += float(xt[2][i]) * float(cw.z);
+    \\      acc += float(xt[3][i]) * float(cw.w);
     \\      const T conv = T(acc);
     \\      T sy = T(1) / (T(1) + metal::exp(metal::abs(conv))); T sig = conv < T(0) ? sy : T(1) - sy;
     \\      act[i] = conv * sig;
@@ -199,15 +206,18 @@ const K1S_STEP_BODY =
     \\  }
     \\  if (t0 == 0 && sg < 3 && part == 0 && (sg == 2 || hv % GRP == 0)) {
     \\    uint cb = sg == 0 ? hk * DK : (sg == 1 ? HK * DK + hk * DK : 2 * HK * DK + hv * DV);
-    \\    for (int i = 0; i < 4; ++i) {
-    \\      uint ch = cb + lane * 4 + i;
-    \\      for (int j = 0; j < 3; ++j) {
-    \\        int w = TL + j;
-    \\        conv_out[j * C + ch] = w < 3 ? conv_state[w * C + ch] : qkv[(w - 3) * C + ch];
-    \\      }
+    \\    uint ch0 = cb + lane * 4;
+    \\    for (int j = 0; j < 3; ++j) {
+    \\      int w = TL + j;
+    \\      *(device metal::vec<T, 4>*)(conv_out + uint(j) * uint(C) + ch0) = w < 3
+    \\          ? *(const device metal::vec<T, 4>*)(conv_state + uint(w) * uint(C) + ch0)
+    \\          : *(const device metal::vec<T, 4>*)(qkv + uint(w - 3) * uint(C) + ch0);
     \\    }
     \\  }
-    \\  if (sg == uint(NSG > 3 ? 3 : 0) && lane < uint(tc)) {
+    \\  // Keep (g, beta) per chunk step in simdgroup registers (tc <= K1S_CAP <= 9 < 32) and broadcast via
+    \\  // simd_shuffle so CAP=4 TG SRAM fits in 8,192 B exact (4 TGs/core instead of 3 at 8,224 B).
+    \\  float g_lane = 0.0f, beta_lane = 0.0f;
+    \\  if (lane < uint(tc)) {
     \\    const int lt = int(lane);
     \\    const int t = t0 + lt;
     \\    const bool ab_packed = (a_in_shape[2] == 2 * HV);
@@ -215,19 +225,20 @@ const K1S_STEP_BODY =
     \\    float ea = metal::precise::exp(float(A_log[hv]));
     \\    const T bv = ab_packed ? a_in[t * a_stride + HV + hv] : b_in[t * HV + hv];
     \\    T by = T(1) / (T(1) + metal::exp(metal::abs(bv))); T bsig = bv < T(0) ? by : T(1) - by;
-    \\    gb[lt][1] = float(bsig);
+    \\    beta_lane = float(bsig);
     \\    const float apd_raw = float(a_in[t * a_stride + hv]) + float(dt_bias[hv]);
     \\    const float apd = GATE_F32 ? apd_raw : float(T(apd_raw));
     \\    float sp = sushi_log1p(metal::precise::exp(apd));
     \\    const float g_raw = metal::precise::exp(-(ea * sp));
-    \\    gb[lt][0] = GATE_F32 ? g_raw : float(T(g_raw));
+    \\    g_lane = GATE_F32 ? g_raw : float(T(g_raw));
     \\  }
     \\  threadgroup_barrier(mem_flags::mem_threadgroup);
     \\  for (int lt = 0; lt < tc; ++lt) {
     \\    const int t = t0 + lt;
     \\    float kk[4], qq[4];
     \\    for (int i = 0; i < 4; ++i) { kk[i] = ks[lt][lane * 4 + i]; qq[i] = qs[lt][lane * 4 + i]; }
-    \\    const float g = gb[lt][0], beta = gb[lt][1];
+    \\    const float g = metal::simd_shuffle(g_lane, ushort(lt));
+    \\    const float beta = metal::simd_shuffle(beta_lane, ushort(lt));
     \\    #pragma clang loop unroll(full)
     \\    for (int j = 0; j < R_CAP; ++j) if (j < R) {
     \\      uint dv = row0 + j;
@@ -306,9 +317,11 @@ pub const K1S_NOCAP_SOURCE = k1sSeqSource(K1S_NOCAP_STORE);
 const K1S_FOLD_CONV_IN =
     \\  if (sg < 3 && (sg == 2 || hv % GRP == 0)) {
     \\    uint cb = sg == 0 ? hk * DK : (sg == 1 ? HK * DK + hk * DK : 2 * HK * DK + hv * DV);
-    \\    for (int i = 0; i < 4; ++i) {
-    \\      uint ch = cb + lane * 4 + i;
-    \\      for (int w = 0; w < 3 + TL; ++w) conv_in[w * C + ch] = w < 3 ? conv_state[w * C + ch] : qkv[(w - 3) * C + ch];
+    \\    uint ch0 = cb + lane * 4;
+    \\    for (int w = 0; w < 3 + TL; ++w) {
+    \\      *(device metal::vec<T, 4>*)(conv_in + uint(w) * uint(C) + ch0) = w < 3
+    \\          ? *(const device metal::vec<T, 4>*)(conv_state + uint(w) * uint(C) + ch0)
+    \\          : *(const device metal::vec<T, 4>*)(qkv + uint(w - 3) * uint(C) + ch0);
     \\    }
     \\  }
 ;
@@ -322,12 +335,17 @@ const K1S_FOLD_GATE =
     \\    sumsq = simd_sum(sumsq);
     \\    float inv = metal::precise::rsqrt(sumsq / float(DV) + eps);
     \\    uint base = ((uint(t0) + lt) * HV + hv) * DV + lane * 4;
+    \\    const metal::vec<T, 4> nw4 = *(const device metal::vec<T, 4>*)(norm_w + lane * 4);
+    \\    const metal::vec<T, 4> z4 = *(const device metal::vec<T, 4>*)(z + base);
+    \\    metal::vec<T, 4> out4;
+    \\    #pragma clang loop unroll(full)
     \\    for (int i = 0; i < 4; ++i) {
-    \\      const T normed = norm_w[lane * 4 + i] * T(xs[i] * inv);
-    \\      const T zv = z[base + i];
+    \\      const T normed = nw4[i] * T(xs[i] * inv);
+    \\      const T zv = z4[i];
     \\      T sy = T(1) / (T(1) + metal::exp(metal::abs(zv))); T sig = zv < T(0) ? sy : T(1) - sy;
-    \\      gated[base + i] = SWISH ? (zv * sig) * normed : normed * sig;
+    \\      out4[i] = SWISH ? (zv * sig) * normed : normed * sig;
     \\    }
+    \\    *(device metal::vec<T, 4>*)(gated + base) = out4;
     \\  }
 ;
 
@@ -484,36 +502,30 @@ pub const K1S_FOLD_NOCAP_SOURCE =
 // One threadgroup owns a head. Its stored-precision y stays in shared memory
 // for the norm-gate reduction; rollback also receives the convolution inputs.
 // CAP ({2, 4, 9}) selects one of three disjoint threadgroup buffers (4/8/18 KiB,
-// total 30.8 KiB <= 32 KiB) so Metal PSO specialization DCEs the unused buckets
+// total 30.0 KiB <= 32 KiB) so Metal PSO specialization DCEs the unused buckets
 // and preserves exact 4/8 KiB wave overlap while CAP and TL stay fc_int.
 const K1S_FOLD_TG =
     \\#ifdef SUSHI_METALLIB
     \\const int K1S_CAP = CAP;
     \\typedef float TgRowK[DK];
     \\typedef float TgRowV[DV];
-    \\typedef float TgRow2[2];
     \\threadgroup TgRowV tg2_ys[2];
     \\threadgroup TgRowK tg2_qs[2], tg2_ks[2];
     \\threadgroup TgRowV tg2_vs[2];
-    \\threadgroup TgRow2 tg2_gb[2];
     \\threadgroup TgRowV tg4_ys[4];
     \\threadgroup TgRowK tg4_qs[4], tg4_ks[4];
     \\threadgroup TgRowV tg4_vs[4];
-    \\threadgroup TgRow2 tg4_gb[4];
     \\threadgroup TgRowV tg9_ys[9];
     \\threadgroup TgRowK tg9_qs[9], tg9_ks[9];
     \\threadgroup TgRowV tg9_vs[9];
-    \\threadgroup TgRow2 tg9_gb[9];
     \\threadgroup TgRowV* ys = (CAP <= 2) ? tg2_ys : ((CAP <= 4) ? tg4_ys : tg9_ys);
     \\threadgroup TgRowK* qs = (CAP <= 2) ? tg2_qs : ((CAP <= 4) ? tg4_qs : tg9_qs);
     \\threadgroup TgRowK* ks = (CAP <= 2) ? tg2_ks : ((CAP <= 4) ? tg4_ks : tg9_ks);
     \\threadgroup TgRowV* vs = (CAP <= 2) ? tg2_vs : ((CAP <= 4) ? tg4_vs : tg9_vs);
-    \\threadgroup TgRow2* gb = (CAP <= 2) ? tg2_gb : ((CAP <= 4) ? tg4_gb : tg9_gb);
     \\#else
     \\constexpr int K1S_CAP = CAP;
     \\threadgroup float ys[K1S_CAP][DV];
     \\threadgroup float qs[K1S_CAP][DK], ks[K1S_CAP][DK], vs[K1S_CAP][DV];
-    \\threadgroup float gb[K1S_CAP][2];
     \\#endif
 ;
 
