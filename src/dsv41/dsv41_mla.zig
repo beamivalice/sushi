@@ -1405,6 +1405,21 @@ const PreJoined = struct {
 /// `q_flat` (`wq_b`, `[L, H*hd]`, or none when `pre.q_roped` is supplied) are its rows of projections that read no
 /// state, so a joined layer makes them once for every request (`attentionRows`); `z` the mixes the kernel rides.
 fn decodeHeads(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, L: usize, in: [3]A, q_flat: A, p0: usize, sh: *Shared, z: ?A, pre: PreJoined) !DecodeHeads {
+    var decode_args = try prepareHeads(sc, ctx, st, li, h, L, in, q_flat, p0, sh, z, pre);
+    var grouped = false;
+    var rode_split: ?kernels.HcSplit = null;
+    decode_args.grouped = &grouped;
+    decode_args.split = &rode_split;
+    const o = if (pre.span_dst) |sd|
+        try mla_joined.attnDecodeSpan(sc, decode_args, sd)
+    else
+        try kernels.attnDecode(sc, decode_args);
+    if (ctx.prof(L)) |p| try p.mark(.core, &.{o});
+    if (w_mod.width_probe) |t| try t.put("a_o_{d}", .{li}, o);
+    return .{ .o = o, .grouped = grouped, .split = rode_split };
+}
+
+fn prepareHeads(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, L: usize, in: [3]A, q_flat: A, p0: usize, sh: *Shared, z: ?A, pre: PreJoined) !kernels.DecodeArgs {
     const c = ctx.cfg;
     const ly = &ctx.layers[li];
     const ls = &st.layers[li];
@@ -1474,9 +1489,7 @@ fn decodeHeads(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, L: usize, 
         try t.put("a_q_{d}", .{li}, q);
         if (picks.topk.ctx != null) try t.put("a_topk_{d}", .{li}, picks.topk);
     }
-    var grouped = false;
-    var rode_split: ?kernels.HcSplit = null;
-    const decode_args: kernels.DecodeArgs = .{
+    return .{
         .q = q,
         .ring = ls.win.buf.array,
         .comp = if (picks.store) |st_c| st_c.buf.array else picks.comp_rows,
@@ -1496,19 +1509,10 @@ fn decodeHeads(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, L: usize, 
         .ratio = picks.ratio,
         // Grouped, the heads are the output projection's banks as they leave: no transposed copy from two rows on.
         .mixes = if (z) |zz| .{ .z = zz, .hc = c.hc_mult, .iters = c.hc_iters, .eps = try kernels.hcEps(sc, c.eps, c.hc_eps) } else null,
-        .split = &rode_split,
         .apart = ctx.attn_apart,
         .nax = ctx.attn_nax,
         .groups = if (ctx.tap == null and ctx.trace == null and w_mod.width_probe == null and c.heads % c.o_groups == 0) c.o_groups else 0,
-        .grouped = &grouped,
     };
-    const o = if (pre.span_dst) |sd|
-        try mla_joined.attnDecodeSpan(sc, decode_args, sd)
-    else
-        try kernels.attnDecode(sc, decode_args);
-    if (pf) |p| try p.mark(.core, &.{o});
-    if (w_mod.width_probe) |t| try t.put("a_o_{d}", .{li}, o);
-    return .{ .o = o, .grouped = grouped, .split = rode_split };
 }
 
 /// The output projection of decode heads `dh` (every request's rows of a joined layer, or one request's), expanding into
@@ -1655,6 +1659,9 @@ fn attentionRowsJoined(sc: *Scope, ctx: AttnCtx, li: usize, h: A, segs: []const 
         }
     };
 
+    var slots: [4]mla_joined.SpanSlot = undefined;
+    const batch = use_span and n <= slots.len and L <= mla_joined.max_batch_rows and ctx.attn_nax and
+        kernels.attnDecodeNaxFits(c.heads, c.head_dim, mlx.mlx_array_dtype(q_all), ctx.act, false, 0);
     for (segs, 0..) |sg, i| {
         const clen_sg = if (ly.ratio > 0) (sg.p0 + sg.rows) / ly.ratio else 0;
         // `c.latest(..., isKvSource)` is unreachable when `ly.ratio == 0` (e.g. layers 0..1 before the first KV source).
@@ -1676,6 +1683,15 @@ fn attentionRowsJoined(sc: *Scope, ctx: AttnCtx, li: usize, h: A, segs: []const 
             .span_dst = if (use_span) .{ .into = joined_out, .first = r0, .rows = L } else null,
             .idx = if (idx_all) |ia| .{ .q = try sg_sc.slice(ia.q, 0, r0, r1), .wts = try sg_sc.slice(ia.wts, 0, r0, r1) } else null,
         };
+        if (batch) {
+            // Retain slot-local projections and picks until all segments are ready.
+            var args = try prepareHeads(&sg_sc, ctx, sg.st, li, try sg_sc.slice(h, 0, r0, r1), sg.rows, mine, none, sg.p0, sg.sh, null, pre);
+            args.q = try attn_sc.share(args.q);
+            if (args.comp.ctx != null) args.comp = try attn_sc.share(args.comp);
+            if (args.topk.ctx != null) args.topk = try attn_sc.share(args.topk);
+            slots[i] = .{ .args = args, .first = r0 };
+            continue;
+        }
         const dh = try decodeHeads(&sg_sc, ctx, sg.st, li, try sg_sc.slice(h, 0, r0, r1), r1 - r0, mine, none, sg.p0, sg.sh, null, pre);
         if (use_span) {
             if (joined_out.ctx == null) joined_out = try attn_sc.keep(sg_sc.out(dh.o));
@@ -1685,6 +1701,7 @@ fn attentionRowsJoined(sc: *Scope, ctx: AttnCtx, li: usize, h: A, segs: []const 
             os[i] = try attn_sc.keep(sg_sc.out(dh.o));
         }
     }
+    if (batch) joined_out = try mla_joined.decodeBatch(&attn_sc, q_all, slots[0..n]);
     const res = blk: {
         var post_sc = ctx.scope();
         defer post_sc.deinit();
