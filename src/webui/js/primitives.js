@@ -1,23 +1,8 @@
-/* ============================================================================
-   SushiUI — Lean, Buildless, Self-Describing WebUI Primitives (`window.SushiUI`)
-   ============================================================================
-   Zero external dependencies, zero VDOM, zero `innerHTML` for user content.
-   Every primitive reflects 100% of its observable state onto semantic DOM
-   attributes (`data-ui`, `data-state`, `data-value`, `data-tone`, `data-pct`,
-   `data-busy`, `aria-*`, `hidden`) so coding agents and pure-Node tests
-   (`tests/test_webui_primitives.cjs`) can inspect and verify every transition
-   without launching a real browser.
-   ============================================================================ */
 (() => {
   "use strict";
 
   const SVG_NS = "http://www.w3.org/2000/svg";
 
-  /* --------------------------------------------------------------------------
-     Base DOM Helpers & Idempotent Patchers
-     @contract Build DOM nodes safely without `innerHTML` and patch attributes
-               only when values actually change (zero redundant mutations).
-     -------------------------------------------------------------------------- */
   function patchText(node, text) {
     const s = text == null ? "" : String(text);
     if (node && node.textContent !== s) node.textContent = s;
@@ -106,23 +91,6 @@
     return svg("svg", { width: size, height: size, "aria-hidden": "true" }, svg("use", { href: `#i-${name}` }));
   }
 
-  /* --------------------------------------------------------------------------
-     1. CollapsiblePane
-     @contract Inline collapsible disclosure pane with optional mutual-exclusion
-               groups (zero modal pop-ups).
-     @props    bind(paneEl, triggerEl, { id?, group?, open=false,
-                 closeOnEscape=true, closeTriggers=[], onToggle? })
-     @dom      paneEl:    data-ui="collapsible-pane" data-pane-id="<id>"
-                          [data-group="<g>"] data-state="open|closed"
-                          role="region" hidden=(!open)
-               triggerEl: .ui-pane-trigger aria-expanded="true|false"
-                          aria-controls="<paneEl.id>" data-ui-trigger="<id>"
-                          data-state="open|closed"
-     @api      { id, el, trigger, isOpen(), open(opts?), close(opts?),
-                 toggle(reason?), sync(), destroy() }
-               CollapsiblePane.closeGroup(group, exceptId?)
-     @events   onToggle(isOpen, { reason })
-     -------------------------------------------------------------------------- */
   const paneGroups = new Map();
   const activePanes = new WeakMap();
   let paneSeq = 0;
@@ -274,24 +242,6 @@
     },
   };
 
-  /* --------------------------------------------------------------------------
-     2. SegmentedControl
-     @contract Single-select segmented button bar with keyboard arrow/Home/End
-               navigation and optional lock state.
-     @props    create({ id?, label, mode="group"|"tablist"|"radiogroup",
-                 size="sm"|"xs", full=false, options:[{value,label,title?,
-                 tip?,term?,disabled?}], value?, locked=false, className?,
-                 onChange? })
-               bind(groupEl, { mode="group", attr="data-value", value?, onChange? })
-     @dom      root:   .seg.ui-seg data-ui="segmented-control"
-                       data-value="<v>" data-locked="true|false"
-                       role="group|tablist|radiogroup" aria-label="<label>"
-               button: data-value="<v>" data-selected="true|false"
-                       aria-pressed / aria-selected / aria-checked="true|false"
-     @api      { el, getValue(), setValue(v, {silent?,focus?}), setLocked(on),
-                 setOptions(opts), updateOption(v, patch), state(), destroy() }
-     @events   onChange(nextValue, prevValue)
-     -------------------------------------------------------------------------- */
   const SegmentedControl = {
     create(opts) {
       const mode = opts.mode || "group";
@@ -594,21 +544,6 @@
     },
   };
 
-  /* --------------------------------------------------------------------------
-     3. StatusPill
-     @contract Compact semantic badge/pill with optional leading dot and click
-               handler (for interactive chips like Fast Model or @coordinator).
-     @props    create({ id?, tag="span"|"button", label="", tone="neutral",
-                 dot=null, mono=false, tip?, term?, title?, className?,
-                 hidden=false, onClick? })
-     @dom      <span|button class="badge ui-pill tone-<tone>"
-                 data-ui="status-pill" data-tone="<tone>" data-dot="<dot|none>">
-                 <span class="dot <dot>" aria-hidden="true" hidden?></span>
-                 <span class="ui-pill-label [mono]">label</span>
-               </span|button>
-     @api      { el, update({ label?, tone?, dot?, tip?, term?, title?, hidden? }),
-                 state(), destroy() }
-     -------------------------------------------------------------------------- */
   const StatusPill = {
     create(opts = {}) {
       const tag = opts.tag === "button" ? "button" : "span";
@@ -721,25 +656,6 @@
     },
   };
 
-  /* --------------------------------------------------------------------------
-     4. MeterBar
-     @contract Accessible utilization/progress meter with threshold-driven tone
-               escalation (`ok` / `warn` / `err`) and optional caption slots.
-     @props    create({ id?, role="meter"|"progressbar", label, value=0, max=100,
-                 thresholds=null|{warn,err}, tone="info", height=6,
-                 captionLeft?, captionRight?, actions?, className?, hidden? })
-               sync(meterEl, fillEl, { value, max, thresholds?, tone? })
-     @dom      <div class="ui-meter" data-ui="meter-bar" data-value=".."
-                 data-max=".." data-pct="0..100" data-tone="ok|info|warn|err|accent">
-                 <div class="ui-meter-head">...</div>
-                 <div class="ui-meter-track" role="meter" aria-valuemin="0"
-                   aria-valuemax="100" aria-valuenow="<pct>" aria-label="..">
-                   <span class="ui-meter-fill" style="width:<pct>%"></span>
-                 </div>
-               </div>
-     @api      { el, update({ value?, max?, thresholds?, tone?, captionLeft?,
-                 captionRight?, actions?, hidden? }), state(), destroy() }
-     -------------------------------------------------------------------------- */
   function computeMeter(value, max, thresholds, fallbackTone) {
     const rawV = Number(value);
     const v = Number.isFinite(rawV) ? Math.max(0, rawV) : 0;
@@ -871,20 +787,6 @@
     },
   };
 
-  /* --------------------------------------------------------------------------
-     5. ActionButton
-     @contract Stateful button with async busy guard (`run()`), semantic variant,
-               and optional toggle (`aria-pressed`).
-     @props    create({ id?, type="button", label, iconName?, variant="default",
-                 size="sm"|"md"|"xs", action="", busyLabel="", disabled=false,
-                 pressed=null, title?, ariaLabel?, tip?, className?, hidden?,
-                 onClick? })
-     @dom      <button class="btn <size> [variant] ui-btn" data-ui="action-button"
-                 data-variant=".." data-action=".." data-busy="true|false"
-                 aria-busy="true"? aria-pressed="true|false"?>
-     @api      { el, setLabel(t), setVariant(v), setDisabled(d), setPressed(p),
-                 setHidden(h), run(busyText, asyncFn), state(), destroy() }
-     -------------------------------------------------------------------------- */
   const ActionButton = {
     create(opts = {}) {
       let baseLabel = String(opts.label ?? "");
@@ -1038,21 +940,6 @@
     },
   };
 
-  /* --------------------------------------------------------------------------
-     6. FieldRow
-     @contract Unified labeled form field wrapper (`layout: "stack"` or `"row"`)
-               with inline action, hint, warning, and live validation error.
-     @props    create({ name, label, control, layout="stack"|"row", forId?,
-                 help?, hint?, tip?, term?, badges?, inlineAction?, className? })
-     @dom      <div class="ui-field" data-ui="field-row" data-name=".."
-                 data-layout="stack|row" data-dirty="true|false"
-                 data-invalid="true|false" data-locked="true|false">
-                 <label|div class="ui-field-lab">...</label|div>
-                 <div class="ui-field-ctl">...<div class="ui-field-err" role="alert"></div></div>
-               </div>
-     @api      { el, setError(msg), setWarn(msg), setHint(msg), setHelp(msg),
-                 setDirty(on), setLocked(on), state(), destroy() }
-     -------------------------------------------------------------------------- */
   let fieldSeq = 0;
   const FieldRow = {
     create(opts = {}) {
@@ -1183,24 +1070,6 @@
     },
   };
 
-  /* --------------------------------------------------------------------------
-     7. DataTable
-     @contract Keyed data table with sticky header, `data-col` cells, empty
-               state, row selection, and in-place row preservation (`preserveKey`)
-               so periodic polls never clobber a focused inline editor.
-     @props    create({ id?, ariaLabel, columns:[{key,label,align?,className?}],
-                 rowKey:(item)=>string, renderRow:(item,tr,{isSelected,isPreserved})=>void,
-                 emptyText="No items.", onSelect?, className?, tbodyClass? })
-     @dom      <div class="tablewrap ui-table-wrap" data-ui="data-table"
-                 data-row-count="N" data-selected-key="..">
-                 <table class="tbl ui-table"><thead>..</thead><tbody>
-                   <tr data-row-key=".." data-selected="true|false"><td data-col="..">..</td></tr>
-                 </tbody></table>
-                 <div class="ui-table-empty" hidden?>..</div>
-               </div>
-     @api      { el, table, tbody, setRows(items, { selectedKey?, preserveKey? }),
-                 getRow(key), state(), destroy() }
-     -------------------------------------------------------------------------- */
   const DataTable = {
     create(opts) {
       const cols = Array.isArray(opts.columns) ? opts.columns : [];
@@ -1351,21 +1220,6 @@
     },
   };
 
-  /* --------------------------------------------------------------------------
-     8. PixelAvatar
-     @contract Deterministic 64x64@2x (32px CSS default, 16x16 crispEdges grid)
-               transparent-alpha SVG pixel-creature generator keyed by worker
-               name/noun with zero network calls and zero opaque background fill.
-     @props    create({ name, size=32, dead=false, title? })
-               hash(seed) -> uint32 (FNV-1a)
-     @dom      <span class="ui-avatar" data-ui="pixel-avatar" data-seed="<base>"
-                 data-kind="mascot|generated" data-dead="true|false"
-                 aria-hidden="true" style="width:..;height:..">
-                 <svg viewBox="0 0 16 16" width=".." height=".."
-                   shape-rendering="crispEdges"><rect .../>...</svg>
-               </span>
-     @api      { el, update({ name?, size?, dead?, title? }), state(), destroy() }
-     -------------------------------------------------------------------------- */
   const MASCOTS = Object.assign(Object.create(null), {
     "salmon-sushi": {
       pal: { O: "#fb7185", S: "#f97316", P: "#fed7aa", W: "#f8fafc", G: "#cbd5e1", N: "#1e293b" },
@@ -1575,17 +1429,6 @@
     },
   };
 
-  /* --------------------------------------------------------------------------
-     9. ToastBanner (`UI.Banner` + `UI.toast`)
-     @contract Contextual inline status/error banner and floating deduplicated
-               toasts with accessible roles (`alert` for errors, `status` else).
-     @props    Banner.bind(nodeEl) -> { el, show(message, {tone="err"}), clear(), state() }
-               toast(message, tone="ok", { stay=false, host? }) -> HTMLElement|null
-     @dom      banner: data-ui="banner" data-tone="info|ok|warn|err"
-                       data-visible="true|false" role="alert|status" hidden
-               toast:  data-ui="toast" data-tone="ok|info|warn|err"
-                       data-msg="<message>" role="alert|status"
-     -------------------------------------------------------------------------- */
   const Banner = {
     bind(nodeEl) {
       if (!nodeEl) return null;

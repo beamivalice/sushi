@@ -1,13 +1,8 @@
 "use strict";
-/* sushi chat: one self-contained page the engine serves at / and /chat.
-   It talks only to this server's OpenAI-compatible API. */
 
 const LOGO = "data:image/webp;base64,UklGRigEAABXRUJQVlA4IBwEAAAwFwCdASpgAGAAPpVAmUglpCIhK5dt4LASiWIA0tVcet4q3VH9QG2Y8ynnb6clvNGAMbV9hv1S7V+aNOM40jhKD86z+aSOf/8f+wJVRcTolN0TE9ldmM/3NqNATSXga3bdH6FDcK/UhakM1u+rvMTuQ5bOn0NMMN3y+/+RQSc03q2eQqqEkVskZzTUgevWVbStvoyzfVbTOXcJCP+9iRVXNTbhVyZCMbtlpVtMrVePkEIPD+uIIgDakSke0cgTm3jY6AD++/YAGuiQrITz4FKJrQnouMJEnedkfqae+qXDfm0teTDQUHGLr3IqPW2dQb3bmefEK4JxZLTp+duT5sglK8wgl9n/HWD7snUu7W8C3qI5VsJ+POHabvA/FPW9Eh0/ZfxF0NEIk0Zns7CeClUQ6MR63bxLkax7wU3Lipcp90gCk4jv1oOIX/ocYGGi9ggQ2/pxLi+iGfLMlGRDl24pKQLeyL6yTm/oy+gZR5ierEpmtDaTaxrH0pEknoquutTY8c/BH4C7Trgcyd6t5Uk71B5pk4qJFAMMGeOqBfti6CxO/285gmLZHdTH6vUnYIu5wmnGp48154YURwp/3TVHbBKG+Ql1oZkQfoZBwI87nGlhbn+R3GTkOSm6zpLBpvcqE3+k5W+b8ytB93rmO5q2EOkk8wxYOYq8tC6E0KGlLEbEeYRhP63d80O87Yb37QYe2nok4ov92kkoNaz0n8UsUqKEbojF1tkRpubl0RTOtCbNtacJw0nPNHnFyzIK+X99msqT+AFAUYW/d0uDOwWUizkqAdTWnMY0qTp5rPT3xoYwP07JRokja1KIBSDNxeETmQ8rtG+4bqXTbAxLUfx5HuyYwY6JWenlRNxfKTjWf/ls9TqLfvsSdfBWJ5wSOBa0cV0B7iVnTPQY0U4IvmZwmsTMMxPQFZVIJ1Wrn2qnb00VtCFmzPZymXL48lWRTLEZmf4XqSB7nnO6u3cwTnbLjvWXRI91UBf/t1RBT937Ny+VYdrtmW25oqT5JsIAEtzgSUCJdtf1O9liN6FAY+kzYVdSSvmoDzFM6u5USK1LK2PDJ+2A9jsFhtu2V2dP1FBYgZohWIIOHoKA2Ml2zWrvjFKnmF8Rni/LID/t+W/N4Wzs2oYG2Ofq+atHA22ktnKmC3XeOdsa1/TbXL6w2Ul61m/jRVFeKXiYnPf9o4jmwrg1MZHJgNHKx/uepcyZ8mTxjf6uGHQoUCsmE4B4q4qbCSJIr8SG9990QqAnQA5l8I2EiQrEMxGzz99/5T6cOGleqtQOySmPr20PQmDWczdWyWK5NX/sz8g/c0c0YI3iGSBR2GzmUEGOKejIUiIUtSSnRKwtdY8Iz6rpztOPm9q93NkGI1nQAF4acfQroP3SfKfMRQU82iCJCAAAAA==";
 const $ = (id) => document.getElementById(id);
 
-/* ------------------------------------------------------------
-   Utilities
-   ------------------------------------------------------------ */
 function fmtInt(value) {
   return fmtTokens(value);
 }
@@ -159,9 +154,6 @@ function dropStore(key) {
   } catch {}
 }
 
-/* ------------------------------------------------------------
-   API + key
-   ------------------------------------------------------------ */
 let apiKey = readStore("sushi-api-key") || "";
 let keyOverlayPath = null;
 const apiPathOnly = (path) => String(path).split("?")[0];
@@ -246,10 +238,6 @@ function renderForgetKey() {
 
 const postJson = (path, body) => apiJson(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 
-/* ------------------------------------------------------------
-   Models: the one place /v1/models is read. The top bar, the chat picker, the Models tab and the dashboard
-   strip subscribe; an identical answer notifies nobody, and loads and unloads run through `act`.
-   ------------------------------------------------------------ */
 // Load failures this session recorded: only a refusal needs one, since the server keeps no record of it and lists the
 // model unloaded. A note is { message, seq }, `seq` the models read last sent when it was written. A model the server
 // lists loaded, loading or failed has its own answer, which owns the row from then on (a failure it reports is its
@@ -433,9 +421,6 @@ function renderServerStatus() {
 }
 modelStore.subscribe(renderServerStatus);
 
-/* ------------------------------------------------------------
-   Theme
-   ------------------------------------------------------------ */
 const THEME_MODES = ["system", "day", "night"];
 const THEME_LABELS = { system: "System", day: "Light", night: "Dark" };
 const THEME_ICONS = { system: "#i-auto", day: "#i-sun", night: "#i-moon" };
@@ -471,10 +456,6 @@ function setupThemeMode() {
   });
 }
 
-/* ------------------------------------------------------------
-   Tooltips: one #tip for every [data-tip] (plain text). Hover shows it after a pause, keyboard focus at once; the
-   pointer may move onto it; leaving, blur, Escape, a press or a scroll hides it. It never covers its anchor.
-   ------------------------------------------------------------ */
 const tipState = { anchor: null, timer: 0 };
 function tipOpen(anchor) {
   const tip = $("tip");

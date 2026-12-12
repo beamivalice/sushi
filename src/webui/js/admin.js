@@ -92,7 +92,6 @@ function effortPostBody(fam, drafts, defaultWord) {
   return { effort: { [fam.family]: body } };
 }
 
-/* Models and Settings views: model-settings.json and the SSD prefix cache, through /v1/settings and /v1/prefix-cache. */
 function adminBytes(n) {
   n = Number(n) || 0;
   const g = n / 1024 ** 3;

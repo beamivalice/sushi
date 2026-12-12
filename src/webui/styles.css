@@ -770,7 +770,6 @@ dialog.confirm .acts { display: flex; justify-content: flex-end; gap: var(--s2);
 .eff-preview { margin-top: var(--s3); padding: var(--s2) var(--s3); border-radius: var(--r-md); background: var(--surface-2); font-size: var(--fs-sm); color: var(--text-2); }
 .eff-preview .mono { color: var(--text); overflow-wrap: anywhere; display: block; margin-top: 2px; }
 
-/* Dashboard (SushiUI primitives, unified runtime strip, 3-domain KPI groups, upgraded Requests monitor, 10 reporting cards) */
 #dashPanel { --d-pad: max(20px, calc((100% - 1280px) / 2 + 20px)); }
 #dashPanel .dash-status-pill { gap: 6px; padding: 0 10px; height: 24px; font-size: var(--fs-xs); font-weight: 600; }
 #dashStatus { display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-xs); color: inherit; }

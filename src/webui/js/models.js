@@ -1,11 +1,3 @@
-/* ============================================================================
-   SushiModels — Pure Domain Taxonomy, Filtering, Hero & Savebar Helpers
-   ============================================================================
-   Zero side effects, zero DOM dependency, zero external imports.
-   Organizes 100% of the 27 per-model keys from `src/settings_schema.zig` into
-   6 mutually exclusive domains (`context`, `generation`, `memory`,
-   `prompt-cache`, `loop`, `runtime`) for both `admin.js` and pure-Node tests.
-   ============================================================================ */
 (() => {
   "use strict";
 
