@@ -76,7 +76,7 @@ fn runGateSimdOnce(
     pass.bytes(std.mem.sliceAsBytes(&w_shape), 3);
     Context.bindBuffer(pass, bout, 4);
     pass.dispatchGroups(
-        .{ .x = (E + @as(usize, @intCast(sgs)) - 1) / @as(usize, @intCast(sgs)), .y = (L + 7) / 8, .z = 1 },
+        .{ .x = E, .y = (L + 7) / 8, .z = 1 },
         .{ .x = 32, .y = @intCast(sgs), .z = 1 },
     );
     _ = try ctx.commitAndVerify(pass, &.{ bx, bw, bout });
@@ -140,6 +140,45 @@ fn testGateSimd(ctx: *Context) !void {
     const got_f32 = try a.alloc(f32, 17 * E);
     try runGateSimdOnce(ctx, .float32, std.mem.sliceAsBytes(x_f32), std.mem.sliceAsBytes(w_f32), 17, E, D, got_f32);
     try ctx.expectStats(math.compareF32(got_f32, ref_f32, 1e-4, 1e-4), "dsv41_gate f32 vs f32 ref");
+
+    // Multi-SG non-multiple-of-1024 K-tail check (D=1288, E=72): all 4 SGs active + partial tail;
+    // verify L=1 (nr==1) vs L=9 (nr==8 + tail nr==1) bit-exact row0 invariance and tolerance vs ref.
+    {
+        const Dt: usize = 1288;
+        const Et: usize = 72;
+        const xt = try a.alloc(u16, 9 * Dt);
+        const wt = try a.alloc(u16, Et * Dt);
+        for (xt) |*v| v.* = rng.nextBf16(0.5);
+        for (wt) |*v| v.* = rng.nextBf16(0.5);
+        const ref9 = try a.alloc(f32, 9 * Et);
+        cpuMatmulBf16ToF32(xt, wt, ref9, 9, Et, Dt);
+        const got1 = try a.alloc(f32, Et);
+        const got9 = try a.alloc(f32, 9 * Et);
+        try runGateSimdOnce(ctx, .bfloat16, std.mem.sliceAsBytes(xt[0..Dt]), std.mem.sliceAsBytes(wt), 1, Et, Dt, got1);
+        try runGateSimdOnce(ctx, .bfloat16, std.mem.sliceAsBytes(xt), std.mem.sliceAsBytes(wt), 9, Et, Dt, got9);
+        try ctx.expectStats(math.compareF32(got9, ref9, 5e-4, 5e-4), "dsv41_gate bf16 D1288 L9 vs f32 ref");
+        try ctx.expectEqualBytes(std.mem.sliceAsBytes(got9[0..Et]), std.mem.sliceAsBytes(got1), "dsv41_gate D1288 multi-SG width invariance row0");
+    }
+
+    // Realistic decode shape (L=12, D=5120, E=384 bf16): single dispatch each for L=1 and L=12;
+    // verify tolerance vs f64 ref AND bit-exact L=1 vs L=12 row0 invariance across all 4 SGs.
+    {
+        const L12: usize = 12;
+        const D12: usize = 5120;
+        const E12: usize = 384;
+        const x12 = try a.alloc(u16, L12 * D12);
+        const w12 = try a.alloc(u16, E12 * D12);
+        for (x12) |*v| v.* = rng.nextBf16(0.5);
+        for (w12) |*v| v.* = rng.nextBf16(0.5);
+        const ref12 = try a.alloc(f32, L12 * E12);
+        cpuMatmulBf16ToF32(x12, w12, ref12, L12, E12, D12);
+        const got1 = try a.alloc(f32, E12);
+        const got12 = try a.alloc(f32, L12 * E12);
+        try runGateSimdOnce(ctx, .bfloat16, std.mem.sliceAsBytes(x12[0..D12]), std.mem.sliceAsBytes(w12), 1, E12, D12, got1);
+        try runGateSimdOnce(ctx, .bfloat16, std.mem.sliceAsBytes(x12), std.mem.sliceAsBytes(w12), L12, E12, D12, got12);
+        try ctx.expectStats(math.compareF32(got12, ref12, 5e-4, 5e-4), "dsv41_gate bf16 L12 D5120 E384 vs f32 ref");
+        try ctx.expectEqualBytes(std.mem.sliceAsBytes(got12[0..E12]), std.mem.sliceAsBytes(got1), "dsv41_gate D5120 multi-SG width invariance row0");
+    }
 }
 
 fn runGateNaxOnce(

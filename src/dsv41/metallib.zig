@@ -640,7 +640,7 @@ pub const specs: []const KernelSpec = &.{
         .params = &.{
             .{ .name = "XT", .kind = .fc_io_dtype, .dtypes = &bf_f32 },
             .{ .name = "WT", .kind = .fc_io_dtype, .dtypes = &bf_f32 },
-            .{ .name = "SGS", .kind = .fc_int },
+            .{ .name = "SGS", .kind = .fc_int, .ints = &.{4} },
         },
     },
     .{
