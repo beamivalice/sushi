@@ -50,6 +50,7 @@ pub const host_tests = .{
     @import("dsv41_transfer_meta.zig"),
     @import("dsv41_tp_row.zig"),
     @import("dsv41_bills_test.zig"),
+    @import("dsv41_group_plan_test.zig"),
     @import("dsv41_flags_test.zig"),
     @import("dsv41_loop.zig"),
     @import("dsv41_lora.zig"),

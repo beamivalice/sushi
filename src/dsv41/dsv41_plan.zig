@@ -770,7 +770,7 @@ fn narrowNeed(m: *Model, p: *Plans) !plan.region.Need {
                     probes += 1;
                 }
                 if (m.dspark != null and nrows >= 3) {
-                    const v_w: u32 = @intCast(@min(@as(usize, m.cfg.dspark.block) + 1, nrows));
+                    const v_w = probeVerifyRows(m, nrows);
                     if (v_w >= 2) {
                         var vgroups: [store_mod.max_joined_slots]u32 = @splat(1);
                         vgroups[0] = v_w;
@@ -1764,6 +1764,10 @@ pub fn verifyMax(m: *const Model) usize {
 /// The verify rows one request of a grouped tick may take on the plans: a DSpark block behind its first token.
 pub fn groupVerifyMax(m: *const Model) usize {
     return @min(@as(usize, m.cfg.dspark.block) + 1, cfg_mod.ring_slack);
+}
+
+pub fn probeVerifyRows(m: *const Model, rows: usize) u32 {
+    return @intCast(@min(groupVerifyMax(m), rows));
 }
 
 /// Whether the load's grouped DSpark ticks run on its narrow plans: it joins rows inside what the plans measured,
