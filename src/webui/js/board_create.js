@@ -1,21 +1,8 @@
-/* ============================================================================
-   Board Create Worker Module (`src/webui/js/board_create.js`)
-   Inline collapsible `Create Worker` pane:
-     - Loaded Model select (from `modelStore`)
-     - Access Read Only/Full Access SegmentedControl (server-enforced)
-     - 3 project-agnostic role preset chips (Coder Full Access, Reviewer Read Only, Researcher Read Only)
-     - Auto-generated worker name (`GET /api/board/namer/suggest` + local fallback)
-       + dice/reroll button + live 32px (64x64@2x) PixelAvatar preview
-     - Initial task prompt textarea
-     - Always-visible tuning row (relative cwd, Full Access-only git worktree,
-       max_turns, compact_at, thinking effort)
-   ============================================================================ */
 (() => {
   "use strict";
 
   const mods = (window.SushiBoardModules = window.SushiBoardModules || {});
 
-  // Fallback curated dictionary (project-agnostic; used only if /api/board/namer/suggest returns 404).
   const FALLBACK_ADJ = [
     "amber", "brisk", "cobalt", "deft", "eager", "fleet", "golden", "honey",
     "indigo", "jade", "keen", "lunar", "maple", "nimble", "obsidian", "plucky",
@@ -27,7 +14,6 @@
     "panda", "quail", "raven", "salmon", "tiger", "urchin", "viper", "wren",
   ];
 
-  // 100% project-agnostic role presets (no repo, language, or build-tool assumptions).
   const ROLE_PRESETS = [
     {
       id: "coder",
@@ -155,7 +141,6 @@
     const mainGrid = q("boardCreateGrid");
     if (mainGrid) mainGrid.replaceChildren(nameRow.el, modelRow.el, accessRow.el, promptRow.el);
 
-    // Always-visible tuning controls (no hidden <details> wrapper)
     const fCwd = UI.el("input", {
       id: "boardCreateCwd",
       type: "text",
@@ -236,7 +221,6 @@
       if (!isRw && box) box.checked = false;
     }
 
-    // Role preset chips
     const presetHost = q("boardPresetChips");
     const presetBtns = new Map();
     if (presetHost) {

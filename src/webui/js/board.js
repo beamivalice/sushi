@@ -1,13 +1,3 @@
-/* ============================================================================
-   Board Orchestrator (`src/webui/js/board.js`)
-   Coordinates the MCP Message Board tab across its 4 focused submodules:
-     - `board_settings.js`: inline collapsible Board Settings + Fast Model chip
-     - `board_create.js`:   inline collapsible Create Worker pane + presets
-     - `board_workers.js`:  Table-only Workers fleet + context/budget/actions
-     - `board_log.js`:      live Worker Stream drawer + compaction events
-   Owns the long-poll `/api/board/wait` loop, sanitized Markdown feed, composer
-   & delivery mode menu, split resizer, and `window.sushiBoard`.
-   ============================================================================ */
 (() => {
   "use strict";
 
@@ -22,6 +12,7 @@
   const SPLIT_DEFAULT_PCT = 52;
   const SPLIT_MIN_PCT = 30;
   const SPLIT_MAX_PCT = 70;
+  const WROWS_KEY = "sushi-board-workers-rows", WROWS_MIN = 2, WROWS_DEF = 4, WROWS_MAX = 16, WROW_H = 38, WHEAD_H = 29;
   const DELIVERY_MODES = [
     { value: "auto", label: "Auto", menuLabel: "Auto" },
     { value: "steer", label: "Steer", menuLabel: "Steer" },
@@ -30,7 +21,6 @@
   ];
   const DELIVERY_MODE_MAP = new Map(DELIVERY_MODES.map((m) => [m.value, m]));
   const MENTION_SKIP_TAGS = new Set(["CODE", "PRE", "A", "BUTTON", "SVG", "SCRIPT", "STYLE", "TEXTAREA", "INPUT"]);
-  // Common language builtins & CSS/doc @-tokens so un-backticked prose never gets false mention pills.
   const NON_MENTION_BUILTINS = new Set([
     "abs", "as", "breakpoint", "call", "ceil", "clz", "cos", "ctz", "exp", "export", "extern",
     "fabs", "fence", "field", "floor", "fma", "import", "log", "max", "memcpy", "memset", "min",
@@ -68,6 +58,8 @@
   let forceEmptyOpen = false;
   let splitPct = SPLIT_DEFAULT_PCT;
   let cancelSplitDrag = () => {};
+  let workersRows = WROWS_DEF;
+  let cancelWorkersDrag = () => {};
   let deliveryMode = "auto";
   let deliveryMenuOpen = false;
 
@@ -107,6 +99,30 @@
     if (persist) {
       try { localStorage.setItem(SPLIT_STORAGE_KEY, String(splitPct)); } catch {}
     }
+  }
+
+  function clampWorkersRows(val) {
+    const n = Number(val);
+    return Number.isFinite(n) ? Math.round(Math.min(WROWS_MAX, Math.max(WROWS_MIN, n)) * 10) / 10 : WROWS_DEF;
+  }
+  function loadWorkersRows() {
+    try { const raw = localStorage.getItem(WROWS_KEY); if (raw !== null && raw.trim() !== "") return clampWorkersRows(raw); } catch {}
+    return WROWS_DEF;
+  }
+  function workersRowMetrics() {
+    const card = q("boardWorkersCard");
+    const th = card?.querySelector?.(".bw-table thead")?.getBoundingClientRect?.().height || 0;
+    const tr = card?.querySelector?.(".bw-table tbody tr")?.getBoundingClientRect?.().height || 0;
+    return { headH: th >= 18 && th <= 60 ? th : WHEAD_H, rowH: tr >= 24 && tr <= 72 ? tr : WROW_H };
+  }
+  function applyWorkersRows(rows, { persist = false } = {}) {
+    workersRows = clampWorkersRows(rows);
+    const { headH, rowH } = workersRowMetrics();
+    const card = q("boardWorkersCard");
+    if (card) card.style.setProperty("--bw-scroll-max", `${Math.round(headH + workersRows * rowH)}px`);
+    const h = q("boardWorkersResizer");
+    if (h) h.setAttribute("aria-valuenow", String(Math.round(workersRows)));
+    if (persist) { try { localStorage.setItem(WROWS_KEY, String(workersRows)); } catch {} }
   }
 
   function formatErrorBody(raw, fallback) {
@@ -911,7 +927,6 @@
     }
   }
 
-  // Composer & Delivery menu events
   q("boardSend")?.addEventListener("click", () => sendPost());
   q("boardDelivery")?.addEventListener("click", () => { if (!offline) setDeliveryMenuOpen(!deliveryMenuOpen); });
   q("boardDelivery")?.addEventListener("keydown", (e) => {
@@ -1019,7 +1034,6 @@
     }
   });
 
-  // Resizable split divider
   (() => {
     const resizer = q("boardSplitResizer");
     const workspace = q("boardWorkspace");
@@ -1120,6 +1134,57 @@
     });
   })();
 
+  (() => {
+    const h = q("boardWorkersResizer");
+    if (!h) return;
+    let drag = false, pid = null, y0 = 0, h0 = 0, m0 = null;
+    const finish = (persist) => {
+      if (!drag) return;
+      drag = false;
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      window.removeEventListener("blur", onBlur);
+      if (pid !== null) { try { if (h.hasPointerCapture?.(pid)) h.releasePointerCapture(pid); } catch {} }
+      pid = null; m0 = null;
+      h.classList.remove("dragging");
+      document.body?.classList?.remove("board-resizing-y");
+      if (persist) applyWorkersRows(workersRows, { persist: true });
+    };
+    const onMove = (e) => {
+      if (!drag || (pid !== null && e.pointerId !== undefined && e.pointerId !== pid)) return;
+      const { headH, rowH } = m0 || workersRowMetrics();
+      applyWorkersRows((h0 + (e.clientY - y0) - headH) / rowH, { persist: false });
+    };
+    const onUp = (e) => { if (drag && (pid === null || e.pointerId === undefined || e.pointerId === pid)) finish(true); };
+    const onBlur = () => finish(false);
+    cancelWorkersDrag = () => finish(false);
+    h.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 || drag) return;
+      e.preventDefault();
+      drag = true; pid = e.pointerId ?? null; y0 = e.clientY; m0 = workersRowMetrics();
+      h0 = m0.headH + workersRows * m0.rowH;
+      h.classList.add("dragging");
+      document.body?.classList?.add("board-resizing-y");
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onUp);
+      window.addEventListener("blur", onBlur);
+      if (pid !== null) { try { h.setPointerCapture(pid); } catch {} }
+    });
+    h.addEventListener("lostpointercapture", () => finish(true));
+    h.addEventListener("dblclick", () => applyWorkersRows(WROWS_DEF, { persist: true }));
+    h.addEventListener("keydown", (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.key === "ArrowUp") { e.preventDefault(); applyWorkersRows(workersRows - 1, { persist: true }); }
+      else if (e.key === "ArrowDown") { e.preventDefault(); applyWorkersRows(workersRows + 1, { persist: true }); }
+      else if (e.key === "Home") { e.preventDefault(); applyWorkersRows(WROWS_MIN, { persist: true }); }
+      else if (e.key === "End") { e.preventDefault(); applyWorkersRows(WROWS_MAX, { persist: true }); }
+      else if (e.key === "Enter" || e.key === "0") { e.preventDefault(); applyWorkersRows(WROWS_DEF, { persist: true }); }
+    });
+  })();
+
+  applyWorkersRows(loadWorkersRows(), { persist: false });
   applySplitPct(loadSplitPct(), { persist: false });
   syncSplitState();
 
@@ -1128,6 +1193,7 @@
     if (document.visibilityState === "visible") startLoop();
     else {
       cancelSplitDrag();
+      cancelWorkersDrag();
       setDeliveryMenuOpen(false);
       stopPolling();
     }

@@ -1,9 +1,3 @@
-/* ============================================================================
-   Board Settings Module (`src/webui/js/board_settings.js`)
-   Inline collapsible `Board & Agentic Settings` pane + Fast Model status chip.
-   All agentic defaults live here; the normal Settings tab keeps only the single
-   Enable/Disable MCP Board switch.
-   ============================================================================ */
 (() => {
   "use strict";
 
@@ -493,7 +487,6 @@
         const raw = await resp.text();
         const isPre110Settings = resp.status === 404 || (resp.status === 400 && /unknown_setting|unknown.*board/i.test(raw));
         if (isPre110Settings) {
-          // Graceful degradation against pre-1.10 servers that do not persist `server.board`.
           settingsAppliedSeq = ++settingsFetchSeq;
           if (!state.fastModelLocked) {
             state.fastModel = nextFast;

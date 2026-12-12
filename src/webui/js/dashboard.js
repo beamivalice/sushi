@@ -24,7 +24,6 @@
   const restarts = []; // server times the process was seen restarting, drawn on the charts
 
   $('interval').addEventListener('change', () => { store.set('interval', $('interval').value); restart(); });
-  // A wider window asks the server for everything again (the page trimmed what lay outside the old one), also while paused.
   $('window').addEventListener('change', () => {
     store.set('window', $('window').value);
     const wider = windowMs() > shownWindow; shownWindow = windowMs();
@@ -50,8 +49,6 @@
   const lastReq = { pre: null, dec: null }; // {rate, tokens, t} of the latest finished request that has a speed
   const seenReq = new Map(); // "id@t_ms" -> t_ms: the request log repeats a request until a history sample passes it
   let startedMs = 0, srvNow = 0, modelsKnown = false; // process start and the newest server time seen, both server clock
-  // The server keeps the history (one sample per sampler tick); the page asks for what it has not seen, so a tab that
-  // was in the background fills in on return and every point is plotted at the server's own time.
   let lastHistT = 0, histPrev = null, preRun = null, lastRates = { gen: 0, pre: 0 };
   const HIST = { t: 0, gen: 1, pre: 2, run: 3, wait: 4, pref: 5, batch: 6, gpu: 7, mem: 8, act: 9, cache: 10, mhz: 11 };
   const HIST_FIELD = { t: 't_ms', gen: 'gen_tokens', pre: 'prefill_tokens', run: 'running', wait: 'waiting', pref: 'prefilling', batch: 'batched', gpu: 'gpu_pct', mem: 'memory_mb', act: 'mlx_active', cache: 'mlx_cache', mhz: 'gpu_mhz' };
@@ -71,7 +68,6 @@
     } else restart();
   };
 
-  // Writes only what changed, so an unchanged poll touches no DOM.
   const put = (el, text) => { if (el && el.textContent !== text) el.textContent = text; };
   const putClass = (el, cls) => { if (el && el.className !== cls) el.className = cls; };
   const setAttr = (el, k, v) => {
@@ -118,10 +114,8 @@
   const gib = b => b / 1073741824;
   const bytes = b => b >= 1023.95 * 1048576 ? fmt(gib(b), 2) + ' GiB' : b >= 1023.5 * 1024 ? fmt(b / 1048576, 1) + ' MiB' : fmt(b / 1024, 0) + ' KiB';
   const span = s => s < 60 ? s + 's' : s < 3600 ? Math.round(s / 60) + 'm' : Math.floor(s / 3600) + 'h' + (s % 3600 ? Math.round(s % 3600 / 60) + 'm' : '');
-  // Each unit is picked after rounding, so 59.996 s reads 1m 0s and not 60.00 s.
   const secs = s => !isFinite(s) ? '-' : s < 0.9995 ? fmt(s * 1000, 0) + ' ms' : s < 59.995 ? fmt(s, 2) + ' s' : Math.floor(Math.round(s) / 60) + 'm ' + Math.round(s) % 60 + 's';
   const mean = h => h && h.count ? h.sum / h.count : NaN;
-  // Standard Prometheus linear histogram_quantile interpolation over cumulative bucket_counts.
   function histogramQuantile(h, q) {
     if (!h || !h.count || !Number.isFinite(q) || !Array.isArray(h.bounds) || !Array.isArray(h.bucket_counts) || !h.bounds.length || h.bucket_counts.length < h.bounds.length) return null;
     const total = h.bucket_counts[h.bucket_counts.length - 1] || h.count;
@@ -146,7 +140,6 @@
   const fmtLatQ = r => !r ? '-' : (r.overflow ? '>' : '') + secs(r.value);
   const fmtTokQ = r => !r ? '-' : (r.overflow ? '>' : '') + compact(Math.round(r.value));
 
-  // tone: false = live, true = an error, 'off' = nothing is wrong, the feed is just not running.
   function setStatus(msg, tone, title) {
     if (paused) return;
     const dot = $('dot'), t = title || msg;
@@ -157,7 +150,6 @@
     setData($('status-pill'), 'tone', tone === true ? 'err' : tone === 'off' ? 'neutral' : 'ok');
   }
 
-  // The server answers 503 on /metrics.json exactly while metrics are off; POST /metrics/enable turns them on.
   const offBanner = window.SushiUI?.Banner?.bind($('off-error')) || null;
   function syncEnableButton() {
     setHidden($('off'), !metricsOff);
@@ -187,10 +179,8 @@
     } finally { button.disabled = false; }
   };
 
-  // A poll in flight keeps its place: the change is polled for the moment it lands. `force` polls once even when paused.
   function restart(force) { clearTimeout(timer); propsAt = 0; if (typeof syncServerTimer === 'function') syncServerTimer(); if (inflight) repoll = true; else if (!paused || force) tick(force); }
 
-  // Switching views and tab visibility ask for an immediate poll; the 2 s minimum still holds across them.
   function pollSoon() {
     clearTimeout(timer);
     if (inflight) { repoll = true; return; }
@@ -203,7 +193,6 @@
     clearTimeout(timer);
     if (inflight) return; // the poll in flight re-arms the timer when it ends
     let delay = interval();
-    // A hidden dashboard polls only when the chat is idle, so background polling never competes with a chat request.
     const quiet = !dashActive && (chatAbort || bgStopped);
     if ((!paused || force === true) && !document.hidden && !quiet) {
       inflight = true; lastPollAt = Date.now();
@@ -230,12 +219,10 @@
         feedOffline = unreachable;
         setStatus(m, metricsOff ? 'off' : true);
         if (dashActive) { if (feedOffline && lastData) render(lastData); else renderCompact(); }
-        // Metrics off or a missing key will not fix itself while hidden; other errors back off and retry.
         if (permanent) { if (!dashActive) bgStopped = true; } else { failures += 1; delay = Math.max(interval(), Math.min(30000, 2000 * 2 ** (failures - 1))); }
       } finally { inflight = false; }
       if (repoll) { repoll = false; delay = 0; } else if (!failures) delay = interval();
     }
-    // A hidden or paused page re-arms nothing; coming back runs pollSoon or restart.
     clearTimeout(timer);
     if (!document.hidden && !paused) timer = setTimeout(tick, delay);
   }
@@ -244,8 +231,6 @@
 
   const WRITE_TERMS = { kv: 'kv (KV chunks)', ssm: 'ssm (recurrent state restore points)', qsa: 'qsa (QSA history)', spec: 'spec (speculative state)', ring: 'ring (ring points)', meta: 'meta (manifests and token records)' };
   const WRITE_KINDS = { kv: 'Attention memory', ssm: 'Restore points', qsa: 'Long-context index', spec: 'Draft state', ring: 'Sliding-window points', meta: 'Indexes and token lists' };
-  // The cache's write counters as the card shows them: the rate since the previous poll (null on the first poll
-  // and across a restart) and the bytes written per byte now on disk (null while nothing is on disk).
   function prefixWrites(w, prev, now, onDisk) {
     if (!w || !w.written_bytes) return null;
     const total = Object.values(w.written_bytes).reduce((a, b) => a + b, 0);
@@ -254,8 +239,6 @@
       rate: prev && dt > 0 && total >= prev.total ? (total - prev.total) / dt : null,
       amplification: onDisk > 0 ? total / onDisk : null };
   }
-  // The streamed-expert counters as the card shows them: hit rates since the server started and since the previous poll,
-  // the SSD read rate between polls (null on the first poll, across a restart, and for the hit rate when nothing ran).
   function expertStream(e, prev, now) {
     if (!e) return null;
     const dt = prev ? (now - prev.t) / 1000 : 0, same = prev && dt > 0 && e.routes >= prev.routes && e.ssd_read_bytes >= prev.ssd;
@@ -265,7 +248,6 @@
       readRate: same ? (e.ssd_read_bytes - prev.ssd) / dt : null, waitShare: e.forward_ns ? e.fill_ns / e.forward_ns : null };
   }
   function push(k, v) { series[k].push(v); }
-  // Appends the server samples newer than the last one seen; returns the latest decode and prefill rates (tok/s).
   function ingestHistory(samples, fields) {
     if (fields) {
       let changed = false;
@@ -312,8 +294,6 @@
     }
   }
 
-  // One entry per finished request from the server's log. A prefill speed needs an "ok" request with prefill time; a
-  // request that restored more than it computed is kept (hollow dot, its own label) but never feeds the tile.
   function ingestRequests(list) {
     let finAdded = false, finOut = false, reqAdded = false, reqOut = false, specAdded = false, specOut = false;
     for (const r of list) {
@@ -343,18 +323,15 @@
     if (reqAdded && reqOut) reqs.sort((a, b) => a.t - b.t);
     if (specAdded && specOut) specReqs.sort((a, b) => a.t - b.t);
   }
-  // A new process: its counters, request log and history start over, so nothing derived from the old one is kept.
   function forgetProcess() {
     histPrev = null; preRun = null; lastGen.clear(); propsAt = 0; prevWrites = null; prevExperts = null;
     finished.length = 0; reqs.length = 0; specReqs.length = 0; seenReq.clear(); lastReq.pre = lastReq.dec = null;
   }
-  // Mean speed since the server started, shown until a request has finished while the page was watching.
   const meanRate = (c, h, tok, hist) => h[hist]?.sum > 0 && c[tok] > 0 ? { rate: c[tok] / h[hist].sum, tokens: c[tok], avg: true } : null;
 
   function update(d, full) {
     const now = Date.now();
     lively = false;
-    // The process start is the server's own: a different one is a restart, whatever its counters say.
     const started = d.history?.started_ms || 0;
     if (full) {
       for (const k in series) series[k].length = 0;
@@ -366,7 +343,6 @@
       restartNote = 'Server restarted at ' + new Date(started).toLocaleTimeString(); restartAt = now;
     }
     if (started) startedMs = started;
-    // The server's history ring is the only source of the rates; a page that missed samples gets them in this poll.
     const { gen, pre } = lastRates = ingestHistory(d.history?.samples ?? [], d.history?.fields);
     clockMax = d.gauges?.gpu_clock_max_mhz || 0;
     const mc = d.gauges?.max_concurrent;
@@ -418,7 +394,6 @@
       renderPrimaryCardPills(d, gen, pre);
       renderCards(d, writes, experts);
     }
-    // The Advanced cards are display:none in Compact; they are filled when the toggle shows them.
     if (document.body.dataset.mode === 'compact') { drawAll(); return; }
     if (feedOffline) {
       speedTiles({ d, now, gen, pre }, 't-gen', 't-pre');
@@ -463,7 +438,6 @@
     drawAll();
   }
 
-  // The consolidated lower-tier reporting cards (5 cards). A card that is hidden is not filled until it is shown.
   function renderCards(d, writes, experts) {
     const c = d.counters || {}, h = d.histograms || {}, on = cardOn;
     const tip = (t, rows, help, term) => ({ t, rows, h: help, term });
@@ -648,7 +622,6 @@
     put($('experts-foot'), known.length ? known.join(', ') + '.' : 'Counts each layer\'s distinct experts once per forward.');
   }
 
-  // The server's reasons a request decoded alone, in words.
   const SERIAL_REASON = { spec_active: 'Speculative decoding', head_release_pending: 'Draft head still busy', grammar: 'Structured output (JSON)', forced_call: 'Forced tool call',
     penalty: 'Repetition penalty', arch: 'Model cannot share a pass', pad_waste: 'Too uneven to share', row_cap: 'Shared pass full', exclusive: 'Model runs one at a time' };
   function setNone(node, text, tag = 'div') {
@@ -657,7 +630,6 @@
     node._html = key;
     node.replaceChildren(window.SushiUI.el(tag, { class: 'none', text }));
   }
-  // Horizontal bars with the exact value beside each. rows: [label, value, text, colour var, tip]. The rows are one Tab stop.
   function bars(id, rows, none, full) {
     const max = full ?? Math.max(0, ...rows.map(r => r[1]));
     if (!(rows.length && (full || max > 0))) { setNone($(id), none); return; }
@@ -666,7 +638,6 @@
   }
   const NOT_REPORTED = 'Not reported by this server';
 
-  // One stacked bar per recent request: tokens restored from the cache on top of the tokens computed.
   function stacked() {
     const list = reqs.slice(-60), max = Math.max(0, ...list.map(r => r.computed + r.restored));
     if (!list.length) setNone($('stk'), 'No request in this window yet');
@@ -678,7 +649,6 @@
     put($('stk-foot'), list.length ? `Last ${list.length} request${list.length === 1 ? '' : 's'}: ${fmtInt(rest)} of ${fmtInt(rest + comp)} prompt tokens reused (${fmt(100 * rest / (rest + comp), 0)}%). Tallest bar: ${fmtInt(max)} tokens.` : '');
   }
 
-  // The share of prompt tokens served from the cache since start, then a compact hit-source proportional bar.
   function reuse(c, tc) {
     const comp = c.prefill_tokens_total || 0, rest = c.prefix_cache_tokens_total || 0, tot = comp + rest, f = tot ? rest / tot : 0;
     const hits = c.prefix_cache_hits_total || 0, qs = c.prefix_cache_queries_total || 0;
@@ -705,7 +675,6 @@
     }
   }
 
-  // Paired Memory (RAM) and SSD storage tier cards with MeterBars and eviction summaries.
   function tiers(rows, tc) {
     const t = cacheTiers(), hot = rows.filter(r => r.phase === 'cached'), hotBytes = tc.hot_bytes ?? hot.reduce((a, r) => a + (r.state_bytes || 0), 0);
     const noun = n => `${fmtInt(n)} ${n === 1 ? 'entry' : 'entries'}`;
@@ -737,11 +706,8 @@
   }
 
   const SPEC_MODES = [['mtp', 'MTP'], ['dflash', 'DFlash2'], ['dspark', 'DSpark'], ['dfly2', 'DFly2']];
-  // The block drafters, each its own model's: DeepSeek's DSpark, Hy4-Flash's DFly2.
   const BLOCK_MODES = [['dspark', 'DSpark'], ['dfly2', 'DFly2']];
-  // The verifier rows of the block drafter that ran, else the first one's (empty).
   const blockRows = (sp) => (BLOCK_MODES.map(([k]) => sp[k]).find((m) => m?.rounds) || sp.dspark)?.rows || {};
-  // Share of drafted tokens the verifier kept, per drafting mode, with the mean it accepted per round.
   function specModes(sp) {
     if (!sp) { setHtml($('spec-modes'), ''); put($('spec-modes-foot'), ''); return; }
     const rows = [];
@@ -764,7 +730,6 @@
     bars('spec-rows', list.map(([r, n]) => [r === 1 ? '1 token (no draft)' : `${r} tokens`, n, fmtInt(n), '--c4', { t: r === 1 ? '1 token verified (no draft)' : `${r} tokens verified`, rows: [['Rounds', `${fmtInt(n)} (${fmt(100 * n / total, 0)}%)`]], h: "One token is the model's own; every extra one is a drafted token being verified.", term: 'verifier rows per round' }]), 'No DSpark or DFly2 round yet');
   }
 
-  // Acceptance of each request that drafted: accepted over drafted, one dot per request at the time it finished.
   function acceptChart(id, evs, tEnd, size) {
     const f = frame(id, 100, { tEnd, plain: true, dec: 0, unit: '%', size }), { cv, ctx, w, hgt, padL, padR, padT, padB, X, Y, tStart, win } = f;
     charts[id] = { len: evs.length, xAt: j => X(evs[j].t), y: (padT + hgt - padB) / 2 };
@@ -810,7 +775,6 @@
   }
   window.addEventListener('sushi-mode', () => { topbarBottom = -1; applyLayout(); if (dashActive && lastData) render(lastData); });
 
-  // The average request as one bar (waiting, reading the prompt, generating); under it the first-token and end times per bucket.
   function latency(c, h) {
     hist('lat', [h.time_to_first_token_seconds, h.e2e_request_latency_seconds]);
     const ttft = mean(h.time_to_first_token_seconds), pre = mean(h.prefill_time_seconds), dec = mean(h.decode_time_seconds), e2e = mean(h.e2e_request_latency_seconds);
@@ -847,7 +811,6 @@
       help: 'Prompt length (cached tokens included) and generated length (thinking included) of each successful request since the server started.', term: 'prompt_tokens, output_tokens' },
   };
 
-  // Columns per bucket, one per series side by side; the series share their bounds.
   function hist(id, hgs) {
     const el = $('h-' + id), lb = $('hl-' + id), m = HIST_META[id], known = hgs.filter(hg => hg?.bucket_counts);
     if (!known.some(hg => hg.count)) { setNone(el, known.length ? 'No finished request yet' : NOT_REPORTED, 'span'); setHtml(lb, ''); delete histData[id]; delete histHover[id]; return; }
@@ -889,7 +852,6 @@
     const leaveHist = () => { if (!histHover[id]) return; delete histHover[id]; [...el.children].forEach(c => c.classList.remove('on')); hideTip(); };
     el.addEventListener('pointerleave', leaveHist);
     el.addEventListener('blur', leaveHist);
-    // The arrow keys, Home and End step through the buckets like a pointer would.
     el.addEventListener('keydown', e => {
       const d = histData[id]; if (!d) return;
       if (e.key === 'Escape') { leaveHist(); return; }
@@ -903,9 +865,6 @@
     });
   }
 
-  // innerHTML only through DOMPurify; a TBODY is wrapped in a table because a bare <tr> is dropped by the HTML parser.
-  // New content of the same shape is copied into the nodes already there, so the focus stays and the bars' and
-  // columns' CSS transitions play; other content replaces them.
   function setHtml(node, html) {
     if (!window.DOMPurify?.isSupported) { node.textContent = ''; return; }
     if (node._html === html) return;
@@ -916,19 +875,16 @@
     const src = tbody ? t.content.querySelector('tbody') ?? t.content : t.content;
     if (node.firstChild && sameShape(node, src)) {
       copyInto(node, src);
-      // The focused or hovered row's tip follows its new value, as the refocus of a rebuilt row would.
       const f = document.activeElement, at = node.contains(f) && f.matches('[data-tip]:focus-visible') ? f : tipState.anchor;
       if (at && node.contains(at)) tipOpen(at);
       return;
     }
-    // A focused bar keeps the keyboard: the same place in the new content takes the focus; a focused Cancel follows its request.
     const f = node.contains(document.activeElement) ? document.activeElement : null;
     const items = () => [...node.querySelectorAll('[data-tip][tabindex]')], at = f ? items().indexOf(f) : -1;
     node.replaceChildren(...src.childNodes);
     if (at >= 0) { const now = items(); rove(now[Math.min(at, now.length - 1)]); }
     else if (f?.dataset.cancel) node.querySelector(`[data-cancel="${CSS.escape(f.dataset.cancel)}"]`)?.focus({ preventScroll: true });
   }
-  // A Cancel button names its request, so a row that now holds another request is not the same shape.
   const sameShape = (a, b) => a.childNodes.length === b.childNodes.length && [...a.childNodes].every((x, i) => { const y = b.childNodes[i];
     return x.nodeName === y.nodeName && (x.nodeType !== 1 || (x.getAttribute('data-cancel') === y.getAttribute('data-cancel') && sameShape(x, y))); });
   function copyInto(a, b) {
@@ -940,7 +896,6 @@
       copyInto(x, y);
     });
   }
-  // One item of a row of tips takes Tab (tabindex 0); the arrow keys move it along.
   function rove(el) {
     if (!el) return;
     for (const x of el.parentNode.children) if (x.hasAttribute('tabindex')) x.tabIndex = x === el ? 0 : -1;
@@ -948,7 +903,6 @@
   }
   const esc = s => String(s).replace(/[&<>"]/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
 
-  // Fly-over help for the phase chips and the prefill percentage.
   const PHASE_HELP = {
     prefill: ['Reading prompt', 'The model is reading the prompt before it can answer. Text reused from the prompt cache is skipped, so only the new part is read here. The percentage beside it shows how much is done.'],
     decode: ['Generating', 'The model is generating tokens, thinking and answer alike, one step at a time. It stops at the end of its answer or at the request\'s token limit.'],
@@ -958,7 +912,6 @@
   };
   const PHASE_TONE = { prefill: 'info', decode: 'ok', waiting: 'neutral', finishing: 'ok', cached: 'neutral' };
   const sess = $('sessions');
-  // The whole Active Requests card holds the phase chips: the active table, the cached toggle and the cached table.
   const sessCard = sess.closest('section');
   let phasePtr = null; // last pointer position over the card, to re-check after each re-render
   function phaseTip(el) {
@@ -970,7 +923,6 @@
     placeTip(r.left + r.width / 2, r.top, spec, 'phase', r.bottom + 12);
   }
   const PHASE_SEL = '.phase[data-phase], [data-phase="progress"]';
-  // Called after the tables are rebuilt: the hovered chip may have changed or its row may be gone.
   function refreshPhaseTip() {
     if (!phasePtr) return;
     const el = document.elementFromPoint(phasePtr.x, phasePtr.y)?.closest(PHASE_SEL);
@@ -982,9 +934,7 @@
   sessCard.addEventListener('pointerleave', () => { phasePtr = null; if (tipOwner === 'phase') hideTip(); });
 
 
-  // Each prefilling request's last report, carried on between polls (`carriedRead`).
   const readAnchors = new Map();
-  // The cached conversations bar: closed by default, and its open state survives the poll re-renders.
   let cachedOpen = false, cachedCount = 0;
   function syncCached() {
     const open = cachedOpen && cachedCount > 0, expanded = open ? 'true' : 'false', st = open ? 'open' : 'closed';
@@ -1006,7 +956,6 @@
   $('req-cached-quick')?.addEventListener('click', toggleCached);
   $('cached-wrap').addEventListener('scroll', () => { if (tipOwner === 'phase') hideTip(); }, { passive: true });
 
-  // Per-request_id cancel button state so 2s polls never clobber in-flight Stopping… / Cancelled / Failed feedback.
   const cancelStates = new Map(); // reqKey -> { label, title, disabled, busy, timer }
   function createSessionRow() {
     const tr = document.createElement('tr');
@@ -1068,7 +1017,6 @@
   }
 
   function sessions(rows, now, g = {}, c = {}, tc = {}) {
-    // Single-pass classification: active vs cached, prefill/running/waiting counts, and cached totals.
     const active = [], cached = [], reading = new Set(), activeCancelKeys = new Set();
     let prefilling = 0, activeRunning = 0, activeWaiting = 0, cachedMem = 0, cachedToks = 0;
     for (let i = 0; i < rows.length; i++) {
@@ -1091,8 +1039,6 @@
         cancelStates.delete(reqKey);
       }
     }
-    // The server tracks one in-flight prefill at a time, as two global gauges, so a
-    // percentage can only be pinned to a row when exactly one row is prefilling.
     const exp = g.prefill_tokens_expected || 0, done = Math.min(g.prefill_tokens_live || 0, exp);
     const prefillDone = prefilling === 1 && exp > 0 ? 100 * done / exp : null;
     // Header status pill & summary stat
@@ -1108,12 +1054,10 @@
     const metaParts = [servedN ? `${fmtInt(servedN)} served` : '', cached.length ? `${fmtInt(cached.length)} cached` : ''].filter(Boolean);
     put($('req-meta'), metaParts.join(' · '));
 
-    // A row the server reports its own read for draws that read: its bar and seconds, never the shared percentage.
     const ownRead = (p, id) => {
       const total = Math.max(0, Number(p?.total) || 0);
       if (!total) return null;
       const cache0 = Math.max(0, Number(p.cache) || 0), processed0 = Math.min(total, Math.max(0, Number(p.processed) || 0)), time0 = Math.max(0, Number(p.time_ms) || 0);
-      // A poll that repeats the anchor's numbers keeps the anchor and re-uses it as the report: no allocation, same math.
       let anchor = readAnchors.get(id), reported = anchor;
       if (!(anchor && anchor.total === total && anchor.cache === cache0 && anchor.processed === processed0 && anchor.time_ms === time0)) {
         reported = { total, cache: cache0, processed: processed0, time_ms: time0 };
@@ -1287,7 +1231,6 @@
         liveKeys.add(key);
         keys[i] = key;
       }
-      // Prune removed rows before positioning surviving rows so moving rows up never disturbs focus.
       for (const [k, tr] of map) {
         if (!liveKeys.has(k)) { tr.remove(); map.delete(k); }
       }
@@ -1379,7 +1322,6 @@
 
   const ago = ms => { const s = Math.max(0, Math.round(ms / 1000)); return s < 5 ? 'just now' : s < 60 ? s + ' s ago' : s < 3600 ? Math.floor(s / 60) + ' min ago' : Math.floor(s / 3600) + ' h ago'; };
   const upFor = ms => { const m = Math.floor(ms / 60000), d = Math.floor(m / 1440), h = Math.floor(m % 1440 / 60); return d ? `${d}d ${h}h` : h ? `${h}h ${m % 60}m` : `${m}m`; };
-  // The tile value with its unit beside it, built as nodes so no markup is parsed; rewritten only when it changed.
   function setValue(el, value, unit) {
     const key = value + '\0' + (unit || '');
     if (el._key === key) return;
@@ -1388,7 +1330,6 @@
     if (unit) { const u = document.createElement('small'); u.textContent = ' ' + unit; el.append(u); }
   }
   const setWidth = (el, pct) => { const w = pct + '%'; if (el.style.width !== w) el.style.width = w; };
-  // The memory the Memory chart and tile measure against: the machine's, or what sushi can reach on a server that does not say.
   function memCeiling() {
     if (serverInfo.total > 0) return { gib: gib(serverInfo.total), machine: true };
     if (serverInfo.free == null) return null;
@@ -1399,8 +1340,6 @@
   const UNREACHABLE = 'server unreachable';
   function offlineTile(id) { setValue($(id), '-', ''); put($(id + '-s'), UNREACHABLE); putClass($(id + '-s'), 's'); }
 
-  // Decode and Prefill tiles, shared by both views: live while running, else the last request's rate, else the mean since start.
-  // The unit is short (`tok/s`) because the eight-tile row wraps `tokens/s`; the tile's tip spells it out.
   function speedTiles({ d, now, gen, pre }, decId, preId) {
     if (feedOffline) { offlineTile(decId); offlineTile(preId); return; }
     const c = d.counters || {}, g = d.gauges || {}, h = d.histograms || {};
@@ -1421,7 +1360,6 @@
 
   const setOffline = on => { if ($('panel').hasAttribute('data-offline') !== on) $('panel').toggleAttribute('data-offline', on); };
 
-  // The prefix cache as the loaded models report it in /props: SSD use, the RAM tier's budget, the cache volume.
   function cacheTiers() {
     const t = { ssd: 0, cap: 0, entries: 0, known: false, volume: null, ramOn: false, ramBudget: 0 };
     for (const m of modelList) {
@@ -1467,7 +1405,6 @@
     put($('cm-mem-s'), serverInfo.free != null ? bytes(serverInfo.free) + ' available' : 'in use by sushi');
 
     const { ssd, cap, entries, known, volume } = cacheTiers();
-    // "off" is a claim about a loaded model's settings; without one (or before /props answers) there is nothing to say.
     setValue($('cm-ssd'), cap ? bytes(ssd) : known ? 'off' : '-', cap ? '/ ' + bytes(cap) : '');
     syncMeter($('cm-ssd-meter'), $('cm-ssd-bar'), ssd, cap, { warn: 85, err: 95 });
     put($('cm-ssd-s'), cap ? `${fmtInt(entries)} ${entries === 1 ? 'entry' : 'entries'}` : known ? 'Prompt cache is off' : modelsKnown && !ready.length ? 'no model loaded' : '');
@@ -1480,7 +1417,6 @@
     put($('cm-ceil-l'), ceil ? (ceil.machine ? 'machine memory' : 'available to sushi') : 'ceiling unknown');
   }
 
-  // Each theme colour is resolved once per theme (a probe element turns var() into a plain colour), not once per stroke.
   const palette = new Map(), probe = $('panel').appendChild(document.createElement('span'));
   probe.hidden = true;
   const css = n => {
@@ -1488,14 +1424,11 @@
     if (v === undefined) { probe.style.color = 'var(' + n + ')'; v = getComputedStyle(probe).color; palette.set(n, v); }
     return v;
   };
-  // Pointer moves ask for a redraw; one frame draws it once however many moves arrived.
   const drawIds = new Set();
   function drawSoon(id) { const idle = !drawIds.size; drawIds.add(id); if (idle) requestAnimationFrame(() => { const ids = new Set(drawIds); drawIds.clear(); drawAll(ids); }); }
 
   const CHART_NAME = { 'c-cpre': 'Prompt speed', 'c-cdec': 'Generation speed', 'c-mem': 'Memory', 'c-req': 'Requests', 'c-spec': 'Draft acceptance', 'c-gpuc': 'GPU speed and load' };
 
-  // One clock for chart motion: a value eases to a new target over EASE_MS, and the charts redraw each frame until it
-  // lands. Only a poll that brought activity moves; reduced motion or a hidden tab jumps, so neither pays for a frame.
   const EASE_MS = 400, easing = new Map(), calm = matchMedia('(prefers-reduced-motion: reduce)');
   let lively = false, easeFrame = 0;
   function eased(key, to) {
@@ -1527,7 +1460,6 @@
     if (changed && dashActive) drawAll();
   }) : null;
 
-  // Sizes the canvas and draws the grid, axis labels and restart markers; returns what a chart needs to plot on it.
   function frame(id, max, opts) {
     const cv = $(id), dpr = window.devicePixelRatio || 1;
     const sz = opts.size || canvasSizes.get(id);
@@ -1542,7 +1474,6 @@
     const safeMax = Number.isFinite(max) && max > 0 ? max : 1;
     const name = `${CHART_NAME[id]}, last ${span(win / 1000)}: scale up to ${axis(safeMax, opts.dec, opts.plain)}${opts.unit || ''}`;
     if (cv.getAttribute('aria-label') !== name) cv.setAttribute('aria-label', name);
-    // The scale eases to a new top: the gridlines keep their round values and move with it.
     const rawTop = eased(id, safeMax), top = Number.isFinite(rawTop) && rawTop > 0 ? rawTop : safeMax, tEnd = opts.tEnd, tStart = tEnd - win;
     const X = tm => padL + (w - padL - padR) * (tm - tStart) / win, Y = v => padT + (hgt - padT - padB) * (1 - v / top);
     ctx.font = '11px ui-sans-serif, system-ui, sans-serif'; ctx.fillStyle = css('--chart-axis'); ctx.strokeStyle = css('--chart-grid'); ctx.lineWidth = 1;
@@ -1563,7 +1494,6 @@
       ctx.fillStyle = css('--warn'); ctx.textAlign = x > w - 60 ? 'right' : 'left'; ctx.textBaseline = 'top';
       ctx.fillText('restart', x + (x > w - 60 ? -4 : 4), padT); ctx.fillStyle = css('--text-2');
     }
-    // Marks stay inside the plot (plus a dot's radius) while the time axis slides; the next frame() restores.
     ctx.save(); ctx.beginPath(); ctx.rect(padL, 0, w - padL, hgt - padB + 1); ctx.clip(); cv._clipped = true;
     return { cv, ctx, w, hgt, padL, padR, padT, padB, X, Y, tStart, win };
   }
@@ -1573,7 +1503,6 @@
     f.ctx.fillText(text, (f.padL + f.w - f.padR) / 2, (f.padT + f.hgt - f.padB) / 2);
   }
 
-  // Runs of consecutive samples to draw as one line; with `skipZero` a sample at 0 ends the run (idle is a gap, not a floor).
   function runsOf(s, skipZero) {
     const t = series.t, n = t.length, runs = [], ok = i => !skipZero || s[i] > 0;
     for (let a = 0; a < n;) {
@@ -1584,9 +1513,6 @@
     return runs;
   }
 
-  // opts: tEnd, max (+ exact: use it as the axis top), dec, smooth (3-sample mean within a run), gapZero (idle samples are
-  // gaps), stack (+ over: keys drawn as lines over the stack), ceiling (+ ceilingLabel: a dashed line), empty (text shown
-  // when nothing is drawn), extra (tooltip rows for sample i).
   function sameLineKeys(keys, lines) {
     if (keys.length !== lines.length) return false;
     for (let i = 0; i < keys.length; i++) if (keys[i] !== lines[i][0]) return false;
@@ -1594,7 +1520,6 @@
   }
   function chart(id, lines, opts = {}) {
     const t = series.t, n = t.length;
-    // Cached geometry depends on the series (seriesVersion), the clock ceiling that scales the clk series, and which lines draw.
     let cached = chartCache.get(id);
     if (!cached || cached.version !== seriesVersion || cached.clockMax !== clockMax || !sameLineKeys(cached.keys, lines)) {
       const runs = {}, data = {};
@@ -1606,7 +1531,6 @@
           data[k] = sm;
         }
       }
-      // A stacked chart plots each series on top of the ones before it; the tooltip keeps the series' own values.
       const plot = { ...data }, under = {};
       if (opts.stack) { let below = null; for (const [k] of lines) if (!opts.over?.includes(k)) { under[k] = below; plot[k] = below ? data[k].map((v, i) => v + below[i]) : data[k]; below = plot[k]; } }
       let dataMax = 0;
@@ -1637,7 +1561,6 @@
     }
     if (opts.empty && lines.every(([k]) => !runs[k].length)) emptyNote(f, opts.empty);
 
-    // Nearest drawn sample to the pointer via O(log N) binary search, and the line closest to it vertically.
     const hv = hover[id];
     let hi = -1, near = null;
     if (hv && n && hv.x >= padL - 4) {
@@ -1702,13 +1625,15 @@
   }
 
   let genView = store.get('gen-view', 'aggregate') === 'batch' ? 'batch' : 'aggregate', maxConcurrent = 1;
-  const hexRGB = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
-  const batchHue = (b, maxC, lo, hi) => { const m = Number.isFinite(maxC) && maxC >= 1 ? maxC : 1, cl = Number.isFinite(b) ? Math.min(m, Math.max(1, b)) : 1, t = m <= 1 ? .5 : (cl - 1) / (m - 1), a = hexRGB(lo), c = hexRGB(hi); return `rgb(${a.map((v, i) => Math.round(v + (c[i] - v) * t)).join(', ')})`; };
+  const hexRGB = (s, fb = [147, 197, 253]) => { const v = resolveCol(s); if (/^#[0-9a-f]{6}$/i.test(v)) return [1, 3, 5].map(i => parseInt(v.slice(i, i + 2), 16)); const m = v.match(/(\d+)\D+(\d+)\D+(\d+)/); return m ? [+m[1], +m[2], +m[3]] : fb; };
+  const isDark = () => { const t = typeof document !== 'undefined' ? document.documentElement?.dataset?.theme : ''; return t === 'dark' || (t !== 'light' && typeof window !== 'undefined' && !!window.matchMedia?.('(prefers-color-scheme: dark)')?.matches); };
+  const resolveCol = s => { const v = (s || '').trim(), m = v.match(/^light-dark\(\s*([^,]+),\s*([^)]+)\)$/); return m ? (isDark() ? m[2] : m[1]).trim() : v; };
+  const batchHue = (b, maxC, lo, hi) => { const m = Number.isFinite(maxC) && maxC >= 1 ? maxC : 1, cl = Number.isFinite(b) ? Math.min(m, Math.max(1, b)) : 1, t = m <= 1 ? .5 : (cl - 1) / (m - 1), a = hexRGB(lo, [147, 197, 253]), c = hexRGB(hi, [29, 78, 216]); return `rgb(${a.map((v, i) => Math.round(v + (c[i] - v) * t)).join(', ')})`; };
   const batchColor = (b, m) => batchHue(b, m, css('--batch-lo'), css('--batch-hi')), BATCH_PREFILL = '#f97316';
   const batchSplit = i => (series.pref[i] || 0) > 0 && (series.rep[i] || 0) > 0;
   const bRow = (label, val, color, near) => ({ label, val, color, near, wide: true });
   function batchChart(id, tEnd, size) {
-    const t = series.t, lo = css('--batch-lo'), hi = css('--batch-hi'), pf = css('--batch-prefill') || BATCH_PREFILL;
+    const t = series.t, lo = css('--batch-lo'), hi = css('--batch-hi'), pf = resolveCol(css('--batch-prefill')) || BATCH_PREFILL;
     let dm = 0; for (const v of series.gen) if (v > dm) dm = v;
     const f = frame(id, niceMax(dm || 100), { tEnd, size, dec: 0 }), { cv, ctx, w, hgt, padL, padR, padT, padB, X, Y, tStart, win } = f;
     const runs = runsOf(series.gen, true), act = [];
@@ -1719,7 +1644,7 @@
     for (const [a, b] of runs) for (let i = a; i <= b;) {
       const col = colAt(i), sp = batchSplit(i); let j = i + 1; while (j <= b && colAt(j) === col) j++;
       const e = Math.min(j, b);
-      ctx.save(); ctx.globalAlpha = sp ? .42 : .34; ctx.fillStyle = col; ctx.beginPath(); ctx.moveTo(X(t[i]), Y(0));
+      ctx.save(); ctx.globalAlpha = sp ? .35 : .28; ctx.fillStyle = col; ctx.beginPath(); ctx.moveTo(X(t[i]), Y(0));
       for (let k = i; k <= e; k++) ctx.lineTo(X(t[k]), Y(series.gen[k]));
       ctx.lineTo(X(t[e]), Y(0)); ctx.closePath(); ctx.fill(); ctx.restore();
       ctx.save(); ctx.lineJoin = 'round'; ctx.lineWidth = 2; ctx.strokeStyle = col; ctx.beginPath();
@@ -1736,20 +1661,26 @@
   }
   function drawBatchMix(tEnd) {
     const cv = $('batch-mix'); if (!cv || !cv.offsetParent) return;
-    const dpr = window.devicePixelRatio || 1, cw = cv.clientWidth, ch = cv.clientHeight; if (!cw || !ch) return;
+    const dpr = window.devicePixelRatio || 1, cw = cv.clientWidth, ch = Math.min(cv.clientHeight || 14, 14); if (!cw || !ch) return;
     if (cv.width !== Math.round(cw * dpr) || cv.height !== Math.round(ch * dpr)) { cv.width = Math.round(cw * dpr); cv.height = Math.round(ch * dpr); }
     const ctx = cv.getContext('2d'); ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, cw, ch);
-    const t = series.t, wMs = windowMs(), tS = tEnd - wMs, pW = Math.max(1, cw - 2), X = i => 1 + (t[i] - tS) / wMs * pW, pf = css('--batch-prefill') || BATCH_PREFILL;
+    const t = series.t, wMs = windowMs(), tS = tEnd - wMs, pW = Math.max(1, cw - 2), X = i => 1 + (t[i] - tS) / wMs * pW, pf = resolveCol(css('--batch-prefill')) || BATCH_PREFILL;
     charts['batch-mix'] = { len: t.length, xAt: X, y: ch / 2 };
-    ctx.fillStyle = css('--surface-2'); ctx.beginPath(); ctx.roundRect(1, 1, pW, ch - 2, 6); ctx.fill();
-    const dH = Math.max(4, Math.round((ch - 4) * .62)), pH = Math.max(3, ch - 6 - dH);
-    for (let i = 0; i < t.length; i++) { const x = X(i), dec = Math.round(series.rep[i] || 0); if (x < 1 || x > cw - 1) continue; if (dec > 0) { ctx.fillStyle = batchColor(dec, maxConcurrent); ctx.fillRect(x, 2, 1.5, dH); } if (batchSplit(i)) { ctx.fillStyle = pf; ctx.fillRect(x, dH + 4, 1.5, pH); } }
+    ctx.fillStyle = resolveCol(css('--surface-2')) || '#ece8e2'; ctx.beginPath(); ctx.roundRect(1, 1, pW, ch - 2, 4); ctx.fill();
+    const dH = Math.max(5, Math.round((ch - 3) * .64)), pH = Math.max(2, ch - 4 - dH);
+    for (let i = 0; i < t.length; i++) {
+      const x = X(i), dec = Math.round(series.rep[i] || 0);
+      if (x < 1 || x > cw - 1) continue;
+      const nx = i + 1 < t.length ? X(i + 1) : x + 3, sw = Math.max(2, Math.min(nx - x + .6, 12));
+      if (dec > 0) { ctx.fillStyle = batchColor(dec, maxConcurrent); ctx.fillRect(x, 2, sw, dH); }
+      if (batchSplit(i)) { ctx.fillStyle = pf; ctx.fillRect(x, dH + 3, sw, pH); }
+    }
     const hv = hover['batch-mix']; if (!hv || !t.length) return;
     const p = lowerBound(t, tS + (hv.x - 1) / pW * wMs); let bi = -1, bd = Infinity;
     for (let j = Math.max(0, p - 1); j <= Math.min(t.length - 1, p); j++) { const dx = Math.abs(X(j) - hv.x); if (dx < bd) { bd = dx; bi = j; } }
     if (bi < 0 || bd > 24) { if (tipOwner === cv.id) hideTip(); return; }
     const x = Math.round(X(bi)) + .5, r = cv.getBoundingClientRect(), dec = Math.round(series.rep[bi] || 0), pre = Math.round(series.pref[bi] || 0);
-    ctx.strokeStyle = css('--text-2'); ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(x, 1); ctx.lineTo(x, ch - 1); ctx.stroke();
+    ctx.strokeStyle = resolveCol(css('--text-2')) || '#666'; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(x, 1); ctx.lineTo(x, ch - 1); ctx.stroke();
     placeTip(r.left + x, r.top + hv.y, { title: new Date(t[bi]).toLocaleTimeString(), term: 'activity mix', help: pre && dec ? 'Split prefill alongside decode.' : '', rows: [bRow('Decoding', dec ? `${dec}×` : 'idle', batchColor(Math.max(1, dec), maxConcurrent), dec > 0), bRow('Prefill', pre ? (dec ? 'split ✓' : 'only') : 'none', pre ? '--batch-prefill' : '', pre > 0)] }, cv.id);
   }
   function syncBatchLegend() {
@@ -1758,12 +1689,15 @@
     const mk = t => Object.assign(document.createElement('span'), { textContent: t }), sw = c => Object.assign(document.createElement('i'), { className: c });
     leg.replaceChildren(mk('1×'), sw('dash-batch-ramp'), mk(maxConcurrent + '×'), mk('·'), sw('dash-batch-prefill-sw'), mk('Split prefill'));
   }
-  function syncGenView() { for (const b of $('gen-view').querySelectorAll('[data-gen-view]')) b.setAttribute('aria-pressed', b.dataset.genView === genView); syncBatchLegend(); }
-  $('gen-view').addEventListener('click', e => { const b = e.target.closest('[data-gen-view]'); if (!b || b.dataset.genView === genView) return; genView = b.dataset.genView; store.set('gen-view', genView); syncGenView(); drawAll(); });
+  function syncGenView() {
+    for (const b of $('gen-view').querySelectorAll('[data-gen-view]')) b.setAttribute('aria-pressed', b.dataset.genView === genView);
+    const card = $('c-cdec')?.closest?.('.chart'); if (card) card.dataset.genView = genView;
+    syncBatchLegend();
+  }
+  $('gen-view').addEventListener('click', e => { const b = e.target.closest('[data-gen-view]'); if (!b || b.dataset.genView === genView) return; genView = b.dataset.genView; store.set('gen-view', genView); syncGenView(); canvasSizes.clear(); drawAll(); });
   syncGenView();
 
   const mostlyRestored = e => e.restored > e.tokens;
-  // One dot (on a stem) per finished request, at the time it finished and the speed it prefilled at.
   function eventChart(id, evs, color, tEnd, size) {
     let maxRate = evs.length ? 1 : 100;
     for (let i = 0; i < evs.length; i++) if (evs[i].rate > maxRate) maxRate = evs[i].rate;
@@ -1827,7 +1761,6 @@
     }
     return s;
   }
-  // Builds #dashTip with safe DOM nodes (textContent, 0 DOMPurify calls on 60Hz hover).
   function renderDashTip(spec) {
     const sig = tipSpecSig(spec);
     if (tip._sig === sig) return;
@@ -1914,7 +1847,6 @@
     const top = tipTop(th, r.top + y - th / 2, r.top + y - th / 2);
     tip.style.left = Math.max(8, Math.min(left, window.innerWidth - tw - 8)) + 'px'; tip.style.top = top + 'px';
   }
-  // Above the anchor when it fits under the top bar, else below; always inside the viewport.
   function tipTop(th, above, below) {
     const min = getTopbarBottom() + 8;
     return Math.max(min, Math.min(above >= min ? above : below, window.innerHeight - th - 8));
@@ -1928,7 +1860,6 @@
     tip.style.left = Math.max(8, Math.min(left, window.innerWidth - tw - 8)) + 'px'; tip.style.top = tipTop(th, cy - th - 12, below) + 'px';
   }
   function hideTip() { if (tip.style.display !== 'none') tip.style.display = 'none'; tipOwner = null; }
-  // The bar charts hand the page's one tooltip (any [data-tip], plain text) a title, a line per figure and a note.
   const tipText = ({ t, rows = [], h }) => [t, ...rows.map(([k, v]) => `${k}: ${v}`), h].filter(Boolean).join('\n');
   const termAttr = term => term ? ` data-term="${esc(term)}"` : '';
 
@@ -1980,13 +1911,11 @@
   // A tap anywhere else puts the tooltip away.
   document.addEventListener('pointerdown', e => { if (!dashActive) return; for (const id of CHART_IDS) if (e.target !== $(id)) leave(id); });
 
-  // Utilization and the clock share one 0-100% scale: the clock as a share of its top speed.
   const gpuLines = () => clockMax ? [['gpu', '--c3', true], ['clk', '--c1']] : [['gpu', '--c3', true]];
   function syncGpuLegend() {
     put($('c-gpuc-l'), clockMax ? '' : 'Clock speed not reported on this Mac');
     if ($('c-gpuc-k').hidden !== !clockMax) $('c-gpuc-k').hidden = !clockMax;
   }
-  // Whole-number gridlines for a count: a step of 1, 2, 5, 10, 20, 50 ... with at most four of them.
   function countStep(max) {
     if (!Number.isFinite(max) || max <= 0) return 1;
     for (let i = 0; ; i++) {
@@ -2000,7 +1929,6 @@
     const p = Math.pow(10, Math.floor(Math.log10(v))), m = v / p;
     return (m <= 1 ? 1 : m <= 2 ? 2 : m <= 2.5 ? 2.5 : m <= 5 ? 5 : 10) * p;
   }
-  // The fewest decimals, up to three, that print a gridline's value exactly: 1.875k, not 1.9k.
   const places = x => [0, 1, 2].find(d => Math.abs(x * 10 ** d - Math.round(x * 10 ** d)) < 1e-6) ?? 3;
   function axis(v, dec, plain) { return v >= 1000 && !plain ? fmt(v / 1000, places(v / 1000)) + 'k' : fmt(v, dec ?? places(v)); }
 
@@ -2015,7 +1943,6 @@
 
   function drawAll(only) {
     if (!dashActive) return;
-    // Batch any uncached canvas geometry reads before any canvas writes so drawAll causes zero forced reflows.
     const sizes = {};
     for (let i = 0; i < CHART_IDS.length; i++) {
       const id = CHART_IDS[i];
@@ -2035,7 +1962,6 @@
     }
     const ceil = memCeiling();
     const memOpts = ceil ? { max: ceil.gib, exact: true, dec: ceil.gib % 4 ? 1 : 0, ceiling: ceil.gib, ceilingLabel: `${fmt(ceil.gib, 0)} GiB ${ceil.machine ? 'machine memory' : 'available to sushi'}` } : { dec: 1 };
-    // Every time chart ends at the newest server time seen; a busy poll slides it there.
     const tEnd = eased('t', Math.max(series.t[series.t.length - 1] ?? 0, finished[finished.length - 1]?.t ?? 0, specReqs[specReqs.length - 1]?.t ?? 0) || Date.now());
     if (sizes['c-cpre']) eventChart('c-cpre', finished, '--c2', tEnd, sizes['c-cpre']);
     if (sizes['c-cdec']) {
@@ -2050,7 +1976,6 @@
       extra: i => [['Used by sushi', gb(series.mem[i])], ...(serverInfo.peak ? [['Highest since start', bytes(serverInfo.peak)]] : [])] });
   }
   window.addEventListener('resize', () => { topbarBottom = -1; tip._w = 0; tip._h = 0; canvasSizes.clear(); drawAll(); });
-  // A new device pixel ratio (a window dragged to another screen, browser zoom) needs a sharper canvas without a poll or resize.
   let dprQuery = null;
   const onDpr = () => { watchDpr(); drawAll(); };
   function watchDpr() { dprQuery?.removeEventListener('change', onDpr); dprQuery = matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`); dprQuery.addEventListener('change', onDpr); }
@@ -2058,8 +1983,6 @@
   const themeChanged = () => { tip._w = 0; tip._h = 0; palette.clear(); drawAll(); };
   matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', themeChanged);
 
-  // Which charts show and in what order is a preference of this browser. Until one is made, Compact shows four and
-  // Advanced shows all 10 balanced reporting cards (2x5 grid).
   const CHART_DOMAINS = [
     ['throughput', 'Speed & Latency'],
     ['hardware', 'Hardware & Memory'],
@@ -2080,14 +2003,12 @@
   ];
   const COMPACT_SET = new Set(['prefill', 'decode', 'gpu', 'memory']), ADVANCED_OFF = [], ALL = CHARTS.map(c => c[0]), ALL_SET = new Set(ALL);
   const CHART_META = new Map(CHARTS.map(c => [c[0], c]));
-  // Cards merged into another: a stored choice that names them reads as the card that replaced them.
   const MERGED = {
     memsplit: 'memory', specmodes: 'specaccept', cachetok: 'cachereuse', ttft: 'latency', e2e: 'latency', ptok: 'length', otok: 'length',
     cachetiers: 'cachereuse', cachewrites: 'cachereuse', outcomes: 'latency', serial: 'latency', specrows: 'specaccept',
   };
   let layout = null; // {order, hidden} once chosen
   try { const j = JSON.parse(store.get('charts', 'null')); if (Array.isArray(j?.order) && Array.isArray(j?.hidden)) layout = migrateLayout(j); } catch { /* a stale value */ }
-  // Old ids map to their merged card, which keeps the first place of any part and hides only when every part was hidden.
   function migrateLayout({ order, hidden }) {
     const was = [...new Set([...order, ...hidden])], to = id => MERGED[id] ?? id;
     if (!was.some(id => id in MERGED || !ALL_SET.has(id))) return { order, hidden };
@@ -2128,9 +2049,7 @@
     card.insertAdjacentHTML('afterbegin', `<div class="cfg"><span class="grip">Drag to move</span><button type="button" data-move="-1" aria-label="Move ${title} earlier">▲</button><button type="button" data-move="1" aria-label="Move ${title} later">▼</button></div>`);
   }
 
-  // Config mode (the picker open): a chart moves by dragging its strip (any pointer, touch included) or with its arrow buttons.
   let drag = null;
-  // The arrows at either end of the shown order have nowhere to go; aria-disabled keeps the focus where it is.
   function markEnds() {
     let shownCount = 0;
     for (const c of grid.children) if (!c.hidden) shownCount += 1;
@@ -2155,7 +2074,6 @@
     if (!drag || e.pointerId !== drag.pointer) return;
     const hit = cardAt(e.clientX, e.clientY), over = hit && hit !== drag.card ? hit : null;
     if (over !== drag.over) { drag.over?.classList.remove('over'); over?.classList.add('over'); drag.over = over; }
-    // Near the top or bottom edge the page follows the finger.
     if (e.clientY < 110) $('panel').scrollBy(0, -16); else if (e.clientY > innerHeight - 50) $('panel').scrollBy(0, 16);
   });
   const endDrag = e => {
@@ -2244,7 +2162,6 @@
       const ready = modelList.filter(m => m.state === 'ready');
       for (const id of modelProps.keys()) if (!ready.some(m => m.id === id)) modelProps.delete(id);
       for (const m of ready) if (!modelProps.has(m.id)) modelProps.set(m.id, 'pending');
-      // With nothing loaded, plain /props still reports version and memory for the strip.
       const serverProps = ready.length ? null : api('/props').then(x => x.ok ? x.json() : null).catch(() => null);
       await Promise.all([
         ...ready.map(m => api('/props?model=' + encodeURIComponent(m.id))
@@ -2263,13 +2180,11 @@
     } catch { /* the metrics poll already reports connection problems */ }
     finally {
       polling = false;
-      // A generation bump mid-poll retries at once: the poll that just ran must not hold the retry back.
       if (gen !== propsGen) { lastServerAt = 0; pollServer(); }
       else if (typeof syncServerTimer === 'function') syncServerTimer();
     }
   }
   /* keep */ // The strip reads the shared model list; a change in what is loaded refreshes the per-model figures at once, past the
-  // minimum gap (the poll that ran before the list arrived must not hold back the first read of a loaded model).
   let readySig = '';
   function syncModels() {
     modelList = modelStore.list; modelsKnown = modelStore.online === true;
@@ -2297,7 +2212,6 @@
 
   const shortName = id => String(id).split('/').pop();
 
-  // Server-wide figures from /props, shown in the Memory tile, Memory chart and Cache reuse fly-over.
   function renderServer(p) {
     const st = p.settings || {}, mem = p.memory || {}, pc = st.prefix_cache || {};
     serverInfo = { free: mem.available_bytes, peak: mem.peak_bytes, total: mem.total_bytes, disk: pc.disk_bytes ? pc : null };
@@ -2307,7 +2221,6 @@
   }
 
 
-  // Fly-overs on tiles that carry extra detail.
   var lastGauges = {};
   const TILE_TIPS = {
     mem: () => {
@@ -2347,15 +2260,11 @@
 
   const VIEW_PATH = { chat: '/chat', dashboard: '/dashboard', models: '/models', settings: '/settings', board: '/board', downloads: '/downloads' };
   const NAV_ID = { chat: 'navChat', dashboard: 'navDashboard', models: 'navModels', settings: 'navSettings', board: 'navBoard' };
-  // /downloads is the Models tab's Available list: the tab it lights and the switch that leads there.
   const navOf = view => view === 'downloads' ? 'models' : view;
   const SUB_ID = { models: 'modelsTabInstalled', downloads: 'modelsTabAvailable' };
-  // The root is the Dashboard: it is where a visit to the server starts; the chat lives at /chat.
   const viewOf = p => Object.keys(VIEW_PATH).find(v => VIEW_PATH[v] === p) ?? 'dashboard';
   const chatTitle = document.title;
   let panelScroll = 0, chatFocus = null, switching = false;
-  // The nav link takes focus when clicked, so the chat's last focused element is tracked as it moves.
-  // Focus lost to a plain click elsewhere, or to the inert switch itself, is not a choice to restore.
   const chatPanelEl = document.getElementById('chatPanel');
   if (chatPanelEl.contains(document.activeElement)) chatFocus = document.activeElement;
   chatPanelEl.addEventListener('focusin', e => { chatFocus = e.target; });
@@ -2370,7 +2279,6 @@
     dashActive = dash;
     syncServerTimer();
     $('panel').hidden = !dash;
-    // inert (with the CSS visibility rule) keeps the hidden chat out of tab order and the accessibility tree.
     chatPanel.inert = !chat;
     document.getElementById('appMain').dataset.view = view;
     for (const v of Object.keys(NAV_ID)) {
@@ -2393,7 +2301,6 @@
     if (viewOf(location.pathname) === view && dashActive === (view === 'dashboard')) return;
     history.pushState(null, '', VIEW_PATH[view]);
     applyView(view);
-    // Keyboard and screen-reader users land on the new page's heading; the Models switch keeps its focus.
     if (view !== 'chat' && !sub) document.querySelector('#' + { dashboard: 'dashPanel', models: 'modelsPanel', settings: 'settingsPanel', board: 'boardPanel' }[view] + ' h1')?.focus({ preventScroll: true });
   }
   document.getElementById('serverDot').addEventListener('click', () => goTo('dashboard'));
@@ -2404,7 +2311,6 @@
       e.preventDefault(); goTo(view, sub);
     });
   }
-  // Cmd+1..5 (Ctrl+1..5 off a Mac) click the tabs in their order, so a form with unsaved edits still asks first.
   const NAV_ORDER = ['dashboard', 'chat', 'models', 'settings', 'board'];
   const onMac = /Mac/.test(navigator.platform);
   NAV_ORDER.forEach((v, i) => {

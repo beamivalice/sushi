@@ -56,6 +56,7 @@ function bootBoardHarness({ models = [], handlers = {} } = {}) {
   );
   const requests = [];
   const toasts = [];
+  const winListeners = Object.create(null);
   const subs = new Set();
   const modelStore = {
     list: models.slice(),
@@ -110,7 +111,7 @@ function bootBoardHarness({ models = [], handlers = {} } = {}) {
     Map,
     JSON,
     Promise,
-    localStorage: { getItem: () => null, setItem: () => {} },
+    localStorage: (() => { const m = new Map(); return { getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => m.set(k, String(v)) }; })(),
     setTimeout: (fn, ms) => {
       const id = nextTimerId++;
       timers.set(id, { fn, ms });
@@ -119,8 +120,9 @@ function bootBoardHarness({ models = [], handlers = {} } = {}) {
     clearTimeout: (id) => { timers.delete(id); },
     setInterval: () => 1,
     clearInterval: () => {},
-    addEventListener: () => {},
-    removeEventListener: () => {},
+    addEventListener: (t, fn) => { (winListeners[t] ||= new Set()).add(fn); },
+    removeEventListener: (t, fn) => { winListeners[t]?.delete(fn); },
+    dispatchEvent: (ev) => { for (const fn of [...(winListeners[ev.type] || [])]) fn(ev); },
     api,
     modelStore,
     toast: (msg, tone) => toasts.push({ msg, tone }),
@@ -1453,6 +1455,59 @@ async function main() {
     const asstEntry = document.querySelector('#boardLogList .board-log-assistant-body.board-md');
     assert.ok(asstEntry, 'assistant session entry rendered');
     assert.equal(directOlItems(asstEntry).length, 2, 'assistant tight ordered list');
+
+    win.sushiBoard.show('dashboard');
+  }
+
+  // 7. Board Workers bottom drag-resize handle (min 2 rows, default 4 rows, max 16 rows)
+  {
+    const { win, document } = bootBoardHarness({ workers: [], messages: [] });
+    win.sushiBoard.show('board');
+    await flushMicrotasks();
+    const card = document.getElementById('boardWorkersCard');
+    const handle = document.getElementById('boardWorkersResizer');
+    assert.ok(handle, '#boardWorkersResizer handle exists');
+    assert.equal(handle.getAttribute('aria-valuemin'), '2');
+    assert.equal(handle.getAttribute('aria-valuemax'), '16');
+    assert.equal(handle.getAttribute('aria-valuenow'), '4', 'defaults to 4 rows');
+    assert.equal(card.style.getPropertyValue('--bw-scroll-max'), '181px', 'default 4 rows = 29 + 4*38 = 181px');
+
+    // Drag down +114px (+3 rows -> 7 rows = 295px)
+    handle.dispatchEvent({ type: 'pointerdown', button: 0, pointerId: 1, clientY: 200, preventDefault() {} });
+    win.dispatchEvent({ type: 'pointermove', pointerId: 1, clientY: 314 });
+    win.dispatchEvent({ type: 'pointerup', pointerId: 1, clientY: 314 });
+    assert.equal(handle.getAttribute('aria-valuenow'), '7', 'drag down expands to 7 rows');
+    assert.equal(card.style.getPropertyValue('--bw-scroll-max'), '295px');
+    assert.equal(win.localStorage.getItem('sushi-board-workers-rows'), '7');
+
+    // Drag up past min clamps at 2 rows (105px)
+    handle.dispatchEvent({ type: 'pointerdown', button: 0, pointerId: 2, clientY: 300, preventDefault() {} });
+    win.dispatchEvent({ type: 'pointermove', pointerId: 2, clientY: 0 });
+    win.dispatchEvent({ type: 'pointerup', pointerId: 2, clientY: 0 });
+    assert.equal(handle.getAttribute('aria-valuenow'), '2', 'clamps at min 2 rows');
+    assert.equal(card.style.getPropertyValue('--bw-scroll-max'), '105px');
+
+    // Drag down past max clamps at 16 rows (637px)
+    handle.dispatchEvent({ type: 'pointerdown', button: 0, pointerId: 3, clientY: 100, preventDefault() {} });
+    win.dispatchEvent({ type: 'pointermove', pointerId: 3, clientY: 1200 });
+    win.dispatchEvent({ type: 'pointerup', pointerId: 3, clientY: 1200 });
+    assert.equal(handle.getAttribute('aria-valuenow'), '16', 'clamps at max 16 rows');
+    assert.equal(card.style.getPropertyValue('--bw-scroll-max'), '637px');
+
+    // Double-click resets to default 4 rows (181px)
+    handle.dispatchEvent({ type: 'dblclick' });
+    assert.equal(handle.getAttribute('aria-valuenow'), '4', 'dblclick resets to 4 rows');
+    assert.equal(card.style.getPropertyValue('--bw-scroll-max'), '181px');
+
+    // Keyboard shortcuts
+    handle.dispatchEvent({ type: 'keydown', key: 'ArrowDown', preventDefault() {} });
+    assert.equal(handle.getAttribute('aria-valuenow'), '5');
+    handle.dispatchEvent({ type: 'keydown', key: 'Home', preventDefault() {} });
+    assert.equal(handle.getAttribute('aria-valuenow'), '2');
+    handle.dispatchEvent({ type: 'keydown', key: 'End', preventDefault() {} });
+    assert.equal(handle.getAttribute('aria-valuenow'), '16');
+    handle.dispatchEvent({ type: 'keydown', key: '0', preventDefault() {} });
+    assert.equal(handle.getAttribute('aria-valuenow'), '4');
 
     win.sushiBoard.show('dashboard');
   }
