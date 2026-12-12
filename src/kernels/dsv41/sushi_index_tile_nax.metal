@@ -42,9 +42,14 @@ if (l < L) {
     }
   }
 }
-threadgroup bfloat kt[128 * 36];
-const int k_local = int(tid) >> 3;
-const int c_chunk = (int(tid) & 7) * 16;
+// Each 8-channel by 16-key panel is 32 B4s in NAX lane order.
+// Rotate the four-key groups across chunks on the staging side.
+threadgroup B4 kt[16 * 2 * 32];
+const int chunk = int(tid) & 7;
+const int k_local = (int(tid) >> 3) ^ (chunk * 4);
+const int c_chunk = chunk * 16;
+const int panel = chunk * 4 + (k_local >> 4);
+const int group_lane = ((k_local >> 2) & 1) | (k_local & 8);
 for (int it = 0; it < IT; ++it) {
   const int n0 = tile0 + it * 32;
   if (n0 >= nb) break;
@@ -55,34 +60,30 @@ for (int it = 0; it < IT; ++it) {
     break;
   }
   const int kn = n0 + k_local;
-  if (kn < nb) {
-    const device B4* src = (const device B4*)(keys + size_t(kn) * 128 + c_chunk);
+  #pragma clang loop unroll(full)
+  for (int v = 0; v < 4; ++v) {
+    B4 vals = B4(bfloat(0.0f));
+    if (kn < nb) vals = *(const device B4*)(keys + size_t(kn) * 128 + c_chunk + v * 4);
     #pragma clang loop unroll(full)
-    for (int v = 0; v < 4; ++v) {
-      const B4 vals = src[v];
-      kt[(c_chunk + v * 4 + 0) * 36 + k_local] = vals[0];
-      kt[(c_chunk + v * 4 + 1) * 36 + k_local] = vals[1];
-      kt[(c_chunk + v * 4 + 2) * 36 + k_local] = vals[2];
-      kt[(c_chunk + v * 4 + 3) * 36 + k_local] = vals[3];
+    for (int j = 0; j < 4; ++j) {
+      const int dst = (panel + (v >> 1) * 2) * 32 + (v & 1) * 16 + j * 2 + group_lane;
+      ((threadgroup bfloat*)kt)[dst * 4 + (k_local & 3)] = vals[j];
     }
-  } else {
-    #pragma clang loop unroll(full)
-    for (int j = 0; j < 16; ++j) kt[(c_chunk + j) * 36 + k_local] = bfloat(0.0f);
   }
   threadgroup_barrier(metal::mem_flags::mem_threadgroup);
   if (l < L) {
     #pragma clang loop unroll(full)
     for (int u = 0; u < 2; ++u) {
-      const int uoff = u * 16 + int(cb);
       float c0[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
       float c1[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
       #pragma clang loop unroll(full)
       for (int g = 0; g < 4; ++g) {
         bfloat b[16];
-        const B4 b0 = *(const threadgroup B4*)(kt + (g * 32 + r0) * 36 + uoff);
-        const B4 b1 = *(const threadgroup B4*)(kt + (g * 32 + r0 + 8) * 36 + uoff);
-        const B4 b2 = *(const threadgroup B4*)(kt + (g * 32 + r0 + 16) * 36 + uoff);
-        const B4 b3 = *(const threadgroup B4*)(kt + (g * 32 + r0 + 24) * 36 + uoff);
+        const int base = (g * 8 + u) * 32 + lane;
+        const B4 b0 = kt[base];
+        const B4 b1 = kt[base + 64];
+        const B4 b2 = kt[base + 128];
+        const B4 b3 = kt[base + 192];
         b[0] = b0[0]; b[1] = b0[1]; b[2] = b0[2]; b[3] = b0[3];
         b[4] = b1[0]; b[5] = b1[1]; b[6] = b1[2]; b[7] = b1[3];
         b[8] = b2[0]; b[9] = b2[1]; b[10] = b2[2]; b[11] = b2[3];
