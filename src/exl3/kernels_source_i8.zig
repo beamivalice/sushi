@@ -864,8 +864,10 @@ pub const DENSE_I8_DECODE_SOURCE: [:0]const u8 =
 /// Tiling of the decode-once dense INT8 GEMM: `sgm x sgn` simdgroups, each owning `rps` rows (16 or 32) x 32 columns.
 /// A 32-row SG runs its two 16-row `16x32x32` MMAs one after the other (`cT[16]` live, B reloaded from L1), which keeps
 /// the accumulators at ~56 GPRs a lane.
-/// Halfs of padding on an `ep_tg` row (`128 + 8 = 136`, 16-byte aligned), so one SG's fragment writes do not share banks.
-const ep_pad_half: u32 = 8;
+/// `ep_tg` is the exact `[BM][128]` tile (8,192 B at `BM=32`): the old `+8`-half row padding (136-wide,
+/// 8,704 B, 3 TG/core) is replaced by a bijective `half4`-chunk XOR swizzle, `chunk ^ ((row & 7) << 2)`,
+/// applied identically on the write and read sides (bit-exact), so one SG's fragment writes and the
+/// per-row `half4` reads do not share threadgroup banks.
 
 pub const DenseI8Tile = struct {
     sgm: u32,
@@ -992,15 +994,20 @@ pub fn denseI8FastSource(comptime t: DenseI8Tile) [:0]const u8 {
 }
 
 /// `denseI8FastSource` plus the fused `half`-rounded `H128 * svh` epilogue (`BN == 128`, `BM <= 32`): the
-/// accumulators round to `half4` through a `[BM][136]` threadgroup tile (matching `nax_i8_store16` + `FINISH_SOURCE`),
-/// then each row's Walsh-Hadamard butterfly runs in one SG.
+/// accumulators round to `half4` through a `[BM][128]` threadgroup tile (matching `nax_i8_store16` + `FINISH_SOURCE`),
+/// then each row's Walsh-Hadamard butterfly runs in one SG. Rows are XOR-swizzled on the `half4` chunk
+/// index, `swz_chunk = chunk ^ ((row & 7) << 2)` (`chunk = col / 4` in `0..31`), identically on write
+/// and read, instead of the former `+8`-half padding: 8,192 B (4 TG/core) rather than 8,704 B (3 TG/core).
+/// `bT_tg` in `GEMM_NAX_I8_SOURCE` / `GEMM_NAX_I8_DENSE_SOURCE` is deliberately left unswizzled: both its
+/// writer (`lane`-consecutive `uint` stores per SG) and its readers (`lane`-consecutive `uint` loads)
+/// already touch all 32 banks exactly once per access, so a swizzle could only add inner-loop ALU.
 pub fn denseI8FastFusedSource(comptime t: DenseI8Tile) [:0]const u8 {
     if (t.bn() != 128) @compileError("fused dense INT8 epilogue needs BN == 128");
     if (t.bm() > 32) @compileError("fused dense INT8 epilogue needs BM <= 32");
-    const defs = std.fmt.comptimePrint(
-        \\threadgroup half ep_tg[BM][{d}];
+    const defs =
+        \\alignas(16) threadgroup half ep_tg[BM][128];
         \\
-    , .{128 + ep_pad_half});
+    ;
     return denseI8FastBody(t, defs ++
         \\const float sc = 0.08838834764831845f;
         \\const float4 sh = float4(*(const device half4 *)(svh + (size_t)grp * (size_t)ODIM + output_base + (size_t)lane * 4u));
@@ -1018,8 +1025,12 @@ pub fn denseI8FastFusedSource(comptime t: DenseI8Tile) [:0]const u8 {
         \\    for (uint ct = 0u; ct < 2u; ct++) {
         \\      const uint col = sg_n * 32u + ct * 16u + uint(origin.x);
         \\      const uint aoff = h * 16u + ct * 8u;
-        \\      if (l0) *(threadgroup half4 *)&ep_tg[rb + uint(origin.y)][col] = half4(float4(acc[aoff], acc[aoff + 1u], acc[aoff + 2u], acc[aoff + 3u]) * sw_f32);
-        \\      if (l1) *(threadgroup half4 *)&ep_tg[rb + uint(origin.y) + 8u][col] = half4(float4(acc[aoff + 4u], acc[aoff + 5u], acc[aoff + 6u], acc[aoff + 7u]) * sw_f32);
+        \\      const uint row0 = rb + uint(origin.y);
+        \\      const uint swz0 = (((col >> 2u) ^ ((row0 & 7u) << 2u)) << 2u);
+        \\      const uint row1 = row0 + 8u;
+        \\      const uint swz1 = (((col >> 2u) ^ ((row1 & 7u) << 2u)) << 2u);
+        \\      if (l0) *(threadgroup half4 *)&ep_tg[row0][swz0] = half4(float4(acc[aoff], acc[aoff + 1u], acc[aoff + 2u], acc[aoff + 3u]) * sw_f32);
+        \\      if (l1) *(threadgroup half4 *)&ep_tg[row1][swz1] = half4(float4(acc[aoff + 4u], acc[aoff + 5u], acc[aoff + 6u], acc[aoff + 7u]) * sw_f32);
         \\    }
         \\  }
         \\}
@@ -1027,7 +1038,8 @@ pub fn denseI8FastFusedSource(comptime t: DenseI8Tile) [:0]const u8 {
         \\if (row_in_grp < rows) {
         \\  const uint m_live = min(BM, rows - row_in_grp);
         \\  for (uint r = sg; r < m_live; r += NSG) {
-        \\    float4 v = float4(*(const threadgroup half4 *)&ep_tg[r][lane * 4u]);
+        \\    const uint swz = (((lane) ^ ((r & 7u) << 2u)) << 2u);
+        \\    float4 v = float4(*(const threadgroup half4 *)&ep_tg[r][swz]);
         \\    const float s0 = v.x + v.y, s1 = v.x - v.y, s2 = v.z + v.w, s3 = v.z - v.w;
         \\    v = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3);
         \\    for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
