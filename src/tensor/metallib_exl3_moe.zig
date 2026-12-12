@@ -466,21 +466,26 @@ fn srcReduceFc(comptime raw: []const u8, comptime kind: ReduceFcKind) ?custom.So
                     s = try common.replaceOnceAlloc(
                         a,
                         s,
-                        "v += float4(float(s_inner[xbs + lane]), float(s_inner[xbs + lane + 32u]), float(s_inner[xbs + lane + 64u]), float(s_inner[xbs + lane + 96u]));",
-                        "v += float4(sushi_fc_ld(s_inner, xbs + lane, SI_DT), sushi_fc_ld(s_inner, xbs + lane + 32u, SI_DT), sushi_fc_ld(s_inner, xbs + lane + 64u, SI_DT), sushi_fc_ld(s_inner, xbs + lane + 96u, SI_DT));",
-                    );
-                    s = try common.replaceOnceAlloc(a, s, "float(x1[pxo + j * uint(ODIM) + lane + 32u * u])", "sushi_fc_ld(x1, pxo + j * uint(ODIM) + lane + 32u * u, XT_DT)");
-                    s = try common.replaceOnceAlloc(
-                        a,
-                        s,
-                        "const float yv[4] = {float(XT(T(float(T(a0)) + float(ST(b0))))), float(XT(T(float(T(a1)) + float(ST(b1))))), float(XT(T(float(T(a2)) + float(ST(b2))))), float(XT(T(float(T(a3)) + float(ST(b3)))))};",
-                        "const float yv[4] = {sushi_fc_round(sushi_fc_round(sushi_fc_round(a0, T_DT) + float(ST(b0)), T_DT), XT_DT), sushi_fc_round(sushi_fc_round(sushi_fc_round(a1, T_DT) + float(ST(b1)), T_DT), XT_DT), sushi_fc_round(sushi_fc_round(sushi_fc_round(a2, T_DT) + float(ST(b2)), T_DT), XT_DT), sushi_fc_round(sushi_fc_round(sushi_fc_round(a3, T_DT) + float(ST(b3)), T_DT), XT_DT)};",
+                        "v += float4(float(s_inner[xbs]), float(s_inner[xbs + 1u]), float(s_inner[xbs + 2u]), float(s_inner[xbs + 3u]));",
+                        "v += sushi_fc_ld4(s_inner, xbs, SI_DT);",
                     );
                     s = try common.replaceOnceAlloc(
                         a,
                         s,
-                        "y[xo + k * uint(ODIM) + lane + 32u * u] = XT(ppost[k] * yv[u] + ((p[0] + p[1]) + (p[2] + p[3])));",
-                        "sushi_fc_st(y, xo + k * uint(ODIM) + lane + 32u * u, ppost[k] * yv[u] + ((p[0] + p[1]) + (p[2] + p[3])), XT_DT);",
+                        "float(XT(T(float(T(a[i])) + float(ST(b[i])))))",
+                        "sushi_fc_round(sushi_fc_round(sushi_fc_round(a[i], T_DT) + float(ST(b[i])), T_DT), XT_DT)",
+                    );
+                    s = try common.replaceOnceAlloc(
+                        a,
+                        s,
+                        "float4(*(const device vec<XT, 4> *)(x1 + xo + j * uint(ODIM)))",
+                        "sushi_fc_ld4(x1, xo + j * uint(ODIM), XT_DT)",
+                    );
+                    s = try common.replaceOnceAlloc(
+                        a,
+                        s,
+                        "*(device vec<XT, 4> *)(y + xo + k * uint(ODIM)) = vec<XT, 4>(pv[k] * yv + mix);",
+                        "sushi_fc_st4(y, xo + k * uint(ODIM), pv[k] * yv + mix, XT_DT);",
                     );
                 },
                 .fused_shared_lora => {

@@ -380,6 +380,10 @@ pub const REDUCE_FUSED_REDO_SOURCE: [:0]const u8 = REDUCE_FUSED_HEAD ++ REDUCE_L
 pub const REDUCE_FUSED_HEAD =
     \\threadgroup float4 vals4[(uint(TOPK) + 1u) * 32u];
     \\threadgroup float *vals = (threadgroup float *)vals4;
+    \\
+++ REDUCE_COORDS;
+
+const REDUCE_COORDS =
     \\const uint block = uint(threadgroup_position_in_grid.x);
     \\const uint row = uint(threadgroup_position_in_grid.y);
     \\const uint sg = uint(simdgroup_index_in_threadgroup);
@@ -438,7 +442,13 @@ const REDUCE_LOAD_REDO =
 ;
 
 pub const REDUCE_FUSED_TAIL = REDUCE_TRANSFORM ++ REDUCE_STORE;
-const REDUCE_TRANSFORM_VEC4 =
+const REDUCE_TRANSFORM_VEC4 = REDUCE_BUTTERFLY_VEC4 ++
+    \\vals4[sg * 32u + uint(lane)] = (v * scv) * sv;
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\
+;
+
+const REDUCE_BUTTERFLY_VEC4 =
     \\const float scv = 0.08838834764831845f;
     \\const float s0 = v.x + v.y, s1 = v.x - v.y, s2 = v.z + v.w, s3 = v.z - v.w;
     \\v = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3);
@@ -454,8 +464,6 @@ const REDUCE_TRANSFORM_VEC4 =
     \\  v.w = lower ? v.w + p3 : p3 - v.w;
     \\}
     \\const float4 sv = float4(*(const device half4 *)(scale + sb + lane4));
-    \\vals4[sg * 32u + uint(lane)] = (v * scv) * sv;
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
     \\
 ;
 
@@ -533,7 +541,57 @@ const REDUCE_STORE =
     \\}
 ;
 
-/// The stream operands the expand reads, loaded by the simdgroup that stores it before the other simdgroups finish.
+/// Stage 16 picks at a time in 8 KiB, with consecutive lanes in separate banks.
+/// SG 0 consumes picks in order. The next batch waits for it before reusing vals.
+pub const REDUCE_EXPAND_SOURCE: [:0]const u8 =
+    \\threadgroup float vals[16u * 128u];
+    \\
+++ REDUCE_COORDS ++ REDUCE_LOAD_VEC4 ++ REDUCE_BUTTERFLY_VEC4 ++
+    \\const float4 value = (v * scv) * sv;
+    \\float4 a = 0.0f, b = 0.0f;
+    \\for (uint first = 0u; first <= uint(TOPK); first += 16u) {
+    \\  if (first != 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  if (sg >= first && sg < first + 16u) {
+    \\    const uint d = (sg - first) * 128u + lane;
+    \\    vals[d] = value.x;
+    \\    vals[d + 32u] = value.y;
+    \\    vals[d + 64u] = value.z;
+    \\    vals[d + 96u] = value.w;
+    \\  }
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  if (sg == 0u) {
+    \\    for (uint k = first; k < min(first + 16u, uint(TOPK)); k++) {
+    \\      const float w = sc[row * uint(TOPK) + k];
+    \\      const uint d = (k - first) * 128u + lane;
+    \\      if (w != 0.0f) a += float4(vals[d], vals[d + 32u], vals[d + 64u], vals[d + 96u]) * w;
+    \\    }
+    \\    if (uint(TOPK) < first + 16u) {
+    \\      const uint d = (uint(TOPK) - first) * 128u + lane;
+    \\      b += float4(vals[d], vals[d + 32u], vals[d + 64u], vals[d + 96u]) * unit[0];
+    \\    }
+    \\  }
+    \\}
+    \\if (sg == 0u) {
+    \\#pragma clang fp contract(off)
+    \\  float4 yv;
+    \\  for (uint i = 0u; i < 4u; i++) yv[i] = float(XT(T(float(T(a[i])) + float(ST(b[i])))));
+    \\  const size_t xo = (size_t)row * 4u * uint(ODIM) + base + lane4;
+    \\  const float4 pv = *(const device float4 *)(post + row * 4u);
+    \\  float4 x[4], c[4];
+    \\  #pragma unroll
+    \\  for (uint j = 0u; j < 4u; j++) {
+    \\    x[j] = as_type<float4>(as_type<uint4>(float4(*(const device vec<XT, 4> *)(x1 + xo + j * uint(ODIM)))) & 0xFFFFE000u);
+    \\    c[j] = as_type<float4>(as_type<uint4>(*(const device float4 *)(comb + row * 16u + j * 4u)) & 0xFFFFE000u);
+    \\  }
+    \\  #pragma unroll
+    \\  for (uint k = 0u; k < 4u; k++) {
+    \\    const float4 mix = (c[0][k] * x[0] + c[1][k] * x[1]) + (c[2][k] * x[2] + c[3][k] * x[3]);
+    \\    *(device vec<XT, 4> *)(y + xo + k * uint(ODIM)) = vec<XT, 4>(pv[k] * yv + mix);
+    \\  }
+    \\}
+;
+
+/// The stream operands the scalar LoRA expand reads, loaded by the simdgroup that stores it before the other simdgroups finish.
 const REDUCE_EXPAND_PREFETCH: [:0]const u8 =
     \\float pxv[4][4];
     \\float pcb[16];
@@ -567,7 +625,7 @@ const REDUCE_EXPAND_STORE: [:0]const u8 =
     \\}
 ;
 
-pub const REDUCE_EXPAND_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(src_f16.metalReplaceFound(src_f16.metalReplaceFound(src_f16.metalReplaceFound(src_f16.metalReplaceFound(REDUCE_FUSED_BASE, "const float scv = 0.08838834764831845f;", REDUCE_EXPAND_PREFETCH ++ "const float scv = 0.08838834764831845f;"), "y[yb + lane] = OutT(float(T(a0)) + float(ST(b0)));", REDUCE_EXPAND_STORE), "y[yb + lane + 32u] = OutT(float(T(a1)) + float(ST(b1)));", ""), "y[yb + lane + 64u] = OutT(float(T(a2)) + float(ST(b2)));", ""), "y[yb + lane + 96u] = OutT(float(T(a3)) + float(ST(b3)));", "");
+const REDUCE_EXPAND_LORA_BASE: [:0]const u8 = src_f16.metalReplaceFound(src_f16.metalReplaceFound(src_f16.metalReplaceFound(src_f16.metalReplaceFound(src_f16.metalReplaceFound(REDUCE_FUSED_BASE, "const float scv = 0.08838834764831845f;", REDUCE_EXPAND_PREFETCH ++ "const float scv = 0.08838834764831845f;"), "y[yb + lane] = OutT(float(T(a0)) + float(ST(b0)));", REDUCE_EXPAND_STORE), "y[yb + lane + 32u] = OutT(float(T(a1)) + float(ST(b1)));", ""), "y[yb + lane + 64u] = OutT(float(T(a2)) + float(ST(b2)));", ""), "y[yb + lane + 96u] = OutT(float(T(a3)) + float(ST(b3)));", "");
 
 const REDUCE_LORA_MACROS: [:0]const u8 =
     \\#ifdef SUSHI_METALLIB
@@ -656,7 +714,7 @@ pub const REDUCE_FUSED_LORA_SOURCE: [:0]const u8 = REDUCE_LORA_MACROS ++ src_f16
 
 /// `REDUCE_EXPAND_SOURCE` with shared down-projection LoRA delta applied in registers before HC expand.
 pub const REDUCE_EXPAND_LORA_SOURCE: [:0]const u8 = REDUCE_LORA_MACROS ++ src_f16.metalReplaceFound(
-    src_f16.metalReplaceFound(REDUCE_EXPAND_SOURCE, REDUCE_SI_OLD, REDUCE_SI_NEW),
+    src_f16.metalReplaceFound(REDUCE_EXPAND_LORA_BASE, REDUCE_SI_OLD, REDUCE_SI_NEW),
     "  b3 += vals[uint(TOPK) * 128u + lane + 96u] * w1;\n",
     "  b3 += vals[uint(TOPK) * 128u + lane + 96u] * w1;\n" ++ REDUCE_LORA_B4,
 ) ++ "\n#undef SH_LD_SI\n#undef SH_LD_W\n";
