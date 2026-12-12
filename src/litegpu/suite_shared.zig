@@ -1265,6 +1265,7 @@ pub const cases = [_]h.TestCase{
     .{ .suite = "shared", .name = "shared/exl3_rows_nax_rope_16_2_2", .run = testExl3RowsNaxRope16_2_2 },
     .{ .suite = "shared", .name = "shared/exl3_rows_nax_8_4_2", .run = testExl3RowsNax8_4_2 },
     .{ .suite = "shared", .name = "shared/exl3_dense_i8_gemm_fused_bf16", .run = testExl3DenseI8GemmFusedBf16 },
+    .{ .suite = "shared", .name = "shared/sampler_draw_f32", .run = testSamplerDrawF32 },
 };
 
 pub const suite: h.SuiteSpec = .{
@@ -1272,3 +1273,191 @@ pub const suite: h.SuiteSpec = .{
     .description = "Shared ops and EXL3/STQ kernels (SNAX MoE, NAX rows/RoPE, dense i8 fused, gated_fold_pair, token_pair_prepare)",
     .cases = &cases,
 };
+
+// ── Test 12: sushi_sampler_draw_f32 (greedy + seeded temp + top-k/top-p/min-p, tg_sram ≤ 16384) ──
+// Reference rule copied bit-exactly from src/sampler_draw.zig (hostDraw + gumbel + floatKey).
+
+fn sdFloatKey(f: f32) u32 {
+    const canon: f32 = if (f == 0.0) 0.0 else f;
+    const u: u32 = @bitCast(canon);
+    return if (u & 0x8000_0000 != 0) ~u else u | 0x8000_0000;
+}
+fn sdMix(h_in: u32) u32 {
+    var hh = h_in;
+    hh ^= hh >> 16;
+    hh *%= 0x7FEB_352D;
+    hh ^= hh >> 15;
+    hh *%= 0x846C_A68B;
+    hh ^= hh >> 16;
+    return hh;
+}
+fn sdGumbel(id: u32, key: [2]u32) f32 {
+    const hh = sdMix(sdMix(id *% 0x9E37_79B1 +% key[0]) +% key[1]);
+    const u: f32 = (@as(f32, @floatFromInt(hh >> 9)) + 0.5) * 1.1920928955078125e-7;
+    return -@log(-@log(u));
+}
+fn sdVal(raw: f32, inv_t: f32) f32 {
+    const v = raw * inv_t;
+    return if (v == v) @min(v, std.math.floatMax(f32)) else -std.math.inf(f32);
+}
+/// Host reference draw: returns id + nucleus margin + top-2 gap (for tie exclusion).
+fn sdHostDraw(row: []const f32, temperature: f32, top_p: f32, top_k: u32, min_p: f32, key: [2]u32, order: []u32) struct { id: u32, margin: f64, gap: f32 } {
+    const inv_t: f32 = 1.0 / temperature;
+    for (order, 0..) |*o, i| o.* = @intCast(i);
+    const Ctx = struct {
+        row: []const f32,
+        inv_t: f32,
+        fn before(self: @This(), a: u32, b: u32) bool {
+            const ka = sdFloatKey(sdVal(self.row[a], self.inv_t));
+            const kb = sdFloatKey(sdVal(self.row[b], self.inv_t));
+            return ka > kb or (ka == kb and a < b);
+        }
+    };
+    const ctx = Ctx{ .row = row, .inv_t = inv_t };
+    std.mem.sort(u32, order, ctx, Ctx.before);
+    var kept: usize = if (top_k > 0 and top_k < row.len) top_k else row.len;
+    var margin: f64 = std.math.inf(f64);
+    const m = sdVal(row[order[0]], inv_t);
+    if (top_p < 1.0 and m > -std.math.inf(f32)) {
+        var z: f64 = 0;
+        for (order[0..kept]) |i| z += @exp(@as(f64, sdVal(row[i], inv_t)) - m);
+        const pz = @as(f64, @max(top_p, std.math.floatMin(f32))) * z;
+        var above: f64 = 0;
+        var n: usize = 0;
+        for (order[0..kept]) |i| {
+            if (n > 0 or above > 0) margin = @min(margin, @abs(above - pz) / z);
+            if (above < pz) n += 1;
+            above += @exp(@as(f64, sdVal(row[i], inv_t)) - m);
+        }
+        kept = n;
+    }
+    if (min_p > 0 and m > -std.math.inf(f32)) {
+        const lmp: f32 = @log(min_p);
+        var n: usize = 0;
+        while (n < kept and sdVal(row[order[n]], inv_t) - m >= lmp) n += 1;
+        kept = n;
+    }
+    var best: f32 = -std.math.inf(f32);
+    var second: f32 = -std.math.inf(f32);
+    var id: ?u32 = null;
+    for (order[0..kept]) |i| {
+        const v = sdVal(row[i], inv_t);
+        if (!(v > -std.math.inf(f32))) continue;
+        const sc = v + sdGumbel(i, key);
+        if (id == null or sc > best or (sc == best and i < id.?)) {
+            second = best;
+            best = sc;
+            id = i;
+        } else if (sc > second) {
+            second = sc;
+        }
+    }
+    return .{ .id = id orelse 0, .margin = margin, .gap = best - second };
+}
+
+fn testSamplerDrawF32(ctx: *Context) !void {
+    const a = ctx.alloc();
+    var rng = math.Rng.init(0x5A17_5D12);
+    const vocab: usize = 4096;
+    const n_rows: usize = 5;
+
+    // Deterministic rows: a few high ids over a floor (odd seed adds a head 20 nats over the floor).
+    const flat = try a.alloc(f32, n_rows * vocab);
+    for (0..n_rows) |r| {
+        const row = flat[r * vocab ..][0..vocab];
+        for (row) |*x| x.* = rng.nextF32(2.5) + (if (rng.nextU32() % 200 == 0) @as(f32, 9.0) else 0.0);
+        if (r % 2 == 1) {
+            for (0..60) |rank| {
+                row[(rank * 67 + r) % vocab] = 30.0 - @as(f32, @floatFromInt(rank)) / 3.0;
+            }
+        }
+    }
+
+    const blogits = try ctx.allocInputSlice(f32, flat);
+    defer blogits.release();
+    const btok = try ctx.allocOutput(n_rows * @sizeOf(u32));
+    defer btok.release();
+    const broute = try ctx.allocOutput(n_rows * @sizeOf(u32));
+    defer broute.release();
+
+    const order = try a.alloc(u32, vocab);
+
+    const Case = struct { temp: f32, top_p: f32, top_k: u32, min_p: f32, label: []const u8 };
+    const sd_cases = [_]Case{
+        .{ .temp = 1.0, .top_p = 1.0, .top_k = 0, .min_p = 0, .label = "seeded temp plain" },
+        .{ .temp = 0.7, .top_p = 1.0, .top_k = 0, .min_p = 0, .label = "seeded temp 0.7" },
+        .{ .temp = 1.0, .top_p = 1.0, .top_k = 1, .min_p = 0, .label = "greedy top_k=1" },
+        .{ .temp = 1.0, .top_p = 1.0, .top_k = 40, .min_p = 0, .label = "seeded top-k 40" },
+        .{ .temp = 1.0, .top_p = 0.95, .top_k = 0, .min_p = 0, .label = "seeded top-p 0.95" },
+        .{ .temp = 1.0, .top_p = 0.5, .top_k = 0, .min_p = 0, .label = "seeded top-p 0.5" },
+        .{ .temp = 1.0, .top_p = 1.0, .top_k = 0, .min_p = 0.05, .label = "seeded min-p 0.05" },
+        .{ .temp = 1.4, .top_p = 0.9, .top_k = 64, .min_p = 0.1, .label = "seeded temp+topk+topp+minp" },
+        .{ .temp = 0.01, .top_p = 1.0, .top_k = 0, .min_p = 0, .label = "near-greedy temp 0.01" },
+    };
+
+    for (sd_cases) |c| {
+        // Catalog resolve binds V/TG FC slots + f32 template exactly as production.
+        const res = try ctx.resolveCatalog(
+            "sushi_sampler_draw",
+            &.{
+                .{ .name = "logits", .dtype = .float32 },
+                .{ .name = "fparams", .dtype = .float32 },
+                .{ .name = "uparams", .dtype = .uint32 },
+                .{ .name = "keys", .dtype = .uint32 },
+            },
+            &.{ .uint32, .uint32 },
+            &.{
+                .{ .name = "V", .value = .{ .int = @intCast(vocab) } },
+                .{ .name = "TG", .value = .{ .int = 1024 } },
+                .{ .name = "T", .value = .{ .dtype = .float32 } },
+            },
+        );
+        const pipe = try ctx.pipelineFromResolved(&res);
+        defer pipe.release();
+        if (pipe.static_tg_mem > 16_384) {
+            ctx.setFail("sushi_sampler_draw_f32 tg_sram={d} > 16384 (1 TG/core cliff)", .{pipe.static_tg_mem});
+            return error.TgSramTooLarge;
+        }
+
+        const fp = [_]f32{ 1.0 / c.temp, c.top_p, if (c.min_p > 0) @log(c.min_p) else 0 };
+        const up = [_]u32{ c.top_k, @intFromBool(c.min_p > 0) };
+        var keys: [n_rows][2]u32 = undefined;
+        for (&keys, 0..) |*k, r| k.* = .{ @intCast(0x9000 + r * 7 + c.top_k), @intCast(0x1234 + r) };
+        const bfp = try ctx.allocInputSlice(f32, &fp);
+        defer bfp.release();
+        const bup = try ctx.allocInputSlice(u32, &up);
+        defer bup.release();
+        var flat_keys: [n_rows * 2]u32 = undefined;
+        for (&flat_keys, 0..) |*v, i| v.* = keys[i / 2][i % 2];
+        const bkeys = try ctx.allocInputSlice(u32, &flat_keys);
+        defer bkeys.release();
+
+        const pass = ctx.dev.begin();
+        pass.pipeline(pipe);
+        Context.bindBuffer(pass, blogits, 0);
+        Context.bindBuffer(pass, bfp, 1);
+        Context.bindBuffer(pass, bup, 2);
+        Context.bindBuffer(pass, bkeys, 3);
+        Context.bindBuffer(pass, btok, 4);
+        Context.bindBuffer(pass, broute, 5);
+        pass.dispatch(.{ .x = n_rows * 1024, .y = 1, .z = 1 }, .{ .x = 1024, .y = 1, .z = 1 });
+        _ = try ctx.commitAndVerify(pass, &.{ blogits, bfp, bup, bkeys, btok, broute });
+
+        const got = btok.payloadConstAs(u32);
+        var checked: usize = 0;
+        for (0..n_rows) |r| {
+            const want = sdHostDraw(flat[r * vocab ..][0..vocab], c.temp, c.top_p, c.top_k, c.min_p, keys[r], order);
+            // Skip knife-edge rows only (same guard as sampler_test): nucleus margin or top-2 gap too close.
+            if (want.margin < 1e-5 or want.gap < 1e-4) continue;
+            checked += 1;
+            if (got[r] != want.id) {
+ctx.setFail("sampler_draw_f32 {s} row {d}: got {d} want {d} route={d} top1={d} (margin={e} gap={d})", .{ c.label, r, got[r], want.id, broute.payloadConstAs(u32)[r], order[0], want.margin, want.gap });
+                return error.NumericMismatch;
+            }
+        }
+        if (checked < 3) {
+            ctx.setFail("sampler_draw_f32 {s}: too few checked rows ({d}/5)", .{ c.label, checked });
+            return error.TooFewChecked;
+        }
+    }
+}
