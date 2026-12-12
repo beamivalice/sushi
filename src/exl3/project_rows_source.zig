@@ -130,7 +130,10 @@ pub const ROWS_NAX_CHUNK_OPEN: []const u8 =
     \\for (uint c0 = tk0; c0 < tk0 + KT; c0 += CT) {
     \\  const uint c1 = min(c0 + CT, tk0 + KT);
     \\  const uint nb = (c1 - c0) / 8u;
-    \\  if (c0 != tk0) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  const uint buf = NBUF > 1u ? (((c0 - tk0) / CT) & 1u) : 0u;
+    \\  if constexpr (NBUF == 1u) {
+    \\    if (c0 != tk0) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  }
     \\  for (uint item = sg; item < uint(ROWS) * nb; item += SGS) {
     \\    const uint r = item / nb;
     \\    const uint b = (item - r * nb) * 128u;
@@ -138,7 +141,7 @@ pub const ROWS_NAX_CHUNK_OPEN: []const u8 =
     \\
 ++ ROWS_X_PLAIN ++
     \\    const uint swz = (r & 7u) << 3u;
-    \\    threadgroup half *pb = prep + r * uint(CHUNK) + b;
+    \\    threadgroup half *pb = prep + (buf * uint(ROWS) + r) * uint(CHUNK) + b;
     \\    pb[(PREP_SLOT) ^ swz] = half(v.x * psc);
     \\    pb[(PREP_SLOT + 32u) ^ swz] = half(v.y * psc);
     \\    pb[(PREP_SLOT + 64u) ^ swz] = half(v.z * psc);
@@ -235,6 +238,7 @@ pub const ROWS_HEAD: []const u8 =
     \\constexpr uint KT = uint(IDIM) / uint(NSPLIT) / TILE;
     \\constexpr uint CT = uint(CHUNK) / TILE;
     \\constexpr uint PREP_F = uint(ROWS) * uint(CHUNK) / 2u;
+    \\constexpr uint NBUF = PART_F >= 2u * PREP_F ? 2u : 1u;
     \\alignas(16) threadgroup float tgm[PREP_F > PART_F ? PREP_F : PART_F];
     \\threadgroup half *prep = (threadgroup half *)tgm;
     \\const uint ot0 = uint(threadgroup_position_in_grid.x) * TGT;
@@ -567,22 +571,16 @@ const ROWS_NAX_BODY: [:0]const u8 =
     \\const device uint *wcol = (const device uint *)trellis + ((size_t)tk0 * OT + ot0 + 2u * col0) * PACKED_W;
     \\
 ++ ROWS_NAX_CHUNK_OPEN ++
-    \\  const threadgroup half *pl = prep + xrow * uint(CHUNK);
-    \\  const threadgroup half *pl8 = prep + xrow8 * uint(CHUNK);
+    \\  const threadgroup half *pl = prep + (buf * uint(ROWS) + xrow) * uint(CHUNK);
+    \\  const threadgroup half *pl8 = prep + (buf * uint(ROWS) + xrow8) * uint(CHUNK);
     \\  for (uint tk = c0 + (kslice + uint(KPH) - (c0 - tk0) % uint(KPH)) % uint(KPH); tk < c1; tk += uint(UNR) * uint(KPH)) {
-    \\    nfrag wf[UNR][2];
     \\    #pragma clang loop unroll(full)
     \\    for (uint u = 0u; u < uint(UNR); u++) {
     \\      const device uint *wp = wcol + (size_t)(tk + u * uint(KPH) - tk0) * OT * PACKED_W;
-    \\      wf[u][0] = rows_wfrag<N, R32, SW>(wp, lane);
-    \\      wf[u][1] = rows_wfrag<N, R32, SW>(wp + PACKED_W, lane);
-    \\    }
-    \\    #pragma clang loop unroll(full)
-    \\    for (uint u = 0u; u < uint(UNR); u++) {
-    \\      for (short s = 0; s < 8; s++) {
-    \\        right[s] = wf[u][0][s];
-    \\        right[8 + s] = wf[u][1][s];
-    \\      }
+    \\      const nfrag wf0 = rows_wfrag<N, R32, SW>(wp, lane);
+    \\      for (short s = 0; s < 8; s++) right[s] = wf0[s];
+    \\      const nfrag wf1 = rows_wfrag<N, R32, SW>(wp + PACKED_W, lane);
+    \\      for (short s = 0; s < 8; s++) right[8 + s] = wf1[s];
     \\      const uint koff = (tk + u * uint(KPH) - c0) * TILE + uint(origin.x);
     \\      const half4 v = *((const threadgroup half4 *)(pl + (koff ^ swz)));
     \\      const half4 v8 = ROWS > 8 ? *((const threadgroup half4 *)(pl8 + (koff ^ swz8))) : half4(0.0h);
