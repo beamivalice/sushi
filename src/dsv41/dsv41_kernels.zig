@@ -3694,10 +3694,16 @@ pub const IDX_SCORE_PACKED_SOURCE: [:0]const u8 = sel.IDX_SCORE_FIRST ++
 /// The packed scores of candidate blocks only: score c of row l is key `blocks[l, c / BS] * BS + c % BS` (`blocks`
 /// `[L, KB]` int32, ascending, < 0 = none), -inf for no block or a key the query cannot see. A key scores the bits it
 /// does in `IDX_SCORE_PACKED_SOURCE`.
-pub const IDX_GATHER_SOURCE: [:0]const u8 = sel.IDX_SCORE_FIRST ++
+pub const IDX_GATHER_SOURCE: [:0]const u8 =
+    \\const int n = thread_position_in_grid.x, l = thread_position_in_grid.y;
     \\const int nb = blocks_shape[1] * BS;
-    \\
-++ IDX_PACKED_SECOND4 ++
+    \\// All lanes read the same float4. IHD is a multiple of four.
+    \\const device float4* qs = (const device float4*)(q + size_t(l) * IH * IHD);
+    \\constexpr int IH_CAP = 32;
+    \\if (n >= nb) return;
+    \\float dots[IH_CAP];
+    \\#pragma clang loop unroll(full)
+    \\for (int h = 0; h < IH_CAP; ++h) { if (h >= IH) break; dots[h] = 0.0f; }
     \\const int blk = blocks[l * blocks_shape[1] + n / BS];
     \\const int key = blk * BS + n % BS;
     \\if (blk < 0 || key >= (meta[0] + l + 1) / meta[1] || key >= codes_shape[0]) {
@@ -3794,10 +3800,14 @@ pub const IDX_NAX_PREP_SOURCE =
     \\const int l = threadgroup_position_in_grid.x;
     \\const uint t = thread_index_in_threadgroup;
     \\const int h = int(t) / 4, g = int(t) % 4;
-    \\threadgroup int emax[128], emin[128], bad[128], wbad[32], hs[32];
+    \\threadgroup int spread[4];
     \\const auto qp = q + (size_t(l) * 32 + h) * 128 + g * 32;
     \\float amax = 0.0f;
-    \\for (int j = 0; j < 32; ++j) amax = metal::max(amax, metal::abs(qp[j]));
+    \\#pragma clang loop unroll(full)
+    \\for (int j = 0; j < 32; j += 4) {
+    \\  const float4 v = metal::abs(*(const device float4*)(qp + j));
+    \\  for (int i = 0; i < 4; ++i) amax = metal::max(amax, v[i]);
+    \\}
     \\int flag = (amax >= 0.0f && !metal::isinf(amax)) ? 0 : 1;
     \\const uint eb = (as_type<uint>(amax) >> 23) & 255u;
     \\const int ex = amax > 0.0f ? int(eb) - 127 : 0;
@@ -3808,31 +3818,28 @@ pub const IDX_NAX_PREP_SOURCE =
     \\  const float v = qp[j] * up;
     \\  if (!(v == metal::rint(v)) || metal::abs(v) > 16.0f) flag = 1;
     \\}
-    \\emax[t] = amax > 0.0f ? eq : -1000;
-    \\emin[t] = amax > 0.0f ? eq : 1000;
-    \\bad[t] = flag;
     \\if (t < 32) {
     \\  const float aw = metal::abs(float(w[size_t(l) * 32 + t]) * wsc[0]);
-    \\  wbad[t] = (aw != 0.0f && !(aw >= as_type<float>(67u << 23) && aw <= as_type<float>(187u << 23))) ? 1 : 0;
+    \\  flag |= (aw != 0.0f && !(aw >= as_type<float>(67u << 23) && aw <= as_type<float>(187u << 23))) ? 1 : 0;
     \\}
-    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\int mx = -1000, mn = 1000;
-    \\for (int k = 0; k < 4; ++k) { mx = metal::max(mx, emax[h * 4 + k]); mn = metal::min(mn, emin[h * 4 + k]); }
+    \\// Four adjacent lanes cover one head. Ignore zero groups in both extrema.
+    \\int mx = amax > 0.0f ? eq : -1000;
+    \\int mn = amax > 0.0f ? eq : 1000;
+    \\for (ushort mask = 1; mask <= 2; mask <<= 1) {
+    \\  mx = metal::max(mx, metal::simd_shuffle_xor(mx, mask));
+    \\  mn = metal::min(mn, metal::simd_shuffle_xor(mn, mask));
+    \\}
     \\const int e0 = mx < mn ? 0 : mx;
     \\const float fold = amax > 0.0f ? as_type<float>(uint(metal::clamp(127 + eq - e0, 1, 254)) << 23) : 0.0f;
     \\for (int j = 0; j < 32; ++j)
     \\  qa[((size_t(l) * 32 + h) * 4 + g) * 32 + (j >> 2) + 8 * (j & 3)] = half(qp[j] * up * fold);
     \\if (g == 0) {
     \\  pq[size_t(l) * 32 + h] = as_type<float>(uint(e0 + 127) << 23);
-    \\  hs[h] = mx < mn ? 0 : mx - mn;
     \\}
+    \\const int worst = metal::simd_max(flag ? 1000 : (mx < mn ? 0 : mx - mn));
+    \\if ((t & 31) == 0) spread[t >> 5] = worst;
     \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\if (t == 0) {
-    \\  int s = 0, b = 0;
-    \\  for (int k = 0; k < 32; ++k) { s = metal::max(s, hs[k]); b |= wbad[k]; }
-    \\  for (int k = 0; k < 128; ++k) b |= bad[k];
-    \\  sqr[l] = b ? 1000 : s;
-    \\}
+    \\if (t == 0) sqr[l] = metal::max(metal::max(spread[0], spread[1]), metal::max(spread[2], spread[3]));
 ;
 
 /// `dsv41_index_scores_fp4`'s loop for one key of one row, `q` read in place: the keys the matrix form cannot hold,
@@ -3896,8 +3903,7 @@ const IDX_NAX_COMMON =
     \\#else
     \\constexpr int NSG_CAP = RB * SPR;
     \\#endif
-    \\threadgroup float wtp[NSG_CAP * 32];
-    \\threadgroup float4 scr[NSG_CAP * 256];
+    \\threadgroup float scr[NSG_CAP * 256];
     \\const int rs = int(sg) / SPR, ks = int(sg) % SPR, l = l0 + rs;
     \\if (l >= L) return;
     \\const short r0 = sushi_nax_r(lane, 0), cb = sushi_nax_c(lane, 0);
@@ -3905,17 +3911,19 @@ const IDX_NAX_COMMON =
     \\#pragma clang loop unroll(full)
     \\for (int g = 0; g < 4; ++g)
     \\  #pragma clang loop unroll(full)
-    \\  for (int hh = 0; hh < 2; ++hh)
+    \\  for (int hh = 0; hh < 2; ++hh) {
     \\    #pragma clang loop unroll(full)
-    \\    for (int i = 0; i < 16; ++i) a[g][hh][i] = qa[((size_t(l) * 32 + hh * 16 + sushi_nax_r(lane, i % 8)) * 4 + g) * 32 + (i / 8) * 16 + sushi_nax_c(lane, i % 8)];
-    \\wtp[sg * 32 + lane] = (float(w[size_t(l) * 32 + lane]) * wsc[0]) * pq[size_t(l) * 32 + lane];
-    \\metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    for (int i = 0; i < 16; i += 4) {
+    \\      const auto src = qa + ((size_t(l) * 32 + hh * 16 + sushi_nax_r(lane, i % 8)) * 4 + g) * 32 + (i / 8) * 16 + cb;
+    \\      const half4 v = *(const device half4*)src;
+    \\      for (int j = 0; j < 4; ++j) a[g][hh][i + j] = v[j];
+    \\    }
+    \\  }
+    \\const float weight = (float(w[size_t(l) * 32 + lane]) * wsc[0]) * pq[size_t(l) * 32 + lane];
     \\const int sq = sqr[l];
     \\const int seen = (meta[0] + l + 1) / meta[1];
     \\const int it_n = meta[2];
-    \\threadgroup float4* sc4 = scr + sg * 256;
-    \\threadgroup float* sc = (threadgroup float*)sc4;
-    \\const threadgroup float* wr = wtp + sg * 32;
+    \\threadgroup float* sc = scr + sg * 256;
     \\const int tile0 = threadgroup_position_in_grid.x * (SPR * it_n * 32);
     \\for (int it = 0; it < it_n; ++it) {
     \\  const int n0 = tile0 + (it * SPR + ks) * 32;
@@ -3936,6 +3944,8 @@ const IDX_NAX_COMMON =
     \\  const float kscale = as_type<float>((bmax - 1u) << 23);
     \\  const uint ps0 = ((15u - metal::min(bmax - bg0, 14u)) << 10) | ((15u - metal::min(bmax - bg1, 14u)) << 26);
     \\  const uint ps1 = ((15u - metal::min(bmax - bg2, 14u)) << 10) | ((15u - metal::min(bmax - bg3, 14u)) << 26);
+    \\  float4 dots[2][4];
+    \\  #pragma clang loop unroll(full)
     \\  for (int u = 0; u < 2; ++u) {
     \\    int key[4];
     \\    float kj[4];
@@ -3975,17 +3985,31 @@ const IDX_NAX_COMMON =
     \\    }
     \\    #pragma clang loop unroll(full)
     \\    for (int rr = 0; rr < 4; ++rr)
-    \\      sc4[(r0 + 8 * rr) * 8 + u * 4 + (cb >> 2)] = float4(
+    \\      dots[u][rr] = float4(
     \\        metal::max(c[rr >> 1][(rr & 1) * 4] * kj[0], 0.0f), metal::max(c[rr >> 1][(rr & 1) * 4 + 1] * kj[1], 0.0f),
     \\        metal::max(c[rr >> 1][(rr & 1) * 4 + 2] * kj[2], 0.0f), metal::max(c[rr >> 1][(rr & 1) * 4 + 3] * kj[3], 0.0f));
     \\  }
-    \\  metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  // Transpose eight heads at a time, keeping the scalar head order.
+    \\  // cb occupies bits 2 and 3. XOR the head into bits 0, 1 and 4
+    \\  // so both scalar stores and ordered head reads cover all 32 banks.
     \\  float s = 0.0f;
-    \\  for (int h = 0; h < 32; ++h) s += wr[h] * sc[h * 32 + lane];
+    \\  #pragma clang loop unroll(full)
+    \\  for (int rr = 0; rr < 4; ++rr) {
+    \\    #pragma clang loop unroll(full)
+    \\    for (int u = 0; u < 2; ++u) {
+    \\      #pragma clang loop unroll(full)
+    \\      for (int j = 0; j < 4; ++j)
+    \\        sc[r0 * 32 + ((u * 16 + cb + j) ^ ((r0 & 3) | ((r0 & 4) << 2)))] = dots[u][rr][j];
+    \\    }
+    \\    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    #pragma clang loop unroll(full)
+    \\    for (int h = 0; h < 8; ++h)
+    \\      s += metal::simd_shuffle(weight, ushort(rr * 8 + h)) * sc[h * 32 + (lane ^ ((h & 3) | ((h & 4) << 2)))];
+    \\    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  }
     \\  float res = -INFINITY;
     \\  if (myvis) res = slow ? dsv41_idx_scalar(qf, codes, scales, w, wsc, l, mykey) : s;
     \\  if (n < NC) scores[size_t(l) * NC + n] = res;
-    \\  metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\}
 ;
 
