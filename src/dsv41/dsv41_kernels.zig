@@ -6685,11 +6685,15 @@ fn hcMixCollapseNaxSource(comptime expand: bool) [:0]const u8 {
         \\ssb += metal::simd_shuffle_xor(ssb, ushort(1)); ssb += metal::simd_shuffle_xor(ssb, ushort(8));
         \\sha += metal::simd_shuffle_xor(sha, ushort(1)); sha += metal::simd_shuffle_xor(sha, ushort(8));
         \\shb += metal::simd_shuffle_xor(shb, ushort(1)); shb += metal::simd_shuffle_xor(shb, ushort(8));
+        \\// Each NAX store spans eight rows and four columns spaced by four. At stride 24,
+        \\// row bit 1 separates opposite bank halves. XOR bits 0 and 2 into the low
+        \\// column bits to separate the other rows and keep each read quartet together.
         \\threadgroup float t_d[NSG][16][MIX], t_s[NSG][16], t_h[NSG][16];
         \\#pragma clang loop unroll(full)
         \\for (int i = 0; i < 16; ++i) {
         \\  const int col = (i / 8) * 16 + int(sushi_nax_c(lane, i % 8));
-        \\  if (col < MIX) t_d[sg][sushi_nax_r(lane, i % 8)][col] = d[i];
+        \\  const int r = int(sushi_nax_r(lane, i % 8));
+        \\  if (col < MIX) t_d[sg][r][col ^ ((r & 1) | ((r >> 1) & 2))] = d[i];
         \\}
         \\if ((lane & 9) == 0) {
         \\  const int r0 = int(sushi_nax_r(lane, 0)), r1 = int(sushi_nax_r(lane, 4));
@@ -6703,7 +6707,7 @@ fn hcMixCollapseNaxSource(comptime expand: bool) [:0]const u8 {
         \\  if (l < L) {
         \\    float a = 0.0f, b = 0.0f;
         \\    #pragma clang loop unroll(full)
-        \\    for (int g = 0; g < NSG; ++g) { a += t_d[g][r][j]; b += t_s[g][r]; }
+        \\    for (int g = 0; g < NSG; ++g) { a += t_d[g][r][j ^ ((r & 1) | ((r >> 1) & 2))]; b += t_s[g][r]; }
         \\    z[size_t(l) * MIX + j] = (a * (1.0f / 1024.0f)) * metal::precise::rsqrt(b / float(NK) + eps[0]) * scale[sushi_scale_at(j, 4)] + base[j];
         \\  }
         \\}
