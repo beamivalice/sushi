@@ -186,7 +186,7 @@ fn observeGroupCalib(gs: *group_policy.GroupSchedState, conf_logits: []const f32
 
 /// Per-drafting-slot verify row budget (including `t1`) when `n_drafting` of `n_slots` slots draft inside `cap` total
 /// joined rows: plain slots reserve 1 row each, and remaining rows divide evenly across drafting slots up to `block + 1`.
-fn groupBudget(block: usize, cap: usize, n_slots: usize, n_drafting: usize) usize {
+pub fn groupBudget(block: usize, cap: usize, n_slots: usize, n_drafting: usize) usize {
     if (n_drafting == 0 or n_slots > cap) return 1;
     const avail = cap -| (n_slots - n_drafting);
     return @min(block + 1, @max(1, avail / n_drafting));
@@ -222,7 +222,7 @@ fn allocateDraftWidths(
 /// non-forced slots whose clamped `priors[i] < min_prior` receive `0` drafts (excluded from `dsv41DraftBatch`)
 /// so draft budget concentrates on slots that can beat `q_min`. When `min_prior <= 0`, reduces identically
 /// to `allocateDraftWidths` (100% unchanged for full-resident loads and periodic exploration probes).
-fn allocateDraftWidthsWithFloor(
+pub fn allocateDraftWidthsWithFloor(
     n_drafting: usize,
     cap: usize,
     min_d: []const usize,
