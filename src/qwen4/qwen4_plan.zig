@@ -2192,7 +2192,10 @@ pub fn record(xfm: *Trunk, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConf
         // so `p.narrow` covers BF16 k-split partials, joined-MoE `>16` scratch (even with `--no-mtp`),
         // and `p.joined` `projectRowsI8` scratch.
         const decode_bns = decodeProbeWidths(p.joined, cfg.num_experts, cfg.num_experts_per_tok);
+        var probed_slots_bn = false;
+        const slots_bn: usize = @min(p.joined, @import("../attn_kernels.zig").QSA_ATTN_SLOTS_MAX);
         for (decode_bns.vals[0..decode_bns.len]) |bn| {
+            if (bn == slots_bn) probed_slots_bn = true;
             try measureProbe(xfm, p, &p.narrow, .{ .kind = .decode_rows, .rows = 1, .batch_n = bn, .n = deep, .capture_hidden = true });
             probes += 1;
             if (p.has_mtp and (bn == 2 or bn == mtp_bn)) {
@@ -2203,8 +2206,24 @@ pub fn record(xfm: *Trunk, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConf
                 probes += 3;
             }
         }
+        // Cover worst-case slot-batched QSA split-K `pacc` storage (`bn <= QSA_ATTN_SLOTS_MAX`) on decode.
+        if (!probed_slots_bn and slots_bn >= 2) {
+            try measureProbe(xfm, p, &p.narrow, .{ .kind = .decode_rows, .rows = 1, .batch_n = slots_bn, .n = deep, .capture_hidden = true });
+            probes += 1;
+        }
         if (p.has_mtp) {
             const v_row_cap: usize = @min(mtp_mod.MAX_DEPTH + 1, reach);
+            // Cover worst-case slot-batched QSA verify `pacc` (`bn in {3, 4}`, `bn * rows <= joinedMaxRows`).
+            const verify_joined_cap: usize = @min(p.joined, @as(usize, @intCast(qwen4_common.joinedMaxRows(xfm.s))));
+            for ([_]usize{ 3, 4 }) |sbn| {
+                if (verify_joined_cap >= sbn * 2) {
+                    const srows: usize = @min(v_row_cap, verify_joined_cap / sbn);
+                    if (srows >= 2) {
+                        try measureProbe(xfm, p, &p.narrow, .{ .kind = .verify_rows, .rows = srows, .batch_n = sbn, .n = deep -| srows });
+                        probes += 1;
+                    }
+                }
+            }
             // Joined lm_head (`row.seq <= 6` and `total <= p.joined`) and narrow `rows == 2` / `rows == 4` joined verify
             // (covering `CAP == 2` GDN nocap fold and up to 32-row joined projections) are not all reached at `v_row_cap == 9`.
             const join_rows: usize = @min(6, v_row_cap);

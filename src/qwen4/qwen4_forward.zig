@@ -563,7 +563,11 @@ fn verifyRowsJoinedMixed(
     const prev_cap = self.spec_capture_ssm;
     defer self.spec_capture_ssm = prev_cap;
     var offset: c_int = 0;
-    for (inputs, entries, generations, 0..) |input, entry, generation, i| {
+    const batched_attn = if (kind == .attention) blk_ba: {
+        self.spec_capture_ssm = widths[0] >= 2;
+        break :blk_ba try qwen4_attn.qwen4AttnProjectedBatch(self, ctxs, inputs, w, entries, generations, widths[0..inputs.len], @intCast(layer), &projections, widths[0] > 1, flat[0..inputs.len]);
+    } else false;
+    if (!batched_attn) for (inputs, entries, generations, 0..) |input, entry, generation, i| {
         self.spec_capture_ssm = widths[i] >= 2;
         flat[i] = switch (kind) {
             .attention => blk: {
@@ -580,7 +584,7 @@ fn verifyRowsJoinedMixed(
             },
         };
         offset += widths[i];
-    }
+    };
     self.spec_capture_ssm = prev_cap;
 
     const out: *const linear_mod.Linear = switch (kind) {
