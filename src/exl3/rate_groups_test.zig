@@ -5202,3 +5202,141 @@ test "exl3 rate groups: prefill fast path parity across odd topk, odd rows, sent
         }
     }
 }
+
+test "exl3 rate groups: 2048x512 c=4 uniform prepared+g2 holds 0-ULP parity and 0 late PSOs across rows 4, 9, 12, 16" {
+    const t = std.testing;
+    if (!mlx.streamIsGpu(mlx.gpuStream())) return error.SkipZigTest;
+    const prev_eng = mlx.engine.enabled;
+    defer {
+        mlx.engine.enabled = prev_eng;
+        side_cache.dropAll(1);
+        kernels.setDecodeParams(.mul1);
+        kernels.prepared_mid_force = null;
+        kernels.group_force = null;
+        kernels.grouped_widest = 0;
+    }
+    mlx.engine.enabled = true;
+    const e = mlx.engine.stream();
+    const scope = mlx.engine.enter(e);
+    defer scope.end();
+
+    const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
+    kernels.setDecodeParams(dec);
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // 24 experts exercises high multi-member collision density across 72..128 slots while matching
+    // Qwen4-35B's exact 2048x512 topk=8 uniform decode policy (experts <= 256).
+    const rates = [_][3]u32{.{ 48, 48, 48 }};
+    const experts = [_]u32{24};
+    var f = try sharedLayer(alloc, e, 2048, 512, &rates, &experts, 8, 0x9435);
+    defer f.deinit();
+    const g = f.rb.views[0].gate;
+    const u = f.rb.views[0].up;
+    const d = f.rb.views[0].down;
+
+    var pipes_after_r9: u64 = 0;
+    for ([_]usize{ 4, 9, 12, 16 }) |rows| {
+        try f.redraw(alloc, rows, 400, null, 0x9440 + rows);
+        const xb = try rg.cast(e, f.x, .bfloat16);
+        defer _ = mlx.mlx_array_free(xb);
+
+        // Reference: legacy unprepared, ungrouped pair_gemv + down_fused path.
+        kernels.prepared_mid_force = false;
+        kernels.group_force = 0;
+        const ref = try kernels.moeSwigluFused(e, xb, g.trellis, g.suh, g.svh, u.trellis, u.suh, u.svh, d.trellis, d.suh, d.svh, f.slots, f.scores, .bfloat16);
+        defer _ = mlx.mlx_array_free(ref);
+        try mlx.check(mlx.mlx_array_eval(ref));
+
+        // Default policy: rows=4 -> prepared_mid+g0; rows=9,12,16 -> prepared_mid+g2.
+        kernels.prepared_mid_force = null;
+        kernels.group_force = null;
+        kernels.grouped_widest = 0;
+        const got = try kernels.moeSwigluFused(e, xb, g.trellis, g.suh, g.svh, u.trellis, u.suh, u.svh, d.trellis, d.suh, d.svh, f.slots, f.scores, .bfloat16);
+        defer _ = mlx.mlx_array_free(got);
+        try mlx.check(mlx.mlx_array_eval(got));
+
+        const want_g: c_int = if (rows >= 9) 2 else 0;
+        try t.expectEqual(want_g, kernels.grouped_widest);
+
+        if (rows == 9) {
+            pipes_after_r9 = mlx.engine.pipelinesMade().count;
+        } else if (rows > 9) {
+            // Once rows=9 warms the grouped PSOs (threadgroups_per_grid.y, no NSLOTS FC), rows=12 and 16 compile 0 new PSOs.
+            try t.expectEqual(pipes_after_r9, mlx.engine.pipelinesMade().count);
+        }
+
+        const nel = rows * 2048;
+        const ref_u16 = (mlx.mlx_array_data_uint16(ref) orelse return error.Unreadable)[0..nel];
+        const got_u16 = (mlx.mlx_array_data_uint16(got) orelse return error.Unreadable)[0..nel];
+        try t.expectEqualSlices(u16, ref_u16, got_u16);
+    }
+}
+
+test "exl3 rate groups: 2560x640 c=4 ragged prepared+g2 holds 0-ULP parity and 0 late PSOs across rows 4, 9, 12, 16" {
+    const t = std.testing;
+    if (!mlx.streamIsGpu(mlx.gpuStream())) return error.SkipZigTest;
+    const prev_eng = mlx.engine.enabled;
+    defer {
+        mlx.engine.enabled = prev_eng;
+        side_cache.dropAll(1);
+        kernels.setDecodeParams(.mul1);
+        rg.prepared_force = null;
+        rg.group_force = null;
+        kernels.grouped_widest = 0;
+    }
+    mlx.engine.enabled = true;
+    const e = mlx.engine.stream();
+    const scope = mlx.engine.enter(e);
+    defer scope.end();
+
+    const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
+    kernels.setDecodeParams(dec);
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // 3 mixed-rate groups (40/48/56) matching Flash-Next 2560x640 topk=10 tile_major.
+    const rates = [_][3]u32{ .{ 40, 40, 40 }, .{ 48, 48, 48 }, .{ 56, 56, 56 } };
+    const experts = [_]u32{ 10, 10, 10 };
+    var f = try sharedLayer(alloc, e, 2560, 640, &rates, &experts, 10, 0x38f0);
+    defer f.deinit();
+    var tm = try rg.tileMajorCopy(e, &f.rb);
+    defer tm.deinit();
+
+    var pipes_after_r9: u64 = 0;
+    for ([_]usize{ 4, 9, 12, 16 }) |rows| {
+        try f.redraw(alloc, rows, 400, null, 0x38f1 + rows);
+        const xb = try rg.cast(e, f.x, .bfloat16);
+        defer _ = mlx.mlx_array_free(xb);
+
+        // Reference: ungrouped prepared ragged decode (previous default for 2560x640).
+        rg.group_force = 0;
+        const ref = try rg.moeDecodeClampedWith(e, xb, &tm, f.slots, f.scores, 10, .bfloat16, null, null, 0, .{ .routed_nax_off = true });
+        defer _ = mlx.mlx_array_free(ref);
+        try mlx.check(mlx.mlx_array_eval(ref));
+
+        // Default policy: rows=4 -> g0; rows=9,12,16 -> g2.
+        rg.group_force = null;
+        kernels.grouped_widest = 0;
+        const got = try rg.moeDecodeClampedWith(e, xb, &tm, f.slots, f.scores, 10, .bfloat16, null, null, 0, .{ .routed_nax_off = true });
+        defer _ = mlx.mlx_array_free(got);
+        try mlx.check(mlx.mlx_array_eval(got));
+
+        const want_g: c_int = if (rows >= 9) 2 else 0;
+        try t.expectEqual(want_g, kernels.grouped_widest);
+
+        if (rows == 9) {
+            pipes_after_r9 = mlx.engine.pipelinesMade().count;
+        } else if (rows > 9) {
+            // Once rows=9 warms the grouped PSOs (threadgroups_per_grid.y, no NSLOTS FC), rows=12 and 16 compile 0 new PSOs.
+            try t.expectEqual(pipes_after_r9, mlx.engine.pipelinesMade().count);
+        }
+
+        const nel = rows * 2560;
+        const ref_u16 = (mlx.mlx_array_data_uint16(ref) orelse return error.Unreadable)[0..nel];
+        const got_u16 = (mlx.mlx_array_data_uint16(got) orelse return error.Unreadable)[0..nel];
+        try t.expectEqualSlices(u16, ref_u16, got_u16);
+    }
+}

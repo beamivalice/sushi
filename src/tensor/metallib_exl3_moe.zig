@@ -1041,7 +1041,7 @@ fn pairGroupedParams(comptime g: i32, comptime otpts: []const i32, comptime prep
             common.fcInt("NSPLIT"),
             common.fcInt("TOPK"),
             common.fcInt("FUNNEL"),
-            common.fcInt("NSLOTS"),
+            common.ign("NSLOTS"),
         };
     }
     return .{
@@ -1054,7 +1054,7 @@ fn pairGroupedParams(comptime g: i32, comptime otpts: []const i32, comptime prep
         common.fcInt("NSPLIT"),
         common.fcInt("TOPK"),
         common.fcInt("FUNNEL"),
-        common.fcInt("NSLOTS"),
+        common.ign("NSLOTS"),
     };
 }
 
@@ -1066,7 +1066,7 @@ fn downGroupedParams(comptime g: i32, comptime otpts: []const i32) [7]ParamSpec 
         common.fcInt("IDIM"),
         common.fcInt("ODIM"),
         common.fcInt("FUNNEL"),
-        common.fcInt("NSLOTS"),
+        common.ign("NSLOTS"),
     };
 }
 
