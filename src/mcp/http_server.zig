@@ -789,6 +789,10 @@ pub const HttpMcpServer = struct {
         const target = extractBoardTarget(req.obj) orelse {
             return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "missing non-empty string field 'worker_id' (or 'target')");
         };
+        if (self.isExternalTarget(target)) {
+            const ej = self.ensureExtRegistry().queueCommand(target, .compact, null) catch |err| return extErrorResponse(allocator, err);
+            return self.forwardSelfOwnedJson(allocator, ej);
+        }
         const raw = self.ctx.pool.compactWorker(target) catch |err| return switch (err) {
             error.WorkerNotFound => boardError(allocator, 404, "404 Not Found", "not_found_error", "worker not found"),
             error.WorkerNotRunning => boardError(allocator, 409, "409 Conflict", "conflict_error", "worker has exited"),
@@ -1138,7 +1142,8 @@ pub const HttpMcpServer = struct {
         return switch (err) {
             error.InvalidWorkerName => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "invalid worker name (need 1..32 lowercase [a-z0-9_-], not reserved)"),
             error.InvalidWorkerId => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "invalid worker id (need ext-<suffix>)"),
-            error.InvalidWorkerState => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'state' must be one of: running, idle, paused, exited, error"),
+            error.InvalidWorkerState => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'state' must be one of: running, idle, waiting, paused, exited, error"),
+            error.InvalidTtl => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'ttl_ms' must be a non-negative integer (0 disables expiry)"),
             error.InvalidAccessMode => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'access_mode' must be 'read_only' or 'full_access'"),
             error.DuplicateWorkerName => boardError(allocator, 409, "409 Conflict", "conflict_error", "a live external worker with that name already exists"),
             error.DuplicateWorkerId => boardError(allocator, 409, "409 Conflict", "conflict_error", "a worker with that id already exists"),
@@ -1220,6 +1225,10 @@ pub const HttpMcpServer = struct {
         const cwd_rel_opt = getOptBoardString(req.obj, "cwd_rel") catch {
             return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'cwd_rel' must be a string");
         };
+        // Some external harnesses send `subdir` instead of `cwd_rel`.
+        const subdir_opt = getOptBoardString(req.obj, "subdir") catch {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'subdir' must be a string");
+        };
         const state_opt = getOptBoardString(req.obj, "state") catch {
             return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'state' must be a string");
         };
@@ -1242,6 +1251,7 @@ pub const HttpMcpServer = struct {
             .access_mode = access_opt orelse "full_access",
             .cwd = cwd_opt orelse "",
             .cwd_rel = cwd_rel_opt orelse "",
+            .subdir = subdir_opt orelse "",
             .max_context_tokens = max_ctx_opt orelse worker_types.DEFAULT_MAX_CONTEXT_TOKENS,
             .compact_threshold_pct = blk: {
                 const v = compact_pct_opt orelse worker_types.DEFAULT_COMPACT_THRESHOLD_PCT;
@@ -1302,6 +1312,7 @@ pub const HttpMcpServer = struct {
         if (extOptU64(obj, "compactions")) |v| input.compactions = @intCast(@min(v, std.math.maxInt(u32)));
         if (extOptU64(obj, "active_sec")) |v| input.active_sec = v;
         if (extOptI64(obj, "exit_code")) |v| input.exit_code = @intCast(std.math.clamp(v, std.math.minInt(i32), std.math.maxInt(i32)));
+        if (extOptI64(obj, "ttl_ms")) |v| input.ttl_ms = v;
         if (obj.get("compacting")) |v| if (v == .bool) {
             input.compacting = v.bool;
         };
