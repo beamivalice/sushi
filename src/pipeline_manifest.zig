@@ -268,14 +268,18 @@ pub fn binaryUuid() ?[16]u8 {
 
 /// Identity for host-sized arenas only. The physical directory still uses the pipeline build.
 /// The host digest covers dispatch and layout code. Shader bodies cannot size a dry host allocation.
-pub fn planIdentity(key: Key, engine: []const u8, gpu: []const u8, ram: u64, cores: u32, withheld: bool, pack: [32]u8) !Key {
+pub fn planIdentity(key: Key, engine: []const u8, gpu: []const u8, profile: @import("sushi_device").Profile, pack: [32]u8) !Key {
+    if (gpu.len == 0 or profile.generation == 0 or profile.ram_bytes == 0 or profile.gpu_cores == 0 or profile.os.major == 0)
+        return error.PlanDeviceUnknown;
     var d: Digest = .{};
     d.addInt("plan schema", envelope_version);
     d.add("engine", engine);
     d.add("gpu", gpu);
-    d.addInt("ram", ram);
-    d.addInt("cores", cores);
-    d.addInt("withheld", @intFromBool(withheld));
+    d.addInt("os major", profile.os.major);
+    d.addInt("os minor", profile.os.minor);
+    d.addInt("ram", profile.ram_bytes);
+    d.addInt("cores", profile.gpu_cores);
+    d.addInt("withheld", @intFromBool(profile.withheld));
     d.add("pack", &pack);
     try addOsBuild(&d);
     return .{ .scope = key.scope, .build = d.final()[0..16].* };
@@ -1880,16 +1884,32 @@ test "plan identity ignores pipeline builds but binds scope, engine, hardware an
     var b = a;
     b.build = @splat('2');
     const pack: [32]u8 = @splat(1);
-    const key = try planIdentity(a, "engine", "gpu", 64, 40, false, pack);
-    try testing.expectEqual(key, try planIdentity(b, "engine", "gpu", 64, 40, false, pack));
+    const profile = @import("sushi_device").Profile.fromProbes(.{ .arch = "g17s", .os = "26.2", .ram_bytes = 64, .gpu_cores = 40 });
+    inline for (.{ "generation", "ram_bytes", "gpu_cores", "os" }) |field| {
+        var unknown = profile;
+        @field(unknown, field) = std.mem.zeroes(@TypeOf(@field(unknown, field)));
+        try testing.expectError(error.PlanDeviceUnknown, planIdentity(a, "engine", "g17s", unknown, pack));
+    }
+    try testing.expectError(error.PlanDeviceUnknown, planIdentity(a, "engine", "", profile, pack));
+    const key = try planIdentity(a, "engine", "g17s", profile, pack);
+    try testing.expectEqual(key, try planIdentity(b, "engine", "g17s", profile, pack));
     b.scope = @splat('b');
+    var held = profile;
+    held.withheld = true;
+    var ram = profile;
+    ram.ram_bytes = 96;
+    var cores = profile;
+    cores.gpu_cores = 64;
+    var os = profile;
+    os.os.minor = 1;
     for ([_]Key{
-        try planIdentity(a, "engine", "gpu", 64, 40, true, pack),
-        try planIdentity(b, "engine", "gpu", 64, 40, false, pack),
-        try planIdentity(a, "changed", "gpu", 64, 40, false, pack),
-        try planIdentity(a, "engine", "gpu2", 64, 40, false, pack),
-        try planIdentity(a, "engine", "gpu", 96, 40, false, pack),
-        try planIdentity(a, "engine", "gpu", 64, 64, false, pack),
-        try planIdentity(a, "engine", "gpu", 64, 40, false, @splat(2)),
+        try planIdentity(a, "engine", "g17s", held, pack),
+        try planIdentity(b, "engine", "g17s", profile, pack),
+        try planIdentity(a, "changed", "g17s", profile, pack),
+        try planIdentity(a, "engine", "g17d", profile, pack),
+        try planIdentity(a, "engine", "g17s", ram, pack),
+        try planIdentity(a, "engine", "g17s", cores, pack),
+        try planIdentity(a, "engine", "g17s", os, pack),
+        try planIdentity(a, "engine", "g17s", profile, @splat(2)),
     }) |changed| try testing.expect(!std.meta.eql(key, changed));
 }

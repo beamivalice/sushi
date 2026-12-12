@@ -2800,6 +2800,8 @@ fn modelFlagsMask(m: *const Model) u32 {
         m.pack_kv,
         m.sync_layers,
         m.attn_apart,
+        m.fused and dsv41_kernels.hcExpandMode() == .fp32,
+        m.fused and dsv41_kernels.hcExpandMode() == .tf32,
     };
     for (flags, 0..) |f, i| {
         if (f) mask |= (@as(u32, 1) << @intCast(i));
@@ -3069,6 +3071,22 @@ test "dsv41 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_pl
     eng.borrow_from = std.math.maxInt(u16);
     eng.cache_bias = 0;
     const mk: manifest.Key = .{ .scope = @splat('d'), .build = @splat('3') };
+
+    {
+        const hooks = dsv41_kernels.test_hooks;
+        const tf32 = hooks.hcExpandTf32();
+        const fp32 = hooks.hcExpandFp32();
+        defer hooks.setHcExpand(tf32, fp32);
+        m.fused = true;
+        defer m.fused = false;
+        hooks.setHcExpand(false, false);
+        const chain = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
+        hooks.setHcExpand(false, true);
+        const wide_key = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
+        try t.expect(!std.mem.eql(u8, &chain, &wide_key));
+        hooks.setHcExpand(true, false);
+        try t.expect(!std.mem.eql(u8, &wide_key, &envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false)));
+    }
 
     const k_base = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
     try t.expectEqualSlices(u8, &k_base, &envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false));

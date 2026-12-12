@@ -7051,6 +7051,11 @@ var hc_expand_fp32 = false;
 /// Tests only: the probe's verdict, so a test that counts work pins both expand arms on any GPU.
 pub var hc_expand_probe_override: ?bool = null;
 
+/// Outside TP, the FP32 probe can enable wide expansion even when hcExpandProbed is false.
+pub fn hcExpandMode() enum { chain, tf32, fp32 } {
+    return if (hc_expand_tf32) .tf32 else if (hc_expand_fp32) .fp32 else .chain;
+}
+
 pub fn hcExpandProbed() bool {
     return hc_expand_tf32 or (@import("../tp.zig").on() and hc_expand_fp32);
 }
@@ -7631,6 +7636,10 @@ pub const test_hooks = if (builtin.is_test) struct {
     pub const hcExpandFusedDef = self_mod.hcExpandFusedDef;
     pub const hcStageAgrees = self_mod.hcStageAgrees;
     pub const hostOf = self_mod.hostOf;
+    pub fn setHcExpand(tf32: bool, fp32: bool) void {
+        self_mod.hc_expand_tf32 = tf32;
+        self_mod.hc_expand_fp32 = fp32;
+    }
     pub fn hcExpandTf32() bool {
         return self_mod.hc_expand_tf32;
     }

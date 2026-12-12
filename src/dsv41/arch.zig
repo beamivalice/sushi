@@ -300,6 +300,7 @@ pub fn archWarmMarker(
     }
     d.addInt("spill pools", @intFromBool(m.cfg.spill_pools));
     d.addInt("lent routes", @intFromBool(if (stq) |st| st.engine.borrow_from < st.engine.layers.len else false));
+    if (m.fused) d.add("hc expand", @tagName(@import("dsv41_kernels.zig").hcExpandMode()));
     d.addInt("wide arms", if (m.cfg.wide_arms) |wa|
         (@as(u64, @intFromBool(wa.expand_fused)) | (@as(u64, @intFromBool(wa.engram_fused)) << 1) | (@as(u64, @intFromBool(wa.grouped_heads)) << 2))
     else
@@ -529,6 +530,7 @@ test "dsv41 arch: archWarmMarker distinguishes prefill width, joined rows, visio
     m.cfg = own;
     m.cfg.spill_pools = false;
     m.cfg.wide_arms = config_file.WideArms.kernels;
+    m.fused = true;
     m.act = .bfloat16;
     m.embed = .{ .w = none };
     m.head = .{ .w = none };

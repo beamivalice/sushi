@@ -898,8 +898,10 @@ A complete warm leaves two files in `~/.sushi/cache/pipelines/<scope>-<build>/`:
   envelope instead of re-probing plans.
 - **DeepSeek D97 across pipeline builds.** The plan uses the same scope and load facts, with a separate build
   digest covering host engine and arch sources (including dispatch wrappers), build knobs, schema, GPU profile,
-  RAM, OS build and pack layout (config, index, shard sizes, metadata and tensor headers). Weight values and
-  Metal shader bodies do not size dry host allocations. Keep all buffer sizing in the hashed host code.
+  RAM, OS product version and build, and pack layout (config, index, shard sizes, metadata and tensor headers).
+  Unknown GPU architecture, core count, RAM or OS version disables plan reuse. Keep all buffer sizing in the
+  hashed host code. Include shader probe results that change allocations in the envelope key and warm marker.
+  DeepSeek distinguishes the HC expand chain, TF32 fusion and FP32 fusion even outside tensor parallelism.
   When the newest other build of this scope has a valid manifest and its recipes load successfully, a matching
   checksummed envelope can carry forward to the new directory. Warm forwards still run. Missing identity,
   mismatched or corrupt data, and `SUSHI_VERIFY_PLAN=1` force dry probes.

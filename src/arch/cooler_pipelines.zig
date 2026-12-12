@@ -305,13 +305,13 @@ pub const Plan = struct {
     }
 
     pub fn bindPlanPack(p: *Plan, cat: *const @import("../checkpoint_catalog.zig").CheckpointCatalog) void {
+        p.plan_identity = null;
         const engine = p.plan_engine orelse return;
         if (p.root == null) return;
         const profile = device.current();
-        if (profile.ram_bytes == 0 or profile.generation == 0) return;
         var buf: [64]u8 = undefined;
         const pack = manifest.planPack(p.a, p.io, cat) catch return;
-        p.plan_identity = manifest.planIdentity(p.key, engine, device.archName(&buf), profile.ram_bytes, profile.gpu_cores, profile.withheld, pack) catch null;
+        p.plan_identity = manifest.planIdentity(p.key, engine, device.archName(&buf), profile, pack) catch null;
     }
 
     /// Launches pipeline creation on worker threads without blocking, so weight I/O can overlap with Metal pipeline loading.
@@ -581,8 +581,7 @@ pub const LoadPipelines = struct {
                     }
                 }
                 break :blk p;
-            } else
-                null,
+            } else null,
         };
     }
 
