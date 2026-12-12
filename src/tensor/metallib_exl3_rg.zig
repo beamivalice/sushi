@@ -361,11 +361,26 @@ fn hdrFzSnaxStage() ?custom.SourceFn {
     }.f;
 }
 
+// Each 16-column tile is aligned for four adjacent outputs. Keep the producer
+// layout and sum the same four SIMD groups in order for each component.
+fn vectorizeSnaxG2(a: std.mem.Allocator, body: []const u8, comptime down: bool) ![]u8 {
+    var s = try common.replaceOnceAlloc(a, body, "threadgroup float partial[", "alignas(16) threadgroup float partial[");
+    s = try common.replaceAllAlloc(a, s, "for (uint t = lid; t < 16u * uint(OTPT) * m; t += 128u) {", "for (uint t = lid * 4u; t < 16u * uint(OTPT) * m; t += 512u) {");
+    s = try common.replaceAllAlloc(a, s, "float sum = 0.0f;", "float4 sum = float4(0.0f);");
+    s = try common.replaceAllAlloc(a, s, "sum += partial[((j * uint(OTPT) + o) * SGS + g) * 16u + e];", "sum += *(const threadgroup float4 *)&partial[((j * uint(OTPT) + o) * SGS + g) * 16u + e];");
+    const row = if (down) "(size_t)mj" else "(size_t)(mj * uint(NSPLIT) + split)";
+    const index = row ++ " * (size_t)(ODIM) + (ot + o) * TILE + e";
+    const scalar = if (down) "half" else "";
+    const vec = if (down) "half4" else "float4";
+    return common.replaceAllAlloc(a, s, "y[" ++ index ++ "] = " ++ scalar ++ "(exl3_out(sum));", "*(device " ++ vec ++ " *)&y[" ++ index ++ "] = " ++ vec ++ "(exl3_out(sum.x), exl3_out(sum.y), exl3_out(sum.z), exl3_out(sum.w));");
+}
+
 fn srcFzSnaxStage(comptime is_down: bool, comptime group: u32) ?custom.SourceFn {
     if (!custom.is_codegen) return null;
     return struct {
         fn f(a: std.mem.Allocator, _: usize) ![]const u8 {
-            const a_raw = try buildMixedRateBody(a, if (is_down) .down_prepared else .pair_prepared, group);
+            const routed = try buildMixedRateBody(a, if (is_down) .down_prepared else .pair_prepared, group);
+            const a_raw = if (group == 2) try vectorizeSnaxG2(a, routed, is_down) else routed;
             const a_body = if (group > 0) try common.replaceOnceAlloc(a, a_raw, "threadgroups_per_grid.y", "FZ_AY") else a_raw;
             const split_rep = if (!is_down)
                 \\const bool upper = (threadgroup_position_in_grid.z & 1u) != 0u;
