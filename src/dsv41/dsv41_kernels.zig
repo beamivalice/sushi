@@ -2847,7 +2847,11 @@ fn attnDecNaxSource(comptime packed_comp: bool, comptime split_k: bool, comptime
         \\const int chunk = (nw + Ki + S - 1) / S;
         \\const int t_lo = sp_idx * chunk, t_hi = metal::min(nw + Ki, t_lo + chunk);
         \\const auto keys = ring;
-        \\constexpr int NT = NSG * 32, TPH = NT / HB, SP_STRIDE = HB + 4, PH_STRIDE = KT + 4;
+        // The score tile is `HB` (16) columns wide and the probability tiles `KT` (16): a row stride of the bare width
+        // would put every row on one of two banks (8-way conflict), so both carry a 2-column pad. That pad is half the
+        // old 4-column one, reclaiming 1024 B of score tile + 256 B of probability tiles — 10,560 B all told, under the
+        // 10,922 B / 3-threadgroups-per-core cliff — while the score transpose read improves from 2-way to 1-way.
+        \\constexpr int NT = NSG * 32, TPH = NT / HB, SP_STRIDE = HB + 2, PH_STRIDE = KT + 2;
         \\const int DS = D / NSG, QS = DS / 32, OF = DS / 16;
         \\#ifdef SUSHI_METALLIB
         \\constexpr int QS_CAP = 2, OF_CAP = 4;
@@ -2902,8 +2906,10 @@ fn attnDecNaxSource(comptime packed_comp: bool, comptime split_k: bool, comptime
         \\  for (int i = 0; i < 8; ++i) s[i] = 0.0f;
         \\  #pragma clang loop unroll(full)
         \\  for (int ks = 0; ks < QS_CAP; ++ks) { if (ks >= QS) break; sushi_nax_mma<16, 32>(s, kf[ks], qt[ks]); }
-        \\  *(threadgroup float4*)(sp + (int(sg) * KT + int(nr0)) * SP_STRIDE + int(nc0)) = float4(s[0], s[1], s[2], s[3]);
-        \\  *(threadgroup float4*)(sp + (int(sg) * KT + int(nr0) + 8) * SP_STRIDE + int(nc0)) = float4(s[4], s[5], s[6], s[7]);
+        \\  *(threadgroup float2*)(sp + (int(sg) * KT + int(nr0)) * SP_STRIDE + int(nc0)) = float2(s[0], s[1]);
+        \\  *(threadgroup float2*)(sp + (int(sg) * KT + int(nr0)) * SP_STRIDE + int(nc0) + 2) = float2(s[2], s[3]);
+        \\  *(threadgroup float2*)(sp + (int(sg) * KT + int(nr0) + 8) * SP_STRIDE + int(nc0)) = float2(s[4], s[5]);
+        \\  *(threadgroup float2*)(sp + (int(sg) * KT + int(nr0) + 8) * SP_STRIDE + int(nc0) + 2) = float2(s[6], s[7]);
         \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         \\  float v = -INFINITY;
         \\  if (source_row(sub) != -1) {
@@ -2933,12 +2939,16 @@ fn attnDecNaxSource(comptime packed_comp: bool, comptime split_k: bool, comptime
         \\    o[f * 8 + 0] *= cr0; o[f * 8 + 1] *= cr0; o[f * 8 + 2] *= cr0; o[f * 8 + 3] *= cr0;
         \\    o[f * 8 + 4] *= cr1; o[f * 8 + 5] *= cr1; o[f * 8 + 6] *= cr1; o[f * 8 + 7] *= cr1;
         \\  }
-        \\  const metal::vec<T, 4> ah0 = *(const threadgroup metal::vec<T, 4>*)(t_ph + int(nr0) * PH_STRIDE + int(nc0));
-        \\  const metal::vec<T, 4> ah1 = *(const threadgroup metal::vec<T, 4>*)(t_ph + (int(nr0) + 8) * PH_STRIDE + int(nc0));
-        \\  const metal::vec<T, 4> al0 = *(const threadgroup metal::vec<T, 4>*)(t_pl + int(nr0) * PH_STRIDE + int(nc0));
-        \\  const metal::vec<T, 4> al1 = *(const threadgroup metal::vec<T, 4>*)(t_pl + (int(nr0) + 8) * PH_STRIDE + int(nc0));
-        \\  const T ah[8] = { ah0[0], ah0[1], ah0[2], ah0[3], ah1[0], ah1[1], ah1[2], ah1[3] };
-        \\  const T al[8] = { al0[0], al0[1], al0[2], al0[3], al1[0], al1[1], al1[2], al1[3] };
+        \\  const metal::vec<T, 2> ah0 = *(const threadgroup metal::vec<T, 2>*)(t_ph + int(nr0) * PH_STRIDE + int(nc0));
+        \\  const metal::vec<T, 2> ah1 = *(const threadgroup metal::vec<T, 2>*)(t_ph + (int(nr0) + 8) * PH_STRIDE + int(nc0));
+        \\  const metal::vec<T, 2> ah2 = *(const threadgroup metal::vec<T, 2>*)(t_ph + int(nr0) * PH_STRIDE + int(nc0) + 2);
+        \\  const metal::vec<T, 2> ah3 = *(const threadgroup metal::vec<T, 2>*)(t_ph + (int(nr0) + 8) * PH_STRIDE + int(nc0) + 2);
+        \\  const metal::vec<T, 2> al0 = *(const threadgroup metal::vec<T, 2>*)(t_pl + int(nr0) * PH_STRIDE + int(nc0));
+        \\  const metal::vec<T, 2> al1 = *(const threadgroup metal::vec<T, 2>*)(t_pl + (int(nr0) + 8) * PH_STRIDE + int(nc0));
+        \\  const metal::vec<T, 2> al2 = *(const threadgroup metal::vec<T, 2>*)(t_pl + int(nr0) * PH_STRIDE + int(nc0) + 2);
+        \\  const metal::vec<T, 2> al3 = *(const threadgroup metal::vec<T, 2>*)(t_pl + (int(nr0) + 8) * PH_STRIDE + int(nc0) + 2);
+        \\  const T ah[8] = { ah0[0], ah0[1], ah2[0], ah2[1], ah1[0], ah1[1], ah3[0], ah3[1] };
+        \\  const T al[8] = { al0[0], al0[1], al2[0], al2[1], al1[0], al1[1], al3[0], al3[1] };
         \\  #pragma clang loop unroll(full)
         \\  for (int g = 0; g < QS_CAP; ++g) {
         \\    if (g >= QS) break;
@@ -3115,12 +3125,16 @@ fn attnDsparkNaxSource(comptime ride: bool) [:0]const u8 {
         \\    o[f * 8 + 0] *= cr0; o[f * 8 + 1] *= cr0; o[f * 8 + 2] *= cr0; o[f * 8 + 3] *= cr0;
         \\    o[f * 8 + 4] *= cr1; o[f * 8 + 5] *= cr1; o[f * 8 + 6] *= cr1; o[f * 8 + 7] *= cr1;
         \\  }
-        \\  const metal::vec<T, 4> ah0 = *(const threadgroup metal::vec<T, 4>*)(t_ph + int(nr0) * PH_STRIDE + int(nc0));
-        \\  const metal::vec<T, 4> ah1 = *(const threadgroup metal::vec<T, 4>*)(t_ph + (int(nr0) + 8) * PH_STRIDE + int(nc0));
-        \\  const metal::vec<T, 4> al0 = *(const threadgroup metal::vec<T, 4>*)(t_pl + int(nr0) * PH_STRIDE + int(nc0));
-        \\  const metal::vec<T, 4> al1 = *(const threadgroup metal::vec<T, 4>*)(t_pl + (int(nr0) + 8) * PH_STRIDE + int(nc0));
-        \\  const T ah[8] = { ah0[0], ah0[1], ah0[2], ah0[3], ah1[0], ah1[1], ah1[2], ah1[3] };
-        \\  const T al[8] = { al0[0], al0[1], al0[2], al0[3], al1[0], al1[1], al1[2], al1[3] };
+        \\  const metal::vec<T, 2> ah0 = *(const threadgroup metal::vec<T, 2>*)(t_ph + int(nr0) * PH_STRIDE + int(nc0));
+        \\  const metal::vec<T, 2> ah1 = *(const threadgroup metal::vec<T, 2>*)(t_ph + (int(nr0) + 8) * PH_STRIDE + int(nc0));
+        \\  const metal::vec<T, 2> ah2 = *(const threadgroup metal::vec<T, 2>*)(t_ph + int(nr0) * PH_STRIDE + int(nc0) + 2);
+        \\  const metal::vec<T, 2> ah3 = *(const threadgroup metal::vec<T, 2>*)(t_ph + (int(nr0) + 8) * PH_STRIDE + int(nc0) + 2);
+        \\  const metal::vec<T, 2> al0 = *(const threadgroup metal::vec<T, 2>*)(t_pl + int(nr0) * PH_STRIDE + int(nc0));
+        \\  const metal::vec<T, 2> al1 = *(const threadgroup metal::vec<T, 2>*)(t_pl + (int(nr0) + 8) * PH_STRIDE + int(nc0));
+        \\  const metal::vec<T, 2> al2 = *(const threadgroup metal::vec<T, 2>*)(t_pl + int(nr0) * PH_STRIDE + int(nc0) + 2);
+        \\  const metal::vec<T, 2> al3 = *(const threadgroup metal::vec<T, 2>*)(t_pl + (int(nr0) + 8) * PH_STRIDE + int(nc0) + 2);
+        \\  const T ah[8] = { ah0[0], ah0[1], ah2[0], ah2[1], ah1[0], ah1[1], ah3[0], ah3[1] };
+        \\  const T al[8] = { al0[0], al0[1], al2[0], al2[1], al1[0], al1[1], al3[0], al3[1] };
         \\  #pragma clang loop unroll(full)
         \\  for (int g = 0; g < QS_CAP; ++g) {
         \\    if (g >= QS) break;
