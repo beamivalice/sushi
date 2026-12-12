@@ -442,27 +442,54 @@ pub fn moeVerifyRows(self: *Trunk, inputs: []const mlx.mlx_array, mw: *const Moe
     const total_inds = total_tokens * self.config.num_experts_per_tok;
     if (total_inds / self.config.num_experts >= 4) return moeVerifyRowsSolo(self, inputs, mw);
 
-    var router_parts: [MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{ .ctx = null });
-    defer {
-        for (router_parts[0..inputs.len]) |part| {
-            if (part.ctx != null) _ = mlx.mlx_array_free(part);
-        }
-    }
-    const router_vec = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(router_vec);
     const input_vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(input_vec);
-    for (inputs, 0..) |input, row| {
-        router_parts[row] = try moeRouterLogits(self, input, mw);
-        _ = mlx.mlx_vector_array_append_value(router_vec, router_parts[row]);
+    for (inputs) |input| {
         _ = mlx.mlx_vector_array_append_value(input_vec, input);
     }
-    var joined_router = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(joined_router);
-    try mlx.check(mlx.mlx_concatenate_axis(&joined_router, router_vec, 1, self.s));
     var joined_input = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(joined_input);
     try mlx.check(mlx.mlx_concatenate_axis(&joined_input, input_vec, 1, self.s));
+    // One router projection over the joined rows instead of one per slot: a
+    // per-slot call re-reads the [hidden, experts] router weight once per slot
+    // (each `seq == 1` slot declines the multi-row dense kernels, which need
+    // rows >= 2) and then pays an N-way concat to undo the split. Restrict to
+    // router kinds that preserve bit-exact 1-row arithmetic and zero extra
+    // Cooler scratch across 2..32 joined rows: dense weights (BF16 takes
+    // `mtp_dense_router_rows`, others decline to per-row matmuls inside
+    // `denseMatmul`) and 8-bit affine weights with biases (`mtp_qmv.matmul`).
+    // Other router kinds (4/6-bit affine, mxfp, fp8_block, trellis) and wider
+    // joins keep the per-slot loop.
+    var joined_router: mlx.mlx_array = .{ .ctx = null };
+    defer if (joined_router.ctx != null) {
+        _ = mlx.mlx_array_free(joined_router);
+    };
+    const join_router = total_tokens >= 2 and total_tokens <= 32 and switch (mw.router) {
+        .dense => true,
+        .affine => |*a| a.b.ctx != null and blk: {
+            const qp = try a.params(self.linearCtx(), joined_input);
+            break :blk qp.bits == 8 and qp.mode == .affine;
+        },
+        else => false,
+    };
+    if (join_router) {
+        joined_router = try moeRouterLogits(self, joined_input, mw);
+    } else {
+        joined_router = mlx.mlx_array_new();
+        var router_parts: [MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{ .ctx = null });
+        defer {
+            for (router_parts[0..inputs.len]) |part| {
+                if (part.ctx != null) _ = mlx.mlx_array_free(part);
+            }
+        }
+        const router_vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(router_vec);
+        for (inputs, 0..) |input, row| {
+            router_parts[row] = try moeRouterLogits(self, input, mw);
+            _ = mlx.mlx_vector_array_append_value(router_vec, router_parts[row]);
+        }
+        try mlx.check(mlx.mlx_concatenate_axis(&joined_router, router_vec, 1, self.s));
+    }
     var routed = mw.*;
     routed.shared_expert_gate = .absent;
     routed.shared_gate_vec = .{ .ctx = null };
