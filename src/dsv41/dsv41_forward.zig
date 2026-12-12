@@ -13,6 +13,7 @@ const kernels = @import("dsv41_kernels.zig");
 const engram = @import("dsv41_engram.zig");
 const exl3 = @import("sushi_exl3");
 const transient_peak = @import("../transient_peak.zig");
+const timeline = @import("../timeline_trace.zig");
 const store_mod = @import("dsv41_store.zig");
 const loop_mod = @import("dsv41_loop.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
@@ -340,7 +341,11 @@ fn joinedEngram(sc: *Scope, m: *Model, ps: []const Pass, rows: *JoinedRows, li: 
     if (rows.engram_rows[ei].ctx == null) {
         const io = std.Io.Threaded.global_single_threaded.io();
         const t0 = std.Io.Timestamp.now(io, .boot);
-        defer m.engram_wait_ns += @intCast(t0.untilNow(io, .boot).nanoseconds);
+        defer {
+            const dt: u64 = @intCast(@max(@as(i96, 0), t0.untilNow(io, .boot).nanoseconds));
+            m.engram_wait_ns += dt;
+            timeline.recordCpuSpan("cpu.engram_wait", dt, @intCast(li));
+        }
         const rt = w_mod.readStart();
         defer w_mod.readDone(.engram, rt);
         const raw_eng = if (plan_api.session.mode == .dry)

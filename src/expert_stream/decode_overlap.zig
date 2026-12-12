@@ -7,6 +7,7 @@
 //! runtime/server callers, or architecture modules.
 const std = @import("std");
 const io_mod = @import("../expert_io.zig");
+const timeline = @import("../timeline_trace.zig");
 const quant = @import("../expert_quant.zig");
 const sushi_exl3 = @import("sushi_exl3");
 const cache_mod = @import("cache.zig");
@@ -291,6 +292,7 @@ pub fn DecodeOverlapFor(comptime Deps: type) type {
             self.fill_ns_total += res.elapsed_ns;
             layer.stats.fill_ns += res.elapsed_ns;
             layer.stats.fill_wait_ns += wait_wall;
+            timeline.recordSlabWaitHits(@intCast(ov.layer_index), wait_wall, ov.fill_bytes, ov.total_hits, ov.total_misses);
             if (res.err) |e| return e;
 
             try Deps.keepRead(self, ov.layer_index, ov.scale_reads[0..ov.n_scale_reads]);

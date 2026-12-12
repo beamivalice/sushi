@@ -11,6 +11,7 @@ const mlx = @import("../mlx.zig");
 const arm_trial = @import("../arm_trial.zig");
 const arch_seats = @import("../arch/prefix_controller.zig");
 const log = @import("../log.zig");
+const timeline = @import("../timeline_trace.zig");
 const builtin = @import("builtin");
 const cfg_mod = @import("dsv41_config.zig");
 const mlx_pages = @import("../mlx_pages.zig");
@@ -3485,7 +3486,11 @@ fn loadMicrobatchEngram(m: *Model, p: *Pass, ei: usize) !A {
     const e = &m.engrams[ei];
     const io = std.Io.Threaded.global_single_threaded.io();
     const t0 = std.Io.Timestamp.now(io, .boot);
-    defer m.engram_wait_ns += @intCast(t0.untilNow(io, .boot).nanoseconds);
+    defer {
+        const dt: u64 = @intCast(@max(@as(i96, 0), t0.untilNow(io, .boot).nanoseconds));
+        m.engram_wait_ns += dt;
+        timeline.recordCpuSpan("cpu.engram_wait", dt, @intCast(m.cfg.engram.layers[ei]));
+    }
     if (p.engram_rows[ei].ctx == null) {
         const rt = w_mod.readStart();
         defer w_mod.readDone(.engram, rt);
@@ -4259,7 +4264,11 @@ pub fn layerInput(m: *Model, p: *Pass, li: usize, sc: *Scope, ev: *std.ArrayList
         const e = &m.engrams[ei];
         const io = std.Io.Threaded.global_single_threaded.io();
         const t0 = std.Io.Timestamp.now(io, .boot);
-        defer m.engram_wait_ns += @intCast(t0.untilNow(io, .boot).nanoseconds);
+        defer {
+            const dt: u64 = @intCast(@max(@as(i96, 0), t0.untilNow(io, .boot).nanoseconds));
+            m.engram_wait_ns += dt;
+            timeline.recordCpuSpan("cpu.engram_wait", dt, @intCast(li));
+        }
         if (p.engram_rows[ei].ctx == null) {
             const rt = w_mod.readStart();
             defer w_mod.readDone(.engram, rt);

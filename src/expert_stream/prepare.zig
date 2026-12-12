@@ -7,6 +7,7 @@
 //! imports `expert_stream.zig`, runtime/server callers, or architecture modules.
 const std = @import("std");
 const fill_marks = @import("../fill_marks.zig");
+const timeline = @import("../timeline_trace.zig");
 const mlx = @import("../mlx.zig");
 const core = @import("../tensor/core.zig");
 const io_mod = @import("../expert_io.zig");
@@ -364,6 +365,7 @@ pub fn PrepareFor(comptime Deps: type) type {
                     if (layer_idx) |li| {
                         self.layers[li].stats.fill_ns += res.elapsed_ns;
                         self.layers[li].stats.fill_wait_ns += res.wait_wall_ns;
+                        timeline.recordSlabWait(@intCast(li), res.wait_wall_ns, bytes);
                     }
                     self.fill_bytes_total += bytes;
                     self.allocator.free(spans);
@@ -425,6 +427,7 @@ pub fn PrepareFor(comptime Deps: type) type {
                         self.fill_ns_total += res.elapsed_ns;
                         self.layers[layer_index].stats.fill_ns += res.elapsed_ns;
                         self.layers[layer_index].stats.fill_wait_ns += res.wait_wall_ns;
+                        timeline.recordSlabWait(@intCast(layer_index), res.wait_wall_ns, bytes);
                         if (res.err) |e| return e;
                         self.fill_bytes_total += bytes;
                         return;
@@ -438,6 +441,7 @@ pub fn PrepareFor(comptime Deps: type) type {
             self.fill_ns_total += elapsed;
             self.layers[layer_index].stats.fill_ns += elapsed;
             self.layers[layer_index].stats.fill_wait_ns += elapsed;
+            timeline.recordSlabWait(@intCast(layer_index), elapsed, bytes);
             try outcome;
             self.fill_bytes_total += bytes;
         }

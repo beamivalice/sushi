@@ -10,6 +10,7 @@ const builtin = @import("builtin");
 const metal = @import("../metal.zig");
 const io_util = @import("../io_util.zig");
 const fill_marks = @import("../fill_marks.zig");
+const timeline = @import("../timeline_trace.zig");
 const log = @import("../log.zig");
 const storage = @import("storage.zig");
 
@@ -1418,7 +1419,7 @@ pub const Scheduler = struct {
         open_pass.updateFence(fence);
         noteTestEvent(.update_fence);
         self.clearPassBinds();
-        const want_timing = kernels.n > 0 or metal.metal4TimingEnabled();
+        const want_timing = kernels.n > 0 or metal.metal4TimingEnabled() or timeline.enabled();
         self.flying.appendAssumeCapacity(.{ .cmd = open_pass.commitWithTiming(want_timing), .fence = fence, .seq = self.seq, .phase = env.phase, .kernels = kernels });
         env.stats.commit_ns += nowNs() - t0;
         env.stats.longest_pass = @max(env.stats.longest_pass, self.pass_dispatches);
@@ -1538,6 +1539,7 @@ pub const Scheduler = struct {
             return;
         }
         const from = @max(span[0], self.gpu_last_end);
+        timeline.recordGpuPass(span[0], span[1], before);
         if (span[1] > from) stats.gpu_busy_ns += @intFromFloat((span[1] - from) * 1e9);
         if (self.gpu_last_end > 0 and span[0] > self.gpu_last_end and span[0] - self.gpu_last_end < gap_limit_s) {
             const gap: u64 = @intFromFloat((span[0] - self.gpu_last_end) * 1e9);
@@ -1556,7 +1558,10 @@ pub const Scheduler = struct {
         var tries: u32 = 0;
         while (true) {
             self.readGpuSpans(stats, profiler, if (tries < 2000) std.math.maxInt(usize) else 0);
-            if (self.untimed.items.len == 0 or tries >= 2000) return;
+            if (self.untimed.items.len == 0 or tries >= 2000) {
+                timeline.flush();
+                return;
+            }
             tries += 1;
             _ = std.c.nanosleep(&nap, null);
         }

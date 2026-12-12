@@ -51,6 +51,7 @@ const allowed_host_src = [_][]const u8{
     "src/metal.zig",
     "src/io_util.zig",
     "src/fill_marks.zig",
+    "src/timeline_trace.zig",
     "src/log.zig",
     "src/wired_pin.zig",
 };
