@@ -91,6 +91,20 @@ pub const HEADER = metal_keys.HEADER ++
     \\}
     \\// Whole nats below the row's top value, the last bin taking everything from 31 down.
     \\static inline uint sushi_draw_bin(float m, float v) { return uint(metal::min(m - v, 31.0f)); }
+    \\// Vector indexing lowers to AIR extract/insert operations instead of private array allocas.
+    \\typedef uint sushi_draw_counts __attribute__((ext_vector_type(32)));
+    \\typedef float sushi_draw_masses __attribute__((ext_vector_type(32)));
+    \\// Keep every id in the retired histogram. Cache keys and masses for the common short
+    \\// lists only. Longer lists reload the same logits without changing rank or sum order.
+    \\#define SD_CACHE 440u
+    \\#define SD_APPEND(id) do { \
+    \\  ci2[at] = (id); \
+    \\  if (at < SD_CACHE) { ck[at] = sushi_draw_key(v); ce2[at] = metal::precise::exp(v - m); } \
+    \\  ++at; \
+    \\} while (false)
+    \\#define SD_LOGIT(id) sushi_draw_val(float(row_x[id]) * inv_t)
+    \\#define SD_KEY(q, id) ((q) < SD_CACHE ? ck[q] : sushi_draw_key(SD_LOGIT(id)))
+    \\#define SD_MASS(q, id) ((q) < SD_CACHE ? ce2[q] : metal::precise::exp(SD_LOGIT(id) - m))
     \\#define SD_CAP uint(TG)
     \\#define SD_VAL(j) sushi_draw_val(float(x[j]) * inv_t)
     \\#define SD_INK ((!do_k) || k > kth || (k == kth && (base_k + ko++) < tk))
@@ -139,11 +153,9 @@ pub const SOURCE =
     \\threadgroup float* ps_z = psf + 32u;
     \\threadgroup float psr[32];
     \\threadgroup float* ps_z2 = psr;
-    \\threadgroup uint* ck = sd_p;
-    \\threadgroup uint sd_alt[1024];
-    \\threadgroup uint sd_alt2[1024];
-    \\threadgroup float* ce2 = (threadgroup float*)sd_alt;
-    \\threadgroup uint* ci2 = sd_alt2;
+    \\threadgroup uint* ci2 = sd_p;
+    \\threadgroup uint ck[SD_CACHE];
+    \\threadgroup float ce2[SD_CACHE];
     \\const bool do_k = top_k > 0u && top_k < uint(V);
     \\const bool do_p = top_p < 1.0f;
     \\
@@ -174,8 +186,7 @@ pub const SOURCE =
     \\uint bi = 0xFFFFFFFFu;
     \\uint route = 0u;
     \\if (m > -INFINITY) {
-    \\  uint lc[32];
-    \\  for (uint d = 0u; d < 32u; ++d) lc[d] = 0u;
+    \\  sushi_draw_counts lc = {};
     \\  if (v4) {
     \\    for (uint j = tid * 4u; j + 3u < uint(V); j += uint(TG) * 4u) {
     \\      const vec<T, 4> q = *(const device vec<T, 4>*)(row_x + j);
@@ -228,27 +239,27 @@ pub const SOURCE =
     \\      for (uint j = tid * 4u; j + 3u < uint(V); j += uint(TG) * 4u) {
     \\        const vec<T, 4> q = *(const device vec<T, 4>*)(row_x + j);
     \\        { const float v = sushi_draw_val(float(q.x) * inv_t);
-    \\          if (sushi_draw_bin(m, v) <= cut) { ck[at] = sushi_draw_key(v); ce2[at] = metal::precise::exp(v - m); ci2[at] = j + 0u; ++at; }
+    \\          if (sushi_draw_bin(m, v) <= cut) { SD_APPEND(j + 0u); }
     \\          else if (!do_k) rest += metal::precise::exp(v - m); }
     \\        { const float v = sushi_draw_val(float(q.y) * inv_t);
-    \\          if (sushi_draw_bin(m, v) <= cut) { ck[at] = sushi_draw_key(v); ce2[at] = metal::precise::exp(v - m); ci2[at] = j + 1u; ++at; }
+    \\          if (sushi_draw_bin(m, v) <= cut) { SD_APPEND(j + 1u); }
     \\          else if (!do_k) rest += metal::precise::exp(v - m); }
     \\        { const float v = sushi_draw_val(float(q.z) * inv_t);
-    \\          if (sushi_draw_bin(m, v) <= cut) { ck[at] = sushi_draw_key(v); ce2[at] = metal::precise::exp(v - m); ci2[at] = j + 2u; ++at; }
+    \\          if (sushi_draw_bin(m, v) <= cut) { SD_APPEND(j + 2u); }
     \\          else if (!do_k) rest += metal::precise::exp(v - m); }
     \\        { const float v = sushi_draw_val(float(q.w) * inv_t);
-    \\          if (sushi_draw_bin(m, v) <= cut) { ck[at] = sushi_draw_key(v); ce2[at] = metal::precise::exp(v - m); ci2[at] = j + 3u; ++at; }
+    \\          if (sushi_draw_bin(m, v) <= cut) { SD_APPEND(j + 3u); }
     \\          else if (!do_k) rest += metal::precise::exp(v - m); }
     \\      }
     \\      for (uint j = (uint(V) & ~3u) + tid; j < uint(V); j += uint(TG)) {
     \\        const float v = sushi_draw_val(float(row_x[j]) * inv_t);
-    \\        if (sushi_draw_bin(m, v) <= cut) { ck[at] = sushi_draw_key(v); ce2[at] = metal::precise::exp(v - m); ci2[at] = j; ++at; }
+    \\        if (sushi_draw_bin(m, v) <= cut) { SD_APPEND(j); }
     \\        else if (!do_k) rest += metal::precise::exp(v - m);
     \\      }
     \\    } else {
     \\      for (uint j = tid; j < uint(V); j += uint(TG)) {
     \\        const float v = sushi_draw_val(float(row_x[j]) * inv_t);
-    \\        if (sushi_draw_bin(m, v) <= cut) { ck[at] = sushi_draw_key(v); ce2[at] = metal::precise::exp(v - m); ci2[at] = j; ++at; }
+    \\        if (sushi_draw_bin(m, v) <= cut) { SD_APPEND(j); }
     \\        else if (!do_k) rest += metal::precise::exp(v - m);
     \\      }
     \\    }
@@ -258,28 +269,28 @@ pub const SOURCE =
     \\    // Thread t ranks the shortlist's t-th id: how many come before it, and their mass.
     \\    const uint t = sg * 32u + lane;
     \\    const bool have = t < total;
-    \\    const uint kt = have ? ck[t] : 0u;
     \\    const uint it = have ? ci2[t] : 0u;
+    \\    const uint kt = have ? SD_KEY(t, it) : 0u;
     \\    uint rank = 0u;
     \\    float above = 0.0f;
     \\    if (have) for (uint q = 0u; q < total; ++q) {
-    \\      const uint kq = ck[q];
+    \\      const uint kq = SD_KEY(q, ci2[q]);
     \\      const bool before = kq > kt || (kq == kt && ci2[q] < it);
     \\      rank += before ? 1u : 0u;
-    \\      above += before ? ce2[q] : 0.0f;
+    \\      above += do_p && before ? SD_MASS(q, ci2[q]) : 0.0f;
     \\    }
     \\    const bool ink = have && (!do_k || rank < top_k);
     \\    float zs = 0.0f;
     \\    if (do_p) {
-    \\      const float s = metal::simd_sum(ink ? ce2[t] : 0.0f);
+    \\      const float s = metal::simd_sum(ink ? SD_MASS(t, it) : 0.0f);
     \\      if (lane == 0u) ps_z2[sg] = s;
     \\      SD_BARRIER;
     \\      for (uint g = 0u; g < NSG; ++g) zs += ps_z2[g];
     \\      if (!do_k) for (uint g = 0u; g < NSG; ++g) zs += ps_z[g];
     \\    } else { SD_BARRIER; }
     \\    if (ink && (!do_p || above < metal::max(top_p, 1.17549435e-38f) * zs) && (!do_m || sushi_draw_unkey(kt) - m >= lmp)) {
-    \\      best = sushi_draw_unkey(kt) + sushi_draw_gumbel(ci2[t], key0, key1);
-    \\      bi = ci2[t];
+    \\      best = sushi_draw_unkey(kt) + sushi_draw_gumbel(it, key0, key1);
+    \\      bi = it;
     \\    }
     \\  }
     \\}
@@ -291,8 +302,7 @@ pub const SOURCE =
     \\    uint above = 0u;
     \\    for (uint r = 0u; r < 7u; ++r) {
     \\      const uint shift = SD_SHIFT(r), nb = SD_BINS(r), up = SD_UP(r);
-    \\      uint bins[32];
-    \\      for (uint d = 0u; d < nb; ++d) bins[d] = 0u;
+    \\      sushi_draw_counts bins = {};
     \\      if (v4) {
     \\        for (uint j = tid * 4u; j + 3u < uint(V); j += uint(TG) * 4u) {
     \\          const vec<T, 4> q = *(const device vec<T, 4>*)(row_x + j);
@@ -342,8 +352,7 @@ pub const SOURCE =
     \\    float above = 0.0f, lim = 0.0f;
     \\    for (uint r = 0u; r < 7u; ++r) {
     \\      const uint shift = SD_SHIFT(r), nb = SD_BINS(r), up = SD_UP(r);
-    \\      float bins[32];
-    \\      for (uint d = 0u; d < nb; ++d) bins[d] = 0.0f;
+    \\      sushi_draw_masses bins = {};
     \\      {
     \\        uint ko = 0u;
     \\        for (uint j = 0u; j < n; ++j) {
@@ -450,11 +459,9 @@ pub const REJECT_SOURCE =
     \\threadgroup float* ps_z = psf + 32u;
     \\threadgroup float psr[32];
     \\threadgroup float* ps_z2 = psr;
-    \\threadgroup uint* ck = sd_p;
-    \\threadgroup uint sd_alt[1024];
-    \\threadgroup uint sd_alt2[1024];
-    \\threadgroup float* ce2 = (threadgroup float*)sd_alt;
-    \\threadgroup uint* ci2 = sd_alt2;
+    \\threadgroup uint* ci2 = sd_p;
+    \\threadgroup uint ck[SD_CACHE];
+    \\threadgroup float ce2[SD_CACHE];
     \\
     \\float m_p = -INFINITY, inv_z_p = 0.0f;
     \\uint last_k_p = 0u, last_i_p = 0u;
@@ -509,8 +516,7 @@ pub const REJECT_SOURCE =
     \\    } else {
     \\      uint route = 2u;
     \\      if (do_k || do_p) {
-    \\        uint lc[32];
-    \\        for (uint d = 0u; d < 32u; ++d) lc[d] = 0u;
+    \\        sushi_draw_counts lc = {};
     \\        if (v4) {
     \\          for (uint j = tid * 4u; j + 3u < uint(V); j += uint(TG) * 4u) {
     \\            const vec<T, 4> q = *(const device vec<T, 4>*)(row_x + j);
@@ -566,29 +572,29 @@ pub const REJECT_SOURCE =
     \\              const vec<T, 4> q = *(const device vec<T, 4>*)(row_x + j);
     \\              { const float v = sushi_draw_val(float(q.x) * inv_t);
     \\                if (v > -INFINITY) {
-    \\                  if (sushi_draw_bin(m, v) <= cut) { ck[at] = sushi_draw_key(v); ce2[at] = metal::precise::exp(v - m); ci2[at] = j + 0u; ++at; }
+    \\                  if (sushi_draw_bin(m, v) <= cut) { SD_APPEND(j + 0u); }
     \\                  else if (!do_k) rest += metal::precise::exp(v - m);
     \\                } }
     \\              { const float v = sushi_draw_val(float(q.y) * inv_t);
     \\                if (v > -INFINITY) {
-    \\                  if (sushi_draw_bin(m, v) <= cut) { ck[at] = sushi_draw_key(v); ce2[at] = metal::precise::exp(v - m); ci2[at] = j + 1u; ++at; }
+    \\                  if (sushi_draw_bin(m, v) <= cut) { SD_APPEND(j + 1u); }
     \\                  else if (!do_k) rest += metal::precise::exp(v - m);
     \\                } }
     \\              { const float v = sushi_draw_val(float(q.z) * inv_t);
     \\                if (v > -INFINITY) {
-    \\                  if (sushi_draw_bin(m, v) <= cut) { ck[at] = sushi_draw_key(v); ce2[at] = metal::precise::exp(v - m); ci2[at] = j + 2u; ++at; }
+    \\                  if (sushi_draw_bin(m, v) <= cut) { SD_APPEND(j + 2u); }
     \\                  else if (!do_k) rest += metal::precise::exp(v - m);
     \\                } }
     \\              { const float v = sushi_draw_val(float(q.w) * inv_t);
     \\                if (v > -INFINITY) {
-    \\                  if (sushi_draw_bin(m, v) <= cut) { ck[at] = sushi_draw_key(v); ce2[at] = metal::precise::exp(v - m); ci2[at] = j + 3u; ++at; }
+    \\                  if (sushi_draw_bin(m, v) <= cut) { SD_APPEND(j + 3u); }
     \\                  else if (!do_k) rest += metal::precise::exp(v - m);
     \\                } }
     \\            }
     \\            for (uint j = (uint(V) & ~3u) + tid; j < uint(V); j += uint(TG)) {
     \\              const float v = sushi_draw_val(float(row_x[j]) * inv_t);
     \\              if (v > -INFINITY) {
-    \\                if (sushi_draw_bin(m, v) <= cut) { ck[at] = sushi_draw_key(v); ce2[at] = metal::precise::exp(v - m); ci2[at] = j; ++at; }
+    \\                if (sushi_draw_bin(m, v) <= cut) { SD_APPEND(j); }
     \\                else if (!do_k) rest += metal::precise::exp(v - m);
     \\              }
     \\            }
@@ -596,7 +602,7 @@ pub const REJECT_SOURCE =
     \\            for (uint j = tid; j < uint(V); j += uint(TG)) {
     \\              const float v = sushi_draw_val(float(row_x[j]) * inv_t);
     \\              if (v > -INFINITY) {
-    \\                if (sushi_draw_bin(m, v) <= cut) { ck[at] = sushi_draw_key(v); ce2[at] = metal::precise::exp(v - m); ci2[at] = j; ++at; }
+    \\                if (sushi_draw_bin(m, v) <= cut) { SD_APPEND(j); }
     \\                else if (!do_k) rest += metal::precise::exp(v - m);
     \\              }
     \\            }
@@ -606,20 +612,20 @@ pub const REJECT_SOURCE =
     \\          SD_BARRIER;
     \\          const uint t = sg * 32u + lane;
     \\          const bool have = t < total;
-    \\          const uint kt = have ? ck[t] : 0u;
     \\          const uint it = have ? ci2[t] : 0u;
+    \\          const uint kt = have ? SD_KEY(t, it) : 0u;
     \\          uint rank = 0u;
     \\          float above = 0.0f;
     \\          if (have) for (uint q = 0u; q < total; ++q) {
-    \\            const uint kq = ck[q];
+    \\            const uint kq = SD_KEY(q, ci2[q]);
     \\            const bool before = kq > kt || (kq == kt && ci2[q] < it);
     \\            rank += before ? 1u : 0u;
-    \\            above += before ? ce2[q] : 0.0f;
+    \\            above += do_p && before ? SD_MASS(q, ci2[q]) : 0.0f;
     \\          }
     \\          const bool ink = have && (!do_k || rank < top_k);
     \\          float zs = 0.0f;
     \\          if (do_p) {
-    \\            const float s = metal::simd_sum(ink ? ce2[t] : 0.0f);
+    \\            const float s = metal::simd_sum(ink ? SD_MASS(t, it) : 0.0f);
     \\            if (lane == 0u) ps_z2[sg] = s;
     \\            SD_BARRIER;
     \\            for (uint g = 0u; g < NSG; ++g) zs += ps_z2[g];
@@ -627,7 +633,7 @@ pub const REJECT_SOURCE =
     \\          }
     \\          SD_BARRIER;
     \\          const bool keep = ink && (!do_p || above < metal::max(top_p, 1.17549435e-38f) * zs) && (!do_m || sushi_draw_unkey(kt) - m >= lmp);
-    \\          const float kz = metal::simd_sum(keep ? ce2[t] : 0.0f);
+    \\          const float kz = metal::simd_sum(keep ? SD_MASS(t, it) : 0.0f);
     \\          const uint mr1 = metal::simd_max(keep ? (rank + 1u) : 0u);
     \\          if (lane == 0u) { pf[sg][32] = kz; pi[sg] = mr1; }
     \\          SD_BARRIER;
@@ -639,7 +645,7 @@ pub const REJECT_SOURCE =
     \\          }
     \\          if (sg == 0u && lane == 0u) { su[0] = 0xFFFFFFFFu; su[1] = 0u; }
     \\          SD_BARRIER;
-    \\          if (keep && (rank + 1u) == max_r1) { su[0] = kt; su[1] = ci2[t]; }
+    \\          if (keep && (rank + 1u) == max_r1) { su[0] = kt; su[1] = it; }
     \\          SD_BARRIER;
     \\          f_m = m;
     \\          f_inv_z = (z_tot > 0.0f) ? (1.0f / z_tot) : 0.0f;
@@ -653,8 +659,7 @@ pub const REJECT_SOURCE =
     \\          uint above = 0u;
     \\          for (uint r = 0u; r < 7u; ++r) {
     \\            const uint shift = SD_SHIFT(r), nb = SD_BINS(r), up = SD_UP(r);
-    \\            uint bins[32];
-    \\            for (uint d = 0u; d < nb; ++d) bins[d] = 0u;
+    \\            sushi_draw_counts bins = {};
     \\            if (v4) {
     \\              for (uint j = tid * 4u; j + 3u < uint(V); j += uint(TG) * 4u) {
     \\                const vec<T, 4> q = *(const device vec<T, 4>*)(row_x + j);
@@ -701,8 +706,7 @@ pub const REJECT_SOURCE =
     \\          float above = 0.0f, lim = 0.0f;
     \\          for (uint r = 0u; r < 7u; ++r) {
     \\            const uint shift = SD_SHIFT(r), nb = SD_BINS(r), up = SD_UP(r);
-    \\            float bins[32];
-    \\            for (uint d = 0u; d < nb; ++d) bins[d] = 0.0f;
+    \\            sushi_draw_masses bins = {};
     \\            {
     \\              uint ko = 0u;
     \\              for (uint j = 0u; j < n; ++j) {
