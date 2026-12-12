@@ -29,7 +29,7 @@ fn srcRows(comptime raw: []const u8, comptime kind: common.RowsSourceKind, compt
                 tr = try common.replaceOnceAlloc(a, tr, "constexpr uint TGT = 8u;", "constexpr uint TGT = 2u * COL_GROUPS;");
                 tr = try common.replaceOnceAlloc(a, tr, "const uint col0 = sg & 3u;", "const uint col0 = sg % COL_GROUPS;");
                 tr = try common.replaceOnceAlloc(a, tr, "const uint kslice = sg >> 2u;", "const uint kslice = sg / COL_GROUPS;");
-                tr = try common.replaceOnceAlloc(a, tr, "threadgroup float tgm[PREP_F > PART_F ? PREP_F : PART_F];", std.fmt.comptimePrint("threadgroup float tgm[ROW_CAP == 1 ? {d}u : (PREP_F > PART_F ? PREP_F : PART_F)];", .{@divExact(project_rows.NAX_WIDE_CHUNK, 2)}));
+                tr = try common.replaceOnceAlloc(a, tr, "alignas(16) threadgroup float tgm[PREP_F > PART_F ? PREP_F : PART_F];", std.fmt.comptimePrint("alignas(16) threadgroup float tgm[ROW_CAP == 1 ? {d}u : (PREP_F > PART_F ? PREP_F : PART_F)];", .{@divExact(project_rows.NAX_WIDE_CHUNK, 2)}));
                 tr = try common.replaceOnceAlloc(a, tr, "threadgroup_barrier(mem_flags::mem_threadgroup);\nfor (uint h", "if constexpr (ROW_CAP != 1) threadgroup_barrier(mem_flags::mem_threadgroup);\nfor (uint h");
             }
             tr = try common.transformRowsFcDtypes(a, tr, fc_opts);

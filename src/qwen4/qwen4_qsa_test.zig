@@ -755,7 +755,7 @@ test "gatherQsa256 NAX: a GQA-8 tile pairs two adjacent queries (odd counts, 8k 
     try testing.expect(!qsaNaxPaired(12, 512, false));
     try testing.expectEqual(@as(c_int, 21), qsaGatherGroups(41, true));
     try testing.expectEqual(@as(c_int, 41), qsaGatherGroups(41, false));
-    try testing.expectEqual(@as(usize, 2 * 8 * 32 * 4), qsaNaxTgBytes(false));
+    try testing.expectEqual(@as(usize, 2 * 2 * 8 * 32 * 4), qsaNaxTgBytes(false));
     try testing.expect(qsaNaxTgBytes(true) > qsaNaxTgBytes(false));
 
     const s = mlx.gpuStream();
