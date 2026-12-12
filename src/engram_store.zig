@@ -4508,7 +4508,7 @@ test "engram_store runMapGather: parallel mapped gather is bit-identical to seri
     };
     var ctx: Ctx = .{ .map = map, .rows = rows, .w_off = 0, .s_off = rows * wl };
 
-    const n: usize = 700; // > MAP_PAR_MIN: exercises chunked parallel mapped copy
+    const n = MAP_PAR_THREADS * WIDE_READ_ROWS + 3;
     const ids = try a.alloc(u32, n);
     defer a.free(ids);
     for (ids, 0..) |*id, i| id.* = @intCast((i *% 1237) % rows);
@@ -4531,6 +4531,12 @@ test "engram_store runMapGather: parallel mapped gather is bit-identical to seri
         .copy_ctx = &ctx,
         .copy_row = Ctx.copy,
     };
+    // Fail in the uneven tail, then reuse the same pool and output immediately.
+    const last = ids[n - 1];
+    ids[n - 1] = rows;
+    try std.testing.expect(!runMapGather(pool, &gather));
+    ids[n - 1] = last;
+    @memset(got, 0xaa);
     try std.testing.expect(runMapGather(pool, &gather));
     try std.testing.expectEqualSlices(u8, want, got);
 
