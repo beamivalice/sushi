@@ -16,6 +16,25 @@ const KernelSpec = custom.KernelSpec;
 const ParamSpec = custom.ParamSpec;
 const InputSlot = custom.InputSlot;
 
+fn pairLaneOrderHalf4(a: std.mem.Allocator, src: []const u8) ![]u8 {
+    // Stage `prepared` in lane order so `sushi_gated_fold_pair` / `sushi_gated_fold_pair_tr`
+    // read one 8B `threadgroup half4` per lane and k-tile (matching `pair_split`) instead of 4 scalar halves.
+    var s0 = try common.replaceOnceAlloc(a, src, "const uint pw = pj * KSPAN + b * 128u;", "const uint pw = pj * KSPAN + b * 128u + " ++ src_f16.LANE_ORDER_SLOT ++ ";");
+    s0 = try common.replaceOnceAlloc(a, s0, "prepared[pw + lane] = half((s0 + s2) * psc);\n      prepared[pw + lane + 32u] = half((s1 + s3) * psc);\n      prepared[pw + lane + 64u] = half((s0 - s2) * psc);\n      prepared[pw + lane + 96u] = half((s1 - s3) * psc);", "prepared[pw] = half((s0 + s2) * psc);\n      prepared[pw + 32u] = half((s1 + s3) * psc);\n      prepared[pw + 64u] = half((s0 - s2) * psc);\n      prepared[pw + 96u] = half((s1 - s3) * psc);");
+    s0 = try common.replaceOnceAlloc(a, s0, "const float in0 = float(pp[u * SGS * TILE + row0]);\n        const float in1 = float(pp[u * SGS * TILE + row1]);\n        const float in2 = float(pp[u * SGS * TILE + row2]);\n        const float in3 = float(pp[u * SGS * TILE + row3]);", "const float4 in4 = float4(*((const threadgroup half4 *)(pp + u * SGS * TILE + (lane & 3u) * 4u)));\n        const float in0 = in4.x;\n        const float in1 = in4.y;\n        const float in2 = in4.z;\n        const float in3 = in4.w;");
+    s0 = try common.replaceOnceAlloc(a, s0, "const float in0 = float(prepared[xb + (tk - tk0) * TILE + row0]);\n      const float in1 = float(prepared[xb + (tk - tk0) * TILE + row1]);\n      const float in2 = float(prepared[xb + (tk - tk0) * TILE + row2]);\n      const float in3 = float(prepared[xb + (tk - tk0) * TILE + row3]);", "const float4 in4 = float4(*((const threadgroup half4 *)(prepared + xb + (tk - tk0) * TILE + (lane & 3u) * 4u)));\n      const float in0 = in4.x;\n      const float in1 = in4.y;\n      const float in2 = in4.z;\n      const float in3 = in4.w;");
+    return s0;
+}
+
+fn alignPairPrepared(a: std.mem.Allocator, base: []const u8) ![]u8 {
+    return common.replaceOnceAlloc(
+        a,
+        base,
+        std.fmt.comptimePrint("threadgroup half prepared[{d}];", .{common.tg_caps.pair_prepared}),
+        std.fmt.comptimePrint("alignas(16) threadgroup half prepared[{d}];", .{common.tg_caps.pair_prepared}),
+    );
+}
+
 fn buildMixedRateBody(a: std.mem.Allocator, kind: common.RgKind, group: u32) ![]u8 {
     const down = (kind == .down or kind == .down_prepared);
     const split_proj = (kind == .pair_prepared or kind == .pair_split);
@@ -65,9 +84,14 @@ fn buildMixedRateBody(a: std.mem.Allocator, kind: common.RgKind, group: u32) ![]
         s0 = try common.replaceOnceAlloc(a, s0, "const float in0 = float(pp[u * SGS * TILE + row0]);\n        const float in1 = float(pp[u * SGS * TILE + row1]);\n        const float in2 = float(pp[u * SGS * TILE + row2]);\n        const float in3 = float(pp[u * SGS * TILE + row3]);", "const float4 in4 = float4(*((const threadgroup half4 *)(pp + u * SGS * TILE + (lane & 3u) * 4u)));\n        const float in0 = in4.x;\n        const float in1 = in4.y;\n        const float in2 = in4.z;\n        const float in3 = in4.w;");
         s0 = try common.replaceOnceAlloc(a, s0, "const float in0 = float(prepared[xb + (tk - tk0) * TILE + row0]);\n      const float in1 = float(prepared[xb + (tk - tk0) * TILE + row1]);\n      const float in2 = float(prepared[xb + (tk - tk0) * TILE + row2]);\n      const float in3 = float(prepared[xb + (tk - tk0) * TILE + row3]);", "const float4 in4 = float4(*((const threadgroup half4 *)(prepared + xb + (tk - tk0) * TILE + (lane & 3u) * 4u)));\n      const float in0 = in4.x;\n      const float in1 = in4.y;\n      const float in2 = in4.z;\n      const float in3 = in4.w;");
         pre_clean = s0;
+    } else if (kind == .pair and group == 0) {
+        pre_clean = try pairLaneOrderHalf4(a, raw_base);
     }
 
     var base = try common.fcCleanSource(a, pre_clean);
+    if (kind == .pair and group == 0) {
+        base = try alignPairPrepared(a, base);
+    }
     // Unified scalar/PAIR1 mixed-rate header makes `EXL3_LANE_FIRST` a function constant (`FC_B11`),
     // so route lane reads through `exl3_lane_fc`/`exl3_lane_word_fc` (constant-folded per `constexpr uint N`).
     base = try common.replaceOptAlloc(a, base, "exl3_lane_bits<N>", "uint3");
@@ -513,7 +537,7 @@ fn aliasFoldTrellisBodies(
             a_out = try common.replaceOnceAlloc(
                 a,
                 a_out,
-                std.fmt.comptimePrint("threadgroup half prepared[{d}];", .{common.tg_caps.pair_prepared}),
+                std.fmt.comptimePrint("alignas(16) threadgroup half prepared[{d}];", .{common.tg_caps.pair_prepared}),
                 "threadgroup half *prepared = (threadgroup half *)((threadgroup float *)fz_tg_slab + 4 * 16 * OTPT_CAP);",
             );
         },
@@ -564,7 +588,12 @@ fn srcFoldAffine(comptime mixed: bool, comptime kind: common.RgKind, comptime wi
             const a_body: []const u8 = if (mixed)
                 try buildMixedRateBody(a, kind, 0)
             else blk: {
-                const raw = try common.fcCleanSource(a, comptime singleRateFoldPartASource(kind));
+                const pre: []const u8 = if (kind == .pair)
+                    try pairLaneOrderHalf4(a, comptime singleRateFoldPartASource(kind))
+                else
+                    comptime singleRateFoldPartASource(kind);
+                var raw = try common.fcCleanSource(a, pre);
+                if (kind == .pair) raw = try alignPairPrepared(a, raw);
                 break :blk try common.fcSingleRateNhw(a, raw);
             };
             const raw_b = if (is_down) riders_gated.DOWN else if (with_logit) riders_gated.GATE_UP_LOGIT else riders_gated.GATE_UP;
@@ -623,7 +652,12 @@ fn srcFoldTrellis(comptime mixed: bool, comptime kind: common.RgKind, comptime w
             const a_raw: []const u8 = if (mixed)
                 try buildMixedRateBody(a, kind, 0)
             else blk: {
-                const raw = try common.fcCleanSource(a, comptime singleRateFoldPartASource(kind));
+                const pre: []const u8 = if (kind == .pair)
+                    try pairLaneOrderHalf4(a, comptime singleRateFoldPartASource(kind))
+                else
+                    comptime singleRateFoldPartASource(kind);
+                var raw = try common.fcCleanSource(a, pre);
+                if (kind == .pair) raw = try alignPairPrepared(a, raw);
                 break :blk try common.fcSingleRateNhw(a, raw);
             };
             // Part B (`shared_trellis`): always KPH=1, UNR=2, TGRP=4, FOLD=0, GROUPS=1 (`shared_trellis.zig:50`).
@@ -696,7 +730,12 @@ fn srcFoldTrellisSimd(comptime mixed: bool, comptime kind: common.RgKind, compti
             const a_raw: []const u8 = if (mixed)
                 try buildMixedRateBody(a, kind, 0)
             else blk: {
-                const raw = try common.fcCleanSource(a, comptime singleRateFoldPartASource(kind));
+                const pre: []const u8 = if (kind == .pair)
+                    try pairLaneOrderHalf4(a, comptime singleRateFoldPartASource(kind))
+                else
+                    comptime singleRateFoldPartASource(kind);
+                var raw = try common.fcCleanSource(a, pre);
+                if (kind == .pair) raw = try alignPairPrepared(a, raw);
                 break :blk try common.fcSingleRateNhw(a, raw);
             };
             // Pure-SIMD Part B (`shared_trellis` `ROWS_SMAT_SOURCE`): always KPH=1, TGRP=4, FOLD=0, GROUPS=1.
