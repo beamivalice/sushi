@@ -1659,8 +1659,8 @@ fn attentionRowsJoined(sc: *Scope, ctx: AttnCtx, li: usize, h: A, segs: []const 
         }
     };
 
-    var slots: [4]mla_joined.SpanSlot = undefined;
-    const batch = use_span and n <= slots.len and L <= mla_joined.max_batch_rows and ctx.attn_nax and
+    var slots: [mla_joined.max_joined_rows]mla_joined.SpanSlot = undefined;
+    const batch = use_span and n <= slots.len and L <= mla_joined.max_joined_rows and ctx.attn_nax and
         kernels.attnDecodeNaxFits(c.heads, c.head_dim, mlx.mlx_array_dtype(q_all), ctx.act, false, 0);
     for (segs, 0..) |sg, i| {
         const clen_sg = if (ly.ratio > 0) (sg.p0 + sg.rows) / ly.ratio else 0;

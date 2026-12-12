@@ -10,7 +10,7 @@
 //!
 //! Unpacked split-K NAX joins two to four segments with a common partition
 //! into one split and one merge. The indexer still produces per-slot picks.
-//! Larger batches and other attention modes use per-segment spans.
+//! Up to 64 rows share one destination across MS4 chunks and fallback spans.
 //!
 //! Leaf helper below `dsv41_mla.zig`: imports only `dsv41_kernels.zig`, `dsv41_qat.zig`,
 //! `dsv41_scope.zig`, `metal_def.zig`, `nax_gate.zig`, and `mlx.zig`.
@@ -76,7 +76,7 @@ pub const ATTN_MERGE_SPAN_SOURCE: [:0]const u8 = replaceExact(
 pub const ATTN_SPLIT_NAX_MS4_SOURCE = blk: {
     const joined = replaceExact(kernels.ATTN_SPLIT_NAX_SOURCE, "const int p0 = meta[0],",
         \\const auto meta = rows + l * 9;
-        \\const int stream = meta[7];
+        \\const int stream = meta[7] & 3;
         \\const auto ring = stream == 0 ? ring0 : stream == 1 ? ring1 : stream == 2 ? ring2 : ring3;
         \\const auto comp = stream == 0 ? comp0 : stream == 1 ? comp1 : stream == 2 ? comp2 : comp3;
         \\const auto topk = stream == 0 ? topk0 : stream == 1 ? topk1 : stream == 2 ? topk2 : topk3;
@@ -98,7 +98,7 @@ pub const ATTN_SPLIT_NAX_MS4_SOURCE = blk: {
 };
 
 pub fn mergeMs4Source(comptime source: [:0]const u8) [:0]const u8 {
-    return replaceExact(replaceExact(source, "meta[0] + i", "meta[i * 9]"), "meta[7] + i", "i");
+    return replaceExact(replaceExact(source, "meta[0] + i", "meta[i * 9]"), "meta[7] + i", "(meta[7] >> 2) + i");
 }
 
 pub const ATTN_DEC_NAX_SPAN_SOURCE: [:0]const u8 = replaceExact(
@@ -667,7 +667,7 @@ pub const SpanDst = struct {
 pub const SOLO_SPLIT_ROWS_MAX: usize = 6;
 /// Target concurrent threadgroups across all joined segments (saturates 64-core Apple Silicon GPUs
 /// without over-splitting and writing redundant `f32` `pacc` partials).
-pub const TARGET_CONCURRENT_TGS: usize = 64;
+pub const TARGET_CONCURRENT_TGS = mla_plan.TARGET_CONCURRENT_TGS;
 /// Very-long KV threshold (`>= 16k` attended keys/row) where high-concurrency joined batches retain
 /// 2-way split-K to halve per-threadgroup sequential scan latency.
 pub const LONG_KV_SPLIT_MIN_LEN: usize = 16_384;
@@ -704,38 +704,59 @@ fn rowSplits(a: kernels.DecodeArgs, K: usize, r: usize, total_rows: usize, heads
 }
 
 pub const SpanSlot = struct { args: kernels.DecodeArgs, first: usize };
-pub const max_batch_rows = 4 * SOLO_SPLIT_ROWS_MAX;
-
-// Four slots share the whole grid. Keep two partitions even at full occupancy
-// for nontrivial scans so multi-row verify can still use the split-only MS4 path.
-fn batchSplits(requested: usize, slots: usize, rows: usize, heads: usize) usize {
-    if (slots != 4) return requested;
-    const active = @max(@as(usize, 1), rows *| @max(@as(usize, 1), heads / 16));
-    const cap = @max(2, (TARGET_CONCURRENT_TGS + active - 1) / active);
-    return @min(requested, cap);
-}
+const mla_plan = @import("dsv41_mla_plan.zig");
+const BatchPlan = mla_plan.BatchPlan;
+const batchSplits = mla_plan.batchSplits;
+pub const max_batch_rows = mla_plan.max_batch_rows;
+pub const max_joined_rows = mla_plan.max_joined_rows;
 
 /// Same layer, disjoint views of q. MS4 partitions each row's own causal
 /// range using a shared split count, which can change the reduction order.
 pub fn decodeBatch(sc: *Scope, q: A, slots: []const SpanSlot) !A {
-    const L = dim(q, 0);
+    const shape = mlx.shapeOf(q, 3) catch return error.TensorShape;
+    const L: usize = @intCast(shape[0]);
+    if (slots.len < 2 or slots.len > L or L > max_joined_rows) return error.TensorShape;
+    var plan: BatchPlan = .{};
+    for (slots, 0..) |slot, i| {
+        const a = slot.args;
+        const query = mlx.shapeOf(a.q, 3) catch return error.TensorShape;
+        if (query[1] != shape[1] or query[2] != shape[2] or a.groups != slots[0].args.groups or a.out_dt != slots[0].args.out_dt) return error.TensorShape;
+        var pick_rows: ?usize = null;
+        if (a.topk.ctx != null) {
+            const picks = mlx.shapeOf(a.topk, 2) catch return error.TensorShape;
+            if (picks[1] > 0) {
+                if (a.comp.ctx == null) return error.TensorShape;
+                pick_rows = @intCast(picks[0]);
+            }
+        }
+        try plan.add(i, slot.first, @intCast(query[0]), L, pick_rows);
+    }
+    try plan.validate(slots.len, L);
+    // Preserve the original cache bindings and skip repacking a single dispatch.
+    if (slots.len <= 4 and L <= max_batch_rows)
+        return decodeChunk(sc, q, slots, L, .{ .into = sc_mod.none, .first = 0, .rows = L });
+
+    var into = sc_mod.none;
+    var first: usize = 0;
+    while (first < L) {
+        const end = plan.end(first, L);
+        var chunk: [4]SpanSlot = undefined;
+        var count: usize = 0;
+        var row = first;
+        while (row < end) : (row += plan.widths[row]) {
+            chunk[count] = slots[plan.index[row]];
+            count += 1;
+        }
+        const dst: SpanDst = .{ .into = into, .first = first, .rows = L };
+        into = if (count == 1) try attnDecodeSpan(sc, chunk[0].args, dst) else try decodeChunk(sc, q, chunk[0..count], end - first, dst);
+        first = end;
+    }
+    return into;
+}
+
+fn decodeChunk(sc: *Scope, q: A, slots: []const SpanSlot, L: usize, dst: SpanDst) !A {
     const H = dim(q, 1);
     const D = dim(q, 2);
-    if (slots.len < 2 or slots.len > 4 or L > max_batch_rows) return error.TensorShape;
-    var covered: usize = 0;
-    for (slots) |slot| {
-        const a = slot.args;
-        const n = dim(a.q, 0);
-        if (n == 0 or dim(a.q, 1) != H or dim(a.q, 2) != D or slot.first > L or n > L - slot.first) return error.TensorShape;
-        const K = if (a.topk.ctx != null) dim(a.topk, 1) else 0;
-        if (K > 0 and a.comp.ctx == null) return error.TensorShape;
-        for (slot.first..slot.first + n) |r| {
-            const bit = @as(usize, 1) << @intCast(r);
-            if (covered & bit != 0) return error.TensorShape;
-            covered |= bit;
-        }
-    }
-    if (covered != (@as(usize, 1) << @intCast(L)) - 1) return error.TensorShape;
     var max_splits: usize = 1;
     // Apply the four-slot occupancy cap once, after collecting uncapped requests.
     const sizing_rows = if (slots.len == 4) 1 else L;
@@ -759,7 +780,8 @@ pub fn decodeBatch(sc: *Scope, q: A, slots: []const SpanSlot) !A {
     };
     if (compatible and max_splits > 1) {
         const splits = batchSplits(max_splits, slots.len, L, H);
-        const out = try launchBatch(sc, q, slots, splits);
+        const queries = if (L == dst.rows) q else try sc.slice(q, 0, dst.first, dst.first + L);
+        const out = try launchBatch(sc, queries, slots, splits, dst);
         for (slots) |slot| {
             if (slot.args.groups > 0) if (slot.args.grouped) |g| {
                 g.* = true;
@@ -767,14 +789,14 @@ pub fn decodeBatch(sc: *Scope, q: A, slots: []const SpanSlot) !A {
         }
         return out;
     }
-    var into = sc_mod.none;
+    var into = dst.into;
     for (slots) |slot| {
-        into = try attnDecodeSpan(sc, slot.args, .{ .into = into, .first = slot.first, .rows = L });
+        into = try attnDecodeSpan(sc, slot.args, .{ .into = into, .first = slot.first, .rows = dst.rows });
     }
     return into;
 }
 
-fn launchBatch(sc: *Scope, q: A, slots: []const SpanSlot, splits: usize) !A {
+fn launchBatch(sc: *Scope, q: A, slots: []const SpanSlot, splits: usize, dst: SpanDst) !A {
     const L = dim(q, 0);
     const H = dim(q, 1);
     const D = dim(q, 2);
@@ -790,7 +812,9 @@ fn launchBatch(sc: *Scope, q: A, slots: []const SpanSlot, splits: usize) !A {
         const K = if (b.topk.ctx != null) dim(b.topk, 1) else 0;
         const nc = if (K > 0) dim(b.comp, 0) else 0;
         for (0..dim(b.q, 0)) |r| {
-            rows[(slot.first + r) * 9 ..][0..9].* = .{ ci(b.p0 + r), ci(L), ci(K), ci(b.window), ci(dim(b.ring, 0)), ci(nc), ci(b.ratio), ci(i), ci(r) };
+            // Keep the nine-word ABI. The low two bits select the cache,
+            // the upper bits give the merge its global destination offset.
+            rows[(slot.first - dst.first + r) * 9 ..][0..9].* = .{ ci(b.p0 + r), ci(dst.rows), ci(K), ci(b.window), ci(dim(b.ring, 0)), ci(nc), ci(b.ratio), ci(dst.first * 4 + i), ci(r) };
         }
         inputs[1 + 3 * i] = b.ring;
         inputs[2 + 3 * i] = if (K == 0) b.ring else if (mlx.mlx_array_dtype(b.comp) == .bfloat16) b.comp else try sc.astype(b.comp, .bfloat16);
@@ -812,10 +836,10 @@ fn launchBatch(sc: *Scope, q: A, slots: []const SpanSlot, splits: usize) !A {
         .{ .name = "D", .v = ci(D) }, .{ .name = "HB", .v = 16 }, .{ .name = "NSG", .v = 8 }, .{ .name = "KT", .v = 16 },
     }, &.{.{ .name = "T", .dt = .bfloat16 }}, &parts);
 
-    const shape: [3]c_int = if (og > 0) .{ ci(og), ci(L), ci(H / og * D) } else .{ ci(L), ci(H), ci(D) };
+    const shape: [3]c_int = if (og > 0) .{ ci(og), ci(dst.rows), ci(H / og * D) } else .{ ci(dst.rows), ci(H), ci(D) };
     const freqs = if (a.rd > 0) a.freqs else try sc.zeros(&.{1}, .float32);
     var o: [1]A = undefined;
-    try launch(sc, &attn_merge_span_ms4_def, &.{ parts[0], parts[1], parts[2], a.sink, meta, freqs }, &.{.{ .shape = &shape, .dt = a.out_dt }}, .{ D / 2, H, L }, .{ D / 2, 1, 1 }, &.{
+    try launch(sc, &attn_merge_span_ms4_def, &.{ parts[0], parts[1], parts[2], a.sink, meta, freqs }, &.{.{ .shape = &shape, .dt = a.out_dt, .into = dst.into }}, .{ D / 2, H, L }, .{ D / 2, 1, 1 }, &.{
         .{ .name = "D", .v = ci(D) }, .{ .name = "RD", .v = ci(a.rd) }, .{ .name = "QAT", .v = @intFromBool(a.qat_fp8) }, .{ .name = "OG", .v = ci(og) },
     }, &.{.{ .name = "OT", .dt = a.out_dt }}, &o);
     return o[0];
@@ -1345,7 +1369,7 @@ pub fn warmSpanPipelines(gpa: std.mem.Allocator, s: mlx.mlx_stream, spec: WarmSp
     if (spec.attn_nax and kernels.attnDecodeNaxFits(H, D, spec.act, spec.act, false, 0)) {
         var one = base_args;
         one.q = try sc.slice(q, 0, 0, 1);
-        ev[n_ev] = try launchBatch(&sc, q, &.{ .{ .args = one, .first = 0 }, .{ .args = one, .first = 1 } }, 2);
+        ev[n_ev] = try launchBatch(&sc, q, &.{ .{ .args = one, .first = 0 }, .{ .args = one, .first = 1 } }, 2, dst_solo);
         n_ev += 1;
     }
     const mq_rows: usize = SOLO_SPLIT_ROWS_MAX + L;
@@ -2942,6 +2966,16 @@ test "dsv41_mla_joined: decodeBatch ms4 matches attnDecodeSpan across n=1..4, D=
         simd1.nax = false;
         try checkBatchMatchesSpan(&sc, q2, &.{ .{ .args = simd0, .first = 0 }, .{ .args = simd1, .first = 1 } });
 
+        var other = base1;
+        other.qat_fp8 = false;
+        try checkBatchMatchesSpan(&sc, q2, &.{ .{ .args = base0, .first = 0 }, .{ .args = other, .first = 1 } });
+        other = base1;
+        other.freqs = try makeF32(&sc, rnd, &.{32}, 0.05);
+        try checkBatchMatchesSpan(&sc, q2, &.{ .{ .args = base0, .first = 0 }, .{ .args = other, .first = 1 } });
+        other = base1;
+        other.ring = try sc.astype(other.ring, .float32);
+        try checkBatchMatchesSpan(&sc, q2, &.{ .{ .args = base0, .first = 0 }, .{ .args = other, .first = 1 } });
+
         var ms_sink0 = base1;
         ms_sink0.q = base0.q;
         var ms_sink1 = base1;
@@ -2960,11 +2994,69 @@ fn checkBatchMatchesSpan(sc: *Scope, q: A, slots: []const SpanSlot) !void {
     try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(ref_f), std.mem.sliceAsBytes(got_f));
 }
 
-test "dsv41_mla_joined: ms4 split budget for four slots" {
-    try testing.expectEqual(@as(usize, 4), batchSplits(16, 4, 4, 64));
-    try testing.expectEqual(@as(usize, 4), batchSplits(8, 4, 5, 64));
-    try testing.expectEqual(@as(usize, 8), batchSplits(16, 4, 4, 32));
-    try testing.expectEqual(@as(usize, 8), batchSplits(8, 3, 4, 64));
-    try testing.expectEqual(@as(usize, 1), batchSplits(1, 4, 4, 64));
-    try testing.expectEqual(@as(usize, 2), batchSplits(16, 4, 16, 64));
+test "dsv41_mla_joined: MS4 4x8 and 8x8 QAT FP8 match two-split spans byte-for-byte with one live key" {
+    try mlx.requireGpu();
+    if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was;
+    var sc = Scope.plain(testing.allocator, mlx.engine.stream());
+    defer sc.deinit();
+    var prng = std.Random.DefaultPrng.init(0x6488);
+    const rnd = prng.random();
+    const H = 32;
+    const D = 512;
+    const sink = try makeF32(&sc, rnd, &.{ 1, H, 1 }, 0.5);
+    const freqs = try makeF32(&sc, rnd, &.{32}, 0.05);
+    const q = try makeBf16(&sc, rnd, &.{ 64, H, D }, 0.5);
+    var slots: [8]SpanSlot = undefined;
+    for (0..8) |i| {
+        const first = i * 8;
+        const short = i % 4 == 0;
+        var args: kernels.DecodeArgs = .{
+            .q = try sc.slice(q, 0, first, first + 8),
+            .ring = try makeBf16(&sc, rnd, &.{ 136, D }, 0.5),
+            .sink = sink,
+            .p0 = if (short) 0 else 150 + i * 7,
+            .window = if (short) 1 else 128,
+            .scale = 1.0 / @sqrt(@as(f32, D)),
+            .freqs = freqs,
+            .rd = 64,
+            .qat_fp8 = true,
+            .out_dt = .bfloat16,
+            .groups = 8,
+            .nax = true,
+        };
+        if (!short) {
+            args.comp = try makeBf16(&sc, rnd, &.{ 32, D }, 0.5);
+            var ids: [8 * 16]i32 = undefined;
+            for (&ids, 0..) |*id, j| id.* = @intCast((j * 3 + i) % 32);
+            args.topk = try sc.ints(&ids, &.{ 8, 16 });
+        }
+        try testing.expectEqual(@as(usize, if (short) 1 else 16), rowSplits(args, if (short) 0 else 16, 0, 1, H, true));
+        slots[7 - i] = .{ .first = first, .args = args };
+    }
+    var invalid = slots;
+    invalid[0].args.topk = try sc.slice(slots[0].args.topk, 0, 0, 7);
+    try testing.expectError(error.TensorShape, decodeBatch(&sc, q, &invalid));
+    invalid[0] = slots[0];
+    invalid[0].args.out_dt = .float32;
+    try testing.expectError(error.TensorShape, decodeBatch(&sc, q, &invalid));
+    invalid[0] = slots[0];
+    invalid[0].args.groups = 0;
+    try testing.expectError(error.TensorShape, decodeBatch(&sc, q, &invalid));
+    for ([_]usize{ 4, 5, 8 }) |count| {
+        const rows = count * 8;
+        const batch = slots[8 - count ..];
+        var ref = sc_mod.none;
+        for (batch) |slot| {
+            const dst: SpanDst = .{ .into = ref, .first = slot.first, .rows = rows };
+            ref = if (count == 5 and slot.first == 32) try attnDecodeSpan(&sc, slot.args, dst) else try attnDecodeSpanSplit(&sc, slot.args, 2, dst);
+        }
+        const got = try decodeBatch(&sc, try sc.slice(q, 0, 0, rows), batch);
+        const expected = try sc_mod.hostF32(try sc.astype(ref, .float32));
+        const actual = try sc_mod.hostF32(try sc.astype(got, .float32));
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected), std.mem.sliceAsBytes(actual));
+        for (actual) |v| try testing.expect(std.math.isFinite(v));
+    }
 }
