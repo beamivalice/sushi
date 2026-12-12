@@ -1965,8 +1965,8 @@ pub const MOE_GEMM_I8_BN64_SOURCE: [:0]const u8 =
     \\const uint last_row = uint(x_shape[0]) - 1u;
     \\const uint dec_pair = sg >> 1u;
     \\const uint dec_k = sg & 1u;
-    \\const uint dec_slot = dec_pair * 4u + dec_k * 2u;
-    \\threadgroup uint bT_tg[2][4][8][2][32];
+    \\// Each producer owns slots 2*sg and 2*sg+1. Keep both uint2 fragments in NAX order.
+    \\threadgroup uint4 bT_tg[2][4][4][32];
     \\constexpr auto desc_mul = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
     \\constexpr auto desc_acc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     \\matmul2d<desc_mul, execution_simdgroup> op_mul;
@@ -2027,10 +2027,7 @@ pub const MOE_GEMM_I8_BN64_SOURCE: [:0]const u8 =
     \\    const uint2 t0 = nax_wfrag_i8_k<N>(wp, lane, inv_sw_h);
     \\    const uint2 t1 = nax_wfrag_i8_k<N>(wp + PACKED_W, lane, inv_sw_h);
     \\    wp += 4u * PACKED_W;
-    \\    bT_tg[0][sub][dec_slot][0][lane] = t0.x;
-    \\    bT_tg[0][sub][dec_slot][1][lane] = t0.y;
-    \\    bT_tg[0][sub][dec_slot + 1u][0][lane] = t1.x;
-    \\    bT_tg[0][sub][dec_slot + 1u][1][lane] = t1.y;
+    \\    bT_tg[0][sub][sg][lane] = uint4(t0, t1);
     \\  }
     \\  threadgroup_barrier(mem_flags::mem_threadgroup);
     \\  for (uint kb = 0u; kb < KB; kb++) {
@@ -2050,16 +2047,16 @@ pub const MOE_GEMM_I8_BN64_SOURCE: [:0]const u8 =
     \\        ap[1] = *(const device uint *)(x1 + k_off);
     \\        ap[2] = *(const device uint *)(x0 + k_off + 16u);
     \\        ap[3] = *(const device uint *)(x1 + k_off + 16u);
-    \\        bp[0] = bT_tg[buf][sub][0][0][lane]; bp[1] = bT_tg[buf][sub][0][1][lane];
-    \\        bp[2] = bT_tg[buf][sub][1][0][lane]; bp[3] = bT_tg[buf][sub][1][1][lane];
-    \\        bp[4] = bT_tg[buf][sub][2][0][lane]; bp[5] = bT_tg[buf][sub][2][1][lane];
-    \\        bp[6] = bT_tg[buf][sub][3][0][lane]; bp[7] = bT_tg[buf][sub][3][1][lane];
+    \\        const uint4 w0 = bT_tg[buf][sub][0][lane];
+    \\        bp[0] = w0.x; bp[1] = w0.y; bp[2] = w0.z; bp[3] = w0.w;
+    \\        const uint4 w1 = bT_tg[buf][sub][1][lane];
+    \\        bp[4] = w1.x; bp[5] = w1.y; bp[6] = w1.z; bp[7] = w1.w;
     \\        if (sub == 0u) op_mul.run(left, right, cT0);
     \\        else op_acc.run(left, right, cT0);
-    \\        bp[0] = bT_tg[buf][sub][4][0][lane]; bp[1] = bT_tg[buf][sub][4][1][lane];
-    \\        bp[2] = bT_tg[buf][sub][5][0][lane]; bp[3] = bT_tg[buf][sub][5][1][lane];
-    \\        bp[4] = bT_tg[buf][sub][6][0][lane]; bp[5] = bT_tg[buf][sub][6][1][lane];
-    \\        bp[6] = bT_tg[buf][sub][7][0][lane]; bp[7] = bT_tg[buf][sub][7][1][lane];
+    \\        const uint4 w2 = bT_tg[buf][sub][2][lane];
+    \\        bp[0] = w2.x; bp[1] = w2.y; bp[2] = w2.z; bp[3] = w2.w;
+    \\        const uint4 w3 = bT_tg[buf][sub][3][lane];
+    \\        bp[4] = w3.x; bp[5] = w3.y; bp[6] = w3.z; bp[7] = w3.w;
     \\        if (sub == 0u) op_mul.run(left, right, cT1);
     \\        else op_acc.run(left, right, cT1);
     \\      }
@@ -2138,10 +2135,7 @@ pub const MOE_GEMM_I8_BN64_SOURCE: [:0]const u8 =
     \\        const uint2 t0 = nax_wfrag_i8_k<N>(wp, lane, inv_sw_h);
     \\        const uint2 t1 = nax_wfrag_i8_k<N>(wp + PACKED_W, lane, inv_sw_h);
     \\        wp += 4u * PACKED_W;
-    \\        bT_tg[nxt][sub][dec_slot][0][lane] = t0.x;
-    \\        bT_tg[nxt][sub][dec_slot][1][lane] = t0.y;
-    \\        bT_tg[nxt][sub][dec_slot + 1u][0][lane] = t1.x;
-    \\        bT_tg[nxt][sub][dec_slot + 1u][1][lane] = t1.y;
+    \\        bT_tg[nxt][sub][sg][lane] = uint4(t0, t1);
     \\      }
     \\      threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    }
@@ -2150,27 +2144,19 @@ pub const MOE_GEMM_I8_BN64_SOURCE: [:0]const u8 =
     \\    const size_t o0 = (size_t)(row0 + uint(origin.y)) * (size_t)(ODIM);
     \\    const size_t o1 = o0 + 8u * (size_t)(ODIM);
     \\    const uint sg_nlive = nlive - sg_row;
-    \\    const bool l0 = uint(origin.y) < sg_nlive;
-    \\    const bool l1 = uint(origin.y) + 8u < sg_nlive;
-    \\    const uint col0 = output_base + 0u + uint(origin.x);
-    \\    if (col0 < uint(ODIM)) {
-    \\      if (l0) *(device half4 *)(y + o0 + col0) = half4(half(acc0 * sw_f32), half(acc1 * sw_f32), half(acc2 * sw_f32), half(acc3 * sw_f32));
-    \\      if (l1) *(device half4 *)(y + o1 + col0) = half4(half(acc4 * sw_f32), half(acc5 * sw_f32), half(acc6 * sw_f32), half(acc7 * sw_f32));
+    \\    // moe_i8_bn64.serves and the grid guarantee a full 64-column tile.
+    \\    const uint col = output_base + uint(origin.x);
+    \\    if (uint(origin.y) < sg_nlive) {
+    \\      *(device half4 *)(y + o0 + col + 0u) = half4(half(acc0 * sw_f32), half(acc1 * sw_f32), half(acc2 * sw_f32), half(acc3 * sw_f32));
+    \\      *(device half4 *)(y + o0 + col + 16u) = half4(half(acc8 * sw_f32), half(acc9 * sw_f32), half(acc10 * sw_f32), half(acc11 * sw_f32));
+    \\      *(device half4 *)(y + o0 + col + 32u) = half4(half(acc16 * sw_f32), half(acc17 * sw_f32), half(acc18 * sw_f32), half(acc19 * sw_f32));
+    \\      *(device half4 *)(y + o0 + col + 48u) = half4(half(acc24 * sw_f32), half(acc25 * sw_f32), half(acc26 * sw_f32), half(acc27 * sw_f32));
     \\    }
-    \\    const uint col1 = output_base + 16u + uint(origin.x);
-    \\    if (col1 < uint(ODIM)) {
-    \\      if (l0) *(device half4 *)(y + o0 + col1) = half4(half(acc8 * sw_f32), half(acc9 * sw_f32), half(acc10 * sw_f32), half(acc11 * sw_f32));
-    \\      if (l1) *(device half4 *)(y + o1 + col1) = half4(half(acc12 * sw_f32), half(acc13 * sw_f32), half(acc14 * sw_f32), half(acc15 * sw_f32));
-    \\    }
-    \\    const uint col2 = output_base + 32u + uint(origin.x);
-    \\    if (col2 < uint(ODIM)) {
-    \\      if (l0) *(device half4 *)(y + o0 + col2) = half4(half(acc16 * sw_f32), half(acc17 * sw_f32), half(acc18 * sw_f32), half(acc19 * sw_f32));
-    \\      if (l1) *(device half4 *)(y + o1 + col2) = half4(half(acc20 * sw_f32), half(acc21 * sw_f32), half(acc22 * sw_f32), half(acc23 * sw_f32));
-    \\    }
-    \\    const uint col3 = output_base + 48u + uint(origin.x);
-    \\    if (col3 < uint(ODIM)) {
-    \\      if (l0) *(device half4 *)(y + o0 + col3) = half4(half(acc24 * sw_f32), half(acc25 * sw_f32), half(acc26 * sw_f32), half(acc27 * sw_f32));
-    \\      if (l1) *(device half4 *)(y + o1 + col3) = half4(half(acc28 * sw_f32), half(acc29 * sw_f32), half(acc30 * sw_f32), half(acc31 * sw_f32));
+    \\    if (uint(origin.y) + 8u < sg_nlive) {
+    \\      *(device half4 *)(y + o1 + col + 0u) = half4(half(acc4 * sw_f32), half(acc5 * sw_f32), half(acc6 * sw_f32), half(acc7 * sw_f32));
+    \\      *(device half4 *)(y + o1 + col + 16u) = half4(half(acc12 * sw_f32), half(acc13 * sw_f32), half(acc14 * sw_f32), half(acc15 * sw_f32));
+    \\      *(device half4 *)(y + o1 + col + 32u) = half4(half(acc20 * sw_f32), half(acc21 * sw_f32), half(acc22 * sw_f32), half(acc23 * sw_f32));
+    \\      *(device half4 *)(y + o1 + col + 48u) = half4(half(acc28 * sw_f32), half(acc29 * sw_f32), half(acc30 * sw_f32), half(acc31 * sw_f32));
     \\    }
     \\  }
     \\  // The next run fills buffer 0. Only odd KB ends with readers still using it.
