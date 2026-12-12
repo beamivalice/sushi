@@ -15,13 +15,28 @@ extern "c" fn _dyld_get_image_vmaddr_slide(image_index: u32) isize;
 // Mach APIs for `phys_footprint` (`TASK_VM_INFO`) and opt-in arm64 CPU frame-pointer sampling.
 const kern_return_t = c_int;
 const mach_port_t = u32;
-extern "c" fn mach_task_self() mach_port_t;
+extern "c" fn pthread_mach_thread_np(thread: std.c.pthread_t) mach_port_t;
+extern "c" fn pthread_get_stackaddr_np(thread: std.c.pthread_t) usize;
+extern "c" fn pthread_get_stacksize_np(thread: std.c.pthread_t) usize;
+extern "c" fn pthread_cond_timedwait_relative_np(cv: *std.c.pthread_cond_t, mutex: *std.c.pthread_mutex_t, timeout: *const std.c.timespec) c_int;
 extern "c" fn mach_thread_self() mach_port_t;
 extern "c" fn task_info(target_task: mach_port_t, flavor: u32, info_out: *anyopaque, count: *u32) kern_return_t;
 extern "c" fn thread_suspend(target_thread: mach_port_t) kern_return_t;
 extern "c" fn thread_resume(target_thread: mach_port_t) kern_return_t;
 extern "c" fn thread_get_state(target_thread: mach_port_t, flavor: c_int, old_state: *anyopaque, count: *u32) kern_return_t;
 extern "c" fn mach_vm_read_overwrite(target_task: mach_port_t, address: u64, size: u64, data: u64, outsize: *u64) kern_return_t;
+extern "c" fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: c_int) c_int;
+extern "c" fn setpriority(which: c_int, who: u32, prio: c_int) c_int;
+
+const QOS_CLASS_BACKGROUND: u32 = 0x09;
+const PRIO_DARWIN_THREAD: c_int = 3;
+const PRIO_DARWIN_BG: c_int = 0x1000;
+
+fn pinBackgroundQos() void {
+    if (comptime builtin.os.tag != .macos) return;
+    _ = pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
+    _ = setpriority(PRIO_DARWIN_THREAD, 0, PRIO_DARWIN_BG);
+}
 
 const TASK_VM_INFO: u32 = 22;
 const TASK_VM_INFO_COUNT: u32 = 88;
@@ -79,8 +94,20 @@ pub const DispatchInt = struct {
 };
 var fd: c_int = -1;
 var atexit_registered: bool = false;
-var write_buf: [262144]u8 = undefined;
-var write_len: usize = 0;
+const BUF_CAP: usize = 262144;
+var buf_a: [BUF_CAP]u8 = undefined;
+var buf_b: [BUF_CAP]u8 = undefined;
+var active_buf: *[BUF_CAP]u8 = &buf_a;
+var active_len: usize = 0;
+var drain_buf: *[BUF_CAP]u8 = &buf_b;
+var drain_len: usize = 0;
+var writer_thread: ?std.Thread = null;
+// Producers retain mu across drain waits. The writer only needs drain_mu,
+// so no other producer can refill active_buf during a flush or shutdown.
+var drain_mu: std.c.pthread_mutex_t = .{};
+var writer_stop: bool = false;
+var flush_cv: std.c.pthread_cond_t = .{};
+var drained_cv: std.c.pthread_cond_t = .{};
 var dropped_records: std.atomic.Value(u64) = .init(0);
 
 /// Fast-path check: single acquire load once initialized.
@@ -161,7 +188,11 @@ fn initFromEnv() bool {
         return false;
     }
     fd = opened;
-    write_len = 0;
+    active_buf = &buf_a;
+    drain_buf = &buf_b;
+    active_len = 0;
+    drain_len = 0;
+    startWriterLocked();
     if (!atexit_registered) {
         _ = atexit(&flushAtExit);
         atexit_registered = true;
@@ -170,9 +201,48 @@ fn initFromEnv() bool {
     return true;
 }
 
+fn startWriterLocked() void {
+    if (writer_thread != null) return;
+    writer_stop = false;
+    writer_thread = std.Thread.spawn(.{}, writerLoop, .{}) catch null;
+}
+
+fn writerLoop() void {
+    pinBackgroundQos();
+    _ = std.c.pthread_mutex_lock(&drain_mu);
+    defer _ = std.c.pthread_mutex_unlock(&drain_mu);
+    while (true) {
+        while (drain_len == 0 and !writer_stop) {
+            _ = std.c.pthread_cond_wait(&flush_cv, &drain_mu);
+        }
+        if (drain_len == 0) return;
+        const bytes = drain_buf[0..drain_len];
+        _ = std.c.pthread_mutex_unlock(&drain_mu);
+
+        // A nonzero drain_len reserves this buffer until the write completes.
+        if (!writeAllFd(fd, bytes)) _ = dropped_records.fetchAdd(1, .monotonic);
+
+        _ = std.c.pthread_mutex_lock(&drain_mu);
+        drain_len = 0;
+        _ = std.c.pthread_cond_signal(&drained_cv);
+    }
+}
+
+fn stopWriterAndFlush() void {
+    _ = std.c.pthread_mutex_lock(&mu);
+    defer _ = std.c.pthread_mutex_unlock(&mu);
+    flushLocked();
+    _ = std.c.pthread_mutex_lock(&drain_mu);
+    writer_stop = true;
+    _ = std.c.pthread_cond_signal(&flush_cv);
+    _ = std.c.pthread_mutex_unlock(&drain_mu);
+    if (writer_thread) |t| t.join();
+    writer_thread = null;
+}
+
 fn flushAtExit() callconv(.c) void {
-    stopCpuSampler();
-    flush();
+    stopSampler(true);
+    stopWriterAndFlush();
 }
 
 fn writeAllFd(dst_fd: c_int, data: []const u8) bool {
@@ -180,7 +250,7 @@ fn writeAllFd(dst_fd: c_int, data: []const u8) bool {
     while (off < data.len) {
         const n = std.c.write(dst_fd, data[off..].ptr, data.len - off);
         if (n < 0) {
-            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+            if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
             return false;
         }
         if (n == 0) return false;
@@ -189,12 +259,33 @@ fn writeAllFd(dst_fd: c_int, data: []const u8) bool {
     return true;
 }
 
-fn flushLocked() void {
-    if (fd < 0 or write_len == 0) return;
-    if (!writeAllFd(fd, write_buf[0..write_len])) {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+fn waitForDrainLocked() void {
+    while (drain_len != 0) {
+        _ = std.c.pthread_cond_wait(&drained_cv, &drain_mu);
     }
-    write_len = 0;
+}
+
+/// Caller holds mu. Only one producer can wait on drained_cv at a time.
+fn drainLocked(sync: bool) void {
+    if (writer_thread == null) {
+        if (fd >= 0 and active_len != 0 and !writeAllFd(fd, active_buf[0..active_len]))
+            _ = dropped_records.fetchAdd(1, .monotonic);
+        active_len = 0;
+        return;
+    }
+    _ = std.c.pthread_mutex_lock(&drain_mu);
+    defer _ = std.c.pthread_mutex_unlock(&drain_mu);
+    waitForDrainLocked();
+    if (active_len == 0) return;
+    std.mem.swap(*[BUF_CAP]u8, &active_buf, &drain_buf);
+    drain_len = active_len;
+    active_len = 0;
+    _ = std.c.pthread_cond_signal(&flush_cv);
+    if (sync) waitForDrainLocked();
+}
+
+fn flushLocked() void {
+    drainLocked(true);
 }
 
 /// Number of dropped records/flushes due to buffer overflow or I/O errors since process/test start.
@@ -205,6 +296,9 @@ pub fn droppedCount() u64 {
 /// Flush any buffered JSONL records to disk. Safe to call when disabled.
 pub fn flush() void {
     if (state.load(.acquire) != 2) return;
+    _ = std.c.pthread_mutex_lock(&sample_mu);
+    flushSamplesLocked();
+    _ = std.c.pthread_mutex_unlock(&sample_mu);
     _ = std.c.pthread_mutex_lock(&mu);
     defer _ = std.c.pthread_mutex_unlock(&mu);
     flushLocked();
@@ -216,16 +310,17 @@ pub fn appendBatch(chunk: []const u8) void {
     _ = std.c.pthread_mutex_lock(&mu);
     defer _ = std.c.pthread_mutex_unlock(&mu);
     if (fd < 0) return;
-    if (chunk.len > write_buf.len) {
+    // After teardown no future flush is guaranteed.
+    if (writer_stop or chunk.len > BUF_CAP) {
         flushLocked();
         if (!writeAllFd(fd, chunk)) {
             _ = dropped_records.fetchAdd(1, .monotonic);
         }
         return;
     }
-    if (write_len + chunk.len > write_buf.len) flushLocked();
-    @memcpy(write_buf[write_len..][0..chunk.len], chunk);
-    write_len += chunk.len;
+    if (active_len + chunk.len > BUF_CAP) drainLocked(false);
+    @memcpy(active_buf[active_len..][0..chunk.len], chunk);
+    active_len += chunk.len;
 }
 
 fn appendLine(line: []const u8) void {
@@ -635,7 +730,7 @@ pub fn processPhysFootprint() u64 {
     };
     var info: TaskVmInfo = std.mem.zeroes(TaskVmInfo);
     var count: u32 = TASK_VM_INFO_COUNT;
-    if (task_info(mach_task_self(), TASK_VM_INFO, &info, &count) != 0) return 0;
+    if (task_info(std.c.mach_task_self(), TASK_VM_INFO, &info, &count) != 0) return 0;
     return info.phys_footprint;
 }
 
@@ -674,10 +769,18 @@ pub fn recordMemSnapshot(tag: []const u8, metal_alloc: u64, ledger_committed: u6
 // ── Opt-in in-process arm64 Mach CPU stack sampler (`SUSHI_TIMELINE_CPU_SAMPLE_US`) ──
 
 var cpu_sampler_mu: std.c.pthread_mutex_t = .{};
-var cpu_sampler_stop: std.atomic.Value(bool) = .init(false);
+var sampler_exiting = false;
+var sample_mu: std.c.pthread_mutex_t = .{};
+var sample_cv: std.c.pthread_cond_t = .{};
+var sampler_stop = false;
+var batch_buf: [16384]u8 = undefined;
+var batch_len: usize = 0;
 var cpu_sampler_thread: ?std.Thread = null;
 var cpu_sampler_target: mach_port_t = 0;
-var cpu_sampler_interval_us: u64 = 0;
+fn flushSamplesLocked() void {
+    appendBatch(batch_buf[0..batch_len]);
+    batch_len = 0;
+}
 
 fn parseCpuSampleUs() u64 {
     const raw = std.c.getenv("SUSHI_TIMELINE_CPU_SAMPLE_US") orelse return 0;
@@ -695,28 +798,71 @@ pub fn registerMainThread() void {
     if (!enabled()) return;
     const us = parseCpuSampleUs();
     if (us == 0) return;
+    registerSampler(us);
+}
 
+fn registerSampler(us: u64) void {
     _ = std.c.pthread_mutex_lock(&cpu_sampler_mu);
     defer _ = std.c.pthread_mutex_unlock(&cpu_sampler_mu);
-    cpu_sampler_target = mach_thread_self();
-    cpu_sampler_interval_us = us;
-    if (cpu_sampler_thread == null) {
-        cpu_sampler_stop.store(false, .release);
-        cpu_sampler_thread = std.Thread.spawn(.{}, cpuSamplerLoop, .{}) catch null;
-    }
+    if (sampler_exiting) return;
+    const self = std.c.pthread_self();
+    if (cpu_sampler_thread != null and cpu_sampler_target == pthread_mach_thread_np(self)) return;
+    joinSamplerLocked();
+    const top = pthread_get_stackaddr_np(self);
+    const bottom = top -| pthread_get_stacksize_np(self);
+    const target = mach_thread_self();
+    sampler_stop = false;
+    cpu_sampler_thread = std.Thread.spawn(.{}, cpuSamplerLoop, .{ target, us, bottom, top }) catch {
+        _ = std.c.mach_port_deallocate(std.c.mach_task_self(), target);
+        return;
+    };
+    cpu_sampler_target = target;
+}
+
+fn joinSamplerLocked() void {
+    const th = cpu_sampler_thread orelse return;
+    _ = std.c.pthread_mutex_lock(&sample_mu);
+    sampler_stop = true;
+    _ = std.c.pthread_cond_signal(&sample_cv);
+    _ = std.c.pthread_mutex_unlock(&sample_mu);
+    th.join();
+    _ = std.c.mach_port_deallocate(std.c.mach_task_self(), cpu_sampler_target);
+    cpu_sampler_thread = null;
+    cpu_sampler_target = 0;
+}
+
+fn stopSampler(exiting: bool) void {
+    if (comptime builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return;
+    _ = std.c.pthread_mutex_lock(&cpu_sampler_mu);
+    defer _ = std.c.pthread_mutex_unlock(&cpu_sampler_mu);
+    if (exiting) sampler_exiting = true;
+    joinSamplerLocked();
 }
 
 pub fn stopCpuSampler() void {
-    if (comptime builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return;
-    cpu_sampler_stop.store(true, .release);
-    _ = std.c.pthread_mutex_lock(&cpu_sampler_mu);
-    const th = cpu_sampler_thread;
-    cpu_sampler_thread = null;
-    _ = std.c.pthread_mutex_unlock(&cpu_sampler_mu);
-    if (th) |t| t.join();
+    stopSampler(false);
 }
 
-fn cpuSamplerLoop() void {
+/// Walk an arm64 frame-pointer chain directly from a pre-captured stack snapshot buffer
+/// (zero kernel syscalls; called strictly AFTER `thread_resume(target)`).
+fn walkSnapshotFrames(base_fp: u64, snap: []const u8, pcs: *[16]u64, n_pcs: *usize) void {
+    var fp = base_fp;
+    while (n_pcs.* < pcs.len and fp >= base_fp and (fp & 7) == 0) {
+        const off = fp - base_fp;
+        if (off > snap.len or snap.len - off < 16) break;
+        const next_fp = std.mem.readInt(u64, snap[off..][0..8], .little);
+        const ret_pc = std.mem.readInt(u64, snap[off + 8 ..][0..8], .little) & 0x0000_FFFF_FFFF_FFFF; // strip arm64e PAC bits
+        if (ret_pc == 0) break;
+        pcs[n_pcs.*] = ret_pc;
+        n_pcs.* += 1;
+        if (next_fp <= fp) break;
+        fp = next_fp;
+    }
+}
+
+fn cpuSamplerLoop(target: mach_port_t, us: u64, bottom: usize, top: usize) void {
+    pinBackgroundQos();
+
     const ArmThreadState64 = extern struct {
         x: [29]u64,
         fp: u64,
@@ -726,52 +872,55 @@ fn cpuSamplerLoop() void {
         cpsr: u32,
         pad: u32,
     };
-    const task = mach_task_self();
+    const task = std.c.mach_task_self();
     const slide_raw = _dyld_get_image_vmaddr_slide(0);
     const slide: u64 = @bitCast(slide_raw);
-    const interval_ns: u64 = cpu_sampler_interval_us * std.time.ns_per_us;
     const nap: std.c.timespec = .{
-        .sec = @intCast(interval_ns / std.time.ns_per_s),
-        .nsec = @intCast(interval_ns % std.time.ns_per_s),
+        .sec = @intCast(us / std.time.us_per_s),
+        .nsec = @intCast((us % std.time.us_per_s) * std.time.ns_per_us),
     };
-    var line_buf: [768]u8 = undefined;
+    var stack_snap: [32768]u8 = undefined;
+    var last_flush_ns: u64 = nowNs();
 
-    while (!cpu_sampler_stop.load(.acquire)) {
-        _ = std.c.nanosleep(&nap, null);
-        if (cpu_sampler_stop.load(.acquire) or !enabled()) break;
-        const target = cpu_sampler_target;
-        if (target == 0) continue;
+    _ = std.c.pthread_mutex_lock(&sample_mu);
+    defer _ = std.c.pthread_mutex_unlock(&sample_mu);
+    defer flushSamplesLocked();
+    while (!sampler_stop) {
+        _ = pthread_cond_timedwait_relative_np(&sample_cv, &sample_mu, &nap);
+        if (sampler_stop) break;
 
-        if (thread_suspend(target) != 0) continue;
         const ts_ns = nowNs();
+        if (thread_suspend(target) != 0) continue;
         var st: ArmThreadState64 = undefined;
         var st_count: u32 = ARM_THREAD_STATE64_COUNT;
-        const got_state = thread_get_state(target, ARM_THREAD_STATE64, &st, &st_count) == 0;
+        const got_state = thread_get_state(target, ARM_THREAD_STATE64, &st, &st_count) == 0 and st_count == ARM_THREAD_STATE64_COUNT;
 
+        // No locks, allocation or formatting while the target may own libc locks.
+        var snap_len: usize = 0;
+        if (got_state and st.fp >= bottom and st.fp < top and (st.fp & 7) == 0) {
+            const want = @min(stack_snap.len, top - st.fp);
+            var out_sz: u64 = 0;
+            if (want >= 16 and mach_vm_read_overwrite(task, st.fp, want, @intFromPtr(&stack_snap), &out_sz) == 0)
+                snap_len = @min(out_sz, want);
+        }
+        if (thread_resume(target) != 0) {
+            _ = dropped_records.fetchAdd(1, .monotonic);
+            break;
+        }
+
+        if (!got_state) continue;
         var pcs: [16]u64 = undefined;
         var n_pcs: usize = 0;
-        if (got_state) {
-            if (st.pc != 0) {
-                pcs[n_pcs] = st.pc;
-                n_pcs += 1;
-            }
-            var fp = st.fp;
-            while (n_pcs < pcs.len and fp >= 0x1000 and (fp & 7) == 0) {
-                var frame: [2]u64 = .{ 0, 0 };
-                var out_sz: u64 = 0;
-                if (mach_vm_read_overwrite(task, fp, @sizeOf([2]u64), @intFromPtr(&frame), &out_sz) != 0 or out_sz != @sizeOf([2]u64)) break;
-                const next_fp = frame[0];
-                const ret_pc = frame[1] & 0x0000_FFFF_FFFF_FFFF; // strip PAC bits on arm64e
-                if (ret_pc == 0) break;
-                pcs[n_pcs] = ret_pc;
-                n_pcs += 1;
-                if (next_fp <= fp) break;
-                fp = next_fp;
-            }
+        if (st.pc != 0) {
+            pcs[n_pcs] = st.pc & 0x0000_FFFF_FFFF_FFFF;
+            n_pcs += 1;
         }
-        _ = thread_resume(target);
+        if (snap_len >= 16) {
+            walkSnapshotFrames(st.fp, stack_snap[0..snap_len], &pcs, &n_pcs);
+        }
 
         if (n_pcs == 0) continue;
+        var line_buf: [768]u8 = undefined;
         var pos: usize = 0;
         appendFmt(
             &line_buf,
@@ -784,12 +933,24 @@ fn cpuSamplerLoop() void {
             appendFmt(&line_buf, &pos, "{d}", .{pc}) catch break;
         }
         appendFmt(&line_buf, &pos, "]}}}}\n", .{}) catch continue;
-        appendLine(line_buf[0..pos]);
+
+        // Batch formatted samples locally and flush every ~12 KiB or 50 ms (~50x fewer mutex locks).
+        if (batch_len + pos > batch_buf.len) {
+            flushSamplesLocked();
+            last_flush_ns = ts_ns;
+        }
+        @memcpy(batch_buf[batch_len..][0..pos], line_buf[0..pos]);
+        batch_len += pos;
+        if (batch_len >= 12288 or ts_ns -| last_flush_ns >= 50 * std.time.ns_per_ms) {
+            flushSamplesLocked();
+            last_flush_ns = ts_ns;
+        }
     }
 }
 
 /// Test-only helper to direct timeline output to an explicit file path and reset cleanly.
 pub fn openPathForTest(path_z: [*:0]const u8) !void {
+    stopWriterAndFlush();
     _ = std.c.pthread_mutex_lock(&mu);
     defer _ = std.c.pthread_mutex_unlock(&mu);
     if (fd >= 0) {
@@ -804,12 +965,17 @@ pub fn openPathForTest(path_z: [*:0]const u8) !void {
     }, @as(std.c.mode_t, 0o600));
     if (opened < 0) return error.OpenFailed;
     fd = opened;
-    write_len = 0;
+    active_buf = &buf_a;
+    drain_buf = &buf_b;
+    active_len = 0;
+    drain_len = 0;
+    writer_stop = false;
     dropped_records.store(0, .release);
     state.store(2, .release);
 }
 
 pub fn closeForTest() void {
+    stopWriterAndFlush();
     _ = std.c.pthread_mutex_lock(&mu);
     defer _ = std.c.pthread_mutex_unlock(&mu);
     if (fd >= 0) {
@@ -901,4 +1067,90 @@ test "timeline_trace emits valid sushi.timeline.v1 JSONL across gpu, cpu, and ss
     try t.expect(std.mem.indexOf(u8, data, "\"event\":\"gpu.wait_slab\"") != null);
     try t.expect(std.mem.indexOf(u8, data, "\"event\":\"cpu.verify_build\"") != null);
     try t.expect(std.mem.indexOf(u8, data, "\"event\":\"cpu.engram_wait\"") != null);
+}
+
+test "timeline_trace async E-core double-buffered writer drains multi-buffer bursts cleanly without drops" {
+    const t = std.testing;
+    var tmp_dir = t.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    var path_buf: [512]u8 = undefined;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir_path = try tmp_dir.dir.realPathFileAlloc(io, ".", t.allocator);
+    defer t.allocator.free(dir_path);
+    const slice = try std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "{s}/async.jsonl", .{dir_path});
+    path_buf[slice.len] = 0;
+    const full: [*:0]const u8 = path_buf[0..slice.len :0];
+
+    try openPathForTest(full);
+    defer closeForTest();
+    // Explicitly activate the async E-core writer thread and push > 2.5x BUF_CAP (640 KiB)
+    _ = std.c.pthread_mutex_lock(&mu);
+    startWriterLocked();
+    _ = std.c.pthread_mutex_unlock(&mu);
+
+    try t.expect(writer_thread != null);
+    const line = "{\"v\":1,\"ts_ns\":1000,\"dur_ns\":10,\"lane\":\"cpu\",\"event\":\"cpu.ping\",\"tid\":\"main\",\"layer\":-1,\"bytes\":0}\n";
+    const reps: usize = 7000; // ~700 KiB -> forces multiple buffer swaps across active_buf/drain_buf
+    for (0..reps) |_| appendBatch(line);
+    flush();
+
+    try t.expectEqual(@as(u64, 0), droppedCount());
+    const data = try tmp_dir.dir.readFileAlloc(io, "async.jsonl", t.allocator, .limited(2 * 1024 * 1024));
+    defer t.allocator.free(data);
+    try t.expectEqual(reps * line.len, data.len);
+
+    const big = try t.allocator.alloc(u8, BUF_CAP + 1);
+    defer t.allocator.free(big);
+    @memset(big, 'x');
+    big[big.len - 1] = '\n';
+    appendBatch(line);
+    appendBatch(big);
+    appendBatch("tail\n");
+    stopWriterAndFlush();
+    // Earlier atexit handlers can still log after our writer has joined.
+    appendBatch("late\n");
+    const all = try tmp_dir.dir.readFileAlloc(io, "async.jsonl", t.allocator, .limited(2 * 1024 * 1024));
+    defer t.allocator.free(all);
+    try t.expectEqualSlices(u8, line, all[data.len..][0..line.len]);
+    try t.expectEqualSlices(u8, big, all[data.len + line.len ..][0..big.len]);
+    try t.expectEqualStrings("tail\nlate\n", all[data.len + line.len + big.len ..]);
+}
+
+test "timeline_trace walkSnapshotFrames unwinds arm64 frames from snapshot and strips PAC bits" {
+    const t = std.testing;
+    var snap: [128]u8 = @splat(0);
+    const base_fp: u64 = 0x1_0000_0000;
+    // Frame 0 at off 0 -> next_fp = base_fp + 32, ret_pc = 0x0012_0001_0000_4000 (with PAC upper bits)
+    std.mem.writeInt(u64, snap[0..8], base_fp + 32, .little);
+    std.mem.writeInt(u64, snap[8..16], 0x0012_0001_0000_4000, .little);
+    // Frame 1 at off 32 -> next_fp = base_fp + 64, ret_pc = 0x0001_0000_8000
+    std.mem.writeInt(u64, snap[32..40], base_fp + 64, .little);
+    std.mem.writeInt(u64, snap[40..48], 0x0001_0000_8000, .little);
+    // Frame 2 at off 64 -> next_fp = 0, ret_pc = 0 (terminates cleanly)
+
+    var pcs: [16]u64 = undefined;
+    var n_pcs: usize = 0;
+    walkSnapshotFrames(base_fp, &snap, &pcs, &n_pcs);
+    try t.expectEqual(@as(usize, 2), n_pcs);
+    try t.expectEqual(@as(u64, 0x0001_0000_4000), pcs[0]);
+    try t.expectEqual(@as(u64, 0x0001_0000_8000), pcs[1]);
+}
+
+test "timeline_trace repeated sampler registration balances Mach send rights" {
+    if (comptime builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return;
+    const Mach = struct {
+        extern "c" fn mach_port_get_refs(task: u32, name: u32, right: u32, refs: *u32) c_int;
+    };
+    const task = std.c.mach_task_self();
+    const port = mach_thread_self();
+    defer _ = std.c.mach_port_deallocate(task, port);
+    var before: u32 = undefined;
+    var after: u32 = undefined;
+    try std.testing.expectEqual(0, Mach.mach_port_get_refs(task, port, 0, &before));
+    registerSampler(1000);
+    registerSampler(1000);
+    stopCpuSampler();
+    try std.testing.expectEqual(0, Mach.mach_port_get_refs(task, port, 0, &after));
+    try std.testing.expectEqual(before, after);
 }
