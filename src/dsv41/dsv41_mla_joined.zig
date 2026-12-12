@@ -8,19 +8,9 @@
 //!   CoW/alias/dependency tracking (chunked ceil(n/8) for n>8, so B=32/64 slots stay one booking per
 //!   8-ring chunk with full upfront validation).
 //!
-//! Multi-slot sparse DSA decode packing (#1677 Qwen4 analogue): `attnDecodeSpan` already batches
-//! every joined segment into ONE launch per segment into a shared disjoint output (no per-slot
-//! concat), and `effectiveSplits` caps split-K at high concurrency, so B=32/64 joined slots ride
-//! the same single dispatch per segment/layer. The remaining per-slot cost is the per-segment
-//! sparse top-k *gather* of compressed KV (`compressedPicks` in `dsv41_mla.zig`): each slot still
-//! scans its own indexer scores. Exact next steps to pack that gather like #1677: (1) hoist the
-//! indexer Q/weight projections across slots (already done in `attentionRowsJoined` via `idx_all`
-//! when `L <= JOINED_NARROW_ROWS`); (2) add a batched top-k kernel taking `[slots, nc]` scores +
-//! per-slot `clen` and emitting one packed `[slots*K]` picks tensor + offsets, replacing the
-//! per-slot `indexTopk` loop; (3) feed that packed tensor to a span kernel with a per-row
-//! `comp_base` meta (packed FP4 code/scale stride differs per slot only by `nc`, so a single
-//! `slot_stride` meta suffices when stores are slot-major). Until (2) lands, B=17..64 correctness
-//! rides the existing per-segment span path unchanged.
+//! Unpacked split-K NAX joins two to four segments with a common partition
+//! into one split and one merge. The indexer still produces per-slot picks.
+//! Larger batches and other attention modes use per-segment spans.
 //!
 //! Leaf helper below `dsv41_mla.zig`: imports only `dsv41_kernels.zig`, `dsv41_qat.zig`,
 //! `dsv41_scope.zig`, `metal_def.zig`, `nax_gate.zig`, and `mlx.zig`.
@@ -80,6 +70,21 @@ pub const ATTN_MERGE_SPAN_SOURCE: [:0]const u8 = replaceExact(
     "*(device metal::vec<OT, 2>*)(out + dsv41_head_at(i, h, H, meta[1], OG) * D + c0) = metal::vec<OT, 2>(OT(v0), OT(v1));",
     "*(device metal::vec<OT, 2>*)(out + dsv41_head_at(meta[7] + i, h, H, meta[1], OG) * D + c0) = metal::vec<OT, 2>(OT(v0), OT(v1));",
 );
+
+// Q and all three partials use the joined row l. Only the pick list is
+// indexed by the slot-local row. Each cache is a separate buffer binding.
+pub const ATTN_SPLIT_NAX_MS4_SOURCE = replaceExact(replaceExact(kernels.ATTN_SPLIT_NAX_SOURCE, "const int p0 = meta[0],",
+    \\const auto meta = rows + l * 9;
+    \\const int stream = meta[7];
+    \\const auto ring = stream == 0 ? ring0 : stream == 1 ? ring1 : stream == 2 ? ring2 : ring3;
+    \\const auto comp = stream == 0 ? comp0 : stream == 1 ? comp1 : stream == 2 ? comp2 : comp3;
+    \\const auto topk = stream == 0 ? topk0 : stream == 1 ? topk1 : stream == 2 ? topk2 : topk3;
+    \\const int p0 = meta[0] - l,
+), "topk[size_t(l)", "topk[size_t(meta[8])");
+
+pub fn mergeMs4Source(comptime source: [:0]const u8) [:0]const u8 {
+    return replaceExact(replaceExact(source, "meta[0] + i", "meta[i * 9]"), "meta[7] + i", "i");
+}
 
 pub const ATTN_DEC_NAX_SPAN_SOURCE: [:0]const u8 = replaceExact(
     kernels.ATTN_DEC_NAX_SOURCE,
@@ -589,12 +594,14 @@ pub const KV_ROW_RING_IP_BATCH_SOURCE: [:0]const u8 = replaceExact(kernels.KV_RO
 var attn_split_def = Def{ .name = "dsv41_attn_split", .ins = &.{ "q", "ring", "comp", "topk", "sink", "meta", "scal" }, .outs = &.{ "pacc", "pm", "pl" }, .source = kernels.ATTN_SPLIT_SOURCE };
 var attn_split_packed_def = Def{ .name = "dsv41_attn_split_packed", .ins = &.{ "q", "ring", "ccodes", "cscales", "topk", "sink", "meta", "scal" }, .outs = &.{ "pacc", "pm", "pl" }, .source = kernels.ATTN_SPLIT_PACKED_SOURCE, .header = qat_mod.PACK_HEADER };
 var attn_split_nax_def = Def{ .name = "dsv41_attn_split_nax", .ins = &.{ "q", "ring", "comp", "topk", "meta", "scal" }, .outs = &.{ "pacc", "pm", "pl" }, .source = kernels.ATTN_SPLIT_NAX_SOURCE, .header = kernels.ATTN_NAX_HEADER };
+var attn_split_nax_ms4_def = Def{ .name = "dsv41_attn_split_nax_ms4", .ins = &.{ "q", "ring0", "comp0", "topk0", "ring1", "comp1", "topk1", "ring2", "comp2", "topk2", "ring3", "comp3", "topk3", "rows", "scal" }, .outs = &.{ "pacc", "pm", "pl" }, .source = ATTN_SPLIT_NAX_MS4_SOURCE, .header = kernels.ATTN_NAX_HEADER };
 var attn_split_nax_packed_def = Def{ .name = "dsv41_attn_split_nax_packed", .ins = &.{ "q", "ring", "ccodes", "cscales", "topk", "meta", "scal" }, .outs = &.{ "pacc", "pm", "pl" }, .source = kernels.ATTN_SPLIT_NAX_PACKED_SOURCE, .header = kernels.ATTN_NAX_HEADER ++ "\n" ++ kernels.ATTN_NAX_FP4_PACK_HEADER };
 
 // Strided-destination output defs registered in `src/dsv41/metallib.zig`.
 var attn_dec_span_def = Def{ .name = "dsv41_attn_decode_span", .ins = &.{ "q", "ring", "comp", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_DEC_SPAN_SOURCE, .header = kernels.HEADS_HEADER };
 var attn_dec_packed_span_def = Def{ .name = "dsv41_attn_decode_packed_span", .ins = &.{ "q", "ring", "ccodes", "cscales", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_DEC_PACKED_SPAN_SOURCE, .header = kernels.HEADS_HEADER ++ "\n" ++ qat_mod.PACK_HEADER };
 var attn_merge_span_def = Def{ .name = "dsv41_attn_merge_span", .ins = &.{ "pacc", "pm", "pl", "sink", "meta", "freqs" }, .outs = &.{"out"}, .source = ATTN_MERGE_SPAN_SOURCE, .header = kernels.HEADS_HEADER };
+var attn_merge_span_ms4_def = Def{ .name = "dsv41_attn_merge_span_ms4", .ins = &.{ "pacc", "pm", "pl", "sink", "meta", "freqs" }, .outs = &.{"out"}, .source = mergeMs4Source(ATTN_MERGE_SPAN_SOURCE), .header = kernels.HEADS_HEADER };
 var attn_dec_nax_span_def = Def{ .name = "dsv41_attn_dec_nax_span", .ins = &.{ "q", "ring", "comp", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_DEC_NAX_SPAN_SOURCE, .header = kernels.ATTN_DEC_NAX_EPI_HEADER };
 var attn_dec_nax_packed_span_def = Def{ .name = "dsv41_attn_dec_nax_packed_span", .ins = &.{ "q", "ring", "ccodes", "cscales", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_DEC_NAX_PACKED_SPAN_SOURCE, .header = kernels.ATTN_DEC_NAX_EPI_HEADER ++ "\n" ++ kernels.ATTN_NAX_FP4_PACK_HEADER };
 var attn_dec_nax_span_mq_def = Def{ .name = "dsv41_attn_dec_nax_span_mq", .ins = &.{ "q", "ring", "comp", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_DEC_NAX_SPAN_MQ_SOURCE, .header = kernels.ATTN_DEC_NAX_EPI_HEADER };
@@ -679,6 +686,95 @@ pub fn effectiveSplits(k_len: usize, total_rows: usize, heads: usize, use_nax: b
 fn rowSplits(a: kernels.DecodeArgs, K: usize, r: usize, total_rows: usize, heads: usize, use_nax: bool) usize {
     const k_len = a.window + if (a.ratio > 0) @min(K, (a.p0 + r + 1) / a.ratio) else K;
     return effectiveSplits(k_len, total_rows, heads, use_nax);
+}
+
+pub const SpanSlot = struct { args: kernels.DecodeArgs, first: usize };
+pub const max_batch_rows = 4 * SOLO_SPLIT_ROWS_MAX;
+
+/// Same layer, disjoint views of q. Preserve the original partition (and thus
+/// reduction order) by falling back if any row needs a different split count.
+pub fn decodeBatch(sc: *Scope, q: A, slots: []const SpanSlot) !A {
+    const L = dim(q, 0);
+    const H = dim(q, 1);
+    if (slots.len < 2 or slots.len > 4 or L > max_batch_rows) return error.TensorShape;
+    var covered: usize = 0;
+    for (slots) |slot| {
+        const n = dim(slot.args.q, 0);
+        if (n == 0 or slot.first > L or n > L - slot.first) return error.TensorShape;
+        for (slot.first..slot.first + n) |r| {
+            const bit = @as(usize, 1) << @intCast(r);
+            if (covered & bit != 0) return error.TensorShape;
+            covered |= bit;
+        }
+    }
+    if (covered != (@as(usize, 1) << @intCast(L)) - 1) return error.TensorShape;
+    var splits: usize = 0;
+    const compatible = blk: {
+        for (slots) |slot| {
+            const a = slot.args;
+            if (a.comp_scales.ctx != null or mlx.mlx_array_dtype(a.ring) != .bfloat16) break :blk false;
+            const K = if (a.topk.ctx != null) dim(a.topk, 1) else 0;
+            for (0..dim(a.q, 0)) |r| {
+                const s = rowSplits(a, K, r, L, H, true);
+                if (s == 1 or (splits != 0 and s != splits)) break :blk false;
+                splits = s;
+            }
+        }
+        break :blk true;
+    };
+    if (compatible) return launchBatch(sc, q, slots, splits);
+    var into = sc_mod.none;
+    for (slots) |slot| {
+        into = try attnDecodeSpan(sc, slot.args, .{ .into = into, .first = slot.first, .rows = L });
+    }
+    return into;
+}
+
+fn launchBatch(sc: *Scope, q: A, slots: []const SpanSlot, splits: usize) !A {
+    const L = dim(q, 0);
+    const H = dim(q, 1);
+    const D = dim(q, 2);
+    const a = slots[0].args;
+    const og = a.groups;
+    if (a.rd > D or a.rd % 2 != 0 or (og > 0 and H % og != 0)) return error.TensorShape;
+
+    var rows: [max_batch_rows * 9]i32 = undefined;
+    var inputs: [15]A = undefined;
+    inputs[0] = q;
+    for (slots, 0..) |slot, i| {
+        const b = slot.args;
+        const K = if (b.topk.ctx != null) dim(b.topk, 1) else 0;
+        const nc = if (K > 0) dim(b.comp, 0) else 0;
+        for (0..dim(b.q, 0)) |r| {
+            rows[(slot.first + r) * 9 ..][0..9].* = .{ ci(b.p0 + r), ci(L), ci(K), ci(b.window), ci(dim(b.ring, 0)), ci(nc), ci(b.ratio), ci(i), ci(r) };
+        }
+        inputs[1 + 3 * i] = b.ring;
+        inputs[2 + 3 * i] = if (K == 0) b.ring else if (mlx.mlx_array_dtype(b.comp) == .bfloat16) b.comp else try sc.astype(b.comp, .bfloat16);
+    }
+    const meta = try sc.ints(rows[0 .. L * 9], &.{ ci(L), 9 });
+    for (slots, 0..) |slot, i| {
+        const ids = slot.args.topk;
+        inputs[3 + 3 * i] = if (ids.ctx == null or dim(ids, 1) == 0) meta else if (mlx.mlx_array_dtype(ids) == .int32) ids else try sc.astype(ids, .int32);
+    }
+    for (slots.len..4) |i| @memcpy(inputs[1 + 3 * i ..][0..3], inputs[1..4]);
+    inputs[13] = meta;
+    inputs[14] = try f32Const(sc, &.{a.scale});
+    var parts: [3]A = undefined;
+    try launch(sc, &attn_split_nax_ms4_def, &inputs, &.{
+        .{ .shape = &.{ ci(L), ci(H), ci(splits), ci(D) }, .dt = .float32 },
+        .{ .shape = &.{ ci(L), ci(H), ci(splits) }, .dt = .float32 },
+        .{ .shape = &.{ ci(L), ci(H), ci(splits) }, .dt = .float32 },
+    }, .{ H / 16 * 256, L, splits }, .{ 256, 1, 1 }, &.{
+        .{ .name = "D", .v = ci(D) }, .{ .name = "HB", .v = 16 }, .{ .name = "NSG", .v = 8 }, .{ .name = "KT", .v = 16 },
+    }, &.{.{ .name = "T", .dt = .bfloat16 }}, &parts);
+
+    const shape: [3]c_int = if (og > 0) .{ ci(og), ci(L), ci(H / og * D) } else .{ ci(L), ci(H), ci(D) };
+    const freqs = if (a.rd > 0) a.freqs else try sc.zeros(&.{1}, .float32);
+    var o: [1]A = undefined;
+    try launch(sc, &attn_merge_span_ms4_def, &.{ parts[0], parts[1], parts[2], a.sink, meta, freqs }, &.{.{ .shape = &shape, .dt = a.out_dt }}, .{ D / 2, H, L }, .{ D / 2, 1, 1 }, &.{
+        .{ .name = "D", .v = ci(D) }, .{ .name = "RD", .v = ci(a.rd) }, .{ .name = "QAT", .v = @intFromBool(a.qat_fp8) }, .{ .name = "OG", .v = ci(og) },
+    }, &.{.{ .name = "OT", .dt = a.out_dt }}, &o);
+    return o[0];
 }
 
 /// `kernels.attnDecode` writing directly into rows `[dst.first, dst.first + L)` of a shared
@@ -1202,6 +1298,12 @@ pub fn warmSpanPipelines(gpa: std.mem.Allocator, s: mlx.mlx_stream, spec: WarmSp
     n_ev += 1;
     ev[n_ev] = try attnDecodeSpanSplit(&sc, base_args, 2, dst_solo);
     n_ev += 1;
+    if (spec.attn_nax and kernels.attnDecodeNaxFits(H, D, spec.act, spec.act, false, 0)) {
+        var one = base_args;
+        one.q = try sc.slice(q, 0, 0, 1);
+        ev[n_ev] = try launchBatch(&sc, q, &.{ .{ .args = one, .first = 0 }, .{ .args = one, .first = 1 } }, 2);
+        n_ev += 1;
+    }
     const mq_rows: usize = SOLO_SPLIT_ROWS_MAX + L;
     if (spec.attn_nax and attnDecodeNaxSpanMqFits(L, H, D, mq_rows, 1, spec.act, spec.act, false, 0)) {
         ev[n_ev] = try attnDecodeSpanSplit(&sc, base_args, 1, .{ .into = sc_mod.none, .first = 0, .rows = mq_rows });
@@ -1625,6 +1727,38 @@ test "dsv41_mla_joined: attnDecodeSpan matches per-segment attnDecode + concat b
             try testing.expectEqualSlices(f32, ref_f, got_f);
         }
     }
+
+    if (nax_gate.verifyQmmNaxAvailable()) {
+        // Reverse the bindings independently of the output rows. Use a common
+        // partition with distinct sparse picks and a wrapped window.
+        var slots: [4]SpanSlot = undefined;
+        var solo = sc_mod.none;
+        var first: usize = 0;
+        for (seg_rows, 0..) |n, i| {
+            const args: kernels.DecodeArgs = .{
+                .q = try sc.slice(q_all, 0, first, first + n),
+                .ring = rings[i],
+                .comp = if (i == 0) rings[1] else comps[i],
+                .topk = if (i == 0) try sc.ints(&.{ 4, 8, 13, -1, 5, 20, 35, 1, 2, 6, 9, 21, 0, 7, 11, 16, 18 }, &.{ 1, 17 }) else topks[i],
+                .sink = sink,
+                .p0 = seg_p0s[i],
+                .window = window,
+                .scale = scale,
+                .freqs = freqs,
+                .rd = rd,
+                .qat_fp8 = true,
+                .out_dt = .bfloat16,
+                .groups = og,
+                .nax = true,
+            };
+            slots[3 - i] = .{ .args = args, .first = first };
+            solo = try attnDecodeSpan(&sc, args, .{ .into = solo, .first = first, .rows = total_rows });
+            first += n;
+        }
+        const batch = try decodeBatch(&sc, q_all, &slots);
+        const got = try sc_mod.hostF32(try sc.astype(batch, .float32));
+        try testing.expectEqualSlices(f32, try sc_mod.hostF32(try sc.astype(solo, .float32)), got);
+    }
 }
 
 test "dsv41_mla_joined: kvRowRingBatchInPlace matches per-segment kvRowRingInPlace across n=2,5,8" {
@@ -1767,6 +1901,17 @@ test "dsv41_mla_joined: warmSpanPipelines precompiles single-split, split-K merg
         .groups = 4,
         .nax = spec.attn_nax,
     };
+    if (spec.attn_nax) {
+        var slots: [3]SpanSlot = undefined;
+        for (&slots, 0..) |*slot, i| {
+            var one = args;
+            one.q = try sc.slice(q, 0, i, i + 1);
+            slot.* = .{ .args = one, .first = i };
+        }
+        const batch = try launchBatch(&sc, q, &slots, 8);
+        try sc_mod.evalAll(&.{batch});
+        try testing.expectEqual(after_warm, core.pipelines);
+    }
     const o1 = try attnDecodeSpanSplit(&sc, args, 1, .{ .into = sc_mod.none, .first = 0, .rows = 3 });
     const o2 = try attnDecodeSpanSplit(&sc, args, 2, .{ .into = sc_mod.none, .first = 0, .rows = 3 });
     const o_mq = try attnDecodeSpanSplit(&sc, args, 1, .{ .into = sc_mod.none, .first = 0, .rows = 16 });

@@ -430,6 +430,73 @@ const attn_dec_nax_packed_ins = [_]InputSlot{
     .{ .name = "freqs", .ty = fix(.float32) },
 };
 
+const ms4_ins = [_]InputSlot{
+    .{ .name = "q", .ty = par("T") },
+    .{ .name = "ring0", .ty = par("T") },
+    .{ .name = "comp0", .ty = par("T") },
+    .{ .name = "topk0", .ty = fix(.int32) },
+    .{ .name = "ring1", .ty = par("T") },
+    .{ .name = "comp1", .ty = par("T") },
+    .{ .name = "topk1", .ty = fix(.int32) },
+    .{ .name = "ring2", .ty = par("T") },
+    .{ .name = "comp2", .ty = par("T") },
+    .{ .name = "topk2", .ty = fix(.int32) },
+    .{ .name = "ring3", .ty = par("T") },
+    .{ .name = "comp3", .ty = par("T") },
+    .{ .name = "topk3", .ty = fix(.int32) },
+    .{ .name = "rows", .ty = fix(.int32) },
+    .{ .name = "scal", .ty = fix(.float32) },
+};
+
+fn splitNaxSpec(comptime ms4: bool) KernelSpec {
+    return .{
+        .name = if (ms4) "dsv41_attn_split_nax_ms4" else "dsv41_attn_split_nax",
+        .nax = true,
+        .header = if (custom.is_codegen) k.ATTN_NAX_HEADER else "",
+        .source = if (custom.is_codegen) (if (ms4) mj.ATTN_SPLIT_NAX_MS4_SOURCE else k.ATTN_SPLIT_NAX_SOURCE) else "",
+        .inputs = if (ms4) &ms4_ins else &attn_split_nax_ins,
+        .outputs = &.{
+            .{ .name = "pacc", .ty = fix(.float32) },
+            .{ .name = "pm", .ty = fix(.float32) },
+            .{ .name = "pl", .ty = fix(.float32) },
+        },
+        .params = &.{
+            .{ .name = "D", .kind = .fc_int, .ints = &.{ 256, 512 } },
+            .{ .name = "HB", .kind = .ct_int, .ints = &.{16} },
+            .{ .name = "NSG", .kind = .ct_int, .ints = &.{8} },
+            .{ .name = "KT", .kind = .ct_int, .ints = &.{16} },
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+        },
+        .fc_filter = attnSplitNaxFcFilter,
+    };
+}
+
+fn mergeSpanSpec(comptime ms4: bool) KernelSpec {
+    const src = if (custom.is_codegen) @embedFile("../kernels/dsv41/dsv41_attn_merge_span.metal") else "";
+    return .{
+        .name = if (ms4) "dsv41_attn_merge_span_ms4" else "dsv41_attn_merge_span",
+        .header = if (custom.is_codegen) DSV41_HEADS_FC_HEADER else "",
+        .source = if (ms4 and custom.is_codegen) mj.mergeMs4Source(src) else src,
+        .inputs = &.{
+            .{ .name = "pacc", .ty = fix(.float32) },
+            .{ .name = "pm", .ty = fix(.float32) },
+            .{ .name = "pl", .ty = fix(.float32) },
+            .{ .name = "sink", .ty = par("ST") },
+            .{ .name = "meta", .ty = fix(.int32) },
+            .{ .name = "freqs", .ty = fix(.float32) },
+        },
+        .outputs = &.{.{ .name = "out", .ty = par("OT") }},
+        .params = &.{
+            .{ .name = "OT", .kind = .fc_dtype, .dtypes = &bf_f32 },
+            .{ .name = "ST", .kind = .fc_io_dtype, .dtypes = &bf_f32 },
+            .{ .name = "D", .kind = .fc_int },
+            .{ .name = "RD", .kind = .fc_int },
+            .{ .name = "QAT", .kind = .fc_int },
+            .{ .name = "OG", .kind = .fc_int },
+        },
+    };
+}
+
 const attn_split_nax_ins = [_]InputSlot{
     .{ .name = "q", .ty = par("T") },
     .{ .name = "ring", .ty = par("T") },
@@ -1328,26 +1395,8 @@ pub const specs: []const KernelSpec = &.{
         },
         .fc_filter = attnDecNaxRideFcFilter,
     },
-    .{
-        .name = "dsv41_attn_split_nax",
-        .nax = true,
-        .header = if (custom.is_codegen) k.ATTN_NAX_HEADER else "",
-        .source = if (custom.is_codegen) k.ATTN_SPLIT_NAX_SOURCE else "",
-        .inputs = &attn_split_nax_ins,
-        .outputs = &.{
-            .{ .name = "pacc", .ty = fix(.float32) },
-            .{ .name = "pm", .ty = fix(.float32) },
-            .{ .name = "pl", .ty = fix(.float32) },
-        },
-        .params = &.{
-            .{ .name = "D", .kind = .fc_int, .ints = &.{ 256, 512 } },
-            .{ .name = "HB", .kind = .ct_int, .ints = &.{16} },
-            .{ .name = "NSG", .kind = .ct_int, .ints = &.{8} },
-            .{ .name = "KT", .kind = .ct_int, .ints = &.{16} },
-            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
-        },
-        .fc_filter = attnSplitNaxFcFilter,
-    },
+    splitNaxSpec(false),
+    splitNaxSpec(true),
     .{
         .name = "dsv41_attn_split_nax_ride",
         .nax = true,
@@ -2600,28 +2649,8 @@ pub const specs: []const KernelSpec = &.{
         },
         .fc_filter = attnDecPackedFcFilter,
     },
-    .{
-        .name = "dsv41_attn_merge_span",
-        .header = if (custom.is_codegen) DSV41_HEADS_FC_HEADER else "",
-        .source = if (custom.is_codegen) @embedFile("../kernels/dsv41/dsv41_attn_merge_span.metal") else "",
-        .inputs = &.{
-            .{ .name = "pacc", .ty = fix(.float32) },
-            .{ .name = "pm", .ty = fix(.float32) },
-            .{ .name = "pl", .ty = fix(.float32) },
-            .{ .name = "sink", .ty = par("ST") },
-            .{ .name = "meta", .ty = fix(.int32) },
-            .{ .name = "freqs", .ty = fix(.float32) },
-        },
-        .outputs = &.{.{ .name = "out", .ty = par("OT") }},
-        .params = &.{
-            .{ .name = "OT", .kind = .fc_dtype, .dtypes = &bf_f32 },
-            .{ .name = "ST", .kind = .fc_io_dtype, .dtypes = &bf_f32 },
-            .{ .name = "D", .kind = .fc_int },
-            .{ .name = "RD", .kind = .fc_int },
-            .{ .name = "QAT", .kind = .fc_int },
-            .{ .name = "OG", .kind = .fc_int },
-        },
-    },
+    mergeSpanSpec(false),
+    mergeSpanSpec(true),
     .{
         .name = "dsv41_attn_dec_nax_span",
         .nax = true,
