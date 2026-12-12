@@ -891,11 +891,11 @@ pub const GEMM_NAX_I8_HEADER: [:0]const u8 = src_f16.GEMM_NAX_INCLUDES ++
     \\  const short qid = short(lane >> 2u);
     \\  return short2(short(((qid & 2) | short(lane & 1u)) * 4), short((qid & 4) | short((lane >> 1u) & 3u)));
     \\}
-    \\__attribute__((always_inline)) static inline float nax_i8_deq(int c, float s, float acc) {
-    \\  return (s < 0.0f) ? (acc + ldexp(float(c) * (-s), -64)) : fma(float(c), s, acc);
+    \\__attribute__((always_inline)) static inline float4 nax_i8_deq(float4 c, float s, float4 acc) {
+    \\  return (s < 0.0f) ? (acc + ldexp(c * (-s), int4(-64))) : fma(c, float4(s), acc);
     \\}
     \\template <typename Y>
-    \\static inline void nax_i8_store16(const thread float *acc, device Y *y, uint row, uint odim, uint obase, short2 origin, uint rem, float sw) {
+    \\static inline void nax_i8_store16(const thread float4 *acc, device Y *y, uint row, uint odim, uint obase, short2 origin, uint rem, float sw) {
     \\  const size_t o0 = (size_t)(row + uint(origin.y)) * (size_t)odim;
     \\  const size_t o1 = o0 + 8u * (size_t)odim;
     \\  const bool l0 = uint(origin.y) < rem;
@@ -904,8 +904,8 @@ pub const GEMM_NAX_I8_HEADER: [:0]const u8 = src_f16.GEMM_NAX_INCLUDES ++
     \\  for (uint ct = 0u; ct < 2u; ct++) {
     \\    const uint col0 = obase + ct * 16u + uint(origin.x);
     \\    if (col0 >= odim) continue;
-    \\    if (l0) *(device y4 *)(y + o0 + col0) = y4(Y(acc[ct * 8u] * sw), Y(acc[ct * 8u + 1u] * sw), Y(acc[ct * 8u + 2u] * sw), Y(acc[ct * 8u + 3u] * sw));
-    \\    if (l1) *(device y4 *)(y + o1 + col0) = y4(Y(acc[ct * 8u + 4u] * sw), Y(acc[ct * 8u + 5u] * sw), Y(acc[ct * 8u + 6u] * sw), Y(acc[ct * 8u + 7u] * sw));
+    \\    if (l0) *(device y4 *)(y + o0 + col0) = y4(acc[ct * 2u + 0u] * sw);
+    \\    if (l1) *(device y4 *)(y + o1 + col0) = y4(acc[ct * 2u + 1u] * sw);
     \\  }
     \\}
 ;
@@ -945,7 +945,6 @@ pub const DENSE_I8_DECODE_SOURCE: [:0]const u8 =
 /// 8,704 B, 3 TG/core) is replaced by a bijective `half4`-chunk XOR swizzle, `chunk ^ ((row & 7) << 2)`,
 /// applied identically on the write and read sides (bit-exact), so one SG's fragment writes and the
 /// per-row `half4` reads do not share threadgroup banks.
-
 pub const DenseI8Tile = struct {
     sgm: u32,
     sgn: u32,
@@ -1006,8 +1005,7 @@ fn denseI8FastBody(comptime t: DenseI8Tile, comptime epilogue: []const u8) [:0]c
         \\constexpr auto desc_acc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
         \\matmul2d<desc_mul, execution_simdgroup> op_mul;
         \\matmul2d<desc_acc, execution_simdgroup> op_acc;
-        \\float acc[16u * NP];
-        \\for (uint s = 0u; s < 16u * NP; s++) acc[s] = 0.0f;
+        \\float4 acc[4u * NP] = {};
         \\if (active) {
         \\  for (uint kb = 0u; kb < KB; kb++) {
         \\    #pragma clang loop unroll(full)
@@ -1034,22 +1032,21 @@ fn denseI8FastBody(comptime t: DenseI8Tile, comptime epilogue: []const u8) [:0]c
         \\        if (sub == 0u) op_mul.run(left, right, cT);
         \\        else op_acc.run(left, right, cT);
         \\      }
-        \\      const uint ao = ps * 16u;
+        \\      const uint ao = ps * 4u;
+        \\      const float4 v0 = float4(cT[0], cT[1], cT[2], cT[3]);
+        \\      const float4 v1 = float4(cT[4], cT[5], cT[6], cT[7]);
+        \\      const float4 v2 = float4(cT[8], cT[9], cT[10], cT[11]);
+        \\      const float4 v3 = float4(cT[12], cT[13], cT[14], cT[15]);
         \\      if (neg_s) {
-        \\        for (uint c = 0u; c < 4u; c++) {
-        \\          acc[ao + 0u + c] = nax_i8_deq(cT[0u + c], s0, acc[ao + 0u + c]);
-        \\          acc[ao + 4u + c] = nax_i8_deq(cT[4u + c], s1, acc[ao + 4u + c]);
-        \\          acc[ao + 8u + c] = nax_i8_deq(cT[8u + c], s0, acc[ao + 8u + c]);
-        \\          acc[ao + 12u + c] = nax_i8_deq(cT[12u + c], s1, acc[ao + 12u + c]);
-        \\        }
+        \\        acc[ao + 0u] = nax_i8_deq(v0, s0, acc[ao + 0u]);
+        \\        acc[ao + 1u] = nax_i8_deq(v1, s1, acc[ao + 1u]);
+        \\        acc[ao + 2u] = nax_i8_deq(v2, s0, acc[ao + 2u]);
+        \\        acc[ao + 3u] = nax_i8_deq(v3, s1, acc[ao + 3u]);
         \\      } else {
-        \\        #pragma clang loop unroll(full)
-        \\        for (uint c = 0u; c < 4u; c++) {
-        \\          acc[ao + 0u + c] = fma(float(cT[0u + c]), s0, acc[ao + 0u + c]);
-        \\          acc[ao + 4u + c] = fma(float(cT[4u + c]), s1, acc[ao + 4u + c]);
-        \\          acc[ao + 8u + c] = fma(float(cT[8u + c]), s0, acc[ao + 8u + c]);
-        \\          acc[ao + 12u + c] = fma(float(cT[12u + c]), s1, acc[ao + 12u + c]);
-        \\        }
+        \\        acc[ao + 0u] = fma(v0, float4(s0), acc[ao + 0u]);
+        \\        acc[ao + 1u] = fma(v1, float4(s1), acc[ao + 1u]);
+        \\        acc[ao + 2u] = fma(v2, float4(s0), acc[ao + 2u]);
+        \\        acc[ao + 3u] = fma(v3, float4(s1), acc[ao + 3u]);
         \\      }
         \\    }
         \\  }
@@ -1064,7 +1061,7 @@ pub fn denseI8FastSource(comptime t: DenseI8Tile) [:0]const u8 {
         \\if (active) {
         \\  #pragma clang loop unroll(full)
         \\  for (uint h = 0u; h < NP; h++) {
-        \\    if (nlive > 16u * h) nax_i8_store16(acc + 16u * h, y, row0 + 16u * h, uint(ODIM), output_base + sg_n * 32u, origin, nlive - 16u * h, sw_f32);
+        \\    if (nlive > 16u * h) nax_i8_store16(acc + 4u * h, y, row0 + 16u * h, uint(ODIM), output_base + sg_n * 32u, origin, nlive - 16u * h, sw_f32);
         \\  }
         \\}
     );
@@ -1101,13 +1098,13 @@ pub fn denseI8FastFusedSource(comptime t: DenseI8Tile) [:0]const u8 {
         \\    #pragma clang loop unroll(full)
         \\    for (uint ct = 0u; ct < 2u; ct++) {
         \\      const uint col = sg_n * 32u + ct * 16u + uint(origin.x);
-        \\      const uint aoff = h * 16u + ct * 8u;
+        \\      const uint aoff = h * 4u + ct * 2u;
         \\      const uint row0 = rb + uint(origin.y);
         \\      const uint swz0 = (((col >> 2u) ^ ((row0 & 7u) << 2u)) << 2u);
         \\      const uint row1 = row0 + 8u;
         \\      const uint swz1 = (((col >> 2u) ^ ((row1 & 7u) << 2u)) << 2u);
-        \\      if (l0) *(threadgroup half4 *)&ep_tg[row0][swz0] = half4(float4(acc[aoff], acc[aoff + 1u], acc[aoff + 2u], acc[aoff + 3u]) * sw_f32);
-        \\      if (l1) *(threadgroup half4 *)&ep_tg[row1][swz1] = half4(float4(acc[aoff + 4u], acc[aoff + 5u], acc[aoff + 6u], acc[aoff + 7u]) * sw_f32);
+        \\      if (l0) *(threadgroup half4 *)&ep_tg[row0][swz0] = half4(acc[aoff + 0u] * sw_f32);
+        \\      if (l1) *(threadgroup half4 *)&ep_tg[row1][swz1] = half4(acc[aoff + 1u] * sw_f32);
         \\    }
         \\  }
         \\}
