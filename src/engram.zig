@@ -1815,17 +1815,24 @@ pub const Prefetch = struct {
         return startWithPool(null, gpa, tables, specs, nc, span);
     }
 
-    /// Reads `specs` in order on `pool`'s persistent worker thread when non-null, else spawns a dedicated thread.
+    /// Reads `specs` in order on `pool`'s persistent workers when non-null, else spawns a dedicated thread.
     pub fn startWithPool(pool: ?*ReadPool, gpa: std.mem.Allocator, tables: []const *const Table, specs: []const Spec, nc: usize, span: usize) !*Prefetch {
-        return startImpl(pool, gpa, tables, specs, nc, span, null);
+        return startImpl(pool, gpa, tables, specs, nc, span, null, false);
+    }
+
+    /// Like `startWithPool`, but the job jumps ahead of queued normal (warm/ahead) jobs on the
+    /// shared pool: for a forward whose first Engram span is imminent (joined L1 after layer 0),
+    /// so it never waits behind a warm-up it does not need (bit-identical rows either way).
+    pub fn startPriority(pool: ?*ReadPool, gpa: std.mem.Allocator, tables: []const *const Table, specs: []const Spec, nc: usize, span: usize) !*Prefetch {
+        return startImpl(pool, gpa, tables, specs, nc, span, null, true);
     }
 
     pub fn startSharded(pool: ?*ReadPool, gpa: std.mem.Allocator, tables: []const *const Table, specs: []const Spec, nc: usize, span: usize, ex: ShardExchange) !*Prefetch {
         try ex.validate();
-        return startImpl(pool, gpa, tables, specs, nc, span, ex);
+        return startImpl(pool, gpa, tables, specs, nc, span, ex, false);
     }
 
-    fn startImpl(pool: ?*ReadPool, gpa: std.mem.Allocator, tables: []const *const Table, specs: []const Spec, nc: usize, span: usize, ex: ?ShardExchange) !*Prefetch {
+    fn startImpl(pool: ?*ReadPool, gpa: std.mem.Allocator, tables: []const *const Table, specs: []const Spec, nc: usize, span: usize, ex: ?ShardExchange, priority: bool) !*Prefetch {
         std.debug.assert(!mlx.engine.dryOn());
         if (tables.len == 0 or span == 0) return error.EngramRead;
         for (specs) |sp| {
@@ -1868,6 +1875,7 @@ pub const Prefetch = struct {
         };
         if (comptime builtin.is_test) _ = starts_for_test.fetchAdd(1, .monotonic);
         if (pool) |p| {
+            if (priority) ReadPool.markPriority(&self.pf_node);
             if (p.submitPrefetch(&self.pf_node)) return self;
         }
         self.retain();
@@ -1929,7 +1937,10 @@ pub const Prefetch = struct {
         const io = std.Io.Threaded.global_single_threaded.io();
         for (self.grids) |*g| {
             const n_spans = g.items.len / self.tables.len;
-            for (self.tables, 0..) |table, layer| for (0..n_spans) |k| {
+            // Span-major (every table's span 0, then span 1, ...): the forward consumes span k
+            // of each table before span k+1, so the imminent rows finish first; results are
+            // stored per-item, so this reordering is bit-identical to layer-major.
+            for (0..n_spans) |k| for (self.tables, 0..) |table, layer| {
                 if (self.stop.load(.acquire)) return;
                 const item = &g.items[layer * n_spans + k];
                 const raw = self.readSpan(core, g, table, layer, k) catch null;
@@ -3044,6 +3055,67 @@ test "engram ReadPool and inline RowCache tryReadCached match Table.read without
         try expectPatternRows(raw, &want);
     };
     try testing.expectEqual(@as(u64, rows), reads.load(.monotonic));
+}
+
+
+test "engram: priority Prefetch multi-row gather is bit-exact vs Table.read (c=4 joined parity)" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    const rows = 64;
+    try writePatternShard(io, td.dir, rows);
+    var buf: [512]u8 = undefined;
+    var table = try Table.open(testing.allocator, buf[0..try td.dir.realPath(io, &buf)], layer1, rows, 64);
+    defer table.close();
+    const pool = try ReadPool.create(testing.allocator);
+    defer pool.destroy();
+    const cache = try RowCache.create(testing.allocator, rows * 2, table.w_row, table.sdim);
+    defer cache.destroy();
+    table.pool = pool;
+    table.cache = cache;
+
+    // Four joined requests x 2 tables x 2 cols ids (the c=4 narrow shape), deduped by read.
+    const total_tokens = 4;
+    const nc = 2;
+    const n_layers = 2;
+    var ids: [total_tokens * n_layers * nc]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast((i * 7 + 5) % rows);
+    const tables = [_]*const Table{ &table, &table };
+
+    // Reference: one plain read per (layer, all tokens) — what solo layerInput returns.
+    for (0..n_layers) |layer| {
+        var mine: [total_tokens * nc]u32 = undefined;
+        for (0..total_tokens) |t| @memcpy(mine[t * nc ..][0..nc], ids[(t * n_layers + layer) * nc ..][0..nc]);
+        const reference = try table.read(testing.allocator, &mine);
+        defer reference.deinit(testing.allocator);
+
+        const pf = try Prefetch.startPriority(pool, testing.allocator, &tables, &.{.{ .at = 0, .len = total_tokens, .ids = &ids }}, nc, total_tokens);
+        defer pf.finish();
+        const raw = try pf.take(0, layer, 0);
+        defer raw.deinit(testing.allocator);
+        try testing.expectEqualSlices(u8, reference.w, raw.w);
+        try testing.expectEqualSlices(u8, reference.s, raw.s);
+        try expectPatternRows(raw, &mine);
+    }
+
+    // Concurrent callers on the shared pool/cache (the c=4 overlap shape): two priority
+    // gathers in flight at once must both return the reference bytes.
+    {
+        var mine0: [total_tokens * nc]u32 = undefined;
+        for (0..total_tokens) |t| @memcpy(mine0[t * nc ..][0..nc], ids[(t * n_layers + 0) * nc ..][0..nc]);
+        const pf_a = try Prefetch.startPriority(pool, testing.allocator, &tables, &.{.{ .at = 0, .len = total_tokens, .ids = &ids }}, nc, total_tokens);
+        defer pf_a.finish();
+        const pf_b = try Prefetch.startPriority(pool, testing.allocator, &tables, &.{.{ .at = 0, .len = total_tokens, .ids = &ids }}, nc, total_tokens);
+        defer pf_b.finish();
+        const ra = try pf_a.take(0, 0, 0);
+        defer ra.deinit(testing.allocator);
+        const rb = try pf_b.take(0, 0, 0);
+        defer rb.deinit(testing.allocator);
+        try testing.expectEqualSlices(u8, ra.w, rb.w);
+        try testing.expectEqualSlices(u8, ra.s, rb.s);
+        try expectPatternRows(ra, &mine0);
+        try expectPatternRows(rb, &mine0);
+    }
 }
 
 test "engram: RowCache ignores the EMPTY sentinel so tryReadCached and read reject maxInt(u32)" {

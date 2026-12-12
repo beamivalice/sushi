@@ -1544,15 +1544,22 @@ pub const PrefetchNode = struct {
     next: ?*PrefetchNode = null,
     pool: ?*ReadPool = null,
     core: ?*PoolCore = null,
+    /// `true`: queued ahead of normal jobs (an imminent span's prefetch); the queue is stable,
+    /// so FIFO holds within each class and results (row bytes) are unchanged either way.
+    priority: bool = false,
 };
 
 /// Generic per-part worker callback for `PoolCore.runTasks` / `ReadPool.runTasks`.
 pub const TaskFn = *const fn (ctx: *anyopaque, part_idx: usize, parts: usize, slot_idx: usize) bool;
 pub const StopFn = *const fn (ctx: *anyopaque) bool;
 
+/// Max concurrent prefetch runners per `PoolCore`: enough for an imminent-span job plus a
+/// warm/ahead job to overlap, bounded so stray `part_busy` serialization stays cheap.
+pub const PF_WORKERS_MAX: usize = 4;
+
 /// Ref-counted worker group behind `ReadPool`. Swapped out on timeout so a Darwin kernel-blocked
 /// `pread` can be quarantined without wedging callers, `Prefetch.finish`, or `ReadPool.destroy`.
-/// Both the async prefetch thread and parallel part workers spawn lazily on first demand.
+/// Both the async prefetch runners and parallel part workers spawn lazily on first demand.
 pub const PoolCore = struct {
     // Contended ref-count and independent lock heads isolated at `2 * cache_line` ahead of the
     // `cache_line`-aligned `gpa` sentinel so Zig's unstable alignment sort can never pack
@@ -1570,7 +1577,17 @@ pub const PoolCore = struct {
     pf_head: ?*PrefetchNode = null,
     pf_tail: ?*PrefetchNode = null,
     pf_stop: bool = false,
-    pf_thread: ?std.Thread = null,
+    /// All lazy `pfWorkerMain` runners on this queue (spawned in `submitPrefetch`): one runner
+    /// serialized every joined prefetch FIFO, so L1 (needed after layer 0 only) waited behind
+    /// L14 and any warm/ahead job queued ahead of it (c=4: L1 p95 5.2 ms vs L14's 49 ms total).
+    pf_threads: [PF_WORKERS_MAX]?std.Thread = @splat(null),
+    n_pf_workers: usize = 0,
+    /// Runners currently inside `run_body` on this queue (guarded by `pf_mu`). A submit spawns one
+    /// more runner iff every existing runner is busy: queue-nonempty is the wrong signal because a
+    /// runner pops its job before running it, so a lone busy runner leaves `pf_head == null` while
+    /// the next submit must still overlap instead of queueing behind the running job.
+    pf_busy: usize = 0,
+    pf_started_for_test: std.atomic.Value(u64) = .init(0),
 
     part_cv: std.Io.Condition = .init,
     part_done_cv: std.Io.Condition = .init,
@@ -1602,7 +1619,7 @@ pub const PoolCore = struct {
 
     pub fn create(gpa: std.mem.Allocator) !*PoolCore {
         const self = try gpa.create(PoolCore);
-        // 1 ref for `ReadPool`; `pf_thread` and part workers each retain their own ref when lazily spawned.
+        // 1 ref for `ReadPool`; each `pfWorkerMain` runner and part worker retains its own ref when lazily spawned.
         self.* = .{ .gpa = gpa, .refs = .init(1) };
         return self;
     }
@@ -1644,19 +1661,20 @@ pub const PoolCore = struct {
     pub fn shutdownAndJoin(self: *PoolCore) void {
         const io = std.Io.Threaded.global_single_threaded.io();
         var drained: ?*PrefetchNode = null;
-        const pf_t: ?std.Thread = blk: {
+        var pf_ts: [PF_WORKERS_MAX]?std.Thread = @splat(null);
+        {
             self.pf_mu.lockUncancelable(io);
             defer self.pf_mu.unlock(io);
             self.pf_stop = true;
             drained = self.drainQueueLocked();
-            const t = self.pf_thread;
-            self.pf_thread = null;
+            pf_ts = self.pf_threads;
+            self.pf_threads = @splat(null);
+            self.n_pf_workers = 0;
             self.pf_cv.broadcast(io);
             self.pf_done_cv.broadcast(io);
-            break :blk t;
-        };
+        }
         releaseDrained(drained);
-        if (pf_t) |t| t.join();
+        for (pf_ts) |t| if (t) |th| th.join();
 
         var to_join: [PAR_THREADS_MAX - 1]?std.Thread = @splat(null);
         const n: usize = blk: {
@@ -1677,19 +1695,20 @@ pub const PoolCore = struct {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.quarantined.store(true, .release);
         var drained: ?*PrefetchNode = null;
-        const pf_t: ?std.Thread = blk: {
+        var pf_ts: [PF_WORKERS_MAX]?std.Thread = @splat(null);
+        {
             self.pf_mu.lockUncancelable(io);
             defer self.pf_mu.unlock(io);
             self.pf_stop = true;
             drained = self.drainQueueLocked();
-            const t = self.pf_thread;
-            self.pf_thread = null;
+            pf_ts = self.pf_threads;
+            self.pf_threads = @splat(null);
+            self.n_pf_workers = 0;
             self.pf_cv.broadcast(io);
             self.pf_done_cv.broadcast(io);
-            break :blk t;
-        };
+        }
         releaseDrained(drained);
-        if (pf_t) |t| t.detach();
+        for (pf_ts) |t| if (t) |th| th.detach();
 
         var to_detach: [PAR_THREADS_MAX - 1]?std.Thread = @splat(null);
         const n: usize = blk: {
@@ -1708,9 +1727,11 @@ pub const PoolCore = struct {
 
     pub const SubmitStatus = enum { submitted, stopped, spawn_failed };
 
-    /// Submits `node` to this core's async prefetch queue, lazily spawning `pf_thread` on first use.
-    /// Returns `.stopped` if this core is stopping (quarantined or shutting down) and `.spawn_failed`
-    /// if `pf_thread` could not be spawned.
+    /// Submits `node` to this core's async prefetch queue, lazily spawning `pfWorkerMain` runners
+    /// on demand: the first runner on first use, one extra per submit while every existing runner
+    /// is busy running a job (idle runners sleep on `pf_cv`), capped at `PF_WORKERS_MAX`.
+    /// Returns `.stopped` if this core is stopping
+    /// (quarantined or shutting down) and `.spawn_failed` if no runner could be spawned.
     pub fn submitPrefetch(self: *PoolCore, node: *PrefetchNode) SubmitStatus {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.pf_mu.lockUncancelable(io);
@@ -1718,21 +1739,52 @@ pub const PoolCore = struct {
             self.pf_mu.unlock(io);
             return .stopped;
         }
-        if (self.pf_thread == null) {
+        // One extra runner per submit while every existing runner is busy (avoids a spawn storm
+        // on a burst; busy-vs-total, not queue-nonempty — a runner pops its job before running
+        // it, so the queue reads empty while the next job would still serialize behind it).
+        if (self.n_pf_workers < PF_WORKERS_MAX and (self.n_pf_workers == 0 or (self.pf_busy >= self.n_pf_workers and self.n_pf_workers > 0))) {
             self.retain();
-            self.pf_thread = std.Thread.spawn(.{}, pfWorkerMain, .{self}) catch {
-                self.pf_mu.unlock(io);
+            if (std.Thread.spawn(.{}, pfWorkerMain, .{self})) |th| {
+                self.pf_threads[self.n_pf_workers] = th;
+                self.n_pf_workers += 1;
+                if (comptime builtin.is_test) _ = self.pf_started_for_test.fetchAdd(1, .monotonic);
+            } else |_| {
                 self.release();
-                return .spawn_failed;
-            };
+            }
+        }
+        if (self.n_pf_workers == 0) {
+            self.pf_mu.unlock(io);
+            return .spawn_failed;
         }
         node.vtable.retain(node);
         self.retain();
         node.core = self;
         node.next = null;
-        if (self.pf_tail) |t| t.next = node else self.pf_head = node;
-        self.pf_tail = node;
-        self.pf_cv.signal(io);
+        if (self.pf_head == null) {
+            self.pf_head = node;
+            self.pf_tail = node;
+        } else if (node.priority) {
+            // Ahead of every normal job, behind earlier priority jobs (stable within class).
+            var prev: ?*PrefetchNode = null;
+            var cur = self.pf_head;
+            while (cur) |n| {
+                if (!n.priority) break;
+                prev = n;
+                cur = n.next;
+            }
+            if (prev) |p| {
+                node.next = p.next;
+                p.next = node;
+                if (self.pf_tail == p) self.pf_tail = node;
+            } else {
+                node.next = self.pf_head;
+                self.pf_head = node;
+            }
+        } else {
+            if (self.pf_tail) |t| t.next = node else self.pf_head = node;
+            self.pf_tail = node;
+        }
+        self.pf_cv.broadcast(io);
         self.pf_mu.unlock(io);
         return .submitted;
     }
@@ -1792,11 +1844,13 @@ pub const PoolCore = struct {
             self.pf_head = node.next;
             if (self.pf_head == null) self.pf_tail = null;
             node.next = null;
+            self.pf_busy += 1;
             self.pf_mu.unlock(io);
 
             node.vtable.run_body(node, self);
 
             self.pf_mu.lockUncancelable(io);
+            self.pf_busy -= 1;
             node.vtable.mark_ended(node);
             self.pf_done_cv.broadcast(io);
             self.pf_mu.unlock(io);
@@ -1995,6 +2049,11 @@ pub const ReadPool = struct {
             if (comptime builtin.is_test) if (test_hooks.on_quarantine) |cb| cb();
             old.detachAndShutdown();
         }
+    }
+
+    /// Marks `node` an imminent-span job (see `PrefetchNode.priority`) before `submitPrefetch`.
+    pub fn markPriority(node: *PrefetchNode) void {
+        node.priority = true;
     }
 
     /// Submits `node` to the active core; returns `false` if no core/worker could be spawned.
@@ -4409,4 +4468,112 @@ test "engram_store runMapGather: parallel mapped gather is bit-identical to seri
     };
     try std.testing.expect(!runMapGather(pool, &bad_gather));
     try std.testing.expect(!Ctx.copy(&ctx, std.math.maxInt(u64), got[0.. wl + sl]));
+}
+
+test "PoolCore priority prefetch: priority jobs and multiple runners overlap (c=4 L1 head-of-line)" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    const GateJob = struct {
+        node: PrefetchNode,
+        gate: *std.atomic.Value(bool),
+        ran: std.atomic.Value(u32) = .init(0),
+        released: *std.atomic.Value(usize),
+        ended: std.atomic.Value(bool) = .init(false),
+        refs: std.atomic.Value(u32) = .init(1),
+
+        const vtable: PrefetchVTable = .{
+            .run_body = runBody,
+            .retain = retain,
+            .release = release,
+            .mark_ended = markEnded,
+            .request_stop = requestStop,
+            .is_ended = isEnded,
+        };
+
+        fn fromNode(n: *PrefetchNode) *@This() {
+            return @fieldParentPtr("node", n);
+        }
+        fn runBody(n: *PrefetchNode, _: *PoolCore) void {
+            const self = fromNode(n);
+            _ = self.ran.fetchAdd(1, .acq_rel);
+            while (!self.gate.load(.acquire)) _ = std.c.nanosleep(&.{ .sec = 0, .nsec = std.time.ns_per_ms }, null);
+            _ = self.released.fetchAdd(1, .acq_rel);
+        }
+        fn retain(n: *PrefetchNode) void {
+            _ = fromNode(n).refs.fetchAdd(1, .monotonic);
+        }
+        fn release(n: *PrefetchNode) void {
+            const self = fromNode(n);
+            if (self.refs.fetchSub(1, .acq_rel) == 1) {
+                if (self.node.core) |c| {
+                    self.node.core = null;
+                    c.release();
+                }
+            }
+        }
+        fn markEnded(n: *PrefetchNode) void {
+            fromNode(n).ended.store(true, .release);
+        }
+        fn requestStop(n: *PrefetchNode) void {
+            _ = n;
+        }
+        fn isEnded(n: *const PrefetchNode) bool {
+            const self: *const @This() = @fieldParentPtr("node", n);
+            return self.ended.load(.acquire);
+        }
+        fn waitRan(self: *@This()) !void {
+            var wait: @import("test_wait.zig").Bounded = .{ .what = "a gated prefetch job to start" };
+            while (self.ran.load(.acquire) == 0) try wait.tick();
+        }
+        fn waitEnded(self: *@This()) !void {
+            var wait: @import("test_wait.zig").Bounded = .{ .what = "a gated prefetch job to end", .limit_ms = 5000 };
+            while (!self.ended.load(.acquire)) try wait.tick();
+        }
+    };
+
+    const pool = try ReadPool.create(a);
+    const core = pool.core.?;
+
+    var gate = std.atomic.Value(bool).init(false);
+    var released = std.atomic.Value(usize).init(0);
+
+    var blocker: GateJob = .{ .node = .{ .vtable = &GateJob.vtable }, .gate = &gate, .released = &released };
+    var normal: GateJob = .{ .node = .{ .vtable = &GateJob.vtable }, .gate = &gate, .released = &released };
+    var prio: GateJob = .{ .node = .{ .vtable = &GateJob.vtable }, .gate = &gate, .released = &released };
+
+    // Any failure below must open the gate before `pool.destroy()` joins the runners: a gated
+    // runner still inside `runBody` would otherwise deadlock the join (its `pf_stop` broadcast
+    // cannot wake a body that only polls `gate`). The bounded waits turn a real stall into a
+    // named failure instead of a hung runner, and this cleanup lets that failure actually exit.
+    defer {
+        gate.store(true, .release);
+        GateJob.release(&blocker.node);
+        GateJob.release(&normal.node);
+        GateJob.release(&prio.node);
+        pool.destroy();
+    }
+
+    // Runner 1 blocks inside a normal job; a second submit (every runner busy) spawns runner 2.
+    try testing.expect(pool.submitPrefetch(&blocker.node));
+    try blocker.waitRan();
+
+    try testing.expect(pool.submitPrefetch(&normal.node));
+    // The queued normal job starts on the second runner despite the gate: no FIFO serialization.
+    try normal.waitRan();
+    try testing.expect(core.n_pf_workers >= 2);
+
+    // Priority job queued while both runners are blocked starts on a third runner.
+    ReadPool.markPriority(&prio.node);
+    try testing.expect(pool.submitPrefetch(&prio.node));
+    try prio.waitRan();
+
+    gate.store(true, .release);
+    try blocker.waitEnded();
+    try normal.waitEnded();
+    try prio.waitEnded();
+    try testing.expectEqual(@as(u32, 1), blocker.ran.load(.acquire));
+    try testing.expectEqual(@as(u32, 1), normal.ran.load(.acquire));
+    try testing.expectEqual(@as(u32, 1), prio.ran.load(.acquire));
+    try testing.expectEqual(@as(usize, 3), released.load(.acquire));
+    try testing.expect(core.pf_started_for_test.load(.monotonic) >= 2);
 }

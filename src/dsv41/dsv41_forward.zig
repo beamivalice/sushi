@@ -85,6 +85,15 @@ pub fn extendRows(m: *Model, segs: []const Seg) !A {
     defer gpa.free(passes);
     var begun: usize = 0;
     defer for (passes[0..begun]) |*p| p.deinit(gpa);
+    var rows: JoinedRows = .{
+        .spec_gate = if (moe_mod.streamsExperts(&m.experts)) m.spec_history.seed() else .{},
+    };
+    defer rows.deinit();
+    // Start the joined Engram reads before any `beginPassWith` embedding work: token ids are
+    // known now, histories are still committed (no pass has appended yet), so the hash below
+    // is exactly the one `beginPassWith` recomputes per pass. The later `prefetchJoinedEngram`
+    // becomes a no-op while this job is in flight/adopted.
+    prefetchJoinedEngramEarly(m, segs, &rows, total_rows);
     for (segs, passes, 0..) |sg, *p, i| {
         const st = &sg.request.state.?;
         p.* = try dsv41_model.beginPassWith(m, st, sg.ids, st.n, SPAN, null);
@@ -94,10 +103,6 @@ pub fn extendRows(m: *Model, segs: []const Seg) !A {
     }
     var joined = try Shared.init(gpa, 1);
     defer joined.deinit(gpa);
-    var rows: JoinedRows = .{
-        .spec_gate = if (moe_mod.streamsExperts(&m.experts)) m.spec_history.seed() else .{},
-    };
-    defer rows.deinit();
     prefetchJoinedEngram(m, passes, &rows, total_rows);
     try runLayersRows(m, passes, segs, &joined, &rows, total_rows);
     // One vocabulary projection and one wait for every joined row; a tap, trace or profile keeps each pass's own head.
@@ -291,11 +296,15 @@ const JoinedRows = struct {
 /// Starts a background `engram.Prefetch` on `m.engram_pool` for all joined rows before layer 0 whenever any joined
 /// Engram row misses `RowCache`, hiding SSD reads behind layer 0 (for layer 1) and layers 0..13 (for layer 14).
 fn prefetchJoinedEngram(m: *Model, ps: []const Pass, rows: *JoinedRows, total_rows: usize) void {
+    if (rows.engram_pf != null) return; // `prefetchJoinedEngramEarly` already started it.
     if (plan_api.session.mode == .dry) return;
     const hs = &(m.hash orelse return);
     if (m.engrams.len == 0 or !m.decode_engram_ahead or ps.len <= 1 or split_every_layer or
         m.tap != null or m.profile != null or total_rows == 0 or total_rows > JOINED_NARROW_ROWS) return;
-    for (m.engrams) |*e| if (e.wkv.stq == null) return;
+    // No `wkv.stq` gate: the gather (`Table.readWithCtx`) is byte-identical for resident and
+    // STQ loads; only the projection differs, and `joinedEngram`'s own-input fallback still
+    // covers a non-STQ projection. Gating here left resident-link loads doing the L1 SSD read
+    // synchronously inside layer 1 (the c=4 p95 tail).
     const cols = hs.cols();
     const n_layers = hs.n_layers;
     if (n_layers != m.engrams.len or cols > engram.MAX_COLS) return;
@@ -323,7 +332,57 @@ fn prefetchJoinedEngram(m: *Model, ps: []const Pass, rows: *JoinedRows, total_ro
     if (all_cached) return;
     var tables: [cfg_mod.max_engram]*const engram.Table = undefined;
     for (m.engrams, 0..) |*e, i| tables[i] = &e.table;
-    rows.engram_pf = engram.Prefetch.startWithPool(m.engram_pool, m.gpa, tables[0..m.engrams.len], &.{.{ .at = 0, .len = total_rows, .ids = all_ids }}, cols, total_rows) catch null;
+    // Priority: this job's first span is needed after layer 0 alone, ahead of any queued
+    // warm/ahead job on the shared pool (see `PrefetchNode.priority`).
+    rows.engram_pf = engram.Prefetch.startPriority(m.engram_pool, m.gpa, tables[0..m.engrams.len], &.{.{ .at = 0, .len = total_rows, .ids = all_ids }}, cols, total_rows) catch null;
+}
+
+/// Hashes every joined request's ids against its own committed history (no GPU, no state
+/// mutation) and starts the priority prefetch; `beginPassWith` then re-hashes identically
+/// into each `Pass.rows`. Starting here puts the SSD reads behind the embedding/start-stream
+/// host work of every pass instead of only behind layer 0. Null-gated like
+/// `prefetchJoinedEngram`; `expect_rows` must match what `beginPassWith` will store.
+fn prefetchJoinedEngramEarly(m: *Model, segs: []const Seg, rows: *JoinedRows, total_rows: usize) void {
+    if (plan_api.session.mode == .dry) return;
+    const hs = &(m.hash orelse return);
+    if (m.engrams.len == 0 or !m.decode_engram_ahead or segs.len <= 1 or split_every_layer or
+        m.tap != null or m.profile != null or total_rows == 0 or total_rows > JOINED_NARROW_ROWS) return;
+    const cols = hs.cols();
+    const n_layers = hs.n_layers;
+    if (n_layers != m.engrams.len or cols == 0 or cols > engram.MAX_COLS) return;
+    if (m.engram_pool == null) {
+        // No shared pool: a standalone-thread prefetch still overlaps the embedding work.
+    }
+    var all_ids_buf: [JOINED_NARROW_ROWS * cfg_mod.max_engram * engram.MAX_COLS]u32 = undefined;
+    const all_ids = all_ids_buf[0 .. total_rows * n_layers * cols];
+    var off: usize = 0;
+    for (segs) |sg| {
+        const st = sg.request.state orelse return;
+        // Same call `beginPassWith` makes (committed hist + this chunk), per request.
+        var comp_buf: [cfg_mod.ring_slack]u32 = undefined;
+        if (sg.ids.len > comp_buf.len) return;
+        for (sg.ids, comp_buf[0..sg.ids.len]) |t, *o| o.* = m.compressedId(t);
+        hs.rows(st.hist.items, comp_buf[0..sg.ids.len], all_ids[off..][0 .. sg.ids.len * n_layers * cols]);
+        off += sg.ids.len * n_layers * cols;
+    }
+    var mine_buf: [JOINED_NARROW_ROWS * engram.MAX_COLS]u32 = undefined;
+    var all_cached = true;
+    for (m.engrams, 0..) |*e, ei| {
+        const cache = e.table.cache orelse {
+            all_cached = false;
+            break;
+        };
+        const mine = mine_buf[0 .. total_rows * cols];
+        for (0..total_rows) |t| @memcpy(mine[t * cols ..][0..cols], all_ids[(t * n_layers + ei) * cols ..][0..cols]);
+        if (!cache.hasAll(mine)) {
+            all_cached = false;
+            break;
+        }
+    }
+    if (all_cached) return;
+    var tables: [cfg_mod.max_engram]*const engram.Table = undefined;
+    for (m.engrams, 0..) |*e, i| tables[i] = &e.table;
+    rows.engram_pf = engram.Prefetch.startPriority(m.engram_pool, m.gpa, tables[0..m.engrams.len], &.{.{ .at = 0, .len = total_rows, .ids = all_ids }}, cols, total_rows) catch null;
 }
 
 /// An Engram layer of a joined forward with an STQ table: every request's ids in one gather and one projection, in
