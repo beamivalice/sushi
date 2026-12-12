@@ -5131,7 +5131,7 @@ pub const HC_SPLIT_PART_SOURCE: [:0]const u8 =
     \\  // Five-float records and 125-float rows only guarantee scalar alignment.
     \\  const uint lane = thread_index_in_simdgroup;
     \\  const device float* zp = z + size_t(l) * 125;
-    \\  const float4 sq = (l & 3) == 0 ? *(const device float4*)(zp + 120) : *(const device metal::packed_float4*)(zp + 120);
+    \\  const float4 sq = *(const device metal::packed_float4*)(zp + 120);
     \\  const float inv = metal::precise::rsqrt((((0.0f + sq.x) + sq.y) + sq.z + sq.w) * zp[124] + eps[0]);
     \\  float v = 0.0f;
     \\  if (lane < 24) {

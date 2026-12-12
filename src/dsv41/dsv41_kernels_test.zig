@@ -1513,6 +1513,9 @@ test "dsv41 hcStageFast: matches hcStage + hcSplitZ across L=1,6,10 (including r
     const h10 = try hostOf(&sc, fast_all.h);
     const z10 = try sc_mod.hostF32(fast_all.z);
     const p10 = try sc_mod.hostF32(fast_sp.comb);
+    // Row one starts 500 bytes into the buffer, so even local row zero needs a packed load.
+    const tail_sp = try hcSplitZ(&sc, try sc.slice(fast_all.z, 0, 1, 10), 4, 20, d.eps);
+    try expectBitEqual("hcSplitZ offset partials", try sc_mod.hostF32(tail_sp.comb), p10[16..]);
     for ([_]usize{ 1, 6 }) |L| {
         const sub = try hcStageFast(&sc, try sc.slice(d.x, 0, 0, L), try sc.slice(d.cpre, 0, 0, L), d.w, d.hw, d.eps);
         const sub_sp = try hcSplitZ(&sc, sub.z, 4, 20, d.eps);
