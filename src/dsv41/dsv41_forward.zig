@@ -315,21 +315,11 @@ fn prefetchJoinedEngram(m: *Model, ps: []const Pass, rows: *JoinedRows, total_ro
         @memcpy(all_ids[off..][0..p.rows.len], p.rows);
         off += p.rows.len;
     }
-    var mine_buf: [JOINED_NARROW_ROWS * engram.MAX_COLS]u32 = undefined;
-    var all_cached = true;
-    for (m.engrams, 0..) |*e, ei| {
-        const cache = e.table.cache orelse {
-            all_cached = false;
-            break;
-        };
-        const mine = mine_buf[0 .. total_rows * cols];
-        for (0..total_rows) |t| @memcpy(mine[t * cols ..][0..cols], all_ids[(t * n_layers + ei) * cols ..][0..cols]);
-        if (!cache.hasAll(mine)) {
-            all_cached = false;
-            break;
-        }
-    }
-    if (all_cached) return;
+    // No `hasAll` pre-scan here: it re-probes every row id synchronously before
+    // `startPriority`, delaying the SSD reads it exists to overlap (only layer 0
+    // hides them). `readWithCtx` already serves cache hits; starting the job
+    // unconditionally overlaps cache-hit probes too. Ready prefetches never
+    // split the GPU CB (`pf.isReady` gate in `joinedEngram`).
     var tables: [cfg_mod.max_engram]*const engram.Table = undefined;
     for (m.engrams, 0..) |*e, i| tables[i] = &e.table;
     // Priority: this job's first span is needed after layer 0 alone, ahead of any queued
@@ -365,21 +355,11 @@ fn prefetchJoinedEngramEarly(m: *Model, segs: []const Seg, rows: *JoinedRows, to
         hs.rows(st.hist.items, comp_buf[0..sg.ids.len], all_ids[off..][0 .. sg.ids.len * n_layers * cols]);
         off += sg.ids.len * n_layers * cols;
     }
-    var mine_buf: [JOINED_NARROW_ROWS * engram.MAX_COLS]u32 = undefined;
-    var all_cached = true;
-    for (m.engrams, 0..) |*e, ei| {
-        const cache = e.table.cache orelse {
-            all_cached = false;
-            break;
-        };
-        const mine = mine_buf[0 .. total_rows * cols];
-        for (0..total_rows) |t| @memcpy(mine[t * cols ..][0..cols], all_ids[(t * n_layers + ei) * cols ..][0..cols]);
-        if (!cache.hasAll(mine)) {
-            all_cached = false;
-            break;
-        }
-    }
-    if (all_cached) return;
+    // No `hasAll` pre-scan here: it re-probes every row id synchronously before
+    // `startPriority`, delaying the SSD reads it exists to overlap (only layer 0
+    // hides them). `readWithCtx` already serves cache hits; starting the job
+    // unconditionally overlaps cache-hit probes too. Ready prefetches never
+    // split the GPU CB (`pf.isReady` gate in `joinedEngram`).
     var tables: [cfg_mod.max_engram]*const engram.Table = undefined;
     for (m.engrams, 0..) |*e, i| tables[i] = &e.table;
     rows.engram_pf = engram.Prefetch.startPriority(m.engram_pool, m.gpa, tables[0..m.engrams.len], &.{.{ .at = 0, .len = total_rows, .ids = all_ids }}, cols, total_rows) catch null;

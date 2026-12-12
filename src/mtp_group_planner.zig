@@ -122,6 +122,22 @@ pub const Decision = struct {
     upper_ms: f32 = 0,
 };
 
+/// Sigma multiplier for the *combined* mean uncertainty in the plain-vs-spec
+/// comparison: `combined = sqrt(plain_sem^2 + spec_sem^2)` of the two means,
+/// applied once (quadrature), never as plain `-2σ` plus spec `+2σ` (4σ).
+/// At `n≈19` EMA samples a ±6 ms verify jitter gives SEM≈±1.4 ms, a ~2% band.
+pub const MEAN_COMPARE_SIGMA: f32 = 2;
+
+/// Combined uncertainty on the *difference* of two price means, in ms:
+/// root-sum-square of each mean's standard error (`2σ` at `MEAN_COMPARE_SIGMA`).
+/// `plain` contributes its `mean_lower_ms` SEM (or `variance` fallback),
+/// `spec` contributes its `mean_upper_ms` SEM (or `variance` fallback).
+pub fn combinedMeanSigma(plain: Price, spec: Price) f32 {
+    const p_sem: f32 = if (plain.mean_lower_ms) |lo| @max(@as(f32, 0), plain.ms - lo) * 0.5 else @sqrt(@max(@as(f32, 0), plain.variance));
+    const s_sem: f32 = if (spec.mean_upper_ms) |up| @max(@as(f32, 0), up - spec.ms) * 0.5 else @sqrt(@max(@as(f32, 0), spec.variance));
+    return @sqrt(p_sem * p_sem + s_sem * s_sem);
+}
+
 fn validPrice(price: Price) bool {
     if (price.mean_upper_ms) |bound| if (!std.math.isFinite(bound) or bound < price.ms) return false;
     if (price.mean_lower_ms) |bound| if (!std.math.isFinite(bound) or bound > price.ms) return false;
@@ -137,7 +153,7 @@ fn considerWith(
     rows: []const Row,
     provider: anytype,
     widths: []const u8,
-    base_ms_per_tok: f32,
+    plain: Price,
     margin: f32,
     min_rate: f32,
     decision: *Decision,
@@ -158,15 +174,23 @@ fn considerWith(
     const upper = price.ms + 2 * @sqrt(price.variance);
     var stall_ceiling: f32 = std.math.inf(f32);
     for (rows) |row| stall_ceiling = @min(stall_ceiling, row.latency_ms);
-    const rate_ms = price.mean_upper_ms orelse upper;
+    // Profits are judged on means with ONE combined (quadrature) SEM of the
+    // plain/spec difference — never plain's -2σ against spec's +2σ (4σ).
+    // Comparison: spec_mean + 2*SEM_diff vs plain_mean*(1+margin). Tick prices
+    // carry `mean_*_ms` SEMs (~1.5-2ms at n=19), so a ±6ms jittered-but-profitable
+    // c=4 MoE stream stays speculative; providers without mean bounds fall back
+    // to raw single-round σ (conservative, as before). The stall ceiling still
+    // uses the raw single-round `ms + 2σ` envelope.
+    const penalized_ms = price.ms + MEAN_COMPARE_SIGMA * combinedMeanSigma(plain, price);
+    const plain_mean_ms_per_tok = plain.ms / @as(f32, @floatFromInt(rows.len));
     if (!spec_cost_gate.Profitability.boundedRateBeats(
-        rate_ms / tokens,
-        base_ms_per_tok,
+        penalized_ms / tokens,
+        plain_mean_ms_per_tok,
         upper,
         stall_ceiling,
         margin,
     )) return false;
-    const rate = 1000 * tokens / rate_ms;
+    const rate = 1000 * tokens / penalized_ms;
     if (rate <= decision.rate or rate <= min_rate) return false;
     @memcpy(decision.widths[0..rows.len], widths);
     decision.rate = rate;
@@ -191,16 +215,14 @@ pub fn chooseWithIncumbent(rows: []const Row, provider: anytype, incumbent: ?[]c
     for (rows) |row| if (!std.math.isFinite(row.latency_ms) or row.latency_ms <= 0) return decision;
     const plain = provider.price(decision.widths[0..rows.len]) orelse return decision;
     if (!validPrice(plain)) return decision;
-    const lower = plain.mean_lower_ms orelse (plain.ms - 2 * @sqrt(plain.variance));
-    if (lower <= 0) return decision;
+    if (plain.ms <= 0) return decision;
     decision.plain_rate = 1000 * @as(f32, @floatFromInt(rows.len)) / plain.ms;
     decision.rate = decision.plain_rate;
     decision.upper_ms = plain.ms + 2 * @sqrt(plain.variance);
-    const base_ms_per_tok = lower / @as(f32, @floatFromInt(rows.len));
     var retained_incumbent: ?[]const u8 = null;
     var challenger_min_rate: f32 = 0;
     if (incumbent) |inc| if (inc.len == rows.len) {
-        if (considerWith(rows, provider, inc, base_ms_per_tok, 0, 0, &decision)) {
+        if (considerWith(rows, provider, inc, plain, 0, 0, &decision)) {
             retained_incumbent = inc;
             challenger_min_rate = decision.rate * (1.0 + SWITCH_HYSTERESIS);
         }
@@ -212,14 +234,14 @@ pub fn chooseWithIncumbent(rows: []const Row, provider: anytype, incumbent: ?[]c
         var base: [MAX_ROWS]u8 = @splat(0);
         for (rows, 0..) |row, i| base[i] = @min(width, row.cap);
         if (retained_incumbent == null or !std.mem.eql(u8, base[0..rows.len], retained_incumbent.?)) {
-            _ = considerWith(rows, provider, base[0..rows.len], base_ms_per_tok, entry_margin, challenger_min_rate, &decision);
+            _ = considerWith(rows, provider, base[0..rows.len], plain, entry_margin, challenger_min_rate, &decision);
         }
         for (rows, 0..) |row, i| {
             for ([_]u8{ base[i] -| 1, @min(base[i] + 1, row.cap), 0 }) |near| {
                 var candidate = base;
                 candidate[i] = near;
                 if (retained_incumbent == null or !std.mem.eql(u8, candidate[0..rows.len], retained_incumbent.?)) {
-                    _ = considerWith(rows, provider, candidate[0..rows.len], base_ms_per_tok, entry_margin, challenger_min_rate, &decision);
+                    _ = considerWith(rows, provider, candidate[0..rows.len], plain, entry_margin, challenger_min_rate, &decision);
                 }
             }
         }
@@ -239,7 +261,7 @@ pub fn chooseWithIncumbent(rows: []const Row, provider: anytype, incumbent: ?[]c
             for (order[0 .. rows.len - 1]) |i| {
                 candidate[i] = if (drop) 0 else @min(width * 2, @min(rows[i].cap, MAX_DEPTH));
                 if (retained_incumbent == null or !std.mem.eql(u8, candidate[0..rows.len], retained_incumbent.?)) {
-                    _ = considerWith(rows, provider, candidate[0..rows.len], base_ms_per_tok, entry_margin, challenger_min_rate, &decision);
+                    _ = considerWith(rows, provider, candidate[0..rows.len], plain, entry_margin, challenger_min_rate, &decision);
                 }
             }
         }
@@ -377,7 +399,7 @@ test "mean cost compares against the optimistic ordinary mean rather than a sing
         lower: f32 = 19,
         pub fn price(self: *@This(), widths: []const u8) ?Price {
             if (std.mem.allEqual(u8, widths, 0)) return .{ .ms = 20, .variance = 4, .samples = 100, .mean_lower_ms = self.lower };
-            if (std.mem.allEqual(u8, widths, 1)) return .{ .ms = 34, .variance = 4, .samples = 100, .mean_upper_ms = 35 };
+            if (std.mem.allEqual(u8, widths, 1)) return .{ .ms = 34, .variance = 4, .samples = 100, .mean_upper_ms = 36 };
             return null;
         }
     };
@@ -423,6 +445,47 @@ test "declines unmeasured rounds and row counts above MAX_ROWS" {
     fixture.calls = 0;
     _ = choose(&rows, &fixture);
     try testing.expectEqual(@as(usize, 0), fixture.calls);
+}
+
+test "c=4 noisy MoE (pm6ms jitter, 80% acceptance) stays speculative at draft 2-3, not plain_gain" {
+    // Live trace shape: plain c=4 = 69ms (~58 tok/s/row => 232 agg), spec {2,2,2,2}
+    // ~79ms for ~2.34 tok/row at 80% acceptance => ~118 agg tok/s*... prices below
+    // are round-trip means; SEM = 2*sqrt(var/mws) with var 36, mws 1/19 => ~2.75ms.
+    const Provider = struct {
+        low_acc: bool = false,
+        pub fn price(self: *@This(), widths: []const u8) ?Price {
+            if (std.mem.allEqual(u8, widths, 0)) return .{ .ms = 69, .variance = 36, .samples = 100, .mean_lower_ms = 66.25 };
+            if (std.mem.allEqual(u8, widths, 1)) return .{ .ms = 74, .variance = 36, .samples = 100, .mean_upper_ms = 76.75 };
+            if (std.mem.allEqual(u8, widths, 2)) return .{ .ms = if (self.low_acc) 130 else 79, .variance = 36, .samples = 100, .mean_upper_ms = if (self.low_acc) 132.75 else 81.75 };
+            if (std.mem.allEqual(u8, widths, 3)) return .{ .ms = if (self.low_acc) 150 else 88, .variance = 36, .samples = 100, .mean_upper_ms = if (self.low_acc) 152.75 else 90.75 };
+            return null;
+        }
+    };
+    var history: History = .{};
+    for (0..100) |_| history.observe(3, 2); // ~67% per-position; expected(2)~2.6/row
+    const rows: [4]Row = @splat(.{ .history = &history, .cap = 4, .latency_ms = 250 });
+    var provider: Provider = .{};
+    const decision = choose(&rows, &provider);
+    // Must NOT fall back to plain: profitable speculative width wins.
+    var any_spec = false;
+    for (decision.widths[0..4]) |w| any_spec = any_spec or w > 0;
+    try testing.expect(any_spec);
+    try testing.expect(decision.rate > decision.plain_rate);
+    // Truly low-acceptance prices that lose on mean must still bail to plain.
+    var poor: History = .{};
+    for (0..100) |_| poor.observe(4, 0);
+    const poor_rows: [4]Row = @splat(.{ .history = &poor, .cap = 4, .latency_ms = 250 });
+    provider.low_acc = true;
+    const bail = choose(&poor_rows, &provider);
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, bail.widths[0..4]);
+}
+
+test "combinedMeanSigma is quadrature, not additive 4-sigma" {
+    const plain: Price = .{ .ms = 69, .mean_lower_ms = 66.25, .samples = 100 };
+    const spec: Price = .{ .ms = 79, .mean_upper_ms = 81.75, .samples = 100 };
+    // sems 1.375 each => combined 1.94, vs additive 2.75.
+    try testing.expectApproxEqAbs(@as(f32, 1.944), combinedMeanSigma(plain, spec), 0.01);
+    try testing.expect(combinedMeanSigma(plain, spec) < 2.75);
 }
 
 pub const Action = enum { plain, prime, speculate };

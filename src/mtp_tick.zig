@@ -461,7 +461,7 @@ const PlannerPrices = struct {
                 const slope_guard: f32 = if (d_cand > d_ref) 1.05 else 1.0;
                 const delta = @max(@as(f32, 0), entry.cell.ms - plain.ms);
                 const ms = plain.ms + delta * ratio * slope_guard;
-                const std_dev = @sqrt(plain.variance) + @sqrt(entry.variance) * ratio;
+                const std_dev = @sqrt(plain.variance + entry.variance * ratio * ratio);
                 const mean_dev = @sqrt(@max(@as(f32, 0), entry.variance * entry.mean_weight_sq)) * ratio;
                 const plain_mean_sigma = plainMeanSigma(plain);
                 const upper = ms + 2 * std_dev;
@@ -472,7 +472,7 @@ const PlannerPrices = struct {
                         .ms = ms,
                         .variance = std_dev * std_dev,
                         .samples = @min(plain.samples, entry.cell.n),
-                        .mean_upper_ms = ms + 2 * (plain_mean_sigma + mean_dev),
+                        .mean_upper_ms = ms + 2 * @sqrt(plain_mean_sigma * plain_mean_sigma + mean_dev * mean_dev),
                     };
                 }
             } else if (w_cand <= w_ref) {
@@ -495,7 +495,7 @@ const PlannerPrices = struct {
                 const ratio = @as(f32, @floatFromInt(d_cand)) / @as(f32, @floatFromInt(d_ref));
                 const delta = @max(@as(f32, 0), entry.cell.ms - pm);
                 const ms = plain.ms + delta * ratio * 1.05;
-                const std_dev = @sqrt(plain.variance) + @sqrt(entry.variance) * ratio;
+                const std_dev = @sqrt(plain.variance + entry.variance * ratio * ratio);
                 const mean_dev = @sqrt(@max(@as(f32, 0), entry.variance * entry.mean_weight_sq)) * ratio;
                 const plain_mean_sigma = plainMeanSigma(plain);
                 const upper = ms + 2 * std_dev;
@@ -506,7 +506,7 @@ const PlannerPrices = struct {
                         .ms = ms,
                         .variance = std_dev * std_dev,
                         .samples = @min(@min(plain.samples, entry.cell.n), plain_m_samples),
-                        .mean_upper_ms = ms + 2 * (plain_mean_sigma + mean_dev),
+                        .mean_upper_ms = ms + 2 * @sqrt(plain_mean_sigma * plain_mean_sigma + mean_dev * mean_dev),
                     };
                 }
             }
@@ -579,9 +579,12 @@ const PlannerPrices = struct {
         const plain = self.sample(zeros[0..zn], zero_widths[0..zn], .trusted) orelse
             self.plainOwn(zn) orelse return null;
         const spec = self.sample(positive[0..pn], drafts[0..pn], .trusted) orelse return null;
-        const deviation = @sqrt(plain.variance) + @sqrt(spec.variance);
-        const plain_mean_dev = 2 * plainMeanSigma(plain);
-        return .{ .ms = plain.ms + spec.ms, .variance = deviation * deviation, .samples = @min(plain.samples, spec.samples), .mean_upper_ms = if (spec.mean_upper_ms) |bound| plain.ms + plain_mean_dev + bound else null, .mean_lower_ms = null };
+        // Independent halves add in quadrature (was a linear sum inflating both
+        // the single-round envelope and the SEM by up to sqrt(2) on c=4 mixes).
+        const deviation = @sqrt(plain.variance + spec.variance);
+        const spec_mean_sigma: f32 = if (spec.mean_upper_ms) |up| @max(@as(f32, 0), up - spec.ms) * 0.5 else @sqrt(@max(@as(f32, 0), spec.variance));
+        const mean_sigma = @sqrt(plainMeanSigma(plain) * plainMeanSigma(plain) + spec_mean_sigma * spec_mean_sigma);
+        return .{ .ms = plain.ms + spec.ms, .variance = deviation * deviation, .samples = @min(plain.samples, spec.samples), .mean_upper_ms = plain.ms + spec.ms + 2 * mean_sigma, .mean_lower_ms = null };
     }
 
     /// A probe round's predicted upper bound. `binding`: it rests on standing prices of both the drafting rows and
