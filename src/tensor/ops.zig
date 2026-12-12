@@ -488,6 +488,23 @@ fn flatMask(inputs: []const *Tensor, size: usize) ?u3 {
     return mask;
 }
 
+fn vec4OkDtype(d: Dtype) bool {
+    return d != .bool_ and core.itemSize(d) <= 4;
+}
+
+fn vec4Aligned(t: *const Tensor) bool {
+    const need = core.itemSize(t.dtype) * 4;
+    return (t.store.at + t.offset) % need == 0;
+}
+
+fn stridesVec4Aligned(g: *const Grid, s: *const [max_dims]i64) bool {
+    if (s[g.ndim - 1] != 1) return false;
+    for (0..g.ndim - 1) |d| {
+        if (g.shape[d] > 1 and @rem(s[d], 4) != 0) return false;
+    }
+    return true;
+}
+
 /// Inputs `expr` reads: `x` always, then `y` and `z` where it names them.
 fn exprInputs(comptime expr: []const u8) usize {
     const names = [_][]const u8{ "x", "y", "z" };
@@ -536,11 +553,25 @@ fn elementwise(comptime tag: []const u8, comptime n_in: usize, inputs: []const *
     const g = Grid.of(out_shape);
     const mode: spec.ElemMode = if (narrow and g.ndim == 3) .g3 else if (narrow) .i32 else .wide;
     const pipeline = try elemKernel(tag, mode, types[0..n_in], out_dtype);
+    var in_strides: [3][max_dims]i64 = undefined;
+    var use_vec4 = narrow and vec4OkDtype(out_dtype) and
+        g.shape[g.ndim - 1] >= 4 and (g.shape[g.ndim - 1] & 3) == 0 and
+        vec4Aligned(out);
+    for (inputs, 0..) |in, i| {
+        in_strides[i] = g.strides(in);
+        if (use_vec4) {
+            if (in.dtype != out_dtype) {
+                use_vec4 = false;
+            } else if (in_strides[i][g.ndim - 1] != 0) {
+                use_vec4 = vec4Aligned(in) and stridesVec4Aligned(&g, &in_strides[i]);
+            }
+        }
+    }
     const p = try core.pass();
     p.pipeline(pipeline);
     for (inputs, 0..) |in, i| {
         core.bind(p, in, 2 * i);
-        const s = g.strides(in);
+        const s = in_strides[i];
         if (narrow) {
             var s32: [max_dims]i32 = undefined;
             for (0..g.ndim) |d| s32[d] = @intCast(s[d]);
@@ -550,7 +581,9 @@ fn elementwise(comptime tag: []const u8, comptime n_in: usize, inputs: []const *
     core.bindOut(p, out, base);
     p.bytes(std.mem.sliceAsBytes(g.shape[0..g.ndim]), base + 1);
     p.constant(@as(c_int, @intCast(g.ndim)), base + 2);
-    core.dispatch(p, g.size, g.groupFor(pipeline));
+    var disp = g;
+    if (use_vec4) disp.size.x = @intCast(@divExact(g.shape[g.ndim - 1], 4));
+    core.dispatch(p, disp.size, disp.groupFor(pipeline));
     return out;
 }
 
@@ -776,7 +809,13 @@ fn copyInto(dst: *Tensor, src: *Tensor) Error!void {
     p.bytes(std.mem.sliceAsBytes(s_out[0..g.ndim]), 3);
     p.bytes(std.mem.sliceAsBytes(g.shape[0..g.ndim]), 4);
     p.constant(@as(c_int, @intCast(g.ndim)), 5);
-    core.dispatch(p, g.size, g.groupFor(pipeline));
+    const use_vec4 = src.dtype == dst.dtype and vec4OkDtype(dst.dtype) and
+        g.shape[g.ndim - 1] >= 4 and (g.shape[g.ndim - 1] & 3) == 0 and
+        vec4Aligned(dst) and stridesVec4Aligned(&g, &s_out) and
+        (s_in[g.ndim - 1] == 0 or (vec4Aligned(src) and stridesVec4Aligned(&g, &s_in)));
+    var disp = g;
+    if (use_vec4) disp.size.x = @intCast(@divExact(g.shape[g.ndim - 1], 4));
+    core.dispatch(p, disp.size, disp.groupFor(pipeline));
 }
 
 pub fn concatenate(parts: []const *Tensor, axis_in: c_int) Error!*Tensor {

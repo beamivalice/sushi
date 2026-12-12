@@ -66,7 +66,11 @@ fn appendSubst(out: *std.ArrayList(u8), a: std.mem.Allocator, text: []const u8, 
     }
 }
 
-fn emitElemPrologue(
+fn vecOkDtype(d: Dtype) bool {
+    return d != .bool_ and spec.ByteWidth.of(d) != .w8;
+}
+
+fn emitElemSignature(
     out: *std.ArrayList(u8),
     a: std.mem.Allocator,
     fn_name: []const u8,
@@ -74,7 +78,6 @@ fn emitElemPrologue(
     in_metal: []const []const u8,
     out_metal: []const u8,
 ) !void {
-    const names = [_][]const u8{ "x", "y", "z" };
     const n_in = in_metal.len;
     switch (variant) {
         .flat => {
@@ -86,12 +89,8 @@ fn emitElemPrologue(
                 \\  device {s}* out [[buffer({d})]],
                 \\  const constant uint& n [[buffer({d})]],
                 \\  uint at [[thread_position_in_grid]]) {{
-                \\  for (uint e = at * {d}u; e < min(n, at * {d}u + {d}u); ++e) {{
                 \\
-            , .{ out_metal, n_in, n_in + 1, spec.flat_per_thread, spec.flat_per_thread, spec.flat_per_thread });
-            for (0..n_in) |i| {
-                try out.print(a, "    const {s} {s} = in{d}[FC_B{d} ? 0u : e];\n", .{ in_metal[i], names[i], i, i });
-            }
+            , .{ out_metal, n_in, n_in + 1 });
         },
         .i32, .wide => {
             const wide = variant == .wide;
@@ -113,6 +112,42 @@ fn emitElemPrologue(
                 \\  uint3 grid [[threads_per_grid]]) {{
                 \\
             , .{ out_metal, base, base + 1, base + 2 });
+        },
+    }
+}
+
+fn emitElemPrologue(
+    out: *std.ArrayList(u8),
+    a: std.mem.Allocator,
+    fn_name: []const u8,
+    variant: ElemVariant,
+    in_metal: []const []const u8,
+    out_metal: []const u8,
+) !void {
+    try emitElemSignature(out, a, fn_name, variant, in_metal, out_metal);
+    try emitElemScalarSetup(out, a, variant, in_metal);
+}
+
+fn emitElemScalarSetup(
+    out: *std.ArrayList(u8),
+    a: std.mem.Allocator,
+    variant: ElemVariant,
+    in_metal: []const []const u8,
+) !void {
+    const names = [_][]const u8{ "x", "y", "z" };
+    const n_in = in_metal.len;
+    switch (variant) {
+        .flat => {
+            try out.print(a,
+                \\  for (uint e = at * {d}u; e < min(n, at * {d}u + {d}u); ++e) {{
+                \\
+            , .{ spec.flat_per_thread, spec.flat_per_thread, spec.flat_per_thread });
+            for (0..n_in) |i| {
+                try out.print(a, "    const {s} {s} = in{d}[FC_B{d} ? 0u : e];\n", .{ in_metal[i], names[i], i, i });
+            }
+        },
+        .i32, .wide => {
+            const wide = variant == .wide;
             for (0..n_in) |i| {
                 if (wide) {
                     try out.print(a, "  const {s} {s} = in{d}[sushi_loc(at, shape, s{d}, ndim)];\n", .{ in_metal[i], names[i], i, i });
@@ -129,6 +164,27 @@ fn emitElemPrologue(
     }
 }
 
+fn emitFoldedSwitch(
+    out: *std.ArrayList(u8),
+    a: std.mem.Allocator,
+    indent: []const u8,
+    lhs: []const u8,
+    in_types: []const Dtype,
+    out_type: Dtype,
+    cases: []const FoldedCase,
+) !void {
+    const d = in_types[0];
+    try out.print(a, "{s}switch (FC_OP) {{\n", .{indent});
+    for (cases) |c| {
+        if (!d.matchesRule(c.rule)) continue;
+        const expr = if (d.isUnsignedInt()) (c.unsigned_expr orelse c.expr) else c.expr;
+        try out.print(a, "{s}  case {d}: {s} = ", .{ indent, c.op_id, lhs });
+        try appendSubst(out, a, expr, in_types, out_type);
+        try out.appendSlice(a, "; break;\n");
+    }
+    try out.print(a, "{s}}}\n", .{indent});
+}
+
 fn emitFoldedElem(
     out: *std.ArrayList(u8),
     a: std.mem.Allocator,
@@ -138,21 +194,64 @@ fn emitFoldedElem(
     out_type: Dtype,
     cases: []const FoldedCase,
 ) !void {
+    const names = [_][]const u8{ "x", "y", "z" };
     var in_metal: [3][]const u8 = undefined;
     for (in_types, 0..) |d, i| in_metal[i] = d.metalType();
-    try emitElemPrologue(out, a, fn_name, variant, in_metal[0..in_types.len], out_type.metalType());
-    const indent = if (variant == .flat) "    " else "  ";
-    const dst = if (variant == .flat) "e" else "dst";
-    const d = in_types[0];
-    try out.print(a, "{s}switch (FC_OP) {{\n", .{indent});
-    for (cases) |c| {
-        if (!d.matchesRule(c.rule)) continue;
-        const expr = if (d.isUnsignedInt()) (c.unsigned_expr orelse c.expr) else c.expr;
-        try out.print(a, "{s}  case {d}: out[{s}] = ", .{ indent, c.op_id, dst });
-        try appendSubst(out, a, expr, in_types, out_type);
-        try out.appendSlice(a, "; break;\n");
+    const out_m = out_type.metalType();
+    const vec4_ok = (variant == .flat or variant == .i32) and vecOkDtype(out_type) and blk: {
+        for (in_types) |it| if (it != out_type) break :blk false;
+        break :blk true;
+    };
+    try emitElemSignature(out, a, fn_name, variant, in_metal[0..in_types.len], out_m);
+    if (vec4_ok and variant == .flat) {
+        try out.print(a,
+            \\  const uint dst0 = at * {d}u;
+            \\  if (dst0 + 4u <= n && (ulong(out) & (ulong(sizeof(vec<{s}, 4>)) - 1u)) == 0u
+        , .{ spec.flat_per_thread, out_m });
+        for (0..in_types.len) |i| {
+            try out.print(a, " && (FC_B{d} || (ulong(in{d}) & (ulong(sizeof(vec<{s}, 4>)) - 1u)) == 0u)", .{ i, i, out_m });
+        }
+        try out.appendSlice(a, ") {\n");
+        for (0..in_types.len) |i| {
+            try out.print(a, "    const vec<{s}, 4> {s}v = FC_B{d} ? vec<{s}, 4>(in{d}[0]) : *(const device vec<{s}, 4>*)(in{d} + dst0);\n", .{ out_m, names[i], i, out_m, i, out_m, i });
+        }
+        try out.print(a, "    vec<{s}, 4> ov;\n    for (uint lane = 0u; lane < 4u; ++lane) {{\n", .{out_m});
+        for (0..in_types.len) |i| {
+            try out.print(a, "      const {s} {s} = {s}v[lane];\n", .{ out_m, names[i], names[i] });
+        }
+        try emitFoldedSwitch(out, a, "      ", "ov[lane]", in_types, out_type, cases);
+        try out.print(a, "    }}\n    *(device vec<{s}, 4>*)(out + dst0) = ov;\n    return;\n  }}\n", .{out_m});
+    } else if (vec4_ok and variant == .i32) {
+        try out.appendSlice(a,
+            \\  if (ulong(grid.x) * 4ul == ulong(uint(shape[ndim - 1]))) {
+            \\    const uint3 at4 = uint3(at.x * 4u, at.y, at.z);
+            \\
+        );
+        for (0..in_types.len) |i| {
+            try out.print(a,
+                \\    const int loc{d} = FC_G3 ? (int(at4.x) * s{d}[2] + int(at4.y) * s{d}[1] + int(at4.z) * s{d}[0]) : sushi_loc32(at4, shape, s{d}, ndim);
+                \\    const vec<{s}, 4> {s}v = (s{d}[ndim - 1] == 0) ? vec<{s}, 4>(in{d}[loc{d}]) : *(const device vec<{s}, 4>*)(in{d} + loc{d});
+                \\
+            , .{ i, i, i, i, i, out_m, names[i], i, out_m, i, i, out_m, i, i });
+        }
+        try out.print(a, "    vec<{s}, 4> ov;\n    for (uint lane = 0u; lane < 4u; ++lane) {{\n", .{out_m});
+        for (0..in_types.len) |i| {
+            try out.print(a, "      const {s} {s} = {s}v[lane];\n", .{ out_m, names[i], names[i] });
+        }
+        try emitFoldedSwitch(out, a, "      ", "ov[lane]", in_types, out_type, cases);
+        try out.print(a,
+            \\    }}
+            \\    const uint dst4 = (at.x + grid.x * (at.y + grid.y * at.z)) * 4u;
+            \\    *(device vec<{s}, 4>*)(out + dst4) = ov;
+            \\    return;
+            \\  }}
+            \\
+        , .{out_m});
     }
-    try out.print(a, "{s}}}\n", .{indent});
+    try emitElemScalarSetup(out, a, variant, in_metal[0..in_types.len]);
+    const indent = if (variant == .flat) "    " else "  ";
+    const lhs = if (variant == .flat) "out[e]" else "out[dst]";
+    try emitFoldedSwitch(out, a, indent, lhs, in_types, out_type, cases);
     if (variant == .flat) try out.appendSlice(a, "  }\n");
     try out.appendSlice(a, "}\n");
 }
@@ -221,6 +320,8 @@ fn emitOpKernel(ub: *OpsBuffers, unit: OpsUnit, fn_name: []const u8, k: OpKernel
         },
         .cast => |s| try emitCast(out, a, fn_name, s.variant, s.in_dtype),
         .copy_into => |in_d| {
+            const im = in_d.metalType();
+            const vec_ok = vecOkDtype(in_d);
             try out.print(a,
                 \\[[kernel]] void {s}(
                 \\  const device {s}* in [[buffer(0)]],
@@ -229,12 +330,28 @@ fn emitOpKernel(ub: *OpsBuffers, unit: OpsUnit, fn_name: []const u8, k: OpKernel
                 \\  const constant long* so [[buffer(3)]],
                 \\  const constant int* shape [[buffer(4)]],
                 \\  const constant int& ndim [[buffer(5)]],
-                \\  uint3 at [[thread_position_in_grid]]) {{
+                \\  uint3 at [[thread_position_in_grid]]{s}) {{
+                \\
+            , .{ fn_name, im, if (vec_ok) ",\n  uint3 grid [[threads_per_grid]]" else "" });
+            if (vec_ok) {
+                try out.print(a,
+                    \\  if (FC_OP == {d} && ulong(grid.x) * 4ul == ulong(uint(shape[ndim - 1]))) {{
+                    \\    const uint3 at4 = uint3(at.x * 4u, at.y, at.z);
+                    \\    const long src4 = sushi_loc(at4, shape, s0, ndim);
+                    \\    const long dst4 = sushi_loc(at4, shape, so, ndim);
+                    \\    *(device vec<{s}, 4>*)(reinterpret_cast<device {s}*>(out) + dst4) =
+                    \\      (s0[ndim - 1] == 0) ? vec<{s}, 4>(in[src4]) : *(const device vec<{s}, 4>*)(in + src4);
+                    \\    return;
+                    \\  }}
+                    \\
+                , .{ @intFromEnum(in_d), im, im, im, im });
+            }
+            try out.print(a,
                 \\  const {s} x = in[sushi_loc(at, shape, s0, ndim)];
                 \\  const long dst = sushi_loc(at, shape, so, ndim);
                 \\  switch (FC_OP) {{
                 \\
-            , .{ fn_name, in_d.metalType(), in_d.metalType() });
+            , .{im});
             for (Dtype.all) |to| {
                 if (to == .bool_ and (in_d == .float32 or in_d == .bfloat16)) {
                     try out.print(a, "    case {d}: reinterpret_cast<device bool*>(out)[dst] = sushi_true(x); break;\n", .{@intFromEnum(to)});
