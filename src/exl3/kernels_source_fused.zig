@@ -509,7 +509,7 @@ pub const PAIR_GEMV_SOURCE: [:0]const u8 =
     \\    }
     \\    y[(size_t)(slot * uint(NSPLIT) + split) * (size_t)(ODIM) + (ot + o) * TILE + (lid & 15u)] = exl3_out(sum);
     \\  }
-    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  if (proj == 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
     \\}
 ;
 
