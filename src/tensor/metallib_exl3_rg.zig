@@ -361,13 +361,15 @@ fn hdrFzSnaxStage() ?custom.SourceFn {
     }.f;
 }
 
-// Each 16-column tile is aligned for four adjacent outputs. Keep the producer
-// layout and sum the same four SIMD groups in order for each component.
 fn vectorizeSnaxG2(a: std.mem.Allocator, body: []const u8, comptime down: bool) ![]u8 {
-    var s = try common.replaceOnceAlloc(a, body, "threadgroup float partial[", "alignas(16) threadgroup float partial[");
+    // Give each SIMD group a plane of up to four 16-column tiles. Adjacent
+    // float4 readers then stay contiguous across tile boundaries, with t
+    // already equal to (j * OTPT + o) * 16 + e. Sum groups in original order.
+    var s = try common.replaceOnceAlloc(a, body, "threadgroup float partial[", "constexpr uint PLANE = 16u * OTPT_CAP * uint(GROUP); alignas(16) threadgroup float partial[");
+    s = try common.replaceAllAlloc(a, s, "partial[((j * uint(OTPT) + o) * SGS + sg) * 16u + pcol", "partial[sg * PLANE + (j * uint(OTPT) + o) * 16u + pcol");
     s = try common.replaceAllAlloc(a, s, "for (uint t = lid; t < 16u * uint(OTPT) * m; t += 128u) {", "for (uint t = lid * 4u; t < 16u * uint(OTPT) * m; t += 512u) {");
     s = try common.replaceAllAlloc(a, s, "float sum = 0.0f;", "float4 sum = float4(0.0f);");
-    s = try common.replaceAllAlloc(a, s, "sum += partial[((j * uint(OTPT) + o) * SGS + g) * 16u + e];", "sum += *(const threadgroup float4 *)&partial[((j * uint(OTPT) + o) * SGS + g) * 16u + e];");
+    s = try common.replaceAllAlloc(a, s, "sum += partial[((j * uint(OTPT) + o) * SGS + g) * 16u + e];", "sum += *(const threadgroup float4 *)&partial[g * PLANE + t];");
     const row = if (down) "(size_t)mj" else "(size_t)(mj * uint(NSPLIT) + split)";
     const index = row ++ " * (size_t)(ODIM) + (ot + o) * TILE + e";
     const scalar = if (down) "half" else "";
