@@ -375,6 +375,10 @@ fn emitOpKernel(ub: *OpsBuffers, unit: OpsUnit, fn_name: []const u8, k: OpKernel
             , .{ fn_name, bw.metalType(), spec.flat_per_thread, spec.flat_per_thread, spec.flat_per_thread });
         },
         .red => |d| {
+            const mt = d.metalType();
+            const sum_id = @intFromEnum(spec.RedOp.sum);
+            const is64 = d == .uint64 or d == .int64;
+            const is_signed = d.isSignedInt();
             try out.print(a,
                 \\[[kernel]] void {s}(
                 \\  const device {s}* in [[buffer(0)]],
@@ -385,7 +389,107 @@ fn emitOpKernel(ub: *OpsBuffers, unit: OpsUnit, fn_name: []const u8, k: OpKernel
                 \\  const constant long& step [[buffer(5)]],
                 \\  const constant int& count [[buffer(6)]],
                 \\  uint3 at [[thread_position_in_grid]],
-                \\  uint3 grid [[threads_per_grid]]) {{
+                \\  uint3 grid [[threads_per_grid]],
+                \\  uint3 tgp [[threadgroup_position_in_grid]],
+                \\  uint3 ltid [[thread_position_in_threadgroup]],
+                \\  uint3 tgsz [[threads_per_threadgroup]],
+                \\  uint3 ntg [[threadgroups_per_grid]]{s}) {{
+            , .{ fn_name, mt, mt, if (is64) "" else ",\n  uint lane [[thread_index_in_simdgroup]],\n  uint sg [[simdgroup_index_in_threadgroup]]" });
+            // Threadgroup-parallel fast path: the host dispatches one threadgroup of
+            // tg_w threads per output element (grid.x == out.x * tg_w, which never equals
+            // shape[ndim-1] on that dispatch) and tgp is the output coordinate. The scalar
+            // loop below stays exact for the original one-thread-per-output dispatch.
+            if (is64) {
+                const neut64: []const u8 = if (d == .uint64) "uint64_t(0)" else "metal::numeric_limits<int64_t>::min()";
+                try out.print(a,
+                    \\  threadgroup {s} sm[1024];
+                    \\  if (tgsz.y == 1u && tgsz.z == 1u && tgsz.x > 1u && tgsz.x <= 1024u && (tgsz.x & (tgsz.x - 1u)) == 0u && grid.x != uint(shape[ndim - 1])) {{
+                    \\    const uint tid = ltid.x;
+                    \\    const uint nthreads = tgsz.x;
+                    \\    const long base_loc = sushi_loc(tgp, shape, s0, ndim);
+                    \\    const long cnt = long(count);
+                    \\    const bool is_sum = (FC_OP == {d});
+                    \\    {s} acc = is_sum ? {s}(0) : {s};
+                    \\    for (long kk = long(tid); kk < cnt; kk += long(nthreads)) {{
+                    \\      const {s} elem = in[base_loc + kk * step];
+                    \\      if (is_sum) {{ acc += elem; }} else {{ acc = max(acc, elem); }}
+                    \\    }}
+                    \\    sm[tid] = acc;
+                    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    \\    for (uint stride = nthreads >> 1u; stride > 0u; stride >>= 1u) {{
+                    \\      if (tid < stride) {{
+                    \\        sm[tid] = is_sum ? (sm[tid] + sm[tid + stride]) : max(sm[tid], sm[tid + stride]);
+                    \\      }}
+                    \\      threadgroup_barrier(mem_flags::mem_threadgroup);
+                    \\    }}
+                    \\    if (tid == 0u) {{ out[sushi_flat(tgp, ntg)] = sm[0]; }}
+                    \\    return;
+                    \\  }}
+                    \\
+                , .{ mt, sum_id, mt, mt, neut64, mt });
+            } else {
+                const combine: []const u8 = if (is_signed)
+                    "if (is_sum) { acc += uint32_t(elem); } else { acc = max(acc, uint32_t(int32_t(elem)) ^ 0x80000000u); }"
+                else
+                    "if (is_sum) { acc += uint32_t(elem); } else { acc = max(acc, uint32_t(elem)); }";
+                try out.print(a,
+                    \\  threadgroup uint sm[32];
+                    \\  if (tgsz.y == 1u && tgsz.z == 1u && tgsz.x > 1u && tgsz.x <= 1024u && (tgsz.x & 31u) == 0u && grid.x != uint(shape[ndim - 1])) {{
+                    \\    const uint tid = ltid.x;
+                    \\    const uint nthreads = tgsz.x;
+                    \\    const long base_loc = sushi_loc(tgp, shape, s0, ndim);
+                    \\    const long cnt = long(count);
+                    \\    const bool is_sum = (FC_OP == {d});
+                    \\    uint acc = 0u;
+                    \\    bool vec_done = false;
+                    \\    if (step == 1 && cnt >= long(nthreads) * 4l && (ulong(in + base_loc) & (ulong(sizeof(vec<{s}, 4>)) - 1ul)) == 0ul) {{
+                    \\      const long chunk = long(nthreads) * 4l;
+                    \\      const long vec_end = (cnt / chunk) * chunk;
+                    \\      for (long k = long(tid) * 4l; k < vec_end; k += chunk) {{
+                    \\        const vec<{s}, 4> vv = *(const device vec<{s}, 4>*)(in + base_loc + k);
+                    \\        for (uint lane4 = 0u; lane4 < 4u; ++lane4) {{
+                    \\          const {s} elem = vv[lane4];
+                    \\          {s}
+                    \\        }}
+                    \\      }}
+                    \\      for (long kk = vec_end + long(tid); kk < cnt; kk += long(nthreads)) {{
+                    \\        const {s} elem = in[base_loc + kk];
+                    \\        {s}
+                    \\      }}
+                    \\      vec_done = true;
+                    \\    }}
+                    \\    if (!vec_done) {{
+                    \\      for (long kk = long(tid); kk < cnt; kk += long(nthreads)) {{
+                    \\        const {s} elem = in[base_loc + kk * step];
+                    \\        {s}
+                    \\      }}
+                    \\    }}
+                    \\    const uint partial = is_sum ? simd_sum(acc) : simd_max(acc);
+                    \\    if (lane == 0u) {{ sm[sg] = partial; }}
+                    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    \\    if (sg == 0u) {{
+                    \\      const uint v = (lane < (nthreads >> 5u)) ? sm[lane] : 0u;
+                    \\      const uint fin = is_sum ? simd_sum(v) : simd_max(v);
+                    \\      if (lane == 0u) {{
+                    \\        const long dst = sushi_flat(tgp, ntg);
+                , .{ sum_id, mt, mt, mt, mt, combine, mt, combine, mt, combine });
+                if (is_signed) {
+                    try out.print(a,
+                        \\        if (is_sum) {{ out[dst] = {s}(as_type<int32_t>(fin)); }} else {{ out[dst] = {s}(as_type<int32_t>(fin ^ 0x80000000u)); }}
+                        \\
+                    , .{ mt, mt });
+                } else {
+                    try out.print(a, "        out[dst] = {s}(fin);\n", .{mt});
+                }
+                try out.appendSlice(a,
+                    \\      }
+                    \\    }
+                    \\    return;
+                    \\  }
+                    \\
+                );
+            }
+            try out.print(a,
                 \\  long loc = sushi_loc(at, shape, s0, ndim);
                 \\  {s} acc = in[loc];
                 \\  for (int k = 1; k < count; ++k) {{
@@ -399,7 +503,7 @@ fn emitOpKernel(ub: *OpsBuffers, unit: OpsUnit, fn_name: []const u8, k: OpKernel
                 \\  out[sushi_flat(at, grid)] = acc;
                 \\}}
                 \\
-            , .{ fn_name, d.metalType(), d.metalType(), d.metalType(), @intFromEnum(spec.RedOp.sum) });
+            , .{ mt, sum_id });
         },
         .concat => |c| {
             const names = [_][]const u8{ "a", "b", "c", "d", "e", "f", "g", "h", "p8", "p9", "p10", "p11", "p12", "p13", "p14", "p15" };
