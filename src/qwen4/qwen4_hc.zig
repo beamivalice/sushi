@@ -510,6 +510,152 @@ pub fn addVerifyPle(self: *Trunk, row: anytype, pw: *const PleWeights, layer: us
     row.h = with_ple;
 }
 
+/// Batched `addVerifyPle` for every live verify/decode row: ONE wait for all slots' ids,
+/// ONE `NgramTable` gather fan-out (`BatchPool.runNarrow` when `<= MAX_ROWS`, `runWide` /
+/// chunked pool rounds when `> MAX_ROWS`) across all slots' hashed rows, then each slot's
+/// own state commit + `pleForwardFromEmb` + `h += add` in slot order (bit-identical to the
+/// serial loop).
+/// Eager-only: if any slot uses inherit-and-defer PLE (`lazy_ids` off-engine and per-row
+/// `pleDeferrable`) or falls outside the stack-staged bounds (`rows.len > MAX_BATCH_ROWS` or
+/// `seq` not in `1..16`), falls back to the serial loop.
+/// Rollback: entries are never mutated before the per-row commit loop (after `mlx.newData`),
+/// so any host-read, allocation, or gather failure leaves all entries untouched, and a
+/// mid-loop fault on row `i` leaves rows `i+1..rows.len-1` untouched (matching serial).
+pub fn addVerifyPleBatch(self: *Trunk, rows: anytype, pw: *const PleWeights, layer: usize) !void {
+    if (rows.len == 0) return;
+    if (rows.len == 1) {
+        self.fwd_gen = rows[0].generation;
+        try addVerifyPle(self, &rows[0], pw, layer, 0);
+        return;
+    }
+    const st = self.arch_state.qwen4.model orelse {
+        for (rows, 0..) |*row, i| {
+            self.fwd_gen = row.generation;
+            try addVerifyPle(self, row, pw, layer, i);
+        }
+        return;
+    };
+    const is_engine = mlx.engine.isStream(self.s);
+    if (rows.len > MAX_BATCH_ROWS) {
+        for (rows, 0..) |*r2, i| {
+            self.fwd_gen = r2.generation;
+            try addVerifyPle(self, r2, pw, layer, i);
+        }
+        return;
+    }
+    var total_n: usize = 0;
+    for (rows) |row| {
+        if (row.seq <= 0 or row.seq > 16 or (row.ctx.lazy_ids and !is_engine and pleDeferrable(&self.config, @intCast(row.seq)))) {
+            for (rows, 0..) |*r2, i| {
+                self.fwd_gen = r2.generation;
+                try addVerifyPle(self, r2, pw, layer, i);
+            }
+            return;
+        }
+        total_n += @intCast(row.seq);
+    }
+    const nh: usize = st.hash.n_heads;
+    const ctx_len: usize = st.hash.ngram_size - 1;
+    const emb_dim: usize = st.table.dim * nh;
+    for (rows) |*row| {
+        self.fwd_gen = row.generation;
+        try hcFlush(self, &row.h, 1, row.seq, &row.pending);
+    }
+    const ids_c = try self.allocator.alloc(mlx.mlx_array, rows.len);
+    defer self.allocator.free(ids_c);
+    var n_prep: usize = 0;
+    defer for (ids_c[0..n_prep]) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    for (rows, 0..) |row, i| {
+        self.fwd_gen = row.generation;
+        ids_c[i] = try plePrepareIds(self, row.tokens);
+        n_prep += 1;
+    }
+    var sync_lap = io_util_mod.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
+    if (is_engine) {
+        for (ids_c[0..n_prep]) |a| {
+            if (mlx.engine.isOurs(a)) {
+                try mlx.engine.waitWritten(a);
+            } else {
+                try mlx.check(mlx.mlx_array_eval(a));
+            }
+        }
+    } else {
+        const vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(vec);
+        for (ids_c[0..n_prep]) |a| _ = mlx.mlx_vector_array_append_value(vec, a);
+        try mlx.check(mlx.mlx_eval(vec));
+    }
+    self.spec.verify_laps.ple_sync_ns = sync_lap.read();
+    const RowPle = struct {
+        prev: [8]u32,
+        ids: [16]u32,
+        n: usize,
+        tok_off: usize,
+    };
+    var meta: [MAX_BATCH_ROWS]RowPle = undefined;
+    const vocab_bound: ?u32 = if (self.config.vocab_size > 0) @intCast(self.config.vocab_size) else null;
+    var tok_off: usize = 0;
+    for (rows, 0..) |row, i| {
+        const entry = &row.entries[layer];
+        var prev: [8]u32 = @splat(st.hash.eos);
+        if (entry.ple_prev_valid) prev = entry.ple_prev;
+        const n: usize = @intCast(row.seq);
+        const src = try mlx.hostResult(i32, ids_c[i], vocab_bound);
+        std.debug.assert(src.len == n);
+        var ids: [16]u32 = undefined;
+        for (0..n) |j| ids[j] = @intCast(src[j]);
+        meta[i] = .{ .prev = prev, .ids = ids, .n = n, .tok_off = tok_off };
+        tok_off += n;
+    }
+    const all_rows = try self.allocator.alloc(i64, total_n * nh);
+    defer self.allocator.free(all_rows);
+    for (rows, 0..) |_, i| {
+        const m = &meta[i];
+        st.hash.rowIds(m.prev[0..ctx_len], m.ids[0..m.n], all_rows[m.tok_off * nh ..][0 .. m.n * nh]);
+    }
+    const all_pk = try self.allocator.alloc(u16, total_n * emb_dim);
+    defer self.allocator.free(all_pk);
+    const raw_bf16 = st.table.bits == 16;
+    const direct_quant_bf16 = st.table.bf16 == null and st.table.bits < 16;
+    const need_host = !raw_bf16 and !direct_quant_bf16;
+    const host: []f32 = if (need_host) try self.allocator.alloc(f32, total_n * emb_dim) else &.{};
+    defer if (need_host) self.allocator.free(host);
+    if (raw_bf16) {
+        try st.table.gatherBf16Checked(self.allocator, all_rows, all_pk);
+    } else if (direct_quant_bf16) {
+        try st.table.gatherQuantToBf16Checked(all_rows, all_pk);
+    } else {
+        try st.table.gatherChecked(all_rows, host);
+    }
+    if (need_host) f32SliceToBf16Rne(host, all_pk);
+    for (rows, 0..) |*row, i| {
+        self.fwd_gen = row.generation;
+        const entry = &row.entries[layer];
+        const m = &meta[i];
+        const pk_i = all_pk[m.tok_off * emb_dim ..][0 .. m.n * emb_dim];
+        const emb = try mlx.newData(pk_i.ptr, &.{ 1, @as(c_int, @intCast(m.n)), @intCast(emb_dim) }, .bfloat16);
+        defer _ = mlx.mlx_array_free(emb);
+        const capture = pleClaimSpecCapture(self, entry, m.n);
+        if (capture) {
+            fillPleSpecTokens(entry, m.prev[0..ctx_len], m.ids[0..m.n]);
+            entry.spec_ple_len = @intCast(ctx_len + m.n);
+        }
+        advancePlePrev(entry, m.prev, m.ids[0..m.n], ctx_len);
+        const add = try pleForwardFromEmb(self, row.ctx, row.h, emb, pw, entry, layer, 1, row.seq);
+        defer _ = mlx.mlx_array_free(add);
+        var with_ple = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(with_ple);
+        if (comptime @import("builtin").is_test) {
+            if (qwen4_common.verify_fault_after_ple_row == i) mlx.fault.arm(1);
+        }
+        try mlx.check(mlx.mlx_add(&with_ple, row.h, add, self.s));
+        _ = mlx.mlx_array_free(row.h);
+        row.h = with_ple;
+    }
+}
+
 pub fn hcReadVerifyRows(self: *Trunk, rows: anytype, w: *const HcWeights) !?[]HcRead {
     if (self.arch_state.qwen4.model == null or self.config.hc_count != 4 or rows.len < 2 or rows.len > @as(usize, @intCast(hcFusedMaxRows(self.s)))) return null;
     const has_pending = rows[0].pending != null;
@@ -815,6 +961,17 @@ pub fn pleGate(self: *Trunk, gate: mlx.mlx_array, hidden: c_int) !mlx.mlx_array 
 }
 
 pub fn pleForward(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, token_ids: mlx.mlx_array, pw: *const PleWeights, entry: *SSMCacheEntry, layer: usize, batch: c_int, seq_len: c_int) !mlx.mlx_array {
+    const emb = try pleEmbedding(self, ctx, token_ids, entry, layer, seq_len);
+    defer _ = mlx.mlx_array_free(emb);
+    return pleForwardFromEmb(self, ctx, stream, emb, pw, entry, layer, batch, seq_len);
+}
+
+/// `pleForward` with the embedding already gathered: everything after `emb` creation
+/// (key/value projections, gate, dilated conv, aux/spec state writes) is shared verbatim.
+/// The caller owns `emb` and frees it.
+pub fn pleForwardFromEmb(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, emb: mlx.mlx_array, pw: *const PleWeights, entry: *SSMCacheEntry, layer: usize, batch: c_int, seq_len: c_int) !mlx.mlx_array {
+    _ = ctx;
+    _ = layer;
     const cfg = &self.config;
     const hc: c_int = @intCast(cfg.hc_count);
     const hidden: c_int = @intCast(cfg.hidden_size);
@@ -823,8 +980,6 @@ pub fn pleForward(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, token_i
     // Scope each wide `[B, S, hc*H]` stage tightly so dead 80 MB intermediates release before the next stage allocates.
     const gv = blk_gv: {
         const value = blk_val: {
-            const emb = try pleEmbedding(self, ctx, token_ids, entry, layer, seq_len);
-            defer _ = mlx.mlx_array_free(emb);
             if (qwen4_common.qwen4_trace) |tr| qwen4_common.Qwen4Trace.set(&tr.ple_emb, emb);
 
             const total_rows: usize = if (batch > 0 and seq_len > 0) @as(usize, @intCast(batch)) * @as(usize, @intCast(seq_len)) else 0;
@@ -6317,4 +6472,349 @@ test "qwen4 hc: hcReadFusedFor declines cleanly at B=32 S=1 when scalars.rms_eps
     };
     try testing.expect(got == null);
     try testing.expect((try hc_prefill.norm(s, stream, nw, iw, .{ .ctx = null }, 32, 1, null)) == null);
+}
+
+test "addVerifyPleBatch: 4-slot mixed-seq narrow and wide parity vs serial addVerifyPle" {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    const qwen4_exp = @import("qwen4_exp.zig");
+    const engram_store = @import("../engram_store.zig");
+
+    const hc: c_int = 2;
+    const hidden: c_int = 8;
+    const flat_dim: c_int = hc * hidden;
+    const head_dim: c_int = 4;
+    const k_dim: c_int = 2;
+
+    // ngram_size=3, heads_per_ngram=4 => nh=8 heads/token, emb_dim=32.
+    const hash = try qwen4_exp.NgramHash.init(64, 3, 4, 8, 8, 13, 0, 1);
+    const emb_dim: c_int = @intCast(@as(usize, @intCast(head_dim)) * hash.n_heads);
+    const rows_u: usize = @intCast(hash.total_rows);
+    const raw_bytes = try a.alloc(u8, rows_u * @as(usize, @intCast(head_dim)) * 2);
+    defer a.free(raw_bytes);
+    var prng = std.Random.DefaultPrng.init(0x5EED_B47C);
+    const rnd = prng.random();
+    for (0..rows_u * @as(usize, @intCast(head_dim))) |idx| {
+        // Non-zero finite bf16 values in ~[-0.5, 0.5].
+        const f: f32 = (rnd.float(f32) - 0.5);
+        const u: u32 = @bitCast(f);
+        const bf: u16 = @intCast(u >> 16);
+        std.mem.writeInt(u16, raw_bytes[idx * 2 ..][0..2], bf, .little);
+    }
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fname = "ple_table_bf16.bin";
+    {
+        const f = try tmp.dir.createFile(testing.io, fname, .{});
+        defer f.close(testing.io);
+        try f.writeStreamingAll(testing.io, raw_bytes);
+    }
+    var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_root = tmp_buf[0..try tmp.dir.realPath(testing.io, &tmp_buf)];
+    const path = try std.fs.path.joinZ(a, &.{ tmp_root, fname });
+    defer a.free(path);
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    try testing.expect(fd >= 0);
+    const pool = try engram_store.BatchPool.create(a);
+
+    var qstate = qwen4_exp.Qwen4State{
+        .hash = hash,
+        .table = .{
+            .fd = fd,
+            .pool = pool,
+            .rows = hash.total_rows,
+            .dim = @intCast(head_dim),
+            .bits = 16,
+            .group_size = 0,
+            .w_off = 0,
+            .s_off = 0,
+            .b_off = 0,
+            .wcols = 0,
+            .scols = 0,
+        },
+    };
+    defer qstate.deinit();
+
+    var xfm = testTrunk("qwen4_exp");
+    xfm.allocator = a;
+    xfm.s = s;
+    xfm.config.hc_count = @intCast(hc);
+    xfm.config.hidden_size = @intCast(hidden);
+    xfm.config.vocab_size = 64;
+    xfm.config.ngram_size = 3;
+    xfm.config.ple_conv_kernel = @intCast(k_dim);
+    xfm.config.rms_norm_eps = 1e-6;
+    xfm.spec_capture_ssm = true;
+    xfm.arch_state.qwen4.model = &qstate;
+    var ones_h = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ones_h);
+    try mlx.check(mlx.mlx_ones(&ones_h, &[_]c_int{hidden}, 1, .bfloat16, s));
+    xfm.arch_state.qwen4.ones_hidden = ones_h;
+
+    const rand = test_support.attn256RandBf16;
+    const key_w = try rand(rnd, &.{ emb_dim, flat_dim }, s);
+    defer _ = mlx.mlx_array_free(key_w);
+    const val_w = try rand(rnd, &.{ emb_dim, hidden }, s);
+    defer _ = mlx.mlx_array_free(val_w);
+    const norm_k = try rand(rnd, &.{ hc, hidden }, s);
+    defer _ = mlx.mlx_array_free(norm_k);
+    const norm_q = try rand(rnd, &.{ hc, hidden }, s);
+    defer _ = mlx.mlx_array_free(norm_q);
+    const norm_c = try rand(rnd, &.{ hc, hidden }, s);
+    defer _ = mlx.mlx_array_free(norm_c);
+    const conv_w = try rand(rnd, &.{ flat_dim, k_dim, 1 }, s);
+    defer _ = mlx.mlx_array_free(conv_w);
+
+    const pw: PleWeights = .{
+        .key_w = key_w,
+        .key_s = .{ .ctx = null },
+        .key_b = .{ .ctx = null },
+        .value_w = val_w,
+        .value_s = .{ .ctx = null },
+        .value_b = .{ .ctx = null },
+        .norm_key = norm_k,
+        .norm_query = norm_q,
+        .norm_conv = norm_c,
+        .conv_w = conv_w,
+        .key = .{ .dense = key_w },
+        .value = .{ .dense = val_w },
+    };
+
+    const Row = struct {
+        ctx: *ForwardCtx,
+        entries: []SSMCacheEntry,
+        h: mlx.mlx_array,
+        pending: ?HcPending,
+        tokens: mlx.mlx_array,
+        seq: c_int,
+        generation: u64,
+    };
+
+    // Subcase A (narrow: 8 tokens * 8 heads = 64 rows == MAX_ROWS) &
+    // Subcase B (wide: 12 tokens * 8 heads = 96 rows > MAX_ROWS => runWideBf16).
+    const cases = [_][4]c_int{
+        .{ 1, 2, 3, 2 },
+        .{ 3, 4, 2, 3 },
+    };
+    for (cases, 0..) |seqs, case_idx| {
+        var kv_s = try KVCache.init(a, 1);
+        defer kv_s.deinit();
+        var kv_b = try KVCache.init(a, 1);
+        defer kv_b.deinit();
+        var off_s: usize = 0;
+        var off_b: usize = 0;
+
+        var entries_s: [4][1]SSMCacheEntry = undefined;
+        var entries_b: [4][1]SSMCacheEntry = undefined;
+        var ctxs_s: [4]ForwardCtx = undefined;
+        var ctxs_b: [4]ForwardCtx = undefined;
+        var rows_s: [4]Row = undefined;
+        var rows_b: [4]Row = undefined;
+        var n_init: usize = 0;
+        defer for (0..n_init) |i| {
+            _ = mlx.mlx_array_free(rows_s[i].h);
+            _ = mlx.mlx_array_free(rows_s[i].tokens);
+            _ = mlx.mlx_array_free(rows_b[i].h);
+            _ = mlx.mlx_array_free(rows_b[i].tokens);
+            ssmFreeQsaState(&entries_s[i][0]);
+            ssmFreeQsaState(&entries_b[i][0]);
+            if (entries_s[i][0].aux_state.ctx != null) _ = mlx.mlx_array_free(entries_s[i][0].aux_state);
+            if (entries_s[i][0].spec_ple_input.ctx != null) _ = mlx.mlx_array_free(entries_s[i][0].spec_ple_input);
+            if (entries_b[i][0].aux_state.ctx != null) _ = mlx.mlx_array_free(entries_b[i][0].aux_state);
+            if (entries_b[i][0].spec_ple_input.ctx != null) _ = mlx.mlx_array_free(entries_b[i][0].spec_ple_input);
+        };
+
+        for (0..4) |i| {
+            const seq = seqs[i];
+            const h_in = try rand(rnd, &.{ 1, seq, flat_dim }, s);
+            var h_dup = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_array_set(&h_dup, h_in));
+            var tok_vals: [4]i32 = undefined;
+            for (0..@intCast(seq)) |j| tok_vals[j] = @intCast((i * 11 + j * 5 + case_idx * 7 + 3) % 60);
+            const tok_s = try mlx.newData(&tok_vals, &.{ 1, seq }, .int32);
+            const tok_b = try mlx.newData(&tok_vals, &.{ 1, seq }, .int32);
+
+            entries_s[i][0] = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
+            entries_b[i][0] = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
+            if (i % 2 == 1) {
+                entries_s[i][0].ple_prev_valid = true;
+                entries_s[i][0].ple_prev = .{ @intCast(10 + i), @intCast(20 + i), 0, 0, 0, 0, 0, 0 };
+                entries_b[i][0].ple_prev_valid = true;
+                entries_b[i][0].ple_prev = entries_s[i][0].ple_prev;
+            }
+            ctxs_s[i] = .{ .cache = &kv_s, .moe_seq_offset = &off_s, .ssm_entries = entries_s[i][0..1], .vision_embeddings = null, .capture_hidden = null, .arch_ctx = .{} };
+            ctxs_b[i] = .{ .cache = &kv_b, .moe_seq_offset = &off_b, .ssm_entries = entries_b[i][0..1], .vision_embeddings = null, .capture_hidden = null, .arch_ctx = .{} };
+            rows_s[i] = .{ .ctx = &ctxs_s[i], .entries = entries_s[i][0..1], .h = h_in, .pending = null, .tokens = tok_s, .seq = seq, .generation = 100 + i };
+            rows_b[i] = .{ .ctx = &ctxs_b[i], .entries = entries_b[i][0..1], .h = h_dup, .pending = null, .tokens = tok_b, .seq = seq, .generation = 100 + i };
+            n_init += 1;
+        }
+
+        const runs_before_serial = pool.runs.load(.monotonic);
+        for (&rows_s, 0..) |*row, i| {
+            xfm.fwd_gen = row.generation;
+            try addVerifyPle(&xfm, row, &pw, 0, i);
+        }
+        const runs_after_serial = pool.runs.load(.monotonic);
+        try testing.expectEqual(runs_before_serial + 4, runs_after_serial);
+
+        const wide_before_batch = pool.wide_preads.load(.monotonic);
+        xfm.fwd_gen = 0;
+        try addVerifyPleBatch(&xfm, &rows_b, &pw, 0);
+        const runs_after_batch = pool.runs.load(.monotonic);
+        try testing.expectEqual(runs_after_serial + 1, runs_after_batch);
+        if (case_idx == 1) {
+            try testing.expect(pool.wide_preads.load(.monotonic) > wide_before_batch);
+        }
+        try testing.expectEqual(@as(u64, 103), xfm.fwd_gen);
+
+        for (0..4) |i| {
+            try test_support.qkvExpectBitsEqual(s, rows_b[i].h, rows_s[i].h);
+            try testing.expectEqual(entries_s[i][0].ple_prev_valid, entries_b[i][0].ple_prev_valid);
+            try testing.expectEqualSlices(u32, &entries_s[i][0].ple_prev, &entries_b[i][0].ple_prev);
+            try testing.expectEqual(entries_s[i][0].spec_ple_len, entries_b[i][0].spec_ple_len);
+            try testing.expectEqualSlices(u32, entries_s[i][0].spec_ple_tokens[0..entries_s[i][0].spec_ple_len], entries_b[i][0].spec_ple_tokens[0..entries_b[i][0].spec_ple_len]);
+            try test_support.qkvExpectBitsEqual(s, entries_b[i][0].aux_state, entries_s[i][0].aux_state);
+            try test_support.qkvExpectBitsEqual(s, entries_b[i][0].spec_ple_input, entries_s[i][0].spec_ple_input);
+        }
+    }
+}
+
+test "addVerifyPleBatch: gather failure and verify_fault_after_ple_row never half-mutate untouched slots" {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    const qwen4_exp = @import("qwen4_exp.zig");
+
+    const hc: c_int = 2;
+    const hidden: c_int = 8;
+    const flat_dim: c_int = hc * hidden;
+    const head_dim: c_int = 4;
+    const k_dim: c_int = 2;
+
+    const hash = try qwen4_exp.NgramHash.init(32, 2, 1, 8, 8, 7, 0, 1);
+    const rows_u: usize = @intCast(hash.total_rows);
+    const raw_bytes = try a.alloc(u8, rows_u * @as(usize, @intCast(head_dim)) * 2);
+    defer a.free(raw_bytes);
+    @memset(raw_bytes, 0);
+
+    var qstate = qwen4_exp.Qwen4State{
+        .hash = hash,
+        .table = .{
+            .inline_bytes = raw_bytes,
+            .rows = hash.total_rows,
+            .dim = @intCast(head_dim),
+            .bits = 16,
+            .group_size = 0,
+            .w_off = 0,
+            .s_off = 0,
+            .b_off = 0,
+            .wcols = 0,
+            .scols = 0,
+        },
+    };
+    defer qstate.deinit();
+
+    var xfm = testTrunk("qwen4_exp");
+    xfm.allocator = a;
+    xfm.s = s;
+    xfm.config.hc_count = @intCast(hc);
+    xfm.config.hidden_size = @intCast(hidden);
+    xfm.config.vocab_size = 32;
+    xfm.config.ngram_size = 2;
+    xfm.config.ple_conv_kernel = @intCast(k_dim);
+    xfm.config.rms_norm_eps = 1e-6;
+    xfm.spec_capture_ssm = true;
+    xfm.arch_state.qwen4.model = &qstate;
+    var ones_h = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ones_h);
+    try mlx.check(mlx.mlx_ones(&ones_h, &[_]c_int{hidden}, 1, .bfloat16, s));
+    xfm.arch_state.qwen4.ones_hidden = ones_h;
+
+    var key_w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key_w);
+    try mlx.check(mlx.mlx_zeros(&key_w, &[_]c_int{ head_dim, flat_dim }, 2, .bfloat16, s));
+    var val_w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(val_w);
+    try mlx.check(mlx.mlx_zeros(&val_w, &[_]c_int{ head_dim, hidden }, 2, .bfloat16, s));
+    var norm_w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(norm_w);
+    try mlx.check(mlx.mlx_ones(&norm_w, &[_]c_int{ hc, hidden }, 2, .bfloat16, s));
+    var conv_w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(conv_w);
+    try mlx.check(mlx.mlx_zeros(&conv_w, &[_]c_int{ flat_dim, k_dim, 1 }, 3, .bfloat16, s));
+    const pw: PleWeights = .{
+        .key_w = key_w,
+        .key_s = .{ .ctx = null },
+        .key_b = .{ .ctx = null },
+        .value_w = val_w,
+        .value_s = .{ .ctx = null },
+        .value_b = .{ .ctx = null },
+        .norm_key = norm_w,
+        .norm_query = norm_w,
+        .norm_conv = norm_w,
+        .conv_w = conv_w,
+        .key = .{ .dense = key_w },
+        .value = .{ .dense = val_w },
+    };
+
+    const Row = struct {
+        ctx: *ForwardCtx,
+        entries: []SSMCacheEntry,
+        h: mlx.mlx_array,
+        pending: ?HcPending,
+        tokens: mlx.mlx_array,
+        seq: c_int,
+        generation: u64,
+    };
+
+    var kv = try KVCache.init(a, 1);
+    defer kv.deinit();
+    var off: usize = 0;
+    var entries: [4][1]SSMCacheEntry = undefined;
+    var ctxs: [4]ForwardCtx = undefined;
+    var rows: [4]Row = undefined;
+    var n_init: usize = 0;
+    defer for (0..n_init) |i| {
+        _ = mlx.mlx_array_free(rows[i].h);
+        _ = mlx.mlx_array_free(rows[i].tokens);
+        if (entries[i][0].aux_state.ctx != null) _ = mlx.mlx_array_free(entries[i][0].aux_state);
+        if (entries[i][0].spec_ple_input.ctx != null) _ = mlx.mlx_array_free(entries[i][0].spec_ple_input);
+    };
+    for (0..4) |i| {
+        var h_in = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_zeros(&h_in, &[_]c_int{ 1, 2, flat_dim }, 3, .bfloat16, s));
+        const tok_vals = [_]i32{ @intCast(i + 2), @intCast(i + 6) };
+        const tok = try mlx.newData(&tok_vals, &.{ 1, 2 }, .int32);
+        entries[i][0] = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
+        ctxs[i] = .{ .cache = &kv, .moe_seq_offset = &off, .ssm_entries = entries[i][0..1], .vision_embeddings = null, .capture_hidden = null, .arch_ctx = .{} };
+        rows[i] = .{ .ctx = &ctxs[i], .entries = entries[i][0..1], .h = h_in, .pending = null, .tokens = tok, .seq = 2, .generation = 10 + i };
+        n_init += 1;
+    }
+
+    // Subcase A: gather failure (truncated inline_bytes) must leave ALL 4 entries untouched.
+    qstate.table.inline_bytes = raw_bytes[0..0];
+    try testing.expectError(error.NgramReadFailed, addVerifyPleBatch(&xfm, &rows, &pw, 0));
+    for (0..4) |i| {
+        try testing.expect(!entries[i][0].ple_prev_valid);
+        try testing.expectEqual(@as(u8, 0), entries[i][0].spec_ple_len);
+        try testing.expect(entries[i][0].aux_state.ctx == null);
+    }
+
+    // Subcase B: verify_fault_after_ple_row = 1 must leave rows 2..3 completely untouched.
+    qstate.table.inline_bytes = raw_bytes;
+    qwen4_common.verify_fault_after_ple_row = 1;
+    defer {
+        qwen4_common.verify_fault_after_ple_row = null;
+        mlx.fault.disarm();
+    }
+    try testing.expect(if (addVerifyPleBatch(&xfm, &rows, &pw, 0)) false else |_| true);
+    try testing.expect(entries[0][0].ple_prev_valid);
+    try testing.expect(entries[0][0].spec_ple_len > 0);
+    for (2..4) |i| {
+        try testing.expect(!entries[i][0].ple_prev_valid);
+        try testing.expectEqual(@as(u8, 0), entries[i][0].spec_ple_len);
+        try testing.expect(entries[i][0].aux_state.ctx == null);
+    }
 }
