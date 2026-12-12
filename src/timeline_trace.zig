@@ -16,7 +16,19 @@ const CLOCK_UPTIME_RAW: c_int = 8;
 
 /// 0 = uninitialized, 1 = disabled, 2 = active
 var state: std.atomic.Value(u8) = .init(0);
+/// 0 = uninitialized, 1 = disabled, 2 = relaxed (0), 3 = precise (1)
+var dispatch_state: std.atomic.Value(u8) = .init(0);
 var mu: std.c.pthread_mutex_t = .{};
+
+pub const DispatchFlag = struct {
+    index: u32,
+    value: bool,
+};
+
+pub const DispatchInt = struct {
+    index: u32,
+    value: i32,
+};
 var fd: c_int = -1;
 var atexit_registered: bool = false;
 var write_buf: [65536]u8 = undefined;
@@ -27,6 +39,42 @@ pub inline fn enabled() bool {
     const s = state.load(.acquire);
     if (s != 0) return s == 2;
     return initFromEnv();
+}
+
+/// Optional Metal 4 per-dispatch timestamp granularity (`0 = relaxed`, `1 = precise`, `null = disabled`).
+/// Controlled by `SUSHI_TIMELINE_DISPATCH` (`1`/`true`/`precise` -> 1, `relaxed` -> 0) when `SUSHI_TIMELINE_TRACE` is set.
+pub inline fn dispatchGranularity() ?u8 {
+    if (!enabled()) return null;
+    const d = dispatch_state.load(.acquire);
+    if (d != 0) return switch (d) {
+        2 => 0,
+        3 => 1,
+        else => null,
+    };
+    return initDispatchFromEnv();
+}
+
+/// Fast-path check for per-dispatch Metal 4 GPU kernel tracing + live FC metadata capture.
+pub inline fn dispatchEnabled() bool {
+    return dispatchGranularity() != null;
+}
+
+fn initDispatchFromEnv() ?u8 {
+    const raw = std.c.getenv("SUSHI_TIMELINE_DISPATCH") orelse {
+        dispatch_state.store(1, .release);
+        return null;
+    };
+    const v = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+    if (v.len == 0 or std.mem.eql(u8, v, "0") or std.ascii.eqlIgnoreCase(v, "off") or std.ascii.eqlIgnoreCase(v, "false")) {
+        dispatch_state.store(1, .release);
+        return null;
+    }
+    if (std.ascii.eqlIgnoreCase(v, "relaxed")) {
+        dispatch_state.store(2, .release);
+        return 0;
+    }
+    dispatch_state.store(3, .release);
+    return 1;
 }
 
 /// Current monotonic timestamp in nanoseconds aligned with Metal `GPUStartTime * 1e9`.
@@ -126,6 +174,85 @@ pub fn recordGpuPass(start_s: f64, end_s: f64, phase: u8) void {
     appendLine(line);
 }
 
+fn appendJsonEscaped(buf: []u8, pos: *usize, s: []const u8) error{NoSpaceLeft}!void {
+    for (s) |ch| {
+        switch (ch) {
+            '"', '\\' => {
+                if (pos.* + 2 > buf.len) return error.NoSpaceLeft;
+                buf[pos.*] = '\\';
+                buf[pos.* + 1] = ch;
+                pos.* += 2;
+            },
+            '\n', '\r', '\t' => {
+                if (pos.* + 1 > buf.len) return error.NoSpaceLeft;
+                buf[pos.*] = ' ';
+                pos.* += 1;
+            },
+            else => {
+                if (ch < 0x20) continue;
+                if (pos.* + 1 > buf.len) return error.NoSpaceLeft;
+                buf[pos.*] = ch;
+                pos.* += 1;
+            },
+        }
+    }
+}
+
+fn appendFmt(buf: []u8, pos: *usize, comptime fmt: []const u8, args: anytype) error{NoSpaceLeft}!void {
+    const out = std.fmt.bufPrint(buf[pos.*..], fmt, args) catch return error.NoSpaceLeft;
+    pos.* += out.len;
+}
+
+/// Record a single hardware-timed Metal 4 compute dispatch with live FC and PSO metadata.
+pub fn recordGpuDispatch(
+    ts_ns: u64,
+    dur_ns: u64,
+    phase: u8,
+    kernel: []const u8,
+    grid: [3]usize,
+    tg: [3]usize,
+    groups: bool,
+    pso_max_threads: usize,
+    pso_tg_bytes: usize,
+    fc_flags: []const DispatchFlag,
+    fc_ints: []const DispatchInt,
+) void {
+    if (!enabled()) return;
+    var line_buf: [1536]u8 = undefined;
+    var pos: usize = 0;
+    appendFmt(
+        &line_buf,
+        &pos,
+        "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"gpu\",\"event\":\"gpu.dispatch\",\"tid\":\"gpu0\",\"layer\":-1,\"bytes\":0,\"meta\":{{\"kernel\":\"",
+        .{ ts_ns, dur_ns },
+    ) catch return;
+    appendJsonEscaped(&line_buf, &pos, kernel) catch return;
+    appendFmt(
+        &line_buf,
+        &pos,
+        "\",\"phase\":{d},\"grid\":[{d},{d},{d}],\"tg\":[{d},{d},{d}],\"groups\":{},\"pso_max_threads\":{d},\"pso_tg_bytes\":{d}",
+        .{ phase, grid[0], grid[1], grid[2], tg[0], tg[1], tg[2], groups, pso_max_threads, pso_tg_bytes },
+    ) catch return;
+    if (fc_flags.len > 0) {
+        appendFmt(&line_buf, &pos, ",\"fc_flags\":{{", .{}) catch return;
+        for (fc_flags, 0..) |f, i| {
+            if (i > 0) appendFmt(&line_buf, &pos, ",", .{}) catch return;
+            appendFmt(&line_buf, &pos, "\"{d}\":{}", .{ f.index, f.value }) catch return;
+        }
+        appendFmt(&line_buf, &pos, "}}", .{}) catch return;
+    }
+    if (fc_ints.len > 0) {
+        appendFmt(&line_buf, &pos, ",\"fc_ints\":{{", .{}) catch return;
+        for (fc_ints, 0..) |ci, i| {
+            if (i > 0) appendFmt(&line_buf, &pos, ",", .{}) catch return;
+            appendFmt(&line_buf, &pos, "\"{d}\":{d}", .{ ci.index, ci.value }) catch return;
+        }
+        appendFmt(&line_buf, &pos, "}}", .{}) catch return;
+    }
+    appendFmt(&line_buf, &pos, "}}}}\n", .{}) catch return;
+    appendLine(line_buf[0..pos]);
+}
+
 /// Record an SSD `pread` executed by an `expert_io.FillPool` worker.
 pub fn recordSsdPread(worker: usize, ts_ns: u64, dur_ns: u64, delivered: usize, direct: bool, issued: usize) void {
     if (!enabled()) return;
@@ -219,6 +346,12 @@ pub fn closeForTest() void {
         fd = -1;
     }
     state.store(1, .release);
+    dispatch_state.store(1, .release);
+}
+
+pub fn setDispatchForTest(granularity: ?u8) void {
+    const val: u8 = if (granularity) |g| (if (g == 0) 2 else 3) else 1;
+    dispatch_state.store(val, .release);
 }
 
 test "timeline_trace emits valid sushi.timeline.v1 JSONL across gpu, cpu, and ssd lanes" {
@@ -241,6 +374,19 @@ test "timeline_trace emits valid sushi.timeline.v1 JSONL across gpu, cpu, and ss
     recordGpuPass(std.math.nan(f64), 10.005, 1);
     recordGpuPass(10.0, std.math.inf(f64), 1);
     recordGpuPass(10.0, 1e12, 1);
+    recordGpuDispatch(
+        10_000_100_000,
+        42_000,
+        1,
+        "sushi_rg_fold_test",
+        .{ 64, 1, 1 },
+        .{ 128, 1, 1 },
+        true,
+        1024,
+        4096,
+        &.{.{ .index = 2, .value = true }},
+        &.{ .{ .index = 0, .value = 64 }, .{ .index = 1, .value = 8 } },
+    );
     recordSsdPread(2, 10_002_000_000, 1_500_000, 1024 * 1024, true, 1024 * 1024);
     recordBounceCopy(2, 10_003_500_000, 120_000, 512 * 1024);
     recordSlabWait(18, 800_000, 1024 * 1024);
@@ -261,8 +407,12 @@ test "timeline_trace emits valid sushi.timeline.v1 JSONL across gpu, cpu, and ss
         try t.expect(parsed.value.object.get("event") != null);
         lines += 1;
     }
-    try t.expectEqual(@as(usize, 6), lines);
+    try t.expectEqual(@as(usize, 7), lines);
     try t.expect(std.mem.indexOf(u8, data, "\"event\":\"gpu.pass\"") != null);
+    try t.expect(std.mem.indexOf(u8, data, "\"event\":\"gpu.dispatch\"") != null);
+    try t.expect(std.mem.indexOf(u8, data, "\"kernel\":\"sushi_rg_fold_test\"") != null);
+    try t.expect(std.mem.indexOf(u8, data, "\"fc_flags\":{\"2\":true}") != null);
+    try t.expect(std.mem.indexOf(u8, data, "\"fc_ints\":{\"0\":64,\"1\":8}") != null);
     try t.expect(std.mem.indexOf(u8, data, "\"event\":\"ssd.pread\"") != null);
     try t.expect(std.mem.indexOf(u8, data, "\"event\":\"cpu.bounce_copy\"") != null);
     try t.expect(std.mem.indexOf(u8, data, "\"event\":\"gpu.wait_slab\"") != null);
