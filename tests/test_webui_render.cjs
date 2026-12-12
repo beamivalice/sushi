@@ -16,8 +16,10 @@ const renderer = app.slice(app.indexOf('function inlineNodes('), app.indexOf('fu
   vm.runInNewContext(fs.readFileSync(path.resolve(__dirname, '../src/webui/js/board_workers.js'), 'utf8'), sandbox);
   const { formatActiveTime, formatActiveTooltip } = sandbox.window.SushiBoardModules;
   const cases = [
-    [undefined, '—'], [null, '—'], ['', '—'], [NaN, '—'], [-1, '—'], [0, '00:00'], [59, '00:00'], [60, '00:01'],
-    [3660, '01:01'], [3900, '01:05'], [86399, '23:59'], [86400, '1d 0h'], [169200, '1d 23h'],
+    [undefined, '—'], [null, '—'], ['', '—'], [NaN, '—'], [-1, '—'], ['45', '45s'],
+    [0, '0s'], [5, '5s'], [45, '45s'], [59, '59s'], [60, '1m0s'], [65, '1m5s'], [230, '3m50s'],
+    [3599, '59m59s'], [3600, '1h 0m'], [3660, '1h 1m'], [3900, '1h 5m'], [45000, '12h 30m'],
+    [86399, '23h 59m'], [86400, '1d 0h'], [169200, '1d 23h'],
     [8553599, '98d 23h'], [8553600, '99d'], [200 * 86400, '99d'],
   ];
   for (const [input, want] of cases) {
@@ -25,7 +27,9 @@ const renderer = app.slice(app.indexOf('function inlineNodes('), app.indexOf('fu
     if (got !== want) throw new Error(`formatActiveTime(${String(input)}) = ${got}, want ${want}`);
   }
   const tips = [
-    [undefined, 'Active time unavailable'], [4980, 'Active time: 1h 23m'], [169200, 'Active time: 1d 23h'],
+    [undefined, 'Active time unavailable'], [0, 'Active time: 0s'], [45, 'Active time: 45s'],
+    [230, 'Active time: 3m50s'], [3599, 'Active time: 59m59s'], [3660, 'Active time: 1h 1m'],
+    [4980, 'Active time: 1h 23m'], [169200, 'Active time: 1d 23h'],
     [120 * 86400 + 5 * 3600, 'Active time: 120d 5h (capped at 99d)'],
   ];
   for (const [input, want] of tips) {
