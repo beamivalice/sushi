@@ -5107,7 +5107,8 @@ pub const HC_SPLIT_PART_SOURCE: [:0]const u8 =
 /// `[L, 125]` reduced inside the downstream riding HC split (`HC_SPLIT_GLOBAL`) with zero extra dispatch.
 pub const HC_STAGE_FAST_SOURCE: [:0]const u8 =
     \\threadgroup float t_m[8][8];
-    \\auto stage = [&](int L, int D, int chunks) {
+    \\// Inline both widths so the compiler sees constant chunk counts and can promote hv.
+    \\auto stage = [&](int L, int D, int chunks) __attribute__((always_inline)) {
 ++ "\n" ++ HC_STAGE_FAST_BODY ++ "\n" ++
     \\};
     \\if (x_shape[2] == 5120) stage(x_shape[0], 5120, 5);
