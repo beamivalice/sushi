@@ -369,6 +369,8 @@
     // The server's history ring is the only source of the rates; a page that missed samples gets them in this poll.
     const { gen, pre } = lastRates = ingestHistory(d.history?.samples ?? [], d.history?.fields);
     clockMax = d.gauges?.gpu_clock_max_mhz || 0;
+    const mc = d.gauges?.max_concurrent;
+    if (Number.isFinite(mc) && mc >= 1) maxConcurrent = Math.round(mc);
     syncGpuLegend();
     ingestRequests(d.requests ?? []);
     const lastFinT = finished.length ? finished[finished.length - 1].t : 0;
@@ -1699,6 +1701,67 @@
     } else if (tipOwner === cv.id) hideTip();
   }
 
+  let genView = store.get('gen-view', 'aggregate') === 'batch' ? 'batch' : 'aggregate', maxConcurrent = 1;
+  const hexRGB = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
+  const batchHue = (b, maxC, lo, hi) => { const m = Number.isFinite(maxC) && maxC >= 1 ? maxC : 1, cl = Number.isFinite(b) ? Math.min(m, Math.max(1, b)) : 1, t = m <= 1 ? .5 : (cl - 1) / (m - 1), a = hexRGB(lo), c = hexRGB(hi); return `rgb(${a.map((v, i) => Math.round(v + (c[i] - v) * t)).join(', ')})`; };
+  const batchColor = (b, m) => batchHue(b, m, css('--batch-lo'), css('--batch-hi')), BATCH_PREFILL = '#f97316';
+  const batchSplit = i => (series.pref[i] || 0) > 0 && (series.rep[i] || 0) > 0;
+  const bRow = (label, val, color, near) => ({ label, val, color, near, wide: true });
+  function batchChart(id, tEnd, size) {
+    const t = series.t, lo = css('--batch-lo'), hi = css('--batch-hi'), pf = css('--batch-prefill') || BATCH_PREFILL;
+    let dm = 0; for (const v of series.gen) if (v > dm) dm = v;
+    const f = frame(id, niceMax(dm || 100), { tEnd, size, dec: 0 }), { cv, ctx, w, hgt, padL, padR, padT, padB, X, Y, tStart, win } = f;
+    const runs = runsOf(series.gen, true), act = [];
+    for (const [a, b] of runs) for (let i = a; i <= b; i++) act.push(i);
+    charts[id] = { len: act.length, xAt: j => X(t[act[j]]), y: (padT + hgt - padB) / 2 };
+    if (!runs.length) emptyNote(f, 'Nothing generated in this window');
+    const colAt = i => batchSplit(i) ? pf : batchHue(Math.max(1, Math.round(series.rep[i] || 1)), maxConcurrent, lo, hi);
+    for (const [a, b] of runs) for (let i = a; i <= b;) {
+      const col = colAt(i), sp = batchSplit(i); let j = i + 1; while (j <= b && colAt(j) === col) j++;
+      const e = Math.min(j, b);
+      ctx.save(); ctx.globalAlpha = sp ? .42 : .34; ctx.fillStyle = col; ctx.beginPath(); ctx.moveTo(X(t[i]), Y(0));
+      for (let k = i; k <= e; k++) ctx.lineTo(X(t[k]), Y(series.gen[k]));
+      ctx.lineTo(X(t[e]), Y(0)); ctx.closePath(); ctx.fill(); ctx.restore();
+      ctx.save(); ctx.lineJoin = 'round'; ctx.lineWidth = 2; ctx.strokeStyle = col; ctx.beginPath();
+      for (let k = i; k <= e; k++) k === i ? ctx.moveTo(X(t[k]), Y(series.gen[k])) : ctx.lineTo(X(t[k]), Y(series.gen[k]));
+      ctx.stroke(); ctx.restore(); i = j;
+    }
+    const hv = hover[id]; let hi2 = -1, best = Infinity;
+    if (hv && act.length && hv.x >= padL - 4) { const p = lowerBound(t, tStart + (hv.x - padL) * win / Math.max(1, w - padL - padR)); for (let j = Math.max(0, p - 1); j <= Math.min(t.length - 1, p + 1); j++) if (series.gen[j] > 0) { const dx = Math.abs(X(t[j]) - hv.x); if (dx < best) { best = dx; hi2 = j; } } if (best > 24) hi2 = -1; }
+    if (hi2 < 0) { if (tipOwner === cv.id) hideTip(); return; }
+    const x = Math.round(X(t[hi2])) + .5, dec = Math.round(series.rep[hi2] || 0), agg = series.gen[hi2] || 0, sp = batchSplit(hi2), r = cv.getBoundingClientRect();
+    ctx.strokeStyle = css('--text-2'); ctx.lineWidth = 1; ctx.setLineDash([3, 3]); ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, hgt - padB); ctx.stroke(); ctx.setLineDash([]);
+    ctx.beginPath(); ctx.arc(x, Y(agg), 4.5, 0, 2 * Math.PI); ctx.fillStyle = sp ? pf : batchHue(Math.max(1, dec), maxConcurrent, lo, hi); ctx.fill(); ctx.strokeStyle = css('--surface'); ctx.lineWidth = 1.5; ctx.stroke();
+    placeTip(r.left + x, r.top + hv.y, { title: new Date(t[hi2]).toLocaleTimeString(), term: 'decode by batch', help: 'Aggregate decode by active batch size.', rows: [bRow('Aggregate', tps(agg), sp ? '--batch-prefill' : '--batch-hi', true), bRow('Batch', dec ? `${dec}×` : 'idle', '', false), bRow('Per stream', dec ? tps(agg / dec) : '-', '', false), bRow('Prefill', sp ? 'split ✓' : (series.pref[hi2] > 0 ? 'only' : 'none'), sp ? '--batch-prefill' : '', sp)] }, cv.id);
+  }
+  function drawBatchMix(tEnd) {
+    const cv = $('batch-mix'); if (!cv || !cv.offsetParent) return;
+    const dpr = window.devicePixelRatio || 1, cw = cv.clientWidth, ch = cv.clientHeight; if (!cw || !ch) return;
+    if (cv.width !== Math.round(cw * dpr) || cv.height !== Math.round(ch * dpr)) { cv.width = Math.round(cw * dpr); cv.height = Math.round(ch * dpr); }
+    const ctx = cv.getContext('2d'); ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, cw, ch);
+    const t = series.t, wMs = windowMs(), tS = tEnd - wMs, pW = Math.max(1, cw - 2), X = i => 1 + (t[i] - tS) / wMs * pW, pf = css('--batch-prefill') || BATCH_PREFILL;
+    charts['batch-mix'] = { len: t.length, xAt: X, y: ch / 2 };
+    ctx.fillStyle = css('--surface-2'); ctx.beginPath(); ctx.roundRect(1, 1, pW, ch - 2, 6); ctx.fill();
+    const dH = Math.max(4, Math.round((ch - 4) * .62)), pH = Math.max(3, ch - 6 - dH);
+    for (let i = 0; i < t.length; i++) { const x = X(i), dec = Math.round(series.rep[i] || 0); if (x < 1 || x > cw - 1) continue; if (dec > 0) { ctx.fillStyle = batchColor(dec, maxConcurrent); ctx.fillRect(x, 2, 1.5, dH); } if (batchSplit(i)) { ctx.fillStyle = pf; ctx.fillRect(x, dH + 4, 1.5, pH); } }
+    const hv = hover['batch-mix']; if (!hv || !t.length) return;
+    const p = lowerBound(t, tS + (hv.x - 1) / pW * wMs); let bi = -1, bd = Infinity;
+    for (let j = Math.max(0, p - 1); j <= Math.min(t.length - 1, p); j++) { const dx = Math.abs(X(j) - hv.x); if (dx < bd) { bd = dx; bi = j; } }
+    if (bi < 0 || bd > 24) { if (tipOwner === cv.id) hideTip(); return; }
+    const x = Math.round(X(bi)) + .5, r = cv.getBoundingClientRect(), dec = Math.round(series.rep[bi] || 0), pre = Math.round(series.pref[bi] || 0);
+    ctx.strokeStyle = css('--text-2'); ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(x, 1); ctx.lineTo(x, ch - 1); ctx.stroke();
+    placeTip(r.left + x, r.top + hv.y, { title: new Date(t[bi]).toLocaleTimeString(), term: 'activity mix', help: pre && dec ? 'Split prefill alongside decode.' : '', rows: [bRow('Decoding', dec ? `${dec}×` : 'idle', batchColor(Math.max(1, dec), maxConcurrent), dec > 0), bRow('Prefill', pre ? (dec ? 'split ✓' : 'only') : 'none', pre ? '--batch-prefill' : '', pre > 0)] }, cv.id);
+  }
+  function syncBatchLegend() {
+    const on = genView === 'batch', leg = $('batch-legend'), wrap = $('batch-mix-wrap'); if (!leg || !wrap) return;
+    setHidden(leg, !on); setHidden(wrap, !on); if (!on || leg._sig === `${maxConcurrent}`) return; leg._sig = `${maxConcurrent}`;
+    const mk = t => Object.assign(document.createElement('span'), { textContent: t }), sw = c => Object.assign(document.createElement('i'), { className: c });
+    leg.replaceChildren(mk('1×'), sw('dash-batch-ramp'), mk(maxConcurrent + '×'), mk('·'), sw('dash-batch-prefill-sw'), mk('Split prefill'));
+  }
+  function syncGenView() { for (const b of $('gen-view').querySelectorAll('[data-gen-view]')) b.setAttribute('aria-pressed', b.dataset.genView === genView); syncBatchLegend(); }
+  $('gen-view').addEventListener('click', e => { const b = e.target.closest('[data-gen-view]'); if (!b || b.dataset.genView === genView) return; genView = b.dataset.genView; store.set('gen-view', genView); syncGenView(); drawAll(); });
+  syncGenView();
+
   const mostlyRestored = e => e.restored > e.tokens;
   // One dot (on a stem) per finished request, at the time it finished and the speed it prefilled at.
   function eventChart(id, evs, color, tEnd, size) {
@@ -1885,7 +1948,7 @@
     cache: { name: 'Reusable cache', fmt: gb, help: 'Freed memory kept ready for the next request. Held by sushi but not in use; a steady climb here explains growing memory use.', term: 'MLX cache (mlx_cache_bytes)' },
   };
 
-  const CHART_IDS = ['c-req', 'c-spec', 'c-mem', 'c-cpre', 'c-cdec', 'c-gpuc'];
+  const CHART_IDS = ['c-req', 'c-spec', 'c-mem', 'c-cpre', 'c-cdec', 'c-gpuc', 'batch-mix'];
   const leave = id => { if (!hover[id]) return; delete hover[id]; if (tipOwner === $(id).id) hideTip(); drawSoon(id); };
   for (const id of CHART_IDS) {
     const cv = $(id);
@@ -1975,7 +2038,11 @@
     // Every time chart ends at the newest server time seen; a busy poll slides it there.
     const tEnd = eased('t', Math.max(series.t[series.t.length - 1] ?? 0, finished[finished.length - 1]?.t ?? 0, specReqs[specReqs.length - 1]?.t ?? 0) || Date.now());
     if (sizes['c-cpre']) eventChart('c-cpre', finished, '--c2', tEnd, sizes['c-cpre']);
-    if (sizes['c-cdec']) chart('c-cdec', [['gen', '--c1', true]], { tEnd, smooth: true, gapZero: true, empty: 'Nothing generated in this window', size: sizes['c-cdec'] });
+    if (sizes['c-cdec']) {
+      if (genView === 'batch') batchChart('c-cdec', tEnd, sizes['c-cdec']);
+      else chart('c-cdec', [['gen', '--c1', true]], { tEnd, smooth: true, gapZero: true, empty: 'Nothing generated in this window', size: sizes['c-cdec'] });
+      if (genView === 'batch') { syncBatchLegend(); drawBatchMix(tEnd); }
+    }
     if (sizes['c-req']) chart('c-req', [['rep', '--c1'], ['pref', '--c2'], ['wait', '--text-3'], ['batch', '--c4']], { tEnd, count: true, stack: true, over: ['batch'], size: sizes['c-req'] });
     if (sizes['c-gpuc']) { ensureClk(); chart('c-gpuc', gpuLines(), { tEnd, max: 100, exact: true, dec: 0, unit: '%', gapKeys: ['clk'], size: sizes['c-gpuc'] }); }
     if (sizes['c-spec']) acceptChart('c-spec', specReqs, tEnd, sizes['c-spec']);

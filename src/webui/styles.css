@@ -7,6 +7,7 @@
   --info: light-dark(#2f6aa8, #6cb4d6); --info-soft: light-dark(#e3eef8, #16252f); --ok: light-dark(#177a3f, #4cc38a); --ok-soft: light-dark(#e2f3e9, #16281f); --warn: light-dark(#8a5b06, #e2b45b); --warn-soft: light-dark(#f8efd8, #2d2413); --err: light-dark(#b3261e, #f27b72); --err-soft: light-dark(#fbe9e7, #331c1a); --code-bg: light-dark(#f3f0ec, #1b1f27);
   /* charts: series, grid, axis text, reference lines; tooltips */
   --c1: light-dark(#dc5a36, #ff9c7e); --c2: light-dark(#1971c2, #5aa9f0); --c3: light-dark(#2f9e44, #63c27a); --c4: light-dark(#7048e8, #a08bf5); --chart-grid: var(--surface-2); --chart-axis: var(--text-2); --chart-ref: var(--warn); --tip-bg: var(--surface); --tip-border: var(--border-strong); --tip-text: var(--text); --tip-muted: var(--text-2);
+  --batch-lo: light-dark(#93c5fd, #bae6fd); --batch-hi: light-dark(#1d4ed8, #2563eb); --batch-prefill: light-dark(#f97316, #fb923c);
   --sh-1: light-dark(rgb(20 22 25 / 5%), rgb(0 0 0 / 30%)); --sh-2: light-dark(rgb(20 22 25 / 6%), rgb(0 0 0 / 25%)); --sh-3: light-dark(rgb(20 22 25 / 10%), rgb(0 0 0 / 40%)); --sh-4: light-dark(rgb(20 22 25 / 14%), rgb(0 0 0 / 45%)); --shadow: 0 1px 2px var(--sh-1), 0 6px 24px var(--sh-2); --shadow-pop: 0 4px 12px var(--sh-3), 0 16px 48px var(--sh-4);
   /* motion: short ease-out; all zero under prefers-reduced-motion */
   --dur-1: 120ms; --dur-2: 180ms; --dur-3: 240ms; --ease-out: cubic-bezier(.2, .8, .2, 1);
@@ -978,6 +979,15 @@ dialog.confirm .acts { display: flex; justify-content: flex-end; gap: var(--s2);
 #dashPanel .chart.dragging { opacity: .4; }
 #dashPanel .chart.over { outline: 2px solid var(--focus); }
 
+#dashGenView { padding: 1px; gap: 1px; }
+#dashGenView button { height: 18px; padding: 0 7px; font-size: var(--fs-xs); }
+#dashPanel .dash-batch-legend, #dashPanel .dash-batch-mix { display: flex; align-items: center; gap: 4px var(--s2); font-size: var(--fs-xs); color: var(--text-2); min-width: 0; }
+#dashPanel .dash-batch-legend { flex-wrap: wrap; }
+#dashPanel .dash-batch-legend[hidden], #dashPanel .dash-batch-mix[hidden] { display: none; }
+#dashPanel .dash-batch-ramp { display: inline-block; width: 72px; height: var(--s2); border-radius: var(--r-pill); background: linear-gradient(90deg, var(--batch-lo), var(--batch-hi)); flex: none; }
+#dashPanel .dash-batch-prefill-sw { display: inline-block; width: var(--s3); height: var(--s2); border-radius: var(--r-sm); background: var(--batch-prefill); flex: none; }
+#dashPanel .dash-batch-mix-lab { font-weight: 650; color: var(--text-3); flex: none; }
+#dashPanel .dash-batch-mix canvas { flex: 1; min-width: 0; height: 14px; }
 #dashPanel .legend { display: flex; gap: 6px var(--s3); font-weight: 450; color: var(--text-2); font-size: var(--fs-xs); flex-wrap: wrap; }
 #dashPanel .legend i { display: inline-block; width: 9px; height: 3px; border-radius: 2px; margin-right: 5px; vertical-align: middle; }
 #dashPanel .legend i.dash { height: 0; width: 13px; border-top: 2px dashed var(--warn); background: none; }

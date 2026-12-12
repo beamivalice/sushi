@@ -99,6 +99,9 @@ pub const Metrics = struct {
     generation_tokens_live: Gauge align(2 * std.atomic.cache_line),
     // Slots in the last batched decode group (0 = the last tick batched nothing).
     batched_group_size: Gauge align(2 * std.atomic.cache_line),
+    // The scheduler's admission cap (`max_concurrent`): how wide a decode batch may reach, so a
+    // dashboard can slice its batch-size colour scale 1..max_concurrent instead of guessing the top.
+    max_concurrent: Gauge align(2 * std.atomic.cache_line),
     // Packed (pending, prefilling, decoding) snapshot; `requests_running` is derived as `prefilling + decoding` on read.
     phases: std.atomic.Value(u64) align(2 * std.atomic.cache_line),
 
@@ -201,6 +204,7 @@ pub const Metrics = struct {
             .mlx_cache_bytes = Gauge.init(),
             .ngram_warm_bytes = Gauge.init(),
             .batched_group_size = Gauge.init(),
+            .max_concurrent = Gauge.init(),
             .decode_serial_total = @splat(Counter.init()),
         };
     }
@@ -326,6 +330,7 @@ pub fn renderPrometheus(m: *const Metrics, w: *std.Io.Writer) !void {
     try writeGauge(w, "sushi:mlx_cache_bytes", "Bytes parked in MLX's reclaimable buffer pool and the engine's free pool buffers (held by the process, not in use)", m.mlx_cache_bytes.load());
     try writeGauge(w, "sushi:ngram_warm_bytes", "Bytes of the qwen4 n-gram table read so far by the background page-cache warm (0 when off or done with no table resident)", m.ngram_warm_bytes.load());
     try writeGauge(w, "sushi:batched_group_size", "Slots in the last batched decode group (0 when the last tick batched nothing)", m.batched_group_size.load());
+    try writeGauge(w, "sushi:max_concurrent", "Requests the scheduler admits at once (the widest a decode batch may reach)", m.max_concurrent.load());
     try w.print("# HELP sushi:decode_serial_total Slot-ticks that decoded serial beside other live slots, by reason\n# TYPE sushi:decode_serial_total counter\n", .{});
     for (SERIAL_REASONS, 0..) |name, i| {
         if (name.len == 0) continue;
@@ -498,7 +503,8 @@ pub fn renderJsonWith(m: *const Metrics, sessions: []const Session, history: ?[]
             "\"mlx_active_bytes\":{d}," ++
             "\"mlx_cache_bytes\":{d}," ++
             "\"ngram_warm_bytes\":{d}," ++
-            "\"batched_group_size\":{d}" ++
+            "\"batched_group_size\":{d}," ++
+            "\"max_concurrent\":{d}" ++
             "}},\"decode_serial\":{{",
         .{
             m.prompt_tokens_total.load(),
@@ -527,6 +533,7 @@ pub fn renderJsonWith(m: *const Metrics, sessions: []const Session, history: ?[]
             m.mlx_cache_bytes.load(),
             m.ngram_warm_bytes.load(),
             m.batched_group_size.load(),
+            m.max_concurrent.load(),
         },
     );
     var first = true;
@@ -1170,6 +1177,11 @@ test "decode_serial_total carries one labelled series per serial reason, never o
     try testing.expect(std.mem.indexOf(u8, out, "reason=\"ok\"") == null);
     try testing.expect(std.mem.indexOf(u8, out, "sushi:batched_group_size 2\n") != null);
 
+    // The batch dashboard's colour scale needs the admission cap on both surfaces.
+    m.max_concurrent.set(4);
+    try renderPrometheus(&m, &w);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "sushi:max_concurrent 4\n") != null);
+
     var jbuf: [64 * 1024]u8 = undefined;
     var jw: std.Io.Writer = .fixed(&jbuf);
     try renderJson(&m, &.{}, &jw);
@@ -1178,6 +1190,8 @@ test "decode_serial_total carries one labelled series per serial reason, never o
     const serial = parsed.value.object.get("decode_serial").?.object;
     try testing.expectEqual(@as(i64, 3), serial.get("spec_active").?.integer);
     try testing.expect(serial.get("ok") == null);
+    const gauges = parsed.value.object.get("gauges").?.object;
+    try testing.expectEqual(@as(i64, 4), gauges.get("max_concurrent").?.integer);
 }
 
 test "renderJson lists each live session's context against its model's limit" {
@@ -1393,6 +1407,7 @@ test "Metrics isolates request counters, inference-tick live gauges, and sampler
     const isolated = [_]usize{
         @offsetOf(Metrics, "generation_tokens_live") / cl,
         @offsetOf(Metrics, "batched_group_size") / cl,
+        @offsetOf(Metrics, "max_concurrent") / cl,
         @offsetOf(Metrics, "phases") / cl,
     };
     for (isolated, 0..) |line_a, i| {

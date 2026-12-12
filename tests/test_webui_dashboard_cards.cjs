@@ -999,6 +999,52 @@ function collectElements(root, pred, out = []) {
     assert.equal(collectElements(pill, (n) => n.getAttribute('role') === 'status').length, 0, 'no nested role="status" inside #dashStatusPill');
   }
 
+  // 7. By-Batch Generation speed: the blue ramp slices 1..max_concurrent, orange marks a split prefill,
+  //    and the toggle/legend/Mix strip follow the same state.
+  {
+    const bStart = dashSrc.indexOf('const hexRGB =');
+    const bEnd = dashSrc.indexOf('function syncBatchLegend()', bStart);
+    assert.ok(bStart > 0 && bEnd > bStart, 'dashboard.js must define the batch colour helpers');
+    const bCtx = vm.createContext({ console });
+    // The assembled page strips // comments and the slice reaches DOM-touching sync code, so cut at the legend sync instead.
+    const helpers = dashSrc.slice(bStart, bEnd);
+    const stubAt = helpers.indexOf('function batchMixTip(');
+    const codeHelpers = stubAt >= 0 ? helpers.slice(0, stubAt) : helpers;
+    vm.runInContext(codeHelpers + '\nthis.batchHue = batchHue; this.BATCH_PREFILL = BATCH_PREFILL; this.batchSplit = batchSplit;', bCtx);
+    const { batchHue, BATCH_PREFILL, batchSplit } = bCtx;
+    const bSeries = { rep: [2, 0, 1], pref: [1, 1, 0] };
+    const LO = '#93c5fd', HI = '#1d4ed8';
+    assert.equal(batchHue(1, 4, LO, HI), 'rgb(147, 197, 253)', 'batch 1 of 4 is the light sky blue');
+    assert.equal(batchHue(4, 4, LO, HI), 'rgb(29, 78, 216)', 'batch 4 of 4 is the deep blue');
+    assert.equal(batchHue(1, 8, LO, HI), 'rgb(147, 197, 253)', 'batch 1 of 8 stays the light sky blue');
+    assert.equal(batchHue(8, 8, LO, HI), 'rgb(29, 78, 216)', 'batch 8 of 8 is the deep blue');
+    const lum = (s) => { const m = s.match(/\d+/g).map(Number); return 0.2126 * m[0] + 0.7152 * m[1] + 0.0722 * m[2]; };
+    for (const maxC of [4, 8]) {
+      const l1 = lum(batchHue(1, maxC, LO, HI)), lM = lum(batchHue(maxC, maxC, LO, HI));
+      assert.ok(l1 > lM, `max_concurrent=${maxC}: 1 is strictly lighter than ${maxC} (${l1} vs ${lM})`);
+      const mid = lum(batchHue(Math.ceil(maxC / 2), maxC, LO, HI));
+      assert.ok(mid < l1 && mid > lM, `max_concurrent=${maxC}: a middle batch sits between the ends`);
+    }
+    assert.equal(batchHue(1, 1, LO, HI), 'rgb(88, 138, 235)', 'max_concurrent=1 takes the mid blue shade');
+    assert.equal(batchHue(99, 4, LO, HI), batchHue(4, 4, LO, HI), 'a batch past the cap clamps to the deep blue');
+    assert.equal(batchHue(0, 4, LO, HI), batchHue(1, 4, LO, HI), 'batch 0 clamps to the light blue');
+    assert.equal(BATCH_PREFILL, '#f97316', 'split prefill is orange');
+    const splitOf = (i) => (bSeries.pref[i] || 0) > 0 && (bSeries.rep[i] || 0) > 0;
+    assert.equal(splitOf(0), true, 'decoding beside a prefill is a split');
+    assert.equal(splitOf(1), false, 'prefill alone is not a split');
+    assert.equal(splitOf(2), false, 'decode alone is not a split');
+    assert.match(dashSrc, /const batchSplit = i => \(series\.pref\[i\] \|\| 0\) > 0 && \(series\.rep\[i\] \|\| 0\) > 0;/, 'the page splits only when prefill overlaps decode');
+    const styles = require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'src', 'webui', 'styles.css'), 'utf8');
+    assert.match(styles, /--batch-lo:\s*light-dark\(/, 'light blue token is a light-dark pair');
+    assert.match(styles, /--batch-hi:\s*light-dark\(/, 'deep blue token is a light-dark pair');
+    assert.match(styles, /--batch-prefill:\s*light-dark\(/, 'orange prefill token is a light-dark pair');
+    assert.match(html, /data-gen-view="batch"/, 'the By-Batch toggle button exists');
+    assert.match(html, /id="dashGenView"/, 'the segmented toggle is in the panel header');
+    assert.match(html, /id="dashBatchLegend"/, 'the batch legend container exists');
+    assert.match(html, /id="dashBatchMix"/, 'the Mix activity strip exists');
+    assert.doesNotMatch(styles, /font-size:\s*\d+(?:\.\d+)?px/, 'styles.css strictly uses --fs-* tokens');
+  }
+
   // Flush any remaining cancel timers harmlessly
   for (const t of timers) if (!t.cleared && t.ms === 2000) t.fn();
 
