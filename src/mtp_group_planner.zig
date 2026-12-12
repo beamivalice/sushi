@@ -471,6 +471,35 @@ pub fn shouldProbe(decision: Decision, rounds: u8) bool {
     return true;
 }
 
+/// Adjusts a slot's calibration probe counter when the group's cohort (row count `n` or max KV bucket)
+/// changes from the cohort the slot previously calibrated.
+/// - Within the same cohort (`!cohort_changed`), returns `probes` untouched so completed or refused
+///   calibrations never re-probe.
+/// - On a cohort transition (`4->3`, `2->1`, growing group, or KV-bucket shift):
+///   - If `choose` fell back to plain (`max_chosen == 0`) and stage-1 (`<= 2`) is unmeasured in the
+///     cost table (`!has_narrow`), resets to `0` so the new cohort calibrates instead of deadlocking.
+///   - If stage-1 is already measured (or `choose` selected width `<= 2`) and wider widths (`> 2`) are
+///     feasible yet unmeasured (`any_wide and !has_wide`), lowers to at most `CALIBRATION_WIDE_START`
+///     so stage-2 can explore wider widths.
+///   - Otherwise (already measured or already running width `> 2`), leaves `probes` untouched.
+pub fn probesForCohort(
+    probes: u8,
+    cohort_changed: bool,
+    max_chosen: u8,
+    has_narrow: bool,
+    any_wide: bool,
+    has_wide: bool,
+) u8 {
+    if (!cohort_changed) return probes;
+    if (max_chosen == 0) {
+        if (!has_narrow) return 0;
+        if (any_wide and !has_wide) return @min(probes, CALIBRATION_WIDE_START);
+        return probes;
+    }
+    if (max_chosen <= 2 and any_wide and !has_wide) return @min(probes, CALIBRATION_WIDE_START);
+    return probes;
+}
+
 pub const Recovery = struct {
     last_spec_tokens: u32 = 0,
     rounds: u8 = 0,
@@ -734,4 +763,24 @@ test "PooledAcceptance: caps prior trials proportionally so low-acceptance model
     try testing.expectEqual(PooledAcceptance.PRIOR_CAP, accepted[0]);
     try testing.expectEqual(PooledAcceptance.PRIOR_CAP, trials[1]);
     try testing.expectEqual(@as(u16, 7), accepted[1]); // 30/35 * 8 = 6.86 -> 7
+}
+
+test "probesForCohort resets exhausted calibration only on unmeasured cohort transitions" {
+    // Same cohort: never resets, whether done or mid-calibration.
+    try testing.expectEqual(CALIBRATION_DONE, probesForCohort(CALIBRATION_DONE, false, 0, false, true, false));
+    try testing.expectEqual(CALIBRATION_WIDE_START, probesForCohort(CALIBRATION_WIDE_START, false, 0, false, true, false));
+    // Cohort changed, plain decision, narrow unmeasured -> full reset to 0.
+    try testing.expectEqual(@as(u8, 0), probesForCohort(CALIBRATION_DONE, true, 0, false, true, false));
+    try testing.expectEqual(@as(u8, 0), probesForCohort(CALIBRATION_DONE, true, 0, false, false, false));
+    // Cohort changed, plain decision, narrow measured & wide unmeasured -> stage-2 only.
+    try testing.expectEqual(CALIBRATION_WIDE_START, probesForCohort(CALIBRATION_DONE, true, 0, true, true, false));
+    // Cohort changed, plain decision, narrow measured & no wide room (or wide also measured) -> no re-probe.
+    try testing.expectEqual(CALIBRATION_DONE, probesForCohort(CALIBRATION_DONE, true, 0, true, false, false));
+    try testing.expectEqual(CALIBRATION_DONE, probesForCohort(CALIBRATION_DONE, true, 0, true, true, true));
+    // Cohort changed, choose already picked width <= 2: explore wide if unmeasured, else keep.
+    try testing.expectEqual(CALIBRATION_WIDE_START, probesForCohort(CALIBRATION_DONE, true, 2, false, true, false));
+    try testing.expectEqual(CALIBRATION_DONE, probesForCohort(CALIBRATION_DONE, true, 2, false, true, true));
+    try testing.expectEqual(CALIBRATION_DONE, probesForCohort(CALIBRATION_DONE, true, 2, false, false, false));
+    // Cohort changed, choose already picked width > 2: keep without downgrading.
+    try testing.expectEqual(CALIBRATION_DONE, probesForCohort(CALIBRATION_DONE, true, 4, false, true, false));
 }
