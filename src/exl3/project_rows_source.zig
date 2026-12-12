@@ -123,6 +123,70 @@ pub const ROWS_CHUNK_OPEN: []const u8 =
     \\
 ;
 
+/// `ROWS_CHUNK_OPEN` for the NAX kernels (`ROWS_NAX_BODY`): bijective `((r & 7u) << 3u)` XOR
+/// swizzle inside each 128-half block so the K-loop's `half4` loads across rows `origin.y = 0..7`
+/// hit distinct threadgroup banks at power-of-two `CHUNK` stride (zero extra TG memory, 0 ULP).
+pub const ROWS_NAX_CHUNK_OPEN: []const u8 =
+    \\for (uint c0 = tk0; c0 < tk0 + KT; c0 += CT) {
+    \\  const uint c1 = min(c0 + CT, tk0 + KT);
+    \\  const uint nb = (c1 - c0) / 8u;
+    \\  if (c0 != tk0) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  for (uint item = sg; item < uint(ROWS) * nb; item += SGS) {
+    \\    const uint r = item / nb;
+    \\    const uint b = (item - r * nb) * 128u;
+    \\    const uint k = c0 * TILE + b;
+    \\
+++ ROWS_X_PLAIN ++
+    \\    const uint swz = (r & 7u) << 3u;
+    \\    threadgroup half *pb = prep + r * uint(CHUNK) + b;
+    \\    pb[(PREP_SLOT) ^ swz] = half(v.x * psc);
+    \\    pb[(PREP_SLOT + 32u) ^ swz] = half(v.y * psc);
+    \\    pb[(PREP_SLOT + 64u) ^ swz] = half(v.z * psc);
+    \\    pb[(PREP_SLOT + 96u) ^ swz] = half(v.w * psc);
+    \\  }
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\
+;
+
+/// One 8-row half of the NAX epilogue fold (`r_base = 8 * h`, `h_rows = min(8, ROWS - r_base)`).
+const ROWS_NAX_FOLD_HALF: []const u8 =
+    \\  for (uint r = sg; r < h_rows; r += SGS) {
+    \\    float4 v = 0.0f;
+    \\    for (uint k = 0u; k < KPARTS; k++) {
+    \\      const threadgroup float *pr = tgm + (r * KPARTS + k) * 128u + lane;
+    \\      v += float4(pr[0], pr[32], pr[64], pr[96]);
+    \\    }
+    \\    v = exl3_h128(v, lane);
+    \\    const uint ob = ot0 * TILE + lane;
+    \\    const auto yr = y + exl3_seg_at(r_base + r, ob, uint(ROWS), uint(ODIM), uint(SB1), uint(SB2), uint(SB3));
+    \\    yr[0] = OutT(v.x * psc * float(svh[ob]));
+    \\    yr[32] = OutT(v.y * psc * float(svh[ob + 32u]));
+    \\    yr[64] = OutT(v.z * psc * float(svh[ob + 64u]));
+    \\    yr[96] = OutT(v.w * psc * float(svh[ob + 96u]));
+    \\  }
+    \\
+;
+
+const ROWS_NAX_FOLD_HALF_ROPE: []const u8 =
+    \\  for (uint r = sg; r < h_rows; r += SGS) {
+    \\    float4 v = 0.0f;
+    \\    for (uint k = 0u; k < KPARTS; k++) {
+    \\      const threadgroup float *pr = tgm + (r * KPARTS + k) * 128u + lane;
+    \\      v += float4(pr[0], pr[32], pr[64], pr[96]);
+    \\    }
+    \\    v = exl3_h128(v, lane);
+    \\    const uint ob = ot0 * TILE + lane;
+    \\    const uint ch = (ot0 * TILE) % uint(HD) + lane;
+    \\    const float pf = float(pos[r_base + r]);
+    \\    const auto yr = y + exl3_seg_at(r_base + r, ob, uint(ROWS), uint(ODIM), uint(SB1), uint(SB2), uint(SB3));
+    \\    yr[0] = exl3_rope_lane<OutT>(OutT(v.x * psc * float(svh[ob])), ch, lane, pf, freqs, HD, RD);
+    \\    yr[32] = exl3_rope_lane<OutT>(OutT(v.y * psc * float(svh[ob + 32u])), ch + 32u, lane, pf, freqs, HD, RD);
+    \\    yr[64] = exl3_rope_lane<OutT>(OutT(v.z * psc * float(svh[ob + 64u])), ch + 64u, lane, pf, freqs, HD, RD);
+    \\    yr[96] = exl3_rope_lane<OutT>(OutT(v.w * psc * float(svh[ob + 96u])), ch + 96u, lane, pf, freqs, HD, RD);
+    \\  }
+    \\
+;
+
 /// The fold: row r's 128 output sums, KPARTS partials each in `tgm`, through the output H128 + svh.
 pub const ROWS_FOLD: []const u8 =
     \\  for (uint r = sg; r < uint(ROWS); r += SGS) {
@@ -483,7 +547,7 @@ const ROWS_NAX_BODY: [:0]const u8 =
     \\constexpr uint SGS = 4u * uint(KPH);
     \\constexpr uint KPARTS = uint(KPH);
     \\constexpr uint TGT = 8u;
-    \\constexpr uint PART_F = uint(ROWS) * KPARTS * 128u;
+    \\constexpr uint PART_F = ((ROWS <= 8 ? (uint)ROWS : 8u) * KPARTS > (uint)ROWS ? (ROWS <= 8 ? (uint)ROWS : 8u) * KPARTS : (uint)ROWS) * 128u;
     \\
 ++ ROWS_HEAD ++
     \\constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
@@ -495,14 +559,16 @@ const ROWS_NAX_BODY: [:0]const u8 =
     \\const short2 origin = nax_origin(lane);
     \\const uint xrow = min(uint(origin.y), uint(ROWS) - 1u);
     \\const uint xrow8 = min(uint(origin.y) + 8u, uint(ROWS) - 1u);
+    \\const uint swz = (xrow & 7u) << 3u;
+    \\const uint swz8 = (xrow8 & 7u) << 3u;
     \\const uint lid = uint(thread_index_in_threadgroup);
     \\const uint col0 = sg & 3u;
     \\const uint kslice = sg >> 2u;
     \\const device uint *wcol = (const device uint *)trellis + ((size_t)tk0 * OT + ot0 + 2u * col0) * PACKED_W;
     \\
-++ ROWS_CHUNK_OPEN ++
-    \\  const threadgroup half *pl = prep + xrow * uint(CHUNK) + uint(origin.x);
-    \\  const threadgroup half *pl8 = prep + xrow8 * uint(CHUNK) + uint(origin.x);
+++ ROWS_NAX_CHUNK_OPEN ++
+    \\  const threadgroup half *pl = prep + xrow * uint(CHUNK);
+    \\  const threadgroup half *pl8 = prep + xrow8 * uint(CHUNK);
     \\  for (uint tk = c0 + (kslice + uint(KPH) - (c0 - tk0) % uint(KPH)) % uint(KPH); tk < c1; tk += uint(UNR) * uint(KPH)) {
     \\    nfrag wf[UNR][2];
     \\    #pragma clang loop unroll(full)
@@ -517,8 +583,9 @@ const ROWS_NAX_BODY: [:0]const u8 =
     \\        right[s] = wf[u][0][s];
     \\        right[8 + s] = wf[u][1][s];
     \\      }
-    \\      const half4 v = *((const threadgroup half4 *)(pl + (tk + u * uint(KPH) - c0) * TILE));
-    \\      const half4 v8 = ROWS > 8 ? *((const threadgroup half4 *)(pl8 + (tk + u * uint(KPH) - c0) * TILE)) : half4(0.0h);
+    \\      const uint koff = (tk + u * uint(KPH) - c0) * TILE + uint(origin.x);
+    \\      const half4 v = *((const threadgroup half4 *)(pl + (koff ^ swz)));
+    \\      const half4 v8 = ROWS > 8 ? *((const threadgroup half4 *)(pl8 + (koff ^ swz8))) : half4(0.0h);
     \\      for (uint c = 0u; c < 4u; c++) {
     \\        left[c] = v[c];
     \\        left[4 + c] = v8[c];
@@ -529,29 +596,42 @@ const ROWS_NAX_BODY: [:0]const u8 =
     \\}
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
     \\for (uint h = 0u; h < (ROWS > 8 ? 2u : 1u); h++) {
+    \\  if (h > 0u) {
+    \\    if constexpr (FOLD || KPARTS > 1u) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  }
     \\  const uint row = uint(origin.y) + 8u * h;
-    \\  if (row >= uint(ROWS)) continue;
-    \\  for (uint ct = 0u; ct < 2u; ct++) {
-    \\    for (uint c = 0u; c < 4u; c++) {
-    \\      const uint col = col0 * 32u + ct * 16u + uint(origin.x) + c;
-    \\      if constexpr (FOLD || KPARTS > 1u) tgm[(row * KPARTS + kslice) * 128u + col] = destination[ct * 8u + 4u * h + c];
-    \\      else exl3_store(y + (size_t)(row * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col, exl3_out(float(destination[ct * 8u + 4u * h + c])));
+    \\  if (row < uint(ROWS)) {
+    \\    if constexpr (FOLD || KPARTS > 1u) {
+    \\      threadgroup float4 *const tp = (threadgroup float4 *)(tgm + (uint(origin.y) * KPARTS + kslice) * 128u + col0 * 32u + uint(origin.x));
+    \\      tp[0] = float4(destination[4u * h], destination[4u * h + 1u], destination[4u * h + 2u], destination[4u * h + 3u]);
+    \\      tp[4] = float4(destination[8u + 4u * h], destination[8u + 4u * h + 1u], destination[8u + 4u * h + 2u], destination[8u + 4u * h + 3u]);
+    \\    } else {
+    \\      for (uint ct = 0u; ct < 2u; ct++) {
+    \\        for (uint c = 0u; c < 4u; c++) {
+    \\          const uint col = col0 * 32u + ct * 16u + uint(origin.x) + c;
+    \\          exl3_store(y + (size_t)(row * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col, exl3_out(float(destination[ct * 8u + 4u * h + c])));
+    \\        }
+    \\      }
     \\    }
     \\  }
-    \\}
-    \\if constexpr (FOLD) {
-    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\  const float psc = exl3_out(0.08838834764831845f);
+    \\  if constexpr (FOLD) {
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    const float psc = exl3_out(0.08838834764831845f);
+    \\    const uint r_base = 8u * h;
+    \\    const uint h_rows = min(8u, uint(ROWS) - r_base);
     \\
-++ ROWS_FOLD ++
-    \\} else if constexpr (KPARTS > 1u) {
-    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\  for (uint i = lid; i < uint(ROWS) * 128u; i += SGS * 32u) {
-    \\    const uint r = i / 128u;
-    \\    const uint c = i - r * 128u;
-    \\    float sum = 0.0f;
-    \\    for (uint k = 0u; k < KPARTS; k++) sum += tgm[(r * KPARTS + k) * 128u + c];
-    \\    exl3_store(y + (size_t)(r * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + c, exl3_out(sum));
+++ ROWS_NAX_FOLD_HALF ++
+    \\  } else if constexpr (KPARTS > 1u) {
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    const uint r_base = 8u * h;
+    \\    const uint h_rows = min(8u, uint(ROWS) - r_base);
+    \\    for (uint i = lid; i < h_rows * 128u; i += SGS * 32u) {
+    \\      const uint r = i / 128u;
+    \\      const uint c = i - r * 128u;
+    \\      float sum = 0.0f;
+    \\      for (uint k = 0u; k < KPARTS; k++) sum += tgm[(r * KPARTS + k) * 128u + c];
+    \\      exl3_store(y + (size_t)((r_base + r) * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + c, exl3_out(sum));
+    \\    }
     \\  }
     \\}
 ;
@@ -904,7 +984,7 @@ pub const ROWS_FINISH_RMS_RING_IP_SOURCE: [:0]const u8 =
     \\
 ++ ROWS_FINISH_RMS_RING_BODY;
 
-pub const ROWS_NAX_ROPE_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(ROWS_NAX_SOURCE, ROWS_FOLD, ROWS_FOLD_ROPE);
+pub const ROWS_NAX_ROPE_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(ROWS_NAX_SOURCE, ROWS_NAX_FOLD_HALF, ROWS_NAX_FOLD_HALF_ROPE);
 
 /// `ROWS_FINISH_RMS_SOURCE` of a launch through bf16 (`Mode.thru_bf16`): each finished output rounded to bf16 and widened,
 /// the norm in f32 over `w` widened as stored, the rows f32 (OutT): the through launch, then MLX's f32 rms norm.

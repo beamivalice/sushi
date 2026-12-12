@@ -1321,10 +1321,10 @@ pub fn transformRowsSource(a: std.mem.Allocator, base: []const u8, kind: RowsSou
 
     switch (kind) {
         .nax => {
-            s = try replaceOnceAlloc(a, s, "constexpr uint PART_F = uint(ROWS) * KPARTS * 128u;", "constexpr uint PART_F = uint(ROW_CAP) * KPARTS * 128u;");
+            s = try replaceOnceAlloc(a, s, "constexpr uint PART_F = ((ROWS <= 8 ? (uint)ROWS : 8u) * KPARTS > (uint)ROWS ? (ROWS <= 8 ? (uint)ROWS : 8u) * KPARTS : (uint)ROWS) * 128u;", "constexpr uint RC_ = uint(ROW_CAP); constexpr uint PART_F = ((RC_ <= 8u ? RC_ : 8u) * KPARTS > RC_ ? (RC_ <= 8u ? RC_ : 8u) * KPARTS : RC_) * 128u;");
             s = try replaceOnceAlloc(a, s, "rows_wfrag<N, R32, SW>(wp, lane)", "rows_wfrag<N>(wp, lane, uint(R32), uint(SW))");
             s = try replaceOnceAlloc(a, s, "rows_wfrag<N, R32, SW>(wp + PACKED_W, lane)", "rows_wfrag<N>(wp + PACKED_W, lane, uint(R32), uint(SW))");
-            s = try replaceOnceAlloc(a, s, "if constexpr (FOLD || KPARTS > 1u) tgm[", "if (FOLD != 0 || KPARTS > 1u) tgm[");
+            s = try replaceAllAlloc(a, s, "if constexpr (FOLD || KPARTS > 1u)", "if (FOLD != 0 || KPARTS > 1u)");
             s = try replaceOnceAlloc(a, s, "if constexpr (FOLD) {", "if (FOLD != 0) {");
             s = try replaceOnceAlloc(a, s, "} else if constexpr (KPARTS > 1u) {", "} else if (KPARTS > 1u) {");
         },
