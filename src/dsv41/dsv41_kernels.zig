@@ -516,8 +516,9 @@ var gate_def = Def{ .name = "dsv41_gate", .ins = &.{ "x", "w" }, .outs = &.{"log
 /// Wide NAX router logits `[L, E]` f32 from `x` `[L, D]` bf16 and `w` `[E, D]` bf16:
 /// 4 simdgroups (`128` threads) tile `BM=64 x BN=64` outputs (`32x32` per SG) over `BK=64` K-steps via
 /// `matmul2d(32, 32, 64, false, true, false, multiply_accumulate)` (exact bf16*bf16 products accumulated in FP32).
-/// Full tiles stream directly from device tensors (zero TG staging, zero K-loop barriers); boundary tiles use
-/// zero-padded TG staging with the identical K-reduction order so every row is width-invariant bit-for-bit.
+/// Full tiles stream directly from device tensors (zero TG staging, zero K-loop barriers); a short last row tile
+/// stages only zero-padded X in TG (8 KiB) and streams W, keeping the identical BK=64 K-reduction so every row is
+/// width-invariant bit-for-bit. Expert or K tails (`E % 64`, `D % 64`, independent of `L`) take a KT=32 staged walk.
 pub const GATE_LOGITS_NAX_SOURCE: [:0]const u8 =
     \\constexpr int BM = 64, BN = 64, BK = 64;
     \\const uint tid = thread_index_in_threadgroup;
