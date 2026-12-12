@@ -695,7 +695,7 @@ pub const max_batch_rows = 4 * SOLO_SPLIT_ROWS_MAX;
 // for nontrivial scans so multi-row verify can still use the split-only MS4 path.
 fn batchSplits(requested: usize, slots: usize, rows: usize, heads: usize) usize {
     if (slots != 4) return requested;
-    const active = rows * (heads / 16);
+    const active = @max(@as(usize, 1), rows *| @max(@as(usize, 1), heads / 16));
     const cap = @max(2, (TARGET_CONCURRENT_TGS + active - 1) / active);
     return @min(requested, cap);
 }
@@ -1800,10 +1800,14 @@ test "dsv41_mla_joined: attnDecodeSpan matches per-segment attnDecode + concat b
     }
 
     if (nax_gate.verifyQmmNaxAvailable()) {
-        // Reverse the bindings independently of the output rows. Use a common
-        // partition with distinct sparse picks and a wrapped window.
+        // Reverse the bindings independently of the output rows. Four-slot MS4
+        // caps splits to `batchSplits(16, 4, 6, 32) == 6`, so compare bit-identically
+        // against the matching 6-split span and numerically against the 16-split span.
+        const ms4_splits = batchSplits(16, 4, total_rows, H);
+        try testing.expectEqual(@as(usize, 6), ms4_splits);
         var slots: [4]SpanSlot = undefined;
-        var solo = sc_mod.none;
+        var solo_exact = sc_mod.none;
+        var solo_default = sc_mod.none;
         var first: usize = 0;
         for (seg_rows, 0..) |n, i| {
             const args: kernels.DecodeArgs = .{
@@ -1823,12 +1827,23 @@ test "dsv41_mla_joined: attnDecodeSpan matches per-segment attnDecode + concat b
                 .nax = true,
             };
             slots[3 - i] = .{ .args = args, .first = first };
-            solo = try attnDecodeSpan(&sc, args, .{ .into = solo, .first = first, .rows = total_rows });
+            solo_exact = try attnDecodeSpanSplit(&sc, args, ms4_splits, .{ .into = solo_exact, .first = first, .rows = total_rows });
+            solo_default = try attnDecodeSpan(&sc, args, .{ .into = solo_default, .first = first, .rows = total_rows });
             first += n;
         }
         const batch = try decodeBatch(&sc, q_all, &slots);
         const got = try sc_mod.hostF32(try sc.astype(batch, .float32));
-        try testing.expectEqualSlices(f32, try sc_mod.hostF32(try sc.astype(solo, .float32)), got);
+        const ref_exact = try sc_mod.hostF32(try sc.astype(solo_exact, .float32));
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(ref_exact), std.mem.sliceAsBytes(got));
+        const ref_default = try sc_mod.hostF32(try sc.astype(solo_default, .float32));
+        var peak: f64 = 1e-6;
+        var max_diff: f64 = 0.0;
+        for (ref_default, got) |a_val, b_val| {
+            try testing.expect(!std.math.isNan(b_val) and !std.math.isInf(b_val));
+            peak = @max(peak, @abs(@as(f64, a_val)));
+            max_diff = @max(max_diff, @abs(@as(f64, a_val) - @as(f64, b_val)));
+        }
+        try testing.expect(max_diff / peak <= 0.015);
     }
 }
 
@@ -2815,6 +2830,71 @@ test "dsv41_mla_joined: decodeBatch ms4 matches attnDecodeSpan across n=1..4, D=
         const expected = try sc_mod.hostF32(try sc.astype(ref, .float32));
         const actual = try sc_mod.hostF32(try sc.astype(got, .float32));
         try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected), std.mem.sliceAsBytes(actual));
+
+        // Single live key (p0=0 -> nw=1, K=0) paired with an 8-split peer leaves
+        // 7 empty splits in MS4; verify bit-identical merge with zero NaNs.
+        var single_key = base0;
+        single_key.p0 = 0;
+        const single_first = try attnDecodeSpanSplit(&sc, single_key, 8, .{ .into = sc_mod.none, .first = 0, .rows = 2 });
+        const single_ref = try attnDecodeSpan(&sc, base1, .{ .into = single_first, .first = 1, .rows = 2 });
+        const single_got = try decodeBatch(&sc, q2, &.{ .{ .args = single_key, .first = 0 }, .{ .args = base1, .first = 1 } });
+        const single_exp = try sc_mod.hostF32(try sc.astype(single_ref, .float32));
+        const single_act = try sc_mod.hostF32(try sc.astype(single_got, .float32));
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(single_exp), std.mem.sliceAsBytes(single_act));
+        for (single_act) |v| try testing.expect(!std.math.isNan(v));
+
+        // 4-slot multi-row verify (4x4 = 16 rows > SOLO_SPLIT_ROWS_MAX) uses MS4
+        // with splits=2 instead of falling back to 4 separate span_mq launches.
+        {
+            const v_rows: usize = 16;
+            const q16 = try makeBf16(&sc, rnd, &.{ v_rows, H, D }, 0.5);
+            var v_slots: [4]SpanSlot = undefined;
+            var v_exact = sc_mod.none;
+            var v_mq = sc_mod.none;
+            for (0..4) |si| {
+                const f = si * 4;
+                const vr = try makeBf16(&sc, rnd, &.{ 128, D }, 0.5);
+                const vc = try makeBf16(&sc, rnd, &.{ 160, D }, 0.5);
+                const vp = try sc.a.alloc(i32, 4 * 96);
+                defer sc.a.free(vp);
+                for (vp, 0..) |*v, j| v.* = if (j % 11 == 0) -1 else @intCast((j * 7 + si * 19) % 160);
+                const vt = try sc.ints(vp, &.{ 4, 96 });
+                const va: kernels.DecodeArgs = .{
+                    .q = try sc.slice(q16, 0, f, f + 4),
+                    .ring = vr,
+                    .comp = vc,
+                    .topk = vt,
+                    .sink = sink,
+                    .p0 = 150 + si * 7,
+                    .window = 96,
+                    .scale = scale,
+                    .freqs = freqs,
+                    .rd = 64,
+                    .qat_fp8 = true,
+                    .out_dt = .bfloat16,
+                    .groups = 8,
+                    .nax = true,
+                };
+                v_slots[si] = .{ .args = va, .first = f };
+                v_exact = try attnDecodeSpanSplit(&sc, va, 2, .{ .into = v_exact, .first = f, .rows = v_rows });
+                v_mq = try attnDecodeSpan(&sc, va, .{ .into = v_mq, .first = f, .rows = v_rows });
+            }
+            try testing.expectEqual(@as(usize, 1), rowSplits(v_slots[0].args, 96, 0, v_rows, H, true));
+            const v_got = try decodeBatch(&sc, q16, &v_slots);
+            const v_got_f = try sc_mod.hostF32(try sc.astype(v_got, .float32));
+            const v_exact_f = try sc_mod.hostF32(try sc.astype(v_exact, .float32));
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(v_exact_f), std.mem.sliceAsBytes(v_got_f));
+            const v_mq_f = try sc_mod.hostF32(try sc.astype(v_mq, .float32));
+            var v_peak: f64 = 1e-6;
+            var v_max_diff: f64 = 0.0;
+            for (v_mq_f, v_got_f) |a_val, b_val| {
+                try testing.expect(!std.math.isNan(b_val) and !std.math.isInf(b_val));
+                v_peak = @max(v_peak, @abs(@as(f64, a_val)));
+                v_max_diff = @max(v_max_diff, @abs(@as(f64, a_val) - @as(f64, b_val)));
+            }
+            // With qat_fp8=true (3 mantissa bits), 1 FP8 rounding quantum near peak/2 is ~peak/16.
+            try testing.expect(v_max_diff / v_peak <= 0.0625);
+        }
 
         // Native 8 vs 9 splits: 56 live keys give chunk=7 in both, so the
         // extra empty partition must preserve even the original span bits.
