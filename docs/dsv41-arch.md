@@ -19,6 +19,9 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-expert-streaming](
   Engram gathers (inline `RowCache.tryReadCached` fast path when hot), fused per-row RoPE + KV-ring updates
   (`ropeKvRingInPlace`), deferred logit evaluation (`forwardRowsDeferred`), and overlapped `route_spec` + partial redo
   + lookahead prefetch up to `DECODE_ROWS_MAX` (16) rows (`passLayerRows`).
+- Joined MLA accepts up to 64 verify rows in one output. Each unpacked NAX MS4 split and merge handles up to
+  four slots and 32 rows. Eight slots of eight rows use two dispatch pairs with separate FP32 partials.
+  A lone tail slot and incompatible chunks use per-slot spans. The scheduler sets admission separately.
 - Off, by name: `--kv-quant` (the state is the activation dtype;
   `kvCacheFor` answers dense; a launch `--kv-quant`, `--qwen-gdn 16` or `--mtp-head-kv-quant` refuses the load, a settings `kv_quant` is ignored with one line). The prefix cache reuses a prompt's prefix ([below](#prefix-cache)). Speculative decoding is DSpark
   ([below](#dspark)), the checkpoint's own drafter, on by default like every served MTP head; `--no-mtp` turns it off.
