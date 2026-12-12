@@ -178,6 +178,26 @@ fn transformI8PrepVec4Fc(a: std.mem.Allocator, base: []const u8) ![]u8 {
     return common.replaceOnceAlloc(a, base, old, new);
 }
 
+// Lane maxima are absolute values. Their unsigned IEEE bits sort in magnitude
+// order, with infinities and NaNs above all finite values. One reduction thus
+// preserves the finite maximum and flags any invalid lane (zero inv, NaN scale).
+fn foldPrepI8Max(a: std.mem.Allocator, body: []const u8, comptime prefix: []const u8, comptime magnitude: []const u8) ![]u8 {
+    return common.replaceAllAlloc(
+        a,
+        body,
+        "const bool " ++ prefix ++ "fin = (simd_sum(uint(!metal::isfinite(" ++ magnitude ++ "))) == 0u);\n" ++
+            "  const float " ++ prefix ++ "m = simd_max(" ++ magnitude ++ ");",
+        "const uint " ++ prefix ++ "bits = simd_max(as_type<uint>(" ++ magnitude ++ "));\n" ++
+            "  const bool " ++ prefix ++ "fin = " ++ prefix ++ "bits < 0x7f800000u;\n" ++
+            "  const float " ++ prefix ++ "m = as_type<float>(" ++ prefix ++ "bits);",
+    );
+}
+
+fn srcPrepareH128I8(a: std.mem.Allocator, _: usize) ![]const u8 {
+    const body = try transformI8PrepVec4Fc(a, src_i8.PREPARE_I8_SOURCE);
+    return foldPrepI8Max(a, body, "o", "oa");
+}
+
 fn srcI8PrepVec4Fc(comptime raw: []const u8) ?custom.SourceFn {
     if (!custom.is_codegen) return null;
     return struct {
@@ -555,7 +575,10 @@ fn srcFzPrefillPrep(a: std.mem.Allocator, _: usize) ![]const u8 {
 }
 
 fn srcFzPrefillPrepI8(a: std.mem.Allocator, _: usize) ![]const u8 {
-    return srcFzPrefillPrepWith(a, rg_kernels.PREFILL_PAIR_PREP_I8_SOURCE, rg_kernels.SHARED_PREFILL_PREP_I8_SOURCE, &.{ "yg", "yg_s", "yu", "yu_s" }, &.{ "yg", "yg_s", "yu", "yu_s" });
+    var body = try srcFzPrefillPrepWith(a, rg_kernels.PREFILL_PAIR_PREP_I8_SOURCE, rg_kernels.SHARED_PREFILL_PREP_I8_SOURCE, &.{ "yg", "yg_s", "yu", "yu_s" }, &.{ "yg", "yg_s", "yu", "yu_s" });
+    body = try foldPrepI8Max(a, body, "", "ga");
+    body = try foldPrepI8Max(a, body, "g", "ga");
+    return foldPrepI8Max(a, body, "u", "ua");
 }
 
 fn srcFzPrefillPrepSharedI8(a: std.mem.Allocator, _: usize) ![]const u8 {
@@ -681,7 +704,7 @@ const static_simd_specs_base = [_]KernelSpec{
     },
     .{
         .name = "sushi_exl3_prepare_h128_i8",
-        .source_fn = srcI8PrepVec4Fc(src_i8.PREPARE_I8_SOURCE),
+        .source_fn = custom.codegenFn(srcPrepareH128I8),
         .inputs = &.{ common.inSlot("x", common.par("X")), common.inSlot("suh", common.fix(.float16)), common.idxSlot("slots") },
         .outputs = &.{ common.outSlot("y", common.fix(.int8)), common.outSlot("scales", common.fix(.float32)) },
         .params = &.{ .{ .name = "X", .kind = .fc_io_dtype, .dtypes = &common.floats }, common.fcInt("IDIM") },
