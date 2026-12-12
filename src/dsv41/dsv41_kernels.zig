@@ -264,30 +264,69 @@ pub const GATE_SOURCE =
     \\  if (lane == 0u) logits[size_t(l0) * E + e] = acc;
     \\  return;
     \\}
-    \\float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    \\float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
     \\for (int k = int(lane) * 8; k < D; k += 256) {
     \\  const metal::vec<WElem, 4> w0 = *(const device metal::vec<WElem, 4>*)(wr + k);
     \\  const metal::vec<WElem, 4> w1 = *(const device metal::vec<WElem, 4>*)(wr + k + 4);
     \\  const float fw0x = float(w0.x), fw0y = float(w0.y), fw0z = float(w0.z), fw0w = float(w0.w);
     \\  const float fw1x = float(w1.x), fw1y = float(w1.y), fw1z = float(w1.z), fw1w = float(w1.w);
-    \\  for (int r = 0; r < nr; ++r) {
-    \\    const device XElem* xr = x + size_t(l0 + r) * D;
-    \\    const metal::vec<XElem, 4> x0 = *(const device metal::vec<XElem, 4>*)(xr + k);
-    \\    const metal::vec<XElem, 4> x1 = *(const device metal::vec<XElem, 4>*)(xr + k + 4);
-    \\    acc[r] += float(x0.x) * fw0x;
-    \\    acc[r] += float(x0.y) * fw0y;
-    \\    acc[r] += float(x0.z) * fw0z;
-    \\    acc[r] += float(x0.w) * fw0w;
-    \\    acc[r] += float(x1.x) * fw1x;
-    \\    acc[r] += float(x1.y) * fw1y;
-    \\    acc[r] += float(x1.z) * fw1z;
-    \\    acc[r] += float(x1.w) * fw1w;
+    \\  if (nr > 0) {
+    \\    const metal::vec<XElem, 4> x0 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0) * D + k);
+    \\    const metal::vec<XElem, 4> x1 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0) * D + k + 4);
+    \\    a0 += float(x0.x) * fw0x; a0 += float(x0.y) * fw0y; a0 += float(x0.z) * fw0z; a0 += float(x0.w) * fw0w;
+    \\    a0 += float(x1.x) * fw1x; a0 += float(x1.y) * fw1y; a0 += float(x1.z) * fw1z; a0 += float(x1.w) * fw1w;
+    \\  }
+    \\  if (nr > 1) {
+    \\    const metal::vec<XElem, 4> x0 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 1) * D + k);
+    \\    const metal::vec<XElem, 4> x1 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 1) * D + k + 4);
+    \\    a1 += float(x0.x) * fw0x; a1 += float(x0.y) * fw0y; a1 += float(x0.z) * fw0z; a1 += float(x0.w) * fw0w;
+    \\    a1 += float(x1.x) * fw1x; a1 += float(x1.y) * fw1y; a1 += float(x1.z) * fw1z; a1 += float(x1.w) * fw1w;
+    \\  }
+    \\  if (nr > 2) {
+    \\    const metal::vec<XElem, 4> x0 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 2) * D + k);
+    \\    const metal::vec<XElem, 4> x1 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 2) * D + k + 4);
+    \\    a2 += float(x0.x) * fw0x; a2 += float(x0.y) * fw0y; a2 += float(x0.z) * fw0z; a2 += float(x0.w) * fw0w;
+    \\    a2 += float(x1.x) * fw1x; a2 += float(x1.y) * fw1y; a2 += float(x1.z) * fw1z; a2 += float(x1.w) * fw1w;
+    \\  }
+    \\  if (nr > 3) {
+    \\    const metal::vec<XElem, 4> x0 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 3) * D + k);
+    \\    const metal::vec<XElem, 4> x1 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 3) * D + k + 4);
+    \\    a3 += float(x0.x) * fw0x; a3 += float(x0.y) * fw0y; a3 += float(x0.z) * fw0z; a3 += float(x0.w) * fw0w;
+    \\    a3 += float(x1.x) * fw1x; a3 += float(x1.y) * fw1y; a3 += float(x1.z) * fw1z; a3 += float(x1.w) * fw1w;
+    \\  }
+    \\  if (nr > 4) {
+    \\    const metal::vec<XElem, 4> x0 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 4) * D + k);
+    \\    const metal::vec<XElem, 4> x1 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 4) * D + k + 4);
+    \\    a4 += float(x0.x) * fw0x; a4 += float(x0.y) * fw0y; a4 += float(x0.z) * fw0z; a4 += float(x0.w) * fw0w;
+    \\    a4 += float(x1.x) * fw1x; a4 += float(x1.y) * fw1y; a4 += float(x1.z) * fw1z; a4 += float(x1.w) * fw1w;
+    \\  }
+    \\  if (nr > 5) {
+    \\    const metal::vec<XElem, 4> x0 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 5) * D + k);
+    \\    const metal::vec<XElem, 4> x1 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 5) * D + k + 4);
+    \\    a5 += float(x0.x) * fw0x; a5 += float(x0.y) * fw0y; a5 += float(x0.z) * fw0z; a5 += float(x0.w) * fw0w;
+    \\    a5 += float(x1.x) * fw1x; a5 += float(x1.y) * fw1y; a5 += float(x1.z) * fw1z; a5 += float(x1.w) * fw1w;
+    \\  }
+    \\  if (nr > 6) {
+    \\    const metal::vec<XElem, 4> x0 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 6) * D + k);
+    \\    const metal::vec<XElem, 4> x1 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 6) * D + k + 4);
+    \\    a6 += float(x0.x) * fw0x; a6 += float(x0.y) * fw0y; a6 += float(x0.z) * fw0z; a6 += float(x0.w) * fw0w;
+    \\    a6 += float(x1.x) * fw1x; a6 += float(x1.y) * fw1y; a6 += float(x1.z) * fw1z; a6 += float(x1.w) * fw1w;
+    \\  }
+    \\  if (nr > 7) {
+    \\    const metal::vec<XElem, 4> x0 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 7) * D + k);
+    \\    const metal::vec<XElem, 4> x1 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 7) * D + k + 4);
+    \\    a7 += float(x0.x) * fw0x; a7 += float(x0.y) * fw0y; a7 += float(x0.z) * fw0z; a7 += float(x0.w) * fw0w;
+    \\    a7 += float(x1.x) * fw1x; a7 += float(x1.y) * fw1y; a7 += float(x1.z) * fw1z; a7 += float(x1.w) * fw1w;
     \\  }
     \\}
-    \\for (int r = 0; r < nr; ++r) {
-    \\  const float v = metal::simd_sum(acc[r]);
-    \\  if (lane == 0u) logits[size_t(l0 + r) * E + e] = v;
-    \\}
+    \\if (nr > 0) { const float v = metal::simd_sum(a0); if (lane == 0u) logits[size_t(l0) * E + e] = v; }
+    \\if (nr > 1) { const float v = metal::simd_sum(a1); if (lane == 0u) logits[size_t(l0 + 1) * E + e] = v; }
+    \\if (nr > 2) { const float v = metal::simd_sum(a2); if (lane == 0u) logits[size_t(l0 + 2) * E + e] = v; }
+    \\if (nr > 3) { const float v = metal::simd_sum(a3); if (lane == 0u) logits[size_t(l0 + 3) * E + e] = v; }
+    \\if (nr > 4) { const float v = metal::simd_sum(a4); if (lane == 0u) logits[size_t(l0 + 4) * E + e] = v; }
+    \\if (nr > 5) { const float v = metal::simd_sum(a5); if (lane == 0u) logits[size_t(l0 + 5) * E + e] = v; }
+    \\if (nr > 6) { const float v = metal::simd_sum(a6); if (lane == 0u) logits[size_t(l0 + 6) * E + e] = v; }
+    \\if (nr > 7) { const float v = metal::simd_sum(a7); if (lane == 0u) logits[size_t(l0 + 7) * E + e] = v; }
 ;
 
 /// One row a threadgroup, one expert a thread: sqrt-softplus scores, the bias-picked top K (lowest index on ties),
