@@ -27,8 +27,10 @@ pub const LogCategory = worker_log.LogCategory;
 /// Prefix of every server-generated external worker id (`ext-<base36 seq>`).
 pub const ID_PREFIX = "ext-";
 /// Default heartbeat TTL: a `running`/`idle` worker silent for longer than
-/// this transitions to `exited` (see `expireLocked`).
-pub const DEFAULT_TTL_MS: i64 = 45_000;
+/// this transitions to `exited` (see `expireLocked`). 5 min by default so a
+/// worker blocked in a long tool/LLM call (with no background heartbeat)
+/// does not flicker to `exited` mid-turn.
+pub const DEFAULT_TTL_MS: i64 = 300_000;
 /// Smallest accepted positive TTL (smaller positive values are clamped up).
 pub const MIN_TTL_MS: i64 = 1_000;
 /// Largest accepted TTL (larger values are clamped down). `ttl_ms == 0` disables expiry.
@@ -53,6 +55,7 @@ pub const Errors = error{
     EmptyMessage,
     CommandQueueFull,
     InvalidTurnBudget,
+    InvalidTtl,
 };
 
 /// True when `id` carries the external-worker id prefix.
@@ -93,8 +96,10 @@ pub fn isValidWorkerNameExt(name: []const u8) bool {
     return mcp_board.isValidSender(name) and !mcp_namer.isReservedName(name);
 }
 
+/// Clamps a non-negative TTL into `MIN_TTL_MS..=MAX_TTL_MS`; `0` disables expiry.
+/// Callers reject negative values with `error.InvalidTtl` before clamping.
 fn clampTtlMs(ttl_ms: i64) i64 {
-    if (ttl_ms <= 0) return 0; // 0 (or negative input) disables expiry.
+    if (ttl_ms == 0) return 0;
     return @min(@max(ttl_ms, MIN_TTL_MS), MAX_TTL_MS);
 }
 
@@ -103,6 +108,7 @@ pub const CommandKind = enum {
     resume_cmd,
     abort,
     steer,
+    compact,
 
     pub fn name(self: CommandKind) []const u8 {
         return switch (self) {
@@ -110,6 +116,7 @@ pub const CommandKind = enum {
             .resume_cmd => "resume",
             .abort => "abort",
             .steer => "steer",
+            .compact => "compact",
         };
     }
 
@@ -119,6 +126,7 @@ pub const CommandKind = enum {
         if (std.mem.eql(u8, t, "resume")) return .resume_cmd;
         if (std.mem.eql(u8, t, "abort")) return .abort;
         if (std.mem.eql(u8, t, "steer")) return .steer;
+        if (std.mem.eql(u8, t, "compact")) return .compact;
         return null;
     }
 };
@@ -145,12 +153,17 @@ pub const RegisterInput = struct {
     access_mode: []const u8 = "full_access",
     cwd: []const u8 = "",
     cwd_rel: []const u8 = "",
+    /// Alias for `cwd_rel` used by some external harnesses (e.g. Python workers
+    /// send `subdir`); `cwd_rel` wins when both are non-empty.
+    subdir: []const u8 = "",
     max_context_tokens: u64 = worker_types.DEFAULT_MAX_CONTEXT_TOKENS,
     compact_threshold_pct: u8 = worker_types.DEFAULT_COMPACT_THRESHOLD_PCT,
     max_turns: u64 = worker_types.MAX_TURNS_PER_BURST,
     /// Positive values clamp to `MIN_TTL_MS..=MAX_TTL_MS`; `0` disables expiry.
+    /// Negative values are rejected with `error.InvalidTtl`.
     ttl_ms: ?i64 = null,
-    /// Initial state name (`running`/`idle`/`paused`); defaults to `running`.
+    /// Initial state name (`running`/`idle`/`waiting`/`paused`); defaults to `running`.
+    /// `waiting` is an alias for `idle` (external harnesses use it for standby).
     state: ?[]const u8 = null,
 };
 
@@ -195,6 +208,9 @@ pub const HeartbeatInput = struct {
     assistant_text: ?[]const u8 = null,
     latest_assistant_text: ?[]const u8 = null,
     exit_code: ?i32 = null,
+    /// Optional TTL update: `0` disables expiry, positive values clamp to
+    /// `MIN_TTL_MS..=MAX_TTL_MS`, negatives are rejected with `error.InvalidTtl`.
+    ttl_ms: ?i64 = null,
     /// Pre-validated one-line event JSON objects appended to `recent_events`.
     events: []const []const u8 = &.{},
     logs: []const LogInput = &.{},
@@ -357,6 +373,9 @@ fn parseStateName(s: []const u8) ?WorkerState {
     const t = std.mem.trim(u8, s, " \t\r\n");
     if (std.mem.eql(u8, t, "running")) return .running;
     if (std.mem.eql(u8, t, "idle")) return .idle;
+    // External harnesses (e.g. the Python standby loop) report `waiting`
+    // while blocked on the board; it is semantically `idle` here.
+    if (std.mem.eql(u8, t, "waiting")) return .idle;
     if (std.mem.eql(u8, t, "paused")) return .paused;
     if (std.mem.eql(u8, t, "exited")) return .exited;
     if (std.mem.eql(u8, t, "error")) return .@"error";
@@ -451,6 +470,7 @@ pub const ExternalWorkerRegistry = struct {
         if (input.worker_id) |wid| {
             if (!isValidExternalId(wid)) return error.InvalidWorkerId;
         }
+        if (input.ttl_ms) |t| if (t < 0) return error.InvalidTtl;
         const ttl_ms: i64 = if (input.ttl_ms) |t| clampTtlMs(t) else clampTtlMs(self.default_ttl_ms);
         const init_state: WorkerState = if (input.state) |s| (parseStateName(s) orelse return error.InvalidWorkerState) else .running;
         if (input.max_turns == 0 or input.max_turns > worker_types.MAX_TURNS_TOPUP_LIMIT) return error.InvalidTurnBudget;
@@ -523,7 +543,7 @@ pub const ExternalWorkerRegistry = struct {
         w.name = try a.dupe(u8, input.name);
         w.model = try dupeCapAlloc(a, input.model, 256);
         w.cwd = try dupeCapAlloc(a, input.cwd, 1024);
-        w.cwd_rel = try dupeCapAlloc(a, input.cwd_rel, worker_types.MAX_CWD_REL_BYTES);
+        w.cwd_rel = try dupeCapAlloc(a, if (input.cwd_rel.len > 0) input.cwd_rel else input.subdir, worker_types.MAX_CWD_REL_BYTES);
         try self.workers.append(a, w);
         // Row is now owned by the list; neutralize the local copy so the
         // errdefer above cannot double-free on a later OOM.
@@ -553,6 +573,7 @@ pub const ExternalWorkerRegistry = struct {
     /// `events` must already be validated single-line JSON objects.
     pub fn heartbeat(self: *ExternalWorkerRegistry, target: []const u8, input: HeartbeatInput) anyerror![]u8 {
         const a = self.allocator;
+        if (input.ttl_ms) |t| if (t < 0) return error.InvalidTtl;
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         const now_ms = self.nowMs();
@@ -613,6 +634,7 @@ pub const ExternalWorkerRegistry = struct {
             }
         }
         if (input.exit_code) |v| w.exit_code = v;
+        if (input.ttl_ms) |v| w.ttl_ms = clampTtlMs(v);
 
         if (input.has_active_tool) {
             replaceOpt(a, &w.active_tool, input.active_tool, worker_log.MAX_TOOL_BYTES);
