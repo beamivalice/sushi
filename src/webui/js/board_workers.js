@@ -32,13 +32,19 @@
     return Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
   }
 
-  /** Compact active time: `HH:MM` below 24h, `Dd Hh` up to 98d, then capped `99d`; `—` when unavailable. */
+  /**
+   * Compact active time: `45s` below a minute, `3m50s` below an hour,
+   * `1h 1m` below a day, `1d 2h` up to 98d, then capped `99d`; `—` when unavailable.
+   * Seconds tick visibly under an hour (e.g. `59m59s` -> `1h 0m` at 3600s).
+   */
   function formatActiveTime(sec) {
     const s = activeSecOrNull(sec);
     if (s === null) return "—";
+    if (s < 60) return `${s}s`;
+    if (s < 3600) return `${Math.floor(s / 60)}m${s % 60}s`;
     const totalMin = Math.floor(s / 60);
     if (totalMin < 24 * 60) {
-      return `${String(Math.floor(totalMin / 60)).padStart(2, "0")}:${String(totalMin % 60).padStart(2, "0")}`;
+      return `${Math.floor(totalMin / 60)}h ${totalMin % 60}m`;
     }
     const days = Math.floor(totalMin / (24 * 60));
     if (days >= 99) return "99d";
@@ -50,12 +56,11 @@
     if (s === null) return "Active time unavailable";
     const totalMin = Math.floor(s / 60);
     const days = Math.floor(totalMin / (24 * 60));
-    const hours = Math.floor((totalMin % (24 * 60)) / 60);
-    const mins = totalMin % 60;
-    if (days >= 99) return `Active time: ${days}d ${hours}h (capped at 99d)`;
-    if (days >= 1) return `Active time: ${days}d ${hours}h`;
-    if (hours >= 1) return `Active time: ${hours}h ${mins}m`;
-    return `Active time: ${mins}m ${s % 60}s`;
+    if (days >= 99) {
+      const hours = Math.floor((totalMin % (24 * 60)) / 60);
+      return `Active time: ${days}d ${hours}h (capped at 99d)`;
+    }
+    return `Active time: ${formatActiveTime(s)}`;
   }
 
   function sanitizeStateSlug(raw) {
@@ -1128,7 +1133,7 @@
         }
       }
 
-      // 5b. Active time cell (keyed by formatted text: no DOM churn between minute ticks)
+      // 5b. Active time cell (keyed by formatted text: ticks each second below 1h, each minute above)
       if (ui.cols.active) {
         if (!ui.activeSpan) {
           ui.activeSpan = UI.el("span", { class: "bw-active num" });

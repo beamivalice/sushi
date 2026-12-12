@@ -524,6 +524,81 @@ async function main() {
     win.sushiBoard.show('dashboard');
   }
 
+  // 2b. Active time: <60s -> `45s`, <1h -> `3m50s`/`59m59s`, >=1h -> `1h 1m` (never `MM:SS`),
+  //     with live tick re-renders patching the same cell node in place.
+  {
+    const mkWorker = (id, state, activeSec) => ({
+      worker_id: id, name: id, state, turns: 1, prompt_tokens: 1000, ...(activeSec === undefined ? {} : { active_sec: activeSec }),
+    });
+    const tickWorkers = [
+      mkWorker('tick-sec', 'running', 0),
+      mkWorker('tick-min', 'running', 230),
+      mkWorker('tick-hour', 'running', 3599),
+      mkWorker('tick-long', 'running', 45000),
+      mkWorker('tick-dead', 'done', 3660),
+      mkWorker('tick-none', 'running', undefined),
+    ];
+    const { win, document } = bootBoardHarness({
+      models: [{ id: 'Model-A', state: 'ready' }],
+      handlers: {
+        'GET /api/board/workers': () => makeResp(200, { workers: tickWorkers }),
+      },
+    });
+    const { formatActiveTime, formatActiveTooltip } = win.SushiBoardModules;
+    const fmtCases = [
+      [undefined, '—'], [null, '—'], ['', '—'], [NaN, '—'], [-1, '—'],
+      [0, '0s'], [5, '5s'], [45, '45s'], [59, '59s'], [60, '1m0s'], [65, '1m5s'],
+      [230, '3m50s'], [3599, '59m59s'], [3600, '1h 0m'], [3660, '1h 1m'], [45000, '12h 30m'],
+      [86399, '23h 59m'], [86400, '1d 0h'], [8553600, '99d'],
+    ];
+    for (const [input, want] of fmtCases) {
+      assert.equal(formatActiveTime(input), want, `formatActiveTime(${String(input)})`);
+      assert.doesNotMatch(formatActiveTime(input), /^\d{2}:\d{2}$/, 'Active time must never render MM:SS/HH:MM');
+    }
+    assert.equal(formatActiveTooltip(230), 'Active time: 3m50s');
+    assert.equal(formatActiveTooltip(3599), 'Active time: 59m59s');
+    assert.equal(formatActiveTooltip(3660), 'Active time: 1h 1m');
+    assert.equal(formatActiveTooltip(undefined), 'Active time unavailable');
+
+    win.sushiBoard.show('board');
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    const activeCell = (wid) => document.querySelector(`#boardWorkers tr.bw-row[data-worker-id="${wid}"] .bw-active`);
+    assert.equal(activeCell('tick-sec').textContent, '0s');
+    assert.equal(activeCell('tick-min').textContent, '3m50s');
+    assert.equal(activeCell('tick-min').getAttribute('title'), 'Active time: 3m50s');
+    assert.equal(activeCell('tick-hour').textContent, '59m59s');
+    assert.equal(activeCell('tick-long').textContent, '12h 30m');
+    assert.equal(activeCell('tick-dead').textContent, '1h 1m');
+    assert.ok(activeCell('tick-dead').className.includes('is-muted'), 'ended worker active time is muted');
+    assert.equal(activeCell('tick-none').textContent, '—');
+    assert.ok(activeCell('tick-none').className.includes('is-muted'), 'missing active_sec renders muted dash');
+
+    // Live tick: re-render with incremented active_sec patches the same span node.
+    const propsMod = win.SushiBoardModules;
+    assert.equal(propsMod.formatActiveTime(3599), '59m59s', 'tick boundary precondition');
+    const hourSpan = activeCell('tick-hour');
+    const bumped = tickWorkers.map((w) => (w.worker_id === 'tick-hour' ? { ...w, active_sec: 3600 } : w));
+    win.sushiBoard._modules.workers.render(bumped, true);
+    assert.strictEqual(activeCell('tick-hour'), hourSpan, 'active tick patches the same span node');
+    assert.equal(hourSpan.textContent, '1h 0m', '59m59s -> 1h 0m at 3600s');
+    assert.equal(hourSpan.getAttribute('title'), 'Active time: 1h 0m');
+
+    const secSpan = activeCell('tick-sec');
+    const bumped2 = bumped.map((w) => (w.worker_id === 'tick-sec' ? { ...w, active_sec: 45 } : w));
+    win.sushiBoard._modules.workers.render(bumped2, true);
+    assert.strictEqual(activeCell('tick-sec'), secSpan, 'sub-minute tick patches the same span node');
+    assert.equal(secSpan.textContent, '45s');
+
+    // CSS keeps the widest values (`59m59s`, `12h 30m`) on one line, right-aligned, tabular.
+    assert.match(stylesCss, /#boardPanel \.bw-table \.bw-active \{[^}]*font-variant-numeric: tabular-nums/, 'active time uses tabular nums');
+    assert.match(stylesCss, /#boardPanel \.bw-table \.bw-active \{[^}]*white-space: nowrap/, 'active time never wraps');
+    assert.match(stylesCss, /#boardPanel \.bw-table td\.bw-active-td \{[^}]*text-align: right/, 'active column stays right-aligned');
+
+    win.sushiBoard.show('dashboard');
+  }
+
   // 3. Graceful degradation when 1.10 endpoints return 404 (pre-1.10 server)
   {
     const { win, document, requests, toasts } = bootBoardHarness({

@@ -1231,7 +1231,7 @@ body.board-resizing, body.board-resizing * { cursor: col-resize !important; user
 #boardPanel .bw-table tbody tr:last-child td { border-bottom: 0; }
 #boardPanel .bw-table th.bw-active-td,
 #boardPanel .bw-table td.bw-active-td { width: 1%; text-align: right; }
-#boardPanel .bw-table .bw-active { font-variant-numeric: tabular-nums; color: var(--text-2, var(--text)); }
+#boardPanel .bw-table .bw-active { font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--text-2, var(--text)); }
 #boardPanel .bw-table .bw-active.is-muted { color: var(--text-3); }
 #boardPanel .bw-table tbody tr.bw-row { transition: background-color var(--dur-1) var(--ease-out); }
 #boardPanel .bw-table tbody tr.bw-row:hover { background: color-mix(in srgb, var(--surface-2) 65%, var(--surface)); }
