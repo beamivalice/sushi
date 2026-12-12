@@ -85,7 +85,7 @@ test "mcp_http_server: isLoopbackHost/Origin enforces strict port digits and cas
 
     const a = std.testing.allocator;
     const io = std.testing.io;
-    const srv = try HttpMcpServer.start(a, io, .{ .sushi_url = "http://127.0.0.1:1" });
+    const srv = try HttpMcpServer.start(a, io, .{ .listen_port = 0, .sushi_url = "http://127.0.0.1:1" });
     defer srv.stopAndDeinit();
     const p = srv.port();
 
