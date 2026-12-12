@@ -243,12 +243,14 @@ pub const Flying = struct {
     fence: metal.Fence,
     seq: u64,
     phase: u8 = 0,
+    pass_phase: timeline.PassPhase = .{},
     kernels: Kernels = .{},
 };
 
 pub const Finished = struct {
     cmd: metal.Committed,
     phase: u8,
+    pass_phase: timeline.PassPhase = .{},
     kernels: Kernels,
 };
 
@@ -586,6 +588,7 @@ pub const ExecEnv = struct {
     narrow_mode: bool,
     pass_bounds: PassBounds,
     phase: u8,
+    pass_phase: timeline.PassPhase = .{},
     rdma_cfg: ?RdmaSync,
     use_input_coherent: bool,
     rdma_cb_stride: u32,
@@ -1420,7 +1423,7 @@ pub const Scheduler = struct {
         noteTestEvent(.update_fence);
         self.clearPassBinds();
         const want_timing = kernels.n > 0 or metal.metal4TimingEnabled() or timeline.enabled();
-        self.flying.appendAssumeCapacity(.{ .cmd = open_pass.commitWithTiming(want_timing), .fence = fence, .seq = self.seq, .phase = env.phase, .kernels = kernels });
+        self.flying.appendAssumeCapacity(.{ .cmd = open_pass.commitWithTiming(want_timing), .fence = fence, .seq = self.seq, .phase = env.phase, .pass_phase = env.pass_phase, .kernels = kernels });
         env.stats.commit_ns += nowNs() - t0;
         env.stats.longest_pass = @max(env.stats.longest_pass, self.pass_dispatches);
         self.seq += 1;
@@ -1524,8 +1527,8 @@ pub const Scheduler = struct {
             // An op's time starts where the buffer before it ended: a buffer begun early waits there for its fence.
             const from = @max(span[0], self.gpu_last_end);
             const dropped = done.cmd.droppedDispatches();
-            self.noteGpuSpanWithDropped(stats, span, done.phase, dropped);
-            if (timeline.dispatchEnabled()) done.cmd.emitDispatchTimeline(span, done.phase);
+            self.noteGpuSpanWithPhase(stats, span, done.phase, done.pass_phase, dropped);
+            if (timeline.dispatchEnabled()) done.cmd.emitDispatchTimelineWithPhase(span, done.phase, done.pass_phase);
             if (done.kernels.n > 0 and span[0] > 0 and span[1] >= span[0])
                 profiler.noteKernels(done.kernels, if (span[1] > from) @intFromFloat((span[1] - from) * 1e9) else 0);
             done.cmd.release();
@@ -1535,17 +1538,17 @@ pub const Scheduler = struct {
     }
 
     pub fn noteGpuSpan(self: *Scheduler, stats: *Stats, span: [2]f64, before: u8) void {
-        self.noteGpuSpanWithDropped(stats, span, before, 0);
+        self.noteGpuSpanWithPhase(stats, span, before, .{}, 0);
     }
 
-    fn noteGpuSpanWithDropped(self: *Scheduler, stats: *Stats, span: [2]f64, before: u8, dropped_dispatches: u32) void {
+    fn noteGpuSpanWithPhase(self: *Scheduler, stats: *Stats, span: [2]f64, before: u8, pp: timeline.PassPhase, dropped_dispatches: u32) void {
         if (span[0] <= 0 or span[1] < span[0]) {
             stats.gpu_untimed += 1;
             self.gpu_last_end = 0;
             return;
         }
         const from = @max(span[0], self.gpu_last_end);
-        timeline.recordGpuPassWithDropped(span[0], span[1], before, dropped_dispatches);
+        timeline.recordGpuPassWithPhase(span[0], span[1], before, pp, dropped_dispatches);
         if (span[1] > from) stats.gpu_busy_ns += @intFromFloat((span[1] - from) * 1e9);
         if (self.gpu_last_end > 0 and span[0] > self.gpu_last_end and span[0] - self.gpu_last_end < gap_limit_s) {
             const gap: u64 = @intFromFloat((span[0] - self.gpu_last_end) * 1e9);
@@ -1727,7 +1730,7 @@ pub const Scheduler = struct {
                 continue;
             }
             if (failed == null and f.cmd.hasTiming()) {
-                self.untimed.append(gpa, .{ .cmd = f.cmd, .phase = f.phase, .kernels = f.kernels }) catch {
+                self.untimed.append(gpa, .{ .cmd = f.cmd, .phase = f.phase, .pass_phase = f.pass_phase, .kernels = f.kernels }) catch {
                     env.stats.gpu_untimed += 1;
                     self.gpu_last_end = 0;
                     f.cmd.release();

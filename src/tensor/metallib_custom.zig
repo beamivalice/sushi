@@ -998,7 +998,8 @@ fn emitSpecShardedCached(
     shard_count: usize,
     inst_cursor: *usize,
     hdr_cache: ?*HeaderCache,
-) !void {
+    only_fname: ?[]const u8,
+) !bool {
     // Collect instantiations for this shard and group by IO signature before building Metal source.
     const Inst = struct {
         sig_idx: usize,
@@ -1011,13 +1012,17 @@ fn emitSpecShardedCached(
         shard_idx: usize,
         shard_count: usize,
         cursor: *usize,
+        only_fname: ?[]const u8,
         sigs: std.ArrayList(IoSigKey) = .empty,
         insts: std.ArrayList(Inst) = .empty,
 
         fn cb(self: *@This(), k: *const KernelSpec, vals: []const CtVal, in_dt: []const Dtype, out_dt: []const Dtype, fname: []const u8) !void {
+            if (self.only_fname) |want| {
+                if (!std.mem.eql(u8, fname, want)) return;
+            }
             const cur = self.cursor.*;
             self.cursor.* = cur + 1;
-            if (self.shard_count > 1 and (cur % self.shard_count) != self.shard_idx) return;
+            if (self.only_fname == null and self.shard_count > 1 and (cur % self.shard_count) != self.shard_idx) return;
             const sk = ioSigKeyOf(k, in_dt, out_dt);
             const sig_idx = for (self.sigs.items, 0..) |existing, i| {
                 if (ioSigEql(existing, sk)) break i;
@@ -1041,9 +1046,10 @@ fn emitSpecShardedCached(
         .shard_idx = shard_idx,
         .shard_count = shard_count,
         .cursor = inst_cursor,
+        .only_fname = only_fname,
     };
     try visitSpec(ks, &col, Collect.cb);
-    if (col.insts.items.len == 0) return;
+    if (col.insts.items.len == 0) return false;
 
     const header = if (ks.header_fn) |hf| try hf(a, ks.source_arg) else ks.header;
     const source = if (ks.source_fn) |sf| try sf(a, ks.source_arg) else ks.source;
@@ -1225,6 +1231,7 @@ fn emitSpecShardedCached(
     try out.print(a, "}} // namespace k_{d}\n", .{ns_idx});
     try appendUndefs(out, a, &.{ header, source });
     try out.appendSlice(a, "\n");
+    return true;
 }
 
 fn appendTemplateArgs(out: *std.ArrayList(u8), a: std.mem.Allocator, ks: *const KernelSpec, vals: []const CtVal, has_tparams: bool) !void {
@@ -1282,7 +1289,7 @@ pub fn emitSpecListsSharded(
             for (specs) |*ks| {
                 if (ks.nax != is_nax) continue;
                 var dummy: usize = 0;
-                try emitSpecShardedCached(out, a, ks, ns_idx, 0, 1, &dummy, &hdr_cache);
+                _ = try emitSpecShardedCached(out, a, ks, ns_idx, 0, 1, &dummy, &hdr_cache, null);
                 ns_idx += 1;
             }
         }
@@ -1328,7 +1335,7 @@ pub fn emitSpecListsSharded(
             for (entries.items, 0..) |e, ei| {
                 if (assigned[ei] != shard_idx) continue;
                 var dummy: usize = 0;
-                try emitSpecShardedCached(out, a, e.ks, e.ns_idx, 0, 1, &dummy, &hdr_cache);
+                _ = try emitSpecShardedCached(out, a, e.ks, e.ns_idx, 0, 1, &dummy, &hdr_cache, null);
             }
         },
         .by_inst => {
@@ -1337,7 +1344,7 @@ pub fn emitSpecListsSharded(
             for (lists) |specs| {
                 for (specs) |*ks| {
                     if (ks.nax != is_nax) continue;
-                    try emitSpecShardedCached(out, a, ks, ns_idx, shard_idx, shard_count, &inst_cursor, &hdr_cache);
+                    _ = try emitSpecShardedCached(out, a, ks, ns_idx, shard_idx, shard_count, &inst_cursor, &hdr_cache, null);
                     ns_idx += 1;
                 }
             }
@@ -1356,4 +1363,26 @@ pub fn emitSpecsUnitSharded(
     shard_count: usize,
 ) !void {
     try emitSpecListsSharded(out, a, is_nax, &.{specs}, mode, shard_idx, shard_count);
+}
+
+/// Emits a standalone `.metal` slice containing ONLY `target_fname` from `lists` (4–15 KB instead of ~1.9 MB shards).
+pub fn emitSingleKernelFromLists(
+    out: *std.ArrayList(u8),
+    a: std.mem.Allocator,
+    lists: []const []const KernelSpec,
+    target_fname: []const u8,
+) !bool {
+    for (lists) |specs| {
+        for (specs) |*ks| {
+            var body: std.ArrayList(u8) = .empty;
+            defer body.deinit(a);
+            var dummy: usize = 0;
+            if (try emitSpecShardedCached(&body, a, ks, 0, 0, 1, &dummy, null, target_fname)) {
+                try writeUnitPreamble(out, a, ks.nax);
+                try out.appendSlice(a, body.items);
+                return true;
+            }
+        }
+    }
+    return false;
 }

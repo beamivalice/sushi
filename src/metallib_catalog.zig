@@ -141,3 +141,26 @@ pub fn emitCustomUnit(out: *std.ArrayList(u8), a: std.mem.Allocator, unit_name: 
     }
     return false;
 }
+
+/// Emits a standalone `.metal` slice containing ONLY `target_fname` across shared, EXL3, and all built archs.
+pub fn emitSingleKernel(out: *std.ArrayList(u8), a: std.mem.Allocator, target_fname: []const u8) !bool {
+    if (try custom.emitSingleKernelFromLists(out, a, &.{shared.specs}, target_fname)) return true;
+    if (try exl3.emitSingleKernel(out, a, target_fname)) return true;
+    inline for (comptime std.meta.tags(registry.Tag)) |t| {
+        if (comptime registry.hasMetallib(t)) {
+            if (try custom.emitSingleKernelFromLists(out, a, &.{registry.Metallib(t).specs}, target_fname)) return true;
+        }
+    }
+    if (comptime include_test_kernels) {
+        if (try custom.emitSingleKernelFromLists(out, a, &.{shared.test_specs}, target_fname)) return true;
+        inline for (comptime std.meta.tags(registry.Tag)) |t| {
+            if (comptime registry.hasMetallib(t)) {
+                const M = registry.Metallib(t);
+                if (comptime @hasDecl(M, "test_specs")) {
+                    if (try custom.emitSingleKernelFromLists(out, a, &.{M.test_specs}, target_fname)) return true;
+                }
+            }
+        }
+    }
+    return false;
+}

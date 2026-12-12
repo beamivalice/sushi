@@ -1467,6 +1467,9 @@ pub fn mtpRoundVerify(self: *Generator, st: *MtpRoundState) !void {
     self.ctx.lazy_ids = true;
     arch_state.setVerifyRows(&xfm.config, &self.ctx.arch_ctx, true);
     defer arch_state.setVerifyRows(&xfm.config, &self.ctx.arch_ctx, false);
+    const v_rows: u16 = @intCast(@min(st.verify_len, std.math.maxInt(u16)));
+    const prev_pp = mlx.engine.setPassPhase(.{ .kind = .mtp_verify, .active_slots = 1, .total_rows = v_rows, .verify_rows = v_rows });
+    defer _ = mlx.engine.setPassPhase(prev_pp);
     const tl_build_t0 = if (timeline.enabled()) timeline.nowNs() else 0;
     var verify_logits = xfm.forwardWithCaptureAll(&self.ctx, st.verify_input, &new_hidden, &verify_hidden_all) catch |e| {
         self.ctx.lazy_ids = false;

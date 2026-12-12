@@ -14,8 +14,10 @@ pub const SushiMetallibs = struct {
     ship: std.Build.LazyPath,
     /// Test/ubench library stitching the exact same precompiled shipping parts plus `test_kernels` (~16 fns).
     with_tests: std.Build.LazyPath,
-    /// Build-time Metal source generator executable reused by `addLiteMetallib`.
+    /// Build-time Metal source generator executable reused by `addLiteMetallib` and `insight air`.
     gen_exe: *std.Build.Step.Compile,
+    /// Build-time JSON manifest mapping stock units, flags, and generated kernels (`sushi.metallib.manifest.json`).
+    manifest: std.Build.LazyPath,
 };
 
 pub const LiteArch = enum { all, shared, dsv41, qwen4 };
@@ -229,12 +231,18 @@ pub fn addSushiMetallib(
     const test_part = compile_test.addOutputFileArg2("sushi_gen_test_kernels.metallib", .{});
     link_tests.addFileArg2(test_part, .{});
 
+    const gen_manifest_run = b.addRunArtifact(gen_exe);
+    gen_manifest_run.setName("generate sushi.metallib.manifest.json");
+    gen_manifest_run.addArg("--manifest");
+    const manifest_path = gen_manifest_run.addOutputFileArg2("sushi.metallib.manifest.json", .{});
+
     link.addArg("-o");
     link_tests.addArg("-o");
     return .{
         .ship = link.addOutputFileArg2("sushi.metallib", .{}),
         .with_tests = link_tests.addOutputFileArg2("sushi.metallib", .{}),
         .gen_exe = gen_exe,
+        .manifest = manifest_path,
     };
 }
 

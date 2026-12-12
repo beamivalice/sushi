@@ -7,6 +7,7 @@ const log = @import("../log.zig");
 const mlx = @import("../mlx.zig");
 const metal = @import("../metal.zig");
 const core = @import("core.zig");
+const timeline = @import("../timeline_trace.zig");
 const pool_class = @import("pool_class.zig");
 const storage = @import("storage.zig");
 const ops = @import("ops.zig");
@@ -913,10 +914,19 @@ pub const kernelProfile = core.kernelProfile;
 pub const resetKernelProfile = core.resetKernelProfile;
 pub const logKernelProfile = core.logKernelProfile;
 
+pub const PassPhase = timeline.PassPhase;
+
 /// Names what the host builds from here (0 other, 1 a forward, 2 a draft, 3 a verify, 4 a round's end): the debug
 /// line charges each GPU pause to the phase whose pass ended it.
 pub fn phase(now: u8) void {
     core.phase = now;
+}
+
+/// Sets rich per-pass phase + batch shape metadata for `SUSHI_TIMELINE_TRACE`, returning the previous value.
+pub fn setPassPhase(now: PassPhase) PassPhase {
+    const prev = core.pass_phase;
+    core.pass_phase = now;
+    return prev;
 }
 pub const trim = core.trim;
 pub const makeCopiesAhead = ops.makeCopiesAhead;

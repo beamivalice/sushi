@@ -1179,6 +1179,23 @@ pub fn emitUnit(out: *std.ArrayList(u8), a: std.mem.Allocator, unit_name: []cons
     return false;
 }
 
+/// Emits a standalone `.metal` slice for a single EXL3 kernel host name (fast AIR forensics).
+pub fn emitSingleKernel(out: *std.ArrayList(u8), a: std.mem.Allocator, target_fname: []const u8) !bool {
+    const all_lists = [_][]const KernelSpec{
+        &moe.static_simd_specs,
+        &moe.single_simd_specs,
+        &dense.rows_finish_specs,
+        &dense.stq_embed_specs,
+        &dense.rows_simd_specs,
+        &rg.rg_simd_specs,
+        &rg.fz_simd_specs,
+        &dense.gemm_nax_specs,
+        &dense.rows_nax_specs,
+        &rg.fz_nax_specs,
+    };
+    return custom.emitSingleKernelFromLists(out, a, &all_lists, target_fname);
+}
+
 test "adaptive trunk columns specialize each rank within the resident pitch" {
     const name = "sushi_exl3_trunk_columns_nax_spec1_w15_t37f72431";
     const base_name = "sushi_exl3_trunk_dense_nax_spec1_w15_t37f72431";

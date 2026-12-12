@@ -17,6 +17,7 @@ const generate_mod = @import("../generate.zig");
 const group_cost_mod = @import("../mtp_group_cost.zig");
 const io_util = @import("../io_util.zig");
 const log = @import("../log.zig");
+const timeline = @import("../timeline_trace.zig");
 const mlx = @import("../mlx.zig");
 const model_handle = @import("../model_handle.zig");
 const Planner = @import("../mtp_group_planner.zig");
@@ -261,7 +262,16 @@ pub fn runSideTick(sch: *Scheduler, all: []*Slot, own: bool) anyerror!void {
             i = j;
         }
     }
-    mtp_tick.runMtpGroups(sch, mtp_buf[0..mtp_group_n]);
+    if (mtp_group_n > 0) {
+        timeline.registerMainThread();
+        const prev_mtp_pp = mlx.engine.setPassPhase(.{
+            .kind = if (mtp_group_n > 1) .decode_verify_mixed else .mtp_verify,
+            .active_slots = @intCast(@min(mtp_group_n, std.math.maxInt(u16))),
+            .total_rows = @intCast(@min(mtp_group_n, std.math.maxInt(u16))),
+        });
+        defer _ = mlx.engine.setPassPhase(prev_mtp_pp);
+        mtp_tick.runMtpGroups(sch, mtp_buf[0..mtp_group_n]);
+    }
     // A DFlash2 GLM slot in company decodes as a plain row of the grouped tick (a row for another
     // request beats a draft row, glm5-arch#concurrency); alone it drafts.
     for (rows_buf[0..rows_n]) |slot| {
@@ -324,8 +334,15 @@ pub fn runSideTick(sch: *Scheduler, all: []*Slot, own: bool) anyerror!void {
         // Honor force_batched even when only one slot is batchable so the
         // test hook actually exercises forwardBatchedDecode at N=1.
         if (group.len >= 2 or (sch.force_batched and group.len == 1)) {
+            timeline.registerMainThread();
+            const g_n: u16 = @intCast(@min(group.len, std.math.maxInt(u16)));
+            const prev_dec_pp = mlx.engine.setPassPhase(.{ .kind = .decode, .active_slots = g_n, .total_rows = g_n });
+            defer _ = mlx.engine.setPassPhase(prev_dec_pp);
             tickUnit(group, runBatchedDecodeTick(sch, group), "[batched] a joined group");
         } else if (group.len == 1) {
+            timeline.registerMainThread();
+            const prev_dec_pp = mlx.engine.setPassPhase(.{ .kind = .decode, .active_slots = 1, .total_rows = 1 });
+            defer _ = mlx.engine.setPassPhase(prev_dec_pp);
             group[0].setMtpPlainTick(false);
             tickUnit(group, runSingleDecodeTick(sch, group[0]), "[scheduler] a row");
         }

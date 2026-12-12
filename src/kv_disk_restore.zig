@@ -10,6 +10,7 @@ const kv_quant = @import("kv_quant.zig");
 const trunk = @import("trunk.zig");
 const mlx_pages = @import("mlx_pages.zig");
 const log = @import("log.zig");
+const timeline = @import("timeline_trace.zig");
 const disk_placement = @import("disk_placement.zig");
 const vt = @import("prefix_vfs_tensors.zig");
 const safetensors = @import("safetensors.zig");
@@ -1001,7 +1002,13 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
             // This entry's staged chunks must be on disk before the readback.
             index.drainEntry(self, self.entries.items[idx].id);
             const e = &self.entries.items[idx];
+            const tl_on = timeline.enabled();
+            const t_rd = if (tl_on) timeline.nowNs() else 0;
             try restoreKvInto(self, cache, e, limit, s);
+            if (tl_on) {
+                const now = timeline.nowNs();
+                if (now > t_rd) timeline.recordSsdSpan("ssd.kvp_read", now - t_rd, -1, e.bytes);
+            }
             e.last_used = index.bump(self);
             // Deferred to a VFS `.touch` on shutdown so read-only hits perform zero disk writes.
             e.meta_dirty = true;
