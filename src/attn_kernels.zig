@@ -817,6 +817,7 @@ pub const KV_UNPACK_HEADER =
     \\    const device uchar* p = ((const device uchar*)wq) + c8 * 6;
     \\    const uint lo = uint(p[0]) | (uint(p[1]) << 8) | (uint(p[2]) << 16);
     \\    const uint hi = uint(p[3]) | (uint(p[4]) << 8) | (uint(p[5]) << 16);
+    \\    #pragma clang loop unroll(full)
     \\    for (int u = 0; u < 4; ++u) {
     \\      ev[u] = T(float((lo >> (u * 6)) & MASKB) * sj + bj);
     \\      ev[4 + u] = T(float((hi >> (u * 6)) & MASKB) * sj + bj);
@@ -831,8 +832,10 @@ pub const KV_UNPACK_HEADER =
     \\  } else {
     \\    constexpr int VPW = 32 / BITS;
     \\    constexpr int NW = 8 / VPW;
+    \\    #pragma clang loop unroll(full)
     \\    for (int wj = 0; wj < NW; ++wj) {
     \\      const uint w = wq[c8 * NW + wj];
+    \\      #pragma clang loop unroll(full)
     \\      for (int u = 0; u < VPW; ++u) ev[wj * VPW + u] = T(float((w >> (u * BITS)) & MASKB) * sj + bj);
     \\    }
     \\  }
@@ -997,17 +1000,31 @@ pub const QSA_ATTN_BODY =
     \\float max_score = -3.0e38f;
     \\float sum_score = 0.0f;
     \\
+    \\// Q fragments in registers, loaded ONCE before the KV-tile loop
+    \\// (KC_CAP=32: 32 x float2 = 128 B, no L1 spill at DK=256 bf16).
+    \\// Rows past the ragged tail hold zero — their scores are discarded.
+    \\float2 q_reg[KC_CAP];
+    \\#pragma clang loop unroll(full)
+    \\for (int dd = 0; dd < KC_CAP; ++dd) {
+    \\  if (dd >= KC) break;
+    \\  q_reg[dd] = float2(0.0f);
+    \\  if (row_ok) {
+    \\    const vec<T, 2> qp = *((const device vec<T, 2>*)(Qrow + dd * 8));
+    \\    q_reg[dd] = float2(float(qp.x), float(qp.y));
+    \\  }
+    \\}
+    \\
     \\for (int t0 = t_lo; t0 < t_hi; t0 += BK) {
     \\  const int rows_k = metal::min(BK, t_hi - t0);
     \\
     \\  // K tile: transposed [DK][BK] with an even XOR swizzle so (sn, sn + 1) stays contiguous
     \\  // and 4B-aligned for conflict-free vec<T, 2> MMA loads across BK in {16, 32} without row padding.
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  if (t0 > t_lo) threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\  for (int i = tix; i < BK * KC; i += NT) {
     \\    const int r = i / KC;
     \\    const int c8 = i % KC;
     \\    const int cb = c8 * 8;
-    \\    T ev[8];
+    \\    alignas(16) T ev[8];
     \\    if (r < rows_k) {
     \\      const int vi = t0 + r;
     \\      const int bi = vi / RATIO;
@@ -1019,7 +1036,16 @@ pub const QSA_ATTN_BODY =
     \\      const float bj = float(kbi[kbi_base + (long)pos * kbiS[2] + (long)g]);
     \\      sushi_kv_unpack8_fc<T>((const device uint32_t*)(kq + wrow), c8, sj, bj, ev, BITS);
     \\      } else {
-    \\        for (int j = 0; j < 8; ++j) ev[j] = T(kq[kq_base + (long)pos * kqS[2] + cb + j]);
+    \\        const long ko = kq_base + (long)pos * kqS[2] + cb;
+    \\        if constexpr (sizeof(T) == 2) {
+    \\          if (((ko & 7L) == 0)) {
+    \\            *(thread uint4*)ev = *(const device uint4*)(kq + ko);
+    \\          } else {
+    \\            for (int j = 0; j < 8; ++j) ev[j] = T(kq[ko + j]);
+    \\          }
+    \\        } else {
+    \\          for (int j = 0; j < 8; ++j) ev[j] = T(kq[ko + j]);
+    \\        }
     \\      }
     \\    } else {
     \\      for (int j = 0; j < 8; ++j) ev[j] = T(0.0f);
@@ -1039,11 +1065,7 @@ pub const QSA_ATTN_BODY =
     \\  #pragma clang loop unroll(full)
     \\  for (int dd = 0; dd < KC_CAP; ++dd) {
     \\    if (dd >= KC) break;
-    \\    float2 qf = float2(0.0f);
-    \\    if (row_ok) {
-    \\      const vec<T, 2> qp = *((const device vec<T, 2>*)(Qrow + dd * 8));
-    \\      qf = float2(float(qp.x), float(qp.y));
-    \\    }
+    \\    const float2 qf = q_reg[dd];
     \\    const int krow_base = (dd * 8 + int(sm)) * BK;
     \\    const int swz = ((dd * 2) ^ ((int(sm) & 4) * 2) ^ ((int(sm) & 2) * 8)) & SWZ_K_MASK;
     \\    #pragma clang loop unroll(full)
@@ -1083,7 +1105,16 @@ pub const QSA_ATTN_BODY =
     \\      const float bj = float(vbi[vbi_base + (long)pos * vbiS[2] + (long)g]);
     \\      sushi_kv_unpack8_fc<T>((const device uint32_t*)(vq + wrow), c8, sj, bj, ev, BITS);
     \\      } else {
-    \\        for (int j = 0; j < 8; ++j) ev[j] = T(vq[vq_base + (long)pos * vqS[2] + cb + j]);
+    \\        const long vo = vq_base + (long)pos * vqS[2] + cb;
+    \\        if constexpr (sizeof(T) == 2) {
+    \\          if ((vo & 7L) == 0) {
+    \\            *(thread uint4*)ev = *(const device uint4*)(vq + vo);
+    \\          } else {
+    \\            for (int j = 0; j < 8; ++j) ev[j] = T(vq[vo + j]);
+    \\          }
+    \\        } else {
+    \\          for (int j = 0; j < 8; ++j) ev[j] = T(vq[vo + j]);
+    \\        }
     \\      }
     \\    } else {
     \\      for (int j = 0; j < 8; ++j) ev[j] = T(0.0f);
@@ -1147,8 +1178,7 @@ pub const QSA_ATTN_BODY =
     \\  #pragma clang loop unroll(full)
     \\  for (int id = 0; id < VC_CAP; ++id) {
     \\    if (id >= VC) break;
-    \\    Aptr[id * 8] = Ofrag[id].x;
-    \\    Aptr[id * 8 + 1] = Ofrag[id].y;
+    \\    *(device float2*)(Aptr + id * 8) = Ofrag[id];
     \\  }
     \\  if (sn == 0) {
     \\    const bool empty = (t_lo >= t_hi);
@@ -1560,6 +1590,17 @@ pub fn splitKAttnDispatch(s: mlx.mlx_stream, q: mlx.mlx_array, blocks: mlx.mlx_a
     if (key.nsg < 1 or key.nsgt < key.nsg or key.nsgt > 32 or key.ratio < 1) return null;
     if (key.bits != 2 and key.bits != 3 and key.bits != 4 and key.bits != 6 and key.bits != 8) return null;
     if (key.gs < 8 or key.gs % 8 != 0 or @rem(qs[3], @as(c_int, @intCast(key.gs))) != 0 or @rem(key.dv, @as(c_int, @intCast(key.gs))) != 0) return null;
+    // Dense 2-byte KV rows are read as uint4: the kernel's 8-element index
+    // check cannot see a view's byte offset, so require the base 16 B
+    // aligned and an 8-element row stride (the attn256 gate's discipline;
+    // lazy arrays pass on the stride gates alone).
+    if (!key.quant and (key.dtype == .bfloat16 or key.dtype == .float16)) {
+        for ([_]mlx.mlx_array{ arrays[0], arrays[3] }) |a| {
+            if (a.ctx == null or mlx.mlx_array_ndim(a) != 4) return null;
+            if (mlx.mlx_array_strides(a)[3] != 1 or mlx.mlx_array_strides(a)[2] % 8 != 0) return null;
+            if (!attn256Base16Aligned(a)) return null;
+        }
+    }
     var k = key;
     k.nsgt = try grantedNsgt(s, key, qs[3]);
     return splitKAttnLaunch(s, q, blocks, arrays, attn_scale, k);
