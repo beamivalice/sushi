@@ -465,6 +465,8 @@ pub fn build(b: *std.Build) void {
     const host_check_step = b.step("exl3-host-check", "Compile the sushi_exl3 module and its tests against the minimal host root src/exl3/host_min.zig (nothing links or runs)");
     for (addExl3HostCheck(b, target, strip_opt, build_options, &engine_tree, opts_cfg)) |check| host_check_step.dependOn(&check.step);
 
+    addLiteGpuTest(b, target, optimize, strip, macos_sdk_frameworks, archs, sushi_metallibs.gen_exe);
+
     addArchSlice(b, target, optimize, strip, build_options, ship_engine_digest_mod);
 }
 
@@ -820,6 +822,77 @@ fn countGuard(b: *std.Build, guard: *std.Build.Step.Compile, unit_test: *std.Bui
     run.addArg(unit_test.name);
     run.addArtifactArg(unit_test);
     return &run.step;
+}
+
+fn addLiteGpuTest(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    strip: bool,
+    macos_sdk_frameworks: ?[]const u8,
+    built_archs: []const []const u8,
+    gen_exe: *std.Build.Step.Compile,
+) void {
+    const lite_arch = b.option(metallib.LiteArch, "lite-arch", "Suite(s) for `zig build test-litegpu`: all|shared|dsv41|qwen4 (default: all)") orelse .all;
+    const lite_filter = b.option([]const u8, "lite-filter", "Only run `test-litegpu` cases whose name contains this substring");
+
+    const lite_opts = b.addOptions();
+    lite_opts.addOption([]const []const u8, "archs", built_archs);
+    lite_opts.addOption(bool, "host_tier", true);
+    lite_opts.addOption(bool, "metallib_codegen", false);
+    lite_opts.addOption(bool, "include_test_kernels", false);
+    const lite_opts_mod = lite_opts.createModule();
+    lite_opts_mod.strip = strip;
+
+    // Pure-Zig zero-MLX host stub matching `gen-metallib` so `litegpu-test` resolves real
+    // catalog symbol names & function constants without linking libmlx/libmlxc/libwebp/libc++.
+    const exl3_stub = b.createModule(.{
+        .root_source_file = b.path("src/metallib_exl3_host.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+    });
+    const lite_device_mod = addDeviceModule(b, target, optimize, strip);
+    const lite_exl3_mod = b.createModule(.{
+        .root_source_file = b.path("src/exl3/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "mlx_host", .module = exl3_stub },
+            .{ .name = "sushi_device", .module = lite_device_mod },
+        },
+    });
+    const lite_mod = b.createModule(.{
+        .root_source_file = b.path("src/litegpu_main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "build_options", .module = lite_opts_mod },
+            .{ .name = "sushi_exl3", .module = lite_exl3_mod },
+            .{ .name = "sushi_device", .module = lite_device_mod },
+        },
+    });
+    linkApple(lite_mod, macos_sdk_frameworks);
+
+    const lite_exe = b.addExecutable(.{ .name = "litegpu-test", .root_module = lite_mod });
+    const install_lite = b.addInstallArtifact(lite_exe, .{});
+    const lite_metallib = metallib.addLiteMetallib(b, gen_exe, lite_arch, built_archs);
+
+    const run_lite = b.addRunArtifact(lite_exe);
+    run_lite.has_side_effects = true;
+    run_lite.setName(b.fmt("run litegpu-test ({s})", .{@tagName(lite_arch)}));
+    run_lite.addArg(b.fmt("--arch={s}", .{@tagName(lite_arch)}));
+    if (lite_filter) |f| run_lite.addArg(b.fmt("--filter={s}", .{f}));
+    run_lite.addFileArg2(lite_metallib, .{ .prefix = "--default-metallib=", .make_absolute = true });
+    run_lite.addPassthruArgs();
+
+    const step = b.step("test-litegpu", "Run zero-MLX pure-Metal GPU shader correctness tests (-Dlite-arch=all|shared|dsv41|qwen4, -Dlite-filter=...)");
+    step.dependOn(&install_lite.step);
+    step.dependOn(&run_lite.step);
 }
 
 fn addArchSlice(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool, build_options: *std.Build.Step.Options, engine_digest_mod: *std.Build.Module) void {
