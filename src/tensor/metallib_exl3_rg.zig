@@ -618,6 +618,15 @@ fn singleRateFoldPartASource(comptime kind: common.RgKind) []const u8 {
     };
 }
 
+fn hdrGatedFoldPair(a: std.mem.Allocator, arg: usize) ![]const u8 {
+    const header = try hdrFoldAffine(false).?(a, arg);
+    // Expose the four result slots to scalar replacement after FC specialization.
+    // Only FST == 0 enters the tail (VPT == 4). Guard each access as before.
+    const inlined = try common.replaceOnceAlloc(a, header, "inline void qmv_rows(", "__attribute__((always_inline)) inline void qmv_rows(");
+    const rows = try common.replaceAllAlloc(a, inlined, "for (int row = 0; row < RPS;", "#pragma clang loop unroll(full)\n    for (int row = 0; row < RPS;");
+    return common.replaceAllAlloc(a, rows, "for (int i = 0; i < remaining; ++i)", "for (int i = 0; i < 4; ++i) if (i < remaining)");
+}
+
 fn srcFoldAffine(comptime mixed: bool, comptime kind: common.RgKind, comptime with_logit: bool) ?custom.SourceFn {
     if (!custom.is_codegen) return null;
     const is_down = (kind == .down or kind == .down_prepared);
@@ -646,6 +655,20 @@ fn srcFoldAffine(comptime mixed: bool, comptime kind: common.RgKind, comptime wi
                 &.{ "K", "N", "GS", "FAST" }
             else
                 &.{ "K", "N", "GS", "FAST", "LGS" };
+            if (!mixed and kind == .pair and !with_logit) {
+                // sushi_gated_fold_pair selects one branch per TG. The rider's 16 floats
+                // can reuse the reduction plane. Both KSPAN tiers match the trellis pair
+                // (512 B partial + two half projections), selected by existing FCs.
+                const reduction = try common.replaceOnceAlloc(a, a_body, "threadgroup float partial[4 * 16 * OTPT_CAP];", "threadgroup float *partial = (threadgroup float *)fz_tg_slab;");
+                const pair = try common.replaceOnceAlloc(
+                    a,
+                    reduction,
+                    std.fmt.comptimePrint("alignas(16) threadgroup half prepared[{d}];", .{common.tg_caps.pair_prepared}),
+                    "threadgroup half *prepared = (threadgroup half *)(partial + 4 * 16 * OTPT_CAP);",
+                );
+                const rider = try common.replaceOnceAlloc(a, b_body, "threadgroup float parts[16];", "threadgroup float *parts = (threadgroup float *)fz_tg_slab;");
+                return common.buildFusedSourceGrid(a, pair, rider, b_io, b_ints, foldTrellisSlabGrid(.pair));
+            }
             return common.buildFusedSource(a, a_body, b_body, b_io, b_ints);
         }
     }.f;
@@ -971,7 +994,7 @@ fn foldAffineSpec(comptime mixed: bool, comptime kind: common.RgKind, comptime w
 
     return .{
         .name = nm,
-        .header_fn = hdrFoldAffine(mixed),
+        .header_fn = if (!mixed and kind == .pair and !with_logit) custom.codegenFn(hdrGatedFoldPair) else hdrFoldAffine(mixed),
         .source_fn = srcFoldAffine(mixed, kind, with_logit),
         .inputs = if (is_down)
             a_ins ++ &b_ins_dn
