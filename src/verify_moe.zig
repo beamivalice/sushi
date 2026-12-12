@@ -243,65 +243,153 @@ pub fn verifyExpertReduce(s: mlx.mlx_stream, down: mlx.mlx_array, inverse: mlx.m
     return result;
 }
 
-// MLX affine qmv-fast reduction, with one 3-bit weight read serving two rows.
+// MLX affine qmv-fast reduction, with one 3-bit weight read serving RPT in {2, 4} rows.
 pub const MTP_COARSE_PAIRS_SOURCE =
     \\uint lane = thread_index_in_simdgroup;
     \\uint sg = simdgroup_index_in_threadgroup;
     \\auto tg = threadgroup_position_in_grid;
     \\int K = int(K_size), N = int(N_size);
-    \\uint row = tg.z * 2;
-    \\bool pair = row + 1 < uint(x_shape[0]);
+    \\uint nrows = uint(x_shape[0]);
     \\uint out_row = tg.y * 8 + sg * 4;
     \\const device uint8_t* w8 = (const device uint8_t*)w;
-    \\float2 result[4] = {float2(0), float2(0), float2(0), float2(0)};
-    \\for (int k = 0; k < K; k += 512) {
-    \\  float2 xt[16];
-    \\  float2 sum = float2(0);
-    \\  for (uint i = 0; i < 16; i += 8) {
-    \\    size_t at = size_t(row) * K + k + lane * 16 + i;
-    \\    const device T* a = x + at;
-    \\    sum.x += a[0] + a[1] + a[2] + a[3] + a[4] + a[5] + a[6] + a[7];
-    \\    float b[8] = {0,0,0,0,0,0,0,0};
-    \\    if (pair) {
-    \\      const device T* v = a + K;
-    \\      sum.y += v[0] + v[1] + v[2] + v[3] + v[4] + v[5] + v[6] + v[7];
-    \\      for (uint j = 0; j < 8; ++j) b[j] = float(v[j]);
+    \\const bool x_aligned = (ulong(x) & 7u) == 0u;
+    \\if (RPT == 2) {
+    \\  uint row = tg.z * 2;
+    \\  bool v1 = row + 1 < nrows;
+    \\  float2 result[4] = {float2(0), float2(0), float2(0), float2(0)};
+    \\  for (int k = 0; k < K; k += 512) {
+    \\    float2 xt[16];
+    \\    float2 sum = float2(0);
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint i = 0; i < 16; i += 8) {
+    \\      size_t at = size_t(row) * size_t(K) + k + lane * 16 + i;
+    \\      const device T* p0 = x + at;
+    \\      const device T* p1 = p0 + (v1 ? size_t(K) : 0);
+    \\      const vec<T, 4> a0 = x_aligned ? *(const device vec<T, 4>*)(p0) : vec<T, 4>(p0[0], p0[1], p0[2], p0[3]);
+    \\      const vec<T, 4> a1 = x_aligned ? *(const device vec<T, 4>*)(p0 + 4) : vec<T, 4>(p0[4], p0[5], p0[6], p0[7]);
+    \\      const vec<T, 4> b0 = x_aligned ? *(const device vec<T, 4>*)(p1) : vec<T, 4>(p1[0], p1[1], p1[2], p1[3]);
+    \\      const vec<T, 4> b1 = x_aligned ? *(const device vec<T, 4>*)(p1 + 4) : vec<T, 4>(p1[4], p1[5], p1[6], p1[7]);
+    \\      sum.x += a0[0] + a0[1] + a0[2] + a0[3] + a1[0] + a1[1] + a1[2] + a1[3];
+    \\      sum.y += b0[0] + b0[1] + b0[2] + b0[3] + b1[0] + b1[1] + b1[2] + b1[3];
+    \\      xt[i]     = float2(float(a0[0]), float(b0[0]));
+    \\      xt[i + 1] = float2(float(a0[1]), float(b0[1])) / 8.0f;
+    \\      xt[i + 2] = float2(float(a0[2]), float(b0[2])) / 64.0f;
+    \\      xt[i + 3] = float2(float(a0[3]), float(b0[3])) / 2.0f;
+    \\      xt[i + 4] = float2(float(a1[0]), float(b1[0])) / 16.0f;
+    \\      xt[i + 5] = float2(float(a1[1]), float(b1[1])) / 128.0f;
+    \\      xt[i + 6] = float2(float(a1[2]), float(b1[2])) / 4.0f;
+    \\      xt[i + 7] = float2(float(a1[3]), float(b1[3])) / 32.0f;
     \\    }
-    \\    xt[i] = float2(float(a[0]), b[0]);
-    \\    xt[i+1] = float2(float(a[1]), b[1]) / 8.0f;
-    \\    xt[i+2] = float2(float(a[2]), b[2]) / 64.0f;
-    \\    xt[i+3] = float2(float(a[3]), b[3]) / 2.0f;
-    \\    xt[i+4] = float2(float(a[4]), b[4]) / 16.0f;
-    \\    xt[i+5] = float2(float(a[5]), b[5]) / 128.0f;
-    \\    xt[i+6] = float2(float(a[6]), b[6]) / 4.0f;
-    \\    xt[i+7] = float2(float(a[7]), b[7]) / 32.0f;
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint r = 0; r < 4; ++r) {
+    \\      const device uint16_t* w16p = (const device uint16_t*)(w8 + size_t(out_row + r) * size_t((K / 8) * 3) + (k / 8) * 3 + lane * 6);
+    \\      const uint w0 = w16p[0], w1 = w16p[1], w2 = w16p[2];
+    \\      const uint wb[6] = { w0 & 0xffu, w0 >> 8, w1 & 0xffu, w1 >> 8, w2 & 0xffu, w2 >> 8 };
+    \\      float scale = float(sc[size_t(out_row + r) * size_t(K / 64) + k / 64 + lane / 4]);
+    \\      float bias = float(bi[size_t(out_row + r) * size_t(K / 64) + k / 64 + lane / 4]);
+    \\      float2 accum = float2(0);
+    \\      #pragma clang loop unroll(full)
+    \\      for (uint i = 0; i < 2; ++i) {
+    \\        uint a = wb[3 * i], b = wb[3 * i + 1], c = wb[3 * i + 2];
+    \\        accum += float(a & 0x07u) * xt[8 * i];
+    \\        accum += float(a & 0x38u) * xt[8 * i + 1];
+    \\        accum += float(a & 0xc0u) * xt[8 * i + 2];
+    \\        accum += float(b & 0x01u) * (xt[8 * i + 2] * 256.0f);
+    \\        accum += float(b & 0x0eu) * xt[8 * i + 3];
+    \\        accum += float(b & 0x70u) * xt[8 * i + 4];
+    \\        accum += float(b & 0x80u) * xt[8 * i + 5];
+    \\        accum += float(c & 0x03u) * (xt[8 * i + 5] * 256.0f);
+    \\        accum += float(c & 0x1cu) * xt[8 * i + 6];
+    \\        accum += float(c & 0xe0u) * xt[8 * i + 7];
+    \\      }
+    \\      result[r] += scale * accum + sum * bias;
+    \\    }
     \\  }
+    \\  #pragma clang loop unroll(full)
     \\  for (uint r = 0; r < 4; ++r) {
-    \\    const device uint8_t* packed = w8 + size_t(out_row+r) * (K*3/8) + k*3/8 + lane*6;
-    \\    float scale = float(sc[size_t(out_row+r) * (K/64) + k/64 + lane/4]);
-    \\    float bias = float(bi[size_t(out_row+r) * (K/64) + k/64 + lane/4]);
-    \\    float2 accum = float2(0);
-    \\    for (uint i = 0; i < 2; ++i) {
-    \\      uint a = packed[3*i], b = packed[3*i+1], c = packed[3*i+2];
-    \\      accum += float(a & 0x07) * xt[8*i];
-    \\      accum += float(a & 0x38) * xt[8*i+1];
-    \\      accum += float(a & 0xc0) * xt[8*i+2];
-    \\      accum += float(b & 0x01) * (xt[8*i+2] * 256.0f);
-    \\      accum += float(b & 0x0e) * xt[8*i+3];
-    \\      accum += float(b & 0x70) * xt[8*i+4];
-    \\      accum += float(b & 0x80) * xt[8*i+5];
-    \\      accum += float(c & 0x03) * (xt[8*i+5] * 256.0f);
-    \\      accum += float(c & 0x1c) * xt[8*i+6];
-    \\      accum += float(c & 0xe0) * xt[8*i+7];
+    \\    float a = simd_sum(result[r].x);
+    \\    float b = simd_sum(result[r].y);
+    \\    if (lane == 0) {
+    \\      y[size_t(row) * size_t(N) + out_row + r] = T(a);
+    \\      if (v1) y[size_t(row + 1) * size_t(N) + out_row + r] = T(b);
     \\    }
-    \\    result[r] += scale * accum + sum * bias;
     \\  }
-    \\}
-    \\for (uint r = 0; r < 4; ++r) {
-    \\  float a = simd_sum(result[r].x), b = simd_sum(result[r].y);
-    \\  if (lane == 0) {
-    \\    y[size_t(row)*N + out_row+r] = T(a);
-    \\    if (pair) y[size_t(row+1)*N + out_row+r] = T(b);
+    \\} else {
+    \\  uint row = tg.z * 4;
+    \\  bool v1 = row + 1 < nrows;
+    \\  bool v2 = row + 2 < nrows;
+    \\  bool v3 = row + 3 < nrows;
+    \\  float4 result[4] = {float4(0), float4(0), float4(0), float4(0)};
+    \\  for (int k = 0; k < K; k += 512) {
+    \\    vec<T, 4> x_raw[4][4];
+    \\    float4 sum = float4(0);
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint i = 0; i < 2; ++i) {
+    \\      size_t at = size_t(row) * size_t(K) + k + lane * 16 + i * 8;
+    \\      const device T* p0 = x + at;
+    \\      const device T* p1 = p0 + (v1 ? size_t(K) : 0);
+    \\      const device T* p2 = p0 + (v2 ? size_t(2) * size_t(K) : 0);
+    \\      const device T* p3 = p0 + (v3 ? size_t(3) * size_t(K) : 0);
+    \\      const vec<T, 4> a0 = x_aligned ? *(const device vec<T, 4>*)(p0) : vec<T, 4>(p0[0], p0[1], p0[2], p0[3]);
+    \\      const vec<T, 4> a1 = x_aligned ? *(const device vec<T, 4>*)(p0 + 4) : vec<T, 4>(p0[4], p0[5], p0[6], p0[7]);
+    \\      const vec<T, 4> b0 = x_aligned ? *(const device vec<T, 4>*)(p1) : vec<T, 4>(p1[0], p1[1], p1[2], p1[3]);
+    \\      const vec<T, 4> b1 = x_aligned ? *(const device vec<T, 4>*)(p1 + 4) : vec<T, 4>(p1[4], p1[5], p1[6], p1[7]);
+    \\      const vec<T, 4> c0 = x_aligned ? *(const device vec<T, 4>*)(p2) : vec<T, 4>(p2[0], p2[1], p2[2], p2[3]);
+    \\      const vec<T, 4> c1 = x_aligned ? *(const device vec<T, 4>*)(p2 + 4) : vec<T, 4>(p2[4], p2[5], p2[6], p2[7]);
+    \\      const vec<T, 4> d0 = x_aligned ? *(const device vec<T, 4>*)(p3) : vec<T, 4>(p3[0], p3[1], p3[2], p3[3]);
+    \\      const vec<T, 4> d1 = x_aligned ? *(const device vec<T, 4>*)(p3 + 4) : vec<T, 4>(p3[4], p3[5], p3[6], p3[7]);
+    \\      sum.x += a0[0] + a0[1] + a0[2] + a0[3] + a1[0] + a1[1] + a1[2] + a1[3];
+    \\      sum.y += b0[0] + b0[1] + b0[2] + b0[3] + b1[0] + b1[1] + b1[2] + b1[3];
+    \\      sum.z += c0[0] + c0[1] + c0[2] + c0[3] + c1[0] + c1[1] + c1[2] + c1[3];
+    \\      sum.w += d0[0] + d0[1] + d0[2] + d0[3] + d1[0] + d1[1] + d1[2] + d1[3];
+    \\      x_raw[0][2 * i] = a0; x_raw[0][2 * i + 1] = a1;
+    \\      x_raw[1][2 * i] = b0; x_raw[1][2 * i + 1] = b1;
+    \\      x_raw[2][2 * i] = c0; x_raw[2][2 * i + 1] = c1;
+    \\      x_raw[3][2 * i] = d0; x_raw[3][2 * i + 1] = d1;
+    \\    }
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint r = 0; r < 4; ++r) {
+    \\      const device uint16_t* w16p = (const device uint16_t*)(w8 + size_t(out_row + r) * size_t((K / 8) * 3) + (k / 8) * 3 + lane * 6);
+    \\      const uint w0 = w16p[0], w1 = w16p[1], w2 = w16p[2];
+    \\      const uint wb[6] = { w0 & 0xffu, w0 >> 8, w1 & 0xffu, w1 >> 8, w2 & 0xffu, w2 >> 8 };
+    \\      float scale = float(sc[size_t(out_row + r) * size_t(K / 64) + k / 64 + lane / 4]);
+    \\      float bias = float(bi[size_t(out_row + r) * size_t(K / 64) + k / 64 + lane / 4]);
+    \\      float4 accum = float4(0);
+    \\      #pragma clang loop unroll(full)
+    \\      for (uint i = 0; i < 2; ++i) {
+    \\        const uint a = wb[3 * i], b = wb[3 * i + 1], c = wb[3 * i + 2];
+    \\        const vec<T, 4> a0 = x_raw[0][2 * i], a1 = x_raw[0][2 * i + 1];
+    \\        const vec<T, 4> b0 = x_raw[1][2 * i], b1 = x_raw[1][2 * i + 1];
+    \\        const vec<T, 4> c0 = x_raw[2][2 * i], c1 = x_raw[2][2 * i + 1];
+    \\        const vec<T, 4> d0 = x_raw[3][2 * i], d1 = x_raw[3][2 * i + 1];
+    \\        const float4 t2 = float4(float(a0[2]), float(b0[2]), float(c0[2]), float(d0[2])) / 64.0f;
+    \\        const float4 t5 = float4(float(a1[1]), float(b1[1]), float(c1[1]), float(d1[1])) / 128.0f;
+    \\        accum += float(a & 0x07u) * float4(float(a0[0]), float(b0[0]), float(c0[0]), float(d0[0]));
+    \\        accum += float(a & 0x38u) * (float4(float(a0[1]), float(b0[1]), float(c0[1]), float(d0[1])) / 8.0f);
+    \\        accum += float(a & 0xc0u) * t2;
+    \\        accum += float(b & 0x01u) * (t2 * 256.0f);
+    \\        accum += float(b & 0x0eu) * (float4(float(a0[3]), float(b0[3]), float(c0[3]), float(d0[3])) / 2.0f);
+    \\        accum += float(b & 0x70u) * (float4(float(a1[0]), float(b1[0]), float(c1[0]), float(d1[0])) / 16.0f);
+    \\        accum += float(b & 0x80u) * t5;
+    \\        accum += float(c & 0x03u) * (t5 * 256.0f);
+    \\        accum += float(c & 0x1cu) * (float4(float(a1[2]), float(b1[2]), float(c1[2]), float(d1[2])) / 4.0f);
+    \\        accum += float(c & 0xe0u) * (float4(float(a1[3]), float(b1[3]), float(c1[3]), float(d1[3])) / 32.0f);
+    \\      }
+    \\      result[r] += scale * accum + sum * bias;
+    \\    }
+    \\  }
+    \\  #pragma clang loop unroll(full)
+    \\  for (uint r = 0; r < 4; ++r) {
+    \\    float a = simd_sum(result[r].x);
+    \\    float b = simd_sum(result[r].y);
+    \\    float c = simd_sum(result[r].z);
+    \\    float d = simd_sum(result[r].w);
+    \\    if (lane == 0) {
+    \\      y[size_t(row) * size_t(N) + out_row + r] = T(a);
+    \\      if (v1) y[size_t(row + 1) * size_t(N) + out_row + r] = T(b);
+    \\      if (v2) y[size_t(row + 2) * size_t(N) + out_row + r] = T(c);
+    \\      if (v3) y[size_t(row + 3) * size_t(N) + out_row + r] = T(d);
+    \\    }
     \\  }
     \\}
 ;
@@ -334,10 +422,12 @@ pub fn mtpCoarsePairs(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc:
         if (mtp_coarse_pairs_cfgs.get(xs[0])) |hit| break :blk hit[0];
         const value = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(value);
+        const rpt: c_int = if (xs[0] <= 2) 2 else 4;
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(value, &.{ xs[0], 1, 248320 }, 3, .bfloat16));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(value, 32, 248320 / 4, @divTrunc(xs[0] + 1, 2)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(value, 32, 248320 / 4, @divTrunc(xs[0] + rpt - 1, rpt)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(value, 32, 2, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(value, "T", .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(value, "RPT", rpt));
         mtp_coarse_pairs_cfgs.put(xs[0], .{value});
         break :blk value;
     };
@@ -1514,6 +1604,151 @@ test "MTP coarse pairs preserve row-kernel logits (MTP_LMHEAD_TEST_FILE)" {
             try mlx.check(mlx.mlx_astype(&x32, x, .float32, s));
             try testing.expect((try mtpCoarsePairs(s, x32, coarse.w, coarse.s, coarse.b, 3, 64)) == null);
         }
+    }
+}
+
+test "mtpCoarsePairs 2/4-row tiles, partial tails, and unaligned views match stock M=1 qmv bit-for-bit on MLX and Cooler" {
+    try mlx.requireGpu();
+    if (!verifySharedHardware()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0xC0A4_4444);
+    const rnd = prng.random();
+    var kw = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(kw);
+    try mlx.check(mlx.mlx_random_key(&kw, 0xC0A45E1));
+    var ks = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ks);
+    try mlx.check(mlx.mlx_random_key(&ks, 0xC0A45E2));
+    var kb = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(kb);
+    try mlx.check(mlx.mlx_random_key(&kb, 0xC0A45E3));
+    var w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w);
+    try mlx.check(mlx.mlx_random_bits(&w, &[_]c_int{ 248320, 240 }, 2, 4, kw, s));
+    var sc = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sc);
+    const lo = mlx.mlx_array_new_float(-0.05);
+    defer _ = mlx.mlx_array_free(lo);
+    const hi = mlx.mlx_array_new_float(0.05);
+    defer _ = mlx.mlx_array_free(hi);
+    try mlx.check(mlx.mlx_random_uniform(&sc, lo, hi, &[_]c_int{ 248320, 40 }, 2, .bfloat16, ks, s));
+    var bi = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bi);
+    try mlx.check(mlx.mlx_random_uniform(&bi, lo, hi, &[_]c_int{ 248320, 40 }, 2, .bfloat16, kb, s));
+    try mlx.check(mlx.mlx_array_eval(w));
+    try mlx.check(mlx.mlx_array_eval(sc));
+    try mlx.check(mlx.mlx_array_eval(bi));
+
+    for ([_]c_int{ 2, 3, 4, 5, 7, 8, 9, 13, 16 }) |rows| {
+        const x = try attn256RandBf16(rnd, &.{ rows, 1, 2560 }, s);
+        defer _ = mlx.mlx_array_free(x);
+        const reference = (try msvQmvRows(s, x, w, sc, bi, 3, 64)) orelse return error.HeadRowsDeclined;
+        defer _ = mlx.mlx_array_free(reference);
+        const actual = (try mtpCoarsePairs(s, x, w, sc, bi, 3, 64)) orelse return error.CoarsePairsDeclined;
+        defer _ = mlx.mlx_array_free(actual);
+        try testing.expect(try qsaArraysAllEqual(reference, actual, s));
+        // Anchor directly to stock M=1 mlx_quantized_matmul on row 0 and last row.
+        for ([_]c_int{ 0, rows - 1 }) |ri| {
+            var xr = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(xr);
+            try mlx.check(mlx.mlx_slice(&xr, x, &[_]c_int{ ri, 0, 0 }, 3, &[_]c_int{ ri + 1, 1, 2560 }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+            var want = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(want);
+            try mlx.check(mlx.mlx_quantized_matmul(&want, xr, w, sc, bi, true, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(3), "affine", s));
+            var got_r = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(got_r);
+            try mlx.check(mlx.mlx_slice(&got_r, actual, &[_]c_int{ ri, 0, 0 }, 3, &[_]c_int{ ri + 1, 1, 248320 }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+            try testing.expect(try qsaArraysAllEqual(want, got_r, s));
+        }
+    }
+
+    // Non-zero unaligned view offsets (1, 2, 3 bf16 elements = 2, 4, 6 bytes) anchored to stock M=1 qmv on MLX and Cooler.
+    const was_eng = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("test_support.zig").restoreEngine(was_eng);
+    const es = mlx.engine.stream();
+    const ew = blk: {
+        const host = mlx.engine.enter(es);
+        defer host.end();
+        break :blk try mlx.newData(mlx.mlx_array_data_uint32(w), mlx.getShape(w), .uint32);
+    };
+    defer _ = mlx.mlx_array_free(ew);
+    const esc = blk: {
+        const host = mlx.engine.enter(es);
+        defer host.end();
+        break :blk try mlx.newData(mlx.mlx_array_data_bfloat16(sc), mlx.getShape(sc), .bfloat16);
+    };
+    defer _ = mlx.mlx_array_free(esc);
+    const ebi = blk: {
+        const host = mlx.engine.enter(es);
+        defer host.end();
+        break :blk try mlx.newData(mlx.mlx_array_data_bfloat16(bi), mlx.getShape(bi), .bfloat16);
+    };
+    defer _ = mlx.mlx_array_free(ebi);
+
+    for ([_]c_int{ 2, 4 }) |rows| {
+        const flat = try attn256RandBf16(rnd, &.{ rows * 2560 + 8 }, s);
+        defer _ = mlx.mlx_array_free(flat);
+        try mlx.check(mlx.mlx_array_eval(flat));
+        for ([_]c_int{ 1, 2, 3 }) |off| {
+            var sliced = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(sliced);
+            try mlx.check(mlx.mlx_slice(&sliced, flat, &[_]c_int{off}, 1, &[_]c_int{off + rows * 2560}, 1, &[_]c_int{1}, 1, s));
+            var xv = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(xv);
+            try mlx.check(mlx.mlx_reshape(&xv, sliced, &[_]c_int{ rows, 1, 2560 }, 3, s));
+            const actual = (try mtpCoarsePairs(s, xv, w, sc, bi, 3, 64)) orelse return error.CoarsePairsDeclined;
+            defer _ = mlx.mlx_array_free(actual);
+            try mlx.check(mlx.mlx_array_eval(actual));
+            for ([_]c_int{ 0, rows - 1 }) |ri| {
+                var xr = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(xr);
+                try mlx.check(mlx.mlx_slice(&xr, xv, &[_]c_int{ ri, 0, 0 }, 3, &[_]c_int{ ri + 1, 1, 2560 }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+                var want = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(want);
+                try mlx.check(mlx.mlx_quantized_matmul(&want, xr, w, sc, bi, true, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(3), "affine", s));
+                var got_r = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(got_r);
+                try mlx.check(mlx.mlx_slice(&got_r, actual, &[_]c_int{ ri, 0, 0 }, 3, &[_]c_int{ ri + 1, 1, 248320 }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+                try testing.expect(try qsaArraysAllEqual(want, got_r, s));
+            }
+
+            const host = mlx.engine.enter(es);
+            defer host.end();
+            const eflat = try mlx.newData(mlx.mlx_array_data_bfloat16(flat), mlx.getShape(flat), .bfloat16);
+            defer _ = mlx.mlx_array_free(eflat);
+            var esliced = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(esliced);
+            try mlx.check(mlx.mlx_slice(&esliced, eflat, &[_]c_int{off}, 1, &[_]c_int{off + rows * 2560}, 1, &[_]c_int{1}, 1, es));
+            var exv = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(exv);
+            try mlx.check(mlx.mlx_reshape(&exv, esliced, &[_]c_int{ rows, 1, 2560 }, 3, es));
+            const actual_e = (try mtpCoarsePairs(es, exv, ew, esc, ebi, 3, 64)) orelse return error.CoarsePairsDeclined;
+            defer _ = mlx.mlx_array_free(actual_e);
+            try mlx.check(mlx.mlx_array_eval(actual_e));
+            const n_out: usize = @intCast(rows * 248320);
+            try testing.expectEqualSlices(u16, mlx.mlx_array_data_bfloat16(actual).?[0..n_out], mlx.mlx_array_data_bfloat16(actual_e).?[0..n_out]);
+        }
+    }
+
+    // Cooler stream check on RPT=2 (rows=2), partial tails (rows=3, 5), and full 4-row tile (rows=4).
+    for ([_]c_int{ 2, 3, 4, 5 }) |rows| {
+        const x = try attn256RandBf16(rnd, &.{ rows, 1, 2560 }, s);
+        defer _ = mlx.mlx_array_free(x);
+        const reference = (try msvQmvRows(s, x, w, sc, bi, 3, 64)) orelse return error.HeadRowsDeclined;
+        defer _ = mlx.mlx_array_free(reference);
+        try mlx.check(mlx.mlx_array_eval(reference));
+        const host = mlx.engine.enter(es);
+        defer host.end();
+        const ex = try mlx.newData(mlx.mlx_array_data_bfloat16(x), mlx.getShape(x), .bfloat16);
+        defer _ = mlx.mlx_array_free(ex);
+        const actual_e = (try mtpCoarsePairs(es, ex, ew, esc, ebi, 3, 64)) orelse return error.CoarsePairsDeclined;
+        defer _ = mlx.mlx_array_free(actual_e);
+        try mlx.check(mlx.mlx_array_eval(actual_e));
+        const ref_ptr = mlx.mlx_array_data_bfloat16(reference) orelse return error.NullReferenceOutput;
+        const act_ptr = mlx.mlx_array_data_bfloat16(actual_e) orelse return error.NullCoolerOutput;
+        const n_out: usize = @intCast(rows * 248320);
+        try testing.expectEqualSlices(u16, ref_ptr[0..n_out], act_ptr[0..n_out]);
     }
 }
 

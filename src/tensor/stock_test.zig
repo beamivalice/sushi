@@ -1144,6 +1144,76 @@ test "stock metallib: shared SIMD FC specs resolve valid parameters, reject OOB,
         };
         try testing.expect(catalog.resolve("sushi_attn_qsa256_qsplit_slots", &qsplit_slots_ins, &.{ .float32, .float32 }, &qsplit_ok, &res));
         try checkQsplitTgMem(dev, l, &res, 8192);
+
+        // 5b. sushi_qmv_rows (f16/bf16, BITS 3/4/8, RPT 2/4), mtp_coarse_pairs (RPT 2/4), and verify_expert_reduce PSO checks.
+        for ([_]@import("metallib_spec.zig").Dtype{ .bfloat16, .float16 }) |dt| {
+            const qmv_rows_ins = [_]catalog.RuntimeInput{
+                .{ .name = "x", .dtype = dt },
+                .{ .name = "w_q", .dtype = .uint32 },
+                .{ .name = "scales", .dtype = dt },
+                .{ .name = "biases", .dtype = dt },
+                .{ .name = "K_size", .dtype = .int32, .scalar = true },
+                .{ .name = "N_size", .dtype = .int32, .scalar = true },
+            };
+            for ([_]i32{ 3, 4, 8 }) |bits| {
+                for ([_]i32{ 2, 4 }) |rpt| {
+                    const targs = [_]catalog.RuntimeTarg{
+                        .{ .name = "T", .value = .{ .dtype = dt } },
+                        .{ .name = "BITS", .value = .{ .int = bits } },
+                        .{ .name = "GS", .value = .{ .int = 64 } },
+                        .{ .name = "RPT", .value = .{ .int = rpt } },
+                    };
+                    try testing.expect(catalog.resolve("sushi_qmv_rows", &qmv_rows_ins, &.{dt}, &targs, &res));
+                    try checkPso(&pso_batch, &res, min_narrow);
+                }
+                for ([_]i32{ 1, 3 }) |bad_rpt| {
+                    const bad_targs = [_]catalog.RuntimeTarg{
+                        .{ .name = "T", .value = .{ .dtype = dt } },
+                        .{ .name = "BITS", .value = .{ .int = bits } },
+                        .{ .name = "GS", .value = .{ .int = 64 } },
+                        .{ .name = "RPT", .value = .{ .int = bad_rpt } },
+                    };
+                    try testing.expect(!catalog.resolve("sushi_qmv_rows", &qmv_rows_ins, &.{dt}, &bad_targs, &res));
+                }
+                const omit_rpt = [_]catalog.RuntimeTarg{
+                    .{ .name = "T", .value = .{ .dtype = dt } },
+                    .{ .name = "BITS", .value = .{ .int = bits } },
+                    .{ .name = "GS", .value = .{ .int = 64 } },
+                };
+                try testing.expect(!catalog.resolve("sushi_qmv_rows", &qmv_rows_ins, &.{dt}, &omit_rpt, &res));
+            }
+        }
+        const mtp_coarse_ins = [_]catalog.RuntimeInput{
+            .{ .name = "x", .dtype = .bfloat16 },
+            .{ .name = "w", .dtype = .uint32 },
+            .{ .name = "sc", .dtype = .bfloat16 },
+            .{ .name = "bi", .dtype = .bfloat16 },
+            .{ .name = "K_size", .dtype = .int32, .scalar = true },
+            .{ .name = "N_size", .dtype = .int32, .scalar = true },
+        };
+        for ([_]i32{ 2, 4 }) |rpt| {
+            const targs = [_]catalog.RuntimeTarg{
+                .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+                .{ .name = "RPT", .value = .{ .int = rpt } },
+            };
+            try testing.expect(catalog.resolve("mtp_coarse_pairs", &mtp_coarse_ins, &.{.bfloat16}, &targs, &res));
+            try checkPso(&pso_batch, &res, min_narrow);
+        }
+        for ([_]i32{ 1, 3 }) |bad_rpt| {
+            const bad_targs = [_]catalog.RuntimeTarg{
+                .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+                .{ .name = "RPT", .value = .{ .int = bad_rpt } },
+            };
+            try testing.expect(!catalog.resolve("mtp_coarse_pairs", &mtp_coarse_ins, &.{.bfloat16}, &bad_targs, &res));
+        }
+        try testing.expect(!catalog.resolve("mtp_coarse_pairs", &mtp_coarse_ins, &.{.bfloat16}, &.{.{ .name = "T", .value = .{ .dtype = .bfloat16 } }}, &res));
+        const ver_ins = [_]catalog.RuntimeInput{
+            .{ .name = "down", .dtype = .bfloat16 },
+            .{ .name = "inverse", .dtype = .uint32 },
+            .{ .name = "scores", .dtype = .bfloat16 },
+        };
+        try testing.expect(catalog.resolve("verify_expert_reduce", &ver_ins, &.{.bfloat16}, &.{.{ .name = "T", .value = .{ .dtype = .bfloat16 } }}, &res));
+        try checkPso(&pso_batch, &res, min_narrow);
     }
     for ([_][4]i32{ .{ 5, 64, 256, 256 }, .{ 8, 64, 320, 256 }, .{ 8, 64, 256, 264 }, .{ 8, 12, 256, 256 }, .{ 8, 64, 252, 256 } }) |bad| {
         const targs = [_]catalog.RuntimeTarg{

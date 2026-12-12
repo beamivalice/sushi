@@ -1255,6 +1255,7 @@ const static_specs = [_]KernelSpec{
             .{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s },
             .{ .name = "BITS", .kind = .fc_int, .ints = &.{ 3, 4, 8 } },
             .{ .name = "GS", .kind = .fc_int },
+            .{ .name = "RPT", .kind = .fc_int, .ints = &.{ 2, 4 } },
         },
         .fc_filter = qmvRowsFcFilter,
     },
@@ -1671,7 +1672,10 @@ const static_specs = [_]KernelSpec{
             .{ .name = "N_size", .ty = fix(.int32), .scalar = true },
         },
         .outputs = &.{.{ .name = "y", .ty = par("T") }},
-        .params = &.{.{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "RPT", .kind = .fc_int, .ints = &.{ 2, 4 } },
+        },
     },
     .{
         .name = "verify_route_pack",
