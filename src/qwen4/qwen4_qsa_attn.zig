@@ -1314,6 +1314,7 @@ fn sliceKv(s: mlx.mlx_stream, arr: mlx.mlx_array, len: c_int) !mlx.mlx_array {
 }
 
 pub var qsa_batched_slots_override: ?bool = null;
+pub var qsa_batched_slots_dispatches: u64 = 0;
 
 /// Whether equal-width batched decode/verify slots (`qL >= 1`) on quantized caches share ONE
 /// split-K launch (`attn_kernels.splitKAttnBatchedDispatch`) instead of N per-slot dispatches.
@@ -1386,6 +1387,7 @@ pub fn qsaBatchedSlotsAttn(
     if (qsa_attn_engaged_bits.take(8)) {
         log.info("[qsa-attn] engaged (slots={d} S={d} gqa={d} bk={d} nsplit={d})\n", .{ n, ql, gqa, key.bk, key.nsplit });
     }
+    if (@import("builtin").is_test) qsa_batched_slots_dispatches += 1;
     return out;
 }
 
