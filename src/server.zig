@@ -2130,6 +2130,9 @@ fn sampleGauges(ctx: GaugeSamplerCtx, reset_clock_baseline: bool) bool {
     // return to 0 the moment the prefill ends.
     ctx.metrics.prefill_tokens_live.set(ctx.scheduler.inflight_prefill_tokens.load(.monotonic));
     ctx.metrics.prefill_tokens_expected.set(ctx.scheduler.inflight_prefill_expected.load(.monotonic));
+    // The admission cap never changes after init; publishing it here (with the other gauges) keeps
+    // /metrics.json's `max_concurrent` in step with the queue counts beside it.
+    ctx.metrics.max_concurrent.set(ctx.scheduler.max_concurrent);
 
     metrics_history.process.push(ctx.scheduler.io, .{
         .t_ms = io_util.nowMs(ctx.scheduler.io),
