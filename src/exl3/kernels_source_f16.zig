@@ -943,58 +943,44 @@ pub const TOKEN_PAIR_PREPARE_MULTI_SOURCE: [:0]const u8 =
     \\  if (eid >= uint(suhg_shape[0])) continue;
     \\  if (eid != prev_eid) {
     \\    prev_eid = eid;
-    \\    const size_t sb = (size_t)eid * (size_t)(IDIM) + base;
-    \\    shg = float4(float(suhg[sb + lane]), float(suhg[sb + lane + 32u]), float(suhg[sb + lane + 64u]), float(suhg[sb + lane + 96u]));
-    \\    shu = float4(float(suhu[sb + lane]), float(suhu[sb + lane + 32u]), float(suhu[sb + lane + 64u]), float(suhu[sb + lane + 96u]));
+    \\    const size_t sb = (size_t)eid * (size_t)(IDIM) + base + (size_t)lane * 4u;
+    \\    shg = float4(*(const device half4 *)(suhg + sb));
+    \\    shu = float4(*(const device half4 *)(suhu + sb));
     \\  }
     \\  const uint orig = uint(order[slot]);
     \\  const uint row = orig / uint(TOPK);
-    \\  const size_t xb = (size_t)row * (size_t)(IDIM) + base;
-    \\  const size_t yb = (size_t)slot * (size_t)(IDIM) + base;
-    \\  const float x0 = float(x[xb + lane]);
-    \\  const float x1 = float(x[xb + lane + 32u]);
-    \\  const float x2 = float(x[xb + lane + 64u]);
-    \\  const float x3 = float(x[xb + lane + 96u]);
-    \\  float4 v = float4(x0 * shg.x, x1 * shg.y, x2 * shg.z, x3 * shg.w);
-    \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
-    \\    const float p0 = simd_shuffle_xor(v.x, bit);
-    \\    const float p1 = simd_shuffle_xor(v.y, bit);
-    \\    const float p2 = simd_shuffle_xor(v.z, bit);
-    \\    const float p3 = simd_shuffle_xor(v.w, bit);
-    \\    const bool lower = (lane & bit) == 0u;
-    \\    v.x = lower ? v.x + p0 : p0 - v.x;
-    \\    v.y = lower ? v.y + p1 : p1 - v.y;
-    \\    v.z = lower ? v.z + p2 : p2 - v.z;
-    \\    v.w = lower ? v.w + p3 : p3 - v.w;
+    \\  const size_t xb = (size_t)row * (size_t)(IDIM) + base + (size_t)lane * 4u;
+    \\  const size_t yb = (size_t)slot * (size_t)(IDIM) + base + (size_t)lane * 4u;
+    \\  float4 x4;
+    \\  if constexpr (sizeof(x[0]) == 2) {
+    \\    auto x_val = x[0];
+    \\    if constexpr (float(decltype(x_val)(1.00390625f)) == 1.0f) {
+    \\      const ushort4 u = *(const device ushort4 *)((const device ushort *)x + xb);
+    \\      x4 = as_type<float4>(uint4(u) << 16u);
+    \\    } else {
+    \\      x4 = float4(*(const device half4 *)(x + xb));
+    \\    }
+    \\  } else {
+    \\    x4 = float4(*(const device float4 *)(x + xb));
     \\  }
-    \\  float s0 = v.x + v.y;
-    \\  float s1 = v.x - v.y;
-    \\  float s2 = v.z + v.w;
-    \\  float s3 = v.z - v.w;
-    \\  yg[yb + lane] = half((s0 + s2) * sc);
-    \\  yg[yb + lane + 32u] = half((s1 + s3) * sc);
-    \\  yg[yb + lane + 64u] = half((s0 - s2) * sc);
-    \\  yg[yb + lane + 96u] = half((s1 - s3) * sc);
-    \\  v = float4(x0 * shu.x, x1 * shu.y, x2 * shu.z, x3 * shu.w);
+    \\  float4 v = x4 * shg;
+    \\  const float s0 = v.x + v.y, s1 = v.x - v.y, s2 = v.z + v.w, s3 = v.z - v.w;
+    \\  v = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3);
     \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
-    \\    const float p0 = simd_shuffle_xor(v.x, bit);
-    \\    const float p1 = simd_shuffle_xor(v.y, bit);
-    \\    const float p2 = simd_shuffle_xor(v.z, bit);
-    \\    const float p3 = simd_shuffle_xor(v.w, bit);
+    \\    const float4 p = simd_shuffle_xor(v, bit);
     \\    const bool lower = (lane & bit) == 0u;
-    \\    v.x = lower ? v.x + p0 : p0 - v.x;
-    \\    v.y = lower ? v.y + p1 : p1 - v.y;
-    \\    v.z = lower ? v.z + p2 : p2 - v.z;
-    \\    v.w = lower ? v.w + p3 : p3 - v.w;
+    \\    v = lower ? (v + p) : (p - v);
     \\  }
-    \\  s0 = v.x + v.y;
-    \\  s1 = v.x - v.y;
-    \\  s2 = v.z + v.w;
-    \\  s3 = v.z - v.w;
-    \\  yu[yb + lane] = half((s0 + s2) * sc);
-    \\  yu[yb + lane + 32u] = half((s1 + s3) * sc);
-    \\  yu[yb + lane + 64u] = half((s0 - s2) * sc);
-    \\  yu[yb + lane + 96u] = half((s1 - s3) * sc);
+    \\  *(device half4 *)(yg + yb) = half4(v * sc);
+    \\  v = x4 * shu;
+    \\  const float t0 = v.x + v.y, t1 = v.x - v.y, t2 = v.z + v.w, t3 = v.z - v.w;
+    \\  v = float4(t0 + t2, t1 + t3, t0 - t2, t1 - t3);
+    \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
+    \\    const float4 p = simd_shuffle_xor(v, bit);
+    \\    const bool lower = (lane & bit) == 0u;
+    \\    v = lower ? (v + p) : (p - v);
+    \\  }
+    \\  *(device half4 *)(yu + yb) = half4(v * sc);
     \\}
 ;
 
