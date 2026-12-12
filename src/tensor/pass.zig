@@ -1524,6 +1524,7 @@ pub const Scheduler = struct {
             // An op's time starts where the buffer before it ended: a buffer begun early waits there for its fence.
             const from = @max(span[0], self.gpu_last_end);
             self.noteGpuSpan(stats, span, done.phase);
+            if (timeline.dispatchEnabled()) done.cmd.emitDispatchTimeline(span, done.phase);
             if (done.kernels.n > 0 and span[0] > 0 and span[1] >= span[0])
                 profiler.noteKernels(done.kernels, if (span[1] > from) @intFromFloat((span[1] - from) * 1e9) else 0);
             done.cmd.release();
