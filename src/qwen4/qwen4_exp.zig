@@ -2698,7 +2698,7 @@ test "ngram EngramStore integration: scan-resistant RowCache, SUSHI_ENGRAM_THREA
         try testing.expect(opened.row_cache != null);
         const core = opened.pool.?.read_pool.core.?;
         try testing.expectEqual(@as(usize, 0), core.n_workers);
-        try testing.expect(core.pf_thread == null);
+        try testing.expect(core.n_pf_workers == 0);
     }
 
     // 2. Table with 8-row (1-set) scan-resistant RowCache + SUSHI_ENGRAM_THREADS=16 cap.
