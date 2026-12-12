@@ -748,7 +748,22 @@ pub fn reduce(comptime op: Reduce, t: *Tensor, axis_in: c_int, keepdims: bool) E
     p.constant(@as(c_int, @intCast(g.ndim)), 4);
     p.constant(@as(i64, @intCast(t.strides[axis])), 5);
     p.constant(t.shape[axis], 6);
-    core.dispatch(p, g.size, g.groupFor(pipeline));
+    // Threadgroup-parallel fast path (`sushi_ops_red_*`): one threadgroup of `tg_w`
+    // threads per output element, each thread striding the reduced axis. The output
+    // is tiny relative to `count` here (the reduced axis is one element of the grid),
+    // so `g.size.x * tg_w != g.shape[g.ndim - 1]` always holds and the kernel selects
+    // this path. `bool_` never reaches this kernel (`reduceKernel` refuses non-ints).
+    const count: usize = @intCast(t.shape[axis]);
+    const tg_cap = if (pipeline.max_threads > 0) @min(pipeline.max_threads, 1024) else 256;
+    var tg_w: usize = 0;
+    if (count >= 256 and out.size() <= 65536 and tg_cap >= 256) {
+        tg_w = if (count >= 4096 and out.size() <= 64 and tg_cap >= 1024) 1024 else 256;
+    }
+    if (tg_w >= 256) {
+        core.dispatch(p, .{ .x = g.size.x * tg_w, .y = g.size.y, .z = g.size.z }, .{ .x = tg_w, .y = 1, .z = 1 });
+    } else {
+        core.dispatch(p, g.size, g.groupFor(pipeline));
+    }
     if (keepdims) return out;
     const squeezed = try squeeze(out, &.{@intCast(axis)});
     core.release(out);
