@@ -10,6 +10,54 @@ const builtin = @import("builtin");
 
 extern "c" fn clock_gettime_nsec_np(clock_id: c_int) u64;
 extern "c" fn atexit(func: *const fn () callconv(.c) void) c_int;
+extern "c" fn _dyld_get_image_vmaddr_slide(image_index: u32) isize;
+
+// Mach APIs for `phys_footprint` (`TASK_VM_INFO`) and opt-in arm64 CPU frame-pointer sampling.
+const kern_return_t = c_int;
+const mach_port_t = u32;
+extern "c" fn mach_task_self() mach_port_t;
+extern "c" fn mach_thread_self() mach_port_t;
+extern "c" fn task_info(target_task: mach_port_t, flavor: u32, info_out: *anyopaque, count: *u32) kern_return_t;
+extern "c" fn thread_suspend(target_thread: mach_port_t) kern_return_t;
+extern "c" fn thread_resume(target_thread: mach_port_t) kern_return_t;
+extern "c" fn thread_get_state(target_thread: mach_port_t, flavor: c_int, old_state: *anyopaque, count: *u32) kern_return_t;
+extern "c" fn mach_vm_read_overwrite(target_task: mach_port_t, address: u64, size: u64, data: u64, outsize: *u64) kern_return_t;
+
+const TASK_VM_INFO: u32 = 22;
+const TASK_VM_INFO_COUNT: u32 = 88;
+const ARM_THREAD_STATE64: c_int = 6;
+const ARM_THREAD_STATE64_COUNT: u32 = 68;
+
+pub const PassPhase = struct {
+    kind: Kind = .other,
+    active_slots: u16 = 0,
+    total_rows: u16 = 0,
+    verify_rows: u16 = 0,
+
+    pub const Kind = enum(u8) {
+        other = 0,
+        load = 1,
+        prefill = 2,
+        decode = 3,
+        mtp_draft = 4,
+        mtp_verify = 5,
+        decode_verify_mixed = 6,
+        vision = 7,
+
+        pub fn label(self: Kind) []const u8 {
+            return switch (self) {
+                .other => "other",
+                .load => "load",
+                .prefill => "prefill",
+                .decode => "decode",
+                .mtp_draft => "mtp_draft",
+                .mtp_verify => "mtp_verify",
+                .decode_verify_mixed => "decode_verify_mixed",
+                .vision => "vision",
+            };
+        }
+    };
+};
 
 /// macOS `<time.h>` `CLOCK_UPTIME_RAW` (= `mach_absolute_time` in ns, matching Metal `GPUStartTime`).
 const CLOCK_UPTIME_RAW: c_int = 8;
@@ -123,6 +171,7 @@ fn initFromEnv() bool {
 }
 
 fn flushAtExit() callconv(.c) void {
+    stopCpuSampler();
     flush();
 }
 
@@ -190,31 +239,49 @@ pub fn recordGpuPass(start_s: f64, end_s: f64, phase: u8) void {
 
 /// Record a GPU hardware command-buffer pass span plus optional dropped dispatch timestamp count.
 pub fn recordGpuPassWithDropped(start_s: f64, end_s: f64, phase: u8, dropped_dispatches: u32) void {
+    recordGpuPassWithPhase(start_s, end_s, phase, .{}, dropped_dispatches);
+}
+
+/// Record a GPU hardware command-buffer pass span with rich `PassPhase` metadata and dropped dispatch count.
+pub fn recordGpuPassWithPhase(start_s: f64, end_s: f64, phase: u8, pp: PassPhase, dropped_dispatches: u32) void {
     if (!enabled()) return;
     if (!std.math.isFinite(start_s) or !std.math.isFinite(end_s)) return;
     if (start_s <= 0 or end_s <= start_s or end_s >= 1e10) return;
     const ts_ns: u64 = @intFromFloat(start_s * 1e9);
     const dur_ns: u64 = @intFromFloat((end_s - start_s) * 1e9);
-    var line_buf: [320]u8 = undefined;
-    const line = if (dropped_dispatches > 0)
-        std.fmt.bufPrint(
+    var line_buf: [512]u8 = undefined;
+    var pos: usize = 0;
+    appendFmt(
+        &line_buf,
+        &pos,
+        "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"gpu\",\"event\":\"gpu.pass\",\"tid\":\"gpu0\",\"layer\":-1,\"bytes\":0,\"meta\":{{\"phase\":{d}",
+        .{ ts_ns, dur_ns, phase },
+    ) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    if (pp.kind != .other) {
+        appendFmt(
             &line_buf,
-            "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"gpu\",\"event\":\"gpu.pass\",\"tid\":\"gpu0\",\"layer\":-1,\"bytes\":0,\"meta\":{{\"phase\":{d},\"dropped_dispatches\":{d}}}}}\n",
-            .{ ts_ns, dur_ns, phase, dropped_dispatches },
-        ) catch {
-            _ = dropped_records.fetchAdd(1, .monotonic);
-            return;
-        }
-    else
-        std.fmt.bufPrint(
-            &line_buf,
-            "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"gpu\",\"event\":\"gpu.pass\",\"tid\":\"gpu0\",\"layer\":-1,\"bytes\":0,\"meta\":{{\"phase\":{d}}}}}\n",
-            .{ ts_ns, dur_ns, phase },
+            &pos,
+            ",\"req_phase\":\"{s}\",\"active_slots\":{d},\"total_rows\":{d},\"verify_rows\":{d}",
+            .{ pp.kind.label(), pp.active_slots, pp.total_rows, pp.verify_rows },
         ) catch {
             _ = dropped_records.fetchAdd(1, .monotonic);
             return;
         };
-    appendLine(line);
+    }
+    if (dropped_dispatches > 0) {
+        appendFmt(&line_buf, &pos, ",\"dropped_dispatches\":{d}", .{dropped_dispatches}) catch {
+            _ = dropped_records.fetchAdd(1, .monotonic);
+            return;
+        };
+    }
+    appendFmt(&line_buf, &pos, "}}}}\n", .{}) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    appendLine(line_buf[0..pos]);
 }
 
 fn appendJsonEscaped(buf: []u8, pos: *usize, s: []const u8) error{NoSpaceLeft}!void {
@@ -341,14 +408,49 @@ pub fn formatGpuDispatchRef(
     tg: [3]usize,
     groups: bool,
 ) ?[]const u8 {
-    return std.fmt.bufPrint(
+    return formatGpuDispatchRefWithPhase(buf, ts_ns, dur_ns, phase, .{}, pso_id, dag_level, granularity, grid, tg, groups);
+}
+
+/// Format a compact dictionary-referenced `gpu.dispatch` line with rich `PassPhase` metadata.
+pub fn formatGpuDispatchRefWithPhase(
+    buf: []u8,
+    ts_ns: u64,
+    dur_ns: u64,
+    phase: u8,
+    pp: PassPhase,
+    pso_id: u32,
+    dag_level: u32,
+    granularity: u8,
+    grid: [3]usize,
+    tg: [3]usize,
+    groups: bool,
+) ?[]const u8 {
+    var pos: usize = 0;
+    appendFmt(
         buf,
-        "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"gpu\",\"event\":\"gpu.dispatch\",\"tid\":\"gpu0\",\"layer\":-1,\"bytes\":0,\"meta\":{{\"pso_id\":{d},\"phase\":{d},\"dag_level\":{d},\"granularity\":{d},\"grid\":[{d},{d},{d}],\"tg\":[{d},{d},{d}],\"groups\":{}}}}}\n",
+        &pos,
+        "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"gpu\",\"event\":\"gpu.dispatch\",\"tid\":\"gpu0\",\"layer\":-1,\"bytes\":0,\"meta\":{{\"pso_id\":{d},\"phase\":{d},\"dag_level\":{d},\"granularity\":{d},\"grid\":[{d},{d},{d}],\"tg\":[{d},{d},{d}],\"groups\":{}",
         .{ ts_ns, dur_ns, pso_id, phase, dag_level, granularity, grid[0], grid[1], grid[2], tg[0], tg[1], tg[2], groups },
     ) catch {
         _ = dropped_records.fetchAdd(1, .monotonic);
         return null;
     };
+    if (pp.kind != .other) {
+        appendFmt(
+            buf,
+            &pos,
+            ",\"req_phase\":\"{s}\",\"active_slots\":{d},\"total_rows\":{d},\"verify_rows\":{d}",
+            .{ pp.kind.label(), pp.active_slots, pp.total_rows, pp.verify_rows },
+        ) catch {
+            _ = dropped_records.fetchAdd(1, .monotonic);
+            return null;
+        };
+    }
+    appendFmt(buf, &pos, "}}}}\n", .{}) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return null;
+    };
+    return buf[0..pos];
 }
 
 /// Record a single hardware-timed Metal 4 compute dispatch with inline FC and PSO metadata.
@@ -478,6 +580,214 @@ pub fn recordCpuSpan(event: []const u8, dur_ns: u64, layer: i32) void {
     appendLine(line_buf[0..pos]);
 }
 
+/// Record an arbitrary SSD span (`ssd.kvp_read`, `ssd.kvp_write`, `ssd.prefix_read`, etc.).
+pub fn recordSsdSpan(event: []const u8, dur_ns: u64, layer: i32, bytes: u64) void {
+    if (!enabled() or dur_ns == 0) return;
+    const end_ns = nowNs();
+    const ts_ns = if (end_ns >= dur_ns) end_ns - dur_ns else 0;
+    var line_buf: [320]u8 = undefined;
+    var pos: usize = 0;
+    appendFmt(
+        &line_buf,
+        &pos,
+        "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"ssd\",\"event\":\"",
+        .{ ts_ns, dur_ns },
+    ) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    appendJsonEscaped(&line_buf, &pos, event) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    appendFmt(&line_buf, &pos, "\",\"tid\":\"ssd\",\"layer\":{d},\"bytes\":{d}}}\n", .{ layer, bytes }) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    appendLine(line_buf[0..pos]);
+}
+
+/// Query process `phys_footprint` on macOS via Mach `TASK_VM_INFO`.
+pub fn processPhysFootprint() u64 {
+    if (builtin.os.tag != .macos) return 0;
+    const TaskVmInfo = extern struct {
+        virtual_size: u64,
+        region_count: i32,
+        page_size: i32,
+        resident_size: u64,
+        resident_size_peak: u64,
+        device: u64,
+        device_peak: u64,
+        internal: u64,
+        internal_peak: u64,
+        external: u64,
+        external_peak: u64,
+        reusable: u64,
+        reusable_peak: u64,
+        purgeable_volatile_pmap: u64,
+        purgeable_volatile_resident: u64,
+        purgeable_volatile_virtual: u64,
+        compressed: u64,
+        compressed_peak: u64,
+        compressed_lifetime: u64,
+        phys_footprint: u64,
+        _pad: [64]u32,
+    };
+    var info: TaskVmInfo = std.mem.zeroes(TaskVmInfo);
+    var count: u32 = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, &info, &count) != 0) return 0;
+    return info.phys_footprint;
+}
+
+/// Record a memory-subsystem snapshot (`lane: "mem"`, `event: "mem.snapshot"`) with live `phys_footprint`.
+pub fn recordMemSnapshot(tag: []const u8, metal_alloc: u64, ledger_committed: u64, tail_leased: u64, kv_bytes: u64) void {
+    if (!enabled()) return;
+    const ts_ns = nowNs();
+    const phys = processPhysFootprint();
+    var line_buf: [512]u8 = undefined;
+    var pos: usize = 0;
+    appendFmt(
+        &line_buf,
+        &pos,
+        "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":0,\"lane\":\"mem\",\"event\":\"mem.snapshot\",\"tid\":\"mem\",\"layer\":-1,\"bytes\":{d},\"meta\":{{\"tag\":\"",
+        .{ ts_ns, phys },
+    ) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    appendJsonEscaped(&line_buf, &pos, tag) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    appendFmt(
+        &line_buf,
+        &pos,
+        "\",\"phys_footprint\":{d},\"metal_alloc\":{d},\"ledger_committed\":{d},\"tail_leased\":{d},\"kv_bytes\":{d}}}}}\n",
+        .{ phys, metal_alloc, ledger_committed, tail_leased, kv_bytes },
+    ) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    appendLine(line_buf[0..pos]);
+}
+
+// ── Opt-in in-process arm64 Mach CPU stack sampler (`SUSHI_TIMELINE_CPU_SAMPLE_US`) ──
+
+var cpu_sampler_mu: std.c.pthread_mutex_t = .{};
+var cpu_sampler_stop: std.atomic.Value(bool) = .init(false);
+var cpu_sampler_thread: ?std.Thread = null;
+var cpu_sampler_target: mach_port_t = 0;
+var cpu_sampler_interval_us: u64 = 0;
+
+fn parseCpuSampleUs() u64 {
+    const raw = std.c.getenv("SUSHI_TIMELINE_CPU_SAMPLE_US") orelse return 0;
+    const v = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+    if (v.len == 0) return 0;
+    const us = std.fmt.parseInt(u64, v, 10) catch return 0;
+    if (us == 0) return 0;
+    return @max(us, 200); // floor at 200 us to bound sampling overhead
+}
+
+/// Registers the calling inference thread for opt-in `CLOCK_UPTIME_RAW` frame-pointer sampling when
+/// `SUSHI_TIMELINE_TRACE` and `SUSHI_TIMELINE_CPU_SAMPLE_US` are set. Zero cost when unset.
+pub fn registerMainThread() void {
+    if (comptime builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return;
+    if (!enabled()) return;
+    const us = parseCpuSampleUs();
+    if (us == 0) return;
+
+    _ = std.c.pthread_mutex_lock(&cpu_sampler_mu);
+    defer _ = std.c.pthread_mutex_unlock(&cpu_sampler_mu);
+    cpu_sampler_target = mach_thread_self();
+    cpu_sampler_interval_us = us;
+    if (cpu_sampler_thread == null) {
+        cpu_sampler_stop.store(false, .release);
+        cpu_sampler_thread = std.Thread.spawn(.{}, cpuSamplerLoop, .{}) catch null;
+    }
+}
+
+pub fn stopCpuSampler() void {
+    if (comptime builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return;
+    cpu_sampler_stop.store(true, .release);
+    _ = std.c.pthread_mutex_lock(&cpu_sampler_mu);
+    const th = cpu_sampler_thread;
+    cpu_sampler_thread = null;
+    _ = std.c.pthread_mutex_unlock(&cpu_sampler_mu);
+    if (th) |t| t.join();
+}
+
+fn cpuSamplerLoop() void {
+    const ArmThreadState64 = extern struct {
+        x: [29]u64,
+        fp: u64,
+        lr: u64,
+        sp: u64,
+        pc: u64,
+        cpsr: u32,
+        pad: u32,
+    };
+    const task = mach_task_self();
+    const slide_raw = _dyld_get_image_vmaddr_slide(0);
+    const slide: u64 = @bitCast(slide_raw);
+    const interval_ns: u64 = cpu_sampler_interval_us * std.time.ns_per_us;
+    const nap: std.c.timespec = .{
+        .sec = @intCast(interval_ns / std.time.ns_per_s),
+        .nsec = @intCast(interval_ns % std.time.ns_per_s),
+    };
+    var line_buf: [768]u8 = undefined;
+
+    while (!cpu_sampler_stop.load(.acquire)) {
+        _ = std.c.nanosleep(&nap, null);
+        if (cpu_sampler_stop.load(.acquire) or !enabled()) break;
+        const target = cpu_sampler_target;
+        if (target == 0) continue;
+
+        if (thread_suspend(target) != 0) continue;
+        const ts_ns = nowNs();
+        var st: ArmThreadState64 = undefined;
+        var st_count: u32 = ARM_THREAD_STATE64_COUNT;
+        const got_state = thread_get_state(target, ARM_THREAD_STATE64, &st, &st_count) == 0;
+
+        var pcs: [16]u64 = undefined;
+        var n_pcs: usize = 0;
+        if (got_state) {
+            if (st.pc != 0) {
+                pcs[n_pcs] = st.pc;
+                n_pcs += 1;
+            }
+            var fp = st.fp;
+            while (n_pcs < pcs.len and fp >= 0x1000 and (fp & 7) == 0) {
+                var frame: [2]u64 = .{ 0, 0 };
+                var out_sz: u64 = 0;
+                if (mach_vm_read_overwrite(task, fp, @sizeOf([2]u64), @intFromPtr(&frame), &out_sz) != 0 or out_sz != @sizeOf([2]u64)) break;
+                const next_fp = frame[0];
+                const ret_pc = frame[1] & 0x0000_FFFF_FFFF_FFFF; // strip PAC bits on arm64e
+                if (ret_pc == 0) break;
+                pcs[n_pcs] = ret_pc;
+                n_pcs += 1;
+                if (next_fp <= fp) break;
+                fp = next_fp;
+            }
+        }
+        _ = thread_resume(target);
+
+        if (n_pcs == 0) continue;
+        var pos: usize = 0;
+        appendFmt(
+            &line_buf,
+            &pos,
+            "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":0,\"lane\":\"cpu\",\"event\":\"cpu.stack\",\"tid\":\"main\",\"layer\":-1,\"bytes\":0,\"meta\":{{\"slide\":{d},\"pcs\":[",
+            .{ ts_ns, slide },
+        ) catch continue;
+        for (pcs[0..n_pcs], 0..) |pc, i| {
+            if (i > 0) appendFmt(&line_buf, &pos, ",", .{}) catch break;
+            appendFmt(&line_buf, &pos, "{d}", .{pc}) catch break;
+        }
+        appendFmt(&line_buf, &pos, "]}}}}\n", .{}) catch continue;
+        appendLine(line_buf[0..pos]);
+    }
+}
+
 /// Test-only helper to direct timeline output to an explicit file path and reset cleanly.
 pub fn openPathForTest(path_z: [*:0]const u8) !void {
     _ = std.c.pthread_mutex_lock(&mu);
@@ -533,7 +843,9 @@ test "timeline_trace emits valid sushi.timeline.v1 JSONL across gpu, cpu, and ss
     defer closeForTest();
 
     recordGpuPass(10.0, 10.004, 1);
-    recordGpuPassWithDropped(10.005, 10.008, 1, 3);
+    recordGpuPassWithPhase(10.005, 10.008, 1, .{ .kind = .decode_verify_mixed, .active_slots = 4, .total_rows = 12, .verify_rows = 9 }, 3);
+    recordMemSnapshot("prefill_done", 4096, 8192, 1024, 2048);
+    recordSsdSpan("ssd.kvp_read", 900_000, 7, 262144);
     recordGpuPass(std.math.nan(f64), 10.005, 1);
     recordGpuPass(10.0, std.math.inf(f64), 1);
     recordGpuPass(10.0, 1e12, 1);
@@ -570,9 +882,13 @@ test "timeline_trace emits valid sushi.timeline.v1 JSONL across gpu, cpu, and ss
         try t.expect(parsed.value.object.get("event") != null);
         lines += 1;
     }
-    try t.expectEqual(@as(usize, 9), lines);
+    try t.expectEqual(@as(usize, 11), lines);
     try t.expect(std.mem.indexOf(u8, data, "\"event\":\"gpu.pass\"") != null);
+    try t.expect(std.mem.indexOf(u8, data, "\"req_phase\":\"decode_verify_mixed\"") != null);
+    try t.expect(std.mem.indexOf(u8, data, "\"active_slots\":4") != null);
     try t.expect(std.mem.indexOf(u8, data, "\"dropped_dispatches\":3") != null);
+    try t.expect(std.mem.indexOf(u8, data, "\"event\":\"mem.snapshot\"") != null);
+    try t.expect(std.mem.indexOf(u8, data, "\"event\":\"ssd.kvp_read\"") != null);
     try t.expect(std.mem.indexOf(u8, data, "\"event\":\"gpu.pso_def\"") != null);
     try t.expect(std.mem.indexOf(u8, data, "\"pso_id\":7") != null);
     try t.expect(std.mem.indexOf(u8, data, "\"dag_level\":3") != null);

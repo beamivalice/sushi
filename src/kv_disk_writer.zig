@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const log = @import("log.zig");
+const timeline = @import("timeline_trace.zig");
 const io_util = @import("io_util.zig");
 const write_stats = @import("disk_write_stats.zig");
 
@@ -865,12 +866,23 @@ pub const Writer = struct {
     fn landOp(self: *Writer, op: QueuedOp, finish: bool) !u64 {
         // Hashing and the pack write run outside `land_mutex`: a synchronous mutation of the inference thread waits
         // only for the placing and the journal record.
+        const tl_on = timeline.enabled();
+        const t_hash = if (tl_on) timeline.nowNs() else 0;
         try op.sink.hashBlocks(op.sink.ctx, op.ticket);
+        if (tl_on) {
+            const now = timeline.nowNs();
+            if (now > t_hash) timeline.recordCpuSpan("cpu.kvp_hash", now - t_hash, -1);
+        }
         self.land_mutex.lockUncancelable(self.io);
         const appended = op.sink.appendBlocks(op.sink.ctx, op.ticket);
         self.land_mutex.unlock(self.io);
         const pack = try appended;
+        const t_fill = if (tl_on) timeline.nowNs() else 0;
         try op.sink.fillBlocks(op.sink.ctx, op.ticket);
+        if (tl_on) {
+            const now = timeline.nowNs();
+            if (now > t_fill) timeline.recordSsdSpan("ssd.kvp_write", now - t_fill, -1, pack);
+        }
         if (!finish) return pack;
         self.land_mutex.lockUncancelable(self.io);
         defer self.land_mutex.unlock(self.io);

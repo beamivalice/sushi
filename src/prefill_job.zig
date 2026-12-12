@@ -9,6 +9,8 @@ const trunk = @import("trunk.zig");
 const tokenizer_mod = @import("text/tokenizer.zig");
 const model_mod = @import("model.zig");
 const log = @import("log.zig");
+const metal = @import("metal.zig");
+const timeline = @import("timeline_trace.zig");
 const io_util = @import("io_util.zig");
 const mtp_mod = @import("mtp.zig");
 const depth_bounds = @import("mtp_depth_bounds.zig");
@@ -884,6 +886,13 @@ pub const PrefillJob = struct {
             for (self.dfl_out_buf) |a| _ = mlx.mlx_array_free(a);
         };
         // No row of a chunk before the tail is sampled: MLX never evaluates its logits, an eager engine would.
+        timeline.registerMainThread();
+        const prev_pp = mlx.engine.setPassPhase(.{
+            .kind = .prefill,
+            .active_slots = 1,
+            .total_rows = @intCast(@min(chunk_len, std.math.maxInt(u16))),
+        });
+        defer _ = mlx.engine.setPassPhase(prev_pp);
         ctx.skip_lm_head = true;
         defer ctx.skip_lm_head = false;
         const chunk_logits = if (self.mtp_active) blk: {
@@ -1159,6 +1168,11 @@ pub const PrefillJob = struct {
         };
         // When packed prefill already ran the tail span, `forwardWithCaptureAll`/`forwardWithCapture`
         // set `ctx.capture_hidden`/`ctx.capture_hidden_all` and `forwardWith` reads them from `ctx.prefilled`.
+        timeline.registerMainThread();
+        const tail_rows: u16 = @intCast(@min(self.prompt_ids.len -| self.final_start, std.math.maxInt(u16)));
+        const prev_tail_pp = mlx.engine.setPassPhase(.{ .kind = .prefill, .active_slots = 1, .total_rows = tail_rows });
+        defer _ = mlx.engine.setPassPhase(prev_tail_pp);
+        defer timeline.recordMemSnapshot("prefill_done", metal.allocatedBytes(), 0, 0, 0);
         const raw_logits = if (tail_mtp_capture) blk: {
             has_captured_hidden = true;
             break :blk try xfm.forwardWithCaptureAll(ctx, last_input, &captured_hidden, &tail_hidden_all);

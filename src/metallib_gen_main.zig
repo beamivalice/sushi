@@ -656,6 +656,106 @@ fn emitOneUnit(io: std.Io, gpa: std.mem.Allocator, item: WorkItem) !void {
     return error.UnknownUnit;
 }
 
+fn emitSingleKernelFile(io: std.Io, gpa: std.mem.Allocator, host_name: []const u8, out_path: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cwd = std.Io.Dir.cwd();
+
+    // 1) Try custom/EXL3/shared/arch kernel specs first (fast 4-15 KB single-instantiation slice).
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    if (try catalog.emitSingleKernel(&buf, a, host_name)) {
+        try cwd.writeFile(io, .{ .sub_path = out_path, .data = buf.items });
+        return;
+    }
+
+    // 2) Try ops kernels (`spec.visitOps`) by matching `fn_name`.
+    const OpMatch = struct {
+        a: std.mem.Allocator,
+        want: []const u8,
+        out: std.ArrayList(u8) = .empty,
+        found: bool = false,
+
+        fn onOp(self: *@This(), unit: OpsUnit, fn_name: []const u8, op: OpKernel) !void {
+            if (self.found) return;
+            if (!std.mem.eql(u8, fn_name, self.want)) return;
+            var single_ops = try OpsBuffers.init(self.a);
+            defer single_ops.deinit();
+            try emitOpKernel(&single_ops, unit, fn_name, op);
+            try self.out.appendSlice(self.a, single_ops.opsBuf(unit).items);
+            self.found = true;
+        }
+    };
+    var matcher: OpMatch = .{ .a = a, .want = host_name };
+    try spec.visitOps(&matcher, OpMatch.onOp);
+    if (matcher.found) {
+        try cwd.writeFile(io, .{ .sub_path = out_path, .data = matcher.out.items });
+        return;
+    }
+    std.debug.print("gen-metallib: kernel not found: {s}\n", .{host_name});
+    return error.KernelNotFound;
+}
+
+fn emitManifestFile(io: std.Io, gpa: std.mem.Allocator, out_path: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cwd = std.Io.Dir.cwd();
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    try out.appendSlice(a,
+        \\{
+        \\  "version": 1,
+        \\  "gen_metallib": "../bin/gen-metallib",
+        \\  "metallib": "sushi.metallib",
+        \\  "custom_flags": ["-x", "metal", "-fmetal-math-mode=safe", "-mmacosx-version-min=26.2"],
+        \\  "stock_flags": ["-x", "metal", "-fno-fast-math", "-mmacosx-version-min=26.2", "-Ilib/mlx-src"],
+        \\  "stock_units": [
+        \\    "src/tensor/metallib/quantized.metal",
+        \\    "src/tensor/metallib/quantized_nax.metal",
+        \\    "src/tensor/metallib/steel_gemm_splitk.metal",
+        \\    "src/tensor/metallib/steel_gemm_fused_nax.metal",
+        \\    "src/tensor/metallib/steel_gemm_fused.metal",
+        \\    "src/tensor/metallib/steel_gemm_splitk_nax.metal",
+        \\    "src/tensor/metallib/fp_quantized_nax.metal",
+        \\    "src/tensor/metallib/fp_quantized.metal",
+        \\    "src/tensor/metallib/sort.metal",
+        \\    "src/tensor/metallib/gemv.metal",
+        \\    "src/tensor/metallib/steel_attention_nax.metal",
+        \\    "src/tensor/metallib/stock_small_a.metal",
+        \\    "src/tensor/metallib/sdpa_vector.metal",
+        \\    "src/tensor/metallib/reduce.metal",
+        \\    "src/tensor/metallib/stock_small_b.metal",
+        \\    "src/tensor/metallib/rdma_coherent.metal"
+        \\  ],
+        \\  "generated_kernels": [
+        \\
+    );
+
+    const Collector = struct {
+        out: *std.ArrayList(u8),
+        a: std.mem.Allocator,
+        first: bool = true,
+
+        fn addName(self: *@This(), name: []const u8) !void {
+            if (!self.first) try self.out.appendSlice(self.a, ",\n");
+            self.first = false;
+            try self.out.print(self.a, "    \"{s}\"", .{name});
+        }
+
+        fn onOp(self: *@This(), _: OpsUnit, fn_name: []const u8, _: OpKernel) !void {
+            try self.addName(fn_name);
+        }
+    };
+    var col: Collector = .{ .out = &out, .a = a };
+    try spec.visitOps(&col, Collector.onOp);
+    try catalog.visitAll(&col, Collector.addName);
+    try out.appendSlice(a, "\n  ]\n}\n");
+    try cwd.writeFile(io, .{ .sub_path = out_path, .data = out.items });
+}
+
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     var arena = std.heap.ArenaAllocator.init(init.gpa);
@@ -666,9 +766,20 @@ pub fn main(init: std.process.Init) !void {
     _ = args.next();
 
     var items: std.ArrayList(WorkItem) = .empty;
-    while (args.next()) |unit_name| {
+    while (args.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--single-kernel")) {
+            const host_name = args.next() orelse return error.MissingKernelName;
+            const out_path = args.next() orelse return error.MissingOutPath;
+            try emitSingleKernelFile(io, init.gpa, host_name, out_path);
+            return;
+        }
+        if (std.mem.eql(u8, arg, "--manifest")) {
+            const out_path = args.next() orelse return error.MissingOutPath;
+            try emitManifestFile(io, init.gpa, out_path);
+            return;
+        }
         const out_path = args.next() orelse return error.MissingOutPath;
-        try items.append(a, .{ .unit_name = unit_name, .out_path = out_path });
+        try items.append(a, .{ .unit_name = arg, .out_path = out_path });
     }
     if (items.items.len <= 1) {
         for (items.items) |it| try emitOneUnit(io, init.gpa, it);

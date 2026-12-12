@@ -2512,6 +2512,10 @@ pub const Committed = struct {
     /// `MTLDevice.sampleTimestamps:gpuTimestamp:` calibration (or back-anchors to `span[1]`) so queued CBs
     /// waiting on fences never shift backward onto prior CBs. Call after GPU completion and before `release()`.
     pub fn emitDispatchTimeline(c: Committed, span: [2]f64, phase: u8) void {
+        c.emitDispatchTimelineWithPhase(span, phase, .{});
+    }
+
+    pub fn emitDispatchTimelineWithPhase(c: Committed, span: [2]f64, phase: u8, pass_phase: timeline.PassPhase) void {
         const slot = c.m4 orelse return;
         if (slot.timed_out or slot.dispatches.items.len == 0) return;
         if (!std.math.isFinite(span[0]) or !std.math.isFinite(span[1]) or span[0] <= 0 or span[1] < span[0] or span[1] >= 1e10) return;
@@ -2543,8 +2547,8 @@ pub const Committed = struct {
 
         const alloc = std.heap.c_allocator;
         slot.dispatch_batch_buf.clearRetainingCapacity();
-        slot.dispatch_batch_buf.ensureUnusedCapacity(alloc, slot.dispatches.items.len * 224) catch {};
-        var line_buf: [320]u8 = undefined;
+        slot.dispatch_batch_buf.ensureUnusedCapacity(alloc, slot.dispatches.items.len * 256) catch {};
+        var line_buf: [448]u8 = undefined;
 
         for (slot.dispatches.items) |rec| {
             const ci = rec.ts_idx / m4_counter_heap_chunk;
@@ -2564,11 +2568,12 @@ pub const Committed = struct {
                 break :blk if (raw_ns > 0) @intCast(raw_ns) else pass_end_ns -| dur_ns;
             } else pass_end_ns -| dur_ns;
 
-            if (timeline.formatGpuDispatchRef(
+            if (timeline.formatGpuDispatchRefWithPhase(
                 &line_buf,
                 ts_ns,
                 dur_ns,
                 phase,
+                pass_phase,
                 rec.pso_id,
                 rec.dag_level,
                 slot.ts_gran,

@@ -139,10 +139,14 @@ pub fn build(b: *std.Build) void {
 
     const sushi_metallibs = metallib.addSushiMetallib(b, target, archs, folders);
     const install_metallib = b.addInstallFileWithDir(sushi_metallibs.ship, .lib, "sushi.metallib");
+    const install_manifest = b.addInstallFileWithDir(sushi_metallibs.manifest, .lib, "sushi.metallib.manifest.json");
     const install_ubench_metallib = b.addInstallFileWithDir(sushi_metallibs.with_tests, .lib, "sushi-ubench.metallib");
     b.getInstallStep().dependOn(&install_metallib.step);
+    b.getInstallStep().dependOn(&install_manifest.step);
+    b.installArtifact(sushi_metallibs.gen_exe);
     const metallib_step = b.step("sushi-metallib", "Compile and install zig-out/lib/sushi.metallib");
     metallib_step.dependOn(&install_metallib.step);
+    metallib_step.dependOn(&install_manifest.step);
 
     b.installArtifact(exe);
     b.installArtifact(addSushibar(b, target, optimize, strip, macos_sdk_frameworks));

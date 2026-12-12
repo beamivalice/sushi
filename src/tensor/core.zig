@@ -19,6 +19,7 @@ const mlx = @import("../mlx.zig");
 const plan = @import("plan/plan_api.zig");
 const matmul = @import("matmul.zig");
 const storage = @import("storage.zig");
+const timeline = @import("../timeline_trace.zig");
 const pass_mod = @import("pass.zig");
 const pool_mod = @import("pool.zig");
 const arena_mod = @import("arena.zig");
@@ -153,6 +154,8 @@ pub var pool_refusals: u64 = 0;
 
 /// What the host is building, set by the model: a pause is charged to the phase of the pass that ends it.
 pub var phase: u8 = 0;
+/// Rich per-pass serving phase + batch shape metadata threaded into `SUSHI_TIMELINE_TRACE`.
+pub var pass_phase: timeline.PassPhase = .{};
 
 pub var rdma_cb_stride: u32 = 1;
 pub var use_input_coherent: bool = false;
@@ -221,6 +224,7 @@ fn execEnv(s: *State) pass_mod.ExecEnv {
         .narrow_mode = plan.session.mode == .narrow,
         .pass_bounds = execution_pass_bounds,
         .phase = phase,
+        .pass_phase = pass_phase,
         .rdma_cfg = rdma_sync,
         .use_input_coherent = use_input_coherent,
         .rdma_cb_stride = rdma_cb_stride,
@@ -947,6 +951,7 @@ pub const SavedExecution = struct {
     refused_wide: ?WideRefusal,
     refused_why: ?[]const u8,
     phase: u8,
+    pass_phase: timeline.PassPhase,
     wide_phase: u32,
     exact_f32: bool,
 };
@@ -1007,6 +1012,7 @@ pub fn suspendExecution() Error!SavedExecution {
         .refused_wide = refused_wide,
         .refused_why = refused_why,
         .phase = phase,
+        .pass_phase = pass_phase,
         .wide_phase = s.pool.wide,
         .exact_f32 = matmul.swapExactF32(false),
     };
@@ -1034,6 +1040,7 @@ pub fn resumeExecution(saved: SavedExecution) void {
     refused_wide = saved.refused_wide;
     refused_why = saved.refused_why;
     phase = saved.phase;
+    pass_phase = saved.pass_phase;
     s.pool.wide = saved.wide_phase;
     _ = matmul.swapExactF32(saved.exact_f32);
 }
