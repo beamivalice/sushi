@@ -970,11 +970,12 @@ pub fn qsaGatherGroups(q_len: c_int, paired: bool) c_int {
     return if (paired) @divTrunc(q_len + 1, 2) else q_len;
 }
 
-/// Threadgroup memory of the NAX gather: the two exchange halves, and the pair's union buffers.
+/// Threadgroup memory of the NAX gather: PAIR=0 stages both exchange halves (4,096 B),
+/// while PAIR=1 keeps one exchange half (2,048 B) plus the union buffers to stay under 8,192 B.
 pub fn qsaNaxTgBytes(paired: bool) usize {
-    const xchg: usize = 2 * 8 * 32 * 4;
-    if (!paired) return xchg;
-    return xchg + @sizeOf(u32) * (2 * QSA_NAX_PAIR_UNI_CAP + 2) + @sizeOf(u16) * (QSA_NAX_PAIR_UNI_CAP + 2) + 2 * @sizeOf(i32);
+    const xchg_one: usize = 2 * 8 * 32 * 4;
+    if (!paired) return 2 * xchg_one;
+    return xchg_one + @sizeOf(u32) * (2 * QSA_NAX_PAIR_UNI_CAP + 2) + @sizeOf(u16) * (QSA_NAX_PAIR_UNI_CAP + 2) + 2 * @sizeOf(i32);
 }
 
 fn qsaGatherProbeDispatch(
@@ -1916,7 +1917,7 @@ test "qsaNaxPaired/qsaGatherGroups/qsaNaxTgBytes: a tile pairs two queries only 
     try std.testing.expectEqual(@as(c_int, 21), qsaGatherGroups(41, true));
     try std.testing.expectEqual(@as(c_int, 20), qsaGatherGroups(40, true));
     try std.testing.expectEqual(@as(c_int, 41), qsaGatherGroups(41, false));
-    try std.testing.expectEqual(@as(usize, 2 * 8 * 32 * 4), qsaNaxTgBytes(false));
+    try std.testing.expectEqual(@as(usize, 2 * 2 * 8 * 32 * 4), qsaNaxTgBytes(false));
     try std.testing.expect(qsaNaxTgBytes(true) > qsaNaxTgBytes(false));
     try std.testing.expect(qsaNaxTgBytes(true) < 32 * 1024);
 }

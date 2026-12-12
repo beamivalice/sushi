@@ -235,7 +235,7 @@ pub const ROWS_HEAD: []const u8 =
     \\constexpr uint KT = uint(IDIM) / uint(NSPLIT) / TILE;
     \\constexpr uint CT = uint(CHUNK) / TILE;
     \\constexpr uint PREP_F = uint(ROWS) * uint(CHUNK) / 2u;
-    \\threadgroup float tgm[PREP_F > PART_F ? PREP_F : PART_F];
+    \\alignas(16) threadgroup float tgm[PREP_F > PART_F ? PREP_F : PART_F];
     \\threadgroup half *prep = (threadgroup half *)tgm;
     \\const uint ot0 = uint(threadgroup_position_in_grid.x) * TGT;
     \\const uint split = uint(threadgroup_position_in_grid.y);

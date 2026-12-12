@@ -541,7 +541,7 @@ fn aliasFoldTrellisBodies(
     const tr_out = try common.replaceOnceAlloc(
         a,
         tr_fc_in,
-        "threadgroup float tgm[PREP_F > PART_F ? PREP_F : PART_F];",
+        "alignas(16) threadgroup float tgm[PREP_F > PART_F ? PREP_F : PART_F];",
         "threadgroup float *tgm = (threadgroup float *)fz_tg_slab;",
     );
     return .{ .a_body = a_out, .tr_fc = tr_out };
