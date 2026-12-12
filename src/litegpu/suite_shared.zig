@@ -129,7 +129,7 @@ fn testOpsBinSameVec4F32(ctx: *Context) !void {
             .{ .index = spec.fc_bool_base + 0, .value = false },
             .{ .index = spec.fc_bool_base + 1, .value = false },
         },
-        &.{.{ .index = spec.fc_op, .value = @intFromEnum(spec.BinSameOp.add) }},
+        &.{.{ .index = spec.fc_op, .value = @backingInt(spec.BinSameOp.add) }},
     );
     defer pipe_add.release();
 
@@ -167,7 +167,7 @@ fn testOpsBinSameVec4F32(ctx: *Context) !void {
             .{ .index = spec.fc_bool_base + 0, .value = false },
             .{ .index = spec.fc_bool_base + 1, .value = true },
         },
-        &.{.{ .index = spec.fc_op, .value = @intFromEnum(spec.BinSameOp.multiply) }},
+        &.{.{ .index = spec.fc_op, .value = @backingInt(spec.BinSameOp.multiply) }},
     );
     defer pipe_mul_s.release();
 
@@ -204,7 +204,7 @@ fn testOpsCopyIntoVec4Bf16(ctx: *Context) !void {
     const pipe = try ctx.pipelineOp(
         "sushi_ops_copy_into_bf16",
         &.{},
-        &.{.{ .index = spec.fc_op, .value = @intFromEnum(spec.Dtype.bfloat16) }},
+        &.{.{ .index = spec.fc_op, .value = @backingInt(spec.Dtype.bfloat16) }},
     );
     defer pipe.release();
 
@@ -1266,6 +1266,8 @@ pub const cases = [_]h.TestCase{
     .{ .suite = "shared", .name = "shared/exl3_rows_nax_8_4_2", .run = testExl3RowsNax8_4_2 },
     .{ .suite = "shared", .name = "shared/exl3_dense_i8_gemm_fused_bf16", .run = testExl3DenseI8GemmFusedBf16 },
     .{ .suite = "shared", .name = "shared/sampler_draw_f32", .run = testSamplerDrawF32 },
+    .{ .suite = "shared", .name = "shared/sampler_reject_f32", .run = testSamplerRejectF32 },
+    .{ .suite = "shared", .name = "shared/exl3_k4_gemm_bn64", .run = testExl3K4GemmBn64 },
 };
 
 pub const suite: h.SuiteSpec = .{
@@ -1388,6 +1390,7 @@ fn testSamplerDrawF32(ctx: *Context) !void {
         .{ .temp = 0.7, .top_p = 1.0, .top_k = 0, .min_p = 0, .label = "seeded temp 0.7" },
         .{ .temp = 1.0, .top_p = 1.0, .top_k = 1, .min_p = 0, .label = "greedy top_k=1" },
         .{ .temp = 1.0, .top_p = 1.0, .top_k = 40, .min_p = 0, .label = "seeded top-k 40" },
+        .{ .temp = 1.0, .top_p = 1.0, .top_k = 128, .min_p = 0, .label = "seeded top-k 128 do_k !do_p" },
         .{ .temp = 1.0, .top_p = 0.95, .top_k = 0, .min_p = 0, .label = "seeded top-p 0.95" },
         .{ .temp = 1.0, .top_p = 0.5, .top_k = 0, .min_p = 0, .label = "seeded top-p 0.5" },
         .{ .temp = 1.0, .top_p = 1.0, .top_k = 0, .min_p = 0.05, .label = "seeded min-p 0.05" },
@@ -1451,13 +1454,355 @@ fn testSamplerDrawF32(ctx: *Context) !void {
             if (want.margin < 1e-5 or want.gap < 1e-4) continue;
             checked += 1;
             if (got[r] != want.id) {
-ctx.setFail("sampler_draw_f32 {s} row {d}: got {d} want {d} route={d} top1={d} (margin={e} gap={d})", .{ c.label, r, got[r], want.id, broute.payloadConstAs(u32)[r], order[0], want.margin, want.gap });
+                ctx.setFail("sampler_draw_f32 {s} row {d}: got {d} want {d} route={d} top1={d} (margin={e} gap={d})", .{ c.label, r, got[r], want.id, broute.payloadConstAs(u32)[r], order[0], want.margin, want.gap });
                 return error.NumericMismatch;
             }
         }
         if (checked < 3) {
             ctx.setFail("sampler_draw_f32 {s}: too few checked rows ({d}/5)", .{ c.label, checked });
             return error.TooFewChecked;
+        }
+    }
+}
+
+// ── Test 14: sushi_exl3_k4_gemm_nax_i8_tm_bn64 (cT0 lower 16 cols + cT1 upper 16 cols) ──
+// BM=64/BN=64 pair-major INT8 NAX window GEMM: one 64-wide threadgroup over ODIM=64,
+// validating BOTH 32-col halves against a tiny host reference (any accumulator/store
+// mismatch between cT0/cT1 shows up here in <10 ms instead of only in MLX GPU tests).
+fn testExl3K4GemmBn64(ctx: *Context) !void {
+    const a = ctx.alloc();
+    const IDIM: usize = 128;
+    const ODIM: usize = 64;
+    const NHW: usize = 64;
+    const ROWS: usize = 4;
+    const E: usize = 1;
+    const rate: exl3_fmt.Rate = .{ .n = NHW };
+    const dec: exl3_fmt.Decode = .{ .codebook = .mcg, .window = .w16 };
+    const wscale = exl3_fmt.int8WeightScale(dec, rate) orelse return error.InvalidScale;
+    const IT = IDIM / 16;
+    const OT = ODIM / 16;
+    const e_hw = IT * OT * NHW;
+
+    var rng = math.Rng.init(0x54A0_0014);
+    const trellis_pm = try a.alloc(u16, E * e_hw);
+    fillRandomTrellis(&rng, trellis_pm);
+    // Kernel reads pair-major; host reconstructInner reads pack order. Un-permute.
+    const trellis_pack = try a.alloc(u16, E * e_hw);
+    for (0..E) |e| {
+        for (0..IT) |tk| {
+            for (0..OT) |ot| {
+                const pm_idx = ((((ot >> 1) * IT) + tk) << 1) + (ot & 1);
+                const pk_idx = tk * OT + ot;
+                @memcpy(trellis_pack[(e * IT * OT + pk_idx) * NHW ..][0..NHW], trellis_pm[(e * IT * OT + pm_idx) * NHW ..][0..NHW]);
+            }
+        }
+    }
+    const w_inner = try a.alloc(u16, IDIM * ODIM);
+    exl3_fmt.reconstructInner(trellis_pack, IDIM, ODIM, rate, dec, w_inner);
+    const inv_sw_h: f16 = @bitCast(wscale.inv_sw_h_bits);
+    const w_i8 = try a.alloc(i8, IDIM * ODIM);
+    for (w_inner, 0..) |wb, idx| {
+        const wf: f16 = @bitCast(wb);
+        const qh: f16 = @mulAdd(f16, wf, inv_sw_h, @as(f16, 1536.0));
+        w_i8[idx] = @bitCast(@as(u8, @truncate(@as(u16, @bitCast(qh)))));
+    }
+
+    const x_i8 = try a.alloc(i8, ROWS * IDIM);
+    const xs = try a.alloc(f32, ROWS * (IDIM / 128));
+    for (x_i8) |*v| v.* = rng.nextI8(60);
+    for (xs) |*v| v.* = 0.005 + @abs(rng.nextF32(0.01));
+    const eids = [4]u32{ 0, 0, 0, 0 };
+    const wstarts = [_]u32{0};
+    const wnlive = [_]u32{ROWS};
+
+    const res = try ctx.resolveCatalog(
+        "sushi_exl3_k4_gemm_nax_i8_tm_bn64_mcg",
+        &.{
+            .{ .name = "x", .dtype = .int8 },
+            .{ .name = "xs", .dtype = .float32 },
+            .{ .name = "trellis", .dtype = .uint16 },
+            .{ .name = "eids", .dtype = .uint32 },
+            .{ .name = "wstarts", .dtype = .uint32 },
+            .{ .name = "wnlive", .dtype = .uint32 },
+        },
+        &.{.float16},
+        &.{
+            .{ .name = "NHW", .value = .{ .int = @intCast(NHW) } },
+            .{ .name = "IDIM", .value = .{ .int = @intCast(IDIM) } },
+            .{ .name = "ODIM", .value = .{ .int = @intCast(ODIM) } },
+            .{ .name = "WIN", .value = .{ .int = 64 } },
+            .{ .name = "INV_SW_H", .value = .{ .int = @intCast(wscale.inv_sw_h_bits) } },
+            .{ .name = "IT_STRIDE", .value = .{ .int = 0 } },
+            .{ .name = "OT_STRIDE", .value = .{ .int = 0 } },
+            .{ .name = "IT_LO", .value = .{ .int = 0 } },
+            .{ .name = "OT_LO", .value = .{ .int = 0 } },
+        },
+    );
+    const pipe = try ctx.pipelineFromResolved(&res);
+    defer pipe.release();
+
+    const bx = try ctx.allocInputSlice(i8, x_i8);
+    defer bx.release();
+    const bxs = try ctx.allocInputSlice(f32, xs);
+    defer bxs.release();
+    const bt = try ctx.allocInputSlice(u16, trellis_pm);
+    defer bt.release();
+    const beids = try ctx.allocInputSlice(u32, &eids);
+    defer beids.release();
+    const bws = try ctx.allocInputSlice(u32, &wstarts);
+    defer bws.release();
+    const bwl = try ctx.allocInputSlice(u32, &wnlive);
+    defer bwl.release();
+    const by = try ctx.allocOutput(ROWS * ODIM * @sizeOf(u16));
+    defer by.release();
+
+    const x_shape = [_]i32{ @intCast(ROWS), @intCast(IDIM) };
+    const pass = ctx.dev.begin();
+    pass.pipeline(pipe);
+    Context.bindBuffer(pass, bx, 0);
+    pass.bytes(std.mem.sliceAsBytes(&x_shape), 1);
+    Context.bindBuffer(pass, bxs, 2);
+    Context.bindBuffer(pass, bt, 3);
+    Context.bindBuffer(pass, beids, 4);
+    Context.bindBuffer(pass, bws, 5);
+    Context.bindBuffer(pass, bwl, 6);
+    Context.bindBuffer(pass, by, 7);
+    // One BN=64 column TG (grid.x selects the 64-col block), one window (grid.y).
+    pass.dispatchGroups(.{ .x = ODIM / 64, .y = 1, .z = 1 }, .{ .x = 128, .y = 1, .z = 1 });
+    _ = try ctx.commitAndVerify(pass, &.{ bx, bxs, bt, beids, bws, bwl, by });
+
+    // Host reference: i8*i8 -> i32, * xs * sw_f32 -> f16. Compares ALL 64 cols, so a
+    // cT0(acc0..15)/cT1(acc16..31) store swap or drop fails here.
+    const ref = try a.alloc(f32, ROWS * ODIM);
+    for (0..ROWS) |r| {
+        for (0..ODIM) |o| {
+            var acc: i32 = 0;
+            for (0..IDIM) |k| acc += @as(i32, x_i8[r * IDIM + k]) * @as(i32, w_i8[k * ODIM + o]);
+            ref[r * ODIM + o] = math.roundF16(@as(f32, @floatFromInt(acc)) * xs[r] * wscale.sw_f32);
+        }
+    }
+    try ctx.expectStats(math.compareF16Bits(by.payloadConstAs(u16), ref, 5e-2, 2e-2), "k4_gemm_nax_i8_tm_bn64 vs ref (cT0+cT1)");
+}
+
+// ── Test 13: sushi_sampler_reject_f32 (V=4096 > 32, route=1 & route=2, exact adjudication) ──
+// Host truth mirrors REJECT_SOURCE's arithmetic: filter (top-k/top-p/min-p with bit-exact
+// floatKey ordering), then u*q(d) <= p(d) accept test, then Gumbel-max residual via
+// log(w)+gumbel (fallback log(p)+gumbel). Keys are constructed so the residual winner is
+// id 1 by a wide margin under every case (verified below against this reference).
+
+fn sdUnif(k0: u32, k1: u32) f32 {
+    const hv = sdMix(sdMix(k0) +% k1);
+    return (@as(f32, @floatFromInt(hv >> 9)) + 0.5) * 1.1920928955078125e-7;
+}
+fn sdLog(x: f32) f32 {
+    return @log(x);
+}
+fn sdFilteredProbs(row: []const f32, temp: f32, top_p: f32, top_k: u32, min_p: f32, order: []u32, probs: []f32) struct { m: f32, kept: usize } {
+    const inv_t: f32 = 1.0 / temp;
+    for (order, 0..) |*o, i| o.* = @intCast(i);
+    const Ctx = struct {
+        row: []const f32,
+        inv_t: f32,
+        fn before(self: @This(), a: u32, b: u32) bool {
+            const ka = sdFloatKey(sdVal(self.row[a], self.inv_t));
+            const kb = sdFloatKey(sdVal(self.row[b], self.inv_t));
+            return ka > kb or (ka == kb and a < b);
+        }
+    };
+    const ctx = Ctx{ .row = row, .inv_t = inv_t };
+    std.mem.sort(u32, order, ctx, Ctx.before);
+    var kept: usize = if (top_k > 0 and top_k < row.len) top_k else row.len;
+    const m = sdVal(row[order[0]], inv_t);
+    if (top_p < 1.0 and m > -std.math.inf(f32)) {
+        var z: f64 = 0;
+        for (order[0..kept]) |i| z += @exp(@as(f64, sdVal(row[i], inv_t)) - m);
+        const pz = @as(f64, @max(top_p, std.math.floatMin(f32))) * z;
+        var above: f64 = 0;
+        var n: usize = 0;
+        for (order[0..kept]) |_| {
+            if (above < pz) n += 1;
+            above += 0; // recomputed below via prefix; placeholder replaced by explicit loop
+            _ = &above;
+            break;
+        }
+        var a2: f64 = 0;
+        n = 0;
+        for (order[0..kept]) |i| {
+            if (a2 < pz) n += 1;
+            a2 += @exp(@as(f64, sdVal(row[i], inv_t)) - m);
+        }
+        kept = n;
+    }
+    if (min_p > 0 and m > -std.math.inf(f32)) {
+        const lmp: f32 = @log(min_p);
+        var n: usize = 0;
+        while (n < kept and sdVal(row[order[n]], inv_t) - m >= lmp) n += 1;
+        kept = n;
+    }
+    @memset(probs, 0.0);
+    var zf: f32 = 0.0;
+    if (m > -std.math.inf(f32)) {
+        for (order[0..kept]) |i| zf += @exp(sdVal(row[i], inv_t) - m);
+        if (zf > 0) {
+            for (order[0..kept]) |i| probs[i] = @exp(sdVal(row[i], inv_t) - m) / zf;
+        }
+    }
+    return .{ .m = m, .kept = kept };
+}
+
+fn testSamplerRejectF32(ctx: *Context) !void {
+    const a = ctx.alloc();
+    const vocab: usize = 4096;
+    const total_rows: usize = 3;
+
+    const vp = try a.alloc(f32, total_rows * vocab);
+    const dp = try a.alloc(f32, 2 * vocab);
+    @memset(vp, -10.0);
+    @memset(dp, -10.0);
+    vp[0 * vocab + 0] = 1.0;
+    vp[0 * vocab + 1] = 0.0;
+    vp[0 * vocab + 2] = -1000.0;
+    vp[1 * vocab + 0] = 1.0;
+    vp[1 * vocab + 1] = 0.0;
+    vp[1 * vocab + 2] = -1000.0;
+    vp[2 * vocab + 0] = 1.0;
+    vp[2 * vocab + 1] = 0.0;
+    vp[2 * vocab + 3] = -5.0;
+    dp[0 * vocab + 0] = 0.0;
+    dp[0 * vocab + 2] = 1.0;
+    dp[1 * vocab + 3] = 1.0;
+    dp[1 * vocab + 0] = 0.0;
+
+    const draft_ids = [_]u32{ 2, 2, 0 };
+
+    const probs_p = try a.alloc(f32, vocab);
+    const probs_q = try a.alloc(f32, vocab);
+    const order = try a.alloc(u32, vocab);
+
+    const Case = struct { top_p: f32, top_k: u32, min_p: f32, label: []const u8, rk0: u32, rk1: u32, want_route: u32 };
+    const rej_cases = [_]Case{
+        .{ .top_p = 1.0, .top_k = 0, .min_p = 0, .label = "route1 top_p=1.0", .rk0 = 19934, .rk1 = 8192, .want_route = 1 },
+        .{ .top_p = 0.9, .top_k = 0, .min_p = 0, .label = "route1 top_p=0.9", .rk0 = 8465, .rk1 = 16930, .want_route = 1 },
+        .{ .top_p = 1.0, .top_k = 2000, .min_p = 0, .label = "route2 top_k=2000", .rk0 = 60348, .rk1 = 25668, .want_route = 2 },
+        .{ .top_p = 1.0, .top_k = 128, .min_p = 0, .label = "route1 top_k=128 do_k !do_p", .rk0 = 40960, .rk1 = 34406, .want_route = 1 },
+    };
+
+    const bvp = try ctx.allocInputSlice(f32, vp);
+    defer bvp.release();
+    const bdp = try ctx.allocInputSlice(f32, dp);
+    defer bdp.release();
+    const bdids = try ctx.allocInputSlice(u32, &draft_ids);
+    defer bdids.release();
+    const bout = try ctx.allocOutput(total_rows * 2 * @sizeOf(u32));
+    defer bout.release();
+
+    for (rej_cases) |c| {
+        _ = sdFilteredProbs(vp[0..vocab], 1.0, c.top_p, c.top_k, c.min_p, order, probs_p);
+        _ = sdFilteredProbs(dp[0..vocab], 1.0, c.top_p, c.top_k, c.min_p, order, probs_q);
+
+        const p_d = probs_p[2];
+        const q_d = probs_q[2];
+        const rk = [2]u32{ c.rk0, c.rk1 };
+        var best_r: f32 = -std.math.inf(f32);
+        var bi_r: u32 = 0xFFFF_FFFF;
+        var best_p: f32 = -std.math.inf(f32);
+        var bi_p: u32 = 0xFFFF_FFFF;
+        for (0..vocab) |i_us| {
+            const i: u32 = @intCast(i_us);
+            const pi = probs_p[i];
+            if (pi > 0) {
+                const qi = probs_q[i];
+                const w = pi - qi;
+                if (w > 0) {
+                    const sr = sdLog(w) + sdGumbel(i, rk);
+                    if (sr > best_r or (sr == best_r and i < bi_r)) {
+                        best_r = sr;
+                        bi_r = i;
+                    }
+                }
+                const sp = sdLog(pi) + sdGumbel(i, [2]u32{ 11, 22 });
+                if (sp > best_p or (sp == best_p and i < bi_p)) {
+                    best_p = sp;
+                    bi_p = i;
+                }
+            }
+        }
+        const want_tok: u32 = if (bi_r != 0xFFFF_FFFF) bi_r else if (bi_p != 0xFFFF_FFFF) bi_p else 0;
+        if (want_tok != 1) {
+            ctx.setFail("sampler_reject_f32 {s}: reference residual winner={d} (want 1) p_d={e} q_d={e}", .{ c.label, want_tok, p_d, q_d });
+            return error.InvalidCase;
+        }
+        if (!(p_d == 0.0 and q_d > 0.0)) {
+            ctx.setFail("sampler_reject_f32 {s}: expected forced reject p_d={e} q_d={e}", .{ c.label, p_d, q_d });
+            return error.InvalidCase;
+        }
+
+        const res = try ctx.resolveCatalog(
+            "sushi_sampler_reject",
+            &.{
+                .{ .name = "v_logits", .dtype = .float32 },
+                .{ .name = "d_logits", .dtype = .float32 },
+                .{ .name = "draft_ids", .dtype = .uint32 },
+                .{ .name = "fparams", .dtype = .float32 },
+                .{ .name = "uparams", .dtype = .uint32 },
+                .{ .name = "keys", .dtype = .uint32 },
+            },
+            &.{.uint32},
+            &.{
+                .{ .name = "V", .value = .{ .int = @intCast(vocab) } },
+                .{ .name = "TG", .value = .{ .int = 1024 } },
+                .{ .name = "T", .value = .{ .dtype = .float32 } },
+            },
+        );
+        const pipe = try ctx.pipelineFromResolved(&res);
+        defer pipe.release();
+        if (pipe.static_tg_mem > 16_384) {
+            ctx.setFail("sushi_sampler_reject_f32 tg_sram={d} > 16384 (1 TG/core cliff)", .{pipe.static_tg_mem});
+            return error.TgSramTooLarge;
+        }
+
+        const fp = [_]f32{ 1.0, c.top_p, if (c.min_p > 0) @log(c.min_p) else 0 };
+        const up = [_]u32{ c.top_k, @intFromBool(c.min_p > 0), 2, @intCast(total_rows) };
+        var keys: [total_rows * 6]u32 = undefined;
+        for (0..total_rows) |r| {
+            keys[r * 6 + 0] = 101 + @as(u32, @intCast(r));
+            keys[r * 6 + 1] = 202;
+            keys[r * 6 + 2] = c.rk0;
+            keys[r * 6 + 3] = c.rk1;
+            keys[r * 6 + 4] = 11;
+            keys[r * 6 + 5] = 22;
+        }
+        const bfp = try ctx.allocInputSlice(f32, &fp);
+        defer bfp.release();
+        const bup = try ctx.allocInputSlice(u32, &up);
+        defer bup.release();
+        const bkeys = try ctx.allocInputSlice(u32, &keys);
+        defer bkeys.release();
+
+        const pass = ctx.dev.begin();
+        pass.pipeline(pipe);
+        Context.bindBuffer(pass, bvp, 0);
+        Context.bindBuffer(pass, bdp, 1);
+        Context.bindBuffer(pass, bdids, 2);
+        Context.bindBuffer(pass, bfp, 3);
+        Context.bindBuffer(pass, bup, 4);
+        Context.bindBuffer(pass, bkeys, 5);
+        Context.bindBuffer(pass, bout, 6);
+        pass.dispatch(.{ .x = total_rows * 1024, .y = 1, .z = 1 }, .{ .x = 1024, .y = 1, .z = 1 });
+        _ = try ctx.commitAndVerify(pass, &.{ bvp, bdp, bdids, bfp, bup, bkeys, bout });
+
+        const got = bout.payloadConstAs(u32);
+        if (got[0 * 2 + 0] != 0 or got[0 * 2 + 1] != 1) {
+            ctx.setFail("sampler_reject_f32 {s} row0: got accept={d} tok={d} want reject tok=1", .{ c.label, got[0], got[1] });
+            return error.NumericMismatch;
+        }
+        if (got[1 * 2 + 0] != 0 or got[1 * 2 + 1] != 1) {
+            ctx.setFail("sampler_reject_f32 {s} row1(point-mass d=2, P@2~0): got accept={d} tok={d} want reject tok=1", .{ c.label, got[2], got[3] });
+            return error.NumericMismatch;
+        }
+        if (got[2 * 2 + 0] != 0 or got[2 * 2 + 1] != 0) {
+            ctx.setFail("sampler_reject_f32 {s} bonus row: got accept={d} tok={d} want accept=0 tok=0", .{ c.label, got[4], got[5] });
+            return error.NumericMismatch;
         }
     }
 }

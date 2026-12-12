@@ -256,6 +256,7 @@ pub fn addLiteMetallib(
 ) std.Build.LazyPath {
     const shared_units = [_][]const u8{
         "ops_all",
+        "shared_simd",
         "exl3_simd",
         "exl3_fz_simd_p0of2",
         "exl3_fz_simd_p1of2",
@@ -270,7 +271,7 @@ pub fn addLiteMetallib(
     if (lite_arch == .all or lite_arch == .shared) {
         units.appendSlice(b.allocator, &shared_units) catch @panic("OOM");
     }
-    if (lite_arch == .all or lite_arch == .qwen4) {
+    if (lite_arch == .qwen4) {
         units.append(b.allocator, "shared_simd") catch @panic("OOM");
     }
     const arch_list: []const []const u8 = switch (lite_arch) {

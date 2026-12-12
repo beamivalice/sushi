@@ -140,11 +140,8 @@ pub const SOURCE =
     \\threadgroup float psr[32];
     \\threadgroup float* ps_z2 = psr;
     \\threadgroup uint* ck = sd_p;
-    \\threadgroup float* ce = (threadgroup float*)sd_p;
-    \\threadgroup uint* ci = sd_p;
     \\threadgroup uint sd_alt[1024];
     \\threadgroup uint sd_alt2[1024];
-    \\threadgroup uint* ck2 = sd_p;
     \\threadgroup float* ce2 = (threadgroup float*)sd_alt;
     \\threadgroup uint* ci2 = sd_alt2;
     \\const bool do_k = top_k > 0u && top_k < uint(V);
@@ -279,7 +276,7 @@ pub const SOURCE =
     \\      SD_BARRIER;
     \\      for (uint g = 0u; g < NSG; ++g) zs += ps_z2[g];
     \\      if (!do_k) for (uint g = 0u; g < NSG; ++g) zs += ps_z[g];
-    \\    }
+    \\    } else { SD_BARRIER; }
     \\    if (ink && (!do_p || above < metal::max(top_p, 1.17549435e-38f) * zs) && (!do_m || sushi_draw_unkey(kt) - m >= lmp)) {
     \\      best = sushi_draw_unkey(kt) + sushi_draw_gumbel(ci2[t], key0, key1);
     \\      bi = ci2[t];
@@ -454,11 +451,8 @@ pub const REJECT_SOURCE =
     \\threadgroup float psr[32];
     \\threadgroup float* ps_z2 = psr;
     \\threadgroup uint* ck = sd_p;
-    \\threadgroup float* ce = (threadgroup float*)sd_p;
-    \\threadgroup uint* ci = sd_p;
     \\threadgroup uint sd_alt[1024];
     \\threadgroup uint sd_alt2[1024];
-    \\threadgroup uint* ck2 = sd_p;
     \\threadgroup float* ce2 = (threadgroup float*)sd_alt;
     \\threadgroup uint* ci2 = sd_alt2;
     \\
@@ -630,18 +624,18 @@ pub const REJECT_SOURCE =
     \\            SD_BARRIER;
     \\            for (uint g = 0u; g < NSG; ++g) zs += ps_z2[g];
     \\            if (!do_k) for (uint g = 0u; g < NSG; ++g) zs += ps_z[g];
-    \\            SD_BARRIER;
     \\          }
+    \\          SD_BARRIER;
     \\          const bool keep = ink && (!do_p || above < metal::max(top_p, 1.17549435e-38f) * zs) && (!do_m || sushi_draw_unkey(kt) - m >= lmp);
     \\          const float kz = metal::simd_sum(keep ? ce2[t] : 0.0f);
     \\          const uint mr1 = metal::simd_max(keep ? (rank + 1u) : 0u);
-    \\          if (lane == 0u) { pf[sg][32] = kz; pu[sg][32] = mr1; }
+    \\          if (lane == 0u) { pf[sg][32] = kz; pi[sg] = mr1; }
     \\          SD_BARRIER;
     \\          float z_tot = 0.0f;
     \\          uint max_r1 = 0u;
     \\          for (uint g = 0u; g < NSG; ++g) {
     \\            z_tot += pf[g][32];
-    \\            max_r1 = metal::max(max_r1, pu[g][32]);
+    \\            max_r1 = metal::max(max_r1, pi[g]);
     \\          }
     \\          if (sg == 0u && lane == 0u) { su[0] = 0xFFFFFFFFu; su[1] = 0u; }
     \\          SD_BARRIER;
@@ -755,13 +749,13 @@ pub const REJECT_SOURCE =
     \\        const float sz = metal::simd_sum(lz);
     \\        const uint sk = metal::simd_min(lk);
     \\        const uint si = metal::simd_max(lk == sk ? li : 0u);
-    \\        if (lane == 0u) { pf[sg][32] = sz; pu[sg][32] = sk; pi[sg] = si; }
+    \\        if (lane == 0u) { ps_z[sg] = sz; pu[sg][32] = sk; pi[sg] = si; }
     \\        SD_BARRIER;
     \\        float z_tot = 0.0f;
     \\        uint bk = 0xFFFFFFFFu;
     \\        uint bi_l = 0u;
     \\        for (uint g = 0u; g < NSG; ++g) {
-    \\          z_tot += pf[g][32];
+    \\          z_tot += ps_z[g];
     \\          const uint gk = pu[g][32];
     \\          const uint gi = pi[g];
     \\          if (gk < bk || (gk == bk && gi > bi_l)) { bk = gk; bi_l = gi; }
@@ -859,7 +853,8 @@ pub const REJECT_SOURCE =
     \\  const uint cand_r = metal::simd_min(best_r == sbr ? bi_r : 0xFFFFFFFFu);
     \\  const float sbp = metal::simd_max(best_p);
     \\  const uint cand_p = metal::simd_min(best_p == sbp ? bi_p : 0xFFFFFFFFu);
-    \\  if (lane == 0u) { pf[sg][32] = sbr; pu[sg][32] = cand_r; ps_z[sg] = sbp; pi[sg] = cand_p; }
+    \\  threadgroup uint* pu_r = (threadgroup uint*)psr;
+    \\  if (lane == 0u) { pf[sg][32] = sbr; pu_r[sg] = cand_r; ps_z[sg] = sbp; pi[sg] = cand_p; }
     \\  SD_BARRIER;
     \\  if (sg == 0u && lane == 0u) {
     \\    float fbr = -INFINITY;
@@ -868,7 +863,7 @@ pub const REJECT_SOURCE =
     \\    uint fip = 0xFFFFFFFFu;
     \\    for (uint g = 0u; g < NSG; ++g) {
     \\      const float sr = pf[g][32];
-    \\      const uint cr = pu[g][32];
+    \\      const uint cr = pu_r[g];
     \\      if (cr != 0xFFFFFFFFu && (fir == 0xFFFFFFFFu || sr > fbr || (sr == fbr && cr < fir))) { fbr = sr; fir = cr; }
     \\      const float sp = ps_z[g];
     \\      const uint cp = pi[g];
@@ -2222,5 +2217,91 @@ test "sampler draw rejectionVerdict: Q == P accepts 100%, p==0/q==0/point-mass/b
             try testing.expectApproxEqAbs(expected_acc, emp_acc, 0.02);
             try testing.expect(l1 < 0.035);
         }
+    }
+}
+
+test "sampler draw: top_k=128 top_p=1.0 at V=4096 draws what the rule draws (do_k && !do_p shortlist)" {
+    try mlx.requireGpu();
+    const had_error = mlx.errorPending();
+    errdefer mlx.dropLatchedErrorUnless(had_error);
+    const a = testing.allocator;
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+    const vocab = 4096;
+    const n_rows = 4;
+    const flat = try a.alloc(f32, n_rows * vocab);
+    defer a.free(flat);
+    const order = try a.alloc(u32, vocab);
+    defer a.free(order);
+    for (0..n_rows) |r| testRow(flat[r * vocab ..][0..vocab], 0x128 + r, false);
+    var keys: [n_rows][2]u32 = undefined;
+    for (&keys, 0..) |*k, r| k.* = .{ @intCast(0x128 + r * 7), @intCast(0x33 + r) };
+    const got = try drawHost(a, s, flat, n_rows, vocab, .float32, 1.0, 1.0, 128, 0, &keys);
+    defer a.free(got);
+    for (got, 0..) |g, r| {
+        const want = hostDraw(flat[r * vocab ..][0..vocab], order, 1.0, 1.0, 128, 0, keys[r]);
+        if (want.gap < 1e-4) {
+            try testing.expect(g == want.id or g == want.second.?);
+            continue;
+        }
+        try testing.expectEqual(want.id, g);
+    }
+}
+
+test "sampler draw rejectionVerdict: V=4096 forced reject recovers residual id 1 across route 1 (top_p 1.0/0.9, top_k 128) and route 2 (top_k 2000)" {
+    try mlx.requireGpu();
+    const had_error = mlx.errorPending();
+    errdefer mlx.dropLatchedErrorUnless(had_error);
+    const a = testing.allocator;
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    const V: usize = 4096;
+    const n_rows: usize = 3;
+    const vp = try a.alloc(f32, n_rows * V);
+    defer a.free(vp);
+    @memset(vp, -10.0);
+    for (0..n_rows) |r| {
+        vp[r * V + 0] = 1.0;
+        vp[r * V + 1] = 0.0;
+        if (r < 2) vp[r * V + 2] = -1000.0;
+    }
+    vp[2 * V + 3] = -5.0;
+    const dp = try a.alloc(f32, 2 * V);
+    defer a.free(dp);
+    @memset(dp, -10.0);
+    dp[0 * V + 0] = 0.0;
+    dp[0 * V + 2] = 1.0;
+    dp[1 * V + 0] = 0.0;
+    dp[1 * V + 3] = 1.0;
+    const v_arr = try mlx.newData(vp.ptr, &[_]c_int{ @intCast(n_rows), @intCast(V) }, .float32);
+    defer _ = mlx.mlx_array_free(v_arr);
+    const d_arr = try mlx.newData(dp.ptr, &[_]c_int{ 2, @intCast(V) }, .float32);
+    defer _ = mlx.mlx_array_free(d_arr);
+
+    const cases = [_]struct { top_p: f32, top_k: u32, rk0: u32, rk1: u32 }{
+        .{ .top_p = 1.0, .top_k = 0, .rk0 = 19934, .rk1 = 8192 },
+        .{ .top_p = 0.9, .top_k = 0, .rk0 = 8465, .rk1 = 16930 },
+        .{ .top_p = 1.0, .top_k = 2000, .rk0 = 60348, .rk1 = 25668 },
+        .{ .top_p = 1.0, .top_k = 128, .rk0 = 40960, .rk1 = 34406 },
+    };
+    for (cases) |c| {
+        var keys: [n_rows][6]u32 = undefined;
+        for (0..n_rows) |r| keys[r] = .{ 101 + @as(u32, @intCast(r)), 202, c.rk0, c.rk1, 11, 22 };
+        const out_arr = try rejectionVerdict(v_arr, d_arr, &.{ 2, 2, 0 }, 2, 1.0, c.top_p, c.top_k, 0, &keys, s);
+        defer _ = mlx.mlx_array_free(out_arr);
+        try mlx.check(mlx.mlx_array_eval(out_arr));
+        const res = try mlx.hostResult(u32, out_arr, null);
+        try testing.expectEqual(@as(u32, 0), res[0]);
+        try testing.expectEqual(@as(u32, 1), res[1]);
+        try testing.expectEqual(@as(u32, 0), res[2]);
+        try testing.expectEqual(@as(u32, 1), res[3]);
+        try testing.expectEqual(@as(u32, 0), res[4]);
+        try testing.expectEqual(@as(u32, 0), res[5]);
     }
 }
