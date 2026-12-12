@@ -269,83 +269,74 @@ pub const GATE_SOURCE =
     \\  }
     \\  acc = metal::simd_sum(acc);
     \\  if (lane == 0u) t_part[sg][0] = acc;
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  if (sg == 0u && lane == 0u) logits[size_t(l0) * E + e] = t_part[0][0] + t_part[1][0] + t_part[2][0] + t_part[3][0];
-    \\  return;
+    \\} else {
+    \\  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    \\  for (int k = k0 + int(lane) * 8; k < D; k += SGS * 256) {
+    \\    const metal::vec<WElem, 4> w0 = *(const device metal::vec<WElem, 4>*)(wr + k);
+    \\    const metal::vec<WElem, 4> w1 = *(const device metal::vec<WElem, 4>*)(wr + k + 4);
+    \\    const float fw0x = float(w0.x), fw0y = float(w0.y), fw0z = float(w0.z), fw0w = float(w0.w);
+    \\    const float fw1x = float(w1.x), fw1y = float(w1.y), fw1z = float(w1.z), fw1w = float(w1.w);
+    \\    if (nr > 0) {
+    \\      const metal::vec<XElem, 4> x0 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0) * D + k);
+    \\      const metal::vec<XElem, 4> x1 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0) * D + k + 4);
+    \\      a0 += float(x0.x) * fw0x; a0 += float(x0.y) * fw0y; a0 += float(x0.z) * fw0z; a0 += float(x0.w) * fw0w;
+    \\      a0 += float(x1.x) * fw1x; a0 += float(x1.y) * fw1y; a0 += float(x1.z) * fw1z; a0 += float(x1.w) * fw1w;
+    \\    }
+    \\    if (nr > 1) {
+    \\      const metal::vec<XElem, 4> x0 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 1) * D + k);
+    \\      const metal::vec<XElem, 4> x1 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 1) * D + k + 4);
+    \\      a1 += float(x0.x) * fw0x; a1 += float(x0.y) * fw0y; a1 += float(x0.z) * fw0z; a1 += float(x0.w) * fw0w;
+    \\      a1 += float(x1.x) * fw1x; a1 += float(x1.y) * fw1y; a1 += float(x1.z) * fw1z; a1 += float(x1.w) * fw1w;
+    \\    }
+    \\    if (nr > 2) {
+    \\      const metal::vec<XElem, 4> x0 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 2) * D + k);
+    \\      const metal::vec<XElem, 4> x1 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 2) * D + k + 4);
+    \\      a2 += float(x0.x) * fw0x; a2 += float(x0.y) * fw0y; a2 += float(x0.z) * fw0z; a2 += float(x0.w) * fw0w;
+    \\      a2 += float(x1.x) * fw1x; a2 += float(x1.y) * fw1y; a2 += float(x1.z) * fw1z; a2 += float(x1.w) * fw1w;
+    \\    }
+    \\    if (nr > 3) {
+    \\      const metal::vec<XElem, 4> x0 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 3) * D + k);
+    \\      const metal::vec<XElem, 4> x1 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 3) * D + k + 4);
+    \\      a3 += float(x0.x) * fw0x; a3 += float(x0.y) * fw0y; a3 += float(x0.z) * fw0z; a3 += float(x0.w) * fw0w;
+    \\      a3 += float(x1.x) * fw1x; a3 += float(x1.y) * fw1y; a3 += float(x1.z) * fw1z; a3 += float(x1.w) * fw1w;
+    \\    }
+    \\    if (nr > 4) {
+    \\      const metal::vec<XElem, 4> x0 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 4) * D + k);
+    \\      const metal::vec<XElem, 4> x1 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 4) * D + k + 4);
+    \\      a4 += float(x0.x) * fw0x; a4 += float(x0.y) * fw0y; a4 += float(x0.z) * fw0z; a4 += float(x0.w) * fw0w;
+    \\      a4 += float(x1.x) * fw1x; a4 += float(x1.y) * fw1y; a4 += float(x1.z) * fw1z; a4 += float(x1.w) * fw1w;
+    \\    }
+    \\    if (nr > 5) {
+    \\      const metal::vec<XElem, 4> x0 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 5) * D + k);
+    \\      const metal::vec<XElem, 4> x1 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 5) * D + k + 4);
+    \\      a5 += float(x0.x) * fw0x; a5 += float(x0.y) * fw0y; a5 += float(x0.z) * fw0z; a5 += float(x0.w) * fw0w;
+    \\      a5 += float(x1.x) * fw1x; a5 += float(x1.y) * fw1y; a5 += float(x1.z) * fw1z; a5 += float(x1.w) * fw1w;
+    \\    }
+    \\    if (nr > 6) {
+    \\      const metal::vec<XElem, 4> x0 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 6) * D + k);
+    \\      const metal::vec<XElem, 4> x1 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 6) * D + k + 4);
+    \\      a6 += float(x0.x) * fw0x; a6 += float(x0.y) * fw0y; a6 += float(x0.z) * fw0z; a6 += float(x0.w) * fw0w;
+    \\      a6 += float(x1.x) * fw1x; a6 += float(x1.y) * fw1y; a6 += float(x1.z) * fw1z; a6 += float(x1.w) * fw1w;
+    \\    }
+    \\    if (nr > 7) {
+    \\      const metal::vec<XElem, 4> x0 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 7) * D + k);
+    \\      const metal::vec<XElem, 4> x1 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 7) * D + k + 4);
+    \\      a7 += float(x0.x) * fw0x; a7 += float(x0.y) * fw0y; a7 += float(x0.z) * fw0z; a7 += float(x0.w) * fw0w;
+    \\      a7 += float(x1.x) * fw1x; a7 += float(x1.y) * fw1y; a7 += float(x1.z) * fw1z; a7 += float(x1.w) * fw1w;
+    \\    }
+    \\  }
+    \\  if (nr > 0) { const float v = metal::simd_sum(a0); if (lane == 0u) t_part[sg][0] = v; }
+    \\  if (nr > 1) { const float v = metal::simd_sum(a1); if (lane == 0u) t_part[sg][1] = v; }
+    \\  if (nr > 2) { const float v = metal::simd_sum(a2); if (lane == 0u) t_part[sg][2] = v; }
+    \\  if (nr > 3) { const float v = metal::simd_sum(a3); if (lane == 0u) t_part[sg][3] = v; }
+    \\  if (nr > 4) { const float v = metal::simd_sum(a4); if (lane == 0u) t_part[sg][4] = v; }
+    \\  if (nr > 5) { const float v = metal::simd_sum(a5); if (lane == 0u) t_part[sg][5] = v; }
+    \\  if (nr > 6) { const float v = metal::simd_sum(a6); if (lane == 0u) t_part[sg][6] = v; }
+    \\  if (nr > 7) { const float v = metal::simd_sum(a7); if (lane == 0u) t_part[sg][7] = v; }
     \\}
-    \\float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
-    \\for (int k = k0 + int(lane) * 8; k < D; k += SGS * 256) {
-    \\  const metal::vec<WElem, 4> w0 = *(const device metal::vec<WElem, 4>*)(wr + k);
-    \\  const metal::vec<WElem, 4> w1 = *(const device metal::vec<WElem, 4>*)(wr + k + 4);
-    \\  const float fw0x = float(w0.x), fw0y = float(w0.y), fw0z = float(w0.z), fw0w = float(w0.w);
-    \\  const float fw1x = float(w1.x), fw1y = float(w1.y), fw1z = float(w1.z), fw1w = float(w1.w);
-    \\  if (nr > 0) {
-    \\    const metal::vec<XElem, 4> x0 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0) * D + k);
-    \\    const metal::vec<XElem, 4> x1 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0) * D + k + 4);
-    \\    a0 += float(x0.x) * fw0x; a0 += float(x0.y) * fw0y; a0 += float(x0.z) * fw0z; a0 += float(x0.w) * fw0w;
-    \\    a0 += float(x1.x) * fw1x; a0 += float(x1.y) * fw1y; a0 += float(x1.z) * fw1z; a0 += float(x1.w) * fw1w;
-    \\  }
-    \\  if (nr > 1) {
-    \\    const metal::vec<XElem, 4> x0 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 1) * D + k);
-    \\    const metal::vec<XElem, 4> x1 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 1) * D + k + 4);
-    \\    a1 += float(x0.x) * fw0x; a1 += float(x0.y) * fw0y; a1 += float(x0.z) * fw0z; a1 += float(x0.w) * fw0w;
-    \\    a1 += float(x1.x) * fw1x; a1 += float(x1.y) * fw1y; a1 += float(x1.z) * fw1z; a1 += float(x1.w) * fw1w;
-    \\  }
-    \\  if (nr > 2) {
-    \\    const metal::vec<XElem, 4> x0 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 2) * D + k);
-    \\    const metal::vec<XElem, 4> x1 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 2) * D + k + 4);
-    \\    a2 += float(x0.x) * fw0x; a2 += float(x0.y) * fw0y; a2 += float(x0.z) * fw0z; a2 += float(x0.w) * fw0w;
-    \\    a2 += float(x1.x) * fw1x; a2 += float(x1.y) * fw1y; a2 += float(x1.z) * fw1z; a2 += float(x1.w) * fw1w;
-    \\  }
-    \\  if (nr > 3) {
-    \\    const metal::vec<XElem, 4> x0 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 3) * D + k);
-    \\    const metal::vec<XElem, 4> x1 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 3) * D + k + 4);
-    \\    a3 += float(x0.x) * fw0x; a3 += float(x0.y) * fw0y; a3 += float(x0.z) * fw0z; a3 += float(x0.w) * fw0w;
-    \\    a3 += float(x1.x) * fw1x; a3 += float(x1.y) * fw1y; a3 += float(x1.z) * fw1z; a3 += float(x1.w) * fw1w;
-    \\  }
-    \\  if (nr > 4) {
-    \\    const metal::vec<XElem, 4> x0 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 4) * D + k);
-    \\    const metal::vec<XElem, 4> x1 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 4) * D + k + 4);
-    \\    a4 += float(x0.x) * fw0x; a4 += float(x0.y) * fw0y; a4 += float(x0.z) * fw0z; a4 += float(x0.w) * fw0w;
-    \\    a4 += float(x1.x) * fw1x; a4 += float(x1.y) * fw1y; a4 += float(x1.z) * fw1z; a4 += float(x1.w) * fw1w;
-    \\  }
-    \\  if (nr > 5) {
-    \\    const metal::vec<XElem, 4> x0 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 5) * D + k);
-    \\    const metal::vec<XElem, 4> x1 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 5) * D + k + 4);
-    \\    a5 += float(x0.x) * fw0x; a5 += float(x0.y) * fw0y; a5 += float(x0.z) * fw0z; a5 += float(x0.w) * fw0w;
-    \\    a5 += float(x1.x) * fw1x; a5 += float(x1.y) * fw1y; a5 += float(x1.z) * fw1z; a5 += float(x1.w) * fw1w;
-    \\  }
-    \\  if (nr > 6) {
-    \\    const metal::vec<XElem, 4> x0 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 6) * D + k);
-    \\    const metal::vec<XElem, 4> x1 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 6) * D + k + 4);
-    \\    a6 += float(x0.x) * fw0x; a6 += float(x0.y) * fw0y; a6 += float(x0.z) * fw0z; a6 += float(x0.w) * fw0w;
-    \\    a6 += float(x1.x) * fw1x; a6 += float(x1.y) * fw1y; a6 += float(x1.z) * fw1z; a6 += float(x1.w) * fw1w;
-    \\  }
-    \\  if (nr > 7) {
-    \\    const metal::vec<XElem, 4> x0 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 7) * D + k);
-    \\    const metal::vec<XElem, 4> x1 = *(const device metal::vec<XElem, 4>*)(x + size_t(l0 + 7) * D + k + 4);
-    \\    a7 += float(x0.x) * fw0x; a7 += float(x0.y) * fw0y; a7 += float(x0.z) * fw0z; a7 += float(x0.w) * fw0w;
-    \\    a7 += float(x1.x) * fw1x; a7 += float(x1.y) * fw1y; a7 += float(x1.z) * fw1z; a7 += float(x1.w) * fw1w;
-    \\  }
-    \\}
-    \\if (nr > 0) { const float v = metal::simd_sum(a0); if (lane == 0u) t_part[sg][0] = v; }
-    \\if (nr > 1) { const float v = metal::simd_sum(a1); if (lane == 0u) t_part[sg][1] = v; }
-    \\if (nr > 2) { const float v = metal::simd_sum(a2); if (lane == 0u) t_part[sg][2] = v; }
-    \\if (nr > 3) { const float v = metal::simd_sum(a3); if (lane == 0u) t_part[sg][3] = v; }
-    \\if (nr > 4) { const float v = metal::simd_sum(a4); if (lane == 0u) t_part[sg][4] = v; }
-    \\if (nr > 5) { const float v = metal::simd_sum(a5); if (lane == 0u) t_part[sg][5] = v; }
-    \\if (nr > 6) { const float v = metal::simd_sum(a6); if (lane == 0u) t_part[sg][6] = v; }
-    \\if (nr > 7) { const float v = metal::simd_sum(a7); if (lane == 0u) t_part[sg][7] = v; }
     \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\if (sg == 0u && lane == 0u) {
-    \\  if (nr > 0) logits[size_t(l0) * E + e] = t_part[0][0] + t_part[1][0] + t_part[2][0] + t_part[3][0];
-    \\  if (nr > 1) logits[size_t(l0 + 1) * E + e] = t_part[0][1] + t_part[1][1] + t_part[2][1] + t_part[3][1];
-    \\  if (nr > 2) logits[size_t(l0 + 2) * E + e] = t_part[0][2] + t_part[1][2] + t_part[2][2] + t_part[3][2];
-    \\  if (nr > 3) logits[size_t(l0 + 3) * E + e] = t_part[0][3] + t_part[1][3] + t_part[2][3] + t_part[3][3];
-    \\  if (nr > 4) logits[size_t(l0 + 4) * E + e] = t_part[0][4] + t_part[1][4] + t_part[2][4] + t_part[3][4];
-    \\  if (nr > 5) logits[size_t(l0 + 5) * E + e] = t_part[0][5] + t_part[1][5] + t_part[2][5] + t_part[3][5];
-    \\  if (nr > 6) logits[size_t(l0 + 6) * E + e] = t_part[0][6] + t_part[1][6] + t_part[2][6] + t_part[3][6];
-    \\  if (nr > 7) logits[size_t(l0 + 7) * E + e] = t_part[0][7] + t_part[1][7] + t_part[2][7] + t_part[3][7];
+    \\if (sg == 0u && lane < uint(nr)) {
+    \\  logits[size_t(l0 + int(lane)) * E + e] = t_part[0][lane] + t_part[1][lane] + t_part[2][lane] + t_part[3][lane];
     \\}
 ;
 
@@ -540,72 +531,83 @@ pub const GATE_LOGITS_NAX_SOURCE: [:0]const u8 =
     \\    mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     \\mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
     \\if (l0 + BM <= L && e0 + BN <= E && (D & (BK - 1)) == 0) {
-    \\  auto dev_x = metal::tensor((device bfloat*)(x + size_t(l0 + sg_m * 32) * D), metal::dextents<int, 2>{D, 32}, metal::array<int, 2>{1, D});
-    \\  auto dev_w = metal::tensor((device bfloat*)(w + size_t(e0 + sg_n * 32) * D), metal::dextents<int, 2>{D, 32}, metal::array<int, 2>{1, D});
+    \\  auto dev_x = (device bfloat*)(x + size_t(l0 + sg_m * 32) * D);
+    \\  auto dev_w = (device bfloat*)(w + size_t(e0 + sg_n * 32) * D);
     \\  using DT = metal::tensor<device bfloat, metal::extents<int, BK, 32>, metal::tensor_inline>;
     \\  auto acc = op.template get_destination_cooperative_tensor<DT, DT, float>();
     \\  #pragma clang loop unroll(full)
     \\  for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
     \\  for (int k = 0; k < D; k += BK) {
-    \\    auto sa = dev_x.template slice<BK, 32>(k, 0);
-    \\    auto sb = dev_w.template slice<BK, 32>(k, 0);
+    \\    auto sa = metal::tensor(dev_x + k, metal::extents<int, BK, 32>{}, metal::array<int, 2>{1, D});
+    \\    auto sb = metal::tensor(dev_w + k, metal::extents<int, BK, 32>{}, metal::array<int, 2>{1, D});
     \\    op.run(sa, sb, acc);
     \\  }
-    \\  auto dev_out = metal::tensor(logits + size_t(l0 + sg_m * 32) * E + e0 + sg_n * 32, metal::dextents<int, 2>{E, 32}, metal::array<int, 2>{1, E});
-    \\  acc.store(dev_out.template slice<32, 32>(0, 0));
+    \\  auto dev_out = metal::tensor(logits + size_t(l0 + sg_m * 32) * E + e0 + sg_n * 32, metal::extents<int, 32, 32>{}, metal::array<int, 2>{1, E});
+    \\  acc.store(dev_out);
     \\  return;
     \\}
-    \\union GateTg {
-    \\  struct {
-    \\    bfloat a[BM * BK];
-    \\    bfloat b[BN * BK];
-    \\  } ab;
-    \\  float out[BM * BN];
+    \\// The served expert and K dimensions are full tiles. Only pad X on
+    \\// the final row tile, keeping the same K walk and streaming W directly.
+    \\auto store_edge = [](thread auto& tile, device float* out, int row, int col, int rows, int cols) {
+    \\  for (ushort i = 0; i < tile.get_capacity(); ++i) {
+    \\    if (!tile.is_valid_element(i)) continue;
+    \\    const auto c = tile.get_multidimensional_index(i);
+    \\    const int r = row + c[1], e = col + c[0];
+    \\    if (r < rows && e < cols) out[size_t(r) * cols + e] = tile[i];
+    \\  }
     \\};
-    \\alignas(16) threadgroup GateTg tg;
-    \\auto ta_base = metal::tensor(tg.ab.a + sg_m * 32 * BK, metal::dextents<int, 2>{BK, 32}, metal::array<int, 2>{1, BK});
-    \\auto tb_base = metal::tensor(tg.ab.b + sg_n * 32 * BK, metal::dextents<int, 2>{BK, 32}, metal::array<int, 2>{1, BK});
-    \\auto sa = ta_base.template slice<BK, 32>(0, 0);
-    \\auto sb = tb_base.template slice<BK, 32>(0, 0);
-    \\auto acc = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(sa)>, metal::remove_addrspace_t<decltype(sb)>, float>();
+    \\alignas(16) threadgroup bfloat ta[BM * BK];
+    \\if (e0 + BN <= E && (D & (BK - 1)) == 0) {
+    \\  auto sa = metal::tensor(ta + sg_m * 32 * BK, metal::extents<int, BK, 32>{});
+    \\  auto dev_w = (device bfloat*)(w + size_t(e0 + sg_n * 32) * D);
+    \\  using DT = metal::tensor<device bfloat, metal::extents<int, BK, 32>, metal::tensor_inline>;
+    \\  auto acc = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(sa)>, DT, float>();
+    \\  #pragma clang loop unroll(full)
+    \\  for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+    \\  const int col = int(tid & 7) * 8;
+    \\  for (int k = 0; k < D; k += BK) {
+    \\    #pragma clang loop unroll(full)
+    \\    for (int rr = 0; rr < 4; ++rr) {
+    \\      const int r = int(tid >> 3) + rr * 16;
+    \\      *(threadgroup uint4*)(ta + r * BK + col) = l0 + r < L ? dsv41_ld_u4(x + size_t(l0 + r) * D + k + col) : uint4(0u);
+    \\    }
+    \\    auto sb = metal::tensor(dev_w + k, metal::extents<int, BK, 32>{}, metal::array<int, 2>{1, D});
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    op.run(sa, sb, acc);
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  }
+    \\  store_edge(acc, logits, l0 + sg_m * 32, e0 + sg_n * 32, L, E);
+    \\  return;
+    \\}
+    \\// Expert or K tails stage two 64x32 panels. D is a multiple of eight, so
+    \\// every vector is entirely in bounds or entirely padding.
+    \\constexpr int KT = 32;
+    \\constexpr auto edge_desc = mpp::tensor_ops::matmul2d_descriptor(
+    \\    32, 32, KT, false, true, false,
+    \\    mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    \\mpp::tensor_ops::matmul2d<edge_desc, metal::execution_simdgroup> edge;
+    \\threadgroup bfloat* tb = ta + BM * KT;
+    \\auto sa = metal::tensor(ta + sg_m * 32 * KT, metal::extents<int, KT, 32>{});
+    \\auto sb = metal::tensor(tb + sg_n * 32 * KT, metal::extents<int, KT, 32>{});
+    \\auto acc = edge.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(sa)>, metal::remove_addrspace_t<decltype(sb)>, float>();
     \\#pragma clang loop unroll(full)
     \\for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
-    \\const int row_l = int(tid >> 3);
-    \\const int col_v = int(tid & 7) * 8;
-    \\for (int k = 0; k < D; k += BK) {
+    \\const int row_l = int(tid >> 2);
+    \\const int col_v = int(tid & 3) * 8;
+    \\for (int k = 0; k < D; k += KT) {
     \\  const int gc = k + col_v;
-    \\  const bool col_ok = (gc + 8 <= D);
     \\  #pragma clang loop unroll(full)
-    \\  for (int rr = 0; rr < 4; ++rr) {
-    \\    const int r = row_l + rr * 16;
-    \\    const int gr = l0 + r;
-    \\    if (gr < L && col_ok) {
-    \\      *(threadgroup uint4*)(tg.ab.a + r * BK + col_v) = dsv41_ld_u4(x + size_t(gr) * D + gc);
-    \\    } else if (gr < L && gc < D) {
-    \\      for (int i = 0; i < 8; ++i) tg.ab.a[r * BK + col_v + i] = (gc + i < D) ? x[size_t(gr) * D + gc + i] : bfloat(0.0f);
-    \\    } else {
-    \\      *(threadgroup uint4*)(tg.ab.a + r * BK + col_v) = uint4(0u);
-    \\    }
-    \\    const int ge = e0 + r;
-    \\    if (ge < E && col_ok) {
-    \\      *(threadgroup uint4*)(tg.ab.b + r * BK + col_v) = dsv41_ld_u4(w + size_t(ge) * D + gc);
-    \\    } else if (ge < E && gc < D) {
-    \\      for (int i = 0; i < 8; ++i) tg.ab.b[r * BK + col_v + i] = (gc + i < D) ? w[size_t(ge) * D + gc + i] : bfloat(0.0f);
-    \\    } else {
-    \\      *(threadgroup uint4*)(tg.ab.b + r * BK + col_v) = uint4(0u);
-    \\    }
+    \\  for (int rr = 0; rr < 2; ++rr) {
+    \\    const int r = row_l + rr * 32;
+    \\    const int gr = l0 + r, ge = e0 + r;
+    \\    *(threadgroup uint4*)(ta + r * KT + col_v) = gr < L && gc < D ? dsv41_ld_u4(x + size_t(gr) * D + gc) : uint4(0u);
+    \\    *(threadgroup uint4*)(tb + r * KT + col_v) = ge < E && gc < D ? dsv41_ld_u4(w + size_t(ge) * D + gc) : uint4(0u);
     \\  }
     \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  op.run(sa, sb, acc);
+    \\  edge.run(sa, sb, acc);
     \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\}
-    \\auto ot = metal::tensor(tg.out + sg_m * 32 * BN + sg_n * 32, metal::dextents<int, 2>{BN, 32}, metal::array<int, 2>{1, BN});
-    \\acc.store(ot.template slice<32, 32>(0, 0));
-    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\for (int idx = int(tid); idx < BM * BN; idx += 128) {
-    \\  const int r = idx / BN, c = idx % BN;
-    \\  if (l0 + r < L && e0 + c < E) logits[size_t(l0 + r) * E + e0 + c] = tg.out[idx];
-    \\}
+    \\store_edge(acc, logits, l0 + sg_m * 32, e0 + sg_n * 32, L, E);
 ;
 
 var gate_logits_nax_def = Def{ .name = "dsv41_gate_logits_nax", .ins = &.{ "x", "w" }, .outs = &.{"logits"}, .source = GATE_LOGITS_NAX_SOURCE, .header = metal_def.NAX_HEADER ++ "\n" ++ VEC_LOAD_HEADER };
