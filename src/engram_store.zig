@@ -2620,6 +2620,11 @@ pub fn readPartsFor(n: usize, disk_scales: bool) usize {
     return std.math.clamp(want, 1, @min(n, maxParThreads()));
 }
 
+/// Latency-sensitive pooled disk reads can issue one part per unique miss.
+pub fn imminentReadParts(n: usize) usize {
+    return std.math.clamp(n, 1, maxParThreads());
+}
+
 /// Threads a 1-op/row read of `n` rows takes, caller included.
 pub fn readParts(n: usize) usize {
     return readPartsFor(n, false);
@@ -2812,6 +2817,18 @@ pub const TestHooks = struct {
     on_before_submit_prefetch: ?*const fn (pool: *ReadPool, core: *PoolCore) void = null,
 };
 pub var test_hooks: TestHooks = .{};
+
+test "engram_store imminent reads expose independent misses up to the configured pool limit" {
+    const saved = par_threads_override;
+    defer par_threads_override = saved;
+    par_threads_override = 64;
+    try std.testing.expectEqual(@as(usize, 1), imminentReadParts(0));
+    try std.testing.expectEqual(@as(usize, 24), imminentReadParts(24));
+    try std.testing.expectEqual(@as(usize, 64), imminentReadParts(192));
+    par_threads_override = 8;
+    try std.testing.expectEqual(@as(usize, 8), imminentReadParts(24));
+    try std.testing.expectEqual(@as(usize, 4), readPartsFor(24, false));
+}
 
 test "engram_store RowCache.find: bit-exact scalar parity across all 8 ways, misses, partial sets, and EMPTY sentinel" {
     const testing = std.testing;
