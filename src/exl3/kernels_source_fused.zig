@@ -547,7 +547,8 @@ pub const DOWN_PREPARED_SOURCE: [:0]const u8 = blk: {
 /// member's accumulators in the single-slot kernel's order, so every slot's bytes equal the
 /// lane-funnel kernel's.
 pub const GROUP_SELECT_SOURCE =
-    \\constexpr uint NW = (uint(NSLOTS) + 31u) / 32u;
+    \\const uint grp_nslots = uint(threadgroups_per_grid.y);
+    \\const uint NW = (grp_nslots + 31u) / 32u;
     \\const uint eid = uint(slots[first]);
     \\uint members[GROUP];
     \\#pragma clang loop unroll(full)
@@ -555,10 +556,11 @@ pub const GROUP_SELECT_SOURCE =
     \\uint rank = 0u;
     \\uint m = 0u;
     \\for (uint i = 0u; i < NW; i++) {
-    \\  const bool hit = i * 32u + lane < uint(NSLOTS) && uint(slots[i * 32u + lane]) == eid;
+    \\  const bool hit = i * 32u + lane < grp_nslots && uint(slots[i * 32u + lane]) == eid;
     \\  const uint word = uint(static_cast<simd_vote::vote_t>(simd_ballot(hit)));
     \\  const uint below = first >= (i + 1u) * 32u ? 0xffffffffu : (first <= i * 32u ? 0u : (1u << (first - i * 32u)) - 1u);
     \\  rank += popcount(word & below);
+    \\  if (first < (i + 1u) * 32u && rank % uint(GROUP) != 0u) return;
     \\  uint rem = word & ~below;
     \\  while (rem != 0u && m < uint(GROUP)) {
     \\    const uint at = i * 32u + ctz(rem);
@@ -570,6 +572,7 @@ pub const GROUP_SELECT_SOURCE =
     \\    m++;
     \\    rem &= rem - 1u;
     \\  }
+    \\  if (m == uint(GROUP)) break;
     \\}
     \\if (rank % uint(GROUP) != 0u) return;
     \\
@@ -683,7 +686,7 @@ fn groupFunnelStep(comptime size: u32, comptime mc: []const u8, comptime member_
 
 /// The single-slot kernels' tile reduction for each of `mc` members, the first `m` stored. `y_at`
 /// indexes the output with `mj` (member slot), `o` and `e`, the store's index within its 16-wide tile row.
-fn groupEpilogue(comptime size: u32, comptime mc: []const u8, comptime y_at: []const u8, comptime cast: []const u8) []const u8 {
+fn groupEpilogue(comptime size: u32, comptime mc: []const u8, comptime y_at: []const u8, comptime cast: []const u8, comptime trailing_barrier: bool) []const u8 {
     const mj_expr = if (size == 1)
         "members[0]"
     else if (size == 2)
@@ -721,9 +724,8 @@ fn groupEpilogue(comptime size: u32, comptime mc: []const u8, comptime y_at: []c
         \\
     ++ "  " ++ y_at ++ " = " ++ cast ++ "(exl3_out(sum));\n" ++
         \\}
-        \\threadgroup_barrier(mem_flags::mem_threadgroup);
         \\
-    ;
+    ++ (if (trailing_barrier) "threadgroup_barrier(mem_flags::mem_threadgroup);\n" else "");
 }
 
 fn pairFunnelRung(comptime size: u32, comptime mc: []const u8) []const u8 {
@@ -735,7 +737,7 @@ fn pairFunnelRung(comptime size: u32, comptime mc: []const u8) []const u8 {
 }
 
 fn pairEpilogueRung(comptime size: u32, comptime mc: []const u8) []const u8 {
-    return groupEpilogue(size, mc, "y[(size_t)(mj * uint(NSPLIT) + split) * (size_t)(ODIM) + (ot + o) * TILE + e]", "");
+    return groupEpilogue(size, mc, "y[(size_t)(mj * uint(NSPLIT) + split) * (size_t)(ODIM) + (ot + o) * TILE + e]", "", true);
 }
 
 /// `PAIR_GEMV_SOURCE`'s lane-funnel arm, grouped to `g` members. Members' prepared inputs are staged one
@@ -839,7 +841,7 @@ fn downGroupedBody(comptime size: u32, comptime mc: []const u8) []const u8 {
         \\  pbase += 2u * SGS * TILE;
         \\}
         \\
-    ++ groupEpilogue(size, mc, "y[(size_t)mj * (size_t)(ODIM) + (ot + o) * TILE + e]", "half");
+    ++ groupEpilogue(size, mc, "y[(size_t)mj * (size_t)(ODIM) + (ot + o) * TILE + e]", "half", false);
 }
 
 /// `DOWN_PREPARED_SOURCE`'s lane-funnel arm, grouped to `g` members; each member reads its own lane-ordered middle.
@@ -1019,7 +1021,7 @@ fn pairPreparedGroupedBody(comptime size: u32, comptime mc: []const u8) []const 
         \\    pbase += 2u * SGS * TILE;
         \\  }
         \\
-    ++ groupEpilogue(size, mc, "y[(size_t)(mj * uint(NSPLIT) + split) * (size_t)(ODIM) + (ot + o) * TILE + e]", "") ++
+    ++ groupEpilogue(size, mc, "y[(size_t)(mj * uint(NSPLIT) + split) * (size_t)(ODIM) + (ot + o) * TILE + e]", "", true) ++
         \\}
         \\
     ;

@@ -593,7 +593,6 @@ fn decodeLaunch(alloc: std.mem.Allocator, key: DecodeKey) !fuse.Launch {
     try ints.append(alloc, .{ .name = "OTPT", .value = key.layout.tiles });
     if (key.group > 0) {
         try ints.append(alloc, .{ .name = "GROUP", .value = key.group });
-        try ints.append(alloc, .{ .name = "NSLOTS", .value = key.nslots });
     }
     return .{ .tgs = tgs, .threads = 128, .ints = ints.items, .outs = outs };
 }
@@ -1064,7 +1063,10 @@ pub fn buildStage(gpa: std.mem.Allocator, k: FuseKey) !FusedStage {
     defer arena.deinit();
     const alloc = arena.allocator();
     const coded = k.stage == .pair or k.stage == .down;
-    const a = try routedPart(alloc, k, if (coded) try headerOf(alloc, k.dec) else "");
+    var a = try routedPart(alloc, k, if (coded) try headerOf(alloc, k.dec) else "");
+    if (coded and k.group > 0) {
+        a.body = try std.mem.replaceOwned(u8, alloc, a.body, "threadgroups_per_grid.y", "FZ_AY");
+    }
     const b = try sharedPart(alloc, k, if (coded) try headerOf(alloc, k.sdec) else "");
     const full = try fuse.source(alloc, a, b);
     const resident = k.inter_stride != 0 and k.stage != .prep;

@@ -133,9 +133,9 @@ pub var pair_selfprep_for_test: bool = false;
 pub var grouped_widest: c_int = 0;
 
 pub fn addGroup(cfg: mlx.mlx_fast_metal_kernel_config, group: c_int, nslots: c_int) !void {
+    _ = nslots;
     if (group == 0) return;
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "GROUP", group));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NSLOTS", nslots));
 }
 
 pub fn logGroupedEngaged(group: c_int) void {
