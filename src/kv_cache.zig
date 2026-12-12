@@ -1299,11 +1299,13 @@ pub const KVCache = struct {
         //    triples defers the pair (`updatePacked`). (Engagement bug class: the decode
         //    forward calls update(), not denseView() — omitting the triples
         //    here made the packed arms a silent no-op.)
+        const kv_cap: c_int = if (compacted) 0 else sharedQuantBufferCap(entry);
         if (deferred) return .{
             .k = .{ .ctx = null },
             .v = .{ .ctx = null },
             .owned = false,
             .deferred = true,
+            .kv_cap = kv_cap,
             .k_triple_q = trip[0],
             .k_triple_scales = trip[1],
             .k_triple_biases = trip[2],
@@ -1322,6 +1324,7 @@ pub const KVCache = struct {
             .k = dense_k,
             .v = dense_v,
             .owned = true,
+            .kv_cap = kv_cap,
             .k_triple_q = trip[0],
             .k_triple_scales = trip[1],
             .k_triple_biases = trip[2],

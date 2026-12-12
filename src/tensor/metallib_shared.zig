@@ -905,8 +905,8 @@ const static_specs = [_]KernelSpec{
         .fc_filter = qsaQsplitFcFilter,
     },
     .{
-        // Batched-decode (2..4 slots, S=1) variant of the split pass: one launch serves
-        // every slot (grid z = slot * NSPLIT + split, `meta` carries per-slot kv/capacity).
+        // Slot-batched (2..4 slots, equal width qL >= 1) variant of the split pass: one launch serves
+        // every slot (grid x = q_row, grid z = slot * NSPLIT + split, `meta` carries per-slot kv/capacity & qL).
         // Quantized triples only; dense batched decode keeps the solo dispatch above.
         .name = "sushi_attn_qsa256_qsplit_slots",
         .header = attn.KV_UNPACK_HEADER ++ attn.ATTN_QSA256_KERNEL_HEADER,

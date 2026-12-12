@@ -50,7 +50,7 @@ const QsaArm = qwen4_qsa_state.QsaArm;
 const QsaArmCounts = qwen4_qsa_state.QsaArmCounts;
 const QsaDecline = qwen4_qsa_state.QsaDecline;
 const QsaDeclineReason = qwen4_qsa_state.QsaDeclineReason;
-const qsaAttnKernelEnabled = qwen4_qsa_state.qsaAttnKernelEnabled;
+pub const qsaAttnKernelEnabled = qwen4_qsa_state.qsaAttnKernelEnabled;
 const qsaEngagedBit = qwen4_qsa_state.qsaEngagedBit;
 const qsaWidthBucket = qwen4_qsa_state.qsaWidthBucket;
 const ssmFreeQsaState = qwen4_qsa_state.ssmFreeQsaState;
@@ -219,22 +219,42 @@ pub fn settleQsaAttnWidth(s: mlx.mlx_stream, cfg: *const model_mod.ModelConfig, 
         .dtype = .bfloat16,
     };
     const granted = try attn_kernels.grantedNsgt(s, base_key, 256);
+    const granted_slots: c_int = if (quant) try attn_kernels.grantedNsgtSlots(s, base_key, 256) else 0;
     var warmed: u64 = 0;
+    var warmed_slots: u64 = 0;
     for ([_]c_int{ 16, 4, 2, nsg }) |rung| {
         const nsgt = @max(nsg, @min(rung, granted));
         const bit = @as(u64, 1) << @intCast(nsgt);
-        if ((warmed & bit) != 0) continue;
-        warmed |= bit;
-        try attn_kernels.warmSplitKWidth(s, base_key, 256, nsgt);
+        if ((warmed & bit) == 0) {
+            warmed |= bit;
+            try attn_kernels.warmSplitKWidth(s, base_key, 256, nsgt);
+        }
+        if (quant) {
+            const snsgt = @max(nsg, @min(rung, granted_slots));
+            const sbit = @as(u64, 1) << @intCast(snsgt);
+            if ((warmed_slots & sbit) == 0) {
+                warmed_slots |= sbit;
+                try attn_kernels.warmSplitKSlotsWidth(s, base_key, 256, snsgt);
+            }
+        }
     }
     var seq: c_int = 1;
     while (seq <= max_s) : (seq += 1) {
         for ([_]c_int{ qsaAttnNSplit(), qsaAttnNSplitFor(seq, h_kv) }) |nsplit| {
             const nsgt = @max(nsg, @min(qsaAttnSimdgroups(seq, h_kv, nsg, nsplit), granted));
             const bit = @as(u64, 1) << @intCast(nsgt);
-            if ((warmed & bit) != 0) continue;
-            warmed |= bit;
-            try attn_kernels.warmSplitKWidth(s, base_key, 256, nsgt);
+            if ((warmed & bit) == 0) {
+                warmed |= bit;
+                try attn_kernels.warmSplitKWidth(s, base_key, 256, nsgt);
+            }
+            if (quant) {
+                const snsgt = @max(nsg, @min(qsaAttnSimdgroups(seq, h_kv, nsg, nsplit), granted_slots));
+                const sbit = @as(u64, 1) << @intCast(snsgt);
+                if ((warmed_slots & sbit) == 0) {
+                    warmed_slots |= sbit;
+                    try attn_kernels.warmSplitKSlotsWidth(s, base_key, 256, snsgt);
+                }
+            }
         }
     }
 }
@@ -1295,21 +1315,21 @@ fn sliceKv(s: mlx.mlx_stream, arr: mlx.mlx_array, len: c_int) !mlx.mlx_array {
 
 pub var qsa_batched_slots_override: ?bool = null;
 
-/// Whether S=1 batched-decode slots on quantized caches share ONE split-K launch
-/// (`attn_kernels.splitKAttnBatchedDispatch`) instead of N per-slot dispatches.
+/// Whether equal-width batched decode/verify slots (`qL >= 1`) on quantized caches share ONE
+/// split-K launch (`attn_kernels.splitKAttnBatchedDispatch`) instead of N per-slot dispatches.
 /// Default on; the override restores the per-slot arms (bit-identical either way —
 /// the slots launch runs each slot's rows through the same tiles/splits).
 pub fn qsaBatchedSlotsEnabled() bool {
     return qsa_batched_slots_override orelse true;
 }
 
-/// One batched decode step's sparse attention for slots whose rows all sit past the
+/// One batched decode/verify step's sparse attention for slots whose rows all sit past the
 /// indexer budget (the aligned arm's `cut == 0` case): a single slots split-K launch
 /// over the packed triples. Dense caches keep the per-slot solo dispatch (the slots
 /// kernel binds packed triples only). Null = declined; the caller keeps its arms.
 pub fn qsaBatchedSlotsAttn(
     s: mlx.mlx_stream,
-    q_rope: mlx.mlx_array, // [N, Hq, 1, 256] bf16
+    q_rope: mlx.mlx_array, // [N, Hq, qL, 256] bf16
     views: []DenseKVView,
     blocks: []const mlx.mlx_array,
     ratio: c_int,
@@ -1322,7 +1342,8 @@ pub fn qsaBatchedSlotsAttn(
     const qs = mlx.getShape(q_rope);
     if (qs.len != 4 or qs[0] < 2 or qs[0] > attn_kernels.QSA_ATTN_SLOTS_MAX) return null;
     const n: usize = @intCast(qs[0]);
-    if (qs[2] != 1 or qs[3] != 256 or ratio <= 0) return null;
+    const ql = qs[2];
+    if (!qsaSparseAttnServes(true, ql) or qs[3] != 256 or ratio <= 0) return null;
     if (mlx.mlx_array_dtype(q_rope) != .bfloat16) return null;
     if (views.len != n or blocks.len != n) return null;
     // Dense views carry a null `k_triple_q` even when `kv_cap > 0`; guard before reading its shape.
@@ -1337,7 +1358,8 @@ pub fn qsaBatchedSlotsAttn(
     const gqa = @divExact(qs[1], h_kv0);
     if (gqa <= 0 or gqa > 64) return null;
     // The key's q_shape[0] is the slot count; the solo key it embeds carries batch 1.
-    const nsplit = if (adaptive_nsplit) qsaAttnNSplitFor(1, h_kv0) else qsaAttnNSplit();
+    const nsplit = if (adaptive_nsplit) qsaAttnNSplitFor(ql, h_kv0) else qsaAttnNSplit();
+    const total_q_rows: c_int = @as(c_int, @intCast(n)) * ql;
     const key = QsaAttnCfgKey{
         .q_shape = ShapeKey.from(qs),
         .h_kv = h_kv0,
@@ -1347,7 +1369,7 @@ pub fn qsaBatchedSlotsAttn(
         .quant = true,
         .sparse = true,
         .nsg = @divTrunc(gqa + 7, 8),
-        .nsgt = qsaAttnSimdgroups(1, h_kv0, @divTrunc(gqa + 7, 8), nsplit),
+        .nsgt = qsaAttnSimdgroups(total_q_rows, h_kv0, @divTrunc(gqa + 7, 8), nsplit),
         .nsplit = nsplit,
         .bk = qsaAttnBk(),
         .ratio = ratio,
@@ -1362,7 +1384,7 @@ pub fn qsaBatchedSlotsAttn(
     }
     const out = (try attn_kernels.splitKAttnBatchedDispatch(s, q_rope, blocks, arrays[0..n], caps[0..n], attn_scale, key)) orelse return null;
     if (qsa_attn_engaged_bits.take(8)) {
-        log.info("[qsa-attn] engaged (slots={d} S=1 gqa={d} bk={d} nsplit={d})\n", .{ n, gqa, key.bk, key.nsplit });
+        log.info("[qsa-attn] engaged (slots={d} S={d} gqa={d} bk={d} nsplit={d})\n", .{ n, ql, gqa, key.bk, key.nsplit });
     }
     return out;
 }
@@ -1404,20 +1426,25 @@ pub fn qsaBatchedGatherAttnWith(
     if (masks.len != 0 and masks.len != n) return error.QsaBatchedGatherLen;
     if (out_arms.len != 0 and out_arms.len != n) return error.QsaBatchedGatherLen;
     const standin_sdpa = qwen4Standin().attn_sdpa;
-    // S=1 slots on block lists over quantized caches share ONE fused launch
-    // (the slots split-K kernel); a decline keeps the per-slot arms below.
-    // Eligibility mirrors the aligned arm's `cut == 0`: every slot's rows sit
-    // past the indexer budget, so no dense-prefix rows need the solo arm.
+    // Equal-width decode/verify slots on block lists over quantized caches share
+    // ONE fused launch (the slots split-K kernel); a decline keeps the per-slot
+    // arms below. Eligibility mirrors the aligned arm's `cut == 0`: every slot's
+    // rows sit past the indexer budget, so no dense-prefix rows need the solo arm.
     const all_blocks = for (blocks, 0..) |b, i| {
         if (b.ctx == null or (i < masks.len and masks[i].ctx != null)) break false;
     } else true;
     const all_past_budget = for (views) |*v| {
         if (budget > 0 and v.kShape()[2] - seq_len < budget + ratio - 1) break false;
     } else true;
-    if (seq_len == 1 and n >= 2 and n <= attn_kernels.QSA_ATTN_SLOTS_MAX and all_blocks and all_past_budget and !standin_sdpa) {
+    if (qsaSparseAttnServes(true, seq_len) and n >= 2 and n <= attn_kernels.QSA_ATTN_SLOTS_MAX and all_blocks and all_past_budget and !standin_sdpa) {
         if (try qsaBatchedSlotsAttn(s, q_rope, views, blocks, ratio, attn_scale, adaptive_nsplit)) |out| {
             if (out_arms.len == n) {
-                for (out_arms) |*a| a.* = .decode_gather;
+                const arm: QsaArm = switch (qsaWidthBucket(seq_len)) {
+                    0 => .decode_gather,
+                    1 => .verify_gather,
+                    else => .prefill_gather,
+                };
+                for (out_arms) |*a| a.* = arm;
             }
             return out;
         }
@@ -2102,6 +2129,270 @@ test "qsa batched slots S=1: one slots launch is byte-identical to per-slot spar
         const diff = try attn256MaxDiff(bat, want, s);
         errdefer std.debug.print("[qsa-batched-slots] {s} max diff {d}\n", .{ g.label, diff });
         try std.testing.expectEqual(@as(f32, 0), diff);
+    }
+}
+
+test "qsa batched slots verify qL=2..4: one slots launch is byte-identical to per-slot sparse solos" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const ta = std.testing.allocator;
+    qsa_batched_slots_override = true;
+    defer qsa_batched_slots_override = null;
+    qwen4_qsa_gather.qsa_batched_gather_override = true;
+    defer qwen4_qsa_gather.qsa_batched_gather_override = null;
+    var prng = std.Random.DefaultPrng.init(0x51a76);
+    const rnd = prng.random();
+    const ratio: c_int = 4;
+    const kb: c_int = 5;
+    const hkv: c_int = 2;
+    const hd: c_int = 256;
+    const scale: f32 = 1.0 / 16.0;
+    const geoms = [_]struct { hq: c_int, n: usize, ql: c_int, bits: u8, eval_slices: bool, label: []const u8 }{
+        .{ .hq = 16, .n = 2, .ql = 2, .bits = 8, .eval_slices = true, .label = "qwen4_moe gqa=8 n=2 qL=2 8b" },
+        .{ .hq = 16, .n = 4, .ql = 3, .bits = 8, .eval_slices = true, .label = "qwen4_moe gqa=8 n=4 qL=3 8b" },
+        .{ .hq = 24, .n = 3, .ql = 4, .bits = 6, .eval_slices = false, .label = "qwen4_exp gqa=12 n=3 qL=4 6b lazy" },
+        .{ .hq = 24, .n = 4, .ql = 4, .bits = 4, .eval_slices = true, .label = "qwen4_exp gqa=12 n=4 qL=4 4b" },
+    };
+    const all_caps = [_]c_int{ 384, 320, 448, 352 };
+    const all_kvs = [_]c_int{ 300, 257, 333, 289 };
+    for (geoms) |g| {
+        const hq = g.hq;
+        const n = g.n;
+        const ql = g.ql;
+        var qs: [4]mlx.mlx_array = undefined;
+        var views: [4]DenseKVView = undefined;
+        var quants: [4]struct { kq: kv_quant.QuantizedKV, vq: kv_quant.QuantizedKV } = undefined;
+        var fxs: [4]QsaBlockFixture = undefined;
+        var dense_kv: [4]struct { k: mlx.mlx_array, v: mlx.mlx_array } = undefined;
+        for (0..n) |i| {
+            qs[i] = try attn256RandBf16(rnd, &[_]c_int{ 1, hq, ql, hd }, s);
+            const kfull = try attn256RandBf16(rnd, &[_]c_int{ 1, hkv, all_caps[i], hd }, s);
+            defer _ = mlx.mlx_array_free(kfull);
+            const vfull = try attn256RandBf16(rnd, &[_]c_int{ 1, hkv, all_caps[i], hd }, s);
+            defer _ = mlx.mlx_array_free(vfull);
+            var kslice = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_slice(&kslice, kfull, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, hkv, all_kvs[i], hd }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+            var vslice = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_slice(&vslice, vfull, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, hkv, all_kvs[i], hd }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+            var kq_full = try kv_quant.quantizeAffine(s, kfull, 64, g.bits);
+            defer kq_full.deinit();
+            var vq_full = try kv_quant.quantizeAffine(s, vfull, 64, g.bits);
+            defer vq_full.deinit();
+            for ([_]mlx.mlx_array{ kq_full.q, kq_full.scales, kq_full.biases, vq_full.q, vq_full.scales, vq_full.biases }) |arr| try mlx.check(mlx.mlx_array_eval(arr));
+            quants[i].kq = .{
+                .q = try sliceKv(s, kq_full.q, all_kvs[i]),
+                .scales = try sliceKv(s, kq_full.scales, all_kvs[i]),
+                .biases = try sliceKv(s, kq_full.biases, all_kvs[i]),
+            };
+            quants[i].vq = .{
+                .q = try sliceKv(s, vq_full.q, all_kvs[i]),
+                .scales = try sliceKv(s, vq_full.scales, all_kvs[i]),
+                .biases = try sliceKv(s, vq_full.biases, all_kvs[i]),
+            };
+            if (g.eval_slices) {
+                for ([_]mlx.mlx_array{ quants[i].kq.q, quants[i].kq.scales, quants[i].kq.biases, quants[i].vq.q, quants[i].vq.scales, quants[i].vq.biases }) |arr| try mlx.check(mlx.mlx_array_eval(arr));
+            }
+            dense_kv[i].k = kslice;
+            dense_kv[i].v = vslice;
+        }
+        defer for (0..n) |i| {
+            _ = mlx.mlx_array_free(qs[i]);
+            quants[i].kq.deinit();
+            quants[i].vq.deinit();
+            _ = mlx.mlx_array_free(dense_kv[i].k);
+            _ = mlx.mlx_array_free(dense_kv[i].v);
+        };
+        for (0..n) |i| {
+            fxs[i] = try QsaBlockFixture.build(rnd, ql, all_kvs[i], kb, ratio);
+            views[i] = .{
+                .k = dense_kv[i].k,
+                .v = dense_kv[i].v,
+                .owned = false,
+                .kv_cap = all_caps[i],
+                .k_triple_q = quants[i].kq.q,
+                .k_triple_scales = quants[i].kq.scales,
+                .k_triple_biases = quants[i].kq.biases,
+                .v_triple_q = quants[i].vq.q,
+                .v_triple_scales = quants[i].vq.scales,
+                .v_triple_biases = quants[i].vq.biases,
+                .has_quant_triple = true,
+                .bits = g.bits,
+                .group_size = 64,
+            };
+        }
+        defer for (0..n) |i| fxs[i].deinit();
+
+        var q_bat = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_bat);
+        const qvec = mlx.mlx_vector_array_new_data(&qs, n);
+        defer _ = mlx.mlx_vector_array_free(qvec);
+        try mlx.check(mlx.mlx_concatenate_axis(&q_bat, qvec, 0, s));
+        var blks: [4]mlx.mlx_array = undefined;
+        for (0..n) |i| blks[i] = fxs[i].blocks;
+        const bat = (try qsaBatchedSlotsAttn(s, q_bat, views[0..n], blks[0..n], ratio, scale, false)) orelse return error.SlotsDeclined;
+        defer _ = mlx.mlx_array_free(bat);
+        try mlx.check(mlx.mlx_array_eval(bat));
+        {
+            var arms: [4]QsaArm = undefined;
+            const via_gather = try qsaBatchedGatherAttn(ta, s, q_bat, views[0..n], blks[0..n], &.{}, ratio, scale, arms[0..n], 0);
+            defer _ = mlx.mlx_array_free(via_gather);
+            for (arms[0..n]) |arm| try std.testing.expectEqual(QsaArm.verify_gather, arm);
+            try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(via_gather, bat, s));
+        }
+
+        var solos: [4]mlx.mlx_array = undefined;
+        for (0..n) |i| {
+            solos[i] = (try qsaSparseAttn(s, qs[i], &views[i], fxs[i].blocks, ratio, scale)) orelse return error.SlotsDeclined;
+        }
+        defer for (solos[0..n]) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+
+        var want = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(want);
+        const wvec = mlx.mlx_vector_array_new_data(&solos, n);
+        defer _ = mlx.mlx_vector_array_free(wvec);
+        try mlx.check(mlx.mlx_concatenate_axis(&want, wvec, 0, s));
+        const diff = try attn256MaxDiff(bat, want, s);
+        errdefer std.debug.print("[qsa-batched-slots-verify] {s} max diff {d}\n", .{ g.label, diff });
+        try std.testing.expectEqual(@as(f32, 0), diff);
+    }
+}
+
+test "qsa batched slots Cooler parity, KVCache.updatePacked kv_cap, and sealed zero-late-pipelines across NSGT rungs" {
+    try mlx.requireGpu();
+    const was_eng = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was_eng);
+    const s = mlx.gpuStream();
+    const es = mlx.engine.stream();
+    qsa_batched_slots_override = true;
+    defer qsa_batched_slots_override = null;
+
+    var cfg: model_mod.ModelConfig = .{};
+    cfg.head_dim = 256;
+    cfg.num_attention_heads = 16;
+    cfg.num_key_value_heads = 2;
+    cfg.indexer_compress_ratio = 4;
+    const kv_cfg: KVQuantConfig = .{ .scheme = .affine, .bits = 8, .group_size = 64 };
+    attn_kernels.forgetQsaGrants();
+    try settleQsaAttnWidth(es, &cfg, kv_cfg);
+
+    const core = @import("../tensor/core.zig");
+    const was_sealed = core.sealed;
+    defer core.sealed = was_sealed;
+
+    var prng = std.Random.DefaultPrng.init(0x51a77);
+    const rnd = prng.random();
+    const hq: c_int = 16;
+    const hkv: c_int = 2;
+    const hd: c_int = 256;
+    const ratio: c_int = 4;
+    const kb: c_int = 5;
+    const scale: f32 = 1.0 / 16.0;
+
+    // Exercise KVCache.updatePacked on Cooler -> verifies finishAffineMode sets kv_cap > 0
+    // and drives sushi_attn_qsa256_qsplit_slots across n in {2, 3, 4}, qL in {1, 2, 3, 4}, static & adaptive nsplit.
+    for ([_]struct { n: usize, ql: c_int, adaptive: bool }{
+        .{ .n = 2, .ql = 1, .adaptive = false },
+        .{ .n = 2, .ql = 2, .adaptive = false },
+        .{ .n = 4, .ql = 1, .adaptive = true },
+        .{ .n = 3, .ql = 3, .adaptive = false },
+        .{ .n = 4, .ql = 4, .adaptive = false },
+    }) |tc| {
+        core.sealed = false;
+        const kv_cache = @import("../kv_cache.zig");
+        var caches: [4]kv_cache.KVCache = undefined;
+        var inited: usize = 0;
+        defer for (caches[0..inited]) |*c| c.deinit();
+        var views: [4]DenseKVView = undefined;
+        var v_inited: usize = 0;
+        defer for (views[0..v_inited]) |*v| v.deinit();
+        var qs_m: [4]mlx.mlx_array = @splat(.{ .ctx = null });
+        defer for (qs_m[0..tc.n]) |a| {
+            if (a.ctx != null) _ = mlx.mlx_array_free(a);
+        };
+        var qs_e: [4]mlx.mlx_array = @splat(.{ .ctx = null });
+        defer for (qs_e[0..tc.n]) |a| {
+            if (a.ctx != null) _ = mlx.mlx_array_free(a);
+        };
+        var fxs: [4]QsaBlockFixture = undefined;
+        var fx_inited: usize = 0;
+        defer for (fxs[0..fx_inited]) |*f| f.deinit();
+        var blks_e: [4]mlx.mlx_array = @splat(.{ .ctx = null });
+        defer for (blks_e[0..tc.n]) |a| {
+            if (a.ctx != null) _ = mlx.mlx_array_free(a);
+        };
+        const kvs = [_]c_int{ 64, 80, 96, 72 };
+        for (0..tc.n) |i| {
+            caches[i] = try kv_cache.KVCache.initWithConfig(std.testing.allocator, 1, kv_cfg);
+            caches[i].bound(test_request_end);
+            inited = i + 1;
+            const km = try attn256RandBf16(rnd, &[_]c_int{ 1, hkv, kvs[i], hd }, s);
+            defer _ = mlx.mlx_array_free(km);
+            const vm = try attn256RandBf16(rnd, &[_]c_int{ 1, hkv, kvs[i], hd }, s);
+            defer _ = mlx.mlx_array_free(vm);
+            qs_m[i] = try attn256RandBf16(rnd, &[_]c_int{ 1, hq, tc.ql, hd }, s);
+            try mlx.check(mlx.mlx_array_eval(km));
+            try mlx.check(mlx.mlx_array_eval(vm));
+            try mlx.check(mlx.mlx_array_eval(qs_m[i]));
+            fxs[i] = try QsaBlockFixture.build(rnd, tc.ql, kvs[i], kb, ratio);
+            fx_inited = i + 1;
+            try mlx.check(mlx.mlx_array_eval(fxs[i].blocks));
+
+            const host = mlx.engine.enter(es);
+            defer host.end();
+            const ke = try mlx.newData(mlx.mlx_array_data_bfloat16(km), mlx.getShape(km), .bfloat16);
+            defer _ = mlx.mlx_array_free(ke);
+            const ve = try mlx.newData(mlx.mlx_array_data_bfloat16(vm), mlx.getShape(vm), .bfloat16);
+            defer _ = mlx.mlx_array_free(ve);
+            views[i] = try caches[i].updatePacked(0, ke, ve, es, 0);
+            v_inited = i + 1;
+            try std.testing.expect(views[i].kv_cap >= kvs[i]);
+            qs_e[i] = try mlx.newData(mlx.mlx_array_data_bfloat16(qs_m[i]), mlx.getShape(qs_m[i]), .bfloat16);
+            blks_e[i] = try mlx.newData(mlx.mlx_array_data_int32(fxs[i].blocks), mlx.getShape(fxs[i].blocks), .int32);
+        }
+
+        const host = mlx.engine.enter(es);
+        defer host.end();
+        // Run solo reference first (warms qsa256_qmerge + concat) before sealing for the slots call.
+        var solos: [4]mlx.mlx_array = @splat(.{ .ctx = null });
+        defer for (solos[0..tc.n]) |a| {
+            if (a.ctx != null) _ = mlx.mlx_array_free(a);
+        };
+        for (0..tc.n) |i| {
+            solos[i] = (try qsaSparseAttnWith(es, qs_e[i], &views[i], blks_e[i], ratio, scale, tc.adaptive)) orelse return error.SlotsDeclined;
+        }
+        var want = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(want);
+        const wvec = mlx.mlx_vector_array_new_data(&solos, tc.n);
+        defer _ = mlx.mlx_vector_array_free(wvec);
+        try mlx.check(mlx.mlx_concatenate_axis(&want, wvec, 0, es));
+        try mlx.check(mlx.mlx_array_eval(want));
+
+        var q_bat = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_bat);
+        const qvec = mlx.mlx_vector_array_new_data(&qs_e, tc.n);
+        defer _ = mlx.mlx_vector_array_free(qvec);
+        try mlx.check(mlx.mlx_concatenate_axis(&q_bat, qvec, 0, es));
+        try mlx.check(mlx.mlx_array_eval(q_bat));
+        // Warm blocks concat dtype/rank before sealing so only sushi_attn_qsa256_qsplit_slots is under seal.
+        var b_warm = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(b_warm);
+        const bvec = mlx.mlx_vector_array_new_data(&blks_e, tc.n);
+        defer _ = mlx.mlx_vector_array_free(bvec);
+        try mlx.check(mlx.mlx_concatenate_axis(&b_warm, bvec, 0, es));
+        try mlx.check(mlx.mlx_array_eval(b_warm));
+
+        core.sealed = true;
+        const late_before = mlx.engine.latePipelines();
+        const bat = (try qsaBatchedSlotsAttn(es, q_bat, views[0..tc.n], blks_e[0..tc.n], ratio, scale, tc.adaptive)) orelse return error.SlotsDeclined;
+        defer _ = mlx.mlx_array_free(bat);
+        try mlx.check(mlx.mlx_array_eval(bat));
+        try std.testing.expectEqual(late_before, mlx.engine.latePipelines());
+
+        const n_out: usize = tc.n * @as(usize, @intCast(hq * tc.ql * hd));
+        try std.testing.expectEqualSlices(u16, mlx.mlx_array_data_bfloat16(want).?[0..n_out], mlx.mlx_array_data_bfloat16(bat).?[0..n_out]);
     }
 }
 
