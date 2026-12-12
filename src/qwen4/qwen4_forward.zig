@@ -795,9 +795,9 @@ pub fn forwardQwen4VerifyRows(
             var pass_ctxs: [MAX_BATCH_ROWS]*ForwardCtx = undefined;
             var generations: [MAX_BATCH_ROWS]u64 = undefined;
             const kv_layer_idx: usize = if (vi.pass >= 1) vi.pass - 1 else layer_idx;
+            if (vi.pass == 0) if (layer.ple) |*pw| try qwen4_hc.addVerifyPleBatch(self, rows[0..initialized], pw, layer_idx);
             for (rows[0..initialized], 0..) |*row, i| {
                 self.fwd_gen = row.generation;
-                if (vi.pass == 0) if (layer.ple) |*pw| try qwen4_hc.addVerifyPle(self, row, pw, layer_idx, i);
                 if (vi.pass >= 1) {
                     const le = qwen4_qsa_state.loopExtraOf(&row.entries[layer_idx]).?;
                     attn_entries[i] = &le.extra_ssm[vi.pass - 1];
@@ -1154,10 +1154,7 @@ pub fn forwardQwen4DecodeRows(
             const folded_bound = bindFoldedVisit(loop_rt, layer, vi);
             defer if (folded_bound) restoreFoldedVisit(loop_rt, layer, vi);
 
-            if (vi.pass == 0) if (layer.ple) |*pw| for (live, 0..) |*row, i| {
-                self.fwd_gen = row.generation;
-                try qwen4_hc.addVerifyPle(self, row, pw, layer_idx, i);
-            };
+            if (vi.pass == 0) if (layer.ple) |*pw| try qwen4_hc.addVerifyPleBatch(self, live, pw, layer_idx);
 
             var attn_reads: [MAX_BATCH_ROWS]qwen4_hc.HcRead = undefined;
             try qwen4_hc.hcReadRows(self, live, &layer.hc_attn.?, &attn_reads);
