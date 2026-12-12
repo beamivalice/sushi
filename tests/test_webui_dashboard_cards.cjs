@@ -1016,6 +1016,8 @@ function collectElements(root, pred, out = []) {
     const LO = '#93c5fd', HI = '#1d4ed8';
     assert.equal(batchHue(1, 4, LO, HI), 'rgb(147, 197, 253)', 'batch 1 of 4 is the light sky blue');
     assert.equal(batchHue(4, 4, LO, HI), 'rgb(29, 78, 216)', 'batch 4 of 4 is the deep blue');
+    assert.equal(batchHue(1, 4, 'light-dark(#93c5fd, #bae6fd)', 'light-dark(#1d4ed8, #2563eb)'), 'rgb(147, 197, 253)', 'light-dark() CSS values resolve cleanly without NaN');
+    assert.equal(batchHue(4, 4, 'light-dark(#93c5fd, #bae6fd)', 'light-dark(#1d4ed8, #2563eb)'), 'rgb(29, 78, 216)', 'light-dark() deep blue resolves cleanly without NaN');
     assert.equal(batchHue(1, 8, LO, HI), 'rgb(147, 197, 253)', 'batch 1 of 8 stays the light sky blue');
     assert.equal(batchHue(8, 8, LO, HI), 'rgb(29, 78, 216)', 'batch 8 of 8 is the deep blue');
     const lum = (s) => { const m = s.match(/\d+/g).map(Number); return 0.2126 * m[0] + 0.7152 * m[1] + 0.0722 * m[2]; };

@@ -981,13 +981,15 @@ dialog.confirm .acts { display: flex; justify-content: flex-end; gap: var(--s2);
 
 #dashGenView { padding: 1px; gap: 1px; }
 #dashGenView button { height: 18px; padding: 0 7px; font-size: var(--fs-xs); }
-#dashPanel .dash-batch-legend, #dashPanel .dash-batch-mix { display: flex; align-items: center; gap: 4px var(--s2); font-size: var(--fs-xs); color: var(--text-2); min-width: 0; }
+#dashPanel .chart[data-gen-view="batch"] .chart-body { gap: 4px; }
+#dashPanel .chart[data-gen-view="batch"] #dashCCdec { flex: 0 0 162px; min-height: 162px; height: 162px; }
+#dashPanel .dash-batch-legend, #dashPanel .dash-batch-mix { display: flex; align-items: center; gap: 4px var(--s2); font-size: var(--fs-xs); color: var(--text-2); min-width: 0; line-height: 14px; }
 #dashPanel .dash-batch-legend { flex-wrap: wrap; }
 #dashPanel .dash-batch-legend[hidden], #dashPanel .dash-batch-mix[hidden] { display: none; }
 #dashPanel .dash-batch-ramp { display: inline-block; width: 72px; height: var(--s2); border-radius: var(--r-pill); background: linear-gradient(90deg, var(--batch-lo), var(--batch-hi)); flex: none; }
 #dashPanel .dash-batch-prefill-sw { display: inline-block; width: var(--s3); height: var(--s2); border-radius: var(--r-sm); background: var(--batch-prefill); flex: none; }
-#dashPanel .dash-batch-mix-lab { font-weight: 650; color: var(--text-3); flex: none; }
-#dashPanel .dash-batch-mix canvas { flex: 1; min-width: 0; height: 14px; }
+#dashPanel .dash-batch-mix-lab { font-weight: 650; color: var(--text-3); flex: none; width: 32px; text-align: right; }
+#dashPanel .chart .dash-batch-mix canvas { flex: 1 1 auto; min-width: 0; min-height: 0; height: 14px; max-height: 14px; }
 #dashPanel .legend { display: flex; gap: 6px var(--s3); font-weight: 450; color: var(--text-2); font-size: var(--fs-xs); flex-wrap: wrap; }
 #dashPanel .legend i { display: inline-block; width: 9px; height: 3px; border-radius: 2px; margin-right: 5px; vertical-align: middle; }
 #dashPanel .legend i.dash { height: 0; width: 13px; border-top: 2px dashed var(--warn); background: none; }
@@ -1201,6 +1203,11 @@ dialog.confirm .acts { display: flex; justify-content: flex-end; gap: var(--s2);
 #boardPanel .board-split-resizer.dragging::before { background: var(--accent); height: 52px; width: 4px; }
 #boardPanel .board-split-resizer:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 body.board-resizing, body.board-resizing * { cursor: col-resize !important; user-select: none !important; }
+#boardPanel .board-workers-resizer { position: relative; flex: none; height: 10px; cursor: row-resize; display: flex; align-items: center; justify-content: center; user-select: none; touch-action: none; border-top: 1px solid var(--border); background: var(--surface-2); border-radius: 0 0 var(--r-lg) var(--r-lg); }
+#boardPanel .board-workers-resizer::before { content: ""; width: 36px; height: 3px; border-radius: var(--r-pill); background: var(--border-strong); transition: background-color var(--dur-1) var(--ease-out), width var(--dur-1) var(--ease-out), height var(--dur-1) var(--ease-out); }
+#boardPanel .board-workers-resizer:hover::before, #boardPanel .board-workers-resizer:focus-visible::before, #boardPanel .board-workers-resizer.dragging::before { background: var(--accent); width: 52px; height: 4px; }
+#boardPanel .board-workers-resizer:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+body.board-resizing-y, body.board-resizing-y * { cursor: row-resize !important; user-select: none !important; }
 #boardPanel .card-h { display: flex; align-items: center; justify-content: space-between; gap: var(--s2); }
 #boardPanel #boardFeedback { font-size: var(--fs-xs); font-weight: 500; }
 #boardPanel #boardFeedback.err { color: var(--err); }
@@ -1220,8 +1227,7 @@ body.board-resizing, body.board-resizing * { cursor: col-resize !important; user
 #boardPanel .board-coord-badge.is-standby { opacity: .85; }
 #boardPanel .board-coord-badge .board-coord-name { color: var(--accent); font-weight: 650; }
 #boardPanel .board-coord-badge .board-coord-state { color: var(--text-2); font-weight: 550; }
-/* Compact single-line workers table: ~5-6 rows visible before scrolling, sticky thead, visible thin scrollbar */
-#boardPanel #boardWorkersCard > .board-workers-scroll { padding: 0; max-height: 248px; overflow-y: auto; overflow-x: auto; scrollbar-gutter: stable; scrollbar-width: thin; border-radius: 0 0 var(--r-lg) var(--r-lg); }
+#boardPanel #boardWorkersCard > .board-workers-scroll { padding: 0; max-height: var(--bw-scroll-max, 181px); overflow-y: auto; overflow-x: auto; scrollbar-gutter: stable; scrollbar-width: thin; }
 #boardPanel .board-workers-scroll::-webkit-scrollbar { width: 10px; height: 10px; }
 #boardPanel .board-workers-scroll::-webkit-scrollbar-track { background: var(--surface-2); }
 #boardPanel .board-workers-scroll::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--text-3) 55%, var(--surface-3)); border-radius: var(--r-pill); border: 2px solid var(--surface-2); }
@@ -1519,16 +1525,16 @@ body.board-resizing, body.board-resizing * { cursor: col-resize !important; user
   #boardPanel .board-create-pane.ui-pane { max-height: min(40vh, calc(100dvh - 460px)); overflow-y: auto; }
   #boardPanel #boardWorkersCard { flex: none; }
   #boardPanel #boardWorkersCard .card-h { padding: 6px var(--s4); font-size: var(--fs-sm); }
-  #boardPanel #boardWorkersCard > .board-workers-scroll { padding: 0; max-height: 132px; overflow-y: auto; border-radius: 0 0 var(--r-lg) var(--r-lg); }
-  #boardPanel #boardWorkersCard > #boardCreatePane:not([hidden]) + .board-workers-scroll { max-height: 108px; }
+  #boardPanel #boardWorkersCard > .board-workers-scroll { padding: 0; max-height: var(--bw-scroll-max, 181px); overflow-y: auto; }
+  #boardPanel #boardWorkersCard > #boardCreatePane:not([hidden]) + .board-workers-scroll { max-height: min(var(--bw-scroll-max, 181px), 108px); }
   #boardPanel .board-workspace { flex: 1 1 auto; height: auto; min-height: 0; }
 }
 @media (min-width: 1100px) and (min-height: 800px) {
-  #boardPanel #boardWorkersCard > .board-workers-scroll { max-height: 208px; }
-  #boardPanel #boardWorkersCard > #boardCreatePane:not([hidden]) + .board-workers-scroll { max-height: 120px; }
+  #boardPanel #boardWorkersCard > .board-workers-scroll { max-height: var(--bw-scroll-max, 181px); }
+  #boardPanel #boardWorkersCard > #boardCreatePane:not([hidden]) + .board-workers-scroll { max-height: min(var(--bw-scroll-max, 181px), 120px); }
 }
 @media (min-width: 1100px) and (min-height: 860px) {
-  #boardPanel #boardWorkersCard > .board-workers-scroll { max-height: 248px; }
-  #boardPanel #boardWorkersCard > #boardCreatePane:not([hidden]) + .board-workers-scroll { max-height: 148px; }
+  #boardPanel #boardWorkersCard > .board-workers-scroll { max-height: var(--bw-scroll-max, 181px); }
+  #boardPanel #boardWorkersCard > #boardCreatePane:not([hidden]) + .board-workers-scroll { max-height: min(var(--bw-scroll-max, 181px), 148px); }
 }
 

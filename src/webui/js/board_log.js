@@ -1,10 +1,3 @@
-/* ============================================================================
-   Board Live Log Drawer Module (`src/webui/js/board_log.js`)
-   Live session viewer (`#boardLogDrawer`) with 24px PixelAvatar, Full Access/Read Only pill,
-   model chip, category filter chips (including `compaction` events), live
-   streaming cards (tool / thinking / assistant), direct steer composer, and
-   Stop / Terminate controls.
-   ============================================================================ */
 (() => {
   "use strict";
 
@@ -34,8 +27,6 @@
       String(entry.category || "").toLowerCase() === "compaction";
   }
 
-  // Split streaming markdown into a finalized prefix (complete top-level blocks
-  // separated by blank lines outside open code fences) and the active trailing block.
   function splitStableMarkdownPrefix(text) {
     if (!text || text.indexOf("\n\n") === -1) return { stable: "", tail: text || "" };
     let fenceChar = "";
@@ -379,10 +370,6 @@
       }
 
       if (safeCat === "board") {
-        // Prefer the full message text: `summary` is a whitespace-collapsed lead-in preview
-        // (<=240 bytes server-side, delivery tag + truncated text) that destroys Markdown structure.
-        // Render the complete text inline (same Markdown quality as the feed) and keep the summary
-        // available in Details only when it adds information beyond the text.
         const bodyText = fullText || summaryText;
         let renderedBody = null;
         if (bodyText) {
@@ -466,7 +453,6 @@
         return false;
       }
 
-      // Batch all scroll layout reads BEFORE any DOM writes.
       const scrollBox = q("boardSessionBody");
       const bodyNearBottom = scrollBox ? scrollBox.scrollHeight - scrollBox.scrollTop - scrollBox.clientHeight < 64 : false;
       let toolCard = container.querySelector(".live-tool");
@@ -569,7 +555,6 @@
         asstBody = null;
       }
 
-      // Batch all scrollTop writes AFTER all DOM mutations.
       if (thinkUpdated && thinkNearBottom && thinkBody) thinkBody.scrollTop = thinkBody.scrollHeight;
       if (asstUpdated && asstNearBottom && asstBody) asstBody.scrollTop = asstBody.scrollHeight;
       if (scrollBox && bodyNearBottom) scrollBox.scrollTop = scrollBox.scrollHeight;
@@ -672,7 +657,6 @@
       const since = reset ? 0 : logHead;
       const wid = logWorker.wid;
       const cat = logCategory;
-      // Backend /log accepts the 6 canonical server categories; compaction events live under lifecycle with kind="compaction".
       const apiCat = cat === "compaction" ? "lifecycle" : cat;
       const url = `/api/board/workers/${encodeURIComponent(wid)}/log?category=${encodeURIComponent(apiCat)}&since=${since}&limit=${LOG_LIMIT}`;
       let retryReset = false;
@@ -741,7 +725,6 @@
       } finally {
         if (logFetchingGen === gen) logFetchingGen = null;
         if (stopOn404) {
-          // Pruned worker: keep polling stopped.
         } else if (retryReset) {
           fetchWorkerLogs({ reset: true, gen, signal });
         } else {
