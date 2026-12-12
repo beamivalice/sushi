@@ -1,6 +1,3 @@
-/* ------------------------------------------------------------
-   SSE helper
-   ------------------------------------------------------------ */
 function readSsePayloads(buffer, onPayload, flush = false, normalized = false) {
   if (!normalized && buffer.includes("\r")) buffer = buffer.replace(/\r\n/g, "\n");
   let cursor = 0;
@@ -29,9 +26,6 @@ function readSsePayloads(buffer, onPayload, flush = false, normalized = false) {
   return rest;
 }
 
-/* ------------------------------------------------------------
-   Server status + version
-   ------------------------------------------------------------ */
 /* The SSD prefix cache's use, from /props `settings.prefix_cache`; hidden while the tier is off. */
 function prefixCacheMeter(pc) {
   const budget = Number(pc?.disk_bytes ?? 0);
@@ -97,9 +91,6 @@ function loadVersion() {
     .catch(() => {});
 }
 
-/* ------------------------------------------------------------
-   Self-update: the server offers a newer release and restarts into it
-   ------------------------------------------------------------ */
 const UPDATE_KEY = "sushi-update-pending";
 let updateFrom = "";
 function showUpdate(update) {
@@ -154,9 +145,6 @@ $("updateButton").onclick = async () => {
   window.location.reload();
 };
 
-/* ------------------------------------------------------------
-   Chat options
-   ------------------------------------------------------------ */
 const OPTIONS_KEY = "sushi-chat-options";
 const optionFields = ["optSystem", "optMaxTokens", "optTemperature", "optTopP", "optTopK", "optMinP"];
 function loadChatOptions() {
@@ -218,9 +206,6 @@ $("chatOptionsReset").onclick = () => {
   toast("Chat settings reset", "ok");
 };
 
-/* ------------------------------------------------------------
-   Collapsible sidebars: in-flow on desktop, overlay drawers on phones
-   ------------------------------------------------------------ */
 const chatAsideSides = {
   left: { class: "left-open", storageKey: "sushi-chat-left", toggleId: "sidebarToggle" },
   right: { class: "right-open", storageKey: "sushi-chat-right", toggleId: "rightbarToggle" },
@@ -257,9 +242,6 @@ $("rightbarToggle").onclick = () => toggleChatAside("right");
 $("composerModelLabel").onclick = () => setChatAside("right", true);
 window.matchMedia("(max-width: 880px)").addEventListener("change", applyChatAsideDefaults);
 
-/* ------------------------------------------------------------
-   Models and thinking effort (from GET /v1/models)
-   ------------------------------------------------------------ */
 let modelCatalog = [];
 let modelCatalogById = new Map();
 let pickedModel = "";
@@ -432,9 +414,6 @@ $("effortSelect").addEventListener("change", () => {
   if (typeof syncModelChrome === "function") syncModelChrome();
 });
 
-/* ------------------------------------------------------------
-   Conversations (kept in this browser)
-   ------------------------------------------------------------ */
 const CHATS_KEY = "sushi-chats";
 const MAX_SAVED_CHATS = 50;
 const MAX_CHAT_IMAGES = 8;
@@ -973,9 +952,6 @@ function newChat() {
 }
 $("newChatButton").onclick = newChat;
 
-/* ------------------------------------------------------------
-   Transcript
-   ------------------------------------------------------------ */
 function messageTools(message, extras = []) {
   const tools = el("div", "msg-tools");
   for (const extra of extras) tools.appendChild(extra);
@@ -1253,9 +1229,6 @@ function scrollChat(force = false) {
   if (force || isChatAtBottom(scroller)) scroller.scrollTop = scroller.scrollHeight;
 }
 
-/* ------------------------------------------------------------
-   Last-request readout: live counts while streaming, then the server's own usage + timings
-   ------------------------------------------------------------ */
 const perfMon = {
   startedAt: 0,
   firstAt: 0,
@@ -1335,9 +1308,6 @@ const perfMon = {
   },
 };
 
-/* ------------------------------------------------------------
-   Attachments
-   ------------------------------------------------------------ */
 function renderComposerAttachments() {
   const host = $("composerAttachRow");
   host.textContent = "";
@@ -1395,9 +1365,6 @@ async function addComposerFiles(fileList) {
   renderComposerAttachments();
 }
 
-/* ------------------------------------------------------------
-   Chat Redesign Chrome (SushiUI stage header, sidebar search, empty state, domain inspector)
-   ------------------------------------------------------------ */
 let chatFilterText = "";
 let chatConvCountPill = null;
 let chatCachePctPill = null;
