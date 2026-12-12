@@ -570,6 +570,52 @@ fn planDigest(tree: *const TreeHashes, knobs: BuildKnobs, index: usize) [64]u8 {
     return std.fmt.bytesToHex(sum, .lower);
 }
 
+// Only the multiline literals in these audited modules are Metal. Keep all Zig
+// logic, including dense_i8_tile, COMBINE_PLANES, input names and KernelSpecs.
+// Never infer shader-only status from a Zig filename pattern.
+fn hasEmbeddedMetal(rel: []const u8) bool {
+    for ([_][]const u8{
+        "exl3/project_rows_source.zig",
+        "exl3/kernels_source_i8.zig",
+        "exl3/rate_groups_kernels.zig",
+        "tensor/metallib_exl3_rg.zig",
+    }) |path| {
+        if (std.mem.eql(u8, rel, path)) return true;
+    }
+    return false;
+}
+
+// Compact in place AFTER hashing the original bytes for PSO trust. A Zig
+// multiline string occupies consecutive lines starting with two backslashes.
+// Keep one empty literal per run so moving a shader across host code is visible.
+fn hostSource(bytes: []u8) []const u8 {
+    var used: usize = 0;
+    var in_shader = false;
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |line| {
+        const shader = std.mem.startsWith(u8, std.mem.trimStart(u8, line, " \t"), "\\\\");
+        if (shader and in_shader) continue;
+        in_shader = shader;
+        const kept = if (shader) "\\\\" else line;
+        std.mem.copyForwards(u8, bytes[used..][0..kept.len], kept);
+        used += kept.len;
+        if (lines.index != null) {
+            bytes[used] = '\n';
+            used += 1;
+        }
+    }
+    return bytes[0..used];
+}
+
+fn hashFile(digest: *Sha256, rel: []const u8, bytes: []const u8) void {
+    var len_le: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_le, bytes.len, .little);
+    digest.update(rel);
+    digest.update("\x00");
+    digest.update(&len_le);
+    digest.update(bytes);
+}
+
 fn hashFileList(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -597,16 +643,10 @@ fn hashFileList(
             reader.interface.tossBuffered();
         }
 
-        var len_le: [8]u8 = undefined;
-        std.mem.writeInt(u64, &len_le, read_buf.items.len, .little);
-        // Dry allocation traces execute host dispatch only. Keep every host file, including kernel wrappers.
-        for ([_]*Sha256{ &h, &host }) |digest| {
-            if (digest == &host and std.mem.endsWith(u8, rel, ".metal")) continue;
-            digest.update(rel);
-            digest.update("\x00");
-            digest.update(&len_le);
-            digest.update(read_buf.items);
-        }
+        hashFile(&h, rel, read_buf.items);
+        if (std.mem.endsWith(u8, rel, ".metal")) continue;
+        const bytes = if (hasEmbeddedMetal(rel)) hostSource(read_buf.items) else read_buf.items;
+        hashFile(&host, rel, bytes);
     }
     host.final(plan);
     var sum: [Sha256.digest_length]u8 = undefined;
@@ -839,4 +879,38 @@ test "engine digest: symlinked arch dirs are hashed recursively and broken symli
     // A broken symlink inside src/ must fail closed rather than silently hashing zero files.
     try tmp.dir.symLink(io, "does_not_exist.zig", "src/broken.zig", .{});
     try std.testing.expectError(error.FileNotFound, computeTree(io, a, tmp.dir));
+}
+
+test "host plan digest separates embedded Metal from host dispatch in the same Zig file" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_][]const u8{
+        "src/exl3/project_rows_source.zig",
+        "src/exl3/kernels_source_i8.zig",
+        "src/exl3/rate_groups_kernels.zig",
+        "src/tensor/metallib_exl3_rg.zig",
+        "src/exl3/unknown_source.zig",
+    }) |path| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try writeTestFile(io, tmp.dir, "src/dsv41/arch.zig", "");
+        const before = "const body =\n    \\\\return x;\n;\n";
+        const after = "const body =\n    \\\\float y = x;\n    \\\\return y;\n;\n";
+        const host = "pub const COMBINE_PLANES = 24;\n";
+        var plans: [3][64]u8 = undefined;
+        var engines: [3][64]u8 = undefined;
+        for ([_][]const u8{ before ++ host, after ++ host, after ++ "pub const COMBINE_PLANES = 12;\n" }, 0..) |data, j| {
+            try writeTestFile(io, tmp.dir, path, data);
+            var tree = try computeTree(io, a, tmp.dir);
+            defer tree.deinit(a);
+            var resolved = try resolve(a, &tree, .{});
+            defer resolved.deinit(a);
+            plans[j] = planDigest(&tree, .{}, 0);
+            engines[j] = resolved.forArch("dsv41")[0..64].*;
+        }
+        try std.testing.expectEqual(!std.mem.endsWith(u8, path, "unknown_source.zig"), std.mem.eql(u8, &plans[0], &plans[1]));
+        try std.testing.expect(!std.mem.eql(u8, &plans[1], &plans[2]));
+        try std.testing.expect(!std.mem.eql(u8, &engines[0], &engines[1]));
+        try std.testing.expect(!std.mem.eql(u8, &engines[1], &engines[2]));
+    }
 }
