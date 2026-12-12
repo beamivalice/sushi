@@ -920,6 +920,14 @@ fn rowsOf(arr: mlx.mlx_array, from: c_int, to: c_int, s: mlx.mlx_stream) !mlx.ml
 /// The state serial decode holds after the first `rows` verify rows. `conv_input` is the verify's
 /// convolution input [1, 3 + R, C].
 pub fn replayState(rep: Replay, conv_input: mlx.mlx_array, rows: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
+    const res = try replayStateInto(rep, conv_input, rows, .{}, s);
+    if (res.conv_state.ctx != null) _ = mlx.mlx_array_free(res.conv_state);
+    return res.ssm_state;
+}
+
+/// Like `replayState`, optionally writing the replayed `ssm_state` and `conv_state` directly into
+/// caller-provided sole Cooler fixed-ring buffers (`dsts`) to avoid post-replay `copy_into` passes.
+pub fn replayStateInto(rep: Replay, conv_input: mlx.mlx_array, rows: c_int, dsts: ssm_cache.ReplayDirectDsts, s: mlx.mlx_stream) !ssm_cache.ReplayIntoResult {
     // Slot by slot behind the defer: a literal of `try`s owns nothing until its last one returns.
     var parts: [4]mlx.mlx_array = @splat(.{ .ctx = null });
     defer for (parts) |p| if (p.ctx != null) {
@@ -943,11 +951,32 @@ pub fn replayState(rep: Replay, conv_input: mlx.mlx_array, rows: c_int, s: mlx.m
         .k_scale = rep.k_scale,
         .gate_dtype = rep.gate_dtype,
     };
-    var r = (try step(rep.geo, rows, in, false, s)) orelse return error.GdnReplayUnavailable;
+    var r = (try stepInto(rep.geo, rows, in, false, .{
+        .conv_out = dsts.conv_out,
+        .ssm_out = dsts.ssm_out,
+    }, s)) orelse return error.GdnReplayUnavailable;
     defer r.deinit();
+    const direct_ssm = if (dsts.ssm_out) |d|
+        mlx.engine.isOurs(r.ssm_state) and mlx.engine.isOurs(d) and mlx.engine.storeKey(r.ssm_state) == mlx.engine.storeKey(d)
+    else
+        false;
+    const direct_conv = if (dsts.conv_out) |d|
+        mlx.engine.isOurs(r.conv_state) and mlx.engine.isOurs(d) and mlx.engine.storeKey(r.conv_state) == mlx.engine.storeKey(d)
+    else
+        false;
     const state = r.ssm_state;
     r.ssm_state = .{ .ctx = null };
-    return state;
+    const conv = if (direct_conv) blk: {
+        const c = r.conv_state;
+        r.conv_state = .{ .ctx = null };
+        break :blk c;
+    } else mlx.mlx_array{ .ctx = null };
+    return .{
+        .ssm_state = state,
+        .conv_state = conv,
+        .direct_ssm = direct_ssm,
+        .direct_conv = direct_conv,
+    };
 }
 
 pub const replay_vtable: ssm_cache.ReplayVTable = .{
@@ -967,6 +996,23 @@ pub const replay_vtable: ssm_cache.ReplayVTable = .{
         fn f(raw: *const anyopaque, conv_input: mlx.mlx_array, rows: c_int, s: mlx.mlx_stream) anyerror!mlx.mlx_array {
             const rep: *const Replay = @ptrCast(@alignCast(raw));
             return replayState(rep.*, conv_input, rows, s);
+        }
+    }.f,
+    .pre_state_info = struct {
+        fn f(raw: *const anyopaque) ?ssm_cache.ReplayPreStateInfo {
+            const rep: *const Replay = @ptrCast(@alignCast(raw));
+            if (rep.pre_state.ctx == null) return null;
+            return .{
+                .key = if (mlx.engine.isOurs(rep.pre_state)) mlx.engine.storeKey(rep.pre_state) else null,
+                .elems = mlx.mlx_array_size(rep.pre_state),
+                .dtype = mlx.mlx_array_dtype(rep.pre_state),
+            };
+        }
+    }.f,
+    .replay_state_into = struct {
+        fn f(raw: *const anyopaque, conv_input: mlx.mlx_array, rows: c_int, dsts: ssm_cache.ReplayDirectDsts, s: mlx.mlx_stream) anyerror!ssm_cache.ReplayIntoResult {
+            const rep: *const Replay = @ptrCast(@alignCast(raw));
+            return replayStateInto(rep.*, conv_input, rows, dsts, s);
         }
     }.f,
 };

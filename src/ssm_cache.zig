@@ -57,10 +57,30 @@ pub fn InlineSlot(comptime capacity: usize, comptime alignment: usize, comptime 
     };
 }
 
+pub const ReplayDirectDsts = struct {
+    ssm_out: ?mlx.mlx_array = null,
+    conv_out: ?mlx.mlx_array = null,
+};
+
+pub const ReplayIntoResult = struct {
+    ssm_state: mlx.mlx_array,
+    conv_state: mlx.mlx_array = .{ .ctx = null },
+    direct_ssm: bool = false,
+    direct_conv: bool = false,
+};
+
+pub const ReplayPreStateInfo = struct {
+    key: ?usize,
+    elems: usize,
+    dtype: mlx.mlx_dtype,
+};
+
 pub const ReplayVTable = struct {
     held: *const fn (*const anyopaque) bool,
     deinit: *const fn (*anyopaque) void,
     replay_state: *const fn (*const anyopaque, mlx.mlx_array, c_int, mlx.mlx_stream) anyerror!mlx.mlx_array,
+    pre_state_info: ?*const fn (*const anyopaque) ?ReplayPreStateInfo = null,
+    replay_state_into: ?*const fn (*const anyopaque, mlx.mlx_array, c_int, ReplayDirectDsts, mlx.mlx_stream) anyerror!ReplayIntoResult = null,
 };
 
 pub const ReplaySlot = struct {
@@ -80,6 +100,23 @@ pub const ReplaySlot = struct {
     pub fn replayState(self: *const ReplaySlot, conv_input: mlx.mlx_array, rows: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
         const vt = self.raw.vtable orelse return .{ .ctx = null };
         return vt.replay_state(@ptrCast(&self.raw.storage), conv_input, rows, s);
+    }
+
+    pub fn preStateInfo(self: *const ReplaySlot) ?ReplayPreStateInfo {
+        const vt = self.raw.vtable orelse return null;
+        const f = vt.pre_state_info orelse return null;
+        return f(@ptrCast(&self.raw.storage));
+    }
+
+    pub fn hasReplayInto(self: *const ReplaySlot) bool {
+        const vt = self.raw.vtable orelse return false;
+        return vt.replay_state_into != null;
+    }
+
+    pub fn replayStateInto(self: *const ReplaySlot, conv_input: mlx.mlx_array, rows: c_int, dsts: ReplayDirectDsts, s: mlx.mlx_stream) !ReplayIntoResult {
+        const vt = self.raw.vtable orelse return .{ .ssm_state = .{ .ctx = null } };
+        if (vt.replay_state_into) |f| return f(@ptrCast(&self.raw.storage), conv_input, rows, dsts, s);
+        return .{ .ssm_state = try vt.replay_state(@ptrCast(&self.raw.storage), conv_input, rows, s) };
     }
 
     pub fn init(self: *ReplaySlot, comptime T: type, vt: *const ReplayVTable) *T {
@@ -560,6 +597,44 @@ pub fn ssmRollbackFromCapture(entry: *SSMCacheEntry, accepted: u32, verify_len: 
     return ssmRollbackFromCaptureWith(entry, accepted, verify_len, s, null);
 }
 
+const RollbackDirectSlot = struct { slot: u1, owner: mlx.mlx_array, held_by_view: bool };
+
+fn pickRollbackRingSlot(
+    blocks: *const [2]?mlx.mlx_array,
+    turn: u1,
+    current_view: mlx.mlx_array,
+    avoid_key: ?usize,
+    elems: usize,
+    dtype: mlx.mlx_dtype,
+    s: mlx.mlx_stream,
+) ?RollbackDirectSlot {
+    if (!mlx.engine.isStream(s)) return null;
+    for ([2]u1{ turn, turn ^ 1 }) |idx| {
+        const b = blocks[idx] orelse continue;
+        if (!mlx.engine.isOurs(b)) continue;
+        if (mlx.mlx_array_dtype(b) != dtype) continue;
+        const sh = mlx.getShape(b);
+        if (sh.len != 2 or sh[1] != 1 or sh[0] < 0 or @as(usize, @intCast(sh[0])) < elems) continue;
+        if (avoid_key) |ak| if (mlx.engine.storeKey(b) == ak) continue;
+        if (mlx.engine.sole(b) catch false) return .{ .slot = idx, .owner = b, .held_by_view = false };
+        if (current_view.ctx != null and (mlx.engine.soleWithView(b, current_view) catch false)) {
+            return .{ .slot = idx, .owner = b, .held_by_view = true };
+        }
+    }
+    return null;
+}
+
+fn bothRingSlotsHeld(blocks: *const [2]?mlx.mlx_array, current_view: mlx.mlx_array) bool {
+    const b0 = blocks[0] orelse return false;
+    const b1 = blocks[1] orelse return false;
+    if (!mlx.engine.isOurs(b0) or !mlx.engine.isOurs(b1)) return false;
+    for ([2]mlx.mlx_array{ b0, b1 }) |b| {
+        if (mlx.engine.sole(b) catch false) return false;
+        if (current_view.ctx != null and (mlx.engine.soleWithView(b, current_view) catch false)) return false;
+    }
+    return true;
+}
+
 pub fn ssmRollbackFromCaptureWith(entry: *SSMCacheEntry, accepted: u32, verify_len: u32, s: mlx.mlx_stream, hooks: ?*const AuxHooks) !void {
     // Per-request aux state beside the recurrent pair. PLE layer: the conv
     // window + token history slice at 1+accepted (same shape as conv_state
@@ -567,6 +642,7 @@ pub fn ssmRollbackFromCaptureWith(entry: *SSMCacheEntry, accepted: u32, verify_l
     var patch_conv = false;
     var patch_ssm = false;
     var patch_aux = false;
+    var conv_done = false;
     if (entry.spec_ple_input.ctx != null) {
         const ci_shape = mlx.getShape(entry.spec_ple_input); // [B, state_len+T, hc*H]
         const state_len = ci_shape[1] - @as(c_int, @intCast(verify_len));
@@ -595,16 +671,101 @@ pub fn ssmRollbackFromCaptureWith(entry: *SSMCacheEntry, accepted: u32, verify_l
     }
     const acc: c_int = @intCast(accepted);
     if (entry.spec_state_seq.ctx == null and entry.spec_replay.held() and entry.spec_conv_input.ctx != null) {
-        const replayed = try entry.spec_replay.replayState(entry.spec_conv_input, acc + 1, s);
-        _ = mlx.mlx_array_free(entry.ssm_state);
-        entry.ssm_state = .{ .ctx = null };
-        if (entry.ssm_fixed[0] != null) {
-            defer _ = mlx.mlx_array_free(replayed);
-            entry.ssm_state = try fixed_ring.storeFixedPair(&entry.ssm_fixed, &entry.ssm_turn, replayed, @intCast(mlx.mlx_array_size(replayed)), s);
+        if (entry.spec_replay.hasReplayInto() and mlx.engine.isStream(s) and (entry.ssm_fixed[0] != null or entry.conv_fixed[0] != null)) {
+            const pre_info = entry.spec_replay.preStateInfo();
+            const ssm_slot = if (entry.ssm_fixed[0] != null) blk: {
+                const info = pre_info orelse break :blk null;
+                if (info.elems == 0) break :blk null;
+                break :blk pickRollbackRingSlot(&entry.ssm_fixed, entry.ssm_turn, entry.ssm_state, info.key, info.elems, info.dtype, s);
+            } else null;
+
+            // Fail fast without mutating entry state or launching GPU work if ssm_fixed has no available slot.
+            if (entry.ssm_fixed[0] != null and ssm_slot == null and bothRingSlotsHeld(&entry.ssm_fixed, entry.ssm_state)) {
+                return error.FixedBlocksHeld;
+            }
+
+            const ci_shape = mlx.getShape(entry.spec_conv_input);
+            const km1 = ci_shape[1] - @as(c_int, @intCast(verify_len));
+            const conv_eligible = km1 == 3 and entry.conv_fixed[0] != null and mlx.mlx_array_dtype(entry.spec_conv_input) == .bfloat16 and ci_shape[0] == 1 and ci_shape[2] > 0;
+            const conv_in_key: ?usize = if (mlx.engine.isOurs(entry.spec_conv_input)) mlx.engine.storeKey(entry.spec_conv_input) else null;
+            const conv_elems: usize = if (conv_eligible) @intCast(@as(i64, ci_shape[0]) * 3 * ci_shape[2]) else 0;
+            const conv_slot = if (conv_eligible)
+                pickRollbackRingSlot(&entry.conv_fixed, entry.conv_turn, entry.conv_state, conv_in_key, conv_elems, .bfloat16, s)
+            else
+                null;
+            if (entry.conv_fixed[0] != null and conv_slot == null and bothRingSlotsHeld(&entry.conv_fixed, entry.conv_state)) {
+                return error.FixedBlocksHeld;
+            }
+
+            // Drop the current view pre-launch only when it is the sole extra reference on the
+            // target ring slot (`store.refs == 2 -> 1`) so `kernel.launchInPlace` observes `sole`.
+            if (ssm_slot) |ds| {
+                if (ds.held_by_view and entry.ssm_state.ctx != null) {
+                    _ = mlx.mlx_array_free(entry.ssm_state);
+                    entry.ssm_state = .{ .ctx = null };
+                }
+            }
+            if (conv_slot) |dc| {
+                if (dc.held_by_view and entry.conv_state.ctx != null) {
+                    _ = mlx.mlx_array_free(entry.conv_state);
+                    entry.conv_state = .{ .ctx = null };
+                }
+            }
+
+            var res = try entry.spec_replay.replayStateInto(
+                entry.spec_conv_input,
+                acc + 1,
+                .{
+                    .ssm_out = if (ssm_slot) |d| d.owner else null,
+                    .conv_out = if (conv_slot) |d| d.owner else null,
+                },
+                s,
+            );
+            errdefer {
+                if (res.ssm_state.ctx != null) _ = mlx.mlx_array_free(res.ssm_state);
+                if (res.conv_state.ctx != null) _ = mlx.mlx_array_free(res.conv_state);
+            }
+            if (entry.ssm_state.ctx != null) {
+                _ = mlx.mlx_array_free(entry.ssm_state);
+                entry.ssm_state = .{ .ctx = null };
+            }
+            if (res.direct_ssm and ssm_slot != null) {
+                entry.ssm_state = res.ssm_state;
+                res.ssm_state = .{ .ctx = null };
+                entry.ssm_turn = ssm_slot.?.slot ^ 1;
+            } else if (entry.ssm_fixed[0] != null) {
+                const replayed = res.ssm_state;
+                res.ssm_state = .{ .ctx = null };
+                defer _ = mlx.mlx_array_free(replayed);
+                entry.ssm_state = try fixed_ring.storeFixedPair(&entry.ssm_fixed, &entry.ssm_turn, replayed, @intCast(mlx.mlx_array_size(replayed)), s);
+            } else {
+                entry.ssm_state = res.ssm_state;
+                res.ssm_state = .{ .ctx = null };
+            }
+            if (res.direct_conv and conv_slot != null) {
+                if (entry.conv_state.ctx != null) _ = mlx.mlx_array_free(entry.conv_state);
+                entry.conv_state = res.conv_state;
+                res.conv_state = .{ .ctx = null };
+                entry.conv_turn = conv_slot.?.slot ^ 1;
+                patch_conv = true;
+                conv_done = true;
+            } else if (res.conv_state.ctx != null) {
+                _ = mlx.mlx_array_free(res.conv_state);
+                res.conv_state = .{ .ctx = null };
+            }
+            patch_ssm = true;
         } else {
-            entry.ssm_state = replayed;
+            const replayed = try entry.spec_replay.replayState(entry.spec_conv_input, acc + 1, s);
+            if (entry.ssm_state.ctx != null) _ = mlx.mlx_array_free(entry.ssm_state);
+            entry.ssm_state = .{ .ctx = null };
+            if (entry.ssm_fixed[0] != null) {
+                defer _ = mlx.mlx_array_free(replayed);
+                entry.ssm_state = try fixed_ring.storeFixedPair(&entry.ssm_fixed, &entry.ssm_turn, replayed, @intCast(mlx.mlx_array_size(replayed)), s);
+            } else {
+                entry.ssm_state = replayed;
+            }
+            patch_ssm = true;
         }
-        patch_ssm = true;
     } else if (entry.spec_state_seq.ctx != null) {
         const seq_shape = mlx.getShape(entry.spec_state_seq); // [T, B, Hv, Dv, Dk]
 
@@ -619,7 +780,7 @@ pub fn ssmRollbackFromCaptureWith(entry: *SSMCacheEntry, accepted: u32, verify_l
             const new_shape = [_]c_int{ seq_shape[1], seq_shape[2], seq_shape[3], seq_shape[4] };
             var reshaped = mlx.mlx_array_new();
             try mlx.check(mlx.mlx_reshape(&reshaped, sliced, &new_shape, 4, s));
-            _ = mlx.mlx_array_free(entry.ssm_state);
+            if (entry.ssm_state.ctx != null) _ = mlx.mlx_array_free(entry.ssm_state);
             entry.ssm_state = .{ .ctx = null };
             if (entry.ssm_fixed[0] != null) {
                 defer _ = mlx.mlx_array_free(reshaped);
@@ -632,7 +793,7 @@ pub fn ssmRollbackFromCaptureWith(entry: *SSMCacheEntry, accepted: u32, verify_l
     }
 
     // conv_state = spec_conv_input[:, (1+accepted) : (1+accepted)+(kernel-1), :]
-    if (entry.spec_conv_input.ctx != null) {
+    if (!conv_done and entry.spec_conv_input.ctx != null) {
         const ci_shape = mlx.getShape(entry.spec_conv_input); // [B, (k-1)+T, conv_dim]
         const t_len: c_int = @intCast(verify_len);
         const km1 = ci_shape[1] - t_len; // kernel - 1
@@ -642,7 +803,7 @@ pub fn ssmRollbackFromCaptureWith(entry: *SSMCacheEntry, accepted: u32, verify_l
         const strides = [_]c_int{ 1, 1, 1 };
         var new_conv = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_slice(&new_conv, entry.spec_conv_input, &start, 3, &stop, 3, &strides, 3, s));
-        _ = mlx.mlx_array_free(entry.conv_state);
+        if (entry.conv_state.ctx != null) _ = mlx.mlx_array_free(entry.conv_state);
         entry.conv_state = .{ .ctx = null };
         if (entry.conv_fixed[0] != null) {
             defer _ = mlx.mlx_array_free(new_conv);
