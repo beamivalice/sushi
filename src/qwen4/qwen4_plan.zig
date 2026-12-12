@@ -30,6 +30,7 @@ const qwen4_encode_plan = @import("qwen4_encode_plan.zig");
 const qwen_vision = @import("qwen_vision.zig");
 const manifest = @import("../pipeline_manifest.zig");
 const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
+const exl3 = @import("sushi_exl3");
 
 const Trunk = trunk_mod.Trunk;
 const KVCache = kv_cache.KVCache;
@@ -3090,18 +3091,19 @@ test "qwen4 plan: wideProbeWidths covers pre-threshold INT8 NAX cliffs and int8N
     try t.expect(!std.mem.eql(u8, &envelopeKey(base_key), &envelopeKey(ref_key)));
 }
 
-const DecodeProbeWidths = struct { vals: [5]usize = @splat(0), len: usize = 0 };
+const DecodeProbeWidths = struct { vals: [6]usize = @splat(0), len: usize = 0 };
 
 fn decodeProbeWidths(joined: usize, num_experts: u32, top_k: u32) DecodeProbeWidths {
     var out: DecodeProbeWidths = .{};
     if (joined < 2) return out;
     const simd_bn: usize = @min(joined, plan.cliffs.project_rows_max);
     const mtp_bn: usize = @min(joined, qwen4_plan_exec.max_mtp_joined_slots);
+    const prep_bn: usize = @min(joined, @as(usize, @intCast(exl3.policy.PREPARED_GROUPED_ROWS_MAX)));
     const max_joined_moe: usize = if (num_experts > 0 and top_k > 0)
         @min(joined, (4 * @as(usize, num_experts) -| 1) / @as(usize, top_k))
     else
         joined;
-    for ([_]usize{ 2, simd_bn, mtp_bn, max_joined_moe, joined }) |bn| {
+    for ([_]usize{ 2, simd_bn, mtp_bn, prep_bn, max_joined_moe, joined }) |bn| {
         if (bn < 2) continue;
         var dup = false;
         for (out.vals[0..out.len]) |prev| if (prev == bn) {
@@ -3122,7 +3124,10 @@ test "qwen4 plan: decodeProbeWidths covers SIMD (8), BF16 NAX/SMAT (16), joined-
     try t.expectEqualSlices(usize, &.{ 2, 8, 16, 32 }, q38.vals[0..q38.len]);
     // 64-expert top-8 model on M5 NAX: includes bn=31 right below the solo-fallback cliff at 32.
     const tiny64 = decodeProbeWidths(32, 64, 8);
-    try t.expectEqualSlices(usize, &.{ 2, 8, 16, 31, 32 }, tiny64.vals[0..tiny64.len]);
+    try t.expectEqualSlices(usize, &.{ 2, 8, 16, 32, 31 }, tiny64.vals[0..tiny64.len]);
+    // 64-row NAX cap on 256-expert top-8: covers the 32-row prepared-grouped cliff before 64.
+    const wide64 = decodeProbeWidths(64, 256, 8);
+    try t.expectEqualSlices(usize, &.{ 2, 8, 16, 32, 64 }, wide64.vals[0..wide64.len]);
     // Non-NAX SIMD joined=16: probes scalar ceiling (8) and ROWS_SMAT ceiling (16).
     const simd16 = decodeProbeWidths(16, 512, 10);
     try t.expectEqualSlices(usize, &.{ 2, 8, 16 }, simd16.vals[0..simd16.len]);

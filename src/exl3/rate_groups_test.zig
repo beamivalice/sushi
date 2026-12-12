@@ -5203,7 +5203,7 @@ test "exl3 rate groups: prefill fast path parity across odd topk, odd rows, sent
     }
 }
 
-test "exl3 rate groups: 2048x512 c=4 uniform prepared+g2 holds 0-ULP parity and 0 late PSOs across rows 4, 9, 12, 16" {
+test "exl3 rate groups: 2048x512 c=4 uniform prepared+g2 holds 0-ULP parity and 0 late PSOs across rows 4..33" {
     const t = std.testing;
     if (!mlx.streamIsGpu(mlx.gpuStream())) return error.SkipZigTest;
     const prev_eng = mlx.engine.enabled;
@@ -5237,7 +5237,7 @@ test "exl3 rate groups: 2048x512 c=4 uniform prepared+g2 holds 0-ULP parity and 
     const d = f.rb.views[0].down;
 
     var pipes_after_r9: u64 = 0;
-    for ([_]usize{ 4, 9, 12, 16 }) |rows| {
+    for ([_]usize{ 4, 9, 12, 16, 17, 20, 24, 32, 33 }) |rows| {
         try f.redraw(alloc, rows, 400, null, 0x9440 + rows);
         const xb = try rg.cast(e, f.x, .bfloat16);
         defer _ = mlx.mlx_array_free(xb);
@@ -5249,7 +5249,7 @@ test "exl3 rate groups: 2048x512 c=4 uniform prepared+g2 holds 0-ULP parity and 
         defer _ = mlx.mlx_array_free(ref);
         try mlx.check(mlx.mlx_array_eval(ref));
 
-        // Default policy: rows=4 -> prepared_mid+g0; rows=9,12,16 -> prepared_mid+g2.
+        // Default policy: rows=4 -> prepared_mid+g0; rows=9..32 -> prepared_mid+g2; rows=33 -> unprepared+g0.
         kernels.prepared_mid_force = null;
         kernels.group_force = null;
         kernels.grouped_widest = 0;
@@ -5257,13 +5257,13 @@ test "exl3 rate groups: 2048x512 c=4 uniform prepared+g2 holds 0-ULP parity and 
         defer _ = mlx.mlx_array_free(got);
         try mlx.check(mlx.mlx_array_eval(got));
 
-        const want_g: c_int = if (rows >= 9) 2 else 0;
+        const want_g: c_int = if (rows >= 9 and rows <= 32) 2 else 0;
         try t.expectEqual(want_g, kernels.grouped_widest);
 
         if (rows == 9) {
             pipes_after_r9 = mlx.engine.pipelinesMade().count;
-        } else if (rows > 9) {
-            // Once rows=9 warms the grouped PSOs (threadgroups_per_grid.y, no NSLOTS FC), rows=12 and 16 compile 0 new PSOs.
+        } else if (rows > 9 and rows <= 32) {
+            // Once rows=9 warms the grouped PSOs (threadgroups_per_grid.y, no NSLOTS FC), rows=12..32 compile 0 new PSOs.
             try t.expectEqual(pipes_after_r9, mlx.engine.pipelinesMade().count);
         }
 
@@ -5274,7 +5274,7 @@ test "exl3 rate groups: 2048x512 c=4 uniform prepared+g2 holds 0-ULP parity and 
     }
 }
 
-test "exl3 rate groups: 2560x640 c=4 ragged prepared+g2 holds 0-ULP parity and 0 late PSOs across rows 4, 9, 12, 16" {
+test "exl3 rate groups: 2560x640 c=4 ragged prepared+g2 holds 0-ULP parity and 0 late PSOs across rows 4..33" {
     const t = std.testing;
     if (!mlx.streamIsGpu(mlx.gpuStream())) return error.SkipZigTest;
     const prev_eng = mlx.engine.enabled;
@@ -5306,7 +5306,7 @@ test "exl3 rate groups: 2560x640 c=4 ragged prepared+g2 holds 0-ULP parity and 0
     defer tm.deinit();
 
     var pipes_after_r9: u64 = 0;
-    for ([_]usize{ 4, 9, 12, 16 }) |rows| {
+    for ([_]usize{ 4, 9, 12, 16, 17, 20, 24, 32, 33 }) |rows| {
         try f.redraw(alloc, rows, 400, null, 0x38f1 + rows);
         const xb = try rg.cast(e, f.x, .bfloat16);
         defer _ = mlx.mlx_array_free(xb);
@@ -5317,20 +5317,20 @@ test "exl3 rate groups: 2560x640 c=4 ragged prepared+g2 holds 0-ULP parity and 0
         defer _ = mlx.mlx_array_free(ref);
         try mlx.check(mlx.mlx_array_eval(ref));
 
-        // Default policy: rows=4 -> g0; rows=9,12,16 -> g2.
+        // Default policy: rows=4 -> g0; rows=9..32 -> g2; rows=33 -> g4.
         rg.group_force = null;
         kernels.grouped_widest = 0;
         const got = try rg.moeDecodeClampedWith(e, xb, &tm, f.slots, f.scores, 10, .bfloat16, null, null, 0, .{ .routed_nax_off = true });
         defer _ = mlx.mlx_array_free(got);
         try mlx.check(mlx.mlx_array_eval(got));
 
-        const want_g: c_int = if (rows >= 9) 2 else 0;
+        const want_g: c_int = if (rows >= 9 and rows <= 32) 2 else if (rows > 32) 4 else 0;
         try t.expectEqual(want_g, kernels.grouped_widest);
 
         if (rows == 9) {
             pipes_after_r9 = mlx.engine.pipelinesMade().count;
-        } else if (rows > 9) {
-            // Once rows=9 warms the grouped PSOs (threadgroups_per_grid.y, no NSLOTS FC), rows=12 and 16 compile 0 new PSOs.
+        } else if (rows > 9 and rows <= 32) {
+            // Once rows=9 warms the grouped PSOs (threadgroups_per_grid.y, no NSLOTS FC), rows=12..32 compile 0 new PSOs.
             try t.expectEqual(pipes_after_r9, mlx.engine.pipelinesMade().count);
         }
 
