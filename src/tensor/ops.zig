@@ -850,6 +850,70 @@ pub fn concatenate(parts: []const *Tensor, axis_in: c_int) Error!*Tensor {
         shape[axis] = std.math.add(c_int, shape[axis], part.shape[axis]) catch return error.TensorShape;
         dtype = promoteTypes(dtype, part.dtype);
     }
+    // Zero-copy coalescing: when 2+ row-contiguous parts are adjacent slices of the same transient
+    // GPU scratch store with unit outer dims (`shape[0..axis] == 1`), return a direct view over
+    // `[parts[0].offset .. end]` with zero GPU dispatch and zero scratch allocation.
+    var has_zero = false;
+    for (shape[0..first.ndim]) |d| if (d == 0) {
+        has_zero = true;
+        break;
+    };
+    var total_elems: usize = if (has_zero) 0 else 1;
+    if (!has_zero) {
+        for (shape[0..first.ndim]) |d| {
+            total_elems = std.math.mul(usize, total_elems, @intCast(d)) catch return error.TensorShape;
+        }
+    }
+    if (parts.len >= 2 and total_elems > 0) {
+        var outer_is_one = true;
+        for (shape[0..axis]) |d| if (d != 1) {
+            outer_is_one = false;
+            break;
+        };
+        if (outer_is_one) {
+            var expect_off = first.offset;
+            var adjacent = true;
+            for (parts) |part| {
+                if (part.dtype != dtype or part.pending != null or !part.rowContiguous() or
+                    part.shape[axis] <= 0 or part.store != first.store or part.offset != expect_off)
+                {
+                    adjacent = false;
+                    break;
+                }
+                expect_off = std.math.add(usize, expect_off, part.nbytes()) catch {
+                    adjacent = false;
+                    break;
+                };
+            }
+            const full_span = first.offset == 0 and expect_off == first.store.len;
+            if (adjacent and expect_off <= first.store.len and core.canCoalesceStore(first.store, full_span)) {
+                if (spec.Dtype.fromInt(@backingInt(dtype))) |sd| {
+                    // Keep concat/copyInto pipelines pre-warmed before seal so post-seal non-contiguous joins never trigger late PSOs.
+                    if (!core.sealed) {
+                        if (parts.len <= 16 and total_elems <= std.math.maxInt(u32)) {
+                            const bw = spec.ByteWidth.of(sd);
+                            inline for (concat_widths) |k| {
+                                _ = try widthSpecialKernel(.{ .concat = .{ .k = k, .width = bw } });
+                            }
+                        } else {
+                            _ = try copyIntoKernel(dtype, dtype);
+                        }
+                    }
+                    const v = try core.share(first);
+                    @memcpy(v.shape[0..first.ndim], shape[0..first.ndim]);
+                    var stride: usize = 1;
+                    var d: usize = first.ndim;
+                    while (d > 0) {
+                        d -= 1;
+                        v.strides[d] = stride;
+                        stride *= @intCast(shape[d]);
+                    }
+                    v.refreshRowContiguous();
+                    return v;
+                }
+            }
+        }
+    }
     const out = try core.fresh(dtype, shape[0..first.ndim]);
     errdefer core.release(out);
     if (out.size() == 0) return out;

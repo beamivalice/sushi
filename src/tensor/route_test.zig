@@ -9086,3 +9086,154 @@ test "engine: writeSlice updates engine freshArray in place (slice_update) and r
     // Non-engine MLX buffer must be refused by name.
     try t.expectError(error.TensorUnsupported, route.writeSlice(&foreign, first, &.{ 0, 0 }, &.{ 2, 2 }));
 }
+
+test "concatenate: adjacent contiguous slices coalesce zero-copy and non-adjacent cases fall back cleanly" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was;
+    const es = route.stream();
+    const scope = route.enter(es);
+    defer scope.end();
+
+    var host_in: [12 * 8]u16 = undefined;
+    for (&host_in, 0..) |*dst, idx| {
+        const f: f32 = @as(f32, @floatFromInt(idx)) * 0.25 - 10.0;
+        const u: u32 = @bitCast(f);
+        dst.* = @intCast(u >> 16);
+    }
+    const base = try core.fromHost(std.mem.sliceAsBytes(&host_in), .bfloat16, &.{ 1, 12, 8 });
+    defer core.release(base);
+
+    const s0 = try ops.slice(base, &.{ 0, 0, 0 }, &.{ 1, 2, 8 }, &.{ 1, 1, 1 });
+    defer core.release(s0);
+    const s1 = try ops.slice(base, &.{ 0, 2, 0 }, &.{ 1, 5, 8 }, &.{ 1, 1, 1 });
+    defer core.release(s1);
+    const s2 = try ops.slice(base, &.{ 0, 5, 0 }, &.{ 1, 9, 8 }, &.{ 1, 1, 1 });
+    defer core.release(s2);
+    const s3 = try ops.slice(base, &.{ 0, 9, 0 }, &.{ 1, 12, 8 }, &.{ 1, 1, 1 });
+    defer core.release(s3);
+
+    // 1. Full 4-part adjacent slices along axis 1 -> zero-copy view of base.store, 0 concat dispatches.
+    const old_prof = core.kernel_prof_hook;
+    core.kernel_prof_hook = true;
+    defer core.kernel_prof_hook = old_prof;
+    try core.sync();
+    core.resetKernelProfile();
+    const joined4 = try ops.concatenate(&.{ s0, s1, s2, s3 }, 1);
+    defer core.release(joined4);
+    try core.sync();
+    for (core.kernelProfile()) |k| {
+        try t.expect(std.mem.indexOf(u8, k.name, "sushi_ops_concat") == null);
+    }
+    try t.expectEqual(base.store, joined4.store);
+    try t.expectEqual(@as(usize, 0), joined4.offset);
+    try t.expectEqualSlices(c_int, &.{ 1, 12, 8 }, joined4.dims());
+    try t.expect(joined4.rowContiguous());
+    try t.expectEqualSlices(u8, try core.hostBytes(base), try core.hostBytes(joined4));
+
+    // 2. Un-planned `.pool` sub-range (s1 + s2 -> rows 2..9) MUST NOT pin the parent buffer in `.off` mode.
+    const joined_mid = try ops.concatenate(&.{ s1, s2 }, 1);
+    defer core.release(joined_mid);
+    try t.expect(joined_mid.store != base.store);
+    try t.expectEqualSlices(c_int, &.{ 1, 7, 8 }, joined_mid.dims());
+    try t.expectEqualSlices(u8, (try core.hostBytes(base))[2 * 8 * 2 .. 9 * 8 * 2], try core.hostBytes(joined_mid));
+
+    // 3. Gap (s0 + s2) and reversed order (s2 + s1) MUST NOT coalesce -> fresh store with exact bytes.
+    const gapped = try ops.concatenate(&.{ s0, s2 }, 1);
+    defer core.release(gapped);
+    try t.expect(gapped.store != base.store);
+    try t.expectEqualSlices(c_int, &.{ 1, 6, 8 }, gapped.dims());
+    const gb = try core.hostBytes(gapped);
+    const bb = try core.hostBytes(base);
+    try t.expectEqualSlices(u8, bb[0 .. 2 * 8 * 2], gb[0 .. 2 * 8 * 2]);
+    try t.expectEqualSlices(u8, bb[5 * 8 * 2 .. 9 * 8 * 2], gb[2 * 8 * 2 .. 6 * 8 * 2]);
+
+    const reversed = try ops.concatenate(&.{ s2, s1 }, 1);
+    defer core.release(reversed);
+    try t.expect(reversed.store != base.store);
+    const rb = try core.hostBytes(reversed);
+    try t.expectEqualSlices(u8, bb[5 * 8 * 2 .. 9 * 8 * 2], rb[0 .. 4 * 8 * 2]);
+    try t.expectEqualSlices(u8, bb[2 * 8 * 2 .. 5 * 8 * 2], rb[4 * 8 * 2 .. 7 * 8 * 2]);
+
+    // 4. Non-unit outer dim ([2, 4, 4] sliced along axis 1) MUST NOT coalesce.
+    const outer = try core.fromHost(std.mem.sliceAsBytes(host_in[0 .. 2 * 4 * 4]), .bfloat16, &.{ 2, 4, 4 });
+    defer core.release(outer);
+    const o0 = try ops.slice(outer, &.{ 0, 0, 0 }, &.{ 2, 2, 4 }, &.{ 1, 1, 1 });
+    defer core.release(o0);
+    const o1 = try ops.slice(outer, &.{ 0, 2, 0 }, &.{ 2, 4, 4 }, &.{ 1, 1, 1 });
+    defer core.release(o1);
+    const joined_outer = try ops.concatenate(&.{ o0, o1 }, 1);
+    defer core.release(joined_outer);
+    try t.expect(joined_outer.store != outer.store);
+    try t.expectEqualSlices(u8, try core.hostBytes(outer), try core.hostBytes(joined_outer));
+
+    // 5. Oversized broadcasted shape whose element product overflows usize must return TensorShape, not panic.
+    const one = try core.fromHost(std.mem.sliceAsBytes(&[_]u16{0}), .bfloat16, &.{ 1, 1, 1, 1 });
+    defer core.release(one);
+    const big_bc = try ops.broadcastTo(one, &.{ 1 << 22, 1 << 22, 1 << 22, 1 });
+    defer core.release(big_bc);
+    try t.expectError(error.TensorShape, ops.concatenate(&.{ big_bc, big_bc }, 3));
+
+    // 6. 1-D (axis=0), 4-D (axis=last with unit outer dims), empty part, and mixed dtype promotion.
+    const v1d = try core.fromHost(std.mem.sliceAsBytes(host_in[0..8]), .bfloat16, &.{8});
+    defer core.release(v1d);
+    const v1a = try ops.slice(v1d, &.{0}, &.{3}, &.{1});
+    defer core.release(v1a);
+    const v1b = try ops.slice(v1d, &.{3}, &.{8}, &.{1});
+    defer core.release(v1b);
+    const v1j = try ops.concatenate(&.{ v1a, v1b }, 0);
+    defer core.release(v1j);
+    try t.expectEqual(v1d.store, v1j.store);
+    try t.expectEqualSlices(u8, try core.hostBytes(v1d), try core.hostBytes(v1j));
+
+    const v4d = try core.fromHost(std.mem.sliceAsBytes(host_in[0..8]), .bfloat16, &.{ 1, 1, 1, 8 });
+    defer core.release(v4d);
+    const v4a = try ops.slice(v4d, &.{ 0, 0, 0, 0 }, &.{ 1, 1, 1, 5 }, &.{ 1, 1, 1, 1 });
+    defer core.release(v4a);
+    const v4b = try ops.slice(v4d, &.{ 0, 0, 0, 5 }, &.{ 1, 1, 1, 8 }, &.{ 1, 1, 1, 1 });
+    defer core.release(v4b);
+    const v4j = try ops.concatenate(&.{ v4a, v4b }, 3);
+    defer core.release(v4j);
+    try t.expectEqual(v4d.store, v4j.store);
+    try t.expectEqualSlices(u8, try core.hostBytes(v4d), try core.hostBytes(v4j));
+
+    const empty_ax = try ops.slice(v1d, &.{0}, &.{0}, &.{1});
+    defer core.release(empty_ax);
+    const with_empty = try ops.concatenate(&.{ empty_ax, v1d }, 0);
+    defer core.release(with_empty);
+    try t.expect(with_empty.store != v1d.store);
+    try t.expectEqualSlices(u8, try core.hostBytes(v1d), try core.hostBytes(with_empty));
+
+    const f32_part = try core.fromHost(std.mem.sliceAsBytes(&[_]f32{ 1.0, 2.0 }), .float32, &.{2});
+    defer core.release(f32_part);
+    const mixed = try ops.concatenate(&.{ v1a, f32_part }, 0);
+    defer core.release(mixed);
+    try t.expectEqual(mlx.mlx_dtype.float32, mixed.dtype);
+    try t.expectEqualSlices(c_int, &.{5}, mixed.dims());
+
+    // 7. Non-pool origins (`.held`, `.mapped.owned`, `.mlx`, `escaped`, `fillable`) must NOT coalesce.
+    const held_t = try core.counterPage();
+    defer core.release(held_t);
+    const h0 = try ops.slice(held_t, &.{0}, &.{4}, &.{1});
+    defer core.release(h0);
+    const h1 = try ops.slice(held_t, &.{4}, &.{8}, &.{1});
+    defer core.release(h1);
+    const hj = try ops.concatenate(&.{ h0, h1 }, 0);
+    defer core.release(hj);
+    try t.expect(hj.store != held_t.store);
+
+    var fake_store = base.store.*;
+    fake_store.origin = .{ .mapped = .{ .payload = null, .release = undefined, .owned = true } };
+    try t.expect(!core.canCoalesceStore(&fake_store, true));
+    fake_store.origin = .{ .pool = 0 };
+    fake_store.fillable = true;
+    try t.expect(!core.canCoalesceStore(&fake_store, true));
+    fake_store.fillable = false;
+    fake_store.escaped = true;
+    try t.expect(!core.canCoalesceStore(&fake_store, true));
+    fake_store.escaped = false;
+    try t.expect(!core.canCoalesceStore(&fake_store, false));
+    try t.expect(core.canCoalesceStore(&fake_store, true));
+}

@@ -490,6 +490,42 @@ test "two fills of a dry recording give one trace where a classified readback st
     }
 }
 
+test "concatenate coalescing: dry and real recordings match identically on GPU scratch and fromHost bases" {
+    const t = std.testing;
+    const ops = @import("ops.zig");
+    try mlx.requireGpu();
+    const vals = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    var recs: [2]TestRecording = undefined;
+    for (&recs, [_]?core.Fill{ null, .zeros }) |*r, dry_fill| {
+        try r.begin(dry_fill);
+        defer core.endRecording() catch {};
+
+        // 1. Host-filled base (`for_host = true`): must NOT coalesce in either `.real` or `.dry`.
+        const h = try core.fromHost(std.mem.sliceAsBytes(&vals), .float32, &.{ 1, 4, 2 });
+        defer core.release(h);
+        const h0 = try ops.slice(h, &.{ 0, 0, 0 }, &.{ 1, 2, 2 }, &.{ 1, 1, 1 });
+        defer core.release(h0);
+        const h1 = try ops.slice(h, &.{ 0, 2, 0 }, &.{ 1, 4, 2 }, &.{ 1, 1, 1 });
+        defer core.release(h1);
+        const hj = try ops.concatenate(&.{ h0, h1 }, 1);
+        defer core.release(hj);
+        try t.expect(hj.store != h.store);
+
+        // 2. GPU-scratch base (`ops.binary`): MUST coalesce zero-copy in BOTH `.real` and `.dry`.
+        const g = try ops.binary(.add, h, h);
+        defer core.release(g);
+        const g0 = try ops.slice(g, &.{ 0, 0, 0 }, &.{ 1, 2, 2 }, &.{ 1, 1, 1 });
+        defer core.release(g0);
+        const g1 = try ops.slice(g, &.{ 0, 2, 0 }, &.{ 1, 4, 2 }, &.{ 1, 1, 1 });
+        defer core.release(g1);
+        const gj = try ops.concatenate(&.{ g0, g1 }, 1);
+        defer core.release(gj);
+        try t.expectEqual(g.store, gj.store);
+    }
+    defer for (&recs) |*r| r.deinit();
+    try t.expectEqual(@as(?plan.trace_mod.Difference, null), plan.trace_mod.firstDifference(recs[0].recorder.view(), recs[1].recorder.view()));
+}
+
 test "a store a dry recording made, or wrote over, is refused by name where the host reads it after" {
     const t = std.testing;
     try mlx.requireGpu();
