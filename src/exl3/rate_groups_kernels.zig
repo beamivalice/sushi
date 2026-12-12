@@ -1933,8 +1933,38 @@ pub const MOE_GEMM_I8_BN64_SOURCE: [:0]const u8 =
     \\  const device int8_t *x1 = x + (size_t)r1 * (size_t)IDIM + uint(origin.x);
     \\  const size_t xsb0 = (size_t)r0 * (size_t)KB;
     \\  const size_t xsb1 = (size_t)r1 * (size_t)KB;
-    \\  float acc[32];
-    \\  for (uint s = 0u; s < 32u; s++) acc[s] = 0.0f;
+    \\  float acc0 = 0.0f;
+    \\  float acc1 = 0.0f;
+    \\  float acc2 = 0.0f;
+    \\  float acc3 = 0.0f;
+    \\  float acc4 = 0.0f;
+    \\  float acc5 = 0.0f;
+    \\  float acc6 = 0.0f;
+    \\  float acc7 = 0.0f;
+    \\  float acc8 = 0.0f;
+    \\  float acc9 = 0.0f;
+    \\  float acc10 = 0.0f;
+    \\  float acc11 = 0.0f;
+    \\  float acc12 = 0.0f;
+    \\  float acc13 = 0.0f;
+    \\  float acc14 = 0.0f;
+    \\  float acc15 = 0.0f;
+    \\  float acc16 = 0.0f;
+    \\  float acc17 = 0.0f;
+    \\  float acc18 = 0.0f;
+    \\  float acc19 = 0.0f;
+    \\  float acc20 = 0.0f;
+    \\  float acc21 = 0.0f;
+    \\  float acc22 = 0.0f;
+    \\  float acc23 = 0.0f;
+    \\  float acc24 = 0.0f;
+    \\  float acc25 = 0.0f;
+    \\  float acc26 = 0.0f;
+    \\  float acc27 = 0.0f;
+    \\  float acc28 = 0.0f;
+    \\  float acc29 = 0.0f;
+    \\  float acc30 = 0.0f;
+    \\  float acc31 = 0.0f;
     \\  #pragma clang loop unroll(full)
     \\  for (uint sub = 0u; sub < 4u; sub++) {
     \\    const uint2 t0 = nax_wfrag_i8_k<N>(wp, lane, inv_sw_h);
@@ -1978,28 +2008,71 @@ pub const MOE_GEMM_I8_BN64_SOURCE: [:0]const u8 =
     \\      }
     \\      const float s0 = xs[xsb0 + kb], s1 = xs[xsb1 + kb];
     \\      if (__builtin_expect((s0 < 0.0f) || (s1 < 0.0f), 0)) {
-    \\        for (uint c = 0u; c < 4u; c++) {
-    \\          acc[0u + c] = nax_i8_deq(cT0[0u + c], s0, acc[0u + c]);
-    \\          acc[4u + c] = nax_i8_deq(cT0[4u + c], s1, acc[4u + c]);
-    \\          acc[8u + c] = nax_i8_deq(cT0[8u + c], s0, acc[8u + c]);
-    \\          acc[12u + c] = nax_i8_deq(cT0[12u + c], s1, acc[12u + c]);
-    \\          acc[16u + c] = nax_i8_deq(cT1[0u + c], s0, acc[16u + c]);
-    \\          acc[20u + c] = nax_i8_deq(cT1[4u + c], s1, acc[20u + c]);
-    \\          acc[24u + c] = nax_i8_deq(cT1[8u + c], s0, acc[24u + c]);
-    \\          acc[28u + c] = nax_i8_deq(cT1[12u + c], s1, acc[28u + c]);
-    \\        }
+    \\        acc0 = nax_i8_deq(cT0[0u + 0u], s0, acc0);
+    \\        acc1 = nax_i8_deq(cT0[0u + 1u], s0, acc1);
+    \\        acc2 = nax_i8_deq(cT0[0u + 2u], s0, acc2);
+    \\        acc3 = nax_i8_deq(cT0[0u + 3u], s0, acc3);
+    \\        acc4 = nax_i8_deq(cT0[4u + 0u], s1, acc4);
+    \\        acc5 = nax_i8_deq(cT0[4u + 1u], s1, acc5);
+    \\        acc6 = nax_i8_deq(cT0[4u + 2u], s1, acc6);
+    \\        acc7 = nax_i8_deq(cT0[4u + 3u], s1, acc7);
+    \\        acc8 = nax_i8_deq(cT0[8u + 0u], s0, acc8);
+    \\        acc9 = nax_i8_deq(cT0[8u + 1u], s0, acc9);
+    \\        acc10 = nax_i8_deq(cT0[8u + 2u], s0, acc10);
+    \\        acc11 = nax_i8_deq(cT0[8u + 3u], s0, acc11);
+    \\        acc12 = nax_i8_deq(cT0[12u + 0u], s1, acc12);
+    \\        acc13 = nax_i8_deq(cT0[12u + 1u], s1, acc13);
+    \\        acc14 = nax_i8_deq(cT0[12u + 2u], s1, acc14);
+    \\        acc15 = nax_i8_deq(cT0[12u + 3u], s1, acc15);
+    \\        acc16 = nax_i8_deq(cT1[0u + 0u], s0, acc16);
+    \\        acc17 = nax_i8_deq(cT1[0u + 1u], s0, acc17);
+    \\        acc18 = nax_i8_deq(cT1[0u + 2u], s0, acc18);
+    \\        acc19 = nax_i8_deq(cT1[0u + 3u], s0, acc19);
+    \\        acc20 = nax_i8_deq(cT1[4u + 0u], s1, acc20);
+    \\        acc21 = nax_i8_deq(cT1[4u + 1u], s1, acc21);
+    \\        acc22 = nax_i8_deq(cT1[4u + 2u], s1, acc22);
+    \\        acc23 = nax_i8_deq(cT1[4u + 3u], s1, acc23);
+    \\        acc24 = nax_i8_deq(cT1[8u + 0u], s0, acc24);
+    \\        acc25 = nax_i8_deq(cT1[8u + 1u], s0, acc25);
+    \\        acc26 = nax_i8_deq(cT1[8u + 2u], s0, acc26);
+    \\        acc27 = nax_i8_deq(cT1[8u + 3u], s0, acc27);
+    \\        acc28 = nax_i8_deq(cT1[12u + 0u], s1, acc28);
+    \\        acc29 = nax_i8_deq(cT1[12u + 1u], s1, acc29);
+    \\        acc30 = nax_i8_deq(cT1[12u + 2u], s1, acc30);
+    \\        acc31 = nax_i8_deq(cT1[12u + 3u], s1, acc31);
     \\      } else {
-    \\        #pragma clang loop unroll(full)
-    \\        for (uint c = 0u; c < 4u; c++) {
-    \\          acc[0u + c] = fma(float(cT0[0u + c]), s0, acc[0u + c]);
-    \\          acc[4u + c] = fma(float(cT0[4u + c]), s1, acc[4u + c]);
-    \\          acc[8u + c] = fma(float(cT0[8u + c]), s0, acc[8u + c]);
-    \\          acc[12u + c] = fma(float(cT0[12u + c]), s1, acc[12u + c]);
-    \\          acc[16u + c] = fma(float(cT1[0u + c]), s0, acc[16u + c]);
-    \\          acc[20u + c] = fma(float(cT1[4u + c]), s1, acc[20u + c]);
-    \\          acc[24u + c] = fma(float(cT1[8u + c]), s0, acc[24u + c]);
-    \\          acc[28u + c] = fma(float(cT1[12u + c]), s1, acc[28u + c]);
-    \\        }
+    \\        acc0 = fma(float(cT0[0u + 0u]), s0, acc0);
+    \\        acc1 = fma(float(cT0[0u + 1u]), s0, acc1);
+    \\        acc2 = fma(float(cT0[0u + 2u]), s0, acc2);
+    \\        acc3 = fma(float(cT0[0u + 3u]), s0, acc3);
+    \\        acc4 = fma(float(cT0[4u + 0u]), s1, acc4);
+    \\        acc5 = fma(float(cT0[4u + 1u]), s1, acc5);
+    \\        acc6 = fma(float(cT0[4u + 2u]), s1, acc6);
+    \\        acc7 = fma(float(cT0[4u + 3u]), s1, acc7);
+    \\        acc8 = fma(float(cT0[8u + 0u]), s0, acc8);
+    \\        acc9 = fma(float(cT0[8u + 1u]), s0, acc9);
+    \\        acc10 = fma(float(cT0[8u + 2u]), s0, acc10);
+    \\        acc11 = fma(float(cT0[8u + 3u]), s0, acc11);
+    \\        acc12 = fma(float(cT0[12u + 0u]), s1, acc12);
+    \\        acc13 = fma(float(cT0[12u + 1u]), s1, acc13);
+    \\        acc14 = fma(float(cT0[12u + 2u]), s1, acc14);
+    \\        acc15 = fma(float(cT0[12u + 3u]), s1, acc15);
+    \\        acc16 = fma(float(cT1[0u + 0u]), s0, acc16);
+    \\        acc17 = fma(float(cT1[0u + 1u]), s0, acc17);
+    \\        acc18 = fma(float(cT1[0u + 2u]), s0, acc18);
+    \\        acc19 = fma(float(cT1[0u + 3u]), s0, acc19);
+    \\        acc20 = fma(float(cT1[4u + 0u]), s1, acc20);
+    \\        acc21 = fma(float(cT1[4u + 1u]), s1, acc21);
+    \\        acc22 = fma(float(cT1[4u + 2u]), s1, acc22);
+    \\        acc23 = fma(float(cT1[4u + 3u]), s1, acc23);
+    \\        acc24 = fma(float(cT1[8u + 0u]), s0, acc24);
+    \\        acc25 = fma(float(cT1[8u + 1u]), s0, acc25);
+    \\        acc26 = fma(float(cT1[8u + 2u]), s0, acc26);
+    \\        acc27 = fma(float(cT1[8u + 3u]), s0, acc27);
+    \\        acc28 = fma(float(cT1[12u + 0u]), s1, acc28);
+    \\        acc29 = fma(float(cT1[12u + 1u]), s1, acc29);
+    \\        acc30 = fma(float(cT1[12u + 2u]), s1, acc30);
+    \\        acc31 = fma(float(cT1[12u + 3u]), s1, acc31);
     \\      }
     \\    }
     \\    if (kb + 1u < KB) {
@@ -2017,8 +2090,30 @@ pub const MOE_GEMM_I8_BN64_SOURCE: [:0]const u8 =
     \\    }
     \\  }
     \\  if (active) {
-    \\    nax_i8_store16(acc, y, row0, uint(ODIM), output_base, origin, sg_nlive, sw_f32);
-    \\    nax_i8_store16(acc + 16u, y, row0, uint(ODIM), output_base + 32u, origin, sg_nlive, sw_f32);
+    \\    const size_t o0 = (size_t)(row0 + uint(origin.y)) * (size_t)(ODIM);
+    \\    const size_t o1 = o0 + 8u * (size_t)(ODIM);
+    \\    const bool l0 = uint(origin.y) < sg_nlive;
+    \\    const bool l1 = uint(origin.y) + 8u < sg_nlive;
+    \\    const uint col0 = output_base + 0u + uint(origin.x);
+    \\    if (col0 < uint(ODIM)) {
+    \\      if (l0) *(device half4 *)(y + o0 + col0) = half4(half(acc0 * sw_f32), half(acc1 * sw_f32), half(acc2 * sw_f32), half(acc3 * sw_f32));
+    \\      if (l1) *(device half4 *)(y + o1 + col0) = half4(half(acc4 * sw_f32), half(acc5 * sw_f32), half(acc6 * sw_f32), half(acc7 * sw_f32));
+    \\    }
+    \\    const uint col1 = output_base + 16u + uint(origin.x);
+    \\    if (col1 < uint(ODIM)) {
+    \\      if (l0) *(device half4 *)(y + o0 + col1) = half4(half(acc8 * sw_f32), half(acc9 * sw_f32), half(acc10 * sw_f32), half(acc11 * sw_f32));
+    \\      if (l1) *(device half4 *)(y + o1 + col1) = half4(half(acc12 * sw_f32), half(acc13 * sw_f32), half(acc14 * sw_f32), half(acc15 * sw_f32));
+    \\    }
+    \\    const uint col2 = output_base + 32u + uint(origin.x);
+    \\    if (col2 < uint(ODIM)) {
+    \\      if (l0) *(device half4 *)(y + o0 + col2) = half4(half(acc16 * sw_f32), half(acc17 * sw_f32), half(acc18 * sw_f32), half(acc19 * sw_f32));
+    \\      if (l1) *(device half4 *)(y + o1 + col2) = half4(half(acc20 * sw_f32), half(acc21 * sw_f32), half(acc22 * sw_f32), half(acc23 * sw_f32));
+    \\    }
+    \\    const uint col3 = output_base + 48u + uint(origin.x);
+    \\    if (col3 < uint(ODIM)) {
+    \\      if (l0) *(device half4 *)(y + o0 + col3) = half4(half(acc24 * sw_f32), half(acc25 * sw_f32), half(acc26 * sw_f32), half(acc27 * sw_f32));
+    \\      if (l1) *(device half4 *)(y + o1 + col3) = half4(half(acc28 * sw_f32), half(acc29 * sw_f32), half(acc30 * sw_f32), half(acc31 * sw_f32));
+    \\    }
     \\  }
     \\  if (run_end < end) threadgroup_barrier(mem_flags::mem_threadgroup);
     \\  row = run_end;
