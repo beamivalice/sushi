@@ -283,7 +283,7 @@
   }
 
   function renderBoardMarkdown(container, text, { mentions = false } = {}) {
-    const s = String(text ?? "");
+    const s = typeof normalizeMarkdownNewlines === "function" ? normalizeMarkdownNewlines(text) : String(text ?? "");
     const tmp = document.createElement("div");
     if (typeof renderMarkdown === "function") {
       try {

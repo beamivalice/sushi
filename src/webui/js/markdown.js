@@ -1,14 +1,54 @@
 /* ------------------------------------------------------------
    Markdown rendering (safe: built from DOM nodes, no innerHTML)
    ------------------------------------------------------------ */
+function maskCodeSpans(src, codes) {
+  // CommonMark code spans: a run of N backticks opens, the next run of exactly N backticks closes.
+  // Content may span lines; a single space is stripped from each end when the span is not all spaces.
+  let out = "";
+  let i = 0;
+  while (i < src.length) {
+    if (src[i] !== "`") { out += src[i]; i += 1; continue; }
+    let j = i;
+    while (j < src.length && src[j] === "`") j += 1;
+    const ticks = src.slice(i, j);
+    const closeAt = src.indexOf(ticks, j);
+    if (closeAt === -1) { out += ticks; i = j; continue; }
+    let code = src.slice(j, closeAt);
+    if (code.length > 1 && code[0] === " " && code[code.length - 1] === " " && code.trim() !== "") {
+      code = code.slice(1, -1);
+    }
+    out += `${codes.push(code) - 1}`;
+    i = closeAt + ticks.length;
+  }
+  return out;
+}
+function normalizeMarkdownNewlines(text) {
+  const s = String(text ?? "");
+  // Real CRLF/CR from worker tool arguments and pasted text: normalize so block regexes see LF lines.
+  // (A trailing CR otherwise makes `- item` fail LIST_ITEM and `# head` swallow following lines.)
+  let out = s.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  // Literal backslash-n escapes (double-escaped JSON tool args, e.g. a worker session posting to
+  // the board with escaped newlines) collapse the whole message into one paragraph. Unescape them
+  // ONLY when the text carries no real newlines, does not look like a Windows path (`C:\new`),
+  // and exhibits multi-line / block-markdown structure (`\n\n`, `\n# `, `\n- `, `\n1. `, `\n``` `),
+  // and never inside fenced blocks or inline code spans.
+  if (
+    !out.includes("\n") &&
+    /\\r\\n|\\n(?:\\n|\s*(?:#{1,6}\s|[-*+]\s|\d+\.\s|```|>))/.test(out)
+  ) {
+    const parts = [];
+    out = out.replace(/```[\s\S]*?(?:```|$)|`[^`]*`|[A-Za-z]:\\[^\s`'"()]+/g, (m) => `\uE002${parts.push(m) - 1}\uE003`);
+    out = out.replace(/\\r\\n/g, "\n").replace(/\\n/g, "\n").replace(/\\r/g, "\n");
+    out = out.replace(/\uE002(\d+)\uE003/g, (_, idx) => parts[Number(idx)]);
+  }
+  return out;
+}
 function inlineNodes(text, opts = null) {
   const fragment = document.createDocumentFragment();
   // Strip private-use sentinel codepoints before code-span masking so literal U+E000/U+E001 in transcripts
   // can never collide with placeholders or index past `codes`.
   const codes = [];
-  const codeMasked = String(text ?? "")
-    .replace(/[\uE000\uE001]/g, "")
-    .replace(/`([^`\n]+)`/g, (_, code) => `\uE000${codes.push(code) - 1}\uE001`);
+  const codeMasked = maskCodeSpans(String(text ?? "").replace(/[\uE000\uE001]/g, ""), codes);
   // TeX is shown as written: its backslashes and stars are not markdown.
   const masked = maskTex(codeMasked, codes)
     .replace(/\\([\\*_#+\-.!|>~])/g, (_, mark) => `\uE000${codes.push({ literal: mark }) - 1}\uE001`);
@@ -352,13 +392,15 @@ function sanitizedSvgSource(code) {
 }
 function inlineEmphasis(text, host, codes) {
   // A delimiter opens before a non-space and closes after one, so the stars of `2 * 3 * 4` stay text.
-  const boldRe = /\*\*\*(?=\S)([^*]*[^*\s])\*\*\*|\*\*(?=\S)([^*]*[^*\s])\*\*/g;
+  // Underscore emphasis follows CommonMark intraword rules: `foo_bar_baz` / `MAX_DOM_MESSAGES` stay literal,
+  // while `_word_` / `__bold__` at word boundaries emphasize. `*`/`**` may open intraword (e.g. `a**b**c`).
+  const boldRe = /\*\*\*(?=\S)([^*]*[^*\s])\*\*\*|\*\*(?=\S)([^*]*[^*\s])\*\*|(?<![A-Za-z0-9_])__(?=\S)([^_]*[^_\s])__(?![A-Za-z0-9_])/g;
   let cursor = 0;
   let match;
   while ((match = boldRe.exec(text)) !== null) {
     if (match.index > cursor) inlineItalic(text.slice(cursor, match.index), host, codes);
     const bold = el("strong");
-    inlineItalic(match[1] ?? match[2], bold, codes);
+    inlineItalic(match[1] ?? match[2] ?? match[3], bold, codes);
     if (match[1] === undefined) host.appendChild(bold);
     else host.appendChild(el("em")).appendChild(bold);
     cursor = match.index + match[0].length;
@@ -366,16 +408,19 @@ function inlineEmphasis(text, host, codes) {
   if (cursor < text.length) inlineItalic(text.slice(cursor), host, codes);
 }
 function inlineItalic(text, host, codes) {
-  const italicRe = /(^|[^*])\*(?=[^\s*])([^*\n]*[^*\s])\*/g;
+  const italicRe = /(^|[^*])\*(?=[^\s*])([^*\n]*[^*\s])\*|(?<![A-Za-z0-9_])_(?=\S)([^_\n]*[^_\s])_(?![A-Za-z0-9_])/g;
   let cursor = 0;
   let match;
   while ((match = italicRe.exec(text)) !== null) {
-    const start = match.index + match[1].length;
+    // Star branch captures a leading guard in group 1; the underscore branch has no guard (lookbehind instead).
+    const start = match[1] !== undefined ? match.index + match[1].length : match.index;
+    const inner = match[2] ?? match[3];
+    const wholeLen = match[0].length - (match[1] !== undefined ? match[1].length : 0);
     if (start > cursor) inlineText(text.slice(cursor, start), host, codes);
     const em = el("em");
-    inlineText(match[2], em, codes);
+    inlineText(inner, em, codes);
     host.appendChild(em);
-    cursor = start + match[0].length - match[1].length;
+    cursor = start + wholeLen;
   }
   if (cursor < text.length) inlineText(text.slice(cursor), host, codes);
 }
@@ -532,7 +577,7 @@ function readList(lines, start, parentIndent, depth = 0, opts = null) {
 const MAX_QUOTE_DEPTH = 16;
 function renderMarkdown(text, opts = null) {
   const root = document.createDocumentFragment();
-  const stack = [{ host: root, lines: String(text ?? "").split("\n"), index: 0, quoteDepth: 0 }];
+  const stack = [{ host: root, lines: normalizeMarkdownNewlines(text).split("\n"), index: 0, quoteDepth: 0 }];
   while (stack.length) {
     const frame = stack[stack.length - 1];
     const { host, lines, quoteDepth } = frame;

@@ -379,13 +379,18 @@
       }
 
       if (safeCat === "board") {
-        const lead = summaryText || fullText;
-        if (lead) {
-          const sum = UI.el("div", { class: "board-log-summary board-md" });
-          ctx.renderBoardMarkdown(sum, lead, { mentions: true });
-          row.appendChild(sum);
+        // Prefer the full message text: `summary` is a whitespace-collapsed lead-in preview
+        // (<=240 bytes server-side, delivery tag + truncated text) that destroys Markdown structure.
+        // Render the complete text inline (same Markdown quality as the feed) and keep the summary
+        // available in Details only when it adds information beyond the text.
+        const bodyText = fullText || summaryText;
+        let renderedBody = null;
+        if (bodyText) {
+          renderedBody = UI.el("div", { class: "board-log-summary board-md" });
+          ctx.renderBoardMarkdown(renderedBody, bodyText, { mentions: true });
+          row.appendChild(renderedBody);
         }
-        if (summaryText && fullText && fullText !== summaryText) {
+        if (summaryText && fullText && fullText !== summaryText && fullText !== bodyText) {
           const body = UI.el("div", { class: "board-log-detail-md board-md" });
           ctx.renderBoardMarkdown(body, fullText, { mentions: true });
           row.appendChild(UI.el("details", { class: "board-log-detail" },
