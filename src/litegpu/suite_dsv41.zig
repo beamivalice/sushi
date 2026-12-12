@@ -83,65 +83,6 @@ fn runGateSimdOnce(
     @memcpy(out_host, bout.payloadConstAs(f32));
 }
 
-/// Realistic decode-shape timing probe: L=12, D=5120, E=384 bf16 (the 49.5us `dsv41_gate` hot spot).
-/// Dispatches the kernel 51x on one pipeline and reports the per-dispatch GPU time; the caller
-/// correctness-checks the L=12 output against the f64 CPU reference (tolerance 5e-4 abs/rel, the
-/// same band the small-shape checks use). Returns the median per-dispatch GPU microseconds.
-fn gateSimdProbeUs(
-    ctx: *Context,
-    x_bytes: []const u8,
-    w_bytes: []const u8,
-    L: usize,
-    E: usize,
-    D: usize,
-    out_host: []f32,
-) !f32 {
-    const sgs: i32 = 4;
-    const res = try ctx.resolveCatalog(
-        "dsv41_gate",
-        &.{ .{ .name = "x", .dtype = .bfloat16 }, .{ .name = "w", .dtype = .bfloat16 } },
-        &.{.float32},
-        &.{.{ .name = "SGS", .value = .{ .int = sgs } }},
-    );
-    const pipe = try ctx.pipelineFromResolved(&res);
-    defer pipe.release();
-
-    const bx = try ctx.allocInput(x_bytes.len);
-    defer bx.release();
-    @memcpy(bx.payloadBytes(), x_bytes);
-    const bw = try ctx.allocInput(w_bytes.len);
-    defer bw.release();
-    @memcpy(bw.payloadBytes(), w_bytes);
-    const bout = try ctx.allocOutput(L * E * @sizeOf(f32));
-    defer bout.release();
-
-    const x_shape = [_]i32{ @intCast(L), @intCast(D) };
-    const w_shape = [_]i32{ @intCast(E), @intCast(D) };
-
-    const iters = 51;
-    var times: [iters]f32 = undefined;
-    for (&times, 0..) |*t, i| {
-        const pass = ctx.dev.begin();
-        pass.pipeline(pipe);
-        Context.bindBuffer(pass, bx, 0);
-        pass.bytes(std.mem.sliceAsBytes(&x_shape), 1);
-        Context.bindBuffer(pass, bw, 2);
-        pass.bytes(std.mem.sliceAsBytes(&w_shape), 3);
-        Context.bindBuffer(pass, bout, 4);
-        pass.dispatchGroups(
-            .{ .x = E, .y = (L + 7) / 8, .z = 1 },
-            .{ .x = 32, .y = @intCast(sgs), .z = 1 },
-        );
-        const gpu_ms = try ctx.commitAndVerify(pass, &.{ bx, bw, bout });
-        t.* = @floatCast(gpu_ms * 1000.0);
-        _ = i;
-    }
-    @memcpy(out_host, bout.payloadConstAs(f32));
-
-    std.mem.sort(f32, &times, {}, std.sort.asc(f32));
-    return times[times.len / 2];
-}
-
 fn testGateSimd(ctx: *Context) !void {
     const a = ctx.alloc();
     const D: usize = 256;
@@ -200,10 +141,27 @@ fn testGateSimd(ctx: *Context) !void {
     try runGateSimdOnce(ctx, .float32, std.mem.sliceAsBytes(x_f32), std.mem.sliceAsBytes(w_f32), 17, E, D, got_f32);
     try ctx.expectStats(math.compareF32(got_f32, ref_f32, 1e-4, 1e-4), "dsv41_gate f32 vs f32 ref");
 
-    // Realistic decode shape: L=12, D=5120, E=384 bf16. Correctness vs the f64 reference, then a
-    // per-dispatch GPU-time probe. The K-split reduction order differs from a serial per-row sum,
-    // so correctness is checked to tolerance here (the small-shape checks above pin bit-exact
-    // width invariance); the probe reports the median dispatch time in microseconds.
+    // Multi-SG non-multiple-of-1024 K-tail check (D=1288, E=72): all 4 SGs active + partial tail;
+    // verify L=1 (nr==1) vs L=9 (nr==8 + tail nr==1) bit-exact row0 invariance and tolerance vs ref.
+    {
+        const Dt: usize = 1288;
+        const Et: usize = 72;
+        const xt = try a.alloc(u16, 9 * Dt);
+        const wt = try a.alloc(u16, Et * Dt);
+        for (xt) |*v| v.* = rng.nextBf16(0.5);
+        for (wt) |*v| v.* = rng.nextBf16(0.5);
+        const ref9 = try a.alloc(f32, 9 * Et);
+        cpuMatmulBf16ToF32(xt, wt, ref9, 9, Et, Dt);
+        const got1 = try a.alloc(f32, Et);
+        const got9 = try a.alloc(f32, 9 * Et);
+        try runGateSimdOnce(ctx, .bfloat16, std.mem.sliceAsBytes(xt[0..Dt]), std.mem.sliceAsBytes(wt), 1, Et, Dt, got1);
+        try runGateSimdOnce(ctx, .bfloat16, std.mem.sliceAsBytes(xt), std.mem.sliceAsBytes(wt), 9, Et, Dt, got9);
+        try ctx.expectStats(math.compareF32(got9, ref9, 5e-4, 5e-4), "dsv41_gate bf16 D1288 L9 vs f32 ref");
+        try ctx.expectEqualBytes(std.mem.sliceAsBytes(got9[0..Et]), std.mem.sliceAsBytes(got1), "dsv41_gate D1288 multi-SG width invariance row0");
+    }
+
+    // Realistic decode shape (L=12, D=5120, E=384 bf16): single dispatch each for L=1 and L=12;
+    // verify tolerance vs f64 ref AND bit-exact L=1 vs L=12 row0 invariance across all 4 SGs.
     {
         const L12: usize = 12;
         const D12: usize = 5120;
@@ -214,18 +172,12 @@ fn testGateSimd(ctx: *Context) !void {
         for (w12) |*v| v.* = rng.nextBf16(0.5);
         const ref12 = try a.alloc(f32, L12 * E12);
         cpuMatmulBf16ToF32(x12, w12, ref12, L12, E12, D12);
+        const got1 = try a.alloc(f32, E12);
         const got12 = try a.alloc(f32, L12 * E12);
-        const us = try gateSimdProbeUs(
-            ctx,
-            std.mem.sliceAsBytes(x12),
-            std.mem.sliceAsBytes(w12),
-            L12,
-            E12,
-            D12,
-            got12,
-        );
+        try runGateSimdOnce(ctx, .bfloat16, std.mem.sliceAsBytes(x12[0..D12]), std.mem.sliceAsBytes(w12), 1, E12, D12, got1);
+        try runGateSimdOnce(ctx, .bfloat16, std.mem.sliceAsBytes(x12), std.mem.sliceAsBytes(w12), L12, E12, D12, got12);
         try ctx.expectStats(math.compareF32(got12, ref12, 5e-4, 5e-4), "dsv41_gate bf16 L12 D5120 E384 vs f32 ref");
-        h.printStdout("gate probe L=12 D=5120 E=384 median={d:.2}us\n", .{us});
+        try ctx.expectEqualBytes(std.mem.sliceAsBytes(got12[0..E12]), std.mem.sliceAsBytes(got1), "dsv41_gate D5120 multi-SG width invariance row0");
     }
 }
 
