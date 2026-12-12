@@ -5,6 +5,7 @@ const mlx = @import("mlx.zig");
 const log = @import("log.zig");
 const wired_pin = @import("wired_pin.zig");
 const fill_marks = @import("fill_marks.zig");
+const timeline = @import("timeline_trace.zig");
 const safetensors = @import("safetensors.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
 const layout = @import("sushi_exl3").group_layout;
@@ -576,6 +577,8 @@ pub const FillPool = struct {
             target = buf.?[0..want];
         }
         const required = head + len;
+        const tl_on = timeline.enabled();
+        const tl_pread_t0 = if (tl_on) timeline.nowNs() else 0;
         const started = std.Io.Timestamp.now(io, .boot);
         const page = pageSize();
         const aligned_window = read_offset % @as(u64, @intCast(page)) == 0 and @intFromPtr(target.ptr) % page == 0;
@@ -588,6 +591,12 @@ pub const FillPool = struct {
         };
         const elapsed: u64 = @intCast(@max(@as(i96, 0), started.untilNow(io, .boot).nanoseconds));
         const delivered: usize = if (result.done > head) result.done - head else 0;
+        const tl_pread_end = if (tl_on) timeline.nowNs() else 0;
+        if (tl_on) {
+            const tl_dur = if (tl_pread_end > tl_pread_t0) tl_pread_end - tl_pread_t0 else elapsed;
+            timeline.recordSsdPread(worker, tl_pread_t0, tl_dur, delivered, job.direct, result.done);
+        }
+        const tl_copy_t0 = tl_pread_end;
         if (!job.direct) {
             var written: usize = 0;
             var k: usize = 0;
@@ -623,6 +632,10 @@ pub const FillPool = struct {
                 };
                 io_util.fastCopy(s1.dst[0..take], target[head + written .. head + written + take]);
                 written += sl;
+            }
+            if (tl_on) {
+                const copy_end = timeline.nowNs();
+                if (copy_end > tl_copy_t0) timeline.recordBounceCopy(worker, tl_copy_t0, copy_end - tl_copy_t0, delivered);
             }
         }
         self.mu.lockUncancelable(io);

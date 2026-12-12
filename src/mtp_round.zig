@@ -7,6 +7,7 @@ const mtp_policy = @import("mtp_policy.zig");
 const group_planner = @import("mtp_group_planner.zig");
 const io_util = @import("io_util.zig");
 const log = @import("log.zig");
+const timeline = @import("timeline_trace.zig");
 const mlx = @import("mlx.zig");
 const mtp_acceptance = @import("mtp_acceptance.zig");
 const mtp_lookup = @import("mtp_lookup.zig");
@@ -1466,6 +1467,7 @@ pub fn mtpRoundVerify(self: *Generator, st: *MtpRoundState) !void {
     self.ctx.lazy_ids = true;
     arch_state.setVerifyRows(&xfm.config, &self.ctx.arch_ctx, true);
     defer arch_state.setVerifyRows(&xfm.config, &self.ctx.arch_ctx, false);
+    const tl_build_t0 = if (timeline.enabled()) timeline.nowNs() else 0;
     var verify_logits = xfm.forwardWithCaptureAll(&self.ctx, st.verify_input, &new_hidden, &verify_hidden_all) catch |e| {
         self.ctx.lazy_ids = false;
         self.ctx.capture_ssm_seq = false;
@@ -1476,6 +1478,10 @@ pub fn mtpRoundVerify(self: *Generator, st: *MtpRoundState) !void {
     self.ctx.lazy_ids = false;
     self.ctx.capture_ssm_seq = false;
     xfm.spec.verify_laps.ple_sync_ns = 0;
+    if (tl_build_t0 != 0) {
+        const now = timeline.nowNs();
+        if (now > tl_build_t0) timeline.recordCpuSpan("cpu.verify_build", now - tl_build_t0, -1);
+    }
     if (tracing) {
         const build_ns = st.ph.read();
         self.mtp_trace.add(.verify, build_ns);
@@ -1483,10 +1489,15 @@ pub fn mtpRoundVerify(self: *Generator, st: *MtpRoundState) !void {
         st.ph.reset();
     }
     const ple_lap = SubLap.start(tracing, self.timer.io);
-    defer if (tracing) {
-        ple_lap.stop(&self.mtp_trace, .ple);
-        self.mtp_trace.addSub(.ple_sync, xfm.spec.verify_laps.ple_sync_ns);
-    };
+    defer {
+        if (xfm.spec.verify_laps.ple_sync_ns > 0) {
+            timeline.recordCpuSpan("cpu.ple_sync", xfm.spec.verify_laps.ple_sync_ns, -1);
+        }
+        if (tracing) {
+            ple_lap.stop(&self.mtp_trace, .ple);
+            self.mtp_trace.addSub(.ple_sync, xfm.spec.verify_laps.ple_sync_ns);
+        }
+    }
     // Fill the deferred PLE leaf: the one host read of the verify ids, and
     // the point at which the entry's n-gram history + `spec_ple_tokens`
     // advance. Must precede BOTH the first eval of anything downstream of
