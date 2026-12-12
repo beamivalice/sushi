@@ -5126,6 +5126,39 @@ const HC_SPLIT_BODY = hck.HC_SPLIT_BODY;
 pub const HC_SPLIT_PART_SOURCE: [:0]const u8 =
     \\#pragma clang fp contract(off)
     \\const int l = threadgroup_position_in_grid.y;
+    \\if (HC == 4) {
+    \\  // Assign the first 16 lanes directly to Sinkhorn, then pre and post.
+    \\  // Five-float records and 125-float rows only guarantee scalar alignment.
+    \\  const uint lane = thread_index_in_simdgroup;
+    \\  const device float* zp = z + size_t(l) * 125;
+    \\  const float4 sq = *(const device metal::packed_float4*)(zp + 120);
+    \\  const float inv = metal::precise::rsqrt((((0.0f + sq.x) + sq.y) + sq.z + sq.w) * zp[124] + eps[0]);
+    \\  float v = 0.0f;
+    \\  if (lane < 24) {
+    \\    const uint m = lane < 16 ? lane + 8 : lane - 16;
+    \\    const device float* mp = zp + m * 5;
+    \\    const float4 p = *(const device metal::packed_float4*)mp;
+    \\    v = (((0.0f + p.x) + p.y) + p.z + p.w) * inv + mp[4];
+    \\  }
+    \\  const float e = eps[1];
+    \\  if (lane >= 16 && lane < 20) pre[l * 4 + lane - 16] = 1.0f / (1.0f + metal::precise::exp(-v)) + e;
+    \\  if (lane >= 20 && lane < 24) post[l * 4 + lane - 20] = 2.0f / (1.0f + metal::precise::exp(-v));
+    \\  const ushort a = (lane & 15) / 4, b = lane % 4;
+    \\  float mx = metal::simd_shuffle(v, a * HC);
+    \\  for (ushort k = 1; k < HC; ++k) mx = metal::max(mx, metal::simd_shuffle(v, a * HC + k));
+    \\  v = metal::precise::exp(v - mx);
+    \\  float sm = 0.0f;
+    \\  for (ushort k = 0; k < HC; ++k) sm += metal::simd_shuffle(v, a * HC + k);
+    \\  v = v / sm + e;
+    \\  for (int t = 0; t < 2 * ITERS - 1; ++t) {
+    \\    const bool rows = t % 2 == 1;
+    \\    sm = 0.0f;
+    \\    for (ushort k = 0; k < HC; ++k) sm += metal::simd_shuffle(v, rows ? a * HC + k : k * HC + b);
+    \\    v = v / (sm + e);
+    \\  }
+    \\  if (lane < 16) comb[l * 16 + lane] = v;
+    \\  return;
+    \\}
 ++ "\n" ++ HC_SPLIT_GLOBAL ++ HC_SPLIT_BODY;
 
 /// Fast decode-width plain hyper-connection stage (`HC = 4, MIX = 24, D <= 8192, D % 4 == 0`):
@@ -5152,9 +5185,7 @@ const HC_STAGE_FAST_BODY: [:0]const u8 =
     \\  const int l = l0 + int(role);
     \\  if (l >= L) return;
     \\  const device T* xr = x + size_t(l) * 4 * D;
-    \\  float cp[4];
-    \\  #pragma clang loop unroll(full)
-    \\  for (int j = 0; j < 4; ++j) cp[j] = cpre[l * 4 + j];
+    \\  const float4 cp = *(const device float4*)(cpre + l * 4);
     \\  float ss = 0.0f, sq0 = 0.0f, sq1 = 0.0f, sq2 = 0.0f, sq3 = 0.0f;
     \\  T hv[8][4];
     \\  #pragma clang loop unroll(full)
@@ -5298,8 +5329,6 @@ var hc_stage_fast_def = Def{ .name = "dsv41_hc_stage_fast", .ins = &.{ "x", "fn"
 /// L2 input traffic) and writes the 4 quarter partials into `z_part[m*5 + 0..3]` for `HC_SPLIT_GLOBAL` to sum.
 pub const HC_STAGE_FAST_EX_SOURCE: [:0]const u8 =
     \\threadgroup float t_m[8][8];
-    \\threadgroup float4 tg_po[8];
-    \\threadgroup float4 tg_cb[8][4];
     \\auto stage = [&](int L, int D, int chunks) __attribute__((always_inline)) {
 ++ "\n" ++ HC_STAGE_FAST_EX_BODY ++ "\n" ++
     \\};
@@ -5319,14 +5348,12 @@ const HC_STAGE_FAST_EX_BODY: [:0]const u8 =
     \\  const device T* xr = x + size_t(l) * 4 * D;
     \\  const device T* yr = y + size_t(l) * D;
     \\  device T* x1r = x1_out + size_t(l) * 4 * D;
-    \\  float cp[4], po[4], cb[4][4];
-    \\  #pragma clang loop unroll(full)
-    \\  for (int j = 0; j < 4; ++j) {
-    \\    cp[j] = cpre[l * 4 + j];
-    \\    po[j] = post[l * 4 + j];
-    \\    #pragma clang loop unroll(full)
-    \\    for (int i = 0; i < 4; ++i) cb[j][i] = comb[l * 16 + j * 4 + i];
-    \\  }
+    \\  const float4 cp = *(const device float4*)(cpre + l * 4);
+    \\  const float4 po = *(const device float4*)(post + l * 4);
+    \\  const float4 cb0 = *(const device float4*)(comb + l * 16 + 0);
+    \\  const float4 cb1 = *(const device float4*)(comb + l * 16 + 4);
+    \\  const float4 cb2 = *(const device float4*)(comb + l * 16 + 8);
+    \\  const float4 cb3 = *(const device float4*)(comb + l * 16 + 12);
     \\  float ss = 0.0f, sq0 = 0.0f, sq1 = 0.0f, sq2 = 0.0f, sq3 = 0.0f;
     \\  T hv[8][4];
     \\  #pragma clang loop unroll(full)
@@ -5342,10 +5369,10 @@ const HC_STAGE_FAST_EX_BODY: [:0]const u8 =
     \\      #pragma clang loop unroll(full)
     \\      for (int k = 0; k < 4; ++k) {
     \\        const float u0 = float(x0[k]), u1 = float(x1[k]), u2 = float(x2[k]), u3 = float(x3[k]), yf = float(yv[k]);
-    \\        const T e0 = T(po[0] * yf + ((cb[0][0] * u0 + cb[1][0] * u1) + (cb[2][0] * u2 + cb[3][0] * u3)));
-    \\        const T e1 = T(po[1] * yf + ((cb[0][1] * u0 + cb[1][1] * u1) + (cb[2][1] * u2 + cb[3][1] * u3)));
-    \\        const T e2 = T(po[2] * yf + ((cb[0][2] * u0 + cb[1][2] * u1) + (cb[2][2] * u2 + cb[3][2] * u3)));
-    \\        const T e3 = T(po[3] * yf + ((cb[0][3] * u0 + cb[1][3] * u1) + (cb[2][3] * u2 + cb[3][3] * u3)));
+    \\        const T e0 = T(po[0] * yf + ((cb0[0] * u0 + cb1[0] * u1) + (cb2[0] * u2 + cb3[0] * u3)));
+    \\        const T e1 = T(po[1] * yf + ((cb0[1] * u0 + cb1[1] * u1) + (cb2[1] * u2 + cb3[1] * u3)));
+    \\        const T e2 = T(po[2] * yf + ((cb0[2] * u0 + cb1[2] * u1) + (cb2[2] * u2 + cb3[2] * u3)));
+    \\        const T e3 = T(po[3] * yf + ((cb0[3] * u0 + cb1[3] * u1) + (cb2[3] * u2 + cb3[3] * u3)));
     \\        n0[k] = e0; n1[k] = e1; n2[k] = e2; n3[k] = e3;
     \\        const float v0 = float(e0), v1 = float(e1), v2 = float(e2), v3 = float(e3);
     \\        sq0 = metal::fma(v0, v0, sq0);
@@ -5439,15 +5466,6 @@ const HC_STAGE_FAST_EX_BODY: [:0]const u8 =
     \\  }
     \\  return;
     \\}
-    \\if (int(tid) < nr) {
-    \\  const int lr = l0 + int(tid);
-    \\  tg_po[tid] = *(const device float4*)(post + lr * 4);
-    \\  tg_cb[tid][0] = *(const device float4*)(comb + lr * 16 + 0);
-    \\  tg_cb[tid][1] = *(const device float4*)(comb + lr * 16 + 4);
-    \\  tg_cb[tid][2] = *(const device float4*)(comb + lr * 16 + 8);
-    \\  tg_cb[tid][3] = *(const device float4*)(comb + lr * 16 + 12);
-    \\}
-    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\float dd[8];
     \\#pragma clang loop unroll(full)
     \\for (int r = 0; r < 8; ++r) dd[r] = 0.0f;
@@ -5459,11 +5477,12 @@ const HC_STAGE_FAST_EX_BODY: [:0]const u8 =
     \\  #pragma clang loop unroll(full)
     \\  for (int r = 0; r < 8; ++r) {
     \\    if (r < RBLK && l0 + r < L) {
-    \\      const float4 po = tg_po[r];
-    \\      const float4 cb0 = tg_cb[r][0];
-    \\      const float4 cb1 = tg_cb[r][1];
-    \\      const float4 cb2 = tg_cb[r][2];
-    \\      const float4 cb3 = tg_cb[r][3];
+    \\      // Uniform coefficient loads avoid a separate threadgroup staging barrier.
+    \\      const float4 po = *(const device float4*)(post + (l0 + r) * 4);
+    \\      const float4 cb0 = *(const device float4*)(comb + (l0 + r) * 16 + 0);
+    \\      const float4 cb1 = *(const device float4*)(comb + (l0 + r) * 16 + 4);
+    \\      const float4 cb2 = *(const device float4*)(comb + (l0 + r) * 16 + 8);
+    \\      const float4 cb3 = *(const device float4*)(comb + (l0 + r) * 16 + 12);
     \\      const device T* xr = x + size_t(l0 + r) * 4 * D + d;
     \\      const metal::vec<T, 4> x0 = *(const device metal::vec<T, 4>*)(xr);
     \\      const metal::vec<T, 4> x1 = *(const device metal::vec<T, 4>*)(xr + D);

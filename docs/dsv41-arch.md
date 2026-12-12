@@ -182,6 +182,8 @@ mixes, sinks and the gate bias f32. Each backbone layer sits in its own shard (~
   last-token step ran 0.5 s and 0.7 s longer (595.6 against 700.9 tok/s; chunks 2 and 3 equal at 2508 and 1019 ms; not
   isolated, likely the new kernels' first compile); a cold prefill fill reads 6.9-8.8 GB/s against 7.5-9.3. Adaptive DSpark 61.0 against 62.5 with a
   different row mix (1.46 against 1.71 tokens a round), inside the boot-to-boot spread.
+- **HC partials** from `hcStageFast` and `hcStageFastEx` use 25 five-float records per row. `hcSplitZ` uses packed
+  loads for the four partials in every record because a row slice can start at any multiple of four bytes.
 - **Hyper-connection folds** (a narrow block whose attention does not fold; the [fold stack](#fused-kernels) moves the split onto the attention launch): the FFN stage (`sushi_hc_stage_z`) splits the attention's mixes itself, one simdgroup in each
   threadgroup, so the attention side has no `sushi_hc_split` dispatch (a layer less; on e4c87be5 serial `--no-mtp` 47.9
   tok/s at 4.7k against 47.8, the same 600 greedy tokens: a tie that removes 40 dispatches; one boot, GPU lock, QUIET,
