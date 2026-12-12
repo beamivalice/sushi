@@ -540,6 +540,8 @@ fn geluErf(self: *const Trunk, x: mlx.mlx_array) !mlx.mlx_array {
     const inv_sqrt2 = if (kept) |c| blk: {
         const i = slot.?;
         if (c.inv_sqrt2[i]) |a| break :blk a;
+        const scope = mlx.engine.enter(self.s);
+        defer scope.end();
         if (mlx.engine.isStream(self.s) and mlx.engine.planActive()) {
             scratch = try scalarOf(0.70710678118654752, dt, self.s);
             break :blk scratch;
@@ -547,6 +549,8 @@ fn geluErf(self: *const Trunk, x: mlx.mlx_array) !mlx.mlx_array {
         c.inv_sqrt2[i] = try scalarOf(0.70710678118654752, dt, self.s);
         break :blk c.inv_sqrt2[i].?;
     } else blk: {
+        const scope = mlx.engine.enter(self.s);
+        defer scope.end();
         scratch = try scalarOf(0.70710678118654752, dt, self.s);
         break :blk scratch;
     };
@@ -1855,6 +1859,8 @@ pub const GdnProj = struct { qkv: mlx.mlx_array, z: mlx.mlx_array };
 /// The bf16 zero and -inf every mask is built from.
 fn maskScalars(self: *const Trunk) !MaskScalars {
     const c = self.cells.consts orelse {
+        const scope = mlx.engine.enter(self.s);
+        defer scope.end();
         const zero = try bf16Scalar(0.0, self.s);
         errdefer _ = mlx.mlx_array_free(zero);
         return .{ .zero = zero, .neg_inf = try bf16Scalar(-std.math.inf(f32), self.s), .owned = true };
@@ -1862,6 +1868,8 @@ fn maskScalars(self: *const Trunk) !MaskScalars {
     if (c.mask_zero != null and c.mask_neg_inf != null) {
         return .{ .zero = c.mask_zero.?, .neg_inf = c.mask_neg_inf.?, .owned = false };
     }
+    const scope = mlx.engine.enter(self.s);
+    defer scope.end();
     if (mlx.engine.isStream(self.s) and mlx.engine.planActive()) {
         const zero = try bf16Scalar(0.0, self.s);
         errdefer _ = mlx.mlx_array_free(zero);

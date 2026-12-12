@@ -1251,7 +1251,7 @@ pub fn swigluSigTable(s: mlx.mlx_stream, dt: mlx.mlx_dtype, allocator: std.mem.A
     const side: u1 = @intFromBool(mlx.engine.isStream(s));
     if (dt != .bfloat16 and dt != .float16) return error.UnsupportedSwigluDtype;
     if (swiglu_sig_tables.get(side, dt)) |t| return t;
-    if (mlx.engine.dryOn()) return error.CacheFillDry;
+    if (mlx.engine.dryOn() or (mlx.engine.isStream(s) and mlx.engine.planActive())) return error.CacheFillDry;
     const scope = mlx.engine.enter(s);
     defer scope.end();
     const n_vals: usize = 1 << 16;
@@ -1267,10 +1267,13 @@ pub fn swigluSigTable(s: mlx.mlx_stream, dt: mlx.mlx_dtype, allocator: std.mem.A
     var vals = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(vals);
     try mlx.check(mlx.mlx_astype(&vals, v32, dt, s));
-    var table = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(table);
-    try mlx.check(mlx.mlx_sigmoid(&table, vals, s));
-    try mlx.check(mlx.mlx_array_eval(table));
+    const table = blk: {
+        var t = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(t);
+        try mlx.check(mlx.mlx_sigmoid(&t, vals, s));
+        try mlx.check(mlx.mlx_array_eval(t));
+        break :blk t;
+    };
     return swiglu_sig_tables.put(side, dt, table);
 }
 
@@ -3914,4 +3917,31 @@ test "affine_int8_nax: fused producer edge cases (zero, tiny_grp subnormal, NaN,
         try testing.expect(std.math.isNan(xsr_f[3 * 2 * kg]));
         try testing.expect(std.math.isNan(xsr_f[5 * 2 * kg]));
     }
+}
+
+test "affine_int8_nax: swigluSigTable refuses active arena miss without double-free or capture" {
+    try mlx.requireGpu();
+    const core = @import("tensor/core.zig");
+    const side_cache = @import("sushi_exl3").side_cache;
+    const was = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer test_support.restoreEngine(was);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    const page: u64 = 1 << 20;
+    try core.arenaFor(.{ .g = page, .h = page });
+    defer core.arenaRelease() catch {};
+
+    side_cache.dropAll(1);
+    const dr0 = core.double_releases;
+    {
+        try core.beginNarrow();
+        errdefer core.abortNarrow();
+        try testing.expectError(error.CacheFillDry, swigluSigTable(s, .bfloat16, testing.allocator));
+        try testing.expect(!swigluSigTableCached(1, .bfloat16));
+        try core.endNarrow();
+    }
+    try testing.expectEqual(dr0, core.double_releases);
 }

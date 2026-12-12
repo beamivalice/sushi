@@ -14,6 +14,7 @@ const model_mod = @import("model.zig");
 const model_weights = @import("model_weights.zig");
 const ModelConfig = model_mod.ModelConfig;
 const trunk = @import("trunk.zig");
+const trunk_ops = @import("trunk_ops.zig");
 const trunk_kernels = @import("trunk_kernels.zig");
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
@@ -1062,4 +1063,58 @@ test "initMoeLayers drops fused QKV split sources and widened router while prese
     try t.expectEqual(@as(u32, 1), mlx.mlx_array_data_uint32(fa.k_w).?[0]);
     try t.expectEqual(@as(u32, 1), mlx.mlx_array_data_uint32(fa.v_w).?[0]);
     try t.expectApproxEqAbs(@as(f32, 1.0), mlx.mlx_array_data_float32(mw.router.weight()).?[0], 1e-6);
+}
+
+test "trunk_ops: geluErf and maskScalars never capture arena stores into TrunkConsts under planActive" {
+    try mlx.requireGpu();
+    const core = @import("tensor/core.zig");
+    const t = std.testing;
+    const was = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer test_support.restoreEngine(was);
+    const s = mlx.engine.stream();
+    const off_scope = mlx.engine.makers(false);
+    defer off_scope.end();
+
+    const page: u64 = 1 << 20;
+    try core.arenaFor(.{ .g = page, .h = page });
+    defer core.arenaRelease() catch {};
+
+    var xfm = test_support.testTrunk("qwen4_exp");
+    xfm.s = s;
+    xfm.closures = .{};
+    xfm.cells = try trunk.TrunkCells.create(t.allocator);
+    defer xfm.cells.destroy(t.allocator);
+    {
+        const w = core.widePhase();
+        defer w.end();
+        const sc = mlx.engine.enter(s);
+        defer sc.end();
+        xfm.scalars = try trunk.ScalarConsts.make(s, 1e-6, false, false);
+    }
+    defer xfm.scalars.free();
+
+    {
+        try core.beginNarrow();
+        errdefer core.abortNarrow();
+        {
+            var x = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x);
+            try mlx.check(mlx.mlx_zeros(&x, &[_]c_int{ 1, 4 }, 2, .bfloat16, s));
+
+            xfm.config.hidden_act = .gelu;
+            const g_out = try trunk_ops.computeGeglu(&xfm, x, x);
+            defer _ = mlx.mlx_array_free(g_out);
+            try t.expect(mlx.engine.isOurs(g_out));
+            try t.expect(xfm.cells.consts.?.inv_sqrt2[0] == null);
+
+            xfm.config.hidden_act = .relu_sq;
+            const r_out = try trunk_ops.computeGeglu(&xfm, x, x);
+            defer _ = mlx.mlx_array_free(r_out);
+            try t.expect(mlx.engine.isOurs(r_out));
+            try t.expect(xfm.cells.consts.?.mask_zero == null);
+            try t.expect(xfm.cells.consts.?.mask_neg_inf == null);
+        }
+        try core.endNarrow();
+    }
 }
