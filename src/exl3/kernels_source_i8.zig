@@ -1015,19 +1015,22 @@ fn denseI8FastBody(comptime t: DenseI8Tile, comptime epilogue: []const u8) [:0]c
         \\    auto left = op_mul.get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
         \\    auto right = op_mul.get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
         \\    auto cT = op_mul.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, int32_t>();
+        \\    // Widen once per block so the unrolled slices use constant byte offsets.
+        \\    const device int8_t *x_block = x_base + (size_t)kb * 128u;
+        \\    const device int8_t *w_block = w_lane + (size_t)kb * 4096u;
         \\    thread uint *ap = (thread uint *)&left;
         \\    thread uint *bp = (thread uint *)&right;
         \\    #pragma clang loop unroll(full)
         \\    for (uint sub = 0u; sub < 4u; sub++) {
-        \\      const uint k_off = kb * 128u + sub * 32u;
+        \\      const uint k_off = sub * 32u;
         \\      #pragma clang loop unroll(full)
         \\      for (uint ps = 0u; ps < NP; ps++) {
-        \\        ap[4u * ps + 0] = *(const device uint *)(x_base + x_off[2u * ps] + k_off);
-        \\        ap[4u * ps + 1] = *(const device uint *)(x_base + x_off[2u * ps + 1u] + k_off);
-        \\        ap[4u * ps + 2] = *(const device uint *)(x_base + x_off[2u * ps] + k_off + 16u);
-        \\        ap[4u * ps + 3] = *(const device uint *)(x_base + x_off[2u * ps + 1u] + k_off + 16u);
+        \\        ap[4u * ps + 0] = *(const device uint *)(x_block + x_off[2u * ps] + k_off);
+        \\        ap[4u * ps + 1] = *(const device uint *)(x_block + x_off[2u * ps + 1u] + k_off);
+        \\        ap[4u * ps + 2] = *(const device uint *)(x_block + x_off[2u * ps] + k_off + 16u);
+        \\        ap[4u * ps + 3] = *(const device uint *)(x_block + x_off[2u * ps + 1u] + k_off + 16u);
         \\      }
-        \\      const device int8_t *wk = w_lane + (size_t)(kb * 4u + sub) * 1024u;
+        \\      const device int8_t *wk = w_block + sub * 1024u;
         \\      const uint4 b0 = *(const device uint4 *)(wk);
         \\      const uint4 b1 = *(const device uint4 *)(wk + 16u);
         \\      bp[0] = b0.x; bp[1] = b0.y; bp[2] = b0.z; bp[3] = b0.w;
