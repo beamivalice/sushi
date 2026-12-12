@@ -97,7 +97,7 @@ pub fn writeFixed(buf: *?Arr, value: Arr, full: []const c_int, s: mlx.mlx_stream
     const is_cooler = mlx.engine.isStream(s);
     if (is_cooler and plan.arenaActive()) {
         const b = buf.*.?;
-        const is_sole = !mlx.engine.isOurs(b) or try mlx.engine.sole(b);
+        const is_sole = try mlx.engine.sole(b);
         if (plan.fixedWriteAction(true, true, true, is_sole) == .refuse_held) {
             core.setRefusal("fixed_ring.writeFixed: fixed block is held by another live view during an arena execution");
             return error.FixedBlocksHeld;
@@ -132,7 +132,7 @@ pub fn storeFixed(buf: *?Arr, value: Arr, cap_elems: c_int, s: mlx.mlx_stream) !
     } else false;
     const is_sole = if (fits and n > 0 and is_cooler and arena_on) blk: {
         const b = buf.*.?;
-        break :blk !mlx.engine.isOurs(b) or try mlx.engine.sole(b);
+        break :blk try mlx.engine.sole(b);
     } else true;
     switch (plan.fixedWriteAction(is_cooler, arena_on, fits, is_sole)) {
         .refuse_missing_in_arena => {
@@ -580,6 +580,24 @@ test "fixed_ring: writeFixed, storeFixed, keepOne, ensureCap, ensureShape refuse
             // Backing owners are completely intact (never replaced by transient arena stores).
             try t.expectEqual(single_ptr0, mlx.engine.storePointer(single.?));
             try t.expectEqual(shape_ptr0, mlx.engine.storePointer(shape_slot.?));
+
+            // A non-donatable MLX array in a fixed slot must also refuse (never bypass sole() and CoW onto the arena).
+            const mlx_s = mlx.gpuStream();
+            var mlx_slot: ?Arr = null;
+            defer freeOne(&mlx_slot);
+            mlx_slot = blk_m: {
+                var m = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(m);
+                try mlx.check(mlx.mlx_zeros(&m, &[_]c_int{ 2, 2 }, 2, .float32, mlx_s));
+                try mlx.check(mlx.mlx_array_eval(m));
+                break :blk_m m;
+            };
+            var mlx_view = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(mlx_view);
+            try mlx.check(mlx.mlx_array_set(&mlx_view, mlx_slot.?));
+            try t.expect(!mlx.engine.isOurs(mlx_slot.?));
+            try t.expectError(error.FixedBlocksHeld, writeFixed(&mlx_slot, src, &.{ 2, 2 }, s));
+            try t.expect(!mlx.engine.isOurs(mlx_slot.?));
             _ = core.takeRefusal();
         }
         try core.endWide();

@@ -30,6 +30,8 @@ fn ci(v: usize) c_int {
 /// Writes `src` into `slot.*` starting at `row0` along axis 0 (and 0 along remaining axes), in place when `slot.*`
 /// already holds a compatible `shape` / dtype ring buffer (zero allocation inside forward!).
 pub fn writeFixedAt(slot: *?Arr, src: Arr, row0: usize, shape: []const c_int, s: api.Stream) !void {
+    const src_sh = api.getShape(src);
+    if (src_sh.len != shape.len or src_sh.len > 4) return error.Step5PointMismatch;
     const dt = api.dtype(src);
     const is_cooler = api.isStream(s);
     const arena_on = plan.arenaActive();
@@ -39,7 +41,7 @@ pub fn writeFixedAt(slot: *?Arr, src: Arr, row0: usize, shape: []const c_int, s:
         false;
     const is_sole = if (fits and is_cooler and arena_on) blk: {
         const b = slot.*.?;
-        break :blk !api.engine.isOurs(b) or try api.engine.sole(b);
+        break :blk try api.engine.sole(b);
     } else true;
     switch (plan.fixedWriteAction(is_cooler, arena_on, fits, is_sole)) {
         .refuse_missing_in_arena => {
@@ -61,8 +63,6 @@ pub fn writeFixedAt(slot: *?Arr, src: Arr, row0: usize, shape: []const c_int, s:
         },
         .in_place => {},
     }
-    const src_sh = api.getShape(src);
-    if (src_sh.len != shape.len) return error.Step5PointMismatch;
     var start: [4]c_int = @splat(0);
     var stop: [4]c_int = @splat(0);
     for (src_sh, 0..) |d, i| stop[i] = d;
@@ -1062,4 +1062,68 @@ test "step5 store: SlidingState.ensureAllocated refills missing scale/bias buffe
     try sl.append(kv, kv, s);
     try testing.expect(sl.k_s != null and sl.v_b != null);
     try testing.expectEqual(@as(usize, 2), sl.pos);
+}
+
+test "step5 store: writeFixedAt refuses held, missing, or mismatched slots inside active wide arena without PlanEscape or poison" {
+    try api.requireGpu();
+    const core = @import("../tensor/core.zig");
+    const was = api.engine.enabled;
+    api.engine.enable();
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+
+    const page: u64 = 1 << 20;
+    try core.arenaFor(.{ .g = page, .h = page });
+    defer core.arenaRelease() catch {};
+
+    var slot: ?Arr = null;
+    defer if (slot) |a| api.free(a);
+    {
+        const w = core.widePhase();
+        defer w.end();
+        slot = (try mlx_pages.ringBuffer(&.{ 4, 2 }, .float32, s)).array;
+    }
+    const ptr0 = api.engine.storePointer(slot.?);
+    var held_view = try api.slice(slot.?, &.{ 0, 0 }, &.{ 2, 2 }, &.{ 1, 1 });
+    defer if (held_view.ctx != null) api.free(held_view);
+
+    {
+        try core.beginWide();
+        errdefer core.abortWide();
+        {
+            const vals = [_]f32{ 1, 2, 3, 4 };
+            const src = try api.newData(&vals, &.{ 2, 2 }, .float32);
+            defer api.free(src);
+
+            var empty_slot: ?Arr = null;
+            defer if (empty_slot) |a| api.free(a);
+            try testing.expectError(error.FixedBlocksHeld, writeFixedAt(&empty_slot, src, 0, &.{ 4, 2 }, s));
+            try testing.expect(empty_slot == null);
+            try testing.expectError(error.FixedBlocksHeld, writeFixedAt(&slot, src, 0, &.{ 4, 2 }, s));
+            try testing.expectError(error.FixedBlocksHeld, writeFixedAt(&slot, src, 0, &.{ 8, 2 }, s));
+            try testing.expectError(error.Step5PointMismatch, writeFixedAt(&slot, src, 0, &.{ 4, 2, 1 }, s));
+            try testing.expectEqual(ptr0, api.engine.storePointer(slot.?));
+            _ = core.takeRefusal();
+        }
+        try core.endWide();
+    }
+
+    api.free(held_view);
+    held_view = api.empty();
+    {
+        try core.beginWide();
+        errdefer core.abortWide();
+        {
+            const vals2 = [_]f32{ 5, 6, 7, 8 };
+            const src2 = try api.newData(&vals2, &.{ 2, 2 }, .float32);
+            defer api.free(src2);
+            try writeFixedAt(&slot, src2, 2, &.{ 4, 2 }, s);
+        }
+        try core.endWide();
+    }
+    try testing.expectEqual(ptr0, api.engine.storePointer(slot.?));
+    try api.eval(slot.?);
+    try testing.expectEqualSlices(f32, &.{ 5, 6, 7, 8 }, (try api.data(f32, slot.?))[4..8]);
 }

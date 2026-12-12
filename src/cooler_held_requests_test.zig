@@ -988,11 +988,9 @@ test "cooler contract: commitForcedTokens past verify_max releases final_span_lo
             defer a.free(r.emitted);
             try testing.expect(!r.stopped);
             try testing.expect(gen_a.pending != null);
-            if (ld.xfm.arch_state.qwen4.plans) |p| {
-                if (p.final_span_logits_fixed) |fs| {
-                    try testing.expect(try mlx.engine.sole(fs));
-                }
-            }
+            const p = ld.xfm.arch_state.qwen4.plans orelse return error.MissingPlans;
+            const fs = p.final_span_logits_fixed orelse return error.MissingFinalSpanLogitsFixed;
+            try testing.expect(try mlx.engine.sole(fs));
 
             // While `slot_a`'s pending logits are STILL live, two concurrent 31-token wide prefills finish cleanly
             // (reproducing the req=94 forced close -> req=105 PlanEscape -> req=106 escaped-store panic sequence).

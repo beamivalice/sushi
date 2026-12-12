@@ -113,15 +113,19 @@ pub fn norm(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, iw: mlx.mlx_a
 pub fn sigmoidTable(s: mlx.mlx_stream) !mlx.mlx_array {
     const side: u1 = @intFromBool(mlx.engine.isStream(s));
     if (sigmoid_tables.get(side, {})) |table| return table;
+    if (mlx.engine.dryOn() or (mlx.engine.isStream(s) and mlx.engine.planActive())) return error.CacheFillDry;
     const scope = mlx.engine.enter(s);
     defer scope.end();
     var bits: [65536]u16 = undefined;
     for (&bits, 0..) |*v, i| v.* = @intCast(i);
     const x = try mlx.newData(&bits, &.{65536}, .bfloat16);
     defer _ = mlx.mlx_array_free(x);
-    var table = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(table);
-    try mlx.check(mlx.mlx_sigmoid(&table, x, s));
+    const table = blk: {
+        var t = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(t);
+        try mlx.check(mlx.mlx_sigmoid(&t, x, s));
+        break :blk t;
+    };
     return sigmoid_tables.put(side, {}, table);
 }
 
@@ -354,4 +358,31 @@ test "hc prefill: B=32 and B=64 S=1 batched decode match unfused hcGroupNorm + m
         try mlx.check(mlx.mlx_mean_axis(&ref_mix, prod, 2, false, s));
         try testing.expect((try maxDiff(mixed, ref_mix, s)) <= 0.0625);
     }
+}
+
+test "hc_prefill: sigmoidTable refuses active arena miss without double-free or capture" {
+    try mlx.requireGpu();
+    const core = @import("tensor/core.zig");
+    const side_cache = @import("sushi_exl3").side_cache;
+    const was = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer @import("test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    const page: u64 = 1 << 20;
+    try core.arenaFor(.{ .g = page, .h = page });
+    defer core.arenaRelease() catch {};
+
+    side_cache.dropAll(1);
+    const dr0 = core.double_releases;
+    {
+        try core.beginNarrow();
+        errdefer core.abortNarrow();
+        try testing.expectError(error.CacheFillDry, sigmoidTable(s));
+        try testing.expect(sigmoid_tables.get(1, {}) == null);
+        try core.endNarrow();
+    }
+    try testing.expectEqual(dr0, core.double_releases);
 }

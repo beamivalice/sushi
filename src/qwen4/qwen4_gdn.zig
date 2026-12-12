@@ -3353,19 +3353,17 @@ pub fn prepareSharedConstants(self: *Trunk) !void {
     const qs = &self.arch_state.qwen4;
     const need_zs = qs.gdn_zero_state == null and cfg.linear_num_value_heads > 0 and cfg.linear_value_head_dim > 0 and cfg.linear_key_head_dim > 0;
     const need_zc = qs.gdn_zero_conv == null and cfg.linear_conv_kernel_dim > 1;
-    if (qs.gdn_q_scale != null and qs.gdn_ones_w != null and qs.gdn_eps != null and !need_zs and !need_zc) return;
+    if (qs.gdn_q_scale != null and qs.gdn_k_scale != null and qs.gdn_ones_w != null and qs.gdn_eps != null and !need_zs and !need_zc) return;
     if (mlx.engine.isStream(self.s) and mlx.engine.planActive()) return error.CacheFillDry;
     const owned = if (mlx.engine.isStream(self.s)) mlx.engine.widePhase() else null;
     defer if (owned) |w| w.end();
     const s = self.s;
     const scope = mlx.engine.enter(s);
     defer scope.end();
-    if (qs.gdn_q_scale == null) {
+    if (qs.gdn_q_scale == null or qs.gdn_k_scale == null) {
         const inv_scale = 1.0 / @as(f32, @floatFromInt(cfg.linear_key_head_dim));
-        const q = try bf16Scalar(inv_scale, s);
-        errdefer _ = mlx.mlx_array_free(q);
-        qs.gdn_k_scale = try bf16Scalar(@sqrt(inv_scale), s);
-        qs.gdn_q_scale = q;
+        if (qs.gdn_q_scale == null) qs.gdn_q_scale = try bf16Scalar(inv_scale, s);
+        if (qs.gdn_k_scale == null) qs.gdn_k_scale = try bf16Scalar(@sqrt(inv_scale), s);
     }
     if (qs.gdn_ones_w == null) {
         const ones_shape = [_]c_int{@intCast(cfg.linear_key_head_dim)};
@@ -6442,6 +6440,29 @@ test "qwen4_gdn: getGdnIntScalar enters Cooler stream under planActive without l
 
     const unique_v: c_int = 77_771;
     try testing.expect(gdn_seq_scalars.get(1, unique_v) == null);
+
+    var xfm = @import("../test_support.zig").testTrunk("qwen4_exp");
+    xfm.s = s;
+    xfm.config.linear_num_key_heads = 2;
+    xfm.config.linear_key_head_dim = 16;
+    xfm.config.linear_num_value_heads = 2;
+    xfm.config.linear_value_head_dim = 16;
+    xfm.config.linear_conv_kernel_dim = 4;
+    xfm.config.rms_norm_eps = 1e-6;
+    defer inline for (.{
+        &xfm.arch_state.qwen4.gdn_q_scale,
+        &xfm.arch_state.qwen4.gdn_k_scale,
+        &xfm.arch_state.qwen4.gdn_ones_w,
+        &xfm.arch_state.qwen4.gdn_eps,
+        &xfm.arch_state.qwen4.gdn_zero_state,
+        &xfm.arch_state.qwen4.gdn_zero_conv,
+    }) |slot| {
+        if (slot.*) |a| {
+            _ = mlx.mlx_array_free(a);
+            slot.* = null;
+        }
+    };
+
     {
         try core.beginNarrow();
         errdefer core.abortNarrow();
@@ -6454,8 +6475,34 @@ test "qwen4_gdn: getGdnIntScalar enters Cooler stream under planActive without l
             };
             try testing.expect(sc.owned);
             try testing.expect(mlx.engine.isOurs(sc.arr));
+
+            // Uncached prepareSharedConstants refuses under planActive; getGdnEps / getGdnOnesW return owned scratch.
+            try testing.expectError(error.CacheFillDry, prepareSharedConstants(&xfm));
+            const eps = try getGdnEps(&xfm);
+            defer if (eps.owned) {
+                _ = mlx.mlx_array_free(eps.arr);
+            };
+            try testing.expect(eps.owned and mlx.engine.isOurs(eps.arr));
+            try testing.expect(xfm.arch_state.qwen4.gdn_eps == null);
+
+            const ones = try getGdnOnesW(&xfm, 16);
+            defer if (ones.owned) {
+                _ = mlx.mlx_array_free(ones.arr);
+            };
+            try testing.expect(ones.owned and mlx.engine.isOurs(ones.arr));
+            try testing.expect(xfm.arch_state.qwen4.gdn_ones_w == null);
         }
         try core.endNarrow();
     }
     try testing.expect(gdn_seq_scalars.get(1, unique_v) == null);
+
+    // Pre-warming outside the arena populates all constants so prepareSharedConstants is a no-op inside narrow.
+    try prepareSharedConstants(&xfm);
+    try testing.expect(xfm.arch_state.qwen4.gdn_q_scale != null and xfm.arch_state.qwen4.gdn_k_scale != null);
+    {
+        try core.beginNarrow();
+        errdefer core.abortNarrow();
+        try prepareSharedConstants(&xfm);
+        try core.endNarrow();
+    }
 }
