@@ -939,8 +939,8 @@ pub const DENSE_I8_DECODE_SOURCE: [:0]const u8 =
 ;
 
 /// Tiling of the decode-once dense INT8 GEMM: `sgm x sgn` simdgroups, each owning `rps` rows (16 or 32) x 32 columns.
-/// A 32-row SG runs its two 16-row `16x32x32` MMAs one after the other (`cT[16]` live, B reloaded from L1), which keeps
-/// the accumulators at ~56 GPRs a lane.
+/// Use the same 32-row fragment order as GEMM_NAX_I8_DENSE_SOURCE: both 16-row halves
+/// share one B load per K slice, at the cost of keeping 32 integer results live per lane.
 /// `ep_tg` is the exact `[BM][128]` tile (8,192 B at `BM=32`): the old `+8`-half row padding (136-wide,
 /// 8,704 B, 3 TG/core) is replaced by a bijective `half4`-chunk XOR swizzle, `chunk ^ ((row & 7) << 2)`,
 /// applied identically on the write and read sides (bit-exact), so one SG's fragment writes and the
@@ -1001,42 +1001,50 @@ fn denseI8FastBody(comptime t: DenseI8Tile, comptime epilogue: []const u8) [:0]c
         \\}
         \\const device int8_t *x_base = x + (size_t)row0 * (size_t)IDIM + (size_t)uint(origin.x);
         \\const device int8_t *w_lane = w + (((size_t)grp * ((size_t)ODIM / 32u) + (size_t)(output_base / 32u + sg_n)) * ((size_t)IDIM / 32u)) * 1024u + (size_t)lane * 32u;
-        \\constexpr auto desc_mul = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
-        \\constexpr auto desc_acc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+        \\constexpr auto desc_mul = matmul2d_descriptor(RPS, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
+        \\constexpr auto desc_acc = matmul2d_descriptor(RPS, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
         \\matmul2d<desc_mul, execution_simdgroup> op_mul;
         \\matmul2d<desc_acc, execution_simdgroup> op_acc;
         \\float4 acc[4u * NP] = {};
         \\if (active) {
         \\  for (uint kb = 0u; kb < KB; kb++) {
+        \\    // Issue the independent scale loads before the four dependent MMAs.
+        \\    float scales[2u * NP];
+        \\    #pragma clang loop unroll(full)
+        \\    for (uint j = 0u; j < 2u * NP; j++) scales[j] = xs[xsb[j] + kb];
+        \\    auto left = op_mul.get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+        \\    auto right = op_mul.get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+        \\    auto cT = op_mul.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, int32_t>();
+        \\    thread uint *ap = (thread uint *)&left;
+        \\    thread uint *bp = (thread uint *)&right;
+        \\    #pragma clang loop unroll(full)
+        \\    for (uint sub = 0u; sub < 4u; sub++) {
+        \\      const uint k_off = kb * 128u + sub * 32u;
+        \\      #pragma clang loop unroll(full)
+        \\      for (uint ps = 0u; ps < NP; ps++) {
+        \\        ap[4u * ps + 0] = *(const device uint *)(x_base + x_off[2u * ps] + k_off);
+        \\        ap[4u * ps + 1] = *(const device uint *)(x_base + x_off[2u * ps + 1u] + k_off);
+        \\        ap[4u * ps + 2] = *(const device uint *)(x_base + x_off[2u * ps] + k_off + 16u);
+        \\        ap[4u * ps + 3] = *(const device uint *)(x_base + x_off[2u * ps + 1u] + k_off + 16u);
+        \\      }
+        \\      const device int8_t *wk = w_lane + (size_t)(kb * 4u + sub) * 1024u;
+        \\      const uint4 b0 = *(const device uint4 *)(wk);
+        \\      const uint4 b1 = *(const device uint4 *)(wk + 16u);
+        \\      bp[0] = b0.x; bp[1] = b0.y; bp[2] = b0.z; bp[3] = b0.w;
+        \\      bp[4] = b1.x; bp[5] = b1.y; bp[6] = b1.z; bp[7] = b1.w;
+        \\      if (sub == 0u) op_mul.run(left, right, cT);
+        \\      else op_acc.run(left, right, cT);
+        \\    }
         \\    #pragma clang loop unroll(full)
         \\    for (uint ps = 0u; ps < NP; ps++) {
-        \\      const float s0 = xs[xsb[2u * ps] + kb], s1 = xs[xsb[2u * ps + 1u] + kb];
+        \\      const float s0 = scales[2u * ps], s1 = scales[2u * ps + 1u];
         \\      const bool neg_s = __builtin_expect((s0 < 0.0f) || (s1 < 0.0f), 0);
-        \\      auto left = op_mul.get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
-        \\      auto right = op_mul.get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
-        \\      auto cT = op_mul.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, int32_t>();
-        \\      thread uint *ap = (thread uint *)&left;
-        \\      thread uint *bp = (thread uint *)&right;
-        \\      #pragma clang loop unroll(full)
-        \\      for (uint sub = 0u; sub < 4u; sub++) {
-        \\        const uint k_off = kb * 128u + sub * 32u;
-        \\        ap[0] = *(const device uint *)(x_base + x_off[2u * ps] + k_off);
-        \\        ap[1] = *(const device uint *)(x_base + x_off[2u * ps + 1u] + k_off);
-        \\        ap[2] = *(const device uint *)(x_base + x_off[2u * ps] + k_off + 16u);
-        \\        ap[3] = *(const device uint *)(x_base + x_off[2u * ps + 1u] + k_off + 16u);
-        \\        const device int8_t *wk = w_lane + (size_t)(kb * 4u + sub) * 1024u;
-        \\        const uint4 b0 = *(const device uint4 *)(wk);
-        \\        const uint4 b1 = *(const device uint4 *)(wk + 16u);
-        \\        bp[0] = b0.x; bp[1] = b0.y; bp[2] = b0.z; bp[3] = b0.w;
-        \\        bp[4] = b1.x; bp[5] = b1.y; bp[6] = b1.z; bp[7] = b1.w;
-        \\        if (sub == 0u) op_mul.run(left, right, cT);
-        \\        else op_acc.run(left, right, cT);
-        \\      }
         \\      const uint ao = ps * 4u;
-        \\      const float4 v0 = float4(cT[0], cT[1], cT[2], cT[3]);
-        \\      const float4 v1 = float4(cT[4], cT[5], cT[6], cT[7]);
-        \\      const float4 v2 = float4(cT[8], cT[9], cT[10], cT[11]);
-        \\      const float4 v3 = float4(cT[12], cT[13], cT[14], cT[15]);
+        \\      const uint ci = ps * 16u;
+        \\      const float4 v0 = float4(cT[ci + 0], cT[ci + 1], cT[ci + 2], cT[ci + 3]);
+        \\      const float4 v1 = float4(cT[ci + 4], cT[ci + 5], cT[ci + 6], cT[ci + 7]);
+        \\      const float4 v2 = float4(cT[ci + 8], cT[ci + 9], cT[ci + 10], cT[ci + 11]);
+        \\      const float4 v3 = float4(cT[ci + 12], cT[ci + 13], cT[ci + 14], cT[ci + 15]);
         \\      if (neg_s) {
         \\        acc[ao + 0u] = nax_i8_deq(v0, s0, acc[ao + 0u]);
         \\        acc[ao + 1u] = nax_i8_deq(v1, s1, acc[ao + 1u]);
@@ -1079,7 +1087,7 @@ pub fn denseI8FastFusedSource(comptime t: DenseI8Tile) [:0]const u8 {
     if (t.bn() != 128) @compileError("fused dense INT8 epilogue needs BN == 128");
     if (t.bm() > 32) @compileError("fused dense INT8 epilogue needs BM <= 32");
     const defs =
-        \\alignas(16) threadgroup half ep_tg[BM][128];
+        \\alignas(16) threadgroup half4 ep_tg[BM][32];
         \\
     ;
     return denseI8FastBody(t, defs ++
@@ -1088,32 +1096,25 @@ pub fn denseI8FastFusedSource(comptime t: DenseI8Tile) [:0]const u8 {
         \\const uint out_stride = (ROW_MAJOR_OUT != 0) ? (groups * uint(ODIM)) : uint(ODIM);
         \\const uint col_base = ((ROW_MAJOR_OUT != 0) ? (grp * uint(ODIM)) : 0u) + output_base + lane * 4u;
         \\using Out4 = vec<OutT, 4>;
-        \\if (active) {
+        \\// Stage complete fragments. Tail rows use clamped inputs and m_live excludes them on read.
+        \\#pragma clang loop unroll(full)
+        \\for (uint h = 0u; h < NP; h++) {
+        \\  const uint r = (sg_m * NP + h) * 16u + uint(origin.y);
         \\  #pragma clang loop unroll(full)
-        \\  for (uint h = 0u; h < NP; h++) {
-        \\    const uint rb = (sg_m * NP + h) * 16u;
-        \\    const uint half_live = (nlive > 16u * h) ? min(16u, nlive - 16u * h) : 0u;
-        \\    const bool l0 = uint(origin.y) < half_live;
-        \\    const bool l1 = uint(origin.y) + 8u < half_live;
-        \\    #pragma clang loop unroll(full)
-        \\    for (uint ct = 0u; ct < 2u; ct++) {
-        \\      const uint col = sg_n * 32u + ct * 16u + uint(origin.x);
-        \\      const uint aoff = h * 4u + ct * 2u;
-        \\      const uint row0 = rb + uint(origin.y);
-        \\      const uint swz0 = (((col >> 2u) ^ ((row0 & 7u) << 2u)) << 2u);
-        \\      const uint row1 = row0 + 8u;
-        \\      const uint swz1 = (((col >> 2u) ^ ((row1 & 7u) << 2u)) << 2u);
-        \\      if (l0) *(threadgroup half4 *)&ep_tg[row0][swz0] = half4(acc[aoff + 0u] * sw_f32);
-        \\      if (l1) *(threadgroup half4 *)&ep_tg[row1][swz1] = half4(acc[aoff + 1u] * sw_f32);
-        \\    }
+        \\  for (uint ct = 0u; ct < 2u; ct++) {
+        \\    const uint chunk = sg_n * 8u + ct * 4u + (uint(origin.x) >> 2u);
+        \\    const uint swz = chunk ^ ((r & 7u) << 2u);
+        \\    const uint aoff = h * 4u + ct * 2u;
+        \\    ep_tg[r][swz] = half4(acc[aoff] * sw_f32);
+        \\    ep_tg[r + 8u][swz] = half4(acc[aoff + 1u] * sw_f32);
         \\  }
         \\}
         \\threadgroup_barrier(mem_flags::mem_threadgroup);
         \\if (row_in_grp < rows) {
         \\  const uint m_live = min(BM, rows - row_in_grp);
         \\  for (uint r = sg; r < m_live; r += NSG) {
-        \\    const uint swz = (((lane) ^ ((r & 7u) << 2u)) << 2u);
-        \\    float4 v = float4(*(const threadgroup half4 *)&ep_tg[r][swz]);
+        \\    const uint swz = lane ^ ((r & 7u) << 2u);
+        \\    float4 v = float4(ep_tg[r][swz]);
         \\    const float s0 = v.x + v.y, s1 = v.x - v.y, s2 = v.z + v.w, s3 = v.z - v.w;
         \\    v = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3);
         \\    for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
