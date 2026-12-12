@@ -232,6 +232,8 @@ pub const ActivePlan = struct {
     from_path: bool,
     key: manifest.Key,
     trusted_warm: bool,
+    plan_identity: ?manifest.Key = null,
+    previous: ?manifest.Key = null,
     settled_gen: u64 = 0,
     in_flight: bool = true,
     dirty: bool = false,
@@ -243,6 +245,8 @@ pub const Plan = struct {
     root: ?std.Io.Dir,
     key: manifest.Key,
     key_ms: u64,
+    plan_engine: ?[]const u8 = null,
+    plan_identity: ?manifest.Key = null,
     found: manifest.Lookup,
     case: Case,
     why: []const u8 = "",
@@ -298,6 +302,16 @@ pub const Plan = struct {
             p.owns_root = false;
             p.root = null;
         }
+    }
+
+    pub fn bindPlanPack(p: *Plan, cat: *const @import("../checkpoint_catalog.zig").CheckpointCatalog) void {
+        const engine = p.plan_engine orelse return;
+        if (p.root == null) return;
+        const profile = device.current();
+        if (profile.ram_bytes == 0 or profile.generation == 0) return;
+        var buf: [64]u8 = undefined;
+        const pack = manifest.planPack(p.a, p.io, cat) catch return;
+        p.plan_identity = manifest.planIdentity(p.key, engine, device.archName(&buf), profile.ram_bytes, profile.gpu_cores, profile.withheld, pack) catch null;
     }
 
     /// Launches pipeline creation on worker threads without blocking, so weight I/O can overlap with Metal pipeline loading.
@@ -557,9 +571,17 @@ pub const LoadPipelines = struct {
     pub fn beginFor(self: *LoadPipelines, a: std.mem.Allocator, io: std.Io, config: *const @import("../model.zig").ModelConfig) ?Plan {
         const tag = @import("config.zig").tagOf(config) orelse return null;
         return switch (tag) {
-            inline else => |t| if (comptime @import("registry.zig").Mod(t).billing_traits.cooler_pipeline_scope) |f|
-                self.beginScopeForArch(a, io, @tagName(t), f(config))
-            else
+            inline else => |t| if (comptime @import("registry.zig").Mod(t).billing_traits.cooler_pipeline_scope) |f| blk: {
+                var p = self.beginScopeForArch(a, io, @tagName(t), f(config));
+                const mod = @import("registry.zig").Mod(t);
+                if (comptime @hasDecl(mod, "host_sized_plan") and mod.host_sized_plan) {
+                    const ed = @import("engine_digest");
+                    for (ed.arch_names, ed.plan_digests) |name, digest| {
+                        if (std.mem.eql(u8, name, @tagName(t))) p.plan_engine = digest;
+                    }
+                }
+                break :blk p;
+            } else
                 null,
         };
     }
@@ -578,6 +600,7 @@ pub const LoadPipelines = struct {
         p.active_seq = 0;
         // Every way out settles the markers: this manifest's if it is trusted, and none of an earlier load's.
         var trusted = false;
+        var previous: ?manifest.Key = null;
         const recipes: []const manifest.Recipe = switch (p.found) {
             .same, .other => |l| l.recipes,
             else => &.{},
@@ -628,6 +651,8 @@ pub const LoadPipelines = struct {
                 .from_path = p.from_path,
                 .key = p.key,
                 .trusted_warm = trusted and p.root != null,
+                .plan_identity = p.plan_identity,
+                .previous = previous,
                 .settled_gen = p.settled_gen,
                 .in_flight = true,
                 .dirty = false,
@@ -658,6 +683,10 @@ pub const LoadPipelines = struct {
                 return false;
             }
             trusted = p.case == .same;
+            // lookup checked the embedded directory name against the same-scope directory.
+            if (p.case == .other_build and p.plan_identity != null) {
+                previous = .{ .scope = p.key.scope, .build = p.found.other.key[17..][0..16].* };
+            }
             var missed_buf: [64]u8 = undefined;
             const from: []const u8 = if (!archive_used) "" else if (report.archive_missed == 0) " (binary archive)" else std.fmt.bufPrint(&missed_buf, " (binary archive, {d} not in it)", .{report.archive_missed}) catch " (binary archive)";
             if (p.case == .same) {
@@ -809,12 +838,16 @@ pub const LoadPipelines = struct {
     /// Returns null on cold loads, `SUSHI_VERIFY_PLAN=1`, default test builds, missing files, or any corruption/mismatch.
     pub fn loadPlanEnvelope(self: *const LoadPipelines, a: std.mem.Allocator, arch: []const u8, envelope_key: [32]u8) ?manifest.LoadedPlanEnvelope {
         if (!self.planEnvelopeReadAllowed()) return null;
+        return self.readEnvelope(a, arch, envelope_key, self.active.?.key);
+    }
+
+    fn readEnvelope(self: *const LoadPipelines, a: std.mem.Allocator, arch: []const u8, envelope_key: [32]u8, directory: manifest.Key) ?manifest.LoadedPlanEnvelope {
         const act = self.active orelse return null;
         const active_root = act.root orelse return null;
         const opened: ?OpenedRoot = if (act.from_path) reopenRoot(act.io) else .{ .dir = active_root, .owned = false };
         const root = opened orelse return null;
         defer if (root.owned) root.dir.close(act.io);
-        return manifest.readPlanEnvelope(a, act.io, root.dir, act.key, arch, envelope_key) catch null;
+        return manifest.readPlanEnvelope(a, act.io, root.dir, directory, arch, envelope_key) catch null;
     }
 
     /// Atomically writes `env` beside the active manifest. Failures are warnings, never fatal load errors.
@@ -980,6 +1013,21 @@ pub fn isLoadInFlight() bool {
 /// manifest is active. Never falls back to a previously loaded model's `published` manifest.
 pub fn activeManifestKey() ?manifest.Key {
     return state.activeManifestKey();
+}
+
+pub fn hostPlanKey() ?manifest.Key {
+    const act = state.active orelse return null;
+    if (act.root == null) return null;
+    return act.plan_identity;
+}
+
+/// Prior-build reads never grant pipeline trust. The caller saves the hit forward before pruning.
+pub fn loadHostPlan(a: std.mem.Allocator, arch: []const u8, key: ?[32]u8) ?manifest.LoadedPlanEnvelope {
+    const ek = key orelse return null;
+    const act = state.active orelse return null;
+    const prior = act.previous orelse return loadPlanEnvelope(a, arch, ek);
+    if (verifyPlanEnabled() or (builtin.is_test and !plan_envelope_for_test)) return null;
+    return state.readEnvelope(a, arch, ek, prior);
 }
 
 /// True when a warm load may read a verified cached plan envelope (trusted `.same` manifest hit, `SUSHI_VERIFY_PLAN`

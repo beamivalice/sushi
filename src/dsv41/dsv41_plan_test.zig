@@ -607,6 +607,8 @@ test "dsv41 plan: cached plan envelope matches cold probe bit-for-bit and runs f
     const lent = dsv41_model.lendOwn(m);
     defer lent.end();
 
+    const identity: manifest.Key = .{ .scope = scope, .build = @splat('a') };
+    var cold_key: [32]u8 = undefined;
     // 1. Cold load: full dry probes + writes .plan.bin + manifest.bin.
     reg.resetForTest();
     var cold_narrow: plan_region.Need = undefined;
@@ -619,6 +621,7 @@ test "dsv41 plan: cached plan envelope matches cold probe bit-for-bit and runs f
     {
         var pp = cooler_pipelines.beginScope(a, io, scope);
         defer pp.deinit();
+        pp.plan_identity = identity;
         try testing.expect(!pp.settle());
         try testing.expect(!cooler_pipelines.planEnvelopeReadAllowed());
 
@@ -627,6 +630,7 @@ test "dsv41 plan: cached plan envelope matches cold probe bit-for-bit and runs f
         try dsv41_arch.planBuild(pack.loaded.xfm);
 
         const p = m.plans orelse return error.MissingPlans;
+        cold_key = p.envelope_key orelse return error.MissingEnvelopeKey;
         cold_narrow = p.narrow;
         cold_encode = p.encode;
         cold_region = p.region;
@@ -657,10 +661,26 @@ test "dsv41 plan: cached plan envelope matches cold probe bit-for-bit and runs f
     reg.resetForTest();
     stock.forget(seed_recipe.key);
 
+    // A different pipeline build can read the matching plan without skipping its own warm.
+    {
+        var pp = cooler_pipelines.begin(a, io, tmp.dir, "", .{ .scope = scope, .build = @splat('z') }, 0);
+        defer pp.deinit();
+        pp.plan_identity = identity;
+        try testing.expectEqual(cooler_pipelines.Case.other_build, pp.case);
+        try testing.expect(!pp.settle());
+        try testing.expect(!cooler_pipelines.planEnvelopeReadAllowed());
+        var hit = cooler_pipelines.loadHostPlan(a, dsv41_plan.envelope_arch, cold_key) orelse return error.ExpectedEnvelopeHit;
+        defer hit.deinit(a);
+        try testing.expectEqual(cold_narrow.scratch, hit.narrow.scratch);
+    }
+    reg.resetForTest();
+    stock.forget(seed_recipe.key);
+
     // 2. Warm load: trusted .same manifest hit -> restores from cached envelope (skipping dry probes).
     {
         var pp = cooler_pipelines.beginScope(a, io, scope);
         defer pp.deinit();
+        pp.plan_identity = identity;
         try testing.expect(pp.settle());
         try testing.expect(cooler_pipelines.planEnvelopeReadAllowed());
 

@@ -896,6 +896,13 @@ A complete warm leaves two files in `~/.sushi/cache/pipelines/<scope>-<build>/`:
   manifest key and all load facts (config, reach, KV width, joined rows, vision bounds, masks), replacing the legacy
   `book-*.bin` format. A repeat warm load (`trusted_warm`, outside `SUSHI_VERIFY_PLAN=1`) reads and verifies the
   envelope instead of re-probing plans.
+- **DeepSeek D97 across pipeline builds.** The plan uses the same scope and load facts, with a separate build
+  digest covering host engine and arch sources (including dispatch wrappers), build knobs, schema, GPU profile,
+  RAM, OS build and pack layout (config, index, shard sizes, metadata and tensor headers). Weight values and
+  Metal shader bodies do not size dry host allocations. Keep all buffer sizing in the hashed host code.
+  When the newest other build of this scope has a valid manifest and its recipes load successfully, a matching
+  checksummed envelope can carry forward to the new directory. Warm forwards still run. Missing identity,
+  mismatched or corrupt data, and `SUSHI_VERIFY_PLAN=1` force dry probes.
 - **A load whose manifest is the one it found** writes none, and still prunes the older builds of its scope.
 - **Another build of the same scope.** The newest such manifest's recipes are preloaded from `sushi.metallib` AIR on
   worker threads, then the full warm runs and writes the new build's `manifest.bin` and `archive.bin`; older build

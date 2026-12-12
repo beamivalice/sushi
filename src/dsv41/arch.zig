@@ -351,6 +351,8 @@ pub fn warmup(xfm: Model) !void {
     mlx.engine.trim();
 }
 
+pub const host_sized_plan = true;
+
 /// Records narrow worst-case plans and sample draws before the warm (`planRecord`) so candidate prefill chunks price against them.
 pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower) !void {
     const m = xfm.arch_state.dsv41.model orelse return error.Dsv41NoModel;
@@ -376,14 +378,15 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
     const max_patches: u64 = if (vision_tower_ready) @import("../arch/media.zig").maxImagePatches(media.preproc(&xfm.config)) else 0;
 
     const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
-    const env_key: ?[32]u8 = if (cooler_pipelines.activeManifestKey()) |mk|
+    const env_key: ?[32]u8 = if (cooler_pipelines.hostPlanKey()) |mk|
         dsv41_plan.envelopeKeyFor(mk, m, xfm.expert_stream, reach, 0, joined, vision_tower_ready, vision_quantized, max_patches, masks.suppress != null)
     else
         null;
-    if (cooler_pipelines.loadCachedPlanEnvelope(xfm.allocator, dsv41_plan.envelope_arch, env_key)) |loaded_in| {
+    if (cooler_pipelines.loadHostPlan(xfm.allocator, dsv41_plan.envelope_arch, env_key)) |loaded_in| {
         var loaded = loaded_in;
         defer loaded.deinit(xfm.allocator);
         m.recorded = try dsv41_plan.restoreFromEnvelope(m, xfm.allocator, reach, joined, masks, &loaded);
+        if (!cooler_pipelines.planEnvelopeReadAllowed()) m.recorded.?.envelope_dirty = true;
         return;
     }
 
