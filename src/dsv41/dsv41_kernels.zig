@@ -5273,7 +5273,7 @@ pub const HC_STAGE_FAST_EX_SOURCE: [:0]const u8 =
     \\threadgroup float t_m[8][8];
     \\threadgroup float4 tg_po[8];
     \\threadgroup float4 tg_cb[8][4];
-    \\auto stage = [&](int L, int D, int chunks) {
+    \\auto stage = [&](int L, int D, int chunks) __attribute__((always_inline)) {
 ++ "\n" ++ HC_STAGE_FAST_EX_BODY ++ "\n" ++
     \\};
     \\if (x_shape[2] == 5120) stage(x_shape[0], 5120, 5);

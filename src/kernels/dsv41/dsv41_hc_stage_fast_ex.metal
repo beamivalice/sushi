@@ -1,7 +1,7 @@
 threadgroup float t_m[8][8];
 threadgroup float4 tg_po[8];
 threadgroup float4 tg_cb[8][4];
-auto stage = [&](int L, int D, int chunks) {
+auto stage = [&](int L, int D, int chunks) __attribute__((always_inline)) {
 #pragma clang fp contract(off)
 const uint role = threadgroup_position_in_grid.x;
 const int l0 = int(threadgroup_position_in_grid.y) * RBLK;
