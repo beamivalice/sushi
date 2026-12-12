@@ -1060,85 +1060,132 @@ pub const SUSHI_QMV_ROWS_SOURCE =
     \\ws += out_row * in_vec_size_w + int(simd_lid) * packs_per_thread * bytes_per_pack;
     \\const device T* scales_p = scales + out_row * in_vec_size_g + int(simd_lid) / scale_step_per_thread;
     \\const device T* biases_p = biases + out_row * in_vec_size_g + int(simd_lid) / scale_step_per_thread;
-    \\const device T* xp = x + int(tg.z) * in_vec_size + int(simd_lid) * values_per_thread;
-    \\device T* yp = y + int(tg.z) * out_vec_size + out_row;
-    \\thread U x_thread[16];
-    \\thread U result[4] = {0, 0, 0, 0};
+    \\const int nrows = x_shape[0];
+    \\const int rows_per_tg = (BITS == 8) ? 4 : 2;
+    \\const int row0 = int(tg.z) * rows_per_tg;
+    \\const device T* xp_base = x + row0 * in_vec_size + int(simd_lid) * values_per_thread;
+    \\device T* yp = y + row0 * out_vec_size + out_row;
+    \\thread U x_thread[4][16];
+    \\thread U sumv[4];
+    \\thread U result[4][4];
+    \\for (int r = 0; r < 4; r++) {
+    \\  sumv[r] = 0;
+    \\  for (int c = 0; c < 4; c++) result[r][c] = 0;
+    \\}
     \\for (int k = 0; k < in_vec_size; k += block_size) {
-    \\  U sum = 0;
-    \\  if (BITS == 3) {
-    \\    #pragma clang loop unroll(full)
-    \\    for (int i = 0; i < 16; i += 8) {
-    \\      sum += xp[i] + xp[i + 1] + xp[i + 2] + xp[i + 3] + xp[i + 4] + xp[i + 5] + xp[i + 6] + xp[i + 7];
-    \\      x_thread[i] = xp[i];
-    \\      x_thread[i + 1] = xp[i + 1] / 8.0f;
-    \\      x_thread[i + 2] = xp[i + 2] / 64.0f;
-    \\      x_thread[i + 3] = xp[i + 3] / 2.0f;
-    \\      x_thread[i + 4] = xp[i + 4] / 16.0f;
-    \\      x_thread[i + 5] = xp[i + 5] / 128.0f;
-    \\      x_thread[i + 6] = xp[i + 6] / 4.0f;
-    \\      x_thread[i + 7] = xp[i + 7] / 32.0f;
+    \\  #pragma clang loop unroll(full)
+    \\  for (int r = 0; r < 4; r++) {
+    \\    if (r >= rows_per_tg) break;
+    \\    const device T* xp = xp_base + ((row0 + r < nrows) ? r : 0) * in_vec_size;
+    \\    U sum = 0;
+    \\    if (BITS == 3) {
+    \\      #pragma clang loop unroll(full)
+    \\      for (int i = 0; i < 16; i += 8) {
+    \\        sum += xp[i] + xp[i + 1] + xp[i + 2] + xp[i + 3] + xp[i + 4] + xp[i + 5] + xp[i + 6] + xp[i + 7];
+    \\        x_thread[r][i] = xp[i];
+    \\        x_thread[r][i + 1] = xp[i + 1] / 8.0f;
+    \\        x_thread[r][i + 2] = xp[i + 2] / 64.0f;
+    \\        x_thread[r][i + 3] = xp[i + 3] / 2.0f;
+    \\        x_thread[r][i + 4] = xp[i + 4] / 16.0f;
+    \\        x_thread[r][i + 5] = xp[i + 5] / 128.0f;
+    \\        x_thread[r][i + 6] = xp[i + 6] / 4.0f;
+    \\        x_thread[r][i + 7] = xp[i + 7] / 32.0f;
+    \\      }
+    \\    } else if (BITS == 4) {
+    \\      #pragma clang loop unroll(full)
+    \\      for (int i = 0; i < 16; i += 4) {
+    \\        sum += xp[i] + xp[i + 1] + xp[i + 2] + xp[i + 3];
+    \\        x_thread[r][i] = xp[i];
+    \\        x_thread[r][i + 1] = xp[i + 1] / 16.0f;
+    \\        x_thread[r][i + 2] = xp[i + 2] / 256.0f;
+    \\        x_thread[r][i + 3] = xp[i + 3] / 4096.0f;
+    \\      }
+    \\    } else {
+    \\      #pragma clang loop unroll(full)
+    \\      for (int i = 0; i < 8; i++) {
+    \\        sum += xp[i];
+    \\        x_thread[r][i] = xp[i];
+    \\      }
     \\    }
-    \\  } else if (BITS == 4) {
-    \\    #pragma clang loop unroll(full)
-    \\    for (int i = 0; i < 16; i += 4) {
-    \\      sum += xp[i] + xp[i + 1] + xp[i + 2] + xp[i + 3];
-    \\      x_thread[i] = xp[i];
-    \\      x_thread[i + 1] = xp[i + 1] / 16.0f;
-    \\      x_thread[i + 2] = xp[i + 2] / 256.0f;
-    \\      x_thread[i + 3] = xp[i + 3] / 4096.0f;
-    \\    }
-    \\  } else {
-    \\    #pragma clang loop unroll(full)
-    \\    for (int i = 0; i < 8; i++) {
-    \\      sum += xp[i];
-    \\      x_thread[i] = xp[i];
-    \\    }
+    \\    sumv[r] = sum;
     \\  }
     \\  for (int rr = 0; rr < 4; rr++) {
     \\    const device uint8_t* wl = ws + rr * in_vec_size_w;
     \\    U scv = scales_p[rr * in_vec_size_g];
     \\    U biv = biases_p[rr * in_vec_size_g];
-    \\    U accum = 0;
     \\    if (BITS == 3) {
+    \\      thread uint8_t wb[6];
+    \\      for (int i = 0; i < 6; i++) wb[i] = wl[i];
     \\      #pragma clang loop unroll(full)
-    \\      for (int i = 0; i < 2; i++) {
-    \\        const device uint8_t* w3 = wl + 3 * i;
-    \\        thread U* x3 = x_thread + 8 * i;
-    \\        accum += (w3[0] & 0x07) * x3[0];
-    \\        accum += (w3[0] & 0x38) * x3[1];
-    \\        accum += (w3[0] & 0xc0) * x3[2];
-    \\        accum += (w3[1] & 0x01) * (x3[2] * 256.0f);
-    \\        accum += (w3[1] & 0x0e) * x3[3];
-    \\        accum += (w3[1] & 0x70) * x3[4];
-    \\        accum += (w3[1] & 0x80) * x3[5];
-    \\        accum += (w3[2] & 0x03) * (x3[5] * 256.0f);
-    \\        accum += (w3[2] & 0x1c) * x3[6];
-    \\        accum += (w3[2] & 0xe0) * x3[7];
+    \\      for (int r = 0; r < 4; r++) {
+    \\        if (r >= rows_per_tg) break;
+    \\        U accum = 0;
+    \\        #pragma clang loop unroll(full)
+    \\        for (int i = 0; i < 2; i++) {
+    \\          thread U* x3 = x_thread[r] + 8 * i;
+    \\          accum += (wb[3 * i] & 0x07) * x3[0];
+    \\          accum += (wb[3 * i] & 0x38) * x3[1];
+    \\          accum += (wb[3 * i] & 0xc0) * x3[2];
+    \\          accum += (wb[3 * i + 1] & 0x01) * (x3[2] * 256.0f);
+    \\          accum += (wb[3 * i + 1] & 0x0e) * x3[3];
+    \\          accum += (wb[3 * i + 1] & 0x70) * x3[4];
+    \\          accum += (wb[3 * i + 1] & 0x80) * x3[5];
+    \\          accum += (wb[3 * i + 2] & 0x03) * (x3[5] * 256.0f);
+    \\          accum += (wb[3 * i + 2] & 0x1c) * x3[6];
+    \\          accum += (wb[3 * i + 2] & 0xe0) * x3[7];
+    \\        }
+    \\        result[r][rr] += scv * accum + sumv[r] * biv;
     \\      }
     \\    } else if (BITS == 4) {
-    \\      const device uint16_t* w16 = (const device uint16_t*)wl;
+    \\      const device uint16_t* w16p = (const device uint16_t*)wl;
+    \\      thread uint16_t w16[4];
+    \\      for (int i = 0; i < 4; i++) w16[i] = w16p[i];
     \\      #pragma clang loop unroll(full)
-    \\      for (int i = 0; i < 4; i++) {
-    \\        accum += (x_thread[4 * i] * (w16[i] & 0x000f) + x_thread[4 * i + 1] * (w16[i] & 0x00f0) + x_thread[4 * i + 2] * (w16[i] & 0x0f00) + x_thread[4 * i + 3] * (w16[i] & 0xf000));
+    \\      for (int r = 0; r < 4; r++) {
+    \\        if (r >= rows_per_tg) break;
+    \\        U accum = 0;
+    \\        #pragma clang loop unroll(full)
+    \\        for (int i = 0; i < 4; i++) {
+    \\          accum += (x_thread[r][4 * i] * (w16[i] & 0x000f) + x_thread[r][4 * i + 1] * (w16[i] & 0x00f0) + x_thread[r][4 * i + 2] * (w16[i] & 0x0f00) + x_thread[r][4 * i + 3] * (w16[i] & 0xf000));
+    \\        }
+    \\        result[r][rr] += scv * accum + sumv[r] * biv;
     \\      }
     \\    } else {
+    \\      const uint2 wp = *(const device uint2*)wl;
+    \\      thread uint8_t w8[8];
+    \\      w8[0] = uint8_t(wp.x & 0xffu);
+    \\      w8[1] = uint8_t((wp.x >> 8) & 0xffu);
+    \\      w8[2] = uint8_t((wp.x >> 16) & 0xffu);
+    \\      w8[3] = uint8_t((wp.x >> 24) & 0xffu);
+    \\      w8[4] = uint8_t(wp.y & 0xffu);
+    \\      w8[5] = uint8_t((wp.y >> 8) & 0xffu);
+    \\      w8[6] = uint8_t((wp.y >> 16) & 0xffu);
+    \\      w8[7] = uint8_t((wp.y >> 24) & 0xffu);
     \\      #pragma clang loop unroll(full)
-    \\      for (int i = 0; i < 8; i++) {
-    \\        accum += x_thread[i] * wl[i];
+    \\      for (int r = 0; r < 4; r++) {
+    \\        if (r >= rows_per_tg) break;
+    \\        U accum = 0;
+    \\        #pragma clang loop unroll(full)
+    \\        for (int i = 0; i < 8; i++) {
+    \\          accum += x_thread[r][i] * w8[i];
+    \\        }
+    \\        result[r][rr] += scv * accum + sumv[r] * biv;
     \\      }
     \\    }
-    \\    result[rr] += scv * accum + sum * biv;
     \\  }
     \\  ws += block_size * bytes_per_pack / pack_factor;
     \\  scales_p += block_size / GS;
     \\  biases_p += block_size / GS;
-    \\  xp += block_size;
+    \\  xp_base += block_size;
     \\}
-    \\for (int rr = 0; rr < 4; rr++) {
-    \\  result[rr] = simd_sum(result[rr]);
-    \\  if (simd_lid == 0) {
-    \\    yp[rr] = static_cast<T>(result[rr]);
+    \\for (int r = 0; r < 4; r++) {
+    \\  if (r >= rows_per_tg) break;
+    \\  const bool valid = row0 + r < nrows;
+    \\  for (int rr = 0; rr < 4; rr++) {
+    \\    U v = simd_sum(result[r][rr]);
+    \\    if (valid && simd_lid == 0) {
+    \\      yp[r * out_vec_size + rr] = static_cast<T>(v);
+    \\    }
     \\  }
     \\}
 ;
@@ -1219,7 +1266,8 @@ pub fn msvQmvRows(
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
         const y_shape = [_]c_int{ nrows, Nout };
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &y_shape, 2, xd));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 32, @divExact(Nout, 4), nrows));
+        const rows_per_tg: c_int = if (bits == 8) 4 else 2;
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 32, @divExact(Nout, 4), @divTrunc(nrows + rows_per_tg - 1, rows_per_tg)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 2, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", xd));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BITS", @intCast(bits)));
@@ -1948,6 +1996,98 @@ test "gatherQmv is no worse than stock gather_qmm vs fp32 dequant ground truth" 
                     std.debug.print("\n[gather-qmv] bits={d} gs={d} xdt={any} per_expert_x={} ours_err={d:.6} stock_err={d:.6}\n", .{ cfg.bits, cfg.gs, xdt, x_per_expert, err_ours, err_stock });
                     return e;
                 };
+            }
+        }
+    }
+}
+
+test "sushi_qmv_rows partial-tail rows (3,5,7,9,13) match M=1 qmv bit-for-bit on MLX and Cooler" {
+    try mlx.requireGpu();
+    var prng = std.Random.DefaultPrng.init(0x51500A02);
+    const rnd = prng.random();
+    const K: c_int = 2048;
+    const Nout: c_int = 512;
+    const gs: u32 = 64;
+    const s = mlx.gpuStream();
+    const es = mlx.engine.stream();
+    const w_bf = try testRandWeightBf16(rnd, &[_]c_int{ Nout, K }, s);
+    defer _ = mlx.mlx_array_free(w_bf);
+    try mlx.check(mlx.mlx_array_eval(w_bf));
+    for ([_]u32{ 3, 4, 8 }) |bits| {
+        var qvec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(qvec);
+        try mlx.check(mlx.mlx_quantize(&qvec, w_bf, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(@intCast(bits)), "affine", .{ .ctx = null }, s));
+        var w = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(w);
+        var sc = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sc);
+        var bi = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(bi);
+        try mlx.check(mlx.mlx_vector_array_get(&w, qvec, 0));
+        try mlx.check(mlx.mlx_vector_array_get(&sc, qvec, 1));
+        try mlx.check(mlx.mlx_vector_array_get(&bi, qvec, 2));
+        try mlx.check(mlx.mlx_array_eval(w));
+        try mlx.check(mlx.mlx_array_eval(sc));
+        try mlx.check(mlx.mlx_array_eval(bi));
+        for ([_]c_int{ 3, 5, 7, 9, 13 }) |nrows| {
+            const x = try attn256RandBf16(rnd, &[_]c_int{ nrows, K }, s);
+            defer _ = mlx.mlx_array_free(x);
+            try mlx.check(mlx.mlx_array_eval(x));
+            const got_mlx = (try msvQmvRows(s, x, w, sc, bi, bits, gs)) orelse return error.QmvRowsDeclined;
+            defer _ = mlx.mlx_array_free(got_mlx);
+            const cooler_bits = blk_c: {
+                const was_eng = mlx.engine.enabled;
+                mlx.engine.enabled = true;
+                defer @import("test_support.zig").restoreEngine(was_eng);
+                const host = mlx.engine.enter(es);
+                defer host.end();
+                const ew = try mlx.newData(mlx.mlx_array_data_uint32(w), mlx.getShape(w), .uint32);
+                defer _ = mlx.mlx_array_free(ew);
+                const esc = try mlx.newData(mlx.mlx_array_data_bfloat16(sc), mlx.getShape(sc), .bfloat16);
+                defer _ = mlx.mlx_array_free(esc);
+                const ebi = try mlx.newData(mlx.mlx_array_data_bfloat16(bi), mlx.getShape(bi), .bfloat16);
+                defer _ = mlx.mlx_array_free(ebi);
+                const ex = try mlx.newData(mlx.mlx_array_data_bfloat16(x), mlx.getShape(x), .bfloat16);
+                defer _ = mlx.mlx_array_free(ex);
+                const ec = (try msvQmvRows(es, ex, ew, esc, ebi, bits, gs)) orelse return error.QmvRowsDeclined;
+                defer _ = mlx.mlx_array_free(ec);
+                try mlx.check(mlx.mlx_array_eval(ec));
+                const ptr = mlx.mlx_array_data_bfloat16(ec) orelse return error.NullCoolerOutput;
+                const n_out: usize = @intCast(nrows * Nout);
+                const tmp = try testing.allocator.alloc(u16, n_out);
+                @memcpy(tmp, ptr[0..n_out]);
+                break :blk_c tmp;
+            };
+            defer testing.allocator.free(cooler_bits);
+            var r: c_int = 0;
+            while (r < nrows) : (r += 1) {
+                const xr = try moeRowsSliceRow(s, x, r);
+                defer _ = mlx.mlx_array_free(xr);
+                var xr2 = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(xr2);
+                try mlx.check(mlx.mlx_reshape(&xr2, xr, &[_]c_int{ 1, K }, 2, s));
+                var want = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(want);
+                try mlx.check(mlx.mlx_quantized_matmul(
+                    &want,
+                    xr2,
+                    w,
+                    sc,
+                    bi,
+                    true,
+                    mlx.mlx_optional_int.some(@intCast(gs)),
+                    mlx.mlx_optional_int.some(@intCast(bits)),
+                    "affine",
+                    s,
+                ));
+                const gr_m = try moeRowsSliceRow(s, got_mlx, r);
+                defer _ = mlx.mlx_array_free(gr_m);
+                try testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(gr_m, want, s));
+                try mlx.check(mlx.mlx_array_eval(want));
+                const wptr = mlx.mlx_array_data_bfloat16(want) orelse return error.NullWantOutput;
+                const ru: usize = @intCast(r);
+                const nu: usize = @intCast(Nout);
+                try testing.expectEqualSlices(u16, wptr[0..nu], cooler_bits[ru * nu .. (ru + 1) * nu]);
             }
         }
     }
