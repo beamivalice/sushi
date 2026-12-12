@@ -284,15 +284,32 @@ pub const Pool = struct {
         if (class >= classes) return error.TensorShape;
         const bytes = classBytes(class);
         const list = &self.free[class];
-        var at = list.items.len;
-        while (at > 0) {
-            at -= 1;
+        const found: ?usize = find: {
+            var at = list.items.len;
+            while (at > 0) {
+                at -= 1;
+                const store = list.items[at];
+                const rseq = store.rdma.get().last();
+                if (for_host and store.seq > sched.done) continue;
+                if (for_host and rseq > 0 and rseq > RdmaState.doneCached(env.rdma_cfg)) continue;
+                // A buffer the open pass already binds would make its next dispatch wait for the ones before it.
+                if (store.seq == sched.seq and sched.pass != null) continue;
+                break :find at;
+            }
+            var reuse: Reuse = .{ .class = class };
+            if (self.pool_limit) |limit| {
+                // A buffer larger than the cap fits under no trim: an empty pool would otherwise let it through.
+                if (bytes > limit or !try self.trimFor(limit - bytes, sched, env, peaks, &reuse)) {
+                    refused_budget.* = .{ .wanted = bytes, .held = env.stats.pool_bytes, .asked = env.stats.pool_asked, .limit = limit };
+                    pool_refusals.* += 1;
+                    return error.PoolOverBudget;
+                }
+            }
+            break :find reuse.index;
+        };
+        if (found) |at| {
             const store = list.items[at];
             const rseq = store.rdma.get().last();
-            if (for_host and store.seq > sched.done) continue;
-            if (for_host and rseq > 0 and rseq > RdmaState.doneCached(env.rdma_cfg)) continue;
-            // A buffer the open pass already binds would make its next dispatch wait for the ones before it.
-            if (store.seq == sched.seq and sched.pass != null) continue;
             // Remove from the free list BEFORE `poisonHandOut` waits: `waitFor` runs `takeBack`, which can
             // re-enter `dropPoolStore` -> `evict` and destroy any idle store still sitting in `self.free`.
             _ = list.swapRemove(at);
@@ -321,14 +338,6 @@ pub const Pool = struct {
             peaks.publishPool(env.stats);
             return store;
         }
-        if (self.pool_limit) |limit| {
-            // A buffer larger than the cap fits under no trim: an empty pool would otherwise let it through.
-            if (bytes > limit or !try self.trimTo(limit - bytes, sched, env, peaks)) {
-                refused_budget.* = .{ .wanted = bytes, .held = env.stats.pool_bytes, .asked = env.stats.pool_asked, .limit = limit };
-                pool_refusals.* += 1;
-                return error.PoolOverBudget;
-            }
-        }
         const buffer = try env.dev.alloc(bytes);
         errdefer buffer.release();
         const store = gpa.create(Store) catch return error.OutOfMemory;
@@ -348,14 +357,20 @@ pub const Pool = struct {
     /// the idle ones are not enough, the open one too where no dispatch is between its binds. False when the buffers in
     /// use hold more, or those a dispatch being bound still pins.
     pub fn trimTo(self: *Pool, bytes: u64, sched: *Scheduler, env: ExecEnv, peaks: *PeakTracker) Error!bool {
+        return self.trimFor(bytes, sched, env, peaks, null);
+    }
+
+    const Reuse = struct { class: usize, index: ?usize = null };
+
+    fn trimFor(self: *Pool, bytes: u64, sched: *Scheduler, env: ExecEnv, peaks: *PeakTracker, reuse: ?*Reuse) Error!bool {
         if (env.stats.pool_bytes <= bytes) return true;
-        if (self.evict(bytes, sched, env.rdma_cfg, env.stats, peaks)) return true;
+        if (self.evictFor(bytes, sched, env.rdma_cfg, env.stats, peaks, reuse)) return true;
         // Only the passes that free enough: the ones after them keep the GPU busy while the host goes on.
         try sched.waitFor(try self.pendingFrees(bytes, sched, env.stats) orelse sched.seq - 1, env);
-        if (self.evict(bytes, sched, env.rdma_cfg, env.stats, peaks)) return true;
+        if (self.evictFor(bytes, sched, env.rdma_cfg, env.stats, peaks, reuse)) return true;
         if (sched.pass != null and sched.next_in.count() == 0 and sched.next_out.count() == 0) {
             try sched.waitFor(sched.seq, env);
-            if (self.evict(bytes, sched, env.rdma_cfg, env.stats, peaks)) return true;
+            if (self.evictFor(bytes, sched, env.rdma_cfg, env.stats, peaks, reuse)) return true;
         }
         if (env.rdma_cfg) |rs| {
             if (try self.pendingRdmaFrees(bytes, sched, env.rdma_cfg, env.stats)) |rseq| {
@@ -363,7 +378,7 @@ pub const Pool = struct {
                 // when a dispatch is mid-bind with next_in/next_out != 0), refuse instead of deadlocking.
                 if (sched.rdma.pass_rdma_ops > 0 and sched.pass != null) return false;
                 try rs.wait_fn(rs.ctx, rseq);
-                return self.evict(bytes, sched, env.rdma_cfg, env.stats, peaks);
+                return self.evictFor(bytes, sched, env.rdma_cfg, env.stats, peaks, reuse);
             }
         }
         return false;
@@ -413,8 +428,12 @@ pub const Pool = struct {
 
     /// The largest first; a buffer a pass has yet to run over stays.
     pub fn evict(self: *Pool, bytes: u64, sched: *Scheduler, rdma_cfg: ?RdmaSync, stats: *Stats, peaks: *PeakTracker) bool {
+        return self.evictFor(bytes, sched, rdma_cfg, stats, peaks, null);
+    }
+
+    fn evictFor(self: *Pool, bytes: u64, sched: *Scheduler, rdma_cfg: ?RdmaSync, stats: *Stats, peaks: *PeakTracker, reuse: ?*Reuse) bool {
         var class: usize = classes;
-        while (stats.pool_bytes > bytes and class > 0) {
+        scan: while (stats.pool_bytes > bytes and class > 0) {
             class -= 1;
             const list = &self.free[class];
             var at = list.items.len;
@@ -424,6 +443,15 @@ pub const Pool = struct {
                 if (store.seq > sched.done) continue;
                 const rseq = store.rdma.get().last();
                 if (rseq > 0 and rseq > RdmaState.doneCached(rdma_cfg)) continue;
+                // A budget wait can make the very buffer we need idle. Keep it in
+                // place for poolStore's normal checkout instead of replacing it.
+                // The target already reserves one allocation of this class.
+                if (reuse) |ask| {
+                    if (class == ask.class and stats.pool_bytes - bytes <= classBytes(class)) {
+                        ask.index = at;
+                        break :scan;
+                    }
+                }
                 _ = list.swapRemove(at);
                 _ = sched.writers.remove(store);
                 store.buffer.release();
@@ -435,7 +463,7 @@ pub const Pool = struct {
         }
         metal.commitResident();
         peaks.publishPool(stats);
-        return stats.pool_bytes <= bytes;
+        return stats.pool_bytes <= bytes or (reuse != null and reuse.?.index != null);
     }
 
     pub fn dropPoolStore(
@@ -556,4 +584,24 @@ test "core: pool_class handles zero and near-max sizes without underflow or over
     try t.expectEqual(@as(usize, 1), pool_class.classOf(pool_class.page_bytes + 1));
     try t.expect(pool_class.classOf(std.math.maxInt(usize)) >= pool_class.classes);
     try t.expectEqual(std.math.maxInt(usize), pool_class.poolBytes(std.math.maxInt(usize)));
+}
+
+test "tensor budget eviction reuses only a completed matching store" {
+    const bytes = classBytes(0);
+    var pool: Pool = .{ .pool_limit = bytes };
+    defer pool.free[0].deinit(gpa);
+    var store: Store = .{ .buffer = undefined, .ptr = undefined, .at = 0, .len = 1, .origin = .{ .pool = 0 }, .seq = 1, .refs = 0 };
+    try pool.free[0].append(gpa, &store);
+    var sched: Scheduler = .{ .seq = 2 };
+    var stats: Stats = .{ .pool_bytes = bytes, .pool_free = bytes };
+    var peaks: PeakTracker = .{};
+    var reuse: Pool.Reuse = .{ .class = 0 };
+    try std.testing.expect(!pool.evictFor(0, &sched, null, &stats, &peaks, &reuse));
+    try std.testing.expect(reuse.index == null);
+    sched.done = 1;
+    try std.testing.expect(pool.evictFor(0, &sched, null, &stats, &peaks, &reuse));
+    try std.testing.expect(pool.free[0].items[reuse.index.?] == &store);
+    try std.testing.expectEqual(bytes, stats.pool_bytes);
+    try std.testing.expectEqual(bytes, stats.pool_free);
+    try std.testing.expectEqual(0, stats.pool_evictions);
 }
