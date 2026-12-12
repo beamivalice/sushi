@@ -302,7 +302,8 @@ fn rowsKLoop() []const u8 {
             s = s ++ std.fmt.comptimePrint(
                 \\      if constexpr (uint(ROWS) > {0d}u) {{
                 \\        constexpr uint RN = uint(ROWS) - {0d}u < {1d}u ? uint(ROWS) - {0d}u : {1d}u;
-                \\        for (uint r = 0u; r < RN; r++) {{
+                \\        #pragma clang loop unroll(full)
+                \\        for (uint r = 0u; r < {1d}u; r++) if (r < RN) {{
                 \\          const float4 xr = float4(*((const threadgroup half4 *)(pp + ({0d}u + r) * uint(CHUNK) + u * uint(KPH) * TILE)));
                 \\          for (uint o = 0u; o < 2u; o++) {{
                 \\            for (uint p = 0u; p < 4u; p++) {{
@@ -345,7 +346,10 @@ pub const ROWS_BODY: [:0]const u8 =
 ++ ROWS_K_LOOP ++
     \\}
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\for (uint r = 0u; r < uint(ROWS); r++) {
+    \\// Both the K loop and this reduction need constant acc indices for register promotion.
+    \\// The metallib sizes acc by row capacity while ROWS selects the active prefix.
+    \\#pragma clang loop unroll(full)
+    \\for (uint r = 0u; r < sizeof(acc) / sizeof(acc[0]); r++) if (r < uint(ROWS)) {
     \\  for (uint o = 0u; o < 2u; o++) {
     \\    float lo = acc[r][o][0];
     \\    float hi = acc[r][o][1];
