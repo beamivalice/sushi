@@ -2264,7 +2264,7 @@ pub const HC_FUSED8_U_SOURCE =
     \\#endif
 ;
 
-pub const HcFusedKey = struct { cooler: bool = false, hc: c_int, h: c_int, r: c_int, inj: c_int, wr: c_int, bits: u32, gs: u32, dtype: mlx.mlx_dtype, rows: c_int, u8_nax: bool = false };
+pub const HcFusedKey = struct { cooler: bool = false, hc: c_int, h: c_int, r: c_int, inj: c_int, wr: c_int, bits: u32, gs: u32, dtype: mlx.mlx_dtype, rows: c_int, u8_nax: bool = false, d8_nax: bool = false };
 
 pub const HcD8Variant = hc_d8_pick.HcD8Variant;
 
@@ -2272,6 +2272,7 @@ pub var hc_fused_kernels: [3]?mlx.mlx_fast_metal_kernel = .{ null, null, null };
 pub var hc_fused8_kernels: [3]?mlx.mlx_fast_metal_kernel = .{ null, null, null };
 pub var hc_fused8_d_nu_kernel: ?mlx.mlx_fast_metal_kernel = null;
 pub var hc_fused8_u_nax_kernel: ?mlx.mlx_fast_metal_kernel = null;
+pub var hc_fused8_d_nax_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 pub fn hcFused8Eligible(hc: c_int, hidden: c_int, r: c_int, bits: u32, gs: c_int) bool {
     return hc == 4 and bits == 8 and hidden >= 512 and hidden <= 4096 and @rem(hidden, 512) == 0 and
@@ -2347,6 +2348,28 @@ pub fn getHcFused8UNaxKernel() !mlx.mlx_fast_metal_kernel {
     );
     if (kernel.ctx == null) return error.MetalKernelCompileFailed;
     hc_fused8_u_nax_kernel = kernel;
+    return kernel;
+}
+
+pub fn getHcFused8DNaxKernel() !mlx.mlx_fast_metal_kernel {
+    if (hc_fused8_d_nax_kernel) |k| return k;
+    const d_inputs = [_][*:0]const u8{ "xn_in", "dw_q", "dw_s", "dw_b", "iw" };
+    const d_outputs = [_][*:0]const u8{ "act_out", "ipart_out", "dpart_out", "cnt" };
+    const in_vec = mlx.mlx_vector_string_new_data(&d_inputs, d_inputs.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&d_outputs, d_outputs.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const kernel = mlx.mlx_fast_metal_kernel_new(
+        "sushi_hc_read_d8_nax",
+        in_vec,
+        out_vec,
+        @embedFile("../kernels/hc_read_d8_nax.metal"),
+        @embedFile("../kernels/hc_prefill_nax_header.metal"),
+        true,
+        false,
+    );
+    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
+    hc_fused8_d_nax_kernel = kernel;
     return kernel;
 }
 
@@ -2651,6 +2674,7 @@ fn warmHcD8CoolerPso(
     _ = try hc_d8_stock.kernelConstantsMade(res.fnName(), res.hashKey(), &.{}, ints[0..res.n_ints]);
 }
 
+/// Pre-warms both `sushi_hc_read_u8_nax` and `sushi_hc_read_d8_nax` Cooler PSOs for `(hidden, r, inj, dtype)`.
 fn warmHcU8NaxCoolerPso(hidden: c_int, r: c_int, inj: c_int, dtype: mlx.mlx_dtype) !void {
     if (hc_d8_core.sealed or hc_d8_core.dryNoPipeline() or hc_d8_stock.noting != null) return;
     const cat_dt = hcD8CatalogDtype(dtype) orelse return;
@@ -2670,10 +2694,25 @@ fn warmHcU8NaxCoolerPso(hidden: c_int, r: c_int, inj: c_int, dtype: mlx.mlx_dtyp
         .{ .name = "INJ", .value = .{ .int = inj } },
     };
     var res: hc_d8_catalog.Resolved = .{};
-    if (!hc_d8_catalog.resolve("sushi_hc_read_u8_nax", &u_in, &u_out, &targs, &res)) return;
-    var ints: [hc_d8_catalog.max_fc_ints]hc_d8_metal.IntConstant = undefined;
-    for (res.intSlice(), 0..) |ci, i| ints[i] = .{ .index = ci.index, .value = ci.value };
-    _ = try hc_d8_stock.kernelConstantsMade(res.fnName(), res.hashKey(), &.{}, ints[0..res.n_ints]);
+    if (hc_d8_catalog.resolve("sushi_hc_read_u8_nax", &u_in, &u_out, &targs, &res)) {
+        var ints: [hc_d8_catalog.max_fc_ints]hc_d8_metal.IntConstant = undefined;
+        for (res.intSlice(), 0..) |ci, i| ints[i] = .{ .index = ci.index, .value = ci.value };
+        _ = try hc_d8_stock.kernelConstantsMade(res.fnName(), res.hashKey(), &.{}, ints[0..res.n_ints]);
+    }
+    const d_in = [_]hc_d8_catalog.RuntimeInput{
+        .{ .name = "xn_in", .dtype = cat_dt },
+        .{ .name = "dw_q", .dtype = .uint32 },
+        .{ .name = "dw_s", .dtype = cat_dt },
+        .{ .name = "dw_b", .dtype = cat_dt },
+        .{ .name = "iw", .dtype = cat_dt },
+    };
+    const d_out = [_]hc_d8_catalog.Dtype{ cat_dt, .float32, .float32, .uint32 };
+    res = .{};
+    if (hc_d8_catalog.resolve("sushi_hc_read_d8_nax", &d_in, &d_out, &targs, &res)) {
+        var ints: [hc_d8_catalog.max_fc_ints]hc_d8_metal.IntConstant = undefined;
+        for (res.intSlice(), 0..) |ci, i| ints[i] = .{ .index = ci.index, .value = ci.value };
+        _ = try hc_d8_stock.kernelConstantsMade(res.fnName(), res.hashKey(), &.{}, ints[0..res.n_ints]);
+    }
 }
 
 fn readHcD8Pick(
@@ -3427,26 +3466,32 @@ pub fn hcReadFused(
     const side: u1 = @intFromBool(is_cooler);
     const fast8 = hcFused8Eligible(hc, hidden, R, bits, gsi);
     const use_u8_nax = fast8 and hcFused8U8NaxEligible(hc, hidden, R, bits, gsi, xd);
-    const key = HcFusedKey{ .cooler = is_cooler, .hc = hc, .h = hidden, .r = R, .inj = inj, .wr = wr, .bits = bits, .gs = group_size, .dtype = xd, .rows = rows, .u8_nax = use_u8_nax };
+    const d8_nax_tiles: usize = if (use_u8_nax) @intCast(@divExact(R, 16) * @divTrunc(rows + 15, 16)) else 0;
+    const d8_nax_eligible = use_u8_nax and is_cooler and mlx.engine.enabled and mlx.engine.counter_words >= d8_nax_tiles;
     const groups = @divTrunc(rows + HC_ROW_GROUP - 1, HC_ROW_GROUP);
     const rows_per = @divTrunc(rows + groups - 1, groups);
     const slot = &hc_fused_slots[side][@intCast(rows)][@intCast(inj)][@intCast(wr)];
     const active_slot: HcFusedSlot = blk_slot: {
+        var use_d8_nax = false;
         {
             _ = std.c.pthread_mutex_lock(&hc_d8_mu);
             defer _ = std.c.pthread_mutex_unlock(&hc_d8_mu);
+            use_d8_nax = d8_nax_eligible and hc_d8_forced_variant == null;
+            const hit_key = HcFusedKey{ .cooler = is_cooler, .hc = hc, .h = hidden, .r = R, .inj = inj, .wr = wr, .bits = bits, .gs = group_size, .dtype = xd, .rows = rows, .u8_nax = use_u8_nax, .d8_nax = use_d8_nax };
             if (slot.*) |existing| {
-                if (std.meta.eql(existing.key, key)) break :blk_slot existing;
+                if (std.meta.eql(existing.key, hit_key)) break :blk_slot existing;
             }
         }
-        var d8_variant: HcD8Variant = if (fast8)
+        var d8_variant: HcD8Variant = if (fast8 and !use_d8_nax)
             try chooseHcFused8DVariantImpl(s, hidden, R, gsi, inj, xd, rows_per, false)
         else
             .unroll_full;
 
         _ = std.c.pthread_mutex_lock(&hc_d8_mu);
         defer _ = std.c.pthread_mutex_unlock(&hc_d8_mu);
-        if (fast8 and rows_per > 1) {
+        use_d8_nax = d8_nax_eligible and hc_d8_forced_variant == null;
+        const key = HcFusedKey{ .cooler = is_cooler, .hc = hc, .h = hidden, .r = R, .inj = inj, .wr = wr, .bits = bits, .gs = group_size, .dtype = xd, .rows = rows, .u8_nax = use_u8_nax, .d8_nax = use_d8_nax };
+        if (fast8 and !use_d8_nax and rows_per > 1) {
             if (hc_d8_forced_variant) |forced| {
                 d8_variant = forced;
             } else {
@@ -3490,17 +3535,32 @@ pub fn hcReadFused(
 
             const cd = mlx.mlx_fast_metal_kernel_config_new();
             errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cd);
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cd, &act_shape, 1, xd));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cd, &ipart_shape, 1, .float32));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cd, 128, if (rows == 1) @divExact(R, 2) else R, groups));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cd, 128, 1, 1));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cd, "T", xd));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "GS", gsi));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "H", hidden));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "R", R));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "INJ", inj));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "ROWS", rows_per));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "NROWS", rows));
+            if (use_d8_nax) {
+                const dpart_shape = [_]c_int{rows * 4 * R};
+                const cnt_shape = [_]c_int{mlx.engine.counter_page_words};
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cd, &act_shape, 1, xd));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cd, &ipart_shape, 1, .float32));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cd, &dpart_shape, 1, .float32));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cd, &cnt_shape, 1, .uint32));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cd, 256 * @divExact(R, 16), 4, @divTrunc(rows + 15, 16)));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cd, 256, 1, 1));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cd, "T", xd));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "H", hidden));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "R", R));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "INJ", inj));
+            } else {
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cd, &act_shape, 1, xd));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cd, &ipart_shape, 1, .float32));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cd, 128, if (rows == 1) @divExact(R, 2) else R, groups));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cd, 128, 1, 1));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cd, "T", xd));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "GS", gsi));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "H", hidden));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "R", R));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "INJ", inj));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "ROWS", rows_per));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "NROWS", rows));
+            }
 
             const cu = mlx.mlx_fast_metal_kernel_config_new();
             errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cu);
@@ -3599,6 +3659,27 @@ pub fn hcReadFused(
         }
     }.f;
 
+    const applyKCounted = struct {
+        fn f(st: mlx.mlx_stream, kern: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_metal_kernel_config, ins: []const mlx.mlx_array, n_out: usize, outs: []mlx.mlx_array) !void {
+            const vec = mlx.mlx_vector_array_new_data(ins.ptr, ins.len);
+            defer _ = mlx.mlx_vector_array_free(vec);
+            var res = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(res);
+            const rc = mlx.kernelApplyCounted(&res, kern, vec, cfg, st) orelse return error.MetalKernelCompileFailed;
+            try mlx.check(rc);
+            if (mlx.mlx_vector_array_size(res) != n_out) return error.MetalKernelBadOutputCount;
+            var got: usize = 0;
+            errdefer {
+                for (outs[0..got]) |a| _ = mlx.mlx_array_free(a);
+            }
+            for (0..n_out) |i| {
+                outs[i] = mlx.mlx_array_new();
+                got = i + 1;
+                try mlx.check(mlx.mlx_vector_array_get(&outs[i], res, i));
+            }
+        }
+    }.f;
+
     const wo = if (pend) |pd| pd.out else nw;
     const wi = if (pend) |pd| pd.inj else nw;
     const iw_in = if (inj == 1) iw else nw;
@@ -3633,12 +3714,27 @@ pub fn hcReadFused(
             _ = mlx.mlx_array_free(stream_out);
             stream_out = shaped;
         }
-        var d_out: [2]mlx.mlx_array = undefined;
-        try applyK(s, try getHcFused8DKernel(active_slot.d8_variant), cfgs[1], &.{ xn, dw, ds, db, iw_in }, 2, &d_out);
-        const act = d_out[0];
-        defer _ = mlx.mlx_array_free(act);
-        const ipart = d_out[1];
-        defer _ = mlx.mlx_array_free(ipart);
+        var act: mlx.mlx_array = .{ .ctx = null };
+        defer if (act.ctx != null) {
+            _ = mlx.mlx_array_free(act);
+        };
+        var ipart: mlx.mlx_array = .{ .ctx = null };
+        defer if (ipart.ctx != null) {
+            _ = mlx.mlx_array_free(ipart);
+        };
+        if (active_slot.key.d8_nax) {
+            var d_out: [4]mlx.mlx_array = undefined;
+            try applyKCounted(s, try getHcFused8DNaxKernel(), cfgs[1], &.{ xn, dw, ds, db, iw_in }, 4, &d_out);
+            act = d_out[0];
+            ipart = d_out[1];
+            _ = mlx.mlx_array_free(d_out[2]);
+            _ = mlx.mlx_array_free(d_out[3]);
+        } else {
+            var d_out: [2]mlx.mlx_array = undefined;
+            try applyK(s, try getHcFused8DKernel(active_slot.d8_variant), cfgs[1], &.{ xn, dw, ds, db, iw_in }, 2, &d_out);
+            act = d_out[0];
+            ipart = d_out[1];
+        }
         var u_out: [2]mlx.mlx_array = undefined;
         const u_kern = if (active_slot.key.u8_nax) try getHcFused8UNaxKernel() else try getHcFused8Kernel(2);
         try applyK(s, u_kern, cfgs[2], &.{ xn, act, uw, us, ub, ipart }, 2, &u_out);
@@ -4922,7 +5018,7 @@ test "qwen4 hc: Cooler joined read scales to 32 total rows (8x4) bit-identically
             a.free(joined);
         }
         // Verify off-NAX (`forceMatrix(false)`) also engages pure-SIMD `hcReadJoined` bit-identically
-        // against per-slot SIMD `hcReadFused`, while NAX matches SIMD (`inj`/`stream` bit-exact, `mixed` tight BF16 parity).
+        // against per-slot SIMD `hcReadFused`, while NAX matches SIMD (`stream` bit-exact, `mixed`/`inj` tight BF16 parity).
         {
             const simd = sushi_exl3.device.forceMatrix(false);
             defer simd.end();
@@ -4934,7 +5030,7 @@ test "qwen4 hc: Cooler joined read scales to 32 total rows (8x4) bit-identically
                 a.free(joined_simd);
             }
             for ([_]usize{ 0, 7 }) |idx| {
-                try qkvExpectBitsEqual(s, joined[idx].inj, joined_simd[idx].inj);
+                try testing.expect((try attn256MaxDiff(joined[idx].inj, joined_simd[idx].inj, s)) <= 0.01);
                 try qkvExpectBitsEqual(s, joined[idx].stream, joined_simd[idx].stream);
                 try testing.expect((try attn256MaxDiff(joined[idx].mixed, joined_simd[idx].mixed, s)) <= 0.02);
                 const want_simd = (try hcReadFused(s, inputs[idx], 1, width, w.norm_w, w.down_w, w.down_s, w.down_b, w.up_w, w.up_s, w.up_b, w.inject_flat, 1e-6, 4, 2560, 8, 64, pending[idx])) orelse return error.HcFusedDeclined;
@@ -5275,6 +5371,59 @@ test "qwen4 metallib FC bounds: resolver rejects OOB static TG/register paramete
         .{ .name = "R", .value = .{ .int = 256 } },
         .{ .name = "INJ", .value = .{ .int = 2 } }, // INJ in {0, 1}
     }, &res));
+
+    // sushi_hc_read_d8_nax: bf16 only, H in [512, 4096] step 512, R >= 64 step 64, INJ in {0, 1}, counted 4-output signature.
+    const d8_nax_out = [_]catalog.Dtype{ .bfloat16, .float32, .float32, .uint32 };
+    try testing.expect(catalog.resolve("sushi_hc_read_d8_nax", &d8_in, &d8_nax_out, &.{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "H", .value = .{ .int = 2560 } },
+        .{ .name = "R", .value = .{ .int = 320 } },
+        .{ .name = "INJ", .value = .{ .int = 1 } },
+    }, &res));
+    try testing.expect(catalog.resolve("sushi_hc_read_d8_nax", &d8_in, &d8_nax_out, &.{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "H", .value = .{ .int = 2048 } },
+        .{ .name = "R", .value = .{ .int = 256 } },
+        .{ .name = "INJ", .value = .{ .int = 0 } },
+    }, &res));
+    const d8_f16_in = [_]catalog.RuntimeInput{
+        .{ .name = "xn_in", .dtype = .float16 },
+        .{ .name = "dw_q", .dtype = .uint32 },
+        .{ .name = "dw_s", .dtype = .float16 },
+        .{ .name = "dw_b", .dtype = .float16 },
+        .{ .name = "iw", .dtype = .float16 },
+    };
+    const d8_nax_f16_out = [_]catalog.Dtype{ .float16, .float32, .float32, .uint32 };
+    try testing.expect(!catalog.resolve("sushi_hc_read_d8_nax", &d8_f16_in, &d8_nax_f16_out, &.{
+        .{ .name = "T", .value = .{ .dtype = .float16 } }, // bf16 only
+        .{ .name = "H", .value = .{ .int = 2560 } },
+        .{ .name = "R", .value = .{ .int = 320 } },
+        .{ .name = "INJ", .value = .{ .int = 1 } },
+    }, &res));
+    try testing.expect(!catalog.resolve("sushi_hc_read_d8_nax", &d8_in, &d8_nax_out, &.{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "H", .value = .{ .int = 768 } }, // H % 512 != 0
+        .{ .name = "R", .value = .{ .int = 256 } },
+        .{ .name = "INJ", .value = .{ .int = 1 } },
+    }, &res));
+    try testing.expect(!catalog.resolve("sushi_hc_read_d8_nax", &d8_in, &d8_nax_out, &.{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "H", .value = .{ .int = 2560 } },
+        .{ .name = "R", .value = .{ .int = 96 } }, // R % 64 != 0
+        .{ .name = "INJ", .value = .{ .int = 1 } },
+    }, &res));
+    try testing.expect(!catalog.resolve("sushi_hc_read_d8_nax", &d8_in, &d8_nax_out, &.{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "H", .value = .{ .int = 2560 } },
+        .{ .name = "R", .value = .{ .int = 320 } },
+        .{ .name = "INJ", .value = .{ .int = 2 } }, // INJ in {0, 1}
+    }, &res));
+    try testing.expect(!catalog.resolve("sushi_hc_read_d8_nax", &d8_in, &d8_out, &.{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "H", .value = .{ .int = 2560 } },
+        .{ .name = "R", .value = .{ .int = 320 } },
+        .{ .name = "INJ", .value = .{ .int = 1 } },
+    }, &res)); // rejects uncounted 2-output signature
 
     // sushi_attn_qsa256_packed: NSG in 1..8, BITS in {2,3,4,6,8}, GS in {32,64,128}, RATIO >= 1.
     const qp_in = [_]catalog.RuntimeInput{
@@ -7059,25 +7208,24 @@ test "qwen4 hc: sushi_hc_read_u8_nax Cooler multi-tile (rows=1,16,17) 0-ULP widt
     for (down) |a| try mlx.check(mlx.mlx_array_eval(a));
     for (up) |a| try mlx.check(mlx.mlx_array_eval(a));
 
-    // Pre-warm n8, d8 (for 1, 16, 17), and u8_nax PSOs before sealing Cooler.
+    // Pre-warm n8 (via nr=1 only; n8 is NROWS-independent) plus d8_nax & u8_nax PSOs before sealing Cooler.
+    // Deliberately do NOT warm SIMD d8 for rows=16/17 so any silent fallback to SIMD d8 trips latePipelines() under seal.
     hc_d8_core.sealed = false;
     for ([_]c_int{ 0, 1 }) |inj| {
         try warmHcU8NaxCoolerPso(H, R, inj, .bfloat16);
-        // Warm n8 + d8 via a rows=1, 16, 17 run under forceMatrix(false) so only u8_nax is exercised cold-free under seal.
         const simd_warm = sushi_exl3.device.forceMatrix(false);
         defer simd_warm.end();
-        for ([_]c_int{ 1, 16, N }) |nr| {
-            var x_sub = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(x_sub);
-            try mlx.check(mlx.mlx_slice(&x_sub, x_all, &.{ 0, 0, 0 }, 3, &.{ 1, nr, K }, 3, &.{ 1, 1, 1 }, 3, s));
-            const ow = (try hcReadFused(s, x_sub, 1, nr, nw, down[0], down[1], down[2], up[0], up[1], up[2], if (inj == 1) iw else .{ .ctx = null }, eps, HC, H, 8, gs, null)) orelse return error.HcFusedDeclined;
-            _ = mlx.mlx_array_free(ow.mixed);
-            if (ow.inj.ctx != null) _ = mlx.mlx_array_free(ow.inj);
-            if (ow.stream.ctx != null) _ = mlx.mlx_array_free(ow.stream);
-        }
+        var x_sub = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x_sub);
+        try mlx.check(mlx.mlx_slice(&x_sub, x_all, &.{ 0, 0, 0 }, 3, &.{ 1, 1, K }, 3, &.{ 1, 1, 1 }, 3, s));
+        const ow = (try hcReadFused(s, x_sub, 1, 1, nw, down[0], down[1], down[2], up[0], up[1], up[2], if (inj == 1) iw else .{ .ctx = null }, eps, HC, H, 8, gs, null)) orelse return error.HcFusedDeclined;
+        _ = mlx.mlx_array_free(ow.mixed);
+        if (ow.inj.ctx != null) _ = mlx.mlx_array_free(ow.inj);
+        if (ow.stream.ctx != null) _ = mlx.mlx_array_free(ow.stream);
     }
 
     for ([_]bool{ false, true }) |use_inj| {
+        const inj_idx: usize = @intFromBool(use_inj);
         const iw_arg: mlx.mlx_array = if (use_inj) iw else .{ .ctx = null };
 
         // Seal Cooler strictly around NAX hcReadFused calls (rows=17, 16, 1) so helper casts stay outside the sealed window.
@@ -7092,8 +7240,16 @@ test "qwen4 hc: sushi_hc_read_u8_nax Cooler multi-tile (rows=1,16,17) 0-ULP widt
             if (o17.stream.ctx != null) _ = mlx.mlx_array_free(o17.stream);
         }
         try testing.expectEqual(@as(u64, 3), mlx.engine.stats().dispatches - d17);
+        try testing.expect(hc_fused_slots[1][@intCast(N)][inj_idx][0].?.key.d8_nax);
         try mlx.check(mlx.mlx_array_eval(o17.mixed));
         if (use_inj) try mlx.check(mlx.mlx_array_eval(o17.inj));
+        {
+            const ctr = try hc_d8_core.counterPage();
+            defer hc_d8_core.release(ctr);
+            for (std.mem.bytesAsSlice(u32, try hc_d8_core.hostBytes(ctr))[0..mlx.engine.counter_words]) |w| {
+                try testing.expectEqual(@as(u32, 0), w);
+            }
+        }
 
         // Exact full-tile check (rows=16): 3 dispatches and 0-ULP identical to rows 0..15 of o17.
         var x16 = mlx.mlx_array_new();
@@ -7107,6 +7263,7 @@ test "qwen4 hc: sushi_hc_read_u8_nax Cooler multi-tile (rows=1,16,17) 0-ULP widt
             if (o16.stream.ctx != null) _ = mlx.mlx_array_free(o16.stream);
         }
         try testing.expectEqual(@as(u64, 3), mlx.engine.stats().dispatches - d16);
+        try testing.expect(hc_fused_slots[1][16][inj_idx][0].?.key.d8_nax);
         try mlx.check(mlx.mlx_array_eval(o16.mixed));
         if (use_inj) try mlx.check(mlx.mlx_array_eval(o16.inj));
 
@@ -7128,6 +7285,7 @@ test "qwen4 hc: sushi_hc_read_u8_nax Cooler multi-tile (rows=1,16,17) 0-ULP widt
                 if (o1.inj.ctx != null) _ = mlx.mlx_array_free(o1.inj);
                 if (o1.stream.ctx != null) _ = mlx.mlx_array_free(o1.stream);
             }
+            try testing.expect(hc_fused_slots[1][1][inj_idx][0].?.key.d8_nax);
             try mlx.check(mlx.mlx_array_eval(o1.mixed));
             const row_off: usize = @intCast(rc * H * 2);
             try testing.expectEqualSlices(u8, mlx.mlx_array_data_uint8(o1.mixed).?[0..@intCast(H * 2)], mix17_bytes[row_off..][0..@intCast(H * 2)]);
@@ -7137,10 +7295,30 @@ test "qwen4 hc: sushi_hc_read_u8_nax Cooler multi-tile (rows=1,16,17) 0-ULP widt
                 try testing.expectEqualSlices(u8, mlx.mlx_array_data_uint8(o1.inj).?[0..@intCast(HC * 2)], inj17_bytes[inj_off..][0..@intCast(HC * 2)]);
             }
         }
+        {
+            const ctr = try hc_d8_core.counterPage();
+            defer hc_d8_core.release(ctr);
+            for (std.mem.bytesAsSlice(u32, try hc_d8_core.hostBytes(ctr))[0..mlx.engine.counter_words]) |w| {
+                try testing.expectEqual(@as(u32, 0), w);
+            }
+        }
         try testing.expectEqual(late0, mlx.engine.latePipelines());
 
         // Unseal before GPU astype comparison helpers so cast_bf16_v cannot register as a late pipeline.
         hc_d8_core.sealed = false;
+        {
+            forceHcD8VariantForTest(.unroll_full);
+            defer forceHcD8VariantForTest(null);
+            const o17_forced = (try hcReadFused(s, x_all, 1, N, nw, down[0], down[1], down[2], up[0], up[1], up[2], iw_arg, eps, HC, H, 8, gs, null)) orelse return error.HcFusedDeclined;
+            defer {
+                _ = mlx.mlx_array_free(o17_forced.mixed);
+                if (o17_forced.inj.ctx != null) _ = mlx.mlx_array_free(o17_forced.inj);
+                if (o17_forced.stream.ctx != null) _ = mlx.mlx_array_free(o17_forced.stream);
+            }
+            try testing.expect(!hc_fused_slots[1][@intCast(N)][inj_idx][0].?.key.d8_nax);
+            try testing.expect((try attn256MaxDiff(o17.mixed, o17_forced.mixed, s)) <= 0.02);
+            if (use_inj) try testing.expect((try attn256MaxDiff(o17.inj, o17_forced.inj, s)) <= 0.01);
+        }
         const simd = sushi_exl3.device.forceMatrix(false);
         defer simd.end();
         const o17_simd = (try hcReadFused(s, x_all, 1, N, nw, down[0], down[1], down[2], up[0], up[1], up[2], iw_arg, eps, HC, H, 8, gs, null)) orelse return error.HcFusedDeclined;
@@ -7149,8 +7327,9 @@ test "qwen4 hc: sushi_hc_read_u8_nax Cooler multi-tile (rows=1,16,17) 0-ULP widt
             if (o17_simd.inj.ctx != null) _ = mlx.mlx_array_free(o17_simd.inj);
             if (o17_simd.stream.ctx != null) _ = mlx.mlx_array_free(o17_simd.stream);
         }
+        try testing.expect(!hc_fused_slots[1][@intCast(N)][inj_idx][0].?.key.d8_nax);
         try testing.expect((try attn256MaxDiff(o17.mixed, o17_simd.mixed, s)) <= 0.02);
-        if (use_inj) try qkvExpectBitsEqual(s, o17.inj, o17_simd.inj);
+        if (use_inj) try testing.expect((try attn256MaxDiff(o17.inj, o17_simd.inj, s)) <= 0.01);
     }
 }
 
