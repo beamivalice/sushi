@@ -60,18 +60,18 @@ for (int k = 0; k < R; k += 64) {
     const uint4 wv4 = *wp4;
     const int swiz_hi = (lane_in_row ^ (bi & 3)) << 4;
     threadgroup T* dst_row = Ws + bi * 64 + swiz_hi;
-    // Stagger 4-element writes across rows (pure register select, 0 alloca) to keep all 16 lanes 1-way bank-conflict-free.
+    // XOR row bits into both the 16- and 4-element fields (mask 16 + 4).
+    // Each unrolled store uses the same packed word across all lanes.
     #pragma clang loop unroll(full)
     for (int i = 0; i < 4; ++i) {
-      const int ii = (bi + i) & 3;
-      const uint32_t wv = (ii == 0) ? wv4.x : ((ii == 1) ? wv4.y : ((ii == 2) ? wv4.z : wv4.w));
+      const uint32_t wv = wv4[i];
       const uchar4 qb = as_type<uchar4>(wv);
       const vec<T, 4> v = vec<T, 4>(
           static_cast<T>(sc * float(qb.x) + bi_v),
           static_cast<T>(sc * float(qb.y) + bi_v),
           static_cast<T>(sc * float(qb.z) + bi_v),
           static_cast<T>(sc * float(qb.w) + bi_v));
-      *(threadgroup vec<T, 4>*)(dst_row + 4 * ii) = v;
+      *(threadgroup vec<T, 4>*)(dst_row + 4 * (i ^ (bi & 3))) = v;
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -83,8 +83,8 @@ for (int k = 0; k < R; k += 64) {
     #pragma clang loop unroll(full)
     for (short r = 0; r < 2; ++r) {
       const int br = int(fc.y) + int(r) * 8;
-      const int scol0 = (int(kk) + int(fc.x)) ^ ((br & 3) << 4);
-      const int scol1 = (int(kk) + 16 + int(fc.x)) ^ ((br & 3) << 4);
+      const int scol0 = (int(kk) + int(fc.x)) ^ ((br & 3) * 20);
+      const int scol1 = (int(kk) + 16 + int(fc.x)) ^ ((br & 3) * 20);
       const vec<T, 4> q0 = *(const threadgroup vec<T, 4>*)(wt + br * 64 + scol0);
       const vec<T, 4> q1 = *(const threadgroup vec<T, 4>*)(wt + br * 64 + scol1);
       B0[4 * r] = q0[0];
@@ -116,6 +116,7 @@ for (int k = 0; k < R; k += 64) {
 
 // Fence last Ws read before reusing Ws_raw as float32 epilogue staging ps[4 * 16 * 16] (4,096 B).
 threadgroup_barrier(mem_flags::mem_threadgroup);
+// Both phases use the same fragment owner. Give each component a plane of 32 banks.
 threadgroup float* ps = reinterpret_cast<threadgroup float*>(Ws_raw);
 #pragma clang loop unroll(full)
 for (short r = 0; r < 2; ++r) {
@@ -127,7 +128,7 @@ for (short r = 0; r < 2; ++r) {
     for (short c = 0; c < 4; ++c) {
       const T u = static_cast<T>(C[r * 4 + c]);
       const T g = T(1.0f / (1.0f + metal::exp(-float(u))));
-      ps[int(sg) * 256 + lr * 16 + fc.x + c] = float(T(float(g) * float(xn[c])));
+      ps[int(sg) * 256 + r * 128 + c * 32 + int(lane)] = float(T(float(g) * float(xn[c])));
     }
   }
 }
@@ -140,7 +141,7 @@ if (sg == 0) {
       vec<T, 4> out4;
       #pragma clang loop unroll(full)
       for (short c = 0; c < 4; ++c) {
-        const int idx = lr * 16 + fc.x + c;
+        const int idx = r * 128 + c * 32 + int(lane);
         const float sum = (ps[idx] + ps[256 + idx]) + (ps[512 + idx] + ps[768 + idx]);
         out4[c] = T(float(T(sum)) * float(T(0.25f)));
       }
