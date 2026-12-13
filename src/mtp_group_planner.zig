@@ -1,5 +1,6 @@
 const std = @import("std");
 const spec_cost_gate = @import("spec_cost_gate.zig");
+const cost = @import("mtp_group_cost.zig");
 const testing = std.testing;
 
 pub const MAX_ROWS = 16;
@@ -42,12 +43,41 @@ pub const History = struct {
 /// could never calibrate, so every two-stream tick ran plain batched decode (2 users 201 -> 242-249 tok/s).
 pub const PROBE_MIN_ROOM: u32 = 32;
 
-/// `probeWidth` with the 32-token room floor: stage 1 anchors depth 1/2, stage 2 explores depth 3/4.
-pub fn probeWidthAtRoom(rounds: u8, remaining: u32, cap: u8) ?u8 {
-    if (remaining < PROBE_MIN_ROOM or rounds >= CALIBRATION_DONE or cap == 0) return null;
+/// The first wide tick changes width without earning a sample. Its successor
+/// still has all three samples outstanding, but has already paid for entry.
+pub fn probeWidthAtRoom(rounds: u8, remaining: u32, cap: u8, wide_started: bool) ?u8 {
+    if (rounds >= CALIBRATION_DONE or cap == 0) return null;
+    const room: u32 = if (wide_started)
+        (CALIBRATION_DONE - rounds) * (1 + @as(u32, @min(cap, 6))) + 4
+    else
+        PROBE_MIN_ROOM;
+    if (remaining < room) return null;
     if (rounds < CALIBRATION_WIDE_START) return @min(@as(u8, 2), cap);
     if (cap <= 2) return null;
     return @min(@as(u8, 4), cap);
+}
+
+fn highAcceptance(history: *const History, j: usize) bool {
+    return @as(u32, history.accepted[j]) * 10 >= @as(u32, history.trials[j]) * 9;
+}
+
+/// Only choose a new depth at wide entry. Keep even a latency-stepped depth
+/// stable until its recurring samples can stand on their own.
+pub fn calibrationWidth(rounds: u8, remaining: u32, row: Row, rows_per_slot: usize, last_width: u8) ?u8 {
+    const prior_wide = last_width > 2 and last_width <= MAX_DEPTH;
+    const started = rounds > CALIBRATION_WIDE_START or (rounds == CALIBRATION_WIDE_START and prior_wide);
+    const wide_cap: usize = if (rows_per_slot == 0) MAX_DEPTH else @max(@as(usize, 4), rows_per_slot - 1);
+    const cap: u8 = if (started and prior_wide)
+        @intCast(@min(last_width, row.cap, wide_cap))
+    else
+        row.cap;
+    const width = probeWidthAtRoom(rounds, remaining, cap, started) orelse return null;
+    if (started) return if (prior_wide) cap else width;
+    if (width != 4 or row.cap <= 4 or rows_per_slot <= 5) return width;
+    const history = row.history;
+    if (history.trials[1] < MIN_SAMPLES or !highAcceptance(history, 1)) return width;
+    if (history.trials[3] >= MIN_SAMPLES and !highAcceptance(history, 3)) return width;
+    return @intCast(@min(rows_per_slot - 1, row.cap, 6));
 }
 
 /// The model's pooled acceptance across every grouped round (warm-up requests excluded), owned by `Trunk.SpecState`
@@ -112,7 +142,102 @@ pub const Price = struct {
     /// Throughput estimates the mean; variance still bounds an individual round.
     mean_upper_ms: ?f32 = null,
     mean_lower_ms: ?f32 = null,
+    /// Full tagged tick for transferred latency when ms is scaled for throughput.
+    latency_base_ms: ?f32 = null,
 };
+
+fn validMeasurement(ms: f32, variance: f32, weight: f32) bool {
+    return std.math.isFinite(ms) and ms > 0 and std.math.isFinite(variance) and variance >= 0 and
+        std.math.isFinite(weight) and weight >= 0;
+}
+
+/// Give plain a full row of savings for throughput. The untagged size EMA
+/// can tighten that comparison but cannot lower the tagged latency anchor.
+pub fn drainPlain(table: *cost.Table, sizes: *const cost.SizeTable, geometry: *const cost.GroupShape) ?Price {
+    const n: usize = geometry.n;
+    if (n == 0 or n >= MAX_ROWS) return null;
+    const sibling = sizes.tick(n + 1) orelse return null;
+    if (!validMeasurement(sibling.ms, sibling.variance, sibling.mean_weight_sq)) return null;
+    const meta = cost.ShapeMeta.of(geometry);
+    const tagged = referencePlain(table, geometry.kv_format, meta.max_part24, @intCast(n + 1)) orelse return null;
+    const scale = @as(f32, @floatFromInt(n)) / @as(f32, @floatFromInt(n + 1));
+    const ms = @min(sibling.ms, tagged.cell.ms) * scale;
+    const sem = scale * @sqrt(@max(sibling.variance * sibling.mean_weight_sq, tagged.variance * tagged.mean_weight_sq));
+    if (!std.math.isFinite(sem) or ms <= 0) return null;
+    const plain = Price{
+        .ms = ms,
+        .latency_base_ms = tagged.cell.ms,
+        .samples = @min(sibling.n, tagged.cell.n),
+        .variance = @max(sibling.variance, tagged.variance),
+        .mean_lower_ms = @max(0, ms - 2 * sem),
+    };
+    for (&table.shapes) |*candidate| {
+        if (candidate.shape.n == n + 1 and compatibleSpec(candidate, geometry, meta)) return plain;
+    }
+    return null;
+}
+
+fn referencePlain(table: *cost.Table, format: u64, kv: u8, n: u8) ?*const cost.ShapeCell {
+    if (n == 0 or n > MAX_ROWS) return null;
+    var baseline: ?*const cost.ShapeCell = null;
+    for (&table.shapes) |*pe| {
+        if (pe.cell.n < MIN_SAMPLES or pe.shape.n != n or pe.shape.kv_format != format) continue;
+        const pm = pe.metaFor();
+        if (pm.width != 0 or pm.max_part24 != kv or !validMeasurement(pe.cell.ms, pe.variance, pe.mean_weight_sq)) continue;
+        if (baseline == null or pe.cell.ms < baseline.?.cell.ms) baseline = pe;
+    }
+    return baseline;
+}
+
+fn compatibleSpec(candidate: *cost.ShapeCell, query: *const cost.GroupShape, meta: cost.ShapeMeta) bool {
+    if (candidate.cell.n < MIN_SAMPLES or meta.spec_mode == null) return false;
+    if (candidate.shape.kv_format != query.kv_format or candidate.shape.head_format != query.head_format) return false;
+    if (!validMeasurement(candidate.cell.ms, candidate.variance, candidate.mean_weight_sq)) return false;
+    const ref = candidate.metaFor();
+    return !ref.has_cold_spec and ref.spec_mode == meta.spec_mode and ref.max_part24 == meta.max_part24 and ref.max_part32 == meta.max_part32;
+}
+
+/// Transfer a measured speculative increment only between compatible cohorts.
+/// Prefer nearby row counts, then nearby total draft work. Keep the worst
+/// latency envelope among equally close references, including different arms.
+pub fn crossPrice(table: *cost.Table, query: *const cost.GroupShape, meta: cost.ShapeMeta, plain: Price) ?Price {
+    if (!validPrice(plain)) return null;
+    const anchor = plain.latency_base_ms orelse plain.ms;
+    const sigma = if (plain.mean_lower_ms) |lo| @max(@as(f32, 0), plain.ms - lo) * 0.5 else @sqrt(plain.variance);
+    var best: ?Price = null;
+    var best_distance: u8 = MAX_ROWS;
+    var best_work: u16 = std.math.maxInt(u16);
+    var best_upper: f32 = 0;
+    for (&table.shapes) |*ref_cell| {
+        const n = ref_cell.shape.n;
+        if (n == query.n or !compatibleSpec(ref_cell, query, meta)) continue;
+        const ref = ref_cell.metaFor();
+        if (ref.width < meta.width or ref.sum_drafts == 0 or meta.sum_drafts > 2 * ref.sum_drafts) continue;
+        const distance = @max(n, query.n) - @min(n, query.n);
+        const work = @max(meta.sum_drafts, ref.sum_drafts) - @min(meta.sum_drafts, ref.sum_drafts);
+        if (distance > best_distance or (distance == best_distance and work > best_work)) continue;
+        const base = (referencePlain(table, query.kv_format, meta.max_part24, n) orelse continue).cell;
+        const ratio = @as(f32, @floatFromInt(meta.sum_drafts)) / @as(f32, @floatFromInt(ref.sum_drafts));
+        const ms = anchor + @max(@as(f32, 0), ref_cell.cell.ms - base.ms) * ratio * 1.05;
+        const variance = plain.variance + ref_cell.variance * ratio * ratio;
+        const upper = ms + 2 * @sqrt(variance);
+        if (!std.math.isFinite(upper)) continue;
+        if (distance == best_distance and work == best_work and upper <= best_upper) continue;
+        const ref_mean_variance = @max(@as(f32, 0), ref_cell.variance * ref_cell.mean_weight_sq);
+        const mean_upper_ms = ms + 2 * @sqrt(sigma * sigma + ref_mean_variance * ratio * ratio);
+        if (!std.math.isFinite(mean_upper_ms)) continue;
+        best_distance = distance;
+        best_work = work;
+        best_upper = upper;
+        best = .{
+            .ms = ms,
+            .variance = variance,
+            .samples = @min(plain.samples, ref_cell.cell.n, base.n),
+            .mean_upper_ms = mean_upper_ms,
+        };
+    }
+    return best;
+}
 
 pub const Decision = struct {
     widths: [MAX_ROWS]u8 = @splat(0),
@@ -139,6 +264,7 @@ pub fn combinedMeanSigma(plain: Price, spec: Price) f32 {
 }
 
 fn validPrice(price: Price) bool {
+    if (price.latency_base_ms) |base| if (!std.math.isFinite(base) or base <= 0) return false;
     if (price.mean_upper_ms) |bound| if (!std.math.isFinite(bound) or bound < price.ms) return false;
     if (price.mean_lower_ms) |bound| if (!std.math.isFinite(bound) or bound > price.ms) return false;
     return price.samples >= MIN_SAMPLES and std.math.isFinite(price.ms) and price.ms > 0 and
@@ -218,7 +344,7 @@ pub fn chooseWithIncumbent(rows: []const Row, provider: anytype, incumbent: ?[]c
     if (plain.ms <= 0) return decision;
     decision.plain_rate = 1000 * @as(f32, @floatFromInt(rows.len)) / plain.ms;
     decision.rate = decision.plain_rate;
-    decision.upper_ms = plain.ms + 2 * @sqrt(plain.variance);
+    decision.upper_ms = (plain.latency_base_ms orelse plain.ms) + 2 * @sqrt(plain.variance);
     var retained_incumbent: ?[]const u8 = null;
     var challenger_min_rate: f32 = 0;
     if (incumbent) |inc| if (inc.len == rows.len) {
@@ -230,7 +356,7 @@ pub fn chooseWithIncumbent(rows: []const Row, provider: anytype, incumbent: ?[]c
     const entry_margin: f32 = @floatCast(spec_cost_gate.DEFAULT_MARGIN);
     var max_cap: u8 = 0;
     for (rows) |row| max_cap = @max(max_cap, row.cap);
-    for ([_]u8{ 1, 2, 3, 4, 6, 8, 16 }) |width| {
+    for ([_]u8{ 1, 2, 3, 4, 5, 6, 8, 16 }) |width| {
         var base: [MAX_ROWS]u8 = @splat(0);
         for (rows, 0..) |row, i| base[i] = @min(width, row.cap);
         if (retained_incumbent == null or !std.mem.eql(u8, base[0..rows.len], retained_incumbent.?)) {
@@ -495,7 +621,7 @@ pub fn action(width: u8, hidden_stale: bool) Action {
 }
 
 /// Recorded probe count where stage-1 (width 2, anchoring depth-1/2 history and the grouped
-/// marginal row-cost slope) ends and stage-2 (wider depth 3..4 exploration) begins.
+/// marginal row-cost slope) ends and stage-2 (wider depth 3..6 exploration) begins.
 pub const CALIBRATION_WIDE_START: u8 = MIN_SAMPLES;
 /// The probe count at which a row's calibration is over (`probeWidth`); a row whose probe a measured price refused
 /// is set to it.
@@ -524,7 +650,7 @@ pub fn stepDownProbe(widths: []u8) bool {
 pub fn shouldProbe(decision: Decision, rounds: u8) bool {
     if (rounds < CALIBRATION_WIDE_START) return true;
     if (rounds < CALIBRATION_DONE) {
-        // Stage 2 (width 3..4): run when choose() is still plain or capped at <= 2 so
+        // Stage 2 (width 3..6): run when choose() is still plain or capped at <= 2 so
         // high-acceptance rows can discover whether wider widths beat width 2.
         for (decision.widths[0..decision.n]) |width| if (width > 2) return false;
         return true;
@@ -787,13 +913,13 @@ test "chooseWithIncumbent applies switching hysteresis and deadband while bailin
 }
 
 test "probeWidthAtRoom: short streams calibrate once 32 tokens remain, not 96" {
-    try testing.expectEqual(@as(?u8, null), probeWidthAtRoom(0, PROBE_MIN_ROOM - 1, 4));
-    try testing.expectEqual(@as(?u8, 2), probeWidthAtRoom(0, PROBE_MIN_ROOM, 4));
-    try testing.expectEqual(@as(?u8, 2), probeWidthAtRoom(CALIBRATION_WIDE_START - 1, 64, 4));
-    try testing.expectEqual(@as(?u8, 4), probeWidthAtRoom(CALIBRATION_WIDE_START, 64, 4));
-    try testing.expectEqual(@as(?u8, null), probeWidthAtRoom(CALIBRATION_WIDE_START, 64, 2));
-    try testing.expectEqual(@as(?u8, null), probeWidthAtRoom(CALIBRATION_DONE, 64, 4));
-    try testing.expectEqual(@as(?u8, null), probeWidthAtRoom(0, 64, 0));
+    try testing.expectEqual(@as(?u8, null), probeWidthAtRoom(0, PROBE_MIN_ROOM - 1, 4, false));
+    try testing.expectEqual(@as(?u8, 2), probeWidthAtRoom(0, PROBE_MIN_ROOM, 4, false));
+    try testing.expectEqual(@as(?u8, 2), probeWidthAtRoom(CALIBRATION_WIDE_START - 1, 64, 4, false));
+    try testing.expectEqual(@as(?u8, 4), probeWidthAtRoom(CALIBRATION_WIDE_START, 64, 4, false));
+    try testing.expectEqual(@as(?u8, null), probeWidthAtRoom(CALIBRATION_WIDE_START, 64, 2, false));
+    try testing.expectEqual(@as(?u8, null), probeWidthAtRoom(CALIBRATION_DONE, 64, 4, false));
+    try testing.expectEqual(@as(?u8, null), probeWidthAtRoom(0, 64, 0, false));
 }
 
 test "PooledAcceptance: caps prior trials proportionally so low-acceptance models are never inflated to 100%" {
@@ -846,4 +972,271 @@ test "probesForCohort resets exhausted calibration only on unmeasured cohort tra
     try testing.expectEqual(CALIBRATION_DONE, probesForCohort(CALIBRATION_DONE, true, 2, false, false, false));
     // Cohort changed, choose already picked width > 2: keep without downgrading.
     try testing.expectEqual(CALIBRATION_DONE, probesForCohort(CALIBRATION_DONE, true, 4, false, true, false));
+}
+
+test "six 96-token streams finish a delayed wide calibration across the room floor" {
+    const Provider = struct {
+        pub fn price(_: @This(), widths: []const u8) ?Price {
+            if (std.mem.allEqual(u8, widths, 0)) return .{ .ms = 26 };
+            if (std.mem.allEqual(u8, widths, 2)) return .{ .ms = 60 };
+            if (std.mem.allEqual(u8, widths, 4)) return .{ .ms = 75 };
+            return null;
+        }
+    };
+    var history: History = .{};
+    const rows: [6]Row = @splat(.{ .history = &history, .latency_ms = 250 });
+    // Enter this cohort after 54 tokens. Each row spends its own budget.
+    var remaining: u32 = 96 - 54;
+    for (0..CALIBRATION_DONE) |round| {
+        const w = probeWidthAtRoom(@intCast(round), remaining, 4, round > CALIBRATION_WIDE_START) orelse return error.CalibrationStarved;
+        try testing.expectEqual(@as(u8, if (round < CALIBRATION_WIDE_START) 2 else 4), w);
+        history.observe(w, w);
+        remaining -= 1 + w;
+    }
+    const decision = chooseWithIncumbent(&rows, Provider{}, &.{ 2, 2, 2, 2, 2, 2 });
+    try testing.expect(std.mem.allEqual(u8, decision.widths[0..6], 4));
+}
+
+test "uniform depth five can beat both four and six on a 64-row verify" {
+    const Provider = struct {
+        pub fn price(_: @This(), widths: []const u8) ?Price {
+            if (std.mem.allEqual(u8, widths, 0)) return .{ .ms = 35 };
+            if (std.mem.allEqual(u8, widths, 4)) return .{ .ms = 95 };
+            if (std.mem.allEqual(u8, widths, 5)) return .{ .ms = 100 };
+            if (std.mem.allEqual(u8, widths, 6)) return .{ .ms = 130 };
+            return null;
+        }
+    };
+    var history: History = .{};
+    for (0..10) |_| history.observe(6, 6);
+    const rows: [8]Row = @splat(.{ .history = &history, .cap = 6, .latency_ms = 250 });
+    try testing.expect(std.mem.allEqual(u8, choose(&rows, Provider{}).widths[0..8], 5));
+}
+
+test "7 rows use nearby width four despite noisy sparse 2 and 4 row references" {
+    const Provider = struct {
+        table: *cost.Table,
+        plain: Price,
+
+        pub fn price(self: @This(), widths: []const u8) ?Price {
+            if (std.mem.allEqual(u8, widths, 0)) return self.plain;
+            var query = cost.GroupShape{ .n = 7, .kv_format = 8, .head_format = 8 };
+            for (widths, 0..) |w, i| query.rows[i] = cost.GroupShape.row(w, w, w, 2, 1, 2, 1);
+            return crossPrice(self.table, &query, cost.ShapeMeta.of(&query), self.plain);
+        }
+    };
+    var table: cost.Table = .{};
+    var sizes: cost.SizeTable = .{};
+    var geometry = cost.GroupShape{ .n = 7, .kv_format = 8, .head_format = 8 };
+    @memset(geometry.rows[0..7], cost.GroupShape.row(1, 1, 1, 2, 1, 2, 1));
+    try testing.expect(drainPlain(&table, &sizes, &geometry) == null);
+    const emitted: [8]u32 = @splat(1);
+    for ([_]u8{ 2, 4, 6, 8 }) |n| {
+        var plain = cost.GroupShape{ .n = n, .kv_format = 8 };
+        @memset(plain.rows[0..n], cost.GroupShape.row(0, 0, 0, 2, 0, 0, 0));
+        var spec = plain;
+        spec.head_format = 8;
+        const w: u8 = if (n == 6) 2 else 4;
+        @memset(spec.rows[0..if (n == 2) 1 else n], cost.GroupShape.row(w, w, w, 2, 1, 2, 1));
+        const ms: f32 = if (n == 8) 35 else 27;
+        for (0..MIN_SAMPLES) |i| {
+            _ = sizes.observe(n, ms, table.shape_seq);
+            _ = table.observeShape(plain, ms, emitted[0..n], .round);
+            const verify: f32 = if (n < 6) (if (i == 0) 120 else 45) else if (n == 6) 60 else 91;
+            _ = table.observeShape(spec, verify, emitted[0..n], .round);
+        }
+        if (n < 8) try testing.expect(drainPlain(&table, &sizes, &geometry) == null);
+    }
+    const baseline = drainPlain(&table, &sizes, &geometry).?;
+    try testing.expectEqual(baseline.ms, baseline.mean_lower_ms.?);
+    const provider = Provider{ .table = &table, .plain = baseline };
+    const wide = provider.price(&.{ 4, 4, 4, 4, 4, 4, 4 }).?;
+    try testing.expectApproxEqAbs(baseline.latency_base_ms.? + 56 * 28.0 / 32.0 * 1.05, wide.ms, 0.001);
+    var history: History = .{};
+    for (0..16) |i| history.observe(4, if (i == 0) 0 else 4);
+    const rows: [7]Row = @splat(.{ .history = &history, .latency_ms = 250 });
+    try testing.expect(std.mem.allEqual(u8, choose(&rows, provider).widths[0..7], 4));
+    for (0..64) |_| history.observe(4, 0);
+    try testing.expect(std.mem.allEqual(u8, choose(&rows, provider).widths[0..7], 0));
+    geometry.head_format = 4;
+    try testing.expect(drainPlain(&table, &sizes, &geometry) == null);
+}
+
+test "strong narrow survival unlocks depth six within the verify and model caps" {
+    var history: History = .{};
+    var row = Row{ .history = &history, .cap = 6, .latency_ms = 250 };
+    try testing.expectEqual(@as(?u8, 4), calibrationWidth(CALIBRATION_WIDE_START, 64, row, 8, 2));
+    for (0..MIN_SAMPLES) |_| history.observe(2, 2);
+    try testing.expectEqual(@as(?u8, 6), calibrationWidth(CALIBRATION_WIDE_START, 64, row, 64 / 8, 2));
+    // At entry with 32 left, one transition and one recorded round can consume 14.
+    try testing.expectEqual(@as(?u8, 6), calibrationWidth(CALIBRATION_WIDE_START + 1, 18, row, 8, 6));
+    try testing.expect(calibrationWidth(CALIBRATION_WIDE_START + 1, 17, row, 8, 6) == null);
+    try testing.expectEqual(@as(?u8, 4), calibrationWidth(CALIBRATION_WIDE_START, 64, row, 5, 2));
+    row.cap = 5;
+    try testing.expectEqual(@as(?u8, 5), calibrationWidth(CALIBRATION_WIDE_START, 64, row, 8, 2));
+    for (0..MIN_SAMPLES) |_| history.observe(4, 2);
+    try testing.expectEqual(@as(?u8, 4), calibrationWidth(CALIBRATION_WIDE_START, 64, row, 8, 2));
+}
+
+fn testShape(widths: []const u8) cost.GroupShape {
+    var shape = cost.GroupShape{ .n = @intCast(widths.len), .kv_format = 8 };
+    for (widths, 0..) |w, i| {
+        if (w != 0) shape.head_format = 8;
+        shape.rows[i] = if (w == 0) cost.GroupShape.row(0, 0, 0, 7, 0, 0, 0) else cost.GroupShape.row(w, w, w, 7, 1, 2, 1);
+    }
+    return shape;
+}
+
+fn recordTestShape(table: *cost.Table, widths: []const u8, ms: f32) void {
+    const emitted: [MAX_ROWS]u32 = @splat(1);
+    for (0..MIN_SAMPLES) |_| _ = table.observeShape(testShape(widths), ms, emitted[0..widths.len], .round);
+}
+
+test "drain compares direct and transferred rounds to linear plain throughput" {
+    const Provider = struct {
+        plain: Price,
+        spec: Price,
+        pub fn price(self: @This(), widths: []const u8) ?Price {
+            if (std.mem.allEqual(u8, widths, 0)) return self.plain;
+            return if (std.mem.allEqual(u8, widths, 4)) self.spec else null;
+        }
+    };
+    const history: History = .{};
+    const rows: [8]Row = @splat(.{ .history = &history, .cap = 4, .latency_ms = 500 });
+    const zeros: [8]u8 = @splat(0);
+    const wide: [8]u8 = @splat(4);
+    for ([_]usize{ 1, 3, 7 }) |n| {
+        const query = testShape(wide[0..n]);
+        const count: f32 = @floatFromInt(n);
+        const base = 10 * (count + 1);
+        var sizes: cost.SizeTable = .{};
+        for (0..MIN_SAMPLES) |_| _ = sizes.observe(n + 1, base, 0);
+        for ([_]f32{ 0.99, 1.01 }) |factor| {
+            var table: cost.Table = .{};
+            const ms = 30 * count * factor; // Empty history predicts three tokens per row.
+            recordTestShape(&table, zeros[0 .. n + 1], base);
+            recordTestShape(&table, wide[0 .. n + 1], base + (ms - base) * (count + 1) / count / 1.05);
+            const plain = drainPlain(&table, &sizes, &query).?;
+            const cross = crossPrice(&table, &query, cost.ShapeMeta.of(&query), plain).?;
+            try testing.expectApproxEqAbs(ms, cross.ms, 0.001);
+            for ([_]Price{ .{ .ms = ms }, cross }) |spec| {
+                const decision = choose(rows[0..n], Provider{ .plain = plain, .spec = spec });
+                try testing.expectEqual(@as(f32, 100), decision.plain_rate);
+                try testing.expect(std.mem.allEqual(u8, decision.widths[0..n], 0));
+            }
+        }
+    }
+}
+
+test "drain preserves tagged latency despite stale size data and validates both inputs" {
+    var table: cost.Table = .{};
+    var sizes: cost.SizeTable = .{};
+    const query = testShape(&.{4});
+    recordTestShape(&table, &.{ 0, 0 }, 100);
+    recordTestShape(&table, &.{ 4, 4 }, 120);
+    for (0..MIN_SAMPLES) |_| _ = sizes.observe(2, 10, 0);
+    const plain = drainPlain(&table, &sizes, &query).?;
+    try testing.expectApproxEqAbs(@as(f32, 110.5), crossPrice(&table, &query, cost.ShapeMeta.of(&query), plain).?.ms, 0.001);
+    for (&table.shapes) |*pe| {
+        if (pe.shape.n != 2 or pe.shape.head_format != 0) continue;
+        pe.variance = 4;
+        pe.mean_weight_sq = 0.25;
+        try testing.expectEqual(@as(f32, 4), drainPlain(&table, &sizes, &query).?.mean_lower_ms.?);
+        for ([_]*f32{ &pe.variance, &pe.mean_weight_sq, &sizes.cells[1].variance, &sizes.cells[1].mean_weight_sq, &sizes.cells[1].ms, &pe.cell.ms }) |field| {
+            const saved = field.*;
+            for ([_]f32{ -1, std.math.nan(f32), std.math.inf(f32) }) |bad| {
+                field.* = bad;
+                try testing.expect(drainPlain(&table, &sizes, &query) == null);
+            }
+            field.* = saved;
+        }
+    }
+}
+
+test "crossPrice includes exactly double work, keeps the worst tie and rejects invalid inputs" {
+    var table: cost.Table = .{};
+    recordTestShape(&table, &.{ 0, 0 }, 20);
+    recordTestShape(&table, &.{ 2, 0 }, 40);
+    const query = testShape(&.{ 2, 1, 1 });
+    const meta = cost.ShapeMeta.of(&query);
+    const plain: Price = .{ .ms = 30 };
+    try testing.expectApproxEqAbs(@as(f32, 72), crossPrice(&table, &query, meta, plain).?.ms, 0.001);
+    const beyond = testShape(&.{ 2, 2, 1 });
+    try testing.expect(crossPrice(&table, &beyond, cost.ShapeMeta.of(&beyond), plain) == null);
+    recordTestShape(&table, &.{ 0, 0, 0, 0 }, 40);
+    recordTestShape(&table, &.{ 2, 0, 0, 0 }, 70);
+    try testing.expectApproxEqAbs(@as(f32, 93), crossPrice(&table, &query, meta, plain).?.ms, 0.001);
+    // A higher latency envelope with an overflowing mean must leave the valid tie in place.
+    for (&table.shapes) |*ref| {
+        if (ref.shape.n != 4 or ref.shape.head_format == 0) continue;
+        ref.variance = 2;
+        ref.mean_weight_sq = std.math.floatMax(f32);
+    }
+    try testing.expectApproxEqAbs(@as(f32, 72), crossPrice(&table, &query, meta, plain).?.ms, 0.001);
+    for ([_]f32{ -1, std.math.nan(f32), std.math.inf(f32) }) |bad| {
+        try testing.expect(crossPrice(&table, &query, meta, .{ .ms = bad }) == null);
+        try testing.expect(crossPrice(&table, &query, meta, .{ .ms = 30, .variance = bad }) == null);
+        try testing.expect(crossPrice(&table, &query, meta, .{ .ms = 30, .latency_base_ms = bad }) == null);
+        if (!std.math.isFinite(bad)) try testing.expect(crossPrice(&table, &query, meta, .{ .ms = 30, .mean_lower_ms = bad }) == null);
+    }
+}
+
+test "wide transition leaves three full samples even after an acceptance dip" {
+    var history: History = .{};
+    for (0..MIN_SAMPLES) |_| history.observe(4, 4);
+    var row = Row{ .history = &history, .cap = 6, .latency_ms = 250 };
+    const start = CALIBRATION_WIDE_START;
+    try testing.expect(calibrationWidth(start, 31, row, 8, 2) == null);
+    try testing.expect(calibrationWidth(start, 31, row, 8, 255) == null);
+    try testing.expectEqual(@as(?u8, 6), calibrationWidth(start, 32, row, 8, 2));
+    // The transition tick spends tokens and updates history but earns no sample.
+    history.observe(6, 2);
+    for (25..32) |left| try testing.expectEqual(@as(?u8, 6), calibrationWidth(start, @intCast(left), row, 8, 6));
+    for (0..MIN_SAMPLES) |i| {
+        try testing.expectEqual(@as(?u8, 6), calibrationWidth(start + @as(u8, @intCast(i)), @intCast(25 - 7 * i), row, 8, 6));
+        history.observe(6, 2);
+    }
+    try testing.expectEqual(@as(?u8, 5), calibrationWidth(start, 25, row, 6, 6));
+    row.cap = 4;
+    try testing.expectEqual(@as(?u8, 4), calibrationWidth(start, 25, row, 8, 6));
+}
+
+test "wide acceptance ratios handle full u16 counters" {
+    var history: History = .{ .trials = @splat(65000), .accepted = @splat(58500) };
+    const row = Row{ .history = &history, .cap = 6, .latency_ms = 250 };
+    try testing.expectEqual(@as(?u8, 6), calibrationWidth(CALIBRATION_WIDE_START, 32, row, 8, 2));
+    history.accepted[3] -= 1;
+    try testing.expectEqual(@as(?u8, 4), calibrationWidth(CALIBRATION_WIDE_START, 32, row, 8, 2));
+}
+
+test "calibrationWidth keeps depth 4 stable across narrow rows_per_slot on continuation" {
+    var history: History = .{};
+    for (0..MIN_SAMPLES) |_| history.observe(4, 4);
+    const row = Row{ .history = &history, .cap = 4, .latency_ms = 250 };
+    const start = CALIBRATION_WIDE_START;
+    // Non-NAX SIMD (`verify_cap = 16`, `active.len = 4..16` => `rows_per_slot = 1..4`):
+    // entry starts at 4 and continuation must stay at 4 instead of returning null or downgrading to 3.
+    for ([_]usize{ 1, 2, 3, 4 }) |rps| {
+        try testing.expectEqual(@as(?u8, 4), calibrationWidth(start, 32, row, rps, 2));
+        try testing.expectEqual(@as(?u8, 4), calibrationWidth(start, 27, row, rps, 4));
+        try testing.expectEqual(@as(?u8, 4), calibrationWidth(start + 1, 22, row, rps, 4));
+    }
+}
+
+test "drainPlain and crossPrice work at MAX_ROWS (16 -> 15)" {
+    var table: cost.Table = .{};
+    var sizes: cost.SizeTable = .{};
+    const w16_plain: [MAX_ROWS]u8 = @splat(0);
+    const w16_spec: [MAX_ROWS]u8 = @splat(4);
+    const w15_spec: [MAX_ROWS - 1]u8 = @splat(4);
+    recordTestShape(&table, &w16_plain, 80);
+    recordTestShape(&table, &w16_spec, 160);
+    for (0..MIN_SAMPLES) |i| _ = sizes.observe(MAX_ROWS, 80, @intCast(i));
+    const query = testShape(&w15_spec);
+    const meta = cost.ShapeMeta.of(&query);
+    const dp = drainPlain(&table, &sizes, &query) orelse return error.TestUnexpectedResult;
+    try testing.expectApproxEqAbs(@as(f32, 75), dp.ms, 0.01);
+    try testing.expectApproxEqAbs(@as(f32, 80), dp.latency_base_ms.?, 0.01);
+    const cp = crossPrice(&table, &query, meta, dp) orelse return error.TestUnexpectedResult;
+    try testing.expectApproxEqAbs(@as(f32, 80 + 80 * (60.0 / 64.0) * 1.05), cp.ms, 0.1);
 }
