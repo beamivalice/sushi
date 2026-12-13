@@ -812,6 +812,19 @@ const BatchLoader = struct {
         slot: ?model_weights.WeightArena.Slot = null,
         region: ?*model_weights.MappedRegion = null,
         host: ?[]u8 = null,
+
+        /// Returns whether the batch needs a deferred pin sweep.
+        fn reserveMapped(it: *Item, arena: *model_weights.WeightArena, own: bool) !bool {
+            const transient = model_weights.isGroupedSwitchSource(it.out_key);
+            if (own and !transient and model_weights.WeightArena.packsSize(it.len)) {
+                it.slot = try arena.reserve(it.len);
+            } else if (transient) {
+                it.region = try model_weights.ownedRegionUnpinned(it.len);
+            } else {
+                it.region = try model_weights.ownedRegionDeferredPin(it.len);
+            }
+            return !transient;
+        }
     };
 
     allocator: Allocator,
@@ -907,11 +920,7 @@ const BatchLoader = struct {
         for (self.items.items) |*it| {
             if (it.len == 0 or it.len < floor) {
                 it.host = try self.allocator.alloc(u8, @max(it.len, 1));
-            } else if (own and model_weights.WeightArena.packsSize(it.len)) {
-                it.slot = try arena.reserve(it.len);
-                has_deferred_pins = true;
-            } else {
-                it.region = try model_weights.ownedRegionDeferredPin(it.len);
+            } else if (try it.reserveMapped(&arena, own)) {
                 has_deferred_pins = true;
             }
             total_bytes += it.len;
@@ -1984,4 +1993,31 @@ test "L2 telemetry: MiMo BatchLoader records load_clock.readDone bytes on trunk 
 
     try t.expect(load_clock.load.read_bytes > 0);
     model_weights.joinAndPinPending();
+}
+
+test "MiMo grouped switch sources bypass the weight arena and never request mlock" {
+    const t = std.testing;
+    var arena = model_weights.WeightArena.init(t.allocator);
+    defer arena.deinit();
+    var item: BatchLoader.Item = .{
+        .fd_idx = 0,
+        .offset = 0,
+        .len = 4096,
+        .out_key = "model.layers.3.mlp.switch_mlp.gate_proj.g0.trellis",
+        .shape = .{ 1, 8, 8, 32 },
+        .ndim = 4,
+        .dtype = .uint16,
+        .validate = .none,
+    };
+    try t.expect(!try item.reserveMapped(&arena, true));
+    defer if (item.region) |region| model_weights.destroyRegion(region);
+    try t.expect(item.slot == null and item.region != null);
+    try t.expect(!item.region.?.wants_pin and item.region.?.pin_state == .none);
+
+    var plain = item;
+    plain.region = null;
+    plain.out_key = "model.layers.3.mlp.switch_mlp.gate_proj.trellis";
+    try t.expect(try plain.reserveMapped(&arena, true));
+    defer if (plain.region) |region| model_weights.destroyRegion(region);
+    try t.expect(plain.slot != null and plain.region == null);
 }

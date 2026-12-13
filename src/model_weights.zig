@@ -853,9 +853,18 @@ pub fn isStackedStqProjection(key_str: []const u8) bool {
     return false;
 }
 
+/// Only grouped banks are copied into ragged storage. A plain gate_proj stays live.
+pub fn isGroupedSwitchSource(key_str: []const u8) bool {
+    const marker = ".mlp.switch_mlp.";
+    const at = std.mem.indexOf(u8, key_str, marker) orelse return false;
+    const name = @import("sushi_exl3").group_layout.Name.parse(key_str[at + marker.len ..]) catch return false;
+    return name.grouped;
+}
+
 fn isTransientLoadedTensor(key_str: []const u8, ndim: usize, dtype: mlx.mlx_dtype, fused_streaming: bool) bool {
     if (narrowsLoadedF16(key_str, ndim, dtype)) return true;
     if (isStackedStqProjection(key_str)) return true;
+    if (isGroupedSwitchSource(key_str)) return true;
     if (!std.mem.startsWith(u8, key_str, "mtp.") and std.mem.indexOf(u8, key_str, ".mtp.") == null and
         (std.mem.endsWith(u8, key_str, ".self_attn.qkv_proj.weight") or
             std.mem.endsWith(u8, key_str, ".self_attn.qkv_proj.scales") or
@@ -1723,4 +1732,14 @@ fn loadSafetensorsFileMode(
 pub fn shouldKeepWeightKey(key: []const u8, load_vision: bool) bool {
     if (load_vision) return true;
     return !(std.mem.startsWith(u8, key, "vision_tower.") or std.mem.startsWith(u8, key, "model.visual."));
+}
+
+test "grouped switch sources bypass WeightArena even for small scales" {
+    const t = std.testing;
+    try t.expect(WeightArena.packsSize(65536));
+    try t.expect(isTransientLoadedTensor("model.layers.1.mlp.switch_mlp.up_proj.g0.trellis", 4, .uint16, false));
+    try t.expect(isTransientLoadedTensor("model.layers.1.mlp.switch_mlp.down_proj.g12.svh", 2, .float16, false));
+    try t.expect(isTransientLoadedTensor("model.layers.1.mlp.switch_mlp.gate_proj.g1.suh", 2, .float16, false));
+    try t.expect(!isTransientLoadedTensor("model.layers.1.mlp.switch_mlp.gate_proj.trellis", 4, .uint16, false));
+    try t.expect(!isTransientLoadedTensor("model.layers.1.mlp.switch_mlp.gate_proj.weight", 2, .uint32, false));
 }

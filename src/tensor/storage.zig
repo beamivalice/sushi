@@ -343,9 +343,9 @@ pub const Stats = struct {
     zero_fill_bytes: u64 = 0,
     /// Passes handed over early: a burst's first because the GPU had none of ours to run, the rest behind it.
     kicks: u64 = 0,
-    /// Passes handed over because they had freed `pass_freed_cap` bytes they still bind, or, in an execution on the
-    /// arena, because they held `execution_pass_bounds.dispatches`.
+    /// Passes handed over because they freed `pass_freed_cap` bytes they still bind.
     freed_kicks: u64 = 0,
+    /// Passes handed over at the planned narrow dispatch bound or the wide limit of 512 dispatches.
     bound_kicks: u64 = 0,
     /// The most dispatches one pass held, and the most passes committed and unfinished at once.
     longest_pass: u64 = 0,

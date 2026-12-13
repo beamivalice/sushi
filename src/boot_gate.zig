@@ -45,6 +45,14 @@ pub const Gate = struct {
         self.opened.waitUncancelable(io);
     }
 
+    pub fn healthWithGpuFault(self: *const Gate, gpu_stalled: bool) Health {
+        if (gpu_stalled) return .{
+            .status = "503 Service Unavailable",
+            .body = "{\"status\":\"error\",\"reason\":\"metal_queue_stalled\"}",
+        };
+        return self.health();
+    }
+
     pub fn health(self: *const Gate) Health {
         return healthFor(self.phase.load(.acquire));
     }
@@ -104,4 +112,14 @@ test "boot gate: a request waiting for the boot runs only once it opens" {
         try testing.expect(!w.done.load(.acquire));
     }
     try testing.expect(w.done.load(.acquire));
+}
+
+test "health rejects a stalled Metal queue after boot" {
+    const gate: Gate = .{};
+    const fault = gate.healthWithGpuFault(true);
+    try std.testing.expectEqualStrings("503 Service Unavailable", fault.status);
+    try std.testing.expectEqualStrings(
+        \\{"status":"error","reason":"metal_queue_stalled"}
+    , fault.body);
+    try std.testing.expectEqualStrings("200 OK", gate.healthWithGpuFault(false).status);
 }
