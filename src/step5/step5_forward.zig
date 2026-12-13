@@ -1230,6 +1230,7 @@ pub fn forwardAttnJoinedGroups(
             const rt = offload_rt.?;
             const need_elems: usize = g * total_rows * (cfg.sparse_config.topk + 1);
             if (need_elems > rt.entries_per_window) joined_offload = false;
+            if (total_rows > rt.cappedPrefillSpan(total_rows)) joined_offload = false;
         }
     }
 

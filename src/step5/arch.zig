@@ -297,11 +297,15 @@ fn attachModelRequests(m: *step5_model.Model, rt: *step5_offload.Runtime) !void 
 pub const resetColdRequest = HostSpec.resetColdRequest;
 
 pub fn resetCache(xfm: Model) !void {
+    const model = xfm.arch_state.step5.model;
+    const seat = if (model) |m| if (m.bound) |r| r.seat else null else null;
     try planHost().resetCache(xfm);
-    if (xfm.arch_state.step5.model) |m| if (step5_offload.runtimeForModel(m)) |rt| {
-        const slot = m.req().seat orelse 0;
-        if (slot < rt.max_slots and rt.slot_active[slot]) _ = try rt.endRequest(slot, null);
-    };
+    const m = model orelse return;
+    const rt = step5_offload.runtimeForModel(m) orelse return;
+    const slot = if (m.seats.len == 0) 0 else seat orelse return;
+    const req = if (m.seats.len == 0) &m.own else &m.seats[slot].req;
+    if (slot < rt.max_slots and rt.slot_active[slot]) _ = try rt.endRequest(slot, null);
+    try attachRequestOffload(req, rt, slot);
 }
 
 pub fn coolerPipelineScope(config: *const Config) [16]u8 {

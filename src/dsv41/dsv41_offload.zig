@@ -189,7 +189,14 @@ fn directLutEnvOff() bool {
     return v[0] == '0' and v[1] == 0;
 }
 
+pub const KvpPinGuard = struct {
+    ctx: ?*anyopaque,
+    entry_id: u64,
+    unpin_fn: *const fn (?*anyopaque, u64) void,
+};
+
 pub const Runtime = struct {
+    kvp_pins: [max_slots_cap]?KvpPinGuard = @splat(null),
     gpa: std.mem.Allocator,
     cfg: dsv41_config.Config,
     geometry: kv_offload.PageGeometry,
@@ -235,6 +242,7 @@ pub const Runtime = struct {
     listener: api.SharedEventListener,
 
     next_seq: u64 = 0,
+    next_seq_atomic: std.atomic.Value(u64) = .init(0),
     test_exhaust_page: if (@import("builtin").is_test) ?u32 else void = if (@import("builtin").is_test) null else {},
     layers: []LayerState,
     slot_gen: [max_slots_cap]u32 = @splat(0),
@@ -569,6 +577,7 @@ pub const Runtime = struct {
         self.stopWorker();
         if (self.jobs_resolved.load(.acquire) > 0 or self.direct_lut_hits.load(.acquire) > 0 or self.stats().pwrites > 0) self.logStats();
         self.manager.destroy();
+        for (0..self.max_slots) |slot| self.setKvpPin(@intCast(slot), null);
         self.listener.deinit();
         self.ev_cpu_ready.release();
         self.ev_gpu_step.release();
@@ -673,6 +682,7 @@ pub const Runtime = struct {
             @memset(all[lut..][0..self.max_pages], -1);
         }
         _ = self.manager.endRequest(req_slot, null) catch {};
+        self.setKvpPin(req_slot, null);
         self.slot_free[req_slot] = true;
     }
 
@@ -685,6 +695,7 @@ pub const Runtime = struct {
         if (req_slot >= self.max_slots) return error.InvalidSlot;
         if (!self.slot_free[req_slot]) {
             try self.truncateSlotInternal(req_slot);
+            self.setKvpPin(req_slot, null);
         } else {
             for (0..@as(usize, self.n_kv_sources)) |k| {
                 const ls = self.layerState(req_slot, @intCast(k));
@@ -721,14 +732,21 @@ pub const Runtime = struct {
         }
     }
 
+    pub fn setKvpPin(self: *Runtime, slot: u8, pin: ?KvpPinGuard) void {
+        const previous = self.kvp_pins[slot];
+        self.kvp_pins[slot] = pin;
+        if (previous) |old| old.unpin_fn(old.ctx, old.entry_id);
+    }
+
     // ── Cooler hooks (abort / inflight / drain) ────────────────────────────────────────────────
 
-    fn abortCallback(raw: *anyopaque, _: u64) void {
+    fn abortCallback(raw: *anyopaque, failed_seq: u64) void {
         const self: *Runtime = @ptrCast(@alignCast(raw));
         self.poisoned.store(true, .release);
         _ = self.aborts.fetchAdd(1, .acq_rel);
         self.manager.poison();
-        self.ev_cpu_ready.setSignaledValue(std.math.maxInt(u64) >> 1);
+        const watermark = @max(failed_seq, self.next_seq_atomic.load(.acquire), self.ev_gpu_step.signaledValue(), self.ev_cpu_ready.signaledValue());
+        self.ev_cpu_ready.setSignaledValue(watermark + 65536);
         self.listener.abort();
         const io_ = io();
         self.q_mu.lockUncancelable(io_);
@@ -774,10 +792,13 @@ pub const Runtime = struct {
         self.manager.abort();
         self.last_prefill_seq = 0;
         self.prefill_retain_seq = 0;
-        const base_seq = @max(self.next_seq, self.ev_gpu_step.signaledValue()) + 1;
+        // Shared events cannot move backwards, including after the abort wakeup.
+        const base_seq = @max(self.next_seq, self.ev_gpu_step.signaledValue(), self.ev_cpu_ready.signaledValue()) + 1;
+        self.next_seq = base_seq;
+        self.next_seq_atomic.store(base_seq, .release);
         self.ev_gpu_step.setSignaledValue(base_seq);
         self.ev_cpu_ready.setSignaledValue(base_seq);
-        self.next_seq = base_seq;
+        self.worker_errors.store(0, .release);
         self.manager.ring.reset(base_seq);
         self.listener.resetAbort();
         self.poisoned.store(false, .release);
@@ -1361,6 +1382,7 @@ pub const Runtime = struct {
             try self.manager.ring.commit(ws, seq, seq + 1);
         }
         self.next_seq = seq;
+        self.next_seq_atomic.store(seq, .release);
         job.seq = seq;
         job.win_idx = win_idx;
         job.win_slot = win_slot;
@@ -1393,6 +1415,7 @@ pub const Runtime = struct {
         const seq = self.next_seq + 1;
         try self.enqueueJob(.{ .seq = seq, .drain_only = true });
         self.next_seq = seq;
+        self.next_seq_atomic.store(seq, .release);
         api.encodeExternalSignal(self.ev_gpu_step, seq) catch |e| {
             abortCallback(self, seq);
             return e;
