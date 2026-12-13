@@ -355,13 +355,17 @@ pub const LinearTap = struct {
     record: *const fn (ctx: *anyopaque, w: mlx.mlx_array, x: mlx.mlx_array) void,
 };
 pub fn sharedGateRowsEligible(widths: []const c_int) bool {
-    if (widths.len < 2 or widths.len > 32) return false;
+    return sharedGateRowsEligibleFor(widths, 32);
+}
+
+pub fn sharedGateRowsEligibleFor(widths: []const c_int, max_rows: c_int) bool {
+    if (widths.len < 2 or widths.len > max_rows) return false;
     var total: c_int = 0;
     for (widths) |width| {
-        if (width < 1 or width > 7) return false;
+        if (width < 1 or width > SINGLE_VERIFY_ROWS_MAX) return false;
         total += width;
     }
-    return total <= 32;
+    return total <= max_rows;
 }
 
 /// This checkpoint's YaRN spectrum: the config's rope geometry (theta, the

@@ -885,6 +885,264 @@ test "shared expert gate tail admits the joined verifier envelope only" {
     try testing.expect(!trunk_kernels.sharedGateRowsEligible(&.{ 7, 7, 7, 7, 7 }));
     try testing.expect(!trunk_kernels.sharedGateRowsEligible(&@as([33]c_int, @splat(1))));
     try testing.expect(!trunk_kernels.sharedGateRowsEligible(&.{1}));
+
+    // Stream-aware ceiling: Cooler widens to 64 total rows and widths 1..9, while MLX stays at 32.
+    for (33..65) |rows| {
+        const ones: [64]c_int = @splat(1);
+        try testing.expect(trunk_kernels.sharedGateRowsEligibleFor(ones[0..rows], 64));
+        try testing.expect(!trunk_kernels.sharedGateRowsEligibleFor(ones[0..rows], 32));
+    }
+    const ones_65: [65]c_int = @splat(1);
+    try testing.expect(!trunk_kernels.sharedGateRowsEligibleFor(&ones_65, 64));
+    try testing.expect(!trunk_kernels.sharedGateRowsEligibleFor(&.{1}, 64));
+    try testing.expect(!trunk_kernels.sharedGateRowsEligibleFor(&.{}, 64));
+    try testing.expect(!trunk_kernels.sharedGateRowsEligibleFor(&.{ 1, 1 }, 0));
+    try testing.expect(!trunk_kernels.sharedGateRowsEligibleFor(&.{ 1, 1 }, -1));
+    for (1..10) |width| try testing.expect(trunk_kernels.sharedGateRowsEligibleFor(&.{ 1, @intCast(width) }, 64));
+    try testing.expect(trunk_kernels.sharedGateRowsEligibleFor(&@as([8]c_int, @splat(5)), 64));
+    try testing.expect(trunk_kernels.sharedGateRowsEligibleFor(&@as([8]c_int, @splat(8)), 64));
+    try testing.expect(trunk_kernels.sharedGateRowsEligibleFor(&@as([7]c_int, @splat(9)), 64));
+    try testing.expect(trunk_kernels.sharedGateRowsEligibleFor(&@as([4]c_int, @splat(8)), 32));
+    try testing.expect(!trunk_kernels.sharedGateRowsEligibleFor(&.{ 9, 8, 8, 8, 8, 8, 8, 8 }, 64));
+    try testing.expect(!trunk_kernels.sharedGateRowsEligibleFor(&.{ 10, 1 }, 64));
+    try testing.expect(!trunk_kernels.sharedGateRowsEligibleFor(&.{ 0, 1 }, 64));
+}
+
+test "Cooler joined router (dense & affine8) and shared gate tail match serial bit-exact through 64 rows with zero late pipelines and MLX 32-row cap" {
+    const trunk_moe = @import("trunk_moe.zig");
+    const mtp_dense_rows = @import("mtp_dense_rows.zig");
+    const mtp_qmv = @import("mtp_qmv.zig");
+    const Linear = @import("linear.zig").Linear;
+    const Trunk = trunk.Trunk;
+    const MoeMlpWeights = trunk.MoeMlpWeights;
+    try mlx.requireGpu();
+
+    const k: c_int = 256;
+    const n_exp: c_int = 64;
+    const gs: c_int = 64;
+    var rng = std.Random.DefaultPrng.init(0xB464);
+
+    // 1. Legacy MLX stream keeps its 32-row ceiling (<= 32 engages, 33/40/64 decline to null).
+    {
+        const ms = mlx.gpuStream();
+        var cache = try trunk.KVCache.init(testing.allocator, 0);
+        defer cache.deinit();
+        var t = std.mem.zeroInit(Trunk, .{ .s = ms, .allocator = testing.allocator, .cache = cache });
+        const raw = try test_support.attn256RandBf16Scaled(rng.random(), &.{ n_exp, k }, 0.1, ms);
+        defer _ = mlx.mlx_array_free(raw);
+        const gate = try test_support.attn256RandBf16Scaled(rng.random(), &.{ 1, k }, 0.1, ms);
+        defer _ = mlx.mlx_array_free(gate);
+        var router_w = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(router_w);
+        var gate_w = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(gate_w);
+        try mlx.check(mlx.mlx_transpose_axes(&router_w, raw, &.{ 1, 0 }, 2, ms));
+        try mlx.check(mlx.mlx_transpose_axes(&gate_w, gate, &.{ 1, 0 }, 2, ms));
+        try mlx.check(mlx.mlx_array_eval(router_w));
+        try mlx.check(mlx.mlx_array_eval(gate_w));
+        var wh: [n_exp * k / 4]u32 = undefined;
+        for (&wh) |*v| v.* = rng.random().int(u32);
+        const sh: [n_exp * k / gs]u16 = @splat(0x3b80);
+        const bh: [n_exp * k / gs]u16 = @splat(0xbf00);
+        const aw = mlx.mlx_array_new_data(&wh, &.{ n_exp, k / 4 }, 2, .uint32);
+        defer _ = mlx.mlx_array_free(aw);
+        const asc = mlx.mlx_array_new_data(&sh, &.{ n_exp, k / gs }, 2, .bfloat16);
+        defer _ = mlx.mlx_array_free(asc);
+        const abi = mlx.mlx_array_new_data(&bh, &.{ n_exp, k / gs }, 2, .bfloat16);
+        defer _ = mlx.mlx_array_free(abi);
+
+        const mw_dense = std.mem.zeroInit(MoeMlpWeights, .{
+            .router = Linear{ .dense = router_w },
+            .shared_expert_gate = Linear{ .dense = gate_w },
+        });
+        var aff_solved: @import("linear.zig").Affine.Solved = .{ .bits = 8, .group = gs, .mode = .affine };
+        const mw_aff = std.mem.zeroInit(MoeMlpWeights, .{
+            .router = Linear{ .affine = .{ .w = aw, .s = asc, .b = abi, .solved = &aff_solved } },
+            .shared_expert_gate = Linear{ .dense = gate_w },
+        });
+
+        const calls_saved = trunk.mtp_verify_shared_gate_rows_calls;
+        defer trunk.mtp_verify_shared_gate_rows_calls = calls_saved;
+
+        // 32 rows engages on MLX for dense router, affine8 router, and shared gate.
+        const x32 = try test_support.attn256RandBf16Scaled(rng.random(), &.{ 1, 32, k }, 1, ms);
+        defer _ = mlx.mlx_array_free(x32);
+        const dr0_b = mtp_dense_rows.calls[0];
+        const r32 = (try trunk_moe.moeJoinedRouter(&t, x32, 32, &mw_dense)) orelse return error.MlxRouterDeclined;
+        defer _ = mlx.mlx_array_free(r32);
+        try testing.expect(mtp_dense_rows.calls[0] > dr0_b);
+        const qmv_b = mtp_qmv.rows_arm_calls[0];
+        const ra32 = (try trunk_moe.moeJoinedRouter(&t, x32, 32, &mw_aff)) orelse return error.MlxAffRouterDeclined;
+        defer _ = mlx.mlx_array_free(ra32);
+        try testing.expect(mtp_qmv.rows_arm_calls[0] > qmv_b);
+        const slots4: [4]mlx.mlx_array = .{ x32, x32, x32, x32 };
+        const w4: [4]c_int = @splat(8);
+        const dr1_b = mtp_dense_rows.calls[1];
+        const sg_b = trunk.mtp_verify_shared_gate_rows_calls;
+        const g32 = (try trunk_moe.moeAddSharedGateRows(&t, x32, x32, &slots4, x32, &w4, &mw_dense)) orelse return error.MlxGateDeclined;
+        defer _ = mlx.mlx_array_free(g32);
+        try testing.expect(mtp_dense_rows.calls[1] > dr1_b);
+        try testing.expect(trunk.mtp_verify_shared_gate_rows_calls > sg_b);
+        try mlx.check(mlx.mlx_array_eval(r32));
+        try mlx.check(mlx.mlx_array_eval(ra32));
+        try mlx.check(mlx.mlx_array_eval(g32));
+
+        // 33, 40, 64 decline on MLX.
+        for ([_]c_int{ 33, 40, 64 }) |rows| {
+            const xr = try test_support.attn256RandBf16Scaled(rng.random(), &.{ 1, rows, k }, 1, ms);
+            defer _ = mlx.mlx_array_free(xr);
+            try testing.expect((try trunk_moe.moeJoinedRouter(&t, xr, @intCast(rows), &mw_dense)) == null);
+            try testing.expect((try trunk_moe.moeJoinedRouter(&t, xr, @intCast(rows), &mw_aff)) == null);
+            var wbuf: [64]c_int = @splat(1);
+            var sbuf: [64]mlx.mlx_array = @splat(xr);
+            try testing.expect((try trunk_moe.moeAddSharedGateRows(&t, xr, xr, sbuf[0..@intCast(rows)], xr, wbuf[0..@intCast(rows)], &mw_dense)) == null);
+        }
+    }
+
+    // 2. Cooler stream widens joined dense/affine8 routers & shared gate to 64 rows (widths 1..9), 0 late pipelines after seal, and declines 65.
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    const was_sealed = mlx.engine.sealed();
+    mlx.engine.seal(false);
+    defer mlx.engine.seal(was_sealed);
+
+    const es = mlx.engine.stream();
+    const scope = mlx.engine.enter(es);
+    defer scope.end();
+
+    var cache = try trunk.KVCache.init(testing.allocator, 0);
+    defer cache.deinit();
+    var t = std.mem.zeroInit(Trunk, .{ .s = es, .allocator = testing.allocator, .cache = cache });
+    const raw = try test_support.attn256RandBf16Scaled(rng.random(), &.{ n_exp, k }, 0.1, es);
+    defer _ = mlx.mlx_array_free(raw);
+    const gate = try test_support.attn256RandBf16Scaled(rng.random(), &.{ 1, k }, 0.1, es);
+    defer _ = mlx.mlx_array_free(gate);
+    var router_w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(router_w);
+    var gate_w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(gate_w);
+    try mlx.check(mlx.mlx_transpose_axes(&router_w, raw, &.{ 1, 0 }, 2, es));
+    try mlx.check(mlx.mlx_transpose_axes(&gate_w, gate, &.{ 1, 0 }, 2, es));
+    try mlx.check(mlx.mlx_array_eval(router_w));
+    try mlx.check(mlx.mlx_array_eval(gate_w));
+    var wh: [n_exp * k / 4]u32 = undefined;
+    for (&wh) |*v| v.* = rng.random().int(u32);
+    const sh: [n_exp * k / gs]u16 = @splat(0x3b80);
+    const bh: [n_exp * k / gs]u16 = @splat(0xbf00);
+    const aw = try mlx.newData(&wh, &.{ n_exp, k / 4 }, .uint32);
+    defer _ = mlx.mlx_array_free(aw);
+    const asc = try mlx.newData(&sh, &.{ n_exp, k / gs }, .bfloat16);
+    defer _ = mlx.mlx_array_free(asc);
+    const abi = try mlx.newData(&bh, &.{ n_exp, k / gs }, .bfloat16);
+    defer _ = mlx.mlx_array_free(abi);
+
+    const mw_dense = std.mem.zeroInit(MoeMlpWeights, .{
+        .router = Linear{ .dense = router_w },
+        .shared_expert_gate = Linear{ .dense = gate_w },
+    });
+    var aff_solved_e: @import("linear.zig").Affine.Solved = .{ .bits = 8, .group = gs, .mode = .affine };
+    const mw_aff = std.mem.zeroInit(MoeMlpWeights, .{
+        .router = Linear{ .affine = .{ .w = aw, .s = asc, .b = abi, .solved = &aff_solved_e } },
+        .shared_expert_gate = Linear{ .dense = gate_w },
+    });
+
+    const calls_saved = trunk.mtp_verify_shared_gate_rows_calls;
+    defer trunk.mtp_verify_shared_gate_rows_calls = calls_saved;
+
+    // Warm once at 4 rows before sealing so affine8 sibling M=2..64 PSOs and dense/gate PSOs compile pre-seal.
+    {
+        const x4 = try test_support.attn256RandBf16Scaled(rng.random(), &.{ 1, 4, k }, 1, es);
+        defer _ = mlx.mlx_array_free(x4);
+        const wr1 = (try trunk_moe.moeJoinedRouter(&t, x4, 4, &mw_dense)) orelse return error.WarmRouterDeclined;
+        defer _ = mlx.mlx_array_free(wr1);
+        const wr2 = (try trunk_moe.moeJoinedRouter(&t, x4, 4, &mw_aff)) orelse return error.WarmAffRouterDeclined;
+        defer _ = mlx.mlx_array_free(wr2);
+        const ws: [2]mlx.mlx_array = .{ x4, x4 };
+        const ww: [2]c_int = .{ 2, 2 };
+        const wg = (try trunk_moe.moeAddSharedGateRows(&t, x4, x4, &ws, x4, &ww, &mw_dense)) orelse return error.WarmGateDeclined;
+        defer _ = mlx.mlx_array_free(wg);
+        try mlx.check(mlx.mlx_array_eval(wr1));
+        try mlx.check(mlx.mlx_array_eval(wr2));
+        try mlx.check(mlx.mlx_array_eval(wg));
+    }
+
+    mlx.engine.seal(true);
+    const late_before = mlx.engine.latePipelines();
+
+    // Cases cover 40 rows (8x5), 63 rows (7x9, pinning width=9), and 64 rows (8x8).
+    const cases = [_]struct { n_slots: usize, width: c_int }{
+        .{ .n_slots = 8, .width = 5 },
+        .{ .n_slots = 7, .width = 9 },
+        .{ .n_slots = 8, .width = 8 },
+    };
+    for (cases) |c| {
+        const rows: c_int = @as(c_int, @intCast(c.n_slots)) * c.width;
+        const x = try test_support.attn256RandBf16Scaled(rng.random(), &.{ 1, rows, k }, 1, es);
+        defer _ = mlx.mlx_array_free(x);
+        var slots: [8]mlx.mlx_array = @splat(.{ .ctx = null });
+        defer for (slots[0..c.n_slots]) |slot| {
+            if (slot.ctx != null) _ = mlx.mlx_array_free(slot);
+        };
+        var widths: [8]c_int = @splat(c.width);
+        for (slots[0..c.n_slots], 0..) |*slot, i| {
+            const start = @as(c_int, @intCast(i)) * c.width;
+            slot.* = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_slice(slot, x, &.{ 0, start, 0 }, 3, &.{ 1, start + c.width, k }, 3, &.{ 1, 1, 1 }, 3, es));
+        }
+
+        const dr0_b = mtp_dense_rows.calls[0];
+        const router_d = (try trunk_moe.moeJoinedRouter(&t, x, @intCast(rows), &mw_dense)) orelse return error.JoinedRouterDeclined;
+        defer _ = mlx.mlx_array_free(router_d);
+        try testing.expect(mtp_dense_rows.calls[0] > dr0_b);
+
+        const qmv_b = mtp_qmv.rows_arm_calls[0];
+        const router_a = (try trunk_moe.moeJoinedRouter(&t, x, @intCast(rows), &mw_aff)) orelse return error.JoinedAffRouterDeclined;
+        defer _ = mlx.mlx_array_free(router_a);
+        try testing.expect(mtp_qmv.rows_arm_calls[0] > qmv_b);
+
+        const dr1_b = mtp_dense_rows.calls[1];
+        const sg_b = trunk.mtp_verify_shared_gate_rows_calls;
+        const tail = (try trunk_moe.moeAddSharedGateRows(&t, x, x, slots[0..c.n_slots], x, widths[0..c.n_slots], &mw_dense)) orelse return error.JoinedGateDeclined;
+        defer _ = mlx.mlx_array_free(tail);
+        try testing.expect(mtp_dense_rows.calls[1] > dr1_b);
+        try testing.expect(trunk.mtp_verify_shared_gate_rows_calls > sg_b);
+
+        try mlx.check(mlx.mlx_array_eval(router_d));
+        try mlx.check(mlx.mlx_array_eval(router_a));
+        try mlx.check(mlx.mlx_array_eval(tail));
+        try testing.expectEqual(late_before, mlx.engine.latePipelines());
+
+        // Compare bit-exact against solo per-slot execution.
+        mlx.engine.seal(false);
+        defer mlx.engine.seal(true);
+        for (slots[0..c.n_slots], 0..) |slot, i| {
+            const solo_rd = try trunk_moe.moeRouterLogits(&t, slot, &mw_dense);
+            defer _ = mlx.mlx_array_free(solo_rd);
+            const solo_ra = try trunk_moe.moeRouterLogits(&t, slot, &mw_aff);
+            defer _ = mlx.mlx_array_free(solo_ra);
+            const solo_g = try trunk_moe.moeAddSharedDown(&t, slot, slot, slot, &mw_dense, null);
+            defer _ = mlx.mlx_array_free(solo_g);
+            try mlx.check(mlx.mlx_array_eval(solo_rd));
+            try mlx.check(mlx.mlx_array_eval(solo_ra));
+            try mlx.check(mlx.mlx_array_eval(solo_g));
+            const r_cnt: usize = @intCast(c.width * n_exp);
+            try testing.expectEqualSlices(u16, mlx.mlx_array_data_bfloat16(solo_rd).?[0..r_cnt], mlx.mlx_array_data_bfloat16(router_d).?[i * r_cnt ..][0..r_cnt]);
+            try testing.expectEqualSlices(u16, mlx.mlx_array_data_bfloat16(solo_ra).?[0..r_cnt], mlx.mlx_array_data_bfloat16(router_a).?[i * r_cnt ..][0..r_cnt]);
+            const g_cnt: usize = @intCast(c.width * k);
+            try testing.expectEqualSlices(u16, mlx.mlx_array_data_bfloat16(solo_g).?[0..g_cnt], mlx.mlx_array_data_bfloat16(tail).?[i * g_cnt ..][0..g_cnt]);
+        }
+    }
+
+    // 65 rows declines on Cooler for dense router, affine8 router, and shared gate.
+    mlx.engine.seal(false);
+    const x65 = try test_support.attn256RandBf16Scaled(rng.random(), &.{ 1, 65, k }, 1, es);
+    defer _ = mlx.mlx_array_free(x65);
+    try testing.expect((try trunk_moe.moeJoinedRouter(&t, x65, 65, &mw_dense)) == null);
+    try testing.expect((try trunk_moe.moeJoinedRouter(&t, x65, 65, &mw_aff)) == null);
+    var s65: [65]mlx.mlx_array = @splat(x65);
+    const w65: [65]c_int = @splat(1);
+    try testing.expect((try trunk_moe.moeAddSharedGateRows(&t, x65, x65, &s65, x65, &w65, &mw_dense)) == null);
 }
 
 test "trunk_kernels.computeYarnFreqs matches HF _compute_yarn_parameters (full-attn rope)" {
