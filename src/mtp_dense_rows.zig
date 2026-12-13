@@ -185,7 +185,7 @@ const CfgEntry = struct {
 };
 
 var kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
-var cfg_cache: [128]CfgEntry = undefined;
+var cfg_cache: [256]CfgEntry = undefined;
 var cfg_count: usize = 0;
 pub var calls: [2]usize = .{ 0, 0 };
 var logged: [2]bool = .{ false, false };
@@ -231,7 +231,7 @@ pub fn matmul(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array) !?mlx.mlx_a
     const strides = mlx.mlx_array_strides(w);
     if (strides[0] != 1 or strides[1] != @as(usize, @intCast(k))) return null;
     const rows = mlx.mlx_array_size(x) / @as(usize, @intCast(k));
-    if (rows < 1 or rows > 32) return null;
+    if (rows < 1 or rows > 64) return null;
     const which: usize = if (is_router) 0 else 1;
     if (kernels[which] == null) {
         const names = [_][*:0]const u8{ "x", "w" };
@@ -308,7 +308,8 @@ test "dense rows, serial decode included, preserve MLX's bits on the transposed 
         try mlx.check(mlx.mlx_array_eval(w));
         try std.testing.expectEqual(@as(usize, 1), mlx.mlx_array_strides(w)[0]);
         try std.testing.expectEqual(@as(usize, @intCast(k)), mlx.mlx_array_strides(w)[1]);
-        for ([_]c_int{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 32 }) |rows| {
+        for ([_]c_int{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 32, 33, 48, 64 }) |rows| {
+            if (rows > 32 and k != 2560) continue;
             const xh = try a.alloc(u16, @intCast(rows * k));
             defer a.free(xh);
             for (xh, 0..) |*v, i| {

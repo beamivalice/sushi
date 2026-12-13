@@ -244,7 +244,7 @@ var engaged = false;
 /// `side`: an entry's scalars belong to the side that made them (1 the engine's, 0 MLX's).
 const Key = struct { dims: [8]c_int = @splat(0), ndim: usize, n: c_int, gs: c_int, side: u1 };
 const Entry = struct { key: Key, arm: Arm, cfg: mlx.mlx_fast_metal_kernel_config, k: c_int, tick: u64 };
-var entries: [128]Entry = undefined;
+var entries: [256]Entry = undefined;
 var count: usize = 0;
 var tick: u64 = 0;
 
@@ -319,7 +319,98 @@ fn store(key: Key, arm: Arm, cfg: mlx.mlx_fast_metal_kernel_config, k: c_int) *c
     return &entries[slot];
 }
 
-// Every admitted affine8 geometry uses M=1 arithmetic for each of at most 32 rows.
+const WarmedTileKey = struct {
+    gs: c_int = 0,
+    fast: bool = false,
+    rps: c_int = 0,
+    sentinel_hash: [160]u8 = @splat(0),
+    sentinel_len: usize = 0,
+};
+var warmed_tile_keys: [8]WarmedTileKey = @splat(.{});
+var warmed_tile_count: usize = 0;
+
+/// Pre-warms sibling `M = 2..64` Cooler PSOs for `(gs, fast, rps)` on the `.tile` arm while
+/// unsealed so any runtime width in `2..64` (e.g. a 40-token prompt or 33..64-row verify batch)
+/// hits `stock.pipelines` with zero late Metal compilations after `core.seal()`.
+fn warmTileSiblingCoolerPsos(gs: c_int, fast: bool, rps: c_int) void {
+    const core = @import("tensor/core.zig");
+    const stock = @import("tensor/stock.zig");
+    const catalog = @import("metallib_catalog.zig");
+    const metal = @import("metal.zig");
+    if (core.sealed or core.dryNoPipeline()) return;
+    if (stock.noting == null) {
+        for (warmed_tile_keys[0..warmed_tile_count]) |*entry| {
+            if (entry.gs == gs and entry.fast == fast and entry.rps == rps) {
+                if (entry.sentinel_len > 0 and stock.has(entry.sentinel_hash[0..entry.sentinel_len])) return;
+                break;
+            }
+        }
+    }
+    const tile_in = [_]catalog.RuntimeInput{
+        .{ .name = "x", .dtype = .bfloat16 },
+        .{ .name = "w", .dtype = .uint32 },
+        .{ .name = "sc", .dtype = .bfloat16 },
+        .{ .name = "bi", .dtype = .bfloat16 },
+        .{ .name = "K_size", .dtype = .int32, .scalar = true },
+        .{ .name = "N_size", .dtype = .int32, .scalar = true },
+    };
+    const tile_out = [_]catalog.Dtype{.bfloat16};
+    const fast_i: c_int = @intFromBool(fast);
+    var all_ok = true;
+    var sentinel_buf: [160]u8 = @splat(0);
+    var sentinel_len: usize = 0;
+    var m_sib: c_int = 2;
+    while (m_sib <= 64) : (m_sib += 1) {
+        const tiles = @divTrunc(m_sib + 3, 4);
+        const nv = @divTrunc(m_sib + tiles - 1, tiles);
+        const targs = [_]catalog.RuntimeTarg{
+            .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+            .{ .name = "M", .value = .{ .int = m_sib } },
+            .{ .name = "GS", .value = .{ .int = gs } },
+            .{ .name = "NV", .value = .{ .int = nv } },
+            .{ .name = "FAST", .value = .{ .int = fast_i } },
+            .{ .name = "RPS", .value = .{ .int = rps } },
+        };
+        var res: catalog.Resolved = .{};
+        if (!catalog.resolve("mtp_serial_qmv8_rows", &tile_in, &tile_out, &targs, &res)) {
+            all_ok = false;
+            continue;
+        }
+        var flags: [catalog.max_fc_bools]metal.Flag = undefined;
+        for (res.flagSlice(), 0..) |f, i| flags[i] = .{ .index = f.index, .value = f.value };
+        var ints: [catalog.max_fc_ints]metal.IntConstant = undefined;
+        for (res.intSlice(), 0..) |ci, i| ints[i] = .{ .index = ci.index, .value = ci.value };
+        if (stock.kernelConstantsMade(res.fnName(), res.hashKey(), flags[0..res.n_flags], ints[0..res.n_ints])) |_| {
+            if (m_sib == 64 and res.hashKey().len <= sentinel_buf.len) {
+                sentinel_len = res.hashKey().len;
+                @memcpy(sentinel_buf[0..sentinel_len], res.hashKey());
+            }
+        } else |_| {
+            all_ok = false;
+        }
+    }
+    if (stock.noting == null and all_ok and sentinel_len > 0) {
+        for (warmed_tile_keys[0..warmed_tile_count]) |*entry| {
+            if (entry.gs == gs and entry.fast == fast and entry.rps == rps) {
+                entry.sentinel_hash = sentinel_buf;
+                entry.sentinel_len = sentinel_len;
+                return;
+            }
+        }
+        if (warmed_tile_count < warmed_tile_keys.len) {
+            warmed_tile_keys[warmed_tile_count] = .{
+                .gs = gs,
+                .fast = fast,
+                .rps = rps,
+                .sentinel_hash = sentinel_buf,
+                .sentinel_len = sentinel_len,
+            };
+            warmed_tile_count += 1;
+        }
+    }
+}
+
+// Every admitted affine8 geometry uses M=1 arithmetic for each of at most 64 rows.
 // Shapes outside the shared tile use separate M=1 calls, never a width-dependent qmm.
 pub fn matmul(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array) !?mlx.mlx_array {
     if (x.ctx == null or w.ctx == null or sc.ctx == null or bi.ctx == null) return null;
@@ -333,7 +424,7 @@ pub fn matmul(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx
     const geom = kv_quant_config.affineGeomFromShapes(@intCast(ws[1]), @intCast(ss[1]), @intCast(k)) orelse return null;
     if (geom.bits != 8 or ss[0] != n or !std.mem.eql(c_int, ss, mlx.getShape(bi))) return null;
     const rows = mlx.mlx_array_size(x) / @as(usize, @intCast(k));
-    if (rows < 2 or rows > 32) return null;
+    if (rows < 2 or rows > 64) return null;
     const gs: c_int = @intCast(geom.group_size);
     if (!mlx.streamIsGpu(s) or k < 256 or @mod(n, 8) != 0 or
         mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(sc) != .bfloat16 or mlx.mlx_array_dtype(bi) != .bfloat16)
@@ -354,6 +445,10 @@ pub fn matmul(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx
         @import("log.zig").info("[mtp-qmv] row-identical affine8 projections engaged\n", .{});
     }
     const cfg = try configuration(s, xs, n, k, @intCast(rows), gs);
+    if (mlx.engine.isStream(s)) {
+        const fast = @mod(k, 256) == 0;
+        warmTileSiblingCoolerPsos(gs, fast, if (fast) 2 else 4);
+    }
     rows_arm_calls[@intFromEnum(cfg.arm)] +%= 1;
     const k_size = try side_cache.int(cfg.key.side, cfg.k);
     const n_size = try side_cache.int(cfg.key.side, cfg.key.n);
@@ -393,7 +488,7 @@ pub fn denseMatmul(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array) !?mlx.
     const rows = mlx.mlx_array_size(x) / @as(usize, @intCast(ws[0]));
     // Verify/multi-row launches share each weight load across rows bit-exact to 1-row MLX gemv;
     // single-row forwards stay on MLX's native gemv/dot_product.
-    if (rows < 2 or rows > 32) return null;
+    if (rows < 2 or rows > (if (mlx.engine.isStream(s)) @as(usize, 64) else @as(usize, 32))) return null;
     if (try f32GemvRows(s, x, w)) |out| return out;
     if (dense_rows.enabled()) {
         if (try dense_rows.matmul(s, x, w)) |out| return out;
@@ -539,7 +634,7 @@ fn serialRows(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx
     var flat = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(flat);
     try mlx.check(mlx.mlx_reshape(&flat, x, &.{ rows, k }, 2, s));
-    var parts: [32]mlx.mlx_array = @splat(.{ .ctx = null });
+    var parts: [64]mlx.mlx_array = @splat(.{ .ctx = null });
     defer for (parts) |part| {
         if (part.ctx != null) _ = mlx.mlx_array_free(part);
     };
@@ -645,7 +740,10 @@ fn testSharedRows(gs: c_int) !void {
         defer _ = mlx.mlx_array_free(sc);
         const bi = try mlx.newData(bh.ptr, &[_]c_int{ n, @divExact(k, gs) }, .bfloat16);
         defer _ = mlx.mlx_array_free(bi);
-        for (2..10) |rows| {
+        for ([_]usize{ 2, 3, 4, 5, 6, 7, 8, 9, 33, 48, 64 }) |rows| {
+            // Cover FAST=1 (n=48), FAST=0 RPS=4 (k=640, n=512), and serialRows (n=7) above 9 rows
+            // without repeating every large projection.
+            if (rows > 9 and n != 48 and n != 7 and !(n == 512 and k == 640)) continue;
             const xh = try a.alloc(u16, rows * @as(usize, @intCast(k)));
             defer a.free(xh);
             for (xh) |*v| v.* = @truncate(@as(u32, @bitCast((rng.float(f32) - 0.5) * 0.4)) >> 16);
@@ -793,4 +891,141 @@ test "denseMatmul declines rows==1 to native gemv/dot_product and serves multi-r
     defer _ = mlx.mlx_array_free(out);
     try std.testing.expectEqual(@as(c_int, 3), mlx.getShape(out)[1]);
     try std.testing.expectEqual(n, mlx.getShape(out)[2]);
+
+    // Legacy MLX stream preserves its 32-row ceiling (33, 48, 64 decline to null).
+    for ([_]usize{ 33, 48, 64 }) |rows| {
+        const xbh = try a.alloc(u16, rows * @as(usize, @intCast(k)));
+        defer a.free(xbh);
+        @memset(xbh, 0x3c00);
+        const xb = mlx.mlx_array_new_data(xbh.ptr, &.{ 1, @intCast(rows), k }, 3, .bfloat16);
+        defer _ = mlx.mlx_array_free(xb);
+        try std.testing.expect((try denseMatmul(s, xb, w)) == null);
+    }
+
+    // Cooler stream accepts 33, 48, 64 (hitting mtp_dense_rows) and declines 65.
+    const test_support = @import("test_support.zig");
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    const es = mlx.engine.stream();
+    const scope = mlx.engine.enter(es);
+    defer scope.end();
+    const raw_e = try mlx.newData(wh.ptr, &.{ n, k }, .bfloat16);
+    defer _ = mlx.mlx_array_free(raw_e);
+    var we = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(we);
+    try mlx.check(mlx.mlx_transpose_axes(&we, raw_e, &.{ 1, 0 }, 2, es));
+    try mlx.check(mlx.mlx_array_eval(we));
+
+    for ([_]usize{ 33, 48, 64 }) |rows| {
+        const xbh = try a.alloc(u16, rows * @as(usize, @intCast(k)));
+        defer a.free(xbh);
+        @memset(xbh, 0x3c00);
+        const xb = try mlx.newData(xbh.ptr, &.{ 1, @intCast(rows), k }, .bfloat16);
+        defer _ = mlx.mlx_array_free(xb);
+        const before = dense_rows.calls[0];
+        const y = (try denseMatmul(es, xb, we)) orelse return error.DenseMatmulDeclined;
+        defer _ = mlx.mlx_array_free(y);
+        try std.testing.expect(dense_rows.calls[0] > before);
+        try std.testing.expectEqual(@as(c_int, @intCast(rows)), mlx.getShape(y)[1]);
+    }
+    const x65h = try a.alloc(u16, 65 * @as(usize, @intCast(k)));
+    defer a.free(x65h);
+    @memset(x65h, 0x3c00);
+    const x65 = try mlx.newData(x65h.ptr, &.{ 1, 65, k }, .bfloat16);
+    defer _ = mlx.mlx_array_free(x65);
+    try std.testing.expect((try denseMatmul(es, x65, we)) == null);
+}
+
+test "Cooler affine8 tile pre-warms sibling M=2..64 PSOs before seal (zero late pipelines)" {
+    try mlx.requireGpu();
+    const test_support = @import("test_support.zig");
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    const was_sealed = mlx.engine.sealed();
+    mlx.engine.seal(false);
+    defer mlx.engine.seal(was_sealed);
+
+    const es = mlx.engine.stream();
+    const scope = mlx.engine.enter(es);
+    defer scope.end();
+
+    const stock = @import("tensor/stock.zig");
+    const catalog = @import("metallib_catalog.zig");
+    const tile_in = [_]catalog.RuntimeInput{
+        .{ .name = "x", .dtype = .bfloat16 },
+        .{ .name = "w", .dtype = .uint32 },
+        .{ .name = "sc", .dtype = .bfloat16 },
+        .{ .name = "bi", .dtype = .bfloat16 },
+        .{ .name = "K_size", .dtype = .int32, .scalar = true },
+        .{ .name = "N_size", .dtype = .int32, .scalar = true },
+    };
+    const tile_out = [_]catalog.Dtype{.bfloat16};
+    const cases = [_]struct { k: c_int, fast: c_int, rps: c_int }{
+        .{ .k = 512, .fast = 1, .rps = 2 },
+        .{ .k = 640, .fast = 0, .rps = 4 },
+    };
+    const n: c_int = 48;
+    const gs: c_int = 64;
+    var prng = std.Random.DefaultPrng.init(0x5ea1ed64);
+    const rng = prng.random();
+    const alloc = std.testing.allocator;
+
+    for (cases) |c| {
+        mlx.engine.seal(false);
+        // Forget target PSOs (including M=64 sentinel) so order-independence and memo self-healing are both pinned.
+        for ([_]c_int{ 33, 39, 48, 64 }) |m_drop| {
+            const tiles = @divTrunc(m_drop + 3, 4);
+            const nv = @divTrunc(m_drop + tiles - 1, tiles);
+            const targs = [_]catalog.RuntimeTarg{
+                .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+                .{ .name = "M", .value = .{ .int = m_drop } },
+                .{ .name = "GS", .value = .{ .int = gs } },
+                .{ .name = "NV", .value = .{ .int = nv } },
+                .{ .name = "FAST", .value = .{ .int = c.fast } },
+                .{ .name = "RPS", .value = .{ .int = c.rps } },
+            };
+            var res: catalog.Resolved = .{};
+            if (catalog.resolve("mtp_serial_qmv8_rows", &tile_in, &tile_out, &targs, &res)) {
+                stock.forget(res.hashKey());
+            }
+        }
+        const wh = try alloc.alloc(u32, @intCast(n * @divExact(c.k, 4)));
+        defer alloc.free(wh);
+        for (wh) |*v| v.* = rng.int(u32);
+        const sh = try alloc.alloc(u16, @intCast(n * @divExact(c.k, gs)));
+        defer alloc.free(sh);
+        @memset(sh, 0x3b80);
+        const bh = try alloc.alloc(u16, @intCast(n * @divExact(c.k, gs)));
+        defer alloc.free(bh);
+        @memset(bh, 0xbf00);
+        const w = try mlx.newData(wh.ptr, &.{ n, @divExact(c.k, 4) }, .uint32);
+        defer _ = mlx.mlx_array_free(w);
+        const sc = try mlx.newData(sh.ptr, &.{ n, @divExact(c.k, gs) }, .bfloat16);
+        defer _ = mlx.mlx_array_free(sc);
+        const bi = try mlx.newData(bh.ptr, &.{ n, @divExact(c.k, gs) }, .bfloat16);
+        defer _ = mlx.mlx_array_free(bi);
+        const xh = try alloc.alloc(u16, @intCast(64 * c.k));
+        defer alloc.free(xh);
+        for (xh) |*v| v.* = @truncate(@as(u32, @bitCast((rng.float(f32) - 0.5) * 0.4)) >> 16);
+
+        // Warm once at M=4 while unsealed; sibling M=2..64 tile PSOs must warm automatically.
+        const x4 = try mlx.newData(xh[0..@intCast(4 * c.k)].ptr, &.{ 4, c.k }, .bfloat16);
+        defer _ = mlx.mlx_array_free(x4);
+        const y4 = (try matmul(es, x4, w, sc, bi)) orelse return error.KernelDeclined;
+        defer _ = mlx.mlx_array_free(y4);
+        try mlx.check(mlx.mlx_array_eval(y4));
+
+        mlx.engine.seal(true);
+        const late_before = mlx.engine.latePipelines();
+        for ([_]usize{ 33, 39, 48, 64 }) |rows| {
+            const xr = try mlx.newData(xh[0 .. rows * @as(usize, @intCast(c.k))].ptr, &.{ @intCast(rows), c.k }, .bfloat16);
+            defer _ = mlx.mlx_array_free(xr);
+            const yr = (try matmul(es, xr, w, sc, bi)) orelse return error.KernelDeclined;
+            defer _ = mlx.mlx_array_free(yr);
+            try mlx.check(mlx.mlx_array_eval(yr));
+        }
+        try std.testing.expectEqual(late_before, mlx.engine.latePipelines());
+    }
 }
