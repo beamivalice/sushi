@@ -104,7 +104,7 @@ pub fn extendRows(m: *Model, segs: []const Seg) !A {
     var joined = try Shared.init(gpa, 1);
     defer joined.deinit(gpa);
     prefetchJoinedEngram(m, passes, &rows, total_rows);
-    try runLayersRows(m, passes, segs, &joined, &rows, total_rows);
+    try runLayersRows(m, passes, segs, &joined, &rows, total_rows, 0);
     // One vocabulary projection and one wait for every joined row; a tap, trace or profile keeps each pass's own head.
     if (m.head.stq != null and m.tap == null and m.trace == null and m.profile == null and w_mod.width_probe == null) {
         if (rows.spec_ring.len > 1) try drainSpecRingRowsTo(m, passes, &joined, &rows, total_rows, 1);
@@ -248,7 +248,9 @@ const JoinedSpecRing = moe_mod.SpecRing(JoinedSpecEntry);
 
 /// A joined forward's rows between layers: every request's rows in one array, split per request (`Pass.x`, `Pass.cpre`)
 /// only before a layer that takes a request's own input and after the last.
-const JoinedRows = struct {
+pub const JoinedRows = struct {
+    /// Optional wide block over the same per-request attention segments and loop visits.
+    wide_block: ?*const fn (*Scope, *const Model, usize, A, A, *Shared, []const AttnSeg) anyerror!dsv41_model.Pair = null,
     x: A = none,
     pre: A = none,
     spec_ring: JoinedSpecRing = .{},
@@ -267,7 +269,7 @@ const JoinedRows = struct {
         self.pre = none;
     }
 
-    fn deinit(self: *JoinedRows) void {
+    pub fn deinit(self: *JoinedRows) void {
         self.deinitArrays();
         self.spec_ring.deinit();
         if (self.engram_pf) |pf| pf.finish();
@@ -279,7 +281,7 @@ const JoinedRows = struct {
     }
 
     /// Each request's rows back into its pass, owned there.
-    fn split(self: *JoinedRows, m: *Model, ps: []Pass) !void {
+    pub fn split(self: *JoinedRows, m: *Model, ps: []Pass) !void {
         var sc = m.scope();
         defer sc.deinit();
         var row: usize = 0;
@@ -647,10 +649,10 @@ pub fn applyLoopCdRows(
 
 /// Runs all backbone layers for a joined multi-request pass, executing the Cooler-native loop core
 /// (`entryApply`, per-pass `swapPassRings`, core/coda LoRAs, and per-row masked `loopCdHidden`) when `m.loop != null`.
-fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, rows: *JoinedRows, total_rows: usize) !void {
+pub fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, rows: *JoinedRows, total_rows: usize, first_layer: usize) !void {
     const lp_active = if (m.loop) |lp| (if (lp.depth > 1 or lp.meta.control) lp else null) else null;
     const lp = lp_active orelse {
-        for (0..m.cfg.layers) |li| try passLayerRows(m, ps, joined, li, rows, total_rows);
+        for (first_layer..m.cfg.layers) |li| try passLayerRows(m, ps, joined, li, rows, total_rows);
         try drainSpecRingRowsTo(m, ps, joined, rows, total_rows, 1);
         return;
     };
@@ -665,7 +667,7 @@ fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, rows
     dsv41_model.restoreLoopStock(m, lp);
     rows.loop_q = 0;
     m.loop_pass = 0;
-    for (0..cs) |li| try passLayerRows(m, ps, joined, li, rows, total_rows);
+    for (first_layer..cs) |li| try passLayerRows(m, ps, joined, li, rows, total_rows);
 
     const cd_mask = classifyLoopCd(segs, lp.cd_omega);
     const cd_at: ?usize = if (cd_mask.any) loop_mod.cdRefPass(lp.cd_omega, lp.cd_ref, lp.depth) else null;
@@ -869,7 +871,7 @@ pub fn canNextSpecRows(m: *const Model, total_rows: usize, li: usize) bool {
 /// Layer `li` of a joined forward with overlapped route speculation (`passLayer` over all joined requests): queues
 /// layer `li` into `rows.spec_ring` up to `SpecGate.targetDepth()` layers deep, rolling back all newer layers in
 /// reverse LIFO order on miss.
-fn passLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *JoinedRows, total_rows: usize) !void {
+pub fn passLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *JoinedRows, total_rows: usize) !void {
     return passLayerRowsWithAnchor(m, ps, joined, li, rows, total_rows, null);
 }
 
@@ -1089,7 +1091,10 @@ fn buildLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *Join
         try captureJoinedTargets(&sc, m, ps, segs, li, x, &ev);
     }
     const dst_x: ?A = if (dim(x, 0) <= JOINED_NARROW_ROWS) if (m.activePassFixed()) |pf| pf.x[rows.x_turn ^ 1] else null else null;
-    const out = try dsv41_model.blockInto(&sc, m, ps[0].st, li, x, pre, 0, joined, SPAN, null, segs, dst_x);
+    const out = if (rows.wide_block) |block|
+        try block(&sc, m, li, x, pre, joined, segs)
+    else
+        try dsv41_model.blockInto(&sc, m, ps[0].st, li, x, pre, 0, joined, SPAN, null, segs, dst_x);
     var new_unres = joined.spec;
     joined.spec = null;
     errdefer if (new_unres) |*u| u.deinit();

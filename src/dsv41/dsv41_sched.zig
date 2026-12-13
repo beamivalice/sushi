@@ -111,6 +111,27 @@ pub fn modelBatches(xfm: *const Trunk) bool {
     return m.serves_rows;
 }
 
+const packed_prefill = @import("dsv41_packed_prefill.zig");
+
+pub const packedMaxTokens = packed_prefill.packedMaxTokens;
+pub const forwardPrefillRows = packed_prefill.forwardPrefillRows;
+
+pub fn packedPrefillEligible(slot: *const Slot) bool {
+    const xfm = arch_handle.trunk(slot.model.handle orelse return false);
+    if (!packed_prefill.supported(xfm)) return false;
+    if (slot.cancelled.load(.acquire) or slot.cached_tokens != 0 or slot.cache.step != 0) return false;
+    if (slot.vision_embeddings != null or slot.deferred_media != null or slot.media_start != null or
+        slot.media_chain.len != 0 or slot.mrope.pos != null or slot.top_logprobs != null or
+        slot.dflash != null) return false;
+    // DSpark consumes the request's target rings, never an MTP hidden capture.
+    if (slot.enable_mtp) if (slot.mtp) |head| if (!head.usesDrafterRounds()) return false;
+    if (slot.prefillDriver()) |sp| if (sp.lookup != null or sp.job != null or sp.hot_matched != 0) return false;
+    const req = &(slot.request orelse return false);
+    if (req.member != .dsv41 or req.member.dsv41.ablation != null) return false;
+    const limit = @min(packedMaxTokens(xfm), @import("../prefill_job.zig").PACKED_GROUP_MAX_TAIL);
+    return slot.full_prompt.len > 0 and slot.full_prompt.len <= limit;
+}
+
 /// Each row's attention reads its own request's state: nothing pads.
 pub fn padsBatch(config: *const ModelConfig) bool {
     return joinedRows(config) <= 1;
@@ -3347,4 +3368,89 @@ test "dsv41_sched cost_model bounded narrow verify spike and stale plain recover
     try std.testing.expectEqual(@as(f64, 2.75), cost.row_ms);
     for (0..32) |_| cost.observePlainWithFillOptDrift(4, 34, null, false);
     try std.testing.expect(cost.row_ms < 2.1 and cost.row_ms >= 2);
+}
+
+test "dsv41 packed prefill admits cold text with or without LoopCD and respects the billed width" {
+    const testing = std.testing;
+    var xfm = testTrunk("deepseek_v41");
+    var lm: model_registry.LoadedModel = undefined;
+    var slot = sched.testSlot(&xfm, &lm, .{ .model_type = "deepseek_v41", .static_prefill_chunk = 8192 });
+    xfm.expert_stream = null;
+    const m = try testing.allocator.create(dsv41_model.Model);
+    defer testing.allocator.destroy(m);
+    m.serves_rows = true;
+    m.on_engine = true;
+    m.experts = .{ .resident = &.{} };
+    m.tap = null;
+    m.trace = null;
+    m.profile = null;
+    m.head_plan = null;
+    m.loop = null;
+    var plans: dsv41_plan.Plans = .{ .gpa = testing.allocator, .reach = 8192, .region_rows = 8192 };
+    m.plans = &plans;
+    xfm.arch_state.dsv41.model = m;
+    slot.request = sched.NativeRequest.of(.dsv41, .{});
+    var ids: [@import("../prefill_job.zig").PACKED_GROUP_MAX_TAIL + 1]u32 = undefined;
+    slot.full_prompt = ids[0..294];
+    try testing.expect(sched.packedPrefillEligible(&slot));
+    try testing.expectEqual(4096, sched.packedMaxTokens(&xfm));
+    var lp: dsv41_model.Loop = undefined;
+    lp.depth = 3;
+    lp.cd_omega = 0.15;
+    lp.cd_ref = .prev;
+    lp.early_exit_cos = 0;
+    m.loop = &lp;
+    slot.enable_mtp = true;
+    slot.mtp = @import("../arch/drafter.zig").Drafter.of("dsv41", &xfm);
+    try testing.expect(sched.packedPrefillEligible(&slot));
+    lp.early_exit_cos = 0.9;
+    try testing.expect(!sched.packedPrefillEligible(&slot));
+    lp.early_exit_cos = 0;
+    slot.request.?.member.dsv41.ablation = .{ .direction = &.{}, .strength = 1, .profile_idx = 0, .hash = 0 };
+    try testing.expect(!sched.packedPrefillEligible(&slot));
+    slot.request.?.member.dsv41.ablation = null;
+    slot.top_logprobs = 1;
+    try testing.expect(!sched.packedPrefillEligible(&slot));
+    slot.top_logprobs = null;
+    slot.full_prompt = ids[0 .. ids.len - 1];
+    try testing.expect(sched.packedPrefillEligible(&slot));
+    slot.full_prompt = &ids;
+    try testing.expect(!sched.packedPrefillEligible(&slot));
+    slot.full_prompt = ids[0..0];
+    try testing.expect(!sched.packedPrefillEligible(&slot));
+    slot.full_prompt = ids[0..294];
+    slot.cached_tokens = 1;
+    try testing.expect(!sched.packedPrefillEligible(&slot));
+    slot.cached_tokens = 0;
+    slot.media_start = 0;
+    try testing.expect(!sched.packedPrefillEligible(&slot));
+    slot.media_start = null;
+    slot.cancelled.store(true, .release);
+    try testing.expect(!sched.packedPrefillEligible(&slot));
+    slot.cancelled.store(false, .release);
+    m.serves_rows = false;
+    try testing.expect(!sched.packedPrefillEligible(&slot));
+    m.serves_rows = true;
+    m.on_engine = false;
+    try testing.expect(!sched.packedPrefillEligible(&slot));
+    m.on_engine = true;
+    plans.region_rows = 3072;
+    try testing.expectEqual(3072, sched.packedMaxTokens(&xfm));
+    xfm.config.static_prefill_chunk = 256;
+    try testing.expectEqual(256, sched.packedMaxTokens(&xfm));
+    try testing.expect(!sched.packedPrefillEligible(&slot));
+    xfm.config.static_prefill_chunk = 0;
+    try testing.expectEqual(0, sched.packedMaxTokens(&xfm));
+}
+
+test "dsv41 packed offsets gather the final decoder rows after independent CED cuts" {
+    var layout: packed_prefill.Layout = .{};
+    for ([_]usize{ 294, 128, 27, 129 }, 0..) |len, i| layout.append(i, len, 128);
+    try std.testing.expectEqual(578, layout.total);
+    try std.testing.expectEqual(411, layout.kept);
+    try std.testing.expectEqualSlices(i32, &.{ 127, 255, 282, 410 }, layout.last[0..4]);
+    layout = .{};
+    for (0..8) |i| layout.append(i, 294, null);
+    try std.testing.expectEqual(2352, layout.kept);
+    try std.testing.expectEqual(2351, layout.last[7]);
 }
