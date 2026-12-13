@@ -2549,7 +2549,9 @@ test "hy4 rows: projectRows over N rows at distinct positions gives each row its
     }
     for (0..@as(usize, @intCast(n))) |i| {
         const ri: c_int = @intCast(i);
-        const one = try fwd.projectAsQ(&o, try o.contiguous(try o.slice(x, 0, ri, ri + 1)), attn, g, positions[i], .bfloat16, .float32);
+        var solo: Ops = .{ .s = es };
+        defer solo.deinit();
+        const one = try fwd.projectAsQ(&solo, try solo.contiguous(try solo.slice(x, 0, ri, ri + 1)), attn, g, positions[i], .bfloat16, .float32);
         want[i] = .{
             try copyF32Bytes(a, one.q),
             try copyF32Bytes(a, one.c),
@@ -2561,7 +2563,7 @@ test "hy4 rows: projectRows over N rows at distinct positions gives each row its
     }
     // Past ROWS_NAX_BF16_MAX (16), default STQ projections route through INT8 `projectRowsI8` and BF16 `kv_a`
     // falls through from 16-row `hy4_gemv` to BF16 NAX `mm` (1 ULP difference). Verify 1..16 bit-for-bit against
-    // solo, and full 32-row `projectRows` within 1e-3 relRms under `exact_row32`.
+    // solo, and full-width `projectRows` within 1e-3 relRms under `exact_row32`.
     const exact_n: c_int = @min(n, @import("sushi_exl3").project_rows.exactRowsMax());
     {
         const x_ex = try o.contiguous(try o.slice(x, 0, 0, exact_n));
@@ -2671,13 +2673,15 @@ test "hy4 rows: a joined W_o and post_proj_norm over 2 to 8 gated rows gives eac
         defer for (want_x[0..made]) |s| a.free(s);
         for (0..n) |i| {
             const ri: c_int = @intCast(i);
-            const y = try fwd.outputWhole(&o, try o.slice(gated, 0, ri, ri + 1), attn, g, null);
+            var solo: Ops = .{ .s = es };
+            defer solo.deinit();
+            const y = try fwd.outputWhole(&solo, try solo.slice(gated, 0, ri, ri + 1), attn, g, null);
             try mlx.check(mlx.mlx_array_eval(y));
             var left: fwd.OLeft = .normed;
-            const one = try fwd.outputWhole(&o, try o.slice(gated, 0, ri, ri + 1), attn, g, &left);
+            const one = try fwd.outputWhole(&solo, try solo.slice(gated, 0, ri, ri + 1), attn, g, &left);
             try testing.expect(left == .rows);
             want_y[i] = try copyF32Bytes(a, y);
-            const em = try fwd.expandWhole(&o, try o.slice(h, 0, ri, ri + 1), try o.slice(post, 0, ri, ri + 1), one, left, attn, g.eps, mix, hc, c.hc_magnitude, c.hc_eps, c.eps, m.layers[l].post_norm);
+            const em = try fwd.expandWhole(&solo, try solo.slice(h, 0, ri, ri + 1), try solo.slice(post, 0, ri, ri + 1), one, left, attn, g.eps, mix, hc, c.hc_magnitude, c.hc_eps, c.eps, m.layers[l].post_norm);
             want_m[i] = try copyF32Bytes(a, em.m);
             want_post[i] = try copyF32Bytes(a, em.mixed.post);
             want_x[i] = try copyF32Bytes(a, em.mixed.x);
@@ -2795,8 +2799,10 @@ test "hy4 rows: a joined iHC write-back and mix over 2 to 8 rows gives each row 
             defer for (want_x[0..made]) |s| a.free(s);
             for (0..n) |i| {
                 const ri: c_int = @intCast(i);
-                const one = try ihcInput(&o, arm, y, gated, attn, ri);
-                const em = try fwd.expandWhole(&o, try o.slice(h, 0, ri, ri + 1), try o.slice(post, 0, ri, ri + 1), one.y, one.left, attn, m.layers[l].geometry.eps, mix, hc, c.hc_magnitude, c.hc_eps, c.eps, attn.post_norm);
+                var solo: Ops = .{ .s = es };
+                defer solo.deinit();
+                const one = try ihcInput(&solo, arm, y, gated, attn, ri);
+                const em = try fwd.expandWhole(&solo, try solo.slice(h, 0, ri, ri + 1), try solo.slice(post, 0, ri, ri + 1), one.y, one.left, attn, m.layers[l].geometry.eps, mix, hc, c.hc_magnitude, c.hc_eps, c.eps, attn.post_norm);
                 want_m[i] = try copyF32Bytes(a, em.m);
                 want_post[i] = try copyF32Bytes(a, em.mixed.post);
                 want_x[i] = try copyF32Bytes(a, em.mixed.x);
@@ -3104,11 +3110,12 @@ test "hy4 rows: a joined tick of rows all past the window runs its sliding layer
     const positions = [_]usize{ 9, 10, 13, 17, 20, 25, 31, 40 };
     // Dispatches of the whole tick on the tiny's 3 sliding layers, grouped and one row at a time:
     // on SIMD `rows == 1` (`tgrp = 1 <= 4`), `tryCountedBf16` eliminates 13 `rows_finish` dispatches (`251 -> 238`);
-    // at `rows == 4, 8` SIMD lacks NAX shared-MoE fold (+40 dispatches on both grouped and per-row, same 42/114 savings).
+    // at `rows == 4, 8` SIMD lacks NAX shared-MoE fold (+40 dispatches on both grouped and per-row, same savings).
+    // Rejoining adjacent slices of each grouped latent is a view, saving one launch per sliding layer.
     const counts: [3][3]u64 = if (@import("sushi_exl3").kernels.gemmNaxOn())
-        .{ .{ 1, 251, 251 }, .{ 4, 407, 449 }, .{ 8, 634, 748 } }
+        .{ .{ 1, 251, 251 }, .{ 4, 404, 449 }, .{ 8, 631, 748 } }
     else
-        .{ .{ 1, 238, 238 }, .{ 4, 447, 489 }, .{ 8, 674, 788 } };
+        .{ .{ 1, 238, 238 }, .{ 4, 444, 489 }, .{ 8, 671, 788 } };
     for (counts) |want| {
         const n: usize = @intCast(want[0]);
         fwd.joined_attention_on = false;
@@ -3683,7 +3690,7 @@ test "hy4 stq: wide SwiGLU fuses gate/up finish, swiglu and down prepare into on
     const rnd = prng.random();
     const dec = exl3.format.Decode.tabled(.spec1, .w15);
     const cases = [_]struct { rows: c_int, dim: usize, inter: usize }{
-        .{ .rows = 48, .dim = 512, .inter = 256 },
+        .{ .rows = exl3.project_rows.NAX_ROWS_MAX + 16, .dim = 512, .inter = 256 },
         .{ .rows = exl3.trunk_gemm.DECODED_MIN_ROWS, .dim = 3072, .inter = 1536 },
     };
     for (cases) |cs| {
@@ -3747,7 +3754,7 @@ test "hy4 stq: wide moeFinishBack fuses shared down and lat_up finish into backM
     const rnd = prng.random();
     const dec = exl3.format.Decode.tabled(.spec1, .w15);
     const cases = [_]struct { rows: c_int, dim: usize, inter: usize }{
-        .{ .rows = 48, .dim = 512, .inter = 256 },
+        .{ .rows = exl3.project_rows.NAX_ROWS_MAX + 16, .dim = 512, .inter = 256 },
         .{ .rows = exl3.trunk_gemm.DECODED_MIN_ROWS, .dim = 3072, .inter = 1536 },
     };
     for (cases) |cs| {
