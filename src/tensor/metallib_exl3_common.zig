@@ -1214,7 +1214,7 @@ pub fn foldResidentFusedSpecs(comptime list: []const KernelSpec, comptime prefil
                         .down = !is_pair,
                         .pack_pair = is_pair,
                         .shared_nax_pair = is_pair and std.mem.indexOf(u8, base.name, "_snax") != null,
-                        .pm_down = if (!is_down) .none else if (std.mem.indexOf(u8, base.name, "_g2") != null) .grouped else .ungrouped,
+                        .pm_down = if (!is_down) .none else if (std.mem.indexOf(u8, base.name, "_g") != null) .grouped else .ungrouped,
                         .mid = is_mid,
                     });
                 }
