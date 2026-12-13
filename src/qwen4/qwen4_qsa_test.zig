@@ -830,6 +830,10 @@ test "qsaScoreFusedDispatch NAX: partial slabs and odd row counts bit-equal to c
     if (!verifyQmmNaxAvailable()) return error.SkipZigTest;
     const qsel = @import("qwen4_qsa_select.zig");
     const s = mlx.gpuStream();
+    // A prior probe can route the one-row case to the separately tested SIMD warp.
+    const narrow = qsel.qsa_score_nax_narrow_override;
+    defer qsel.qsa_score_nax_narrow_override = narrow;
+    qsel.qsa_score_nax_narrow_override = false;
     var prng = std.Random.DefaultPrng.init(0x5C04);
     const rnd = prng.random();
     const strides3 = [_]c_int{ 1, 1, 1 };

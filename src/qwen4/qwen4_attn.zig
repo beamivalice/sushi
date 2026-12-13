@@ -1103,7 +1103,8 @@ fn gatedFullAttnImpl(
     } else if (if (self.config.head_dim == 256 and seq_len >= 1 and seq_len < FUSED256_MIN_Q_LEN and kv_len >= seq_len and kv_view.has_quant_triple)
         try qwen4_qsa_attn.qsaDenseQuantAttnWith(self.s, q_rope, &kv_view, attn_scale, qwen4_qsa.qsaAdaptiveNsplit(self, ctx))
     else
-        null) |out| {
+        null) |out|
+    {
         _ = mlx.mlx_array_free(attn_out);
         attn_out = out;
         if (self.spec.cost_trace.active) self.spec.cost_trace.attention |= 1;
@@ -1708,6 +1709,35 @@ pub fn qwen4AttnProjectedSubBatched(
     }
 }
 
+/// Keep the stacked inputs to repeated loop passes on the solo BF16 path
+/// without disabling the width-independent pipelines for joined rows.
+pub fn projectJoinedStack(self: *Trunk, comptime kind: VerifyRowsKind, joined: mlx.mlx_array, w: anytype, projections: anytype) !bool {
+    const stack = (if (kind == .attention) w.qkv_stack else w.qkvz_stack) orelse return true;
+    const names = if (kind == .attention) .{ "q", "k", "v" } else .{ "qkv", "z" };
+    const dec = self.config.trunk_quant orelse return error.TrunkQuantMissing;
+    const shape = mlx.getShape(joined);
+    const loop = self.arch_state.qwen4.loop;
+    var outs: [names.len]mlx.mlx_array = undefined;
+    if (shape[1] > sushi_exl3.project_rows.ROWS_NAX_BF16_MAX and loop != null and loop.?.isActive()) {
+        var flat = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(flat);
+        try mlx.check(mlx.mlx_reshape(&flat, joined, &.{ shape[1], shape[2] }, 2, self.s));
+        try sushi_exl3.linear.linearSharedWith(self.s, flat, stack, dec, &outs, .{
+            .rows = .{ .exact = true, .wide = true, .i8_row32 = false },
+        });
+        defer for (outs) |out| {
+            _ = mlx.mlx_array_free(out);
+        };
+        inline for (names, outs) |name, out| {
+            try mlx.check(mlx.mlx_reshape(&@field(projections.*, name), out, &.{ 1, shape[1], mlx.getShape(out)[1] }, 3, self.s));
+        }
+    } else {
+        if (!try trunk_stq.sharedProject(self.s, joined, stack, dec, &outs, self.wideRows())) return false;
+        inline for (names, outs) |name, out| @field(projections.*, name) = out;
+    }
+    return true;
+}
+
 /// `decode`: every input is one slot's single-token tick (`forwardQwen4DecodeRows`), not a verify block.
 pub fn verifyRowsJoined(
     self: *Trunk,
@@ -1762,16 +1792,7 @@ pub fn verifyRowsJoined(
     defer projections.deinit();
     // A trellis part runs the call the row's solo tick runs (a stacked bank where it has one), over every row at once.
     // A stacked bank the rows outgrow would run its parts alone, in other bytes: the rows then run alone too.
-    if (trellis) switch (kind) {
-        .attention => if (w.qkv_stack != null) {
-            projections = try stackedAttnProjections(self, joined, w) orelse return null;
-        },
-        .gdn => if (w.qkvz_stack != null) {
-            const pair = try self.stackedPair(joined, w.qkvz_stack) orelse return null;
-            projections.qkv = pair[0];
-            projections.z = pair[1];
-        },
-    };
+    if (trellis and !try projectJoinedStack(self, kind, joined, w, &projections)) return null;
     if (kind == .gdn) {
         if (w.ab != .absent) {
             const ab_opt: ?mlx.mlx_array = if (w.ab == .trellis)

@@ -2499,7 +2499,7 @@ test "qwen4 loop: direct-dest applyEntryIntoPrev & applyLoopCdInto (global + per
 
             // 2. Batched `forwardQwen4VerifyRows` with L3 `omega=0.15`:
             //    - Scenario A: mixed `seq = 1, 7, 4, 5` (total = 17 > 16!) with mixed `enable_thinking = { true, false, true, false }`
-            //    - Scenario B: wide `seq = 8, 8, 8, 8` (total = 32 = full Cooler joined ceiling!) with mixed `enable_thinking`
+            //    - Scenario B: wide `seq = 8, 8, 8, 8` (total = 32, last bit of the mixed LoopCD mask) with mixed `enable_thinking`
             //    Both must match independent solo `forwardQwen4With` runs AND engage joined projections with 0 late pipelines!
             {
                 var ld: contract.Load = undefined;
@@ -2609,7 +2609,12 @@ test "qwen4 loop: direct-dest applyEntryIntoPrev & applyLoopCdInto (global + per
                         out_all[0..n_slots],
                     );
 
-                    // Joined GDN, Attention, and lm_head projections MUST all engage for both mixed `seq=1+7` (17 rows) and `4x8` (32 rows)!
+                    errdefer std.debug.print("[loop verify] widths={any} joined GDN/attention/head={d}/{d}/{d}\n", .{
+                        sc.widths,
+                        qwen4_common.mtp_verify_gdn_rows_calls -% gdn_before,
+                        qwen4_common.mtp_verify_attn_rows_calls -% attn_before,
+                        qwen4_common.mtp_verify_lmhead_rows_calls -% lm_before,
+                    });
                     try testing.expect(qwen4_common.mtp_verify_gdn_rows_calls > gdn_before);
                     try testing.expect(qwen4_common.mtp_verify_attn_rows_calls > attn_before);
                     try testing.expect(qwen4_common.mtp_verify_lmhead_rows_calls > lm_before);
@@ -2637,6 +2642,7 @@ test "qwen4 loop: direct-dest applyEntryIntoPrev & applyLoopCdInto (global + per
                                 nb += @as(f64, bv) * @as(f64, bv);
                             }
                             const cos = dot / (@sqrt(ns) * @sqrt(nb));
+                            errdefer std.debug.print("[loop verify] slot={d} cosine={d} max diff={d}\n", .{ i, cos, d });
                             if (sc.widths[i] <= 7) {
                                 try testing.expect(cos > 0.995 and d < 0.15);
                             } else {

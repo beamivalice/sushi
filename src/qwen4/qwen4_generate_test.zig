@@ -347,7 +347,8 @@ const MtpChainTestSlot = struct {
         const vec = mlx.mlx_vector_array_new_data(list.items.ptr, list.items.len);
         defer _ = mlx.mlx_vector_array_free(vec);
         try mlx.check(mlx.mlx_eval(vec));
-        for (list.items) |same| {
+        for (list.items, 0..) |same, index| {
+            errdefer std.debug.print("[mtp compare] array {d} of {d}\n", .{ index, list.items.len });
             var yes = false;
             try mlx.check(mlx.mlx_array_item_bool(&yes, same));
             try testing.expect(yes);
@@ -510,6 +511,7 @@ test "Generator rounds preserve acceptance and next-round stashes at N=4" {
                         if (se.ple_prev_valid) try testing.expectEqualSlices(u32, &se.ple_prev, &be.ple_prev);
                     }
                 }
+                errdefer std.debug.print("[mtp compare] N={d} depth={d} round={d}\n", .{ n, depth, round });
                 try MtpChainTestSlot.flushEqual(&eq_batch);
             }
         }
@@ -998,9 +1000,9 @@ test "cold grouped MTP rounds detach and resume exactly like solo heads" {
     }
 }
 
-test "a Qwen round below 8192 KV prices widths by the table's realized tokens and keeps the confidence-gated chunk B" {
+test "a Qwen round below 8192 KV prices widths by realized tokens and follows the hardware depth policy" {
     // The acceptance EMAs promise deep rounds; the table measured that a wider round realizes fewer tokens per ms.
-    // The base follows the table at every KV and only a confident round extends past it.
+    // The NAX acceptance policy keeps the base alone. Other devices retain the confidence gate.
     var xfm = testTrunk("qwen4_exp");
     xfm.spec.round_cost = .{ .layout = .long, .first_use_logged = true };
     for (0..round_cost.MIN_SAMPLES) |_| {
@@ -1039,8 +1041,13 @@ test "a Qwen round below 8192 KV prices widths by the table's realized tokens an
     };
     const plan = mtp_policy.mtpRoundPlan(&gen);
     try testing.expectEqual(@as(u32, 3), plan.m_lo);
-    try testing.expect(plan.m_hi > plan.m_lo);
-    try testing.expect(plan.tau_ln < 0.0);
+    if (mtp_policy.mtpLongCtxAccept(.long)) {
+        try testing.expectEqual(plan.m_lo, plan.m_hi);
+        try testing.expectEqual(@as(f32, 0), plan.tau_ln);
+    } else {
+        try testing.expect(plan.m_hi > plan.m_lo);
+        try testing.expect(plan.tau_ln < 0.0);
+    }
 }
 
 test "a Qwen STQ round drafts no wider than the rows its trellis trunk keeps at their decode bits, read each round" {

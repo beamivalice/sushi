@@ -491,16 +491,7 @@ fn verifyRowsJoinedMixed(
     } = .{};
     defer projections.deinit();
 
-    if (trellis) switch (kind) {
-        .attention => if (w.qkv_stack != null) {
-            projections = try qwen4_attn.stackedAttnProjections(self, joined, w) orelse return null;
-        },
-        .gdn => if (w.qkvz_stack != null) {
-            const pair = try self.stackedPair(joined, w.qkvz_stack) orelse return null;
-            projections.qkv = pair[0];
-            projections.z = pair[1];
-        },
-    };
+    if (trellis and !try qwen4_attn.projectJoinedStack(self, kind, joined, w, &projections)) return null;
     if (kind == .gdn and w.ab != .absent) {
         const ab_opt: ?mlx.mlx_array = switch (w.ab) {
             .trellis => try self.qmatmulJoinedTrellis(joined, &w.ab),
