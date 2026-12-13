@@ -272,6 +272,9 @@ pub fn verifyQmmParityVerdict(
     cos_stock: f64,
     cos_kern: f64,
 ) ?VerifyQmmParityFail {
+    if (!std.math.isFinite(kern_max) or !std.math.isFinite(rms_stock) or !std.math.isFinite(rms_kern) or
+        !std.math.isFinite(cos_stock) or !std.math.isFinite(cos_kern))
+        return .not_tracking;
     if (cos_kern < VerifyQmmParity.COS_FLOOR) return .not_tracking;
     if (cos_kern < cos_stock - VerifyQmmParity.COS_SLACK) return .cosine;
     if (kern_max > VerifyQmmParity.GROSS_CEILING) return .gross_element;
@@ -718,4 +721,14 @@ test "verifyQmmParityVerdict: reduction-order noise passes, a gross or systemati
     );
     // A lane BETTER than stock is never a failure.
     try testing.expect(verifyQmmParityVerdict(0.0001, 0.0012, 0.0002, 0.999998, 0.999999) == null);
+    // Non-finite metrics (e.g. NaN kernel outputs) must never slip past IEEE comparisons.
+    const nan = std.math.nan(f64);
+    try testing.expectEqual(
+        VerifyQmmParityFail.not_tracking,
+        verifyQmmParityVerdict(0.005, 0.0012, nan, 0.999999, nan).?,
+    );
+    try testing.expectEqual(
+        VerifyQmmParityFail.not_tracking,
+        verifyQmmParityVerdict(nan, 0.0012, 0.0012, 0.999999, 0.999999).?,
+    );
 }

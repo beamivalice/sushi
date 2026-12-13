@@ -421,7 +421,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engi
 
 ## Verify lanes
 
-- `vqmmLaneFor`: split-K M 2–7 / wide tile N≥100K / NAX m16 M 8–16; parity = fp32-dequant per width, never vs
+- `vqmmLaneFor`: split-K M 2–7 / wide tile N≥100K / NAX m16 M 8–64 (multi-M-tile `grid.z = ceil(M/16)`); parity = fp32-dequant per width, never vs
   stock's worst element (`VerifyQmmParity`); a verify lane is never byte-identical to stock. Sub-4-bit weights fall
   outside it (a 4/5/6-bit specialisation).
 - **STQ row-32 INT8 NAX dense projection (`sushi_exl3_dense_row32_i8`, Stage 2 wired for `NAX_ROWS_MAX = 32`)**: `DENSE_ROW32_I8_SOURCE`
