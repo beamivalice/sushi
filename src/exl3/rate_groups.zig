@@ -830,10 +830,10 @@ pub var fused_shared_first: ?bool = null;
 /// Test and bench arm: disables NAX matmul2d for the multi-row shared expert.
 pub var shared_nax_off: bool = false;
 
-/// Test and bench arm: disables `9..32`-row sorted NAX routing (forces SIMD decode).
+/// Test and bench arm: disables `9..64`-row sorted NAX routing (forces SIMD decode).
 pub var routed_nax_off: bool = false;
 
-/// Calls redirected from `moeDecodeClamped*` onto the sorted NAX prefill path (`9..32` rows); a test seam.
+/// Calls redirected from `moeDecodeClamped*` onto the sorted NAX prefill path (`9..64` rows); a test seam.
 pub var routed_nax_calls: u64 = 0;
 
 /// One set for each side of the host: an array belongs to the side that made it.
@@ -2093,8 +2093,10 @@ pub fn moeDecode(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: 
 
 /// Per-call options for `moeDecodeClampedWith`.
 pub const DecodeOpts = struct {
-    /// Disables `9..32`-row sorted NAX routing so exact joined calls keep SIMD decode sum order.
+    /// Disables `9..64`-row sorted NAX routing so exact joined calls keep SIMD decode sum order.
     routed_nax_off: bool = false,
+    /// Wide verify keeps floating-point activations even when INT8 prefill is enabled.
+    force_bf16: bool = false,
     /// Optional output dtype used only when the sorted NAX path fires (`null` = `out_dtype`).
     nax_out_dtype: ?mlx.mlx_dtype = null,
     /// Optional 4-copy hyper-connection stream expand folded into `finishSortedInverseSharedExpand` or `downFinishReduceSharedExpand` (requires `shared != null` and `gate == null`).
@@ -2164,7 +2166,7 @@ pub fn moeDecodeClampedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragg
     const finish_dt = opts.nax_out_dtype orelse out_dtype;
     const arm = sortedNaxArm(dp, x, slots, scores, shared, gate, opts.expand, rows, nslots, topk, limit, finish_dt);
     if (arm != .simd_decode) {
-        const force_bf16 = rows <= @as(c_int, @intCast(policy.DECODE_ROWS_MAX));
+        const force_bf16 = opts.force_bf16 or rows <= @as(c_int, @intCast(policy.DECODE_ROWS_MAX));
         const y = try moePrefillFromWith(
             s,
             x,

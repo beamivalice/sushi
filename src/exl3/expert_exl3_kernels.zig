@@ -1807,6 +1807,7 @@ fn gemmSortedInto(
                 var nout = mlx.mlx_array_new();
                 errdefer _ = mlx.mlx_array_free(nout);
                 try mlx.check(mlx.mlx_vector_array_get(&nout, noutputs, 0));
+                if (@import("builtin").is_test) sorted_f16_nax_calls += 1;
                 logFunnel(dec, funnelReads(rate.n), rate.n, .nax, mlx.mlx_array_dtype(x));
                 gemm_nax_worked = true;
                 return nout;
@@ -2190,6 +2191,9 @@ pub fn projectIndexed(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_arra
 }
 
 pub const FunnelArm = enum { pair, fused_mid_down, prepared_down, nax, simdmat };
+
+/// Test-only count of successful floating-point sorted NAX launches.
+pub var sorted_f16_nax_calls: u64 = 0;
 
 pub var funnel_engaged: [5]bool = @splat(false);
 
@@ -2627,6 +2631,38 @@ pub fn moeSwigluFused(
 
 pub fn decodeGroupFor(prepared: bool, hidden: c_int, inter: c_int, rows: c_int, nslots: c_int) c_int {
     return policy.uniformDecodeGroup(.{ .hidden = hidden, .inter = inter }, rows, nslots, prepared, uniformOverrides());
+}
+
+var routed_nax_off_env: ?bool = null;
+/// Test seam overriding `SUSHI_EXL3_ROUTED_NAX_OFF` without mutating process env.
+pub var routed_nax_off_override: ?bool = null;
+
+/// Pure parser for `SUSHI_EXL3_ROUTED_NAX_OFF` values.
+pub fn routedNaxOffFor(raw: ?[*:0]const u8) bool {
+    return diagEnvValueOn(raw);
+}
+
+/// Opt out of sorted NAX for wide verify without changing ordinary prefill.
+pub fn routedNaxOff() bool {
+    if (routed_nax_off_override) |off| return off;
+    if (routed_nax_off_env) |off| return off;
+    const off = routedNaxOffFor(std.c.getenv("SUSHI_EXL3_ROUTED_NAX_OFF"));
+    routed_nax_off_env = off;
+    return off;
+}
+
+pub fn uniformVerifyNax(gate: mlx.mlx_array, rows: c_int, topk: c_int) bool {
+    const ov = uniformOverrides();
+    if (ov.prepared_mid != null or ov.grouped_off or ov.pair_selfprep or !gemmWindowAligned()) return false;
+    const sh = mlx.getShape(gate);
+    if (sh.len != 4 or rows <= 0 or topk < 1 or topk > REDUCE_MAX_TOPK) return false;
+    const nslots = std.math.mul(c_int, rows, topk) catch return false;
+    return policy.routedNaxPrefillOn(.none, .{
+        .hidden = sh[1] * 16,
+        .inter = sh[2] * 16,
+        .experts = sh[0],
+        .topk = topk,
+    }, rows, nslots, device.current(), ov);
 }
 
 fn uniformOverrides() policy.Overrides {
