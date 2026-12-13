@@ -667,16 +667,18 @@ pub const VQMM_NAX_HEADER: [:0]const u8 =
     \\
 ;
 
+const VQMM_NAX_NSG: c_int = 4;
+
 /// Adapted from MTPLX's _build_kernel_m16_nax_ktmpl (nax_verify.py,
 /// Apache-2.0; single-brace form of their f-string). The tensor
 /// extents/strides encode dflash's working matmul2d convention — treat
 /// them as opaque and correct, do not re-derive. Geometry: threadgroup =
-/// 256 threads = 8 simdgroups; each simdgroup owns a K/8 chunk and stages
+/// 128 threads = 4 simdgroups; each simdgroup owns a K/4 chunk and stages
 /// a dequantized 16x32 B tile in threadgroup memory (each of its 32 lanes
 /// dequants ONE output column's 16 K-values from MLX's packed byte stream per
 /// iteration); matmul2d (16x32x16 multiply_accumulate, execution_simdgroup)
 /// multiplies the row-padded activation tile against it into a cooperative
-/// fp32 accumulator; after the K loop the 8 partial C tiles reduce across
+/// fp32 accumulator; after the K loop the 4 partial C tiles reduce across
 /// the threadgroup. T/GS/KCONST arrive as template args (MLX name-mangles
 /// template values into the host_name, so one kernel object serves every
 /// specialization — the GDN Dk/Dv precedent).
@@ -687,7 +689,7 @@ pub const VQMM_NAX_SOURCE: [:0]const u8 =
     \\constexpr int BM = 16;
     \\constexpr int BN = 32;
     \\constexpr int BK = 16;
-    \\constexpr int NSG = 8;
+    ++ "\nconstexpr int NSG = " ++ std.fmt.comptimePrint("{d}", .{VQMM_NAX_NSG}) ++ ";\n" ++
     \\constexpr int K = KCONST;
     \\constexpr int K_bytes = K * BITS / 8;
     \\constexpr int K_by_gs = K / GS;
@@ -704,8 +706,12 @@ pub const VQMM_NAX_SOURCE: [:0]const u8 =
     \\int k_begin = int(sg_id) * K_chunk;
     \\int k_end = k_begin + K_chunk;
     \\
-    \\threadgroup T B_tile[NSG][BK * BN];
-    \\threadgroup float partial[NSG][BM * BN];
+    \\union TgScratch {
+    \\    T B_tile[NSG][BK * BN];
+    \\    float partial[NSG][BM * BN];
+    \\};
+    \\static_assert(sizeof(TgScratch) == 8192, "unexpected NAX scratch size");
+    \\threadgroup TgScratch tg;
     \\
     \\constexpr auto desc = matmul2d_descriptor(
     \\    16,
@@ -722,12 +728,8 @@ pub const VQMM_NAX_SOURCE: [:0]const u8 =
     \\    dextents<int, 2>{K, BM},
     \\    array<int, 2>{1, K});
     \\tensor<threadgroup T, dextents<int, 2>, tensor_inline> B(
-    \\    B_tile[sg_id],
+    \\    tg.B_tile[sg_id],
     \\    dextents<int, 2>{BN, BK},
-    \\    array<int, 2>{1, BN});
-    \\tensor<threadgroup float, dextents<int, 2>, tensor_inline> C(
-    \\    partial[sg_id],
-    \\    dextents<int, 2>{BN, BM},
     \\    array<int, 2>{1, BN});
     \\
     \\auto ct_c = op.template get_destination_cooperative_tensor<
@@ -756,22 +758,20 @@ pub const VQMM_NAX_SOURCE: [:0]const u8 =
     \\            _Pragma("unroll")
     \\            for (int ki = 0; ki < 8; ++ki) {
     \\                uint32_t q = (p >> (ki * 3)) & 0x7u;
-    \\                B_tile[sg_id][(pack * 8 + ki) * BN + int(lane)] =
+    \\                tg.B_tile[sg_id][(pack * 8 + ki) * BN + int(lane)] =
     \\                    T(float(q) * scale + bias);
     \\            }
     \\        }
     \\    } else if constexpr (BITS == 4) {
     \\        _Pragma("unroll")
     \\        for (int pack = 0; pack < 2; ++pack) {
-    \\            uint32_t p =
-    \\                uint32_t(wp[pack * 4 + 0]) |
-    \\                (uint32_t(wp[pack * 4 + 1]) << 8) |
-    \\                (uint32_t(wp[pack * 4 + 2]) << 16) |
-    \\                (uint32_t(wp[pack * 4 + 3]) << 24);
+    \\            // uint32 weights, K and k0 multiples of 16: whole words
+    \\            // even for views whose base has only four-byte alignment.
+    \\            uint32_t p = ((const device uint32_t*)wp)[pack];
     \\            _Pragma("unroll")
     \\            for (int ki = 0; ki < 8; ++ki) {
     \\                uint32_t q = (p >> (ki * 4)) & 0xFu;
-    \\                B_tile[sg_id][(pack * 8 + ki) * BN + int(lane)] =
+    \\                tg.B_tile[sg_id][(pack * 8 + ki) * BN + int(lane)] =
     \\                    T(float(q) * scale + bias);
     \\            }
     \\        }
@@ -787,7 +787,7 @@ pub const VQMM_NAX_SOURCE: [:0]const u8 =
     \\            _Pragma("unroll")
     \\            for (int ki = 0; ki < 8; ++ki) {
     \\                uint32_t q = uint32_t((p >> (ki * 5)) & 0x1Ful);
-    \\                B_tile[sg_id][(pack * 8 + ki) * BN + int(lane)] =
+    \\                tg.B_tile[sg_id][(pack * 8 + ki) * BN + int(lane)] =
     \\                    T(float(q) * scale + bias);
     \\            }
     \\        }
@@ -801,17 +801,21 @@ pub const VQMM_NAX_SOURCE: [:0]const u8 =
     \\            _Pragma("unroll")
     \\            for (int ki = 0; ki < 4; ++ki) {
     \\                uint32_t q = (p >> (ki * 6)) & 0x3Fu;
-    \\                B_tile[sg_id][(pack * 4 + ki) * BN + int(lane)] =
+    \\                tg.B_tile[sg_id][(pack * 4 + ki) * BN + int(lane)] =
     \\                    T(float(q) * scale + bias);
     \\            }
     \\        }
     \\    } else {
     \\        static_assert(BITS == 8, "unsupported NAX affine width");
     \\        _Pragma("unroll")
-    \\        for (int ki = 0; ki < BK; ++ki) {
-    \\            uint32_t q = uint32_t(wp[ki]);
-    \\            B_tile[sg_id][ki * BN + int(lane)] =
-    \\                T(float(q) * scale + bias);
+    \\        for (int pack = 0; pack < 4; ++pack) {
+    \\            uint32_t p = ((const device uint32_t*)wp)[pack];
+    \\            _Pragma("unroll")
+    \\            for (int ki = 0; ki < 4; ++ki) {
+    \\                uint32_t q = (p >> (ki * 8)) & 0xFFu;
+    \\                tg.B_tile[sg_id][(pack * 4 + ki) * BN + int(lane)] =
+    \\                    T(float(q) * scale + bias);
+    \\            }
     \\        }
     \\    }
     \\    simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -822,16 +826,20 @@ pub const VQMM_NAX_SOURCE: [:0]const u8 =
     \\    simdgroup_barrier(mem_flags::mem_threadgroup);
     \\}
     \\
+    \\// A partial overlaps other simdgroups' B tiles. Finish all reads first.
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\tensor<threadgroup float, dextents<int, 2>, tensor_inline> C(
+    \\    tg.partial[sg_id],
+    \\    dextents<int, 2>{BN, BM},
+    \\    array<int, 2>{1, BN});
     \\auto tC = C.template slice<32, 16>(0, 0);
     \\ct_c.store(tC);
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
     \\
     \\for (int off = int(tid); off < BM * BN; off += NSG * 32) {
-    \\    float acc01 = partial[0][off] + partial[1][off];
-    \\    float acc23 = partial[2][off] + partial[3][off];
-    \\    float acc45 = partial[4][off] + partial[5][off];
-    \\    float acc67 = partial[6][off] + partial[7][off];
-    \\    float acc = (acc01 + acc23) + (acc45 + acc67);
+    \\    float acc01 = tg.partial[0][off] + tg.partial[1][off];
+    \\    float acc23 = tg.partial[2][off] + tg.partial[3][off];
+    \\    float acc = acc01 + acc23;
     \\    int row = off / BN;
     \\    int col = off - row * BN;
     \\    y[size_t(m0 + row) * size_t(N) + size_t(n0 + col)] = T(acc);
@@ -943,8 +951,8 @@ fn runVerifyQmmNax(
     defer _ = mlx.mlx_fast_metal_kernel_config_free(config);
     const y_shape = [_]c_int{ m_pad, N };
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &y_shape, 2, xd));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 256, @divExact(N, 32), m_tiles));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 256, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, VQMM_NAX_NSG * 32, @divExact(N, 32), m_tiles));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, VQMM_NAX_NSG * 32, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "T", xd));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BITS", @intCast(bits)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GS", @intCast(group_size)));
@@ -1262,6 +1270,60 @@ test "mixedPlainShapeEnabled: adoption is what was MEASURED, per width and per s
     }
     // A width with no unpack arm is never adopted, whatever the shape.
     for ([_]u32{ 2, 3, 7 }) |b| try t.expect(!mixedPlainShapeEnabled(b, 64, 17408));
+}
+
+test "verifyQmmNax: four simdgroups match stock exactly at K 2048 and 2560" {
+    try mlx.requireGpu();
+    if (!verifyQmmNaxAvailable() or !nax_gate.qsaNaxOsOk()) return error.SkipZigTest;
+    try testing.expectEqual(4, VQMM_NAX_NSG);
+    const s = mlx.gpuStream();
+    const n = 512;
+    const gs = 64;
+    var prng = std.Random.DefaultPrng.init(0xD3);
+    const rnd = prng.random();
+
+    // Random packed codes, unit scales, negative integer biases and +/-1
+    // activations keep dequantization exact in bf16 and all sums exact in
+    // fp32. Unlike general parity tests, even the final bf16 bits must agree.
+    for ([_]c_int{ 2048, 2560 }) |k| {
+        const groups = @divExact(k, gs);
+        const params = try testing.allocator.alloc(u16, @intCast(n * groups));
+        defer testing.allocator.free(params);
+        @memset(params, 0x3f80);
+        const sc = try mlx.newData(params.ptr, &.{ n, groups }, .bfloat16);
+        defer _ = mlx.mlx_array_free(sc);
+        for (params) |*v| v.* = if (rnd.boolean()) 0xbf80 else 0xc000;
+        const bi = try mlx.newData(params.ptr, &.{ n, groups }, .bfloat16);
+        defer _ = mlx.mlx_array_free(bi);
+        const acts = try testing.allocator.alloc(u16, @intCast(48 * k));
+        defer testing.allocator.free(acts);
+        for (acts) |*v| v.* = if (rnd.boolean()) 0xbf80 else 0x3f80;
+
+        for ([_]c_int{ 3, 4, 5, 6, 8 }) |bits| {
+            const words = @divExact(k * bits, 32);
+            const codes = try testing.allocator.alloc(u32, @intCast(n * words));
+            defer testing.allocator.free(codes);
+            rnd.bytes(std.mem.sliceAsBytes(codes));
+            const w = try mlx.newData(codes.ptr, &.{ n, words }, .uint32);
+            defer _ = mlx.mlx_array_free(w);
+            for ([_]c_int{ 1, 8, 16, 24, 32, 48 }) |m| {
+                // Exercise the tile directly even where dispatch prefers QMV.
+                const shape = [_]c_int{ 1, m, k };
+                const x = try mlx.newData(acts.ptr, &shape, .bfloat16);
+                defer _ = mlx.mlx_array_free(x);
+                const got = (try runVerifyQmmNax(s, x, w, sc, bi, @intCast(bits), gs, m, k, n, .bfloat16, &shape, false)).?;
+                defer _ = mlx.mlx_array_free(got);
+                var ref = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(ref);
+                try mlx.check(mlx.mlx_quantized_matmul(&ref, x, w, sc, bi, true, mlx.mlx_optional_int.some(gs), mlx.mlx_optional_int.some(bits), "affine", s));
+                try mlx.check(mlx.mlx_array_eval(ref));
+                try mlx.check(mlx.mlx_array_eval(got));
+                try testing.expectEqualSlices(c_int, &.{ 1, m, n }, mlx.getShape(got));
+                const count: usize = @intCast(m * n);
+                try testing.expectEqualSlices(u16, mlx.mlx_array_data_bfloat16(ref).?[0..count], mlx.mlx_array_data_bfloat16(got).?[0..count]);
+            }
+        }
+    }
 }
 
 test "verifyQmm: split-K + msg + NAX verify-width kernels match stock qmm (4-bit affine)" {
