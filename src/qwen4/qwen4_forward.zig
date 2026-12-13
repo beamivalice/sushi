@@ -436,7 +436,7 @@ fn loopAfterVisitBatched(
 }
 
 /// Joined row projection for mixed plain (`seq == 1`) + verify (`seq == 2..9`) batches up to
-/// `joinedMaxRows(self.s)` (32 on Cooler, 16 on legacy MLX) when `qwen4_attn.verifyRowsJoined`
+/// `joinedMaxRows(self.s)` (64 on NAX Cooler, 32 on SIMD Cooler, 16 on legacy MLX) when `qwen4_attn.verifyRowsJoined`
 /// declines due to per-row widths outside `2..6`. Supports both trellis and affine8 (via
 /// `decodeRowsProjection` -> `mtp_qmv.matmul`) banks with stacked input and standalone output LoRAs.
 fn verifyRowsJoinedMixed(
@@ -914,7 +914,7 @@ pub fn forwardQwen4VerifyRows(
                 lmhead_total += row.seq;
             }
             var lmhead_cap: c_int = qwen4_common.joinedMaxRows(self.s);
-            if (ex.plans) |p| if (@import("../tensor/core.zig").poolGate() != .open) {
+            if (ex.plans) |p| if (@import("../tensor/core.zig").poolGate() != .open or plan_api.arenaActive()) {
                 if (p.verify_joined_fixed[0]) |b| {
                     const v: usize = @max(self.config.vocab_size, 1);
                     lmhead_cap = @min(lmhead_cap, @as(c_int, @intCast(mlx.mlx_array_size(b) / v)));
