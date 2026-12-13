@@ -28,13 +28,15 @@ const scalarOf = trunk_mod.scalarOf;
 const verifyJoinedProjection = trunk_mod.verifyJoinedProjection;
 
 /// Maximum summed decode/verify tokens eligible for joined projections and a single joined lm_head projection
-/// on Sushi Cooler (32 on M5 NAX). Legacy MLX (`--qwen-mlx-engine`) stays capped at `MLX_JOINED_MAX_ROWS` (16).
-pub const JOIN_LMHEAD_MAX_ROWS: c_int = 32;
+/// on Sushi Cooler (64 on M5 NAX, 32 on SIMD). Legacy MLX (`--qwen-mlx-engine`) stays capped at `MLX_JOINED_MAX_ROWS` (16).
+pub const JOIN_LMHEAD_MAX_ROWS: c_int = 64;
+pub const SIMD_JOINED_MAX_ROWS: c_int = 32;
 pub const MLX_JOINED_MAX_ROWS: c_int = 16;
 
-/// Joined-row ceiling for `s`: 32 on Sushi Cooler, 16 on legacy MLX.
+/// Joined-row ceiling for `s`: 64 on NAX Cooler, 32 on SIMD Cooler, 16 on legacy MLX.
 pub inline fn joinedMaxRows(s: mlx.mlx_stream) c_int {
-    return if (mlx.engine.isStream(s)) JOIN_LMHEAD_MAX_ROWS else MLX_JOINED_MAX_ROWS;
+    if (!mlx.engine.isStream(s)) return MLX_JOINED_MAX_ROWS;
+    return if (sushi_exl3.device.current().has(.matrix_g17)) JOIN_LMHEAD_MAX_ROWS else SIMD_JOINED_MAX_ROWS;
 }
 
 // ── Shared instrumentation counters & test seams ──

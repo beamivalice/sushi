@@ -814,6 +814,71 @@ fn execDryProbeBody(
     }
 }
 
+// Keep arena measurement and pipeline discovery on the same wide verify shapes.
+// Five tokens across eight slots exercises a partial tile and the joined lm_head.
+fn wideVerifyProbes(cap: usize, reach: usize, mtp_bn: usize) [3]?Probe {
+    var probes: [3]?Probe = @splat(null);
+    for ([_]usize{ 4, 5, 8 }, 0..) |rows, i| {
+        if (rows > reach or rows > mtp_mod.MAX_DEPTH + 1) continue;
+        const bn = @min(cap / rows, if (rows == 5) @min(8, mtp_bn) else mtp_bn);
+        if (rows * bn <= @as(usize, qwen4_common.SIMD_JOINED_MAX_ROWS)) continue;
+        probes[i] = .{ .kind = .verify_rows, .rows = rows, .batch_n = bn, .n = reach - rows };
+    }
+    return probes;
+}
+
+test "wide verify probes cover full and partial tiles within joined and slot caps" {
+    const probes = wideVerifyProbes(64, 128, 16);
+    try std.testing.expectEqual(@as(usize, 64), probes[0].?.rows * probes[0].?.batch_n);
+    try std.testing.expectEqual(@as(usize, 124), probes[0].?.n);
+    try std.testing.expectEqual(@as(usize, 40), probes[1].?.rows * probes[1].?.batch_n);
+    try std.testing.expectEqual(@as(usize, 123), probes[1].?.n);
+    try std.testing.expectEqual(@as(usize, 64), probes[2].?.rows * probes[2].?.batch_n);
+    try std.testing.expectEqual(@as(usize, 120), probes[2].?.n);
+    for (wideVerifyProbes(32, 128, 16)) |probe| try std.testing.expect(probe == null);
+    for (wideVerifyProbes(64, 4, 8)) |probe| try std.testing.expect(probe == null);
+}
+
+test "joinedMaxRows gates 64 on NAX Cooler, 32 on SIMD Cooler, and 16 on legacy MLX" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const device = @import("sushi_device");
+    const test_support = @import("../test_support.zig");
+    try t.expectEqual(qwen4_common.MLX_JOINED_MAX_ROWS, qwen4_common.joinedMaxRows(mlx.gpuStream()));
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    const es = mlx.engine.stream();
+    const scope = mlx.engine.enter(es);
+    defer scope.end();
+
+    const vocab: usize = 128;
+    for ([_]struct { nax: bool, want_rows: c_int }{
+        .{ .nax = true, .want_rows = qwen4_common.JOIN_LMHEAD_MAX_ROWS },
+        .{ .nax = false, .want_rows = qwen4_common.SIMD_JOINED_MAX_ROWS },
+    }) |c| {
+        const mode = device.forceMatrix(c.nax);
+        defer mode.end();
+        try t.expectEqual(c.want_rows, qwen4_common.joinedMaxRows(es));
+
+        var xfm = test_support.testTrunk("qwen4_exp");
+        xfm.s = es;
+        xfm.config.vocab_size = vocab;
+        xfm.config.hidden_size = 64;
+        xfm.config.hc_count = 4;
+        xfm.config.max_concurrent = 4;
+        const p = try t.allocator.create(Plans);
+        p.* = .{ .gpa = t.allocator, .reach = 64, .joined = 64, .has_mtp = true };
+        defer {
+            p.deinit();
+            t.allocator.destroy(p);
+        }
+        try p.makePassFixed(&xfm);
+        try t.expectEqual(@as(usize, @intCast(c.want_rows)) * vocab, mlx.mlx_array_size(p.verify_joined_fixed[0].?));
+        try t.expectEqual(@as(usize, @intCast(c.want_rows)) * vocab, mlx.mlx_array_size(p.verify_joined_fixed[1].?));
+    }
+}
+
 /// Reusable dry-mode PSO-discovery session for Qwen4 Cooler loads: allocates dry fixed blocks and
 /// `DrySlot`s ONCE per sweep, drives every `plan.choose` branch via the centralized `plan.DryStage`
 /// without `rec.end()` `PlanEscape` overhead, and restores all real fixed blocks on `deinit()`.
@@ -1642,6 +1707,10 @@ pub fn makeWarmPipelines(xfm: *Trunk, chunk: usize, beside: usize) !bool {
                     try session.runProbe(.{ .kind = .mtp_batch, .rows = 1, .batch_n = 2, .n = n_dense, .mtp_project = .mixed_last_row });
                     try session.runProbe(.{ .kind = .mtp_batch, .rows = 1, .batch_n = 2, .n = n_dense, .mtp_project = .last_row });
                 }
+                const verify_cap: usize = @min(p.joined, @as(usize, @intCast(qwen4_common.joinedMaxRows(xfm.s))));
+                for (wideVerifyProbes(verify_cap, p.reach, mtp_bn)) |maybe_probe| {
+                    if (maybe_probe) |probe| try session.runProbe(probe);
+                }
                 // Ensure grouped verify (`forwardQwen4VerifyRows`) is covered even when `warmSpecVerifyDry` skipped.
                 const vr_max: usize = @min(@as(usize, 3), p.reach);
                 const vr_bn_max: usize = @min(p.joined, @as(usize, 3));
@@ -1924,7 +1993,11 @@ fn prepareSharedCaches(xfm: *Trunk, joined: usize) !void {
     try warmLinearDims(xfm);
     const vr_cap: usize = mtp_mod.MAX_DEPTH + 1;
     const j_cap: usize = @min(joined, MAX_BATCH_ROWS);
-    try warmMlpRows(cfg, &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, mtp_mod.MAX_DEPTH + 1, mtp_mod.MAX_DEPTH + 2, j_cap, vr_cap * j_cap, vr_cap * 2 });
+    // Cooler `swiglu` allocates its own scalar via `mlx.newInt(ni)` rather than `side_cache.ints`,
+    // so keep `warmMlpRows` bounded at 1..32 to avoid evicting active kernel dim scalars from the
+    // 256-slot process-wide `side_cache.ints` LRU.
+    for (1..33) |rows| try warmMlpRows(cfg, &.{rows});
+    try warmMlpRows(cfg, &.{ mtp_mod.MAX_DEPTH + 1, mtp_mod.MAX_DEPTH + 2, j_cap, vr_cap * j_cap, vr_cap * 2 });
 }
 
 fn dimHint(d: u32) ?u32 {
@@ -2212,7 +2285,7 @@ pub fn record(xfm: *Trunk, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConf
             probes += 1;
         }
         if (p.has_mtp and mtp_bn == 16) {
-            // Exercise `mtpCoarseNax`'s `m < 16` zero-pad branch (`naxPadTo16`) in `record()` / `recordChecked`
+            // Exercise `mtpCoarseNax`'s `m < 16` zero-pad branch (`naxPadTo16Mult`) in `record()` / `recordChecked`
             // even when `p.joined >= 16` (where `bn == 2` declines NAX and `bn == 16` skips padding).
             try measureProbe(xfm, p, &p.narrow, .{ .kind = .mtp_batch, .rows = 1, .batch_n = 3, .n = deep, .mtp_project = .mixed_last_row });
             try measureProbe(xfm, p, &p.narrow, .{ .kind = .mtp_batch, .rows = 1, .batch_n = 3, .n = deep, .mtp_project = .last_row });
@@ -2222,6 +2295,11 @@ pub fn record(xfm: *Trunk, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConf
             const v_row_cap: usize = @min(mtp_mod.MAX_DEPTH + 1, reach);
             // Cover worst-case slot-batched QSA verify `pacc` (`bn in {3, 4}`, `bn * rows <= joinedMaxRows`).
             const verify_joined_cap: usize = @min(p.joined, @as(usize, @intCast(qwen4_common.joinedMaxRows(xfm.s))));
+            for (wideVerifyProbes(verify_joined_cap, reach, mtp_bn)) |maybe_probe| {
+                const probe = maybe_probe orelse continue;
+                try measureProbe(xfm, p, &p.narrow, probe);
+                probes += 1;
+            }
             for ([_]usize{ 3, 4 }) |sbn| {
                 if (verify_joined_cap >= sbn * 2) {
                     const srows: usize = @min(v_row_cap, verify_joined_cap / sbn);
@@ -2237,14 +2315,14 @@ pub fn record(xfm: *Trunk, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConf
             if (join_rows >= 2 and join_rows < v_row_cap) {
                 try measureProbe(xfm, p, &p.narrow, .{ .kind = .verify_rows, .rows = join_rows, .batch_n = 2, .n = deep -| join_rows });
                 probes += 1;
-                const wide_join_bn: usize = @min(p.joined / join_rows, mtp_bn);
+                const wide_join_bn: usize = @min(verify_joined_cap / join_rows, mtp_bn);
                 if (wide_join_bn > 2) {
                     try measureProbe(xfm, p, &p.narrow, .{ .kind = .verify_rows, .rows = join_rows, .batch_n = wide_join_bn, .n = deep -| join_rows });
                     probes += 1;
                 }
             }
             if (v_row_cap >= 4 and p.joined >= 4) {
-                const four_bn: usize = @min(p.joined / 4, mtp_bn);
+                const four_bn: usize = @min(verify_joined_cap / 4, mtp_bn, 8);
                 try measureProbe(xfm, p, &p.narrow, .{ .kind = .verify_rows, .rows = 4, .batch_n = 4, .n = deep -| 4 });
                 probes += 1;
                 if (four_bn > 4) {
@@ -2808,6 +2886,7 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
     norm.ids_cap = @max(in.ids_cap, 0);
     norm.logits_rows = @max(in.logits_rows, 0);
     var d = cooler_pipelines.beginEnvelopeDigest(envelope_arch, norm.manifest_key, norm.reach, norm.joined, MAX_BATCH_ROWS);
+    d.addInt("joined verify max rows", @intCast(qwen4_common.JOIN_LMHEAD_MAX_ROWS));
     d.addInt("mtp max depth", mtp_mod.MAX_DEPTH);
     if (norm.dflash_loaded) d.addInt("dflash verify max", @import("../sampler_draw.zig").max_rows);
     cooler_pipelines.hashStruct(&d, norm);
