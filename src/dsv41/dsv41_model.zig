@@ -4304,8 +4304,13 @@ fn passLayerWithAnchor(m: *Model, p: *Pass, li: usize, anchor_pin: ?AnchorPin) !
     }
 }
 
+pub var layer_inputs_for_test: ?*[cfg_mod.max_layers]usize = null;
+
 /// What a request's own rows take before layer `li`'s block: its Engram write and the DSpark targets its state keeps.
 pub fn layerInput(m: *Model, p: *Pass, li: usize, sc: *Scope, ev: *std.ArrayList(A), wait: bool) !void {
+    if (@import("builtin").is_test) {
+        if (layer_inputs_for_test) |counts| counts[li] += 1;
+    }
     const gpa = m.gpa;
     const L = p.ids.len;
     if (m.cfg.engram.layerAt(li)) |ei| {

@@ -1330,7 +1330,11 @@ test "DeepSeek live rollback: only a state still standing for the same history s
     try testing.expectEqual(@as(?usize, null), try live.pick(net.m, turn[0..19], false, max));
     try testing.expectEqual(@as(?usize, null), try live.pick(net.m, turn[0..20], false, max));
     try testing.expectEqual(@as(?usize, null), try live.pick(net.m, turn[0..30], false, 19));
-    try testing.expectEqual(@as(?usize, null), try live.pick(net.m, turn[0..30], true, max));
+    // Tool metadata can change without changing the token history. A changed token before the point still rules it out.
+    try testing.expectEqual(@as(?usize, 0), try live.pick(net.m, turn[0..30], true, max));
+    var divergent = turn_buf;
+    divergent[19] ^= 1;
+    try testing.expectEqual(@as(?usize, null), try live.pick(net.m, divergent[0..30], true, max));
     // Rows past what the prompt's own state would hold are not billed.
     try testing.expect(try dsv41_snapshot.liveRowsFit(net.m, 40));
     // Another state took the model's place.
