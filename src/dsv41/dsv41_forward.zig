@@ -1093,7 +1093,8 @@ fn buildLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *Join
     var new_unres = joined.spec;
     joined.spec = null;
     errdefer if (new_unres) |*u| u.deinit();
-    if (if (dim(out.x, 0) <= JOINED_NARROW_ROWS) m.activePassFixed() else null) |pf| {
+    const joined_width = dim(out.x, 0);
+    if (if (joined_width <= JOINED_NARROW_ROWS) m.activePassFixed() else null) |pf| {
         try w_mod.adoptFixedStream(pf, &rows.x_turn, &rows.cpre_turn, &rows.x, &rows.pre, out.x, out.pre, sc.s);
         if (new_unres) |*u| try w_mod.adoptFixedUnresolved(pf, &rows.unres_turn, u, sc.s);
     } else {
@@ -1102,14 +1103,11 @@ fn buildLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *Join
         rows.pre = out.pre;
     }
     if (new_unres) |u| try ev.append(gpa, u.idx);
-    // A run of consecutive resident layers (Loop-3 core `24..35` under `layerResident`) goes out as one command buffer,
-    // so the GPU gets one long uninterrupted burst per core pass instead of three fences through it. Streamed loads
-    // only (`residentRidesCB`): a full-resident pass keeps the 4-layer stride it was tuned to, and under TP the
-    // collective commits each layer.
+    // Match single-pass scheduling using the combined width of the joined requests.
     const on_engine = mlx.engine.isStream(m.s);
     const streamed = moe_mod.streamsExperts(&m.experts) and !tp.on();
     const core_end = dsv41_model.activeLoopCoreEnd(m);
-    if (li > 0 and (tp.on() or if (streamed) moe_mod.residentRidesCB(m.cfg.layers, core_end, li) else (li & 3) != 3) and on_engine and moe_mod.residentLayer(m.moeCtx(), li) and new_unres == null) {
+    if (li > 0 and (tp.on() or if (streamed) moe_mod.residentRidesCB(m.cfg.layers, core_end, li) else dsv41_model.residentRidesCB(m.cfg.layers, li, joined_width)) and on_engine and moe_mod.residentLayer(m.moeCtx(), li) and new_unres == null) {
         return .{ .unres = null, .committed = false };
     }
     try ev.append(gpa, rows.x);

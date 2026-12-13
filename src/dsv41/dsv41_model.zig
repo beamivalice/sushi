@@ -355,6 +355,7 @@ pub const Model = struct {
     index_stream_tile: usize = mla.INDEX_STREAM_TILE,
     /// Tests: false keeps the compressed and index rows in the activation dtype, the packed form's reference.
     pack_kv: bool = true,
+    route_stats: ?*RouteStats = null,
     /// Tests: each layer completes on the GPU before the next is built, the decode schedule's reference.
     sync_layers: bool = false,
     /// Prefill layers allowed in flight: a layer is submitted, not waited on, and the host waits only for the oldest of
@@ -715,6 +716,10 @@ pub const Model = struct {
     pub fn deinit(self: *Model) void {
         moe_mod.drainQuietly(self.pipeCtx(), null);
         if (self.adaptive_modes) |modes| modes.release(self);
+        if (self.route_stats) |stats| {
+            if (stats.visits != 0) stats.report();
+            self.gpa.destroy(stats);
+        }
         if (self.profile) |pf| self.gpa.destroy(pf);
         if (self.dec_state) |*st| st.deinit();
         if (self.bound) |r| {
@@ -1036,6 +1041,10 @@ pub fn init(gpa: std.mem.Allocator, cfg: Config, weights: *model_weights.Weights
         .drop = opts.drop,
     };
     errdefer m.deinit();
+    if (optInSwitchOn("SUSHI_DSV41_ROUTE_STATS")) {
+        m.route_stats = try gpa.create(RouteStats);
+        m.route_stats.?.* = .{};
+    }
     var batch: InitBatch = .{};
     m.init_batch = &batch;
     defer {
@@ -1284,6 +1293,10 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
     const x1 = ffn_in.x1;
     const h2 = ffn_in.h2;
     const r = ffn_in.r;
+    if (m.route_stats) |stats| {
+        if (li < c.layers and rows >= 4 and rows <= 32 and plan_api.session.mode != .dry)
+            try stats.record(sc, rows, r.idx);
+    }
     const sf = ffn_in.sf;
     const folded = !project and moe_mod.foldsExpand(mctx, sh, li, x1);
     moe_mod.expands_folded += @intFromBool(folded);
@@ -4348,6 +4361,53 @@ const BuildOut = struct {
     committed: bool = true,
 };
 
+/// Physical indices repeat in the loop. Keep the Engram kickoff and first short burst,
+/// then let Cooler split longer runs at its own dispatch and freed-byte limits.
+pub fn residentRidesCB(layers: usize, li: usize, rows: usize) bool {
+    if (li == 0 or li == 3 or li + 1 >= layers) return false;
+    return if (rows <= NARROW_ROWS) (li & 15) != 15 else (li & 3) != 3;
+}
+
+const RouteStats = struct {
+    visits: u64 = 0,
+    total_rows: u64 = 0,
+    total_slots: u64 = 0,
+    unique_experts: u64 = 0,
+    hits: [4]u64 = @splat(0),
+
+    fn add(self: *RouteStats, rows: usize, ids: []const u32) void {
+        var counts: [384]u32 = @splat(0);
+        for (ids) |id| {
+            if (id >= counts.len) return;
+            counts[id] += 1;
+        }
+        self.visits += 1;
+        self.total_rows += rows;
+        self.total_slots += ids.len;
+        for (counts) |n| {
+            if (n == 0) continue;
+            self.unique_experts += 1;
+            self.hits[@min(n, 4) - 1] += 1;
+        }
+    }
+
+    fn record(self: *RouteStats, sc: *Scope, rows: usize, idx: A) !void {
+        const ids = try sc.astype(idx, .uint32);
+        try mlx.check(mlx.mlx_array_eval(ids));
+        self.add(rows, try mlx.hostResult(u32, ids, null));
+        if (self.visits == 640) {
+            self.report();
+            self.* = .{};
+        }
+    }
+
+    fn report(self: *const RouteStats) void {
+        log.info("[dsv41-route-stats] visits={d} total_rows={d} total_slots={d} unique_experts={d} hits_eq_1={d} hits_eq_2={d} hits_eq_3={d} hits_ge_4={d}\n", .{
+            self.visits, self.total_rows, self.total_slots, self.unique_experts, self.hits[0], self.hits[1], self.hits[2], self.hits[3],
+        });
+    }
+};
+
 fn buildLayer(m: *Model, p: *Pass, li: usize) !BuildOut {
     const gpa = m.gpa;
     if (p.tail) |t| if (li == m.ced_split.?) {
@@ -4422,14 +4482,11 @@ fn buildLayer(m: *Model, p: *Pass, li: usize) !BuildOut {
         try evalAll(ev.items);
         return .{ .unres = new_unres, .committed = true };
     }
-    // Submit layer 0 immediately (overlaps with `extendLazy`/Engram) and flush every 4 resident layers on full-resident
-    // loads; streamed loads coalesce runs of 12 consecutive resident layers (`residentRidesCB`, e.g. Loop-3 core 24..35)
-    // into one CB per core pass. When `tp.on()`, `tp.sum` already commits at Attention and MoE, so skip the trailing
-    // `asyncEval` to coalesce `hcExpand` into the next layer's Attention CB.
+    // Streamed runs retain their core boundaries. TP already submits at both reductions.
     const on_engine = mlx.engine.isStream(m.s);
     const streamed = moe_mod.streamsExperts(&m.experts) and !tp.on();
     const core_end = activeLoopCoreEnd(m);
-    if (li > 0 and (tp.on() or if (streamed) moe_mod.residentRidesCB(m.cfg.layers, core_end, li) else (li & 3) != 3) and on_engine and moe_mod.residentLayer(mctx, li) and new_unres == null) {
+    if (li > 0 and (tp.on() or if (streamed) moe_mod.residentRidesCB(m.cfg.layers, core_end, li) else residentRidesCB(m.cfg.layers, li, L)) and on_engine and moe_mod.residentLayer(mctx, li) and new_unres == null) {
         return .{ .unres = null, .committed = false };
     }
     // On Cooler, skip the redundant trailing `asyncEval` when either:
@@ -4959,4 +5016,30 @@ pub fn dsparkCalibrate(m: *Model, ids: []const u32, main_rows: A, anchors: []con
         pre = try sc.keep(out.pre);
         try evalAll(&.{ x, pre });
     }
+}
+
+// Compile-time unit checks keep these pure scheduling and counting contracts next to
+// the model without requiring a Metal device or a model fixture.
+comptime {
+    for (0..64) |visit| {
+        const li = if (visit < 36) visit else if (visit < 60) 24 + (visit - 36) % 12 else visit - 24;
+        const flush = switch (visit) {
+            0, 3, 15, 31, 43, 55, 63 => true,
+            else => false,
+        };
+        if (residentRidesCB(40, li, NARROW_ROWS) == flush or residentRidesCB(40, li, 1) == flush)
+            @compileError("unexpected resident loop flush boundary");
+        if (residentRidesCB(40, li, NARROW_ROWS + 1) != (li != 0 and li % 4 != 3))
+            @compileError("unexpected wide resident flush boundary");
+    }
+}
+
+comptime {
+    @setEvalBranchQuota(4000);
+    var stats: RouteStats = .{};
+    stats.add(5, &.{ 383, 1, 383, 1, 383, 2, 383, 2, 1, 0 });
+    stats.add(4, &.{ 383, 1, 2, 0 });
+    if (stats.visits != 2 or stats.total_rows != 9 or stats.total_slots != 14 or
+        stats.unique_experts != 8 or !std.mem.eql(u64, &stats.hits, &.{ 5, 1, 1, 1 }))
+        @compileError("unexpected per-visit routed expert multiplicities");
 }
