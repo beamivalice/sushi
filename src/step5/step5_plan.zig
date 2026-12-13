@@ -26,7 +26,8 @@ const Readout = Model.Readout;
 const Drafter = step5_mtp.Drafter;
 
 const joined_rows_max: usize = @intCast(exl3.project_rows.NAX_ROWS_MAX);
-pub const max_group_templates: usize = 48;
+// At 64 rows, 16 slots admit 3 uniform, 3 × 15 mixed and 4 two-tier templates.
+pub const max_group_templates: usize = 64;
 
 // Compile-time single-source pins: `step5_bill.zig` stays strictly MLX-free (host tier), so every shared
 // bill/storage constant is locked to its storage/prefix/sched definition here.
@@ -1465,8 +1466,9 @@ test "step5 plan: joined-groups verify templates and batched draft widths stay b
             var templates: [max_group_templates][joined_rows_max]u16 = undefined;
             const cnt = groupWidthTemplates(drafts, joined, sl, &templates);
             try t.expect(cnt > 0 and cnt < max_group_templates);
-            try t.expect(groupDraftWidth(drafts, joined, sl) > 0);
-            try t.expect(groupDraftWidth(drafts, joined, sl) <= drafts);
+            if (joined == 64 and sl == 16) try t.expectEqual(52, cnt);
+            const width = groupDraftWidth(drafts, joined, sl);
+            try t.expect(width > 0 and width <= drafts);
             for (templates[0..cnt]) |row| {
                 var sum: usize = 0;
                 for (row[0..sl]) |w| {

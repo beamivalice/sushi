@@ -4514,6 +4514,18 @@ test "packed prefill: three MTP prompts match solo chunk and tail captures and f
                 }
                 try forwardQwen4PrefillRows(x, tokens[0..n_slots], ctxs[0..n_slots], row_ptrs[0..n_slots]);
             }
+            // Both packed passes still own their wide banks. Detach the tail views so
+            // the independent solo forwards can reuse one bank while the chunk stays live.
+            if (wide_and_cached and mlx.engine.isStream(x.s)) {
+                const wide = mlx.engine.widePhase();
+                defer wide.end();
+                for (rows[0..n_slots]) |*row| {
+                    const all = &row.spans[1].all;
+                    const copy = try @import("../mlx_util.zig").materializedOwnedCopy(x.s, all.*);
+                    _ = mlx.mlx_array_free(all.*);
+                    all.* = copy;
+                }
+            }
             for (0..n_slots) |i| {
                 const row = &rows[i];
                 const ctx = ctxs[i];

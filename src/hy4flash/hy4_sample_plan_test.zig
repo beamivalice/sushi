@@ -516,7 +516,7 @@ test "hy4 sample plan: multi-slot batched verdicts run as ONE narrow execution w
     try testing.expect(st.rows_max >= joined);
     try fillLogits(a, m);
 
-    const max_slots = sample_plan.max_verdict_rows;
+    const max_slots = sample_plan.max_group_verdict_rows / 2;
     const Case = struct {
         cuts: [max_slots]usize,
         n: usize,
@@ -555,7 +555,8 @@ test "hy4 sample plan: multi-slot batched verdicts run as ONE narrow execution w
         defer for (views[0..cs.n]) |v| if (v.ctx != null) {
             _ = mlx.mlx_array_free(v);
         };
-        var slots: [max_slots]scheduler.Slot = undefined;
+        const slots = try a.alloc(scheduler.Slot, cs.n);
+        defer a.free(slots);
         var batch: [max_slots]*scheduler.Slot = undefined;
         var ids_slices: [max_slots][]const u32 = undefined;
         var verify_idx: [max_slots]usize = undefined;

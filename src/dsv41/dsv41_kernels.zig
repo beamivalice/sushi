@@ -5196,7 +5196,7 @@ const HC_STAGE_FAST_BODY: [:0]const u8 =
     \\  const int l = l0 + int(role);
     \\  if (l >= L) return;
     \\  const device T* xr = x + size_t(l) * 4 * D;
-    \\  const float4 cp = *(const device float4*)(cpre + l * 4);
+    \\  const float4 cp = dsv41_ld4(cpre + l * 4);
     \\  float ss = 0.0f, sq0 = 0.0f, sq1 = 0.0f, sq2 = 0.0f, sq3 = 0.0f;
     \\  T hv[8][4];
     \\  #pragma clang loop unroll(full)
@@ -5331,7 +5331,7 @@ const HC_STAGE_FAST_BODY: [:0]const u8 =
     \\}
 ;
 
-var hc_stage_fast_def = Def{ .name = "dsv41_hc_stage_fast", .ins = &.{ "x", "fn", "w", "cpre", "scale", "base", "eps" }, .outs = &.{ "h_out", "z_part" }, .source = HC_STAGE_FAST_SOURCE };
+var hc_stage_fast_def = Def{ .name = "dsv41_hc_stage_fast", .ins = &.{ "x", "fn", "w", "cpre", "scale", "base", "eps" }, .outs = &.{ "h_out", "z_part" }, .source = HC_STAGE_FAST_SOURCE, .header = VEC_LOAD_HEADER };
 
 /// Fast decode-width expanded hyper-connection stage (`HC = 4, MIX = 24, D <= 8192, D % 4 == 0`):
 /// fuses `hcExpand(x, y, post, comb) -> x1_out` with `hcStageFast(x1_out, cpre, norm_w, hw, eps)`, eliminating the
@@ -5359,8 +5359,8 @@ const HC_STAGE_FAST_EX_BODY: [:0]const u8 =
     \\  const device T* xr = x + size_t(l) * 4 * D;
     \\  const device T* yr = y + size_t(l) * D;
     \\  device T* x1r = x1_out + size_t(l) * 4 * D;
-    \\  const float4 cp = *(const device float4*)(cpre + l * 4);
-    \\  const float4 po = *(const device float4*)(post + l * 4);
+    \\  const float4 cp = dsv41_ld4(cpre + l * 4);
+    \\  const float4 po = dsv41_ld4(post + l * 4);
     \\  const float4 cb0 = *(const device float4*)(comb + l * 16 + 0);
     \\  const float4 cb1 = *(const device float4*)(comb + l * 16 + 4);
     \\  const float4 cb2 = *(const device float4*)(comb + l * 16 + 8);
@@ -5438,7 +5438,7 @@ const HC_STAGE_FAST_EX_BODY: [:0]const u8 =
     \\if (RBLK == 1) {
     \\  const device T* xr = x + size_t(l0) * 4 * D;
     \\  const device T* yr = y + size_t(l0) * D;
-    \\  const float4 po = *(const device float4*)(post + l0 * 4);
+    \\  const float4 po = dsv41_ld4(post + l0 * 4);
     \\  const float4 cb0 = *(const device float4*)(comb + l0 * 16 + 0);
     \\  const float4 cb1 = *(const device float4*)(comb + l0 * 16 + 4);
     \\  const float4 cb2 = *(const device float4*)(comb + l0 * 16 + 8);
@@ -5489,7 +5489,7 @@ const HC_STAGE_FAST_EX_BODY: [:0]const u8 =
     \\  for (int r = 0; r < 8; ++r) {
     \\    if (r < RBLK && l0 + r < L) {
     \\      // Uniform coefficient loads avoid a separate threadgroup staging barrier.
-    \\      const float4 po = *(const device float4*)(post + (l0 + r) * 4);
+    \\      const float4 po = dsv41_ld4(post + (l0 + r) * 4);
     \\      const float4 cb0 = *(const device float4*)(comb + (l0 + r) * 16 + 0);
     \\      const float4 cb1 = *(const device float4*)(comb + (l0 + r) * 16 + 4);
     \\      const float4 cb2 = *(const device float4*)(comb + (l0 + r) * 16 + 8);
@@ -5531,7 +5531,7 @@ const HC_STAGE_FAST_EX_BODY: [:0]const u8 =
     \\}
 ;
 
-var hc_stage_fast_ex_def = Def{ .name = "dsv41_hc_stage_fast_ex", .ins = &.{ "x", "y", "post", "comb", "cpre", "w", "fn", "scale", "base", "eps" }, .outs = &.{ "h_out", "z_part", "x1_out" }, .source = HC_STAGE_FAST_EX_SOURCE };
+var hc_stage_fast_ex_def = Def{ .name = "dsv41_hc_stage_fast_ex", .ins = &.{ "x", "y", "post", "comb", "cpre", "w", "fn", "scale", "base", "eps" }, .outs = &.{ "h_out", "z_part", "x1_out" }, .source = HC_STAGE_FAST_EX_SOURCE, .header = VEC_LOAD_HEADER };
 var hc_split_part_def = Def{ .name = "dsv41_hc_split_part", .ins = &.{ "z", "eps" }, .outs = &.{ "pre", "post", "comb" }, .source = HC_SPLIT_PART_SOURCE };
 
 pub fn hcStageFastFits(x: A, hw: HcWeights) bool {

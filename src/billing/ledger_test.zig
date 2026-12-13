@@ -97,6 +97,10 @@ test "an over-release is clamped to what its line holds, never wrapping the sum,
     try t.expectEqual(@as(u64, 900), l.committed());
     try t.expectEqual(@as(u64, 0), l.releaseUnderflows());
 
+    // These three deliberate underflows warn in production.
+    const previous_level = t.log_level;
+    defer t.log_level = previous_level;
+    t.log_level = .err;
     // Releasing past a line's own bytes gives back only those bytes: the sum never wraps toward 2^64.
     l.release(.state, 301);
     try t.expectEqual(@as(u64, 1), l.releaseUnderflows());

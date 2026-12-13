@@ -2081,6 +2081,7 @@ const ProbeRows = struct {
     slots: [8]*Slot = undefined,
 
     fn init(self: *ProbeRows) void {
+        self.xfm.arch_state = .{};
         self.xfm.spec = .{ .round_cost = .{ .layout = .long } };
         self.model.handle = arch_handle.fixtureHandle(&self.xfm);
         var gen: Generator = undefined;

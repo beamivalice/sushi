@@ -4156,7 +4156,7 @@ test "settings api: unloaded stubFit uses static hardware concurrency cap instea
     for ([_]struct { arch: []const u8, cap: u32 }{
         .{ .arch = "hy_v4_flash", .cap = want_slot_cap },
         .{ .arch = "step5_vl", .cap = want_slot_cap },
-        .{ .arch = "deepseek_v41", .cap = want_slot_cap },
+        .{ .arch = "deepseek_v41", .cap = hw_cap },
         .{ .arch = "qwen4_exp", .cap = hw_cap },
     }) |tc| {
         if (arch_config.ofConfigType(tc.arch) == null) continue;

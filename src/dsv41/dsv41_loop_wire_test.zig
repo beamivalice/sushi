@@ -907,8 +907,7 @@ test "dsv41 loop wire: prefix-cache namespace isolation, extra_rings capture/res
     try testing.expect(!std.mem.eql(u8, k_t2, k_cd));
     try testing.expect(!std.mem.eql(u8, k_stock, k_cd));
 
-    // 2b. D97 envelopeKeyFor, archWarmMarker, and scopeKey separate different loop adapter geometries
-    // (.trainer vs .sushi with identical core_start/core_end/depth/cd_armed).
+    // Adapter round changes the arena and warm sweep. The shader scope shares identical kernel geometry.
     const exp_sushi = try writeSyntheticLoopExport(gpa, io, tmp.dir, "loop_pfx_sushi", &tiny_cfg, .{ .round = .sushi });
     defer gpa.free(exp_sushi);
     var srv_sushi = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_sushi, .depth = 2 }, false, true);
@@ -922,7 +921,8 @@ test "dsv41 loop wire: prefix-cache namespace isolation, extra_rings capture/res
     try testing.expect(!std.mem.eql(u8, &wm_tr, &wm_su));
     const sk_tr = dsv41_pipelines.scopeKey(&srv_t2.config);
     const sk_su = dsv41_pipelines.scopeKey(&srv_sushi.config);
-    try testing.expect(!std.mem.eql(u8, &sk_tr, &sk_su));
+    try testing.expectEqualSlices(u8, &sk_tr, &sk_su);
+    try testing.expect(!std.mem.eql(u8, &sk_tr, &dsv41_pipelines.scopeKey(&srv_stock.config)));
 
     // 3. Billing: active loop bills loopResidentBytes + loopExtraRingBytes; stock stays strictly lower and byte-identical.
     try testing.expect(arch.residentExtra(&srv_t2.config) > arch.residentExtra(&srv_stock.config));

@@ -674,7 +674,7 @@ test "qwen4 plan_exec: 32-row joined decode decouples MTP/verify-only fixed ring
         try p.makeLogitsBlocks(&xfm);
         try p.makePassFixed(&xfm);
 
-        try t.expectEqual(@as(usize, 36), nonNull(&p.decode_logits_fixed));
+        try t.expectEqual(@as(usize, 2 * 32), nonNull(&p.decode_logits_fixed));
         try t.expectEqual(@as(usize, qwen4_plan.max_mtp_joined_slots + 2), nonNull(&p.verify_logits_fixed));
         try t.expectEqual(@as(usize, 40), nonNull(&p.hidden_fixed));
         try t.expectEqual(@as(usize, 4 + qwen4_plan.max_mtp_joined_slots + 4), nonNull(&p.hidden_all_fixed));
@@ -701,6 +701,7 @@ test "qwen4 plan_exec: 32-row joined decode decouples MTP/verify-only fixed ring
         try p.makeLogitsBlocks(&xfm);
         try p.makePassFixed(&xfm);
 
+        try t.expectEqual(@as(usize, 16), nonNull(&p.decode_logits_fixed));
         try t.expectEqual(verify_max * vocab, mlx.mlx_array_size(p.verify_joined_fixed[0].?));
         try t.expectEqual(@as(usize, 10), nonNull(&p.verify_logits_fixed));
         try t.expectEqual(@as(usize, 16), nonNull(&p.hidden_fixed));

@@ -551,7 +551,9 @@ test "cooler contract: a Qwen turn that ends on a padded joined tick, its recurr
                 scheduler.cullDecoding(sch);
             }
             // A padded forward is not its rows' solo arithmetic: the next turn's tokens are not pinned here.
-            const r = try replyEndTurn(&ld, dir, &.{ .{ .prompt = bufs[0][0..600], .max = 48 }, .{ .prompt = bufs[1][0..640], .max = 48 } }, 12, false);
+            // Keep both requests below the planner's probe threshold through the final tick.
+            const limit = @import("mtp_group_planner.zig").PROBE_MIN_ROOM - 1;
+            const r = try replyEndTurn(&ld, dir, &.{ .{ .prompt = bufs[0][0..600], .max = limit }, .{ .prompt = bufs[1][0..640], .max = limit } }, 12, false);
             try testing.expectEqual(@as(u32, 0), r.planner[2]);
         }
     }.run);

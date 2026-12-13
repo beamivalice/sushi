@@ -3469,8 +3469,9 @@ fn checkCoolerRow32OnFixture(comptime fixture_env: [:0]const u8, comptime verify
             try ld.loadServedWith(dir, verify_cap);
             defer _ = ld.close();
 
-            try testing.expectEqual(@as(?usize, 32), arch_sched.rowCap(&ld.config));
-            try testing.expectEqual(@as(usize, 32), arch_sched.coolerRows(&ld.config).rows);
+            const cap = arch_sched.hwJoinedRowsMax();
+            try testing.expectEqual(@as(?usize, cap), arch_sched.rowCap(&ld.config));
+            try testing.expectEqual(cap, arch_sched.coolerRows(&ld.config).rows);
 
             const turn = arch_handle.turnFor(ld.h, &ld.config);
             defer turn.end();

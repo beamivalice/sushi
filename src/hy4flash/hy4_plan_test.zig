@@ -2535,7 +2535,8 @@ test "hy4 plan: streamed STQ wide and narrow forwards reclaim host ring per laye
     var wide_need_3: u64 = 0;
     var wide_need_4: u64 = 0;
 
-    // 1. Wide prefill (64 rows > DECODE_ROWS_MAX) with 3 slots (max_groups=3) vs 4 slots (max_groups=2):
+    const wide_rows = @import("sushi_exl3").project_rows.NAX_ROWS_MAX + 16;
+    // 1. Wide prefill (past the joined limit) with 3 slots (max_groups=3) vs 4 slots (max_groups=2):
     // hostPicks and per-batch eval must reclaim host-ring bytes across layers and batches, keeping peak host
     // ring strictly below the unreclaimed sum and independent of max_groups.
     inline for (.{ .{ 400_000, 3 }, .{ 600_000, 4 } }) |cfg| {
@@ -2551,7 +2552,7 @@ test "hy4 plan: streamed STQ wide and narrow forwards reclaim host ring per laye
         try testing.expectEqual(@as(u16, cfg[1]), engine.slotsPerLayer());
         try testing.expectEqual(@as(usize, 0), engine.grouped_union.len);
 
-        var passes = try hy4_plan.recordChecked(m, a, .{ .rows = 64, .readout = .last, .keep_hidden = false, .kv = m.req().kv, .n = 0, .phase = .wide }, 96);
+        var passes = try hy4_plan.recordChecked(m, a, .{ .rows = wide_rows, .readout = .last, .keep_hidden = false, .kv = m.req().kv, .n = 0, .phase = .wide }, 96);
         defer passes.deinit();
         var host_sum: u64 = 0;
         for (passes.traces[0].asks) |ak| if (ak.host and !ak.external) {
@@ -2564,7 +2565,7 @@ test "hy4 plan: streamed STQ wide and narrow forwards reclaim host ring per laye
     try testing.expectEqual(wide_need_4, wide_need_3);
 
     // 2. Live execution on streamed STQ (`slots = 5 < 8` kept, `max_groups = 2`, `union_within_cache = true`):
-    // both (a) wide 64 identical tokens and (b) narrow 8 identical tokens (`wide_rows = 0`, `groupCount == 1`)
+    // both (a) wide identical tokens and (b) narrow 8 identical tokens (`wide_rows = 0`, `groupCount == 1`)
     // must record both narrow group arms (`passes >= 2`), avoid `error.WideFull`, and match pool logits.
     {
         var ld: contract.Load = undefined;
@@ -2590,12 +2591,12 @@ test "hy4 plan: streamed STQ wide and narrow forwards reclaim host ring per laye
             try testing.expect(narrow_passes.traces.len >= 2);
         }
 
-        // (a) Wide 64 identical tokens on planned arena vs pool.
+        // (a) Wide identical tokens on planned arena vs pool.
         {
             const reach: usize = 96;
-            const p = try hy4_plan.build(m, a, reach, drafter, m.req().kv, 64);
+            const p = try hy4_plan.build(m, a, reach, drafter, m.req().kv, wide_rows);
             defer p.deinit(a);
-            const same_wide: [64]u32 = @splat(0);
+            const same_wide: [wide_rows]u32 = @splat(0);
             const vocab: usize = @intCast(m.config.vocab);
 
             m.plans = null;

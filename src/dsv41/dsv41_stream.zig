@@ -3456,7 +3456,9 @@ test "dsv41 stq: default INT8 NAX prefill holds per-layer trace, streaming bit-i
     defer sc.deinit();
     const ids = try model_test.tokens(&sc, &fx);
     defer testing.allocator.free(ids);
-    try testing.expect(ids.len > exl3.project_rows.NAX_ROWS_MAX);
+    // Ordinary prefill uses the default projection mode, independent of the joined verify ceiling.
+    try testing.expect(ids.len > exl3.project_rows.rowsMax(.{}) and ids.len > exl3.kernels.DECODE_ROWS_MAX);
+    try testing.expect(ids.len > exl3.project_rows.ROW32_I8_MAX);
 
     var tt: w_mod.Trace = .{ .gpa = testing.allocator };
     defer tt.deinit();

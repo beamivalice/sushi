@@ -4,11 +4,13 @@
 //! the file offset AND the user buffer address are page-aligned; length alignment
 //! is not required (verified with `mincore` on Apple Silicon, 16 KiB pages: a
 //! 24 MiB unaligned pread leaves ~23 MiB resident, an offset+buffer-aligned one
-//! leaves 0). So every syscall here runs at a page-floored offset into a
-//! page-aligned window, and the payload is copied out. `scratch` must be at
+//! leaves 0). Each read window starts at a page-floored file offset with a
+//! page-aligned buffer. `scratch` must be at
 //! least one page, page-multiple-sized, and page-aligned; it is reused per
-//! window and never retained. At EOF a short read may truncate the trailing
-//! alignment padding but never the requested payload (`error.FillShortRead`).
+//! window and never retained. A short read ending in the skipped prefix
+//! requires a continuation at the exact next byte to distinguish EOF.
+//! At EOF a short read may truncate the trailing alignment padding but
+//! never the requested payload (`error.FillShortRead`).
 const std = @import("std");
 const io_util = @import("io_util.zig");
 
@@ -93,15 +95,19 @@ const CheckedReader = struct {
     direct_calls: usize = 0,
     destination: usize = 0,
     short_once: bool = false,
-    allow_unaligned_retry: bool = false,
+    remainder: []u8 = &.{},
+    next_offset: u64 = 0,
 
     fn pread(self: *CheckedReader, dst: []u8, offset: u64) !usize {
         const page = std.heap.pageSize();
-        if (!self.allow_unaligned_retry) {
-            try std.testing.expectEqual(@as(usize, 0), @intFromPtr(dst.ptr) % page);
-            try std.testing.expectEqual(@as(u64, 0), offset % page);
-            try std.testing.expectEqual(@as(usize, 0), dst.len % page);
+        if (@intFromPtr(dst.ptr) % page != 0 or offset % page != 0 or dst.len % page != 0) {
+            // Only the exact suffix of a short read can continue unaligned.
+            try std.testing.expect(self.remainder.len != 0);
+            try std.testing.expectEqual(self.next_offset, offset);
+            try std.testing.expectEqual(self.remainder.ptr, dst.ptr);
+            try std.testing.expectEqual(self.remainder.len, dst.len);
         }
+        self.remainder = &.{};
         try std.testing.expect(dst.len <= max_pread_bytes);
         self.calls += 1;
         if (@intFromPtr(dst.ptr) == self.destination) self.direct_calls += 1;
@@ -111,6 +117,8 @@ const CheckedReader = struct {
             self.short_once = false;
             n = @min(n, 37);
         }
+        self.remainder = dst[n..];
+        self.next_offset = offset + n;
         @memcpy(dst[0..n], self.bytes[@intCast(offset)..][0..n]);
         return n;
     }
@@ -170,7 +178,7 @@ test "uncached reads align every syscall and preserve unaligned payloads and EOF
 
     // Non-EOF short read returning fewer bytes than `head` (37 <= 50) must continue
     // filling rather than falsely failing with FillShortRead.
-    var sub_head = CheckedReader{ .bytes = source, .short_once = true, .allow_unaligned_retry = true };
+    var sub_head = CheckedReader{ .bytes = source, .short_once = true };
     try readWith(&sub_head, backing[3..][0..100], 50, scratch);
     try std.testing.expectEqualSlices(u8, source[50..][0..100], backing[3..][0..100]);
 

@@ -799,6 +799,12 @@ const ReduceKey = struct { hidden: c_int, rows: c_int, topk: c_int, out_dtype: m
 
 var fused_reduce_cfgs: kernel_src.CfgCache(ReduceKey, 16) = .{};
 
+// MLX binds a single row of four post weights as constant. Cooler uses the device load in its metallib.
+const reduce_expand_mlx = src_f16.metalReplaceFound(
+    rg_kernels.REDUCE_EXPAND_SOURCE,
+    "*(const device float4 *)(post + row * 4u)",
+    "float4(post[row * 4u], post[row * 4u + 1u], post[row * 4u + 2u], post[row * 4u + 3u])",
+);
 var fused_reduce_expand_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 /// The hyper-connection expand a decode reduce can write its sum through: the stream `x` `[rows, 4, hidden]`, the new
@@ -1261,7 +1267,7 @@ pub fn reduceFused(s: mlx.mlx_stream, down: mlx.mlx_array, rb: *const Ragged, sl
     };
     const ins = [_]mlx.mlx_array{ down, rb.svh[2], slots, scores, sdown, se.bank.down.svh, try unitScore(s) };
     if (expand) |e| {
-        const kernel = try kernels.getNamedKernel(&fused_reduce_expand_kernel, "sushi_exl3_down_reduce_fused_expand", &.{ "inner", "svh", "slots", "sc", "s_inner", "s_svh", "unit", "x1", "post", "comb" }, &.{"y"}, rg_kernels.REDUCE_EXPAND_SOURCE, "");
+        const kernel = try kernels.getNamedKernel(&fused_reduce_expand_kernel, "sushi_exl3_down_reduce_fused_expand", &.{ "inner", "svh", "slots", "sc", "s_inner", "s_svh", "unit", "x1", "post", "comb" }, &.{"y"}, reduce_expand_mlx, "");
         const ov = try kernels.applyOuts(s, kernel, &(ins ++ [_]mlx.mlx_array{ e.x, e.post, e.comb }), cfg, 1);
         defer _ = mlx.mlx_vector_array_free(ov);
         return getOut(ov, 0);

@@ -1431,7 +1431,7 @@ test "hy4 live: a next turn whose image differs from the last turn's (same place
     }.run);
 }
 
-test "hy4 live: a next turn whose tools differ from the last turn's does not continue its state (HY4_BF16_TINY)" {
+test "hy4 live: a tool flag change reuses matching tokens while changed tool tokens limit live reuse (HY4_BF16_TINY)" {
     try withLiveRig(struct {
         fn run(r: *LiveRig) !void {
             r.cold();
@@ -1439,7 +1439,13 @@ test "hy4 live: a next turn whose tools differ from the last turn's does not con
             try r.m.keepLivePoint();
             try r.forward(r.ids[10..20]);
             r.publish(r.ids[0..20], false, .{});
-            try testing.expectEqual(@as(?LiveRig.pc.LookupResult, null), try r.lookup(r.ids[0..30], true, null));
+            // Tools affect the forward only through their rendered tokens.
+            try testing.expectEqual(@as(usize, 20), (try r.lookup(r.ids[0..30], true, null)).?.matched);
+            var changed = r.ids[0..30].*;
+            changed[10] ^= 1;
+            try testing.expectEqual(@as(usize, 10), (try r.lookup(&changed, true, null)).?.matched);
+            changed[0] ^= 1;
+            try testing.expectEqual(@as(?LiveRig.pc.LookupResult, null), try r.lookup(&changed, true, null));
             // The request starts the state over: the record is let go (to SSD, when there is a tier).
             try testing.expectEqual(@as(?LiveRig.pc.LookupResult, null), try r.lookup(r.ids[0..30], false, null));
         }

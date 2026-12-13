@@ -896,7 +896,10 @@ pub fn qwen4MtpForwardBatched(
         // A short prompt may have no trunk slot to pair with an MTP slab. Keep
         // mixed eligibility on the per-slot attention path while joining the MLP.
         const mixed_offload = self.arch_state.qwen4.kv_offload != null and mixedOffloadRows(rows);
-        const batch_attn = equal_seq and rows.len > 1 and !mixed_offload and @import("../nax_gate.zig").verifyQmmNaxAvailable();
+        // Legacy MLX uses dynamic RoPE and multi-row projections for stacked attention.
+        // Preserve its solo head arithmetic before feeding the stream back into the next draft.
+        const batch_attn = equal_seq and rows.len > 1 and !mixed_offload and
+            mlx.engine.isStream(self.s) and @import("../nax_gate.zig").verifyQmmNaxAvailable();
 
         var fused_mixer_h: mlx.mlx_array = .{ .ctx = null };
         defer if (fused_mixer_h.ctx != null) {

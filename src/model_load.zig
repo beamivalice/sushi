@@ -237,6 +237,9 @@ pub const AsyncCpuPreload = struct {
     committed: bool = false,
     merged: bool = false,
 
+    // A settings save can race the synchronous caller before it claims the model.
+    pub threadlocal var on_started_for_test: ?*const fn (*AsyncCpuPreload) void = null;
+
     pub fn start(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8) !*AsyncCpuPreload {
         if (model_discovery.isGgufModelPath(io, model_dir)) return error.ModelFormatUnsupported;
 
@@ -272,6 +275,9 @@ pub const AsyncCpuPreload = struct {
             workerMain(p);
             break :blk null;
         };
+        if (comptime @import("builtin").is_test) {
+            if (on_started_for_test) |on_started| on_started(p);
+        }
         return p;
     }
 
