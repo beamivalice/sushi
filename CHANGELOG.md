@@ -4,6 +4,18 @@ sushi began as a fork of [mlx-serve](https://github.com/ddalcu/mlx-serve) and wa
 mlx-serve commit `ef5e667` (two commits after mlx-serve v26.9.4). This file covers sushi's own changes since then;
 earlier history is mlx-serve's, in that project's changelog.
 
+## v1.10.0-dev1 — Experimental SSD KV Offload, Packed Prefill, 64-Row Concurrency & M5 Ultra NAX (2026-12-13)
+
+### Features & Architecture
+- **Experimental SSD KV Offload (`--kv-offload on|off`, default `off`) (#848, #1016):** Engine-neutral SSD KV offload manager, slab pool, ClockRing, DiskTier `.kvp` two-FD prefix cache sidecars, async SSD I/O governor, D97 auto-billing & disk-space preflight, Zero-Event GPU-Direct `page_lut` with seamless SSD transition across Qwen4 (`qwen4_moe` + `qwen4_exp`), Step-5, and DeepSeek-V4.1, and Experimental controls in both CLI (`[Experimental]` help + runtime warning) and Web UI (Settings -> Advanced).
+- **Packed multi-request prefill (`#993`, `#1002`, `#1008`, `#1016`):** Packs concurrent waiting prefill prompts (`PACKED_GROUP_MIN_ROWS=2`, DeepSeek-V4.1 up to 16k packed rows, Qwen4/Flash-Next fixed-ring support, stepped-restore safe recruitment, and automatic gating when live KV offload is active).
+- **64-row concurrency & M5 NAX kernel wave (`#992–#1015`):** `GROUP=4 OTPT=2` SNAX experts, 64-row paired INT8 shared gate/up, BN=128 INT8 NAX MoE (`#1011`), 8 KiB `vqmm` TG scratch (`#1012`), dense quantized-KV split-K solo & batched attention on `hd=256` (`#1014`), GPU-core-scaled dense K-split folding (`#1015`), batched Markov draft uploads + pick-vector reuse (`#1009`), and 64-row verify/MTP planner parity.
+
+### Reliability & Hardening
+- **Metal 4 queue recovery & multi-runtime offload hardening (#1013, #1016):** Recovers stalled Metal 4 queues, discards failed open passes on non-stall GPU faults, advances monotonic `MTLSharedEvent` watermarks cleanly across Qwen4/Step-5/DS4.1 `resetAfterAbort()`, pins production `.kvp` sidecars in `DiskTier.kvp_pins`, and fixes Step-5 warmup slot reset, joined MTP-3 pool gating, DS4.1 offload sub-tile arena growth, and auto-context load-preview parity.
+
+---
+
 ## v1.9.3 — Metal 4 Backend, M5 Split-K NAX, 16k Prefill, Faster Streaming & Hardening (2026-12-09)
 
 Includes everything from `v1.9.3-dev1` below plus the full M5/Metal 4 performance wave, LAN admin & MCP Board, SIMD/Zig 0.14 serving speedups, and multi-round pre-release hardening.
