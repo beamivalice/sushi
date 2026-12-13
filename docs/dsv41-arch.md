@@ -102,8 +102,9 @@ mixes, sinks and the gate bias f32. Each backbone layer sits in its own shard (~
   the next pass takes them when its row ids are the same, else reads its own. A read takes up to `maxParThreads()` (default 64) threads
   (`readPartsFor`): on the release table a cold batch of random rows reads 29% sooner at 64 threads than at 16 and no sooner past that
   (3,072 rows 17.2 to 12.3 ms, 49,152 rows 254 to 180 ms; `2877a95e`, the read pattern replayed on the layer-1 table, arms interleaved).
-  A batch of 4,096 rows or more (`WIDE_READ_ROWS`, a prefill chunk's) reads on 4 threads while the pages are cached and
-  widens to `readParts` at the first physical read (`readWide`): 172,203 cached prose rows took 167 ms and 0.67 CPU s on
+  At creation, `RowCache` writes one byte per OS page of its budgeted weight and scale buffers so cold fills avoid first-touch faults.
+  On Darwin, uncached batches of at least 4,096 distinct misses (`WIDE_READ_ROWS`) start at the configured reader cap.
+  Page-cached `pread` starts with up to 4 readers and widens to `readPartsFor` at the first physical read (`readWide`). 172,203 cached prose rows took 167 ms and 0.67 CPU s on
   4 threads against 605 ms and 17.8 CPU s on 64, while 4.66 GB cold took 5.54 s on 4 against 1.55 s on 64. The n-gram hash and the compressed-vocabulary map
   are the reference's (`engram.py`); the map ships embedded (`src/dsv41/fixtures/dsv41_engram_token_map.bin`) and a pack's own
   `engram_token_map.json` outranks it. `tests/dsv41/dump_dsv41_token_map.py --check` re-derives it from `tokenizer.json`.

@@ -1548,7 +1548,7 @@ pub const Table = struct {
         /// Page-cached rows read fastest on a few threads (64 preads spend ~25x the CPU for the same rows); a batch that
         /// reaches the SSD needs the queue depth, so the first sign of a physical read widens the rest to `readParts`.
         fn readWide(self: *Job, n: usize, comptime diskBytes: fn () u64) !void {
-            const cached_readers = 4;
+            const cached_readers = @min(4, maxParThreads());
             var start: usize = 0;
             var end: usize = 256;
             var previous = diskBytes();
@@ -2992,6 +2992,9 @@ test "engram wide pread starts at SSD queue depth only when uncached" {
     defer table.close();
     var ids: [rows]u32 = undefined;
     for (&ids, 0..) |*id, i| id.* = @intCast(rows - 1 - i);
+    const saved = engram_store.par_threads_override;
+    defer engram_store.par_threads_override = saved;
+    engram_store.par_threads_override = 8;
     first_readers_for_test = 0;
     const direct = try table.read(testing.allocator, ids[0..WIDE_READ_ROWS]);
     defer direct.deinit(testing.allocator);
@@ -3000,16 +3003,25 @@ test "engram wide pread starts at SSD queue depth only when uncached" {
 
     setFdNoCache(table.fd, false);
     table.page_cache = true;
-    const primed = try table.read(testing.allocator, &ids);
-    primed.deinit(testing.allocator);
+    engram_store.par_threads_override = 1;
     peak_readers_for_test = 0;
+    const serial = try table.read(testing.allocator, ids[0..WIDE_READ_ROWS]);
+    serial.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), peak_readers_for_test);
+
+    engram_store.par_threads_override = 8;
+    first_readers_for_test = 0;
     const raw = try table.read(testing.allocator, &ids);
     defer raw.deinit(testing.allocator);
     try expectPatternRows(raw, &ids);
-    try testing.expectEqual(@as(usize, 4), peak_readers_for_test);
+    try testing.expectEqual(@as(usize, 4), first_readers_for_test);
 
     const MixedPages = struct {
         threadlocal var samples: usize = 0;
+
+        fn cached() u64 {
+            return 0;
+        }
 
         fn bytes() u64 {
             samples += 1;
@@ -3021,6 +3033,13 @@ test "engram wide pread starts at SSD queue depth only when uncached" {
     MixedPages.samples = 0;
     var job = Table.Job.fromTable(&table, &ids, null, raw.w, raw.s);
     defer job.deinit();
+    // Use a controlled counter so unrelated process I/O cannot widen the cached read.
+    peak_readers_for_test = 0;
+    try job.readWide(ids.len, MixedPages.cached);
+    try testing.expectEqual(@as(usize, 4), peak_readers_for_test);
+    try expectPatternRows(raw, &ids);
+    @memset(raw.w, 0);
+    @memset(raw.s, 0);
     try job.readWide(ids.len, MixedPages.bytes);
     try testing.expectEqual(maxParThreads(), peak_readers_for_test);
     try testing.expectEqual(@as(usize, 3), MixedPages.samples);
@@ -3081,7 +3100,6 @@ test "engram ReadPool and inline RowCache tryReadCached match Table.read without
     };
     try testing.expectEqual(@as(u64, rows), reads.load(.monotonic));
 }
-
 
 test "engram: priority Prefetch multi-row gather is bit-exact vs Table.read (c=4 joined parity)" {
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -3559,7 +3577,7 @@ test "engram: stuck pread times out, quarantines pool, serves fresh Prefetch, an
     const expected_off = heap_table.w_off + @as(u64, stuck_row) * heap_table.w_row;
     FaultHarness.block_off = expected_off;
     FaultHarness.block_len = heap_table.w_row;
-    FaultHarness.max_blocks = 1;
+    FaultHarness.max_blocks = engram_store.PF_WORKERS_MAX;
     FaultHarness.simulate_late_success = true;
 
     const pool = try ReadPool.create(testing.allocator);
@@ -3573,7 +3591,7 @@ test "engram: stuck pread times out, quarantines pool, serves fresh Prefetch, an
     heap_table.pool = pool;
     healthy_table.pool = pool;
 
-    // Queue pf1 (will block on stuck_row) and pf_queued behind it on the same core.
+    // Saturate the lazy runners so the next healthy job must stay queued until quarantine.
     var pf1_ids = [_]u32{ stuck_row, 12, 13, 14 };
     const tables1 = [_]*const Table{ heap_table, heap_table };
     const pf1 = try Prefetch.startWithPool(pool, testing.allocator, &tables1, &.{.{ .at = 0, .len = 1, .ids = &pf1_ids }}, 2, 1);
@@ -3581,6 +3599,13 @@ test "engram: stuck pread times out, quarantines pool, serves fresh Prefetch, an
 
     var queued_ids = [_]u32{ 1, 2 };
     const healthy_tables = [_]*const Table{&healthy_table};
+    for (1..engram_store.PF_WORKERS_MAX) |i| {
+        const job = try Prefetch.startWithPool(pool, testing.allocator, &healthy_tables, &.{.{ .at = 0, .len = 1, .ids = pf1_ids[0..1] }}, 1, 1);
+        // Drop the caller reference while the blocked runner still owns the job.
+        defer job.release();
+        defer job.requestStop();
+        try FaultHarness.waitBlocked(@intCast(i + 1));
+    }
     const pf_queued = try Prefetch.startWithPool(pool, testing.allocator, &healthy_tables, &.{.{ .at = 0, .len = 1, .ids = &queued_ids }}, 2, 1);
 
     // 1. pf1.take emits slow-read heartbeat(s), hits deadline, quarantines core1, and returns EngramReadTimeout.
@@ -3632,7 +3657,7 @@ test "engram: stuck pread times out, quarantines pool, serves fresh Prefetch, an
 
     // 8. Unblock detached worker #1: must exit cleanly without issuing new preads or leaking memory.
     FaultHarness.unblockAll();
-    try FaultHarness.waitDestroyed(3, 2, 1);
+    try FaultHarness.waitDestroyed(engram_store.PF_WORKERS_MAX + 2, 2, 1);
     try testing.expectEqual(@as(u32, 0), FaultHarness.preads_after_release);
 }
 
