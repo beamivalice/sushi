@@ -208,6 +208,9 @@ pub const SoloPolicy = struct {
     calib: Calibration = identityCalibration(),
     calib_tail: Calibration = tailCalibration(),
     cost: cost_model.SoloCost = .{},
+    // A warm serial probe can underprice cold SSD rounds. Keep fast backoff
+    // on the smoothed plain samples while verify pricing tracks the probe.
+    streamed_backoff_ms: ?f32 = null,
     group_prior_hits: f32 = group_prior_init,
     group_prior_trials: f32 = 1.0,
     group_accept_prior: f32 = group_prior_init,
@@ -331,7 +334,7 @@ pub const SoloPolicy = struct {
         self.observeCalib(p[0..n], verified -| 1, accepted);
         self.cost.observeRound(verified, verify_ms, draft_ms);
         const round_ms: f32 = draft_ms + verify_ms;
-        self.gate.observeRoundWithRef(round_ms, 1 + accepted, self.cost.plain_ms);
+        self.gate.observeRoundWithRef(round_ms, 1 + accepted, self.streamed_backoff_ms orelse self.cost.plain_ms);
     }
 
     pub fn observeGroupedRound(self: *SoloPolicy, conf: []const f32, verified: u32, accepted: u32) void {
@@ -359,6 +362,12 @@ pub const SoloPolicy = struct {
 
     pub fn observePlain(self: *SoloPolicy, ms: f32) void {
         const was_probe = self.gate.mode == .probe;
+        if (self.streamed_backoff_ms) |ref| {
+            var smoothed = self.cost;
+            smoothed.plain_ms = ref;
+            smoothed.observePlain(ms);
+            self.streamed_backoff_ms = smoothed.plain_ms;
+        }
         self.cost.observePlain(ms);
         self.gate.observePlain(ms);
         if (was_probe and self.gate.mode != .probe) self.syncPlainFromProbe();
@@ -366,21 +375,26 @@ pub const SoloPolicy = struct {
 
     pub fn observePipelinedPlain(self: *SoloPolicy, ms: f32) void {
         const was_probe = self.gate.mode == .probe;
+        self.streamed_backoff_ms = null;
         self.cost.observePipelinedPlain(ms);
         self.gate.observePlain(ms);
         if (was_probe and self.gate.mode != .probe) self.syncPlainFromProbe();
     }
 
-    /// When a serial probe finishes above a stale `plain_ms` prior (e.g. long context), snap `plain_ms`
-    /// up to the probe mean and clear pre-probe `step_ms` inflation before subsequent verifies price it.
+    /// A stale baseline biases marginal verify cost in the opposite direction.
     fn syncPlainFromProbe(self: *SoloPolicy) void {
         const serial_f64 = self.gate.serial_ms orelse return;
         if (!std.math.isFinite(serial_f64) or serial_f64 <= 0) return;
-        const serial: f32 = @min(@as(f32, @floatCast(serial_f64)), self.cost.plain_ms * 8.0);
-        if (serial > self.cost.plain_ms) {
-            const jumped = serial > self.cost.plain_ms * 1.10;
-            self.cost.plain_ms = serial;
-            if (jumped) self.cost.step_ms = @min(self.cost.step_ms, self.cost.prior);
+        const old = self.cost.plain_ms;
+        const serial = std.math.clamp(@as(f32, @floatCast(serial_f64)), old * 0.125, old * 8.0);
+        if (self.isStreamedCost() and !self.cost.pipelined_plain) {
+            self.streamed_backoff_ms = @max(self.streamed_backoff_ms orelse old, serial);
+        }
+        self.cost.plain_ms = serial;
+        if (serial > old * 1.10) {
+            self.cost.step_ms = @min(self.cost.step_ms, self.cost.prior);
+        } else if (serial < old * 0.90) {
+            self.cost.step_ms = @max(self.cost.step_ms, self.cost.prior);
         }
     }
 

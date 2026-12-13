@@ -44,8 +44,41 @@ pub fn stageBlock(xfm: *const Trunk) u32 {
 /// keep `drafter_rows.Cost`'s default priors when experts stream from SSD.
 pub fn soloCostPriors(xfm: *const Trunk) ?drafter_rows.CostPriors {
     if (!xfm.config.expert_resident) return null;
-    const world: u32 = if (dsv41_state.modelOf(xfm)) |m| (if (m.head_plan) |pl| pl.size else 1) else 1;
+    const model = dsv41_state.modelOf(xfm);
+    const world: u32 = if (model) |m| (if (m.head_plan) |pl| pl.size else 1) else 1;
     if (world >= 4) return .{ .plain_ms = 11.5, .step_ms = 0.65, .draft_ms = 1.4 };
     if (world >= 2) return .{ .plain_ms = 16.0, .step_ms = 1.2, .draft_ms = 2.0 };
-    return .{ .plain_ms = 24, .step_ms = 2.5, .draft_ms = 3.0 };
+    // TP1 stock decode is ~14 ms. Only trunk visits repeat, not DSpark.
+    var plain_ms: f32 = 14.5;
+    if (model) |m| if (m.loop) |lp| {
+        const layers: usize = m.cfg.layers;
+        if (lp.depth > 1 and layers > 0) {
+            plain_ms *= @as(f32, @floatFromInt(layers + lp.extraLayers())) / @as(f32, @floatFromInt(layers));
+        }
+    };
+    return .{ .plain_ms = plain_ms, .step_ms = 2.5, .draft_ms = 3.0 };
+}
+
+pub fn testLoopCostPriors() !void {
+    const model = @import("dsv41_model.zig");
+    var xfm: Trunk = undefined;
+    xfm.config = .{ .expert_resident = true };
+    xfm.arch_state = .{};
+    var m: model.Model = undefined;
+    m.cfg = .{ .layers = 40 };
+    m.head_plan = null;
+    m.loop = null;
+    xfm.arch_state.dsv41.model = &m;
+    const stock = soloCostPriors(&xfm).?;
+    try std.testing.expectEqual(@as(f32, 14.5), stock.plain_ms);
+    var lp: model.Loop = undefined;
+    var meta: @TypeOf(lp.meta) = undefined;
+    meta.core_start = 10;
+    meta.core_end = 22;
+    lp.meta = meta;
+    lp.depth = 1;
+    m.loop = &lp;
+    try std.testing.expectEqual(stock, soloCostPriors(&xfm).?);
+    lp.depth = 3;
+    try std.testing.expectApproxEqAbs(@as(f32, 23.2), soloCostPriors(&xfm).?.plain_ms, 0.001);
 }
