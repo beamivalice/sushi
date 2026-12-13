@@ -747,7 +747,7 @@ pub fn tailUnread(window: usize, rows: usize, ahead_min_rows: usize, holds_point
     return window > 0 and !holds_point and rows > window and ahead_min_rows > window;
 }
 
-fn loopCdFor(ctx: *const ForwardCtx, req: ?*dsv41_model.Request) bool {
+pub fn loopCdFor(ctx: *const ForwardCtx, req: ?*dsv41_model.Request) bool {
     if (ctx.enable_thinking) |et| {
         if (req) |r| r.thinking = et;
         return dsv41_loop.cdApplies(et, true);

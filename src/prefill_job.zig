@@ -85,6 +85,11 @@ pub const PackedRow = struct {
     prefilled: model_handle.PrefilledRow = .{},
     checkpoint: ?SSMCheckpoint = null,
 
+    pub fn canShareCheckpoint(row: *const PackedRow, write_through: bool) bool {
+        // The suffix runs before the job can stage the point. Its ring writes must not mutate that point.
+        return write_through and row.tail.len == 0;
+    }
+
     /// The checkpoint taken between the joint forwards, if it is the one asked for.
     pub fn takeCheckpoint(row: *PackedRow, pos: usize) ?SSMCheckpoint {
         const cp = row.checkpoint orelse return null;
@@ -192,7 +197,7 @@ pub const PackedGroup = struct {
         if (mlx.mlx_vector_array_size(vec) > 0) try mlx.check(mlx.mlx_eval(vec));
         for (group.rows[0..group.n]) |*row| if (row.cp_pos) |pos| {
             const j = row.job.?;
-            row.checkpoint = try generate_mod.capturePrefillCheckpoint(j.allocator, xfm, &j.ctx, j.arch_request, pos, j.options.write_through_hook != null);
+            row.checkpoint = try generate_mod.capturePrefillCheckpoint(j.allocator, xfm, &j.ctx, j.arch_request, pos, row.canShareCheckpoint(j.options.write_through_hook != null));
         };
         try group.forwardSpans(xfm, false);
     }
@@ -999,7 +1004,9 @@ pub const PrefillJob = struct {
         // already-resident state.
         const abs_end_for_cp2 = end + self.ssm_cp_offset;
         if (self.want_ssm_cp and self.cp_grid > 0 and abs_end_for_cp2 % self.cp_grid == 0 and prefix_arch.restorableCheckpoint(self.arch_request, abs_end_for_cp2)) {
-            const cp = try generate_mod.capturePrefillCheckpoint(allocator, xfm, ctx, self.arch_request, abs_end_for_cp2, options.write_through_hook != null);
+            // A packed suffix has already advanced the live state past this stride boundary.
+            const packed_cp = if (self.packed_row) |row| row.takeCheckpoint(abs_end_for_cp2) else null;
+            const cp = packed_cp orelse try generate_mod.capturePrefillCheckpoint(allocator, xfm, ctx, self.arch_request, abs_end_for_cp2, options.write_through_hook != null);
             self.ssm_checkpoints.append(allocator, cp) catch |e| {
                 var doomed = cp;
                 doomed.deinit(allocator);
