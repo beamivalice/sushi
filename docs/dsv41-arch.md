@@ -1301,6 +1301,9 @@ retention off unless `--prefix-cache-mem` names a size. With no flags every turn
   loads, or `arch/sched.streamedRowsCap` on multi-request streamed Cooler loads with working-set headroom). Both
   resident and qualifying streamed Cooler loads must be width-exact (`Config.widthExactLayout`, `Model.widthExact`): the
   release's FP8/FP4 layout and tighter streamed caches serve one row.
+  Only the initial `cpre` seed is identical across rows. Later splits retain the joined tensor before releasing its
+  handles. When every request commits on Cooler without fixed pass storage, DSpark rejoins rows per target before
+  joining features. Route replay skips the window copy when each ring fits its own chunk plus `window - 1` prior rows.
   The warm runs one `.rows` forward at every width the load joins (`warmOwnRows`, 2 to `maxJoinedRows`): past 8 rows
   an exact, wide forward's pipelines carry its row count, and without DSpark's verify rounds no other warm runs one.
   An Engram layer with an STQ table gathers every request's ids at once and projects them in one launch
