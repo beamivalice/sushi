@@ -447,7 +447,17 @@ test "step5 offload: forwardAttnJoinedGroups bit-exact parity across BF16/kv8/kv
             }
             var o: Ops = .{ .s = s };
             defer o.deinit();
-            const want = try step5_forward.forwardAttnJoinedGroups(&o, testing.allocator, &cfg, &layer, bx, &ram_ptrs, &row_lens, &positions);
+            const want = if (tight) blk: {
+                var parts: [3]Arr = undefined;
+                var r0: usize = 0;
+                for (0..3) |i| {
+                    const r1 = r0 + row_lens[i];
+                    const xi = try o.slice(bx, 0, @intCast(r0), @intCast(r1));
+                    parts[i] = try step5_forward.forwardAttn(&o, testing.allocator, &cfg, &layer, xi, &ram_states[i], @intCast(cur_pos[i]), null, null);
+                    r0 = r1;
+                }
+                break :blk try o.concat(&parts, 0);
+            } else try step5_forward.forwardAttnJoinedGroups(&o, testing.allocator, &cfg, &layer, bx, &ram_ptrs, &row_lens, &positions);
             const got = try step5_forward.forwardAttnJoinedGroups(&o, testing.allocator, &cfg, &layer, bx, &off_ptrs, &row_lens, &positions);
             try expectBitExactBf16(got, want);
             if (tight) {
@@ -710,10 +720,6 @@ test "step5 offload: Two-FD .kvp commit + restore + #640 unaligned prefix trunca
     try testing.expect(m.own.state[0].dsa.offload.?.tails.find(3) != null);
     try testing.expect(!try step5_prefix.restoreKvOffloadSidecar(&xfm, &xfm.cache, null, null, &other, 2, prefix_t, 0, s));
 
-    m.own.reset();
-    _ = try rt.endRequest(0, null);
-    try testing.expect(!other.isKvpPinned(2));
-
     // 2. Build all-RAM reference truncated at prefix_t=29 (also provides exact summary + pending_k/z for restore).
     var ram_ref = makeDsaState(&cfg, kv_cfg);
     defer ram_ref.deinit();
@@ -737,6 +743,7 @@ test "step5 offload: Two-FD .kvp commit + restore + #640 unaligned prefix trunca
     try testing.expectEqualSlices(u8, rt.manager.pool.slabBytes(restored_tail), rt.manager.pool.slabBytes(snapshot_tail));
     m.own.state[0].dsa.detachOffload();
     _ = try rt.endRequest(0, null);
+    try testing.expect(!other.isKvpPinned(2));
 
     // Populate restored summary ([0..3]) & pending_k/z (5 rows) matching prefix_t=29.
     {
