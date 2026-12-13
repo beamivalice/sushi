@@ -1171,7 +1171,9 @@ test "resource lanes classify pso and gpu steps accurately across domains, alone
         try std.testing.expectEqual(expected_domain, d.lane);
         for (d.steps) |s| {
             const lane = s.lane orelse d.lane;
-            if (std.mem.eql(u8, s.name, "cooler-prefill-bill")) {
+            if (std.mem.eql(u8, s.name, "cooler-prefill-bill") or
+                std.mem.eql(u8, s.name, "test-kv-offload-gpu"))
+            {
                 try std.testing.expectEqual(Lane.gpu, lane);
             } else {
                 try std.testing.expectEqual(expected_domain, lane);
