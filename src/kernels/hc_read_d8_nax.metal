@@ -25,7 +25,9 @@ const int K_by_p = K / 4;
 const int K_by_gs = K / 64;
 const int l_row = int(lane >> 1);
 const int l_half = int(lane & 1u);
-const int swiz_w = (l_row & 3) << 3;
+// In four-element units row bit 0 selects bank bit 3 via the stride.
+// XOR bits 1:2 into bits 0:1 for stores and bit 1 into bit 2 for fragment reads.
+const int swiz_w = ((l_row & 6) << 1) ^ ((l_row & 2) << 3);
 const int wrow = r0 + l_row;
 const short2 fc = hcn_frag_coord(ushort(lane));
 const device T* xa = xn_in + (size_t)row0 * (size_t)K;
@@ -47,15 +49,14 @@ for (int k = k_begin; k < k_end; k += 256) {
   threadgroup T* dst_row = wt + l_row * 32;
   #pragma clang loop unroll(full)
   for (int i = 0; i < 4; ++i) {
-    const int ii = (l_row + i) & 3;
-    const uint32_t wv = (ii == 0) ? wv4.x : ((ii == 1) ? wv4.y : ((ii == 2) ? wv4.z : wv4.w));
+    const uint32_t wv = wv4[i];
     const uchar4 qb = as_type<uchar4>(wv);
     const vec<T, 4> v = vec<T, 4>(
         static_cast<T>(sc * float(qb.x) + bi_v),
         static_cast<T>(sc * float(qb.y) + bi_v),
         static_cast<T>(sc * float(qb.z) + bi_v),
         static_cast<T>(sc * float(qb.w) + bi_v));
-    const int col = l_half * 16 + ii * 4;
+    const int col = l_half * 16 + i * 4;
     *(threadgroup vec<T, 4>*)(dst_row + (col ^ swiz_w)) = v;
   }
   simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -66,7 +67,7 @@ for (int k = k_begin; k < k_end; k += 256) {
   #pragma clang loop unroll(full)
   for (short r = 0; r < 2; ++r) {
     const int br = int(fc.y) + int(r) * 8;
-    const int bswiz = (br & 3) << 3;
+    const int bswiz = ((br & 6) << 1) ^ ((br & 2) << 3);
     const vec<T, 4> q0 = *(const threadgroup vec<T, 4>*)(wt + br * 32 + (int(fc.x) ^ bswiz));
     const vec<T, 4> q1 = *(const threadgroup vec<T, 4>*)(wt + br * 32 + ((16 + int(fc.x)) ^ bswiz));
     B0[4 * r] = q0[0];
@@ -106,10 +107,13 @@ if (INJ && sg == 0u) {
     const int b = tg_y * slices_per_k + lb;
     const int k_ip = b * 128 + int(lane) * 4;
     const device T* iwp = iw + (size_t)k_ip * 4;
-    const float4 iw0 = float4(*(const device vec<T, 4>*)(iwp));
-    const float4 iw1 = float4(*(const device vec<T, 4>*)(iwp + 4));
-    const float4 iw2 = float4(*(const device vec<T, 4>*)(iwp + 8));
-    const float4 iw3 = float4(*(const device vec<T, 4>*)(iwp + 12));
+    // Two aligned 16-byte loads per lane, preserving the four channel vectors.
+    const vec<T, 8> iw01 = *(const device vec<T, 8>*)(iwp);
+    const vec<T, 8> iw23 = *(const device vec<T, 8>*)(iwp + 8);
+    const float4 iw0 = float4(iw01[0], iw01[1], iw01[2], iw01[3]);
+    const float4 iw1 = float4(iw01[4], iw01[5], iw01[6], iw01[7]);
+    const float4 iw2 = float4(iw23[0], iw23[1], iw23[2], iw23[3]);
+    const float4 iw3 = float4(iw23[4], iw23[5], iw23[6], iw23[7]);
     for (int r = 0; r < 16; ++r) {
       if (r >= rows_rem) break;
       const float4 nv = float4(*(const device vec<T, 4>*)(xa + (size_t)r * (size_t)K + (size_t)k_ip));
