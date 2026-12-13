@@ -2855,8 +2855,22 @@ const FailNextLoad = struct {
 test "a setting saved after a cold load read its settings and before it claims the model keeps that load's failure from being stored" {
     const io = testing.io;
     if (@import("arch/registry.zig").ofModelType("qwen4_exp") == null) return error.SkipZigTest;
-    const C = struct {
-        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    const Preload = model_load.AsyncCpuPreload;
+    const Save = struct {
+        registry: *ModelRegistry,
+        target: *LoadedModel,
+        server_wide: bool,
+        before_claim: bool = false,
+
+        threadlocal var current: *@This() = undefined;
+
+        fn afterSettings(preload: *Preload) void {
+            const self = current;
+            self.before_claim = self.target.state == .unloaded;
+            if (self.server_wide) self.registry.forgetLoadFailures() else self.registry.forgetLoadFailure(self.target);
+            // Make a bad tokenizer visible to pollEarlyError before the inference thread can answer.
+            preload.join();
+        }
     };
     // The save names this model, or a server key and so every model; the load then fails on the inference thread, or
     // at its files.
@@ -2869,11 +2883,7 @@ test "a setting saved after a cold load read its settings and before it claims t
         try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = "{\"chat_template\":\"x\"}" });
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const dir = buf[0..try tmp.dir.realPath(io, &buf)];
-        // tokenizer.json is a FIFO the load reads after its settings (`model_settings.overrideFor`): until the test
-        // writes it, the load has read its settings and not claimed the model.
-        var fifo_buf: [std.fs.max_path_bytes + 32]u8 = undefined;
-        const fifo = try std.fmt.bufPrintSentinel(&fifo_buf, "{s}/tokenizer.json", .{dir}, 0);
-        if (C.mkfifo(fifo.ptr, 0o600) != 0) return error.MkfifoFailed;
+        try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = row.tokenizer });
 
         var reg = try ModelRegistry.init(testing.allocator, io, null, 2, 0, null);
         defer reg.deinit();
@@ -2885,24 +2895,14 @@ test "a setting saved after a cold load read its settings and before it claims t
         const it = try std.Thread.spawn(.{}, FailNextLoad.run, .{&infer});
         defer it.join();
         defer infer.end();
-        var call: ModelCall = .{ .sch = &sch, .id = "b", .load = true };
-        const t = try std.Thread.spawn(.{}, ModelCall.run, .{&call});
-        defer t.join();
-        // The writing end opens once the load opened its reading end.
-        var fd: c_int = -1;
-        for (0..20_000) |_| {
-            fd = std.c.open(fifo.ptr, .{ .ACCMODE = .WRONLY, .NONBLOCK = true });
-            if (fd >= 0) break;
-            const ts = std.c.timespec{ .sec = 0, .nsec = 1_000_000 };
-            _ = std.c.nanosleep(&ts, null);
-        }
-        if (fd < 0) return error.LoadNeverReadItsTokenizer;
-        try testing.expectEqual(model_registry_mod.LoadState.unloaded, target.state);
-        if (row.server_wide) reg.forgetLoadFailures() else reg.forgetLoadFailure(target);
-        _ = std.c.write(fd, row.tokenizer.ptr, row.tokenizer.len);
-        _ = std.c.close(fd);
-        try testing.expect(call.answeredWithin(20_000));
-        try testing.expectError(error.LoadFailed, call.got);
+        var save = Save{ .registry = reg, .target = target, .server_wide = row.server_wide };
+        Save.current = &save;
+        Preload.on_started_for_test = Save.afterSettings;
+        defer Preload.on_started_for_test = null;
+        var report: LoadReport = .{};
+        try testing.expectError(error.LoadFailed, sch.ensureLoaded("b", &report));
+        try testing.expect(save.before_claim);
+        try testing.expectEqual(@as(?anyerror, if (row.tokenizer[0] == '{') error.FileNotFound else error.SyntaxError), report.failed);
         // The load ran on the settings read before the save: the next request loads again.
         try testing.expectEqual(model_registry_mod.LoadState.unloaded, target.state);
     }

@@ -582,16 +582,12 @@ test "fixed_ring: writeFixed, storeFixed, keepOne, ensureCap, ensureShape refuse
             try t.expectEqual(shape_ptr0, mlx.engine.storePointer(shape_slot.?));
 
             // A non-donatable MLX array in a fixed slot must also refuse (never bypass sole() and CoW onto the arena).
-            const mlx_s = mlx.gpuStream();
-            var mlx_slot: ?Arr = null;
-            defer freeOne(&mlx_slot);
-            mlx_slot = blk_m: {
-                var m = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(m);
-                try mlx.check(mlx.mlx_zeros(&m, &[_]c_int{ 2, 2 }, 2, .float32, mlx_s));
-                try mlx.check(mlx.mlx_array_eval(m));
-                break :blk_m m;
+            var mlx_slot: ?Arr = blk: {
+                const makers = mlx.engine.makers(false);
+                defer makers.end();
+                break :blk try mlx.newData(&vals, &.{ 2, 2 }, .float32);
             };
+            defer freeOne(&mlx_slot);
             var mlx_view = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(mlx_view);
             try mlx.check(mlx.mlx_array_set(&mlx_view, mlx_slot.?));
