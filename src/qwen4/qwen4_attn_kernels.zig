@@ -480,9 +480,15 @@ fn getQkNormRope256Kernel() !mlx.mlx_fast_metal_kernel {
 }
 
 const Qk256CfgKey = struct { hq: c_int, hk: c_int, seq: c_int, rd: c_int, dtype: mlx.mlx_dtype };
-var qk256_fused_cfgs = QsaCfgCache(Qk256CfgKey, 1){};
+// Keep the four geometry slots independent for each decode/verify width.
+var qk256_fused_cfgs: [64]QsaCfgCache(Qk256CfgKey, 1) = @splat(.{});
 
-/// One fused dispatch for hd-256 heads at S in 1..16: per-head RMSNorm +
+pub fn cachedQk256Config(key: Qk256CfgKey) bool {
+    if (key.seq < 1 or key.seq > qk256_fused_cfgs.len) return false;
+    return qk256_fused_cfgs[@intCast(key.seq - 1)].get(key) != null;
+}
+
+/// One fused dispatch for hd-256 heads: per-head RMSNorm +
 /// partial RoPE for q AND k, emitting the transposed [1,H,S,256] layout.
 /// `angles` is the [S*RD] f32 table from `ropeAngleRows` (row p = position
 /// offset+p). Null → caller keeps the composed chain.
@@ -512,9 +518,11 @@ pub fn fusedQkNormRope256(
 
     // One pipeline serves every width (the kernel reads S from q's shape); a config is kept for decode widths only.
     const key = Qk256CfgKey{ .hq = hq, .hk = hk, .seq = seq, .rd = rd, .dtype = dt };
-    const kept = seq <= 32;
+    const kept = seq <= qk256_fused_cfgs.len;
     const qk256_fused_cfg = blk: {
-        if (qk256_fused_cfgs.get(key)) |hit| break :blk hit[0];
+        if (kept) {
+            if (qk256_fused_cfgs[@intCast(seq - 1)].get(key)) |hit| break :blk hit[0];
+        }
         const config = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(config);
         const oq_shape = [_]c_int{ 1, hq, seq, 256 };
@@ -527,7 +535,7 @@ pub fn fusedQkNormRope256(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "HQ", hq));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "HK", hk));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RD", rd));
-        if (kept) qk256_fused_cfgs.put(key, .{config});
+        if (kept) qk256_fused_cfgs[@intCast(seq - 1)].put(key, .{config});
         break :blk config;
     };
     defer if (!kept) {

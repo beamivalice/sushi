@@ -926,3 +926,44 @@ test "verify_moe: Cooler affine joined projections scale to 32 rows while legacy
 /// A unit test's cache stands for one request whose end lies past every row the test writes: the +25% policy alone
 /// sizes its grows (`KVCache.heldRows`).
 const test_request_end: usize = 1 << 20;
+
+test "Qwen fused QK256 and indexer Q retain 40 and 64 row configs across width changes" {
+    const attn = @import("qwen4_attn_kernels.zig");
+    const select = @import("qwen4_qsa_select.zig");
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    var prng = std.Random.DefaultPrng.init(0x4064);
+    const norm = try rand(prng.random(), &.{256}, 1, s);
+    defer _ = mlx.mlx_array_free(norm);
+    const eps = try mlx.newFloat(1e-6);
+    defer _ = mlx.mlx_array_free(eps);
+    const zeros: [65 * 64]f32 = @splat(0);
+    for ([_]c_int{ 40, 64, 33, 48, 56, 32, 65 }) |seq| {
+        const angles = try mlx.newData(&zeros, &.{seq * 64}, .float32);
+        defer _ = mlx.mlx_array_free(angles);
+        const q = try rand(prng.random(), &.{ 1, seq, 1, 256 }, 1, s);
+        defer _ = mlx.mlx_array_free(q);
+        const pair = (try attn.fusedQkNormRope256(s, q, q, norm, norm, angles, eps, 1, 1, seq, 64)) orelse return error.QkDeclined;
+        defer _ = mlx.mlx_array_free(pair[0]);
+        defer _ = mlx.mlx_array_free(pair[1]);
+        try mlx.check(mlx.mlx_array_eval(pair[0]));
+        try mlx.check(mlx.mlx_array_eval(pair[1]));
+        var flat = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(flat);
+        try mlx.check(mlx.mlx_reshape(&flat, q, &.{ 1, seq, 256 }, 3, s));
+        const idx = (try select.fusedIdxQNormRope(s, flat, norm, angles, eps, 1, seq, 256, 64)) orelse return error.IdxDeclined;
+        defer _ = mlx.mlx_array_free(idx);
+        try mlx.check(mlx.mlx_array_eval(idx));
+    }
+    for ([_]c_int{ 40, 64 }) |seq| {
+        try testing.expect(attn.cachedQk256Config(.{ .hq = 1, .hk = 1, .seq = seq, .rd = 64, .dtype = .bfloat16 }));
+        try testing.expect(select.cachedIdxQConfig(.{ .nh = 1, .seq = seq, .hd = 256, .rd = 64, .dtype = .bfloat16 }));
+    }
+    try testing.expect(!attn.cachedQk256Config(.{ .hq = 1, .hk = 1, .seq = 65, .rd = 64, .dtype = .bfloat16 }));
+    try testing.expect(!select.cachedIdxQConfig(.{ .nh = 1, .seq = 65, .hd = 256, .rd = 64, .dtype = .bfloat16 }));
+}

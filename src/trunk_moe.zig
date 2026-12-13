@@ -226,7 +226,31 @@ fn computeMoeRouting(self: *const Trunk, router_logits: mlx.mlx_array, gate: ?Ro
 }
 // ── Sparse MoE MLP ──
 
-fn moeRouterLogits(self: *Trunk, router_x: mlx.mlx_array, mw: *const MoeMlpWeights) !mlx.mlx_array {
+pub fn moeJoinedRouter(self: *Trunk, joined_input: mlx.mlx_array, total_tokens: u64, mw: *const MoeMlpWeights) !?mlx.mlx_array {
+    // One router projection over the joined rows instead of one per slot: a
+    // per-slot call re-reads the [hidden, experts] router weight once per slot
+    // (each `seq == 1` slot declines the multi-row dense kernels, which need
+    // rows >= 2) and then pays an N-way concat to undo the split. Restrict to
+    // router kinds that preserve bit-exact 1-row arithmetic and zero extra
+    // Cooler scratch across 2..64 joined rows: dense weights (BF16 takes
+    // `mtp_dense_router_rows`, others decline to per-row matmuls inside
+    // `denseMatmul`) and 8-bit affine weights with biases (`mtp_qmv.matmul`).
+    // Other router kinds (4/6-bit affine, mxfp, fp8_block, trellis) and wider
+    // joins keep the per-slot loop.
+    const max_rows: u64 = if (mlx.engine.isStream(self.s)) 64 else 32;
+    const join_router = total_tokens >= 2 and total_tokens <= max_rows and switch (mw.router) {
+        .dense => true,
+        .affine => |*a| a.b.ctx != null and blk: {
+            const qp = try a.params(self.linearCtx(), joined_input);
+            break :blk qp.bits == 8 and qp.mode == .affine;
+        },
+        else => false,
+    };
+    if (!join_router) return null;
+    return try moeRouterLogits(self, joined_input, mw);
+}
+
+pub fn moeRouterLogits(self: *Trunk, router_x: mlx.mlx_array, mw: *const MoeMlpWeights) !mlx.mlx_array {
     if (try arch_moe.routerLogits(self, router_x, mw)) |logits| return logits;
     return mw.router.apply(self.linearCtx(), router_x);
 }
@@ -371,15 +395,16 @@ fn moeAddGatedShared(self: *Trunk, expert_sum: mlx.mlx_array, expert_x: mlx.mlx_
     return moeAddSharedDown(self, expert_sum, expert_x, down, mw, gate_logit);
 }
 
-fn moeAddSharedDown(self: *Trunk, expert_sum: mlx.mlx_array, expert_x: mlx.mlx_array, down: mlx.mlx_array, mw: *const MoeMlpWeights, gate_logit_in: ?mlx.mlx_array) !mlx.mlx_array {
+pub fn moeAddSharedDown(self: *Trunk, expert_sum: mlx.mlx_array, expert_x: mlx.mlx_array, down: mlx.mlx_array, mw: *const MoeMlpWeights, gate_logit_in: ?mlx.mlx_array) !mlx.mlx_array {
     if (gate_logit_in) |logit| return self.moeSharedGateTail(expert_sum, logit, down);
     const gate_logit = try self.moeSharedGateLogit(expert_x, mw);
     defer _ = mlx.mlx_array_free(gate_logit);
     return self.moeSharedGateTail(expert_sum, gate_logit, down);
 }
 
-fn moeAddSharedGateRows(self: *Trunk, expert_sum: mlx.mlx_array, joined_input: mlx.mlx_array, inputs: []const mlx.mlx_array, down: mlx.mlx_array, widths: []const c_int, mw: *const MoeMlpWeights) !?mlx.mlx_array {
-    if (!trunk_kernels.sharedGateRowsEligible(widths) or inputs.len != widths.len) return null;
+pub fn moeAddSharedGateRows(self: *Trunk, expert_sum: mlx.mlx_array, joined_input: mlx.mlx_array, inputs: []const mlx.mlx_array, down: mlx.mlx_array, widths: []const c_int, mw: *const MoeMlpWeights) !?mlx.mlx_array {
+    const max_rows: c_int = if (mlx.engine.isStream(self.s)) 64 else 32;
+    if (!trunk_kernels.sharedGateRowsEligibleFor(widths, max_rows) or inputs.len != widths.len) return null;
     const gate_logit = try self.qmatmul(joined_input, &mw.shared_expert_gate);
     defer _ = mlx.mlx_array_free(gate_logit);
     const result = try self.moeSharedGateTail(expert_sum, gate_logit, down);
@@ -450,32 +475,10 @@ pub fn moeVerifyRows(self: *Trunk, inputs: []const mlx.mlx_array, mw: *const Moe
     var joined_input = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(joined_input);
     try mlx.check(mlx.mlx_concatenate_axis(&joined_input, input_vec, 1, self.s));
-    // One router projection over the joined rows instead of one per slot: a
-    // per-slot call re-reads the [hidden, experts] router weight once per slot
-    // (each `seq == 1` slot declines the multi-row dense kernels, which need
-    // rows >= 2) and then pays an N-way concat to undo the split. Restrict to
-    // router kinds that preserve bit-exact 1-row arithmetic and zero extra
-    // Cooler scratch across 2..32 joined rows: dense weights (BF16 takes
-    // `mtp_dense_router_rows`, others decline to per-row matmuls inside
-    // `denseMatmul`) and 8-bit affine weights with biases (`mtp_qmv.matmul`).
-    // Other router kinds (4/6-bit affine, mxfp, fp8_block, trellis) and wider
-    // joins keep the per-slot loop.
-    var joined_router: mlx.mlx_array = .{ .ctx = null };
-    defer if (joined_router.ctx != null) {
-        _ = mlx.mlx_array_free(joined_router);
-    };
-    const join_router = total_tokens >= 2 and total_tokens <= 32 and switch (mw.router) {
-        .dense => true,
-        .affine => |*a| a.b.ctx != null and blk: {
-            const qp = try a.params(self.linearCtx(), joined_input);
-            break :blk qp.bits == 8 and qp.mode == .affine;
-        },
-        else => false,
-    };
-    if (join_router) {
-        joined_router = try moeRouterLogits(self, joined_input, mw);
-    } else {
-        joined_router = mlx.mlx_array_new();
+    const projection = try moeJoinedRouter(self, joined_input, total_tokens, mw);
+    var joined_router = projection orelse mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(joined_router);
+    if (projection == null) {
         var router_parts: [MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{ .ctx = null });
         defer {
             for (router_parts[0..inputs.len]) |part| {
