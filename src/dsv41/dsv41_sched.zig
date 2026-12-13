@@ -152,7 +152,7 @@ const cost_policy: group_policy.CostPolicy = .{
     // Streamed starts at `row_ms = 5.0` (matching partial-resident streaming ~3-5 ms/row) so cold-start
     // `require_measured_plain` does not lock out high-hit streamed loads at `q_min > 0.93`; slower SSD-bound
     // loads converge upward within 2 dense verify rounds.
-    .resident = .{ .base_ms = 24.0, .row_ms = 2.0, .draft_ms = 4.5, .cliff_rows = 0 },
+    .resident = .{ .base_ms = 24.0, .row_ms = 2.0, .draft_ms = 4.5, .cliff_rows = 0, .outlier_cap_mult = 2.5 },
     .streamed = .{
         .base_ms = 35.0,
         .row_ms = 5.0,
@@ -164,6 +164,7 @@ const cost_policy: group_policy.CostPolicy = .{
     .plain_row_drift = 0.02,
     .require_measured_plain = true,
     .guard_sparse_verify = true,
+    .stale_plain_rounds = 16,
     .row_alpha = .{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } },
 };
 
@@ -355,6 +356,25 @@ fn slotCopyEligible(gen: *const Generator, stream_exact: bool, layout_exact: boo
     return gen.prompt_ids_owned.len + gen.generated_ids.items.len >= @import("../mtp_lookup.zig").NGRAM - 1;
 }
 
+fn groupCostPolicy(layers: usize, extra: usize) group_policy.CostPolicy {
+    var policy = cost_policy;
+    if (layers > 0 and extra > 0) {
+        const ratio = @as(f64, @floatFromInt(layers + extra)) / @as(f64, @floatFromInt(layers));
+        policy.resident.base_ms *= ratio;
+        policy.resident.row_ms *= ratio;
+    }
+    return policy;
+}
+
+fn groupPhase(kind: mlx.engine.PassPhase.Kind, n: usize, rows: usize) mlx.engine.PassPhase {
+    return .{
+        .kind = kind,
+        .active_slots = @intCast(n),
+        .total_rows = @intCast(rows),
+        .verify_rows = @intCast(rows - n),
+    };
+}
+
 const GroupTraits = struct {
     pub const Model = *dsv41_model.Model;
     pub const Request = *dsv41_model.Request;
@@ -427,7 +447,16 @@ const GroupTraits = struct {
     }
 
     pub fn groupSched(xfm: *Trunk) *group_policy.GroupSchedState {
-        return &xfm.arch_state.dsv41.group_sched;
+        const gs = &xfm.arch_state.dsv41.group_sched;
+        // The shared scheduler's subsequent ensure is idempotent.
+        if (!gs.inited and xfm.config.expert_resident) {
+            if (modelOf(xfm)) |m| {
+                if (m.loop) |lp| {
+                    if (lp.depth > 1) gs.ensure(groupCostPolicy(m.cfg.layers, lp.extraLayers()), true);
+                }
+            }
+        }
+        return gs;
     }
 
     pub fn requestOf(ctx: *const ForwardCtx) ?Request {
@@ -566,6 +595,7 @@ const GroupTraits = struct {
     ) !?group_policy.PlainReason {
         const io_util = @import("../io_util.zig");
         const drafter_rows = @import("../drafter_rows.zig");
+        gs.cost.sunk_draft_ms = 0;
         const n = batch.len;
         const planned = dsv41_plan.groupPlanned(m);
         const copy_arm = Rounds.Hooks.copyArm(xfm);
@@ -725,9 +755,14 @@ const GroupTraits = struct {
         gs.draft_rr +%= 1;
 
         var draft_timer = io_util.Stopwatch.init(sch.io);
-        try dsv41_serving.dsv41DraftBatch(xfm, draft_reqs[0..n_dspark], draft_t1s[0..n_dspark], dspark_widths[0..n_dspark], scope.blocks[0..n_dspark], planned);
+        {
+            const prev_pp = mlx.engine.setPassPhase(groupPhase(.mtp_draft, n_dspark, n_dspark));
+            defer _ = mlx.engine.setPassPhase(prev_pp);
+            try dsv41_serving.dsv41DraftBatch(xfm, draft_reqs[0..n_dspark], draft_t1s[0..n_dspark], dspark_widths[0..n_dspark], scope.blocks[0..n_dspark], planned);
+        }
         scope.n_dspark_blocks = n_dspark;
         scope.draft_ns = draft_timer.read();
+        gs.cost.sunk_draft_ms = @as(f64, @floatFromInt(scope.draft_ns)) / 1e6;
 
         const explicit_depth = @import("../mtp_depth_bounds.zig").active.explicit();
         for (0..n_dspark) |k| {
@@ -851,8 +886,11 @@ const GroupTraits = struct {
         _: []usize,
         final_rows: []usize,
     ) group_sched.FinalizeWidthsDecision {
+        // Both fallback and verify pay the completed draft. Keep the measured plain baseline intact.
+        var allocation = gs.cost;
+        if (allocation.sunk_draft_ms > 0) allocation.plain_ms[n] = gs.cost.plainAt(n) + allocation.sunk_draft_ms;
         group_policy.allocateGroupWidthsPiecewise(
-            &gs.cost,
+            &allocation,
             n,
             cap,
             min_rows_slot,
@@ -867,10 +905,8 @@ const GroupTraits = struct {
                 break;
             }
         }
-        // Streamed-only `draft_ms`-aware gate: reject marginal 1-draft rounds (e.g. `rows=4` at `5.4 + 74.6 ms`
-        // for `3.65 tok` < plain `3 / 63.1`) so they do not underperform plain while resetting `plain_gain_streak`
-        // and starving `EpisodeGate`. Full-resident loads and zero-draft all-copy ticks are untouched.
-        if (any_verify and gs.cost.stream_mode and !any_forced and !gs.tick_all_copy and gs.cost.plainReady(n) and gs.cost.verifyReady()) {
+        // Charge predicted draft overhead only when no completed draft was timed.
+        if (any_verify and allocation.sunk_draft_ms == 0 and gs.cost.stream_mode and !any_forced and !gs.tick_all_copy and gs.cost.plainReady(n) and gs.cost.verifyReady()) {
             if (!group_policy.allocationBeatsPlainWithDraft(&gs.cost, n, final_rows[0..n], prob_slices, gs.cost.draft_ms)) {
                 @memset(final_rows[0..n], 1);
                 any_verify = false;
@@ -918,7 +954,7 @@ const GroupTraits = struct {
         reqs: []const Request,
         _: []const usize,
         seg_ids: []const []const u32,
-        _: usize,
+        total_rows: usize,
         nax_ok: bool,
         scope: *const DraftScope,
         rollback_reset: *bool,
@@ -932,6 +968,8 @@ const GroupTraits = struct {
         if (scope.planned and m.logits_fixed[0] != null) for (segs[0..n]) |sg| try m.makeRequestLogits(sg.request);
         rollback_reset.* = true;
         const joined = blk: {
+            const prev_pp = mlx.engine.setPassPhase(groupPhase(.decode_verify_mixed, n, total_rows));
+            defer _ = mlx.engine.setPassPhase(prev_pp);
             const push_nax = if (nax_ok) m.pushRowsLmHeadNax(true) else null;
             defer if (push_nax) |p| p.end();
             if (scope.planned) {
@@ -2001,11 +2039,11 @@ test "dsv41 State.group_sched isolates per-model gates/cost, pins cost_policy pr
     try std.testing.expectApproxEqAbs(@as(f64, 5.0), st_streamed.group_sched.cost.draft_ms, 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 0.02), cost_policy.plain_row_drift, 1e-9);
     try std.testing.expectEqual(@as(?f64, null), cost_policy.resident.plain_row_drift);
-    try std.testing.expectApproxEqAbs(@as(f64, 0.0), cost_policy.resident.outlier_cap_mult, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.5), cost_policy.resident.outlier_cap_mult, 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 0.08), cost_policy.streamed.plain_row_drift.?, 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 2.0), cost_policy.streamed.outlier_cap_mult, 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 0.02), st_resident.group_sched.cost.plain_row_drift, 1e-9);
-    try std.testing.expectApproxEqAbs(@as(f64, 0.0), st_resident.group_sched.cost.outlier_cap_mult, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.5), st_resident.group_sched.cost.outlier_cap_mult, 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 0.08), st_streamed.group_sched.cost.plain_row_drift, 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 2.0), st_streamed.group_sched.cost.outlier_cap_mult, 1e-9);
     try std.testing.expect(cost_policy.require_measured_plain);
@@ -3263,4 +3301,46 @@ test "dsv41_sched: block=16 fillSlotBounds clamps verify rows to ring_slack" {
     GroupTraits.fillSlotBounds(&m, &gs, &batch, &scope, 32, 2, &min_rows, &max_rows_slot, &prob_buf, &prob_slices, &unused);
     try testing.expect(max_rows_slot[0] <= dsv41_config.ring_slack);
     try testing.expect(group_sched.slotMaxDrafts(&gen, m.cfg.dspark.block, dsv41_config.ring_slack, 32, 2) <= dsv41_config.ring_slack - 1);
+}
+
+test "dsv41_sched grouped phase counts and loop priors" {
+    const testing = std.testing;
+    try testing.expectEqual(mlx.engine.PassPhase{ .kind = .mtp_draft, .active_slots = 3, .total_rows = 3 }, groupPhase(.mtp_draft, 3, 3));
+    try testing.expectEqual(mlx.engine.PassPhase{ .kind = .decode_verify_mixed, .active_slots = 4, .total_rows = 11, .verify_rows = 7 }, groupPhase(.decode_verify_mixed, 4, 11));
+    const loop = groupCostPolicy(40, 24);
+    try testing.expectApproxEqAbs(@as(f64, 38.4), loop.resident.base_ms, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 3.2), loop.resident.row_ms, 1e-9);
+    try testing.expectEqual(cost_policy.streamed, loop.streamed);
+    try testing.expectEqual(cost_policy.resident, groupCostPolicy(40, 0).resident);
+}
+
+test "dsv41_sched paid draft changes marginal width without changing plain timing" {
+    var m: dsv41_model.Model = undefined;
+    m.plans = null;
+    var gs: group_policy.GroupSchedState = .{};
+    gs.ensure(cost_policy, true);
+    gs.cost.observePlain(4, 32);
+    const mins: [4]usize = @splat(1);
+    const maxs: [4]usize = @splat(2);
+    const p = [_]f32{0.24};
+    const probs: [4][]const f32 = @splat(&p);
+    var perm: [4]usize = undefined;
+    var out: [4]usize = undefined;
+    for ([_]f64{ 0, 3.6 }, 1..) |paid, width| {
+        gs.cost.sunk_draft_ms = paid;
+        _ = GroupTraits.finalizeWidths(&m, &gs, 4, 8, false, &mins, &maxs, &probs, &mins, &perm, &out);
+        try std.testing.expectEqual(@as([4]usize, @splat(width)), out);
+        try std.testing.expectEqual(@as(f64, 32), gs.cost.plainAt(4));
+    }
+}
+
+test "dsv41_sched cost_model bounded narrow verify spike and stale plain recovery" {
+    var cost = group_policy.GroupCost.forLoad(cost_policy, true);
+    cost.observePlain(4, 32);
+    cost.observeVerify(4, 8, 320, 0, 0);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.75), cost.row_ms, 1e-9);
+    for (0..15) |_| cost.observePlainWithFillOptDrift(4, 34, null, false);
+    try std.testing.expectEqual(@as(f64, 2.75), cost.row_ms);
+    for (0..32) |_| cost.observePlainWithFillOptDrift(4, 34, null, false);
+    try std.testing.expect(cost.row_ms < 2.1 and cost.row_ms >= 2);
 }
