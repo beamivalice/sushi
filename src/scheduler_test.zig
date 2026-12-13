@@ -1833,11 +1833,15 @@ test "loopUnit advances work_epoch on pre-start cancel and preserves owed decode
         sch.deinitCleanupQueueForTest();
     }
     slot1.cancelled.store(true, .release);
-    var loop: LoopState = .{};
+    // Cancellation raced the opening of a packed group, before the lead arrived.
+    var group: prefill_job.PackedGroup = .{};
+    sch.packed_group = &group;
+    var loop: LoopState = .{ .packed_group = &group };
     defer loop.active.deinit(allocator);
     const epoch0 = sch.work_epoch;
     try testing.expect(loopUnit(&sch, &loop));
     try testing.expect(sch.work_epoch != epoch0);
+    try testing.expect(sch.packed_group == null);
 
     // 2. Cancelled mid-prefill: sibling cancel preserves both loop.share and loop.paid_for == slotA;
     // cancelling slotA itself clears loop.paid_for to null.
@@ -6784,4 +6788,19 @@ test "queue_ops: the decoding set's bucket keeps the two entries a slot and its 
         } else false;
         try std.testing.expect(found);
     }
+}
+
+test "packed prefill keeps a joint failure until the lead unwinds" {
+    const close = scheduler.inference_loop_mod.closePackedGroupIfDone;
+    var group: prefill_job.PackedGroup = .{ .n = 2, .done = true, .failed = error.OutOfMemory };
+    var loop: LoopState = .{ .packed_group = &group, .packed_recruit_depth = 1 };
+    var sch = Scheduler.initForTest(testing.io, testing.allocator);
+    sch.packed_group = &group;
+    close(&sch, &loop);
+    try testing.expect(group.failed.? == error.OutOfMemory);
+    try testing.expect(sch.packed_group == &group);
+    loop.packed_recruit_depth = 0;
+    close(&sch, &loop);
+    try testing.expect(sch.packed_group == null);
+    try testing.expect(group.failed == null);
 }

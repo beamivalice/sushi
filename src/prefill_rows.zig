@@ -8,8 +8,8 @@
 const std = @import("std");
 const testing = std.testing;
 
-/// The fewest rows that drain as a burst group: a pair prefills one by one, so its first row
-/// decodes (and warms its MTP head) while the second prefills.
+/// Minimum for draining extra slots after the first prefill unit. Packed pairs
+/// recruit within that first unit, independently of this drain threshold.
 pub const GROUP_MIN_ROWS: usize = 3;
 
 /// Maximum short prompts drained in one burst pass.

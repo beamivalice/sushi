@@ -21,12 +21,16 @@ const sc_mod = @import("dsv41_scope.zig");
 const A = sc_mod.A;
 const ci = sc_mod.ci;
 const max_rows = job.PACKED_GROUP_MAX_ROWS;
-const max_tokens = 4096;
+const max_tokens = @as(usize, @intCast(model.Model.ids_rows));
 
 pub fn packedMaxTokens(xfm: *const trunk.Trunk) usize {
     const m = state.modelOf(xfm) orelse return 0;
     const p = m.plans orelse return 0;
-    return @min(p.region_rows, xfm.config.static_prefill_chunk, model.Model.ids_rows, max_tokens);
+    return tokenLimit(p.region_rows, xfm.config.static_prefill_chunk, model.Model.ids_rows);
+}
+
+pub fn tokenLimit(region_rows: usize, static_chunk: usize, ids_rows: usize) usize {
+    return @min(region_rows, static_chunk, ids_rows, max_tokens);
 }
 
 pub fn supported(xfm: *const trunk.Trunk) bool {

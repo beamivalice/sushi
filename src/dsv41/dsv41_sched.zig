@@ -3410,7 +3410,10 @@ test "dsv41 packed prefill admits cold text with or without LoopCD and respects 
     m.experts.hook.all_resident = null;
     try testing.expect(!sched.packedPrefillEligible(&slot));
     m.experts.hook.all_resident = Hook.allResident;
-    try testing.expectEqual(4096, sched.packedMaxTokens(&xfm));
+    try testing.expectEqual(8192, sched.packedMaxTokens(&xfm));
+    plans.region_rows = 16384;
+    xfm.config.static_prefill_chunk = 16384;
+    try testing.expectEqual(8 * 2048, sched.packedMaxTokens(&xfm));
     var lp: dsv41_model.Loop = undefined;
     lp.depth = 3;
     lp.cd_omega = 0.15;

@@ -492,6 +492,7 @@ fn burstGroupSize(sch: *Scheduler, lead: *Slot) usize {
 
 /// One prefill unit of `slot`, then the loop's bookkeeping for it.
 fn runPrefillSlot(sch: *Scheduler, loop: *LoopState, slot: *Slot) bool {
+    defer closePackedGroupIfDone(sch, loop);
     // A slot cancelled before its first unit: finishSlot (not raw markFinished) so the metrics sink counts the
     // cancellation; safe pre-prefill, since the commit no-ops with decodeState() == null.
     if (slot.prefillDriver() == null and slot.cancelled.load(.acquire)) {
@@ -527,7 +528,6 @@ fn runPrefillSlot(sch: *Scheduler, loop: *LoopState, slot: *Slot) bool {
     }
     // A stream that ended outside a tick (cancelled, or finished by its connection) leaves `decoding` now.
     scheduler_mod.cullDecoding(sch);
-    closePackedGroupIfDone(sch, loop);
     return true;
 }
 
@@ -911,7 +911,7 @@ fn packedGroupWorthFormingFor(slots: []const *Slot, lead: *const LoadedModel) bo
         if (slot.model != lead) continue;
         if (!sched.packedPrefillEligible(slot)) continue;
         n += 1;
-        if (n >= prefill_job.PACKED_GROUP_MIN_ROWS) return true;
+        if (prefill_job.canPackRows(n)) return true;
     }
     return false;
 }
@@ -985,15 +985,11 @@ fn openPackedGroup(sch: *Scheduler, loop: *LoopState, max_tokens: usize) !*prefi
 /// Clears the scheduler's packed-group pointer once the group is done and every member's spans were taken
 /// (checked inline on `row.prefilled`, never dereferencing `row.job` which dies when a member enters decode),
 /// or when an opened group never recruited any member (e.g. lead cancelled or 1-token prompt).
-fn closePackedGroupIfDone(sch: *Scheduler, loop: *LoopState) void {
+pub fn closePackedGroupIfDone(sch: *Scheduler, loop: *LoopState) void {
     const group = loop.packed_group orelse return;
-    if (!group.done) {
-        if (loop.packed_recruit_depth == 0 and group.n == 0 and sch.packed_group == group) {
-            group.deinit();
-            sch.packed_group = null;
-        }
-        return;
-    }
+    // A failed flush releases every span. Outer arrivals still need to read group.failed.
+    if (loop.packed_recruit_depth != 0 or sch.packed_group != group) return;
+    if (!group.done and group.n != 0) return;
     for (group.rows[0..group.n]) |*row| {
         if (row.prefilled.next < row.prefilled.n_spans) return;
     }

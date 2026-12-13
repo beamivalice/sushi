@@ -65,15 +65,18 @@ pub fn stepChunkWidth(cur_chunk: usize, cap: usize) usize {
     return if (cap > 0) @min(cur_chunk, cap) else cur_chunk;
 }
 
-/// The fewest packed rows that forward jointly: a pair prefills one by one, so its first row decodes (and warms its
-/// MTP head) while the second prefills, which is worth more than one shared forward. Mirrors mlx-serve's `GROUP_MIN_ROWS`.
-pub const PACKED_GROUP_MIN_ROWS: usize = 3;
+/// Minimum eligible prompts for both scheduler recruitment and joint forwarding.
+pub const PACKED_GROUP_MIN_ROWS: usize = 2;
 /// The most packed rows that forward in one joint batch: bounded by `prefill_rows.GROUP_MAX_ROWS` (8) so Cooler's
 /// pre-allocated `decode_logits_fixed` (`>= 16`) and `hidden_fixed` (`>= 16`) rings never exhaust under concurrent decode.
 pub const PACKED_GROUP_MAX_ROWS: usize = @min(trunk.MAX_BATCH_ROWS, @import("prefill_rows.zig").GROUP_MAX_ROWS);
 /// The most uncached tokens a prompt brings to a packed group: its whole prefill must be one joint chunk span plus
 /// its snapshot-backoff tail, so the group is a short text-only prompt by construction.
 pub const PACKED_GROUP_MAX_TAIL: usize = 2048;
+
+pub fn canPackRows(n: usize) bool {
+    return n >= PACKED_GROUP_MIN_ROWS;
+}
 
 /// One prompt in a packed prefill group: what it asked for (`chunk`/`tail` token spans, `cp_pos` the snapshot taken
 /// between the joint forwards) and, after the joint forwards, its `PrefilledRow` of span logits/hiddens.
@@ -171,11 +174,11 @@ pub const PackedGroup = struct {
         if (row.prefilled.n_spans > 0) job.ctx.prefilled = &row.prefilled;
     }
 
-    /// Runs the joint forwards when at least `PACKED_GROUP_MIN_ROWS` prompts arrived; a lone arrival (or a pair)
+    /// Runs the joint forwards when at least `PACKED_GROUP_MIN_ROWS` prompts arrived; a lone arrival
     /// keeps the solo path — its spans stay empty and its own forwards run as usual.
     pub fn flush(group: *PackedGroup) void {
         group.done = true;
-        if (group.n < PACKED_GROUP_MIN_ROWS) return;
+        if (!canPackRows(group.n)) return;
         group.joint() catch |e| {
             group.failed = e;
             if (group.allocator) |a| for (group.rows[0..group.n]) |*row| row.deinit(a);
