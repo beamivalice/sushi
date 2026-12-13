@@ -154,6 +154,9 @@ pub const SoloCost = struct {
     plain_ms: f32 = default_plain_ms,
     verify_overhead_ms: ?f32 = null,
     pipelined_plain: bool = false,
+    // A warm serial probe can underprice cold SSD rounds. Keep fast backoff
+    // on the smoothed plain samples while verify pricing tracks the probe.
+    streamed_backoff_ms: ?f32 = null,
     step_ms: f32 = prior_step,
     draft_ms: f32 = default_draft_ms,
     /// The step `tick` drifts back to.
@@ -175,6 +178,11 @@ pub const SoloCost = struct {
         return ema * old + (1 - ema) * std.math.clamp(sample, old * 0.7, old * 1.5);
     }
 
+    fn updatePlain(self: *SoloCost, ms: f32) void {
+        self.plain_ms = bounded(self.plain_ms, ms);
+        if (self.streamed_backoff_ms) |ref| self.streamed_backoff_ms = bounded(ref, ms);
+    }
+
     pub fn verifyBase(self: *const SoloCost) f32 {
         return self.plain_ms + (self.verify_overhead_ms orelse 0);
     }
@@ -186,19 +194,19 @@ pub const SoloCost = struct {
             self.observeVerifyBase(ms);
             return;
         }
-        self.plain_ms = bounded(self.plain_ms, ms);
+        self.updatePlain(ms);
     }
 
     pub fn observePipelinedPlain(self: *SoloCost, ms: f32) void {
         if (!std.math.isFinite(ms) or ms <= 0) return;
-        self.plain_ms = bounded(self.plain_ms, ms);
+        self.updatePlain(ms);
         self.pipelined_plain = true;
     }
 
     pub fn observeVerifyBase(self: *SoloCost, ms: f32) void {
         if (!std.math.isFinite(ms) or ms <= 0) return;
         if (!self.pipelined_plain) {
-            self.plain_ms = bounded(self.plain_ms, ms);
+            self.updatePlain(ms);
             return;
         }
         const overhead = @min(@max(ms - self.plain_ms, 0), self.plain_ms * 0.5);

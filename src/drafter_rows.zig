@@ -801,3 +801,52 @@ test "drafter rows: observeRound tolerates verified == 0 without underflow and n
     for (p.calib.hit) |h| try testing.expect(std.math.isFinite(h));
     for (p.calib_tail.hit) |h| try testing.expect(std.math.isFinite(h));
 }
+
+test "drafter planner: warm probes preserve streamed fast backoff across plain and dismissed rounds" {
+    inline for (.{ false, true }) |pipeline| {
+        var p = Policy{};
+        var reference = Cost{};
+        p.gate.mode = .probe;
+        for (0..p.gate.cfg.probe_ticks) |_| {
+            if (pipeline) {
+                p.observePipelinedPlain(14);
+                reference.observePipelinedPlain(14);
+            } else {
+                p.observePlain(14);
+                reference.observePlain(14);
+            }
+        }
+        try testing.expectEqual(@as(f32, 14), p.cost.plain_ms);
+        p.gate.edge = 0;
+        p.observeRound(&.{0}, 2, 1, 4, 36);
+        try testing.expectEqual(@as(u32, 0), p.gate.owed);
+        reference.observeRound(1, 36, 4);
+        p.observeRound(&.{0}, 1, 0, 4, 36);
+        try testing.expectEqual(reference.plain_ms, p.cost.streamed_backoff_ms.?);
+    }
+}
+
+test "drafter planner: serial probes correct stale plain and marginal costs in both directions" {
+    inline for (.{ 14.0, 36.0 }) |ms| {
+        var p = Policy.initWithPriors(.{}, 5, .{ .plain_ms = 24, .step_ms = 2.5, .draft_ms = 3 });
+        p.cost.step_ms = if (ms < 24) 1.1 else 4;
+        p.gate.mode = .probe;
+        for (0..p.gate.cfg.probe_ticks) |_| p.observePipelinedPlain(ms);
+        try testing.expectEqual(@as(f32, ms), p.cost.plain_ms);
+        try testing.expectEqual(p.cost.prior, p.cost.step_ms);
+    }
+}
+
+test "drafter planner: probe clamp is relative to the smoothed baseline" {
+    inline for (.{ 0.01, 1000.0 }, .{ 0.125, 8.0 }) |ms, factor| {
+        var p = Policy.initWithPriors(.{}, 3, .{ .plain_ms = 14, .step_ms = 2.8, .draft_ms = 4.5 });
+        var baseline = p.cost;
+        p.gate.mode = .probe;
+        for (0..p.gate.cfg.probe_ticks) |_| {
+            baseline.observePlain(ms);
+            p.observePlain(ms);
+        }
+        try testing.expectEqual(baseline.plain_ms * factor, p.cost.plain_ms);
+        try testing.expectEqual(null, p.cost.streamed_backoff_ms);
+    }
+}

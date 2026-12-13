@@ -3330,14 +3330,3 @@ test "drafter planner: resident loop priors scale with visits" {
         if (@hasDecl(D, "testLoopCostPriors")) try D.testLoopCostPriors();
     }
 }
-
-test "drafter planner: serial probes correct stale plain and marginal costs in both directions" {
-    inline for (.{ 14.0, 36.0 }) |ms| {
-        var p = drafter_rows.Policy.initWithPriors(.{}, 5, .{ .plain_ms = 24, .step_ms = 2.5, .draft_ms = 3 });
-        p.cost.step_ms = if (ms < 24) 1.1 else 4;
-        p.gate.mode = .probe;
-        for (0..p.gate.cfg.probe_ticks) |_| p.observePipelinedPlain(ms);
-        try testing.expectEqual(@as(f32, ms), p.cost.plain_ms);
-        try testing.expectEqual(p.cost.prior, p.cost.step_ms);
-    }
-}
