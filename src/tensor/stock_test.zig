@@ -4210,7 +4210,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
         try SpecProbe.queue(&probes, &res, 128);
     }
 
-    // 12. Shared fc_filter guards: vqmm_ks K_PARTS <= 8, vqmm_nax BITS in {4,5,6,8} & KCONST%GS==0, and non-panicking invalid BITS/NPT.
+    // 12. Shared fc_filter guards: vqmm_ks K_PARTS <= 8, vqmm_nax BITS in {3,4,5,6,8} & KCONST%GS==0, and non-panicking invalid BITS/NPT.
     const vq_ins = [_]catalog.RuntimeInput{
         .{ .name = "x", .dtype = .bfloat16 },
         .{ .name = "w_q", .dtype = .uint32 },
@@ -4242,7 +4242,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
             .{ .name = "biases", .dtype = .bfloat16 },
             .{ .name = "N_size", .dtype = .int32, .scalar = true },
         };
-        for ([_]i32{ 4, 5, 6, 8 }) |bits| {
+        for ([_]i32{ 3, 4, 5, 6, 8 }) |bits| {
             const vn_ok = [_]catalog.RuntimeTarg{
                 .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
                 .{ .name = "GS", .value = .{ .int = 64 } },
@@ -4251,7 +4251,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
             };
             try testing.expect(catalog.resolve("sushi_vqmm_nax_m16", &vn_ins, &.{.bfloat16}, &vn_ok, &res));
         }
-        for ([_][3]i32{ .{ 64, 3, 256 }, .{ 64, 4, 200 }, .{ 0, 4, 256 } }) |bad| {
+        for ([_][3]i32{ .{ 64, 2, 256 }, .{ 64, 4, 200 }, .{ 0, 4, 256 } }) |bad| {
             const vn_bad = [_]catalog.RuntimeTarg{
                 .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
                 .{ .name = "GS", .value = .{ .int = bad[0] } },

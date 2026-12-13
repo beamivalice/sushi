@@ -458,6 +458,8 @@ pub fn mixedPlainShapeEnabled(bits: u32, group_size: u32, n: c_int) bool {
 pub const MIXED_PLAIN_MIN_N: c_int = 5120;
 
 var vqmm_mixed_plain_engaged: bool = false;
+pub var mtp_coarse_nax_dispatches: usize = 0;
+var mtp_coarse_nax_engaged: bool = false;
 
 /// Test seam: the parity test drives the plain-SIMD mixed-width arms without
 /// touching the process environment (correctness is not a perf question).
@@ -547,7 +549,7 @@ pub fn verifyQmm(
         .none => return null,
         // NAX m16 tile (M5-class): M 8..16 by default — past the plain-SIMD
         // register cliff. Construction stays strictly behind the probe.
-        .nax => return try runVerifyQmmNax(s, x, w, sc, bi, bits, group_size, m, K, N, xd, xsh),
+        .nax => return try runVerifyQmmNax(s, x, w, sc, bi, bits, group_size, m, K, N, xd, xsh, true),
         // Huge-N (lm_head class): the tiny-tile split-K grid thrashes the
         // scheduler there (measured 2.1x stock at M=4) — route through the
         // wide multi-simdgroup tile instead (2-column tile at M=7).
@@ -734,11 +736,25 @@ pub const VQMM_NAX_SOURCE: [:0]const u8 =
     \\int n_global = n0 + int(lane);
     \\for (int k0 = k_begin; k0 < k_end; k0 += BK) {
     \\    const device uchar* wp =
-    \\        ((const device uchar*)w_q) + n_global * K_bytes + (k0 * BITS) / 8;
-    \\    float scale = float(scales[n_global * K_by_gs + (k0 / GS)]);
-    \\    float bias = float(biases[n_global * K_by_gs + (k0 / GS)]);
+    \\        ((const device uchar*)w_q) + (size_t)n_global * (size_t)K_bytes + (size_t)((k0 * BITS) / 8);
+    \\    float scale = float(scales[(size_t)n_global * (size_t)K_by_gs + (size_t)(k0 / GS)]);
+    \\    float bias = float(biases[(size_t)n_global * (size_t)K_by_gs + (size_t)(k0 / GS)]);
     \\
-    \\    if constexpr (BITS == 4) {
+    \\    if constexpr (BITS == 3) {
+    \\        _Pragma("unroll")
+    \\        for (int pack = 0; pack < 2; ++pack) {
+    \\            uint32_t p =
+    \\                uint32_t(wp[pack * 3 + 0]) |
+    \\                (uint32_t(wp[pack * 3 + 1]) << 8) |
+    \\                (uint32_t(wp[pack * 3 + 2]) << 16);
+    \\            _Pragma("unroll")
+    \\            for (int ki = 0; ki < 8; ++ki) {
+    \\                uint32_t q = (p >> (ki * 3)) & 0x7u;
+    \\                B_tile[sg_id][(pack * 8 + ki) * BN + int(lane)] =
+    \\                    T(float(q) * scale + bias);
+    \\            }
+    \\        }
+    \\    } else if constexpr (BITS == 4) {
     \\        _Pragma("unroll")
     \\        for (int pack = 0; pack < 2; ++pack) {
     \\            uint32_t p =
@@ -901,8 +917,9 @@ fn runVerifyQmmNax(
     N: c_int,
     xd: mlx.mlx_dtype,
     xsh: []const c_int,
+    log_engaged: bool,
 ) !?mlx.mlx_array {
-    if (!vqmm_nax_engaged) {
+    if (log_engaged and !vqmm_nax_engaged) {
         vqmm_nax_engaged = true;
         log.info("[vqmm] NAX verify lane engaged at {d}-bit: M={d} K={d} N={d} gs={d} min_m={d} (SUSHI_VERIFY_QMM=0 restores stock)\n", .{ bits, m, K, N, group_size, naxMinMForBits(bits) });
     }
@@ -948,6 +965,51 @@ fn runVerifyQmmNax(
     errdefer _ = mlx.mlx_array_free(y);
     try mlx.check(mlx.mlx_reshape(&y, ym, out_shape_buf[0..ndim].ptr, @intCast(ndim), s));
     return y;
+}
+
+/// NAX m16 tile for 3-bit affine MTP coarse shortlist readouts (`m in 3..16`, `N >= 5120`, `gs == 64`).
+/// Streams the ~278 MB 3-bit vocab table once through NAX 16x32x16 tensor ops instead of scalar
+/// `mtp_coarse_pairs` RPT=4 (~161 GPR spill, ~992 us), cutting c=3/c=4 coarse head time by ~15% (~841 us).
+pub fn mtpCoarseNax(
+    s: mlx.mlx_stream,
+    x: mlx.mlx_array,
+    w: mlx.mlx_array,
+    sc: mlx.mlx_array,
+    bi: mlx.mlx_array,
+    bits: u32,
+    group_size: u32,
+) !?mlx.mlx_array {
+    if (!verifyQmmEnabled() or !mlx.streamIsGpu(s) or !verifyQmmNaxAvailable() or !nax_gate.qsaNaxOsOk()) return null;
+    if (bits != 3 or group_size != 64) return null;
+    if (x.ctx == null or w.ctx == null or sc.ctx == null or bi.ctx == null) return null;
+    const xd = mlx.mlx_array_dtype(x);
+    if (xd != .bfloat16 or mlx.mlx_array_dtype(sc) != xd or mlx.mlx_array_dtype(bi) != xd or mlx.mlx_array_dtype(w) != .uint32) return null;
+    const xsh = mlx.getShape(x);
+    if (xsh.len < 2 or xsh.len > 3) return null;
+    const K: c_int = xsh[xsh.len - 1];
+    var m: c_int = 1;
+    for (xsh[0 .. xsh.len - 1]) |d| {
+        if (d <= 0 or d > 16) return null;
+        m *= d;
+        if (m > 16) return null;
+    }
+    if (m < 3) return null;
+    const wsh = mlx.getShape(w);
+    if (wsh.len != 2) return null;
+    const N: c_int = wsh[0];
+    if (N < 5120 or @rem(N, 32) != 0) return null;
+    if (K <= 0 or @rem(K, 128) != 0 or @rem(K, @as(c_int, @intCast(group_size))) != 0) return null;
+    if (@as(i64, wsh[1]) * 32 != @as(i64, K) * @as(i64, bits)) return null;
+    const ssh = mlx.getShape(sc);
+    if (ssh.len != 2 or ssh[0] != N or ssh[1] != @divExact(K, @as(c_int, @intCast(group_size)))) return null;
+    if (!std.mem.eql(c_int, ssh, mlx.getShape(bi))) return null;
+    if (!mtp_coarse_nax_engaged) {
+        mtp_coarse_nax_engaged = true;
+        log.info("[vqmm] NAX MTP coarse lane engaged at {d}-bit: M={d} K={d} N={d} gs={d} min_m=3\n", .{ bits, m, K, N, group_size });
+    }
+    const out = (try runVerifyQmmNax(s, x, w, sc, bi, bits, group_size, m, K, N, xd, xsh, false)) orelse return null;
+    mtp_coarse_nax_dispatches += 1;
+    return out;
 }
 
 fn expectVerifyQmmNoWorseThanStock(
@@ -1654,4 +1716,220 @@ test "NAX host scaffolding: zero-pad to 16 rows + slice-back are exact (runs off
             for (mn..@intCast(16 * N)) |i| try testing.expectEqual(@as(f32, 0.0), @abs(fd[i]));
         }
     }
+}
+
+test "mtpCoarseNax: 3-bit NAX m16 matches stock quantized_matmul on MLX and Cooler and declines out-of-contract shapes" {
+    try mlx.requireGpu();
+    if (!verifyQmmNaxAvailable() or !nax_gate.qsaNaxOsOk()) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const K: c_int = 256;
+    const N: c_int = 5120;
+    const gs: u32 = 64;
+    var prng = std.Random.DefaultPrng.init(0xC0A5E3);
+    const rnd = prng.random();
+
+    const s_mlx = mlx.gpuStream();
+    const w_dense = try testRandWeightBf16(rnd, &.{ N, K }, s_mlx);
+    defer _ = mlx.mlx_array_free(w_dense);
+    var q_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(q_vec);
+    try mlx.check(mlx.mlx_quantize(&q_vec, w_dense, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(3), "affine", .{}, s_mlx));
+    var wq = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(wq);
+    var wsc = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(wsc);
+    var wbi = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(wbi);
+    try mlx.check(mlx.mlx_vector_array_get(&wq, q_vec, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&wsc, q_vec, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&wbi, q_vec, 2));
+    try mlx.check(mlx.mlx_array_eval(wq));
+    try mlx.check(mlx.mlx_array_eval(wsc));
+    try mlx.check(mlx.mlx_array_eval(wbi));
+
+    const expectFiniteClose = struct {
+        fn f(got_arr: mlx.mlx_array, ref_arr: mlx.mlx_array, n_elems: usize, st: mlx.mlx_stream) !void {
+            var gf = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(gf);
+            var rf = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(rf);
+            try mlx.check(mlx.mlx_astype(&gf, got_arr, .float32, st));
+            try mlx.check(mlx.mlx_astype(&rf, ref_arr, .float32, st));
+            try mlx.check(mlx.mlx_array_eval(gf));
+            try mlx.check(mlx.mlx_array_eval(rf));
+            const gd = mlx.mlx_array_data_float32(gf).?;
+            const rd = mlx.mlx_array_data_float32(rf).?;
+            var max_diff: f32 = 0.0;
+            for (0..n_elems) |i| {
+                try testing.expect(std.math.isFinite(gd[i]) and std.math.isFinite(rd[i]));
+                const d = @abs(gd[i] - rd[i]);
+                if (d > max_diff) max_diff = d;
+            }
+            try testing.expect(max_diff <= 0.125);
+        }
+    }.f;
+
+    for ([_]c_int{ 3, 4, 16 }) |m| {
+        const xn: usize = @intCast(m * K);
+        const xbuf = try allocator.alloc(f32, xn);
+        defer allocator.free(xbuf);
+        for (xbuf) |*v| v.* = rnd.float(f32) - 0.5;
+        const xshape = [_]c_int{ m, 1, K };
+        const x32 = mlx.mlx_array_new_data(xbuf.ptr, &xshape, 3, .float32);
+        defer _ = mlx.mlx_array_free(x32);
+        var x = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x);
+        try mlx.check(mlx.mlx_astype(&x, x32, .bfloat16, s_mlx));
+        try mlx.check(mlx.mlx_array_eval(x));
+
+        const d0 = mtp_coarse_nax_dispatches;
+        const got = (try mtpCoarseNax(s_mlx, x, wq, wsc, wbi, 3, gs)) orelse return error.MtpCoarseNaxDeclined;
+        defer _ = mlx.mlx_array_free(got);
+        try testing.expectEqual(d0 + 1, mtp_coarse_nax_dispatches);
+        try testing.expectEqualSlices(c_int, &.{ m, 1, N }, mlx.getShape(got));
+
+        var ref = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref);
+        try mlx.check(mlx.mlx_quantized_matmul(&ref, x, wq, wsc, wbi, true, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(3), "affine", s_mlx));
+        try expectFiniteClose(got, ref, @intCast(m * N), s_mlx);
+    }
+
+    // 2D [m, K] shape preservation + non-contiguous strided view parity on MLX.
+    {
+        const x2d_buf = try allocator.alloc(f32, @intCast(8 * K));
+        defer allocator.free(x2d_buf);
+        for (x2d_buf) |*v| v.* = rnd.float(f32) - 0.5;
+        const x2d_32 = mlx.mlx_array_new_data(x2d_buf.ptr, &.{ 8, K }, 2, .float32);
+        defer _ = mlx.mlx_array_free(x2d_32);
+        var x2d_all = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x2d_all);
+        try mlx.check(mlx.mlx_astype(&x2d_all, x2d_32, .bfloat16, s_mlx));
+        try mlx.check(mlx.mlx_array_eval(x2d_all));
+
+        // Stride-2 row slice -> non-contiguous [4, K].
+        var x_strided = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x_strided);
+        try mlx.check(mlx.mlx_slice(&x_strided, x2d_all, &.{ 0, 0 }, 2, &.{ 8, K }, 2, &.{ 2, 1 }, 2, s_mlx));
+
+        const got2d = (try mtpCoarseNax(s_mlx, x_strided, wq, wsc, wbi, 3, gs)) orelse return error.MtpCoarseNaxDeclined;
+        defer _ = mlx.mlx_array_free(got2d);
+        try testing.expectEqualSlices(c_int, &.{ 4, N }, mlx.getShape(got2d));
+
+        var ref2d = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref2d);
+        try mlx.check(mlx.mlx_quantized_matmul(&ref2d, x_strided, wq, wsc, wbi, true, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(3), "affine", s_mlx));
+        try expectFiniteClose(got2d, ref2d, @intCast(4 * N), s_mlx);
+    }
+
+    // Cooler stream parity check (strided non-contiguous m=4 and unpadded m=16).
+    {
+        const was = mlx.engine.enabled;
+        mlx.engine.enabled = true;
+        defer test_support.restoreEngine(was);
+        const es = mlx.engine.stream();
+        const scope = mlx.engine.enter(es);
+        defer scope.end();
+
+        const ew_dense = try testRandWeightBf16(rnd, &.{ N, K }, es);
+        defer _ = mlx.mlx_array_free(ew_dense);
+        var eq_vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(eq_vec);
+        try mlx.check(mlx.mlx_quantize(&eq_vec, ew_dense, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(3), "affine", .{}, es));
+        var ew = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ew);
+        var esc = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(esc);
+        var ebi = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ebi);
+        try mlx.check(mlx.mlx_vector_array_get(&ew, eq_vec, 0));
+        try mlx.check(mlx.mlx_vector_array_get(&esc, eq_vec, 1));
+        try mlx.check(mlx.mlx_vector_array_get(&ebi, eq_vec, 2));
+        try mlx.check(mlx.mlx_array_eval(ew));
+        try mlx.check(mlx.mlx_array_eval(esc));
+        try mlx.check(mlx.mlx_array_eval(ebi));
+
+        const xbuf = try allocator.alloc(f32, @intCast(16 * K));
+        defer allocator.free(xbuf);
+        for (xbuf) |*v| v.* = rnd.float(f32) - 0.5;
+        const x32 = mlx.mlx_array_new_data(xbuf.ptr, &.{ 16, 1, K }, 3, .float32);
+        defer _ = mlx.mlx_array_free(x32);
+        var ex16 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ex16);
+        try mlx.check(mlx.mlx_astype(&ex16, x32, .bfloat16, es));
+        var ex_strided = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ex_strided);
+        try mlx.check(mlx.mlx_slice(&ex_strided, ex16, &.{ 0, 0, 0 }, 3, &.{ 8, 1, K }, 3, &.{ 2, 1, 1 }, 3, es));
+
+        for ([_]struct { arr: mlx.mlx_array, m: c_int }{
+            .{ .arr = ex_strided, .m = 4 },
+            .{ .arr = ex16, .m = 16 },
+        }) |case| {
+            const got_e = (try mtpCoarseNax(es, case.arr, ew, esc, ebi, 3, gs)) orelse return error.MtpCoarseNaxDeclined;
+            defer _ = mlx.mlx_array_free(got_e);
+            try testing.expectEqualSlices(c_int, &.{ case.m, 1, N }, mlx.getShape(got_e));
+
+            var ref_e = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ref_e);
+            try mlx.check(mlx.mlx_quantized_matmul(&ref_e, case.arr, ew, esc, ebi, true, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(3), "affine", es));
+            try expectFiniteClose(got_e, ref_e, @intCast(case.m * N), es);
+        }
+    }
+
+    // Declines out-of-contract shapes, dtypes, and off-NAX hardware without incrementing dispatch counter.
+    const d_before_decline = mtp_coarse_nax_dispatches;
+    var x2 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x2);
+    try mlx.check(mlx.mlx_zeros(&x2, &.{ 2, 1, K }, 3, .bfloat16, s_mlx));
+    try testing.expect((try mtpCoarseNax(s_mlx, x2, wq, wsc, wbi, 3, gs)) == null);
+
+    var x17 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x17);
+    try mlx.check(mlx.mlx_zeros(&x17, &.{ 17, 1, K }, 3, .bfloat16, s_mlx));
+    try testing.expect((try mtpCoarseNax(s_mlx, x17, wq, wsc, wbi, 3, gs)) == null);
+
+    var x4 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x4);
+    try mlx.check(mlx.mlx_zeros(&x4, &.{ 4, 1, K }, 3, .bfloat16, s_mlx));
+    try testing.expect((try mtpCoarseNax(s_mlx, x4, wq, wsc, wbi, 4, gs)) == null);
+    try testing.expect((try mtpCoarseNax(s_mlx, x4, wq, wsc, wbi, 3, 128)) == null);
+
+    // N < 5120 and N % 32 != 0.
+    for ([_]c_int{ 4096, 5136 }) |bad_n| {
+        var bw = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(bw);
+        var bsc = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(bsc);
+        var bbi = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(bbi);
+        try mlx.check(mlx.mlx_zeros(&bw, &.{ bad_n, @divExact(K * 3, 32) }, 2, .uint32, s_mlx));
+        try mlx.check(mlx.mlx_zeros(&bsc, &.{ bad_n, @divExact(K, 64) }, 2, .bfloat16, s_mlx));
+        try mlx.check(mlx.mlx_zeros(&bbi, &.{ bad_n, @divExact(K, 64) }, 2, .bfloat16, s_mlx));
+        try testing.expect((try mtpCoarseNax(s_mlx, x4, bw, bsc, bbi, 3, gs)) == null);
+    }
+
+    // K % 128 != 0 (K = 192: multiple of gs=64 and 32, but not 128).
+    {
+        const bad_k: c_int = 192;
+        var xk = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(xk);
+        var bw = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(bw);
+        var bsc = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(bsc);
+        var bbi = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(bbi);
+        try mlx.check(mlx.mlx_zeros(&xk, &.{ 4, 1, bad_k }, 3, .bfloat16, s_mlx));
+        try mlx.check(mlx.mlx_zeros(&bw, &.{ N, @divExact(bad_k * 3, 32) }, 2, .uint32, s_mlx));
+        try mlx.check(mlx.mlx_zeros(&bsc, &.{ N, @divExact(bad_k, 64) }, 2, .bfloat16, s_mlx));
+        try mlx.check(mlx.mlx_zeros(&bbi, &.{ N, @divExact(bad_k, 64) }, 2, .bfloat16, s_mlx));
+        try testing.expect((try mtpCoarseNax(s_mlx, xk, bw, bsc, bbi, 3, gs)) == null);
+    }
+
+    // Off-NAX hardware gate (`sushi_device.forceMatrix(false)`).
+    {
+        const off = @import("sushi_device").forceMatrix(false);
+        defer off.end();
+        try testing.expect((try mtpCoarseNax(s_mlx, x4, wq, wsc, wbi, 3, gs)) == null);
+    }
+    try testing.expectEqual(d_before_decline, mtp_coarse_nax_dispatches);
 }

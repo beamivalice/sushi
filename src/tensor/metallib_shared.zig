@@ -268,7 +268,7 @@ fn vqmmNaxFcFilter(targs: []const custom.RuntimeTarg) bool {
     const gs = findIntTarg(targs, "GS") orelse return false;
     const bits = findIntTarg(targs, "BITS") orelse return false;
     const kconst = findIntTarg(targs, "KCONST") orelse return false;
-    return gs > 0 and vqmmBitsOk(bits) and kconst > 0 and @rem(kconst, gs) == 0;
+    return gs > 0 and (bits == 3 or vqmmBitsOk(bits)) and kconst > 0 and @rem(kconst, gs) == 0;
 }
 
 fn routerGateFcFilter(targs: []const custom.RuntimeTarg) bool {

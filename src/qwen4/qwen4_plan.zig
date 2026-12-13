@@ -2211,6 +2211,13 @@ pub fn record(xfm: *Trunk, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConf
             try measureProbe(xfm, p, &p.narrow, .{ .kind = .decode_rows, .rows = 1, .batch_n = slots_bn, .n = deep, .capture_hidden = true });
             probes += 1;
         }
+        if (p.has_mtp and mtp_bn == 16) {
+            // Exercise `mtpCoarseNax`'s `m < 16` zero-pad branch (`naxPadTo16`) in `record()` / `recordChecked`
+            // even when `p.joined >= 16` (where `bn == 2` declines NAX and `bn == 16` skips padding).
+            try measureProbe(xfm, p, &p.narrow, .{ .kind = .mtp_batch, .rows = 1, .batch_n = 3, .n = deep, .mtp_project = .mixed_last_row });
+            try measureProbe(xfm, p, &p.narrow, .{ .kind = .mtp_batch, .rows = 1, .batch_n = 3, .n = deep, .mtp_project = .last_row });
+            probes += 2;
+        }
         if (p.has_mtp) {
             const v_row_cap: usize = @min(mtp_mod.MAX_DEPTH + 1, reach);
             // Cover worst-case slot-batched QSA verify `pacc` (`bn in {3, 4}`, `bn * rows <= joinedMaxRows`).
