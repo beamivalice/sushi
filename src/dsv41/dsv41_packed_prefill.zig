@@ -21,7 +21,7 @@ const sc_mod = @import("dsv41_scope.zig");
 const A = sc_mod.A;
 const ci = sc_mod.ci;
 const max_rows = job.PACKED_GROUP_MAX_ROWS;
-const max_tokens = 8192;
+const max_tokens = @as(usize, @intCast(model.Model.ids_rows));
 
 pub fn packedMaxTokens(xfm: *const trunk.Trunk) usize {
     const m = state.modelOf(xfm) orelse return 0;

@@ -120,12 +120,13 @@ test "packed prefill forms at two eligible prompts and keeps a singleton solo" {
     try testing.expect(mode(1, 0, 2048, 64, false) == null);
     try testing.expect(mode(2, 0, 4096, 64, false) == .prefill);
     try testing.expect(mode(2, 2, 2, 64, false) == .rows);
+    try testing.expect(mode(2, 1, 2049, 64, true) == null);
 }
 
-test "dsv41 packed prefill fits four 2048 or eight 1024 spans within the load budget" {
+test "dsv41 packed prefill fits eight 2048 spans within the load budget" {
     const limit = @import("dsv41_packed_prefill.zig").tokenLimit;
     const ids = dsv41_model.Model.ids_rows;
-    try testing.expectEqual(4 * 2048, limit(16384, 16384, ids));
+    try testing.expectEqual(8 * 2048, limit(16384, 16384, ids));
     try testing.expectEqual(8 * 1024, limit(8192, 8192, ids));
     try testing.expectEqual(4096, limit(4096, 8192, ids));
     try testing.expectEqual(2048, limit(8192, 2048, ids));
