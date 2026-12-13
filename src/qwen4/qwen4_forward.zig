@@ -369,8 +369,8 @@ fn loopBeforeVisitBatched(
     };
 }
 
-/// Batched post-visit loop hooks (`layer_tap` / `s_prev` / `cd_ref` capture, and ONE joined
-/// `applyLoopCdInto` at final core pass exit honoring per-slot `thinking_mask` across arbitrary `row.seq`).
+/// Batched post-visit loop hooks. Mixed batches wider than the Metal mask apply LoopCD
+/// per slot so a thinking prefix cannot activate non-thinking tokens past bit 31.
 fn loopAfterVisitBatched(
     self: *Trunk,
     lp: *const qwen4_loop_rt.LoopRuntime,
@@ -410,8 +410,7 @@ fn loopAfterVisitBatched(
             total_tokens += w;
         }
         if (any_think and lp.cd_omega != 0.0) {
-            if (total_tokens <= 32 or all_think) {
-                const eff_mask: u32 = if (all_think) 0xFFFF_FFFF else mask;
+            if (qwen4_loop.joinedCdMask(total_tokens, all_think, mask)) |eff_mask| {
                 var f_arrs: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
                 var r_arrs: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
                 for (live, 0..) |row, i| {
@@ -1790,7 +1789,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
 /// row's attention, recurrent scan, or PLE window, and the shared trunk ops are tokenwise. Serves both `qwen4_moe`
 /// (H=2048/R=256/gqa=8) and `qwen4_exp` (H=2560/R=320/gqa=12) — one code path over `cfg`, never per-arch geometry.
 ///
-/// Rows must be text-only cold prefills: a vision splice, M-RoPE positions, LoopCD visits, a streamed-expert engine,
+/// Rows must be text-only cold or prefix-restored prefills: a vision splice, M-RoPE positions, LoopCD visits, a streamed-expert engine,
 /// or a spec-capture verify would each need per-row state the joined stream does not carry, and the caller refuses
 /// groups with any of them (`qwen4_sched.packedPrefillEligible`). Each row's `ctx.moe_seq_offset` advances by its own
 /// span, its `cache.step` by its own writes, and its captured hiddens land in `row`'s spans (`PrefilledRow.take`).
@@ -1821,6 +1820,13 @@ pub fn forwardQwen4PrefillRows(
         kv_end = @max(kv_end, offsets[i] + @as(u64, @intCast(seqs[i])));
         self.fwd_gen +%= 1;
         gens[i] = self.fwd_gen;
+    }
+    // Check before advancing any row, including callers outside PackedGroup.arrive.
+    const verify_max: c_int = @intCast(mtp_mod.MAX_DEPTH + 1);
+    const all_fit_small = std.mem.max(c_int, seqs[0..n]) <= verify_max;
+    if (self.arch_state.qwen4.plans) |p| {
+        if (p.has_mtp and !all_fit_small and
+            (p.wide_hidden_all_fixed[0] == null or p.wide_hidden_all_fixed[1] == null)) return error.PackedPrefillUnsupported;
     }
     for (ctxs) |ctx| try qwen4_ssm_group.ssmGroupRelease(self, ctx);
     try qwen4_hc.handOverIdsWriterBatch(self.s, token_rows);
@@ -1959,17 +1965,15 @@ pub fn forwardQwen4PrefillRows(
         // Move every output span (`all`, `last`, `logits`) into Cooler's pre-allocated fixed
         // rings before `endExec(&ex)` so zero wide-arena stores escape (no `PlanEscape`).
         if (ex.plans) |p| {
-            const verify_max: c_int = @intCast(mtp_mod.MAX_DEPTH + 1);
-            var all_fit_small = true;
-            for (0..n) |i| if (seqs[i] > verify_max) {
-                all_fit_small = false;
-                break;
-            };
             var h_wide: mlx.mlx_array = .{ .ctx = null };
             defer if (h_wide.ctx != null) {
                 _ = mlx.mlx_array_free(h_wide);
             };
-            if (p.has_mtp and !all_fit_small and p.wide_hidden_all_fixed[0] != null) {
+            // Prefer one shared chunk owner even for short rows when both fixed wide slots exist and fit `h`.
+            // Only the tail then needs per-slot hidden_all blocks (or slot 1 when `!all_fit_small`).
+            const wide_pair_ready = p.wide_hidden_all_fixed[0] != null and p.wide_hidden_all_fixed[1] != null;
+            const fits_wide = wide_pair_ready and mlx.mlx_array_size(h) <= mlx.mlx_array_size(p.wide_hidden_all_fixed[0].?);
+            if (p.has_mtp and wide_pair_ready and (!all_fit_small or (all_skip_lm_head and fits_wide))) {
                 h_wide = h;
                 h = .{ .ctx = null };
                 try qwen4_plan.keepInFixed(&p.wide_hidden_all_fixed, &p.wide_hidden_all_turn, &h_wide, 1, self.s);
@@ -1991,7 +1995,11 @@ pub fn forwardQwen4PrefillRows(
                         };
                     }
                 }
-                if (p.has_mtp or !all_skip_lm_head) {
+                if (p.has_mtp and all_skip_lm_head) {
+                    // forwardChunk discards last_unused immediately. Borrow from the fixed span
+                    // so only drafting tails occupy hidden_fixed alongside live decode slots.
+                    span.last = try rowSlice(self.s, span.all, seqs[i] - 1, 1);
+                } else if (!all_skip_lm_head) {
                     span.last = blk_last: {
                         var last = try rowSlice(self.s, h_src, starts[i] + seqs[i] - 1, 1);
                         errdefer _ = mlx.mlx_array_free(last);

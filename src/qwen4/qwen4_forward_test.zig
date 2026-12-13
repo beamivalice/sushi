@@ -4267,3 +4267,151 @@ test "qwen4AttnProjectedSubBatched: unequal widths, singletons, mixed pre-budget
         try testing.expectEqual(@as(u64, 0x1234), xfm.fwd_gen);
     }
 }
+
+test "packed prefill: three MTP prompts match solo chunk and tail captures and final logits on Cooler and MLX" {
+    const contract = @import("../cooler_contract_test.zig");
+    try contract.qwenTinyServed(struct {
+        fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
+            for ([_]bool{ true, false }) |cooler| {
+                var ld: contract.Load = undefined;
+                try ld.prepare(Q, dir, cooler);
+                try ld.loadServed(dir);
+                defer _ = ld.close();
+                const turn = @import("../arch/handle.zig").turnFor(ld.h, &ld.config);
+                defer turn.end();
+                defer @import("../arch/sched.zig").endRequest(&ld.config);
+                try testing.expectEqual(cooler, ld.onEngine());
+                if (cooler) try testing.expect(ld.xfm.arch_state.qwen4.plans.?.has_mtp);
+                try parity(ld.xfm, ids, false);
+                try parity(ld.xfm, ids, true);
+                if (cooler) try wideMissingRefusesWithoutMutation(ld.xfm, ids);
+            }
+        }
+
+        fn wideMissingRefusesWithoutMutation(x: *Trunk, ids: []const u32) !void {
+            const a = testing.allocator;
+            const p = x.arch_state.qwen4.plans.?;
+            const saved = p.wide_hidden_all_fixed[1];
+            p.wide_hidden_all_fixed[1] = null;
+            defer p.wide_hidden_all_fixed[1] = saved;
+            const sl = try Qwen4TestSlot.initWith(a, x.config.num_hidden_layers, x.cache.config);
+            defer sl.deinit(a);
+            sl.bindPass(10);
+            var prompt: [10]i32 = undefined;
+            for (&prompt, 0..) |*t, j| t.* = @intCast(ids[j % ids.len]);
+            const tok = try @import("../generate.zig").idsArray(x, &prompt, &.{ 1, 10 });
+            defer _ = mlx.mlx_array_free(tok);
+            var row: @import("../model_handle.zig").PrefilledRow = .{};
+            defer row.deinit();
+            const off_before = sl.ctx.moe_seq_offset.*;
+            try testing.expectError(error.PackedPrefillUnsupported, forwardQwen4PrefillRows(x, &.{tok}, &.{&sl.ctx}, &.{&row}));
+            try testing.expectEqual(off_before, sl.ctx.moe_seq_offset.*);
+            try testing.expectEqual(@as(usize, 0), row.n_spans);
+        }
+
+        fn parity(x: *Trunk, ids: []const u32, wide_and_cached: bool) !void {
+            const a = testing.allocator;
+            const Row = @import("../model_handle.zig").PrefilledRow;
+            // wide_and_cached=false: 3 cold prompts (chunk [3,2,2], tail [2,2,2]) exercising shared chunk + small tail.
+            // wide_and_cached=true: 2 prompts with 10-token chunk + 10-token tail (> MAX_DEPTH+1=9) so BOTH
+            // wide_hidden_all_fixed[0] and [1] are held simultaneously, with slot 0 starting from a restored prefix (offset=3).
+            const n_slots: usize = if (wide_and_cached) 2 else 3;
+            const prefix_len: usize = if (wide_and_cached) 3 else 0;
+            var rows: [3]Row = @splat(.{});
+            defer for (rows[0..n_slots]) |*row| row.deinit();
+            var ctxs: [3]*ForwardCtx = undefined;
+            var row_ptrs: [3]*Row = undefined;
+            var prompts: [3][23]i32 = undefined;
+            var spans: [2][3][]const i32 = undefined;
+            var slots: [3]*Qwen4TestSlot = undefined;
+            var solos: [3]*Qwen4TestSlot = undefined;
+            var made: usize = 0;
+            defer for (slots[0..made]) |sl| sl.deinit(a);
+            var solo_made: usize = 0;
+            defer for (solos[0..solo_made]) |sl| sl.deinit(a);
+            for (0..n_slots) |i| {
+                for (&prompts[i], 0..) |*t, j| t.* = @intCast(ids[(i * 3 + j) % ids.len]);
+                slots[i] = try Qwen4TestSlot.initWith(a, x.config.num_hidden_layers, x.cache.config);
+                made += 1;
+                solos[i] = try Qwen4TestSlot.initWith(a, x.config.num_hidden_layers, x.cache.config);
+                solo_made += 1;
+                const p_off: usize = if (wide_and_cached and i == 0) prefix_len else 0;
+                const chunk_len: usize = if (wide_and_cached) 10 else if (i == 0) 3 else 2;
+                const tail_len: usize = if (wide_and_cached) 10 else 2;
+                if (p_off > 0) {
+                    slots[i].ctx.skip_lm_head = true;
+                    const p_lg = try slots[i].forward(x, prompts[i][0..p_off]);
+                    _ = mlx.mlx_array_free(p_lg);
+                    solos[i].ctx.skip_lm_head = true;
+                    const s_lg = try solos[i].forward(x, prompts[i][0..p_off]);
+                    _ = mlx.mlx_array_free(s_lg);
+                }
+                spans[0][i] = prompts[i][p_off..][0..chunk_len];
+                spans[1][i] = prompts[i][p_off + chunk_len ..][0..tail_len];
+                slots[i].bindPass(p_off + chunk_len + tail_len);
+                ctxs[i] = &slots[i].ctx;
+                row_ptrs[i] = &rows[i];
+            }
+            // Hold all chunk views across the tail forward, as PackedGroup.joint does.
+            for (0..2) |pass| {
+                var tokens: [3]mlx.mlx_array = undefined;
+                var count: usize = 0;
+                defer for (tokens[0..count]) |tok| {
+                    _ = mlx.mlx_array_free(tok);
+                };
+                for (0..n_slots) |i| {
+                    ctxs[i].skip_lm_head = pass == 0;
+                    tokens[i] = try @import("../generate.zig").idsArray(x, spans[pass][i].ptr, &.{ 1, @intCast(spans[pass][i].len) });
+                    count += 1;
+                }
+                try forwardQwen4PrefillRows(x, tokens[0..n_slots], ctxs[0..n_slots], row_ptrs[0..n_slots]);
+            }
+            for (0..n_slots) |i| {
+                const row = &rows[i];
+                const ctx = ctxs[i];
+                const solo = solos[i];
+                ctx.prefilled = row;
+                for (0..2) |pass| {
+                    const part = spans[pass][i];
+                    ctx.skip_lm_head = pass == 0;
+                    solo.ctx.skip_lm_head = ctx.skip_lm_head;
+                    var last = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(last);
+                    var all = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(all);
+                    solo.ctx.capture_hidden = &last;
+                    solo.ctx.capture_hidden_all = &all;
+                    defer {
+                        solo.ctx.capture_hidden = null;
+                        solo.ctx.capture_hidden_all = null;
+                    }
+                    const logits = try solo.forward(x, part);
+                    defer _ = mlx.mlx_array_free(logits);
+                    var got_last = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(got_last);
+                    var got_all = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(got_all);
+                    ctx.capture_hidden = &got_last;
+                    ctx.capture_hidden_all = &got_all;
+                    defer {
+                        ctx.capture_hidden = null;
+                        ctx.capture_hidden_all = null;
+                    }
+                    const got = try row.take(ctx, part.len);
+                    defer _ = mlx.mlx_array_free(got);
+                    const wide = mlx.engine.widePhase();
+                    defer wide.end();
+                    try expectRowsByteEqual(a, x.s, last, got_last, "MTP last");
+                    try expectRowsByteEqual(a, x.s, all, got_all, "MTP all");
+                    if (pass == 1) {
+                        var final = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(final);
+                        try trunk_mod.ssm_cache.capturePrefillHiddenLast(x.s, &final, logits, false);
+                        try expectRowsByteEqual(a, x.s, final, got, "final logits");
+                    }
+                }
+                try testing.expect(ctx.prefilled == null);
+            }
+        }
+    }.run);
+}

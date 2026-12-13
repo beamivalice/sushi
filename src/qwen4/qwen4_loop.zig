@@ -2931,3 +2931,17 @@ test "qwen4_loop fold: runtime digest folds folded digest distinctly, live diges
     });
     _ = &mt;
 }
+
+/// tensor/loop_ops.zig passes a single i32 to Metal. All ones applies to every token,
+/// even beyond bit 31. A null mask selects per-slot dispatch for wider mixed batches.
+pub fn joinedCdMask(tokens: usize, all_think: bool, mask: u32) ?u32 {
+    if (all_think) return std.math.maxInt(u32);
+    return if (tokens <= @bitSizeOf(u32)) mask else null;
+}
+
+test "qwen4 LoopCD joins mixed masks through 32 tokens and only all-thinking beyond" {
+    try std.testing.expectEqual(@as(?u32, 0x80000001), joinedCdMask(32, false, 0x80000001));
+    try std.testing.expect(joinedCdMask(33, false, 0xFFFFFFFF) == null);
+    try std.testing.expect(joinedCdMask(64, false, 0) == null);
+    try std.testing.expectEqual(@as(?u32, 0xFFFFFFFF), joinedCdMask(64, true, 0xFFFFFFFF));
+}
