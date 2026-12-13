@@ -37,7 +37,7 @@ fn launchOpts(wide: bool) linear.Opts {
     return .{ .rows = .{ .exact = true, .wide = wide }, .decoded_billed = true };
 }
 
-/// Joined rows of a batch run every row total through one pipeline (`project_rows.dyn_rows`); returns what it was.
+/// Select width-independent pipelines for joined batches, returning the previous setting.
 pub fn joinedRows(on: bool) bool {
     const was = project_rows.dyn_rows;
     project_rows.dyn_rows = on;
@@ -258,8 +258,9 @@ pub fn sharedProject(s: mlx.mlx_stream, x: mlx.mlx_array, sh: Shared, dec: forma
     const sx = mlx.getShape(x);
     const in = sx[sx.len - 1];
     const rows = leadingRows(sx);
-    const opts = launchOpts(wide);
+    var opts = launchOpts(wide);
     if (rows > project_rows.rowsMax(opts.rows)) return false;
+    opts.rows.i8_row32 = rows > project_rows.ROWS_NAX_BF16_MAX and project_rows.dyn_rows and host_side.of(s) == 1;
     var flat = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(flat);
     try mlx.check(mlx.mlx_reshape(&flat, x, &[_]c_int{ rows, in }, 2, s));
