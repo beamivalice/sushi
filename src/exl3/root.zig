@@ -13,6 +13,7 @@ pub const policy = @import("policy.zig");
 pub const format = @import("expert_exl3.zig");
 pub const pack = @import("pack.zig");
 pub const kernels = @import("expert_exl3_kernels.zig");
+pub const moe_i8_bn128 = @import("moe_i8_bn128.zig");
 pub const kernels_source_f16 = @import("kernels_source_f16.zig");
 pub const kernels_source_i8 = @import("kernels_source_i8.zig");
 pub const kernels_source_fused = @import("kernels_source_fused.zig");

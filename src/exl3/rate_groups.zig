@@ -24,6 +24,7 @@ const shared_trellis = @import("shared_trellis.zig");
 const project_rows = @import("project_rows.zig");
 const linear = @import("linear.zig");
 const trunk_gemm = @import("trunk_gemm.zig");
+const bn128 = @import("moe_i8_bn128.zig");
 const moe_i8_bn64 = @import("moe_i8_bn64.zig");
 
 comptime {
@@ -2236,6 +2237,7 @@ const GroupWindows = struct {
     local: mlx.mlx_array,
     per_all: c_int,
     n: c_int,
+    sparse_verify: bool = false,
 
     // Both scans pack each group's live windows from its segment start, one or more slots apiece.
     pub fn dispatchLen(w: GroupWindows, experts: u32) c_int {
@@ -2605,25 +2607,24 @@ fn gemmPlaneOn(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, g: u
     defer _ = mlx.mlx_array_free(nlives);
     try mlx.check(mlx.mlx_slice(&nlives, w.nlives, &[_]c_int{lo}, 1, &[_]c_int{lo + len}, 1, &[_]c_int{1}, 1, s));
     const trellis = projOf(rb.views[g], pi).trellis;
-    const tab: kernels.WindowTable = .{ .starts = starts, .nlives = nlives, .nwin = len };
+    const tab: kernels.WindowTable = .{ .starts = starts, .nlives = nlives, .nwin = len, .sparse_verify = w.sparse_verify };
     const order: kernels.TileOrder = if (rb.tile_major) .tile_major else .pack;
-    if (x == .i8 and (int8_bn64_force orelse true)) {
-        const ts = mlx.getShape(trellis);
+    if (x == .i8 or rb.inter_lo != null) {
         const tiles: kernels.TileView = if (rb.inter_lo) |inter_lo|
             (if (pi == 2)
                 .{ .it_lo = @divExact(inter_lo, 16), .it = @divExact(rb.inter, 16), .ot = @divExact(rb.hidden, 16) }
             else
                 .{ .ot_lo = @divExact(inter_lo, 16), .it = @divExact(rb.hidden, 16), .ot = @divExact(rb.inter, 16) })
-        else
-            .{ .it = ts[1], .ot = ts[2] };
-        if (moe_i8_bn64.serves(tiles, order)) return moe_i8_bn64.gemmSorted(s, x.i8.q, x.i8.scales, trellis, w.local, win, tab, tiles, into);
-    }
-    if (rb.inter_lo) |inter_lo| {
-        const tiles: kernels.TileView = if (pi == 2)
-            .{ .it_lo = @divExact(inter_lo, 16), .it = @divExact(rb.inter, 16), .ot = @divExact(rb.hidden, 16) }
-        else
-            .{ .ot_lo = @divExact(inter_lo, 16), .it = @divExact(rb.hidden, 16), .ot = @divExact(rb.inter, 16) };
-        return switch (x) {
+        else blk: {
+            const ts = mlx.getShape(trellis);
+            if (ts.len != 4) return error.BadExl3Shape;
+            break :blk .{ .it = ts[1], .ot = ts[2] };
+        };
+        if (x == .i8 and w.sparse_verify and bn128.serves(tiles, order))
+            return kernels.residentGemmSorted(s, x.i8.q, x.i8.scales, trellis, w.local, win, tab, order, tiles, into);
+        if (x == .i8 and (int8_bn64_force orelse true) and moe_i8_bn64.serves(tiles, order))
+            return moe_i8_bn64.gemmSorted(s, x.i8.q, x.i8.scales, trellis, w.local, win, tab, tiles, into);
+        if (rb.inter_lo != null) return switch (x) {
             .f16 => |a| kernels.residentGemmSorted(s, a, null, trellis, w.local, win, tab, order, tiles, into),
             .i8 => |p| kernels.residentGemmSorted(s, p.q, p.scales, trellis, w.local, win, tab, order, tiles, into),
         };
@@ -2813,6 +2814,7 @@ fn moePrefillFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slo
     const use_i8 = !force_bf16 and rateGroupsInt8Serves(rb, kernels.activeDecode());
     const win = if (use_i8) kernels.GEMM_I8_WINDOW_MAX_ROWS else kernels.gemmWindowRows();
     var sw = try sortAndWindows(s, rb, slots, n, win);
+    sw.w.sparse_verify = use_i8 and bn128.preferFor(rows, rb.experts, topk, if (rb.tile_major) .tile_major else .pack);
     defer sw.deinit();
     var prep0: ?PrepAct = null;
     var prep1: ?PrepAct = null;
@@ -3138,6 +3140,7 @@ fn moePrefillSharedFusedFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: Plane
     logEngaged(.prefill, rb, 0, 0);
     const win = if (routed_i8) kernels.GEMM_I8_WINDOW_MAX_ROWS else kernels.gemmWindowRows();
     var sw = try sortAndWindows(s, rb, slots, n, win);
+    sw.w.sparse_verify = routed_i8 and bn128.preferFor(rows, rb.experts, topk, if (rb.tile_major) .tile_major else .pack);
     defer sw.deinit();
     const zeros = try zerosU32(s, rows);
     defer _ = mlx.mlx_array_free(zeros);
