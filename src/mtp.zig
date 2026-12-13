@@ -2275,15 +2275,16 @@ test "mtp: row-axis coarse logits equal each solo readout" {
     const nax_gate = @import("nax_gate.zig");
     const nax_hw = nax_gate.verifyQmmNaxAvailable() and nax_gate.qsaNaxOsOk();
 
-    // Pass 1: active hardware path (NAX `mtpCoarseNax` for n in 3..16 on M5+, `msvQmvRows` otherwise).
-    // Pass 2 (on NAX hardware): force off-NAX so `msvQmvRows` bit-for-bit parity stays pinned for all n <= 16.
+    // Pass 1: active hardware path (NAX `mtpCoarseNax` for n in 3..64 on M5+).
+    // Pass 2 (on NAX hardware): pin bit-for-bit parity for both SIMD and the per-row fallback.
     for ([_]bool{ false, true }) |force_off_nax| {
         if (force_off_nax and !nax_hw) continue;
         const off = if (force_off_nax) sushi_exl3.device.forceMatrix(false) else null;
         defer if (off) |guard| guard.end();
         const use_nax = nax_hw and !force_off_nax;
 
-        for ([_]usize{ 2, 4, 8, 17 }) |n| {
+        for ([_]usize{ 2, 4, 8, 17, 32 }) |n| {
+            if (n == 32 and !use_nax) continue;
             var parts: [32]mlx.mlx_array = @splat(.{ .ctx = null });
             defer for (parts[0..n]) |x| {
                 if (x.ctx != null) _ = mlx.mlx_array_free(x);
@@ -2298,7 +2299,7 @@ test "mtp: row-axis coarse logits equal each solo readout" {
             const nax_before = verify_qmm.mtp_coarse_nax_dispatches;
             const got = try rerankCoarseRows(s, x, &rc);
             defer _ = mlx.mlx_array_free(got);
-            const expect_nax = use_nax and n >= 3 and n <= 16;
+            const expect_nax = use_nax and n >= 3 and n <= 64;
             try testing.expectEqual(@as(usize, if (expect_nax) 1 else 0), verify_qmm.mtp_coarse_nax_dispatches - nax_before);
             try testing.expectEqual(@as(usize, if (!expect_nax and n <= 16) 1 else 0), moe_gqmv.mtp_head_row_dispatches - before);
             for (parts[0..n], 0..) |input, i| {
