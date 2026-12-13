@@ -875,6 +875,20 @@ pub fn passLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *J
     return passLayerRowsWithAnchor(m, ps, joined, li, rows, total_rows, null);
 }
 
+/// Replay rewrites the same rows. The earliest query needs at most window - 1
+/// prior rows, so a whole chunk that fits beside them has single-row undo
+/// semantics. Undo.takeAt uses its width only to decide whether to save the
+/// window. Pending groups, verify buffers and append cursors still need undo.
+pub fn joinedUndoWidth(cap: usize, window: usize, rows: usize) usize {
+    return if (cap >= window and cap - window >= rows - 1) 1 else rows;
+}
+
+fn takeJoinedUndo(m: *Model, p: *Pass, li: usize, fixed: bool) !Undo {
+    const window = loop_mod.extraRingWindow(m.cfg.window, p.sh.loop_window);
+    const width = joinedUndoWidth(p.st.layers[li].win.cap, window, p.ids.len);
+    return Undo.takeAt(&m.cfg, p.st, li, width, m.s, fixed);
+}
+
 fn passLayerRowsWithAnchor(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *JoinedRows, total_rows: usize, anchor_pin: ?JoinedAnchorPin) !void {
     const mctx = m.moeCtx();
     const eligible = specEligibleRows(m, total_rows, li);
@@ -908,7 +922,7 @@ fn passLayerRowsWithAnchor(m: *Model, ps: []Pass, joined: *Shared, li: usize, ro
         defer for (undos[0..n_undo]) |*u| u.deinit();
         std.debug.assert(ps.len <= undos.len);
         for (ps) |*p| {
-            undos[n_undo] = try Undo.takeAt(&m.cfg, p.st, li, p.ids.len, m.s, use_fixed_undo);
+            undos[n_undo] = try takeJoinedUndo(m, p, li, use_fixed_undo);
             n_undo += 1;
         }
         joined.spec_on = false;
@@ -1008,7 +1022,7 @@ fn passLayerRowsWithAnchor(m: *Model, ps: []Pass, joined: *Shared, li: usize, ro
         use_fixed_undo = rows.spec_ring.acquireFixedUndo();
         undo_slot_held = use_fixed_undo;
         for (ps) |*p| {
-            undos[n_undo] = try Undo.takeAt(&m.cfg, p.st, li, p.ids.len, m.s, use_fixed_undo);
+            undos[n_undo] = try takeJoinedUndo(m, p, li, use_fixed_undo);
             n_undo += 1;
         }
     }
@@ -1069,18 +1083,25 @@ fn buildLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *Join
         x = written;
         try captureJoinedTargets(&sc, m, ps, segs, li, x, &ev);
     } else if (x.ctx == null or layerTakesOwnInput(m, li)) {
-        if (x.ctx != null) try rows.split(m, ps);
+        // layerInput changes x only. Keep the original joined pre across
+        // the split, including when fixed storage cannot coalesce slices.
+        if (x.ctx != null) {
+            pre = try sc.keep(w_mod.handle(pre));
+            try rows.split(m, ps);
+        }
         const xs = try gpa.alloc(A, ps.len);
         defer gpa.free(xs);
-        const pres = try gpa.alloc(A, ps.len);
-        defer gpa.free(pres);
-        for (ps, xs, pres) |*p, *xx, *pp| {
+        for (ps, xs) |*p, *xx| {
             try dsv41_model.layerInput(m, p, li, &sc, &ev, false);
             xx.* = p.x;
-            pp.* = p.cpre;
         }
         x = try sc.concat(xs, 0);
-        pre = try sc.concat(pres, 0);
+        if (pre.ctx == null) {
+            // startStreams seeds every row with the same one-hot vector.
+            // Materialize it once even for ragged, stride-zero segments.
+            const seed = try sc.slice(ps[0].cpre, 0, 0, 1);
+            pre = try sc.contiguous(try sc.broadcast(seed, &.{ ci(row), ci(m.cfg.hc_mult) }));
+        }
         for (ps) |*p| {
             _ = mlx.mlx_array_free(p.x);
             _ = mlx.mlx_array_free(p.cpre);
@@ -1215,13 +1236,17 @@ fn commitMainJoined(sc: *Scope, m: *Model, passes: []Pass) !bool {
     }
     if (commit_passes <= 1 or commit_rows > m.maxJoinedRows()) return false;
 
+    // captureJoinedTargets gives consecutive views of each target. Rejoin
+    // those views first (Cooler coalesces them without a dispatch), then
+    // concatenate features once. Mixed verify batches have gaps in the rows.
+    const all_commit = commit_passes == passes.len and m.onEngine() and m.activePassFixed() == null;
     const parts = try sc.a.alloc(A, commit_passes);
     defer sc.a.free(parts);
     var pi: usize = 0;
     for (passes) |*p| {
         dsv41_model.reportChunk(m, p.ids.len);
         p.st.n = p.p0 + p.ids.len;
-        if (p.st.ds.len == 0) continue;
+        if (all_commit or p.st.ds.len == 0) continue;
         const main_rows = try sc.concat(p.targets[0..c.dspark.n_targets], -1);
         if (p.st.verify) |*v| {
             if (v.mh.ctx != null) _ = mlx.mlx_array_free(v.mh);
@@ -1237,7 +1262,14 @@ fn commitMainJoined(sc: *Scope, m: *Model, passes: []Pass) !bool {
             pi += 1;
         }
     }
-    const all_rows = try sc.concat(parts, 0);
+    const all_rows = if (all_commit) blk: {
+        var targets: [cfg_mod.max_targets]A = undefined;
+        for (targets[0..c.dspark.n_targets], 0..) |*target, ti| {
+            for (passes, parts) |*p, *part| part.* = p.targets[ti];
+            target.* = try sc.concat(parts, 0);
+        }
+        break :blk try sc.concat(targets[0..c.dspark.n_targets], -1);
+    } else try sc.concat(parts, 0);
     const main_x = try sc.rms(try ds.main_proj.apply(sc, all_rows), ds.main_norm, c.eps);
     const fus = dsv41_model.fusedOn(sc, m) and kernels.kvRowFits(c.head_dim);
     const actx = m.attnCtx();

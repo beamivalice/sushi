@@ -3027,6 +3027,25 @@ pub fn saveEnvelope(p: *Plans) void {
     cooler_pipelines.saveCachedEnvelope(p.gpa, envelope_arch, p.envelope_key, p.narrow, p.encode, &p.wide_cache, &.{}, &p.envelope_dirty);
 }
 
+test "dsv41_plan joined undo skips only writes disjoint from replay history" {
+    // Check physical slots after wraparound, including short Loop rings and
+    // every per-request width of a grouped verify (including 8 x 8).
+    for ([_]usize{ 8, 128 }) |window| {
+        for (window..window + cfg_mod.ring_slack + 1) |cap| {
+            const pos = 3 * cap - 1;
+            for (1..cfg_mod.ring_slack + 1) |rows| {
+                var overlap = false;
+                for (pos - (window - 1)..pos) |old| {
+                    for (pos..pos + rows) |new| {
+                        if (old % cap == new % cap) overlap = true;
+                    }
+                }
+                try std.testing.expectEqual(overlap, dsv41_forward.joinedUndoWidth(cap, window, rows) > 1);
+            }
+        }
+    }
+}
+
 test "dsv41 plan: envelopeKey normalizes joined, logits_rows, and degenerate TP1 sharded mode" {
     const t = std.testing;
     const joined_max: usize = @intCast(exl3.project_rows.NAX_ROWS_MAX);
