@@ -461,6 +461,17 @@ pub const RowCache = struct {
         return n *| (@as(u64, wl) + @as(u64, sl) + 8) +| doorkeeperBytesFor(n);
     }
 
+    // Commit the budgeted payload at load so random cold fills don't fault it in.
+    // The allocator can return a partial first page. Only inserted rows are readable.
+    fn touchPages(payload: []u8) void {
+        if (payload.len == 0) return;
+        const page = std.heap.pageSize();
+        const bytes: [*]volatile u8 = payload.ptr;
+        bytes[0] = 0;
+        var offset = page - @intFromPtr(payload.ptr) % page;
+        while (offset < payload.len) : (offset += page) bytes[offset] = 0;
+    }
+
     pub fn init(gpa: std.mem.Allocator, rows: u64, wl: u32, sl: u32) !RowCache {
         const n: usize = @intCast(rows / WAYS * WAYS);
         if (n == 0) return error.EngramRowCacheEmpty;
@@ -498,6 +509,8 @@ pub const RowCache = struct {
         if (sl > 0) self.s = try gpa.alloc(u8, n * @as(usize, sl));
         self.filter = try gpa.alloc(u64, filter_words);
         @memset(self.filter, 0);
+        touchPages(self.w);
+        touchPages(self.s);
         return self;
     }
 
@@ -2677,6 +2690,11 @@ pub fn readPartsFor(n: usize, disk_scales: bool) usize {
     return std.math.clamp(want, 1, @min(n, maxParThreads()));
 }
 
+/// A null result requests the adaptive page-cache probe before widening.
+pub fn wideReadParts(n: usize, disk_scales: bool, page_cache: bool) ?usize {
+    return if (page_cache) null else readPartsFor(n, disk_scales);
+}
+
 /// Latency-sensitive pooled disk reads can issue one part per unique miss.
 pub fn imminentReadParts(n: usize) usize {
     return std.math.clamp(n, 1, maxParThreads());
@@ -2878,6 +2896,18 @@ pub const TestHooks = struct {
 };
 pub var test_hooks: TestHooks = .{};
 
+test "engram_store wide uncached reads skip the probe and start at the configured limit" {
+    const saved = par_threads_override;
+    defer par_threads_override = saved;
+    for ([_]usize{ 64, 8 }) |limit| {
+        par_threads_override = limit;
+        for ([_]bool{ false, true }) |disk_scales| {
+            try std.testing.expectEqual(@as(?usize, limit), wideReadParts(WIDE_READ_ROWS, disk_scales, false));
+            try std.testing.expect(wideReadParts(WIDE_READ_ROWS, disk_scales, true) == null);
+        }
+    }
+}
+
 test "engram_store imminent reads expose independent misses up to the configured pool limit" {
     const saved = par_threads_override;
     defer par_threads_override = saved;
@@ -2888,6 +2918,20 @@ test "engram_store imminent reads expose independent misses up to the configured
     par_threads_override = 8;
     try std.testing.expectEqual(@as(usize, 8), imminentReadParts(24));
     try std.testing.expectEqual(@as(usize, 4), readPartsFor(24, false));
+}
+
+test "engram_store RowCache pre-touches every weight and scale page before admission" {
+    const page = std.heap.pageSize();
+    const width: u32 = @intCast(page / RowCache.WAYS + 1);
+    var cache = try RowCache.init(std.testing.allocator, RowCache.WAYS, width, width);
+    defer cache.deinit();
+    try std.testing.expectEqual(RowCache.WAYS, cache.empty_slots);
+    for ([_][]const u8{ cache.w, cache.s }) |payload| {
+        try std.testing.expectEqual(@as(u8, 0), payload[0]);
+        var offset = page - @intFromPtr(payload.ptr) % page;
+        while (offset < payload.len) : (offset += page)
+            try std.testing.expectEqual(@as(u8, 0), payload[offset]);
+    }
 }
 
 test "engram_store RowCache.find: bit-exact scalar parity across all 8 ways, misses, partial sets, and EMPTY sentinel" {

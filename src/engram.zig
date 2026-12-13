@@ -1137,6 +1137,7 @@ pub const Table = struct {
             pool: ?*ReadPool,
             rows_read: ?*std.atomic.Value(u64),
             mapped: ?*MappedBuf = null,
+            page_cache: bool,
         };
         const snap: Snap = blk: {
             if (ctx.table_mu) |mu| mu.lockUncancelable(io);
@@ -1160,6 +1161,7 @@ pub const Table = struct {
                 .pool = if (ctx.core != null or ctx.table_mu != null) null else self.pool,
                 .rows_read = self.rows_read,
                 .mapped = mb,
+                .page_cache = self.page_cache,
             };
         };
         defer if (snap.scales_buf) |sb| sb.release();
@@ -1173,7 +1175,7 @@ pub const Table = struct {
 
         const cache = snap.cache orelse {
             if (n <= 1) {
-                try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.scales_buf, snap.pool, snap.rows_read, snap.mapped, ctx, ids, null, w, sc);
+                try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.scales_buf, snap.pool, snap.rows_read, snap.mapped, snap.page_cache, ctx, ids, null, w, sc);
                 return .{ .w = w, .s = sc };
             }
             var stack_only: [16 * MAX_COLS]u32 = undefined;
@@ -1214,7 +1216,7 @@ pub const Table = struct {
                 Stripe.fillIotaU32(only);
                 sortPositionsByRowId(ids, only);
             }
-            try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.scales_buf, snap.pool, snap.rows_read, snap.mapped, ctx, ids, only[0..unique_n], w, sc);
+            try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.scales_buf, snap.pool, snap.rows_read, snap.mapped, snap.page_cache, ctx, ids, only[0..unique_n], w, sc);
             if (repeat_pairs.len > 0) scatterRepeatPairs(snap.w_row, snap.sdim, repeat_pairs, w, sc);
             return .{ .w = w, .s = sc };
         };
@@ -1269,7 +1271,7 @@ pub const Table = struct {
                 sortPositionsByRowId(ids, missed[0..k]);
             }
         }
-        try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.scales_buf, snap.pool, snap.rows_read, snap.mapped, ctx, ids, missed[0..unique_k], w, sc);
+        try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.scales_buf, snap.pool, snap.rows_read, snap.mapped, snap.page_cache, ctx, ids, missed[0..unique_k], w, sc);
         {
             if (ctx.table_mu) |mu| mu.lockUncancelable(io);
             defer if (ctx.table_mu) |mu| mu.unlock(io);
@@ -1351,7 +1353,7 @@ pub const Table = struct {
 
     /// Reads `ids[i]` into row i of `w` and `sc` for every i of `only` (all of them when null).
     fn readInto(self: *const Table, ids: []const u32, only: ?[]const u32, w: []u8, sc: []u8) !void {
-        return readIntoSnap(self.fd, self.rows, self.w_off, self.s_off, self.w_row, self.sdim, self.scales_buf, self.pool, self.rows_read, self.mapped, .{}, ids, only, w, sc);
+        return readIntoSnap(self.fd, self.rows, self.w_off, self.s_off, self.w_row, self.sdim, self.scales_buf, self.pool, self.rows_read, self.mapped, self.page_cache, .{}, ids, only, w, sc);
     }
 
     fn readIntoSnap(
@@ -1365,6 +1367,7 @@ pub const Table = struct {
         pool: ?*ReadPool,
         rows_read: ?*std.atomic.Value(u64),
         mapped: ?*MappedBuf,
+        page_cache: bool,
         ctx: ReadCtx,
         ids: []const u32,
         only: ?[]const u32,
@@ -1401,7 +1404,12 @@ pub const Table = struct {
         if (n == 0) return;
         if (mapped != null) return job.readRange(0, n, engram_store.mapChunkCount(n));
         const disk_scales = sdim > 0 and scales_buf == null;
-        if (n >= WIDE_READ_ROWS and builtin.os.tag.isDarwin()) return job.readWide(n, expert_io.processDiskBytesRead);
+        if (n >= WIDE_READ_ROWS and builtin.os.tag.isDarwin()) {
+            // F_NOCACHE already tells us to use SSD queue depth from the first row.
+            if (engram_store.wideReadParts(n, disk_scales, page_cache)) |parts|
+                return job.readRange(0, n, parts);
+            return job.readWide(n, expert_io.processDiskBytesRead);
+        }
         // A joined verify has only layer 0 to hide its first span. Give each
         // independent miss a pool part up to the cap, after deduplication.
         const parts = if (ctx.imminent) engram_store.imminentReadParts(n) else readPartsFor(n, disk_scales);
@@ -1565,7 +1573,10 @@ pub const Table = struct {
         }
 
         fn readRange(self: *Job, start: usize, end: usize, parts: usize) !void {
-            if (comptime builtin.is_test) peak_readers_for_test = @max(peak_readers_for_test, parts);
+            if (comptime builtin.is_test) {
+                if (start == 0) first_readers_for_test = parts;
+                peak_readers_for_test = @max(peak_readers_for_test, parts);
+            }
             if (self.isStopped()) return error.EngramRead;
             if (parts == 1) {
                 if (!self.run(start, end, 1, 0)) return error.EngramRead;
@@ -2255,6 +2266,7 @@ const elapsedSince = engram_store.elapsedSince;
 const HOST_PARTS_MAX = engram_store.HOST_PARTS_MAX;
 const hostParts = engram_store.hostParts;
 const fanOut = engram_store.fanOut;
+threadlocal var first_readers_for_test: usize = 0;
 threadlocal var peak_readers_for_test: usize = 0;
 
 fn preadAll(fd: c_int, dst: []u8, off: u64) bool {
@@ -2968,7 +2980,7 @@ test "engram: a module drawn with its own hash id and a seed, as Hy4-Flash's fou
     try testing.expectEqualSlices(u64, &.{ 8224917011737, 28807692472155, 5317873185359 }, (try Hash.init(g, 120002)).mult[0][0..3]);
 }
 
-test "engram reads a page-cached wide shard without fanning out to the SSD queue depth" {
+test "engram wide pread starts at SSD queue depth only when uncached" {
     if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
     const io = std.Io.Threaded.global_single_threaded.io();
     var td = testing.tmpDir(.{});
@@ -2980,6 +2992,14 @@ test "engram reads a page-cached wide shard without fanning out to the SSD queue
     defer table.close();
     var ids: [rows]u32 = undefined;
     for (&ids, 0..) |*id, i| id.* = @intCast(rows - 1 - i);
+    first_readers_for_test = 0;
+    const direct = try table.read(testing.allocator, ids[0..WIDE_READ_ROWS]);
+    defer direct.deinit(testing.allocator);
+    try testing.expectEqual(readPartsFor(WIDE_READ_ROWS, true), first_readers_for_test);
+    try expectPatternRows(direct, ids[0..WIDE_READ_ROWS]);
+
+    setFdNoCache(table.fd, false);
+    table.page_cache = true;
     const primed = try table.read(testing.allocator, &ids);
     primed.deinit(testing.allocator);
     peak_readers_for_test = 0;
