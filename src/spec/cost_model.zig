@@ -60,7 +60,7 @@ pub const CostPriors = struct {
     cliff_rows: usize = 0,
     /// Optional load-class override for `CostPolicy.plain_row_drift` (`null` inherits `CostPolicy.plain_row_drift`).
     plain_row_drift: ?f64 = null,
-    /// Optional upward outlier winsorization multiplier for streamed loads (`0` disables rolling median,
+    /// Optional upward outlier winsorization multiplier for grouped loads (`0` disables rolling median,
     /// winsorization, and excess SSD fill stripping). When `> 0`, `GroupCost.observeVerifyWithFill` rejects
     /// transient 1-2 round SSD cold-miss spikes via a 5-sample rolling median and caps single-round upward
     /// slope updates at `max(current_slope, prior_row_ms) * outlier_cap_mult`.
@@ -277,6 +277,8 @@ pub const CostPolicy = struct {
     require_measured_plain: bool = false,
     /// Skip sparse verify rounds (`extra_rows < max(2, (n * 3) / 4)`) when fitting `row_ms`.
     guard_sparse_verify: bool = false,
+    /// Resume faster downward drift after this many plain observations without a dense fit (0 disables).
+    stale_plain_rounds: u8 = 0,
     /// Adaptation step-size schedule for `row_ms`.
     row_alpha: RowAlpha = .{ .fast = .{} },
 
@@ -292,6 +294,9 @@ pub const GroupCost = struct {
     pub const outlier_window: usize = 5;
 
     policy: CostPolicy = CostPolicy.default,
+    plain_streak: u8 = 0,
+    /// Current group only. Excluded from timing observations and pre-draft estimates.
+    sunk_draft_ms: f64 = 0,
     /// True when initialized for a streamed (non-fully-resident) load via `forLoad(policy, false)`.
     stream_mode: bool = false,
     base_ms: f64 = CostPolicy.default.resident.base_ms,
@@ -479,8 +484,10 @@ pub const GroupCost = struct {
             self.wide_recent_len = 0;
             self.wide_recent_idx = 0;
         }
-        if (apply_drift and self.plain_row_drift > 0) {
-            const drift = @min(self.plain_row_drift, 1.0);
+        self.plain_streak +|= 1;
+        const stale = self.policy.stale_plain_rounds > 0 and self.plain_streak >= self.policy.stale_plain_rounds;
+        if ((apply_drift or stale) and self.plain_row_drift > 0) {
+            const drift = if (stale) @max(0.08, @min(self.plain_row_drift, 1.0)) else @min(self.plain_row_drift, 1.0);
             if (self.row_ms > self.prior_row_ms) {
                 self.row_ms += drift * (self.prior_row_ms - self.row_ms);
             }
@@ -539,6 +546,7 @@ pub const GroupCost = struct {
         }
         self.sparse_recent_len = 0;
         self.sparse_recent_idx = 0;
+        self.plain_streak = 0;
         const adj_verify_ms = self.stripExcessFill(n, verify_only_ms, total_rows, fill_ms);
 
         if (self.cliff_rows > 0 and n <= self.cliff_rows and total_rows > self.cliff_rows) {
