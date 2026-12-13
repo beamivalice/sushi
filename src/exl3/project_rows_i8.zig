@@ -1,5 +1,6 @@
 //! EXL3 INT8 and FP16/BF16 NAX multi-row projection dispatch, routing policy, and slot scopes.
 const std = @import("std");
+const device = @import("sushi_device");
 const exl3 = @import("expert_exl3.zig");
 const kernel_src = @import("kernel_source.zig");
 const mlx = @import("mlx_host").mlx;
@@ -63,7 +64,7 @@ pub const Row32Route = enum {
     fallback,
 };
 
-/// Finish-kernel epilogue that can ride a `row32_i8_split` (`NSPLIT > 1`) projection.
+/// Finish-kernel epilogue that requests split partials (`NSPLIT > 1`).
 pub const Row32Epilogue = enum {
     none,
     q_norm,
@@ -96,11 +97,11 @@ pub fn row32I8Route(
     }
     const rate = kernels.packedRate(rate_n) catch return .fallback;
     if (exl3.int8WeightScale(dec, rate) == null) return .fallback;
-    return if (row32AutoNsplit(in_dim, out_dim, groups) > 1) .row32_i8_split else .row32_i8_folded;
+    return if (denseI8Nsplit(in_dim, out_dim, groups) > 1) .row32_i8_split else .row32_i8_folded;
 }
 
 /// Pure host-verifiable check for whether a row-32 INT8 launch can fuse `epilogue` into its precompiled
-/// `sushi_exl3_rows_finish_*` dispatch (requires `nsplit > 1` so zero extra partials traffic is introduced).
+/// `sushi_exl3_rows_finish_*` dispatch (requires an explicit split launch).
 pub fn row32EpilogueFits(
     epilogue: Row32Epilogue,
     in_dim: c_int,
@@ -116,7 +117,10 @@ pub fn row32EpilogueFits(
     if (facade.dyn_rows or rows > ROW32_I8_MAX) return false;
     const r = row32I8Route(in_dim, out_dim, rows, groups, rate_n, x_dt, mode, dec, int8_nax_on);
     if (epilogue == .none) return r == .row32_i8_folded or r == .row32_i8_split;
-    if (r != .row32_i8_split) return false;
+    // linear.zig requests partials explicitly for these epilogues, even when
+    // an ordinary dense launch of the same shape would fold.
+    if (r != .row32_i8_split and r != .row32_i8_folded) return false;
+    if (row32AutoNsplit(in_dim, out_dim, groups) <= 1) return false;
     return switch (epilogue) {
         .none => true,
         .q_norm => groups == 1 and out_dim <= 4096,
@@ -318,14 +322,27 @@ pub fn getRow32Slots(s: mlx.mlx_stream, groups: c_int, rows: c_int) !struct { ar
     return .{ .arr = kept, .owned = false };
 }
 
-/// Auto K-split heuristic for 8-SG `BN=128` row-32 kernels: targets >= 256 threadgroups across output blocks
-/// and groups, folding (`NSPLIT = 1`) whenever `groups * (out_dim / 128) >= 256`.
+/// Shared by the explicit finish callers in linear.zig and the FP16/BF16
+/// kernels. Preserve their 256-group budget and partial-buffer contract.
 pub fn row32AutoNsplit(in_dim: c_int, out_dim: c_int, groups: c_int) c_int {
+    return row32AutoNsplitForCores(in_dim, out_dim, groups, 0);
+}
+
+fn denseI8Nsplit(in_dim: c_int, out_dim: c_int, groups: c_int) c_int {
+    return row32AutoNsplitForCores(in_dim, out_dim, groups, device.current().gpu_cores);
+}
+
+/// Eight SIMD groups per output block. Fold at one block per core and
+/// aim for two when splitting. Unknown devices retain the Ultra policy.
+pub fn row32AutoNsplitForCores(in_dim: c_int, out_dim: c_int, groups: c_int, gpu_cores: u32) c_int {
     if (in_dim < 128 or out_dim < 128 or groups <= 0) return 1;
-    const ob_total = @divFloor(out_dim, 128) * groups;
+    const scaled = gpu_cores > 0 and gpu_cores < 60;
+    const fold_at: c_int = if (scaled) @intCast(gpu_cores) else 256;
+    const target: c_int = if (scaled) @max(64, fold_at * 2) else 256;
+    const ob_total = @divFloor(out_dim, 128) *| groups;
     const kb_tot = @divFloor(in_dim, 128);
-    if (ob_total <= 0 or ob_total >= 256 or kb_tot <= 1) return 1;
-    const want = @divFloor(256 + ob_total - 1, ob_total);
+    if (ob_total >= fold_at or kb_tot <= 1) return 1;
+    const want = @divFloor(target + ob_total - 1, ob_total);
     const min_kb: c_int = if (ob_total <= 8) 1 else 2;
     const cap = @min(@as(c_int, 20), @max(@as(c_int, 1), @divFloor(kb_tot, min_kb)));
     const clamped = @min(want, cap);
@@ -507,7 +524,7 @@ pub fn projectRowsI8PreparedView(
     const in_dim = xsh[1];
     const out_tiles = if (columns) |col| col.ot else ts[ts.len - 2];
     const out_dim = out_tiles * 16;
-    const nsplit = nsplit_opt orelse row32AutoNsplit(in_dim, out_dim, groups);
+    const nsplit = nsplit_opt orelse denseI8Nsplit(in_dim, out_dim, groups);
     const res = try launchDenseRow32I8(s, prepared, trellis, svh, out_dt, nsplit, columns);
     if (nsplit == 1) return res.arr;
     defer _ = mlx.mlx_array_free(res.arr);
@@ -841,7 +858,7 @@ fn denseTile(
     if (!kernels.int8NaxServes(dec, rate, out_dim)) return error.BadExl3Shape;
     if (exl3.int8WeightScale(dec, rate) == null) return error.BadExl3Shape;
     const kb_tot = @divExact(in_dim, 128);
-    const nsplit = nsplit_opt orelse row32AutoNsplit(in_dim, out_dim, groups);
+    const nsplit = nsplit_opt orelse denseI8Nsplit(in_dim, out_dim, groups);
     if (nsplit < 1 or nsplit > kb_tot) return error.BadExl3Shape;
     const sl = try getRow32Slots(s, groups, rows);
     defer if (sl.owned) {
@@ -885,7 +902,7 @@ pub fn projectRowsI8SinglePass(
     if (!kernels.int8NaxServes(dec, rate, out_dim)) return error.BadExl3Shape;
     const ws = exl3.int8WeightScale(dec, rate) orelse return error.BadExl3Shape;
     const kb_tot = @divExact(in_dim, 128);
-    const nsplit = nsplit_opt orelse row32AutoNsplit(in_dim, out_dim, groups);
+    const nsplit = nsplit_opt orelse denseI8Nsplit(in_dim, out_dim, groups);
     if (nsplit < 1 or nsplit > kb_tot) return error.BadExl3Shape;
     const key = Row32I8Key{ .in_dim = in_dim, .out_dim = out_dim, .rows = rows, .groups = groups, .nsplit = nsplit, .n = rate.n, .out_dt = out_dt, .inv_sw_h_bits = ws.inv_sw_h_bits };
     const cfg = rows_nax_i8_single_cfgs.get(key) orelse blk: {
