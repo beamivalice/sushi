@@ -2280,9 +2280,17 @@ pub fn hcFused8Eligible(hc: c_int, hidden: c_int, r: c_int, bits: u32, gs: c_int
         gs >= 16 and @rem(gs, 16) == 0 and @rem(4 * hidden, gs) == 0 and @rem(r, gs) == 0;
 }
 
+fn hcNaxAvailable() bool {
+    return nax_gate.verifyQmmNaxAvailable() and nax_gate.qsaNaxOsOk();
+}
+
+fn hcD8NaxFits(r: c_int, rows: c_int) bool {
+    const tiles: usize = @intCast(@divExact(r, 16) * @divTrunc(rows + 15, 16));
+    return mlx.engine.enabled and tiles <= mlx.engine.counter_words;
+}
+
 pub fn hcFused8U8NaxEligible(hc: c_int, hidden: c_int, r: c_int, bits: u32, gs: c_int, xd: mlx.mlx_dtype) bool {
-    return xd == .bfloat16 and gs == 64 and hcFused8Eligible(hc, hidden, r, bits, gs) and
-        nax_gate.verifyQmmNaxAvailable() and nax_gate.qsaNaxOsOk();
+    return xd == .bfloat16 and gs == 64 and hcFused8Eligible(hc, hidden, r, bits, gs) and hcNaxAvailable();
 }
 
 pub fn getHcFused8Kernel(which: usize) !mlx.mlx_fast_metal_kernel {
@@ -3125,19 +3133,24 @@ pub fn settleHcFused8D(xfm: *Trunk) !void {
     }
 
     for (shapes[0..n_shapes]) |sh| {
+        if (hcFused8U8NaxEligible(hc, hidden, sh.r, 8, sh.gs, sh.dt)) {
+            try warmHcU8NaxCoolerPso(hidden, sh.r, sh.inj, sh.dt);
+            if (hcD8NaxFits(sh.r, HC_FUSED_MAX_ROWS)) {
+                _ = std.c.pthread_mutex_lock(&hc_d8_mu);
+                defer _ = std.c.pthread_mutex_unlock(&hc_d8_mu);
+                if (hc_d8_forced_variant == null) continue;
+            }
+        }
         var chosen_by_rp: [HC_ROW_GROUP + 1]HcD8Variant = @splat(.unroll_full);
         var rows_per: c_int = 2;
         while (rows_per <= HC_ROW_GROUP) : (rows_per += 1) {
             chosen_by_rp[@intCast(rows_per)] = try chooseHcFused8DVariant(xfm.s, hidden, sh.r, sh.gs, sh.inj, sh.dt, rows_per);
         }
         var nrows: c_int = 2;
-        while (nrows <= HC_FUSED_MAX_ROWS) : (nrows += 1) {
+        while (nrows <= HC_FUSED_SIMD_MAX_ROWS) : (nrows += 1) {
             const groups = @divTrunc(nrows + HC_ROW_GROUP - 1, HC_ROW_GROUP);
             const rp = @divTrunc(nrows + groups - 1, groups);
             try warmHcD8CoolerPso(chosen_by_rp[@intCast(rp)], hidden, sh.r, sh.gs, sh.inj, sh.dt, rp, nrows);
-        }
-        if (hcFused8U8NaxEligible(hc, hidden, sh.r, 8, sh.gs, sh.dt)) {
-            try warmHcU8NaxCoolerPso(hidden, sh.r, sh.inj, sh.dt);
         }
     }
 }
@@ -3176,19 +3189,20 @@ pub const HcPending = struct {
 
 /// Fused decode-width hyper-connection read over `batch*seq` rows (1..
 /// HC_FUSED_MAX_ROWS: decode, verify widths, batched slots — rows are
-/// independent, the grid carries groups of up to HC_ROW_GROUP rows, and each
-/// weight word is read once per group).
+/// independent, tiled by 16 on NAX or grouped by HC_ROW_GROUP on SIMD).
 /// `x` holds `batch*seq*hc*hidden` elements; `iw` is the row-major dense
 /// `[hc*hidden, hc]` inject weight or null-ctx (mixer). With `pend`, the read
 /// first applies that pending write and returns the written stream in
 /// `.stream` (null-ctx otherwise). Returns `mixed [B,S,hidden]` +
 /// `inj [B,S,hc,1]`, or null when the geometry/quant is outside the kernel
 /// (caller keeps the chain).
-pub const HC_FUSED_MAX_ROWS: c_int = 32;
+pub const HC_FUSED_MAX_ROWS: c_int = 64;
+pub const HC_FUSED_SIMD_MAX_ROWS: c_int = 32;
 
-/// Joined-row ceiling for fused HC reads: 32 on Sushi Cooler, 16 on legacy MLX.
+/// Above the SIMD ceiling both projections must also qualify for NAX.
 pub inline fn hcFusedMaxRows(s: mlx.mlx_stream) c_int {
-    return if (mlx.engine.isStream(s)) HC_FUSED_MAX_ROWS else qwen4_common.MLX_JOINED_MAX_ROWS;
+    if (!mlx.engine.isStream(s)) return qwen4_common.MLX_JOINED_MAX_ROWS;
+    return if (hcNaxAvailable()) HC_FUSED_MAX_ROWS else HC_FUSED_SIMD_MAX_ROWS;
 }
 
 pub const HcPrepared = struct {
@@ -3322,7 +3336,7 @@ pub fn hcReadJoined(a: std.mem.Allocator, s: mlx.mlx_stream, inputs: []const mlx
 
 /// Variable-width joined hyper-connection read across `inputs[0..N]` (`widths[i] >= 1`,
 /// `sum(widths) <= hcFusedMaxRows(s)`): runs ONE fused kernel over all slots (supporting mixed
-/// plain `seq=1` + verify `seq=2..9` batches up to 32 rows on Cooler) and slices each slot back.
+/// plain `seq=1` + verify `seq=2..9` batches up to 64 rows on NAX Cooler) and slices each slot back.
 pub fn hcReadJoinedWidths(a: std.mem.Allocator, s: mlx.mlx_stream, inputs: []const mlx.mlx_array, w: HcWeights, widths: []const c_int, eps: f32, pending: ?[]const HcPending) !?[]HcFusedOut {
     const max_rows = hcFusedMaxRows(s);
     if (!mlx.streamIsGpu(s) or !verifySharedHardware() or inputs.len < 2 or inputs.len != widths.len or inputs.len > @as(usize, @intCast(max_rows))) return null;
@@ -3466,8 +3480,7 @@ pub fn hcReadFused(
     const side: u1 = @intFromBool(is_cooler);
     const fast8 = hcFused8Eligible(hc, hidden, R, bits, gsi);
     const use_u8_nax = fast8 and hcFused8U8NaxEligible(hc, hidden, R, bits, gsi, xd);
-    const d8_nax_tiles: usize = if (use_u8_nax) @intCast(@divExact(R, 16) * @divTrunc(rows + 15, 16)) else 0;
-    const d8_nax_eligible = use_u8_nax and is_cooler and mlx.engine.enabled and mlx.engine.counter_words >= d8_nax_tiles;
+    const d8_nax_eligible = use_u8_nax and is_cooler and hcD8NaxFits(R, rows);
     const groups = @divTrunc(rows + HC_ROW_GROUP - 1, HC_ROW_GROUP);
     const rows_per = @divTrunc(rows + groups - 1, groups);
     const slot = &hc_fused_slots[side][@intCast(rows)][@intCast(inj)][@intCast(wr)];
@@ -3477,6 +3490,7 @@ pub fn hcReadFused(
             _ = std.c.pthread_mutex_lock(&hc_d8_mu);
             defer _ = std.c.pthread_mutex_unlock(&hc_d8_mu);
             use_d8_nax = d8_nax_eligible and hc_d8_forced_variant == null;
+            if (rows > HC_FUSED_SIMD_MAX_ROWS and !use_d8_nax) return null;
             const hit_key = HcFusedKey{ .cooler = is_cooler, .hc = hc, .h = hidden, .r = R, .inj = inj, .wr = wr, .bits = bits, .gs = group_size, .dtype = xd, .rows = rows, .u8_nax = use_u8_nax, .d8_nax = use_d8_nax };
             if (slot.*) |existing| {
                 if (std.meta.eql(existing.key, hit_key)) break :blk_slot existing;
@@ -3490,6 +3504,7 @@ pub fn hcReadFused(
         _ = std.c.pthread_mutex_lock(&hc_d8_mu);
         defer _ = std.c.pthread_mutex_unlock(&hc_d8_mu);
         use_d8_nax = d8_nax_eligible and hc_d8_forced_variant == null;
+        if (rows > HC_FUSED_SIMD_MAX_ROWS and !use_d8_nax) return null;
         const key = HcFusedKey{ .cooler = is_cooler, .hc = hc, .h = hidden, .r = R, .inj = inj, .wr = wr, .bits = bits, .gs = group_size, .dtype = xd, .rows = rows, .u8_nax = use_u8_nax, .d8_nax = use_d8_nax };
         if (fast8 and !use_d8_nax and rows_per > 1) {
             if (hc_d8_forced_variant) |forced| {
@@ -5017,6 +5032,27 @@ test "qwen4 hc: Cooler joined read scales to 32 total rows (8x4) bit-identically
             };
             a.free(joined);
         }
+        if (hcFusedMaxRows(s) == 64) {
+            var wide_inputs: [16]mlx.mlx_array = undefined;
+            var wide_pending: [16]HcPending = undefined;
+            for (&wide_inputs, &wide_pending, 0..) |*x, *p, i| {
+                x.* = inputs[i % inputs.len];
+                p.* = pending[i % pending.len];
+            }
+            const wide = (try hcReadJoined(a, s, &wide_inputs, w, width, 1e-6, &wide_pending)) orelse return error.JoinedRead64Declined;
+            defer {
+                for (wide) |r| inline for (.{ "mixed", "inj", "stream" }) |name| {
+                    _ = mlx.mlx_array_free(@field(r, name));
+                };
+                a.free(wide);
+            }
+            inline for (.{ "mixed", "inj", "stream" }) |name| {
+                try qkvExpectBitsEqual(s, @field(joined[7], name), @field(wide[15], name));
+            }
+            forceHcD8VariantForTest(.unroll_full);
+            defer forceHcD8VariantForTest(null);
+            try testing.expect((try hcReadJoined(a, s, &wide_inputs, w, width, 1e-6, &wide_pending)) == null);
+        }
         // Verify off-NAX (`forceMatrix(false)`) also engages pure-SIMD `hcReadJoined` bit-identically
         // against per-slot SIMD `hcReadFused`, while NAX matches SIMD (`stream` bit-exact, `mixed`/`inj` tight BF16 parity).
         {
@@ -5117,6 +5153,7 @@ test "qwen4 hc: Cooler joined read scales to 32 total rows (8x4) bit-identically
         const up = try Make.quant8(a, &owned, rnd, s, 10240, 320);
         const norm_w = try Make.bf16(a, &owned, rnd, s, &.{ 4, 2560 }, 1);
         const inj_w = try Make.bf16(a, &owned, rnd, s, &.{ 10240, 4 }, 0.05);
+        try testing.expectEqual(@as(c_int, 16), hcFusedMaxRows(s));
         const x17 = try Make.bf16(a, &owned, rnd, s, &.{ 1, 17, 10240 }, 1);
         try testing.expect((try hcReadFused(s, x17, 1, 17, norm_w, down[0], down[1], down[2], up[0], up[1], up[2], inj_w, 1e-6, 4, 2560, 8, 64, null)) == null);
     }
@@ -7330,6 +7367,103 @@ test "qwen4 hc: sushi_hc_read_u8_nax Cooler multi-tile (rows=1,16,17) 0-ULP widt
         try testing.expect(!hc_fused_slots[1][@intCast(N)][inj_idx][0].?.key.d8_nax);
         try testing.expect((try attn256MaxDiff(o17.mixed, o17_simd.mixed, s)) <= 0.02);
         if (use_inj) try testing.expect((try attn256MaxDiff(o17.inj, o17_simd.inj, s)) <= 0.01);
+    }
+}
+
+test "qwen4 hc: sealed Cooler NAX reads at 33, 48 and 64 rows match single rows exactly" {
+    try mlx.requireGpu();
+    if (!nax_gate.verifyQmmNaxAvailable() or !nax_gate.qsaNaxOsOk()) return error.SkipZigTest;
+    const was = mlx.engine.enabled;
+    const was_sealed = hc_d8_core.sealed;
+    mlx.engine.enabled = true;
+    defer {
+        hc_d8_core.sealed = was_sealed;
+        test_support.restoreEngine(was);
+    }
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    try testing.expectEqual(@as(c_int, 64), hcFusedMaxRows(s));
+
+    var prng = std.Random.DefaultPrng.init(0x4843_0064);
+    const rnd = prng.random();
+    const spots = [_]c_int{ 0, 15, 16, 32, 47, 63 };
+    for ([_]c_int{ 2560, 2048 }) |h| {
+        hc_d8_core.sealed = false;
+        const k = 4 * h;
+        const r = @divExact(h, 8);
+        const x = try test_support.attn256RandBf16Scaled(rnd, &.{ 1, 64, k }, 2.0, s);
+        defer _ = mlx.mlx_array_free(x);
+        const nw = try test_support.attn256RandBf16Scaled(rnd, &.{ 4, h }, 1.0, s);
+        defer _ = mlx.mlx_array_free(nw);
+        const iw = try test_support.attn256RandBf16Scaled(rnd, &.{ k, 4 }, 0.1, s);
+        defer _ = mlx.mlx_array_free(iw);
+        const down = try quantizedHc(s, rnd, r, k, 8);
+        defer for (down) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        const up = try quantizedHc(s, rnd, k, r, 8);
+        defer for (up) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        for ([_]mlx.mlx_array{ x, nw, iw }) |a| try mlx.check(mlx.mlx_array_eval(a));
+        for (down) |a| try mlx.check(mlx.mlx_array_eval(a));
+        for (up) |a| try mlx.check(mlx.mlx_array_eval(a));
+
+        for ([_]mlx.mlx_array{ .{ .ctx = null }, iw }, 0..) |inject, inj| {
+            hc_d8_core.sealed = false;
+            try warmHcU8NaxCoolerPso(h, r, @intCast(inj), .bfloat16);
+            const late = mlx.engine.latePipelines();
+            var mixed_ref: [spots.len][2560]u16 = undefined;
+            var inj_ref: [spots.len][4]u16 = undefined;
+            // The first single row warms N8. Reuse each single-row reference at all applicable widths.
+            const singles: [spots.len]c_int = @splat(1);
+            for (singles ++ [_]c_int{ 33, 48, 64 }, 0..) |rows, i| {
+                const start = if (rows == 1) spots[i] else 0;
+                var sub = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(sub);
+                try mlx.check(mlx.mlx_slice(&sub, x, &.{ 0, start, 0 }, 3, &.{ 1, start + rows, k }, 3, &.{ 1, 1, 1 }, 3, s));
+                if (rows == 33 and inj == 0) {
+                    const simd = sushi_exl3.device.forceMatrix(false);
+                    defer simd.end();
+                    try testing.expectEqual(@as(c_int, 32), hcFusedMaxRows(s));
+                    try testing.expect((try hcReadFused(s, sub, 1, rows, nw, down[0], down[1], down[2], up[0], up[1], up[2], inject, 1e-6, 4, h, 8, 64, null)) == null);
+                }
+                hc_d8_core.sealed = i != 0;
+                const before = mlx.engine.stats().dispatches;
+                const out = (try hcReadFused(s, sub, 1, rows, nw, down[0], down[1], down[2], up[0], up[1], up[2], inject, 1e-6, 4, h, 8, 64, null)) orelse return error.HcFusedDeclined;
+                defer {
+                    _ = mlx.mlx_array_free(out.mixed);
+                    if (out.inj.ctx != null) _ = mlx.mlx_array_free(out.inj);
+                }
+                try testing.expectEqual(@as(u64, 3), mlx.engine.stats().dispatches - before);
+                const key = hc_fused_slots[1][@intCast(rows)][inj][0].?.key;
+                try testing.expect(key.d8_nax and key.u8_nax);
+                try testing.expectEqual(inj == 1, out.inj.ctx != null);
+                inline for (.{ out.mixed, out.inj }, .{ &mixed_ref, &inj_ref }, .{ h, 4 }) |value, refs, width| {
+                    if (value.ctx != null) {
+                        try mlx.check(mlx.mlx_array_eval(value));
+                        const data = mlx.mlx_array_data_bfloat16(value) orelse return error.MlxArrayDataNull;
+                        const n: usize = @intCast(width);
+                        if (rows == 1) {
+                            @memcpy(refs[i][0..n], data[0..n]);
+                        } else {
+                            for (spots, 0..) |row, j| {
+                                if (row >= rows) break;
+                                const off = @as(usize, @intCast(row)) * n;
+                                try testing.expectEqualSlices(u16, refs[j][0..n], data[off..][0..n]);
+                            }
+                        }
+                    }
+                }
+            }
+            try testing.expectEqual(late, mlx.engine.latePipelines());
+            const ctr = try hc_d8_core.counterPage();
+            defer hc_d8_core.release(ctr);
+            for (std.mem.bytesAsSlice(u32, try hc_d8_core.hostBytes(ctr))[0..mlx.engine.counter_words]) |word| {
+                try testing.expectEqual(@as(u32, 0), word);
+            }
+        }
     }
 }
 
