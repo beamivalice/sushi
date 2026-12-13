@@ -4086,27 +4086,32 @@ test "qwen4AttnProjectedSubBatched: unequal widths, singletons, mixed pre-budget
 
     const Case = struct {
         n: usize,
-        prefixes: [4]usize,
-        widths: [4]c_int,
+        prefixes: []const usize,
+        widths: []const c_int,
         want_slots_dispatches: u64,
         check_sealed: bool,
     };
 
     const cases = [_]Case{
         // Interleaved unequal widths {3, 1, 3, 1}: 2 sub-batches ({0,2} w=3, {1,3} w=1).
-        .{ .n = 4, .prefixes = .{ 72, 80, 96, 68 }, .widths = .{ 3, 1, 3, 1 }, .want_slots_dispatches = 2, .check_sealed = false },
+        .{ .n = 4, .prefixes = &.{ 72, 80, 96, 68 }, .widths = &.{ 3, 1, 3, 1 }, .want_slots_dispatches = 2, .check_sealed = false },
         // Same unequal shape under Cooler seal after pipelines are warm: 0 late pipelines.
-        .{ .n = 4, .prefixes = .{ 76, 84, 92, 70 }, .widths = .{ 3, 1, 3, 1 }, .want_slots_dispatches = 2, .check_sealed = true },
+        .{ .n = 4, .prefixes = &.{ 76, 84, 92, 70 }, .widths = &.{ 3, 1, 3, 1 }, .want_slots_dispatches = 2, .check_sealed = true },
         // Two equal slots + one singleton {3, 3, 1}: 1 sub-batch ({0,1}) + 1 solo ({2}).
-        .{ .n = 3, .prefixes = .{ 72, 88, 76, 0 }, .widths = .{ 3, 3, 1, 0 }, .want_slots_dispatches = 1, .check_sealed = false },
+        .{ .n = 3, .prefixes = &.{ 72, 88, 76 }, .widths = &.{ 3, 3, 1 }, .want_slots_dispatches = 1, .check_sealed = false },
         // Mixed pre-budget (prefix=16 < 67) + post-budget (72, 84) at equal width {2, 2, 2}:
         // slot 0 falls back to solo dense-prefix, slots {1,2} sub-batch.
-        .{ .n = 3, .prefixes = .{ 16, 72, 84, 0 }, .widths = .{ 2, 2, 2, 0 }, .want_slots_dispatches = 1, .check_sealed = false },
+        .{ .n = 3, .prefixes = &.{ 16, 72, 84 }, .widths = &.{ 2, 2, 2 }, .want_slots_dispatches = 1, .check_sealed = false },
+        // Five sparse slots must split 3+2, leaving the other three on dense attention.
+        .{ .n = 8, .prefixes = &.{ 72, 16, 80, 24, 76, 32, 84, 88 }, .widths = &@as([8]c_int, @splat(1)), .want_slots_dispatches = 2, .check_sealed = false },
+        // Warm and replay two full sparse chunks under seal at uniform verify width.
+        .{ .n = 8, .prefixes = &.{ 72, 80, 96, 68, 76, 84, 92, 70 }, .widths = &@as([8]c_int, @splat(2)), .want_slots_dispatches = 2, .check_sealed = false },
+        .{ .n = 8, .prefixes = &.{ 76, 84, 92, 70, 72, 80, 96, 68 }, .widths = &@as([8]c_int, @splat(2)), .want_slots_dispatches = 2, .check_sealed = true },
     };
 
     for (cases) |tc| {
         core.sealed = false;
-        var pairs: [4]SlotPair = undefined;
+        var pairs: [8]SlotPair = undefined;
         var inited: usize = 0;
         defer for (pairs[0..inited]) |*p| p.deinit();
         for (0..tc.n) |i| {
@@ -4128,7 +4133,7 @@ test "qwen4AttnProjectedSubBatched: unequal widths, singletons, mixed pre-budget
         }
 
         var total_w: c_int = 0;
-        var inputs: [4]mlx.mlx_array = @splat(.{});
+        var inputs: [8]mlx.mlx_array = @splat(.{});
         defer for (inputs[0..tc.n]) |a| {
             if (a.ctx != null) _ = mlx.mlx_array_free(a);
         };
@@ -4143,9 +4148,9 @@ test "qwen4AttnProjectedSubBatched: unequal widths, singletons, mixed pre-budget
         };
         defer projections.deinit();
 
-        var ctxs_b: [4]*ForwardCtx = undefined;
-        var ents_b: [4]*SSMCacheEntry = undefined;
-        var gens: [4]u64 = undefined;
+        var ctxs_b: [8]*ForwardCtx = undefined;
+        var ents_b: [8]*SSMCacheEntry = undefined;
+        var gens: [8]u64 = undefined;
         for (0..tc.n) |i| {
             ctxs_b[i] = &pairs[i].ctx_b;
             ents_b[i] = &pairs[i].ent_b;
@@ -4157,7 +4162,7 @@ test "qwen4AttnProjectedSubBatched: unequal widths, singletons, mixed pre-budget
         xfm.spec_capture_ssm = sentinel_cap;
         xfm.fwd_gen = sentinel_gen;
 
-        var out_b: [4]mlx.mlx_array = @splat(.{});
+        var out_b: [8]mlx.mlx_array = @splat(.{});
         defer for (out_b[0..tc.n]) |a| {
             if (a.ctx != null) _ = mlx.mlx_array_free(a);
         };
@@ -4186,7 +4191,7 @@ test "qwen4AttnProjectedSubBatched: unequal widths, singletons, mixed pre-budget
         try testing.expectEqual(sentinel_gen, xfm.fwd_gen);
 
         // Solo reference: exact same per-slot contract as verifyRowsJoinedMixed.
-        var out_s: [4]mlx.mlx_array = @splat(.{});
+        var out_s: [8]mlx.mlx_array = @splat(.{});
         defer for (out_s[0..tc.n]) |a| {
             if (a.ctx != null) _ = mlx.mlx_array_free(a);
         };
