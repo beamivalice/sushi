@@ -182,13 +182,29 @@ pub fn qwen4BatchedPleForward(
 }
 
 pub fn expectRowsByteEqual(alloc: std.mem.Allocator, s: mlx.mlx_stream, a: mlx.mlx_array, b: mlx.mlx_array, tag: []const u8) !void {
-    var eq = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(eq);
-    try mlx.check(mlx.mlx_array_equal(&eq, a, b, false, s));
-    try mlx.check(mlx.mlx_array_eval(eq));
-    var ok: bool = false;
-    try mlx.check(mlx.mlx_array_item_bool(&ok, eq));
-    if (ok) return;
+    if (mlx.engine.isStream(s)) {
+        try mlx.check(mlx.mlx_array_eval(a));
+        try mlx.check(mlx.mlx_array_eval(b));
+        const da = mlx.mlx_array_dtype(a);
+        const db = mlx.mlx_array_dtype(b);
+        const na = mlx.mlx_array_size(a);
+        const nb = mlx.mlx_array_size(b);
+        if (da == db and na == nb) {
+            if (da == .bfloat16) {
+                if (std.mem.eql(u16, mlx.mlx_array_data_bfloat16(a).?[0..na], mlx.mlx_array_data_bfloat16(b).?[0..nb])) return;
+            } else if (da == .float32) {
+                if (std.mem.eql(u32, @as([*]const u32, @ptrCast(mlx.mlx_array_data_float32(a).?))[0..na], @as([*]const u32, @ptrCast(mlx.mlx_array_data_float32(b).?))[0..nb])) return;
+            }
+        }
+    } else {
+        var eq = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(eq);
+        try mlx.check(mlx.mlx_array_equal(&eq, a, b, false, s));
+        try mlx.check(mlx.mlx_array_eval(eq));
+        var ok: bool = false;
+        try mlx.check(mlx.mlx_array_item_bool(&ok, eq));
+        if (ok) return;
+    }
     const ha = try qwen4ReadF32(alloc, a, s);
     defer alloc.free(ha);
     const hb = try qwen4ReadF32(alloc, b, s);
