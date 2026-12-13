@@ -801,14 +801,18 @@ accept), the serial sampler's distribution (`Generator.dsparkSampledVerdict`, MT
   (`group_spec_policy.allocateGroupWidthsWithCensus`, pruning low-confidence or non-finite-confidence slots to 1 plain row with zero rollback overhead while concentrating
   rows on high-confidence slots), all slots verify in one joined trunk forward and one joined `finishVerifyJoined`
   main-row commit (disarming verify rollback on completion), guarded by per-model `dsv41_state.State.group_sched`
-  (`group_spec_policy.GroupSchedState`: `GroupCost` parameterized with `12.5 / 3.8 / 4.0` ms resident and
-  `35.0 / 14.0 / 5.0` ms streamed priors via `CostPolicy`, plus per-concurrency `gates[n]` with `observePlainBatch`,
+  (`group_spec_policy.GroupSchedState` uses base, row and draft priors of `24 / 2 / 4.5` ms resident and
+  `35 / 5 / 5` ms streamed, plus per-concurrency `gates[n]` with `observePlainBatch`,
   `.plain`-episode `reprice`, zero-token verify guard, and `resetGateOnBatchChange`). Cooperative fill-wait hosting runs via `dsv41_sched.allowsHostedNarrow` in the per-model narrow
   arena without releasing tail lease, `group_sched.batchAllowsLmHeadNax` opts into NAX LM head projections when eligible
   (NaN-safe for `temperature`/`top_p`/`min_p`, paired with `lm_head_nax` plan probes in `dsv41_plan`), and `group_sched.Runtime.evalGroupVerdicts`
   (exported via `dsv41_sched.evalGroupVerdicts`) evaluates all verifying
   slots' verdicts in one batched scope + single `mlx_eval` wait (`dsv41.joined_decode`, `dsv41.joined_shape`, and
   `ubench_experts.zig` in `src/dsv41/ubench.zig` cover the joined/expert microbenches).
+  - Resident loops scale base and row priors by layer visits divided by backbone layers. Resident row samples
+    are capped at 2.5 times the larger of the prior and current estimate. After 16 plain observations without a
+    dense verify fit, inflated row costs drift toward their priors by 8% per plain tick. Final width selection
+    includes a completed draft's elapsed time in both alternatives while keeping measured plain timings intact.
   - **On the plans a grouped tick is narrow executions on the arena** (`dsv41_plan.groupPlanned`: the plans measured
     the load's joined rows, and a block's verify rows fit a request's logits blocks): the batch draft
     (`runDraftBatch`), the joined forward with each request's rows in its own logits block (`runJoined`, as a plain

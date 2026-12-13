@@ -888,7 +888,8 @@ const GroupTraits = struct {
     ) group_sched.FinalizeWidthsDecision {
         // Both fallback and verify pay the completed draft. Keep the measured plain baseline intact.
         var allocation = gs.cost;
-        if (allocation.sunk_draft_ms > 0) allocation.plain_ms[n] = gs.cost.plainAt(n) + allocation.sunk_draft_ms;
+        const paid = std.math.isFinite(allocation.sunk_draft_ms) and allocation.sunk_draft_ms > 0;
+        if (paid) allocation.plain_ms[n] = gs.cost.plainAt(n) + allocation.sunk_draft_ms;
         group_policy.allocateGroupWidthsPiecewise(
             &allocation,
             n,
@@ -906,7 +907,7 @@ const GroupTraits = struct {
             }
         }
         // Charge predicted draft overhead only when no completed draft was timed.
-        if (any_verify and allocation.sunk_draft_ms == 0 and gs.cost.stream_mode and !any_forced and !gs.tick_all_copy and gs.cost.plainReady(n) and gs.cost.verifyReady()) {
+        if (any_verify and !paid and gs.cost.stream_mode and !any_forced and !gs.tick_all_copy and gs.cost.plainReady(n) and gs.cost.verifyReady()) {
             if (!group_policy.allocationBeatsPlainWithDraft(&gs.cost, n, final_rows[0..n], prob_slices, gs.cost.draft_ms)) {
                 @memset(final_rows[0..n], 1);
                 any_verify = false;
@@ -3178,11 +3179,14 @@ test "dsv41 Wave-4B: streamed B=3 skips wasted drafting on low prior, approves r
 
         gs.plain_gain_streak = 2;
         var out4: [3]usize = @splat(1);
-        const dec4 = GroupTraits.finalizeWidths(&m_dummy, &gs, 3, 16, false, &mins3, &maxs3, &.{ &p65, &p40, &p40 }, &desired_dummy, &perm_dummy, &out4);
-        try testing.expect(dec4 == .plain_fallback);
-        try testing.expectEqual([3]usize{ 1, 1, 1 }, out4);
-        // Unprofitable rows=4 did NOT reset plain_gain_streak back to 0!
-        try testing.expectEqual(@as(u32, 2), gs.plain_gain_streak);
+        for ([_]f64{ 0, -1, std.math.nan(f64), std.math.inf(f64) }) |invalid| {
+            gs.cost.sunk_draft_ms = invalid;
+            const dec4 = GroupTraits.finalizeWidths(&m_dummy, &gs, 3, 16, false, &mins3, &maxs3, &.{ &p65, &p40, &p40 }, &desired_dummy, &perm_dummy, &out4);
+            try testing.expect(dec4 == .plain_fallback);
+            try testing.expectEqual([3]usize{ 1, 1, 1 }, out4);
+            try testing.expectEqual(@as(u32, 2), gs.plain_gain_streak);
+        }
+        gs.cost.sunk_draft_ms = 0;
 
         // Zero-draft all-copy tick (tick_all_copy = true) is NOT penalized by draft_ms.
         gs.tick_all_copy = true;
