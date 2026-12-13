@@ -89,6 +89,8 @@ Moved to [mimo2-mtp](mimo2-mtp.md).
   correction from ORIGINAL `verify_logits[accepted]`.
 - A block decoder checks its ENTRY token before drafting (`generate.tokenStops`); the token budget is a PRE-COMMIT
   invariant; a committed argmax is a `CommittedArgmax` (only `verifyArgmax` builds one, masking reserved ids).
+- The `[think-bound]` log reports the generated token count when the reasoning budget triggers.
+  It excludes the tokens the server forces to close the thought. The completion total still includes them.
 - A reasoning budget (or loop-recovery close) keeps MTP on for the answer: the forced closer re-seeds the head
   (`mtpResumeAfterForced`: qwen4 head reset; MiMo's three heads take the hole like an adaptive serial block) and the slot
   ramps back through the serial exit. A round before the bound may emit at most the thought room (`decode_constraints.ThinkBound.room`):

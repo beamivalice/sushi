@@ -463,9 +463,12 @@ fn thinkBoundTickWith(
         log.warn("[think-bound] budget {d} reached with no room to close the thought (max_tokens {d}) req={d}\n", .{ tb.budget, gen.max_tokens, target.request_id });
         return .proceed;
     }
+    // A resumed drafter publishes the last forced token immediately,
+    // while serial decoding leaves it pending.
+    const triggered_at = tb.cursor;
     const outcome = try commitThoughtCloseWith(target, gen, tb.forced, ops);
     if (outcome == .spent) {
-        log.info("[think-bound] reasoning budget {d} reached at {d} generated tokens; thought closed req={d}\n", .{ tb.budget, gen.generated_ids.items.len, target.request_id });
+        log.info("[think-bound] reasoning budget {d} reached at {d} generated tokens; thought closed req={d}\n", .{ tb.budget, triggered_at, target.request_id });
     }
     return outcome;
 }
