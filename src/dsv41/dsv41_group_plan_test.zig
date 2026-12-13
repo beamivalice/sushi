@@ -111,6 +111,27 @@ test "dsv41 packed offsets gather the final decoder rows after independent CED c
     try std.testing.expectEqual(2351, layout.last[7]);
 }
 
+test "packed prefill forms at two eligible prompts and keeps a singleton solo" {
+    const job = @import("../prefill_job.zig");
+    try testing.expect(!job.canPackRows(1));
+    try testing.expect(job.canPackRows(2));
+    try testing.expect(job.canPackRows(3));
+    const mode = @import("dsv41_packed_prefill.zig").packedMode;
+    try testing.expect(mode(1, 0, 2048, 64, false) == null);
+    try testing.expect(mode(2, 0, 4096, 64, false) == .prefill);
+    try testing.expect(mode(2, 2, 2, 64, false) == .rows);
+}
+
+test "dsv41 packed prefill fits four 2048 or eight 1024 spans within the load budget" {
+    const limit = @import("dsv41_packed_prefill.zig").tokenLimit;
+    const ids = dsv41_model.Model.ids_rows;
+    try testing.expectEqual(4 * 2048, limit(16384, 16384, ids));
+    try testing.expectEqual(8 * 1024, limit(8192, 8192, ids));
+    try testing.expectEqual(4096, limit(4096, 8192, ids));
+    try testing.expectEqual(2048, limit(8192, 2048, ids));
+    try testing.expectEqual(1024, limit(8192, 8192, 1024));
+}
+
 test "dsv41 packed suffixes preserve solo step arithmetic at the projection boundary" {
     const mode = @import("dsv41_packed_prefill.zig").packedMode;
     try testing.expect(mode(8, 8, 8, 64, false) == .rows);

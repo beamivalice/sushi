@@ -442,6 +442,10 @@ State-only chunks (a chunk another chunk follows runs no decoder tail):
 
 Prefill width:
 - **On Sushi Cooler (default, `static_bill`)**: `bills.fixStaticPrefillChunk` fixes one prefill chunk once at load (`ModelConfig.static_prefill_chunk`; `perRequestPrefillChunk` returns `false`, `dsv41_bill.prefillChunkLoadLine` prints `Prefill chunk: {d} tokens ...`) up to `bills_ledger.effectiveLedgerChunkMax` (`8192` via `ledgerWideChunkMax` whenever `--prefill-chunk-max` is unpinned, stepping down along `static_chunk_rungs` on smaller hosts; `static_chunk_max = 8192` in `src/dsv41/arch.zig`), sized so the measured D97 `ArenaHost` (with `.within_wide` tail-aliasing of streamed decoder layers via `aliasEngineForServing` / `makeArenaWithBorrowBudget`) and context terms fit beside the load. Runtime `dsv41_borrow.beforeForward` / `beforeRowsForward` layer-unwiring is skipped whenever `m.plans != null` / `static_ledger != null`. Interior CED checkpoint capture stride defaults to `32,768` (`SUSHI_DSV41_CED_CP_STRIDE`, resolved per prefill in `dsv41_config.cedCheckpointStride`; prompts under `32,768` tokens keep their prompt-end checkpoint and interior `8,192`-row chunks skip decoder layers `20..39`).
+- **Packed prefill on resident Cooler** groups two to eight eligible cold text prompts of up to 2,048 tokens each.
+  Each joint forward fits the smallest of 8,192 tokens, the plan region, the static prefill chunk and the ID buffer.
+  At full capacity, four 2,048-token prompts or eight 1,024-token prompts fit together. Checkpoint chunks and
+  sampled suffixes run separately. A single prompt keeps its solo path.
 - **On legacy `--ds41-mlx-engine` (`ds41_cooler: false`, cut in 2.0)** (and historical pre-ledger runs): DeepSeek picks its chunk per request: 8192 (`dsv41_config.prefillWidthFor`, the start width by the GPU's name, the
   arch's `Facts.prefill_start_width_of`) while that request's bill fits, then 4096, 2048, 1024 and 512. Load line:
   `Prefill chunk: per request, up to 8192 at a short prompt (...); load-time fallback N`. On an STQ pack the lendable

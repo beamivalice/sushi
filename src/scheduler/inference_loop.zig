@@ -911,7 +911,7 @@ fn packedGroupWorthFormingFor(slots: []const *Slot, lead: *const LoadedModel) bo
         if (slot.model != lead) continue;
         if (!sched.packedPrefillEligible(slot)) continue;
         n += 1;
-        if (n >= prefill_job.PACKED_GROUP_MIN_ROWS) return true;
+        if (prefill_job.canPackRows(n)) return true;
     }
     return false;
 }
