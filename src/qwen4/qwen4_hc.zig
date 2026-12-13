@@ -574,6 +574,12 @@ pub fn addVerifyPleBatch(self: *Trunk, rows: anytype, pw: *const PleWeights, lay
     }
     var sync_lap = io_util_mod.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
     if (is_engine) {
+        // On SSD-backed PLE tables, hand Layer 0 (and any prior encoded ops) to the GPU
+        // immediately so it runs in parallel with waiting for token IDs and reading PLE rows.
+        // Skip the extra handover when the table is RAM-backed (mmap/inline) to avoid splitting CBs.
+        if (hc_d8_plan_api.session.mode != .dry and !st.table.isRamBacked() and mlx.engine.openDispatches() > 0) {
+            try mlx.engine.submit();
+        }
         for (ids_c[0..n_prep]) |a| {
             if (mlx.engine.isOurs(a)) {
                 try mlx.engine.waitWritten(a);
@@ -3799,7 +3805,13 @@ pub fn pleGatherBf16(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array, e
     var sync_lap = io_util_mod.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
     // On the engine, wait only on the pass that wrote `ids_c`: `mlx_array_eval` also runs
     // `evalPoint()`, which drains the entire open pass (Layer 0) whenever the arena is active.
+    // For SSD-backed PLE tables, submit open Layer-0 ops first so GPU executes Layer 0 in parallel
+    // with SSD PLE reads; for RAM-backed tables (mmap/inline), keep Layer 0 open without an extra handover.
+    const unmapped_ple = if (self.arch_state.qwen4.model) |st| !st.table.isRamBacked() else false;
     if (mlx.engine.isStream(self.s) and mlx.engine.isOurs(ids_c)) {
+        if (hc_d8_plan_api.session.mode != .dry and unmapped_ple and mlx.engine.openDispatches() > 0) {
+            try mlx.engine.submit();
+        }
         try mlx.engine.waitWritten(ids_c);
     } else {
         try mlx.check(mlx.mlx_array_eval(ids_c));
@@ -3817,6 +3829,61 @@ pub fn handOverIdsWriter(s: mlx.mlx_stream, token_ids: mlx.mlx_array) !void {
     var ready = false;
     try mlx.check(mlx._mlx_array_is_available(&ready, token_ids));
     if (!ready) try mlx.engine.submit();
+}
+
+/// Batched counterpart to `handOverIdsWriter`: hands the pass writing any not-yet-ready
+/// row's token IDs (e.g. `concat(t1, drafts)` after `mtp_draft`) to the GPU BEFORE Layer 0
+/// encodes on top of it, so Layer 1's `waitWritten` wakes as soon as token IDs are ready
+/// while Layer 0 runs on the GPU in parallel with SSD PLE reads.
+pub fn handOverIdsWriterBatch(s: mlx.mlx_stream, token_rows: []const mlx.mlx_array) !void {
+    if (!mlx.engine.isStream(s)) return;
+    for (token_rows) |tok| {
+        var ready = false;
+        try mlx.check(mlx._mlx_array_is_available(&ready, tok));
+        if (!ready) {
+            try mlx.engine.submit();
+            return;
+        }
+    }
+}
+
+/// Non-blocking async PLE warm for known tokens (`t1` + any prompt-lookup drafts) right after
+/// GPU `mtp_draft` launches, overlapping their SSD `pread`s behind the 4-7 ms MTP draft pass.
+pub fn warmDraftPle(self: *Trunk, ctxs: []const *ForwardCtx, tokens: []const []const u32) void {
+    if (ctxs.len == 0 or ctxs.len != tokens.len or hc_d8_plan_api.session.mode == .dry) return;
+    const st = self.arch_state.qwen4.model orelse return;
+    if (st.table.bits != 16 or st.table.isRamBacked() or st.table.warm_rows == null) return;
+    const qwen4_exp = @import("qwen4_exp.zig");
+    if (st.hash.ngram_size < 2 or st.hash.ngram_size > qwen4_exp.MAX_NGRAM_SIZE) return;
+    if (st.hash.n_heads == 0 or st.hash.n_heads > qwen4_exp.MAX_HEADS) return;
+    if (st.hash.heads_per_ngram == 0 or st.hash.n_heads != (st.hash.ngram_size - 1) * st.hash.heads_per_ngram) return;
+    const ml = self.moe_layers orelse return;
+    var ple_layer: ?usize = null;
+    for (ml, 0..) |lw, li| {
+        if (lw.ple != null) {
+            ple_layer = li;
+            break;
+        }
+    }
+    const li = ple_layer orelse return;
+    const nh: usize = st.hash.n_heads;
+    const ctx_len: usize = st.hash.ngram_size - 1;
+    var warm_ids: [qwen4_exp.NgramTable.MAX_WARM_ROWS]i64 = undefined;
+    var n_warm: usize = 0;
+    for (ctxs, tokens) |ctx, toks| {
+        if (toks.len == 0 or ctx.arch_ctx.qwen4.skip_ple) continue;
+        const entries = ctx.ssm_entries orelse continue;
+        if (li >= entries.len) continue;
+        const entry = &entries[li];
+        var prev: [8]u32 = @splat(st.hash.eos);
+        if (entry.ple_prev_valid) prev = entry.ple_prev;
+        const avail_toks = (warm_ids.len - n_warm) / nh;
+        if (avail_toks == 0) break;
+        const take = @min(toks.len, avail_toks);
+        st.hash.rowIds(prev[0..ctx_len], toks[0..take], warm_ids[n_warm..][0 .. take * nh]);
+        n_warm += take * nh;
+    }
+    if (n_warm > 0) _ = st.table.warmRowsAsync(warm_ids[0..n_warm]);
 }
 
 pub fn plePrepareIds(self: *Trunk, token_ids: mlx.mlx_array) !mlx.mlx_array {
@@ -7085,4 +7152,367 @@ test "qwen4 hc: sushi_hc_read_u8_nax Cooler multi-tile (rows=1,16,17) 0-ULP widt
         try testing.expect((try attn256MaxDiff(o17.mixed, o17_simd.mixed, s)) <= 0.02);
         if (use_inj) try qkvExpectBitsEqual(s, o17.inj, o17_simd.inj);
     }
+}
+
+test "handOverIdsWriterBatch: submits only for unsettled engine rows and is a no-op on non-engine stream" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+
+    const es = mlx.engine.stream();
+    const scope = mlx.engine.enter(es);
+    defer scope.end();
+
+    const vals = [_]f32{ 0.5, 3.0, -1.0, 2.0 };
+    const host = mlx.mlx_array_new_data(&vals, &[_]c_int{ 1, 1, 4 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(host);
+    var settled = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(settled);
+    try mlx.check(mlx.mlx_argmax_axis(&settled, host, -1, false, es));
+    try mlx.check(mlx.mlx_array_eval(settled));
+
+    // Settled rows do not trigger a handover.
+    const h0 = mlx.engine.stats().handovers;
+    try handOverIdsWriterBatch(es, &.{settled});
+    try testing.expectEqual(h0, mlx.engine.stats().handovers);
+
+    // An unsettled row in a mixed batch submits once and drains openDispatches.
+    var unsettled = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(unsettled);
+    try mlx.check(mlx.mlx_argmax_axis(&unsettled, host, -1, false, es));
+    try testing.expect(mlx.engine.openDispatches() > 0);
+    const h1 = mlx.engine.stats().handovers;
+    try handOverIdsWriterBatch(es, &.{ settled, unsettled });
+    try testing.expectEqual(h1 + 1, mlx.engine.stats().handovers);
+    try testing.expectEqual(@as(usize, 0), mlx.engine.openDispatches());
+    try mlx.engine.waitWritten(unsettled);
+
+    // Non-engine stream is a no-op even with open engine dispatches.
+    var extra = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(extra);
+    try mlx.check(mlx.mlx_argmax_axis(&extra, host, -1, false, es));
+    const open_before = mlx.engine.openDispatches();
+    try testing.expect(open_before > 0);
+    try handOverIdsWriterBatch(mlx.gpuStream(), &.{extra});
+    try testing.expectEqual(open_before, mlx.engine.openDispatches());
+    try mlx.check(mlx.mlx_array_eval(extra));
+}
+
+test "addVerifyPleBatch on engine stream: submits open Layer-0 only for unmapped PLE tables and preserves parity" {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const qwen4_exp = @import("qwen4_exp.zig");
+    const engram_store = @import("../engram_store.zig");
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+
+    const es = mlx.engine.stream();
+    const scope = mlx.engine.enter(es);
+    defer scope.end();
+
+    const hc: c_int = 2;
+    const hidden: c_int = 8;
+    const flat_dim: c_int = hc * hidden;
+    const head_dim: c_int = 4;
+    const k_dim: c_int = 2;
+
+    const hash = try qwen4_exp.NgramHash.init(64, 3, 2, 8, 8, 17, 0, 1);
+    const emb_dim: c_int = @intCast(@as(usize, @intCast(head_dim)) * hash.n_heads);
+    const rows_u: usize = @intCast(hash.total_rows);
+    const raw_bytes = try a.alloc(u8, rows_u * @as(usize, @intCast(head_dim)) * 2);
+    defer a.free(raw_bytes);
+    var prng = std.Random.DefaultPrng.init(0x5EED_E461);
+    const rnd = prng.random();
+    for (0..rows_u * @as(usize, @intCast(head_dim))) |idx| {
+        const f: f32 = rnd.float(f32) - 0.5;
+        const u: u32 = @bitCast(f);
+        std.mem.writeInt(u16, raw_bytes[idx * 2 ..][0..2], @intCast(u >> 16), .little);
+    }
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fname = "ple_engine_bf16.bin";
+    {
+        const f = try tmp.dir.createFile(testing.io, fname, .{});
+        defer f.close(testing.io);
+        try f.writeStreamingAll(testing.io, raw_bytes);
+    }
+    var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_root = tmp_buf[0..try tmp.dir.realPath(testing.io, &tmp_buf)];
+    const path = try std.fs.path.joinZ(a, &.{ tmp_root, fname });
+    defer a.free(path);
+    var qstate = qwen4_exp.Qwen4State{
+        .hash = hash,
+        .table = .{
+            .rows = hash.total_rows,
+            .dim = @intCast(head_dim),
+            .bits = 16,
+            .group_size = 0,
+            .w_off = 0,
+            .s_off = 0,
+            .b_off = 0,
+            .wcols = 0,
+            .scols = 0,
+        },
+    };
+    defer qstate.deinit();
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    try testing.expect(fd >= 0);
+    qstate.table.fd = fd;
+    qstate.table.pool = try engram_store.BatchPool.create(a);
+
+    var xfm = testTrunk("qwen4_exp");
+    xfm.allocator = a;
+    xfm.s = es;
+    xfm.config.hc_count = @intCast(hc);
+    xfm.config.hidden_size = @intCast(hidden);
+    xfm.config.vocab_size = 64;
+    xfm.config.ngram_size = 3;
+    xfm.config.ple_conv_kernel = @intCast(k_dim);
+    xfm.config.rms_norm_eps = 1e-6;
+    xfm.arch_state.qwen4.model = &qstate;
+    var ones_h = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ones_h);
+    try mlx.check(mlx.mlx_ones(&ones_h, &[_]c_int{hidden}, 1, .bfloat16, es));
+    xfm.arch_state.qwen4.ones_hidden = ones_h;
+
+    const rand = test_support.attn256RandBf16;
+    const key_w = try rand(rnd, &.{ emb_dim, flat_dim }, es);
+    defer _ = mlx.mlx_array_free(key_w);
+    const val_w = try rand(rnd, &.{ emb_dim, hidden }, es);
+    defer _ = mlx.mlx_array_free(val_w);
+    const norm_k = try rand(rnd, &.{ hc, hidden }, es);
+    defer _ = mlx.mlx_array_free(norm_k);
+    const norm_q = try rand(rnd, &.{ hc, hidden }, es);
+    defer _ = mlx.mlx_array_free(norm_q);
+    const norm_c = try rand(rnd, &.{ hc, hidden }, es);
+    defer _ = mlx.mlx_array_free(norm_c);
+    const conv_w = try rand(rnd, &.{ flat_dim, k_dim, 1 }, es);
+    defer _ = mlx.mlx_array_free(conv_w);
+    const pw: PleWeights = .{
+        .key_w = key_w,
+        .key_s = .{ .ctx = null },
+        .key_b = .{ .ctx = null },
+        .value_w = val_w,
+        .value_s = .{ .ctx = null },
+        .value_b = .{ .ctx = null },
+        .norm_key = norm_k,
+        .norm_query = norm_q,
+        .norm_conv = norm_c,
+        .conv_w = conv_w,
+        .key = .{ .dense = key_w },
+        .value = .{ .dense = val_w },
+    };
+
+    const h_in = try rand(rnd, &.{ 1, 2, flat_dim }, es);
+    defer _ = mlx.mlx_array_free(h_in);
+    const tok_vals = [_]i32{ 5, 11 };
+    const tok_host = mlx.mlx_array_new_data(&tok_vals, &[_]c_int{ 1, 2 }, 2, .int32);
+    defer _ = mlx.mlx_array_free(tok_host);
+    // Produce an engine-owned token array in pass P and hand it over before Layer 0.
+    var tok_eng = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(tok_eng);
+    try mlx.check(mlx.mlx_contiguous(&tok_eng, tok_host, false, es));
+    try handOverIdsWriterBatch(es, &.{tok_eng});
+
+    // Encode a dummy Layer-0 op into the active pass.
+    var layer0 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(layer0);
+    try mlx.check(mlx.mlx_add(&layer0, h_in, h_in, es));
+    try testing.expect(mlx.engine.openDispatches() > 0);
+
+    const Row = struct {
+        ctx: *ForwardCtx,
+        entries: []SSMCacheEntry,
+        h: mlx.mlx_array,
+        pending: ?HcPending,
+        tokens: mlx.mlx_array,
+        seq: c_int,
+        generation: u64,
+    };
+
+    var kv0 = try KVCache.init(a, 0);
+    defer kv0.deinit();
+    var kv1 = try KVCache.init(a, 0);
+    defer kv1.deinit();
+    var moe_off0: usize = 0;
+    var moe_off1: usize = 0;
+    var entries0 = [_]SSMCacheEntry{.{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false }};
+    defer if (entries0[0].aux_state.ctx != null) {
+        _ = mlx.mlx_array_free(entries0[0].aux_state);
+    };
+    var entries1 = [_]SSMCacheEntry{.{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false }};
+    defer if (entries1[0].aux_state.ctx != null) {
+        _ = mlx.mlx_array_free(entries1[0].aux_state);
+    };
+    var ctx0 = ForwardCtx{ .cache = &kv0, .moe_seq_offset = &moe_off0, .ssm_entries = &entries0, .capture_hidden = null, .vision_embeddings = null };
+    var ctx1 = ForwardCtx{ .cache = &kv1, .moe_seq_offset = &moe_off1, .ssm_entries = &entries1, .capture_hidden = null, .vision_embeddings = null };
+
+    var rows = [_]Row{
+        .{ .ctx = &ctx0, .entries = &entries0, .h = mlx.mlx_array_new(), .pending = null, .tokens = tok_eng, .seq = 2, .generation = 1 },
+        .{ .ctx = &ctx1, .entries = &entries1, .h = mlx.mlx_array_new(), .pending = null, .tokens = tok_eng, .seq = 2, .generation = 2 },
+    };
+    defer for (&rows) |*r| {
+        if (r.h.ctx != null) _ = mlx.mlx_array_free(r.h);
+    };
+    try mlx.check(mlx.mlx_copy(&rows[0].h, h_in, es));
+    try mlx.check(mlx.mlx_copy(&rows[1].h, h_in, es));
+
+    // Unmapped SSD-backed table triggers handover before waitWritten.
+    const h_before_unmapped = mlx.engine.stats().handovers;
+    try addVerifyPleBatch(&xfm, &rows, &pw, 0);
+    try testing.expect(mlx.engine.stats().handovers > h_before_unmapped);
+    try mlx.check(mlx.mlx_array_eval(rows[0].h));
+    try mlx.check(mlx.mlx_array_eval(rows[1].h));
+    try mlx.check(mlx.mlx_array_eval(layer0));
+
+    // Inline RAM-backed table skips the extra mid-forward handover even with open Layer-0 dispatches.
+    qstate.table.inline_bytes = raw_bytes;
+    defer qstate.table.inline_bytes = &.{};
+    entries0[0].ple_prev_valid = false;
+    entries1[0].ple_prev_valid = false;
+    if (entries0[0].aux_state.ctx != null) {
+        _ = mlx.mlx_array_free(entries0[0].aux_state);
+        entries0[0].aux_state = .{ .ctx = null };
+    }
+    if (entries1[0].aux_state.ctx != null) {
+        _ = mlx.mlx_array_free(entries1[0].aux_state);
+        entries1[0].aux_state = .{ .ctx = null };
+    }
+    var layer0_ram = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(layer0_ram);
+    try mlx.check(mlx.mlx_add(&layer0_ram, h_in, h_in, es));
+    try testing.expect(mlx.engine.openDispatches() > 0);
+    var rows_ram = [_]Row{
+        .{ .ctx = &ctx0, .entries = &entries0, .h = mlx.mlx_array_new(), .pending = null, .tokens = tok_eng, .seq = 2, .generation = 3 },
+        .{ .ctx = &ctx1, .entries = &entries1, .h = mlx.mlx_array_new(), .pending = null, .tokens = tok_eng, .seq = 2, .generation = 4 },
+    };
+    defer for (&rows_ram) |*r| {
+        if (r.h.ctx != null) _ = mlx.mlx_array_free(r.h);
+    };
+    try mlx.check(mlx.mlx_copy(&rows_ram[0].h, h_in, es));
+    try mlx.check(mlx.mlx_copy(&rows_ram[1].h, h_in, es));
+    const h_before_ram = mlx.engine.stats().handovers;
+    try addVerifyPleBatch(&xfm, &rows_ram, &pw, 0);
+    try testing.expectEqual(h_before_ram, mlx.engine.stats().handovers);
+    try testing.expect(mlx.engine.openDispatches() > 0);
+    try mlx.check(mlx.mlx_array_eval(rows_ram[0].h));
+    try mlx.check(mlx.mlx_array_eval(rows_ram[1].h));
+    try mlx.check(mlx.mlx_array_eval(layer0_ram));
+    try qkvExpectBitsEqual(es, rows[0].h, rows_ram[0].h);
+    try qkvExpectBitsEqual(es, rows[1].h, rows_ram[1].h);
+}
+
+test "warmDraftPle and arch_handle.warmDraftTokens: guards, skip_ple, ple_prev_valid, and MAX_WARM_ROWS clamping" {
+    const a = testing.allocator;
+    const qwen4_exp = @import("qwen4_exp.zig");
+    const engram_store = @import("../engram_store.zig");
+    const arch_handle = @import("../arch/handle.zig");
+
+    const head_dim: u32 = 4;
+    const hash = try qwen4_exp.NgramHash.init(64, 3, 2, 8, 8, 19, 0, 1);
+    const rows_u: usize = @intCast(hash.total_rows);
+    const raw_bytes = try a.alloc(u8, rows_u * head_dim * 2);
+    defer a.free(raw_bytes);
+    @memset(raw_bytes, 0x3f);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fname = "ple_warm_draft.bin";
+    {
+        const f = try tmp.dir.createFile(testing.io, fname, .{});
+        defer f.close(testing.io);
+        try f.writeStreamingAll(testing.io, raw_bytes);
+    }
+    var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_root = tmp_buf[0..try tmp.dir.realPath(testing.io, &tmp_buf)];
+    const path = try std.fs.path.joinZ(a, &.{ tmp_root, fname });
+    defer a.free(path);
+    var qstate = qwen4_exp.Qwen4State{
+        .hash = hash,
+        .table = .{
+            .rows = hash.total_rows,
+            .dim = head_dim,
+            .bits = 16,
+            .group_size = 0,
+            .w_off = 0,
+            .s_off = 0,
+            .b_off = 0,
+            .wcols = 0,
+            .scols = 0,
+        },
+    };
+    defer qstate.deinit();
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    try testing.expect(fd >= 0);
+    qstate.table.fd = fd;
+    qstate.table.pool = try engram_store.BatchPool.create(a);
+    const warm_slot = try qwen4_exp.NgramTable.WarmRowsSlot.create(a);
+    qstate.table.warm_rows = warm_slot;
+
+    var xfm = testTrunk("qwen4_exp");
+    xfm.allocator = a;
+    xfm.arch_state.qwen4.model = &qstate;
+    const dummy_ple: PleWeights = .{
+        .key_w = .{ .ctx = null },
+        .key_s = .{ .ctx = null },
+        .key_b = .{ .ctx = null },
+        .value_w = .{ .ctx = null },
+        .value_s = .{ .ctx = null },
+        .value_b = .{ .ctx = null },
+        .norm_key = .{ .ctx = null },
+        .norm_query = .{ .ctx = null },
+        .norm_conv = .{ .ctx = null },
+        .conv_w = .{ .ctx = null },
+        .key = .{ .dense = .{ .ctx = null } },
+        .value = .{ .dense = .{ .ctx = null } },
+    };
+    const LayerT = @TypeOf(xfm.moe_layers.?[0]);
+    var layers: [2]LayerT = undefined;
+    layers[0].ple = null;
+    layers[1].ple = dummy_ple;
+    xfm.moe_layers = &layers;
+
+    var kv = try KVCache.init(a, 0);
+    defer kv.deinit();
+    var moe_off: usize = 0;
+
+    // 1. skip_ple (with valid ssm_entries), null ssm_entries, and short ssm_entries produce no warm job.
+    var short_entries = [_]SSMCacheEntry{.{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false }};
+    var full_entries = [_]SSMCacheEntry{
+        .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false },
+        .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false, .ple_prev_valid = true, .ple_prev = .{ 7, 8, 0, 0, 0, 0, 0, 0 } },
+    };
+    var ctx_skip = ForwardCtx{ .cache = &kv, .moe_seq_offset = &moe_off, .ssm_entries = &full_entries, .capture_hidden = null, .vision_embeddings = null };
+    ctx_skip.arch_ctx.qwen4.skip_ple = true;
+    var ctx_null = ForwardCtx{ .cache = &kv, .moe_seq_offset = &moe_off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    var ctx_short = ForwardCtx{ .cache = &kv, .moe_seq_offset = &moe_off, .ssm_entries = &short_entries, .capture_hidden = null, .vision_embeddings = null };
+    const t3 = [_]u32{ 3, 4, 5 };
+    arch_handle.warmDraftTokens(&xfm, &.{ &ctx_skip, &ctx_null, &ctx_short }, &.{ &t3, &t3, &t3 });
+    try testing.expectEqual(@as(u64, 0), warm_slot.starts.load(.monotonic));
+
+    // 2. Degenerate hash bounds (including ngram_size > MAX_NGRAM_SIZE) are safely ignored without panic.
+    const saved_hash = qstate.hash;
+    var ctx_ok = ForwardCtx{ .cache = &kv, .moe_seq_offset = &moe_off, .ssm_entries = &full_entries, .capture_hidden = null, .vision_embeddings = null };
+    qstate.hash.ngram_size = 1;
+    warmDraftPle(&xfm, &.{&ctx_ok}, &.{&t3});
+    qstate.hash.ngram_size = qwen4_exp.MAX_NGRAM_SIZE + 1;
+    warmDraftPle(&xfm, &.{&ctx_ok}, &.{&t3});
+    try testing.expectEqual(@as(u64, 0), warm_slot.starts.load(.monotonic));
+    qstate.hash = saved_hash;
+
+    // 3. Valid call via arch_handle.warmDraftTokens exercises both ple_prev_valid=false (ctx_cold first)
+    //    and ple_prev_valid=true + MAX_WARM_ROWS clamping (ctx_ok with big_toks).
+    var big_toks: [100]u32 = undefined;
+    for (&big_toks, 0..) |*v, idx| v.* = @intCast(idx % 60);
+    var entries_cold = [_]SSMCacheEntry{
+        .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false },
+        .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false, .ple_prev_valid = false },
+    };
+    var ctx_cold = ForwardCtx{ .cache = &kv, .moe_seq_offset = &moe_off, .ssm_entries = &entries_cold, .capture_hidden = null, .vision_embeddings = null };
+    arch_handle.warmDraftTokens(&xfm, &.{ &ctx_cold, &ctx_ok }, &.{ &t3, &big_toks });
+    try testing.expectEqual(@as(u64, 1), warm_slot.starts.load(.monotonic));
+    qstate.table.drainWarmRows();
 }

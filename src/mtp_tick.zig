@@ -1412,6 +1412,36 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot, plain_riders: []*Slot)
             mtp_round.mtpChainBuildBatched(gens[0..n], chains[0..n], 0, depth) catch |e| return failRows(live[0..n], e);
             // Dispatched before the verify build so the chain's GPU time covers the build.
             mtp_round.mtpChainDispatchBatched(chains[0..n]) catch |e| return failRows(live[0..n], e);
+            // Overlap SSD PLE row pre-warming for already-known tokens (`t1` + lookup drafts + plain riders)
+            // behind the in-flight GPU `mtp_draft` pass.
+            {
+                var warm_ctxs: [MAX_BATCH_GROUP]*trunk.ForwardCtx = undefined;
+                var warm_tok_buf: [MAX_BATCH_GROUP][17]u32 = undefined;
+                var warm_toks: [MAX_BATCH_GROUP][]const u32 = undefined;
+                var wn: usize = 0;
+                for (0..n) |wi| {
+                    if (wn >= MAX_BATCH_GROUP) break;
+                    warm_ctxs[wn] = &gens[wi].ctx;
+                    warm_tok_buf[wn][0] = chains[wi].t1;
+                    var tlen: usize = 1;
+                    if (chains[wi].lookup and chains[wi].m > 0) {
+                        const take = @min(@as(usize, chains[wi].m), @min(chains[wi].drafts.len, warm_tok_buf[wn].len - 1));
+                        @memcpy(warm_tok_buf[wn][1..][0..take], chains[wi].drafts[0..take]);
+                        tlen += take;
+                    }
+                    warm_toks[wn] = warm_tok_buf[wn][0..tlen];
+                    wn += 1;
+                }
+                for (plain_riders) |pslot| {
+                    if (wn >= MAX_BATCH_GROUP) break;
+                    const pgen = pslot.decodeState() orelse continue;
+                    warm_ctxs[wn] = &pgen.ctx;
+                    warm_tok_buf[wn][0] = pgen.next_token_id;
+                    warm_toks[wn] = warm_tok_buf[wn][0..1];
+                    wn += 1;
+                }
+                if (wn > 0) arch_handle.warmDraftTokens(cost_xfm, warm_ctxs[0..wn], warm_toks[0..wn]);
+            }
         }
         if (chain_lap.read()) |chain_ns| {
             for (gens[0..n]) |gen| mtp_policy.mtpTraceSub(gen, .chain, chain_ns);

@@ -132,6 +132,7 @@ pub const State = struct {
     pub const flushDeferred = qwen4_hc.flushDeferredPle;
     pub const flushDeferredGroup = qwen4_hc.flushDeferredPleGroup;
     pub const discardDeferred = qwen4_hc.discardDeferredPle;
+    pub const warmDraftTokens = qwen4_hc.warmDraftPle;
 
     pub fn init(self: *State, args: arch_state.InitArgs) !?Trunk.ExpertStreamParts {
         return load(self, args);
