@@ -274,7 +274,8 @@
     const mode = srv?.locked ? String(srv.flag ?? "") : String(srv?.file ?? srv?.default ?? "off");
     if (mode !== "on") return null;
     const eff = (k) => effectiveRaw(m, k, draftTexts);
-    const ctxVal = Number(eff("ctx_size")) || Number(m.context_length) || Number(m.rope?.window) || Number(m.limits?.ctx_size?.max) || 0;
+    const explicitCtx = Number(eff("ctx_size"));
+    const ctxVal = explicitCtx || Number(m.context_length) || Number(m.rope?.window) || Number(m.limits?.ctx_size?.max) || 0;
     if (ctxVal <= 0) return null;
     const kvRaw = eff("kv_quant") || (m.defaults?.kv_quant != null ? String(m.defaults.kv_quant) : "8");
     const kvKey = (kvRaw === "off" || kvRaw === "0" || kvRaw === "16") ? "16" : (kvo.bytes_per_token[kvRaw] != null ? kvRaw : "8");
@@ -284,19 +285,22 @@
     const mtpOn = mtpBpt > 0 && effectiveBool(m, "mtp", draftTexts, m.defaults?.mtp !== false);
     const bpt = baseBpt + (mtpOn ? mtpBpt : 0);
     const conc = Math.max(1, Number(serverSettings?.max_concurrent?.locked ? serverSettings.max_concurrent.flag : eff("max_concurrent")) || Number(m.defaults?.max_concurrent) || Number(serverSettings?.max_concurrent?.file ?? serverSettings?.max_concurrent?.default ?? 1) || 1);
-    const perReqBytes = 4096 + ctxVal * bpt;
-    const totalBytes = conc * perReqBytes;
     const slabBytes = Number(kvo.slab_bytes) || 0;
-    const liveSpillBytes = slabBytes > 0 && totalBytes <= slabBytes ? 0 : totalBytes;
     const availBytes = srv?.avail_bytes != null ? Number(srv.avail_bytes) : null;
-    const fits = availBytes == null ? true : liveSpillBytes <= availBytes;
     const maxBudget = availBytes != null ? Math.max(availBytes, slabBytes) : null;
-    const maxCtx = maxBudget != null && bpt > 0
+    const maxCtx = maxBudget != null
       ? Math.max(0, Math.floor((Math.floor(maxBudget / conc) - 4096) / bpt))
       : null;
+    const autoCapped = !explicitCtx && maxCtx >= CONTEXT_FLOOR.ctx_size && ctxVal > maxCtx;
+    const contextTokens = autoCapped ? maxCtx : ctxVal;
+    const perReqBytes = 4096 + contextTokens * bpt;
+    const totalBytes = conc * perReqBytes;
+    const liveSpillBytes = totalBytes <= slabBytes ? 0 : totalBytes;
+    const fits = availBytes == null || liveSpillBytes <= availBytes;
     return {
       active: true,
-      contextTokens: ctxVal,
+      contextTokens,
+      autoCapped,
       maxConcurrent: conc,
       bytesPerToken: bpt,
       perReqBytes,
@@ -313,10 +317,11 @@
     const draft = ctx.draftTexts || {};
     const eff = (k) => effectiveRaw(m, k, draft);
     if (domainId === "context") {
-      const ctxVal = Number(eff("ctx_size")) || Number(m.context_length) || 0;
+      const ssd = estimateKvOffloadSsd(m, draft, ctx.serverSettings);
+      const ctxVal = ssd?.contextTokens || Number(eff("ctx_size")) || Number(m.context_length) || 0;
       const kvRaw = eff("kv_quant") || (m.defaults?.kv_quant != null ? String(m.defaults.kv_quant) : "8");
       const kvLabel = kvRaw === "off" || kvRaw === "16" ? "16-bit KV" : `${kvRaw}-bit KV`;
-      const concVal = eff("max_concurrent")
+      const concVal = ssd?.maxConcurrent || eff("max_concurrent")
         || (m.defaults?.max_concurrent != null ? String(m.defaults.max_concurrent) : "")
         || String(ctx.serverSettings?.max_concurrent?.file ?? ctx.serverSettings?.max_concurrent?.default ?? 1);
       const yarnVal = eff("yarn_factor");
@@ -326,8 +331,8 @@
         `${concVal} concurrent`,
       ];
       if (yarnVal === "2" || yarnVal === "4") parts.push(`YaRN ×${yarnVal}`);
-      const ssd = estimateKvOffloadSsd(m, draft, ctx.serverSettings);
       if (ssd) {
+        if (ssd.autoCapped) parts.push("Auto-capped for SSD space");
         if (ssd.liveSpillBytes === 0) {
           parts.push("SSD KV: 0 B spill (fits RAM pool)");
         } else if (!ssd.fits && ssd.availBytes != null) {

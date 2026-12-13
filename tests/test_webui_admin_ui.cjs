@@ -87,7 +87,7 @@ function makeServer(opts = {}) {
   };
   const modelsBody = () => ({ data: state.models.map((m) => ({ id: m.id, object: 'model', loaded: m.state === 'ready', state: m.state === 'error_state' ? 'error' : m.state, bytes_resident: m.bytes_resident ?? 0, bytes_on_disk: m.bytes_on_disk, bytes_total: m.bytes_total, bytes_linked: m.bytes_linked ?? 0, streaming: !!m.streaming, streaming_required: !!m.streaming_required, ...(m.error ? { error: m.error } : {}), ssd_budget_gb: m.ssd_budget_gb, context_length: m.context_length, input_modalities: m.input_modalities, capabilities: ['chat'], meta: { architecture: 'qwen4_exp', quantization: '2.75-bit', ...(m.pack_update ? { pack_update: m.pack_update } : {}), ...(m.loop ? { loop: m.loop } : {}) } })) });
   const settingsBody = () => ({ file: '/h/.sushi/model-settings.json', applies: 'next load of the model', model_keys: KEYS, server: state.server, gpu_limit: state.gpuLimit,
-    models: state.models.map((m) => ({ id: m.id, path: `/models/${m.id}`, state: m.state, bytes_on_disk: m.bytes_on_disk, settings: m.settings, keys: m.keys, loaded_with: m.loaded_with ?? null, rope: m.rope ?? null, defaults: m.defaults ?? null, ...(m.loop ? { loop: m.loop } : {}), ...(opts.limits && m.limits ? { limits: m.limits } : {}) })) });
+    models: state.models.map((m) => ({ id: m.id, path: `/models/${m.id}`, state: m.state, bytes_on_disk: m.bytes_on_disk, settings: m.settings, keys: m.keys, loaded_with: m.loaded_with ?? null, kv_offload: m.kv_offload, rope: m.rope ?? null, defaults: m.defaults ?? null, ...(m.loop ? { loop: m.loop } : {}), ...(opts.limits && m.limits ? { limits: m.limits } : {}) })) });
   if (opts.limits) {
     state.models[0].limits = { ctx_size: { max: 131072, why: "This model's context window is 131072 tokens." }, kv_quant: { choices: ['off', '8'], why: '4-bit and 6-bit need a different cache layout.' } };
     state.models[2].keys = ['ctx_size', 'mtp', 'memory_budget_gb', 'ssd_budget_gb', 'ssd_prefetch', 'vision'];
@@ -731,6 +731,18 @@ async function main() {
     };
     const dialogOpen = (page) => page.evaluate(() => document.getElementById('confirmDialog').open);
     const plainModel = (id) => ({ id, state: 'unloaded', bytes_on_disk: 10 * GiB, context_length: 131072, input_modalities: ['text'], keys: BASE_KEYS, settings: allKeys() });
+
+    await scenario('SSD context advice follows an explicit limit and its removal', { path: '/models#Qwen-A', setup: (s) => {
+      Object.assign(s.state.server.kv_offload, { file: 'on', avail_bytes: 512 * 2 ** 20 });
+      s.state.models[0].kv_offload = { supported: true, bytes_per_token: { '8': 16384 } };
+    } }, async ({ page }) => {
+      const ctx = page.locator(row('ctx_size'));
+      await ctx.locator('input').waitFor();
+      assert.match(await ctx.textContent(), /load will be refused/);
+      await ctx.locator('input').fill('');
+      assert.match(await ctx.textContent(), /auto-cap/i);
+      assert.doesNotMatch(await ctx.textContent(), /load will be refused|Not enough free SSD/);
+    });
 
     await scenario('hash change with unsaved edits: Keep editing holds the model', { path: '/models#Qwen-A' }, async ({ page }) => {
       await page.waitForSelector(`${row('ctx_size')} input`);

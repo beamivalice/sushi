@@ -924,6 +924,12 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                 return .done;
             };
             defer sp.restored = hc.lastRestored();
+            // The stepped reader drops its protection before the sidecar hook can take a request pin.
+            var flush_budget = false;
+            defer if (flush_budget) {
+                hc.flushDeferredBudget();
+                host.hooks.publish_disk_stats(host.raw);
+            };
             const sw = io_util.Stopwatch.init(host.io);
             var lookup_res: anyerror!prefix_cache_mod.LookupResult = undefined;
             if (!stepping) {
@@ -948,10 +954,9 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                     }
                     break :blk null;
                 } else |err| err;
-                const had_deferred = if (hc.disk) |*d| d.budget_deferred else false;
                 if (lk.target != null) host.hooks.restore_resume(slot.raw, xfm_ptr);
-                const finished = hc.finishRestore(slot.moe_seq_offset, failed);
-                if (had_deferred) host.hooks.publish_disk_stats(host.raw);
+                const finished = hc.finishRestoreHoldingBudget(slot.moe_seq_offset, failed);
+                flush_budget = if (hc.disk) |*d| d.budget_deferred else false;
                 lookup_res = finished orelse restoreLookup(host, slot, hc, lk, xfm_ptr, .off);
             }
             const lk = &sp.lookup.?;

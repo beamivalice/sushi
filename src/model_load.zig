@@ -506,6 +506,11 @@ fn failExpertCacheRefusal(
     return refused.err;
 }
 
+fn warnLiveKvOffload(config: *const ModelConfig) void {
+    if (config.kv_offload_active and server_state.kv_offload_flag != .on)
+        log.warnYellow("warning: SSD KV offload is an experimental feature");
+}
+
 pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     load_clock.begin();
     defer load_clock.end();
@@ -791,6 +796,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         settings.replanKvOffloadForHeadroom(params.config, weights_bytes, reader.read());
     }
 
+    warnLiveKvOffload(params.config);
     if (params.config.kv_offload_active) {
         var dir_override_buf: [std.fs.max_path_bytes]u8 = undefined;
         var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -808,20 +814,15 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             load_ctx.value
         else
             @min(params.config.contextCap(), bills_ledger.ledgerAutoWindow(params.config));
-        var ssd_bill = arch_kv_offload.ssdSpillBill(params.config, kv_bits, target_ctx, conc, free_bytes);
-        var auto_capped_to: u32 = 0;
-        if (!ssd_bill.fits) {
-            if (!explicit_ctx and ssd_bill.max_fitting_context >= 256) {
-                params.config.kv_offload_ssd_ctx_cap = ssd_bill.max_fitting_context;
-                auto_capped_to = ssd_bill.max_fitting_context;
-                ssd_bill = arch_kv_offload.ssdSpillBill(params.config, kv_bits, auto_capped_to, conc, free_bytes);
-            } else if (!scheduler_mod.skipMemPreflight()) {
-                var text_buf: [2048]u8 = undefined;
-                const text = bills_refusal.kvOffloadDiskRefusalText(&text_buf, ssd_bill, offload_dir);
-                log.err("{s}\n", .{text});
-                if (@TypeOf(params) == *LoadRequest) params.recordRefusalText(text);
-                return error.KvOffloadDiskInsufficient;
-            }
+        const ssd_bill = arch_kv_offload.loadSpillBill(params.config, kv_bits, target_ctx, conc, free_bytes, !explicit_ctx);
+        const auto_capped_to = if (ssd_bill.context_tokens < target_ctx) ssd_bill.context_tokens else 0;
+        if (auto_capped_to != 0) params.config.kv_offload_ssd_ctx_cap = auto_capped_to;
+        if (!ssd_bill.fits and !scheduler_mod.skipMemPreflight()) {
+            var text_buf: [2048]u8 = undefined;
+            const text = bills_refusal.kvOffloadDiskRefusalText(&text_buf, ssd_bill, offload_dir);
+            log.err("{s}\n", .{text});
+            if (@TypeOf(params) == *LoadRequest) params.recordRefusalText(text);
+            return error.KvOffloadDiskInsufficient;
         }
         var line_buf: [384]u8 = undefined;
         const line = bills_refusal.kvOffloadDiskLine(&line_buf, ssd_bill, offload_dir, auto_capped_to);
@@ -1485,4 +1486,31 @@ test "Cooler eviction drains retired mappings and the free pool during a JobTurn
     try testing.expectEqual(before, core.mappedTotal());
     try testing.expectEqual(@as(u64, 0), core.poolFree());
     try testing.expectEqual(@as(u8, 73), live.store.ptr[0]);
+}
+
+test "live KV offload warns only for active loads without the launch flag" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    try log.openFile(try std.fmt.bufPrint(&path, "{s}/offload.log", .{root}), 0);
+    defer log.closeFile();
+    const level = log.getLevel();
+    defer log.setLevel(level);
+    log.setLevel(.warn);
+    const flag = server_state.kv_offload_flag;
+    defer server_state.kv_offload_flag = flag;
+    server_state.kv_offload_flag = null;
+    var config = ModelConfig{};
+    warnLiveKvOffload(&config);
+    config.kv_offload_active = true;
+    server_state.kv_offload_flag = .on;
+    warnLiveKvOffload(&config);
+    try testing.expectEqual(0, (try tmp.dir.statFile(testing.io, "offload.log", .{})).size);
+    server_state.kv_offload_flag = null;
+    warnLiveKvOffload(&config);
+    const lines = try tmp.dir.readFileAlloc(testing.io, "offload.log", testing.allocator, .limited(4096));
+    defer testing.allocator.free(lines);
+    try testing.expectEqual(1, std.mem.count(u8, lines, "warning: SSD KV offload is an experimental feature"));
 }

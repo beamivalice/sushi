@@ -420,6 +420,10 @@ pub const HotPrefixCache = struct {
         self.current_kv_bytes = 0;
     }
 
+    pub fn restorePending(self: *const HotPrefixCache) bool {
+        return self.pending_restore != null;
+    }
+
     /// One step of the pending restore's reads (`PendingRestore.step`).
     pub fn stepRestore(self: *HotPrefixCache, max_bytes: u64) !bool {
         const p = self.pending_restore.?;
@@ -429,14 +433,20 @@ pub const HotPrefixCache = struct {
     /// Ends the pending restore (`PendingRestore.finish`): the result a lookup that restored whole would have
     /// returned, or null, after which the caller looks up again with `DiskArm.off`.
     pub fn finishRestore(self: *HotPrefixCache, target_moe_seq_offset: *usize, failed: ?anyerror) ?LookupResult {
+        defer self.flushDeferredBudget();
+        return self.finishRestoreHoldingBudget(target_moe_seq_offset, failed);
+    }
+
+    pub fn flushDeferredBudget(self: *HotPrefixCache) void {
+        if (self.disk) |*d| if (d.budget_deferred) d.enforceBudget();
+    }
+
+    /// The caller must flush after the sidecar has had a chance to pin its entry.
+    pub fn finishRestoreHoldingBudget(self: *HotPrefixCache, target_moe_seq_offset: *usize, failed: ?anyerror) ?LookupResult {
         const p = self.pending_restore.?;
         self.pending_restore = null;
         // As the lookup that planned it left the record: other requests' commits ran since.
         self.setLastRestored(.{});
-        defer if (self.disk) |*d| if (d.budget_deferred) {
-            d.budget_deferred = false;
-            d.enforceBudget();
-        };
         const res = p.finish(p.ctx, failed) orelse return null;
         target_moe_seq_offset.* = res.matched;
         return res;
@@ -895,4 +905,54 @@ test "HotPrefixCache: commit insert path tracks ssm_checkpoints_cap on OOM compa
     const e = &hc.entries.items[0];
     try testing.expectEqual(@as(usize, 2), e.ssm_checkpoints.?.len);
     try testing.expectEqual(@as(usize, 4), e.ssm_checkpoints_cap);
+}
+
+test "kvp budget: stepped restore hands eviction protection to the request pin" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    var hc = HotPrefixCache.init(testing.allocator, 1);
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, testing.io, base, "kvp-handoff", 0, 128);
+    const d = &hc.disk.?;
+    defer d.deinit();
+    d.kvp_required = true;
+    d.max_bytes = 1;
+    d.kvp_live_bytes = 4096;
+    try d.entries.append(testing.allocator, .{
+        .id = 1,
+        .tokens = &.{},
+        .kv_len = 0,
+        .has_tools = false,
+        .quant = .dense,
+        .bytes = 0,
+        .chunk_bytes = &.{},
+        .ssm_positions = &.{},
+        .ssm_bytes = &.{},
+        .last_used = 0,
+        .kvp_bytes = 4096,
+    });
+    d.restoring = .{ .id = 1, .pos = 128 };
+    d.enforceBudget();
+    try testing.expect(d.budget_deferred);
+    hc.pending_restore = .{ .ctx = d, .step = undefined, .finish = struct {
+        fn finish(raw: *anyopaque, _: ?anyerror) ?LookupResult {
+            const disk: *kv_disk_cache.DiskTier = @ptrCast(@alignCast(raw));
+            disk.restoring = null;
+            return .{ .matched = 128, .full_match = true, .disk_restore = .{ .id = 1, .rows = 128 } };
+        }
+    }.finish };
+    try testing.expect(hc.restorePending());
+    var offset: usize = 0;
+    {
+        defer hc.flushDeferredBudget();
+        const hit = hc.finishRestoreHoldingBudget(&offset, null).?;
+        try testing.expect(!hc.restorePending());
+        try d.pinKvpEntry(hit.disk_restore.?.id);
+    }
+    try testing.expect(d.budget_deferred);
+    try testing.expectEqual(1, d.entryCount());
+    d.unpinKvpEntry(1);
+    try testing.expectEqual(0, d.entryCount());
+    try testing.expect(!d.budget_deferred);
 }

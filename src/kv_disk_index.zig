@@ -1791,17 +1791,22 @@ pub fn Ops(comptime DiskTier: type) type {
                 const bi = kvpEntryIdx(self, info.base_entry_id) orelse return error.KvpBaseMissing;
                 if (self.entries.items[bi].kvp_bytes == 0 or info.base_entry_id == entry_id) return error.KvpBaseMissing;
             }
-            const e = &self.entries.items[idx];
+            var e = &self.entries.items[idx];
             self.kvp_live_bytes -|= e.kvp_bytes;
             e.kvp_bytes = info.totalBytes();
             e.kvp_base = info.base_entry_id;
             self.kvp_live_bytes +|= e.kvp_bytes;
             e.last_used = bump(self);
+            // Staged metadata blocks sole-entry eviction. Budget first, then reacquire after swapRemove or a cut.
+            if (self.max_bytes != 0 and budgetBytes(self) > self.max_bytes) {
+                enforceBudget(self);
+                e = &self.entries.items[kvpEntryIdx(self, entry_id) orelse return];
+                if (e.kvp_bytes == 0) return;
+            }
             writeMeta(self, e.*) catch |err| {
                 e.meta_dirty = true;
                 log.warn("  [disk-cache] e{d}: the record of its page sidecar was not written ({s})\n", .{ entry_id, @errorName(err) });
             };
-            if (self.max_bytes != 0 and budgetBytes(self) > self.max_bytes) enforceBudget(self);
         }
 
         /// Startup: the sidecar each manifest names must be there, whole, and chain on a surviving entry; one that is
@@ -2095,8 +2100,8 @@ pub fn Ops(comptime DiskTier: type) type {
                 self.budget_deferred = false;
                 return;
             }
-            // Its own commit is still writing it; the store's pre-flight refresh applies the cap first.
-            if (entryWritesPending(self, e.id)) return;
+            // A required sidecar larger than the cap can never fit. Removal fences any earlier commit writes.
+            if (entryWritesPending(self, e.id) and !(self.kvp_required and e.kvp_bytes > self.max_bytes)) return;
             // Thin the sole survivor's off-grid points first (including a survivor spared while other entries existed);
             // defer `meta.json` if still over budget so a newly staged `meta.json` never blocks the cut/eviction below.
             thinOffGridPointsMode(self, true);
@@ -2773,4 +2778,43 @@ test "decodeTokensLe: the 32-byte vector load is bit-exact against the scalar re
         0, 0xFFFF_FFFF, 0x8000_0000, 0x7FFF_FFFF,
         1, 0x0100_0000, 0x7FFF_FFFF, 0x8000_0000,
     }, &got);
+}
+
+test "kvp budget: oversized sole sidecar is evicted before async metadata is staged" {
+    const t = std.testing;
+    const util = @import("kv_disk_helpers_test.zig");
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    var tier = try util.growTier(t.io, try util.tmpRoot(&tmp, t.io, &buf), "kvp-async", false, true);
+    defer tier.deinit();
+    const writer = tier.writer orelse return error.NoBackgroundWriter;
+    writer.setPaused(true);
+    defer writer.setPaused(false);
+    tier.kvp_required = true;
+    tier.max_bytes = 1;
+    var store = try kv_store.Store.open(t.allocator, tier.root, .{ .page_bytes = 4096, .layers = 1, .max_pages = 1 });
+    defer store.close();
+    for ([_]bool{ false, true }, 1..) |pending, id| {
+        try tier.entries.append(t.allocator, .{
+            .id = id,
+            .tokens = &.{},
+            .kv_len = 0,
+            .has_tools = false,
+            .quant = .dense,
+            .bytes = 0,
+            .chunk_bytes = &.{},
+            .ssm_positions = &.{},
+            .ssm_bytes = &.{},
+            .last_used = 0,
+        });
+        if (pending) try tier.writeMeta(tier.entries.items[0]);
+        const delta = try store.createDelta(0, @intCast(id), null, 0);
+        defer delta.destroy();
+        _ = try delta.seal(id);
+        try tier.adoptSealedKvp(id, null, 0, 0);
+        try t.expectEqual(0, tier.entryCount());
+        try t.expectEqual(0, tier.kvp_live_bytes);
+        try t.expectEqual(0, writer.pendingBytes());
+    }
 }
