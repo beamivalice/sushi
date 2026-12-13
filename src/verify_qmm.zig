@@ -689,7 +689,7 @@ pub const VQMM_NAX_SOURCE: [:0]const u8 =
     \\constexpr int BM = 16;
     \\constexpr int BN = 32;
     \\constexpr int BK = 16;
-    ++ "\nconstexpr int NSG = " ++ std.fmt.comptimePrint("{d}", .{VQMM_NAX_NSG}) ++ ";\n" ++
+++ "\nconstexpr int NSG = " ++ std.fmt.comptimePrint("{d}", .{VQMM_NAX_NSG}) ++ ";\n" ++
     \\constexpr int K = KCONST;
     \\constexpr int K_bytes = K * BITS / 8;
     \\constexpr int K_by_gs = K / GS;
@@ -1284,7 +1284,8 @@ test "verifyQmmNax: four simdgroups match stock exactly at K 2048 and 2560" {
 
     // Random packed codes, unit scales, negative integer biases and +/-1
     // activations keep dequantization exact in bf16 and all sums exact in
-    // fp32. Unlike general parity tests, even the final bf16 bits must agree.
+    // fp32. Stock bf16 QMM can round partial sums, so use stock dequantize
+    // and fp32 matmul, rounding only once for the exact bf16 comparison.
     for ([_]c_int{ 2048, 2560 }) |k| {
         const groups = @divExact(k, gs);
         const params = try testing.allocator.alloc(u16, @intCast(n * groups));
@@ -1298,6 +1299,11 @@ test "verifyQmmNax: four simdgroups match stock exactly at K 2048 and 2560" {
         const acts = try testing.allocator.alloc(u16, @intCast(48 * k));
         defer testing.allocator.free(acts);
         for (acts) |*v| v.* = if (rnd.boolean()) 0xbf80 else 0x3f80;
+        const x_all = try mlx.newData(acts.ptr, &.{ 48, k }, .bfloat16);
+        defer _ = mlx.mlx_array_free(x_all);
+        var xf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(xf);
+        try mlx.check(mlx.mlx_astype(&xf, x_all, .float32, s));
 
         for ([_]c_int{ 3, 4, 5, 6, 8 }) |bits| {
             const words = @divExact(k * bits, 32);
@@ -1306,6 +1312,20 @@ test "verifyQmmNax: four simdgroups match stock exactly at K 2048 and 2560" {
             rnd.bytes(std.mem.sliceAsBytes(codes));
             const w = try mlx.newData(codes.ptr, &.{ n, words }, .uint32);
             defer _ = mlx.mlx_array_free(w);
+            var wdq = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(wdq);
+            try mlx.check(mlx.mlx_dequantize(&wdq, w, sc, bi, mlx.mlx_optional_int.some(gs), mlx.mlx_optional_int.some(bits), "affine", .{ .ctx = null }, .{ .has_value = true, .value = .float32 }, s));
+            var wt = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(wt);
+            try mlx.check(mlx.mlx_transpose(&wt, wdq, s));
+            var product = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(product);
+            try mlx.check(mlx.mlx_matmul(&product, xf, wt, s));
+            var ref = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ref);
+            try mlx.check(mlx.mlx_astype(&ref, product, .bfloat16, s));
+            try mlx.check(mlx.mlx_array_eval(ref));
+
             for ([_]c_int{ 1, 8, 16, 24, 32, 48 }) |m| {
                 // Exercise the tile directly even where dispatch prefers QMV.
                 const shape = [_]c_int{ 1, m, k };
@@ -1313,10 +1333,6 @@ test "verifyQmmNax: four simdgroups match stock exactly at K 2048 and 2560" {
                 defer _ = mlx.mlx_array_free(x);
                 const got = (try runVerifyQmmNax(s, x, w, sc, bi, @intCast(bits), gs, m, k, n, .bfloat16, &shape, false)).?;
                 defer _ = mlx.mlx_array_free(got);
-                var ref = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(ref);
-                try mlx.check(mlx.mlx_quantized_matmul(&ref, x, w, sc, bi, true, mlx.mlx_optional_int.some(gs), mlx.mlx_optional_int.some(bits), "affine", s));
-                try mlx.check(mlx.mlx_array_eval(ref));
                 try mlx.check(mlx.mlx_array_eval(got));
                 try testing.expectEqualSlices(c_int, &.{ 1, m, n }, mlx.getShape(got));
                 const count: usize = @intCast(m * n);
