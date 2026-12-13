@@ -677,6 +677,7 @@ pub fn forwardQwen4VerifyRows(
     out_all: []mlx.mlx_array,
 ) !void {
     const loop_rt = activeLoopOf(self);
+    try qwen4_hc.handOverIdsWriterBatch(self.s, token_rows);
     if (self.arch_state.qwen4.plans != null) {
         for (token_rows, ctxs) |tokens, ctx| {
             const seq: usize = @intCast(mlx.getShape(tokens)[1]);
@@ -1045,6 +1046,11 @@ pub fn forwardQwen4DecodeRows(
     const n = ctxs.len;
     std.debug.assert(n == next_tokens.len and n >= 1 and n <= MAX_BATCH_ROWS);
     const loop_rt = activeLoopOf(self);
+    {
+        var tok_slices: [MAX_BATCH_ROWS][]const u32 = undefined;
+        for (0..n) |i| tok_slices[i] = next_tokens[i .. i + 1];
+        qwen4_hc.warmDraftPle(self, ctxs, tok_slices[0..n]);
+    }
     if (self.arch_state.qwen4.plans != null) {
         for (ctxs) |ctx| try qwen4_store.reserveFor(self, ctx.cache, ctx.ssm_entries, @max(ctx.cache.end_tokens, ctx.moe_seq_offset.* + 1), null);
     } else if (loop_rt != null) {
@@ -1817,6 +1823,7 @@ pub fn forwardQwen4PrefillRows(
         gens[i] = self.fwd_gen;
     }
     for (ctxs) |ctx| try qwen4_ssm_group.ssmGroupRelease(self, ctx);
+    try qwen4_hc.handOverIdsWriterBatch(self.s, token_rows);
     if (self.arch_state.qwen4.plans != null) {
         for (ctxs, 0..) |ctx, i| try qwen4_store.reserveFor(self, ctx.cache, ctx.ssm_entries, @max(ctx.cache.end_tokens, ctx.moe_seq_offset.* + @as(usize, @intCast(seqs[i]))), null);
     }

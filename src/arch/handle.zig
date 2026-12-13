@@ -1304,6 +1304,15 @@ pub fn forwardVerifyRowsGrouped(t: *Trunk, token_rows: []const mlx.mlx_array, ct
     return error.NoGroupedVerify;
 }
 
+/// Optional arch hook: pre-warm sidecar token tables (e.g. Qwen4 PLE n-gram rows) asynchronously
+/// for already-known tokens (`t1` + prompt-lookup drafts) while GPU runs `mtp_draft`.
+pub fn warmDraftTokens(t: *Trunk, ctxs: []const *ForwardCtx, tokens: []const []const u32) void {
+    inline for (tags) |tag| {
+        const S = Decl(tag, "State");
+        if (comptime hasStateDecl(S, "warmDraftTokens")) S.warmDraftTokens(t, ctxs, tokens);
+    }
+}
+
 pub fn rawEmbedding(s: *const State, ids: mlx.mlx_array) !?mlx.mlx_array {
     inline for (tags) |t| {
         if (comptime hasStateDecl(Decl(t, "State"), "rawEmbedding")) if (try @field(s, @tagName(t)).rawEmbedding(ids)) |e| return e;
