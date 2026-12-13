@@ -2833,6 +2833,40 @@ pub fn testCase22() !void {
     const mode_off: Mode = .{ .exact = true, .wide = true, .i8_row32 = false };
     const mode_thru: Mode = .{ .exact = true, .wide = true, .i8_row32 = true, .thru_bf16 = true };
 
+    const split = pr.row32_i8.row32AutoNsplitForCores;
+    try t.expectEqual(@as(c_int, 4), split(2560, 2560, 1, 40));
+    try t.expectEqual(@as(c_int, 10), split(2560, 2560, 1, 64));
+    try t.expectEqual(@as(c_int, 8), split(8192, 5120, 1, 60));
+    try t.expectEqual(@as(c_int, 8), split(8192, 5120, 1, 0));
+    try t.expectEqual(@as(c_int, 1), split(8192, 59 * 128, 1, 59));
+    try t.expectEqual(@as(c_int, 4), split(8192, 16 * 128, 1, 24));
+    try t.expect(split(8192, 39 * 128, 1, 40) > 1);
+    for ([_]c_int{ 5120, 6144, 8192 }) |out| {
+        try t.expectEqual(@as(c_int, 1), split(8192, out, 1, 40));
+        try t.expect(split(8192, out, 1, 64) > 1);
+    }
+    for ([_]u32{ 40, 64 }) |cores| {
+        var profile = device.current();
+        profile.gpu_cores = cores;
+        const scope = device.withProfile(profile);
+        defer scope.end();
+        try t.expectEqual(if (cores == 40) Row32Route.row32_i8_folded else Row32Route.row32_i8_split, row32I8Route(8192, 5120, 24, 1, 80, .bfloat16, mode_on, dec, true));
+        try t.expect(split(5120, 4096, 1, cores) > 1);
+        try t.expect(row32EpilogueFits(.q_norm, 5120, 4096, 24, 1, 80, .bfloat16, mode_on, dec, true));
+        try t.expect(row32EpilogueFits(.row_major, 4096, 1024, 24, 8, 80, .bfloat16, mode_on, dec, true));
+        try t.expect(row32EpilogueFits(.hc_expand, 8192, 5120, 24, 1, 80, .bfloat16, mode_on, dec, true));
+        for ([_]c_int{ 8192, 16384 }) |out| {
+            try t.expect(row32EpilogueFits(.rope, 1280, out, 24, 1, 80, .bfloat16, mode_on, dec, true));
+            try t.expect(pr.row32AutoNsplit(1280, out, 1) > 1);
+        }
+    }
+
+    // The original route expectations below describe the Ultra profile.
+    var ultra = device.current();
+    ultra.gpu_cores = 64;
+    const ultra_scope = device.withProfile(ultra);
+    defer ultra_scope.end();
+
     // 1. Segment parsing for 1-, 2-, 3-, and 4-segment stacked banks plus invalid bounds rejection.
     {
         const p1 = try parseSegBounds(1280, .{ 1280, 1280, 1280 });
@@ -2974,6 +3008,10 @@ pub fn testCase24() !void {
 }
 
 pub fn testCase25() !void {
+    var profile = device.current();
+    profile.gpu_cores = 40;
+    const scope = device.withProfile(profile);
+    defer scope.end();
     const t = std.testing;
     const dec = exl3.Decode.tabled(.spec1, .w15);
     const mode: Mode = .{ .exact = true, .wide = true, .i8_row32 = true };
@@ -3147,6 +3185,29 @@ pub fn testCase26() !void {
                         const plain = mlx.mlx_array_data_bfloat16(direct) orelse return error.Unreadable;
                         try t.expectEqualSlices(u16, plain[0..actual.len], actual);
                     }
+                }
+            }
+        }
+        // Use the same two-block inputs for folded and split output on both MMA shapes.
+        if (segs == 1) {
+            const gs = try @import("linear.zig").GemmScope.begin();
+            defer gs.end();
+            const was = trunk.joinedRows(false);
+            defer _ = trunk.joinedRows(was);
+            for ([_]c_int{ 15, 25 }) |rows| {
+                const x = try host_side.made(mlx.mlx_array_new_data(data.ptr, &.{ rows, in }, 2, .bfloat16));
+                defer _ = mlx.mlx_array_free(x);
+                const ref = try projectRows(s, x, bank.tr, suh, bank.svh, bf);
+                defer _ = mlx.mlx_array_free(ref);
+                try mlx.check(mlx.mlx_array_eval(ref));
+                const count: usize = @intCast(rows * width);
+                const want = (mlx.mlx_array_data_bfloat16(ref) orelse return error.Unreadable)[0..count];
+                for ([_]c_int{ 1, 2 }) |splits| {
+                    const y = try pr.projectRowsI8(s, x, bank.tr, suh, bank.svh, splits);
+                    defer _ = mlx.mlx_array_free(y);
+                    try mlx.check(mlx.mlx_array_eval(y));
+                    try t.expectEqualSlices(c_int, &.{ rows, width }, mlx.getShape(y));
+                    try expectJoinedParity((mlx.mlx_array_data_bfloat16(y) orelse return error.Unreadable)[0..count], want);
                 }
             }
         }
