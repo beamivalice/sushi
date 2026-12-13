@@ -1498,6 +1498,56 @@ printf '%s\n' 'const cache = @import("cache.zig");' 'const store = @import("stor
 printf '%s\n' 'const es = @import("../expert_stream.zig");' 'pub fn ok() void { _ = es; }' > "$TMP/t/src/other/caller.zig"
 expect_green "expert_stream DAG downward imports and non-leaf expert_stream import"
 
+# rule kv-offload-leaf-import
+tree
+mkdir -p "$TMP/t/src/kv_offload"
+printf '%s\n' 'const mlx = @import("../mlx.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/kv_offload/pool.zig"
+expect_red "kv_offload leaf import of ../mlx.zig" 'src/kv_offload/pool.zig:1:13 \[kv-offload-leaf-import\] -: forbidden leaf @import("../mlx.zig")'
+
+tree
+mkdir -p "$TMP/t/src/kv_offload"
+printf '%s\n' 'const mlx = @import("mlx");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/kv_offload/pool.zig"
+expect_red "kv_offload leaf import of the mlx module" 'src/kv_offload/pool.zig:1:13 \[kv-offload-leaf-import\] -: forbidden leaf @import("mlx")'
+
+tree
+mkdir -p "$TMP/t/src/kv_offload" "$TMP/t/src/arch"
+printf '%s\n' 'const traits = @import("../arch/traits.zig");' 'pub fn f() void { _ = traits; }' > "$TMP/t/src/kv_offload/store.zig"
+expect_red "kv_offload leaf import of arch/traits.zig" 'src/kv_offload/store.zig:1:16 \[kv-offload-leaf-import\] -: forbidden leaf @import("../arch/traits.zig")'
+
+tree
+mkdir -p "$TMP/t/src/kv_offload"
+printf '%s\n' 'const m = @import("../myarch/myarch_kv.zig");' 'pub fn f() void { _ = m; }' > "$TMP/t/src/kv_offload/window.zig"
+expect_red "kv_offload leaf import of a concrete arch folder" 'src/kv_offload/window.zig:1:11 \[kv-offload-leaf-import\] -: forbidden leaf @import("../myarch/myarch_kv.zig")'
+
+tree
+mkdir -p "$TMP/t/src/kv_offload"
+printf '%s\n' 'const pool = @import("pool.zig");' 'pub fn f() void { _ = pool; }' > "$TMP/t/src/kv_offload/types.zig"
+expect_red "kv_offload/types.zig import of a sibling" 'src/kv_offload/types.zig:1:14 \[kv-offload-leaf-import\] -: forbidden leaf @import("pool.zig")'
+
+tree
+mkdir -p "$TMP/t/src/kv_offload"
+printf '%s\n' 'const mod = @import("mod.zig");' 'pub fn f() void { _ = mod; }' > "$TMP/t/src/kv_offload/window.zig"
+expect_red "kv_offload leaf import of its own facade mod.zig" 'src/kv_offload/window.zig:1:13 \[kv-offload-leaf-import\] -: forbidden leaf @import("mod.zig")'
+
+tree
+mkdir -p "$TMP/t/src/kv_offload"
+printf '%s\n' 'const pool = @import("kv_offload/pool.zig");' 'pub fn f() void { _ = pool; }' > "$TMP/t/src/ssd_io_governor.zig"
+expect_red "ssd_io_governor.zig import of kv_offload/pool.zig" 'src/ssd_io_governor.zig:1:14 \[kv-offload-leaf-import\] -: forbidden leaf @import("kv_offload/pool.zig")'
+
+tree
+mkdir -p "$TMP/t/src/kv_offload"
+printf '%s\n' 'const kv = @import("kv_offload/mod.zig");' 'pub fn f() void { _ = kv; }' > "$TMP/t/src/expert_io.zig"
+expect_red "expert_io.zig import of kv_offload/mod.zig" 'src/expert_io.zig:1:12 \[kv-offload-leaf-import\] -: forbidden leaf @import("kv_offload/mod.zig")'
+
+tree
+mkdir -p "$TMP/t/src/kv_offload"
+printf '%s\n' 'const std = @import("std");' 'pub fn ok() void { _ = std; }' > "$TMP/t/src/kv_offload/types.zig"
+printf '%s\n' 'const std = @import("std");' 'const types = @import("types.zig");' 'const gov = @import("../ssd_io_governor.zig");' 'const io_util = @import("../io_util.zig");' 'pub fn ok() void { _ = std; _ = types; _ = gov; _ = io_util; }' > "$TMP/t/src/kv_offload/store.zig"
+printf '%s\n' 'const std = @import("std");' 'pub fn ok() void { _ = std; }' > "$TMP/t/src/ssd_io_governor.zig"
+printf '%s\n' 'const gov = @import("ssd_io_governor.zig");' 'pub fn ok() void { _ = gov; }' > "$TMP/t/src/expert_io.zig"
+printf '%s\n' 'const kv = @import("kv_offload/mod.zig");' 'pub fn ok() void { _ = kv; }' > "$TMP/t/src/server_use.zig"
+expect_green "kv_offload DAG imports, the governor shared by expert_io, and a non-leaf import of the facade"
+
 # rule qwen4-forward-leaf-import
 tree
 mkdir -p "$TMP/t/src/qwen4"

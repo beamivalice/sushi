@@ -110,6 +110,7 @@ const shared_subdirs = [_][]const u8{
     "exl3_ubench",
     "expert_stream",
     "fixtures",
+    "kv_offload",
     "kernels",
     "model_load",
     "prefix",

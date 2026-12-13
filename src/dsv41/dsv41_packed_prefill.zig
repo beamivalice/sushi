@@ -35,7 +35,8 @@ pub fn tokenLimit(region_rows: usize, static_chunk: usize, ids_rows: usize) usiz
 
 pub fn supported(xfm: *const trunk.Trunk) bool {
     const m = state.modelOf(xfm) orelse return false;
-    if (tp.on() or tp.isLost() or !m.serves_rows or !m.onEngine() or
+    // Offloaded compressed rows need per-request append and resolve windows.
+    if (m.kv_offload != null or tp.on() or tp.isLost() or !m.serves_rows or !m.onEngine() or
         m.plans == null or m.vocabSharded() or m.tap != null or m.trace != null or m.profile != null or
         weights.width_probe != null or moe.streamsExperts(&m.experts)) return false;
     // Convergence is a whole-batch decision and could change one prompt's depth.

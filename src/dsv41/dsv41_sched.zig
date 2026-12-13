@@ -3406,6 +3406,13 @@ test "dsv41 packed prefill admits cold text with or without LoopCD and respects 
     slot.request = sched.NativeRequest.of(.dsv41, .{});
     var ids: [@import("../prefill_job.zig").PACKED_GROUP_MAX_TAIL + 1]u32 = undefined;
     slot.full_prompt = ids[0..294];
+    const offload = @import("dsv41_offload.zig");
+    try testing.expect(offload.max_slots_cap >= @import("../kv_cache.zig").MAX_BATCH_ROWS);
+    const rt = try testing.allocator.create(offload.Runtime);
+    defer testing.allocator.destroy(rt);
+    m.kv_offload = rt;
+    try testing.expect(!sched.packedPrefillEligible(&slot));
+    m.kv_offload = null;
     try testing.expect(sched.packedPrefillEligible(&slot));
     m.experts.hook.all_resident = null;
     try testing.expect(!sched.packedPrefillEligible(&slot));

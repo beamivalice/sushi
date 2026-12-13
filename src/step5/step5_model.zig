@@ -217,6 +217,12 @@ pub const Request = struct {
         self.pos = 0;
     }
 
+    fn detachOffload(self: *Request) void {
+        for (self.state[0..self.num_layers]) |*layer| {
+            if (layer.* == .dsa) layer.dsa.detachOffload();
+        }
+    }
+
     pub fn deinit(self: *Request) void {
         // A request that goes while it holds a seat leaves the conversation there; a seat's own parked request holds
         // none (a flush lends it, which leaves `model` set).
@@ -352,6 +358,8 @@ pub const Model = struct {
     tap: ?*const fwd.Tap = null,
     pinned: ?Pinned = null,
     own: Request = .{},
+    // restoreEnd runs while lent, the scheduler sidecar hook runs after unbinding.
+    restored_offload_slot: ?u8 = null,
     bound: ?*Request = null,
     own_lent: bool = false,
     seats: []Seat = &.{},
@@ -805,12 +813,16 @@ pub const Model = struct {
             seat.req.deinit();
             // A request that outlives the model frees what it holds itself, and parks on nothing.
             if (seat.holder) |r| {
+                r.detachOffload();
                 r.seat = null;
                 r.model = null;
             }
         }
         if (self.bound) |r| {
-            if (r != &self.own) r.model = null;
+            if (r != &self.own) {
+                r.detachOffload();
+                r.model = null;
+            }
             self.bound = null;
         }
         if (self.seats.len > 0) self.gpa.free(self.seats);
@@ -2255,6 +2267,13 @@ pub const Model = struct {
             req_.initStates();
         }
         errdefer self.reset();
+        self.restored_offload_slot = null;
+        if (@import("step5_offload.zig").runtimeForModel(self)) |rt| {
+            const slot = req_.seat orelse 0;
+            if (slot >= rt.max_slots) return error.InvalidSlot;
+            if (rt.slot_active[slot]) _ = try rt.endRequest(slot, null);
+            try @import("arch.zig").attachRequestOffload(req_, rt, slot);
+        }
         for (req_.state[0..self.config.num_hidden_layers]) |*st| try st.dropNonSole();
         try self.reserveFor(@max(pos, reach));
     }
@@ -2310,16 +2329,11 @@ pub const Model = struct {
                     const has_sparse = d.proxy_dim > 0 and d.region_size > 0;
                     const n_reg = if (has_sparse) pos / d.region_size else 0;
                     const pend = if (has_sparse and d.region_size > 1) pos % d.region_size else 0;
+                    const resident = if (d.offload == null) pos else 0;
+                    const aux = if (scaled) resident else 0;
                     const want = [point_arrays]usize{
-                        pos,
-                        pos,
-                        if (scaled) pos else 0,
-                        if (scaled) pos else 0,
-                        if (scaled) pos else 0,
-                        if (scaled) pos else 0,
-                        n_reg,
-                        pend,
-                        pend,
+                        resident, resident, aux,  aux, aux, aux,
+                        n_reg,    pend,     pend,
                     };
                     if (!std.mem.eql(usize, &want, &got)) return error.Step5PointMismatch;
                     if (d.kv_bf16) |*kv| {
@@ -2344,6 +2358,7 @@ pub const Model = struct {
                 },
             }
         }
+        if (@import("step5_offload.zig").runtimeForModel(self) != null) self.restored_offload_slot = req_.seat orelse 0;
         req_.pos = pos;
     }
 

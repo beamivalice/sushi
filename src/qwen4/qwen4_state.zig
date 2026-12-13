@@ -21,6 +21,7 @@ const qwen4_qsa = @import("qwen4_qsa.zig");
 const qwen4_ssm_group = @import("qwen4_ssm_group.zig");
 const qwen4_plan = @import("qwen4_plan_exec.zig");
 const qwen4_loop_rt = @import("qwen4_loop_rt.zig");
+const qwen4_offload = @import("qwen4_offload.zig");
 const model = @import("../model.zig");
 const Trunk = trunk.Trunk;
 
@@ -70,6 +71,8 @@ pub const State = struct {
     plans: ?*qwen4_plan.Plans = null,
     /// Cooler-native looped reasoning runtime (`qwen4_loop_rt`); null when loop is off (`T = 1` stock bypass).
     loop: ?*qwen4_loop_rt.LoopRuntime = null,
+    /// SSD KV-offload runtime (`qwen4_offload.Runtime`); null when `--kv-offload` is off.
+    kv_offload: ?*qwen4_offload.Runtime = null,
     /// Active layer's GPU LoRA bundle during a core pass >= 1 or coda visit (scoped per visit; null when off).
     active_lora: ?*const qwen4_common.LayerLoraGpu = null,
     ones_hidden: ?mlx.mlx_array = null,
@@ -99,6 +102,15 @@ pub const State = struct {
 
     pub fn headCache(self: *const State) ?*const trunk.KVCache {
         return if (self.mtp) |*m| &m.cache else null;
+    }
+
+    /// Only the swapped-in module cache takes the owner's identity. Batched peers keep their own.
+    pub fn mtpCacheKey(self: *const State, cache: ?*const trunk.KVCache) usize {
+        const kv = cache orelse return 0;
+        if (kv == self.headCache()) {
+            if (self.mtp_owner) |owner| return @intFromPtr(&owner.cache);
+        }
+        return @intFromPtr(kv);
     }
 
     pub fn headEntry(self: *State) ?*trunk.SSMCacheEntry {
@@ -181,6 +193,10 @@ pub const State = struct {
             a.* = null;
         }
         self.ssm_group.deinit();
+        if (self.kv_offload) |rt| {
+            self.kv_offload = null;
+            rt.destroy();
+        }
     }
 };
 

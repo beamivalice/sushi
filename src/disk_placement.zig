@@ -105,6 +105,27 @@ pub fn volumeSpaceNear(path: []const u8) ?VolumeSpace {
     }
 }
 
+/// Effective live SSD KV-offload directory: `override_dir` (`--kv-offload-dir` or `server.kv_offload_dir`)
+/// when set, else `kv_offload` under SUSHI_PREFIX_CACHE_DIR or `$HOME/.cache/sushi`. Single source of truth
+/// shared by all offload runtimes, load preflight, `memory-bill`, `/v1/settings`, and `/v1/models/load-preview`.
+pub fn kvOffloadDir(override_dir: ?[]const u8, buf: *[std.fs.max_path_bytes]u8) []const u8 {
+    if (override_dir) |d| if (d.len > 0 and d.len <= buf.len) {
+        if (d.ptr != buf.ptr) @memcpy(buf[0..d.len], d);
+        return buf[0..d.len];
+    };
+    if (std.c.getenv("SUSHI_PREFIX_CACHE_DIR")) |root_z| {
+        const root = std.mem.span(root_z);
+        if (std.fs.path.isAbsolute(root)) {
+            if (std.fmt.bufPrint(buf, "{s}/kv_offload", .{root})) |p| return p else |_| {}
+        }
+    }
+    if (std.c.getenv("HOME")) |home_z| {
+        const home = std.mem.span(home_z);
+        if (std.fmt.bufPrint(buf, "{s}/.cache/sushi/kv_offload", .{home})) |p| return p else |_| {}
+    }
+    return "/tmp/sushi-kv-offload";
+}
+
 /// macOS `struct statfs`, leading fields only; the rest is slack. std has no binding for it.
 const DarwinStatfs = extern struct {
     f_bsize: u32,
@@ -1327,4 +1348,20 @@ test "H-05: legacy genuine sushi cache root upgrades with sentinel while mixed f
         try testing.expect(tmp.dir.statFile(io, "0123456789abcdef/e1/meta.json", .{}) catch null != null);
         try testing.expect(tmp.dir.statFile(io, "documents/e1/keep.txt", .{}) catch null != null);
     }
+}
+
+pub fn kvOffloadInitError(dir: []const u8, err: anyerror) anyerror {
+    switch (err) {
+        error.DirInvalid, error.SymlinkRejected, error.NameTooLong => {
+            log.err("[kv-offload] invalid directory {s} ({s})\n", .{ dir, @errorName(err) });
+            return error.KvOffloadDirInvalid;
+        },
+        else => return err,
+    }
+}
+
+test "kv offload directory errors preserve unrelated failures" {
+    try std.testing.expectEqual(error.KvOffloadDirInvalid, kvOffloadInitError("/tmp", error.DirInvalid));
+    try std.testing.expectEqual(error.KvOffloadDirInvalid, kvOffloadInitError("/tmp", error.SymlinkRejected));
+    try std.testing.expectEqual(error.OutOfMemory, kvOffloadInitError("/tmp", error.OutOfMemory));
 }

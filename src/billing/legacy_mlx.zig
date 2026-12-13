@@ -1423,8 +1423,14 @@ pub fn warmNeedBytes(config: *const model_mod.ModelConfig) u64 {
 /// the requested context's admission bill (the warmup ends before any request allocates).
 pub fn loadRequirementBytes(config: *const model_mod.ModelConfig, weights_bytes: u64, mtp_on: bool, context_bill: u64) u64 {
     const held = weights_bytes;
-    if (config.expert_streaming) return bills_policy.streamedLoadRequirementBytes(held, config.expert_cache_bytes, bills_policy.loadStagingBytes(config, config.expert_fill_peak_bytes, config.expert_workspace_bytes), config.expert_bounce_bytes, warmNeedBytes(config));
+    if (config.expert_streaming) return bills_policy.streamedLoadRequirementBytes(
+        held,
+        config.expert_cache_bytes,
+        bills_policy.loadStagingBytes(config, config.expert_fill_peak_bytes, config.expert_workspace_bytes),
+        config.expert_bounce_bytes,
+        warmNeedBytes(config) +| config.kv_offload_slab_bytes,
+    );
     // A load on Sushi Cooler runs its served warm once the load's own transient is gone.
-    const warm = if (cooler_side.onEngine(config)) warmNeedBytes(config) else 0;
+    const warm = if (cooler_side.onEngine(config)) warmNeedBytes(config) +| config.kv_offload_slab_bytes else 0;
     return held +| @max(@max(bills_policy.loadWarmupBytes(config, mtp_on), context_bill), warm);
 }

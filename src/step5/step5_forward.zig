@@ -22,6 +22,7 @@ const step5_index = @import("step5_index.zig");
 const step5_attn = @import("step5_attn.zig");
 const step5_kv = @import("step5_kv.zig");
 const step5_store = @import("step5_store.zig");
+const step5_offload = @import("step5_offload.zig");
 const step5_stq = @import("step5_stq.zig");
 const step5_expert_mv = @import("step5_expert_mv.zig");
 const Arr = api.Arr;
@@ -435,6 +436,448 @@ pub fn forwardHeadWith(
 
 // ── Attention & DSA ──────────────────────────────────────────────────────────────────────────────
 
+const QkvTriplet = struct { q: Arr, k: Arr, v: Arr };
+
+fn computeQkvRope(
+    o: *Ops,
+    gpa: std.mem.Allocator,
+    cfg: *const step5_config.Config,
+    layer: *const Layer,
+    normed: Arr,
+    pos: usize,
+    use_gpu: bool,
+) !QkvTriplet {
+    const sh = api.getShape(normed);
+    const t: usize = @intCast(sh[0]);
+    const hq: usize = cfg.num_attention_heads;
+    const g: usize = cfg.num_attention_groups;
+    const d: usize = cfg.head_dim;
+    const rot_span: usize = cfg.rotarySpan(layer.idx);
+    const half: usize = rot_span / 2;
+    const eps = cfg.rms_norm_eps;
+    const attn = layer.attn;
+
+    if (use_gpu) {
+        if (attn.qkv) |qkv_w| {
+            const qkv = try linearBf16(o, normed, .{ .w = qkv_w });
+            const res = try step5_rope.qknormRope(
+                o.s,
+                try o.contiguous(qkv),
+                attn.q_norm,
+                attn.k_norm,
+                layer.attn_inv_freq,
+                ci(pos),
+                ci(hq),
+                ci(g),
+                ci(d),
+                ci(half),
+                eps,
+            );
+            return .{
+                .q = try o.own(res.q),
+                .k = try o.own(res.k),
+                .v = try o.own(res.v),
+            };
+        }
+        const q_raw = try linearBf16(o, normed, attn.q);
+        var k_raw: Arr = undefined;
+        var v_raw: Arr = undefined;
+        if (attn.kv_packed) |kv_w| {
+            const kv_dim: c_int = ci(g * d);
+            const kv_raw = try linearBf16(o, normed, .{ .w = kv_w });
+            k_raw = try o.slice(kv_raw, 1, 0, kv_dim);
+            v_raw = try o.contiguous(try o.slice(kv_raw, 1, kv_dim, 2 * kv_dim));
+        } else {
+            k_raw = try linearBf16(o, normed, attn.k);
+            v_raw = try linearBf16(o, normed, attn.v);
+        }
+        const pv = [_]c_int{ci(pos)};
+        return .{
+            .q = try o.own(try step5_rope.headNormRope(o.s, try o.contiguous(q_raw), attn.q_norm, layer.attn_inv_freq, &pv, false, ci(hq), ci(d), ci(half), eps)),
+            .k = try o.own(try step5_rope.headNormRope(o.s, try o.contiguous(k_raw), attn.k_norm, layer.attn_inv_freq, &pv, false, ci(g), ci(d), ci(half), eps)),
+            .v = try o.reshape(v_raw, &.{ ci(t), ci(g), ci(d) }),
+        };
+    }
+
+    var q_2d: Arr = undefined;
+    var k_2d: Arr = undefined;
+    var v_2d: Arr = undefined;
+    if (attn.qkv) |qkv_w| {
+        const q_dim: c_int = ci(hq * d);
+        const kv_dim: c_int = ci(g * d);
+        const qkv = try linearBf16(o, normed, .{ .w = qkv_w });
+        q_2d = try o.contiguous(try o.slice(qkv, 1, 0, q_dim));
+        k_2d = try o.contiguous(try o.slice(qkv, 1, q_dim, q_dim + kv_dim));
+        v_2d = try o.contiguous(try o.slice(qkv, 1, q_dim + kv_dim, q_dim + 2 * kv_dim));
+    } else if (attn.kv_packed) |kv_w| {
+        const kv_dim: c_int = ci(g * d);
+        q_2d = try linearBf16(o, normed, attn.q);
+        const kv_raw = try linearBf16(o, normed, .{ .w = kv_w });
+        k_2d = try o.contiguous(try o.slice(kv_raw, 1, 0, kv_dim));
+        v_2d = try o.contiguous(try o.slice(kv_raw, 1, kv_dim, 2 * kv_dim));
+    } else {
+        q_2d = try linearBf16(o, normed, attn.q);
+        k_2d = try linearBf16(o, normed, attn.k);
+        v_2d = try linearBf16(o, normed, attn.v);
+    }
+    const q_raw = try o.reshape(q_2d, &.{ ci(t), ci(hq), ci(d) });
+    const k_raw = try o.reshape(k_2d, &.{ ci(t), ci(g), ci(d) });
+    const v_raw = try o.reshape(v_2d, &.{ ci(t), ci(g), ci(d) });
+    const qn = try rmsNorm3dRef(o, q_raw, attn.q_norm, eps);
+    const kn = try rmsNorm3dRef(o, k_raw, attn.k_norm, eps);
+    return .{
+        .q = try neoxRopeRef(o, gpa, qn, layer.attn_inv_freq, pos, rot_span),
+        .k = try neoxRopeRef(o, gpa, kn, layer.attn_inv_freq, pos, rot_span),
+        .v = v_raw,
+    };
+}
+
+fn computeQkvRopeJoined(
+    o: *Ops,
+    gpa: std.mem.Allocator,
+    cfg: *const step5_config.Config,
+    layer: *const Layer,
+    normed: Arr,
+    positions: []const c_int,
+    use_gpu: bool,
+) !QkvTriplet {
+    const max_rows: usize = @intCast(exl3.project_rows.NAX_ROWS_MAX);
+    const total_rows = positions.len;
+    const hq: usize = cfg.num_attention_heads;
+    const g: usize = cfg.num_attention_groups;
+    const d: usize = cfg.head_dim;
+    const rot_span: usize = cfg.rotarySpan(layer.idx);
+    const half: usize = rot_span / 2;
+    const eps = cfg.rms_norm_eps;
+    const attn = layer.attn;
+
+    if (use_gpu) {
+        if (attn.qkv) |qkv_w| {
+            const qkv = try linearBf16(o, normed, .{ .w = qkv_w });
+            const res = try step5_rope.qknormRopePerRow(
+                o.s,
+                try o.contiguous(qkv),
+                attn.q_norm,
+                attn.k_norm,
+                layer.attn_inv_freq,
+                positions,
+                ci(hq),
+                ci(g),
+                ci(d),
+                ci(half),
+                eps,
+            );
+            return .{
+                .q = try o.own(res.q),
+                .k = try o.own(res.k),
+                .v = try o.own(res.v),
+            };
+        }
+        const q_raw = try linearBf16(o, normed, attn.q);
+        var k_raw: Arr = undefined;
+        var v_raw: Arr = undefined;
+        if (attn.kv_packed) |kv_w| {
+            const kv_dim: c_int = ci(g * d);
+            const kv_raw = try linearBf16(o, normed, .{ .w = kv_w });
+            k_raw = try o.slice(kv_raw, 1, 0, kv_dim);
+            v_raw = try o.contiguous(try o.slice(kv_raw, 1, kv_dim, 2 * kv_dim));
+        } else {
+            k_raw = try linearBf16(o, normed, attn.k);
+            v_raw = try linearBf16(o, normed, attn.v);
+        }
+        return .{
+            .q = try o.own(try step5_rope.headNormRope(o.s, try o.contiguous(q_raw), attn.q_norm, layer.attn_inv_freq, positions, true, ci(hq), ci(d), ci(half), eps)),
+            .k = try o.own(try step5_rope.headNormRope(o.s, try o.contiguous(k_raw), attn.k_norm, layer.attn_inv_freq, positions, true, ci(g), ci(d), ci(half), eps)),
+            .v = try o.reshape(v_raw, &.{ ci(total_rows), ci(g), ci(d) }),
+        };
+    }
+
+    var q_2d: Arr = undefined;
+    var k_2d: Arr = undefined;
+    var v_2d: Arr = undefined;
+    if (attn.qkv) |qkv_w| {
+        const q_dim: c_int = ci(hq * d);
+        const kv_dim: c_int = ci(g * d);
+        const qkv = try linearBf16(o, normed, .{ .w = qkv_w });
+        q_2d = try o.contiguous(try o.slice(qkv, 1, 0, q_dim));
+        k_2d = try o.contiguous(try o.slice(qkv, 1, q_dim, q_dim + kv_dim));
+        v_2d = try o.contiguous(try o.slice(qkv, 1, q_dim + kv_dim, q_dim + 2 * kv_dim));
+    } else if (attn.kv_packed) |kv_w| {
+        const kv_dim: c_int = ci(g * d);
+        q_2d = try linearBf16(o, normed, attn.q);
+        const kv_raw = try linearBf16(o, normed, .{ .w = kv_w });
+        k_2d = try o.contiguous(try o.slice(kv_raw, 1, 0, kv_dim));
+        v_2d = try o.contiguous(try o.slice(kv_raw, 1, kv_dim, 2 * kv_dim));
+    } else {
+        q_2d = try linearBf16(o, normed, attn.q);
+        k_2d = try linearBf16(o, normed, attn.k);
+        v_2d = try linearBf16(o, normed, attn.v);
+    }
+    const q_raw = try o.reshape(q_2d, &.{ ci(total_rows), ci(hq), ci(d) });
+    const k_raw = try o.reshape(k_2d, &.{ ci(total_rows), ci(g), ci(d) });
+    const v_raw = try o.reshape(v_2d, &.{ ci(total_rows), ci(g), ci(d) });
+    const qn = try rmsNorm3dRef(o, q_raw, attn.q_norm, eps);
+    const kn = try rmsNorm3dRef(o, k_raw, attn.k_norm, eps);
+    var q_parts: [max_rows]Arr = undefined;
+    var k_parts: [max_rows]Arr = undefined;
+    for (0..total_rows) |i| {
+        const ri: c_int = @intCast(i);
+        q_parts[i] = try neoxRopeRef(o, gpa, try o.slice(qn, 0, ri, ri + 1), layer.attn_inv_freq, @intCast(positions[i]), rot_span);
+        k_parts[i] = try neoxRopeRef(o, gpa, try o.slice(kn, 0, ri, ri + 1), layer.attn_inv_freq, @intCast(positions[i]), rot_span);
+    }
+    return .{
+        .q = if (total_rows == 1) q_parts[0] else try o.concat(q_parts[0..total_rows], 0),
+        .k = if (total_rows == 1) k_parts[0] else try o.concat(k_parts[0..total_rows], 0),
+        .v = v_raw,
+    };
+}
+
+fn dispatchSparseSlabAttn(
+    o: *Ops,
+    rt: *const step5_offload.Runtime,
+    q: Arr,
+    phys_packed: Arr,
+    counts: Arr,
+    n_kv: usize,
+    scale: f32,
+) !Arr {
+    if (rt.layout.isQuant()) {
+        return o.own(try step5_attn.sparseRegionsSlabQuant(
+            o.s,
+            try o.contiguous(q),
+            rt.slab_pool_arr,
+            phys_packed,
+            try o.contiguous(counts),
+            ci(n_kv),
+            ci(rt.n_slabs),
+            rt.layout,
+            scale,
+        ));
+    }
+    return o.own(try step5_attn.sparseRegionsSlab(
+        o.s,
+        try o.contiguous(q),
+        rt.slab_pool_arr,
+        phys_packed,
+        try o.contiguous(counts),
+        ci(n_kv),
+        ci(rt.n_slabs),
+        rt.layout,
+        scale,
+    ));
+}
+
+fn forwardSparseOffloadAttn(
+    o: *Ops,
+    gpa: std.mem.Allocator,
+    cfg: *const step5_config.Config,
+    layer: *const Layer,
+    normed: Arr,
+    dsa: *step5_store.DsaState,
+    pos: usize,
+    t: usize,
+    scale: f32,
+    use_gpu: bool,
+    dbg: ?*LayerDebug,
+) !Arr {
+    const off = &dsa.offload.?;
+    const rt = off.rt;
+    const attn = layer.attn;
+    const idx = attn.indexer orelse return error.Step5MissingIndexer;
+    const sc = cfg.sparse_config;
+    const g: usize = cfg.num_attention_groups;
+    const dp: usize = sc.proxy_dim;
+    const h_idx: usize = sc.num_heads;
+    const hpg_idx: usize = sc.headsPerGroup();
+    const rsize: usize = sc.region_block_size;
+    const topk: usize = sc.topk;
+    const idx_half: usize = if (sc.use_rope) sc.rope_dim / 2 else 0;
+    const idx_inv = layer.idx_inv_freq orelse return error.Step5MissingIndexer;
+    const eps = cfg.rms_norm_eps;
+
+    const est_comp = @max(dsa.completeRegions(), (dsa.pos + t) / rsize);
+    const span_cap = rt.cappedPrefillSpan(dsaScoreSpan(g, est_comp));
+    const can_overlap = use_gpu and dbg == null and t <= step5_offload.max_overlap_tokens and t <= span_cap;
+
+    if (can_overlap) {
+        // 1. Pre-allocate pinned tail slab(s) for `[pos .. pos + t)` BEFORE signaling CPU resolver.
+        const prep = try dsa.prepareTailSlabs(t, o.s);
+
+        // 2. Reordered ExactIndexer BEFORE QKV+RoPE (zero dependency on `k_new`; `appendIndex` precedes `scoreRegions`).
+        const iq_raw = try linearBf16(o, normed, idx.q);
+        const ik_raw = try linearBf16(o, normed, idx.k);
+        const iz = try linearBf16(o, normed, idx.z);
+        const pv = [_]c_int{ci(pos)};
+        const iq = try o.own(try step5_index.normRope(o.s, try o.contiguous(iq_raw), idx.q_norm, null, idx_inv, &pv, false, ci(h_idx), ci(dp), ci(idx_half), eps, 1.0, false));
+        const ik = try o.own(try step5_index.normRope(o.s, try o.contiguous(ik_raw), idx.k_norm_w, idx.k_norm_b, idx_inv, &pv, false, 1, ci(dp), ci(idx_half), eps, 0.0, true));
+        try dsa.appendIndex(ik, iz, o.s, true);
+
+        const n_comp = dsa.completeRegions();
+        const iw_bf = idx.w_bf16 orelse try o.cast(idx.w, .bfloat16);
+        const w_lin = try o.cast(try mmByRow(o, normed, try o.transpose(iw_bf, &.{ 1, 0 })), .float32);
+        const w_scale = try o.scalar(1.0 / @sqrt(@as(f32, @floatFromInt(hpg_idx))), .float32);
+        const weights = try o.contiguous(try o.binary(.mul, w_lin, w_scale));
+
+        const scores = if (n_comp > 0) blk: {
+            const sf = try dsa.readSummariesFp8(o);
+            break :blk try o.own(try step5_index.scoreRegions(
+                o.s,
+                try o.contiguous(iq),
+                try o.contiguous(sf),
+                weights,
+                &pv,
+                false,
+                ci(g),
+                ci(hpg_idx),
+                ci(dp),
+                ci(rsize),
+            ));
+        } else try o.zeros(&.{ ci(g * t), 1 }, .float32);
+        const sel = try step5_index.selectRegions(
+            o.s,
+            scores,
+            &pv,
+            false,
+            ci(t),
+            ci(g),
+            ci(rsize),
+            ci(n_comp),
+            ci(topk),
+        );
+        const packed_regions = try o.own(sel.packed_regions);
+        const counts = try o.own(sel.counts);
+
+        // 3. Emit `encodeExternalSignal(ev_gpu_step, seq)` — CPU listener resolves LRU + P0 pread-W16 in parallel.
+        const page_count: u32 = @intCast((pos + t + rsize - 1) / rsize);
+        var win = try rt.scheduleResolve(&.{.{
+            .req_slot = off.req_slot,
+            .sparse_layer = off.sparse_layer,
+            .rows = @intCast(t),
+            .page_count = page_count,
+            .tap_arr = packed_regions,
+            .counts_arr = counts,
+        }});
+        defer win.deinit();
+
+        // 4. Encoder 1 (overlapping CPU resolution): QKV + QK-Norm + RoPE + `appendKvSlab` into pinned tail slab(s).
+        const qkv = try computeQkvRope(o, gpa, cfg, layer, normed, pos, true);
+        try dsa.appendKvOffloadPrepared(qkv.k, qkv.v, o.s, prep, win.seq);
+
+        // 5. Dual-path wait (`ev_cpu_ready >= win.seq`): Metal 4 Split-CB / Metal 3 Two-Encoder Same-CB.
+        try rt.waitReady(&win);
+
+        // 6. Encoder 2: slab-gathered sparse attention with bit-exact logical `n_kv = dsa.pos`.
+        return dispatchSparseSlabAttn(o, rt, qkv.q, win.phys_arrs[0], counts, dsa.pos, scale);
+    }
+
+    // Wide prefill / debug path: QKV + chunked offload append -> Indexer -> spanned resolve + slab attention.
+    const qkv = try computeQkvRope(o, gpa, cfg, layer, normed, pos, use_gpu);
+    try dsa.appendKvOffloadChunked(qkv.k, qkv.v, o.s);
+
+    const iq_raw = try linearBf16(o, normed, idx.q);
+    const ik_raw = try linearBf16(o, normed, idx.k);
+    const iz = try linearBf16(o, normed, idx.z);
+    var iq: Arr = undefined;
+    var ik: Arr = undefined;
+    if (use_gpu) {
+        const pv = [_]c_int{ci(pos)};
+        iq = try o.own(try step5_index.normRope(o.s, try o.contiguous(iq_raw), idx.q_norm, null, idx_inv, &pv, false, ci(h_idx), ci(dp), ci(idx_half), eps, 1.0, false));
+        ik = try o.own(try step5_index.normRope(o.s, try o.contiguous(ik_raw), idx.k_norm_w, idx.k_norm_b, idx_inv, &pv, false, 1, ci(dp), ci(idx_half), eps, 0.0, true));
+    } else {
+        iq = try idxNormRopeRef(o, gpa, iq_raw, idx.q_norm, null, idx_inv, pos, h_idx, dp, idx_half, eps, 1.0, false);
+        ik = try idxNormRopeRef(o, gpa, ik_raw, idx.k_norm_w, idx.k_norm_b, idx_inv, pos, 1, dp, idx_half, eps, 0.0, true);
+    }
+    try dsa.appendIndex(ik, iz, o.s, use_gpu);
+
+    const n_comp = dsa.completeRegions();
+    if (dbg) |db| if (n_comp > 0) {
+        const sf = try dsa.readSummariesFp8(o);
+        db.summary_fp8 = try o.reshape(sf, &.{ ci(n_comp), 1, ci(dp) });
+    };
+    const iw_bf = idx.w_bf16 orelse try o.cast(idx.w, .bfloat16);
+    const w_lin = try o.cast(try mmByRow(o, normed, try o.transpose(iw_bf, &.{ 1, 0 })), .float32);
+    const w_scale = try o.scalar(1.0 / @sqrt(@as(f32, @floatFromInt(hpg_idx))), .float32);
+    const weights = try o.contiguous(try o.binary(.mul, w_lin, w_scale));
+
+    const span_max = rt.cappedPrefillSpan(dsaScoreSpan(g, n_comp));
+    const sf_opt: ?Arr = if (n_comp > 0) try o.contiguous(try dsa.readSummariesFp8(o)) else null;
+    const n_spans = (t + span_max - 1) / span_max;
+    const parts = try gpa.alloc(Arr, n_spans);
+    defer gpa.free(parts);
+
+    var q0: usize = 0;
+    var si: usize = 0;
+    while (q0 < t) : ({
+        q0 += span_max;
+        si += 1;
+    }) {
+        const q1 = @min(t, q0 + span_max);
+        const span = q1 - q0;
+        var so: Ops = .{ .s = o.s };
+        defer so.deinit();
+        const pv = [_]c_int{ci(pos + q0)};
+        const q_s = if (span == t) qkv.q else try so.slice(qkv.q, 0, ci(q0), ci(q1));
+        const iq_s = if (span == t) iq else try so.slice(iq, 0, ci(q0), ci(q1));
+        const w_s = if (span == t) weights else try so.slice(weights, 0, ci(q0), ci(q1));
+
+        var pr: Arr = undefined;
+        var cnt: Arr = undefined;
+        if (use_gpu) {
+            const scores = if (sf_opt) |sf|
+                try so.own(try step5_index.scoreRegions(
+                    so.s,
+                    try so.contiguous(iq_s),
+                    sf,
+                    try so.contiguous(w_s),
+                    &pv,
+                    false,
+                    ci(g),
+                    ci(hpg_idx),
+                    ci(dp),
+                    ci(rsize),
+                ))
+            else
+                try so.zeros(&.{ ci(g * span), 1 }, .float32);
+            const sel = try step5_index.selectRegions(
+                so.s,
+                scores,
+                &pv,
+                false,
+                ci(span),
+                ci(g),
+                ci(rsize),
+                ci(n_comp),
+                ci(topk),
+            );
+            pr = try so.own(sel.packed_regions);
+            cnt = try so.own(sel.counts);
+        } else {
+            const sel = try dsaSelectRef(&so, gpa, iq_s, sf_opt, w_s, pos + q0, span, g, hpg_idx, dp, rsize, n_comp, topk);
+            pr = sel.packed_regions;
+            cnt = sel.counts;
+        }
+        if (dbg) |db| if (n_spans == 1) {
+            db.topk_regions = try unpackLogicalRegions(o, gpa, pr, g, span, topk + 1);
+        };
+
+        const page_count: u32 = @intCast((pos + q1 + rsize - 1) / rsize);
+        var win = try rt.scheduleResolve(&.{.{
+            .req_slot = off.req_slot,
+            .sparse_layer = off.sparse_layer,
+            .rows = @intCast(span),
+            .page_count = page_count,
+            .tap_arr = pr,
+            .counts_arr = cnt,
+        }});
+        defer win.deinit();
+        try rt.waitReady(&win);
+
+        const part = try dispatchSparseSlabAttn(&so, rt, q_s, win.phys_arrs[0], cnt, dsa.pos, scale);
+        parts[si] = try o.own(try so.result(part));
+    }
+    return if (si == 1) parts[0] else o.concat(parts[0..si], 0);
+}
+
 pub fn forwardAttn(
     o: *Ops,
     gpa: std.mem.Allocator,
@@ -452,88 +895,23 @@ pub fn forwardAttn(
     const hq: usize = cfg.num_attention_heads;
     const g: usize = cfg.num_attention_groups;
     const d: usize = cfg.head_dim;
-    const rot_span: usize = cfg.rotarySpan(layer.idx);
-    const half: usize = rot_span / 2;
     const eps = cfg.rms_norm_eps;
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d)));
     const attn = layer.attn;
 
-    // 1. QKV projection + QK-Norm + BF16 barrier + NeoX partial RoPE -> BF16 `[T, H_q/G, D]`.
-    var q: Arr = undefined;
-    var k: Arr = undefined;
-    var v: Arr = undefined;
-    if (use_gpu) {
-        if (attn.qkv) |qkv_w| {
-            const qkv = try linearBf16(o, normed, .{ .w = qkv_w });
-            const res = try step5_rope.qknormRope(
-                o.s,
-                try o.contiguous(qkv),
-                attn.q_norm,
-                attn.k_norm,
-                layer.attn_inv_freq,
-                ci(pos),
-                ci(hq),
-                ci(g),
-                ci(d),
-                ci(half),
-                eps,
-            );
-            q = try o.own(res.q);
-            k = try o.own(res.k);
-            v = try o.own(res.v);
-        } else {
-            const q_raw = try linearBf16(o, normed, attn.q);
-            var k_raw: Arr = undefined;
-            var v_raw: Arr = undefined;
-            if (attn.kv_packed) |kv_w| {
-                const kv_dim: c_int = ci(g * d);
-                const kv_raw = try linearBf16(o, normed, .{ .w = kv_w });
-                k_raw = try o.slice(kv_raw, 1, 0, kv_dim);
-                v_raw = try o.contiguous(try o.slice(kv_raw, 1, kv_dim, 2 * kv_dim));
-            } else {
-                k_raw = try linearBf16(o, normed, attn.k);
-                v_raw = try linearBf16(o, normed, attn.v);
-            }
-            const pv = [_]c_int{ci(pos)};
-            q = try o.own(try step5_rope.headNormRope(o.s, try o.contiguous(q_raw), attn.q_norm, layer.attn_inv_freq, &pv, false, ci(hq), ci(d), ci(half), eps));
-            k = try o.own(try step5_rope.headNormRope(o.s, try o.contiguous(k_raw), attn.k_norm, layer.attn_inv_freq, &pv, false, ci(g), ci(d), ci(half), eps));
-            v = try o.reshape(v_raw, &.{ ci(t), ci(g), ci(d) });
-        }
-    } else {
-        var q_2d: Arr = undefined;
-        var k_2d: Arr = undefined;
-        var v_2d: Arr = undefined;
-        if (attn.qkv) |qkv_w| {
-            const q_dim: c_int = ci(hq * d);
-            const kv_dim: c_int = ci(g * d);
-            const qkv = try linearBf16(o, normed, .{ .w = qkv_w });
-            q_2d = try o.contiguous(try o.slice(qkv, 1, 0, q_dim));
-            k_2d = try o.contiguous(try o.slice(qkv, 1, q_dim, q_dim + kv_dim));
-            v_2d = try o.contiguous(try o.slice(qkv, 1, q_dim + kv_dim, q_dim + 2 * kv_dim));
-        } else if (attn.kv_packed) |kv_w| {
-            const kv_dim: c_int = ci(g * d);
-            q_2d = try linearBf16(o, normed, attn.q);
-            const kv_raw = try linearBf16(o, normed, .{ .w = kv_w });
-            k_2d = try o.contiguous(try o.slice(kv_raw, 1, 0, kv_dim));
-            v_2d = try o.contiguous(try o.slice(kv_raw, 1, kv_dim, 2 * kv_dim));
-        } else {
-            q_2d = try linearBf16(o, normed, attn.q);
-            k_2d = try linearBf16(o, normed, attn.k);
-            v_2d = try linearBf16(o, normed, attn.v);
-        }
-        const q_raw = try o.reshape(q_2d, &.{ ci(t), ci(hq), ci(d) });
-        const k_raw = try o.reshape(k_2d, &.{ ci(t), ci(g), ci(d) });
-        const v_raw = try o.reshape(v_2d, &.{ ci(t), ci(g), ci(d) });
-        const qn = try rmsNorm3dRef(o, q_raw, attn.q_norm, eps);
-        const kn = try rmsNorm3dRef(o, k_raw, attn.k_norm, eps);
-        q = try neoxRopeRef(o, gpa, qn, layer.attn_inv_freq, pos, rot_span);
-        k = try neoxRopeRef(o, gpa, kn, layer.attn_inv_freq, pos, rot_span);
-        v = v_raw;
-    }
-
-    // 2. Attention core (Sliding ring OR Full / DSA sparse).
     var attn_out_3d: Arr = undefined;
-    switch (state.*) {
+    // Fast-path sparse SSD KV-offload (strictly gated on `cfg.isSparseLayer` + `dsa.offload != null`).
+    if (state.* == .dsa and cfg.isSparseLayer(layer.idx) and state.dsa.offload != null) {
+        attn_out_3d = try forwardSparseOffloadAttn(o, gpa, cfg, layer, normed, &state.dsa, pos, t, scale, use_gpu, dbg);
+    } else {
+        // 1. QKV projection + QK-Norm + BF16 barrier + NeoX partial RoPE -> BF16 `[T, H_q/G, D]`.
+        const qkv = try computeQkvRope(o, gpa, cfg, layer, normed, pos, use_gpu);
+        const q = qkv.q;
+        const k = qkv.k;
+        const v = qkv.v;
+
+        // 2. Attention core (Sliding ring OR Full / DSA sparse).
+        switch (state.*) {
         .sliding => |*sl| {
             const window = cfg.sliding_window;
             if (t == 1) {
@@ -763,6 +1141,7 @@ pub fn forwardAttn(
                     try runSlidingAttn(o, gpa, q, kv_bf16.k, kv_bf16.v, ci(pos), 0, scale, use_gpu);
             }
         },
+        }
     }
 
     // 3. Pre-`o_proj` per-head sigmoid gate (`use_head_wise_attn_gate`).
@@ -821,265 +1200,343 @@ pub fn forwardAttnJoinedGroups(
     const hq: usize = cfg.num_attention_heads;
     const g: usize = cfg.num_attention_groups;
     const d: usize = cfg.head_dim;
-    const rot_span: usize = cfg.rotarySpan(layer.idx);
-    const half: usize = rot_span / 2;
     const eps = cfg.rms_norm_eps;
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d)));
     const window: usize = cfg.sliding_window;
     const attn = layer.attn;
 
-    // 1. Batched QKV projection + QK-Norm + per-row NeoX RoPE across all `total_rows` rows.
-    var q: Arr = undefined;
-    var k: Arr = undefined;
-    var v: Arr = undefined;
-    if (use_gpu) {
-        if (attn.qkv) |qkv_w| {
-            const qkv = try linearBf16(o, normed, .{ .w = qkv_w });
-            const res = try step5_rope.qknormRopePerRow(
-                o.s,
-                try o.contiguous(qkv),
-                attn.q_norm,
-                attn.k_norm,
-                layer.attn_inv_freq,
-                positions,
-                ci(hq),
-                ci(g),
-                ci(d),
-                ci(half),
-                eps,
-            );
-            q = try o.own(res.q);
-            k = try o.own(res.k);
-            v = try o.own(res.v);
-        } else {
-            const q_raw = try linearBf16(o, normed, attn.q);
-            var k_raw: Arr = undefined;
-            var v_raw: Arr = undefined;
-            if (attn.kv_packed) |kv_w| {
-                const kv_dim: c_int = ci(g * d);
-                const kv_raw = try linearBf16(o, normed, .{ .w = kv_w });
-                k_raw = try o.slice(kv_raw, 1, 0, kv_dim);
-                v_raw = try o.contiguous(try o.slice(kv_raw, 1, kv_dim, 2 * kv_dim));
-            } else {
-                k_raw = try linearBf16(o, normed, attn.k);
-                v_raw = try linearBf16(o, normed, attn.v);
+    // Detect homogeneous sparse SSD KV-offload batch across all joined requests.
+    var offload_rt: ?*step5_offload.Runtime = null;
+    var joined_offload = cfg.isSparseLayer(layer.idx) and use_gpu and n_reqs <= step5_offload.max_joined_reqs;
+    if (joined_offload) {
+        for (states, row_lens) |st, len_u16| {
+            if (len_u16 > step5_offload.max_overlap_tokens or st.* != .dsa) {
+                joined_offload = false;
+                break;
             }
-            q = try o.own(try step5_rope.headNormRope(o.s, try o.contiguous(q_raw), attn.q_norm, layer.attn_inv_freq, positions, true, ci(hq), ci(d), ci(half), eps));
-            k = try o.own(try step5_rope.headNormRope(o.s, try o.contiguous(k_raw), attn.k_norm, layer.attn_inv_freq, positions, true, ci(g), ci(d), ci(half), eps));
-            v = try o.reshape(v_raw, &.{ ci(total_rows), ci(g), ci(d) });
+            if (st.dsa.offload) |off| {
+                if (offload_rt == null) {
+                    offload_rt = off.rt;
+                } else if (offload_rt.? != off.rt) {
+                    joined_offload = false;
+                    break;
+                }
+            } else {
+                joined_offload = false;
+                break;
+            }
         }
-    } else {
-        var q_2d: Arr = undefined;
-        var k_2d: Arr = undefined;
-        var v_2d: Arr = undefined;
-        if (attn.qkv) |qkv_w| {
-            const q_dim: c_int = ci(hq * d);
-            const kv_dim: c_int = ci(g * d);
-            const qkv = try linearBf16(o, normed, .{ .w = qkv_w });
-            q_2d = try o.contiguous(try o.slice(qkv, 1, 0, q_dim));
-            k_2d = try o.contiguous(try o.slice(qkv, 1, q_dim, q_dim + kv_dim));
-            v_2d = try o.contiguous(try o.slice(qkv, 1, q_dim + kv_dim, q_dim + 2 * kv_dim));
-        } else if (attn.kv_packed) |kv_w| {
-            const kv_dim: c_int = ci(g * d);
-            q_2d = try linearBf16(o, normed, attn.q);
-            const kv_raw = try linearBf16(o, normed, .{ .w = kv_w });
-            k_2d = try o.contiguous(try o.slice(kv_raw, 1, 0, kv_dim));
-            v_2d = try o.contiguous(try o.slice(kv_raw, 1, kv_dim, 2 * kv_dim));
-        } else {
-            q_2d = try linearBf16(o, normed, attn.q);
-            k_2d = try linearBf16(o, normed, attn.k);
-            v_2d = try linearBf16(o, normed, attn.v);
+        if (joined_offload) {
+            const rt = offload_rt.?;
+            const need_elems: usize = g * total_rows * (cfg.sparse_config.topk + 1);
+            if (need_elems > rt.entries_per_window) joined_offload = false;
         }
-        const q_raw = try o.reshape(q_2d, &.{ ci(total_rows), ci(hq), ci(d) });
-        const k_raw = try o.reshape(k_2d, &.{ ci(total_rows), ci(g), ci(d) });
-        const v_raw = try o.reshape(v_2d, &.{ ci(total_rows), ci(g), ci(d) });
-        const qn = try rmsNorm3dRef(o, q_raw, attn.q_norm, eps);
-        const kn = try rmsNorm3dRef(o, k_raw, attn.k_norm, eps);
-        var q_parts: [max_rows]Arr = undefined;
-        var k_parts: [max_rows]Arr = undefined;
-        for (0..total_rows) |i| {
-            const ri: c_int = @intCast(i);
-            q_parts[i] = try neoxRopeRef(o, gpa, try o.slice(qn, 0, ri, ri + 1), layer.attn_inv_freq, @intCast(positions[i]), rot_span);
-            k_parts[i] = try neoxRopeRef(o, gpa, try o.slice(kn, 0, ri, ri + 1), layer.attn_inv_freq, @intCast(positions[i]), rot_span);
-        }
-        q = if (total_rows == 1) q_parts[0] else try o.concat(q_parts[0..total_rows], 0);
-        k = if (total_rows == 1) k_parts[0] else try o.concat(k_parts[0..total_rows], 0);
-        v = v_raw;
     }
 
-    // Hoist batched sparse indexer projections across all `total_rows` when this is a sparse layer.
-    var iq_all: ?Arr = null;
-    var ik_all: ?Arr = null;
-    var iz_all: ?Arr = null;
-    var iw_all: ?Arr = null;
-    if (cfg.isSparseLayer(layer.idx)) {
+    var attn_out_3d: Arr = undefined;
+    if (joined_offload) {
+        const rt = offload_rt.?;
         const idx = attn.indexer orelse return error.Step5MissingIndexer;
         const sc = cfg.sparse_config;
         const dp: usize = sc.proxy_dim;
         const h_idx: usize = sc.num_heads;
         const hpg_idx: usize = sc.headsPerGroup();
+        const rsize: usize = sc.region_block_size;
+        const topk: usize = sc.topk;
         const idx_half: usize = if (sc.use_rope) sc.rope_dim / 2 else 0;
         const idx_inv = layer.idx_inv_freq orelse return error.Step5MissingIndexer;
 
+        // Loop 1 (Indexer BEFORE QKV+RoPE): hoisted batched indexer projections + per-request tail prep & selection.
         const iq_raw = try linearBf16(o, normed, idx.q);
         const ik_raw = try linearBf16(o, normed, idx.k);
-        iz_all = try linearBf16(o, normed, idx.z);
-        if (use_gpu) {
-            iq_all = try o.own(try step5_index.normRope(o.s, try o.contiguous(iq_raw), idx.q_norm, null, idx_inv, positions, true, ci(h_idx), ci(dp), ci(idx_half), eps, 1.0, false));
-            ik_all = try o.own(try step5_index.normRope(o.s, try o.contiguous(ik_raw), idx.k_norm_w, idx.k_norm_b, idx_inv, positions, true, 1, ci(dp), ci(idx_half), eps, 0.0, true));
-        } else {
-            var iq_p: [max_rows]Arr = undefined;
-            var ik_p: [max_rows]Arr = undefined;
-            for (0..total_rows) |i| {
-                const ri: c_int = @intCast(i);
-                iq_p[i] = try idxNormRopeRef(o, gpa, try o.slice(iq_raw, 0, ri, ri + 1), idx.q_norm, null, idx_inv, @intCast(positions[i]), h_idx, dp, idx_half, eps, 1.0, false);
-                ik_p[i] = try idxNormRopeRef(o, gpa, try o.slice(ik_raw, 0, ri, ri + 1), idx.k_norm_w, idx.k_norm_b, idx_inv, @intCast(positions[i]), 1, dp, idx_half, eps, 0.0, true);
-            }
-            iq_all = if (total_rows == 1) iq_p[0] else try o.concat(iq_p[0..total_rows], 0);
-            ik_all = if (total_rows == 1) ik_p[0] else try o.concat(ik_p[0..total_rows], 0);
-        }
+        const iz_all = try linearBf16(o, normed, idx.z);
+        const iq_all = try o.own(try step5_index.normRope(o.s, try o.contiguous(iq_raw), idx.q_norm, null, idx_inv, positions, true, ci(h_idx), ci(dp), ci(idx_half), eps, 1.0, false));
+        const ik_all = try o.own(try step5_index.normRope(o.s, try o.contiguous(ik_raw), idx.k_norm_w, idx.k_norm_b, idx_inv, positions, true, 1, ci(dp), ci(idx_half), eps, 0.0, true));
         const iw_bf = idx.w_bf16 orelse try o.cast(idx.w, .bfloat16);
         const w_lin = try o.cast(try mmByRow(o, normed, try o.transpose(iw_bf, &.{ 1, 0 })), .float32);
         const w_scale = try o.scalar(1.0 / @sqrt(@as(f32, @floatFromInt(hpg_idx))), .float32);
-        iw_all = try o.contiguous(try o.binary(.mul, w_lin, w_scale));
-    }
+        const iw_all = try o.contiguous(try o.binary(.mul, w_lin, w_scale));
 
-    // 2. Per-request KV append and attention core (`t_i = row_lens[i]` rows per request).
-    var row_outs: [max_rows]Arr = undefined;
-    var r0: usize = 0;
-    for (states, row_lens, 0..) |st, len_u16, i| {
-        const t_i: usize = len_u16;
-        const r1: usize = r0 + t_i;
-        const pos_i: c_int = positions[r0];
-        var ro: Ops = .{ .s = o.s };
-        defer ro.deinit();
-        const qi = try ro.slice(q, 0, ci(r0), ci(r1));
-        const ki = try ro.slice(k, 0, ci(r0), ci(r1));
-        const vi = try ro.slice(v, 0, ci(r0), ci(r1));
-        const out_i: Arr = switch (st.*) {
-            .sliding => |*sl| blk: {
-                if (t_i == 1) {
-                    try sl.append(ki, vi, ro.s);
-                    if (use_gpu) {
-                        if (sl.rawQuantKv()) |qkv_q| {
-                            if (step5_attn.appliesQuant(ro.s, qi, qkv_q)) {
-                                const wrapped = sl.pos > window and (sl.pos % window) != 0;
-                                const start_slot: c_int = if (wrapped) ci(sl.oldestSlot()) else 0;
-                                const ring_len: c_int = if (wrapped) ci(window) else 0;
-                                break :blk try ro.own(try step5_attn.slidingRangeQuant(ro.s, try ro.contiguous(qi), qkv_q, 0, -1, start_slot, ring_len, scale));
+        var preps: [step5_offload.max_joined_reqs]step5_store.PreparedTails = undefined;
+        var resolve_reqs: [step5_offload.max_joined_reqs]step5_offload.ResolveReq = undefined;
+        var count_arrs: [step5_offload.max_joined_reqs]Arr = undefined;
+
+        var r0: usize = 0;
+        for (states, row_lens, 0..) |st, len_u16, i| {
+            const dsa = &st.dsa;
+            const off = &dsa.offload.?;
+            const t_i: usize = len_u16;
+            const r1: usize = r0 + t_i;
+            const pos_i: c_int = positions[r0];
+
+            // Pre-allocate pinned tail slabs BEFORE `encodeExternalSignal(ev_gpu_step)`.
+            preps[i] = try dsa.prepareTailSlabs(t_i, o.s);
+
+            const iq_i = try o.slice(iq_all, 0, ci(r0), ci(r1));
+            const ik_i = try o.slice(ik_all, 0, ci(r0), ci(r1));
+            const iz_i = try o.slice(iz_all, 0, ci(r0), ci(r1));
+            const iw_i = try o.slice(iw_all, 0, ci(r0), ci(r1));
+            try dsa.appendIndex(ik_i, iz_i, o.s, true);
+
+            const n_comp = dsa.completeRegions();
+            const pv = [_]c_int{pos_i};
+            const scores = if (n_comp > 0) sc_blk: {
+                const sf = try dsa.readSummariesFp8(o);
+                break :sc_blk try o.own(try step5_index.scoreRegions(
+                    o.s,
+                    try o.contiguous(iq_i),
+                    try o.contiguous(sf),
+                    try o.contiguous(iw_i),
+                    &pv,
+                    false,
+                    ci(g),
+                    ci(hpg_idx),
+                    ci(dp),
+                    ci(rsize),
+                ));
+            } else try o.zeros(&.{ ci(g * t_i), 1 }, .float32);
+            const sel = try step5_index.selectRegions(
+                o.s,
+                scores,
+                &pv,
+                false,
+                ci(t_i),
+                ci(g),
+                ci(rsize),
+                ci(n_comp),
+                ci(topk),
+            );
+            const packed_i = try o.own(sel.packed_regions);
+            const counts_i = try o.own(sel.counts);
+            count_arrs[i] = counts_i;
+            resolve_reqs[i] = .{
+                .req_slot = off.req_slot,
+                .sparse_layer = off.sparse_layer,
+                .rows = @intCast(t_i),
+                .page_count = @intCast((@as(usize, @intCast(pos_i)) + t_i + rsize - 1) / rsize),
+                .tap_arr = packed_i,
+                .counts_arr = counts_i,
+            };
+            r0 = r1;
+        }
+
+        // ONE `encodeExternalSignal(ev_gpu_step)` for all joined requests.
+        var win = try rt.scheduleResolve(resolve_reqs[0..n_reqs]);
+        defer win.deinit();
+
+        // Encoder 1 (overlapping CPU resolution of all `n_reqs` requests): batched QKV + RoPE + per-request `appendKvSlab`.
+        const qkv = try computeQkvRopeJoined(o, gpa, cfg, layer, normed, positions, true);
+        r0 = 0;
+        for (states, row_lens, 0..) |st, len_u16, i| {
+            const dsa = &st.dsa;
+            const t_i: usize = len_u16;
+            const r1: usize = r0 + t_i;
+            const ki = try o.slice(qkv.k, 0, ci(r0), ci(r1));
+            const vi = try o.slice(qkv.v, 0, ci(r0), ci(r1));
+            try dsa.appendKvOffloadPrepared(ki, vi, o.s, preps[i], win.seq);
+            r0 = r1;
+        }
+
+        // ONE dual-path `flushEncoderAndWaitEvent(ev_cpu_ready)` for all joined requests.
+        try rt.waitReady(&win);
+
+        // Loop 2 (Encoder 2): per-request slab-gathered sparse attention.
+        var row_outs: [step5_offload.max_joined_reqs]Arr = undefined;
+        r0 = 0;
+        for (states, row_lens, 0..) |st, len_u16, i| {
+            const dsa = &st.dsa;
+            const t_i: usize = len_u16;
+            const r1: usize = r0 + t_i;
+            const qi = try o.slice(qkv.q, 0, ci(r0), ci(r1));
+            row_outs[i] = try dispatchSparseSlabAttn(o, rt, qi, win.phys_arrs[i], count_arrs[i], dsa.pos, scale);
+            r0 = r1;
+        }
+        attn_out_3d = if (n_reqs == 1) row_outs[0] else try o.concat(row_outs[0..n_reqs], 0);
+    } else {
+        // 1. Batched QKV projection + QK-Norm + per-row NeoX RoPE across all `total_rows` rows.
+        const qkv = try computeQkvRopeJoined(o, gpa, cfg, layer, normed, positions, use_gpu);
+        const q = qkv.q;
+        const k = qkv.k;
+        const v = qkv.v;
+
+        // Hoist batched sparse indexer projections across all `total_rows` when this is a sparse layer.
+        var iq_all: ?Arr = null;
+        var ik_all: ?Arr = null;
+        var iz_all: ?Arr = null;
+        var iw_all: ?Arr = null;
+        if (cfg.isSparseLayer(layer.idx)) {
+            const idx = attn.indexer orelse return error.Step5MissingIndexer;
+            const sc = cfg.sparse_config;
+            const dp: usize = sc.proxy_dim;
+            const h_idx: usize = sc.num_heads;
+            const hpg_idx: usize = sc.headsPerGroup();
+            const idx_half: usize = if (sc.use_rope) sc.rope_dim / 2 else 0;
+            const idx_inv = layer.idx_inv_freq orelse return error.Step5MissingIndexer;
+
+            const iq_raw = try linearBf16(o, normed, idx.q);
+            const ik_raw = try linearBf16(o, normed, idx.k);
+            iz_all = try linearBf16(o, normed, idx.z);
+            if (use_gpu) {
+                iq_all = try o.own(try step5_index.normRope(o.s, try o.contiguous(iq_raw), idx.q_norm, null, idx_inv, positions, true, ci(h_idx), ci(dp), ci(idx_half), eps, 1.0, false));
+                ik_all = try o.own(try step5_index.normRope(o.s, try o.contiguous(ik_raw), idx.k_norm_w, idx.k_norm_b, idx_inv, positions, true, 1, ci(dp), ci(idx_half), eps, 0.0, true));
+            } else {
+                var iq_p: [max_rows]Arr = undefined;
+                var ik_p: [max_rows]Arr = undefined;
+                for (0..total_rows) |i| {
+                    const ri: c_int = @intCast(i);
+                    iq_p[i] = try idxNormRopeRef(o, gpa, try o.slice(iq_raw, 0, ri, ri + 1), idx.q_norm, null, idx_inv, @intCast(positions[i]), h_idx, dp, idx_half, eps, 1.0, false);
+                    ik_p[i] = try idxNormRopeRef(o, gpa, try o.slice(ik_raw, 0, ri, ri + 1), idx.k_norm_w, idx.k_norm_b, idx_inv, @intCast(positions[i]), 1, dp, idx_half, eps, 0.0, true);
+                }
+                iq_all = if (total_rows == 1) iq_p[0] else try o.concat(iq_p[0..total_rows], 0);
+                ik_all = if (total_rows == 1) ik_p[0] else try o.concat(ik_p[0..total_rows], 0);
+            }
+            const iw_bf = idx.w_bf16 orelse try o.cast(idx.w, .bfloat16);
+            const w_lin = try o.cast(try mmByRow(o, normed, try o.transpose(iw_bf, &.{ 1, 0 })), .float32);
+            const w_scale = try o.scalar(1.0 / @sqrt(@as(f32, @floatFromInt(hpg_idx))), .float32);
+            iw_all = try o.contiguous(try o.binary(.mul, w_lin, w_scale));
+        }
+
+        // 2. Per-request KV append and attention core (`t_i = row_lens[i]` rows per request).
+        var row_outs: [max_rows]Arr = undefined;
+        var r0: usize = 0;
+        for (states, row_lens, 0..) |st, len_u16, i| {
+            const t_i: usize = len_u16;
+            const r1: usize = r0 + t_i;
+            const pos_i: c_int = positions[r0];
+            var ro: Ops = .{ .s = o.s };
+            defer ro.deinit();
+            const qi = try ro.slice(q, 0, ci(r0), ci(r1));
+            const ki = try ro.slice(k, 0, ci(r0), ci(r1));
+            const vi = try ro.slice(v, 0, ci(r0), ci(r1));
+            const out_i: Arr = switch (st.*) {
+                .sliding => |*sl| blk: {
+                    if (t_i == 1) {
+                        try sl.append(ki, vi, ro.s);
+                        if (use_gpu) {
+                            if (sl.rawQuantKv()) |qkv_q| {
+                                if (step5_attn.appliesQuant(ro.s, qi, qkv_q)) {
+                                    const wrapped = sl.pos > window and (sl.pos % window) != 0;
+                                    const start_slot: c_int = if (wrapped) ci(sl.oldestSlot()) else 0;
+                                    const ring_len: c_int = if (wrapped) ci(window) else 0;
+                                    break :blk try ro.own(try step5_attn.slidingRangeQuant(ro.s, try ro.contiguous(qi), qkv_q, 0, -1, start_slot, ring_len, scale));
+                                }
                             }
                         }
+                        const kv = try sl.readBf16(&ro, true);
+                        break :blk try runSlidingAttn(&ro, gpa, qi, kv.k, kv.v, 0, -1, scale, use_gpu);
+                    } else if (sl.pos > 0 and sl.pos + t_i <= window and use_gpu and sl.kv_cfg.isQuant() and
+                        step5_attn.quantParamsSupported(ro.s, qi, sl.hkv, sl.head_dim, sl.kv_cfg.bits, sl.kv_cfg.group_size))
+                    {
+                        const prev_pos = sl.pos;
+                        try sl.append(ki, vi, ro.s);
+                        const qkv_q = sl.rawQuantKv().?;
+                        break :blk try ro.own(try step5_attn.slidingRangeQuant(ro.s, try ro.contiguous(qi), qkv_q, ci(prev_pos), ci(window), 0, 0, scale));
+                    } else {
+                        const cur_kv = try roundTripQuantKv(&ro, ki, vi, sl);
+                        var k_all = cur_kv.k;
+                        var v_all = cur_kv.v;
+                        var p0: usize = 0;
+                        if (sl.pos > 0) {
+                            var po: Ops = .{ .s = ro.s };
+                            defer po.deinit();
+                            const prior = try sl.readBf16(&po, true);
+                            const live = sl.liveLen();
+                            const keep = @min(live, window - 1);
+                            const drop = live - keep;
+                            const pk = if (drop > 0) try po.slice(prior.k, 0, ci(drop), ci(live)) else prior.k;
+                            const pv = if (drop > 0) try po.slice(prior.v, 0, ci(drop), ci(live)) else prior.v;
+                            k_all = try ro.own(try po.result(try po.concat(&.{ pk, cur_kv.k }, 0)));
+                            v_all = try ro.own(try po.result(try po.concat(&.{ pv, cur_kv.v }, 0)));
+                            p0 = keep;
+                        }
+                        const attn_r = try runSlidingAttn(&ro, gpa, qi, k_all, v_all, ci(p0), ci(window), scale, use_gpu);
+                        try sl.append(ki, vi, ro.s);
+                        break :blk attn_r;
                     }
-                    const kv = try sl.readBf16(&ro, true);
-                    break :blk try runSlidingAttn(&ro, gpa, qi, kv.k, kv.v, 0, -1, scale, use_gpu);
-                } else if (sl.pos > 0 and sl.pos + t_i <= window and use_gpu and sl.kv_cfg.isQuant() and
-                    step5_attn.quantParamsSupported(ro.s, qi, sl.hkv, sl.head_dim, sl.kv_cfg.bits, sl.kv_cfg.group_size))
-                {
-                    const prev_pos = sl.pos;
-                    try sl.append(ki, vi, ro.s);
-                    const qkv_q = sl.rawQuantKv().?;
-                    break :blk try ro.own(try step5_attn.slidingRangeQuant(ro.s, try ro.contiguous(qi), qkv_q, ci(prev_pos), ci(window), 0, 0, scale));
-                } else {
-                    const cur_kv = try roundTripQuantKv(&ro, ki, vi, sl);
-                    var k_all = cur_kv.k;
-                    var v_all = cur_kv.v;
-                    var p0: usize = 0;
-                    if (sl.pos > 0) {
-                        var po: Ops = .{ .s = ro.s };
-                        defer po.deinit();
-                        const prior = try sl.readBf16(&po, true);
-                        const live = sl.liveLen();
-                        const keep = @min(live, window - 1);
-                        const drop = live - keep;
-                        const pk = if (drop > 0) try po.slice(prior.k, 0, ci(drop), ci(live)) else prior.k;
-                        const pv = if (drop > 0) try po.slice(prior.v, 0, ci(drop), ci(live)) else prior.v;
-                        k_all = try ro.own(try po.result(try po.concat(&.{ pk, cur_kv.k }, 0)));
-                        v_all = try ro.own(try po.result(try po.concat(&.{ pv, cur_kv.v }, 0)));
-                        p0 = keep;
+                },
+                .dsa => |*dsa| blk: {
+                    if (cfg.isSparseLayer(layer.idx) and dsa.offload != null) {
+                        const ni = try ro.slice(normed, 0, ci(r0), ci(r1));
+                        break :blk try forwardSparseOffloadAttn(&ro, gpa, cfg, layer, ni, dsa, @intCast(pos_i), t_i, scale, use_gpu, null);
                     }
-                    const attn_r = try runSlidingAttn(&ro, gpa, qi, k_all, v_all, ci(p0), ci(window), scale, use_gpu);
-                    try sl.append(ki, vi, ro.s);
-                    break :blk attn_r;
-                }
-            },
-            .dsa => |*dsa| blk: {
-                try dsa.appendKv(ki, vi, ro.s);
-                const dsa_qkv = if (use_gpu) dsa.rawQuantKv() else null;
-                const use_quant_attn = if (dsa_qkv) |qkv_q| step5_attn.appliesQuant(ro.s, qi, qkv_q) else false;
-                const kv_bf16: step5_store.DsaState.KvPair = if (!use_quant_attn) try dsa.readAllKvBf16(&ro) else undefined;
-                if (cfg.isSparseLayer(layer.idx)) {
-                    const sc = cfg.sparse_config;
-                    const dp: usize = sc.proxy_dim;
-                    const hpg_idx: usize = sc.headsPerGroup();
-                    const rsize: usize = sc.region_block_size;
-                    const topk: usize = sc.topk;
-                    const iq_i = try ro.slice(iq_all.?, 0, ci(r0), ci(r1));
-                    const ik_i = try ro.slice(ik_all.?, 0, ci(r0), ci(r1));
-                    const iz_i = try ro.slice(iz_all.?, 0, ci(r0), ci(r1));
-                    const iw_i = try ro.slice(iw_all.?, 0, ci(r0), ci(r1));
-                    try dsa.appendIndex(ik_i, iz_i, ro.s, use_gpu);
-                    const n_comp = dsa.completeRegions();
-                    var packed_regions: Arr = undefined;
-                    var counts: Arr = undefined;
-                    if (use_gpu) {
-                        const pv = [_]c_int{pos_i};
-                        const scores = if (n_comp > 0) sc_blk: {
-                            const sf = try dsa.readSummariesFp8(&ro);
-                            break :sc_blk try ro.own(try step5_index.scoreRegions(
+                    try dsa.appendKv(ki, vi, ro.s);
+                    const dsa_qkv = if (use_gpu) dsa.rawQuantKv() else null;
+                    const use_quant_attn = if (dsa_qkv) |qkv_q| step5_attn.appliesQuant(ro.s, qi, qkv_q) else false;
+                    const kv_bf16: step5_store.DsaState.KvPair = if (!use_quant_attn) try dsa.readAllKvBf16(&ro) else undefined;
+                    if (cfg.isSparseLayer(layer.idx)) {
+                        const sc = cfg.sparse_config;
+                        const dp: usize = sc.proxy_dim;
+                        const hpg_idx: usize = sc.headsPerGroup();
+                        const rsize: usize = sc.region_block_size;
+                        const topk: usize = sc.topk;
+                        const iq_i = try ro.slice(iq_all.?, 0, ci(r0), ci(r1));
+                        const ik_i = try ro.slice(ik_all.?, 0, ci(r0), ci(r1));
+                        const iz_i = try ro.slice(iz_all.?, 0, ci(r0), ci(r1));
+                        const iw_i = try ro.slice(iw_all.?, 0, ci(r0), ci(r1));
+                        try dsa.appendIndex(ik_i, iz_i, ro.s, use_gpu);
+                        const n_comp = dsa.completeRegions();
+                        var packed_regions: Arr = undefined;
+                        var counts: Arr = undefined;
+                        if (use_gpu) {
+                            const pv = [_]c_int{pos_i};
+                            const scores = if (n_comp > 0) sc_blk: {
+                                const sf = try dsa.readSummariesFp8(&ro);
+                                break :sc_blk try ro.own(try step5_index.scoreRegions(
+                                    ro.s,
+                                    try ro.contiguous(iq_i),
+                                    try ro.contiguous(sf),
+                                    try ro.contiguous(iw_i),
+                                    &pv,
+                                    false,
+                                    ci(g),
+                                    ci(hpg_idx),
+                                    ci(dp),
+                                    ci(rsize),
+                                ));
+                            } else try ro.zeros(&.{ ci(g * t_i), 1 }, .float32);
+                            const sel = try step5_index.selectRegions(
                                 ro.s,
-                                try ro.contiguous(iq_i),
-                                try ro.contiguous(sf),
-                                try ro.contiguous(iw_i),
+                                scores,
                                 &pv,
                                 false,
+                                ci(t_i),
                                 ci(g),
-                                ci(hpg_idx),
-                                ci(dp),
                                 ci(rsize),
-                            ));
-                        } else try ro.zeros(&.{ ci(g * t_i), 1 }, .float32);
-                        const sel = try step5_index.selectRegions(
-                            ro.s,
-                            scores,
-                            &pv,
-                            false,
-                            ci(t_i),
-                            ci(g),
-                            ci(rsize),
-                            ci(n_comp),
-                            ci(topk),
-                        );
-                        packed_regions = try ro.own(sel.packed_regions);
-                        counts = try ro.own(sel.counts);
+                                ci(n_comp),
+                                ci(topk),
+                            );
+                            packed_regions = try ro.own(sel.packed_regions);
+                            counts = try ro.own(sel.counts);
+                        } else {
+                            const sel = try dsaSelectRef(&ro, gpa, iq_i, if (n_comp > 0) try dsa.readSummariesFp8(&ro) else null, iw_i, @intCast(pos_i), t_i, g, hpg_idx, dp, rsize, n_comp, topk);
+                            packed_regions = sel.packed_regions;
+                            counts = sel.counts;
+                        }
+                        break :blk if (use_quant_attn)
+                            try ro.own(try step5_attn.sparseRegionsQuant(
+                                ro.s,
+                                try ro.contiguous(qi),
+                                dsa_qkv.?,
+                                try ro.contiguous(packed_regions),
+                                try ro.contiguous(counts),
+                                ci(rsize),
+                                scale,
+                            ))
+                        else
+                            try runSparseAttn(&ro, gpa, qi, kv_bf16.k, kv_bf16.v, packed_regions, counts, ci(rsize), scale, use_gpu);
                     } else {
-                        const sel = try dsaSelectRef(&ro, gpa, iq_i, if (n_comp > 0) try dsa.readSummariesFp8(&ro) else null, iw_i, @intCast(pos_i), t_i, g, hpg_idx, dp, rsize, n_comp, topk);
-                        packed_regions = sel.packed_regions;
-                        counts = sel.counts;
+                        break :blk if (use_quant_attn)
+                            try ro.own(try step5_attn.slidingRangeQuant(ro.s, try ro.contiguous(qi), dsa_qkv.?, pos_i, 0, 0, 0, scale))
+                        else
+                            try runSlidingAttn(&ro, gpa, qi, kv_bf16.k, kv_bf16.v, pos_i, 0, scale, use_gpu);
                     }
-                    break :blk if (use_quant_attn)
-                        try ro.own(try step5_attn.sparseRegionsQuant(
-                            ro.s,
-                            try ro.contiguous(qi),
-                            dsa_qkv.?,
-                            try ro.contiguous(packed_regions),
-                            try ro.contiguous(counts),
-                            ci(rsize),
-                            scale,
-                        ))
-                    else
-                        try runSparseAttn(&ro, gpa, qi, kv_bf16.k, kv_bf16.v, packed_regions, counts, ci(rsize), scale, use_gpu);
-                } else {
-                    break :blk if (use_quant_attn)
-                        try ro.own(try step5_attn.slidingRangeQuant(ro.s, try ro.contiguous(qi), dsa_qkv.?, pos_i, 0, 0, 0, scale))
-                    else
-                        try runSlidingAttn(&ro, gpa, qi, kv_bf16.k, kv_bf16.v, pos_i, 0, scale, use_gpu);
-                }
-            },
-        };
-        row_outs[i] = try o.own(try ro.result(out_i));
-        r0 = r1;
+                },
+            };
+            row_outs[i] = try o.own(try ro.result(out_i));
+            r0 = r1;
+        }
+        attn_out_3d = if (n_reqs == 1) row_outs[0] else try o.concat(row_outs[0..n_reqs], 0);
     }
-    const attn_out_3d = if (n_reqs == 1) row_outs[0] else try o.concat(row_outs[0..n_reqs], 0);
 
     // 3. Batched pre-`o_proj` per-head sigmoid gate + `o_proj`.
     var o_in: Arr = undefined;

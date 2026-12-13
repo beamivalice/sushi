@@ -244,6 +244,7 @@ const Qwen4LadderRig = struct {
     pub fn init(self: *Qwen4LadderRig) !void {
         try self.fx.init();
         self.n = 0;
+        errdefer self.deinit();
         const x = self.fx.xfm();
         const st = x.arch_state.qwen4.model.?;
         const emb_dim: c_int = @intCast(st.table.dim * st.hash.n_heads);
@@ -3909,18 +3910,21 @@ test "packed prefill: PackedGroup generation reset and mid-group row deinit unbl
 }
 
 test "qwen4AttnSlotBatchEligible and qwen4AttnSlotsCompatible: budget, seq_len, affine, mrope, and adaptive nsplit guards" {
-    try mlx.requireGpu();
-    var rig: Qwen4LadderRig = undefined;
-    try rig.init();
-    defer rig.deinit();
-    const xfm = rig.fx.xfm();
+    // Eligibility inspects the stream tag and handle presence without dispatching a kernel.
+    const was_eng = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was_eng;
+    var model: qwen4_mod.Qwen4State = undefined;
+    var trunk = test_support.testTrunk("qwen4_exp");
+    const xfm = &trunk;
+    xfm.s = mlx.engine.stream();
+    xfm.arch_state.qwen4.model = &model;
+    xfm.spec_capture_ssm = false;
     xfm.config.head_dim = 256;
     xfm.config.indexer_budget = 64;
     xfm.config.indexer_compress_ratio = 4;
-    const dummy_arr = try mlx.newData(&[_]f32{1e-6}, &[_]c_int{1}, .float32);
-    defer _ = mlx.mlx_array_free(dummy_arr);
+    const dummy_arr: mlx.mlx_array = .{ .ctx = @ptrCast(&model) };
     xfm.scalars.rms_eps_arr = dummy_arr;
-    defer xfm.scalars.rms_eps_arr = .{};
     var fa = std.mem.zeroInit(FullAttnWeights, .{
         .idx_qk_w = dummy_arr,
         .q_norm = dummy_arr,
@@ -3944,6 +3948,13 @@ test "qwen4AttnSlotBatchEligible and qwen4AttnSlotsCompatible: budget, seq_len, 
     // Budget boundary & seq_len bounds (0, 1, 15, 16).
     try testing.expect(qwen4_attn.qwen4AttnSlotBatchEligible(xfm, &ctx_ok, &fa, 1));
     try testing.expect(qwen4_attn.qwen4AttnSlotBatchEligible(xfm, &ctx_ok, &fa, 15));
+    {
+        const rt = try testing.allocator.create(@import("qwen4_offload.zig").Runtime);
+        defer testing.allocator.destroy(rt);
+        xfm.arch_state.qwen4.kv_offload = rt;
+        defer xfm.arch_state.qwen4.kv_offload = null;
+        try testing.expect(!qwen4_attn.qwen4AttnSlotBatchEligible(xfm, &ctx_ok, &fa, 1));
+    }
     try testing.expect(!qwen4_attn.qwen4AttnSlotBatchEligible(xfm, &ctx_ok, &fa, 0));
     try testing.expect(!qwen4_attn.qwen4AttnSlotBatchEligible(xfm, &ctx_ok, &fa, 16));
     try testing.expect(qwen4_attn.qwen4AttnSlotBatchEligible(xfm, &ctx_low, &fa, 1));

@@ -67,7 +67,10 @@ pub const State = struct {
             self.drafter = null;
         }
         if (self.model) |m| {
+            // Both failed loads and normal unloads detach every DSA layer before freeing its runtime.
+            const rt = @import("step5_offload.zig").unregisterForModel(m);
             m.deinit();
+            if (rt) |r| r.destroy();
             self.model = null;
         }
         if (self.weights) |w| {
