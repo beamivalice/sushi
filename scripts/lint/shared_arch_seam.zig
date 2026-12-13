@@ -28,6 +28,7 @@ pub const reason = "shared production code outside src/<arch>/ and src/arch/regi
 /// concrete architecture folder.
 const shared_subdirs = [_][]const u8{
     "billing",
+    "kv_offload",
     "prefix",
     "arch",
     "assets",

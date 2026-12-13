@@ -13,6 +13,8 @@ const row_store = @import("../row_store.zig");
 const step5_config = @import("step5_config.zig");
 const prefix_cache_mod = @import("../prefix_cache.zig");
 const prefix_controller = @import("../arch/prefix_controller.zig");
+const kv_offload_types = @import("../kv_offload/types.zig");
+const slab_layout = @import("step5_slab_layout.zig");
 
 pub const Terms = ledger.RequestTerms;
 
@@ -319,6 +321,118 @@ pub fn diskBytesPerToken(c: *const step5_config.Config, kv_bits: u64) u64 {
     return stateBytesPerToken(c, kv_bits) +| (stateFixedBytes(c, kv_bits) +| span - 1) / span;
 }
 
+// ── SSD KV-offload (docs: plan-ssd-kv-offload §7.1, §8.2) ────────────────────────────────────────
+
+/// Slabs pinned in the pool per `(request, sparse layer)`: the sink-free active tail plus the verify overflow, sized so
+/// `page_tokens + max_verify_rows` unaccepted MTP drafts never spill to SSD.
+pub const offload_pinned_tail_slabs: u8 = 3;
+/// Encode-ahead windows whose slabs stay pinned at once (the executing layer's and the one being resolved).
+pub const offload_max_pinned_windows: u16 = 2;
+
+/// The affine width a slab stores at `kv_bits` (`>= 16` = BF16 planes).
+fn slabBits(kv_bits: u64) u8 {
+    return if (kv_bits >= 16) 16 else @intCast(kv_bits);
+}
+
+/// The interleaved slab layout of `c` at `kv_bits`, or null when its geometry cannot be offloaded
+/// (region size other than the 8-token slab, widths that do not tile, no sparse layers).
+pub fn slabLayoutOf(c: *const step5_config.Config, kv_bits: u64) ?slab_layout.SlabLayout {
+    if (c.sparseLayerCount() == 0 or c.sparse_config.region_block_size != slab_layout.SlabLayout.page_tokens or c.sparse_config.topk == 0) return null;
+    if (kv_bits != 16 and kv_bits != 8 and kv_bits != 6 and kv_bits != 4 and kv_bits < 16) return null;
+    return slab_layout.SlabLayout.init(c.num_attention_groups, c.head_dim, slabBits(kv_bits)) catch null;
+}
+
+/// Most distinct slabs one request's attention window pins: every group's `topk` regions plus the one shared current
+/// region (`G * topk + 1`, `2,049` on release).
+pub fn offloadUniquePagesPerWindow(c: *const step5_config.Config) u32 {
+    return c.sparse_config.num_provider_groups *| c.sparse_config.topk +| 1;
+}
+
+/// RAM-resident bytes per token that follow a request when sparse layers' pages are offloaded: one `u32` SSD offset per
+/// region per sparse layer (`page_disk_off`), rounded up to whole bytes per token (`12` B/tok on release).
+pub fn pageIndexBytesPerToken(c: *const step5_config.Config) u64 {
+    const per_region: u64 = @as(u64, c.sparseLayerCount()) *| @sizeOf(u32);
+    return std.math.divCeil(u64, per_region, slab_layout.SlabLayout.page_tokens) catch unreachable;
+}
+
+/// The `kv_offload` page geometry of Step-5 at `kv_bits`; empty (`offloaded_layers == 0`, "nothing offloadable") when
+/// the config cannot be offloaded. `page_bytes` is exactly the interleaved slab: `8` KiB kv4, `16` KiB kv6/kv8, `32` KiB BF16.
+pub fn pageGeometryFor(c: *const step5_config.Config, kv_bits: u8) kv_offload_types.PageGeometry {
+    const layout = slabLayoutOf(c, kv_bits) orelse return .{};
+    return .{
+        .page_bytes = layout.page_bytes,
+        .page_tokens = @intCast(slab_layout.SlabLayout.page_tokens),
+        .offloaded_layers = @intCast(c.sparseLayerCount()),
+        .pinned_tail_slabs_per_layer = offload_pinned_tail_slabs,
+        .max_unique_pages_per_window = offloadUniquePagesPerWindow(c),
+        .max_pinned_windows = offload_max_pinned_windows,
+        .page_index_bytes_per_token = @intCast(pageIndexBytesPerToken(c)),
+        .summary_bytes_per_token = @intCast(summaryBytesPerToken(c)),
+    };
+}
+
+/// Pool bytes that statically admit `conc` concurrent requests (D97 pin headroom: active tails + every request's pinned
+/// windows + `lru_headroom_slabs`); the `kv_slab` ledger line is at least this. 0 when the config cannot offload.
+pub fn offloadRequiredPoolBytes(c: *const step5_config.Config, kv_bits: u64, conc: u32, lru_headroom_slabs: u32) u64 {
+    const g = pageGeometryFor(c, slabBits(kv_bits));
+    if (g.offloaded_layers == 0) return 0;
+    return g.requiredSlabs(@max(conc, 1), lru_headroom_slabs) *| g.page_bytes;
+}
+
+/// The largest concurrency a `pool_bytes` slab pool statically admits (`0` when even one request is refused): the
+/// `N_SLABS` pin-headroom cap that admission and `reconfig_seats` enforce so the evictor can never find every slab pinned.
+pub fn offloadAdmittedConcurrency(c: *const step5_config.Config, kv_bits: u64, pool_bytes: u64, max_conc: u32, lru_headroom_slabs: u32) u32 {
+    const g = pageGeometryFor(c, slabBits(kv_bits));
+    if (g.offloaded_layers == 0) return 0;
+    return kv_offload_types.HostPlan.compute(g, pool_bytes, max_conc, lru_headroom_slabs).admitted_c;
+}
+
+/// The host-tier KV-offload hook `arch.zig` re-exports (`pub const kv_offload = step5_bill.kv_offload;`) so the MLX-free
+/// `arch/kv_offload.zig` dispatch reaches Step-5's geometry without importing `arch/traits.zig`.
+pub const kv_offload = struct {
+    pub const policy: kv_offload_types.Policy = .host_predictive_exact;
+
+    pub fn pageGeometry(config: *const model_mod.ModelConfig, kv_bits: u8) kv_offload_types.PageGeometry {
+        const c = config.step5 orelse return .{};
+        return pageGeometryFor(&c, kv_bits);
+    }
+};
+
+/// Closed-form static-ledger request terms with SSD KV-offload active: the sparse layers' K+V rows live in the slab
+/// pool (the `kv_slab` line), so a token bills only its E4M3fn summary, its page-index entry and any full layer that is
+/// not offloaded; each slot also holds its pinned tail slabs. Sliding rings, pending buffers, restore points, logits and
+/// the MTP-3 state are unchanged.
+pub fn ledgerTermsOffloaded(c: *const step5_config.Config, kv_bits: u64, joined: u64, copy_cap: u64, mtp_on: bool) Terms {
+    const layout = slabLayoutOf(c, kv_bits) orelse return ledgerTermsForWithMtp(c, kv_bits, joined, copy_cap, mtp_on);
+    const full: u64 = c.fullLayerCount();
+    const offloaded: u64 = c.sparseLayerCount();
+    const resident_full: u64 = full -| offloaded;
+    const sparse: u64 = dsaSummaryLayerCount(c);
+    const raw_rate = resident_full *| kvRowBytes(c, kv_bits) +| summaryBytesPerToken(c) +| pageIndexBytesPerToken(c);
+    const rate = heldRate(raw_rate);
+
+    const kv_floor_raw = @as(u64, 64) *| resident_full *| kvRowBytes(c, kv_bits);
+    const summary_floor_raw = if (sparse > 0 and c.sparse_config.region_block_size > 0)
+        @as(u64, 64) *| sparse *| @as(u64, c.sparse_config.proxy_dim) *| fp8b
+    else
+        0;
+    const store_bufs = resident_full *| kvBufsPerLayer(kv_bits) +| sparse;
+    const floors = heldRate(kv_floor_raw) +| heldRate(summary_floor_raw) +| store_bufs *| pool_class.page_bytes;
+    const active_tail = offloaded *| offload_pinned_tail_slabs *| @as(u64, layout.page_bytes);
+    const mtp_active = mtp_on and c.num_nextn_predict_layers > 0;
+    const logits_rows = requestLogitsRows(mtp_active);
+    const mtp_fixed = if (mtp_active)
+        drafterStateBytes(c, kv_bits) +| drafterHandoverBytes(c, kv_bits) +| rate *| max_verify_rows
+    else
+        0;
+    return .{
+        .per_token = rate,
+        .fixed = stateBytes(c, kv_bits, 0) +| floors +| active_tail +| logitsBytes(c, logits_rows) +| mtp_fixed,
+        .points = pointsBytes(c, kv_bits),
+        .copy_cap = copy_cap,
+    };
+}
+
 /// `arch.bill` hook called by `bills_policy.diskBytesPerToken`.
 pub fn diskTokenBytes(config: *const model_mod.ModelConfig, kv_bits: u64) ?u64 {
     const c = config.step5 orelse return null;
@@ -329,6 +443,7 @@ pub fn diskTokenBytes(config: *const model_mod.ModelConfig, kv_bits: u64) ?u64 {
 pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64) ?Terms {
     const c = config.step5 orelse return null;
     const mtp_on = config.stream_mtp_head and c.num_nextn_predict_layers > 0;
+    if (config.kv_offload_active) return ledgerTermsOffloaded(&c, kv_bits, joinedRowsCap(config), checkpointCap(config, chunk), mtp_on);
     return ledgerTermsForWithMtp(&c, kv_bits, joinedRowsCap(config), checkpointCap(config, chunk), mtp_on);
 }
 
@@ -744,4 +859,132 @@ test "step5: scores_picked_keys gives chunkCeiling == 16384 and accepts prefill_
     const fit = arch_flags.settingsFit(&cfg);
     try testing.expectEqual(@as(u32, 16384), fit.prefill_chunk_ceiling);
     try testing.expect(model_settings.refuseEdits(fit, null, &.{.{ .key = "prefill_chunk_min", .value = .{ .integer = 16384 } }}, &buf) == null);
+}
+
+fn releaseConfig(a: std.mem.Allocator) !step5_config.Config {
+    const json = try step5_config.allocReleaseConfigJson(a);
+    defer a.free(json);
+    return step5_config.parseSlice(a, json);
+}
+
+test "step5 bill: pageGeometryFor gives the exact interleaved slab geometry at BF16/kv8/kv6/kv4 and empty for unsupported configs" {
+    const c = try releaseConfig(testing.allocator);
+    const want_page = [_]struct { bits: u8, page: u32 }{ .{ .bits = 16, .page = 32768 }, .{ .bits = 8, .page = 16384 }, .{ .bits = 6, .page = 16384 }, .{ .bits = 4, .page = 8192 } };
+    for (want_page) |w| {
+        const g = pageGeometryFor(&c, w.bits);
+        try testing.expect(g.valid());
+        try testing.expectEqual(w.page, g.page_bytes);
+        try testing.expectEqual(@as(u16, 8), g.page_tokens);
+        try testing.expectEqual(@as(u16, 23), g.offloaded_layers);
+        try testing.expectEqual(@as(u8, 3), g.pinned_tail_slabs_per_layer);
+        // G = 4 provider groups x topk 512 + 1 shared current region.
+        try testing.expectEqual(@as(u32, 2049), g.max_unique_pages_per_window);
+        try testing.expectEqual(@as(u16, 2), g.max_pinned_windows);
+        try testing.expectEqual(@as(u32, 12), g.page_index_bytes_per_token);
+        try testing.expectEqual(@as(u32, 736), g.summary_bytes_per_token);
+        // The geometry's page is exactly the layout kernels and the pack path use.
+        try testing.expectEqual(slabLayoutOf(&c, w.bits).?.page_bytes, g.page_bytes);
+    }
+    // `kv_bits >= 16` all mean BF16 planes.
+    try testing.expectEqual(@as(u32, 32768), pageGeometryFor(&c, 32).page_bytes);
+
+    var no_sparse = c;
+    no_sparse.sparse_config.enabled = false;
+    try testing.expectEqual(@as(u16, 0), pageGeometryFor(&no_sparse, 8).offloaded_layers);
+    var wrong_region = c;
+    wrong_region.sparse_config.region_block_size = 16;
+    try testing.expectEqual(@as(u16, 0), pageGeometryFor(&wrong_region, 8).offloaded_layers);
+    try testing.expectEqual(@as(u16, 0), pageGeometryFor(&c, 5).offloaded_layers);
+    var hostile = c;
+    hostile.num_attention_groups = std.math.maxInt(u32);
+    hostile.head_dim = std.math.maxInt(u32);
+    try testing.expectEqual(@as(u16, 0), pageGeometryFor(&hostile, 8).offloaded_layers);
+}
+
+test "step5 bill: offloaded ledger terms drop the sparse layers' KV rows and add their pinned tails, never inventing bytes" {
+    const c = try releaseConfig(testing.allocator);
+    for ([_]u64{ 16, 8, 6, 4 }) |bits| {
+        const ram = ledgerTermsForWithMtp(&c, bits, 16, 0, false);
+        const off = ledgerTermsOffloaded(&c, bits, 16, 0, false);
+        const layout = slabLayoutOf(&c, bits).?;
+        // Every full layer is sparse on release: a token bills only its summary + page-index entry.
+        try testing.expectEqual(heldRate(summaryBytesPerToken(&c) + pageIndexBytesPerToken(&c)), off.per_token);
+        try testing.expect(off.per_token * 20 < ram.per_token);
+        // Fixed side: the 64-row K+V floors and their pool-page slack go; the slot's pinned tail slabs come.
+        const tail: u64 = 23 * offload_pinned_tail_slabs * layout.page_bytes;
+        const gone = heldRate(@as(u64, 64) * 23 * kvRowBytes(&c, bits)) + 23 * kvBufsPerLayer(bits) * pool_class.page_bytes;
+        try testing.expectEqual(ram.fixed - gone + tail, off.fixed);
+        try testing.expectEqual(ram.points, off.points);
+        // MTP-3 state keeps billing its (now smaller) verify rows and handover buffers.
+        const ram_mtp = ledgerTermsForWithMtp(&c, bits, 16, 0, true);
+        const off_mtp = ledgerTermsOffloaded(&c, bits, 16, 0, true);
+        try testing.expect(off_mtp.fixed > off.fixed or c.num_nextn_predict_layers == 0);
+        try testing.expect(off_mtp.fixed - off.fixed <= ram_mtp.fixed - ram.fixed);
+        // A long request is far cheaper offloaded: the slab pool, not the request, carries its KV.
+        try testing.expect(off.at(1 << 20) * 10 < ram.at(1 << 20));
+    }
+    // A config that cannot offload keeps the all-RAM terms exactly.
+    var none = c;
+    none.sparse_config.region_block_size = 16;
+    const t_ram = ledgerTermsForWithMtp(&none, 8, 16, 0, true);
+    const t_off = ledgerTermsOffloaded(&none, 8, 16, 0, true);
+    try testing.expectEqual(t_ram.per_token, t_off.per_token);
+    try testing.expectEqual(t_ram.fixed, t_off.fixed);
+}
+
+test "step5 bill: ledgerTerms picks the offloaded terms only when the load plan activated KV offload" {
+    const a = testing.allocator;
+    var cfg = model_mod.ModelConfig{ .model_type = "step5_vl", .step5 = try releaseConfig(a) };
+    const base = ledgerTerms(&cfg, 8, 4096).?;
+    cfg.kv_offload_active = true;
+    const off = ledgerTerms(&cfg, 8, 4096).?;
+    try testing.expect(off.per_token < base.per_token);
+    try testing.expectEqual(ledgerTermsOffloaded(&cfg.step5.?, 8, joinedRowsCap(&cfg), checkpointCap(&cfg, 4096), cfg.stream_mtp_head and cfg.step5.?.num_nextn_predict_layers > 0).per_token, off.per_token);
+    cfg.kv_offload_active = false;
+    try testing.expectEqual(base.per_token, ledgerTerms(&cfg, 8, 4096).?.per_token);
+}
+
+test "step5 bill: D97 pin headroom caps admitted concurrency exactly at the pool's N_SLABS" {
+    const c = try releaseConfig(testing.allocator);
+    const lru: u32 = 64;
+    for ([_]u64{ 16, 8, 6, 4 }) |bits| {
+        const g = pageGeometryFor(&c, @intCast(bits));
+        for ([_]u32{ 1, 2, 4, 8, 16 }) |conc| {
+            // active tails + conc x unique pages x pinned windows + LRU headroom, whole slabs.
+            const slabs: u64 = @as(u64, conc) * 23 * 3 + @as(u64, conc) * 2049 * 2 + lru;
+            const need = offloadRequiredPoolBytes(&c, bits, conc, lru);
+            try testing.expectEqual(slabs * g.page_bytes, need);
+            // The pool that exactly holds `conc` admits `conc`; one slab less admits fewer; more never admits fewer.
+            try testing.expectEqual(conc, offloadAdmittedConcurrency(&c, bits, need, 16, lru));
+            try testing.expect(offloadAdmittedConcurrency(&c, bits, need - g.page_bytes, 16, lru) < conc);
+            try testing.expect(offloadAdmittedConcurrency(&c, bits, need + 7 * g.page_bytes, 16, lru) >= conc);
+        }
+        try testing.expectEqual(@as(u32, 0), offloadAdmittedConcurrency(&c, bits, 0, 16, lru));
+        try testing.expectEqual(@as(u32, 0), offloadAdmittedConcurrency(&c, bits, offloadRequiredPoolBytes(&c, bits, 1, lru) - g.page_bytes, 16, lru));
+    }
+    // Monotone in pool size.
+    var prev: u32 = 0;
+    var pool: u64 = 0;
+    while (pool < (2 << 30)) : (pool += 64 << 20) {
+        const adm = offloadAdmittedConcurrency(&c, 8, pool, 16, lru);
+        try testing.expect(adm >= prev);
+        prev = adm;
+    }
+    var none = c;
+    none.sparse_config.enabled = false;
+    try testing.expectEqual(@as(u64, 0), offloadRequiredPoolBytes(&none, 8, 4, lru));
+    try testing.expectEqual(@as(u32, 0), offloadAdmittedConcurrency(&none, 8, 1 << 40, 16, lru));
+}
+
+test "step5 bill: arch/kv_offload dispatches Step-5 pageGeometry, supported, and policy MLX-free" {
+    const arch_kv_offload = @import("../arch/kv_offload.zig");
+    const c = try releaseConfig(testing.allocator);
+    const cfg: model_mod.ModelConfig = .{ .model_type = "step5_vl", .step5 = c };
+    try testing.expect(arch_kv_offload.supported(&cfg));
+    try testing.expectEqual(kv_offload_types.Policy.host_predictive_exact, arch_kv_offload.policyOf(&cfg));
+    for ([_]u8{ 16, 8, 6, 4 }) |bits| {
+        try testing.expectEqual(pageGeometryFor(&c, bits), arch_kv_offload.pageGeometry(&cfg, bits));
+    }
+    const empty_step5: model_mod.ModelConfig = .{ .model_type = "step5_vl", .step5 = null };
+    try testing.expect(!arch_kv_offload.supported(&empty_step5));
 }

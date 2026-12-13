@@ -17,6 +17,9 @@ const api = @import("../tensor/api.zig");
 const metal_def = @import("../metal_def.zig");
 const nax_gate = @import("../nax_gate.zig");
 const step5_store = @import("step5_store.zig");
+const step5_kv = @import("step5_kv.zig");
+const slab_layout = @import("step5_slab_layout.zig");
+const kv_quant = @import("../kv_quant.zig");
 const Arr = api.Arr;
 const Kcfg = @import("step5_norm.zig").Kcfg;
 
@@ -1094,6 +1097,161 @@ pub const merge_source: [:0]const u8 =
     \\}
 ;
 
+// ── SSD KV-Offload Slab Layout & Slab-Backed Sparse Kernels ──────────────────────────────────────
+//
+// One KV page ("slab") holds one DSA region: `page_tokens = 8` consecutive tokens of one layer, K and V together, so
+// a single `pread` lands every plane a sparse attention tile needs. Planes sit at fixed byte offsets inside the slab,
+// token-major within each plane exactly like the all-RAM row store (`[8, hkv * head_dim]` BF16, or `[8, words]` U32 +
+// `[8, groups]` BF16 scale/bias per K and V). The slab kernels are the RAM sparse kernels with ONLY the K/V addressing
+// and the region guard swapped (see `slabify*`): identical softmax/MMA code, hence bit-identical results.
+
+pub const SlabLayout = slab_layout.SlabLayout;
+
+/// Quant slab layout for a `QuantKv`-style config, or BF16 when `bits == 16`.
+pub fn slabLayoutFor(hkv: usize, head_dim: usize, bits: u8) SlabLayout.Error!SlabLayout {
+    return SlabLayout.init(@intCast(hkv), @intCast(head_dim), bits);
+}
+
+fn comptimeReplace(comptime src: []const u8, comptime needle: []const u8, comptime repl: []const u8) []const u8 {
+    comptime {
+        @setEvalBranchQuota(50_000_000);
+        const n = std.mem.count(u8, src, needle);
+        if (n == 0) return src;
+        const len = src.len - n * needle.len + n * repl.len;
+        var out: [len]u8 = undefined;
+        _ = std.mem.replace(u8, src, needle, repl, &out);
+        const done = out;
+        return &done;
+    }
+}
+
+fn comptimeTerminated(comptime s: []const u8) [:0]const u8 {
+    comptime {
+        var buf: [s.len:0]u8 = undefined;
+        @memcpy(buf[0..s.len], s);
+        buf[s.len] = 0;
+        const done = buf;
+        return &done;
+    }
+}
+
+fn comptimeContains(comptime s: []const u8, comptime needle: []const u8) bool {
+    comptime {
+        @setEvalBranchQuota(50_000_000);
+        return std.mem.indexOf(u8, s, needle) != null;
+    }
+}
+
+/// Prelude of the BF16 slab kernels: plane offsets from `meta[10..12]` and the two row-pointer macros that replace
+/// the RAM kernels' `k_base` / `v_base` (token `t` lives in slab `t >> 3`, row `t & 7`).
+const slab_bf16_prelude: []const u8 =
+    \\const uint S5_PG = uint(meta[10]);
+    \\const uint S5_KO = uint(meta[11]);
+    \\const uint S5_VO = uint(meta[12]);
+    \\#define S5_KP(t) ((const device bfloat16_t*)(slab + size_t((t) >> 3) * size_t(S5_PG) + size_t(S5_KO)) + size_t((t) & 7) * kv_row_stride + size_t(g) * size_t(D) + size_t(d0))
+    \\#define S5_VP(t) ((const device bfloat16_t*)(slab + size_t((t) >> 3) * size_t(S5_PG) + size_t(S5_VO)) + size_t((t) & 7) * kv_row_stride + size_t(g) * size_t(D) + size_t(d0))
+    \\
+;
+
+const slab_quant_prelude: []const u8 =
+    \\const uint S5_PG = uint(meta[10]);
+    \\const uint S5_KQ = uint(meta[11]), S5_KS = uint(meta[12]), S5_KB = uint(meta[13]);
+    \\const uint S5_VQ = uint(meta[14]), S5_VS = uint(meta[15]), S5_VB = uint(meta[16]);
+    \\#define S5_PAGE(t, off) (slab + size_t((t) >> 3) * size_t(S5_PG) + size_t(off))
+    \\#define S5_QP(t, off) ((const device uint32_t*)S5_PAGE(t, off) + size_t((t) & 7) * kv_word_stride)
+    \\#define S5_SP(t, off) ((const device bfloat16_t*)S5_PAGE(t, off) + size_t((t) & 7) * kv_grp_stride)
+    \\
+;
+
+/// The RAM BF16 sparse kernel with K/V addressed through slab pages. Fails to compile if the RAM source drifts.
+fn slabifyBf16(comptime src: []const u8) [:0]const u8 {
+    comptime {
+        var s: []const u8 = slab_bf16_prelude ++ src;
+        s = comptimeReplace(s, "const device bfloat16_t* k_base = k + size_t(g) * size_t(D) + size_t(d0);", "");
+        s = comptimeReplace(s, "const device bfloat16_t* v_base = v + size_t(g) * size_t(D) + size_t(d0);", "");
+        s = comptimeReplace(s, "k_base + size_t(src) * kv_row_stride", "S5_KP(src)");
+        s = comptimeReplace(s, "v_base + size_t(src) * kv_row_stride", "S5_VP(src)");
+        s = comptimeReplace(s, "k_base[size_t(k0) * kv_row_stride + size_t(ch)]", "S5_KP(k0)[size_t(ch)]");
+        s = comptimeReplace(s, "k_base[size_t(k1) * kv_row_stride + size_t(ch)]", "S5_KP(k1)[size_t(ch)]");
+        s = comptimeReplace(s, "v_base + size_t(kv_row) * kv_row_stride + size_t(ch)", "S5_VP(kv_row) + size_t(ch)");
+        // Remapped entries carry slab ids, not token regions: `cand < N_kv` would silently drop every `phys >= pos / 8`.
+        s = comptimeReplace(s, "off < valid && cand < N_kv", "off < valid && phys < N_kv");
+        if (comptimeContains(s, "k_base") or comptimeContains(s, "v_base") or comptimeContains(s, "cand < N_kv")) {
+            @compileError("step5_attn: a slab kernel site still reads the RAM K/V arrays");
+        }
+        return comptimeTerminated(s);
+    }
+}
+
+fn slabifyQuant(comptime src: []const u8) [:0]const u8 {
+    comptime {
+        var s: []const u8 = slab_quant_prelude ++ src;
+        const vars = [_][]const u8{ "ra", "rb", "k0", "k1", "kv_row" };
+        const sb = [_][2][]const u8{ .{ "k_s", "S5_KS" }, .{ "k_b", "S5_KB" }, .{ "v_s", "S5_VS" }, .{ "v_b", "S5_VB" } };
+        for (vars) |v| {
+            for (sb) |p| {
+                s = comptimeReplace(s, p[0] ++ "[size_t(" ++ v ++ ") * kv_grp_stride + size_t(grp_idx)]", "S5_SP(" ++ v ++ ", " ++ p[1] ++ ")[size_t(grp_idx)]");
+            }
+            s = comptimeReplace(s, "(k_q + size_t(" ++ v ++ ") * kv_word_stride)", "S5_QP(" ++ v ++ ", S5_KQ)");
+            s = comptimeReplace(s, "(v_q + size_t(" ++ v ++ ") * kv_word_stride)", "S5_QP(" ++ v ++ ", S5_VQ)");
+        }
+        s = comptimeReplace(s, ": k_q;", ": S5_QP(0, S5_KQ);");
+        s = comptimeReplace(s, ": v_q;", ": S5_QP(0, S5_VQ);");
+        s = comptimeReplace(s, "off < valid && cand < N_kv", "off < valid && phys < N_kv");
+        const left = [_][]const u8{ "k_s[", "k_b[", "v_s[", "v_b[", "k_q +", "v_q +", ": k_q", ": v_q", "cand < N_kv" };
+        for (left) |l| {
+            if (comptimeContains(s, l)) @compileError("step5_attn: a slab quant kernel site still reads the RAM planes: " ++ l);
+        }
+        return comptimeTerminated(s);
+    }
+}
+
+pub const nax_slab_source: [:0]const u8 = slabifyBf16(nax_source);
+pub const simd_slab_source: [:0]const u8 = slabifyBf16(simd_source);
+pub const nax_quant_slab_source: [:0]const u8 = slabifyQuant(nax_quant_source);
+pub const simd_quant_slab_source: [:0]const u8 = slabifyQuant(simd_quant_source);
+
+// ── Slab Pack ("appendKvSlab"): quantized or BF16 K/V rows -> pinned tail slabs ──────────────────
+
+/// Writes `k_src` / `v_src` `[T, COLS]` BF16 token rows into slab pages: token `meta[0] + r` goes to page
+/// `tail[((meta[0] + r) >> 3) - meta[1]]`, row `(meta[0] + r) & 7`. Offsets from `meta[2..5]` = {page_bytes, k_off, v_off}.
+pub const slab_append_bf16_source: [:0]const u8 =
+    \\const uint col = thread_position_in_grid.x;
+    \\const uint r = thread_position_in_grid.y;
+    \\if (col >= uint(COLS)) return;
+    \\const uint p = uint(meta[0]) + r;
+    \\const uint page_rel = (p >> 3) - uint(meta[1]);
+    \\const size_t base = size_t(uint(tail[page_rel])) * size_t(uint(meta[2])) + size_t((p & 7u)) * size_t(COLS) * 2u + size_t(col) * 2u;
+    \\const size_t s_off = size_t(r) * size_t(COLS) + size_t(col);
+    \\*(device bfloat16_t*)(slab + base + size_t(uint(meta[3]))) = k_src[s_off];
+    \\*(device bfloat16_t*)(slab + base + size_t(uint(meta[4]))) = v_src[s_off];
+;
+
+/// Quantized variant: `k_q`/`v_q` `[T, WORDS]` U32 and `k_s`,`k_b`,`v_s`,`v_b` `[T, GROUPS]` BF16 (the stock affine
+/// quantizer's output, so slab contents are bit-identical to the RAM store's). Offsets `meta[2..8]` = {page_bytes,
+/// k_q, k_s, k_b, v_q, v_s, v_b}. Thread `x` writes word `x` of both rows and, while `x < GROUPS`, its scale/bias.
+pub const slab_append_q_source: [:0]const u8 =
+    \\const uint x = thread_position_in_grid.x;
+    \\const uint r = thread_position_in_grid.y;
+    \\const uint p = uint(meta[0]) + r;
+    \\const uint page_rel = (p >> 3) - uint(meta[1]);
+    \\const size_t page = size_t(uint(tail[page_rel])) * size_t(uint(meta[2]));
+    \\const size_t row = size_t(p & 7u);
+    \\if (x < uint(WORDS)) {
+    \\  const size_t q_off = size_t(r) * size_t(WORDS) + size_t(x);
+    \\  *(device uint32_t*)(slab + page + size_t(uint(meta[3])) + (row * size_t(WORDS) + size_t(x)) * 4u) = k_q[q_off];
+    \\  *(device uint32_t*)(slab + page + size_t(uint(meta[6])) + (row * size_t(WORDS) + size_t(x)) * 4u) = v_q[q_off];
+    \\}
+    \\if (x < uint(GROUPS)) {
+    \\  const size_t g_off = size_t(r) * size_t(GROUPS) + size_t(x);
+    \\  const size_t sb = (row * size_t(GROUPS) + size_t(x)) * 2u;
+    \\  *(device bfloat16_t*)(slab + page + size_t(uint(meta[4])) + sb) = k_s[g_off];
+    \\  *(device bfloat16_t*)(slab + page + size_t(uint(meta[5])) + sb) = k_b[g_off];
+    \\  *(device bfloat16_t*)(slab + page + size_t(uint(meta[7])) + sb) = v_s[g_off];
+    \\  *(device bfloat16_t*)(slab + page + size_t(uint(meta[8])) + sb) = v_b[g_off];
+    \\}
+;
+
 // ── Launch Plumbing ──────────────────────────────────────────────────────────────────────────────
 
 var nax_kernel: ?api.Kernel = null;
@@ -1483,6 +1641,207 @@ fn runAttnQuant(
     return runMerge(s, out[0], out[1], t, g * hpg, nsg * 32);
 }
 
+// ── Slab Launch Plumbing ─────────────────────────────────────────────────────────────────────────
+
+var nax_slab_kernel: ?api.Kernel = null;
+var simd_slab_kernel: ?api.Kernel = null;
+var nax_quant_slab_kernel: ?api.Kernel = null;
+var simd_quant_slab_kernel: ?api.Kernel = null;
+var slab_append_bf16_kernel: ?api.Kernel = null;
+var slab_append_q_kernel: ?api.Kernel = null;
+
+fn getSlabAttnKernel(is_nax: bool) !api.Kernel {
+    const slot = if (is_nax) &nax_slab_kernel else &simd_slab_kernel;
+    if (slot.*) |k| return k;
+    const name = if (is_nax) "sushi_step5_attn_nax_slab" else "sushi_step5_attn_simd_slab";
+    const src = if (is_nax) nax_slab_source else simd_slab_source;
+    const hdr = if (is_nax) nax_header else simd_header;
+    const k = try api.createKernel(name, &.{ "q", "slab", "packed", "counts", "meta" }, &.{ "out", "lse" }, src, hdr, true, false);
+    slot.* = k;
+    return k;
+}
+
+fn getSlabQuantAttnKernel(is_nax: bool) !api.Kernel {
+    const slot = if (is_nax) &nax_quant_slab_kernel else &simd_quant_slab_kernel;
+    if (slot.*) |k| return k;
+    const name = if (is_nax) "sushi_step5_attn_nax_q_slab" else "sushi_step5_attn_simd_q_slab";
+    const src = if (is_nax) nax_quant_slab_source else simd_quant_slab_source;
+    const hdr = if (is_nax) nax_quant_header else simd_quant_header;
+    const k = try api.createKernel(name, &.{ "q", "slab", "packed", "counts", "meta" }, &.{ "out", "lse" }, src, hdr, true, false);
+    slot.* = k;
+    return k;
+}
+
+fn getSlabAppendBf16Kernel() !api.Kernel {
+    if (slab_append_bf16_kernel) |k| return k;
+    const k = try api.createKernel("sushi_step5_slab_append_bf16", &.{ "k_src", "v_src", "tail", "meta" }, &.{"slab"}, slab_append_bf16_source, "", true, false);
+    slab_append_bf16_kernel = k;
+    return k;
+}
+
+fn getSlabAppendQKernel() !api.Kernel {
+    if (slab_append_q_kernel) |k| return k;
+    const k = try api.createKernel("sushi_step5_slab_append_q", &.{ "k_q", "k_s", "k_b", "v_q", "v_s", "v_b", "tail", "meta" }, &.{"slab"}, slab_append_q_source, "", true, false);
+    slab_append_q_kernel = k;
+    return k;
+}
+
+var slab_attn_cfgs: Kcfg.Cache(AttnKey) = .{};
+var slab_quant_attn_cfgs: Kcfg.Cache(QuantAttnKey) = .{};
+
+const SlabAppendBf16Key = struct { rows: c_int, cols: c_int };
+var slab_append_bf16_cfgs: Kcfg.Cache(SlabAppendBf16Key) = .{};
+
+fn buildSlabAppendBf16(k: SlabAppendBf16Key) !Kcfg.Config {
+    const cfg = try api.newKernelConfig();
+    errdefer api.freeKernelConfig(cfg);
+    try cfg.addOutput(&.{1}, .uint8);
+    cfg.grid = .{ k.cols, k.rows, 1 };
+    cfg.group = .{ @min(k.cols, 256), 1, 1 };
+    try cfg.addTemplate("COLS", .{ .int = k.cols });
+    return cfg;
+}
+
+const SlabAppendQKey = struct { rows: c_int, words: c_int, groups: c_int };
+var slab_append_q_cfgs: Kcfg.Cache(SlabAppendQKey) = .{};
+
+fn buildSlabAppendQ(k: SlabAppendQKey) !Kcfg.Config {
+    const cfg = try api.newKernelConfig();
+    errdefer api.freeKernelConfig(cfg);
+    try cfg.addOutput(&.{1}, .uint8);
+    cfg.grid = .{ @max(k.words, k.groups), k.rows, 1 };
+    cfg.group = .{ @min(@max(k.words, k.groups), 128), 1, 1 };
+    try cfg.addTemplate("WORDS", .{ .int = k.words });
+    try cfg.addTemplate("GROUPS", .{ .int = k.groups });
+    return cfg;
+}
+
+/// Sparse DSA attention reading K/V from slab pages instead of the RAM row store:
+/// `q [T, H_q, D]` BF16, `slab` the whole pool as a flat `uint8` array, `packed_phys [G * T, topk + 1]` I32 whose entries
+/// are `phys_slab | (valid << 24)` (`-1` = empty), `counts [G * T]` I32. `n_kv` is the logical token count (it only sizes
+/// the split-K plan, so the plan, and every FP accumulation order, matches `sparseRegions` bit for bit) and `n_slabs`
+/// bounds `phys`. BF16 layouts only; `sparseRegionsSlabQuant` serves `kv8`/`kv6`/`kv4`.
+pub fn sparseRegionsSlab(s: api.Stream, q: Arr, slab: Arr, packed_phys: Arr, counts: Arr, n_kv: c_int, n_slabs: c_int, layout: SlabLayout, scale: f32) !Arr {
+    if (layout.isQuant()) return error.Step5SlabLayoutUnsupported;
+    return runSlabSparse(s, q, slab, packed_phys, counts, n_kv, n_slabs, layout, scale);
+}
+
+/// `kv8`/`kv6`/`kv4` slab variant of `sparseRegionsSlab` (same arguments; `layout.bits` in `{8, 6, 4}`).
+pub fn sparseRegionsSlabQuant(s: api.Stream, q: Arr, slab: Arr, packed_phys: Arr, counts: Arr, n_kv: c_int, n_slabs: c_int, layout: SlabLayout, scale: f32) !Arr {
+    if (!layout.isQuant()) return error.Step5SlabLayoutUnsupported;
+    return runSlabSparse(s, q, slab, packed_phys, counts, n_kv, n_slabs, layout, scale);
+}
+
+fn runSlabSparse(s: api.Stream, q: Arr, slab: Arr, packed_phys: Arr, counts: Arr, n_kv: c_int, n_slabs: c_int, layout: SlabLayout, scale: f32) !Arr {
+    const rsize: c_int = @intCast(SlabLayout.page_tokens);
+    const qs = api.getShape(q);
+    const ps = api.getShape(packed_phys);
+    if (qs.len != 3 or ps.len != 2 or n_slabs <= 0) return error.TensorShape;
+    const t = qs[0];
+    const hq = qs[1];
+    const d = qs[2];
+    if (@as(u32, @intCast(d)) != layout.head_dim) return error.TensorShape;
+    const g: c_int = @intCast(layout.hkv);
+    const hpg = @divExact(hq, g);
+    const nsg = @divExact(d, 32);
+    const topk_stride = ps[1];
+
+    // Split-K plan identical to `sparseRegions` / `sparseRegionsQuant` at the same logical `n_kv`.
+    const max_regions = @min(topk_stride, @divTrunc(n_kv + rsize - 1, rsize));
+    const splits: c_int = if (t <= 4 and max_regions >= 32) @min(@as(c_int, 16), @divTrunc(max_regions + 15, 16)) else 1;
+    const raw_sps = @divTrunc(max_regions + splits - 1, splits);
+    const regs_per_tile = @divExact(@as(c_int, 16), rsize);
+    const slots_per_split = if (splits > 1)
+        @divTrunc(raw_sps + regs_per_tile - 1, regs_per_tile) * regs_per_tile
+    else
+        topk_stride;
+    if (splits < 1 or splits > 64) return error.Step5AttnSplits;
+
+    const is_nax = useNax();
+    const out_dt: api.Dtype = if (splits > 1) .float32 else .bfloat16;
+    var mv: [17]i32 = .{ 0, 0, n_slabs, rsize, Kcfg.bits(scale), slots_per_split, topk_stride, splits, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    const mb = layout.metaBlock();
+    @memcpy(mv[10..17], &mb);
+    const meta = try api.newData(&mv, &.{17}, .int32);
+    defer api.free(meta);
+
+    const out = if (layout.isQuant()) blk: {
+        const kern = try getSlabQuantAttnKernel(is_nax);
+        const cfg = try slab_quant_attn_cfgs.get(.{
+            .is_nax = is_nax,
+            .t = t,
+            .g = g,
+            .hpg = hpg,
+            .nsg = nsg,
+            .bits = @intCast(layout.bits),
+            .splits = splits,
+            .sparse = true,
+            .out_dt = out_dt,
+        }, buildQuantAttn);
+        break :blk try api.launch2(kern, &.{ q, slab, packed_phys, counts, meta }, cfg);
+    } else blk: {
+        const kern = try getSlabAttnKernel(is_nax);
+        const cfg = try slab_attn_cfgs.get(.{
+            .is_nax = is_nax,
+            .t = t,
+            .g = g,
+            .hpg = hpg,
+            .nsg = nsg,
+            .splits = splits,
+            .sparse = true,
+            .out_dt = out_dt,
+        }, buildAttn);
+        break :blk try api.launch2(kern, &.{ q, slab, packed_phys, counts, meta }, cfg);
+    };
+    if (splits == 1) {
+        api.free(out[1]);
+        return out[0];
+    }
+    defer api.free(out[0]);
+    defer api.free(out[1]);
+    return runMerge(s, out[0], out[1], t, g * hpg, nsg * 32);
+}
+
+/// Writes `T` new tokens' K/V (`k_in`, `v_in`: `[T, hkv, head_dim]` or `[T, hkv * head_dim]` BF16) straight into slab
+/// pages: token `pos0 + r` lands in slab `tail_phys[((pos0 + r) >> 3) - first_page]` at row `(pos0 + r) & 7`. Quantized
+/// layouts first run the stock affine quantizer (the exact arithmetic of the RAM row store) and the pack kernel then
+/// scatters its planes into `SlabLayout`'s offsets, so a slab's bytes equal the RAM store's rows. Works for `T = 1`
+/// decode and `T > 1` prefill/verify spanning consecutive pinned tail slabs. `tail_phys` is an I32 array covering
+/// every page `[first_page, ((pos0 + T - 1) >> 3)]`.
+pub fn appendKvSlab(s: api.Stream, layout: SlabLayout, slab: Arr, tail_phys: Arr, k_in: Arr, v_in: Arr, pos0: c_int, first_page: c_int) !void {
+    const sh = api.getShape(k_in);
+    if (sh.len < 2 or sh[0] <= 0) return;
+    const t = sh[0];
+    const cols: c_int = @intCast(layout.cols());
+    const kc = try api.contiguous(k_in);
+    defer api.free(kc);
+    const vc = try api.contiguous(v_in);
+    defer api.free(vc);
+    const kf = try api.reshape(kc, &.{ t, cols });
+    defer api.free(kf);
+    const vf = try api.reshape(vc, &.{ t, cols });
+    defer api.free(vf);
+    const mb = layout.metaBlock();
+    if (!layout.isQuant()) {
+        const mv = [_]i32{ pos0, first_page, mb[0], mb[1], mb[2] };
+        const meta = try api.newData(&mv, &.{5}, .int32);
+        defer api.free(meta);
+        const cfg = try slab_append_bf16_cfgs.get(.{ .rows = t, .cols = cols }, buildSlabAppendBf16);
+        try api.launchInPlace(try getSlabAppendBf16Kernel(), &.{ kf, vf, tail_phys, meta }, cfg, &.{slab});
+        return;
+    }
+    const qcfg = kv_quant.KVQuantConfig.affine(layout.bits);
+    var kq = try step5_kv.quantizeRows(s, kf, qcfg);
+    defer kq.deinit();
+    var vq = try step5_kv.quantizeRows(s, vf, qcfg);
+    defer vq.deinit();
+    const mv = [_]i32{ pos0, first_page, mb[0], mb[1], mb[2], mb[3], mb[4], mb[5], mb[6] };
+    const meta = try api.newData(&mv, &.{9}, .int32);
+    defer api.free(meta);
+    const cfg = try slab_append_q_cfgs.get(.{ .rows = t, .words = @intCast(layout.rowWords()), .groups = @intCast(layout.rowGroups()) }, buildSlabAppendQ);
+    try api.launchInPlace(try getSlabAppendQKernel(), &.{ kq.q, kq.scales, kq.biases, vq.q, vq.scales, vq.biases, tail_phys, meta }, cfg, &.{slab});
+}
+
 // ── Tests ────────────────────────────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
@@ -1600,7 +1959,6 @@ fn expectBf16Close(_: api.Stream, got_arr: Arr, want_arr: Arr, max_abs_bar: f32)
 
 test "step5 attn: in-kernel kv8/kv6/kv4 sliding (split-K + wrapped ring) and sparse DSA match dequantized BF16 on NAX and SIMD" {
     try api.requireGpu();
-    const kv_quant = @import("../kv_quant.zig");
     const Ops = @import("../mlx_ops.zig").Ops;
     const was = api.engine.enabled;
     api.engine.enabled = true;
@@ -1778,7 +2136,6 @@ test "step5 attn: in-kernel kv8/kv6/kv4 sliding (split-K + wrapped ring) and spa
 test "step5 attn: sushi_step5_attn_merge compiles one PSO across varying split counts on sealed Cooler" {
     try api.requireGpu();
     const core = @import("../tensor/core.zig");
-    const kv_quant = @import("../kv_quant.zig");
     const Ops = @import("../mlx_ops.zig").Ops;
     const was_en = api.engine.enabled;
     api.engine.enabled = true;
@@ -1830,4 +2187,194 @@ test "step5 attn: sushi_step5_attn_merge compiles one PSO across varying split c
         try api.eval(oq);
     }
     try testing.expectEqual(late0, api.engine.latePipelines());
+}
+
+test "step5 attn slab: layout-driven pack + sparse attention over remapped slab pages is bit-identical to the RAM sparse kernels (BF16/kv8/kv6/kv4, NAX+SIMD)" {
+    try api.requireGpu();
+    const Ops = @import("../mlx_ops.zig").Ops;
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+    defer force_nax = null;
+
+    const d: usize = 192;
+    const g: usize = 4;
+    const hpg: usize = 4;
+    const hq: usize = g * hpg;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d)));
+    const arms = if (nax_gate.verifyQmmNaxAvailable()) &[_]bool{ false, true } else &[_]bool{false};
+    const rsize: usize = 8;
+    const n_tok: usize = 512;
+    const n_pages: usize = n_tok / rsize;
+    const n_slabs: usize = 80;
+    const topk_stride: usize = 41; // 40 history + 1 current: max_regions = 41 >= 32 -> split-K at T=2.
+
+    var prng = std.Random.DefaultPrng.init(0x51ab);
+    const rnd = prng.random();
+    var inputs_o: Ops = .{ .s = s };
+    defer inputs_o.deinit();
+
+    const kd_h = try testing.allocator.alloc(f32, n_tok * g * d);
+    defer testing.allocator.free(kd_h);
+    const vd_h = try testing.allocator.alloc(f32, n_tok * g * d);
+    defer testing.allocator.free(vd_h);
+    for (kd_h) |*x| x.* = bf16Round(@floatCast(rnd.floatNorm(f64) * 0.4));
+    for (vd_h) |*x| x.* = bf16Round(@floatCast(rnd.floatNorm(f64) * 0.4));
+    const k_dsa = try inputs_o.cast(try inputs_o.own(try api.newData(kd_h.ptr, &.{ @intCast(n_tok), g, d }, .float32)), .bfloat16);
+    const v_dsa = try inputs_o.cast(try inputs_o.own(try api.newData(vd_h.ptr, &.{ @intCast(n_tok), g, d }, .float32)), .bfloat16);
+
+    // Region -> slab: injective, non-monotone, and with most ids above `n_pages` (the old `cand < N_kv` guard dropped those).
+    var perm: [n_pages]i32 = undefined;
+    for (&perm, 0..) |*p, r| p.* = @intCast((r * 7 + 3) % n_slabs);
+    var above: usize = 0;
+    for (perm) |p| above += @intFromBool(p >= n_pages);
+    try testing.expect(above > 10);
+
+    var q_sp: [2]Arr = undefined;
+    var pk_ram: [2]Arr = undefined;
+    var pk_slab: [2]Arr = undefined;
+    var ct: [2]Arr = undefined;
+    const t_list = [_]usize{ 2, 6 };
+    for (t_list, 0..) |t_sp, si| {
+        const qh = try testing.allocator.alloc(f32, t_sp * hq * d);
+        defer testing.allocator.free(qh);
+        for (qh) |*x| x.* = bf16Round(@floatCast(rnd.floatNorm(f64) * 0.4));
+        q_sp[si] = try inputs_o.cast(try inputs_o.own(try api.newData(qh.ptr, &.{ @intCast(t_sp), hq, d }, .float32)), .bfloat16);
+
+        const pk_h = try testing.allocator.alloc(i32, g * t_sp * topk_stride);
+        defer testing.allocator.free(pk_h);
+        const pks_h = try testing.allocator.alloc(i32, g * t_sp * topk_stride);
+        defer testing.allocator.free(pks_h);
+        const ct_h = try testing.allocator.alloc(i32, g * t_sp);
+        defer testing.allocator.free(ct_h);
+        for (0..g) |gi| for (0..t_sp) |ti| {
+            const row = gi * t_sp + ti;
+            ct_h[row] = @intCast(topk_stride);
+            for (0..topk_stride - 1) |slot| {
+                const rid: i32 = @intCast((slot + gi * 3 + ti) % 63);
+                pk_h[row * topk_stride + slot] = if (slot % 13 == 7) -1 else rid | (@as(i32, rsize) << 24);
+            }
+            const valid_tail: i32 = @intCast((ti % rsize) + 1);
+            pk_h[row * topk_stride + (topk_stride - 1)] = 63 | (valid_tail << 24);
+        };
+        // The CPU resolver's remap: keep `valid << 24` and the -1 sentinel, replace the region id by its slab.
+        for (pk_h, pks_h) |e, *out| out.* = if (e < 0) e else perm[@intCast(e & 0xFFFFFF)] | (e & ~@as(i32, 0xFFFFFF));
+        pk_ram[si] = try inputs_o.own(try api.newData(pk_h.ptr, &.{ @intCast(g * t_sp), @intCast(topk_stride) }, .int32));
+        pk_slab[si] = try inputs_o.own(try api.newData(pks_h.ptr, &.{ @intCast(g * t_sp), @intCast(topk_stride) }, .int32));
+        ct[si] = try inputs_o.own(try api.newData(ct_h.ptr, &.{@intCast(g * t_sp)}, .int32));
+    }
+
+    for ([_]u8{ 16, 8, 6, 4 }) |bits| {
+        const layout = try SlabLayout.init(g, d, bits);
+        const slab = try api.allocExternalSlab(n_slabs * layout.page_bytes);
+        defer api.freeExternalSlab(slab);
+        @memset(slab.bytes(), 0xA5);
+        const slab_arr = try api.wrapExternalSlab(slab, 0, &.{ @intCast(n_slabs), @intCast(layout.page_bytes) }, .uint8);
+        defer api.free(slab_arr);
+
+        // Fill through `appendKvSlab` in chunks that straddle pages: [0,203) | single tokens 203..219 | [219,512).
+        var o: Ops = .{ .s = s };
+        defer o.deinit();
+        const Chunk = struct { lo: usize, hi: usize };
+        var chunks: [2 + 16]Chunk = undefined;
+        var n_chunks: usize = 0;
+        chunks[n_chunks] = .{ .lo = 0, .hi = 203 };
+        n_chunks += 1;
+        for (203..219) |tpos| {
+            chunks[n_chunks] = .{ .lo = tpos, .hi = tpos + 1 };
+            n_chunks += 1;
+        }
+        chunks[n_chunks] = .{ .lo = 219, .hi = n_tok };
+        n_chunks += 1;
+        for (chunks[0..n_chunks]) |ch| {
+            const first_page = ch.lo / rsize;
+            const last_page = (ch.hi - 1) / rsize;
+            const tail = try o.own(try api.newData(&perm[first_page], &.{@intCast(last_page - first_page + 1)}, .int32));
+            const kc = try o.slice(k_dsa, 0, @intCast(ch.lo), @intCast(ch.hi));
+            const vc = try o.slice(v_dsa, 0, @intCast(ch.lo), @intCast(ch.hi));
+            try appendKvSlab(s, layout, slab_arr, tail, kc, vc, @intCast(ch.lo), @intCast(first_page));
+        }
+
+        // RAM reference at the same width.
+        var dsa: ?step5_store.DsaState = null;
+        defer if (dsa) |*x| x.deinit();
+        var qkv: ?QuantKv = null;
+        if (bits != 16) {
+            dsa = step5_store.DsaState.init(g, d, 64, rsize, kv_quant.KVQuantConfig.affine(bits));
+            try dsa.?.reserveFor(600, s);
+            try dsa.?.appendKv(k_dsa, v_dsa, s);
+            qkv = dsa.?.rawQuantKv() orelse return error.UnexpectedNull;
+        }
+
+        var pairs: [4][2]Arr = undefined;
+        var n_pairs: usize = 0;
+        for (t_list, 0..) |_, si| {
+            for (arms) |is_nax| {
+                force_nax = is_nax;
+                pairs[n_pairs][0] = if (bits == 16)
+                    try o.own(try sparseRegions(s, q_sp[si], k_dsa, v_dsa, pk_ram[si], ct[si], @intCast(rsize), scale))
+                else
+                    try o.own(try sparseRegionsQuant(s, q_sp[si], qkv.?, pk_ram[si], ct[si], @intCast(rsize), scale));
+                pairs[n_pairs][1] = if (bits == 16)
+                    try o.own(try sparseRegionsSlab(s, q_sp[si], slab_arr, pk_slab[si], ct[si], @intCast(n_tok), @intCast(n_slabs), layout, scale))
+                else
+                    try o.own(try sparseRegionsSlabQuant(s, q_sp[si], slab_arr, pk_slab[si], ct[si], @intCast(n_tok), @intCast(n_slabs), layout, scale));
+                n_pairs += 1;
+            }
+        }
+        {
+            var arrs: [8]Arr = undefined;
+            for (pairs[0..n_pairs], 0..) |pair, pi| {
+                arrs[pi * 2] = pair[0];
+                arrs[pi * 2 + 1] = pair[1];
+            }
+            try api.evalAll(arrs[0 .. n_pairs * 2]);
+        }
+        for (pairs[0..n_pairs]) |pair| {
+            const want = try api.data(u16, pair[0]);
+            const got = try api.data(u16, pair[1]);
+            const n = api.size(pair[0]);
+            try testing.expectEqual(n, api.size(pair[1]));
+            try testing.expectEqualSlices(u16, want[0..n], got[0..n]);
+        }
+
+        // Pack placement: every token's rows sit at the layout's offsets (token t -> slab perm[t / 8], row t % 8).
+        const bytes = slab.bytes();
+        if (bits == 16) {
+            const kb = try api.data(u16, k_dsa);
+            const vb = try api.data(u16, v_dsa);
+            const row = g * d;
+            for (0..n_tok) |tpos| {
+                const base = @as(usize, @intCast(perm[tpos / rsize])) * layout.page_bytes + (tpos % rsize) * row * 2;
+                try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(kb[tpos * row ..][0..row]), bytes[base + layout.k_q ..][0 .. row * 2]);
+                try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(vb[tpos * row ..][0..row]), bytes[base + layout.v_q ..][0 .. row * 2]);
+            }
+        } else {
+            const words = layout.rowWords();
+            const groups = layout.rowGroups();
+            const planes = [_]struct { arr: Arr, off: u32, per_row: u32, is_u32: bool }{
+                .{ .arr = qkv.?.k_q, .off = layout.k_q, .per_row = words, .is_u32 = true },
+                .{ .arr = qkv.?.k_s, .off = layout.k_s, .per_row = groups, .is_u32 = false },
+                .{ .arr = qkv.?.k_b, .off = layout.k_b, .per_row = groups, .is_u32 = false },
+                .{ .arr = qkv.?.v_q, .off = layout.v_q, .per_row = words, .is_u32 = true },
+                .{ .arr = qkv.?.v_s, .off = layout.v_s, .per_row = groups, .is_u32 = false },
+                .{ .arr = qkv.?.v_b, .off = layout.v_b, .per_row = groups, .is_u32 = false },
+            };
+            for (planes) |pl| {
+                const esz: usize = if (pl.is_u32) 4 else 2;
+                const row_bytes = @as(usize, pl.per_row) * esz;
+                const raw: []const u8 = if (pl.is_u32)
+                    std.mem.sliceAsBytes((try api.data(u32, pl.arr))[0 .. n_tok * pl.per_row])
+                else
+                    std.mem.sliceAsBytes((try api.data(u16, pl.arr))[0 .. n_tok * pl.per_row]);
+                for (0..n_tok) |tpos| {
+                    const base = @as(usize, @intCast(perm[tpos / rsize])) * layout.page_bytes + pl.off + (tpos % rsize) * row_bytes;
+                    try testing.expectEqualSlices(u8, raw[tpos * row_bytes ..][0..row_bytes], bytes[base..][0..row_bytes]);
+                }
+            }
+        }
+    }
 }

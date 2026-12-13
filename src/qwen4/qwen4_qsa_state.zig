@@ -140,6 +140,13 @@ pub fn markPosOf(m: *const QsaHeadMark) usize {
     return @intCast(@max(m.pos, 0));
 }
 
+/// Callback table binding a live `QsaEntryAccel` to a `qwen4_offload.Runtime` layer slot
+/// without introducing a circular import between `qwen4_qsa_state` (Tier 0) and `qwen4_offload`.
+pub const OffloadVTable = struct {
+    truncate: *const fn (ctx: *anyopaque, req_slot: u8, layer_ord: u8, keep_pos: usize) anyerror!void,
+    release: *const fn (ctx: *anyopaque, req_slot: u8, layer_ord: u8) void,
+};
+
 /// QSA-owned live accelerator state stored inline inside `SSMCacheEntry.aux_ext`.
 /// Keeps raw-key ring capacity buffers, pooled-bank / score-bank capacity buffers,
 /// request reservations, and verify-rollback alternates out of shared `ssm_cache.zig`.
@@ -155,6 +162,11 @@ pub const QsaEntryAccel = struct {
     score_bank: mlx.mlx_array = .{ .ctx = null },
     score_buf: mlx_pages.InPlace = .none,
     score_blocks: c_int = 0,
+    /// Packed offload metadata (fits in trailing 4B alignment padding after `score_blocks`).
+    offload_slot: u8 = 0,
+    offload_ord: u8 = 0,
+    offload_bound: bool = false,
+    loop_extra_pass: u8 = 0,
     /// Rows this entry's QSA history is asked to hold up front (`KVCache.reserve_tokens`).
     reserve_rows: usize = 0,
     /// Request's last row (`KVCache.requestEnd`): no history grow passes it. 0 = unbound.
@@ -165,8 +177,34 @@ pub const QsaEntryAccel = struct {
     /// Heap-allocated extra-pass state for Cooler looped reasoning (`T >= 2`, core layers only).
     /// Strictly `null` (`0 B` heap) when loop is off (`T = 1`).
     loop_extra: ?*LoopLayerExtra = null,
+    /// Optional SSD KV offload runtime binding for atomic rollback & teardown.
+    offload_ctx: ?*anyopaque = null,
+    offload_vt: ?*const OffloadVTable = null,
+
+    pub fn bindOffload(self: *QsaEntryAccel, ctx: *anyopaque, vt: *const OffloadVTable, req_slot: u8, layer_ord: u8) void {
+        self.offload_ctx = ctx;
+        self.offload_vt = vt;
+        self.offload_slot = req_slot;
+        self.offload_ord = layer_ord;
+        self.offload_bound = true;
+    }
+
+    pub fn truncateOffload(self: *const QsaEntryAccel, keep_pos: usize) !void {
+        if (!self.offload_bound) return;
+        const ctx = self.offload_ctx orelse return;
+        const vt = self.offload_vt orelse return;
+        try vt.truncate(ctx, self.offload_slot, self.offload_ord, keep_pos);
+    }
 
     pub fn freeBuffers(self: *QsaEntryAccel) void {
+        if (self.offload_bound) {
+            if (self.offload_ctx) |ctx| {
+                if (self.offload_vt) |vt| vt.release(ctx, self.offload_slot, self.offload_ord);
+            }
+            self.offload_bound = false;
+            self.offload_ctx = null;
+            self.offload_vt = null;
+        }
         self.key_buf.deinit();
         self.key_alt.deinit();
         self.pooled_buf.deinit();
@@ -911,6 +949,20 @@ fn packExtraKvSide(
     return owned;
 }
 
+/// Compact 24-byte checkpoint header for SSD-offloaded looped extra-pass QSA KV:
+/// stores logical pass count & token length instead of deep-cloning full `extra_kv` arrays in RAM.
+pub const LOOP_OFFLOAD_MAGIC: u32 = 0x514F4646; // "QOFF"
+
+fn packOffloadExtraKvMeta(e_cnt: usize, keep_pos: usize, s: mlx.mlx_stream) !mlx.mlx_array {
+    var hdr: [24]u8 = @splat(0);
+    std.mem.writeInt(u32, hdr[0..4], LOOP_OFFLOAD_MAGIC, .little);
+    std.mem.writeInt(u32, hdr[4..8], @intCast(e_cnt), .little);
+    std.mem.writeInt(u32, hdr[8..12], @intCast(keep_pos), .little);
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    return mlx.newData(&hdr, &.{24}, .uint8);
+}
+
 /// Magic of the flat extra-pass GDN blob a PLE layer's `qsa_pooled` carries: that layer's
 /// `aux_state` is its dilated-conv window, so the extra-pass conv and ssm stacks share one array.
 const LOOP_GDN_BLOB_MAGIC: u32 = 0x314E4447; // "GDN1"
@@ -1065,12 +1117,19 @@ pub fn attachLoopExtraToCheckpoint(cp: *SSMCheckpoint, entries: []const SSMCache
         if (le.extra_kv) |*kv| {
             // Core QSA layer: pack extra-pass K/V into unused `dst.conv_state` / `dst.ssm_state`,
             // and stack axis-0 extra-pass QSA raw-key leftover onto `dst.aux_state` (and pooled onto `dst.qsa_pooled`).
-            if (dst.conv_state.ctx == null and dst.ssm_state.ctx == null and cp.pos > 0 and kv.entries.len > 0 and kv.entries[0].initialized) {
-                const pk = try packExtraKvSide(le.gpa, kv, true, cp.pos, s);
+            const is_offloaded = le.extra_ssm.len > 0 and qsaAccelConst(&le.extra_ssm[0]).offload_bound;
+            if (dst.conv_state.ctx == null and dst.ssm_state.ctx == null and cp.pos > 0 and kv.entries.len > 0 and (kv.entries[0].initialized or is_offloaded)) {
+                const pk = if (is_offloaded)
+                    try packOffloadExtraKvMeta(kv.entries.len, cp.pos, s)
+                else
+                    try packExtraKvSide(le.gpa, kv, true, cp.pos, s);
                 errdefer if (pk.ctx != null) {
                     _ = mlx.mlx_array_free(pk);
                 };
-                const pv = try packExtraKvSide(le.gpa, kv, false, cp.pos, s);
+                const pv = if (is_offloaded)
+                    try packOffloadExtraKvMeta(kv.entries.len, cp.pos, s)
+                else
+                    try packExtraKvSide(le.gpa, kv, false, cp.pos, s);
                 errdefer if (pv.ctx != null) {
                     _ = mlx.mlx_array_free(pv);
                 };
@@ -1250,6 +1309,24 @@ pub fn unpackPendingLoopExtra(entry: *SSMCacheEntry, s: mlx.mlx_stream) !void {
                 if (klen < 24 or vlen != klen) return error.MlxError;
                 if (!std.mem.eql(u8, ka[0..24], va[0..24])) return error.MlxError;
                 const magic = std.mem.readInt(u32, ka[0..4], .little);
+                if (magic == LOOP_OFFLOAD_MAGIC) {
+                    if (klen != 24) return error.MlxError;
+                    const e_cnt = std.mem.readInt(u32, ka[4..8], .little);
+                    const pos = std.mem.readInt(u32, ka[8..12], .little);
+                    if (e_cnt == 0 or pos == 0 or e_cnt != kv.entries.len) return error.MlxError;
+                    for (kv.entries) |*ent| {
+                        kv_cache.resetKVEntry(ent);
+                        ent.offset = pos;
+                        ent.initialized = false;
+                        ent.shared_view = false;
+                    }
+                    kv.step = pos;
+                    for (le.extra_ssm) |*xs| {
+                        const xacc = qsaAccel(xs);
+                        xacc.clearScoreBank();
+                        try xacc.truncateOffload(pos);
+                    }
+                } else {
                 if (magic != LOOP_QKV_MAGIC) return error.MlxError;
                 const e_cnt = std.mem.readInt(u32, ka[4..8], .little);
                 const kv_h = std.mem.readInt(u32, ka[8..12], .little);
@@ -1286,6 +1363,7 @@ pub fn unpackPendingLoopExtra(entry: *SSMCacheEntry, s: mlx.mlx_stream) !void {
                     ent.shared_view = false;
                 }
                 kv.step = pos;
+                }
             } else {
                 // Dense BF16 [E, kv_h, pos, hd].
                 const ksh = mlx.getShape(le.pending_a);
@@ -1588,20 +1666,47 @@ fn rollbackQsaAux(entry: *SSMCacheEntry, accepted: u32, verify_len: u32, s: mlx.
                 try truncatePooled(&entry.qsa_pooled, keep, entry.qsa_ratio, s, true);
                 const pooled = entry.qsa_pooled;
                 entry.qsa_pooled = .{ .ctx = null };
-                // Preserve `loop_extra` across ring reslice (only free pass-0 QSA buffers).
+                // Preserve `loop_extra` and offload binding across ring reslice (only free pass-0 QSA buffers).
                 const saved_loop = if (entry.aux_ext.get(QsaEntryAccel, &qsa_accel_vtable)) |acc| blk: {
                     const le = acc.loop_extra;
                     acc.loop_extra = null;
                     break :blk le;
                 } else null;
+                const SavedOffload = struct {
+                    bound: bool = false,
+                    slot: u8 = 0,
+                    ord: u8 = 0,
+                    ctx: ?*anyopaque = null,
+                    vt: ?*const OffloadVTable = null,
+                };
+                const saved_offload: SavedOffload = if (entry.aux_ext.get(QsaEntryAccel, &qsa_accel_vtable)) |acc| blk: {
+                    const so: SavedOffload = .{
+                        .bound = acc.offload_bound,
+                        .slot = acc.offload_slot,
+                        .ord = acc.offload_ord,
+                        .ctx = acc.offload_ctx,
+                        .vt = acc.offload_vt,
+                    };
+                    acc.offload_bound = false;
+                    acc.offload_ctx = null;
+                    acc.offload_vt = null;
+                    break :blk so;
+                } else .{};
                 ssmFreeQsaState(entry);
                 if (saved_loop) |le| qsaAccel(entry).loop_extra = le;
+                if (saved_offload.bound) {
+                    qsaAccel(entry).bindOffload(saved_offload.ctx.?, saved_offload.vt.?, saved_offload.slot, saved_offload.ord);
+                }
                 entry.qsa_pooled = pooled;
                 entry.aux_state = owned;
                 qsaAccel(entry).key_rows = new_held;
                 entry.qsa_hist_rows = keep;
                 qsaAccel(entry).pooled_blocks = if (entry.qsa_pooled.ctx != null) mlx.getShape(entry.qsa_pooled)[1] else 0;
             }
+        }
+        // Atomic SSD KV offload truncation AFTER `QsaRollbackBeyondRing` validation & stale bank clearing.
+        if (entry.aux_ext.getConst(QsaEntryAccel, &qsa_accel_vtable)) |acc| {
+            try acc.truncateOffload(@intCast(@max(keep, 0)));
         }
     }
     // Roll back extra-pass QSA KV/history on this layer and any linked core GDN peers.

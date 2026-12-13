@@ -159,6 +159,7 @@ const forbidden_upward_qwen4_low = [_][]const u8{
 /// is a foreign concrete architecture folder and cannot be imported by a Qwen4 leaf.
 const shared_subdirs = [_][]const u8{
     "billing",
+    "kv_offload",
     "prefix",
     "qwen4",
     "expert_stream",

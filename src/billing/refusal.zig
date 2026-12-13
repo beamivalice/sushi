@@ -299,6 +299,68 @@ pub fn preflightLine(buf: []u8, config: *const model_mod.ModelConfig, weights: u
         std.fmt.bufPrint(buf, "weights {f}, warmup and context {f}: needs {f} ({s})", .{ w, rest, total, avail_line })) catch avail_line;
 }
 
+/// The startup `[kv-offload]` SSD bill line: live spill bytes for `conc × ctx` vs free SSD space on `dir`.
+pub fn kvOffloadDiskLine(buf: []u8, bill: @import("../kv_offload/types.zig").SsdSpillBill, dir: []const u8, auto_capped_to: u32) []const u8 {
+    if (bill.live_spill_bytes == 0) {
+        const u = MemUnit.of(@max(bill.total_bytes, bill.slab_pool_bytes));
+        return std.fmt.bufPrint(
+            buf,
+            "SSD bill: 0 B spill ({d}x{d} ctx needs {f}, fits inside {f} RAM slab pool; dir={s})",
+            .{ bill.max_concurrent, bill.context_tokens, Mem.need(bill.total_bytes, u), Mem.have(bill.slab_pool_bytes, u), dir },
+        ) catch buf[0..0];
+    }
+    const u = MemUnit.of(@max(bill.live_spill_bytes, bill.avail_bytes orelse 0));
+    const per_u = MemUnit.of(bill.per_request_bytes);
+    if (bill.avail_bytes) |avail| {
+        if (auto_capped_to > 0) {
+            return std.fmt.bufPrint(
+                buf,
+                "SSD bill: auto context capped to {d} tokens ({d}x{d} ctx needs {f}, {f} available after 4 GiB reserve at {s})",
+                .{ auto_capped_to, bill.max_concurrent, auto_capped_to, Mem.need(bill.live_spill_bytes, u), Mem.have(avail, u), dir },
+            ) catch buf[0..0];
+        }
+        return std.fmt.bufPrint(
+            buf,
+            "SSD bill: up to {f} for {d}x{d} ctx ({f}/req) at {s} ({f} available after 4 GiB reserve)",
+            .{ Mem.need(bill.live_spill_bytes, u), bill.max_concurrent, bill.context_tokens, Mem.need(bill.per_request_bytes, per_u), dir, Mem.have(avail, u) },
+        ) catch buf[0..0];
+    }
+    return std.fmt.bufPrint(
+        buf,
+        "SSD bill: up to {f} for {d}x{d} ctx ({f}/req) at {s} (free space unreadable)",
+        .{ Mem.need(bill.live_spill_bytes, u), bill.max_concurrent, bill.context_tokens, Mem.need(bill.per_request_bytes, per_u), dir },
+    ) catch buf[0..0];
+}
+
+/// Refusal message when `--kv-offload on` requires more SSD spill space than the offload volume has free.
+pub fn kvOffloadDiskRefusalText(buf: []u8, bill: @import("../kv_offload/types.zig").SsdSpillBill, dir: []const u8) []const u8 {
+    const avail = bill.avail_bytes orelse 0;
+    const u = Mem.unitOf(bill.live_spill_bytes, avail);
+    const per_u = MemUnit.of(bill.per_request_bytes);
+    const short = Mem.need(bill.live_spill_bytes -| avail, u);
+    return std.fmt.bufPrint(
+        buf,
+        "Not enough free SSD space for KV-cache offload: {d} slot(s) at {d} context tokens need up to {f} ({f}/req) in {s}, and {f} is available after the 4 GiB reserve (short {f}).\n" ++
+            "To load it:\n" ++
+            "- Lower --ctx-size (or ctx_size in model settings) to {d} tokens or fewer, or lower --max-concurrent.\n" ++
+            "- Use a narrower --kv-quant (e.g. --kv-quant 4) to shrink offloaded KV pages.\n" ++
+            "- Free at least {f} on {s}, or point --kv-offload-dir to a volume with more space.\n" ++
+            "- Last resort: --skip-mem-preflight skips this preflight check (generations may fail with IoFailed if the disk fills).",
+        .{
+            bill.max_concurrent,
+            bill.context_tokens,
+            Mem.need(bill.live_spill_bytes, u),
+            Mem.need(bill.per_request_bytes, per_u),
+            dir,
+            Mem.have(avail, u),
+            short,
+            bill.max_fitting_context,
+            short,
+            dir,
+        },
+    ) catch "Not enough free SSD space for KV-cache offload at the requested context size and concurrency.";
+}
+
 /// The resident-model budget's refusal (`--max-resident-mem`, no loaded model can be evicted): `needed` for this load,
 /// `cap` the budget and `held` what the loaded models in use hold.
 pub fn residentBudgetRefusalText(buf: []u8, needed: u64, cap: u64, held: u64, models: usize) []const u8 {

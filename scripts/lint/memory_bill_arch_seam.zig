@@ -35,6 +35,7 @@ const forbidden_runtime = [_][]const u8{
 /// concrete architecture folder and cannot be imported by the memory-bill seam.
 const shared_subdirs = [_][]const u8{
     "billing",
+    "kv_offload",
     "prefix",
     "arch",
     "assets",

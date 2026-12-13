@@ -89,6 +89,7 @@ const prefetch_forbidden = orchestrator_helpers;
 /// concrete architecture folder and cannot be imported by an expert_stream leaf module.
 const shared_subdirs = [_][]const u8{
     "billing",
+    "kv_offload",
     "prefix",
     "expert_stream",
     "scheduler",

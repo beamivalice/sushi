@@ -813,6 +813,10 @@ fn isHook(comptime name: []const u8) bool {
 /// Arch-internal grouped-scheduler exports read by an arch's own state/tests (not dispatch hooks).
 const internal_exports = [_][]const u8{
     "evalGroupVerdicts",
+    // The grouped planner's host tests exercise these decisions without running a forward.
+    "groupBudget",
+    "allocateDraftWidthsWithFloor",
+    "groupCostPolicy",
 };
 
 fn isInternalExport(comptime name: []const u8) bool {

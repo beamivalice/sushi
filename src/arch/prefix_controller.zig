@@ -1101,6 +1101,7 @@ pub fn Controller(comptime B: type, comptime A: type) type {
             const sw = B.beginTimer(disk);
             const w = B.writePoints(hc, cache, prompt, has_tools, media, chain, restored, cps, base, s);
             if (w.id) |id| if (live) |l| A.markWrittenOnDisk(l, m, disk, id);
+            if (w.id) |id| if (comptime @hasDecl(A, "afterWriteThrough")) A.afterWriteThrough(disk, m, id, prompt.len);
             A.logWriteThrough(prompt.len, stage, .{
                 .bytes = w.bytes,
                 .id = w.id,

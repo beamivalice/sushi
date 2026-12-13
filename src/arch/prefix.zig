@@ -415,6 +415,50 @@ pub fn setDiskGrownSpec(allocator: std.mem.Allocator, config: *const model.Model
     }
 }
 
+/// Snapshots a request's SSD KV-offload pages into `<tier.root>/kvp/e<entry_id>.kvp` + `.kvi` and
+/// registers the sidecar with `DiskTier.adoptSealedKvp`. No-op for archs without `commitKvOffloadSidecar`.
+pub fn commitKvOffloadSidecar(
+    handle: arch_state.Handle,
+    cache: *trunk.KVCache,
+    mtp_cache: ?*const trunk.KVCache,
+    mtp_pos: usize,
+    tier: *kv_disk_cache.DiskTier,
+    entry_id: u64,
+    limit_pos: usize,
+    s: mlx.mlx_stream,
+) void {
+    const xfm = arch_state.trunk(handle);
+    const tag = registry.ofModelType(xfm.config.model_type) orelse return;
+    switch (tag) {
+        inline else => |t| if (comptime @hasDecl(P(t), "commitKvOffloadSidecar")) {
+            P(t).commitKvOffloadSidecar(xfm, cache, mtp_cache, mtp_pos, tier, entry_id, limit_pos, s);
+        },
+    }
+}
+
+/// Restores a sealed `<tier.root>/kvp/e<entry_id>.kvp` sidecar into a freshly bound offload slot.
+/// Returns `true` if restored, `false` if this arch has no KV-offload sidecar hook.
+pub fn restoreKvOffloadSidecar(
+    handle: arch_state.Handle,
+    cache: *trunk.KVCache,
+    ssm_entries: ?[]trunk.SSMCacheEntry,
+    mtp_cache: ?*trunk.KVCache,
+    tier: *kv_disk_cache.DiskTier,
+    entry_id: u64,
+    restored_tokens: usize,
+    mtp_tokens: usize,
+    s: mlx.mlx_stream,
+) !bool {
+    const xfm = arch_state.trunk(handle);
+    const tag = registry.ofModelType(xfm.config.model_type) orelse return false;
+    return switch (tag) {
+        inline else => |t| if (comptime @hasDecl(P(t), "restoreKvOffloadSidecar"))
+            try P(t).restoreKvOffloadSidecar(xfm, cache, ssm_entries, mtp_cache, tier, entry_id, restored_tokens, mtp_tokens, s)
+        else
+            false,
+    };
+}
+
 /// Prefix-cache policy resolved once from an arch's compile-time facts and prefix hooks (`model_load.attachPrefixCache`).
 pub const Traits = struct {
     disk_cp_thin: trunk.ThinPolicy,

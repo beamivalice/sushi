@@ -605,7 +605,17 @@ test "qwen4 packed prefill admits cold and cached MTP text but rejects DFlash, L
     slot.enable_mtp = true;
     slot.enable_drafter = false;
     slot.mtp = .{ .u = undefined };
-    try testing.expect(eligible(&slot));
+    const offload = @import("qwen4_offload.zig");
+    try testing.expect(offload.max_slots_cap >= @import("../kv_cache.zig").MAX_BATCH_ROWS);
+    const rt = try testing.allocator.create(offload.Runtime);
+    defer testing.allocator.destroy(rt);
+    for ([_][]const u8{ "qwen4_moe", "qwen4_exp" }) |model_type| {
+        xfm.config = .{ .model_type = model_type };
+        try testing.expect(eligible(&slot));
+        xfm.arch_state.qwen4.kv_offload = rt;
+        try testing.expect(!eligible(&slot));
+        xfm.arch_state.qwen4.kv_offload = null;
+    }
     // Zero uncached suffix (cached_tokens >= full_prompt.len) must be rejected.
     slot.cached_tokens = 5;
     try testing.expect(!eligible(&slot));

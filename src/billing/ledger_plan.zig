@@ -237,6 +237,16 @@ pub fn ledgerContext(config: *const model_mod.ModelConfig, fits: u32) LedgerCont
 /// auto-context static-bill load preserves across all `max_concurrent` slots before widening its prefill arena.
 pub const AUTO_CONC_FLOOR_TOKENS: u64 = 65_536;
 
+/// `choice.room` less the SSD KV-offload slab pool the load will hold (`choice.kv_slab`; absent = 0). One constant
+/// deduction shared by the `b.max`-first probe and every `b.min` / rung probe, so the pick stays monotonic in `room`:
+/// `choose(room, slab)` is exactly `choose(room - slab, 0)`.
+fn choiceRoom(choice: anytype) u64 {
+    const C = @TypeOf(choice);
+    const T = if (@typeInfo(C) == .pointer) std.meta.Child(C) else C;
+    const slab: u64 = if (comptime @hasField(T, "kv_slab")) choice.kv_slab else 0;
+    return choice.room -| slab;
+}
+
 /// The chunk a load on the ledger fixes (D4, docs/bill_redesign.md part 9): the context first, at the narrowest
 /// candidate's terms (`ledgerContext` over the room its arena leaves), then the widest candidate whose arena fits
 /// `room`, the load's budget less what it holds now and its margin:
@@ -250,7 +260,7 @@ pub const AUTO_CONC_FLOOR_TOKENS: u64 = 65_536;
 /// An auto context of no token refuses as a min that does not fit.
 pub fn chooseLedgerPrefillChunk(config: *const model_mod.ModelConfig, b: ChunkBounds, choice: anytype) anyerror!StaticChunkChoice {
     const kv = bills_policy.defaultKvBits(config);
-    const room = choice.room;
+    const room = choiceRoom(choice);
     const conc: u64 = @max(1, config.max_concurrent);
     const narrow = ledgerTermsAt(config, kv, b.min).?;
     const auto_window = ledgerAutoWindow(config);

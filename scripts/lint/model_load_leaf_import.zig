@@ -82,6 +82,7 @@ const tier3_allowed = [_][]const u8{
 /// concrete architecture folder and cannot be imported by a model_load leaf module.
 const shared_subdirs = [_][]const u8{
     "billing",
+    "kv_offload",
     "prefix",
     "model_load",
     "expert_stream",

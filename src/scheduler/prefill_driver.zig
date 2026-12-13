@@ -477,6 +477,15 @@ pub fn chunkWidthCb(
     return pick(cfg, wc.kv_bits, pos, cur, cap, st, chunkWidthStagedBytes(wc));
 }
 
+fn discardKvpRestore(slot: *const PrefillSlot, hc: *prefix_cache_mod.HotPrefixCache, checked_out: bool) void {
+    slot.moe_seq_offset.* = 0;
+    hc.setLastRestored(.{});
+    if (checked_out) hc.releaseCheckout(@intFromPtr(slot.raw), "kvp restore fallback");
+    // discardRestore also owns the ring fork and clears the published tier and progress.
+    const pv = slot.prefixSlot();
+    prefix_ops.discardRestore(&pv);
+}
+
 /// Records a prefix restore on `slot` and updates prefill progress before publishing live residency.
 pub fn publishRestoredPrefill(
     host: *const PrefillHost,
@@ -1012,6 +1021,40 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                 }
                 lk.mtp = null;
             }
+            if (hot_matched > 0) if (lookup.disk_restore) |dr| if (hc.disk) |*d| if (d.kvp_required) {
+                const mtp_kv_ptr: ?*trunk.KVCache = if (mtp_restored) |*mr| mr.cache.kv() else null;
+                const mtp_pos: usize = if (mtp_restored) |*mr| mr.cache.step() else 0;
+                const ok = host.hooks.prefix.restore_kv_offload_sidecar(
+                    slot.model.handle.?,
+                    slot.cache,
+                    slot.ssm_entries,
+                    mtp_kv_ptr,
+                    d,
+                    dr.id,
+                    hot_matched,
+                    mtp_pos,
+                    xfm_ptr.s,
+                ) catch |err| blk: {
+                    log.warn("[hot-cache] kv-offload .kvp restore e{d} failed: {s} — falling back to cold prefill\n", .{ dr.id, mlx.settledErrorName(err) });
+                    break :blk false;
+                };
+                if (!ok) {
+                    slot.cache.truncate(0, xfm_ptr.s) catch {};
+                    if (slot.ssm_entries) |ents| prefix_cache_mod.HotPrefixCache.resetSsmEntries(ents);
+                    if (dflash_restored) |*dc| {
+                        dc.deinit();
+                        dflash_restored = null;
+                    }
+                    if (mtp_restored) |*mr| {
+                        mr.cache.deinit();
+                        mtp_restored = null;
+                    }
+                    hot_matched = 0;
+                    hot_checked_out = false;
+                    discardKvpRestore(slot, hc, lookup.checked_out);
+                    publishRestoredPrefill(host, slot, 0, .hot, watch_prefill);
+                }
+            };
             // Return any rejected spec-snap or lookup scratch buffers to Metal before `plan()` reserves.
             if (mlx.engine.isStream(xfm_ptr.s)) mlx.engine.trim();
             if (restore_tape_emit.tapeOn()) restore_tape_emit.tapeLookup(.{
@@ -1520,6 +1563,7 @@ test "prefill_driver: SlotPrefill lifecycle, gauge accounting, and prefillUnitsL
         media_refusal: ?services_mod.MediaRefusal = null,
         memory_context_refusal: ?model_registry_mod.MemoryContextRefusal = null,
         driver: ?*TestPrefill = null,
+        tier: ?cache_stats.Source = null,
 
         fn getDriver(raw: *anyopaque) ?*anyopaque {
             const s: *@This() = @ptrCast(@alignCast(raw));
@@ -1529,10 +1573,17 @@ test "prefill_driver: SlotPrefill lifecycle, gauge accounting, and prefillUnitsL
             const s: *@This() = @ptrCast(@alignCast(raw));
             s.driver = if (drv) |p| @ptrCast(@alignCast(p)) else null;
         }
+
+        fn setTier(raw: *anyopaque, tier: ?cache_stats.Source) void {
+            const s: *@This() = @ptrCast(@alignCast(raw));
+            s.tier = tier;
+        }
+
         fn prefixView(raw: *anyopaque) prefix_ops.PrefixSlot {
             const s: *@This() = @ptrCast(@alignCast(raw));
             return .{
                 .raw = s,
+                .set_restore_tier = setTier,
                 .allocator = s.allocator,
                 .model = s.model,
                 .cache = &s.cache,
@@ -1613,8 +1664,40 @@ test "prefill_driver: SlotPrefill lifecycle, gauge accounting, and prefillUnitsL
         .full_prompt = &prompt,
     };
 
-    // Unstarted slot is 1 unit; restore phase is 1 unit; plan phase scales by remaining chunks.
     const sv0 = slot.view();
+    // A declined sidecar must undo even the bookkeeping published before the hook ran.
+    {
+        var hc = prefix_cache_mod.HotPrefixCache.initWithMem(testing.allocator, 1, 0);
+        defer hc.deinit();
+        try hc.entries.append(testing.allocator, .{
+            .tokens = &.{},
+            .has_tools = false,
+            .snapshot = try slot.cache.ringMark(16),
+            .last_used = 1,
+            .quant_config = .dense,
+            .kv_bytes = 0,
+            .checkout = .{ .slot = @intFromPtr(&slot), .kind = .whole },
+        });
+        hc.setLastRestored(.{ .entry_id = 1, .disk_id = 2, .shared = 16 });
+        slot.moe_seq_offset = 16;
+        slot.restored_entry = 1;
+        slot.restored_whole = true;
+        slot.restored_disk = .{ .id = 2, .rows = 16 };
+        slot.ring_cps.fork = try slot.cache.ringMark(16);
+        defer slot.ring_cps.deinit();
+        publishRestoredPrefill(&host, &sv0, 16, .ssd, true);
+        try testing.expect(slot.tier == .ssd and slot.cached_tokens == 16);
+        discardKvpRestore(&sv0, &hc, true);
+        try testing.expectEqual(0, slot.moe_seq_offset);
+        try testing.expectEqualDeep(prefix_cache_mod.HotPrefixCache.Restored{}, hc.lastRestored());
+        try testing.expect(hc.entries.items[0].checkout == null and slot.ring_cps.fork == null);
+        try testing.expect(slot.tier == null and slot.cached_tokens == 0);
+        try testing.expect(slot.restored_entry == 0 and !slot.restored_whole and slot.restored_disk == null);
+        try testing.expectEqual(0, slot.prefill_progress.processed.load(.acquire));
+        try testing.expectEqual(0, slot.prefill_progress.cache.load(.acquire));
+    }
+
+    // Unstarted slot is 1 unit; restore phase is 1 unit; plan phase scales by remaining chunks.
     try testing.expectEqual(@as(u32, 1), TestPrefill.unitsLeft(&sv0));
     const sp = try TestPrefill.of(&host, &sv0);
     defer TestPrefill.close(&sv0, &stub_prefill_hooks);

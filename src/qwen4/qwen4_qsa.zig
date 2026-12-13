@@ -28,6 +28,9 @@ const log = trunk_mod.log;
 const qsaNaxOsOk = trunk_mod.qsaNaxOsOk;
 const verifyQmmNaxAvailable = trunk_mod.verifyQmmNaxAvailable;
 // Tier 0 (`qwen4_qsa_state`)
+pub const OffloadVTable = qwen4_qsa_state.OffloadVTable;
+pub const qsaAccel = qwen4_qsa_state.qsaAccel;
+pub const qsaAccelConst = qwen4_qsa_state.qsaAccelConst;
 const QsaArm = qwen4_qsa_state.QsaArm;
 const qsaAppendKeys = qwen4_qsa_state.qsaAppendKeys;
 const qsaAppendPooled = qwen4_qsa_state.qsaAppendPooled;
@@ -93,6 +96,7 @@ pub fn packedGatherTail(budget: u64, ratio: u64) ?[2]usize {
 /// full-attention layer's keys as the cache holds them, at the tail's width. Their pipelines follow the model's geometry
 /// and the cache's quantization, not how many keys there are, so they need no long prefill.
 pub fn warmPackedGather(xfm: *Trunk) !void {
+    if (xfm.arch_state.qwen4.kv_offload != null) return;
     const cfg = &xfm.config;
     const tail = packedGatherTail(cfg.indexer_budget, cfg.indexer_compress_ratio) orelse return;
     var layer: u32 = 0;
@@ -273,7 +277,8 @@ pub fn qsaMaskBatched(self: *Trunk, slots: []const *ForwardCtx, qk: mlx.mlx_arra
         if (masks[i].ctx != null) any = true;
         if (sc.arch_ctx.qwen4.qsa_blocks.ctx != null) any_blocks = true;
     }
-    const keep_blocks = qsaBatchedGatherEnabled() and self.arch_state.qwen4.model != null and any_blocks;
+    const keep_blocks = any_blocks and (self.arch_state.qwen4.kv_offload != null or
+        (qsaBatchedGatherEnabled() and self.arch_state.qwen4.model != null));
     if (keep_blocks) {
         for (slots, 0..) |sc, i| {
             if (sc.arch_ctx.qwen4.qsa_blocks.ctx == null and masks[i].ctx != null) {
@@ -491,7 +496,7 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
     const legacy_blocks = kv > gather_floor and
         (seq_len >= FUSED256_MIN_Q_LEN or (seq_len == 1 and qsaDecodeGatherEnabled()) or
             (seq_len >= 2 and seq_len < FUSED256_MIN_Q_LEN and qsaVerifyGatherEnabled() and kv > qsaVerifyGatherMinKvFor(quantized)));
-    const want_blocks = batch == 1 and qsaGatherEnabled() and (row_sparse or legacy_blocks);
+    const want_blocks = batch == 1 and (self.arch_state.qwen4.kv_offload != null or (qsaGatherEnabled() and (row_sparse or legacy_blocks)));
     if (want_blocks) {
         // Prefill: sorted per-row block indices for the gather kernel;
         // the dense [S, kv] mask is never built. Decode (S==1): the same

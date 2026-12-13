@@ -14,6 +14,8 @@ const step5_model = @import("step5_model.zig");
 const step5_config = @import("step5_config.zig");
 const step5_flags = @import("step5_flags.zig");
 const step5_bill = @import("step5_bill.zig");
+const step5_store = @import("step5_store.zig");
+const step5_offload = @import("step5_offload.zig");
 const pool_class = @import("../tensor/pool_class.zig");
 const live_points = @import("../live_points.zig");
 const prefix_arch = @import("../arch/prefix.zig");
@@ -36,7 +38,7 @@ const Spec = struct {
         .pc = pc,
         .kv_disk_cache = kv_disk_cache,
         .ssm_cache = ssm_cache,
-        .live_points = live_points,
+        .live_points = OffloadPoints,
         .prefix_arch = prefix_arch,
         .pool_class = pool_class,
         .restore_dump = @import("../restore_dump.zig"),
@@ -105,6 +107,24 @@ const Spec = struct {
     }
 };
 
+// The controller can flush parked seats internally during handover or rollback.
+const OffloadPoints = struct {
+    pub const Stage = live_points.Stage;
+    pub const Record = live_points.Record;
+    pub const onDisk = live_points.onDisk;
+    pub const releaseOffGrid = live_points.releaseOffGrid;
+    pub const gridSpan = live_points.gridSpan;
+    pub const write = live_points.write;
+    pub const markOnDisk = live_points.markOnDisk;
+    pub const anyUnflushedFrom = live_points.anyUnflushedFrom;
+
+    pub fn flush(ctx: anytype, hc: *pc.HotPrefixCache, points: anytype, rec: Record, covered: usize, layers: u32, quant: kv_quant.KVQuantConfig, s: api.Stream, comptime tag: []const u8) live_points.Flushed {
+        const result = live_points.flush(ctx, hc, points, rec, covered, layers, quant, s, tag);
+        if (result.id) |id| if (hc.disk) |*d| if (d.kvp_required) snapshotRequest(ctx.m, d, id, result.top);
+        return result;
+    }
+};
+
 const P = prefix_controller.PointPrefix(Spec);
 
 pub const State = P.State;
@@ -138,8 +158,21 @@ pub const restorePointModel = P.restorePointModel;
 pub const ramBacking = P.ramBacking;
 pub const parkedSeatBytes = P.parkedSeatBytes;
 pub const captureCheckpoint = P.captureCheckpoint;
-pub const writeThrough = P.writeThrough;
-pub const writeEndPoint = P.writeEndPoint;
+pub fn writeThrough(hc: *pc.HotPrefixCache, m: State, cache: *const trunk.KVCache, prompt: []const u32, has_tools: bool, media: pc.MediaStamp, restored: ?kv_disk_cache.RestoredRows, cps: []ssm_cache.SSMCheckpoint, stage: live_points.Stage, s: api.Stream) void {
+    if (hc.disk) |*d| if (d.kvp_required) {
+        d.last_store_id = null;
+    };
+    P.writeThrough(hc, m, cache, prompt, has_tools, media, restored, cps, stage, s);
+    if (hc.disk) |*d| if (d.kvp_required) if (d.last_store_id) |id| snapshotRequest(m, d, id, prompt.len);
+}
+
+pub fn writeEndPoint(hc: *pc.HotPrefixCache, m: State, cache: *const trunk.KVCache, tokens: []const u32, has_tools: bool, media: pc.MediaStamp, restored: ?kv_disk_cache.RestoredRows) void {
+    if (hc.disk) |*d| if (d.kvp_required) {
+        d.last_store_id = null;
+    };
+    P.writeEndPoint(hc, m, cache, tokens, has_tools, media, restored);
+    if (hc.disk) |*d| if (d.kvp_required) if (d.last_store_id) |id| snapshotRequest(m, d, id, tokens.len);
+}
 pub const flushLive = P.flushLive;
 pub const releaseLive = P.releaseLive;
 pub const handover = P.handover;
@@ -150,7 +183,11 @@ const pack = P.pack;
 pub const reserveRequest = P.reserveRequest;
 pub const restore = P.restore;
 pub const restoreEntry = P.restoreEntry;
-pub const diskLayoutKey = P.diskLayoutKey;
+pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const model.ModelConfig, model_dir: []const u8, xfm: *trunk.Trunk) !?[]u8 {
+    if (try P.diskLayoutKey(allocator, config, model_dir, xfm)) |key| return key;
+    if (config.kv_offload_active) return try allocator.dupe(u8, @import("arch.zig").cacheLayoutNamespace(config).?);
+    return null;
+}
 pub const restoreDiskInto = P.restoreDiskInto;
 pub const restoreDisk = P.restoreDisk;
 pub const planDiskRestore = P.planDiskRestore;
@@ -158,7 +195,16 @@ pub const planDiskRestore = P.planDiskRestore;
 pub fn setDiskGrownSpec(allocator: std.mem.Allocator, config: *const model.ModelConfig, disk: *kv_disk_cache.DiskTier) !void {
     disk.points_hold_state = true;
     const c = config.step5 orelse return;
-    try setRowSpan(allocator, &c, disk, row_span, @import("../billing/policy.zig").defaultKvBits(config));
+    const bits = @import("../billing/policy.zig").defaultKvBits(config);
+    disk.kvp_required = config.kv_offload_active and c.sparseLayerCount() > 0;
+    if (!disk.kvp_required) return setRowSpan(allocator, &c, disk, row_span, bits);
+    const divs = try rowDivisors(allocator, &c);
+    defer allocator.free(divs);
+    for (0..c.num_hidden_layers) |l| if (c.isSparseLayer(l)) {
+        @memset(divs[l * per_layer ..][0..3], 0);
+    };
+    const sparse_bytes = c.sparseLayerCount() * step5_bill.kvRowBytes(&c, bits);
+    try disk.setGrownSpec(row_span, divs, step5_bill.stateBytesPerToken(&c, bits) - sparse_bytes);
 }
 
 pub fn setRowSpan(allocator: std.mem.Allocator, c: *const step5_config.Config, disk: *kv_disk_cache.DiskTier, span: u32, kv_bits: u64) !void {
@@ -177,6 +223,204 @@ pub fn rowDivisors(allocator: std.mem.Allocator, c: *const step5_config.Config) 
         if (c.isSparseLayer(l)) divs[per_layer * l + 3] = c.sparse_config.region_block_size;
     };
     return divs;
+}
+
+// ── Two-FD SSD KV-Offload `.kvp` Sidecar Commit & Restore ───────────────────────────────────────
+
+const Store = @import("../kv_offload/store.zig").Store;
+
+fn snapshotRequest(m: State, tier: *kv_disk_cache.DiskTier, id: u64, pos: usize) void {
+    const rt = step5_offload.runtimeForModel(m) orelse return;
+    const r = m.req();
+    const slot = r.seat orelse 0;
+    if (pos == 0 or pos > r.pos or slot >= rt.max_slots or !rt.slot_active[slot]) return;
+    snapshotSlot(rt, tier, slot, id, pos) catch |err| {
+        @import("../log.zig").warn("[step5-prefix] e{d} snapshot failed ({s})\n", .{ id, @errorName(err) });
+    };
+}
+
+/// Prefix checkpoints can be published mid-request and may live on another volume.
+/// Copy from the pinned pool or its backing file without closing the live delta.
+fn snapshotSlot(rt: *step5_offload.Runtime, tier: *kv_disk_cache.DiskTier, slot: u8, id: u64, pos: usize) !void {
+    try rt.flushEpoch(api.stream());
+    const g = rt.geometry;
+    const pages: u32 = @intCast((pos + g.page_tokens - 1) / g.page_tokens);
+    var store = try Store.open(rt.gpa, tier.root, .{ .page_bytes = g.page_bytes, .layers = g.offloaded_layers, .max_pages = pages, .gov = rt.gov });
+    defer store.close();
+    // Reserve a filename outside the live slot range even if both directories coincide.
+    const delta = try store.createDelta(std.math.maxInt(u8), 1, null, 0);
+    defer if (delta.sealed) delta.destroy() else delta.abandon();
+    const batch = 16;
+    const scratch = try rt.gpa.alloc(u8, batch * @as(usize, g.page_bytes));
+    defer rt.gpa.free(scratch);
+    var bufs: [batch][]const u8 = undefined;
+    var crcs: [batch]u32 = undefined;
+    for (0..g.offloaded_layers) |l| {
+        if (rt.layer_pos[slot][l] < pos) return error.Step5PointMismatch;
+        var first: u32 = 0;
+        while (first < pages) {
+            const n = @min(pages - first, batch);
+            for (0..n) |i| {
+                const dst = scratch[i * g.page_bytes ..][0..g.page_bytes];
+                if (try rt.manager.hydrateBoundary(slot, @intCast(l), first + @as(u32, @intCast(i)), dst) == .absent) return error.PageNotOnDisk;
+                bufs[i] = dst;
+            }
+            const result = try delta.appendPages(bufs[0..n], crcs[0..n], true);
+            if (result.written != n) return error.IoFailed;
+            for (0..n) |i| delta.commit(@intCast(l), first + @as(u32, @intCast(i)), result.first_file_idx + @as(u32, @intCast(i)), crcs[i]);
+            first += n;
+        }
+    }
+    _ = try delta.seal(id);
+    errdefer tier.dropUnadoptedKvp(id);
+    try tier.adoptSealedKvp(id, null, 0, 0);
+}
+
+pub fn commitKvOffloadSidecar(xfm: *trunk.Trunk, _: *trunk.KVCache, _: ?*const trunk.KVCache, _: usize, tier: *kv_disk_cache.DiskTier, id: u64, pos: usize, _: api.Stream) void {
+    const m = xfm.arch_state.step5.model orelse return;
+    if (m.serves_requests and m.bound == null) return;
+    snapshotRequest(m, tier, id, pos);
+}
+
+pub fn restoreKvOffloadSidecar(xfm: *trunk.Trunk, _: *trunk.KVCache, _: ?[]trunk.SSMCacheEntry, _: ?*trunk.KVCache, tier: *kv_disk_cache.DiskTier, id: u64, pos: usize, _: usize, _: api.Stream) !bool {
+    const m = xfm.arch_state.step5.model orelse return false;
+    const rt = step5_offload.runtimeForModel(m) orelse return false;
+    const slot = m.restored_offload_slot orelse return false;
+    m.restored_offload_slot = null;
+    if (slot >= rt.max_slots or !rt.slot_active[slot]) return false;
+    const r = if (m.serves_requests) blk: {
+        if (slot >= m.seats.len) return false;
+        break :blk m.seats[slot].holder orelse return false;
+    } else m.req();
+    if (r.pos != pos or pos == 0) return false;
+    errdefer {
+        r.reset();
+        _ = rt.endRequest(slot, null) catch {};
+    }
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = try Store.openBaseAtDir(rt.gpa, try tier.kvpDirPath(&buf), id);
+    var owned = true;
+    errdefer if (owned) base.close();
+    const g = rt.geometry;
+    if (base.page_bytes != g.page_bytes or base.layers != g.offloaded_layers) return error.InvalidGeometry;
+    const full: u32 = @intCast(pos / g.page_tokens);
+    const partial = pos % g.page_tokens != 0;
+    for (0..g.offloaded_layers) |l| {
+        for (0..full + @as(u32, @intFromBool(partial))) |p| {
+            if (base.locate(@intCast(l), @intCast(p)) == null) return error.PageNotOnDisk;
+        }
+    }
+    const limits: [step5_offload.max_sparse_layers]u32 = @splat(full);
+    try rt.manager.attachExternalBase(slot, base, limits[0..g.offloaded_layers]);
+    owned = false;
+    for (r.state[0..r.num_layers], 0..) |*st, l| {
+        if (!r.config.isSparseLayer(l)) continue;
+        const off = if (st.dsa.offload) |*o| o else return error.Step5OffloadInactive;
+        if (off.req_slot != slot or off.rt != rt) return error.InvalidSlot;
+        if (partial and !try rt.hydrateBoundaryTail(slot, off.sparse_layer, full, &off.tails)) return error.PageNotOnDisk;
+        rt.noteLayerPos(slot, off.sparse_layer, pos);
+    }
+    return true;
+}
+
+/// Handle holding a pinned `.kvp` base sidecar open across a restored request's lifetime.
+/// Call `close()` after the request finishes (`rt.endRequest`) so `DiskTier` unpins the entry.
+pub const RestoredOffloadBase = struct {
+    tier: *kv_disk_cache.DiskTier,
+    base: kv_disk_cache.DiskTier.KvpBase,
+    req_slot: u8,
+    prefix_tokens: usize,
+    prefix_pages: u32,
+    boundary_hydrated_layers: u32 = 0,
+
+    pub fn close(self: *RestoredOffloadBase) void {
+        self.tier.closeKvpBase(&self.base);
+    }
+};
+
+/// Zero-double-write `.kvp` commit for an offloaded Step-5 request:
+/// 1. Caller commits the `DiskTier` index entry FIRST (producing `entry_id`).
+/// 2. Seals all pinned tail slabs of sparse layers in `states` after syncing the GPU.
+/// 3. Ends `req_slot` on `rt` with `commit_entry = entry_id` (flushes only dirty pages and
+///    atomically renames `live_r<slot>_g<gen>.kvp` -> `e<entry_id>.kvp` + `.kvi`).
+/// 4. Adopts the sealed sidecar into `tier` (updates `kvp_live_bytes`, `kvp_base`, `meta.json` v13).
+pub fn commitOffloadKvp(
+    tier: *kv_disk_cache.DiskTier,
+    rt: *step5_offload.Runtime,
+    states: []step5_store.LayerState,
+    cfg: *const step5_config.Config,
+    req_slot: u8,
+    entry_id: u64,
+    s: api.Stream,
+) !u64 {
+    for (states, 0..) |*st, l| {
+        if (!cfg.isSparseLayer(l)) continue;
+        if (st.* == .dsa) {
+            if (st.dsa.offload) |off| {
+                if (off.rt == rt and off.req_slot == req_slot) {
+                    try st.dsa.sealAllTails(s);
+                }
+            }
+        }
+    }
+    const kvp_bytes = try rt.endRequest(req_slot, entry_id);
+    try tier.adoptSealedKvp(entry_id, null, 0, 0);
+    return kvp_bytes;
+}
+
+/// Two-FD Base+Delta restore + `#640` arbitrary-position prefix truncation + boundary hydration:
+/// 1. Pins `entry_id` on `tier` via `openKvpBase` (prevents eviction/cut/clear while active).
+/// 2. Starts `req_slot` on `rt` backed by read-only `base = .{ .entry_id, .prefix_pages }`
+///    (zero page copies; pages `< prefix_pages` are served directly from `e<entry_id>.kvp`).
+/// 3. Attaches offload to every sparse layer in `states` and, when `prefix_tokens % page_tokens != 0`,
+///    hydrates the partial boundary page (`prefix_pages`) from `base` into a pinned tail slab.
+pub fn restoreOffloadKvp(
+    tier: *kv_disk_cache.DiskTier,
+    rt: *step5_offload.Runtime,
+    states: []step5_store.LayerState,
+    cfg: *const step5_config.Config,
+    req_slot: u8,
+    req_gen: u32,
+    entry_id: u64,
+    prefix_tokens: usize,
+) !RestoredOffloadBase {
+    var base = try tier.openKvpBase(entry_id);
+    errdefer tier.closeKvpBase(&base);
+
+    const rsize: usize = rt.geometry.page_tokens;
+    const prefix_pages: u32 = @intCast(prefix_tokens / rsize);
+    const rem: usize = prefix_tokens % rsize;
+
+    try rt.beginRequest(req_slot, req_gen, .{
+        .entry_id = entry_id,
+        .prefix_pages = prefix_pages,
+    });
+    errdefer _ = rt.endRequest(req_slot, null) catch {};
+
+    var hydrated: u32 = 0;
+    var ord: u8 = 0;
+    for (states, 0..) |*st, l| {
+        if (!cfg.isSparseLayer(l)) continue;
+        defer ord += 1;
+        if (st.* != .dsa) continue;
+        st.dsa.attachOffload(rt, req_slot, ord);
+        st.dsa.pos = prefix_tokens;
+        rt.noteLayerPos(req_slot, ord, prefix_tokens);
+        if (rem > 0) {
+            if (try rt.hydrateBoundaryTail(req_slot, ord, prefix_pages, &st.dsa.offload.?.tails)) {
+                hydrated += 1;
+            }
+        }
+    }
+
+    return .{
+        .tier = tier,
+        .base = base,
+        .req_slot = req_slot,
+        .prefix_tokens = prefix_tokens,
+        .prefix_pages = prefix_pages,
+        .boundary_hydrated_layers = hydrated,
+    };
 }
 
 test "step5 prefix: setDiskGrownSpec sets row_bytes across all supported KV widths (16, 8, 6, 4)" {
@@ -202,6 +446,19 @@ test "step5 prefix: setDiskGrownSpec sets row_bytes across all supported KV widt
         var mc = model.ModelConfig{ .model_type = "step5_vl", .step5 = c, .overrides = .{ .kv_quant = case.kv } };
         try setDiskGrownSpec(a, &mc, &disk);
         try std.testing.expectEqual(step5_bill.stateBytesPerToken(&c, case.bits), disk.grown.?.row_bytes);
+        try std.testing.expect(!disk.kvp_required);
+        mc.kv_offload_active = true;
+        try setDiskGrownSpec(a, &mc, &disk);
+        try std.testing.expect(disk.kvp_required);
+        try std.testing.expectEqualStrings("step5-state-v1-kvoff1", mc.cacheLayoutNamespace().?);
+        var xfm: trunk.Trunk = undefined;
+        const key = (try diskLayoutKey(a, &mc, "", &xfm)).?;
+        defer a.free(key);
+        try std.testing.expectEqualStrings(mc.cacheLayoutNamespace().?, key);
+        for (0..c.num_hidden_layers) |l| if (c.isSparseLayer(l)) {
+            const divs = disk.grown.?.divs[l * per_layer ..];
+            try std.testing.expectEqualSlices(u32, &.{ 0, 0, 0, c.sparse_config.region_block_size }, divs[0..4]);
+        };
     }
 }
 

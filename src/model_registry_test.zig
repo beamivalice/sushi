@@ -3138,3 +3138,8 @@ test "resolveFastModel: enforces static_ceiling_bytes under --max-resident-mem 0
     _ = fast_a;
     _ = fast_b;
 }
+
+test "kv offload configuration failures allow a retry" {
+    try std.testing.expect(sut.LoadAttempt.isRefusal(error.KvOffloadDirInvalid));
+    try std.testing.expect(sut.LoadAttempt.isRefusal(error.KvOffloadSlabTooSmall));
+}

@@ -4274,3 +4274,44 @@ test "core: tail-borrowed store handles MLX lend drain on idle sync, misaligned 
     arena_released = true;
     try t.expectEqual(@as(?plan.region.Layout, null), core.arenaLayout());
 }
+
+test "kv_offload Cooler hooks survive either hosted runtime unloading first" {
+    const Probe = struct {
+        pending: bool = true,
+        aborted: u64 = 0,
+
+        fn abort(ctx: *anyopaque, seq: u64) void {
+            const p: *@This() = @ptrCast(@alignCast(ctx));
+            p.aborted = seq;
+        }
+        fn inflight(ctx: *anyopaque) bool {
+            const p: *@This() = @ptrCast(@alignCast(ctx));
+            return p.pending;
+        }
+        fn drain(ctx: *anyopaque) void {
+            const p: *@This() = @ptrCast(@alignCast(ctx));
+            p.pending = false;
+        }
+    };
+    defer core.resetKvOffloadForTest();
+    for (0..2) |first| {
+        var probes: [2]Probe = @splat(.{});
+        var hooks: [2]core.OffloadRegistration = undefined;
+        for (&hooks, &probes) |*h, *p| h.register(.{ .ctx = p, .abort_fn = Probe.abort, .inflight_fn = Probe.inflight, .drain_fn = Probe.drain });
+        const both = core.test_hooks.externalEventAbort().?;
+        probes[1].pending = false;
+        try std.testing.expect(both.inflight_fn.?(both.ctx));
+        both.drain_fn.?(both.ctx);
+        try std.testing.expect(!both.inflight_fn.?(both.ctx));
+        both.abort_fn(both.ctx, 7);
+        hooks[first].unregister();
+        try std.testing.expect(core.isKvOffloadActive());
+        const remaining = core.test_hooks.externalEventAbort().?;
+        remaining.abort_fn(remaining.ctx, 9);
+        try std.testing.expectEqual(7, probes[first].aborted);
+        try std.testing.expectEqual(9, probes[1 - first].aborted);
+        hooks[1 - first].unregister();
+        try std.testing.expect(!core.isKvOffloadActive());
+        try std.testing.expect(!core.hasExternalEventAbort());
+    }
+}

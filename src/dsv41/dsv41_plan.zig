@@ -133,7 +133,7 @@ fn dryPend(m: *const Model, st: *store_mod.State, n: usize) !void {
     const s = dsv41_model.stateStream(m);
     for (st.layers, 0..) |*ls, li| {
         const r = m.layers[li].ratio;
-        if (ls.comp) |*rows| rows.used = if (r > 0) @min(rows.cap, n / r) else 0;
+        if (ls.comp) |*rows| rows.used = if (m.kv_offload != null) (if (r > 0) n / r else 0) else if (r > 0) @min(rows.cap, n / r) else 0;
         if (ls.idx_k) |*rows| rows.used = if (r > 0) @min(rows.cap, n / r) else 0;
         if (ls.pend_kv.ctx != null) _ = mlx.mlx_array_free(ls.pend_kv);
         if (ls.pend_gate.ctx != null) _ = mlx.mlx_array_free(ls.pend_gate);
@@ -2826,6 +2826,9 @@ pub const EnvelopeKeyInput = struct {
     index_stream_tile: usize = 0,
     prefetch_lead_rows: u8 = 0,
     streaming: cooler_pipelines.EnvelopeStreaming = .{},
+    /// SSD KV-offload state: an offloaded load plans slab-indirect sparse attention and tail packing kernels, so its
+    /// envelope key never collides with an all-RAM run (`EnvelopeKvOffload.off` hashes as before).
+    kv_offload: cooler_pipelines.EnvelopeKvOffload = .{},
     keeps_scales: bool = false,
     has_engram: bool = false,
     stq_experts: bool = false,
@@ -2879,6 +2882,7 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
     }
     var d = cooler_pipelines.beginEnvelopeDigest(envelope_arch, norm.manifest_key, norm.reach, norm.joined, joined_max);
     if (norm.tp != .off) d.addInt("tp prefill rev", tp_prefill_rev);
+    if (norm.kv_offload.enabled) d.addInt("split verify windows", 1);
     d.addInt("async settle", 1);
     cooler_pipelines.hashStruct(&d, norm);
     return d.final();
@@ -2961,6 +2965,7 @@ pub fn envelopeKeyFor(
         .index_stream_tile = m.index_stream_tile,
         .prefetch_lead_rows = m.prefetch_lead_rows,
         .streaming = cooler_pipelines.EnvelopeStreaming.fromEngine(engine != null and !engine.?.plan.resident, engine),
+        .kv_offload = if (m.kv_offload) |rt| cooler_pipelines.EnvelopeKvOffload.on(rt.geometry.page_bytes, @intFromEnum(@import("dsv41_bill.zig").kv_offload.policy), rt.n_slabs) else .off,
         .keeps_scales = if (engine) |e| e.kept != null else false,
         .has_engram = m.hash != null,
         .stq_experts = m.cfg.expert_dec != null,

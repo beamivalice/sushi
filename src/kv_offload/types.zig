@@ -1,0 +1,284 @@
+//! Vocabulary of the KV offload core. Strictly MLX-free and arch-free: `std` only, so lint, billing and every arch
+//! can import it. Nothing here allocates or does I/O.
+
+const std = @import("std");
+
+/// Process-wide bytes of live KV slab-pool backing, the figure D97 bills as `kv_slab` (symmetric with
+/// `expert_io.slab_bytes`). A host-allocated `Pool` adds its backing on init and subtracts it on deinit; whoever
+/// allocates an external `MTLBuffer` for a pool adds and subtracts that buffer's length the same way.
+pub var slab_bytes: std.atomic.Value(u64) = .init(0);
+
+/// `--kv-offload on|off` (default `off`). With `on` the D97 plan sizes the slab pool itself (`autoSlabPoolBytes`);
+/// there is no user-facing pool size.
+pub const Mode = enum(u8) { off, on };
+
+/// How a sparse layer's page set reaches the slab pool before its attention reads it (plan §5).
+pub const Policy = enum(u8) { exact_lookahead, host_predictive_exact, inline_cached };
+
+/// Index of a slab inside the pool's single flat buffer.
+pub const SlabId = u32;
+pub const invalid_slab: SlabId = std.math.maxInt(SlabId);
+
+/// Identity of one KV page. `req_gen` is a monotonic per-slot request generation: bumping it invalidates every page
+/// of the slot's previous request without touching the pool (4 B requests before wrap).
+pub const PageKey = extern struct {
+    req_slot: u8,
+    layer: u8,
+    _pad: u16 = 0,
+    req_gen: u32,
+    page_id: u32,
+
+    pub fn eql(a: PageKey, b: PageKey) bool {
+        return a.req_slot == b.req_slot and a.layer == b.layer and a.req_gen == b.req_gen and a.page_id == b.page_id;
+    }
+
+    /// 64-bit mix of the four fields (splitmix-style finalizer; the pool masks it to its table size).
+    pub fn hash(k: PageKey) u64 {
+        var x: u64 = (@as(u64, k.req_slot) << 56) ^ (@as(u64, k.layer) << 48) ^ (@as(u64, k.req_gen) << 16) ^ @as(u64, k.page_id) *% 0x9E3779B97F4A7C15;
+        x ^= x >> 30;
+        x *%= 0xBF58476D1CE4E5B9;
+        x ^= x >> 27;
+        x *%= 0x94D049BB133111EB;
+        x ^= x >> 31;
+        return x;
+    }
+};
+
+comptime {
+    std.debug.assert(@sizeOf(PageKey) == 12);
+}
+
+/// Per-arch page geometry; the offload core treats a page as `page_bytes` opaque interleaved bytes.
+pub const PageGeometry = struct {
+    /// Native Apple NVMe quantum: every plane of a page is interleaved into one `page_bytes` read.
+    page_bytes: u32 = 16384,
+    page_tokens: u16 = 8,
+    offloaded_layers: u16 = 0,
+    /// Sink + active tail + verify overflow slabs pinned in-pool per `(req_slot, layer)`.
+    pinned_tail_slabs_per_layer: u8 = 3,
+    max_unique_pages_per_window: u32 = 0,
+    max_pinned_windows: u16 = 2,
+    /// RAM-resident per-token side state, billed by the arch, carried for the plan.
+    page_index_bytes_per_token: u32 = 0,
+    summary_bytes_per_token: u32 = 0,
+
+    /// Slabs permanently pinned as tails across `c` concurrent requests.
+    pub fn activeTailSlabs(g: PageGeometry, c: u32) u64 {
+        return @as(u64, c) * g.offloaded_layers * g.pinned_tail_slabs_per_layer;
+    }
+
+    /// Plan §4.1 static admission: `active_tail + c * unique_pages_per_window * pinned_windows + lru_headroom`.
+    /// With this many slabs the evictor can never find every slab pinned, so allocation cannot deadlock.
+    pub fn requiredSlabs(g: PageGeometry, c: u32, lru_headroom_slabs: u32) u64 {
+        const window = @as(u64, c) * g.max_unique_pages_per_window * g.max_pinned_windows;
+        return g.activeTailSlabs(c) + window + lru_headroom_slabs;
+    }
+
+    pub fn valid(g: PageGeometry) bool {
+        return g.page_bytes >= 4096 and g.page_bytes % 4096 == 0 and g.page_tokens > 0 and g.pinned_tail_slabs_per_layer > 0;
+    }
+
+    /// Exact worst-case `.kvp` file size for one active request at `ctx_tokens` when every offloaded layer
+    /// shares this uniform geometry (`4096 B` header + `offloaded_layers * ceil(ctx / page_tokens) * page_bytes`).
+    pub fn spillBytesPerRequest(g: PageGeometry, ctx_tokens: u64) u64 {
+        if (g.offloaded_layers == 0 or g.page_bytes == 0 or g.page_tokens == 0 or ctx_tokens == 0) return 0;
+        const pages = (ctx_tokens +| (g.page_tokens - 1)) / g.page_tokens;
+        return kvp_header_bytes +| (@as(u64, g.offloaded_layers) *| pages *| @as(u64, g.page_bytes));
+    }
+};
+
+/// Leading 4 KiB header of every `.kvp` file (`store.header_bytes`).
+pub const kvp_header_bytes: u64 = 4096;
+/// Free space left untouched on the SSD volume beside live `.kvp` spills (matches `disk_placement.DISK_FREE_RESERVE`).
+pub const disk_free_reserve_bytes: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Worst-case SSD spill bill for `--kv-offload on` at `(context_tokens, max_concurrent)`.
+/// Pure data: shared across startup CLI preflight, `sushi memory-bill`, `/v1/models/load-preview`, and WebUI.
+pub const SsdSpillBill = struct {
+    active: bool = false,
+    /// Worst-case `.kvp` bytes for a single slot at `context_tokens`.
+    per_request_bytes: u64 = 0,
+    /// Worst-case `.kvp` bytes across all `max_concurrent` slots (`max_concurrent * per_request_bytes`).
+    total_bytes: u64 = 0,
+    /// Worst-case bytes that actually spill to SSD (`0` when `total_bytes <= slab_pool_bytes`, i.e. stays Direct-LUT in RAM).
+    live_spill_bytes: u64 = 0,
+    slab_pool_bytes: u64 = 0,
+    context_tokens: u32 = 0,
+    max_concurrent: u32 = 1,
+    /// Raw volume free bytes before the 4 GiB reserve (`null` when volume space could not be probed).
+    free_bytes: ?u64 = null,
+    /// Usable volume bytes after subtracting the 4 GiB reserve (`null` when unreadable).
+    avail_bytes: ?u64 = null,
+    /// Largest context token count that fits in `max(avail_bytes, slab_pool_bytes)` at `max_concurrent`.
+    max_fitting_context: u32 = 0,
+    fits: bool = true,
+};
+
+pub const Config = struct {
+    mode: Mode = .off,
+    /// Sidecar root (`<dir>/kvp/` holds the page files); null keeps pages RAM-only.
+    dir: ?[]const u8 = null,
+};
+
+/// Slabs of headroom the evictor keeps beyond the pinned tails and windows (`PageGeometry.requiredSlabs`).
+pub const auto_lru_headroom_slabs: u32 = 4;
+/// The auto pool targets `auto_working_set_num / auto_working_set_den` (`12x`) times the summed per-layer unique
+/// pages of one resolution window, sizing cleanly to ~1 GiB on Qwen4-35B-A3B c=1 when RAM allows so 64K stays
+/// near-0-miss and 800K retains a much larger hot working set while leaving >2 GiB headroom for 1M auto-context.
+pub const auto_working_set_num: u64 = 12;
+pub const auto_working_set_den: u64 = 1;
+/// The auto pool is rounded up to this granule.
+pub const auto_pool_granule_bytes: u64 = 64 << 20;
+/// Maximum per-seat auto slab pool target (`1 GiB` per concurrent seat, leaving >= 2 GiB headroom
+/// for 1M auto-context on a 32 GB Mac while keeping 64K 100% RAM-resident at c=1).
+pub const auto_seat_cap_bytes: u64 = 1024 << 20;
+/// The auto pool never exceeds `avail_room / auto_room_divisor` (a 6th of the room the plan may use,
+/// leaving >= 83% of remaining headroom for per-token context growth).
+pub const auto_room_divisor: u64 = 6;
+
+/// D97's deterministic slab-pool size for `--kv-offload on`: `12x` the summed unique pages of one window across
+/// `max_conc` requests and every offloaded layer, plus the pinned tails and LRU headroom, rounded up to
+/// `auto_pool_granule_bytes`, clamped between the static admission minimum (`PageGeometry.requiredSlabs`: the evictor
+/// can never find every slab pinned) and `min(conc * auto_seat_cap_bytes, avail_room / auto_room_divisor)`
+/// (page-aligned; the minimum wins when the room is smaller). `override_bytes != 0` (the internal
+/// `SUSHI_KV_OFFLOAD_RAM_MB` benchmark knob) replaces the target but is still raised to the minimum.
+pub fn autoSlabPoolBytes(g: PageGeometry, max_conc: u32, avail_room: u64, override_bytes: u64) u64 {
+    if (g.offloaded_layers == 0 or g.page_bytes == 0) return 0;
+    const conc: u32 = @max(max_conc, 1);
+    const page: u64 = g.page_bytes;
+    const min_bytes: u64 = g.requiredSlabs(conc, auto_lru_headroom_slabs) *| page;
+    if (override_bytes != 0) return @max(override_bytes -| (override_bytes % page), min_bytes);
+    const window: u64 = @as(u64, conc) *| g.offloaded_layers *| g.max_unique_pages_per_window;
+    const ws_slabs: u64 = (window *| auto_working_set_num +| (auto_working_set_den - 1)) / auto_working_set_den;
+    const wanted: u64 = (ws_slabs +| g.activeTailSlabs(conc) +| auto_lru_headroom_slabs) *| page;
+    const seat_cap: u64 = @as(u64, conc) *| auto_seat_cap_bytes;
+    const cap_raw: u64 = @min(avail_room / auto_room_divisor, seat_cap);
+    const cap: u64 = cap_raw -| (cap_raw % page);
+    const rounded = std.mem.alignForward(u64, wanted, auto_pool_granule_bytes);
+    return @max(min_bytes, @min(rounded, cap));
+}
+
+/// Counters snapshot (`KvOffloadManager.stats`).
+pub const OffloadStats = struct {
+    pool_hits: u64 = 0,
+    pool_misses: u64 = 0,
+    evictions: u64 = 0,
+    /// Pages invalidated by truncation or a generation bump.
+    invalidated: u64 = 0,
+    preads: u64 = 0,
+    pread_bytes: u64 = 0,
+    pwrites: u64 = 0,
+    pwrite_bytes: u64 = 0,
+    /// Flushes deferred because the governor reported a P0/expert read in flight.
+    pwrite_yields: u64 = 0,
+    dirty_pages: u32 = 0,
+    resident_pages: u32 = 0,
+    pinned_pages: u32 = 0,
+    free_slabs: u32 = 0,
+
+    pub fn hitRate(s: OffloadStats) f64 {
+        const total = s.pool_hits + s.pool_misses;
+        if (total == 0) return 1.0;
+        return @as(f64, @floatFromInt(s.pool_hits)) / @as(f64, @floatFromInt(total));
+    }
+};
+
+/// The static pool plan for one load: how many slabs fit, whether `max_c` requests are admitted.
+pub const HostPlan = struct {
+    geometry: PageGeometry = .{},
+    n_slabs: u64 = 0,
+    pool_bytes: u64 = 0,
+    lru_headroom_slabs: u32 = 0,
+    /// Concurrency asked for / largest concurrency the pool statically admits (`0` if even one is refused).
+    requested_c: u32 = 0,
+    admitted_c: u32 = 0,
+    required_slabs: u64 = 0,
+
+    pub fn admitsRequested(p: HostPlan) bool {
+        return p.admitted_c >= p.requested_c and p.requested_c > 0;
+    }
+
+    /// Sizes the plan for `ram_bytes` of pool RAM.
+    pub fn compute(geometry: PageGeometry, ram_bytes: u64, requested_c: u32, lru_headroom_slabs: u32) HostPlan {
+        const n_slabs = if (geometry.page_bytes == 0) 0 else ram_bytes / geometry.page_bytes;
+        var admitted: u32 = 0;
+        var c: u32 = 1;
+        while (c <= requested_c) : (c += 1) {
+            if (geometry.requiredSlabs(c, lru_headroom_slabs) > n_slabs) break;
+            admitted = c;
+        }
+        return .{
+            .geometry = geometry,
+            .n_slabs = n_slabs,
+            .pool_bytes = n_slabs * geometry.page_bytes,
+            .lru_headroom_slabs = lru_headroom_slabs,
+            .requested_c = requested_c,
+            .admitted_c = admitted,
+            .required_slabs = geometry.requiredSlabs(requested_c, lru_headroom_slabs),
+        };
+    }
+};
+
+test "PageKey is 12 bytes, hashes all four fields, and compares field-wise" {
+    const a: PageKey = .{ .req_slot = 1, .layer = 2, .req_gen = 3, .page_id = 4 };
+    try std.testing.expect(a.eql(a));
+    inline for (.{ "req_slot", "layer", "req_gen", "page_id" }) |f| {
+        var b = a;
+        @field(b, f) += 1;
+        try std.testing.expect(!a.eql(b));
+        try std.testing.expect(a.hash() != b.hash());
+    }
+}
+
+test "geometry required slabs matches plan 4.1 and HostPlan admits the largest fitting concurrency" {
+    const g: PageGeometry = .{ .offloaded_layers = 23, .max_unique_pages_per_window = 100, .max_pinned_windows = 2 };
+    // tails: c*23*3 = 69c ; windows: c*100*2 = 200c ; headroom 10.
+    try std.testing.expectEqual(@as(u64, 69 + 200 + 10), g.requiredSlabs(1, 10));
+    try std.testing.expectEqual(@as(u64, 4 * 269 + 10), g.requiredSlabs(4, 10));
+    const plan = HostPlan.compute(g, (3 * 269 + 10) * 16384, 4, 10);
+    try std.testing.expectEqual(@as(u32, 3), plan.admitted_c);
+    try std.testing.expect(!plan.admitsRequested());
+    const plan2 = HostPlan.compute(g, (4 * 269 + 10) * 16384, 4, 10);
+    try std.testing.expect(plan2.admitsRequested());
+    try std.testing.expectEqual(@as(u32, 0), HostPlan.compute(g, 1024, 2, 0).admitted_c);
+}
+
+test "autoSlabPoolBytes: deterministic, granule-rounded, clamped between the static minimum and the room cap, and honors the override above the minimum" {
+    const t = std.testing;
+    const MiB: u64 = 1 << 20;
+    const GiB: u64 = 1 << 30;
+    // Qwen4-35B-A3B resident: 10 trunk QSA layers, 513 unique pages per window -> 12x = ~962 MiB -> 1024 MiB granule.
+    const g10: PageGeometry = .{ .offloaded_layers = 10, .max_unique_pages_per_window = 513, .max_pinned_windows = 2 };
+    try t.expectEqual(@as(u64, 1024) * MiB, autoSlabPoolBytes(g10, 1, 32 * GiB, 0));
+    // Qwen4 + MTP: 11 offloaded layers, 513 unique pages per window, 3 pinned tails, 2 pinned windows.
+    const g: PageGeometry = .{ .offloaded_layers = 11, .max_unique_pages_per_window = 513, .max_pinned_windows = 2 };
+    const min1 = g.requiredSlabs(1, auto_lru_headroom_slabs) * g.page_bytes;
+    // 12 x (11 * 513) slabs + tails + headroom = ~1058 MiB, capped at 1024 MiB/seat.
+    const auto1 = autoSlabPoolBytes(g, 1, 32 * GiB, 0);
+    try t.expectEqual(@as(u64, 1024) * MiB, auto1);
+    try t.expectEqual(auto1, autoSlabPoolBytes(g, 1, 32 * GiB, 0));
+    try t.expect(auto1 >= min1 and auto1 % auto_pool_granule_bytes == 0 and auto1 % g.page_bytes == 0);
+    // More concurrency, more pool, never below the static admission minimum for that concurrency.
+    const auto4 = autoSlabPoolBytes(g, 4, 128 * GiB, 0);
+    try t.expect(auto4 > auto1);
+    try t.expect(auto4 >= g.requiredSlabs(4, auto_lru_headroom_slabs) * g.page_bytes);
+    // The room cap (avail_room / 6, page-aligned) shrinks the pool, and the admission minimum always wins.
+    const cap_1g = (1 * GiB / auto_room_divisor) - ((1 * GiB / auto_room_divisor) % g.page_bytes);
+    try t.expectEqual(cap_1g, autoSlabPoolBytes(g, 1, 1 * GiB, 0));
+    try t.expectEqual(@as(u64, 0), autoSlabPoolBytes(g, 1, 1 * GiB, 0) % g.page_bytes);
+    try t.expectEqual(min1, autoSlabPoolBytes(g, 1, 64 * MiB, 0));
+    // The benchmark override replaces the target (page aligned) but is raised to the minimum.
+    try t.expectEqual(@as(u64, 100) * MiB, autoSlabPoolBytes(g, 1, 32 * GiB, 100 * MiB));
+    try t.expectEqual(min1, autoSlabPoolBytes(g, 1, 32 * GiB, 1 * MiB));
+    // Nothing offloadable, nothing pooled.
+    try t.expectEqual(@as(u64, 0), autoSlabPoolBytes(.{}, 1, 32 * GiB, 0));
+    try t.expectEqual(@as(u64, 0), autoSlabPoolBytes(.{ .offloaded_layers = 4, .page_bytes = 0 }, 1, 32 * GiB, 0));
+}
+
+test "OffloadStats hit rate" {
+    var s: OffloadStats = .{};
+    try std.testing.expectEqual(@as(f64, 1.0), s.hitRate());
+    s.pool_hits = 9;
+    s.pool_misses = 1;
+    try std.testing.expectApproxEqAbs(@as(f64, 0.9), s.hitRate(), 1e-9);
+}

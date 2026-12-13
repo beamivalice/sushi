@@ -46,6 +46,7 @@ test {
     _ = @import("arch/prefix_controller.zig");
     _ = @import("arch/flags.zig");
     _ = @import("arch/memory_bill.zig");
+    _ = @import("arch/kv_offload.zig");
     _ = @import("arch/traits.zig");
     _ = @import("expert_drop.zig");
     _ = @import("expert_plan.zig");

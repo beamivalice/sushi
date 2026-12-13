@@ -115,7 +115,8 @@ pub fn packedPrefillEligible(slot: *const Slot) bool {
     if (!qwen4_config.supportsBatchedRows(cfg)) return false;
     const handle = slot.model.handle orelse return false;
     const xfm = arch_handle.trunk(handle);
-    if (xfm.expert_stream != null) return false;
+    // Packed prompts share a forward without per-request slab ownership.
+    if (xfm.expert_stream != null or xfm.arch_state.qwen4.kv_offload != null) return false;
     if (xfm.arch_state.qwen4.loop) |lp| if (lp.isActive()) return false;
     if (slot.cancelled.load(.acquire)) return false;
     if (slot.vision_embeddings != null or slot.deferred_media != null or slot.media_start != null) return false;

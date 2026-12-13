@@ -124,6 +124,13 @@ pub const IndexEntry = struct {
     /// `prefix_cache.crossKeyBoundary`; a commit applies that rule with no chain (`commitShares`).
     vision_key: u64 = 0,
     media_start: ?u32 = null,
+    /// v13: bytes of this entry's SSD page-offload sidecar (`<root>/kvp/e<id>.kvp` + `.kvi`), the KV pages the
+    /// offload engine spilled and that a restore reads in place; 0 = none. NOT part of `bytes` / `total_bytes`: the
+    /// tier bills them apart (`kvp_live_bytes`) and the scan drops the sidecar when its files do not match.
+    kvp_bytes: u64 = 0,
+    /// v13: the sealed entry whose pages this sidecar's first pages are, read through; 0 = a stand-alone sidecar.
+    /// An entry other sidecars chain on is never evicted before them.
+    kvp_base: u64 = 0,
     /// In-process LRU stamp; seeded from meta.json mtime order at scan.
     last_used: u64,
     /// Read-only hit bumped `last_used` in memory without rewriting `meta.json`; flushed as a VFS `.touch` on shutdown.
@@ -184,12 +191,14 @@ pub fn shrinkOwned(comptime T: type, allocator: std.mem.Allocator, slice: *[]T, 
 }
 
 /// The newest manifest version this reader restores; an older one just carries none of the newer state.
-pub const META_VERSION_MAX: u64 = 12;
+pub const META_VERSION_MAX: u64 = 13;
 
 /// The lowest manifest version that describes this entry. The version is a compatibility
 /// claim: an older reader accepts only 2..4, so stamping v6 unconditionally made a binary
 /// downgrade discard the whole tier. v6 = inherited chunks, v5 = the MTP head's QSA half.
 pub fn metaVersionFor(e: IndexEntry) u8 {
+    // v13: an older reader would restore the entry without the sidecar's pages and bill none of its bytes.
+    if (e.kvp_bytes > 0) return 13;
     // v12: an older reader would take the sidecar's tail rows for the whole history.
     if (e.spec_segs.len > 0 or e.qsa_segs.len > 0) return 12;
     // v11: an older reader would look for rows in the point files, which keep only the ones past the segments.
@@ -276,6 +285,8 @@ pub fn renderMeta(a: std.mem.Allocator, out: *std.ArrayList(u8), e: IndexEntry, 
         if (e.spec_mtp) |sm| try writeSpecMetaJson(a, out, "mtp", sm);
         try out.appendSlice(a, "}");
     }
+    // v13: the page-offload sidecar's size and the entry it chains on.
+    if (e.kvp_bytes > 0) try out.print(a, ",\"kvp\":{{\"bytes\":{d},\"base\":{d}}}", .{ e.kvp_bytes, e.kvp_base });
     try out.appendSlice(a, "}");
 }
 
@@ -414,6 +425,9 @@ pub const SpecSidecar = struct { bytes: u64, dflash: ?SpecMeta, mtp: ?SpecMeta, 
 
 pub const MediaMeta = struct { key: u64, start: u32 };
 
+/// The v13 page-offload sidecar a manifest records.
+pub const KvpMeta = struct { bytes: u64, base: u64 };
+
 /// What a manifest says, before any file is checked against it. The lists borrow the parsed JSON.
 pub const Manifest = struct {
     version: u64,
@@ -430,6 +444,7 @@ pub const Manifest = struct {
     qsa_history: ?QsaHistoryMeta,
     spec: ?SpecSidecar,
     media: ?MediaMeta,
+    kvp: ?KvpMeta = null,
 };
 
 /// Null when the manifest is not one this build can restore: an unknown version, a missing or ill-typed
@@ -484,6 +499,14 @@ pub fn parseManifest(obj: std.json.ObjectMap) ?Manifest {
         spec = .{ .bytes = bytes, .dflash = parseSpecMeta(so, "dflash"), .mtp = parseSpecMeta(so, "mtp"), .segs = parseSegs(so) };
     }
 
+    // v13: a sidecar section without its size is as good as none.
+    var kvp: ?KvpMeta = null;
+    if (obj.get("kvp")) |kv| kvp_blk: {
+        if (kv != .object) break :kvp_blk;
+        const bytes = jsonU64(kv.object, "bytes") orelse break :kvp_blk;
+        kvp = .{ .bytes = bytes, .base = jsonU64(kv.object, "base") orelse 0 };
+    }
+
     // A record claiming media must say where it starts: a key without a boundary would be matched by
     // nothing (`crossKeyBoundary` needs one of the two), so the pair is read together or neither is.
     var media: ?MediaMeta = null;
@@ -514,6 +537,7 @@ pub fn parseManifest(obj: std.json.ObjectMap) ?Manifest {
         .qsa_history = qsa_history,
         .spec = spec,
         .media = media,
+        .kvp = kvp,
     };
 }
 
@@ -557,6 +581,7 @@ pub const OwnedManifest = struct {
     qsa_history: ?OwnedQsaHistoryMeta,
     spec: ?OwnedSpecSidecar,
     media: ?MediaMeta,
+    kvp: ?KvpMeta = null,
 
     pub fn deinit(self: *OwnedManifest) void {
         self.arena.deinit();
@@ -1001,6 +1026,34 @@ fn scanRingArray(scanner: *std.json.Scanner, a: std.mem.Allocator) ScanErr![]con
     return list.toOwnedSlice(a);
 }
 
+/// The v13 `kvp` section: `bytes` is required (a section without it is none), `base` is optional and defaults to 0.
+fn scanKvpObject(scanner: *std.json.Scanner, a: std.mem.Allocator) ScanErr!?KvpMeta {
+    var bytes: ?u64 = null;
+    var base: u64 = 0;
+    var seen: SeenKeys = .{};
+    while (true) {
+        const ktok = try scanNext(scanner, a);
+        if (ktok == .object_end) break;
+        const key = tokenString(ktok) orelse return error.InvalidJson;
+        if (std.mem.eql(u8, key, "bytes")) {
+            try seen.markKnown(0);
+            const vtok = try scanNext(scanner, a);
+            bytes = tokenU64(vtok);
+            if (bytes == null) try scanSkipFromToken(scanner, a, vtok);
+        } else if (std.mem.eql(u8, key, "base")) {
+            try seen.markKnown(1);
+            const vtok = try scanNext(scanner, a);
+            base = tokenU64(vtok) orelse 0;
+            if (tokenU64(vtok) == null) try scanSkipFromToken(scanner, a, vtok);
+        } else {
+            try seen.markExtra(a, key);
+            try scanSkip(scanner, a);
+        }
+    }
+    const b = bytes orelse return null;
+    return .{ .bytes = b, .base = base };
+}
+
 fn scanQsaHistoryObject(scanner: *std.json.Scanner, a: std.mem.Allocator) ScanErr!?OwnedQsaHistoryMeta {
     var bytes: ?u64 = null;
     var rows: ?u32 = null;
@@ -1129,6 +1182,7 @@ const ParsedManifestFields = struct {
     qsa_history: ?OwnedQsaHistoryMeta,
     spec: ?OwnedSpecSidecar,
     media: ?MediaMeta,
+    kvp: ?KvpMeta,
 };
 
 /// Single-pass streaming `std.json.Scanner` equivalent of `std.json.parseFromSlice` + `parseManifest`.
@@ -1156,6 +1210,7 @@ pub fn parseManifestSlice(allocator: std.mem.Allocator, content: []const u8) ?Ow
         .qsa_history = fields.qsa_history,
         .spec = fields.spec,
         .media = fields.media,
+        .kvp = fields.kvp,
     };
 }
 
@@ -1184,6 +1239,7 @@ fn parseManifestSliceInner(a: std.mem.Allocator, content: []const u8) ?ParsedMan
     var media_bad = false;
     var media_key: ?u64 = null;
     var media_start: ?u32 = null;
+    var kvp: ?KvpMeta = null;
 
     var seen: SeenKeys = .{};
     while (true) {
@@ -1297,6 +1353,15 @@ fn parseManifestSliceInner(a: std.mem.Allocator, content: []const u8) ?ParsedMan
                 spec = null;
                 scanSkipFromToken(&scanner, a, vtok) catch return null;
             }
+        } else if (std.mem.eql(u8, key, "kvp")) {
+            seen.markKnown(16) catch return null;
+            const vtok = scanNext(&scanner, a) catch return null;
+            if (vtok == .object_begin) {
+                kvp = scanKvpObject(&scanner, a) catch return null;
+            } else {
+                kvp = null;
+                scanSkipFromToken(&scanner, a, vtok) catch return null;
+            }
         } else if (std.mem.eql(u8, key, "media")) {
             seen.markKnown(15) catch return null;
             media_seen = true;
@@ -1374,6 +1439,7 @@ fn parseManifestSliceInner(a: std.mem.Allocator, content: []const u8) ?ParsedMan
         .qsa_history = qsa_history,
         .spec = spec,
         .media = media,
+        .kvp = kvp,
     };
 }
 
@@ -1623,7 +1689,7 @@ test "manifest: qsa_history pooled flag defaults true on legacy manifests and ro
 test "manifest: a record this build cannot restore parses to null" {
     const base = "\"kv_len\":600,\"tokens\":3,\"has_tools\":false,\"scheme\":\"off\",\"chunk_tokens\":1024,\"chunk_bytes\":[]";
     const bad = [_][]const u8{
-        "{\"v\":13," ++ base ++ "}",
+        "{\"v\":14," ++ base ++ "}",
         "{\"v\":1," ++ base ++ "}",
         "{" ++ base ++ "}",
         "{\"v\":4,\"tokens\":3,\"has_tools\":false,\"scheme\":\"off\",\"chunk_tokens\":1024,\"chunk_bytes\":[]}",
@@ -1982,12 +2048,54 @@ fn expectManifestParity(raw: []const u8) !void {
         }
     }
     try testing.expectEqual(dom.media, sc.media);
+    try testing.expectEqual(dom.kvp, sc.kvp);
+}
+
+test "manifest: kvp sidecar bytes and base round-trip through renderMeta and both parsers; v13 only when a sidecar exists" {
+    var e = fullEntry();
+    try testing.expect(metaVersionFor(e) != 13);
+    e.kvp_bytes = 5 * 1024 * 1024;
+    e.kvp_base = 41;
+    try testing.expectEqual(@as(u8, 13), metaVersionFor(e));
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(testing.allocator);
+    try renderMeta(testing.allocator, &buf, e, 1024);
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, buf.items, .{});
+    defer parsed.deinit();
+    const dom = parseManifest(parsed.value.object) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(KvpMeta{ .bytes = 5 * 1024 * 1024, .base = 41 }, dom.kvp.?);
+    var sc = parseManifestSlice(testing.allocator, buf.items) orelse return error.TestUnexpectedResult;
+    defer sc.deinit();
+    try testing.expectEqual(dom.kvp, sc.kvp);
+    try testing.expectEqual(@as(u64, 13), sc.version);
+    // An older manifest parses with no sidecar.
+    var old = fullEntry();
+    buf.clearRetainingCapacity();
+    try renderMeta(testing.allocator, &buf, old, 1024);
+    var sc2 = parseManifestSlice(testing.allocator, buf.items) orelse return error.TestUnexpectedResult;
+    defer sc2.deinit();
+    try testing.expect(sc2.kvp == null);
+    old.kvp_base = 9; // a base with no sidecar writes nothing
+    try testing.expect(metaVersionFor(old) != 13);
 }
 
 test "parseManifestSlice matches DOM parseManifest bit-for-bit across v2..v12, key orders, salvage, and malformed inputs" {
     const samples = [_][]const u8{
         // Full v12 manifest with every optional section, hex media key > maxInt(i64), head marks, and unknown fields.
         \\{"v":12,"kv_len":512,"tokens":600,"has_tools":true,"scheme":"affine","bits":8,"group_size":64,"chunk_tokens":256,"inherited_chunks":1,"bytes":99999,"extra_nested":{"a":[1,2,{"b":true}]},"chunk_bytes":[4096,4096],"ssm":[{"pos":256,"bytes":128},{"pos":"bad"},{"pos":512,"bytes":256}],"grown":{"span":256,"inherited":1,"bytes":[1024,2048]},"ring":[{"pos":256,"rows":64,"bytes":512},{"pos":512,"rows":64,"bytes":512}],"media":{"key":"fedcba9876543210","start":12},"qsa_history":{"bytes":8192,"rows":512,"inherited":true,"pooled":false,"segs":{"inherited":1,"files":[[512,"abcdef01"],[512,"12345678"]]}},"spec":{"bytes":2048,"segs":{"inherited":0,"files":[[256,"deadbeef"]]},"dflash":{"base":0,"step":16,"layers":4,"scheme":"off","bits":0,"group_size":0},"mtp":{"base":0,"step":32,"layers":2,"scheme":"affine","bits":4,"group_size":64,"head":{"pos_base":0,"ratio":4,"pooled":true,"rows":8,"marks":[16,32]}}}}
+        ,
+        // v13 page-offload sidecar: full, base omitted, bytes missing (section ignored), wrong type, unknown nested key.
+        \\{"v":13,"kv_len":256,"tokens":256,"has_tools":false,"scheme":"off","chunk_tokens":256,"chunk_bytes":[1024],"kvp":{"bytes":123456,"base":7,"extra":[1]}}
+        ,
+        \\{"v":13,"kv_len":256,"tokens":256,"has_tools":false,"scheme":"off","chunk_tokens":256,"chunk_bytes":[1024],"kvp":{"bytes":99}}
+        ,
+        \\{"v":13,"kv_len":256,"tokens":256,"has_tools":false,"scheme":"off","chunk_tokens":256,"chunk_bytes":[1024],"kvp":{"base":3}}
+        ,
+        \\{"v":13,"kv_len":256,"tokens":256,"has_tools":false,"scheme":"off","chunk_tokens":256,"chunk_bytes":[1024],"kvp":5}
+        ,
+        \\{"v":13,"kv_len":256,"tokens":256,"has_tools":false,"scheme":"off","chunk_tokens":256,"chunk_bytes":[1024],"kvp":{"bytes":"bad","base":-1}}
+        ,
+        \\{"v":13,"kv_len":256,"tokens":256,"has_tools":false,"scheme":"off","chunk_tokens":256,"chunk_bytes":[1024],"kvp":{"bytes":1,"bytes":2}}
         ,
         // Minimal v2 pure-attention manifest.
         \\{"v":2,"kv_len":256,"tokens":256,"has_tools":false,"scheme":"off","bits":0,"group_size":0,"chunk_tokens":256,"chunk_bytes":[1024]}
