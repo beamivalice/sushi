@@ -3984,9 +3984,11 @@ test "decodeTickWith: interleaved prefill preserves per-model DecodeShare baseli
 
     // 3. >MAX_DECODE_MODELS (17 distinct active models) falls back to an unpartitioned tick so model #17 never starves.
     sch.decoding.clearRetainingCapacity();
-    var many_models: [sched_policy.MAX_DECODE_MODELS + 1]LoadedModel = undefined;
-    var many_slots: [sched_policy.MAX_DECODE_MODELS + 1]Slot = undefined;
-    for (&many_models, &many_slots, 0..) |*m, *slot, idx| {
+    const many_models = try allocator.alloc(LoadedModel, sched_policy.MAX_DECODE_MODELS + 1);
+    defer allocator.free(many_models);
+    const many_slots = try allocator.alloc(Slot, sched_policy.MAX_DECODE_MODELS + 1);
+    defer allocator.free(many_slots);
+    for (many_models, many_slots, 0..) |*m, *slot, idx| {
         m.* = undefined;
         m.config = &cfg;
         m.handle = null;
