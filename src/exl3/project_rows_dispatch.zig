@@ -136,6 +136,7 @@ pub fn projectColumns(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_arra
     if (mode.thru_bf16) {
         var inner_mode = mode;
         inner_mode.thru_bf16 = false;
+        inner_mode.i8_row32 = false;
         inner_mode.out_f32 = false;
         var xb = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(xb);
@@ -657,6 +658,7 @@ pub fn projectRows(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, 
     if (mode.thru_bf16 and (kernels.activeDecode().codebook == .pair1 or mlx.mlx_array_dtype(x) == .float16)) {
         var inner_mode = mode;
         inner_mode.thru_bf16 = false;
+        inner_mode.i8_row32 = false;
         inner_mode.out_f32 = false;
         var xb = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(xb);

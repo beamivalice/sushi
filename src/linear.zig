@@ -214,7 +214,7 @@ pub const Linear = union(enum) {
         return self.applyImpl(ctx, x, null, true);
     }
 
-    /// Joined `17..32`-row trellis projection on Sushi Cooler: routes eligible contiguous EXL3 banks through
+    /// Joined `17..64`-row trellis projection on Sushi Cooler: routes eligible contiguous EXL3 banks through
     /// precompiled `projectRowsI8` (`sushi_exl3_dense_row32_i8`) inside the caller's `GemmScope`, leaving
     /// `<= 16` rows, stacked banks, non-NAX hardware, and legacy MLX streams on `apply`.
     pub fn applyJoinedTrellis(self: *const Linear, ctx: Ctx, x: mlx.mlx_array) !mlx.mlx_array {
@@ -235,14 +235,7 @@ pub const Linear = union(enum) {
         var flat = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(flat);
         try mlx.check(mlx.mlx_reshape(&flat, x, &[_]c_int{ rows, in_dim }, 2, ctx.s));
-        const joined_was = exl3_trunk.joinedRows(false);
-        defer _ = exl3_trunk.joinedRows(joined_was);
-        try t.dec.requireTable();
-        sushi_exl3.kernels.setDecodeParams(t.dec);
-        if (!sushi_exl3.project_rows.projectRowsI8Serves(flat, t.w, t.suh, t.svh, mode)) {
-            _ = exl3_trunk.joinedRows(joined_was);
-            return self.apply(ctx, x);
-        }
+        if (!sushi_exl3.project_rows.projectRowsI8ServesFor(flat, t.w, t.suh, t.svh, mode, t.dec)) return self.apply(ctx, x);
         const y = try sushi_exl3.linear.linearWith(
             ctx.s,
             flat,

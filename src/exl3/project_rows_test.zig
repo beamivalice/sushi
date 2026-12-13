@@ -2902,20 +2902,14 @@ pub fn testCase22() !void {
         try t.expect(!row32EpilogueFits(.row_major, 4096, 1024, rows, 8, 80, .bfloat16, mode_on, dec, false));
     }
 
-    // 4. Out-of-range rows (> 32) and test force seams cleanly fall back.
-    try t.expectEqual(Row32Route.fallback, row32I8Route(5120, 1280, 33, 1, 80, .bfloat16, mode_on, dec, true));
-    try t.expect(!segmentedRow32I8Fits(5120, 1792, .{ 1280, 1792, 1792 }, 33, 80, .bfloat16, mode_on, dec, true));
+    // 4. Out-of-range rows (> 64) and test force seams cleanly fall back.
+    try t.expectEqual(Row32Route.fallback, row32I8Route(5120, 1280, 65, 1, 80, .bfloat16, mode_on, dec, true));
+    try t.expect(!segmentedRow32I8Fits(5120, 1792, .{ 1280, 1792, 1792 }, 65, 80, .bfloat16, mode_on, dec, true));
     {
         pr.nax_force = false;
         defer pr.nax_force = null;
         try t.expectEqual(Row32Route.fallback, row32I8Route(5120, 1280, 24, 1, 80, .bfloat16, mode_on, dec, true));
     }
-    {
-        pr.dyn_rows = true;
-        defer pr.dyn_rows = false;
-        try t.expectEqual(Row32Route.fallback, row32I8Route(5120, 1280, 24, 1, 80, .bfloat16, mode_on, dec, true));
-    }
-
     // 5. Column-slice TileView validation for sushi_exl3_dense_row32_i8_columns (bounds, alignment, full input range).
     try t.expect(tileViewFitsRow32(.{ .it_lo = 0, .ot_lo = 0, .it = 320, .ot = 80 }, 320, 112));
     try t.expect(tileViewFitsRow32(.{ .it_lo = 0, .ot_lo = 80, .it = 320, .ot = 32 }, 320, 112));
@@ -2977,4 +2971,184 @@ pub fn testCase24() !void {
     try t.expect(std.mem.indexOf(u8, src.ROWS_NAX_DYN_SOURCE, "prep + (buf * RN + xrow) * uint(CHUNK);") != null);
     try t.expect(std.mem.indexOf(u8, src.ROWS_NAX_ROPE_SOURCE, "if constexpr (NBUF == 1u) {") != null);
     try t.expect(std.mem.indexOf(u8, src.ROWS_NAX_ROPE_SOURCE, "exl3_rope_lane<OutT>") != null);
+}
+
+pub fn testCase25() !void {
+    const t = std.testing;
+    const dec = exl3.Decode.tabled(.spec1, .w15);
+    const mode: Mode = .{ .exact = true, .wide = true, .i8_row32 = true };
+    const was = pr.dyn_rows;
+    pr.dyn_rows = true;
+    defer pr.dyn_rows = was;
+    for ([_]c_int{ 17, 24, 32, 33, 40, 48, 63, 64 }) |rows| {
+        try t.expectEqual(Row32Route.row32_i8_split, row32I8Route(2048, 2048, rows, 1, 64, .bfloat16, mode, dec, true));
+        try t.expect(segmentedRow32I8Fits(2560, 16384, .{ 10240, 16384, 16384 }, rows, 64, .bfloat16, mode, dec, true));
+        try t.expect(segmentedRow32I8Fits(2560, 7168, .{ 6144, 6656, 7168 }, rows, 64, .bfloat16, mode, dec, true));
+        try t.expect(segmentedRow32I8Fits(2560, 1280, .{ 640, 1280, 1280 }, rows, 64, .bfloat16, mode, dec, true));
+        try t.expect(segmentedRow32I8Fits(2048, 12288, .{ 8192, 12288, 12288 }, rows, 64, .bfloat16, mode, dec, true));
+        try t.expect(segmentedRow32I8Fits(2048, 5120, .{ 4096, 4608, 5120 }, rows, 64, .bfloat16, mode, dec, true));
+        try t.expect(segmentedRow32I8Fits(2048, 1024, .{ 512, 1024, 1024 }, rows, 64, .bfloat16, mode, dec, true));
+        if (rows > 32) {
+            try t.expectEqual(Row32Route.fallback, row32I8Route(2048, 2048, rows, 2, 64, .bfloat16, mode, dec, true));
+            try t.expect(!row32EpilogueFits(.rope, 2048, 2048, rows, 1, 64, .bfloat16, mode, dec, true));
+        }
+    }
+    for ([_]c_int{ 1, 16, 65 }) |rows| {
+        try t.expect(!segmentedRow32I8Fits(2048, 1024, .{ 512, 1024, 1024 }, rows, 64, .bfloat16, mode, dec, true));
+    }
+    var off = mode;
+    off.i8_row32 = false;
+    try t.expectEqual(Row32Route.fallback, row32I8Route(2048, 2048, 40, 1, 64, .bfloat16, off, dec, true));
+    off = mode;
+    off.thru_bf16 = true;
+    try t.expectEqual(Row32Route.fallback, row32I8Route(2048, 2048, 40, 1, 64, .bfloat16, off, dec, true));
+    try t.expectEqual(Row32Route.fallback, row32I8Route(2048, 2048, 40, 1, 64, .bfloat16, mode, dec, false));
+    const prev = pr.nax_geom_force;
+    pr.nax_geom_force = .{ .kph = 1, .nsplit = 1 };
+    defer pr.nax_geom_force = prev;
+    try t.expectEqual(Row32Route.fallback, row32I8Route(2048, 2048, 40, 1, 64, .bfloat16, mode, dec, true));
+}
+
+fn expectJoinedParity(got: []const u16, ref: []const u16) !void {
+    var err: f64 = 0;
+    var power: f64 = 0;
+    for (got, ref) |g, r| {
+        const value: f64 = @as(f32, @bitCast(@as(u32, g) << 16));
+        const want: f64 = @as(f32, @bitCast(@as(u32, r) << 16));
+        try std.testing.expect(std.math.isFinite(value) and std.math.isFinite(want));
+        err += (value - want) * (value - want);
+        power += want * want;
+    }
+    // A silent fall back to the BF16 reference would have zero error.
+    try std.testing.expect(err > 0 and power > 0 and @sqrt(err / power) < 0.01);
+}
+
+pub fn testCase26() !void {
+    const t = std.testing;
+    const trunk = @import("trunk.zig");
+    if (!mlx.streamIsGpu(mlx.gpuStream()) or !kernels.int8PrefillActive()) return error.SkipZigTest;
+    const dec = exl3.Decode.tabled(.spec1, .w15);
+    try dec.requireTable();
+    const prev = kernels.activeDecode();
+    defer kernels.setDecodeParams(prev);
+    kernels.setDecodeParams(dec);
+    const enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = enabled;
+    const s = mlx.engine.stream();
+    const eng = mlx.engine.enter(s);
+    defer eng.end();
+    const joined = trunk.joinedRows(true);
+    defer _ = trunk.joinedRows(joined);
+    const bf: Mode = .{ .exact = true, .wide = true };
+    const int8: Mode = .{ .exact = true, .wide = true, .i8_row32 = true };
+    const in = 256;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // One impulse per Hadamard block isolates weight rounding for the 1% check.
+    // Vary both row and block so swapped or duplicated chunk boundaries fail.
+    const data = try a.alloc(u16, 65 * in);
+    @memset(data, 0);
+    for (0..65) |r| {
+        data[r * in + r] = bf16FromF32(1);
+        data[r * in + 255 - r] = bf16FromF32(-0.5);
+    }
+    for (1..4) |segs| {
+        const width: c_int = if (segs == 1) 512 else if (segs == 2) 1280 else 2048;
+        const bounds: [3]c_int = if (segs == 3) .{ 1024, 1536, 2048 } else if (segs == 2) .{ 768, 1280, 1280 } else @splat(width);
+        const rig = try RowsRig.init(a, 0x8420 + segs, in, @intCast(width), 1, 64);
+        const bank = try RowsRig.Uploaded.init(rig);
+        defer bank.deinit();
+        const scales = try a.alloc(u16, segs * in);
+        for (scales, 0..) |*v, i| v.* = exl3.f32ToF16Bits(if (i / in == 0) 1 else if (i / in == 1) -0.5 else 0.25);
+        const suh = try host_side.made(mlx.mlx_array_new_data(scales.ptr, &.{ @intCast(segs), in }, 2, .float16));
+        defer _ = mlx.mlx_array_free(suh);
+        const sh: trunk.Shared = .{
+            .p = .{ .trellis = bank.tr, .suh = suh, .svh = bank.svh },
+            .cols = .{ 0, bounds[0], bounds[1], bounds[2], width },
+            .count = segs,
+        };
+        const widths: []const c_int = if (segs == 1) &.{ 64, 33, 40, 48, 65 } else &.{ 64, 24, 32, 40, 16 };
+        for (widths) |rows| {
+            const gs = try @import("linear.zig").GemmScope.begin();
+            defer gs.end();
+            const x = try host_side.made(mlx.mlx_array_new_data(data.ptr, &.{ rows, in }, 2, .bfloat16));
+            defer _ = mlx.mlx_array_free(x);
+            if (rows == 65) {
+                try t.expect(!projectRowsI8Serves(x, bank.tr, suh, bank.svh, int8));
+                continue;
+            }
+            var got: [3]mlx.mlx_array = @splat(.{});
+            defer freeZeroedArrays(got[0..segs]);
+            if (rows == 40) {
+                const simd = device.forceMatrix(false);
+                defer simd.end();
+                try t.expect(!pr.projectRowsSegmentedI8Serves(x, bank.tr, suh, bank.svh, bounds, int8));
+                try t.expect(!try trunk.sharedProject(s, x, sh, dec, got[0..segs], true));
+            }
+            const ref = if (segs == 1)
+                try projectRows(s, x, bank.tr, suh, bank.svh, bf)
+            else
+                try projectRowsSegmented(s, x, bank.tr, suh, bank.svh, bounds, bf);
+            defer _ = mlx.mlx_array_free(ref);
+            const late = mlx.engine.latePipelines();
+            {
+                const seal = rows != 64 and rows > 16;
+                if (seal) mlx.engine.seal(true);
+                defer if (seal) mlx.engine.seal(false);
+                if (segs == 1) {
+                    try t.expect(projectRowsI8Serves(x, bank.tr, suh, bank.svh, int8));
+                    got[0] = try projectRows(s, x, bank.tr, suh, bank.svh, int8);
+                } else {
+                    try t.expectEqual(rows > 16, pr.projectRowsSegmentedI8Serves(x, bank.tr, suh, bank.svh, bounds, int8));
+                    try t.expect(try trunk.sharedProject(s, x, sh, dec, got[0..segs], true));
+                }
+                try t.expectEqual(late, mlx.engine.latePipelines());
+            }
+            var solo: [16][3]mlx.mlx_array = @splat(@splat(.{}));
+            defer if (rows == 16) {
+                for (&solo) |*part| freeZeroedArrays(part[0..segs]);
+            };
+            if (rows == 16) {
+                for (&solo, 0..) |*part, r| {
+                    const one = try host_side.made(mlx.mlx_array_new_data(data[r * in ..].ptr, &.{ 1, in }, 2, .bfloat16));
+                    defer _ = mlx.mlx_array_free(one);
+                    try t.expect(try trunk.sharedProject(s, one, sh, dec, part[0..segs], true));
+                }
+            }
+            // Exercise the unpadded 17+16 split too, after the sealed joined launch.
+            var direct: mlx.mlx_array = .{};
+            defer _ = mlx.mlx_array_free(direct);
+            if (rows == 33) {
+                const was = trunk.joinedRows(false);
+                defer _ = trunk.joinedRows(was);
+                direct = try pr.projectRowsI8(s, x, bank.tr, suh, bank.svh, null);
+            }
+            try mlx.check(mlx.mlx_array_eval(ref));
+            const want = mlx.mlx_array_data_bfloat16(ref) orelse return error.Unreadable;
+            for (got[0..segs], 0..) |y, i| {
+                const cols = sh.cols[i + 1] - sh.cols[i];
+                try t.expectEqualSlices(c_int, &.{ rows, cols }, mlx.getShape(y));
+                try mlx.check(mlx.mlx_array_eval(y));
+                const actual = (mlx.mlx_array_data_bfloat16(y) orelse return error.Unreadable)[0..@intCast(rows * cols)];
+                const start: usize = @intCast(rows * sh.cols[i]);
+                const expected = want[start..][0..actual.len];
+                if (rows == 16) {
+                    const n: usize = @intCast(cols);
+                    for (&solo, 0..) |*part, r| {
+                        const single = mlx.mlx_array_data_bfloat16(part[i]) orelse return error.Unreadable;
+                        try t.expectEqualSlices(u16, single[0..n], actual[r * n ..][0..n]);
+                    }
+                    try t.expectEqualSlices(u16, expected, actual);
+                } else {
+                    try expectJoinedParity(actual, expected);
+                    if (rows == 33) {
+                        const plain = mlx.mlx_array_data_bfloat16(direct) orelse return error.Unreadable;
+                        try t.expectEqualSlices(u16, plain[0..actual.len], actual);
+                    }
+                }
+            }
+        }
+    }
 }
