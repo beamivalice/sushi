@@ -718,6 +718,7 @@ pub const Model = struct {
         if (self.adaptive_modes) |modes| modes.release(self);
         if (self.route_stats) |stats| {
             if (stats.visits != 0) stats.report();
+            self.gpa.free(stats.counts);
             self.gpa.destroy(stats);
         }
         if (self.profile) |pf| self.gpa.destroy(pf);
@@ -1042,8 +1043,10 @@ pub fn init(gpa: std.mem.Allocator, cfg: Config, weights: *model_weights.Weights
     };
     errdefer m.deinit();
     if (optInSwitchOn("SUSHI_DSV41_ROUTE_STATS")) {
+        const counts = try gpa.alloc(u32, cfg.experts);
+        errdefer gpa.free(counts);
         m.route_stats = try gpa.create(RouteStats);
-        m.route_stats.?.* = .{};
+        m.route_stats.?.* = .{ .counts = counts };
     }
     var batch: InitBatch = .{};
     m.init_batch = &batch;
@@ -1295,7 +1298,7 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
     const r = ffn_in.r;
     if (m.route_stats) |stats| {
         if (li < c.layers and rows >= 4 and rows <= 32 and plan_api.session.mode != .dry)
-            try stats.record(sc, rows, r.idx);
+            try stats.record(rows, r.idx);
     }
     const sf = ffn_in.sf;
     const folded = !project and moe_mod.foldsExpand(mctx, sh, li, x1);
@@ -4369,6 +4372,7 @@ pub fn residentRidesCB(layers: usize, li: usize, rows: usize) bool {
 }
 
 const RouteStats = struct {
+    counts: []u32,
     visits: u64 = 0,
     total_rows: u64 = 0,
     total_slots: u64 = 0,
@@ -4376,7 +4380,8 @@ const RouteStats = struct {
     hits: [4]u64 = @splat(0),
 
     fn add(self: *RouteStats, rows: usize, ids: []const u32) void {
-        var counts: [384]u32 = @splat(0);
+        const counts = self.counts;
+        @memset(counts, 0);
         for (ids) |id| {
             if (id >= counts.len) return;
             counts[id] += 1;
@@ -4391,13 +4396,17 @@ const RouteStats = struct {
         }
     }
 
-    fn record(self: *RouteStats, sc: *Scope, rows: usize, idx: A) !void {
-        const ids = try sc.astype(idx, .uint32);
-        try mlx.check(mlx.mlx_array_eval(ids));
-        self.add(rows, try mlx.hostResult(u32, ids, null));
+    fn record(self: *RouteStats, rows: usize, idx: A) !void {
+        // The fallback router returns i32. A GPU cast here would be absent from the dry plan.
+        try mlx.check(mlx.mlx_array_eval(idx));
+        const ids: []const u32 = if (mlx.mlx_array_dtype(idx) == .int32)
+            @ptrCast(try mlx.hostResult(i32, idx, null))
+        else
+            try mlx.hostResult(u32, idx, null);
+        self.add(rows, ids);
         if (self.visits == 640) {
             self.report();
-            self.* = .{};
+            self.* = .{ .counts = self.counts };
         }
     }
 
@@ -5021,6 +5030,10 @@ pub fn dsparkCalibrate(m: *Model, ids: []const u32, main_rows: A, anchors: []con
 // Compile-time unit checks keep these pure scheduling and counting contracts next to
 // the model without requiring a Metal device or a model fixture.
 comptime {
+    for (1..68) |layers| {
+        if (residentRidesCB(layers, layers - 1, 1) or residentRidesCB(layers, layers - 1, NARROW_ROWS + 1))
+            @compileError("final resident layer must submit");
+    }
     for (0..64) |visit| {
         const li = if (visit < 36) visit else if (visit < 60) 24 + (visit - 36) % 12 else visit - 24;
         const flush = switch (visit) {
@@ -5036,10 +5049,20 @@ comptime {
 
 comptime {
     @setEvalBranchQuota(4000);
-    var stats: RouteStats = .{};
+    var counts: [384]u32 = undefined;
+    var stats: RouteStats = .{ .counts = &counts };
     stats.add(5, &.{ 383, 1, 383, 1, 383, 2, 383, 2, 1, 0 });
     stats.add(4, &.{ 383, 1, 2, 0 });
     if (stats.visits != 2 or stats.total_rows != 9 or stats.total_slots != 14 or
         stats.unique_experts != 8 or !std.mem.eql(u64, &stats.hits, &.{ 5, 1, 1, 1 }))
         @compileError("unexpected per-visit routed expert multiplicities");
+}
+
+comptime {
+    var counts: [385]u32 = undefined;
+    var wide: RouteStats = .{ .counts = &counts };
+    wide.add(4, &.{ 384, 0, 384, 0 });
+    wide.add(4, &.{ 1, 385, 1, 1 });
+    if (wide.visits != 1 or wide.total_slots != 4 or wide.unique_experts != 2 or wide.hits[1] != 2)
+        @compileError("count valid experts above 383 and reject invalid visits atomically");
 }
