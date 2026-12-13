@@ -1311,6 +1311,9 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
     const x1 = ffn_in.x1;
     const h2 = ffn_in.h2;
     const r = ffn_in.r;
+    if (builtin.is_test) {
+        if (route_picks_for_test) |picks| try store_mod.shareInto(&picks[li], r.idx);
+    }
     if (m.route_stats) |stats| {
         if (li < c.layers and rows >= 4 and rows <= 32 and plan_api.session.mode != .dry)
             try stats.record(rows, r.idx);
@@ -4303,6 +4306,10 @@ fn passLayerWithAnchor(m: *Model, p: *Pass, li: usize, anchor_pin: ?AnchorPin) !
         _ = try settleOldest(m, p, true);
     }
 }
+
+// Retain the actual picks until the head completes without changing dispatch through a tap.
+pub const RoutePicks = [cfg_mod.max_layers]A;
+pub var route_picks_for_test: ?*RoutePicks = null;
 
 pub var layer_inputs_for_test: ?*[cfg_mod.max_layers]usize = null;
 

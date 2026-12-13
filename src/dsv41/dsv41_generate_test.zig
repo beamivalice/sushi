@@ -2755,20 +2755,20 @@ test "dsv41 engine: a restore point the MLX route wrote to the SSD tier restores
     defer got.deinit(a);
     // 1. Cross-route SSD roundtrip (MLX write -> Cooler restore) is bit-exact over every state array.
     try testing.expectEqualSlices(u8, mlx_state.items, got.items);
-    // 2. Against Cooler's own cold state: all backbone layers match bit-exact, and DSpark rings match within
-    // BF16 rounding (Cooler's CED decoder layers run Cooler-only `hcStageFast`, whose 256-thread partial reduction
-    // differs by ~1 f32 ULP from MLX's `hcStage` per `dsv41_kernels_test.zig`).
+    // CED replays the last window on different HC reductions. FP8-rounded KV and downstream
+    // DSpark rings can differ across cold forwards. The serialized bytes above must still match.
     try testing.expectEqual(want.items.len, got.items.len);
     var cp = try dsv41_prefix.capture(a, fx.model(), point);
     defer cp.deinit(a);
     const backbone_layers = fx.model().cfg.layers * 4;
+    const decoder_start = 4 * (fx.model().ced_split orelse fx.model().cfg.layers);
     var off: usize = 0;
-    for (cp.layers, 0..) |l, li| for ([_]mlx.mlx_array{ l.conv_state, l.ssm_state }) |x| {
+    for (cp.layers, 0..) |l, li| for ([_]mlx.mlx_array{ l.conv_state, l.ssm_state }, 0..) |x, field| {
         if (x.ctx == null) continue;
         const n = mlx.mlx_array_size(x) * mlx.mlx_array_itemsize(x);
-        if (li < backbone_layers) {
-            try testing.expectEqualSlices(u8, want.items[off .. off + n], got.items[off .. off + n]);
-        } else if (mlx.mlx_array_dtype(x) == .bfloat16) {
+        errdefer std.debug.print("cold checkpoint layer {d} field {d} offset {d}\n", .{ li, field, off });
+        const decoder_win = li >= decoder_start and li < backbone_layers and li % 4 == 0 and field == 0;
+        if ((decoder_win or li >= backbone_layers) and mlx.mlx_array_dtype(x) == .bfloat16) {
             const count = n / 2;
             var max_abs: f32 = 0;
             var dot: f64 = 0;
@@ -2785,6 +2785,7 @@ test "dsv41 engine: a restore point the MLX route wrote to the SSD tier restores
                 ng += @as(f64, gf) * @as(f64, gf);
             }
             const cos = dot / @sqrt(nw * ng);
+            errdefer std.debug.print("ring max abs {d} cosine {d}\n", .{ max_abs, cos });
             try testing.expect(max_abs <= 0.125 and cos >= 0.9999);
         } else {
             try testing.expectEqualSlices(u8, want.items[off .. off + n], got.items[off .. off + n]);
@@ -3893,6 +3894,14 @@ test "dsv41 engine: the widest joined head keeps every request's solo logits and
         defer testing.allocator.free(joined);
         @memset(joined, .{});
         defer for (joined) |*r| r.deinit();
+        // Replay the same INT8 rows in the opposite order, moving every request across the tile
+        // boundary. A slot or stride error must fail even when the solo route picks different experts.
+        const wide = n > @import("sushi_exl3").kernels.DECODE_ROWS_MAX;
+        const replay = try testing.allocator.alloc(dsv.Request, if (wide) n else 0);
+        defer testing.allocator.free(replay);
+        @memset(replay, .{});
+        defer for (replay) |*r| r.deinit();
+        var ordered: [dsv41_store.max_joined_slots]dsv41_forward.Seg = undefined;
         var ids: [dsv41_store.max_joined_slots]u32 = undefined;
         var segs: [dsv41_store.max_joined_slots]dsv41_forward.Seg = undefined;
         for (0..n) |i| {
@@ -3906,13 +3915,23 @@ test "dsv41 engine: the widest joined head keeps every request's solo logits and
                 ctx.cache.step = 0;
                 _ = mlx.mlx_array_free(try forwardIds(&fx.xfm, &ctx, prompt));
             }
+            if (wide) {
+                const st = &joined[i].state.?;
+                const packed_state = try dsv41_snapshot.packRestoredState(testing.allocator, fx.model(), st);
+                defer testing.allocator.free(packed_state);
+                const lent = dsv.lend(fx.model(), &replay[i]);
+                defer lent.end();
+                try dsv41_snapshot.unpackRestoredState(fx.model(), st.n, prompt.len + 2, st.hist.items, packed_state);
+                ordered[i] = .{ .request = &replay[i], .ids = ids[i .. i + 1] };
+            }
             ids[i] = tokens[n + i];
             segs[n - 1 - i] = .{ .request = &joined[i], .ids = ids[i .. i + 1] };
         }
+        var changed_experts: [dsv41_store.max_joined_slots]bool = @splat(false);
         var total_cos: f64 = 0;
         var high_cos: usize = 0;
         var total_rows_checked: usize = 0;
-        for (0..2) |_| {
+        for (0..2) |step| {
             const reads = dsv41_weights.readsAt(.head);
             var got: std.ArrayList(u8) = .empty;
             defer got.deinit(testing.allocator);
@@ -3923,7 +3942,28 @@ test "dsv41 engine: the widest joined head keeps every request's solo logits and
                 try logitBytes(testing.allocator, &got, rows);
             }
             const stride = @divExact(got.items.len, n);
+            try testing.expectEqual(fx.model().cfg.vocab * @sizeOf(f32), stride);
+            var batch_picks: dsv.RoutePicks = @splat(.{ .ctx = null });
+            defer for (&batch_picks) |*x| dsv41_weights.freeHandle(x);
+            if (wide) {
+                dsv.route_picks_for_test = &batch_picks;
+                defer dsv.route_picks_for_test = null;
+                const rows = try dsv41_serving.forwardRows(&fx.xfm, ordered[0..n]);
+                defer _ = mlx.mlx_array_free(rows);
+                var reference: std.ArrayList(u8) = .empty;
+                defer reference.deinit(testing.allocator);
+                try logitBytes(testing.allocator, &reference, rows);
+                try testing.expectEqual(got.items.len, reference.items.len);
+                for (0..n) |i| {
+                    errdefer std.debug.print("joined permutation step {d} request {d} row {d}\n", .{ step, i, n - 1 - i });
+                    try testing.expectEqualSlices(u8, reference.items[i * stride ..][0..stride], got.items[(n - 1 - i) * stride ..][0..stride]);
+                }
+            }
             for (0..n) |i| {
+                var solo_picks: dsv.RoutePicks = @splat(.{ .ctx = null });
+                defer for (&solo_picks) |*x| dsv41_weights.freeHandle(x);
+                if (wide) dsv.route_picks_for_test = &solo_picks;
+                defer dsv.route_picks_for_test = null;
                 const one = try forwardOn(fx, &solo[i], ids[i .. i + 1]);
                 defer _ = mlx.mlx_array_free(one);
                 var want: std.ArrayList(u8) = .empty;
@@ -3932,13 +3972,23 @@ test "dsv41 engine: the widest joined head keeps every request's solo logits and
                 const got_row = got.items[(n - 1 - i) * stride ..][0..stride];
                 if (exact_join) {
                     try testing.expectEqualSlices(u8, want.items, got_row);
-                } else if (n <= @import("sushi_exl3").kernels.DECODE_ROWS_MAX) {
+                } else if (!wide) {
                     // Off-NAX `9..16` rows use `ROWS_SMAT` (`simdgroup_matrix<half,8,8>`) vs 1-row scalar `ROWS_SOURCE`.
                     try expectLogitBytesClose(mlx.mlx_array_dtype(one), want.items, got_row);
                 } else {
-                    // NAX `17..64` rows take sorted-NAX MoE + `projectRowsI8` vs 1-row SIMD decode; on random tiny
-                    // weights a few near-tied top-3 routes can flip, so assert finite logits on every row plus
-                    // tight aggregate cosine across all `2 * n` rows (any misaligned slot/chunk collapses cosine).
+                    // Keep the solo floor unless the actual expert set diverged on this or a previous
+                    // step. Reordering the same top-k picks does not count as a routing change.
+                    for (0..fx.model().cfg.layers) |li| {
+                        const k = fx.model().layers[li].top_k;
+                        try testing.expect(batch_picks[li].ctx != null and solo_picks[li].ctx != null);
+                        try testing.expectEqual(n * k, mlx.mlx_array_size(batch_picks[li]));
+                        try testing.expectEqual(k, mlx.mlx_array_size(solo_picks[li]));
+                        const batch = mlx.mlx_array_data_uint32(batch_picks[li]) orelse return error.MissingRoutePicks;
+                        const single = mlx.mlx_array_data_uint32(solo_picks[li]) orelse return error.MissingRoutePicks;
+                        for (single[0..k]) |expert| {
+                            if (std.mem.findScalar(u32, batch[i * k ..][0..k], expert) == null) changed_experts[i] = true;
+                        }
+                    }
                     const wf = std.mem.bytesAsSlice(f32, want.items);
                     const gf = std.mem.bytesAsSlice(f32, got_row);
                     var dot: f64 = 0;
@@ -3952,7 +4002,7 @@ test "dsv41 engine: the widest joined head keeps every request's solo logits and
                     }
                     const cos = dot / @sqrt(gn * wn);
                     errdefer std.debug.print("request {d} cosine {d:.6}\n", .{ i, cos });
-                    try testing.expect(std.math.isFinite(cos) and cos > 0.4);
+                    try testing.expect(std.math.isFinite(cos) and (cos > 0.4 or changed_experts[i]));
                     total_cos += cos;
                     if (cos > 0.95) high_cos += 1;
                     total_rows_checked += 1;
@@ -7684,9 +7734,16 @@ fn checkPlannedAblation(dir: []const u8, adaptive: bool) !void {
                 const mask_buf = try testing.allocator.alloc(bool, m.cfg.vocab);
                 defer testing.allocator.free(mask_buf);
                 @memset(mask_buf, false);
-                if (unmasked_top0 < mask_buf.len) mask_buf[unmasked_top0] = true;
+                try testing.expect(unmasked_top0 >= m.vocab_lo and unmasked_top0 < m.vocab_hi);
+                mask_buf[unmasked_top0] = true;
                 const mask_sh = [_]c_int{@intCast(m.cfg.vocab)};
-                const full_mask = mlx.mlx_array_new_data(mask_buf.ptr, &mask_sh, 1, .bool_);
+                // Only fixture allocation may use the pool. An empty mask selects full-vocab gather,
+                // which cannot stitch two shards in this peerless test.
+                const full_mask = blk: {
+                    const owned = mlx.engine.widePhase();
+                    defer owned.end();
+                    break :blk try mlx.newData(mask_buf.ptr, &mask_sh, .bool_);
+                };
                 defer _ = mlx.mlx_array_free(full_mask);
                 fx.xfm.suppress_mask = full_mask;
                 const mpick = try dsv41_serving.dsv41VerifyImpl(&fx.xfm, &vctx, &verify_ids);
@@ -7704,7 +7761,11 @@ fn checkPlannedAblation(dir: []const u8, adaptive: bool) !void {
                 //    suppression; resolveGreedyHead forces greedy_head=false so ranks stay on allGatherVocab.
                 const tiny_mask_data = [_]bool{true};
                 const tiny_mask_sh = [_]c_int{1};
-                const tiny_mask = mlx.mlx_array_new_data(&tiny_mask_data, &tiny_mask_sh, 1, .bool_);
+                const tiny_mask = blk: {
+                    const owned = mlx.engine.widePhase();
+                    defer owned.end();
+                    break :blk try mlx.newData(&tiny_mask_data, &tiny_mask_sh, .bool_);
+                };
                 defer _ = mlx.mlx_array_free(tiny_mask);
                 fx.xfm.suppress_mask = tiny_mask;
                 const gh = try dsv41_serving.resolveGreedyHead(&fx.xfm, m, &vctx);
