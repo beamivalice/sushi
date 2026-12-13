@@ -350,25 +350,24 @@ pub const StqStream = struct {
             const first_rows = [_]usize{ 1, 3, exl3.kernels.DECODE_ROWS_MAX, exl3.kernels.DECODE_ROWS_MAX + 1 };
             const extra_rows = [_]usize{ exl3.kernels.DECODE_ROWS_MAX, exl3.kernels.DECODE_ROWS_MAX + 1 };
             const adaptive_max = if (m.adaptive_tp) @min(@max(exl3.kernels.DECODE_ROWS_MAX, m.servedJoinedRows()), w_mod.JOINED_NARROW_ROWS) else exl3.kernels.DECODE_ROWS_MAX;
-            var adaptive_rows: [w_mod.JOINED_NARROW_ROWS + 1]usize = undefined;
-            for (adaptive_rows[0..adaptive_max], 1..) |*row, i| row.* = i;
-            adaptive_rows[adaptive_max] = 64;
-            const widths: []const usize = if (m.adaptive_tp)
-                adaptive_rows[0 .. adaptive_max + 1]
-            else if (!warmed_first)
+            const widths: []const usize = if (!warmed_first)
                 (if (warm_joined17) first_rows[0..4] else first_rows[0..3])
             else if (warm_joined17)
                 extra_rows[0..2]
             else
                 extra_rows[0..1];
             warmed_first = true;
-            for (widths) |rows| {
+            const count = if (m.adaptive_tp) adaptive_max + 1 else widths.len;
+            for (0..count) |i_probe| {
+                const probe = if (m.adaptive_tp) moe_mod.adaptiveWarmProbe(i_probe, adaptive_max) else null;
+                const rows = if (probe) |p| p.rows else widths[i_probe];
+                const joined = if (probe) |p| p.joined else rows > exl3.kernels.DECODE_ROWS_MAX;
                 var sc = Scope.plain(engine.allocator, mlx.engine.stream());
                 defer sc.deinit();
                 // Adaptive TP serves joined `.rows` passes at `17..servedJoinedRows()` via `joinedDecodeMoeRow`
                 // and `dsv41_moe_act(N)` on sharded TP2/TP4 views; set `.rows` so those sharded PSOs precompile
                 // before `core.seal()`. Keep `1..16` on `Scope.plain` (`exact = false`) so NAX shared warms too.
-                if (rows > exl3.kernels.DECODE_ROWS_MAX and rows <= w_mod.JOINED_NARROW_ROWS) {
+                if (joined) {
                     sc.rows = m.rowsOf(.rows);
                 }
                 const host = mlx.engine.enter(sc.s);
