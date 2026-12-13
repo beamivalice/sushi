@@ -153,3 +153,47 @@ test "dsv41 packed checkpoint survives a suffix before stride-aligned write-thro
     try testing.expectEqual(512, row.takeCheckpoint(512).?.pos);
     try testing.expect(row.takeCheckpoint(512) == null);
 }
+
+test "dsv41 grouped Markov steps preserve slot order when interior lanes finish" {
+    const forward = @import("dsv41_forward.zig");
+    const widths = [_]u32{ 3, 1, 2, 3, 1, 4 };
+    var step = forward.MarkovBatch.init(&widths);
+    try testing.expectEqualSlices(i32, &.{ 0, 3, 4, 6, 9, 10 }, step.rows());
+    step.advance(&widths);
+    try testing.expectEqualSlices(i32, &.{ 1, 5, 7, 11 }, step.rows());
+    try testing.expectEqualSlices(usize, &.{ 0, 2, 3, 5 }, step.slots[0..step.len]);
+    step.advance(&widths);
+    try testing.expectEqualSlices(i32, &.{ 2, 8, 12 }, step.rows());
+    step.advance(&widths);
+    try testing.expectEqualSlices(i32, &.{13}, step.rows());
+    step.advance(&widths);
+    try testing.expectEqual(@as(usize, 0), step.len);
+}
+
+test "dsv41 resident loop high priors keep every lane drafting at c4 through c8" {
+    var gs: group_policy.GroupSchedState = .{};
+    gs.ensure(sched.groupCostPolicy(40, 24), true);
+    inline for (4..9) |n| {
+        const mins: [n]usize = @splat(1);
+        const maxs: [n]usize = @splat(7);
+        for ([_]f32{ 0.70, 0.85 }) |p| {
+            const priors: [n]f32 = @splat(p);
+            const budget = group_policy.dsparkDraftCapWithCopy(32, n, n, &.{});
+            var drafts: [n]u32 = undefined;
+            sched.allocateDraftWidthsWithFloor(n, budget, &mins, &maxs, &priors, &.{}, 0, n - 1, &drafts);
+            const confidence: [7]f32 = @splat(p);
+            const probs: [n][]const f32 = @splat(&confidence);
+            var limits: [n]usize = undefined;
+            var total: usize = 0;
+            for (drafts, &limits) |d, *limit| {
+                try testing.expect(d >= 32 / n - 1);
+                total += d;
+                limit.* = d + 1;
+            }
+            try testing.expectEqual(32 - n, total);
+            var rows: [n]usize = undefined;
+            group_policy.allocateGroupWidthsPiecewise(&gs.cost, n, 32, &mins, &limits, &probs, &rows);
+            for (rows, limits) |r, limit| try testing.expect(r >= 2 and r <= limit);
+        }
+    }
+}
