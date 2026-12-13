@@ -463,9 +463,12 @@ fn thinkBoundTickWith(
         log.warn("[think-bound] budget {d} reached with no room to close the thought (max_tokens {d}) req={d}\n", .{ tb.budget, gen.max_tokens, target.request_id });
         return .proceed;
     }
+    // A resumed drafter publishes the last forced token immediately,
+    // while serial decoding leaves it pending.
+    const triggered_at = tb.cursor;
     const outcome = try commitThoughtCloseWith(target, gen, tb.forced, ops);
     if (outcome == .spent) {
-        log.info("[think-bound] reasoning budget {d} reached at {d} generated tokens; thought closed req={d}\n", .{ tb.budget, gen.generated_ids.items.len, target.request_id });
+        log.info("[think-bound] reasoning budget {d} reached at {d} generated tokens; thought closed req={d}\n", .{ tb.budget, triggered_at, target.request_id });
     }
     return outcome;
 }
@@ -1143,5 +1146,103 @@ test "L-84: token_sink propagates stall timeout finish_reason=length and finish_
             try testing.expectEqualStrings("timeout", d.details.?);
         },
         .continue_gen => return error.TestUnexpectedResult,
+    }
+}
+
+test "token_sink: thinkBoundTickWith logs pre-close trigger position for serial and resumed drafter, and skips log on stopped close" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(testing.io, &dir_buf)];
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+
+    const prev_level = log.getLevel();
+    defer log.setLevel(prev_level);
+    log.setLevel(.info);
+    defer log.closeFile();
+
+    const forced = [_]u32{ 98, 99, 100 };
+
+    // 1. Serial decoding: commitForcedTokens emits forced[0..2] (last forced token pending),
+    //    yet the log reports the pre-close trigger position (4, not 6).
+    {
+        const p = try std.fmt.bufPrint(&path_buf, "{s}/serial.log", .{dir});
+        try log.openFile(p, 0);
+        var tb: decode_constraints.ThinkBound = .{ .budget = 4, .opener_id = 10, .closer_id = 100, .forced = &forced, .in_think = true };
+        var gen = testGen(&.{});
+        defer gen.generated_ids.deinit(testing.allocator);
+        gen.sampling = .{ .think_bound = &tb };
+        gen.max_tokens = 64;
+        try gen.generated_ids.appendSlice(testing.allocator, &.{ 1, 2, 3, 4 });
+        gen.completion_tokens = 4;
+
+        var fix = SinkFixture{ .allocator = testing.allocator, .max_tokens = 64, .completion_tokens = 4 };
+        defer fix.deinit();
+        var target = fix.target();
+        var ops = TestGuardOps{ .commit_emitted = &.{ 98, 99 } };
+
+        try testing.expectEqual(GuardOutcome.spent, try thinkBoundTickWith(&target, &gen, false, ops.guardOps()));
+        try testing.expectEqual(@as(usize, 6), gen.generated_ids.items.len);
+        log.closeFile();
+
+        const got = try tmp.dir.readFileAlloc(testing.io, "serial.log", testing.allocator, .limited(4096));
+        defer testing.allocator.free(got);
+        try testing.expect(std.mem.indexOf(u8, got, "[think-bound] reasoning budget 4 reached at 4 generated tokens; thought closed req=42") != null);
+    }
+
+    // 2. Resumed drafter: publishes the last forced closer immediately (7 generated_ids total),
+    //    yet the log still reports the exact same pre-close trigger position (4, not 7).
+    {
+        const p = try std.fmt.bufPrint(&path_buf, "{s}/drafter.log", .{dir});
+        try log.openFile(p, 0);
+        var tb: decode_constraints.ThinkBound = .{ .budget = 4, .opener_id = 10, .closer_id = 100, .forced = &forced, .in_think = true };
+        var gen = testGen(&.{});
+        defer gen.generated_ids.deinit(testing.allocator);
+        gen.sampling = .{ .think_bound = &tb };
+        gen.drafter_on = true;
+        gen.max_tokens = 64;
+        try gen.generated_ids.appendSlice(testing.allocator, &.{ 1, 2, 3, 4 });
+        gen.completion_tokens = 4;
+
+        var fix = SinkFixture{ .allocator = testing.allocator, .max_tokens = 64, .completion_tokens = 4 };
+        defer fix.deinit();
+        var target = fix.target();
+        var ops = TestGuardOps{ .commit_emitted = &.{ 98, 99 }, .drafter_resumed = 100 };
+
+        try testing.expectEqual(GuardOutcome.spent, try thinkBoundTickWith(&target, &gen, false, ops.guardOps()));
+        try testing.expectEqual(@as(usize, 7), gen.generated_ids.items.len);
+        log.closeFile();
+
+        const got = try tmp.dir.readFileAlloc(testing.io, "drafter.log", testing.allocator, .limited(4096));
+        defer testing.allocator.free(got);
+        try testing.expect(std.mem.indexOf(u8, got, "[think-bound] reasoning budget 4 reached at 4 generated tokens; thought closed req=42") != null);
+    }
+
+    // 3. Stopped close: when commitThoughtCloseWith finishes early, no "thought closed" line is logged.
+    {
+        const p = try std.fmt.bufPrint(&path_buf, "{s}/stopped.log", .{dir});
+        try log.openFile(p, 0);
+        var tb: decode_constraints.ThinkBound = .{ .budget = 4, .opener_id = 10, .closer_id = 100, .forced = &forced, .in_think = true };
+        var gen = testGen(&.{});
+        defer gen.generated_ids.deinit(testing.allocator);
+        gen.sampling = .{ .think_bound = &tb };
+        gen.max_tokens = 64;
+        try gen.generated_ids.appendSlice(testing.allocator, &.{ 1, 2, 3, 4 });
+        gen.completion_tokens = 4;
+
+        var fix = SinkFixture{ .allocator = testing.allocator, .max_tokens = 64, .completion_tokens = 4 };
+        defer fix.deinit();
+        var target = fix.target();
+        var ops = TestGuardOps{ .commit_emitted = &.{98}, .commit_stopped = true };
+
+        switch (try thinkBoundTickWith(&target, &gen, false, ops.guardOps())) {
+            .finish => {},
+            else => return error.TestExpectedFinish,
+        }
+        log.closeFile();
+
+        const got = try tmp.dir.readFileAlloc(testing.io, "stopped.log", testing.allocator, .limited(4096));
+        defer testing.allocator.free(got);
+        try testing.expect(std.mem.indexOf(u8, got, "thought closed") == null);
     }
 }

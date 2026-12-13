@@ -23,9 +23,9 @@ KEY=$(sushi_model_key "${SUSHI_PASS_MODEL:-qwen4}") || exit 1
 MODEL=$(sushi_pack "$KEY") || exit $?
 ARCH=$(sushi_arch "$MODEL")
 case "$ARCH" in
-    qwen4_exp) WORD=high ROW='{"offered":true,"sends":"medium","cap":64}' NEW='"reasoning_effort":"medium"' OLD='"reasoning_effort":"xhigh"' VALUE='"medium"' FOLD=max ;;
-    deepseek_v41) WORD=medium ROW='{"sends":40,"cap":64}' NEW='"reasoning_effort":40' OLD='"reasoning_effort":62' VALUE=40 FOLD= ;;
-    glm5_next) WORD=low ROW='{"sends":"max","cap":64}' NEW='"reasoning_effort":"max"' OLD='"reasoning_effort":"low"' VALUE='"max"' FOLD=xhigh ;;
+    qwen4_exp) WORD=high ROW='{"offered":true,"sends":"medium","cap":64}' NEW=medium OLD=xhigh VALUE='"medium"' FOLD=max ;;
+    deepseek_v41) WORD=medium ROW='{"sends":40,"cap":64}' NEW=40 OLD=62 VALUE=40 FOLD= ;;
+    glm5_next) WORD=low ROW='{"sends":"max","cap":64}' NEW=max OLD=low VALUE='"max"' FOLD=xhigh ;;
     *) echo "SKIP $(basename "$0"): $ARCH has no effort table"; exit 3 ;;
 esac
 REFUSE=low
@@ -43,6 +43,10 @@ capped() {
     used=$(jq -r '.usage.completion_tokens_details.reasoning_tokens // -1' "$WORK/reply.json")
     has "$label: the cap is armed" "$SEG" "reasoning budget $cap: enforced in-stream"
     if grep -qF "[think-bound] reasoning budget $cap reached" <<< "$SEG"; then
+        # DeepSeek opens the thought in the prompt, so the budget starts at token one.
+        if [ "$ARCH" = deepseek_v41 ]; then
+            has "$label: budget trigger excludes forced tokens" "$SEG" "[think-bound] reasoning budget $cap reached at $cap generated tokens;"
+        fi
         check "$label: the thought closed at the cap ($used reasoning tokens)" "$((used >= 0 && used <= cap + CLOSE_SLACK))" 1
     else
         echo "  note $label: the model stopped thinking at $used tokens, before the cap of $cap"
@@ -67,6 +71,7 @@ chat() {
     CODE=$(curl -s -o "$WORK/reply.json" -w '%{http_code}' -H 'Content-Type: application/json' -d "{\"model\":\"$ID\",\"messages\":[{\"role\":\"user\",\"content\":\"$(date +%s).$SEQ $PROMPT\"}],\"reasoning_effort\":\"$1\",\"max_tokens\":${3:-700},\"temperature\":0${2:+,$2}}" "$SUSHI_URL/v1/chat/completions")
     SEG=$(_sushi_tail_from "$SUSHI_LOG" "$off")
 }
+rendered_effort() { sed -n 's/.*\[chat\] template kwargs: .* reasoning_effort=\([^ ]*\).*/\1/p' <<< "$SEG" | tail -n 1; }
 BUILTIN_ROW=$(row)
 echo "[$ARCH] built-in row: $BUILTIN_ROW"
 check "GET /v1/settings carries the $ARCH table" "$(curl -s "$SUSHI_URL/v1/settings" | jq -r --arg f "$ARCH" '[.effort.families[] | select(.family == $f)] | length')" 1
@@ -79,7 +84,7 @@ check "/v1/models lists its cap" "$(row | jq -r --arg w "$WORD" '.reasoning_effo
 chat "$WORD"
 check "the request is served" "$CODE" 200
 echo "$SEG" | grep -E '\[chat\] template kwargs|\[think-bound\]|\[effort\]' | sed 's/^/      log: /'
-has "the request renders the new value" "$SEG" "$NEW"
+check "the request renders the new value" "$(rendered_effort)" "$NEW"
 capped 64 "the table's cap"
 check "a mapped word carries no notice" "$(jq -r '.effort_notice // "none"' "$WORK/reply.json")" none
 
@@ -107,7 +112,7 @@ check "/v1/models is the boot's row again" "$(row)" "$BUILTIN_ROW"
 chat "$WORD" "" 200
 check "the request is served" "$CODE" 200
 echo "$SEG" | grep -E '\[chat\] template kwargs|\[think-bound\]|\[effort\]' | sed 's/^/      log: /'
-has "it renders the built-in value" "$SEG" "$OLD"
+check "it renders the built-in value" "$(rendered_effort)" "$OLD"
 lacks "the table's cap is gone" "$SEG" "[think-bound] reasoning budget 64 reached"
 check "the file holds no $ARCH table" "$(jq -r --arg s "effort:$ARCH" 'has($s)' "$HOME_FILE" 2> /dev/null || echo false)" false
 check "the model loaded once, never reloaded" "$(grep -c 'Model ready' "$SUSHI_LOG")" 1
