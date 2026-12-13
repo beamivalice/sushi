@@ -3375,12 +3375,26 @@ test "dsv41 packed prefill admits cold text with or without LoopCD and respects 
     var xfm = testTrunk("deepseek_v41");
     var lm: model_registry.LoadedModel = undefined;
     var slot = sched.testSlot(&xfm, &lm, .{ .model_type = "deepseek_v41", .static_prefill_chunk = 8192 });
-    xfm.expert_stream = null;
+    var engine: @import("../expert_stream.zig").Engine = undefined;
+    engine.layers = &.{};
+    xfm.expert_stream = &engine;
     const m = try testing.allocator.create(dsv41_model.Model);
     defer testing.allocator.destroy(m);
     m.serves_rows = true;
     m.on_engine = true;
-    m.experts = .{ .resident = &.{} };
+    const Hook = struct {
+        fn allResident(ctx: *anyopaque) bool {
+            const e: *@import("../expert_stream.zig").Engine = @ptrCast(@alignCast(ctx));
+            return e.allResident();
+        }
+    };
+    m.experts = .{ .hook = .{
+        .ctx = &engine,
+        .apply = undefined,
+        .lease = undefined,
+        .release = undefined,
+        .all_resident = Hook.allResident,
+    } };
     m.tap = null;
     m.trace = null;
     m.profile = null;
@@ -3393,6 +3407,9 @@ test "dsv41 packed prefill admits cold text with or without LoopCD and respects 
     var ids: [@import("../prefill_job.zig").PACKED_GROUP_MAX_TAIL + 1]u32 = undefined;
     slot.full_prompt = ids[0..294];
     try testing.expect(sched.packedPrefillEligible(&slot));
+    m.experts.hook.all_resident = null;
+    try testing.expect(!sched.packedPrefillEligible(&slot));
+    m.experts.hook.all_resident = Hook.allResident;
     try testing.expectEqual(4096, sched.packedMaxTokens(&xfm));
     var lp: dsv41_model.Loop = undefined;
     lp.depth = 3;
@@ -3441,16 +3458,4 @@ test "dsv41 packed prefill admits cold text with or without LoopCD and respects 
     try testing.expect(!sched.packedPrefillEligible(&slot));
     xfm.config.static_prefill_chunk = 0;
     try testing.expectEqual(0, sched.packedMaxTokens(&xfm));
-}
-
-test "dsv41 packed offsets gather the final decoder rows after independent CED cuts" {
-    var layout: packed_prefill.Layout = .{};
-    for ([_]usize{ 294, 128, 27, 129 }, 0..) |len, i| layout.append(i, len, 128);
-    try std.testing.expectEqual(578, layout.total);
-    try std.testing.expectEqual(411, layout.kept);
-    try std.testing.expectEqualSlices(i32, &.{ 127, 255, 282, 410 }, layout.last[0..4]);
-    layout = .{};
-    for (0..8) |i| layout.append(i, 294, null);
-    try std.testing.expectEqual(2352, layout.kept);
-    try std.testing.expectEqual(2351, layout.last[7]);
 }

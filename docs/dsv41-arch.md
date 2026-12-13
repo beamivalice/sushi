@@ -350,6 +350,12 @@ auto context, the per-request prefill chunk ladder, and admission.
 <a id="ced"></a>
 ## CED prefill (the decoder runs the tail only)
 
+Resident Cooler can pack cold text prompts into one forward per prefix or suffix. Each request keeps its own
+Engram history, attention and loop rings, CED replay floor and DSpark targets. The group fits the smaller of
+the planned wide region, static chunk, input buffer and 4096 tokens. Mixed narrow and wide spans run separately,
+as do narrow spans whose combined width would cross the eight-row projection boundary. A checkpoint taken before
+a packed suffix owns its ring data until write-through, including when the prefix ends on the checkpoint grid.
+
 DeepSeek-V4.1 is a causal encoder-decoder. Layers 0 to 19 encode every prompt row. The split layer (20, the last KV
 source) compresses every row. Layers 20 to 39 decode only the last `window` (128) rows of each prefill chunk, and
 their attention band is floored at the tail's start. This is the architecture as defined, not an approximation;

@@ -98,3 +98,36 @@ test "dsv41 DSpark x64 plan limits each probe to rollback storage" {
     try testing.expectEqual(cfg.ring_slack, dsv41_plan.probeVerifyRows(&m, 64));
     try testing.expectEqual(@as(u32, 4), dsv41_plan.probeVerifyRows(&m, 4));
 }
+
+test "dsv41 packed offsets gather the final decoder rows after independent CED cuts" {
+    var layout: @import("dsv41_packed_prefill.zig").Layout = .{};
+    for ([_]usize{ 294, 128, 27, 129 }, 0..) |len, i| layout.append(i, len, 128);
+    try std.testing.expectEqual(578, layout.total);
+    try std.testing.expectEqual(411, layout.kept);
+    try std.testing.expectEqualSlices(i32, &.{ 127, 255, 282, 410 }, layout.last[0..4]);
+    layout = .{};
+    for (0..8) |i| layout.append(i, 294, null);
+    try std.testing.expectEqual(2352, layout.kept);
+    try std.testing.expectEqual(2351, layout.last[7]);
+}
+
+test "dsv41 packed suffixes preserve solo step arithmetic at the projection boundary" {
+    const mode = @import("dsv41_packed_prefill.zig").packedMode;
+    try testing.expect(mode(8, 8, 8, 64, false) == .rows);
+    try testing.expect(mode(3, 3, 8, 64, false) == .step);
+    try testing.expect(mode(3, 3, 9, 64, false) == null);
+    try testing.expect(mode(3, 3, 8, 64, true) == .prefill);
+    try testing.expect(mode(3, 1, 294, 64, true) == null);
+    try testing.expect(mode(8, 0, 2352, 64, true) == .prefill);
+}
+
+test "dsv41 packed checkpoint survives a suffix before stride-aligned write-through" {
+    var row: @import("../prefill_job.zig").PackedRow = .{
+        .tail = &.{42},
+        .checkpoint = .{ .pos = 512, .layers = &.{} },
+    };
+    try testing.expect(!row.canShareCheckpoint(true));
+    try testing.expect(row.takeCheckpoint(513) == null);
+    try testing.expectEqual(512, row.takeCheckpoint(512).?.pos);
+    try testing.expect(row.takeCheckpoint(512) == null);
+}

@@ -51,6 +51,15 @@ pub const Layout = struct {
     }
 };
 
+pub fn packedMode(n: usize, narrow: usize, total: usize, cap: usize, skip_head: bool) ?model.Model.Forward {
+    if (n <= 1) return null;
+    if (narrow == 0) return .prefill;
+    // Beyond PROJECT_ROWS_MAX a joined prefill can switch short solo projections to GEMM.
+    if (narrow != n or total > @min(cap, exl3.project_rows.PROJECT_ROWS_MAX)) return null;
+    if (skip_head) return .prefill;
+    return if (total == n) .rows else .step;
+}
+
 pub fn forwardPrefillRows(
     xfm: *trunk.Trunk,
     token_rows: []const A,
@@ -96,9 +105,16 @@ pub fn forwardPrefillRows(
         narrow += @intFromBool(len <= weights.NARROW_ROWS);
     }
 
+    // No prefix can be published from a partially written ring or history.
+    errdefer for (segs, ctxs) |sg, ctx| {
+        sg.request.dropState();
+        ctx.cache.step = 0;
+    };
+
     // MLA's decode and wide kernels return different HC representations.
     // Never mix them in one layer or exceed the joined decode kernel limit.
-    if (restored or n == 1 or (narrow != 0 and (narrow != n or layout.total > m.servedJoinedRows()))) {
+    const mode = packedMode(n, narrow, layout.total, m.servedJoinedRows(), ctxs[0].skip_lm_head);
+    if (restored or mode == null) {
         for (token_rows, ctxs, rows, segs) |tokens, ctx, row, sg| {
             const out = try serving.forwardDsv41With(xfm, ctx, tokens, m);
             row.spans[row.n_spans] = .{ .len = sg.ids.len, .logits = out };
@@ -123,12 +139,7 @@ pub fn forwardPrefillRows(
         row.spans[row.n_spans] = .{ .len = sg.ids.len };
         row.n_spans += 1;
     }
-    // No prefix can be published from a partially written ring or history.
-    errdefer for (segs, ctxs) |sg, ctx| {
-        sg.request.dropState();
-        ctx.cache.step = 0;
-    };
-    const armed = m.arm(if (layout.total == n) .rows else .prefill);
+    const armed = m.arm(mode.?);
     defer armed.end();
     const was = model.ownBegin(m);
     defer model.ownEnd(m, was);
@@ -259,6 +270,8 @@ fn run(m: *model.Model, segs: []forward.Seg, ids: []const u32, layout: *const La
     };
     var sc = m.scope();
     defer sc.deinit();
+    // Solo projects a single vocabulary row even after a wide tail. Keep its SIMD sum order.
+    sc.rows = m.rowsOf(.step);
     const last = try sc.ints(layout.last[0..ps.len], &.{ci(ps.len)});
     const logits = try model.projectHead(&sc, m, try sc.take(stream.x, last, 0), try sc.take(stream.pre, last, 0));
     for (rows, segs, 0..) |row, sg, i| {
