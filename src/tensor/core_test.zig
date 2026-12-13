@@ -4315,3 +4315,34 @@ test "kv_offload Cooler hooks survive either hosted runtime unloading first" {
         try std.testing.expect(!core.hasExternalEventAbort());
     }
 }
+
+test "recoverTickState resets registered and legacy offload hooks" {
+    const Probe = struct {
+        resets: usize = 0,
+
+        fn abort(_: *anyopaque, _: u64) void {}
+        fn reset(ctx: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.resets += 1;
+        }
+        fn hook(self: *@This()) core.ExternalEventAbort {
+            return .{ .ctx = self, .abort_fn = abort, .reset_fn = reset };
+        }
+    };
+    defer core.resetKvOffloadForTest();
+    var a: Probe = .{};
+    var b: Probe = .{};
+    var one: core.OffloadRegistration = undefined;
+    var two: core.OffloadRegistration = undefined;
+    one.register(a.hook());
+    two.register(b.hook());
+    _ = core.recoverTickState();
+    two.unregister();
+    _ = core.recoverTickState();
+    one.unregister();
+    try std.testing.expectEqual(2, a.resets);
+    try std.testing.expectEqual(1, b.resets);
+    core.setExternalEventAbort(b.hook());
+    _ = core.recoverTickState();
+    try std.testing.expectEqual(2, b.resets);
+}

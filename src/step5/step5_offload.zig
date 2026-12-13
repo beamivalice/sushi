@@ -195,8 +195,15 @@ pub const RuntimeCounters = struct {
     worker_errors: u64 = 0,
 };
 
+pub const KvpPinGuard = struct {
+    ctx: ?*anyopaque,
+    entry_id: u64,
+    unpin_fn: *const fn (?*anyopaque, u64) void,
+};
+
 /// Step-5 SSD-offload GPU<->CPU runtime.
 pub const Runtime = struct {
+    kvp_pins: [max_slots_cap]?KvpPinGuard = @splat(null),
     gpa: std.mem.Allocator,
     cfg: step5_config.Config,
     kv_cfg: kv_quant.KVQuantConfig,
@@ -231,6 +238,7 @@ pub const Runtime = struct {
 
     /// Monotonic signal counter for `ev_gpu_step` / `ev_cpu_ready`.
     next_seq: u64 = 0,
+    next_seq_atomic: std.atomic.Value(u64) = .init(0),
 
     /// Per-(req_slot, sparse_layer) previous step's unique logical pages for zero-GPU Phase-1 prefetch.
     prev_pages_buf: []u32,
@@ -418,6 +426,7 @@ pub const Runtime = struct {
         if (opts.register_cooler_hooks) {
             self.cooler_hook.register(.{
                 .abort_fn = abortCallback,
+                .reset_fn = resetCallback,
                 .inflight_fn = inflightCallback,
                 .drain_fn = drainCallback,
                 .ctx = self,
@@ -434,6 +443,7 @@ pub const Runtime = struct {
         self.stopWorker();
         self.freeAllPendingBoundaries();
         self.manager.destroy();
+        for (0..self.max_slots) |slot| self.setKvpPin(@intCast(slot), null);
         self.listener.deinit();
         self.ev_cpu_ready.release();
         self.ev_gpu_step.release();
@@ -475,16 +485,28 @@ pub const Runtime = struct {
         }
     }
 
+    pub fn setKvpPin(self: *Runtime, slot: u8, pin: ?KvpPinGuard) void {
+        const previous = self.kvp_pins[slot];
+        self.kvp_pins[slot] = pin;
+        if (previous) |old| old.unpin_fn(old.ctx, old.entry_id);
+    }
+
     // ── Cooler ExternalEventAbort & Suspend Hooks ────────────────────────────────────────────────
 
-    fn abortCallback(raw: *anyopaque, _: u64) void {
+    fn resetCallback(raw: ?*anyopaque) void {
+        const self: *Runtime = @ptrCast(@alignCast(raw.?));
+        if (self.poisoned.load(.acquire)) self.resetAfterAbort();
+    }
+
+    fn abortCallback(raw: *anyopaque, failed_seq: u64) void {
         const self: *Runtime = @ptrCast(@alignCast(raw));
         self.poisoned.store(true, .release);
         _ = self.aborts.fetchAdd(1, .acq_rel);
         self.manager.poison();
         // Advance ev_cpu_ready past all encoded waits immediately so flying GPU CBs complete
         // cleanly without waiting on Metal's 5-10s watchdog.
-        self.ev_cpu_ready.setSignaledValue(std.math.maxInt(u64) >> 1);
+        const watermark = @max(failed_seq, self.next_seq_atomic.load(.acquire), self.ev_gpu_step.signaledValue(), self.ev_cpu_ready.signaledValue());
+        self.ev_cpu_ready.setSignaledValue(watermark + 65536);
         self.listener.abort();
         const io_ = io();
         self.q_mu.lockUncancelable(io_);
@@ -526,10 +548,13 @@ pub const Runtime = struct {
         for (0..self.max_slots) |slot| self.flushDeferredSealsForSlot(@intCast(slot), null, true);
         self.freeAllPendingBoundaries();
         self.manager.abort();
-        const base_seq = @max(self.next_seq, self.ev_gpu_step.signaledValue()) + 1;
+        // Shared events cannot move backwards, including after the abort wakeup.
+        const base_seq = @max(self.next_seq, self.ev_gpu_step.signaledValue(), self.ev_cpu_ready.signaledValue()) + 1;
+        self.next_seq = base_seq;
+        self.next_seq_atomic.store(base_seq, .release);
         self.ev_gpu_step.setSignaledValue(base_seq);
         self.ev_cpu_ready.setSignaledValue(base_seq);
-        self.next_seq = base_seq;
+        self.worker_errors.store(0, .release);
         self.manager.ring.reset(base_seq);
         self.listener.resetAbort();
         self.poisoned.store(false, .release);
@@ -590,11 +615,12 @@ pub const Runtime = struct {
         // When committing, seal any remaining deferred tail slabs so they flush into the sealed entry;
         // when discarding, release them without writing to SSD.
         self.flushDeferredSealsForSlot(req_slot, null, commit_entry == null);
-        const bytes = try self.manager.endRequest(req_slot, commit_entry);
+        const result = self.manager.endRequest(req_slot, commit_entry);
+        self.setKvpPin(req_slot, null);
         self.slot_active[req_slot] = false;
         @memset(&self.layer_pos[req_slot], 0);
         @memset(&self.layer_attached[req_slot], false);
-        return bytes;
+        return result;
     }
 
     fn freeSlotPendingBoundaries(self: *Runtime, req_slot: u8) void {
@@ -923,6 +949,7 @@ pub const Runtime = struct {
         // (guaranteed strictly after Encoder 2 of this layer finishes on the FIFO GPU queue).
         try self.manager.ring.commit(win_slot, seq, seq + 1);
         self.next_seq = seq;
+        self.next_seq_atomic.store(seq, .release);
 
         job.seq = seq;
         job.win_idx = win_idx;
@@ -959,6 +986,7 @@ pub const Runtime = struct {
         const seq = self.next_seq + 1;
         try self.enqueueJob(.{ .seq = seq, .drain_only = true });
         self.next_seq = seq;
+        self.next_seq_atomic.store(seq, .release);
         api.encodeExternalSignal(self.ev_gpu_step, seq) catch |e| {
             abortCallback(self, seq);
             return e;

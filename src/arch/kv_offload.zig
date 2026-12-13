@@ -120,6 +120,14 @@ pub fn ssdSpillBill(config: *const model.ModelConfig, kv_bits: u8, ctx_tokens: u
     };
 }
 
+/// Load and preview both shrink automatic contexts to the largest usable window.
+pub fn loadSpillBill(config: *const model.ModelConfig, kv_bits: u8, target_ctx: u32, conc: u32, free_bytes: ?u64, auto_ctx: bool) types.SsdSpillBill {
+    const bill = ssdSpillBill(config, kv_bits, target_ctx, conc, free_bytes);
+    if (auto_ctx and !bill.fits and bill.max_fitting_context >= 256)
+        return ssdSpillBill(config, kv_bits, bill.max_fitting_context, conc, free_bytes);
+    return bill;
+}
+
 /// Page geometry for `config`'s architecture; empty (`offloaded_layers == 0`) when the arch is
 /// unknown, disabled in this build, or declares no `kv_offload` support.
 pub fn pageGeometry(config: *const model.ModelConfig, kv_bits: u8) types.PageGeometry {
@@ -160,7 +168,7 @@ pub fn policyOf(config: *const model.ModelConfig) types.Policy {
 pub fn planOnConfig(config: *model.ModelConfig, cfg: types.Config, kv_bits: u8, avail_room: u64, override_bytes: u64) void {
     config.kv_offload_active = false;
     config.kv_offload_slab_bytes = 0;
-    if (cfg.mode != .on) return;
+    if (cfg.mode != .on or !@import("../cooler_side.zig").onEngine(config)) return;
     const g = pageGeometry(config, kv_bits);
     if (g.offloaded_layers == 0) return;
     const bytes = types.autoSlabPoolBytes(g, @max(config.max_concurrent, 1), avail_room, override_bytes);
@@ -238,9 +246,33 @@ test "arch/kv_offload: ssdSpillBill distinguishes RAM-pool Direct-LUT, fitting S
         // Re-evaluating at `max_fitting_context` must fit strictly!
         const at_max = ssdSpillBill(&cfg, 8, big_refused.max_fitting_context, 4, 30 * GiB);
         try testing.expect(at_max.fits);
+        try testing.expectEqual(at_max, loadSpillBill(&cfg, 8, 1_000_000, 4, 30 * GiB, true));
+        try testing.expectEqual(big_refused, loadSpillBill(&cfg, 8, 1_000_000, 4, 30 * GiB, false));
 
         // Same 4 x 1M ctx fits when 80 GiB is free (76 GiB usable).
         const big_fits = ssdSpillBill(&cfg, 8, 1_000_000, 4, 80 * GiB);
         try testing.expect(big_fits.fits);
     }
+}
+
+test "arch/kv_offload: opting out of Cooler clears an active plan" {
+    if (comptime !@hasField(registry.Tag, "qwen4")) return error.SkipZigTest;
+    const side = @import("../cooler_side.zig");
+    var cfg: model.ModelConfig = .{
+        .model_type = "qwen4_exp",
+        .num_hidden_layers = 40,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .full_attention_interval = 4,
+        .indexer_budget = 2048,
+        .indexer_compress_ratio = 4,
+        .max_position_embeddings = 1_048_576,
+    };
+    side.forTest(&cfg, true);
+    planOnConfig(&cfg, .{ .mode = .on }, 8, 32 << 30, 0);
+    try std.testing.expect(cfg.kv_offload_active);
+    side.stamp(&cfg, false, true);
+    planOnConfig(&cfg, .{ .mode = .on }, 8, 32 << 30, 0);
+    try std.testing.expect(!cfg.kv_offload_active);
+    try std.testing.expectEqual(0, cfg.kv_offload_slab_bytes);
 }

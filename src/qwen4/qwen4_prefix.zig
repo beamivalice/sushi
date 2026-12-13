@@ -187,6 +187,11 @@ pub fn sidecarMtpTokens(cfg: *const model_mod.ModelConfig, restored: usize, mtp:
     return mtp;
 }
 
+fn unpinKvp(ctx: ?*anyopaque, entry_id: u64) void {
+    const tier: *kv_disk_cache.DiskTier = @ptrCast(@alignCast(ctx.?));
+    tier.unpinKvpEntry(entry_id);
+}
+
 /// Restores `<tier.root>/kvp/e<entry_id>.kvp` into a freshly bound Qwen4 offload slot (staying in
 /// Zero-Event Direct LUT mode when resident pool fits, else zero-copy Two-FD SSD paging) and stamps
 /// per-layer `KVCache` offsets + `SSMCacheEntry` offload rollback/teardown bindings.
@@ -207,6 +212,8 @@ pub fn restoreKvOffloadSidecar(
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     const kvp_dir = try tier.kvpDirPath(&dir_buf);
     const mtp_key = if (eff_mtp_tokens > 0) xfm.arch_state.qwen4.mtpCacheKey(mtp_cache) else 0;
+    try tier.pinKvpEntry(entry_id);
+    errdefer tier.unpinKvpEntry(entry_id);
     const req_slot = try rt.restoreSlotFromKvp(
         @intFromPtr(cache),
         mtp_key,
@@ -216,6 +223,7 @@ pub fn restoreKvOffloadSidecar(
         eff_mtp_tokens,
         s,
     );
+    rt.setKvpPin(req_slot, .{ .ctx = tier, .entry_id = entry_id, .unpin_fn = unpinKvp });
     const cfg = &xfm.config;
     cache.step = restored_tokens;
     for (0..@min(@as(usize, cfg.num_hidden_layers), cache.entries.len)) |l| {

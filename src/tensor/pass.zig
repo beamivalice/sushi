@@ -123,6 +123,8 @@ pub const ExternalEventAbort = struct {
     /// offload engine marks poisoned, advances `ev_cpu_ready` past all encoded waits
     /// (preventing Metal's 5-10s watchdog hang), and wakes any blocked listener thread.
     abort_fn: *const fn (ctx: *anyopaque, reason_seq: u64) void,
+    /// Re-arm poisoned events only after the old queue has drained.
+    reset_fn: ?*const fn (?*anyopaque) void = null,
     /// Optional predicate returning true while the external engine holds active offload
     /// pins or pending GPU<->CPU event handshakes (`canSuspendExecution` / `suspendExecution`).
     inflight_fn: ?*const fn (ctx: *anyopaque) bool = null,
@@ -1941,10 +1943,10 @@ pub const Scheduler = struct {
         self.reclaimRetiringFences();
         self.readGpuSpans(env.stats, env.profiler, if (failed != null) 0 else 64);
         // Roll back the old encoder before take-back can recycle any of its stores.
-        if (failed != null and metal.isMetal4Stalled()) {
+        if (failed != null) {
             if (self.pass) |open| {
                 self.pass = null;
-                self.discardOpenPass(open, env.rdma_cfg);
+                self.discardOpenPassInner(open, env.rdma_cfg, env.ext_abort);
             }
         }
         if (kept == 0) self.writers.clearRetainingCapacity();
@@ -3041,6 +3043,7 @@ test "pass Scheduler.waitUpto runs full recovery when a piggybacked ended pass f
     }
     try t.expectEqual(@as(usize, 3), sched.flying.items.len);
     for (sched.flying.items) |f| f.cmd.waitDone();
+    _ = try sched.openPass(env, false);
     // Simulate a failed/timed-out piggybacked pass (seq 2 > upto=1) while pass 3 is also flying.
     sched.flying.items[1].cmd.m4.?.timed_out = true;
     sched.kick_after = 64;
@@ -3048,6 +3051,7 @@ test "pass Scheduler.waitUpto runs full recovery when a piggybacked ended pass f
     sched.rdma.rdma_seq_submitted = 5;
 
     try t.expectError(error.MetalCommand, sched.waitForKeepWarm(1, env));
+    try t.expect(sched.pass == null);
     // Full recovery MUST have run: RDMA cancel + wait, all 3 flying drained, counters zeroed, cold kick reset,
     // and zero timed-out/failed passes appended to `untimed`.
     try t.expectEqual(@as(usize, 1), ctx.discard_calls);

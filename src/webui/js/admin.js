@@ -140,6 +140,9 @@ function adminLoadPreviewNote(preview, otherReadyIds) {
     const names = cedes.map((x) => x.id).join(", ");
     parts.push(`${names} will cede ${adminBytes(totalCede)}${parked ? " (flushing cached prompts)" : ""}`);
   }
+  if (preview.kv_offload_ssd?.auto_capped) {
+    parts.push(`Context auto-capped at ${adminTokens(preview.kv_offload_ssd.context_tokens)} tokens for SSD space`);
+  }
   if (preview.kv_offload_ssd && Number(preview.kv_offload_ssd.live_spill_bytes) > 0) {
     const s = preview.kv_offload_ssd;
     const avail = s.avail_bytes != null ? ` / ${adminBytes(s.avail_bytes)} free` : "";
@@ -1166,7 +1169,8 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
           : ssd.fits
             ? `SSD KV offload: up to ${adminBytes(ssd.liveSpillBytes)} (${ssd.maxConcurrent}×${adminBytes(ssd.perReqBytes)}${ssd.availBytes != null ? `; ${adminBytes(ssd.availBytes)} free` : ""})`
             : `SSD KV offload needs ${adminBytes(ssd.liveSpillBytes)} for ${ssd.maxConcurrent}×${adminTokens(ssd.contextTokens)} ctx, only ${adminBytes(ssd.availBytes)} free (max ~${adminTokens(ssd.maxCtx)} ctx — load will be refused)`;
-        hint = [hint, ssdNote].filter(Boolean).join(" · ");
+        const capNote = ssd.autoCapped ? `Context may auto-cap at ~${adminTokens(ssd.contextTokens)} tokens for SSD space` : "";
+        hint = [hint, capNote, ssdNote].filter(Boolean).join(" · ");
       }
     }
     if (changed) hint = [hint, `was ${saved ? (PCT_KEYS[key] ? `${saved}%` : saved) : "Default"}`].filter(Boolean).join(" · ");

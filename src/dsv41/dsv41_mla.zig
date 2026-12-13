@@ -1167,7 +1167,7 @@ pub fn attention(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, p0: usiz
     const full_span = one_pass and n_spans > 1 and ctx.trace == null and attnFullSpanOn() and picksDirect(ctx, st, li);
     // Every span's epilogue writes its rows into the first span's buffer, so the grouped projection reads one input
     // and no join copies the spans.
-    const write_grouped = fold and n_spans > 1 and !full_span and mlx.engine.isStream(sc.s);
+    const write_grouped = fold and !full_span and mlx.engine.isStream(sc.s) and (n_spans > 1 or st.offload_rt != null);
     var heads_local: [16]A = undefined;
     const heads = try scratch(A, sc.a, &heads_local, if (write_grouped or full_span) 1 else n_spans);
     defer if (heads.len > heads_local.len) sc.a.free(heads);
@@ -1210,7 +1210,9 @@ pub fn attention(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, p0: usiz
                 const ord = dsv41_offload.kvSourceOrdinal(c, src) orelse return error.Dsv41OffloadInvalidLayer;
                 const slot: u8 = if (plan_api.session.mode == .dry or core.dryOn()) 0 else (try st.ensureOffloadSlot()) orelse return error.Dsv41OffloadNoSlot;
                 const ratio = sh.topk_ratio[si];
-                var any_picks = false;
+                var local_heads: [16]A = undefined;
+                const sub_heads = try scratch(A, sc.a, &local_heads, if (write_grouped) 0 else (Ls + sub_span - 1) / sub_span);
+                defer if (sub_heads.len > local_heads.len) sc.a.free(sub_heads);
                 var sa = a;
                 while (sa < b) {
                     const sb = @min(b, sa + sub_span);
@@ -1219,14 +1221,12 @@ pub fn attention(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, p0: usiz
                     defer sub_sc.deinit();
                     var sub_picks: Picks = .{ .ratio = ratio };
                     if (clen > 0 and sh.topk[si].ctx != null) {
-                        any_picks = true;
                         const topk_sub = try sub_sc.astype(try sub_sc.slice(sh.topk[si], 0, sa - a, sb - a), .int32);
                         const u = try rt.unpackPicks(&sub_sc, slot, ord, topk_sub, clen, pk.mode, pk.group, comp.dtype, true);
                         sub_picks = .{ .topk = u.ids, .comp_rows = u.rows, .ratio = ratio };
                     }
                     if (pf) |p| try p.mark(.indexer, &.{ keys_w, sub_picks.comp_rows, sub_picks.topk });
                     const sK = if (sub_picks.any()) dim(sub_picks.topk, 1) else 0;
-                    const s_wk = p0 + sb - lo;
                     const sub_epi: ?kernels.Epilogue = if (fold) .{
                         .freqs = rope,
                         .rd = rd,
@@ -1237,21 +1237,17 @@ pub fn attention(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, p0: usiz
                     } else null;
                     const sub_head = if (one_pass)
                         try fusedHeads(&sub_sc, ly.sink, try sub_sc.slice(q, 0, sa, sb), keys_w, p0 + sa - lo, window, sub_picks, scale, ctx.act, sub_epi, ctx.attn_nax and kernels.attnNaxFits(H, hd))
-                    else if (ctx.attn_f16 and fus and (ctx.act == .bfloat16 or ctx.act == .float16) and s_wk + sK <= kernels.attn_softmax_max_cols)
+                    else if (ctx.attn_f16 and fus and (ctx.act == .bfloat16 or ctx.act == .float16) and wk + sK <= kernels.attn_softmax_max_cols)
                         try kernels.attnWide(&sub_sc, ly.sink, try sub_sc.slice(q, 0, sa, sb), keys_w, p0 + sa - lo, window, sub_picks.comp_rows, sub_picks.topk, scale, ctx.act)
                     else blk: {
                         // Only this fallback reads the band: the fused and wide arms build it in the kernel.
-                        const kpos = try sub_sc.add(try sub_sc.reshape(try sub_sc.arange(0, s_wk), &.{ 1, ci(s_wk) }), try sub_sc.i(ci(lo)));
-                        const qpos = try sub_sc.add(try sub_sc.reshape(try sub_sc.arange(0, sLs), &.{ ci(sLs), 1 }), try sub_sc.i(ci(p0 + sa)));
-                        const band = try sub_sc.op2(mlx.mlx_logical_and, try sub_sc.op2(mlx.mlx_less_equal, kpos, qpos), try sub_sc.op2(mlx.mlx_greater, kpos, try sub_sc.sub(qpos, try sub_sc.i(ci(window)))));
+                        const band = try windowBand(&sub_sc, wk, sLs, p0 + sa - lo, window);
                         break :blk try attnCore(&sub_sc, ly.sink, try sub_sc.slice(q, 0, sa, sb), keys_w, band, sub_picks.comp_rows, sub_picks.topk, scale, ctx.act);
                     };
                     if (write_grouped) {
                         if (si == 0 and sa == a) heads[0] = try sc.share(sub_head);
-                    } else if (sa == a) {
-                        heads[si] = try sc.share(sub_head);
                     } else {
-                        heads[si] = try sc.concat(&.{ heads[si], try sc.share(sub_head) }, if (fold) 1 else 0);
+                        sub_heads[(sa - a) / sub_span] = try ssc.share(sub_head);
                     }
                     if (L > NARROW_ROWS) try w_mod.submit(sub_head);
                     if (pf) |p| try p.mark(.core, &.{sub_head});
@@ -1262,6 +1258,7 @@ pub fn attention(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, p0: usiz
                     };
                     sa = sb;
                 }
+                if (!write_grouped) heads[si] = try sc.concat(sub_heads, if (fold) 1 else 0);
                 continue;
             }
             const raw_wide = off_rt == null and one_pass and span_comp != null and span_comp.?.dtype == .bfloat16;
@@ -1286,9 +1283,7 @@ pub fn attention(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, p0: usiz
                 try kernels.attnWide(&ssc, ly.sink, try ssc.slice(q, 0, a, b), keys_w, p0 + a - lo, window, picks.comp_rows, picks.topk, scale, ctx.act)
             else blk: {
                 // Only this fallback reads the band: the fused and wide arms build it in the kernel.
-                const kpos = try ssc.add(try ssc.reshape(try ssc.arange(0, wk), &.{ 1, ci(wk) }), try ssc.i(ci(lo)));
-                const qpos = try ssc.add(try ssc.reshape(try ssc.arange(0, Ls), &.{ ci(Ls), 1 }), try ssc.i(ci(p0 + a)));
-                const band = try ssc.op2(mlx.mlx_logical_and, try ssc.op2(mlx.mlx_less_equal, kpos, qpos), try ssc.op2(mlx.mlx_greater, kpos, try ssc.sub(qpos, try ssc.i(ci(window)))));
+                const band = try windowBand(&ssc, wk, Ls, p0 + a - lo, window);
                 break :blk try attnCore(&ssc, ly.sink, try ssc.slice(q, 0, a, b), keys_w, band, picks.comp_rows, picks.topk, scale, ctx.act);
             };
             if (!write_grouped or si == 0) heads[si] = try sc.share(head);
@@ -1336,6 +1331,13 @@ fn picksDirect(ctx: AttnCtx, st: *const State, li: usize) bool {
     if (ctx.layers[li].ratio == 0) return true;
     const comp = st.layers[ctx.cfg.latest(li, Config.isKvSource)].comp orelse return false;
     return comp.pack == null or comp.dtype == .bfloat16;
+}
+
+/// A sub-tile shares the whole span's keys, including future columns that must be masked.
+fn windowBand(sc: *Scope, wk: usize, rows: usize, offset: usize, window: usize) !A {
+    const kpos = try sc.reshape(try sc.arange(0, wk), &.{ 1, ci(wk) });
+    const qpos = try sc.add(try sc.reshape(try sc.arange(0, rows), &.{ ci(rows), 1 }), try sc.i(ci(offset)));
+    return sc.op2(mlx.mlx_logical_and, try sc.op2(mlx.mlx_less_equal, kpos, qpos), try sc.op2(mlx.mlx_greater, kpos, try sc.sub(qpos, try sc.i(ci(window)))));
 }
 
 /// The first window row a query at `pos` reads: `window - 1` rows back, never below `floor`.
@@ -3090,4 +3092,27 @@ test "dsv41_mla: joined position scratch fits eight slots of eight rows and spil
     const extra = try scratch(i32, t.allocator, &local, local.len + 1);
     defer if (extra.len > local.len) t.allocator.free(extra);
     try t.expectEqual(local.len + 1, extra.len);
+}
+
+test "dsv41 MLA offload sub-tiles mask the full shared key width" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    var sc = Scope.plain(std.testing.allocator, s);
+    defer sc.deinit();
+
+    const first = try windowBand(&sc, 6, 2, 2, 3);
+    const last = try windowBand(&sc, 6, 2, 4, 3);
+    const joined = try sc.concat(&.{ first, last }, 0);
+    const mask = try sc_mod.hostI32(try sc.astype(joined, .int32));
+    try std.testing.expectEqualSlices(i32, &.{
+        1, 1, 1, 0, 0, 0,
+        0, 1, 1, 1, 0, 0,
+        0, 0, 1, 1, 1, 0,
+        0, 0, 0, 1, 1, 1,
+    }, mask);
 }

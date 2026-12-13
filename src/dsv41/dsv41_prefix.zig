@@ -1075,6 +1075,18 @@ fn installDisk(d: *kv_disk_cache.DiskTier, m: State, target_cache: *KVCache, job
     try finishDiskRestore(d, m, job, ids, all_counts);
 }
 
+fn unpinKvp(ctx: ?*anyopaque, entry_id: u64) void {
+    const tier: *kv_disk_cache.DiskTier = @ptrCast(@alignCast(ctx.?));
+    tier.unpinKvpEntry(entry_id);
+}
+
+fn restorePinnedKvp(tier: *kv_disk_cache.DiskTier, rt: *dsv41_offload.Runtime, slot: u8, kvp_dir: []const u8, entry_id: u64, counts: []const usize) !void {
+    try tier.pinKvpEntry(entry_id);
+    errdefer tier.unpinKvpEntry(entry_id);
+    try rt.restoreSlotFromKvp(slot, kvp_dir, entry_id, counts);
+    rt.setKvpPin(slot, .{ .ctx = tier, .entry_id = entry_id, .unpin_fn = unpinKvp });
+}
+
 /// `restoreEnd` over `counts`, then — under KV-offload — the comp rows, which live only in the
 /// entry's `.kvp` sidecar: restore them into the state's offload slot (`restoreEnd` already set
 /// `ls.comp.used`; a sidecar failure resets the state).
@@ -1096,7 +1108,7 @@ fn finishDiskRestore(d: *kv_disk_cache.DiskTier, m: State, job: *kv_disk_cache.D
     const slot = (try st.ensureOffloadSlot()) orelse return error.Dsv41OffloadNoSlot;
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     const kvp_dir = try d.kvpDirPath(&dir_buf);
-    try rt.restoreSlotFromKvp(slot, kvp_dir, job.id, row_counts[0..n_kv]);
+    try restorePinnedKvp(d, rt, slot, kvp_dir, job.id, row_counts[0..n_kv]);
     m.last_kvp_restored_entry = job.id;
 }
 
@@ -1582,7 +1594,7 @@ const Adapter = struct {
                     latch.drop();
                     return null;
                 };
-                rt.restoreSlotFromKvp(slot, kvp_dir, entry_id, row_counts[0..n_kv]) catch |err| {
+                restorePinnedKvp(d, rt, slot, kvp_dir, entry_id, row_counts[0..n_kv]) catch |err| {
                     log.warn("  [disk-cache] DeepSeek .kvp not restored: {s} — falling back to RAM/cold path\n", .{@errorName(err)});
                     target_cache.truncate(0, s) catch {};
                     reset(m);

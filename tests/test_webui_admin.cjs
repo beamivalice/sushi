@@ -519,6 +519,7 @@ storeChecks.then(() => console.log('Web UI admin views: passed'), (e) => { conso
     'Cannot load now: not enough resident memory (in use: Model-A, Model-B)',
   );
   // SSD KV-offload disk refusal & spill preview notes.
+  assert.match(note({ fits: true, kv_offload_ssd: { auto_capped: true, context_tokens: 16384, live_spill_bytes: 0 } }), /auto.cap/i);
   assert.match(
     note({
       fits: false,
@@ -583,6 +584,15 @@ storeChecks.then(() => console.log('Web UI admin views: passed'), (e) => { conso
   assert.equal(overflow.fits, false);
   assert.ok(overflow.liveSpillBytes > 55 * GiB);
   assert.ok(overflow.maxCtx > 350_000 && overflow.maxCtx < 500_000);
+  const auto = SM.estimateKvOffloadSsd(m, { max_concurrent: '4' }, srvOn);
+  assert.equal(auto.fits, true);
+  assert.equal(auto.autoCapped, true);
+  assert.equal(auto.contextTokens, overflow.maxCtx);
+  assert.ok(auto.liveSpillBytes <= auto.availBytes);
+  assert.match(SM.partitionDomains(m, [{ name: 'ctx_size' }], { draftTexts: { max_concurrent: '4' }, serverSettings: srvOn })[0].summary, /auto.cap/i);
+  const tiny = SM.estimateKvOffloadSsd({ ...m, kv_offload: { ...m.kv_offload, slab_bytes: 0 } }, {},
+    { kv_offload: { ...srvOn.kv_offload, avail_bytes: 4096 + 255 * auto.bytesPerToken } });
+  assert.equal(tiny.fits, false);
   // Narrowing to kv4 + disabling MTP drops bytes/tok sharply.
   const kv4NoMtp = SM.estimateKvOffloadSsd(m, { ctx_size: '1000000', kv_quant: '4', mtp: 'false', max_concurrent: '4' }, srvOn);
   assert.ok(kv4NoMtp.liveSpillBytes < 25 * GiB);

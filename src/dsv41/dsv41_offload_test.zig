@@ -83,7 +83,11 @@ fn geometry() kv_offload.PageGeometry {
 }
 
 fn makeRt(dir: []const u8, gov: *governor_mod.Governor, n_slabs: u32, max_slots: u8, allow_direct: bool, max_window_rows: u32) !*offload.Runtime {
-    return offload.Runtime.create(testing.allocator, .{
+    return offload.Runtime.create(testing.allocator, rtOptions(dir, gov, n_slabs, max_slots, allow_direct, max_window_rows));
+}
+
+fn rtOptions(dir: []const u8, gov: *governor_mod.Governor, n_slabs: u32, max_slots: u8, allow_direct: bool, max_window_rows: u32) offload.RuntimeOptions {
+    return .{
         .cfg = miniCfg(),
         .geometry = geometry(),
         .n_slabs = n_slabs,
@@ -98,7 +102,7 @@ fn makeRt(dir: []const u8, gov: *governor_mod.Governor, n_slabs: u32, max_slots:
         .gov = gov,
         .register_cooler_hooks = false,
         .allow_direct_lut = allow_direct,
-    });
+    };
 }
 
 fn gpuOn() !mlx.mlx_stream {
@@ -264,10 +268,26 @@ test "dsv41 offload: Split-CB spillover round-trips cold evicted rows bit-exactl
     try freshDir(dir);
 
     var gov: governor_mod.Governor = .{};
-    const rt = try makeRt(dir, &gov, 32, 1, false, 64);
+    var opts = rtOptions(dir, &gov, 32, 1, false, 64);
+    opts.register_cooler_hooks = true;
+    const rt = try offload.Runtime.create(testing.allocator, opts);
     defer rt.destroy();
     const slot = try rt.allocSlot();
     defer rt.freeSlot(slot);
+
+    var released: u64 = 0;
+    const unpin = struct {
+        fn call(ctx: ?*anyopaque, id: u64) void {
+            const sum: *u64 = @ptrCast(@alignCast(ctx.?));
+            sum.* += id;
+        }
+    }.call;
+    rt.setKvpPin(slot, .{ .ctx = &released, .entry_id = 1, .unpin_fn = unpin });
+    rt.setKvpPin(slot, .{ .ctx = &released, .entry_id = 2, .unpin_fn = unpin });
+    try testing.expectEqual(@as(u64, 1), released);
+    try rt.resetSlot(slot);
+    try rt.resetSlot(slot);
+    try testing.expectEqual(@as(u64, 3), released);
 
     const n_rows: usize = 2400;
     const pk = try makePacked(testing.allocator, 0xD541_0002, n_rows);
@@ -283,9 +303,22 @@ test "dsv41 offload: Split-CB spillover round-trips cold evicted rows bit-exactl
     try testing.expect(st0.pwrites > 0);
     try testing.expect(st0.evictions > 0);
 
+    const hook = rt.cooler_hook.hook;
+    const failed_seq = rt.next_seq + 17;
+    hook.abort_fn(hook.ctx, failed_seq);
+    try testing.expectEqual(failed_seq + 65536, rt.ev_cpu_ready.signaledValue());
+    rt.worker_errors.store(1, .release);
+    rt.resetAfterAbort();
+    try testing.expectEqual(rt.next_seq, rt.ev_cpu_ready.signaledValue());
+    try testing.expectEqual(rt.next_seq, rt.ev_gpu_step.signaledValue());
+    try testing.expectEqual(rt.next_seq, rt.next_seq_atomic.load(.acquire));
+    const recovered_seq = rt.next_seq;
+
     // Cold rows (page 0..) + recent tail rows in one window.
     const picks = [_]i32{ 0, 1, 55, 56, 111, 112, 500, 1000, 1500, 2000, 2300, 2399, -1, @intCast(n_rows), 7, 7 };
     try expectParity(rt, &sc, slot, ca, sa, &picks, .{ 2, 8 }, n_rows);
+    try testing.expect(rt.next_seq > recovered_seq);
+    try rt.flushEpoch();
     // Two disjoint verify rows exceed the 16-page decode pin budget together.
     var verify: [32]i32 = undefined;
     for (&verify, 0..) |*v, i| v.* = @intCast(i * RPS);

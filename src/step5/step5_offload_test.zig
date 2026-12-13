@@ -308,6 +308,20 @@ test "step5 offload: bit-exact parity across BF16/kv8/kv6/kv4 for prefill + deco
         try rt.flushEpoch(s);
         _ = rt.manager.flushAll(5000);
 
+        if (tc.bits == 16) {
+            const hook = rt.cooler_hook.hook;
+            const failed_seq = rt.next_seq + 17;
+            hook.abort_fn(hook.ctx, failed_seq);
+            try testing.expectEqual(failed_seq + 65536, rt.ev_cpu_ready.signaledValue());
+            rt.worker_errors.store(1, .release);
+            rt.resetAfterAbort();
+            try testing.expectEqual(rt.next_seq, rt.ev_cpu_ready.signaledValue());
+            try testing.expectEqual(rt.next_seq, rt.ev_gpu_step.signaledValue());
+            try testing.expectEqual(rt.next_seq, rt.next_seq_atomic.load(.acquire));
+            const recovered_seq = rt.next_seq;
+            try testing.expect(recovered_seq > failed_seq + 65536);
+        }
+
         // 2. 20 single-token decode steps (overlapped Indexer -> ev_gpu_step -> QKV+appendKv -> ev_cpu_ready -> sparseRegionsSlab*).
         for (0..decode_steps) |step| {
             const pos = prefill_t + step;
@@ -356,8 +370,9 @@ test "step5 offload: forwardAttnJoinedGroups bit-exact parity across BF16/kv8/kv
     var step_xs: [3]Arr = undefined;
     for (&step_xs) |*x| x.* = try randBf16(&wo, rnd, &.{ @intCast(total_rows), @intCast(cfg.hidden_size) }, 0.35);
 
-    const cases = [_]struct { kv: kv_quant.KVQuantConfig, bits: u8 }{
+    const cases = [_]struct { kv: kv_quant.KVQuantConfig, bits: u8, tight: bool = false }{
         .{ .kv = .dense, .bits = 16 },
+        .{ .kv = .dense, .bits = 16, .tight = true },
         .{ .kv = kv_quant.KVQuantConfig.affine(8), .bits = 8 },
         .{ .kv = kv_quant.KVQuantConfig.affine(6), .bits = 6 },
         .{ .kv = kv_quant.KVQuantConfig.affine(4), .bits = 4 },
@@ -371,7 +386,8 @@ test "step5 offload: forwardAttnJoinedGroups bit-exact parity across BF16/kv8/kv
 
         var gov: governor_mod.Governor = .{};
         const geom = step5_bill.pageGeometryFor(&cfg, tc.bits);
-        const n_slabs: u32 = @intCast(geom.requiredSlabs(3, 8));
+        const joined_slabs = 4 * total_rows * cfg.num_attention_groups * (cfg.sparse_config.topk + 1);
+        const n_slabs: u32 = @intCast(@max(geom.requiredSlabs(3, 8), if (tc.tight) 0 else joined_slabs));
 
         const rt = try step5_offload.Runtime.create(testing.allocator, .{
             .cfg = cfg,
@@ -417,7 +433,10 @@ test "step5 offload: forwardAttnJoinedGroups bit-exact parity across BF16/kv8/kv
         var ram_ptrs = [_]*step5_store.LayerState{ &ram_states[0], &ram_states[1], &ram_states[2] };
         var off_ptrs = [_]*step5_store.LayerState{ &off_states[0], &off_states[1], &off_states[2] };
 
-        for (step_xs) |bx| {
+        const tight = rt.cappedPrefillSpan(total_rows) < total_rows;
+        try testing.expectEqual(tc.tight, tight);
+        for (step_xs[0..if (tight) @as(usize, 1) else step_xs.len]) |bx| {
+            const before = rt.next_seq;
             var positions: [total_rows]c_int = undefined;
             var idx: usize = 0;
             for (0..3) |i| {
@@ -428,9 +447,22 @@ test "step5 offload: forwardAttnJoinedGroups bit-exact parity across BF16/kv8/kv
             }
             var o: Ops = .{ .s = s };
             defer o.deinit();
-            const want = try step5_forward.forwardAttnJoinedGroups(&o, testing.allocator, &cfg, &layer, bx, &ram_ptrs, &row_lens, &positions);
+            const want = if (tight) blk: {
+                var parts: [3]Arr = undefined;
+                var r0: usize = 0;
+                for (0..3) |i| {
+                    const r1 = r0 + row_lens[i];
+                    const xi = try o.slice(bx, 0, @intCast(r0), @intCast(r1));
+                    parts[i] = try step5_forward.forwardAttn(&o, testing.allocator, &cfg, &layer, xi, &ram_states[i], @intCast(cur_pos[i]), null, null);
+                    r0 = r1;
+                }
+                break :blk try o.concat(&parts, 0);
+            } else try step5_forward.forwardAttnJoinedGroups(&o, testing.allocator, &cfg, &layer, bx, &ram_ptrs, &row_lens, &positions);
             const got = try step5_forward.forwardAttnJoinedGroups(&o, testing.allocator, &cfg, &layer, bx, &off_ptrs, &row_lens, &positions);
             try expectBitExactBf16(got, want);
+            if (tight) {
+                try testing.expect(rt.next_seq >= before + 3);
+            } else try testing.expectEqual(before + 1, rt.next_seq);
             for (0..3) |i| cur_pos[i] += row_lens[i];
         }
 
@@ -684,6 +716,7 @@ test "step5 offload: Two-FD .kvp commit + restore + #640 unaligned prefix trunca
     const rows = [_][step5_model.point_arrays]usize{.{ 0, 0, 0, 0, 0, 0, prefix_t / 8, prefix_t % 8, prefix_t % 8 }};
     try m.restoreEnd(prefix_t, &ids, &rows);
     try testing.expect(try step5_prefix.restoreKvOffloadSidecar(&xfm, &xfm.cache, null, null, &other, 2, prefix_t, 0, s));
+    try testing.expect(other.isKvpPinned(2));
     try testing.expect(m.own.state[0].dsa.offload.?.tails.find(3) != null);
     try testing.expect(!try step5_prefix.restoreKvOffloadSidecar(&xfm, &xfm.cache, null, null, &other, 2, prefix_t, 0, s));
 
@@ -710,6 +743,7 @@ test "step5 offload: Two-FD .kvp commit + restore + #640 unaligned prefix trunca
     try testing.expectEqualSlices(u8, rt.manager.pool.slabBytes(restored_tail), rt.manager.pool.slabBytes(snapshot_tail));
     m.own.state[0].dsa.detachOffload();
     _ = try rt.endRequest(0, null);
+    try testing.expect(!other.isKvpPinned(2));
 
     // Populate restored summary ([0..3]) & pending_k/z (5 rows) matching prefix_t=29.
     {
@@ -783,7 +817,6 @@ test "step5 offload: reconfigSeats admits concurrency within N_SLABS headroom an
         .config = cfg,
         .s = s,
     };
-    m.own.kv = kv_cfg;
     defer {
         for (m.seats) |*seat| seat.req.deinit();
         testing.allocator.free(m.seats);
@@ -796,11 +829,36 @@ test "step5 offload: reconfigSeats admits concurrency within N_SLABS headroom an
     xfm.arch_state = .{};
     xfm.arch_state.step5.model = &m;
 
+    xfm.cache = try trunk.KVCache.init(testing.allocator, 0);
+    defer xfm.cache.deinit();
+    m.own.initServedInPlace(testing.allocator, cfg, kv_cfg);
+    defer m.own.deinit();
+    try step5_arch.attachRequestOffload(&m.own, rt, 0);
+    try step5_arch.resetCache(&xfm);
+    try testing.expectEqual(@as(u32, 2), rt.slot_gen[0]);
+    try testing.expect(rt.slot_active[0] and m.own.state[0].dsa.offload != null);
+    m.own.reset();
+    _ = try rt.endRequest(0, null);
+
     // c=2 fits within fixed `slabs_c2` -> admitted cleanly and sparse layers attached!
     try testing.expect(step5_arch.reconfigSeats(&xfm, 2));
     try testing.expectEqual(@as(usize, 2), m.seats.len);
     try testing.expect(m.seats[0].req.state[0].dsa.offload != null);
     try testing.expect(m.seats[1].req.state[1].dsa.offload != null);
+
+    const gens = rt.slot_gen;
+    try step5_arch.resetCache(&xfm);
+    try testing.expectEqual(gens, rt.slot_gen);
+    try testing.expect(rt.slot_active[0] and rt.slot_active[1]);
+    {
+        const bound = m.lend(&m.seats[1].req);
+        defer bound.end();
+        try step5_arch.resetCache(&xfm);
+        try testing.expectEqual(gens[0], rt.slot_gen[0]);
+        try testing.expectEqual(gens[1] + 1, rt.slot_gen[1]);
+        try testing.expect(rt.slot_active[0] and rt.slot_active[1]);
+        try testing.expect(m.seats[1].req.state[0].dsa.offload != null);
+    }
 
     const req = &m.seats[0].req;
     const gen = rt.slot_gen[0];

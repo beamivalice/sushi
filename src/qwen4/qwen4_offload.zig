@@ -310,6 +310,12 @@ pub const RuntimeCounters = struct {
     p1_prefetch_ns_total: u64 = 0,
 };
 
+pub const KvpPinGuard = struct {
+    ctx: ?*anyopaque,
+    entry_id: u64,
+    unpin_fn: *const fn (?*anyopaque, u64) void,
+};
+
 pub const Runtime = struct {
     pub const Prepared = PreparedBlocks;
     pub const Resolved = ResolvedWindow;
@@ -389,6 +395,7 @@ pub const Runtime = struct {
     listener: api.SharedEventListener,
 
     next_seq: u64 = 0,
+    next_seq_atomic: std.atomic.Value(u64) = .init(0),
 
     /// Per-(req_slot, layer_ord) previous step's unique pages for zero-GPU Phase-1 host-predictive prefetch.
     prev_pages_buf: []u32,
@@ -420,6 +427,7 @@ pub const Runtime = struct {
     // Allocate tail trackers only for admitted slots. At 64 slots the full table exceeds 8 MiB.
     layers: [][max_offload_layers]LayerSlotState,
     pending_boundaries: [max_slots_cap][max_offload_layers]PendingBoundary = @splat(@splat(.{})),
+    kvp_pins: [max_slots_cap]?KvpPinGuard = @splat(null),
     slot_active: [max_slots_cap]bool = @splat(false),
     slot_gen: [max_slots_cap]u32 = @splat(0),
     slot_keys: [max_slots_cap]usize = @splat(0),
@@ -747,6 +755,7 @@ pub const Runtime = struct {
         if (opts.register_cooler_hooks) {
             self.cooler_hook.register(.{
                 .abort_fn = abortCallback,
+                .reset_fn = resetCallback,
                 .inflight_fn = inflightCallback,
                 .drain_fn = drainCallback,
                 .ctx = self,
@@ -764,6 +773,7 @@ pub const Runtime = struct {
         self.releaseLookaheadPins();
         self.freeAllPendingBoundaries();
         self.manager.destroy();
+        for (0..self.max_slots) |slot| self.setKvpPin(@intCast(slot), null);
         self.listener.deinit();
         self.ev_cpu_ready.release();
         self.ev_gpu_step.release();
@@ -962,12 +972,24 @@ pub const Runtime = struct {
 
     // ── Cooler ExternalEventAbort & Suspend Hooks ────────────────────────────────────────────────
 
-    fn abortCallback(raw: *anyopaque, _: u64) void {
+    fn advanceSeq(self: *Runtime, seq: u64) void {
+        self.next_seq = seq;
+        self.next_seq_atomic.store(seq, .release);
+    }
+
+    fn resetCallback(raw: ?*anyopaque) void {
+        const self: *Runtime = @ptrCast(@alignCast(raw.?));
+        if (self.poisoned.load(.acquire)) self.resetAfterAbort();
+    }
+
+    fn abortCallback(raw: *anyopaque, failed_seq: u64) void {
         const self: *Runtime = @ptrCast(@alignCast(raw));
         self.poisoned.store(true, .release);
         _ = self.aborts.fetchAdd(1, .acq_rel);
         self.manager.poison();
-        self.ev_cpu_ready.setSignaledValue(std.math.maxInt(u64) >> 1);
+        // Shared events cannot rewind. Unblock encoded waits but leave room for a fresh epoch.
+        const watermark = @max(failed_seq, self.next_seq_atomic.load(.acquire), self.ev_gpu_step.signaledValue(), self.ev_cpu_ready.signaledValue()) + 65536;
+        self.ev_cpu_ready.setSignaledValue(watermark);
         self.listener.abort();
         const io_ = io();
         self.q_mu.lockUncancelable(io_);
@@ -1008,11 +1030,13 @@ pub const Runtime = struct {
             } }) catch {};
         }
         self.releaseLookaheadPins();
+        for (0..self.max_slots) |slot| self.flushDeferredSealsForSlot(@intCast(slot), null, null, true);
         self.manager.abort();
-        const base_seq = @max(self.next_seq, self.ev_gpu_step.signaledValue()) + 1;
+        self.worker_errors.store(0, .release);
+        const base_seq = @max(self.next_seq, self.ev_gpu_step.signaledValue(), self.ev_cpu_ready.signaledValue()) + 1;
+        self.advanceSeq(base_seq);
         self.ev_gpu_step.setSignaledValue(base_seq);
         self.ev_cpu_ready.setSignaledValue(base_seq);
-        self.next_seq = base_seq;
         self.manager.ring.reset(base_seq);
         self.listener.resetAbort();
         self.poisoned.store(false, .release);
@@ -1095,6 +1119,13 @@ pub const Runtime = struct {
         }
     }
 
+    /// Transfer ownership only after restore succeeds. Close the old base before dropping its pin.
+    pub fn setKvpPin(self: *Runtime, req_slot: u8, pin: ?KvpPinGuard) void {
+        const old = self.kvp_pins[req_slot];
+        self.kvp_pins[req_slot] = pin;
+        if (old) |guard| guard.unpin_fn(guard.ctx, guard.entry_id);
+    }
+
     pub fn endRequest(self: *Runtime, req_slot: u8, commit_entry: ?u64) !u64 {
         if (req_slot >= self.max_slots) return error.InvalidSlot;
         try self.flushEpoch(api.stream());
@@ -1114,6 +1145,8 @@ pub const Runtime = struct {
             st.* = .{};
         }
         self.flushDeferredSealsForSlot(req_slot, null, null, commit_entry == null);
+        // The manager closes the delta and its base even if committing fails.
+        defer self.setKvpPin(req_slot, null);
         const bytes = try self.manager.endRequest(req_slot, commit_entry);
         const old_trunk_key = self.slot_keys[req_slot];
         const old_mtp_key = self.mtp_keys[req_slot];
@@ -1242,7 +1275,7 @@ pub const Runtime = struct {
     pub fn signalAppendFence(self: *Runtime) !u64 {
         if (api.core_mod.dryOn()) return 0;
         const seq = self.next_seq + 1;
-        self.next_seq = seq;
+        self.advanceSeq(seq);
         try api.encodeExternalSignal(self.ev_gpu_step, seq);
         return seq;
     }
@@ -1397,7 +1430,7 @@ pub const Runtime = struct {
         self.seal_mu.unlock(io_);
         // Never wait on an unencoded sequence: if `ready_seq > self.next_seq`, encode it now!
         if (ready_seq > self.next_seq) {
-            self.next_seq = ready_seq;
+            self.advanceSeq(ready_seq);
             api.encodeExternalSignal(self.ev_gpu_step, ready_seq) catch {};
         }
         _ = self.ev_gpu_step.waitHybrid(ready_seq, api.SharedEvent.default_spin_us, 5000, &self.poisoned);
@@ -2047,6 +2080,7 @@ pub const Runtime = struct {
             layer_limits[l] = @intCast(layer_tokens[l] / self.layer_layouts[l].page_tokens);
         }
         try self.manager.attachExternalBase(req_slot, base, layer_limits[0..self.offloaded_layers]);
+        self.setKvpPin(req_slot, null);
         base_owned = false;
         for (0..self.offloaded_layers) |l| {
             const lo: u8 = @intCast(l);
@@ -2194,7 +2228,7 @@ pub const Runtime = struct {
         // 4. Commit ring slot, enqueue job, emit `ev_gpu_step = seq` (orders GPU copies before CPU read).
         const seq = self.next_seq + 1;
         try self.manager.ring.commit(win_slot, seq, seq + 1);
-        self.next_seq = seq;
+        self.advanceSeq(seq);
 
         job.seq = seq;
         if (use_prefill_slab) self.last_prefill_seq = seq;
@@ -2272,7 +2306,7 @@ pub const Runtime = struct {
         try api.copyInto(dst_blk, r.blocks_arr);
 
         const seq = self.next_seq + 1;
-        self.next_seq = seq;
+        self.advanceSeq(seq);
 
         var job: ResolveJob = .{
             .seq = seq,
@@ -2314,7 +2348,7 @@ pub const Runtime = struct {
             return;
         }
         const seq = self.next_seq + 1;
-        self.next_seq = seq;
+        self.advanceSeq(seq);
         api.encodeExternalSignal(self.ev_gpu_step, seq) catch |e| {
             abortCallback(self, seq);
             return e;

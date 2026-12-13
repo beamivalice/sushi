@@ -923,6 +923,7 @@ const PreviewEstimate = struct {
     estimate_bytes: u64,
     on_ledger: bool,
     kv_offload_ssd: ?kv_offload_types.SsdSpillBill = null,
+    auto_capped: bool = false,
 };
 
 /// Lightweight pre-load estimate for dry-run preview (`GET /v1/models/load-preview`): reads only the tiny
@@ -982,7 +983,7 @@ fn estimateForPreview(
         budget.bytes
     else
         model_load.gateEstimateBytes(bytes_on_disk, sm.num_hidden_layers, sm.hidden_size);
-    var kv_offload_ssd: ?kv_offload_types.SsdSpillBill = null;
+    var estimate = PreviewEstimate{ .estimate_bytes = estimate_bytes, .on_ledger = on_ledger };
     if (server_state.activeKvOffloadMode().value == .on and arch_kv_offload.archDeclared(effective_arch)) {
         if (model_parse.parseConfig(io, allocator, path)) |parsed_val| {
             var cfg = parsed_val;
@@ -993,8 +994,13 @@ fn estimateForPreview(
             cfg.overrides.max_kv_tokens = o.max_kv_tokens;
             cfg.overrides.yarn_factor = o.yarn_factor;
             cfg.overrides.mtp = o.mtp;
-            const conc: u32 = @max(o.max_concurrent orelse model_settings.server(settings).max_concurrent orelse 1, 1);
-            cfg.max_concurrent = conc;
+            cfg.cooler = probe_cfg.cooler;
+            cfg.overrides.cooler = probe_cfg.overrides.cooler;
+            @import("settings_resolve.zig").resolveConcurrencyWith(&cfg, .{
+                .max_concurrent_flag = server_state.max_concurrent_flag,
+                .server_max_concurrent = model_settings.server(settings).max_concurrent,
+            });
+            const conc = @max(cfg.max_concurrent, 1);
             const mtp_choice = model_settings.MtpChoice.resolve(if (server_state.global_scheduler) |sch| sch.mtp else null, o.mtp, model_settings.default_mtp);
             cfg.stream_mtp_head = mtp_choice.on;
             const kv_flag = if (server_state.global_scheduler) |sch| sch.kv_quant else null;
@@ -1009,11 +1015,13 @@ fn estimateForPreview(
                 const ctx_flag: u32 = if (server_state.global_scheduler) |sch| sch.ctx_size_flag else 0;
                 const load_ctx = model_settings.contextPick(ctx_flag, cfg.overrides.ctx);
                 const target_ctx: u32 = if (load_ctx.value > 0) load_ctx.value else @min(cfg.contextCap(), bills_ledger.ledgerAutoWindow(&cfg));
-                kv_offload_ssd = arch_kv_offload.ssdSpillBill(&cfg, kv_bits, target_ctx, conc, free_bytes);
+                const bill = arch_kv_offload.loadSpillBill(&cfg, kv_bits, target_ctx, conc, free_bytes, load_ctx.value == 0);
+                estimate.kv_offload_ssd = bill;
+                estimate.auto_capped = bill.context_tokens < target_ctx;
             }
         } else |_| {}
     }
-    return .{ .estimate_bytes = estimate_bytes, .on_ledger = on_ledger, .kv_offload_ssd = kv_offload_ssd };
+    return estimate;
 }
 
 fn writePreviewCapsJson(w: *std.Io.Writer, policy: residency_policy.Policy) !void {
@@ -1103,6 +1111,7 @@ fn renderLoadPreviewEntry(
             ",\"kv_offload_ssd\":{{\"per_request_bytes\":{d},\"total_bytes\":{d},\"live_spill_bytes\":{d},\"slab_pool_bytes\":{d},\"context_tokens\":{d},\"max_concurrent\":{d},\"max_fitting_context\":{d},\"fits\":{}",
             .{ b.per_request_bytes, b.total_bytes, b.live_spill_bytes, b.slab_pool_bytes, b.context_tokens, b.max_concurrent, b.max_fitting_context, b.fits },
         );
+        if (est.auto_capped) try w.writeAll(",\"auto_capped\":true");
         if (b.avail_bytes) |a| {
             try w.print(",\"avail_bytes\":{d}}}", .{a});
         } else {
@@ -2617,7 +2626,7 @@ test "models_api: renderLoadPreviewEntry emits valid JSON for donor cede, unload
     const cede_json = try renderLoadPreviewEntry(
         t.allocator,
         &target_entry,
-        .{ .estimate_bytes = 150, .on_ledger = true },
+        .{ .estimate_bytes = 150, .on_ledger = true, .kv_offload_ssd = .{ .fits = true, .context_tokens = 4096 }, .auto_capped = true },
         .{ .policy = pol, .fits = true, .cede_len = 1, .total_cede_bytes = 145, .idle_cede_bytes = 140, .parked_cede_bytes = 5 },
         &.{},
         &cede,
@@ -2630,6 +2639,7 @@ test "models_api: renderLoadPreviewEntry emits valid JSON for donor cede, unload
     const co = parsed_cede.value.object;
     try t.expectEqualStrings("target-b", co.get("model").?.string);
     try t.expect(co.get("fits").?.bool);
+    try t.expect(co.get("kv_offload_ssd").?.object.get("auto_capped").?.bool);
     try t.expect(co.get("reason").? == .null);
     try t.expectEqual(@as(usize, 0), co.get("unload").?.array.items.len);
     try t.expectEqual(@as(usize, 1), co.get("cede").?.array.items.len);

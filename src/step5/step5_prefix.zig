@@ -282,6 +282,11 @@ pub fn commitKvOffloadSidecar(xfm: *trunk.Trunk, _: *trunk.KVCache, _: ?*const t
     snapshotRequest(m, tier, id, pos);
 }
 
+fn unpinKvp(ctx: ?*anyopaque, entry_id: u64) void {
+    const tier: *kv_disk_cache.DiskTier = @ptrCast(@alignCast(ctx.?));
+    tier.unpinKvpEntry(entry_id);
+}
+
 pub fn restoreKvOffloadSidecar(xfm: *trunk.Trunk, _: *trunk.KVCache, _: ?[]trunk.SSMCacheEntry, _: ?*trunk.KVCache, tier: *kv_disk_cache.DiskTier, id: u64, pos: usize, _: usize, _: api.Stream) !bool {
     const m = xfm.arch_state.step5.model orelse return false;
     const rt = step5_offload.runtimeForModel(m) orelse return false;
@@ -298,8 +303,10 @@ pub fn restoreKvOffloadSidecar(xfm: *trunk.Trunk, _: *trunk.KVCache, _: ?[]trunk
         _ = rt.endRequest(slot, null) catch {};
     }
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const base = try Store.openBaseAtDir(rt.gpa, try tier.kvpDirPath(&buf), id);
+    try tier.pinKvpEntry(id);
     var owned = true;
+    errdefer if (owned) tier.unpinKvpEntry(id);
+    const base = try Store.openBaseAtDir(rt.gpa, try tier.kvpDirPath(&buf), id);
     errdefer if (owned) base.close();
     const g = rt.geometry;
     if (base.page_bytes != g.page_bytes or base.layers != g.offloaded_layers) return error.InvalidGeometry;
@@ -313,6 +320,7 @@ pub fn restoreKvOffloadSidecar(xfm: *trunk.Trunk, _: *trunk.KVCache, _: ?[]trunk
     const limits: [step5_offload.max_sparse_layers]u32 = @splat(full);
     try rt.manager.attachExternalBase(slot, base, limits[0..g.offloaded_layers]);
     owned = false;
+    rt.setKvpPin(slot, .{ .ctx = tier, .entry_id = id, .unpin_fn = unpinKvp });
     for (r.state[0..r.num_layers], 0..) |*st, l| {
         if (!r.config.isSparseLayer(l)) continue;
         const off = if (st.dsa.offload) |*o| o else return error.Step5OffloadInactive;

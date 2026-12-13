@@ -518,7 +518,7 @@ pub const kv_offload = struct {
         const trunk_pages = (ctx_tokens +| (trunk_layout.page_tokens - 1)) / trunk_layout.page_tokens;
         var bytes: u64 = kv_offload_types.kvp_header_bytes +| (trunk_layers *| trunk_pages *| @as(u64, trunk_layout.page_bytes));
         if (has_mtp) {
-            const mtp_layout = slabLayoutOf(config, 16) orelse trunk_layout;
+            const mtp_layout = slabLayoutOf(config, headKvBits(config) orelse 16) orelse trunk_layout;
             const mtp_pages = (ctx_tokens +| (mtp_layout.page_tokens - 1)) / mtp_layout.page_tokens;
             bytes +|= mtp_pages *| @as(u64, mtp_layout.page_bytes);
         }

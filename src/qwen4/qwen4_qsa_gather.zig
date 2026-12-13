@@ -2135,6 +2135,8 @@ pub fn gatherQsa256Slab(
 
     const one = [_]c_int{1};
     const scl_data = [_]f32{scale};
+    const host = mlx.engine.enter(s);
+    defer host.end();
     const scl = try mlx.newData(&scl_data, &one, .float32);
     defer _ = mlx.mlx_array_free(scl);
     const meta_shape = [_]c_int{11};
@@ -2216,6 +2218,8 @@ pub fn gatherQsa256TiledSlab(
 
     const one = [_]c_int{1};
     const scl_data = [_]f32{scale};
+    const host = mlx.engine.enter(s);
+    defer host.end();
     const scl = try mlx.newData(&scl_data, &one, .float32);
     defer _ = mlx.mlx_array_free(scl);
     const meta_shape = [_]c_int{11};

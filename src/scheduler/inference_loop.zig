@@ -433,6 +433,11 @@ pub fn loopUnit(sch: *Scheduler, loop: *LoopState) bool {
     return runPrefillSlot(sch, loop, slot);
 }
 
+// Each model has one stepped restore. A recruited slot can claim it and yield.
+fn packedRestoreBusy(model: *const LoadedModel) bool {
+    return if (model.prefix_cache) |*hc| hc.restorePending() else false;
+}
+
 /// Opens a packed multi-prompt prefill group when `lead` is an eligible unstarted short prompt and at least
 /// `PACKED_GROUP_MIN_ROWS` eligible prompts of `lead.model` are queued. Called immediately before running `lead`
 /// (in both the burst-drain path when `n_dec > 0` and the regular prefill path when `n_dec == 0`) so a group is
@@ -440,6 +445,7 @@ pub fn loopUnit(sch: *Scheduler, loop: *LoopState) bool {
 fn tryOpenPackedGroup(sch: *Scheduler, loop: *LoopState, lead: *Slot, waiting_left: bool) void {
     if (waiting_left or loop.packed_recruit_depth != 0 or sch.packed_group != null) return;
     if (!sched.packedPrefillEligible(lead)) return;
+    if (packedRestoreBusy(lead.model)) return;
     sch.queue_mu.lockUncancelable(sch.io);
     const forming = packedGroupWorthFormingFor(sch.prefilling.items, lead.model);
     sch.queue_mu.unlock(sch.io);
@@ -933,6 +939,7 @@ fn packedRecruit(ctx_raw: *anyopaque) void {
     const loop = ctx.loop;
     const group = loop.packed_group orelse return;
     while (!group.done and group.n < prefill_job.PACKED_GROUP_MAX_ROWS and loop.packed_visited_n < trunk_max_batch_rows) {
+        if (packedRestoreBusy(ctx.lead)) break;
         const next: ?*Slot = blk: {
             sch.queue_mu.lockUncancelable(sch.io);
             defer sch.queue_mu.unlock(sch.io);
@@ -962,6 +969,7 @@ fn packedRecruit(ctx_raw: *anyopaque) void {
         loop.packed_recruit_depth += 1;
         defer loop.packed_recruit_depth -= 1;
         _ = runPrefillSlot(sch, loop, slot);
+        if (packedRestoreBusy(ctx.lead)) break;
     }
 }
 

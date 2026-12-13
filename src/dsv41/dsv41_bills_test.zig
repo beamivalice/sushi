@@ -2029,9 +2029,11 @@ test "DeepSeek Engram host plan: 256 GiB unlocks 16M RowCache, 64-192 GiB and --
 test "DeepSeek: arch/kv_offload dispatches DS4.1 -- supported, pageGeometry, policy, planOnConfig (host tier)" {
     const t = std.testing;
     const arch_kv_offload = @import("../arch/kv_offload.zig");
+    const cooler_side = @import("../cooler_side.zig");
     const kv_offload_types = @import("../kv_offload/types.zig");
     const c = try dsv41_config.parseText(dsv41_config.release_config);
     var cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41", .dsv41 = c };
+    cooler_side.forTest(&cfg, true);
     try t.expect(arch_kv_offload.supported(&cfg));
     try t.expectEqual(kv_offload_types.Policy.host_predictive_exact, arch_kv_offload.policyOf(&cfg));
     const g = arch_kv_offload.pageGeometry(&cfg, 16);
