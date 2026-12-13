@@ -2014,7 +2014,8 @@ test "adaptive runtime names resolve to their emitted metallib signatures" {
                         try check(base ++ group, base ++ "_" ++ cb ++ group ++ digest ++ rate ++ order ++ "_resident");
                     }
                 };
-                inline for (.{ "", "_snax" }) |snax| inline for (.{ "", "_g2" }) |group| {
+                inline for (.{ "", "_snax" }) |snax| inline for (.{ "", "_g2", "_g4" }) |group| {
+                    if (comptime snax.len == 0 and std.mem.eql(u8, group, "_g4")) continue;
                     const base = "sushi_exl3_fz_" ++ stage;
                     try check(base ++ group ++ snax, base ++ "_" ++ cb ++ digest ++ "_sspec1_w15_n64_t37f72431" ++ rate ++ (if (group.len == 0) "_g0" else group) ++ snax ++ order ++ "_resident");
                 };

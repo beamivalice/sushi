@@ -240,9 +240,12 @@ Moved to [glm5-clamped-experts](glm5-clamped-experts.md).
 - **Verify rows share an expert's weight reads** (`pairGroupedSource`, `downGroupedSource`; prepared-mid geometry,
   2+ rows): among an expert's slots, each slot whose rank is a multiple of the bucket leads itself and the next
   bucket - 1, decodes each weight once and feeds every member in the single-slot order, so every row's bytes are its
-  one-row decode tick's. Served: buckets of 2, on MiMo and on DeepSeek's rate-grouped chain (`rate_groups.groupFor`;
-  the load logs `[exl3-decode] expert-grouped rows engaged group=2`). Built for 2, 4, 8 and 16 members for any slot count up to
-  512 (one ballot per 32 slots), on every codec, and byte-tested at the served 2 (MCG, MUL1, PAIR1, SPEC1): a bucket above 2 runs one output tile per
+  one-row decode tick's. MiMo and DeepSeek's short verify batches use buckets of 2. On class D with shared NAX,
+  pair-major top-6 banks with at least 384 experts and fewer than 128 slots use buckets of 4 at 9–16 rows.
+  These SNAX kernels keep two output tiles per threadgroup. Singletons retain the two-K-tile loop, pairs advance
+  one K tile at a time, and triples and quads also process the two output tiles in sequence before one reduction.
+  The general grouped kernels are built for 2, 4, 8 and 16 members for any slot count up to
+  512 (one ballot per 32 slots), on every codec, and byte-tested at the served 2 (MCG, MUL1, PAIR1, SPEC1): outside SNAX a bucket above 2 runs one output tile per
   threadgroup, a block of `m` members takes the smallest rung (1, 2, 3, 4, 6, 8, 12, 16) that holds it, and rungs
   above 8 decode a weight once and sweep the members over it. `sushi-ubench run shared.exl3_grouped_decode` times
   ungrouped, prepared, pairs and the member capacity sized to the rows in one process at 1-8 rows on Flash-Next and

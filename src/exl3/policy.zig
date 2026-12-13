@@ -126,9 +126,9 @@ pub const DecodePolicy = struct {
     pair_base_layout: GemvLayout,
     /// Down GEMV `(funnel, tiles)` before group adjustment (`hidden / 16` output tiles).
     down_base_layout: GemvLayout,
-    /// Pair GEMV `(funnel, tiles)` after `groupedLayout(..., group)`.
+    /// Pair GEMV `(funnel, tiles)` after member grouping.
     pair_layout: GemvLayout,
-    /// Down GEMV `(funnel, tiles)` after `groupedLayout(..., group)`.
+    /// Down GEMV `(funnel, tiles)` after member grouping.
     down_layout: GemvLayout,
     /// H128-aligned K-split count for self-preparing / split pair kernels.
     pair_nsplit: u32,
@@ -652,13 +652,16 @@ pub fn decodePolicy(
         },
     }
 
+    // The wide SNAX ladder keeps both output tiles even for a lone leader.
+    const wide_snax = shared_nax and profile.class == .d and geo.tile_major and geo.experts >= 384 and
+        geo.topk == 6 and rows >= ROUTED_NAX_MIN_ROWS and nslots < 128 and group == 2 and overrides.group == null;
     return .{
         .eligible = eligible,
         .prepared = prepared,
         .pair_kind = pair_kind,
         .down_kind = down_kind,
         .gated_mode = gated_mode,
-        .group = group,
+        .group = if (wide_snax) 4 else group,
         .pair_base_layout = pair_base,
         .down_base_layout = down_base,
         .pair_layout = groupedLayout(pair_base, group),
@@ -1518,19 +1521,28 @@ test "exl3 policy: 17..32 joined rows unlock sorted NAX (with shared+expand) on 
         try t.expectEqual(if (rows == 16) RaggedDecodeArm.sorted_nax else RaggedDecodeArm.simd_decode, raggedDecodeArm(dp_max, rows, nslots, 6, 7, false, false, false, true, true, true));
     }
 
+    for ([_]c_int{ 1, 4, 8 }) |rows| {
+        const short = decodePolicy(.ungated_fused, g_wide6, rows, rows * 6, prof_m5_ultra, true, .{});
+        try t.expectEqual(@as(c_int, if (rows == 1) 0 else 2), short.group);
+    }
     // 9..16 rows on .ungated_fused unlock shared_nax when shared_nax_off is false (stochastic joined serving),
     // and lock it back off when shared_nax_off is true (exact/greedy serving).
     for ([_]c_int{ 9, 12, 16 }) |rows| {
         const dp_nax = decodePolicy(.ungated_fused, g_wide6, rows, rows * 6, prof_m5_ultra, true, .{ .shared_nax_off = false });
         try t.expect(dp_nax.eligible);
         try t.expect(dp_nax.shared_nax);
-        try t.expectEqual(@as(c_int, 2), dp_nax.group);
+        try t.expectEqual(@as(c_int, 4), dp_nax.group);
+        try t.expectEqual(@as(c_int, 2), dp_nax.pair_layout.tiles);
+        try t.expectEqual(@as(c_int, 2), dp_nax.down_layout.tiles);
         try t.expect(!dp_nax.routed_nax_prefill);
         const dp_max = decodePolicy(.ungated_fused, g_wide6, rows, rows * 6, prof_m5_max, true, .{ .shared_nax_off = false });
         try t.expectEqual(rows == 16, dp_max.routed_nax_prefill);
+        try t.expectEqual(@as(c_int, 2), dp_max.group);
+        try t.expectEqual(@as(c_int, 2), decodePolicy(.ungated_fused, g_wide6, rows, rows * 6, prof_m5_ultra, true, .{ .group = 2 }).group);
         const dp_exact = decodePolicy(.ungated_fused, g_wide6, rows, rows * 6, prof_m5_ultra, true, .{ .shared_nax_off = true });
         try t.expect(dp_exact.eligible);
         try t.expect(!dp_exact.shared_nax);
+        try t.expectEqual(@as(c_int, 2), dp_exact.group);
         try t.expect(!dp_exact.routed_nax_prefill);
     }
 }

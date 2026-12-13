@@ -3,7 +3,7 @@
 //! Covers:
 //! - Shared ops: `sushi_ops_bin_same_v_f32` (vec4 + scalar broadcast), `sushi_ops_copy_into_bf16` (aligned vec4 + strided)
 //! - EXL3 MoE utilities & folded pair: `sushi_exl3_token_pair_prepare`, `sushi_gated_fold_pair` (lane-order half4 prepared loads)
-//! - EXL3 MoE SNAX: `sushi_exl3_fz_pair_g2_snax_2` & `sushi_exl3_fz_down_g2_snax_2` (both m=1 & m=2 buckets, pack & pair_major)
+//! - EXL3 MoE SNAX: pair and down (g2 pack & pair-major, g4 pair-major, m=1..4)
 //! - EXL3 Dense NAX rows: `rows_nax_16_1_2`, `rows_nax_16_2_2`, `rows_nax_rope_16_2_2`, `rows_nax_8_4_2` (L=1,2,8,16 & KPH parity)
 //! - EXL3 Dense INT8 fused: `sushi_exl3_dense_i8_decode` + `sushi_exl3_dense_i8_gemm_fused` (bf16, M=1,17,32,33, G=1,2)
 const std = @import("std");
@@ -554,16 +554,18 @@ fn testExl3GatedFoldPair(ctx: *Context) !void {
     try ctx.expectStats(math.compareBf16Bits(bsy.payloadConstAs(u16), ref_sy, 2e-2, 2e-2), "gated_fold_pair Part B s_y");
 }
 
-// ── Test 5 & 6: EXL3 MoE SNAX (`fz_pair_g2_snax_2` & `fz_down_g2_snax_2`, m=1 & m=2 buckets) ──
+// Six hits split into four and two. The other experts cover a triple, a pair and a singleton.
+const snax_slots = [_]u32{ 0, 1, 0, 2, 0, 1, 0, 2, 0, 1, 0, 3 };
 
 fn testExl3FzPairG2Snax(ctx: *Context) !void {
     const a = ctx.alloc();
     const IDIM: usize = 256;
     const ODIM: usize = 128;
-    const E: usize = 3;
+    const E: usize = 4;
     const TOPK: usize = 2;
-    const nslots: usize = 4;
-    const S_ROWS: usize = 2;
+    const slots = snax_slots;
+    const nslots = slots.len;
+    const S_ROWS: usize = slots.len / 2;
     const rate_a: exl3_fmt.Rate = .{ .n = 32 };
     const rate_b: exl3_fmt.Rate = .{ .n = 64 };
     const dec: exl3_fmt.Decode = .{ .codebook = .pair1, .window = .w16 };
@@ -571,8 +573,6 @@ fn testExl3FzPairG2Snax(ctx: *Context) !void {
     const OT = ODIM / 16;
 
     var rng = math.Rng.init(0x54A0_0005);
-    // Slots [0, 1, 0, 2]: expert 0 has 2 members (m=2 bucket!), experts 1 and 2 have 1 member (m=1 bucket!).
-    const slots = [_]u32{ 0, 1, 0, 2 };
 
     // Build linear prepared inputs for Part A `[nslots, 2, IDIM]` and pack into lane order for GPU `prep`.
     const prep_lin = try a.alloc(u16, nslots * 2 * IDIM);
@@ -643,8 +643,8 @@ fn testExl3FzPairG2Snax(ctx: *Context) !void {
     defer bstu.release();
 
     const fz_ax: i32 = @intCast((ODIM / 16) / 2); // OTPT=2 -> 4
-    const fz_ay: i32 = @intCast(nslots); // 4
-    const fz_na: i32 = fz_ax * fz_ay * 2; // 2*NSPLIT = 2 -> 32
+    const fz_ay: i32 = @intCast(nslots);
+    const fz_na: i32 = fz_ax * fz_ay * 2;
     const fz_bx: i32 = @intCast(ODIM / 128); // 1
     const fz_by: i32 = 1;
     const fz_nb: i32 = fz_bx * fz_by * 2; // 2*S_NSPLIT = 2 -> 2
@@ -656,8 +656,10 @@ fn testExl3FzPairG2Snax(ctx: *Context) !void {
         packToPairMajor(tu_pack[e * e_hw ..][0..e_hw], tu_pm[e * e_hw ..][0..e_hw], IT, OT, rate_a.n);
     }
 
-    for ([_]bool{ false, true }) |tile_major| {
-        const kname = if (tile_major)
+    for ([_]i32{ 2, 2, 4 }, [_]bool{ false, true, true }) |group, tile_major| {
+        const kname = if (group == 4)
+            "sushi_exl3_fz_pair_pair1_w16_spair1_w16_n64_32x32_g4_snax_tm"
+        else if (tile_major)
             "sushi_exl3_fz_pair_pair1_w16_spair1_w16_n64_32x32_g2_snax_tm"
         else
             "sushi_exl3_fz_pair_pair1_w16_spair1_w16_n64_32x32_g2_snax";
@@ -676,7 +678,7 @@ fn testExl3FzPairG2Snax(ctx: *Context) !void {
             },
             &.{ .float32, .float32, .float32, .float32 },
             &.{
-                .{ .name = "GROUP", .value = .{ .int = 2 } },
+                .{ .name = "GROUP", .value = .{ .int = group } },
                 .{ .name = "OTPT", .value = .{ .int = 2 } },
                 .{ .name = "NSPLIT", .value = .{ .int = 1 } },
                 .{ .name = "TOPK", .value = .{ .int = @intCast(TOPK) } },
@@ -743,10 +745,10 @@ fn testExl3FzPairG2Snax(ctx: *Context) !void {
         pass.dispatchGroups(.{ .x = @intCast(fz_na + fz_nb), .y = 1, .z = 1 }, .{ .x = 128, .y = 1, .z = 1 });
         _ = try ctx.commitAndVerify(pass, &.{ bprep, btg, btu, bslots, bmeta, bsxg, bsxu, bstg, bstu, byg, byu, bsyg, bsyu });
 
-        try ctx.expectStats(math.compareF32(byg.payloadConstAs(f32), ref_yg, 2e-3, 1e-3), "fz_pair_g2_snax Part A yg (m=1 & m=2)");
-        try ctx.expectStats(math.compareF32(byu.payloadConstAs(f32), ref_yu, 2e-3, 1e-3), "fz_pair_g2_snax Part A yu (m=1 & m=2)");
-        try ctx.expectStats(math.compareF32(bsyg.payloadConstAs(f32), ref_syg, 2e-3, 1e-3), "fz_pair_g2_snax Part B s_yg");
-        try ctx.expectStats(math.compareF32(bsyu.payloadConstAs(f32), ref_syu, 2e-3, 1e-3), "fz_pair_g2_snax Part B s_yu");
+        try ctx.expectStats(math.compareF32(byg.payloadConstAs(f32), ref_yg, 2e-3, 1e-3), "fz_pair_snax Part A yg");
+        try ctx.expectStats(math.compareF32(byu.payloadConstAs(f32), ref_yu, 2e-3, 1e-3), "fz_pair_snax Part A yu");
+        try ctx.expectStats(math.compareF32(bsyg.payloadConstAs(f32), ref_syg, 2e-3, 1e-3), "fz_pair_snax Part B s_yg");
+        try ctx.expectStats(math.compareF32(bsyu.payloadConstAs(f32), ref_syu, 2e-3, 1e-3), "fz_pair_snax Part B s_yu");
     }
 }
 
@@ -754,9 +756,10 @@ fn testExl3FzDownG2Snax(ctx: *Context) !void {
     const a = ctx.alloc();
     const IDIM: usize = 256;
     const ODIM: usize = 128;
-    const E: usize = 3;
-    const nslots: usize = 4;
-    const S_ROWS: usize = 2;
+    const E: usize = 4;
+    const slots = snax_slots;
+    const nslots = slots.len;
+    const S_ROWS: usize = slots.len / 2;
     const rate_a: exl3_fmt.Rate = .{ .n = 32 };
     const rate_b: exl3_fmt.Rate = .{ .n = 64 };
     const dec: exl3_fmt.Decode = .{ .codebook = .pair1, .window = .w16 };
@@ -764,7 +767,6 @@ fn testExl3FzDownG2Snax(ctx: *Context) !void {
     const OT = ODIM / 16;
 
     var rng = math.Rng.init(0x54A0_0006);
-    const slots = [_]u32{ 0, 1, 0, 2 }; // exercises BOTH m=2 (expert 0) and m=1 (experts 1, 2) buckets!
 
     const mid_lin = try a.alloc(u16, nslots * IDIM);
     const mid_lane = try a.alloc(u16, nslots * IDIM);
@@ -825,14 +827,16 @@ fn testExl3FzDownG2Snax(ctx: *Context) !void {
     defer bssvh.release();
 
     const fz_ax: i32 = @intCast((ODIM / 16) / 2); // OTPT=2 -> 4
-    const fz_ay: i32 = @intCast(nslots); // 4
-    const fz_na: i32 = fz_ax * fz_ay; // 16
+    const fz_ay: i32 = @intCast(nslots);
+    const fz_na: i32 = fz_ax * fz_ay;
     const fz_bx: i32 = @intCast(ODIM / 128); // 1
     const fz_by: i32 = 1;
     const fz_nb: i32 = fz_bx * fz_by; // 1
 
-    for ([_]bool{ false, true }) |tile_major| {
-        const kname = if (tile_major)
+    for ([_]i32{ 2, 2, 4 }, [_]bool{ false, true, true }) |group, tile_major| {
+        const kname = if (group == 4)
+            "sushi_exl3_fz_down_pair1_w16_spair1_w16_n64_32x0_g4_snax_tm"
+        else if (tile_major)
             "sushi_exl3_fz_down_pair1_w16_spair1_w16_n64_32x0_g2_snax_tm"
         else
             "sushi_exl3_fz_down_pair1_w16_spair1_w16_n64_32x0_g2_snax";
@@ -849,7 +853,7 @@ fn testExl3FzDownG2Snax(ctx: *Context) !void {
             },
             &.{ .float16, .float32 },
             &.{
-                .{ .name = "GROUP", .value = .{ .int = 2 } },
+                .{ .name = "GROUP", .value = .{ .int = group } },
                 .{ .name = "OTPT", .value = .{ .int = 2 } },
                 .{ .name = "NSPLIT", .value = .{ .int = 1 } },
                 .{ .name = "IDIM", .value = .{ .int = @intCast(IDIM) } },
@@ -905,8 +909,8 @@ fn testExl3FzDownG2Snax(ctx: *Context) !void {
         pass.dispatchGroups(.{ .x = @intCast(fz_na + fz_nb), .y = 1, .z = 1 }, .{ .x = 128, .y = 1, .z = 1 });
         _ = try ctx.commitAndVerify(pass, &.{ bmid, btd, bslots, bmeta, bsx, bstd, bssvh, by, bsy });
 
-        try ctx.expectStats(math.compareF16Bits(by.payloadConstAs(u16), ref_y, 8e-3, 4e-3), "fz_down_g2_snax Part A y (m=1 & m=2)");
-        try ctx.expectStats(math.compareF32(bsy.payloadConstAs(f32), ref_sy, 2e-3, 1e-3), "fz_down_g2_snax Part B s_y");
+        try ctx.expectStats(math.compareF16Bits(by.payloadConstAs(u16), ref_y, 8e-3, 4e-3), "fz_down_snax Part A y");
+        try ctx.expectStats(math.compareF32(bsy.payloadConstAs(f32), ref_sy, 2e-3, 1e-3), "fz_down_snax Part B s_y");
     }
 }
 
