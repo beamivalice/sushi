@@ -7784,3 +7784,96 @@ test "exl3 moe_i8_bn64: multi-expert window runs with inactive SGs, KB=1..3, til
 test "exl3 uniform verify: serial bytes through 16, Cooler INT8 and FP16 NAX at 17..64 and SIMD fallback" {
     try @import("rate_groups_test.zig").checkWideVerify(false);
 }
+
+test "exl3 moe_i8_bn128 sparse routing, resident bounds and grid" {
+    const bn = @import("moe_i8_bn128.zig");
+    const t = std.testing;
+    try t.expect(bn.preferFor(64, 512, 10, .pack));
+    try t.expect(bn.preferFor(64, 256, 8, .pack));
+    try t.expect(bn.preferFor(17, 34, 4, .tile_major));
+    try t.expect(!bn.preferFor(17, 33, 4, .tile_major));
+    try t.expect(!bn.preferFor(64, 127, 8, .pack));
+    try t.expect(!bn.preferFor(65, 512, 10, .pack));
+    try t.expect(!bn.preferFor(16, 512, 10, .pack));
+    const view: kernels.TileView = .{ .it = 32, .ot = 40, .it_lo = 8, .ot_lo = 8 };
+    try t.expect(view.fits(40, 48));
+    try t.expect(!view.fits(39, 48));
+    try t.expect(!view.fits(40, 47));
+    const matrix = device.forceMatrix(true);
+    defer matrix.end();
+    const failed = kernels.gemm_nax_failed;
+    defer kernels.gemm_nax_failed = failed;
+    kernels.gemm_nax_failed = false;
+    try t.expect(bn.serves(view, .pack));
+    try t.expect(bn.serves(view, .tile_major));
+    try t.expect(!bn.serves(.{ .it = 8, .ot = 8, .ot_lo = 1 }, .tile_major));
+    try t.expect(!bn.serves(.{ .it = 8, .ot = 4 }, .pack));
+    try t.expectEqual([2]c_int{ 640, 11 }, try bn.grid(640, 11, false));
+    try t.expectEqual([2]c_int{ 1408, 5 }, try bn.grid(640, 11, true));
+    try t.expectError(error.BadExl3Shape, bn.grid(640, std.math.maxInt(c_int), true));
+}
+
+test "exl3 moe_i8_bn128 matches BN32 on sliced pack and pair-major runs of 1 7 16 17 33 48" {
+    try mlx.requireGpu();
+    if (!kernels.gemmNaxOn()) return error.SkipZigTest;
+    const t = std.testing;
+    const prev_eng = mlx.engine.enabled;
+    const prev_dec = kernels.activeDecode();
+    const prev_grid = kernels.prefill_fast_override;
+    defer {
+        kernels.prefill_fast_override = prev_grid;
+        kernels.setDecodeParams(prev_dec);
+        mlx.engine.enabled = prev_eng;
+    }
+    mlx.engine.enabled = true;
+    const s = mlx.engine.stream();
+    const scope = host_side.enter(s);
+    defer scope.end();
+    const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
+    kernels.setDecodeParams(dec);
+    if (!kernels.int8NaxServes(dec, .{ .n = 64 }, 256)) return error.SkipZigTest;
+
+    const rows = 122;
+    var ids: [rows]u32 = undefined;
+    var at: usize = 0;
+    for ([_]usize{ 1, 7, 16, 17, 33, 48 }, 0..) |len, eid| {
+        @memset(ids[at..][0..len], @intCast(eid));
+        at += len;
+    }
+    const eids = try host_side.made(mlx.mlx_array_new_data(&ids, &[_]c_int{rows}, 1, .uint32));
+    defer _ = mlx.mlx_array_free(eids);
+    const starts = try host_side.made(mlx.mlx_array_new_data(&[_]u32{ 0, 41, 74 }, &[_]c_int{3}, 1, .uint32));
+    defer _ = mlx.mlx_array_free(starts);
+    const nlives = try host_side.made(mlx.mlx_array_new_data(&[_]u32{ 41, 33, 48 }, &[_]c_int{3}, 1, .uint32));
+    defer _ = mlx.mlx_array_free(nlives);
+    var prng = std.Random.DefaultPrng.init(0xb128);
+    const rnd = prng.random();
+    const words = try t.allocator.alloc(u16, 6 * 24 * 24 * 64);
+    defer t.allocator.free(words);
+    rnd.bytes(std.mem.sliceAsBytes(words));
+    const trellis = try host_side.made(mlx.mlx_array_new_data(words.ptr, &[_]c_int{ 6, 24, 24, 64 }, 4, .uint16));
+    defer _ = mlx.mlx_array_free(trellis);
+    var q: [rows * 256]i8 = undefined;
+    rnd.bytes(std.mem.asBytes(&q));
+    const x = try host_side.made(mlx.mlx_array_new_data(&q, &[_]c_int{ rows, 256 }, 2, .int8));
+    defer _ = mlx.mlx_array_free(x);
+    var scales: [rows * 2]f32 = undefined;
+    for (&scales, 0..) |*v, i| v.* = if (i % 3 == 0) -0x1p54 else 0x1p-9;
+    const xs = try host_side.made(mlx.mlx_array_new_data(&scales, &[_]c_int{ rows, 2 }, 2, .float32));
+    defer _ = mlx.mlx_array_free(xs);
+    const tiles: kernels.TileView = .{ .it = 16, .ot = 16, .it_lo = 8, .ot_lo = 8 };
+    for ([_]kernels.TileOrder{ .pack, .tile_major }) |order| {
+        var tab: kernels.WindowTable = .{ .starts = starts, .nlives = nlives, .nwin = 3 };
+        const ref = try kernels.residentGemmSorted(s, x, xs, trellis, eids, 64, tab, order, tiles, null);
+        defer _ = mlx.mlx_array_free(ref);
+        tab.sparse_verify = true;
+        for ([_]bool{ false, true }) |yx| {
+            kernels.prefill_fast_override = yx;
+            const before = @import("moe_i8_bn128.zig").calls;
+            const got = try kernels.residentGemmSorted(s, x, xs, trellis, eids, 64, tab, order, tiles, null);
+            defer _ = mlx.mlx_array_free(got);
+            try t.expectEqual(before + 1, @import("moe_i8_bn128.zig").calls);
+            try t.expectEqualSlices(u8, try reduceOutBytes(ref), try reduceOutBytes(got));
+        }
+    }
+}

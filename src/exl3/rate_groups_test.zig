@@ -7,6 +7,7 @@ const exl3 = @import("expert_exl3.zig");
 const codebook_tables = @import("codebook_tables.zig");
 const kernels = @import("expert_exl3_kernels.zig");
 const rg_kernels = @import("rate_groups_kernels.zig");
+const bn128 = @import("moe_i8_bn128.zig");
 const rg = @import("rate_groups.zig");
 const root = @import("root.zig");
 const riders = @import("riders_gated.zig");
@@ -5081,6 +5082,19 @@ fn int8PrefillArmsCase(s: mlx.mlx_stream, f: *const Fixture, rb: *const rg.Ragge
     };
     const base = try bytesOf(s, outs[0], &c[0]);
     for (1..4) |i| try t.expectEqualSlices(u8, base, try bytesOf(s, outs[i], &c[i]));
+    if (mlx.getShape(xb)[0] == 33 and rb.inter_lo != null) {
+        const prev = bn128.moe_i8_bn128_force;
+        defer bn128.moe_i8_bn128_force = prev;
+        bn128.moe_i8_bn128_force = true;
+        kernels.int8_moe_force = true;
+        const before = bn128.calls;
+        const sliced = try int8PrefillChain(s, f, rb, shared, xb);
+        defer _ = mlx.mlx_array_free(sliced);
+        var cs = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cs);
+        try t.expectEqualSlices(u8, base, try bytesOf(s, sliced, &cs));
+        try t.expectEqual(before + 3 * @as(u64, rb.count), bn128.calls);
+    }
     const f16_base = try bytesOf(s, outs[4], &c[4]);
     try t.expectEqualSlices(u8, f16_base, try bytesOf(s, outs[5], &c[5]));
     try t.expect(!std.mem.eql(u8, base, f16_base));
@@ -5468,6 +5482,37 @@ pub fn checkWideVerify(comptime ragged: bool) !void {
                 for (values, reference) |a, b| try t.expect(std.math.isFinite(a) and std.math.isFinite(b));
                 const bar: f64 = if (use_i8) 0.05 else 0.005;
                 try t.expect(relRms(values, reference) < bar);
+                // These small pools need the sparse override. Warm at 40, then repeat under seal at 24.
+                if (use_i8 and (rows == 40 or rows == 24)) {
+                    const prev = bn128.moe_i8_bn128_force;
+                    defer bn128.moe_i8_bn128_force = prev;
+                    bn128.moe_i8_bn128_force = true;
+                    const late = mlx.engine.latePipelines();
+                    if (rows == 24) mlx.engine.seal(true);
+                    defer if (rows == 24) mlx.engine.seal(false);
+                    const start = bn128.calls;
+                    const wide = try verifyMoe(ragged, s, &f, x, ids, sc);
+                    defer _ = mlx.mlx_array_free(wide);
+                    var cw = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(cw);
+                    var cb = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(cb);
+                    const base = try bytesOf(s, got, &cb);
+                    try t.expectEqualSlices(u8, base, try bytesOf(s, wide, &cw));
+                    try t.expectEqual(start + expected, bn128.calls);
+                    if (ragged) {
+                        const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
+                        const windows = kernels.pack_i8_into_windows;
+                        const packed_out = try root.moeRagged(s, x, &pack.?, ids, sc, dec, true, null, null);
+                        defer _ = mlx.mlx_array_free(packed_out);
+                        var cp = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(cp);
+                        try t.expectEqualSlices(u8, base, try bytesOf(s, packed_out, &cp));
+                        try t.expectEqual(start + 2 * expected, bn128.calls);
+                        try t.expect(kernels.pack_i8_into_windows > windows);
+                    }
+                    if (rows == 24) try t.expectEqual(late, mlx.engine.latePipelines());
+                }
                 // Reuse the same inputs and SIMD reference while INT8 MoE is forced on.
                 if (rows == 24 and !fallback and (!ragged or use_i8)) {
                     const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
@@ -5485,7 +5530,11 @@ pub fn checkWideVerify(comptime ragged: bool) !void {
                     try t.expectEqual(fp16_before + (if (ragged) 0 else 3), kernels.sorted_f16_nax_calls);
                     try t.expectEqual(i8_before + (if (ragged) 6 else 0), kernels.sorted_i8_nax_calls);
                     // Two groups, three projections, ceil(240 / 64) + 8 windows per launch.
-                    if (ragged) try t.expectEqual(windows_before + 6 * 12, kernels.pack_i8_into_windows);
+                    if (ragged) {
+                        try t.expectEqual(windows_before + 6 * 12, kernels.pack_i8_into_windows);
+                        // The unforced pack arm is BN32. Both forced layouts matched got above.
+                        try t.expectEqualSlices(u8, std.mem.sliceAsBytes(values), std.mem.sliceAsBytes(actual));
+                    }
                     try t.expect(relRms(actual, reference) < (if (ragged) 0.05 else 0.005));
                 }
                 // Verify both runtime opt-outs (`rg.routed_nax_off` and `SUSHI_EXL3_ROUTED_NAX_OFF`) stay byte-exact on SIMD.

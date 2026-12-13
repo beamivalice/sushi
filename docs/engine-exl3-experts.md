@@ -187,6 +187,11 @@ Moved to [glm5-clamped-experts](glm5-clamped-experts.md).
   Eligible uniform and ragged projections use INT8 NAX by default with `WIN = 64`. For `n = rows * topk`
   slots, uniform GEMMs dispatch `min(n, ceil(n/WIN) + E)` windows across E experts. Ragged GEMMs dispatch
   `min(n, C + E_g)` per group, where `C = ceil(n/WIN)` and `E_g` counts that group's experts.
+  For 17–64 input rows, `moe_i8_bn128.zig` selects BN=128 when `n <= 4 * E` in pack order or
+  `n <= 2 * E` in pair-major order, using the full bank's expert count. Four simdgroups each decode
+  32 columns directly into registers and walk the same run in 16-row slices without threadgroup
+  storage or barriers. Denser traffic and longer prefills keep the existing BN=32 or pair-major
+  BN=64 paths. Both grid orders support resident tile slices and disjoint writes into a shared plane.
   The 512-slot grouping limit applies only to SIMD decode.
   Uniform verify requires unclamped routing, aligned GPU windows and no folded shared tail. Wider shared
   tails run separately. `SUSHI_EXL3_INT8_MOE=0` or unavailable INT8 support selects FP16 NAX when sorted
@@ -332,7 +337,7 @@ Moved to [glm5-clamped-experts](glm5-clamped-experts.md).
   combine: its mid and finish kernels take every group's plane and read a row from the plane of its expert's group
   (`meta[eid * 8 + 3]`), the bytes the combine copied.
 - **A group's gate and up GEMMs run column tiles fastest once its window table holds >= 32768 padded rows**
-  (`kernels.gemmGridYx`, `nwin * win`; f16 and INT8 BN=64). Down and smaller tables keep windows fastest, and grid
+  (`kernels.gemmGridYx`, `nwin * win`; f16 and INT8 BN=64/128). Down and smaller tables keep windows fastest, and grid
   order changes no byte. M5 Ultra, `d4597ffe`, 4096-row DeepSeek block on the pack's 325/37/17/5 split: f16 -2.3% to
   -4.1%, INT8 BN=64 -6.8% to -12.9% against f16; an even 96x4 split stays within 1%. `SUSHI_EXL3_MOE_SHAPE_GRID=0` turns it off.
 - **Zero-bloat `9..16`-row routed-MoE BF16 NAX path (`policy.routedNaxPrefillOn`)**: on matrix-unit GPUs (`matrix_g17`),
