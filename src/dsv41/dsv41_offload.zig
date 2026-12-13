@@ -562,6 +562,7 @@ pub const Runtime = struct {
         if (opts.register_cooler_hooks) {
             self.cooler_hook.register(.{
                 .abort_fn = abortCallback,
+                .reset_fn = resetCallback,
                 .inflight_fn = inflightCallback,
                 .drain_fn = drainCallback,
                 .ctx = self,
@@ -739,6 +740,11 @@ pub const Runtime = struct {
     }
 
     // ── Cooler hooks (abort / inflight / drain) ────────────────────────────────────────────────
+
+    fn resetCallback(raw: ?*anyopaque) void {
+        const self: *Runtime = @ptrCast(@alignCast(raw.?));
+        if (self.poisoned.load(.acquire)) self.resetAfterAbort();
+    }
 
     fn abortCallback(raw: *anyopaque, failed_seq: u64) void {
         const self: *Runtime = @ptrCast(@alignCast(raw));
