@@ -2345,10 +2345,14 @@ fn verifySortAndWindowsCase(
         for (0..groups) |g| {
             var wi: usize = g * per_all + rb.base[g];
             const end_w: usize = wi + per_all + rb.experts_of[g];
+            const dispatched: usize = @intCast(sw.w.dispatchLen(rb.experts_of[g]));
+            try t.expectEqual(@min(n, per_all + rb.experts_of[g]), dispatched);
+            const dispatch_end = wi + dispatched;
             for (rb.base[g]..rb.base[g] + rb.experts_of[g]) |e| {
                 const cnt = counts[e];
                 var off: u32 = 0;
                 while (off < cnt) : (off += @intCast(win)) {
+                    try t.expect(wi < dispatch_end);
                     try t.expectEqual(first + off, st[wi]);
                     try t.expectEqual(@min(@as(u32, @intCast(win)), cnt - off), nl[wi]);
                     wi += 1;
@@ -2403,6 +2407,12 @@ test "exl3 rate groups: sortAndWindows matches groupWindows across expert counts
             }
             try verifySortAndWindowsCase(alloc, s, c.e, c.g, buf, c.win, !on_engine, on_engine);
         }
+
+        // Fill the last group from its first window to the compact bound, including a repeated expert.
+        var distinct: [257]u32 = undefined;
+        for (&distinct, 0..) |*id, i| id.* = @intCast(@min(256 + i, 511));
+        for ([_]usize{ 240, 256, 257 }) |n|
+            try verifySortAndWindowsCase(alloc, s, 512, 2, distinct[0..n], 64, !on_engine, on_engine);
 
         // Single-slot sentinel, all-sentinel, and all-same-expert patterns.
         try verifySortAndWindowsCase(alloc, s, 16, 2, &.{0xffffffff}, 32, !on_engine, on_engine);
@@ -5341,14 +5351,14 @@ test "exl3 rate groups: 2560x640 c=4 ragged prepared+g2 holds 0-ULP parity and 0
     }
 }
 
-test "exl3 ragged verify: serial bytes at 16, sorted Cooler NAX at 24/40/64 and SIMD fallback" {
+test "exl3 ragged verify: serial bytes through 16, Cooler INT8 and FP16 NAX at 17..64 and SIMD fallback" {
     try checkWideVerify(true);
 }
 
-fn verifyRow(s: mlx.mlx_stream, a: mlx.mlx_array, row: c_int) !mlx.mlx_array {
+fn verifySlice(s: mlx.mlx_stream, a: mlx.mlx_array, row: c_int, count: c_int) !mlx.mlx_array {
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_slice(&out, a, &[_]c_int{ 0, row, 0 }, 3, &[_]c_int{ 1, row + 1, mlx.getShape(a)[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+    try mlx.check(mlx.mlx_slice(&out, a, &[_]c_int{ 0, row, 0 }, 3, &[_]c_int{ 1, row + count, mlx.getShape(a)[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
     return out;
 }
 
@@ -5385,14 +5395,25 @@ pub fn checkWideVerify(comptime ragged: bool) !void {
         else
             try sharedLayer(alloc, s, hidden, 512, &.{.{ 64, 64, 64 }}, &.{16}, k, 0x9302);
         defer f.deinit();
+        var pack: ?rg.Ragged = null;
+        defer if (pack) |*rb| rb.deinit();
         if (ragged and cooler) {
             const tm = try rg.tileMajorCopy(s, &f.rb);
-            f.rb.deinit();
+            pack = f.rb;
             f.rb = tm;
         }
         // The plan probes joined decode at 32 (uniform argsort <=256 slots), then verify at 40 and 64.
-        for ([_]c_int{ 16, 32, 40, 64, 24 }) |rows| {
-            if (!cooler and rows != 24) continue;
+        const prev_moe = kernels.int8_moe_force;
+        defer kernels.int8_moe_force = prev_moe;
+        const cases = [_]struct { rows: c_int, fallback: bool = false }{
+            .{ .rows = 16 }, .{ .rows = 32 }, .{ .rows = 40 },                   .{ .rows = 64 },
+            .{ .rows = 17 }, .{ .rows = 24 }, .{ .rows = 24, .fallback = true },
+        };
+        for (cases) |case| {
+            const rows = case.rows;
+            const fallback = case.fallback;
+            kernels.int8_moe_force = !fallback;
+            if (!cooler and (rows != 24 or fallback)) continue;
             if (ragged and rows == 32) continue;
             try f.redraw(alloc, @intCast(rows), 20, null, @intCast(9000 + rows));
             const xb = try rg.cast(s, f.x, .bfloat16);
@@ -5405,6 +5426,7 @@ pub fn checkWideVerify(comptime ragged: bool) !void {
             defer _ = mlx.mlx_array_free(sc);
             const before = calls.*;
             const launches = kernels.sorted_f16_nax_calls;
+            const launches_i8 = kernels.sorted_i8_nax_calls;
             const ref = blk: {
                 const simd = root.device.forceMatrix(false);
                 defer simd.end();
@@ -5417,8 +5439,9 @@ pub fn checkWideVerify(comptime ragged: bool) !void {
             try t.expectEqual(before, calls.*);
             const sorted = cooler and rows > 16 and kernels.gemmNaxOn() and !rg.routed_nax_off and !kernels.routedNaxOff() and
                 (ragged or kernels.gemmWindowAligned());
+            const use_i8 = sorted and kernels.int8MoeActive();
             const got = blk: {
-                const seal = sorted and rows == 24;
+                const seal = sorted and !fallback and (rows == 17 or rows == 24);
                 if (seal) mlx.engine.seal(true);
                 defer if (seal) mlx.engine.seal(false);
                 const late = mlx.engine.latePipelines();
@@ -5431,7 +5454,8 @@ pub fn checkWideVerify(comptime ragged: bool) !void {
             defer _ = mlx.mlx_array_free(got);
             try t.expectEqual(before + @intFromBool(sorted), calls.*);
             const expected: u64 = if (sorted) (if (ragged) 6 else 3) else 0;
-            try t.expectEqual(launches + expected, kernels.sorted_f16_nax_calls);
+            try t.expectEqual(launches + (if (use_i8) 0 else expected), kernels.sorted_f16_nax_calls);
+            try t.expectEqual(launches_i8 + (if (use_i8) expected else 0), kernels.sorted_i8_nax_calls);
             try t.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(got));
             try t.expectEqualSlices(c_int, mlx.getShape(x), mlx.getShape(got));
             var cg = mlx.mlx_array_new();
@@ -5442,9 +5466,30 @@ pub fn checkWideVerify(comptime ragged: bool) !void {
                 const values = try toF32(s, got, &cg);
                 const reference = try toF32(s, ref, &cr);
                 for (values, reference) |a, b| try t.expect(std.math.isFinite(a) and std.math.isFinite(b));
-                try t.expect(relRms(values, reference) < 0.005);
+                const bar: f64 = if (use_i8) 0.05 else 0.005;
+                try t.expect(relRms(values, reference) < bar);
+                // Reuse the same inputs and SIMD reference while INT8 MoE is forced on.
+                if (rows == 24 and !fallback and (!ragged or use_i8)) {
+                    const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
+                    const fp16_before = kernels.sorted_f16_nax_calls;
+                    const i8_before = kernels.sorted_i8_nax_calls;
+                    const windows_before = kernels.pack_i8_into_windows;
+                    const extra = if (ragged) blk: {
+                        try t.expect(!pack.?.tile_major);
+                        break :blk try root.moeRagged(s, x, &pack.?, ids, sc, dec, true, null, null);
+                    } else try root.moe(s, x, f.banks[0], ids, sc, dec, false);
+                    defer _ = mlx.mlx_array_free(extra);
+                    var converted = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(converted);
+                    const actual = try toF32(s, extra, &converted);
+                    try t.expectEqual(fp16_before + (if (ragged) 0 else 3), kernels.sorted_f16_nax_calls);
+                    try t.expectEqual(i8_before + (if (ragged) 6 else 0), kernels.sorted_i8_nax_calls);
+                    // Two groups, three projections, ceil(240 / 64) + 8 windows per launch.
+                    if (ragged) try t.expectEqual(windows_before + 6 * 12, kernels.pack_i8_into_windows);
+                    try t.expect(relRms(actual, reference) < (if (ragged) 0.05 else 0.005));
+                }
                 // Verify both runtime opt-outs (`rg.routed_nax_off` and `SUSHI_EXL3_ROUTED_NAX_OFF`) stay byte-exact on SIMD.
-                if (rows == 24) {
+                if (rows == 24 and !fallback) {
                     const c_ref = try bytesOf(s, ref, &cr);
                     inline for (.{ "rg", "env" }) |opt| {
                         const prev_rg = rg.routed_nax_off;
@@ -5456,11 +5501,13 @@ pub fn checkWideVerify(comptime ragged: bool) !void {
                         }
                         const opt_before = calls.*;
                         const opt_launches = kernels.sorted_f16_nax_calls;
+                        const opt_i8 = kernels.sorted_i8_nax_calls;
                         const y_opt = try verifyMoe(ragged, s, &f, x, ids, sc);
                         defer _ = mlx.mlx_array_free(y_opt);
                         try mlx.check(mlx.mlx_array_eval(y_opt));
                         try t.expectEqual(opt_before, calls.*);
                         try t.expectEqual(opt_launches, kernels.sorted_f16_nax_calls);
+                        try t.expectEqual(opt_i8, kernels.sorted_i8_nax_calls);
                         var co = mlx.mlx_array_new();
                         defer _ = mlx.mlx_array_free(co);
                         try t.expectEqualSlices(u8, c_ref, try bytesOf(s, y_opt, &co));
@@ -5469,19 +5516,27 @@ pub fn checkWideVerify(comptime ragged: bool) !void {
             } else {
                 const bytes = try bytesOf(s, got, &cg);
                 try t.expectEqualSlices(u8, try bytesOf(s, ref, &cr), bytes);
-                if (rows == 16) for (0..16) |i| {
-                    const xi = try verifyRow(s, x, @intCast(i));
-                    defer _ = mlx.mlx_array_free(xi);
-                    const ii = try verifyRow(s, ids, @intCast(i));
-                    defer _ = mlx.mlx_array_free(ii);
-                    const si = try verifyRow(s, sc, @intCast(i));
-                    defer _ = mlx.mlx_array_free(si);
-                    const solo = try verifyMoe(ragged, s, &f, xi, ii, si);
-                    defer _ = mlx.mlx_array_free(solo);
-                    var cs = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(cs);
-                    try t.expectEqualSlices(u8, bytes[i * row_bytes ..][0..row_bytes], try bytesOf(s, solo, &cs));
-                };
+                if (rows == 16) {
+                    // Compare every serial tick and every shorter joined width to the same 16-row result.
+                    for (1..16) |count| {
+                        const starts: usize = if (count == 1) 16 else 1;
+                        for (0..starts) |i| {
+                            const xi = try verifySlice(s, x, @intCast(i), @intCast(count));
+                            defer _ = mlx.mlx_array_free(xi);
+                            const ii = try verifySlice(s, ids, @intCast(i), @intCast(count));
+                            defer _ = mlx.mlx_array_free(ii);
+                            const si = try verifySlice(s, sc, @intCast(i), @intCast(count));
+                            defer _ = mlx.mlx_array_free(si);
+                            const part = try verifyMoe(ragged, s, &f, xi, ii, si);
+                            defer _ = mlx.mlx_array_free(part);
+                            var cs = mlx.mlx_array_new();
+                            defer _ = mlx.mlx_array_free(cs);
+                            try t.expectEqualSlices(u8, bytes[i * row_bytes ..][0 .. count * row_bytes], try bytesOf(s, part, &cs));
+                        }
+                    }
+                    try t.expectEqual(before, calls.*);
+                    try t.expectEqual(launches_i8, kernels.sorted_i8_nax_calls);
+                }
             }
         }
     }

@@ -2095,7 +2095,7 @@ pub fn moeDecode(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: 
 pub const DecodeOpts = struct {
     /// Disables `9..64`-row sorted NAX routing so exact joined calls keep SIMD decode sum order.
     routed_nax_off: bool = false,
-    /// Wide verify keeps floating-point activations even when INT8 prefill is enabled.
+    /// Keep floating-point activations above DECODE_ROWS_MAX even when INT8 prefill is enabled.
     force_bf16: bool = false,
     /// Optional output dtype used only when the sorted NAX path fires (`null` = `out_dtype`).
     nax_out_dtype: ?mlx.mlx_dtype = null,
@@ -2229,7 +2229,19 @@ var sort_scan_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 var sort_scatter_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
-const GroupWindows = struct { starts: mlx.mlx_array, nlives: mlx.mlx_array, inverse: mlx.mlx_array, local: mlx.mlx_array, per_all: c_int };
+const GroupWindows = struct {
+    starts: mlx.mlx_array,
+    nlives: mlx.mlx_array,
+    inverse: mlx.mlx_array,
+    local: mlx.mlx_array,
+    per_all: c_int,
+    n: c_int,
+
+    // Both scans pack each group's live windows from its segment start, one or more slots apiece.
+    pub fn dispatchLen(w: GroupWindows, experts: u32) c_int {
+        return @min(w.n, w.per_all + @as(c_int, @intCast(experts)));
+    }
+};
 
 pub const SortedWindows = struct {
     sorted: mlx.mlx_array,
@@ -2315,7 +2327,7 @@ pub fn sortAndWindows(s: mlx.mlx_stream, rb: *const Ragged, slots: mlx.mlx_array
     var out: SortedWindows = .{
         .sorted = .{ .ctx = null },
         .order_i = .{ .ctx = null },
-        .w = .{ .starts = .{ .ctx = null }, .nlives = .{ .ctx = null }, .inverse = .{ .ctx = null }, .local = .{ .ctx = null }, .per_all = per_all },
+        .w = .{ .starts = .{ .ctx = null }, .nlives = .{ .ctx = null }, .inverse = .{ .ctx = null }, .local = .{ .ctx = null }, .per_all = per_all, .n = n },
     };
     errdefer out.deinit();
     out.w.starts = try getOut(ov2, 1);
@@ -2388,7 +2400,7 @@ pub fn groupWindows(s: mlx.mlx_stream, rb: *const Ragged, sorted: mlx.mlx_array,
     const kernel = try kernels.getNamedKernel(&group_window_kernel, "sushi_exl3_rg_windows", &.{ "eids", "order", "count", "meta" }, &.{ "starts", "nlives", "inverse", "local" }, rg_kernels.GROUP_WINDOW_SOURCE, "");
     const ov = try kernels.applyOuts(s, kernel, &.{ sorted, order, count, rb.meta }, cfg, 4);
     defer _ = mlx.mlx_vector_array_free(ov);
-    var out: GroupWindows = .{ .starts = .{ .ctx = null }, .nlives = .{ .ctx = null }, .inverse = .{ .ctx = null }, .local = .{ .ctx = null }, .per_all = per_all };
+    var out: GroupWindows = .{ .starts = .{ .ctx = null }, .nlives = .{ .ctx = null }, .inverse = .{ .ctx = null }, .local = .{ .ctx = null }, .per_all = per_all, .n = n };
     errdefer for ([_]mlx.mlx_array{ out.starts, out.nlives, out.inverse, out.local }) |a| {
         if (a.ctx != null) _ = mlx.mlx_array_free(a);
     };
@@ -2585,7 +2597,7 @@ fn gemmPlaneOf(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, g: u
 /// `gemmPlaneOf`, its rows written over `into` where one is given (the plane the groups before wrote).
 fn gemmPlaneOn(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, g: usize, w: *const GroupWindows, win: c_int, into: ?mlx.mlx_array) !mlx.mlx_array {
     const lo: c_int = @as(c_int, @intCast(g)) * w.per_all + @as(c_int, @intCast(rb.base[g]));
-    const len = w.per_all + @as(c_int, @intCast(rb.experts_of[g]));
+    const len = w.dispatchLen(rb.experts_of[g]);
     var starts = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(starts);
     try mlx.check(mlx.mlx_slice(&starts, w.starts, &[_]c_int{lo}, 1, &[_]c_int{lo + len}, 1, &[_]c_int{1}, 1, s));

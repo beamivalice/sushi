@@ -12,7 +12,7 @@ pub const GpuWindowTable = struct { table: kernels.WindowTable, inverse: mlx.mlx
 pub const GPU_WINDOW_SOURCE: [:0]const u8 =
     \\const uint tid = uint(thread_index_in_threadgroup);
     \\const uint n = uint(count[0]);
-    \\const uint capacity = (n + uint(WIN) - 1u) / uint(WIN) + uint(EXPERTS);
+    \\const uint capacity = min(n, (n + uint(WIN) - 1u) / uint(WIN) + uint(EXPERTS));
     \\threadgroup uint counts[uint(EXPERTS)];
     \\for (uint i = tid; i < capacity; i += uint(EXPERTS)) { starts[i] = 0u; nlives[i] = 0u; }
     \\for (uint i = tid; i < n; i += uint(EXPERTS)) inverse[uint(order[i])] = i;
@@ -45,7 +45,8 @@ pub const GPU_WINDOW_MAX_EXPERTS: c_int = policy.GPU_WINDOW_MAX_EXPERTS;
 
 pub fn buildGpuWindowTable(s: mlx.mlx_stream, eids: mlx.mlx_array, order: mlx.mlx_array, n: c_int, win: c_int, experts: c_int) !GpuWindowTable {
     if (experts < 1 or experts > GPU_WINDOW_MAX_EXPERTS or win < 1 or n < 1) return error.BadExl3Shape;
-    const capacity = @divTrunc(n + win - 1, win) + experts;
+    // Every live window consumes at least one distinct sorted slot.
+    const capacity = @min(n, @divTrunc(n + win - 1, win) + experts);
     const key = GpuWindowKey{ .rows = n, .win = win, .experts = experts };
     const cfg = gpu_window_cfgs.get(key) orelse blk: {
         const c = mlx.mlx_fast_metal_kernel_config_new();
@@ -84,25 +85,27 @@ pub fn buildGpuWindowTable(s: mlx.mlx_stream, eids: mlx.mlx_array, order: mlx.ml
 
 fn gpuWindowCapacityCase(s: mlx.mlx_stream, experts: c_int) !void {
     const ne: usize = @intCast(experts);
-    for ([_]usize{ 1, 31, 32, 33, 513, 2049, 16 * 1024 }) |n| {
+    for ([_]usize{ 1, 31, 32, 33, ne - 1, ne, ne + 1, 2049, 16 * 1024 }) |n| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         const alloc = arena.allocator();
+        const boundary = n >= ne - 1 and n <= ne + 1;
+        const win: usize = if (boundary) kernels.GEMM_I8_WINDOW_MAX_ROWS else 32;
         const ids = try alloc.alloc(u32, n);
         const ord = try alloc.alloc(u32, n);
         for (ids, ord, 0..) |*id, *o, i| {
-            id.* = @intCast(@min((i / 97) * 3, ne - 1));
+            id.* = @intCast(if (boundary) @min(i, ne - 1) else @min((i / 97) * 3, ne - 1));
             o.* = @intCast((i + 7) % n);
         }
         const ea = try host_side.made(mlx.mlx_array_new_data(ids.ptr, &.{@intCast(n)}, 1, .uint32));
         defer _ = mlx.mlx_array_free(ea);
         const oa = try host_side.made(mlx.mlx_array_new_data(ord.ptr, &.{@intCast(n)}, 1, .uint32));
         defer _ = mlx.mlx_array_free(oa);
-        const m = try buildGpuWindowTable(s, ea, oa, @intCast(n), 32, experts);
+        const m = try buildGpuWindowTable(s, ea, oa, @intCast(n), @intCast(win), experts);
         defer _ = mlx.mlx_array_free(m.table.starts);
         defer _ = mlx.mlx_array_free(m.table.nlives);
         defer _ = mlx.mlx_array_free(m.inverse);
-        try std.testing.expectEqual(@as(c_int, @intCast((n + 31) / 32 + ne)), m.table.nwin);
+        try std.testing.expectEqual(@as(c_int, @intCast(@min(n, (n + win - 1) / win + ne))), m.table.nwin);
         try mlx.check(mlx.mlx_array_eval(m.table.starts));
         try mlx.check(mlx.mlx_array_eval(m.table.nlives));
         try mlx.check(mlx.mlx_array_eval(m.inverse));
@@ -113,7 +116,8 @@ fn gpuWindowCapacityCase(s: mlx.mlx_stream, experts: c_int) !void {
         var wi: usize = 0;
         while (row < n) : (wi += 1) {
             var end = row + 1;
-            while (end < n and ids[end] == ids[row] and end - row < 32) : (end += 1) {}
+            while (end < n and ids[end] == ids[row] and end - row < win) : (end += 1) {}
+            try std.testing.expect(wi < m.table.nwin);
             try std.testing.expectEqual(row, starts[wi]);
             try std.testing.expectEqual(end - row, lives[wi]);
             row = end;
