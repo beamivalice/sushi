@@ -2952,11 +2952,17 @@ fn attnDecNaxSource(comptime packed_comp: bool, comptime split_k: bool, comptime
         \\for (int ks = 0; ks < QS_CAP; ++ks) {
         \\  if (ks >= QS) break;
         \\  #pragma clang loop unroll(full)
-        \\  for (int i = 0; i < 16; ++i) qt[ks][i] = q[(size_t(l) * H + h0 + sushi_nax_c(lane, i % 8)) * D + d0 + ks * 32 + (i / 8) * 16 + sushi_nax_r(lane, i % 8)];
+        \\  for (int i = 0; i < 16; ++i) qt[ks][i] = q[(size_t(l) * H + h0) * D + sushi_nax_c(lane, i % 8) * D + d0 + ks * 32 + (i / 8) * 16 + sushi_nax_r(lane, i % 8)];
         \\}
         \\#pragma clang loop unroll(full)
         \\for (int i = 0; i < OF_CAP * 8; ++i) { if (i >= OF * 8) break; o[i] = 0.0f; }
         \\const short nr0 = sushi_nax_r(lane, 0), nc0 = sushi_nax_c(lane, 0);
+    // Flatten just the unpacked split tile loop to scalarize the MMA fragments.
+    // MS4 wraps the same loop again, so both nested scopes use run_tiles.
+    ++ "\n" ++ (if (split_k and !packed_comp and !ride)
+        \\auto run_tiles = [&]() __attribute__((flatten, always_inline)) {
+    else
+        "") ++ "\n" ++
         \\for (int t0 = t_lo; t0 < t_hi; t0 += KT) {
         \\  const int t = t0 + int(lane % KT);
         \\  int row_source = -1;
@@ -2993,7 +2999,8 @@ fn attnDecNaxSource(comptime packed_comp: bool, comptime split_k: bool, comptime
         \\  const float4 local = metal::simd_shuffle((sg & 1) ? float4(s[2], s[3], s[6], s[7]) : float4(s[0], s[1], s[4], s[5]), src);
         \\  const float own = local[(sub >> 3) * 2 + (hh & 1)];
         \\  float v = -INFINITY;
-        \\  if (source_row(sub) != -1) {
+        \\  // TPH == KT == 16, so both half-warps already hold their own key.
+        \\  if (row_source != -1) {
         \\    const int idx = int(sg) * 32 + ((sub * 2 + (hh & 1)) ^ (int(sg) * 4));
         \\    float a = 0.0f;
         \\    #pragma clang loop unroll(full)
@@ -3049,7 +3056,11 @@ fn attnDecNaxSource(comptime packed_comp: bool, comptime split_k: bool, comptime
         \\    sushi_nax_mma<32, 16>(o + g * 16, ah, kf[g]);
         \\  }
         \\}
-    ++ "\n" ++ (if (split_k)
+    ++ "\n" ++ (if (split_k and !packed_comp and !ride)
+        \\};
+        \\run_tiles();
+    else
+        "") ++ "\n" ++ (if (split_k)
         \\if (sub == 0) {
         \\  const size_t base = (size_t(l) * H + h0 + hh) * S + sp_idx;
         \\  pm[base] = (m > -INFINITY) ? (m * INV_LOG2E) : -INFINITY;
