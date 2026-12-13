@@ -638,6 +638,10 @@ fn gatedFullAttnImpl(
             if (try qwen4_qsa.qsaBatchedAttn(self, ctx, slots, q_rope, layer, seq_len, attn_scale)) |gathered| {
                 _ = mlx.mlx_array_free(attn_out_b);
                 attn_out_b = gathered;
+            } else if (try denseStackedAttn(self, ctx, slots, q_rope, layer, seq_len, attn_scale)) |dense| {
+                _ = mlx.mlx_array_free(attn_out_b);
+                attn_out_b = dense;
+                if (self.spec.cost_trace.active) self.spec.cost_trace.attention |= 1;
             } else if (self.arch_state.qwen4.model != null and ctx.arch_ctx.qwen4.qsa_mask.ctx == null and batchedAttnUsesPerSlot(&self.config, mlx.engine.isStream(self.s), nax_gate.verifyQmmNaxAvailable())) {
                 // Cooler has no fused array-mask SDPA kernel for `.vector` rows; when all slots
                 // are below QSA budget (no `qsa_blocks` / `qsa_mask`), run unpadded per-slot
@@ -820,6 +824,13 @@ fn gatedFullAttnImpl(
                 try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, kv_view.k, kv_view.v, attn_scale, "array", ctx.arch_ctx.qwen4.qsa_mask, .{ .ctx = null }, false, self.s));
             }
         }
+    } else if (if (self.config.head_dim == 256 and seq_len >= 1 and seq_len < FUSED256_MIN_Q_LEN and kv_len >= seq_len and kv_view.has_quant_triple)
+        try qwen4_qsa_attn.qsaDenseQuantAttnWith(self.s, q_rope, &kv_view, attn_scale, qwen4_qsa.qsaAdaptiveNsplit(self, ctx))
+    else
+        null) |out| {
+        _ = mlx.mlx_array_free(attn_out);
+        attn_out = out;
+        if (self.spec.cost_trace.active) self.spec.cost_trace.attention |= 1;
     } else if (is_prefill) {
         try kv_view.dense(self.s);
         if (try fusedSdpaPrefill(self.s, q_rope, kv_view.k, kv_view.v, attn_scale, 0)) |fused| {
@@ -842,6 +853,25 @@ fn gatedFullAttnImpl(
 
     if (layer == 3) if (qwen4_common.qwen4_trace) |tr| Qwen4Trace.set(&tr.attn3_pre_tail, attn_out);
     return gatedAttnTailWithGatePack(self, &attn_out, &gate, &q_gate_r, fa, flat_shape, skip_output, true);
+}
+
+fn denseStackedAttn(self: *Trunk, ctx: *ForwardCtx, slots: []const *ForwardCtx, q: mlx.mlx_array, layer: u32, width: c_int, scale: f32) !?mlx.mlx_array {
+    if (self.config.head_dim != 256 or width < 1 or width >= FUSED256_MIN_Q_LEN or slots.len == 0 or slots.len > MAX_BATCH_ROWS) return null;
+    if (ctx.arch_ctx.qwen4.qsa_mask.ctx != null or qwen4Standin().attn_sdpa or !qwen4_qsa_attn.qsaAttnKernelEnabled() or !mlx.streamIsGpu(self.s)) return null;
+    var adaptive = qwen4_qsa.qsaAdaptiveNsplit(self, ctx);
+    for (slots) |slot| {
+        if (slot.cache.config.scheme != .affine or slot.arch_ctx.qwen4.qsa_blocks.ctx != null or slot.arch_ctx.qwen4.qsa_mask.ctx != null) return null;
+        adaptive = adaptive and qwen4_qsa.qsaAdaptiveNsplit(self, slot);
+    }
+    var views: [MAX_BATCH_ROWS]DenseKVView = undefined;
+    var built: usize = 0;
+    defer for (views[0..built]) |*v| v.deinit();
+    for (slots, 0..) |slot, i| {
+        views[i] = try slot.cache.denseViewPacked(layer, self.s);
+        built += 1;
+    }
+    const empty: [MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{});
+    return try qwen4_qsa_attn.qsaBatchedGatherAttnWith(self.allocator, self.s, q, views[0..built], empty[0..built], &.{}, 1, scale, &.{}, 0, adaptive);
 }
 
 /// Shared tail of `gatedFullAttnImpl`: transpose the attention output back
@@ -954,23 +984,31 @@ pub const VerifyRowsKind = enum { attention, gdn };
 // Host grouping is independent of the four KV sets bound per Metal dispatch.
 pub const ATTN_PROJECTED_BATCH_MAX = 16;
 
+fn sparseSlot(self: *const Trunk, ctx: *const ForwardCtx, fa: *const FullAttnWeights) bool {
+    if (fa.idx_qk_w.ctx == null) return false;
+    const cfg = &self.config;
+    return ctx.moe_seq_offset.* >= cfg.indexer_budget + cfg.indexer_compress_ratio - 1;
+}
+
 /// Cheap pre-filter for `qwen4AttnProjectedBatch`: reports whether a single slot with `seq_len`
 /// can join an equal-width `qsa256_qsplit_slots` sub-batch without touching any GPU state.
 pub fn qwen4AttnSlotBatchEligible(self: *const Trunk, ctx: *const ForwardCtx, fa: *const FullAttnWeights, seq_len: c_int) bool {
     if (!mlx.streamIsGpu(self.s) or self.arch_state.qwen4.model == null) return false;
     const cfg = &self.config;
-    if (@as(c_int, @intCast(cfg.head_dim)) != 256 or fa.idx_qk_w.ctx == null) return false;
+    if (cfg.head_dim != 256) return false;
     if (qwen4Standin().attn_qsa or qwen4Standin().attn_sdpa or qwen4_common.qwen4_trace != null) return false;
-    if (!qwen4_qsa_attn.qsaBatchedSlotsEnabled() or !qwen4_qsa_attn.qsaAttnKernelEnabled() or !qwen4_qsa_gather.qsaGatherEnabled()) return false;
+    if (!qwen4_qsa_attn.qsaBatchedSlotsEnabled() or !qwen4_qsa_attn.qsaAttnKernelEnabled()) return false;
     if (fa.q_norm.ctx == null or fa.k_norm.ctx == null or self.scalars.rms_eps_arr.ctx == null) return false;
     if (seq_len < 1 or seq_len >= FUSED256_MIN_Q_LEN or !qsaSparseAttnServes(true, seq_len)) return false;
-    const ratio: c_int = @intCast(cfg.indexer_compress_ratio);
-    if (ratio <= 0) return false;
-    const budget: c_int = @intCast(cfg.indexer_budget);
     if (ctx.cache.config.scheme != .affine) return false;
     if (ctx.batch_slots != null or ctx.batch_rope_offsets != null or ctx.arch_ctx.qwen4.mrope_cos_cur != null) return false;
-    const cache_len: c_int = @intCast(ctx.moe_seq_offset.*);
-    if (budget > 0 and cache_len < budget + ratio - 1) return false;
+    if (fa.idx_qk_w.ctx != null) {
+        if (cfg.indexer_compress_ratio == 0) return false;
+        if (sparseSlot(self, ctx, fa) and !qwen4_qsa_gather.qsaGatherEnabled()) return false;
+        // A verify block straddling the first sparse row needs the aligned solo path.
+        const boundary = cfg.indexer_budget + cfg.indexer_compress_ratio - 1;
+        if (ctx.moe_seq_offset.* < boundary and ctx.moe_seq_offset.* + @as(usize, @intCast(seq_len)) > boundary) return false;
+    }
     return true;
 }
 
@@ -980,7 +1018,7 @@ pub fn qwen4AttnSlotsCompatible(self: *const Trunk, a: *const ForwardCtx, b: *co
         qwen4_qsa.qsaAdaptiveNsplit(self, a) == qwen4_qsa.qsaAdaptiveNsplit(self, b);
 }
 
-/// Equal-width projected attention. Prepare each cache once, then dispatch sparse
+/// Equal-width projected attention. Prepare each cache once, then dispatch homogeneous
 /// chunks and gate contiguous projection rows together. False means no mutation.
 pub fn qwen4AttnProjectedBatch(
     self: *Trunk,
@@ -999,22 +1037,14 @@ pub fn qwen4AttnProjectedBatch(
     const n = inputs.len;
     if (n < 2 or n > ATTN_PROJECTED_BATCH_MAX) return false;
     if (ctxs.len != n or entries.len != n or generations.len != n or widths.len != n or offsets.len != n or out_flat.len != n) return false;
-    if (!mlx.streamIsGpu(self.s) or self.arch_state.qwen4.model == null) return false;
     const cfg = &self.config;
     const hd: c_int = @intCast(cfg.head_dim);
-    if (hd != 256 or fa.idx_qk_w.ctx == null) return false;
-    if (qwen4Standin().attn_qsa or qwen4Standin().attn_sdpa or qwen4_common.qwen4_trace != null) return false;
-    if (!qwen4_qsa_attn.qsaBatchedSlotsEnabled() or !qwen4_qsa_attn.qsaAttnKernelEnabled() or !qwen4_qsa_gather.qsaGatherEnabled()) return false;
-    if (fa.q_norm.ctx == null or fa.k_norm.ctx == null or self.scalars.rms_eps_arr.ctx == null) return false;
-
     const seq_len = widths[0];
-    if (seq_len < 1 or seq_len >= FUSED256_MIN_Q_LEN or !qsaSparseAttnServes(true, seq_len)) return false;
+    if (!qwen4AttnSlotBatchEligible(self, ctxs[0], fa, seq_len)) return false;
+    const sparse = sparseSlot(self, ctxs[0], fa);
     const ratio: c_int = @intCast(cfg.indexer_compress_ratio);
-    if (ratio <= 0) return false;
     const budget: c_int = @intCast(cfg.indexer_budget);
     const adaptive_nsplit = qwen4_qsa.qsaAdaptiveNsplit(self, ctxs[0]);
-    const kv_cfg0 = ctxs[0].cache.config;
-    if (kv_cfg0.scheme != .affine) return false;
     if (projections.q.ctx == null or projections.k.ctx == null or projections.v.ctx == null) return false;
     const qsh = mlx.getShape(projections.q);
     const ksh = mlx.getShape(projections.k);
@@ -1023,11 +1053,8 @@ pub fn qwen4AttnProjectedBatch(
     const proj_len = @min(qsh[1], @min(ksh[1], vsh[1]));
     for (ctxs, widths, offsets) |ctx, w, off| {
         if (w != seq_len or off < 0 or off + seq_len > proj_len) return false;
-        if (ctx.batch_slots != null or ctx.batch_rope_offsets != null or ctx.arch_ctx.qwen4.mrope_cos_cur != null) return false;
-        if (!std.meta.eql(ctx.cache.config, kv_cfg0)) return false;
-        if (qwen4_qsa.qsaAdaptiveNsplit(self, ctx) != adaptive_nsplit) return false;
-        const cache_len: c_int = @intCast(ctx.moe_seq_offset.*);
-        if (budget > 0 and cache_len < budget + ratio - 1) return false;
+        if (!qwen4AttnSlotBatchEligible(self, ctx, fa, w) or !qwen4AttnSlotsCompatible(self, ctxs[0], ctx)) return false;
+        if (sparseSlot(self, ctx, fa) != sparse) return false;
     }
 
     const prev_gen = self.fwd_gen;
@@ -1080,7 +1107,10 @@ pub fn qwen4AttnProjectedBatch(
         self.fwd_gen = generation;
         const ctx = ctxs[i];
         const cache_len: c_int = @intCast(ctx.moe_seq_offset.*);
-        ctx.arch_ctx.qwen4.qsa_mask = try qwen4_qsa.qsaMask(self, ctx, input, fa, entry, layer, cache_len, 0, 1, seq_len);
+        // Below budget qsaMask records keys for later sparse rows and returns before scoring.
+        if (fa.idx_qk_w.ctx != null) {
+            ctx.arch_ctx.qwen4.qsa_mask = try qwen4_qsa.qsaMask(self, ctx, input, fa, entry, layer, cache_len, 0, 1, seq_len);
+        }
 
         var values = try projections.slice(self.s, offsets[i], seq_len);
         defer values.deinit();
@@ -1154,7 +1184,7 @@ pub fn qwen4AttnProjectedBatch(
         const blk = ctx.arch_ctx.qwen4.qsa_blocks;
         const msk = ctx.arch_ctx.qwen4.qsa_mask;
         const kv_len = kv_views[i].kShape()[2];
-        if (blk.ctx == null or msk.ctx != null or !kv_views[i].has_quant_triple or (budget > 0 and kv_len - seq_len < budget + ratio - 1)) {
+        if ((blk.ctx != null) != sparse or msk.ctx != null or !kv_views[i].has_quant_triple or (sparse and kv_len - seq_len < budget + ratio - 1)) {
             can_batch = false;
             break;
         }
@@ -1166,9 +1196,15 @@ pub fn qwen4AttnProjectedBatch(
         const end = start + qwen4_qsa_attn.slotsChunk(n - start);
         const stacked_q = try Trunk.concatAxis0(self.s, q_ropes[start..end]);
         defer _ = mlx.mlx_array_free(stacked_q);
-        var batched_out = (try qwen4_qsa_attn.qsaBatchedSlotsAttn(self.s, stacked_q, kv_views[start..end], blocks[start..end], ratio, attn_scale, adaptive_nsplit)) orelse break;
+        const result = if (sparse)
+            try qwen4_qsa_attn.qsaBatchedSlotsAttn(self.s, stacked_q, kv_views[start..end], blocks[start..end], ratio, attn_scale, adaptive_nsplit)
+        else
+            try qwen4_qsa_attn.qsaDenseQuantAttnBatchedWith(self.s, stacked_q, kv_views[start..end], attn_scale, adaptive_nsplit);
+        var batched_out = result orelse break;
         defer _ = mlx.mlx_array_free(batched_out);
-        for (ctxs[start..end]) |ctx| ctx.arch_ctx.qwen4.qsa_arms.noteGather(seq_len);
+        if (sparse) {
+            for (ctxs[start..end]) |ctx| ctx.arch_ctx.qwen4.qsa_arms.noteGather(seq_len);
+        }
         if (self.spec.cost_trace.active) self.spec.cost_trace.attention |= 1;
 
         // A contiguous span exposes all gates as one strided view of the joined
@@ -1255,6 +1291,10 @@ pub fn qwen4AttnProjectedBatch(
                     try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_ropes[i], kv_view.k, kv_view.v, attn_scale, "array", ctx.arch_ctx.qwen4.qsa_mask, .{ .ctx = null }, false, self.s));
                 }
             }
+        } else if (try qwen4_qsa_attn.qsaDenseQuantAttnWith(self.s, q_ropes[i], kv_view, attn_scale, adaptive_nsplit)) |out| {
+            _ = mlx.mlx_array_free(attn_out);
+            attn_out = out;
+            if (self.spec.cost_trace.active) self.spec.cost_trace.attention |= 1;
         } else if (is_prefill) {
             try kv_view.dense(self.s);
             if (try splitCausalSdpa(self.s, q_ropes[i], kv_view.k, kv_view.v, attn_scale)) |split_out| {
@@ -1321,6 +1361,7 @@ pub fn qwen4AttnProjectedSubBatched(
         for (0..n) |i| {
             if (done[i] or !eligible[i]) continue;
             const target_w = widths[i];
+            const sparse = sparseSlot(self, ctxs[i], fa);
             // Set spec_capture_ssm for this width BEFORE testing qwen4AttnSlotsCompatible
             // (which reads self.spec_capture_ssm via qsaAdaptiveNsplit).
             if (is_prefill_override == null) self.spec_capture_ssm = target_w >= 2;
@@ -1333,7 +1374,7 @@ pub fn qwen4AttnProjectedSubBatched(
             var g_offsets: [max_slots]c_int = undefined;
             var g_len: usize = 0;
             for (i..n) |j| {
-                if (!done[j] and eligible[j] and widths[j] == target_w and qwen4AttnSlotsCompatible(self, ctxs[i], ctxs[j])) {
+                if (!done[j] and eligible[j] and widths[j] == target_w and sparseSlot(self, ctxs[j], fa) == sparse and qwen4AttnSlotsCompatible(self, ctxs[i], ctxs[j])) {
                     g_idx[g_len] = j;
                     g_ctxs[g_len] = ctxs[j];
                     g_inputs[g_len] = inputs[j];
