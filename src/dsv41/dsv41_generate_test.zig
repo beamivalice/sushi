@@ -4003,15 +4003,18 @@ test "dsv41 engine: the widest joined head keeps every request's solo logits and
                     const cos = dot / @sqrt(gn * wn);
                     errdefer std.debug.print("request {d} cosine {d:.6}\n", .{ i, cos });
                     try testing.expect(std.math.isFinite(cos) and (cos > 0.4 or changed_experts[i]));
-                    total_cos += cos;
-                    if (cos > 0.95) high_cos += 1;
-                    total_rows_checked += 1;
+                    if (!changed_experts[i]) {
+                        total_cos += cos;
+                        if (cos > 0.95) high_cos += 1;
+                        total_rows_checked += 1;
+                    }
                 }
                 try testing.expectEqual(solo[i].position(), joined[i].position());
                 ids[i] = try argmaxHost(&fx.xfm, one);
             }
         }
-        if (total_rows_checked > 0) {
+        if (wide) {
+            try testing.expect(total_rows_checked > 0);
             const mean_cos = total_cos / @as(f64, @floatFromInt(total_rows_checked));
             errdefer std.debug.print("joined mean cosine {d:.6}, {d}/{d} above 0.95\n", .{ mean_cos, high_cos, total_rows_checked });
             try testing.expect(mean_cos > 0.92);

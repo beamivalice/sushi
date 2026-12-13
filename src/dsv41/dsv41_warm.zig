@@ -761,7 +761,12 @@ pub fn warmOwnGreedyHead(m: *Model) !void {
     const fast = try kernels.localMaxIdxMasked(&sc, logits, 0, null);
     const masked = try kernels.localMaxIdxMasked(&sc, logits, 0, mask);
     const pick = try kernels.globalPickU32Rows(&sc, fast, 1);
-    try evalAll(&.{ fast, masked, pick });
+    var pick_buf: ?A = null;
+    defer if (pick_buf) |b| {
+        _ = mlx.mlx_array_free(b);
+    };
+    try @import("dsv41_store.zig").writeFixed(&pick_buf, pick, &.{4}, sc.s);
+    try evalAll(&.{ fast, masked, pick, pick_buf.? });
 }
 
 /// The forwards a request runs on the engine of our own, whose pipelines are its own to compile: a one-row step and,
