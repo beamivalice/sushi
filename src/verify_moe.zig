@@ -559,7 +559,7 @@ pub fn verifySharedProjection(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_ar
 
 pub fn verifyJoinedProjection(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, widths: []const c_int, comptime kind: VerifyProjectionKind) !?mlx.mlx_array {
     const on_engine = mlx.engine.isStream(s);
-    const max_slots: usize = if (on_engine) 32 else 16;
+    const max_slots: usize = if (on_engine) 64 else 16;
     if (!mlx.streamIsGpu(s) or !verifySharedHardware() or widths.len < 2 or widths.len > max_slots) return null;
     if (x.ctx == null or w.ctx == null or sc.ctx == null or bi.ctx == null) return null;
     if (mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(w) != .uint32 or
@@ -589,7 +589,7 @@ pub fn verifyJoinedProjection(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_ar
             mixedNaxShapeEnabled(8, 64, n) and width >= naxMinMForBits(8) and @mod(k, 256) == 0) return null;
         total += width;
     }
-    const max_total: c_int = if (on_engine) 32 else if (wide) 16 else 24;
+    const max_total: c_int = if (on_engine) 64 else if (wide) 16 else 24;
     if (total != xs[1] or total > max_total) return null;
     const value = (try @import("mtp_qmv.zig").matmul(s, x, w, sc, bi)) orelse return error.Affine8SerialProjectionUnsupported;
     trunk.mtp_verify_kernel_calls[0] +%= 1;
@@ -598,7 +598,7 @@ pub fn verifyJoinedProjection(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_ar
 
 /// One row per slot's decode tick, any affine8 group size: each row is computed as the single-row qmv computes it.
 pub fn decodeRowsProjection(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, widths: []const c_int) !?mlx.mlx_array {
-    const max_slots: usize = if (mlx.engine.isStream(s)) 32 else 16;
+    const max_slots: usize = if (mlx.engine.isStream(s)) 64 else 16;
     if (!mlx.streamIsGpu(s) or widths.len < 2 or widths.len > max_slots) return null;
     if (x.ctx == null or w.ctx == null or sc.ctx == null or bi.ctx == null) return null;
     const xs = mlx.getShape(x);
@@ -698,7 +698,7 @@ fn qmatmulBitsImpl(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: ml
         const shape = mlx.getShape(x);
         if (shape.len >= 2 and shape[shape.len - 1] > 0) {
             const rows = mlx.mlx_array_size(x) / @as(usize, @intCast(shape[shape.len - 1]));
-            if (rows >= 2 and rows <= 32)
+            if (rows >= 2 and rows <= (if (mlx.engine.isStream(s)) @as(usize, 64) else @as(usize, 32)))
                 return (try @import("mtp_qmv.zig").matmul(s, x, w, sc, bi)) orelse error.Affine8SerialProjectionUnsupported;
         }
     }
@@ -1749,6 +1749,175 @@ test "mtpCoarsePairs 2/4-row tiles, partial tails, and unaligned views match sto
         const act_ptr = mlx.mlx_array_data_bfloat16(actual_e) orelse return error.NullCoolerOutput;
         const n_out: usize = @intCast(rows * 248320);
         try testing.expectEqualSlices(u16, ref_ptr[0..n_out], act_ptr[0..n_out]);
+    }
+}
+
+test "Cooler affine8 and dense projections are row-identical at 33, 48 and 64 rows" {
+    try mlx.requireGpu();
+    const mtp_qmv = @import("mtp_qmv.zig");
+    const mtp_dense_rows = @import("mtp_dense_rows.zig");
+
+    const k: c_int = 512;
+    const n: c_int = 48;
+    var prng = std.Random.DefaultPrng.init(0x64dec0de);
+    const rng = prng.random();
+    var packed_w: [n * k / 4]u32 = undefined;
+    for (&packed_w) |*v| v.* = rng.int(u32);
+    const scales: [n * k / 64]u16 = @splat(0x3b80); // 1/256
+    const biases: [n * k / 64]u16 = @splat(0xbf00); // -0.5
+    var data: [65 * k]u16 = undefined;
+    for (&data) |*v| v.* = @truncate(@as(u32, @bitCast(rng.float(f32) - 0.5)) >> 16);
+
+    // 1. Legacy MLX stream keeps its 32-row ceiling: 33/48/64 must not engage mtp_qmv or mtp_dense_rows.
+    {
+        const ms = mlx.gpuStream();
+        const mw = mlx.mlx_array_new_data(&packed_w, &.{ n, k / 4 }, 2, .uint32);
+        defer _ = mlx.mlx_array_free(mw);
+        const msc = mlx.mlx_array_new_data(&scales, &.{ n, k / 64 }, 2, .bfloat16);
+        defer _ = mlx.mlx_array_free(msc);
+        const mbi = mlx.mlx_array_new_data(&biases, &.{ n, k / 64 }, 2, .bfloat16);
+        defer _ = mlx.mlx_array_free(mbi);
+        const mraw = mlx.mlx_array_new_data(&data, &.{ n, k }, 2, .bfloat16);
+        defer _ = mlx.mlx_array_free(mraw);
+        const mdense = try transposeBf16Weight(mraw, ms);
+        defer _ = mlx.mlx_array_free(mdense);
+        for ([_]usize{ 33, 48, 64 }) |rows| {
+            const mx = mlx.mlx_array_new_data(&data, &.{ 1, @intCast(rows), k }, 3, .bfloat16);
+            defer _ = mlx.mlx_array_free(mx);
+            const qmv_before = mtp_qmv.rows_arm_calls[0];
+            const y8 = try qmatmulBits(mx, mw, msc, mbi, 8, 64, .affine, ms);
+            defer _ = mlx.mlx_array_free(y8);
+            try testing.expectEqual(qmv_before, mtp_qmv.rows_arm_calls[0]);
+            const dr_before = mtp_dense_rows.calls[0];
+            const y0 = try qmatmulBits(mx, mdense, .{}, .{}, 0, 64, .affine, ms);
+            defer _ = mlx.mlx_array_free(y0);
+            try testing.expectEqual(dr_before, mtp_dense_rows.calls[0]);
+        }
+        // MLX decodeRowsProjection keeps its 16-slot ceiling.
+        const w17: [17]c_int = @splat(1);
+        const mx17 = mlx.mlx_array_new_data(&data, &.{ 1, 17, k }, 3, .bfloat16);
+        defer _ = mlx.mlx_array_free(mx17);
+        try testing.expect((try decodeRowsProjection(ms, mx17, mw, msc, mbi, &w17)) == null);
+    }
+
+    // 2. Cooler stream widens qmatmulBits, decodeRowsProjection, and verifyJoinedProjection to 64 rows.
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    const w = try mlx.newData(&packed_w, &.{ n, k / 4 }, .uint32);
+    defer _ = mlx.mlx_array_free(w);
+    const sc = try mlx.newData(&scales, &.{ n, k / 64 }, .bfloat16);
+    defer _ = mlx.mlx_array_free(sc);
+    const bi = try mlx.newData(&biases, &.{ n, k / 64 }, .bfloat16);
+    defer _ = mlx.mlx_array_free(bi);
+    const raw = try mlx.newData(&data, &.{ n, k }, .bfloat16);
+    defer _ = mlx.mlx_array_free(raw);
+    const dense = try transposeBf16Weight(raw, s);
+    defer _ = mlx.mlx_array_free(dense);
+
+    for ([_]usize{ 33, 48, 64 }) |rows| {
+        const x = try mlx.newData(&data, &.{ 1, 1, @intCast(rows), k }, .bfloat16);
+        defer _ = mlx.mlx_array_free(x);
+        for ([_]u32{ 8, 0 }) |bits| {
+            const weight = if (bits == 8) w else dense;
+            const scale = if (bits == 8) sc else mlx.mlx_array{};
+            const bias = if (bits == 8) bi else mlx.mlx_array{};
+            const qmv_before = mtp_qmv.rows_arm_calls[0];
+            const dr_before = mtp_dense_rows.calls[0];
+            const together = try qmatmulBits(x, weight, scale, bias, bits, 64, .affine, s);
+            defer _ = mlx.mlx_array_free(together);
+            if (bits == 8) {
+                try testing.expect(mtp_qmv.rows_arm_calls[0] > qmv_before);
+            } else {
+                try testing.expect(mtp_dense_rows.calls[0] > dr_before);
+            }
+            const serial = try serialRows(s, x, weight, scale, bias, bits, 64, rows);
+            defer _ = mlx.mlx_array_free(serial);
+            try qkvExpectBitsEqual(s, serial, together);
+        }
+
+        // decodeRowsProjection on Cooler engages at 33, 48, 64 slots bit-exact to serial.
+        var widths: [64]c_int = @splat(1);
+        const x3 = try mlx.newData(&data, &.{ 1, @intCast(rows), k }, .bfloat16);
+        defer _ = mlx.mlx_array_free(x3);
+        const qmv_before = mtp_qmv.rows_arm_calls[0];
+        const decoded = (try decodeRowsProjection(s, x3, w, sc, bi, widths[0..rows])) orelse return error.DecodeRowsDeclined;
+        defer _ = mlx.mlx_array_free(decoded);
+        try testing.expect(mtp_qmv.rows_arm_calls[0] > qmv_before);
+        const serial3_4d = try serialRows(s, x, w, sc, bi, 8, 64, rows);
+        defer _ = mlx.mlx_array_free(serial3_4d);
+        var serial3 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(serial3);
+        try mlx.check(mlx.mlx_reshape(&serial3, serial3_4d, &.{ 1, @intCast(rows), n }, 3, s));
+        try qkvExpectBitsEqual(s, serial3, decoded);
+    }
+
+    // 65 rows declines decodeRowsProjection on Cooler.
+    const w65: [65]c_int = @splat(1);
+    const x65 = try mlx.newData(&data, &.{ 1, 65, k }, .bfloat16);
+    defer _ = mlx.mlx_array_free(x65);
+    try testing.expect((try decodeRowsProjection(s, x65, w, sc, bi, &w65)) == null);
+
+    // verifyJoinedProjection (.gdn: K=2560, N=48) on Cooler accepts 48 and 64 total rows and declines 65.
+    const prev_group_rows = group_rows;
+    group_rows = 16;
+    defer group_rows = prev_group_rows;
+    if (verifySharedHardware() and !mixedPlainEnabled(8, 64, 48)) {
+        const gk: c_int = 2560;
+        const gn: c_int = 48;
+        const alloc = testing.allocator;
+        const gwh = try alloc.alloc(u32, @intCast(gn * @divExact(gk, 4)));
+        defer alloc.free(gwh);
+        for (gwh) |*v| v.* = rng.int(u32);
+        const gsh = try alloc.alloc(u16, @intCast(gn * @divExact(gk, 64)));
+        defer alloc.free(gsh);
+        @memset(gsh, 0x3b80);
+        const gbh = try alloc.alloc(u16, @intCast(gn * @divExact(gk, 64)));
+        defer alloc.free(gbh);
+        @memset(gbh, 0xbf00);
+        const gxh = try alloc.alloc(u16, @intCast(65 * gk));
+        defer alloc.free(gxh);
+        for (gxh) |*v| v.* = @truncate(@as(u32, @bitCast(rng.float(f32) - 0.5)) >> 16);
+
+        const gw = try mlx.newData(gwh.ptr, &.{ gn, @divExact(gk, 4) }, .uint32);
+        defer _ = mlx.mlx_array_free(gw);
+        const gsc = try mlx.newData(gsh.ptr, &.{ gn, @divExact(gk, 64) }, .bfloat16);
+        defer _ = mlx.mlx_array_free(gsc);
+        const gbi = try mlx.newData(gbh.ptr, &.{ gn, @divExact(gk, 64) }, .bfloat16);
+        defer _ = mlx.mlx_array_free(gbi);
+
+        const cases = [_]struct { slots: usize, width: c_int }{
+            .{ .slots = 12, .width = 4 }, // 48 rows
+            .{ .slots = 16, .width = 4 }, // 64 rows
+        };
+        for (cases) |c| {
+            var wts: [16]c_int = @splat(c.width);
+            const total: usize = c.slots * @as(usize, @intCast(c.width));
+            const gx = try mlx.newData(gxh.ptr, &.{ 1, @intCast(total), gk }, .bfloat16);
+            defer _ = mlx.mlx_array_free(gx);
+            const calls_before = trunk.mtp_verify_kernel_calls[0];
+            const joined = (try verifyJoinedProjection(s, gx, gw, gsc, gbi, wts[0..c.slots], .gdn)) orelse return error.VerifyJoinedDeclined;
+            defer _ = mlx.mlx_array_free(joined);
+            try testing.expect(trunk.mtp_verify_kernel_calls[0] > calls_before);
+            const gx4 = try mlx.newData(gxh.ptr, &.{ 1, 1, @intCast(total), gk }, .bfloat16);
+            defer _ = mlx.mlx_array_free(gx4);
+            const serial_g4 = try serialRows(s, gx4, gw, gsc, gbi, 8, 64, total);
+            defer _ = mlx.mlx_array_free(serial_g4);
+            var serial_g = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(serial_g);
+            try mlx.check(mlx.mlx_reshape(&serial_g, serial_g4, &.{ 1, @intCast(total), gn }, 3, s));
+            try qkvExpectBitsEqual(s, serial_g, joined);
+        }
+        // 65 total rows (15*4 + 5) declines on Cooler.
+        var wts65: [16]c_int = @splat(4);
+        wts65[15] = 5;
+        const gx65 = try mlx.newData(gxh.ptr, &.{ 1, 65, gk }, .bfloat16);
+        defer _ = mlx.mlx_array_free(gx65);
+        try testing.expect((try verifyJoinedProjection(s, gx65, gw, gsc, gbi, &wts65, .gdn)) == null);
     }
 }
 
