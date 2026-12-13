@@ -938,7 +938,8 @@ pub const QSA_ATTN_ROW =
     \\// visible keys: `count` complete blocks, then the tail [tail_start, p].
     \\// SPARSE=0 has no block list: its whole causal range [0, p] is the tail.
     \\const int p = (kL - qL) + s;
-    \\const int complete = (p + 1) / RATIO;
+    \\// Cooler registers only SPARSE=1 for slots. KB=0 makes the entire row a causal tail.
+    \\const int complete = KB == 0 ? 0 : (p + 1) / RATIO;
     \\const int count = SPARSE ? metal::min(complete, KB) : 0;
     \\const int sel_len = count * RATIO;
     \\const int tail_start = SPARSE ? complete * RATIO : 0;
@@ -1519,7 +1520,7 @@ pub fn warmSplitKWidth(s: mlx.mlx_stream, key: QsaAttnCfgKey, dk: c_int, nsgt: c
 /// Compiles the slot-batched split-K pipeline for `nsgt` simdgroups a group before pipeline seal
 /// so every multi-slot decode/verify `NSGT` ladder rung incurs zero late pipeline compiles.
 pub fn warmSplitKSlotsWidth(s: mlx.mlx_stream, key: QsaAttnCfgKey, dk: c_int, nsgt: c_int) !void {
-    if (!key.quant or !key.sparse or nsgt < key.nsg or nsgt > 32) return;
+    if (!key.quant or nsgt < key.nsg or nsgt > 32) return;
     if (@import("tensor/plan/plan_api.zig").planned()) return;
     _ = try probeSplitKSlots(s, key, dk, nsgt);
 }
@@ -1527,7 +1528,7 @@ pub fn warmSplitKSlotsWidth(s: mlx.mlx_stream, key: QsaAttnCfgKey, dk: c_int, ns
 /// Whether the GPU runs `key`'s slot-batched split pass (`sushi_attn_qsa256_qsplit_slots`) at `nsgt`
 /// simdgroups a group: 2 slots, one row over zeros, one kv head, one split.
 fn probeSplitKSlots(s: mlx.mlx_stream, key: QsaAttnCfgKey, dk: c_int, nsgt: c_int) !bool {
-    if (!key.quant or !key.sparse) return true;
+    if (!key.quant) return true;
     const kernel = getQsaAttnSlotsKernel() catch return true;
     const host = mlx.engine.enter(s);
     defer host.end();
@@ -1557,7 +1558,7 @@ fn probeSplitKSlots(s: mlx.mlx_stream, key: QsaAttnCfgKey, dk: c_int, nsgt: c_in
     try makeZero(&owned[7], &.{ 1, 1, kv, @divTrunc(key.dv, gs) }, key.dtype, s);
     try makeZero(&owned[8], &.{ 1, 1, kv, @divTrunc(key.dv, gs) }, key.dtype, s);
 
-    const meta = [_]i32{ hq, 1, 1, kv, kv, kv, kv, 0, 0, 0, 0, 1, 1 };
+    const meta = [_]i32{ hq, 1, @intFromBool(key.sparse), kv, kv, kv, kv, 0, 0, 0, 0, 1, 1 };
     const meta_arr = try mlx.newData(&meta, &[_]c_int{meta.len}, .int32);
     defer _ = mlx.mlx_array_free(meta_arr);
 
@@ -1587,7 +1588,7 @@ fn probeSplitKSlots(s: mlx.mlx_stream, key: QsaAttnCfgKey, dk: c_int, nsgt: c_in
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "QUANT", 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DK", dk));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DV", key.dv));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "SPARSE", 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "SPARSE", slotsSparseArg(s, key.sparse)));
 
     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
     defer _ = mlx.mlx_vector_array_free(inputs_vec);
@@ -1607,7 +1608,7 @@ fn probeSplitKSlots(s: mlx.mlx_stream, key: QsaAttnCfgKey, dk: c_int, nsgt: c_in
 }
 
 /// Whether the GPU runs `key`'s split pass at `nsgt` simdgroups a group: one row over zeros, one kv head, one split.
-/// Uses a throwaway config so probing never evicts or counts against `qsa_attn_cfgs`.
+/// Width grant probes use throwaway configs to avoid evicting serving entries.
 fn probeSplitK(s: mlx.mlx_stream, key: QsaAttnCfgKey, dk: c_int, nsgt: c_int) !bool {
     const kernel = getQsaAttnQKernel() catch return true;
     const host = mlx.engine.enter(s);
@@ -1679,7 +1680,43 @@ fn probeSplitK(s: mlx.mlx_stream, key: QsaAttnCfgKey, dk: c_int, nsgt: c_int) !b
     const eval_rc = mlx.mlx_eval(parts_vec);
     if (mlx.takeErrorIf("Thread group size")) return false;
     try mlx.check(eval_rc);
+    // Warm the shared merge before Cooler seals, without touching serving caches.
+    if (nsgt == key.nsg and mlx.engine.isStream(s)) {
+        const mconfig = mlx.mlx_fast_metal_kernel_config_new();
+        defer _ = mlx.mlx_fast_metal_kernel_config_free(mconfig);
+        const o_shape = [_]c_int{ 1, hq, 1, key.dv };
+        const merge_tg: c_int = if (key.dv >= 64 and @rem(key.dv, 64) == 0) 64 else key.dv;
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(mconfig, &o_shape, 4, key.dtype));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(mconfig, key.dv, 1, hq));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(mconfig, merge_tg, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(mconfig, "T", key.dtype));
+        const out = try applySplitKMerge(s, parts_vec, try getQsaAttnMergeKernel(), mconfig);
+        defer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_array_eval(out));
+    }
     return true;
+}
+
+fn applySplitKMerge(s: mlx.mlx_stream, parts_vec: mlx.mlx_vector_array, merge_kernel: mlx.mlx_fast_metal_kernel, mconfig: mlx.mlx_fast_metal_kernel_config) !mlx.mlx_array {
+    if (mlx.mlx_vector_array_size(parts_vec) != 2) return error.MetalKernelBadOutputCount;
+    var pacc = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pacc);
+    var pml = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pml);
+    try mlx.check(mlx.mlx_vector_array_get(&pacc, parts_vec, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&pml, parts_vec, 1));
+
+    const merge_in = [_]mlx.mlx_array{ pacc, pml };
+    const merge_vec = mlx.mlx_vector_array_new_data(&merge_in, merge_in.len);
+    defer _ = mlx.mlx_vector_array_free(merge_vec);
+    var outputs_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outputs_vec);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, merge_kernel, merge_vec, mconfig, s));
+    if (mlx.mlx_vector_array_size(outputs_vec) != 1) return error.MetalKernelBadOutputCount;
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, outputs_vec, 0));
+    return out;
 }
 
 /// One split-K pass plus its merge. `arrays` = the packed K and V triples, or dense K and V
@@ -1705,7 +1742,12 @@ pub fn splitKAttnDispatch(s: mlx.mlx_stream, q: mlx.mlx_array, blocks: mlx.mlx_a
     }
     var k = key;
     k.nsgt = try grantedNsgt(s, key, qs[3]);
-    return splitKAttnLaunch(s, q, blocks, arrays, attn_scale, k);
+    if (key.sparse) return splitKAttnLaunch(s, q, blocks, arrays, attn_scale, k);
+    const dummy = try getDummyBlocks(s);
+    defer if (dummy.owned) {
+        _ = mlx.mlx_array_free(dummy.arr);
+    };
+    return splitKAttnLaunch(s, q, dummy.arr, arrays, attn_scale, k);
 }
 
 const ScalarRef = struct { arr: mlx.mlx_array, owned: bool };
@@ -1713,6 +1755,19 @@ const ScalarRef = struct { arr: mlx.mlx_array, owned: bool };
 var attn_f32_scalars: side_cache.SideCache(u32, 8) = .{};
 var attn_i32_scalars: side_cache.SideCache(i32, 16) = .{};
 var attn_dummy_bools: side_cache.SideCache(void, 1) = .{};
+
+// Solo reads rank-three block shape/stride metadata even with no block loads.
+var dummy_blocks: side_cache.SideCache(void, 1) = .{};
+
+fn getDummyBlocks(s: mlx.mlx_stream) !ScalarRef {
+    const side: u1 = @intFromBool(mlx.engine.isStream(s));
+    if (dummy_blocks.get(side, {})) |arr| return .{ .arr = arr, .owned = false };
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    const arr = try mlx.newData(&[_]i32{0}, &.{ 1, 1, 1 }, .int32);
+    if (mlx.engine.planActive()) return .{ .arr = arr, .owned = true };
+    return .{ .arr = try dummy_blocks.put(side, {}, arr), .owned = false };
+}
 
 fn getAttnF32Scalar(s: mlx.mlx_stream, v: f32) !ScalarRef {
     const side: u1 = @intFromBool(mlx.engine.isStream(s));
@@ -1854,33 +1909,21 @@ fn splitKAttnLaunch(s: mlx.mlx_stream, q: mlx.mlx_array, blocks: mlx.mlx_array, 
     var parts_vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(parts_vec);
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&parts_vec, kernel, inputs_vec, cfgs[0], s));
-    if (mlx.mlx_vector_array_size(parts_vec) != 2) return error.MetalKernelBadOutputCount;
-    var pacc = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(pacc);
-    var pml = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(pml);
-    try mlx.check(mlx.mlx_vector_array_get(&pacc, parts_vec, 0));
-    try mlx.check(mlx.mlx_vector_array_get(&pml, parts_vec, 1));
-
-    const merge_in = [_]mlx.mlx_array{ pacc, pml };
-    const merge_vec = mlx.mlx_vector_array_new_data(&merge_in, merge_in.len);
-    defer _ = mlx.mlx_vector_array_free(merge_vec);
-    var outputs_vec = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(outputs_vec);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, merge_kernel, merge_vec, cfgs[1], s));
-    if (mlx.mlx_vector_array_size(outputs_vec) != 1) return error.MetalKernelBadOutputCount;
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_vector_array_get(&out, outputs_vec, 0));
-    return out;
+    return try applySplitKMerge(s, parts_vec, merge_kernel, cfgs[1]);
 }
 
 /// Batched-decode QSA split-K configs: same shape axes as the solo cache plus the slot
 /// count (the grid z and both output shapes carry it). Keyed on the solo key with
 /// `q_shape[0]` = slots, so a batched config never collides with a solo one.
-pub var qsa_attn_slots_cfgs = QsaCfgCache(QsaAttnCfgKey, 2){};
+const SlotsConfigKey = struct { key: QsaAttnCfgKey, sparse_arg: c_int };
+pub var qsa_attn_slots_cfgs = QsaCfgCache(SlotsConfigKey, 2){};
 
-/// One batched decode/verify step's sparse attention over 2..4 slots at equal width qL >= 1:
+// The slots catalog admits only 1 on Cooler. Its dense key uses KB=0 in meta.
+fn slotsSparseArg(s: mlx.mlx_stream, sparse: bool) c_int {
+    return @intFromBool(sparse or mlx.engine.isStream(s));
+}
+
+/// Dense causal or sparse attention over 2..4 slots at equal width qL >= 1.
 /// ONE split-K launch + ONE merge, bit-identical to N solo `splitKAttnDispatch` calls (each slot's
 /// rows run the same tiles/splits; only the launch differs). `arrays`/`blocks`/`kv_caps`
 /// are per slot; `kv_caps[i]` is slot i's buffer capacity along the kv axis (the kernel
@@ -1889,33 +1932,38 @@ pub var qsa_attn_slots_cfgs = QsaCfgCache(QsaAttnCfgKey, 2){};
 pub fn splitKAttnBatchedDispatch(
     s: mlx.mlx_stream,
     q: mlx.mlx_array, // [N, Hq, qL, DK] bf16, contiguous rows
-    blocks: []const mlx.mlx_array, // [1, qL, KB] int32 per slot (concatenated here)
+    blocks: []const mlx.mlx_array, // [1, qL, KB] int32 per sparse slot, empty for dense
     arrays: []const [6]mlx.mlx_array, // packed triples per slot
     kv_caps: []const c_int,
     attn_scale: f32,
-    key: QsaAttnCfgKey, // q_shape[0] must be the slot count; sparse=true, h_kv/bits/gs shared
+    key: QsaAttnCfgKey, // h_kv/bits/gs shared
 ) !?mlx.mlx_array {
     const qs = mlx.getShape(q);
     if (qs.len != 4) return null;
     const n: usize = @intCast(qs[0]);
     const ql = qs[2];
-    if (n < 2 or n > QSA_ATTN_SLOTS_MAX or blocks.len != n or arrays.len != n or kv_caps.len != n) return null;
+    if (n < 2 or n > QSA_ATTN_SLOTS_MAX or (key.sparse and blocks.len != n) or arrays.len != n or kv_caps.len != n) return null;
     if (ql < 1 or qs[3] <= 0 or qs[3] > 256 or @rem(qs[3], 8) != 0) return null;
     if (key.dv <= 0 or key.dv > 256 or @rem(key.dv, 8) != 0 or key.bk != 16 and key.bk != 32) return null;
-    if (key.nsg < 1 or key.nsgt < key.nsg or key.nsgt > 32 or key.ratio < 1 or !key.sparse or !key.quant) return null;
+    if (key.nsg < 1 or key.nsgt < key.nsg or key.nsgt > 32 or key.ratio < 1 or !key.quant) return null;
     if (key.bits != 2 and key.bits != 3 and key.bits != 4 and key.bits != 6 and key.bits != 8) return null;
     if (key.gs < 8 or key.gs % 8 != 0 or @rem(qs[3], @as(c_int, @intCast(key.gs))) != 0 or @rem(key.dv, @as(c_int, @intCast(key.gs))) != 0) return null;
     if (key.h_kv <= 0 or @rem(qs[1], key.h_kv) != 0) return null;
     if (key.nsg != @divTrunc(@divTrunc(qs[1], key.h_kv) + 7, 8)) return null;
-    const bs0 = mlx.getShape(blocks[0]);
-    if (bs0.len != 3 or bs0[0] != 1 or bs0[1] != ql or bs0[2] <= 0) return null;
-    if (mlx.mlx_array_dtype(q) != .bfloat16 or mlx.mlx_array_dtype(blocks[0]) != .int32) return null;
-    // Every slot: same block-list shape and geometry as slot 0, row-contiguous triples
-    // (the kernel indexes the innermost axis with unit stride), capacity >= kv.
-    var meta: [13]i32 = .{ qs[1], key.h_kv, bs0[2], 0, 0, 0, 0, 0, 0, 0, 0, key.nsplit, ql };
+    if (key.dtype != .bfloat16 or mlx.mlx_array_dtype(q) != .bfloat16) return null;
+    var kb: c_int = 0;
+    if (key.sparse) {
+        for (blocks, 0..) |blk, i| {
+            if (blk.ctx == null or mlx.mlx_array_dtype(blk) != .int32) return null;
+            const bs = mlx.getShape(blk);
+            if (bs.len != 3 or bs[0] != 1 or bs[1] != ql or bs[2] <= 0) return null;
+            if (i != 0 and bs[2] != kb) return null;
+            kb = bs[2];
+        }
+    }
+    var meta: [13]i32 = .{ qs[1], key.h_kv, kb, 0, 0, 0, 0, 0, 0, 0, 0, key.nsplit, ql };
     var inputs_arr: [slots_inputs]mlx.mlx_array = undefined;
-    for (arrays, blocks, kv_caps, 0..) |arr, blk, cap, i| {
-        if (blk.ctx == null or mlx.mlx_array_dtype(blk) != .int32 or !std.mem.eql(c_int, mlx.getShape(blk), bs0)) return null;
+    for (arrays, kv_caps, 0..) |arr, cap, i| {
         if (cap <= 0) return null;
         const kq_shape = mlx.getShape(arr[0]);
         const vq_shape = mlx.getShape(arr[3]);
@@ -1925,8 +1973,16 @@ pub fn splitKAttnBatchedDispatch(
         var eff_cap: c_int = cap;
         var seen_avail_cap: ?c_int = null;
         var avail_count: usize = 0;
-        for (arr) |a| {
+        for (arr, 0..) |a, j| {
             if (a.ctx == null or mlx.mlx_array_ndim(a) != 4) return null;
+            // Legacy MLX binds short inputs as constants, but slots select device pointers.
+            if (!mlx.engine.isStream(s) and mlx.mlx_array_size(a) < 8) return null;
+            const sh = mlx.getShape(a);
+            if (j % 3 != 0) {
+                const dim = if (j < 3) qs[3] else key.dv;
+                if (sh[0] != 1 or sh[1] != key.h_kv or sh[2] != kq_shape[2] or sh[3] != @divExact(dim, @as(c_int, @intCast(key.gs)))) return null;
+                if (mlx.mlx_array_dtype(a) != key.dtype) return null;
+            } else if (mlx.mlx_array_dtype(a) != .uint32) return null;
             // A lazy view reports contiguous strides until evaluated; only an available
             // array's real strides can be judged (the solo arm's discipline). When available,
             // derive the actual per-head row stride and verify all 6 triples agree on it.
@@ -1934,7 +1990,6 @@ pub fn splitKAttnBatchedDispatch(
             if (mlx._mlx_array_is_available(&avail, a) == 0 and avail) {
                 avail_count += 1;
                 const st = mlx.mlx_array_strides(a);
-                const sh = mlx.getShape(a);
                 if (st[3] != 1 or sh[3] <= 0) return null;
                 const row_elems: usize = @intCast(sh[3]);
                 if (st[2] != row_elems or @rem(st[1], row_elems) != 0) return null;
@@ -1953,7 +2008,6 @@ pub fn splitKAttnBatchedDispatch(
             if (avail_count != arr.len and sc != cap) return null;
             eff_cap = sc;
         }
-        if (mlx.mlx_array_size(arr[0]) < 8) return null;
         meta[3 + 2 * i] = kq_shape[2];
         meta[4 + 2 * i] = eff_cap;
         inputs_arr[3 + 6 * i ..][0..6].* = arr;
@@ -1964,7 +2018,7 @@ pub fn splitKAttnBatchedDispatch(
     var k = key;
     k.q_shape = ShapeKey.from(qs);
     k.nsgt = try grantedNsgtSlots(s, k, qs[3]);
-    const slots_key = k;
+    const slots_key: SlotsConfigKey = .{ .key = k, .sparse_arg = slotsSparseArg(s, key.sparse) };
     const kernel = getQsaAttnSlotsKernel() catch return null;
     const merge_kernel = getQsaAttnMergeKernel() catch return null;
     const scl_ref = try getAttnF32Scalar(s, attn_scale);
@@ -1992,7 +2046,7 @@ pub fn splitKAttnBatchedDispatch(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "QUANT", 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DK", qs[3]));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DV", key.dv));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "SPARSE", 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "SPARSE", slots_key.sparse_arg));
 
         const mconfig = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(mconfig);
@@ -2012,16 +2066,22 @@ pub fn splitKAttnBatchedDispatch(
     var qc = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(qc);
     try mlx.check(mlx.mlx_contiguous(&qc, q, false, s));
-    var bst = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(bst);
-    const bvec = mlx.mlx_vector_array_new_data(blocks.ptr, n);
-    defer _ = mlx.mlx_vector_array_free(bvec);
-    try mlx.check(mlx.mlx_concatenate_axis(&bst, bvec, 0, s));
+    const block_ref: ScalarRef = if (key.sparse) blk: {
+        var bst = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(bst);
+        const bvec = mlx.mlx_vector_array_new_data(blocks.ptr, n);
+        defer _ = mlx.mlx_vector_array_free(bvec);
+        try mlx.check(mlx.mlx_concatenate_axis(&bst, bvec, 0, s));
+        break :blk .{ .arr = bst, .owned = true };
+    } else try getDummyBlocks(s);
+    defer if (block_ref.owned) {
+        _ = mlx.mlx_array_free(block_ref.arr);
+    };
     const meta_arr = try mlx.newData(&meta, &[_]c_int{meta.len}, .int32);
     defer _ = mlx.mlx_array_free(meta_arr);
     inputs_arr[0] = qc;
     inputs_arr[1] = scl_ref.arr;
-    inputs_arr[2] = bst;
+    inputs_arr[2] = block_ref.arr;
     inputs_arr[slots_inputs - 1] = meta_arr;
 
     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
@@ -2029,25 +2089,7 @@ pub fn splitKAttnBatchedDispatch(
     var parts_vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(parts_vec);
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&parts_vec, kernel, inputs_vec, cfgs[0], s));
-    if (mlx.mlx_vector_array_size(parts_vec) != 2) return error.MetalKernelBadOutputCount;
-    var pacc = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(pacc);
-    var pml = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(pml);
-    try mlx.check(mlx.mlx_vector_array_get(&pacc, parts_vec, 0));
-    try mlx.check(mlx.mlx_vector_array_get(&pml, parts_vec, 1));
-
-    const merge_in = [_]mlx.mlx_array{ pacc, pml };
-    const merge_vec = mlx.mlx_vector_array_new_data(&merge_in, merge_in.len);
-    defer _ = mlx.mlx_vector_array_free(merge_vec);
-    var outputs_vec = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(outputs_vec);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, merge_kernel, merge_vec, cfgs[1], s));
-    if (mlx.mlx_vector_array_size(outputs_vec) != 1) return error.MetalKernelBadOutputCount;
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_vector_array_get(&out, outputs_vec, 0));
-    return out;
+    return try applySplitKMerge(s, parts_vec, merge_kernel, cfgs[1]);
 }
 
 /// Settled threadgroup width for the slot-batched split pass (`sushi_attn_qsa256_qsplit_slots`),
@@ -3648,4 +3690,94 @@ test "attn_kernels: scalar SideCache helpers allocate on Cooler under planActive
     try testing.expect(mlx.engine.isOurs(b_ref.arr));
     try testing.expect(!mlx.engine.active);
     try testing.expect(attn_dummy_bools.get(1, {}) == null);
+}
+
+test "dense quantized split-K slots match solo bits and dequantized causal SDPA" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    defer test_support.restoreEngine(was);
+    for ([_]bool{ false, true }) |cooler| {
+        mlx.engine.enabled = cooler;
+        const s = if (cooler) mlx.engine.stream() else mlx.gpuStream();
+        const host = mlx.engine.enter(s);
+        defer host.end();
+        for ([_]u8{ 4, 8 }) |bits| {
+            try checkDenseQuantSlots(s, bits, 64);
+            try checkDenseQuantSlots(s, bits, 128);
+        }
+    }
+}
+
+fn checkDenseQuantSlots(s: mlx.mlx_stream, bits: u8, gs: u32) !void {
+    var random = std.Random.DefaultPrng.init(0xD25A);
+    const rnd = random.random();
+    const scale = 1.0 / 16.0;
+    for ([_]c_int{ 1, 2, 3, 4, 6 }) |ql| {
+        if (gs == 128 and ql != 1) continue;
+        const lengths = [_]c_int{ ql, 17, 64, 513 };
+        var views: [4]TestQuantView = undefined;
+        var arrays: [4][6]mlx.mlx_array = undefined;
+        var built: usize = 0;
+        defer for (views[0..built]) |*v| v.deinit();
+        for (lengths, 0..) |len, i| {
+            const k = try attn256RandBf16(rnd, &.{ 1, 2, len, 256 }, s);
+            defer _ = mlx.mlx_array_free(k);
+            const v = try attn256RandBf16(rnd, &.{ 1, 2, len, 256 }, s);
+            defer _ = mlx.mlx_array_free(v);
+            views[i] = try TestQuantView.init(s, k, v, bits, gs);
+            built += 1;
+            const pair = &views[i];
+            arrays[i] = .{ pair.kq.q, pair.kq.scales, pair.kq.biases, pair.vq.q, pair.vq.scales, pair.vq.biases };
+        }
+        for ([_]c_int{ 8, 12 }) |gqa| {
+            const h = gqa * 2;
+            const q = try attn256RandBf16(rnd, &.{ 4, h, ql, 256 }, s);
+            defer _ = mlx.mlx_array_free(q);
+            const key: QsaAttnCfgKey = .{
+                .q_shape = ShapeKey.from(&.{ 1, h, ql, 256 }),
+                .h_kv = 2,
+                .dv = 256,
+                .bits = bits,
+                .gs = gs,
+                .quant = true,
+                .sparse = false,
+                .nsg = @divTrunc(gqa + 7, 8),
+                .nsgt = 4,
+                .nsplit = 16,
+                .bk = 16,
+                .ratio = 1,
+                .dtype = .bfloat16,
+            };
+            if (gs == 128 and !mlx.engine.isStream(s)) {
+                // The one-row slot has four scales per triple, despite a full packed row.
+                try std.testing.expect(mlx.mlx_array_size(arrays[0][1]) == 4);
+                try std.testing.expect((try splitKAttnBatchedDispatch(s, q, &.{}, &arrays, &lengths, scale, key)) == null);
+                continue;
+            }
+            var solos: [4]mlx.mlx_array = @splat(.{});
+            defer for (solos) |out| {
+                if (out.ctx != null) _ = mlx.mlx_array_free(out);
+            };
+            for (&views, 0..) |*pair, i| {
+                const j: c_int = @intCast(i);
+                var qi = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(qi);
+                try mlx.check(mlx.mlx_slice(&qi, q, &.{ j, 0, 0, 0 }, 4, &.{ j + 1, h, ql, 256 }, 4, &.{ 1, 1, 1, 1 }, 4, s));
+                solos[i] = (try splitKAttnDispatch(s, qi, .{}, arrays[i], scale, key)) orelse return error.SplitKDeclined;
+                const ref = try attn256Reference(qi, pair.view.k, pair.view.v, scale, "causal", .{}, s);
+                defer _ = mlx.mlx_array_free(ref);
+                try std.testing.expect((try attn256MaxDiff(solos[i], ref, s)) < 1e-2);
+            }
+            for (2..5) |n| {
+                var qn = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(qn);
+                try mlx.check(mlx.mlx_slice(&qn, q, &.{ 0, 0, 0, 0 }, 4, &.{ @intCast(n), h, ql, 256 }, 4, &.{ 1, 1, 1, 1 }, 4, s));
+                const got = (try splitKAttnBatchedDispatch(s, qn, &.{}, arrays[0..n], lengths[0..n], scale, key)) orelse return error.SplitKDeclined;
+                defer _ = mlx.mlx_array_free(got);
+                const want = try Trunk.concatAxis0(s, solos[0..n]);
+                defer _ = mlx.mlx_array_free(want);
+                try test_support.qkvExpectBitsEqual(s, want, got);
+            }
+        }
+    }
 }

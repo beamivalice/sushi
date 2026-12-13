@@ -3935,7 +3935,7 @@ test "qwen4AttnSlotBatchEligible and qwen4AttnSlotsCompatible: budget, seq_len, 
     defer kv_dense.deinit();
 
     var off_ok: usize = 64 + 4 - 1; // exact budget + ratio - 1
-    var off_low: usize = 64 + 4 - 2; // budget + ratio - 2 -> ineligible
+    var off_low: usize = 64 + 4 - 2; // last dense decode prefix
     var ctx_ok = ForwardCtx{ .cache = &kv_aff, .moe_seq_offset = &off_ok, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
     var ctx_low = ForwardCtx{ .cache = &kv_aff, .moe_seq_offset = &off_low, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
     var ctx_dense = ForwardCtx{ .cache = &kv_dense, .moe_seq_offset = &off_ok, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
@@ -3946,8 +3946,22 @@ test "qwen4AttnSlotBatchEligible and qwen4AttnSlotsCompatible: budget, seq_len, 
     try testing.expect(qwen4_attn.qwen4AttnSlotBatchEligible(xfm, &ctx_ok, &fa, 15));
     try testing.expect(!qwen4_attn.qwen4AttnSlotBatchEligible(xfm, &ctx_ok, &fa, 0));
     try testing.expect(!qwen4_attn.qwen4AttnSlotBatchEligible(xfm, &ctx_ok, &fa, 16));
-    try testing.expect(!qwen4_attn.qwen4AttnSlotBatchEligible(xfm, &ctx_low, &fa, 1));
+    try testing.expect(qwen4_attn.qwen4AttnSlotBatchEligible(xfm, &ctx_low, &fa, 1));
+    try testing.expect(!qwen4_attn.qwen4AttnSlotBatchEligible(xfm, &ctx_low, &fa, 2));
+    var no_idx = fa;
+    no_idx.idx_qk_w = .{};
+    try testing.expect(qwen4_attn.qwen4AttnSlotBatchEligible(xfm, &ctx_low, &no_idx, 2));
     try testing.expect(!qwen4_attn.qwen4AttnSlotBatchEligible(xfm, &ctx_dense, &fa, 1));
+
+    {
+        const gather = @import("qwen4_qsa_gather.zig");
+        const saved = gather.qsa_gather_override;
+        defer gather.qsa_gather_override = saved;
+        gather.qsa_gather_override = false;
+        try testing.expect(qwen4_attn.qwen4AttnSlotBatchEligible(xfm, &ctx_low, &fa, 1));
+        try testing.expect(qwen4_attn.qwen4AttnSlotBatchEligible(xfm, &ctx_ok, &no_idx, 1));
+        try testing.expect(!qwen4_attn.qwen4AttnSlotBatchEligible(xfm, &ctx_ok, &fa, 1));
+    }
 
     // batch_slots / batch_rope_offsets / mrope_cos_cur decline.
     var ctx_mrope = ctx_ok;
@@ -3975,6 +3989,14 @@ test "qwen4AttnSlotBatchEligible and qwen4AttnSlotsCompatible: budget, seq_len, 
 }
 
 test "qwen4AttnProjectedSubBatched: unequal widths, singletons, mixed pre-budget parity, engagement, state restoration, and Cooler seal" {
+    try checkProjectedSlots(true);
+}
+
+test "qwen4_moe dense quantized attention eight slots match solo under Cooler seal and denseStackedAttn affine parity" {
+    try checkProjectedSlots(false);
+}
+
+fn checkProjectedSlots(indexed: bool) !void {
     try mlx.requireGpu();
     const qwen4_qsa_attn = @import("qwen4_qsa_attn.zig");
     const attn_kernels = @import("../attn_kernels.zig");
@@ -4004,7 +4026,7 @@ test "qwen4AttnProjectedSubBatched: unequal widths, singletons, mixed pre-budget
     xfm.scalars.rms_eps_arr = eps_arr;
     defer xfm.scalars.rms_eps_arr = .{};
 
-    const hq: c_int = 16;
+    const hq: c_int = if (indexed) 24 else 16;
     const hkv: c_int = 2;
     const hd: c_int = 256;
     const hidden: c_int = Qwen4LadderRig.HIDDEN;
@@ -4014,6 +4036,7 @@ test "qwen4AttnProjectedSubBatched: unequal widths, singletons, mixed pre-budget
     const kv_dim: c_int = hkv * hd;
     const flat_dim: c_int = hq * hd;
 
+    xfm.config.model_type = if (indexed) "qwen4_exp" else "qwen4_moe";
     xfm.config.num_attention_heads = @intCast(hq);
     xfm.config.num_key_value_heads = @intCast(hkv);
     xfm.config.head_dim = @intCast(hd);
@@ -4023,21 +4046,72 @@ test "qwen4AttnProjectedSubBatched: unequal widths, singletons, mixed pre-budget
     xfm.config.rms_norm_eps = 1e-6;
     xfm.config.indexer_n_heads = @intCast(idx_h);
     xfm.config.indexer_head_dim = @intCast(idx_hd);
-    xfm.config.indexer_budget = 64;
-    xfm.config.indexer_compress_ratio = 4;
+    xfm.config.indexer_budget = if (indexed) 64 else 0;
+    xfm.config.indexer_compress_ratio = if (indexed) 4 else 0;
 
     const kv_cfg: KVQuantConfig = .{ .scheme = .affine, .bits = 8, .group_size = 64 };
     attn_kernels.forgetQsaGrants();
+    defer attn_kernels.forgetQsaGrants();
+    core.sealed = false;
+    const builds = attn_kernels.qsa_attn_cfgs.builds;
     try qwen4_qsa_attn.settleQsaAttnWidth(es, &xfm.config, kv_cfg);
+    try testing.expectEqual(builds, attn_kernels.qsa_attn_cfgs.builds);
 
     var prng = std.Random.DefaultPrng.init(0x5B8A7);
     const rnd = prng.random();
+    // Check the first dense launches after settlement, before any unsealed attention.
+    {
+        var cache = try KVCache.initWithConfig(testing.allocator, 1, kv_cfg);
+        defer cache.deinit();
+        cache.bound(test_request_end);
+        const length: c_int = if (indexed) 57 else 515;
+        const k = try attn256RandBf16(rnd, &.{ 1, hkv, length, hd }, es);
+        defer _ = mlx.mlx_array_free(k);
+        const v = try attn256RandBf16(rnd, &.{ 1, hkv, length, hd }, es);
+        defer _ = mlx.mlx_array_free(v);
+        var view = try cache.update(0, k, v, es, 0);
+        defer view.deinit();
+        const q = try attn256RandBf16(rnd, &.{ 1, hq, 6, hd }, es);
+        defer _ = mlx.mlx_array_free(q);
+        const stacked = try Trunk.concatAxis0(es, &.{ q, q });
+        defer _ = mlx.mlx_array_free(stacked);
+        var views = [_]trunk_mod.DenseKVView{ view, view };
+        const late = mlx.engine.latePipelines();
+        core.sealed = true;
+        const verify = (try qwen4_qsa_attn.qsaDenseQuantAttnWith(es, q, &view, 0.0625, false)) orelse return error.SplitKDeclined;
+        defer _ = mlx.mlx_array_free(verify);
+        var arms: [2]qwen4_qsa_state.QsaArm = @splat(.verify_gather);
+        const before = qwen4_qsa_attn.qsa_batched_slots_dispatches;
+        const batch = try qwen4_qsa_attn.qsaBatchedGatherAttn(testing.allocator, es, stacked, &views, &.{ .{}, .{} }, &.{}, 1, 0.0625, &arms, 0);
+        defer _ = mlx.mlx_array_free(batch);
+        try testing.expectEqual(before + 1, qwen4_qsa_attn.qsa_batched_slots_dispatches);
+        for (arms) |arm| try testing.expectEqual(qwen4_qsa_state.QsaArm.mask, arm);
+        try mlx.check(mlx.mlx_array_eval(batch));
+        try testing.expectEqual(late, mlx.engine.latePipelines());
+        core.sealed = false;
+        const want = try Trunk.concatAxis0(es, &.{ verify, verify });
+        defer _ = mlx.mlx_array_free(want);
+        try qkvExpectBitsEqual(es, want, batch);
+        for (0..6) |r| {
+            const row: c_int = @intCast(r);
+            var prefix = try trunk_mod.KvPrefixView.init(es, view, length - 6 + row + 1);
+            defer prefix.deinit();
+            const qr = try sliceAttentionSeq(es, q, row, row + 1);
+            defer _ = mlx.mlx_array_free(qr);
+            const tick = (try qwen4_qsa_attn.qsaDenseQuantAttnWith(es, qr, &prefix.view, 0.0625, false)) orelse return error.SplitKDeclined;
+            defer _ = mlx.mlx_array_free(tick);
+            const got = try sliceAttentionSeq(es, verify, row, row + 1);
+            defer _ = mlx.mlx_array_free(got);
+            try qkvExpectBitsEqual(es, tick, got);
+        }
+    }
+
     var fa = std.mem.zeroInit(FullAttnWeights, .{
         .q_w = try rig.weight(rnd, &.{ hidden, q_dim }),
         .k_w = try rig.weight(rnd, &.{ hidden, kv_dim }),
         .v_w = try rig.weight(rnd, &.{ hidden, kv_dim }),
         .o_w = try rig.weight(rnd, &.{ flat_dim, hidden }),
-        .idx_qk_w = try rig.weight(rnd, &.{ hidden, (idx_h + 1) * idx_hd }),
+        .idx_qk_w = if (indexed) try rig.weight(rnd, &.{ hidden, (idx_h + 1) * idx_hd }) else mlx.mlx_array{},
         .q_norm = try rig.weight(rnd, &.{hd}),
         .k_norm = try rig.weight(rnd, &.{hd}),
         .idx_q_norm = try rig.weight(rnd, &.{idx_hd}),
@@ -4084,15 +4158,64 @@ test "qwen4AttnProjectedSubBatched: unequal widths, singletons, mixed pre-budget
         }
     };
 
+    if (!indexed) {
+        // Drive the stacked forward path with the same projected rows as each solo.
+        var pairs: [2]SlotPair = undefined;
+        var inited: usize = 0;
+        defer for (pairs[0..inited]) |*pair| pair.deinit();
+        var slots: [2]*ForwardCtx = undefined;
+        var solo: [2]mlx.mlx_array = @splat(.{});
+        defer for (solo) |out| {
+            if (out.ctx != null) _ = mlx.mlx_array_free(out);
+        };
+        const x = try attn256RandBf16(rnd, &.{ 1, 2, hidden }, es);
+        defer _ = mlx.mlx_array_free(x);
+        const xs = try Trunk.concatAxis0(es, &.{ x, x });
+        defer _ = mlx.mlx_array_free(xs);
+        var flat: qwen4_attn.AttnVerifyInputs = .{};
+        defer flat.deinit();
+        var batch: qwen4_attn.AttnVerifyInputs = .{};
+        defer batch.deinit();
+        inline for (.{ "q", "k", "v" }, .{ q_dim, kv_dim, kv_dim }) |field, dim| {
+            @field(flat, field) = try attn256RandBf16(rnd, &.{ 1, 4, dim }, es);
+            try mlx.check(mlx.mlx_reshape(&@field(batch, field), @field(flat, field), &.{ 2, 2, dim }, 3, es));
+        }
+        for (&pairs, 0..) |*pair, i| {
+            pair.* = try SlotPair.init(testing.allocator, kv_cfg);
+            inited += 1;
+            pair.wire();
+            slots[i] = &pair.ctx_b;
+            var rows = try flat.slice(es, @intCast(i * 2), 2);
+            defer rows.deinit();
+            solo[i] = try qwen4AttnProjected(xfm, &pair.ctx_s, x, &fa, &pair.ent_s, 0, 0, 0, 1, 2, true, &rows, true);
+        }
+        var ctx = pairs[0].ctx_b;
+        ctx.batch_slots = &slots;
+        const before = qwen4_qsa_attn.qsa_batched_slots_dispatches;
+        const got = try qwen4AttnProjected(xfm, &ctx, xs, &fa, &pairs[0].ent_b, 0, 0, 0, 2, 2, true, &batch, true);
+        defer _ = mlx.mlx_array_free(got);
+        try testing.expectEqual(before + 1, qwen4_qsa_attn.qsa_batched_slots_dispatches);
+        const want = try Trunk.concatAxis0(es, &solo);
+        defer _ = mlx.mlx_array_free(want);
+        try qkvExpectBitsEqual(es, want, got);
+    }
+
     const Case = struct {
         n: usize,
         prefixes: []const usize,
         widths: []const c_int,
         want_slots_dispatches: u64,
         check_sealed: bool,
+        steps: usize = 1,
     };
 
-    const cases = [_]Case{
+    const dense_cases = [_]Case{
+        .{ .n = 8, .prefixes = &.{ 16, 20, 24, 28, 32, 36, 40, 44 }, .widths = &@as([8]c_int, @splat(4)), .want_slots_dispatches = 2, .check_sealed = false },
+        .{ .n = 8, .prefixes = &.{ 20, 24, 28, 32, 36, 40, 44, 48 }, .widths = &@as([8]c_int, @splat(4)), .want_slots_dispatches = 2, .check_sealed = true },
+    };
+    const sparse_cases = [_]Case{
+        // Finish dense at KV=67 and immediately select sparse blocks at KV=68 on the same histories.
+        .{ .n = 2, .prefixes = &.{ 66, 66 }, .widths = &.{ 1, 1 }, .want_slots_dispatches = 1, .check_sealed = false, .steps = 2 },
         // Interleaved unequal widths {3, 1, 3, 1}: 2 sub-batches ({0,2} w=3, {1,3} w=1).
         .{ .n = 4, .prefixes = &.{ 72, 80, 96, 68 }, .widths = &.{ 3, 1, 3, 1 }, .want_slots_dispatches = 2, .check_sealed = false },
         // Same unequal shape under Cooler seal after pipelines are warm: 0 late pipelines.
@@ -4102,13 +4225,15 @@ test "qwen4AttnProjectedSubBatched: unequal widths, singletons, mixed pre-budget
         // Mixed pre-budget (prefix=16 < 67) + post-budget (72, 84) at equal width {2, 2, 2}:
         // slot 0 falls back to solo dense-prefix, slots {1,2} sub-batch.
         .{ .n = 3, .prefixes = &.{ 16, 72, 84 }, .widths = &.{ 2, 2, 2 }, .want_slots_dispatches = 1, .check_sealed = false },
-        // Five sparse slots must split 3+2, leaving the other three on dense attention.
-        .{ .n = 8, .prefixes = &.{ 72, 16, 80, 24, 76, 32, 84, 88 }, .widths = &@as([8]c_int, @splat(1)), .want_slots_dispatches = 2, .check_sealed = false },
+        // Five sparse slots must split 3+2, with a separate dense triple.
+        .{ .n = 8, .prefixes = &.{ 72, 16, 80, 24, 76, 32, 84, 88 }, .widths = &@as([8]c_int, @splat(1)), .want_slots_dispatches = 3, .check_sealed = false },
+        .{ .n = 8, .prefixes = &.{ 72, 16, 80, 24, 76, 32, 84, 88 }, .widths = &@as([8]c_int, @splat(1)), .want_slots_dispatches = 3, .check_sealed = true },
         // Warm and replay two full sparse chunks under seal at uniform verify width.
         .{ .n = 8, .prefixes = &.{ 72, 80, 96, 68, 76, 84, 92, 70 }, .widths = &@as([8]c_int, @splat(2)), .want_slots_dispatches = 2, .check_sealed = false },
         .{ .n = 8, .prefixes = &.{ 76, 84, 92, 70, 72, 80, 96, 68 }, .widths = &@as([8]c_int, @splat(2)), .want_slots_dispatches = 2, .check_sealed = true },
     };
 
+    const cases: []const Case = if (indexed) &(dense_cases ++ sparse_cases) else &dense_cases;
     for (cases) |tc| {
         core.sealed = false;
         var pairs: [8]SlotPair = undefined;
@@ -4132,85 +4257,92 @@ test "qwen4AttnProjectedSubBatched: unequal widths, singletons, mixed pre-budget
             try testing.expectEqual(tc.prefixes[i], pairs[i].kv_s.seqLen(0));
         }
 
-        var total_w: c_int = 0;
-        var inputs: [8]mlx.mlx_array = @splat(.{});
-        defer for (inputs[0..tc.n]) |a| {
-            if (a.ctx != null) _ = mlx.mlx_array_free(a);
-        };
-        for (0..tc.n) |i| {
-            inputs[i] = try attn256RandBf16(rnd, &.{ 1, tc.widths[i], hidden }, es);
-            total_w += tc.widths[i];
-        }
-        var projections: qwen4_attn.AttnVerifyInputs = .{
-            .q = try attn256RandBf16(rnd, &.{ 1, total_w, q_dim }, es),
-            .k = try attn256RandBf16(rnd, &.{ 1, total_w, kv_dim }, es),
-            .v = try attn256RandBf16(rnd, &.{ 1, total_w, kv_dim }, es),
-        };
-        defer projections.deinit();
+        for (0..tc.steps) |step| {
+            var total_w: c_int = 0;
+            var inputs: [8]mlx.mlx_array = @splat(.{});
+            defer for (inputs[0..tc.n]) |a| {
+                if (a.ctx != null) _ = mlx.mlx_array_free(a);
+            };
+            for (0..tc.n) |i| {
+                inputs[i] = try attn256RandBf16(rnd, &.{ 1, tc.widths[i], hidden }, es);
+                total_w += tc.widths[i];
+            }
+            var projections: qwen4_attn.AttnVerifyInputs = .{
+                .q = try attn256RandBf16(rnd, &.{ 1, total_w, q_dim }, es),
+                .k = try attn256RandBf16(rnd, &.{ 1, total_w, kv_dim }, es),
+                .v = try attn256RandBf16(rnd, &.{ 1, total_w, kv_dim }, es),
+            };
+            defer projections.deinit();
 
-        var ctxs_b: [8]*ForwardCtx = undefined;
-        var ents_b: [8]*SSMCacheEntry = undefined;
-        var gens: [8]u64 = undefined;
-        for (0..tc.n) |i| {
-            ctxs_b[i] = &pairs[i].ctx_b;
-            ents_b[i] = &pairs[i].ent_b;
-            gens[i] = 100 + @as(u64, @intCast(i));
-        }
+            var ctxs_b: [8]*ForwardCtx = undefined;
+            var ents_b: [8]*SSMCacheEntry = undefined;
+            var gens: [8]u64 = undefined;
+            for (0..tc.n) |i| {
+                ctxs_b[i] = &pairs[i].ctx_b;
+                ents_b[i] = &pairs[i].ent_b;
+                gens[i] = 100 + @as(u64, @intCast(step * tc.n + i));
+            }
 
-        const sentinel_cap = true;
-        const sentinel_gen: u64 = 0xCAFE_BABE;
-        xfm.spec_capture_ssm = sentinel_cap;
-        xfm.fwd_gen = sentinel_gen;
+            const sentinel_cap = true;
+            const sentinel_gen: u64 = 0xCAFE_BABE;
+            xfm.spec_capture_ssm = sentinel_cap;
+            xfm.fwd_gen = sentinel_gen;
 
-        var out_b: [8]mlx.mlx_array = @splat(.{});
-        defer for (out_b[0..tc.n]) |a| {
-            if (a.ctx != null) _ = mlx.mlx_array_free(a);
-        };
-        const disp_before = qwen4_qsa_attn.qsa_batched_slots_dispatches;
-        const late_before = mlx.engine.latePipelines();
-        if (tc.check_sealed) core.sealed = true;
-        try qwen4_attn.qwen4AttnProjectedSubBatched(
-            xfm,
-            ctxs_b[0..tc.n],
-            inputs[0..tc.n],
-            &fa,
-            ents_b[0..tc.n],
-            gens[0..tc.n],
-            tc.widths[0..tc.n],
-            0,
-            &projections,
-            null,
-            out_b[0..tc.n],
-        );
-        if (tc.check_sealed) {
-            try testing.expectEqual(late_before, mlx.engine.latePipelines());
-            core.sealed = false;
-        }
-        try testing.expectEqual(disp_before + tc.want_slots_dispatches, qwen4_qsa_attn.qsa_batched_slots_dispatches);
-        try testing.expectEqual(sentinel_cap, xfm.spec_capture_ssm);
-        try testing.expectEqual(sentinel_gen, xfm.fwd_gen);
+            var out_b: [8]mlx.mlx_array = @splat(.{});
+            defer for (out_b[0..tc.n]) |a| {
+                if (a.ctx != null) _ = mlx.mlx_array_free(a);
+            };
+            const disp_before = qwen4_qsa_attn.qsa_batched_slots_dispatches;
+            const late_before = mlx.engine.latePipelines();
+            if (tc.check_sealed) core.sealed = true;
+            try qwen4_attn.qwen4AttnProjectedSubBatched(
+                xfm,
+                ctxs_b[0..tc.n],
+                inputs[0..tc.n],
+                &fa,
+                ents_b[0..tc.n],
+                gens[0..tc.n],
+                tc.widths[0..tc.n],
+                0,
+                &projections,
+                null,
+                out_b[0..tc.n],
+            );
+            if (tc.check_sealed) {
+                try testing.expectEqual(late_before, mlx.engine.latePipelines());
+                core.sealed = false;
+            }
+            try testing.expectEqual(disp_before + tc.want_slots_dispatches, qwen4_qsa_attn.qsa_batched_slots_dispatches);
+            try testing.expectEqual(sentinel_cap, xfm.spec_capture_ssm);
+            try testing.expectEqual(sentinel_gen, xfm.fwd_gen);
 
-        // Solo reference: exact same per-slot contract as verifyRowsJoinedMixed.
-        var out_s: [8]mlx.mlx_array = @splat(.{});
-        defer for (out_s[0..tc.n]) |a| {
-            if (a.ctx != null) _ = mlx.mlx_array_free(a);
-        };
-        var off: c_int = 0;
-        for (0..tc.n) |i| {
-            xfm.spec_capture_ssm = tc.widths[i] >= 2;
-            xfm.fwd_gen = gens[i];
-            var values = try projections.slice(es, off, tc.widths[i]);
-            defer values.deinit();
-            out_s[i] = try qwen4AttnProjected(xfm, &pairs[i].ctx_s, inputs[i], &fa, &pairs[i].ent_s, 0, @intCast(pairs[i].off_s), 0, 1, tc.widths[i], tc.widths[i] > 1, &values, true);
-            off += tc.widths[i];
-        }
+            // Solo reference: exact same per-slot contract as verifyRowsJoinedMixed.
+            var out_s: [8]mlx.mlx_array = @splat(.{});
+            defer for (out_s[0..tc.n]) |a| {
+                if (a.ctx != null) _ = mlx.mlx_array_free(a);
+            };
+            var off: c_int = 0;
+            for (0..tc.n) |i| {
+                xfm.spec_capture_ssm = tc.widths[i] >= 2;
+                xfm.fwd_gen = gens[i];
+                var values = try projections.slice(es, off, tc.widths[i]);
+                defer values.deinit();
+                out_s[i] = try qwen4AttnProjected(xfm, &pairs[i].ctx_s, inputs[i], &fa, &pairs[i].ent_s, 0, @intCast(pairs[i].off_s), 0, 1, tc.widths[i], tc.widths[i] > 1, &values, true);
+                off += tc.widths[i];
+            }
 
-        for (0..tc.n) |i| {
-            try testing.expectEqual(tc.prefixes[i] + @as(usize, @intCast(tc.widths[i])), pairs[i].kv_b.seqLen(0));
-            try testing.expectEqual(pairs[i].kv_s.seqLen(0), pairs[i].kv_b.seqLen(0));
-            try qkvExpectBitsEqual(es, out_s[i], out_b[i]);
+            for (0..tc.n) |i| {
+                try testing.expectEqual(pairs[i].off_b + @as(usize, @intCast(tc.widths[i])), pairs[i].kv_b.seqLen(0));
+                try testing.expectEqual(pairs[i].kv_s.seqLen(0), pairs[i].kv_b.seqLen(0));
+                try qkvExpectBitsEqual(es, out_s[i], out_b[i]);
+                if (tc.steps == 2) try testing.expectEqual(@as(u32, @intCast(step)), pairs[i].ctx_b.arch_ctx.qwen4.qsa_arms.decode);
+                pairs[i].off_b = pairs[i].kv_b.seqLen(0);
+                pairs[i].off_s = pairs[i].kv_s.seqLen(0);
+            }
         }
     }
+
+    if (!indexed) return;
 
     // Partial-failure errdefer cleanup: sub-batch {0,1} (widths 2,2) succeeds and fills out_flat[0..2],
     // then singleton slot 2 (offset 4, width 1) fails because projections only has 4 rows.
