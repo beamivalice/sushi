@@ -3023,47 +3023,47 @@ test "a cold load whose files read runs out of memory is not stored, as a load's
 test "a files-read failure is not stored on a model another request loaded and unloaded during the read" {
     const io = testing.io;
     if (@import("arch/registry.zig").ofModelType("qwen4_exp") == null) return error.SkipZigTest;
-    const C = struct {
-        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    const Preload = model_load.AsyncCpuPreload;
+    const Churn = struct {
+        registry: *ModelRegistry,
+        target: *LoadedModel,
+        began: bool = false,
+
+        threadlocal var current: *@This() = undefined;
+
+        fn duringRead(preload: *Preload) void {
+            const self = current;
+            self.registry.mutex.lockUncancelable(testing.io);
+            self.began = self.registry.tryBeginLoadLocked(self.target);
+            if (self.began) {
+                self.registry.markReadyLocked(self.target, 10);
+                _ = self.target.refcount.fetchSub(1, .acq_rel);
+                self.registry.markEvictingLocked(self.target);
+                self.registry.finalizeEvictionLocked(self.target);
+            }
+            self.registry.mutex.unlock(testing.io);
+            // Make the bad tokenizer failure visible to pollEarlyError before the load claims the model.
+            preload.join();
+        }
     };
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @embedFile("fixtures/model-configs/qwen4_exp.json") });
     try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = "{\"chat_template\":\"x\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = "not json" });
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir = buf[0..try tmp.dir.realPath(io, &buf)];
-    // tokenizer.json is a FIFO that holds the files read until the test writes it.
-    var fifo_buf: [std.fs.max_path_bytes + 32]u8 = undefined;
-    const fifo = try std.fmt.bufPrintSentinel(&fifo_buf, "{s}/tokenizer.json", .{dir}, 0);
-    if (C.mkfifo(fifo.ptr, 0o600) != 0) return error.MkfifoFailed;
     var reg = try ModelRegistry.init(testing.allocator, io, null, 2, 0, null);
     defer reg.deinit();
     const target = try reg.registerStub("b", dir, 10);
     var sch = coldLoadTestScheduler(reg);
     defer sch.admin.deinit(testing.allocator);
-    var call: ModelCall = .{ .sch = &sch, .id = "b", .load = true };
-    const t = try std.Thread.spawn(.{}, ModelCall.run, .{&call});
-    defer t.join();
-    var fd: c_int = -1;
-    for (0..20_000) |_| {
-        fd = std.c.open(fifo.ptr, .{ .ACCMODE = .WRONLY, .NONBLOCK = true });
-        if (fd >= 0) break;
-        const ts = std.c.timespec{ .sec = 0, .nsec = 1_000_000 };
-        _ = std.c.nanosleep(&ts, null);
-    }
-    if (fd < 0) return error.LoadNeverReadItsTokenizer;
-    // Meanwhile another request loads the model, serves, and an unload frees it.
-    reg.mutex.lockUncancelable(io);
-    try testing.expect(reg.tryBeginLoadLocked(target));
-    reg.markReadyLocked(target, 10);
-    _ = target.refcount.fetchSub(1, .acq_rel);
-    reg.markEvictingLocked(target);
-    reg.finalizeEvictionLocked(target);
-    reg.mutex.unlock(io);
-    _ = std.c.write(fd, "not json", 8);
-    _ = std.c.close(fd);
-    try testing.expect(call.answeredWithin(20_000));
-    try testing.expectError(error.LoadFailed, call.got);
+    var churn = Churn{ .registry = reg, .target = target };
+    Churn.current = &churn;
+    Preload.on_started_for_test = Churn.duringRead;
+    defer Preload.on_started_for_test = null;
+    try testing.expectError(error.LoadFailed, sch.ensureLoaded("b", null));
+    try testing.expect(churn.began);
     try testing.expectEqual(model_registry_mod.LoadState.unloaded, target.state);
 }
 
