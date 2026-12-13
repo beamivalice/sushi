@@ -1391,6 +1391,32 @@ pub fn qsaBatchedSlotsAttn(
     return out;
 }
 
+/// Leave a pair for the last launch instead of dispatching a singleton.
+pub fn slotsChunk(remaining: usize) usize {
+    const limit = attn_kernels.QSA_ATTN_SLOTS_MAX;
+    return if (remaining == limit + 1) limit - 1 else @min(remaining, limit);
+}
+
+test "slotsChunk partitions 2 through 16 slots without singletons" {
+    const expected = [_][]const usize{
+        &.{2},            &.{3},            &.{4},
+        &.{ 3, 2 },       &.{ 4, 2 },       &.{ 4, 3 },
+        &.{ 4, 4 },       &.{ 4, 3, 2 },    &.{ 4, 4, 2 },
+        &.{ 4, 4, 3 },    &.{ 4, 4, 4 },    &.{ 4, 4, 3, 2 },
+        &.{ 4, 4, 4, 2 }, &.{ 4, 4, 4, 3 }, &.{ 4, 4, 4, 4 },
+    };
+    for (expected, 2..) |chunks, n| {
+        var total: usize = 0;
+        for (chunks) |want| {
+            const size = slotsChunk(n - total);
+            try std.testing.expect(size >= 2 and size <= 4);
+            try std.testing.expectEqual(want, size);
+            total += size;
+        }
+        try std.testing.expectEqual(n, total);
+    }
+}
+
 pub fn qsaBatchedGatherAttn(
     allocator: std.mem.Allocator,
     s: mlx.mlx_stream,
@@ -1429,7 +1455,7 @@ pub fn qsaBatchedGatherAttnWith(
     if (out_arms.len != 0 and out_arms.len != n) return error.QsaBatchedGatherLen;
     const standin_sdpa = qwen4Standin().attn_sdpa;
     // Equal-width decode/verify slots on block lists over quantized caches share
-    // ONE fused launch (the slots split-K kernel); a decline keeps the per-slot
+    // a fused launch per chunk (the slots split-K kernel); a decline keeps the per-slot
     // arms below. Eligibility mirrors the aligned arm's `cut == 0`: every slot's
     // rows sit past the indexer budget, so no dense-prefix rows need the solo arm.
     const all_blocks = for (blocks, 0..) |b, i| {
@@ -1438,27 +1464,39 @@ pub fn qsaBatchedGatherAttnWith(
     const all_past_budget = for (views) |*v| {
         if (budget > 0 and v.kShape()[2] - seq_len < budget + ratio - 1) break false;
     } else true;
-    if (qsaSparseAttnServes(true, seq_len) and n >= 2 and n <= attn_kernels.QSA_ATTN_SLOTS_MAX and all_blocks and all_past_budget and !standin_sdpa) {
-        if (try qsaBatchedSlotsAttn(s, q_rope, views, blocks, ratio, attn_scale, adaptive_nsplit)) |out| {
-            if (out_arms.len == n) {
-                const arm: QsaArm = switch (qsaWidthBucket(seq_len)) {
-                    0 => .decode_gather,
-                    1 => .verify_gather,
-                    else => .prefill_gather,
-                };
-                for (out_arms) |*a| a.* = arm;
-            }
-            return out;
-        }
-    }
-    var outs = try allocator.alloc(mlx.mlx_array, n);
-    defer allocator.free(outs);
+    const batchable = qsaSparseAttnServes(true, seq_len) and all_blocks and all_past_budget and !standin_sdpa and qsaBatchedSlotsEnabled();
+    var local: [16]mlx.mlx_array = undefined;
+    const outs = if (n <= local.len) local[0..n] else try allocator.alloc(mlx.mlx_array, n);
+    defer if (n > local.len) allocator.free(outs);
     var built: usize = 0;
-    errdefer {
-        var fi: usize = 0;
-        while (fi < built) : (fi += 1) _ = mlx.mlx_array_free(outs[fi]);
+    errdefer for (outs[0..built]) |out| {
+        _ = mlx.mlx_array_free(out);
+    };
+    var first: usize = 0;
+    while (batchable and n - first >= 2) {
+        const end = first + slotsChunk(n - first);
+        var chunk: mlx.mlx_array = .{};
+        defer if (chunk.ctx != null) {
+            _ = mlx.mlx_array_free(chunk);
+        };
+        if (end != n or first != 0) {
+            chunk = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_slice(&chunk, q_rope, &.{ @intCast(first), 0, 0, 0 }, 4, &.{ @intCast(end), h_count, seq_len, hd }, 4, &.{ 1, 1, 1, 1 }, 4, s));
+        }
+        const q = if (first == 0 and end == n) q_rope else chunk;
+        const out = (try qsaBatchedSlotsAttn(s, q, views[first..end], blocks[first..end], ratio, attn_scale, adaptive_nsplit)) orelse break;
+        if (out_arms.len == n) @memset(out_arms[first..end], switch (qsaWidthBucket(seq_len)) {
+            0 => .decode_gather,
+            1 => .verify_gather,
+            else => .prefill_gather,
+        });
+        if (end == n and first == 0) return out;
+        outs[built] = out;
+        built += 1;
+        first = end;
     }
-    for (views, blocks, 0..) |*kv_view, blk, i| {
+    for (views[first..], blocks[first..], first..) |*kv_view, blk, i| {
+        const oi = built;
         const slot_mask: mlx.mlx_array = if (i < masks.len) masks[i] else .{ .ctx = null };
         const i_c: c_int = @intCast(i);
         var q_slot = mlx.mlx_array_new();
@@ -1494,8 +1532,8 @@ pub fn qsaBatchedGatherAttnWith(
             };
         }
         if (gathered) |g| {
-            outs[i] = g;
-            built = i + 1;
+            outs[oi] = g;
+            built += 1;
             if (out_arms.len == n) out_arms[i] = switch (qsaWidthBucket(seq_len)) {
                 0 => .decode_gather,
                 1 => .verify_gather,
@@ -1513,31 +1551,31 @@ pub fn qsaBatchedGatherAttnWith(
             mask_tmp = try qsaMaskFromBlocks(s, blk, mlx.getShape(kv_view.k)[2], ratio);
             break :blk mask_tmp;
         } else .{ .ctx = null };
-        outs[i] = mlx.mlx_array_new();
-        built = i + 1;
+        outs[oi] = mlx.mlx_array_new();
+        built += 1;
         if (out_arms.len == n) out_arms[i] = .mask;
         if (mask.ctx != null) {
             if (try fusedSdpa256Masked(s, q_slot, kv_view.k, kv_view.v, attn_scale, mask)) |fused| {
-                _ = mlx.mlx_array_free(outs[i]);
-                outs[i] = fused;
+                _ = mlx.mlx_array_free(outs[oi]);
+                outs[oi] = fused;
             } else if (try splitMaskedSdpa256(s, q_slot, kv_view.k, kv_view.v, attn_scale, mask)) |split_out| {
-                _ = mlx.mlx_array_free(outs[i]);
-                outs[i] = split_out;
+                _ = mlx.mlx_array_free(outs[oi]);
+                outs[oi] = split_out;
             } else {
-                try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&outs[i], q_slot, kv_view.k, kv_view.v, attn_scale, "array", mask, .{ .ctx = null }, false, s));
+                try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&outs[oi], q_slot, kv_view.k, kv_view.v, attn_scale, "array", mask, .{ .ctx = null }, false, s));
             }
         } else {
             if (try splitCausalSdpa(s, q_slot, kv_view.k, kv_view.v, attn_scale)) |split_out| {
-                _ = mlx.mlx_array_free(outs[i]);
-                outs[i] = split_out;
+                _ = mlx.mlx_array_free(outs[oi]);
+                outs[oi] = split_out;
             } else {
                 const none = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(none);
-                try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&outs[i], q_slot, kv_view.k, kv_view.v, attn_scale, "causal", none, .{ .ctx = null }, sdpaForceFused(q_slot, kv_view.k), s));
+                try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&outs[oi], q_slot, kv_view.k, kv_view.v, attn_scale, "causal", none, .{ .ctx = null }, sdpaForceFused(q_slot, kv_view.k), s));
             }
         }
     }
-    const vec = mlx.mlx_vector_array_new_data(outs.ptr, n);
+    const vec = mlx.mlx_vector_array_new_data(outs.ptr, built);
     defer _ = mlx.mlx_vector_array_free(vec);
     var stacked = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(stacked);
@@ -2248,6 +2286,52 @@ test "qsa batched slots verify qL=2..4: one slots launch is byte-identical to pe
         }
         defer for (solos[0..n]) |a| {
             _ = mlx.mlx_array_free(a);
+        };
+
+        // Reorder the same four fixtures so replaying the first chunk cannot pass.
+        const WideCase = struct { order: []const usize, decline: bool = false };
+        if (n == 4) for ([_]WideCase{
+            .{ .order = &.{ 0, 1, 2, 3, 3, 2, 1, 0 } },
+            .{ .order = &.{ 0, 1, 2, 3, 1 } },
+            .{ .order = &.{ 0, 1, 2, 3, 1, 0 }, .decline = true },
+        }) |tc| {
+            const len = tc.order.len;
+            var wide_views: [8]DenseKVView = undefined;
+            var wide_blocks: [8]mlx.mlx_array = undefined;
+            var wide_qs: [8]mlx.mlx_array = undefined;
+            var wide_solos: [8]mlx.mlx_array = undefined;
+            var arms: [8]QsaArm = undefined;
+            for (tc.order, 0..) |idx, i| {
+                wide_views[i] = views[idx];
+                wide_blocks[i] = blks[idx];
+                wide_qs[i] = qs[idx];
+                wide_solos[i] = solos[idx];
+            }
+            // The original dense KV differs from the quantized solo.
+            if (tc.decline) {
+                wide_views[4].has_quant_triple = false;
+                wide_solos[4] = (try qsaSparseAttn(s, wide_qs[4], &wide_views[4], wide_blocks[4], ratio, scale)) orelse return error.SlotsDeclined;
+            }
+            defer if (tc.decline) {
+                _ = mlx.mlx_array_free(wide_solos[4]);
+            };
+            const queries = mlx.mlx_vector_array_new_data(&wide_qs, len);
+            defer _ = mlx.mlx_vector_array_free(queries);
+            var wide_q = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(wide_q);
+            try mlx.check(mlx.mlx_concatenate_axis(&wide_q, queries, 0, s));
+            const before = qsa_batched_slots_dispatches;
+            const wide = try qsaBatchedGatherAttn(ta, s, wide_q, wide_views[0..len], wide_blocks[0..len], &.{}, ratio, scale, arms[0..len], 0);
+            defer _ = mlx.mlx_array_free(wide);
+            const launches: u64 = if (tc.decline) 1 else 2;
+            try std.testing.expectEqual(before + launches, qsa_batched_slots_dispatches);
+            for (arms[0..len]) |arm| try std.testing.expectEqual(QsaArm.verify_gather, arm);
+            const refs = mlx.mlx_vector_array_new_data(&wide_solos, len);
+            defer _ = mlx.mlx_vector_array_free(refs);
+            var expected = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(expected);
+            try mlx.check(mlx.mlx_concatenate_axis(&expected, refs, 0, s));
+            try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(wide, expected, s));
         };
 
         var want = mlx.mlx_array_new();

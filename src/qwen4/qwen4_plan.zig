@@ -816,8 +816,12 @@ fn execDryProbeBody(
 
 // Keep arena measurement and pipeline discovery on the same wide verify shapes.
 // Five tokens across eight slots exercises a partial tile and the joined lm_head.
-fn wideVerifyProbes(cap: usize, reach: usize, mtp_bn: usize) [3]?Probe {
-    var probes: [3]?Probe = @splat(null);
+fn wideVerifyProbes(cap: usize, reach: usize, mtp_bn: usize) [4]?Probe {
+    var probes: [4]?Probe = @splat(null);
+    // Two full sparse launches, including on SIMD plans capped at 16 or 32 rows.
+    if (cap >= 16 and mtp_bn >= 8 and reach >= 2) {
+        probes[3] = .{ .kind = .verify_rows, .rows = 2, .batch_n = 8, .n = reach - 2 };
+    }
     for ([_]usize{ 4, 5, 8 }, 0..) |rows, i| {
         if (rows > reach or rows > mtp_mod.MAX_DEPTH + 1) continue;
         const bn = @min(cap / rows, if (rows == 5) @min(8, mtp_bn) else mtp_bn);
@@ -835,8 +839,19 @@ test "wide verify probes cover full and partial tiles within joined and slot cap
     try std.testing.expectEqual(@as(usize, 123), probes[1].?.n);
     try std.testing.expectEqual(@as(usize, 64), probes[2].?.rows * probes[2].?.batch_n);
     try std.testing.expectEqual(@as(usize, 120), probes[2].?.n);
-    for (wideVerifyProbes(32, 128, 16)) |probe| try std.testing.expect(probe == null);
-    for (wideVerifyProbes(64, 4, 8)) |probe| try std.testing.expect(probe == null);
+    try std.testing.expectEqual(@as(usize, 2), probes[3].?.rows);
+    try std.testing.expectEqual(@as(usize, 8), probes[3].?.batch_n);
+    try std.testing.expectEqual(@as(usize, 126), probes[3].?.n);
+    for ([_]usize{ 16, 32, 64 }) |cap| {
+        const pair = wideVerifyProbes(cap, 4, 8);
+        for (pair[0..3]) |probe| try std.testing.expect(probe == null);
+        try std.testing.expectEqual(@as(usize, 8), pair[3].?.batch_n);
+        try std.testing.expectEqual(@as(usize, 2), pair[3].?.rows);
+        try std.testing.expectEqual(@as(usize, 2), pair[3].?.n);
+    }
+    try std.testing.expect(wideVerifyProbes(16, 2, 7)[3] == null);
+    try std.testing.expect(wideVerifyProbes(16, 1, 8)[3] == null);
+    for (wideVerifyProbes(15, 128, 16)) |probe| try std.testing.expect(probe == null);
 }
 
 test "joinedMaxRows gates 64 on NAX Cooler, 32 on SIMD Cooler, and 16 on legacy MLX" {

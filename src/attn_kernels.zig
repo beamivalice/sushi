@@ -1351,6 +1351,13 @@ fn getQsaAttnQKernel() !mlx.mlx_fast_metal_kernel {
 /// Max decode slots one batched split-K launch serves (grid z = slot * NSPLIT + split).
 pub const QSA_ATTN_SLOTS_MAX: usize = 4;
 
+// The Metal prologue selects four named KV sets. q/scl/blocks + six buffers
+// per slot + meta + pacc/pml uses 30 of the 31 compute buffer indices.
+const slots_inputs = 3 + 6 * QSA_ATTN_SLOTS_MAX + 1;
+comptime {
+    if (slots_inputs + 2 > 31) @compileError("QSA split-K exceeds Metal buffer limit");
+}
+
 var qsa_attn_slots_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
 
 /// One pipeline for 2..4 slots: each slot's six triples bind slot-major after q/scl/blocks
@@ -1359,10 +1366,10 @@ var qsa_attn_slots_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
 fn getQsaAttnSlotsKernel() !mlx.mlx_fast_metal_kernel {
     if (qsa_attn_slots_kernel_cached) |kk| return kk;
     const input_names = comptime blk: {
-        var nm: [28][*:0]const u8 = undefined;
+        var nm: [slots_inputs][*:0]const u8 = undefined;
         nm[0..3].* = .{ "q", "scl", "blocks" };
-        for (0..24) |i| nm[3 + i] = std.fmt.comptimePrint("{s}{d}", .{ ([_][]const u8{ "kq", "ksc", "kbi", "vq", "vsc", "vbi" })[i % 6], i / 6 });
-        nm[27] = "meta";
+        for (0..6 * QSA_ATTN_SLOTS_MAX) |i| nm[3 + i] = std.fmt.comptimePrint("{s}{d}", .{ ([_][]const u8{ "kq", "ksc", "kbi", "vq", "vsc", "vbi" })[i % 6], i / 6 });
+        nm[slots_inputs - 1] = "meta";
         break :blk nm;
     };
     const output_names = [_][*:0]const u8{ "pacc", "pml" };
@@ -1554,13 +1561,13 @@ fn probeSplitKSlots(s: mlx.mlx_stream, key: QsaAttnCfgKey, dk: c_int, nsgt: c_in
     const meta_arr = try mlx.newData(&meta, &[_]c_int{meta.len}, .int32);
     defer _ = mlx.mlx_array_free(meta_arr);
 
-    var inputs_arr: [28]mlx.mlx_array = undefined;
+    var inputs_arr: [slots_inputs]mlx.mlx_array = undefined;
     inputs_arr[0] = owned[0];
     inputs_arr[1] = owned[1];
     inputs_arr[2] = owned[2];
     const trip = [6]mlx.mlx_array{ owned[3], owned[4], owned[5], owned[6], owned[7], owned[8] };
     for (0..QSA_ATTN_SLOTS_MAX) |i| inputs_arr[3 + 6 * i ..][0..6].* = trip;
-    inputs_arr[27] = meta_arr;
+    inputs_arr[slots_inputs - 1] = meta_arr;
 
     const config = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(config);
@@ -1906,7 +1913,7 @@ pub fn splitKAttnBatchedDispatch(
     // Every slot: same block-list shape and geometry as slot 0, row-contiguous triples
     // (the kernel indexes the innermost axis with unit stride), capacity >= kv.
     var meta: [13]i32 = .{ qs[1], key.h_kv, bs0[2], 0, 0, 0, 0, 0, 0, 0, 0, key.nsplit, ql };
-    var inputs_arr: [28]mlx.mlx_array = undefined;
+    var inputs_arr: [slots_inputs]mlx.mlx_array = undefined;
     for (arrays, blocks, kv_caps, 0..) |arr, blk, cap, i| {
         if (blk.ctx == null or mlx.mlx_array_dtype(blk) != .int32 or !std.mem.eql(c_int, mlx.getShape(blk), bs0)) return null;
         if (cap <= 0) return null;
@@ -2015,7 +2022,7 @@ pub fn splitKAttnBatchedDispatch(
     inputs_arr[0] = qc;
     inputs_arr[1] = scl_ref.arr;
     inputs_arr[2] = bst;
-    inputs_arr[27] = meta_arr;
+    inputs_arr[slots_inputs - 1] = meta_arr;
 
     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
     defer _ = mlx.mlx_vector_array_free(inputs_vec);
