@@ -304,9 +304,9 @@ pub fn raggedOwned(s: mlx.mlx_stream, banks: []const exl3.Bank, order: exl3.form
     for (0..3) |pi| {
         const in: usize = if (pi == 2) inter else hidden;
         const out: usize = if (pi == 2) hidden else inter;
-        regions[pi] = try model_weights.ownedRegion(trellis_bytes[pi]);
-        regions[3 + pi] = try model_weights.ownedRegion(rows * in * 2);
-        regions[6 + pi] = try model_weights.ownedRegion(rows * out * 2);
+        regions[pi] = try model_weights.ownedRegionDeferredPin(trellis_bytes[pi]);
+        regions[3 + pi] = try model_weights.ownedRegionDeferredPin(rows * in * 2);
+        regions[6 + pi] = try model_weights.ownedRegionDeferredPin(rows * out * 2);
     }
     var at: [9]usize = @splat(0);
     for (banks, 0..) |bank, g| {
@@ -431,9 +431,27 @@ test "owned weights: the owned ragged bank is exl3.Ragged.init's storage, meta, 
             std.debug.assert(g + 1 == seen);
         }
     };
+    const pin = @import("wired_pin.zig");
+    model_weights.joinAndPinPending();
+    const mode = pin.getMode();
+    pin.setMode(.auto);
+    defer pin.setMode(mode);
+    const Hooks = struct {
+        var calls: usize = 0;
+        fn lock(_: [*]const u8, _: usize) i32 {
+            calls += 1;
+            return 0;
+        }
+        fn unlock(_: [*]const u8, _: usize) void {}
+    };
+    pin.setHooksForTest(Hooks.lock, Hooks.unlock);
+    defer pin.setHooksForTest(null, null);
     var got = try raggedOwned(cpu, &banks, .pack, .{ .ctx = null, .run = Released.run });
     defer got.deinit();
     try testing.expectEqual(banks.len, Released.seen);
+    try testing.expectEqual(@as(usize, 0), Hooks.calls);
+    model_weights.joinAndPinPending();
+    try testing.expectEqual(@as(usize, 9), Hooks.calls);
 
     try testing.expectEqual(want.count, got.count);
     try testing.expectEqual(want.experts, got.experts);

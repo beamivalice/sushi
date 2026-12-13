@@ -222,6 +222,8 @@ A `--model` boot listens once the load has passed its refusals ([server-lifecycl
 answers while the weights load:
 - **`/health` reports the boot** (`boot_gate.healthFor`): 503 `{"status":"loading"}` during the load, 200
   `{"status":"ok"}` once the model is ready and its boot is done, 503 `{"status":"error"}` while a failed boot exits.
+  A stalled Metal queue overrides readiness with 503 `{"status":"error","reason":"metal_queue_stalled"}` until recovery.
+  If both replacement probes fail, the process stays unhealthy until restart.
   A readiness poll (the `run` REPL, `tests/lib/boot.sh`, scripts, load balancers) thus waits for the model as it did
   when the port opened only after the load; a liveness probe reads any answer. Headless boots answer 200 at once.
 - The page (`/`, `/chat`, `/dashboard`, `/models`, `/settings`, `/downloads`), `/v1/models` (the launch model's row has

@@ -1117,7 +1117,7 @@ pub fn handleConnection(
             return;
         },
         .health => {
-            const health = boot_gate.process.health();
+            const health = boot_gate.process.healthWithGpuFault(@import("metal.zig").healthFault() != null);
             log.debug("GET  /health -> {s}\n", .{health.status});
             try http_conn.sendResponse(stream, health.status, "application/json", health.body);
             return;

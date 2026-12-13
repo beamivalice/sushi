@@ -384,6 +384,12 @@ Each one cost a wrong result or a large slowdown before it was a rule.
   each part.
 - **A float scalar is made on the host in its dtype** (`mlx_util.scalarOf`, rounded to nearest even as the GPU's cast):
   a constant costs no dispatch.
+- **Load and wide passes commit after 512 dispatches** even with a busy queue. Narrow passes retain their planned bounds.
+- **Metal 4 waits check fault feedback every 250 ms** if the shared event stops advancing. The failed request keeps its
+  Metal diagnostic. A late signal permits reuse only after all submissions finish, quarantine empties, the stalled
+  commit has no feedback error and a two-second probe succeeds. Otherwise the inference thread probes a fresh
+  Metal 4 queue, then tries Metal 3 once. Old queues retain their residency sets until work and callbacks settle.
+  Idle and load-completion touches also trigger recovery.
 - **An open pass is handed over once it has freed `pass_freed_cap` (64 MB) it still binds**: the pool hands no
   buffer the open pass binds out again, so a pass grown by the kicks' doubling held every intermediate it freed (a
   4096-row tiny-STQ chunk grew the pool 1.9 GB, over its bill). MLX commits a command buffer by bytes too.

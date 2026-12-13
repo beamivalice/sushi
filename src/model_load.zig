@@ -20,6 +20,7 @@ const arch_sched = @import("arch/sched.zig");
 const arch_serve = @import("arch/handle.zig");
 const arch_cooler = @import("arch/handle.zig");
 const mlx = @import("mlx.zig");
+const metal = @import("metal.zig");
 const trunk = @import("trunk.zig");
 const tokenizer_mod = @import("text/tokenizer.zig");
 const generate_mod = @import("generate.zig");
@@ -1044,11 +1045,24 @@ fn dropViewsOf(sch: *Scheduler, entry: *LoadedModel) void {
     scheduler_mod.publishHotCacheResidency(sch);
 }
 
+fn flushEviction(evicted_cooler: bool) void {
+    if (!evicted_cooler or !metal.deviceInitialized()) return;
+    if (metal.healthFault() == null) mlx.engine.close();
+    mlx.engine.trim();
+    metal.commitResident();
+    if (metal.isMetal4Stalled()) metal.recoverStalledQueue();
+    if (metal.healthFault() == null) {
+        const dev = metal.device() catch unreachable;
+        dev.touchAfterEviction();
+    }
+}
+
 pub fn runLoadRequest(sch: *Scheduler, req: *LoadRequest) bool {
     const job = cooler_lifecycle.JobTurn.begin(null, req.config);
     defer job.end();
     const wired_before = if (req.evict_entries.len > 0) status.getWiredMemBytes() else 0;
     var evicted_bytes: u64 = 0;
+    var evicted_cooler = false;
     for (req.evict_entries) |victim| {
         const victim_bytes = victim.bytes_resident;
         log.info("[registry] evicting model id={s} ({d:.2} GB resident)\n", .{
@@ -1058,6 +1072,7 @@ pub fn runLoadRequest(sch: *Scheduler, req: *LoadRequest) bool {
         {
             const victim_job = cooler_lifecycle.JobTurn.begin(victim.handle, victim.config);
             defer victim_job.end();
+            evicted_cooler = evicted_cooler or victim_job.own;
             retire(victim, "evict");
         }
         dropViewsOf(sch, victim);
@@ -1067,6 +1082,7 @@ pub fn runLoadRequest(sch: *Scheduler, req: *LoadRequest) bool {
         sch.registry.finalizeEvictionLocked(victim);
         sch.registry.mutex.unlock(sch.io);
     }
+    flushEviction(evicted_cooler);
     if (evicted_bytes > 0) waitForUnwire(sch.io, wired_before, evicted_bytes);
     sch.registry.mutex.lockUncancelable(sch.io);
     const idle = sch.registry.countLoadedLocked() == 0;
@@ -1111,9 +1127,11 @@ pub fn runUnloadRequest(sch: *Scheduler, req: *UnloadRequest) void {
     });
     const wired_before = status.getWiredMemBytes();
     const job = cooler_lifecycle.JobTurn.begin(entry.handle, entry.config);
+    const was_cooler = job.own;
     retire(entry, "unload");
-    waitForUnwire(sch.io, wired_before, bytes);
     job.end();
+    flushEviction(was_cooler);
+    waitForUnwire(sch.io, wired_before, bytes);
     dropViewsOf(sch, entry);
     sch.registry.mutex.lockUncancelable(sch.io);
     sch.registry.accountEvictedLocked(bytes);
@@ -1123,7 +1141,7 @@ pub fn runUnloadRequest(sch: *Scheduler, req: *UnloadRequest) void {
     scheduler_mod.publishDiskStats(sch);
 
     if (left > 0) weights_mod.retryWiredPin();
-    if (!(job.own and left == 0)) weights_mod.logWiredPolicy(mlx.applyWiredPolicy());
+    if (!(was_cooler and left == 0)) weights_mod.logWiredPolicy(mlx.applyWiredPolicy());
 
     req.done_mu.lockUncancelable(sch.io);
     req.done = true;
@@ -1136,11 +1154,25 @@ pub fn runUnloadRequest(sch: *Scheduler, req: *UnloadRequest) void {
 fn waitForUnwire(io: std.Io, wired_before: u64, freed: u64) void {
     if (wired_before == 0 or freed == 0) return;
     var waited_ms: u32 = 0;
-    while (!settings.unwireSettled(wired_before, status.getWiredMemBytes(), freed) and waited_ms < unwire_wait_max_ms and !server_state.shutdown_requested.load(.acquire)) : (waited_ms += 50) {
+    const deadline = unwireDeadline(freed);
+    while (!server_state.shutdown_requested.load(.acquire)) : (waited_ms += 50) {
+        const now = status.getWiredMemBytes();
+        if (settings.unwireSettled(wired_before, now, freed)) break;
+        if (waited_ms >= deadline) {
+            const short = freed -| (wired_before -| now);
+            if (deadline != 0 and short > 2 << 30)
+                log.warn("[registry] unwire deadline after {d} ms, wired memory fell {d} MiB short of the expected drop\n", .{ waited_ms, short >> 20 });
+            break;
+        }
         if (comptime @import("builtin").is_test) _ = unwire_polls_for_test.fetchAdd(1, .acq_rel);
         std.Io.sleep(io, .fromMilliseconds(50), .real) catch return;
     }
     if (waited_ms > 0) log.info("[registry] waited {d} ms for the unloaded model's memory to unwire\n", .{waited_ms});
+}
+
+fn unwireDeadline(freed: u64) u32 {
+    if (freed > 10 << 30 and unwire_wait_max_ms == UNWIRE_WAIT_MAX_MS) return 8000;
+    return unwire_wait_max_ms;
 }
 
 const UNWIRE_WAIT_MAX_MS: u32 = 3000;
@@ -1322,4 +1354,87 @@ test "L6 differential parity: AsyncCpuPreload produces identical CpuState and EO
         freeCpuState(testing.allocator, &s);
         return error.TestExpectedError;
     } else |_| {}
+}
+
+test "large evictions extend the unwire deadline and honor test overrides" {
+    try testing.expectEqual(@as(u32, 3000), unwireDeadline(10 << 30));
+    try testing.expectEqual(@as(u32, 8000), unwireDeadline(11 << 30));
+    const saved = unwire_wait_max_ms;
+    defer unwire_wait_max_ms = saved;
+    unwire_wait_max_ms = 0;
+    try testing.expectEqual(@as(u32, 0), unwireDeadline(11 << 30));
+}
+
+test "Cooler eviction flushes dirty residency and touches the queue once" {
+    const dev = metal.device() catch return error.SkipZigTest;
+    const buf = try dev.alloc(4096);
+    metal.commitResident();
+    buf.release();
+    const before = metal.touchesCount();
+    flushEviction(false);
+    try testing.expect(metal.residentDirty());
+    try testing.expectEqual(before, metal.touchesCount());
+    flushEviction(true);
+    try testing.expect(!metal.residentDirty());
+    try testing.expectEqual(before + 1, metal.touchesCount());
+    try testing.expect(metal.healthFault() == null);
+}
+
+test "Cooler eviction commits even when unhealthy and recovers a stalled queue before touching" {
+    const dev = metal.device() catch return error.SkipZigTest;
+    const buf = try dev.alloc(4096);
+    metal.commitResident();
+    buf.release();
+    const before = metal.touchesCount();
+    {
+        metal.TestQueues.unhealthy(true);
+        defer metal.TestQueues.unhealthy(false);
+        try testing.expect(metal.residentDirty());
+        flushEviction(true);
+        try testing.expect(!metal.residentDirty());
+        try testing.expectEqual(before, metal.touchesCount());
+    }
+    if (dev.metal4Active()) {
+        const queues = try metal.TestQueues.install();
+        defer queues.restore();
+        metal.TestQueues.stall();
+        flushEviction(true);
+        try testing.expect(metal.healthFault() == null);
+        try testing.expectEqual(before + 2, metal.touchesCount());
+    }
+}
+
+test "Cooler eviction drains retired mappings and the free pool during a JobTurn" {
+    try mlx.requireGpu();
+    const core = @import("tensor/core.zig");
+    const cfg: ModelConfig = .{ .model_type = "hy_v4_flash" };
+    if (!arch_handle.onEngine(null, &cfg)) return error.SkipZigTest;
+    const enabled = mlx.engine.enabled;
+    defer @import("test_support.zig").restoreEngine(enabled);
+    const job = cooler_lifecycle.JobTurn.begin(null, &cfg);
+    defer job.end();
+    const live = try core.freshForHost(.uint8, &.{4096});
+    defer core.release(live);
+    live.store.ptr[0] = 73;
+    const before = core.mappedTotal();
+    {
+        const region = try model_weights.ownedRegionUnpinned(4096);
+        const src = core.wrapMapped(region.ptr, .float32, &.{1024}, region, struct {
+            fn release(raw: ?*anyopaque) callconv(.c) void {
+                model_weights.destroyRegion(@ptrCast(@alignCast(raw.?)));
+            }
+        }.release) catch |err| {
+            model_weights.destroyRegion(region);
+            return err;
+        };
+        defer core.release(src);
+        const copy = try @import("tensor/ops.zig").contiguousCopy(src);
+        core.release(copy);
+    }
+    try testing.expect(core.mappedTotal() > before);
+    try testing.expect(core.poolFree() > 0);
+    flushEviction(true);
+    try testing.expectEqual(before, core.mappedTotal());
+    try testing.expectEqual(@as(u64, 0), core.poolFree());
+    try testing.expectEqual(@as(u8, 73), live.store.ptr[0]);
 }

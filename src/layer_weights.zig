@@ -1201,13 +1201,32 @@ pub fn loadSwitchMlpBankIndexed(weights: *const Weights, buf: *[256]u8, prefix: 
         var ragged: ?sushi_exl3.Ragged = null;
         if (plan.grouped.?) {
             // A Cooler load's storage is owned regions, never an op's result in the engine's pool.
-            ragged = if (mlx.engine.isStream(s))
-                try @import("owned_weights.zig").raggedOwned(s, groups[0..plan.count], config.expert_tile_order, null)
+            const cooler = mlx.engine.isStream(s);
+            const Sources = @TypeOf(matched_ptrs);
+            const Drop = struct {
+                fn group(ctx: ?*anyopaque, g: usize) void {
+                    const sources: *Sources = @ptrCast(@alignCast(ctx.?));
+                    for (sources[g]) |proj| for (proj) |ptr| {
+                        const value = ptr orelse continue;
+                        _ = mlx.mlx_array_free(value.*);
+                        // Keep the map valid through partial failure and later view installation.
+                        value.* = .{ .ctx = null };
+                    };
+                }
+            };
+            ragged = if (cooler)
+                try @import("owned_weights.zig").raggedOwned(s, groups[0..plan.count], config.expert_tile_order, .{
+                    .ctx = &matched_ptrs,
+                    .run = Drop.group,
+                })
             else
                 try sushi_exl3.Ragged.init(s, groups[0..plan.count]);
             errdefer ragged.?.deinit();
-            // The pack's group tensors become views of the ragged storage, so the loaded originals
-            // are freed once it is evaluated and the layer's bytes stay resident once.
+            if (cooler and layer % 4 == 3) {
+                @import("metal.zig").commitResident();
+                model_weights.scheduleAsyncPin();
+            }
+            // Preserve each key as a view of its group in the combined bank.
             for (0..plan.count) |g_idx| {
                 const bank = ragged.?.views[g_idx];
                 const projs = [3]@TypeOf(bank.gate){ bank.gate, bank.up, bank.down };
@@ -2926,4 +2945,90 @@ test "L7 differential parity: Exl3LayerIndex + loadSwitchMlpBankIndexed matches 
         loadSwitchMlpBank(&w_ref, &buf, "model", 1, true, &cfg, s),
         loadSwitchMlpBankIndexed(&w_idx, &buf, "model", 1, true, &cfg, s, &exl3_idx),
     );
+}
+
+test "Cooler indexed switch bank drops each copied group and pins the fourth layer" {
+    try mlx.requireGpu();
+    const metal = @import("metal.zig");
+    const pin = @import("wired_pin.zig");
+    const enabled = mlx.engine.enabled;
+    defer test_support.restoreEngine(enabled);
+    mlx.engine.enabled = true;
+    const own = mlx.engine.own_weights;
+    mlx.engine.own_weights = true;
+    defer mlx.engine.own_weights = own;
+    const stream = mlx.engine.stream();
+    const scope = mlx.engine.enter(stream);
+    defer scope.end();
+    defer mlx.engine.close();
+    const Pins = struct {
+        var caller: std.Thread.Id = undefined;
+        var async_calls: usize = 0;
+        fn lock(_: [*]const u8, _: usize) i32 {
+            if (std.Thread.getCurrentId() != caller) async_calls += 1;
+            return 0;
+        }
+        fn unlock(_: [*]const u8, _: usize) void {}
+    };
+    model_weights.joinAndPinPending();
+    Pins.caller = std.Thread.getCurrentId();
+    Pins.async_calls = 0;
+    const mode = pin.getMode();
+    pin.setMode(.auto);
+    defer pin.setMode(mode);
+    pin.setHooksForTest(Pins.lock, Pins.unlock);
+    defer pin.setHooksForTest(null, null);
+    const baseline = model_weights.ownedRegionCount();
+    var cfg = exl3SwitchBankConfig(.{ .n = 64 });
+    cfg.num_experts_per_tok = 1;
+    var buf: [256]u8 = undefined;
+    for ([_]bool{ true, false }) |fail_second| {
+        var weights = Weights.init(testing.allocator);
+        defer weights.deinit();
+        for (0..2) |g| {
+            for ([_][]const u8{ "gate_proj", "up_proj", "down_proj" }) |proj| {
+                for ([_][]const u8{ "trellis", "suh", "svh" }, 0..) |part, i| {
+                    const key = try std.fmt.allocPrint(testing.allocator, "model.layers.3.mlp.switch_mlp.{s}.g{d}.{s}", .{ proj, g, part });
+                    errdefer testing.allocator.free(key);
+                    const shape: []const c_int = if (i == 0) &.{ 2, 8, 8, 64 } else &.{ 2, 128 };
+                    const len: usize = if (i == 0) 16384 else 512;
+                    var region: ?*model_weights.MappedRegion = try model_weights.ownedRegionUnpinned(len);
+                    @memset(region.?.ptr[0..len], @intCast(g + 1));
+                    const arr = try model_weights.wrapOwned(&region, shape, if (i == 0) .uint16 else .float16);
+                    errdefer _ = mlx.mlx_array_free(arr);
+                    try weights.map.put(key, arr);
+                }
+            }
+        }
+        var index = try Exl3LayerIndex.build(testing.allocator, &weights, "model");
+        defer index.deinit();
+        try testing.expectEqual(baseline + 18, model_weights.ownedRegionCount());
+        if (fail_second) {
+            // hostBytes evaluates nine parts per group. Fail on group one's first part.
+            mlx.fault.arm(10);
+            const result = loadSwitchMlpBankIndexed(&weights, &buf, "model", 3, true, &cfg, stream, &index);
+            mlx.fault.disarm();
+            try testing.expectError(error.MlxError, result);
+            try testing.expect(mlx.fault.didFire());
+            try testing.expectEqual(baseline + 9, model_weights.ownedRegionCount());
+            for (index.layerEntries(3)) |ref| {
+                try testing.expectEqual(std.mem.indexOf(u8, ref.suffix, ".g0.") != null, weights.get(ref.key).?.ctx == null);
+            }
+            continue;
+        }
+        try testing.expect(metal.residentDirty());
+        var bank = try loadSwitchMlpBankIndexed(&weights, &buf, "model", 3, true, &cfg, stream, &index);
+        defer bank.ragged.?.deinit();
+        model_weights.joinAndPinPending();
+        try testing.expectEqual(@as(usize, 9), Pins.async_calls);
+        try testing.expect(!metal.residentDirty());
+        try testing.expectEqual(baseline + 9, model_weights.ownedRegionCount());
+        for (index.layerEntries(3)) |ref| {
+            const view = weights.get(ref.key).?;
+            try testing.expect(mlx.engine.isMapped(view));
+            const expected: u8 = if (std.mem.indexOf(u8, ref.suffix, ".g0.") != null) 1 else 2;
+            try testing.expectEqual(expected, mlx.mlx_array_data_uint8(view).?[0]);
+        }
+    }
+    try testing.expectEqual(baseline, model_weights.ownedRegionCount());
 }

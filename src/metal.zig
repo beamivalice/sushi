@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const log = @import("log.zig");
 const timeline = @import("timeline_trace.zig");
 
 pub const id = ?*anyopaque;
@@ -216,6 +217,10 @@ fn noteError(ns_error: id, what: []const u8) void {
             if (reason.len > 0 and !std.mem.eql(u8, reason, desc) and std.mem.indexOf(u8, desc, reason) == null) {
                 w.print("{s}({s})", .{ if (desc.len > 0) " " else "", reason }) catch break;
             }
+            if (std.mem.indexOf(u8, desc, "OutOfMemory") != null or std.mem.indexOf(u8, reason, "OutOfMemory") != null or
+                (std.mem.eql(u8, domain, "MTLCommandBufferErrorDomain") and code == 8) or
+                (std.mem.eql(u8, domain, "MTL4CommandQueueErrorDomain") and code == 3))
+                w.writeAll(" (out of memory)") catch break;
             if (domain.len > 0 and has_code) {
                 w.print("{s}[{s}:{d}]", .{ if (desc.len > 0 or reason.len > 0) " " else "", domain, code }) catch break;
             }
@@ -280,6 +285,25 @@ pub fn rawRegistryId() ?u64 {
 var shared_mu: std.c.pthread_mutex_t = .{};
 var shared_ready = std.atomic.Value(bool).init(false);
 var shared: Device = undefined;
+var gpu_unhealthy = std.atomic.Value(bool).init(false);
+
+// Connection threads never borrow a queue pointer across replacement.
+pub fn healthFault() ?[]const u8 {
+    if (isMetal4Stalled() or gpu_unhealthy.load(.acquire)) return "metal_queue_stalled";
+    return null;
+}
+
+pub fn isMetal4Stalled() bool {
+    if (!deviceInitialized()) return false;
+    _ = std.c.pthread_mutex_lock(&shared_mu);
+    defer _ = std.c.pthread_mutex_unlock(&shared_mu);
+    const state = shared.m4 orelse return false;
+    return state.stalled_val.load(.acquire) != 0;
+}
+
+pub fn recoverStalledQueue() void {
+    if (isMetal4Stalled()) _ = shared.recoverAfterStall();
+}
 
 /// True once Cooler's `device()` (command queue + residency sets) has been initialized.
 pub fn deviceInitialized() bool {
@@ -507,7 +531,10 @@ pub fn metal4ErrorFeedbackEnabled() bool {
 
 /// True when Cooler's initialized `device()` is running on the Metal 4 (`MTL4*`) backend.
 pub fn isMetal4Active() bool {
-    return shared_ready.load(.acquire) and shared.m4 != null;
+    if (!deviceInitialized()) return false;
+    _ = std.c.pthread_mutex_lock(&shared_mu);
+    defer _ = std.c.pthread_mutex_unlock(&shared_mu);
+    return shared.m4 != null;
 }
 
 inline fn alignParamLen(len: usize) usize {
@@ -539,8 +566,9 @@ const FeedbackBox = struct {
     end_s: f64 = 0,
     had_error: bool = false,
     err_len: usize = 0,
-    err_buf: [512]u8 = undefined,
+    err_buf: [2048]u8 = undefined,
     state: ?*M4State = null,
+    ev_val: u64 = 0,
 
     fn retain(self: *FeedbackBox) void {
         _ = self.refs.fetchAdd(1, .monotonic);
@@ -580,6 +608,15 @@ const FeedbackBox = struct {
         self.ready.store(true, .release);
         _ = std.c.pthread_cond_broadcast(&self.cond);
         _ = std.c.pthread_mutex_unlock(&self.mu);
+    }
+
+    fn recordError(self: *FeedbackBox, err_obj: id) void {
+        self.had_error = true;
+        // Recovery can outlive the timing handle. Preserve a late error on its queue.
+        if (self.state) |state| state.noteFeedbackDone(self.ev_val, true);
+        noteError(err_obj, "the Metal 4 command buffer failed");
+        self.err_len = lastError().len;
+        @memcpy(self.err_buf[0..self.err_len], lastError());
     }
 
     fn errSlice(self: *const FeedbackBox) []const u8 {
@@ -628,15 +665,7 @@ fn feedbackBlockInvoke(blk: *const FeedbackBlock, fb: id) callconv(.c) void {
             defer objc_autoreleasePoolPop(pool);
             box.start_s = send(f64, f, "GPUStartTime", .{});
             box.end_s = send(f64, f, "GPUEndTime", .{});
-            if (send(id, f, "error", .{})) |err_obj| {
-                box.had_error = true;
-                if (verifyObjcMethod(err_obj, sel("localizedDescription"), "@@:", false)) {
-                    const desc = nsStringText(send(id, err_obj, "localizedDescription", .{}));
-                    const n = @min(desc.len, box.err_buf.len);
-                    @memcpy(box.err_buf[0..n], desc[0..n]);
-                    box.err_len = n;
-                }
-            }
+            if (send(id, f, "error", .{})) |err_obj| box.recordError(err_obj);
         }
     }
     box.signalReady();
@@ -649,7 +678,7 @@ const feedback_block_descriptor: BlockDescriptor = .{
     .signature = "v16@?0@8",
 };
 
-/// Zero-heap error-only commit feedback block used on untimed Metal 4 commits.
+/// Error-only commit feedback block used on untimed Metal 4 commits.
 /// Happy path checks `fb.error` and records `(ev_val << 1) | had_error` in `M4State.fb_ring` without locking
 /// or allocating, so `Committed.failed()` / `Committed.wait()` catches GPU faults without racing `done_event`,
 /// misattributing out-of-order completions, or poisoning unrelated passes.
@@ -679,17 +708,13 @@ fn errorBlockDispose(src_raw: *const anyopaque) callconv(.c) void {
 fn errorBlockInvoke(blk: *const ErrorFeedbackBlock, fb: id) callconv(.c) void {
     var had_error = false;
     if (fb) |f| {
+        const pool = objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
         if (verifyCommitFeedbackAbi(f)) {
             if (send(id, f, "error", .{})) |err_obj| {
                 had_error = true;
-                const pool = objc_autoreleasePoolPush();
-                defer objc_autoreleasePoolPop(pool);
-                if (verifyObjcMethod(err_obj, sel("localizedDescription"), "@@:", false)) {
-                    const desc = nsStringText(send(id, err_obj, "localizedDescription", .{}));
-                    blk.state.recordErrorSlice(if (desc.len > 0) desc else "the Metal 4 command buffer failed");
-                } else {
-                    blk.state.recordErrorSlice("the Metal 4 command buffer failed");
-                }
+                noteError(err_obj, "the Metal 4 command buffer failed");
+                blk.state.recordErrorSlice(blk.ev_val, lastError());
             }
         }
     }
@@ -776,6 +801,7 @@ const M4Slot = struct {
     serial_dispatched: bool = false,
     ev_val: u64 = 0,
     timed_out: bool = false,
+    checked_out: bool = false,
     has_err_fb: bool = false,
     failed_latched: bool = false,
     fb: ?*FeedbackBox = null,
@@ -969,8 +995,9 @@ const M4State = struct {
     stalled_val: std.atomic.Value(u64) = .init(0),
     /// In-flight feedback blocks holding a pointer to this `M4State` (drained in `deinit`).
     in_flight_fb: std.atomic.Value(u32) = .init(0),
-    err_len: usize = 0,
-    err_buf: [512]u8 = undefined,
+    // Error text follows the same event as the feedback bit. A later
+    // cancellation must not replace the original out-of-memory diagnosis.
+    errors: [fb_ring_len]?[]u8 = @splat(null),
     touch_alloc: id,
     touch_cb: id,
     touch_ev_val: u64 = 0,
@@ -982,9 +1009,47 @@ const M4State = struct {
     cal_last_ns: u64 = 0,
     free_slots: ?*M4Slot = null,
     all_slots: std.ArrayList(*M4Slot) = .empty,
+    next_retired: ?*M4State = null,
+    quarantined: ?*M4Slot = null,
 
     const fb_ring_len: usize = 1024;
     const fb_ring_mask: usize = fb_ring_len - 1;
+
+    fn commitWithErrorFeedback(self: *M4State, cmd: id, ev_val: u64) void {
+        var raw_cb = cmd;
+        const co = send(id, send(id, objc_getClass("MTL4CommitOptions"), "alloc", .{}), "init", .{});
+        var blk: ErrorFeedbackBlock = .{
+            .isa = @ptrCast(&_NSConcreteStackBlock),
+            .flags = block_has_copy_dispose | block_has_signature,
+            .invoke = &errorBlockInvoke,
+            .descriptor = &error_block_descriptor,
+            .state = self,
+            .ev_val = ev_val,
+        };
+        send(void, co, "addFeedbackHandler:", .{@as(id, @ptrCast(&blk))});
+        send(void, self.queue, "commit:count:options:", .{ @as(*const id, &raw_cb), @as(usize, 1), co });
+        send(void, co, "release", .{});
+    }
+
+    fn waitEvent(self: *M4State, ev: u64, box: ?*FeedbackBox, timeout_ms: u64) bool {
+        return self.waitEventInner(ev, box, timeout_ms, false);
+    }
+
+    fn waitEventInner(self: *M4State, ev: u64, box: ?*FeedbackBox, timeout_ms: u64, probe: bool) bool {
+        if (self.done_event.signaledValue() >= ev) return true;
+        var remaining = timeout_ms;
+        while (remaining != 0 and (probe or !self.isStalled(ev))) {
+            if (box) |fb| {
+                if (fb.ready.load(.acquire) and fb.had_error) break;
+            } else if (self.feedbackHadError(ev)) break;
+            const slice: u64 = @min(remaining, 250);
+            if (self.done_event.waitUntilSignaledValue(ev, slice)) return true;
+            remaining -= slice;
+        }
+        if (self.done_event.signaledValue() >= ev) return true;
+        self.noteStalled(ev);
+        return false;
+    }
 
     fn noteStalled(self: *M4State, ev_val: u64) void {
         if (ev_val == 0) return;
@@ -996,12 +1061,13 @@ const M4State = struct {
 
     fn isStalled(self: *M4State, ev_val: u64) bool {
         const s = self.stalled_val.load(.acquire);
-        if (s == 0 or ev_val < s) return false;
-        if (self.done_event.signaledValue() >= s) {
-            _ = self.stalled_val.cmpxchgStrong(s, 0, .acq_rel, .monotonic);
-            return false;
-        }
-        return true;
+        return s != 0 and ev_val >= s;
+    }
+
+    fn lastSubmitted(self: *M4State) u64 {
+        _ = std.c.pthread_mutex_lock(&self.commit_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.commit_mu);
+        return self.ev_val;
     }
 
     fn noteFeedbackDone(self: *M4State, ev_val: u64, had_error: bool) void {
@@ -1057,19 +1123,21 @@ const M4State = struct {
         return slot_atom.load(.seq_cst);
     }
 
-    fn recordErrorSlice(self: *M4State, msg: []const u8) void {
+    fn recordErrorSlice(self: *M4State, ev: u64, msg: []const u8) void {
         _ = std.c.pthread_mutex_lock(&self.err_mu);
         defer _ = std.c.pthread_mutex_unlock(&self.err_mu);
-        const n = @min(msg.len, self.err_buf.len);
-        @memcpy(self.err_buf[0..n], msg[0..n]);
-        self.err_len = n;
+        const idx = ev & fb_ring_mask;
+        if (self.fb_ring[idx].load(.acquire) >> 1 > ev) return;
+        const allocator = std.heap.c_allocator;
+        if (self.errors[idx]) |prior| allocator.free(prior);
+        self.errors[idx] = allocator.dupe(u8, msg) catch null;
     }
 
-    fn noteLastError(self: *M4State) void {
+    fn noteLastError(self: *M4State, ev: u64) void {
         _ = std.c.pthread_mutex_lock(&self.err_mu);
         defer _ = std.c.pthread_mutex_unlock(&self.err_mu);
-        const msg = if (self.err_len > 0) self.err_buf[0..self.err_len] else "the Metal 4 command buffer failed";
-        noteError(null, msg);
+        const text: []const u8 = if (self.errors[ev & fb_ring_mask]) |msg| msg else "the Metal 4 command buffer failed";
+        noteError(null, text);
     }
 
     fn feedbackHadError(self: *M4State, ev_val: u64) bool {
@@ -1139,6 +1207,7 @@ const M4State = struct {
     }
 
     fn acquireSlot(self: *M4State) *M4Slot {
+        self.reclaimSignaled();
         const slot: *M4Slot = blk: {
             _ = std.c.pthread_mutex_lock(&self.slot_mu);
             defer _ = std.c.pthread_mutex_unlock(&self.slot_mu);
@@ -1153,6 +1222,7 @@ const M4State = struct {
         };
         send(void, slot.allocator, "reset", .{});
         send(void, slot.cmd, "beginCommandBufferWithAllocator:", .{slot.allocator});
+        slot.checked_out = true;
         slot.param_used = 0;
         slot.wait_event_n = 0;
         slot.cur_pipe = null;
@@ -1189,13 +1259,16 @@ const M4State = struct {
     }
 
     fn recycleSlot(self: *M4State, slot: *M4Slot) void {
+        slot.checked_out = false;
+        if (slot.timed_out and self.done_event.signaledValue() < slot.ev_val) {
+            slot.next_free = self.quarantined;
+            self.quarantined = slot;
+            return;
+        }
         if (slot.fb) |box| {
             box.release();
             slot.fb = null;
         }
-        // If this slot timed out on GPU, do NOT clear external residency, free stale staging buffers,
-        // or return its allocator to the free pool while the GPU may still be referencing them.
-        if (slot.timed_out) return;
         slot.clearExternalResidency();
         slot.freeStaleBuffers();
         _ = std.c.pthread_mutex_lock(&self.slot_mu);
@@ -1204,21 +1277,52 @@ const M4State = struct {
         self.free_slots = slot;
     }
 
+    fn reclaimSignaled(self: *M4State) void {
+        if (self.quarantined == null) return;
+        const done = self.done_event.signaledValue();
+        var link = &self.quarantined;
+        while (link.*) |slot| {
+            if (slot.ev_val <= done) {
+                link.* = slot.next_free;
+                slot.timed_out = false;
+                self.recycleSlot(slot);
+            } else link = &slot.next_free;
+        }
+    }
+
+    // A late timing read or an open encoder may still own a slot even after
+    // the last ObjC block has been disposed. A timeout alone proves neither
+    // GPU completion nor cancellation.
+    fn canDestroy(self: *M4State) bool {
+        if (self.in_flight_fb.load(.acquire) != 0) return false;
+        const done = self.done_event.signaledValue();
+        if (self.touch_ev_val > done and
+            self.fb_ring[self.touch_ev_val & fb_ring_mask].load(.acquire) >> 1 != self.touch_ev_val) return false;
+        for (self.all_slots.items) |slot| {
+            if (slot.checked_out) return false;
+            if (slot.ev_val <= done) continue;
+            if (slot.fb) |box| {
+                if (!box.ready.load(.acquire)) return false;
+            } else if (self.fb_ring[slot.ev_val & fb_ring_mask].load(.acquire) >> 1 != slot.ev_val) return false;
+        }
+        return true;
+    }
+
     fn deinit(self: *M4State) void {
-        // Wait for all submitted work and any in-flight feedback callbacks before tearing down state.
-        _ = std.c.pthread_mutex_lock(&self.commit_mu);
-        const pending = self.ev_val;
-        _ = std.c.pthread_mutex_unlock(&self.commit_mu);
-        if (pending > 0 and self.done_event.signaledValue() < pending and !self.isStalled(pending)) {
-            _ = self.done_event.waitUntilSignaledValue(pending, m4_wait_timeout_ms);
-        }
-        const nap: std.c.timespec = .{ .sec = 0, .nsec = 50 * std.time.ns_per_us };
-        var tries: usize = 0;
-        while (self.in_flight_fb.load(.acquire) != 0 and tries < 4000) : (tries += 1) {
-            _ = std.c.nanosleep(&nap, null);
-        }
+        self.retireState();
+    }
+
+    // Retire with residency intact. Only destroy releases the queue and its sets.
+    fn retireState(self: *M4State) void {
+        self.next_retired = retired_states;
+        retired_states = self;
+        reapRetired();
+    }
+
+    fn destroy(self: *M4State) void {
         for (self.all_slots.items) |slot| slot.destroy();
         self.all_slots.deinit(std.heap.c_allocator);
+        for (self.errors) |msg| if (msg) |bytes| std.heap.c_allocator.free(bytes);
         commitSets();
         send(void, self.touch_cb, "release", .{});
         send(void, self.touch_alloc, "release", .{});
@@ -1226,9 +1330,28 @@ const M4State = struct {
         send(void, self.queue, "release", .{});
         _ = std.c.pthread_cond_destroy(&self.fb_cond);
         _ = std.c.pthread_mutex_destroy(&self.fb_mu);
+        _ = std.c.pthread_mutex_destroy(&self.err_mu);
+        _ = std.c.pthread_mutex_destroy(&self.touch_mu);
+        _ = std.c.pthread_mutex_destroy(&self.commit_mu);
+        _ = std.c.pthread_mutex_destroy(&self.slot_mu);
+        _ = std.c.pthread_mutex_destroy(&self.res_mu);
         std.heap.c_allocator.destroy(self);
     }
 };
+
+// Only the inference thread mutates residency or destroys retired queues.
+// Block disposal just drops its reference, even if the driver calls it much later.
+var retired_states: ?*M4State = null;
+
+fn reapRetired() void {
+    var link = &retired_states;
+    while (link.*) |state| {
+        if (state.canDestroy()) {
+            link.* = state.next_retired;
+            state.destroy();
+        } else link = &state.next_retired;
+    }
+}
 
 /// Probes Metal 4 (`MTL4*`) availability strictly at runtime via `supportsFamily:MTLGPUFamilyMetal4` and
 /// verified ObjC classes/method type encodings. `MTLGPUFamilyMetal4` (`5002`) is supported on Apple Silicon
@@ -1419,6 +1542,13 @@ pub const Device = struct {
     queue: id,
     has_unretained: bool = false,
     m4: ?*M4State = null,
+
+    // Inference thread only. Check before opening a pass or acquiring a slot.
+    pub fn unavailable(dev: *const Device) bool {
+        if (gpu_unhealthy.load(.acquire)) return true;
+        const state = dev.m4 orelse return false;
+        return state.stalled_val.load(.acquire) != 0;
+    }
 
     pub fn metal4Active(dev: *const Device) bool {
         return dev.m4 != null;
@@ -1648,60 +1778,167 @@ pub const Device = struct {
         return .{ .raw = raw, .gpu_addr = gpu_addr, .set = dev.keepResident(raw, .mapped) };
     }
 
-    /// A pass that writes four bytes of scratch, so the driver sees our queue in use: a queue left idle loses the
-    /// residency of the sets attached to it within half a minute. Not waited on.
+    fn attachSets(dev: *const Device) void {
+        const queue = if (dev.m4) |state| state.queue else dev.queue;
+        for (sets[0..n_sets]) |set| send(void, queue, "addResidencySet:", .{set.raw});
+        commitSets();
+    }
+
+    fn canary(dev: *const Device) bool {
+        return dev.submitTouch(true, 2000, true);
+    }
+
+    // Inference thread only. The failing request still receives the original
+    // NSError, even when the replacement queue or its scratch allocation fails.
+    pub fn recoverAfterStall(dev: *Device) bool {
+        return dev.recoverWithCanary(canary);
+    }
+
+    fn recoverWithCanary(dev: *Device, comptime check: fn (*const Device) bool) bool {
+        if (gpu_unhealthy.load(.acquire)) return false;
+        const old = dev.m4 orelse return true;
+        const stalled = old.stalled_val.load(.acquire);
+        if (stalled == 0) return true;
+        const saved_len = error_len;
+        var saved: [2048]u8 = undefined;
+        @memcpy(saved[0..saved_len], lastError());
+        defer setError(saved[0..saved_len]);
+
+        // Keep the stall visible throughout the probes. A late signal for
+        // the first timeout says nothing about subsequent submissions.
+        if (old.done_event.signaledValue() >= old.lastSubmitted()) {
+            old.reclaimSignaled();
+            if (old.quarantined == null and !old.feedbackHadError(stalled) and check(dev) and
+                !old.feedbackHadError(stalled) and old.stalled_val.cmpxchgStrong(stalled, 0, .acq_rel, .acquire) == null)
+                return true;
+        }
+
+        // Share sets across generations until the old queue is safe to release.
+        var candidate: Device = .{ .raw = dev.raw, .queue = null, .m4 = probeMetal4(dev.raw) };
+        if (candidate.m4) |fresh| {
+            candidate.attachSets();
+            if (!check(&candidate)) {
+                fresh.retireState();
+                candidate.m4 = null;
+            }
+        }
+        if (candidate.m4 == null) {
+            candidate.queue = send(id, dev.raw, "newCommandQueueWithMaxCommandBufferCount:", .{@as(usize, 256)});
+            if (candidate.queue) |queue| {
+                candidate.has_unretained = verifyObjcMethod(queue, sel("commandBufferWithUnretainedReferences"), "@@:", false);
+                candidate.attachSets();
+                if (!check(&candidate)) {
+                    send(void, queue, "release", .{});
+                    candidate.queue = null;
+                    candidate.has_unretained = false;
+                }
+            }
+            if (candidate.queue == null) gpu_unhealthy.store(true, .release);
+        }
+        _ = std.c.pthread_mutex_lock(&shared_mu);
+        dev.m4 = candidate.m4;
+        dev.queue = candidate.queue;
+        dev.has_unretained = candidate.has_unretained;
+        _ = std.c.pthread_mutex_unlock(&shared_mu);
+        old.retireState();
+        if (gpu_unhealthy.load(.acquire)) {
+            log.err("[metal] queue recovery failed on both Metal 4 and Metal 3\n", .{});
+            return false;
+        }
+        if (dev.m4 != null) {
+            log.info("[metal] recovered Metal 4 command queue after timeout/fault\n", .{});
+        } else {
+            log.warn("[metal] recovered with Metal 3 after Metal 4 timeout/fault\n", .{});
+        }
+        return true;
+    }
+
+    /// Keep the attached sets resident during idle periods.
     pub fn touch(dev: *const Device) void {
-        dev.touchInner(false);
+        if (!dev.touchInner(false, m4_wait_timeout_ms) and isMetal4Stalled()) recoverStalledQueue();
     }
 
-    /// Like `touch`, and waits for the empty blit pass to finish so every committed residency set is wired before
-    /// returning (prevents VM wire contention with subsequent background page-cache warms or first-request latency).
     pub fn touchSync(dev: *const Device) void {
-        dev.touchInner(true);
+        if (!dev.touchInner(true, m4_wait_timeout_ms) and isMetal4Stalled()) recoverStalledQueue();
     }
 
-    fn touchInner(dev: *const Device, wait: bool) void {
+    pub fn touchAfterEviction(dev: *const Device) void {
+        if (!dev.canary()) recoverStalledQueue();
+    }
+
+    fn touchInner(dev: *const Device, wait: bool, timeout_ms: u64) bool {
+        return dev.submitTouch(wait, timeout_ms, false);
+    }
+
+    fn submitTouch(dev: *const Device, wait: bool, timeout_ms: u64, probe: bool) bool {
+        if (gpu_unhealthy.load(.acquire)) return false;
+        if (retired_states != null) reapRetired();
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
-        if (touch_scratch == null) touch_scratch = dev.alloc(4) catch return;
+        if (touch_scratch == null) touch_scratch = dev.alloc(4) catch return false;
         const Range = extern struct { location: usize, length: usize };
         if (dev.m4) |m4| {
             _ = std.c.pthread_mutex_lock(&m4.touch_mu);
             defer _ = std.c.pthread_mutex_unlock(&m4.touch_mu);
-            if (m4.touch_ev_val > 0 and m4.done_event.signaledValue() < m4.touch_ev_val) {
-                if (m4.isStalled(m4.touch_ev_val)) return;
-                if (!m4.done_event.waitUntilSignaledValue(m4.touch_ev_val, m4_wait_timeout_ms)) {
-                    m4.noteStalled(m4.touch_ev_val);
-                    return;
+            if (!probe and m4.stalled_val.load(.acquire) != 0) return false;
+            const prior = m4.touch_ev_val;
+            if (prior != 0) {
+                if (!m4.waitEvent(prior, null, timeout_ms)) return false;
+                // An asynchronous warm tick checks its feedback on the next tick.
+                const prior_feedback = m4.waitFeedback(prior, 100 * std.time.ns_per_ms);
+                // A newer entry means the ring has already wrapped.
+                if (prior_feedback >> 1 <= prior and prior_feedback != prior << 1) {
+                    m4.noteStalled(prior);
+                    return false;
                 }
             }
             send(void, m4.touch_alloc, "reset", .{});
             send(void, m4.touch_cb, "beginCommandBufferWithAllocator:", .{m4.touch_alloc});
-            const enc = send(id, m4.touch_cb, "computeCommandEncoder", .{});
+            const enc = send(id, m4.touch_cb, "computeCommandEncoder", .{}) orelse {
+                send(void, m4.touch_cb, "endCommandBuffer", .{});
+                m4.noteStalled(@max(m4.lastSubmitted(), 1));
+                return false;
+            };
             send(void, enc, "fillBuffer:range:value:", .{ touch_scratch.?.raw, Range{ .location = 0, .length = 4 }, @as(u8, 0) });
             send(void, enc, "endEncoding", .{});
             send(void, m4.touch_cb, "endCommandBuffer", .{});
             commitSets();
             _ = std.c.pthread_mutex_lock(&m4.commit_mu);
-            var raw_cb: id = m4.touch_cb;
-            send(void, m4.queue, "commit:count:", .{ @as(*const id, &raw_cb), @as(usize, 1) });
+            if (!probe and m4.stalled_val.load(.acquire) != 0) {
+                _ = std.c.pthread_mutex_unlock(&m4.commit_mu);
+                return false;
+            }
             m4.ev_val += 1;
             const ev = m4.ev_val;
+            m4.commitWithErrorFeedback(m4.touch_cb, ev);
             send(void, m4.queue, "signalEvent:value:", .{ m4.done_event.raw, ev });
             m4.touch_ev_val = ev;
             _ = std.c.pthread_mutex_unlock(&m4.commit_mu);
-            if (wait) _ = m4.done_event.waitUntilSignaledValue(ev, m4_wait_timeout_ms);
             _ = @atomicRmw(u64, &touches, .Add, 1, .release);
-            return;
+            if (!wait) return true;
+            // Only recovery may submit past the still-visible stall watermark.
+            if (!m4.waitEventInner(ev, null, timeout_ms, probe)) return false;
+            const feedback = m4.waitFeedback(ev, 100 * std.time.ns_per_ms);
+            if (feedback == ev << 1) return true;
+            m4.noteStalled(ev);
+            return false;
         }
-        const cmd = dev.newM3CommandBuffer();
-        const blit = send(id, cmd, "blitCommandEncoder", .{});
+        const cmd = dev.newM3CommandBuffer() orelse return false;
+        const blit = send(id, cmd, "blitCommandEncoder", .{}) orelse return false;
         send(void, blit, "fillBuffer:range:value:", .{ touch_scratch.?.raw, Range{ .location = 0, .length = 4 }, @as(u8, 0) });
         send(void, blit, "endEncoding", .{});
         commitSets();
         send(void, cmd, "commit", .{});
-        if (wait) send(void, cmd, "waitUntilCompleted", .{});
         _ = @atomicRmw(u64, &touches, .Add, 1, .release);
+        if (!wait) return true;
+        const deadline = timeline.nowNs() + timeout_ms * std.time.ns_per_ms;
+        while (timeline.nowNs() < deadline) {
+            const status = send(usize, cmd, "status", .{});
+            if (status >= 4) return status == 4;
+            const nap: std.c.timespec = .{ .sec = 0, .nsec = std.time.ns_per_ms };
+            _ = std.c.nanosleep(&nap, null);
+        }
+        return false;
     }
 
     pub fn fence(dev: *const Device) Error!Fence {
@@ -1725,6 +1962,8 @@ pub const Device = struct {
     /// A command buffer with one compute encoder whose dispatches run in the order they are encoded.
     pub fn begin(dev: *const Device) Pass {
         const pool = objc_autoreleasePoolPush();
+        if (retired_states != null) reapRetired();
+        if (dev.unavailable()) return .{ .pool = pool, .cmd = null, .encoder = null };
         if (dev.m4) |m4| {
             const slot = m4.acquireSlot();
             slot.serial = true;
@@ -1741,6 +1980,8 @@ pub const Device = struct {
     pub fn beginConcurrent(dev: *const Device, rec: *Recorder) Pass {
         const pool = objc_autoreleasePoolPush();
         rec.clear();
+        if (retired_states != null) reapRetired();
+        if (dev.unavailable()) return .{ .pool = pool, .cmd = null, .encoder = null };
         if (dev.m4) |m4| {
             const slot = m4.acquireSlot();
             return .{ .pool = pool, .cmd = slot.cmd, .encoder = null, .rec = rec, .m4 = slot };
@@ -2343,7 +2584,7 @@ pub const Pass = struct {
             // and never reuse an MTL4CommitOptions across commits (macOS 27.2 drops feedback on commit #2+).
             if (want_timing) {
                 const box = std.heap.c_allocator.create(FeedbackBox) catch @panic("metal: out of memory allocating Metal 4 feedback box");
-                box.* = .{ .state = m4 };
+                box.* = .{ .state = m4, .ev_val = ev_val };
                 const co = send(id, send(id, objc_getClass("MTL4CommitOptions"), "alloc", .{}), "init", .{});
                 var blk: FeedbackBlock = .{
                     .isa = @ptrCast(&_NSConcreteStackBlock),
@@ -2357,19 +2598,8 @@ pub const Pass = struct {
                 send(void, m4.queue, "commit:count:options:", .{ @as(*const id, &raw_cb), @as(usize, 1), co });
                 send(void, co, "release", .{});
             } else if (metal4ErrorFeedbackEnabled()) {
-                const co = send(id, send(id, objc_getClass("MTL4CommitOptions"), "alloc", .{}), "init", .{});
-                var blk: ErrorFeedbackBlock = .{
-                    .isa = @ptrCast(&_NSConcreteStackBlock),
-                    .flags = block_has_copy_dispose | block_has_signature,
-                    .invoke = &errorBlockInvoke,
-                    .descriptor = &error_block_descriptor,
-                    .state = m4,
-                    .ev_val = ev_val,
-                };
-                send(void, co, "addFeedbackHandler:", .{@as(id, @ptrCast(&blk))});
                 slot.has_err_fb = true;
-                send(void, m4.queue, "commit:count:options:", .{ @as(*const id, &raw_cb), @as(usize, 1), co });
-                send(void, co, "release", .{});
+                m4.commitWithErrorFeedback(raw_cb, ev_val);
             } else {
                 send(void, m4.queue, "commit:count:", .{ @as(*const id, &raw_cb), @as(usize, 1) });
             }
@@ -2395,11 +2625,11 @@ pub const Committed = struct {
     m4: ?*M4Slot = null,
 
     /// Whether this committed pass can report hardware GPU start/end timestamps (`gpuSpan`).
-    /// Always true on Metal 3; true on Metal 4 only when committed with `want_timing = true`
+    /// True for a submitted Metal 3 command; true on Metal 4 only when committed with `want_timing = true`
     /// and the command buffer did not time out.
     pub fn hasTiming(c: Committed) bool {
         if (c.m4) |slot| return slot.fb != null and !slot.timed_out;
-        return true;
+        return c.cmd != null;
     }
 
     /// Non-blocking check whether a profiled Metal 4 feedback handler reported a GPU error.
@@ -2416,42 +2646,28 @@ pub const Committed = struct {
     /// Idempotent and non-destructive across repeated calls on the same `Committed`.
     pub fn failed(c: Committed) bool {
         if (c.m4) |slot| {
-            if (slot.failed_latched) {
-                if (slot.timed_out) {
-                    noteError(null, "the Metal 4 command buffer timed out");
-                } else if (slot.fb) |box| {
-                    noteError(null, box.errSlice());
-                } else {
-                    slot.state.noteLastError();
-                }
-                return true;
-            }
-            if (slot.timed_out) {
-                slot.failed_latched = true;
-                noteError(null, "the Metal 4 command buffer timed out");
-                return true;
-            }
             if (slot.fb) |box| {
-                _ = box.waitReady(100 * std.time.ns_per_ms);
+                if (!slot.timed_out) _ = box.waitReady(100 * std.time.ns_per_ms);
                 if (box.ready.load(.acquire) and box.had_error) {
                     slot.failed_latched = true;
                     noteError(null, box.errSlice());
                     return true;
                 }
-                return false;
-            }
-            if (slot.has_err_fb) {
-                const entry = if (slot.state.done_event.signaledValue() >= slot.ev_val)
-                    slot.state.waitFeedback(slot.ev_val, 100 * std.time.ns_per_ms)
-                else
-                    slot.state.fb_ring[@intCast(slot.ev_val & M4State.fb_ring_mask)].load(.acquire);
-                if ((entry >> 1) == slot.ev_val and (entry & 1) != 0) {
+            } else if (slot.has_err_fb) {
+                if (!slot.timed_out and slot.state.done_event.signaledValue() >= slot.ev_val)
+                    _ = slot.state.waitFeedback(slot.ev_val, 100 * std.time.ns_per_ms);
+                if (slot.failed_latched or slot.state.feedbackHadError(slot.ev_val)) {
                     slot.failed_latched = true;
-                    slot.state.noteLastError();
+                    slot.state.noteLastError(slot.ev_val);
                     return true;
                 }
             }
-            return false;
+            if (slot.timed_out) noteError(null, "the Metal 4 command buffer timed out");
+            return slot.timed_out;
+        }
+        if (c.cmd == null) {
+            setError("metal_queue_stalled");
+            return true;
         }
         const errored = 5;
         if (send(usize, c.cmd, "status", .{}) != errored) return false;
@@ -2466,6 +2682,7 @@ pub const Committed = struct {
         if (c.m4) |slot| {
             return slot.timed_out or slot.state.done_event.signaledValue() >= slot.ev_val;
         }
+        if (c.cmd == null) return true;
         const completed = 4;
         return send(usize, c.cmd, "status", .{}) >= completed;
     }
@@ -2473,16 +2690,7 @@ pub const Committed = struct {
     /// Blocks until the command buffer has run, or failed; the caller still holds it.
     pub fn waitDone(c: Committed) void {
         if (c.m4) |slot| {
-            if (slot.timed_out) return;
-            if (slot.state.done_event.signaledValue() >= slot.ev_val) return;
-            if (slot.state.isStalled(slot.ev_val)) {
-                slot.timed_out = true;
-                return;
-            }
-            if (!slot.state.done_event.waitUntilSignaledValue(slot.ev_val, m4_wait_timeout_ms)) {
-                slot.timed_out = true;
-                slot.state.noteStalled(slot.ev_val);
-            }
+            if (!slot.timed_out) slot.timed_out = !slot.state.waitEvent(slot.ev_val, slot.fb, m4_wait_timeout_ms);
             return;
         }
         send(void, c.cmd, "waitUntilCompleted", .{});
@@ -2603,7 +2811,7 @@ pub const Committed = struct {
     /// Blocks until the GPU has run the command buffer; its failure is this call's error, with Metal's text in
     /// `lastError`.
     pub fn wait(c: Committed) Error!void {
-        if (c.m4 != null) {
+        if (c.m4 != null or c.cmd == null) {
             defer c.release();
             c.waitDone();
             if (c.failed()) return error.MetalCommand;
@@ -3138,14 +3346,14 @@ test "Metal backend honors SUSHI_METAL4, runs multi-commit timing feedback witho
         try t.expect(isolated.isStalled(99));
         isolated.noteStalled(3);
         try t.expect(isolated.isStalled(3));
-        // Once done_event advances past the stalled watermark, the queue recovers instead of staying bricked.
+        // A signal alone must never hide a stall from recovery.
         isolated.done_event.setSignaledValue(5);
-        try t.expect(!isolated.isStalled(99));
-        try t.expectEqual(@as(u64, 0), isolated.stalled_val.load(.acquire));
+        try t.expect(isolated.isStalled(99));
+        try t.expectEqual(@as(u64, 3), isolated.stalled_val.load(.acquire));
 
         // Per-commit `fb_ring` isolation, ring wraparound, and >32 concurrent fault records.
         try t.expect(!isolated.feedbackHadError(1));
-        isolated.recordErrorSlice("simulated MTL4 page fault");
+        isolated.recordErrorSlice(2, "simulated MTL4 page fault");
         isolated.noteFeedbackDone(2, true);
         isolated.noteFeedbackDone(4, true);
         // Recording an error on ev_val=2 must NOT poison ev_val=1 or ev_val=3.
@@ -3197,7 +3405,7 @@ test "Metal backend honors SUSHI_METAL4, runs multi-commit timing feedback witho
         fake_slot.has_err_fb = true;
         fake_slot.ev_val = 9;
         isolated.done_event.setSignaledValue(10);
-        isolated.recordErrorSlice("discardOpenPass error survives to waitUpto");
+        isolated.recordErrorSlice(9, "discardOpenPass error survives to waitUpto");
         isolated.noteFeedbackDone(9, true);
         isolated.noteFeedbackDone(10, false);
         // Simulate releasing a newer commit `c2` (ev=10) before checking `c1` (ev=9): `c1`'s error stays intact.
@@ -3219,7 +3427,7 @@ test "Metal backend honors SUSHI_METAL4, runs multi-commit timing feedback witho
             fn run(self: @This()) void {
                 var req: std.c.timespec = .{ .sec = 0, .nsec = 200 * std.time.ns_per_us };
                 _ = std.c.nanosleep(&req, null);
-                self.st.recordErrorSlice("out-of-order async feedback fault");
+                self.st.recordErrorSlice(12, "out-of-order async feedback fault");
                 self.st.noteFeedbackDone(12, true);
             }
         };
@@ -3424,4 +3632,255 @@ test "metal: Metal 4 MTL4CounterHeap emits per-dispatch timestamps with live fun
     const span0_ns: i64 = @intFromFloat(span[0] * 1e9);
     const diff_abs: i64 = @intCast(@abs(disp_ts_ns - span0_ns));
     try t.expect(diff_abs < 100 * std.time.ns_per_ms);
+}
+
+test "Metal 4 feedback without an event recovers the queue and quarantines late blocks" {
+    const t = std.testing;
+    const live = device() catch return error.SkipZigTest;
+    const old = probeMetal4(live.raw) orelse return error.SkipZigTest;
+    var dev: Device = .{ .raw = live.raw, .queue = null, .m4 = old };
+    dev.attachSets();
+    defer {
+        gpu_unhealthy.store(false, .release);
+        if (dev.m4) |state| state.deinit();
+        if (dev.queue) |q| send(void, q, "release", .{});
+        reapRetired();
+    }
+    const slot = old.acquireSlot();
+    send(void, slot.cmd, "endCommandBuffer", .{});
+    old.ev_val = 1;
+    slot.ev_val = 1;
+    slot.has_err_fb = true;
+    const fault = "Insufficient Memory [IOGPU:8]";
+    old.recordErrorSlice(1, fault);
+    old.recordErrorSlice(2, "cancelled");
+    old.noteFeedbackDone(1, true);
+    const cmd: Committed = .{ .cmd = slot.cmd, .m4 = slot };
+    const start = timeline.nowNs();
+    cmd.waitDone();
+    try t.expect(timeline.nowNs() - start < 2 * std.time.ns_per_s);
+    try t.expect(cmd.failed());
+    try t.expectEqualStrings(fault, lastError());
+    try t.expect(old.isStalled(1));
+    try t.expect(!dev.touchInner(true, 1));
+    try t.expectEqual(@as(u64, 1), old.ev_val);
+    cmd.release();
+
+    // Model a retained ObjC block whose dispose arrives after the canary.
+    var block: ErrorFeedbackBlock = .{
+        .isa = @ptrCast(&_NSConcreteStackBlock),
+        .flags = block_has_copy_dispose | block_has_signature,
+        .invoke = &errorBlockInvoke,
+        .descriptor = &error_block_descriptor,
+        .state = old,
+        .ev_val = 1,
+    };
+    var copy: ErrorFeedbackBlock = undefined;
+    errorBlockCopy(&copy, &block);
+    try t.expect(dev.recoverAfterStall());
+    try t.expect(dev.m4 != null and dev.m4.? != old);
+    try t.expect(dev.m4.?.done_event.raw != old.done_event.raw);
+    try t.expectEqual(@as(usize, 0), dev.m4.?.all_slots.items.len);
+    try t.expectEqual(@as(u32, 1), old.in_flight_fb.load(.acquire));
+    try t.expect(retired_states == old);
+    try t.expectEqualStrings(fault, lastError());
+    errorBlockDispose(&copy);
+    reapRetired();
+    try t.expect(retired_states != old);
+    try dev.begin().commit().wait();
+    try t.expectEqual(@as(usize, 1), dev.m4.?.all_slots.items.len);
+    try t.expect(dev.m4.?.free_slots != null);
+
+    // A timed commit whose NSError arrives without a signal takes the same
+    // fast path. Force the replacement probe to fail, then run a real M3 blit.
+    const state = dev.m4.?;
+    const timed = state.acquireSlot();
+    send(void, timed.cmd, "endCommandBuffer", .{});
+    state.ev_val += 1;
+    timed.ev_val = state.ev_val;
+    const box = try std.heap.c_allocator.create(FeedbackBox);
+    box.* = .{ .state = state, .ev_val = timed.ev_val };
+    timed.fb = box;
+    const pool = objc_autoreleasePoolPush();
+    defer objc_autoreleasePoolPop(pool);
+    const domain = send(id, objc_getClass("NSString"), "stringWithUTF8String:", .{@as([*:0]const u8, "MTLCommandBufferErrorDomain")});
+    box.recordError(send(id, objc_getClass("NSError"), "errorWithDomain:code:userInfo:", .{ domain, @as(isize, 8), @as(id, null) }));
+    box.signalReady();
+    setError("");
+    const timed_cmd: Committed = .{ .cmd = timed.cmd, .m4 = timed };
+    timed_cmd.waitDone();
+    try t.expect(timed_cmd.failed());
+    try t.expect(std.mem.indexOf(u8, lastError(), "out of memory") != null);
+    try t.expect(std.mem.indexOf(u8, lastError(), "[MTLCommandBufferErrorDomain:8]") != null);
+    timed_cmd.release();
+    const domain4 = send(id, objc_getClass("NSString"), "stringWithUTF8String:", .{@as([*:0]const u8, "MTL4CommandQueueErrorDomain")});
+    noteError(send(id, objc_getClass("NSError"), "errorWithDomain:code:userInfo:", .{ domain4, @as(isize, 3), @as(id, null) }), "queue error");
+    try t.expect(std.mem.indexOf(u8, lastError(), "out of memory") != null);
+    try t.expect(std.mem.indexOf(u8, lastError(), "[MTL4CommandQueueErrorDomain:3]") != null);
+    try t.expect(dev.recoverWithCanary(struct {
+        fn onlyM3(candidate: *const Device) bool {
+            return candidate.m4 == null and candidate.canary();
+        }
+    }.onlyM3));
+    try t.expect(dev.m4 == null and dev.queue != null);
+    try t.expect(dev.has_unretained);
+    try dev.begin().commit().wait();
+}
+
+test "Metal 4 failed canaries latch unhealthy and refuse new passes" {
+    const t = std.testing;
+    const live = device() catch return error.SkipZigTest;
+    const old = probeMetal4(live.raw) orelse return error.SkipZigTest;
+    var dev: Device = .{ .raw = live.raw, .queue = null, .m4 = old };
+    dev.attachSets();
+    defer {
+        gpu_unhealthy.store(false, .release);
+        if (dev.m4) |state| state.deinit();
+        if (dev.queue) |q| send(void, q, "release", .{});
+        reapRetired();
+    }
+    if (live.m4) |active| {
+        const previous = active.stalled_val.swap(1, .acq_rel);
+        defer active.stalled_val.store(previous, .release);
+        try t.expectEqualStrings("metal_queue_stalled", healthFault().?);
+    }
+    // A late signal clears a transient timeout without changing generations.
+    old.ev_val = 1;
+    try t.expect(!old.waitEvent(1, null, 0));
+    old.done_event.setSignaledValue(1);
+    try t.expect(dev.recoverAfterStall());
+    try t.expect(dev.m4 == old and old.stalled_val.load(.acquire) == 0);
+    const next = old.lastSubmitted() + 1;
+    old.ev_val = next;
+    try t.expect(!old.waitEvent(next, null, 0));
+    const Probes = struct {
+        var pending: ?*M4State = null;
+        fn fail(candidate: *const Device) bool {
+            if (candidate.m4) |fresh| {
+                // Simulate a canary whose signal and feedback are both outstanding.
+                fresh.ev_val = 1;
+                fresh.touch_ev_val = 1;
+                fresh.noteStalled(1);
+                pending = fresh;
+            }
+            return false;
+        }
+    };
+    defer if (Probes.pending) |fresh| {
+        fresh.done_event.setSignaledValue(1);
+        Probes.pending = null;
+        reapRetired();
+    };
+    try t.expect(!dev.recoverWithCanary(Probes.fail));
+    const pending = Probes.pending orelse return error.MissingCanary;
+    var retired = retired_states;
+    while (retired) |state| : (retired = state.next_retired) {
+        if (state == pending) break;
+    }
+    try t.expect(retired == pending);
+    try t.expect(dev.m4 == null and dev.queue == null and !dev.has_unretained);
+    try t.expectEqualStrings("metal_queue_stalled", healthFault().?);
+    const refused = dev.begin().commit();
+    try t.expect(!refused.hasTiming());
+    try t.expectError(error.MetalCommand, refused.wait());
+}
+
+test "Metal 4 partial progress keeps a later slot quarantined through replacement" {
+    const t = std.testing;
+    const live = device() catch return error.SkipZigTest;
+    const old = probeMetal4(live.raw) orelse return error.SkipZigTest;
+    var dev: Device = .{ .raw = live.raw, .queue = null, .m4 = old };
+    dev.attachSets();
+    defer {
+        gpu_unhealthy.store(false, .release);
+        if (dev.m4) |state| state.deinit();
+        if (dev.queue) |q| send(void, q, "release", .{});
+    }
+    for (1..3) |ev| {
+        const slot = old.acquireSlot();
+        send(void, slot.cmd, "endCommandBuffer", .{});
+        old.ev_val = ev;
+        slot.ev_val = ev;
+        slot.timed_out = true;
+        old.noteStalled(ev);
+        old.recycleSlot(slot);
+    }
+    old.done_event.setSignaledValue(1);
+    defer {
+        old.done_event.setSignaledValue(2);
+        reapRetired();
+    }
+    try t.expect(dev.recoverAfterStall());
+    try t.expect(dev.m4 != old);
+    try t.expectEqual(@as(u64, 1), old.stalled_val.load(.acquire));
+    try t.expectEqual(@as(u64, 2), old.quarantined.?.ev_val);
+    try t.expect(!old.canDestroy());
+}
+
+/// Isolate destructive scheduler recovery tests from the process queue.
+pub const TestQueues = if (builtin.is_test) struct {
+    saved: Device,
+
+    pub fn install() !TestQueues {
+        const live = try device();
+        if (!live.metal4Active()) return error.SkipZigTest;
+        const state = probeMetal4(live.raw) orelse return error.SkipZigTest;
+        const saved = shared;
+        shared = .{ .raw = saved.raw, .queue = null, .m4 = state };
+        shared.attachSets();
+        return .{ .saved = saved };
+    }
+
+    pub fn restore(self: TestQueues) void {
+        const used = shared;
+        shared = self.saved;
+        unhealthy(false);
+        if (used.m4) |state| state.deinit();
+        if (used.queue) |queue| send(void, queue, "release", .{});
+    }
+
+    pub fn unhealthy(value: bool) void {
+        gpu_unhealthy.store(value, .release);
+    }
+
+    pub fn stall() void {
+        const state = shared.m4.?;
+        state.noteStalled(@max(state.lastSubmitted(), 1));
+    }
+
+    pub fn fallback() !void {
+        stall();
+        try std.testing.expect(shared.recoverWithCanary(struct {
+            fn onlyM3(candidate: *const Device) bool {
+                return candidate.m4 == null and candidate.canary();
+            }
+        }.onlyM3));
+        try std.testing.expect(!shared.metal4Active());
+    }
+} else void;
+
+test "Metal 4 idle and synchronous touches recover without hiding feedback errors" {
+    const t = std.testing;
+    const queues = try TestQueues.install();
+    defer queues.restore();
+    const old = shared.m4.?;
+    // A late signal does not override a failed asynchronous touch.
+    old.ev_val = 1;
+    old.touch_ev_val = 1;
+    old.noteFeedbackDone(1, true);
+    old.done_event.setSignaledValue(1);
+    const before = touchesCount();
+    shared.touch();
+    try t.expect(shared.m4 != old and shared.m4 != null);
+    try t.expectEqual(before + 1, touchesCount());
+    try t.expect(healthFault() == null);
+
+    // A signaled timeout with successful feedback needs a probe on the same queue.
+    const recovered = shared.m4.?;
+    TestQueues.stall();
+    try t.expect(healthFault() != null);
+    shared.touchSync();
+    try t.expect(shared.m4 == recovered);
+    try t.expectEqual(before + 2, touchesCount());
+    try t.expect(healthFault() == null);
 }
