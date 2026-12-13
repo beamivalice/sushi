@@ -227,7 +227,7 @@ pub fn Rounds(comptime A: type) type {
         /// A full stage block (or a wider block whose chosen `rows >= default_block + 1`) whose kept rows the context
         /// already holds whole is extended by the context's continuation, as many rows again at most, inside the widest
         /// serial-exact verify. Past the drafter's sliding window (`age > drafterWindow`), a shorter neural prefix
-        /// (`rows >= 3`) also bridges into a blind-zone continuation (up to 6 extra rows, total <= `min(12, cap)`).
+        /// (`rows >= 2`) also bridges into a blind-zone continuation (up to 6 extra rows, total <= `min(12, cap)`).
         /// Adaptive stage rounds of an arch with copy rounds only.
         fn extendStage(self: *Generator, allocator: std.mem.Allocator, ids: []u32, rows: usize, block_len: usize) !usize {
             return extendStageWithRoom(self, allocator, ids, rows, block_len, null);
@@ -239,7 +239,7 @@ pub fn Rounds(comptime A: type) type {
             const window = drafterWindow(self.xfm);
             const full_block_ok = (rows == block_len or rows >= drafter_rows.default_block + 1) and rows > mtp_lookup.NGRAM;
             const blind_possible = if (window) |w|
-                rows >= 3 and (self.mtp_lookup.idx != null or self.prompt_ids_owned.len + self.generated_ids.items.len > w)
+                rows >= 2 and (self.mtp_lookup.idx != null or self.prompt_ids_owned.len + self.generated_ids.items.len > w)
             else
                 false;
             if (!full_block_ok and !blind_possible) return rows;
@@ -2616,7 +2616,7 @@ test "drafter_round: blind-zone assist extends agreeing d1 and replaces uncertai
     try testing.expect(!(try R.blindZoneAssist(&gen, testing.allocator, &ids, &hi_conf, 2, 6, null, false)).assisted);
 }
 
-test "drafter_round: blind-zone bridge extends rows=3 only past drafterWindow and respects caps" {
+test "drafter_round: blind-zone bridge extends rows=2 and rows=3 only past drafterWindow and respects caps" {
     const State = struct {
         var exact_rows: usize = 16;
         var window: ?usize = default_drafter_window;
@@ -2698,6 +2698,12 @@ test "drafter_round: blind-zone bridge extends rows=3 only past drafterWindow an
     const ext3 = try R.extendStage(&gen, testing.allocator, &ids, 3, 6);
     try testing.expectEqual(@as(usize, 9), ext3);
     try testing.expectEqualSlices(u32, &.{ 11, 12, 13, 21, 22, 23, 24, 25, 26 }, ids[0..ext3]);
+
+    // Two committed tokens complete the four-token query for a two-row proposal.
+    try gen.generated_ids.appendSlice(testing.allocator, &.{11});
+    ids[0..2].* = .{ 12, 13 };
+    const ext2 = try R.extendStage(&gen, testing.allocator, &ids, 2, 6);
+    try testing.expectEqualSlices(u32, &.{ 12, 13, 21, 22, 23, 24, 25, 26 }, ids[0..ext2]);
 
     // 2. Blind-zone bridge caps total rows at min(12, cap) even when cap == 16 (rows == 8 -> +4 -> 12).
     ids[0..8].* = .{ 99, 98, 97, 96, 10, 11, 12, 13 };
@@ -3314,5 +3320,13 @@ test "drafter_round: resident drafter-round arches provide non-streamed SoloPoli
             try testing.expect(streamed.draftLimit() != null);
             try testing.expectEqualSlices(f32, &str_tail_before, &streamed.calib_tail.seen);
         }
+    }
+}
+
+test "drafter planner: resident loop priors scale with visits" {
+    const registry = @import("arch/registry.zig");
+    inline for (comptime std.meta.tags(registry.Tag)) |tag| {
+        const D = registry.Mod(tag).drafter;
+        if (@hasDecl(D, "testLoopCostPriors")) try D.testLoopCostPriors();
     }
 }

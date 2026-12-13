@@ -263,6 +263,11 @@ serve up to `SINGLE_VERIFY_ROWS_MAX` (9) rows. `dflash_policy.ladderFor(drafter.
 
 ## Round cost table
 
+- A solo drafter probe adjusts the smoothed plain cost by a factor of ⅛ to 8. A change over 10% corrects
+  the marginal row cost toward its prior if the old baseline biased it in the opposite direction.
+  Streamed fast backoff keeps its own smoothed plain cost across serial and pipelined samples and one-row
+  verifies. A probe can raise that reference, since a warm probe can underprice cold expert reads.
+
 - **Round cost is MEASURED** per model/width/KV bucket from live single-chunk rounds (`round_cost.zig`;
   `SUSHI_MTP_COST_TABLE=0` = prior only); width trials m_lo then m_lo+1 never m_lo−1; the silicon depth row is a
   COLD-START cap.

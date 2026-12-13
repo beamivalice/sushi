@@ -1575,3 +1575,18 @@ test "lookup cursor: an unproven cursor does not steer the round after a copy th
     try testing.expect(warm.locked_cursor);
     try testing.expectEqual(@as(usize, 11), warm.pos);
 }
+
+test "drafter lookup: two proposed rows complete a gram only with enough history and a continuation" {
+    var idx = Index.init(testing.allocator);
+    defer idx.deinit();
+    const tail = [_]u32{ 12, 13 };
+    try testing.expect(idx.matchTail(&tail, 6) == null);
+    for ([_]u32{ 10, 11, 12, 13 }) |id| {
+        try idx.extend(&.{id}, TestLines{});
+        try testing.expect(idx.matchTail(&tail, 6) == null);
+    }
+    try idx.extend(&.{ 10, 11 }, TestLines{});
+    const m = idx.matchTail(&tail, 6) orelse return error.NoMatch;
+    try testing.expectEqual(@as(u32, NGRAM), m.suffix);
+    try testing.expectEqualSlices(u32, &.{ 10, 11 }, m.draft);
+}

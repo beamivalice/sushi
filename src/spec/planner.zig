@@ -331,7 +331,7 @@ pub const SoloPolicy = struct {
         self.observeCalib(p[0..n], verified -| 1, accepted);
         self.cost.observeRound(verified, verify_ms, draft_ms);
         const round_ms: f32 = draft_ms + verify_ms;
-        self.gate.observeRoundWithRef(round_ms, 1 + accepted, self.cost.plain_ms);
+        self.gate.observeRoundWithRef(round_ms, 1 + accepted, self.cost.streamed_backoff_ms orelse self.cost.plain_ms);
     }
 
     pub fn observeGroupedRound(self: *SoloPolicy, conf: []const f32, verified: u32, accepted: u32) void {
@@ -371,16 +371,21 @@ pub const SoloPolicy = struct {
         if (was_probe and self.gate.mode != .probe) self.syncPlainFromProbe();
     }
 
-    /// When a serial probe finishes above a stale `plain_ms` prior (e.g. long context), snap `plain_ms`
-    /// up to the probe mean and clear pre-probe `step_ms` inflation before subsequent verifies price it.
+    /// A stale baseline biases marginal verify cost in the opposite direction.
     fn syncPlainFromProbe(self: *SoloPolicy) void {
         const serial_f64 = self.gate.serial_ms orelse return;
         if (!std.math.isFinite(serial_f64) or serial_f64 <= 0) return;
-        const serial: f32 = @min(@as(f32, @floatCast(serial_f64)), self.cost.plain_ms * 8.0);
-        if (serial > self.cost.plain_ms) {
-            const jumped = serial > self.cost.plain_ms * 1.10;
-            self.cost.plain_ms = serial;
-            if (jumped) self.cost.step_ms = @min(self.cost.step_ms, self.cost.prior);
+        const old = self.cost.plain_ms;
+        const serial = std.math.clamp(@as(f32, @floatCast(serial_f64)), old * 0.125, old * 8.0);
+        if (self.isStreamedCost()) {
+            const ref = self.cost.streamed_backoff_ms orelse old;
+            self.cost.streamed_backoff_ms = std.math.clamp(@as(f32, @floatCast(serial_f64)), ref, ref * 8.0);
+        }
+        self.cost.plain_ms = serial;
+        if (serial > old * 1.10) {
+            self.cost.step_ms = @min(self.cost.step_ms, self.cost.prior);
+        } else if (serial < old * 0.90) {
+            self.cost.step_ms = @max(self.cost.step_ms, self.cost.prior);
         }
     }
 
