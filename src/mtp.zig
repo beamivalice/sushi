@@ -2883,6 +2883,7 @@ test "mtp: MLX coarse build frees arrays cleanly on every fault including final 
         var warm = (try buildRerankCoarse(s, &fx.xfm, 3)) orelse return error.CoarseBuildDeclined;
         warm.deinit();
     }
+    _ = mlx.mlx_synchronize(s);
     _ = mlx.mlx_clear_cache();
     var base_active: usize = 0;
     try testing.expectEqual(@as(c_int, 0), mlx.mlx_get_active_memory(&base_active));
@@ -2904,6 +2905,7 @@ test "mtp: MLX coarse build frees arrays cleanly on every fault including final 
         faults_seen += 1;
     }
     try testing.expect(faults_seen > 0);
+    _ = mlx.mlx_synchronize(s);
     _ = mlx.mlx_clear_cache();
     var after_active: usize = 0;
     try testing.expectEqual(@as(c_int, 0), mlx.mlx_get_active_memory(&after_active));
