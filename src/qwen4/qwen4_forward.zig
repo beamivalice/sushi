@@ -494,7 +494,7 @@ fn verifyRowsJoinedMixed(
     if (trellis and !try qwen4_attn.projectJoinedStack(self, kind, joined, w, &projections)) return null;
     if (kind == .gdn and w.ab != .absent) {
         const ab_opt: ?mlx.mlx_array = switch (w.ab) {
-            .trellis => try self.qmatmulJoinedTrellis(joined, &w.ab),
+            .trellis => try qwen4_attn.projectJoinedTrellis(self, joined, &w.ab),
             .affine => |a| try decodeRowsProjection(self.s, joined, a.w, a.s, a.b, ones[0..total_u]),
             else => null,
         };
@@ -510,7 +510,7 @@ fn verifyRowsJoinedMixed(
     }) |name| {
         if (@field(projections, name).ctx == null) {
             @field(projections, name) = switch (@field(w, name)) {
-                .trellis => try self.qmatmulJoinedTrellis(joined, &@field(w, name)),
+                .trellis => try qwen4_attn.projectJoinedTrellis(self, joined, &@field(w, name)),
                 .affine => |a| (try decodeRowsProjection(self.s, joined, a.w, a.s, a.b, ones[0..total_u])) orelse return null,
                 else => return null,
             };
@@ -577,7 +577,7 @@ fn verifyRowsJoinedMixed(
     const joined_flat = try concatAxis1(self.s, flat[0..inputs.len]);
     defer _ = mlx.mlx_array_free(joined_flat);
     var projected: ?mlx.mlx_array = switch (out.*) {
-        .trellis => try self.qmatmulJoinedTrellis(joined_flat, out),
+        .trellis => try qwen4_attn.projectJoinedTrellis(self, joined_flat, out),
         .affine => |a| try decodeRowsProjection(self.s, joined_flat, a.w, a.s, a.b, ones[0..total_u]),
         else => null,
     };
@@ -884,14 +884,24 @@ pub fn forwardQwen4VerifyRows(
                 .moe => |*weights| weights,
                 else => unreachable,
             };
-            const mlp = try qwen4_moe.moeRowsWithLora(self, inputs[0..initialized], mw, vi.lora);
-            defer {
-                for (mlp) |value| _ = mlx.mlx_array_free(value);
-                self.allocator.free(mlp);
-            }
-            for (rows[0..initialized], mlp, reads[0..initialized]) |*row, value, read| {
-                self.fwd_gen = row.generation;
-                try qwen4_hc.hcWriteOrDefer(self, &row.h, value, read.inj, 1, row.seq, .{ .ctx = null }, &row.pending);
+            // Wide INT8 expert dispatch can change routing on the next loop pass.
+            // Keep whole slots together and leave LoopCD's token offsets unchanged.
+            var first: usize = 0;
+            while (first < initialized) {
+                const end = if (loop_rt != null and cfg.expert_layout == .exl3_k4)
+                    first + qwen4_loop.moeGroupLen(rows[first..initialized], sushi_exl3.kernels.DECODE_ROWS_MAX)
+                else
+                    initialized;
+                const mlp = try qwen4_moe.moeRowsWithLora(self, inputs[first..end], mw, vi.lora);
+                defer {
+                    for (mlp) |value| _ = mlx.mlx_array_free(value);
+                    self.allocator.free(mlp);
+                }
+                for (rows[first..end], mlp, reads[first..end]) |*row, value, read| {
+                    self.fwd_gen = row.generation;
+                    try qwen4_hc.hcWriteOrDefer(self, &row.h, value, read.inj, 1, row.seq, .{ .ctx = null }, &row.pending);
+                }
+                first = end;
             }
             if (loop_rt) |lp| {
                 try loopAfterVisitBatched(self, lp, vi, rows[0..initialized], loop_sts[0..initialized]);
@@ -2177,6 +2187,12 @@ pub fn forwardQwen4PrefillRows(
         self.fwd_gen +%= 1;
         gens[i] = self.fwd_gen;
     }
+    // A joined prefill can outgrow both the shared trellis row kernel and
+    // the routed decode kernel while an individual prompt still fits.
+    const shortest = std.mem.min(c_int, seqs[0..n]);
+    const split_moe = cfg.expert_layout == .exl3_k4 and
+        ((shortest <= sushi_exl3.kernels.DECODE_ROWS_MAX and total > sushi_exl3.kernels.DECODE_ROWS_MAX) or
+            (cfg.trunk_quant != null and shortest <= sushi_exl3.trunk.SHARED_ROWS_MAX and total > sushi_exl3.trunk.SHARED_ROWS_MAX));
     // Check before advancing any row, including callers outside PackedGroup.arrive.
     const verify_max: c_int = @intCast(mtp_mod.MAX_DEPTH + 1);
     const all_fit_small = std.mem.max(c_int, seqs[0..n]) <= verify_max;
@@ -2267,7 +2283,18 @@ pub fn forwardQwen4PrefillRows(
             var pre2 = if (si.hc) try qwen4_hc.hcReadStandin(self, h, 1, total) else try qwen4_hc.hcReadPending(self, &h, &lw.hc_mlp.?, 1, total, &pending);
             defer pre2.deinit();
             const mlp_out = if (si.mlp) try standinRef(pre2.mixed) else switch (lw.mlp) {
-                .moe => |*mw| try qwen4_moe.moeMlpWithLora(self, pre2.mixed, mw, null, null),
+                .moe => |*mw| if (split_moe) blk_moe: {
+                    for (0..n) |i| {
+                        const x = try rowSlice(self.s, pre2.mixed, starts[i], seqs[i]);
+                        defer _ = mlx.mlx_array_free(x);
+                        parts[i] = try qwen4_moe.moeMlpWithLora(self, x, mw, null, null);
+                        made += 1;
+                    }
+                    const joined = try concatAxis1(self.s, parts[0..made]);
+                    for (parts[0..made]) |part| _ = mlx.mlx_array_free(part);
+                    made = 0;
+                    break :blk_moe joined;
+                } else try qwen4_moe.moeMlpWithLora(self, pre2.mixed, mw, null, null),
                 .dense => |*dw| try self.denseMLP(pre2.mixed, dw),
             };
             defer _ = mlx.mlx_array_free(mlp_out);
@@ -2298,7 +2325,37 @@ pub fn forwardQwen4PrefillRows(
             _ = mlx.mlx_array_free(logits);
         };
         var vocab: c_int = 0;
-        if (!all_skip_lm_head) {
+        const logits_cap = if (ex.plans) |p| p.logits_rows else qwen4_plan.dry_logits_cap;
+        var split_head = false;
+        if (!all_skip_lm_head and self.head.linear == .trellis) {
+            const joined_gemm = sushi_exl3.trunk.gemmRows(n, self.wideRows());
+            for (seqs[0..n]) |seq| {
+                const width = if (logits_cap) |cap| (if (seq > cap) 1 else seq) else seq;
+                if (sushi_exl3.trunk.gemmRows(@intCast(width), self.wideRows()) != joined_gemm) {
+                    split_head = true;
+                    break;
+                }
+            }
+        }
+        if (split_head) {
+            // Gathering only the last rows would change the head's activation
+            // precision. Retain just one logit row after each solo-width readout.
+            for (0..n) |i| {
+                const seq = seqs[i];
+                const width = if (logits_cap) |cap| (if (seq > cap) 1 else seq) else seq;
+                const span = try rowSlice(self.s, h, starts[i] + seq - width, width);
+                defer _ = mlx.mlx_array_free(span);
+                var mix = if (si.hc) try qwen4_hc.hcReadStandin(self, span, 1, width) else try qwen4_hc.hcRead(self, span, &self.arch_state.qwen4.mixer.?, 1, width);
+                defer mix.deinit();
+                const lg = try self.lmHeadProject(mix.mixed, false);
+                defer _ = mlx.mlx_array_free(lg);
+                parts[i] = .{};
+                try capturePrefillHiddenLast(self.s, &parts[i], lg, false);
+                made += 1;
+            }
+            logits = try concatAxis1(self.s, parts[0..made]);
+            vocab = mlx.getShape(logits)[2];
+        } else if (!all_skip_lm_head) {
             var last_idx: [MAX_BATCH_ROWS]i32 = undefined;
             for (0..n) |i| last_idx[i] = starts[i] + seqs[i] - 1;
             const idx = blk_idx: {

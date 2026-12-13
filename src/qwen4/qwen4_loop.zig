@@ -2945,3 +2945,24 @@ test "qwen4 LoopCD joins mixed masks through 32 tokens and only all-thinking bey
     try std.testing.expect(joinedCdMask(64, false, 0) == null);
     try std.testing.expectEqual(@as(?u32, 0xFFFFFFFF), joinedCdMask(64, true, 0xFFFFFFFF));
 }
+
+/// Longest prefix of whole slots that fits the expert kernel. An oversized
+/// slot runs alone so the caller always advances.
+pub fn moeGroupLen(rows: anytype, limit: usize) usize {
+    var tokens: usize = 0;
+    for (rows, 0..) |row, i| {
+        tokens += @intCast(row.seq);
+        if (tokens > limit) return @max(i, 1);
+    }
+    return rows.len;
+}
+
+test "qwen4 loop MoE keeps complete verify slots within the decode row limit" {
+    const Row = struct { seq: c_int };
+    const six: [4]Row = @splat(.{ .seq = 6 });
+    const mixed = [_]Row{ .{ .seq = 1 }, .{ .seq = 7 }, .{ .seq = 4 }, .{ .seq = 5 } };
+    try std.testing.expectEqual(@as(usize, 2), moeGroupLen(&six, 16));
+    try std.testing.expectEqual(@as(usize, 3), moeGroupLen(&mixed, 16));
+    try std.testing.expectEqual(@as(usize, 3), moeGroupLen(mixed[1..], 16));
+    try std.testing.expectEqual(@as(usize, 1), moeGroupLen(mixed[1..], 6));
+}

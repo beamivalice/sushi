@@ -1709,6 +1709,15 @@ pub fn qwen4AttnProjectedSubBatched(
     }
 }
 
+/// Loop passes feed these projections back into the router. Keep the dynamic
+/// joined pipeline but use the exact row chunks for unstacked banks too.
+pub fn projectJoinedTrellis(self: *Trunk, x: mlx.mlx_array, lin: *const Linear) !mlx.mlx_array {
+    if (self.arch_state.qwen4.loop) |lp| {
+        if (lp.isActive()) return self.qmatmul(x, lin);
+    }
+    return self.qmatmulJoinedTrellis(x, lin);
+}
+
 /// Keep the stacked inputs to repeated loop passes on the solo BF16 path
 /// without disabling the width-independent pipelines for joined rows.
 pub fn projectJoinedStack(self: *Trunk, comptime kind: VerifyRowsKind, joined: mlx.mlx_array, w: anytype, projections: anytype) !bool {
@@ -1796,7 +1805,7 @@ pub fn verifyRowsJoined(
     if (kind == .gdn) {
         if (w.ab != .absent) {
             const ab_opt: ?mlx.mlx_array = if (w.ab == .trellis)
-                try self.qmatmulJoinedTrellis(joined, &w.ab)
+                try projectJoinedTrellis(self, joined, &w.ab)
             else
                 try projectRows(self.s, decode, .gdn, joined, &w.ab, widths[0..inputs.len]);
             if (ab_opt) |ab| {
@@ -1811,7 +1820,7 @@ pub fn verifyRowsJoined(
         .gdn => .{ "qkv", "z", "a", "b" },
     }) |name| {
         if (@field(projections, name).ctx == null) @field(projections, name) = if (@field(w, name) == .trellis)
-            try self.qmatmulJoinedTrellis(joined, &@field(w, name))
+            try projectJoinedTrellis(self, joined, &@field(w, name))
         else
             try projectRows(self.s, decode, switch (kind) {
                 .attention => .attention,
@@ -1876,7 +1885,7 @@ pub fn verifyRowsJoined(
     var joined_flat = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(joined_flat);
     try mlx.check(mlx.mlx_concatenate_axis(&joined_flat, flat_vec, 1, self.s));
-    var projected = if (out.* == .trellis) try self.qmatmulJoinedTrellis(joined_flat, out) else try projectRows(self.s, decode, kind, joined_flat, out, widths[0..inputs.len]);
+    var projected = if (out.* == .trellis) try projectJoinedTrellis(self, joined_flat, out) else try projectRows(self.s, decode, kind, joined_flat, out, widths[0..inputs.len]);
     defer if (projected) |value| {
         _ = mlx.mlx_array_free(value);
     };
