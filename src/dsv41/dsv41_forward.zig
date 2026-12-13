@@ -1572,6 +1572,43 @@ fn draftPass(
     return out;
 }
 
+/// Active requests stay in slot order. Each surviving lane advances one
+/// row in its original request-major logit span at each Markov depth.
+pub const MarkovBatch = struct {
+    slots: [8]usize = undefined,
+    indices: [8]i32 = undefined,
+    len: usize,
+    depth: usize = 0,
+
+    pub fn init(widths: []const u32) MarkovBatch {
+        var batch = MarkovBatch{ .len = widths.len };
+        var offset: i32 = 0;
+        for (widths, 0..) |width, i| {
+            batch.slots[i] = i;
+            batch.indices[i] = offset;
+            offset += @intCast(width);
+        }
+        return batch;
+    }
+
+    pub fn rows(self: *const MarkovBatch) []const i32 {
+        return self.indices[0..self.len];
+    }
+
+    pub fn advance(self: *MarkovBatch, widths: []const u32) void {
+        self.depth += 1;
+        var next: usize = 0;
+        for (0..self.len) |a| {
+            const i = self.slots[a];
+            if (widths[i] <= self.depth) continue;
+            self.slots[next] = i;
+            self.indices[next] = self.indices[a] + 1;
+            next += 1;
+        }
+        self.len = next;
+    }
+};
+
 /// Batched DSpark draft across `reqs.len` concurrent requests in ONE joined pass through the DSpark stages and ONE
 /// shared `m.head.apply` (reading the ~1.2 GB LM head once instead of N times), with ONE GPU wait for all drafts.
 /// Each request `i` drafts `widths[i]` tokens starting from `t1s[i]` (`sum(widths) <= maxJoinedRows()`).
@@ -1694,49 +1731,29 @@ pub fn draftBatch(
     var r0: usize = 0;
     const can_batch_markov = !use_packed and fused and n_reqs >= 2 and n_reqs <= 8 and dim(mhead, 1) >= 1 and dim(mhead, 1) <= 256;
     if (can_batch_markov) {
-        var req_r0: [store_mod.max_joined_slots]usize = undefined;
-        var cur_ids: [store_mod.max_joined_slots]A = undefined;
-        var max_b: usize = 0;
-        for (t1s, widths, 0..) |t1, b, i| {
-            req_r0[i] = r0;
-            cur_ids[i] = try sc.reshape(try sc.i(@intCast(t1)), &.{1});
-            if (b > max_b) max_b = b;
-            r0 += b;
-        }
-        for (0..max_b) |k| {
-            var active_req: [8]usize = undefined;
-            var active_prev: [8]A = undefined;
-            var active_row: [8]i32 = undefined;
-            var na: usize = 0;
-            for (widths, 0..) |b, i| {
-                if (k < b) {
-                    active_req[na] = i;
-                    active_prev[na] = cur_ids[i];
-                    active_row[na] = @intCast(req_r0[i] + k);
-                    na += 1;
-                }
+        var batch = MarkovBatch.init(widths);
+        var first: [8]i32 = undefined;
+        for (t1s, 0..) |t1, i| first[i] = @intCast(t1);
+        var prevs = try sc.ints(first[0..n_reqs], &.{ci(n_reqs)});
+        while (batch.len > 0) {
+            const count = batch.len;
+            const step = if (count == 1)
+                try kernels.markovStepWith(&sc, logits, mhead, ds.markov_embed, prevs, hout, ds.conf, @intCast(batch.indices[0]), with_heads)
+            else
+                try kernels.markovStepBatch(&sc, logits, mhead, ds.markov_embed, prevs, hout, ds.conf, batch.rows(), with_heads);
+            for (batch.rows(), 0..) |row, a| {
+                const pos: usize = @intCast(row);
+                picks_all[pos] = if (count == 1) step.pick else try sc.slice(step.pick, 0, a, a + 1);
+                if (with_heads) rows_all[pos] = if (count == 1) step.row else try sc.slice(step.row, 0, a, a + 1);
+                if (with_conf) confs_all[pos] = if (count == 1) step.conf else try sc.slice(step.conf, 0, a, a + 1);
             }
-            if (na == 1) {
-                const i = active_req[0];
-                const lg_i = try sc.slice(logits, 0, req_r0[i], req_r0[i] + widths[i]);
-                const h_i = try sc.slice(hout, 0, req_r0[i], req_r0[i] + widths[i]);
-                const step = try kernels.markovStepWith(&sc, lg_i, mhead, ds.markov_embed, cur_ids[i], h_i, ds.conf, k, with_heads);
-                rows_all[req_r0[i] + k] = step.row;
-                if (with_conf) confs_all[req_r0[i] + k] = step.conf;
-                cur_ids[i] = step.pick;
-                picks_all[req_r0[i] + k] = step.pick;
-            } else {
-                const prevs_k = try sc.concat(active_prev[0..na], 0);
-                const step = try kernels.markovStepBatch(&sc, logits, mhead, ds.markov_embed, prevs_k, hout, ds.conf, active_row[0..na], with_heads);
-                for (0..na) |a| {
-                    const i = active_req[a];
-                    const pos_slot = req_r0[i] + k;
-                    const pk = try sc.slice(step.pick, 0, a, a + 1);
-                    cur_ids[i] = pk;
-                    picks_all[pos_slot] = pk;
-                    if (with_heads) rows_all[pos_slot] = try sc.slice(step.row, 0, a, a + 1);
-                    if (with_conf) confs_all[pos_slot] = try sc.slice(step.conf, 0, a, a + 1);
-                }
+            batch.advance(widths);
+            // The whole pick vector is already the next input until a lane retires.
+            prevs = step.pick;
+            if (batch.len != 0 and batch.len < count) {
+                var active: [8]A = undefined;
+                for (batch.rows(), 0..) |row, a| active[a] = picks_all[@intCast(row - 1)];
+                prevs = try sc.concat(active[0..batch.len], 0);
             }
         }
     } else for (t1s, widths) |t1, b| {
@@ -1774,11 +1791,17 @@ pub fn draftBatch(
     const all_p = try sc.concat(picks_all[0..total_b], 0);
     const all_h = if (with_heads) try sc.concat(rows_all[0..total_b], 0) else all_p;
     const all_c = if (with_conf) try sc.reshape(try sc.concat(confs_all[0..total_b], 0), &.{ci(total_b)}) else all_p;
-    try evalAll(&.{ all_p, all_h, all_c });
+    // Evaluate once for the entire group. hostResult preserves dry-plan
+    // readbacks without another array_eval / evalPoint per output.
+    if (with_heads) {
+        try evalAll(&.{ all_p, all_h, all_c });
+    } else if (with_conf) {
+        try evalAll(&.{ all_p, all_c });
+    } else try evalAll(&.{all_p});
 
-    const p_host = try sc_mod.hostResultI32(all_p, @intCast(c.vocab));
-    const h_host = if (with_heads) try sc_mod.hostResultF32(all_h) else &[_]f32{};
-    const c_host = if (with_conf) try sc_mod.hostResultF32(all_c) else &[_]f32{};
+    const p_host = try mlx.hostResult(i32, all_p, @intCast(c.vocab));
+    const h_host = if (with_heads) try mlx.hostResult(f32, all_h, null) else &[_]f32{};
+    const c_host = if (with_conf) try mlx.hostResult(f32, all_c, null) else &[_]f32{};
 
     var filled: usize = 0;
     errdefer for (out_drafts[0..filled]) |*d| d.deinit();

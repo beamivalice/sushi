@@ -377,7 +377,7 @@ fn slotCopyEligible(gen: *const Generator, stream_exact: bool, layout_exact: boo
     return gen.prompt_ids_owned.len + gen.generated_ids.items.len >= @import("../mtp_lookup.zig").NGRAM - 1;
 }
 
-fn groupCostPolicy(layers: usize, extra: usize) group_policy.CostPolicy {
+pub fn groupCostPolicy(layers: usize, extra: usize) group_policy.CostPolicy {
     var policy = cost_policy;
     if (layers > 0 and extra > 0) {
         const ratio = @as(f64, @floatFromInt(layers + extra)) / @as(f64, @floatFromInt(layers));
