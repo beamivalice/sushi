@@ -1086,7 +1086,7 @@ fn buildLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *Join
         // layerInput changes x only. Keep the original joined pre across
         // the split, including when fixed storage cannot coalesce slices.
         if (x.ctx != null) {
-            pre = try sc.keep(w_mod.handle(pre));
+            pre = try sc.share(pre);
             try rows.split(m, ps);
         }
         const xs = try gpa.alloc(A, ps.len);
