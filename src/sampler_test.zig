@@ -2195,8 +2195,8 @@ test "sampler unbounded top_p shortlist and fallback match full ranking bitwise"
         .{ .dims = &.{v}, .fast = true },
         .{ .dims = &.{ 1, v }, .offset = v, .fast = false },
         // Uniform row: the last shortlisted token ties the first omitted one.
-        .{ .dims = &.{v}, .offset = v, .p = 255.5 / v, .fast = true },
-        .{ .dims = &.{v}, .offset = v, .p = 256.0 / v, .fast = false },
+        .{ .dims = &.{v}, .offset = v, .p = 255.5 / @as(f32, v), .fast = true },
+        .{ .dims = &.{v}, .offset = v, .p = 256.0 / @as(f32, v), .fast = false },
         .{ .dims = &.{ 1, 2, v }, .fast = false },
         .{ .dims = &.{ 1, v }, .p = 0, .fast = true, .dtype = .bfloat16 },
         .{ .dims = &.{ 1, 1, v }, .fast = true, .dtype = .float16 },
