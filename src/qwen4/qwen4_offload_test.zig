@@ -1860,8 +1860,30 @@ test "qwen4 offload: Early-Residual Lookahead populates slab_pool ahead of Exact
     rt.fail_lookahead_signal = true;
     try testing.expectError(error.InjectedSignalFailure, rt.scheduleLookahead(orphan_req));
     try testing.expect(rt.poisoned.load(.acquire));
+    try testing.expectEqual(rt.next_seq + 65536, rt.ev_cpu_ready.signaledValue());
+    const tail = try rt.manager.allocTail(0, 0, 80);
+    rt.deferSeal(0, 0, 80, tail, rt.next_seq + 1);
+    rt.worker_errors.store(1, .release);
     rt.resetAfterAbort();
+    try testing.expectEqual(rt.next_seq, rt.ev_cpu_ready.signaledValue());
+    try testing.expectEqual(rt.next_seq, rt.ev_gpu_step.signaledValue());
+    try testing.expectEqual(@as(usize, 0), rt.deferred_seals_count.load(.acquire));
     try testing.expectEqual(@as(u32, 0), rt.la_win_pins_active.load(.acquire));
+    _ = try rt.endRequest(0, null);
+
+    try rt.beginRequest(0, 2, null);
+    try appendTokensToOffload(rt, 0, 0, k_seed, v_seed, layout.page_tokens, layout.page_tokens);
+    const first = try mlx.newData(&[_]i32{0}, &.{ 1, 1, 1 }, .int32);
+    defer _ = mlx.mlx_array_free(first);
+    var req = orphan_req;
+    req.cols = 1;
+    req.logical_kL = layout.page_tokens;
+    req.blocks_arr = first;
+    var recovered = try rt.scheduleResolve(&.{req});
+    defer recovered.deinit();
+    try rt.waitReady(recovered.seq);
+    try rt.flushEpoch(s);
+    try testing.expectEqual(@as(u64, 0), rt.stats().worker_errors);
     _ = try rt.endRequest(0, null);
 }
 
@@ -2262,9 +2284,11 @@ test "qwen4 offload: mc=4 pending_mtp_pairs isolation + bit-exact .kvp prefix sn
     }
 
     // Subtest B: Direct LUT Fast Path `.kvp` snapshot -> restore (stays Direct LUT!) -> continue decode -> 0.0 diff!
-    const kvp_dir = try std.fs.path.join(testing.allocator, &.{ dir, "kvp_prefix_test" });
-    defer testing.allocator.free(kvp_dir);
-    try tmp.dir.createDirPath(testing.io, "kvp_prefix_test");
+    const disk = @import("../kv_disk_cache.zig");
+    var tier = try disk.DiskTier.init(testing.allocator, testing.io, dir, "kvp_prefix_test", 0, 128);
+    defer tier.deinit();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const kvp_dir = try tier.kvpDirPath(&dir_buf);
     const entry_id: u64 = 77;
 
     {
@@ -2353,7 +2377,7 @@ test "qwen4 offload: mc=4 pending_mtp_pairs isolation + bit-exact .kvp prefix sn
         _ = try rt_fast.endRequest(slot2, null);
     }
 
-    // Subtest C: Overflow Two-FD SSD Path `.kvp` restore (`n_slabs = 44`, 40 prefix pages > `n_slabs - margin`)
+    // Subtest C: Overflow Two-FD SSD Path `.kvp` restore (28 prefix pages exceed the resident cap)
     // seamlessly transitions out of Direct LUT, attaches `base` zero-copy, continues decode, and hits 0.0 parity!
     {
         const rt_ovf = try qwen4_offload.Runtime.create(testing.allocator, .{
@@ -2362,6 +2386,7 @@ test "qwen4 offload: mc=4 pending_mtp_pairs isolation + bit-exact .kvp prefix sn
             .ratio = @intCast(ratio),
             .trunk_kv = kv_cfg,
             .offloaded_layers = 2,
+            .mtp_kv = kv_cfg,
             .mtp_layer_ord = 1,
             .geometry = .{
                 .page_bytes = layout.page_bytes,
@@ -2383,7 +2408,33 @@ test "qwen4 offload: mc=4 pending_mtp_pairs isolation + bit-exact .kvp prefix sn
         });
         defer rt_ovf.destroy();
 
-        const slot_o = try rt_ovf.restoreSlotFromKvp(0x5555, 0x6666, kvp_dir, entry_id, prefix_len, prefix_len, s);
+        const prefix = @import("qwen4_prefix.zig");
+        try tier.entries.append(testing.allocator, .{
+            .id = entry_id,
+            .tokens = &.{},
+            .kv_len = prefix_len,
+            .has_tools = false,
+            .quant = kv_cfg,
+            .bytes = 0,
+            .chunk_bytes = &.{},
+            .ssm_positions = &.{},
+            .ssm_bytes = &.{},
+            .kvp_bytes = 1,
+            .last_used = 1,
+        });
+        var xfm: trunk_mod.Trunk = undefined;
+        xfm.arch_state = .{};
+        xfm.arch_state.qwen4.kv_offload = rt_ovf;
+        xfm.config = .{ .num_hidden_layers = 1, .indexer_budget = 64, .indexer_compress_ratio = ratio };
+        var cache = try kv_cache.KVCache.initWithConfig(testing.allocator, 1, kv_cfg);
+        defer cache.deinit();
+        var mtp = try kv_cache.KVCache.initWithConfig(testing.allocator, 2, kv_cfg);
+        defer mtp.deinit();
+        try testing.expectError(error.PageNotOnDisk, prefix.restoreKvOffloadSidecar(&xfm, &cache, null, &mtp, &tier, entry_id, prefix_len, prefix_len + layout.page_tokens, s));
+        try testing.expect(!tier.isKvpPinned(entry_id));
+        try testing.expect(try prefix.restoreKvOffloadSidecar(&xfm, &cache, null, &mtp, &tier, entry_id, prefix_len, prefix_len, s));
+        try testing.expect(tier.isKvpPinned(entry_id));
+        const slot_o = try rt_ovf.bindSlotForKey(@intFromPtr(&cache));
         try testing.expect(!rt_ovf.isDirectLutActive());
         try testing.expectEqual(prefix_len, rt_ovf.layerState(slot_o, 0).pos);
 
@@ -2422,7 +2473,9 @@ test "qwen4 offload: mc=4 pending_mtp_pairs isolation + bit-exact .kvp prefix sn
         try testing.expect(st_o.preads > 0);
         try testing.expectEqual(@as(u64, 0), st_o.worker_errors);
         try rt_ovf.manager.pool.verify();
+        try testing.expect(tier.isKvpPinned(entry_id));
         _ = try rt_ovf.endRequest(slot_o, null);
+        try testing.expect(!tier.isKvpPinned(entry_id));
     }
 }
 
@@ -2623,4 +2676,25 @@ test "qwen4 offload: module owner does not replace a peer MTP key" {
     try testing.expectEqual(@intFromPtr(&owner.cache), state.mtpCacheKey(&state.mtp.?.cache));
     try testing.expectEqual(@intFromPtr(&peer), state.mtpCacheKey(&peer));
     try testing.expectEqual(@as(usize, 0), state.mtpCacheKey(null));
+}
+
+test "qwen4 offload: spill uses the configured MTP head page width" {
+    const bills_server_state = @import("../server_state.zig");
+    const fixtures = @import("../billing/fixtures_test.zig");
+    if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
+    const saved = bills_server_state.configured_kv_quant;
+    defer bills_server_state.configured_kv_quant = saved;
+    bills_server_state.configured_kv_quant = KVQuantConfig.affine(8);
+    const old = trunk_mod.Trunk.mtp_head_kv_quant_override;
+    defer trunk_mod.Trunk.mtp_head_kv_quant_override = old;
+    var cfg = fixtures.qwen4ExpOomConfig();
+    cfg.stream_mtp_head = false;
+    const layout = qwen4_bill.slabLayoutOf(&cfg, 8).?;
+    const tokens = layout.page_tokens;
+    const trunk = qwen4_bill.kv_offload.spillBytesPerRequest(&cfg, 8, tokens);
+    cfg.stream_mtp_head = true;
+    trunk_mod.Trunk.mtp_head_kv_quant_override = false;
+    try std.testing.expectEqual(trunk + 2 * layout.page_bytes, qwen4_bill.kv_offload.spillBytesPerRequest(&cfg, 8, tokens));
+    trunk_mod.Trunk.mtp_head_kv_quant_override = true;
+    try std.testing.expectEqual(trunk + layout.page_bytes, qwen4_bill.kv_offload.spillBytesPerRequest(&cfg, 8, tokens));
 }

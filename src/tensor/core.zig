@@ -117,6 +117,13 @@ pub fn recoverTickState() ?[]const u8 {
         into_next = null;
         into_taken = null;
     }
+    if (ext_event_abort) |hook| {
+        if (hook.reset_fn) |reset| {
+            if (state) |*s| s.sched.syncState(execEnv(s)) catch {};
+            metal.recoverStalledQueue();
+            if (!metal.isMetal4Stalled()) reset(hook.ctx);
+        }
+    }
     return label;
 }
 
@@ -300,11 +307,14 @@ pub fn resetKvOffloadForTest() void {
 /// Unlink by identity before freeing the runtime, regardless of unload order.
 pub const OffloadRegistration = struct {
     var head: ?*OffloadRegistration = null;
+    var mu: std.c.pthread_mutex_t = .{};
 
     hook: ExternalEventAbort,
     next: ?*OffloadRegistration,
 
     pub fn register(self: *OffloadRegistration, hook: ExternalEventAbort) void {
+        _ = std.c.pthread_mutex_lock(&mu);
+        defer _ = std.c.pthread_mutex_unlock(&mu);
         self.* = .{ .hook = hook, .next = head };
         head = self;
         setKvOffloadActive(true);
@@ -312,6 +322,8 @@ pub const OffloadRegistration = struct {
     }
 
     pub fn unregister(self: *OffloadRegistration) void {
+        _ = std.c.pthread_mutex_lock(&mu);
+        defer _ = std.c.pthread_mutex_unlock(&mu);
         var link = &head;
         while (link.*) |node| : (link = &node.next) {
             if (node != self) continue;
@@ -326,12 +338,28 @@ pub const OffloadRegistration = struct {
     fn refresh() void {
         const first = head orelse return setExternalEventAbort(null);
         if (first.next == null) return setExternalEventAbort(first.hook);
-        setExternalEventAbort(.{ .ctx = first, .abort_fn = abortAll, .inflight_fn = anyInflight, .drain_fn = drainAll });
+        setExternalEventAbort(.{ .ctx = first, .abort_fn = abortAll, .reset_fn = resetAll, .inflight_fn = anyInflight, .drain_fn = drainAll });
     }
 
     fn abortAll(_: *anyopaque, seq: u64) void {
         var it = head;
         while (it) |node| : (it = node.next) node.hook.abort_fn(node.hook.ctx, seq);
+    }
+
+    fn resetAll(_: ?*anyopaque) void {
+        // Runtime lifetime belongs to the inference thread. Snapshot before
+        // calling out so a reset can unlink its own registration.
+        var hooks: std.ArrayList(ExternalEventAbort) = .empty;
+        defer hooks.deinit(gpa);
+        {
+            _ = std.c.pthread_mutex_lock(&mu);
+            defer _ = std.c.pthread_mutex_unlock(&mu);
+            var it = head;
+            while (it) |node| : (it = node.next) {
+                if (node.hook.reset_fn != null) hooks.append(gpa, node.hook) catch return;
+            }
+        }
+        for (hooks.items) |hook| hook.reset_fn.?(hook.ctx);
     }
 
     fn anyInflight(_: *anyopaque) bool {
