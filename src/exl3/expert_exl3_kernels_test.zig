@@ -7780,3 +7780,7 @@ test "exl3 moe_i8_bn64: multi-expert window runs with inactive SGs, KB=1..3, til
         try t.expectEqualSlices(u16, (mlx.mlx_array_data_uint16(ref) orelse return error.Unreadable)[0..n_el], (mlx.mlx_array_data_uint16(got) orelse return error.Unreadable)[0..n_el]);
     }
 }
+
+test "exl3 uniform verify: serial bytes at 16, sorted Cooler NAX at 24/40/64 and SIMD fallback" {
+    try @import("rate_groups_test.zig").checkWideVerify(false);
+}

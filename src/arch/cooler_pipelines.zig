@@ -22,6 +22,7 @@ const recipe_env = [_][*:0]const u8{
     "SUSHI_EXL3_WIN_ALIGN",
     "SUSHI_EXL3_MOE_SHAPE_GRID",
     "SUSHI_EXL3_SWIGLU_MAXABS",
+    "SUSHI_EXL3_ROUTED_NAX_OFF",
     "SUSHI_FORCE_GPU_FAMILY_FALLBACK",
     "MLX_METAL_GPU_ARCH",
     "MLX_ENABLE_TF32",
@@ -32,6 +33,7 @@ pub fn addRecipeEnv(d: *manifest.Digest) void {
     for (recipe_env) |name| if (std.c.getenv(name)) |v| d.add(std.mem.span(name), std.mem.span(v));
     d.addInt("int8_prefill", @intFromBool(@import("sushi_exl3").kernels.int8PrefillActive()));
     d.addInt("int8_moe", @intFromBool(@import("sushi_exl3").kernels.int8MoeActive()));
+    d.addInt("routed_nax_off", @intFromBool(@import("sushi_exl3").kernels.routedNaxOff()));
 }
 
 /// Adds the KV quantization triple (`scheme`, `bits`, `group_size`) to a pipeline scope or warm-marker digest.
@@ -2152,4 +2154,26 @@ test "pipelines: takeWarmMarker, recordWarmMarker, vision markers, and addCommon
     var d_drop: manifest.Digest = .{};
     addCommonWarmScope(&d_drop, "scope", scope, 1, kv8, null, &cfg_drop);
     try t.expect(!std.mem.eql(u8, &h0, &d_drop.hex()));
+}
+
+test "addRecipeEnv invalidates manifest digest when routed_nax_off toggles" {
+    const t = std.testing;
+    const kernels = @import("sushi_exl3").kernels;
+    const prev = kernels.routed_nax_off_override;
+    defer kernels.routed_nax_off_override = prev;
+
+    kernels.routed_nax_off_override = false;
+    var d_on: manifest.Digest = .{};
+    addRecipeEnv(&d_on);
+    const h_on = d_on.hex();
+
+    kernels.routed_nax_off_override = true;
+    var d_off: manifest.Digest = .{};
+    addRecipeEnv(&d_off);
+    try t.expect(!std.mem.eql(u8, &h_on, &d_off.hex()));
+
+    try t.expect(!kernels.routedNaxOffFor(null));
+    try t.expect(!kernels.routedNaxOffFor("0"));
+    try t.expect(kernels.routedNaxOffFor("1"));
+    try t.expect(kernels.routedNaxOffFor("true"));
 }

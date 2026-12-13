@@ -177,9 +177,20 @@ Moved to [glm5-clamped-experts](glm5-clamped-experts.md).
   GEMV, f32 finish reduce (`moeSwigluFused`; top-k ≤ 32, named refusal above). On MiMo geometry the SwiGLU mid is
   prepared once per (row, expert) (`preparedMidOn`, disabled for Qwen; like `gpuWindowPrefillOn` it keys on geometry,
   never on the rate), and the pair input too, in its own dispatch (`pairPrepare`): five dispatches. A pair
-  threadgroup would otherwise re-derive its K span of x (64 times per slot). Rows ≤ `DECODE_ROWS_MAX` or verify rows take this
-  chain; wider takes `moePrefill`. The MTP head's MoE rows ride the decode chain and refuse wider
+  threadgroup would otherwise re-derive its K span of x (64 times per slot). The root entry points keep this
+  chain through `DECODE_ROWS_MAX` (16) and for verify outside the sorted NAX conditions below. Wider ordinary
+  inputs take `moePrefill`. The MTP head's MoE rows ride the decode chain and refuse wider
   (`Exl3MtpRowsExceedDecode`).
+- **Joined verify at 17–64 rows** uses the existing sorted NAX GEMMs on Cooler with `matrix_g17` and a healthy
+  GEMM probe. The standalone policy requires at least 96 slots, 128-aligned dimensions, 1–512 experts and
+  supported top-k. Both 2560×640 (512 experts, K=10) and 2048×512 (256 experts, K=8) qualify throughout.
+  The 32-row GEMM window tiles expert runs. The 512-slot grouping limit applies only to SIMD decode.
+  Uniform unclamped calls without a folded shared tail use `kernels.moePrefill` with aligned GPU windows.
+  Ragged `root.moeRagged` sets `force_bf16` for verify to bypass INT8 quantization. Both use FP16 prepared
+  planes and return the requested dtype (BF16 for BF16 inputs). Wider shared tails run separately.
+  Legacy MLX, unavailable NAX, forced SIMD and `SUSHI_EXL3_ROUTED_NAX_OFF=1` keep verify on decode.
+  Ordinary prefill retains its own precision policy. Wide verify tests require finite results and relative RMS
+  error below 0.5% against SIMD. The 16-row tests compare each row byte-for-byte with serial decode.
 - **The prepared pair input is stored in GEMV lane order** (`LANE_ORDER_SLOT`: each 16-row tile keeps rows 2q,
   2q+1, 2q+8, 2q+9 at 4q..4q+3), so a lane reads its four as one half4 (`laneQuadReads`). Same values in the same
   order: the pair planes kept the self-preparing kernel's bytes when proven. The same layout for the prepared middle measured no
@@ -293,7 +304,7 @@ Moved to [glm5-clamped-experts](glm5-clamped-experts.md).
   bytes per expert, which the Qwen and MiMo bills count. A layer without `.gN` names never builds one: every uniform
   pack is served as before. GLM's loader binds one bank per layer and does not serve groups
   (`Exl3RateGroupsUnsupported`, at preflight).
-- **Decode and verify rows are ONE pair GEMV and ONE fused-mid down** over the layer's rate classes. Each is the
+- **On the SIMD path, decode and verify rows are ONE pair GEMV and ONE fused-mid down** over the layer's rate classes. Each is the
   served body with N constant per `case`, the rate read per threadgroup from the table. The served finish reduce
   follows, folding the shared tail where a uniform layer does.
   - Every slot's planes were the served kernels' bytes at its own rate, and a layer whose groups share one rate the
@@ -322,8 +333,8 @@ Moved to [glm5-clamped-experts](glm5-clamped-experts.md).
   directly onto the existing precompiled sorted BF16 NAX prefill chain (`force_bf16 = true` for both routed and shared,
   keeping `< 0.5%` relative RMS parity and **0 new `sushi.metallib` functions**). Exactness and fused-tail guards keep
   SIMD decode whenever `routed_nax_off`, `shared_nax_off`, `keep != null`, `expand != null`, `limit < 0`
-  (`moeDecodePostSiluClamped`), `funnel_off`, `prepared_force`, or `group_force` is set; `root.moeRagged` stays on SIMD
-  decode (`routed_nax_off = true`) so `verify_rows` and separate-shared callers keep one-row exactness, `dsv41_stream.warmDecodeFallback` warms
+  (`moeDecodePostSiluClamped`), `funnel_off`, `prepared_force`, or `group_force` is set; `root.moeRagged` keeps
+  `routed_nax_off = true` through 16 rows for one-row exactness, `dsv41_stream.warmDecodeFallback` warms
   `rows = DECODE_ROWS_MAX` before Cooler seals, and Hy4-Flash joined ticks (`hy4_joined.zig`) opt in on unseeded
   non-greedy batches (`rows_lm_head_nax = true`) while exact/greedy joined ticks keep byte-identical SIMD decode.
   On M5 Ultra (`tile_major = true`, Cooler stream, `zipf_8agent`, post-`PAIR1` branch-free fix): BF16 NAX beats `group=2`

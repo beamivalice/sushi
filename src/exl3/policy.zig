@@ -93,7 +93,7 @@ pub const Overrides = struct {
     pair_selfprep: bool = false,
     /// Disables multi-row NAX shared expert.
     shared_nax_off: bool = false,
-    /// Disables `9..32`-row sorted NAX routing (preserves one-row SIMD decode sum order).
+    /// Disables `9..64`-row sorted NAX routing (preserves one-row SIMD decode sum order).
     routed_nax_off: bool = false,
     /// Runtime NAX compile/launch failure latch.
     gemm_nax_failed: bool = false,
@@ -142,7 +142,7 @@ pub const DecodePolicy = struct {
     shared_rows_span: c_int,
     /// Whether fused stages place the shared part's threadgroups ahead of the routed part's.
     shared_first: bool,
-    /// Whether `9..16`-row (`.ungated_fused`) or `9..32`-row (`.none`) routed decode redirects to the sorted NAX prefill chain.
+    /// Whether `9..16`-row (`.ungated_fused`) or `9..64`-row (`.none`) routed decode redirects to the sorted NAX prefill chain.
     routed_nax_prefill: bool,
 };
 
@@ -503,7 +503,7 @@ pub fn sharedRowsSpan(rows: c_int) c_int {
 }
 
 /// Whether a ragged MoE decode call (`rows >= 9`, `nslots >= 96`) should redirect onto the
-/// sorted NAX prefill chain (BF16 on `9..16`, INT8/BF16 on `17..32` `.none`) instead of SIMD decode.
+/// sorted NAX prefill chain (BF16 on `9..16`, INT8/BF16 on `17..64` `.none`) instead of SIMD decode.
 ///
 /// Requires matrix-unit hardware (`matrix_g17`), 128-aligned `(hidden, inter)`, GPU counting-sort
 /// expert capacity (`1..GPU_WINDOW_MAX_EXPERTS`), valid `topk`, and no exactness/test overrides
@@ -542,9 +542,9 @@ pub fn routedNaxPrefillOn(
 pub const RaggedDecodeArm = enum {
     /// Sorted NAX prefill chain (`finishSortedInverse`, `shared == null, expand == null`).
     sorted_nax,
-    /// Sorted NAX prefill chain with fused shared add (`finishSortedInverseShared`, `17..32` rows).
+    /// Sorted NAX prefill chain with fused shared add (`finishSortedInverseShared`, `17..64` rows).
     sorted_nax_shared,
-    /// Sorted NAX prefill chain with fused shared add + 4-copy HC stream expand (`finishSortedInverseSharedExpand`, `17..32` rows).
+    /// Sorted NAX prefill chain with fused shared add + 4-copy HC stream expand (`finishSortedInverseSharedExpand`, `17..64` rows).
     sorted_nax_shared_expand,
     /// SIMD decode chain (prepared grouped/ungrouped or fused) + `downFinishReduce*`.
     simd_decode,
@@ -554,7 +554,7 @@ pub const RaggedDecodeArm = enum {
 /// (and which inverse-indexed epilogue it launches) vs staying on the SIMD decode chain.
 ///
 /// `9..16` rows keep the original `shared == null, expand == null` guard (zero `1..16` regression);
-/// `17..32` rows (`rows > DECODE_ROWS_MAX`) unlock sorted NAX for standalone, `shared != null`, and `shared + expand`.
+/// `17..64` rows (`rows > DECODE_ROWS_MAX`) unlock sorted NAX for standalone, `shared != null`, and `shared + expand`.
 pub fn raggedDecodeArm(
     dp: DecodePolicy,
     rows: c_int,
@@ -1214,7 +1214,7 @@ test "exl3 policy: uniform decode, prepared-mid, prefill routing, splits, layout
     try t.expect(!uniformDecodePolicy(.{ .hidden = 2048, .inter = 512, .experts = 300, .topk = 8 }, 20, 160, true, true, .{}).prepared_mid);
     try t.expect(!uniformDecodePolicy(.{ .hidden = 2048, .inter = 512, .experts = 256, .topk = 4 }, 20, 80, true, true, .{}).prepared_mid);
     // Ragged `2560x640` `.none`: `group = 2` (OTPT=2) through the widened window on both NAX
-    // (`routed_nax_off` from `root.moeRagged`) and non-NAX SIMD, `group = 4` (OTPT=1) past 32;
+    // (explicit `routed_nax_off`) and non-NAX SIMD, `group = 4` (OTPT=1) past 32;
     // `.ungated_fused` and `.gated_rider` stay capped at `DECODE_ROWS_MAX` (never widened).
     const dp20 = decodePolicy(.none, g_2560, 20, 200, prof_m5_max, false, .{ .routed_nax_off = true });
     try t.expectEqual(@as(c_int, 2), dp20.group);
@@ -1567,5 +1567,27 @@ test "exl3 policy: NAX_TUNED hidden=2048 trunk splits engage on M5 Max, guard M5
             try t.expectEqual(@as(c_int, 1), g_sh.kph);
             try t.expect(g_sh.nsplit >= 2);
         }
+    }
+}
+
+test "exl3 policy: joined verify admits both routed geometries through 64 rows" {
+    const t = std.testing;
+    for ([_]Geometry{
+        .{ .hidden = 2560, .inter = 640, .experts = 512, .topk = 10 },
+        .{ .hidden = 2048, .inter = 512, .experts = 256, .topk = 8 },
+    }) |geo| {
+        for (17..65) |width| {
+            const rows: c_int = @intCast(width);
+            const slots = rows * geo.topk;
+            for ([_]device.Profile{ prof_m5_max, prof_m5_ultra }) |prof| {
+                try t.expect(routedNaxPrefillOn(.none, geo, rows, slots, prof, .{}));
+                try t.expect(!routedNaxPrefillOn(.none, geo, rows, slots, prof, .{ .routed_nax_off = true }));
+                const dp = decodePolicy(.none, geo, rows, slots, prof, false, .{});
+                try t.expectEqual(RaggedDecodeArm.sorted_nax, raggedDecodeArm(dp, rows, slots, geo.topk, 0, false, false, false, true, true, true));
+            }
+            try t.expect(!routedNaxPrefillOn(.none, geo, rows, slots, prof_m4_max, .{}));
+        }
+        try t.expect(!routedNaxPrefillOn(.none, geo, 65, 65 * geo.topk, prof_m5_max, .{}));
+        try t.expect(!routedNaxPrefillOn(.none, geo, 65, 65 * geo.topk, prof_m5_ultra, .{}));
     }
 }

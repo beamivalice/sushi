@@ -62,8 +62,8 @@ pub fn dropHostArrays(side: u1) void {
 }
 
 /// Routed SwiGLU experts over `x` [B, S, D] for the top-k `inds`/`scores` [B, S, K],
-/// returned in x's shape and dtype. Up to `kernels.DECODE_ROWS_MAX` rows (or any
-/// verify rows) take the decode chain, wider the prefill GEMM.
+/// returned in x's shape and dtype. Decode through 16 rows. Wider verify rows
+/// keep decode unless Cooler can run sorted NAX. Ordinary wider inputs use prefill.
 pub fn moe(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, verify_rows: bool) !mlx.mlx_array {
     return moeOutput(s, x, bank, inds, scores, dec, verify_rows, mlx.mlx_array_dtype(x), null, null);
 }
@@ -202,6 +202,12 @@ pub fn validateClampedProjection(p: Proj, experts: c_int, input: c_int, output: 
     if (mlx.mlx_array_dtype(p.trellis) != .uint16 or mlx.mlx_array_dtype(p.suh) != .float16 or mlx.mlx_array_dtype(p.svh) != .float16) return error.BadExl3Dtype;
 }
 
+// The root entry points promise serial decode order through 16 rows and on legacy MLX.
+fn wideVerifyOn(s: mlx.mlx_stream, rows: c_int) bool {
+    return rows > kernels.DECODE_ROWS_MAX and rows <= policy.NAX_ROWS_MAX and
+        host_side.of(s) == 1 and !rate_groups.routed_nax_off and !kernels.routedNaxOff();
+}
+
 fn moeOutputClamped(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, verify_rows: bool, out_dtype: mlx.mlx_dtype, shared: ?mlx.mlx_array, shared_gate: ?mlx.mlx_array, limit: c_int) !mlx.mlx_array {
     try dec.requireTable();
     // Which kernel a dispatch picks is read off ONE process-global codebook,
@@ -233,9 +239,11 @@ fn moeOutputClamped(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.m
     const g = bank.gate;
     const u = bank.up;
     const d = bank.down;
+    const sorted_verify = verify_rows and limit == 0 and shared == null and shared_gate == null and
+        wideVerifyOn(s, B * S) and kernels.uniformVerifyNax(g.trellis, B * S, K);
     const y = if (limit != 0)
         try kernels.moeSwigluClampedWithShared(s, x2, g.trellis, g.suh, g.svh, u.trellis, u.suh, u.svh, d.trellis, d.suh, d.svh, slots_u, sc, K, limit, xd, shared)
-    else if (rows <= kernels.DECODE_ROWS_MAX or verify_rows)
+    else if (rows <= kernels.DECODE_ROWS_MAX or (verify_rows and !sorted_verify))
         if (mlx.getShape(g.trellis)[3] == mlx.getShape(u.trellis)[3])
             try kernels.moeSwigluFusedWithShared(s, x2, g.trellis, g.suh, g.svh, u.trellis, u.suh, u.svh, d.trellis, d.suh, d.svh, slots_u, sc, xd, shared, shared_gate)
         else
@@ -730,7 +738,10 @@ pub fn moeRagged(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, inds: m
     const fold = if (shared_gate) |g| shared_fits and xd == .bfloat16 and mlx.mlx_array_dtype(shared.?) == .bfloat16 and
         mlx.mlx_array_dtype(g) == .bfloat16 and sharedGateMatchesRows(g, xsh, rows) else shared_fits and mlx.mlx_array_dtype(shared.?) == xd;
     const y = if (decode)
-        try rate_groups.moeDecodeClampedWith(s, x2, rb, slots, sc, K, xd, if (fold) shared.? else null, if (fold) shared_gate else null, 0, .{ .routed_nax_off = true })
+        try rate_groups.moeDecodeClampedWith(s, x2, rb, slots, sc, K, xd, if (fold) shared.? else null, if (fold) shared_gate else null, 0, .{
+            .routed_nax_off = !wideVerifyOn(s, rows),
+            .force_bf16 = true,
+        })
     else
         try rate_groups.moePrefill(s, x2, rb, slots, sc, K);
     defer _ = mlx.mlx_array_free(y);
