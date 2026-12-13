@@ -184,13 +184,17 @@ Moved to [glm5-clamped-experts](glm5-clamped-experts.md).
 - **Joined verify at 17–64 rows** uses the existing sorted NAX GEMMs on Cooler with `matrix_g17` and a healthy
   GEMM probe. The standalone policy requires at least 96 slots, 128-aligned dimensions, 1–512 experts and
   supported top-k. Both 2560×640 (512 experts, K=10) and 2048×512 (256 experts, K=8) qualify throughout.
-  The 32-row GEMM window tiles expert runs. The 512-slot grouping limit applies only to SIMD decode.
-  Uniform unclamped calls without a folded shared tail use `kernels.moePrefill` with aligned GPU windows.
-  Ragged `root.moeRagged` sets `force_bf16` for verify to bypass INT8 quantization. Both use FP16 prepared
-  planes and return the requested dtype (BF16 for BF16 inputs). Wider shared tails run separately.
+  Eligible uniform and ragged projections use INT8 NAX by default with `WIN = 64`. For `n = rows * topk`
+  slots, uniform GEMMs dispatch `min(n, ceil(n/WIN) + E)` windows across E experts. Ragged GEMMs dispatch
+  `min(n, C + E_g)` per group, where `C = ceil(n/WIN)` and `E_g` counts that group's experts.
+  The 512-slot grouping limit applies only to SIMD decode.
+  Uniform verify requires unclamped routing, aligned GPU windows and no folded shared tail. Wider shared
+  tails run separately. `SUSHI_EXL3_INT8_MOE=0` or unavailable INT8 support selects FP16 NAX when sorted
+  NAX is available. Ordinary uniform prefill retains FP16 even with INT8 MoE enabled. Both precisions
+  return the requested dtype (BF16 for BF16 inputs).
   Legacy MLX, unavailable NAX, forced SIMD and `SUSHI_EXL3_ROUTED_NAX_OFF=1` keep verify on decode.
-  Ordinary prefill retains its own precision policy. Wide verify tests require finite results and relative RMS
-  error below 0.5% against SIMD. The 16-row tests compare each row byte-for-byte with serial decode.
+  Wide verify tests require finite results and relative RMS error against SIMD below 5% for INT8 and
+  below 0.5% for FP16. The 16-row tests compare each row byte-for-byte with serial decode.
 - **The prepared pair input is stored in GEMV lane order** (`LANE_ORDER_SLOT`: each 16-row tile keeps rows 2q,
   2q+1, 2q+8, 2q+9 at 4q..4q+3), so a lane reads its four as one half4 (`laneQuadReads`). Same values in the same
   order: the pair planes kept the self-preparing kernel's bytes when proven. The same layout for the prepared middle measured no
@@ -317,7 +321,8 @@ Moved to [glm5-clamped-experts](glm5-clamped-experts.md).
 - **A pass per group lost at every group count**: a dispatch costs a fixed ~10 us in the chain however few of its
   threadgroups work, and it lost even with host-compacted slot lists (1.10x the one dispatch at 2 groups, 4.4x at 20).
 - **Prefill runs each GEMM once per group** over the group's bank view at local expert ids and its own segment of a
-  GPU-built window table (`C + E_g` windows from `g * C + base_g`, C = ceil(rows * topk / WIN)). A combine dispatch
+  GPU-built window table. Each segment reserves `C + E_g` entries starting at `g * C + base_g`, with
+  `n = rows * topk` and `C = ceil(n/WIN)`. Only `min(n, C + E_g)` windows dispatch. A combine dispatch
   (24 planes at most) joins the planes. N stays compile-time in the NAX body. Prepare, mid and the inverse-indexed
   finish run once over the concatenated scales. Bytes equalled the uniform prefill when the groups share one rate (proven, then cut). Up to
   512 experts (one window threadgroup). The folded DeepSeek chain (`moePrefillSharedFusedEarly`, up to 6 groups) skips the

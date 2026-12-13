@@ -621,6 +621,7 @@ pub fn int8MoeActive() bool {
 
 /// Records a successful INT8 NAX GEMM dispatch for funnel telemetry and NAX health latching.
 pub fn noteNaxI8Dispatch(n: u32) void {
+    if (@import("builtin").is_test) sorted_i8_nax_calls += 1;
     logFunnel(activeDecode(), funnelReads(n), n, .nax, .int8);
     gemm_nax_worked = true;
 }
@@ -1350,8 +1351,8 @@ fn gemmSortedI8Into(
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_vector_array_get(&out, outputs, 0));
-    logFunnel(dec, funnelReads(rate.n), rate.n, .nax, .int8);
-    gemm_nax_worked = true;
+    if (@import("builtin").is_test and order == .pack and into != null) pack_i8_into_windows += @intCast(tab.nwin);
+    noteNaxI8Dispatch(rate.n);
     return out;
 }
 
@@ -2192,8 +2193,10 @@ pub fn projectIndexed(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_arra
 
 pub const FunnelArm = enum { pair, fused_mid_down, prepared_down, nax, simdmat };
 
-/// Test-only count of successful floating-point sorted NAX launches.
+/// Test-only counts of successful sorted NAX launches by precision.
 pub var sorted_f16_nax_calls: u64 = 0;
+pub var sorted_i8_nax_calls: u64 = 0;
+pub var pack_i8_into_windows: u64 = 0;
 
 pub var funnel_engaged: [5]bool = @splat(false);
 
@@ -2852,6 +2855,35 @@ pub fn moePrefill(
     topk: c_int,
     window_meta: ?bool,
 ) !mlx.mlx_array {
+    return moePrefillWith(s, x, gate_t, gate_suh, gate_svh, up_t, up_suh, up_svh, down_t, down_suh, down_svh, slots, scores, topk, window_meta, false);
+}
+
+fn uniformInt8Serves(trellis: mlx.mlx_array, in_dim: c_int, out_dim: c_int, experts: c_int) bool {
+    const sh = mlx.getShape(trellis);
+    if (in_dim <= 0 or out_dim <= 0 or sh.len != 4 or sh[0] != experts or
+        @as(i64, sh[1]) * 16 != in_dim or @as(i64, sh[2]) * 16 != out_dim) return false;
+    return int8NaxServes(activeDecode(), packedRate(sh[3]) catch return false, out_dim);
+}
+
+/// Only joined Cooler verify opts into quantization. Ordinary uniform prefill retains its FP16 contract.
+pub fn moePrefillWith(
+    s: mlx.mlx_stream,
+    x: mlx.mlx_array,
+    gate_t: mlx.mlx_array,
+    gate_suh: mlx.mlx_array,
+    gate_svh: mlx.mlx_array,
+    up_t: mlx.mlx_array,
+    up_suh: mlx.mlx_array,
+    up_svh: mlx.mlx_array,
+    down_t: mlx.mlx_array,
+    down_suh: mlx.mlx_array,
+    down_svh: mlx.mlx_array,
+    slots: mlx.mlx_array,
+    scores: mlx.mlx_array,
+    topk: c_int,
+    window_meta: ?bool,
+    sorted_verify: bool,
+) !mlx.mlx_array {
     const xsh = mlx.getShape(x);
     const rows = xsh[0];
     const hidden = xsh[1];
@@ -2867,6 +2899,44 @@ pub fn moePrefill(
     defer _ = mlx.mlx_array_free(sorted_slots);
     try mlx.check(mlx.mlx_take_axis(&sorted_slots, slots, order, 0, s));
     try stageEval(sorted_slots, "sort");
+    const gt = mlx.getShape(gate_t);
+    if (gt.len != 4) return error.BadExl3Shape;
+    const inter = std.math.mul(c_int, gt[2], 16) catch return error.BadExl3Shape;
+    const engine_gpu_meta = host_side.of(s) == 1 and
+        gt[0] >= 1 and gt[0] <= sorted_windows.GPU_WINDOW_MAX_EXPERTS and
+        @rem(hidden, 128) == 0 and topk >= 1 and topk <= REDUCE_MAX_TOPK;
+    const aligned = gemmWindowAligned();
+    if (sorted_verify and rows > DECODE_ROWS_MAX and engine_gpu_meta and window_meta != false and aligned and
+        hidden > 0 and inter > 0 and int8MoeActive() and
+        uniformInt8Serves(gate_t, hidden, inter, gt[0]) and uniformInt8Serves(up_t, hidden, inter, gt[0]) and
+        uniformInt8Serves(down_t, inter, hidden, gt[0]))
+    {
+        const win = GEMM_I8_WINDOW_MAX_ROWS;
+        const m = try sorted_windows.buildGpuWindowTable(s, sorted_slots, order_i, nslots, win, gt[0]);
+        defer _ = mlx.mlx_array_free(m.inverse);
+        defer _ = mlx.mlx_array_free(m.table.starts);
+        defer _ = mlx.mlx_array_free(m.table.nlives);
+        const d_inner = blk: {
+            var down_x = mid: {
+                const inner = pair: {
+                    var prep = try pairPrepareFromTokensI8(s, x, gate_suh, up_suh, sorted_slots, order_i, hidden, nslots, topk);
+                    defer prep.gate.deinit();
+                    defer prep.up.deinit();
+                    const g = try innerGemmSortedTableOrderedI8(s, prep.gate, gate_t, sorted_slots, win, true, m.table, .pack);
+                    errdefer _ = mlx.mlx_array_free(g);
+                    const u = try innerGemmSortedTableOrderedI8(s, prep.up, up_t, sorted_slots, win, true, m.table, .pack);
+                    break :pair .{ g, u };
+                };
+                defer _ = mlx.mlx_array_free(inner[0]);
+                defer _ = mlx.mlx_array_free(inner[1]);
+                break :mid try midWithScaleViewI8(s, inner[0], inner[1], gate_svh, up_svh, down_suh, sorted_slots, inter, nslots, 0, 0, 0);
+            };
+            defer down_x.deinit();
+            break :blk try innerGemmSortedTableOrderedI8(s, down_x, down_t, sorted_slots, win, true, m.table, .pack);
+        };
+        defer _ = mlx.mlx_array_free(d_inner);
+        return sorted_windows.finishSortedInverse(s, d_inner, m.inverse, down_svh, slots, scores, hidden, rows, topk, mlx.mlx_array_dtype(x));
+    }
     const prep = try pairPrepareFromTokens(s, x, gate_suh, up_suh, sorted_slots, order_i, hidden, nslots, topk);
     var prep0: ?mlx.mlx_array = prep[0];
     var prep1: ?mlx.mlx_array = prep[1];
@@ -2879,12 +2949,7 @@ pub fn moePrefill(
     try stageEval(prep0.?, "token_prepare");
     if (stageProfileOn()) try mlx.check(mlx.mlx_array_eval(prep1.?));
     const win = gemmWindowRows();
-    const aligned = gemmWindowAligned();
-    const gt = mlx.getShape(gate_t);
-    const engine_gpu_meta = host_side.of(s) == 1 and
-        gt[0] >= 1 and gt[0] <= sorted_windows.GPU_WINDOW_MAX_EXPERTS and
-        @rem(hidden, 128) == 0 and topk >= 1 and topk <= REDUCE_MAX_TOPK;
-    const optimized = (window_meta orelse (engine_gpu_meta or sorted_windows.gpuWindowPrefillOn(hidden, gt[2] * 16, gt[0], topk))) and aligned;
+    const optimized = (window_meta orelse (engine_gpu_meta or sorted_windows.gpuWindowPrefillOn(hidden, inter, gt[0], topk))) and aligned;
     const metadata: ?sorted_windows.GpuWindowTable = if (optimized) try sorted_windows.buildGpuWindowTable(s, sorted_slots, order_i, nslots, win, gt[0]) else null;
     defer if (metadata) |m| {
         _ = mlx.mlx_array_free(m.inverse);

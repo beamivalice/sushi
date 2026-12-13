@@ -4504,7 +4504,7 @@ test "exl3 GLM GPU windows match host metadata with zero padded windows" {
             const gpu = metadata.table;
             defer _ = mlx.mlx_array_free(gpu.starts);
             defer _ = mlx.mlx_array_free(gpu.nlives);
-            try std.testing.expectEqual(@as(c_int, @intCast((n + @as(usize, @intCast(win)) - 1) / @as(usize, @intCast(win)) + experts)), gpu.nwin);
+            try std.testing.expectEqual(@as(c_int, @intCast(@min(n, (n + @as(usize, @intCast(win)) - 1) / @as(usize, @intCast(win)) + experts))), gpu.nwin);
             try mlx.check(mlx.mlx_array_eval(gpu.starts));
             try mlx.check(mlx.mlx_array_eval(gpu.nlives));
             const starts = mlx.mlx_array_data_uint32(gpu.starts).?[0..@intCast(gpu.nwin)];
@@ -7781,6 +7781,6 @@ test "exl3 moe_i8_bn64: multi-expert window runs with inactive SGs, KB=1..3, til
     }
 }
 
-test "exl3 uniform verify: serial bytes at 16, sorted Cooler NAX at 24/40/64 and SIMD fallback" {
+test "exl3 uniform verify: serial bytes through 16, Cooler INT8 and FP16 NAX at 17..64 and SIMD fallback" {
     try @import("rate_groups_test.zig").checkWideVerify(false);
 }

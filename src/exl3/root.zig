@@ -249,7 +249,7 @@ fn moeOutputClamped(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.m
         else
             try moeMixedDecode(s, x2, bank, slots_u, sc, K, xd)
     else
-        try kernels.moePrefill(s, x2, g.trellis, g.suh, g.svh, u.trellis, u.suh, u.svh, d.trellis, d.suh, d.svh, slots_u, sc, K, null);
+        try kernels.moePrefillWith(s, x2, g.trellis, g.suh, g.svh, u.trellis, u.suh, u.svh, d.trellis, d.suh, d.svh, slots_u, sc, K, null, sorted_verify);
     defer _ = mlx.mlx_array_free(y);
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
@@ -740,7 +740,6 @@ pub fn moeRagged(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, inds: m
     const y = if (decode)
         try rate_groups.moeDecodeClampedWith(s, x2, rb, slots, sc, K, xd, if (fold) shared.? else null, if (fold) shared_gate else null, 0, .{
             .routed_nax_off = !wideVerifyOn(s, rows),
-            .force_bf16 = true,
         })
     else
         try rate_groups.moePrefill(s, x2, rb, slots, sc, K);
