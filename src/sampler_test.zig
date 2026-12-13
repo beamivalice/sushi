@@ -2184,3 +2184,44 @@ test "shortlistProposalRows: supports MAX_BATCH_ROWS rows on MLX and Cooler and 
         try mlx.check(mlx.mlx_array_eval(out.ids[N - 1]));
     }
 }
+
+test "sampler unbounded top_p shortlist and fallback match full ranking bitwise" {
+    const s = mlx.gpuStream();
+    const v = 1024;
+    var data: [2 * v]f32 = @splat(0);
+    data[17] = 16;
+    data[940] = 16;
+    for ([_]struct { dims: []const c_int, offset: usize = 0, p: f32 = 0.95, fast: bool, dtype: mlx.mlx_dtype = .float32 }{
+        .{ .dims = &.{v}, .fast = true },
+        .{ .dims = &.{ 1, v }, .offset = v, .fast = false },
+        // Uniform row: the last shortlisted token ties the first omitted one.
+        .{ .dims = &.{v}, .offset = v, .p = 255.5 / v, .fast = true },
+        .{ .dims = &.{v}, .offset = v, .p = 256.0 / v, .fast = false },
+        .{ .dims = &.{ 1, 2, v }, .fast = false },
+        .{ .dims = &.{ 1, v }, .p = 0, .fast = true, .dtype = .bfloat16 },
+        .{ .dims = &.{ 1, 1, v }, .fast = true, .dtype = .float16 },
+        .{ .dims = &.{v}, .p = 0.5, .fast = false },
+    }) |case| {
+        const raw = mlx.mlx_array_new_data(data[case.offset..].ptr, case.dims.ptr, @intCast(case.dims.len), .float32);
+        defer _ = mlx.mlx_array_free(raw);
+        var row = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(row);
+        try mlx.check(mlx.mlx_astype(&row, raw, case.dtype, s));
+        var got = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(got);
+        try testing.expectEqual(case.fast, try sut.applyTopPRoute(&got, row, case.p, 0, true, s));
+        var full = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(full);
+        _ = try sut.applyTopPRoute(&full, row, case.p, 0, false, s);
+        try samplerTestExpectSameBits(got, full, mlx.mlx_array_size(row), s);
+    }
+}
+
+test "sampler top_p validates rank even when the nucleus is disabled" {
+    const s = mlx.gpuStream();
+    const scalar = try mlx.newFloat(0);
+    defer _ = mlx.mlx_array_free(scalar);
+    var out = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(out);
+    try testing.expectError(error.UnsupportedSamplerRank, applyTopP(&out, scalar, 1, 0, s));
+}
