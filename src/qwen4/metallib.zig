@@ -959,7 +959,7 @@ pub const specs: []const KernelSpec = &.{
         .fc_filter = idxQNormRopeFcFilter,
     },
 
-    // ── qwen4_hc.zig (8 SIMD kernels) ──
+    // ── qwen4_hc.zig (SIMD + NAX kernels) ──
     .{
         .name = "sushi_hc_read_n",
         .source = qhc.HC_FUSED_N_SOURCE,
@@ -1133,6 +1133,32 @@ pub const specs: []const KernelSpec = &.{
         .outputs = &.{
             .{ .name = "mixed_out", .ty = par("T") },
             .{ .name = "inj_out", .ty = par("T") },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "H", .kind = .fc_int },
+            .{ .name = "R", .kind = .fc_int },
+            .{ .name = "INJ", .kind = .fc_int, .ints = &.{ 0, 1 } },
+        },
+        .fc_filter = hcReadU8NaxFilter,
+    },
+    .{
+        .name = "sushi_hc_read_d8_nax",
+        .nax = true,
+        .header = if (custom.is_codegen) @embedFile("../kernels/hc_prefill_nax_header.metal") else "",
+        .source = if (custom.is_codegen) @embedFile("../kernels/hc_read_d8_nax.metal") else "",
+        .inputs = &.{
+            .{ .name = "xn_in", .ty = par("T") },
+            .{ .name = "dw_q", .ty = fix(.uint32) },
+            .{ .name = "dw_s", .ty = par("T") },
+            .{ .name = "dw_b", .ty = par("T") },
+            .{ .name = "iw", .ty = par("T") },
+        },
+        .outputs = &.{
+            .{ .name = "act_out", .ty = par("T") },
+            .{ .name = "ipart_out", .ty = fix(.float32) },
+            .{ .name = "dpart_out", .ty = fix(.float32) },
+            .{ .name = "cnt", .ty = fix(.uint32) },
         },
         .params = &.{
             .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
