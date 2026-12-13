@@ -49,7 +49,7 @@ pub const SPAN: usize = cfg_mod.attn_span;
 /// is throughput-bound and keeps the matmul chains.
 pub const NARROW_ROWS: usize = @intCast(cfg_mod.narrow_rows);
 
-/// Maximum total rows in a joined decode/verify pass (`NAX_ROWS_MAX`, 32 on M5 NAX).
+/// Maximum total rows in a joined decode/verify pass (`NAX_ROWS_MAX`, 64 on M5 NAX).
 pub const JOINED_NARROW_ROWS: usize = @intCast(exl3.project_rows.NAX_ROWS_MAX);
 
 /// Tests: MLX's quantized matmul rounds its f32 inputs (about 5e-4 relative), so the tight f32 bar
@@ -363,6 +363,47 @@ fn pairNeedsF32Base(p: ?LoraPair) bool {
     return !lp.zero and lp.scale != 0.0 and lp.round == .trainer;
 }
 
+const PairTile = struct { lo: usize, hi: usize, skip: usize = 0 };
+
+/// Each pair prepare requires 17..32 rows. At 33 rows borrow one row
+/// from the first tile and discard its duplicate before SwiGLU.
+pub fn sharedPairTiles(rows: usize) [2]PairTile {
+    std.debug.assert(rows > exl3.project_rows.ROW32_I8_MAX and rows <= JOINED_NARROW_ROWS);
+    const mid = (rows + 1) / 2;
+    const min_rows: usize = exl3.project_rows.ROWS_NAX_BF16_MAX + 1;
+    const start = @min(mid, rows - min_rows);
+    return .{ .{ .lo = 0, .hi = mid }, .{ .lo = start, .hi = rows, .skip = mid - start } };
+}
+
+fn sharedPairTile(sc: *Scope, h: A, a: Stq, b: Stq, mode: exl3.project_rows.Mode) !?[2]A {
+    const raw = try exl3.linear.linearPairSharedI8(sc.s, h, a.p, b.p, a.dec, b.dec, .{ .rows = mode }) orelse return null;
+    const gate = sc.keep(raw[0]) catch |err| {
+        _ = mlx.mlx_array_free(raw[1]);
+        return err;
+    };
+    return .{ gate, try sc.keep(raw[1]) };
+}
+
+fn sharedPairI8(sc: *Scope, h: A, a: Stq, b: Stq, mode: exl3.project_rows.Mode) !?[2]A {
+    const rows = dim(h, 0);
+    if (rows <= exl3.project_rows.ROW32_I8_MAX) return sharedPairTile(sc, h, a, b, mode);
+    if (!mode.i8_row32 or rows > JOINED_NARROW_ROWS or exl3.project_rows.dyn_rows) return null;
+    var tmp = sc.child();
+    defer tmp.deinit();
+    var parts: [2][2]A = undefined;
+    for (sharedPairTiles(rows), &parts) |tile, *part| {
+        const x = try tmp.slice(h, 0, tile.lo, tile.hi);
+        part.* = try sharedPairTile(&tmp, x, a, b, mode) orelse return null;
+        if (tile.skip != 0) {
+            for (part) |*y| y.* = try tmp.slice(y.*, 0, tile.skip, tile.hi - tile.lo);
+        }
+    }
+    return .{
+        try sc.concat(&.{ parts[0][0], parts[1][0] }, 0),
+        try sc.concat(&.{ parts[0][1], parts[1][1] }, 0),
+    };
+}
+
 /// Projects `h` through `ly.shared[0]` (gate) and `ly.shared[1]` (up), returning each in `.float32` when its
 /// LoRA uses `.trainer` rounding and in `dtype(h)` otherwise. Uses the non-destructive stacked `ly.shared_gu`
 /// bank in one STQ launch at decode widths (`rows <= rowsMax(sc.rows)`).
@@ -384,13 +425,8 @@ fn sharedGateUpBase(sc: *Scope, ly: *const Layer, h: A, p0: ?LoraPair, p1: ?Lora
     if (ly.shared[0].stq) |q0| if (ly.shared[1].stq) |q1| {
         var rmode = sc.rows;
         if (f0 or f1) rmode.out_f32 = true;
-        if (try exl3.linear.linearPairSharedI8(sc.s, h, q0.p, q1.p, q0.dec, q1.dec, .{ .rows = rmode })) |raw| {
-            var outs: [2]A = .{ none, none };
-            outs[0] = sc.keep(raw[0]) catch |e| {
-                _ = mlx.mlx_array_free(raw[1]);
-                return e;
-            };
-            outs[1] = try sc.keep(raw[1]);
+        if (try sharedPairI8(sc, h, q0, q1, rmode)) |pair| {
+            var outs = pair;
             if ((f0 or f1) and !f0) outs[0] = try sc.astype(outs[0], dt);
             if ((f0 or f1) and !f1) outs[1] = try sc.astype(outs[1], dt);
             return outs;
@@ -425,12 +461,8 @@ pub fn sharedExpert(sc: *Scope, sl: SharedLayer, h: A) !A {
         var pair: [2]A = .{ none, none };
         var shared = try Lin.applyShared(sc, h, &.{ &ly.shared[0], &ly.shared[1] }, &pair);
         if (!shared) if (ly.shared[0].stq) |q0| if (ly.shared[1].stq) |q1| {
-            if (try exl3.linear.linearPairSharedI8(sc.s, h, q0.p, q1.p, q0.dec, q1.dec, .{ .rows = sc.rows })) |raw| {
-                pair[0] = sc.keep(raw[0]) catch |e| {
-                    _ = mlx.mlx_array_free(raw[1]);
-                    return e;
-                };
-                pair[1] = try sc.keep(raw[1]);
+            if (try sharedPairI8(sc, h, q0, q1, sc.rows)) |raw| {
+                pair = raw;
                 shared = true;
             }
         };

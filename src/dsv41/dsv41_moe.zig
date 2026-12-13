@@ -632,8 +632,16 @@ pub fn stqRoutedEarly(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *co
     return stqRoutedEarlyWith(sc, dec, limit, rb, x, slots, wts, shared, early, keep, true, false);
 }
 
+/// Adaptive banks need every served width plus a separate wide prefill probe.
+/// The last two probes can both be 64 rows but require different pipelines.
+pub fn adaptiveWarmProbe(index: usize, cap: usize) struct { rows: usize, joined: bool } {
+    std.debug.assert(index <= cap);
+    if (index == cap) return .{ .rows = 64, .joined = false };
+    return .{ .rows = index + 1, .joined = index >= exl3.kernels.DECODE_ROWS_MAX };
+}
+
 /// Whether a `17..JOINED_NARROW_ROWS` joined `.rows` pass stays on the decode MoE entry
-/// (`moeDecodeClampedWith`, which redirects `17..32` NAX rows to sorted INT8/BF16 NAX MoE with
+/// (`moeDecodeClampedWith`, which redirects `17..64` NAX rows to sorted INT8/BF16 NAX MoE with
 /// `finishSortedInverseSharedExpand` / `finishSortedInverseShared`, and widens non-NAX SIMD fallback to
 /// `group = 4` + `downFinishReduceSharedExpand`) paired with INT8 NAX row-32 `sharedExpert`, instead of
 /// falling off the 16-row cliff into `moePrefillSharedFusedEarly`.
@@ -647,7 +655,7 @@ pub fn joinedDecodeMoeRow(rows: usize, top_k: usize, rows_mode: exl3.project_row
 }
 
 /// Host-testable resolution of the EXL3 ragged MoE decode policy and arm selected by `stqRouted`
-/// for a joined `17..32`-row pass (`joinedDecodeMoeRow == true`) given bank geometry, expand state,
+/// for a joined `17..64`-row pass (`joinedDecodeMoeRow == true`) given bank geometry, expand state,
 /// active device profile, and policy overrides.
 pub fn joinedDecodeMoeDispatch(
     rows: usize,
@@ -864,7 +872,7 @@ pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r: kernels.Rou
         if (early and !resident_engine) try w_mod.submitWith(r.idx, ride);
         // A wide chunk's shared expert rides the routed launches when the trellis chain takes it there, and so does a
         // resident layer's at decode widths: no host read of its picks waits for a chain of its own to hide behind.
-        // Joined 17..32-row resident passes keep the `moeDecodeClampedWith` entry (sorted INT8/BF16 NAX MoE on
+        // Joined 17..64-row resident passes keep the `moeDecodeClampedWith` entry (sorted INT8/BF16 NAX MoE on
         // matrix-unit GPUs, `group = 4` SIMD fallback off-NAX) paired with INT8 NAX row-32 `sharedExpert` and
         // folded `hcExpand` epilogue (`!wide`, `!rides`).
         const joined_decode = resident and joinedDecodeMoeRow(rows, ly.top_k, ctx.rows);
@@ -2425,4 +2433,46 @@ test "dsv41 SpecRing: FIFO settle, LIFO rollback order, fixed undo arbitration, 
     try t.expect(!shouldRideSpecCB(true, 2, 0, false));
     try t.expect(!shouldRideSpecCB(true, 1, 0, true));
     try t.expect(!shouldRideSpecCB(false, 2, 0, true));
+}
+
+test "dsv41 joined NAX dispatch and adaptive warm widths preserve the separate prefill probe" {
+    const t = std.testing;
+    const m5 = exl3.device.Profile.from("applegpu_g17d", .{ .major = 26, .minor = 4 }, false);
+    const mode: exl3.project_rows.Mode = .{ .exact = true, .wide = true, .i8_row32 = true };
+    for (12..17) |r| {
+        try t.expect(!joinedDecodeMoeRow(r, 6, mode));
+        const n: c_int = @intCast(r);
+        const dp = exl3.policy.decodePolicy(.ungated_fused, .{ .hidden = 5120, .inter = 2304, .experts = 384, .topk = 6, .tile_major = true }, n, n * 6, m5, false, .{});
+        try t.expect(!dp.routed_nax_prefill);
+        try t.expectEqual(2, dp.group);
+    }
+    for (17..65) |r| {
+        const probe = adaptiveWarmProbe(r - 1, 64);
+        try t.expectEqual(r, probe.rows);
+        try t.expect(probe.joined);
+        for ([_]bool{ false, true }) |expand| {
+            const d = joinedDecodeMoeDispatch(r, 6, 384, 5120, 2304, true, expand, mode, m5, .{}).?;
+            try t.expectEqual(if (expand) exl3.policy.RaggedDecodeArm.sorted_nax_shared_expand else .sorted_nax_shared, d.arm);
+        }
+    }
+    for ([_]usize{ 16, 24, 32, 64 }) |cap| {
+        const prefill = adaptiveWarmProbe(cap, cap);
+        try t.expectEqual(64, prefill.rows);
+        try t.expect(!prefill.joined);
+    }
+}
+
+test "dsv41 shared INT8 gate and up tiles cover each joined row once" {
+    const t = std.testing;
+    for (33..65) |rows| {
+        const tiles = w_mod.sharedPairTiles(rows);
+        var next: usize = 0;
+        for (tiles) |tile| {
+            try t.expect(tile.hi <= rows);
+            try t.expect(tile.hi - tile.lo >= 17 and tile.hi - tile.lo <= 32);
+            try t.expectEqual(next, tile.lo + tile.skip);
+            next = tile.hi;
+        }
+        try t.expectEqual(rows, next);
+    }
 }
