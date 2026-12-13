@@ -107,8 +107,8 @@ pub fn plannerObservesPlainRows(xfm: *const Trunk) bool {
 /// reads only config/trunk facts, never per-arch dimensions.
 ///
 /// Eligible: a text-only, unstarted, uncancelled prompt on a resident-expert qwen4 trunk with no LoopCD runtime,
-/// whose remaining (uncached) tail fits one joint chunk span. Refused: warm/replayed slots, vision/media/M-RoPE,
-/// deferred drafter/DFlash wiring, per-token logprobs, speech, a restores-in-flight driver, streamed experts
+/// whose uncached suffix fits one joint chunk plus a tail. Native MTP consumes the same suffix captures
+/// after prefix reuse. Refused: vision/media/M-RoPE, DFlash, per-token logprobs, in-flight restores, streamed experts
 /// (their per-row fill engines cannot ride the joined stream), and any prompt past `PACKED_GROUP_MAX_TAIL`.
 pub fn packedPrefillEligible(slot: *const Slot) bool {
     const cfg = slot.model.config orelse return false;
@@ -123,11 +123,19 @@ pub fn packedPrefillEligible(slot: *const Slot) bool {
     if (slot.mrope.pos != null) return false;
     if (slot.top_logprobs != null) return false;
     if (slot.dflash != null) return false;
-    if (slot.enable_drafter and slot.mtp != null) return false;
+    const suffix = slot.full_prompt.len -| slot.cached_tokens;
+    if (suffix == 0 or suffix > @import("../prefill_job.zig").PACKED_GROUP_MAX_TAIL) return false;
+    if (slot.enable_mtp and slot.mtp != null) {
+        if (xfm.arch_state.qwen4.plans) |p| {
+            if (!p.has_mtp) return false;
+            // Both forwards finish before the first take. A wide chunk and wide tail need separate owners.
+            if (suffix > @import("../mtp.zig").MAX_DEPTH + 1 and
+                (p.wide_hidden_all_fixed[0] == null or p.wide_hidden_all_fixed[1] == null)) return false;
+        }
+    }
     if (slot.prefillDriver()) |sp| {
         if (sp.lookup != null or sp.job != null) return false;
     }
-    if (slot.full_prompt.len == 0 or slot.full_prompt.len -| slot.cached_tokens > @import("../prefill_job.zig").PACKED_GROUP_MAX_TAIL) return false;
     return true;
 }
 
@@ -138,6 +146,10 @@ pub fn packedMaxTokens(xfm: *const Trunk) usize {
     if (xfm.arch_state.qwen4.plans) |p| {
         const wide_cap: usize = @max(p.region_rows, @as(usize, @intCast(@max(p.wide_rows_cap, 0))));
         const ids_cap: usize = @intCast(@max(p.ids_cap, 1));
+        // A non-drafting peer can also force the entire span onto the wide path.
+        if (p.has_mtp and (p.wide_hidden_all_fixed[0] == null or p.wide_hidden_all_fixed[1] == null))
+            return @min(ids_cap, @import("../mtp.zig").MAX_DEPTH + 1);
+        if (p.has_mtp and wide_cap == 0) return @min(ids_cap, 64); // makePassFixed's wide hidden capacity
         if (wide_cap > 0) return @min(wide_cap, ids_cap);
         return @min(prefill_job.PACKED_GROUP_MAX_TAIL * 4, ids_cap);
     }

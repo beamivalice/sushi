@@ -590,3 +590,65 @@ test "releaseRequestState frees grouped Cooler slot SSM/QSA state, detaches grou
     try testing.expect(!group.live);
     try testing.expectEqual(@as(usize, 0), group.n);
 }
+
+test "qwen4 packed prefill admits cold and cached MTP text but rejects DFlash, LoopCD, vision and long tails" {
+    const qwen4_sched = @import("qwen4_sched.zig");
+    const eligible = qwen4_sched.packedPrefillEligible;
+    var xfm: Trunk = undefined;
+    var lm: LoadedModel = undefined;
+    var slot = @import("../arch/sched.zig").testSlot(&xfm, &lm, .{ .model_type = "qwen4_exp" });
+    lm.config = &xfm.config;
+    xfm.expert_stream = null;
+    xfm.arch_state = .{ .qwen4 = .{} };
+    var ids: [@import("../prefill_job.zig").PACKED_GROUP_MAX_TAIL + 1]u32 = undefined;
+    slot.full_prompt = ids[0..5];
+    slot.enable_mtp = true;
+    slot.enable_drafter = false;
+    slot.mtp = .{ .u = undefined };
+    try testing.expect(eligible(&slot));
+    // Zero uncached suffix (cached_tokens >= full_prompt.len) must be rejected.
+    slot.cached_tokens = 5;
+    try testing.expect(!eligible(&slot));
+    slot.cached_tokens = 9;
+    try testing.expect(!eligible(&slot));
+    slot.cached_tokens = 0;
+
+    var flash: @import("../dflash.zig").DflashModel = undefined;
+    slot.dflash = &flash;
+    try testing.expect(!eligible(&slot));
+    slot.dflash = null;
+    var lp: @import("qwen4_loop_rt.zig").LoopRuntime = undefined;
+    lp.depth = 2;
+    xfm.arch_state.qwen4.loop = &lp;
+    try testing.expect(!eligible(&slot));
+    xfm.arch_state.qwen4.loop = null;
+    slot.vision_embeddings = .{ .ctx = null };
+    try testing.expect(!eligible(&slot));
+    slot.vision_embeddings = null;
+    slot.full_prompt = &ids;
+    try testing.expect(!eligible(&slot));
+    slot.cached_tokens = 1;
+    try testing.expect(eligible(&slot));
+    var plans: @import("qwen4_plan.zig").Plans = .{ .gpa = testing.allocator, .reach = 4096, .ids_cap = 2048, .region_rows = 1024 };
+    xfm.arch_state.qwen4.plans = &plans;
+    // Real MTP slot (enable_mtp=true, enable_drafter=false) must be refused when Cooler plan lacks MTP.
+    try testing.expect(!eligible(&slot));
+    // Non-MTP slot is still admitted when Cooler plan lacks MTP.
+    slot.enable_mtp = false;
+    try testing.expect(eligible(&slot));
+    slot.enable_mtp = true;
+
+    plans.has_mtp = true;
+    const small_cap = @import("../mtp.zig").MAX_DEPTH + 1;
+    try testing.expect(!eligible(&slot));
+    try testing.expectEqual(small_cap, qwen4_sched.packedMaxTokens(&xfm));
+    plans.wide_hidden_all_fixed[0] = .{ .ctx = null };
+    try testing.expect(!eligible(&slot));
+    try testing.expectEqual(small_cap, qwen4_sched.packedMaxTokens(&xfm));
+    plans.wide_hidden_all_fixed[1] = .{ .ctx = null };
+    try testing.expect(eligible(&slot));
+    try testing.expectEqual(@as(usize, 1024), qwen4_sched.packedMaxTokens(&xfm));
+    plans.wide_hidden_all_fixed = @splat(null);
+    slot.cached_tokens = ids.len - 5;
+    try testing.expect(eligible(&slot));
+}
