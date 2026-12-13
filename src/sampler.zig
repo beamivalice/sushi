@@ -1625,6 +1625,7 @@ pub fn applyTopK(res: *mlx.mlx_array, logits: mlx.mlx_array, k: u32, s: mlx.mlx_
     // with the k-th, and bf16 logits tie at the top constantly on a 250k vocab —
     // top_k 1 stopped being greedy.
     const shape = mlx.getShape(logits);
+    if (shape.len == 0 or shape.len > SAMPLER_MAX_NDIM) return error.UnsupportedSamplerRank;
     const v: usize = @intCast(shape[shape.len - 1]);
     if (k == 0 or k >= v) return mlx.check(mlx.mlx_array_set(res, logits));
     var vals = mlx.mlx_array_new();
