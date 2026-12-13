@@ -71,7 +71,7 @@ chat() {
     CODE=$(curl -s -o "$WORK/reply.json" -w '%{http_code}' -H 'Content-Type: application/json' -d "{\"model\":\"$ID\",\"messages\":[{\"role\":\"user\",\"content\":\"$(date +%s).$SEQ $PROMPT\"}],\"reasoning_effort\":\"$1\",\"max_tokens\":${3:-700},\"temperature\":0${2:+,$2}}" "$SUSHI_URL/v1/chat/completions")
     SEG=$(_sushi_tail_from "$SUSHI_LOG" "$off")
 }
-rendered_effort() { sed -n 's/.*\[chat\] template kwargs: .* reasoning_effort=\([^ ]*\) .*/\1/p' <<< "$SEG"; }
+rendered_effort() { sed -n 's/.*\[chat\] template kwargs: .* reasoning_effort=\([^ ]*\).*/\1/p' <<< "$SEG" | tail -n 1; }
 BUILTIN_ROW=$(row)
 echo "[$ARCH] built-in row: $BUILTIN_ROW"
 check "GET /v1/settings carries the $ARCH table" "$(curl -s "$SUSHI_URL/v1/settings" | jq -r --arg f "$ARCH" '[.effort.families[] | select(.family == $f)] | length')" 1
