@@ -3064,3 +3064,192 @@ test "R2P-07: captureRingMarks drops swallowed MLX latch on fault without poison
     try testing.expect(!marks[0].entries[0].initialized);
     try mlx.checkError();
 }
+
+test "issue #1053: KVCache.snapshot non-sole buffers refuse arena update and detach in growToReservation" {
+    try mlx.requireGpu();
+    const core = @import("tensor/core.zig");
+    const s = mlx.engine.stream();
+    const eng_was = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer mlx.engine.enabled = eng_was;
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    const page: u64 = 1 << 20;
+    try core.arenaFor(.{ .g = page, .h = page });
+    defer core.arenaRelease() catch {};
+
+    var cache = try KVCache.initWithConfig(testing.allocator, 1, KVQuantConfig.dense);
+    defer cache.deinit();
+    cache.reserve(64);
+    cache.bound(64);
+
+    {
+        const wide = mlx.engine.widePhase();
+        defer wide.end();
+        var k0 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k0);
+        var v0 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(v0);
+        try mlx.check(mlx.mlx_ones(&k0, &[_]c_int{ 1, 2, 4, 16 }, 4, .bfloat16, s));
+        try mlx.check(mlx.mlx_ones(&v0, &[_]c_int{ 1, 2, 4, 16 }, 4, .bfloat16, s));
+        var dv0 = try cache.update(0, k0, v0, s, 0);
+        dv0.deinit();
+    }
+
+    // Take a snapshot: leaves `shared_view == false` while bumping refcount on keys/values to 2.
+    var snap = try cache.snapshot();
+    defer snap.deinit();
+    try testing.expect(!cache.entries[0].shared_view);
+    const k_ptr0 = mlx.engine.storePointer(cache.entries[0].keys.array);
+    const v_ptr0 = mlx.engine.storePointer(cache.entries[0].values.array);
+
+    // 1. Inside an active arena, `update` must refuse non-sole keys/values without CoWing onto the arena.
+    {
+        try core.beginWide();
+        errdefer core.abortWide();
+        {
+            var k1 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(k1);
+            var v1 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(v1);
+            try mlx.check(mlx.mlx_ones(&k1, &[_]c_int{ 1, 2, 1, 16 }, 4, .bfloat16, s));
+            try mlx.check(mlx.mlx_ones(&v1, &[_]c_int{ 1, 2, 1, 16 }, 4, .bfloat16, s));
+            try testing.expectError(error.FixedBlocksHeld, cache.update(0, k1, v1, s, 0));
+            _ = core.takeRefusal();
+        }
+        try core.endWide();
+    }
+    try testing.expectEqual(k_ptr0, mlx.engine.storePointer(cache.entries[0].keys.array));
+    try testing.expectEqual(v_ptr0, mlx.engine.storePointer(cache.entries[0].values.array));
+
+    // 2. Outside the arena, `growToReservation` detects non-sole buffers and detaches them even
+    //    when capacity already meets `reserve_tokens` and `shared_view == false`.
+    try cache.growToReservation(s);
+    try testing.expect(mlx.engine.storePointer(cache.entries[0].keys.array) != k_ptr0);
+    try testing.expect(mlx.engine.storePointer(cache.entries[0].values.array) != v_ptr0);
+
+    // 3. Subsequent `update` inside an active arena succeeds strictly in-place with 0 escapes.
+    {
+        try core.beginWide();
+        errdefer core.abortWide();
+        {
+            var k2 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(k2);
+            var v2 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(v2);
+            try mlx.check(mlx.mlx_ones(&k2, &[_]c_int{ 1, 2, 1, 16 }, 4, .bfloat16, s));
+            try mlx.check(mlx.mlx_ones(&v2, &[_]c_int{ 1, 2, 1, 16 }, 4, .bfloat16, s));
+            var dv2 = try cache.update(0, k2, v2, s, 0);
+            dv2.deinit();
+        }
+        try core.endWide();
+    }
+    try testing.expectEqual(@as(usize, 5), cache.entries[0].offset);
+    var probe = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(probe);
+    try mlx.check(mlx.mlx_add(&probe, cache.entries[0].keys.array, cache.entries[0].keys.array, s));
+    try mlx.check(mlx.mlx_array_eval(probe));
+}
+
+test "issue #1053: PersistentSsmGroup fixed-ring rollback inside narrow arena patches row without escaping" {
+    try mlx.requireGpu();
+    const core = @import("tensor/core.zig");
+    const fixed_ring = @import("tensor/plan/fixed_ring.zig");
+    const ssm_cache = @import("ssm_cache.zig");
+    const s = mlx.engine.stream();
+    const eng_was = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer mlx.engine.enabled = eng_was;
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    const page: u64 = 1 << 20;
+    try core.arenaFor(.{ .g = page, .h = page });
+    defer core.arenaRelease() catch {};
+
+    var merged = [_]ssm_cache.SSMCacheEntry{.{
+        .conv_state = .{ .ctx = null },
+        .ssm_state = .{ .ctx = null },
+        .initialized = true,
+    }};
+    defer ssm_cache.ssmFreeMergedLayer(&merged[0]);
+
+    var entry: ssm_cache.SSMCacheEntry = .{
+        .conv_state = .{ .ctx = null },
+        .ssm_state = .{ .ctx = null },
+        .initialized = true,
+    };
+    defer {
+        if (entry.conv_state.ctx != null) _ = mlx.mlx_array_free(entry.conv_state);
+        if (entry.ssm_state.ctx != null) _ = mlx.mlx_array_free(entry.ssm_state);
+        ssm_cache.ssmFreeSpecCapture(&entry);
+        ssm_cache.ssmFreeFixed(&entry);
+    }
+
+    {
+        const w = core.widePhase();
+        defer w.end();
+        try fixed_ring.ensureSlice(&merged[0].conv_fixed, 16, .float32, s);
+        try fixed_ring.ensureSlice(&merged[0].ssm_fixed, 8, .float32, s);
+        const init_conv = [_]f32{ 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2 };
+        const init_ssm = [_]f32{ 10, 10, 10, 10, 20, 20, 20, 20 };
+        const mc_src = try mlx.newData(&init_conv, &[_]c_int{ 2, 2, 4 }, .float32);
+        defer _ = mlx.mlx_array_free(mc_src);
+        const ms_src = try mlx.newData(&init_ssm, &[_]c_int{ 2, 1, 2, 2 }, .float32);
+        defer _ = mlx.mlx_array_free(ms_src);
+        merged[0].conv_state = try fixed_ring.storeFixedPair(&merged[0].conv_fixed, &merged[0].conv_turn, mc_src, 16, s);
+        merged[0].ssm_state = try fixed_ring.storeFixedPair(&merged[0].ssm_fixed, &merged[0].ssm_turn, ms_src, 8, s);
+
+        try fixed_ring.ensureSlice(&entry.conv_fixed, 8, .float32, s);
+        try fixed_ring.ensureSlice(&entry.ssm_fixed, 4, .float32, s);
+        const seq_vals = [_]f32{ 77, 78, 79, 80, 99, 99, 99, 99 };
+        entry.spec_state_seq = try mlx.newData(&seq_vals, &[_]c_int{ 2, 1, 1, 2, 2 }, .float32);
+        const cin_vals = [_]f32{
+            0, 0, 0, 0,
+            5, 6, 7, 8,
+            9, 10, 11, 12,
+            0, 0, 0, 0,
+        };
+        entry.spec_conv_input = try mlx.newData(&cin_vals, &[_]c_int{ 1, 4, 4 }, .float32);
+    }
+
+    var group: ssm_cache.PersistentSsmGroup = .{
+        .layers = &merged,
+        .live = true,
+    };
+    entry.group = &group;
+    entry.group_layer = 0;
+    entry.group_row = 0;
+
+    // 1. Roll back inside an active narrow arena (matching mtp_round's glue_rb):
+    //    must patch row 0 into the sole ping-pong slot of merged[0], settle eagerly, and leave 0 escapes.
+    {
+        try core.beginNarrow();
+        errdefer core.abortNarrow();
+        try ssm_cache.ssmRollbackFromCapture(&entry, 0, 2, s);
+        try core.endNarrow();
+    }
+
+    // 2. Subsequent batched forward inside an active wide arena binding `merged[0]` must succeed
+    //    without CoW or panic, with row 0 updated and row 1 untouched.
+    {
+        try core.beginWide();
+        errdefer core.abortWide();
+        {
+            var c_sum = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(c_sum);
+            try mlx.check(mlx.mlx_add(&c_sum, merged[0].conv_state, merged[0].conv_state, s));
+            var s_sum = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(s_sum);
+            try mlx.check(mlx.mlx_add(&s_sum, merged[0].ssm_state, merged[0].ssm_state, s));
+        }
+        try core.endWide();
+    }
+    try mlx.check(mlx.mlx_array_eval(merged[0].conv_state));
+    try mlx.check(mlx.mlx_array_eval(merged[0].ssm_state));
+    const got_c = mlx.mlx_array_data_float32(merged[0].conv_state).?[0..16];
+    const got_s = mlx.mlx_array_data_float32(merged[0].ssm_state).?[0..8];
+    try testing.expectEqualSlices(f32, &.{ 5, 6, 7, 8, 9, 10, 11, 12, 2, 2, 2, 2, 2, 2, 2, 2 }, got_c);
+    try testing.expectEqualSlices(f32, &.{ 77, 78, 79, 80, 20, 20, 20, 20 }, got_s);
+}

@@ -493,6 +493,9 @@ pub const Trunk = struct {
     /// offset: every layer of one decode step shares the row, the next token
     /// replaces it.
     qk_angle_cache: [2]QkAngleSlot = .{ .{}, .{} },
+    /// Set by an arch plan executor (`beginExec` -> `clearExecCaches`) while it owns the active
+    /// plan/arena and guarantees `clearQkAngleCache` runs before leaving the region.
+    qk_angle_cache_owned: bool = false,
 
     yarn: YarnTables = .{},
 

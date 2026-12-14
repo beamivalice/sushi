@@ -1962,22 +1962,61 @@ test "qkAngleRowsFor keys cache slot on mscale" {
     xfm.allocator = std.testing.allocator;
     xfm.s = s;
     xfm.qk_angle_cache = .{ .{}, .{} };
+    xfm.qk_angle_cache_owned = false;
     defer xfm.clearQkAngleCache();
 
     const base = mlx.mlx_optional_float{ .value = 10_000_000.0, .has_value = true };
     const no_freqs = mlx.mlx_array{ .ctx = null };
     const scaled = try xfm.qkAngleRowsFor(1, 64, base, no_freqs, 4093, 1, 1.35);
+    defer scaled.deinit();
     var scaled_copy = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(scaled_copy);
-    try mlx.check(mlx.mlx_copy(&scaled_copy, scaled, s));
+    try mlx.check(mlx.mlx_copy(&scaled_copy, scaled.arr, s));
     try mlx.check(mlx.mlx_array_eval(scaled_copy));
 
     // Same (family, offset, rd, rows) with mscale=1.0 must NOT alias the cached 1.35 table.
     const unscaled = try xfm.qkAngleRowsFor(1, 64, base, no_freqs, 4093, 1, 1.0);
+    defer unscaled.deinit();
     const ref_unscaled = try ropeAngleRows(s, 64, base, no_freqs, 4093, 1, std.testing.allocator, 1.0);
     defer _ = mlx.mlx_array_free(ref_unscaled);
-    try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(unscaled, ref_unscaled, s));
-    try std.testing.expect((try attn256MaxDiff(unscaled, scaled_copy, s)) > 0.1);
+    try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(unscaled.arr, ref_unscaled, s));
+    try std.testing.expect((try attn256MaxDiff(unscaled.arr, scaled_copy, s)) > 0.1);
+}
+
+test "issue #1053: qkAngleRowsFor stays transient inside unowned active arena without caching" {
+    try mlx.requireGpu();
+    const core = @import("../tensor/core.zig");
+    const s = mlx.engine.stream();
+    const eng_was = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer mlx.engine.enabled = eng_was;
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    const page: u64 = 1 << 20;
+    try core.arenaFor(.{ .g = page, .h = page });
+    defer core.arenaRelease() catch {};
+
+    var xfm: Trunk = undefined;
+    xfm.allocator = std.testing.allocator;
+    xfm.s = s;
+    xfm.qk_angle_cache = .{ .{}, .{} };
+    xfm.qk_angle_cache_owned = false;
+    defer xfm.clearQkAngleCache();
+
+    const base = mlx.mlx_optional_float{ .value = 10_000_000.0, .has_value = true };
+    const no_freqs = mlx.mlx_array{ .ctx = null };
+    {
+        try core.beginWide();
+        errdefer core.abortWide();
+        {
+            const angles = try xfm.qkAngleRowsFor(0, 64, base, no_freqs, 17, 4, 1.0);
+            defer angles.deinit();
+            try std.testing.expect(angles.owned);
+            try std.testing.expect(xfm.qk_angle_cache[0].arr.ctx == null);
+        }
+        try core.endWide();
+    }
 }
 
 test "qk norm rope fused: bit-identical to the composed chain (sliding, rd=128)" {

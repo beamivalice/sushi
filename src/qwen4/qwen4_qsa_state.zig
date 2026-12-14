@@ -1636,6 +1636,10 @@ fn rollbackQsaAux(entry: *SSMCacheEntry, accepted: u32, verify_len: u32, s: mlx.
             const ratio = @max(entry.qsa_ratio, 1);
             if (entry.aux_state.ctx == null) {
                 if (keep < 0 or keep > hist or @mod(keep, ratio) != 0) return error.QsaRollbackBeyondRing;
+                if (mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+                    core.setRefusal("qsa.rollbackQsaAux: fallback pooled materialization refused during an active arena execution");
+                    return error.FixedBlocksHeld;
+                }
                 try truncatePooled(&entry.qsa_pooled, keep, entry.qsa_ratio, s, true);
                 entry.qsa_hist_rows = keep;
                 const acc = qsaAccel(entry);
@@ -1651,6 +1655,10 @@ fn rollbackQsaAux(entry: *SSMCacheEntry, accepted: u32, verify_len: u32, s: mlx.
                 if (keep < 0 or drop_tail < 0 or drop_tail > ks[1]) return error.QsaRollbackBeyondRing;
                 const new_held = ks[1] - drop_tail;
                 if (new_held < @mod(keep, ratio)) return error.QsaRollbackBeyondRing;
+                if (mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+                    core.setRefusal("qsa.rollbackQsaAux: fallback aux materialization refused during an active arena execution");
+                    return error.FixedBlocksHeld;
+                }
                 const owned: mlx.mlx_array = if (new_held > 0) blk: {
                     const start = [_]c_int{ 0, 0, 0 };
                     const stop = [_]c_int{ ks[0], new_held, ks[2] };
@@ -2014,6 +2022,10 @@ pub fn truncatePooled(pooled: *mlx.mlx_array, keep_rows: c_int, ratio: c_int, s:
 /// half of `capBufAppend`, done once. A tight seed made the next append grow (two full passes
 /// over the prefix, ~81 ms at 393k). Byte-identical to the pair it replaces.
 pub fn seedCapBuf(s: mlx.mlx_stream, src: mlx.mlx_array, axis: usize, reserve: usize) !mlx_pages.InPlace {
+    if (mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+        core.setRefusal("qsa.seedCapBuf: capacity buffer allocation refused during an active arena execution");
+        return error.FixedBlocksHeld;
+    }
     const sh = mlx.getShape(src);
     const nd: usize = sh.len;
     std.debug.assert(nd <= 4 and axis < nd);
@@ -2052,6 +2064,10 @@ fn pagedAxis(s: mlx.mlx_stream, like: mlx.mlx_array, axis: usize, len: usize) us
 /// Replaces `buf`, which holds `count` rows along `axis`, by a buffer of `new_cap` rows (on MLX's page grid) that has those rows
 /// at its front: the shape and dtype of `like` (a chunk that is appended, or `buf` itself) give its other dimensions.
 pub fn growCapBuf(s: mlx.mlx_stream, buf: *mlx_pages.InPlace, count: c_int, axis: usize, like: mlx.mlx_array, new_cap: usize) !void {
+    if (mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+        core.setRefusal("qsa.growCapBuf: capacity buffer growth refused during an active arena execution");
+        return error.FixedBlocksHeld;
+    }
     const csh = mlx.getShape(like);
     const nd: usize = csh.len;
     const dtype = mlx.mlx_array_dtype(like);
@@ -2090,11 +2106,21 @@ pub fn capBufAppend(s: mlx.mlx_stream, buf: *mlx_pages.InPlace, view: *mlx.mlx_a
     const nd: usize = csh.len;
     std.debug.assert(nd <= 4 and axis < nd);
     const add = csh[axis];
-    if (view.ctx != null) _ = mlx.mlx_array_free(view.*);
-    view.* = .{ .ctx = null };
 
     const cap: usize = if (buf.array.ctx != null) @intCast(mlx.getShape(buf.array)[axis]) else 0;
     const plan = qsaKeyAppendPlan(@intCast(count.*), cap, @intCast(add), hold, ratio);
+    if (mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+        if (plan.new_cap != cap or buf.array.ctx == null or !mlx.engine.isOurs(buf.array)) {
+            core.setRefusal("qsa.capBufAppend: capacity buffer missing or undersized during an active arena execution");
+            return error.FixedBlocksHeld;
+        }
+        if (!(try mlx.engine.soleWithView(buf.array, view.*))) {
+            core.setRefusal("qsa.capBufAppend: capacity buffer is held by another live view during an active arena execution");
+            return error.FixedBlocksHeld;
+        }
+    }
+    if (view.ctx != null) _ = mlx.mlx_array_free(view.*);
+    view.* = .{ .ctx = null };
     var start = [_]c_int{ 0, 0, 0, 0 };
     var stop = [_]c_int{ 0, 0, 0, 0 };
     const strides = [_]c_int{ 1, 1, 1, 1 };
@@ -2351,6 +2377,10 @@ pub fn qsaScoreBank(self: *Trunk, entry: *SSMCacheEntry, batch: c_int, nb: c_int
         break :blk mlx.mlx_array_dtype(arr) == .float32 and ash.len == 4 and ash[0] == batch and ash[1] == 1 and ash[2] == idx_hd and ash[3] >= nb;
     } else false;
     if (!keep_buf) {
+        if (mlx.engine.isStream(self.s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+            core.setRefusal("qsa.qsaScoreBank: score buffer missing or undersized during an active arena execution");
+            return error.FixedBlocksHeld;
+        }
         acc.score_buf.deinit();
         acc.score_buf = .none;
     }
@@ -2389,9 +2419,6 @@ pub fn qsaInstallRing(_: *Trunk, entry: *SSMCacheEntry, src: mlx.mlx_array, s: m
         ));
         view = tmp;
     }
-    if (entry.aux_state.ctx != null) _ = mlx.mlx_array_free(entry.aux_state);
-    entry.aux_state = .{ .ctx = null };
-    acc.key_rows = 0;
     const is_ring_buf = struct {
         fn ok(buf: *const mlx_pages.InPlace, b: c_int, hd: c_int, stream: mlx.mlx_stream) bool {
             const arr = buf.array;
@@ -2400,6 +2427,18 @@ pub fn qsaInstallRing(_: *Trunk, entry: *SSMCacheEntry, src: mlx.mlx_array, s: m
             return mlx.mlx_array_dtype(arr) == .bfloat16 and ash.len == 3 and ash[0] == b and ash[1] >= QSA_RING_ROWS and ash[2] == hd and buf.writable(stream);
         }
     }.ok;
+    const arena_on = mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive();
+    if (arena_on) {
+        const primary_ok = is_ring_buf(&acc.key_buf, sh[0], sh[2], s) and mlx.engine.isOurs(acc.key_buf.array) and try mlx.engine.soleWithView(acc.key_buf.array, entry.aux_state);
+        const alt_ok = !primary_ok and is_ring_buf(&acc.key_alt, sh[0], sh[2], s) and mlx.engine.isOurs(acc.key_alt.array) and try mlx.engine.sole(acc.key_alt.array);
+        if (!primary_ok and !alt_ok) {
+            core.setRefusal("qsa.qsaInstallRing: raw key ring missing or held by another live view during an active arena execution");
+            return error.FixedBlocksHeld;
+        }
+    }
+    if (entry.aux_state.ctx != null) _ = mlx.mlx_array_free(entry.aux_state);
+    entry.aux_state = .{ .ctx = null };
+    acc.key_rows = 0;
     // If an external snapshot/rollback shares `key_buf`, flip to `key_alt` before writing in-place.
     if (mlx.engine.isStream(s) and is_ring_buf(&acc.key_buf, sh[0], sh[2], s) and mlx.engine.isOurs(acc.key_buf.array) and !(try mlx.engine.sole(acc.key_buf.array))) {
         if (is_ring_buf(&acc.key_alt, sh[0], sh[2], s) and (!mlx.engine.isOurs(acc.key_alt.array) or try mlx.engine.sole(acc.key_alt.array))) {
@@ -2419,6 +2458,10 @@ pub fn qsaInstallRing(_: *Trunk, entry: *SSMCacheEntry, src: mlx.mlx_array, s: m
         updated = .{ .ctx = null };
         try acc.key_buf.landed(s);
     } else {
+        if (arena_on) {
+            core.setRefusal("qsa.qsaInstallRing: ring allocation refused during an active arena execution");
+            return error.FixedBlocksHeld;
+        }
         acc.key_buf.deinit();
         acc.key_buf = .none;
         // The ring's own fixed rows, shared with `src`: a ring keeps its size off the page grid.
@@ -2673,6 +2716,10 @@ pub fn qsaAppendKeys(self: *Trunk, entry: *SSMCacheEntry, k_raw: mlx.mlx_array, 
                 acc.key_rows = 0;
             }
         } else {
+            if (mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+                core.setRefusal("qsa.qsaAppendKeys: raw key ring missing or mismatched during an active arena execution");
+                return error.FixedBlocksHeld;
+            }
             acc.key_buf.deinit();
             acc.key_buf = .none;
             acc.key_rows = 0;
@@ -2688,6 +2735,14 @@ pub fn qsaAppendKeys(self: *Trunk, entry: *SSMCacheEntry, k_raw: mlx.mlx_array, 
     if (add >= QSA_RING_ROWS or acc.key_buf.array.ctx == null) {
         try qsaInstallRing(self, entry, k_raw, s, false);
     } else if (held + add <= QSA_RING_ROWS) {
+        if (mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+            const primary_sole = mlx.engine.isOurs(acc.key_buf.array) and try mlx.engine.soleWithView(acc.key_buf.array, entry.aux_state);
+            const alt_sole = !primary_sole and acc.key_alt.array.ctx != null and mlx.engine.isOurs(acc.key_alt.array) and try mlx.engine.sole(acc.key_alt.array);
+            if (!primary_sole and !alt_sole) {
+                core.setRefusal("qsa.qsaAppendKeys: raw key ring is held by another live view during an active arena execution");
+                return error.FixedBlocksHeld;
+            }
+        }
         if (entry.aux_state.ctx != null) _ = mlx.mlx_array_free(entry.aux_state);
         entry.aux_state = .{ .ctx = null };
         acc.key_rows = 0;
@@ -2764,6 +2819,12 @@ pub fn qsaAppendPooled(self: *Trunk, entry: *SSMCacheEntry, new3: mlx.mlx_array,
                         std.mem.swap(mlx_pages.InPlace, &acc.pooled_buf, &acc.pooled_alt);
                     }
                 }
+                if (mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+                    if (!mlx.engine.isOurs(acc.pooled_buf.array) or !(try mlx.engine.sole(acc.pooled_buf.array))) {
+                        core.setRefusal("qsa.qsaAppendPooled: pooled buffer is held by another live view during an active arena execution");
+                        return error.FixedBlocksHeld;
+                    }
+                }
                 var updated = mlx.mlx_array_new();
                 errdefer _ = mlx.mlx_array_free(updated);
                 const next = try acc.pooled_buf.write(&updated, p_keep, &.{ 0, 0, 0 }, &.{ nsh[0], nb_cached, nsh[2] }, s);
@@ -2786,6 +2847,10 @@ pub fn qsaAppendPooled(self: *Trunk, entry: *SSMCacheEntry, new3: mlx.mlx_array,
                 acc.pooled_blocks = 0;
             }
         } else {
+            if (mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+                core.setRefusal("qsa.qsaAppendPooled: pooled buffer missing or undersized during an active arena execution");
+                return error.FixedBlocksHeld;
+            }
             if (nb_cached > 0 and entry.qsa_pooled.ctx != null) {
                 const seed_ratio: usize = @max(@as(usize, @intCast(entry.qsa_ratio)), 1);
                 const seeded = try seedCapBuf(s, entry.qsa_pooled, 1, acc.reserve_rows / seed_ratio);
@@ -2802,14 +2867,14 @@ pub fn qsaAppendPooled(self: *Trunk, entry: *SSMCacheEntry, new3: mlx.mlx_array,
     // One row per completed block of `ratio` tokens.
     const ratio: usize = @max(@as(usize, @intCast(entry.qsa_ratio)), 1);
     if (mlx.engine.isStream(s) and acc.pooled_buf.array.ctx != null) {
-        if (entry.qsa_pooled.ctx != null) _ = mlx.mlx_array_free(entry.qsa_pooled);
-        entry.qsa_pooled = .{ .ctx = null };
-        const need_swap = mlx.engine.isOurs(acc.pooled_buf.array) and !(try mlx.engine.sole(acc.pooled_buf.array));
+        const need_swap = mlx.engine.isOurs(acc.pooled_buf.array) and !(try mlx.engine.soleWithView(acc.pooled_buf.array, entry.qsa_pooled));
         if (need_swap and acc.pooled_alt.array.ctx != null and (!mlx.engine.isOurs(acc.pooled_alt.array) or try mlx.engine.sole(acc.pooled_alt.array))) {
             const nsh = mlx.getShape(new3);
             const total = nb_cached + nsh[1];
             const ash = mlx.getShape(acc.pooled_alt.array);
             if (mlx.mlx_array_dtype(acc.pooled_alt.array) == mlx.mlx_array_dtype(new3) and ash.len == 3 and ash[0] == nsh[0] and ash[1] >= total and ash[2] == nsh[2]) {
+                if (entry.qsa_pooled.ctx != null) _ = mlx.mlx_array_free(entry.qsa_pooled);
+                entry.qsa_pooled = .{ .ctx = null };
                 var cat = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(cat);
                 var write_src = new3;

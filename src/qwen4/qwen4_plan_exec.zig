@@ -504,6 +504,7 @@ pub fn beginExec(xfm: *Trunk, wide: bool) !Exec {
     const kind: plan.dispatch.ExecKind = if (wide) .wide else .narrow;
     const guard = try plan.dispatch.enterArena(&p.host, kind, 0);
     xfm.arch_state.qwen4.exec_caches_owned = true;
+    xfm.qk_angle_cache_owned = true;
     return .{
         .guard = guard,
         .plans = p,
@@ -520,6 +521,7 @@ pub fn logExecRefusal(ex: *const Exec, rows: usize, at: usize) bool {
 
 pub fn clearExecCaches(xfm: *Trunk) void {
     xfm.clearQkAngleCache();
+    xfm.qk_angle_cache_owned = false;
     xfm.arch_state.qwen4.qsa_pooled_rope.deinit();
     xfm.arch_state.qwen4.exec_caches_owned = false;
 }

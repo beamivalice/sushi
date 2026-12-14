@@ -38,13 +38,18 @@ pub fn ensureQsaLayerFixed(
     const ring_shape_bad = if (qa.key_buf.array.ctx != null) blk: {
         const arr = qa.key_buf.array;
         const sh = mlx.getShape(arr);
-        break :blk mlx.mlx_array_dtype(arr) != .bfloat16 or sh.len != 3 or sh[0] != batch or sh[1] < ring_rows or sh[2] != idx_hd;
+        break :blk (mlx.engine.isStream(s) and !mlx.engine.isOurs(arr)) or mlx.mlx_array_dtype(arr) != .bfloat16 or sh.len != 3 or sh[0] != batch or sh[1] < ring_rows or sh[2] != idx_hd;
     } else true;
-    const need_ring_sync = ring_shape_bad or (entry.aux_state.ctx != null and blk: {
+    var need_ring_sync = ring_shape_bad or (entry.aux_state.ctx != null and blk: {
         const ash = mlx.getShape(entry.aux_state);
         const keep: c_int = @min(ash[1], ring_rows);
-        break :blk !mlx.engine.isOurs(entry.aux_state) or qa.key_rows != keep;
+        break :blk (mlx.engine.isStream(s) and !mlx.engine.isOurs(entry.aux_state)) or qa.key_rows != keep;
     });
+    if (!need_ring_sync and qa.key_buf.array.ctx != null and mlx.engine.isStream(s) and mlx.engine.isOurs(qa.key_buf.array)) {
+        if (!(try mlx.engine.soleWithView(qa.key_buf.array, entry.aux_state))) {
+            need_ring_sync = true;
+        }
+    }
     if (need_ring_sync) {
         var new_ring = try mlx_pages.ringBuffer(&.{ batch, ring_rows, idx_hd }, .bfloat16, s);
         errdefer new_ring.deinit();
@@ -93,11 +98,16 @@ pub fn ensureQsaLayerFixed(
     }
     _ = has_mtp;
     {
-        const need_key_alt = if (qa.key_alt.array.ctx != null) blk: {
+        var need_key_alt = if (qa.key_alt.array.ctx != null) blk: {
             const arr = qa.key_alt.array;
             const sh = mlx.getShape(arr);
-            break :blk mlx.mlx_array_dtype(arr) != .bfloat16 or sh.len != 3 or sh[0] != batch or sh[1] < ring_rows or sh[2] != idx_hd;
+            break :blk (mlx.engine.isStream(s) and !mlx.engine.isOurs(arr)) or mlx.mlx_array_dtype(arr) != .bfloat16 or sh.len != 3 or sh[0] != batch or sh[1] < ring_rows or sh[2] != idx_hd;
         } else true;
+        if (!need_key_alt and qa.key_alt.array.ctx != null and mlx.engine.isStream(s) and mlx.engine.isOurs(qa.key_alt.array)) {
+            if (!(try mlx.engine.sole(qa.key_alt.array))) {
+                need_key_alt = true;
+            }
+        }
         if (need_key_alt) {
             const had_old_alt = qa.key_alt.array.ctx != null;
             qa.key_alt.deinit();
@@ -179,10 +189,16 @@ pub fn ensureQsaLayerFixed(
         const cur_score_cap: c_int = if (qa.score_buf.array.ctx != null) blk: {
             const arr = qa.score_buf.array;
             const sh = mlx.getShape(arr);
-            if (mlx.mlx_array_dtype(arr) != .float32 or sh.len != 4 or sh[0] != batch or sh[1] != 1 or sh[2] != idx_hd) break :blk 0;
+            if ((mlx.engine.isStream(s) and !mlx.engine.isOurs(arr)) or mlx.mlx_array_dtype(arr) != .float32 or sh.len != 4 or sh[0] != batch or sh[1] != 1 or sh[2] != idx_hd) break :blk 0;
             break :blk sh[3];
         } else 0;
-        if (cur_score_cap < blocks_cap) {
+        var need_score_sync = cur_score_cap < blocks_cap;
+        if (!need_score_sync and qa.score_buf.array.ctx != null and mlx.engine.isStream(s) and mlx.engine.isOurs(qa.score_buf.array)) {
+            if (!(try mlx.engine.soleWithView(qa.score_buf.array, qa.score_bank))) {
+                need_score_sync = true;
+            }
+        }
+        if (need_score_sync) {
             // Release old score buffer before allocating the replacement (rebuilt from `qsa_pooled`, never copied).
             const had_old_score = qa.score_bank.ctx != null or qa.score_buf.array.ctx != null;
             if (qa.score_bank.ctx != null) _ = mlx.mlx_array_free(qa.score_bank);
