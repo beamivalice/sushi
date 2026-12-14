@@ -2702,3 +2702,143 @@ test "qwen4 offload: spill uses the configured MTP head page width" {
     trunk_mod.Trunk.mtp_head_kv_quant_override = true;
     try std.testing.expectEqual(trunk + layout.page_bytes, qwen4_bill.kv_offload.spillBytesPerRequest(&cfg, 8, tokens));
 }
+
+test "qwen4 offload: single-launch 8-slot splitKAttnSlabBatchedDispatch is bit-exact for Qwen4 (gqa=8) and QwenFlash (gqa=12)" {
+    try api.requireGpu();
+    const s = api.stream();
+    const prev_eng = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(prev_eng);
+    const scope = api.enter(s);
+    defer scope.end();
+
+    const hkv: c_int = 2;
+    const hd: c_int = 256;
+    const ratio: c_int = 4;
+    const bits: u8 = 8;
+    const kb: usize = 8;
+    const n_slots: usize = 8;
+    const layout = try SlabLayout.init(@intCast(hkv), @intCast(hd), bits, @intCast(ratio));
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+    const kLs = [n_slots]i32{ 41, 46, 52, 57, 63, 68, 74, 79 };
+
+    var prng = std.Random.DefaultPrng.init(0xB47C_51AB);
+    const rnd = prng.random();
+    const n_slabs: u32 = 64;
+    const slab_bytes = try testing.allocator.alloc(u8, @as(usize, n_slabs) * layout.page_bytes);
+    defer testing.allocator.free(slab_bytes);
+    for (slab_bytes) |*b| b.* = rnd.int(u8);
+    // Keep packed scales/biases finite BF16 values by zeroing exponent top bit patterns inside slab.
+    const slab_arr = try api.newData(slab_bytes.ptr, &.{@intCast(slab_bytes.len)}, .uint8);
+    defer api.free(slab_arr);
+    // Seed real quantized K/V blocks into slabs 0..63 via appendKvSlab so every block has valid scales/biases.
+    const k_seed = try makeBf16Tensor(rnd, &.{ 1, hkv, 96, hd });
+    defer _ = mlx.mlx_array_free(k_seed);
+    const v_seed = try makeBf16Tensor(rnd, &.{ 1, hkv, 96, hd });
+    defer _ = mlx.mlx_array_free(v_seed);
+    var seed_phys: [24]i32 = undefined;
+    for (0..24) |bi| {
+        const sid: i32 = @intCast(bi / layout.blocks_per_slab);
+        const sub: i32 = @intCast(bi % layout.blocks_per_slab);
+        seed_phys[bi] = (sid << 4) | sub;
+    }
+    const seed_phys_arr = try api.newData(&seed_phys, &.{24}, .int32);
+    defer api.free(seed_phys_arr);
+    try qwen4_qsa_gather.appendKvSlab(s, layout.metaHeader(0, @intCast(n_slabs)), bits, ratio, slab_arr, seed_phys_arr, k_seed, v_seed, 0, 0);
+
+    for ([_]c_int{ 16, 24 }) |hq| {
+        const gqa: c_int = @divExact(hq, hkv);
+        const nsg: c_int = @divTrunc(gqa + 7, 8);
+        for ([_]c_int{ 1, 4 }) |ql| {
+            const ql_u: usize = @intCast(ql);
+            var qs: [n_slots]mlx.mlx_array = undefined;
+            var blks: [n_slots]mlx.mlx_array = undefined;
+            var tails: [n_slots]mlx.mlx_array = undefined;
+            var solos: [n_slots]mlx.mlx_array = undefined;
+            defer for (0..n_slots) |i| {
+                _ = mlx.mlx_array_free(qs[i]);
+                api.free(blks[i]);
+                api.free(tails[i]);
+                _ = mlx.mlx_array_free(solos[i]);
+            };
+            for (0..n_slots) |i| {
+                qs[i] = try makeBf16Tensor(rnd, &.{ 1, hq, ql, hd });
+                var blk_data: [4 * kb]i32 = undefined;
+                var tail_data: [4]i32 = undefined;
+                for (0..ql_u) |r| {
+                    for (0..kb) |c| {
+                        const bi = (i * 3 + r + c) % 24;
+                        blk_data[r * kb + c] = seed_phys[bi];
+                    }
+                    tail_data[r] = seed_phys[(i * 2 + r) % 24];
+                }
+                blks[i] = try api.newData(blk_data[0 .. ql_u * kb].ptr, &.{ 1, ql, @intCast(kb) }, .int32);
+                tails[i] = try api.newData(tail_data[0..ql_u].ptr, &.{ql}, .int32);
+
+                const solo_key: trunk_mod.QsaAttnCfgKey = .{
+                    .q_shape = trunk_mod.ShapeKey.from(&.{ 1, hq, ql, hd }),
+                    .h_kv = hkv,
+                    .dv = hd,
+                    .bits = bits,
+                    .gs = 64,
+                    .quant = true,
+                    .sparse = true,
+                    .nsg = nsg,
+                    .nsgt = nsg,
+                    .nsplit = 4,
+                    .bk = 16,
+                    .ratio = ratio,
+                    .dtype = .bfloat16,
+                };
+                solos[i] = (try attn_kernels.splitKAttnSlabDispatch(
+                    s,
+                    qs[i],
+                    slab_arr,
+                    blks[i],
+                    tails[i],
+                    layout.metaHeader(kLs[i], @intCast(n_slabs)),
+                    scale,
+                    solo_key,
+                )).?;
+            }
+
+            const q_cat = try trunk_mod.Trunk.concatAxis0(s, &qs);
+            defer _ = mlx.mlx_array_free(q_cat);
+            const blk_cat = try trunk_mod.Trunk.concatAxis0(s, &blks);
+            defer _ = mlx.mlx_array_free(blk_cat);
+            const tail_cat = try trunk_mod.Trunk.concatAxis0(s, &tails);
+            defer _ = mlx.mlx_array_free(tail_cat);
+            const batch_key: trunk_mod.QsaAttnCfgKey = .{
+                .q_shape = trunk_mod.ShapeKey.from(&.{ @intCast(n_slots), hq, ql, hd }),
+                .h_kv = hkv,
+                .dv = hd,
+                .bits = bits,
+                .gs = 64,
+                .quant = true,
+                .sparse = true,
+                .nsg = nsg,
+                .nsgt = nsg,
+                .nsplit = 4,
+                .bk = 16,
+                .ratio = ratio,
+                .dtype = .bfloat16,
+            };
+            const batched = (try attn_kernels.splitKAttnSlabBatchedDispatch(
+                s,
+                q_cat,
+                slab_arr,
+                blk_cat,
+                tail_cat,
+                layout.metaHeader(kLs[n_slots - 1], @intCast(n_slabs)),
+                &kLs,
+                scale,
+                batch_key,
+            )).?;
+            defer _ = mlx.mlx_array_free(batched);
+
+            const solo_cat = try trunk_mod.Trunk.concatAxis0(s, &solos);
+            defer _ = mlx.mlx_array_free(solo_cat);
+            try testing.expect(try test_support.qsaArraysAllEqual(solo_cat, batched, s));
+        }
+    }
+}

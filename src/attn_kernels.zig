@@ -1174,7 +1174,7 @@ pub const QSA_ATTN_BODY =
     \\// exactly, and the merge never evaluates (-inf) - (-inf).
     \\if (row_ok) {
     \\  const int hq = hk * gqa + row;
-    \\  const long pidx = ((long)hq * (long)qL + (long)s) * NSPLIT + jsp;
+    \\  const long pidx = (((long)bb * (long)Hq + (long)hq) * (long)qL + (long)s) * NSPLIT + jsp;
     \\  device float* Aptr = pacc + pidx * DV + sn;
     \\  #pragma clang loop unroll(full)
     \\  for (int id = 0; id < VC_CAP; ++id) {
@@ -2197,10 +2197,12 @@ fn splitKAttnBatchedDispatchImpl(
 
 /// Slab-backed counterpart to `QSA_ATTN_Q_SOURCE` (`sushi_attn_qsa256_qsplit_slab`):
 /// reads K/V straight from a flat `uint8` 16 KiB slab pool addressed by bit-packed
-/// `phys_blk = (slab_id << 4) | sub_blk` in `blocks` (historical selected blocks) and `tail_phys[s]`
-/// (each query's active incomplete tail block). `meta` is `[11]i32`:
-/// `[0]=logical_kL, [1]=n_slabs, [2]=page_bytes, [3]=blk_bytes, [4..9]=k_q..v_b, [10]=Hk`.
-/// Reuses `sushi_attn_qsa256_qmerge` identically for the reduction pass.
+/// `phys_blk = (slab_id << 4) | sub_blk` in `blocks` (historical selected blocks) and `tail_phys`
+/// (each query's active incomplete tail block). Supports both solo (`B == 1`) and single-launch
+/// multi-slot (`B == 2..64`) dispatch using the same 6 inputs + 2 outputs (bypassing Metal's
+/// 31-buffer limit). `meta` is `[11]i32` for `B == 1` (`[0]=logical_kL, [1]=n_slabs, [2]=page_bytes,
+/// [3]=blk_bytes, [4..9]=k_q..v_b, [10]=Hk`), or `[11 + B]i32` for `B >= 2` with per-slot
+/// `logical_kL[bb]` in `meta[11 + bb]`. Reuses `sushi_attn_qsa256_qmerge` identically.
 pub const QSA_ATTN_Q_SLAB_SOURCE =
     \\const int KC = DK / 8;
     \\const int VC = DV / 8;
@@ -2219,10 +2221,10 @@ pub const QSA_ATTN_Q_SLAB_SOURCE =
     \\constexpr int KT_CAP = BK / 8;
     \\constexpr int KV_ELEMS = (DK * BK > BK * DV) ? DK * BK : BK * DV;
     \\#endif
-    \\const int NSPLIT = int(threadgroups_per_grid.z);
+    \\const int B = q_shape[0];
+    \\const int NSPLIT = int(threadgroups_per_grid.z) / B;
     \\
     \\const int qL = q_shape[2];
-    \\const int kL = meta[0];
     \\const int n_slabs = meta[1];
     \\const int page_bytes = meta[2];
     \\const int blk_bytes = meta[3];
@@ -2235,8 +2237,10 @@ pub const QSA_ATTN_Q_SLAB_SOURCE =
     \\
     \\const int s = int(threadgroup_position_in_grid.x);
     \\const int hk = int(threadgroup_position_in_grid.y);
-    \\const int bb = 0;
-    \\const int jsp = int(threadgroup_position_in_grid.z);
+    \\const int z = int(threadgroup_position_in_grid.z);
+    \\const int bb = (B == 1) ? 0 : (z / NSPLIT);
+    \\const int jsp = (B == 1) ? z : (z - bb * NSPLIT);
+    \\const int kL = (B == 1) ? meta[0] : meta[11 + bb];
     \\const ushort lane = ushort(thread_index_in_simdgroup);
     \\const ushort warp = ushort(simdgroup_index_in_threadgroup);
     \\const int tix = int(thread_index_in_threadgroup);
@@ -2254,7 +2258,7 @@ pub const QSA_ATTN_Q_SLAB_SOURCE =
     \\const int t_hi = metal::min(L, t_lo + tiles_per * BK);
     \\
     \\const long block_base = (long)bb * blocks_strides[0] + (long)s * blocks_strides[1];
-    \\const int s_tail_phys = tail_phys[s];
+    \\const int s_tail_phys = tail_phys[(long)bb * (long)qL + (long)s];
     \\const ulong k_q_row_bytes = QUANT ? ulong((DK * BITS) / 8) : ulong(DK * 2);
     \\const ulong k_s_row_bytes = ulong((DK / GS) * 2);
     \\const ulong v_q_row_bytes = QUANT ? ulong((DV * BITS) / 8) : ulong(DV * 2);
@@ -2456,7 +2460,7 @@ pub const QSA_ATTN_Q_SLAB_SOURCE =
     \\
     \\if (row_ok) {
     \\  const int hq = hk * gqa + row;
-    \\  const long pidx = ((long)hq * (long)qL + (long)s) * NSPLIT + jsp;
+    \\  const long pidx = (((long)bb * (long)Hq + (long)hq) * (long)qL + (long)s) * NSPLIT + jsp;
     \\  device float* Aptr = pacc + pidx * DV + sn;
     \\  #pragma clang loop unroll(full)
     \\  for (int id = 0; id < VC_CAP; ++id) {
@@ -2600,37 +2604,82 @@ pub fn splitKAttnSlabDispatch(
     attn_scale: f32,
     key: QsaAttnCfgKey,
 ) !?mlx.mlx_array {
+    return splitKAttnSlabDispatchImpl(s, q, slab, phys_blocks, tail_phys, &meta, attn_scale, key);
+}
+
+/// Multi-slot (`B = 2..64`) single-launch slab-backed split-K QSA attention + merge.
+/// Shares one `slab_pool` buffer across all slots (6 inputs + 2 outputs = 8 Metal buffers regardless
+/// of slot count, bypassing Metal's 31-buffer limit that caps dense `qsplit_slots` at 4 slots).
+pub fn splitKAttnSlabBatchedDispatch(
+    s: mlx.mlx_stream,
+    q: mlx.mlx_array,
+    slab: mlx.mlx_array,
+    phys_blocks: mlx.mlx_array,
+    tail_phys: mlx.mlx_array,
+    meta_hdr: [11]i32,
+    logical_kLs: []const i32,
+    attn_scale: f32,
+    key: QsaAttnCfgKey,
+) !?mlx.mlx_array {
     const qs = mlx.getShape(q);
-    if (qs.len != 4) return null;
+    if (qs.len != 4 or qs[0] < 1 or qs[0] > 64) return null;
+    const bn: usize = @intCast(qs[0]);
+    if (logical_kLs.len != bn) return null;
+    var meta_buf: [11 + 64]i32 = undefined;
+    meta_buf[0..11].* = meta_hdr;
+    @memcpy(meta_buf[11 .. 11 + bn], logical_kLs);
+    const meta_slice = if (bn == 1) meta_buf[0..11] else meta_buf[0 .. 11 + bn];
+    return splitKAttnSlabDispatchImpl(s, q, slab, phys_blocks, tail_phys, meta_slice, attn_scale, key);
+}
+
+fn splitKAttnSlabDispatchImpl(
+    s: mlx.mlx_stream,
+    q: mlx.mlx_array,
+    slab: mlx.mlx_array,
+    phys_blocks: mlx.mlx_array,
+    tail_phys: mlx.mlx_array,
+    meta: []const i32,
+    attn_scale: f32,
+    key: QsaAttnCfgKey,
+) !?mlx.mlx_array {
+    const qs = mlx.getShape(q);
+    if (qs.len != 4 or qs[0] < 1 or qs[0] > 64) return null;
+    if (qs[0] > 1 and meta.len != 11 + @as(usize, @intCast(qs[0]))) return null;
+    if (qs[0] == 1 and meta.len < 11) return null;
     if (qs[3] <= 0 or qs[3] > 256 or @rem(qs[3], 8) != 0 or key.dv <= 0 or key.dv > 256 or @rem(key.dv, 8) != 0) return null;
     if (key.bk != 16 and key.bk != 32) return null;
     if (key.nsg < 1 or key.nsgt < key.nsg or key.nsgt > 32 or key.ratio < 1) return null;
     if (key.bits != 2 and key.bits != 3 and key.bits != 4 and key.bits != 6 and key.bits != 8) return null;
     if (key.gs < 8 or key.gs % 8 != 0 or @rem(qs[3], @as(c_int, @intCast(key.gs))) != 0 or @rem(key.dv, @as(c_int, @intCast(key.gs))) != 0) return null;
     var k = key;
+    k.q_shape = ShapeKey.from(qs);
     k.sparse = true;
     k.nsgt = try grantedNsgtSlab(s, k, qs[3]);
     const kernel = getQsaAttnQSlabKernel() catch return null;
     const merge_kernel = getQsaAttnMergeKernel() catch return null;
+    const bn = qs[0];
     const seq_len = qs[2];
     const scl_data = [_]f32{attn_scale};
     const one = [_]c_int{1};
     const host = mlx.engine.enter(s);
     defer host.end();
+    var qc = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(qc);
+    try mlx.check(mlx.mlx_contiguous(&qc, q, false, s));
     const scl = try mlx.newData(&scl_data, &one, .float32);
     defer _ = mlx.mlx_array_free(scl);
-    const meta_shape = [_]c_int{11};
-    const meta_arr = try mlx.newData(&meta, &meta_shape, .int32);
+    const meta_shape = [_]c_int{@intCast(meta.len)};
+    const meta_arr = try mlx.newData(meta.ptr, &meta_shape, .int32);
     defer _ = mlx.mlx_array_free(meta_arr);
 
     const cfgs: [2]mlx.mlx_fast_metal_kernel_config = qsa_attn_slab_cfgs.get(k) orelse blk: {
         const config = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(config);
-        const acc_shape = [_]c_int{ qs[1], seq_len, k.nsplit, k.dv };
-        const ml_shape = [_]c_int{ qs[1], seq_len, k.nsplit, 2 };
+        const acc_shape = [_]c_int{ bn * qs[1], seq_len, k.nsplit, k.dv };
+        const ml_shape = [_]c_int{ bn * qs[1], seq_len, k.nsplit, 2 };
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &acc_shape, 4, .float32));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &ml_shape, 4, .float32));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, seq_len * 32, k.h_kv * k.nsgt, k.nsplit));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, seq_len * 32, k.h_kv * k.nsgt, bn * k.nsplit));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 32, k.nsgt, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "T", k.dtype));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NSG", k.nsg));
@@ -2645,10 +2694,10 @@ pub fn splitKAttnSlabDispatch(
 
         const mconfig = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(mconfig);
-        const o_shape = [_]c_int{ qs[0], qs[1], seq_len, k.dv };
+        const o_shape = [_]c_int{ bn, qs[1], seq_len, k.dv };
         const merge_tg: c_int = if (k.dv >= 64 and @rem(k.dv, 64) == 0) 64 else k.dv;
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(mconfig, &o_shape, 4, k.dtype));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(mconfig, k.dv, seq_len, qs[1]));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(mconfig, k.dv, seq_len, bn * qs[1]));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(mconfig, merge_tg, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(mconfig, "T", k.dtype));
 
@@ -2656,7 +2705,7 @@ pub fn splitKAttnSlabDispatch(
         break :blk .{ config, mconfig };
     };
 
-    const inputs_arr = [_]mlx.mlx_array{ q, slab, scl, phys_blocks, tail_phys, meta_arr };
+    const inputs_arr = [_]mlx.mlx_array{ qc, slab, scl, phys_blocks, tail_phys, meta_arr };
     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
     defer _ = mlx.mlx_vector_array_free(inputs_vec);
     var parts_vec = mlx.mlx_vector_array_new();
