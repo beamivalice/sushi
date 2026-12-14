@@ -1174,7 +1174,7 @@ pub const QSA_ATTN_BODY =
     \\// exactly, and the merge never evaluates (-inf) - (-inf).
     \\if (row_ok) {
     \\  const int hq = hk * gqa + row;
-    \\  const long pidx = (((long)bb * (long)Hq + (long)hq) * (long)qL + (long)s) * NSPLIT + jsp;
+    \\  const long pidx = ((long)hq * (long)qL + (long)s) * NSPLIT + jsp;
     \\  device float* Aptr = pacc + pidx * DV + sn;
     \\  #pragma clang loop unroll(full)
     \\  for (int id = 0; id < VC_CAP; ++id) {

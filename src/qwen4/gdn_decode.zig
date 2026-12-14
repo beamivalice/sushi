@@ -1735,7 +1735,8 @@ pub fn stepFoldDecodeSlotsInto(
     if (!shapeIs(qkv, &.{ 1, bn_i, c }) or !shapeIs(z, &.{ 1, bn_i, g.hv * g.dv })) return null;
     const ab_packed = shapeIs(a, &.{ 1, bn_i, 2 * g.hv });
     if (!(ab_packed or (shapeIs(a, &.{ 1, bn_i, g.hv }) and shapeIs(b, &.{ 1, bn_i, g.hv })))) return null;
-    if (!shapeIs(conv_w, &.{ c, 4 }) or !shapeIs(a_log, &.{g.hv}) or !shapeIs(dt_bias, &.{g.hv})) return null;
+    if (mlx.mlx_array_size(conv_w) != @as(usize, @intCast(c * 4)) or mlx.getShape(conv_w)[0] != c) return null;
+    if (mlx.mlx_array_size(a_log) != @as(usize, @intCast(g.hv)) or mlx.mlx_array_size(dt_bias) != @as(usize, @intCast(g.hv))) return null;
     if (!shapeIs(norm_w, &.{g.dv}) or mlx.mlx_array_size(eps) != 1 or mlx.mlx_array_size(q_scale) != 1 or mlx.mlx_array_size(k_scale) != 1) return null;
     for (0..bn) |i| {
         if (mlx.mlx_array_dtype(conv_ins[i]) != .bfloat16 or mlx.mlx_array_dtype(ssm_ins[i]) != st_dt) return null;
@@ -2102,6 +2103,44 @@ pub fn prepareFoldAndReplay(
         sub_in.a = sub_a;
         sub_in.b = sub_b;
         if (try stepFoldDecode(g, sub_in, sub_z, norm_w, eps, swish, s)) |f| f.deinit();
+    }
+    if (cap >= 2) {
+        const sub_qkv = try rowsOf(qkv, 0, 2, s);
+        defer _ = mlx.mlx_array_free(sub_qkv);
+        const sub_a = try rowsOf(a_in, 0, 2, s);
+        defer _ = mlx.mlx_array_free(sub_a);
+        const sub_b = try rowsOf(b_in, 0, 2, s);
+        defer _ = mlx.mlx_array_free(sub_b);
+        const sub_z = try rowsOf(z_in, 0, 2, s);
+        defer _ = mlx.mlx_array_free(sub_z);
+        const c_ins = [_]mlx.mlx_array{ conv_state, conv_state };
+        const s_ins = [_]mlx.mlx_array{ ssm_state, ssm_state };
+        const no_dsts = [_]?mlx.mlx_array{ null, null };
+        if (try stepFoldDecodeSlotsInto(
+            g,
+            2,
+            sub_qkv,
+            sub_a,
+            sub_b,
+            conv_w,
+            a_log,
+            dt_bias,
+            q_scale,
+            k_scale,
+            sub_z,
+            norm_w,
+            eps,
+            gate_dtype,
+            swish,
+            &c_ins,
+            &s_ins,
+            &no_dsts,
+            &no_dsts,
+            s,
+        )) |f| {
+            var tmp = f;
+            tmp.deinit();
+        }
     }
     var rows: c_int = 2;
     while (rows <= cap) : (rows += 1) {
@@ -3485,10 +3524,14 @@ test "gdn_decode: stepFoldDecodeSlotsInto matches solo stepFoldDecode bit-for-bi
         .{ .hk = 16, .hv = 32, .swish = true, .st = .float32 },   // Qwen4-35B-A3B
         .{ .hk = 16, .hv = 48, .swish = false, .st = .bfloat16 }, // Qwen3.8-Flash-Next
     };
-    for (cases) |tc| {
+    for (cases, 0..) |tc, ci| {
         const g = Geometry{ .hk = tc.hk, .hv = tc.hv, .dk = 128, .dv = 128 };
         const c = 2 * g.hk * g.dk + g.hv * g.dv;
-        const conv_w = try randArr(rnd, &.{ c, 4 }, .bfloat16, s);
+        // Exercise both live 3D `[c, 4, 1]` and compact 2D `[c, 4]` conv weights.
+        const conv_w = if (ci == 0)
+            try randArr(rnd, &.{ c, 4, 1 }, .bfloat16, s)
+        else
+            try randArr(rnd, &.{ c, 4 }, .bfloat16, s);
         defer _ = mlx.mlx_array_free(conv_w);
         const a_log = try randArr(rnd, &.{g.hv}, .float32, s);
         defer _ = mlx.mlx_array_free(a_log);
