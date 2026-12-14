@@ -457,10 +457,10 @@ pub const Runtime = struct {
     last_decode_layer: [max_slots_cap]u8 = @splat(std.math.maxInt(u8)),
     last_layer_misses: [max_slots_cap][max_offload_layers]u32 = @splat(@splat(1)),
 
-    /// Dedicated low-priority Phase-1 prefetch thread + per-slot mailbox (4 slots so `mc=4` never overwrites siblings!).
+    /// Dedicated low-priority Phase-1 prefetch thread + per-slot mailbox (16 slots so `mc=8..16` never overwrites siblings).
     p1_mu: std.Io.Mutex = .init,
     p1_cv: std.Io.Condition = .init,
-    p1_queue: [4]P1Hint = @splat(.{}),
+    p1_queue: [16]P1Hint = @splat(.{}),
     p1_rr: u8 = 0,
     p1_hint_gen: std.atomic.Value(u64) = .init(0),
     p1_busy: std.atomic.Value(bool) = .init(false),
