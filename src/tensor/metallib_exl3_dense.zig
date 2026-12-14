@@ -32,6 +32,24 @@ fn srcRows(comptime raw: []const u8, comptime kind: common.RowsSourceKind, compt
                 tr = try common.replaceOnceAlloc(a, tr, "alignas(16) threadgroup float tgm[PREP_F > PART_F ? PREP_F : PART_F];", std.fmt.comptimePrint("alignas(16) threadgroup float tgm[ROW_CAP == 1 ? {d}u : (PREP_F > PART_F ? PREP_F : PART_F)];", .{@divExact(project_rows.NAX_WIDE_CHUNK, 2)}));
                 tr = try common.replaceOnceAlloc(a, tr, "threadgroup_barrier(mem_flags::mem_threadgroup);\nfor (uint h", "if constexpr (ROW_CAP != 1) threadgroup_barrier(mem_flags::mem_threadgroup);\nfor (uint h");
             }
+            if (std.mem.eql(u8, raw, project_rows.ROWS_NAX_DYN_SOURCE)) {
+                // Only the fold and local K reduction reuse the preparation buffer.
+                tr = try common.replaceOnceAlloc(a, tr, "threadgroup_barrier(mem_flags::mem_threadgroup);\nfor (uint h", "if (FOLD != 0 || KPARTS > 1u) threadgroup_barrier(mem_flags::mem_threadgroup);\nfor (uint h");
+                // buildRowsCfg allocates non-folded partials as f32. ODIM and the tile
+                // base are multiples of 128, and nax_origin.x advances in fours.
+                tr = try common.replaceOnceAlloc(a, tr,
+                    \\        for (uint c = 0u; c < 4u; c++) {
+                    \\          const uint col = col0 * 32u + ct * 16u + uint(origin.x) + c;
+                    \\          exl3_store(y + (size_t)(row * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col, exl3_out(float(destination[ct * 8u + 4u * h + c])));
+                    \\        }
+                ,
+                    \\        const uint col = col0 * 32u + ct * 16u + uint(origin.x);
+                    \\        const size_t off = (size_t)(row * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col;
+                    \\        float4 v;
+                    \\        for (uint c = 0u; c < 4u; c++) v[c] = exl3_out(float(destination[ct * 8u + 4u * h + c]));
+                    \\        ((device float4 *)y)[off >> 2u] = v;
+                );
+            }
             tr = try common.transformRowsFcDtypes(a, tr, fc_opts);
             return common.fcSingleRateNhw(a, tr);
         }

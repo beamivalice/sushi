@@ -1006,6 +1006,12 @@ pub fn resolveSingleRateTyped(
             const out_t = findDtypeTarg(targs, "OutT") orelse return false;
             const y_t = out_dtypes[0];
             if (y_t != .float32 and y_t != out_t) return false;
+            if (std.mem.eql(u8, mapped_base, "sushi_exl3_rows_nax_dyn")) {
+                // The direct partial path writes float4 vectors across a full 128-column tile.
+                const odim = common.findIntTarg(targs, "ODIM") orelse return false;
+                if (odim <= 0 or @rem(odim, 128) != 0 or common.findIntTarg(targs, "TGRP") != 4) return false;
+                if (common.findIntTarg(targs, "FOLD") == 0 and y_t != .float32) return false;
+            }
             if (is_rows_simd) {
                 const tgrp = common.findIntTarg(targs, "TGRP") orelse return false;
                 if (tgrp < 4 and y_t != .float32) return false;
@@ -1259,6 +1265,21 @@ test "exl3 one-row NAX: doubled output tiles resolve a different split kernel" {
     try testing.expect(!std.mem.eql(u8, normal.fnName(), wide.fnName()));
     args[1].value.int = 640;
     try testing.expect(!resolve(name, &inputs, out, &args, &wide));
+
+    const dyn = "sushi_exl3_rows_nax_dyn_alpha";
+    var dynamic: Resolved = .{};
+    args[1].value.int = 256;
+    args[8].value.int = 8;
+    try testing.expect(!resolve(dyn, &inputs, out, &args, &dynamic));
+    args[0].value.int = 4;
+    try testing.expect(resolve(dyn, &inputs, out, &args, &dynamic));
+    try testing.expect(!resolve(dyn, &inputs, &.{.bfloat16}, &args, &dynamic));
+    args[7].value.int = 8193;
+    try testing.expect(!resolve(dyn, &inputs, out, &args, &dynamic));
+    args[7].value.int = 8192;
+    args[10].value.int = 1;
+    args[11].value.int = 1;
+    try testing.expect(resolve(dyn, &inputs, &.{.bfloat16}, &args, &dynamic));
 }
 
 test "exl3 PR 3A resolvers: rows_smat, BF16 counted (SB1..SB3), and pure-SIMD shared_trellis Part-B" {

@@ -556,6 +556,8 @@ or from 1024 rows the decoded path below.
   At n96 (`RowsGeom.sw`) a lane loads the four words its 112 bits span once (`wm`, `w0`..`w2`; only the first group wraps)
   and cuts its four windows from them with 64-bit funnels, where two `nax_win2` calls loaded six words: the windows ending
   at `end` and `end + 32` share one shift, those ending at `end - 16` and `end + 48` the next.
+  - Cooler’s dynamic NAX kernel writes non-folded, single-K-partition partials as aligned `float4` vectors in
+    128-column tiles. Only folding or a local K reduction reuses the preparation buffer and needs the post-MMA barrier.
   - A one-row trunk launch is bound by the fragment reads and their decode, not the MMA or DRAM: on Flash-Next's qkv+z
     an MMA-free kernel kept ~95% of the time, while the same bytes read as coalesced words with no decode ran at the
     streaming floor. The served launch reads at 60-77% of that floor; affine-8 `quantized_matmul` streams at about it.
