@@ -1199,7 +1199,8 @@ pub const KVCache = struct {
         const sc_last = @divExact(k_shape[3], gs);
         const vsc_last = @divExact(v_shape[3], gs);
 
-        const shared = self.copiesSharedRestore(entry, entry.offset + new_len);
+        const will_ring = entry.ringed or (self.swa_ring_window > 0 and max_seq > 0);
+        const shared = !will_ring and self.copiesSharedRestore(entry, entry.offset + new_len);
         const min_cap = inPlaceCapacity(entry);
         const max_cap = maxBufferCapacity(entry);
         const will_grow = !entry.initialized or shared or entry.offset + new_len > min_cap or min_cap < max_cap;
@@ -1213,7 +1214,7 @@ pub const KVCache = struct {
                 return error.FixedBlocksHeld;
             }
         }
-        if (self.swa_ring_window > 0 and max_seq > 0) entry.ringed = true;
+        if (will_ring) entry.ringed = true;
         _ = mlx.mlx_array_free(entry.key_view);
         _ = mlx.mlx_array_free(entry.value_view);
         _ = mlx.mlx_array_free(entry.key_scales_view);
@@ -1420,7 +1421,8 @@ pub const KVCache = struct {
         const sc_last = sc_shape[3];
         const vsc_last = vsc_shape[3];
 
-        const shared = self.copiesSharedRestore(entry, entry.offset + new_len);
+        const will_ring = entry.ringed or (self.swa_ring_window > 0 and max_seq > 0);
+        const shared = !will_ring and self.copiesSharedRestore(entry, entry.offset + new_len);
         const min_cap = inPlaceCapacity(entry);
         const max_cap = maxBufferCapacity(entry);
         const will_grow = !entry.initialized or shared or entry.offset + new_len > min_cap or min_cap < max_cap;
@@ -1436,7 +1438,7 @@ pub const KVCache = struct {
         }
         // A non-zero `max_seq` IS the ring predicate: it says this forward will
         // only ever read the tail of this layer.
-        if (self.swa_ring_window > 0 and max_seq > 0) entry.ringed = true;
+        if (will_ring) entry.ringed = true;
         _ = mlx.mlx_array_free(entry.key_view);
         _ = mlx.mlx_array_free(entry.value_view);
         _ = mlx.mlx_array_free(entry.key_scales_view);
@@ -1576,7 +1578,8 @@ pub const KVCache = struct {
         const new_len: usize = @intCast(new_shape[2]);
         const v_head_dim = mlx.getShape(new_v)[3];
 
-        const shared = self.copiesSharedRestore(entry, entry.offset + new_len);
+        const will_ring = entry.ringed or (self.swa_ring_window > 0 and max_seq > 0);
+        const shared = !will_ring and self.copiesSharedRestore(entry, entry.offset + new_len);
         const min_cap = inPlaceCapacity(entry);
         const max_cap = maxBufferCapacity(entry);
         const will_grow = !entry.initialized or shared or entry.offset + new_len > min_cap or min_cap < max_cap;
@@ -1592,7 +1595,7 @@ pub const KVCache = struct {
         }
         // A non-zero `max_seq` IS the ring predicate: it says this forward will
         // only ever read the tail of this layer.
-        if (self.swa_ring_window > 0 and max_seq > 0) entry.ringed = true;
+        if (will_ring) entry.ringed = true;
 
         // 2. Free stale views — drops refcount on buffer → enables buffer donation.
         //    Reset the handles at once: a failing op below must not leave freed
