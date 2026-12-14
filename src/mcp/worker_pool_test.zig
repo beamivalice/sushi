@@ -868,7 +868,12 @@ test "worker_pool: burst_turns/turn_budget/max_turns telemetry and live non-inte
     try testing.expectError(error.WorkerNotRunning, pool.updateTurnBudget("runner", .{ .max_turns = 200 }));
 }
 
-fn countJsonlFiles(io: std.Io, dir: std.Io.Dir) !usize {
+fn countJsonlFiles(io: std.Io, dir_path: []const u8) !usize {
+    // A `testing.tmpDir`'s handle is opened without iterate access, which on Linux
+    // is an O_PATH descriptor: getdents on it returns EBADF (macOS tolerates it).
+    // Counting therefore opens its own iterate-capable handle over the path.
+    var dir = try std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true });
+    defer dir.close(io);
     var count: usize = 0;
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
@@ -974,7 +979,7 @@ test "worker_pool: ST-2 concurrent duplicate-name, at-capacity, and shutdown spa
         defer a.free(st);
         try testing.expect(std.mem.indexOf(u8, st, "\"state\":\"idle\"") != null);
         try testing.expectEqual(@as(usize, 1), srv.chat_requests.load(.acquire));
-        try testing.expectEqual(@as(usize, 1), try countJsonlFiles(io, log_tmp.dir));
+        try testing.expectEqual(@as(usize, 1), try countJsonlFiles(io, log_dir));
     }
 
     // 2. Concurrent at-capacity race (`max_workers = 2`): 6 distinct names pass Step 1 together,
@@ -1029,7 +1034,7 @@ test "worker_pool: ST-2 concurrent duplicate-name, at-capacity, and shutdown spa
         try testing.expectEqual(@as(usize, 2), ok_n);
         try testing.expectEqual(@as(usize, 4), cap_n);
         try testing.expectEqual(@as(usize, 2), srv.chat_requests.load(.acquire));
-        try testing.expectEqual(@as(usize, 2), try countJsonlFiles(io, log_tmp.dir));
+        try testing.expectEqual(@as(usize, 2), try countJsonlFiles(io, log_dir));
     }
 
     // 3. Concurrent shutdown race during model discovery -> rejected cleanly with ZERO stray threads/logs.
@@ -1071,7 +1076,7 @@ test "worker_pool: ST-2 concurrent duplicate-name, at-capacity, and shutdown spa
             try testing.expectEqual(SpawnOutcome.shutting_down, j.outcome);
         }
         try testing.expectEqual(@as(usize, 0), srv.chat_requests.load(.acquire));
-        try testing.expectEqual(@as(usize, 0), try countJsonlFiles(io, log_tmp.dir));
+        try testing.expectEqual(@as(usize, 0), try countJsonlFiles(io, log_dir));
     }
 
     // 4. `NativeWorker.launch` after `terminateAndJoin` refuses to launch a thread or create a `.jsonl` log.
@@ -1099,7 +1104,7 @@ test "worker_pool: ST-2 concurrent duplicate-name, at-capacity, and shutdown spa
         try testing.expectError(error.ShuttingDown, nw.launch("hi"));
         try testing.expect(nw.thread == null);
         try testing.expect(tel.logPath() == null);
-        try testing.expectEqual(@as(usize, 0), try countJsonlFiles(io, log_tmp.dir));
+        try testing.expectEqual(@as(usize, 0), try countJsonlFiles(io, log_dir));
     }
 }
 
