@@ -1307,3 +1307,68 @@ test "source: vectorized BF16 decode, transpose, finite scan, and MXFP4 decode m
         }
     }
 }
+
+test "source: publicFromMxfp4Bf16 matches publicFromMxfp4 bit-exact across edge shapes, subnormals, and error paths" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    var prng = std.Random.DefaultPrng.init(0x1054_E201);
+    const rnd = prng.random();
+
+    // Error paths: empty, non-32 in_cols, shape mismatch.
+    var dummy_out: [32]u16 = undefined;
+    var dummy_w: [16]u8 = @splat(0);
+    var dummy_s: [1]u8 = @splat(127);
+    try t.expectError(error.EmptyTensor, publicFromMxfp4Bf16(&dummy_w, &dummy_s, 0, 32, dummy_out[0..0]));
+    try t.expectError(error.EmptyTensor, publicFromMxfp4Bf16(&dummy_w, &dummy_s, 1, 0, dummy_out[0..0]));
+    try t.expectError(error.GeometryUnsupported, publicFromMxfp4Bf16(&dummy_w, &dummy_s, 1, 16, dummy_out[0..16]));
+    try t.expectError(error.ShapeMismatch, publicFromMxfp4Bf16(dummy_w[0..15], &dummy_s, 1, 32, &dummy_out));
+    try t.expectError(error.ShapeMismatch, publicFromMxfp4Bf16(&dummy_w, dummy_s[0..0], 1, 32, &dummy_out));
+    try t.expectError(error.ShapeMismatch, publicFromMxfp4Bf16(&dummy_w, &dummy_s, 1, 32, dummy_out[0..31]));
+
+    // Subnormal ±0.5 * 2^-126 = ±2^-127 (e8m0 code 1, e2m1 nibble 1/+0.5 and 9/-0.5) -> BF16 0x0040 / 0x8040.
+    dummy_w[0] = 0x91; // low nibble = 1 (+0.5), high nibble = 9 (-0.5)
+    dummy_s[0] = 1;
+    try publicFromMxfp4Bf16(&dummy_w, &dummy_s, 1, 32, &dummy_out);
+    try t.expectEqual(@as(u16, 0x0040), dummy_out[0]);
+    try t.expectEqual(@as(u16, 0x8040), dummy_out[1]);
+
+    // Scale 0xFF -> NonFiniteSourceWeight.
+    dummy_s[0] = 0xFF;
+    try t.expectError(error.NonFiniteSourceWeight, publicFromMxfp4Bf16(&dummy_w, &dummy_s, 1, 32, &dummy_out));
+
+    // Bit-exact match against publicFromMxfp4 across sub-tile, exact 32-tile, and tail row counts.
+    for ([_]usize{ 1, 3, 4, 31, 32, 33, 37 }) |rows| {
+        for ([_]usize{ 32, 64 }) |cols| {
+            const half_cols = cols / 2;
+            const scale_cols = cols / 32;
+            const w = try alloc.alloc(u8, rows * half_cols);
+            defer alloc.free(w);
+            const s = try alloc.alloc(u8, rows * scale_cols);
+            defer alloc.free(s);
+            const want_f32 = try alloc.alloc(f32, rows * cols);
+            defer alloc.free(want_f32);
+            const got_bf16 = try alloc.alloc(u16, rows * cols);
+            defer alloc.free(got_bf16);
+            for (w) |*b| b.* = rnd.int(u8);
+            w[0] = 0x80; // +0.0 and -0.0
+            for (s, 0..) |*sv, idx| sv.* = switch (idx % 5) {
+                0 => 0,
+                1 => 1, // subnormal scale 2^-126
+                else => @intCast(120 + (idx % 20)),
+            };
+            try publicFromMxfp4(w, s, rows, cols, want_f32);
+            try publicFromMxfp4Bf16(w, s, rows, cols, got_bf16);
+            for (want_f32, got_bf16) |wf, gb| {
+                const bits: u32 = @bitCast(wf);
+                // Every finite E2M1 * E8M0 product has zero low-16 bits, so BF16 is 100% bit-exact.
+                try t.expectEqual(@as(u32, 0), bits & 0xFFFF);
+                try t.expectEqual(@as(u16, @truncate(bits >> 16)), gb);
+            }
+
+            // Overflow: scale 254 * 6.0 -> Inf -> NonFiniteSourceWeight.
+            s[rows * scale_cols - 1] = 254;
+            w[(rows - 1) * half_cols + (scale_cols - 1) * 16] = 0x07;
+            try t.expectError(error.NonFiniteSourceWeight, publicFromMxfp4Bf16(w, s, rows, cols, got_bf16));
+        }
+    }
+}

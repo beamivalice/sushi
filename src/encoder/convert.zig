@@ -239,7 +239,7 @@ const Layer = struct {
                 try bf(src.ctx, slot.unit.ids, slot.hessians[0 .. n * in * in], rows_buf);
                 lap.mark(.hessian);
                 for (0..n) |b| {
-                    if (rows_buf[b] < self.policy.min_rows) {
+                    if (rows_buf[b] == 0 or rows_buf[b] < self.policy.min_rows) {
                         identityHessian(slot.hessians[b * in * in ..][0 .. in * in], in);
                         if (slot.unit.down) self.stats.down_identity += 1 else self.stats.gate_up_identity += 1;
                     }
@@ -259,7 +259,7 @@ const Layer = struct {
             rows = try self.targetTerms(slot, b, hs orelse return error.TargetNeedsCapture, h);
         } else if (hs) |src| rows = try (if (slot.unit.down) src.down else src.gate_up)(src.ctx, slot.unit.ids[b], h);
         lap.mark(.hessian);
-        if (hs == null or rows < self.policy.min_rows) {
+        if (hs == null or rows == 0 or rows < self.policy.min_rows) {
             identityHessian(h, in);
             if (slot.unit.down) self.stats.down_identity += 1 else self.stats.gate_up_identity += 1;
         }
@@ -575,8 +575,17 @@ const Ahead = struct {
     fn step(raw: *anyopaque) anyerror!bool {
         const self: *Ahead = @ptrCast(@alignCast(raw));
         if (self.next < self.slot.unit.ids.len) {
-            try self.ly.hessianOne(self.slot, self.next, self.hs);
-            self.next += 1;
+            const has_batch = !self.ly.policy.target and if (self.hs) |src|
+                (if (self.slot.unit.down) src.batch_down != null else src.batch_gate_up != null)
+            else
+                false;
+            if (has_batch) {
+                try self.ly.hessians(self.slot, self.hs);
+                self.next = self.slot.unit.ids.len;
+            } else {
+                try self.ly.hessianOne(self.slot, self.next, self.hs);
+                self.next += 1;
+            }
         }
         if (self.next < self.slot.unit.ids.len) return true;
         if (self.slot.thread == null) self.slot.thread = try std.Thread.spawn(.{}, Layer.prep, .{ self.ly, self.slot, self.chain, self.v });
@@ -1276,5 +1285,115 @@ test "convert: the compensated target is W when the BF16 path agrees, moves the 
     for (0..tiny.experts) |e| {
         try format.reconstructPublic(t.allocator, tr[e * tiles ..][0..tiles], suh[e * 128 ..][0..128], svh[e * 128 ..][0..128], 128, 128, policy.rate, policy.dec, &bits);
         for (bits, fakes[1].seen_gate[e]) |b, v| try t.expectEqual(format.f16BitsToF32(b), v);
+    }
+}
+
+test "convert: Ahead.step uses batch_gate_up/batch_down across all units, matches across batch sizes, and guards min_rows=0 on zero rows" {
+    const t = std.testing;
+    const io = t.io;
+    var prng = std.Random.DefaultPrng.init(0x1054_C017);
+    var src_dir = t.tmpDir(.{});
+    defer src_dir.cleanup();
+    try tiny.writeSource(t.allocator, io, src_dir.dir, &prng, "model.language_model.layers");
+    var src = try source.SafetensorsSource.open(t.allocator, io, src_dir.dir);
+    defer src.deinit();
+
+    const geom = Geometry{ .experts = tiny.experts, .hidden = tiny.hidden, .inter = tiny.inter };
+    const CountingHs = struct {
+        gu_single: usize = 0,
+        down_single: usize = 0,
+        gu_batch: usize = 0,
+        down_batch: usize = 0,
+        rows_return: u64 = 128,
+
+        fn fill(h: []f32, n: usize, e: usize) void {
+            @memset(h, 0);
+            for (0..n) |i| h[i * n + i] = @as(f32, @floatFromInt(1 + (e + i) % 7));
+        }
+
+        fn gateUp(ctx: *anyopaque, e: usize, out: []f32) anyerror!u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.gu_single += 1;
+            fill(out, tiny.hidden, e);
+            return self.rows_return;
+        }
+
+        fn down(ctx: *anyopaque, e: usize, out: []f32) anyerror!u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.down_single += 1;
+            fill(out, tiny.inter, e + 10);
+            return self.rows_return;
+        }
+
+        fn batchGateUp(ctx: *anyopaque, experts: []const u32, outs: []f32, rows_out: []u64) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.gu_batch += 1;
+            const stride = tiny.hidden * tiny.hidden;
+            for (experts, 0..) |e, b| {
+                rows_out[b] = self.rows_return;
+                if (self.rows_return > 0) fill(outs[b * stride ..][0..stride], tiny.hidden, e);
+            }
+        }
+
+        fn batchDown(ctx: *anyopaque, experts: []const u32, outs: []f32, rows_out: []u64) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.down_batch += 1;
+            const stride = tiny.inter * tiny.inter;
+            for (experts, 0..) |e, b| {
+                rows_out[b] = self.rows_return;
+                if (self.rows_return > 0) fill(outs[b * stride ..][0..stride], tiny.inter, e + 10);
+            }
+        }
+
+        fn asSource(self: *@This()) HessianSource {
+            return .{ .ctx = self, .gate_up = gateUp, .down = down, .batch_gate_up = batchGateUp, .batch_down = batchDown };
+        }
+    };
+
+    // 1. Multi-unit conversion (batch = 1, 2, 4 -> 8, 4, 2 units) must use ONLY batch hooks and produce byte-identical shards.
+    var shards: [3]ReadShard = undefined;
+    var made: usize = 0;
+    defer for (shards[0..made]) |*sh| {
+        sh.file.deinit(t.allocator);
+        t.allocator.free(sh.bytes);
+    };
+    const batches = [_]usize{ 1, 2, 4 };
+    for (batches) |bs| {
+        var out_dir = t.tmpDir(.{});
+        defer out_dir.cleanup();
+        var hs = CountingHs{};
+        const policy = Policy{ .rate = .{ .n = 32 }, .dec = .{ .codebook = .mcg, .window = .w12 }, .batch = bs, .min_rows = 64 };
+        _ = try convertQwenLayer(t.allocator, mlx.gpuStream(), io, out_dir.dir, &src, 0, false, geom, policy, hs.asSource());
+        try t.expectEqual(@as(usize, 0), hs.gu_single);
+        try t.expectEqual(@as(usize, 0), hs.down_single);
+        const expected_calls = (tiny.experts + bs - 1) / bs;
+        try t.expectEqual(expected_calls, hs.gu_batch);
+        try t.expectEqual(expected_calls, hs.down_batch);
+        shards[made] = try readShard(t.allocator, io, out_dir.dir, "layer-0.safetensors");
+        made += 1;
+    }
+    try t.expectEqualSlices(u8, shards[0].bytes, shards[1].bytes);
+    try t.expectEqualSlices(u8, shards[0].bytes, shards[2].bytes);
+
+    // 2. When rows == 0 (unrouted) and min_rows == 0, convert must fall back to identity instead of reading stale memory.
+    {
+        var out_dir = t.tmpDir(.{});
+        defer out_dir.cleanup();
+        var hs = CountingHs{ .rows_return = 0 };
+        const policy = Policy{ .rate = .{ .n = 32 }, .dec = .{ .codebook = .mcg, .window = .w12 }, .batch = 2, .min_rows = 0 };
+        const st_zero = try convertQwenLayer(t.allocator, mlx.gpuStream(), io, out_dir.dir, &src, 0, false, geom, policy, hs.asSource());
+        try t.expectEqual(@as(usize, tiny.experts), st_zero.gate_up_identity);
+        try t.expectEqual(@as(usize, tiny.experts), st_zero.down_identity);
+    }
+
+    // 3. When effective rows (e.g. capped by max_rows=16) < min_rows=64, convert falls back to identity.
+    {
+        var out_dir = t.tmpDir(.{});
+        defer out_dir.cleanup();
+        var hs = CountingHs{ .rows_return = 16 };
+        const policy = Policy{ .rate = .{ .n = 32 }, .dec = .{ .codebook = .mcg, .window = .w12 }, .batch = 2, .min_rows = 64 };
+        const st_cap = try convertQwenLayer(t.allocator, mlx.gpuStream(), io, out_dir.dir, &src, 0, false, geom, policy, hs.asSource());
+        try t.expectEqual(@as(usize, tiny.experts), st_cap.gate_up_identity);
+        try t.expectEqual(@as(usize, tiny.experts), st_cap.down_identity);
     }
 }

@@ -1078,6 +1078,10 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
             windows = try calib.defaultWindows(allocator, io, &tokenizer, cache, opts.calib_tokens, .{ .fetch = calib.curlFetch });
         }
         src = try source.SafetensorsSource.open(allocator, io, model_dir);
+        hessians.enforceTf32Off() catch |err| {
+            printOut("sushi convert: {s} (qwen4_exp requires MLX_ENABLE_TF32=0 unless SUSHI_ENCODER_ALLOW_TF32=1)\n", .{@errorName(err)});
+            return err;
+        };
         capture = capture_mod.Capture.init(allocator, io, host.mlx.gpuStream(), &windows.?, &src.?, capture_budget_bytes);
         progress(null, "calibration windows ready");
     }
@@ -1356,6 +1360,12 @@ fn convertHy4(allocator: std.mem.Allocator, io: std.Io, opts: Options, model_abs
         var it = std.mem.splitScalar(u8, std.mem.span(raw), ',');
         while (it.next()) |part| try only.append(allocator, try std.fmt.parseInt(u32, std.mem.trim(u8, part, " "), 10));
     }
+    if (opts.capture.len > 0 or opts.identity_hessian) {
+        hessians.enforceTf32Off() catch |err| {
+            printOut("sushi convert: {s} (hy_v4_flash requires MLX_ENABLE_TF32=0 unless SUSHI_ENCODER_ALLOW_TF32=1)\n", .{@errorName(err)});
+            return err;
+        };
+    }
     pool.setCpuCap(opts.cpu_threads);
     const started = std.Io.Timestamp.now(io, .awake);
     const summary = hy4.run(allocator, io, .{
@@ -1479,6 +1489,10 @@ fn convertDsv41(allocator: std.mem.Allocator, io: std.Io, opts: Options, model_a
         var it = std.mem.splitScalar(u8, std.mem.span(raw), ',');
         while (it.next()) |part| try only.append(allocator, try std.fmt.parseInt(u32, std.mem.trim(u8, part, " "), 10));
     }
+    hessians.enforceTf32Off() catch |err| {
+        printOut("sushi convert: {s} (deepseek_v41 requires MLX_ENABLE_TF32=0 unless SUSHI_ENCODER_ALLOW_TF32=1)\n", .{@errorName(err)});
+        return err;
+    };
     pool.setCpuCap(opts.cpu_threads);
     const rates = dsv41Rates(opts);
     const summary = dsv41.run(allocator, io, host.mlx.gpuStream(), .{

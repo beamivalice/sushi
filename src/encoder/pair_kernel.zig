@@ -565,6 +565,7 @@ pub fn warpBeamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\    constexpr uint PAIR_ROT = {d}u;
         \\    constexpr uint PAIR_M0 = 0x{x}u;
         \\    constexpr uint PAIR_M1 = 0x{x}u;
+        \\    constexpr half MAX_COST = half(65472.0f);
         \\    constexpr half INF_H = half(65504.0f);
         \\    constexpr uint FREE_END = {d}u;
         \\    constexpr uint SB_PIN = {d}u;
@@ -640,7 +641,7 @@ pub fn warpBeamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\            const uint kn = uint(KST[(pi + 1u) & 7u]);
         \\            const uint F = 1u << kc;
         \\            const uint smask = (1u << (16u - kn)) - 1u;
-        \\            const half2 neg_t = -half2(clamp(in_t[pi], float2(-200.0f), float2(200.0f)));
+        \\            const half2 neg_t = -half2(clamp(in_t[pi], float2(-120.0f), float2(120.0f)));
         \\            half d0 = INF_H, d1 = INF_H;
         \\            uint m0 = 0u, m1 = 0u;
         \\            const uint base_cw = uint(cur_s) << kc;
@@ -649,13 +650,13 @@ pub fn warpBeamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\            for (uint f = 0u; f < F; f++) {{
         \\                const half4 h = as_type<half4>(uint2(p & PAIR_M0, rotate(p, PAIR_ROT) & PAIR_M1));
         \\                const half2 d = fma(h.xz + h.yw, half2(4096.0h), neg_t);
-        \\                const half d2 = fma(d.y, d.y, d.x * d.x);
+        \\                const half d2 = min(fma(d.y, d.y, d.x * d.x), MAX_COST);
         \\                if (d2 < d0) {{ d1 = d0; m1 = m0; d0 = d2; m0 = base_meta | f; }}
         \\                else if (d2 < d1) {{ d1 = d2; m1 = base_meta | f; }}
         \\                p += PAIR_MULT;
         \\            }}
-        \\            half c0 = min(d0 + cur_c, INF_H);
-        \\            half c1 = min(d1 + cur_c, INF_H);
+        \\            half c0 = half(min(float(cur_c) + float(d0), float(MAX_COST)));
+        \\            half c1 = half(min(float(cur_c) + float(d1), float(MAX_COST)));
         \\            TOPB_MERGE(c0, m0, c1, m1);
         \\            hist_cw[st * B + lane] = ushort(m0 & 0xFFFFu);
         \\            hist_par[st * B + lane] = uchar(m0 >> 16u);
@@ -665,6 +666,7 @@ pub fn warpBeamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\        const half best_w = GROUP_MIN_H(cur_c);
         \\        const uint win = GROUP_MIN_U(cur_c == best_w ? lane : B);
         \\        uint p_local = 0u;
+        \\        simdgroup_barrier(mem_flags::mem_device);
         \\        if (lane == 0u) {{
         \\            uint cur = win & B_MASK;
         \\            uint cw0 = 0u;
@@ -675,6 +677,7 @@ pub fn warpBeamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\            p_local = cw0 >> uint(KST[0]);
         \\        }}
         \\        pin = GROUP_BCAST(p_local, 0u);
+        \\        simdgroup_barrier(mem_flags::mem_device);
         \\    }}
         \\
         \\    // ── Phase 1: Forward warp beam pi = 0 .. FREE_END-1, pinned at pin ──
@@ -685,7 +688,7 @@ pub fn warpBeamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\        const uint kn0 = uint(KST[1]);
         \\        const uint F0 = 1u << kc0;
         \\        const uint smask0 = (1u << (16u - kn0)) - 1u;
-        \\        const half2 neg_t0 = -half2(clamp(in_t[0], float2(-200.0f), float2(200.0f)));
+        \\        const half2 neg_t0 = -half2(clamp(in_t[0], float2(-120.0f), float2(120.0f)));
         \\        half best_e = INF_H;
         \\        uint best_cw = pin << kc0;
         \\        const uint base0 = pin << kc0;
@@ -694,7 +697,7 @@ pub fn warpBeamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\            const uint p = cw * PAIR_MULT;
         \\            const half4 h = as_type<half4>(uint2(p & PAIR_M0, rotate(p, PAIR_ROT) & PAIR_M1));
         \\            const half2 d = fma(h.xz + h.yw, half2(4096.0h), neg_t0);
-        \\            const half err = min(fma(d.y, d.y, d.x * d.x), INF_H);
+        \\            const half err = min(fma(d.y, d.y, d.x * d.x), MAX_COST);
         \\            if (err < best_e) {{ best_e = err; best_cw = cw; }}
         \\        }}
         \\        hist_cw[lane] = ushort(best_cw);
@@ -707,7 +710,7 @@ pub fn warpBeamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\        const uint kn = uint(KST[(pi + 1u) & 7u]);
         \\        const uint F = 1u << kc;
         \\        const uint smask = (1u << (16u - kn)) - 1u;
-        \\        const half2 neg_t = -half2(clamp(in_t[pi], float2(-200.0f), float2(200.0f)));
+        \\        const half2 neg_t = -half2(clamp(in_t[pi], float2(-120.0f), float2(120.0f)));
         \\        half d0 = INF_H, d1 = INF_H;
         \\        uint m0 = 0u, m1 = 0u;
         \\        if (cur_c < INF_H) {{
@@ -717,14 +720,14 @@ pub fn warpBeamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\            for (uint f = 0u; f < F; f++) {{
         \\                const half4 h = as_type<half4>(uint2(p & PAIR_M0, rotate(p, PAIR_ROT) & PAIR_M1));
         \\                const half2 d = fma(h.xz + h.yw, half2(4096.0h), neg_t);
-        \\                const half d2 = fma(d.y, d.y, d.x * d.x);
+        \\                const half d2 = min(fma(d.y, d.y, d.x * d.x), MAX_COST);
         \\                if (d2 < d0) {{ d1 = d0; m1 = m0; d0 = d2; m0 = base_meta | f; }}
         \\                else if (d2 < d1) {{ d1 = d2; m1 = base_meta | f; }}
         \\                p += PAIR_MULT;
         \\            }}
         \\        }}
-        \\        half c0 = min(d0 + cur_c, INF_H);
-        \\        half c1 = min(d1 + cur_c, INF_H);
+        \\        half c0 = (cur_c < INF_H) ? half(min(float(cur_c) + float(d0), float(MAX_COST))) : INF_H;
+        \\        half c1 = (cur_c < INF_H) ? half(min(float(cur_c) + float(d1), float(MAX_COST))) : INF_H;
         \\        TOPB_MERGE(c0, m0, c1, m1);
         \\        hist_cw[pi * B + lane] = ushort(m0 & 0xFFFFu);
         \\        hist_par[pi * B + lane] = uchar(m0 >> 16u);
@@ -733,14 +736,14 @@ pub fn warpBeamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\    }}
         \\
         \\    // ── Phase 2: Joint exact tail closure over FREE_END .. 127 into pin ──
-        \\    float best_tot = 1e30f;
+        \\    float best_tot = 1e38f;
         \\    uint best_a = 0u;
         \\    {{
         \\        const uint kc_f = uint(KST[FREE_END & 7u]);
         \\        const uint kn_f = uint(KST[(FREE_END + 1u) & 7u]);
         \\        const uint smask_f = (1u << (16u - kn_f)) - 1u;
         \\        const uint hi_fixed = (FIXED_FIRST > 0u) ? (pin >> (SB_PIN - FIXED_FIRST)) : 0u;
-        \\        const half2 t_f = half2(clamp(in_t[FREE_END], float2(-200.0f), float2(200.0f)));
+        \\        const half2 t_f = half2(clamp(in_t[FREE_END], float2(-120.0f), float2(120.0f)));
         \\        if (cur_c < INF_H) {{
         \\            for (uint a = 0u; a < N_FREE; a++) {{
         \\                const uint f0 = (a << FIXED_FIRST) | hi_fixed;
@@ -757,7 +760,7 @@ pub fn warpBeamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\                    const uint f_fix = (pin >> rem_shift) & ((1u << kc) - 1u);
         \\                    cw = (st_t << kc) | f_fix;
         \\                    v = PAIR_DEC_H(cw * PAIR_MULT);
-        \\                    const float2 tf = in_t[pi];
+        \\                    const float2 tf = clamp(in_t[pi], float2(-120.0f), float2(120.0f));
         \\                    const float d0_f = float(v.x) - tf.x, d1_f = float(v.y) - tf.y;
         \\                    tot = fma(d1_f, d1_f, fma(d0_f, d0_f, tot));
         \\                    st_t = cw & ((1u << (16u - kn)) - 1u);
@@ -772,6 +775,7 @@ pub fn warpBeamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\    const uint win_s = GROUP_BCAST(uint(cur_s), win_lane);
         \\
         \\    // ── Phase 3: Lane 0 traceback & emit ──
+        \\    simdgroup_barrier(mem_flags::mem_device);
         \\    if (lane == 0u) {{
         \\        uint cur = win_lane;
         \\        for (int pi = int(FREE_END) - 1; pi >= 0; pi--) {{
@@ -812,10 +816,15 @@ pub fn warpBeamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
 }
 
 pub fn beamEligible(n: u32, beam: u32) bool {
+    if (format.pair1Pair(.{ .n = n }) == null) return false;
     if (beam < 16 or beam > 128 or (beam & (beam - 1)) != 0) return false;
     const ks = pair_search.ksteps(.{ .n = n });
     const sm = @as(u32, 1) << @intCast(16 - std.mem.min(u8, &ks));
     return sm <= 2048 and beam <= sm;
+}
+
+pub fn anyBeamEligible(n: u32, beam: u32) bool {
+    return warpBeamEligible(n, beam) or beamEligible(n, beam);
 }
 
 pub fn beamSm(n: u32) u32 {
@@ -837,7 +846,8 @@ pub fn beamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\    constexpr uint B = {d}u;
         \\    constexpr uint SM = {d}u;
         \\    constexpr uint T = 128u;
-        \\    constexpr float INF = 65504.0f;
+        \\    constexpr half MAX_COST = half(65472.0f);
+        \\    constexpr half INF_H = half(65504.0f);
         \\    constexpr ushort H_INF = 0x7C00u;
         \\    constexpr uint EMPTY = 0x7C000000u;
         \\    const uint tid = thread_position_in_threadgroup.x;
@@ -976,15 +986,15 @@ pub fn beamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\        const uint sb0 = 16u - kn0;
         \\        const uint s_cnt0 = 1u << sb0;
         \\        const uint nb0 = 1u << kn0;
-        \\        const half2 t0 = half2(clamp(in_t[pi0], float2(-200.0f), float2(200.0f)));
+        \\        const half2 t0 = half2(clamp(in_t[pi0], float2(-120.0f), float2(120.0f)));
         \\        for (uint s = tid; s < s_cnt0; s += T) {{
-        \\            half best_e = half(INF);
+        \\            half best_e = INF_H;
         \\            uint best_a = 0u;
         \\            for (uint a = 0u; a < nb0; a++) {{
         \\                const uint cw = (a << sb0) | s;
         \\                const half2 v = as_type<half2>(dq_tab[cw]);
         \\                const half2 d = v - t0;
-        \\                const half err = fma(d.y, d.y, d.x * d.x);
+        \\                const half err = min(fma(d.y, d.y, d.x * d.x), MAX_COST);
         \\                if (err < best_e) {{ best_e = err; best_a = a; }}
         \\            }}
         \\            const uint hb = uint(as_type<ushort>(best_e));
@@ -1000,7 +1010,7 @@ pub fn beamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\            const uint F = 1u << kc;
         \\            const uint s_cnt = 1u << (16u - kn);
         \\            const uint smask = s_cnt - 1u;
-        \\            const half2 t = half2(clamp(in_t[pi], float2(-200.0f), float2(200.0f)));
+        \\            const half2 t = half2(clamp(in_t[pi], float2(-120.0f), float2(120.0f)));
         \\            for (uint s = tid; s < s_cnt; s += T) atomic_store_explicit(&tg_best[s], EMPTY, memory_order_relaxed);
         \\            threadgroup_barrier(mem_flags::mem_threadgroup);
         \\            const uint total_e = tg_n_active * F;
@@ -1011,13 +1021,14 @@ pub fn beamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\                const uint ns = cw & smask;
         \\                const half2 v = as_type<half2>(dq_tab[cw]);
         \\                const half2 d = v - t;
-        \\                const half err = min(fma(d.y, d.y, fma(d.x, d.x, half(active_cost[b]))), half(INF));
+        \\                const half err = half(min(fma(float(d.y), float(d.y), fma(float(d.x), float(d.x), active_cost[b])), float(MAX_COST)));
         \\                const uint hb = uint(as_type<ushort>(err));
         \\                atomic_fetch_min_explicit(&tg_best[ns], (hb << 16u) | (b << 8u) | f, memory_order_relaxed);
         \\            }}
         \\            threadgroup_barrier(mem_flags::mem_threadgroup);
         \\            BEAM_SELECT(s_cnt, st, false, 0u, kc);
         \\        }}
+        \\        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
         \\        if (tid == 0u) {{
         \\            uint cur = 0u;
         \\            float best_c = active_cost[0];
@@ -1036,7 +1047,7 @@ pub fn beamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\    const uint pin = tg_pin;
         \\
         \\    // ── Phase 1: 4-step exact backward DP from pin (pi = 127, 126, 125, 124) ──
-        \\    for (uint s = tid; s < SM; s += T) bcost[0][s] = half(INF);
+        \\    for (uint s = tid; s < SM; s += T) bcost[0][s] = INF_H;
         \\    threadgroup_barrier(mem_flags::mem_threadgroup);
         \\    if (tid == 0u) bcost[0][pin] = half(0.0f);
         \\    threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1049,25 +1060,26 @@ pub fn beamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\        const uint smask_n = (1u << (16u - kn)) - 1u;
         \\        const uint cur_b = d & 1u;
         \\        const uint nxt_b = cur_b ^ 1u;
-        \\        const half2 t = half2(clamp(in_t[pi], float2(-200.0f), float2(200.0f)));
+        \\        const half2 t = half2(clamp(in_t[pi], float2(-120.0f), float2(120.0f)));
         \\        for (uint sp = tid; sp < sp_cnt; sp += T) {{
-        \\            half best_e = half(INF);
+        \\            half best_e = INF_H;
         \\            uint best_cw = sp << kc;
         \\            for (uint f = 0u; f < F; f++) {{
         \\                const uint cw = (sp << kc) | f;
         \\                const uint ns = cw & smask_n;
         \\                const half bc = bcost[cur_b][ns];
-        \\                if (bc >= half(INF)) continue;
+        \\                if (bc >= INF_H) continue;
         \\                const half2 v = as_type<half2>(dq_tab[cw]);
         \\                const half2 diff = v - t;
-        \\                const half err = fma(diff.y, diff.y, fma(diff.x, diff.x, bc));
+        \\                const half err = half(min(fma(float(diff.y), float(diff.y), fma(float(diff.x), float(diff.x), float(bc))), float(MAX_COST)));
         \\                if (err < best_e) {{ best_e = err; best_cw = cw; }}
         \\            }}
-        \\            bcost[nxt_b][sp] = min(best_e, half(INF));
+        \\            bcost[nxt_b][sp] = best_e;
         \\            bback[d * SM + sp] = ushort(best_cw);
         \\        }}
         \\        threadgroup_barrier(mem_flags::mem_threadgroup);
         \\    }}
+        \\    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
         \\    // After d=3, bcost[0][0..sp_cnt(124)-1] holds exact closure cost from pi=124..127 into pin!
         \\
         \\    // ── Phase 2: Forward beam pi = 0..122, pinned at pin ──
@@ -1077,7 +1089,7 @@ pub fn beamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\        const uint F0 = 1u << kc0;
         \\        const uint s_cnt0 = 1u << (16u - kn0);
         \\        const uint smask0 = s_cnt0 - 1u;
-        \\        const half2 t0 = half2(clamp(in_t[0], float2(-200.0f), float2(200.0f)));
+        \\        const half2 t0 = half2(clamp(in_t[0], float2(-120.0f), float2(120.0f)));
         \\        for (uint s = tid; s < s_cnt0; s += T) atomic_store_explicit(&tg_best[s], EMPTY, memory_order_relaxed);
         \\        if (tid == 0u) {{ active_state[0] = ushort(pin); active_cost[0] = 0.0f; }}
         \\        threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1086,7 +1098,7 @@ pub fn beamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\            const uint ns = cw & smask0;
         \\            const half2 v = as_type<half2>(dq_tab[cw]);
         \\            const half2 d = v - t0;
-        \\            const half err = min(fma(d.y, d.y, d.x * d.x), half(INF));
+        \\            const half err = min(fma(d.y, d.y, d.x * d.x), MAX_COST);
         \\            const uint hb = uint(as_type<ushort>(err));
         \\            atomic_fetch_min_explicit(&tg_best[ns], (hb << 16u) | f, memory_order_relaxed);
         \\        }}
@@ -1099,7 +1111,7 @@ pub fn beamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\        const uint F = 1u << kc;
         \\        const uint s_cnt = 1u << (16u - kn);
         \\        const uint smask = s_cnt - 1u;
-        \\        const half2 t = half2(clamp(in_t[pi], float2(-200.0f), float2(200.0f)));
+        \\        const half2 t = half2(clamp(in_t[pi], float2(-120.0f), float2(120.0f)));
         \\        for (uint s = tid; s < s_cnt; s += T) atomic_store_explicit(&tg_best[s], EMPTY, memory_order_relaxed);
         \\        threadgroup_barrier(mem_flags::mem_threadgroup);
         \\        const uint total_e = tg_n_active * F;
@@ -1110,7 +1122,7 @@ pub fn beamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\            const uint ns = cw & smask;
         \\            const half2 v = as_type<half2>(dq_tab[cw]);
         \\            const half2 d = v - t;
-        \\            const half err = min(fma(d.y, d.y, fma(d.x, d.x, half(active_cost[b]))), half(INF));
+        \\            const half err = half(min(fma(float(d.y), float(d.y), fma(float(d.x), float(d.x), active_cost[b])), float(MAX_COST)));
         \\            const uint hb = uint(as_type<ushort>(err));
         \\            atomic_fetch_min_explicit(&tg_best[ns], (hb << 16u) | (b << 8u) | f, memory_order_relaxed);
         \\        }}
@@ -1124,8 +1136,8 @@ pub fn beamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\        const uint kn = uint(KST[4]);
         \\        const uint F = 1u << kc;
         \\        const uint smask = (1u << (16u - kn)) - 1u;
-        \\        const float2 t = in_t[123];
-        \\        float lbest = 1e30f;
+        \\        const float2 t = clamp(in_t[123], float2(-120.0f), float2(120.0f));
+        \\        float lbest = 1e38f;
         \\        uint lcw = 0u, lpar = 0u, lns = 0u;
         \\        const uint total_e = tg_n_active * F;
         \\        for (uint e = tid; e < total_e; e += T) {{
@@ -1133,11 +1145,11 @@ pub fn beamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\            const uint f = e & (F - 1u);
         \\            const uint cw = (uint(active_state[b]) << kc) | f;
         \\            const uint ns = cw & smask;
-        \\            const float bc = float(bcost[0][ns]);
-        \\            if (bc >= INF) continue;
+        \\            const half bc_h = bcost[0][ns];
+        \\            if (bc_h >= INF_H) continue;
         \\            const float2 v = float2(as_type<half2>(dq_tab[cw]));
         \\            const float2 d = v - t;
-        \\            const float tot = fma(d.y, d.y, fma(d.x, d.x, active_cost[b])) + bc;
+        \\            const float tot = fma(d.y, d.y, fma(d.x, d.x, active_cost[b])) + float(bc_h);
         \\            if (tot < lbest) {{ lbest = tot; lcw = cw; lpar = b; lns = ns; }}
         \\        }}
         \\        const float sv = simd_min(lbest);
@@ -1151,7 +1163,7 @@ pub fn beamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\            tg_jpar[sg] = spar;
         \\            tg_jns[sg] = sns;
         \\        }}
-        \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
         \\    }}
         \\
         \\    // ── Phase 3: Thread 0 traceback & emit ──
@@ -1236,4 +1248,66 @@ test "pair_kernel: isValidPlan and parsePlan reject malformed and out-of-bounds 
     try t.expect(!isValidPlan(64, .{ .tiles = 2, .threads = 512, .table_rows = 256 })); // > 2^(16-8) = 256
     try t.expect(!isValidPlan(32, .{ .tiles = 2, .threads = 256, .table_rows = 257 })); // table_rows > 256
     try t.expect(!isValidPlan(30, .{ .tiles = std.math.maxInt(u32), .threads = 1024, .table_rows = 0 })); // u32 overflow guard
+}
+
+test "pair_kernel: beamEligible, warpBeamEligible, and anyBeamEligible validate rates and widths" {
+    const t = std.testing;
+    // Cold rates n=32..38 use warpBeam (beam 16/32) but not general beam (sm=4096 > 2048).
+    for ([_]u32{ 32, 34, 36, 38 }) |n| {
+        try t.expect(warpBeamEligible(n, 16));
+        try t.expect(warpBeamEligible(n, 32));
+        try t.expect(!beamEligible(n, 16));
+        try t.expect(!beamEligible(n, 32));
+        try t.expect(anyBeamEligible(n, 16));
+        try t.expect(anyBeamEligible(n, 32));
+        try t.expect(!anyBeamEligible(n, 64));
+    }
+    // Hot rates n=40..64 allow both warpBeam (16/32) and beam (16/32/64/128).
+    for ([_]u32{ 40, 48, 64 }) |n| {
+        for ([_]u32{ 16, 32, 64, 128 }) |b| {
+            try t.expect(beamEligible(n, b));
+            try t.expect(anyBeamEligible(n, b));
+        }
+    }
+    // Invalid rates (odd, out-of-range, very large) must be rejected without panic.
+    for ([_]u32{ 0, 22, 30, 31, 41, 65, 66, 136, 200 }) |bad_n| {
+        for ([_]u32{ 16, 32, 64, 128 }) |b| {
+            try t.expect(!beamEligible(bad_n, b));
+            try t.expect(!warpBeamEligible(bad_n, b));
+            try t.expect(!anyBeamEligible(bad_n, b));
+        }
+    }
+    // Invalid beam widths.
+    for ([_]u32{ 0, 8, 24, 48, 256 }) |bad_b| {
+        try t.expect(!beamEligible(48, bad_b));
+        try t.expect(!warpBeamEligible(48, bad_b));
+        try t.expect(!anyBeamEligible(48, bad_b));
+    }
+}
+
+test "pair_kernel: beamSource and warpBeamSource emit mem_device barriers before traceback reads" {
+    const t = std.testing;
+    const wsrc = try warpBeamSource(t.allocator, 48, 32);
+    defer t.allocator.free(wsrc);
+    const w_phase0_tb = std.mem.indexOf(u8, wsrc, "if (lane == 0u)") orelse return error.TestUnexpectedResult;
+    const w_phase0_bar = std.mem.lastIndexOf(u8, wsrc[0..w_phase0_tb], "simdgroup_barrier(mem_flags::mem_device);") orelse return error.TestUnexpectedResult;
+    try t.expect(w_phase0_bar < w_phase0_tb);
+    const w_phase3 = std.mem.indexOf(u8, wsrc, "Phase 3: Lane 0 traceback") orelse return error.TestUnexpectedResult;
+    const w_phase3_tb = std.mem.indexOfPos(u8, wsrc, w_phase3, "if (lane == 0u)") orelse return error.TestUnexpectedResult;
+    const w_phase3_bar = std.mem.indexOfPos(u8, wsrc, w_phase3, "simdgroup_barrier(mem_flags::mem_device);") orelse return error.TestUnexpectedResult;
+    try t.expect(w_phase3_bar < w_phase3_tb);
+
+    const bsrc = try beamSource(t.allocator, 48, 64);
+    defer t.allocator.free(bsrc);
+    const b_p0_pin = std.mem.indexOf(u8, bsrc, "cw_at_0 = uint(hist_cw[") orelse return error.TestUnexpectedResult;
+    const b_p0_bar = std.mem.lastIndexOf(u8, bsrc[0..b_p0_pin], "threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);") orelse return error.TestUnexpectedResult;
+    try t.expect(b_p0_bar < b_p0_pin);
+    const b_p3 = std.mem.indexOf(u8, bsrc, "Phase 3: Thread 0 traceback") orelse return error.TestUnexpectedResult;
+    const b_p3_bar = std.mem.lastIndexOf(u8, bsrc[0..b_p3], "threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);") orelse return error.TestUnexpectedResult;
+    try t.expect(b_p3_bar < b_p3);
+    // Also verify Phase 1 backward DP flushes device bback writes.
+    const b_p1 = std.mem.indexOf(u8, bsrc, "Phase 1: 4-step exact backward DP") orelse return error.TestUnexpectedResult;
+    const b_p2 = std.mem.indexOf(u8, bsrc, "Phase 2: Forward beam") orelse return error.TestUnexpectedResult;
+    const b_p1_bar = std.mem.indexOfPos(u8, bsrc, b_p1, "threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);") orelse return error.TestUnexpectedResult;
+    try t.expect(b_p1_bar < b_p2);
 }
