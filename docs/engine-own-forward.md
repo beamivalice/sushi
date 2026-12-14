@@ -379,9 +379,11 @@ Each one cost a wrong result or a large slowdown before it was a rule.
   split into the input's runs of joined axes copies. An elementwise op over contiguous or one-element inputs takes the
   flat arm (32-bit indices, four elements a thread); strided or broadcast inputs take the strided location, on 32-bit
   integers when the output and every input reach under 2^31 elements (`generalSource`), and a grid of three axes or
-  fewer reads each location straight off the thread's position (`_g3`, MLX's `g3`), with no divide. A
-  concatenate of two to four row-contiguous parts of one dtype is one dispatch (`concatSource`), where MLX copies
-  each part.
+  fewer reads each location straight off the thread's position (`_g3`, MLX's `g3`), with no divide.
+- **Packed copies require aligned Metal addresses** including slab and view offsets. `take` packs contiguous
+  trailing groups of 2- or 4-byte elements when every table step preserves 8-byte alignment. A row-contiguous
+  `concatenate` of 2–16 same-dtype parts can pack 2-byte elements when each part spans whole words per outer row.
+  Warmup prepares both widths before seal, including when the first result is empty.
 - **A float scalar is made on the host in its dtype** (`mlx_util.scalarOf`, rounded to nearest even as the GPU's cast):
   a constant costs no dispatch.
 - **Load and wide passes commit after 512 dispatches** even with a busy queue. Narrow passes retain their planned bounds.

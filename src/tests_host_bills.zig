@@ -78,6 +78,7 @@ test {
     _ = @import("load_clock.zig");
     _ = @import("model_load/settings.zig");
     _ = @import("billing/static_bill_test.zig");
+    _ = @import("tensor/packed_copy.zig");
     _ = @import("tensor/plan/plan_trace.zig");
     _ = @import("tensor/plan/plan_region.zig");
     _ = @import("tensor/plan/plan_api.zig");
