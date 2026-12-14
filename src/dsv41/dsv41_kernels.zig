@@ -5664,7 +5664,7 @@ const SEG_FFN_IN_BODY: [:0]const u8 =
     \\const int NC = D / 512;
     \\const int W = D / P;
     \\const int tg = int(threadgroup_position_in_grid.x);
-    \\#if SEG_EXPAND && defined(SEG_RG_CAP)
+    \\#if defined(SEG_RG_CAP)
     \\const int NRT = (E + 7) / 8;
     \\if (tg >= P + NRT) return;
     \\#else
@@ -5692,7 +5692,8 @@ const SEG_FFN_IN_BODY: [:0]const u8 =
     \\if (is_mix) {
     \\  const int d = tg * W + 4 * int(lane);
     \\  const int m0 = sg * (MIX / 8);
-    \\#if SEG_EXPAND && defined(SEG_RG_CAP)
+    \\#if defined(SEG_RG_CAP)
+    \\#if SEG_EXPAND
     \\  if (sg == 0) {
     \\    const auto po = spost;
     \\    const auto cb = scomb;
@@ -5721,13 +5722,22 @@ const SEG_FFN_IN_BODY: [:0]const u8 =
     \\    for (int i = 0; i < 4; ++i) *(device uint2*)(x1 + (size_t)i * D + d) = packed[i];
     \\  }
     \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\#endif
     \\  float dd[3] = {0.0f, 0.0f, 0.0f};
     \\  float s2 = 0.0f;
     \\  for (int i = 0; i < 4; ++i) {
+    \\#if SEG_EXPAND
     \\    const float x0 = tgm[(4 * i + 0) * 32 + lane];
     \\    const float x1v = tgm[(4 * i + 1) * 32 + lane];
     \\    const float x2 = tgm[(4 * i + 2) * 32 + lane];
     \\    const float x3 = tgm[(4 * i + 3) * 32 + lane];
+    \\#else
+    \\    const uint2 xv = *(const device uint2*)(x + (size_t)i * D + d);
+    \\    const float x0 = as_type<float>(xv.x << 16);
+    \\    const float x1v = as_type<float>(xv.x & 0xffff0000u);
+    \\    const float x2 = as_type<float>(xv.y << 16);
+    \\    const float x3 = as_type<float>(xv.y & 0xffff0000u);
+    \\#endif
     \\    if (sg == 0) {
     \\      s2 = metal::fma(x0, x0, s2);
     \\      s2 = metal::fma(x1v, x1v, s2);
@@ -5833,16 +5843,18 @@ const SEG_FFN_IN_BODY: [:0]const u8 =
     \\  threadgroup uint4* h2s = (threadgroup uint4*)tgm4;
     \\  threadgroup float* red = tgm + TH;
     \\  const int rt = tg - P;
-    \\#if SEG_EXPAND && defined(SEG_RG_CAP)
+    \\#if defined(SEG_RG_CAP)
     \\  const int gi = rt;
     \\  const int e = gi * 8 + sg;
     \\  float ss0 = 0.0f;
     \\  const float4 pr = *(const device float4*)spre;
+    \\#if SEG_EXPAND
     \\  const float4 po = *(const device float4*)spost;
     \\  const float4 cb0 = *(const device float4*)(scomb + 0);
     \\  const float4 cb1 = *(const device float4*)(scomb + 4);
     \\  const float4 cb2 = *(const device float4*)(scomb + 8);
     \\  const float4 cb3 = *(const device float4*)(scomb + 12);
+    \\#endif
     \\  for (int j = 0; j < 3; ++j) {
     \\    const int q = tid + 256 * j;
     \\    if (q < NCH) {
@@ -5850,16 +5862,19 @@ const SEG_FFN_IN_BODY: [:0]const u8 =
     \\      const uint4 x1q = *(const device uint4*)(x + 1 * D + 8 * q);
     \\      const uint4 x2q = *(const device uint4*)(x + 2 * D + 8 * q);
     \\      const uint4 x3q = *(const device uint4*)(x + 3 * D + 8 * q);
+    \\#if SEG_EXPAND
     \\      const uint4 yq = *(const device uint4*)(y + 8 * q);
+    \\      const uint yd[4] = {yq.x, yq.y, yq.z, yq.w};
+    \\#endif
     \\      const uint x0w[4] = {x0.x, x0.y, x0.z, x0.w};
     \\      const uint x1w[4] = {x1q.x, x1q.y, x1q.z, x1q.w};
     \\      const uint x2w[4] = {x2q.x, x2q.y, x2q.z, x2q.w};
     \\      const uint x3w[4] = {x3q.x, x3q.y, x3q.z, x3q.w};
-    \\      const uint yd[4] = {yq.x, yq.y, yq.z, yq.w};
     \\      uint hw[4];
     \\      for (int i = 0; i < 4; ++i) {
     \\        const float4 c0 = float4(as_type<float>(x0w[i] << 16), as_type<float>(x1w[i] << 16), as_type<float>(x2w[i] << 16), as_type<float>(x3w[i] << 16));
     \\        const float4 c1 = float4(as_type<float>(x0w[i] & 0xffff0000u), as_type<float>(x1w[i] & 0xffff0000u), as_type<float>(x2w[i] & 0xffff0000u), as_type<float>(x3w[i] & 0xffff0000u));
+    \\#if SEG_EXPAND
     \\        const float y0 = as_type<float>(yd[i] << 16), y1 = as_type<float>(yd[i] & 0xffff0000u);
     \\        const float4 o0v = float4(
     \\          float(T(metal::fma(po.x, y0, metal::fma(cb3.x, c0.w, metal::fma(cb2.x, c0.z, metal::fma(cb1.x, c0.y, cb0.x * c0.x)))))),
@@ -5875,6 +5890,10 @@ const SEG_FFN_IN_BODY: [:0]const u8 =
     \\        );
     \\        const T hv0 = T(metal::dot(pr, o0v));
     \\        const T hv1 = T(metal::dot(pr, o1v));
+    \\#else
+    \\        const T hv0 = T(metal::dot(pr, c0));
+    \\        const T hv1 = T(metal::dot(pr, c1));
+    \\#endif
     \\        const float hf0 = float(hv0), hf1 = float(hv1);
     \\        ss0 = metal::fma(hf0, hf0, ss0);
     \\        ss0 = metal::fma(hf1, hf1, ss0);
@@ -6174,6 +6193,7 @@ const SEG_FFN_IN_BODY: [:0]const u8 =
 pub const SEG_FFN_IN_EXP_SOURCE: [:0]const u8 = "#define SEG_EXPAND 1\n" ++ SEG_FFN_IN_BODY;
 pub const SEG_FFN_IN_EXP_R1_SOURCE: [:0]const u8 = "#define SEG_EXPAND 1\n#define SEG_TGM4_CAP 644\n#define SEG_RG_CAP 1\n" ++ SEG_FFN_IN_BODY;
 pub const SEG_FFN_IN_PLAIN_SOURCE: [:0]const u8 = "#define SEG_EXPAND 0\n" ++ SEG_FFN_IN_BODY;
+pub const SEG_FFN_IN_PLAIN_R1_SOURCE: [:0]const u8 = "#define SEG_EXPAND 0\n#define SEG_TGM4_CAP 644\n#define SEG_RG_CAP 1\n" ++ SEG_FFN_IN_BODY;
 
 var seg_ffn_in_exp_def = Def{
     .name = "dsv41_seg_ffn_in_exp",
@@ -6194,6 +6214,13 @@ var seg_ffn_in_plain_def = Def{
     .ins = &.{ "x", "spre", "fn", "scale", "base", "w", "gate_w", "bias", "scal", "eps", "map" },
     .outs = &.{ "h2", "pre", "post", "comb", "idx", "wts", "local", "parts", "scores", "ctr" },
     .source = SEG_FFN_IN_PLAIN_SOURCE,
+    .header = SEG_FFN_IN_HEADER,
+};
+var seg_ffn_in_plain_r1_def = Def{
+    .name = "dsv41_seg_ffn_in_plain_r1",
+    .ins = &.{ "x", "spre", "fn", "scale", "base", "w", "gate_w", "bias", "scal", "eps", "map" },
+    .outs = &.{ "h2", "pre", "post", "comb", "idx", "wts", "local", "parts", "scores", "ctr" },
+    .source = SEG_FFN_IN_PLAIN_R1_SOURCE,
     .header = SEG_FFN_IN_HEADER,
 };
 
@@ -6292,9 +6319,11 @@ pub fn segFfnIn(
     const dts = [_]TDtype{.{ .name = "T", .dt = .bfloat16 }};
     const parts_len = R * P * ((2 + HC) * HC + 1);
     const ctr_words = mlx.engine.counter_page_words;
+    const r1_fast = R == 1 and RG == 1 and D <= 5120 and E <= 512;
+    const eff_grid: Grid = if (r1_fast) .{ (P + (E + 7) / 8) * 256, 1, 1 } else grid;
     if (y) |yv| {
         const y_bf = if (mlx.mlx_array_dtype(yv) == .bfloat16) yv else try sc.astype(yv, .bfloat16);
-        const exp_def = if (R == 1 and RG == 1 and D <= 5120 and E <= 512) &seg_ffn_in_exp_r1_def else &seg_ffn_in_exp_def;
+        const exp_def = if (r1_fast) &seg_ffn_in_exp_r1_def else &seg_ffn_in_exp_def;
         var o: [11]A = undefined;
         try launchCounted(sc, exp_def, &.{ x, y_bf, sa.pre, sa.post, sa.comb, hw.fn_w, hw.scale, hw.base, norm_w, gate_w, bias, scal, eps, map_in }, &.{
             .{ .shape = &.{ ci(R), ci(HC), ci(D) }, .dt = .bfloat16 },
@@ -6308,7 +6337,7 @@ pub fn segFfnIn(
             .{ .shape = &.{ci(parts_len)}, .dt = .float32 },
             .{ .shape = &.{ ci(R), ci(E) }, .dt = .float32 },
             .{ .shape = &.{ctr_words}, .dt = .uint32 },
-        }, grid, tg, &ints, &dts, &o);
+        }, eff_grid, tg, &ints, &dts, &o);
         return .{
             .x1 = o[0],
             .h2 = o[1],
@@ -6316,8 +6345,9 @@ pub fn segFfnIn(
             .routes = .{ .idx = o[5], .wts = o[6], .local = if (has_map) o[7] else .{ .ctx = null } },
         };
     }
+    const plain_def = if (r1_fast) &seg_ffn_in_plain_r1_def else &seg_ffn_in_plain_def;
     var o: [10]A = undefined;
-    try launchCounted(sc, &seg_ffn_in_plain_def, &.{ x, sa.pre, hw.fn_w, hw.scale, hw.base, norm_w, gate_w, bias, scal, eps, map_in }, &.{
+    try launchCounted(sc, plain_def, &.{ x, sa.pre, hw.fn_w, hw.scale, hw.base, norm_w, gate_w, bias, scal, eps, map_in }, &.{
         .{ .shape = &.{ ci(R), ci(D) }, .dt = .bfloat16 },
         .{ .shape = &.{ ci(R), ci(HC) }, .dt = .float32 },
         .{ .shape = &.{ ci(R), ci(HC) }, .dt = .float32 },
@@ -6328,7 +6358,7 @@ pub fn segFfnIn(
         .{ .shape = &.{ci(parts_len)}, .dt = .float32 },
         .{ .shape = &.{ ci(R), ci(E) }, .dt = .float32 },
         .{ .shape = &.{ctr_words}, .dt = .uint32 },
-    }, grid, tg, &ints, &dts, &o);
+    }, eff_grid, tg, &ints, &dts, &o);
     return .{
         .x1 = x,
         .h2 = o[0],
@@ -7090,11 +7120,21 @@ pub fn hcExpandMode() enum { chain, tf32, fp32 } {
 }
 
 pub fn hcExpandProbed() bool {
-    return hc_expand_tf32 or (@import("../tp.zig").on() and hc_expand_fp32);
+    return hc_expand_tf32 or (hc_expand_fp32 and (@import("../tp.zig").on() or hcExpandFp32NarrowOn()));
+}
+
+pub fn hcExpandIsFp32() bool {
+    return !hc_expand_tf32 and hc_expand_fp32;
+}
+
+fn hcExpandFp32NarrowOn() bool {
+    const v = std.c.getenv("SUSHI_DSV41_HC_EXPAND_FP32_NARROW") orelse return true;
+    const sl = std.mem.span(v);
+    return !std.mem.eql(u8, sl, "0") and !std.mem.eql(u8, sl, "false") and !std.mem.eql(u8, sl, "off");
 }
 
 pub fn hcExpandServes(x: A) bool {
-    const fp32_ok = hc_expand_fp32 and (@import("../tp.zig").on() or (hcFastOn() and dim(x, 0) > w_mod.NARROW_ROWS));
+    const fp32_ok = hc_expand_fp32 and (@import("../tp.zig").on() or hcExpandFp32NarrowOn() or (hcFastOn() and dim(x, 0) > w_mod.NARROW_ROWS));
     return (hc_expand_tf32 or fp32_ok) and dim(x, 1) == 4;
 }
 

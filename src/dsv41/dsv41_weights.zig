@@ -1793,7 +1793,7 @@ pub fn hcPre(sc: *Scope, c: *const Config, fused: bool, hc_mix_nax: bool, x: A, 
         const rows = dim(x, 0);
         const joined_fast = sc.rows.i8_row32 and rows > NARROW_ROWS and rows <= JOINED_NARROW_ROWS;
         if (mlx.engine.isStream(sc.s) and kernels.hcStageFastFits(x, hw) and
-            ((rows <= NARROW_ROWS and (ex == null or (tp.on() and kernels.hcExpandProbed()))) or joined_fast))
+            ((rows <= NARROW_ROWS and (ex == null or kernels.hcExpandProbed())) or joined_fast))
         {
             if (ex) |e| {
                 const s = try e.prev.split(sc, c);
