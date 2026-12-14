@@ -1932,13 +1932,7 @@ pub fn verifyRowsJoined(
     if (kind == .attention) {
         try qwen4AttnProjectedSubBatched(self, ctxs, inputs, w, entries, generations, widths[0..inputs.len], @intCast(layer), &projections, !decode, flat[0..inputs.len]);
     } else {
-        var offset: c_int = 0;
-        for (inputs, entries, generations, 0..) |input, entry, generation, i| {
-            const values = try projections.slice(self.s, offset, widths[i]);
-            self.fwd_gen = generation;
-            flat[i] = try qwen4_gdn.gatedDeltaNetProjected(self, input, w, entry, layer, 1, widths[i], !decode, values, true);
-            offset += widths[i];
-        }
+        try qwen4_gdn.gatedDeltaNetProjectedSubBatched(self, inputs, w, entries, generations, widths[0..inputs.len], layer, &projections, !decode, flat[0..inputs.len]);
     }
     const out: *const Linear = switch (kind) {
         .attention => &w.o,

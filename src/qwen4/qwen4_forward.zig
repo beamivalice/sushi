@@ -559,14 +559,7 @@ fn verifyRowsJoinedMixed(
     if (kind == .attention) {
         try qwen4_attn.qwen4AttnProjectedSubBatched(self, ctxs, inputs, w, entries, generations, widths[0..inputs.len], @intCast(layer), &projections, null, flat[0..inputs.len]);
     } else {
-        var offset: c_int = 0;
-        for (inputs, entries, generations, 0..) |input, entry, generation, i| {
-            self.spec_capture_ssm = widths[i] >= 2;
-            const values = try projections.slice(self.s, offset, widths[i]);
-            self.fwd_gen = generation;
-            flat[i] = try qwen4_gdn.gatedDeltaNetProjected(self, input, w, entry, layer, 1, widths[i], widths[i] > 1, values, true);
-            offset += widths[i];
-        }
+        try qwen4_gdn.gatedDeltaNetProjectedSubBatched(self, inputs, w, entries, generations, widths[0..inputs.len], layer, &projections, null, flat[0..inputs.len]);
     }
     self.spec_capture_ssm = prev_cap;
 

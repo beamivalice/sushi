@@ -474,6 +474,128 @@ pub const K1_FOLD_SOURCE =
     \\}
 ;
 
+/// Max plain (`S=1`) decode slots served by one `sushi_gdn_decode_fold_slots` dispatch.
+/// 11 shared inputs + 2*4 per-slot state inputs + 1 shape info (`a_in_shape`) + 9 outputs = 29 / 31 Metal slots.
+pub const GDN_FOLD_SLOTS_MAX: usize = 4;
+
+/// Partition `remaining >= 2` eligible slots into chunks of `2..4` without leaving a trailing singleton.
+pub fn gdnFoldSlotsChunk(remaining: usize) usize {
+    return if (remaining == GDN_FOLD_SLOTS_MAX + 1) GDN_FOLD_SLOTS_MAX - 1 else @min(remaining, GDN_FOLD_SLOTS_MAX);
+}
+
+// Multi-slot counterpart to `K1_FOLD_SOURCE` (`sushi_gdn_decode_fold_slots`, B=2..4 via `grid.y`):
+// each `(hv, slot_idx)` threadgroup runs bit-identical arithmetic to solo `K1_FOLD_SOURCE` while
+// reading/writing each slot's own independent `conv_state`/`ssm_state` ring buffers directly in place
+// (zero state concatenation copies, 4x TG occupancy per GPU core, 4x fewer Metal dispatches).
+pub const K1_FOLD_SLOTS_SOURCE =
+    \\constexpr int NSG = NT / 32;
+    \\constexpr int R = DV / NSG;
+    \\const int GRP = HV / HK;
+    \\uint lane = thread_index_in_simdgroup;
+    \\uint sg = simdgroup_index_in_threadgroup;
+    \\uint hv = threadgroup_position_in_grid.x;
+    \\uint slot_idx = threadgroup_position_in_grid.y;
+    \\uint hk = hv / GRP;
+    \\const device T* qkv_b = qkv + size_t(slot_idx) * C;
+    \\const device T* z_b = z + size_t(slot_idx) * (HV * DV);
+    \\device T* gated_b = gated + size_t(slot_idx) * (HV * DV);
+    \\const device T* cs_b = (slot_idx == 0) ? cs0 : ((slot_idx == 1) ? cs1 : ((slot_idx == 2) ? cs2 : cs3));
+    \\const device StT* si_b = (slot_idx == 0) ? si0 : ((slot_idx == 1) ? si1 : ((slot_idx == 2) ? si2 : si3));
+    \\device T* co_b = (slot_idx == 0) ? co0 : ((slot_idx == 1) ? co1 : ((slot_idx == 2) ? co2 : co3));
+    \\device StT* so_b = (slot_idx == 0) ? so0 : ((slot_idx == 1) ? so1 : ((slot_idx == 2) ? so2 : so3));
+    \\threadgroup float qs[DK], ks[DK], vs[DV], ys[DV];
+    \\threadgroup float gb[2];
+    \\uint row0 = sg * R;
+    \\float st[R][4];
+    \\#pragma clang loop unroll(full)
+    \\for (int j = 0; j < R; ++j) {
+    \\  uint base = (hv * DV + row0 + j) * DK + lane * 4;
+    \\  const metal::vec<StT, 4> sv = *(const device metal::vec<StT, 4>*)(si_b + base);
+    \\  st[j][0] = float(sv.x); st[j][1] = float(sv.y); st[j][2] = float(sv.z); st[j][3] = float(sv.w);
+    \\}
+    \\if (sg < 3) {
+    \\  uint cb = sg == 0 ? hk * DK : (sg == 1 ? HK * DK + hk * DK : 2 * HK * DK + hv * DV);
+    \\  T act[4];
+    \\  float sumsq = 0.0f;
+    \\  for (int i = 0; i < 4; ++i) {
+    \\    uint ch = cb + lane * 4 + i;
+    \\    float acc = 0.0f;
+    \\    for (int tap = 0; tap < 3; ++tap) acc += float(cs_b[tap * C + ch]) * float(conv_w[ch * 4 + tap]);
+    \\    acc += float(qkv_b[ch]) * float(conv_w[ch * 4 + 3]);
+    \\    const T conv = T(acc);
+    \\    T sy = T(1) / (T(1) + metal::exp(metal::abs(conv))); T sig = conv < T(0) ? sy : T(1) - sy;
+    \\    act[i] = conv * sig;
+    \\    float v = float(act[i]);
+    \\    sumsq += v * v;
+    \\  }
+    \\  if (sg < 2) {
+    \\    sumsq = simd_sum(sumsq);
+    \\    float inv = metal::precise::rsqrt(sumsq / float(DK) + 1e-6f);
+    \\    const T scale = sg == 0 ? q_scale : k_scale;
+    \\    threadgroup float* dst = sg == 0 ? qs : ks;
+    \\    for (int i = 0; i < 4; ++i) dst[lane * 4 + i] = float(scale * T(1) * T(float(act[i]) * inv));
+    \\  } else {
+    \\    for (int i = 0; i < 4; ++i) vs[lane * 4 + i] = float(act[i]);
+    \\  }
+    \\  if (sg == 2 || hv % GRP == 0) {
+    \\    for (int i = 0; i < 4; ++i) {
+    \\      uint ch = cb + lane * 4 + i;
+    \\      co_b[ch] = cs_b[C + ch];
+    \\      co_b[C + ch] = cs_b[2 * C + ch];
+    \\      co_b[2 * C + ch] = qkv_b[ch];
+    \\    }
+    \\  }
+    \\}
+    \\if (sg == (NSG > 3 ? 3 : 0) && lane == 31) {
+    \\  const bool ab_packed = (a_in_shape[2] == 2 * HV);
+    \\  const size_t a_off = size_t(slot_idx) * uint(a_in_shape[2]);
+    \\  const T bv = ab_packed ? a_in[a_off + HV + hv] : b_in[size_t(slot_idx) * HV + hv];
+    \\  T by = T(1) / (T(1) + metal::exp(metal::abs(bv))); T bsig = bv < T(0) ? by : T(1) - by;
+    \\  gb[1] = float(bsig);
+    \\  const float apd_raw = float(a_in[a_off + hv]) + float(dt_bias[hv]);
+    \\  const float apd = GATE_F32 ? apd_raw : float(T(apd_raw));
+    \\  float sp = sushi_log1p(metal::precise::exp(apd));
+    \\  float ea = metal::precise::exp(float(A_log[hv]));
+    \\  const float g_raw = metal::precise::exp(-(ea * sp));
+    \\  gb[0] = GATE_F32 ? g_raw : float(T(g_raw));
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\float kk[4], qq[4];
+    \\for (int i = 0; i < 4; ++i) { kk[i] = ks[lane * 4 + i]; qq[i] = qs[lane * 4 + i]; }
+    \\const float g = gb[0], beta = gb[1];
+    \\#pragma clang loop unroll(full)
+    \\for (int j = 0; j < R; ++j) {
+    \\  uint dv = row0 + j;
+    \\  float kv_mem = 0.0f;
+    \\  for (int i = 0; i < 4; ++i) { st[j][i] = st[j][i] * g; kv_mem += st[j][i] * kk[i]; }
+    \\  kv_mem = simd_sum(kv_mem);
+    \\  float delta = (vs[dv] - kv_mem) * beta;
+    \\  float out = 0.0f;
+    \\  for (int i = 0; i < 4; ++i) { st[j][i] = st[j][i] + kk[i] * delta; out += st[j][i] * qq[i]; }
+    \\  out = simd_sum(out);
+    \\  uint base = (hv * DV + dv) * DK + lane * 4;
+    \\  *(device metal::vec<StT, 4>*)(so_b + base) = metal::vec<StT, 4>(
+    \\      static_cast<StT>(st[j][0]), static_cast<StT>(st[j][1]),
+    \\      static_cast<StT>(st[j][2]), static_cast<StT>(st[j][3]));
+    \\  if (lane == 0) ys[dv] = float(static_cast<T>(out));
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if (sg == 0) {
+    \\  float xs[4];
+    \\  float sumsq = 0.0f;
+    \\  for (int i = 0; i < 4; ++i) { xs[i] = ys[lane * 4 + i]; sumsq += xs[i] * xs[i]; }
+    \\  sumsq = simd_sum(sumsq);
+    \\  float inv = metal::precise::rsqrt(sumsq / float(DV) + eps);
+    \\  uint base = hv * DV + lane * 4;
+    \\  for (int i = 0; i < 4; ++i) {
+    \\    const T normed = norm_w[lane * 4 + i] * T(xs[i] * inv);
+    \\    const T zv = z_b[base + i];
+    \\    T sy = T(1) / (T(1) + metal::exp(metal::abs(zv))); T sig = zv < T(0) ? sy : T(1) - sy;
+    \\    gated_b[base + i] = SWISH ? (zv * sig) * normed : normed * sig;
+    \\  }
+    \\}
+;
+
 const K1S_SETUP_PRE_CT =
     \\constexpr int NSG = NT / 32;
     \\constexpr int RB = DV / SPLIT;
@@ -1262,6 +1384,12 @@ var fold_decode_cfg: ?mlx.mlx_fast_metal_kernel_config = null;
 var fold_decode_key: ?FoldKey = null;
 var fold_decode_ok: ?bool = null;
 
+var fold_decode_slots_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var fold_decode_slots_cfgs: [GDN_FOLD_SLOTS_MAX + 1]?mlx.mlx_fast_metal_kernel_config = @splat(null);
+var fold_decode_slots_key: ?FoldKey = null;
+var fold_decode_slots_ok: ?bool = null;
+var fold_decode_slots_nt: c_int = FOLD_NOCAP_DEFAULT_NT;
+
 var fold_nocap_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var fold_nocap_cfgs: [MAX_SEQ + 1]?mlx.mlx_fast_metal_kernel_config = @splat(null);
 var fold_nocap_ok: [MAX_SEQ + 1]?bool = @splat(null);
@@ -1447,6 +1575,286 @@ pub fn stepFoldDecodeInto(g: Geometry, in: Inputs, z: mlx.mlx_array, norm_w: mlx
     try mlx.check(mlx.mlx_vector_array_get(&out.gated, ov, 0));
     try mlx.check(mlx.mlx_vector_array_get(&out.conv_state, ov, 1));
     try mlx.check(mlx.mlx_vector_array_get(&out.ssm_state, ov, 2));
+    return out;
+}
+
+pub const FoldDecodeSlots = struct {
+    gated: mlx.mlx_array,
+    n: usize,
+    conv_states: [GDN_FOLD_SLOTS_MAX]mlx.mlx_array = @splat(.{ .ctx = null }),
+    ssm_states: [GDN_FOLD_SLOTS_MAX]mlx.mlx_array = @splat(.{ .ctx = null }),
+
+    pub fn deinit(self: *FoldDecodeSlots) void {
+        if (self.gated.ctx != null) _ = mlx.mlx_array_free(self.gated);
+        for (self.conv_states[0..self.n]) |a| {
+            if (a.ctx != null) _ = mlx.mlx_array_free(a);
+        }
+        for (self.ssm_states[0..self.n]) |a| {
+            if (a.ctx != null) _ = mlx.mlx_array_free(a);
+        }
+        self.gated = .{ .ctx = null };
+        self.n = 0;
+    }
+};
+
+fn buildFoldDecodeSlotsConfig(key: FoldKey, bn: usize) !mlx.mlx_fast_metal_kernel_config {
+    const g = key.g;
+    const c = 2 * g.hk * g.dk + g.hv * g.dv;
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, @intCast(bn), g.hv * g.dv }, 3, .bfloat16));
+    const one = [_]c_int{1};
+    for (0..GDN_FOLD_SLOTS_MAX) |i| {
+        if (i < bn) {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, 3, c }, 3, .bfloat16));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, g.hv, g.dv, g.dk }, 4, key.state));
+        } else {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &one, 1, .bfloat16));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &one, 1, key.state));
+        }
+    }
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, g.hv * key.nt, @intCast(bn), 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, key.nt, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "StT", key.state));
+    inline for (.{ .{ "GATE_F32", @as(c_int, @intFromBool(key.gate == .float32)) }, .{ "HK", g.hk }, .{ "HV", g.hv }, .{ "DK", g.dk }, .{ "DV", g.dv }, .{ "C", c }, .{ "NT", key.nt }, .{ "SWISH", @as(c_int, @intFromBool(key.swish)) } }) |kv|
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, kv[0], kv[1]));
+    return cfg;
+}
+
+fn probeFoldSlotsKernel(kernel: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_metal_kernel_config, ins: []const mlx.mlx_array, s: mlx.mlx_stream, nt: c_int) !bool {
+    if (mlx.engine.isStream(s) and @import("../tensor/core.zig").dryOn()) return false;
+    if (mlx.errorPending()) return error.MlxError;
+    var dummy: [19]mlx.mlx_array = @splat(.{ .ctx = null });
+    defer for (dummy) |a| {
+        if (a.ctx != null) _ = mlx.mlx_array_free(a);
+    };
+    for (ins, 0..) |a, i| {
+        dummy[i] = mlx.mlx_array_new();
+        const shape = mlx.getShape(a);
+        try mlx.check(mlx.mlx_zeros(&dummy[i], shape.ptr, shape.len, mlx.mlx_array_dtype(a), s));
+    }
+    _ = mlx.mlx_array_free(dummy[10]);
+    dummy[10] = try mlx.newFloat(1e-6);
+    const pv = mlx.mlx_vector_array_new_data(&dummy, ins.len);
+    defer _ = mlx.mlx_vector_array_free(pv);
+    var po = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(po);
+    mlx.expected_refusal = "Thread group size";
+    defer mlx.expected_refusal = null;
+    const apply_rc = mlx.mlx_fast_metal_kernel_apply(&po, kernel, pv, cfg, s);
+    if (apply_rc != 0) {
+        if (mlx.takeErrorIf("maximum allowed threads per threadgroup")) {
+            log.info("[gdn-decode-fold-slots] declined: pipeline threadgroup limit below {d}\n", .{nt});
+            return false;
+        }
+        try mlx.check(apply_rc);
+    }
+    const eval_rc = mlx.mlx_eval(po);
+    if (mlx.takeErrorIf("maximum allowed threads per threadgroup")) {
+        log.info("[gdn-decode-fold-slots] declined: pipeline threadgroup limit below {d}\n", .{nt});
+        return false;
+    }
+    try mlx.check(eval_rc);
+    if (mlx.errorPending()) return error.MlxError;
+    return true;
+}
+
+/// Multi-slot (`bn = 2..4`) single-token GDN decode recurrence + norm-gate in ONE Metal dispatch,
+/// writing each slot's `conv_out` / `state_out` directly into sole Cooler ring owners via `kernelApplyInPlace`.
+pub fn stepFoldDecodeSlotsInto(
+    g: Geometry,
+    bn: usize,
+    qkv: mlx.mlx_array,
+    a: mlx.mlx_array,
+    b: mlx.mlx_array,
+    conv_w: mlx.mlx_array,
+    a_log: mlx.mlx_array,
+    dt_bias: mlx.mlx_array,
+    q_scale: mlx.mlx_array,
+    k_scale: mlx.mlx_array,
+    z: mlx.mlx_array,
+    norm_w: mlx.mlx_array,
+    eps: mlx.mlx_array,
+    gate_dtype: mlx.mlx_dtype,
+    swish: bool,
+    conv_ins: []const mlx.mlx_array,
+    ssm_ins: []const mlx.mlx_array,
+    conv_dsts: []const ?mlx.mlx_array,
+    ssm_dsts: []const ?mlx.mlx_array,
+    s: mlx.mlx_stream,
+) !?FoldDecodeSlots {
+    if (bn < 2 or bn > GDN_FOLD_SLOTS_MAX) return null;
+    if (conv_ins.len != bn or ssm_ins.len != bn or conv_dsts.len != bn or ssm_dsts.len != bn) return null;
+    const req_nt = resolveNocapFoldNt() orelse return null;
+    if (!mlx.streamIsGpu(s)) return null;
+    if (g.hk <= 0 or g.hv <= 0 or @rem(g.hv, g.hk) != 0 or g.dk != 128 or g.dv != 128) return null;
+    const c = 2 * g.hk * g.dk + g.hv * g.dv;
+    const bn_i: c_int = @intCast(bn);
+    if (mlx.mlx_array_dtype(qkv) != .bfloat16 or mlx.mlx_array_dtype(a) != .bfloat16 or mlx.mlx_array_dtype(b) != .bfloat16) return null;
+    if (mlx.mlx_array_dtype(conv_w) != .bfloat16 or mlx.mlx_array_dtype(dt_bias) != .bfloat16) return null;
+    if (mlx.mlx_array_dtype(q_scale) != .bfloat16 or mlx.mlx_array_dtype(k_scale) != .bfloat16) return null;
+    if (mlx.mlx_array_dtype(z) != .bfloat16 or mlx.mlx_array_dtype(norm_w) != .bfloat16 or mlx.mlx_array_dtype(eps) != .float32) return null;
+    const al_dt = mlx.mlx_array_dtype(a_log);
+    if (al_dt != .bfloat16 and al_dt != .float32) return null;
+    const st_dt = mlx.mlx_array_dtype(ssm_ins[0]);
+    if (st_dt != .bfloat16 and st_dt != .float32) return null;
+    if (gate_dtype != .bfloat16 and gate_dtype != .float32) return null;
+    if (!shapeIs(qkv, &.{ 1, bn_i, c }) or !shapeIs(z, &.{ 1, bn_i, g.hv * g.dv })) return null;
+    const ab_packed = shapeIs(a, &.{ 1, bn_i, 2 * g.hv });
+    if (!(ab_packed or (shapeIs(a, &.{ 1, bn_i, g.hv }) and shapeIs(b, &.{ 1, bn_i, g.hv })))) return null;
+    if (!shapeIs(conv_w, &.{ c, 4 }) or !shapeIs(a_log, &.{g.hv}) or !shapeIs(dt_bias, &.{g.hv})) return null;
+    if (!shapeIs(norm_w, &.{g.dv}) or mlx.mlx_array_size(eps) != 1 or mlx.mlx_array_size(q_scale) != 1 or mlx.mlx_array_size(k_scale) != 1) return null;
+    for (0..bn) |i| {
+        if (mlx.mlx_array_dtype(conv_ins[i]) != .bfloat16 or mlx.mlx_array_dtype(ssm_ins[i]) != st_dt) return null;
+        if (!shapeIs(conv_ins[i], &.{ 1, 3, c }) or !shapeIs(ssm_ins[i], &.{ 1, g.hv, g.dv, g.dk })) return null;
+    }
+
+    if (fold_decode_slots_kernel == null) {
+        const in_names = [_][*:0]const u8{
+            "qkv", "a_in", "b_in", "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "z", "norm_w", "eps",
+            "cs0", "si0",  "cs1",  "si1",    "cs2",   "si2",     "cs3",     "si3",
+        };
+        const out_names = [_][*:0]const u8{
+            "gated", "co0", "so0", "co1", "so1", "co2", "so2", "co3", "so3",
+        };
+        const iv = mlx.mlx_vector_string_new_data(&in_names, in_names.len);
+        defer _ = mlx.mlx_vector_string_free(iv);
+        const ov = mlx.mlx_vector_string_new_data(&out_names, out_names.len);
+        defer _ = mlx.mlx_vector_string_free(ov);
+        const k = mlx.mlx_fast_metal_kernel_new("sushi_gdn_decode_fold_slots", iv, ov, K1_FOLD_SLOTS_SOURCE, HEADER, true, false);
+        if (k.ctx == null) return error.MetalKernelCompileFailed;
+        fold_decode_slots_kernel = k;
+    }
+    const key = FoldKey{ .g = g, .swish = swish, .nt = req_nt, .state = st_dt, .gate = gate_dtype, .a_log = al_dt };
+    if (fold_decode_slots_key == null or !std.meta.eql(fold_decode_slots_key.?, key)) {
+        for (&fold_decode_slots_cfgs) |*slot| if (slot.*) |cfg| {
+            _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+            slot.* = null;
+        };
+        fold_decode_slots_key = key;
+        fold_decode_slots_ok = null;
+    }
+    if (fold_decode_slots_ok == false) return null;
+
+    var ins: [19]mlx.mlx_array = undefined;
+    ins[0..11].* = .{ qkv, a, b, conv_w, a_log, dt_bias, q_scale, k_scale, z, norm_w, eps };
+    for (0..GDN_FOLD_SLOTS_MAX) |i| {
+        const src = if (i < bn) i else 0;
+        ins[11 + 2 * i] = conv_ins[src];
+        ins[11 + 2 * i + 1] = ssm_ins[src];
+    }
+
+    if (fold_decode_slots_ok == null) {
+        if (mlx.engine.isStream(s) and @import("../tensor/core.zig").dryOn()) return null;
+        const cands: []const c_int = if (fold_nocap_nt_override != null) &.{req_nt} else &.{ 512, 256 };
+        var granted_nt: ?c_int = null;
+        for (cands) |cand_nt| {
+            var cand_key = key;
+            cand_key.nt = cand_nt;
+            const probe_cfg = try buildFoldDecodeSlotsConfig(cand_key, bn);
+            errdefer _ = mlx.mlx_fast_metal_kernel_config_free(probe_cfg);
+            if (try probeFoldSlotsKernel(fold_decode_slots_kernel.?, probe_cfg, &ins, s, cand_nt)) {
+                fold_decode_slots_cfgs[bn] = probe_cfg;
+                granted_nt = cand_nt;
+                break;
+            }
+            _ = mlx.mlx_fast_metal_kernel_config_free(probe_cfg);
+        }
+        if (granted_nt) |nt| {
+            fold_decode_slots_nt = nt;
+            fold_decode_slots_ok = true;
+        } else {
+            fold_decode_slots_ok = false;
+            return null;
+        }
+    }
+    if (fold_decode_slots_cfgs[bn] == null) {
+        var settled_key = key;
+        settled_key.nt = fold_decode_slots_nt;
+        fold_decode_slots_cfgs[bn] = try buildFoldDecodeSlotsConfig(settled_key, bn);
+    }
+
+    const cfg = fold_decode_slots_cfgs[bn].?;
+    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+
+    var any_direct = false;
+    for (0..bn) |i| {
+        if (conv_dsts[i] != null or ssm_dsts[i] != null) {
+            any_direct = true;
+            break;
+        }
+    }
+    if (any_direct and mlx.engine.isStream(s)) {
+        var gated_arr = mlx.mlx_array_new();
+        errdefer if (gated_arr.ctx != null) {
+            _ = mlx.mlx_array_free(gated_arr);
+        };
+        try mlx.check(mlx.engine.freshArray(&gated_arr, &[_]c_int{ 1, bn_i, g.hv * g.dv }, .bfloat16));
+        var conv_tmps: [GDN_FOLD_SLOTS_MAX]mlx.mlx_array = @splat(.{ .ctx = null });
+        defer for (conv_tmps) |a_t| {
+            if (a_t.ctx != null) _ = mlx.mlx_array_free(a_t);
+        };
+        var ssm_tmps: [GDN_FOLD_SLOTS_MAX]mlx.mlx_array = @splat(.{ .ctx = null });
+        defer for (ssm_tmps) |a_t| {
+            if (a_t.ctx != null) _ = mlx.mlx_array_free(a_t);
+        };
+        var out_buf: [1 + 2 * GDN_FOLD_SLOTS_MAX]mlx.mlx_array = undefined;
+        out_buf[0] = gated_arr;
+        const one = [_]c_int{1};
+        for (0..GDN_FOLD_SLOTS_MAX) |i| {
+            if (i < bn) {
+                if (conv_dsts[i]) |cd| {
+                    out_buf[1 + 2 * i] = cd;
+                } else {
+                    conv_tmps[i] = mlx.mlx_array_new();
+                    try mlx.check(mlx.engine.freshArray(&conv_tmps[i], &[_]c_int{ 1, 3, c }, .bfloat16));
+                    out_buf[1 + 2 * i] = conv_tmps[i];
+                }
+                if (ssm_dsts[i]) |sd| {
+                    out_buf[1 + 2 * i + 1] = sd;
+                } else {
+                    ssm_tmps[i] = mlx.mlx_array_new();
+                    try mlx.check(mlx.engine.freshArray(&ssm_tmps[i], &[_]c_int{ 1, g.hv, g.dv, g.dk }, st_dt));
+                    out_buf[1 + 2 * i + 1] = ssm_tmps[i];
+                }
+            } else {
+                conv_tmps[i] = mlx.mlx_array_new();
+                try mlx.check(mlx.engine.freshArray(&conv_tmps[i], &one, .bfloat16));
+                out_buf[1 + 2 * i] = conv_tmps[i];
+                ssm_tmps[i] = mlx.mlx_array_new();
+                try mlx.check(mlx.engine.freshArray(&ssm_tmps[i], &one, st_dt));
+                out_buf[1 + 2 * i + 1] = ssm_tmps[i];
+            }
+        }
+        if (mlx.kernelApplyInPlace(fold_decode_slots_kernel.?, iv, cfg, s, &out_buf)) |rc| {
+            try mlx.check(rc);
+            var out = FoldDecodeSlots{ .gated = gated_arr, .n = bn };
+            gated_arr = .{ .ctx = null };
+            errdefer out.deinit();
+            for (0..bn) |i| {
+                out.conv_states[i] = try viewOrTake(conv_dsts[i], &conv_tmps[i], &[_]c_int{ 1, 3, c }, s);
+                out.ssm_states[i] = try viewOrTake(ssm_dsts[i], &ssm_tmps[i], &[_]c_int{ 1, g.hv, g.dv, g.dk }, s);
+            }
+            return out;
+        }
+        _ = mlx.mlx_array_free(gated_arr);
+        gated_arr = .{ .ctx = null };
+    }
+
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, fold_decode_slots_kernel.?, iv, cfg, s));
+    var out = FoldDecodeSlots{ .gated = mlx.mlx_array_new(), .n = bn };
+    errdefer out.deinit();
+    try mlx.check(mlx.mlx_vector_array_get(&out.gated, ov, 0));
+    for (0..bn) |i| {
+        out.conv_states[i] = mlx.mlx_array_new();
+        out.ssm_states[i] = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(&out.conv_states[i], ov, 1 + 2 * i));
+        try mlx.check(mlx.mlx_vector_array_get(&out.ssm_states[i], ov, 1 + 2 * i + 1));
+    }
     return out;
 }
 
@@ -2996,6 +3404,154 @@ test "gdn_decode stepFoldNocapInto direct ab_out: wide (>32, >NT, >K1S_CAP) pari
             defer dir_s.deinit();
             try testing.expect(mlx.engine.storeKey(ab_ring_s) != mlx.engine.storeKey(dir_s.ab_out));
             try testing.expect(try qsaArraysAllEqual(sent_buf, ab_ring_s, s));
+        }
+    }
+}
+
+test "gdn_decode: stepFoldDecodeSlotsInto matches solo stepFoldDecode bit-for-bit across B=2..4 (Qwen4 and QwenFlash)" {
+    const api = @import("../tensor/api.zig");
+    try api.requireGpu();
+    const s = api.stream();
+    const prev_eng = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(prev_eng);
+    const scope = api.enter(s);
+    defer scope.end();
+
+    var prng = std.Random.DefaultPrng.init(0x6D4F_5107);
+    const rnd = prng.random();
+    const randArr = struct {
+        fn make(r: std.Random, shape: []const c_int, dtype: mlx.mlx_dtype, st: mlx.mlx_stream) !mlx.mlx_array {
+            var n_el: usize = 1;
+            for (shape) |d| n_el *= @intCast(d);
+            const buf = try testing.allocator.alloc(f32, n_el);
+            defer testing.allocator.free(buf);
+            for (buf) |*v| v.* = (r.float(f32) - 0.5) * 0.5;
+            const a32 = try mlx.newData(buf.ptr, shape, .float32);
+            if (dtype == .float32) return a32;
+            defer _ = mlx.mlx_array_free(a32);
+            var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_astype(&out, a32, dtype, st));
+            return out;
+        }
+    }.make;
+    const q_scale_f = try mlx.newFloat(1.0 / 128.0);
+    defer _ = mlx.mlx_array_free(q_scale_f);
+    var q_scale = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q_scale);
+    try mlx.check(mlx.mlx_astype(&q_scale, q_scale_f, .bfloat16, s));
+    const k_scale_f = try mlx.newFloat(1.0 / @sqrt(@as(f32, 128.0)));
+    defer _ = mlx.mlx_array_free(k_scale_f);
+    var k_scale = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(k_scale);
+    try mlx.check(mlx.mlx_astype(&k_scale, k_scale_f, .bfloat16, s));
+    const eps = try mlx.newFloat(1e-6);
+    defer _ = mlx.mlx_array_free(eps);
+
+    const cases = [_]struct { hk: c_int, hv: c_int, swish: bool, st: mlx.mlx_dtype }{
+        .{ .hk = 16, .hv = 32, .swish = true, .st = .float32 },   // Qwen4-35B-A3B
+        .{ .hk = 16, .hv = 48, .swish = false, .st = .bfloat16 }, // Qwen3.8-Flash-Next
+    };
+    for (cases) |tc| {
+        const g = Geometry{ .hk = tc.hk, .hv = tc.hv, .dk = 128, .dv = 128 };
+        const c = 2 * g.hk * g.dk + g.hv * g.dv;
+        const conv_w = try randArr(rnd, &.{ c, 4 }, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(conv_w);
+        const a_log = try randArr(rnd, &.{g.hv}, .float32, s);
+        defer _ = mlx.mlx_array_free(a_log);
+        const dt_bias = try randArr(rnd, &.{g.hv}, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(dt_bias);
+        const norm_w = try randArr(rnd, &.{g.dv}, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(norm_w);
+
+        for ([_]usize{ 2, 3, 4 }) |bn| {
+            const bn_i: c_int = @intCast(bn);
+            const qkv_all = try randArr(rnd, &.{ 1, bn_i, c }, .bfloat16, s);
+            defer _ = mlx.mlx_array_free(qkv_all);
+            const ab_all = try randArr(rnd, &.{ 1, bn_i, 2 * g.hv }, .bfloat16, s);
+            defer _ = mlx.mlx_array_free(ab_all);
+            const z_all = try randArr(rnd, &.{ 1, bn_i, g.hv * g.dv }, .bfloat16, s);
+            defer _ = mlx.mlx_array_free(z_all);
+
+            var conv_ins: [GDN_FOLD_SLOTS_MAX]mlx.mlx_array = @splat(.{ .ctx = null });
+            var ssm_ins: [GDN_FOLD_SLOTS_MAX]mlx.mlx_array = @splat(.{ .ctx = null });
+            var solo_gated: [GDN_FOLD_SLOTS_MAX]mlx.mlx_array = @splat(.{ .ctx = null });
+            var solo_conv: [GDN_FOLD_SLOTS_MAX]mlx.mlx_array = @splat(.{ .ctx = null });
+            var solo_ssm: [GDN_FOLD_SLOTS_MAX]mlx.mlx_array = @splat(.{ .ctx = null });
+            defer for (0..bn) |i| {
+                if (conv_ins[i].ctx != null) _ = mlx.mlx_array_free(conv_ins[i]);
+                if (ssm_ins[i].ctx != null) _ = mlx.mlx_array_free(ssm_ins[i]);
+                if (solo_gated[i].ctx != null) _ = mlx.mlx_array_free(solo_gated[i]);
+                if (solo_conv[i].ctx != null) _ = mlx.mlx_array_free(solo_conv[i]);
+                if (solo_ssm[i].ctx != null) _ = mlx.mlx_array_free(solo_ssm[i]);
+            };
+
+            for (0..bn) |i| {
+                conv_ins[i] = try randArr(rnd, &.{ 1, 3, c }, .bfloat16, s);
+                ssm_ins[i] = try randArr(rnd, &.{ 1, g.hv, g.dv, g.dk }, tc.st, s);
+                const ii: c_int = @intCast(i);
+                var qkv_i = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(qkv_i);
+                try mlx.check(mlx.mlx_slice(&qkv_i, qkv_all, &.{ 0, ii, 0 }, 3, &.{ 1, ii + 1, c }, 3, &.{ 1, 1, 1 }, 3, s));
+                var ab_i = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(ab_i);
+                try mlx.check(mlx.mlx_slice(&ab_i, ab_all, &.{ 0, ii, 0 }, 3, &.{ 1, ii + 1, 2 * g.hv }, 3, &.{ 1, 1, 1 }, 3, s));
+                var z_i = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(z_i);
+                try mlx.check(mlx.mlx_slice(&z_i, z_all, &.{ 0, ii, 0 }, 3, &.{ 1, ii + 1, g.hv * g.dv }, 3, &.{ 1, 1, 1 }, 3, s));
+                const solo = (try stepFoldDecode(g, .{
+                    .qkv = qkv_i,
+                    .a = ab_i,
+                    .b = ab_i,
+                    .conv_state = conv_ins[i],
+                    .ssm_state = ssm_ins[i],
+                    .conv_w = conv_w,
+                    .A_log = a_log,
+                    .dt_bias = dt_bias,
+                    .q_scale = q_scale,
+                    .k_scale = k_scale,
+                    .gate_dtype = .bfloat16,
+                }, z_i, norm_w, eps, tc.swish, s)) orelse return error.GdnFoldDeclined;
+                solo_gated[i] = solo.gated;
+                solo_conv[i] = solo.conv_state;
+                solo_ssm[i] = solo.ssm_state;
+            }
+
+            const no_dsts: [GDN_FOLD_SLOTS_MAX]?mlx.mlx_array = @splat(null);
+            var batched = (try stepFoldDecodeSlotsInto(
+                g,
+                bn,
+                qkv_all,
+                ab_all,
+                ab_all,
+                conv_w,
+                a_log,
+                dt_bias,
+                q_scale,
+                k_scale,
+                z_all,
+                norm_w,
+                eps,
+                .bfloat16,
+                tc.swish,
+                conv_ins[0..bn],
+                ssm_ins[0..bn],
+                no_dsts[0..bn],
+                no_dsts[0..bn],
+                s,
+            )) orelse return error.GdnFoldSlotsDeclined;
+            defer batched.deinit();
+
+            for (0..bn) |i| {
+                const ii: c_int = @intCast(i);
+                var bg_i = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(bg_i);
+                try mlx.check(mlx.mlx_slice(&bg_i, batched.gated, &.{ 0, ii, 0 }, 3, &.{ 1, ii + 1, g.hv * g.dv }, 3, &.{ 1, 1, 1 }, 3, s));
+                try testing.expect(try qsaArraysAllEqual(solo_gated[i], bg_i, s));
+                try testing.expect(try qsaArraysAllEqual(solo_conv[i], batched.conv_states[i], s));
+                try testing.expect(try qsaArraysAllEqual(solo_ssm[i], batched.ssm_states[i], s));
+            }
         }
     }
 }

@@ -4512,6 +4512,181 @@ pub fn gatedDeltaNetProjected(
     return finishGdnOutput(self, la, dims, &y_bthd, &proj.z, pre.fused_prework);
 }
 
+var gdn_decode_fold_slots_engaged: bool = false;
+
+/// Sub-batched projected GDN decode for joined-row forwards (`verifyRowsJoined` & `verifyRowsJoinedMixed`):
+/// groups contiguous plain (`width == 1`) slots into chunks of `2..4` dispatched via ONE
+/// `sushi_gdn_decode_fold_slots` Metal launch (4x TG occupancy, 4x fewer dispatches, zero state copies,
+/// bit-exact to solo `sushi_gdn_decode_fold`), delegating any singleton or verify (`width > 1`) slot
+/// to `gatedDeltaNetProjected`.
+pub fn gatedDeltaNetProjectedSubBatched(
+    self: *Trunk,
+    inputs: []const mlx.mlx_array,
+    la: *const LinearAttnWeights,
+    entries: []const *SSMCacheEntry,
+    generations: []const u64,
+    widths: []const c_int,
+    layer_idx: usize,
+    projections: *const GdnVerifyInputs,
+    is_prefill_override: ?bool,
+    out_flat: []mlx.mlx_array,
+) !void {
+    const n = inputs.len;
+    std.debug.assert(entries.len == n and generations.len == n and widths.len == n and out_flat.len == n);
+    const cfg = &self.config;
+    const prev_cap = self.spec_capture_ssm;
+    defer self.spec_capture_ssm = prev_cap;
+    const prev_gen = self.fwd_gen;
+    defer self.fwd_gen = prev_gen;
+
+    const num_k_heads: c_int = @intCast(cfg.linear_num_key_heads);
+    const num_v_heads: c_int = @intCast(cfg.linear_num_value_heads);
+    const dk: c_int = @intCast(cfg.linear_key_head_dim);
+    const dv: c_int = @intCast(cfg.linear_value_head_dim);
+    const key_dim: c_int = dk * num_k_heads;
+    const value_dim: c_int = dv * num_v_heads;
+    const conv_dim: c_int = key_dim * 2 + value_dim;
+    const can_fold_slots = n >= 2 and
+        mlx.streamIsGpu(self.s) and
+        cfg.linear_conv_kernel_dim == 4 and
+        !cfg.kda_vector_gate and
+        !qwen4Standin().gdn_recur and
+        !diagEnvOnCached(&gdn_check_env, "QWEN4_GDN_CHECK") and
+        gdnDecodeRecurEnabled() and
+        gdnDecodeFusedEnabled() and
+        projections.qkv.ctx != null and projections.z.ctx != null and
+        projections.a.ctx != null and projections.b.ctx != null;
+
+    const state_dtype = cfg.gdnStateDtype();
+    const geo = gdn_decode.Geometry{ .hk = num_k_heads, .hv = num_v_heads, .dk = dk, .dv = dv };
+    const conv_elems: usize = 3 * @as(usize, @intCast(conv_dim));
+    const ssm_elems: usize = @as(usize, @intCast(num_v_heads)) * @as(usize, @intCast(dv)) * @as(usize, @intCast(dk));
+
+    var built: usize = 0;
+    errdefer for (out_flat[0..built]) |*o| {
+        if (o.ctx != null) _ = mlx.mlx_array_free(o.*);
+        o.* = .{ .ctx = null };
+    };
+
+    var i: usize = 0;
+    var offset: c_int = 0;
+    while (i < n) {
+        if (can_fold_slots and widths[i] == 1 and
+            entries[i].initialized and entries[i].conv_state.ctx != null and entries[i].ssm_state.ctx != null)
+        {
+            // Find maximal contiguous run of eligible plain (`width == 1`) slots.
+            var run_end = i + 1;
+            while (run_end < n and widths[run_end] == 1 and
+                entries[run_end].initialized and entries[run_end].conv_state.ctx != null and entries[run_end].ssm_state.ctx != null) : (run_end += 1)
+            {}
+            const run_len = run_end - i;
+            if (run_len >= 2) {
+                try prepareSharedConstants(self);
+                const inv_scale_sq = self.arch_state.qwen4.gdn_q_scale.?;
+                const inv_sqrt_sc = self.arch_state.qwen4.gdn_k_scale.?;
+                const eps_ref = try getGdnEps(self);
+                defer if (eps_ref.owned) {
+                    _ = mlx.mlx_array_free(eps_ref.arr);
+                };
+
+                var pos = i;
+                var off = offset;
+                var batched_ok = true;
+                while (pos < run_end) {
+                    const rem = run_end - pos;
+                    const chunk = gdn_decode.gdnFoldSlotsChunk(rem);
+                    if (chunk < 2) {
+                        batched_ok = false;
+                        break;
+                    }
+                    // Ensure all slots in this chunk carry the load's state dtype.
+                    for (entries[pos .. pos + chunk]) |ssm| {
+                        if (mlx.mlx_array_dtype(ssm.ssm_state) != state_dtype) {
+                            var cast = mlx.mlx_array_new();
+                            errdefer _ = mlx.mlx_array_free(cast);
+                            try mlx.check(mlx.mlx_astype(&cast, ssm.ssm_state, state_dtype, self.s));
+                            _ = mlx.mlx_array_free(ssm.ssm_state);
+                            ssm.ssm_state = cast;
+                        }
+                    }
+                    var vals = try projections.slice(self.s, off, @intCast(chunk));
+                    defer vals.deinit();
+                    var conv_ins: [gdn_decode.GDN_FOLD_SLOTS_MAX]mlx.mlx_array = undefined;
+                    var ssm_ins: [gdn_decode.GDN_FOLD_SLOTS_MAX]mlx.mlx_array = undefined;
+                    var direct_convs: [gdn_decode.GDN_FOLD_SLOTS_MAX]?DirectSlot = @splat(null);
+                    var direct_ssms: [gdn_decode.GDN_FOLD_SLOTS_MAX]?DirectSlot = @splat(null);
+                    var conv_dsts: [gdn_decode.GDN_FOLD_SLOTS_MAX]?mlx.mlx_array = @splat(null);
+                    var ssm_dsts: [gdn_decode.GDN_FOLD_SLOTS_MAX]?mlx.mlx_array = @splat(null);
+                    for (entries[pos .. pos + chunk], 0..) |ssm, k| {
+                        conv_ins[k] = ssm.conv_state;
+                        ssm_ins[k] = ssm.ssm_state;
+                        direct_convs[k] = pickDirectRingSlot(&ssm.conv_fixed, ssm.conv_turn, ssm.conv_state, conv_elems, .bfloat16, self.s);
+                        direct_ssms[k] = pickDirectRingSlot(&ssm.ssm_fixed, ssm.ssm_turn, ssm.ssm_state, ssm_elems, state_dtype, self.s);
+                        conv_dsts[k] = if (direct_convs[k]) |d| d.owner else null;
+                        ssm_dsts[k] = if (direct_ssms[k]) |d| d.owner else null;
+                    }
+                    if (try gdn_decode.stepFoldDecodeSlotsInto(
+                        geo,
+                        chunk,
+                        vals.qkv,
+                        vals.a,
+                        vals.b,
+                        la.conv1d_w,
+                        la.A_log,
+                        la.dt_bias,
+                        inv_scale_sq,
+                        inv_sqrt_sc,
+                        vals.z,
+                        la.norm_w,
+                        eps_ref.arr,
+                        cfg.gdnGateDtype(),
+                        !cfg.kda_sigmoid_out_gate,
+                        conv_ins[0..chunk],
+                        ssm_ins[0..chunk],
+                        conv_dsts[0..chunk],
+                        ssm_dsts[0..chunk],
+                        self.s,
+                    )) |result| {
+                        var f = result;
+                        defer f.deinit();
+                        for (entries[pos .. pos + chunk], 0..) |ssm, k| {
+                            try commitConvState(ssm, &f.conv_states[k], direct_convs[k], self.s);
+                            try commitSsmState(ssm, &f.ssm_states[k], direct_ssms[k], true, self.s);
+                            const ki: c_int = @intCast(k);
+                            var g_i = mlx.mlx_array_new();
+                            errdefer _ = mlx.mlx_array_free(g_i);
+                            try mlx.check(mlx.mlx_slice(&g_i, f.gated, &.{ 0, ki, 0 }, 3, &.{ 1, ki + 1, value_dim }, 3, &.{ 1, 1, 1 }, 3, self.s));
+                            out_flat[pos + k] = g_i;
+                            built = pos + k + 1;
+                        }
+                        if (!gdn_decode_fold_slots_engaged) {
+                            gdn_decode_fold_slots_engaged = true;
+                            log.info("[gdn] decode fold slots engaged: slots={d} Hk={d} Hv={d}\n", .{ chunk, num_k_heads, num_v_heads });
+                        }
+                        pos += chunk;
+                        off += @intCast(chunk);
+                    } else {
+                        batched_ok = false;
+                        break;
+                    }
+                }
+                i = pos;
+                offset = off;
+                if (batched_ok) continue;
+            }
+        }
+        // Singleton, verify (`width > 1`), or declined fallback -> solo `gatedDeltaNetProjected`.
+        if (is_prefill_override == null) self.spec_capture_ssm = widths[i] >= 2;
+        const slot_prefill = is_prefill_override orelse (widths[i] > 1);
+        const values = try projections.slice(self.s, offset, widths[i]);
+        self.fwd_gen = generations[i];
+        out_flat[i] = try gatedDeltaNetProjected(self, inputs[i], la, entries[i], layer_idx, 1, widths[i], slot_prefill, values, true);
+        built = i + 1;
+        offset += widths[i];
+        i += 1;
+    }
+}
+
 /// Prepends cached conv state, applies depthwise conv1d, updates cache.
 /// If apply_silu is true, applies SiLU activation after conv.
 /// conv_b is an optional bias added after conv1d.
