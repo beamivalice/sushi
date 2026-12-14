@@ -40,11 +40,24 @@ mpp::tensor_ops::matmul2d<mma_desc, metal::execution_simdgroup> gemm_op;
 
 const int k_begin = tg_y * H;
 const int k_end = k_begin + H;
+// Four lanes per row cache successive K iterations. Each SIMD group uses
+// every fourth quantization group. Clamp the final two-iteration tail.
+const int meta_row = r0 + int(lane >> 2);
+const size_t meta_stride = 8 * (size_t)K_by_gs;
+uint2 meta = uint2(0);
 for (int k = k_begin; k < k_end; k += 256) {
   const int k_sg = k + int(sg) * 32;
-  const size_t g_off = (size_t)wrow * (size_t)K_by_gs + (size_t)(k_sg >> 6);
-  const float sc = float(dw_s[g_off]);
-  const float bi_v = float(dw_b[g_off]);
+  const int step = ((k - k_begin) >> 8) & 3;
+  if (step == 0) {
+    const int col_g = min((k_sg >> 6) + int(lane & 3u) * 4, (k_end >> 6) - 1);
+    const size_t g = (size_t)meta_row * (size_t)K_by_gs + (size_t)col_g;
+    meta.x = as_type<uint>(vec<T, 2>(dw_s[g], dw_b[g]));
+    meta.y = as_type<uint>(vec<T, 2>(dw_s[g + meta_stride], dw_b[g + meta_stride]));
+  }
+  const uint2 pair = simd_shuffle(meta, ushort((l_row & 7) * 4 + step));
+  const vec<T, 2> sb = as_type<vec<T, 2>>(l_row < 8 ? pair.x : pair.y);
+  const float sc = float(sb.x);
+  const float bi_v = float(sb.y);
   const uint4 wv4 = *(const device uint4*)(dw_q + (size_t)wrow * (size_t)K_by_p + (size_t)((k_sg >> 2) + l_half * 4));
   threadgroup T* dst_row = wt + l_row * 32;
   #pragma clang loop unroll(full)
