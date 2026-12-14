@@ -22,15 +22,10 @@ pub const SOURCE =
     \\#ifdef SUSHI_METALLIB
     \\constexpr int NV_CAP = 4;
     \\constexpr int RPS_CAP = 4;
-    \\constexpr int VPT_CAP = 8;
     \\#else
     \\constexpr int NV_CAP = NV;
     \\constexpr int RPS_CAP = RPS;
-    \\constexpr int VPT_CAP = VPT;
     \\#endif
-    \\const device T* xp[NV_CAP];
-    \\#pragma clang loop unroll(full)
-    \\for (int v = 0; v < NV_CAP; ++v) { if (v >= NV) break; xp[v] = x + size_t(min(vec0 + uint(v), uint(M - 1))) * K + lane * VPT; }
     \\float result[NV_CAP][RPS_CAP];
     \\#pragma clang loop unroll(full)
     \\for (int v = 0; v < NV_CAP; ++v) {
@@ -38,89 +33,39 @@ pub const SOURCE =
     \\  #pragma clang loop unroll(full)
     \\  for (int row = 0; row < RPS_CAP; ++row) { if (row >= RPS) break; result[v][row] = 0.0f; }
     \\}
-    \\int k = 0;
-    \\for (; k < (FAST ? K : K - BLOCK); k += BLOCK) {
-    \\  float xt[NV_CAP][VPT_CAP];
-    \\  float sums[NV_CAP];
+    \\for (int k = 0; k < K; k += BLOCK) {
+    \\  // Packed affine8 K is a multiple of four, so a tail lane owns four values or none.
+    \\  if (!FAST && k + int(lane) * VPT >= K) break;
     \\  #pragma clang loop unroll(full)
     \\  for (int v = 0; v < NV_CAP; ++v) {
     \\    if (v >= NV) break;
-    \\    sums[v] = 0.0f;
-    \\    if (FAST) {
-    \\      const uint4 raw = *reinterpret_cast<const device uint4*>(xp[v]);
-    \\      const metal::vec<T, 4> v0 = as_type<metal::vec<T, 4>>(raw.xy);
-    \\      const metal::vec<T, 4> v1 = as_type<metal::vec<T, 4>>(raw.zw);
-    \\      #pragma clang loop unroll(full)
-    \\      for (int i = 0; i < 4; ++i) { const float x0 = v0[i]; sums[v] += x0; xt[v][i] = x0; }
-    \\      #pragma clang loop unroll(full)
-    \\      for (int i = 0; i < 4; ++i) { const float x1 = v1[i]; sums[v] += x1; xt[v][4 + i] = x1; }
-    \\    } else {
-    \\      const uint2 raw = *reinterpret_cast<const device uint2*>(xp[v]);
-    \\      const metal::vec<T, 4> v0 = as_type<metal::vec<T, 4>>(raw);
-    \\      #pragma clang loop unroll(full)
-    \\      for (int i = 0; i < 4; ++i) { const float x0 = v0[i]; sums[v] += x0; xt[v][i] = x0; }
-    \\    }
-    \\  }
-    \\  #pragma clang loop unroll(full)
-    \\  for (int row = 0; row < RPS_CAP; ++row) {
-    \\    if (row >= RPS) break;
-    \\    uchar codes[VPT_CAP];
-    \\    if (FAST) {
-    \\      const uint2 qw = *reinterpret_cast<const device uint2*>(ws + size_t(row) * K);
-    \\      const uchar4 c0 = as_type<uchar4>(qw.x);
-    \\      const uchar4 c1 = as_type<uchar4>(qw.y);
-    \\      #pragma clang loop unroll(full)
-    \\      for (int i = 0; i < 4; ++i) { codes[i] = c0[i]; codes[4 + i] = c1[i]; }
-    \\    } else {
-    \\      const uint32_t qw = *reinterpret_cast<const device uint32_t*>(ws + size_t(row) * K);
-    \\      const uchar4 c0 = as_type<uchar4>(qw);
-    \\      #pragma clang loop unroll(full)
-    \\      for (int i = 0; i < 4; ++i) codes[i] = c0[i];
-    \\    }
-    \\    const float scale = sp[row * groups];
-    \\    const float bias = bp[row * groups];
+    \\    const device T* xp = x + size_t(min(vec0 + uint(v), uint(M - 1))) * K + lane * VPT + k;
+    \\    const float4 lo = float4(*reinterpret_cast<const device metal::vec<T, 4>*>(xp));
+    \\    const float4 hi = FAST ? float4(*reinterpret_cast<const device metal::vec<T, 4>*>(xp + 4)) : float4(0);
+    \\    float sum = 0.0f;
     \\    #pragma clang loop unroll(full)
-    \\    for (int v = 0; v < NV_CAP; ++v) {
-    \\      if (v >= NV) break;
+    \\    for (int i = 0; i < 4; ++i) sum += lo[i];
+    \\    if (FAST) {
+    \\      #pragma clang loop unroll(full)
+    \\      for (int i = 0; i < 4; ++i) sum += hi[i];
+    \\    }
+    \\    #pragma clang loop unroll(full)
+    \\    for (int row = 0; row < RPS_CAP; ++row) {
+    \\      if (row >= RPS) break;
+    \\      const device uchar4* q = reinterpret_cast<const device uchar4*>(ws + size_t(row) * K);
     \\      float accum = 0.0f;
     \\      #pragma clang loop unroll(full)
-    \\      for (int i = 0; i < VPT_CAP; ++i) { if (i >= VPT) break; accum += xt[v][i] * codes[i]; }
-    \\      result[v][row] += scale * accum + sums[v] * bias;
+    \\      for (int i = 0; i < 4; ++i) accum += lo[i] * q[0][i];
+    \\      if (FAST) {
+    \\        #pragma clang loop unroll(full)
+    \\        for (int i = 0; i < 4; ++i) accum += hi[i] * q[1][i];
+    \\      }
+    \\      result[v][row] += float(sp[row * groups]) * accum + sum * float(bp[row * groups]);
     \\    }
     \\  }
     \\  ws += BLOCK;
     \\  sp += BLOCK / GS;
     \\  bp += BLOCK / GS;
-    \\  #pragma clang loop unroll(full)
-    \\  for (int v = 0; v < NV_CAP; ++v) { if (v >= NV) break; xp[v] += BLOCK; }
-    \\}
-    \\if (!FAST) {
-    \\  const int remaining = clamp(K - k - int(lane) * VPT, 0, VPT);
-    \\  if (remaining > 0) {
-    \\    float xt[NV_CAP][VPT_CAP];
-    \\    float sums[NV_CAP];
-    \\    #pragma clang loop unroll(full)
-    \\    for (int v = 0; v < NV_CAP; ++v) {
-    \\      if (v >= NV) break;
-    \\      sums[v] = 0.0f;
-    \\      for (int i = 0; i < remaining; ++i) { sums[v] += xp[v][i]; xt[v][i] = xp[v][i]; }
-    \\    }
-    \\    #pragma clang loop unroll(full)
-    \\    for (int row = 0; row < RPS_CAP; ++row) {
-    \\      if (row >= RPS) break;
-    \\      uchar codes[VPT_CAP];
-    \\      for (int i = 0; i < remaining; ++i) codes[i] = ws[row * K + i];
-    \\      const float scale = sp[row * groups];
-    \\      const float bias = bp[row * groups];
-    \\      #pragma clang loop unroll(full)
-    \\      for (int v = 0; v < NV_CAP; ++v) {
-    \\        if (v >= NV) break;
-    \\        float accum = 0.0f;
-    \\        for (int i = 0; i < remaining; ++i) accum += xt[v][i] * codes[i];
-    \\        result[v][row] += scale * accum + sums[v] * bias;
-    \\      }
-    \\    }
-    \\  }
     \\}
     \\#pragma clang loop unroll(full)
     \\for (int v = 0; v < NV_CAP; ++v) {
@@ -134,7 +79,7 @@ pub const SOURCE =
     \\}
 ;
 
-// Row-streaming arm: O outputs per simdgroup keep their codes in registers while rows stream through, each
+// Row-streaming arm: each simdgroup processes O outputs for one input row at a time, each
 // row's per-lane block chain being qmv's. SPLIT pairs simdgroups on the same outputs, MT rows each.
 pub const STREAM_SOURCE =
     \\const int lane = int(thread_index_in_simdgroup);
@@ -156,21 +101,6 @@ pub const STREAM_SOURCE =
     \\  for (int o = 0; o < O_CAP; ++o) { if (o >= O) break; result[m][o] = 0.0f; }
     \\}
     \\for (int k = 0; k < K; k += 256) {
-    \\  uchar4 codes0[O_CAP];
-    \\  uchar4 codes1[O_CAP];
-    \\  float sc[O_CAP];
-    \\  float bi[O_CAP];
-    \\  #pragma clang loop unroll(full)
-    \\  for (int o = 0; o < O_CAP; ++o) {
-    \\    if (o >= O) break;
-    \\    const device uint8_t* q = reinterpret_cast<const device uint8_t*>(w) + size_t(output0 + o) * K + k + lane * 8;
-    \\    const uint2 qw = *reinterpret_cast<const device uint2*>(q);
-    \\    codes0[o] = as_type<uchar4>(qw.x);
-    \\    codes1[o] = as_type<uchar4>(qw.y);
-    \\    const int group = (output0 + o) * (K / GS) + (k + lane * 8) / GS;
-    \\    sc[o] = float(scales[group]);
-    \\    bi[o] = float(biases[group]);
-    \\  }
     \\  #pragma clang loop unroll(full)
     \\  for (int m = 0; m < MT_CAP; ++m) {
     \\    if (m >= MT) break;
@@ -188,12 +118,14 @@ pub const STREAM_SOURCE =
     \\    #pragma clang loop unroll(full)
     \\    for (int o = 0; o < O_CAP; ++o) {
     \\      if (o >= O) break;
+    \\      const device uchar4* q = reinterpret_cast<const device uchar4*>(w) + (size_t(output0 + o) * K + k + lane * 8) / 4;
+    \\      const int group = (output0 + o) * (K / GS) + (k + lane * 8) / GS;
     \\      float accum = 0.0f;
     \\      #pragma clang loop unroll(full)
-    \\      for (int i = 0; i < 4; ++i) accum += xt[i] * float(codes0[o][i]);
+    \\      for (int i = 0; i < 4; ++i) accum += xt[i] * float(q[0][i]);
     \\      #pragma clang loop unroll(full)
-    \\      for (int i = 0; i < 4; ++i) accum += xt[4 + i] * float(codes1[o][i]);
-    \\      result[m][o] += sc[o] * accum + sum * bi[o];
+    \\      for (int i = 0; i < 4; ++i) accum += xt[4 + i] * float(q[1][i]);
+    \\      result[m][o] += float(scales[group]) * accum + sum * float(biases[group]);
     \\    }
     \\  }
     \\}
