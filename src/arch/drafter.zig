@@ -296,6 +296,13 @@ pub const Drafter = struct {
             inline else => |h, t| if (comptime S(t).set_ev_seed) |f| f(h, accept, m_lo),
         }
     }
+
+    /// Optional local-window cap on the head's committed history, or null when full history is kept.
+    pub fn localHistoryWindow(self: Drafter, target: *const Trunk) ?spec_types.LocalHistoryWindow {
+        return if (no_heads) unreachable else switch (self.u) {
+            inline else => |h, t| if (comptime S(t).local_history_window) |f| f(h, target) else null,
+        };
+    }
 };
 
 /// The head's committed-history cache.

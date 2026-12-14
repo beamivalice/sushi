@@ -100,23 +100,32 @@ pub const Cache = struct {
     pub fn reserve(self: *const Cache, hold: trunk_mod.Hold, s: mlx.mlx_stream) !void {
         self.activate();
         const m = &self.t.arch_state.qwen4.mtp.?;
+        const local_win = localHistoryWindow(self.t, self.t);
+        const eff_hold: trunk_mod.Hold = if (local_win) |win| .{
+            .reserve = @min(hold.reserve, win.max_tokens),
+            .end = @min(hold.end, win.max_tokens),
+        } else hold;
         if (self.t.arch_state.qwen4.plans != null) {
             var live = qwen4_mtp.qwen4MtpLiveModule(m);
-            try @import("qwen4_store.zig").reserveMtpLive(self.t, &live, @intCast(@max(hold.reserve, hold.end)));
+            try @import("qwen4_store.zig").reserveMtpLive(self.t, &live, @intCast(@max(eff_hold.reserve, eff_hold.end)));
             return;
         }
         const kv_cache = &m.cache;
-        if (self.t.arch_state.qwen4.kv_offload != null and self.t.config.indexer_budget > 0) {
-            const cap: usize = @min(@as(usize, @intCast(@max(hold.reserve, hold.end))), @as(usize, self.t.config.indexer_budget) + @as(usize, @max(self.t.config.indexer_compress_ratio, 1)));
+        if (local_win != null) {
+            kv_cache.reserve(@intCast(eff_hold.reserve));
+            kv_cache.bound(@intCast(eff_hold.end));
+            try kv_cache.growToReservation(s);
+        } else if (self.t.arch_state.qwen4.kv_offload != null and self.t.config.indexer_budget > 0) {
+            const cap: usize = @min(@as(usize, @intCast(@max(eff_hold.reserve, eff_hold.end))), @as(usize, self.t.config.indexer_budget) + @as(usize, @max(self.t.config.indexer_compress_ratio, 1)));
             kv_cache.reserve(cap);
             kv_cache.bound(cap);
             if (kv_cache.step <= cap) try kv_cache.growToReservation(s);
         } else {
-            kv_cache.reserve(@intCast(hold.reserve));
-            kv_cache.bound(@intCast(hold.end));
+            kv_cache.reserve(@intCast(eff_hold.reserve));
+            kv_cache.bound(@intCast(eff_hold.end));
             try kv_cache.growToReservation(s);
         }
-        @import("qwen4_qsa_state.zig").reserveQsaHistory((&m.entry)[0..1], hold);
+        @import("qwen4_qsa_state.zig").reserveQsaHistory((&m.entry)[0..1], eff_hold);
     }
 
     pub fn truncate(self: *const Cache, len: usize, _: mlx.mlx_stream) !void {
@@ -266,6 +275,17 @@ pub fn setEvSeed(t: Head, accept: [mtp_mod.MAX_DEPTH]f32, m_lo: u32) void {
     }
 }
 
+/// Under SSD KV offload with trunk-only paging (`rt.mtp_layer_ord == null`), the MTP head stays
+/// strictly RAM-resident in a local window bounded to `indexer_budget`, priming only the prompt's
+/// trailing half-budget during prefill so decode starts warm while leaving half the window before
+/// the first reset. All-RAM loads keep full-prompt MTP history unchanged.
+pub fn localHistoryWindow(_: Head, target: *const Trunk) ?spec_types.LocalHistoryWindow {
+    const rt = target.arch_state.qwen4.kv_offload orelse return null;
+    if (rt.mtp_layer_ord != null) return null;
+    const budget: usize = if (target.config.indexer_budget > 0) @intCast(target.config.indexer_budget) else 2048;
+    return .{ .prompt_prime = budget / 2, .max_tokens = budget };
+}
+
 test "MTP head persistence kill switch: only a literal 0 turns it off" {
     try std.testing.expect(persistFromEnv(null));
     try std.testing.expect(persistFromEnv(""));
@@ -283,4 +303,31 @@ test "qwen4 DFlash2 cost ladder pins measured verify curve and break-even drafts
     try std.testing.expectApproxEqAbs(@as(f32, 0.69), dflash_cost_ladder.breakEvenDrafts(4), 0.01);
     try std.testing.expectApproxEqAbs(@as(f32, 1.40), dflash_cost_ladder.breakEvenDrafts(8), 0.01);
     try std.testing.expectEqual(@as(u32, 3), dflash_policy.chooseRows(&[_]f32{ 0.4, 0.4, 0.4 }, &c).rows);
+}
+
+test "qwen4_drafter: localHistoryWindow engages only under trunk-only SSD KV offload (qwen4_moe + qwen4_exp)" {
+    const qwen4_offload = @import("qwen4_offload.zig");
+    var rt_local: qwen4_offload.Runtime = undefined;
+    rt_local.mtp_layer_ord = null;
+    var rt_mtp_off: qwen4_offload.Runtime = undefined;
+    rt_mtp_off.mtp_layer_ord = 12;
+
+    for ([_][]const u8{ "qwen4_moe", "qwen4_exp" }) |mt| {
+        var xfm: Trunk = undefined;
+        xfm.config = .{ .model_type = mt, .indexer_budget = 2048 };
+        xfm.arch_state = .{ .qwen4 = .{} };
+
+        // RAM-resident serving keeps full-prompt MTP history.
+        try std.testing.expectEqual(@as(?spec_types.LocalHistoryWindow, null), localHistoryWindow(&xfm, &xfm));
+
+        // Trunk-only offload enables local-window MTP bounded to `indexer_budget`.
+        xfm.arch_state.qwen4.kv_offload = &rt_local;
+        const win = localHistoryWindow(&xfm, &xfm).?;
+        try std.testing.expectEqual(@as(usize, 1024), win.prompt_prime);
+        try std.testing.expectEqual(@as(usize, 2048), win.max_tokens);
+
+        // Explicit MTP-offloaded runtime (unit test fixture) leaves full history active.
+        xfm.arch_state.qwen4.kv_offload = &rt_mtp_off;
+        try std.testing.expectEqual(@as(?spec_types.LocalHistoryWindow, null), localHistoryWindow(&xfm, &xfm));
+    }
 }

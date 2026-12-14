@@ -791,7 +791,7 @@ test "qwen4 offload: billing, arch/kv_offload dispatch, pipeline scope, envelope
     const g8 = arch_kv_offload.pageGeometry(&cfg, 8);
     try testing.expectEqual(@as(u32, 16384), g8.page_bytes);
     try testing.expectEqual(@as(u16, 12), g8.page_tokens);
-    try testing.expectEqual(@as(u16, 13), g8.offloaded_layers); // 12 trunk QSA + 1 MTP head
+    try testing.expectEqual(@as(u16, 12), g8.offloaded_layers); // 12 trunk QSA layers only (MTP stays RAM-only)
     try testing.expectEqual(@as(u32, 513), g8.max_unique_pages_per_window); // 2048/4 + 1
 
     // 2. `ledgerTerms` drops trunk+MTP KV RAM when `kv_offload_active = true`.
@@ -2682,7 +2682,7 @@ test "qwen4 offload: module owner does not replace a peer MTP key" {
     try testing.expectEqual(@as(usize, 0), state.mtpCacheKey(null));
 }
 
-test "qwen4 offload: spill uses the configured MTP head page width" {
+test "qwen4 offload: spill and per-token terms stay trunk-only while MTP stays bounded in fixed RAM (qwen4_exp + qwen4_moe parity)" {
     const bills_server_state = @import("../server_state.zig");
     const fixtures = @import("../billing/fixtures_test.zig");
     if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
@@ -2691,16 +2691,44 @@ test "qwen4 offload: spill uses the configured MTP head page width" {
     bills_server_state.configured_kv_quant = KVQuantConfig.affine(8);
     const old = trunk_mod.Trunk.mtp_head_kv_quant_override;
     defer trunk_mod.Trunk.mtp_head_kv_quant_override = old;
-    var cfg = fixtures.qwen4ExpOomConfig();
-    cfg.stream_mtp_head = false;
-    const layout = qwen4_bill.slabLayoutOf(&cfg, 8).?;
-    const tokens = layout.page_tokens;
-    const trunk = qwen4_bill.kv_offload.spillBytesPerRequest(&cfg, 8, tokens);
-    cfg.stream_mtp_head = true;
-    trunk_mod.Trunk.mtp_head_kv_quant_override = false;
-    try std.testing.expectEqual(trunk + 2 * layout.page_bytes, qwen4_bill.kv_offload.spillBytesPerRequest(&cfg, 8, tokens));
-    trunk_mod.Trunk.mtp_head_kv_quant_override = true;
-    try std.testing.expectEqual(trunk + layout.page_bytes, qwen4_bill.kv_offload.spillBytesPerRequest(&cfg, 8, tokens));
+
+    for ([_][]const u8{ "qwen4_exp", "qwen4_moe" }) |mt| {
+        var cfg = fixtures.qwen4ExpOomConfig();
+        cfg.model_type = mt;
+        cfg.kv_offload_active = true;
+        cfg.stream_mtp_head = false;
+        cfg.overrides.mtp = false;
+        const layout = qwen4_bill.slabLayoutOf(&cfg, 8).?;
+        const tokens = layout.page_tokens;
+        const trunk_spill = qwen4_bill.kv_offload.spillBytesPerRequest(&cfg, 8, tokens);
+        const no_mtp_geom = qwen4_bill.pageGeometryFor(&cfg, 8);
+        const no_mtp_terms = qwen4_bill.ledgerTerms(&cfg, 8, 2048).?;
+
+        // Enabling MTP adds zero `.kvp` spill pages and zero per-token RAM rate; its bounded
+        // `<= indexer_budget` dense KV + pooled QSA bank sit strictly in `fixed`.
+        cfg.stream_mtp_head = true;
+        cfg.overrides.mtp = true;
+        trunk_mod.Trunk.mtp_head_kv_quant_override = false;
+        try std.testing.expectEqual(trunk_spill, qwen4_bill.kv_offload.spillBytesPerRequest(&cfg, 8, tokens));
+        try std.testing.expectEqual(no_mtp_geom, qwen4_bill.pageGeometryFor(&cfg, 8));
+        const mtp_terms = qwen4_bill.ledgerTerms(&cfg, 8, 2048).?;
+        try std.testing.expectEqual(no_mtp_terms.per_token, mtp_terms.per_token);
+        try std.testing.expect(mtp_terms.fixed > no_mtp_terms.fixed);
+
+        trunk_mod.Trunk.mtp_head_kv_quant_override = true;
+        try std.testing.expectEqual(trunk_spill, qwen4_bill.kv_offload.spillBytesPerRequest(&cfg, 8, tokens));
+
+        // Ceiling-boundary `indexer_budget = k*256*ratio + 1` (1025 / 4 -> Hold.per ceil = 257 -> 512 blocks
+        // via KVCache.heldRows) must still be fully covered by `fixed` when MTP is on.
+        cfg.indexer_budget = 1025;
+        cfg.overrides.mtp = false;
+        const na_no_mtp = qwen4_bill.ledgerTerms(&cfg, 8, 2048).?;
+        cfg.overrides.mtp = true;
+        const na_mtp = qwen4_bill.ledgerTerms(&cfg, 8, 2048).?;
+        const qsa_blk_row = cfg.qsaPooledRowBytes() +| (if (cfg.qsaScoreBankBytesPerToken() > 0) @as(u64, cfg.indexer_head_dim) *| 4 else 0);
+        try std.testing.expectEqual(na_no_mtp.per_token, na_mtp.per_token);
+        try std.testing.expect(na_mtp.fixed - na_no_mtp.fixed >= 512 * qsa_blk_row);
+    }
 }
 
 test "qwen4 offload: single-launch 8-slot splitKAttnSlabBatchedDispatch is bit-exact for Qwen4 (gqa=8) and QwenFlash (gqa=12)" {

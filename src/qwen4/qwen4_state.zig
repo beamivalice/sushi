@@ -237,6 +237,7 @@ pub const Ctx = struct {
     mrope_pos: ?[]const i32 = null,
     mrope_total: usize = 0,
     mrope_delta: i32 = 0,
+    mrope_base: usize = 0,
     mrope_cos_cur: ?mlx.mlx_array = null,
     mrope_sin_cur: ?mlx.mlx_array = null,
     /// The bool `[B, 1, S, kv]` QSA mask (indexer-selected blocks ∧ causal) this layer applies; null-ctx = dense.
@@ -272,7 +273,13 @@ pub const Ctx = struct {
 
     pub fn mrope(self: *const Ctx) ?mrope_mod.PositionContext {
         const pos = self.mrope_pos orelse return null;
-        return .{ .pos = pos, .total = self.mrope_total, .delta = self.mrope_delta };
+        return .{ .pos = pos, .total = self.mrope_total, .delta = self.mrope_delta, .base = self.mrope_base };
+    }
+
+    /// Scalar decode RoPE shift on an M-RoPE request (`mrope_base + mrope_delta`), or 0 for text-only.
+    pub fn mropeScalarShift(self: *const Ctx) c_int {
+        if (self.mrope_pos == null) return 0;
+        return @as(c_int, @intCast(self.mrope_base)) + self.mrope_delta;
     }
 
     pub fn setLayerCapture(self: *Ctx, input: ?mlx.mlx_array, skip_ple: bool) void {
@@ -284,6 +291,7 @@ pub const Ctx = struct {
         self.mrope_pos = pos;
         self.mrope_total = total;
         self.mrope_delta = delta;
+        self.mrope_base = 0;
     }
 
     /// The `[qsa-arms]` line: which QSA arm served this request's calls. Resets the tally.
@@ -466,4 +474,20 @@ test "Flash-Next state: a speculative verify marks the forward's context, and on
     try std.testing.expect(c.qwen4.verify_rows);
     arch_state.setVerifyRows(&cfg, &c, false);
     try std.testing.expect(!c.qwen4.verify_rows);
+}
+
+test "Flash-Next state: M-RoPE context propagates mrope_base into PositionContext and scalar shift" {
+    const pos = [_]i32{ 0, 1, 2, 0, 1, 2, 0, 1, 2 };
+    var c: Ctx = .{};
+    try std.testing.expectEqual(@as(c_int, 0), c.mropeScalarShift());
+    c.setMrope(&pos, 3, -552);
+    try std.testing.expectEqual(@as(usize, 0), c.mrope().?.base);
+    try std.testing.expectEqual(@as(c_int, -552), c.mropeScalarShift());
+    c.mrope_base = 1024;
+    try std.testing.expectEqual(@as(usize, 1024), c.mrope().?.base);
+    try std.testing.expectEqual(@as(c_int, 472), c.mropeScalarShift());
+    // `setMrope` resets `mrope_base` back to 0 for trunk contexts.
+    c.setMrope(&pos, 3, -10);
+    try std.testing.expectEqual(@as(usize, 0), c.mrope().?.base);
+    try std.testing.expectEqual(@as(c_int, -10), c.mropeScalarShift());
 }

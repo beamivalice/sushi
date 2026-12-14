@@ -1622,6 +1622,180 @@ test "PrefillJob.init reserves Qwen4 MTP head QSA only for its own MTP cache and
     try testing.expectEqual(slot_c.cache.end_tokens, qwen4_qsa_state.qsaAccelConst(&slot_c.entries[0]).end_rows);
 }
 
+test "PrefillJob.init + Generator.mtpResetLocalWindowIfNeeded bound Qwen4 local MTP window under trunk-only offload" {
+    if (comptime !@import("../arch/drafter.zig").Drafter.has("qwen4")) return error.SkipZigTest;
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const s = mlx.gpuStream();
+    const qwen4_offload = @import("qwen4_offload.zig");
+    var rt_local: qwen4_offload.Runtime = undefined;
+    rt_local.mtp_layer_ord = null;
+
+    var xfm = testTrunk("qwen4_moe");
+    xfm.arch = @import("../arch/registry.zig").ofModelType("qwen4_moe").?;
+    xfm.config.vocab_size = 1024;
+    xfm.config.num_hidden_layers = 1;
+    xfm.config.max_position_embeddings = 8192;
+    xfm.config.indexer_budget = 64;
+    xfm.config.indexer_compress_ratio = 4;
+    xfm.s = s;
+    xfm.allocator = a;
+    xfm.suppress_mask = null;
+    const q4 = qwen4_state.stateOf(&xfm);
+    q4.kv_offload = &rt_local;
+    defer q4.kv_offload = null;
+
+    var head: qwen4_mtp.Qwen4Mtp = undefined;
+    head.cache = try KVCache.init(a, 2);
+    head.entry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
+    head.qsa_marks = .{};
+    head.seq_offset = 0;
+    head.pos_base = -1;
+    q4.mtp = head;
+    defer q4.mtp.?.cache.deinit();
+
+    var tok = Tokenizer.initEmpty(a);
+    defer tok.deinit();
+    const mtp_head = MtpHeadRef.of("qwen4", &xfm);
+    const SpecWarmSlot = @import("../trunk_ops.zig").SpecWarmSlot;
+
+    // 1. Cold prefill primes only the trailing `budget / 2` prompt rows (`mtp_start_pos = 127 - 32 = 95`)
+    //    and caps MTP hold to `indexer_budget` (64).
+    var slot_a = try SpecWarmSlot.init(&xfm, .dense, 1);
+    defer slot_a.deinit(a);
+    const prompt_long: [128]u32 = @splat(5);
+    var job_a = try prefill_job.PrefillJob.init(
+        io,
+        a,
+        &xfm,
+        &tok,
+        &prompt_long,
+        200,
+        .{ .temperature = 0 },
+        &.{},
+        .{ .ctx = slot_a.ctx, .pinned_prefill_chunk = 32, .mtp_enabled = true, .mtp = mtp_head },
+    );
+    defer job_a.deinit();
+    try testing.expectEqual(@as(usize, 95), job_a.mtp_start_pos);
+    try testing.expectEqual(@as(usize, 95), job_a.mtp_position_base);
+    try testing.expect(!job_a.mtp_history_started);
+    try testing.expectEqual(@as(usize, 64), qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).end_rows);
+    try testing.expectEqual(@as(usize, 64), q4.mtp.?.cache.end_tokens);
+    job_a.deinit();
+
+    // 2. Warm prefix hit whose new tail exceeds `prompt_prime` (32) drops stale restored `mtp_given` to prevent `MtpPositionGap`.
+    var slot_b = try SpecWarmSlot.init(&xfm, .dense, 1);
+    defer slot_b.deinit(a);
+    const restored_b = try mtp_head.makeCache(a);
+    q4.mtp.?.seq_offset = 12;
+    const prompt_tail: [40]u32 = @splat(6);
+    var job_b = try prefill_job.PrefillJob.init(
+        io,
+        a,
+        &xfm,
+        &tok,
+        &prompt_tail,
+        32,
+        .{ .temperature = 0 },
+        &.{},
+        .{
+            .ctx = slot_b.ctx,
+            .pinned_prefill_chunk = 8,
+            .ssm_checkpoint_pos_offset = 100,
+            .mtp_enabled = true,
+            .mtp = mtp_head,
+            .mtp_cache_restored = .{ .cache = restored_b, .base = 88 },
+        },
+    );
+    defer job_b.deinit();
+    try testing.expect(!job_b.mtp_history_started);
+    try testing.expectEqual(@as(usize, 107), job_b.mtp_position_base);
+    try testing.expectEqual(@as(usize, 0), job_b.mtp_cache.?.step());
+    job_b.deinit();
+
+    // 3. Warm prefix hit with a short tail fitting inside `(prompt_prime, max_tokens)` preserves restored MTP history seamlessly.
+    var slot_c = try SpecWarmSlot.init(&xfm, .dense, 1);
+    defer slot_c.deinit(a);
+    const restored_c = try mtp_head.makeCache(a);
+    q4.mtp.?.seq_offset = 20;
+    const prompt_short_tail: [8]u32 = @splat(7);
+    var job_c = try prefill_job.PrefillJob.init(
+        io,
+        a,
+        &xfm,
+        &tok,
+        &prompt_short_tail,
+        32,
+        .{ .temperature = 0 },
+        &.{},
+        .{
+            .ctx = slot_c.ctx,
+            .pinned_prefill_chunk = 8,
+            .ssm_checkpoint_pos_offset = 100,
+            .mtp_enabled = true,
+            .mtp = mtp_head,
+            .mtp_cache_restored = .{ .cache = restored_c, .base = 80 },
+        },
+    );
+    defer job_c.deinit();
+    try testing.expect(job_c.mtp_history_started);
+    try testing.expectEqual(@as(usize, 80), job_c.mtp_position_base);
+    try testing.expectEqual(@as(usize, 20), job_c.mtp_cache.?.step());
+
+    // 4. `Generator.mtpResetLocalWindowIfNeeded` resets when `off0 + stash_n + extra_rows > max_tokens`
+    //    and advances `mtp_position_base` by `off0 + stash_n`, preserving exact absolute coordinates.
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.mtp = mtp_head;
+    gen.mtp_cache = job_c.mtp_cache;
+    job_c.mtp_cache = null;
+    defer if (gen.mtp_cache) |*mc| mc.deinit();
+    gen.mtp_position_base = 500;
+    gen.mtp_hist_stash = null;
+    defer if (gen.mtp_hist_stash) |*st| st.deinit();
+
+    q4.mtp.?.seq_offset = 60;
+    // 60 + 0 + 4 <= 64 -> stays warm.
+    try testing.expect(!(try gen.mtpResetLocalWindowIfNeeded(4)));
+    try testing.expectEqual(@as(usize, 60), gen.mtp_cache.?.step());
+    try testing.expectEqual(@as(usize, 500), gen.mtp_position_base);
+
+    // Pending stash of 3 rows starting at off0 = 58: 58 + 3 + 4 = 65 > 64 -> resets and advances base to 500 + 61 = 561!
+    gen.mtp_hist_stash = .{
+        .ids = mlx.mlx_array_new(),
+        .hidden = mlx.mlx_array_new(),
+        .off0 = 58,
+        .n = 3,
+    };
+    try testing.expect(try gen.mtpResetLocalWindowIfNeeded(4));
+    try testing.expect(gen.mtp_hist_stash == null);
+    try testing.expectEqual(@as(usize, 0), gen.mtp_cache.?.step());
+    try testing.expectEqual(@as(usize, 561), gen.mtp_position_base);
+
+    // 5. `mtpChainInit` clamps `plan.m_hi`/`plan.m_lo` (and stochastic `q_probs`/`drafts` slices)
+    //    to `win.max_tokens` when `indexer_budget < plan.m_lo`, and `mtpChainDispatch` bounds cleanly on `chain.m`.
+    xfm.config.indexer_budget = 3;
+    gen.sampling = .{ .temperature = 0.7 };
+    gen.opts = .{};
+    var chain = try mtp_round.mtpChainInit(&gen, a, .{ .m_lo = 4, .m_hi = 6, .tau_ln = 0 }, 42);
+    defer chain.deinit(a);
+    try testing.expectEqual(@as(u32, 3), chain.plan.m_hi);
+    try testing.expectEqual(@as(u32, 3), chain.plan.m_lo);
+    try testing.expectEqual(@as(u32, 3), chain.m);
+    try testing.expectEqual(@as(usize, 3), chain.drafts.len);
+    try testing.expectEqual(@as(usize, 3), chain.q_probs.?.len);
+    // `mtpChainDispatch(&chain, 0, chain.m)` (what `mtpMaybePreDraft`/`mtpRoundBegin` call) stays in-bounds on `chain.m`.
+    for (0..chain.m) |i| {
+        const v: i32 = @intCast(i + 1);
+        chain.draft_arrs[i] = try mlx.newData(&v, &[_]c_int{1}, .int32);
+        chain.q_probs.?[i] = try mlx.newData(&v, &[_]c_int{1}, .int32);
+        chain.n_drafted = @intCast(i + 1);
+        chain.n_qp = @intCast(i + 1);
+    }
+    try mtp_round.mtpChainDispatch(&chain, 0, chain.m);
+}
+
 test "PrefillJob.init on Qwen4 Cooler keeps another slot MTP head QSA hold intact and subtracts mtp_position_base (QWEN4_STQ_TINY)" {
     if (comptime !@import("../arch/drafter.zig").Drafter.has("qwen4")) return error.SkipZigTest;
     const contract = @import("../cooler_contract_test.zig");

@@ -25,6 +25,7 @@ pub const tests = .{
     @import("qwen4_qsa_test.zig"),
     @import("qwen4_state.zig"),
     @import("qwen4_ssm_group.zig"),
+    @import("qwen4_prefix.zig"),
     @import("qwen4_prefix_cache_test.zig"),
     @import("qwen4_disk_qsa.zig"),
     @import("qwen4_exp.zig"),

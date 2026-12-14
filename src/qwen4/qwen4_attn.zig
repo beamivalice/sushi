@@ -692,7 +692,7 @@ fn gatedFullAttnImpl(
         fa.q_norm.ctx != null and fa.k_norm.ctx != null and
         self.scalars.rms_eps_arr.ctx != null)
     blk: {
-        const eff_off: c_int = offset + (if (ctx.arch_ctx.qwen4.mrope_pos != null) ctx.arch_ctx.qwen4.mrope_delta else 0);
+        const eff_off: c_int = offset + ctx.arch_ctx.qwen4.mropeScalarShift();
         const angles = qkAngleFor(self, rope_family, rope_dims, rope_base, rope_freqs, eff_off, 1.0) catch break :blk;
         const ms: ?mlx.mlx_array = if (use_yarn)
             try constTableAs(self.yarn.mscale.?, mlx.mlx_array_dtype(queries.?), &self.yarn.mscale_cast, self.s)
@@ -711,7 +711,7 @@ fn gatedFullAttnImpl(
         fa.q_norm.ctx != null and fa.k_norm.ctx != null and
         self.scalars.rms_eps_arr.ctx != null)
     blk: {
-        const eff_off: c_int = offset + (if (ctx.arch_ctx.qwen4.mrope_pos != null) ctx.arch_ctx.qwen4.mrope_delta else 0);
+        const eff_off: c_int = offset + ctx.arch_ctx.qwen4.mropeScalarShift();
         // The kernel has no mscale slot: YaRN's factor is uniform across the
         // rotated slice, so folding it into the angle rows scales exactly the
         // rotation and nothing else (the pass-through dims never appear).
@@ -762,7 +762,7 @@ fn gatedFullAttnImpl(
             try mlx.check(mlx.mlx_fast_rope_dynamic(&k_rope.?, k_t, rope_dims, false, rope_base, 1.0, off_arr, rope_freqs, self.s));
             if (use_yarn) try yarnScaleQK(self, &q_rope, &k_rope.?);
         } else {
-            const eff_offset: c_int = offset + (if (ctx.arch_ctx.qwen4.mrope_pos != null) ctx.arch_ctx.qwen4.mrope_delta else 0);
+            const eff_offset: c_int = offset + ctx.arch_ctx.qwen4.mropeScalarShift();
             try mlx.check(mlx.mlx_fast_rope(&q_rope, q_t, rope_dims, false, rope_base, 1.0, eff_offset, rope_freqs, self.s));
             try mlx.check(mlx.mlx_fast_rope(&k_rope.?, k_t, rope_dims, false, rope_base, 1.0, eff_offset, rope_freqs, self.s));
             if (use_yarn) try yarnScaleQK(self, &q_rope, &k_rope.?);

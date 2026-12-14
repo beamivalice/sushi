@@ -240,18 +240,21 @@ pub fn reserveFor(
     const kv_heads: c_int = @intCast(cfg.num_key_value_heads);
     const hd: c_int = @intCast(cfg.head_dim);
 
+    const mtp_local_only = if (offload_rt) |rt| rt.mtp_layer_ord == null else false;
     if (entries) |es| {
-        qwen4_qsa_state.reserveQsaHistoryWithHead(es, if (mtp_live) |mlv| mlv.entry else null, .{
+        qwen4_qsa_state.reserveQsaHistoryWithHead(es, if (!mtp_local_only) (if (mtp_live) |mlv| mlv.entry else null) else null, .{
             .reserve = qsa_res,
             .end = qsa_end,
         });
     } else if (mtp_live) |mlv| {
-        qwen4_qsa_state.reserveQsaHistory(mlv.entry[0..1], .{
-            .reserve = qsa_res,
-            .end = qsa_end,
-        });
+        if (!mtp_local_only) {
+            qwen4_qsa_state.reserveQsaHistory(mlv.entry[0..1], .{
+                .reserve = qsa_res,
+                .end = qsa_end,
+            });
+        }
     }
-    if (offload_rt) |rt| if (mtp_live) |mlv| {
+    if (offload_rt) |rt| if (rt.mtp_layer_ord != null) if (mtp_live) |mlv| {
         const mtp_key = xfm.arch_state.qwen4.mtpCacheKey(mlv.cache);
         rt.pairMtpKey(@intFromPtr(cache), mtp_key);
     };
@@ -520,16 +523,24 @@ pub fn reserveMtpLive(xfm: *Trunk, live: *qwen4_common.Qwen4MtpLive, reach: usiz
     const cfg = &xfm.config;
     const m = &(xfm.arch_state.qwen4.mtp orelse return);
     const target = @max(reach, 1);
-    const offload_on = xfm.arch_state.qwen4.kv_offload != null;
-    const qsa_res = @max(live.cache.reserve_tokens, target);
-    const qsa_end = @max(live.cache.end_tokens, target);
-    const dense_cap: usize = if (offload_on and cfg.indexer_budget > 0)
+    const offload_rt = xfm.arch_state.qwen4.kv_offload;
+    const offload_on = offload_rt != null;
+    const local_only = if (offload_rt) |rt| rt.mtp_layer_ord == null else false;
+    const local_cap: usize = if (local_only)
+        @max(if (cfg.indexer_budget > 0) @as(usize, cfg.indexer_budget) else @as(usize, 2048), live.cache.step)
+    else
+        @import("std").math.maxInt(usize);
+    const qsa_res = @min(@max(live.cache.reserve_tokens, target), local_cap);
+    const qsa_end = @min(@max(live.cache.end_tokens, target), local_cap);
+    const dense_cap: usize = if (local_only)
+        qsa_end
+    else if (offload_on and cfg.indexer_budget > 0)
         @min(qsa_end, @as(usize, cfg.indexer_budget) + @as(usize, @max(cfg.indexer_compress_ratio, 1)))
     else
         qsa_end;
     const dry_on = @import("../tensor/api.zig").core_mod.dryOn();
-    const need_dense_kv = !offload_on or dry_on or live.cache.step <= dense_cap;
-    if (offload_on) {
+    const need_dense_kv = !offload_on or local_only or dry_on or live.cache.step <= dense_cap;
+    if (offload_on and !local_only) {
         live.cache.reserve_tokens = dense_cap;
         live.cache.bound(dense_cap);
     } else {

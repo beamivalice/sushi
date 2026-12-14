@@ -146,7 +146,8 @@ pub fn qsaPooledCosSin(self: *Trunk, ctx: *ForwardCtx, rope_dims: c_int, base: c
         c.base == base and c.step == step and c.n == n and
         c.dtype == dt and c.mrope == is_mrope and
         qsaPooledTableEq(c.mrope_pos, ctx.arch_ctx.qwen4.mrope_pos) and
-        c.mrope_total == ctx.arch_ctx.qwen4.mrope_total and c.mrope_delta == ctx.arch_ctx.qwen4.mrope_delta)
+        c.mrope_total == ctx.arch_ctx.qwen4.mrope_total and c.mrope_delta == ctx.arch_ctx.qwen4.mrope_delta and
+        c.mrope_base == ctx.arch_ctx.qwen4.mrope_base)
         return .{ .cos = c.cos, .sin = c.sin };
     c.deinit();
     const cs = if (is_mrope)
@@ -163,6 +164,7 @@ pub fn qsaPooledCosSin(self: *Trunk, ctx: *ForwardCtx, rope_dims: c_int, base: c
     c.mrope_pos = ctx.arch_ctx.qwen4.mrope_pos;
     c.mrope_total = ctx.arch_ctx.qwen4.mrope_total;
     c.mrope_delta = ctx.arch_ctx.qwen4.mrope_delta;
+    c.mrope_base = ctx.arch_ctx.qwen4.mrope_base;
     c.builds += 1;
     return cs;
 }
@@ -481,7 +483,7 @@ fn scoreHistory(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *const Fu
         qwen4_qsa_select.fusedIdxQNormRopeApplies(self.s, qk, fa.idx_q_norm, self.scalars.rms_eps_arr, n_idx, seq_len, idx_hd, rope_dims))
     blk: {
         const use_yarn = self.yarnActive();
-        const eff_off: c_int = pos_base + offset + (if (ctx.arch_ctx.qwen4.mrope_pos != null) ctx.arch_ctx.qwen4.mrope_delta else 0);
+        const eff_off: c_int = pos_base + offset + ctx.arch_ctx.qwen4.mropeScalarShift();
         const rope_family: usize = if (use_yarn) 1 else 0;
         const rope_base = mlx.mlx_optional_float{ .value = cfg.rope_theta, .has_value = !use_yarn };
         const rope_freqs: mlx.mlx_array = if (use_yarn) self.yarn.freqs.? else .{ .ctx = null };
@@ -520,7 +522,7 @@ fn scoreHistory(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *const Fu
             _ = mlx.mlx_array_free(q_rope);
             q_rope = try self.applyMrope(qt, cos, ctx.arch_ctx.qwen4.mrope_sin_cur.?, rope_dims);
         } else {
-            const eff_off: c_int = pos_base + offset + (if (ctx.arch_ctx.qwen4.mrope_pos != null) ctx.arch_ctx.qwen4.mrope_delta else 0);
+            const eff_off: c_int = pos_base + offset + ctx.arch_ctx.qwen4.mropeScalarShift();
             const use_yarn = self.yarnActive();
             try mlx.check(mlx.mlx_fast_rope(&q_rope, qt, rope_dims, false, mlx.mlx_optional_float{
                 .value = cfg.rope_theta,

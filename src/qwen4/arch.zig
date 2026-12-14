@@ -199,7 +199,7 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
         var geom = bill.pageGeometryFor(&xfm.config, kv_bits);
         const has_mtp = xfm.arch_state.qwen4.mtp != null;
         const base_attn: u16 = @intCast(xfm.config.attnCacheLayerCount());
-        const off_layers: u16 = base_attn + @as(u16, if (has_mtp) 1 else 0);
+        const off_layers: u16 = base_attn;
         geom.offloaded_layers = off_layers;
         if (geom.offloaded_layers > 0) {
             const conc: u32 = @max(xfm.config.max_concurrent, 1);
@@ -234,18 +234,9 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
             var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
             const dir = resolveOffloadDir(io, &dir_buf);
             try @import("../io_util.zig").makeDirPath(io, dir);
-            const mtp_kv: ?@import("../kv_quant.zig").KVQuantConfig = if (has_mtp)
-                qwen4_common.qwen4MtpHeadKvConfig(kv)
-            else
-                null;
-            // Scale `max_pages` dynamically with the model's context ceiling and the smallest page width
-            // across trunk & MTP layouts (e.g. BF16 MTP = 8 tok/page -> 4M context needs 524,288 pages).
-            const mtp_page_tokens: u32 = if (mtp_kv) |mkv| blk_mpt: {
-                const mbits: u8 = if (mkv.isQuant()) mkv.bits else 16;
-                if (bill.slabLayoutOf(&xfm.config, mbits)) |ml| break :blk_mpt ml.page_tokens;
-                break :blk_mpt geom.page_tokens;
-            } else geom.page_tokens;
-            const min_page_tokens: u64 = @max(@min(@as(u64, geom.page_tokens), @as(u64, mtp_page_tokens)), 1);
+            // Trunk QSA layers only: the MTP head stays strictly RAM-resident in a bounded local window
+            // (`<= indexer_budget`), eliminating SSD misses and `.kvp` spill on draft steps.
+            const min_page_tokens: u64 = @max(@as(u64, geom.page_tokens), 1);
             const ctx_cap: u64 = @max(@as(u64, xfm.config.contextWindow()), @as(u64, xfm.config.contextCap()));
             const needed_pages: u32 = @intCast((ctx_cap + min_page_tokens - 1) / min_page_tokens + 64);
             const max_pages: u32 = @max(@as(u32, 262_144), needed_pages);
@@ -254,9 +245,9 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
                 .head_dim = xfm.config.head_dim,
                 .ratio = @max(xfm.config.indexer_compress_ratio, 1),
                 .trunk_kv = kv,
-                .mtp_kv = mtp_kv,
+                .mtp_kv = null,
                 .offloaded_layers = off_layers,
-                .mtp_layer_ord = if (has_mtp) @intCast(off_layers - 1) else null,
+                .mtp_layer_ord = null,
                 .geometry = geom,
                 .n_slabs = n_slabs,
                 .max_slots = max_slots,
@@ -271,8 +262,8 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
             xfm.config.kv_offload_active = true;
             xfm.config.kv_offload_slab_bytes = @as(u64, n_slabs) * geom.page_bytes;
             @import("../log.zig").info(
-                "[qwen4] SSD KV offload enabled: {d} layers, {d} x {d}B slabs ({d} MiB), dir={s}\n",
-                .{ off_layers, n_slabs, geom.page_bytes, (@as(u64, n_slabs) * geom.page_bytes) / (1024 * 1024), dir },
+                "[qwen4] SSD KV offload enabled: {d} trunk layers (mtp={s}), {d} x {d}B slabs ({d} MiB), dir={s}\n",
+                .{ off_layers, if (has_mtp) "local" else "off", n_slabs, geom.page_bytes, (@as(u64, n_slabs) * geom.page_bytes) / (1024 * 1024), dir },
             );
         }
     }
@@ -734,6 +725,7 @@ pub const spec_traits: SpecTypes = traits.make(
         .cost_surface = drafter.costSurface,
         .ev_seed = drafter.evSeed,
         .set_ev_seed = drafter.setEvSeed,
+        .local_history_window = drafter.localHistoryWindow,
     },
 );
 

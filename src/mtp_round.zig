@@ -128,14 +128,21 @@ pub fn mtpDraftDraw(self: *Generator, params: sampler.SamplingParams, step: u32)
 /// Allocate an empty draft chain for `plan` (nothing built yet).
 pub fn mtpChainInit(self: *Generator, allocator: std.mem.Allocator, plan: MtpRoundPlan, t1: u32) !MtpPreDraft {
     if (plan.m_hi > mtp_mod.MAX_DEPTH) return error.MtpDepthRange;
-    const consider_ext = plan.m_hi > plan.m_lo;
+    var eff_plan = plan;
+    if (self.mtp) |head| if (head.localHistoryWindow(self.xfm)) |win| {
+        const wmax: u32 = @intCast(@max(@min(win.max_tokens, mtp_mod.MAX_DEPTH), 1));
+        eff_plan.m_hi = @min(eff_plan.m_hi, wmax);
+        eff_plan.m_lo = @min(eff_plan.m_lo, eff_plan.m_hi);
+    };
+    _ = try self.mtpResetLocalWindowIfNeeded(eff_plan.m_hi);
+    const consider_ext = eff_plan.m_hi > eff_plan.m_lo;
     const draft_sampling = mtp_policy.mtpDraftSampling(self);
     const sharp_drafts = !sampler.isGreedyTemperature(draft_sampling.temperature);
-    const drafts = try allocator.alloc(u32, plan.m_hi);
+    const drafts = try allocator.alloc(u32, eff_plan.m_hi);
     errdefer allocator.free(drafts);
-    const conf_arrs: ?[]mlx.mlx_array = if (consider_ext) try allocator.alloc(mlx.mlx_array, plan.m_lo) else null;
+    const conf_arrs: ?[]mlx.mlx_array = if (consider_ext) try allocator.alloc(mlx.mlx_array, eff_plan.m_lo) else null;
     errdefer if (conf_arrs) |slots| allocator.free(slots);
-    const q_probs: ?[]mlx.mlx_array = if (mtp_policy.mtpKeepsDraftProbs(draft_sampling, mtp_policy.mtpDrawsAtPositions(self))) try allocator.alloc(mlx.mlx_array, plan.m_hi) else null;
+    const q_probs: ?[]mlx.mlx_array = if (mtp_policy.mtpKeepsDraftProbs(draft_sampling, mtp_policy.mtpDrawsAtPositions(self))) try allocator.alloc(mlx.mlx_array, eff_plan.m_hi) else null;
     errdefer if (q_probs) |slots| allocator.free(slots);
     const t1_i32: i32 = @intCast(t1);
     const t1_shape = [_]c_int{1};
@@ -146,7 +153,7 @@ pub fn mtpChainInit(self: *Generator, allocator: std.mem.Allocator, plan: MtpRou
     try glue.keep(&t1_arr);
     try glue.end();
     return .{
-        .plan = plan,
+        .plan = eff_plan,
         .off0 = mtpRoundOff0(self.mtp_hist_stash, self.mtp_cache.?.step()),
         .head_input_rows = @intCast(1 + if (self.mtp_hist_stash) |stash| stash.n else @as(usize, 0)),
         .t1 = t1,
@@ -160,7 +167,7 @@ pub fn mtpChainInit(self: *Generator, allocator: std.mem.Allocator, plan: MtpRou
         .n_qp = 0,
         .sampled = sharp_drafts,
         .h_chain = null,
-        .m = plan.m_lo,
+        .m = eff_plan.m_lo,
     };
 }
 
@@ -952,8 +959,8 @@ pub fn mtpMaybePreDraft(self: *Generator, allocator: std.mem.Allocator) !void {
     }
     var chain = try mtpChainInit(self, allocator, plan, self.next_token_id);
     errdefer chain.deinit(allocator);
-    try mtpChainBuild(self, &chain, 0, plan.m_lo);
-    try mtpChainDispatch(&chain, 0, plan.m_lo);
+    try mtpChainBuild(self, &chain, 0, chain.m);
+    try mtpChainDispatch(&chain, 0, chain.m);
     self.mtp_pre_draft = chain;
 }
 
@@ -1278,8 +1285,8 @@ pub fn mtpRoundBegin(self: *Generator, allocator: std.mem.Allocator) !MtpRoundBe
             } };
         }
         const chain_lap = SubLap.start(tracing, self.timer.io);
-        try mtpChainBuild(self, &c, 0, plan_now.m_lo);
-        try mtpChainDispatch(&c, 0, plan_now.m_lo);
+        try mtpChainBuild(self, &c, 0, c.m);
+        try mtpChainDispatch(&c, 0, c.m);
         chain_lap.stop(&self.mtp_trace, .chain);
         break :blk c;
     };

@@ -1652,6 +1652,9 @@ pub const Generator = struct {
         const token = head_token orelse return;
         const rows = self.mtpCommittedHistoryLen();
         if (token != self.next_token_id or self.mtp_position_base + rows + 1 != pos) return;
+        if (self.mtp.?.localHistoryWindow(self.xfm)) |win| {
+            if (rows + 1 > win.max_tokens) return;
+        }
         // The row's token is one host id: the head's own append writes it into the ids the load planned, so the commit
         // asks the pool for nothing.
         self.mtp.?.appendHistory(self.xfm, mc, &.{token}, self.last_hidden, @intCast(rows), self.mtpMropeContext(), allocator) catch |err| {
@@ -1842,11 +1845,30 @@ pub const Generator = struct {
         };
     }
 
+    /// Resets a local-window MTP head before an append of `extra_rows` would exceed its cap,
+    /// advancing `mtp_position_base` to the exact absolute position of the next row.
+    pub fn mtpResetLocalWindowIfNeeded(self: *Generator, extra_rows: usize) !bool {
+        const head = self.mtp orelse return false;
+        const mc = if (self.mtp_cache) |*c| c else return false;
+        const win = head.localHistoryWindow(self.xfm) orelse return false;
+        const next_off = spec_types.mtpRoundOff0(self.mtp_hist_stash, mc.step());
+        if (next_off + extra_rows <= win.max_tokens) return false;
+        const next_base = self.mtp_position_base + next_off;
+        if (self.mtp_hist_stash) |*st| st.deinit();
+        self.mtp_hist_stash = null;
+        _ = try mc.reseedAfterForcedCommit();
+        self.mtp_position_base = next_base;
+        return true;
+    }
+
     /// Append the deferred history stash to the head cache now, as a
     /// history-only head forward (lazy; the next head forward realizes it).
     pub fn mtpApplyStash(self: *Generator) !void {
         const late_was = mlx.engine.lateWhere("an MTP history re-append");
         defer _ = mlx.engine.lateWhere(late_was);
+        if (self.mtp_hist_stash != null) {
+            if (try self.mtpResetLocalWindowIfNeeded(0)) return;
+        }
         var st = self.mtp_hist_stash orelse return;
         self.mtp_hist_stash = null;
         defer st.deinit();

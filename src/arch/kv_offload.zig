@@ -216,7 +216,7 @@ test "arch/kv_offload: ssdSpillBill distinguishes RAM-pool Direct-LUT, fitting S
     try testing.expectEqual(@as(u64, 4096 + 10 * 16384), g.spillBytesPerRequest(12));
     try testing.expectEqual(@as(u64, 4096 + 10 * 2 * 16384), g.spillBytesPerRequest(13));
 
-    // When Qwen4 is enabled in this build, verify Qwen4 trunk+MTP spill calculation & binary-search max_fitting_context.
+    // When Qwen4 is enabled in this build, verify Qwen4 trunk-only spill calculation & binary-search max_fitting_context.
     if (comptime @hasField(registry.Tag, "qwen4")) {
         var cfg: model.ModelConfig = .{
             .model_type = "qwen4_exp",
@@ -231,18 +231,18 @@ test "arch/kv_offload: ssdSpillBill distinguishes RAM-pool Direct-LUT, fitting S
             .kv_offload_active = true,
             .kv_offload_slab_bytes = 1 * GiB,
         };
-        // 16K ctx @ kv8 + BF16 MTP: ~251 MiB <= 1 GiB RAM slab pool -> 0 live spill, fits even on a 5 GiB free disk!
+        // 16K ctx @ kv8 (trunk-only; MTP stays RAM-only): ~213 MiB <= 1 GiB RAM slab pool -> 0 live spill, fits even on a 5 GiB free disk!
         const small = ssdSpillBill(&cfg, 8, 16_384, 1, 5 * GiB);
         try testing.expect(small.active);
         try testing.expectEqual(@as(u64, 0), small.live_spill_bytes);
         try testing.expect(small.fits);
 
-        // 4 x 1M ctx @ kv8 + BF16 MTP needs ~60 GiB -> refuses on 30 GiB free (26 GiB usable after 4 GiB reserve).
+        // 4 x 1M ctx @ kv8 (10 trunk QSA layers) needs ~50.9 GiB -> refuses on 30 GiB free (26 GiB usable after 4 GiB reserve).
         const big_refused = ssdSpillBill(&cfg, 8, 1_000_000, 4, 30 * GiB);
         try testing.expect(!big_refused.fits);
-        try testing.expect(big_refused.live_spill_bytes > 55 * GiB);
+        try testing.expect(big_refused.live_spill_bytes > 50 * GiB and big_refused.live_spill_bytes < 55 * GiB);
         try testing.expectEqual(@as(u64, 26 * GiB), big_refused.avail_bytes.?);
-        try testing.expect(big_refused.max_fitting_context > 350_000 and big_refused.max_fitting_context < 500_000);
+        try testing.expect(big_refused.max_fitting_context > 500_000 and big_refused.max_fitting_context < 525_000);
         // Re-evaluating at `max_fitting_context` must fit strictly!
         const at_max = ssdSpillBill(&cfg, 8, big_refused.max_fitting_context, 4, 30 * GiB);
         try testing.expect(at_max.fits);

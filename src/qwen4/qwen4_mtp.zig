@@ -898,7 +898,8 @@ pub fn qwen4MtpForwardBatched(
         } else true;
         // A short prompt may have no trunk slot to pair with an MTP slab. Keep
         // mixed eligibility on the per-slot attention path while joining the MLP.
-        const mixed_offload = self.arch_state.qwen4.kv_offload != null and mixedOffloadRows(&self.config, rows, seqs[0..rows.len]);
+        const mtp_offloaded = if (self.arch_state.qwen4.kv_offload) |rt| rt.mtp_layer_ord != null else false;
+        const mixed_offload = mtp_offloaded and mixedOffloadRows(&self.config, rows, seqs[0..rows.len]);
         // Legacy MLX uses dynamic RoPE and multi-row projections for stacked attention.
         // Preserve its solo head arithmetic before feeding the stream back into the next draft.
         const batch_attn = equal_seq and rows.len > 1 and !mixed_offload and
@@ -1120,7 +1121,7 @@ fn qwen4MtpForwardSlot(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stream_p
     }
     const narrow_max: c_int = qwen4_plan.narrowMaxRows(self);
     const active_mrope_chunk = in_seq > 1 and if (mrope_ctx) |mc|
-        @as(usize, @intCast(@max(pos_offset, 0))) + @as(usize, @intCast(in_seq)) <= mc.total
+        mc.base + @as(usize, @intCast(@max(pos_offset, 0))) + @as(usize, @intCast(in_seq)) <= mc.total
     else
         false;
     var ex = try qwen4_plan.beginExec(self, in_seq > narrow_max or active_mrope_chunk);
@@ -1189,6 +1190,7 @@ fn qwen4MtpForwardSlot(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stream_p
             ctx.arch_ctx.qwen4.mrope_pos = mc.pos;
             ctx.arch_ctx.qwen4.mrope_total = mc.total;
             ctx.arch_ctx.qwen4.mrope_delta = mc.delta;
+            ctx.arch_ctx.qwen4.mrope_base = mc.base;
         }
         try beginMropeChunk(self, &ctx, @intCast(live.pos_base.* + @as(c_int, @intCast(live.seq_offset.*))), @intCast(seq_len), mlx.mlx_array_dtype(h));
         defer endMropeChunk(&ctx);
