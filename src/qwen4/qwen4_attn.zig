@@ -2350,6 +2350,7 @@ fn qwen4OffloadDispatchSingle(
     const ratio: c_int = @intCast(self.config.indexer_compress_ratio);
     const layout = rt.layoutFor(bind.layer_ord);
     const want_tiled = seq_len >= FUSED256_MIN_Q_LEN and
+        !qsaSparseAttnServes(layout.isQuant(), seq_len) and
         (try qwen4_qsa_gather.slabGatherPrefersTiled(self.s, q_rope, @intCast(layout.hkv), ratio));
     if (rt.isDirectLutActive()) {
         const lut_view = try rt.pageLutForDispatch(bind.req_slot, bind.layer_ord);
