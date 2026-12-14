@@ -96,21 +96,32 @@ pub const MOE_GEMM_I8_BN128_PACK_SOURCE: [:0]const u8 =
     \\        if (sub == 0u) op_mul.run(left, right, cT);
     \\        else op_acc.run(left, right, cT);
     \\      }
-    \\      const float s0 = xs[(size_t)r0 * KB + kb], s1 = xs[(size_t)r1 * KB + kb];
-    \\      if (__builtin_expect((s0 < 0.0f) || (s1 < 0.0f), 0)) {
+    \\      // Finish one row before branching on the next scale so only two float4s cross each merge.
+    \\      const float s0 = xs[(size_t)r0 * KB + kb];
+    \\      if (__builtin_expect(s0 < 0.0f, 0)) {
     \\        #pragma clang loop unroll(full)
     \\        for (uint c = 0u; c < 4u; c++) {
     \\          acc0[c] = nax_i8_deq(cT[c], s0, acc0[c]);
-    \\          acc1[c] = nax_i8_deq(cT[4u + c], s1, acc1[c]);
     \\          acc2[c] = nax_i8_deq(cT[8u + c], s0, acc2[c]);
-    \\          acc3[c] = nax_i8_deq(cT[12u + c], s1, acc3[c]);
     \\        }
     \\      } else {
     \\        #pragma clang loop unroll(full)
     \\        for (uint c = 0u; c < 4u; c++) {
     \\          acc0[c] = fma(float(cT[c]), s0, acc0[c]);
-    \\          acc1[c] = fma(float(cT[4u + c]), s1, acc1[c]);
     \\          acc2[c] = fma(float(cT[8u + c]), s0, acc2[c]);
+    \\        }
+    \\      }
+    \\      const float s1 = xs[(size_t)r1 * KB + kb];
+    \\      if (__builtin_expect(s1 < 0.0f, 0)) {
+    \\        #pragma clang loop unroll(full)
+    \\        for (uint c = 0u; c < 4u; c++) {
+    \\          acc1[c] = nax_i8_deq(cT[4u + c], s1, acc1[c]);
+    \\          acc3[c] = nax_i8_deq(cT[12u + c], s1, acc3[c]);
+    \\        }
+    \\      } else {
+    \\        #pragma clang loop unroll(full)
+    \\        for (uint c = 0u; c < 4u; c++) {
+    \\          acc1[c] = fma(float(cT[4u + c]), s1, acc1[c]);
     \\          acc3[c] = fma(float(cT[12u + c]), s1, acc3[c]);
     \\        }
     \\      }
