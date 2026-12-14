@@ -355,10 +355,17 @@ pub fn regularize(allocator: std.mem.Allocator, w: []const f32, in: usize, out: 
 /// `regularize` with the output scales given (`given`, one per output channel) instead of the RMS rule: the
 /// quantizer then rounds W / t and the decoder multiplies t back in through `svh`.
 pub fn regularizeScaled(allocator: std.mem.Allocator, w: []const f32, in: usize, out: usize, sign_in: []const f32, sign_out: []const f32, mode: OutScales, hdiag: ?[]const f32, given: ?[]const f32) !Regularized {
+    return regularizeScaledWithSuh(allocator, w, in, out, sign_in, sign_out, mode, hdiag, given, null);
+}
+
+/// Like `regularizeScaled`, except when `fixed_suh` is provided, uses that exact input preconditioner `suh`
+/// so two matrices sharing the same input Hessian (e.g. MoE gate_proj and up_proj) share one rotated Hessian & Cholesky factor.
+pub fn regularizeScaledWithSuh(allocator: std.mem.Allocator, w: []const f32, in: usize, out: usize, sign_in: []const f32, sign_out: []const f32, mode: OutScales, hdiag: ?[]const f32, given: ?[]const f32, fixed_suh: ?[]const f32) !Regularized {
     try admitGeometry(in, out);
     if (w.len != in * out or sign_in.len != in or sign_out.len != out) return error.ShapeMismatch;
     if (given) |g| if (g.len != out) return error.ShapeMismatch;
     if (hdiag) |d| if (d.len != in) return error.ShapeMismatch;
+    if (fixed_suh) |fs| if (fs.len != in) return error.ShapeMismatch;
     const weight = try allocator.dupe(f32, w);
     errdefer allocator.free(weight);
     const suh = try allocator.alloc(f32, in);
@@ -399,17 +406,21 @@ pub fn regularizeScaled(allocator: std.mem.Allocator, w: []const f32, in: usize,
     };
     hadamardCols(f32, weight, in, out);
 
-    for (0..in) |r| {
-        var total: f32 = 0;
-        var c0: usize = 0;
-        while (c0 < out) : (c0 += rms_block) {
-            var block: f32 = 0;
-            for (c0..@min(c0 + rms_block, out)) |c| block += weight[r * out + c] * weight[r * out + c];
-            total += block;
+    if (fixed_suh) |fs| {
+        @memcpy(suh, fs);
+    } else {
+        for (0..in) |r| {
+            var total: f32 = 0;
+            var c0: usize = 0;
+            while (c0 < out) : (c0 += rms_block) {
+                var block: f32 = 0;
+                for (c0..@min(c0 + rms_block, out)) |c| block += weight[r * out + c] * weight[r * out + c];
+                total += block;
+            }
+            var in_scale = blockRms(total, out);
+            if (@abs(in_scale) < 1e-30) in_scale = 0.1;
+            suh[r] = sign_in[r] * in_scale / -codebook_scale + 1e-10;
         }
-        var in_scale = blockRms(total, out);
-        if (@abs(in_scale) < 1e-30) in_scale = 0.1;
-        suh[r] = sign_in[r] * in_scale / -codebook_scale + 1e-10;
     }
     for (0..in) |r| {
         const row = weight[r * out ..][0..out];
@@ -422,6 +433,30 @@ pub fn regularizeScaled(allocator: std.mem.Allocator, w: []const f32, in: usize,
     }
     hadamardRows(f32, weight, in, out);
     return .{ .inner = weight, .suh = suh, .svh = svh };
+}
+
+/// The public input Hessian in the inner basis: H_L diag(suh) H diag(suh) H_L, in float32 (half the memory/bandwidth for GPU f32 Cholesky).
+pub fn rotatedHessianF32(allocator: std.mem.Allocator, h: []const f32, suh: []const f32) ![]f32 {
+    const n = suh.len;
+    try admitGeometry(n, n);
+    if (h.len != n * n) return error.ShapeMismatch;
+    const out = try allocator.alloc(f32, n * n);
+    errdefer allocator.free(out);
+    for (0..n) |i| {
+        const si: @Vector(8, f32) = @splat(suh[i]);
+        const src = h[i * n ..][0..n];
+        const dst = out[i * n ..][0..n];
+        var j: usize = 0;
+        while (j + 8 <= n) : (j += 8) {
+            const x: @Vector(8, f32) = src[j..][0..8].*;
+            const sj: @Vector(8, f32) = suh[j..][0..8].*;
+            dst[j..][0..8].* = x * si * sj;
+        }
+        while (j < n) : (j += 1) dst[j] = src[j] * suh[i] * suh[j];
+    }
+    hadamardRows(f32, out, n, n);
+    hadamardCols(f32, out, n, n);
+    return out;
 }
 
 /// The public input Hessian in the inner basis: H_L diag(suh) H diag(suh) H_L, in float64.

@@ -986,6 +986,11 @@ fn addMlxLib(b: *std.Build, module: *std.Build.Module) void {
     module.addIncludePath(b.path("lib/mlx/include"));
     module.addLibraryPath(b.path("lib/mlx/lib"));
     module.linkSystemLibrary("mlxc", .{ .use_pkg_config = .no });
+    if (module.resolved_target) |rt| {
+        if (rt.result.os.tag == .macos) module.linkFramework("Accelerate", .{});
+    } else {
+        module.linkFramework("Accelerate", .{});
+    }
     module.addRPath(.{ .cwd_relative = "@loader_path/../../lib/mlx/lib" });
     module.addRPath(.{ .cwd_relative = "@loader_path/../../../lib/mlx/lib" });
 }
