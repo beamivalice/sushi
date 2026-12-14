@@ -614,14 +614,14 @@ pub const ATTN_QSA256_TILED_KERNEL_SOURCE =
     \\  const int nb_step = metal::min(SB, U_t - u0);
     \\  const int rows_k = nb_step * RATIO;
     \\
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  if (u0 > 0) threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\  for (int i = tix; i < BK * (BD / 8); i += NT) {
     \\    const int r = i >> 5;
     \\    const int c8 = i & 31;
     \\    uint4 w = uint4(0);
     \\    if (r < rows_k) {
-    \\      const int bi = r / RATIO;
-    \\      const int in_blk = r - bi * RATIO;
+    \\      const int bi = (RATIO == 4) ? (r >> 2) : (r / RATIO);
+    \\      const int in_blk = (RATIO == 4) ? (r & 3) : (r - bi * RATIO);
     \\      const int pos = ublk[u0 + bi] * RATIO + in_blk;
     \\      if ((uint)pos < (uint)kL) {
     \\#ifdef QSA_SLAB
@@ -683,10 +683,12 @@ pub const ATTN_QSA256_TILED_KERNEL_SOURCE =
     \\    for (int kt = 0; kt < KT; ++kt) {
     \\      const int col0 = kt * 8 + sn;
     \\      const int col1 = col0 + 1;
-    \\      const int bi0 = col0 / RATIO;
-    \\      const int bi1 = col1 / RATIO;
-    \\      const bool ok0 = (col0 < rows_k) && (bi0 < nb_step) && ((umask[u0 + bi0] & q_bit) != 0) && ((ublk[u0 + bi0] * RATIO + (col0 - bi0 * RATIO)) <= q_pos);
-    \\      const bool ok1 = (col1 < rows_k) && (bi1 < nb_step) && ((umask[u0 + bi1] & q_bit) != 0) && ((ublk[u0 + bi1] * RATIO + (col1 - bi1 * RATIO)) <= q_pos);
+    \\      const int bi0 = (RATIO == 4) ? (col0 >> 2) : (col0 / RATIO);
+    \\      const int bi1 = (RATIO == 4) ? (col1 >> 2) : (col1 / RATIO);
+    \\      const int ib0 = (RATIO == 4) ? (col0 & 3) : (col0 - bi0 * RATIO);
+    \\      const int ib1 = (RATIO == 4) ? (col1 & 3) : (col1 - bi1 * RATIO);
+    \\      const bool ok0 = (col0 < rows_k) && (bi0 < nb_step) && ((umask[u0 + bi0] & q_bit) != 0) && ((ublk[u0 + bi0] * RATIO + ib0) <= q_pos);
+    \\      const bool ok1 = (col1 < rows_k) && (bi1 < nb_step) && ((umask[u0 + bi1] & q_bit) != 0) && ((ublk[u0 + bi1] * RATIO + ib1) <= q_pos);
     \\      Sfrag[kt] = float2(ok0 ? (Sfrag[kt].x * scale_log2e) : -INFINITY, ok1 ? (Sfrag[kt].y * scale_log2e) : -INFINITY);
     \\    }
     \\  } else if (kt_active != 0u) {
@@ -711,10 +713,12 @@ pub const ATTN_QSA256_TILED_KERNEL_SOURCE =
     \\      }
     \\      const int col0 = kt * 8 + sn;
     \\      const int col1 = col0 + 1;
-    \\      const int bi0 = col0 / RATIO;
-    \\      const int bi1 = col1 / RATIO;
-    \\      const bool ok0 = (col0 < rows_k) && (bi0 < nb_step) && ((umask[u0 + bi0] & q_bit) != 0) && ((ublk[u0 + bi0] * RATIO + (col0 - bi0 * RATIO)) <= q_pos);
-    \\      const bool ok1 = (col1 < rows_k) && (bi1 < nb_step) && ((umask[u0 + bi1] & q_bit) != 0) && ((ublk[u0 + bi1] * RATIO + (col1 - bi1 * RATIO)) <= q_pos);
+    \\      const int bi0 = (RATIO == 4) ? (col0 >> 2) : (col0 / RATIO);
+    \\      const int bi1 = (RATIO == 4) ? (col1 >> 2) : (col1 / RATIO);
+    \\      const int ib0 = (RATIO == 4) ? (col0 & 3) : (col0 - bi0 * RATIO);
+    \\      const int ib1 = (RATIO == 4) ? (col1 & 3) : (col1 - bi1 * RATIO);
+    \\      const bool ok0 = (col0 < rows_k) && (bi0 < nb_step) && ((umask[u0 + bi0] & q_bit) != 0) && ((ublk[u0 + bi0] * RATIO + ib0) <= q_pos);
+    \\      const bool ok1 = (col1 < rows_k) && (bi1 < nb_step) && ((umask[u0 + bi1] & q_bit) != 0) && ((ublk[u0 + bi1] * RATIO + ib1) <= q_pos);
     \\      Sfrag[kt] = float2(ok0 ? (Sfrag[kt].x * scale_log2e) : -INFINITY, ok1 ? (Sfrag[kt].y * scale_log2e) : -INFINITY);
     \\    }
     \\  }
@@ -725,8 +729,8 @@ pub const ATTN_QSA256_TILED_KERNEL_SOURCE =
     \\    const int c8 = i & 31;
     \\    uint4 w = uint4(0);
     \\    if (r < rows_k) {
-    \\      const int bi = r / RATIO;
-    \\      const int in_blk = r - bi * RATIO;
+    \\      const int bi = (RATIO == 4) ? (r >> 2) : (r / RATIO);
+    \\      const int in_blk = (RATIO == 4) ? (r & 3) : (r - bi * RATIO);
     \\      const int pos = ublk[u0 + bi] * RATIO + in_blk;
     \\      if ((uint)pos < (uint)kL) {
     \\#ifdef QSA_SLAB
@@ -1271,16 +1275,29 @@ fn getQsaNaxKernel() !mlx.mlx_fast_metal_kernel {
 pub const QSA_PACKED_HEADER = "#define QSA_PACKED 1\n" ++ KV_UNPACK_HEADER ++
     \\template <typename T>
     \\inline uint4 sushi_qsa_unpack8(const device uint32_t* wq, const device T* sc, const device T* bi, int c8, int bits, int gs) {
-    \\  const int g = (c8 * 8) / gs;
-    \\  uint4 out = uint4(0);
+    \\  const int g = (gs == 64) ? (c8 >> 3) : ((c8 * 8) / gs);
     \\  const float sj = float(sc[g]);
     \\  const float bj = float(bi[g]);
+    \\  if (bits == 8) {
+    \\    const uint2 w = *((const device uint2*)(wq + c8 * 2));
+    \\    const vec<T, 2> p0(T(float((w.x) & 0xFFu) * sj + bj), T(float((w.x >> 8) & 0xFFu) * sj + bj));
+    \\    const vec<T, 2> p1(T(float((w.x >> 16) & 0xFFu) * sj + bj), T(float((w.x >> 24) & 0xFFu) * sj + bj));
+    \\    const vec<T, 2> p2(T(float((w.y) & 0xFFu) * sj + bj), T(float((w.y >> 8) & 0xFFu) * sj + bj));
+    \\    const vec<T, 2> p3(T(float((w.y >> 16) & 0xFFu) * sj + bj), T(float((w.y >> 24) & 0xFFu) * sj + bj));
+    \\    return uint4(as_type<uint>(p0), as_type<uint>(p1), as_type<uint>(p2), as_type<uint>(p3));
+    \\  } else if (bits == 4) {
+    \\    const uint w = wq[c8];
+    \\    const vec<T, 2> p0(T(float((w) & 0xFu) * sj + bj), T(float((w >> 4) & 0xFu) * sj + bj));
+    \\    const vec<T, 2> p1(T(float((w >> 8) & 0xFu) * sj + bj), T(float((w >> 12) & 0xFu) * sj + bj));
+    \\    const vec<T, 2> p2(T(float((w >> 16) & 0xFu) * sj + bj), T(float((w >> 20) & 0xFu) * sj + bj));
+    \\    const vec<T, 2> p3(T(float((w >> 24) & 0xFu) * sj + bj), T(float((w >> 28) & 0xFu) * sj + bj));
+    \\    return uint4(as_type<uint>(p0), as_type<uint>(p1), as_type<uint>(p2), as_type<uint>(p3));
+    \\  }
+    \\  uint4 out = uint4(0);
     \\  thread T* ev = (thread T*)&out;
     \\  if (bits == 2)      sushi_kv_unpack8<T, 2>(wq, c8, sj, bj, ev);
     \\  else if (bits == 3) sushi_kv_unpack8<T, 3>(wq, c8, sj, bj, ev);
-    \\  else if (bits == 4) sushi_kv_unpack8<T, 4>(wq, c8, sj, bj, ev);
     \\  else if (bits == 6) sushi_kv_unpack8<T, 6>(wq, c8, sj, bj, ev);
-    \\  else if (bits == 8) sushi_kv_unpack8<T, 8>(wq, c8, sj, bj, ev);
     \\  return out;
     \\}
     \\
