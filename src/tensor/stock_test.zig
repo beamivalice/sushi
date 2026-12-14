@@ -1128,6 +1128,7 @@ test "stock metallib: shared SIMD FC specs resolve valid parameters, reject OOB,
         try checkQsplitTgMem(dev, l, &res, 16384);
 
         const qsplit_slots_ins = comptime blk: {
+            @setEvalBranchQuota(12000);
             var ins: [28]catalog.RuntimeInput = undefined;
             ins[0..3].* = .{
                 .{ .name = "q", .dtype = .bfloat16 },
@@ -9800,4 +9801,63 @@ test "stock: StockKey packed u64 bijection has zero collisions across all kinds 
     try testing.expectEqual(fake_pipe, stock.lookupFast(test_key).?);
     stock.forget("__nonexistent_forget_test_key__");
     try testing.expectEqual(@as(?metal.Pipeline, null), stock.lookupFast(test_key));
+}
+
+test "stock packed take and concat preserve bits across alignment changes after seal" {
+    try @import("../mlx.zig").requireGpu();
+    const idx = try core.fromHost(std.mem.sliceAsBytes(&[_]i32{ -1, 0 }), .int32, &.{2});
+    defer core.release(idx);
+    const previous_profile = core.kernel_prof_hook;
+    core.kernel_prof_hook = true;
+    defer core.kernel_prof_hook = previous_profile;
+    try core.sync();
+    defer core.resetKernelProfile();
+    const was_sealed = core.sealed;
+    defer core.sealed = was_sealed;
+    inline for (.{ u16, u32 }, .{ Dtype.bfloat16, Dtype.float32 }) |T, dtype| {
+        core.sealed = false;
+        var data: [17]T = undefined;
+        for (&data, 0..) |*v, i| v.* = std.math.maxInt(T) - @as(T, @intCast(i));
+        const base = try core.fromHost(std.mem.sliceAsBytes(&data), dtype, &.{17});
+        defer core.release(base);
+        const empty = try ops.slice(idx, &.{0}, &.{0}, &.{1});
+        defer core.release(empty);
+        const zero = try ops.take(base, empty, 0);
+        defer core.release(zero);
+        const joined_zero = try ops.concatenate(&.{ zero, zero }, 0);
+        defer core.release(joined_zero);
+        try testing.expectEqual(0, joined_zero.size());
+        const late = core.pipelines_late;
+        core.sealed = true;
+        for ([_]c_int{ 1, 0 }) |off| {
+            const flat = try ops.slice(base, &.{off}, &.{off + 16}, &.{1});
+            defer core.release(flat);
+            const table = try ops.reshape(flat, &.{ 2, 2, 4 });
+            defer core.release(table);
+            core.resetKernelProfile();
+            const picked = try ops.take(table, idx, 1);
+            defer core.release(picked);
+            const joined = try ops.concatenate(&.{ table, picked }, 2);
+            defer core.release(joined);
+            const got = try core.hostBytes(joined);
+            const take_name = if (off == 0) "sushi_ops_take_w8" else if (T == u16) "sushi_ops_take_w2" else "sushi_ops_take_w4";
+            const concat_name = if (off == 0 and T == u16) "sushi_ops_concat2_w8" else if (T == u16) "sushi_ops_concat2_w2" else "sushi_ops_concat2_w4";
+            var saw_take = false;
+            var saw_concat = false;
+            for (core.kernelProfile()) |k| {
+                saw_take = saw_take or std.mem.indexOf(u8, k.name, take_name) != null;
+                saw_concat = saw_concat or std.mem.indexOf(u8, k.name, concat_name) != null;
+            }
+            try testing.expect(saw_take and saw_concat);
+            for (0..4) |row| {
+                const start: usize = @intCast(off);
+                const a = start + row * 4;
+                const b = start + (row ^ 1) * 4;
+                const pos = row * 8 * @sizeOf(T);
+                try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(data[a..][0..4]), got[pos..][0 .. 4 * @sizeOf(T)]);
+                try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(data[b..][0..4]), got[pos + 4 * @sizeOf(T) ..][0 .. 4 * @sizeOf(T)]);
+            }
+        }
+        try testing.expectEqual(late, core.pipelines_late);
+    }
 }
