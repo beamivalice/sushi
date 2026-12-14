@@ -1272,7 +1272,7 @@ fn sparseSlot(self: *const Trunk, ctx: *const ForwardCtx, fa: *const FullAttnWei
 /// Cheap pre-filter for `qwen4AttnProjectedBatch`: reports whether a single slot with `seq_len`
 /// can join an equal-width `qsa256_qsplit_slots` sub-batch without touching any GPU state.
 pub fn qwen4AttnSlotBatchEligible(self: *const Trunk, ctx: *const ForwardCtx, fa: *const FullAttnWeights, seq_len: c_int) bool {
-    if (self.arch_state.qwen4.kv_offload != null) return false;
+    if (self.arch_state.qwen4.kv_offload != null and sparseSlot(self, ctx, fa)) return false;
     if (!mlx.streamIsGpu(self.s) or self.arch_state.qwen4.model == null) return false;
     const cfg = &self.config;
     if (cfg.head_dim != 256) return false;
@@ -1317,7 +1317,6 @@ pub fn qwen4AttnProjectedBatch(
     const n = inputs.len;
     if (n < 2 or n > ATTN_PROJECTED_BATCH_MAX) return false;
     if (ctxs.len != n or entries.len != n or generations.len != n or widths.len != n or offsets.len != n or out_flat.len != n) return false;
-    if (self.arch_state.qwen4.kv_offload != null) return false;
     if (!mlx.streamIsGpu(self.s) or self.arch_state.qwen4.model == null) return false;
     const cfg = &self.config;
     const hd: c_int = @intCast(cfg.head_dim);
@@ -1337,6 +1336,28 @@ pub fn qwen4AttnProjectedBatch(
         if (w != seq_len or off < 0 or off + seq_len > proj_len) return false;
         if (!qwen4AttnSlotBatchEligible(self, ctx, fa, w) or !qwen4AttnSlotsCompatible(self, ctxs[0], ctx)) return false;
         if (sparseSlot(self, ctx, fa) != sparse) return false;
+    }
+
+    const offload_rt: ?*OffloadRt = if (fa.idx_qk_w.ctx != null and !qwen4Standin().attn_qsa and hd == 256 and mlx.engine.isStream(self.s))
+        self.arch_state.qwen4.kv_offload
+    else
+        null;
+    if (offload_rt != null and sparse) return false;
+    var offload_binds: [ATTN_PROJECTED_BATCH_MAX]?OffloadBind = @splat(null);
+    if (offload_rt) |rt| {
+        for (ctxs, entries, 0..) |ctx, entry, i| {
+            if (!needsOffload(entry)) continue;
+            const bind = (try qwen4OffloadBindSlot(self, rt, ctx.cache, entry, layer)) orelse return false;
+            if (rt.layerState(bind.req_slot, bind.layer_ord).dense_retired) return false;
+            offload_binds[i] = bind;
+        }
+        if (!api.core_mod.dryOn()) {
+            for (ctxs, 0..) |ctx, i| {
+                if (offload_binds[i]) |bind| {
+                    try qwen4OffloadMigrateDenseToSlab(self.s, rt, bind, ctx.cache, layer);
+                }
+            }
+        }
     }
 
     const prev_gen = self.fwd_gen;
@@ -1456,6 +1477,21 @@ pub fn qwen4AttnProjectedBatch(
             if (use_yarn) try yarnScaleQK(self, &qr, &k_rope);
             q_ropes[i] = qr;
         }
+        if (offload_rt) |rt| if (offload_binds[i]) |bind| {
+            const pos0_i: usize = if (api.core_mod.dryOn()) ctx.cache.seqLen(layer) else rt.layerState(bind.req_slot, bind.layer_ord).pos;
+            if (seq_len <= 16) {
+                const prep = try rt.prepareTailBlocks(bind.req_slot, bind.layer_ord, pos0_i, @intCast(seq_len), self.s);
+                try qwen4OffloadAppendPrepared(self.s, rt, bind.req_slot, bind.layer_ord, &prep, k_rope, v_t, pos0_i);
+                if (rt.isDirectLutActive()) {
+                    rt.commitAppend(bind.req_slot, bind.layer_ord, pos0_i, @intCast(seq_len), 0);
+                } else {
+                    const append_seq = try rt.signalAppendFence();
+                    rt.commitAppendFenced(bind.req_slot, bind.layer_ord, pos0_i, @intCast(seq_len), append_seq);
+                }
+            } else {
+                try qwen4OffloadAppendChunked(self.s, rt, bind.req_slot, bind.layer_ord, k_rope, v_t, pos0_i, @intCast(seq_len), 0);
+            }
+        };
         kv_views[i] = try ctx.cache.updatePacked(layer, k_rope, v_t, self.s, 0);
         kv_inited = i + 1;
     }
@@ -1634,11 +1670,13 @@ pub fn qwen4AttnProjectedSubBatched(
             out_flat[k] = .{ .ctx = null };
         }
     };
-    if (n >= 2 and self.arch_state.qwen4.kv_offload == null) {
+    if (n >= 2) {
+        const offload_active = self.arch_state.qwen4.kv_offload != null;
         const max_slots = ATTN_PROJECTED_BATCH_MAX;
         var eligible: [MAX_BATCH_ROWS]bool = @splat(false);
         for (ctxs, widths[0..n], 0..) |ctx, wi, i| {
-            eligible[i] = qwen4AttnSlotBatchEligible(self, ctx, fa, wi);
+            eligible[i] = qwen4AttnSlotBatchEligible(self, ctx, fa, wi) and
+                (!offload_active or !sparseSlot(self, ctx, fa));
         }
         for (0..n) |i| {
             if (done[i] or !eligible[i]) continue;

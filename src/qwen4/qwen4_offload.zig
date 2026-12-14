@@ -435,6 +435,8 @@ pub const Runtime = struct {
     pending_mtp_pairs: [max_slots_cap * 2]struct { trunk_key: usize = 0, mtp_key: usize = 0 } = @splat(.{}),
     pending_mtp_next: usize = 0,
     bound_mask: [max_slots_cap]u64 = @splat(0),
+    /// First-teardown live SLRU census captured before `releaseLayer` truncates layers `0..L-2`.
+    slot_teardown_census: [max_slots_cap]?kv_offload.pool.Census = @splat(null),
     last_trunk_slot: ?u8 = null,
     next_req_gen: u32 = 1,
     mtp_layer_ord: ?u8 = null,
@@ -1130,7 +1132,10 @@ pub const Runtime = struct {
         if (req_slot >= self.max_slots) return error.InvalidSlot;
         try self.flushEpoch(api.stream());
         // Capture live SLRU tier census BEFORE releasing tails / invalidating the request slot!
-        const live_census = self.manager.pool.census();
+        // When `releaseLayer` tears down layers sequentially, prefer the pre-teardown snapshot
+        // taken before layer 0..L-2 were truncated so telemetry reflects full multi-layer occupancy.
+        const live_census = self.slot_teardown_census[req_slot] orelse self.manager.pool.census();
+        self.slot_teardown_census[req_slot] = null;
         self.freeSlotPendingBoundaries(req_slot);
         // Release or seal any live Direct LUT pages & tails before ending request.
         for (0..self.offloaded_layers) |l| {
@@ -1161,6 +1166,7 @@ pub const Runtime = struct {
         self.slot_keys[req_slot] = 0;
         self.mtp_keys[req_slot] = 0;
         self.bound_mask[req_slot] = 0;
+        self.slot_teardown_census[req_slot] = null;
         self.last_decode_layer[req_slot] = std.math.maxInt(u8);
         if (self.last_trunk_slot == req_slot) self.last_trunk_slot = null;
         if (self.allow_direct_lut and !self.direct_lut_active.load(.acquire) and self.manager.pool.occupiedCount() == 0) {
@@ -1304,6 +1310,9 @@ pub const Runtime = struct {
         if (req_slot >= self.max_slots or layer_ord >= self.offloaded_layers) return;
         if (!self.slot_active[req_slot]) return;
         self.flushEpoch(api.stream()) catch {};
+        if (self.slot_teardown_census[req_slot] == null and self.bound_mask[req_slot] != 0) {
+            self.slot_teardown_census[req_slot] = self.manager.pool.census();
+        }
         const pb = &self.pending_boundaries[req_slot][layer_ord];
         if (pb.bytes) |b| self.gpa.free(b);
         pb.* = .{};
