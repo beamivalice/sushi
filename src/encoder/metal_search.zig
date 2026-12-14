@@ -4267,3 +4267,76 @@ test "metal_search: PAIR1 fp16 inner loop scaled-tile (4x and 8x) MSE measuremen
         }
     }
 }
+
+test "metal_search: factor_owner dedup shares Cholesky factors cleanly on exact suh match and SUSHI_ENCODER_SHARE_GATE_UP_SUH" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    const in: usize = 128;
+    const out: usize = 128;
+    var prng = std.Random.DefaultPrng.init(0x1054_DED0);
+    const r = prng.random();
+
+    const w0 = try t.allocator.alloc(f32, in * out);
+    defer t.allocator.free(w0);
+    const w1 = try t.allocator.alloc(f32, in * out);
+    defer t.allocator.free(w1);
+    const h = try t.allocator.alloc(f32, in * in);
+    defer t.allocator.free(h);
+    const sign_in0 = try t.allocator.alloc(f32, in);
+    defer t.allocator.free(sign_in0);
+    const sign_in1 = try t.allocator.alloc(f32, in);
+    defer t.allocator.free(sign_in1);
+    const sign_out = try t.allocator.alloc(f32, out);
+    defer t.allocator.free(sign_out);
+    for (w0) |*v| v.* = r.floatNorm(f32) * 0.3;
+    for (w1) |*v| v.* = r.floatNorm(f32) * 0.3;
+    for (sign_in0) |*v| v.* = if (r.boolean()) 1.0 else -1.0;
+    for (sign_in1) |*v| v.* = if (r.boolean()) 1.0 else -1.0;
+    for (sign_out) |*v| v.* = if (r.boolean()) 1.0 else -1.0;
+    @memset(h, 0);
+    for (0..in) |i| h[i * in + i] = 1.0 + @as(f32, @floatFromInt(i % 5)) * 0.25;
+
+    const rate = format.Rate{ .n = 32 };
+    const dec = format.Decode{ .codebook = .mcg, .window = .w12 };
+
+    // 1. Default mode: identical (h.ptr, w, sign_in) deduplicates factor_owner[1] == 0.
+    {
+        share_gate_up_suh_override = false;
+        defer share_gate_up_suh_override = null;
+        const job = TensorJob{ .w = w0, .h = h, .sign_in = sign_in0, .sign_out = sign_out, .out_scales = null };
+        var prep = try prepareBatch(t.allocator, null, &.{ job, job }, in, out, .auto, .f32);
+        defer prep.deinit();
+        try t.expectEqual(@as(usize, 0), prep.factor_owner[0]);
+        try t.expectEqual(@as(usize, 0), prep.factor_owner[1]);
+        try t.expect(prep.damped[0].len == in * in);
+        try t.expectEqual(@as(usize, 0), prep.damped[1].len);
+        var res: [2]quantize.Quantized = undefined;
+        try finishBatch(t.allocator, s, null, &prep, rate, dec, encode.default_pin_pass, null, &res, null);
+        defer for (&res) |*q| q.deinit(t.allocator);
+        try t.expect(prep.l[0].len == in * in);
+        try t.expectEqual(@as(usize, 0), prep.l[1].len);
+        try t.expectEqualSlices(u16, res[0].packed_out, res[1].packed_out);
+    }
+
+    // 2. Shared gate/up suh mode: distinct w and sign_in sharing h.ptr deduplicates factor_owner[1] == 0,
+    // shares pre-scale suh, and retains independent global scales gs.
+    {
+        share_gate_up_suh_override = true;
+        defer share_gate_up_suh_override = null;
+        const j0 = TensorJob{ .w = w0, .h = h, .sign_in = sign_in0, .sign_out = sign_out, .out_scales = null };
+        const j1 = TensorJob{ .w = w1, .h = h, .sign_in = sign_in1, .sign_out = sign_out, .out_scales = null };
+        var prep = try prepareBatch(t.allocator, null, &.{ j0, j1 }, in, out, .auto, .f32);
+        defer prep.deinit();
+        try t.expectEqual(@as(usize, 0), prep.factor_owner[0]);
+        try t.expectEqual(@as(usize, 0), prep.factor_owner[1]);
+        try t.expectEqualSlices(f32, prep.reg[0].suh, prep.reg[1].suh);
+        try t.expectEqual(@as(usize, 0), prep.damped[1].len);
+        var res: [2]quantize.Quantized = undefined;
+        try finishBatch(t.allocator, s, null, &prep, rate, dec, encode.default_pin_pass, null, &res, null);
+        defer for (&res) |*q| q.deinit(t.allocator);
+        try t.expect(prep.l[0].len == in * in);
+        try t.expectEqual(@as(usize, 0), prep.l[1].len);
+        try t.expect(!std.mem.eql(u16, res[0].packed_out, res[1].packed_out));
+    }
+}

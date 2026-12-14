@@ -935,10 +935,8 @@ fn convertStages(a: std.mem.Allocator, io: std.Io, s: mlx.mlx_stream, opts: *con
         if (!exists(io, out, try stageExpertsFile(&eb, @intCast(si))) or !exists(io, out, try stageTrunkFile(&tb, @intCast(si)))) all_done = false;
     }
     if (all_done) return;
-    // Normalize MLX_ENABLE_TF32=0 before DSpark calibration runs any MLX forward pass so --resume never hits EncoderTf32AlreadyRead.
-    if (!@import("builtin").is_test and std.c.getenv("SUSHI_ENCODER_ALLOW_TF32") == null) {
-        try hessians.ensureTf32Env();
-    }
+    // Enforce MLX_ENABLE_TF32=0 (and probe MLX precision) before DSpark calibration runs any MLX forward pass.
+    try hessians.enforceTf32Off();
     {
         var dd = try std.Io.Dir.cwd().openDir(io, dspark_dir, .{});
         defer dd.close(io);
