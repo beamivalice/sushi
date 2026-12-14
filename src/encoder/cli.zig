@@ -1159,7 +1159,7 @@ fn unhonoredFlag(opts: Options, arch: source.Arch) ?[]const u8 {
         .{ .name = "--target", .given = opts.target != null },
         .{ .name = "--trunk-bits", .given = opts.trunk_bits != null },
         .{ .name = "--trunk-group", .given = opts.trunk_group != null },
-        .{ .name = "--factor-precision", .given = opts.factor_precision != .f64 },
+        .{ .name = "--factor-precision", .given = opts.factor_precision != .f64 and arch != .deepseek_v41 },
         .{ .name = "--trunk", .given = opts.trunk != .gptq and !(opts.trunk == .stq and opts.trunk_k_given) },
     };
     if (own_writer) for (flags) |f| if (f.given) return driverFlagRefusal(f.name);
@@ -1488,6 +1488,7 @@ fn convertDsv41(allocator: std.mem.Allocator, io: std.Io, opts: Options, model_a
         .rate = .{ .n = opts.experts_n },
         .plan = plan,
         .pin_pass = opts.pin_pass,
+        .factor_precision = opts.factor_precision,
         .batch = opts.batch,
         .resuming = opts.resuming,
         .version = version,
@@ -1920,7 +1921,11 @@ test "convert cli: a flag only the generic driver reads is refused on the Hy4-Fl
     for ([_]source.Arch{ .hy_v4_flash, .deepseek_v41, .step5_vl }) |arch| for (setters) |apply| {
         var o: Options = .{};
         apply(&o);
-        try t.expect(std.mem.startsWith(u8, archRefusal(o, arch) orelse return error.TestUnexpectedResult, "FlagUnsupported"));
+        if (arch == .deepseek_v41 and apply == set.precision) {
+            try t.expect(archRefusal(o, arch) == null);
+        } else {
+            try t.expect(std.mem.startsWith(u8, archRefusal(o, arch) orelse return error.TestUnexpectedResult, "FlagUnsupported"));
+        }
     };
     // The generic driver reads them on a Qwen source.
     for (setters) |apply| {

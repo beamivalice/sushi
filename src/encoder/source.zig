@@ -312,6 +312,37 @@ pub fn publicFromMxfp4(weight: []const u8, scale: []const u8, out_rows: usize, i
     if (@reduce(.Or, bad) != 0) return error.NonFiniteSourceWeight;
 }
 
+/// Direct cache-tiled MXFP4 -> BF16 public `[in_cols, out_rows]` (bit-exact for e2m1 + e8m0, 2x less RAM traffic).
+pub fn publicFromMxfp4Bf16(weight: []const u8, scale: []const u8, out_rows: usize, in_cols: usize, out_bf16: []u16) !void {
+    if (out_rows == 0 or in_cols == 0) return error.EmptyTensor;
+    if (in_cols % 32 != 0) return error.GeometryUnsupported;
+    const half_cols = in_cols / 2;
+    const scale_cols = in_cols / 32;
+    if (weight.len != out_rows * half_cols or scale.len != out_rows * scale_cols or out_bf16.len != in_cols * out_rows) {
+        return error.ShapeMismatch;
+    }
+    var bad: @Vector(8, u1) = @splat(0);
+    var buf: [32][32]u16 = undefined;
+    var r0: usize = 0;
+    while (r0 < out_rows) : (r0 += 32) {
+        const nr = @min(32, out_rows - r0);
+        for (0..scale_cols) |sb| {
+            for (0..nr) |dr| {
+                const r = r0 + dr;
+                const sc = try e8m0Value(scale[r * scale_cols + sb]);
+                var tmp: [32]f32 = undefined;
+                decodeMxfp4Block32(weight[r * half_cols + sb * 16 ..][0..16], sc, &tmp, &bad);
+                for (0..32) |dc| buf[dc][dr] = @truncate(@as(u32, @bitCast(tmp[dc])) >> 16);
+            }
+            const c_base = sb * 32;
+            for (0..32) |dc| {
+                @memcpy(out_bf16[(c_base + dc) * out_rows + r0 ..][0..nr], buf[dc][0..nr]);
+            }
+        }
+    }
+    if (@reduce(.Or, bad) != 0) return error.NonFiniteSourceWeight;
+}
+
 pub fn quantizeAffineBf16(
     allocator: std.mem.Allocator,
     raw_bf16: []const u16,
@@ -681,6 +712,43 @@ pub const SafetensorsSource = struct {
                 try self.readMxfp4Public(allocator, wkey, "I8", skey, "F8_E8M0", out_dim, in_dim, dst_public);
             },
         }
+    }
+
+    /// Direct MXFP4 -> BF16 public `[in_dim, out_dim]` for DeepSeek-V4.1 experts (skips f32 intermediate).
+    pub fn readExpertPublicBf16(
+        self: *const SafetensorsSource,
+        allocator: std.mem.Allocator,
+        layer: u32,
+        mtp: bool,
+        role: ProjRole,
+        expert: usize,
+        in_dim: usize,
+        out_dim: usize,
+        dst_bf16: []u16,
+    ) !void {
+        if (dst_bf16.len != in_dim * out_dim) return error.ShapeMismatch;
+        var key_buf: [192]u8 = undefined;
+        var skey_buf: [192]u8 = undefined;
+        const name = switch (role) {
+            .gate => "w1",
+            .up => "w3",
+            .down => "w2",
+        };
+        const pfx = if (mtp) "mtp" else "layers";
+        const wkey = try std.fmt.bufPrint(&key_buf, "{s}.{d}.ffn.experts.{d}.{s}.weight", .{ pfx, layer, expert, name });
+        const skey = try std.fmt.bufPrint(&skey_buf, "{s}.{d}.ffn.experts.{d}.{s}.scale", .{ pfx, layer, expert, name });
+        const wloc = self.tensors.get(wkey) orelse return error.MissingTensor;
+        const sloc = self.tensors.get(skey) orelse return error.MissingTensor;
+        if (!std.mem.eql(u8, wloc.dtype, "I8") or !std.mem.eql(u8, sloc.dtype, "F8_E8M0")) return error.UnknownDtype;
+        if (wloc.shape.len != 2 or sloc.shape.len != 2) return error.BadShape;
+        if (wloc.shape[0] != out_dim or wloc.shape[1] != in_dim / 2 or sloc.shape[0] != out_dim or sloc.shape[1] != in_dim / 32) return error.BadShape;
+        const w_bytes = try allocator.alloc(u8, out_dim * (in_dim / 2));
+        defer allocator.free(w_bytes);
+        const s_bytes = try allocator.alloc(u8, out_dim * (in_dim / 32));
+        defer allocator.free(s_bytes);
+        try self.readRange(wloc, 0, w_bytes);
+        try self.readRange(sloc, 0, s_bytes);
+        try publicFromMxfp4Bf16(w_bytes, s_bytes, out_dim, in_dim, dst_bf16);
     }
 
     /// A dense linear `<base>.weight` `[out, in]` as the public `[in, out]` f32: BF16, or F8_E4M3 codes with one

@@ -75,6 +75,8 @@ pub const RowsHessians = struct {
     arch: source.Arch = .qwen4_exp,
     limit: f32 = 0,
     post_silu_clamp: bool = false,
+    max_rows: usize = 0,
+    allow_tf32: bool = false,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -89,11 +91,18 @@ pub const RowsHessians = struct {
     ) !RowsHessians {
         const xs = mlx.getShape(x);
         if (xs.len != 2 or xs[1] != geom.hidden or topk == 0 or ids.len != @as(usize, @intCast(xs[0])) * topk) return error.HessianBadShape;
-        if (builtin.is_test) {
-            try ensureTf32Env();
-        } else {
-            try ensureTf32Off();
+        const allow_tf32 = !builtin.is_test and std.c.getenv("SUSHI_ENCODER_ALLOW_TF32") != null;
+        if (!allow_tf32) {
+            if (builtin.is_test) {
+                try ensureTf32Env();
+            } else {
+                try ensureTf32Off();
+            }
         }
+        const max_rows: usize = if (!builtin.is_test) blk: {
+            const raw = std.c.getenv("SUSHI_ENCODER_HESSIAN_MAX_ROWS") orelse break :blk 0;
+            break :blk std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 0;
+        } else 0;
         const starts = try allocator.alloc(usize, geom.experts + 1);
         errdefer allocator.free(starts);
         @memset(starts, 0);
@@ -111,7 +120,7 @@ pub const RowsHessians = struct {
             order[cursor[e]] = @intCast(i / topk);
             cursor[e] += 1;
         }
-        return .{ .allocator = allocator, .s = s, .src = src, .layer = layer, .mtp = mtp, .geom = geom, .x = x, .starts = starts, .order = order };
+        return .{ .allocator = allocator, .s = s, .src = src, .layer = layer, .mtp = mtp, .geom = geom, .x = x, .starts = starts, .order = order, .max_rows = max_rows, .allow_tf32 = allow_tf32 };
     }
 
     pub fn deinit(self: *RowsHessians) void {
@@ -121,22 +130,37 @@ pub const RowsHessians = struct {
 
     pub fn hessianSource(self: *RowsHessians) convert.HessianSource {
         if (self.xf != null) return .{ .ctx = self, .gate_up = gateUp, .down = down, .gate_up_target = gateUpTarget, .down_target = downTarget };
-        return .{ .ctx = self, .gate_up = gateUp, .down = down };
+        return .{ .ctx = self, .gate_up = gateUp, .down = down, .batch_gate_up = batchGateUp, .batch_down = batchDown };
     }
 
     fn routedRows(self: *RowsHessians, expert: usize) !mlx.mlx_array {
         return self.routedRowsOf(self.x, expert);
     }
 
-    fn routedRowsOf(self: *RowsHessians, from: mlx.mlx_array, expert: usize) !mlx.mlx_array {
+    fn routedRowsRaw(self: *RowsHessians, from: mlx.mlx_array, expert: usize) !mlx.mlx_array {
         if (expert >= self.geom.experts) return error.HessianExpertOutOfRange;
         const lo = self.starts[expert];
         const hi = self.starts[expert + 1];
-        const idx = mlx.mlx_array_new_data(self.order[lo..hi].ptr, &[_]c_int{@intCast(hi - lo)}, 1, .int32);
+        const count = hi - lo;
+        var sampled: ?[]i32 = null;
+        defer if (sampled) |buf| self.allocator.free(buf);
+        const slice: []const i32 = if (self.max_rows > 0 and count > self.max_rows) blk: {
+            const buf = try self.allocator.alloc(i32, self.max_rows);
+            for (0..self.max_rows) |k| buf[k] = self.order[lo + (k * count) / self.max_rows];
+            sampled = buf;
+            break :blk buf;
+        } else self.order[lo..hi];
+        const idx = mlx.mlx_array_new_data(slice.ptr, &[_]c_int{@intCast(slice.len)}, 1, .int32);
         defer _ = mlx.mlx_array_free(idx);
         var rows = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(rows);
         try mlx.check(mlx.mlx_take_axis(&rows, from, idx, 0, self.s));
+        return rows;
+    }
+
+    fn routedRowsOf(self: *RowsHessians, from: mlx.mlx_array, expert: usize) !mlx.mlx_array {
+        const rows = try self.routedRowsRaw(from, expert);
+        errdefer _ = mlx.mlx_array_free(rows);
         if (mlx.mlx_array_dtype(rows) == .float32) return rows;
         var wide = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(wide);
@@ -272,16 +296,32 @@ pub const RowsHessians = struct {
         return m;
     }
 
-    fn gram(self: *RowsHessians, a: mlx.mlx_array, out: []f32) !void {
+    fn gramLazy(self: *RowsHessians, a: mlx.mlx_array) !mlx.mlx_array {
         var at = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(at);
         try mlx.check(mlx.mlx_transpose(&at, a, self.s));
         var g = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(g);
+        errdefer _ = mlx.mlx_array_free(g);
         try mlx.check(mlx.mlx_matmul(&g, at, a, self.s));
+        return g;
+    }
+
+    fn gram(self: *RowsHessians, a: mlx.mlx_array, out: []f32) !void {
+        const g = try self.gramLazy(a);
+        defer _ = mlx.mlx_array_free(g);
         try evalWaited(g);
         const data = mlx.mlx_array_data_float32(g) orelse return error.HessianBadShape;
         @memcpy(out, data[0..out.len]);
+    }
+
+    fn copyScaledGram(g: mlx.mlx_array, out: []f32, total_rows: usize, max_rows: usize) !void {
+        const data = mlx.mlx_array_data_float32(g) orelse return error.HessianBadShape;
+        if (max_rows > 0 and total_rows > max_rows) {
+            const scale: f32 = @as(f32, @floatFromInt(total_rows)) / @as(f32, @floatFromInt(max_rows));
+            for (out, data[0..out.len]) |*o, v| o.* = v * scale;
+        } else {
+            @memcpy(out, data[0..out.len]);
+        }
     }
 
     fn gateUp(ctx: *anyopaque, expert: usize, out: []f32) anyerror!u64 {
@@ -291,7 +331,10 @@ pub const RowsHessians = struct {
         if (m == 0) return 0;
         const rows = try self.routedRows(expert);
         defer _ = mlx.mlx_array_free(rows);
-        try self.gram(rows, out);
+        const g = try self.gramLazy(rows);
+        defer _ = mlx.mlx_array_free(g);
+        try evalWaited(g);
+        try copyScaledGram(g, out, m, self.max_rows);
         return m;
     }
 
@@ -306,7 +349,6 @@ pub const RowsHessians = struct {
         var y = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(y);
         try mlx.check(mlx.mlx_matmul(&y, rows, wa, self.s));
-        try evalWaited(y);
         return y;
     }
 
@@ -323,8 +365,256 @@ pub const RowsHessians = struct {
         defer _ = mlx.mlx_array_free(u);
         const act = try self.swiglu(g, u);
         defer _ = mlx.mlx_array_free(act);
-        try self.gram(act, out);
+        const gr = try self.gramLazy(act);
+        defer _ = mlx.mlx_array_free(gr);
+        try evalWaited(gr);
+        try copyScaledGram(gr, out, m, self.max_rows);
         return m;
+    }
+
+    fn evalBatch(arrs: []const mlx.mlx_array) !void {
+        if (arrs.len == 0) return;
+        const t0 = stages_mod.nowNs();
+        defer stages_mod.waitedSince(t0);
+        const vec = mlx.mlx_vector_array_new_data(arrs.ptr, arrs.len);
+        defer _ = mlx.mlx_vector_array_free(vec);
+        try mlx.check(mlx.mlx_eval(vec));
+    }
+
+    fn scaleGramLazy(self: *RowsHessians, g: mlx.mlx_array, total_rows: usize) !mlx.mlx_array {
+        if (self.max_rows == 0 or total_rows <= self.max_rows) return g;
+        const scale: f32 = @as(f32, @floatFromInt(total_rows)) / @as(f32, @floatFromInt(self.max_rows));
+        const sc = mlx.mlx_array_new_float(scale);
+        defer _ = mlx.mlx_array_free(sc);
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_multiply(&out, g, sc, self.s));
+        _ = mlx.mlx_array_free(g);
+        return out;
+    }
+
+    fn copyGramsParallel(grams: []const mlx.mlx_array, valid: []const usize, outs: []f32, stride: usize) !void {
+        const nv = grams.len;
+        if (nv == 0) return;
+        const Ctx = struct {
+            grams: []const mlx.mlx_array,
+            valid: []const usize,
+            outs: []f32,
+            stride: usize,
+            next: std.atomic.Value(usize) = .init(0),
+            failed: std.atomic.Value(bool) = .init(false),
+            fn run(self: *@This()) void {
+                while (true) {
+                    const k = self.next.fetchAdd(1, .monotonic);
+                    if (k >= self.grams.len) return;
+                    const data = mlx.mlx_array_data_float32(self.grams[k]) orelse {
+                        self.failed.store(true, .monotonic);
+                        return;
+                    };
+                    const b = self.valid[k];
+                    @memcpy(self.outs[b * self.stride ..][0..self.stride], data[0..self.stride]);
+                }
+            }
+        };
+        var ctx = Ctx{ .grams = grams, .valid = valid, .outs = outs, .stride = stride };
+        const n_workers = @min(nv, 8);
+        var threads: [8]std.Thread = undefined;
+        var spawned: usize = 0;
+        while (spawned + 1 < n_workers) : (spawned += 1) {
+            threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{&ctx}) catch break;
+        }
+        ctx.run();
+        for (threads[0..spawned]) |th| th.join();
+        if (ctx.failed.load(.monotonic)) return error.HessianBadShape;
+    }
+
+    fn batchGateUp(ctx: *anyopaque, experts: []const u32, outs: []f32, rows_out: []u64) anyerror!void {
+        const self: *RowsHessians = @ptrCast(@alignCast(ctx));
+        const n = self.geom.hidden;
+        const stride = n * n;
+        const grams = try self.allocator.alloc(mlx.mlx_array, experts.len);
+        defer self.allocator.free(grams);
+        const valid = try self.allocator.alloc(usize, experts.len);
+        defer self.allocator.free(valid);
+        var nv: usize = 0;
+        defer {
+            for (0..nv) |k| _ = mlx.mlx_array_free(grams[k]);
+        }
+        for (experts, 0..) |e, b| {
+            const m = self.starts[e + 1] - self.starts[e];
+            rows_out[b] = m;
+            if (m == 0) continue;
+            const rows = try self.routedRows(e);
+            defer _ = mlx.mlx_array_free(rows);
+            const g = try self.gramLazy(rows);
+            grams[nv] = try self.scaleGramLazy(g, m);
+            valid[nv] = b;
+            nv += 1;
+        }
+        try evalBatch(grams[0..nv]);
+        try copyGramsParallel(grams[0..nv], valid[0..nv], outs, stride);
+    }
+
+    fn batchDown(ctx: *anyopaque, experts: []const u32, outs: []f32, rows_out: []u64) anyerror!void {
+        const self = downOf(ctx);
+        const h_dim = self.geom.hidden;
+        const i_dim = self.geom.inter;
+        const stride = i_dim * i_dim;
+        const n_exp = experts.len;
+        const flags = try self.allocator.alloc(bool, n_exp);
+        defer self.allocator.free(flags);
+        for (experts, 0..) |e, b| {
+            const m = self.starts[e + 1] - self.starts[e];
+            rows_out[b] = m;
+            flags[b] = m > 0;
+        }
+        const use_bf16 = self.allow_tf32 and self.arch == .deepseek_v41 and mlx.mlx_array_dtype(self.x) == .bfloat16;
+        if (use_bf16) {
+            // MXFP4 (e2m1 + e8m0) is 100% bit-exact in BF16 (7 mantissa bits + 8-bit exp): halves host->GPU copy and uses BF16 NAX.
+            const w_bf16 = try self.allocator.alloc(u16, n_exp * 2 * h_dim * i_dim);
+            defer self.allocator.free(w_bf16);
+            const Bf16Ctx = struct {
+                self: *RowsHessians,
+                experts: []const u32,
+                flags: []const bool,
+                w_bf16: []u16,
+                next: std.atomic.Value(usize) = .init(0),
+                failed: std.atomic.Value(bool) = .init(false),
+                fn run(c: *@This()) void {
+                    const hd = c.self.geom.hidden;
+                    const id = c.self.geom.inter;
+                    while (true) {
+                        const b = c.next.fetchAdd(1, .monotonic);
+                        if (b >= c.experts.len) return;
+                        if (!c.flags[b] or c.failed.load(.monotonic)) continue;
+                        const base = b * 2 * hd * id;
+                        for ([_]source.ProjRole{ .gate, .up }, 0..) |role, side| {
+                            const dst = c.w_bf16[base + side * hd * id ..][0 .. hd * id];
+                            c.self.src.readExpertPublicBf16(c.self.allocator, c.self.layer, c.self.mtp, role, c.experts[b], hd, id, dst) catch {
+                                c.failed.store(true, .monotonic);
+                                return;
+                            };
+                        }
+                    }
+                }
+            };
+            var bctx = Bf16Ctx{ .self = self, .experts = experts, .flags = flags, .w_bf16 = w_bf16 };
+            const n_workers = @min(n_exp, 16);
+            var threads: [16]std.Thread = undefined;
+            var spawned: usize = 0;
+            while (spawned + 1 < n_workers) : (spawned += 1) {
+                threads[spawned] = std.Thread.spawn(.{}, Bf16Ctx.run, .{&bctx}) catch break;
+            }
+            bctx.run();
+            for (threads[0..spawned]) |th| th.join();
+            if (bctx.failed.load(.monotonic)) return error.HessianBadShape;
+
+            const grams = try self.allocator.alloc(mlx.mlx_array, n_exp);
+            defer self.allocator.free(grams);
+            const valid = try self.allocator.alloc(usize, n_exp);
+            defer self.allocator.free(valid);
+            var nv: usize = 0;
+            defer {
+                for (0..nv) |k| _ = mlx.mlx_array_free(grams[k]);
+            }
+            for (experts, 0..) |e, b| {
+                if (!flags[b]) continue;
+                const rows = try self.routedRowsRaw(self.x, e);
+                defer _ = mlx.mlx_array_free(rows);
+                const base = b * 2 * h_dim * i_dim;
+                const wg = mlx.mlx_array_new_data(w_bf16[base .. base + h_dim * i_dim].ptr, &[_]c_int{ @intCast(h_dim), @intCast(i_dim) }, 2, .bfloat16);
+                defer _ = mlx.mlx_array_free(wg);
+                const wu = mlx.mlx_array_new_data(w_bf16[base + h_dim * i_dim .. base + 2 * h_dim * i_dim].ptr, &[_]c_int{ @intCast(h_dim), @intCast(i_dim) }, 2, .bfloat16);
+                defer _ = mlx.mlx_array_free(wu);
+                var g_bf = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(g_bf);
+                try mlx.check(mlx.mlx_matmul(&g_bf, rows, wg, self.s));
+                var u_bf = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(u_bf);
+                try mlx.check(mlx.mlx_matmul(&u_bf, rows, wu, self.s));
+                var g_f = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(g_f);
+                try mlx.check(mlx.mlx_astype(&g_f, g_bf, .float32, self.s));
+                var u_f = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(u_f);
+                try mlx.check(mlx.mlx_astype(&u_f, u_bf, .float32, self.s));
+                const act = try self.swiglu(g_f, u_f);
+                defer _ = mlx.mlx_array_free(act);
+                const gr = try self.gramLazy(act);
+                grams[nv] = try self.scaleGramLazy(gr, @intCast(rows_out[b]));
+                valid[nv] = b;
+                nv += 1;
+            }
+            try evalBatch(grams[0..nv]);
+            try copyGramsParallel(grams[0..nv], valid[0..nv], outs, stride);
+            return;
+        }
+        // Pre-read & dequantize all gate+up weights for the batch across a bounded 16-thread pool.
+        const w_all = try self.allocator.alloc(f32, n_exp * 2 * h_dim * i_dim);
+        defer self.allocator.free(w_all);
+        const DeqCtx = struct {
+            self: *RowsHessians,
+            experts: []const u32,
+            flags: []const bool,
+            w_all: []f32,
+            next: std.atomic.Value(usize) = .init(0),
+            failed: std.atomic.Value(bool) = .init(false),
+            fn run(c: *@This()) void {
+                const hd = c.self.geom.hidden;
+                const id = c.self.geom.inter;
+                while (true) {
+                    const b = c.next.fetchAdd(1, .monotonic);
+                    if (b >= c.experts.len) return;
+                    if (!c.flags[b] or c.failed.load(.monotonic)) continue;
+                    const base = b * 2 * hd * id;
+                    c.self.src.readExpertPublic(c.self.allocator, c.self.arch, c.self.layer, c.self.mtp, .gate, c.experts[b], hd, id, c.w_all[base .. base + hd * id]) catch {
+                        c.failed.store(true, .monotonic);
+                        return;
+                    };
+                    c.self.src.readExpertPublic(c.self.allocator, c.self.arch, c.self.layer, c.self.mtp, .up, c.experts[b], hd, id, c.w_all[base + hd * id .. base + 2 * hd * id]) catch {
+                        c.failed.store(true, .monotonic);
+                        return;
+                    };
+                }
+            }
+        };
+        var dctx = DeqCtx{ .self = self, .experts = experts, .flags = flags, .w_all = w_all };
+        const n_workers = @min(n_exp, 16);
+        var threads: [16]std.Thread = undefined;
+        var spawned: usize = 0;
+        while (spawned + 1 < n_workers) : (spawned += 1) {
+            threads[spawned] = std.Thread.spawn(.{}, DeqCtx.run, .{&dctx}) catch break;
+        }
+        dctx.run();
+        for (threads[0..spawned]) |th| th.join();
+        if (dctx.failed.load(.monotonic)) return error.HessianBadShape;
+
+        const grams = try self.allocator.alloc(mlx.mlx_array, n_exp);
+        defer self.allocator.free(grams);
+        const valid = try self.allocator.alloc(usize, n_exp);
+        defer self.allocator.free(valid);
+        var nv: usize = 0;
+        defer {
+            for (0..nv) |k| _ = mlx.mlx_array_free(grams[k]);
+        }
+        for (experts, 0..) |e, b| {
+            if (!flags[b]) continue;
+            const rows = try self.routedRows(e);
+            defer _ = mlx.mlx_array_free(rows);
+            const base = b * 2 * h_dim * i_dim;
+            const g = try self.matmulHost(rows, w_all[base .. base + h_dim * i_dim], h_dim, i_dim);
+            defer _ = mlx.mlx_array_free(g);
+            const u = try self.matmulHost(rows, w_all[base + h_dim * i_dim .. base + 2 * h_dim * i_dim], h_dim, i_dim);
+            defer _ = mlx.mlx_array_free(u);
+            const act = try self.swiglu(g, u);
+            defer _ = mlx.mlx_array_free(act);
+            const gr = try self.gramLazy(act);
+            grams[nv] = try self.scaleGramLazy(gr, @intCast(rows_out[b]));
+            valid[nv] = b;
+            nv += 1;
+        }
+        try evalBatch(grams[0..nv]);
+        try copyGramsParallel(grams[0..nv], valid[0..nv], outs, stride);
     }
 };
 

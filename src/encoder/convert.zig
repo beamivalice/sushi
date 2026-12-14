@@ -54,6 +54,8 @@ pub const HessianSource = struct {
     /// quantized gate/up.
     gate_up_target: ?*const fn (ctx: *anyopaque, expert: usize, h: []f32, cw: []f32) anyerror!u64 = null,
     down_target: ?*const fn (ctx: *anyopaque, expert: usize, gate_q: []const f32, up_q: []const f32, h: []f32, cw: []f32) anyerror!u64 = null,
+    batch_gate_up: ?*const fn (ctx: *anyopaque, experts: []const u32, outs: []f32, rows_out: []u64) anyerror!void = null,
+    batch_down: ?*const fn (ctx: *anyopaque, experts: []const u32, outs: []f32, rows_out: []u64) anyerror!void = null,
 };
 
 pub const LayerStats = struct {
@@ -226,6 +228,25 @@ const Layer = struct {
     }
 
     fn hessians(self: *const Layer, slot: *Slot, hs: ?HessianSource) !void {
+        if (!self.policy.target) if (hs) |src| {
+            const batch_fn = if (slot.unit.down) src.batch_down else src.batch_gate_up;
+            if (batch_fn) |bf| {
+                const in = self.dims(slot.unit.down)[0];
+                const n = slot.unit.ids.len;
+                const rows_buf = try self.allocator.alloc(u64, n);
+                defer self.allocator.free(rows_buf);
+                var lap = stages_mod.Lap.start(&self.stats.stages);
+                try bf(src.ctx, slot.unit.ids, slot.hessians[0 .. n * in * in], rows_buf);
+                lap.mark(.hessian);
+                for (0..n) |b| {
+                    if (rows_buf[b] < self.policy.min_rows) {
+                        identityHessian(slot.hessians[b * in * in ..][0 .. in * in], in);
+                        if (slot.unit.down) self.stats.down_identity += 1 else self.stats.gate_up_identity += 1;
+                    }
+                }
+                return;
+            }
+        };
         for (0..slot.unit.ids.len) |b| try self.hessianOne(slot, b, hs);
     }
 

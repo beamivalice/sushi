@@ -311,6 +311,10 @@ pub const Dense = struct {
 
 /// One tensor `w` (public `[in, out]`) rounded with input Hessian `h` (identity when null), signs seeded by `name`.
 pub fn quantizeDense(a: std.mem.Allocator, s: mlx.mlx_stream, pool: *pool_mod.Pool, w: []const f32, h_in: ?[]const f32, in: usize, out: usize, rate: format.Rate, pin_pass: u32, name: []const u8, stages: *stages_mod.Stages) !Dense {
+    return quantizeDensePrec(a, s, pool, w, h_in, in, out, rate, pin_pass, name, stages, .f64);
+}
+
+pub fn quantizeDensePrec(a: std.mem.Allocator, s: mlx.mlx_stream, pool: *pool_mod.Pool, w: []const f32, h_in: ?[]const f32, in: usize, out: usize, rate: format.Rate, pin_pass: u32, name: []const u8, stages: *stages_mod.Stages, prec: @import("gpu_factor.zig").Precision) !Dense {
     const h = try a.alloc(f32, in * in);
     defer a.free(h);
     if (h_in) |given| {
@@ -323,7 +327,7 @@ pub fn quantizeDense(a: std.mem.Allocator, s: mlx.mlx_stream, pool: *pool_mod.Po
     const signs = try quantize.signs(a, sign_seed, name, in + out);
     defer a.free(signs);
     const job = [_]metal_search.TensorJob{.{ .w = w, .h = h, .sign_in = signs[0..in], .sign_out = signs[in..] }};
-    var prepared = try metal_search.prepareBatch(a, pool, &job, in, out, .auto, .f64);
+    var prepared = try metal_search.prepareBatch(a, pool, &job, in, out, .auto, prec);
     defer prepared.deinit();
     var result: [1]quantize.Quantized = undefined;
     try metal_search.finishBatch(a, s, pool, &prepared, rate, trunk_dec, pin_pass, stages, &result, null);
