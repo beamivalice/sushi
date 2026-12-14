@@ -602,7 +602,12 @@ pub fn launchPrecompiledInPlace(spec: Precompiled, inputs: []const *Tensor, grid
     for (dsts) |dst| {
         if (dst.pending != null) try ops.settle(dst);
         const in_place = !dst.repeats() and dst.rowContiguous() and try core.sole(dst.store);
-        if (!in_place) core.adopt(dst, try ops.contiguousCopy(dst));
+        if (!in_place) {
+            if (core.arenaActive() and dst.store.origin != .arena) {
+                return core.refusing("in-place precompiled kernel launch onto a non-sole or non-contiguous persistent store during an active arena execution", error.PlanEscape);
+            }
+            core.adopt(dst, try ops.contiguousCopy(dst));
+        }
         core.countUpdate(in_place);
     }
 
@@ -741,7 +746,12 @@ pub fn launchInPlace(def: *Def, inputs: []const *Tensor, cfg: *Config, dsts: []*
     for (dsts) |dst| {
         if (dst.pending != null) try ops.settle(dst);
         const in_place = !dst.repeats() and dst.rowContiguous() and try core.sole(dst.store);
-        if (!in_place) core.adopt(dst, try ops.contiguousCopy(dst));
+        if (!in_place) {
+            if (core.arenaActive() and dst.store.origin != .arena) {
+                return core.refusing("in-place kernel launch onto a non-sole or non-contiguous persistent store during an active arena execution", error.PlanEscape);
+            }
+            core.adopt(dst, try ops.contiguousCopy(dst));
+        }
         core.countUpdate(in_place);
     }
 
@@ -1368,4 +1378,55 @@ test "kernel: Def.createPrecompiled and launchPrecompiled dispatch with zero sou
     var zero_out_cfg: Config = .{ .grid = .{ 1, 1, 1 }, .group = .{ 1, 1, 1 } };
     try testing.expectError(error.TensorShape, launchInto(zero_out_def, &.{x}, &zero_out_cfg, &empty_outs, dst));
     try testing.expectError(error.TensorShape, launchCounted(zero_out_def, &.{x}, &zero_out_cfg, &empty_outs));
+}
+
+test "kernel: launchInPlace and launchPrecompiledInPlace refuse non-sole persistent store inside active arena without escaping" {
+    try mlx.requireGpu();
+    const def = try Def.createPrecompiled("sushi_test_add", &.{"x"}, &.{"out"}, &.{.{ true, false, false }}, true);
+    defer def.destroy();
+    var resolved: catalog.Resolved = .{};
+    const rt_in = [_]catalog.RuntimeInput{.{ .name = "x", .dtype = .float32 }};
+    const rt_targs = [_]catalog.RuntimeTarg{.{ .name = "K", .value = .{ .int = 173 } }};
+    try testing.expect(catalog.resolve("sushi_test_add", &rt_in, &.{.float32}, &rt_targs, &resolved));
+    var flags_buf: [catalog.max_fc_bools]metal.Flag = undefined;
+    var ints_buf: [catalog.max_fc_ints]metal.IntConstant = undefined;
+    const pre_spec = Precompiled.fromResolved(&resolved, &flags_buf, &ints_buf, true);
+
+    const owner_vals = [_]f32{ 1, 2, 3, 4 };
+    const owner = try core.fromHost(std.mem.sliceAsBytes(&owner_vals), .float32, &.{4});
+    defer core.release(owner);
+    const alias = try core.share(owner);
+    defer core.release(alias);
+    try testing.expect(owner.store.origin == .pool);
+    const orig_store = owner.store;
+
+    const page: u64 = 1 << 20;
+    try core.arenaFor(.{ .g = page, .h = page });
+    defer core.arenaRelease() catch {};
+
+    try core.beginWide();
+    errdefer core.abortWide();
+    {
+        const x_vals = [_]f32{ 5, 6, 7, 8 };
+        const x = try core.fromHost(std.mem.sliceAsBytes(&x_vals), .float32, &.{4});
+        defer core.release(x);
+        var cfg: Config = .{};
+        try oneOutput(&cfg, 4);
+        try cfg.addTemplate("K", .{ .int = 173 });
+        var dsts = [_]*Tensor{owner};
+        try testing.expectError(error.PlanEscape, launchInPlace(def, &.{x}, &cfg, &dsts));
+        _ = core.takeRefusal();
+        try testing.expectError(error.PlanEscape, launchPrecompiledInPlace(pre_spec, &.{x}, .{ 4, 1, 1 }, .{ 4, 1, 1 }, &dsts));
+        _ = core.takeRefusal();
+    }
+    try core.endWide();
+
+    try testing.expectEqual(orig_store, owner.store);
+    try testing.expect(owner.store.origin == .pool);
+    try testing.expect(!owner.store.escaped);
+    const sum = try ops.binary(.add, owner, owner);
+    defer core.release(sum);
+    try core.sync();
+    const got: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, try core.hostBytes(sum)));
+    try testing.expectEqualSlices(f32, &.{ 2, 4, 6, 8 }, got);
 }
