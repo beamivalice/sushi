@@ -1957,6 +1957,7 @@ pub const QsaPooledRope = struct {
     mrope_pos: ?[]const i32 = null,
     mrope_total: usize = 0,
     mrope_delta: i32 = 0,
+    mrope_base: usize = 0,
     cos: mlx.mlx_array = .{ .ctx = null },
     sin: mlx.mlx_array = .{ .ctx = null },
     /// Rebuild counter.

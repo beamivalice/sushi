@@ -11,6 +11,13 @@ const spec_core = @import("spec/types.zig");
 /// A head's last healthy acceptance surface; it dies with the head, so a seed never crosses models.
 pub const EvSeed = struct { accept: [mtp_mod.MAX_DEPTH]f32, m_lo: u32 };
 
+/// Optional local-window cap on an MTP head's committed history (e.g. RAM-only MTP under SSD KV offload):
+/// `prompt_prime` prompt tail rows kept during prefill, `max_tokens` ceiling before resetting the head window.
+pub const LocalHistoryWindow = struct {
+    prompt_prime: usize = 0,
+    max_tokens: usize,
+};
+
 pub const SpecParadigm = spec_kind.SpecParadigm;
 pub const SpecDisableReason = spec_kind.SpecDisableReason;
 pub const SpecRoundOpts = spec_kind.SpecRoundOpts;

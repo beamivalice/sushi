@@ -354,6 +354,7 @@ pub const PrefillJob = struct {
     ssm_cp_peak: u32 = 0,
     mtp_cache: ?MtpCacheRef,
     mtp_position_base: usize,
+    mtp_start_pos: usize,
     mtp_history_started: bool,
     dflash_ctx: ?dflash_mod.DflashCtx,
     dfl_out_buf: []mlx.mlx_array,
@@ -537,19 +538,34 @@ pub const PrefillJob = struct {
         // forwarded tail — RoPE offsets are cache-relative, so a late-starting
         // history is self-consistent (sliding-window history semantics).
         const mtp_active = options.mtp_enabled and options.mtp != null;
+        const mtp_local_window = if (mtp_active) options.mtp.?.localHistoryWindow(xfm) else null;
+        const mtp_start_pos: usize = if (mtp_local_window) |win| (prompt_ids.len - 1) -| win.prompt_prime else 0;
         var mtp_cache: ?MtpCacheRef = null;
-        var mtp_position_base: usize = ssm_cp_offset;
+        var mtp_position_base: usize = ssm_cp_offset + mtp_start_pos;
         var mtp_history_started = false;
         if (mtp_active) {
             if (mtp_given) |restored| {
-                // A restored history already covers [base, ssm_cp_offset);
-                // the tail prefill APPENDS to it (RoPE offsets are
-                // cache-relative, so continuation is self-consistent).
-                std.debug.assert(restored.base + restored.cache.step() == ssm_cp_offset);
-                mtp_cache = restored.cache;
-                mtp_given = null;
-                mtp_position_base = restored.base;
-                mtp_history_started = true;
+                const can_keep = if (mtp_local_window) |win|
+                    mtp_start_pos == 0 and restored.cache.step() + (prompt_ids.len - 1) < win.max_tokens
+                else
+                    true;
+                if (can_keep) {
+                    // A restored history already covers [base, ssm_cp_offset);
+                    // the tail prefill APPENDS to it (RoPE offsets are
+                    // cache-relative, so continuation is self-consistent).
+                    std.debug.assert(restored.base + restored.cache.step() == ssm_cp_offset);
+                    mtp_cache = restored.cache;
+                    mtp_given = null;
+                    mtp_position_base = restored.base;
+                    mtp_history_started = true;
+                } else {
+                    // Skipping prompt tokens or exceeding the local window cap would leave a gap or overflow;
+                    // drop the stale head cache and start fresh at `ssm_cp_offset + mtp_start_pos`.
+                    var stale = restored;
+                    stale.cache.deinit();
+                    mtp_given = null;
+                    mtp_cache = try options.mtp.?.makeCache(allocator);
+                }
             } else {
                 mtp_cache = try options.mtp.?.makeCache(allocator);
             }
@@ -624,7 +640,18 @@ pub const PrefillJob = struct {
         try prefix_arch.bindRows(xfm, &ctx, ctx.cache.end_tokens);
         // The arch's own per-request buffers reserve at the same length; the head reserves its own KV and QSA
         // history inside `mc.reserve` relative to its base so a non-MTP slot never touches another slot's active head.
-        if (mtp_cache) |*mc| try mc.reserve(.{ .reserve = reserved_tokens -| mtp_position_base, .end = ctx.cache.end_tokens -| mtp_position_base }, s);
+        if (mtp_cache) |*mc| {
+            const raw_res = reserved_tokens -| mtp_position_base;
+            const raw_end = ctx.cache.end_tokens -| mtp_position_base;
+            const mtp_hold: trunk.Hold = if (mtp_local_window) |win| .{
+                .reserve = @min(raw_res, win.max_tokens),
+                .end = @min(raw_end, win.max_tokens),
+            } else .{
+                .reserve = raw_res,
+                .end = raw_end,
+            };
+            try mc.reserve(mtp_hold, s);
+        }
         prefix_arch.aux.reserveQsaHistoryWithHead(
             ctx.ssm_entries,
             null,
@@ -711,6 +738,7 @@ pub const PrefillJob = struct {
             .vision_rows_consumed = options.vision_rows_before,
             .mtp_cache = mtp_cache,
             .mtp_position_base = mtp_position_base,
+            .mtp_start_pos = mtp_start_pos,
             .mtp_history_started = mtp_history_started,
             .dflash_ctx = dflash_ctx,
             .dfl_out_buf = dfl_out_buf,
@@ -903,7 +931,8 @@ pub const PrefillJob = struct {
         defer _ = mlx.engine.setPassPhase(prev_pp);
         ctx.skip_lm_head = true;
         defer ctx.skip_lm_head = false;
-        const chunk_logits = if (self.mtp_active) blk: {
+        const chunk_mtp = self.mtp_active and end > self.mtp_start_pos;
+        const chunk_logits = if (chunk_mtp) blk: {
             var last_unused = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(last_unused);
             break :blk try xfm.forwardWithCaptureAll(ctx, chunk_input, &last_unused, &chunk_hidden_all);
@@ -929,11 +958,14 @@ pub const PrefillJob = struct {
         // MTP history for this chunk: hiddens [pos, end) pair with
         // tokens [pos+1, end+1) — prompt_ids[end] always exists since
         // the chunk loop spans [0, prefix_len) and prompt_ids has
-        // prefix_len + 1 entries.
-        if (self.mtp_active) {
+        // prefix_len + 1 entries. When a local history window skips early
+        // prompt rows (`mtp_start_pos > pos`), only rows from `mtp_start_pos`
+        // onward are appended.
+        if (chunk_mtp) {
+            const skip = self.mtp_start_pos -| self.pos;
             if (!self.mtp_history_started) {
                 std.debug.assert(self.mtp_cache.?.step() == 0);
-                self.mtp_position_base = self.ssm_cp_offset + self.pos;
+                self.mtp_position_base = self.ssm_cp_offset + self.pos + skip;
                 self.mtp_history_started = true;
             }
             const mtp_mrope_ctx: ?mtp_mod.MropeContext = if (arch_state.mropeOf(&ctx.arch_ctx)) |positions| .{
@@ -942,11 +974,23 @@ pub const PrefillJob = struct {
                 .delta = positions.delta,
                 .base = self.mtp_position_base,
             } else null;
+            var sliced_hidden = mlx.mlx_array_new();
+            defer if (sliced_hidden.ctx != null) {
+                _ = mlx.mlx_array_free(sliced_hidden);
+            };
+            const append_hidden = if (skip > 0) blk: {
+                const hsh = mlx.getShape(chunk_hidden_all);
+                const s0 = [_]c_int{ 0, @intCast(skip), 0 };
+                const s1 = [_]c_int{ hsh[0], hsh[1], hsh[2] };
+                const st = [_]c_int{ 1, 1, 1 };
+                try mlx.check(mlx.mlx_slice(&sliced_hidden, chunk_hidden_all, &s0, 3, &s1, 3, &st, 3, xfm.s));
+                break :blk sliced_hidden;
+            } else chunk_hidden_all;
             try options.mtp.?.appendHistory(
                 xfm,
                 &self.mtp_cache.?,
-                self.prompt_ids[self.pos + 1 .. end + 1],
-                chunk_hidden_all,
+                self.prompt_ids[self.pos + skip + 1 .. end + 1],
+                append_hidden,
                 @intCast(self.mtp_cache.?.step()),
                 mtp_mrope_ctx,
                 allocator,
@@ -973,7 +1017,7 @@ pub const PrefillJob = struct {
             // full-hidden capture) can be freed before the next chunk.
             // MiMo's last chunk leaves its heads' catch-up to the first draft chain,
             // which runs after the scheduler streams t1.
-            if (self.mtp_cache) |*mc| if (!mc.rebuiltFromTail() or end < self.loop_end) mc.appendEvalArrays(eval_vec);
+            if (chunk_mtp) if (self.mtp_cache) |*mc| if (!mc.rebuiltFromTail() or end < self.loop_end) mc.appendEvalArrays(eval_vec);
             // Same discipline for the DFlash context appended above.
             if (self.dflash_ctx) |*dc| dc.appendEvalArrays(eval_vec);
             // Every chunk materializes the state it wrote, checkpointing or not: a snapshot then holds a concrete
@@ -1018,10 +1062,10 @@ pub const PrefillJob = struct {
             self.ssm_cp_peak = @max(self.ssm_cp_peak, @as(u32, @intCast(self.ssm_checkpoints.items.len)));
             // The head's own QSA leftover at this position: its ring is 32 rows and
             // the clamp back to this checkpoint comes a whole generated tail later.
-            if (self.mtp_active) {
+            if (self.mtp_active and self.mtp_history_started) {
                 self.mtp_cache.?.activate();
+                arch_state.markHeadCheckpointLogged(xfm, abs_end_for_cp2 -| self.mtp_position_base);
             }
-            if (self.mtp_active) arch_state.markHeadCheckpointLogged(xfm, abs_end_for_cp2 -| self.mtp_position_base);
             // Thin the interior, never the oldest (#330): drop-oldest survivors covered only
             // the last `max * stride` tokens and left no affordable trim point.
             const before_thin = self.ssm_checkpoints.items.len;
@@ -1110,10 +1154,10 @@ pub const PrefillJob = struct {
                 self.ssm_cp_peak = @max(self.ssm_cp_peak, @as(u32, @intCast(self.ssm_checkpoints.items.len)));
                 // The head's own QSA leftover at this position: its ring is 32 rows and
                 // the clamp back to this checkpoint comes a whole generated tail later.
-                if (self.mtp_active) {
+                if (self.mtp_active and self.mtp_history_started) {
                     self.mtp_cache.?.activate();
+                    arch_state.markHeadCheckpointLogged(xfm, final_abs -| self.mtp_position_base);
                 }
-                if (self.mtp_active) arch_state.markHeadCheckpointLogged(xfm, final_abs -| self.mtp_position_base);
                 const before_thin = self.ssm_checkpoints.items.len;
                 prefill_plan.thinHeldCheckpoints(allocator, &self.ssm_checkpoints, options.ssm_checkpoint_max, self.cp_thin);
                 if (self.ssm_checkpoints.items.len < before_thin and mlx.engine.isStream(xfm.outStream())) mlx.engine.trim();
@@ -1160,7 +1204,7 @@ pub const PrefillJob = struct {
         // A forward that fails may already have written the capture.
         errdefer _ = mlx.mlx_array_free(captured_hidden);
         const last_start_ns = if (self.trace_enabled) self.prefill_sw.read() else 0;
-        const tail_mtp_capture = self.mtp_active and tail_len > 1;
+        const tail_mtp_capture = self.mtp_active and tail_len > 1 and (self.prompt_ids.len - 1) > self.mtp_start_pos;
         var tail_hidden_all = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(tail_hidden_all);
         // DFlash context for the tail span (rides ctx into all three forward
@@ -1202,15 +1246,16 @@ pub const PrefillJob = struct {
         // The last row's pair (hidden[last], t1) is appended by the first
         // nextMtp round, exactly as before.
         if (tail_mtp_capture) {
+            const tail_skip = self.mtp_start_pos -| self.final_start;
             if (!self.mtp_history_started) {
                 std.debug.assert(self.mtp_cache.?.step() == 0);
-                self.mtp_position_base = self.ssm_cp_offset + self.final_start;
+                self.mtp_position_base = self.ssm_cp_offset + self.final_start + tail_skip;
                 self.mtp_history_started = true;
             }
             var tail_hist_hidden = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(tail_hist_hidden);
             const all_shape = mlx.getShape(tail_hidden_all);
-            const start = [_]c_int{ 0, 0, 0 };
+            const start = [_]c_int{ 0, @intCast(tail_skip), 0 };
             const stop = [_]c_int{ all_shape[0], @intCast(tail_len - 1), all_shape[2] };
             const strides = [_]c_int{ 1, 1, 1 };
             try mlx.check(mlx.mlx_slice(&tail_hist_hidden, tail_hidden_all, &start, 3, &stop, 3, &strides, 3, xfm.s));
@@ -1223,12 +1268,15 @@ pub const PrefillJob = struct {
             try options.mtp.?.appendHistory(
                 xfm,
                 &self.mtp_cache.?,
-                self.prompt_ids[self.final_start + 1 .. self.prompt_ids.len],
+                self.prompt_ids[self.final_start + tail_skip + 1 .. self.prompt_ids.len],
                 tail_hist_hidden,
                 @intCast(self.mtp_cache.?.step()),
                 tail_mrope_ctx,
                 allocator,
             );
+        } else if (self.mtp_active and !self.mtp_history_started) {
+            const abs_after_prefill = @max(self.ssm_cp_offset + self.prompt_ids.len, ctx.moe_seq_offset.*);
+            self.mtp_position_base = abs_after_prefill -| 1;
         }
         if (self.dflash_active) {
             ctx.capture_layers = null;

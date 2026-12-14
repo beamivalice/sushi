@@ -149,9 +149,15 @@ const DrySlot = struct {
         sl.gpa.destroy(sl);
     }
 
+    fn localMtpCap(xfm: *const Trunk) ?usize {
+        const rt = xfm.arch_state.qwen4.kv_offload orelse return null;
+        if (rt.mtp_layer_ord != null) return null;
+        return if (xfm.config.indexer_budget > 0) @as(usize, xfm.config.indexer_budget) else 2048;
+    }
+
     /// Initializes persistent fixed buffers (once per slot) & resets/reseeds KV/QSA/SSM/PLE metadata
     /// to logical depth `n` inside an isolated dry state pass (`0 MB` Metal memory).
-    fn seedAt(sl: *DrySlot, xfm: *Trunk, reach: usize, n: usize) !void {
+    fn seedAt(sl: *DrySlot, xfm: *Trunk, reach: usize, n: usize, probe_rows: usize) !void {
         if (!sl.reserved) {
             try qwen4_store.reserveFor(xfm, &sl.cache, sl.entries, reach, if (sl.head != null) &sl.head_live else null);
             sl.reserved = true;
@@ -302,8 +308,9 @@ const DrySlot = struct {
             hqa.key_rows = 0;
             hqa.pooled_blocks = 0;
             hqa.score_blocks = 0;
-            if (n > 0) {
-                const hl = @max(n, 1);
+            const head_n = if (localMtpCap(xfm)) |cap| @min(n, cap -| probe_rows) else n;
+            if (head_n > 0) {
+                const hl = @max(head_n, 1);
                 h.seq_offset = hl;
                 h.pos_base = 0;
                 h.cache.step = hl;
@@ -472,7 +479,7 @@ fn runOneDryProbe(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, probe: Probe, 
         for (0..n_slots) |i| {
             slots[i] = try DrySlot.init(xfm, gpa, p.kv, p.has_mtp);
             made_slots += 1;
-            try slots[i].seedAt(xfm, p.reach, probe.n);
+            try slots[i].seedAt(xfm, p.reach, probe.n, probe.rows);
         }
         if (probe.kind == .decode_padded) {
             const ml = xfm.moe_layers orelse return error.BatchedGdnRequiresMoeLayers;
@@ -973,7 +980,14 @@ const DryWarmSession = struct {
         @import("../forward_diag.zig").moe_dump_warmup_depth -= 1;
     }
 
-    fn runProbe(self: *DryWarmSession, probe: Probe) !void {
+    fn runProbe(self: *DryWarmSession, probe_in: Probe) !void {
+        var probe = probe_in;
+        if (DrySlot.localMtpCap(self.xfm)) |cap| {
+            if ((probe.kind == .mtp_history or probe.kind == .mtp_head) and probe.rows > cap) {
+                probe.rows = cap;
+                probe.n = @min(probe.n, cap -| probe.rows);
+            }
+        }
         const cfg = &self.xfm.config;
         const need_ids = @max(probe.rows, 1);
         if (self.id_data_buf.len < need_ids) {
@@ -1068,7 +1082,7 @@ const DryWarmSession = struct {
                             sess.slots[i] = try DrySlot.init(tr, sess.gpa, pl.kv, pl.has_mtp);
                             sess.slots_made = i + 1;
                         }
-                        try sess.slots[i].seedAt(tr, pl.reach, pr.n);
+                        try sess.slots[i].seedAt(tr, pl.reach, pr.n, pr.rows);
                     }
                     if (pr.kind == .decode_padded) {
                         const ml = tr.moe_layers orelse return error.BatchedGdnRequiresMoeLayers;
@@ -1860,7 +1874,14 @@ pub fn recordChecked(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, probe: Prob
     };
 }
 
-fn measureProbe(xfm: *Trunk, p: *Plans, target: *plan.region.Need, probe: Probe) !void {
+fn measureProbe(xfm: *Trunk, p: *Plans, target: *plan.region.Need, probe_in: Probe) !void {
+    var probe = probe_in;
+    if (DrySlot.localMtpCap(xfm)) |cap| {
+        if ((probe.kind == .mtp_history or probe.kind == .mtp_head) and probe.rows > cap) {
+            probe.rows = cap;
+            probe.n = @min(probe.n, cap -| probe.rows);
+        }
+    }
     var passes = try recordChecked(xfm, p, p.gpa, probe);
     defer passes.deinit();
     try plan.probe.foldNeed(p.gpa, target, &passes, p.alignment, p.guard);
@@ -2161,9 +2182,9 @@ pub fn record(xfm: *Trunk, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConf
         defer scope.end();
         try qsa_attn.settleQsaAttnWidth(xfm.s, cfg, kv);
         if (xfm.arch_state.qwen4.mtp != null) try qsa_attn.settleQsaAttnWidth(xfm.s, cfg, qwen4_common.qwen4MtpHeadKvConfig(kv));
-        if (xfm.arch_state.qwen4.kv_offload != null) {
+        if (xfm.arch_state.qwen4.kv_offload) |rt| {
             try qsa_attn.settleQsaAttnSlabWidth(xfm.s, cfg, kv);
-            if (xfm.arch_state.qwen4.mtp != null) try qsa_attn.settleQsaAttnSlabWidth(xfm.s, cfg, qwen4_common.qwen4MtpHeadKvConfig(kv));
+            if (rt.mtp_layer_ord != null and xfm.arch_state.qwen4.mtp != null) try qsa_attn.settleQsaAttnSlabWidth(xfm.s, cfg, qwen4_common.qwen4MtpHeadKvConfig(kv));
         }
         try qhc.settleHcFused8D(xfm);
     }
@@ -3048,9 +3069,9 @@ pub fn restoreFromEnvelope(
         defer scope.end();
         try qsa_attn.settleQsaAttnWidth(xfm.s, cfg, kv);
         if (xfm.arch_state.qwen4.mtp != null) try qsa_attn.settleQsaAttnWidth(xfm.s, cfg, qwen4_common.qwen4MtpHeadKvConfig(kv));
-        if (xfm.arch_state.qwen4.kv_offload != null) {
+        if (xfm.arch_state.qwen4.kv_offload) |rt| {
             try qsa_attn.settleQsaAttnSlabWidth(xfm.s, cfg, kv);
-            if (xfm.arch_state.qwen4.mtp != null) try qsa_attn.settleQsaAttnSlabWidth(xfm.s, cfg, qwen4_common.qwen4MtpHeadKvConfig(kv));
+            if (rt.mtp_layer_ord != null and xfm.arch_state.qwen4.mtp != null) try qsa_attn.settleQsaAttnSlabWidth(xfm.s, cfg, qwen4_common.qwen4MtpHeadKvConfig(kv));
         }
         try qhc.settleHcFused8D(xfm);
     }
@@ -3834,7 +3855,7 @@ test "851 qwen4 plan: wide region sized with M-RoPE covers live multimodal prefi
     const sl = try DrySlot.init(xfm, t.allocator, kv, false);
     defer sl.deinit();
     const n0: usize = reach - trial_rows;
-    try sl.seedAt(xfm, reach, n0);
+    try sl.seedAt(xfm, reach, n0, trial_rows);
     sl.ctx.skip_lm_head = true;
 
     const mrope_total: usize = reach;
@@ -3875,7 +3896,7 @@ test "851 qwen4 plan: wide region sized with M-RoPE covers live multimodal prefi
     //    must route to `.wide` rather than overflowing `.narrow`, and run with zero pool refusals.
     sl.ctx.vision_embeddings = null;
     sl.ctx.skip_lm_head = false;
-    try sl.seedAt(xfm, reach, reach - 2);
+    try sl.seedAt(xfm, reach, reach - 2, 2);
     const suffix_arr = (try idsInput(xfm, &[_]i32{ 5, 9 })) orelse return error.ExpectedIdsInput;
     defer _ = mlx.mlx_array_free(suffix_arr);
     const suffix_out = try qwen4_forward.forwardQwen4With(xfm, &sl.ctx, suffix_arr);

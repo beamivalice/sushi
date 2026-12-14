@@ -166,7 +166,7 @@ pub fn commitKvOffloadSidecar(
         kvp_dir,
         entry_id,
         limit_pos,
-        if (mtp_pos > 0) mtp_pos else null,
+        if (rt.mtp_layer_ord != null and mtp_pos > 0) mtp_pos else null,
         s,
     ) catch |err| {
         log.warn("  [qwen4-offload] prefix .kvp snapshot e{d} failed: {s}\n", .{ entry_id, @errorName(err) });
@@ -298,6 +298,16 @@ pub fn layoutKeyWithOffload(allocator: std.mem.Allocator, tag: []const u8, pick_
     // v2 isolates segmented extra-pass QSA K/V in `qsa.safetensors` + stripped `s<pos>` points
     // from pre-PR-657 caches whose `qsa.safetensors` lacked `.xk`/`.xv` tensors.
     if (loop_key) |lk| try key.print(allocator, "-loop-v2-t{d}-{x:0>16}", .{ lk.depth, lk.digest });
-    if (kv_offload_on) try key.appendSlice(allocator, "-kvoff1");
+    // v2 isolates trunk-only `.kvp` sidecars (RAM-only local MTP) from pre-change `kvoff1`
+    // sidecars whose `.kvp` files carried an extra MTP layer.
+    if (kv_offload_on) try key.appendSlice(allocator, "-kvoff2");
     return try key.toOwnedSlice(allocator);
+}
+
+test "qwen4_prefix: layoutKeyWithOffload isolates trunk-only kvoff2 sidecars" {
+    const t = std.testing;
+    const off_key = (try layoutKeyWithOffload(t.allocator, "q4", 0, 0, null, true)).?;
+    defer t.allocator.free(off_key);
+    try t.expectEqualStrings("q4-kvoff2", off_key);
+    try t.expectEqual(@as(?[]u8, null), try layoutKeyWithOffload(t.allocator, "q4", 0, 0, null, false));
 }

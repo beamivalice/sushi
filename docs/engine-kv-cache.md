@@ -32,7 +32,7 @@ Qwen4-35B-A3B and Flash-Next can join projections across up to 64 rows on suppor
 With a live slab pool, each projected slice appends and resolves its own KV pages. The 16-slot projected
 attention path requires dense cache views. Qwen4 and DeepSeek-V4.1 prefill prompts individually while
 offloading so each request owns its own append and lookup window. Single-prompt chunking still applies.
-Qwen4 offloads trunk and optional MTP attention. Extra loop passes keep their KV and checkpoints in RAM.
+Qwen4 offloads trunk attention while keeping its optional MTP head RAM-only in a local window bounded to `indexer_budget` (priming only the prompt's trailing half-budget during prefill). Extra loop passes keep their KV and checkpoints in RAM.
 
 Each hosted offload runtime registers its own Cooler callbacks until its final GPU sync. Suspension
 checks all live runtimes for pending waits and pins. A shared queue failure wakes every listener,

@@ -463,12 +463,11 @@ pub fn pageIndexBytesPerToken(config: *const model_mod.ModelConfig, kv_bits: u64
     return std.math.divCeil(u64, per_page, layout.page_tokens) catch unreachable;
 }
 
-/// Strictly MLX-free host-tier `PageGeometry` for Qwen4 (trunk QSA + MTP head).
+/// Strictly MLX-free host-tier `PageGeometry` for Qwen4 (trunk QSA layers only; MTP stays RAM-only).
 pub fn pageGeometryFor(config: *const model_mod.ModelConfig, kv_bits: u8) kv_offload_types.PageGeometry {
     const layout = slabLayoutOf(config, kv_bits) orelse return .{};
     const base_attn: u64 = config.attnCacheLayerCount();
-    const has_mtp = config.stream_mtp_head;
-    const offloaded = base_attn +| @as(u64, @intFromBool(has_mtp));
+    const offloaded = base_attn;
     if (offloaded == 0) return .{};
     const topk_blocks: u32 = @intCast(config.indexer_budget / @max(config.indexer_compress_ratio, 1));
     const base_qsa = config.qsaHistoryBytesPerToken() +| config.qsaScoreBankBytesPerToken();
@@ -507,22 +506,15 @@ pub const kv_offload = struct {
         return pageGeometryFor(config, kv_bits);
     }
 
-    /// Exact worst-case `.kvp` bytes for one Qwen4 slot at `ctx_tokens`: sums trunk QSA layers at `kv_bits`
-    /// plus the optional MTP head layer (BF16 `page_tokens = 8` unless `--mtp-head-kv-quant` is active).
+    /// Exact worst-case `.kvp` bytes for one Qwen4 slot at `ctx_tokens`: trunk QSA layers at `kv_bits`
+    /// only (the optional MTP head stays strictly RAM-only in a bounded local window).
     pub fn spillBytesPerRequest(config: *const model_mod.ModelConfig, kv_bits: u8, ctx_tokens: u64) u64 {
         if (ctx_tokens == 0) return 0;
         const trunk_layout = slabLayoutOf(config, kv_bits) orelse return 0;
         const trunk_layers: u64 = config.attnCacheLayerCount();
-        const has_mtp = config.stream_mtp_head;
-        if (trunk_layers == 0 and !has_mtp) return 0;
+        if (trunk_layers == 0) return 0;
         const trunk_pages = (ctx_tokens +| (trunk_layout.page_tokens - 1)) / trunk_layout.page_tokens;
-        var bytes: u64 = kv_offload_types.kvp_header_bytes +| (trunk_layers *| trunk_pages *| @as(u64, trunk_layout.page_bytes));
-        if (has_mtp) {
-            const mtp_layout = slabLayoutOf(config, headKvBits(config) orelse 16) orelse trunk_layout;
-            const mtp_pages = (ctx_tokens +| (mtp_layout.page_tokens - 1)) / mtp_layout.page_tokens;
-            bytes +|= mtp_pages *| @as(u64, mtp_layout.page_bytes);
-        }
-        return bytes;
+        return kv_offload_types.kvp_header_bytes +| (trunk_layers *| trunk_pages *| @as(u64, trunk_layout.page_bytes));
     }
 };
 
@@ -556,9 +548,11 @@ pub fn ledgerTermsOffloaded(
     const trunk_qsa = base_trunk_qsa +| extra_trunk_qsa;
 
     const has_mtp = bills_policy.mtpHeadDefaultOn(config);
-    const head_qsa = if (has_mtp and base_attn_layers > 0) base_trunk_qsa / base_attn_layers else 0;
-    const offloaded_layers = base_attn_layers +| @as(u64, @intFromBool(has_mtp));
-    const qsa_layers = offloaded_layers +| loop_extra.attn;
+    // Trunk QSA layers offload to SSD; MTP stays strictly RAM-only in a bounded `<= indexer_budget`
+    // local window, so MTP's KV + pooled QSA bank sit in `fixed` instead of per-token `raw_rate`.
+    const offloaded_layers = base_attn_layers;
+    const trunk_qsa_layers = offloaded_layers +| loop_extra.attn;
+    const qsa_buf_layers = trunk_qsa_layers +| @as(u64, @intFromBool(has_mtp));
     const page_idx_rate = pageIndexBytesPerToken(config, kv_bits, offloaded_layers);
 
     const dk: u64 = config.linear_key_head_dim;
@@ -593,12 +587,12 @@ pub fn ledgerTermsOffloaded(
 
     // Extra loop passes use their own dense cache, including a packed copy per checkpoint.
     const extra_trunk_kv = bills_policy.kvBytesPerTokenAtBits((config.kvBytesPerToken() / base_attn_layers) *| loop_extra.attn, kv_bits);
-    const raw_rate = extra_trunk_kv *| (1 +| cp_kv_cap) +| trunk_qsa +| head_qsa +| page_idx_rate +| extra_qsa_hist_rate +| unlimited_cp_rate;
+    const raw_rate = extra_trunk_kv *| (1 +| cp_kv_cap) +| trunk_qsa +| page_idx_rate +| extra_qsa_hist_rate +| unlimited_cp_rate;
     const rate = @max(raw_rate +| (std.math.divCeil(u64, raw_rate, pool_class.steps) catch unreachable), 1);
 
     const has_score = config.qsaScoreBankBytesPerToken() > 0;
     const qsa_blk_row = if (has_qsa) config.qsaPooledRowBytes() +| (if (has_score) @as(u64, config.indexer_head_dim) *| 4 else 0) else 0;
-    const qsa_floor = kv_cache.KVCache.chunk_step *| qsa_layers *| qsa_blk_row;
+    const qsa_floor = kv_cache.KVCache.chunk_step *| trunk_qsa_layers *| qsa_blk_row;
     const extra_qsa_ring: u64 = if (loop_extra.attn > 0 and base_attn_layers > 0) (config.qsaRingBytes() / base_attn_layers) *| loop_extra.attn else 0;
     const qsa_rings = 2 *| (config.qsaRingBytes() +| extra_qsa_ring +| (if (has_mtp) headQsaRing(config) orelse 0 else 0));
 
@@ -614,19 +608,26 @@ pub fn ledgerTermsOffloaded(
         (if (config.ple_layer_idx >= 0) (ple_state_len + max_verify) *| ple_width *| 2 else 0);
 
     const qsa_bufs: u64 = if (has_qsa)
-        qsa_layers *| (3 + @as(u64, if (has_score) 1 else 0))
+        qsa_buf_layers *| (3 + @as(u64, if (has_score) 1 else 0))
     else
         0;
     const ssm_bufs: u64 = linear_layers *| (4 + (if (has_spec) @as(u64, 3) + @intFromBool(spec_state_slots > 0) else @as(u64, 0))) +|
         (if (config.ple_layer_idx >= 0) @as(u64, if (has_spec) 3 else 2) else 0);
     const active_tail = offloaded_layers *| offload_pinned_tail_slabs *| @as(u64, layout.page_bytes);
-    // Temporary short-context dense staging (`<= indexer_budget + ratio`, retired on dense->sparse transition).
+    // Temporary short-context dense staging (`<= indexer_budget + ratio`, retired on dense->sparse transition)
+    // plus the bounded local-window MTP head KV and pooled QSA bank (always RAM-resident).
     const base_trunk_kv = bills_policy.kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits);
     const head_kv: u64 = if (has_mtp) headKvPerToken(config) orelse 0 else 0;
     const dense_cap: u64 = if (config.indexer_budget > 0)
         std.mem.alignForward(u64, @as(u64, config.indexer_budget) +| @max(config.indexer_compress_ratio, 1), kv_cache.KVCache.chunk_step)
     else
         0;
+    const ratio_u64: u64 = @max(@as(u64, config.indexer_compress_ratio), 1);
+    const mtp_qsa_blocks: u64 = if (has_mtp and has_qsa)
+        std.mem.alignForward(u64, @max(std.math.divCeil(u64, @as(u64, config.indexer_budget), ratio_u64) catch unreachable, 1), kv_cache.KVCache.chunk_step)
+    else
+        0;
+    const mtp_qsa_fixed: u64 = mtp_qsa_blocks *| qsa_blk_row;
     const dense_staging = dense_cap *| (base_trunk_kv +| head_kv) +| kv_cache.KVCache.chunk_step *| extra_trunk_kv;
     const kv_bufs: u64 = if (dense_staging > 0)
         @as(u64, if (kv_bits >= 16) 2 else 6) *| attn_layers +|
@@ -634,7 +635,7 @@ pub fn ledgerTermsOffloaded(
     else
         0;
 
-    const fixed_raw = qsa_floor +| qsa_rings +| ssm_pairs +| ple_pairs +| spec_bytes +| active_tail +| dense_staging +| max_verify *| (extra_trunk_kv +| trunk_qsa +| head_qsa +| page_idx_rate);
+    const fixed_raw = qsa_floor +| mtp_qsa_fixed +| qsa_rings +| ssm_pairs +| ple_pairs +| spec_bytes +| active_tail +| dense_staging +| max_verify *| (extra_trunk_kv +| trunk_qsa +| page_idx_rate);
     const fixed = fixed_raw +| (std.math.divCeil(u64, fixed_raw, pool_class.steps) catch unreachable) +|
         (kv_bufs +| qsa_bufs +| ssm_bufs) *| pool_class.page_bytes;
 

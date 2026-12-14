@@ -321,6 +321,7 @@ pub fn SpecTraits(comptime HeadT: type, comptime CacheT: type) type {
         cost_surface: ?*const fn (HeadT, *const Trunk, KVQuantConfig) spec_kind.MtpCostSurface = null,
         ev_seed: ?*const fn (HeadT) ?spec_types.EvSeed = null,
         set_ev_seed: ?*const fn (HeadT, [mtp_mod.MAX_DEPTH]f32, u32) void = null,
+        local_history_window: ?*const fn (HeadT, *const Trunk) ?spec_types.LocalHistoryWindow = null,
 
         // Arch-level speculation & DFlash2 hooks.
         drafter_diag: ?*const fn () drafter_rows.Diag = null,

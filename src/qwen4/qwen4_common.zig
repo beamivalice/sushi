@@ -130,7 +130,7 @@ pub fn applyClosure(compiled: ?mlx.mlx_closure, inputs: []const mlx.mlx_array) !
 pub fn beginMropeChunk(self: *Trunk, ctx: *ForwardCtx, offset: usize, seq_len: usize, dtype: mlx.mlx_dtype) !void {
     const q = &ctx.arch_ctx.qwen4;
     const positions = q.mrope() orelse return;
-    if (seq_len <= 1 or offset + seq_len > positions.total) return;
+    if (seq_len <= 1 or positions.base + offset + seq_len > positions.total) return;
     const cs = try self.mropeCosSinAt(positions, offset, 1, seq_len, dtype);
     q.mrope_cos_cur = cs.cos;
     q.mrope_sin_cur = cs.sin;
