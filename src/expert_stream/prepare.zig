@@ -192,6 +192,10 @@ pub fn PrepareFor(comptime Deps: type) type {
 
         /// A dry recording's split bank for a staged wide route: cache + upper-bound spill pools per rate group.
         pub fn prepareDrySplit(self: *Engine, layer_index: u16, occurrences: []const u16) !Prepared {
+            return prepareDrySplitOn(self, layer_index, occurrences, self.s);
+        }
+
+        pub fn prepareDrySplitOn(self: *Engine, layer_index: u16, occurrences: []const u16, s: mlx.mlx_stream) !Prepared {
             if (layer_index >= self.layers.len) return error.ExpertLayerOutOfRange;
             const layer = &self.layers[layer_index];
             if (!layer.active) return error.ExpertLayerAbsent;
@@ -213,7 +217,7 @@ pub fn PrepareFor(comptime Deps: type) type {
             const remapped = try self.allocator.alloc(u16, occurrences.len);
             errdefer self.allocator.free(remapped);
             for (occurrences, remapped) |expert, *d| d.* = @intCast(cache_base[gl.groups.groupOf(expert)]);
-            const bank = try splitBank(self, gl, overflow[0..gl.groups.count], self.s);
+            const bank = try splitBank(self, gl, overflow[0..gl.groups.count], s);
             return .{ .allocator = self.allocator, .remapped = remapped, .quantized = true, .workspace = true, .ragged = bank, .split = bank };
         }
 
@@ -355,6 +359,11 @@ pub fn PrepareFor(comptime Deps: type) type {
 
         /// Joins an active `startPrefillSplit`, publishes filled slabs, and remaps `occurrences` via the split map.
         pub fn finishPrefillSplit(self: *Engine, occurrences: []const u16) !Prepared {
+            return finishPrefillSplitOn(self, occurrences, self.s);
+        }
+
+        /// `finishPrefillSplit` building the deferred split bank on stream `s` (for Cooler callers whose stream differs from `self.s`).
+        pub fn finishPrefillSplitOn(self: *Engine, occurrences: []const u16, s: mlx.mlx_stream) !Prepared {
             if (self.prefill_task) |task| {
                 const layer_idx: ?u16 = if (self.prefill_prep) |*prep| if (prep.staged) |st| st.layer else null else null;
                 const res = waitPrefillTaskWithYield(self, task, layer_idx);
@@ -383,7 +392,7 @@ pub fn PrepareFor(comptime Deps: type) type {
                 try Deps.keepRead(self, st.layer, st.scale_reads.items);
                 st.scale_reads.clearRetainingCapacity();
                 try stageEnd(self, &prepared);
-                if (prepared.ragged == null) _ = try self.stageBankOn(&prepared, self.s);
+                if (prepared.ragged == null) _ = try self.stageBankOn(&prepared, s);
             }
             const mapped = try self.allocator.alloc(u16, occurrences.len);
             errdefer self.allocator.free(mapped);

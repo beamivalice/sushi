@@ -877,14 +877,26 @@ pub const PrefillJob = struct {
         // chunk-locally. Boundary alignment is in ABSOLUTE position
         // (pos + offset), so the saved snapshot list is correct for
         // the full prompt, not the truncated tail.
-        const step_chunk = stepChunkWidth(self.cur_chunk, cap);
+        const base_step = stepChunkWidth(self.cur_chunk, cap);
         // A packed prompt's chunk loop is its one joint span: the arrival already computed it, so the end is the
         // loop end regardless of the width this step would have taken solo.
         const pack_end: ?usize = if (self.packed_row != null and self.ctx.prefilled != null) self.loop_end else null;
-        const end = if (pack_end) |pe| pe else if (self.arch_request != null)
+        const step_chunk = if (pack_end == null and cap == 0 and !self.has_vision and !self.mtp_active and !self.dflash_active)
+            arch_cooler.macroPrefillChunkMax(xfm, base_step)
+        else
+            base_step;
+        var end = if (pack_end) |pe| pe else if (self.arch_request != null)
             prefix_arch.requestChunkEnd(self.pos, self.loop_end, step_chunk, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive)
         else
             prefill_plan.chunkEndFor(xfm.config.static_prefill_chunk != 0, self.pos, self.loop_end, step_chunk, self.want_ssm_cp, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive);
+        const is_macro_chunk = step_chunk > base_step and (end - self.pos) > base_step;
+        if (is_macro_chunk) {
+            const rem_tail = (end - self.pos) % base_step;
+            if (rem_tail > 0 and rem_tail <= 16) {
+                end = self.pos + ((end - self.pos) / base_step) * base_step;
+            }
+        }
+        const use_macro_host = step_chunk > base_step and (end - self.pos) > base_step;
         if (self.has_vision) ctx.vision_splice_offset = self.vision_rows_consumed;
         // The model reads the next forward's Engram rows while this chunk runs: the next chunk, or the final span.
         if (prefix_arch.restorePointModel(xfm)) {
@@ -905,8 +917,13 @@ pub const PrefillJob = struct {
         defer ctx.holds_point = false;
         const chunk_len: c_int = @intCast(end - self.pos);
         const chunk_shape = [_]c_int{ 1, chunk_len };
-        const chunk_input = try generate_mod.idsArray(xfm, @ptrCast(&self.ids_i32[self.pos]), &chunk_shape);
-        defer _ = mlx.mlx_array_free(chunk_input);
+        const chunk_input = if (use_macro_host)
+            mlx.mlx_array_new()
+        else
+            try generate_mod.idsArray(xfm, @ptrCast(&self.ids_i32[self.pos]), &chunk_shape);
+        defer if (chunk_input.ctx != null) {
+            _ = mlx.mlx_array_free(chunk_input);
+        };
 
         const chunk_start_ns = if (self.trace_enabled) self.prefill_sw.read() else 0;
         var chunk_hidden_all = mlx.mlx_array_new();
@@ -932,7 +949,9 @@ pub const PrefillJob = struct {
         ctx.skip_lm_head = true;
         defer ctx.skip_lm_head = false;
         const chunk_mtp = self.mtp_active and end > self.mtp_start_pos;
-        const chunk_logits = if (chunk_mtp) blk: {
+        const chunk_logits = if (use_macro_host)
+            (try arch_cooler.forwardMacroPrefillIds(xfm, ctx, self.ids_i32[self.pos..end])) orelse unreachable
+        else if (chunk_mtp) blk: {
             var last_unused = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(last_unused);
             break :blk try xfm.forwardWithCaptureAll(ctx, chunk_input, &last_unused, &chunk_hidden_all);

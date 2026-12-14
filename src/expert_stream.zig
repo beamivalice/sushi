@@ -832,6 +832,10 @@ pub const Engine = struct {
         return prepare_ops.prepareDrySplit(self, layer_index, occurrences);
     }
 
+    pub fn prepareDrySplitOn(self: *Engine, layer_index: u16, occurrences: []const u16, s: mlx.mlx_stream) !Prepared {
+        return prepare_ops.prepareDrySplitOn(self, layer_index, occurrences, s);
+    }
+
     pub fn prepareHost(self: *Engine, layer_index: u16, occurrences: []const u16) !Prepared {
         return prepare_ops.prepareHost(self, layer_index, occurrences);
     }
@@ -858,6 +862,10 @@ pub const Engine = struct {
 
     pub fn finishPrefillSplit(self: *Engine, occurrences: []const u16) !Prepared {
         return prepare_ops.finishPrefillSplit(self, occurrences);
+    }
+
+    pub fn finishPrefillSplitOn(self: *Engine, occurrences: []const u16, s: mlx.mlx_stream) !Prepared {
+        return prepare_ops.finishPrefillSplitOn(self, occurrences, s);
     }
 
     pub fn cancelPrefillSplit(self: *Engine) void {

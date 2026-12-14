@@ -476,6 +476,14 @@ pub fn forward(xfm: Model, ctx: *trunk.ForwardCtx, ids: mlx.mlx_array) !mlx.mlx_
     return serving.forwardDsv41With(xfm, ctx, ids, xfm.arch_state.dsv41.model.?);
 }
 
+pub fn macroPrefillChunkMax(xfm: Model, base_step: usize) usize {
+    return @import("dsv41_macro.zig").chunkMaxFor(xfm, base_step);
+}
+
+pub fn forwardMacroPrefillIds(xfm: Model, ctx: *trunk.ForwardCtx, ids: []const i32) !mlx.mlx_array {
+    return serving.forwardDsv41HostIds(xfm, ctx, ids);
+}
+
 // DeepSeek drafts with DSpark from its own stages and loads no DFlash drafter, so nothing projects through the shell's
 // empty head.
 pub const lmHeadForDraft = SampleHost.lmHeadForDraft;
@@ -763,6 +771,8 @@ pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTrait
     .sample_end = sampleEnd,
     .sample_fail = sampleFail,
     .forward_ids = forwardIds,
+    .macro_prefill_chunk_max = macroPrefillChunkMax,
+    .forward_macro_prefill_ids = forwardMacroPrefillIds,
     .serve_install = flags.serve.install,
     .serve_uninstall = flags.serve.uninstall,
     .serve_pool_capped = flags.serve.poolCapped,

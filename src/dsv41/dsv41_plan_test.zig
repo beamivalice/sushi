@@ -12,6 +12,7 @@ const dsv41_weights = @import("dsv41_weights.zig");
 const dsv41_forward = @import("dsv41_forward.zig");
 const dsv41_contract = @import("dsv41_contract.zig");
 const dsv41_plan = @import("dsv41_plan.zig");
+const dsv41_macro = @import("dsv41_macro.zig");
 const exl3 = @import("sushi_exl3");
 
 const Packed = struct {
@@ -1600,4 +1601,84 @@ test "dsv41 plan: GroupTicks.covering collapses 3D Cartesian product to 1D ortho
     try testing.expect(ticks_comp.ran > ticks.ran);
     for (1..ticks_comp.draftMax(1) + 1) |w| try testing.expect(rec_comp.drf_first_k1[w]);
     for (1..ticks_comp.draftMax(2) + 1) |w| try testing.expect(rec_comp.drf_first_k2[w]);
+}
+
+test "dsv41 macro: GPU run() matches chunked wideState+wideAhead for both final and state-only modes, and kv_offload disables macro (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    const per_expert: u64 = 256 * 128 * 3 * 64 / 128;
+    var pack = try Packed.openWithBudget("DSV41_STQ_TINY", false, 3 * 8 * per_expert);
+    defer pack.deinit();
+    const m = pack.mdl;
+    const stq = dsv41_state.stqExpertsOf(pack.loaded.xfm) orelse return error.MissingExpertStream;
+    const engine = stq.engine;
+    try testing.expect(!engine.plan.resident);
+    const split = m.ced_split orelse return error.SkipZigTest;
+    try testing.expect(split > 0 and split < m.cfg.layers);
+
+    const own = dsv41_model.ownBegin(m);
+    defer dsv41_model.ownEnd(m, own);
+    const lent = dsv41_model.lendOwn(m);
+    defer lent.end();
+
+    const sub_rows: usize = @max(@as(usize, 24), m.cfg.window);
+    const n_total: usize = 2 * sub_rows;
+    const reach: usize = @min(@as(usize, m.cfg.max_pos), n_total + 16);
+    try testing.expect(reach >= n_total + 1);
+
+    const plans = try dsv41_plan.record(m, testing.allocator, reach, sub_rows, 0);
+    m.plans = plans;
+    try dsv41_plan.makeArenaWithBorrow(m, plans, engine);
+
+    const ids = try testing.allocator.alloc(u32, n_total);
+    defer testing.allocator.free(ids);
+    for (ids, 0..) |*tok, i| tok.* = @intCast((i * 11 + 5) % m.cfg.vocab);
+    const follow_tok = [_]u32{@intCast((n_total * 11 + 5) % m.cfg.vocab)};
+
+    // 1. Reference chunked prefill (wideState on sub-batch 0 + wideAhead on sub-batch 1) + 1 decode step.
+    try dsv41_model.reserveNew(m, reach);
+    try dsv41_plan.wideState(m, ids[0..sub_rows], null, &.{});
+    const ref_final_lg = try dsv41_plan.wideAhead(m, ids[sub_rows..n_total], .last, null, &.{});
+    defer _ = mlx.mlx_array_free(ref_final_lg);
+    const ref_final = try testing.allocator.dupe(f32, try evalSlice(ref_final_lg));
+    defer testing.allocator.free(ref_final);
+    const ref_next_lg = try dsv41_plan.run(m, &follow_tok, .last, null);
+    defer _ = mlx.mlx_array_free(ref_next_lg);
+    const ref_next = try testing.allocator.dupe(f32, try evalSlice(ref_next_lg));
+    defer testing.allocator.free(ref_next);
+    dsv41_model.resetState(m);
+
+    // 2. Macro final mode (want_opt = .last): matches chunked prefill logits and leaves identical KV state.
+    try dsv41_model.reserveNew(m, reach);
+    const mac_final_lg = try dsv41_macro.run(m, ids, .last, engine);
+    defer _ = mlx.mlx_array_free(mac_final_lg);
+    const mac_final = try testing.allocator.dupe(f32, try evalSlice(mac_final_lg));
+    defer testing.allocator.free(mac_final);
+    const mac_next_lg = try dsv41_plan.run(m, &follow_tok, .last, null);
+    defer _ = mlx.mlx_array_free(mac_next_lg);
+    const mac_next = try testing.allocator.dupe(f32, try evalSlice(mac_next_lg));
+    defer testing.allocator.free(mac_next);
+    try testing.expectEqual(ref_final.len, mac_final.len);
+    for (ref_final, mac_final) |a, b| try testing.expectApproxEqAbs(a, b, 1e-2);
+    for (ref_next, mac_next) |a, b| try testing.expectApproxEqAbs(a, b, 1e-2);
+    dsv41_model.resetState(m);
+
+    // 3. Macro state-only mode (want_opt = null): leaves identical KV state so subsequent decode matches.
+    try dsv41_model.reserveNew(m, reach);
+    defer dsv41_model.resetState(m);
+    const mac_state_lg = try dsv41_macro.run(m, ids, null, engine);
+    try testing.expect(mac_state_lg.ctx == null);
+    const mac_state_next_lg = try dsv41_plan.run(m, &follow_tok, .last, null);
+    defer _ = mlx.mlx_array_free(mac_state_next_lg);
+    const mac_state_next = try testing.allocator.dupe(f32, try evalSlice(mac_state_next_lg));
+    defer testing.allocator.free(mac_state_next);
+    for (ref_next, mac_state_next) |a, b| try testing.expectApproxEqAbs(a, b, 1e-2);
+
+    // 4. kv_offload != null guard in staticEligible flips true -> false cleanly.
+    if (dsv41_macro.staticEligible(m, engine)) {
+        const saved_kv = m.kv_offload;
+        defer m.kv_offload = saved_kv;
+        var dummy_kv: @typeInfo(@typeInfo(@TypeOf(m.kv_offload)).optional.child).pointer.child = undefined;
+        m.kv_offload = &dummy_kv;
+        try testing.expect(!dsv41_macro.staticEligible(m, engine));
+    }
 }

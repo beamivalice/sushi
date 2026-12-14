@@ -378,6 +378,9 @@ When it engages:
   split (`cedFork`), so its served logits are the CED logits.
 - Load line: `[dsv41] CED: layers 20..39 run the last 128 rows of a prefill chunk`. Each chunk logs
   `[dsv41] CED prefill: N rows encoder-only, replay 128 rows` at debug.
+- Single-GPU streamed STQ loads (`dsv41_macro.zig`, `kv_offload == null`) widen cold multi-chunk prefills layer-major across
+  `K` sub-batches (`<= 2,048` rows each inside the existing wide arena), reading each encoder layer's split bank once from SSD
+  while overlapping with embeddings/Attention and merging sub-batch MoE dispatches (`[dsv41-macro]`).
 
 <a id="prefill-width"></a>
 A row's result does not depend on the rows beside it:

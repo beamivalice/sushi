@@ -14,6 +14,7 @@ const log = @import("../log.zig");
 const timeline = @import("../timeline_trace.zig");
 const builtin = @import("builtin");
 const cfg_mod = @import("dsv41_config.zig");
+pub const cfg_mod_max_engram = cfg_mod.max_engram;
 const mlx_pages = @import("../mlx_pages.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const qat_mod = @import("dsv41_qat.zig");
