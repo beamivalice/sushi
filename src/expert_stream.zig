@@ -62,7 +62,7 @@ pub const activeFillWaitHook = prepare_mod.activeFillWaitHook;
 
 pub const Options = struct {
     io_workers: usize = prefetch_mod.SERVE_FILL_WORKERS,
-    bounce_size: usize = 64 * 1024 * 1024,
+    bounce_size: usize = 16 * 1024 * 1024,
     layout: quant.Layout = .bf16_fused,
     /// A drop the engine frees with itself once `initWithOptions` returns; `geometry.drop` must point at it.
     drop_owned: ?*expert_usage.Drop = null,
