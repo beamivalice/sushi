@@ -265,8 +265,9 @@ fn gatedFullAttnImpl(
     var batch_binds: [MAX_BATCH_ROWS]OffloadBind = @splat(.{});
     var batch_binds_valid = false;
     if (offload_rt) |rt| {
+        const seq_u: usize = @intCast(@max(seq_len, 0));
         if (ctx.batch_slots) |slots| {
-            var all_ok = slots.len <= MAX_BATCH_ROWS and batchNeedsOffload(slots, layer);
+            var all_ok = slots.len <= MAX_BATCH_ROWS and batchNeedsOffload(cfg, slots, layer, seq_u);
             if (all_ok) {
                 for (slots, 0..) |sc, i| {
                     const se = qwen4_qsa.qsaSlotEntry(sc, layer);
@@ -282,7 +283,7 @@ fn gatedFullAttnImpl(
                 }
             }
             batch_binds_valid = all_ok;
-        } else if (needsOffload(entry)) {
+        } else if (needsOffloadAt(cfg, entry, layer, @intCast(@max(cache_len, 0)), seq_u)) {
             single_bind = try qwen4OffloadBindSlot(self, rt, cache, entry, layer);
             if (single_bind) |bind| {
                 if (!api.core_mod.dryOn()) {
@@ -1345,8 +1346,9 @@ pub fn qwen4AttnProjectedBatch(
     if (offload_rt != null and sparse) return false;
     var offload_binds: [ATTN_PROJECTED_BATCH_MAX]?OffloadBind = @splat(null);
     if (offload_rt) |rt| {
+        const seq_u: usize = @intCast(@max(seq_len, 0));
         for (ctxs, entries, 0..) |ctx, entry, i| {
-            if (!needsOffload(entry)) continue;
+            if (!needsOffloadAt(cfg, entry, layer, ctx.cache.seqLen(layer), seq_u)) continue;
             const bind = (try qwen4OffloadBindSlot(self, rt, ctx.cache, entry, layer)) orelse return false;
             if (rt.layerState(bind.req_slot, bind.layer_ord).dense_retired) return false;
             offload_binds[i] = bind;
@@ -2068,6 +2070,41 @@ const qwen4_offload_vtable: qwen4_qsa.OffloadVTable = .{
     .release = OffloadRt.releaseCallback,
 };
 
+/// Token length below which `--kv-offload on` stays purely on dense KV (zero slab binding,
+/// per-step slab mirror-append, or teardown `.kvp` hash/snapshot). Dense KV is pre-allocated up to
+/// `min(end_tokens, indexer_budget + ratio)` in `qwen4_store.reserveFor`, and
+/// `qwen4OffloadMigrateDenseToSlab` migrates `0..pos0` once when a sequence crosses this limit —
+/// safely before sparse QSA activates at `budget + ratio`.
+/// MTP head (`is_mtp == true`) crosses 64 tokens later than trunk so trunk is always bound first
+/// (matching `bindSlotForMtp` deterministically by `trunk_key` under multi-slot concurrency).
+pub fn offloadDeferTokens(cfg: *const trunk_mod.ModelConfig, is_mtp: bool) usize {
+    if (std.c.getenv("SUSHI_KV_OFFLOAD_BENCH_HYDRATE_TOKENS")) |raw| {
+        const s = std.mem.sliceTo(raw, 0);
+        if (s.len > 0 and !std.mem.eql(u8, s, "0")) return 256;
+    }
+    const budget: usize = cfg.indexer_budget;
+    if (budget == 0) return 256;
+    const margin: usize = if (is_mtp) 64 else 128;
+    return budget -| margin;
+}
+
+/// Whether a QSA layer entry at `(pos0, seq_len)` needs an offload slab slot.
+/// Short requests (`pos0 + seq_len <= offloadDeferTokens(cfg, is_mtp)`) stay dense even when
+/// `max_tokens` reserves a large `end_rows`. A bound entry always stays bound, including after rollback.
+pub fn needsOffloadAt(
+    cfg: *const trunk_mod.ModelConfig,
+    entry: *const SSMCacheEntry,
+    layer: u32,
+    pos0: usize,
+    seq_len: usize,
+) bool {
+    const acc = qwen4_qsa.qsaAccelConst(entry);
+    if (api.core_mod.dryOn() or acc.offload_bound) return true;
+    const is_mtp = cfg.num_hidden_layers > 0 and layer == cfg.num_hidden_layers;
+    const limit = offloadDeferTokens(cfg, is_mtp);
+    return pos0 +| seq_len > limit;
+}
+
 // Short warmups stay dense until their reservation grows. A bound entry always
 // keeps its slot, including after rollback.
 pub fn needsOffload(entry: *const SSMCacheEntry) bool {
@@ -2076,8 +2113,10 @@ pub fn needsOffload(entry: *const SSMCacheEntry) bool {
 }
 
 // A short peer must never send an already-retired sparse history back to dense KV.
-fn batchNeedsOffload(slots: []const *ForwardCtx, layer: u32) bool {
-    for (slots) |sc| if (needsOffload(qwen4_qsa.qsaSlotEntry(sc, layer))) return true;
+fn batchNeedsOffload(cfg: *const trunk_mod.ModelConfig, slots: []const *ForwardCtx, layer: u32, seq_len: usize) bool {
+    for (slots) |sc| {
+        if (needsOffloadAt(cfg, qwen4_qsa.qsaSlotEntry(sc, layer), layer, sc.cache.seqLen(layer), seq_len)) return true;
+    }
     return false;
 }
 
@@ -2123,6 +2162,8 @@ fn qwen4OffloadMigrateDenseToSlab(
     if (st.pos != 0 or layer >= cache.entries.len) return;
     const ent = &cache.entries[layer];
     if (!ent.initialized or ent.offset == 0) return;
+    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    defer if (owned_wide) |w| w.end();
     var dv = try cache.denseView(layer, s);
     defer dv.deinit();
     const kv_len: usize = @intCast(mlx.getShape(dv.k)[2]);
@@ -2662,20 +2703,35 @@ fn qwen4OffloadDispatchBatched(
     return Trunk.concatAxis0(self.s, parts[0..slots.len]);
 }
 
-test "qwen4 kv_offload keeps mixed batches on slabs when a short slot joins" {
+test "qwen4 kv_offload defers short prompts until budget margin and keeps bound peers on slabs" {
+    const cfg = trunk_mod.ModelConfig{ .num_hidden_layers = 40, .indexer_budget = 2048, .indexer_compress_ratio = 4 };
+    var caches: [2]KVCache = .{
+        try KVCache.initWithConfig(testing.allocator, 1, .dense),
+        try KVCache.initWithConfig(testing.allocator, 1, .dense),
+    };
+    defer for (&caches) |*c| c.deinit();
     var entries: [2]SSMCacheEntry = @splat(.{ .conv_state = .{}, .ssm_state = .{}, .initialized = false });
     var ctxs: [2]ForwardCtx = undefined;
-    for (&ctxs, &entries) |*ctx, *entry| {
+    for (&ctxs, &entries, &caches) |*ctx, *entry, *cache| {
+        ctx.cache = cache;
         ctx.arch_ctx = .{ .qwen4 = .{ .qsa_entry = entry } };
-        qwen4_qsa.qsaAccel(entry).end_rows = 256;
+        // Even with a large reserved `end_rows`, short active lengths stay dense until crossing 1920.
+        qwen4_qsa.qsaAccel(entry).end_rows = 32768;
+        cache.entries[0].initialized = true;
+        cache.entries[0].offset = 384;
     }
     const slots = [_]*ForwardCtx{ &ctxs[0], &ctxs[1] };
-    try testing.expect(!batchNeedsOffload(&slots, 0));
-    qwen4_qsa.qsaAccel(&entries[1]).end_rows = 4096;
-    try testing.expect(batchNeedsOffload(&slots, 0));
-    qwen4_qsa.qsaAccel(&entries[1]).end_rows = 128;
+    try testing.expect(!batchNeedsOffload(&cfg, &slots, 0, 1));
+    // Trunk crosses at 1920, MTP crosses 64 tokens later at 1984 so trunk binds first.
+    try testing.expect(!needsOffloadAt(&cfg, &entries[0], 0, 1919, 1));
+    try testing.expect(needsOffloadAt(&cfg, &entries[0], 0, 1920, 1));
+    try testing.expect(!needsOffloadAt(&cfg, &entries[0], cfg.num_hidden_layers, 1983, 1));
+    try testing.expect(needsOffloadAt(&cfg, &entries[0], cfg.num_hidden_layers, 1984, 1));
+    caches[1].entries[0].offset = 1920;
+    try testing.expect(batchNeedsOffload(&cfg, &slots, 0, 1));
+    caches[1].entries[0].offset = 128;
     qwen4_qsa.qsaAccel(&entries[1]).offload_bound = true;
-    try testing.expect(batchNeedsOffload(&slots, 0));
+    try testing.expect(batchNeedsOffload(&cfg, &slots, 0, 1));
 }
 
 test "qwen4 offload rollback keeps dense crossing rows and reconstructs causal slab picks" {

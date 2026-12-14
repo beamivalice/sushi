@@ -729,9 +729,12 @@ pub fn mtpHeadForceBatched() bool {
     return qwen4_common.mtp_head_force_batched_override orelse false;
 }
 
-fn mixedOffloadRows(rows: []const Qwen4MtpBatchRow) bool {
-    const first = qwen4_attn.needsOffload(&rows[0].st.entry);
-    for (rows[1..]) |r| if (qwen4_attn.needsOffload(&r.st.entry) != first) return true;
+fn mixedOffloadRows(cfg: *const trunk_mod.ModelConfig, rows: []const Qwen4MtpBatchRow, seqs: []const c_int) bool {
+    const mtp_layer: u32 = cfg.num_hidden_layers;
+    const first = qwen4_attn.needsOffloadAt(cfg, &rows[0].st.entry, mtp_layer, rows[0].st.seq_offset, @intCast(@max(seqs[0], 0)));
+    for (rows[1..], seqs[1..]) |r, sq| {
+        if (qwen4_attn.needsOffloadAt(cfg, &r.st.entry, mtp_layer, r.st.seq_offset, @intCast(@max(sq, 0))) != first) return true;
+    }
     return false;
 }
 
@@ -895,7 +898,7 @@ pub fn qwen4MtpForwardBatched(
         } else true;
         // A short prompt may have no trunk slot to pair with an MTP slab. Keep
         // mixed eligibility on the per-slot attention path while joining the MLP.
-        const mixed_offload = self.arch_state.qwen4.kv_offload != null and mixedOffloadRows(rows);
+        const mixed_offload = self.arch_state.qwen4.kv_offload != null and mixedOffloadRows(&self.config, rows, seqs[0..rows.len]);
         // Legacy MLX uses dynamic RoPE and multi-row projections for stacked attention.
         // Preserve its solo head arithmetic before feeding the stream back into the next draft.
         const batch_attn = equal_seq and rows.len > 1 and !mixed_offload and

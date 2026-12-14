@@ -2169,7 +2169,7 @@ pub fn forwardQwen4PrefillRows(
     std.debug.assert(n >= 1 and n <= MAX_BATCH_ROWS and ctxs.len == n and rows.len == n);
     const ml = self.moe_layers orelse return error.PackedPrefillUnsupported;
     const cfg = &self.config;
-    if (self.arch_state.qwen4.kv_offload != null or activeLoopOf(self) != null) return error.PackedPrefillUnsupported;
+    if (activeLoopOf(self) != null) return error.PackedPrefillUnsupported;
     const hc: c_int = @intCast(cfg.hc_count);
     var seqs: [MAX_BATCH_ROWS]c_int = undefined;
     var starts: [MAX_BATCH_ROWS]c_int = undefined;
@@ -2186,6 +2186,12 @@ pub fn forwardQwen4PrefillRows(
         kv_end = @max(kv_end, offsets[i] + @as(u64, @intCast(seqs[i])));
         self.fwd_gen +%= 1;
         gens[i] = self.fwd_gen;
+    }
+    if (self.arch_state.qwen4.kv_offload != null) {
+        if (kv_end > qwen4_attn.offloadDeferTokens(cfg, false)) return error.PackedPrefillUnsupported;
+        for (ctxs) |ctx| if (ctx.ssm_entries) |es| {
+            for (es) |*e| if (qwen4_qsa_state.qsaAccelConst(e).offload_bound) return error.PackedPrefillUnsupported;
+        };
     }
     // A joined prefill can outgrow both the shared trellis row kernel and
     // the routed decode kernel while an individual prompt still fits.
