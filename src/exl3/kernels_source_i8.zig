@@ -651,22 +651,19 @@ pub const DENSE_ROW32_I8_SOURCE: [:0]const u8 =
     \\      if (sub == 0u) op_mul.run(left, right, cT);
     \\      else op_acc.run(left, right, cT);
     \\    }
-    \\    const float s0 = xs[xsb0 + kb], s1 = xs[xsb1 + kb], s2 = xs[xsb2 + kb], s3 = xs[xsb3 + kb];
+    \\    // Consume each fragment with its scale to shorten their live ranges in the 32-row path.
+    \\    const float s0 = xs[xsb0 + kb];
     \\    const float4 v0 = float4(cT[0], cT[1], cT[2], cT[3]);
+    \\    acc0 = __builtin_expect(s0 < 0.0f, 0) ? acc0 + ldexp(v0 * (-s0), int4(-64)) : metal::fma(v0, float4(s0), acc0);
+    \\    const float s1 = xs[xsb1 + kb];
     \\    const float4 v1 = float4(cT[4], cT[5], cT[6], cT[7]);
+    \\    acc1 = __builtin_expect(s1 < 0.0f, 0) ? acc1 + ldexp(v1 * (-s1), int4(-64)) : metal::fma(v1, float4(s1), acc1);
+    \\    const float s2 = xs[xsb2 + kb];
     \\    const float4 v2 = float4(cT[8], cT[9], cT[10], cT[11]);
+    \\    acc2 = __builtin_expect(s2 < 0.0f, 0) ? acc2 + ldexp(v2 * (-s2), int4(-64)) : metal::fma(v2, float4(s2), acc2);
+    \\    const float s3 = xs[xsb3 + kb];
     \\    const float4 v3 = float4(cT[12], cT[13], cT[14], cT[15]);
-    \\    if (__builtin_expect((s0 < 0.0f) || (s1 < 0.0f) || (s2 < 0.0f) || (s3 < 0.0f), 0)) {
-    \\      acc0 = s0 < 0.0f ? acc0 + ldexp(v0 * (-s0), int4(-64)) : metal::fma(v0, float4(s0), acc0);
-    \\      acc1 = s1 < 0.0f ? acc1 + ldexp(v1 * (-s1), int4(-64)) : metal::fma(v1, float4(s1), acc1);
-    \\      acc2 = s2 < 0.0f ? acc2 + ldexp(v2 * (-s2), int4(-64)) : metal::fma(v2, float4(s2), acc2);
-    \\      acc3 = s3 < 0.0f ? acc3 + ldexp(v3 * (-s3), int4(-64)) : metal::fma(v3, float4(s3), acc3);
-    \\    } else {
-    \\      acc0 = metal::fma(v0, float4(s0), acc0);
-    \\      acc1 = metal::fma(v1, float4(s1), acc1);
-    \\      acc2 = metal::fma(v2, float4(s2), acc2);
-    \\      acc3 = metal::fma(v3, float4(s3), acc3);
-    \\    }
+    \\    acc3 = __builtin_expect(s3 < 0.0f, 0) ? acc3 + ldexp(v3 * (-s3), int4(-64)) : metal::fma(v3, float4(s3), acc3);
     \\  }
     \\  if (FOLD != 0) {
     \\    const uint ob_col = ob * 128u + lane;
