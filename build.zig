@@ -137,7 +137,7 @@ pub fn build(b: *std.Build) void {
     const exe = b.addExecutable(.{ .name = "sushi", .root_module = mod });
     exe.headerpad_max_install_names = true;
 
-    const sushi_metallibs = metallib.addSushiMetallib(b, target, archs, folders);
+    const sushi_metallibs = metallib.addSushiMetallib(b, archs, folders);
     const install_metallib = b.addInstallFileWithDir(sushi_metallibs.ship, .lib, "sushi.metallib");
     const install_manifest = b.addInstallFileWithDir(sushi_metallibs.manifest, .lib, "sushi.metallib.manifest.json");
     const install_ubench_metallib = b.addInstallFileWithDir(sushi_metallibs.with_tests, .lib, "sushi-ubench.metallib");
