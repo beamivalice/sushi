@@ -685,6 +685,7 @@ pub const Engine = struct {
     }
 
     pub fn beginForward(self: *Engine) void {
+        if (self.prefetcher) |pf| pf.clearEncodeHolds();
         for (self.layers) |*layer| layer.stats = .{};
         self.route_linear = .{};
         self.route_full = .{};
@@ -737,7 +738,10 @@ pub const Engine = struct {
         const read_total = self.fillStats().bytes_read;
         expert_stats.process.recordForward(.{ .wall_ns = wall_ns, .routes = acc.union_members, .hits = acc.hits, .fill_bytes = acc.fill_bytes, .fill_ns = acc.fill_ns, .ssd_read_bytes = read_total -| self.read_reported });
         self.read_reported = read_total;
-        if (self.prefetcher) |pf| pf.refillCredit(wall_ns, acc.fill_bytes);
+        if (self.prefetcher) |pf| {
+            pf.clearEncodeHolds();
+            pf.refillCredit(wall_ns, acc.fill_bytes);
+        }
         // A load whose every expert is resident streams nothing: its breakdown is all zeros, shown only at debug level.
         if (!log.isDebug() and self.allResident()) return;
         const scheduled = self.forward_count <= 2 or self.forward_count % BREAKDOWN_EVERY == 0;
@@ -940,6 +944,18 @@ pub const Engine = struct {
 
     pub fn prefetchWait(self: *Engine, layer: u16) void {
         prefetch_ops.prefetchWait(self, layer);
+    }
+
+    pub fn prefetchDetachForEncode(self: *Engine, layer: u16) void {
+        prefetch_ops.prefetchDetachForEncode(self, layer);
+    }
+
+    pub fn prefetchClaimSpec(self: *Engine, layer: u16, occurrences: []const u16, map: []const i32) void {
+        prefetch_ops.prefetchClaimSpec(self, layer, occurrences, map);
+    }
+
+    pub fn prefetchClaimRoute(self: *Engine, layer: u16, occurrences: []const u16) void {
+        prefetch_ops.prefetchClaimRoute(self, layer, occurrences);
     }
 
     pub fn prefetchQuiesce(self: *Engine) void {

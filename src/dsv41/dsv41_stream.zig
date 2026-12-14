@@ -668,7 +668,7 @@ pub const StqStream = struct {
         } else blk: {
             if (self.engine.prefetcher) |pf| {
                 self.settles +%= 1;
-                if (self.settles % 4096 == 0) log.info("[expert-stream] prefetch: {d} jobs queued, {d} read {d} experts ({d} skipped for lack of credit) in {d:.1} ms, the host waited {d:.1} ms for them\n", .{ pf.jobs_queued.load(.monotonic), pf.jobs_run.load(.monotonic), pf.experts_read.load(.monotonic), pf.experts_skipped.load(.monotonic), @as(f64, @floatFromInt(pf.job_ns.load(.monotonic))) / 1e6, @as(f64, @floatFromInt(pf.host_wait_ns.load(.monotonic))) / 1e6 });
+                if (self.settles % 4096 == 0) log.info("[expert-stream] prefetch: {d} jobs queued, {d} read {d} experts ({d} skipped, {d} stale-dropped, {d} detached, {d} fast-hit, {d} joined [{d} parked]) in {d:.1} ms, the host waited {d:.1} ms for them\n", .{ pf.jobs_queued.load(.monotonic), pf.jobs_run.load(.monotonic), pf.experts_read.load(.monotonic), pf.experts_skipped.load(.monotonic), pf.jobs_stale_dropped.load(.monotonic), pf.claims_detached_encode.load(.monotonic), pf.claims_fast_hit.load(.monotonic), pf.claims_hit_inflight.load(.monotonic), pf.claims_parked_harvest.load(.monotonic), @as(f64, @floatFromInt(pf.job_ns.load(.monotonic))) / 1e6, @as(f64, @floatFromInt(pf.host_wait_ns.load(.monotonic))) / 1e6 });
             }
             self.engine.noteRoute(@intCast(layer), false, .{ .ids_wait_ns = clock.lap() });
             if (self.engine.tryConfirmSpecHit(@intCast(layer), host, map)) return null;
@@ -2286,7 +2286,7 @@ test "dsv41 prefetch: the read-rate probe leaves the caches and the engine's cou
     try testing.expectEqual(plain.engine.fill_bytes_total, probed.engine.fill_bytes_total);
 }
 
-test "dsv41 prefetch: one-row decode steps ask for nothing and keep the bytes (DSV41_STQ_TINY)" {
+test "dsv41 prefetch: one-row decode steps follow row-1 prefetch policy and keep exact bytes (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const dir = try stqDir();
     var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
@@ -2312,7 +2312,11 @@ test "dsv41 prefetch: one-row decode steps ask for nothing and keep the bytes (D
         try expectSameBits(&sc, a, b);
         at += n;
     }
-    try testing.expectEqual(@as(u64, 0), armed.engine.prefetcher.?.jobs_queued.load(.monotonic));
+    if (moe_mod.prefetchRow1OnFor(armed.engine.cache_bias > 0)) {
+        try testing.expect(armed.engine.prefetcher.?.jobs_queued.load(.monotonic) > 0);
+    } else {
+        try testing.expectEqual(@as(u64, 0), armed.engine.prefetcher.?.jobs_queued.load(.monotonic));
+    }
 }
 
 test "dsv41 prefetch: candidates the pool already holds queue no job, the rest queue one (DSV41_STQ_TINY)" {

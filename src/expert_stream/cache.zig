@@ -463,6 +463,12 @@ pub const GroupCache = struct {
     /// pinned or `!ready` slots, and inserts prefetched experts at the LRU tail so unused mispredictions are
     /// evicted before warm demand experts.
     pub fn resolvePrefetch(self: *GroupCache, allocator: std.mem.Allocator, occurrences: []const u16) !GroupResolution {
+        return self.resolvePrefetchPinned(allocator, occurrences, &.{});
+    }
+
+    /// Like `resolvePrefetch`, additionally pinning every expert in `pinned` (e.g. active foreground route picks)
+    /// so harvesting a parked prefetch can never evict an expert required by the imminent route.
+    pub fn resolvePrefetchPinned(self: *GroupCache, allocator: std.mem.Allocator, occurrences: []const u16, pinned: []const u16) !GroupResolution {
         var scratch: RouteScratch = .{};
         defer scratch.deinit(allocator);
         try scratch.begin(allocator, occurrences.len, self.expert_to_slot.len);
@@ -476,6 +482,11 @@ pub const GroupCache = struct {
         }
         for (occurrences, 0..) |expert, i| {
             if (last[expert] == i) scratch.union_ids.appendAssumeCapacity(expert);
+        }
+        for (pinned) |expert| {
+            if (expert < expert_count and last[expert] == std.math.maxInt(usize)) {
+                last[expert] = occurrences.len;
+            }
         }
         const union_ids_borrowed = scratch.union_ids.items;
         const workspace = union_ids_borrowed.len > self.slot_to_expert.len;
@@ -2115,4 +2126,33 @@ test "GroupCache.resolveInto sparse-clear stress across random expert sets, spil
         for (scratch.counts[0..E]) |c| try t.expectEqual(@as(u32, 0), c);
         scratch.end();
     }
+}
+
+test "GroupCache resolvePrefetchPinned never evicts pinned experts even when oldest LRU" {
+    const t = std.testing;
+    var cache = try GroupCache.init(t.allocator, 2, 6);
+    defer cache.deinit();
+
+    // Populate slots with experts 1 (older) and 2 (newer).
+    var r0 = try cache.resolve(t.allocator, &.{ 1, 2 });
+    defer r0.deinit(t.allocator);
+    for (r0.bindings) |b| if (!b.hit) cache.markReady(b.slot.?);
+
+    // Pin expert 1 (the oldest LRU slot!) while prefetching expert 3 -> MUST evict 2, NEVER 1.
+    var r1 = try cache.resolvePrefetchPinned(t.allocator, &.{3}, &.{1});
+    defer r1.deinit(t.allocator);
+    try t.expectEqual(@as(usize, 0), r1.declined);
+    try t.expect(r1.bindings[0].slot != null);
+    cache.markReady(r1.bindings[0].slot.?);
+    try t.expect(cache.expert_to_slot[1] >= 0);
+    try t.expect(cache.expert_to_slot[3] >= 0);
+    try t.expectEqual(@as(i32, -1), cache.expert_to_slot[2]);
+
+    // When ALL slots are pinned (1 and 3), prefetching expert 4 MUST decline cleanly without evicting 1 or 3.
+    var r2 = try cache.resolvePrefetchPinned(t.allocator, &.{4}, &.{ 1, 3 });
+    defer r2.deinit(t.allocator);
+    try t.expectEqual(@as(usize, 1), r2.declined);
+    try t.expectEqual(@as(?u16, null), r2.bindings[0].slot);
+    try t.expect(cache.expert_to_slot[1] >= 0);
+    try t.expect(cache.expert_to_slot[3] >= 0);
 }

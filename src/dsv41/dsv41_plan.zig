@@ -2825,6 +2825,7 @@ pub const EnvelopeKeyInput = struct {
     index_nax_keys: usize = 0,
     index_stream_tile: usize = 0,
     prefetch_lead_rows: u8 = 0,
+    prefetch_lead_multi: u8 = 0,
     streaming: cooler_pipelines.EnvelopeStreaming = .{},
     /// SSD KV-offload state: an offloaded load plans slab-indirect sparse attention and tail packing kernels, so its
     /// envelope key never collides with an all-RAM run (`EnvelopeKvOffload.off` hashes as before).
@@ -2841,7 +2842,7 @@ pub const EnvelopeKeyInput = struct {
     loop: ?LoopKey = null,
 };
 
-fn modelFlagsMask(m: *const Model) u32 {
+fn modelFlagsMask(m: *const Model, cache_bias_on: bool) u32 {
     var mask: u32 = 0;
     const flags = [_]bool{
         m.fused,
@@ -2859,6 +2860,8 @@ fn modelFlagsMask(m: *const Model) u32 {
         m.attn_apart,
         m.fused and dsv41_kernels.hcExpandMode() == .fp32,
         m.fused and dsv41_kernels.hcExpandMode() == .tf32,
+        m.prefetch_lead_rows > 0 and dsv41_moe.prefetchRow1OnFor(cache_bias_on),
+        m.prefetch_lead_rows > 0 and dsv41_moe.prefetchRow1Early(),
     };
     for (flags, 0..) |f, i| {
         if (f) mask |= (@as(u32, 1) << @intCast(i));
@@ -2960,10 +2963,11 @@ pub fn envelopeKeyFor(
         .joined_rows_cap = m.joined_rows_cap,
         .verify_max = verifyMax(m),
         .logits_rows = m.logits_rows,
-        .model_flags = modelFlagsMask(m),
+        .model_flags = modelFlagsMask(m, if (engine) |e| (e.cache_bias > 0 and @import("../expert_plan.zig").pick_tolerance == 0) else false),
         .index_nax_keys = m.index_nax_keys,
         .index_stream_tile = m.index_stream_tile,
-        .prefetch_lead_rows = m.prefetch_lead_rows,
+        .prefetch_lead_rows = dsv41_moe.effectivePrefetchLead(m.prefetch_lead_rows, 1, if (engine) |e| (e.cache_bias > 0 and @import("../expert_plan.zig").pick_tolerance == 0) else false),
+        .prefetch_lead_multi = dsv41_moe.effectivePrefetchLead(m.prefetch_lead_rows, 2, true),
         .streaming = cooler_pipelines.EnvelopeStreaming.fromEngine(engine != null and !engine.?.plan.resident, engine),
         .kv_offload = if (m.kv_offload) |rt| cooler_pipelines.EnvelopeKvOffload.on(rt.geometry.page_bytes, @intFromEnum(@import("dsv41_bill.zig").kv_offload.policy), rt.n_slabs) else .off,
         .keeps_scales = if (engine) |e| e.kept != null else false,
@@ -3140,6 +3144,7 @@ test "dsv41 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_pl
     m.vocab_lo = 0;
     m.vocab_hi = 0;
     m.loop = null;
+    m.kv_offload = null;
 
     var eng: expert_stream.Engine = undefined;
     eng.layers = &.{};
@@ -3172,6 +3177,13 @@ test "dsv41 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_pl
     m.adaptive_tp = true;
     try t.expect(!std.mem.eql(u8, &k_base, &envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false)));
     m.adaptive_tp = false;
+    m.prefetch_lead_rows = 3;
+    try t.expect(!std.mem.eql(u8, &k_base, &envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false)));
+    try t.expectEqual(!@import("sushi_exl3").kernels.gemmNaxOn(), dsv41_moe.prefetchRow1OnFor(false));
+    try t.expect(dsv41_moe.prefetchRow1OnFor(true));
+    try t.expectEqual(@as(u8, if (@import("sushi_exl3").kernels.gemmNaxOn()) 6 else 7), dsv41_moe.effectivePrefetchLead(3, 1, true));
+    try t.expectEqual(@as(u8, if (@import("sushi_exl3").kernels.gemmNaxOn()) 3 else 7), dsv41_moe.effectivePrefetchLead(3, 1, false));
+    m.prefetch_lead_rows = 0;
     eng.cache_bias = 0.5;
     const k_bias = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
     try t.expect(!std.mem.eql(u8, &k_base, &k_bias));
