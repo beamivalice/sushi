@@ -243,6 +243,14 @@ fn gatedFullAttnImpl(
     defer if (idx_qk_proj) |a| {
         _ = mlx.mlx_array_free(a);
     };
+    // Transferred QKV need an owner even if pipeline discovery or offload fails.
+    var awaiting_handoff = owns_projected;
+    errdefer if (awaiting_handoff) {
+        var owned = projected.?.*;
+        owned.deinit();
+    };
+    // Solo warm must make the multi-slot pipeline before Cooler seals.
+    try qwen4_qsa.warmScatter(self.s);
     const offset = pos_base + cache_len;
     const cache = ctx.cache;
     const cfg = &self.config;
@@ -475,6 +483,7 @@ fn gatedFullAttnImpl(
         q_proj = values.q;
         k_proj = values.k;
         v_proj = values.v;
+        awaiting_handoff = false;
     } else if (wide_rows) {
         if (share_idx_qk) {
             var qkvi: [4]mlx.mlx_array = .{ .{}, .{}, .{}, .{} };
@@ -781,11 +790,8 @@ fn gatedFullAttnImpl(
     _ = mlx.mlx_array_free(k_r.?);
     k_r = null;
 
-    // Batched decode: each slot owns its own KV cache and its own kv_len,
-    // so the update happens per slot at B=1 (a slice of the stacked k/v)
-    // and the reads are padded to a common width and stacked — the same
-    // shape the standard batched path builds. Everything downstream (gate,
-    // o_proj, MLP) is batch-invariant and stays shared.
+    // Per-slot caches have independent lengths. Scatter from stacked K/V
+    // when all destinations are writable, then attend over each live prefix.
     if (ctx.batch_slots) |slots| {
         const batch_has_sparse = blk_sp: {
             for (slots) |sc| {
@@ -848,14 +854,15 @@ fn gatedFullAttnImpl(
         {
             var cache_buf: [MAX_BATCH_ROWS]*KVCache = undefined;
             for (slots, 0..) |slot_ctx, i| cache_buf[i] = slot_ctx.cache;
-            try KVCache.appendFromStacked(
+            const batched = self.arch_state.qwen4.batched_kv_append_override orelse true;
+            if (!batched or !try qwen4_qsa.scatterDense(self.s, cache_buf[0..slots.len], layer, k_rope.?, v_t.?)) try KVCache.appendFromStacked(
                 k_rope.?,
                 v_t.?,
                 cache_buf[0..slots.len],
                 layer,
                 self.s,
                 0,
-                self.arch_state.qwen4.batched_kv_append_override orelse true,
+                batched,
             );
             _ = mlx.mlx_array_free(k_rope.?);
             k_rope = null;
