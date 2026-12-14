@@ -828,8 +828,20 @@ pub fn pairGroupedSource(comptime g: u32) [:0]const u8 {
     ;
 }
 
+/// Consume one K tile before loading the next. Keep the explicit two-member
+/// intermediate rung as the rewrite anchor for metallib_exl3_rg.snaxFour.
+fn preparedStep(comptime size: u32, comptime mc: []const u8, comptime limit: []const u8, comptime body: []const u8) []const u8 {
+    const replace = src_f16.metalReplaceFound;
+    // The last stride can form pointers beyond one-past-end for nonzero sg or ot.
+    const bounded = replace(body, "wp += 2u * SGS", "if (tk + 2u * SGS >= " ++ limit ++ ") break; wp += 2u * SGS");
+    if (size == 2 and std.mem.eql(u8, mc, "2u")) return bounded;
+    const step = replace(bounded, "2u * SGS", "SGS");
+    const single = replace(replace(step, "u < 2u", "u < 1u"), "merged[2]", "merged[1]");
+    return if (size > GROUP_STASH_ABOVE) replace(single, "wq[2]", "wq[1]") else single;
+}
+
 fn downGroupedBody(comptime size: u32, comptime mc: []const u8) []const u8 {
-    return "float acc[" ++ mc ++ "][OTPT_CAP][4] = {};\n" ++
+    return preparedStep(size, mc, "IT", "float acc[" ++ mc ++ "][OTPT_CAP][4] = {};\n" ++
         \\const device uint *trellis_e = (const device uint *)(trellis + ((size_t)eid * (size_t)IT * (size_t)OT) * N);
         \\const device uint *wp = trellis_e + ((size_t)sg * (size_t)OT + ot) * PACKED_W;
         \\const device half *pbase = middle + sg * TILE;
@@ -841,31 +853,31 @@ fn downGroupedBody(comptime size: u32, comptime mc: []const u8) []const u8 {
         \\  pbase += 2u * SGS * TILE;
         \\}
         \\
-    ++ groupEpilogue(size, mc, "y[(size_t)mj * (size_t)(ODIM) + (ot + o) * TILE + e]", "half", false);
+    ++ groupEpilogue(size, mc, "y[(size_t)mj * (size_t)(ODIM) + (ot + o) * TILE + e]", "half", false));
 }
 
 /// `DOWN_PREPARED_SOURCE`'s lane-funnel arm, grouped to `g` members; each member reads its own lane-ordered middle.
 pub fn downGroupedSource(comptime g: u32) [:0]const u8 {
     @setEvalBranchQuota(1000000);
     return laneQuadReads(
-    \\constexpr uint TILE = 16u;
-    \\constexpr uint N = uint(NHW);
-    \\constexpr uint PACKED_W = N / 2u;
-    \\constexpr uint IT = uint(IDIM) / TILE;
-    \\constexpr uint OT = uint(ODIM) / TILE;
-    \\constexpr uint SGS = 4u;
-    \\#ifdef SUSHI_METALLIB
-    \\constexpr uint OTPT_CAP = (uint(GROUP) <= 2u) ? 2u : 1u;
-    \\#else
-    \\constexpr uint OTPT_CAP = uint(OTPT);
-    \\#endif
-    \\threadgroup float partial[4 * 16 * OTPT_CAP * uint(GROUP)];
-    \\const uint ot = uint(threadgroup_position_in_grid.x) * uint(OTPT);
-    \\const uint first = uint(threadgroup_position_in_grid.y);
-    \\const uint sg = uint(simdgroup_index_in_threadgroup);
-    \\const uint lane = uint(thread_index_in_simdgroup);
-    \\const uint lid = uint(thread_index_in_threadgroup);
-    \\
+        \\constexpr uint TILE = 16u;
+        \\constexpr uint N = uint(NHW);
+        \\constexpr uint PACKED_W = N / 2u;
+        \\constexpr uint IT = uint(IDIM) / TILE;
+        \\constexpr uint OT = uint(ODIM) / TILE;
+        \\constexpr uint SGS = 4u;
+        \\#ifdef SUSHI_METALLIB
+        \\constexpr uint OTPT_CAP = (uint(GROUP) <= 2u) ? 2u : 1u;
+        \\#else
+        \\constexpr uint OTPT_CAP = uint(OTPT);
+        \\#endif
+        \\threadgroup float partial[4 * 16 * OTPT_CAP * uint(GROUP)];
+        \\const uint ot = uint(threadgroup_position_in_grid.x) * uint(OTPT);
+        \\const uint first = uint(threadgroup_position_in_grid.y);
+        \\const uint sg = uint(simdgroup_index_in_threadgroup);
+        \\const uint lane = uint(thread_index_in_simdgroup);
+        \\const uint lid = uint(thread_index_in_threadgroup);
+        \\
     ++ GROUP_MEMBERS_SOURCE ++ groupLadder(g, downGroupedBody));
 }
 
@@ -1004,11 +1016,11 @@ pub const PAIR_GEMV_PREPARED_SOURCE: [:0]const u8 = blk: {
 };
 
 fn pairPreparedGroupedBody(comptime size: u32, comptime mc: []const u8) []const u8 {
-    return
-    \\for (uint proj = 0u; proj < 2u; proj++) {
-    \\  const device ushort *trellis = (proj == 0u) ? tg : tu;
-    \\  device float *y = (proj == 0u) ? yg : yu;
-    \\
+    return preparedStep(size, mc, "tk1",
+        \\for (uint proj = 0u; proj < 2u; proj++) {
+        \\  const device ushort *trellis = (proj == 0u) ? tg : tu;
+        \\  device float *y = (proj == 0u) ? yg : yu;
+        \\
     ++ "  float acc[" ++ mc ++ "][OTPT_CAP][4] = {};\n" ++
         \\  const device uint *trellis_e = (const device uint *)(trellis + ((size_t)eid * (size_t)IT * (size_t)OT) * N);
         \\  const device uint *wp = trellis_e + ((size_t)(tk0 + sg) * (size_t)OT + ot) * PACKED_W;
@@ -1024,7 +1036,28 @@ fn pairPreparedGroupedBody(comptime size: u32, comptime mc: []const u8) []const 
     ++ groupEpilogue(size, mc, "y[(size_t)(mj * uint(NSPLIT) + split) * (size_t)(ODIM) + (ot + o) * TILE + e]", "", true) ++
         \\}
         \\
-    ;
+    );
+}
+
+/// Reuse one accumulator bank across output tiles. Write each tile to its
+/// original partials before the shared barrier. Keep the store index named
+/// o for the fused SNAX plane rewrite.
+fn pairTwoTileBody(comptime size: u32, comptime mc: []const u8) []const u8 {
+    const body = pairPreparedGroupedBody(size, mc);
+    const start = std.mem.indexOf(u8, body, "float acc[").?;
+    const end = std.mem.indexOf(u8, body, "threadgroup_barrier(").?;
+    const replace = src_f16.metalReplaceFound;
+    const tile = replace(body[start..end], "OTPT_CAP", "1u");
+    const loads = replace(tile, " + o * PACKED_W", " + tile * PACKED_W");
+    const stores = std.mem.indexOf(u8, loads, "    float clo =").?;
+    const loop = std.mem.lastIndexOf(u8, loads[0..stores], "  #pragma clang loop unroll(full)").?;
+    return body[0..start] ++
+        \\
+        \\#pragma clang loop unroll(disable)
+        \\for (uint tile = 0u; tile < uint(OTPT); tile++) {
+        \\
+    ++ loads[0..loop] ++ "  {\n    const uint o = tile;\n" ++
+        replace(loads[stores..], "acc[j][o]", "acc[j][0]") ++ "}\n" ++ body[end..];
 }
 
 /// `pairGroupedSource` on the prepared input: members read their own prepared rows.
@@ -1053,7 +1086,7 @@ pub fn pairPreparedGroupedSource(comptime g: u32) [:0]const u8 {
         \\const uint tk0 = split * tiles_per_split;
         \\const uint tk1 = min(tk0 + tiles_per_split, IT);
         \\
-    ++ GROUP_MEMBERS_SOURCE ++ groupLadder(g, pairPreparedGroupedBody));
+    ++ GROUP_MEMBERS_SOURCE ++ groupLadder(g, if (g == 2) pairTwoTileBody else pairPreparedGroupedBody));
 }
 
 pub const CLAMPED_MIDDLE_DOWN_SOURCE: [:0]const u8 = blk: {
