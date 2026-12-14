@@ -115,8 +115,16 @@ pub fn packedPrefillEligible(slot: *const Slot) bool {
     if (!qwen4_config.supportsBatchedRows(cfg)) return false;
     const handle = slot.model.handle orelse return false;
     const xfm = arch_handle.trunk(handle);
-    // Packed prompts share a forward without per-request slab ownership.
-    if (xfm.expert_stream != null or xfm.arch_state.qwen4.kv_offload != null) return false;
+    if (xfm.expert_stream != null) return false;
+    if (xfm.arch_state.qwen4.kv_offload != null) {
+        const qwen4_attn = @import("qwen4_attn.zig");
+        // Short prompts stay purely on dense KV (no offload slab ownership or split-CB flush),
+        // so packed multi-prompt prefill works identically to `--kv-offload off`.
+        if (slot.full_prompt.len > qwen4_attn.offloadDeferTokens(cfg, false)) return false;
+        if (slot.ssm_entries) |es| {
+            for (es) |*e| if (qsa_state.qsaAccelConst(e).offload_bound) return false;
+        }
+    }
     if (xfm.arch_state.qwen4.loop) |lp| if (lp.isActive()) return false;
     if (slot.cancelled.load(.acquire)) return false;
     if (slot.vision_embeddings != null or slot.deferred_media != null or slot.media_start != null) return false;

@@ -609,11 +609,26 @@ test "qwen4 packed prefill admits cold and cached MTP text but rejects DFlash, L
     try testing.expect(offload.max_slots_cap >= @import("../kv_cache.zig").MAX_BATCH_ROWS);
     const rt = try testing.allocator.create(offload.Runtime);
     defer testing.allocator.destroy(rt);
+    const ssm_cache = @import("../ssm_cache.zig");
+    const qsa_state = @import("qwen4_qsa_state.zig");
+    var bound_entries: [1]ssm_cache.SSMCacheEntry = .{.{ .conv_state = .{}, .ssm_state = .{}, .initialized = false }};
+    qsa_state.qsaAccel(&bound_entries[0]).offload_bound = true;
+    var long_ids: [2000]u32 = undefined;
     for ([_][]const u8{ "qwen4_moe", "qwen4_exp" }) |model_type| {
-        xfm.config = .{ .model_type = model_type };
+        xfm.config = .{ .model_type = model_type, .indexer_budget = 2048, .indexer_compress_ratio = 4 };
         try testing.expect(eligible(&slot));
         xfm.arch_state.qwen4.kv_offload = rt;
+        // Short unbound prompts stay dense and ride packed prefill under `--kv-offload on`.
+        try testing.expect(eligible(&slot));
+        // Prompts crossing the offload deferral threshold or already bound stay off packed prefill.
+        slot.full_prompt = long_ids[0..1921];
+        slot.cached_tokens = 1900;
         try testing.expect(!eligible(&slot));
+        slot.full_prompt = ids[0..5];
+        slot.cached_tokens = 0;
+        slot.ssm_entries = &bound_entries;
+        try testing.expect(!eligible(&slot));
+        slot.ssm_entries = null;
         xfm.arch_state.qwen4.kv_offload = null;
     }
     // Zero uncached suffix (cached_tokens >= full_prompt.len) must be rejected.
