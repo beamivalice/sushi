@@ -148,11 +148,14 @@ const K1S_SETUP_PRE =
 ;
 
 const K1S_SETUP_TG =
-    \\threadgroup float qs[K1S_CAP][DK], ks[K1S_CAP][DK], vs[K1S_CAP][DV];
+    \\alignas(16) threadgroup Stage qs[K1S_CAP][DK], ks[K1S_CAP][DK], vs[K1S_CAP][DV];
 ;
 
 const K1S_SETUP_POST =
     \\uint row0 = part * RB + sg * R;
+;
+
+const K1S_STATE_LOAD =
     \\#pragma clang loop unroll(full)
     \\for (int j = 0; j < R_CAP; ++j) if (j < R) {
     \\  uint base = (hv * DV + row0 + j) * DK + lane * 4;
@@ -163,12 +166,13 @@ const K1S_SETUP_POST =
 
 const K1S_SETUP = K1S_SETUP_PRE ++ "\n" ++ K1S_SETUP_TG ++ "\n" ++ K1S_SETUP_POST;
 
-const K1S_STEP_BODY = k1sStepBody(false);
-const K1S_FOLD_NOCAP_STEP = k1sStepBody(true);
+const K1S_STEP_BODY = k1sStage(false) ++ "\n" ++ k1sRecur(false);
+const K1S_FOLD_NOCAP_STAGE = k1sStage(true);
+const K1S_FOLD_NOCAP_RECUR = k1sRecur(true);
 
 // Keep the other recurrence kernels on their original load paths. Folded
 // verify owns four consecutive channels per lane, with four taps per channel.
-fn k1sStepBody(comptime wide: bool) []const u8 {
+fn k1sStage(comptime wide: bool) []const u8 {
     const conv_load = if (wide)
         \\    #pragma clang loop unroll(full)
         \\    for (int i = 0; i < 4; ++i) {
@@ -180,13 +184,6 @@ fn k1sStepBody(comptime wide: bool) []const u8 {
         \\    for (int i = 0; i < 4; ++i) {
         \\      uint ch = cb + lane * 4 + i;
         \\      const metal::vec<T, 4> cw = *(const device metal::vec<T, 4>*)(conv_w + ch * 4);
-    ;
-    const qk_load = if (wide)
-        \\    const float4 kk = *(const threadgroup float4*)(ks[lt] + lane * 4);
-        \\    const float4 qq = *(const threadgroup float4*)(qs[lt] + lane * 4);
-    else
-        \\    float kk[4], qq[4];
-        \\    for (int i = 0; i < 4; ++i) { kk[i] = ks[lt][lane * 4 + i]; qq[i] = qs[lt][lane * 4 + i]; }
     ;
     return
     \\  // q, k and v of every token in this chunk are independent work items: spread them over the simdgroups.
@@ -221,10 +218,10 @@ fn k1sStepBody(comptime wide: bool) []const u8 {
     \\      sumsq = simd_sum(sumsq);
     \\      float inv = metal::precise::rsqrt(sumsq / float(DK) + 1e-6f);
     \\      const T scale = kind == 0 ? q_scale : k_scale;
-    \\      threadgroup float* dst = kind == 0 ? qs[lt] : ks[lt];
-    \\      for (int i = 0; i < 4; ++i) dst[lane * 4 + i] = float(scale * T(1) * T(float(act[i]) * inv));
+    \\      threadgroup Stage* dst = kind == 0 ? qs[lt] : ks[lt];
+    \\      for (int i = 0; i < 4; ++i) dst[lane * 4 + i] = Stage(scale * T(1) * T(float(act[i]) * inv));
     \\    } else {
-    \\      for (int i = 0; i < 4; ++i) vs[lt][lane * 4 + i] = float(act[i]);
+    \\      for (int i = 0; i < 4; ++i) vs[lt][lane * 4 + i] = Stage(act[i]);
     \\    }
     \\  }
     \\  if (t0 == 0 && sg < 3 && part == 0 && (sg == 2 || hv % GRP == 0)) {
@@ -256,6 +253,18 @@ fn k1sStepBody(comptime wide: bool) []const u8 {
     \\    g_lane = GATE_F32 ? g_raw : float(T(g_raw));
     \\  }
     \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    ;
+}
+
+fn k1sRecur(comptime wide: bool) []const u8 {
+    const qk_load = if (wide)
+        \\    const float4 kk = float4(*(const threadgroup metal::vec<T, 4>*)(ks[lt] + lane * 4));
+        \\    const float4 qq = float4(*(const threadgroup metal::vec<T, 4>*)(qs[lt] + lane * 4));
+    else
+        \\    float kk[4], qq[4];
+        \\    for (int i = 0; i < 4; ++i) { kk[i] = float(ks[lt][lane * 4 + i]); qq[i] = float(qs[lt][lane * 4 + i]); }
+    ;
+    return
     \\  for (int lt = 0; lt < tc; ++lt) {
     \\    const int t = t0 + lt;
     ++ "\n" ++ qk_load ++ "\n" ++
@@ -267,7 +276,7 @@ fn k1sStepBody(comptime wide: bool) []const u8 {
     \\      float kv_mem = 0.0f;
     \\      for (int i = 0; i < 4; ++i) { st[j][i] = st[j][i] * g; kv_mem += st[j][i] * kk[i]; }
     \\      kv_mem = simd_sum(kv_mem);
-    \\      float delta = (vs[lt][dv] - kv_mem) * beta;
+    \\      float delta = (float(vs[lt][dv]) - kv_mem) * beta;
     \\      float out = 0.0f;
     \\      for (int i = 0; i < 4; ++i) { st[j][i] = st[j][i] + kk[i] * delta; out += st[j][i] * qq[i]; }
     \\      out = simd_sum(out);
@@ -312,8 +321,8 @@ const K1S_NOCAP_STORE =
     \\  }
 ;
 
-fn k1sSeqSource(comptime inner_tail: []const u8) [:0]const u8 {
-    return K1S_SEQ_CAP ++ "\n" ++ K1S_SETUP ++ "\n" ++
+fn k1sSeqSource(comptime stage: []const u8, comptime inner_tail: []const u8) [:0]const u8 {
+    return K1S_SEQ_CAP ++ "\n" ++ stage ++ "\n" ++ K1S_SETUP ++ "\n" ++ K1S_STATE_LOAD ++ "\n" ++
         \\if (TL <= K1S_CAP) {
         \\  const int t0 = 0;
         \\  const int tc = TL;
@@ -332,10 +341,10 @@ fn k1sSeqSource(comptime inner_tail: []const u8) [:0]const u8 {
     ++ "\n" ++ K1S_STATE_STORE;
 }
 
-pub const K1S_SOURCE = k1sSeqSource(K1S_CAP_STORE);
+pub const K1S_SOURCE = k1sSeqSource("typedef float Stage;", K1S_CAP_STORE);
 
 // The same recurrence with no per-step state buffer: each step still rounds the carried state to its stored width.
-pub const K1S_NOCAP_SOURCE = k1sSeqSource(K1S_NOCAP_STORE);
+pub const K1S_NOCAP_SOURCE = k1sSeqSource("typedef T Stage;", K1S_NOCAP_STORE);
 
 const K1S_FOLD_CONV_IN =
     \\  if (sg < 3 && (sg == 2 || hv % GRP == 0)) {
@@ -354,7 +363,7 @@ const K1S_FOLD_GATE =
     \\  for (uint lt = sg; lt < uint(tc); lt += uint(NSG)) {
     \\    float xs[4];
     \\    float sumsq = 0.0f;
-    \\    for (int i = 0; i < 4; ++i) { xs[i] = ys[lt][lane * 4 + i]; sumsq += xs[i] * xs[i]; }
+    \\    for (int i = 0; i < 4; ++i) { xs[i] = float(ys[lt][lane * 4 + i]); sumsq += xs[i] * xs[i]; }
     \\    sumsq = simd_sum(sumsq);
     \\    float inv = metal::precise::rsqrt(sumsq / float(DV) + eps);
     \\    uint base = ((uint(t0) + lt) * HV + hv) * DV + lane * 4;
@@ -478,14 +487,23 @@ const K1S_SETUP_PRE_CT =
     \\constexpr int NSG = NT / 32;
     \\constexpr int RB = DV / SPLIT;
     \\constexpr int R = RB / NSG;
-    \\constexpr int R_CAP = R;
     \\const int GRP = HV / HK;
     \\uint lane = thread_index_in_simdgroup;
     \\uint sg = simdgroup_index_in_threadgroup;
     \\uint hv = threadgroup_position_in_grid.x / SPLIT;
     \\uint part = threadgroup_position_in_grid.x % SPLIT;
     \\uint hk = hv / GRP;
-    \\float st[R][4];
+    \\typedef T Stage;
+    \\const int K1S_CAP = CAP;
+    \\// Q/K/V already round to T. Each SIMD group owns disjoint V rows,
+    \\// reused for Y until the norm-gate barrier. 768 bytes per token.
+    \\typedef T Row[DK];
+    \\static_assert(DK == DV, "GDN row widths must match");
+    \\alignas(16) threadgroup Row small[3 * 2], medium[3 * 4], large[3 * 9];
+    \\threadgroup Row* qs = CAP <= 2 ? small : (CAP <= 4 ? medium : large);
+    \\threadgroup Row* ks = qs + CAP;
+    \\threadgroup Row* vs = ks + CAP;
+    \\threadgroup Row* ys = vs;
 ;
 
 // Multi-token verify recurrence with norm-gate and conv_in folded, WITHOUT writing per-step state_seq.
@@ -500,19 +518,33 @@ const K1S_FOLD_NOCAP_AB =
     \\  }
 ;
 pub const K1S_FOLD_NOCAP_SOURCE =
-    K1S_SETUP_PRE_CT ++ "\n" ++ K1S_FOLD_TG ++ "\n" ++ K1S_SETUP_POST ++ "\n" ++
+    K1S_SETUP_PRE_CT ++ "\n" ++
     \\if (TL <= K1S_CAP) {
     \\  const int t0 = 0;
     \\  const int tc = TL;
-++ "\n" ++ K1S_FOLD_NOCAP_STEP ++ "\n" ++
-    \\      if (lane == 0) ys[lt][dv] = float(static_cast<T>(out));
-++ "\n" ++ K1S_NOCAP_STORE ++ "\n" ++ K1S_STATE_STORE ++ "\n" ++ K1S_FOLD_CONV_IN ++ "\n" ++ K1S_FOLD_GATE ++ "\n" ++ K1S_FOLD_NOCAP_AB ++ "\n" ++
+++ "\n" ++ K1S_FOLD_NOCAP_STAGE ++ "\n" ++
+    \\  // Tile rows after staging so convolution and full-head state never overlap.
+    \\  constexpr int R_CAP = 4;
+    \\  #pragma clang loop unroll(disable)
+    \\  for (int r = 0; r < R; r += R_CAP) {
+    \\    uint row0 = sg * R + r;
+    \\    float st[R_CAP][4];
+++ "\n" ++ K1S_STATE_LOAD ++ "\n" ++ K1S_FOLD_NOCAP_RECUR ++ "\n" ++
+    \\      simdgroup_barrier(mem_flags::mem_threadgroup);
+    \\      if (lane == 0) ys[lt][dv] = T(out);
+++ "\n" ++ K1S_NOCAP_STORE ++ "\n" ++ K1S_STATE_STORE ++ "\n" ++
+    \\  }
+++ "\n" ++ K1S_FOLD_CONV_IN ++ "\n" ++ K1S_FOLD_GATE ++ "\n" ++ K1S_FOLD_NOCAP_AB ++ "\n" ++
     \\} else {
+    \\  constexpr int R_CAP = R;
+    \\  float st[R_CAP][4];
+++ "\n" ++ K1S_SETUP_POST ++ "\n" ++ K1S_STATE_LOAD ++ "\n" ++
     \\  for (int t0 = 0; t0 < TL; t0 += K1S_CAP) {
     \\    if (t0 > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    const int tc = metal::min(K1S_CAP, TL - t0);
-++ "\n" ++ K1S_FOLD_NOCAP_STEP ++ "\n" ++
-    \\      if (lane == 0) ys[lt][dv] = float(static_cast<T>(out));
+++ "\n" ++ K1S_FOLD_NOCAP_STAGE ++ "\n" ++ K1S_FOLD_NOCAP_RECUR ++ "\n" ++
+    \\      simdgroup_barrier(mem_flags::mem_threadgroup);
+    \\      if (lane == 0) ys[lt][dv] = T(out);
 ++ "\n" ++ K1S_NOCAP_STORE ++ "\n" ++
     \\    if (t0 + K1S_CAP >= TL) {
 ++ "\n" ++ K1S_STATE_STORE ++ "\n" ++ K1S_FOLD_CONV_IN ++ "\n" ++ K1S_FOLD_NOCAP_AB ++ "\n" ++
@@ -553,7 +585,7 @@ const K1S_FOLD_TG =
 ;
 
 pub const K1S_FOLD_SOURCE =
-    K1S_SETUP_PRE ++ "\n" ++ K1S_FOLD_TG ++ "\n" ++ K1S_SETUP_POST ++ "\n" ++
+    K1S_SETUP_PRE ++ "\ntypedef float Stage;\n" ++ K1S_FOLD_TG ++ "\n" ++ K1S_SETUP_POST ++ "\n" ++ K1S_STATE_LOAD ++ "\n" ++
     \\if (TL <= K1S_CAP) {
     \\  const int t0 = 0;
     \\  const int tc = TL;
