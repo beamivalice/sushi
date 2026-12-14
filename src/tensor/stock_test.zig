@@ -1145,6 +1145,24 @@ test "stock metallib: shared SIMD FC specs resolve valid parameters, reject OOB,
         try testing.expect(catalog.resolve("sushi_attn_qsa256_qsplit_slots", &qsplit_slots_ins, &.{ .float32, .float32 }, &qsplit_ok, &res));
         try checkQsplitTgMem(dev, l, &res, 8192);
 
+        const qsplit_bf16_slots_ins = comptime blk: {
+            var ins: [20]catalog.RuntimeInput = undefined;
+            ins[0..3].* = .{
+                .{ .name = "q", .dtype = .bfloat16 },
+                .{ .name = "scl", .dtype = .float32 },
+                .{ .name = "blocks", .dtype = .int32 },
+            };
+            const kv_pair = [_][]const u8{ "k", "v" };
+            for (0..16) |i| {
+                const nm = std.fmt.comptimePrint("{s}{d}", .{ kv_pair[i % 2], i / 2 });
+                ins[3 + i] = .{ .name = nm, .dtype = .bfloat16 };
+            }
+            ins[19] = .{ .name = "meta", .dtype = .int32 };
+            break :blk ins;
+        };
+        try testing.expect(catalog.resolve("sushi_attn_qsa256_qsplit_bf16_slots", &qsplit_bf16_slots_ins, &.{ .float32, .float32 }, &qsplit_dense_ok, &res));
+        try checkQsplitTgMem(dev, l, &res, 8192);
+
         // 5b. sushi_qmv_rows (f16/bf16, BITS 3/4/8, RPT 2/4), mtp_coarse_pairs (RPT 2/4), and verify_expert_reduce PSO checks.
         for ([_]@import("metallib_spec.zig").Dtype{ .bfloat16, .float16 }) |dt| {
             const qmv_rows_ins = [_]catalog.RuntimeInput{
