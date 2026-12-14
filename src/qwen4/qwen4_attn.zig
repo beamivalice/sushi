@@ -1136,8 +1136,13 @@ fn denseStackedAttn(self: *Trunk, ctx: *ForwardCtx, slots: []const *ForwardCtx, 
     if (self.config.head_dim != 256 or width < 1 or width >= FUSED256_MIN_Q_LEN or slots.len == 0 or slots.len > MAX_BATCH_ROWS) return null;
     if (ctx.arch_ctx.qwen4.qsa_mask.ctx != null or qwen4Standin().attn_sdpa or !qwen4_qsa_attn.qsaAttnKernelEnabled() or !mlx.streamIsGpu(self.s)) return null;
     var adaptive = qwen4_qsa.qsaAdaptiveNsplit(self, ctx);
+    const scheme = slots[0].cache.config.scheme;
+    if (scheme == .off) {
+        if (layer == self.config.num_hidden_layers and self.cache.config.scheme != .off) return null;
+        if (!qwen4_qsa_attn.bf16SlotsServe(self.config.num_attention_heads, self.config.num_key_value_heads, width)) return null;
+    }
     for (slots) |slot| {
-        if (slot.cache.config.scheme != .affine or slot.arch_ctx.qwen4.qsa_blocks.ctx != null or slot.arch_ctx.qwen4.qsa_mask.ctx != null) return null;
+        if (slot.cache.config.scheme != scheme or slot.arch_ctx.qwen4.qsa_blocks.ctx != null or slot.arch_ctx.qwen4.qsa_mask.ctx != null) return null;
         adaptive = adaptive and qwen4_qsa.qsaAdaptiveNsplit(self, slot);
     }
     var views: [MAX_BATCH_ROWS]DenseKVView = undefined;
@@ -1148,7 +1153,7 @@ fn denseStackedAttn(self: *Trunk, ctx: *ForwardCtx, slots: []const *ForwardCtx, 
         built += 1;
     }
     const empty: [MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{});
-    return try qwen4_qsa_attn.qsaBatchedGatherAttnWith(self.allocator, self.s, q, views[0..built], empty[0..built], &.{}, 1, scale, &.{}, 0, adaptive);
+    return try qwen4_qsa_attn.qsaBatchedGatherAttnWith(self.allocator, self.s, q, views[0..built], empty[0..built], &.{}, 1, scale, &.{}, 0, adaptive, true);
 }
 
 /// Shared tail of `gatedFullAttnImpl`: transpose the attention output back
@@ -1279,8 +1284,9 @@ pub fn qwen4AttnSlotBatchEligible(self: *const Trunk, ctx: *const ForwardCtx, fa
     if (qwen4Standin().attn_qsa or qwen4Standin().attn_sdpa or qwen4_common.qwen4_trace != null) return false;
     if (!qwen4_qsa_attn.qsaBatchedSlotsEnabled() or !qwen4_qsa_attn.qsaAttnKernelEnabled()) return false;
     if (fa.q_norm.ctx == null or fa.k_norm.ctx == null or self.scalars.rms_eps_arr.ctx == null) return false;
-    if (seq_len < 1 or seq_len >= FUSED256_MIN_Q_LEN or !qsaSparseAttnServes(true, seq_len)) return false;
-    if (ctx.cache.config.scheme != .affine) return false;
+    const quant = ctx.cache.config.scheme == .affine;
+    if (!quant and !qwen4_qsa_attn.bf16SlotsServe(cfg.num_attention_heads, cfg.num_key_value_heads, seq_len)) return false;
+    if (seq_len < 1 or seq_len >= FUSED256_MIN_Q_LEN or !qsaSparseAttnServes(quant, seq_len)) return false;
     if (ctx.batch_slots != null or ctx.batch_rope_offsets != null or ctx.arch_ctx.qwen4.mrope_cos_cur != null) return false;
     if (fa.idx_qk_w.ctx != null) {
         if (cfg.indexer_compress_ratio == 0) return false;
@@ -1497,12 +1503,13 @@ pub fn qwen4AttnProjectedBatch(
     }
 
     var blocks: [ATTN_PROJECTED_BATCH_MAX]mlx.mlx_array = @splat(.{ .ctx = null });
+    const quant = ctxs[0].cache.config.scheme == .affine;
     var can_batch = true;
     for (ctxs, 0..) |ctx, i| {
         const blk = ctx.arch_ctx.qwen4.qsa_blocks;
         const msk = ctx.arch_ctx.qwen4.qsa_mask;
         const kv_len = kv_views[i].kShape()[2];
-        if ((blk.ctx != null) != sparse or msk.ctx != null or !kv_views[i].has_quant_triple or (sparse and kv_len - seq_len < budget + ratio - 1)) {
+        if ((blk.ctx != null) != sparse or msk.ctx != null or kv_views[i].has_quant_triple != quant or (sparse and kv_len - seq_len < budget + ratio - 1)) {
             can_batch = false;
             break;
         }
@@ -1511,7 +1518,7 @@ pub fn qwen4AttnProjectedBatch(
 
     while (can_batch and built < n) {
         const start = built;
-        const end = start + qwen4_qsa_attn.slotsChunk(n - start);
+        const end = start + qwen4_qsa_attn.slotsChunkFor(n - start, quant);
         const stacked_q = try Trunk.concatAxis0(self.s, q_ropes[start..end]);
         defer _ = mlx.mlx_array_free(stacked_q);
         const result = if (sparse)
