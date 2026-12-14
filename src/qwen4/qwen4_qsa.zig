@@ -29,6 +29,8 @@ const qsaNaxOsOk = trunk_mod.qsaNaxOsOk;
 const verifyQmmNaxAvailable = trunk_mod.verifyQmmNaxAvailable;
 // Tier 0 (`qwen4_qsa_state`)
 pub const OffloadVTable = qwen4_qsa_state.OffloadVTable;
+pub const warmScatter = qwen4_qsa_state.warmScatter;
+pub const scatterDense = qwen4_qsa_state.scatterDense;
 pub const qsaAccel = qwen4_qsa_state.qsaAccel;
 pub const qsaAccelConst = qwen4_qsa_state.qsaAccelConst;
 const QsaArm = qwen4_qsa_state.QsaArm;
@@ -237,11 +239,8 @@ pub fn qsaMask(self: *Trunk, ctx: *ForwardCtx, x: mlx.mlx_array, fa: *const Full
     return qsaMaskWithQk(self, ctx, qk, fa, entry, layer, cache_len, pos_base, batch, seq_len);
 }
 
-/// Batched decode: the indexer projection ran once on `[N,1,·]`; each row
-/// then walks the serial per-slot body against ITS slot's key history and
-/// position, and the per-slot masks are false-padded to the group's
-/// longest kv and stacked to `[N,1,1,kv_max]`. Null-ctx when no slot is
-/// past the budget (dense group — the plain batched mask suffices).
+/// Pool from each old ring before scattering the new history. Selection uses
+/// each slot's own position and bank. Dense masks pad to the longest prefix.
 pub fn qsaMaskBatched(self: *Trunk, slots: []const *ForwardCtx, qk: mlx.mlx_array, fa: *const FullAttnWeights, layer: u32) !mlx.mlx_array {
     const N = slots.len;
     // The per-slot ctxs have no other net: without this one throw orphaned a slot's selection.
@@ -264,14 +263,34 @@ pub fn qsaMaskBatched(self: *Trunk, slots: []const *ForwardCtx, qk: mlx.mlx_arra
     var any = false;
     var any_blocks = false;
     const ratio: c_int = @intCast(self.config.indexer_compress_ratio);
+    const scatter = N >= 2 and N <= 8 and seq_len < qwen4_qsa_state.QSA_RING_ROWS and mlx.engine.isStream(self.s) and mlx.engine.isOurs(qk);
+    var rows: [8]mlx.mlx_array = @splat(.{ .ctx = null });
+    defer for (rows) |row| {
+        if (row.ctx != null) _ = mlx.mlx_array_free(row);
+    };
+    if (scatter) {
+        var history: HistoryBatch = .{};
+        defer history.deinit();
+        for (slots, 0..) |sc, i| {
+            const idx: c_int = @intCast(i);
+            const row = try @import("../tensor/api.zig").slice(qk, &.{ idx, 0, 0 }, &.{ idx + 1, seq_len, w }, &.{ 1, 1, 1 });
+            rows[i] = row;
+            try prepareHistory(self, sc, row, fa, qsaSlotEntry(sc, layer), @intCast(sc.moe_seq_offset.*), sc.arch_ctx.qwen4.qsa_pos_base, 1, seq_len, &history, i);
+        }
+        try history.append(self, N);
+    }
     for (slots, 0..) |sc, i| {
         const e = qsaSlotEntry(sc, layer);
         const cache_len: c_int = @intCast(sc.moe_seq_offset.*);
-        const i_c: c_int = @intCast(i);
-        var qk_i = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(qk_i);
-        try mlx.check(mlx.mlx_slice(&qk_i, qk, &[_]c_int{ i_c, 0, 0 }, 3, &[_]c_int{ i_c + 1, seq_len, w }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
-        masks[i] = try qsaMaskFromQk(self, sc, qk_i, fa, e, cache_len, sc.arch_ctx.qwen4.qsa_pos_base, 1, seq_len, layer);
+        if (scatter) {
+            masks[i] = try scoreHistory(self, sc, rows[i], fa, e, cache_len, sc.arch_ctx.qwen4.qsa_pos_base, 1, seq_len, layer);
+        } else {
+            const i_c: c_int = @intCast(i);
+            var qk_i = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(qk_i);
+            try mlx.check(mlx.mlx_slice(&qk_i, qk, &[_]c_int{ i_c, 0, 0 }, 3, &[_]c_int{ i_c + 1, seq_len, w }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
+            masks[i] = try qsaMaskFromQk(self, sc, qk_i, fa, e, cache_len, sc.arch_ctx.qwen4.qsa_pos_base, 1, seq_len, layer);
+        }
         kv_lens[i] = cache_len + seq_len;
         if (kv_lens[i] > kv_max) kv_max = kv_lens[i];
         if (masks[i].ctx != null) any = true;
@@ -326,15 +345,41 @@ pub fn qsaMaskBatched(self: *Trunk, slots: []const *ForwardCtx, qk: mlx.mlx_arra
     return Trunk.concatAxis0(self.s, padded);
 }
 
-/// Serial per-slot body of `qsaMask` over the projected `qk` rows.
-pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *const FullAttnWeights, entry: *SSMCacheEntry, cache_len: c_int, pos_base: c_int, batch: c_int, seq_len: c_int, layer: u32) !mlx.mlx_array {
+const HistoryBatch = struct {
+    entries: [8]*SSMCacheEntry = undefined,
+    keys: [8]mlx.mlx_array = @splat(.{ .ctx = null }),
+    offsets: [8]c_int = undefined,
+    pool_entries: [8]*SSMCacheEntry = undefined,
+    pooled: [8]mlx.mlx_array = @splat(.{ .ctx = null }),
+    cached: [8]c_int = undefined,
+    blocks: usize = 0,
+
+    fn deinit(h: *HistoryBatch) void {
+        for (h.keys) |x| {
+            if (x.ctx != null) _ = mlx.mlx_array_free(x);
+        }
+        for (h.pooled) |x| {
+            if (x.ctx != null) _ = mlx.mlx_array_free(x);
+        }
+    }
+
+    fn append(h: *HistoryBatch, self: *Trunk, n: usize) !void {
+        const m = h.blocks;
+        if (!try qwen4_qsa_state.scatterHistory(self, h.pool_entries[0..m], h.pooled[0..m], h.cached[0..m], true)) {
+            for (0..m) |i| try qsaAppendPooled(self, h.pool_entries[i], h.pooled[i], h.cached[i]);
+        }
+        if (!try qwen4_qsa_state.scatterHistory(self, h.entries[0..n], h.keys[0..n], h.offsets[0..n], false)) {
+            for (0..n) |i| try qsaAppendKeys(self, h.entries[i], h.keys[i], h.offsets[i]);
+        }
+    }
+};
+
+fn prepareHistory(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *const FullAttnWeights, entry: *SSMCacheEntry, cache_len: c_int, pos_base: c_int, batch: c_int, seq_len: c_int, history: ?*HistoryBatch, i: usize) !void {
     const offset = cache_len;
     const cfg = &self.config;
     const n_idx: c_int = @intCast(cfg.indexer_n_heads);
     const idx_hd: c_int = @intCast(cfg.indexer_head_dim);
     const ratio: c_int = @intCast(cfg.indexer_compress_ratio);
-    const budget: c_int = @intCast(cfg.indexer_budget);
-    const block_topk: c_int = @divTrunc(budget, ratio);
     const rope_dims: c_int = @intFromFloat(@as(f32, @floatFromInt(cfg.head_dim)) * cfg.partial_rotary_factor);
     const strides3 = [_]c_int{ 1, 1, 1 };
     var k_raw = mlx.mlx_array_new();
@@ -380,11 +425,42 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
         defer _ = mlx.mlx_array_free(kb4);
         try mlx.check(mlx.mlx_reshape(&kb4, kb_flat, &kb_shape, 4, self.s));
         const new3 = try qsaPooledKeys(self, ctx, kb4, fa.idx_k_norm, rope_dims, pos_base + nb_cached * ratio);
-        defer _ = mlx.mlx_array_free(new3);
-        try qsaAppendPooled(self, entry, new3, nb_cached);
+        if (history) |h| {
+            h.pool_entries[h.blocks] = entry;
+            h.cached[h.blocks] = nb_cached;
+            h.pooled[h.blocks] = new3;
+            h.blocks += 1;
+        } else {
+            defer _ = mlx.mlx_array_free(new3);
+            try qsaAppendPooled(self, entry, new3, nb_cached);
+        }
     }
+    if (history) |h| {
+        h.entries[i] = entry;
+        h.offsets[i] = offset;
+        h.keys[i] = k_raw;
+        k_raw = .{ .ctx = null };
+    } else try qsaAppendKeys(self, entry, k_raw, offset);
+}
 
-    try qsaAppendKeys(self, entry, k_raw, offset);
+/// Serial per-slot body of `qsaMask` over the projected `qk` rows.
+pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *const FullAttnWeights, entry: *SSMCacheEntry, cache_len: c_int, pos_base: c_int, batch: c_int, seq_len: c_int, layer: u32) !mlx.mlx_array {
+    try prepareHistory(self, ctx, qk, fa, entry, cache_len, pos_base, batch, seq_len, null, 0);
+    return scoreHistory(self, ctx, qk, fa, entry, cache_len, pos_base, batch, seq_len, layer);
+}
+
+fn scoreHistory(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *const FullAttnWeights, entry: *SSMCacheEntry, cache_len: c_int, pos_base: c_int, batch: c_int, seq_len: c_int, layer: u32) !mlx.mlx_array {
+    const offset = cache_len;
+    const cfg = &self.config;
+    const n_idx: c_int = @intCast(cfg.indexer_n_heads);
+    const idx_hd: c_int = @intCast(cfg.indexer_head_dim);
+    const ratio: c_int = @intCast(cfg.indexer_compress_ratio);
+    const budget: c_int = @intCast(cfg.indexer_budget);
+    const block_topk: c_int = @divTrunc(budget, ratio);
+    const rope_dims: c_int = @intFromFloat(@as(f32, @floatFromInt(cfg.head_dim)) * cfg.partial_rotary_factor);
+    const strides3 = [_]c_int{ 1, 1, 1 };
+    const kv = offset + seq_len;
+    const nb = @divTrunc(kv, ratio);
     var keys = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(keys);
     try mlx.check(mlx.mlx_array_set(&keys, entry.aux_state));
@@ -474,7 +550,7 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
     // Pooled block keys: mean of leftover + this chunk, already appended above.
     if (diagEnvOnCached(&qwen4_common.qwen4_debug_scores_env, "QWEN4_DEBUG_SCORES")) {
         const qs = mlx.getShape(entry.qsa_pooled);
-        std.debug.print("[qsa] kv={d} nb={d} cached={d} pooled shape {any} keys {any}\n", .{ kv, nb, nb_cached, qs, mlx.getShape(keys) });
+        std.debug.print("[qsa] kv={d} nb={d} pooled shape {any} keys {any}\n", .{ kv, nb, qs, mlx.getShape(keys) });
     }
     // scores[b, s, blk] = sum_h relu(q_h . k_blk) in f32 like the reference; the 1/sqrt(hd)
     // scale is dropped because it is monotone for the top-k. Borrowed from the entry.
@@ -999,4 +1075,50 @@ test "qsaAdaptiveNsplit disables width-dependent split-K for MTP, DFlash2, and a
     tr.arch_state.qwen4.mtp = dummy_mtp;
     defer tr.arch_state.qwen4.mtp = null;
     try testing.expect(!qsaAdaptiveNsplit(&tr, &ctx));
+}
+
+test "qsa scatter batched decode matches solo history across a pool boundary" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was;
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    var tr: qwen4_qsa_select.QsaPoolTestTrunk = undefined;
+    try tr.init(s, true);
+    defer tr.deinit();
+    tr.t.arch_state.qwen4.exec_caches_owned = false;
+    var rng = std.Random.DefaultPrng.init(473);
+    var fa: FullAttnWeights = undefined;
+    fa.idx_k_norm = try test_support.testRandUniformBf16(rng.random(), &.{128}, 0.25, 1.75, s);
+    defer _ = mlx.mlx_array_free(fa.idx_k_norm);
+    var cache = try KVCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    var offset: usize = 0;
+    var entries: [4]SSMCacheEntry = @splat(.{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true, .aux_ext = qwen4_qsa_state.qsaAccelSlot(.{ .end_rows = 128, .reserve_rows = 128 }) });
+    defer for (&entries) |*e| qwen4_qsa_state.ssmFreeQsaState(e);
+    var ctxs: [2]ForwardCtx = @splat(.{ .cache = &cache, .moe_seq_offset = &offset, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null });
+    for (&ctxs, 0..) |*ctx, i| ctx.arch_ctx.qwen4.qsa_entry = &entries[i];
+    for ([_]c_int{ 34, 1, 1 }) |width| {
+        const qk = try test_support.attn256RandBf16(rng.random(), &.{ 2, width, 640 }, s);
+        defer _ = mlx.mlx_array_free(qk);
+        const before = mlx.engine.stats().dispatches;
+        const mask = try qsaMaskBatched(&tr.t, &.{ &ctxs[0], &ctxs[1] }, qk, &fa, 0);
+        defer _ = mlx.mlx_array_free(mask);
+        if (offset == 34) try testing.expectEqual(before + 1, mlx.engine.stats().dispatches);
+        for (&ctxs, 0..) |*ctx, i| {
+            const j: c_int = @intCast(i);
+            const row = try @import("../tensor/api.zig").slice(qk, &.{ j, 0, 0 }, &.{ j + 1, width, 640 }, &.{ 1, 1, 1 });
+            defer _ = mlx.mlx_array_free(row);
+            const ref = &entries[i + 2];
+            const m = try qsaMaskFromQk(&tr.t, ctx, row, &fa, ref, @intCast(offset), 0, 1, width, 0);
+            defer _ = mlx.mlx_array_free(m);
+            if (offset != 0) {
+                try testing.expectEqual(0, try qwen4_qsa_select.qsaPoolBitMismatches(ref.aux_state, entries[i].aux_state, s));
+                try testing.expectEqual(0, try qwen4_qsa_select.qsaPoolBitMismatches(ref.qsa_pooled, entries[i].qsa_pooled, s));
+            }
+        }
+        offset += @intCast(width);
+    }
 }

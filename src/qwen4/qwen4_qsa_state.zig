@@ -2440,6 +2440,210 @@ pub fn qsaInstallRing(_: *Trunk, entry: *SSMCacheEntry, src: mlx.mlx_array, s: m
     acc.key_rows = n;
 }
 
+const api = @import("../tensor/api.zig");
+const core = api.core_mod;
+const custom = @import("../tensor/metallib_custom.zig");
+
+// The custom launcher has twelve output slots. The direct encoder binds all
+// sixteen destinations as writes, including the eight V pointers in the input list.
+pub const scatter_kernel = custom.KernelSpec{
+    .name = "sushi_qwen4_scatter_append",
+    .inputs = &blk: {
+        var ins: [18]custom.InputSlot = undefined;
+        ins[0] = .{ .name = "meta", .ty = .{ .fixed = .uint32 } };
+        ins[1] = .{ .name = "values", .ty = .{ .fixed = .uint16 } };
+        for (0..8) |i| {
+            ins[2 + i] = .{ .name = std.fmt.comptimePrint("s{d}", .{i}), .ty = .{ .fixed = .uint16 } };
+            ins[10 + i] = .{ .name = std.fmt.comptimePrint("v{d}", .{i}), .ty = .{ .fixed = .uint16 } };
+        }
+        break :blk @as([18]custom.InputSlot, ins);
+    },
+    .outputs = &blk: {
+        var outs: [8]custom.OutputSlot = undefined;
+        for (&outs, 0..) |*o, i| o.* = .{ .name = std.fmt.comptimePrint("d{d}", .{i}), .ty = .{ .fixed = .uint16 } };
+        break :blk @as([8]custom.OutputSlot, outs);
+    },
+    .source =
+    \\uint3 g = thread_position_in_grid;
+    \\uint i = g.z;
+    \\const device uint *m = meta + 10*i;
+    \\const device ushort *sources[] = {s0,s1,s2,s3,s4,s5,s6,s7};
+    \\device ushort *keys[] = {d0,d1,d2,d3,d4,d5,d6,d7};
+    \\const device ushort *vs[] = {v0,v1,v2,v3,v4,v5,v6,v7};
+    \\uint col = g.x * 4;
+    \\uint width = m[0], at = m[1], drop = m[2], rows = m[3];
+    \\device ushort *dst = keys[i] + g.y*m[7] + col;
+    \\const device ushort *src = sources[i] + m[4] + g.y*m[6] + col;
+    \\// Each lane owns four columns across the whole ring, including the overlap.
+    \\if (drop) for (uint r=0; r<at; ++r)
+    \\    *reinterpret_cast<device ushort4*>(dst+r*width) = *reinterpret_cast<const device ushort4*>(dst+(r+drop)*width);
+    \\for (uint r=0; r<rows; ++r) {
+    \\    *reinterpret_cast<device ushort4*>(dst+(at+r)*width) = *reinterpret_cast<const device ushort4*>(src+r*m[5]);
+    \\    if (m[7]) {
+    \\        device ushort *vd = const_cast<device ushort*>(vs[i]) + g.y*m[7] + col;
+    \\        const device ushort *v = values + i*m[8] + g.y*m[9] + col;
+    \\        *reinterpret_cast<device ushort4*>(vd+(at+r)*width) = *reinterpret_cast<const device ushort4*>(v+r*meta[80]);
+    \\    }
+    \\}
+    ,
+};
+
+const scatter_name = blk: {
+    @setEvalBranchQuota(10000);
+    var buf: [256]u8 = undefined;
+    var ins: [scatter_kernel.inputs.len]custom.Dtype = undefined;
+    for (scatter_kernel.inputs, &ins) |slot, *d| d.* = slot.ty.fixed;
+    var outs: [scatter_kernel.outputs.len]custom.Dtype = undefined;
+    for (scatter_kernel.outputs, &outs) |slot, *d| d.* = slot.ty.fixed;
+    const name = custom.customFnName(&buf, &scatter_kernel, &.{}, &ins, &outs) catch unreachable;
+    break :blk buf[0..name.len].*;
+};
+const scatter_spec = api.kernel_mod.Precompiled{ .fn_name = &scatter_name };
+
+pub fn warmScatter(s: mlx.mlx_stream) !void {
+    if (mlx.engine.isStream(s) and !mlx.engine.sealed()) _ = try api.kernel_mod.precompiledPipeline(scatter_spec);
+}
+
+const Scatter = struct {
+    src: api.Arr,
+    slot: usize = 0,
+    dst: api.Arr,
+    at: usize,
+    drop: usize = 0,
+    value: api.Arr = api.none,
+};
+
+fn scatterAppend(jobs: []const Scatter, values: ?api.Arr) !void {
+    const dt = try core.ready(jobs[0].dst);
+    const kv = values != null;
+    const width: usize = @intCast(dt.shape[dt.ndim - 1]);
+    const heads: usize = if (kv) @intCast(dt.shape[1]) else 1;
+    const v = try core.ready(values orelse jobs[0].src);
+    var meta: [81]u32 = @splat(0);
+    meta[80] = @intCast(v.strides[v.ndim - 2]);
+    for (jobs, 0..) |j, i| {
+        const t = try core.ready(j.src);
+        const d = try core.ready(j.dst);
+        if (kv) _ = try core.ready(j.value);
+        meta[i * 10 ..][0..10].* = .{
+            @intCast(width),                 @intCast(j.at),                  @intCast(j.drop),       @intCast(t.shape[t.ndim - 2]),
+            @intCast(j.slot * t.strides[0]), @intCast(t.strides[t.ndim - 2]), @intCast(t.strides[1]), if (kv) @intCast(d.strides[1]) else 0,
+            @intCast(v.strides[0]),          @intCast(v.strides[1]),
+        };
+    }
+    const pipeline = try api.kernel_mod.precompiledPipeline(scatter_spec);
+    const p = try core.pass();
+    p.pipeline(pipeline);
+    p.bytes(std.mem.asBytes(&meta), 0);
+    core.bind(p, v, 1);
+    for (0..8) |i| {
+        const j = jobs[@min(i, jobs.len - 1)];
+        core.bind(p, core.of(j.src), 2 + i);
+        if (kv) core.bindOut(p, core.of(j.value), 10 + i) else core.bind(p, v, 10 + i);
+        core.bindOut(p, core.of(j.dst), 18 + i);
+    }
+    core.dispatch(p, .{ .x = width / 4, .y = heads, .z = jobs.len }, .{ .x = width / 4, .y = 1, .z = 1 });
+}
+
+fn scatterSource(a: api.Arr) bool {
+    if (!core.isOurs(a)) return false;
+    const t = core.of(a);
+    if (t.ndim < 2 or t.pending != null or t.dtype != .bfloat16 or
+        (t.store.at + t.offset) % 8 != 0 or t.strides[t.ndim - 1] != 1) return false;
+    for (t.strides[0 .. t.ndim - 1], t.shape[0 .. t.ndim - 1]) |stride, n| {
+        if (stride % 4 != 0 and n > 1) return false;
+        if (stride > std.math.maxInt(u32)) return false;
+    }
+    return t.reach() <= std.math.maxInt(u32);
+}
+
+fn scatterTarget(buf: mlx_pages.InPlace, view: api.Arr, s: mlx.mlx_stream) !bool {
+    const a = buf.array;
+    return a.ctx != null and buf.writable(s) and scatterSource(a) and core.of(a).rowContiguous() and
+        try mlx.engine.soleWithView(a, view);
+}
+
+pub fn scatterHistory(self: *Trunk, entries: []const *SSMCacheEntry, chunks: []const api.Arr, offsets: []const c_int, pooled: bool) !bool {
+    var jobs: [8]Scatter = undefined;
+    var views: [8]api.Arr = @splat(api.none);
+    defer for (views) |v| if (v.ctx != null) api.free(v);
+    var ends: [8]c_int = undefined;
+    if (entries.len < 2 or entries.len > 8 or entries.len != chunks.len or
+        entries.len != offsets.len or !mlx.engine.isStream(self.s)) return false;
+    const first = mlx.getShape(chunks[0]);
+    if (first.len != 3 or (first[2] != 128 and first[2] != 256)) return false;
+    const width = first[2];
+    for (entries, chunks, offsets, 0..) |e, chunk, offset, i| {
+        const acc = qsaAccel(e);
+        const buf = if (pooled) acc.pooled_buf else acc.key_buf;
+        const view = if (pooled) e.qsa_pooled else e.aux_state;
+        const held = if (pooled) acc.pooled_blocks else acc.key_rows;
+        if (view.ctx == null or mlx.getShape(view).len != 3 or held != mlx.getShape(view)[1] or !scatterSource(chunk) or !try scatterTarget(buf, view, self.s)) return false;
+        if (pooled) {
+            if (held != offset or qsaHold(e) == null) return false;
+        } else if (qsaHistoryRows(e) != offset) return false;
+        const sh = mlx.getShape(chunk);
+        const cap = mlx.getShape(buf.array);
+        if (sh.len != 3 or sh[0] != 1 or sh[2] != width or sh[1] <= 0 or sh[1] >= QSA_RING_ROWS or
+            cap.len != 3 or cap[0] != 1 or cap[2] != width) return false;
+        const end = if (pooled) held + sh[1] else @min(held + sh[1], QSA_RING_ROWS);
+        if (end > cap[1] or (!pooled and held > QSA_RING_ROWS)) return false;
+        ends[i] = end;
+        jobs[i] = .{ .src = chunk, .dst = buf.array, .at = @intCast(end - sh[1]), .drop = @intCast(held + sh[1] - end) };
+        views[i] = try api.slice(buf.array, &.{ 0, 0, 0 }, &.{ 1, end, width }, &.{ 1, 1, 1 });
+    }
+    try scatterAppend(jobs[0..entries.len], null);
+    for (entries, offsets, chunks, 0..) |e, offset, chunk, i| {
+        const acc = qsaAccel(e);
+        const view = if (pooled) &e.qsa_pooled else &e.aux_state;
+        api.free(view.*);
+        view.* = views[i];
+        views[i] = api.none;
+        if (pooled) acc.pooled_blocks = ends[i] else {
+            acc.key_rows = ends[i];
+            e.qsa_hist_rows = offset + mlx.getShape(chunk)[1];
+        }
+    }
+    return true;
+}
+
+// Only the steady-state dense case. Growth, shared restores and sliding caches
+// retain KVCache.updateDense's allocation, copy and compaction rules.
+pub fn scatterDense(s: mlx.mlx_stream, caches: []const *KVCache, layer: u32, k: api.Arr, v: api.Arr) !bool {
+    if (caches.len < 2 or caches.len > 8 or !mlx.engine.isStream(s) or caches[0].config.scheme != .off) return false;
+    const sh = mlx.getShape(k);
+    if (sh.len != 4 or sh[0] != caches.len or sh[1] != 2 or sh[2] <= 0 or sh[2] > 16 or sh[3] != 256 or !std.mem.eql(c_int, sh, mlx.getShape(v)) or
+        !scatterSource(k) or !scatterSource(v)) return false;
+    const rows: usize = @intCast(sh[2]);
+    var jobs: [8]Scatter = undefined;
+    var views: [16]api.Arr = @splat(api.none);
+    defer for (views) |view| if (view.ctx != null) api.free(view);
+    for (caches, 0..) |cache, i| {
+        const e = &cache.entries[layer];
+        if (cache.config.scheme != .off or !e.initialized or e.ringed or e.shared_view or cache.swa_ring_window != 0 or
+            !try scatterTarget(e.keys, e.key_view, s) or !try scatterTarget(e.values, e.value_view, s)) return false;
+        const cap = mlx.getShape(e.keys.array);
+        if (cap.len != 4 or cap[0] != 1 or cap[1] != 2 or cap[3] != 256 or cap[2] < e.offset + rows or !std.mem.eql(c_int, cap, mlx.getShape(e.values.array))) return false;
+        jobs[i] = .{ .src = k, .slot = i, .dst = e.keys.array, .value = e.values.array, .at = e.offset };
+        for ([_]api.Arr{ e.keys.array, e.values.array }, 0..) |a, j| {
+            views[2 * i + j] = try api.slice(a, &.{ 0, 0, 0, 0 }, &.{ 1, 2, @intCast(e.offset + rows), 256 }, &.{ 1, 1, 1, 1 });
+        }
+    }
+    try scatterAppend(jobs[0..caches.len], v);
+    for (caches, 0..) |cache, i| {
+        const e = &cache.entries[layer];
+        api.free(e.key_view);
+        api.free(e.value_view);
+        e.key_view = views[2 * i];
+        e.value_view = views[2 * i + 1];
+        views[2 * i] = api.none;
+        views[2 * i + 1] = api.none;
+        e.offset += rows;
+        if (layer == 0) cache.step += rows;
+    }
+    return true;
+}
+
 /// Append this forward's raw indexer keys `[B, S, hd]` to the layer's QSA ring and
 /// republish `entry.aux_state` as the tight view. `offset` is the authority the accelerator is checked against.
 pub fn qsaAppendKeys(self: *Trunk, entry: *SSMCacheEntry, k_raw: mlx.mlx_array, offset: c_int) !void {
@@ -6885,4 +7089,139 @@ test "applyQsaHistoryAt and unpackPendingLoopExtra clear stale score_bank and ex
     try t.expectEqual(@as(c_int, 0), qsaAccelConst(&e2).score_blocks);
     try t.expect(qsaAccelConst(&le2.extra_ssm[0]).score_bank.ctx == null);
     try t.expectEqual(@as(c_int, 0), qsaAccelConst(&le2.extra_ssm[0]).score_blocks);
+}
+
+test "qsa scatter shifts full rings and appends strided rows in one dispatch" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was;
+    const scope = mlx.engine.enter(mlx.engine.stream());
+    defer scope.end();
+    var host: [8 * 2 * 256]u16 = undefined;
+    for (&host, 0..) |*x, i| x.* = @intCast(i + 1);
+    const src = try api.newData(&host, &.{ 8, 2, 256 }, .bfloat16);
+    defer api.free(src);
+    const keys = try api.slice(src, &.{ 0, 0, 128 }, &.{ 8, 2, 256 }, &.{ 1, 1, 1 });
+    defer api.free(keys);
+    var jobs: [8]Scatter = undefined;
+    var made: usize = 0;
+    defer for (jobs[0..made]) |job| api.free(job.dst);
+    for (&jobs, 0..) |*job, i| {
+        job.* = .{ .src = keys, .slot = i, .dst = try api.newData(&host, &.{ 1, 32, 128 }, .bfloat16), .at = 30, .drop = 2 };
+        made += 1;
+    }
+    const before = mlx.engine.stats().dispatches;
+    try warmScatter(mlx.engine.stream());
+    const sealed = mlx.engine.sealed();
+    const late = mlx.engine.latePipelines();
+    mlx.engine.seal(true);
+    defer mlx.engine.seal(sealed);
+    try scatterAppend(&jobs, null);
+    try testing.expectEqual(late, mlx.engine.latePipelines());
+    try testing.expectEqual(before + 1, mlx.engine.stats().dispatches);
+    for (jobs, 0..) |job, i| {
+        const got = try api.data(u16, job.dst);
+        try testing.expectEqualSlices(u16, host[256..], got[0 .. 30 * 128]);
+        for (0..2) |r| {
+            const start = (2 * i + r) * 256 + 128;
+            try testing.expectEqualSlices(u16, host[start..][0..128], got[(30 + r) * 128 ..][0..128]);
+        }
+    }
+}
+
+test "qsa scatter publishes raw and pooled views and declines shared snapshots" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was;
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    var t: Trunk = undefined;
+    t.s = s;
+    t.allocator = testing.allocator;
+    var rng = std.Random.DefaultPrng.init(432);
+    var a = try reservedLiveEntry(&t, rng.random(), 256, 8, 512, s);
+    defer ssmFreeQsaState(&a);
+    var b = try reservedLiveEntry(&t, rng.random(), 256, 8, 512, s);
+    defer ssmFreeQsaState(&b);
+    const entries = [_]*SSMCacheEntry{ &a, &b };
+    var chunks: [2]api.Arr = @splat(api.none);
+    defer for (chunks) |x| api.free(x);
+    for (&chunks) |*x| x.* = try attn256RandBf16(rng.random(), &.{ 1, 1, 256 }, s);
+    try testing.expect(!try scatterHistory(&t, &.{ &a, &a }, &chunks, &.{ 32, 32 }, false));
+    {
+        const saved = try api.copy(b.qsa_pooled);
+        defer api.free(saved);
+        try testing.expect(!try scatterHistory(&t, &entries, &chunks, &.{ 8, 8 }, true));
+    }
+    {
+        const saved = try api.copy(a.aux_state);
+        defer api.free(saved);
+        try testing.expect(!try scatterHistory(&t, &entries, &chunks, &.{ 32, 32 }, false));
+    }
+    try testing.expect(try scatterHistory(&t, &entries, &chunks, &.{ 32, 32 }, false));
+    try testing.expect(try scatterHistory(&t, &entries, &chunks, &.{ 8, 8 }, true));
+    for (entries, chunks) |e, x| {
+        try testing.expectEqual(33, qsaHistoryRows(e));
+        const expected = try api.data(u16, x);
+        try testing.expectEqualSlices(u16, expected, (try api.data(u16, e.aux_state))[31 * 256 ..]);
+        try testing.expectEqualSlices(u16, expected, (try api.data(u16, e.qsa_pooled))[8 * 256 ..]);
+    }
+}
+
+test "qsa scatter writes both dense KV heads for eight slots with different offsets" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was;
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    var slots: [8]KVCache = undefined;
+    var caches: [8]*KVCache = undefined;
+    var host: [8 * 2 * 2 * 256]u16 = undefined;
+    for (&host, 0..) |*x, i| x.* = @intCast(i + 1);
+    const k = try api.newData(&host, &.{ 8, 2, 2, 256 }, .bfloat16);
+    defer api.free(k);
+    for (&host) |*x| x.* += 10000;
+    const v = try api.newData(&host, &.{ 8, 2, 2, 256 }, .bfloat16);
+    defer api.free(v);
+    var initialized: usize = 0;
+    defer for (slots[0..initialized]) |*cache| cache.deinit();
+    for (&slots, 0..) |*cache, i| {
+        cache.* = try KVCache.init(testing.allocator, 1);
+        initialized += 1;
+        cache.bound(16);
+        caches[i] = cache;
+        const seed = try api.zeros(&.{ 1, 2, @intCast(i + 1), 256 }, .bfloat16);
+        defer api.free(seed);
+        var view = try cache.update(0, seed, seed, s, 0);
+        defer view.deinit();
+        _ = try core.ready(view.k);
+        _ = try core.ready(view.v);
+    }
+    {
+        const saved = try api.copy(slots[7].entries[0].value_view);
+        defer api.free(saved);
+        try testing.expect(!try scatterDense(s, &caches, 0, k, v));
+    }
+    const too_many = caches ++ [_]*KVCache{caches[0]};
+    try testing.expect(!try scatterDense(s, &too_many, 0, k, v));
+    try warmScatter(s);
+    const before = mlx.engine.stats().dispatches;
+    try testing.expect(try scatterDense(s, &caches, 0, k, v));
+    try testing.expectEqual(before + 1, mlx.engine.stats().dispatches);
+    for (caches, 0..) |cache, i| {
+        const e = cache.entries[0];
+        try testing.expectEqual(i + 3, e.offset);
+        try testing.expectEqual(i + 3, cache.step);
+        for ([_]api.Arr{ e.keys.array, e.values.array }, [_]api.Arr{ k, v }) |dst, src| {
+            const got = try api.data(u16, dst);
+            const expected = try api.data(u16, src);
+            const cap: usize = @intCast(mlx.getShape(dst)[2]);
+            for (0..2) |h| try testing.expectEqualSlices(u16, expected[(i * 2 + h) * 512 ..][0..512], got[(h * cap + i + 1) * 256 ..][0..512]);
+        }
+    }
 }

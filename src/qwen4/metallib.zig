@@ -359,6 +359,7 @@ const hc_du_params = [_]ParamSpec{
 };
 
 pub const specs: []const KernelSpec = &.{
+    @import("qwen4_qsa_state.zig").scatter_kernel,
     // ── trunk.zig GDN step kernels (4 SIMD kernels; Qwen4 is the only Cooler GDN caller) ──
     .{
         .name = "gated_delta_step",

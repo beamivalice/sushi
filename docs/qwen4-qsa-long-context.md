@@ -88,6 +88,10 @@ separate M-RoPE guard.
 
 ## Indexer history
 
+- Cooler can append BF16 keys for two to eight slots in one dispatch per bank. Pooling reads the old ring first,
+  then each lane shifts its own four columns before appending. The same pipeline writes both dense KV heads.
+  Shared snapshots, growth, unsupported layouts and larger groups use the existing append paths.
+
 - ONE copy per (slot ∪ entry); the newest snap holds the history's own rows at commit (`commitQsaHistoryToLatest`: a view of the
   live buffer only where it holds no more blocks than the snap keeps, else a cut copy; `handoffQsaHistoryToLatest` views
   it while capacity slack stays within `QSA_HANDOFF_MAX_SLACK_ROWS` and copies past that; synchronous prefill
