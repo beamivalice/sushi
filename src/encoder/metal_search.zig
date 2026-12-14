@@ -833,18 +833,32 @@ pub var pair_plan_override: ?pair_kernel.Plan = null;
 /// Test seam / fast beam width for PAIR1 (0 = exact exhaustive Viterbi; 16/32/64/128 = A* reduced-state beam).
 pub var pair_beam_override: ?u32 = null;
 
-fn parseEnvU32(name: [*:0]const u8) u32 {
-    const raw = std.c.getenv(name) orelse return 0;
-    return std.fmt.parseInt(u32, std.mem.span(raw), 10) catch 0;
+/// Test seam for gate/up suh sharing across identical-Hessian jobs in `prepareBatch`.
+pub var share_gate_up_suh_override: ?bool = null;
+
+fn parseEnvU32(name: [*:0]const u8) ?u32 {
+    const raw = std.c.getenv(name) orelse return null;
+    return std.fmt.parseInt(u32, std.mem.span(raw), 10) catch null;
+}
+
+pub fn envEnabled(name: [*:0]const u8) bool {
+    const raw = std.c.getenv(name) orelse return false;
+    const s = std.mem.span(raw);
+    return s.len > 0 and !std.mem.eql(u8, s, "0") and !std.ascii.eqlIgnoreCase(s, "false");
+}
+
+fn shareGateUpSuh() bool {
+    if (share_gate_up_suh_override) |v| return v;
+    if (builtin.is_test) return false;
+    return envEnabled("SUSHI_ENCODER_SHARE_GATE_UP_SUH");
 }
 
 pub fn activePairBeam(n: u32) u32 {
     if (pair_beam_override) |b| return b;
     if (n <= 40) {
-        const cold = parseEnvU32("SUSHI_ENCODER_PAIR1_BEAM_COLD");
-        if (cold > 0) return cold;
+        if (parseEnvU32("SUSHI_ENCODER_PAIR1_BEAM_COLD")) |cold| return cold;
     }
-    return parseEnvU32("SUSHI_ENCODER_PAIR1_BEAM");
+    return parseEnvU32("SUSHI_ENCODER_PAIR1_BEAM") orelse 0;
 }
 
 const PairBeamKey = struct { n: u32, beam: u32 };
@@ -891,7 +905,7 @@ pub var pair_fp16_override: ?bool = null;
 
 fn pairUseFp16() bool {
     if (pair_fp16_override) |v| return v;
-    return parseEnvU32("SUSHI_ENCODER_PAIR1_FP16") != 0;
+    return (parseEnvU32("SUSHI_ENCODER_PAIR1_FP16") orelse 0) != 0;
 }
 
 fn getPairKernel(allocator: std.mem.Allocator, n: u32, plan: pair_kernel.Plan, pin: u32) Error!mlx.mlx_fast_metal_kernel {
@@ -1124,8 +1138,11 @@ pub const Search = struct {
         if (tiles.len == 0) return error.EmptyTensor;
         if (tiles.len % tile_len != 0) return error.ShapeMismatch;
         const beam = activePairBeam(rate.n);
-        if (beam > 0 and pair_kernel.beamEligible(rate.n, beam) and pair_kernel.beam_threads <= cap) {
-            return submitPairBeam(allocator, s, pool, rate, tiles, want_idx, want_recon, pre_permuted, beam);
+        if (beam > 0 and pair_kernel.anyBeamEligible(rate.n, beam)) {
+            const need_threads = if (pair_kernel.warpBeamEligible(rate.n, beam)) pair_kernel.warp_beam_threads else pair_kernel.beam_threads;
+            if (need_threads <= cap) {
+                return submitPairBeam(allocator, s, pool, rate, tiles, want_idx, want_recon, pre_permuted, beam);
+            }
         }
         var plan = pair_plan_override orelse pair_kernel.planFor(rate.n);
         if (!pair_kernel.isValidPlan(rate.n, plan)) return error.GeometryUnsupported;
@@ -2103,7 +2120,7 @@ pub fn prepareBatch(allocator: std.mem.Allocator, pool: ?*Pool, jobs: []const Te
     @memset(means, 0);
     const factor_owner = try allocator.alloc(usize, count);
     errdefer allocator.free(factor_owner);
-    const share_h_suh = !builtin.is_test and std.c.getenv("SUSHI_ENCODER_SHARE_GATE_UP_SUH") != null;
+    const share_h_suh = shareGateUpSuh();
     var has_followers = false;
     for (0..count) |b| {
         factor_owner[b] = b;
@@ -2125,6 +2142,11 @@ pub fn prepareBatch(allocator: std.mem.Allocator, pool: ?*Pool, jobs: []const Te
         lb.* = &.{};
         d.* = &.{};
     }
+    errdefer for (reg, l, damped) |*r, lb, d| {
+        r.deinit(allocator);
+        allocator.free(lb);
+        allocator.free(d);
+    };
     var prep = Prep{ .jobs = jobs, .in = in, .out = out, .mode = mode, .precision = precision, .allocator = allocator, .reg = reg, .l = l, .damped = damped, .means = means, .factor_owner = factor_owner, .failed = failed };
     runParallel(pool, count, &prep, Prep.runReg);
     if (has_followers) {
@@ -2141,12 +2163,8 @@ pub fn prepareBatch(allocator: std.mem.Allocator, pool: ?*Pool, jobs: []const Te
         }
     }
     runParallel(pool, count, &prep, Prep.runRot);
-    var result = Prepared{ .allocator = allocator, .in = in, .out = out, .reg = reg, .l = l, .damped = damped, .means = means, .factor_owner = factor_owner, .precision = precision };
-    for (failed) |f| if (f) |e| {
-        result.deinit();
-        return e;
-    };
-    return result;
+    for (failed) |f| if (f) |e| return e;
+    return .{ .allocator = allocator, .in = in, .out = out, .reg = reg, .l = l, .damped = damped, .means = means, .factor_owner = factor_owner, .precision = precision };
 }
 
 fn runParallel(pool: ?*Pool, count: usize, ctx: anytype, comptime body: fn (@TypeOf(ctx), usize) void) void {
@@ -2291,6 +2309,7 @@ const Lane = struct {
     tiles: []f32,
     perm: *const [tile_len]usize,
     stride: usize,
+    single_threaded_blas: bool = false,
     step: LdlqStep = undefined,
     search: ?Search = null,
 
@@ -2299,6 +2318,8 @@ const Lane = struct {
     }
 
     fn prepareBlas(self: *Lane, b: usize) void {
+        const scope = BlasSingleThreadScope.enter(self.single_threaded_blas);
+        defer scope.exit();
         self.states[b].prepareBlas(self.step, self.tiles[b * self.stride ..][0..self.stride], self.perm);
     }
 
@@ -2307,6 +2328,8 @@ const Lane = struct {
     }
 
     fn commitChunkBlas(self: *Lane, b: usize) void {
+        const scope = BlasSingleThreadScope.enter(self.single_threaded_blas);
+        defer scope.exit();
         self.states[b].commitChunkBlas(self.step);
     }
 
@@ -2315,6 +2338,8 @@ const Lane = struct {
     }
 
     fn feedDeferredBlas(self: *Lane, b: usize) void {
+        const scope = BlasSingleThreadScope.enter(self.single_threaded_blas);
+        defer scope.exit();
         self.states[b].feedDeferredBlas();
     }
 };
@@ -2339,7 +2364,7 @@ fn packPairFast(ksteps: *const [8]u8, cws: *const [pair_search.pairs]u16, out: [
     }
     if (bits > 0) {
         const word: u32 = @truncate(acc << (@as(u6, 32) - bits));
-        out[w_idx * 2 + 1] = @truncate(word >> 16);
+        if (w_idx * 2 + 1 < out.len) out[w_idx * 2 + 1] = @truncate(word >> 16);
         if (w_idx * 2 < out.len) out[w_idx * 2] = @truncate(word);
     }
 }
@@ -2364,7 +2389,7 @@ fn packStatesFast(ks: *const [tile_len]u8, states: *const [tile_len]u16, out: []
     }
     if (bits > 0) {
         const word: u32 = @truncate(acc << (@as(u6, 32) - bits));
-        out[w_idx * 2 + 1] = @truncate(word >> 16);
+        if (w_idx * 2 + 1 < out.len) out[w_idx * 2 + 1] = @truncate(word >> 16);
         if (w_idx * 2 < out.len) out[w_idx * 2] = @truncate(word);
     }
 }
@@ -2415,6 +2440,28 @@ const blas_threading_multi: c_uint = 0;
 const blas_threading_single: c_uint = 1;
 extern "c" fn BLASSetThreading(threading: c_uint) c_int;
 extern "c" fn BLASGetThreading() c_uint;
+
+/// Per-thread RAII scope for Apple Accelerate `BLASSetThreading(SINGLE_THREADED)`.
+/// `BLASSetThreading` is thread-local on macOS, so each worker thread must set and restore it around its own
+/// `cblas_sgemm` calls to avoid GCD oversubscription when outer `Pool` threads run in parallel.
+const BlasSingleThreadScope = struct {
+    active: bool,
+    prev: c_uint,
+
+    fn enter(enable: bool) BlasSingleThreadScope {
+        if (comptime builtin.os.tag != .macos) return .{ .active = false, .prev = 0 };
+        if (!enable) return .{ .active = false, .prev = 0 };
+        const prev = BLASGetThreading();
+        if (prev == blas_threading_single) return .{ .active = false, .prev = prev };
+        _ = BLASSetThreading(blas_threading_single);
+        return .{ .active = true, .prev = prev };
+    }
+
+    fn exit(self: BlasSingleThreadScope) void {
+        if (comptime builtin.os.tag != .macos) return;
+        if (self.active) _ = BLASSetThreading(self.prev);
+    }
+};
 extern "c" fn cblas_sgemm(
     order: c_int,
     trans_a: c_int,
@@ -2468,6 +2515,16 @@ fn ldlqBatch(
     const pair_ks = pair_search.ksteps(rate);
 
     const n_split = @max(1, @min(ldlq_lanes, count));
+    var single_threaded_blas = false;
+    if (gpu_feedback) {
+        for (0..n_split) |li| {
+            const range = [2]usize{ li * count / n_split, (li + 1) * count / n_split };
+            if (range[1] - range[0] > 1) {
+                single_threaded_blas = true;
+                break;
+            }
+        }
+    }
     var lanes_buf: [ldlq_lanes]Lane = undefined;
     var n_lanes: usize = 0;
     for (0..n_split) |li| {
@@ -2479,21 +2536,13 @@ fn ldlqBatch(
             .tiles = tiles[range[0] * stride .. range[1] * stride],
             .perm = &perm,
             .stride = stride,
+            .single_threaded_blas = single_threaded_blas,
         };
         n_lanes += 1;
     }
     const lanes = lanes_buf[0..n_lanes];
     defer for (lanes) |*ln| if (ln.search) |*sr| sr.deinit();
     defer if (pool) |p| p.wait();
-    // Avoid Apple Accelerate GCD thread oversubscription when outer pool threads run parallel cblas_sgemm.
-    const prev_blas_threading = if (comptime builtin.os.tag == .macos) blk: {
-        const prev = BLASGetThreading();
-        if (gpu_feedback and lanes[0].states.len > 1) _ = BLASSetThreading(blas_threading_single);
-        break :blk prev;
-    } else 0;
-    defer if (comptime builtin.os.tag == .macos) {
-        if (gpu_feedback and lanes[0].states.len > 1) _ = BLASSetThreading(prev_blas_threading);
-    };
     var side_left = side != null;
 
     for (lanes) |*ln| {
@@ -3922,5 +3971,299 @@ test "metal_search: fast 64-bit bit-packers match reference packStates byte for 
         packStatesFast(&ks, &expanded, got_scalar);
         try t.expectEqualSlices(u16, want, got_pair);
         try t.expectEqualSlices(u16, want, got_scalar);
+    }
+}
+
+test "metal_search: prepareBatch cleans up without double-free on non-SPD Hessian and FailingAllocator" {
+    const t = std.testing;
+    const in: usize = 128;
+    const out: usize = 128;
+    const w = try t.allocator.alloc(f32, in * out);
+    defer t.allocator.free(w);
+    const h_bad = try t.allocator.alloc(f32, in * in);
+    defer t.allocator.free(h_bad);
+    const h_good = try t.allocator.alloc(f32, in * in);
+    defer t.allocator.free(h_good);
+    const sign_in = try t.allocator.alloc(f32, in);
+    defer t.allocator.free(sign_in);
+    const sign_out = try t.allocator.alloc(f32, out);
+    defer t.allocator.free(sign_out);
+    var prng = std.Random.DefaultPrng.init(0x1054_0001);
+    const r = prng.random();
+    for (w) |*v| v.* = r.floatNorm(f32) * 0.25;
+    for (sign_in) |*v| v.* = if (r.boolean()) 1.0 else -1.0;
+    for (sign_out) |*v| v.* = if (r.boolean()) 1.0 else -1.0;
+    @memset(h_bad, 0);
+    @memset(h_good, 0);
+    for (0..in) |i| {
+        h_bad[i * in + i] = -10.0; // non-SPD -> HessianNotPositiveDefinite
+        h_good[i * in + i] = 1.0;
+    }
+
+    // 1. Non-SPD failure under testing.allocator for count = 1 and count = 2 (shared h.ptr, with & without suh share).
+    const bad_job = TensorJob{ .w = w, .h = h_bad, .sign_in = sign_in, .sign_out = sign_out, .out_scales = null };
+    try t.expectError(error.HessianNotPositiveDefinite, prepareBatch(t.allocator, null, &.{bad_job}, in, out, .never, .f64));
+    for ([_]bool{ false, true }) |share_suh| {
+        share_gate_up_suh_override = share_suh;
+        defer share_gate_up_suh_override = null;
+        try t.expectError(error.HessianNotPositiveDefinite, prepareBatch(t.allocator, null, &.{ bad_job, bad_job }, in, out, .never, .f64));
+    }
+
+    // 2. FailingAllocator sweep for count = 1 and count = 2 (shared h.ptr, f32 & f64).
+    const good_job = TensorJob{ .w = w, .h = h_good, .sign_in = sign_in, .sign_out = sign_out, .out_scales = null };
+    const job_sets = [_][]const TensorJob{ &.{good_job}, &.{ good_job, good_job } };
+    for (job_sets) |jobs| {
+        for ([_]bool{ false, true }) |share_suh| {
+            share_gate_up_suh_override = share_suh;
+            defer share_gate_up_suh_override = null;
+            var fail_idx: usize = 0;
+            while (fail_idx < 64) : (fail_idx += 1) {
+                var fa = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = fail_idx });
+                if (prepareBatch(fa.allocator(), null, jobs, in, out, .never, .f32)) |*p| {
+                    var prepared = p.*;
+                    prepared.deinit();
+                    break;
+                } else |err| {
+                    try t.expectEqual(error.OutOfMemory, err);
+                }
+            }
+            try t.expect(fail_idx > 0 and fail_idx < 64);
+        }
+    }
+}
+
+test "metal_search: PAIR1 beam search handles cold rates n=32,34,38 and extreme outlier saturation bit-exact" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    const dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = @import("sushi_exl3").codebook_tables.indexOf("pair1-w16-v1") };
+
+    // 1. Cold rates n=32,34,38 dispatch via warpBeamSource (beam 16, 32) and round-trip bit-exact.
+    {
+        const n_tiles = 8;
+        var tiles: [n_tiles * tile_len]f32 = undefined;
+        var prng = std.Random.DefaultPrng.init(0x1054_0032);
+        for (&tiles) |*v| v.* = @floatCast(prng.random().floatNorm(f64) * 0.85);
+        for ([_]u32{ 32, 34, 38 }) |n| {
+            const rate = format.Rate{ .n = n };
+            const gp = try t.allocator.alloc(u16, n_tiles * n);
+            defer t.allocator.free(gp);
+            const gr = try t.allocator.alloc(f32, n_tiles * tile_len);
+            defer t.allocator.free(gr);
+            for ([_]u32{ 16, 32 }) |beam| {
+                try t.expect(pair_kernel.warpBeamEligible(n, beam));
+                try t.expect(pair_kernel.anyBeamEligible(n, beam));
+                pair_beam_override = beam;
+                defer pair_beam_override = null;
+                try encodeTiles(t.allocator, s, rate, dec, &tiles, gp, gr, encode.default_pin_pass);
+                for (0..n_tiles) |ti| {
+                    var dec_bits: [tile_len]u16 = undefined;
+                    format.decodeTile(gp[ti * n ..][0..n], rate, dec, &dec_bits);
+                    for (0..tile_len) |i| {
+                        try t.expectEqual(format.f16BitsToF32(dec_bits[i]), gr[ti * tile_len + i]);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Extreme outlier tiles (uniform 25.0, uniform 195.0, tail/head 200.0 spikes, negative -195.0)
+    // must never break trellis-chain or tail-biting closure on warpBeam or beamSource.
+    {
+        const n_tiles = 4;
+        var perm: [tile_len]usize = undefined;
+        format.tensorCorePerm(&perm);
+        var tiles: [n_tiles * tile_len]f32 = @splat(0);
+        // Tile 0: uniform 25.0 (cumulative cost saturates FP16 mid-tile)
+        @memset(tiles[0..tile_len], 25.0);
+        // Tile 1: uniform 195.0 (single-pair squared error > 65504 without clamp)
+        @memset(tiles[tile_len .. 2 * tile_len], 195.0);
+        // Tile 2: 200.0 spikes specifically on trellis pairs 0 and 123..127 (pin & tail closure)
+        for (0..tile_len) |idx| {
+            const pi = idx / 2;
+            if (pi == 0 or pi >= 123) tiles[2 * tile_len + perm[idx]] = 200.0;
+        }
+        // Tile 3: negative -195.0 uniform
+        @memset(tiles[3 * tile_len .. 4 * tile_len], -195.0);
+
+        for ([_]u32{ 32, 40, 48, 64 }) |n| {
+            const rate = format.Rate{ .n = n };
+            const gp = try t.allocator.alloc(u16, n_tiles * n);
+            defer t.allocator.free(gp);
+            const gr = try t.allocator.alloc(f32, n_tiles * tile_len);
+            defer t.allocator.free(gr);
+            for ([_]u32{ 16, 32, 64, 128 }) |beam| {
+                if (!pair_kernel.anyBeamEligible(n, beam)) continue;
+                pair_beam_override = beam;
+                defer pair_beam_override = null;
+                try encodeTiles(t.allocator, s, rate, dec, &tiles, gp, gr, encode.default_pin_pass);
+                for (0..n_tiles) |ti| {
+                    var dec_bits: [tile_len]u16 = undefined;
+                    format.decodeTile(gp[ti * n ..][0..n], rate, dec, &dec_bits);
+                    for (0..tile_len) |i| {
+                        try t.expectEqual(format.f16BitsToF32(dec_bits[i]), gr[ti * tile_len + i]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "metal_search: PAIR1 beam high-concurrency stress (4096 tiles) is 100% bit-exact" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    const dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = @import("sushi_exl3").codebook_tables.indexOf("pair1-w16-v1") };
+    const n_tiles: usize = 4096;
+    const tiles = try t.allocator.alloc(f32, n_tiles * tile_len);
+    defer t.allocator.free(tiles);
+    var prng = std.Random.DefaultPrng.init(0x1054_4096);
+    for (tiles) |*v| v.* = @floatCast(prng.random().floatNorm(f64) * 0.9);
+    const rate = format.Rate{ .n = 48 };
+    const gp = try t.allocator.alloc(u16, n_tiles * rate.n);
+    defer t.allocator.free(gp);
+    const gr = try t.allocator.alloc(f32, n_tiles * tile_len);
+    defer t.allocator.free(gr);
+    for ([_]u32{ 32, 64 }) |beam| {
+        pair_beam_override = beam;
+        defer pair_beam_override = null;
+        try encodeTiles(t.allocator, s, rate, dec, tiles, gp, gr, encode.default_pin_pass);
+        for (0..n_tiles) |ti| {
+            var dec_bits: [tile_len]u16 = undefined;
+            format.decodeTile(gp[ti * rate.n ..][0..rate.n], rate, dec, &dec_bits);
+            for (0..tile_len) |i| {
+                try t.expectEqual(format.f16BitsToF32(dec_bits[i]), gr[ti * tile_len + i]);
+            }
+        }
+    }
+}
+
+test "metal_search: BlasSingleThreadScope applies thread-local SINGLE_THREADED on Pool workers and restores" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const t = std.testing;
+    const pool = try Pool.init(t.allocator, 4);
+    defer pool.deinit();
+
+    const Probe = struct {
+        inside: [16]c_uint = @splat(99),
+        after: [16]c_uint = @splat(99),
+        before: [16]c_uint = @splat(99),
+
+        fn run(self: *@This(), idx: usize) void {
+            self.before[idx] = BLASGetThreading();
+            {
+                const scope = BlasSingleThreadScope.enter(true);
+                defer scope.exit();
+                self.inside[idx] = BLASGetThreading();
+            }
+            self.after[idx] = BLASGetThreading();
+        }
+    };
+    var probe = Probe{};
+    pool.run(16, &probe, Probe.run);
+    for (0..16) |i| {
+        try t.expectEqual(blas_threading_single, probe.inside[i]);
+        try t.expectEqual(probe.before[i], probe.after[i]);
+    }
+}
+
+test "metal_search: activePairBeam COLD=0 override and envEnabled parse 0/empty/false cleanly" {
+    const t = std.testing;
+    const c_env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const saveEnv = struct {
+        fn save(a: std.mem.Allocator, name: [*:0]const u8) !?[:0]u8 {
+            return if (std.c.getenv(name)) |v| try a.dupeSentinel(u8, std.mem.span(v), 0) else null;
+        }
+        fn restore(a: std.mem.Allocator, name: [*:0]const u8, saved: ?[:0]u8) void {
+            if (saved) |v| {
+                _ = c_env.setenv(name, v, 1);
+                a.free(v);
+            } else {
+                _ = c_env.unsetenv(name);
+            }
+        }
+    };
+
+    const prev_beam = try saveEnv.save(t.allocator, "SUSHI_ENCODER_PAIR1_BEAM");
+    defer saveEnv.restore(t.allocator, "SUSHI_ENCODER_PAIR1_BEAM", prev_beam);
+    const prev_cold = try saveEnv.save(t.allocator, "SUSHI_ENCODER_PAIR1_BEAM_COLD");
+    defer saveEnv.restore(t.allocator, "SUSHI_ENCODER_PAIR1_BEAM_COLD", prev_cold);
+    const prev_share = try saveEnv.save(t.allocator, "SUSHI_ENCODER_SHARE_GATE_UP_SUH");
+    defer saveEnv.restore(t.allocator, "SUSHI_ENCODER_SHARE_GATE_UP_SUH", prev_share);
+
+    pair_beam_override = null;
+    _ = c_env.setenv("SUSHI_ENCODER_PAIR1_BEAM", "32", 1);
+    _ = c_env.setenv("SUSHI_ENCODER_PAIR1_BEAM_COLD", "0", 1);
+    try t.expectEqual(@as(u32, 0), activePairBeam(32));
+    try t.expectEqual(@as(u32, 0), activePairBeam(40));
+    try t.expectEqual(@as(u32, 32), activePairBeam(42));
+    try t.expectEqual(@as(u32, 32), activePairBeam(64));
+
+    _ = c_env.unsetenv("SUSHI_ENCODER_PAIR1_BEAM_COLD");
+    try t.expectEqual(@as(u32, 32), activePairBeam(32));
+    _ = c_env.unsetenv("SUSHI_ENCODER_PAIR1_BEAM");
+    try t.expectEqual(@as(u32, 0), activePairBeam(48));
+
+    _ = c_env.unsetenv("SUSHI_ENCODER_SHARE_GATE_UP_SUH");
+    try t.expect(!envEnabled("SUSHI_ENCODER_SHARE_GATE_UP_SUH"));
+    _ = c_env.setenv("SUSHI_ENCODER_SHARE_GATE_UP_SUH", "", 1);
+    try t.expect(!envEnabled("SUSHI_ENCODER_SHARE_GATE_UP_SUH"));
+    _ = c_env.setenv("SUSHI_ENCODER_SHARE_GATE_UP_SUH", "0", 1);
+    try t.expect(!envEnabled("SUSHI_ENCODER_SHARE_GATE_UP_SUH"));
+    _ = c_env.setenv("SUSHI_ENCODER_SHARE_GATE_UP_SUH", "false", 1);
+    try t.expect(!envEnabled("SUSHI_ENCODER_SHARE_GATE_UP_SUH"));
+    _ = c_env.setenv("SUSHI_ENCODER_SHARE_GATE_UP_SUH", "1", 1);
+    try t.expect(envEnabled("SUSHI_ENCODER_SHARE_GATE_UP_SUH"));
+}
+
+test "metal_search: PAIR1 fp16 inner loop scaled-tile (4x and 8x) MSE measurement" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    const dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = @import("sushi_exl3").codebook_tables.indexOf("pair1-w16-v1") };
+    const n_tiles: usize = 16;
+    var tiles: [n_tiles * tile_len]f32 = undefined;
+    for ([_]f64{ 4.0, 8.0 }) |scale| {
+        var prng = std.Random.DefaultPrng.init(0x1054_F160);
+        for (&tiles) |*v| v.* = @floatCast(prng.random().floatNorm(f64) * scale);
+        for ([_]u32{ 24, 32, 40 }) |n| {
+            const rate = format.Rate{ .n = n };
+            const ex_p = try t.allocator.alloc(u16, n_tiles * n);
+            defer t.allocator.free(ex_p);
+            const ex_r = try t.allocator.alloc(f32, n_tiles * tile_len);
+            defer t.allocator.free(ex_r);
+            const fp_p = try t.allocator.alloc(u16, n_tiles * n);
+            defer t.allocator.free(fp_p);
+            const fp_r = try t.allocator.alloc(f32, n_tiles * tile_len);
+            defer t.allocator.free(fp_r);
+
+            pair_beam_override = 0;
+            defer pair_beam_override = null;
+            pair_fp16_override = false;
+            defer pair_fp16_override = null;
+            try encodeTiles(t.allocator, s, rate, dec, &tiles, ex_p, ex_r, encode.default_pin_pass);
+            pair_fp16_override = true;
+            try encodeTiles(t.allocator, s, rate, dec, &tiles, fp_p, fp_r, encode.default_pin_pass);
+
+            var ex_mse: f64 = 0;
+            var fp_mse: f64 = 0;
+            for (0..n_tiles) |ti| {
+                var dec_bits: [tile_len]u16 = undefined;
+                format.decodeTile(fp_p[ti * n ..][0..n], rate, dec, &dec_bits);
+                for (0..tile_len) |i| {
+                    try t.expectEqual(format.f16BitsToF32(dec_bits[i]), fp_r[ti * tile_len + i]);
+                    const de = @as(f64, tiles[ti * tile_len + i] - ex_r[ti * tile_len + i]);
+                    const df = @as(f64, tiles[ti * tile_len + i] - fp_r[ti * tile_len + i]);
+                    ex_mse += de * de;
+                    fp_mse += df * df;
+                }
+            }
+            // Measured ratios stay < 1.002 even at 8*N(0,1) across n=24,32,40; keep < 1.005 guard.
+            const ratio = fp_mse / ex_mse;
+            try t.expect(ratio < 1.005);
+        }
     }
 }

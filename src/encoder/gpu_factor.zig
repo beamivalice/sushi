@@ -232,7 +232,7 @@ const syrk_header =
 ;
 
 /// Exact IEEE-754 float32 symmetric trailing update: a_next = a[NB:, NB:] - w[NB:, :] @ w[NB:, :]^T.
-/// One 64x64 lower-triangle tile per 128-thread threadgroup (4 simdgroups x 4x4 simdgroup_float8x8); mirrors off-diagonal tiles.
+/// One 64x64 lower-triangle tile per 128-thread threadgroup (4 simdgroups x 4x4 simdgroup_float8x8); writes lower-triangle tiles only.
 const syrk_kernel_body =
     \\const uint tid = thread_position_in_threadgroup.x;
     \\const uint ti = threadgroup_position_in_grid.x;
@@ -303,7 +303,7 @@ var kernel_threads: [max_kernels]u32 = @splat(0);
 var kernels: [max_kernels]mlx.mlx_fast_metal_kernel = undefined;
 var kernel_count: usize = 0;
 
-const max_blocked_kernels = 32;
+const max_blocked_kernels = 64;
 var panel_ms: [max_blocked_kernels]usize = @splat(0);
 var panel_threads: [max_blocked_kernels]u32 = @splat(0);
 var panel_kernels: [max_blocked_kernels]mlx.mlx_fast_metal_kernel = undefined;
@@ -456,7 +456,8 @@ fn factorChunkBlocked(allocator: std.mem.Allocator, s: mlx.mlx_stream, host: []c
         if (mlx.mlx_vector_array_size(p_outs) != 3) return error.MetalKernelBadOutputCount;
 
         var lp = mlx.mlx_array_new();
-        errdefer drop(lp);
+        var lp_owned = true;
+        errdefer if (lp_owned) drop(lp);
         var wp = mlx.mlx_array_new();
         defer drop(wp);
         var gj = mlx.mlx_array_new();
@@ -473,6 +474,7 @@ fn factorChunkBlocked(allocator: std.mem.Allocator, s: mlx.mlx_stream, host: []c
             good_acc = next_g;
         } else {
             var copy_g = mlx.mlx_array_new();
+            errdefer drop(copy_g);
             try mlx.check(mlx.mlx_array_set(&copy_g, gj));
             good_acc = copy_g;
         }
@@ -484,10 +486,12 @@ fn factorChunkBlocked(allocator: std.mem.Allocator, s: mlx.mlx_stream, host: []c
             const lo = [_]c_int{@intCast(j0)};
             const hi = [_]c_int{0};
             try mlx.check(mlx.mlx_pad(&padded, lp, &axes, 1, &lo, 1, &hi, 1, zero_val, "constant", s));
+            lp_owned = false;
             drop(lp);
             panels[built] = padded;
         } else {
             panels[built] = lp;
+            lp_owned = false;
         }
         built += 1;
 
@@ -1016,19 +1020,22 @@ test "gpu_factor: the chunk size does not change a byte" {
 test "gpu_factor: a pipeline limit below the launch size lowers the threadgroup and not a byte of the factor" {
     try mlx.requireGpu();
     const t = std.testing;
-    const n = 128;
     const s = mlx.gpuStream();
-    var base = try Bank.init(t.allocator, 51, 4, n, 16, 0);
-    defer base.deinit();
-    var stats = Stats{};
-    try factorBatch(t.allocator, s, base.view(), base.means, n, .{}, &stats, base.ls);
-    // 2048 is refused by every pipeline (the device caps a threadgroup at 1024); 384 is a limit an M2 Pro reports.
-    for ([_]u32{ 2048, 384, 256 }) |cap| {
-        var bank = try Bank.init(t.allocator, 51, 4, n, 16, 0);
-        defer bank.deinit();
-        try factorBatch(t.allocator, s, bank.view(), bank.means, n, .{ .max_threads = cap }, &stats, bank.ls);
-        try t.expectEqual(@as(usize, 0), stats.fallbacks);
-        for (base.ls, bank.ls) |a, b| try t.expectEqualSlices(f32, a, b);
+    // Test both the single-kernel path (n = 128) and the blocked SYRK path (n = 512, factorChunkBlocked).
+    for ([_]usize{ 128, 512 }) |n| {
+        const count: usize = if (n == 128) 4 else 2;
+        var base = try Bank.init(t.allocator, 51, count, n, 16, 0);
+        defer base.deinit();
+        var stats = Stats{};
+        try factorBatch(t.allocator, s, base.view(), base.means, n, .{}, &stats, base.ls);
+        // 2048 is refused by every pipeline (the device caps a threadgroup at 1024); 384 is a limit an M2 Pro reports.
+        for ([_]u32{ 2048, 384, 256 }) |cap| {
+            var bank = try Bank.init(t.allocator, 51, count, n, 16, 0);
+            defer bank.deinit();
+            try factorBatch(t.allocator, s, bank.view(), bank.means, n, .{ .max_threads = cap }, &stats, bank.ls);
+            try t.expectEqual(@as(usize, 0), stats.fallbacks);
+            for (base.ls, bank.ls) |a, b| try t.expectEqualSlices(f32, a, b);
+        }
     }
     try t.expect(!mlx.errorPending());
 }
