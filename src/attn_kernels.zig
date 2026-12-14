@@ -2102,8 +2102,9 @@ pub fn splitKAttnBatchedDispatch(
 pub const QSA_ATTN_Q_SLAB_SOURCE =
     \\const int KC = DK / 8;
     \\const int VC = DV / 8;
-    \\const int LDK = BK + 8;
-    \\const int LDV = DV + 8;
+    \\// Power-of-two factor masks keep XOR swizzles bijective on [0, BK) and [0, VC) with zero row padding.
+    \\const int SWZ_K_MASK = ((BK & 31) == 0) ? 30 : (((BK & 15) == 0) ? 14 : 6);
+    \\const int SWZ_V_MASK = ((VC & 7) == 0) ? 7 : (((VC & 3) == 0) ? 3 : (((VC & 1) == 0) ? 1 : 0));
     \\const int NT = 32 * NSGT;
     \\const int KT = BK / 8;
     \\#ifdef SUSHI_METALLIB
@@ -2114,7 +2115,7 @@ pub const QSA_ATTN_Q_SLAB_SOURCE =
     \\constexpr int KC_CAP = DK / 8;
     \\constexpr int VC_CAP = DV / 8;
     \\constexpr int KT_CAP = BK / 8;
-    \\constexpr int KV_ELEMS = (DK * LDK > BK * (DV + 8)) ? DK * LDK : BK * (DV + 8);
+    \\constexpr int KV_ELEMS = (DK * BK > BK * DV) ? DK * BK : BK * DV;
     \\#endif
     \\const int NSPLIT = int(threadgroups_per_grid.z);
     \\
@@ -2158,11 +2159,11 @@ pub const QSA_ATTN_Q_SLAB_SOURCE =
     \\const ulong v_s_row_bytes = ulong((DV / GS) * 2);
     \\
     \\#ifdef SUSHI_METALLIB
-    \\threadgroup T KVs16[256 * 24];
-    \\threadgroup T KVs32[256 * 40];
+    \\alignas(16) threadgroup T KVs16[256 * 16];
+    \\alignas(16) threadgroup T KVs32[256 * 32];
     \\threadgroup T* KVs = (BK <= 16) ? KVs16 : KVs32;
     \\#else
-    \\threadgroup T KVs[KV_ELEMS];
+    \\alignas(16) threadgroup T KVs[KV_ELEMS];
     \\#endif
     \\threadgroup T* Ks = KVs;
     \\threadgroup T* Vs = KVs;
@@ -2171,46 +2172,46 @@ pub const QSA_ATTN_Q_SLAB_SOURCE =
     \\const short sn = sc.x;
     \\const short sm = sc.y;
     \\const short tm = 8 * short(warp);
-    \\const int Ks_off = sm * LDK + sn;
-    \\const int Vs_off = sm * LDV + sn;
     \\const int row = tm + sm;
     \\const bool row_ok = row < gqa;
     \\const bool mma_sg = int(warp) < NSG;
+    \\const device T* Qrow = row_ok ? (q + (long)bb * q_strides[0] + (long)(hk * gqa + row) * q_strides[1] + (long)s * q_strides[2] + sn) : nullptr;
     \\
-    \\float2 Qfrag[KC_CAP];
-    \\if (row_ok) {
-    \\  const device T* Qrow = q + bb * q_strides[0] + (long)(hk * gqa + row) * q_strides[1] + (long)s * q_strides[2];
-    \\  #pragma clang loop unroll(full)
-    \\  for (int dd = 0; dd < KC_CAP; ++dd) {
-    \\    if (dd >= KC) break;
-    \\    const vec<T, 2> pr = *((const device vec<T, 2>*)(Qrow + dd * 8 + sn));
-    \\    Qfrag[dd] = float2(float(pr.x), float(pr.y));
-    \\  }
-    \\} else {
-    \\  #pragma clang loop unroll(full)
-    \\  for (int dd = 0; dd < KC_CAP; ++dd) { if (dd >= KC) break; Qfrag[dd] = float2(0.0f); }
-    \\}
     \\float2 Ofrag[VC_CAP];
     \\#pragma clang loop unroll(full)
     \\for (int i = 0; i < VC_CAP; ++i) { if (i >= VC) break; Ofrag[i] = float2(0.0f); }
     \\float max_score = -3.0e38f;
     \\float sum_score = 0.0f;
     \\
+    \\// Q fragments in registers, loaded ONCE before the KV-tile loop.
+    \\float2 q_reg[KC_CAP];
+    \\#pragma clang loop unroll(full)
+    \\for (int dd = 0; dd < KC_CAP; ++dd) {
+    \\  if (dd >= KC) break;
+    \\  q_reg[dd] = float2(0.0f);
+    \\  if (row_ok) {
+    \\    const vec<T, 2> qp = *((const device vec<T, 2>*)(Qrow + dd * 8));
+    \\    q_reg[dd] = float2(float(qp.x), float(qp.y));
+    \\  }
+    \\}
+    \\
     \\for (int t0 = t_lo; t0 < t_hi; t0 += BK) {
     \\  const int rows_k = metal::min(BK, t_hi - t0);
     \\
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  // K tile: transposed [DK][BK] with an even XOR swizzle so (sn, sn + 1) stays contiguous
+    \\  // and 4B-aligned for conflict-free vec<T, 2> MMA loads across BK in {16, 32} without row padding.
+    \\  if (t0 > t_lo) threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\  for (int i = tix; i < BK * KC; i += NT) {
     \\    const int r = i / KC;
     \\    const int c8 = i % KC;
     \\    const int cb = c8 * 8;
-    \\    T ev[8];
-    \\    for (int j = 0; j < 8; ++j) ev[j] = T(0.0f);
+    \\    alignas(16) T ev[8];
+    \\    bool loaded = false;
     \\    if (r < rows_k) {
     \\      const int vi = t0 + r;
-    \\      const int bi = vi / RATIO;
+    \\      const int bi = (RATIO == 4) ? (vi >> 2) : (vi / RATIO);
     \\      const int pb = (vi < sel_len) ? blocks[block_base + bi] : s_tail_phys;
-    \\      const int in_blk = (vi < sel_len) ? (vi - bi * RATIO) : (vi - sel_len);
+    \\      const int in_blk = (vi < sel_len) ? ((RATIO == 4) ? (vi & 3) : (vi - bi * RATIO)) : (vi - sel_len);
     \\      if (pb >= 0 && (uint(pb) >> 4) < uint(n_slabs)) {
     \\        const ulong bbase = ulong(uint(pb) >> 4) * ulong(page_bytes) + ulong(uint(pb) & 0xFu) * ulong(blk_bytes);
     \\        const ulong ridx = ulong(hk * RATIO + in_blk);
@@ -2221,12 +2222,25 @@ pub const QSA_ATTN_Q_SLAB_SOURCE =
     \\          const int g = cb / GS;
     \\          sushi_kv_unpack8_fc<T>(wq, c8, float(ksc_p[g]), float(kbi_p[g]), ev, BITS);
     \\        } else {
-    \\          const device T* kp = (const device T*)(slab + bbase + ulong(off_kq) + ridx * k_q_row_bytes);
-    \\          for (int j = 0; j < 8; ++j) ev[j] = kp[cb + j];
+    \\          const device T* kp = (const device T*)(slab + bbase + ulong(off_kq) + ridx * k_q_row_bytes) + cb;
+    \\          if constexpr (sizeof(T) == 2) {
+    \\            *(thread uint4*)ev = *(const device uint4*)kp;
+    \\          } else {
+    \\            for (int j = 0; j < 8; ++j) ev[j] = kp[j];
+    \\          }
     \\        }
+    \\        loaded = true;
     \\      }
     \\    }
-    \\    for (int j = 0; j < 8; ++j) Ks[(cb + j) * LDK + r] = ev[j];
+    \\    if (!loaded) {
+    \\      #pragma clang loop unroll(full)
+    \\      for (int j = 0; j < 8; ++j) ev[j] = T(0.0f);
+    \\    }
+    \\    #pragma clang loop unroll(full)
+    \\    for (int j = 0; j < 8; ++j) {
+    \\      const int swz = ((c8 * 2) ^ ((j & 4) * 2) ^ ((j & 2) * 8)) & SWZ_K_MASK;
+    \\      Ks[(cb + j) * BK + (r ^ swz)] = ev[j];
+    \\    }
     \\  }
     \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\
@@ -2237,13 +2251,14 @@ pub const QSA_ATTN_Q_SLAB_SOURCE =
     \\  #pragma clang loop unroll(full)
     \\  for (int dd = 0; dd < KC_CAP; ++dd) {
     \\    if (dd >= KC) break;
-    \\    const float2 qf = Qfrag[dd];
-    \\    const int kbase = Ks_off + dd * 8 * LDK;
+    \\    const float2 qf = q_reg[dd];
+    \\    const int krow_base = (dd * 8 + int(sm)) * BK;
+    \\    const int swz = ((dd * 2) ^ ((int(sm) & 4) * 2) ^ ((int(sm) & 2) * 8)) & SWZ_K_MASK;
     \\    #pragma clang loop unroll(full)
     \\    for (int kt = 0; kt < KT_CAP; ++kt) {
     \\      if (kt >= KT) break;
-    \\      const float2 kf = float2(float(Ks[kbase + kt * 8]), float(Ks[kbase + kt * 8 + 1]));
-    \\      sushi_mma(Sfrag[kt], qf, kf);
+    \\      const vec<T, 2> kp = *((const threadgroup vec<T, 2>*)(Ks + krow_base + ((kt * 8 + int(sn)) ^ swz)));
+    \\      sushi_mma(Sfrag[kt], qf, float2(float(kp.x), float(kp.y)));
     \\    }
     \\  }
     \\  #pragma clang loop unroll(full)
@@ -2258,18 +2273,19 @@ pub const QSA_ATTN_Q_SLAB_SOURCE =
     \\  }
     \\  }
     \\
+    \\  // V tile: row-major [BK][DV] with 8-element chunk XOR swizzle for 128-bit vector writes.
     \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\  for (int i = tix; i < BK * VC; i += NT) {
     \\    const int r = i / VC;
     \\    const int c8 = i % VC;
     \\    const int cb = c8 * 8;
-    \\    T ev[8];
-    \\    for (int j = 0; j < 8; ++j) ev[j] = T(0.0f);
+    \\    alignas(16) T ev[8];
+    \\    bool loaded = false;
     \\    if (r < rows_k) {
     \\      const int vi = t0 + r;
-    \\      const int bi = vi / RATIO;
+    \\      const int bi = (RATIO == 4) ? (vi >> 2) : (vi / RATIO);
     \\      const int pb = (vi < sel_len) ? blocks[block_base + bi] : s_tail_phys;
-    \\      const int in_blk = (vi < sel_len) ? (vi - bi * RATIO) : (vi - sel_len);
+    \\      const int in_blk = (vi < sel_len) ? ((RATIO == 4) ? (vi & 3) : (vi - bi * RATIO)) : (vi - sel_len);
     \\      if (pb >= 0 && (uint(pb) >> 4) < uint(n_slabs)) {
     \\        const ulong bbase = ulong(uint(pb) >> 4) * ulong(page_bytes) + ulong(uint(pb) & 0xFu) * ulong(blk_bytes);
     \\        const ulong ridx = ulong(hk * RATIO + in_blk);
@@ -2280,12 +2296,26 @@ pub const QSA_ATTN_Q_SLAB_SOURCE =
     \\          const int g = cb / GS;
     \\          sushi_kv_unpack8_fc<T>(wq, c8, float(vsc_p[g]), float(vbi_p[g]), ev, BITS);
     \\        } else {
-    \\          const device T* vp = (const device T*)(slab + bbase + ulong(off_vq) + ridx * v_q_row_bytes);
-    \\          for (int j = 0; j < 8; ++j) ev[j] = vp[cb + j];
+    \\          const device T* vp = (const device T*)(slab + bbase + ulong(off_vq) + ridx * v_q_row_bytes) + cb;
+    \\          if constexpr (sizeof(T) == 2) {
+    \\            *(thread uint4*)ev = *(const device uint4*)vp;
+    \\          } else {
+    \\            for (int j = 0; j < 8; ++j) ev[j] = vp[j];
+    \\          }
     \\        }
+    \\        loaded = true;
     \\      }
     \\    }
-    \\    for (int j = 0; j < 8; ++j) Vs[r * LDV + cb + j] = ev[j];
+    \\    if (!loaded) {
+    \\      #pragma clang loop unroll(full)
+    \\      for (int j = 0; j < 8; ++j) ev[j] = T(0.0f);
+    \\    }
+    \\    const int swz_c8 = c8 ^ (r & SWZ_V_MASK);
+    \\    if constexpr (sizeof(T) == 2) {
+    \\      *((threadgroup uint4*)(Vs + r * DV + swz_c8 * 8)) = *((const thread uint4*)ev);
+    \\    } else {
+    \\      for (int j = 0; j < 8; ++j) Vs[r * DV + swz_c8 * 8 + j] = ev[j];
+    \\    }
     \\  }
     \\
     \\  if (mma_sg) {
@@ -2311,12 +2341,12 @@ pub const QSA_ATTN_Q_SLAB_SOURCE =
     \\  #pragma clang loop unroll(full)
     \\  for (int id = 0; id < VC_CAP; ++id) {
     \\    if (id >= VC) break;
-    \\    const int vbase = Vs_off + id * 8;
     \\    #pragma clang loop unroll(full)
     \\    for (int kt = 0; kt < KT_CAP; ++kt) {
     \\      if (kt >= KT) break;
-    \\      const float2 vf = float2(float(Vs[vbase + kt * 8 * LDV]), float(Vs[vbase + kt * 8 * LDV + 1]));
-    \\      sushi_mma(Ofrag[id], Sfrag[kt], vf);
+    \\      const int r = kt * 8 + int(sm);
+    \\      const vec<T, 2> vp = *((const threadgroup vec<T, 2>*)(Vs + r * DV + (id ^ (r & SWZ_V_MASK)) * 8 + int(sn)));
+    \\      sushi_mma(Ofrag[id], Sfrag[kt], float2(float(vp.x), float(vp.y)));
     \\    }
     \\  }
     \\  }
@@ -2329,8 +2359,7 @@ pub const QSA_ATTN_Q_SLAB_SOURCE =
     \\  #pragma clang loop unroll(full)
     \\  for (int id = 0; id < VC_CAP; ++id) {
     \\    if (id >= VC) break;
-    \\    Aptr[id * 8] = Ofrag[id].x;
-    \\    Aptr[id * 8 + 1] = Ofrag[id].y;
+    \\    *(device float2*)(Aptr + id * 8) = Ofrag[id];
     \\  }
     \\  if (sn == 0) {
     \\    const bool empty = (t_lo >= t_hi);
