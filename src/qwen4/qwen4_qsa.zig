@@ -786,7 +786,7 @@ pub fn qsaBatchedAttn(
             }
         }
     }
-    const stacked = try qsaBatchedGatherAttnWith(self.allocator, self.s, q_rope, views, blks, slot_masks, ratio, attn_scale, arms, @intCast(self.config.indexer_budget), adaptive_nsplit);
+    const stacked = try qsaBatchedGatherAttnWith(self.allocator, self.s, q_rope, views, blks, slot_masks, ratio, attn_scale, arms, @intCast(self.config.indexer_budget), adaptive_nsplit, slots[0].cache.config.scheme == .off);
     for (slots, arms) |slot_ctx, arm| {
         slot_ctx.arch_ctx.qwen4.qsa_arms.note(arm);
         if (self.spec.cost_trace.active) self.spec.cost_trace.attention |= switch (arm) {
