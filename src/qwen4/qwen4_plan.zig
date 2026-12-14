@@ -473,7 +473,7 @@ fn runOneDryProbe(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, probe: Probe, 
         defer prep_driver.deinit();
         try core.beginRecording(.{ .dry = .{ .driver = &prep_driver } }, &rec);
         defer core.endRecording() catch {};
-        xfm.arch_state.qwen4.exec_caches_owned = true;
+        qwen4_plan_exec.ownExecCaches(xfm);
         defer clearExecCaches(xfm);
 
         for (0..n_slots) |i| {
@@ -543,7 +543,7 @@ fn runOneDryProbe(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, probe: Probe, 
     {
         try core.beginRecording(.{ .dry = .{ .driver = driver, .fill = fill } }, &rec);
         defer core.endRecording() catch {};
-        xfm.arch_state.qwen4.exec_caches_owned = true;
+        qwen4_plan_exec.ownExecCaches(xfm);
         defer clearExecCaches(xfm);
         const gs = try @import("sushi_exl3").linear.GemmScope.begin();
         defer gs.end();
@@ -945,7 +945,7 @@ const DryWarmSession = struct {
         defer prep_driver.deinit();
         try self.prep_stage.recordOne(&prep_driver, .zeros, InitCtx{ .xfm = xfm, .p = p, .max_rows = max_rows }, struct {
             fn f(c: InitCtx) !void {
-                c.xfm.arch_state.qwen4.exec_caches_owned = true;
+                qwen4_plan_exec.ownExecCaches(c.xfm);
                 defer clearExecCaches(c.xfm);
                 c.p.wide_rows_cap = @max(c.p.wide_rows_cap, @as(c_int, @intCast(@max(c.max_rows, 1))));
                 try c.p.makeLogitsBlocks(c.xfm);
@@ -1073,7 +1073,7 @@ const DryWarmSession = struct {
                     const pl = sess.p;
                     const pr = st.probe;
                     const cfg = &tr.config;
-                    tr.arch_state.qwen4.exec_caches_owned = true;
+                    qwen4_plan_exec.ownExecCaches(tr);
                     defer clearExecCaches(tr);
                     tr.moe_seq_offset = pr.n;
 
@@ -1148,7 +1148,7 @@ const DryWarmSession = struct {
         }, struct {
             fn exec(es: ExecState) !void {
                 es.xfm.moe_seq_offset = es.probe.n;
-                es.xfm.arch_state.qwen4.exec_caches_owned = true;
+                qwen4_plan_exec.ownExecCaches(es.xfm);
                 defer clearExecCaches(es.xfm);
                 const gs = try @import("sushi_exl3").linear.GemmScope.begin();
                 defer gs.end();

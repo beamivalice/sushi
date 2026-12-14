@@ -3122,6 +3122,8 @@ test "issue #1053: KVCache.snapshot non-sole buffers refuse arena update and det
     }
     try testing.expectEqual(k_ptr0, mlx.engine.storePointer(cache.entries[0].keys.array));
     try testing.expectEqual(v_ptr0, mlx.engine.storePointer(cache.entries[0].values.array));
+    try testing.expect(cache.entries[0].key_view.ctx != null);
+    try testing.expect(cache.entries[0].value_view.ctx != null);
 
     // 2. Outside the arena, `growToReservation` detects non-sole buffers and detaches them even
     //    when capacity already meets `reserve_tokens` and `shared_view == false`.

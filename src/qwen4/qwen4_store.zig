@@ -130,10 +130,10 @@ pub fn ensureQsaLayerFixed(
     const cur_pooled_cap: c_int = if (qa.pooled_buf.array.ctx != null) blk: {
         const arr = qa.pooled_buf.array;
         const sh = mlx.getShape(arr);
-        if (mlx.mlx_array_dtype(arr) != .bfloat16 or sh.len != 3 or sh[0] != batch or sh[2] != idx_hd) break :blk 0;
+        if ((mlx.engine.isStream(s) and !mlx.engine.isOurs(arr)) or mlx.mlx_array_dtype(arr) != .bfloat16 or sh.len != 3 or sh[0] != batch or sh[2] != idx_hd) break :blk 0;
         break :blk sh[1];
     } else 0;
-    var need_pooled_sync = cur_pooled_cap < blocks_cap or (entry.qsa_pooled.ctx != null and nb_cur > 0 and (!mlx.engine.isOurs(entry.qsa_pooled) or qa.pooled_blocks != ci(nb_cur)));
+    var need_pooled_sync = cur_pooled_cap < blocks_cap or (entry.qsa_pooled.ctx != null and nb_cur > 0 and ((mlx.engine.isStream(s) and !mlx.engine.isOurs(entry.qsa_pooled)) or qa.pooled_blocks != ci(nb_cur)));
     // Detach externally-shared `pooled_buf` (e.g. from a RAM prefix-cache snapshot) upfront under `widePhase()`,
     // so in-place appends always own a sole buffer without pre-allocating a second full-reach `pooled_alt`,
     // and without freeing live `entry.qsa_pooled` or zeroing `qa.pooled_blocks` before a replacement succeeds.

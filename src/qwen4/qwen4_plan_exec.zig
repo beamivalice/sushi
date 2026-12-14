@@ -503,8 +503,7 @@ pub fn beginExec(xfm: *Trunk, wide: bool) !Exec {
     errdefer gs.end();
     const kind: plan.dispatch.ExecKind = if (wide) .wide else .narrow;
     const guard = try plan.dispatch.enterArena(&p.host, kind, 0);
-    xfm.arch_state.qwen4.exec_caches_owned = true;
-    xfm.qk_angle_cache_owned = true;
+    ownExecCaches(xfm);
     return .{
         .guard = guard,
         .plans = p,
@@ -517,6 +516,11 @@ pub fn beginExec(xfm: *Trunk, wide: bool) !Exec {
 pub fn logExecRefusal(ex: *const Exec, rows: usize, at: usize) bool {
     const p = ex.plans orelse return false;
     return plan.dispatch.logArenaRefusal("[qwen4-plan]", rows, at, p.region_rows);
+}
+
+pub fn ownExecCaches(xfm: *Trunk) void {
+    xfm.arch_state.qwen4.exec_caches_owned = true;
+    xfm.qk_angle_cache_owned = true;
 }
 
 pub fn clearExecCaches(xfm: *Trunk) void {

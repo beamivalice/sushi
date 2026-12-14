@@ -1186,19 +1186,6 @@ pub const KVCache = struct {
         const entry = &self.entries[layer];
         const group_size: u32 = self.config.group_size;
         const bits: u8 = self.config.bits;
-        if (self.swa_ring_window > 0 and max_seq > 0) entry.ringed = true;
-        _ = mlx.mlx_array_free(entry.key_view);
-        _ = mlx.mlx_array_free(entry.value_view);
-        _ = mlx.mlx_array_free(entry.key_scales_view);
-        _ = mlx.mlx_array_free(entry.key_biases_view);
-        _ = mlx.mlx_array_free(entry.value_scales_view);
-        _ = mlx.mlx_array_free(entry.value_biases_view);
-        entry.key_view = mlx.mlx_array_new();
-        entry.value_view = mlx.mlx_array_new();
-        entry.key_scales_view = mlx.mlx_array_new();
-        entry.key_biases_view = mlx.mlx_array_new();
-        entry.value_scales_view = mlx.mlx_array_new();
-        entry.value_biases_view = mlx.mlx_array_new();
 
         const k_shape = mlx.getShape(new_k);
         const v_shape = mlx.getShape(new_v);
@@ -1226,6 +1213,19 @@ pub const KVCache = struct {
                 return error.FixedBlocksHeld;
             }
         }
+        if (self.swa_ring_window > 0 and max_seq > 0) entry.ringed = true;
+        _ = mlx.mlx_array_free(entry.key_view);
+        _ = mlx.mlx_array_free(entry.value_view);
+        _ = mlx.mlx_array_free(entry.key_scales_view);
+        _ = mlx.mlx_array_free(entry.key_biases_view);
+        _ = mlx.mlx_array_free(entry.value_scales_view);
+        _ = mlx.mlx_array_free(entry.value_biases_view);
+        entry.key_view = mlx.mlx_array_new();
+        entry.value_view = mlx.mlx_array_new();
+        entry.key_scales_view = mlx.mlx_array_new();
+        entry.key_biases_view = mlx.mlx_array_new();
+        entry.value_scales_view = mlx.mlx_array_new();
+        entry.value_biases_view = mlx.mlx_array_new();
         if (entry.initialized and entry.shared_view and !will_grow) try cowAffineBuffers(s, entry);
 
         if (will_grow) {
@@ -1407,21 +1407,6 @@ pub const KVCache = struct {
         max_seq: u32,
     ) !bool {
         const entry = &self.entries[layer];
-        // A non-zero `max_seq` IS the ring predicate: it says this forward will
-        // only ever read the tail of this layer.
-        if (self.swa_ring_window > 0 and max_seq > 0) entry.ringed = true;
-        _ = mlx.mlx_array_free(entry.key_view);
-        _ = mlx.mlx_array_free(entry.value_view);
-        _ = mlx.mlx_array_free(entry.key_scales_view);
-        _ = mlx.mlx_array_free(entry.key_biases_view);
-        _ = mlx.mlx_array_free(entry.value_scales_view);
-        _ = mlx.mlx_array_free(entry.value_biases_view);
-        entry.key_view = mlx.mlx_array_new();
-        entry.value_view = mlx.mlx_array_new();
-        entry.key_scales_view = mlx.mlx_array_new();
-        entry.key_biases_view = mlx.mlx_array_new();
-        entry.value_scales_view = mlx.mlx_array_new();
-        entry.value_biases_view = mlx.mlx_array_new();
 
         const q_shape = mlx.getShape(new_kq.q);
         const vq_shape = mlx.getShape(new_vq.q);
@@ -1449,6 +1434,21 @@ pub const KVCache = struct {
                 return error.FixedBlocksHeld;
             }
         }
+        // A non-zero `max_seq` IS the ring predicate: it says this forward will
+        // only ever read the tail of this layer.
+        if (self.swa_ring_window > 0 and max_seq > 0) entry.ringed = true;
+        _ = mlx.mlx_array_free(entry.key_view);
+        _ = mlx.mlx_array_free(entry.value_view);
+        _ = mlx.mlx_array_free(entry.key_scales_view);
+        _ = mlx.mlx_array_free(entry.key_biases_view);
+        _ = mlx.mlx_array_free(entry.value_scales_view);
+        _ = mlx.mlx_array_free(entry.value_biases_view);
+        entry.key_view = mlx.mlx_array_new();
+        entry.value_view = mlx.mlx_array_new();
+        entry.key_scales_view = mlx.mlx_array_new();
+        entry.key_biases_view = mlx.mlx_array_new();
+        entry.value_scales_view = mlx.mlx_array_new();
+        entry.value_biases_view = mlx.mlx_array_new();
         if (entry.initialized and entry.shared_view and !will_grow) try cowAffineBuffers(s, entry);
 
         // 4. Grow buffers if needed (6 of them, in lockstep on the seq axis).
@@ -1565,19 +1565,8 @@ pub const KVCache = struct {
 
     fn updateDense(self: *KVCache, layer: u32, new_k: mlx.mlx_array, new_v: mlx.mlx_array, s: mlx.mlx_stream, max_seq: u32) !DenseKVView {
         const entry = &self.entries[layer];
-        // A non-zero `max_seq` IS the ring predicate: it says this forward will
-        // only ever read the tail of this layer.
-        if (self.swa_ring_window > 0 and max_seq > 0) entry.ringed = true;
 
-        // 1. Free stale views — drops refcount on buffer → enables buffer donation.
-        //    Reset the handles at once: a failing op below must not leave freed
-        //    handles for `freeKVEntry` to free again.
-        _ = mlx.mlx_array_free(entry.key_view);
-        _ = mlx.mlx_array_free(entry.value_view);
-        entry.key_view = mlx.mlx_array_new();
-        entry.value_view = mlx.mlx_array_new();
-
-        // 2. Get shape info from new_k: [B, heads, new_len, head_dim]. The V
+        // 1. Get shape info from new_k: [B, heads, new_len, head_dim]. The V
         //    head dim is read off new_v, NOT new_k: an MLA arch scores over
         //    nope+rope (192) but stores values at v_head_dim (128), and MLX's
         //    SDPA serves exactly that pair with a fused vector kernel. Every
@@ -1601,6 +1590,17 @@ pub const KVCache = struct {
                 return error.FixedBlocksHeld;
             }
         }
+        // A non-zero `max_seq` IS the ring predicate: it says this forward will
+        // only ever read the tail of this layer.
+        if (self.swa_ring_window > 0 and max_seq > 0) entry.ringed = true;
+
+        // 2. Free stale views — drops refcount on buffer → enables buffer donation.
+        //    Reset the handles at once: a failing op below must not leave freed
+        //    handles for `freeKVEntry` to free again.
+        _ = mlx.mlx_array_free(entry.key_view);
+        _ = mlx.mlx_array_free(entry.value_view);
+        entry.key_view = mlx.mlx_array_new();
+        entry.value_view = mlx.mlx_array_new();
         if (entry.initialized and entry.shared_view and !will_grow) {
             const k_owned = try materializedOwnedCopy(s, entry.keys.array);
             _ = mlx.mlx_array_free(entry.keys.array);

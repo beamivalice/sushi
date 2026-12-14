@@ -3642,6 +3642,12 @@ fn holdSpecReplayDirect(ssm: *SSMCacheEntry, geo: gdn_decode.Geometry, inputs: g
 }
 
 fn holdSpecReplay(ssm: *SSMCacheEntry, geo: gdn_decode.Geometry, inputs: gdn_decode.Inputs, ab_packed: bool, s: mlx.mlx_stream) !void {
+    const has_ab_fixed = (ab_packed and ssm.spec_ab_fixed != null) or
+        (!ab_packed and (ssm.spec_a_fixed != null or ssm.spec_ab_fixed != null) and ssm.spec_b_fixed != null);
+    if (!has_ab_fixed and mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+        @import("../tensor/core.zig").setRefusal("qwen4_gdn.holdSpecReplay: spec_a/b fixed ring missing during an active arena execution");
+        return error.FixedBlocksHeld;
+    }
     if (ssm.spec_state_seq.ctx != null) _ = mlx.mlx_array_free(ssm.spec_state_seq);
     ssm.spec_state_seq = .{ .ctx = null };
     ssm.spec_replay.deinit();
@@ -4784,6 +4790,10 @@ pub fn conv1dWithCache(
             ssm.conv_state = try fixed_ring.storeFixedPair(&ssm.conv_fixed, &ssm.conv_turn, new_conv_state, @intCast(mlx.mlx_array_size(new_conv_state)), self.s);
             _ = mlx.mlx_array_free(new_conv_state);
         } else {
+            if (mlx.engine.isStream(self.s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+                @import("../tensor/core.zig").setRefusal("qwen4_gdn.conv1dWithCache: conv_fixed missing during an active arena execution");
+                return error.FixedBlocksHeld;
+            }
             if (compactConvStateEnabled() and t_rows >= PREFILL_EVAL_MIN_SEQ) {
                 const owned = try materializedOwnedCopy(self.s, new_conv_state);
                 _ = mlx.mlx_array_free(new_conv_state);
@@ -4800,6 +4810,10 @@ pub fn conv1dWithCache(
     // so partial-accept rollback can slice the accepted-position conv_state
     // without a re-forward. Refcount-shared; freed at the end of the round.
     if (self.spec_capture_ssm) {
+        if (ssm.spec_conv_fixed == null and mlx.engine.isStream(self.s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+            @import("../tensor/core.zig").setRefusal("qwen4_gdn.conv1dWithCache: spec_conv_fixed missing during an active arena execution");
+            return error.FixedBlocksHeld;
+        }
         if (ssm.spec_conv_input.ctx != null) _ = mlx.mlx_array_free(ssm.spec_conv_input);
         ssm.spec_conv_input = .{ .ctx = null };
         if (ssm.spec_conv_fixed != null) {

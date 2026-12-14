@@ -2439,9 +2439,10 @@ pub fn qsaInstallRing(_: *Trunk, entry: *SSMCacheEntry, src: mlx.mlx_array, s: m
     if (entry.aux_state.ctx != null) _ = mlx.mlx_array_free(entry.aux_state);
     entry.aux_state = .{ .ctx = null };
     acc.key_rows = 0;
-    // If an external snapshot/rollback shares `key_buf`, flip to `key_alt` before writing in-place.
-    if (mlx.engine.isStream(s) and is_ring_buf(&acc.key_buf, sh[0], sh[2], s) and mlx.engine.isOurs(acc.key_buf.array) and !(try mlx.engine.sole(acc.key_buf.array))) {
-        if (is_ring_buf(&acc.key_alt, sh[0], sh[2], s) and (!mlx.engine.isOurs(acc.key_alt.array) or try mlx.engine.sole(acc.key_alt.array))) {
+    // If `key_buf` is missing/mismatched or shared by an external snapshot/rollback, flip to `key_alt` before writing in-place.
+    if (mlx.engine.isStream(s)) {
+        const key_ready = is_ring_buf(&acc.key_buf, sh[0], sh[2], s) and mlx.engine.isOurs(acc.key_buf.array) and try mlx.engine.sole(acc.key_buf.array);
+        if (!key_ready and is_ring_buf(&acc.key_alt, sh[0], sh[2], s) and (!mlx.engine.isOurs(acc.key_alt.array) or try mlx.engine.sole(acc.key_alt.array))) {
             std.mem.swap(mlx_pages.InPlace, &acc.key_buf, &acc.key_alt);
         }
     }
@@ -2736,9 +2737,14 @@ pub fn qsaAppendKeys(self: *Trunk, entry: *SSMCacheEntry, k_raw: mlx.mlx_array, 
         try qsaInstallRing(self, entry, k_raw, s, false);
     } else if (held + add <= QSA_RING_ROWS) {
         if (mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+            const ksh = mlx.getShape(k_raw);
             const primary_sole = mlx.engine.isOurs(acc.key_buf.array) and try mlx.engine.soleWithView(acc.key_buf.array, entry.aux_state);
-            const alt_sole = !primary_sole and acc.key_alt.array.ctx != null and mlx.engine.isOurs(acc.key_alt.array) and try mlx.engine.sole(acc.key_alt.array);
-            if (!primary_sole and !alt_sole) {
+            const alt_ok = !primary_sole and acc.key_alt.array.ctx != null and blk: {
+                const arr = acc.key_alt.array;
+                const ash = mlx.getShape(arr);
+                break :blk mlx.mlx_array_dtype(arr) == .bfloat16 and ash.len == 3 and ash[0] == ksh[0] and ash[1] >= QSA_RING_ROWS and ash[2] == ksh[2] and acc.key_alt.writable(s) and mlx.engine.isOurs(arr) and try mlx.engine.sole(arr);
+            };
+            if (!primary_sole and !alt_ok) {
                 core.setRefusal("qsa.qsaAppendKeys: raw key ring is held by another live view during an active arena execution");
                 return error.FixedBlocksHeld;
             }
