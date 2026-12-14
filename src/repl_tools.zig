@@ -149,7 +149,9 @@ pub fn changeRoot(allocator: std.mem.Allocator, io: std.Io, root: []const u8, ho
     };
     errdefer allocator.free(real);
     const refusal: ?[]const u8 = blk: {
-        var dir = std.Io.Dir.openDirAbsolute(io, real, .{}) catch |err| break :blk try folderOpenRefusal(err);
+        // `.iterate = true` forces a real read-open: the default handle is O_PATH on Linux, which
+        // needs no read permission, so a folder this process may not read would pass as its root.
+        var dir = std.Io.Dir.openDirAbsolute(io, real, .{ .iterate = true }) catch |err| break :blk try folderOpenRefusal(err);
         dir.close(io);
         var it = std.mem.tokenizeScalar(u8, real, '/');
         while (it.next()) |c| if (isSecretName(c)) break :blk "that folder may hold secrets";
