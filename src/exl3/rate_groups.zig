@@ -967,7 +967,10 @@ fn routedPart(alloc: std.mem.Allocator, k: FuseKey, header_text: []const u8) !fu
         },
         .pair => return .{
             .launch = try decodeLaunch(alloc, .{ .in_dim = k.hidden, .out_dim = k.inter, .nslots = k.nslots, .topk = k.topk, .down = false, .layout = .{ .funnel = k.funnel, .tiles = k.tiles }, .group = k.group, .shared_nax = k.shared_nax, .split_proj = true, .nsplit = k.nsplit }),
-            .body = try rg_kernels.mixedText(alloc, .pair_prepared, classes, 0, k.group, k.tile_major),
+            .body = if (k.group > 0)
+                try rg_kernels.mixedGroupedSource(alloc, .pair_prepared, classes, k.group, k.tile_major, k.shared_nax)
+            else
+                try rg_kernels.mixedText(alloc, .pair_prepared, classes, 0, k.group, k.tile_major),
             .ins = &.{ "prep", "tg", "tu", "slots", "meta" },
             .outs = &.{ "yg", "yu" },
             .header = header_text,
@@ -984,7 +987,10 @@ fn routedPart(alloc: std.mem.Allocator, k: FuseKey, header_text: []const u8) !fu
         },
         .down => return .{
             .launch = try decodeLaunch(alloc, .{ .in_dim = k.inter, .out_dim = k.hidden, .nslots = k.nslots, .topk = 0, .down = true, .layout = .{ .funnel = k.funnel, .tiles = k.tiles }, .group = k.group, .shared_nax = k.shared_nax, .nsplit = k.nsplit }),
-            .body = try rg_kernels.mixedText(alloc, .down_prepared, classes, 0, k.group, k.tile_major),
+            .body = if (k.group > 0)
+                try rg_kernels.mixedGroupedSource(alloc, .down_prepared, classes, k.group, k.tile_major, k.shared_nax)
+            else
+                try rg_kernels.mixedText(alloc, .down_prepared, classes, 0, k.group, k.tile_major),
             .ins = &.{ "middle", "trellis", "slots", "meta" },
             .outs = &.{"y"},
             .header = header_text,
