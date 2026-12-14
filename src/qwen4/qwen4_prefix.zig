@@ -180,10 +180,25 @@ pub fn commitKvOffloadSidecar(
 }
 
 pub fn sidecarMtpTokens(cfg: *const model_mod.ModelConfig, restored: usize, mtp: usize, required: bool) ?usize {
+    return sidecarMtpTokensWithBacking(cfg, restored, mtp, required, false);
+}
+
+pub fn sidecarMtpTokensWithBacking(
+    cfg: *const model_mod.ModelConfig,
+    restored: usize,
+    mtp: usize,
+    required: bool,
+    mtp_dense_backed: bool,
+) ?usize {
     const threshold = @as(usize, cfg.indexer_budget) + @max(cfg.indexer_compress_ratio, 1);
     if (restored < threshold) return null;
-    // Reject the whole hit so the caller drops a draft cache with no dense KV backing.
-    if (mtp > 0 and mtp < threshold) return if (required) null else 0;
+    if (mtp > 0 and mtp < threshold) {
+        // Dense-backed short MTP heads (e.g. multi-turn Turn 2 restored from `spec.safetensors`
+        // below the QSA threshold) stay dense until they grow past `threshold` (when
+        // `qwen4OffloadMigrateDenseToSlab` migrates them); only reject an unbacked MTP cache.
+        if (mtp_dense_backed) return 0;
+        return if (required) null else 0;
+    }
     return mtp;
 }
 
@@ -207,7 +222,11 @@ pub fn restoreKvOffloadSidecar(
     s: mlx.mlx_stream,
 ) !bool {
     const rt = xfm.arch_state.qwen4.kv_offload orelse return false;
-    const eff_mtp_tokens = sidecarMtpTokens(&xfm.config, restored_tokens, mtp_tokens, tier.kvp_required) orelse return false;
+    const mtp_dense_backed: bool = if (mtp_cache) |mk| blk: {
+        const li = xfm.config.num_hidden_layers;
+        break :blk li < mk.entries.len and mk.entries[li].initialized and mk.entries[li].offset >= mtp_tokens;
+    } else false;
+    const eff_mtp_tokens = sidecarMtpTokensWithBacking(&xfm.config, restored_tokens, mtp_tokens, tier.kvp_required, mtp_dense_backed) orelse return false;
     if (eff_mtp_tokens > 0 and (mtp_cache == null or rt.mtp_layer_ord == null)) return false;
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     const kvp_dir = try tier.kvpDirPath(&dir_buf);

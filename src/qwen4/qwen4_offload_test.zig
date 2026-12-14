@@ -2662,7 +2662,11 @@ test "qwen4 offload: required sidecar rejects dense trunk or unbacked MTP at the
     for (2048..2052) |n| {
         try testing.expectEqual(null, prefix.sidecarMtpTokens(&cfg, n, 0, true));
         try testing.expectEqual(null, prefix.sidecarMtpTokens(&cfg, 2052, n, true));
+        // A dense-backed short MTP head (e.g. Turn 2 with 4 tokens from spec.safetensors)
+        // keeps the trunk `.kvp` restore while MTP stays dense (`eff_mtp_tokens = 0`).
+        try testing.expectEqual(@as(?usize, 0), prefix.sidecarMtpTokensWithBacking(&cfg, 2052, n, true, true));
     }
+    try testing.expectEqual(@as(?usize, 0), prefix.sidecarMtpTokensWithBacking(&cfg, 10553, 4, true, true));
     try testing.expectEqual(@as(?usize, 0), prefix.sidecarMtpTokens(&cfg, 2052, 0, true));
     try testing.expectEqual(@as(?usize, 2052), prefix.sidecarMtpTokens(&cfg, 2052, 2052, true));
 }

@@ -1498,6 +1498,7 @@ pub fn loadSpecSnapFromFs(
     which: SpecKind,
     expected_layers: usize,
     target_config: kv_quant.KVQuantConfig,
+    allow_kv_in_kvp: bool,
 ) ?LoadedSpecSnap {
     const meta = (switch (which) {
         .dflash => e.spec_dflash,
@@ -1623,13 +1624,20 @@ pub fn loadSpecSnapFromFs(
             count += 1;
         }
         if (count == 0) {
-            snap.deinit();
-            return null;
+            // Under `--kv-offload on` (`kvp_required`), an MTP head past the dense QSA threshold
+            // retires its dense KV tensors to `e<id>.kvp` while keeping its QSA history & marks
+            // in `spec.safetensors`; allow `count == 0` so `adoptSpecHead` + `restoreKvOffloadSidecar`
+            // restore the full MTP head instead of starting blind.
+            if (!(allow_kv_in_kvp and which == .mtp and meta.head != null)) {
+                snap.deinit();
+                return null;
+            }
+        } else {
+            mlx.check(mlx.mlx_eval(vec)) catch {
+                snap.deinit();
+                return null;
+            };
         }
-        mlx.check(mlx.mlx_eval(vec)) catch {
-            snap.deinit();
-            return null;
-        };
     }
     // v5 head half, best-effort: a pre-v5 sidecar returns none and the head declines the adoption.
     var head_aux: ?trunk.SSMCacheEntrySnapshot = null;
@@ -2238,7 +2246,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
             defer mlx.dropLatchedErrorUnless(had_error);
             index.drainEntry(self, self.entries.items[idx].id);
             const e = &self.entries.items[idx];
-            return loadSpecSnapFromFs(self.allocator, &self.fs, self.root, self.arrays_on, e, which, expected_layers, target_config);
+            return loadSpecSnapFromFs(self.allocator, &self.fs, self.root, self.arrays_on, e, which, expected_layers, target_config, self.kvp_required);
         }
 
         pub fn joinSegments(
