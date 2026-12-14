@@ -1146,6 +1146,7 @@ test "stock metallib: shared SIMD FC specs resolve valid parameters, reject OOB,
         try checkQsplitTgMem(dev, l, &res, 8192);
 
         const qsplit_bf16_slots_ins = comptime blk: {
+            @setEvalBranchQuota(20000);
             var ins: [20]catalog.RuntimeInput = undefined;
             ins[0..3].* = .{
                 .{ .name = "q", .dtype = .bfloat16 },
