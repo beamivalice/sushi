@@ -1455,6 +1455,21 @@ test "exl3 policy: routed NAX prefill gate enforces rows>=9, slots>=96, hardware
     try t.expect(routedNaxPrefillOn(.none, .{ .hidden = 1536, .inter = 1536, .experts = 512, .topk = 32 }, 16, 512, prof_m5_ultra, .{}));
 }
 
+test "exl3 policy: narrow M5 Ultra standalone and shared arms at 16 and 17 rows" {
+    for ([_]Geometry{
+        .{ .hidden = 2048, .inter = 512, .experts = 256, .topk = 8 },
+        .{ .hidden = 2560, .inter = 640, .experts = 512, .topk = 10 },
+    }) |geo| {
+        for ([_]c_int{ 16, 17 }) |rows| {
+            const slots = rows * geo.topk;
+            const dp = decodePolicy(.none, geo, rows, slots, prof_m5_ultra, false, .{});
+            try std.testing.expectEqual(RaggedDecodeArm.sorted_nax, raggedDecodeArm(dp, rows, slots, geo.topk, 0, false, false, false, true, true, true));
+            const shared: RaggedDecodeArm = if (rows == 16) .simd_decode else .sorted_nax_shared;
+            try std.testing.expectEqual(shared, raggedDecodeArm(dp, rows, slots, geo.topk, 0, true, false, false, true, true, true));
+        }
+    }
+}
+
 test "exl3 policy: 17..32 joined rows unlock sorted NAX (with shared+expand) on NAX and group=4 fallback on SIMD" {
     const t = std.testing;
     const g_wide6: Geometry = .{ .hidden = 5120, .inter = 2304, .experts = 384, .topk = 6, .tile_major = true };
