@@ -16,7 +16,6 @@ const dsv41_loop_fold = @import("dsv41_loop_fold.zig");
 const qwen4_loop_fold = @import("qwen4_loop_fold.zig");
 const hy4 = @import("hy4.zig");
 const step5 = @import("step5.zig");
-const hessians = @import("hessians.zig");
 const trunk = @import("trunk.zig");
 const trunk_stq = @import("trunk_stq.zig");
 const stq_tensor = @import("stq_tensor.zig");
@@ -1087,7 +1086,7 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
             windows = try calib.defaultWindows(allocator, io, &tokenizer, cache, opts.calib_tokens, .{ .fetch = calib.curlFetch });
         }
         src = try source.SafetensorsSource.open(allocator, io, model_dir);
-        hessians.enforceTf32Off() catch |err| {
+        capture_mod.enforceTf32Off() catch |err| {
             printOut("sushi convert: {s} (qwen4_exp requires MLX_ENABLE_TF32=0 unless SUSHI_ENCODER_ALLOW_TF32=1)\n", .{@errorName(err)});
             return err;
         };
@@ -1096,7 +1095,7 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
     }
 
     pool.setCpuCap(opts.cpu_threads);
-    const summary = driver.run(allocator, io, host.mlx.gpuStream(), .{
+    const summary = driver.run(allocator, io, .{
         .model_dir = model_abs,
         .out_dir = opts.out,
         .rate = .{ .n = opts.experts_n },
@@ -1371,12 +1370,6 @@ fn convertHy4(allocator: std.mem.Allocator, io: std.Io, opts: Options, model_abs
         var it = std.mem.splitScalar(u8, std.mem.span(raw), ',');
         while (it.next()) |part| try only.append(allocator, try std.fmt.parseInt(u32, std.mem.trim(u8, part, " "), 10));
     }
-    if (opts.capture.len > 0 or opts.identity_hessian) {
-        hessians.enforceTf32Off() catch |err| {
-            printOut("sushi convert: {s} (hy_v4_flash requires MLX_ENABLE_TF32=0 unless SUSHI_ENCODER_ALLOW_TF32=1)\n", .{@errorName(err)});
-            return err;
-        };
-    }
     pool.setCpuCap(opts.cpu_threads);
     const started = std.Io.Timestamp.now(io, .awake);
     const summary = hy4.run(allocator, io, .{
@@ -1428,12 +1421,6 @@ fn convertStep5(allocator: std.mem.Allocator, io: std.Io, opts: Options, model_a
             return error.Step5ExpertCodec;
         },
     };
-    if (opts.capture.len > 0 or opts.identity_hessian) {
-        hessians.ensureTf32Off() catch |err| {
-            printOut("sushi convert: {s} (step5_vl requires MLX_ENABLE_TF32=0 for lossless FP32 Gram arithmetic)\n", .{@errorName(err)});
-            return err;
-        };
-    }
     var only = std.ArrayList(u32).empty;
     defer only.deinit(allocator);
     if (std.c.getenv("SUSHI_ENCODER_STEP5_LAYERS")) |raw| {
@@ -1500,7 +1487,7 @@ fn convertDsv41(allocator: std.mem.Allocator, io: std.Io, opts: Options, model_a
         var it = std.mem.splitScalar(u8, std.mem.span(raw), ',');
         while (it.next()) |part| try only.append(allocator, try std.fmt.parseInt(u32, std.mem.trim(u8, part, " "), 10));
     }
-    hessians.enforceTf32Off() catch |err| {
+    capture_mod.enforceTf32Off() catch |err| {
         printOut("sushi convert: {s} (deepseek_v41 requires MLX_ENABLE_TF32=0 unless SUSHI_ENCODER_ALLOW_TF32=1)\n", .{@errorName(err)});
         return err;
     };

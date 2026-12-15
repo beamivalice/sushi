@@ -552,7 +552,6 @@ pub fn stageLayer(allocator: std.mem.Allocator, io: std.Io, map: *const PackMap,
 
 const driver = @import("driver.zig");
 const st = @import("safetensors.zig");
-const host = @import("mlx_host");
 
 const StageFixture = struct {
     work: std.testing.TmpDir,
@@ -572,7 +571,7 @@ const StageFixture = struct {
         errdefer allocator.free(model);
         const out = try driver.tmpPath(allocator, &work, "pack");
         errdefer allocator.free(out);
-        _ = try driver.run(allocator, io, host.mlx.gpuStream(), driver.tinyOptions(model, out, false), null, null);
+        _ = try driver.run(allocator, io, driver.tinyOptions(model, out, false), null, null);
         const cfg = try src_dir.readFileAlloc(io, "config.json", allocator, .limited(1 << 20));
         return .{ .work = work, .model = model, .out = out, .cfg = cfg };
     }
@@ -672,7 +671,7 @@ test "layer_stage: a pack shard whose header length runs past the file is refuse
 }
 
 test "layer_stage: one layer of a pack becomes a one-layer model whose names, index and config say so" {
-    try host.mlx.requireGpu();
+    try @import("metal_ctx.zig").requireGpu();
     const t = std.testing;
     const io = t.io;
     var fx = try StageFixture.init(t.allocator);

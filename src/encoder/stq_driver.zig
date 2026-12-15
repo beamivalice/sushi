@@ -8,8 +8,6 @@
 //! - `StqWriter(ArchSpec)`: unified checkpoint-to-STQ writer for architectures with per-layer expert + trunk
 //!   shards, synthetic / identity-Hessian / capture modes, batched trunk LDLQ rounding, and atomic synced publish.
 const std = @import("std");
-const host = @import("mlx_host");
-const mlx = host.mlx;
 const api = @import("sushi_exl3");
 const format = api.format;
 const codebook_tables = api.codebook_tables;
@@ -25,9 +23,9 @@ const hessians = @import("hessians.zig");
 const stages_mod = @import("stages.zig");
 const trunk_from = @import("trunk_from.zig");
 const quantize = @import("quantize.zig");
+const metal_ctx = @import("metal_ctx.zig");
+const metal_ops = @import("metal_ops.zig");
 const metal_search = @import("metal_search.zig");
-
-const A = mlx.mlx_array;
 
 pub const default_min_rows: u64 = 64;
 /// The seed the expert converter's signs use (`convert.Policy.seed`).
@@ -144,18 +142,14 @@ pub fn permuteRows(a: std.mem.Allocator, raw: []const u8, shape0: usize, perm: [
 
 // ── capture file & Gram I/O ──────────────────────────────────────────────────────────────────────────
 
-/// A file's bytes as a GPU array `[rows, cols]` without a copy where Metal takes the mapping.
-pub fn fileArray(a: std.mem.Allocator, path: []const u8, rows: usize, cols: usize, dtype: mlx.mlx_dtype, itemsize: usize) !A {
-    const z = try a.dupeSentinel(u8, path, 0);
-    defer a.free(z);
-    const fd = std.c.open(z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-    if (fd < 0) return error.CaptureFileMissing;
-    defer _ = std.c.close(fd);
-    var pool = host.expert_io.IoPool.init(a, host.expert_io.IoPool.default_workers);
-    defer pool.deinit();
-    const shape = [_]c_int{ @intCast(rows), @intCast(cols) };
-    const t = try host.model_weights.readTensorArray(&pool, fd, 0, rows * cols * itemsize, &shape, dtype);
-    return t.array;
+/// A file's bytes as a zero-copy GPU matrix `[rows, cols]` via `mmap` -> `metal.Device.wrap`.
+pub fn fileMatrix(a: std.mem.Allocator, path: []const u8, rows: usize, cols: usize, dtype: metal_ops.DType) !metal_ops.MappedMatrix {
+    const ctx = try metal_ctx.default();
+    return metal_ops.mapFile(a, ctx, path, rows, cols, dtype) catch |err| switch (err) {
+        error.OpsFileMissing => error.CaptureFileMissing,
+        error.OpsFileShort => error.CaptureRowsMismatch,
+        else => err,
+    };
 }
 
 pub fn fileSize(a: std.mem.Allocator, path: []const u8) !u64 {
@@ -218,12 +212,12 @@ pub fn readRoutes(a: std.mem.Allocator, io: std.Io, path: []const u8, experts: u
 
 /// A MoE layer's captured rows: `mlp-in-LL.bf16` at the BF16 products, `mlp-in-LL.f32` at the f32 products a
 /// lossless teacher runs. Holding both or neither is refused.
-pub const RowsFile = struct { path: []const u8, dtype: mlx.mlx_dtype, itemsize: usize };
+pub const RowsFile = struct { path: []const u8, dtype: metal_ops.DType, itemsize: usize };
 
 pub fn rowsFile(a: std.mem.Allocator, buf: []u8, capture_dir: []const u8, layer: usize) !RowsFile {
-    const forms = [_]struct { ext: []const u8, dtype: mlx.mlx_dtype, itemsize: usize }{
-        .{ .ext = "bf16", .dtype = .bfloat16, .itemsize = 2 },
-        .{ .ext = "f32", .dtype = .float32, .itemsize = 4 },
+    const forms = [_]struct { ext: []const u8, dtype: metal_ops.DType, itemsize: usize }{
+        .{ .ext = "bf16", .dtype = .bf16, .itemsize = 2 },
+        .{ .ext = "f32", .dtype = .f32, .itemsize = 4 },
     };
     var found: ?usize = null;
     for (forms, 0..) |f, i| {
@@ -732,7 +726,6 @@ pub fn StqWriter(comptime Arch: type) type {
         out: std.Io.Dir,
         opts: *const Arch.Options,
         entries: std.StringHashMap(Arch.Entry),
-        s: mlx.mlx_stream,
         pool: *pool_mod.Pool,
         trunk_code_rms: [format.Rate.max_n + 1]f32 = @splat(0),
         expert_code_rms: [format.Rate.max_n + 1]f32 = @splat(0),
@@ -1028,11 +1021,9 @@ pub fn StqWriter(comptime Arch: type) type {
             var rh: ?hessians.RowsHessians = null;
             var ids: []i32 = &.{};
             defer if (ids.len > 0) self.a.free(ids);
-            var x: ?A = null;
+            var x: ?metal_ops.MappedMatrix = null;
             defer if (rh) |*r| r.deinit();
-            defer if (x) |arr| {
-                _ = mlx.mlx_array_free(arr);
-            };
+            defer if (x) |*m| m.deinit();
             if (self.opts.codes == .capture) {
                 var pb: [2][std.fs.max_path_bytes]u8 = undefined;
                 const routes_path = try std.fmt.bufPrint(&pb[0], "{s}/route-{d:0>2}.u16", .{ self.opts.capture_dir, layer });
@@ -1041,8 +1032,8 @@ pub fn StqWriter(comptime Arch: type) type {
                 if (top_k == 0 or ids.len % top_k != 0) return error.CaptureRowsMismatch;
                 const tokens = ids.len / top_k;
                 if (try fileSize(self.a, rf.path) != tokens * g.in * rf.itemsize) return error.CaptureRowsMismatch;
-                x = try fileArray(self.a, rf.path, tokens, g.in, rf.dtype, rf.itemsize);
-                rh = try hessians.RowsHessians.init(self.a, self.s, self.src, layer, false, geom, x.?, ids, top_k);
+                x = try fileMatrix(self.a, rf.path, tokens, g.in, rf.dtype);
+                rh = try hessians.RowsHessians.init(self.a, self.src, layer, false, geom, x.?.view(), ids, top_k);
                 rh.?.arch = Arch.convert_arch;
                 rh.?.limit = Arch.swigluLimit(self.cfg, layer);
                 rh.?.post_silu_clamp = Arch.post_silu_clamp;
@@ -1322,7 +1313,6 @@ test "stq_driver: trunkHessian rejects non-I64 rows dtype and negative row count
     var w: W = .{
         .a = a,
         .io = io,
-        .s = undefined,
         .src = undefined,
         .cfg = &cfg,
         .opts = &opts,
@@ -1437,7 +1427,6 @@ test "stq_driver: synthetic writeExperts frees partial banks when p>0 fails befo
     var w: W = .{
         .a = a,
         .io = io,
-        .s = undefined,
         .src = undefined,
         .cfg = &cfg,
         .opts = &opts,

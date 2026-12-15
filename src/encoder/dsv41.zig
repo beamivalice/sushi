@@ -12,6 +12,7 @@ const mlx = host.mlx;
 const api = @import("sushi_exl3");
 const format = api.format;
 const codebook_tables = api.codebook_tables;
+const capture_mod = @import("capture.zig");
 const source = @import("source.zig");
 const convert = @import("convert.zig");
 const metal_search = @import("metal_search.zig");
@@ -122,8 +123,22 @@ fn stageTrunkFile(buf: []u8, stage: u32) ![]const u8 {
 
 const globals_file = drv.globals_file;
 const exists = drv.exists;
-pub const fileArray = drv.fileArray;
+pub const fileMatrix = drv.fileMatrix;
 pub const fileSize = drv.fileSize;
+
+/// MLX array file loader retained locally for `calibrateStages` until Wave 3 moves DSpark onto Cooler.
+fn fileArrayMlx(a: std.mem.Allocator, path: []const u8, rows: usize, cols: usize, dtype: mlx.mlx_dtype, itemsize: usize) !A {
+    const z = try a.dupeSentinel(u8, path, 0);
+    defer a.free(z);
+    const fd = std.c.open(z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    if (fd < 0) return error.CaptureFileMissing;
+    defer _ = std.c.close(fd);
+    var pool = host.expert_io.IoPool.init(a, host.expert_io.IoPool.default_workers);
+    defer pool.deinit();
+    const shape = [_]c_int{ @intCast(rows), @intCast(cols) };
+    const t = try host.model_weights.readTensorArray(&pool, fd, 0, rows * cols * itemsize, &shape, dtype);
+    return t.array;
+}
 const readWhole = drv.readWhole;
 pub const hashCaptureFile = drv.hashCaptureFile;
 pub const readRoutes = drv.readRoutes;
@@ -135,7 +150,6 @@ const quantizeDensePrec = drv.quantizeDensePrec;
 /// A trunk shard under construction: the converted linears and every tensor kept as stored.
 const TrunkWriter = struct {
     a: std.mem.Allocator,
-    s: mlx.mlx_stream,
     src: *const source.SafetensorsSource,
     pool: *pool_mod.Pool,
     opts: *const Options,
@@ -148,8 +162,8 @@ const TrunkWriter = struct {
     /// The rate of this shard's trunk banks.
     rate: format.Rate,
 
-    fn init(a: std.mem.Allocator, s: mlx.mlx_stream, src: *const source.SafetensorsSource, pool: *pool_mod.Pool, opts: *const Options, rate: format.Rate) TrunkWriter {
-        return .{ .a = a, .s = s, .src = src, .pool = pool, .opts = opts, .builder = pack.ShardBuilder.init(a), .done = std.StringHashMap(void).init(a), .min_rows = opts.min_rows, .rate = rate };
+    fn init(a: std.mem.Allocator, src: *const source.SafetensorsSource, pool: *pool_mod.Pool, opts: *const Options, rate: format.Rate) TrunkWriter {
+        return .{ .a = a, .src = src, .pool = pool, .opts = opts, .builder = pack.ShardBuilder.init(a), .done = std.StringHashMap(void).init(a), .min_rows = opts.min_rows, .rate = rate };
     }
 
     fn deinit(self: *TrunkWriter) void {
@@ -642,14 +656,14 @@ fn finishPreparedTrunk(tw: *TrunkWriter, pt: *PreparedTrunk) !void {
     for (pt.linears.items) |*item| {
         if (item.groups == 0) {
             var res: [1]quantize.Quantized = undefined;
-            try metal_search.finishBatch(tw.a, tw.s, tw.pool, &item.prepared, tw.rate, trunk_dec, tw.opts.pin_pass, &tw.stages, &res, null);
+            try metal_search.finishBatch(tw.a, tw.pool, &item.prepared, tw.rate, trunk_dec, tw.opts.pin_pass, &tw.stages, &res, null);
             defer res[0].deinit(tw.a);
             try tw.addBank(item.base, .{ .trellis = res[0].packed_out, .suh = res[0].suh, .svh = res[0].svh }, &.{}, item.in, item.out, tw.rate);
         } else {
             const g = item.groups;
             const results = try tw.a.alloc(quantize.Quantized, g);
             defer tw.a.free(results);
-            try metal_search.finishBatch(tw.a, tw.s, tw.pool, &item.prepared, tw.rate, trunk_dec, tw.opts.pin_pass, &tw.stages, results, null);
+            try metal_search.finishBatch(tw.a, tw.pool, &item.prepared, tw.rate, trunk_dec, tw.opts.pin_pass, &tw.stages, results, null);
             defer for (results) |*q| q.deinit(tw.a);
             const tiles = (item.in / 16) * (item.out / 16) * tw.rate.n;
             const tr = try tw.a.alloc(u16, g * tiles);
@@ -712,17 +726,17 @@ const ExpertUnit = struct {
     file: []const u8,
 };
 
-fn convertExperts(a: std.mem.Allocator, io: std.Io, s: mlx.mlx_stream, out: std.Io.Dir, src: *const source.SafetensorsSource, cfg: *const dsv_cfg.Config, opts: *const Options, unit: ExpertUnit, async_writer: ?*convert.AsyncWriter) !convert.LayerStats {
+fn convertExperts(a: std.mem.Allocator, io: std.Io, out: std.Io.Dir, src: *const source.SafetensorsSource, cfg: *const dsv_cfg.Config, opts: *const Options, unit: ExpertUnit, async_writer: ?*convert.AsyncWriter) !convert.LayerStats {
     const hidden: usize = cfg.dim;
     const ids = try readRoutes(a, io, unit.routes_path, unit.experts);
     defer a.free(ids);
     if (unit.top_k == 0 or ids.len % unit.top_k != 0) return error.CaptureRowsMismatch;
     const tokens = ids.len / unit.top_k;
     if (try fileSize(a, unit.rows_path) != tokens * hidden * 2) return error.CaptureRowsMismatch;
-    const x = try fileArray(a, unit.rows_path, tokens, hidden, .bfloat16, 2);
-    defer _ = mlx.mlx_array_free(x);
+    var x = try fileMatrix(a, unit.rows_path, tokens, hidden, .bf16);
+    defer x.deinit();
     const geom = convert.Geometry{ .experts = unit.experts, .hidden = hidden, .inter = cfg.moe_inter };
-    var rh = try hessians.RowsHessians.init(a, s, src, unit.layer, unit.stage, geom, x, ids, unit.top_k);
+    var rh = try hessians.RowsHessians.init(a, src, unit.layer, unit.stage, geom, x.view(), ids, unit.top_k);
     defer rh.deinit();
     rh.arch = .deepseek_v41;
     rh.limit = cfg.swiglu_limit;
@@ -973,7 +987,7 @@ fn calibrateStages(a: std.mem.Allocator, io: std.Io, s: mlx.mlx_stream, opts: *c
         const p = try std.fmt.allocPrint(a, "{s}/dspark-in-{d:0>2}.bf16", .{ opts.capture_dir, t });
         defer a.free(p);
         if (try fileSize(a, p) != all_ids.len * c.dim * 2) return error.CaptureRowsMismatch;
-        maps[mapped] = try fileArray(a, p, all_ids.len, c.dim, .bfloat16, 2);
+        maps[mapped] = try fileArrayMlx(a, p, all_ids.len, c.dim, .bfloat16, 2);
         mapped += 1;
     }
     const anchors = try a.alloc(usize, opts.anchor_batch);
@@ -1222,7 +1236,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, s: mlx.mlx_stream, opts: Options, s
             defer a.free(rows_path);
             const routes_path = try std.fmt.allocPrint(a, "{s}/route-{d:0>2}.u16", .{ opts.capture_dir, layer });
             defer a.free(routes_path);
-            const stats = try convertExperts(a, io, s, out, &src, &cfg, &opts, .{
+            const stats = try convertExperts(a, io, out, &src, &cfg, &opts, .{
                 .rows_path = rows_path,
                 .routes_path = routes_path,
                 .layer = layer,
@@ -1239,7 +1253,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, s: mlx.mlx_stream, opts: Options, s
         }
         if (need_trunk) {
             const t0 = std.Io.Timestamp.now(io, .awake);
-            var tw = TrunkWriter.init(a, s, &src, pool, &opts, opts.trunk_rate);
+            var tw = TrunkWriter.init(a, &src, pool, &opts, opts.trunk_rate);
             defer tw.deinit();
             if (trunk_prep) |tp| {
                 var pt = try tp.take();
@@ -1267,7 +1281,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, s: mlx.mlx_stream, opts: Options, s
 
     if (!exists(io, out, globals_file)) {
         const t0 = std.Io.Timestamp.now(io, .awake);
-        var tw = TrunkWriter.init(a, s, &src, pool, &opts, head_rate);
+        var tw = TrunkWriter.init(a, &src, pool, &opts, head_rate);
         defer tw.deinit();
         const head_path = try std.fmt.allocPrint(a, "{s}/trunk-head.safetensors", .{opts.capture_dir});
         defer a.free(head_path);
@@ -1333,7 +1347,7 @@ fn convertStages(a: std.mem.Allocator, io: std.Io, s: mlx.mlx_stream, opts: *con
     }
     if (all_done) return;
     // Enforce MLX_ENABLE_TF32=0 (and probe MLX precision) before DSpark calibration runs any MLX forward pass.
-    try hessians.enforceTf32Off();
+    try capture_mod.enforceTf32Off();
     {
         var dd = try std.Io.Dir.cwd().openDir(io, dspark_dir, .{});
         defer dd.close(io);
@@ -1362,7 +1376,7 @@ fn convertStages(a: std.mem.Allocator, io: std.Io, s: mlx.mlx_stream, opts: *con
             defer a.free(rows_path);
             const routes_path = try std.fmt.allocPrint(a, "{s}/route-{d}.u16", .{ dspark_dir, si });
             defer a.free(routes_path);
-            const stats = try convertExperts(a, io, s, out, src, cfg, opts, .{
+            const stats = try convertExperts(a, io, out, src, cfg, opts, .{
                 .rows_path = rows_path,
                 .routes_path = routes_path,
                 .layer = stage,
@@ -1378,7 +1392,7 @@ fn convertStages(a: std.mem.Allocator, io: std.Io, s: mlx.mlx_stream, opts: *con
         }
         if (!exists(io, out, tf)) {
             const t0 = std.Io.Timestamp.now(io, .awake);
-            var tw = TrunkWriter.init(a, s, src, pool, opts, opts.drafterTrunkRate());
+            var tw = TrunkWriter.init(a, src, pool, opts, opts.drafterTrunkRate());
             defer tw.deinit();
             var pb: [32]u8 = undefined;
             var sb: [32]u8 = undefined;
@@ -2242,7 +2256,7 @@ test "encoder v41: convertExperts rejects route count not divisible by top_k" {
         .nest = "layers.0",
         .file = "unused.safetensors",
     };
-    try testing.expectError(error.CaptureRowsMismatch, convertExperts(a, io, undefined, tmp.dir, undefined, &cfg, &opts, unit, null));
+    try testing.expectError(error.CaptureRowsMismatch, convertExperts(a, io, tmp.dir, undefined, &cfg, &opts, unit, null));
 }
 
 test "encoder v41: decodeTokensBin handles unaligned little-endian bytes and rejects non-u32-multiple lengths" {

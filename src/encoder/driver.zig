@@ -1,8 +1,8 @@
 const std = @import("std");
-const mlx = @import("mlx_host").mlx;
 const api = @import("sushi_exl3");
 const format = api.format;
 const convert = @import("convert.zig");
+const metal_ctx = @import("metal_ctx.zig");
 const pack = @import("pack.zig");
 const shard = @import("shard.zig");
 const source = @import("source.zig");
@@ -157,8 +157,7 @@ fn rest(sink: ?Sink, layer: u32, seconds: u32, sleep: *const fn (u32) void) void
 
 fn sayFactor(sink: ?Sink, layer: u32, precision: gpu_factor.Precision, stats: *const convert.LayerStats) void {
     if (precision != .f32) return;
-    var peak: usize = 0;
-    _ = mlx.mlx_get_peak_memory(&peak);
+    const peak: usize = if (metal_ctx.default()) |ctx| ctx.peakAllocatedBytes() else |_| 0;
     say(sink, "layer {d}: factor f32: gate/up {d:.1}s, down {d:.1}s, {d} retries, {d} float64 fallbacks, GPU peak {d:.2} GB", .{
         layer,
         @as(f64, @floatFromInt(stats.factor_gate_up_ns)) / 1e9,
@@ -476,7 +475,6 @@ pub fn indexOfDir(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) ![]
 pub fn run(
     allocator: std.mem.Allocator,
     io: std.Io,
-    s: mlx.mlx_stream,
     opts: Options,
     calibrator: ?Calibrator,
     sink: ?Sink,
@@ -721,7 +719,7 @@ pub fn run(
             @as(f64, @floatFromInt(convert_done - convert_at)) / 1e9,
             @as(f64, @floatFromInt(stages_mod.nowNs() - advance_at)) / 1e9,
         });
-        if (opts.layer_cooldown != 0) _ = mlx.mlx_synchronize(s);
+        if (opts.layer_cooldown != 0) if (metal_ctx.default()) |ctx| ctx.sync() catch {} else |_| {};
         rest(sink, layer, opts.layer_cooldown, sleepSeconds);
     }
     if (!any_experts) return error.SourceHasNoExperts;
@@ -947,7 +945,7 @@ test "driver: an index over a shard whose header length runs past the file is re
 }
 
 test "driver: a tiny Qwen source becomes a complete pack, and a second run into it is refused" {
-    try mlx.requireGpu();
+    try metal_ctx.requireGpu();
     const t = std.testing;
     const io = t.io;
     var work = t.tmpDir(.{});
@@ -963,7 +961,7 @@ test "driver: a tiny Qwen source becomes a complete pack, and a second run into 
 
     var fake = Fake{};
     defer fake.deinit();
-    const summary = try run(t.allocator, io, mlx.gpuStream(), tinyOptions(model, out_path, false), fake.calibrator(), null);
+    const summary = try run(t.allocator, io, tinyOptions(model, out_path, false), fake.calibrator(), null);
     try t.expectEqual(@as(usize, 2), summary.layers_written);
     try t.expect(summary.mtp_written);
     try t.expectEqualSlices(u32, &.{ 0, 1 }, fake.begun.items);
@@ -996,7 +994,7 @@ test "driver: a tiny Qwen source becomes a complete pack, and a second run into 
     try t.expectEqualStrings("mtp-0.safetensors", wm.get("language_model.mtp.layers.0.mlp.switch_mlp.gate_proj.suh").?.string);
     try t.expect(wm.get("language_model.lm_head.scales") != null);
 
-    try t.expectError(error.OutputNotEmpty, run(t.allocator, io, mlx.gpuStream(), tinyOptions(model, out_path, false), null, null));
+    try t.expectError(error.OutputNotEmpty, run(t.allocator, io, tinyOptions(model, out_path, false), null, null));
     try t.expect(cfg.value.object.get("expert_quant").?.object.get("pin_pass") == null);
     var shard_file = try readShard(t.allocator, io, pack_dir, "layer-0.safetensors");
     defer shard_file.deinit(t.allocator);
@@ -1024,23 +1022,23 @@ test "driver: a shortened pin pass is stamped on its shards and config, and a re
 
     var bad = tinyOptions(model, out_path, false);
     bad.pin_pass = 24;
-    try t.expectError(error.PinPassUnsupported, run(t.allocator, io, mlx.gpuStream(), bad, null, null));
+    try t.expectError(error.PinPassUnsupported, run(t.allocator, io, bad, null, null));
 
     var pinned = tinyOptions(model, out_path, false);
     pinned.pin_pass = 64;
     var broken = Fake{ .fail_on = 1 };
     defer broken.deinit();
-    try t.expectError(error.InjectedFailure, run(t.allocator, io, mlx.gpuStream(), pinned, broken.calibrator(), null));
-    try t.expectError(error.ResumePolicyMismatch, run(t.allocator, io, mlx.gpuStream(), tinyOptions(model, out_path, true), null, null));
+    try t.expectError(error.InjectedFailure, run(t.allocator, io, pinned, broken.calibrator(), null));
+    try t.expectError(error.ResumePolicyMismatch, run(t.allocator, io, tinyOptions(model, out_path, true), null, null));
     var other = pinned;
     other.resuming = true;
     other.pin_pass = 32;
-    try t.expectError(error.ResumePolicyMismatch, run(t.allocator, io, mlx.gpuStream(), other, null, null));
+    try t.expectError(error.ResumePolicyMismatch, run(t.allocator, io, other, null, null));
 
     pinned.resuming = true;
     var fake = Fake{};
     defer fake.deinit();
-    _ = try run(t.allocator, io, mlx.gpuStream(), pinned, fake.calibrator(), null);
+    _ = try run(t.allocator, io, pinned, fake.calibrator(), null);
     var pack_dir = try work.dir.openDir(io, "pack", .{ .iterate = true });
     defer pack_dir.close(io);
     for ([_][]const u8{ "layer-0.safetensors", "layer-1.safetensors" }) |name| {
@@ -1056,7 +1054,7 @@ test "driver: a shortened pin pass is stamped on its shards and config, and a re
 }
 
 test "driver: a run that fails after layer 0 resumes at layer 1, and a changed policy refuses to resume" {
-    try mlx.requireGpu();
+    try metal_ctx.requireGpu();
     const t = std.testing;
     const io = t.io;
     var work = t.tmpDir(.{});
@@ -1072,26 +1070,26 @@ test "driver: a run that fails after layer 0 resumes at layer 1, and a changed p
 
     var broken = Fake{ .fail_on = 1 };
     defer broken.deinit();
-    try t.expectError(error.InjectedFailure, run(t.allocator, io, mlx.gpuStream(), tinyOptions(model, out_path, false), broken.calibrator(), null));
+    try t.expectError(error.InjectedFailure, run(t.allocator, io, tinyOptions(model, out_path, false), broken.calibrator(), null));
     var pack_dir = try work.dir.openDir(io, "pack", .{ .iterate = true });
     defer pack_dir.close(io);
     try pack_dir.access(io, "layer-0.safetensors", .{});
     try t.expectError(error.FileNotFound, pack_dir.access(io, "config.json", .{}));
-    try t.expectError(error.OutputNotEmpty, run(t.allocator, io, mlx.gpuStream(), tinyOptions(model, out_path, false), null, null));
+    try t.expectError(error.OutputNotEmpty, run(t.allocator, io, tinyOptions(model, out_path, false), null, null));
 
     var changed = tinyOptions(model, out_path, true);
     changed.rate = .{ .n = 48 };
-    try t.expectError(error.ResumePolicyMismatch, run(t.allocator, io, mlx.gpuStream(), changed, null, null));
+    try t.expectError(error.ResumePolicyMismatch, run(t.allocator, io, changed, null, null));
     var gpu_factored = tinyOptions(model, out_path, true);
     gpu_factored.factor_precision = .f32;
-    try t.expectError(error.ResumePolicyMismatch, run(t.allocator, io, mlx.gpuStream(), gpu_factored, null, null));
+    try t.expectError(error.ResumePolicyMismatch, run(t.allocator, io, gpu_factored, null, null));
     var shortened = tinyOptions(model, out_path, true);
     shortened.pin_pass = 64;
-    try t.expectError(error.ResumePolicyMismatch, run(t.allocator, io, mlx.gpuStream(), shortened, null, null));
+    try t.expectError(error.ResumePolicyMismatch, run(t.allocator, io, shortened, null, null));
 
     var fake = Fake{};
     defer fake.deinit();
-    const summary = try run(t.allocator, io, mlx.gpuStream(), tinyOptions(model, out_path, true), fake.calibrator(), null);
+    const summary = try run(t.allocator, io, tinyOptions(model, out_path, true), fake.calibrator(), null);
     try t.expectEqual(@as(usize, 1), summary.layers_written);
     try t.expectEqual(@as(usize, 1), summary.layers_reused);
     try t.expectEqualSlices(u32, &.{1}, fake.begun.items);
@@ -1103,7 +1101,7 @@ test "driver: a run that fails after layer 0 resumes at layer 1, and a changed p
     defer t.allocator.free(nothing);
     try empty.dir.createDirPath(io, "x");
     try empty.dir.writeFile(io, .{ .sub_path = "x/stray.txt", .data = "x" });
-    try t.expectError(error.ResumeNothingToResume, run(t.allocator, io, mlx.gpuStream(), tinyOptions(model, nothing, true), null, null));
+    try t.expectError(error.ResumeNothingToResume, run(t.allocator, io, tinyOptions(model, nothing, true), null, null));
 }
 
 test "driver: --resume into a missing or empty --out refuses with ResumeNothingToResume and creates nothing" {
@@ -1121,21 +1119,21 @@ test "driver: --resume into a missing or empty --out refuses with ResumeNothingT
     // Missing --out directory must be refused without creating it.
     const missing = try tmpPath(t.allocator, &work, "missing-out");
     defer t.allocator.free(missing);
-    try t.expectError(error.ResumeNothingToResume, run(t.allocator, io, mlx.gpuStream(), tinyOptions(model, missing, true), null, null));
+    try t.expectError(error.ResumeNothingToResume, run(t.allocator, io, tinyOptions(model, missing, true), null, null));
     try t.expectError(error.FileNotFound, work.dir.access(io, "missing-out", .{}));
 
     // Existing empty --out directory must be refused without writing progress state.
     try work.dir.createDirPath(io, "empty-out");
     const empty_out = try tmpPath(t.allocator, &work, "empty-out");
     defer t.allocator.free(empty_out);
-    try t.expectError(error.ResumeNothingToResume, run(t.allocator, io, mlx.gpuStream(), tinyOptions(model, empty_out, true), null, null));
+    try t.expectError(error.ResumeNothingToResume, run(t.allocator, io, tinyOptions(model, empty_out, true), null, null));
     var od = try work.dir.openDir(io, "empty-out", .{ .iterate = true });
     defer od.close(io);
     try t.expect(try dirIsEmpty(io, od));
 }
 
 test "driver: the layer kinds a calibrator reads from Info outlive the call that prepared it" {
-    try mlx.requireGpu();
+    try metal_ctx.requireGpu();
     const t = std.testing;
     const io = t.io;
     var work = t.tmpDir(.{});
@@ -1152,7 +1150,7 @@ test "driver: the layer kinds a calibrator reads from Info outlive the call that
     var poison = Poison{ .child = t.allocator };
     var fake = Fake{};
     defer fake.deinit();
-    _ = try run(poison.allocator(), io, mlx.gpuStream(), tinyOptions(model, out_path, false), fake.calibrator(), null);
+    _ = try run(poison.allocator(), io, tinyOptions(model, out_path, false), fake.calibrator(), null);
     try t.expectEqualSlices(bool, &.{ true, false }, fake.kinds.items);
 }
 
@@ -1184,7 +1182,7 @@ test "driver: a rate plan over another pack's trunk writes table-codebook rate g
     defer t.allocator.free(model);
     const served_path = try tmpPath(t.allocator, &work, "served");
     defer t.allocator.free(served_path);
-    _ = try run(t.allocator, io, mlx.gpuStream(), tinyOptions(model, served_path, false), null, null);
+    _ = try run(t.allocator, io, tinyOptions(model, served_path, false), null, null);
 
     var plan = try rate_plan.parse(t.allocator,
         \\{"format":"exls-rate-plan-1","experts":2,"layers":{"0":{"gate_up":[2,3],"down":[2,2]}}}
@@ -1199,7 +1197,7 @@ test "driver: a rate plan over another pack's trunk writes table-codebook rate g
     opts.trunk = .stored;
     var fake = Fake{};
     defer fake.deinit();
-    _ = try run(t.allocator, io, mlx.gpuStream(), opts, fake.calibrator(), null);
+    _ = try run(t.allocator, io, opts, fake.calibrator(), null);
     try t.expectEqualSlices(u32, &.{ 1, 0 }, fake.perms.items[0].?);
     try t.expect(fake.perms.items[1] == null);
     try t.expectEqual(@as(u32, 48), fake.info.?.rate.n);
@@ -1255,7 +1253,7 @@ test "driver: a rate plan over the trunk written from the source reorders the ro
     defer t.allocator.free(model);
     const unplanned_path = try tmpPath(t.allocator, &work, "unplanned");
     defer t.allocator.free(unplanned_path);
-    _ = try run(t.allocator, io, mlx.gpuStream(), tinyOptions(model, unplanned_path, false), null, null);
+    _ = try run(t.allocator, io, tinyOptions(model, unplanned_path, false), null, null);
 
     var plan = try rate_plan.parse(t.allocator,
         \\{"format":"exls-rate-plan-1","experts":2,"layers":{"0":{"gate_up":[2,3],"down":[2,2]}}}
@@ -1268,7 +1266,7 @@ test "driver: a rate plan over the trunk written from the source reorders the ro
     opts.plan = &plan;
     var fake = Fake{};
     defer fake.deinit();
-    _ = try run(t.allocator, io, mlx.gpuStream(), opts, fake.calibrator(), null);
+    _ = try run(t.allocator, io, opts, fake.calibrator(), null);
     try t.expectEqualSlices(u32, &.{ 1, 0 }, fake.perms.items[0].?);
 
     var unplanned = try work.dir.openDir(io, "unplanned", .{});
@@ -1304,20 +1302,20 @@ test "driver: a trunk mode without what it needs is refused before anything is w
     defer t.allocator.free(out_path);
     var opts = tinyOptions(model, out_path, false);
     opts.trunk = .stored;
-    try t.expectError(error.TrunkFromMissing, run(t.allocator, io, mlx.gpuStream(), opts, null, null));
+    try t.expectError(error.TrunkFromMissing, run(t.allocator, io, opts, null, null));
     opts.trunk = .rtn;
     opts.trunk_from = model;
-    try t.expectError(error.TrunkModeConflict, run(t.allocator, io, mlx.gpuStream(), opts, null, null));
+    try t.expectError(error.TrunkModeConflict, run(t.allocator, io, opts, null, null));
     opts.trunk = .gptq;
     opts.trunk_from = null;
-    try t.expectError(error.TrunkNeedsCalibration, run(t.allocator, io, mlx.gpuStream(), opts, null, null));
+    try t.expectError(error.TrunkNeedsCalibration, run(t.allocator, io, opts, null, null));
     opts.trunk = .rtn;
     opts.target_in_run = true;
-    try t.expectError(error.TargetNeedsCalibration, run(t.allocator, io, mlx.gpuStream(), opts, null, null));
+    try t.expectError(error.TargetNeedsCalibration, run(t.allocator, io, opts, null, null));
     var fake = Fake{};
     defer fake.deinit();
     opts.target_boundaries = model;
-    try t.expectError(error.TargetConflict, run(t.allocator, io, mlx.gpuStream(), opts, fake.calibrator(), null));
+    try t.expectError(error.TargetConflict, run(t.allocator, io, opts, fake.calibrator(), null));
     try t.expectError(error.FileNotFound, work.dir.access(io, "pack", .{}));
 }
 
@@ -1461,7 +1459,7 @@ test "driver: a finished layer shard over 1 GiB counts as complete on resume" {
 }
 
 test "driver: a resume into a finished pack stops, whether or not its progress file or capture is left" {
-    try mlx.requireGpu();
+    try metal_ctx.requireGpu();
     const t = std.testing;
     const io = t.io;
     var work = t.tmpDir(.{});
@@ -1474,16 +1472,16 @@ test "driver: a resume into a finished pack stops, whether or not its progress f
     defer t.allocator.free(model);
     const out_path = try tmpPath(t.allocator, &work, "pack");
     defer t.allocator.free(out_path);
-    _ = try run(t.allocator, io, mlx.gpuStream(), tinyOptions(model, out_path, false), null, null);
+    _ = try run(t.allocator, io, tinyOptions(model, out_path, false), null, null);
 
     var pack_dir = try work.dir.openDir(io, "pack", .{ .iterate = true });
     defer pack_dir.close(io);
     const layer_before = try pack_dir.readFileAlloc(io, "layer-0.safetensors", t.allocator, .limited(1 << 24));
     defer t.allocator.free(layer_before);
 
-    try t.expectError(error.ResumePackComplete, run(t.allocator, io, mlx.gpuStream(), tinyOptions(model, out_path, true), null, null));
+    try t.expectError(error.ResumePackComplete, run(t.allocator, io, tinyOptions(model, out_path, true), null, null));
     try pack_dir.writeFile(io, .{ .sub_path = progress_name, .data = "{\"policy\":\"x\"}" });
-    try t.expectError(error.ResumePackComplete, run(t.allocator, io, mlx.gpuStream(), tinyOptions(model, out_path, true), null, null));
+    try t.expectError(error.ResumePackComplete, run(t.allocator, io, tinyOptions(model, out_path, true), null, null));
 
     const layer_after = try pack_dir.readFileAlloc(io, "layer-0.safetensors", t.allocator, .limited(1 << 24));
     defer t.allocator.free(layer_after);
@@ -1518,13 +1516,13 @@ test "driver: a gptq resume that finds the last layer finished but no head redoe
     defer stopped.deinit();
     var opts = tinyOptions(model, out_path, false);
     opts.trunk = .gptq;
-    try t.expectError(error.TrunkHeadMissing, run(t.allocator, io, mlx.gpuStream(), opts, stopped.calibrator(), null));
+    try t.expectError(error.TrunkHeadMissing, run(t.allocator, io, opts, stopped.calibrator(), null));
     try t.expectEqualSlices(u32, &.{ 0, 1 }, stopped.begun.items);
 
     var resumed = Fake{ .write_trunk = true, .write_head = true };
     defer resumed.deinit();
     opts.resuming = true;
-    const summary = try run(t.allocator, io, mlx.gpuStream(), opts, resumed.calibrator(), null);
+    const summary = try run(t.allocator, io, opts, resumed.calibrator(), null);
     try t.expectEqualSlices(u32, &.{1}, resumed.begun.items);
     try t.expectEqual(@as(usize, 1), summary.layers_reused);
     try t.expectEqual(@as(usize, 1), summary.layers_written);
@@ -1543,7 +1541,7 @@ test "driver: a gptq run does not take the trunk-from pack's re-rounded head as 
     defer t.allocator.free(model);
     const served_path = try tmpPath(t.allocator, &work, "served");
     defer t.allocator.free(served_path);
-    _ = try run(t.allocator, io, mlx.gpuStream(), tinyOptions(model, served_path, false), null, null);
+    _ = try run(t.allocator, io, tinyOptions(model, served_path, false), null, null);
     var served = try work.dir.openDir(io, "served", .{});
     defer served.close(io);
     var head = pack.ShardBuilder.init(t.allocator);
@@ -1558,7 +1556,7 @@ test "driver: a gptq run does not take the trunk-from pack's re-rounded head as 
     var opts = tinyOptions(model, out_path, false);
     opts.trunk = .gptq;
     opts.trunk_from = served_path;
-    try t.expectError(error.TrunkHeadMissing, run(t.allocator, io, mlx.gpuStream(), opts, fake.calibrator(), null));
+    try t.expectError(error.TrunkHeadMissing, run(t.allocator, io, opts, fake.calibrator(), null));
 }
 
 test "driver: --trunk-from a rate-grouped pack is refused before anything is written" {
@@ -1570,7 +1568,7 @@ test "driver: --trunk-from a rate-grouped pack is refused before anything is wri
     defer t.allocator.free(model);
     const served_path = try tmpPath(t.allocator, &work, "served");
     defer t.allocator.free(served_path);
-    _ = try run(t.allocator, io, mlx.gpuStream(), tinyOptions(model, served_path, false), null, null);
+    _ = try run(t.allocator, io, tinyOptions(model, served_path, false), null, null);
 
     var plan = try rate_plan.parse(t.allocator,
         \\{"format":"exls-rate-plan-1","experts":2,"layers":{"0":{"gate_up":[2,3],"down":[2,2]}}}
@@ -1582,14 +1580,14 @@ test "driver: --trunk-from a rate-grouped pack is refused before anything is wri
     opts.plan = &plan;
     opts.trunk_from = served_path;
     opts.trunk = .stored;
-    _ = try run(t.allocator, io, mlx.gpuStream(), opts, null, null);
+    _ = try run(t.allocator, io, opts, null, null);
 
     const out_path = try tmpPath(t.allocator, &work, "pack");
     defer t.allocator.free(out_path);
     var again = tinyOptions(model, out_path, false);
     again.trunk_from = grouped_path;
     again.trunk = .stored;
-    try t.expectError(error.TrunkFromRateGrouped, run(t.allocator, io, mlx.gpuStream(), again, null, null));
+    try t.expectError(error.TrunkFromRateGrouped, run(t.allocator, io, again, null, null));
     try expectNothingWritten(&work);
 }
 
@@ -1605,7 +1603,7 @@ test "driver: a rate the GPU search cannot run is refused before anything is wri
     for ([_]u32{ 16, 22, 33 }) |n| {
         var opts = tinyOptions(model, out_path, false);
         opts.rate = .{ .n = n };
-        try t.expectError(error.RateUnsupported, run(t.allocator, io, mlx.gpuStream(), opts, null, null));
+        try t.expectError(error.RateUnsupported, run(t.allocator, io, opts, null, null));
         try expectNothingWritten(&work);
     }
 }
@@ -1625,7 +1623,7 @@ test "driver: a GPTQ trunk at a width it cannot pack is refused before anything 
         var opts = tinyOptions(model, out_path, false);
         opts.trunk = .gptq;
         opts.trunk_bits = bits;
-        try t.expectError(error.TrunkBitsUnsupported, run(t.allocator, io, mlx.gpuStream(), opts, fake.calibrator(), null));
+        try t.expectError(error.TrunkBitsUnsupported, run(t.allocator, io, opts, fake.calibrator(), null));
         try expectNothingWritten(&work);
     }
 
@@ -1633,11 +1631,11 @@ test "driver: a GPTQ trunk at a width it cannot pack is refused before anything 
     defer t.allocator.free(served_path);
     var narrow = tinyOptions(model, served_path, false);
     narrow.trunk_bits = 3;
-    _ = try run(t.allocator, io, mlx.gpuStream(), narrow, null, null);
+    _ = try run(t.allocator, io, narrow, null, null);
     var from = tinyOptions(model, out_path, false);
     from.trunk = .gptq;
     from.trunk_from = served_path;
-    try t.expectError(error.TrunkBitsUnsupported, run(t.allocator, io, mlx.gpuStream(), from, fake.calibrator(), null));
+    try t.expectError(error.TrunkBitsUnsupported, run(t.allocator, io, from, fake.calibrator(), null));
     try expectNothingWritten(&work);
 
     var base_name = "language_model.model.layers.0.self_attn.q_proj".*;
@@ -1655,17 +1653,17 @@ test "driver: --trunk-bits and --trunk-group beside --trunk-from are refused, no
     defer t.allocator.free(model);
     const served_path = try tmpPath(t.allocator, &work, "served");
     defer t.allocator.free(served_path);
-    _ = try run(t.allocator, io, mlx.gpuStream(), tinyOptions(model, served_path, false), null, null);
+    _ = try run(t.allocator, io, tinyOptions(model, served_path, false), null, null);
     const out_path = try tmpPath(t.allocator, &work, "pack");
     defer t.allocator.free(out_path);
     var opts = tinyOptions(model, out_path, false);
     opts.trunk_from = served_path;
     opts.trunk = .stored;
     opts.trunk_bits = 4;
-    try t.expectError(error.TrunkWidthConflict, run(t.allocator, io, mlx.gpuStream(), opts, null, null));
+    try t.expectError(error.TrunkWidthConflict, run(t.allocator, io, opts, null, null));
     opts.trunk_bits = null;
     opts.trunk_group = 128;
-    try t.expectError(error.TrunkWidthConflict, run(t.allocator, io, mlx.gpuStream(), opts, null, null));
+    try t.expectError(error.TrunkWidthConflict, run(t.allocator, io, opts, null, null));
     try expectNothingWritten(&work);
 }
 
@@ -1684,14 +1682,14 @@ test "driver: a missing Fisher or stored-boundary file is named before anything 
 
     var opts = tinyOptions(model, out_path, false);
     opts.fisher_dir = inputs;
-    try t.expectError(error.FisherFileMissing, run(t.allocator, io, mlx.gpuStream(), opts, null, null));
+    try t.expectError(error.FisherFileMissing, run(t.allocator, io, opts, null, null));
     try expectNothingWritten(&work);
     opts.fisher_dir = null;
     opts.target_boundaries = inputs;
-    try t.expectError(error.TargetBoundaryMissing, run(t.allocator, io, mlx.gpuStream(), opts, null, null));
+    try t.expectError(error.TargetBoundaryMissing, run(t.allocator, io, opts, null, null));
     try expectNothingWritten(&work);
 
-    _ = try run(t.allocator, io, mlx.gpuStream(), tinyOptions(model, out_path, false), null, null);
+    _ = try run(t.allocator, io, tinyOptions(model, out_path, false), null, null);
     var pack_dir = try work.dir.openDir(io, "pack", .{ .iterate = true });
     defer pack_dir.close(io);
     var src_dir = try work.dir.openDir(io, "src", .{ .iterate = true });
@@ -1711,7 +1709,7 @@ test "driver: a missing Fisher or stored-boundary file is named before anything 
     const target_key = try policyKey(t.allocator, resume_opts, arch.defaultTrunkBits(), arch.defaultTrunkGroup());
     defer t.allocator.free(target_key);
     try writeProgress(t.allocator, io, pack_dir, .{ .policy = target_key, .trunk_done = true, .ngram_done = true });
-    try t.expectError(error.TargetBoundaryMissing, run(t.allocator, io, mlx.gpuStream(), resume_opts, not_ready.calibrator(), null));
+    try t.expectError(error.TargetBoundaryMissing, run(t.allocator, io, resume_opts, not_ready.calibrator(), null));
     _ = try pack_dir.statFile(io, "layer-0.safetensors", .{});
     var fisher_opts = resume_opts;
     fisher_opts.target_boundaries = null;
@@ -1719,7 +1717,7 @@ test "driver: a missing Fisher or stored-boundary file is named before anything 
     const fisher_key = try policyKey(t.allocator, fisher_opts, arch.defaultTrunkBits(), arch.defaultTrunkGroup());
     defer t.allocator.free(fisher_key);
     try writeProgress(t.allocator, io, pack_dir, .{ .policy = fisher_key, .trunk_done = true, .ngram_done = true });
-    try t.expectError(error.FisherFileMissing, run(t.allocator, io, mlx.gpuStream(), fisher_opts, not_ready.calibrator(), null));
+    try t.expectError(error.FisherFileMissing, run(t.allocator, io, fisher_opts, not_ready.calibrator(), null));
     _ = try pack_dir.statFile(io, "layer-0.safetensors", .{});
 
     try pack_dir.deleteFile(io, "layer-1.safetensors");
@@ -1739,7 +1737,7 @@ test "driver: config.json's expert_quant carries every provenance key a shard do
     defer t.allocator.free(out_path);
     var opts = tinyOptions(model, out_path, false);
     opts.pin_pass = 96;
-    _ = try run(t.allocator, io, mlx.gpuStream(), opts, null, null);
+    _ = try run(t.allocator, io, opts, null, null);
     var pack_dir = try work.dir.openDir(io, "pack", .{});
     defer pack_dir.close(io);
     var layer = try readShard(t.allocator, io, pack_dir, "layer-0.safetensors");
@@ -1779,7 +1777,7 @@ test "driver: a PAIR1 pack stamps pair1-w16-v1, and the engine's served MoE deco
     const dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = api.codebook_tables.indexOf("pair1-w16-v1") };
     opts.dec = dec;
     opts.pin_pass = encode.default_pin_pass;
-    _ = try run(t.allocator, io, mlx.gpuStream(), opts, null, null);
+    _ = try run(t.allocator, io, opts, null, null);
 
     var pack_dir = try work.dir.openDir(io, "pack", .{});
     defer pack_dir.close(io);
@@ -1808,6 +1806,7 @@ test "driver: a PAIR1 pack stamps pair1-w16-v1, and the engine's served MoE deco
     try t.expectEqualStrings("pair1", shard_file.metadata.get("codebook").?);
     try t.expectEqualStrings("16", shard_file.metadata.get("window").?);
 
+    const mlx = @import("mlx_host").mlx;
     const s = mlx.gpuStream();
     const dim = 128;
     const rate = format.Rate{ .n = 32 };
