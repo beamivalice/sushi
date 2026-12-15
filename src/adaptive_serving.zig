@@ -80,7 +80,12 @@ pub const Runtime = struct {
             return;
         };
         const n = arch.parkAll(entry, self.scheduler.allocator, io, &self.parked_exports, .{ .ctx = self, .acquire = reservePark, .relinquish = relinquish });
-        if (n == 0) self.parked_exports.clear(io) else @import("log.zig").info("[cache-transfer] parked {d} unloaded session(s) on SSD\n", .{n});
+        if (n == 0) {
+            self.parked_exports.clear(io);
+        } else {
+            self.parked_exports.publish(io);
+            @import("log.zig").info("[cache-transfer] parked {d} unloaded session(s) on SSD\n", .{n});
+        }
     }
 
     fn shutdown(ctx: *anyopaque) void {
@@ -526,6 +531,8 @@ test "evicted default model parks and keeps serving SSD exports across sidecar l
     std.crypto.hash.sha2.Sha256.hash("sid-after-unload", &tag, .{});
     const ids_in = [_]u32{ 10, 20, 30 };
     try rt.parked_exports.put(t.io, tag, .{ .identity = base_id, .ids = @constCast(&ids_in), .payload = @constCast("parked-kv"), .import_peak = 4096 });
+    try t.expectError(error.IdentityPending, exportIdentity(&rt));
+    rt.parked_exports.publish(t.io);
 
     sch.registry.mutex.lockUncancelable(t.io);
     sch.registry.finalizeEvictionLocked(model_a);

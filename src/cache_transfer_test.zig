@@ -1004,7 +1004,13 @@ test "ParkedExportStore serves HTTP export and RDMA offer while unloaded, fails 
     defer store.deinit(t.io);
     try t.expectError(error.BadRequest, store.beginPark(t.io, "relative/path", "default-model", identity));
     try store.beginPark(t.io, root, "default-model", identity);
+    try t.expect(store.exportIdentity(t.io) == null);
+    const ids2 = [_]u32{ 7, 8 };
+    const payload2 = "second-parked-session";
     try store.put(t.io, hash(session), .{ .identity = sess_id, .ids = @constCast(&ids), .payload = @constCast(payload), .import_peak = 4096 });
+    try t.expect(store.exportIdentity(t.io) == null);
+    try store.put(t.io, hash("session-99"), .{ .identity = identity, .ids = @constCast(&ids2), .payload = @constCast(payload2), .import_peak = 8192 });
+    store.publish(t.io);
 
     var src_cache: Cache = .{ .readiness_error = error.IdentityPending, .parked = &store };
     var src_svc = src_cache.service();
@@ -1014,9 +1020,17 @@ test "ParkedExportStore serves HTTP export and RDMA offer while unloaded, fails 
     defer exp.deinit(a);
     try t.expectEqual(@as(u16, 200), exp.status);
     try t.expectEqual(@as(usize, ids.len), exp.token_count);
+    try t.expectEqual(@as(?u64, 4096), exp.import_peak);
     const decoded = try transfer.decode(exp.body, sess_id);
     try t.expectEqualSlices(u8, token_bytes, decoded.token_bytes);
     try t.expectEqualSlices(u8, payload, decoded.payload);
+
+    const exp2 = try src_svc.handleHttpExport(a, .{ .authorization = bearer, .body = "{\"session_key\":\"session-99\",\"deadline_ms\":5000}" });
+    defer exp2.deinit(a);
+    try t.expectEqual(@as(u16, 200), exp2.status);
+    try t.expectEqual(@as(?u64, 8192), exp2.import_peak);
+    const decoded2 = try transfer.decode(exp2.body, identity);
+    try t.expectEqualStrings(payload2, decoded2.payload);
 
     const miss = try src_svc.handleHttpExport(a, .{ .authorization = bearer, .body = "{\"session_key\":\"missing\",\"deadline_ms\":5000}" });
     defer miss.deinit(a);
@@ -1042,12 +1056,17 @@ test "ParkedExportStore serves HTTP export and RDMA offer while unloaded, fails 
     try t.expectEqual(@as(u16, 200), offer_reply.status);
     const parsed_offer = try readReply(Offer, offer_reply);
     defer parsed_offer.deinit();
+    try t.expectEqual(@as(u64, 4096), parsed_offer.value.import_peak);
     try connectOffer(&sender, &src_svc, &receiver, &dst_svc, parsed_offer.value);
     const pull_reply = try pullOffer(&receiver, &dst_svc, parsed_offer.value);
     defer pull_reply.deinit(a);
     try t.expectEqual(@as(u16, 200), pull_reply.status);
     try t.expectEqual(@as(usize, 1), dst_cache.imported);
     try releaseOffer(&sender, &src_svc, parsed_offer.value);
+
+    const reset_reply = try api(&sender, &src_svc, "POST", "/v1/cache/rdma/accept", .{ .peer_id = "peer-1", .rdma_dev = "rdma_en3", .reset = true });
+    defer reset_reply.deinit(a);
+    try t.expectEqual(@as(u16, 200), reset_reply.status);
 
     const accept_reply = try api(&sender, &src_svc, "POST", "/v1/cache/rdma/accept", .{
         .peer_id = "source",
@@ -1058,6 +1077,10 @@ test "ParkedExportStore serves HTTP export and RDMA offer while unloaded, fails 
     });
     defer accept_reply.deinit(a);
     try t.expectEqual(@as(u16, 409), accept_reply.status);
+
+    const pull_unloaded = try pullOffer(&sender, &src_svc, parsed_offer.value);
+    defer pull_unloaded.deinit(a);
+    try t.expectEqual(@as(u16, 409), pull_unloaded.status);
 
     var it = tmp.dir.iterate();
     try t.expect((try it.next(t.io)) == null);

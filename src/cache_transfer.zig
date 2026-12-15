@@ -185,6 +185,7 @@ pub const ParkedExportStore = struct {
     model_id: ?[]u8 = null,
     identity: ?Identity = null,
     fd: ?std.c.fd_t = null,
+    published: bool = false,
     entries: std.AutoHashMapUnmanaged([32]u8, Entry) = .empty,
     total_bytes: u64 = 0,
 
@@ -207,9 +208,16 @@ pub const ParkedExportStore = struct {
         if (self.model_id) |m| if (std.mem.eql(u8, m, model_id)) self.clearLocked();
     }
 
+    pub fn publish(self: *ParkedExportStore, io: std.Io) void {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        if (self.fd != null and self.entries.count() > 0) self.published = true;
+    }
+
     fn clearLocked(self: *ParkedExportStore) void {
         if (self.fd) |fd| _ = std.c.close(fd);
         self.fd = null;
+        self.published = false;
         if (self.model_id) |m| self.allocator.free(m);
         self.model_id = null;
         self.entries.clearRetainingCapacity();
@@ -266,13 +274,14 @@ pub const ParkedExportStore = struct {
     pub fn exportIdentity(self: *ParkedExportStore, io: std.Io) ?Identity {
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
-        return if (self.entries.count() > 0) self.identity else null;
+        return if (self.published and self.entries.count() > 0) self.identity else null;
     }
 
     pub fn load(self: *ParkedExportStore, io: std.Io, a: Allocator, session_key: []const u8, budget: Budget) !Snapshot {
         const opened = blk: {
             self.mu.lockUncancelable(io);
             defer self.mu.unlock(io);
+            if (!self.published) return error.IdentityPending;
             const fd = self.fd orelse return error.IdentityPending;
             const entry = self.entries.get(digest(session_key)) orelse
                 return if (self.entries.count() == 0) error.IdentityPending else error.NotFound;
