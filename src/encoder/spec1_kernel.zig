@@ -1215,6 +1215,443 @@ pub fn scaleScoreSource(allocator: std.mem.Allocator, rate: format.Rate, window:
     return out.toOwnedSliceSentinel(allocator, 0);
 }
 
+// ============================================================================
+// Lever 2: 1D Sorted Pull (`sg_pull_soa`) + FP-WAVA + scale256 (K = 5..8)
+// ============================================================================
+
+/// Whether `rate` and `dec` are eligible for Lever 2 1D Sorted Pull (`K >= 5`, `n = 80..128`, `w15`/`w16`).
+pub fn pullEligible(rate: format.Rate, dec: format.Decode) bool {
+    if (!wavaEligible(rate, dec)) return false;
+    if (dec.window != .w15 and dec.window != .w16) return false;
+    if (rate.n < 80 or rate.n > 128) return false;
+    const ks = ksteps(rate);
+    const k_min: u32 = std.mem.min(u8, &ks);
+    const k_max: u32 = std.mem.max(u8, &ks);
+    return k_min >= 5 and k_max <= 8;
+}
+
+pub fn pullSm(rate: format.Rate, window: format.Window) u32 {
+    const ks = ksteps(rate);
+    const k_min: u32 = std.mem.min(u8, &ks);
+    return @as(u32, 1) << @intCast(window.bits() - k_min);
+}
+
+/// 1 simdgroup (32 threads) per tile, 0 `threadgroup_barrier`s: 4 tiles/TG for `sm <= 1024` (<= 16 KiB),
+/// 2 tiles/TG for `sm == 2048` (16 KiB, 2 TGs/core).
+pub fn pullTilesPerTg(rate: format.Rate, window: format.Window) u32 {
+    return if (pullSm(rate, window) >= 2048) 2 else 4;
+}
+
+pub fn pullThreads(rate: format.Rate, window: format.Window) u32 {
+    return pullTilesPerTg(rate, window) * 32;
+}
+
+/// Number of closest sorted incoming edges scanned per state `e` at branch width `kn` (`5..8`).
+pub fn pullWindowM(kn: u32) u32 {
+    _ = kn;
+    return 8;
+}
+
+/// Number of closest sorted incoming edges scanned during fast zero-traceback `scale256`.
+pub const pull_scale_m: u32 = 8;
+
+const SortedEdge = struct { w: f32, h16: u16, a: u8 };
+
+fn sortedEdgeLt(_: void, x: SortedEdge, y: SortedEdge) bool {
+    return x.w < y.w or (x.w == y.w and x.a < y.a);
+}
+
+/// Builds the coalesced SOA `[kk][edges]` u32 1D-sorted incoming-edge table(s) for `(hm, window, k_min, has_k_max)`.
+/// Each entry packs `(uint(a) << 16) | uint(f16_bits(w))` sorted in ascending order of scalar weight `w`
+/// per outgoing state `e in [0, 2^(w - kn))`.
+/// Size: `128 KiB` (`w15`) or `256 KiB` (`w16`) for integer rates; `2x` when `has_k_max` is true (mixed rates).
+pub fn buildPullTables(allocator: std.mem.Allocator, hm: format.HashMask, window: format.Window, k_min: u5, has_k_max: bool) ![]u32 {
+    const w: u5 = @intCast(window.bits());
+    const table_elems: usize = @as(usize, 1) << w;
+    const total_elems: usize = if (has_k_max) 2 * table_elems else table_elems;
+    const out = try allocator.alloc(u32, total_elems);
+    errdefer allocator.free(out);
+
+    const fillOne = struct {
+        fn build(dst: []u32, hm_v: format.HashMask, w_bits: u5, kn: u5) void {
+            const sb: u5 = w_bits - kn;
+            const edges: usize = @as(usize, 1) << sb;
+            const kk: usize = @as(usize, 1) << kn;
+            var tmp: [256]SortedEdge = undefined;
+            for (0..edges) |e| {
+                for (0..kk) |a| {
+                    const cw: u16 = @intCast((a << sb) | e);
+                    const h16 = format.decodeHashMask(cw, hm_v);
+                    tmp[a] = .{ .w = format.f16BitsToF32(h16), .h16 = h16, .a = @intCast(a) };
+                }
+                std.mem.sortUnstable(SortedEdge, tmp[0..kk], {}, sortedEdgeLt);
+                for (0..kk) |r| {
+                    dst[r * edges + e] = (@as(u32, tmp[r].a) << 16) | @as(u32, tmp[r].h16);
+                }
+            }
+        }
+    };
+
+    fillOne.build(out[0..table_elems], hm, w, k_min);
+    if (has_k_max) fillOne.build(out[table_elems..], hm, w, k_min + 1);
+    return out;
+}
+
+pub fn pullHeader(allocator: std.mem.Allocator, rate: format.Rate) ![:0]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    const ks = ksteps(rate);
+    try out.appendSlice(allocator,
+        \\static inline float spec1_dec_hm(uint p, uint mask, float scale) {
+        \\    const half2 h = as_type<half2>(p & mask);
+        \\    return float(h.x + h.y) * scale;
+        \\}
+        \\
+    );
+    try out.print(allocator, "constant uchar KST[8] = {{{d}, {d}, {d}, {d}, {d}, {d}, {d}, {d}}};\n", .{
+        ks[0], ks[1], ks[2], ks[3], ks[4], ks[5], ks[6], ks[7],
+    });
+    return out.toOwnedSliceSentinel(allocator, 0);
+}
+
+fn emitPullBranchSearch(
+    out: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    w: u32,
+    kn: u32,
+    tab_expr: []const u8,
+    m_keep: u32,
+    write_back: bool,
+) !void {
+    const sb: u32 = w - kn;
+    const edges: u32 = @as(u32, 1) << @intCast(sb);
+    const kk: u32 = @as(u32, 1) << @intCast(kn);
+    const half_m: u32 = m_keep / 2;
+    const max_start: u32 = kk - m_keep;
+
+    try out.print(allocator,
+        \\            const device uint* tab = {s};
+        \\            for (uint e = lane; e < {d}u; e += 32u) {{
+        \\                uint lo = 0u;
+        \\                #pragma clang loop unroll(full)
+        \\                for (uint sb_step = {d}u; sb_step > 0u; sb_step >>= 1u) {{
+        \\                    const uint probe = lo + sb_step;
+        \\                    const float wv = float(as_type<half>(ushort(tab[(probe - 1u) * {d}u + e])));
+        \\                    lo = (wv < t_bs) ? probe : lo;
+        \\                }}
+        \\                const uint start = min(lo > {d}u ? (lo - {d}u) : 0u, {d}u);
+        \\                float best = INF;
+        \\
+    , .{ tab_expr, edges, kk / 2, edges, half_m, half_m, max_start });
+    if (write_back) try out.appendSlice(allocator, "                uchar bf = 0u;\n");
+    try out.print(allocator,
+        \\                #pragma clang loop unroll(full)
+        \\                for (uint i = 0u; i < {d}u; i++) {{
+        \\                    const uint entry = tab[(start + i) * {d}u + e];
+        \\                    const float wv = float(as_type<half>(ushort(entry)));
+        \\                    const uint a = entry >> 16u;
+        \\                    const float pv = (step == 0u) ? 0.0f : float(c_prev[((a << {d}u) | e) >> kc]);
+        \\                    const float d = wv - t;
+        \\                    const float err = fma(d, d, pv);
+        \\
+    , .{ m_keep, edges, sb });
+    if (write_back) {
+        try out.appendSlice(allocator,
+            \\                    if (err < best) { best = err; bf = uchar(a); }
+            \\                }
+            \\                c_curr[e] = half(min(best, INF));
+            \\                if (keep) back[ulong(ri) * SM + e] = bf;
+            \\            }
+            \\
+        );
+    } else {
+        try out.appendSlice(allocator,
+            \\                    if (err < best) best = err;
+            \\                }
+            \\                c_curr[e] = half(min(best, INF));
+            \\            }
+            \\
+        );
+    }
+}
+
+/// 1-simdgroup/tile (ZERO `threadgroup_barrier`, ZERO `atomic_min`, ZERO dead states)
+/// 1D Sorted Pull SOA + `FP-WAVA` kernel body for `SPEC1` `K = 5..8` (`n = 80..128`, `w15`/`w16`).
+pub fn pullWavaSource(allocator: std.mem.Allocator, rate: format.Rate, window: format.Window, hm: format.HashMask, warm_steps: u32) ![:0]u8 {
+    if (warm_steps == 0 or warm_steps > 128 or warm_steps % 8 != 0) return error.RateUnsupported;
+    const w: u32 = window.bits();
+    const ks = ksteps(rate);
+    const k_min: u32 = std.mem.min(u8, &ks);
+    const k_max: u32 = std.mem.max(u8, &ks);
+    const has_k_max = k_max > k_min;
+    const sm: u32 = @as(u32, 1) << @intCast(w - k_min);
+    const cost_stride: u32 = @max(sm, 512);
+    const tiles_tg: u32 = pullTilesPerTg(rate, window);
+    const s0_len: u32 = @as(u32, 1) << @intCast(w - ks[0]);
+    const roll: u32 = (256 - warm_steps) & 255;
+    const table_elems: u64 = @as(u64, 1) << @intCast(w);
+
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    try out.print(allocator,
+        \\    constexpr uint SM = {d}u;
+        \\    constexpr uint CSTRIDE = {d}u;
+        \\    constexpr float INF = 65504.0f;
+        \\    const uint tid = thread_position_in_threadgroup.x;
+        \\    const uint j = tid >> 5u;
+        \\    const uint lane = tid & 31u;
+        \\    const uint tile = threadgroup_position_in_grid.x * {d}u + j;
+        \\    const device float* in_t = tiles + ulong(tile) * 256u;
+        \\    const device uint* pull_tab = dq_tab;
+        \\    device uchar* back = (device uchar*)temp_edges + ulong(tile) * 256u * SM;
+        \\    threadgroup half tg_costs[{d}u];
+        \\    threadgroup half* my_costs = tg_costs + j * (2u * CSTRIDE);
+        \\    bool tile_dead = false;
+        \\    uint curr = 0u;
+        \\    for (uint step = 0u; step < {d}u; step++) {{
+        \\        if (step == {d}u || (step > {d}u && ((step - {d}u) & 63u) == 0u)) {{
+        \\            threadgroup half* c_rec = my_costs + curr * CSTRIDE;
+        \\            float lmin = INF;
+        \\            for (uint e = lane; e < {d}u; e += 32u) lmin = fmin(lmin, float(c_rec[e]));
+        \\            const float mc = simd_min(lmin);
+        \\            if (mc >= INF) tile_dead = true;
+        \\            const float sub = (mc < INF) ? mc : 0.0f;
+        \\            for (uint e = lane; e < {d}u; e += 32u) {{
+        \\                const float fv = float(c_rec[e]);
+        \\                c_rec[e] = half(fv >= INF ? INF : (fv - sub));
+        \\            }}
+        \\            simdgroup_barrier(mem_flags::mem_threadgroup);
+        \\        }}
+        \\        const uint ri = (step + {d}u) & 255u;
+        \\        const uint prev_buf = curr;
+        \\        curr = 1u - curr;
+        \\        const uint kc = uint(KST[ri & 7u]);
+        \\        const uint kn = uint(KST[(ri + 1u) & 7u]);
+        \\        (void)kn;
+        \\        const float t = in_t[ri];
+        \\        if (isnan(t) || isinf(t) || fabs(t) > 20.0f) tile_dead = true;
+        \\        const float t_bs = isnan(t) ? 0.0f : t;
+        \\        const bool keep = (step >= {d}u);
+        \\        threadgroup half* c_prev = my_costs + prev_buf * CSTRIDE;
+        \\        threadgroup half* c_curr = my_costs + curr * CSTRIDE;
+        \\
+    , .{ sm, cost_stride, tiles_tg, tiles_tg * 2 * cost_stride, warm_steps + 256, warm_steps, warm_steps, warm_steps, s0_len, s0_len, roll, warm_steps });
+
+    if (!has_k_max) {
+        try emitPullBranchSearch(&out, allocator, w, k_min, "pull_tab", pullWindowM(k_min), true);
+    } else {
+        try out.print(allocator, "        if (kn == {d}u) {{\n", .{k_min});
+        try emitPullBranchSearch(&out, allocator, w, k_min, "pull_tab", pullWindowM(k_min), true);
+        try out.appendSlice(allocator, "        } else {\n");
+        var alt_buf: [64]u8 = undefined;
+        const alt_expr = std.fmt.bufPrint(&alt_buf, "pull_tab + {d}ul", .{table_elems}) catch unreachable;
+        try emitPullBranchSearch(&out, allocator, w, k_max, alt_expr, pullWindowM(k_max), true);
+        try out.appendSlice(allocator, "        }\n");
+    }
+
+    try out.print(allocator,
+        \\        simdgroup_barrier(mem_flags::mem_threadgroup);
+        \\    }}
+        \\    simdgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+        \\    threadgroup half* c_end = my_costs + curr * CSTRIDE;
+        \\    float lb = INF; uint li = 0xFFFFFFFFu;
+        \\    for (uint e = lane; e < {d}u; e += 32u) {{
+        \\        const float v = float(c_end[e]);
+        \\        if (v < lb) {{ lb = v; li = e; }}
+        \\    }}
+        \\    const float sv0 = simd_min(lb);
+        \\    const uint si0 = simd_min(lb == sv0 ? li : 0xFFFFFFFFu);
+        \\    if (sv0 >= INF) tile_dead = true;
+        \\    // Alias sh_cw[256] + sh_saved[256] into dead ping-pong bank (CSTRIDE >= 512), keeping c_end intact.
+        \\    threadgroup ushort* sh_cw = (threadgroup ushort*)(my_costs + (1u - curr) * CSTRIDE);
+        \\    threadgroup ushort* sh_saved = sh_cw + 256u;
+        \\    uint closed_u = 0u;
+        \\    uint o0_out = 0u;
+        \\    if (lane == 0u && !tile_dead) {{
+        \\        uint cur_start = (si0 == 0xFFFFFFFFu) ? 0u : si0;
+        \\        uint o0 = 0u;
+        \\        bool closed = false;
+        \\        for (uint hop = 1u; hop <= 3u; hop++) {{
+        \\            if (float(c_end[cur_start]) >= INF) break;
+        \\            uint edge = cur_start;
+        \\            bool merged = false;
+        \\            for (int ri = 255; ri >= 0; ri--) {{
+        \\                if (hop == 2u && edge == uint(sh_saved[uint(ri)])) {{
+        \\                    merged = true;
+        \\                    break;
+        \\                }}
+        \\                const uint bph = uint(ri) & 7u;
+        \\                const uint kc = uint(KST[bph]);
+        \\                const uint kn = uint(KST[(bph + 1u) & 7u]);
+        \\                const uint sb = {d}u - kn;
+        \\                const uint cw = (uint(back[ulong(ri) * SM + edge]) << sb) | edge;
+        \\                if (hop == 1u) sh_saved[uint(ri)] = ushort(edge);
+        \\                sh_cw[uint(ri)] = ushort(cw);
+        \\                edge = cw >> kc;
+        \\            }}
+        \\            if (hop == 1u) o0 = edge;
+        \\            if (merged || edge == cur_start) {{
+        \\                closed = true;
+        \\                break;
+        \\            }}
+        \\            cur_start = edge;
+        \\        }}
+        \\        closed_u = closed ? 1u : 0u;
+        \\        o0_out = o0;
+        \\    }}
+        \\    const uint ok = simd_broadcast_first(closed_u);
+        \\    if (ok != 0u) {{
+        \\        simdgroup_barrier(mem_flags::mem_threadgroup);
+        \\        for (uint ri = lane; ri < 256u; ri += 32u) {{
+        \\            const uint cw = uint(sh_cw[ri]);
+        \\            indices[tile * 256u + ri] = ushort(cw);
+        \\            q_tiles[tile * 256u + ri] = spec1_dec_hm(cw * 0x{x}u, 0x{x}u, {d}.0f);
+        \\        }}
+        \\    }} else if (lane == 0u) {{
+        \\        const uint idx = atomic_fetch_add_explicit(fail_meta, 1u, memory_order_relaxed);
+        \\        ((device uint*)fail_meta)[1u + idx * 2u] = tile;
+        \\        ((device uint*)fail_meta)[2u + idx * 2u] = tile_dead ? 0u : o0_out;
+        \\    }}
+        \\
+    , .{ s0_len, w, hm.mult, hm.mask, hm.scale });
+    return out.toOwnedSliceSentinel(allocator, 0);
+}
+
+/// Zero-traceback, zero-`temp_edges` 1-SG/tile 1D Sorted Pull `scale256` kernel for `SPEC1` `K = 5..8`.
+pub fn pullScaleSource(allocator: std.mem.Allocator, rate: format.Rate, window: format.Window) ![:0]u8 {
+    const w: u32 = window.bits();
+    const ks = ksteps(rate);
+    const k_min: u32 = std.mem.min(u8, &ks);
+    const k_max: u32 = std.mem.max(u8, &ks);
+    const has_k_max = k_max > k_min;
+    const sm: u32 = @as(u32, 1) << @intCast(w - k_min);
+    const cost_stride: u32 = @max(sm, 512);
+    const tiles_tg: u32 = pullTilesPerTg(rate, window);
+    const s0_len: u32 = @as(u32, 1) << @intCast(w - ks[0]);
+    const table_elems: u64 = @as(u64, 1) << @intCast(w);
+
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    try out.print(allocator,
+        \\    (void)indices; (void)temp_edges;
+        \\    constexpr uint CSTRIDE = {d}u;
+        \\    constexpr float INF = 65504.0f;
+        \\    const uint tid = thread_position_in_threadgroup.x;
+        \\    const uint j = tid >> 5u;
+        \\    const uint lane = tid & 31u;
+        \\    const uint tile = threadgroup_position_in_grid.x * {d}u + j;
+        \\    const device float* in_t = tiles + ulong(tile) * 256u;
+        \\    const device uint* pull_tab = dq_tab;
+        \\    threadgroup half tg_costs[{d}u];
+        \\    threadgroup half* my_costs = tg_costs + j * (2u * CSTRIDE);
+        \\    float shift_acc = 0.0f;
+        \\    uint curr = 0u;
+        \\    for (uint step = 0u; step < 256u; step++) {{
+        \\        if (step > 0u && (step & 31u) == 0u) {{
+        \\            threadgroup half* c_rec = my_costs + curr * CSTRIDE;
+        \\            float lmin = INF;
+        \\            for (uint e = lane; e < {d}u; e += 32u) lmin = fmin(lmin, float(c_rec[e]));
+        \\            const float mc = simd_min(lmin);
+        \\            const float sub = (mc < INF) ? mc : 0.0f;
+        \\            if (lane == 0u) shift_acc += sub;
+        \\            for (uint e = lane; e < {d}u; e += 32u) {{
+        \\                const float fv = float(c_rec[e]);
+        \\                c_rec[e] = half(fv >= INF ? INF : (fv - sub));
+        \\            }}
+        \\            simdgroup_barrier(mem_flags::mem_threadgroup);
+        \\        }}
+        \\        const uint prev_buf = curr;
+        \\        curr = 1u - curr;
+        \\        const uint kc = uint(KST[step & 7u]);
+        \\        const uint kn = uint(KST[(step + 1u) & 7u]);
+        \\        (void)kn;
+        \\        const float t = in_t[step];
+        \\        const float t_bs = isnan(t) ? 0.0f : t;
+        \\        threadgroup half* c_prev = my_costs + prev_buf * CSTRIDE;
+        \\        threadgroup half* c_curr = my_costs + curr * CSTRIDE;
+        \\
+    , .{ cost_stride, tiles_tg, tiles_tg * 2 * cost_stride, s0_len, s0_len });
+
+    if (!has_k_max) {
+        try emitPullBranchSearch(&out, allocator, w, k_min, "pull_tab", pull_scale_m, false);
+    } else {
+        try out.print(allocator, "        if (kn == {d}u) {{\n", .{k_min});
+        try emitPullBranchSearch(&out, allocator, w, k_min, "pull_tab", pull_scale_m, false);
+        try out.appendSlice(allocator, "        } else {\n");
+        var alt_buf: [64]u8 = undefined;
+        const alt_expr = std.fmt.bufPrint(&alt_buf, "pull_tab + {d}ul", .{table_elems}) catch unreachable;
+        try emitPullBranchSearch(&out, allocator, w, k_max, alt_expr, pull_scale_m, false);
+        try out.appendSlice(allocator, "        }\n");
+    }
+
+    try out.print(allocator,
+        \\        simdgroup_barrier(mem_flags::mem_threadgroup);
+        \\    }}
+        \\    threadgroup half* c_end = my_costs + curr * CSTRIDE;
+        \\    float lmin = INF;
+        \\    for (uint e = lane; e < {d}u; e += 32u) lmin = fmin(lmin, float(c_end[e]));
+        \\    const float sv = simd_min(lmin);
+        \\    if (lane == 0u) q_tiles[tile] = shift_acc + sv;
+        \\
+    , .{s0_len});
+    return out.toOwnedSliceSentinel(allocator, 0);
+}
+
+test "spec1_kernel: 1D Sorted Pull table sorting, packing, and TG SRAM invariants hold across K=5..8 w15/w16" {
+    const t = std.testing;
+    const codebook_tables = @import("sushi_exl3").codebook_tables;
+    const decs = [_]format.Decode{
+        .{ .codebook = .spec1, .window = .w15, .table = codebook_tables.indexOf("spec1-w15") },
+        .{ .codebook = .spec1, .window = .w16, .table = codebook_tables.indexOf("spec1-w16") },
+    };
+    for (decs) |dec| {
+        const w: u5 = @intCast(dec.window.bits());
+        try t.expect(!pullEligible(.{ .n = 64 }, dec));
+        try t.expect(!pullEligible(.{ .n = 78 }, dec));
+        for ([_]u32{ 80, 88, 96, 104, 112, 120, 128 }) |n| {
+            const rate = format.Rate{ .n = n };
+            try t.expect(pullEligible(rate, dec));
+            const sm = pullSm(rate, dec.window);
+            const cstride = @max(sm, 512);
+            const tiles = pullTilesPerTg(rate, dec.window);
+            try t.expect(@as(u64, tiles) * 2 * cstride * 2 <= tg_bytes);
+
+            const hm = dec.hashMask(rate).?;
+            const ks = ksteps(rate);
+            const k_min: u5 = @intCast(std.mem.min(u8, &ks));
+            const has_k_max = std.mem.max(u8, &ks) > k_min;
+            const tab = try buildPullTables(t.allocator, hm, dec.window, k_min, has_k_max);
+            defer t.allocator.free(tab);
+
+            // Verify sorted weights and exact codeword bijection for state e=0 and e=edges-1.
+            const sb: u5 = w - k_min;
+            const edges: usize = @as(usize, 1) << sb;
+            const kk: usize = @as(usize, 1) << k_min;
+            for ([_]usize{ 0, edges - 1 }) |e| {
+                var prev_w: f32 = -std.math.inf(f32);
+                var seen: [256]bool = @splat(false);
+                for (0..kk) |r| {
+                    const entry = tab[r * edges + e];
+                    const a: u8 = @intCast(entry >> 16);
+                    const h16: u16 = @truncate(entry);
+                    const cw: u16 = @intCast((@as(usize, a) << sb) | e);
+                    try t.expectEqual(format.decodeHashMask(cw, hm), h16);
+                    const wf = format.f16BitsToF32(h16);
+                    try t.expect(wf >= prev_w);
+                    prev_w = wf;
+                    try t.expect(!seen[a]);
+                    seen[a] = true;
+                }
+            }
+
+            // Verify mem_device fence before lane-0 traceback in generated MSL.
+            const src = try pullWavaSource(t.allocator, rate, dec.window, hm, defaultWarmup(rate));
+            defer t.allocator.free(src);
+            try t.expect(std.mem.indexOf(u8, src, "simdgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device)") != null);
+        }
+    }
+}
+
 test "spec1_kernel: every spec1-w15 and spec1-w16 rate produces a valid plan fitting 32 KiB TG SRAM" {
     const t = std.testing;
     const codebook_tables = @import("sushi_exl3").codebook_tables;
