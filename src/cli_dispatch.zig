@@ -15,7 +15,6 @@ const flag_value = @import("flag_value.zig");
 const arch_flags = @import("arch/flags.zig");
 const bench_mod = @import("bench.zig");
 const memory_bill_mod = @import("memory_bill.zig");
-const encoder_cli = @import("sushi_encoder").cli;
 const launch_mod = @import("launch.zig");
 const log = @import("log.zig");
 const version_mod = @import("version.zig");
@@ -71,16 +70,25 @@ pub fn printGuestManifest(allocator: std.mem.Allocator, io: std.Io, app_version:
     try out_w.interface.flush();
 }
 
+/// Crisp one-line redirect printed when someone runs the removed `sushi convert` command.
+pub const convert_moved_msg = "sushi convert has moved to the standalone `bento` binary — run `bento --help` (e.g. `bento exl3 ...` or `bento stq ...`)";
+
+/// True when the leading subcommand `cmd` never touches MLX/Metal in the `sushi` process
+/// (including removed `convert`, which exits immediately with a pointer to `bento`).
+pub fn firstCommandSkipsGpu(cmd: []const u8) bool {
+    return std.mem.eql(u8, cmd, "pull") or std.mem.eql(u8, cmd, "list") or std.mem.eql(u8, cmd, "launch") or
+        std.mem.eql(u8, cmd, "update") or std.mem.eql(u8, cmd, "repack") or std.mem.eql(u8, cmd, "memory-bill") or
+        std.mem.eql(u8, cmd, "convert") or std.mem.eql(u8, cmd, "mcp") or
+        arch_flags.commandSkipsGpu(cmd);
+}
+
 /// False for the commands and flags that never touch MLX, so they do not wake Metal.
 pub fn commandUsesGpu(proc_args: std.process.Args) bool {
     var it = std.process.Args.Iterator.init(proc_args);
     _ = it.next();
     var first = true;
     while (it.next()) |a| {
-        if (first and (std.mem.eql(u8, a, "pull") or std.mem.eql(u8, a, "list") or std.mem.eql(u8, a, "launch") or
-            std.mem.eql(u8, a, "update") or std.mem.eql(u8, a, "repack") or std.mem.eql(u8, a, "memory-bill") or
-            std.mem.eql(u8, a, "mcp") or
-            arch_flags.commandSkipsGpu(a))) return false;
+        if (first and firstCommandSkipsGpu(a)) return false;
         first = false;
         if (std.mem.eql(u8, a, "--version") or std.mem.eql(u8, a, "--guest-manifest") or
             std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) return false;
@@ -155,6 +163,16 @@ test "cli dispatch: run refuses a flag in the model slot and a second model via 
     try t.expect(runArgsRefusal(&buf, &.{"--hf-cache"}) != null);
     try t.expectEqualStrings("--hf-cache", pullOffender(&.{"--hf-cache"}));
     try t.expectEqualStrings("extra", pullOffender(&.{ "m", "extra" }));
+}
+
+test "cli dispatch: removed convert subcommand skips GPU init and points to bento" {
+    const t = std.testing;
+    try t.expect(firstCommandSkipsGpu("convert"));
+    try t.expect(firstCommandSkipsGpu("pull"));
+    try t.expect(!firstCommandSkipsGpu("serve"));
+    try t.expect(!firstCommandSkipsGpu("run"));
+    try t.expect(!firstCommandSkipsGpu("kld"));
+    try t.expect(std.mem.indexOf(u8, convert_moved_msg, "bento") != null);
 }
 
 /// Handles standalone subcommands (`pull`, `list`, `launch`, `kld`, `convert`, `repack`,
@@ -271,8 +289,8 @@ pub fn dispatchSubcommand(
             },
         }
     } else if (std.mem.eql(u8, cmd, "convert")) {
-        try encoder_cli.cmdConvert(allocator, io, initial_args[2..]);
-        return .done;
+        log.err("{s}\n", .{convert_moved_msg});
+        std.process.exit(1);
     } else if (std.mem.eql(u8, cmd, "repack")) {
         try repack_mod.cmdRepack(allocator, io, initial_args[2..]);
         return .done;

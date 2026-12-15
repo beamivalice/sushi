@@ -10,6 +10,7 @@ cd "$(dirname "$0")/.."
 SRC=${HY4_BF16_TINY_STQ:-${SUSHI_MODELS_DIR:-$HOME/.sushi/models}/tiny-models/hy4-bf16-tiny-stq}
 [ -d "$SRC" ] || { echo "SKIP: no fixture at $SRC"; exit 3; }
 BIN=${SUSHI_BIN:-zig-out/bin/sushi}
+BENTO=${BENTO_BIN:-$(dirname "$BIN")/bento}
 CAPTURE_BIN=${SUSHI_CAPTURE_BIN:-$BIN}
 RUN=$(mktemp -d)
 trap 'rm -rf "$RUN"' EXIT
@@ -22,7 +23,7 @@ done > "$RUN/prompts.jsonl"
 # Run as a user does: MLX_ENABLE_TF32 unset (the capture turns TF32 off itself).
 env -u MLX_ENABLE_TF32 "$CAPTURE_BIN" kld capture --model "$SRC" --prompts "$RUN/prompts.jsonl" --out "$RUN/cap" --tokens 1 \
     --no-template --layer-major > "$RUN/capture.log" 2>&1 || { echo "FAIL: capture"; tail -5 "$RUN/capture.log"; exit 1; }
-"$BIN" convert exl3 --model "$SRC" --capture "$RUN/cap/calib" --out "$RUN/pack" --expert-codebook stq-pair1 --experts-k 4 \
+"$BENTO" exl3 --model "$SRC" --capture "$RUN/cap/calib" --out "$RUN/pack" --expert-codebook stq-pair1 --experts-k 4 \
     > "$RUN/convert.log" 2>&1 || { echo "FAIL: convert"; tail -5 "$RUN/convert.log"; exit 1; }
 
 untapped=$(python3 - "$SRC" <<'PY'

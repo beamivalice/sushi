@@ -996,6 +996,22 @@ fn argMessage(err: ArgError) []const u8 {
     };
 }
 
+pub const BentoAction = union(enum) {
+    print_help,
+    print_version,
+    run_convert: []const []const u8,
+};
+
+/// Normalizes `bento`'s CLI arguments (`argv[1..]`) so BOTH `bento <subcmd> ...` and
+/// `bento convert <subcmd> ...` work identically.
+pub fn normalizeBentoArgs(args: []const []const u8) BentoAction {
+    if (args.len == 0) return .print_help;
+    if (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h")) return .print_help;
+    if (std.mem.eql(u8, args[0], "--version") or std.mem.eql(u8, args[0], "-V")) return .print_version;
+    if (std.mem.eql(u8, args[0], "convert")) return .{ .run_convert = args[1..] };
+    return .{ .run_convert = args };
+}
+
 pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
     var diag = Diag{};
     const opts = parseArgs(args, &diag) catch |err| {
@@ -2066,4 +2082,33 @@ test "convert cli: internal stq fold-dspark parses pack, adapter, loop, base-mod
     // Must stay strictly internal (never exposed in USAGE).
     try t.expect(std.mem.indexOf(u8, USAGE, "fold-dspark") == null);
     try t.expect(std.mem.indexOf(u8, USAGE, "--block-size") == null);
+}
+
+test "bento cli: normalizeBentoArgs accepts direct subcommands, convert prefix, --help, and --version" {
+    const t = std.testing;
+    try t.expect(normalizeBentoArgs(&.{}) == .print_help);
+    try t.expect(normalizeBentoArgs(&.{"--help"}) == .print_help);
+    try t.expect(normalizeBentoArgs(&.{"-h"}) == .print_help);
+    try t.expect(normalizeBentoArgs(&.{"--version"}) == .print_version);
+    try t.expect(normalizeBentoArgs(&.{"-V"}) == .print_version);
+
+    const direct = normalizeBentoArgs(&.{ "exl3", "--model", "/m", "--out", "/o" }).run_convert;
+    try t.expectEqual(@as(usize, 5), direct.len);
+    try t.expectEqualStrings("exl3", direct[0]);
+
+    const direct_stq = normalizeBentoArgs(&.{ "stq", "--in", "/a", "--out", "/b" }).run_convert;
+    try t.expectEqual(@as(usize, 5), direct_stq.len);
+    try t.expectEqualStrings("stq", direct_stq[0]);
+
+    const prefixed = normalizeBentoArgs(&.{ "convert", "exl3", "--model", "/m", "--out", "/o" }).run_convert;
+    try t.expectEqual(@as(usize, 5), prefixed.len);
+    try t.expectEqualStrings("exl3", prefixed[0]);
+
+    const prefixed_help = normalizeBentoArgs(&.{ "convert", "--help" }).run_convert;
+    try t.expectEqual(@as(usize, 1), prefixed_help.len);
+    try t.expectEqualStrings("--help", prefixed_help[0]);
+
+    const bare_convert = normalizeBentoArgs(&.{"convert"}).run_convert;
+    try t.expectEqual(@as(usize, 0), bare_convert.len);
+    try t.expectError(error.MissingSubcommand, parseArgs(bare_convert, null));
 }

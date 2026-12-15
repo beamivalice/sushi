@@ -12,6 +12,7 @@ cd "$(dirname "$0")/.."
 SRC=${STEP5_BF16_TINY_STQ:-${SUSHI_MODELS_DIR:-$HOME/.sushi/models}/tiny-models/step5-bf16-tiny-stq}
 [ -d "$SRC" ] || { echo "SKIP: no fixture at $SRC"; exit 3; }
 BIN=${SUSHI_BIN:-zig-out/bin/sushi}
+BENTO=${BENTO_BIN:-$(dirname "$BIN")/bento}
 RUN=$(mktemp -d)
 trap 'rm -rf "$RUN"' EXIT
 
@@ -66,7 +67,7 @@ for l in range(n_layers):
             assert not p.exists(), f"unexpected {pat} on dense layer {l}"
 PY
 
-encode=("$BIN" convert exl3 --model "$SRC" --capture "$RUN/cap/calib" --out "$RUN/pack" --expert-codebook stq-pair1 \
+encode=("$BENTO" exl3 --model "$SRC" --capture "$RUN/cap/calib" --out "$RUN/pack" --expert-codebook stq-pair1 \
     --experts-k 4 --trunk stq --trunk-k 5)
 step encode "${encode[@]}"
 (cd "$RUN/pack" && shasum -a 256 ./*.json ./*.safetensors) > "$RUN/pack.sha256"

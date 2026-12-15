@@ -74,7 +74,9 @@ pub const excluded_top_files = [_][]const u8{
     "stream_pump.zig",
     "webui.zig",
     "ws.zig",
-    // CLI / Help / Launch / Downloads / Updates / REPL / Tools / Sushibar / Version
+    // CLI / Help / Launch / Downloads / Updates / REPL / Tools / Sushibar / Bento / Version
+    "bento_host.zig",
+    "bento_main.zig",
     "cli.zig",
     "cli_dispatch.zig",
     "cli_error.zig",

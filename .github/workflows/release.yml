@@ -133,6 +133,9 @@ jobs:
         run: |
           ./zig-out/bin/sushi --version
           ./zig-out/bin/sushi --help > /dev/null
+          ./zig-out/bin/bento --version
+          ./zig-out/bin/bento --help > /dev/null
+          ./zig-out/bin/bento convert --help > /dev/null
 
       # Static guard: the staged metallib contains the *_nax kernels, minos
       # >= 26.2, and the built binary links no leftover brew mlx/mlx-c. A
@@ -148,7 +151,7 @@ jobs:
           STAGING="sushi-macos-arm64"
           mkdir -p "$STAGING/lib"
 
-          cp zig-out/bin/sushi zig-out/bin/sushibar "$STAGING/"
+          cp zig-out/bin/sushi zig-out/bin/sushibar zig-out/bin/bento "$STAGING/"
 
           # License + third-party attributions. The tarball links Apache-2.0
           # code (MTPLX/dflash/oMLX kernels, a port of jinja.cpp) whose section 4 wants
@@ -216,17 +219,22 @@ jobs:
           done
           codesign --force "${RUNTIME_FLAG[@]}" --sign "$SIGNING_IDENTITY" "$STAGING/sushi"
           codesign --force "${RUNTIME_FLAG[@]}" --sign "$SIGNING_IDENTITY" "$STAGING/sushibar"
+          codesign --force "${RUNTIME_FLAG[@]}" --sign "$SIGNING_IDENTITY" "$STAGING/bento"
 
           for lib in "$STAGING/lib/"*.dylib; do
             [ -f "$lib" ] && codesign --verify --deep --strict --verbose=2 "$lib"
           done
           codesign --verify --deep --strict --verbose=2 "$STAGING/sushi"
           codesign --verify --deep --strict --verbose=2 "$STAGING/sushibar"
+          codesign --verify --deep --strict --verbose=2 "$STAGING/bento"
 
           # Smoke test the install_name_tool-rewired binary so missing-dylib
           # errors surface here rather than after notarization.
           "./$STAGING/sushi" --version
           "./$STAGING/sushibar" --help > /dev/null
+          "./$STAGING/bento" --version
+          "./$STAGING/bento" --help > /dev/null
+          "./$STAGING/bento" convert --help > /dev/null
 
           # What a host that runs this release as its engine checks first.
           "./$STAGING/sushi" --guest-manifest > "$STAGING/guest.json"
@@ -242,7 +250,7 @@ jobs:
         run: |
           set -euo pipefail
           STAGING="sushi-macos-arm64"
-          TARGETS=("$STAGING/sushi" "$STAGING/sushibar")
+          TARGETS=("$STAGING/sushi" "$STAGING/sushibar" "$STAGING/bento")
           shopt -s nullglob
           DYLIBS=("$STAGING/lib/"*.dylib)
           if [ "${#DYLIBS[@]}" -eq 0 ]; then
@@ -330,6 +338,7 @@ jobs:
           done
           codesign --verify --deep --strict --verbose=2 "$STAGING/sushi"
           codesign --verify --deep --strict --verbose=2 "$STAGING/sushibar"
+          codesign --verify --deep --strict --verbose=2 "$STAGING/bento"
 
       # ── Package final artifacts ──
       - name: Package CLI tarball

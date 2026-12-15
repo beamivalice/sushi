@@ -130,4 +130,9 @@ for args in \
   fi
 done
 
+# Dedicated `bento` standalone converter step is registered in `zig build --help`.
+if ! "$ZIG" build --help >"$TMP/help" 2>&1 || ! grep -qE "^[[:space:]]+bento[[:space:]]+" "$TMP/help"; then
+  echo "  FAIL: zig build --help does not advertise the standalone 'bento' step"; FAIL=$((FAIL + 1))
+fi
+
 [ "$FAIL" -eq 0 ] && echo "PASS: test_build_test_step" || { echo "FAIL: test_build_test_step ($FAIL)"; exit 1; }

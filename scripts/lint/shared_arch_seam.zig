@@ -111,7 +111,7 @@ fn isExemptFile(path: []const u8) bool {
         (std.mem.eql(u8, std.fs.path.dirname(path) orelse "", "src") and std.mem.startsWith(u8, base, "tests_")))
         return true;
     if (std.mem.startsWith(u8, path, "src/encoder/") or std.mem.startsWith(u8, path, "src/exl3_ubench/") or std.mem.startsWith(u8, path, "src/litegpu/")) return true;
-    if (std.mem.eql(u8, path, "src/litegpu_main.zig") or std.mem.eql(u8, path, "src/ubench_main.zig") or std.mem.eql(u8, path, "src/ubench_report.zig") or std.mem.eql(u8, path, "src/ubench_shared.zig")) return true;
+    if (std.mem.eql(u8, path, "src/bento_host.zig") or std.mem.eql(u8, path, "src/litegpu_main.zig") or std.mem.eql(u8, path, "src/ubench_main.zig") or std.mem.eql(u8, path, "src/ubench_report.zig") or std.mem.eql(u8, path, "src/ubench_shared.zig")) return true;
     return false;
 }
 

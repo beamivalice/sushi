@@ -133,8 +133,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     attachEngineDeps(b, mod, target, optimize, strip, macos_sdk, macos_sdk_frameworks, enable_mlx);
-    const exl3_mod = addExl3Module(b, mod, device_mod, target, optimize, strip);
-    mod.addImport("sushi_encoder", addEncoderModule(b, mod, exl3_mod, device_mod, target, optimize, strip));
+    _ = addExl3Module(b, mod, device_mod, target, optimize, strip);
 
     const exe = b.addExecutable(.{ .name = "sushi", .root_module = mod });
     exe.headerpad_max_install_names = true;
@@ -153,6 +152,30 @@ pub fn build(b: *std.Build) void {
 
     b.installArtifact(exe);
     b.installArtifact(addSushibar(b, target, optimize, strip, macos_sdk_frameworks));
+
+    const bento_step = b.step("bento", "Compile and install zig-out/bin/bento (standalone zero-MLX converter) and zig-out/lib/sushi.metallib");
+    if (hasFolder(folders, "qwen4") and hasFolder(folders, "dsv41") and hasFolder(folders, "hy4flash")) {
+        const bento_exe = addBento(
+            b,
+            opts_cfg,
+            ship_engine_digest_mod,
+            version_options_mod,
+            device_mod,
+            target,
+            optimize,
+            strip,
+            macos_sdk,
+            macos_sdk_frameworks,
+        );
+        const install_bento = b.addInstallArtifact(bento_exe, .{});
+        bento_step.dependOn(&install_bento.step);
+        bento_step.dependOn(&install_metallib.step);
+        bento_step.dependOn(&install_manifest.step);
+        // Compile & install `bento` in parallel with `sushi` on default builds (skip on `-Darchs=<subset>` drop/single-arch builds).
+        if (archs.len == 0) b.getInstallStep().dependOn(&install_bento.step);
+    } else {
+        bento_step.dependOn(&b.addFail("bento requires src/qwen4, src/dsv41, and src/hy4flash").step);
+    }
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
@@ -555,6 +578,65 @@ fn archList(b: *std.Build) []const []const u8 {
     var it = std.mem.tokenizeScalar(u8, raw, ',');
     while (it.next()) |name| out.append(b.allocator, name) catch @panic("OOM");
     return out.items;
+}
+
+fn hasFolder(folders: []const []const u8, name: []const u8) bool {
+    for (folders) |f| if (std.mem.eql(u8, f, name)) return true;
+    return false;
+}
+
+fn addBento(
+    b: *std.Build,
+    opts_cfg: BuildOptionsConfig,
+    engine_digest_mod: *std.Build.Module,
+    version_options_mod: *std.Build.Module,
+    device_mod: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    strip: bool,
+    macos_sdk: ?[]const u8,
+    macos_sdk_frameworks: ?[]const u8,
+) *std.Build.Step.Compile {
+    const bento_archs: []const []const u8 = &.{ "qwen4", "dsv41" };
+    const bento_opts_mod = addBuildOptions(b, opts_cfg, bento_archs, false, false, false).createModule();
+    bento_opts_mod.strip = strip;
+
+    const host_mod = b.createModule(.{
+        .root_source_file = b.path("src/bento_host.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "build_options", .module = bento_opts_mod },
+            .{ .name = "engine_digest", .module = engine_digest_mod },
+            .{ .name = "sushi_device", .module = device_mod },
+        },
+    });
+    // Zero MLX, zero libc++, zero webp/stb/AVFoundation/ImageIO/webui.
+    host_mod.addCSourceFile(.{ .file = b.path("lib/volume_space.m"), .flags = &.{ "-O2", "-fobjc-arc" } });
+    linkApple(host_mod, macos_sdk_frameworks);
+    addTpShim(b, host_mod, target, optimize, strip, macos_sdk);
+
+    const exl3_mod = addExl3Module(b, host_mod, device_mod, target, optimize, strip);
+    const enc_mod = addEncoderModule(b, host_mod, exl3_mod, device_mod, target, optimize, strip);
+
+    const bento_mod = b.createModule(.{
+        .root_source_file = b.path("src/bento_main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "bento_host", .module = host_mod },
+            .{ .name = "sushi_encoder", .module = enc_mod },
+            .{ .name = "sushi_device", .module = device_mod },
+            .{ .name = "version_options", .module = version_options_mod },
+        },
+    });
+    const exe = b.addExecutable(.{ .name = "bento", .root_module = bento_mod });
+    exe.stack_size = 32 * 1024 * 1024;
+    return exe;
 }
 
 fn addSushibar(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool, macos_sdk_frameworks: ?[]const u8) *std.Build.Step.Compile {
