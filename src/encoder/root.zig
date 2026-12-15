@@ -17,6 +17,7 @@ pub const fisher = @import("fisher.zig");
 pub const pack = @import("pack.zig");
 pub const pair_search = @import("pair_search.zig");
 pub const pair_kernel = @import("pair_kernel.zig");
+pub const spec1_kernel = @import("spec1_kernel.zig");
 pub const hessians = @import("hessians.zig");
 pub const layer_stage = @import("layer_stage.zig");
 pub const slice = @import("slice.zig");
@@ -69,6 +70,7 @@ test {
     _ = pack;
     _ = pair_search;
     _ = pair_kernel;
+    _ = spec1_kernel;
     _ = quantize;
     _ = rate_plan;
     _ = safetensors;
