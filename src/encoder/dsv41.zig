@@ -638,19 +638,19 @@ const TrunkPrepThread = struct {
     }
 };
 
-fn finishPreparedTrunk(tw: *TrunkWriter, pt: *PreparedTrunk) !void {
+fn finishPreparedTrunk(tw: *TrunkWriter, pt: *PreparedTrunk, trailing_side: ?metal_search.Side) !void {
     tw.identity += pt.identity;
     for (pt.linears.items) |*item| {
         if (item.groups == 0) {
             var res: [1]quantize.Quantized = undefined;
-            try metal_search.finishBatch(tw.a, tw.pool, &item.prepared, tw.rate, trunk_dec, tw.opts.pin_pass, &tw.stages, &res, null);
+            try metal_search.finishBatch(tw.a, tw.pool, &item.prepared, tw.rate, trunk_dec, tw.opts.pin_pass, &tw.stages, &res, trailing_side);
             defer res[0].deinit(tw.a);
             try tw.addBank(item.base, .{ .trellis = res[0].packed_out, .suh = res[0].suh, .svh = res[0].svh }, &.{}, item.in, item.out, tw.rate);
         } else {
             const g = item.groups;
             const results = try tw.a.alloc(quantize.Quantized, g);
             defer tw.a.free(results);
-            try metal_search.finishBatch(tw.a, tw.pool, &item.prepared, tw.rate, trunk_dec, tw.opts.pin_pass, &tw.stages, results, null);
+            try metal_search.finishBatch(tw.a, tw.pool, &item.prepared, tw.rate, trunk_dec, tw.opts.pin_pass, &tw.stages, results, trailing_side);
             defer for (results) |*q| q.deinit(tw.a);
             const tiles = (item.in / 16) * (item.out / 16) * tw.rate.n;
             const tr = try tw.a.alloc(u16, g * tiles);
@@ -717,7 +717,7 @@ const ExpertUnit = struct {
     file: []const u8,
 };
 
-fn convertExperts(a: std.mem.Allocator, io: std.Io, out: std.Io.Dir, src: *const source.SafetensorsSource, cfg: *const dsv_cfg.Config, opts: *const Options, unit: ExpertUnit, async_writer: ?*convert.AsyncWriter) !convert.LayerStats {
+fn convertExperts(a: std.mem.Allocator, io: std.Io, out: std.Io.Dir, src: *const source.SafetensorsSource, cfg: *const dsv_cfg.Config, opts: *const Options, unit: ExpertUnit, async_writer: ?*convert.AsyncWriter, trailing_side: ?metal_search.Side) !convert.LayerStats {
     const hidden: usize = cfg.dim;
     const ids = try readRoutes(a, io, unit.routes_path, unit.experts);
     defer a.free(ids);
@@ -744,7 +744,7 @@ fn convertExperts(a: std.mem.Allocator, io: std.Io, out: std.Io.Dir, src: *const
         .{ "hessian_min_rows", try std.fmt.bufPrint(&rows_buf, "{d}", .{opts.min_rows}) },
         .{ "pin_pass", try std.fmt.bufPrint(&pin_buf, "{d}", .{opts.pin_pass}) },
     };
-    return convert.convertQwenLayer(a, io, out, src, unit.layer, unit.stage, geom, .{
+    const sess = try convert.LayerSession.init(a, io, out, src, unit.layer, unit.stage, geom, .{
         .rate = widest,
         .dec = expert_dec,
         .min_rows = opts.min_rows,
@@ -758,6 +758,280 @@ fn convertExperts(a: std.mem.Allocator, io: std.Io, out: std.Io.Dir, src: *const
         .double_buffer = opts.double_buffer,
         .async_writer = async_writer,
     }, rh.hessianSource());
+    defer sess.deinit();
+    return sess.finish(trailing_side);
+}
+
+/// Pre-warms the next layer's capture rows (`route-LL.u16` + `mlp-in-LL.bf16`) on a pure-CPU I/O thread
+/// (`metal_ops.PrefetchedMatrix`) and primes its leading `LayerSession` slots (`0..active_slots-1`) on
+/// the main thread via `metal_search.Side` during the current layer's trailing expert units and trunk,
+/// eliminating the inter-layer `0%` GPU cold-start gap.
+const NextLayerPrewarm = struct {
+    const State = enum { idle, prefetching, priming, ready, failed };
+
+    a: std.mem.Allocator,
+    io: std.Io,
+    out: std.Io.Dir,
+    src: *const source.SafetensorsSource,
+    cfg: *const dsv_cfg.Config,
+    opts: *const Options,
+    async_writer: ?*convert.AsyncWriter,
+    layer: u32,
+    rows_path: []u8,
+    routes_path: []u8,
+    nest: []u8,
+    file: []u8,
+    classes_owned: ?[]convert.Class = null,
+    classes: []const convert.Class = &.{},
+    tok_buf: [24]u8 = undefined,
+    rows_buf: [24]u8 = undefined,
+    pin_buf: [24]u8 = undefined,
+    provenance: [6][2][]const u8 = undefined,
+
+    prefetch_thread: ?std.Thread = null,
+    prefetch_done: std.atomic.Value(bool) = .init(false),
+    prefetch_err: ?anyerror = null,
+    prefetched_ids: ?[]i32 = null,
+    prefetched_rows: ?metal_ops.PrefetchedMatrix = null,
+    tokens: usize = 0,
+
+    ids: []i32 = &.{},
+    x: ?metal_ops.MappedMatrix = null,
+    rh: ?hessians.RowsHessians = null,
+    session: ?*convert.LayerSession = null,
+    err: ?anyerror = null,
+    state: State = .idle,
+
+    fn init(
+        a: std.mem.Allocator,
+        io: std.Io,
+        out: std.Io.Dir,
+        src: *const source.SafetensorsSource,
+        cfg: *const dsv_cfg.Config,
+        opts: *const Options,
+        async_writer: ?*convert.AsyncWriter,
+        layer: u32,
+    ) !*NextLayerPrewarm {
+        const self = try a.create(NextLayerPrewarm);
+        errdefer a.destroy(self);
+        const rows_path = try std.fmt.allocPrint(a, "{s}/mlp-in-{d:0>2}.bf16", .{ opts.capture_dir, layer });
+        errdefer a.free(rows_path);
+        const routes_path = try std.fmt.allocPrint(a, "{s}/route-{d:0>2}.u16", .{ opts.capture_dir, layer });
+        errdefer a.free(routes_path);
+        const nest = try std.fmt.allocPrint(a, "model.layers.{d}", .{layer});
+        errdefer a.free(nest);
+        const file = try std.fmt.allocPrint(a, "model-layer-{d:0>2}.safetensors", .{layer});
+        errdefer a.free(file);
+        var classes_owned: ?[]convert.Class = null;
+        errdefer if (classes_owned) |c| freeClasses(a, c);
+        const classes: []const convert.Class = if (opts.plan) |p| (p.classes(layer) orelse blk: {
+            classes_owned = try uniformClasses(a, cfg.experts, opts.rate);
+            break :blk classes_owned.?;
+        }) else blk: {
+            classes_owned = try uniformClasses(a, cfg.experts, opts.rate);
+            break :blk classes_owned.?;
+        };
+        self.* = .{
+            .a = a,
+            .io = io,
+            .out = out,
+            .src = src,
+            .cfg = cfg,
+            .opts = opts,
+            .async_writer = async_writer,
+            .layer = layer,
+            .rows_path = rows_path,
+            .routes_path = routes_path,
+            .nest = nest,
+            .file = file,
+            .classes_owned = classes_owned,
+            .classes = classes,
+        };
+        return self;
+    }
+
+    fn deinit(self: *NextLayerPrewarm) void {
+        if (self.prefetch_thread) |th| {
+            th.join();
+            self.prefetch_thread = null;
+        }
+        // Destroy `session` FIRST so all slot prep/decode threads stop before `rh`, `x`, `ids`, `classes`, `nest`, `file` are freed.
+        if (self.session) |sess| {
+            sess.deinit();
+            self.session = null;
+        }
+        if (self.rh) |*rh| {
+            rh.deinit();
+            self.rh = null;
+        }
+        if (self.x) |*x| {
+            x.deinit();
+            self.x = null;
+        }
+        if (self.ids.len > 0) {
+            self.a.free(self.ids);
+            self.ids = &.{};
+        }
+        if (self.prefetched_ids) |pids| {
+            self.a.free(pids);
+            self.prefetched_ids = null;
+        }
+        if (self.prefetched_rows) |*pf| {
+            pf.deinit();
+            self.prefetched_rows = null;
+        }
+        if (self.classes_owned) |c| {
+            freeClasses(self.a, c);
+            self.classes_owned = null;
+        }
+        self.a.free(self.rows_path);
+        self.a.free(self.routes_path);
+        self.a.free(self.nest);
+        self.a.free(self.file);
+        self.a.destroy(self);
+    }
+
+    fn prefetchBody(self: *NextLayerPrewarm) !void {
+        const hidden: usize = self.cfg.dim;
+        const ids = try readRoutes(self.a, self.io, self.routes_path, self.cfg.experts);
+        errdefer self.a.free(ids);
+        if (self.cfg.top_k == 0 or ids.len % self.cfg.top_k != 0) return error.CaptureRowsMismatch;
+        const tokens = ids.len / self.cfg.top_k;
+        if (try fileSize(self.a, self.rows_path) != tokens * hidden * 2) return error.CaptureRowsMismatch;
+        var pf = metal_ops.PrefetchedMatrix.read(self.a, self.rows_path, tokens, hidden, .bf16) catch |err| return switch (err) {
+            error.OpsFileMissing => error.CaptureFileMissing,
+            error.OpsFileShort => error.CaptureRowsMismatch,
+            else => err,
+        };
+        errdefer pf.deinit();
+        self.prefetched_ids = ids;
+        self.prefetched_rows = pf;
+        self.tokens = tokens;
+    }
+
+    fn prefetchWorker(self: *NextLayerPrewarm) void {
+        self.prefetchBody() catch |e| {
+            self.prefetch_err = e;
+        };
+        self.prefetch_done.store(true, .release);
+    }
+
+    fn activateSession(self: *NextLayerPrewarm) !void {
+        const ids = self.prefetched_ids orelse return error.CaptureFileMissing;
+        self.prefetched_ids = null;
+        self.ids = ids;
+        var pf = self.prefetched_rows orelse return error.CaptureFileMissing;
+        self.prefetched_rows = null;
+        errdefer pf.deinit();
+        const ctx = try metal_ctx.default();
+        const x = try pf.intoMappedMatrix(ctx);
+        self.x = x;
+
+        const geom = convert.Geometry{ .experts = self.cfg.experts, .hidden = self.cfg.dim, .inter = self.cfg.moe_inter };
+        self.rh = try hessians.RowsHessians.init(self.a, self.src, self.layer, false, geom, self.x.?.view(), self.ids, self.cfg.top_k);
+        self.rh.?.arch = .deepseek_v41;
+        self.rh.?.limit = self.cfg.swiglu_limit;
+
+        var widest = format.Rate{ .n = 0 };
+        for (self.classes) |c| widest.n = @max(widest.n, @max(c.gate_up.n, c.down.n));
+        self.provenance = .{
+            .{ "encoder", self.opts.version },
+            .{ "quantizer", "ldlq" },
+            .{ "global_scale_search", "golden" },
+            .{ "calib_tokens", try std.fmt.bufPrint(&self.tok_buf, "{d}", .{self.tokens}) },
+            .{ "hessian_min_rows", try std.fmt.bufPrint(&self.rows_buf, "{d}", .{self.opts.min_rows}) },
+            .{ "pin_pass", try std.fmt.bufPrint(&self.pin_buf, "{d}", .{self.opts.pin_pass}) },
+        };
+        self.session = try convert.LayerSession.init(self.a, self.io, self.out, self.src, self.layer, false, geom, .{
+            .rate = widest,
+            .dec = expert_dec,
+            .min_rows = self.opts.min_rows,
+            .batch = self.opts.batch,
+            .factor_precision = self.opts.factor_precision,
+            .pin_pass = self.opts.pin_pass,
+            .provenance = &self.provenance,
+            .classes = self.classes,
+            .arch = .deepseek_v41,
+            .naming = .{ .nest = self.nest, .file = self.file, .pair_major = true },
+            .double_buffer = self.opts.double_buffer,
+            .async_writer = self.async_writer,
+        }, self.rh.?.hessianSource());
+    }
+
+    fn fail(self: *NextLayerPrewarm, e: anyerror) bool {
+        self.err = e;
+        self.state = .failed;
+        return false;
+    }
+
+    /// Invoked strictly on the main thread from `metal_search.Side`. Never fails the current layer.
+    fn step(raw: *anyopaque) anyerror!bool {
+        const self: *NextLayerPrewarm = @ptrCast(@alignCast(raw));
+        switch (self.state) {
+            .idle => {
+                self.prefetch_thread = std.Thread.spawn(.{}, prefetchWorker, .{self}) catch |e| return self.fail(e);
+                self.state = .prefetching;
+                return true;
+            },
+            .prefetching => {
+                if (!self.prefetch_done.load(.acquire)) return true;
+                if (self.prefetch_thread) |th| {
+                    th.join();
+                    self.prefetch_thread = null;
+                }
+                if (self.prefetch_err) |e| return self.fail(e);
+                self.activateSession() catch |e| return self.fail(e);
+                self.state = .priming;
+                const more = self.session.?.primeOne() catch |e| return self.fail(e);
+                if (!more) {
+                    self.state = .ready;
+                    return false;
+                }
+                return true;
+            },
+            .priming => {
+                const more = self.session.?.primeOne() catch |e| return self.fail(e);
+                if (!more) {
+                    self.state = .ready;
+                    return false;
+                }
+                return true;
+            },
+            .ready, .failed => return false,
+        }
+    }
+
+    fn side(self: *NextLayerPrewarm) metal_search.Side {
+        return .{ .ctx = self, .step = step };
+    }
+
+    fn finish(self: *NextLayerPrewarm, trailing_side: ?metal_search.Side) !convert.LayerStats {
+        if (self.state == .failed) return self.err.?;
+        if (self.state == .idle) {
+            self.prefetchWorker();
+            if (self.prefetch_err) |e| return e;
+        } else if (self.state == .prefetching) {
+            if (self.prefetch_thread) |th| {
+                th.join();
+                self.prefetch_thread = null;
+            }
+            if (self.prefetch_err) |e| return e;
+        }
+        if (self.session == null) try self.activateSession();
+        return self.session.?.finish(trailing_side);
+    }
+};
+
+fn nextLayerNeedingExperts(io: std.Io, out: std.Io.Dir, layers: []const u32, start_idx: usize) ?u32 {
+    var eb: [64]u8 = undefined;
+    var tb: [64]u8 = undefined;
+    for (layers[start_idx..]) |cand| {
+        const ef = layerExpertsFile(&eb, cand) catch return null;
+        const tf = layerTrunkFile(&tb, cand) catch return null;
+        if (exists(io, out, ef) and exists(io, out, tf)) continue;
+        return if (!exists(io, out, ef)) cand else null;
+    }
+    return null;
 }
 
 // ── the DSpark stages' calibration ──────────────────────────────────────────────────────────────────
@@ -1161,12 +1435,14 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
         try shard_mod.writeAtomicSynced(io, out, progress_name, key);
     }
 
-    const pool = try pool_mod.Pool.init(a, @max(1, @min(pool_mod.cpuCount(), 16) - 1));
+    const pool = try pool_mod.Pool.init(a, @max(1, @min(pool_mod.cpuCount(), 64) - 1));
     defer pool.deinit();
     const trunk_prep_pool = if (opts.double_buffer) try pool_mod.Pool.init(a, @max(1, @min(pool_mod.cpuCount(), 8) / 2)) else null;
     defer if (trunk_prep_pool) |tp| tp.deinit();
     var async_writer = convert.AsyncWriter.init(a, io, out);
     defer async_writer.deinit();
+    var next_prewarm: ?*NextLayerPrewarm = null;
+    defer if (next_prewarm) |pw| pw.deinit();
     var summary = Summary{};
 
     const layers: []const u32 = opts.only_layers orelse blk: {
@@ -1193,7 +1469,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
         }
     }
 
-    for (layers) |layer| {
+    for (layers, 0..) |layer, li| {
         var eb: [64]u8 = undefined;
         var tb: [64]u8 = undefined;
         const ef = try layerExpertsFile(&eb, layer);
@@ -1202,6 +1478,24 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
             summary.layers_reused += 1;
             continue;
         }
+        var active_prewarm: ?*NextLayerPrewarm = null;
+        if (next_prewarm) |pw| {
+            next_prewarm = null;
+            if (pw.layer == layer) {
+                active_prewarm = pw;
+            } else {
+                pw.deinit();
+            }
+        }
+        defer if (active_prewarm) |pw| pw.deinit();
+
+        if (opts.double_buffer) {
+            if (nextLayerNeedingExperts(io, out, layers, li + 1)) |next_l| {
+                next_prewarm = try NextLayerPrewarm.init(a, io, out, &src, &cfg, &opts, &async_writer, next_l);
+            }
+        }
+        const trailing_side: ?metal_search.Side = if (next_prewarm) |pw| pw.side() else null;
+
         const started = std.Io.Timestamp.now(io, .awake);
         var owned: ?[]convert.Class = null;
         defer if (owned) |c| freeClasses(a, c);
@@ -1226,22 +1520,29 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
             trunk_prep = try TrunkPrepThread.start(a, io, &src, trunk_prep_pool.?, &opts, prefix, sums_path, cfg.o_groups, perm);
         }
         if (need_experts) {
-            var nest_buf: [64]u8 = undefined;
-            const rows_path = try std.fmt.allocPrint(a, "{s}/mlp-in-{d:0>2}.bf16", .{ opts.capture_dir, layer });
-            defer a.free(rows_path);
-            const routes_path = try std.fmt.allocPrint(a, "{s}/route-{d:0>2}.u16", .{ opts.capture_dir, layer });
-            defer a.free(routes_path);
-            const stats = try convertExperts(a, io, out, &src, &cfg, &opts, .{
-                .rows_path = rows_path,
-                .routes_path = routes_path,
-                .layer = layer,
-                .stage = false,
-                .experts = cfg.experts,
-                .top_k = cfg.top_k,
-                .classes = classes,
-                .nest = try std.fmt.bufPrint(&nest_buf, "model.layers.{d}", .{layer}),
-                .file = ef,
-            }, if (opts.double_buffer) &async_writer else null);
+            const stats = if (active_prewarm) |pw| blk: {
+                const st_pw = try pw.finish(trailing_side);
+                pw.deinit();
+                active_prewarm = null;
+                break :blk st_pw;
+            } else blk: {
+                var nest_buf: [64]u8 = undefined;
+                const rows_path = try std.fmt.allocPrint(a, "{s}/mlp-in-{d:0>2}.bf16", .{ opts.capture_dir, layer });
+                defer a.free(rows_path);
+                const routes_path = try std.fmt.allocPrint(a, "{s}/route-{d:0>2}.u16", .{ opts.capture_dir, layer });
+                defer a.free(routes_path);
+                break :blk try convertExperts(a, io, out, &src, &cfg, &opts, .{
+                    .rows_path = rows_path,
+                    .routes_path = routes_path,
+                    .layer = layer,
+                    .stage = false,
+                    .experts = cfg.experts,
+                    .top_k = cfg.top_k,
+                    .classes = classes,
+                    .nest = try std.fmt.bufPrint(&nest_buf, "model.layers.{d}", .{layer}),
+                    .file = ef,
+                }, if (opts.double_buffer) &async_writer else null, trailing_side);
+            };
             addStats(&summary, stats);
             sayStages(sink, "layer experts", layer, &stats.stages, seconds(started, io));
             say(sink, "layer {d}: {d} experts, identity Hessians gate/up {d}, down {d}", .{ layer, stats.experts, stats.gate_up_identity, stats.down_identity });
@@ -1253,7 +1554,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
             if (trunk_prep) |tp| {
                 var pt = try tp.take();
                 defer pt.deinit();
-                try finishPreparedTrunk(&tw, &pt);
+                try finishPreparedTrunk(&tw, &pt, trailing_side);
                 try tw.flushAsync(&async_writer, tf);
             } else {
                 const sums_path = try std.fmt.allocPrint(a, "{s}/trunk-{d:0>2}.safetensors", .{ opts.capture_dir, layer });
@@ -1383,7 +1684,7 @@ fn convertStages(a: std.mem.Allocator, io: std.Io, opts: *const Options, cfg: *c
                 .classes = classes,
                 .nest = try std.fmt.bufPrint(&nest_buf, "mtp.{d}", .{si}),
                 .file = ef,
-            }, async_writer);
+            }, async_writer, null);
             addStats(summary, stats);
             sayStages(sink, "stage experts", si, &stats.stages, seconds(t0, io));
         }
@@ -2262,7 +2563,7 @@ test "encoder v41: convertExperts rejects route count not divisible by top_k" {
         .nest = "layers.0",
         .file = "unused.safetensors",
     };
-    try testing.expectError(error.CaptureRowsMismatch, convertExperts(a, io, tmp.dir, undefined, &cfg, &opts, unit, null));
+    try testing.expectError(error.CaptureRowsMismatch, convertExperts(a, io, tmp.dir, undefined, &cfg, &opts, unit, null, null));
 }
 
 test "encoder v41: decodeTokensBin handles unaligned little-endian bytes and rejects non-u32-multiple lengths" {
@@ -2454,4 +2755,62 @@ test "encoder v41: double-buffer PreparedTrunk CPU prep matches single-buffer bi
     const norm_raw = try src.readAllAlloc(a, "layers.0.attn.norm.weight");
     defer a.free(norm_raw);
     try testing.expectEqualSlices(u8, norm_raw, pt.raws.items[1].bytes);
+}
+
+test "encoder v41: NextLayerPrewarm isolates prefetch errors and cleans up across lifecycle states" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cap_dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(cap_dir);
+    var cfg = std.mem.zeroes(dsv_cfg.Config);
+    cfg.experts = 2;
+    cfg.top_k = 1;
+    cfg.dim = 128;
+    cfg.moe_inter = 128;
+    const opts = Options{
+        .model_dir = "",
+        .capture_dir = cap_dir,
+        .out_dir = "",
+        .rate = .{ .n = 32 },
+        .version = "test-v1",
+        .double_buffer = true,
+    };
+
+    {
+        const pw = try NextLayerPrewarm.init(a, io, tmp.dir, undefined, &cfg, &opts, null, 1);
+        pw.deinit();
+    }
+
+    {
+        const pw = try NextLayerPrewarm.init(a, io, tmp.dir, undefined, &cfg, &opts, null, 1);
+        defer pw.deinit();
+        const sd = pw.side();
+        try testing.expect(try sd.step(sd.ctx));
+        while (!pw.prefetch_done.load(.acquire)) std.atomic.spinLoopHint();
+        try testing.expect(!try sd.step(sd.ctx));
+        try testing.expectEqual(NextLayerPrewarm.State.failed, pw.state);
+        try testing.expectError(error.CaptureFileMissing, pw.finish(null));
+    }
+
+    {
+        const route_bytes = [_]u8{ 0, 0, 1, 0 };
+        try tmp.dir.writeFile(io, .{ .sub_path = "route-02.u16", .data = &route_bytes });
+        const rows_bytes = try a.alloc(u8, 2 * 128 * 2);
+        defer a.free(rows_bytes);
+        @memset(rows_bytes, 0x3c);
+        try tmp.dir.writeFile(io, .{ .sub_path = "mlp-in-02.bf16", .data = rows_bytes });
+
+        const pw = try NextLayerPrewarm.init(a, io, tmp.dir, undefined, &cfg, &opts, null, 2);
+        defer pw.deinit();
+        const sd = pw.side();
+        try testing.expect(try sd.step(sd.ctx));
+        while (!pw.prefetch_done.load(.acquire)) std.atomic.spinLoopHint();
+        try testing.expect(pw.prefetch_err == null);
+        try testing.expectEqual(@as(usize, 2), pw.tokens);
+        try testing.expect(pw.prefetched_rows != null);
+        try testing.expectEqualSlices(u8, rows_bytes, pw.prefetched_rows.?.rawBytes());
+    }
 }

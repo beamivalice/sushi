@@ -49,14 +49,32 @@ pub const Policy = struct {
     async_writer: ?*AsyncWriter = null,
 };
 
-/// Single-slot background shard writer so expert (`~2.4 GB`) and trunk (`~100 MB`) atomic file writes
-/// overlap with the next GPU stage while capping extra memory to one in-flight shard.
+/// Two-lane background shard writer (lane 0 = expert shards `~2.4–3.3 GB`, lane 1 = trunk/generic shards)
+/// so atomic `.tmp` + rename + `fsync` writes overlap with GPU work without trunk submission ever stalling
+/// behind an in-flight expert shard `fsync`.
 pub const AsyncWriter = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     dir: std.Io.Dir,
-    thread: ?std.Thread = null,
-    active: ?*Job = null,
+    lanes: [2]Lane = .{ .{}, .{} },
+
+    const Lane = struct {
+        thread: ?std.Thread = null,
+        active: ?*Job = null,
+
+        fn wait(self: *Lane) !void {
+            if (self.thread) |th| {
+                th.join();
+                self.thread = null;
+            }
+            if (self.active) |job| {
+                self.active = null;
+                const err = job.err;
+                job.deinit();
+                if (err) |e| return e;
+            }
+        }
+    };
 
     const Job = struct {
         allocator: std.mem.Allocator,
@@ -137,16 +155,13 @@ pub const AsyncWriter = struct {
     }
 
     pub fn wait(self: *AsyncWriter) !void {
-        if (self.thread) |th| {
-            th.join();
-            self.thread = null;
+        var first_err: ?anyerror = null;
+        for (&self.lanes) |*lane| {
+            lane.wait() catch |e| {
+                if (first_err == null) first_err = e;
+            };
         }
-        if (self.active) |job| {
-            self.active = null;
-            const err = job.err;
-            job.deinit();
-            if (err) |e| return e;
-        }
+        if (first_err) |e| return e;
     }
 
     pub fn deinit(self: *AsyncWriter) void {
@@ -162,7 +177,7 @@ pub const AsyncWriter = struct {
         dec: format.Decode,
         provenance: []const [2][]const u8,
     ) !void {
-        try self.wait();
+        try self.lanes[0].wait();
         const a = self.allocator;
         const nest = try a.dupe(u8, naming.nest);
         errdefer a.free(nest);
@@ -200,8 +215,8 @@ pub const AsyncWriter = struct {
                 .prov_owned = prov_owned,
             } },
         };
-        self.thread = try std.Thread.spawn(.{}, Job.run, .{job});
-        self.active = job;
+        self.lanes[0].thread = try std.Thread.spawn(.{}, Job.run, .{job});
+        self.lanes[0].active = job;
     }
 
     /// Moves `builder.*` into the background writer with arbitrary safetensors metadata pairs
@@ -212,7 +227,7 @@ pub const AsyncWriter = struct {
         file_name: []const u8,
         metadata: []const [2][]const u8,
     ) !void {
-        try self.wait();
+        try self.lanes[1].wait();
         const a = self.allocator;
         const file = try a.dupe(u8, file_name);
         errdefer a.free(file);
@@ -244,12 +259,12 @@ pub const AsyncWriter = struct {
                 .meta_owned = meta_owned,
             } },
         };
-        self.thread = std.Thread.spawn(.{}, Job.run, .{job}) catch |e| {
+        self.lanes[1].thread = std.Thread.spawn(.{}, Job.run, .{job}) catch |e| {
             // Spawn failed: builder ownership remains with caller, do not double-free it.
             return e;
         };
         builder.* = pack.ShardBuilder.init(a);
-        self.active = job;
+        self.lanes[1].active = job;
     }
 
     /// Moves `builder.*` into the background writer (resetting `builder.*` to empty) on success.
@@ -822,6 +837,289 @@ const Ahead = struct {
     }
 };
 
+/// Heap-pinned conversion session for one MoE layer so its leading slots (`0..active_slots-1`) can be
+/// pre-warmed incrementally on the main thread during the previous layer's trailing GPU work (via
+/// `metal_search.Side` calling `primeOne()`), then completed with zero Unit-0 cold-start wait in `finish()`.
+pub const LayerSession = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    layer: u32,
+    geom: Geometry,
+    policy: Policy,
+    hessians: ?HessianSource,
+    all_ids: []u32 = &.{},
+    uniform: [1]Class = undefined,
+    classes: []const Class = &.{},
+    all_banks: []Banks = &.{},
+    banks_made: usize = 0,
+    all_banks_owned: bool = true,
+    units: std.ArrayList(Unit) = .empty,
+    decoded: []u16 = &.{},
+    decoded_ready: []std.atomic.Value(bool) = &.{},
+    decoding: std.ArrayList(std.Thread) = .empty,
+    stats: LayerStats = .{},
+    down_order: []u32 = &.{},
+    early: ?EarlyDown = null,
+    prep_pool: ?*metal_search.Pool = null,
+    feed_pool: ?*metal_search.Pool = null,
+    target_pool: ?*metal_search.Pool = null,
+    ly: Layer = undefined,
+    events: []pool_mod.Event = &.{},
+    chain: Chain = .{ .targeted = &.{}, .prepared = &.{} },
+    active_slots: usize = 0,
+    slots_buf: [4]Slot = undefined,
+    slots_made: usize = 0,
+    results: []quantize.Quantized = &.{},
+    primed: usize = 0,
+    prime_target: usize = 0,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        dir: std.Io.Dir,
+        src: *const source.SafetensorsSource,
+        layer: u32,
+        mtp: bool,
+        geom: Geometry,
+        policy: Policy,
+        hessians: ?HessianSource,
+    ) !*LayerSession {
+        if (geom.experts == 0 or geom.hidden % 128 != 0 or geom.inter % 128 != 0) return error.GeometryUnsupported;
+        const self = try allocator.create(LayerSession);
+        self.* = .{
+            .allocator = allocator,
+            .io = io,
+            .dir = dir,
+            .layer = layer,
+            .geom = geom,
+            .policy = policy,
+            .hessians = hessians,
+            .stats = .{ .experts = geom.experts },
+        };
+        errdefer self.deinit();
+
+        self.all_ids = try allocator.alloc(u32, geom.experts);
+        for (self.all_ids, 0..) |*v, e| v.* = @intCast(e);
+        self.uniform = [_]Class{.{ .gate_up = policy.rate, .down = policy.rate, .ids = self.all_ids }};
+        self.classes = policy.classes orelse &self.uniform;
+
+        const seen = try allocator.alloc(bool, geom.experts);
+        defer allocator.free(seen);
+        @memset(seen, false);
+        var covered: usize = 0;
+        for (self.classes) |c| for (c.ids) |e| {
+            if (e >= geom.experts or seen[e]) return error.RateGroupsInvalid;
+            seen[e] = true;
+            covered += 1;
+        };
+        if (covered != geom.experts) return error.RateGroupsInvalid;
+
+        self.all_banks = try allocator.alloc(Banks, self.classes.len);
+        while (self.banks_made < self.classes.len) : (self.banks_made += 1) {
+            self.all_banks[self.banks_made] = try Banks.init(allocator, geom, self.classes[self.banks_made]);
+        }
+
+        const group = @max(1, @min(policy.batch, geom.experts));
+        // The target's down Hessians run through the experts' rounded gate/up, so in target mode every gate/up bank
+        // comes first; the down banks' Hessians, computed two banks ahead, then always find theirs rounded.
+        const passes: []const ?bool = if (policy.target) &.{ false, true } else &.{null};
+        for (passes) |pass| for (self.classes, 0..) |c, g| {
+            var first: usize = 0;
+            while (first < c.ids.len) : (first += group) {
+                const ids = c.ids[first..@min(first + group, c.ids.len)];
+                if (pass != true) try self.units.append(allocator, .{ .ids = ids, .at = first, .group = g, .rate = c.gate_up, .down = false });
+                if (pass != false) try self.units.append(allocator, .{ .ids = ids, .at = first, .group = g, .rate = c.down, .down = true });
+            }
+        };
+        if (policy.target and self.units.items.len < 6) return error.TargetNeedsThreeBanks;
+
+        self.decoded = try allocator.alloc(u16, if (policy.target) geom.experts * 2 * geom.hidden * geom.inter else 0);
+        self.decoded_ready = try allocator.alloc(std.atomic.Value(bool), if (policy.target) geom.experts else 0);
+        @memset(self.decoded_ready, .init(false));
+
+        self.down_order = try allocator.alloc(u32, if (policy.target) geom.experts else 0);
+        if (policy.target and hessians != null) {
+            var at: usize = 0;
+            for (self.units.items) |unit| if (unit.down) for (unit.ids) |e| {
+                self.down_order[at] = e;
+                at += 1;
+            };
+            self.early = try EarlyDown.init(allocator, self.down_order[0..at], geom);
+        }
+
+        self.prep_pool = try metal_search.Pool.init(allocator, workerThreads() / 2);
+        self.feed_pool = try metal_search.Pool.init(allocator, workerThreads());
+        if (policy.target) self.target_pool = try metal_search.Pool.init(allocator, workerThreads());
+
+        self.ly = .{
+            .allocator = allocator,
+            .src = src,
+            .layer = layer,
+            .mtp = mtp,
+            .geom = geom,
+            .policy = policy,
+            .prefix = if (mtp) shard.mtp_prefix else shard.trunk_prefix,
+            .stats = &self.stats,
+            .pool = self.prep_pool.?,
+            .decoded = self.decoded,
+            .decoded_ready = self.decoded_ready,
+            .decoding = &self.decoding,
+            .target_pool = self.target_pool,
+            .early = if (self.early) |*ed| ed else null,
+        };
+
+        const n_units = self.units.items.len;
+        self.events = try allocator.alloc(pool_mod.Event, 2 * n_units);
+        @memset(self.events, .{});
+        self.chain = .{ .targeted = self.events[0..n_units], .prepared = self.events[n_units..] };
+
+        // Host work runs three banks ahead in double-buffer mode (two ahead in target/single-buffer mode).
+        self.active_slots = if (policy.double_buffer and !policy.target) 4 else 3;
+        while (self.slots_made < self.active_slots) {
+            self.slots_buf[self.slots_made] = try Slot.init(allocator, geom, group);
+            self.slots_made += 1;
+            if (policy.target) try self.slots_buf[self.slots_made - 1].initTarget(geom, group);
+        }
+        self.results = try allocator.alloc(quantize.Quantized, 2 * group);
+        self.prime_target = @min(self.active_slots - 1, n_units);
+        return self;
+    }
+
+    pub fn deinit(self: *LayerSession) void {
+        const a = self.allocator;
+        // Join all worker threads BEFORE freeing `slots`, `chain`, `ly`, `prep_pool`, or `all_banks`.
+        for (self.slots_buf[0..self.slots_made]) |*sl| if (sl.thread) |th| {
+            th.join();
+            sl.thread = null;
+        };
+        for (self.decoding.items) |th| th.join();
+        self.decoding.deinit(a);
+        if (self.results.len > 0) a.free(self.results);
+        for (self.slots_buf[0..self.slots_made]) |*sl| sl.deinit();
+        if (self.events.len > 0) a.free(self.events);
+        if (self.target_pool) |tp| tp.deinit();
+        if (self.feed_pool) |fp| fp.deinit();
+        if (self.prep_pool) |pp| pp.deinit();
+        if (self.early) |*ed| ed.deinit();
+        if (self.down_order.len > 0) a.free(self.down_order);
+        if (self.decoded_ready.len > 0) a.free(self.decoded_ready);
+        if (self.decoded.len > 0) a.free(self.decoded);
+        self.units.deinit(a);
+        if (self.all_banks_owned and self.all_banks.len > 0) {
+            for (self.all_banks[0..self.banks_made]) |*b| b.deinit(a);
+            a.free(self.all_banks);
+        }
+        if (self.all_ids.len > 0) a.free(self.all_ids);
+        a.destroy(self);
+    }
+
+    /// Computes Hessians for the next leading preamble slot on the main thread and spawns its CPU prep thread.
+    /// Returns `true` if more preamble slots remain, `false` once all leading slots are kicked off.
+    pub fn primeOne(self: *LayerSession) !bool {
+        if (self.primed >= self.prime_target) return false;
+        const k = self.primed;
+        self.slots_buf[k].unit = self.units.items[k];
+        try self.ly.hessians(&self.slots_buf[k], self.hessians);
+        self.slots_buf[k].thread = try std.Thread.spawn(.{}, Layer.prep, .{ &self.ly, &self.slots_buf[k], &self.chain, k });
+        self.primed += 1;
+        return self.primed < self.prime_target;
+    }
+
+    /// Finishes any remaining preamble slots, executes all GPU units (driving `trailing_side` during the
+    /// last `active_slots - 1` units once this layer's own lookahead completes), and writes/submits the shard.
+    pub fn finish(self: *LayerSession, trailing_side: ?metal_search.Side) !LayerStats {
+        while (try self.primeOne()) {}
+        const a = self.allocator;
+        const slots = self.slots_buf[0..self.active_slots];
+        const n_units = self.units.items.len;
+        const feed_pool = self.feed_pool.?;
+
+        for (self.units.items, 0..) |unit, u| {
+            const cur = &slots[u % slots.len];
+            const v = u + slots.len - 1;
+            var ahead: ?Ahead = null;
+            if (v < n_units) {
+                const slot = &slots[v % slots.len];
+                slot.unit = self.units.items[v];
+                ahead = .{ .ly = &self.ly, .slot = slot, .hs = self.hessians, .chain = &self.chain, .v = v };
+            }
+            if (self.early) |*ed| while (!self.chain.prepared[u].isSet()) {
+                if (!try ed.one(&self.ly, self.hessians.?)) break;
+            };
+            var wait_lap = stages_mod.Lap.start(&self.stats.stages);
+            cur.thread.?.join();
+            cur.thread = null;
+            wait_lap.mark(.wait);
+            if (cur.err) |e| return e;
+
+            const d = self.ly.dims(unit.down);
+            const n_t = cur.tensors();
+            const side: ?metal_search.Side = if (ahead) |*ah| ah.side() else trailing_side;
+            try metal_search.finishBatch(a, feed_pool, &cur.prepared.?, unit.rate, self.policy.dec, self.policy.pin_pass, &self.stats.stages, self.results[0..n_t], side);
+            defer for (self.results[0..n_t]) |*q| q.deinit(a);
+            if (ahead) |*ah| while (try Ahead.step(ah)) {};
+            const factored = cur.prepared.?.factor_stats;
+            self.stats.factor_retries += factored.retries;
+            self.stats.factor_fallbacks += factored.fallbacks;
+            if (unit.down) self.stats.factor_down_ns += factored.ns else self.stats.factor_gate_up_ns += factored.ns;
+            var pack_lap = stages_mod.Lap.start(&self.stats.stages);
+            const in = d[0];
+            const out = d[1];
+            const tiles = (in / 16) * (out / 16) * unit.rate.n;
+            const banks = &self.all_banks[unit.group];
+            for (self.results[0..n_t], 0..) |q, t| {
+                const p: usize = switch (Layer.role(cur, t)) {
+                    .gate => 0,
+                    .up => 1,
+                    .down => 2,
+                };
+                const e = unit.at + Layer.localOf(cur, t);
+                @memcpy(banks.trellis[p][e * tiles ..][0..tiles], q.packed_out);
+                @memcpy(banks.suh[p][e * in ..][0..in], q.suh);
+                @memcpy(banks.svh[p][e * out ..][0..out], q.svh);
+            }
+            if (self.policy.target and !unit.down) try self.decoding.append(a, try std.Thread.spawn(.{}, decodeUnit, .{ &self.ly, banks, unit }));
+            cur.release();
+            pack_lap.mark(.pack);
+        }
+        if (self.policy.classes == null and self.policy.naming == null) {
+            var quant_buf: [160]u8 = undefined;
+            _ = try shard.writeLayer(a, self.io, self.dir, self.ly.prefix, self.layer, .{
+                .gate = bank(self.geom, self.all_banks[0], 0, self.geom.experts),
+                .up = bank(self.geom, self.all_banks[0], 1, self.geom.experts),
+                .down = bank(self.geom, self.all_banks[0], 2, self.geom.experts),
+                .rate = self.policy.rate,
+                .dec = self.policy.dec,
+                .provenance = self.policy.provenance,
+            }, &quant_buf);
+            return self.stats;
+        }
+        var groups_owned = true;
+        const groups = try a.alloc(shard.Group, self.classes.len);
+        defer if (groups_owned) a.free(groups);
+        for (groups, self.classes, self.all_banks) |*g, c, b| g.* = .{
+            .banks = .{ bank(self.geom, b, 0, c.ids.len), bank(self.geom, b, 1, c.ids.len), bank(self.geom, b, 2, c.ids.len) },
+            .rates = .{ c.gate_up, c.gate_up, c.down },
+        };
+        if (self.policy.naming) |nm| {
+            if (self.policy.double_buffer) {
+                if (self.policy.async_writer) |aw| {
+                    // Ensure target decode threads (if any) have finished reading `all_banks` before transfer.
+                    for (self.decoding.items) |th| th.join();
+                    self.decoding.clearRetainingCapacity();
+                    try aw.submitGroups(self.all_banks, groups, nm, self.policy.dec, self.policy.provenance);
+                    self.all_banks_owned = false;
+                    groups_owned = false;
+                    return self.stats;
+                }
+            }
+            try shard.writeGroupsNamed(a, self.io, self.dir, nm, groups, self.policy.dec, self.policy.provenance);
+        } else try shard.writeGroups(a, self.io, self.dir, self.ly.prefix, self.layer, groups, self.policy.dec, self.policy.provenance);
+        return self.stats;
+    }
+};
+
 pub fn convertQwenLayer(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -833,207 +1131,14 @@ pub fn convertQwenLayer(
     policy: Policy,
     hessians: ?HessianSource,
 ) !LayerStats {
-    if (geom.experts == 0 or geom.hidden % 128 != 0 or geom.inter % 128 != 0) return error.GeometryUnsupported;
-    const all_ids = try allocator.alloc(u32, geom.experts);
-    defer allocator.free(all_ids);
-    for (all_ids, 0..) |*v, e| v.* = @intCast(e);
-    const uniform = [_]Class{.{ .gate_up = policy.rate, .down = policy.rate, .ids = all_ids }};
-    const classes = policy.classes orelse &uniform;
-    const seen = try allocator.alloc(bool, geom.experts);
-    defer allocator.free(seen);
-    @memset(seen, false);
-    var covered: usize = 0;
-    for (classes) |c| for (c.ids) |e| {
-        if (e >= geom.experts or seen[e]) return error.RateGroupsInvalid;
-        seen[e] = true;
-        covered += 1;
-    };
-    if (covered != geom.experts) return error.RateGroupsInvalid;
-
-    var all_banks_owned = true;
-    const all_banks = try allocator.alloc(Banks, classes.len);
-    defer if (all_banks_owned) allocator.free(all_banks);
-    var banks_made: usize = 0;
-    defer if (all_banks_owned) for (all_banks[0..banks_made]) |*b| b.deinit(allocator);
-    while (banks_made < classes.len) : (banks_made += 1) all_banks[banks_made] = try Banks.init(allocator, geom, classes[banks_made]);
-
-    const group = @max(1, @min(policy.batch, geom.experts));
-    var units = std.ArrayList(Unit).empty;
-    defer units.deinit(allocator);
-    // The target's down Hessians run through the experts' rounded gate/up, so in target mode every gate/up bank
-    // comes first; the down banks' Hessians, computed two banks ahead, then always find theirs rounded.
-    const passes: []const ?bool = if (policy.target) &.{ false, true } else &.{null};
-    for (passes) |pass| for (classes, 0..) |c, g| {
-        var first: usize = 0;
-        while (first < c.ids.len) : (first += group) {
-            const ids = c.ids[first..@min(first + group, c.ids.len)];
-            if (pass != true) try units.append(allocator, .{ .ids = ids, .at = first, .group = g, .rate = c.gate_up, .down = false });
-            if (pass != false) try units.append(allocator, .{ .ids = ids, .at = first, .group = g, .rate = c.down, .down = true });
-        }
-    };
-    if (policy.target and units.items.len < 6) return error.TargetNeedsThreeBanks;
-    const decoded = try allocator.alloc(u16, if (policy.target) geom.experts * 2 * geom.hidden * geom.inter else 0);
-    defer allocator.free(decoded);
-    const decoded_ready = try allocator.alloc(std.atomic.Value(bool), if (policy.target) geom.experts else 0);
-    defer allocator.free(decoded_ready);
-    @memset(decoded_ready, .init(false));
-    var decoding = std.ArrayList(std.Thread).empty;
-    defer {
-        for (decoding.items) |th| th.join();
-        decoding.deinit(allocator);
-    }
-
-    var stats = LayerStats{ .experts = geom.experts };
-    const down_order = try allocator.alloc(u32, if (policy.target) geom.experts else 0);
-    defer allocator.free(down_order);
-    var early: ?EarlyDown = null;
-    defer if (early) |*ed| ed.deinit();
-    if (policy.target and hessians != null) {
-        var at: usize = 0;
-        for (units.items) |unit| if (unit.down) for (unit.ids) |e| {
-            down_order[at] = e;
-            at += 1;
-        };
-        early = try EarlyDown.init(allocator, down_order[0..at], geom);
-    }
-    const prep_pool = try metal_search.Pool.init(allocator, workerThreads() / 2);
-    defer prep_pool.deinit();
-    const feed_pool = try metal_search.Pool.init(allocator, workerThreads());
-    defer feed_pool.deinit();
-    const target_pool = if (policy.target) try metal_search.Pool.init(allocator, workerThreads()) else null;
-    defer if (target_pool) |tp| tp.deinit();
-    const ly = Layer{
-        .allocator = allocator,
-        .src = src,
-        .layer = layer,
-        .mtp = mtp,
-        .geom = geom,
-        .policy = policy,
-        .prefix = if (mtp) shard.mtp_prefix else shard.trunk_prefix,
-        .stats = &stats,
-        .pool = prep_pool,
-        .decoded = decoded,
-        .decoded_ready = decoded_ready,
-        .decoding = &decoding,
-        .target_pool = target_pool,
-        .early = if (early) |*ed| ed else null,
-    };
-    const n_units = units.items.len;
-    const events = try allocator.alloc(pool_mod.Event, 2 * n_units);
-    defer allocator.free(events);
-    @memset(events, .{});
-    const chain = Chain{ .targeted = events[0..n_units], .prepared = events[n_units..] };
-    // Host work runs three banks ahead in double-buffer mode (two ahead in target/single-buffer mode).
-    const active_slots: usize = if (policy.double_buffer and !policy.target) 4 else 3;
-    var slots_buf: [4]Slot = undefined;
-    const slots = slots_buf[0..active_slots];
-    var made: usize = 0;
-    defer for (slots[0..made]) |*sl| sl.deinit();
-    while (made < slots.len) : (made += 1) {
-        slots[made] = try Slot.init(allocator, geom, group);
-        if (policy.target) slots[made].initTarget(geom, group) catch |e| {
-            made += 1;
-            return e;
-        };
-    }
-    defer for (slots[0..made]) |*sl| if (sl.thread) |th| {
-        th.join();
-        sl.thread = null;
-    };
-    const results = try allocator.alloc(quantize.Quantized, 2 * group);
-    defer allocator.free(results);
-
-    for (0..@min(slots.len - 1, n_units)) |k| {
-        slots[k].unit = units.items[k];
-        try ly.hessians(&slots[k], hessians);
-        slots[k].thread = try std.Thread.spawn(.{}, Layer.prep, .{ &ly, &slots[k], &chain, k });
-    }
-    for (units.items, 0..) |unit, u| {
-        const cur = &slots[u % slots.len];
-        const v = u + slots.len - 1;
-        var ahead: ?Ahead = null;
-        if (v < n_units) {
-            const slot = &slots[v % slots.len];
-            slot.unit = units.items[v];
-            ahead = .{ .ly = &ly, .slot = slot, .hs = hessians, .chain = &chain, .v = v };
-        }
-        if (early) |*ed| while (!chain.prepared[u].isSet()) {
-            if (!try ed.one(&ly, hessians.?)) break;
-        };
-        var wait_lap = stages_mod.Lap.start(&stats.stages);
-        cur.thread.?.join();
-        cur.thread = null;
-        wait_lap.mark(.wait);
-        if (cur.err) |e| return e;
-
-        const d = ly.dims(unit.down);
-        const n_t = cur.tensors();
-        try metal_search.finishBatch(allocator, feed_pool, &cur.prepared.?, unit.rate, policy.dec, policy.pin_pass, &stats.stages, results[0..n_t], if (ahead) |*a| a.side() else null);
-        defer for (results[0..n_t]) |*q| q.deinit(allocator);
-        if (ahead) |*a| while (try Ahead.step(a)) {};
-        const factored = cur.prepared.?.factor_stats;
-        stats.factor_retries += factored.retries;
-        stats.factor_fallbacks += factored.fallbacks;
-        if (unit.down) stats.factor_down_ns += factored.ns else stats.factor_gate_up_ns += factored.ns;
-        var pack_lap = stages_mod.Lap.start(&stats.stages);
-        const in = d[0];
-        const out = d[1];
-        const tiles = (in / 16) * (out / 16) * unit.rate.n;
-        const banks = &all_banks[unit.group];
-        for (results[0..n_t], 0..) |q, t| {
-            const p: usize = switch (Layer.role(cur, t)) {
-                .gate => 0,
-                .up => 1,
-                .down => 2,
-            };
-            const e = unit.at + Layer.localOf(cur, t);
-            @memcpy(banks.trellis[p][e * tiles ..][0..tiles], q.packed_out);
-            @memcpy(banks.suh[p][e * in ..][0..in], q.suh);
-            @memcpy(banks.svh[p][e * out ..][0..out], q.svh);
-        }
-        if (policy.target and !unit.down) try decoding.append(allocator, try std.Thread.spawn(.{}, decodeUnit, .{ &ly, banks, unit }));
-        cur.release();
-        pack_lap.mark(.pack);
-    }
-    if (policy.classes == null and policy.naming == null) {
-        var quant_buf: [160]u8 = undefined;
-        _ = try shard.writeLayer(allocator, io, dir, ly.prefix, layer, .{
-            .gate = bank(geom, all_banks[0], 0, geom.experts),
-            .up = bank(geom, all_banks[0], 1, geom.experts),
-            .down = bank(geom, all_banks[0], 2, geom.experts),
-            .rate = policy.rate,
-            .dec = policy.dec,
-            .provenance = policy.provenance,
-        }, &quant_buf);
-        return stats;
-    }
-    var groups_owned = true;
-    const groups = try allocator.alloc(shard.Group, classes.len);
-    defer if (groups_owned) allocator.free(groups);
-    for (groups, classes, all_banks) |*g, c, b| g.* = .{
-        .banks = .{ bank(geom, b, 0, c.ids.len), bank(geom, b, 1, c.ids.len), bank(geom, b, 2, c.ids.len) },
-        .rates = .{ c.gate_up, c.gate_up, c.down },
-    };
-    if (policy.naming) |nm| {
-        if (policy.double_buffer) {
-            if (policy.async_writer) |aw| {
-                // Ensure target decode threads (if any) have finished reading `all_banks` before transfer.
-                for (decoding.items) |th| th.join();
-                decoding.clearRetainingCapacity();
-                try aw.submitGroups(all_banks, groups, nm, policy.dec, policy.provenance);
-                all_banks_owned = false;
-                groups_owned = false;
-                return stats;
-            }
-        }
-        try shard.writeGroupsNamed(allocator, io, dir, nm, groups, policy.dec, policy.provenance);
-    } else try shard.writeGroups(allocator, io, dir, ly.prefix, layer, groups, policy.dec, policy.provenance);
-    return stats;
+    const sess = try LayerSession.init(allocator, io, dir, src, layer, mtp, geom, policy, hessians);
+    defer sess.deinit();
+    return sess.finish(null);
 }
 
 fn workerThreads() usize {
     const cpus = pool_mod.cpuCount();
-    return @max(1, @min(cpus, 16) - 1);
+    return @max(1, @min(cpus, 64) - 1);
 }
 
 fn bank(geom: Geometry, banks: Banks, p: usize, experts: usize) shard.Bank {
@@ -1711,4 +1816,66 @@ test "convert: AsyncWriter matches synchronous shard writes byte-for-byte" {
     const t_async = try async_dir.readFileAlloc(io, "model-trunk-00.safetensors", t.allocator, .limited(1 << 20));
     defer t.allocator.free(t_async);
     try t.expectEqualSlices(u8, t_sync, t_async);
+}
+
+test "convert: LayerSession incremental primeOne matches direct prep and cleans up on abort" {
+    const t = std.testing;
+    const io = t.io;
+    var prng = std.Random.DefaultPrng.init(0x2026_1a4e);
+    var src_dir = t.tmpDir(.{});
+    defer src_dir.cleanup();
+    try tiny.writeSource(t.allocator, io, src_dir.dir, &prng, "model.language_model.layers");
+    var src = try source.SafetensorsSource.open(t.allocator, io, src_dir.dir);
+    defer src.deinit();
+    var out_dir = t.tmpDir(.{});
+    defer out_dir.cleanup();
+
+    const geom = Geometry{ .experts = tiny.experts, .hidden = tiny.hidden, .inter = tiny.inter };
+    const policy = Policy{
+        .rate = .{ .n = 32 },
+        .dec = .{ .codebook = .pair1, .window = .w16, .table = api.codebook_tables.indexOf("pair1-w16-v1") },
+        .batch = 1,
+        .double_buffer = true,
+    };
+    var fixed_a = FixedHessians{ .rows = 500, .scale = 40 };
+    var fixed_b = FixedHessians{ .rows = 500, .scale = 40 };
+
+    const sess_a = try LayerSession.init(t.allocator, io, out_dir.dir, &src, 0, false, geom, policy, fixed_a.source());
+    defer sess_a.deinit();
+    const sess_b = try LayerSession.init(t.allocator, io, out_dir.dir, &src, 0, false, geom, policy, fixed_b.source());
+    defer sess_b.deinit();
+
+    try t.expectEqual(@as(usize, 3), sess_a.prime_target);
+    try t.expect(try sess_a.primeOne());
+    try t.expect(try sess_a.primeOne());
+    try t.expect(!try sess_a.primeOne());
+    try t.expect(!try sess_a.primeOne());
+
+    while (try sess_b.primeOne()) {}
+
+    for (0..sess_a.prime_target) |k| {
+        sess_a.slots_buf[k].thread.?.join();
+        sess_a.slots_buf[k].thread = null;
+        sess_b.slots_buf[k].thread.?.join();
+        sess_b.slots_buf[k].thread = null;
+        try t.expect(sess_a.slots_buf[k].err == null);
+        try t.expect(sess_b.slots_buf[k].err == null);
+        const pa = &sess_a.slots_buf[k].prepared.?;
+        const pb = &sess_b.slots_buf[k].prepared.?;
+        try t.expectEqual(pa.reg.len, pb.reg.len);
+        try t.expectEqualSlices(f64, pa.means, pb.means);
+        try t.expectEqualSlices(usize, pa.factor_owner, pb.factor_owner);
+        for (pa.reg, pb.reg) |ra, rb| {
+            try t.expectEqualSlices(f32, ra.inner, rb.inner);
+            try t.expectEqualSlices(f32, ra.suh, rb.suh);
+            try t.expectEqualSlices(f32, ra.svh, rb.svh);
+        }
+        try t.expectEqual(pa.l.len, pb.l.len);
+        for (pa.l, pb.l) |la, lb| try t.expectEqualSlices(f32, la, lb);
+    }
+
+    var fixed_c = FixedHessians{ .rows = 500, .scale = 40 };
+    const sess_c = try LayerSession.init(t.allocator, io, out_dir.dir, &src, 0, false, geom, policy, fixed_c.source());
+    _ = try sess_c.primeOne();
+    sess_c.deinit();
 }

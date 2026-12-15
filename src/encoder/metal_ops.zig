@@ -165,6 +165,101 @@ pub fn mapFile(a: std.mem.Allocator, ctx: *metal_ctx.Ctx, path: []const u8, rows
     }
 }
 
+/// Capture rows read asynchronously on a background thread via pure POSIX `mmap(MAP_ANONYMOUS)` +
+/// chunked `pread` (zero Metal calls, no page-fault stalls during GPU kernels), then zero-copy
+/// wrapped into a `MappedMatrix` on the main thread via `intoMappedMatrix`.
+pub const PrefetchedMatrix = struct {
+    mapped: ?[]align(std.heap.page_size_min) u8 = null,
+    need_bytes: usize = 0,
+    rows: usize,
+    cols: usize,
+    dtype: DType,
+
+    pub fn read(a: std.mem.Allocator, path: []const u8, rows: usize, cols: usize, dtype: DType) Error!PrefetchedMatrix {
+        const need_bytes = rows * cols * dtype.itemsize();
+        const z = try a.dupeSentinel(u8, path, 0);
+        defer a.free(z);
+        const fd = std.c.open(z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+        if (fd < 0) return error.OpsFileMissing;
+        defer _ = std.c.close(fd);
+        var st: std.c.Stat = undefined;
+        if (std.c.fstat(fd, &st) != 0) return error.OpsFileMissing;
+        if (st.size < 0) return error.OpsFileShort;
+        const file_size: usize = @intCast(st.size);
+        if (file_size < need_bytes) return error.OpsFileShort;
+        if (need_bytes == 0) {
+            return .{ .mapped = null, .need_bytes = 0, .rows = rows, .cols = cols, .dtype = dtype };
+        }
+        const page = std.heap.pageSize();
+        const mapped_len = std.mem.alignForward(usize, need_bytes, page);
+        const mapped_raw = std.c.mmap(null, mapped_len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+        if (mapped_raw == std.c.MAP_FAILED) return error.OpsMmapFailed;
+        const mapped_ptr: [*]align(std.heap.page_size_min) u8 = @ptrCast(@alignCast(mapped_raw));
+        const mapped_slice = mapped_ptr[0..mapped_len];
+        errdefer _ = std.c.munmap(mapped_slice.ptr, mapped_slice.len);
+
+        var done: usize = 0;
+        const chunk: usize = 16 * 1024 * 1024;
+        while (done < need_bytes) {
+            const req = @min(need_bytes - done, chunk);
+            const got = std.c.pread(fd, mapped_slice[done..].ptr, req, @intCast(done));
+            if (got < 0) {
+                if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
+                return error.OpsFileShort;
+            }
+            if (got == 0) return error.OpsFileShort;
+            done += @intCast(got);
+        }
+        return .{ .mapped = mapped_slice, .need_bytes = need_bytes, .rows = rows, .cols = cols, .dtype = dtype };
+    }
+
+    pub fn rawBytes(self: *const PrefetchedMatrix) []const u8 {
+        if (self.mapped) |m| return m[0..self.need_bytes];
+        return &.{};
+    }
+
+    /// Main-thread Metal wrap; consumes the underlying mapping on every path.
+    pub fn intoMappedMatrix(self: *PrefetchedMatrix, ctx: *metal_ctx.Ctx) Error!MappedMatrix {
+        if (self.need_bytes == 0) {
+            const buf = try ctx.allocTracked(16);
+            return .{ .ctx = ctx, .buf = buf, .mapped = null, .tracked_cap = 16, .rows = self.rows, .cols = self.cols, .dtype = self.dtype };
+        }
+        const mapped_slice = self.mapped orelse return error.OpsFileMissing;
+        self.mapped = null;
+        if (ctx.dev.wrap(mapped_slice.ptr, mapped_slice.len)) |buf| {
+            return .{
+                .ctx = ctx,
+                .buf = buf,
+                .mapped = mapped_slice,
+                .tracked_cap = 0,
+                .rows = self.rows,
+                .cols = self.cols,
+                .dtype = self.dtype,
+            };
+        } else |_| {
+            defer _ = std.c.munmap(mapped_slice.ptr, mapped_slice.len);
+            const buf = try ctx.allocTracked(self.need_bytes);
+            @memcpy(buf.bytes()[0..self.need_bytes], mapped_slice[0..self.need_bytes]);
+            return .{
+                .ctx = ctx,
+                .buf = buf,
+                .mapped = null,
+                .tracked_cap = self.need_bytes,
+                .rows = self.rows,
+                .cols = self.cols,
+                .dtype = self.dtype,
+            };
+        }
+    }
+
+    pub fn deinit(self: *PrefetchedMatrix) void {
+        if (self.mapped) |m| {
+            _ = std.c.munmap(m.ptr, m.len);
+            self.mapped = null;
+        }
+    }
+};
+
 // ── Metal shader library (compiled once with MTLMathModeSafe = exact IEEE-754 FP32) ─────────────────
 
 const ops_prefix = "encoder_ops_v2";
