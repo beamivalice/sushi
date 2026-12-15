@@ -30,7 +30,6 @@ const HELD_MAX = slabs_mod.HELD_MAX;
 const Staged = txn_mod.Staged;
 const FillTxn = txn_mod.FillTxn;
 const PrefillTask = prefetch_mod.PrefillTask;
-const COALESCE_MAX = prefetch_mod.COALESCE_MAX;
 const Ragged = sushi_exl3.Ragged;
 
 /// Cooperative fill-wait yield hook armed by the scheduler around a streamed model's prefill or decode forward.
@@ -293,7 +292,7 @@ pub fn PrepareFor(comptime Deps: type) type {
                 at += list.items.len;
             }
             const task = try ensurePrefillTask(self);
-            var plan = try io_mod.FillPlan.init(self.allocator, spans, COALESCE_MAX, task.pool.opts.workers, false);
+            var plan = try io_mod.FillPlan.init(self.allocator, spans, task.pool.opts.coalesce_max, task.pool.opts.workers, false);
             errdefer plan.deinit();
             self.prefill_spans = spans;
             self.prefill_prep = prepared;
@@ -408,7 +407,7 @@ pub fn PrepareFor(comptime Deps: type) type {
         fn runFill(self: *Engine, layer_index: u16, spans: []const io_mod.FillSpan) !void {
             if (spans.len == 0) return;
             const pool = self.io_pool orelse return error.MissingFillPool;
-            var plan = try io_mod.FillPlan.init(self.allocator, spans, COALESCE_MAX, pool.opts.workers, false);
+            var plan = try io_mod.FillPlan.init(self.allocator, spans, pool.opts.coalesce_max, pool.opts.workers, false);
             var plan_owned = true;
             defer if (plan_owned) plan.deinit();
             var bytes: u64 = 0;

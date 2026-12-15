@@ -361,7 +361,7 @@ its reason read that trait. Named presets (`off`, `low`, `medium`, `high`, `max`
 ## I/O
 
 - `FillPool` = F_NOCACHE + F_RDAHEAD 0 positioned preads, fd cache validated by (dev, ino, size, mtime), spans sorted
-  and coalesced to 64 MiB, page-aligned bounce otherwise.
+  and coalesced to 16 MiB, page-aligned bounce otherwise.
 - **A tile span** (`FillSpan.tile`, DeepSeek-V4.1 STQ pools) is read through the worker's bounce buffer and permuted
   into the slab by `layout.tileMajor`, in place of the direct read or the bounce copy. It is never coalesced with a
   neighbour, so a job is one projection of one expert (at most ~6 MB) and the bounce the ledger already bills

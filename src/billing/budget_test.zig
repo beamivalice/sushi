@@ -397,11 +397,11 @@ test "the expert cache resolves from --ssd-budget-gb" {
 
     const from_budget = try resolveExpertCache(60 * GiB, &cfg, split, false, fused);
     try t.expect(from_budget.ledger != null);
-    try t.expectEqual(@as(u16, 102), from_budget.ledger.?.slots_per_layer);
+    try t.expectEqual(@as(u16, 104), from_budget.ledger.?.slots_per_layer);
     try t.expectEqual(from_budget.ledger.?.cache_bytes, from_budget.cache_bytes);
 
     const with_mtp = try resolveExpertCache(60 * GiB, &cfg, split, true, fused);
-    try t.expectEqual(@as(u16, 91), with_mtp.ledger.?.slots_per_layer);
+    try t.expectEqual(@as(u16, 93), with_mtp.ledger.?.slots_per_layer);
 
     const no_budget = try resolveExpertCache(0, &cfg, split, false, fused);
     try t.expectEqual(@as(u64, 0), no_budget.cache_bytes);
@@ -808,7 +808,7 @@ test "the ssd budget falls back to the per-model setting, and a non-streaming mo
     cfg.moe_intermediate_size = 640;
     const split = model_weights.ResidentSplit{ .trunk = 9_900_000_000, .mtp = 5_200_000_000 };
     const via_setting = try resolveExpertCache(resolveSsdBudget(0, 60, true).bytes, &cfg, split, false, 9_830_400);
-    try t.expectEqual(@as(u16, 102), via_setting.ledger.?.slots_per_layer);
+    try t.expectEqual(@as(u16, 104), via_setting.ledger.?.slots_per_layer);
 }
 
 test "EXL3 streaming CPU settings budget engages the EXL3 loader" {
@@ -1038,11 +1038,11 @@ test "solveMemoryBudgetForPack: streamed Hy4 fills slabs in place with zero fill
     bills_server_state.server_config.max_context_size = 500_000;
     settings_resolve.launch.prefill_chunk_min = null;
 
-    // 1. Legacy --ssd-budget-gb 41 plan: raw prefill_peak_bytes is > 3 GB, yet billed expert_fill_peak_bytes is 0,
+    // 1. Legacy --ssd-budget-gb 41 plan: raw prefill_peak_bytes is > 2 GB, yet billed expert_fill_peak_bytes is 0,
     //    loadStagingBytes equals workspace_bytes (union_meta_bytes only), and warmFloorChunkBytes matches resident.
     const plan_41 = try planFromPack(&pack, 41 * GiB, true);
     try testing.expect(!plan_41.cache.resident);
-    try testing.expect(plan_41.cache.prefill_peak_bytes > 3_000_000_000);
+    try testing.expect(plan_41.cache.prefill_peak_bytes > 2_000_000_000);
     var planned = pack.streamed;
     applyStreamingPlan(&planned, plan_41, 41 * GiB);
     try testing.expectEqual(@as(u64, 0), planned.expert_fill_peak_bytes);
@@ -1664,9 +1664,9 @@ test "issue #483: streamed --loop memory-budget-gb bills loop weights and extra 
     try testing.expect(!pack_loop_preload.streamed.loop.active);
     try testing.expectEqual(ple_cache_bytes + loop_adapter_weights, admission.residentExtra(&pack_loop_preload.streamed));
 
-    // 1. At 24 GiB with 131k context, stock fits while depth-3 looped reasoning honestly returns `.too_small`
+    // 1. At 23 GiB with 131k context, stock fits while depth-3 looped reasoning honestly returns `.too_small`
     //    (previously the solver ignored loop weights & extra layers, promised `.fits`, and crashed at `open`/`seal`).
-    const tight_budget: u64 = 24 * GiB;
+    const tight_budget: u64 = 23 * GiB;
     const tight_off = try solveMemoryBudgetForPack(&pack_off, tight_budget, false, 0, false);
     const tight_loop = try solveMemoryBudgetForPack(&pack_loop_preload, tight_budget, false, 0, false);
     try testing.expect(tight_off == .fits);
