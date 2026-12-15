@@ -2503,7 +2503,10 @@ fn ldlqBatch(
     var rings: [ldlq_lanes]RingSlot = .{ .{}, .{} };
     defer for (&rings) |*r| r.deinit(ctx);
 
-    const n_split = @max(1, @min(ldlq_lanes, count));
+    // Splitting small tile batches (<= 2048 tiles) across two LDLQ lanes under-fills wide Apple GPUs
+    // (wave quantization costs ~10-20% per tile) for minimal CPU feedback overlap; keep them in one
+    // full-width launch and reserve dual-lane overlap for larger hidden dimensions (> 2048 tiles).
+    const n_split = if (count * out_tiles <= 2048) @as(usize, 1) else @max(1, @min(ldlq_lanes, count));
     var single_threaded_blas = false;
     if (gpu_feedback) {
         for (0..n_split) |li| {
