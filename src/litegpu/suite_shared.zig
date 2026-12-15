@@ -1272,6 +1272,7 @@ pub const cases = [_]h.TestCase{
     .{ .suite = "shared", .name = "shared/sampler_draw_f32", .run = testSamplerDrawF32 },
     .{ .suite = "shared", .name = "shared/sampler_reject_f32", .run = testSamplerRejectF32 },
     .{ .suite = "shared", .name = "shared/exl3_k4_gemm_bn64", .run = testExl3K4GemmBn64 },
+    .{ .suite = "shared", .name = "shared/exl3_pair1_nax_tiers", .run = testExl3Pair1NaxTiers },
 };
 
 pub const suite: h.SuiteSpec = .{
@@ -1571,8 +1572,8 @@ fn testExl3K4GemmBn64(ctx: *Context) !void {
     Context.bindBuffer(pass, bws, 5);
     Context.bindBuffer(pass, bwl, 6);
     Context.bindBuffer(pass, by, 7);
-    // One BN=64 column TG (grid.x selects the 64-col block), one window (grid.y).
-    pass.dispatchGroups(.{ .x = ODIM / 64, .y = 1, .z = 1 }, .{ .x = 128, .y = 1, .z = 1 });
+    // One BN=64 8-SG column TG (256 threads, grid.x selects the 64-col block), one window (grid.y).
+    pass.dispatchGroups(.{ .x = ODIM / 64, .y = 1, .z = 1 }, .{ .x = 256, .y = 1, .z = 1 });
     _ = try ctx.commitAndVerify(pass, &.{ bx, bxs, bt, beids, bws, bwl, by });
 
     // Host reference: i8*i8 -> i32, * xs * sw_f32 -> f16. Compares ALL 64 cols, so a
@@ -1586,6 +1587,141 @@ fn testExl3K4GemmBn64(ctx: *Context) !void {
         }
     }
     try ctx.expectStats(math.compareF16Bits(by.payloadConstAs(u16), ref, 5e-2, 2e-2), "k4_gemm_nax_i8_tm_bn64 vs ref (cT0+cT1)");
+}
+
+// ── Test 15: PAIR1 M5 Max NAX upgrades (BM=32 BN=64 & 8-SG 64x64, pack & pair-major, ragged M) ──
+fn testExl3Pair1NaxTiers(ctx: *Context) !void {
+    const a = ctx.alloc();
+    const Case = struct {
+        label: []const u8,
+        kernel: []const u8,
+        tile_major: bool,
+        tg_threads: u32,
+        bn: usize,
+        nhw: usize,
+        idim: usize,
+        odim: usize,
+        rows: usize,
+        seed: u64,
+    };
+    const cases_list = [_]Case{
+        .{ .label = "bm32_pack_n28_m17", .kernel = "sushi_exl3_moe_i8_bm32_pair1", .tile_major = false, .tg_threads = 128, .bn = 64, .nhw = 28, .idim = 256, .odim = 128, .rows = 17, .seed = 0x54A0_1501 },
+        .{ .label = "bm32_tm_n40_m33", .kernel = "sushi_exl3_moe_i8_bm32_tm_pair1", .tile_major = true, .tg_threads = 128, .bn = 64, .nhw = 40, .idim = 384, .odim = 128, .rows = 33, .seed = 0x54A0_1502 },
+        .{ .label = "bn64_8sg_pack_n56_m65", .kernel = "sushi_exl3_k4_gemm_nax_i8_bn64_pair1", .tile_major = false, .tg_threads = 256, .bn = 64, .nhw = 56, .idim = 384, .odim = 128, .rows = 65, .seed = 0x54A0_1503 },
+        .{ .label = "bn64_8sg_tm_n40_m64", .kernel = "sushi_exl3_k4_gemm_nax_i8_tm_bn64_pair1", .tile_major = true, .tg_threads = 256, .bn = 64, .nhw = 40, .idim = 256, .odim = 128, .rows = 64, .seed = 0x54A0_1504 },
+    };
+    const dec: exl3_fmt.Decode = .{ .codebook = .pair1, .window = .w16 };
+    for (cases_list) |c| {
+        const rate: exl3_fmt.Rate = .{ .n = @intCast(c.nhw) };
+        const wscale = exl3_fmt.int8WeightScale(dec, rate) orelse return error.InvalidScale;
+        const it = c.idim / 16;
+        const ot = c.odim / 16;
+        const kb = c.idim / 128;
+        const e_hw = it * ot * c.nhw;
+
+        var rng = math.Rng.init(c.seed);
+        const trellis_pack = try a.alloc(u16, e_hw);
+        fillRandomTrellis(&rng, trellis_pack);
+        const trellis_gpu = if (c.tile_major) blk: {
+            const pm = try a.alloc(u16, e_hw);
+            packToPairMajor(trellis_pack, pm, it, ot, c.nhw);
+            break :blk pm;
+        } else trellis_pack;
+
+        const w_inner = try a.alloc(u16, c.idim * c.odim);
+        exl3_fmt.reconstructInner(trellis_pack, c.idim, c.odim, rate, dec, w_inner);
+        const inv_sw_h: f16 = @bitCast(wscale.inv_sw_h_bits);
+        const w_i8 = try a.alloc(i8, c.idim * c.odim);
+        for (w_inner, 0..) |wb, idx| {
+            // PAIR1 folds 1/4096 into inv_sw_h and adds 0.375h bias (= 1536 / 4096) before byte extract.
+            const wf: f16 = @as(f16, @bitCast(wb)) * @as(f16, 1.0 / 4096.0);
+            const qh: f16 = @mulAdd(f16, wf, inv_sw_h, @as(f16, 0.375));
+            w_i8[idx] = @bitCast(@as(u8, @truncate(@as(u16, @bitCast(qh)))));
+        }
+
+        const x_i8 = try a.alloc(i8, c.rows * c.idim);
+        const xs = try a.alloc(f32, c.rows * kb);
+        for (x_i8) |*v| v.* = rng.nextI8(60);
+        for (xs) |*v| v.* = 0.004 + @abs(rng.nextF32(0.01));
+        const eids = try a.alloc(u32, c.rows);
+        @memset(eids, 0);
+        // Split into 1 or 2 windows of <=64 rows so ragged 65-row runs exercise both windows.
+        const nwin: usize = (c.rows + 63) / 64;
+        var wstarts_buf: [2]u32 = .{ 0, 64 };
+        var wnlive_buf: [2]u32 = .{ @intCast(@min(c.rows, 64)), @intCast(if (c.rows > 64) c.rows - 64 else 0) };
+
+        const res = try ctx.resolveCatalog(
+            c.kernel,
+            &.{
+                .{ .name = "x", .dtype = .int8 },
+                .{ .name = "xs", .dtype = .float32 },
+                .{ .name = "trellis", .dtype = .uint16 },
+                .{ .name = "eids", .dtype = .uint32 },
+                .{ .name = "wstarts", .dtype = .uint32 },
+                .{ .name = "wnlive", .dtype = .uint32 },
+            },
+            &.{.float16},
+            &.{
+                .{ .name = "NHW", .value = .{ .int = @intCast(c.nhw) } },
+                .{ .name = "IDIM", .value = .{ .int = @intCast(c.idim) } },
+                .{ .name = "ODIM", .value = .{ .int = @intCast(c.odim) } },
+                .{ .name = "WIN", .value = .{ .int = 64 } },
+                .{ .name = "INV_SW_H", .value = .{ .int = @intCast(wscale.inv_sw_h_bits) } },
+                .{ .name = "IT_STRIDE", .value = .{ .int = 0 } },
+                .{ .name = "OT_STRIDE", .value = .{ .int = 0 } },
+                .{ .name = "IT_LO", .value = .{ .int = 0 } },
+                .{ .name = "OT_LO", .value = .{ .int = 0 } },
+            },
+        );
+        const pipe = try ctx.pipelineFromResolved(&res);
+        defer pipe.release();
+
+        const bx = try ctx.allocInputSlice(i8, x_i8);
+        defer bx.release();
+        const bxs = try ctx.allocInputSlice(f32, xs);
+        defer bxs.release();
+        const bt = try ctx.allocInputSlice(u16, trellis_gpu);
+        defer bt.release();
+        const beids = try ctx.allocInputSlice(u32, eids);
+        defer beids.release();
+        const bws = try ctx.allocInputSlice(u32, wstarts_buf[0..nwin]);
+        defer bws.release();
+        const bwl = try ctx.allocInputSlice(u32, wnlive_buf[0..nwin]);
+        defer bwl.release();
+        const by = try ctx.allocOutput(c.rows * c.odim * @sizeOf(u16));
+        defer by.release();
+
+        const x_shape = [_]i32{ @intCast(c.rows), @intCast(c.idim) };
+        const pass = ctx.dev.begin();
+        pass.pipeline(pipe);
+        Context.bindBuffer(pass, bx, 0);
+        pass.bytes(std.mem.sliceAsBytes(&x_shape), 1);
+        Context.bindBuffer(pass, bxs, 2);
+        Context.bindBuffer(pass, bt, 3);
+        Context.bindBuffer(pass, beids, 4);
+        Context.bindBuffer(pass, bws, 5);
+        Context.bindBuffer(pass, bwl, 6);
+        Context.bindBuffer(pass, by, 7);
+        pass.dispatchGroups(.{ .x = c.odim / c.bn, .y = nwin, .z = 1 }, .{ .x = c.tg_threads, .y = 1, .z = 1 });
+        _ = try ctx.commitAndVerify(pass, &.{ bx, bxs, bt, beids, bws, bwl, by });
+
+        const ref = try a.alloc(f32, c.rows * c.odim);
+        for (0..c.rows) |r| {
+            for (0..c.odim) |o| {
+                var fsum: f32 = 0.0;
+                for (0..kb) |bi| {
+                    var acc: i32 = 0;
+                    for (0..128) |kk| {
+                        const k_idx = bi * 128 + kk;
+                        acc += @as(i32, x_i8[r * c.idim + k_idx]) * @as(i32, w_i8[k_idx * c.odim + o]);
+                    }
+                    fsum = @mulAdd(f32, @floatFromInt(acc), xs[r * kb + bi], fsum);
+                }
+                ref[r * c.odim + o] = math.roundF16(fsum * wscale.sw_f32);
+            }
+        }
+        try ctx.expectStats(math.compareF16Bits(by.payloadConstAs(u16), ref, 5e-2, 2e-2), c.label);
+    }
 }
 
 // ── Test 13: sushi_sampler_reject_f32 (V=4096 > 32, route=1 & route=2, exact adjudication) ──

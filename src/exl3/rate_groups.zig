@@ -25,6 +25,7 @@ const project_rows = @import("project_rows.zig");
 const linear = @import("linear.zig");
 const trunk_gemm = @import("trunk_gemm.zig");
 const bn128 = @import("moe_i8_bn128.zig");
+const moe_i8_bm32 = @import("moe_i8_bm32.zig");
 const moe_i8_bn64 = @import("moe_i8_bn64.zig");
 
 comptime {
@@ -1555,12 +1556,15 @@ pub fn moeDecodeClampedSharedFusedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: 
     // TP-sharded resident banks (`inter_lo != null` / `inter_stride != 0`) keep unsharded
     // `[experts, inter_stride]` scale arrays; `midLoraStageFor` lacks resident scale indexing.
     if (valid_lora != null and (rb.inter_lo != null or rb.inter_stride != 0)) return null;
-    if (dp.routed_nax_prefill and valid_lora == null and opts.keep == null and opts.expand == null and limit >= 0 and nslots == rows * topk and mlx.mlx_array_dtype(slots) == .uint32 and rb.count <= DIRECT_PLANES and sharedServed(se, rb)) {
-        if (try moePrefillSharedFusedFromWith(s, x, .{ .filled = .{ .rb = rb, .early = null } }, slots, scores, topk, limit, se, true, .float32)) |y| {
-            routed_nax_calls += 1;
-            if (out_dtype == .float32) return y;
-            defer _ = mlx.mlx_array_free(y);
-            return try cast(s, y, out_dtype);
+    if ((dp.routed_nax_i8 or dp.routed_nax_prefill) and valid_lora == null and opts.keep == null and opts.expand == null and limit >= 0 and nslots == rows * topk and mlx.mlx_array_dtype(slots) == .uint32 and rb.count <= DIRECT_PLANES and sharedServed(se, rb)) {
+        const use_i8 = dp.routed_nax_i8 and rateGroupsInt8Serves(rb, kernels.activeDecode()) and sharedInt8Serves(se, rb);
+        if (use_i8 or dp.routed_nax_prefill) {
+            if (try moePrefillSharedFusedFromWith(s, x, .{ .filled = .{ .rb = rb, .early = null } }, slots, scores, topk, limit, se, !use_i8, .float32)) |y| {
+                routed_nax_calls += 1;
+                if (out_dtype == .float32) return y;
+                defer _ = mlx.mlx_array_free(y);
+                return try cast(s, y, out_dtype);
+            }
         }
     }
     var pc: [max_groups]rg_kernels.RateClass = undefined;
@@ -2138,7 +2142,12 @@ pub fn moeDecodeClamped(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, 
 /// Zero-FFI pre-check for the sorted NAX decode arm: every dtype query and `policy.raggedDecodeArm` runs only
 /// when it holds, so a call that stays on SIMD decode reads no array metadata.
 pub fn routedNaxPrecheck(dp: policy.DecodePolicy, rows: c_int, nslots: c_int, topk: c_int, limit: c_int, has_shared: bool, has_gate: bool, has_expand: bool) bool {
-    return dp.routed_nax_prefill and !has_gate and limit >= 0 and nslots == rows * topk and
+    return routedNaxPrecheckFor(dp, rows, nslots, topk, limit, has_shared, has_gate, has_expand, false);
+}
+
+pub fn routedNaxPrecheckFor(dp: policy.DecodePolicy, rows: c_int, nslots: c_int, topk: c_int, limit: c_int, has_shared: bool, has_gate: bool, has_expand: bool, use_i8: bool) bool {
+    const routed_on = if (use_i8) dp.routed_nax_i8 else dp.routed_nax_prefill;
+    return routed_on and !has_gate and limit >= 0 and nslots == rows * topk and
         (rows > @as(c_int, @intCast(policy.DECODE_ROWS_MAX)) or (!has_shared and !has_expand)) and
         (!has_expand or has_shared);
 }
@@ -2146,8 +2155,12 @@ pub fn routedNaxPrecheck(dp: policy.DecodePolicy, rows: c_int, nslots: c_int, to
 /// The sorted NAX arm for `moeDecodeClampedWith`: the cheap pre-check first, then the dtype queries and
 /// `policy.raggedDecodeArm`.
 pub fn sortedNaxArm(dp: policy.DecodePolicy, x: mlx.mlx_array, slots: mlx.mlx_array, scores: mlx.mlx_array, shared: ?mlx.mlx_array, gate: ?mlx.mlx_array, expand: ?StreamExpand, rows: c_int, nslots: c_int, topk: c_int, limit: c_int, finish_dt: mlx.mlx_dtype) policy.RaggedDecodeArm {
+    return sortedNaxArmFor(dp, x, slots, scores, shared, gate, expand, rows, nslots, topk, limit, finish_dt, false);
+}
+
+pub fn sortedNaxArmFor(dp: policy.DecodePolicy, x: mlx.mlx_array, slots: mlx.mlx_array, scores: mlx.mlx_array, shared: ?mlx.mlx_array, gate: ?mlx.mlx_array, expand: ?StreamExpand, rows: c_int, nslots: c_int, topk: c_int, limit: c_int, finish_dt: mlx.mlx_dtype, use_i8: bool) policy.RaggedDecodeArm {
     if (expand) |e| if (e.fp32) return .simd_decode;
-    if (!routedNaxPrecheck(dp, rows, nslots, topk, limit, shared != null, gate != null, expand != null)) return .simd_decode;
+    if (!routedNaxPrecheckFor(dp, rows, nslots, topk, limit, shared != null, gate != null, expand != null, use_i8)) return .simd_decode;
     const xdt = mlx.mlx_array_dtype(x);
     const shared_dtypes_ok = if (shared) |sh| blk: {
         const sh_dt = mlx.mlx_array_dtype(sh);
@@ -2162,7 +2175,7 @@ pub fn sortedNaxArm(dp: policy.DecodePolicy, x: mlx.mlx_array, slots: mlx.mlx_ar
         }
         break :blk sh_dt == finish_dt or sh_dt == .bfloat16;
     } else true;
-    return policy.raggedDecodeArm(
+    return policy.raggedDecodeArmFor(
         dp,
         rows,
         nslots,
@@ -2174,6 +2187,7 @@ pub fn sortedNaxArm(dp: policy.DecodePolicy, x: mlx.mlx_array, slots: mlx.mlx_ar
         mlx.mlx_array_dtype(slots) == .uint32,
         xdt == .bfloat16 or xdt == .float16,
         shared_dtypes_ok,
+        use_i8,
     );
 }
 
@@ -2187,13 +2201,14 @@ pub fn moeDecodeClampedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragg
     if (opts.routed_nax_off) ov.routed_nax_off = true;
     if (!policy.tileMajorAdmitted(geo, ov.funnel_off)) return error.Exl3TileMajorNeedsFunnel;
     const rows = mlx.getShape(x)[0];
-    const need_slots = policy.standalonePrepared(geo, rows, ov) or rows >= policy.ROUTED_NAX_MIN_ROWS;
+    const need_slots = policy.standalonePrepared(geo, rows, ov) or rows >= policy.ROUTED_NAX_I8_MIN_ROWS;
     const nslots: c_int = if (need_slots) @intCast(mlx.mlx_array_size(slots)) else 0;
     const dp = policy.decodePolicy(.none, geo, rows, nslots, device.current(), false, ov);
     const finish_dt = opts.nax_out_dtype orelse out_dtype;
-    const arm = sortedNaxArm(dp, x, slots, scores, shared, gate, opts.expand, rows, nslots, topk, limit, finish_dt);
+    const use_i8 = !opts.force_bf16 and dp.routed_nax_i8 and rateGroupsInt8Serves(rb, kernels.activeDecode());
+    const arm = sortedNaxArmFor(dp, x, slots, scores, shared, gate, opts.expand, rows, nslots, topk, limit, finish_dt, use_i8);
     if (arm != .simd_decode) {
-        const force_bf16 = opts.force_bf16 or rows <= @as(c_int, @intCast(policy.DECODE_ROWS_MAX));
+        const force_bf16 = opts.force_bf16 or !use_i8;
         const y = try moePrefillFromWith(
             s,
             x,
@@ -2264,6 +2279,7 @@ const GroupWindows = struct {
     per_all: c_int,
     n: c_int,
     sparse_verify: bool = false,
+    moe_i8_schedule: ?policy.MoeI8Schedule = null,
 
     // Both scans pack each group's live windows from its segment start, one or more slots apiece.
     pub fn dispatchLen(w: GroupWindows, experts: u32) c_int {
@@ -2633,7 +2649,7 @@ fn gemmPlaneOn(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, g: u
     defer _ = mlx.mlx_array_free(nlives);
     try mlx.check(mlx.mlx_slice(&nlives, w.nlives, &[_]c_int{lo}, 1, &[_]c_int{lo + len}, 1, &[_]c_int{1}, 1, s));
     const trellis = projOf(rb.views[g], pi).trellis;
-    const tab: kernels.WindowTable = .{ .starts = starts, .nlives = nlives, .nwin = len, .sparse_verify = w.sparse_verify };
+    const tab: kernels.WindowTable = .{ .starts = starts, .nlives = nlives, .nwin = len, .sparse_verify = w.sparse_verify, .moe_i8_schedule = w.moe_i8_schedule };
     const order: kernels.TileOrder = if (rb.tile_major) .tile_major else .pack;
     if (x == .i8 or rb.inter_lo != null) {
         const tiles: kernels.TileView = if (rb.inter_lo) |inter_lo|
@@ -2646,10 +2662,48 @@ fn gemmPlaneOn(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, g: u
             if (ts.len != 4) return error.BadExl3Shape;
             break :blk .{ .it = ts[1], .ot = ts[2] };
         };
-        if (x == .i8 and w.sparse_verify and bn128.serves(tiles, order))
-            return kernels.residentGemmSorted(s, x.i8.q, x.i8.scales, trellis, w.local, win, tab, order, tiles, into);
-        if (x == .i8 and (int8_bn64_force orelse true) and moe_i8_bn64.serves(tiles, order))
-            return moe_i8_bn64.gemmSorted(s, x.i8.q, x.i8.scales, trellis, w.local, win, tab, tiles, into);
+        if (x == .i8) {
+            const allow_bn128 = !@import("builtin").is_test or bn128.moe_i8_bn128_force != false;
+            const allow_bm32 = !@import("builtin").is_test or moe_i8_bm32.force != false;
+            if (w.sparse_verify and allow_bn128 and bn128.serves(tiles, order))
+                return kernels.residentGemmSorted(s, x.i8.q, x.i8.scales, trellis, w.local, win, tab, order, tiles, into);
+            if (@import("builtin").is_test and moe_i8_bm32.force == true and moe_i8_bm32.serves(tiles, order))
+                return moe_i8_bm32.gemmSorted(s, x.i8.q, x.i8.scales, trellis, w.local, win, tab, order, tiles, into);
+            if (int8_bn64_force) |f_bn64| {
+                if (f_bn64 and moe_i8_bn64.serves(tiles, order))
+                    return moe_i8_bn64.gemmSortedOrdered(s, x.i8.q, x.i8.scales, trellis, w.local, win, tab, order, tiles, into, kernels.activeDecode());
+                var bn32_tab = tab;
+                bn32_tab.sparse_verify = false;
+                bn32_tab.moe_i8_schedule = .bm64_bn32;
+                if (rb.inter_lo != null) return kernels.residentGemmSorted(s, x.i8.q, x.i8.scales, trellis, w.local, win, bn32_tab, order, tiles, into);
+                return if (into) |t|
+                    kernels.innerGemmSortedTableOrderedI8Into(s, x.i8, trellis, w.local, win, true, bn32_tab, order, t)
+                else
+                    kernels.innerGemmSortedTableOrderedI8(s, x.i8, trellis, w.local, win, true, bn32_tab, order);
+            }
+            const sched = w.moe_i8_schedule orelse .bm32_bn64;
+            switch (sched) {
+                .bm16_bn128 => {
+                    if (allow_bn128 and bn128.serves(tiles, order))
+                        return kernels.residentGemmSorted(s, x.i8.q, x.i8.scales, trellis, w.local, win, tab, order, tiles, into);
+                    if (allow_bm32 and moe_i8_bm32.serves(tiles, order))
+                        return moe_i8_bm32.gemmSorted(s, x.i8.q, x.i8.scales, trellis, w.local, win, tab, order, tiles, into);
+                    if (moe_i8_bn64.serves(tiles, order))
+                        return moe_i8_bn64.gemmSortedOrdered(s, x.i8.q, x.i8.scales, trellis, w.local, win, tab, order, tiles, into, kernels.activeDecode());
+                },
+                .bm32_bn64 => {
+                    if (allow_bm32 and moe_i8_bm32.serves(tiles, order))
+                        return moe_i8_bm32.gemmSorted(s, x.i8.q, x.i8.scales, trellis, w.local, win, tab, order, tiles, into);
+                    if (moe_i8_bn64.serves(tiles, order))
+                        return moe_i8_bn64.gemmSortedOrdered(s, x.i8.q, x.i8.scales, trellis, w.local, win, tab, order, tiles, into, kernels.activeDecode());
+                },
+                .bm64_bn64_8sg => {
+                    if (moe_i8_bn64.serves(tiles, order))
+                        return moe_i8_bn64.gemmSortedOrdered(s, x.i8.q, x.i8.scales, trellis, w.local, win, tab, order, tiles, into, kernels.activeDecode());
+                },
+                .bm64_bn32 => {},
+            }
+        }
         if (rb.inter_lo != null) return switch (x) {
             .f16 => |a| kernels.residentGemmSorted(s, a, null, trellis, w.local, win, tab, order, tiles, into),
             .i8 => |p| kernels.residentGemmSorted(s, p.q, p.scales, trellis, w.local, win, tab, order, tiles, into),
@@ -2841,6 +2895,7 @@ fn moePrefillFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slo
     const win = if (use_i8) kernels.GEMM_I8_WINDOW_MAX_ROWS else kernels.gemmWindowRows();
     var sw = try sortAndWindows(s, rb, slots, n, win);
     sw.w.sparse_verify = use_i8 and bn128.preferFor(rows, rb.experts, topk, if (rb.tile_major) .tile_major else .pack);
+    sw.w.moe_i8_schedule = if (use_i8) (if (sw.w.sparse_verify) .bm16_bn128 else policy.moeI8Schedule(rows, rb.experts, topk, rb.tile_major)) else null;
     defer sw.deinit();
     var prep0: ?PrepAct = null;
     var prep1: ?PrepAct = null;
@@ -3167,6 +3222,7 @@ fn moePrefillSharedFusedFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: Plane
     const win = if (routed_i8) kernels.GEMM_I8_WINDOW_MAX_ROWS else kernels.gemmWindowRows();
     var sw = try sortAndWindows(s, rb, slots, n, win);
     sw.w.sparse_verify = routed_i8 and bn128.preferFor(rows, rb.experts, topk, if (rb.tile_major) .tile_major else .pack);
+    sw.w.moe_i8_schedule = if (routed_i8) (if (sw.w.sparse_verify) .bm16_bn128 else policy.moeI8Schedule(rows, rb.experts, topk, rb.tile_major)) else null;
     defer sw.deinit();
     const zeros = try zerosU32(s, rows);
     defer _ = mlx.mlx_array_free(zeros);

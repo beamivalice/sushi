@@ -1574,7 +1574,7 @@ pub fn makeWarmPipelines(xfm: *Trunk, chunk: usize, beside: usize) !bool {
     //    active INT8/EXL3 cliffs, `beside`, and `wide_chunk`, plus QSA gather ceilings & MTP history.
     const wctx = wideProbeContext(xfm, wide_chunk, p.reach);
     var cliffs_buf: [9]usize = undefined;
-    const cliffs = wideProbeWidths(wctx.r_use, wctx.span_lm, wctx.no_cadence, wctx.nax_avail, wctx.affine_on, wctx.fp8_block_on, wctx.mxfp8_on, &cliffs_buf);
+    const cliffs = wideProbeWidthsFor(xfm, wide_chunk, p.reach, &cliffs_buf);
     var wide_buf: [18]usize = undefined;
     const wide_widths = coveringWarmWideWidths(narrow_cap, wide_chunk, beside_use, cliffs, &wide_buf);
     for (wide_widths) |rw| {
@@ -2555,6 +2555,7 @@ const WideProbeContext = struct {
     affine_on: bool,
     fp8_block_on: bool,
     mxfp8_on: bool,
+    moe_bm32_tail: usize,
 };
 
 fn wideProbeContext(xfm: *const Trunk, rows: usize, reach: usize) WideProbeContext {
@@ -2576,12 +2577,24 @@ fn wideProbeContext(xfm: *const Trunk, rows: usize, reach: usize) WideProbeConte
         .affine_on = affine_on,
         .fp8_block_on = !fp8_ref and fp8_int8.blockEnabled() and trunkHasFp8Block(xfm),
         .mxfp8_on = !fp8_ref and fp8_int8.mxfp8Enabled() and trunkHasMxfp8(xfm),
+        .moe_bm32_tail = exl3.policy.moeI8Bm32WarmRows(r_use, xfm.config.num_experts, @intCast(xfm.config.num_experts_per_tok)),
     };
 }
 
 fn wideProbeWidthsFor(xfm: *const Trunk, rows: usize, reach: usize, buf: *[9]usize) []const usize {
     const ctx = wideProbeContext(xfm, rows, reach);
-    return wideProbeWidths(ctx.r_use, ctx.span_lm, ctx.no_cadence, ctx.nax_avail, ctx.affine_on, ctx.fp8_block_on, ctx.mxfp8_on, buf);
+    var pre_buf: [3]usize = .{ 0, 0, 0 };
+    const pre = preThresholdWidths(ctx.r_use, ctx.nax_avail, ctx.affine_on, ctx.fp8_block_on, ctx.mxfp8_on, &pre_buf);
+    var pre_fixed: [3]usize = .{ 0, 0, 0 };
+    for (pre, 0..) |v, i| pre_fixed[i] = v;
+    return plan.cliffs.wideCliffWidths(.{
+        .rows = ctx.r_use,
+        .span_lm = ctx.span_lm,
+        .extra = ctx.no_cadence,
+        .nax_avail = ctx.nax_avail,
+        .pre_thresholds = pre_fixed,
+        .moe_bm32_tail = ctx.moe_bm32_tail,
+    }, buf);
 }
 
 fn warmWideMlpRows(xfm: *Trunk, rows: usize, reach: usize) !void {
@@ -2609,7 +2622,7 @@ pub fn regionAt(xfm: *Trunk, p: *Plans, rows: usize) !plan.region.Need {
     const r_use = ctx.r_use;
     const span_lm = ctx.span_lm;
     var widths_buf: [9]usize = undefined;
-    const widths = wideProbeWidths(ctx.r_use, ctx.span_lm, ctx.no_cadence, ctx.nax_avail, ctx.affine_on, ctx.fp8_block_on, ctx.mxfp8_on, &widths_buf);
+    const widths = wideProbeWidthsFor(xfm, rows, p.reach, &widths_buf);
     try warmWideMlpRows(xfm, rows, p.reach);
     var most: plan.region.Need = .{};
     for (widths) |r| {

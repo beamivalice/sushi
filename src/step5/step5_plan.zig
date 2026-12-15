@@ -580,6 +580,7 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
         .rows = rows,
         .span_lm = span,
         .nax_avail = exl3.kernels.gemmNaxOn(),
+        .moe_bm32_tail = exl3.policy.moeI8Bm32WarmRows(rows, m.config.moe_num_experts, @intCast(m.config.moe_top_k)),
     }, &widths_buf);
     var most: plan.region.Need = .{};
     const rsize: usize = if (m.config.sparse_config.enabled) m.config.sparse_config.region_block_size else 8;
