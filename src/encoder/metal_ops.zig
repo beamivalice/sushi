@@ -94,13 +94,14 @@ pub const MappedMatrix = struct {
     }
 
     pub fn deinit(self: *MappedMatrix) void {
-        // Release Metal buffer BEFORE unmapping the backing pages.
+        // Release Metal buffer and commit residency removal BEFORE unmapping the backing pages.
         if (self.tracked_cap > 0) {
             self.ctx.releaseTracked(self.buf, self.tracked_cap);
         } else {
             self.buf.release();
         }
         if (self.mapped) |m| {
+            metal.commitResident();
             _ = std.c.munmap(m.ptr, m.len);
             self.mapped = null;
         }
@@ -131,6 +132,7 @@ pub fn mapFile(a: std.mem.Allocator, ctx: *metal_ctx.Ctx, path: []const u8, rows
     defer _ = std.c.close(fd);
     var st: std.c.Stat = undefined;
     if (std.c.fstat(fd, &st) != 0) return error.OpsFileMissing;
+    if (st.size < 0) return error.OpsFileShort;
     const file_size: usize = @intCast(st.size);
     if (file_size < need_bytes) return error.OpsFileShort;
     if (need_bytes == 0) {

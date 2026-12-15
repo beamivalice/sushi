@@ -229,6 +229,10 @@ pub const Grams = struct {
         } else {
             if (a_ptr.*.?.rows != x.cols or a_ptr.*.?.cols != x.cols) return error.TrunkSourceShape;
         }
+        errdefer if (beta == 0.0) {
+            a_ptr.*.?.deinit();
+            a_ptr.* = null;
+        };
         const pass = try self.ctx.beginSecondary();
         metal_ops.encodeSyrkAta(pass, pipes, x.buf, x.byte_offset, x.dtype, a_ptr.*.?.entry.buf, 0, x.rows, x.cols, 1.0, beta);
         try pass.commit().wait();
