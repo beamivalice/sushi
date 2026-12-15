@@ -22,6 +22,7 @@ pub const slice = @import("slice.zig");
 pub const gpu_factor = @import("gpu_factor.zig");
 pub const gptq = @import("gptq.zig");
 pub const metal_ctx = @import("metal_ctx.zig");
+pub const metal_ops = @import("metal_ops.zig");
 pub const metal_search = @import("metal_search.zig");
 pub const quantize = @import("quantize.zig");
 pub const rate_plan = @import("rate_plan.zig");
@@ -61,6 +62,7 @@ test {
     _ = gptq;
     _ = slice;
     _ = metal_ctx;
+    _ = metal_ops;
     _ = metal_search;
     _ = pack;
     _ = pair_search;
