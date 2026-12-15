@@ -228,7 +228,7 @@ pub const Ctx = struct {
             defer _ = std.c.pthread_mutex_unlock(&self.mu);
             for (entries) |entry| {
                 var kbuf: [256]u8 = undefined;
-                const k = std.fmt.bufPrint(&kbuf, "{s}:{s}", .{ prefix, entry }) catch continue;
+                const k = std.fmt.bufPrint(&kbuf, "{s}:{s}", .{ prefix, entry }) catch return error.OutOfMemory;
                 if (!self.pipelines.contains(k)) {
                     all_cached = false;
                     break;
@@ -286,12 +286,14 @@ pub const Ctx = struct {
     }
 
     pub fn beginSecondary(self: *Ctx) metal.Error!metal.Pass {
-        _ = std.c.pthread_mutex_lock(&self.mu);
-        if (self.secondary_queue == null) {
-            self.secondary_queue = try self.dev.newQueue();
-        }
-        const sq = &self.secondary_queue.?;
-        _ = std.c.pthread_mutex_unlock(&self.mu);
+        const sq = blk: {
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            defer _ = std.c.pthread_mutex_unlock(&self.mu);
+            if (self.secondary_queue == null) {
+                self.secondary_queue = try self.dev.newQueue();
+            }
+            break :blk &self.secondary_queue.?;
+        };
         return sq.begin();
     }
 

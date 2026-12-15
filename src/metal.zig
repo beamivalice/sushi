@@ -1332,8 +1332,13 @@ const M4State = struct {
 
     // Retire with residency intact. Only destroy releases the queue and its sets.
     fn retireState(self: *M4State) void {
-        self.next_retired = retired_states;
-        retired_states = self;
+        {
+            _ = std.c.pthread_mutex_lock(&retired_mu);
+            defer _ = std.c.pthread_mutex_unlock(&retired_mu);
+            self.next_retired = retired_states;
+            retired_states = self;
+            has_retired.store(true, .release);
+        }
         reapRetired();
     }
 
@@ -1357,17 +1362,31 @@ const M4State = struct {
     }
 };
 
-// Only the inference thread mutates residency or destroys retired queues.
+// Synchronized retired Metal 4 states across primary and secondary queues.
 // Block disposal just drops its reference, even if the driver calls it much later.
+var retired_mu: std.c.pthread_mutex_t = .{};
+var has_retired: std.atomic.Value(bool) = .init(false);
 var retired_states: ?*M4State = null;
 
 fn reapRetired() void {
-    var link = &retired_states;
-    while (link.*) |state| {
-        if (state.canDestroy()) {
-            link.* = state.next_retired;
-            state.destroy();
-        } else link = &state.next_retired;
+    var ready: ?*M4State = null;
+    {
+        _ = std.c.pthread_mutex_lock(&retired_mu);
+        defer _ = std.c.pthread_mutex_unlock(&retired_mu);
+        var link = &retired_states;
+        while (link.*) |state| {
+            if (state.canDestroy()) {
+                link.* = state.next_retired;
+                state.next_retired = ready;
+                ready = state;
+            } else link = &state.next_retired;
+        }
+        has_retired.store(retired_states != null, .release);
+    }
+    while (ready) |state| {
+        const next = state.next_retired;
+        state.destroy();
+        ready = next;
     }
 }
 
@@ -1960,7 +1979,7 @@ pub const Device = struct {
 
     fn submitTouch(dev: *const Device, wait: bool, timeout_ms: u64, probe: bool) bool {
         if (gpu_unhealthy.load(.acquire)) return false;
-        if (retired_states != null) reapRetired();
+        if (has_retired.load(.acquire)) reapRetired();
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
         if (touch_scratch == null) touch_scratch = dev.alloc(4) catch return false;
@@ -2052,7 +2071,7 @@ pub const Device = struct {
     /// A command buffer with one compute encoder whose dispatches run in the order they are encoded.
     pub fn begin(dev: *const Device) Pass {
         const pool = objc_autoreleasePoolPush();
-        if (retired_states != null) reapRetired();
+        if (has_retired.load(.acquire)) reapRetired();
         if (dev.unavailable()) return .{ .pool = pool, .cmd = null, .encoder = null };
         if (dev.m4) |m4| {
             const slot = m4.acquireSlot();
@@ -2070,7 +2089,7 @@ pub const Device = struct {
     pub fn beginConcurrent(dev: *const Device, rec: *Recorder) Pass {
         const pool = objc_autoreleasePoolPush();
         rec.clear();
-        if (retired_states != null) reapRetired();
+        if (has_retired.load(.acquire)) reapRetired();
         if (dev.unavailable()) return .{ .pool = pool, .cmd = null, .encoder = null };
         if (dev.m4) |m4| {
             const slot = m4.acquireSlot();
@@ -2088,16 +2107,18 @@ pub const Queue = struct {
     queue: id = null,
     has_unretained: bool = false,
     m4: ?*M4State = null,
-    sets_attached: u8 = 0,
+    sets_attached: std.atomic.Value(u8) = .init(0),
 
     fn syncSets(q: *Queue) void {
-        if (q.sets_attached >= n_sets_atomic.load(.acquire)) return;
+        if (q.sets_attached.load(.acquire) >= n_sets_atomic.load(.acquire)) return;
         _ = std.c.pthread_mutex_lock(&sets_mu);
         defer _ = std.c.pthread_mutex_unlock(&sets_mu);
         const target = if (q.m4) |m4| m4.queue else q.queue;
-        while (q.sets_attached < n_sets) : (q.sets_attached += 1) {
-            send(void, target, "addResidencySet:", .{sets[q.sets_attached].raw});
+        var attached = q.sets_attached.load(.monotonic);
+        while (attached < n_sets) : (attached += 1) {
+            send(void, target, "addResidencySet:", .{sets[attached].raw});
         }
+        q.sets_attached.store(attached, .release);
     }
 
     pub fn metal4Active(q: *const Queue) bool {
@@ -2107,7 +2128,7 @@ pub const Queue = struct {
     /// A command buffer on this queue with one serial compute encoder.
     pub fn begin(q: *Queue) Pass {
         const pool = objc_autoreleasePoolPush();
-        if (retired_states != null) reapRetired();
+        if (has_retired.load(.acquire)) reapRetired();
         if (gpu_unhealthy.load(.acquire)) return .{ .pool = pool, .cmd = null, .encoder = null };
         q.syncSets();
         if (q.m4) |m4| {
@@ -2136,7 +2157,7 @@ pub const Queue = struct {
             send(void, raw_q, "release", .{});
             q.queue = null;
         }
-        q.sets_attached = 0;
+        q.sets_attached.store(0, .release);
     }
 };
 

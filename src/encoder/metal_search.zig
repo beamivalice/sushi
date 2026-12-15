@@ -733,14 +733,17 @@ fn dummyBuf(ctx: *metal_ctx.Ctx) Error!metal.Buffer {
 
 fn getKernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, rate: format.Rate, dec: format.Decode, plan: Plan, pin_pass: u32) Error!metal.Pipeline {
     const code = encode.Code.of(dec, rate) orelse return error.CodebookUnsupported;
-    var name_buf: [128]u8 = undefined;
-    const pair: u32 = if (code == .hash_mask) code.hash_mask.mult else 0;
+    var name_buf: [160]u8 = undefined;
+    var code_buf: [48]u8 = undefined;
+    const code_tag = switch (code) {
+        .hash_mask => |hm| std.fmt.bufPrint(&code_buf, "{s}_{x}_{x}_{d}", .{ @tagName(dec.codebook), hm.mult, hm.mask, hm.scale }) catch unreachable,
+        else => @tagName(dec.codebook),
+    };
     var pin_buf: [16]u8 = undefined;
     const pin_tag = if (pin_pass == encode.full_pin_pass) "" else std.fmt.bufPrint(&pin_buf, "_pin{d}", .{pin_pass}) catch unreachable;
-    const key = std.fmt.bufPrint(&name_buf, "exl3_search_n{d}_{s}{x}_w{d}_t{d}{s}{s}", .{
+    const key = std.fmt.bufPrint(&name_buf, "exl3_search_n{d}_{s}_w{d}_t{d}{s}{s}", .{
         rate.n,
-        @tagName(dec.codebook),
-        pair,
+        code_tag,
         dec.window.bits(),
         plan.threads,
         if (plan.pairs) "_pairs" else if (plan.single_costs) "_single" else "",
@@ -811,8 +814,11 @@ fn decodeTable(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, code: encode.C
     const full_src = try src.toOwnedSliceSentinel(allocator, 0);
     defer allocator.free(full_src);
 
-    var name_buf: [80]u8 = undefined;
-    const pipe_key = std.fmt.bufPrint(&name_buf, "exl3_decode_table_{s}{x}", .{ @tagName(code), if (code == .hash_mask) code.hash_mask.mult else 0 }) catch unreachable;
+    var name_buf: [128]u8 = undefined;
+    const pipe_key = switch (code) {
+        .hash_mask => |hm| std.fmt.bufPrint(&name_buf, "exl3_decode_table_{s}_{x}_{x}_{d}", .{ @tagName(code), hm.mult, hm.mask, hm.scale }) catch unreachable,
+        else => std.fmt.bufPrint(&name_buf, "exl3_decode_table_{s}", .{@tagName(code)}) catch unreachable,
+    };
     const pipe = try ctx.getOrCompile(pipe_key, full_src, "exl3_decode_table", true);
 
     const codewords: usize = @as(usize, 1) << @intCast(window.bits());
@@ -959,6 +965,16 @@ fn pairTable(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, rate: format.Rat
     return buf;
 }
 
+fn pairTileGroup(rate: format.Rate, dec: format.Decode) usize {
+    if (dec.codebook != .pair1) return 1;
+    const beam = activePairBeam(rate.n);
+    if (beam > 0 and pair_kernel.anyBeamEligible(rate.n, beam)) {
+        return if (pair_kernel.warpBeamEligible(rate.n, beam)) pair_kernel.warpBeamTiles(beam) else 1;
+    }
+    const plan = pair_plan_override orelse pair_kernel.planFor(rate.n);
+    return @max(@as(usize, 1), @as(usize, plan.tiles));
+}
+
 /// Persistent unified-memory ping-pong ring slot shared directly between CPU Accelerate LDLQ
 /// (`Lane.prepareBlas` / `LdlqUnpack`) and GPU trellis/PAIR1 search kernels (zero staging copies).
 const RingSlot = struct {
@@ -1056,17 +1072,17 @@ pub const Search = struct {
         }
         const dq_buf = if (plan.table) try decodeTable(allocator, ctx, encode.Code.of(dec, rate).?, dec.window) else try dummyBuf(ctx);
 
-        const n_tiles = tiles.len / tile_len;
+        const n_tiles: usize = tiles.len / tile_len;
         const per_tile_bytes: usize = 256 * @as(usize, plan.row_bytes) +
             (if (plan.global_costs) 2 * @as(usize, plan.edges_max) * 2 else 0);
-        const max_batch = @max(@as(usize, 1), @min(launch_tiles_cap, max_scratch_bytes / per_tile_bytes));
-        const launch_cap = @min(n_tiles, max_batch);
+        const max_batch: usize = @max(@as(usize, 1), @min(launch_tiles_cap, max_scratch_bytes / per_tile_bytes));
+        const launch_cap: usize = @min(n_tiles, max_batch);
 
-        const in_bytes = n_tiles * tile_len * @sizeOf(f32);
-        const q_bytes = n_tiles * tile_len * @sizeOf(f32);
-        const idx_bytes = n_tiles * tile_len * @sizeOf(u16);
-        const edges_bytes = launch_cap * 256 * @as(usize, plan.row_bytes);
-        const costs_bytes = if (plan.global_costs) launch_cap * 2 * @as(usize, plan.edges_max) * @sizeOf(u16) else 16;
+        const in_bytes: usize = n_tiles * tile_len * @sizeOf(f32);
+        const q_bytes: usize = n_tiles * tile_len * @sizeOf(f32);
+        const idx_bytes: usize = n_tiles * tile_len * @sizeOf(u16);
+        const edges_bytes: usize = launch_cap * 256 * @as(usize, plan.row_bytes);
+        const costs_bytes: usize = if (plan.global_costs) launch_cap * 2 * @as(usize, plan.edges_max) * @sizeOf(u16) else 16;
 
         return dispatchPrepared(ctx, pool, rate, pipe, dq_buf, tiles, n_tiles, n_tiles, max_batch, 1, plan.threads, tile_len, in_bytes, q_bytes, idx_bytes, edges_bytes, costs_bytes, pre_permuted, false, ring_slot);
     }
@@ -1110,18 +1126,18 @@ pub const Search = struct {
 
         const shape = pair_kernel.shapeOf(rate.n, plan);
         const dq_buf = if (plan.table_rows > 0) try pairTable(allocator, ctx, rate) else try dummyBuf(ctx);
-        const n_tiles = tiles.len / tile_len;
+        const n_tiles: usize = tiles.len / tile_len;
         const group: usize = plan.tiles;
-        const total_rows = (n_tiles + group - 1) / group * group;
+        const total_rows: usize = (n_tiles + group - 1) / group * group;
         const per_tile_bytes: usize = pair_search.pairs * @as(usize, shape.sm) * 2;
-        const max_batch = @max(group, @min(launch_tiles_cap, max_scratch_bytes / per_tile_bytes) / group * group);
-        const launch_rows = (@min(n_tiles, max_batch) + group - 1) / group * group;
+        const max_batch: usize = @max(group, @min(launch_tiles_cap, max_scratch_bytes / per_tile_bytes) / group * group);
+        const launch_rows: usize = (@min(n_tiles, max_batch) + group - 1) / group * group;
 
-        const in_bytes = total_rows * tile_len * @sizeOf(f32);
-        const q_bytes = total_rows * tile_len * @sizeOf(f32);
-        const idx_bytes = total_rows * pair_search.pairs * @sizeOf(u16);
-        const edges_bytes = launch_rows * pair_search.pairs * @as(usize, shape.sm) * 2;
-        const costs_bytes = if (shape.pins_device) launch_rows * @sizeOf(u32) else 16;
+        const in_bytes: usize = total_rows * tile_len * @sizeOf(f32);
+        const q_bytes: usize = total_rows * tile_len * @sizeOf(f32);
+        const idx_bytes: usize = total_rows * pair_search.pairs * @sizeOf(u16);
+        const edges_bytes: usize = launch_rows * pair_search.pairs * @as(usize, shape.sm) * 2;
+        const costs_bytes: usize = if (shape.pins_device) launch_rows * @sizeOf(u32) else 16;
 
         return dispatchPrepared(ctx, pool, rate, pipe, dq_buf, tiles, n_tiles, total_rows, max_batch, group, plan.threads, pair_search.pairs, in_bytes, q_bytes, idx_bytes, edges_bytes, costs_bytes, pre_permuted, true, ring_slot);
     }
@@ -1142,20 +1158,20 @@ pub const Search = struct {
         if (tg_threads > pipe.max_threads) return error.GeometryUnsupported;
         const dq_buf = try pairTable(allocator, ctx, rate);
         const sm = pair_kernel.beamSm(rate.n);
-        const n_tiles = tiles.len / tile_len;
+        const n_tiles: usize = tiles.len / tile_len;
         const group: usize = if (is_warp) pair_kernel.warpBeamTiles(beam) else 1;
-        const total_rows = (n_tiles + group - 1) / group * group;
+        const total_rows: usize = (n_tiles + group - 1) / group * group;
         const edge_elems: usize = if (is_warp) 128 * @as(usize, beam) else 128 * @as(usize, beam) + 4 * @as(usize, sm);
         const par_elems: usize = 128 * @as(usize, beam);
         const per_tile_bytes: usize = edge_elems * 2 + par_elems;
-        const max_batch = @max(group, @min(launch_tiles_cap, max_scratch_bytes / per_tile_bytes) / group * group);
-        const launch_rows = (@min(n_tiles, max_batch) + group - 1) / group * group;
+        const max_batch: usize = @max(group, @min(launch_tiles_cap, max_scratch_bytes / per_tile_bytes) / group * group);
+        const launch_rows: usize = (@min(n_tiles, max_batch) + group - 1) / group * group;
 
-        const in_bytes = total_rows * tile_len * @sizeOf(f32);
-        const q_bytes = total_rows * tile_len * @sizeOf(f32);
-        const idx_bytes = total_rows * pair_search.pairs * @sizeOf(u16);
-        const edges_bytes = launch_rows * edge_elems * @sizeOf(u16);
-        const costs_bytes = launch_rows * par_elems;
+        const in_bytes: usize = total_rows * tile_len * @sizeOf(f32);
+        const q_bytes: usize = total_rows * tile_len * @sizeOf(f32);
+        const idx_bytes: usize = total_rows * pair_search.pairs * @sizeOf(u16);
+        const edges_bytes: usize = launch_rows * edge_elems * @sizeOf(u16);
+        const costs_bytes: usize = launch_rows * par_elems;
 
         return dispatchPrepared(ctx, pool, rate, pipe, dq_buf, tiles, n_tiles, total_rows, max_batch, group, tg_threads, pair_search.pairs, in_bytes, q_bytes, idx_bytes, edges_bytes, costs_bytes, pre_permuted, true, ring_slot);
     }
@@ -1197,23 +1213,46 @@ pub const Search = struct {
 
         if (ring_slot) |slot| {
             owns_bufs = false;
-            // Fast zero-copy path: `tiles` already lives inside `slot.in_tiles` when `pre_permuted` is true.
-            in_buf = try slot.in_tiles.ensure(ctx, in_bytes);
+            // Fast zero-copy path: `tiles` may already point into `slot.in_tiles` when `pre_permuted` is true.
+            // If `slot.in_tiles` must grow while `tiles` aliases it, allocate the larger buffer and copy
+            // `tiles` before releasing the old buffer so we never dereference freed memory.
+            const need_in = @max(in_bytes, 16);
+            if (slot.in_tiles.buf != null and slot.in_tiles.cap < need_in) {
+                const old_buf = slot.in_tiles.buf.?;
+                const old_cap = slot.in_tiles.cap;
+                const new_buf = try ctx.allocTracked(need_in);
+                const new_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, new_buf.bytes()[0..in_bytes]));
+                if (!pre_permuted) {
+                    var perm: [tile_len]usize = undefined;
+                    format.tensorCorePerm(&perm);
+                    var gather = Permute{ .src = tiles, .dst = new_f32[0 .. n_tiles * tile_len], .perm = &perm };
+                    runChunks(pool, n_tiles, &gather, Permute.gather);
+                } else {
+                    @memcpy(new_f32[0 .. n_tiles * tile_len], tiles);
+                }
+                if (total_rows > n_tiles) @memset(new_f32[n_tiles * tile_len .. total_rows * tile_len], 0);
+                // Release the old buffer only after copying out of it (in case `tiles` aliases it).
+                ctx.releaseTracked(old_buf, old_cap);
+                slot.in_tiles.buf = new_buf;
+                slot.in_tiles.cap = need_in;
+                in_buf = new_buf;
+            } else {
+                in_buf = try slot.in_tiles.ensure(ctx, in_bytes);
+                const in_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, in_buf.bytes()[0..in_bytes]));
+                if (!pre_permuted) {
+                    var perm: [tile_len]usize = undefined;
+                    format.tensorCorePerm(&perm);
+                    var gather = Permute{ .src = tiles, .dst = in_f32[0 .. n_tiles * tile_len], .perm = &perm };
+                    runChunks(pool, n_tiles, &gather, Permute.gather);
+                } else if (in_f32.ptr != tiles.ptr) {
+                    @memcpy(in_f32[0 .. n_tiles * tile_len], tiles);
+                }
+                if (total_rows > n_tiles) @memset(in_f32[n_tiles * tile_len .. total_rows * tile_len], 0);
+            }
             q_buf = try slot.out_q.ensure(ctx, q_bytes);
             idx_buf = try slot.out_idx.ensure(ctx, idx_bytes);
             edges_buf = try slot.temp_edges.ensure(ctx, edges_bytes);
             costs_buf = try slot.temp_costs.ensure(ctx, costs_bytes);
-
-            const in_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, in_buf.bytes()[0..in_bytes]));
-            if (!pre_permuted) {
-                var perm: [tile_len]usize = undefined;
-                format.tensorCorePerm(&perm);
-                var gather = Permute{ .src = tiles, .dst = in_f32[0 .. n_tiles * tile_len], .perm = &perm };
-                runChunks(pool, n_tiles, &gather, Permute.gather);
-            } else if (in_f32.ptr != tiles.ptr) {
-                @memcpy(in_f32[0 .. n_tiles * tile_len], tiles);
-            }
-            if (total_rows > n_tiles) @memset(in_f32[n_tiles * tile_len .. total_rows * tile_len], 0);
         } else {
             in_entry = try ctx.acquirePooled(in_bytes);
             errdefer ctx.releasePooled(in_entry);
@@ -1451,7 +1490,8 @@ pub fn globalScaleBatch(
     const ctx = try metal_ctx.default();
     var ring: RingSlot = .{};
     defer ring.deinit(ctx);
-    const max_probe_tiles = ((2 * count * n_sample + 3) / 4) * 4;
+    const tile_group = pairTileGroup(rate, dec);
+    const max_probe_tiles = ((2 * count * n_sample + tile_group - 1) / tile_group) * tile_group;
     _ = try ring.in_tiles.ensure(ctx, max_probe_tiles * tile_len * @sizeOf(f32));
     const scaled = ring.in_tiles.slice(f32, max_probe_tiles * tile_len)[0 .. 2 * count * per];
     const scores = try allocator.alloc(f64, 2 * count);
@@ -2478,13 +2518,14 @@ fn ldlqBatch(
             }
         }
     }
+    const tile_group = pairTileGroup(rate, dec);
     var lanes_buf: [ldlq_lanes]Lane = undefined;
     var n_lanes: usize = 0;
     for (0..n_split) |li| {
         const range = [2]usize{ li * count / n_split, (li + 1) * count / n_split };
         if (range[0] == range[1]) continue;
         const ln_tiles = (range[1] - range[0]) * out_tiles;
-        const padded_tiles = ((ln_tiles + 3) / 4) * 4;
+        const padded_tiles = ((ln_tiles + tile_group - 1) / tile_group) * tile_group;
         _ = try rings[n_lanes].in_tiles.ensure(ctx, padded_tiles * tile_len * @sizeOf(f32));
         lanes_buf[n_lanes] = .{
             .states = states[range[0]..range[1]],
@@ -4273,5 +4314,108 @@ test "metal_search: factor_owner dedup shares Cholesky factors cleanly on exact 
         try t.expect(prep.l[0].len == in * in);
         try t.expectEqual(@as(usize, 0), prep.l[1].len);
         try t.expect(!std.mem.eql(u16, res[0].packed_out, res[1].packed_out));
+    }
+}
+
+test "metal_search: PAIR1 beam=16 group=8 RingSlot padding, aliased growth, and LDLQ batch parity" {
+    try metal_ctx.requireGpu();
+    const t = std.testing;
+    const rate = format.Rate{ .n = 32 };
+    const dec = format.Decode{ .codebook = .pair1, .window = .w16 };
+    try t.expectEqual(@as(usize, 8), pair_kernel.warpBeamTiles(16));
+
+    pair_beam_override = 16;
+    defer pair_beam_override = null;
+
+    var prng = std.Random.DefaultPrng.init(0xBE16_0008);
+    const rng = prng.random();
+    const ctx = try metal_ctx.default();
+
+    // 1. Direct aliased RingSlot growth when ring.in_tiles is initially sized for n_tiles (4 or 12,
+    //    not a multiple of group=8) while tiles aliases slot.in_tiles (pre_permuted=true).
+    var perm: [tile_len]usize = undefined;
+    format.tensorCorePerm(&perm);
+    for ([_]usize{ 4, 12 }) |n_tiles| {
+        const raw_tiles = try t.allocator.alloc(f32, n_tiles * tile_len);
+        defer t.allocator.free(raw_tiles);
+        for (raw_tiles) |*v| v.* = rng.floatNorm(f32) * 0.75;
+
+        const ref_packed = try t.allocator.alloc(u16, n_tiles * rate.n);
+        defer t.allocator.free(ref_packed);
+        const ref_recon = try t.allocator.alloc(f32, n_tiles * tile_len);
+        defer t.allocator.free(ref_recon);
+        try encodeTiles(t.allocator, rate, dec, raw_tiles, ref_packed, ref_recon, encode.default_pin_pass);
+
+        var ring: RingSlot = .{};
+        defer ring.deinit(ctx);
+        // Deliberately under-size ring.in_tiles to exact n_tiles (< total_rows = ceil(n_tiles/8)*8)
+        // so dispatchPrepared must reallocate while `aliased` points inside the old buffer.
+        const small_buf = try ring.in_tiles.ensure(ctx, n_tiles * tile_len * @sizeOf(f32));
+        const aliased: []f32 = @alignCast(std.mem.bytesAsSlice(f32, small_buf.bytes()[0 .. n_tiles * tile_len * @sizeOf(f32)]));
+        for (0..n_tiles) |ti| {
+            const src = raw_tiles[ti * tile_len ..][0..tile_len];
+            const dst = aliased[ti * tile_len ..][0..tile_len];
+            for (dst, perm) |*dv, p| dv.* = src[p];
+        }
+        var search = try Search.submitRaw(t.allocator, null, rate, dec, aliased, true, true, true, encode.default_pin_pass, device_threads, &ring);
+        defer search.deinit();
+        const got_packed = try t.allocator.alloc(u16, n_tiles * rate.n);
+        defer t.allocator.free(got_packed);
+        const got_recon = try t.allocator.alloc(f32, n_tiles * tile_len);
+        defer t.allocator.free(got_recon);
+        try search.collect(null, got_packed, got_recon);
+        try t.expectEqualSlices(u16, ref_packed, got_packed);
+        try t.expectEqualSlices(f32, ref_recon, got_recon);
+    }
+
+    // 2. End-to-end prepareBatch + finishBatch (globalScaleBatch + ldlqBatch) for 128x128:
+    //    (a) PAIR1 beam=16 (group=8) at n=32, and
+    //    (b) custom pair_plan_override with tiles=12 (group=12 > cols/16=8) at n=56.
+    {
+        const rows: usize = 128;
+        const cols: usize = 128;
+        const w = try t.allocator.alloc(f32, rows * cols);
+        defer t.allocator.free(w);
+        const h = try t.allocator.alloc(f32, rows * rows);
+        defer t.allocator.free(h);
+        const sign_in = try t.allocator.alloc(f32, rows);
+        defer t.allocator.free(sign_in);
+        const sign_out = try t.allocator.alloc(f32, cols);
+        defer t.allocator.free(sign_out);
+        for (w) |*v| v.* = rng.floatNorm(f32) * 0.25;
+        for (sign_in) |*v| v.* = if (rng.boolean()) 1.0 else -1.0;
+        for (sign_out) |*v| v.* = if (rng.boolean()) 1.0 else -1.0;
+        @memset(h, 0);
+        for (0..rows) |i| h[i * rows + i] = 1.0 + @as(f32, @floatFromInt(i % 7)) * 0.1;
+
+        const job = TensorJob{ .w = w, .h = h, .sign_in = sign_in, .sign_out = sign_out, .out_scales = null };
+
+        // (a) beam=16 (group=8)
+        {
+            var prep = try prepareBatch(t.allocator, null, &.{job}, rows, cols, .auto, .f32);
+            defer prep.deinit();
+            var res: [1]quantize.Quantized = undefined;
+            try finishBatch(t.allocator, null, &prep, rate, dec, encode.default_pin_pass, null, &res, null);
+            defer res[0].deinit(t.allocator);
+            try t.expectEqual((rows / 16) * (cols / 16) * rate.n, res[0].packed_out.len);
+            try t.expect(std.math.isFinite(res[0].g) and res[0].g > 0);
+        }
+
+        // (b) custom pair_plan_override with tiles=12 (group=12 > cols/16=8)
+        {
+            const rate56 = format.Rate{ .n = 56 };
+            const plan12 = pair_kernel.Plan{ .tiles = 12, .threads = 512, .table_rows = 256 };
+            try t.expect(pair_kernel.isValidPlan(rate56.n, plan12));
+            pair_beam_override = 0;
+            pair_plan_override = plan12;
+            defer pair_plan_override = null;
+            var prep = try prepareBatch(t.allocator, null, &.{job}, rows, cols, .auto, .f32);
+            defer prep.deinit();
+            var res: [1]quantize.Quantized = undefined;
+            try finishBatch(t.allocator, null, &prep, rate56, dec, encode.default_pin_pass, null, &res, null);
+            defer res[0].deinit(t.allocator);
+            try t.expectEqual((rows / 16) * (cols / 16) * rate56.n, res[0].packed_out.len);
+            try t.expect(std.math.isFinite(res[0].g) and res[0].g > 0);
+        }
     }
 }

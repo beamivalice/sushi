@@ -313,10 +313,11 @@ const ldl_msl_source: [:0]const u8 =
     \\    device float* a [[buffer(0)]],
     \\    const device float* w [[buffer(1)]],
     \\    constant SyrkParams& p [[buffer(2)]],
-    \\    uint tid [[thread_position_in_threadgroup]],
+    \\    uint2 tid2 [[thread_position_in_threadgroup]],
     \\    uint2 tg_pos [[threadgroup_position_in_grid]])
     \\{
     \\    constexpr uint NB = 256u;
+    \\    const uint tid = tid2.x;
     \\    const uint N = p.n;
     \\    const uint j_next = p.j_next;
     \\    const uint ti = tg_pos.x;
