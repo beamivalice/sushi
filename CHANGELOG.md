@@ -12,6 +12,7 @@ earlier history is mlx-serve's, in that project's changelog.
 - **64-row concurrency & M5 NAX kernel wave (`#992–#1015`):** `GROUP=4 OTPT=2` SNAX experts, 64-row paired INT8 shared gate/up, BN=128 INT8 NAX MoE (`#1011`), 8 KiB `vqmm` TG scratch (`#1012`), dense quantized-KV split-K solo & batched attention on `hd=256` (`#1014`), GPU-core-scaled dense K-split folding (`#1015`), batched Markov draft uploads + pick-vector reuse (`#1009`), and 64-row verify/MTP planner parity.
 
 ### Reliability & Hardening
+- **SSD-backed cache export after default model unload/evict:** Archives parked Cooler sessions to an unlinked temp file on SSD (up to 4 GiB) when the default adaptive model unloads or is evicted, keeping `/v1/cache/export` and `/v1/cache/rdma/offer` working while unloaded or running a non-adaptive sidecar until the model (or another adaptive model) loads.
 - **Metal 4 queue recovery & multi-runtime offload hardening (#1013, #1016):** Recovers stalled Metal 4 queues, discards failed open passes on non-stall GPU faults, advances monotonic `MTLSharedEvent` watermarks cleanly across Qwen4/Step-5/DS4.1 `resetAfterAbort()`, pins production `.kvp` sidecars in `DiskTier.kvp_pins`, and fixes Step-5 warmup slot reset, joined MTP-3 pool gating, DS4.1 offload sub-tile arena growth, and auto-context load-preview parity.
 
 ---

@@ -174,6 +174,152 @@ pub const Snapshot = struct {
     lease: Lease = .{},
 };
 
+const park_max_bytes: u64 = 4 << 30;
+
+/// Unlinked-fd SSD archive of parked snapshots populated on default-model unload/evict.
+/// Created `O_CREAT|O_EXCL|O_NOFOLLOW` (0600) and unlinked before writing so no other process
+/// can open or tamper with it and the kernel reclaims it on exit/crash.
+pub const ParkedExportStore = struct {
+    mu: std.Io.Mutex = .init,
+    allocator: Allocator,
+    model_id: ?[]u8 = null,
+    identity: ?Identity = null,
+    fd: ?std.c.fd_t = null,
+    published: bool = false,
+    entries: std.AutoHashMapUnmanaged([32]u8, Entry) = .empty,
+    total_bytes: u64 = 0,
+    max_bytes: u64 = park_max_bytes,
+
+    const Entry = struct { offset: u64, ids_len: usize, payload_len: usize, import_peak: u64, ablation_key: [32]u8 };
+
+    pub fn deinit(self: *ParkedExportStore, io: std.Io) void {
+        self.clear(io);
+        self.entries.deinit(self.allocator);
+    }
+
+    pub fn clear(self: *ParkedExportStore, io: std.Io) void {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        self.clearLocked();
+    }
+
+    pub fn clearIfModel(self: *ParkedExportStore, io: std.Io, model_id: []const u8) void {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        if (self.model_id) |m| if (std.mem.eql(u8, m, model_id)) self.clearLocked();
+    }
+
+    pub fn publish(self: *ParkedExportStore, io: std.Io) void {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        if (self.fd != null and self.entries.count() > 0) self.published = true;
+    }
+
+    fn clearLocked(self: *ParkedExportStore) void {
+        if (self.fd) |fd| _ = std.c.close(fd);
+        self.fd = null;
+        self.published = false;
+        if (self.model_id) |m| self.allocator.free(m);
+        self.model_id = null;
+        self.entries.clearRetainingCapacity();
+        self.identity = null;
+        self.total_bytes = 0;
+    }
+
+    pub fn beginPark(self: *ParkedExportStore, io: std.Io, base_dir: []const u8, model_id: []const u8, id: Identity) !void {
+        if (!std.fs.path.isAbsolute(base_dir)) return error.BadRequest;
+        var segs = std.mem.tokenizeScalar(u8, base_dir, '/');
+        while (segs.next()) |seg| if (std.mem.eql(u8, seg, "..")) return error.BadRequest;
+        const root = std.mem.trimEnd(u8, base_dir, "/");
+
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        self.clearLocked();
+        for (0..8) |_| {
+            var rnd: [16]u8 = undefined;
+            io.random(&rnd);
+            const path = try std.fmt.allocPrintSentinel(self.allocator, "{s}/sushi-park-{s}", .{ root, &std.fmt.bytesToHex(rnd, .lower) }, 0);
+            defer self.allocator.free(path);
+            const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, @as(std.c.mode_t, 0o600));
+            if (fd < 0) {
+                if (std.posix.errno(fd) == .EXIST) continue;
+                return error.Unavailable;
+            }
+            if (std.c.unlink(path.ptr) != 0) {
+                _ = std.c.close(fd);
+                return error.Unavailable;
+            }
+            self.model_id = self.allocator.dupe(u8, model_id) catch |err| {
+                _ = std.c.close(fd);
+                return err;
+            };
+            self.fd = fd;
+            self.identity = id;
+            return;
+        }
+        return error.Unavailable;
+    }
+
+    pub fn put(self: *ParkedExportStore, io: std.Io, session_tag: [32]u8, snap: Snapshot) !void {
+        const id_bytes = std.mem.sliceAsBytes(snap.ids);
+        const total = try std.math.add(usize, id_bytes.len, snap.payload.len);
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        const fd = self.fd orelse return error.IdentityPending;
+        if (self.total_bytes +| total > self.max_bytes) return error.NoHeadroom;
+        if (!ioAll(true, fd, id_bytes, self.total_bytes) or !ioAll(true, fd, snap.payload, self.total_bytes + id_bytes.len)) return error.Unavailable;
+        try self.entries.put(self.allocator, session_tag, .{ .offset = self.total_bytes, .ids_len = snap.ids.len, .payload_len = snap.payload.len, .import_peak = snap.import_peak, .ablation_key = snap.identity.ablation_key });
+        self.total_bytes += total;
+    }
+
+    pub fn exportIdentity(self: *ParkedExportStore, io: std.Io) ?Identity {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        return if (self.published) self.identity else null;
+    }
+
+    pub fn load(self: *ParkedExportStore, io: std.Io, a: Allocator, session_key: []const u8, budget: Budget) !Snapshot {
+        const opened = blk: {
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
+            if (!self.published) return error.IdentityPending;
+            const fd = self.fd orelse return error.IdentityPending;
+            const entry = self.entries.get(digest(session_key)) orelse return error.NotFound;
+            const dup_fd = std.c.fcntl(fd, std.c.F.DUPFD_CLOEXEC, @as(c_int, 0));
+            if (dup_fd < 0) return error.Unavailable;
+            break :blk .{ .fd = dup_fd, .entry = entry, .base_id = self.identity.? };
+        };
+        defer _ = std.c.close(opened.fd);
+
+        const id_bytes = opened.entry.ids_len * @sizeOf(u32);
+        const lease = try budget.reserve(id_bytes +| opened.entry.payload_len);
+        errdefer lease.release();
+        const ids = try a.alloc(u32, opened.entry.ids_len);
+        errdefer a.free(ids);
+        const payload = try a.alloc(u8, opened.entry.payload_len);
+        errdefer a.free(payload);
+        if (!ioAll(false, opened.fd, std.mem.sliceAsBytes(ids), opened.entry.offset) or
+            !ioAll(false, opened.fd, payload, opened.entry.offset + id_bytes)) return error.InvalidEnvelope;
+        var id = opened.base_id;
+        id.ablation_key = opened.entry.ablation_key;
+        return .{ .identity = id, .ids = ids, .payload = payload, .import_peak = opened.entry.import_peak, .lease = lease };
+    }
+
+    fn ioAll(comptime write: bool, fd: std.c.fd_t, buf: anytype, base: u64) bool {
+        var off: usize = 0;
+        while (off < buf.len) {
+            const n = if (write) std.c.pwrite(fd, buf[off..].ptr, buf.len - off, @intCast(base + off)) else std.c.pread(fd, buf[off..].ptr, buf.len - off, @intCast(base + off));
+            if (n < 0) {
+                if (std.posix.errno(n) == .INTR) continue;
+                return false;
+            }
+            if (n == 0) return false;
+            off += @intCast(n);
+        }
+        return true;
+    }
+};
+
 /// In production these hooks charge the shared byte ledger before allocation.
 pub const Budget = struct {
     ctx: *anyopaque,
@@ -219,6 +365,8 @@ pub const Service = struct {
     key: ?TransferKey,
     budget: ?Budget = null,
     identity: *const fn (*anyopaque) anyerror!Identity,
+    /// Optional export-specific identity hook; falls back to `identity` when null.
+    export_identity: ?*const fn (*anyopaque) anyerror!Identity = null,
     headroom: *const fn (*anyopaque, u64) anyerror!void,
     export_session: *const fn (*anyopaque, Allocator, []const u8, ?u64) anyerror!Snapshot,
     /// On the inference thread, recheck identity, reserve actual peak bytes and
@@ -241,6 +389,11 @@ pub const Service = struct {
 
     pub fn ready(self: *const Service) !void {
         _ = try self.identity(self.ctx);
+    }
+
+    pub fn readyForExport(self: *const Service) !void {
+        const id_fn = self.export_identity orelse self.identity;
+        _ = try id_fn(self.ctx);
     }
 
     pub fn admit(self: *const Service, peak: u64) !void {
@@ -267,15 +420,15 @@ pub const Service = struct {
         }, .{});
     }
 
-    fn preflight(self: *const Service, req: Request) !Identity {
+    fn preflight(self: *const Service, req: Request, id_fn: *const fn (*anyopaque) anyerror!Identity) !Identity {
         if (self.key == null) return error.TransferDisabled;
         if (!self.authorized(req)) return error.Unauthorized;
         if (!std.mem.eql(u8, req.method, "POST")) return error.MethodNotAllowed;
-        return self.identity(self.ctx);
+        return id_fn(self.ctx);
     }
 
     pub fn handleHttpExport(self: *const Service, a: Allocator, req: Request) !Response {
-        var id = self.preflight(req) catch |err| return failure(a, err);
+        var id = self.preflight(req, self.export_identity orelse self.identity) catch |err| return failure(a, err);
         const Args = struct { session_key: []const u8, deadline_ms: ?u64 = null };
         const parsed = std.json.parseFromSlice(Args, a, req.body, .{ .ignore_unknown_fields = true }) catch |err|
             return failure(a, if (err == error.OutOfMemory) err else error.BadRequest);
@@ -298,7 +451,7 @@ pub const Service = struct {
     }
 
     pub fn handleHttpImport(self: *const Service, a: Allocator, req: Request) !Response {
-        const id = self.preflight(req) catch |err| return failure(a, err);
+        const id = self.preflight(req, self.identity) catch |err| return failure(a, err);
         const session = req.session_key orelse return failure(a, error.BadRequest);
         if (session.len == 0 or req.deadline_ms == 0) return failure(a, error.BadRequest);
         const view = decodeWithVariant(req.body, id, self.session_variants) catch |err| return failure(a, err);

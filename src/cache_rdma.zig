@@ -551,6 +551,7 @@ fn handleAccept(m: *Manager, svc: *const Service, io: std.Io, a: Allocator, req:
     _ = m.sweep(io);
     if (m.draining != 0) return error.Unavailable;
     if (p.reset and p.peer_gid == null and p.peer_qpn == null) {
+        try svc.readyForExport();
         var offer: ?*Offer = null;
         if (m.linkFor(p.peer_id, p.rdma_dev, .sender)) |old| {
             offer = m.pinned(old);
@@ -565,6 +566,7 @@ fn handleAccept(m: *Manager, svc: *const Service, io: std.Io, a: Allocator, req:
     }
     const ep: CEndpoint = .{ .gid = try parseGid(p.peer_gid orelse return error.Malformed), .qpn = p.peer_qpn orelse return error.Malformed, .psn = (p.peer_psn orelse 7) & 0xffffff, .lid = p.peer_lid orelse 0 };
     const sender = !p.reset and p.transfer_id != null;
+    if (sender) try svc.readyForExport() else try svc.ready();
     const l = blk: {
         if (sender) {
             const l = m.linkFor(p.peer_id, p.rdma_dev, .sender) orelse return error.QpReset;
@@ -790,7 +792,12 @@ fn dispatch(m: *Manager, svc: *const Service, io: std.Io, a: Allocator, req: Req
         else => {},
     }
     if (distributed_active) return bad(a, 503, "rdma_distributed_active");
-    try svc.ready();
+    switch (route) {
+        .offer => try svc.readyForExport(),
+        .pull => try svc.ready(),
+        .accept => {}, // handleAccept checks readyForExport (sender) vs ready (receiver)
+        else => unreachable,
+    }
     if (!m.isAvailable()) return error.Unavailable;
     return switch (route) {
         .offer => handleOffer(m, svc, io, a, req),

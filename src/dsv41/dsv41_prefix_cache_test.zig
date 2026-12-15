@@ -2800,3 +2800,92 @@ test "Sushi transfer capture and attach install the parked Cooler KV and release
     }
     try testing.expectEqual(@as(u64, 0), held);
 }
+
+test "Sushi parkExportsForUnload archives multi-seat Cooler sessions on evicting model (DSV41_TINY)" {
+    const adaptive = @import("../adaptive_serving.zig");
+    const scheduler_mod = @import("../scheduler.zig");
+    const fixture = try dsv41_model_test.fixtureDir();
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+    const entered = mlx.engine.enter(s);
+    defer entered.end();
+    const m = try dsv41_model_test.tinyModel(fixture, .{ .on_engine = true, .dspark = false }, s);
+    defer m.deinit();
+    m.serves_rows = true;
+    try dsv41_model.setSeats(m, 2);
+    var trunk: trunk_mod.Trunk = undefined;
+    trunk.arch_state = .{};
+    trunk.arch_state.dsv41.model = m;
+    var cfg: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .dsv41 = m.cfg, .max_position_embeddings = 128, .config_sha256 = @splat(2), .cache_identity = .{ .pack_identity = @splat(2), .settings_key = @splat(4) } };
+
+    var sch = scheduler_mod.Scheduler.initForTest(testing.io, testing.allocator);
+    sch.registry = try @import("../model_registry.zig").ModelRegistry.init(testing.allocator, testing.io, null, 2, 0, null);
+    defer sch.registry.deinit();
+    const model_a = try sch.registry.registerStub("model-a", "/a", 1);
+    sch.registry.default_id = "model-a";
+    sch.registry.default_source = .explicit;
+    model_a.config = &cfg;
+    model_a.handle = @import("../arch/handle.zig").fixtureHandle(&trunk);
+    model_a.prefix_cache = pc.HotPrefixCache.initWithMem(testing.allocator, 0, 0);
+    defer {
+        if (model_a.prefix_cache) |*hc| hc.deinit();
+        model_a.prefix_cache = null;
+        model_a.config = null;
+        model_a.handle = null;
+    }
+
+    const sessions = [_]struct { name: []const u8, ids: []const u32 }{
+        .{ .name = "seat-a", .ids = &.{ 1, 2, 1 } },
+        .{ .name = "seat-b", .ids = &.{ 2, 1, 2, 1 } },
+    };
+    for (sessions, 0..) |sess, i| {
+        var req: dsv41_model.Request = .{};
+        dsv41_model.takeSeat(m, &req, i);
+        {
+            const lent = dsv41_model.lend(m, &req);
+            defer lent.end();
+            try dsv41_model.reserveFor(m, sess.ids.len);
+            const logits = try dsv41_model.extend(m, sess.ids, .last);
+            _ = mlx.mlx_array_free(logits);
+            const live = &dsv41_prefix.records(&model_a.prefix_cache.?)[i];
+            try live.keepRestoredFromState(testing.allocator, m, sess.ids.len, null);
+            try live.publish(testing.allocator, m, sess.ids, false, 0, null);
+            std.crypto.hash.sha2.Sha256.hash(sess.name, &live.session_tag, .{});
+        }
+        req.reset();
+    }
+
+    sch.registry.mutex.lockUncancelable(testing.io);
+    sch.registry.markReadyLocked(model_a, 1);
+    sch.registry.markEvictingLocked(model_a);
+    sch.registry.mutex.unlock(testing.io);
+
+    var rt: adaptive.Runtime = undefined;
+    rt.init(&sch, .{ .transfer_key = .{ .sha256 = @splat(0x7a) } });
+    defer {
+        rt.parked_exports.deinit(testing.io);
+        rt.manager.deinit(testing.io);
+    }
+
+    rt.parkExportsForUnload(model_a);
+    model_a.handle = null;
+    sch.registry.mutex.lockUncancelable(testing.io);
+    sch.registry.finalizeEvictionLocked(model_a);
+    sch.registry.mutex.unlock(testing.io);
+
+    const svc = adaptive.service(&rt);
+    try testing.expectEqualDeep(cfg.cache_identity.?, try svc.export_identity.?(svc.ctx));
+    for (sessions) |sess| {
+        const snap = try svc.export_session(svc.ctx, testing.allocator, sess.name, 5000);
+        defer {
+            snap.lease.release();
+            testing.allocator.free(snap.ids);
+            testing.allocator.free(snap.payload);
+        }
+        try testing.expectEqualSlices(u32, sess.ids, snap.ids);
+        try testing.expect(snap.payload.len > 0);
+    }
+}

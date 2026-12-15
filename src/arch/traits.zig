@@ -237,6 +237,7 @@ pub const RuntimeTraits = struct {
     adaptive_follow: ?*const fn (*Trunk) anyerror!void = null,
     adaptive_stamp_identity: ?*const fn (*ModelConfig, *Trunk, KVQuantConfig) void = null,
     adaptive_capture: ?*const fn (*model_registry.LoadedModel, std.mem.Allocator, []const u8, cache_transfer.Budget) anyerror!cache_transfer.Snapshot = null,
+    adaptive_park_all: ?*const fn (*model_registry.LoadedModel, std.mem.Allocator, std.Io, *cache_transfer.ParkedExportStore, cache_transfer.Budget) usize = null,
     adaptive_attach: ?*const fn (*model_registry.LoadedModel, []const u8, cache_transfer.Decoded, cache_transfer.Budget, ?*const ablation.Registry) anyerror!void = null,
 
     // Optional live hot-reconfig hooks (zero-reload parameter updates on an idle ready model).

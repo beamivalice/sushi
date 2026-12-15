@@ -24,6 +24,7 @@ const Cache = struct {
     pause_capture: ?*CapturePause = null,
     pause_attach: ?*CapturePause = null,
     readiness_error: ?anyerror = null,
+    parked: ?*transfer.ParkedExportStore = null,
     current: transfer.Identity = identity,
     captured: transfer.Identity = identity,
     capacity: u64 = 8192,
@@ -62,8 +63,18 @@ const Cache = struct {
         return .{ .ctx = self, .acquire = acquire, .relinquish = relinquish };
     }
 
+    fn identifyExport(ctx: *anyopaque) anyerror!transfer.Identity {
+        return identify(ctx) catch |err| if (err == error.IdentityPending)
+            (if (from(ctx).parked) |p| p.exportIdentity(t.io) orelse error.IdentityPending else error.IdentityPending)
+        else
+            err;
+    }
+
     fn capture(ctx: *anyopaque, alloc: std.mem.Allocator, session_key: []const u8, deadline: ?u64) anyerror!transfer.Snapshot {
         const self = from(ctx);
+        if (self.readiness_error) |err| if (err == error.IdentityPending) {
+            if (self.parked) |p| return p.load(t.io, alloc, session_key, self.budget());
+        };
         if (self.pause_capture) |pause| {
             pause.started.set(t.io);
             pause.resume_capture.waitUncancelable(t.io);
@@ -93,7 +104,7 @@ const Cache = struct {
     }
 
     fn service(self: *Cache) transfer.Service {
-        return .{ .ctx = self, .key = transfer.TransferKey.init(hash("transfer-test-key"), null, null) catch unreachable, .version = "sushi-test", .identity = identify, .headroom = check, .export_session = capture, .import_session = attach, .budget = self.budget() };
+        return .{ .ctx = self, .key = transfer.TransferKey.init(hash("transfer-test-key"), null, null) catch unreachable, .version = "sushi-test", .identity = identify, .export_identity = if (self.parked != null) identifyExport else null, .headroom = check, .export_session = capture, .import_session = attach, .budget = self.budget() };
     }
 };
 
@@ -978,4 +989,153 @@ test "cache_rdma quiesce waits for active handlePull after reserve drops receivi
         try t.expectEqual(@as(u64, 0), dst.reserved);
         try releaseOffer(&sender, &source, parsed.value);
     }
+}
+
+test "ParkedExportStore serves HTTP export and RDMA offer while unloaded, fails closed on import and unlinks backing file" {
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(t.io, &path_buf)];
+
+    var sess_id = identity;
+    sess_id.ablation_key = @splat(0x42);
+
+    var store: transfer.ParkedExportStore = .{ .allocator = a };
+    defer store.deinit(t.io);
+    try t.expectError(error.BadRequest, store.beginPark(t.io, "relative/path", "default-model", identity));
+    try store.beginPark(t.io, root, "default-model", identity);
+    try t.expect(store.exportIdentity(t.io) == null);
+    const ids2 = [_]u32{ 7, 8 };
+    const payload2 = "second-parked-session";
+    try store.put(t.io, hash(session), .{ .identity = sess_id, .ids = @constCast(&ids), .payload = @constCast(payload), .import_peak = 4096 });
+    try t.expect(store.exportIdentity(t.io) == null);
+    try store.put(t.io, hash("session-99"), .{ .identity = identity, .ids = @constCast(&ids2), .payload = @constCast(payload2), .import_peak = 8192 });
+    store.publish(t.io);
+
+    var src_cache: Cache = .{ .readiness_error = error.IdentityPending, .parked = &store };
+    var src_svc = src_cache.service();
+    src_svc.session_variants = true;
+
+    const exp = try src_svc.handleHttpExport(a, export_req);
+    defer exp.deinit(a);
+    try t.expectEqual(@as(u16, 200), exp.status);
+    try t.expectEqual(@as(usize, ids.len), exp.token_count);
+    try t.expectEqual(@as(?u64, 4096), exp.import_peak);
+    const decoded = try transfer.decode(exp.body, sess_id);
+    try t.expectEqualSlices(u8, token_bytes, decoded.token_bytes);
+    try t.expectEqualSlices(u8, payload, decoded.payload);
+
+    const exp2 = try src_svc.handleHttpExport(a, .{ .authorization = bearer, .body = "{\"session_key\":\"session-99\",\"deadline_ms\":5000}" });
+    defer exp2.deinit(a);
+    try t.expectEqual(@as(u16, 200), exp2.status);
+    try t.expectEqual(@as(?u64, 8192), exp2.import_peak);
+    const decoded2 = try transfer.decode(exp2.body, identity);
+    try t.expectEqualStrings(payload2, decoded2.payload);
+
+    const miss = try src_svc.handleHttpExport(a, .{ .authorization = bearer, .body = "{\"session_key\":\"missing\",\"deadline_ms\":5000}" });
+    defer miss.deinit(a);
+    try t.expectEqual(@as(u16, 404), miss.status);
+
+    const imp = try src_svc.handleHttpImport(a, importReq(exp.body));
+    defer imp.deinit(a);
+    try t.expectEqual(@as(u16, 409), imp.status);
+    try t.expect(std.mem.indexOf(u8, imp.body, "identity_pending") != null);
+
+    var fabric = rdma.LoopbackFabric.init(a);
+    defer fabric.deinit();
+    var sender = rdma.Manager.init(a, fabric.transport());
+    defer sender.deinit(t.io);
+    var receiver = rdma.Manager.init(a, fabric.transport());
+    defer receiver.deinit(t.io);
+    var dst_cache: Cache = .{ .current = sess_id };
+    var dst_svc = dst_cache.service();
+    dst_svc.session_variants = true;
+
+    const offer_reply = try api(&sender, &src_svc, "POST", "/v1/cache/rdma/offer", offer_request);
+    defer offer_reply.deinit(a);
+    try t.expectEqual(@as(u16, 200), offer_reply.status);
+    const parsed_offer = try readReply(Offer, offer_reply);
+    defer parsed_offer.deinit();
+    try t.expectEqual(@as(u64, 4096), parsed_offer.value.import_peak);
+    try connectOffer(&sender, &src_svc, &receiver, &dst_svc, parsed_offer.value);
+    const pull_reply = try pullOffer(&receiver, &dst_svc, parsed_offer.value);
+    defer pull_reply.deinit(a);
+    try t.expectEqual(@as(u16, 200), pull_reply.status);
+    try t.expectEqual(@as(usize, 1), dst_cache.imported);
+    try releaseOffer(&sender, &src_svc, parsed_offer.value);
+
+    const reset_reply = try api(&sender, &src_svc, "POST", "/v1/cache/rdma/accept", .{ .peer_id = "peer-1", .rdma_dev = "rdma_en3", .reset = true });
+    defer reset_reply.deinit(a);
+    try t.expectEqual(@as(u16, 200), reset_reply.status);
+
+    const accept_reply = try api(&sender, &src_svc, "POST", "/v1/cache/rdma/accept", .{
+        .peer_id = "source",
+        .rdma_dev = "rdma_en3",
+        .peer_gid = "fe80:0000:0000:0000:0000:0000:0000:0001",
+        .peer_qpn = @as(u32, 1),
+        .peer_psn = @as(u32, 7),
+    });
+    defer accept_reply.deinit(a);
+    try t.expectEqual(@as(u16, 409), accept_reply.status);
+
+    const pull_unloaded = try pullOffer(&sender, &src_svc, parsed_offer.value);
+    defer pull_unloaded.deinit(a);
+    try t.expectEqual(@as(u16, 409), pull_unloaded.status);
+
+    var it = tmp.dir.iterate();
+    try t.expect((try it.next(t.io)) == null);
+
+    store.clear(t.io);
+    try t.expect(!store.published);
+    const cleared = try src_svc.handleHttpExport(a, export_req);
+    defer cleared.deinit(a);
+    try t.expectEqual(@as(u16, 409), cleared.status);
+
+    // Direct store invariants: empty publish, pre-publish load 409, cap enforcement, budget billing, clearIfModel.
+    const BudgetCounter = struct {
+        held: u64 = 0,
+        peak: u64 = 0,
+        fn acquire(ctx: *anyopaque, n: u64) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.held += n;
+            self.peak = @max(self.peak, self.held);
+        }
+        fn release(ctx: *anyopaque, n: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.held -= n;
+        }
+    };
+    var bc: BudgetCounter = .{};
+    const c_budget: transfer.Budget = .{ .ctx = &bc, .acquire = BudgetCounter.acquire, .relinquish = BudgetCounter.release };
+
+    store.max_bytes = 24;
+    try store.beginPark(t.io, root, "model-a", identity);
+    store.publish(t.io);
+    try t.expect(!store.published);
+    try t.expectEqual(@as(?transfer.Identity, null), store.exportIdentity(t.io));
+
+    const cap_ids = [_]u32{ 1, 2 };
+    const cap_payload = "0123456789abcdef"; // 8 + 16 = 24 bytes (fits cap)
+    try store.put(t.io, hash(session), .{ .identity = identity, .ids = @constCast(&cap_ids), .payload = @constCast(cap_payload), .import_peak = 4096 });
+    try t.expectError(error.NoHeadroom, store.put(t.io, hash("session-99"), .{ .identity = identity, .ids = @constCast(&cap_ids), .payload = @constCast("x"), .import_peak = 4096 }));
+    try t.expectError(error.IdentityPending, store.load(t.io, a, session, c_budget));
+    store.publish(t.io);
+    {
+        const loaded = try store.load(t.io, a, session, c_budget);
+        defer {
+            loaded.lease.release();
+            a.free(loaded.ids);
+            a.free(loaded.payload);
+        }
+        try t.expectEqual(@as(u64, 24), bc.held);
+        try t.expectEqualStrings(cap_payload, loaded.payload);
+    }
+    try t.expectEqual(@as(u64, 0), bc.held);
+    try t.expectEqual(@as(u64, 24), bc.peak);
+
+    store.clearIfModel(t.io, "model-other");
+    try t.expect(store.exportIdentity(t.io) != null);
+    store.clearIfModel(t.io, "model-a");
+    try t.expect(!store.published);
+    try t.expectEqual(@as(?transfer.Identity, null), store.exportIdentity(t.io));
 }

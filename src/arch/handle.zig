@@ -1082,6 +1082,12 @@ pub fn capture(lm: *model_registry.LoadedModel, a: std.mem.Allocator, session: [
     }
 }
 
+pub fn parkAll(lm: *model_registry.LoadedModel, a: std.mem.Allocator, io: std.Io, dst: *cache_transfer.ParkedExportStore, budget: cache_transfer.Budget) usize {
+    switch (trunk(lm.handle.?).arch) {
+        inline else => |k| return if (comptime rt(k).adaptive_park_all) |f| f(lm, a, io, dst, budget) else 0,
+    }
+}
+
 pub fn attach(lm: *model_registry.LoadedModel, session: []const u8, view: cache_transfer.Decoded, budget: cache_transfer.Budget, reg: ?*const ablation.Registry) !void {
     switch (trunk(lm.handle.?).arch) {
         inline else => |k| return if (comptime rt(k).adaptive_attach) |f| f(lm, session, view, budget, reg) else error.UnsupportedModel,

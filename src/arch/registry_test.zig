@@ -31,6 +31,7 @@ test "every enabled arch exposes typed BillingTraits, KernelTraits, RuntimeTrait
         try testing.expectEqual(bt.supports_adaptive, rt.adaptive_follow != null);
         try testing.expectEqual(bt.supports_adaptive, rt.adaptive_stamp_identity != null);
         try testing.expectEqual(bt.supports_adaptive, rt.adaptive_capture != null);
+        try testing.expectEqual(bt.supports_adaptive, rt.adaptive_park_all != null);
         try testing.expectEqual(bt.supports_adaptive, rt.adaptive_attach != null);
 
         const has_plan = rt.plan_build != null;

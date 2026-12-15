@@ -240,6 +240,7 @@ pub fn serve(
         adaptive_cfg.active_profiles.store(null, .release);
         if (adaptive_started) {
             adaptive.current = null;
+            adaptive_rt.parked_exports.deinit(io);
             adaptive_rt.manager.deinit(io);
         }
         adaptive_rt.config.deinit();
