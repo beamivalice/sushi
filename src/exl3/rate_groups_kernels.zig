@@ -596,6 +596,16 @@ pub const REDUCE_EXPAND_SOURCE: [:0]const u8 =
     \\}
 ;
 
+pub const REDUCE_EXPAND_FP32_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(
+    src_f16.metalReplaceFound(
+        REDUCE_EXPAND_SOURCE,
+        "x[j] = as_type<float4>(as_type<uint4>(float4(*(const device vec<XT, 4> *)(x1 + xo + j * uint(ODIM)))) & 0xFFFFE000u);",
+        "x[j] = float4(*(const device vec<XT, 4> *)(x1 + xo + j * uint(ODIM)));",
+    ),
+    "c[j] = as_type<float4>(as_type<uint4>(*(const device float4 *)(comb + row * 16u + j * 4u)) & 0xFFFFE000u);",
+    "c[j] = *(const device float4 *)(comb + row * 16u + j * 4u);",
+);
+
 /// The stream operands the scalar LoRA expand reads, loaded by the simdgroup that stores it before the other simdgroups finish.
 const REDUCE_EXPAND_PREFETCH: [:0]const u8 =
     \\float pxv[4][4];

@@ -2859,6 +2859,8 @@ fn modelFlagsMask(m: *const Model) u32 {
         m.attn_apart,
         m.fused and dsv41_kernels.hcExpandMode() == .fp32,
         m.fused and dsv41_kernels.hcExpandMode() == .tf32,
+        m.fused and dsv41_kernels.hcExpandProbed(),
+        m.fused and !dsv41_kernels.seg_ffn_in_off,
     };
     for (flags, 0..) |f, i| {
         if (f) mask |= (@as(u32, 1) << @intCast(i));
@@ -3140,6 +3142,7 @@ test "dsv41 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_pl
     m.vocab_lo = 0;
     m.vocab_hi = 0;
     m.loop = null;
+    m.kv_offload = null;
 
     var eng: expert_stream.Engine = undefined;
     eng.layers = &.{};

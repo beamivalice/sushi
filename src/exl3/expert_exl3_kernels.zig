@@ -2235,6 +2235,7 @@ var reduce_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var reduce_shared_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 var reduce_shared_expand_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var reduce_shared_expand_fp32_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 var reduce_shared_lead_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
@@ -2482,6 +2483,10 @@ pub fn downFinishReduceShared(s: mlx.mlx_stream, inner: mlx.mlx_array, svh: mlx.
 
 /// `downFinishReduceShared` fused with 4-copy hyper-connection stream expand (`[rows, 4 * out_dim]`, dtype `dtype(x1)`).
 pub fn downFinishReduceSharedExpand(s: mlx.mlx_stream, inner: mlx.mlx_array, svh: mlx.mlx_array, slots: mlx.mlx_array, scores: mlx.mlx_array, out_dim: c_int, rows: c_int, topk: c_int, out_dtype: mlx.mlx_dtype, shared: mlx.mlx_array, x1: mlx.mlx_array, post: mlx.mlx_array, comb: mlx.mlx_array) !mlx.mlx_array {
+    return downFinishReduceSharedExpandWith(s, inner, svh, slots, scores, out_dim, rows, topk, out_dtype, shared, x1, post, comb, false);
+}
+
+pub fn downFinishReduceSharedExpandWith(s: mlx.mlx_stream, inner: mlx.mlx_array, svh: mlx.mlx_array, slots: mlx.mlx_array, scores: mlx.mlx_array, out_dim: c_int, rows: c_int, topk: c_int, out_dtype: mlx.mlx_dtype, shared: mlx.mlx_array, x1: mlx.mlx_array, post: mlx.mlx_array, comb: mlx.mlx_array, fp32: bool) !mlx.mlx_array {
     if (topk < 1 or topk > REDUCE_MAX_TOPK) return error.Exl3TopkUnsupported;
     const xdt = mlx.mlx_array_dtype(x1);
     const key = DecodeReduceExpandKey{ .out_dim = out_dim, .rows = rows, .topk = topk, .dtype = out_dtype, .expand_dt = xdt };
@@ -2502,7 +2507,10 @@ pub fn downFinishReduceSharedExpand(s: mlx.mlx_stream, inner: mlx.mlx_array, svh
     };
     const ins = [_][*:0]const u8{ "inner", "svh", "slots", "sc", "shared", "x1", "post", "comb" };
     const outs = [_][*:0]const u8{"y"};
-    const kernel = try getNamedKernel(&reduce_shared_expand_kernel, "sushi_exl3_down_reduce_shared_expand", &ins, &outs, src_f16.REDUCE_SHARED_EXPAND_SOURCE, "");
+    const kernel = if (fp32)
+        try getNamedKernel(&reduce_shared_expand_fp32_kernel, "sushi_exl3_down_reduce_shared_expand_fp32", &ins, &outs, src_f16.REDUCE_SHARED_EXPAND_FP32_SOURCE, "")
+    else
+        try getNamedKernel(&reduce_shared_expand_kernel, "sushi_exl3_down_reduce_shared_expand", &ins, &outs, src_f16.REDUCE_SHARED_EXPAND_SOURCE, "");
     const ov = try applyOuts(s, kernel, &.{ inner, svh, slots, scores, shared, x1, post, comb }, cfg, 1);
     defer _ = mlx.mlx_vector_array_free(ov);
     var a = mlx.mlx_array_new();
