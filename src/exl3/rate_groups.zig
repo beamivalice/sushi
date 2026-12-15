@@ -2663,7 +2663,9 @@ fn gemmPlaneOn(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, g: u
             break :blk .{ .it = ts[1], .ot = ts[2] };
         };
         if (x == .i8) {
-            if (w.sparse_verify and bn128.serves(tiles, order))
+            const allow_bn128 = !@import("builtin").is_test or bn128.moe_i8_bn128_force != false;
+            const allow_bm32 = !@import("builtin").is_test or moe_i8_bm32.force != false;
+            if (w.sparse_verify and allow_bn128 and bn128.serves(tiles, order))
                 return kernels.residentGemmSorted(s, x.i8.q, x.i8.scales, trellis, w.local, win, tab, order, tiles, into);
             if (@import("builtin").is_test and moe_i8_bm32.force == true and moe_i8_bm32.serves(tiles, order))
                 return moe_i8_bm32.gemmSorted(s, x.i8.q, x.i8.scales, trellis, w.local, win, tab, order, tiles, into);
@@ -2682,13 +2684,15 @@ fn gemmPlaneOn(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, g: u
             const sched = w.moe_i8_schedule orelse .bm32_bn64;
             switch (sched) {
                 .bm16_bn128 => {
-                    if (bn128.serves(tiles, order))
+                    if (allow_bn128 and bn128.serves(tiles, order))
                         return kernels.residentGemmSorted(s, x.i8.q, x.i8.scales, trellis, w.local, win, tab, order, tiles, into);
-                    if ((moe_i8_bm32.force orelse true) and moe_i8_bm32.serves(tiles, order))
+                    if (allow_bm32 and moe_i8_bm32.serves(tiles, order))
                         return moe_i8_bm32.gemmSorted(s, x.i8.q, x.i8.scales, trellis, w.local, win, tab, order, tiles, into);
+                    if (moe_i8_bn64.serves(tiles, order))
+                        return moe_i8_bn64.gemmSortedOrdered(s, x.i8.q, x.i8.scales, trellis, w.local, win, tab, order, tiles, into, kernels.activeDecode());
                 },
                 .bm32_bn64 => {
-                    if ((moe_i8_bm32.force orelse true) and moe_i8_bm32.serves(tiles, order))
+                    if (allow_bm32 and moe_i8_bm32.serves(tiles, order))
                         return moe_i8_bm32.gemmSorted(s, x.i8.q, x.i8.scales, trellis, w.local, win, tab, order, tiles, into);
                     if (moe_i8_bn64.serves(tiles, order))
                         return moe_i8_bn64.gemmSortedOrdered(s, x.i8.q, x.i8.scales, trellis, w.local, win, tab, order, tiles, into, kernels.activeDecode());

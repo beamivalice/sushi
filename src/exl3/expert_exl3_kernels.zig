@@ -1245,15 +1245,24 @@ pub fn residentGemmSortedFor(
         if (mlx.mlx_array_dtype(x) != .float16 or win > GEMM_WINDOW_MAX_ROWS) return error.BadExl3Shape;
         break :blk null;
     };
-    const want_bm16 = xs != null and (tab.sparse_verify or tab.moe_i8_schedule == .bm16_bn128);
+    const allow_bn128 = !@import("builtin").is_test or bn128.moe_i8_bn128_force != false;
+    const allow_bm32 = !@import("builtin").is_test or bm32.force != false;
+    const want_bm16 = xs != null and allow_bn128 and (tab.sparse_verify or tab.moe_i8_schedule == .bm16_bn128);
     if (xs) |scales| {
-        if (!want_bm16) {
-            if (tab.moe_i8_schedule == .bm32_bn64 and bm32.serves(tiles, order))
+        if (want_bm16) {
+            if (!bn128.serves(tiles, order)) {
+                if (allow_bm32 and bm32.serves(tiles, order))
+                    return bm32.gemmSortedFor(s, x, scales, trellis, eids, win, tab, order, tiles, into, dec);
+                if (bn64.serves(tiles, order))
+                    return bn64.gemmSortedOrdered(s, x, scales, trellis, eids, win, tab, order, tiles, into, dec);
+            }
+        } else {
+            const want_bm32 = tab.moe_i8_schedule == .bm32_bn64 or (tab.moe_i8_schedule == .bm16_bn128 and !allow_bn128);
+            if (want_bm32 and allow_bm32 and bm32.serves(tiles, order))
                 return bm32.gemmSortedFor(s, x, scales, trellis, eids, win, tab, order, tiles, into, dec);
-            if (tab.moe_i8_schedule == .bm64_bn64_8sg and bn64.serves(tiles, order))
+            const want_bn64 = tab.moe_i8_schedule == .bm64_bn64_8sg or (want_bm32 and !allow_bm32);
+            if (want_bn64 and bn64.serves(tiles, order))
                 return bn64.gemmSortedOrdered(s, x, scales, trellis, eids, win, tab, order, tiles, into, dec);
-        } else if (!bn128.serves(tiles, order) and bm32.serves(tiles, order)) {
-            return bm32.gemmSortedFor(s, x, scales, trellis, eids, win, tab, order, tiles, into, dec);
         }
     }
     if (@rem(out_dim, 128) != 0) return error.BadExl3Shape;
@@ -1368,12 +1377,14 @@ fn gemmSortedI8Into(
     const dec = activeDecode();
     const ws = exl3.int8WeightScale(dec, rate) orelse return error.BadExl3Shape;
     logGemmSelector(win, aligned, tab.nwin, n);
+    const allow_bn128 = !@import("builtin").is_test or bn128.moe_i8_bn128_force != false;
+    const allow_bm32 = !@import("builtin").is_test or bm32.force != false;
     if (tab.sparse_verify or (tab.moe_i8_schedule != null and tab.moe_i8_schedule != .bm64_bn32)) {
         const tiles: TileView = .{ .it = tsh[1], .ot = tsh[2] };
         const sched = if (tab.sparse_verify) policy.MoeI8Schedule.bm16_bn128 else tab.moe_i8_schedule.?;
         const served = switch (sched) {
-            .bm16_bn128 => bn128.serves(tiles, order) or bm32.serves(tiles, order),
-            .bm32_bn64 => bm32.serves(tiles, order),
+            .bm16_bn128 => (allow_bn128 and bn128.serves(tiles, order)) or (allow_bm32 and bm32.serves(tiles, order)) or (!allow_bn128 and !allow_bm32 and bn64.serves(tiles, order)),
+            .bm32_bn64 => (allow_bm32 and bm32.serves(tiles, order)) or (!allow_bm32 and bn64.serves(tiles, order)),
             .bm64_bn64_8sg => bn64.serves(tiles, order),
             .bm64_bn32 => false,
         };

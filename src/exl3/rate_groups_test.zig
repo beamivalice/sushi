@@ -3373,8 +3373,8 @@ test "exl3 rate groups: Cooler 9..16-row standalone routed NAX holds strict pari
         var tm = try rg.tileMajorCopy(e, &f.rb);
         defer tm.deinit();
 
-        // Rows = 1, 4 stay on SIMD FP GEMV decode (`rows < ROUTED_NAX_I8_MIN_ROWS = 5`) even with INT8 MoE active.
-        for ([_]usize{ 1, 4 }) |rows_low| {
+        // Rows = 1, 4, 5 stay on SIMD FP GEMV decode (`rows < 5` or `M_expert < 5`: 5*16=80 < 5*24=120).
+        for ([_]usize{ 1, 4, 5 }) |rows_low| {
             try f.redraw(alloc, rows_low, 20, null, c.seed + rows_low);
             const xb = try rg.cast(e, f.x, .bfloat16);
             defer _ = mlx.mlx_array_free(xb);
@@ -3385,31 +3385,30 @@ test "exl3 rate groups: Cooler 9..16-row standalone routed NAX holds strict pari
             try t.expectEqual(calls0, rg.routed_nax_calls);
         }
 
-        // Default INT8 regime: rows = 5, 8 (DSpark verify) engage BM=16 INT8 NAX and match SIMD within INT8 tolerance.
+        // Default INT8 regime: rows = 8 (`M_expert = 128/24 = 5.33 >= 5`) engages BM=16 INT8 NAX and matches SIMD within INT8 tolerance.
         {
             const prev_i8 = kernels.int8_moe_force;
             defer kernels.int8_moe_force = prev_i8;
             kernels.int8_moe_force = true;
-            for ([_]usize{ 5, 8 }) |rows_i8| {
-                try f.redraw(alloc, rows_i8, 20, null, c.seed + 100 + rows_i8);
-                const xb = try rg.cast(e, f.x, .bfloat16);
-                defer _ = mlx.mlx_array_free(xb);
-                const ref_i8 = try rg.moeDecodeClampedWith(e, xb, &tm, f.slots, f.scores, f.topk(), .float32, null, null, limit, .{ .routed_nax_off = true });
-                defer _ = mlx.mlx_array_free(ref_i8);
-                try mlx.check(mlx.mlx_array_eval(ref_i8));
-                const ref_f32 = (mlx.mlx_array_data_float32(ref_i8) orelse return error.Unreadable)[0..mlx.mlx_array_size(ref_i8)];
+            const rows_i8: usize = 8;
+            try f.redraw(alloc, rows_i8, 20, null, c.seed + 100 + rows_i8);
+            const xb = try rg.cast(e, f.x, .bfloat16);
+            defer _ = mlx.mlx_array_free(xb);
+            const ref_i8 = try rg.moeDecodeClampedWith(e, xb, &tm, f.slots, f.scores, f.topk(), .float32, null, null, limit, .{ .routed_nax_off = true });
+            defer _ = mlx.mlx_array_free(ref_i8);
+            try mlx.check(mlx.mlx_array_eval(ref_i8));
+            const ref_f32 = (mlx.mlx_array_data_float32(ref_i8) orelse return error.Unreadable)[0..mlx.mlx_array_size(ref_i8)];
 
-                const calls0 = rg.routed_nax_calls;
-                const got_i8 = try rg.moeDecodeClamped(e, xb, &tm, f.slots, f.scores, f.topk(), .float32, null, null, limit);
-                defer _ = mlx.mlx_array_free(got_i8);
-                try mlx.check(mlx.mlx_array_eval(got_i8));
-                const got_f32 = (mlx.mlx_array_data_float32(got_i8) orelse return error.Unreadable)[0..mlx.mlx_array_size(got_i8)];
-                try t.expectEqual(calls0 + 1, rg.routed_nax_calls);
-                for (got_f32) |v| try t.expect(std.math.isFinite(v));
-                const err = relRms(got_f32, ref_f32);
-                errdefer std.debug.print("standalone routed-nax i8 codec={s} rows={d}: relRms={d}\n", .{ @tagName(c.dec.codebook), rows_i8, err });
-                try t.expect(err < 0.05);
-            }
+            const calls0 = rg.routed_nax_calls;
+            const got_i8 = try rg.moeDecodeClamped(e, xb, &tm, f.slots, f.scores, f.topk(), .float32, null, null, limit);
+            defer _ = mlx.mlx_array_free(got_i8);
+            try mlx.check(mlx.mlx_array_eval(got_i8));
+            const got_f32 = (mlx.mlx_array_data_float32(got_i8) orelse return error.Unreadable)[0..mlx.mlx_array_size(got_i8)];
+            try t.expectEqual(calls0 + 1, rg.routed_nax_calls);
+            for (got_f32) |v| try t.expect(std.math.isFinite(v));
+            const err = relRms(got_f32, ref_f32);
+            errdefer std.debug.print("standalone routed-nax i8 codec={s} rows={d}: relRms={d}\n", .{ @tagName(c.dec.codebook), rows_i8, err });
+            try t.expect(err < 0.05);
         }
 
         // BF16 regime (`int8_moe_force = false`): rows = 8 stays on SIMD (`rows < 9`), while rows = 9, 12, 16
@@ -3513,8 +3512,8 @@ test "exl3 rate groups: Cooler 9..16-row fused shared routed NAX holds strict pa
     var se = try sharedOf(&f);
     defer freeBank(&se.bank);
 
-    // Rows = 1, 4 stay on SIMD FP GEMV decode (`rows < 5`, zero M=1..4 regression).
-    for ([_]usize{ 1, 4 }) |rows_low| {
+    // Rows = 1, 4, 5 stay on SIMD FP GEMV decode (`rows < 5` or `M_expert < 5`: 5*8=40 < 5*12=60).
+    for ([_]usize{ 1, 4, 5 }) |rows_low| {
         try f.redraw(alloc, rows_low, 400, null, 0x9200 + rows_low);
         const xb = try rg.cast(e, f.x, .bfloat16);
         defer _ = mlx.mlx_array_free(xb);
@@ -3526,45 +3525,44 @@ test "exl3 rate groups: Cooler 9..16-row fused shared routed NAX holds strict pa
         try t.expectEqual(calls0, rg.routed_nax_calls);
     }
 
-    // Default INT8 regime: rows = 5, 8 (DSpark verify) engage BM=16 INT8 NAX routed+shared and hold < 0.05 relRms.
+    // Default INT8 regime: rows = 8 (`M_expert = 64/12 = 5.33 >= 5`) engages BM=16 INT8 NAX routed+shared and matches INT8 prefill bit-exact.
     {
         const prev_i8 = kernels.int8_moe_force;
         defer kernels.int8_moe_force = prev_i8;
         kernels.int8_moe_force = true;
-        for ([_]usize{ 5, 8 }) |rows_i8| {
-            try f.redraw(alloc, rows_i8, 400, null, 0x9250 + rows_i8);
-            const xb = try rg.cast(e, f.x, .bfloat16);
-            defer _ = mlx.mlx_array_free(xb);
-            kernels.setDecodeParams(dec);
-            const ref_i8 = (try rg.moeDecodeClampedSharedFusedWith(e, xb, &tm, f.slots, f.scores, f.topk(), .float32, se, limit, .{ .shared_nax_off = true })) orelse return error.TestUnexpectedResult;
-            defer _ = mlx.mlx_array_free(ref_i8);
-            try mlx.check(mlx.mlx_array_eval(ref_i8));
-            const ref_f32 = (mlx.mlx_array_data_float32(ref_i8) orelse return error.Unreadable)[0..mlx.mlx_array_size(ref_i8)];
+        const rows_i8: usize = 8;
+        try f.redraw(alloc, rows_i8, 400, null, 0x9250 + rows_i8);
+        const xb = try rg.cast(e, f.x, .bfloat16);
+        defer _ = mlx.mlx_array_free(xb);
+        kernels.setDecodeParams(dec);
+        const ref_i8 = (try rg.moeDecodeClampedSharedFusedWith(e, xb, &tm, f.slots, f.scores, f.topk(), .float32, se, limit, .{ .shared_nax_off = true })) orelse return error.TestUnexpectedResult;
+        defer _ = mlx.mlx_array_free(ref_i8);
+        try mlx.check(mlx.mlx_array_eval(ref_i8));
+        const ref_f32 = (mlx.mlx_array_data_float32(ref_i8) orelse return error.Unreadable)[0..mlx.mlx_array_size(ref_i8)];
 
-            const calls0 = rg.routed_nax_calls;
-            kernels.setDecodeParams(dec);
-            const got_i8 = (try rg.moeDecodeClampedSharedFused(e, xb, &tm, f.slots, f.scores, f.topk(), .float32, se, limit)) orelse return error.TestUnexpectedResult;
-            defer _ = mlx.mlx_array_free(got_i8);
-            try mlx.check(mlx.mlx_array_eval(got_i8));
-            const got_f32 = (mlx.mlx_array_data_float32(got_i8) orelse return error.Unreadable)[0..mlx.mlx_array_size(got_i8)];
-            try t.expectEqual(calls0 + 1, rg.routed_nax_calls);
-            for (got_f32) |v| try t.expect(std.math.isFinite(v));
-            const err = relRms(got_f32, ref_f32);
-            errdefer std.debug.print("fused routed-nax i8 rows={d}: relRms={d}\n", .{ rows_i8, err });
-            try t.expect(err < 0.08);
-            // Bit-exact against INT8 prefill (`BN=32` forced) so zero kernel/dispatch discrepancy can hide inside INT8 quantization noise.
-            const prev_bn64 = rg.int8_bn64_force;
-            defer rg.int8_bn64_force = prev_bn64;
-            rg.int8_bn64_force = false;
-            kernels.setDecodeParams(dec);
-            const ref_prefill_i8 = (try rg.moePrefillSharedFusedEarlyTo(e, xb, &tm, f.slots, f.scores, f.topk(), limit, se, null, .float32)) orelse return error.TestUnexpectedResult;
-            defer _ = mlx.mlx_array_free(ref_prefill_i8);
-            var cg = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(cg);
-            var cp = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(cp);
-            try t.expectEqualSlices(u8, try bytesOf(e, ref_prefill_i8, &cp), try bytesOf(e, got_i8, &cg));
-        }
+        const calls0 = rg.routed_nax_calls;
+        kernels.setDecodeParams(dec);
+        const got_i8 = (try rg.moeDecodeClampedSharedFused(e, xb, &tm, f.slots, f.scores, f.topk(), .float32, se, limit)) orelse return error.TestUnexpectedResult;
+        defer _ = mlx.mlx_array_free(got_i8);
+        try mlx.check(mlx.mlx_array_eval(got_i8));
+        const got_f32 = (mlx.mlx_array_data_float32(got_i8) orelse return error.Unreadable)[0..mlx.mlx_array_size(got_i8)];
+        try t.expectEqual(calls0 + 1, rg.routed_nax_calls);
+        for (got_f32) |v| try t.expect(std.math.isFinite(v));
+        const err = relRms(got_f32, ref_f32);
+        errdefer std.debug.print("fused routed-nax i8 rows={d}: relRms={d}\n", .{ rows_i8, err });
+        try t.expect(err < 0.08);
+        // Bit-exact against INT8 prefill (`BN=32` forced) so zero kernel/dispatch discrepancy can hide inside INT8 quantization noise.
+        const prev_bn64 = rg.int8_bn64_force;
+        defer rg.int8_bn64_force = prev_bn64;
+        rg.int8_bn64_force = false;
+        kernels.setDecodeParams(dec);
+        const ref_prefill_i8 = (try rg.moePrefillSharedFusedEarlyTo(e, xb, &tm, f.slots, f.scores, f.topk(), limit, se, null, .float32)) orelse return error.TestUnexpectedResult;
+        defer _ = mlx.mlx_array_free(ref_prefill_i8);
+        var cg = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cg);
+        var cp = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cp);
+        try t.expectEqualSlices(u8, try bytesOf(e, ref_prefill_i8, &cp), try bytesOf(e, got_i8, &cg));
     }
 
     // BF16 regime (`int8_moe_force = false`): rows = 8 stays on SIMD (`rows < 9`), while rows = 12, 16
