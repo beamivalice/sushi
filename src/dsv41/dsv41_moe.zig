@@ -857,9 +857,10 @@ pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r: kernels.Rou
             const out = try sc.astype(q.out, ctx.act);
             sh.spec = .{ .li = li, .map = q.map, .h = sc.out(h), .idx = sc.out(q.idx), .wts = sc.out(r.wts), .early_submitted = early_submit, .kept = q.kept };
             if (pred.ctx != null) {
+                const tight = if (hk.tight_residency) |tr| tr(hk.ctx) else false;
                 sh.spec.?.pred = sc.out(pred);
                 sh.spec.?.pred_layer = target.?;
-                sh.spec.?.pred_visit = sh.visit + (prefetchLeadOverrideFor(dim(h, 0), true) orelse ctx.prefetch_lead_rows);
+                sh.spec.?.pred_visit = sh.visit + (prefetchLeadOverrideFor(dim(h, 0), true, tight) orelse ctx.prefetch_lead_rows);
             }
             return out;
         }
@@ -1271,28 +1272,35 @@ fn envBoolDefault(name: [*:0]const u8, default_val: bool) bool {
     return default_val;
 }
 
+/// Whether expert cache residency is tight enough (<50% of experts resident per layer, e.g. 64 GB)
+/// for NAX 1-row SSD prefetch to hide misses rather than add router/host overhead.
+pub fn isTightResidency(slots_per_layer: u32, experts: u32) bool {
+    return slots_per_layer * 2 < experts;
+}
+
 /// Whether 1-row SSD expert prefetch is active for a target layer.
-/// Defaults on for non-NAX GPUs (all bias modes) and for NAX GPUs when `--expert-cache-bias > 0`
-/// (on NAX exact routing, high P0 miss traffic saturates NVMe bandwidth if un-biased 1-row P1 reads compete).
-pub fn prefetchRow1OnFor(cache_bias_on: bool) bool {
-    return envBoolDefault("SUSHI_DSV41_PREFETCH_ROW1", !exl3.kernels.gemmNaxOn() or cache_bias_on);
+/// Defaults on for non-NAX GPUs (all bias modes) and for NAX GPUs only when `--expert-cache-bias > 0`
+/// and cache residency is tight (<50% resident, e.g. 64 GB); at high residency (e.g. 96 GB, ~61%
+/// resident) cache hit rate is ~99% so 1-row P1 prefetch adds net overhead.
+pub fn prefetchRow1OnFor(cache_bias_on: bool, tight_residency: bool) bool {
+    return envBoolDefault("SUSHI_DSV41_PREFETCH_ROW1", !exl3.kernels.gemmNaxOn() or (cache_bias_on and tight_residency));
 }
 
 pub fn prefetchRow1Early() bool {
     return envBoolDefault("SUSHI_DSV41_PREFETCH_EARLY", true);
 }
 
-pub fn prefetchLeadOverrideFor(rows: usize, cache_bias_on: bool) ?usize {
+pub fn prefetchLeadOverrideFor(rows: usize, cache_bias_on: bool, tight_residency: bool) ?usize {
     if (std.c.getenv("SUSHI_DSV41_PREFETCH_LEAD")) |v| {
         const n = std.fmt.parseInt(usize, std.mem.span(v), 10) catch return null;
         return if (n >= 1 and n <= 12) n else null;
     }
-    return if (rows == 1 and prefetchRow1OnFor(cache_bias_on)) (if (exl3.kernels.gemmNaxOn()) 6 else 7) else null;
+    return if (rows == 1 and prefetchRow1OnFor(cache_bias_on, tight_residency)) (if (exl3.kernels.gemmNaxOn()) 6 else 7) else null;
 }
 
-pub fn effectivePrefetchLead(base_lead: u8, rows: usize, cache_bias_on: bool) u8 {
+pub fn effectivePrefetchLead(base_lead: u8, rows: usize, cache_bias_on: bool, tight_residency: bool) u8 {
     if (base_lead == 0) return 0;
-    return @intCast(prefetchLeadOverrideFor(rows, cache_bias_on) orelse base_lead);
+    return @intCast(prefetchLeadOverrideFor(rows, cache_bias_on, tight_residency) orelse base_lead);
 }
 
 /// The layer whose picks layer `li`'s router input is used to predict, or null where nothing is prefetched.
@@ -1301,10 +1309,11 @@ pub fn prefetchTarget(ctx: MoeCtx, sh: *const Shared, li: usize, rows: usize) ?u
         .resident => return null,
         .hook => |hk| hk,
     };
-    const may_row1 = prefetchRow1OnFor(true);
+    const tight = if (hk.tight_residency) |tr| tr(hk.ctx) else false;
+    const may_row1 = prefetchRow1OnFor(true, tight);
     const min_rows: usize = if (may_row1) 1 else 2;
     if (hk.prefetch == null or ctx.prefetch_lead_rows == 0 or rows < min_rows or rows > NARROW_ROWS) return null;
-    const lead: usize = prefetchLeadOverrideFor(rows, true) orelse ctx.prefetch_lead_rows;
+    const lead: usize = prefetchLeadOverrideFor(rows, true, tight) orelse ctx.prefetch_lead_rows;
     const target: usize = if (ctx.loop_meta) |mt|
         (if (ctx.loop_depth > 1)
             loop_mod.prefetchLayer(mt, ctx.cfg.layers, ctx.loop_depth, sh.visit, lead) orelse return null
@@ -1318,7 +1327,7 @@ pub fn prefetchTarget(ctx: MoeCtx, sh: *const Shared, li: usize, rows: usize) ?u
         li + lead;
     if (rows == 1) {
         const target_bias_on = if (hk.has_penalty) |hp| hp(hk.ctx, target) else false;
-        if (!prefetchRow1OnFor(target_bias_on)) return null;
+        if (!prefetchRow1OnFor(target_bias_on, tight)) return null;
     }
     if (hk.can_prefetch) |can| if (!can(hk.ctx, target)) return null;
     return target;

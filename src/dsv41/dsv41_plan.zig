@@ -2842,7 +2842,7 @@ pub const EnvelopeKeyInput = struct {
     loop: ?LoopKey = null,
 };
 
-fn modelFlagsMask(m: *const Model, cache_bias_on: bool) u32 {
+fn modelFlagsMask(m: *const Model, cache_bias_on: bool, tight_residency: bool) u32 {
     var mask: u32 = 0;
     const flags = [_]bool{
         m.fused,
@@ -2862,7 +2862,7 @@ fn modelFlagsMask(m: *const Model, cache_bias_on: bool) u32 {
         m.fused and dsv41_kernels.hcExpandMode() == .tf32,
         m.fused and dsv41_kernels.hcExpandProbed(),
         m.fused and !dsv41_kernels.seg_ffn_in_off,
-        m.prefetch_lead_rows > 0 and dsv41_moe.prefetchRow1OnFor(cache_bias_on),
+        m.prefetch_lead_rows > 0 and dsv41_moe.prefetchRow1OnFor(cache_bias_on, tight_residency),
         m.prefetch_lead_rows > 0 and dsv41_moe.prefetchRow1Early(),
     };
     for (flags, 0..) |f, i| {
@@ -2927,6 +2927,8 @@ pub fn envelopeKeyFor(
         .vocab_hi = m.vocab_hi,
         .prefill = tp_prefill,
     } } else if (m.adaptive_tp) .{ .adaptive = tp_prefill } else .off;
+    const cache_bias_on = if (engine) |e| (e.cache_bias > 0 and @import("../expert_plan.zig").pick_tolerance == 0) else false;
+    const tight_residency = if (engine) |e| dsv41_moe.isTightResidency(e.plan.slots_per_layer, e.geometry.experts) else false;
     return envelopeKey(.{
         .manifest_key = manifest_key,
         .reach = reach,
@@ -2965,11 +2967,11 @@ pub fn envelopeKeyFor(
         .joined_rows_cap = m.joined_rows_cap,
         .verify_max = verifyMax(m),
         .logits_rows = m.logits_rows,
-        .model_flags = modelFlagsMask(m, if (engine) |e| (e.cache_bias > 0 and @import("../expert_plan.zig").pick_tolerance == 0) else false),
+        .model_flags = modelFlagsMask(m, cache_bias_on, tight_residency),
         .index_nax_keys = m.index_nax_keys,
         .index_stream_tile = m.index_stream_tile,
-        .prefetch_lead_rows = dsv41_moe.effectivePrefetchLead(m.prefetch_lead_rows, 1, if (engine) |e| (e.cache_bias > 0 and @import("../expert_plan.zig").pick_tolerance == 0) else false),
-        .prefetch_lead_multi = dsv41_moe.effectivePrefetchLead(m.prefetch_lead_rows, 2, true),
+        .prefetch_lead_rows = dsv41_moe.effectivePrefetchLead(m.prefetch_lead_rows, 1, cache_bias_on, tight_residency),
+        .prefetch_lead_multi = dsv41_moe.effectivePrefetchLead(m.prefetch_lead_rows, 2, true, true),
         .streaming = cooler_pipelines.EnvelopeStreaming.fromEngine(engine != null and !engine.?.plan.resident, engine),
         .kv_offload = if (m.kv_offload) |rt| cooler_pipelines.EnvelopeKvOffload.on(rt.geometry.page_bytes, @intFromEnum(@import("dsv41_bill.zig").kv_offload.policy), rt.n_slabs) else .off,
         .keeps_scales = if (engine) |e| e.kept != null else false,
@@ -3181,10 +3183,17 @@ test "dsv41 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_pl
     m.adaptive_tp = false;
     m.prefetch_lead_rows = 3;
     try t.expect(!std.mem.eql(u8, &k_base, &envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false)));
-    try t.expectEqual(!@import("sushi_exl3").kernels.gemmNaxOn(), dsv41_moe.prefetchRow1OnFor(false));
-    try t.expect(dsv41_moe.prefetchRow1OnFor(true));
-    try t.expectEqual(@as(u8, if (@import("sushi_exl3").kernels.gemmNaxOn()) 6 else 7), dsv41_moe.effectivePrefetchLead(3, 1, true));
-    try t.expectEqual(@as(u8, if (@import("sushi_exl3").kernels.gemmNaxOn()) 3 else 7), dsv41_moe.effectivePrefetchLead(3, 1, false));
+    const nax = @import("sushi_exl3").kernels.gemmNaxOn();
+    try t.expect(dsv41_moe.isTightResidency(31, 64));
+    try t.expect(!dsv41_moe.isTightResidency(32, 64));
+    try t.expect(!dsv41_moe.isTightResidency(234, 384));
+    try t.expectEqual(!nax, dsv41_moe.prefetchRow1OnFor(false, false));
+    try t.expectEqual(!nax, dsv41_moe.prefetchRow1OnFor(false, true));
+    try t.expectEqual(!nax, dsv41_moe.prefetchRow1OnFor(true, false));
+    try t.expect(dsv41_moe.prefetchRow1OnFor(true, true));
+    try t.expectEqual(@as(u8, if (nax) 6 else 7), dsv41_moe.effectivePrefetchLead(3, 1, true, true));
+    try t.expectEqual(@as(u8, if (nax) 3 else 7), dsv41_moe.effectivePrefetchLead(3, 1, true, false));
+    try t.expectEqual(@as(u8, if (nax) 3 else 7), dsv41_moe.effectivePrefetchLead(3, 1, false, true));
     m.prefetch_lead_rows = 0;
     eng.cache_bias = 0.5;
     const k_bias = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);

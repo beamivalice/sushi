@@ -541,7 +541,7 @@ pub const StqStream = struct {
             .can = canQueue,
             .queue = queueOpaque,
             .settle = settleOpaque,
-        }, .penalty = penaltyOpaque, .penalty_host = penaltyHostOpaque, .has_penalty = hasPenaltyOpaque, .prefetch_penalty = prefetchPenaltyOpaque, .fix_spec = fixSpecOpaque, .all_resident = allResident, .layer_resident = layerResident };
+        }, .penalty = penaltyOpaque, .penalty_host = penaltyHostOpaque, .has_penalty = hasPenaltyOpaque, .tight_residency = tightResidencyOpaque, .prefetch_penalty = prefetchPenaltyOpaque, .fix_spec = fixSpecOpaque, .all_resident = allResident, .layer_resident = layerResident };
     }
 
     fn warmBanks(ctx: *anyopaque, model_ctx: *const anyopaque) anyerror!void {
@@ -592,6 +592,11 @@ pub const StqStream = struct {
         if (!(self.engine.cache_bias > 0) or expert_plan.pick_tolerance > 0 or layer >= self.engine.layers.len) return false;
         const st = &self.engine.layers[layer];
         return st.active and !st.borrowed and st.resident_map.ctx == null and !self.engine.plan.resident;
+    }
+
+    fn tightResidencyOpaque(ctx: *anyopaque) bool {
+        const self: *StqStream = @ptrCast(@alignCast(ctx));
+        return moe_mod.isTightResidency(self.engine.plan.slots_per_layer, self.engine.geometry.experts);
     }
 
     fn allResident(ctx: *anyopaque) bool {
@@ -2312,7 +2317,8 @@ test "dsv41 prefetch: one-row decode steps follow row-1 prefetch policy and keep
         try expectSameBits(&sc, a, b);
         at += n;
     }
-    if (moe_mod.prefetchRow1OnFor(armed.engine.cache_bias > 0)) {
+    const tight = moe_mod.isTightResidency(armed.engine.plan.slots_per_layer, armed.engine.geometry.experts);
+    if (moe_mod.prefetchRow1OnFor(armed.engine.cache_bias > 0, tight)) {
         try testing.expect(armed.engine.prefetcher.?.jobs_queued.load(.monotonic) > 0);
     } else {
         try testing.expectEqual(@as(u64, 0), armed.engine.prefetcher.?.jobs_queued.load(.monotonic));
