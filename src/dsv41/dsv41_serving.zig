@@ -1039,7 +1039,7 @@ pub fn forwardDsv41HostIds(self: *Trunk, ctx: *ForwardCtx, ids_i32: []const i32)
         d.* = @intCast(v);
     }
     const vision: ?dsv41_model.VisionRows = if (ctx.vision_embeddings) |ve| .{ .rows = ve, .offset = ctx.vision_splice_offset } else null;
-    if (dsv41_plan.forwardPlans(m)) |p| {
+    if (m.plans) |p| {
         if (p.region_rows > 0 and host.len > p.region_rows and !dsv41_macro.canRun(m, host.len, vision, self.expert_stream)) {
             if (vision != null) return error.InvalidDsv41Input;
             var off: usize = 0;
@@ -1047,7 +1047,7 @@ pub fn forwardDsv41HostIds(self: *Trunk, ctx: *ForwardCtx, ids_i32: []const i32)
                 const sub_end = off + p.region_rows;
                 var sub_ctx = ctx.*;
                 sub_ctx.ahead_ids = ids_i32[sub_end..@min(host.len, sub_end + p.region_rows)];
-                sub_ctx.ahead_min_rows = @min(host.len - sub_end, p.region_rows);
+                sub_ctx.ahead_min_rows = if (ctx.ahead_min_rows > 0) @min(host.len - sub_end, p.region_rows) else 0;
                 sub_ctx.holds_point = false;
                 const part = try forwardDsv41Host(self, &sub_ctx, m, host[off..sub_end], off == 0 and is_fresh);
                 if (part.ctx != null) _ = mlx.mlx_array_free(part);

@@ -191,10 +191,6 @@ pub fn PrepareFor(comptime Deps: type) type {
 
         /// A dry recording's split bank for a staged wide route: cache + upper-bound spill pools per rate group.
         pub fn prepareDrySplit(self: *Engine, layer_index: u16, occurrences: []const u16) !Prepared {
-            return prepareDrySplitOn(self, layer_index, occurrences, self.s);
-        }
-
-        pub fn prepareDrySplitOn(self: *Engine, layer_index: u16, occurrences: []const u16, s: mlx.mlx_stream) !Prepared {
             if (layer_index >= self.layers.len) return error.ExpertLayerOutOfRange;
             const layer = &self.layers[layer_index];
             if (!layer.active) return error.ExpertLayerAbsent;
@@ -216,7 +212,7 @@ pub fn PrepareFor(comptime Deps: type) type {
             const remapped = try self.allocator.alloc(u16, occurrences.len);
             errdefer self.allocator.free(remapped);
             for (occurrences, remapped) |expert, *d| d.* = @intCast(cache_base[gl.groups.groupOf(expert)]);
-            const bank = try splitBank(self, gl, overflow[0..gl.groups.count], s);
+            const bank = try splitBank(self, gl, overflow[0..gl.groups.count], self.s);
             return .{ .allocator = self.allocator, .remapped = remapped, .quantized = true, .workspace = true, .ragged = bank, .split = bank };
         }
 

@@ -476,8 +476,8 @@ pub fn forward(xfm: Model, ctx: *trunk.ForwardCtx, ids: mlx.mlx_array) !mlx.mlx_
     return serving.forwardDsv41With(xfm, ctx, ids, xfm.arch_state.dsv41.model.?);
 }
 
-pub fn macroPrefillChunkMax(xfm: Model, base_step: usize) usize {
-    return @import("dsv41_macro.zig").chunkMaxFor(xfm, base_step);
+pub fn macroPrefillChunkMax(xfm: Model, ctx: *const trunk.ForwardCtx, base_step: usize) usize {
+    return @import("dsv41_macro.zig").chunkMaxFor(xfm, ctx, base_step);
 }
 
 pub fn forwardMacroPrefillIds(xfm: Model, ctx: *trunk.ForwardCtx, ids: []const i32) !mlx.mlx_array {

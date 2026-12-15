@@ -51,45 +51,83 @@ pub fn macroMaxRows() usize {
     return 16384;
 }
 
-pub fn macroMoeMaxRows(sub_max: usize, wide_scratch_bytes: u64) usize {
-    // Merged stqRoutedEarly power-of-2 pair scratch fits 8,192 rows in ~1.48 GB and 4,096 rows in ~0.74 GB.
-    const cap_by_arena: usize = if (wide_scratch_bytes > 0) blk: {
-        const raw: usize = @intCast(wide_scratch_bytes / 260_000);
-        var p2: usize = sub_max;
-        while (p2 * 2 <= raw and p2 * 2 <= 8192) p2 *= 2;
-        break :blk p2;
-    } else @max(sub_max, 8192);
-    if (std.c.getenv("SUSHI_DSV41_MACRO_MOE_ROWS")) |v| {
-        const n = std.fmt.parseInt(usize, std.mem.span(v), 10) catch return cap_by_arena;
-        return std.math.clamp(n, sub_max, 16384);
-    }
-    return @max(sub_max, cap_by_arena);
+/// Conservative per-row wide GPU scratch estimate for merged `stqRoutedEarly` (`moePrefillSharedFusedFromWith`
+/// under BF16 + `prefillFastOn()`): accounts for `h_cat`, `prep_g`/`prep_u`, shared `sprep`/`sg`/`su`,
+/// routed gate+up planes, `mid`/`smid`/`sd`/`down`, `y_raw`/`y`, and sorting metadata with 25% headroom.
+fn moeMergedBytesPerRow(dim: usize, moe_inter: usize, top_k: usize, act_bytes: usize) u64 {
+    const routed: u64 = @as(u64, top_k) * (@as(u64, dim) * 2 + @as(u64, moe_inter) * 2) * act_bytes;
+    const shared_io: u64 = (@as(u64, dim) * 4 + @as(u64, moe_inter) * 3) * act_bytes;
+    const meta: u64 = @as(u64, top_k) * 16 * 4;
+    const raw = routed + shared_io + meta;
+    return raw + raw / 4;
 }
 
-/// Estimates external Metal ring-buffer bytes held simultaneously by `run` for `k_subs` sub-batches of `sub_max` rows.
-pub fn macroScratchBytes(
+pub fn macroMoeMaxRows(
+    sub_max: usize,
+    dim: usize,
+    moe_inter: usize,
+    top_k: usize,
+    act: mlx.mlx_dtype,
+    wide_scratch_bytes: u64,
+    wide_host_bytes: u64,
+) usize {
+    if (sub_max == 0 or act != .bfloat16 or !exl3.kernels.prefillFastOn()) return sub_max;
+    const per_row = moeMergedBytesPerRow(dim, moe_inter, top_k, 2);
+    const host_per_row: u64 = @as(u64, top_k) * 4;
+    if (per_row == 0 or host_per_row == 0) return sub_max;
+    const cap_g: usize = if (wide_scratch_bytes > 0)
+        @intCast(@min(wide_scratch_bytes / per_row, 8192))
+    else
+        8192;
+    const cap_h: usize = if (wide_host_bytes > 0)
+        @intCast(@min((wide_host_bytes / 2) / host_per_row, 8192))
+    else
+        8192;
+    const raw_cap = @min(cap_g, cap_h);
+    var p2: usize = sub_max;
+    while (p2 * 2 <= raw_cap and p2 * 2 <= 8192) p2 *= 2;
+    if (std.c.getenv("SUSHI_DSV41_MACRO_MOE_ROWS")) |v| {
+        const n = std.fmt.parseInt(usize, std.mem.span(v), 10) catch return p2;
+        return std.math.clamp(n, sub_max, @max(sub_max, @min(raw_cap, 8192)));
+    }
+    return p2;
+}
+
+pub const ScratchSpec = struct {
     dim: usize,
     hc: usize,
+    moe_inter: usize,
     top_k: usize,
     index_topk: usize,
-    act_bytes: usize,
+    window: usize = 0,
+    act: mlx.mlx_dtype = .bfloat16,
+    engram_layers: usize = 0,
+    engram_cols: usize = 0,
     sub_max: usize,
-    k_subs: usize,
     wide_scratch_bytes: u64,
-) u64 {
-    if (k_subs == 0 or sub_max == 0) return 0;
-    const sub_x: u64 = @as(u64, sub_max) * hc * dim * act_bytes;
-    const sub_cpre: u64 = @as(u64, sub_max) * hc * 4;
-    const sub_h: u64 = @as(u64, sub_max) * dim * act_bytes;
-    const sub_meta: u64 = @as(u64, sub_max) * (hc * 4 + hc * hc * 4 + top_k * 8);
-    const sub_topk: u64 = if (index_topk > 0) @as(u64, sub_max) * index_topk * 4 else 0;
+    wide_host_bytes: u64,
+};
+
+/// Estimates external Metal ring-buffer and UMA staging bytes held simultaneously by `run` for `k_subs` sub-batches of `sub_max` rows.
+pub fn macroScratchBytes(spec: ScratchSpec, k_subs: usize) u64 {
+    if (k_subs == 0 or spec.sub_max == 0) return 0;
+    const act_bytes: u64 = if (spec.act == .float32) 4 else 2;
+    const sub_x: u64 = @as(u64, spec.sub_max) * spec.hc * spec.dim * act_bytes;
+    const sub_cpre: u64 = @as(u64, spec.sub_max) * spec.hc * 4;
+    const sub_h: u64 = @as(u64, spec.sub_max) * spec.dim * act_bytes;
+    const sub_meta: u64 = @as(u64, spec.sub_max) * (spec.hc * 4 + spec.hc * spec.hc * 4 + spec.top_k * 8);
+    const sub_topk: u64 = if (spec.index_topk > 0) @as(u64, spec.sub_max) * spec.index_topk * 4 else 0;
     const per_sub: u64 = sub_x + sub_cpre + sub_h + sub_meta + sub_topk;
-    const moe_max = macroMoeMaxRows(sub_max, wide_scratch_bytes);
-    const moe_y: u64 = if (k_subs >= 2 and moe_max > sub_max)
-        @as(u64, @min(k_subs * sub_max, moe_max)) * dim * act_bytes
+    const moe_max = macroMoeMaxRows(spec.sub_max, spec.dim, spec.moe_inter, spec.top_k, spec.act, spec.wide_scratch_bytes, spec.wide_host_bytes);
+    const moe_y: u64 = if (k_subs >= 2 and moe_max > spec.sub_max)
+        @as(u64, @min(k_subs * spec.sub_max, moe_max)) * spec.dim * act_bytes
     else
         0;
-    return @as(u64, k_subs) * per_sub + sub_x + sub_cpre + moe_y;
+    // Engram background prefetch staging (~264 B/col: row payloads + scales + ID grids) held on UMA alongside `subs`.
+    const engram_pf_bytes: u64 = @as(u64, k_subs) * spec.sub_max * spec.engram_layers * spec.engram_cols * 264;
+    // Tail extraction buffers (`tail_x_buf`, `tail_cpre_buf`) allocated before `subs` are reclaimed.
+    const tail_bytes: u64 = @as(u64, spec.window) * (spec.hc * spec.dim * act_bytes + spec.hc * 4);
+    return @as(u64, k_subs) * per_sub + sub_x + sub_cpre + moe_y + engram_pf_bytes + tail_bytes;
 }
 
 /// Minimum free headroom cushion kept above macro prefill external ring buffers.
@@ -99,13 +137,7 @@ const macro_headroom_margin: u64 = 512 * 1024 * 1024;
 /// exists (including `avail == 0`, which safely disables macro expansion rather than spilling into swap).
 pub fn capSubBatchesForHeadroom(
     cap_k: usize,
-    dim: usize,
-    hc: usize,
-    top_k: usize,
-    index_topk: usize,
-    act_bytes: usize,
-    sub_max: usize,
-    wide_scratch_bytes: u64,
+    spec: ScratchSpec,
     ceiling: u64,
     avail: u64,
 ) usize {
@@ -113,7 +145,7 @@ pub fn capSubBatchesForHeadroom(
     if (ceiling == 0) return cap_k;
     var k = cap_k;
     while (k >= 2) : (k -= 1) {
-        const need = macroScratchBytes(dim, hc, top_k, index_topk, act_bytes, sub_max, k, wide_scratch_bytes);
+        const need = macroScratchBytes(spec, k);
         if (need +| macro_headroom_margin <= avail) return k;
     }
     return 1;
@@ -121,34 +153,61 @@ pub fn capSubBatchesForHeadroom(
 
 /// Returns the widened macro prefill chunk size for `xfm` when layer-major macro-streamed prefill is eligible,
 /// else returns `base_step` unchanged.
-pub fn chunkMaxFor(xfm: *const trunk.Trunk, base_step: usize) usize {
+pub fn chunkMaxFor(xfm: *const trunk.Trunk, ctx: *const trunk.ForwardCtx, base_step: usize) usize {
     if (!enabled() or base_step < 512 or tp.on()) return base_step;
     const eng = xfm.expert_stream orelse return base_step;
     const m = dsv41_state.modelOf(xfm) orelse return base_step;
     const p = dsv41_plan.forwardPlans(m) orelse return base_step;
     if (p.region_rows == 0 or base_step != p.region_rows or base_step < m.cfg.window) return base_step;
     if (!staticEligible(m, eng)) return base_step;
-    if (dsv41_model.currentState(m) catch null) |st| {
+    if (dsv41_state.requestOf(ctx)) |req| {
+        if (req.ablation != null) return base_step;
+        if (req.state) |*st| {
+            if (st.verify != null or st.ds.len != 0 or st.ablation != null) return base_step;
+        }
+    } else if (dsv41_model.currentState(m) catch null) |st| {
         if (st.verify != null or st.ds.len != 0 or st.ablation != null) return base_step;
     }
     const cap = macroMaxRows();
     if (cap <= base_step) return base_step;
-    const ceiling = bills_machine.ceilingNow().working_set;
-    const avail = bills_policy.headroomNow(&xfm.config, 0).bound();
-    const act_bytes: usize = if (m.act == .float32) 4 else 2;
-    const k = capSubBatchesForHeadroom(cap / base_step, m.cfg.dim, m.cfg.hc_mult, m.layers[0].top_k, m.cfg.index_topk, act_bytes, base_step, p.layout().g, ceiling, avail);
+    var ceiling = bills_machine.ceilingNow().working_set;
+    var avail = bills_policy.headroomNow(&xfm.config, 0).bound();
+    if (xfm.config.static_ledger) |l| {
+        const snap = l.snapshot();
+        if (snap.budget > 0) {
+            avail = @min(avail, snap.budget -| snap.committed);
+            if (ceiling == 0) ceiling = snap.budget;
+        }
+    }
+    const spec: ScratchSpec = .{
+        .dim = m.cfg.dim,
+        .hc = m.cfg.hc_mult,
+        .moe_inter = m.cfg.moe_inter,
+        .top_k = m.layers[0].top_k,
+        .index_topk = m.cfg.index_topk,
+        .window = m.cfg.window,
+        .act = m.act,
+        .engram_layers = if (m.hash != null) m.engrams.len else 0,
+        .engram_cols = if (m.hash) |*hs| hs.cols() else 0,
+        .sub_max = base_step,
+        .wide_scratch_bytes = p.layout().g,
+        .wide_host_bytes = p.layout().h,
+    };
+    const k = capSubBatchesForHeadroom(cap / base_step, spec, ceiling, avail);
     return if (k < 2) base_step else k * base_step;
 }
 
 pub fn staticEligible(m: *const Model, eng: *const expert_stream.Engine) bool {
     const split = m.ced_split orelse return false;
     if (split == 0 or split >= m.cfg.layers) return false;
+    if (m.dspark != null) return false;
     if (tp.on() or !m.onEngine() or m.kv_offload != null or m.loop != null or m.tap != null or m.trace != null or w_mod.width_probe != null or m.profile != null) return false;
     if (m.experts != .hook or eng.plan.resident or eng.grouped_union.len != expert_stream.quant.component_count) return false;
     if (eng.geometry.drop != null or eng.warm_cache_only) return false;
     if (m.cfg.expert_dec == null or projection.spans.len != 0) return false;
     if (m.cfg.index_topk > 0 and !m.cfg.isIndexSource(split)) return false;
     if (m.cfg.cand_source >= 0 and @as(usize, @intCast(m.cfg.cand_source)) < split) return false;
+    if (m.cfg.engram.n > 0 and (m.hash == null or m.engrams.len < m.cfg.engram.n)) return false;
     for (m.cfg.engram.layers[0..m.cfg.engram.n]) |el| {
         if (el >= split) return false;
     }
@@ -156,7 +215,7 @@ pub fn staticEligible(m: *const Model, eng: *const expert_stream.Engine) bool {
     if (top_k0 == 0) return false;
     for (0..split) |li| {
         if (li >= eng.layers.len) return false;
-        if (!eng.layers[li].active or eng.layers[li].borrowed) return false;
+        if (!eng.layers[li].active or eng.layers[li].borrowed or eng.layers[li].aliased or eng.layers[li].grouped == null) return false;
         if (m.layers[li].top_k != top_k0) return false;
     }
     return true;
@@ -244,6 +303,8 @@ pub fn run(m: *Model, ids: []const u32, want_opt: ?Want, engine: *expert_stream.
     const p = dsv41_plan.forwardPlans(m) orelse return error.Dsv41NoCedSplit;
     const sub_max = p.region_rows;
     const N = ids.len;
+    const rem = N % sub_max;
+    if (sub_max == 0 or N <= sub_max or N <= c.window or (rem != 0 and rem <= exl3.kernels.DECODE_ROWS_MAX)) return error.Dsv41NoCedSplit;
     const K = (N + sub_max - 1) / sub_max;
     const s = m.s;
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -295,13 +356,15 @@ pub fn run(m: *Model, ids: []const u32, want_opt: ?Want, engine: *expert_stream.
     const cap_x: c_int = @intCast(sub_max * hc * D);
     const cap_cpre: c_int = @intCast(sub_max * hc);
 
+    // Registered before allocating external macro buffers so LIFO cleanup frees all buffers before trimming Cooler's pool.
+    defer core.trim();
     const subs = try gpa.alloc(MacroSub, K);
     var subs_init: usize = 0;
     defer {
         for (subs[0..subs_init]) |*sb| sb.deinit(gpa);
         gpa.free(subs);
     }
-    const moe_batch_max = @min(N, macroMoeMaxRows(sub_max, p.layout().g));
+    const moe_batch_max = @min(N, macroMoeMaxRows(sub_max, D, c.moe_inter, top_k, m.act, p.layout().g, p.layout().h));
     const use_merged_moe = K >= 2 and moe_batch_max > sub_max;
     const cap_moe_y: c_int = @intCast(moe_batch_max * D);
     var tmp_x: ?A = null;
@@ -310,7 +373,6 @@ pub fn run(m: *Model, ids: []const u32, want_opt: ?Want, engine: *expert_stream.
     defer freeOpt(&tmp_x);
     defer freeOpt(&tmp_cpre);
     defer freeOpt(&moe_y_buf);
-    defer core.trim();
 
     // Allocate fixed external macro buffers inside `widePhase` (outside any wide scratch band).
     {
@@ -363,6 +425,9 @@ pub fn run(m: *Model, ids: []const u32, want_opt: ?Want, engine: *expert_stream.
     defer gpa.free(all_experts);
     for (all_experts, 0..) |*d, i| d.* = @intCast(i);
 
+    // Release any tail alias lease held across consecutive wide bands if an inter-band error occurs
+    // (registered before `cancelPrefillSplit` so async FillPool I/O stops first in LIFO order).
+    errdefer p.host.releaseAliasLease() catch {};
     // Overlap layer 0's SSD split read with Step 1 embeddings when layer 0 is streamed.
     var next_split_started = false;
     errdefer if (next_split_started) engine.cancelPrefillSplit();
@@ -820,6 +885,7 @@ pub fn run(m: *Model, ids: []const u32, want_opt: ?Want, engine: *expert_stream.
                 .x = dx,
                 .cpre = dc,
                 .sh = dec_sh,
+                .report_rows = N,
             };
             dec_sh_owned = false;
             defer dec_pass.deinit(gpa);
@@ -844,22 +910,68 @@ pub fn run(m: *Model, ids: []const u32, want_opt: ?Want, engine: *expert_stream.
     return logits;
 }
 
-test "dsv41 macro: macroScratchBytes scales linearly with sub-batches and respects merged MoE" {
-    const k2 = macroScratchBytes(5120, 4, 6, 2048, 2, 2048, 2, 2_500_000_000);
-    const k8 = macroScratchBytes(5120, 4, 6, 2048, 2, 2048, 8, 2_500_000_000);
-    try std.testing.expect(k2 > 300 * 1024 * 1024 and k2 < 500 * 1024 * 1024);
-    try std.testing.expect(k8 > 950 * 1024 * 1024 and k8 < 1300 * 1024 * 1024);
+test "dsv41 macro: macroMoeMaxRows bounds against geometry, wide host ring, and bf16" {
+    const t = std.testing;
+    // Flash geometry (dim=5120, moe_inter=2048, top_k=6): 2.5 GB scratch + 4 MiB host ring fits 8192 rows.
+    try t.expectEqual(@as(usize, 8192), macroMoeMaxRows(2048, 5120, 2048, 6, .bfloat16, 2_500_000_000, 4 * 1024 * 1024));
+    // Non-Engram small host ring (64 KiB -> 32 KiB half budget / 24 B/row = 1365 < 4096): disables merge to sub_max.
+    try t.expectEqual(@as(usize, 2048), macroMoeMaxRows(2048, 5120, 2048, 6, .bfloat16, 2_500_000_000, 64 * 1024));
+    // 256 KiB host ring -> 128 KiB half budget / 24 B/row = 5461 -> caps merge at 4096 (not 8192).
+    try t.expectEqual(@as(usize, 4096), macroMoeMaxRows(2048, 5120, 2048, 6, .bfloat16, 2_500_000_000, 256 * 1024));
+    // Float32 activations disable merged MoE cleanly.
+    try t.expectEqual(@as(usize, 2048), macroMoeMaxRows(2048, 5120, 2048, 6, .float32, 2_500_000_000, 4 * 1024 * 1024));
+    // Tiny geometry (dim=256, moe_inter=128, top_k=2, sub_max=24) merges cleanly within small arena.
+    try t.expect(macroMoeMaxRows(24, 256, 128, 2, .bfloat16, 4 * 1024 * 1024, 16 * 1024) >= 48);
+}
+
+test "dsv41 macro: macroScratchBytes scales linearly with sub-batches and accounts for engram_pf and tail" {
+    const base_spec: ScratchSpec = .{
+        .dim = 5120,
+        .hc = 4,
+        .moe_inter = 2048,
+        .top_k = 6,
+        .index_topk = 2048,
+        .window = 128,
+        .act = .bfloat16,
+        .sub_max = 2048,
+        .wide_scratch_bytes = 2_500_000_000,
+        .wide_host_bytes = 4 * 1024 * 1024,
+    };
+    const k2 = macroScratchBytes(base_spec, 2);
+    const k8 = macroScratchBytes(base_spec, 8);
+    try std.testing.expect(k2 > 300 * 1024 * 1024 and k2 < 520 * 1024 * 1024);
+    try std.testing.expect(k8 > 950 * 1024 * 1024 and k8 < 1350 * 1024 * 1024);
     try std.testing.expect(k8 > k2);
+    var eng_spec = base_spec;
+    eng_spec.engram_layers = 2;
+    eng_spec.engram_cols = 24;
+    const k8_eng = macroScratchBytes(eng_spec, 8);
+    // 16384 * 2 * 24 * 264 ~= 198 MiB additional UMA Engram prefetch staging.
+    try std.testing.expectEqual(@as(u64, 8 * 2048 * 2 * 24 * 264), k8_eng - k8);
 }
 
 test "dsv41 macro: capSubBatchesForHeadroom disables macro when ceiling > 0 and avail == 0" {
     const t = std.testing;
     const ceiling: u64 = 59_000 * 1024 * 1024;
+    const spec: ScratchSpec = .{
+        .dim = 5120,
+        .hc = 4,
+        .moe_inter = 2048,
+        .top_k = 6,
+        .index_topk = 2048,
+        .window = 128,
+        .act = .bfloat16,
+        .engram_layers = 2,
+        .engram_cols = 24,
+        .sub_max = 2048,
+        .wide_scratch_bytes = 2_500_000_000,
+        .wide_host_bytes = 4 * 1024 * 1024,
+    };
     // Exhausted memory (avail == 0) under a real GPU ceiling MUST fall back to 1 (base_step), never K=8.
-    try t.expectEqual(@as(usize, 1), capSubBatchesForHeadroom(8, 5120, 4, 6, 2048, 2, 2048, 2_500_000_000, ceiling, 0));
+    try t.expectEqual(@as(usize, 1), capSubBatchesForHeadroom(8, spec, ceiling, 0));
     // Plenty of headroom (4 GiB) keeps full K=8.
-    try t.expectEqual(@as(usize, 8), capSubBatchesForHeadroom(8, 5120, 4, 6, 2048, 2, 2048, 2_500_000_000, ceiling, 4 * 1024 * 1024 * 1024));
+    try t.expectEqual(@as(usize, 8), capSubBatchesForHeadroom(8, spec, ceiling, 4 * 1024 * 1024 * 1024));
     // Tight headroom (1.05 GiB) scales down below K=8 while still fitting K=2..3 safely with 512 MiB cushion.
-    const mid = capSubBatchesForHeadroom(8, 5120, 4, 6, 2048, 2, 2048, 2_500_000_000, ceiling, 1050 * 1024 * 1024);
+    const mid = capSubBatchesForHeadroom(8, spec, ceiling, 1050 * 1024 * 1024);
     try t.expect(mid >= 2 and mid < 8);
 }

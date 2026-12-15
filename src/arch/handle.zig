@@ -476,9 +476,9 @@ pub fn forwardIds(xfm: *Trunk, ids: []const i32) !?mlx.mlx_array {
 
 /// Macro-prefill chunk ceiling for architectures that stream encoder layers across multiple sub-batches.
 /// Returns `base_step` when the architecture does not use macro prefill.
-pub fn macroPrefillChunkMax(xfm: *Trunk, base_step: usize) usize {
+pub fn macroPrefillChunkMax(xfm: *Trunk, ctx: *const model_handle.ForwardCtx, base_step: usize) usize {
     switch (registry.handleOf(xfm)) {
-        inline else => |m, t| if (comptime rt(t).macro_prefill_chunk_max) |f| return f(m, base_step),
+        inline else => |m, t| if (comptime rt(t).macro_prefill_chunk_max) |f| return f(m, ctx, base_step),
     }
     return base_step;
 }

@@ -29,6 +29,7 @@ const spec_kind = @import("spec_kind.zig");
 const spec_types = @import("spec_types.zig");
 const registry = @import("arch/registry.zig");
 const generate_mod = @import("generate.zig");
+const exl3 = @import("sushi_exl3");
 
 const Trunk = trunk.Trunk;
 const Tokenizer = tokenizer_mod.Tokenizer;
@@ -882,7 +883,7 @@ pub const PrefillJob = struct {
         // loop end regardless of the width this step would have taken solo.
         const pack_end: ?usize = if (self.packed_row != null and self.ctx.prefilled != null) self.loop_end else null;
         const step_chunk = if (pack_end == null and cap == 0 and !self.has_vision and !self.mtp_active and !self.dflash_active)
-            arch_cooler.macroPrefillChunkMax(xfm, base_step)
+            arch_cooler.macroPrefillChunkMax(xfm, ctx, base_step)
         else
             base_step;
         var end = if (pack_end) |pe| pe else if (self.arch_request != null)
@@ -892,7 +893,7 @@ pub const PrefillJob = struct {
         const is_macro_chunk = step_chunk > base_step and (end - self.pos) > base_step;
         if (is_macro_chunk) {
             const rem_tail = (end - self.pos) % base_step;
-            if (rem_tail > 0 and rem_tail <= 16) {
+            if (rem_tail > 0 and rem_tail <= exl3.kernels.DECODE_ROWS_MAX) {
                 end = self.pos + ((end - self.pos) / base_step) * base_step;
             }
         }
@@ -900,8 +901,9 @@ pub const PrefillJob = struct {
         if (self.has_vision) ctx.vision_splice_offset = self.vision_rows_consumed;
         // The model reads the next forward's Engram rows while this chunk runs: the next chunk, or the final span.
         if (prefix_arch.restorePointModel(xfm)) {
+            const ahead_step = if (use_macro_host) step_chunk else base_step;
             const ahead_end = if (end < self.loop_end)
-                prefill_plan.chunkEndFor(xfm.config.static_prefill_chunk != 0, end, self.loop_end, step_chunk, self.want_ssm_cp, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive)
+                prefill_plan.chunkEndFor(xfm.config.static_prefill_chunk != 0, end, self.loop_end, ahead_step, self.want_ssm_cp, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive)
             else
                 self.prompt_ids.len;
             ctx.ahead_ids = self.ids_i32[end..ahead_end];
