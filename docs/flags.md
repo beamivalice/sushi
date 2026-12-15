@@ -216,7 +216,8 @@ The map is the code's: every argument the parsers accept, at `main` 488b7573 les
 | `bento pack`: `--capture` | none → the `calib/` directory of a layer-major calibration capture; required for DeepSeek-V4.1, one of three with `--identity-hessian` and `--synthetic-codes` for Hy4-Flash and Step-5, refused on any other arch (encoder/cli.zig) | dev | help, encoder | keep |
 | `bento pack`: `--calib-windows` | none → JSON list of the window lengths `--calib-ids` is cut into; each of the two needs the other (encoder/cli.zig) | dev | help, encoder | keep |
 | `bento pack`: `--rate-plan` | none → per-expert gate/up and down rates per layer, written as rate groups (encoder/cli.zig) | user | help, encoder | keep |
-| `bento pack`: `--fisher-dir` | none → per-layer output Fishers (`fisher-LL.npz`); routed experts take Fisher-weighted output scales (encoder/cli.zig) | dev | help, encoder | keep |
+| `bento pack`: `--fisher-swiglu` | off → DeepSeek-V4.1 local gate/up Fisher from captured routes and source weights. Excludes `--fisher-dir` | dev | help, encoder | keep |
+| `bento pack`: `--fisher-dir` | none → per-layer output Fishers (`fisher-LL.npz`, including DeepSeek-V4.1 backbone); routed experts take Fisher-weighted output scales (encoder/cli.zig) | dev | help, encoder | keep |
 | `bento pack`: `--trunk-from` | none → take every non-expert tensor from another pack of the same model; refuses `--trunk-bits`, `--trunk-group` and a rate-grouped pack (encoder/cli.zig) | user | help, encoder | keep |
 | `bento pack`: `--pair1-i8-aware` | `blend` → PAIR1 search objective: `blend` (FP16/INT8 midpoint), `pure` (INT8 alone), or `off` (legacy FP16); changes the pack bytes and resume key (encoder/cli.zig) | user | help, encoder | keep |
 | `bento pack`: `--pin-pass` | `64` → positions on each side of the wrap the search's first pass covers, 16 to 128 in steps of 16; changes the pack bytes (encoder/cli.zig) | dev | help, encoder | keep |

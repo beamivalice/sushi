@@ -22,6 +22,19 @@ bento verify --in weights.safetensors --stq weights.stq.safetensors
 bento dequant --in weights.stq.safetensors --out recon.bf16.safetensors --dtype bf16
 ```
 
+## DeepSeek-V4.1 expert scales
+
+For a model pack with a layer-major capture, choose one [Fisher mode](encoder.md#fisher-and-target) on `bento pack`.
+Omit both flags for the default scales. These options apply only to backbone experts and require separate output directories.
+
+```bash
+# Offline gate, up and down Fishers by source expert
+bento pack --model model/ --capture calib/ --out pack-offline/ --fisher-dir fishers/
+
+# Local gate and up Fishers from routed inputs
+bento pack --model model/ --capture calib/ --out pack-local/ --fisher-swiglu
+```
+
 ## Choosing a Codebook
 
 | Codebook | Supported `K` (bpw, `0.125` steps) | Window | Best For |

@@ -36,6 +36,7 @@ bento pack --model <source dir> --out <pack dir> [options]
 | `--identity-hessian` | off | Hy4-Flash and Step-5 only (refused by name elsewhere): every bank rounded by LDLQ and the Metal trellis search against an identity Hessian, no capture; a correctness fixture |
 | `--calib-ids <file>`, `--calib-windows <file>` | none | calibration as token ids (little-endian u32) cut into the windows a JSON `lengths` list gives, end to end; replaces `--calib` |
 | `--fisher-dir <dir>` | none | per-layer output Fishers (`fisher-LL.npz`): routed experts take [Fisher-weighted output scales](#fisher-and-target) |
+| `--fisher-swiglu` | off | DeepSeek-V4.1 backbone only. Estimate gate and up sensitivity from the capture, mutually exclusive with `--fisher-dir` |
 | `--target none\|compensated` | none | `compensated`: routed experts round the [compensated target](#fisher-and-target), its BF16 path carried in the run |
 | `--target-boundaries <dir>` | none | the compensated target with the BF16 model's stored layer inputs over the same calibration (`boundary-LL.u16`) instead of the run's own; it implies the target, and `--target none` beside it is refused |
 | `--trunk gptq\|stored\|rtn\|stq` | gptq | how the trunk's linears are rounded: [re-rounded by GPTQ](#gptq-trunk) along the quantized path (the default), taken as stored from `--trunk-from`, rounded to nearest at `--trunk-bits`/`--trunk-group`, or (`stq`) the `--trunk-from` pack's trunk [rounded onto the trellis](#stq-trunk) with its experts kept |
@@ -114,14 +115,21 @@ boundary, updated in place layer by layer (about 21 GB).
 <a id="fisher-and-target"></a>
 ## Fisher-weighted output scales and the compensated target
 
-Both are off by default and leave the default bytes unchanged. They take inputs another tool computed over the same
-calibration.
+Fisher weighting and target compensation are off by default. Use the same calibration for any offline inputs.
 
 - `--fisher-dir`: `fisher-LL.npz` per layer holds float32 `fisher_gate`, `fisher_up` [experts, intermediate] and
   `fisher_down` [experts, hidden], the output Fisher F of each routed expert by source id. Each tensor's output scales
   become t_j = c_j^(1/4) (F_j + 0.01 mean F)^(-1/4), normalized to geometric mean 1 (c_j is the channel's mean square
   weight; an expert no row reached keeps t_j ~ c_j^(1/2)). The quantizer rounds W / t and `svh` carries t. On
   MiniCPM5-1B, K2.5 MCG w15 over the same sequential harness, this moved the geomean KLD from 0.2706 to 0.2465.
+- DeepSeek-V4.1 reads gate and up arrays of shape `[384, 2304]` and down arrays of shape `[384, 5120]` for the standard
+  backbone. With double buffering the next layer loads in the background. The converter computes scales in parallel
+  during bank preparation. Keep the Fisher directory and its contents fixed across resumes.
+- DeepSeek-V4.1 can instead use `--fisher-swiglu` without a reverse sweep. For each routed row the encoder projects
+  `mlp-in-LL.bf16` through the source gate and up matrices and differentiates the clamped SwiGLU with isotropic
+  output gradients. It averages squared derivatives weighted by squared down-column norms and squared routing
+  weights (`route-w-LL.f32` in the same order as `route-LL.u16`, uniform if missing). Down and unreached experts
+  use the zero-Fisher RMS fallback. Both Fisher modes exclude DSpark and the trunk. Changing modes requires a new pack.
 - `--target compensated` carries the BF16 path in the run: `.capture/boundary-LL.u16`, in the stored layout, one at a
   time. Layer 0's is each token's source embedding row once per stream. At each layer boundary the layer is staged once
   more as the BF16 model's (`stage-bf16`: the source trunk linears and the source's BF16 routed experts as dense

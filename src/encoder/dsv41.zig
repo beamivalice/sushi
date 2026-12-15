@@ -16,6 +16,7 @@ const metal_ctx = @import("metal_ctx.zig");
 const metal_ops = @import("metal_ops.zig");
 const source = @import("source.zig");
 const convert = @import("convert.zig");
+const fisher = @import("fisher.zig");
 const metal_search = @import("metal_search.zig");
 const quantize = @import("quantize.zig");
 const hessians = @import("hessians.zig");
@@ -53,6 +54,8 @@ pub const Options = struct {
     /// The routed experts' rate where the plan names none.
     rate: format.Rate,
     plan: ?*const rate_plan.Plan = null,
+    fisher_dir: ?[]const u8 = null,
+    fisher_swiglu: bool = false,
     pin_pass: u32 = encode.default_pin_pass,
     factor_precision: gpu_factor.Precision = .f64,
     pair1_i8_aware: ?pair_search.Pair1I8Aware = null,
@@ -772,6 +775,128 @@ fn convertExperts(a: std.mem.Allocator, io: std.Io, out: std.Io.Dir, src: *const
     return sess.finish(trailing_side);
 }
 
+extern "c" fn BLASSetThreading(threading: c_uint) c_int;
+extern "c" fn BLASGetThreading() c_uint;
+extern "c" fn cblas_sgemm(order: c_int, trans_a: c_int, trans_b: c_int, m: c_int, n: c_int, k: c_int, alpha: f32, a: [*]const f32, lda: c_int, b: [*]const f32, ldb: c_int, beta: f32, c: [*]f32, ldc: c_int) void;
+
+/// Group flattened route positions once, retaining both token and top-k slot for route-w.
+const LocalFisher = struct {
+    src: *const source.SafetensorsSource,
+    layer: u32,
+    top_k: usize,
+    limit: f32,
+    x: []align(1) const u16,
+    weights: ?[]align(1) const f32,
+    starts: []const usize,
+    order: []const usize,
+    result: fisher.LayerFisher,
+    errors: []?anyerror,
+
+    fn run(self: *LocalFisher, e: usize) void {
+        self.expert(e) catch |err| {
+            self.errors[e] = err;
+        };
+    }
+
+    fn expert(self: *LocalFisher, e: usize) !void {
+        const routes = self.order[self.starts[e]..self.starts[e + 1]];
+        const rows = routes.len;
+        if (rows == 0) return;
+        const a = self.result.allocator;
+        const h = self.result.hidden;
+        const inter = self.result.inter;
+        const x = try a.alloc(f32, rows * h);
+        defer a.free(x);
+        const weights = try a.alloc(f32, rows);
+        defer a.free(weights);
+        for (routes, 0..) |p, r| {
+            const token = p / self.top_k;
+            try source.decodeBf16ToF32(@alignCast(self.x[token * h ..][0..h]), x[r * h ..][0..h]);
+            weights[r] = if (self.weights) |ws| ws[p] else 1;
+            if (!std.math.isFinite(weights[r])) return error.NonFiniteRouteWeight;
+        }
+        // Reuse one public weight matrix across all three reads. Accelerate threading is per worker.
+        const w = try a.alloc(f32, h * inter);
+        defer a.free(w);
+        const z = try a.alloc(f32, rows * inter);
+        defer a.free(z);
+        const u = try a.alloc(f32, rows * inter);
+        defer a.free(u);
+        const prev = BLASGetThreading();
+        _ = BLASSetThreading(1);
+        defer _ = BLASSetThreading(prev);
+        const n: c_int = @intCast(inter);
+        const k: c_int = @intCast(h);
+        for ([_]source.ProjRole{ .gate, .up }, [_][]f32{ z, u }) |role, dst| {
+            try self.src.readExpertPublic(a, .deepseek_v41, self.layer, false, role, e, h, inter, w);
+            // Row-major, no transposes: X_e [rows, hidden] times public W [hidden, inter].
+            cblas_sgemm(101, 111, 111, @intCast(rows), n, k, 1, x.ptr, k, w.ptr, n, 0, dst.ptr, n);
+        }
+        try self.src.readExpertPublic(a, .deepseek_v41, self.layer, false, .down, e, inter, h, w);
+        fisher.swigluLocalFisher(z, u, w, weights, self.limit, self.result.gate[e * inter ..][0..inter], self.result.up[e * inter ..][0..inter]);
+    }
+
+    fn prepare(pw: *NextLayerPrewarm, ids: []const i32, bytes: []const u8) !fisher.LayerFisher {
+        const a = pw.a;
+        const count: usize = pw.cfg.experts;
+        const h: usize = pw.cfg.dim;
+        const inter: usize = pw.cfg.moe_inter;
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = try std.fmt.bufPrint(&buf, "{s}/route-w-{d:0>2}.f32", .{ pw.opts.capture_dir, pw.layer });
+        const raw = std.Io.Dir.cwd().readFileAlloc(pw.io, path, a, .limited(ids.len * 4 + 1)) catch |err| switch (err) {
+            error.FileNotFound => null,
+            error.StreamTooLong => return error.CaptureRowsMismatch,
+            else => return err,
+        };
+        defer if (raw) |v| a.free(v);
+        if (raw) |v| if (v.len != ids.len * 4) return error.CaptureRowsMismatch;
+        const starts = try a.alloc(usize, count + 1);
+        defer a.free(starts);
+        @memset(starts, 0);
+        for (ids) |id| starts[@intCast(id)] += 1;
+        for (1..starts.len) |i| starts[i] += starts[i - 1];
+        const order = try a.alloc(usize, ids.len);
+        defer a.free(order);
+        var pos = ids.len;
+        while (pos > 0) {
+            pos -= 1;
+            const e: usize = @intCast(ids[pos]);
+            starts[e] -= 1;
+            order[starts[e]] = pos;
+        }
+        const gate = try a.alloc(f32, count * inter);
+        errdefer a.free(gate);
+        const up = try a.alloc(f32, count * inter);
+        errdefer a.free(up);
+        const down = try a.alloc(f32, count * h);
+        errdefer a.free(down);
+        @memset(gate, 0);
+        @memset(up, 0);
+        @memset(down, 0);
+        const errors = try a.alloc(?anyerror, count);
+        defer a.free(errors);
+        @memset(errors, null);
+        var job = LocalFisher{
+            .src = pw.src,
+            .layer = pw.layer,
+            .top_k = pw.cfg.top_k,
+            .limit = pw.cfg.swiglu_limit,
+            .x = std.mem.bytesAsSlice(u16, bytes),
+            .weights = if (raw) |v| std.mem.bytesAsSlice(f32, v) else null,
+            .starts = starts,
+            .order = order,
+            .errors = errors,
+            .result = .{ .allocator = a, .experts = count, .hidden = h, .inter = inter, .gate = gate, .up = up, .down = down },
+        };
+        // The caller also works. Bound simultaneous decoded matrices and never share a busy session pool.
+        const prep_pool = try pool_mod.Pool.init(a, @min(count, pool_mod.cpuCount(), 8) -| 1);
+        defer prep_pool.deinit();
+        prep_pool.run(count, &job, LocalFisher.run);
+        for (errors) |err| if (err) |e| return e;
+        return job.result;
+    }
+};
+
 /// Pre-warms the next layer's capture rows (`route-LL.u16` + `mlp-in-LL.bf16`) on a pure-CPU I/O thread
 /// (`metal_ops.PrefetchedMatrix`) and primes its leading `LayerSession` slots (`0..active_slots-1`) on
 /// the main thread via `metal_search.Side` during the current layer's trailing expert units and trunk,
@@ -801,6 +926,7 @@ const NextLayerPrewarm = struct {
     prefetch_thread: ?std.Thread = null,
     prefetch_done: std.atomic.Value(bool) = .init(false),
     prefetch_err: ?anyerror = null,
+    lf: ?fisher.LayerFisher = null,
     prefetched_ids: ?[]i32 = null,
     prefetched_rows: ?metal_ops.PrefetchedMatrix = null,
     tokens: usize = 0,
@@ -870,6 +996,10 @@ const NextLayerPrewarm = struct {
             sess.deinit();
             self.session = null;
         }
+        if (self.lf) |*lf| {
+            lf.deinit();
+            self.lf = null;
+        }
         if (self.rh) |*rh| {
             rh.deinit();
             self.rh = null;
@@ -914,6 +1044,11 @@ const NextLayerPrewarm = struct {
             else => err,
         };
         errdefer pf.deinit();
+        if (self.opts.fisher_dir) |dir| {
+            self.lf = try fisher.loadLayer(self.a, self.io, dir, self.layer, self.cfg.experts, hidden, self.cfg.moe_inter);
+        } else if (self.opts.fisher_swiglu) {
+            self.lf = try LocalFisher.prepare(self, ids, pf.rawBytes());
+        }
         self.prefetched_ids = ids;
         self.prefetched_rows = pf;
         self.tokens = tokens;
@@ -961,6 +1096,7 @@ const NextLayerPrewarm = struct {
             .pin_pass = self.opts.pin_pass,
             .provenance = &self.provenance,
             .classes = self.classes,
+            .fisher = if (self.lf) |*lf| lf else null,
             .arch = .deepseek_v41,
             .naming = .{ .nest = self.nest, .file = self.file, .pair_major = true },
             .double_buffer = self.opts.double_buffer,
@@ -1015,19 +1151,34 @@ const NextLayerPrewarm = struct {
         return .{ .ctx = self, .step = step };
     }
 
-    fn finish(self: *NextLayerPrewarm, trailing_side: ?metal_search.Side) !convert.LayerStats {
+    fn ensureSession(self: *NextLayerPrewarm) !void {
         if (self.state == .failed) return self.err.?;
+        if (self.session != null) return;
         if (self.state == .idle) {
             self.prefetchWorker();
-            if (self.prefetch_err) |e| return e;
+            if (self.prefetch_err) |e| {
+                _ = self.fail(e);
+                return e;
+            }
         } else if (self.state == .prefetching) {
             if (self.prefetch_thread) |th| {
                 th.join();
                 self.prefetch_thread = null;
             }
-            if (self.prefetch_err) |e| return e;
+            if (self.prefetch_err) |e| {
+                _ = self.fail(e);
+                return e;
+            }
         }
-        if (self.session == null) try self.activateSession();
+        self.activateSession() catch |e| {
+            _ = self.fail(e);
+            return e;
+        };
+        self.state = .priming;
+    }
+
+    fn finish(self: *NextLayerPrewarm, trailing_side: ?metal_search.Side) !convert.LayerStats {
+        try self.ensureSession();
         return self.session.?.finish(trailing_side);
     }
 };
@@ -1326,8 +1477,10 @@ fn policyKey(a: std.mem.Allocator, opts: *const Options, tokens: u64) ![]u8 {
     const i8_mode = opts.pair1_i8_aware orelse pair_search.i8_aware;
     var i8_buf: [24]u8 = undefined;
     const i8_tag: []const u8 = if (i8_mode != .off) try std.fmt.bufPrint(&i8_buf, "|pair1_i8={s}", .{@tagName(i8_mode)}) else "";
-    if (opts.drafterTrunkRate().n == opts.trunk_rate.n) return std.fmt.allocPrint(a, "{s}{s}{s}|pair_major", .{ base, f_tag, i8_tag });
-    return std.fmt.allocPrint(a, "{s}|drafter trunk n{d}{s}{s}|pair_major", .{ base, opts.drafterTrunkRate().n, f_tag, i8_tag });
+    const fisher_tag = if (opts.fisher_dir != null) "|fisher=dir:" else if (opts.fisher_swiglu) "|fisher=swiglu" else "";
+    var drafter_buf: [32]u8 = undefined;
+    const drafter_tag = if (opts.drafterTrunkRate().n == opts.trunk_rate.n) "" else try std.fmt.bufPrint(&drafter_buf, "|drafter trunk n{d}", .{opts.drafterTrunkRate().n});
+    return std.fmt.allocPrint(a, "{s}{s}{s}{s}{s}{s}|pair_major", .{ base, drafter_tag, f_tag, i8_tag, fisher_tag, opts.fisher_dir orelse "" });
 }
 
 /// The source's `config.json` plus `expert_quant` (the routed experts) and `trunk_quant` (the trunk banks), each stamped
@@ -1419,6 +1572,7 @@ fn seconds(since: std.Io.Timestamp, io: std.Io) f64 {
 }
 
 pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summary {
+    if (opts.fisher_swiglu and opts.fisher_dir != null) return error.FisherSourceConflict;
     const prev_i8 = pair_search.i8_aware;
     if (opts.pair1_i8_aware) |m| pair_search.i8_aware = m;
     defer pair_search.i8_aware = prev_i8;
@@ -1440,6 +1594,13 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
     var route_buf: [std.fs.max_path_bytes]u8 = undefined;
     const tokens = (try fileSize(a, try std.fmt.bufPrint(&route_buf, "{s}/route-00.u16", .{opts.capture_dir}))) / (2 * cfg.top_k);
 
+    const layers: []const u32 = opts.only_layers orelse blk: {
+        const all = try a.alloc(u32, cfg.layers);
+        for (all, 0..) |*v, i| v.* = @intCast(i);
+        break :blk all;
+    };
+    defer if (opts.only_layers == null) a.free(layers);
+
     var out = try pack.openOutputDir(io, opts.out_dir, opts.resuming);
     defer out.close(io);
     const key = try policyKey(a, &opts, tokens);
@@ -1448,9 +1609,20 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
         const stored = out.readFileAlloc(io, progress_name, a, .limited(1 << 20)) catch return error.ResumeNothingToResume;
         defer a.free(stored);
         if (!std.mem.eql(u8, stored, key)) return error.ResumePolicyMismatch;
-    } else {
-        try shard_mod.writeAtomicSynced(io, out, progress_name, key);
     }
+    if (opts.fisher_dir) |dir| {
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var eb: [64]u8 = undefined;
+        for (layers) |layer| {
+            if (opts.resuming and exists(io, out, try layerExpertsFile(&eb, layer))) continue;
+            const path = try fisher.layerPath(&path_buf, dir, layer);
+            cwd.access(io, path, .{}) catch {
+                say(sink, "--fisher-dir: {s} is missing", .{path});
+                return error.FisherFileMissing;
+            };
+        }
+    }
+    if (!opts.resuming) try shard_mod.writeAtomicSynced(io, out, progress_name, key);
 
     const pool = try pool_mod.Pool.init(a, @max(1, @min(pool_mod.cpuCount(), 64) - 1));
     defer pool.deinit();
@@ -1461,13 +1633,6 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
     var next_prewarm: ?*NextLayerPrewarm = null;
     defer if (next_prewarm) |pw| pw.deinit();
     var summary = Summary{};
-
-    const layers: []const u32 = opts.only_layers orelse blk: {
-        const all = try a.alloc(u32, cfg.layers);
-        for (all, 0..) |*v, i| v.* = @intCast(i);
-        break :blk all;
-    };
-    defer if (opts.only_layers == null) a.free(layers);
 
     if (opts.resuming) {
         var check_buf: [64]u8 = undefined;
@@ -1535,6 +1700,15 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
             var pb: [32]u8 = undefined;
             const prefix = try std.fmt.bufPrint(&pb, "layers.{d}", .{layer});
             trunk_prep = try TrunkPrepThread.start(a, io, &src, trunk_prep_pool.?, &opts, prefix, sums_path, cfg.o_groups, perm);
+        }
+        if (opts.fisher_dir != null or opts.fisher_swiglu) {
+            // Cold and single-buffer layers use the same Fisher loader. Start L+1 as soon
+            // as L owns its inputs, without waiting for the trailing GPU side callback.
+            if (need_experts) {
+                if (active_prewarm == null) active_prewarm = try NextLayerPrewarm.init(a, io, out, &src, &cfg, &opts, if (opts.double_buffer) &async_writer else null, layer);
+                try active_prewarm.?.ensureSession();
+            }
+            if (next_prewarm) |pw| _ = try NextLayerPrewarm.step(pw);
         }
         if (need_experts) {
             const stats = if (active_prewarm) |pw| blk: {
@@ -2849,4 +3023,79 @@ test "encoder v41: NextLayerPrewarm isolates prefetch errors and cleans up acros
         try testing.expect(pw.prefetched_rows != null);
         try testing.expectEqualSlices(u8, rows_bytes, pw.prefetched_rows.?.rawBytes());
     }
+}
+
+test "dsv41 fisher resume key preserves legacy and separates local and directory modes" {
+    const a = testing.allocator;
+    var opts = Options{ .model_dir = "m", .out_dir = "o", .capture_dir = "c", .rate = .{ .n = 40 }, .version = "v1", .pair1_i8_aware = .off };
+    const legacy = try policyKey(a, &opts, 1024);
+    defer a.free(legacy);
+    try testing.expectEqualStrings("v1|dsv41|experts 2.5 pair1-w16-v1|plan none|pin 64|rows 64|trunk spec1-w15 n64 head n96 stage n32 embed 4/64|calib 1024 stride 8|pair_major", legacy);
+    opts.fisher_dir = "swiglu";
+    const offline = try policyKey(a, &opts, 1024);
+    defer a.free(offline);
+    opts.fisher_dir = null;
+    opts.fisher_swiglu = true;
+    const local = try policyKey(a, &opts, 1024);
+    defer a.free(local);
+    try testing.expect(!std.mem.eql(u8, legacy, offline));
+    try testing.expect(!std.mem.eql(u8, offline, local));
+    try testing.expect(std.mem.indexOf(u8, local, "|fisher=swiglu") != null);
+}
+
+test "dsv41 fisher prewarm loads routes by source id, handles missing weights and propagates errors" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = st.dsv41_expert });
+    var src = try source.SafetensorsSource.open(a, io, tmp.dir);
+    defer src.deinit();
+    var cfg = std.mem.zeroes(dsv_cfg.Config);
+    cfg.experts = 6;
+    cfg.top_k = 1;
+    cfg.dim = 64;
+    cfg.moe_inter = 32;
+    var opts = Options{ .model_dir = dir, .out_dir = dir, .capture_dir = dir, .rate = .{ .n = 32 }, .version = "test", .fisher_swiglu = true };
+    try tmp.dir.writeFile(io, .{ .sub_path = "route-03.u16", .data = &.{ 5, 0 } });
+    var row: [64]u16 = @splat(0);
+    row[0] = 0x3f80;
+    try tmp.dir.writeFile(io, .{ .sub_path = "mlp-in-03.bf16", .data = std.mem.asBytes(&row) });
+    var uniform: [32]f32 = undefined;
+    for (0..2) |i| {
+        if (i == 1) try tmp.dir.writeFile(io, .{ .sub_path = "route-w-03.f32", .data = std.mem.asBytes(&@as(f32, 0.5)) });
+        const pw = try NextLayerPrewarm.init(a, io, tmp.dir, &src, &cfg, &opts, null, 3);
+        defer pw.deinit();
+        try testing.expect(try NextLayerPrewarm.step(pw));
+        pw.prefetch_thread.?.join();
+        pw.prefetch_thread = null;
+        try testing.expectEqual(@as(?anyerror, null), pw.prefetch_err);
+        const lf = &pw.lf.?;
+        try testing.expect(std.mem.allEqual(f32, lf.row(.gate, 0), 0));
+        try testing.expect(std.mem.allEqual(f32, lf.row(.down, 5), 0));
+        const up = lf.row(.up, 5);
+        try testing.expect(!std.mem.allEqual(f32, up, 0));
+        if (i == 0) @memcpy(&uniform, up) else for (uniform, up) |v, got| try testing.expectApproxEqRel(v * 0.25, got, 1e-6);
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "route-w-03.f32", .data = "x" });
+    const bad = try NextLayerPrewarm.init(a, io, tmp.dir, &src, &cfg, &opts, null, 3);
+    defer bad.deinit();
+    try testing.expectError(error.CaptureRowsMismatch, bad.finish(null));
+    try tmp.dir.writeFile(io, .{ .sub_path = "route-w-03.f32", .data = std.mem.asBytes(&std.math.nan(f32)) });
+    const nan_w = try NextLayerPrewarm.init(a, io, tmp.dir, &src, &cfg, &opts, null, 3);
+    defer nan_w.deinit();
+    try testing.expectError(error.NonFiniteRouteWeight, nan_w.finish(null));
+    opts.fisher_swiglu = false;
+    opts.fisher_dir = dir;
+    const missing = try NextLayerPrewarm.init(a, io, tmp.dir, &src, &cfg, &opts, null, 3);
+    defer missing.deinit();
+    try testing.expectError(error.FisherFileMissing, missing.finish(null));
+    // Re-calling finish on a failed prewarm surfaces the same error without double-freeing.
+    try testing.expectError(error.FisherFileMissing, missing.finish(null));
+    try tmp.dir.writeFile(io, .{ .sub_path = "fisher-03.npz", .data = "not a zip" });
+    const corrupt = try NextLayerPrewarm.init(a, io, tmp.dir, &src, &cfg, &opts, null, 3);
+    defer corrupt.deinit();
+    try testing.expectError(error.FisherFileInvalid, corrupt.finish(null));
 }
