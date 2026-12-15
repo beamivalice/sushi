@@ -1552,6 +1552,9 @@ pub fn moeDecodeClampedSharedFusedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: 
     } else null;
     // `Kept` + `moeDecodeClampedSharedRedo` do not preserve down-LoRA state.
     if (valid_lora != null and opts.keep != null) return null;
+    // TP-sharded resident banks (`inter_lo != null` / `inter_stride != 0`) keep unsharded
+    // `[experts, inter_stride]` scale arrays; `midLoraStageFor` lacks resident scale indexing.
+    if (valid_lora != null and (rb.inter_lo != null or rb.inter_stride != 0)) return null;
     if (dp.routed_nax_prefill and valid_lora == null and opts.keep == null and opts.expand == null and limit >= 0 and nslots == rows * topk and mlx.mlx_array_dtype(slots) == .uint32 and rb.count <= DIRECT_PLANES and sharedServed(se, rb)) {
         if (try moePrefillSharedFusedFromWith(s, x, .{ .filled = .{ .rb = rb, .early = null } }, slots, scores, topk, limit, se, true, .float32)) |y| {
             routed_nax_calls += 1;

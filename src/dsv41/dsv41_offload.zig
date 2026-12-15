@@ -835,7 +835,31 @@ pub const Runtime = struct {
             return;
         }
         self.seal_mu.unlock(io_);
+        // First drain any entries whose `ev_gpu_step` already signaled before blocking.
+        self.drainReadyDeferredSeals(self.ev_gpu_step.signaledValue());
+        self.seal_mu.lockUncancelable(io_);
+        if (self.deferred_seals_n < max_deferred_seals) {
+            self.deferred_seals[self.deferred_seals_n] = .{
+                .slab = slab,
+                .ready_seq = ready_seq,
+                .req_slot = req_slot,
+                .kv_src_ord = kv_src_ord,
+                .page_id = page_id,
+            };
+            self.deferred_seals_n += 1;
+            self.deferred_seals_count.store(self.deferred_seals_n, .release);
+            self.seal_mu.unlock(io_);
+            return;
+        }
+        self.seal_mu.unlock(io_);
+        // Never wait on an unencoded sequence: if `ready_seq > self.next_seq`, encode it now.
+        if (ready_seq > self.next_seq) {
+            self.next_seq = ready_seq;
+            self.next_seq_atomic.store(ready_seq, .release);
+            api.encodeExternalSignal(self.ev_gpu_step, ready_seq) catch {};
+        }
         _ = self.ev_gpu_step.waitHybrid(ready_seq, api.SharedEvent.default_spin_us, 5000, &self.poisoned);
+        self.drainReadyDeferredSeals(self.ev_gpu_step.signaledValue());
         self.manager.sealTail(slab);
     }
 
@@ -1352,9 +1376,11 @@ pub const Runtime = struct {
         // 1. Acquire the next window slot first (prefill shares the single dedicated slot).
         var win_slot: ?*kv_offload.window.Slot = null;
         var win_idx: u32 = 0;
+        var need_abort = false;
+        errdefer if (need_abort) abortCallback(self, 0);
         if (!use_prefill) {
             const ws = try self.manager.ring.acquire(10_000 * std.time.ns_per_ms);
-            errdefer abortCallback(self, 0);
+            need_abort = true;
             win_slot = ws;
             win_idx = ws.index;
         }
@@ -1387,6 +1413,7 @@ pub const Runtime = struct {
         if (win_slot) |ws| {
             try self.manager.ring.commit(ws, seq, seq + 1);
         }
+        need_abort = true;
         self.next_seq = seq;
         self.next_seq_atomic.store(seq, .release);
         job.seq = seq;

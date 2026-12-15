@@ -7,7 +7,7 @@ const float4 c0 = dsv41_ld4(comb + size_t(l) * 16 + 0);
 const float4 c1 = dsv41_ld4(comb + size_t(l) * 16 + 4);
 const float4 c2 = dsv41_ld4(comb + size_t(l) * 16 + 8);
 const float4 c3 = dsv41_ld4(comb + size_t(l) * 16 + 12);
-if (T_DT == SUSHI_DT_BF16 && d0 + 8 <= D) {
+if (T_DT == SUSHI_DT_BF16 && (D & 7) == 0 && d0 + 8 <= D) {
   const size_t xo = size_t(l) * 4 * D + d0;
   const uint4 r0 = *(const device uint4*)((const device ushort*)x + xo);
   const uint4 r1 = *(const device uint4*)((const device ushort*)x + xo + D);

@@ -687,8 +687,30 @@ pub const Runtime = struct {
             return;
         }
         self.seal_mu.unlock(io_);
-        // Queue full: wait for GPU to pass `ready_seq` and seal immediately.
+        // First drain any entries whose `ev_gpu_step` already signaled before blocking.
+        self.drainReadyDeferredSeals(self.ev_gpu_step.signaledValue());
+        self.seal_mu.lockUncancelable(io_);
+        if (self.deferred_seals_n < max_deferred_seals) {
+            self.deferred_seals[self.deferred_seals_n] = .{
+                .slab = slab,
+                .ready_seq = ready_seq,
+                .req_slot = req_slot,
+                .page_id = page_id,
+            };
+            self.deferred_seals_n += 1;
+            self.deferred_seals_count.store(self.deferred_seals_n, .release);
+            self.seal_mu.unlock(io_);
+            return;
+        }
+        self.seal_mu.unlock(io_);
+        // Never wait on an unencoded sequence: if `ready_seq > self.next_seq`, encode it now.
+        if (ready_seq > self.next_seq) {
+            self.next_seq = ready_seq;
+            self.next_seq_atomic.store(ready_seq, .release);
+            api.encodeExternalSignal(self.ev_gpu_step, ready_seq) catch {};
+        }
         _ = self.ev_gpu_step.waitHybrid(ready_seq, api.SharedEvent.default_spin_us, 5000, &self.poisoned);
+        self.drainReadyDeferredSeals(self.ev_gpu_step.signaledValue());
         self.manager.sealTail(slab);
     }
 
@@ -1002,6 +1024,7 @@ pub const Runtime = struct {
                 .clock = .awake,
             } }) catch {};
         }
+        if (self.poisoned.load(.acquire)) return error.Poisoned;
         if (self.worker_errors.load(.acquire) != 0) return error.Step5OffloadWorkerError;
     }
 
