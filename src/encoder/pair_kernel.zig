@@ -741,47 +741,59 @@ pub fn fpWavaSource(allocator: std.mem.Allocator, n: u32, plan: Plan, warm_steps
         \\        threadgroup ushort* sh_saved = sh_cw + 128u;
         \\        uint o0 = 0u;
         \\        bool closed = false;
-        \\        for (uint hop = 1u; hop <= 3u; hop++) {{
-        \\            uint edge = cur_start;
-        \\            bool merged = false;
-        \\            for (int pi = 127; pi >= 0; pi--) {{
-        \\                if (hop == 2u && edge == uint(sh_saved[uint(pi)])) {{
-        \\                    merged = true;
-        \\                    break;
-        \\                }}
-        \\                const uint kn = uint(KST[(pi + 1) & 7]), kc = uint(KST[pi & 7]), s_bits = 16u - kn;
-        \\                const float2 t = in_t[pi];
-        \\                const ulong prow = (pi == 0 ? 128ul : ulong(pi - 1)) * {d}u;
-        \\                float lb = INF; uint la = 0xFFFFFFFFu;
-        \\                for (uint a = lane; a < (1u << kn); a += 32u) {{
-        \\                    const uint cw = (a << s_bits) | edge;
-        \\                    const float2 v =
+        \\        if (sv0 < INF && si0 != 0xFFFFFFFFu) {{
+        \\            for (uint hop = 1u; hop <= 3u; hop++) {{
+        \\                uint edge = cur_start;
+        \\                bool merged = false;
+        \\                bool dead = false;
+        \\                for (int pi = 127; pi >= 0; pi--) {{
+        \\                    if (hop == 2u && edge == uint(sh_saved[uint(pi)])) {{
+        \\                        merged = true;
+        \\                        break;
+        \\                    }}
+        \\                    const uint kn = uint(KST[(pi + 1) & 7]), kc = uint(KST[pi & 7]), s_bits = 16u - kn;
+        \\                    const float2 t = in_t[pi];
+        \\                    const ulong prow = (pi == 0 ? 128ul : ulong(pi - 1)) * {d}u;
+        \\                    float lb = INF; uint la = 0xFFFFFFFFu;
+        \\                    for (uint a = lane; a < (1u << kn); a += 32u) {{
+        \\                        const uint cw = (a << s_bits) | edge;
+        \\                        const float2 v =
     , .{ warm_steps + pair_search.pairs - 1, m, m, fp_wava_rows, sm, sm / 4, s0_len4, sm, sm });
     try c.dec("cw");
     try c.w(
         \\;
-        \\                    const float2 d = v - t;
-        \\                    const float err = fma(d.y, d.y, fma(d.x, d.x, float(row[prow + (cw >> kc)])));
-        \\                    if (err < lb) {{ lb = err; la = a; }}
+        \\                        const float2 d = v - t;
+        \\                        const float err = fma(d.y, d.y, fma(d.x, d.x, float(row[prow + (cw >> kc)])));
+        \\                        if (err < lb) {{ lb = err; la = a; }}
+        \\                    }}
+        \\                    const float sv = simd_min(lb);
+        \\                    const uint sa = simd_min(lb == sv ? la : 0xFFFFFFFFu);
+        \\                    if (sv >= INF || sa == 0xFFFFFFFFu) {{
+        \\                        dead = true;
+        \\                        break;
+        \\                    }}
+        \\                    const uint cw = (sa << s_bits) | edge;
+        \\                    if (lane == 0u) {{
+        \\                        if (hop == 1u) sh_saved[uint(pi)] = ushort(edge);
+        \\                        sh_cw[uint(pi)] = ushort(cw);
+        \\                    }}
+        \\                    edge = cw >> kc;
         \\                }}
-        \\                const float sv = simd_min(lb);
-        \\                const uint sa = simd_min(lb == sv ? la : 0xFFFFFFFFu);
-        \\                const uint cw = ((sa == 0xFFFFFFFFu ? 0u : sa) << s_bits) | edge;
-        \\                if (lane == 0u) {{
-        \\                    if (hop == 1u) sh_saved[uint(pi)] = ushort(edge);
-        \\                    sh_cw[uint(pi)] = ushort(cw);
+        \\                if (dead) {{
+        \\                    o0 = 0u;
+        \\                    closed = false;
+        \\                    break;
         \\                }}
-        \\                edge = cw >> kc;
+        \\                if (hop == 1u) {{
+        \\                    o0 = edge;
+        \\                    simdgroup_barrier(mem_flags::mem_threadgroup);
+        \\                }}
+        \\                if (merged || edge == cur_start) {{
+        \\                    closed = true;
+        \\                    break;
+        \\                }}
+        \\                cur_start = edge;
         \\            }}
-        \\            if (hop == 1u) {{
-        \\                o0 = edge;
-        \\                simdgroup_barrier(mem_flags::mem_threadgroup);
-        \\            }}
-        \\            if (merged || edge == cur_start) {{
-        \\                closed = true;
-        \\                break;
-        \\            }}
-        \\            cur_start = edge;
         \\        }}
         \\        if (closed) {{
         \\            simdgroup_barrier(mem_flags::mem_threadgroup);

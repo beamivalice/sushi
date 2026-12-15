@@ -1406,12 +1406,18 @@ pub const Search = struct {
 
         var owns_bufs = true;
         var owns_fail_meta = false;
-        var in_entry: metal_ctx.PoolEntry = undefined;
-        var q_entry: metal_ctx.PoolEntry = undefined;
-        var idx_entry: metal_ctx.PoolEntry = undefined;
-        var edges_entry: metal_ctx.PoolEntry = undefined;
-        var costs_entry: metal_ctx.PoolEntry = undefined;
-        var fail_meta_entry: metal_ctx.PoolEntry = undefined;
+        var in_entry: ?metal_ctx.PoolEntry = null;
+        errdefer if (in_entry) |e| ctx.releasePooled(e);
+        var q_entry: ?metal_ctx.PoolEntry = null;
+        errdefer if (q_entry) |e| ctx.releasePooled(e);
+        var idx_entry: ?metal_ctx.PoolEntry = null;
+        errdefer if (idx_entry) |e| ctx.releasePooled(e);
+        var edges_entry: ?metal_ctx.PoolEntry = null;
+        errdefer if (edges_entry) |e| ctx.releasePooled(e);
+        var costs_entry: ?metal_ctx.PoolEntry = null;
+        errdefer if (costs_entry) |e| ctx.releasePooled(e);
+        var fail_meta_entry: ?metal_ctx.PoolEntry = null;
+        errdefer if (fail_meta_entry) |e| ctx.releasePooled(e);
 
         if (ring_slot) |slot| {
             owns_bufs = false;
@@ -1453,24 +1459,18 @@ pub const Search = struct {
             fail_meta_buf = try slot.fail_meta.ensure(ctx, fail_meta_bytes);
         } else {
             in_entry = try ctx.acquirePooled(in_bytes);
-            errdefer ctx.releasePooled(in_entry);
             q_entry = try ctx.acquirePooled(q_bytes);
-            errdefer ctx.releasePooled(q_entry);
             idx_entry = try ctx.acquirePooled(idx_bytes);
-            errdefer ctx.releasePooled(idx_entry);
             edges_entry = try ctx.acquirePooled(back_bytes);
-            errdefer ctx.releasePooled(edges_entry);
             costs_entry = try ctx.acquirePooled(16);
-            errdefer ctx.releasePooled(costs_entry);
             fail_meta_entry = try ctx.acquirePooled(fail_meta_bytes);
-            errdefer ctx.releasePooled(fail_meta_entry);
             owns_fail_meta = true;
 
-            in_buf = in_entry.buf;
-            q_buf = q_entry.buf;
-            idx_buf = idx_entry.buf;
-            back_buf = edges_entry.buf;
-            fail_meta_buf = fail_meta_entry.buf;
+            in_buf = in_entry.?.buf;
+            q_buf = q_entry.?.buf;
+            idx_buf = idx_entry.?.buf;
+            back_buf = edges_entry.?.buf;
+            fail_meta_buf = fail_meta_entry.?.buf;
 
             const in_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, in_buf.bytes()[0..in_bytes]));
             if (!pre_permuted) {
@@ -1541,16 +1541,16 @@ pub const Search = struct {
             .n_tiles = n_tiles,
             .pair = true,
             .owns_bufs = owns_bufs,
-            .in_entry = in_entry,
-            .q_entry = q_entry,
-            .idx_entry = idx_entry,
-            .edges_entry = edges_entry,
-            .costs_entry = costs_entry,
+            .in_entry = in_entry orelse undefined,
+            .q_entry = q_entry orelse undefined,
+            .idx_entry = idx_entry orelse undefined,
+            .edges_entry = edges_entry orelse undefined,
+            .costs_entry = costs_entry orelse undefined,
             .q_ptr = q_f32.ptr,
             .idx_ptr = idx_u16.ptr,
             .committed = committed,
             .owns_fail_meta = owns_fail_meta,
-            .fail_meta_entry = fail_meta_entry,
+            .fail_meta_entry = fail_meta_entry orelse undefined,
             .fail_meta_buf = fail_meta_buf,
             .fail_meta_ptr = fail_meta_u32.ptr,
             .fb_pipe = fb_pipe,
@@ -1616,12 +1616,18 @@ pub const Search = struct {
 
         var owns_bufs = true;
         var owns_fail_meta = false;
-        var in_entry: metal_ctx.PoolEntry = undefined;
-        var q_entry: metal_ctx.PoolEntry = undefined;
-        var idx_entry: metal_ctx.PoolEntry = undefined;
-        var edges_entry: metal_ctx.PoolEntry = undefined;
-        var costs_entry: metal_ctx.PoolEntry = undefined;
-        var fail_meta_entry: metal_ctx.PoolEntry = undefined;
+        var in_entry: ?metal_ctx.PoolEntry = null;
+        errdefer if (in_entry) |e| ctx.releasePooled(e);
+        var q_entry: ?metal_ctx.PoolEntry = null;
+        errdefer if (q_entry) |e| ctx.releasePooled(e);
+        var idx_entry: ?metal_ctx.PoolEntry = null;
+        errdefer if (idx_entry) |e| ctx.releasePooled(e);
+        var edges_entry: ?metal_ctx.PoolEntry = null;
+        errdefer if (edges_entry) |e| ctx.releasePooled(e);
+        var costs_entry: ?metal_ctx.PoolEntry = null;
+        errdefer if (costs_entry) |e| ctx.releasePooled(e);
+        var fail_meta_entry: ?metal_ctx.PoolEntry = null;
+        errdefer if (fail_meta_entry) |e| ctx.releasePooled(e);
 
         if (ring_slot) |slot| {
             owns_bufs = false;
@@ -1664,25 +1670,19 @@ pub const Search = struct {
             fail_meta_buf = try slot.fail_meta.ensure(ctx, fail_meta_bytes);
         } else {
             in_entry = try ctx.acquirePooled(in_bytes);
-            errdefer ctx.releasePooled(in_entry);
             q_entry = try ctx.acquirePooled(q_bytes);
-            errdefer ctx.releasePooled(q_entry);
             idx_entry = try ctx.acquirePooled(idx_bytes);
-            errdefer ctx.releasePooled(idx_entry);
             edges_entry = try ctx.acquirePooled(edges_bytes);
-            errdefer ctx.releasePooled(edges_entry);
             costs_entry = try ctx.acquirePooled(costs_bytes);
-            errdefer ctx.releasePooled(costs_entry);
             fail_meta_entry = try ctx.acquirePooled(fail_meta_bytes);
-            errdefer ctx.releasePooled(fail_meta_entry);
             owns_fail_meta = true;
 
-            in_buf = in_entry.buf;
-            q_buf = q_entry.buf;
-            idx_buf = idx_entry.buf;
-            edges_buf = edges_entry.buf;
-            costs_buf = costs_entry.buf;
-            fail_meta_buf = fail_meta_entry.buf;
+            in_buf = in_entry.?.buf;
+            q_buf = q_entry.?.buf;
+            idx_buf = idx_entry.?.buf;
+            edges_buf = edges_entry.?.buf;
+            costs_buf = costs_entry.?.buf;
+            fail_meta_buf = fail_meta_entry.?.buf;
 
             const in_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, in_buf.bytes()[0..in_bytes]));
             if (!pre_permuted) {
@@ -1751,16 +1751,16 @@ pub const Search = struct {
             .n_tiles = n_tiles,
             .pair = true,
             .owns_bufs = owns_bufs,
-            .in_entry = in_entry,
-            .q_entry = q_entry,
-            .idx_entry = idx_entry,
-            .edges_entry = edges_entry,
-            .costs_entry = costs_entry,
+            .in_entry = in_entry orelse undefined,
+            .q_entry = q_entry orelse undefined,
+            .idx_entry = idx_entry orelse undefined,
+            .edges_entry = edges_entry orelse undefined,
+            .costs_entry = costs_entry orelse undefined,
             .q_ptr = q_f32.ptr,
             .idx_ptr = idx_u16.ptr,
             .committed = committed,
             .owns_fail_meta = owns_fail_meta,
-            .fail_meta_entry = fail_meta_entry,
+            .fail_meta_entry = fail_meta_entry orelse undefined,
             .fail_meta_buf = fail_meta_buf,
             .fail_meta_ptr = fail_meta_u32.ptr,
             .fb_pipe = fb_pipe,
@@ -5242,10 +5242,10 @@ test "metal_search: PAIR1 FP-WAVA + pair1_fb128 + scale128 emit 0 BadTB across r
         }
     }
 
-    // 2. Ragged tile counts (1, 3, 5, 7) and extreme outliers (+25, +195, -195, +1000, NaN) -> 0 BadTB.
+    // 2. Ragged tile counts (1, 3, 5, 7) and extreme outliers (+25, +195, -195, +1000, NaN, Inf, 1-coord +270) -> 0 BadTB + non-zero fallback accuracy.
     {
         var prng = std.Random.DefaultPrng.init(0xFA7A_BAD7);
-        for ([_]u32{ 24, 32, 40, 64 }) |n| {
+        for ([_]u32{ 24, 32, 40, 48, 64 }) |n| {
             const rate = format.Rate{ .n = n };
             for ([_]usize{ 1, 3, 5, 7 }) |nt| {
                 const tiles = try t.allocator.alloc(f32, nt * tile_len);
@@ -5258,6 +5258,10 @@ test "metal_search: PAIR1 FP-WAVA + pair1_fb128 + scale128 emit 0 BadTB across r
                     @memset(tiles[3 * tile_len .. 4 * tile_len], 1000.0);
                     tiles[4 * tile_len] = std.math.nan(f32);
                 }
+                if (nt >= 7) {
+                    tiles[5 * tile_len + 100] = 270.0;
+                    tiles[6 * tile_len + 100] = std.math.inf(f32);
+                }
                 const gp = try t.allocator.alloc(u16, nt * n);
                 defer t.allocator.free(gp);
                 const gr = try t.allocator.alloc(f32, nt * tile_len);
@@ -5268,6 +5272,56 @@ test "metal_search: PAIR1 FP-WAVA + pair1_fb128 + scale128 emit 0 BadTB across r
                     format.decodeTile(gp[ti * n ..][0..n], rate, dec, &dec_bits);
                     for (0..tile_len) |i| {
                         try t.expectEqual(format.f16BitsToF32(dec_bits[i]), gr[ti * tile_len + i]);
+                    }
+                }
+                if (nt >= 5) {
+                    const ref_ext_p = try t.allocator.alloc(u16, 4 * n);
+                    defer t.allocator.free(ref_ext_p);
+                    const ref_ext_r = try t.allocator.alloc(f32, 4 * tile_len);
+                    defer t.allocator.free(ref_ext_r);
+                    pair_wava_override = 0;
+                    defer pair_wava_override = null;
+                    try encodeTiles(t.allocator, rate, dec, tiles[0 .. 4 * tile_len], ref_ext_p, ref_ext_r, encode.default_pin_pass);
+                    for (0..4) |k| {
+                        var sum_wava: f64 = 0;
+                        var sum_ref: f64 = 0;
+                        for (0..tile_len) |i| {
+                            sum_wava += gr[k * tile_len + i];
+                            sum_ref += ref_ext_r[k * tile_len + i];
+                        }
+                        const mw = sum_wava / @as(f64, tile_len);
+                        const mr = sum_ref / @as(f64, tile_len);
+                        if (k == 2) {
+                            try t.expect(mw < -1.0);
+                            try t.expect(mw <= mr * 0.90);
+                        } else {
+                            try t.expect(mw > 1.0);
+                            try t.expect(mw >= mr * 0.90);
+                        }
+                    }
+                }
+                if (nt >= 7) {
+                    // Single outlier / NaN / Inf must trigger fallback without zeroing out the 255 normal coordinates.
+                    const ref_p = try t.allocator.alloc(u16, 3 * n);
+                    defer t.allocator.free(ref_p);
+                    const ref_r = try t.allocator.alloc(f32, 3 * tile_len);
+                    defer t.allocator.free(ref_r);
+                    pair_wava_override = 0;
+                    defer pair_wava_override = null;
+                    try encodeTiles(t.allocator, rate, dec, tiles[4 * tile_len .. 7 * tile_len], ref_p, ref_r, encode.default_pin_pass);
+                    const bad_pos = [_]usize{ 0, 100, 100 };
+                    for (0..3) |k| {
+                        var mse_wava: f64 = 0;
+                        var mse_ref: f64 = 0;
+                        for (0..tile_len) |i| {
+                            if (i == bad_pos[k]) continue;
+                            const x = tiles[(4 + k) * tile_len + i];
+                            const dw = @as(f64, x - gr[(4 + k) * tile_len + i]);
+                            const dr = @as(f64, x - ref_r[k * tile_len + i]);
+                            mse_wava += dw * dw;
+                            mse_ref += dr * dr;
+                        }
+                        try t.expect(mse_wava <= mse_ref * 1.15);
                     }
                 }
             }
