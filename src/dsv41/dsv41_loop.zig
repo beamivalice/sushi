@@ -137,7 +137,9 @@ const dsv41_loop_files = [_]loop_spec.CatalogFile{
     .{ .remote_path = folded_dspark_filename, .local_path = folded_dspark_filename, .optional = true },
 };
 
-/// Official `sliderforthewin` Hugging Face loop adapter for DeepSeek-V4.1-Flash.
+/// Official `sliderforthewin` Hugging Face loop adapter for DeepSeek-V4.1-Flash (`1017` checkpoint).
+/// Gated by the unquantized, untuned `layers.0.hc_attn_fn` head SHA-256 so later checkpoints with
+/// identical `config.json` geometry (e.g. `1214`) are never offered the incompatible `1017` adapter.
 pub const catalog_entries = [_]loop_spec.CatalogEntry{
     .{
         .model_types = &.{"deepseek_v41"},
@@ -151,6 +153,12 @@ pub const catalog_entries = [_]loop_spec.CatalogEntry{
         .version = "v41-000060",
         .fingerprint = "11c3b8b53a8fe9d2ae7c76bb38d1c21a2b07aa53710dc59c7fee615603646bca".*,
         .files = &dsv41_loop_files,
+        .weight_probe = .{
+            .tensor_name = "layers.0.hc_attn_fn",
+            .fast_shard = "model-trunk-00.safetensors",
+            .head_bytes = 4096,
+            .sha256 = "7c5f65a3060ab620180b0c68b296deb6073ba6870ac6003c6d2fa540f234e37e".*,
+        },
     },
 };
 

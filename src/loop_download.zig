@@ -126,10 +126,21 @@ const UpstreamCacheEntry = struct {
     }
 };
 
+const ProbeCacheEntry = struct {
+    folder: FolderId = .unset,
+    catalog_idx: usize = 0,
+    dir_mtime: i96 = 0,
+    sig_mtime: i96 = 0,
+    sig_size: u64 = 0,
+    matched: bool = false,
+};
+
 var mu: std.c.pthread_mutex_t = .{};
 var jobs: std.ArrayList(*Job) = .empty;
 const catalog_slots: usize = @max(1, loop_spec.official_catalog.len);
 var upstream_cache: [catalog_slots]UpstreamCacheEntry = @splat(.{});
+var probe_cache: std.ArrayList(ProbeCacheEntry) = .empty;
+var test_weight_probe_override: ?bool = null;
 var stopping = false;
 var registry_users: u32 = 0;
 var hf_header_seq = std.atomic.Value(u32).init(0);
@@ -518,6 +529,93 @@ pub fn statusFor(allocator: Allocator, io: std.Io, model_path: []const u8, baked
     };
 }
 
+fn weightProbeSignature(io: std.Io, model_path: []const u8, probe: loop_spec.WeightProbe) struct { dir_mtime: i96, mtime: i96, size: u64 } {
+    var dir = if (std.fs.path.isAbsolute(model_path))
+        std.Io.Dir.openDirAbsolute(io, model_path, .{}) catch return .{ .dir_mtime = 0, .mtime = 0, .size = 0 }
+    else
+        std.Io.Dir.cwd().openDir(io, model_path, .{}) catch return .{ .dir_mtime = 0, .mtime = 0, .size = 0 };
+    defer dir.close(io);
+    const dir_mtime: i96 = if (dir.stat(io)) |ds| ds.mtime.nanoseconds else |_| 0;
+    if (probe.fast_shard) |shard| {
+        if (dir.statFile(io, shard, .{})) |st| return .{ .dir_mtime = dir_mtime, .mtime = st.mtime.nanoseconds, .size = st.size } else |_| {}
+    }
+    if (dir.statFile(io, "model.safetensors.index.json", .{})) |st| return .{ .dir_mtime = dir_mtime, .mtime = st.mtime.nanoseconds, .size = st.size } else |_| {}
+    if (dir.statFile(io, "model.safetensors", .{})) |st| return .{ .dir_mtime = dir_mtime, .mtime = st.mtime.nanoseconds, .size = st.size } else |_| {}
+    return .{ .dir_mtime = dir_mtime, .mtime = 0, .size = 0 };
+}
+
+fn matchesWeightProbeCached(
+    allocator: Allocator,
+    io: std.Io,
+    model_path: []const u8,
+    catalog_idx: usize,
+    probe: loop_spec.WeightProbe,
+) bool {
+    if (comptime builtin.is_test) {
+        if (test_weight_probe_override) |v| return v;
+    }
+    const fid = FolderId.of(io, model_path) catch null;
+    const sig = weightProbeSignature(io, model_path, probe);
+    if (fid) |f| {
+        lock();
+        defer unlock();
+        for (probe_cache.items) |entry| {
+            if (entry.catalog_idx == catalog_idx and entry.folder.eql(&f) and
+                entry.dir_mtime == sig.dir_mtime and
+                entry.sig_mtime == sig.mtime and entry.sig_size == sig.size)
+            {
+                return entry.matched;
+            }
+        }
+    }
+    const matched = loop_spec.matchesWeightProbe(allocator, io, model_path, probe);
+    if (fid) |f| {
+        lock();
+        defer unlock();
+        for (probe_cache.items) |*entry| {
+            if (entry.catalog_idx == catalog_idx and entry.folder.eql(&f)) {
+                entry.dir_mtime = sig.dir_mtime;
+                entry.sig_mtime = sig.mtime;
+                entry.sig_size = sig.size;
+                entry.matched = matched;
+                return matched;
+            }
+        }
+        if (probe_cache.items.len >= 256) _ = probe_cache.orderedRemove(0);
+        probe_cache.append(gpa, .{
+            .folder = f,
+            .catalog_idx = catalog_idx,
+            .dir_mtime = sig.dir_mtime,
+            .sig_mtime = sig.mtime,
+            .sig_size = sig.size,
+            .matched = matched,
+        }) catch {};
+    }
+    return matched;
+}
+
+/// Resolves the matching official loop adapter catalog entry for `model_path`, enforcing any
+/// checkpoint `weight_probe` declared on the catalog entry (cached per folder identity + shard stat).
+fn catalogEntryForPath(
+    allocator: Allocator,
+    io: std.Io,
+    model_type: []const u8,
+    num_hidden_layers: u32,
+    hidden_size: u32,
+    model_path: []const u8,
+) ?*const loop_spec.CatalogEntry {
+    for (loop_spec.official_catalog, 0..) |*entry, idx| {
+        if (!entry.matchesModelType(model_type) or
+            entry.num_hidden_layers != num_hidden_layers or
+            entry.hidden_size != hidden_size) continue;
+        if (entry.weight_probe) |wp| {
+            if (!matchesWeightProbeCached(allocator, io, model_path, idx, wp)) continue;
+        }
+        return entry;
+    }
+    return null;
+}
+
 /// Populates `download_*`, version fingerprint, and `update_available` fields on `lp` when `lp.supported` is true.
 /// Uses `allocator` only for short-lived scratch I/O (freed before return); `lp` owns all inline buffers by value.
 pub fn populateLoopProps(
@@ -533,7 +631,7 @@ pub fn populateLoopProps(
     if (!lp.supported) return;
     var canon_buf: [std.fs.max_path_bytes]u8 = undefined;
     const canon_path = canonicalizeDirInto(io, model_path, &canon_buf);
-    const cat_entry = loop_spec.catalogEntryFor(model_type, num_hidden_layers, hidden_size);
+    const cat_entry = catalogEntryForPath(allocator, io, model_type, num_hidden_layers, hidden_size, canon_path);
     var latest_opt: ?LatestInfo = null;
     if (cat_entry) |entry| {
         lp.download_repo = entry.repo;
@@ -1092,8 +1190,8 @@ pub fn handleDownload(allocator: Allocator, stream: *http_conn.Conn, body: []con
         return http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "This model does not support looped reasoning (requires a Cooler-eligible pack)", 400);
     }
 
-    const cat_entry = loop_spec.catalogEntryFor(rm.arch, rm.num_layers, rm.hidden_size) orelse {
-        return http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "No official loop adapter is available for this model's architecture and geometry", 400);
+    const cat_entry = catalogEntryForPath(arena, stream.io, rm.arch, rm.num_layers, rm.hidden_size, rm.path) orelse {
+        return http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "No official loop adapter is available for this model checkpoint", 400);
     };
 
     if (blockedReason(arena, stream.io, rm.path, rm.from_hf_cache)) |reason| {
@@ -1182,7 +1280,7 @@ pub fn handleCheck(allocator: Allocator, stream: *http_conn.Conn, body: []const 
     if (model_id) |id| {
         const rm = resolveModelForLoop(arena, stream.io, registry, id) catch
             return http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "Unknown model id", 404);
-        const cat_entry = if (rm.supported) loop_spec.catalogEntryFor(rm.arch, rm.num_layers, rm.hidden_size) else null;
+        const cat_entry = if (rm.supported) catalogEntryForPath(arena, stream.io, rm.arch, rm.num_layers, rm.hidden_size, rm.path) else null;
         if (cat_entry) |entry| {
             var checked_ok = false;
             if (loop_spec.catalogIndexOf(entry)) |idx| {
@@ -1240,6 +1338,8 @@ pub fn resetForTest() void {
         if (!any_running) {
             for (jobs.items) |j| j.destroy();
             jobs.clearRetainingCapacity();
+            probe_cache.clearRetainingCapacity();
+            test_weight_probe_override = null;
             upstream_cache = @splat(.{});
             stopping = false;
             unlock();
@@ -1308,7 +1408,17 @@ test "loop_download: populateLoopProps fills catalog, hf_cache block, version fi
     try testing.expect(lp.download_blocked_reason == null);
     try testing.expectEqual(loop_spec.DownloadState.idle, lp.download_state);
 
-    // 2. Pre-existing manual DSv4.1 /loop (r5a-000300) triggers update_available = true offline against Tier 1 v41-000060!
+    // 2. Non-1017 DeepSeek-V4.1 checkpoint (e.g. 1214 or missing 1017 weight probe) must NOT receive the 1017 catalog entry.
+    var ds_1214: models_api.LoopProps = .{ .supported = true, .baked_available = false };
+    populateLoopProps(a, io, &ds_1214, "deepseek_v41", 40, 5120, dir, false);
+    try testing.expect(ds_1214.download_repo == null);
+    try testing.expectEqual(@as(u64, 0), ds_1214.download_bytes);
+    try testing.expect(ds_1214.latest_version.slice() == null);
+    try testing.expect(!ds_1214.update_available);
+
+    // 2b. Matching 1017 DSv4.1 checkpoint with pre-existing manual /loop (r5a-000300) triggers update_available = true offline against Tier 1 v41-000060!
+    test_weight_probe_override = true;
+    defer test_weight_probe_override = null;
     try tmp.dir.createDirPath(io, "loop");
     try tmp.dir.writeFile(io, .{
         .sub_path = "loop/loop.json",

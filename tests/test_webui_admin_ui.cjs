@@ -2519,8 +2519,21 @@ async function main() {
       await page.goto(`${ORIGIN}/models#Deep-C`);
       await page.waitForSelector('.grp[data-group="loop"] .loop-dl');
       assert.equal(await page.locator(row('loop')).count(), 0, 'loop controls stay hidden until /loop is installed or active');
-      assert.match(await page.textContent('.grp[data-group="loop"] .loop-dl'), /Looped-DeepSeek-V4\.1-Flash/);
+      const dlText = await page.textContent('.grp[data-group="loop"] .loop-dl');
+      assert.match(dlText, /Looped-DeepSeek-V4\.1-Flash/);
+      assert.doesNotMatch(dlText, /\bnull\b/, 'null children must never stringify into the loop panel');
       assert.equal(await page.locator('.grp[data-group="loop"] .loop-dl button:has-text("Download loop adapter")').count(), 1);
+    });
+    await scenario('Looped reasoning section stays hidden when supported checkpoint has no /loop and no cataloged official adapter (e.g. DS4.1 1214)', { path: '/models#Deep-C', mode: 'advanced', setup: (s) => {
+      s.state.models[2].loop = {
+        supported: true, baked_available: false, active: false, depth: 1, trained_passes: 1, cd_omega: 0, cd_ref: 'prev', source: 'default',
+        download_repo: null, download_bytes: 0, download_blocked_reason: null,
+        download_state: 'idle', download_bytes_done: 0, download_error: null, latest_version: null, update_available: false,
+      };
+    } }, async ({ page }) => {
+      await page.waitForSelector(`${row('ctx_size')} input`);
+      assert.equal(await page.locator('.grp[data-group="loop"]').count(), 0, 'uncataloged checkpoint without /loop must not show loop adapter panel');
+      assert.equal(await page.locator(row('loop')).count(), 0);
     });
     await scenario('Looped reasoning section appears when supported + baked/active, shows trained passes hint, and round-trips save and clear', { path: '/models#Qwen-A', setup: (s) => {
       s.state.models[0].keys = [...BASE_KEYS, 'loop', 'loop_depth', 'loop_cd_omega', 'loop_cd_ref'];

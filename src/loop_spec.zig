@@ -104,6 +104,20 @@ fn updateLowerHex(h: *std.crypto.hash.sha2.Sha256, s: []const u8) void {
     }
 }
 
+/// Optional base-checkpoint weight probe on a `CatalogEntry`. When set, the catalog adapter is
+/// only offered for checkpoints whose on-disk safetensors tensor matches `sha256` (e.g.
+/// `DeepSeek-V4.1-Flash-1017` vs `1214`, which share identical `config.json` geometry).
+pub const WeightProbe = struct {
+    /// Safetensors key of an unquantized, untuned backbone tensor (e.g. `"layers.0.hc_attn_fn"`).
+    tensor_name: []const u8,
+    /// Optional fast-path shard filename in `<model_dir>/` checked before `model.safetensors.index.json`.
+    fast_shard: ?[]const u8 = null,
+    /// Number of leading raw tensor bytes hashed (`min(head_bytes, tensor_byte_len)`).
+    head_bytes: u32 = 4096,
+    /// Expected lowercase 64-hex SHA-256 digest of those leading bytes.
+    sha256: [64]u8,
+};
+
 /// Official loop adapter catalog entry keyed by architecture + exact model geometry so an
 /// incompatible model (e.g. different layer count or hidden size) never receives the wrong adapter.
 pub const CatalogEntry = struct {
@@ -122,6 +136,8 @@ pub const CatalogEntry = struct {
     /// Built-in Tier 1 canonical 64-hex content fingerprint of the known latest adapter.
     fingerprint: [64]u8,
     files: []const CatalogFile,
+    /// Optional base-checkpoint weight fingerprint required for this official adapter.
+    weight_probe: ?WeightProbe = null,
 
     pub fn matchesModelType(self: *const CatalogEntry, model_type: []const u8) bool {
         for (self.model_types) |mt| {
@@ -146,6 +162,220 @@ pub fn catalogEntryFor(model_type: []const u8, num_hidden_layers: u32, hidden_si
         }
     }
     return null;
+}
+
+/// Returns the matching official loop adapter catalog entry for a specific model directory on disk,
+/// enforcing any `weight_probe` checkpoint fingerprint declared on the catalog entry.
+pub fn catalogEntryForDir(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    model_type: []const u8,
+    num_hidden_layers: u32,
+    hidden_size: u32,
+    model_dir: []const u8,
+) ?*const CatalogEntry {
+    for (official_catalog) |*entry| {
+        if (!entry.matchesModelType(model_type) or
+            entry.num_hidden_layers != num_hidden_layers or
+            entry.hidden_size != hidden_size) continue;
+        if (entry.weight_probe) |wp| {
+            if (!matchesWeightProbe(allocator, io, model_dir, wp)) continue;
+        }
+        return entry;
+    }
+    return null;
+}
+
+const max_index_json_bytes: usize = 32 << 20;
+
+/// Checks whether `model_dir` contains `probe.tensor_name` whose leading `probe.head_bytes` bytes
+/// match `probe.sha256`. Fails closed (`false`) if the directory, shard, or tensor is missing,
+/// unreadable, malformed, or hashes to a different digest.
+pub fn matchesWeightProbe(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    model_dir: []const u8,
+    probe: WeightProbe,
+) bool {
+    if (model_dir.len == 0 or probe.tensor_name.len == 0 or probe.head_bytes == 0) return false;
+    var dir = if (std.fs.path.isAbsolute(model_dir))
+        std.Io.Dir.openDirAbsolute(io, model_dir, .{}) catch return false
+    else
+        std.Io.Dir.cwd().openDir(io, model_dir, .{}) catch return false;
+    defer dir.close(io);
+
+    if (probe.fast_shard) |shard| {
+        if (probeTensorInShard(allocator, io, dir, shard, probe)) |matched| return matched;
+    }
+    if (findShardInIndex(allocator, io, dir, probe.tensor_name)) |shard| {
+        defer allocator.free(shard);
+        if (probeTensorInShard(allocator, io, dir, shard, probe)) |matched| return matched;
+        return false;
+    }
+    if (probeTensorInShard(allocator, io, dir, "model.safetensors", probe)) |matched| return matched;
+    return false;
+}
+
+/// Returns `true`/`false` if `shard` exists and contains `probe.tensor_name`, or `null` if the
+/// shard is absent or does not contain `probe.tensor_name`.
+fn probeTensorInShard(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    shard: []const u8,
+    probe: WeightProbe,
+) ?bool {
+    if (!safeRelativePath(shard)) return false;
+    const f = dir.openFile(io, shard, .{}) catch return null;
+    defer f.close(io);
+    const st = f.stat(io) catch return false;
+    if (st.kind != .file or st.size < 8) return false;
+    var hdr_len_bytes: [8]u8 = undefined;
+    if ((f.readPositionalAll(io, &hdr_len_bytes, 0) catch return false) != 8) return false;
+    const hdr_len = std.mem.readInt(u64, &hdr_len_bytes, .little);
+    if (hdr_len == 0 or hdr_len > max_safetensors_hdr_bytes or hdr_len > st.size - 8) return false;
+
+    const hdr = allocator.alloc(u8, @intCast(hdr_len)) catch return false;
+    defer allocator.free(hdr);
+    if ((f.readPositionalAll(io, hdr, 8) catch return false) != hdr.len) return false;
+
+    const offsets = findTensorOffsetsInHeader(allocator, hdr, probe.tensor_name) catch return false;
+    const span = offsets orelse return null;
+    const data_len: u64 = st.size - 8 - hdr_len;
+    if (span.lo > span.hi or span.hi > data_len) return false;
+    const avail = span.hi - span.lo;
+    if (avail == 0) return false;
+    const to_read: usize = @intCast(@min(avail, @as(u64, probe.head_bytes)));
+    const buf = allocator.alloc(u8, to_read) catch return false;
+    defer allocator.free(buf);
+    if ((f.readPositionalAll(io, buf, 8 + hdr_len + span.lo) catch return false) != to_read) return false;
+
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(buf, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    return std.ascii.eqlIgnoreCase(&hex, &probe.sha256);
+}
+
+const TensorSpan = struct { lo: u64, hi: u64 };
+
+fn findTensorOffsetsInHeader(allocator: std.mem.Allocator, hdr: []const u8, tensor_name: []const u8) !?TensorSpan {
+    var scanner = std.json.Scanner.initCompleteInput(allocator, hdr);
+    defer scanner.deinit();
+    if ((try scanner.next()) != .object_begin) return error.InvalidSafetensors;
+    while (true) {
+        switch (try scanner.peekNextTokenType()) {
+            .object_end => {
+                _ = try scanner.next();
+                return null;
+            },
+            .string => {},
+            else => return error.InvalidSafetensors,
+        }
+        const key_tok = try scanner.nextAlloc(allocator, .alloc_if_needed);
+        const key = switch (key_tok) {
+            .string => |s| s,
+            .allocated_string => |s| s,
+            else => return error.InvalidSafetensors,
+        };
+        defer if (key_tok == .allocated_string) allocator.free(key);
+
+        if (!std.mem.eql(u8, key, tensor_name)) {
+            try scanner.skipValue();
+            continue;
+        }
+        if ((try scanner.next()) != .object_begin) return error.InvalidSafetensors;
+        var span: ?TensorSpan = null;
+        while (true) {
+            switch (try scanner.peekNextTokenType()) {
+                .object_end => {
+                    _ = try scanner.next();
+                    return span orelse error.InvalidSafetensors;
+                },
+                .string => {},
+                else => return error.InvalidSafetensors,
+            }
+            const fk_tok = try scanner.nextAlloc(allocator, .alloc_if_needed);
+            const fk = switch (fk_tok) {
+                .string => |s| s,
+                .allocated_string => |s| s,
+                else => return error.InvalidSafetensors,
+            };
+            defer if (fk_tok == .allocated_string) allocator.free(fk);
+            if (!std.mem.eql(u8, fk, "data_offsets")) {
+                try scanner.skipValue();
+                continue;
+            }
+            if ((try scanner.next()) != .array_begin) return error.InvalidSafetensors;
+            const lo = try scanU64Token(&scanner, allocator);
+            const hi = try scanU64Token(&scanner, allocator);
+            if ((try scanner.next()) != .array_end) return error.InvalidSafetensors;
+            span = .{ .lo = lo, .hi = hi };
+        }
+    }
+}
+
+fn scanU64Token(scanner: *std.json.Scanner, allocator: std.mem.Allocator) !u64 {
+    const tok = try scanner.nextAlloc(allocator, .alloc_if_needed);
+    const num = switch (tok) {
+        .number => |s| s,
+        .allocated_number => |s| s,
+        else => return error.InvalidSafetensors,
+    };
+    defer if (tok == .allocated_number) allocator.free(num);
+    return std.fmt.parseInt(u64, num, 10) catch return error.InvalidSafetensors;
+}
+
+/// Streaming lookup of `weight_map[tensor_name]` inside `model.safetensors.index.json`.
+/// Returns an owned shard filename, or `null` if absent/unreadable.
+fn findShardInIndex(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, tensor_name: []const u8) ?[]u8 {
+    const raw = dir.readFileAlloc(io, "model.safetensors.index.json", allocator, .limited(max_index_json_bytes)) catch return null;
+    defer allocator.free(raw);
+    var scanner = std.json.Scanner.initCompleteInput(allocator, raw);
+    defer scanner.deinit();
+    if ((scanner.next() catch return null) != .object_begin) return null;
+    while (true) {
+        switch (scanner.peekNextTokenType() catch return null) {
+            .object_end => return null,
+            .string => {},
+            else => return null,
+        }
+        const key_tok = scanner.nextAlloc(allocator, .alloc_if_needed) catch return null;
+        const key = switch (key_tok) {
+            .string => |s| s,
+            .allocated_string => |s| s,
+            else => return null,
+        };
+        defer if (key_tok == .allocated_string) allocator.free(key);
+        if (!std.mem.eql(u8, key, "weight_map")) {
+            scanner.skipValue() catch return null;
+            continue;
+        }
+        if ((scanner.next() catch return null) != .object_begin) return null;
+        while (true) {
+            switch (scanner.peekNextTokenType() catch return null) {
+                .object_end => return null,
+                .string => {},
+                else => return null,
+            }
+            const tk_tok = scanner.nextAlloc(allocator, .alloc_if_needed) catch return null;
+            const tk = switch (tk_tok) {
+                .string => |s| s,
+                .allocated_string => |s| s,
+                else => return null,
+            };
+            defer if (tk_tok == .allocated_string) allocator.free(tk);
+            if (!std.mem.eql(u8, tk, tensor_name)) {
+                scanner.skipValue() catch return null;
+                continue;
+            }
+            const val_tok = scanner.nextAlloc(allocator, .alloc_if_needed) catch return null;
+            return switch (val_tok) {
+                .string => |s| allocator.dupe(u8, s) catch null,
+                .allocated_string => |s| s,
+                else => null,
+            };
+        }
+    }
 }
 
 /// Returns the index into `official_catalog` for `entry`, or null if `entry` is not in `official_catalog`.
@@ -2137,4 +2367,96 @@ test "loop_spec: an explicit ref gets its own auto-label instead of colliding wi
     try testing.expectEqual(CdRef.prev, list.items[1].cd_ref);
     try testing.expectEqual(@as(u32, 3), list.items[0].depth);
     try testing.expectEqual(@as(u32, 3), list.items[1].depth);
+}
+
+fn buildTestSafetensorsForProbe(a: std.mem.Allocator, tensor_name: []const u8, payload: []const u8) ![]u8 {
+    const hdr = try std.fmt.allocPrint(a, "{{\"{s}\":{{\"dtype\":\"F32\",\"shape\":[{d}],\"data_offsets\":[0,{d}]}}}}", .{
+        tensor_name,
+        payload.len / 4,
+        payload.len,
+    });
+    defer a.free(hdr);
+    const out = try a.alloc(u8, 8 + hdr.len + payload.len);
+    std.mem.writeInt(u64, out[0..8], hdr.len, .little);
+    @memcpy(out[8 .. 8 + hdr.len], hdr);
+    @memcpy(out[8 + hdr.len ..], payload);
+    return out;
+}
+
+test "loop_spec: matchesWeightProbe and catalogEntryForDir gate checkpoints by unquantized tensor digest" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const good_bytes = "1017-checkpoint-hc-attn-fn-probe-bytes-0123456789abcdef";
+    const other_bytes = "1214-checkpoint-hc-attn-fn-probe-bytes-0123456789abcdef";
+    var good_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(good_bytes, &good_digest, .{});
+    const probe: WeightProbe = .{
+        .tensor_name = "layers.0.hc_attn_fn",
+        .fast_shard = "model-trunk-00.safetensors",
+        .head_bytes = 4096,
+        .sha256 = std.fmt.bytesToHex(good_digest, .lower),
+    };
+
+    const good_st = try buildTestSafetensorsForProbe(a, "layers.0.hc_attn_fn", good_bytes);
+    defer a.free(good_st);
+    const other_st = try buildTestSafetensorsForProbe(a, "layers.0.hc_attn_fn", other_bytes);
+    defer a.free(other_st);
+
+    // 1. Empty directory fails closed.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+        try testing.expect(!matchesWeightProbe(a, io, dir, probe));
+        try testing.expect(catalogEntryForDir(a, io, "deepseek_v41", 40, 5120, dir) == null);
+        // Unprobed architectures (e.g. qwen4_moe) still match without weights.
+        if (catalogEntryFor("qwen4_moe", 40, 2048)) |qw| {
+            try testing.expectEqual(qw, catalogEntryForDir(a, io, "qwen4_moe", 40, 2048, dir).?);
+        }
+    }
+
+    // 2. Fast-shard path (STQ pack `model-trunk-00.safetensors`): matches good bytes, rejects 1214 bytes.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+        try tmp.dir.writeFile(io, .{ .sub_path = "model-trunk-00.safetensors", .data = good_st });
+        try testing.expect(matchesWeightProbe(a, io, dir, probe));
+        try tmp.dir.writeFile(io, .{ .sub_path = "model-trunk-00.safetensors", .data = other_st });
+        try testing.expect(!matchesWeightProbe(a, io, dir, probe));
+    }
+
+    // 3. Index-map path (raw HF checkpoint `model.safetensors.index.json` -> shard): matches good, rejects mismatch & path traversal.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "model.safetensors.index.json",
+            .data = "{\"metadata\":{},\"weight_map\":{\"other.w\":\"model-00001.safetensors\",\"layers.0.hc_attn_fn\":\"model-00003-of-00048.safetensors\"}}",
+        });
+        try tmp.dir.writeFile(io, .{ .sub_path = "model-00003-of-00048.safetensors", .data = good_st });
+        try testing.expect(matchesWeightProbe(a, io, dir, probe));
+        try tmp.dir.writeFile(io, .{ .sub_path = "model-00003-of-00048.safetensors", .data = other_st });
+        try testing.expect(!matchesWeightProbe(a, io, dir, probe));
+        // Path traversal in weight_map is rejected.
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "model.safetensors.index.json",
+            .data = "{\"weight_map\":{\"layers.0.hc_attn_fn\":\"../outside.safetensors\"}}",
+        });
+        try testing.expect(!matchesWeightProbe(a, io, dir, probe));
+    }
+
+    // 4. Single-file `model.safetensors` fallback.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+        try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = good_st });
+        try testing.expect(matchesWeightProbe(a, io, dir, probe));
+    }
 }
