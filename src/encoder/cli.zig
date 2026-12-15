@@ -93,6 +93,7 @@ pub const Options = struct {
     rate_plan: []const u8 = "",
     trunk_from: []const u8 = "",
     trunk: driver.TrunkMode = .gptq,
+    trunk_given: bool = false,
     fisher_dir: []const u8 = "",
     target_boundaries: []const u8 = "",
     /// null when the command line does not say: `--target-boundaries` then implies the compensated target.
@@ -113,6 +114,7 @@ pub const Options = struct {
     cpu_threads: ?u32 = null,
     /// `bento fold loop` options.
     fold_loop: dsv41_loop_fold.Options = .{ .pack_dir = "" },
+    fold_loop_max_tokens_given: bool = false,
     /// Qwen4 (`qwen4_exp`/`qwen4_moe`) arm of `bento fold loop` (auto-detected from
     /// `<pack-dir>/config.json` `model_type` at dispatch; shares pack/loop/out args).
     qwen4_fold_loop: qwen4_loop_fold.Options = .{ .pack_dir = "" },
@@ -549,12 +551,7 @@ fn parseVisionArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
             if (diag) |d| d.flag = a;
             return error.UnknownFlag;
         };
-        if (i + 1 >= args.len) {
-            if (diag) |d| d.flag = a;
-            return error.MissingFlagValue;
-        }
-        i += 1;
-        dst.* = args[i];
+        dst.* = try nextValue(args, &i, a, diag);
     }
     if (o.model.len == 0) return error.MissingModel;
     if (o.out.len == 0) return error.MissingOut;
@@ -571,32 +568,58 @@ fn parseFoldArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
     return error.UnknownSubcommand;
 }
 
+/// Shared value extractor for all `bento` verbs: refuses missing values, flag-like next tokens
+/// (`--*` or `-h`, matching `flag_value.follows`), and empty strings (`""`).
 fn nextValue(args: []const []const u8, i: *usize, flag: []const u8, diag: ?*Diag) ArgError![]const u8 {
     if (i.* + 1 >= args.len) {
         if (diag) |d| d.flag = flag;
         return error.MissingFlagValue;
     }
+    const v = args[i.* + 1];
+    if (std.mem.startsWith(u8, v, "--") or std.mem.eql(u8, v, "-h")) {
+        if (diag) |d| d.flag = flag;
+        return error.MissingFlagValue;
+    }
+    if (v.len == 0) {
+        if (diag) |d| d.flag = flag;
+        return error.BadFlagValue;
+    }
     i.* += 1;
-    return args[i.*];
+    return v;
 }
 
 /// `bento fold loop --pack <dir> [--loop <dir>] [--base-model <src-dir>] [--calib <path>] [--out <path>] [--rate <n>] [--max-tokens <N>] [--pin-pass <A>]`
 fn parseFoldLoopArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
     if (diag) |d| d.subcommand = .fold_loop;
     var o = Options{ .subcommand = .fold_loop };
+    var pack_given = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
         if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) return .{ .help = true, .subcommand = .fold_loop };
-        if (!std.mem.startsWith(u8, a, "-") and o.fold_loop.pack_dir.len == 0) {
+        if (a.len == 0) {
+            if (diag) |d| d.flag = a;
+            return error.BadFlagValue;
+        }
+        if (!std.mem.startsWith(u8, a, "-")) {
+            if (pack_given) {
+                if (diag) |d| d.flag = a;
+                return error.UnknownFlag;
+            }
             o.fold_loop.pack_dir = a;
             o.qwen4_fold_loop.pack_dir = a;
+            pack_given = true;
             continue;
         }
         if (std.mem.eql(u8, a, "--pack") or std.mem.eql(u8, a, "--model")) {
+            if (pack_given) {
+                if (diag) |d| d.flag = a;
+                return error.UnknownFlag;
+            }
             const v = try nextValue(args, &i, a, diag);
             o.fold_loop.pack_dir = v;
             o.qwen4_fold_loop.pack_dir = v;
+            pack_given = true;
         } else if (std.mem.eql(u8, a, "--loop")) {
             const v = try nextValue(args, &i, a, diag);
             o.fold_loop.loop_dir = v;
@@ -634,6 +657,7 @@ fn parseFoldLoopArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
                 return error.BadFlagValue;
             }
             o.fold_loop.max_tokens = mt;
+            o.fold_loop_max_tokens_given = true;
         } else if (std.mem.eql(u8, a, "--pin-pass")) {
             const v = try nextValue(args, &i, a, diag);
             const pp = std.fmt.parseInt(u32, v, 10) catch {
@@ -659,16 +683,31 @@ fn parseFoldLoopArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
 fn parseFoldDsparkArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
     if (diag) |d| d.subcommand = .fold_dspark;
     var o = Options{ .subcommand = .fold_dspark };
+    var pack_given = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
         if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) return .{ .help = true, .subcommand = .fold_dspark };
-        if (!std.mem.startsWith(u8, a, "-") and o.fold_dspark.pack_dir.len == 0) {
+        if (a.len == 0) {
+            if (diag) |d| d.flag = a;
+            return error.BadFlagValue;
+        }
+        if (!std.mem.startsWith(u8, a, "-")) {
+            if (pack_given) {
+                if (diag) |d| d.flag = a;
+                return error.UnknownFlag;
+            }
             o.fold_dspark.pack_dir = a;
+            pack_given = true;
             continue;
         }
         if (std.mem.eql(u8, a, "--pack") or std.mem.eql(u8, a, "--model")) {
+            if (pack_given) {
+                if (diag) |d| d.flag = a;
+                return error.UnknownFlag;
+            }
             o.fold_dspark.pack_dir = try nextValue(args, &i, a, diag);
+            pack_given = true;
         } else if (std.mem.eql(u8, a, "--adapter")) {
             o.fold_dspark.adapter_dir = try nextValue(args, &i, a, diag);
         } else if (std.mem.eql(u8, a, "--loop")) {
@@ -976,12 +1015,7 @@ pub fn parseArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
             if (diag) |d| d.flag = a;
             return error.UnknownFlag;
         };
-        if (i + 1 >= args.len) {
-            if (diag) |d| d.flag = a;
-            return error.MissingFlagValue;
-        }
-        i += 1;
-        const v = args[i];
+        const v = try nextValue(args, &i, a, diag);
         const bad = switch (f) {
             .model => blk: {
                 o.model = v;
@@ -1046,6 +1080,7 @@ pub fn parseArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
             },
             .trunk => blk: {
                 o.trunk = std.meta.stringToEnum(driver.TrunkMode, v) orelse break :blk true;
+                o.trunk_given = true;
                 break :blk false;
             },
             .fisher_dir => blk: {
@@ -1196,11 +1231,22 @@ fn argMessage(err: ArgError) []const u8 {
         error.TrunkCodebookUnsupported => "the STQ trunk rounds only with codebook spec1",
         error.TrunkCodebookTableUnsupported => "the STQ trunk rounds only with table spec1-w15",
         error.Pair1WindowNot16 => "PAIR1 decodes only at window 16",
-        error.Pair1RateUnsupported => "PAIR1 has no table row at this --experts-k (valid range: 1.5..4 in 0.125 steps)",
+        error.Pair1RateUnsupported => "PAIR1 has no table row at this rate (valid range: 1.5..4 in 0.125 steps)",
         error.Pair1DrafterRateUnsupported => "PAIR1 has no table row at this --drafter-experts-k (valid range: 1.5..4 in 0.125 steps)",
         error.CalibWindowsMissing => "--calib-ids and --calib-windows go together",
         error.CalibSourceConflict => "--calib-ids and --calib are two calibration sources: give one",
     };
+}
+
+fn argMessageFor(err: ArgError, sub: Subcommand) []const u8 {
+    if (err == error.Pair1RateUnsupported) {
+        return switch (sub) {
+            .quant => "PAIR1 has no table row at this --k (valid range: 1.5..4 in 0.125 steps)",
+            .pack => "PAIR1 has no table row at this --experts-k (valid range: 1.5..4 in 0.125 steps)",
+            else => argMessage(err),
+        };
+    }
+    return argMessage(err);
 }
 
 /// Returns true when `args` only asks for help or fails argument parsing, so `bento`
@@ -1214,16 +1260,17 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
     var diag = Diag{};
     const opts = parseArgs(args, &diag) catch |err| {
         const label = subcommandLabel(diag.subcommand);
+        const msg = argMessageFor(err, diag.subcommand);
         if (diag.subcommand == .top or diag.subcommand == .fold) {
             if (label.len != 0) {
-                printOut("bento {s}: {s}\n\n{s}", .{ label, argMessage(err), usageFor(diag.subcommand) });
+                printOut("bento {s}: {s}\n\n{s}", .{ label, msg, usageFor(diag.subcommand) });
             } else {
-                printOut("bento: {s}\n\n{s}", .{ argMessage(err), USAGE });
+                printOut("bento: {s}\n\n{s}", .{ msg, USAGE });
             }
         } else if (diag.flag.len != 0) {
-            printOut("bento {s}: {s}: {s}\nRun `bento {s} --help` for usage.\n", .{ label, diag.flag, argMessage(err), label });
+            printOut("bento {s}: {s}: {s}\nRun `bento {s} --help` for usage.\n", .{ label, diag.flag, msg, label });
         } else {
-            printOut("bento {s}: {s}\nRun `bento {s} --help` for usage.\n", .{ label, argMessage(err), label });
+            printOut("bento {s}: {s}\nRun `bento {s} --help` for usage.\n", .{ label, msg, label });
         }
         std.process.exit(1);
     };
@@ -1386,7 +1433,6 @@ const DriverFlag = struct { name: []const u8, given: bool };
 /// for Qwen alone, and `--capture` is read by the Hy4-Flash, DeepSeek-V4.1 and Step-5 writers alone.
 fn unhonoredFlag(opts: Options, arch: source.Arch) ?[]const u8 {
     const own_writer = arch == .hy_v4_flash or arch == .deepseek_v41 or arch == .step5_vl;
-    const stq = opts.trunk == .stq;
     const flags = [_]DriverFlag{
         .{ .name = "--layer-cooldown", .given = opts.layer_cooldown != 0 },
         .{ .name = "--fisher-dir", .given = opts.fisher_dir.len != 0 },
@@ -1395,25 +1441,47 @@ fn unhonoredFlag(opts: Options, arch: source.Arch) ?[]const u8 {
         .{ .name = "--trunk-bits", .given = opts.trunk_bits != null },
         .{ .name = "--trunk-group", .given = opts.trunk_group != null },
         .{ .name = "--factor-precision", .given = opts.factor_precision != .f64 and arch != .deepseek_v41 },
-        .{ .name = "--trunk", .given = opts.trunk != .gptq and !(opts.trunk == .stq and opts.trunk_k_given) },
+        .{ .name = "--trunk", .given = (opts.trunk_given or opts.trunk != .gptq) and !(opts.trunk == .stq and opts.trunk_k_given) },
     };
     if (own_writer) for (flags) |f| if (f.given) return driverFlagRefusal(f.name);
     const calib_flags = [_]DriverFlag{
         .{ .name = "--calib", .given = opts.calib.len != 0 },
         .{ .name = "--calib-tokens", .given = opts.calib_tokens != (Options{}).calib_tokens },
-        .{ .name = "--calib-ids", .given = opts.calib_ids.len != 0 and !stq },
-        .{ .name = "--calib-windows", .given = opts.calib_windows.len != 0 and !stq },
+        .{ .name = "--calib-ids", .given = opts.calib_ids.len != 0 },
+        .{ .name = "--calib-windows", .given = opts.calib_windows.len != 0 },
     };
     if (arch != .qwen4_exp) for (calib_flags) |f| if (f.given) return driverFlagRefusal(f.name);
+    if (arch == .qwen4_exp and opts.trunk == .stq) {
+        const stq_unhonored = [_]DriverFlag{
+            .{ .name = "--rate-plan", .given = opts.rate_plan.len != 0 },
+            .{ .name = "--fisher-dir", .given = opts.fisher_dir.len != 0 },
+            .{ .name = "--target", .given = opts.target != null },
+            .{ .name = "--target-boundaries", .given = opts.target_boundaries.len != 0 },
+            .{ .name = "--trunk-bits", .given = opts.trunk_bits != null },
+            .{ .name = "--trunk-group", .given = opts.trunk_group != null },
+            .{ .name = "--layer-cooldown", .given = opts.layer_cooldown != 0 },
+            .{ .name = "--factor-precision", .given = opts.factor_precision != .f64 },
+            .{ .name = "--batch", .given = opts.batch != (Options{}).batch },
+            .{ .name = "--calib", .given = opts.calib.len != 0 },
+            .{ .name = "--calib-tokens", .given = opts.calib_tokens != (Options{}).calib_tokens },
+        };
+        for (stq_unhonored) |f| if (f.given) return driverFlagRefusal(f.name);
+    }
     if (opts.capture.len != 0 and !own_writer) return driverFlagRefusal("--capture");
     return null;
 }
 
 fn driverFlagRefusal(flag: []const u8) []const u8 {
-    inline for (.{ "--layer-cooldown", "--fisher-dir", "--target-boundaries", "--target", "--trunk-bits", "--trunk-group", "--factor-precision", "--trunk", "--calib", "--calib-tokens", "--calib-ids", "--calib-windows", "--capture" }) |name| {
+    inline for (.{ "--layer-cooldown", "--fisher-dir", "--target-boundaries", "--target", "--trunk-bits", "--trunk-group", "--factor-precision", "--trunk", "--calib", "--calib-tokens", "--calib-ids", "--calib-windows", "--capture", "--rate-plan", "--batch", "--base-model", "--max-tokens" }) |name| {
         if (std.mem.eql(u8, flag, name)) return "FlagUnsupported (" ++ name ++ " is not read by this source's arch writer; see docs/flags.md)";
     }
     unreachable;
+}
+
+fn foldLoopQwen4Refusal(opts: Options) ?[]const u8 {
+    if (opts.fold_loop.base_model_dir != null) return driverFlagRefusal("--base-model");
+    if (opts.fold_loop_max_tokens_given) return driverFlagRefusal("--max-tokens");
+    return null;
 }
 
 fn convertStqTrunk(allocator: std.mem.Allocator, io: std.Io, opts: Options, model_abs: []const u8, arch: source.Arch, trunk_abs: ?[]const u8) !void {
@@ -1477,6 +1545,10 @@ fn convertFoldLoop(allocator: std.mem.Allocator, io: std.Io, opts: Options) !voi
     // Auto-detect: Qwen4 packs (`qwen4_exp`/`qwen4_moe` in config.json) fold via the
     // Qwen4 encoder; everything else runs the proven DeepSeek-V4.1 fold.
     if (isQwen4Pack(io, allocator, opts.fold_loop.pack_dir)) {
+        if (foldLoopQwen4Refusal(opts)) |text| {
+            printOut("bento fold loop (qwen4): {s}\n", .{text});
+            std.process.exit(1);
+        }
         var q_opts = opts.qwen4_fold_loop;
         q_opts.version = version;
         const s = qwen4_loop_fold.run(allocator, io, q_opts, .{ .write = progress }) catch |err| {
@@ -2352,4 +2424,141 @@ test "convert cli: fold dspark parses pack, adapter, loop, base-model, grams, ou
     try t.expectError(error.UnknownFlag, parseArgs(&.{ "fold", "dspark", "/tmp/pack", "--adapter", "/tmp/ad", "--bogus" }, null));
     try t.expectError(error.UnknownFlag, parseArgs(&.{ "fold", "dspark", "/tmp/pack", "extra", "--adapter", "/tmp/ad" }, null));
     try t.expectError(error.MissingFlagValue, parseArgs(&.{ "fold", "dspark", "/tmp/pack", "--adapter" }, null));
+}
+
+test "convert cli: empty string flag values are refused across all verbs" {
+    const t = std.testing;
+    // Pack optional path flags: empty string must be refused as BadFlagValue (not silently treated as unset).
+    const pack_base = [_][]const u8{ "pack", "--model", "m", "--out", "o" };
+    for ([_][]const u8{ "--calib", "--rate-plan", "--trunk-from", "--capture", "--fisher-dir", "--target-boundaries" }) |flag| {
+        var diag = Diag{};
+        try t.expectError(error.BadFlagValue, parseArgs(&(pack_base ++ [_][]const u8{ flag, "" }), &diag));
+        try t.expectEqualStrings(flag, diag.flag);
+    }
+    try t.expectError(error.BadFlagValue, parseArgs(&(pack_base ++ [_][]const u8{ "--calib-ids", "", "--calib-windows", "" }), null));
+    try t.expectError(error.BadFlagValue, parseArgs(&(pack_base ++ [_][]const u8{ "--target", "none", "--target-boundaries", "" }), null));
+
+    // Quant optional path/glob flags: empty string must be refused.
+    const quant_base = [_][]const u8{ "quant", "--in", "a", "--out", "b" };
+    for ([_][]const u8{ "--hessians", "--recipe", "--include", "--exclude" }) |flag| {
+        var diag = Diag{};
+        try t.expectError(error.BadFlagValue, parseArgs(&(quant_base ++ [_][]const u8{ flag, "" }), &diag));
+        try t.expectEqualStrings(flag, diag.flag);
+    }
+
+    // Dequant / verify / vision empty values must be refused as BadFlagValue.
+    try t.expectError(error.BadFlagValue, parseArgs(&.{ "dequant", "--in", "", "--out", "b" }, null));
+    try t.expectError(error.BadFlagValue, parseArgs(&.{ "verify", "--in", "a", "--stq", "" }, null));
+    try t.expectError(error.BadFlagValue, parseArgs(&.{ "vision", "--pack", "", "--out", "o" }, null));
+
+    // Fold loop / fold dspark optional path flags: empty string must be refused at parse time.
+    for ([_][]const u8{ "--loop", "--base-model", "--calib", "--out" }) |flag| {
+        var diag = Diag{};
+        try t.expectError(error.BadFlagValue, parseArgs(&.{ "fold", "loop", "--pack", "/tmp/p", flag, "" }, &diag));
+        try t.expectEqualStrings(flag, diag.flag);
+    }
+    for ([_][]const u8{ "--loop", "--base-model", "--grams", "--out" }) |flag| {
+        var diag = Diag{};
+        try t.expectError(error.BadFlagValue, parseArgs(&.{ "fold", "dspark", "--pack", "/tmp/p", "--adapter", "/tmp/a", flag, "" }, &diag));
+        try t.expectEqualStrings(flag, diag.flag);
+    }
+}
+
+test "convert cli: missing flag value followed by another flag returns MissingFlagValue across all verbs" {
+    const t = std.testing;
+    var diag = Diag{};
+    try t.expectError(error.MissingFlagValue, parseArgs(&.{ "pack", "--model", "m", "--out", "--resume" }, &diag));
+    try t.expectEqualStrings("--out", diag.flag);
+
+    diag = .{};
+    try t.expectError(error.MissingFlagValue, parseArgs(&.{ "pack", "--out", "o", "--model", "--help" }, &diag));
+    try t.expectEqualStrings("--model", diag.flag);
+    try t.expect(skipsMetalBoot(&.{ "pack", "--out", "o", "--model", "--help" }));
+
+    diag = .{};
+    try t.expectError(error.MissingFlagValue, parseArgs(&.{ "quant", "--in", "a.st", "--out", "--no-transpose" }, &diag));
+    try t.expectEqualStrings("--out", diag.flag);
+
+    diag = .{};
+    try t.expectError(error.MissingFlagValue, parseArgs(&.{ "dequant", "--in", "--out", "b.st" }, &diag));
+    try t.expectEqualStrings("--in", diag.flag);
+
+    diag = .{};
+    try t.expectError(error.MissingFlagValue, parseArgs(&.{ "verify", "--in", "--stq", "b.st" }, &diag));
+    try t.expectEqualStrings("--in", diag.flag);
+
+    diag = .{};
+    try t.expectError(error.MissingFlagValue, parseArgs(&.{ "vision", "--pack", "--out", "o" }, &diag));
+    try t.expectEqualStrings("--pack", diag.flag);
+
+    diag = .{};
+    try t.expectError(error.MissingFlagValue, parseArgs(&.{ "fold", "loop", "--pack", "/tmp/p", "--out", "--rate", "80" }, &diag));
+    try t.expectEqualStrings("--out", diag.flag);
+
+    diag = .{};
+    try t.expectError(error.MissingFlagValue, parseArgs(&.{ "fold", "dspark", "--pack", "/tmp/p", "--adapter", "--out", "/tmp/fd.st" }, &diag));
+    try t.expectEqualStrings("--adapter", diag.flag);
+}
+
+test "convert cli: unhonoredFlag refuses calib-ids/windows on own-writer archs, explicit --trunk gptq, driver flags on qwen4 --trunk stq, and dsv41-only fold loop flags on qwen4" {
+    const t = std.testing;
+    // 1. `--trunk stq --trunk-k 6 --calib-ids ... --calib-windows ...` must be refused on deepseek_v41, hy_v4_flash, step5_vl.
+    const stq_calib = try expectParse(&.{
+        "pack", "--model", "m", "--out", "o", "--capture", "cap",
+        "--trunk", "stq", "--trunk-k", "6",
+        "--calib-ids", "ids.u32", "--calib-windows", "win.json",
+    });
+    for ([_]source.Arch{ .deepseek_v41, .hy_v4_flash, .step5_vl }) |arch| {
+        const why = archRefusal(stq_calib, arch) orelse return error.TestUnexpectedResult;
+        try t.expect(std.mem.startsWith(u8, why, "FlagUnsupported"));
+    }
+
+    // 2. Explicit `--trunk gptq` must be refused on own-writer archs (they always write STQ trunks, never GPTQ affine).
+    const explicit_gptq = try expectParse(&.{ "pack", "--model", "m", "--out", "o", "--capture", "cap", "--trunk", "gptq" });
+    for ([_]source.Arch{ .deepseek_v41, .hy_v4_flash, .step5_vl }) |arch| {
+        const why = archRefusal(explicit_gptq, arch) orelse return error.TestUnexpectedResult;
+        try t.expect(std.mem.startsWith(u8, why, "FlagUnsupported"));
+    }
+
+    // 3. On qwen4_exp `--trunk stq`, flags that `convertStqTrunk` never passes to `trunk_stq.run` must be refused.
+    const qwen_stq_ignored = try expectParse(&.{
+        "pack", "--model", "m", "--out", "o", "--trunk", "stq", "--trunk-from", "base",
+        "--calib-ids", "ids.u32", "--calib-windows", "win.json", "--rate-plan", "p.json",
+    });
+    const why_qwen = archRefusal(qwen_stq_ignored, .qwen4_exp) orelse return error.TestUnexpectedResult;
+    try t.expect(std.mem.startsWith(u8, why_qwen, "FlagUnsupported"));
+
+    // 4. `fold loop` targeting Qwen4 refuses `--base-model` and `--max-tokens`.
+    const fl_base = try expectParse(&.{ "fold", "loop", "--pack", "/tmp/p", "--base-model", "/tmp/src" });
+    try t.expect(std.mem.startsWith(u8, foldLoopQwen4Refusal(fl_base) orelse return error.TestUnexpectedResult, "FlagUnsupported"));
+    const fl_toks = try expectParse(&.{ "fold", "loop", "--pack", "/tmp/p", "--max-tokens", "1024" });
+    try t.expect(std.mem.startsWith(u8, foldLoopQwen4Refusal(fl_toks) orelse return error.TestUnexpectedResult, "FlagUnsupported"));
+    const fl_ok = try expectParse(&.{ "fold", "loop", "--pack", "/tmp/p" });
+    try t.expect(foldLoopQwen4Refusal(fl_ok) == null);
+}
+
+test "convert cli: fold loop and fold dspark refuse empty positionals and conflicting positional plus --pack" {
+    const t = std.testing;
+    // Empty positional args must not be silently swallowed before a real path.
+    try t.expectError(error.BadFlagValue, parseArgs(&.{ "fold", "loop", "", "/tmp/pack" }, null));
+    try t.expectError(error.BadFlagValue, parseArgs(&.{ "fold", "loop", "--pack", "", "/tmp/pack" }, null));
+    try t.expectError(error.BadFlagValue, parseArgs(&.{ "fold", "dspark", "", "/tmp/pack", "--adapter", "/tmp/ad" }, null));
+    try t.expectError(error.BadFlagValue, parseArgs(&.{ "fold", "dspark", "--pack", "", "/tmp/pack", "--adapter", "/tmp/ad" }, null));
+
+    // Passing both a positional pack and --pack/--model must be refused symmetrically (in either order).
+    try t.expectError(error.UnknownFlag, parseArgs(&.{ "fold", "loop", "/tmp/a", "--pack", "/tmp/b" }, null));
+    try t.expectError(error.UnknownFlag, parseArgs(&.{ "fold", "loop", "--pack", "/tmp/b", "/tmp/a" }, null));
+    try t.expectError(error.UnknownFlag, parseArgs(&.{ "fold", "dspark", "/tmp/a", "--pack", "/tmp/b", "--adapter", "/tmp/ad" }, null));
+    try t.expectError(error.UnknownFlag, parseArgs(&.{ "fold", "dspark", "--pack", "/tmp/b", "/tmp/a", "--adapter", "/tmp/ad" }, null));
+}
+
+test "convert cli: bento quant Pair1RateUnsupported error names --k rather than pack-only --experts-k" {
+    const t = std.testing;
+    try t.expectError(error.UnknownFlag, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--experts-k", "2" }, null));
+    var diag = Diag{};
+    try t.expectError(error.Pair1RateUnsupported, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--codebook", "pair1", "--k", "5" }, &diag));
+    try t.expect(std.mem.indexOf(u8, argMessage(error.Pair1RateUnsupported), "--experts-k") == null);
+    try t.expect(std.mem.indexOf(u8, argMessageFor(error.Pair1RateUnsupported, .quant), "--k") != null);
+    try t.expect(std.mem.indexOf(u8, argMessageFor(error.Pair1RateUnsupported, .quant), "--experts-k") == null);
+    try t.expect(std.mem.indexOf(u8, argMessageFor(error.Pair1RateUnsupported, .pack), "--experts-k") != null);
 }

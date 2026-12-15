@@ -324,9 +324,14 @@ fn bf16FromF32(v: f32) u16 {
 }
 
 /// Runs the fold and writes `<out>` (default `<loop_dir>/folded_trunk.safetensors`) atomically.
-pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summary {
-    if (!encode.validPinPass(opts.pin_pass)) return error.PinPassUnsupported;
-    if (!encode.runnableRate(opts.rate) or !encode.searchable(drv.trunk_dec, opts.rate)) return error.FoldRateUnsupported;
+pub fn run(a: std.mem.Allocator, io: std.Io, raw_opts: Options, sink: ?Sink) !Summary {
+    if (!encode.validPinPass(raw_opts.pin_pass)) return error.PinPassUnsupported;
+    if (!encode.runnableRate(raw_opts.rate) or !encode.searchable(drv.trunk_dec, raw_opts.rate)) return error.FoldRateUnsupported;
+
+    const pack_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, raw_opts.pack_dir, a);
+    defer a.free(pack_abs);
+    var opts = raw_opts;
+    opts.pack_dir = pack_abs;
 
     var mcfg = try host.model_parse.parseConfig(io, a, opts.pack_dir);
     defer mcfg.deinit(a);
@@ -535,4 +540,20 @@ test "qwen4_loop_fold: bf16FromF32 round-to-nearest matches exact words" {
     try testing.expectEqual(@as(u16, 0xBF80), bf16FromF32(-1.0));
     try testing.expectEqual(@as(f32, 0.0625), qwen4_loop.bf16ToF32(bf16FromF32(0.0625)));
     try testing.expectEqual(@as(f32, -1.0), qwen4_loop.bf16ToF32(bf16FromF32(-1.0)));
+}
+
+test "qwen4_loop_fold: relative pack_dir is canonicalized before parseConfig" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"llama\"}" });
+    const cwd_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(cwd_abs);
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(tmp_abs);
+    try testing.expect(std.mem.startsWith(u8, tmp_abs, cwd_abs) and tmp_abs.len > cwd_abs.len and tmp_abs[cwd_abs.len] == '/');
+    const rel = tmp_abs[cwd_abs.len + 1 ..];
+    try testing.expect(!std.fs.path.isAbsolute(rel));
+    // Reaches parseConfig and refuses non-qwen4 model_type instead of tripping isAbsolute / InvalidPackModelPath.
+    try testing.expectError(error.ArchitectureNotConvertible, run(testing.allocator, io, .{ .pack_dir = rel }, null));
 }

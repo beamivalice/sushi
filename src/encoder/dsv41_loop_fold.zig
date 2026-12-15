@@ -556,9 +556,14 @@ fn normalizeGramF64ToF32(a: std.mem.Allocator, acc: []const f64, rows: u64, min_
 }
 
 /// Runs the full calibrated LDLQ fold pipeline and writes `<out_path>` (default `<loop_dir>/folded_trunk.safetensors`).
-pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summary {
-    if (!encode.validPinPass(opts.pin_pass)) return error.PinPassUnsupported;
-    if (!encode.runnableRate(opts.rate) or !encode.searchable(dsv41.trunk_dec, opts.rate)) return error.FoldRateUnsupported;
+pub fn run(a: std.mem.Allocator, io: std.Io, raw_opts: Options, sink: ?Sink) !Summary {
+    if (!encode.validPinPass(raw_opts.pin_pass)) return error.PinPassUnsupported;
+    if (!encode.runnableRate(raw_opts.rate) or !encode.searchable(dsv41.trunk_dec, raw_opts.rate)) return error.FoldRateUnsupported;
+
+    const pack_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, raw_opts.pack_dir, a);
+    defer a.free(pack_abs);
+    var opts = raw_opts;
+    opts.pack_dir = pack_abs;
 
     const loop_dir = if (opts.loop_dir) |d|
         try a.dupe(u8, d)
