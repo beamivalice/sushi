@@ -46,6 +46,8 @@ pub fn winSuffix(win: exl3.Window) [:0]const u8 {
         .w13 => "_w13",
         .w14 => "_w14",
         .w15 => "_w15",
+        .w18 => "_w18",
+        .w16_18 => "_w1618",
     };
 }
 
@@ -79,6 +81,12 @@ pub fn codebookHelpers(comptime cb: exl3.Codebook, comptime win: exl3.Window) [:
     return decodeHelpers(cb, win, foldScale(cb));
 }
 
+pub const WINDOW_MACROS =
+    \\#define EXL3_WIN_MASK_N(N) (EXL3_WIN_MASK == 0x40000u ? ((N) >= 44u ? 0x3ffffu : 0xffffu) : EXL3_WIN_MASK)
+    \\#define EXL3_WIDTH_N(N) (EXL3_WIN_MASK_N(N) > 0xffffu ? 18u : 16u)
+    \\
+;
+
 pub const HELPERS_TAIL: [:0]const u8 =
     \\// Eight weights span N/2 whole bits, so weight j of an eight-weight group
     \\// ends exl3_end(N, j) bits past the group's first bit.
@@ -98,6 +106,11 @@ pub const HELPERS_TAIL: [:0]const u8 =
     \\// W's lowest set bit, so a longer first codeword takes the third word.
     \\static inline constexpr uint exl3_lane_sh(uint N, uint j) { return N / 2u - exl3_end(N, j); }
     \\// The first codeword a codebook decodes: a pair codec that reads only odd weights skips weight 0's.
+    \\#ifndef EXL3_WIN_MASK
+    \\#define EXL3_WIN_MASK 0xffffu
+    \\#endif
+    \\
+++ WINDOW_MACROS ++
     \\#ifndef EXL3_LANE_FIRST
     \\#define EXL3_LANE_FIRST 0u
     \\#endif
@@ -132,7 +145,7 @@ pub const HELPERS_TAIL: [:0]const u8 =
     \\    return uint((((ulong)words[prev] << 32u) | (ulong)words[last]) >> s);
     \\  }
     \\};
-    \\// PAIR1 medium (42 < N <= 108, EXL3_LANE_FIRST == 1u): uint2 keeps sh <= 16u as 32-bit shifts and sh > 16u as 32-bit funnels.
+    \\// PAIR1 uses a funnel when the shifted window crosses bit 32.
     \\template<> struct exl3_lane_type<false, false, 2u> {
     \\  using type = uint2;
     \\  __attribute__((always_inline)) static inline type read(const device uint *words, uint end, uint W, bool) {
@@ -189,18 +202,19 @@ pub const HELPERS_TAIL: [:0]const u8 =
     \\};
     \\static inline constexpr uint exl3_pair_kind(uint N) {
     \\  return (EXL3_LANE_FIRST == 1u && exl3_lane_sh(N, 0u) + 16u <= 64u)
-    \\    ? (exl3_lane_sh(N, 1u) + 16u <= 32u ? 1u : 2u)
+    \\    ? (exl3_lane_sh(N, 1u) + EXL3_WIDTH_N(N) <= 32u ? 1u : 2u)
     \\    : (exl3_lane_sh(N, 0u) + 16u <= 32u ? 1u : 0u);
     \\}
     \\template<uint N> using exl3_lane_bits = typename exl3_lane_type<(exl3_lane_sh(N, 0u) + 16u > 64u), false, exl3_pair_kind(N)>::type;
-    \\__attribute__((always_inline)) static inline uint exl3_lane_word(uint bits, uint sh) { return bits >> sh; }
-    \\__attribute__((always_inline)) static inline uint exl3_lane_word(uint2 bits, uint sh) {
-    \\  return sh <= 16u ? (bits.x >> sh) : (sh < 32u ? uint(as_type<ulong>(bits) >> sh) : (bits.y >> (sh - 32u)));
+    \\__attribute__((always_inline)) static inline uint exl3_lane_word_impl(uint N, uint bits, uint sh) { return bits >> sh; }
+    \\__attribute__((always_inline)) static inline uint exl3_lane_word_impl(uint N, uint2 bits, uint sh) {
+    \\  return sh <= 32u - EXL3_WIDTH_N(N) ? (bits.x >> sh) : (sh < 32u ? uint(as_type<ulong>(bits) >> sh) : (bits.y >> (sh - 32u)));
     \\}
-    \\__attribute__((always_inline)) static inline uint exl3_lane_word(ulong bits, uint sh) { return uint(bits >> sh); }
-    \\__attribute__((always_inline)) static inline uint exl3_lane_word(uint3 bits, uint sh) {
+    \\__attribute__((always_inline)) static inline uint exl3_lane_word_impl(uint N, ulong bits, uint sh) { return uint(bits >> sh); }
+    \\__attribute__((always_inline)) static inline uint exl3_lane_word_impl(uint N, uint3 bits, uint sh) {
     \\  return sh <= 48u ? uint(as_type<ulong>(uint2(bits.x, bits.y)) >> sh) : uint(as_type<ulong>(uint2(bits.y, bits.z)) >> (sh - 32u));
     \\}
+    \\#define exl3_lane_word(bits, sh) exl3_lane_word_impl(N, bits, sh)
     \\template<uint N>
     \\__attribute__((always_inline)) static inline exl3_lane_bits<N> exl3_lane(const device uint *words, uint lane) {
     \\  constexpr uint W = N / 2u;
@@ -208,26 +222,26 @@ pub const HELPERS_TAIL: [:0]const u8 =
     \\  constexpr bool wide = exl3_lane_sh(N, 0u) + 16u > 64u;
     \\  constexpr uint pk = exl3_pair_kind(N);
     \\  constexpr bool full = wide
-    \\    ? (exl3_lane_sh(N, EXL3_LANE_FIRST) + 16u > 64u + (low < 32u ? low : 32u))
-    \\    : (exl3_lane_sh(N, EXL3_LANE_FIRST) + 16u > 32u + (low < 32u ? low : 32u));
+    \\    ? (exl3_lane_sh(N, EXL3_LANE_FIRST) + EXL3_WIDTH_N(N) > 64u + (low < 32u ? low : 32u))
+    \\    : (exl3_lane_sh(N, EXL3_LANE_FIRST) + EXL3_WIDTH_N(N) > 32u + (low < 32u ? low : 32u));
     \\  const uint end = W * lane + W;
     \\  // Whenever a PAIR1 lane needs a third word and W < 32, the W bits under its 32-bit window are
     \\  // the high W bits of the preceding lane's window, so a shuffle stands in for the third load and
-    \\  // second funnel (n = 46, 50, 52, 54, 56, 58, 60, 62). Every caller runs the simdgroup in step.
-    \\  if constexpr (EXL3_LANE_FIRST == 1u && full && W < 32u && exl3_lane_sh(N, 1u) + 16u <= W + 32u) {
+    \\  // second funnel. Every caller runs the simdgroup in step.
+    \\  if constexpr (EXL3_LANE_FIRST == 1u && full && W < 32u && exl3_lane_sh(N, 1u) + EXL3_WIDTH_N(N) <= W + 32u) {
     \\    const uint low_bits = uint(exl3_window(words, end, W, false));
     \\    const uint prior = simd_shuffle_rotate_up(low_bits, 1u);
     \\    return uint2(low_bits, prior >> (32u - W));
     \\  }
     \\  return exl3_lane_type<wide, full, pk>::read(words, end, W, full);
     \\}
-    \\// Weight t's 16-bit codeword is the window ending at floor((t+1)*K), with
+    \\// Weight t's codeword is the window ending at floor((t+1)*K), with
     \\// K = N/16; the pair (t0, t0+1) shares one 32-bit funnel read.
     \\struct exl3_win { uint i0; uint i1; uint sh; uint fresh; };
     \\__attribute__((always_inline)) static inline exl3_win exl3_pair_window(uint t0, uint N) {
     \\  const uint e0 = ((t0 + 1u) * N) >> 4u;
     \\  const uint e1 = ((t0 + 2u) * N) >> 4u;
-    \\  const uint b0 = e0 + 16u * N - 16u;
+    \\  const uint b0 = e0 + 16u * N - EXL3_WIDTH_N(N);
     \\  const uint b2 = e1 + 16u * N;
     \\  const uint j0 = b0 >> 5u;
     \\  const uint j1 = (b2 - 1u) >> 5u;
@@ -342,12 +356,12 @@ fn pair1Helpers(comptime win: exl3.Window, comptime fold: u32) [:0]const u8 {
             if (p.scale != PAIR1_SCALE) @compileError("a PAIR1 row scales by 4096");
             rows = rows ++ std.fmt.comptimePrint("    case {d}u: return {{0x{X}u, {d}u, 0x{X}u, 0x{X}u}};\n", .{ n, p.mult, p.rot, p.mask0, p.mask1 });
         }
-        return "#define EXL3_LANE_FIRST 1u\nstruct exl3_pair_row { uint mult; uint rot; uint mask0; uint mask1; };\n" ++
+        return (if (win == .w16_18) "#define EXL3_WIN_MASK 0x40000u\n" else if (win == .w18) "#define EXL3_WIN_MASK 0x3ffffu\n" else "") ++ "#define EXL3_LANE_FIRST 1u\nstruct exl3_pair_row { uint mult; uint rot; uint mask0; uint mask1; };\n" ++
             "static inline constexpr exl3_pair_row exl3_pair_row_at(uint n) {\n  switch (n) {\n" ++ rows ++
             "  }\n  return {0u, 0u, 0u, 0u};\n}\n" ++
             "template<uint N> static inline half2 exl3_unscaled_n(uint2 cw) {\n" ++
             "  constexpr exl3_pair_row r = exl3_pair_row_at(N);\n" ++
-            "  static_assert(r.mult != 0u, \"PAIR1 has no pair row at this rate\");\n" ++ windowMask(win) ++
+            "  static_assert(r.mult != 0u, \"PAIR1 has no pair row at this rate\");\n" ++ (if (win == .w16_18) "  cw &= uint2(N >= 44u ? 0x3ffffu : 0xffffu);\n" else windowMask(win)) ++
             "  const uint p = cw.y * r.mult;\n" ++
             "  const half4 h = as_type<half4>(uint2(p & r.mask0, rotate(p, r.rot) & r.mask1));\n" ++
             "  return h.xz + h.yw;\n}\n" ++
@@ -385,7 +399,7 @@ fn decodePrefixTable(comptime unfolded: bool) [N_CB][N_WIN][:0]const u8 {
         var table: [N_CB][N_WIN][:0]const u8 = undefined;
         for (std.enums.values(exl3.Codebook)) |cb| {
             for (std.enums.values(exl3.Window)) |win| {
-                table[cbIndex(cb)][win.index()] = decodePrefix(cb, win, if (unfolded) 1 else foldScale(cb));
+                table[cbIndex(cb)][win.index()] = decodePrefix(cb, if (win == .w16_18 and cb != .pair1) .w16 else win, if (unfolded) 1 else foldScale(cb));
             }
         }
         return table;
@@ -709,7 +723,7 @@ fn weightReaderBatchAt(
                 \\    const device uint *words = (const device uint *)trellis + tile * (N / 2u);
                 \\    const auto bits = exl3_lane<N>(words, lane);
                 \\    for (uint j = 0u; j < 8u; j += 2u) {
-                \\      const uint2 cw = uint2(exl3_lane_word(bits, exl3_lane_sh(N, j)), exl3_lane_word(bits, exl3_lane_sh(N, j + 1u))) & uint2(0xffffu);
+                \\      const uint2 cw = uint2(exl3_lane_word(bits, exl3_lane_sh(N, j)), exl3_lane_word(bits, exl3_lane_sh(N, j + 1u))) & uint2(EXL3_WIN_MASK_N(N));
                 \\      const half2 h = exl3_pairh(cw);
                 \\      dst[j] = as_type<ushort>(h.x);
                 \\      dst[j + 1u] = as_type<ushort>(h.y);
@@ -785,11 +799,11 @@ fn weightReaderBatchAt(
                     const weight = if (sp.reader == .nax) 2 * tau + offset else lane * 8 + j;
                     const code = codes[weight];
                     const want = if (raw) code else if (cb == .pair1)
-                        exl3.decodePair(codes[weight | 1] & win.mask(), exl3.pair1Pair(.{ .n = sp.n }).?)[weight & 1]
+                        exl3.decodePair(codes[weight | 1] & win.scalarMask(), exl3.pair1Pair(.{ .n = sp.n }).?)[weight & 1]
                     else if (dec.hashMask(.{ .n = sp.n })) |hm|
-                        exl3.decodeHashMask(code & win.mask(), hm)
+                        exl3.decodeHashMask(code & win.scalarMask(), hm)
                     else
-                        exl3.decodeCodeword(code & win.mask(), cb);
+                        exl3.decodeCodeword(code & win.scalarMask(), cb);
                     try t.expectEqual(want, got[base_off + tile * 256 + lane * 8 + j]);
                 }
             }
@@ -870,7 +884,7 @@ fn weightReaderMulti(comptime tag: [:0]const u8, comptime specs: []const MultiRe
                 \\    const device uint *words = (const device uint *)trellis + tile * (N / 2u);
                 \\    const auto bits = exl3_lane<N>(words, lane);
                 \\    for (uint j = 0u; j < 8u; j += 2u) {
-                \\      const uint2 cw = uint2(exl3_lane_word(bits, exl3_lane_sh(N, j)), exl3_lane_word(bits, exl3_lane_sh(N, j + 1u))) & uint2(0xffffu);
+                \\      const uint2 cw = uint2(exl3_lane_word(bits, exl3_lane_sh(N, j)), exl3_lane_word(bits, exl3_lane_sh(N, j + 1u))) & uint2(EXL3_WIN_MASK_N(N));
                 \\      const half2 h = exl3_pairh(cw);
                 \\      dst[j] = as_type<ushort>(h.x);
                 \\      dst[j + 1u] = as_type<ushort>(h.y);
@@ -959,7 +973,7 @@ fn weightReaderMulti(comptime tag: [:0]const u8, comptime specs: []const MultiRe
                 for ([_]usize{ 0, 1, 8, 9, 4, 5, 12, 13 }, 0..) |offset, j| {
                     const weight = if (sp.reader == .nax) 2 * tau + offset else lane * 8 + j;
                     const code = codes[weight];
-                    const want = if (sp.raw) code else exl3.decodeCodeword(code & sp.win.mask(), sp.cb);
+                    const want = if (sp.raw) code else exl3.decodeCodeword(code & sp.win.scalarMask(), sp.cb);
                     try t.expectEqual(want, got[base_off + tile * 256 + lane * 8 + j]);
                 }
             }
@@ -1062,8 +1076,8 @@ test "exl3 MCG, spec1 and std1 decode every codeword, masked and unmasked, throu
             try mlx.check(mlx.mlx_vector_array_get(&result, outputs, o));
             const got = mlx.mlx_array_data_uint32(result) orelse return error.U32Unreadable;
             for (codes, 0..) |cw, i| {
-                const lo = hostWeight(@as(u16, @intCast(cw)) & win.mask(), dec);
-                const hi = hostWeight(@as(u16, @intCast(65535 - cw)) & win.mask(), dec);
+                const lo = hostWeight(@as(u16, @intCast(cw)) & win.scalarMask(), dec);
+                const hi = hostWeight(@as(u16, @intCast(65535 - cw)) & win.scalarMask(), dec);
                 const want = if (o < 2)
                     @as(u32, lo) | (@as(u32, hi) << 16)
                 else

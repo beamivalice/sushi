@@ -524,14 +524,13 @@ pub const Trunk = struct {
         if (banks == 0) return 0;
         const dec = self.stq.dec();
         var k_buf: [16]u8 = undefined;
-        var w_buf: [4]u8 = undefined;
         var meta = std.ArrayList([2][]const u8).empty;
         defer meta.deinit(self.allocator);
         try meta.appendSlice(self.allocator, &.{
             .{ "format", "stq" },
             .{ "k", widest.kText(&k_buf) },
             .{ "codebook", @tagName(dec.codebook) },
-            .{ "window", try std.fmt.bufPrint(&w_buf, "{d}", .{dec.window.bits()}) },
+            .{ "window", dec.window.text() },
             .{ "codebook_table", codebook_tables.tables[dec.table.?].name },
         });
         try meta.appendSlice(self.allocator, provenance);

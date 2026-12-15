@@ -593,7 +593,7 @@ pub fn putQuantObject(
     try o.put(ar, "format", .{ .string = spec.format });
     try o.put(ar, "k", .{ .number_string = spec.k_text });
     try o.put(ar, "codebook", .{ .string = spec.codebook });
-    try o.put(ar, "window", .{ .integer = spec.window });
+    try o.put(ar, "window", spec.window.jsonValue());
     try o.put(ar, "codebook_table", .{ .string = spec.table.? });
     try o.put(ar, "codebook_digest", .{ .string = spec.digest.? });
     for (extra) |kv| try o.put(ar, kv[0], .{ .string = kv[1] });
@@ -619,7 +619,7 @@ pub fn hashCommonRevisionPrefix(
     h.update(std.mem.asBytes(&seed));
     h.update(@tagName(codes));
     h.update(@tagName(expert_dec.codebook));
-    const win_bits = expert_dec.window.bits();
+    const win_bits: u8 = if (expert_dec.window == .w16_18) 0 else expert_dec.window.bits();
     h.update(std.mem.asBytes(&win_bits));
     if (expert_dec.table) |tab| {
         h.update(&.{ 1, tab });

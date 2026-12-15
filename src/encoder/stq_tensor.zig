@@ -153,15 +153,15 @@ pub fn resolveDecodeSpec(rate: format.Rate, cb: format.Codebook, table_name: []c
     }
     var win: format.Window = window_opt orelse .w16;
     if (cb == .pair1) {
-        if (window_opt) |w| if (w != .w16) return error.Pair1WindowNot16;
-        win = .w16;
+        if (window_opt) |w| if (w != .w16 and w != .w18 and w != .w16_18) return error.Pair1WindowNot16;
+        if (win == .w18 and rate.n < 44) return error.Pair1RateUnsupported;
         if (format.pair1Pair(rate) == null) return error.Pair1RateUnsupported;
         if (table == null) table = codebook_tables.lookup("pair1-w16-v1");
     } else {
         if (window_opt == null) win = if (table) |tb| tb.window else .w16;
         if (table == null) table = codebook_tables.lookup(if (win == .w16) "spec1-w16" else "spec1-w15");
     }
-    if (win.bits() < 12 or win.bits() > 16) return error.WindowUnsupported;
+    if (cb != .pair1 and (win == .w16_18 or win.bits() < 12 or win.bits() > 16)) return error.WindowUnsupported;
     if (table) |tb| {
         if (tb.codebook != cb) return error.CodebookTableMismatch;
         if (!tb.admits(win)) return error.WindowUnsupported;
@@ -255,8 +255,12 @@ pub fn parseRecipeJson(allocator: std.mem.Allocator, text: []const u8) !Recipe {
             r.table_name = tv.string;
         }
         if (obj.get("window")) |wv| {
-            if (wv != .integer or wv.integer < 12 or wv.integer > 16) return error.BadStqRecipe;
-            r.window = format.Window.fromBits(wv.integer) orelse return error.BadStqRecipe;
+            if (wv == .string and std.mem.eql(u8, wv.string, "16+18")) {
+                r.window = .w16_18;
+            } else {
+                if (wv != .integer or wv.integer < 12 or wv.integer > 18) return error.BadStqRecipe;
+                r.window = format.Window.fromBits(wv.integer) orelse return error.BadStqRecipe;
+            }
         }
         if (r.skip) {
             if (r.rate != null or r.codebook != null or r.table_name.len > 0 or r.window != null) {
@@ -277,7 +281,7 @@ pub fn resolveRuleSpec(rule: Rule, base_rate: format.Rate, base_dec: format.Deco
     const rate = rule.rate orelse base_rate;
     const cb = rule.codebook orelse base_dec.codebook;
     const same_cb = rule.codebook == null or rule.codebook.? == base_dec.codebook;
-    const win_opt: ?format.Window = rule.window orelse if (same_cb and rule.table_name.len == 0) base_dec.window else null;
+    const win_opt: ?format.Window = rule.window orelse if (same_cb and (rule.table_name.len == 0 or cb == .pair1)) base_dec.window else null;
     const base_table: []const u8 = if (base_dec.table) |tid|
         (codebook_tables.tableAt(tid, base_dec.codebook) orelse return error.CodebookTableMismatch).name
     else
@@ -534,7 +538,7 @@ const StqTensorMeta = struct {
 
     fn decodeSpec(self: *const StqTensorMeta) !format.Decode {
         if (self.codebook != .spec1 and self.codebook != .pair1) return error.CodebookUnsupported;
-        if (self.codebook == .pair1 and self.window != .w16) return error.Pair1WindowNot16;
+        if (self.codebook == .pair1 and self.window != .w16 and !(self.window == .w18 and self.n >= 44)) return error.Pair1WindowNot16;
         const rate: format.Rate = .{ .n = self.n };
         const tid: ?u8 = if (self.table_name.len > 0) blk: {
             const tb = codebook_tables.lookup(self.table_name) orelse return error.Exl3CodebookTableUnknown;
@@ -1302,7 +1306,7 @@ fn quantizeOneFile(
         try stq_meta.print(allocator, "],\"padded_in\":{d},\"padded_out\":{d},\"n\":{d},\"codebook\":\"{s}\"", .{ pad_in, pad_out, n, @tagName(spec.dec.codebook) });
         if (table_name.len > 0) try stq_meta.print(allocator, ",\"table\":\"{s}\"", .{table_name});
         try stq_meta.print(allocator, ",\"window\":{d},\"tile_order\":\"{s}\",\"transposed\":{s}}}", .{
-            spec.dec.window.bits(),
+            spec.dec.window.effectiveForRate(spec.rate).bits(),
             if (pm) "pair_major" else "pack",
             if (opts.transpose) "true" else "false",
         });
@@ -1335,7 +1339,6 @@ fn quantizeOneFile(
     try stq_meta.append(allocator, '}');
 
     var k_buf: [16]u8 = undefined;
-    var win_buf: [8]u8 = undefined;
     const k_str = widest_rate.kText(&k_buf);
     const shard_table: ?*const codebook_tables.Table = if (shard_dec.table) |tid|
         (codebook_tables.tableAt(tid, shard_dec.codebook) orelse return error.CodebookTableMismatch)
@@ -1343,7 +1346,7 @@ fn quantizeOneFile(
         null;
     const shard_table_name: []const u8 = if (shard_table) |tb| tb.name else "";
     const shard_table_digest: []const u8 = if (shard_table) |tb| tb.digest else "";
-    const win_str = try std.fmt.bufPrint(&win_buf, "{d}", .{shard_dec.window.bits()});
+    const win_str = shard_dec.window.text();
 
     var meta_pairs = std.ArrayList([2][]const u8).empty;
     defer meta_pairs.deinit(allocator);
@@ -2701,4 +2704,16 @@ test "stq_tensor: dequant/verify refuses pair1 with window != 16 even without ta
             .out_path = out_path,
         }, null, null));
     }
+}
+
+test "pair1 window rules preserve mixed policy with explicit table" {
+    const t = std.testing;
+    var recipe = try parseRecipeJson(t.allocator,
+        \\{"rules":[{"match":"gate","k":1.75,"codebook":"pair1","window":"16+18"},{"match":"down","k":3,"codebook_table":"pair1-w16-v1"}]}
+    );
+    defer recipe.deinit();
+    const gate = try resolveRuleSpec(recipe.rules[0], .{ .n = 48 }, .{ .codebook = .spec1 });
+    const down = try resolveRuleSpec(recipe.rules[1], gate.rate, gate.dec);
+    try t.expectEqual(format.Window.w16, gate.dec.window.effectiveForRate(gate.rate));
+    try t.expectEqual(format.Window.w18, down.dec.window.effectiveForRate(down.rate));
 }

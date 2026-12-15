@@ -715,8 +715,8 @@ pub const Trunk = struct {
         }
         if (config.trunk_quant) |dec| {
             const counts = layer_weights.TrunkCounts.of(loaded.moe_layers);
-            log.info("[trunk-stq] {d} trellis projections ({d} stacked), lm_head {s}; {s} window {d}\n", .{
-                counts.banks, counts.stacks, if (trunk_stq.isStq(lm_head_w)) "trellis" else "affine", @tagName(dec.codebook), dec.window.bits(),
+            log.info("[trunk-stq] {d} trellis projections ({d} stacked), lm_head {s}; {s} window {s}\n", .{
+                counts.banks, counts.stacks, if (trunk_stq.isStq(lm_head_w)) "trellis" else "affine", @tagName(dec.codebook), dec.window.text(),
             });
         }
         if (head_views.items.len > 0) {

@@ -1,4 +1,4 @@
-//! PAIR1's trellis search on the host: one step per weight pair, the state the 16-bit window of the pair's odd
+//! PAIR1's trellis search on the host: one step per weight pair, the state the 16- or 18-bit window of the pair's odd
 //! weight. The reference the Metal pair search is held to, and the arithmetic of sashimi's pair search: half costs
 //! carried between steps, `fma(d1, d1, fma(d0, d0, prev))`, the lowest candidate at a strict minimum, the lowest
 //! state at pass 0's closing minimum, and the tail-biting pin of the scalar search.
@@ -30,9 +30,13 @@ pub const Objective = struct {
     scale: format.Int8WeightScale,
 
     pub fn init(rate: format.Rate, mode: Pair1I8Aware) Objective {
+        return initWindow(rate, .w16, mode);
+    }
+
+    pub fn initWindow(rate: format.Rate, window: format.Window, mode: Pair1I8Aware) Objective {
         return .{
             .mode = mode,
-            .scale = if (mode == .off) .{ .inv_sw_h_bits = 0, .sw_f32 = 0 } else format.int8WeightScale(.{ .codebook = .pair1 }, rate).?,
+            .scale = if (mode == .off) .{ .inv_sw_h_bits = 0, .sw_f32 = 0 } else format.int8WeightScale(.{ .codebook = .pair1, .window = window }, rate).?,
         };
     }
 
@@ -65,18 +69,25 @@ pub const Search = struct {
     costs: [2][]f16,
     back: []u8,
     stride: usize,
+    width: u5,
 
     pub fn init(allocator: std.mem.Allocator, rate: format.Rate) !Search {
+        return initWindow(allocator, rate, .w16);
+    }
+
+    pub fn initWindow(allocator: std.mem.Allocator, rate: format.Rate, window: format.Window) !Search {
+        const width: u5 = @intCast(window.effectiveForRate(rate).bits());
+        if (width != 16 and !(width == 18 and rate.n >= 44)) return error.RateUnsupported;
         const p = format.pair1Pair(rate) orelse return error.RateUnsupported;
         const ks = ksteps(rate);
         const kmin = std.mem.min(u8, &ks);
-        const stride = @as(usize, 1) << @intCast(16 - kmin);
-        const w0 = try allocator.alloc(f32, 1 << 16);
+        const stride = @as(usize, 1) << @intCast(width - kmin);
+        const w0 = try allocator.alloc(f32, @as(usize, 1) << width);
         errdefer allocator.free(w0);
-        const w1 = try allocator.alloc(f32, 1 << 16);
+        const w1 = try allocator.alloc(f32, @as(usize, 1) << width);
         errdefer allocator.free(w1);
-        const objective = Objective.init(rate, i8_aware);
-        for (0..1 << 16) |cw| {
+        const objective = Objective.initWindow(rate, window, i8_aware);
+        for (0..w0.len) |cw| {
             const v = objective.weights(format.decodePair(@intCast(cw), p));
             w0[cw] = format.f16BitsToF32(v[0]);
             w1[cw] = format.f16BitsToF32(v[1]);
@@ -86,7 +97,7 @@ pub const Search = struct {
         const c1 = try allocator.alloc(f16, stride);
         errdefer allocator.free(c1);
         const back = try allocator.alloc(u8, pairs * stride);
-        return .{ .w0 = w0, .w1 = w1, .ks = ks, .costs = .{ c0, c1 }, .back = back, .stride = stride };
+        return .{ .w0 = w0, .w1 = w1, .ks = ks, .costs = .{ c0, c1 }, .back = back, .stride = stride, .width = width };
     }
 
     pub fn deinit(self: *Search, allocator: std.mem.Allocator) void {
@@ -97,8 +108,15 @@ pub const Search = struct {
         allocator.free(self.back);
     }
 
-    /// The pair codewords of `x` (trellis order, weights 2j and 2j+1 form pair j).
+    /// Low 16 bits for expandScalar. Only the fresh bits are serialized.
     pub fn run(self: *Search, x: *const [tile_len]f32, pin_pass: u32, out: *[pairs]u16) void {
+        var wide: [pairs]u32 = undefined;
+        self.runWide(x, pin_pass, &wide);
+        for (out, wide) |*dst, cw| dst.* = @truncate(cw);
+    }
+
+    /// Full pair codewords for scoring and reconstruction, including W18 overlap.
+    pub fn runWide(self: *Search, x: *const [tile_len]f32, pin_pass: u32, out: *[pairs]u32) void {
         var pin: usize = 0;
         var pinned = false;
         for (0..2) |pass| {
@@ -110,7 +128,7 @@ pub const Search = struct {
                 const pi = (step + roll) & (pairs - 1);
                 const kc: u5 = @intCast(self.ks[pi & 7]);
                 const kn: u5 = @intCast(self.ks[(pi + 1) & 7]);
-                const sb: u5 = 16 - kn;
+                const sb: u5 = self.width - kn;
                 const t0 = x[2 * pi];
                 const t1 = x[2 * pi + 1];
                 const edges = @as(usize, 1) << sb;
@@ -130,14 +148,14 @@ pub const Search = struct {
             }
             var edge: usize = pin;
             if (pass == 0) {
-                const closing = @as(usize, 1) << @intCast(16 - self.ks[(roll + steps) & 7]);
+                const closing = @as(usize, 1) << @intCast(self.width - self.ks[(roll + steps) & 7]);
                 edge = encode.argminF16Below(prev[0..closing], h_inf);
             }
             var st: usize = steps;
             while (st > 0) {
                 st -= 1;
                 const pi = (st + roll) & (pairs - 1);
-                const sb: u5 = @intCast(16 - self.ks[(pi + 1) & 7]);
+                const sb: u5 = @intCast(self.width - self.ks[(pi + 1) & 7]);
                 const cw = (@as(usize, self.back[pi * self.stride + edge]) << sb) | edge;
                 edge = cw >> @intCast(self.ks[pi & 7]);
                 if (pass == 1) {

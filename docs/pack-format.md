@@ -30,7 +30,7 @@ gather kernel indexes it directly. Per MoE layer `L` and projection `P` in
 layout; only the routed banks are EXL3.
 
 `n` is the packed halfwords per 256-weight tile and it, not an integer K, is
-what every reader keys on: weight `t`'s codeword is the 16-bit window ending at
+what every reader keys on: weight `t`'s codeword is the configured window ending at
 `((t+1)*n)>>4`. Even `n` in `[16, 128]` is admitted (K1 to K8) — 24 = K1.5, 36 = K2.25, 48 = K3,
 64 = K4. `k` printed anywhere reads 2.25, never 36. The per-tensor rate is read
 from the trellis shape, so a shard at or below the config's rate is over-billed
@@ -206,9 +206,9 @@ stacked bank per projection with its own rate, read from its own trellis shape.
   a config carrying the global pair as `beta_multiplier` and `beta_mask` is `Exl3CodebookTableLegacyConfig` too: sashimi's
   `codebook_table_migrate.py` rewrites them (the global pair to `std1`). The window-15 partial table (`s1-w15-partial`) was removed and is an unknown
   table (`Exl3CodebookTableUnknown`): such a pack is reconverted;
-  `pair1` (`dd1` before) is the pair-wise codec at window 16: weight t reads the window of weight `t | 1`, and one product decodes
+  `pair1` (`dd1` before) is the pair-wise codec at window 16 or 18. Weight t reads the window of weight `t | 1`, and one product decodes
   both weights of the pair with its rate's row (`pair1Pair`). The config names its table (`pair1-w16-v1`)
-  and digest and only holds at window 16. An unknown table, a digest, window (PAIR1) or codebook mismatch, a legacy `cantona_constants` or `beta_multiplier` config or a
+  and digest at both widths. An unknown table, a digest, window (PAIR1) or codebook mismatch, a legacy `cantona_constants` or `beta_multiplier` config or a
   bank at a rate the table has no row for is refused by name (`Exl3CodebookTable*`; `src/exl3/codebook_tables.zig`);
   any other name is `ExpertLayoutUnsupported` (in a shard
   stamp, `Exl3ShardStampMismatch`). The codebook and window follow the MODEL: `exl3.moe` sets them
@@ -217,7 +217,10 @@ stacked bank per projection with its own rate, read from its own trellis shape.
   inlines its `exl3_pairh`.
 - `tile_order` — `pair_major` when the routed trellises are stored `trellis_pm` ([tile order](#tile-order)); absent
   for the pack order. Any other value is `Exl3TileOrderUnsupported`.
-- `window` — the codeword width the search hashed, 8..16. **Absent means 16.**
+- `window` — the codeword width the search hashed, 8..16 or 18 for PAIR1 at even n = 44..64. **Absent means 16.**
+  PAIR1 also accepts `"window":"16+18"` across the full table. Each bank uses 16 bits at even n = 24..42
+  and 18 bits at even n = 44..64. A shard holding both widths stamps `16+18` and its widest K.
+  A single-width shard can stamp the physical width matching its K.
   The same bitstream decodes to different weights at each width, so a window
   this build cannot decode is `Exl3WindowUnsupported`, never a fallback to 16.
 
@@ -242,7 +245,7 @@ under, as for `exl3`, and must itself be a rate the table has a row for.
 | `std1` | `std1` | any 8..16 | 24..64 | `c5dba171` |
 | `spec1-w15` | `spec1` | any 8..16 | 16..128 (K1 to K8) | `37f72431` |
 | `spec1-w16` | `spec1` | any 8..16 | 16..128 (K1 to K8) | `a8acacfc` |
-| `pair1-w16-v1` | `pair1` | 16 only | 24..64 | `c089b4eb` |
+| `pair1-w16-v1` | `pair1` | 16, 18 or `16+18` | 24..64 (16 or mixed), 44..64 (18) | `c089b4eb` |
 
 - A table holds one row of constants per even n of its own range; a bank at a rate outside it is
   `Exl3CodebookTableRateMissing`. The digest is the first 8 hex digits of sha256 over one text line per row, ascending
@@ -252,8 +255,7 @@ under, as for `exl3`, and must itself be a rate the table has a row for.
   `0x8FFE8FD0` at every rate. The table's window is where its rows were tuned and nothing more: these two decode at
   any window, masked as for MCG.
 - `pair1` decodes the pair of weights 2j and 2j+1 from the window of weight 2j+1 with its rate's row
-  `(mult, rot, mask0, mask1)`; it reads the whole 16-bit window, so it holds at window 16 only
-  (`Exl3CodebookTableWindowMismatch` otherwise).
+  `(mult, rot, mask0, mask1)`; it hashes the low 16 or 18 bits of the circular stream without adding tile padding.
 - Refused by name at load: `Exl3CodebookTableUnknown` (no table, or a name this build does not hold),
   `Exl3CodebookTableDigestMismatch`, `Exl3CodebookTableWindowMismatch`, `Exl3CodebookTableCodebookMismatch` (the table
   is for another codebook), `Exl3CodebookTableRateMissing`, `Exl3CodebookTableUndecodable` (a PAIR1 table whose

@@ -3352,7 +3352,7 @@ fn weightReaderBatch(
                 \\    const device uint *words = (const device uint *)trellis + tile * (N / 2u);
                 \\    const auto bits = exl3_lane<N>(words, lane);
                 \\    for (uint j = 0u; j < 8u; j += 2u) {
-                \\      const uint2 cw = uint2(exl3_lane_word(bits, exl3_lane_sh(N, j)), exl3_lane_word(bits, exl3_lane_sh(N, j + 1u))) & uint2(0xffffu);
+                \\      const uint2 cw = uint2(exl3_lane_word(bits, exl3_lane_sh(N, j)), exl3_lane_word(bits, exl3_lane_sh(N, j + 1u))) & uint2(EXL3_WIN_MASK_N(N));
                 \\      const half2 h = exl3_pairh(cw);
                 \\      dst[j] = as_type<ushort>(h.x);
                 \\      dst[j + 1u] = as_type<ushort>(h.y);
@@ -3428,11 +3428,11 @@ fn weightReaderBatch(
                     const weight = if (sp.reader == .nax) 2 * tau + offset else lane * 8 + j;
                     const code = codes[weight];
                     const want = if (raw) code else if (cb == .pair1)
-                        exl3.decodePair(codes[weight | 1] & win.mask(), exl3.pair1Pair(.{ .n = sp.n }).?)[weight & 1]
+                        exl3.decodePair(codes[weight | 1] & win.scalarMask(), exl3.pair1Pair(.{ .n = sp.n }).?)[weight & 1]
                     else if (dec.hashMask(.{ .n = sp.n })) |hm|
-                        exl3.decodeHashMask(code & win.mask(), hm)
+                        exl3.decodeHashMask(code & win.scalarMask(), hm)
                     else
-                        exl3.decodeCodeword(code & win.mask(), cb);
+                        exl3.decodeCodeword(code & win.scalarMask(), cb);
                     try t.expectEqual(want, got[base_off + tile * 256 + lane * 8 + j]);
                 }
             }

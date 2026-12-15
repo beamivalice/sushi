@@ -299,6 +299,7 @@ fn rateFromConfigK(k_v: std.json.Value) ?format.Rate {
 /// rounded — the same bitstream decodes to different weights at each width.
 fn windowFromConfig(v: ?std.json.Value) ?format.Window {
     const raw = v orelse return format.Window.w16;
+    if (raw == .string and std.mem.eql(u8, raw.string, "16+18")) return .w16_18;
     if (raw != .integer) return null;
     return format.Window.fromBits(raw.integer);
 }
@@ -336,13 +337,15 @@ pub fn parseQuantBlock(block: std.json.Value) !Spec {
     if (tabled and !stq) return error.Exl3CodebookTableLegacyConfig;
     if (stq and !tabled) return error.ExpertLayoutUnsupported;
     const window = windowFromConfig(block.object.get("window")) orelse return error.Exl3WindowUnsupported;
+    if ((window == .w18 or window == .w16_18) and codebook != .pair1) return error.Exl3WindowUnsupported;
     if (!tabled) {
         if (block.object.contains("codebook_table")) return error.Exl3CodebookTableCodebookMismatch;
         return .{ .rate = rate, .codebook = codebook, .window = window };
     }
     const table = try codebook_tables.resolve(block.object, codebook, window);
-    if (!rate.in(table.rates())) return error.Exl3CodebookTableRateMissing;
-    return .{ .rate = rate, .codebook = codebook, .window = window, .rates = table.rates(), .table = codebook_tables.index(table) };
+    const rates = if (window == .w18) table.rates() & (~@as(u128, 0) << 22) else table.rates();
+    if (!rate.in(rates)) return error.Exl3CodebookTableRateMissing;
+    return .{ .rate = rate, .codebook = codebook, .window = window, .rates = rates, .table = codebook_tables.index(table) };
 }
 
 /// A shard that holds routed trellis tensors stamps the order they are stored in (`tile_order`), and nothing for the
@@ -356,11 +359,7 @@ pub fn shardStampAgrees(spec: Spec, k: ?[]const u8, codebook: ?[]const u8, windo
     if (codebook) |name| {
         if (!spec.codebook.stampedAs(name)) return error.Exl3ShardStampMismatch;
     }
-    if (window) |bits| {
-        const parsed = std.fmt.parseInt(i64, bits, 10) catch return error.Exl3ShardStampMismatch;
-        const w = format.Window.fromBits(parsed) orelse return error.Exl3ShardStampMismatch;
-        if (w != spec.window) return error.Exl3ShardStampMismatch;
-    }
+    var expected = spec.window;
     if (k) |text| {
         const rate_k = std.fmt.parseFloat(f64, text) catch return error.Exl3ShardStampMismatch;
         if (!std.math.isFinite(rate_k)) return error.Exl3ShardStampMismatch;
@@ -369,7 +368,13 @@ pub fn shardStampAgrees(spec: Spec, k: ?[]const u8, codebook: ?[]const u8, windo
         if (scaled < format.Rate.min_n or scaled > format.Rate.max_n) return error.Exl3ShardStampMismatch;
         const rate = format.kFromPackedDim(@intFromFloat(scaled)) orelse return error.Exl3ShardStampMismatch;
         // A narrower k is over-billed, not wrong; only a wider stamp refuses.
-        if (rate.n > spec.rate.n) return error.Exl3ShardStampMismatch;
+        if (rate.n > spec.rate.n or ((spec.window == .w18 or spec.window == .w16_18) and !rate.in(spec.rates))) return error.Exl3ShardStampMismatch;
+        expected = spec.window.effectiveForRate(rate);
+    }
+    if (window) |bits| {
+        if (spec.window == .w16_18 and expected != .w16 and std.mem.eql(u8, bits, "16+18")) return;
+        const parsed = std.fmt.parseInt(i64, bits, 10) catch return error.Exl3ShardStampMismatch;
+        if (format.Window.fromBits(parsed) != expected) return error.Exl3ShardStampMismatch;
     }
 }
 
@@ -446,7 +451,11 @@ test "an STQ spec1 pack decodes its table at every window the engine admits for 
     const t = std.testing;
     for (std.enums.values(format.Window)) |w| {
         var buf: [256]u8 = undefined;
-        const raw = try std.fmt.bufPrint(&buf, "{{\"expert_quant\":{{\"format\":\"stq\",\"k\":2.5,\"codebook\":\"spec1\",\"window\":{d}{s}}}}}", .{ w.bits(), SPEC1_TABLE });
+        const raw = try std.fmt.bufPrint(&buf, "{{\"expert_quant\":{{\"format\":\"stq\",\"k\":2.5,\"codebook\":\"spec1\",\"window\":{f}{s}}}}}", .{ std.json.fmt(w.jsonValue(), .{}), SPEC1_TABLE });
+        if (w == .w18 or w == .w16_18) {
+            try t.expectError(error.Exl3WindowUnsupported, specFromConfigJson(t.allocator, raw));
+            continue;
+        }
         const spec = try specFromConfigJson(t.allocator, raw);
         try t.expectEqual(w, spec.window);
         try t.expectEqual(@as(?u8, codebook_tables.indexOf("spec1-w15")), spec.table);
@@ -466,7 +475,11 @@ test "an STQ std1 pack names the std1 table and decodes it at every window" {
     const t = std.testing;
     for (std.enums.values(format.Window)) |w| {
         var buf: [256]u8 = undefined;
-        const raw = try std.fmt.bufPrint(&buf, "{{\"expert_quant\":{{\"format\":\"stq\",\"k\":2.5,\"codebook\":\"std1\",\"window\":{d}{s}}}}}", .{ w.bits(), STD1_TABLE });
+        const raw = try std.fmt.bufPrint(&buf, "{{\"expert_quant\":{{\"format\":\"stq\",\"k\":2.5,\"codebook\":\"std1\",\"window\":{f}{s}}}}}", .{ std.json.fmt(w.jsonValue(), .{}), STD1_TABLE });
+        if (w == .w18 or w == .w16_18) {
+            try t.expectError(error.Exl3WindowUnsupported, specFromConfigJson(t.allocator, raw));
+            continue;
+        }
         const spec = try specFromConfigJson(t.allocator, raw);
         try t.expectEqual(format.Codebook.std1, spec.codebook);
         try t.expectEqual(w, spec.window);
@@ -1007,4 +1020,38 @@ test "adaptive mixed GEMV sources validate pack and pair-major anchors" {
             }
         }
     }
+}
+
+test "pair1 window 18 keeps the compiled rows and restricts every bank" {
+    const t = std.testing;
+    const head = "{\"expert_quant\":{\"format\":\"stq\",\"codebook\":\"pair1\",\"window\":18,\"k\":";
+    const spec = try specFromConfigJson(t.allocator, head ++ "2.75" ++ PAIR1_TABLE ++ "}}");
+    try t.expectEqual(format.Window.w18, spec.window);
+    try t.expect(!(format.Rate{ .n = 42 }).in(spec.rates));
+    try t.expect((format.Rate{ .n = 64 }).in(spec.rates));
+    try t.expectError(error.Exl3CodebookTableRateMissing, specFromConfigJson(t.allocator, head ++ "2.625" ++ PAIR1_TABLE ++ "}}"));
+    try shardStampAgrees(spec, "2.75", "pair1", "18");
+    try t.expectError(error.Exl3ShardStampMismatch, shardStampAgrees(spec, "2.625", "pair1", "18"));
+    try t.expectError(error.Exl3ShardStampMismatch, shardStampAgrees(spec, "2.75", "pair1", "16"));
+}
+
+test "pair1 window 16+18 resolves every admitted rate and validates layer stamps" {
+    const t = std.testing;
+    const head = "{\"expert_quant\":{\"format\":\"stq\",\"codebook\":\"pair1\",\"window\":\"16+18\",\"k\":";
+    const spec = try specFromConfigJson(t.allocator, head ++ "4" ++ PAIR1_TABLE ++ "}}");
+    try t.expectEqual(format.Window.w16_18, spec.window);
+    for (12..33) |i| {
+        const rate: format.Rate = .{ .n = @intCast(i * 2) };
+        try t.expect(rate.in(spec.rates));
+        const expected: format.Window = if (i <= 21) .w16 else .w18;
+        try t.expectEqual(expected, spec.window.effectiveForRate(rate));
+        var buf: [16]u8 = undefined;
+        const k = rate.kText(&buf);
+        try shardStampAgrees(spec, k, "pair1", expected.text());
+        try t.expectError(error.Exl3ShardStampMismatch, shardStampAgrees(spec, k, "pair1", if (i <= 21) "18" else "16"));
+    }
+    try shardStampAgrees(spec, "3", "pair1", "16+18");
+    try shardStampAgrees(spec, null, "pair1", "16+18");
+    try t.expectError(error.Exl3ShardStampMismatch, shardStampAgrees(spec, "2.625", "pair1", "16+18"));
+    try t.expectError(error.Exl3ShardStampMismatch, shardStampAgrees(spec, "1", "pair1", "16"));
 }

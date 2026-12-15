@@ -906,6 +906,11 @@ pub const LayerSession = struct {
         for (self.all_ids, 0..) |*v, e| v.* = @intCast(e);
         self.uniform = [_]Class{.{ .gate_up = policy.rate, .down = policy.rate, .ids = self.all_ids }};
         self.classes = policy.classes orelse &self.uniform;
+        if (policy.dec.window == .w18 or policy.dec.window == .w16_18) {
+            for (self.classes) |c| {
+                if (!encode.pairSearchable(policy.dec, c.gate_up) or !encode.pairSearchable(policy.dec, c.down)) return error.RateUnsupported;
+            }
+        }
 
         const seen = try allocator.alloc(bool, geom.experts);
         defer allocator.free(seen);
@@ -1063,7 +1068,7 @@ pub const LayerSession = struct {
             const d = self.ly.dims(unit.down);
             const n_t = cur.tensors();
             const side: ?metal_search.Side = if (ahead) |*ah| ah.side() else trailing_side;
-            try metal_search.finishBatch(a, feed_pool, &cur.prepared.?, unit.rate, self.policy.dec, self.policy.pin_pass, &self.stats.stages, self.results[0..n_t], side);
+            try metal_search.finishBatch(a, feed_pool, &cur.prepared.?, unit.rate, self.policy.dec.effectiveForRate(unit.rate), self.policy.pin_pass, &self.stats.stages, self.results[0..n_t], side);
             defer for (self.results[0..n_t]) |*q| q.deinit(a);
             if (ahead) |*ah| while (try Ahead.step(ah)) {};
             const factored = cur.prepared.?.factor_stats;

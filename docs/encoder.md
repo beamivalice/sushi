@@ -20,14 +20,15 @@ bento pack --model <source dir> --out <pack dir> [options]
 | `--out <dir>` | required | pack directory; refused when it already holds files, except with `--resume` |
 | `--experts-k <K>` | 2.5 | routed-expert rate in bits per weight, 1.5 to 8 in steps of 0.125; with `--rate-plan`, the rate of every layer the plan does not name (the MTP head) |
 | `--rate-plan <file>` | none | per-expert gate/up and down rates per layer; each planned layer is written as [rate groups](#rate-groups) |
-| `--expert-codebook pair1\|spec1` | pair1 | the routed experts' codebook (`stq-pair1` / `stq-spec1` aliases accepted; retired `mcg`/`mul1`/`std1`/`exl3-*` are refused); the pack stamp keeps the bare `pair1` / `spec1`. `pair1` runs the [pair search](#pair1) at window 16 and K1.5 to K4 |
+| `--expert-codebook pair1\|spec1` | pair1 | the routed experts' codebook (`stq-pair1` / `stq-spec1` aliases accepted; retired `mcg`/`mul1`/`std1`/`exl3-*` are refused); the pack stamp keeps the bare `pair1` / `spec1`. `pair1` runs the [pair search](#pair1) at K1.5 to K4 |
 | `--expert-codebook-table <name>` | auto | the named table (`src/exl3/codebook_tables.zig`): `pair1-w16-v1` (default for `pair1`), `spec1-w16`, or `spec1-w15` |
 | `--trunk-codebook spec1` | spec1 | with `--trunk stq`, the codec of the trunk banks and `lm_head`; `pair1` and retired codecs are refused ([STQ trunk](#stq-trunk)) |
 | `--trunk-codebook-table <name>` | spec1-w15 | with `--trunk stq`, the trunk's table, named in `config.json`'s `trunk_quant`; only `spec1-w15` is accepted |
 | `--trunk-k 4\|5\|6` | 4 (Hy4/Step-5: 6) | with `--trunk stq`, the rate of the trunk banks (`n = 64, 80, 96`) in bits per weight; `lm_head` (and Step-5's `embed_tokens` and untied MTP `shared_head.output`) stays K6. `--trunk-k` always requires `--trunk stq` (`cli.zig:538`), which own-writer archs (`hy_v4_flash` default K6, `deepseek_v41` default K4, `step5_vl` default K6) admit alongside `--trunk-k` (`cli.zig:757`) |
 | `--drafter-k 4\|5\|6` | the trunk's | Hy4-Flash and DeepSeek-V4.1 only (refused by name elsewhere, `DrafterKUnsupported`; Step-5 MTP layers follow `--trunk-k` / K6 head): the rate of the drafter's banks, the DFly2 drafter's or the DSpark stages' trunk; see [Hy4-Flash](#hy4-flash) |
 | `--drafter-experts-k <K>` | 2 | DeepSeek-V4.1 only (refused by name elsewhere, `DrafterExpertsKDsv41Only`): the rate of the DSpark stages' routed experts on the PAIR1 grid, 1.5 to 4 in steps of 0.125 (`Pair1DrafterRateUnsupported` beyond, whatever `--expert-codebook` is) |
-| `--window <12..16>` | 16 | trellis search window; `pair1` is window 16, and another window beside it is refused (`Pair1WindowNot16`) |
+| `--window <12..16>` | 16 | trellis search window for SPEC1 |
+| `--pair1-window <16\|18\|16+18\|auto>` | 16 | Fixed 18 requires K2.75–4. For mixed plans, `16+18` or `auto` selects 16 through K2.625 and 18 from K2.75 per bank. |
 | `--calib <file>` | built-in mix | calibration text |
 | `--calib-tokens <n>` | 65536 | calibration tokens, at least 2048 |
 | `--capture <dir>` | none | DeepSeek-V4.1, Hy4-Flash and Step-5, required for DeepSeek and one of three for Hy4-Flash and Step-5 (with `--identity-hessian`, `--synthetic-codes`); another arch refuses it: the `calib/` directory of a layer-major calibration capture (`mlp-in-LL.{bf16,f32}`, `route-LL.u16`, `trunk-LL.safetensors`, `trunk-head.safetensors`, plus DeepSeek's `dspark-in-37..39.bf16`, `../windows.jsonl`); see [DeepSeek-V4.1](#deepseek-v41) and [Step-5](#step5) |

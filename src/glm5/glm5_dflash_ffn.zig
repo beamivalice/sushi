@@ -13,7 +13,7 @@ var group2_logged = false;
 fn logGroup2(dec: api.format.Decode, shared: bool) void {
     if (group2_logged or @import("builtin").is_test) return;
     group2_logged = true;
-    @import("../log.zig").info("[glm-dflash] batched expert rows engaged (window {d}{s})\n", .{ dec.window.bits(), if (shared) ", shared expert in the reduce" else "" });
+    @import("../log.zig").info("[glm-dflash] batched expert rows engaged (window {s}{s})\n", .{ dec.window.text(), if (shared) ", shared expert in the reduce" else "" });
 }
 pub fn group2BatchCount() usize {
     return group2_batches;

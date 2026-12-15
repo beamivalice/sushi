@@ -27,7 +27,7 @@ bento dequant --in weights.stq.safetensors --out recon.bf16.safetensors --dtype 
 | Codebook | Supported `K` (bpw, `0.125` steps) | Window | Best For |
 |---|---|---|---|
 | `spec1` *(default)* | `1.5` – `8.0` | `16` *(default)* or `15` | Highest accuracy across all rates (dense linears, embeddings, `lm_head`, general weights) |
-| `pair1` | `1.5` – `4.0` | `16` (fixed) | Fastest Metal decode (decodes 2 weights from 1 codeword; ideal for low-bit 1.5–4 bpw weights) |
+| `pair1` | `1.5` – `4.0` | `16`, `18` (K2.75–4 only), or `16+18` | Fastest Metal decode (decodes 2 weights from 1 codeword; ideal for low-bit 1.5–4 bpw weights) |
 
 Prefixes (`stq-spec1`, `stq-pair1`) are also accepted. Retired codebooks (`mcg`, `mul1`, `std1`, `exl3-*`) are refused by `bento` (existing packs continue to serve in `sushi`).
 
@@ -40,7 +40,7 @@ Measured on Apple Silicon Metal GPU (Flash-Next MoE geometry: 16 experts, `2560�
 | **1 (Heaviest)** | **EXL3 `MUL1`** | **~20 ops** (`2 imul, 6 and, 4 shr, 6 add, 2 fma`) | ~10 ops/wt (~14–15 asm ops) | Extracts 2 codewords + sums all 4 bytes of `cw * mult` + FP16 FMA; does not use lane fast paths | ~1.08–1.25× slower GEMV than MCG |
 | **2** | **EXL3 `MCG`** | **8 ops** (`2 imul, 2 and, 2 xor, 2 hadd`) | 4 ops/wt | Extracts 2 codewords; `+2 and` when `w < 16` | `49.1 / 50.4 / 52.0 / 50.3 µs` (`1.00×`) |
 | **3** | **STQ `SPEC1`** | **6 ops** (`2 imul, 2 and, 2 hadd`) | 3 ops/wt | Drops MCG's `xor`; `×4096` folded into outer scale (`0` ops/wt); at `w16` (`& 0xffffu` folds free into Apple AGX `.u16` operands), `0` mask ops; per-rate `(mult, mask)` compiles as a PSO constant | `46.3 / 47.8 / 48.2 / 47.3 µs` (**−5 to −7%** vs MCG) |
-| **4 (Lightest)** | **STQ `PAIR1`** | **6 ops** (`1 imul, 1 rotl, 2 and, 2 hadd`) | **3 ops/wt, ½ the `imul`s** | **2 weights from 1 odd codeword** — halves bitstream extractions (`4` vs `8` per lane), replaces 2nd `imul` with `rotate`, always `w16` (`0` mask ops) | **`45.2 / 45.1 / 45.8 / 45.0 µs`** (**−8 to −11%** vs MCG; up to **−16%** at `K=2.625`) |
+| **4 (Lightest)** | **STQ `PAIR1`** | **6 ops** (`1 imul, 1 rotl, 2 and, 2 hadd`) | **3 ops/wt, ½ the `imul`s** | **2 weights from 1 odd codeword** — halves bitstream extractions (`4` vs `8` per lane), replaces 2nd `imul` with `rotate`, measured at `w16` (`0` mask ops) | **`45.2 / 45.1 / 45.8 / 45.0 µs`** (**−8 to −11%** vs MCG; up to **−16%** at `K=2.625`) |
 
 ### Compression & Accuracy: STQ `SPEC1` & `PAIR1` vs EXL3 (MSRE / NMSE)
 
@@ -132,7 +132,7 @@ bento quant --in model-bf16/ --hessians grams/ --out model-stq/ --codebook spec1
 Each tensor's exact rate, codebook, table, and window are stored independently in `__metadata__.stq_tensors`, so a single run can mix fast low-bit `pair1` routed experts with higher-bit `spec1` dense/head matrices:
 
 - **`--k-rule <glob>=<spec>`** (repeatable, up to 32): `<spec>` is `<K>[:<codebook>[:<table>]]` or `skip`. Last matching rule wins.
-- **`--recipe <file.json>`**: JSON object with a `"rules"` array of `{"match": "<glob>", "k": <K>, "codebook": "...", "codebook_table": "...", "window": 12..16}` or `{"match": "<glob>", "skip": true}` entries. Applied before `--k-rule`, so CLI flags override a recipe file.
+- **`--recipe <file.json>`**: JSON object with a `"rules"` array of `{"match": "<glob>", "k": <K>, "codebook": "...", "codebook_table": "...", "window": 12..16}` or `{"match": "<glob>", "skip": true}` entries. PAIR1 rules can also set `"window":18` or `"window":"16+18"`. Applied before `--k-rule`, so CLI flags override a recipe file.
 
 ```bash
 # Mix K2/K3 PAIR1 routed experts with K5 SPEC1 attention/shared and K6 SPEC1 lm_head
@@ -178,7 +178,8 @@ The file's `__metadata__` carries top-level provenance (`format`, `stq_version`,
 | `--k <K>` | `4` | Bits per weight (`1.5`–`8.0` in `0.125` steps; `1.5`–`4.0` for `pair1`) |
 | `--codebook <name>` | `spec1` | `spec1` or `pair1` (`stq-` prefix accepted) |
 | `--codebook-table <name>` | auto | `spec1-w16`, `spec1-w15`, or `pair1-w16-v1` |
-| `--window <12..16>` | `16` | Trellis search window (`pair1` requires `16`) |
+| `--window <12..16>` | `16` | Trellis search window (`pair1` defaults to `16`) |
+| `--pair1-window <16\|18\|16+18\|auto>` | `16` | With PAIR1, `16+18` (alias `auto`) selects W16 through K2.625 and W18 from K2.75 for each bank, including mixed rate plans. Fixed `18` requires K2.75–4.0 throughout. The packed size stays the same. Both windows use `--pair1-i8-aware` for host and Metal search. |
 | `--tile-order <order>` | `pair-major` | `pair-major` (16 KiB aligned `.trellis_pm`) or `pack` (`.trellis`) |
 | `--pair1-i8-aware <mode>` | `blend` | PAIR1 search in `quant` and `pack`. Use the FP16 and INT8 midpoint (`blend`), INT8 alone (`pure`), or legacy FP16 (`off`). The pack format and decoder stay the same. |
 | `--pin-pass <16..128>` | `64` | Tail-biting search pin pass width (multiple of 16; `128` = full) |

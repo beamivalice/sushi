@@ -621,7 +621,7 @@ pub const ExpertQuantSpec = struct {
     format: []const u8 = "stq",
     k_text: []const u8,
     codebook: []const u8,
-    window: u32,
+    window: exl3.format.Window,
     /// The named constant table a table codebook decodes with, and its pinned digest.
     table: ?[]const u8 = null,
     digest: ?[]const u8 = null,
@@ -635,7 +635,7 @@ pub fn expertQuant(dec: exl3.format.Decode, k_text: []const u8, provenance: []co
         .format = shard_mod.formatName(dec.codebook),
         .k_text = k_text,
         .codebook = @tagName(dec.codebook),
-        .window = dec.window.bits(),
+        .window = dec.window,
         .table = if (table) |tb| tb.name else null,
         .digest = if (table) |tb| tb.digest else null,
         .provenance = provenance,
@@ -691,7 +691,7 @@ pub fn buildConfig(
     try expert.put(a, "format", .{ .string = eq.format });
     try expert.put(a, "k", .{ .number_string = eq.k_text });
     try expert.put(a, "codebook", .{ .string = eq.codebook });
-    try expert.put(a, "window", .{ .integer = eq.window });
+    try expert.put(a, "window", eq.window.jsonValue());
     if (eq.table) |name| try expert.put(a, "codebook_table", .{ .string = name });
     if (eq.digest) |d| try expert.put(a, "codebook_digest", .{ .string = d });
     try expert.put(a, "out_scales", .{ .string = "svh" });
@@ -1049,7 +1049,7 @@ test "pack: config gains the quantization block, the n-gram table and the expert
     ;
     var overrides = [_]Override{.{ .base = @constCast("language_model.lm_head"), .bits = 8, .group = 128 }};
     const prov = [_][2][]const u8{ .{ "quantizer", "ldlq-rotated" }, .{ "calib_tokens", "65536" } };
-    const out = try buildConfig(t.allocator, src_cfg, 8, 64, &overrides, .{}, .{ .k_text = "2.5", .codebook = "spec1", .window = 15, .table = "spec1-w15", .digest = "37f72431", .provenance = &prov });
+    const out = try buildConfig(t.allocator, src_cfg, 8, 64, &overrides, .{}, .{ .k_text = "2.5", .codebook = "spec1", .window = .w15, .table = "spec1-w15", .digest = "37f72431", .provenance = &prov });
     defer t.allocator.free(out);
     const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, out, .{});
     defer parsed.deinit();
@@ -1209,7 +1209,7 @@ test "pack: a file read in chunks gives the bytes of one read, and a short file 
 
 test "pack: a config states an unquantized n-gram table as 16 bits, group 0" {
     const t = std.testing;
-    const out = try buildConfig(t.allocator, "{\"model_type\":\"qwen4_exp\"}", 8, 64, &.{}, .{ .bits = 16, .group = 0 }, .{ .k_text = "5", .codebook = "spec1", .window = 15, .table = "spec1-w15", .digest = "37f72431" });
+    const out = try buildConfig(t.allocator, "{\"model_type\":\"qwen4_exp\"}", 8, 64, &.{}, .{ .bits = 16, .group = 0 }, .{ .k_text = "5", .codebook = "spec1", .window = .w15, .table = "spec1-w15", .digest = "37f72431" });
     defer t.allocator.free(out);
     const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, out, .{});
     defer parsed.deinit();
@@ -1397,8 +1397,8 @@ test "pack: the eight-lane bf16 narrowing keeps every NaN, Inf, subnormal and ti
     const specials = [_]u32{
         0x0000_0000, 0x8000_0000, 0x7F80_0000, 0xFF80_0000, 0x7FC0_0000, 0xFFC0_0000,
         0x0000_0001, 0x807F_FFFF, 0x7F7F_FFFF, 0xFF7F_FFFF, 0x3F80_0000, 0xBF80_0000,
-        0x0080_0000, 0x8080_0000, 0x7FFF_FFFF, 0x3F80_8000, 0x3F80_7FFF,
-        0x7F7F_8000, 0x7F7F_FFFF, 0x0000_8000, 0x0000_7FFF, 0xFFFF_8000, 0xFFFF_FFFF,
+        0x0080_0000, 0x8080_0000, 0x7FFF_FFFF, 0x3F80_8000, 0x3F80_7FFF, 0x7F7F_8000,
+        0x7F7F_FFFF, 0x0000_8000, 0x0000_7FFF, 0xFFFF_8000, 0xFFFF_FFFF,
     };
     const n = specials.len * 8;
     const src = try t.allocator.alloc(f32, n);
@@ -1423,4 +1423,16 @@ test "pack: the eight-lane bf16 narrowing keeps every NaN, Inf, subnormal and ti
     for (ties, 0..) |v, i| tie_want[i] = bf16FromF32(v);
     bf16FromF32Slice(ties, tie_got);
     try t.expectEqualSlices(u16, tie_want, tie_got);
+}
+
+test "pair1 window 16+18 manifest roundtrips through the engine" {
+    const t = std.testing;
+    const dec = exl3.format.Decode{ .codebook = .pair1, .window = .w16_18, .table = exl3.codebook_tables.indexOf("pair1-w16-v1") };
+    const out = try buildConfig(t.allocator, "{}", 8, 64, &.{}, null, expertQuant(dec, "4", &.{}));
+    defer t.allocator.free(out);
+    const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, out, .{});
+    defer parsed.deinit();
+    const spec = try exl3.parseExpertQuant(parsed.value.object);
+    try t.expectEqual(dec.window, spec.window);
+    try t.expectEqual(dec.table, spec.table);
 }

@@ -5,7 +5,7 @@
 //!
 //! A SPEC1 table's window is the one it was tuned at, nothing more: any window the engine admits for MCG decodes it,
 //! and the kernels read the row of each bank's own rate from the table (`Decode.table`). PAIR1's pair codec reads
-//! the whole 16-bit window, so a PAIR1 table holds only at its own window, and its rows are the ones the kernels
+//! the odd codeword at 16 or 18 bits, using the same rows the kernels
 //! have compiled (`format.pair1Pair`).
 //!
 //! STD1 and SPEC1 are table-driven only: a pack names one of `shipped`, and a pack naming none this build holds is
@@ -65,8 +65,9 @@ pub const Table = struct {
         return set;
     }
 
-    /// Whether a pack at `window` may name this table: STD1 and SPEC1 decode at any window, PAIR1 only at its own.
+    /// Whether a pack at `window` may name this table: STD1 and SPEC1 use 8..16. Only PAIR1 admits 18.
     pub fn admits(self: *const Table, window: format.Window) bool {
+        if (window == .w18 or window == .w16_18) return self.codebook == .pair1;
         return self.codebook.tabledHashMask() or self.window == window;
     }
 
@@ -415,6 +416,7 @@ test "a config names its table and every refusal is named" {
     try t.expectEqualStrings("pair1-w16-v1", (try resolveText(ok_pair1 ++ "}", .pair1, .w16)).name);
     // A SPEC1 table's window is provenance: every admitted window decodes it.
     for (std.enums.values(format.Window)) |w| {
+        if (w == .w18 or w == .w16_18) continue;
         try t.expectEqualStrings("spec1-w15", (try resolveText("{\"codebook_table\":\"spec1-w15\",\"codebook_digest\":\"37f72431\"}", .spec1, w)).name);
     }
     for ([_]struct { raw: []const u8, cb: format.Codebook, w: format.Window, want: Refusal }{
@@ -459,9 +461,10 @@ test "std1 is the one pair at every rate and decodes at every window" {
     const t = std.testing;
     const table = lookup("std1").?;
     try t.expect(table.codebook == .std1 and table.window == .w15 and table.fields == 2);
-    for (std.enums.values(format.Window)) |w| try t.expect(table.admits(w));
+    for (std.enums.values(format.Window)) |w| try t.expectEqual(w != .w18 and w != .w16_18, table.admits(w));
     for (table.rows) |r| try t.expectEqual(Row{ 0x840C1F37, 0x8FFE8FD0, 0, 0 }, r);
     for (std.enums.values(format.Window)) |w| {
+        if (w == .w18 or w == .w16_18) continue;
         const ok = "{\"codebook_table\":\"std1\",\"codebook_digest\":\"c5dba171\"}";
         try t.expectEqualStrings("std1", (try resolveText(ok, .std1, w)).name);
     }
@@ -484,7 +487,7 @@ test "spec1-w16 is the searched set at window 16 across n = 16..128" {
     try t.expect(table.codebook == .spec1 and table.window == .w16 and table.fields == 2);
     try t.expectEqualStrings("a8acacfc", table.digest);
     try t.expectEqual(@as(usize, 57), table.rows.len);
-    for (std.enums.values(format.Window)) |w| try t.expect(table.admits(w));
+    for (std.enums.values(format.Window)) |w| try t.expectEqual(w != .w18 and w != .w16_18, table.admits(w));
     // The 21-row version it replaced, digest 753ffa03, is its rows at n = 24..64.
     var ns: [k4_count]u32 = undefined;
     for (&ns, 0..) |*n, i| n.* = k4_lo + 2 * @as(u32, @intCast(i));

@@ -136,7 +136,7 @@ fn stageFor(k: Key, sh: Shared) !*const Built {
     const src = try fuse.source(alloc, p.a, p.b);
     const head = try fuse.header(alloc, p.a, p.b);
     var name: std.ArrayList(u8) = .empty;
-    try name.print(alloc, "sushi_clamped_fold_{s}_{s}_w{d}", .{ @tagName(k.stage), @tagName(k.dec.codebook), k.dec.window.bits() });
+    try name.print(alloc, "sushi_clamped_fold_{s}_{s}_w{d}", .{ @tagName(k.stage), @tagName(k.dec.codebook), k.dec.window.key() });
     if (k.dec.codebook.tabledHashMask()) try name.print(alloc, "_t{s}", .{codebook_tables.tables[k.dec.table.?].digest});
     try name.print(alloc, "_a{d}", .{k.bits});
     if (k.rows > 1) try name.print(alloc, "_rows{s}", .{if (k.rows == 3) "3" else "2"});
@@ -203,7 +203,7 @@ pub fn moeClampedSharedFolded(s: mlx.mlx_stream, x: mlx.mlx_array, bank: root.Ba
     const prep = try kernels.lanePairPrepare(s, x2, bank.gate.suh, bank.up.suh, slots, null, hidden, topk, topk);
     defer _ = mlx.mlx_array_free(prep[0]);
     defer _ = mlx.mlx_array_free(prep[1]);
-    var key: Key = .{ .stage = .pair, .hidden = hidden, .inter = inter, .width = width, .topk = topk, .rows = 1, .n = rate.n, .one_row = kernels.oneRowCoopServes(gs[1], gs[2]), .bits = sh.gate_up_bits, .dec = dec, .shared_first = shared_first };
+    var key: Key = .{ .stage = .pair, .hidden = hidden, .inter = inter, .width = width, .topk = topk, .rows = 1, .n = rate.n, .one_row = kernels.oneRowCoopServes(gs[1], gs[2]), .bits = sh.gate_up_bits, .dec = dec.effectiveForRate(rate), .shared_first = shared_first };
     const pair = try stageFor(key, sh);
     const pair_ov = try kernels.applyOuts(s, pair.kernel, &.{ prep[0], prep[1], bank.gate.trellis, bank.up.trellis, slots, x, sh.gate.weight, sh.gate.scales, sh.gate.biases, sh.up.weight, sh.up.scales, sh.up.biases, sh.sigmoid }, pair.cfg, 3);
     defer _ = mlx.mlx_vector_array_free(pair_ov);
@@ -288,7 +288,7 @@ pub fn moeLayoutSharedFoldedWithLimit(s: mlx.mlx_stream, x: mlx.mlx_array, bank:
     const prep = try kernels.lanePairPrepare(s, flat, bank.gate.suh, bank.up.suh, ids, null, hidden, nslots, topk);
     defer _ = mlx.mlx_array_free(prep[0]);
     defer _ = mlx.mlx_array_free(prep[1]);
-    var key: Key = .{ .stage = .pair, .hidden = hidden, .inter = inter, .width = width, .topk = topk, .rows = rows, .n = rate.n, .one_row = false, .bits = sh.gate_up_bits, .dec = dec, .shared_first = shared_first };
+    var key: Key = .{ .stage = .pair, .hidden = hidden, .inter = inter, .width = width, .topk = topk, .rows = rows, .n = rate.n, .one_row = false, .bits = sh.gate_up_bits, .dec = dec.effectiveForRate(rate), .shared_first = shared_first };
     const pair = try stageFor(key, sh);
     const pair_ov = try kernels.applyOuts(s, pair.kernel, &.{ prep[0], prep[1], bank.gate.trellis, bank.up.trellis, ids, x, sh.gate.weight, sh.gate.scales, sh.gate.biases, sh.up.weight, sh.up.scales, sh.up.biases, sh.sigmoid }, pair.cfg, 3);
     defer _ = mlx.mlx_vector_array_free(pair_ov);

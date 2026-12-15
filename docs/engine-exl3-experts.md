@@ -99,7 +99,7 @@ guards, funnel/tile-major admission, and `NAX_TUNED` / `NAX_ULTRA_K6` dense-rows
     serialized device loads and cut `n = 40/48/56` NAX throughput ~2.1x on M5 Ultra; the branch-free form recovers
     2.08x–2.26x and shrinks `sushi.metallib` by `-7,568 B`), and n80 builds its four pairs from four adjacent words,
     one funnel each (`nax_k5_frag`: the sorted prefill and the K5 trunk rows; [perf-baselines](perf-baselines.md#m5u-stq27)).
-- **The window is a pack field** (`expert_quant.window`, absent = 16, 8..16 admitted): the codeword is masked to the
+- **The window is a pack field** (`expert_quant.window`, absent = 16, PAIR1 also admits 18 and `16+18`): the codeword is masked to the
   window in the one helper every weight kernel inlines, and kernel slots are keyed by codebook AND window. A w16
   bitstream decodes to different weights at every other window, so a window can never come from a flag.
 - **The codebook follows the MODEL at every dispatch**: `exl3.moe` calls `kernels.setDecodeParams`
@@ -133,7 +133,9 @@ guards, funnel/tile-major admission, and `NAX_TUNED` / `NAX_ULTRA_K6` dense-rows
   compile time (the `exl3_pairh`, `exl3_decode2` and `exl3_slot` macros hand `N` to templates), so a rate has no
   kernel copy of its own and a rate with no row fails to compile. A reader must hand `exl3_pairh` a trellis-adjacent
   (even, odd) pair, which every reader does, and the generic one-tile reader decodes a weight through `exl3_slot`,
-  which reads its partner's window. The 2^12 folds like STD1's. Window 16 only.
+  which reads its partner's window. The 2^12 folds like STD1's. For `16+18`, single-rate dispatch resolves the physical width
+  before binding the mask. Mixed-rate Metal kernels specialize mask `0x40000` at each constant N, selecting W16
+  below n44 and W18 from n44 through n64. The shared projection has its own physical mask.
 - **The lane, one-row, cooperative-rows and prefill-grid kernels serve the codebooks `Codebook.servesLaneFastPaths` names**
   (MCG, std1, spec1, pair1), each held to its own bytes.
 - **A shard's `__metadata__` stamp is CHECKED against `expert_quant` before upload**

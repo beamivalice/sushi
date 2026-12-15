@@ -396,12 +396,13 @@ pub fn linearGeo(s: mlx.mlx_stream, x: mlx.mlx_array, rows: c_int, p: root.Proj,
         l.in_dt = .bfloat16;
         l.out_dt = .float32;
     }
+    const eff = dec.effectiveForRate(.{ .n = l.n });
     if (geo.key.bounds == null) {
-        if (try project_rows_dispatch.tryPinnedCountedBf16(s, x, p.trellis, p.suh, p.svh, r.g, dec, r.counted, opts.rows.out_f32)) |y| return y;
+        if (try project_rows_dispatch.tryPinnedCountedBf16(s, x, p.trellis, p.suh, p.svh, r.g, eff, r.counted, opts.rows.out_f32)) |y| return y;
     } else {
         if (try project_rows.tryCountedBf16(s, x, p.trellis, p.suh, p.svh, l, r.g, @splat(l.out_dim))) |y| return y;
     }
-    return try project_rows.launchRows(s, x, p.trellis, p.suh, p.svh, l, r.g, try project_rows.rowsKernel(r.g), null, if (opts.rows.out_f32) null else r.pin);
+    return try project_rows.launchRows(s, x, p.trellis, p.suh, p.svh, l, r.g, try project_rows.rowsKernelFor(r.g, eff), null, if (opts.rows.out_f32) null else r.pin);
 }
 
 /// `x` [rows, in] (rows <= `project_rows.rowsMax(opts.rows)`) through every linear of `sh` in one multi-row launch: `outs[s]` is
@@ -447,11 +448,12 @@ pub fn linearSharedGeo(s: mlx.mlx_stream, x: mlx.mlx_array, rows: c_int, sh: Sha
         l.in_dt = .bfloat16;
         l.out_dt = .float32;
     }
+    const eff = dec.effectiveForRate(.{ .n = l.n });
     const y = (if (geo.key.bounds != null and std.mem.eql(c_int, &geo.key.bounds.?, &bounds))
-        try project_rows_dispatch.tryPinnedCountedBf16(s, x, sh.p.trellis, sh.p.suh, sh.p.svh, r.g, dec, r.counted, opts.rows.out_f32)
+        try project_rows_dispatch.tryPinnedCountedBf16(s, x, sh.p.trellis, sh.p.suh, sh.p.svh, r.g, eff, r.counted, opts.rows.out_f32)
     else
         try project_rows.tryCountedBf16(s, x, sh.p.trellis, sh.p.suh, sh.p.svh, l, r.g, bounds)) orelse
-        try project_rows.launchRows(s, x, sh.p.trellis, sh.p.suh, sh.p.svh, l, r.g, try project_rows.rowsKernel(r.g), bounds, if (opts.rows.out_f32) null else r.pin);
+        try project_rows.launchRows(s, x, sh.p.trellis, sh.p.suh, sh.p.svh, l, r.g, try project_rows.rowsKernelFor(r.g, eff), bounds, if (opts.rows.out_f32) null else r.pin);
     defer _ = mlx.mlx_array_free(y);
     var flat = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(flat);
@@ -496,7 +498,8 @@ pub fn linearSharedNormed(s: mlx.mlx_stream, x: mlx.mlx_array, sh: Shared, dec: 
     try dec.requireTable();
     kernels.setDecodeParams(dec);
     const pin: ?project_rows.PinnedCfg = if (sh.geo) |geo| (if (!thru and l.out_dt == .bfloat16 and opts.rows.exact == geo.key.exact) (if (geo.row(rows)) |r| (if (std.meta.eql(r.g, g)) r.pin else null) else null) else null) else null;
-    const y = try project_rows.launchRowsNormed(s, x, sh.p.trellis, sh.p.suh, sh.p.svh, l, g, if (thru) try project_rows.rowsThruKernel(g) else try project_rows.rowsKernel(g), bounds, pin, norm);
+    const eff = dec.effectiveForRate(.{ .n = l.n });
+    const y = try project_rows.launchRowsNormed(s, x, sh.p.trellis, sh.p.suh, sh.p.svh, l, g, if (thru) try project_rows.rowsThruKernelFor(g, eff) else try project_rows.rowsKernelFor(g, eff), bounds, pin, norm);
     defer _ = mlx.mlx_array_free(y);
     var flat = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(flat);
@@ -536,7 +539,8 @@ fn prepareNormedRing(x: mlx.mlx_array, sh: Shared, dec: exl3.Decode, opts: Opts,
 /// and the updated KV ring `[cap, kv_dim]` in one finish dispatch, eliminating `ropeKvRing`.
 pub fn linearSharedNormedRing(s: mlx.mlx_stream, x: mlx.mlx_array, sh: Shared, dec: exl3.Decode, opts: Opts, norm: project_rows.Norm, kr: project_rows.KvRing) !?project_rows.NormedRingOut {
     const plan = try prepareNormedRing(x, sh, dec, opts, norm, kr) orelse return null;
-    return try project_rows.launchRowsNormedRing(s, x, sh.p.trellis, sh.p.suh, sh.p.svh, plan.l, plan.g, try project_rows.rowsKernel(plan.g), plan.bounds, plan.pin, norm, kr);
+    const eff = dec.effectiveForRate(.{ .n = plan.l.n });
+    return try project_rows.launchRowsNormedRing(s, x, sh.p.trellis, sh.p.suh, sh.p.svh, plan.l, plan.g, try project_rows.rowsKernelFor(plan.g, eff), plan.bounds, plan.pin, norm, kr);
 }
 
 /// `linearWith` for a one-bank query projection whose `rp.hd`-channel heads leave tail-rotated by `rp.rd` in-register,

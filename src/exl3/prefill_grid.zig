@@ -86,9 +86,7 @@ pub fn tryMoe(s: mlx.mlx_stream, x: Arr, bank: api.Bank, indices: Arr, scores: A
     if (result != null) calls += 1;
     return result;
 }
-pub fn moe(s: mlx.mlx_stream, x: Arr, bank: api.Bank, indices: Arr, scores: Arr, dec: api.format.Decode) !?Arr {
-    if (!dec.codebook.servesLaneFastPaths() or !eligible(s, x, bank, indices, scores)) return null;
-    base.setDecodeParams(dec);
+fn kernelFor(dec: api.format.Decode) ?mlx.mlx_fast_metal_kernel {
     const c = kernel_src.slotRow(dec, false);
     const w = dec.window.index();
     // A probe eval drains the GPU, so a failed kernel is declined for good.
@@ -99,7 +97,17 @@ pub fn moe(s: mlx.mlx_stream, x: Arr, bank: api.Bank, indices: Arr, scores: Arr,
         if (!@import("builtin").is_test) log.info("[exl3-prefill] prefill grid transpose declined (kernel probe failed); the clamped sorted GEMM serves prefill\n", .{});
         return null;
     };
-    const kernel = slot.*.?;
+    return slot.*.?;
+}
+pub fn moe(s: mlx.mlx_stream, x: Arr, bank: api.Bank, indices: Arr, scores: Arr, dec: api.format.Decode) !?Arr {
+    if (!dec.codebook.servesLaneFastPaths() or !eligible(s, x, bank, indices, scores)) return null;
+    base.setDecodeParams(dec);
+    const gate_dec = dec.effectiveForRate(try base.packedRate(mlx.getShape(bank.gate.trellis)[3]));
+    const up_dec = dec.effectiveForRate(try base.packedRate(mlx.getShape(bank.up.trellis)[3]));
+    const down_dec = dec.effectiveForRate(try base.packedRate(mlx.getShape(bank.down.trellis)[3]));
+    const gate_kernel = kernelFor(gate_dec) orelse return null;
+    const up_kernel = kernelFor(up_dec) orelse return null;
+    const down_kernel = kernelFor(down_dec) orelse return null;
     var flat = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(flat);
     var ids = mlx.mlx_array_new();
@@ -128,13 +136,13 @@ pub fn moe(s: mlx.mlx_stream, x: Arr, bank: api.Bank, indices: Arr, scores: Arr,
     };
     if (metadata.inverse.ctx == null) return error.ExpectedInverseRouting;
     const tab = metadata.table;
-    const gate = try project(s, kernel, prep[0], bank.gate.trellis, sorted, tab.starts, tab.nlives, tab.nwin);
+    const gate = try project(s, gate_kernel, prep[0], bank.gate.trellis, sorted, tab.starts, tab.nlives, tab.nwin);
     defer _ = mlx.mlx_array_free(gate);
-    const up = try project(s, kernel, prep[1], bank.up.trellis, sorted, tab.starts, tab.nlives, tab.nwin);
+    const up = try project(s, up_kernel, prep[1], bank.up.trellis, sorted, tab.starts, tab.nlives, tab.nwin);
     defer _ = mlx.mlx_array_free(up);
     const middle = try support.middle(s, gate, up, bank.gate.svh, bank.up.svh, bank.down.suh, sorted, 2048, 16384, 10);
     defer _ = mlx.mlx_array_free(middle);
-    const down = try project(s, kernel, middle, bank.down.trellis, sorted, tab.starts, tab.nlives, tab.nwin);
+    const down = try project(s, down_kernel, middle, bank.down.trellis, sorted, tab.starts, tab.nlives, tab.nwin);
     defer _ = mlx.mlx_array_free(down);
     const result = try support.finish(s, down, metadata.inverse, bank.down.svh, ids, sc, 4096, 2048, 8, .bfloat16);
     defer _ = mlx.mlx_array_free(result);

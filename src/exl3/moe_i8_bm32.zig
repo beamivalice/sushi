@@ -214,7 +214,8 @@ pub fn gemmSortedFor(
         ss[0] != sh[0] or ss[1] != @divExact(tiles.it, 8) or !kernels.gemmNaxOn() or tab.nwin <= 0 or win <= 0 or
         win > kernels.GEMM_I8_WINDOW_MAX_ROWS or !serves(tiles, order)) return error.BadExl3Shape;
     const rate = try kernels.packedRate(ts[3]);
-    const ws = exl3.int8WeightScale(dec, rate) orelse return error.BadExl3Shape;
+    const eff_dec = dec.effectiveForRate(rate);
+    const ws = exl3.int8WeightScale(eff_dec, rate) orelse return error.BadExl3Shape;
     const out_dim = tiles.ot * 16;
     const yx = kernels.gemmGridYx(sh[1], out_dim, tab.nwin, win);
     const eff_win: c_int = if (yx) win + 65536 else win;
@@ -231,7 +232,7 @@ pub fn gemmSortedFor(
     };
     const dims = try grid(out_dim, tab.nwin, yx);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, dims[0], dims[1], 1));
-    const k = try kernel(dec, order);
+    const k = try kernel(eff_dec, order);
     const inputs = [_]mlx.mlx_array{ x, xs, trellis, eids, tab.starts, tab.nlives };
     const ov = if (into) |t|
         try kernels.applyOutsInto(s, k, &inputs, cfg, 1, t)

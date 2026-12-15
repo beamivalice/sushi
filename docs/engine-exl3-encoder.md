@@ -18,7 +18,7 @@ registers, a tile runs 1024 threads over one
 cost row in threadgroup memory (read the predecessors, barrier, write) and reads each codeword's value from a decode table
 the hash itself fills, a packed word's edges as half4 loads; other plans keep two cost rows and hash. Every edge scores
 the same candidates in the same order either way, so the codes do not change. Rates are the
-even halfword counts the loader admits (`n` 24..128, K1.5 to K8), windows 12..16, codebooks SPEC1 and PAIR1. A bad rate, window, codebook,
+even halfword counts the loader admits (`n` 24..128, K1.5 to K8), SPEC1 windows 12..16 and PAIR1 at n24..64 with W16, W18 (n44..64), or `16+18` (W18 from n44). A bad rate, window, codebook,
 or packed length is a named error.
 
 A launch starts at 1024 threads per threadgroup and never assumes a pipeline accepts them: MLX refuses a launch above the

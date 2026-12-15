@@ -123,7 +123,7 @@ fn buildMixedRateBody(a: std.mem.Allocator, kind: common.RgKind, group: u32, com
     // so route lane reads through `exl3_lane_fc`/`exl3_lane_word_fc` (constant-folded per `constexpr uint N`).
     base = try common.replaceOptAlloc(a, base, "exl3_lane_bits<N>", "uint3");
     base = try common.replaceOptAlloc(a, base, "exl3_lane<N>(", "exl3_lane_fc(N, ");
-    base = try common.replaceOptAlloc(a, base, "exl3_lane_word(", "exl3_lane_word_fc(");
+    base = try common.replaceOptAlloc(a, base, "exl3_lane_word(", "exl3_lane_word_fc(N, ");
     if (kind == .down) {
         base = try common.addFcClamp(a, base);
     }
