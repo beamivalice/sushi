@@ -39,7 +39,7 @@ pub fn build(b: *std.Build) void {
     const macos_sdk = deps.resolveMacosSdk(b, target);
     const macos_sdk_frameworks: ?[]const u8 = if (macos_sdk) |sdk| b.fmt("{s}/System/Library/Frameworks", .{sdk}) else null;
     const enable_mlx = b.option(bool, "enable-mlx", "Link libmlxc and enable MLX interop paths in src/tensor and src/mlx.zig (default: true)") orelse true;
-    const encoder_no_mlx = b.option(bool, "encoder-no-mlx", "Build test-encoder with enable_mlx=false and zero libmlxc linkage (default: false until Wave 3 Commit 1 merges)") orelse !enable_mlx;
+    const encoder_no_mlx = b.option(bool, "encoder-no-mlx", "Build test-encoder with enable_mlx=false and zero libmlxc linkage (default: true)") orelse true;
 
     if (target.result.os.tag == .macos) {
         deps.verifyBrewDeps(b);

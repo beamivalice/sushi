@@ -1117,6 +1117,7 @@ pub fn mlx_fast_metal_kernel_config_free(cls: mlx_fast_metal_kernel_config) c_in
     }
     engine.forgetConfig(cls);
     kernel_keys.configFree(cls);
+    if (comptime !enable_mlx) return 0;
     if (atRest() != null) if (owed.configs.append(std.heap.c_allocator, cls)) |_| return 0 else |_| {};
     return raw_kernel.mlx_fast_metal_kernel_config_free(cls);
 }
