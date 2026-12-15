@@ -278,7 +278,10 @@ pub fn resolveRuleSpec(rule: Rule, base_rate: format.Rate, base_dec: format.Deco
     const cb = rule.codebook orelse base_dec.codebook;
     const same_cb = rule.codebook == null or rule.codebook.? == base_dec.codebook;
     const win_opt: ?format.Window = rule.window orelse if (same_cb and rule.table_name.len == 0) base_dec.window else null;
-    const base_table: []const u8 = if (base_dec.table) |tid| codebook_tables.tables[tid].name else "";
+    const base_table: []const u8 = if (base_dec.table) |tid|
+        (codebook_tables.tableAt(tid, base_dec.codebook) orelse return error.CodebookTableMismatch).name
+    else
+        "";
     const table_name: []const u8 = if (rule.table_name.len > 0)
         rule.table_name
     else if (same_cb and rule.window == null)
@@ -530,6 +533,8 @@ const StqTensorMeta = struct {
     transposed: bool = true,
 
     fn decodeSpec(self: *const StqTensorMeta) !format.Decode {
+        if (self.codebook != .spec1 and self.codebook != .pair1) return error.CodebookUnsupported;
+        if (self.codebook == .pair1 and self.window != .w16) return error.Pair1WindowNot16;
         const rate: format.Rate = .{ .n = self.n };
         const tid: ?u8 = if (self.table_name.len > 0) blk: {
             const tb = codebook_tables.lookup(self.table_name) orelse return error.Exl3CodebookTableUnknown;
@@ -547,7 +552,7 @@ const StqTensorMeta = struct {
             .pair1 => {
                 if (self.codebook.pair(rate) == null) return error.Exl3CodebookTableRateMissing;
             },
-            .std1, .mcg, .mul1, .alpha => return error.CodebookUnsupported,
+            .std1, .mcg, .mul1, .alpha => unreachable,
         }
         return dec;
     }
@@ -1173,7 +1178,10 @@ fn quantizeOneFile(
         const it = pad_in / 16;
         const ot = pad_out / 16;
         const n = spec.rate.n;
-        const table_name: []const u8 = if (spec.dec.table) |tid| codebook_tables.tables[tid].name else "";
+        const table_name: []const u8 = if (spec.dec.table) |tid|
+            (codebook_tables.tableAt(tid, spec.dec.codebook) orelse return error.CodebookTableMismatch).name
+        else
+            "";
 
         const slice_elems = std.math.mul(usize, orig_in, orig_out) catch return error.ShapeMismatch;
         const elem_count = std.math.mul(usize, slices, slice_elems) catch return error.ShapeMismatch;
@@ -1329,8 +1337,12 @@ fn quantizeOneFile(
     var k_buf: [16]u8 = undefined;
     var win_buf: [8]u8 = undefined;
     const k_str = widest_rate.kText(&k_buf);
-    const shard_table_name: []const u8 = if (shard_dec.table) |tid| codebook_tables.tables[tid].name else "";
-    const shard_table_digest: []const u8 = if (shard_dec.table) |tid| codebook_tables.tables[tid].digest else "";
+    const shard_table: ?*const codebook_tables.Table = if (shard_dec.table) |tid|
+        (codebook_tables.tableAt(tid, shard_dec.codebook) orelse return error.CodebookTableMismatch)
+    else
+        null;
+    const shard_table_name: []const u8 = if (shard_table) |tb| tb.name else "";
+    const shard_table_digest: []const u8 = if (shard_table) |tb| tb.digest else "";
     const win_str = try std.fmt.bufPrint(&win_buf, "{d}", .{shard_dec.window.bits()});
 
     var meta_pairs = std.ArrayList([2][]const u8).empty;
@@ -2593,5 +2605,100 @@ test "stq_tensor: vectorized dtype conversions and blocked transpose match scala
                 try t.expectEqual(@as(u32, @bitCast(w_v)), @as(u32, @bitCast(g_v)));
             }
         }
+    }
+}
+
+test "stq_tensor: dequant/verify refuses pair1 with window != 16 even without table key, and refuses retired std1/mcg/mul1" {
+    const t = std.testing;
+    const io = t.io;
+
+    // 1. Direct StqTensorMeta.decodeSpec: pair1 without "table" and window != 16 must be refused,
+    //    never silently mask 16-bit PAIR1 codewords down to 12/15/8 bits!
+    const bad_pair1_cases = [_][]const u8{
+        \\{"orig_shape":[128,128],"padded_in":128,"padded_out":128,"n":32,"codebook":"pair1","window":15,"tile_order":"pack","transposed":true}
+        ,
+        \\{"orig_shape":[128,128],"padded_in":128,"padded_out":128,"n":32,"codebook":"pair1","window":12,"tile_order":"pack","transposed":true}
+        ,
+        \\{"orig_shape":[128,128],"padded_in":128,"padded_out":128,"n":32,"codebook":"pair1","window":8,"tile_order":"pack","transposed":true}
+        ,
+    };
+    for (bad_pair1_cases) |json_txt| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, json_txt, .{});
+        defer parsed.deinit();
+        const meta = try StqTensorMeta.parse(parsed.value);
+        try t.expectError(error.Pair1WindowNot16, meta.decodeSpec());
+    }
+
+    // 1b. Retired std1 at n=96 (outside std1 table range) still refuses as CodebookUnsupported first.
+    {
+        const json_txt =
+            \\{"orig_shape":[128,128],"padded_in":128,"padded_out":128,"n":96,"codebook":"std1","table":"std1","window":15,"tile_order":"pack","transposed":true}
+        ;
+        const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, json_txt, .{});
+        defer parsed.deinit();
+        const meta = try StqTensorMeta.parse(parsed.value);
+        try t.expectError(error.CodebookUnsupported, meta.decodeSpec());
+    }
+
+    // 2. End-to-end bento dequant on an existing retired std1 / mcg / mul1 STQ file refuses cleanly with CodebookUnsupported.
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_path = tmp_buf[0..try tmp.dir.realPath(io, &tmp_buf)];
+
+    const retired_metas = [_]struct { fname: []const u8, meta: []const u8 }{
+        .{ .fname = "retired_std1.safetensors", .meta = "{\"w\":{\"orig_shape\":[128,128],\"padded_in\":128,\"padded_out\":128,\"n\":32,\"codebook\":\"std1\",\"table\":\"std1\",\"window\":15,\"tile_order\":\"pack\",\"transposed\":true}}" },
+        .{ .fname = "retired_mcg.safetensors", .meta = "{\"w\":{\"orig_shape\":[128,128],\"padded_in\":128,\"padded_out\":128,\"n\":32,\"codebook\":\"mcg\",\"window\":15,\"tile_order\":\"pack\",\"transposed\":true}}" },
+        .{ .fname = "retired_mul1.safetensors", .meta = "{\"w\":{\"orig_shape\":[128,128],\"padded_in\":128,\"padded_out\":128,\"n\":32,\"codebook\":\"mul1\",\"window\":15,\"tile_order\":\"pack\",\"transposed\":true}}" },
+    };
+    const trellis_zero = try t.allocator.alloc(u16, 8 * 8 * 32);
+    defer t.allocator.free(trellis_zero);
+    @memset(trellis_zero, 0);
+    const scale_one = try t.allocator.alloc(u16, 128);
+    defer t.allocator.free(scale_one);
+    @memset(scale_one, format.f32ToF16Bits(1.0));
+
+    for (retired_metas) |rm| {
+        var wr = StqShardWriter.init(t.allocator, rm.fname, false);
+        defer wr.deinit();
+        try wr.add("w.trellis", "U16", &.{ 8, 8, 32 }, std.mem.sliceAsBytes(trellis_zero), false);
+        try wr.add("w.suh", "F16", &.{128}, std.mem.sliceAsBytes(scale_one), false);
+        try wr.add("w.svh", "F16", &.{128}, std.mem.sliceAsBytes(scale_one), false);
+        try wr.flush(io, tmp.dir, rm.fname, &.{
+            .{ "format", "stq" },
+            .{ "stq_tensors", rm.meta },
+        });
+        const in_path = try std.fmt.allocPrint(t.allocator, "{s}/{s}", .{ tmp_path, rm.fname });
+        defer t.allocator.free(in_path);
+        const out_path = try std.fmt.allocPrint(t.allocator, "{s}/out_{s}", .{ tmp_path, rm.fname });
+        defer t.allocator.free(out_path);
+        try t.expectError(error.CodebookUnsupported, run(t.allocator, io, .{
+            .mode = .dequantize,
+            .in_path = in_path,
+            .out_path = out_path,
+        }, null, null));
+    }
+
+    // 3. End-to-end bento dequant on a corrupt PAIR1 STQ file with window=12 and omitted "table"
+    //    must refuse instead of silently writing corrupted weights.
+    {
+        var wr = StqShardWriter.init(t.allocator, "corrupt_pair1_w12.safetensors", false);
+        defer wr.deinit();
+        try wr.add("w.trellis", "U16", &.{ 8, 8, 32 }, std.mem.sliceAsBytes(trellis_zero), false);
+        try wr.add("w.suh", "F16", &.{128}, std.mem.sliceAsBytes(scale_one), false);
+        try wr.add("w.svh", "F16", &.{128}, std.mem.sliceAsBytes(scale_one), false);
+        try wr.flush(io, tmp.dir, "corrupt_pair1_w12.safetensors", &.{
+            .{ "format", "stq" },
+            .{ "stq_tensors", "{\"w\":{\"orig_shape\":[128,128],\"padded_in\":128,\"padded_out\":128,\"n\":32,\"codebook\":\"pair1\",\"window\":12,\"tile_order\":\"pack\",\"transposed\":true}}" },
+        });
+        const in_path = try std.fmt.allocPrint(t.allocator, "{s}/corrupt_pair1_w12.safetensors", .{tmp_path});
+        defer t.allocator.free(in_path);
+        const out_path = try std.fmt.allocPrint(t.allocator, "{s}/out_corrupt_pair1_w12.safetensors", .{tmp_path});
+        defer t.allocator.free(out_path);
+        try t.expectError(error.Pair1WindowNot16, run(t.allocator, io, .{
+            .mode = .dequantize,
+            .in_path = in_path,
+            .out_path = out_path,
+        }, null, null));
     }
 }

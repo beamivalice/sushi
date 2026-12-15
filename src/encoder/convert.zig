@@ -1084,7 +1084,7 @@ pub const LayerSession = struct {
             pack_lap.mark(.pack);
         }
         if (self.policy.classes == null and self.policy.naming == null) {
-            var quant_buf: [160]u8 = undefined;
+            var quant_buf: [shard.max_quant_json_len]u8 = undefined;
             _ = try shard.writeLayer(a, self.io, self.dir, self.ly.prefix, self.layer, .{
                 .gate = bank(self.geom, self.all_banks[0], 0, self.geom.experts),
                 .up = bank(self.geom, self.all_banks[0], 1, self.geom.experts),

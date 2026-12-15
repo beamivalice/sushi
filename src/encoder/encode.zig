@@ -59,7 +59,9 @@ pub fn searchable(dec: format.Decode, rate: format.Rate) bool {
 }
 
 pub fn pairSearchable(dec: format.Decode, rate: format.Rate) bool {
-    return dec.codebook == .pair1 and dec.window == .w16 and format.pair1Pair(rate) != null;
+    if (dec.codebook != .pair1 or dec.window != .w16) return false;
+    if (dec.table) |tid| if (codebook_tables.tableAt(tid, .pair1) == null) return false;
+    return format.pair1Pair(rate) != null;
 }
 
 /// A table the search can encode against: SPEC1 or PAIR1.
@@ -1132,4 +1134,35 @@ test "encode: vectorized DP steps, argminF16Below, and viterbiPass match scalar 
             try t.expectEqual(want, argminF16Below(buf, h_inf));
         }
     }
+}
+
+test "encode: Code.of and pairSearchable reject mismatched table codebooks and out-of-bounds table indices" {
+    const t = std.testing;
+    const rate: format.Rate = .{ .n = 32 };
+    const std1_tid = codebook_tables.indexOf("std1");
+    const pair1_tid = codebook_tables.indexOf("pair1-w16-v1");
+    const spec1_tid = codebook_tables.indexOf("spec1-w15");
+
+    // 1. A spec1 Decode carrying the retired std1 table index must be refused (never silently encode STD1).
+    const spec1_with_std1: format.Decode = .{ .codebook = .spec1, .window = .w15, .table = std1_tid };
+    try t.expect(Code.of(spec1_with_std1, rate) == null);
+    try t.expect(!searchable(spec1_with_std1, rate));
+    try t.expectError(error.CodebookUnsupported, Encoder.init(t.allocator, rate, spec1_with_std1));
+
+    // 2. A spec1 Decode carrying pair1-w16-v1 must be refused (never reinterpret pair1.rot as hashMask.mask!).
+    const spec1_with_pair1: format.Decode = .{ .codebook = .spec1, .window = .w15, .table = pair1_tid };
+    try t.expect(Code.of(spec1_with_pair1, rate) == null);
+    try t.expect(!searchable(spec1_with_pair1, rate));
+    try t.expectError(error.CodebookUnsupported, Encoder.init(t.allocator, rate, spec1_with_pair1));
+
+    // 3. An out-of-bounds table index must return null / CodebookUnsupported, never panic.
+    const spec1_oob: format.Decode = .{ .codebook = .spec1, .window = .w15, .table = 255 };
+    try t.expect(Code.of(spec1_oob, rate) == null);
+    try t.expect(spec1_oob.hashMask(rate) == null);
+    try t.expect(codebook_tables.tabledPair(255, rate) == null);
+    try t.expect(codebook_tables.tabledPair(pair1_tid, rate) == null);
+
+    // 4. A pair1 Decode carrying a mismatched or out-of-bounds table index is refused too.
+    try t.expect(!pairSearchable(.{ .codebook = .pair1, .window = .w16, .table = spec1_tid }, rate));
+    try t.expect(!pairSearchable(.{ .codebook = .pair1, .window = .w16, .table = 255 }, rate));
 }

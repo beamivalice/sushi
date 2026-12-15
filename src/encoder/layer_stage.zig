@@ -188,7 +188,7 @@ pub fn writePlaceholderExperts(allocator: std.mem.Allocator, io: std.Io, root: s
         @memset(svh, format.f32ToF16Bits(1.0));
         banks[made] = .{ .experts = geom.experts, .in_features = in, .out_features = out, .trellis = trellis, .suh = suh, .svh = svh };
     }
-    var quant_buf: [160]u8 = undefined;
+    var quant_buf: [shard.max_quant_json_len]u8 = undefined;
     root.deleteFile(io, "layer-0.safetensors") catch {};
     _ = try shard.writeLayer(allocator, io, root, shard.trunk_prefix, 0, .{ .gate = banks[0], .up = banks[1], .down = banks[2], .rate = rate, .dec = dec }, &quant_buf);
 }

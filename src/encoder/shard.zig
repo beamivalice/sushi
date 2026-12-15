@@ -34,17 +34,31 @@ pub fn mtpShardFileName(buf: []u8, layer: u32) ![]const u8 {
     return std.fmt.bufPrint(buf, "mtp-{d}.safetensors", .{layer});
 }
 
+/// Maximum JSON length `writeLayer` formats into `quant_buf` for any shipped codebook table.
+pub const max_quant_json_len: usize = blk: {
+    var max_name: usize = 0;
+    for (api.codebook_tables.tables) |tb| max_name = @max(max_name, tb.name.len);
+    // `{"format":"stq","k":2.875,"codebook":"pair1","window":16,"codebook_table":"<name>","codebook_digest":"<8hex>"}`
+    break :blk 128 + max_name;
+};
+
+fn validateDecode(dec: format.Decode) !void {
+    if (dec.codebook != .pair1 and dec.codebook != .spec1) return error.CodebookUnsupported;
+    if (dec.table) |tid| {
+        if (api.codebook_tables.tableAt(tid, dec.codebook) == null) return error.CodebookUnsupported;
+    }
+}
+
 /// Writes `layer-{d}.safetensors` (`mtp-{d}.safetensors` for the MTP head) for a qwen4_exp bank; `prefix` is
 /// `language_model.model` or `language_model.mtp`.
 /// Does not touch `config.json`. Returns the `expert_quant` object, copied into `quant_buf`, for
 /// the pack assembler to merge. A crash leaves the temp name, never a truncated shard.
 pub fn writeLayer(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, prefix: []const u8, layer: u32, banks: Layer, quant_buf: []u8) ![]const u8 {
-    const one = [_]Group{.{ .banks = .{ banks.gate, banks.up, banks.down }, .rates = @splat(banks.rate) }};
-    try writeShard(allocator, io, dir, prefix, layer, &one, false, banks.dec, banks.provenance);
+    try validateDecode(banks.dec);
     var k_buf: [16]u8 = undefined;
-    if (banks.dec.table) |tid| {
+    const quant_json = if (banks.dec.table) |tid| blk: {
         const tb = &api.codebook_tables.tables[tid];
-        return std.fmt.bufPrint(quant_buf, "{{\"format\":\"{s}\",\"k\":{s},\"codebook\":\"{s}\",\"window\":{d},\"codebook_table\":\"{s}\",\"codebook_digest\":\"{s}\"}}", .{
+        break :blk try std.fmt.bufPrint(quant_buf, "{{\"format\":\"{s}\",\"k\":{s},\"codebook\":\"{s}\",\"window\":{d},\"codebook_table\":\"{s}\",\"codebook_digest\":\"{s}\"}}", .{
             formatName(banks.dec.codebook),
             banks.rate.kText(&k_buf),
             @tagName(banks.dec.codebook),
@@ -52,8 +66,15 @@ pub fn writeLayer(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, pre
             tb.name,
             tb.digest,
         });
-    }
-    return std.fmt.bufPrint(quant_buf, "{{\"format\":\"{s}\",\"k\":{s},\"codebook\":\"{s}\",\"window\":{d}}}", .{ formatName(banks.dec.codebook), banks.rate.kText(&k_buf), @tagName(banks.dec.codebook), banks.dec.window.bits() });
+    } else try std.fmt.bufPrint(quant_buf, "{{\"format\":\"{s}\",\"k\":{s},\"codebook\":\"{s}\",\"window\":{d}}}", .{
+        formatName(banks.dec.codebook),
+        banks.rate.kText(&k_buf),
+        @tagName(banks.dec.codebook),
+        banks.dec.window.bits(),
+    });
+    const one = [_]Group{.{ .banks = .{ banks.gate, banks.up, banks.down }, .rates = @splat(banks.rate) }};
+    try writeShard(allocator, io, dir, prefix, layer, &one, false, banks.dec, banks.provenance);
+    return quant_json;
 }
 
 /// One rate group of a layer: gate, up and down banks over the same experts, each at its own rate.
@@ -95,7 +116,9 @@ fn writeShard(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, prefix:
 }
 
 fn writeNamed(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, naming: Naming, groups: []const Group, named: bool, dec: format.Decode, provenance: []const [2][]const u8) !void {
+    try validateDecode(dec);
     if (dec.window.bits() < 12 or dec.window.bits() > 16) return error.WindowUnsupported;
+    if (dec.codebook == .pair1 and dec.window != .w16) return error.WindowUnsupported;
     for (groups) |g| for (g.banks, g.rates) |b, rate| {
         if (rate.n % 2 != 0 or rate.n < format.Rate.min_n or rate.n > format.Rate.max_n) return error.RateUnsupported;
         if (!bankOk(b, rate) or b.experts != g.banks[0].experts) return error.BankShape;
@@ -674,4 +697,59 @@ test "shard: a file written in chunks has the bytes of one write" {
         try t.expectEqualSlices(u8, &bytes, got);
         try tmp.dir.deleteFile(io, "out.bin");
     }
+}
+
+test "shard: writeLayer fails cleanly on undersized quant_buf, retired codebooks, or invalid table without publishing" {
+    const t = std.testing;
+    const io = t.io;
+    const rate = format.Rate{ .n = 42 }; // K=2.625 -> 118 bytes with pair1-w16-v1
+    const dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = api.codebook_tables.indexOf("pair1-w16-v1") };
+    var prng = std.Random.DefaultPrng.init(77);
+    const bank = try fillBank(t.allocator, &prng, 1, 128, 128, rate);
+    defer t.allocator.free(bank.trellis);
+    defer t.allocator.free(bank.suh);
+    defer t.allocator.free(bank.svh);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    // 1. Undersized quant_buf must fail before publishing layer-0.safetensors.
+    var small_buf: [96]u8 = undefined;
+    try t.expectError(error.NoSpaceLeft, writeLayer(t.allocator, io, tmp.dir, trunk_prefix, 0, .{
+        .gate = bank,
+        .up = bank,
+        .down = bank,
+        .rate = rate,
+        .dec = dec,
+    }, &small_buf));
+    try t.expectError(error.FileNotFound, tmp.dir.access(io, "layer-0.safetensors", .{}));
+
+    // 2. Retired codebooks must be refused with CodebookUnsupported without publishing.
+    var quant_buf: [160]u8 = undefined;
+    for ([_]format.Codebook{ .mcg, .mul1, .std1, .alpha }) |retired| {
+        try t.expectError(error.CodebookUnsupported, writeLayer(t.allocator, io, tmp.dir, trunk_prefix, 0, .{
+            .gate = bank,
+            .up = bank,
+            .down = bank,
+            .rate = rate,
+            .dec = .{ .codebook = retired, .window = .w15 },
+        }, &quant_buf));
+        try t.expectError(error.FileNotFound, tmp.dir.access(io, "layer-0.safetensors", .{}));
+    }
+
+    // 3. Out-of-bounds or mismatched table index must be refused without panicking or publishing.
+    try t.expectError(error.CodebookUnsupported, writeLayer(t.allocator, io, tmp.dir, trunk_prefix, 0, .{
+        .gate = bank,
+        .up = bank,
+        .down = bank,
+        .rate = rate,
+        .dec = .{ .codebook = .spec1, .window = .w15, .table = 255 },
+    }, &quant_buf));
+    try t.expectError(error.FileNotFound, tmp.dir.access(io, "layer-0.safetensors", .{}));
+    try t.expectError(error.CodebookUnsupported, writeLayer(t.allocator, io, tmp.dir, trunk_prefix, 0, .{
+        .gate = bank,
+        .up = bank,
+        .down = bank,
+        .rate = rate,
+        .dec = .{ .codebook = .spec1, .window = .w15, .table = api.codebook_tables.indexOf("pair1-w16-v1") },
+    }, &quant_buf));
+    try t.expectError(error.FileNotFound, tmp.dir.access(io, "layer-0.safetensors", .{}));
 }
