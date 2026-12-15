@@ -1264,6 +1264,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
             sayStages(sink, "layer trunk", layer, &tw.stages, seconds(t0, io));
         }
         summary.layers_written += 1;
+        if (metal_ctx.default()) |mctx| mctx.drainPool() else |_| {}
     }
     try async_writer.wait();
     if (opts.only_layers != null) return summary;
@@ -1314,11 +1315,14 @@ fn finalizePackConfig(io: std.Io, out: std.Io.Dir, config: []const u8) !void {
 fn writeEmbed(tw: *TrunkWriter) !void {
     const loc = tw.src.tensors.get("embed.weight") orelse return error.SourceTensorMissing;
     if (!std.mem.eql(u8, loc.dtype, "BF16") or loc.shape.len != 2) return error.EmbedDtype;
-    const raw = try tw.src.readAllAlloc(tw.a, "embed.weight");
-    defer tw.a.free(raw);
     const rows = loc.shape[0];
     const cols = loc.shape[1];
-    var q = try source.quantizeAffineBf16(tw.a, @alignCast(std.mem.bytesAsSlice(u16, raw)), rows, cols, embed_bits, embed_group);
+    const elems = rows * cols;
+    if (loc.end - loc.start != elems * @sizeOf(u16)) return error.TruncatedSafetensors;
+    const raw = try tw.a.alloc(u16, elems);
+    defer tw.a.free(raw);
+    try tw.src.readRange(loc, 0, std.mem.sliceAsBytes(raw));
+    var q = try source.quantizeAffineBf16(tw.a, raw, rows, cols, embed_bits, embed_group);
     defer q.deinit(tw.a);
     try tw.builder.add("embed.weight", "U32", &.{ rows, q.w_cols }, std.mem.sliceAsBytes(q.weight));
     try tw.builder.add("embed.scales", "BF16", &.{ rows, q.s_cols }, std.mem.sliceAsBytes(q.scales));

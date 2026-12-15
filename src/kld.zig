@@ -496,7 +496,10 @@ pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) !*Load
     }
     applyKldModelSettings(io, allocator, &self.config, opts);
     if (opts.disable_cooler) cooler_side.stamp(&self.config, false, true);
-    if (opts.force_cooler) cooler_side.forTest(&self.config, true);
+    if (opts.force_cooler) {
+        cooler_side.stamp(&self.config, true, false);
+        cooler_side.forTest(&self.config, true);
+    }
     if (opts.test_skip_warm) self.config.test_skip_warm = true;
     // `kld` runs on the Sushi Cooler engine (`qwen4_cooler`/`dsv41` `coolerGap` is null there), exactly like `serve`,
     // so `arch_flags.supportsLoop` is true on a loop-capable arch and `applyModelSettings`'s

@@ -138,6 +138,7 @@ pub fn build(b: *std.Build) void {
 
     const exe = b.addExecutable(.{ .name = "sushi", .root_module = mod });
     exe.headerpad_max_install_names = true;
+    exe.stack_size = 32 * 1024 * 1024;
 
     const sushi_metallibs = metallib.addSushiMetallib(b, archs, folders);
     const install_metallib = b.addInstallFileWithDir(sushi_metallibs.ship, .lib, "sushi.metallib");
@@ -355,6 +356,7 @@ pub fn build(b: *std.Build) void {
                 .test_runner = testRunner(b),
                 .max_rss = d.compile_gib * tp.gib,
             });
+            if (d.scoped_arch == null) compile.stack_size = 32 * 1024 * 1024;
             test_build.dependOn(&b.addInstallArtifact(compile, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
 
             var runs_any = false;

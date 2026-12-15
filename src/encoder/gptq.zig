@@ -78,6 +78,7 @@ pub const Factor = struct {
         for (0..n) |i| {
             dead[i] = h[i * n + i] == 0;
             hd[i] = if (dead[i]) 1 else h[i * n + i];
+            if (!std.math.isFinite(hd[i])) return error.GptqNotPositiveDefinite;
             sum += hd[i];
         }
         const ridge: f32 = damp * @as(f32, @floatCast(sum / @as(f64, @floatFromInt(n))));
@@ -272,6 +273,7 @@ pub fn quantizeRows(allocator: std.mem.Allocator, pool: ?*pool_mod.Pool, w: []co
     errdefer allocator.free(r.biases);
     r.deq = try allocator.alloc(f32, out * in);
     errdefer allocator.free(r.deq);
+    const tiles = (out + quant_row_tile - 1) / quant_row_tile;
     var job = Rows{
         .allocator = allocator,
         .w = w,
@@ -280,9 +282,8 @@ pub fn quantizeRows(allocator: std.mem.Allocator, pool: ?*pool_mod.Pool, w: []co
         .f = f,
         .grid = grid,
         .r = &r,
-        .single_threaded_blas = pool != null,
+        .single_threaded_blas = if (pool) |p| (p.threads.len > 0 and tiles > 1) else false,
     };
-    const tiles = (out + quant_row_tile - 1) / quant_row_tile;
     if (pool) |p| p.run(tiles, &job, Rows.tile) else for (0..tiles) |t| job.tile(t);
     if (job.failed.load(.monotonic)) return error.OutOfMemory;
     return r;

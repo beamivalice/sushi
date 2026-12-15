@@ -94,17 +94,10 @@ pub const MappedMatrix = struct {
     }
 
     pub fn deinit(self: *MappedMatrix) void {
-        // Release Metal buffer and commit residency removal BEFORE unmapping the backing pages.
-        if (self.tracked_cap > 0) {
-            self.ctx.releaseTracked(self.buf, self.tracked_cap);
-        } else {
-            self.buf.release();
-        }
-        if (self.mapped) |m| {
-            metal.commitResident();
-            _ = std.c.munmap(m.ptr, m.len);
-            self.mapped = null;
-        }
+        // Release (or quarantine on stalled/retired Metal 4 queues) the Metal buffer and commit
+        // residency removal BEFORE unmapping the backing pages.
+        self.ctx.releaseMapped(self.buf, self.tracked_cap, self.mapped);
+        self.mapped = null;
     }
 };
 
@@ -1067,12 +1060,12 @@ const ops_msl: [:0]const u8 =
     \\    const uint row0 = bi * 64u;
     \\    const uint col0 = bj * 64u;
     \\    const bool diag = (bi == bj);
-    \\    const bool full_c = (row0 + 64u <= p.n) && (col0 + 64u <= p.n) && ((p.n & 3u) == 0u);
+    \\    const bool full_c = (row0 + 64u <= p.n) && (col0 + 64u <= p.n) && ((p.n & 3u) == 0u) && ((reinterpret_cast<ulong>(a_raw) & (p.is_bf16 != 0u ? 7ul : 15ul)) == 0ul);
     \\
     \\    const uint sg_r = sg_id >> 1u;
     \\    const uint sg_c = sg_id & 1u;
     \\
-    \\    threadgroup float smem[4352];
+    \\    alignas(16) threadgroup float smem[4352];
     \\    threadgroup float* As = smem;
     \\    threadgroup float* Bs = smem + 2176u;
     \\
@@ -1226,12 +1219,12 @@ const ops_msl: [:0]const u8 =
     \\    const uint row0 = bi * 64u;
     \\    const uint col0 = bj * 64u;
     \\    const bool diag = (bi == bj);
-    \\    const bool full_c = (row0 + 64u <= p.n) && (col0 + 64u <= p.n) && ((p.n & 3u) == 0u);
+    \\    const bool full_c = (row0 + 64u <= p.n) && (col0 + 64u <= p.n) && ((p.n & 3u) == 0u) && ((reinterpret_cast<ulong>(a_raw) & (p.is_bf16 != 0u ? 7ul : 15ul)) == 0ul);
     \\
     \\    const uint sg_r = sg_id >> 1u;
     \\    const uint sg_c = sg_id & 1u;
     \\
-    \\    threadgroup float smem[4352];
+    \\    alignas(16) threadgroup float smem[4352];
     \\    threadgroup float* As = smem;
     \\    threadgroup float* Bs = smem + 2176u;
     \\
@@ -1393,13 +1386,13 @@ const ops_msl: [:0]const u8 =
     \\    const uint row0 = bi * 64u;
     \\    const uint col0 = bj * 64u;
     \\    const bool diag = (bi == bj);
-    \\    const bool full_c = (row0 + 64u <= p.n) && (col0 + 64u <= p.n) && ((p.n & 3u) == 0u);
+    \\    const bool full_c = (row0 + 64u <= p.n) && (col0 + 64u <= p.n) && ((p.n & 3u) == 0u) && ((reinterpret_cast<ulong>(a_raw) & (p.is_bf16 != 0u ? 7ul : 15ul)) == 0ul);
     \\
     \\    const uint sg_r = sg_id >> 1u;
     \\    const uint sg_c = sg_id & 1u;
     \\
     \\    threadgroup int tg_idx[32];
-    \\    threadgroup float smem[4352];
+    \\    alignas(16) threadgroup float smem[4352];
     \\    threadgroup float* As = smem;
     \\    threadgroup float* Bs = smem + 2176u;
     \\
@@ -1564,12 +1557,12 @@ const ops_msl: [:0]const u8 =
     \\    const uint row0 = bi * 64u;
     \\    const uint col0 = bj * 64u;
     \\    const bool diag = (bi == bj);
-    \\    const bool full_c = (row0 + 64u <= p.n) && (col0 + 64u <= p.n) && ((p.n & 3u) == 0u);
+    \\    const bool full_c = (row0 + 64u <= p.n) && (col0 + 64u <= p.n) && ((p.n & 3u) == 0u) && ((reinterpret_cast<ulong>(A) & 15ul) == 0ul);
     \\
     \\    const uint sg_r = sg_id >> 1u;
     \\    const uint sg_c = sg_id & 1u;
     \\
-    \\    threadgroup float smem[4352];
+    \\    alignas(16) threadgroup float smem[4352];
     \\    threadgroup float* As = smem;
     \\    threadgroup float* Bs = smem + 2176u;
     \\
@@ -1687,10 +1680,11 @@ const ops_msl: [:0]const u8 =
     \\    if (row0 >= p.m || col0 >= p.n) return;
     \\    const uint sg_r = sg_id >> 1u;
     \\    const uint sg_c = sg_id & 1u;
-    \\    const bool full_m = (row0 + 64u <= p.m) && ((p.k & 3u) == 0u);
-    \\    const bool full_n = (col0 + 64u <= p.n) && ((p.n & 3u) == 0u);
+    \\    const bool full_m = (row0 + 64u <= p.m) && ((p.k & 3u) == 0u) && ((reinterpret_cast<ulong>(A) & 15ul) == 0ul);
+    \\    const bool full_n = (col0 + 64u <= p.n) && ((p.n & 3u) == 0u) && ((reinterpret_cast<ulong>(B) & 15ul) == 0ul);
+    \\    const bool full_c_store = (row0 + 64u <= p.m) && (col0 + 64u <= p.n) && ((p.n & 3u) == 0u) && ((reinterpret_cast<ulong>(C) & 15ul) == 0ul);
     \\
-    \\    threadgroup float smem[4480];
+    \\    alignas(16) threadgroup float smem[4480];
     \\    threadgroup float* As = smem;          // [64][36]
     \\    threadgroup float* Bs = smem + 2304u;  // [32][68]
     \\
@@ -1776,7 +1770,7 @@ const ops_msl: [:0]const u8 =
     \\            simdgroup_store(acc[ir][ic], smem + (sg_r * 32u + ir * 8u) * 64u + (sg_c * 32u + ic * 8u), 64u);
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\
-    \\    if ((row0 + 64u <= p.m) && full_n && p.beta == 0.0f && p.alpha == 1.0f) {
+    \\    if (full_c_store && p.beta == 0.0f && p.alpha == 1.0f) {
     \\        for (uint e4 = tid; e4 < 1024u; e4 += 128u) {
     \\            const uint lr = e4 >> 4u;
     \\            const uint lc = (e4 & 15u) * 4u;
@@ -1834,16 +1828,17 @@ const ops_msl: [:0]const u8 =
     \\    const uint tid = tid3.x;
     \\    const uint sg_r = sg_id >> 1u;
     \\    const uint sg_c = sg_id & 1u;
-    \\    const bool full_m = (row0 + 64u <= me.m) && ((p.k & 3u) == 0u);
-    \\    const bool full_n = (col0 + 64u <= p.n) && ((p.n & 3u) == 0u);
+    \\    const bool full_m = (row0 + 64u <= me.m) && ((p.k & 3u) == 0u) && ((reinterpret_cast<ulong>(A) & 15ul) == 0ul);
+    \\    const bool full_n = (col0 + 64u <= p.n) && ((p.n & 3u) == 0u) && ((reinterpret_cast<ulong>(W) & 15ul) == 0ul);
     \\
     \\    const ulong k_ul = ulong(p.k);
     \\    const ulong n_ul = ulong(p.n);
     \\    const device float* Ae = A + ulong(me.row_off) * k_ul;
     \\    const device float* Be = W + ulong(me.w_idx * 2u + side) * k_ul * n_ul;
     \\    device float* Ce = ((side == 0u) ? G : U) + ulong(me.row_off) * n_ul;
+    \\    const bool full_c_store = (row0 + 64u <= me.m) && (col0 + 64u <= p.n) && ((p.n & 3u) == 0u) && ((reinterpret_cast<ulong>(Ce) & 15ul) == 0ul);
     \\
-    \\    threadgroup float smem[4480];
+    \\    alignas(16) threadgroup float smem[4480];
     \\    threadgroup float* As = smem;
     \\    threadgroup float* Bs = smem + 2304u;
     \\
@@ -1925,7 +1920,7 @@ const ops_msl: [:0]const u8 =
     \\            simdgroup_store(acc[ir][ic], smem + (sg_r * 32u + ir * 8u) * 64u + (sg_c * 32u + ic * 8u), 64u);
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\
-    \\    if ((row0 + 64u <= me.m) && full_n) {
+    \\    if (full_c_store) {
     \\        for (uint e4 = tid; e4 < 1024u; e4 += 128u) {
     \\            const uint lr = e4 >> 4u;
     \\            const uint lc = (e4 & 15u) * 4u;
@@ -1961,10 +1956,10 @@ const ops_msl: [:0]const u8 =
     \\    if (row0 >= p.m || col0 >= p.n) return;
     \\    const uint sg_r = sg_id >> 1u;
     \\    const uint sg_c = sg_id & 1u;
-    \\    const bool full_m = (row0 + 64u <= p.m) && ((p.m & 3u) == 0u);
-    \\    const bool full_n = (col0 + 64u <= p.n) && ((p.n & 3u) == 0u);
+    \\    const bool full_m = (row0 + 64u <= p.m) && ((p.m & 3u) == 0u) && ((reinterpret_cast<ulong>(A) & 15ul) == 0ul);
+    \\    const bool full_n = (col0 + 64u <= p.n) && ((p.n & 3u) == 0u) && ((reinterpret_cast<ulong>(B) & 15ul) == 0ul);
     \\
-    \\    threadgroup float smem[4352];
+    \\    alignas(16) threadgroup float smem[4352];
     \\    threadgroup float* As = smem;
     \\    threadgroup float* Bs = smem + 2176u;
     \\
@@ -2062,9 +2057,9 @@ const ops_msl: [:0]const u8 =
     \\    if (row0 >= p.m || col0 >= p.n) return;
     \\    const uint sg_r = sg_id >> 1u;
     \\    const uint sg_c = sg_id & 1u;
-    \\    const bool full_mnk = (row0 + 64u <= p.m) && (col0 + 64u <= p.n) && ((p.k & 3u) == 0u);
+    \\    const bool full_mnk = (row0 + 64u <= p.m) && (col0 + 64u <= p.n) && ((p.k & 3u) == 0u) && ((reinterpret_cast<ulong>(A) & 15ul) == 0ul) && ((reinterpret_cast<ulong>(B) & 15ul) == 0ul);
     \\
-    \\    threadgroup float smem[4608];
+    \\    alignas(16) threadgroup float smem[4608];
     \\    threadgroup float* As = smem;
     \\    threadgroup float* Bs = smem + 2304u;
     \\
@@ -2162,10 +2157,10 @@ const ops_msl: [:0]const u8 =
     \\    if (row0 >= p.m || col0 >= p.n) return;
     \\    const uint sg_r = sg_id >> 1u;
     \\    const uint sg_c = sg_id & 1u;
-    \\    const bool full_m = (row0 + 64u <= p.m) && ((p.k & 3u) == 0u);
-    \\    const bool full_n = (col0 + 64u <= p.n) && ((p.n & 3u) == 0u);
+    \\    const bool full_m = (row0 + 64u <= p.m) && ((p.k & 3u) == 0u) && ((reinterpret_cast<ulong>(A) & 7ul) == 0ul);
+    \\    const bool full_n = (col0 + 64u <= p.n) && ((p.n & 3u) == 0u) && ((reinterpret_cast<ulong>(B) & 7ul) == 0ul);
     \\
-    \\    threadgroup float smem[4480];
+    \\    alignas(16) threadgroup float smem[4480];
     \\    threadgroup float* As = smem;
     \\    threadgroup float* Bs = smem + 2304u;
     \\
@@ -2285,8 +2280,8 @@ const ops_msl: [:0]const u8 =
     \\    const uint tid = tid3.x;
     \\    const uint sg_r = sg_id >> 1u;
     \\    const uint sg_c = sg_id & 1u;
-    \\    const bool full_m = (row0 + 64u <= me.m) && ((p.k & 3u) == 0u);
-    \\    const bool full_n = (col0 + 64u <= p.n) && ((p.n & 3u) == 0u);
+    \\    const bool full_m = (row0 + 64u <= me.m) && ((p.k & 3u) == 0u) && ((reinterpret_cast<ulong>(A) & 7ul) == 0ul);
+    \\    const bool full_n = (col0 + 64u <= p.n) && ((p.n & 3u) == 0u) && ((reinterpret_cast<ulong>(W) & 7ul) == 0ul);
     \\
     \\    const ulong k_ul = ulong(p.k);
     \\    const ulong n_ul = ulong(p.n);
@@ -2295,8 +2290,9 @@ const ops_msl: [:0]const u8 =
     \\    const device ushort* Au = (const device ushort*)Ae;
     \\    const device ushort* Bu = (const device ushort*)Be;
     \\    device float* Ce = ((side == 0u) ? G : U) + ulong(me.row_off) * n_ul;
+    \\    const bool full_c_store = (row0 + 64u <= me.m) && (col0 + 64u <= p.n) && ((p.n & 3u) == 0u) && ((reinterpret_cast<ulong>(Ce) & 15ul) == 0ul);
     \\
-    \\    threadgroup float smem[4480];
+    \\    alignas(16) threadgroup float smem[4480];
     \\    threadgroup float* As = smem;
     \\    threadgroup float* Bs = smem + 2304u;
     \\
@@ -2380,7 +2376,7 @@ const ops_msl: [:0]const u8 =
     \\            simdgroup_store(acc[ir][ic], smem + (sg_r * 32u + ir * 8u) * 64u + (sg_c * 32u + ic * 8u), 64u);
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\
-    \\    if ((row0 + 64u <= me.m) && full_n) {
+    \\    if (full_c_store) {
     \\        for (uint e4 = tid; e4 < 1024u; e4 += 128u) {
     \\            const uint lr = e4 >> 4u;
     \\            const uint lc = (e4 & 15u) * 4u;
@@ -2488,10 +2484,11 @@ const bf16_fast_msl: [:0]const u8 =
     \\    if (row0 >= p.m || col0 >= p.n) return;
     \\    const uint sg_r = sg_id >> 1u;
     \\    const uint sg_c = sg_id & 1u;
-    \\    const bool full_m = (row0 + 64u <= p.m) && ((p.k & 3u) == 0u);
-    \\    const bool full_n = (col0 + 64u <= p.n) && ((p.n & 3u) == 0u);
+    \\    const bool full_m = (row0 + 64u <= p.m) && ((p.k & 3u) == 0u) && ((reinterpret_cast<ulong>(A) & 7ul) == 0ul);
+    \\    const bool full_n = (col0 + 64u <= p.n) && ((p.n & 3u) == 0u) && ((reinterpret_cast<ulong>(B) & 7ul) == 0ul);
+    \\    const bool full_c_store = (row0 + 64u <= p.m) && (col0 + 64u <= p.n) && ((p.n & 3u) == 0u) && ((reinterpret_cast<ulong>(C) & 15ul) == 0ul);
     \\
-    \\    threadgroup float smem[4096];
+    \\    alignas(16) threadgroup float smem[4096];
     \\    threadgroup bfloat* As = (threadgroup bfloat*)smem;            // [64][40] = 5120 bytes
     \\    threadgroup bfloat* Bs = (threadgroup bfloat*)(smem + 1280u);  // [32][72] = 4608 bytes
     \\
@@ -2577,7 +2574,7 @@ const bf16_fast_msl: [:0]const u8 =
     \\            simdgroup_store(acc[ir][ic], smem + (sg_r * 32u + ir * 8u) * 64u + (sg_c * 32u + ic * 8u), 64u);
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\
-    \\    if ((row0 + 64u <= p.m) && full_n) {
+    \\    if (full_c_store) {
     \\        for (uint e4 = tid; e4 < 1024u; e4 += 128u) {
     \\            const uint lr = e4 >> 4u;
     \\            const uint lc = (e4 & 15u) * 4u;
@@ -2616,8 +2613,8 @@ const bf16_fast_msl: [:0]const u8 =
     \\    const uint tid = tid3.x;
     \\    const uint sg_r = sg_id >> 1u;
     \\    const uint sg_c = sg_id & 1u;
-    \\    const bool full_m = (row0 + 64u <= me.m) && ((p.k & 3u) == 0u);
-    \\    const bool full_n = (col0 + 64u <= p.n) && ((p.n & 3u) == 0u);
+    \\    const bool full_m = (row0 + 64u <= me.m) && ((p.k & 3u) == 0u) && ((reinterpret_cast<ulong>(A) & 7ul) == 0ul);
+    \\    const bool full_n = (col0 + 64u <= p.n) && ((p.n & 3u) == 0u) && ((reinterpret_cast<ulong>(W) & 7ul) == 0ul);
     \\
     \\    const ulong k_ul = ulong(p.k);
     \\    const ulong n_ul = ulong(p.n);
@@ -2626,8 +2623,9 @@ const bf16_fast_msl: [:0]const u8 =
     \\    const device ushort* Au = (const device ushort*)Ae;
     \\    const device ushort* Bu = (const device ushort*)Be;
     \\    device float* Ce = ((side == 0u) ? G : U) + ulong(me.row_off) * n_ul;
+    \\    const bool full_c_store = (row0 + 64u <= me.m) && (col0 + 64u <= p.n) && ((p.n & 3u) == 0u) && ((reinterpret_cast<ulong>(Ce) & 15ul) == 0ul);
     \\
-    \\    threadgroup float smem[4096];
+    \\    alignas(16) threadgroup float smem[4096];
     \\    threadgroup bfloat* As = (threadgroup bfloat*)smem;
     \\    threadgroup bfloat* Bs = (threadgroup bfloat*)(smem + 1280u);
     \\
@@ -2709,7 +2707,7 @@ const bf16_fast_msl: [:0]const u8 =
     \\            simdgroup_store(acc[ir][ic], smem + (sg_r * 32u + ir * 8u) * 64u + (sg_c * 32u + ic * 8u), 64u);
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\
-    \\    if ((row0 + 64u <= me.m) && full_n) {
+    \\    if (full_c_store) {
     \\        for (uint e4 = tid; e4 < 1024u; e4 += 128u) {
     \\            const uint lr = e4 >> 4u;
     \\            const uint lc = (e4 & 15u) * 4u;

@@ -825,8 +825,9 @@ fn decodeTable(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, code: encode.C
     const pipe = try ctx.getOrCompile(pipe_key, full_src, "exl3_decode_table", true);
 
     const codewords: usize = @as(usize, 1) << @intCast(window.bits());
-    const table_buf = try ctx.dev.alloc(codewords * @sizeOf(u16));
-    errdefer table_buf.release();
+    const table_bytes = codewords * @sizeOf(u16);
+    const table_buf = try ctx.allocTracked(table_bytes);
+    errdefer ctx.releaseTracked(table_buf, table_bytes);
     const pass = ctx.begin();
     pass.pipeline(pipe);
     pass.buffer(table_buf, 0, 0);
@@ -836,7 +837,7 @@ fn decodeTable(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, code: encode.C
     _ = std.c.pthread_mutex_lock(&cache_mu);
     defer _ = std.c.pthread_mutex_unlock(&cache_mu);
     for (cached_tables.items) |entry| if (std.meta.eql(entry.key, key)) {
-        table_buf.release();
+        ctx.releaseTracked(table_buf, table_bytes);
         return entry.buf;
     };
     try cached_tables.append(std.heap.c_allocator, .{ .key = key, .buf = table_buf });

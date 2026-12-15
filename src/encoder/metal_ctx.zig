@@ -64,13 +64,19 @@ pub const PoolEntry = struct {
     cap: usize,
 };
 
+const QuarantinedEntry = struct {
+    buf: metal.Buffer,
+    mapped: ?[]align(std.heap.page_size_min) u8 = null,
+};
+
 /// Simple power-of-two / exact-fit freelist of unified-memory `MTLBuffer`s so transient
 /// scratch buffers avoid Metal page-table allocation churn while keeping memory bounded.
 pub const BufferPool = struct {
     mu: std.c.pthread_mutex_t = .{},
     free_list: std.ArrayListUnmanaged(PoolEntry) = .empty,
-    /// Buffers released while a Metal 4 queue was stalled (timed-out CB may still reference their `gpuAddress`).
-    quarantined: std.ArrayListUnmanaged(metal.Buffer) = .empty,
+    /// Buffers (and any zero-copy `mmap` backings) released while a Metal 4 queue was stalled
+    /// or retired (a timed-out CB may still reference their `gpuAddress`).
+    quarantined: std.ArrayListUnmanaged(QuarantinedEntry) = .empty,
     live_bytes: usize = 0,
     peak_bytes: usize = 0,
     cached_bytes: usize = 0,
@@ -109,10 +115,14 @@ pub const BufferPool = struct {
     }
 
     pub fn quarantine(self: *BufferPool, allocator: std.mem.Allocator, buf: metal.Buffer, cap: usize) void {
+        self.quarantineMapped(allocator, buf, cap, null);
+    }
+
+    pub fn quarantineMapped(self: *BufferPool, allocator: std.mem.Allocator, buf: metal.Buffer, cap: usize, mapped: ?[]align(std.heap.page_size_min) u8) void {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         self.live_bytes -|= cap;
-        self.quarantined.append(allocator, buf) catch {};
+        self.quarantined.append(allocator, .{ .buf = buf, .mapped = mapped }) catch {};
     }
 
     pub fn release(self: *BufferPool, allocator: std.mem.Allocator, entry: PoolEntry) void {
@@ -185,7 +195,17 @@ pub const BufferPool = struct {
         var to_free = self.quarantined;
         self.quarantined = .empty;
         _ = std.c.pthread_mutex_unlock(&self.mu);
-        for (to_free.items) |buf| buf.release();
+        var any_mapped = false;
+        for (to_free.items) |entry| {
+            entry.buf.release();
+            if (entry.mapped != null) any_mapped = true;
+        }
+        if (any_mapped) {
+            metal.commitResident();
+            for (to_free.items) |entry| {
+                if (entry.mapped) |m| _ = std.c.munmap(m.ptr, m.len);
+            }
+        }
         to_free.deinit(allocator);
     }
 };
@@ -319,8 +339,12 @@ pub const Ctx = struct {
         return if (self.secondary_queue) |*sq| sq.isStalled() else false;
     }
 
+    fn mustQuarantine(self: *Ctx) bool {
+        return self.anyQueueStalled() or metal.hasRetiredQueues();
+    }
+
     pub fn releaseTracked(self: *Ctx, buf: metal.Buffer, cap: usize) void {
-        if (self.anyQueueStalled()) {
+        if (self.mustQuarantine()) {
             self.pool.quarantine(self.allocator, buf, cap);
             return;
         }
@@ -328,12 +352,25 @@ pub const Ctx = struct {
         self.pool.noteFree(cap);
     }
 
+    pub fn releaseMapped(self: *Ctx, buf: metal.Buffer, tracked_cap: usize, mapped: ?[]align(std.heap.page_size_min) u8) void {
+        if (self.mustQuarantine()) {
+            self.pool.quarantineMapped(self.allocator, buf, tracked_cap, mapped);
+            return;
+        }
+        buf.release();
+        if (tracked_cap > 0) self.pool.noteFree(tracked_cap);
+        if (mapped) |m| {
+            metal.commitResident();
+            _ = std.c.munmap(m.ptr, m.len);
+        }
+    }
+
     pub fn acquirePooled(self: *Ctx, min_bytes: usize) metal.Error!PoolEntry {
         return self.pool.acquire(self.allocator, self.dev, min_bytes);
     }
 
     pub fn releasePooled(self: *Ctx, entry: PoolEntry) void {
-        if (self.anyQueueStalled()) {
+        if (self.mustQuarantine()) {
             self.pool.quarantine(self.allocator, entry.buf, entry.cap);
             return;
         }

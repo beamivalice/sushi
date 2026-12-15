@@ -616,6 +616,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
     {
         const cap_was = cooler_ops.eng.uncapped();
         defer cooler_ops.eng.capped(cap_was);
+        defer cooler_ops.eng.trim();
 
         var run_cfg = try host.model_parse.parseConfig(io, a, opts.pack_dir);
         defer run_cfg.deinit(a);
@@ -643,6 +644,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
         defer lent.end();
 
         const mctx = try metal_ctx.default();
+        defer mctx.drainPool();
         var ftap: FoldTap = .{
             .a = a,
             .ctx = mctx,
@@ -666,7 +668,6 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
         dsv_model.resetState(mdl);
         total_adapted_rows = ftap.total_adapted_rows;
     }
-    cooler_ops.eng.trim();
 
     // ── Step B: Merge W_base + scale * (A @ B) and quantize via calibrated LDLQ ──
     say(sink, "step B: merging + LDLQ quantizing {d} layers x 8 matrices (spec1-w15, rate.n={d}, base={s})", .{
