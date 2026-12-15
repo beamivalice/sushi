@@ -36,13 +36,15 @@ pub fn afterLoad(xfm: *trunk_mod.Trunk, config: model.ModelConfig, kv: trunk_mod
 
 /// Switches loop parameters (`depth`, `cd_omega`, `cd_ref`) in place on an already-loaded Qwen4 model
 /// so `sushi kld --loop-sweep` chains arms without unloading/reloading weights.
-pub fn setLoopArm(_: std.mem.Allocator, xfm: *trunk_mod.Trunk, config: *model.ModelConfig, arm: @import("../loop_spec.zig").SweepArm) !void {
+pub fn setLoopArm(allocator: std.mem.Allocator, xfm: *trunk_mod.Trunk, config: *model.ModelConfig, arm: @import("../loop_spec.zig").SweepArm) !void {
     const loop_spec = @import("../loop_spec.zig");
+    const qwen4_loop_rt = @import("qwen4_loop_rt.zig");
     if (arm.exit_cos < loop_spec.default_exit_cos) return error.LaunchFlagUnsupported;
     if (arm.depth < 1 or arm.depth > loop_spec.max_depth) return error.LoopDepth;
     try xfm.resetCache();
     const lp = xfm.arch_state.qwen4.loop orelse {
         if (arm.depth == 1 and arm.cd_omega == 0) {
+            try qwen4_loop_rt.syncVisitSchedule(allocator, xfm);
             xfm.config.loop.active = false;
             xfm.config.loop.depth = 1;
             xfm.config.loop.cd_omega = 0;
@@ -52,9 +54,18 @@ pub fn setLoopArm(_: std.mem.Allocator, xfm: *trunk_mod.Trunk, config: *model.Mo
         }
         return error.LoopMissing;
     };
+    const prev_depth = lp.depth;
+    const prev_omega = lp.cd_omega;
+    const prev_ref = lp.cd_ref;
     lp.depth = arm.depth;
     lp.cd_omega = if (arm.depth >= 2) arm.cd_omega else 0;
     lp.cd_ref = arm.cd_ref;
+    errdefer {
+        lp.depth = prev_depth;
+        lp.cd_omega = prev_omega;
+        lp.cd_ref = prev_ref;
+    }
+    try qwen4_loop_rt.syncVisitSchedule(allocator, xfm);
     xfm.config.loop.active = lp.isActive();
     xfm.config.loop.depth = lp.depth;
     xfm.config.loop.cd_omega = lp.cd_omega;

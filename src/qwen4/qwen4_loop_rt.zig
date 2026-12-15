@@ -1448,3 +1448,23 @@ fn iterableLoraBytes(loaded: *const qwen4_loop.Loaded, folded: bool) u64 {
     for (loaded.coda_loras) |*l| total += l.residentBytes();
     return total;
 }
+
+/// Installs or clears the looped visit schedule on `xfm.expert_stream`.
+/// Callers must join any background expert SSD load (`awaitAsyncResidentLoad` / `awaitAsyncWarmCache`)
+/// first, since `Engine.setVisitSchedule` refuses concurrent mutation with `error.AsyncLoadActive`.
+pub fn syncVisitSchedule(allocator: std.mem.Allocator, xfm: *trunk_mod.Trunk) !void {
+    const eng = xfm.expert_stream orelse return;
+    if (xfm.arch_state.qwen4.loop) |rt| {
+        if (rt.isActive()) {
+            const n_visits = qwen4_loop.visits(rt.meta, xfm.config.num_hidden_layers, rt.depth);
+            const sched_layers = try allocator.alloc(u16, n_visits);
+            defer allocator.free(sched_layers);
+            for (0..n_visits) |v| {
+                sched_layers[v] = @intCast(qwen4_loop.visitLayer(rt.meta, rt.depth, v));
+            }
+            try eng.setVisitSchedule(sched_layers);
+            return;
+        }
+    }
+    try eng.setVisitSchedule(null);
+}
