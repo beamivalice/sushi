@@ -3700,3 +3700,255 @@ test "expert stream: Engine remapped_pool >32 simultaneous buffers (64 alive), s
     try t.expectEqual(@as(u32, 0), ctx.claimed.load(.acquire));
     try t.expectEqual(std.math.maxInt(u32), eng.remapped_pool_free.load(.acquire));
 }
+
+const Phase1Gate = struct {
+    var entered: std.atomic.Value(bool) = .init(false);
+    var release: std.atomic.Value(bool) = .init(false);
+    var wait_done: std.atomic.Value(bool) = .init(false);
+
+    fn reset() void {
+        entered.store(false, .release);
+        release.store(false, .release);
+        wait_done.store(false, .release);
+    }
+
+    fn hook(_: *io_mod.FillPool, _: usize) void {
+        entered.store(true, .release);
+        while (!release.load(.acquire)) {
+            const req: std.c.timespec = .{ .sec = 0, .nsec = 100_000 };
+            _ = std.c.nanosleep(&req, null);
+        }
+    }
+
+    fn waitEntered() !void {
+        var ms: usize = 0;
+        while (!entered.load(.acquire) and ms < 2000) : (ms += 1) {
+            const req: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+            _ = std.c.nanosleep(&req, null);
+        }
+        try std.testing.expect(entered.load(.acquire));
+    }
+
+    fn waitIdle(pf: anytype) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var ms: usize = 0;
+        while (ms < 2000) : (ms += 1) {
+            pf.mu.lockUncancelable(io);
+            const done = pf.reading_layer == -1 and pf.committing_layer == -1;
+            pf.mu.unlock(io);
+            if (done) break;
+            const req: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+            _ = std.c.nanosleep(&req, null);
+        }
+    }
+
+    fn releaseSoon() void {
+        const req: std.c.timespec = .{ .sec = 0, .nsec = 5_000_000 };
+        _ = std.c.nanosleep(&req, null);
+        release.store(true, .release);
+    }
+
+    fn waiter(e: *Engine, layer: u16) void {
+        e.prefetchWait(layer);
+        wait_done.store(true, .release);
+    }
+};
+
+test "expert stream prefetch: specGrouped holds Phase-1 without waiting and Spec HIT drops stale commit" {
+    const t = std.testing;
+    var fx: OneSlotPools = undefined;
+    try fx.open(t.allocator);
+    defer fx.close();
+    const eng = &fx.eng;
+    try eng.startPrefetch(PrefetchCredit.unmetered);
+    const pf = eng.prefetcher.?;
+    const layer: u16 = 1;
+
+    Phase1Gate.reset();
+    pf.pool.job_hook = Phase1Gate.hook;
+    defer {
+        Phase1Gate.release.store(true, .release);
+        pf.pool.job_hook = null;
+        eng.prefetchQuiesce();
+    }
+
+    eng.prefetch(layer, &.{0}, &.{1.0}, 1, 1, 1);
+    try Phase1Gate.waitEntered();
+
+    const spec = (try eng.specGrouped(layer)).?;
+    try t.expectEqual(@as(u64, 1), pf.claims_detached_encode.load(.acquire));
+    try t.expectEqual(@as(u64, 0), pf.host_wait_ns.load(.acquire));
+    try t.expect(eng.tryConfirmSpecHit(layer, &.{ 1, 3 }, spec.host));
+    try t.expect(pf.claims_fast_hit.load(.acquire) >= 1);
+
+    Phase1Gate.release.store(true, .release);
+    eng.prefetchQuiesce();
+    try t.expectEqual(@as(u64, 1), pf.jobs_stale_dropped.load(.acquire));
+    try t.expectEqual(@as(u64, 0), pf.jobs_run.load(.acquire));
+    const gl = eng.layers[layer].grouped.?;
+    try t.expectEqual(@as(i32, -1), gl.caches[0].expert_to_slot[0]);
+    try t.expect(gl.caches[0].expert_to_slot[1] >= 0);
+    try expectReadySlotsHoldTheirExperts(eng, fx.source_file);
+}
+
+test "expert stream prefetch: prepareHost joins matching active Phase-1 read" {
+    const t = std.testing;
+    var fx: OneSlotPools = undefined;
+    try fx.open(t.allocator);
+    defer fx.close();
+    const eng = &fx.eng;
+    try eng.startPrefetch(PrefetchCredit.unmetered);
+    const pf = eng.prefetcher.?;
+    const layer: u16 = 1;
+
+    Phase1Gate.reset();
+    pf.pool.job_hook = Phase1Gate.hook;
+    defer {
+        Phase1Gate.release.store(true, .release);
+        pf.pool.job_hook = null;
+        eng.prefetchQuiesce();
+    }
+
+    eng.prefetch(layer, &.{0}, &.{1.0}, 1, 1, 1);
+    try Phase1Gate.waitEntered();
+
+    const releaser = try std.Thread.spawn(.{}, Phase1Gate.releaseSoon, .{});
+    defer releaser.join();
+    var prep = try eng.prepareHost(layer, &.{0});
+    defer prep.deinit();
+    try t.expect(pf.claims_hit_inflight.load(.acquire) >= 1);
+    try t.expectEqual(@as(u64, 1), pf.jobs_run.load(.acquire));
+    try expectReadySlotsHoldTheirExperts(eng, fx.source_file);
+}
+
+test "expert stream prefetch: waitLayer blocks until held Phase-1 worker exits cleanly" {
+    const t = std.testing;
+    var fx: OneSlotPools = undefined;
+    try fx.open(t.allocator);
+    defer fx.close();
+    const eng = &fx.eng;
+    try eng.startPrefetch(PrefetchCredit.unmetered);
+    const pf = eng.prefetcher.?;
+    const layer: u16 = 1;
+
+    Phase1Gate.reset();
+    pf.pool.job_hook = Phase1Gate.hook;
+    defer {
+        Phase1Gate.release.store(true, .release);
+        pf.pool.job_hook = null;
+        eng.prefetchQuiesce();
+    }
+
+    eng.prefetch(layer, &.{0}, &.{1.0}, 1, 1, 1);
+    try Phase1Gate.waitEntered();
+
+    _ = (try eng.specGrouped(layer)).?;
+    const th = try std.Thread.spawn(.{}, Phase1Gate.waiter, .{ eng, layer });
+    const sleep_10ms: std.c.timespec = .{ .sec = 0, .nsec = 10_000_000 };
+    _ = std.c.nanosleep(&sleep_10ms, null);
+    try t.expect(!Phase1Gate.wait_done.load(.acquire));
+
+    Phase1Gate.release.store(true, .release);
+    th.join();
+    try t.expect(Phase1Gate.wait_done.load(.acquire));
+    try t.expectEqual(@as(u64, 1), pf.jobs_stale_dropped.load(.acquire));
+}
+
+test "expert stream prefetch: parked encode-hold harvests on Spec MISS with zero SSD reads and pins current hits" {
+    const t = std.testing;
+    var fx: OneSlotPools = undefined;
+    try fx.open(t.allocator);
+    defer fx.close();
+    const eng = &fx.eng;
+    try eng.startPrefetch(PrefetchCredit.unmetered);
+    const pf = eng.prefetcher.?;
+    const layer: u16 = 1;
+
+    Phase1Gate.reset();
+    pf.pool.job_hook = Phase1Gate.hook;
+    defer {
+        Phase1Gate.release.store(true, .release);
+        pf.pool.job_hook = null;
+        eng.prefetchQuiesce();
+    }
+
+    eng.prefetch(layer, &.{0}, &.{1.0}, 1, 1, 1);
+    try Phase1Gate.waitEntered();
+
+    const spec = (try eng.specGrouped(layer)).?;
+    try t.expectEqual(@as(u64, 1), pf.claims_detached_encode.load(.acquire));
+    try t.expectEqual(@as(u64, 0), pf.host_wait_ns.load(.acquire));
+
+    Phase1Gate.release.store(true, .release);
+    Phase1Gate.waitIdle(pf);
+    const gl = eng.layers[layer].grouped.?;
+    try t.expectEqual(@as(i32, -1), gl.caches[0].expert_to_slot[0]);
+    try t.expect(gl.caches[0].expert_to_slot[1] >= 0);
+
+    try t.expect(!eng.tryConfirmSpecHit(layer, &.{ 0, 3 }, spec.host));
+    const fill_before = eng.fill_bytes_total;
+    var prep = try eng.prepareHost(layer, &.{ 0, 3 });
+    defer prep.deinit();
+    try t.expectEqual(fill_before, eng.fill_bytes_total);
+    try t.expectEqual(@as(u64, 1), pf.claims_parked_harvest.load(.acquire));
+    try t.expectEqual(@as(u64, 1), pf.claims_hit_inflight.load(.acquire));
+    try t.expectEqual(@as(u64, 1), pf.jobs_run.load(.acquire));
+    try expectReadySlotsHoldTheirExperts(eng, fx.source_file);
+
+    // Harvesting parked expert 1 while routing {0, 1} must pin hit 0 and promote to union rather than evict 0.
+    Phase1Gate.reset();
+    eng.prefetch(layer, &.{1}, &.{1.0}, 1, 1, 1);
+    try Phase1Gate.waitEntered();
+    const spec2 = (try eng.specGrouped(layer)).?;
+    Phase1Gate.release.store(true, .release);
+    Phase1Gate.waitIdle(pf);
+    try t.expect(!eng.tryConfirmSpecHit(layer, &.{ 0, 1 }, spec2.host));
+    var prep2 = try eng.prepareHost(layer, &.{ 0, 1 });
+    defer prep2.deinit();
+    try t.expect(prep2.workspace);
+    try t.expect(gl.caches[0].expert_to_slot[0] >= 0);
+    try expectReadySlotsHoldTheirExperts(eng, fx.source_file);
+}
+
+test "expert stream prefetch: two-phase staged prefetch supports non-contiguous strided source spans" {
+    const t = std.testing;
+    var fx: OneSlotPools = undefined;
+    try fx.open(t.allocator);
+    defer fx.close();
+    const eng = &fx.eng;
+    const layer: u16 = 1;
+    const expert: u16 = 0;
+    const ci: usize = 0;
+
+    const q = &eng.store.quantized.?;
+    const idx = (@as(usize, layer) * q.geometry.experts + expert) * quant.component_count + ci;
+    const orig = q.spans[idx];
+    try t.expect(orig.len >= 2 and orig.len % 2 == 0);
+    const half: usize = @intCast(orig.len / 2);
+    const gap: usize = 4096;
+    const pad_off: u64 = fx.source_file.len;
+    const orig_bytes = fx.source_file[@intCast(orig.offset)..][0..@intCast(orig.len)];
+    const padded = try t.allocator.alloc(u8, half + gap + half);
+    defer t.allocator.free(padded);
+    @memcpy(padded[0..half], orig_bytes[0..half]);
+    @memset(padded[half .. half + gap], 0xDD);
+    @memcpy(padded[half + gap ..], orig_bytes[half..]);
+    {
+        const wf = try fx.tmp.dir.openFile(t.io, "grouped.safetensors", .{ .mode = .read_write });
+        defer wf.close(t.io);
+        try wf.writePositionalAll(t.io, padded, pad_off);
+    }
+    q.spans[idx].offset = pad_off;
+    q.spans[idx].strided = .{ .outer = 2, .piece = @intCast(half), .stride = @intCast(half + gap) };
+
+    try eng.startPrefetch(PrefetchCredit.unmetered);
+    const pf = eng.prefetcher.?;
+    eng.prefetch(layer, &.{expert}, &.{1.0}, 1, 1, 1);
+    eng.prefetchWait(layer);
+
+    try t.expectEqual(@as(u64, 1), pf.jobs_run.load(.acquire));
+    const gl = eng.layers[layer].grouped.?;
+    try t.expect(gl.caches[0].expert_to_slot[0] >= 0);
+    q.spans[idx] = orig;
+    try expectReadySlotsHoldTheirExperts(eng, fx.source_file);
+}

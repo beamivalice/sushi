@@ -527,7 +527,7 @@ fn routedWithShared(sc: *Scope, sl: SharedLayer, out_dt: mlx.mlx_dtype, limit: c
     const has_lora = w_mod.sharedLora(ly);
     if (has_lora and (!allow_shared_lora or keep != null or sl.act != .bfloat16 or mlx.mlx_array_dtype(x) != .bfloat16 or sl.tap != null)) return null;
     const se = (if (has_lora) sharedBankRaw(ly) else w_mod.sharedBank(ly)) orelse return null;
-    const epi: ?exl3.rate_groups.StreamExpand = if (expand) |e| .{ .x = e.x, .post = e.post, .comb = e.comb } else null;
+    const epi: ?exl3.rate_groups.StreamExpand = if (expand) |e| .{ .x = e.x, .post = e.post, .comb = e.comb, .fp32 = kernels.hcExpandIsFp32() } else null;
     var shared_lora: ?exl3.rate_groups.SharedLora = null;
     var msc = sc.child();
     defer msc.deinit();
@@ -706,7 +706,7 @@ fn stqRoutedEarlyWith(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *co
         // The shared chain left its own codec active.
         exl3.kernels.setDecodeParams(dec);
         if (expand) |e| {
-            const epi: exl3.rate_groups.StreamExpand = .{ .x = e.x, .post = e.post, .comb = e.comb };
+            const epi: exl3.rate_groups.StreamExpand = .{ .x = e.x, .post = e.post, .comb = e.comb, .fp32 = kernels.hcExpandIsFp32() };
             const y = try sc.keep(try exl3.rate_groups.moeDecodeClampedWith(sc.s, x, rb, flat, scores, k, .float32, sy, null, limit, .{ .expand = epi }));
             return sc.reshape(y, mlx.getShape(e.x));
         }
@@ -818,7 +818,7 @@ pub fn foldsExpand(ctx: MoeCtx, sh: *const Shared, li: usize, x1: A) bool {
     else
         ctx.dspark != null and ctx.layers[li].shared[0].stq != null;
     const decode_rows = rows <= exl3.kernels.DECODE_ROWS_MAX or (!sh.spec_on and joinedDecodeMoeRow(rows, ctx.layers[li].top_k, ctx.rows));
-    return !tp.on() and (!w_mod.sharedLora(&ctx.layers[li]) or !sh.spec_on) and ctx.fused and mlx.streamIsGpu(ctx.s) and resident_or_dspark and sh.img.ctx == null and ctx.cfg.expert_dec != null and
+    return !tp.on() and (!w_mod.sharedLora(&ctx.layers[li]) or (!sh.spec_on and !kernels.hcExpandIsFp32())) and ctx.fused and mlx.streamIsGpu(ctx.s) and resident_or_dspark and sh.img.ctx == null and ctx.cfg.expert_dec != null and
         decode_rows and ctx.trace == null and ctx.tap == null and ctx.prof(rows) == null and
         kernels.hcExpandServes(x1) and mlx.mlx_array_dtype(x1) == ctx.act;
 }
@@ -850,15 +850,17 @@ pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r: kernels.Rou
             @memcpy(rode[0..ride.len], ride);
             const rode_n = ride.len + @intFromBool(pred.ctx != null);
             if (pred.ctx != null) rode[ride.len] = pred;
-            const early_submit = pred.ctx != null and !sh.spec_ride_cb;
+            const early_ok = if (dim(h, 0) == 1) prefetchRow1Early() else true;
+            const early_submit = pred.ctx != null and !sh.spec_ride_cb and early_ok;
             var q = try hk.spec.?.queue(hk.ctx, sc, li, h, r.idx, r.local, r.wts, .{ .layer = ctx.sharedLayer(li, expand) }, if (early_submit) rode[0..rode_n] else null);
             errdefer q.kept.deinit();
             const out = try sc.astype(q.out, ctx.act);
             sh.spec = .{ .li = li, .map = q.map, .h = sc.out(h), .idx = sc.out(q.idx), .wts = sc.out(r.wts), .early_submitted = early_submit, .kept = q.kept };
             if (pred.ctx != null) {
+                const tight = if (hk.tight_residency) |tr| tr(hk.ctx) else false;
                 sh.spec.?.pred = sc.out(pred);
                 sh.spec.?.pred_layer = target.?;
-                sh.spec.?.pred_visit = sh.visit + ctx.prefetch_lead_rows;
+                sh.spec.?.pred_visit = sh.visit + (prefetchLeadOverrideFor(dim(h, 0), true, tight) orelse ctx.prefetch_lead_rows);
             }
             return out;
         }
@@ -1262,14 +1264,56 @@ pub fn residentRidesCB(layers: usize, core_end: usize, li: usize) bool {
     return (li + 1) % resident_cb_run != 0;
 }
 
+fn envBoolDefault(name: [*:0]const u8, default_val: bool) bool {
+    const v = std.c.getenv(name) orelse return default_val;
+    const sl = std.mem.span(v);
+    if (std.mem.eql(u8, sl, "0") or std.mem.eql(u8, sl, "false") or std.mem.eql(u8, sl, "off")) return false;
+    if (std.mem.eql(u8, sl, "1") or std.mem.eql(u8, sl, "true") or std.mem.eql(u8, sl, "on")) return true;
+    return default_val;
+}
+
+/// Whether expert cache residency is tight enough (<50% of experts resident per layer, e.g. 64 GB)
+/// for NAX 1-row SSD prefetch to hide misses rather than add router/host overhead.
+pub fn isTightResidency(slots_per_layer: u32, experts: u32) bool {
+    return slots_per_layer * 2 < experts;
+}
+
+/// Whether 1-row SSD expert prefetch is active for a target layer.
+/// Defaults on for non-NAX GPUs (all bias modes) and for NAX GPUs only when `--expert-cache-bias > 0`
+/// and cache residency is tight (<50% resident, e.g. 64 GB); at high residency (e.g. 96 GB, ~61%
+/// resident) cache hit rate is ~99% so 1-row P1 prefetch adds net overhead.
+pub fn prefetchRow1OnFor(cache_bias_on: bool, tight_residency: bool) bool {
+    return envBoolDefault("SUSHI_DSV41_PREFETCH_ROW1", !exl3.kernels.gemmNaxOn() or (cache_bias_on and tight_residency));
+}
+
+pub fn prefetchRow1Early() bool {
+    return envBoolDefault("SUSHI_DSV41_PREFETCH_EARLY", true);
+}
+
+pub fn prefetchLeadOverrideFor(rows: usize, cache_bias_on: bool, tight_residency: bool) ?usize {
+    if (std.c.getenv("SUSHI_DSV41_PREFETCH_LEAD")) |v| {
+        const n = std.fmt.parseInt(usize, std.mem.span(v), 10) catch return null;
+        return if (n >= 1 and n <= 12) n else null;
+    }
+    return if (rows == 1 and prefetchRow1OnFor(cache_bias_on, tight_residency)) (if (exl3.kernels.gemmNaxOn()) 6 else 7) else null;
+}
+
+pub fn effectivePrefetchLead(base_lead: u8, rows: usize, cache_bias_on: bool, tight_residency: bool) u8 {
+    if (base_lead == 0) return 0;
+    return @intCast(prefetchLeadOverrideFor(rows, cache_bias_on, tight_residency) orelse base_lead);
+}
+
 /// The layer whose picks layer `li`'s router input is used to predict, or null where nothing is prefetched.
 pub fn prefetchTarget(ctx: MoeCtx, sh: *const Shared, li: usize, rows: usize) ?usize {
     const hk = switch (ctx.experts.*) {
         .resident => return null,
         .hook => |hk| hk,
     };
-    if (hk.prefetch == null or rows < 2 or rows > NARROW_ROWS) return null;
-    const lead: usize = ctx.prefetch_lead_rows;
+    const tight = if (hk.tight_residency) |tr| tr(hk.ctx) else false;
+    const may_row1 = prefetchRow1OnFor(true, tight);
+    const min_rows: usize = if (may_row1) 1 else 2;
+    if (hk.prefetch == null or ctx.prefetch_lead_rows == 0 or rows < min_rows or rows > NARROW_ROWS) return null;
+    const lead: usize = prefetchLeadOverrideFor(rows, true, tight) orelse ctx.prefetch_lead_rows;
     const target: usize = if (ctx.loop_meta) |mt|
         (if (ctx.loop_depth > 1)
             loop_mod.prefetchLayer(mt, ctx.cfg.layers, ctx.loop_depth, sh.visit, lead) orelse return null
@@ -1281,6 +1325,10 @@ pub fn prefetchTarget(ctx: MoeCtx, sh: *const Shared, li: usize, rows: usize) ?u
         return null
     else
         li + lead;
+    if (rows == 1) {
+        const target_bias_on = if (hk.has_penalty) |hp| hp(hk.ctx, target) else false;
+        if (!prefetchRow1OnFor(target_bias_on, tight)) return null;
+    }
     if (hk.can_prefetch) |can| if (!can(hk.ctx, target)) return null;
     return target;
 }

@@ -355,10 +355,17 @@ pub fn regularize(allocator: std.mem.Allocator, w: []const f32, in: usize, out: 
 /// `regularize` with the output scales given (`given`, one per output channel) instead of the RMS rule: the
 /// quantizer then rounds W / t and the decoder multiplies t back in through `svh`.
 pub fn regularizeScaled(allocator: std.mem.Allocator, w: []const f32, in: usize, out: usize, sign_in: []const f32, sign_out: []const f32, mode: OutScales, hdiag: ?[]const f32, given: ?[]const f32) !Regularized {
+    return regularizeScaledWithSuh(allocator, w, in, out, sign_in, sign_out, mode, hdiag, given, null);
+}
+
+/// Like `regularizeScaled`, except when `fixed_suh` is provided, uses that exact input preconditioner `suh`
+/// so two matrices sharing the same input Hessian (e.g. MoE gate_proj and up_proj) share one rotated Hessian & Cholesky factor.
+pub fn regularizeScaledWithSuh(allocator: std.mem.Allocator, w: []const f32, in: usize, out: usize, sign_in: []const f32, sign_out: []const f32, mode: OutScales, hdiag: ?[]const f32, given: ?[]const f32, fixed_suh: ?[]const f32) !Regularized {
     try admitGeometry(in, out);
     if (w.len != in * out or sign_in.len != in or sign_out.len != out) return error.ShapeMismatch;
     if (given) |g| if (g.len != out) return error.ShapeMismatch;
     if (hdiag) |d| if (d.len != in) return error.ShapeMismatch;
+    if (fixed_suh) |fs| if (fs.len != in) return error.ShapeMismatch;
     const weight = try allocator.dupe(f32, w);
     errdefer allocator.free(weight);
     const suh = try allocator.alloc(f32, in);
@@ -399,17 +406,21 @@ pub fn regularizeScaled(allocator: std.mem.Allocator, w: []const f32, in: usize,
     };
     hadamardCols(f32, weight, in, out);
 
-    for (0..in) |r| {
-        var total: f32 = 0;
-        var c0: usize = 0;
-        while (c0 < out) : (c0 += rms_block) {
-            var block: f32 = 0;
-            for (c0..@min(c0 + rms_block, out)) |c| block += weight[r * out + c] * weight[r * out + c];
-            total += block;
+    if (fixed_suh) |fs| {
+        @memcpy(suh, fs);
+    } else {
+        for (0..in) |r| {
+            var total: f32 = 0;
+            var c0: usize = 0;
+            while (c0 < out) : (c0 += rms_block) {
+                var block: f32 = 0;
+                for (c0..@min(c0 + rms_block, out)) |c| block += weight[r * out + c] * weight[r * out + c];
+                total += block;
+            }
+            var in_scale = blockRms(total, out);
+            if (@abs(in_scale) < 1e-30) in_scale = 0.1;
+            suh[r] = sign_in[r] * in_scale / -codebook_scale + 1e-10;
         }
-        var in_scale = blockRms(total, out);
-        if (@abs(in_scale) < 1e-30) in_scale = 0.1;
-        suh[r] = sign_in[r] * in_scale / -codebook_scale + 1e-10;
     }
     for (0..in) |r| {
         const row = weight[r * out ..][0..out];
@@ -422,6 +433,30 @@ pub fn regularizeScaled(allocator: std.mem.Allocator, w: []const f32, in: usize,
     }
     hadamardRows(f32, weight, in, out);
     return .{ .inner = weight, .suh = suh, .svh = svh };
+}
+
+/// The public input Hessian in the inner basis: H_L diag(suh) H diag(suh) H_L, in float32 (half the memory/bandwidth for GPU f32 Cholesky).
+pub fn rotatedHessianF32(allocator: std.mem.Allocator, h: []const f32, suh: []const f32) ![]f32 {
+    const n = suh.len;
+    try admitGeometry(n, n);
+    if (h.len != n * n) return error.ShapeMismatch;
+    const out = try allocator.alloc(f32, n * n);
+    errdefer allocator.free(out);
+    for (0..n) |i| {
+        const si: @Vector(8, f32) = @splat(suh[i]);
+        const src = h[i * n ..][0..n];
+        const dst = out[i * n ..][0..n];
+        var j: usize = 0;
+        while (j + 8 <= n) : (j += 8) {
+            const x: @Vector(8, f32) = src[j..][0..8].*;
+            const sj: @Vector(8, f32) = suh[j..][0..8].*;
+            dst[j..][0..8].* = x * si * sj;
+        }
+        while (j < n) : (j += 1) dst[j] = src[j] * suh[i] * suh[j];
+    }
+    hadamardRows(f32, out, n, n);
+    hadamardCols(f32, out, n, n);
+    return out;
 }
 
 /// The public input Hessian in the inner basis: H_L diag(suh) H diag(suh) H_L, in float64.
@@ -1882,5 +1917,117 @@ test "quantize: four-lane f64 Hadamards keep NaN, Inf, subnormals and signed zer
     for (want, m) |x, y| {
         if (std.math.isNan(x) and std.math.isNan(y)) continue;
         try t.expectEqual(@as(u64, @bitCast(x)), @as(u64, @bitCast(y)));
+    }
+}
+
+test "quantize: regularizeScaledWithSuh preserves W = diag(suh) H_L inner H_R diag(svh) and matches regularizeScaled" {
+    const t = std.testing;
+    const in: usize = 128;
+    const out: usize = 128;
+    var prng = std.Random.DefaultPrng.init(0x1054_5040);
+    const r = prng.random();
+    const w = try t.allocator.alloc(f32, in * out);
+    defer t.allocator.free(w);
+    const sign_in = try t.allocator.alloc(f32, in);
+    defer t.allocator.free(sign_in);
+    const sign_out = try t.allocator.alloc(f32, out);
+    defer t.allocator.free(sign_out);
+    const hdiag = try t.allocator.alloc(f32, in);
+    defer t.allocator.free(hdiag);
+    for (w) |*v| v.* = r.floatNorm(f32) * 0.4;
+    for (sign_in) |*v| v.* = if (r.boolean()) 1.0 else -1.0;
+    for (sign_out) |*v| v.* = if (r.boolean()) 1.0 else -1.0;
+    for (hdiag) |*v| v.* = 0.5 + r.float(f32) * 5.0;
+
+    // 1. Passing regularizeScaled's own suh reproduces regularizeScaled bit-for-bit.
+    var base = try regularizeScaled(t.allocator, w, in, out, sign_in, sign_out, .auto, hdiag, null);
+    defer base.deinit(t.allocator);
+    var same = try regularizeScaledWithSuh(t.allocator, w, in, out, sign_in, sign_out, .auto, hdiag, null, base.suh);
+    defer same.deinit(t.allocator);
+    try t.expectEqualSlices(f32, base.suh, same.suh);
+    try t.expectEqualSlices(f32, base.svh, same.svh);
+    try t.expectEqualSlices(f32, base.inner, same.inner);
+
+    // 2. Arbitrary external suh (as in gate/up sharing) still satisfies W = diag(suh) H_L inner H_R diag(svh).
+    const ext_suh = try t.allocator.alloc(f32, in);
+    defer t.allocator.free(ext_suh);
+    for (ext_suh) |*v| v.* = (if (r.boolean()) @as(f32, 1.0) else -1.0) * (0.2 + r.float(f32) * 2.0);
+    var shared = try regularizeScaledWithSuh(t.allocator, w, in, out, sign_in, sign_out, .auto, hdiag, null, ext_suh);
+    defer shared.deinit(t.allocator);
+    try t.expectEqualSlices(f32, ext_suh, shared.suh);
+
+    const recon = try t.allocator.dupe(f32, shared.inner);
+    defer t.allocator.free(recon);
+    hadamardRows(f32, recon, in, out);
+    hadamardCols(f32, recon, in, out);
+    for (0..in) |row| {
+        for (0..out) |col| {
+            const got = recon[row * out + col] * shared.suh[row] * shared.svh[col];
+            try t.expectApproxEqAbs(w[row * out + col], got, 1e-4);
+        }
+    }
+}
+
+test "quantize: rotatedHessianF32 vs rotatedHessian on normal and massive-activation spiked Hessians" {
+    const t = std.testing;
+    const n: usize = 256;
+    var prng = std.Random.DefaultPrng.init(0x1054_F320);
+    const r = prng.random();
+    const suh = try t.allocator.alloc(f32, n);
+    defer t.allocator.free(suh);
+    for (suh) |*v| v.* = (if (r.boolean()) @as(f32, 1.0) else -1.0) * (0.5 + r.float(f32));
+
+    // Build X^T X + I with optional massive-activation spike on channel 0.
+    const x = try t.allocator.alloc(f64, 512 * n);
+    defer t.allocator.free(x);
+    for (x) |*v| v.* = r.floatNorm(f64);
+
+    for ([_]f64{ 1.0, 1e3, 3e3 }) |spike_amp| {
+        // Channel 0 gets spike_amp -> H[0,0] scales by spike_amp^2 (1x, 1e6x, 9e6x).
+        const h = try t.allocator.alloc(f32, n * n);
+        defer t.allocator.free(h);
+        @memset(h, 0);
+        for (0..n) |i| {
+            const si: f64 = if (i == 0) spike_amp else 1.0;
+            for (i..n) |j| {
+                const sj: f64 = if (j == 0) spike_amp else 1.0;
+                var sum: f64 = if (i == j) si * si else 0.0;
+                for (0..512) |row| sum += (x[row * n + i] * si) * (x[row * n + j] * sj);
+                const vf: f32 = @floatCast(sum);
+                h[i * n + j] = vf;
+                h[j * n + i] = vf;
+            }
+        }
+        const rot64 = try rotatedHessian(t.allocator, h, suh);
+        defer t.allocator.free(rot64);
+        const rot32 = try rotatedHessianF32(t.allocator, h, suh);
+        defer t.allocator.free(rot32);
+
+        var max_diff: f64 = 0;
+        var max_abs: f64 = 0;
+        for (rot64, rot32) |a, b| {
+            const d = @abs(@as(f64, a) - @as(f64, b));
+            if (d > max_diff) max_diff = d;
+            if (@abs(@as(f64, a)) > max_abs) max_abs = @abs(@as(f64, a));
+        }
+        // Check that both damped matrices factor cleanly via CPU ldlFactorDamped.
+        const d64 = try t.allocator.dupe(f32, rot64);
+        defer t.allocator.free(d64);
+        const d32 = try t.allocator.dupe(f32, rot32);
+        defer t.allocator.free(d32);
+        const mean64 = dampDiagonal(d64, n);
+        const mean32 = dampDiagonal(d32, n);
+        const l64 = try ldlFactorDamped(t.allocator, d64, n, mean64);
+        defer t.allocator.free(l64);
+        const l32 = try ldlFactorDamped(t.allocator, d32, n, mean32);
+        defer t.allocator.free(l32);
+        var max_l_diff: f64 = 0;
+        for (l64, l32) |a, b| {
+            const d = @abs(@as(f64, a) - @as(f64, b));
+            if (d > max_l_diff) max_l_diff = d;
+        }
+        // Measured across 1x..9e6x diagonal spikes: rel_rot_err < 5e-7, max_L_diff < 4e-5.
+        try t.expect(max_diff / max_abs < 1e-5);
+        try t.expect(max_l_diff < 1e-3);
     }
 }

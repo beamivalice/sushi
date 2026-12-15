@@ -21,6 +21,7 @@ const st = @import("safetensors.zig");
 const rate_plan = @import("rate_plan.zig");
 const stages_mod = @import("stages.zig");
 const encode = @import("encode.zig");
+const gpu_factor = @import("gpu_factor.zig");
 const pool_mod = @import("pool.zig");
 const drv = @import("stq_driver.zig");
 
@@ -46,6 +47,7 @@ pub const Options = struct {
     rate: format.Rate,
     plan: ?*const rate_plan.Plan = null,
     pin_pass: u32 = encode.default_pin_pass,
+    factor_precision: gpu_factor.Precision = .f64,
     batch: usize = 16,
     min_rows: u64 = 64,
     resuming: bool = false,
@@ -124,6 +126,7 @@ pub const readRoutes = drv.readRoutes;
 pub const Sums = drv.Sums;
 pub const Dense = drv.Dense;
 pub const quantizeDense = drv.quantizeDense;
+const quantizeDensePrec = drv.quantizeDensePrec;
 
 /// A trunk shard under construction: the converted linears and every tensor kept as stored.
 const TrunkWriter = struct {
@@ -200,7 +203,7 @@ const TrunkWriter = struct {
         try self.src.readLinearPublic(self.a, base, out, in, w);
         const h = try self.gramFor(sums, gram_key, in * in);
         if (h == null) self.identity += 1;
-        var d = try quantizeDense(self.a, self.s, self.pool, w, h, in, out, self.rate, self.opts.pin_pass, base, &self.stages);
+        var d = try quantizeDensePrec(self.a, self.s, self.pool, w, h, in, out, self.rate, self.opts.pin_pass, base, &self.stages, self.opts.factor_precision);
         defer d.deinit(self.a);
         try self.addBank(base, d, &.{}, in, out, self.rate);
         try self.markBase(base);
@@ -233,7 +236,7 @@ const TrunkWriter = struct {
             for (0..in) |r| @memcpy(part[r * ol ..][0..ol], w[r * rows + g * ol ..][0..ol]);
             var nb: [192]u8 = undefined;
             const name = try std.fmt.bufPrint(&nb, "{s}@{d}", .{ base, g });
-            var d = try quantizeDense(self.a, self.s, self.pool, part, if (all) |x| x[g * in * in ..][0 .. in * in] else null, in, ol, self.rate, self.opts.pin_pass, name, &self.stages);
+            var d = try quantizeDensePrec(self.a, self.s, self.pool, part, if (all) |x| x[g * in * in ..][0 .. in * in] else null, in, ol, self.rate, self.opts.pin_pass, name, &self.stages, self.opts.factor_precision);
             defer d.deinit(self.a);
             @memcpy(tr[g * tiles ..][0..tiles], d.trellis);
             @memcpy(suh[g * in ..][0..in], d.suh);
@@ -369,6 +372,7 @@ fn convertExperts(a: std.mem.Allocator, io: std.Io, s: mlx.mlx_stream, out: std.
         .dec = expert_dec,
         .min_rows = opts.min_rows,
         .batch = opts.batch,
+        .factor_precision = opts.factor_precision,
         .pin_pass = opts.pin_pass,
         .provenance = &provenance,
         .classes = unit.classes,
@@ -650,8 +654,9 @@ fn policyKey(a: std.mem.Allocator, opts: *const Options, tokens: u64) ![]u8 {
     });
     defer a.free(base);
     // A drafter trunk at the trunk's rate leaves the key as it was before the flag existed; the order the shards are in is part of it.
-    if (opts.drafterTrunkRate().n == opts.trunk_rate.n) return std.fmt.allocPrint(a, "{s}|pair_major", .{base});
-    return std.fmt.allocPrint(a, "{s}|drafter trunk n{d}|pair_major", .{ base, opts.drafterTrunkRate().n });
+    const f_tag: []const u8 = if (opts.factor_precision == .f32) "|factor f32" else "";
+    if (opts.drafterTrunkRate().n == opts.trunk_rate.n) return std.fmt.allocPrint(a, "{s}{s}|pair_major", .{ base, f_tag });
+    return std.fmt.allocPrint(a, "{s}|drafter trunk n{d}{s}|pair_major", .{ base, opts.drafterTrunkRate().n, f_tag });
 }
 
 /// The source's `config.json` plus `expert_quant` (the routed experts) and `trunk_quant` (the trunk banks), each stamped
@@ -930,6 +935,8 @@ fn convertStages(a: std.mem.Allocator, io: std.Io, s: mlx.mlx_stream, opts: *con
         if (!exists(io, out, try stageExpertsFile(&eb, @intCast(si))) or !exists(io, out, try stageTrunkFile(&tb, @intCast(si)))) all_done = false;
     }
     if (all_done) return;
+    // Enforce MLX_ENABLE_TF32=0 (and probe MLX precision) before DSpark calibration runs any MLX forward pass.
+    try hessians.enforceTf32Off();
     {
         var dd = try std.Io.Dir.cwd().openDir(io, dspark_dir, .{});
         defer dd.close(io);

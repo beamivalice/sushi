@@ -247,10 +247,11 @@ Moved to [glm5-clamped-experts](glm5-clamped-experts.md).
   bucket - 1, decodes each weight once and feeds every member in the single-slot order, so every row's bytes are its
   one-row decode tick's. MiMo and DeepSeek's short verify batches use buckets of 2. On class D with shared NAX,
   pair-major top-6 banks with at least 384 experts and fewer than 128 slots use buckets of 4 at 9–16 rows.
-  These SNAX kernels keep two output tiles per threadgroup and advance one K tile at a time.
-  Triples and quads process the two output tiles in sequence before one reduction. The prepared pair kernel
-  also uses sequential output tiles for the two-member bucket, including singleton groups.
-  Prepared loops stop before the final pointer advance so the last expert stays within its allocation.
+  For the 2-member shared-NAX fused kernels (`fz_pair_g2_snax`, `fz_down_g2_snax`), both output tiles and the
+  two-K-tile loop stay fused (latency-bound short verify on wide sparse MoE); 4-member SNAX kernels keep the
+  singleton two-K-tile funnel while narrowing wider rungs (triples and quads use sequential output tiles), and
+  standalone `rg_*_g2` / uniform `g2` keep narrowed K-step and sequential-tile loops to stay under 64 GPRs at
+  high concurrency. Prepared loops guard the final pointer advance so the last expert stays within its allocation.
   The general grouped kernels are built for 2, 4, 8 and 16 members for any slot count up to
   512 (one ballot per 32 slots), on every codec, and byte-tested at the served 2 (MCG, MUL1, PAIR1, SPEC1): outside SNAX a bucket above 2 runs one output tile per
   threadgroup, a block of `m` members takes the smallest rung (1, 2, 3, 4, 6, 8, 12, 16) that holds it, and rungs

@@ -658,6 +658,10 @@ pub fn ssmRollbackFromCaptureWith(entry: *SSMCacheEntry, accepted: u32, verify_l
             entry.aux_state = .{ .ctx = null };
             entry.aux_state = try fixed_ring.storeFixedPair(&entry.ple_fixed, &entry.ple_turn, view, @intCast(mlx.mlx_array_size(view)), s);
         } else {
+            if (mlx.engine.isStream(s) and mlx.engine.arenaActive()) {
+                mlx.engine.setRefusal("ssm_cache.ssmRollbackFromCaptureWith: ple_fixed missing during an active arena execution");
+                return error.FixedBlocksHeld;
+            }
             const owned = try materializedOwnedCopy(s, view);
             if (hooks) |h| h.free_aux_state(entry) else freeEntryAuxDefault(entry);
             entry.aux_state = owned;
@@ -725,11 +729,8 @@ pub fn ssmRollbackFromCaptureWith(entry: *SSMCacheEntry, accepted: u32, verify_l
                 if (res.ssm_state.ctx != null) _ = mlx.mlx_array_free(res.ssm_state);
                 if (res.conv_state.ctx != null) _ = mlx.mlx_array_free(res.conv_state);
             }
-            if (entry.ssm_state.ctx != null) {
-                _ = mlx.mlx_array_free(entry.ssm_state);
-                entry.ssm_state = .{ .ctx = null };
-            }
             if (res.direct_ssm and ssm_slot != null) {
+                if (entry.ssm_state.ctx != null) _ = mlx.mlx_array_free(entry.ssm_state);
                 entry.ssm_state = res.ssm_state;
                 res.ssm_state = .{ .ctx = null };
                 entry.ssm_turn = ssm_slot.?.slot ^ 1;
@@ -737,8 +738,15 @@ pub fn ssmRollbackFromCaptureWith(entry: *SSMCacheEntry, accepted: u32, verify_l
                 const replayed = res.ssm_state;
                 res.ssm_state = .{ .ctx = null };
                 defer _ = mlx.mlx_array_free(replayed);
+                if (entry.ssm_state.ctx != null) _ = mlx.mlx_array_free(entry.ssm_state);
+                entry.ssm_state = .{ .ctx = null };
                 entry.ssm_state = try fixed_ring.storeFixedPair(&entry.ssm_fixed, &entry.ssm_turn, replayed, @intCast(mlx.mlx_array_size(replayed)), s);
             } else {
+                if (mlx.engine.isStream(s) and mlx.engine.arenaActive()) {
+                    mlx.engine.setRefusal("ssm_cache.ssmRollbackFromCaptureWith: ssm_fixed missing during an active arena execution");
+                    return error.FixedBlocksHeld;
+                }
+                if (entry.ssm_state.ctx != null) _ = mlx.mlx_array_free(entry.ssm_state);
                 entry.ssm_state = res.ssm_state;
                 res.ssm_state = .{ .ctx = null };
             }
@@ -755,6 +763,10 @@ pub fn ssmRollbackFromCaptureWith(entry: *SSMCacheEntry, accepted: u32, verify_l
             }
             patch_ssm = true;
         } else {
+            if (entry.ssm_fixed[0] == null and mlx.engine.isStream(s) and mlx.engine.arenaActive()) {
+                mlx.engine.setRefusal("ssm_cache.ssmRollbackFromCaptureWith: ssm_fixed missing during an active arena execution");
+                return error.FixedBlocksHeld;
+            }
             const replayed = try entry.spec_replay.replayState(entry.spec_conv_input, acc + 1, s);
             if (entry.ssm_state.ctx != null) _ = mlx.mlx_array_free(entry.ssm_state);
             entry.ssm_state = .{ .ctx = null };
@@ -767,6 +779,10 @@ pub fn ssmRollbackFromCaptureWith(entry: *SSMCacheEntry, accepted: u32, verify_l
             patch_ssm = true;
         }
     } else if (entry.spec_state_seq.ctx != null) {
+        if (entry.ssm_fixed[0] == null and mlx.engine.isStream(s) and mlx.engine.arenaActive()) {
+            mlx.engine.setRefusal("ssm_cache.ssmRollbackFromCaptureWith: ssm_fixed missing during an active arena execution");
+            return error.FixedBlocksHeld;
+        }
         const seq_shape = mlx.getShape(entry.spec_state_seq); // [T, B, Hv, Dv, Dk]
 
         // ssm_state = spec_state_seq[accepted]  →  [B, Hv, Dv, Dk]
@@ -794,6 +810,10 @@ pub fn ssmRollbackFromCaptureWith(entry: *SSMCacheEntry, accepted: u32, verify_l
 
     // conv_state = spec_conv_input[:, (1+accepted) : (1+accepted)+(kernel-1), :]
     if (!conv_done and entry.spec_conv_input.ctx != null) {
+        if (entry.conv_fixed[0] == null and mlx.engine.isStream(s) and mlx.engine.arenaActive()) {
+            mlx.engine.setRefusal("ssm_cache.ssmRollbackFromCaptureWith: conv_fixed missing during an active arena execution");
+            return error.FixedBlocksHeld;
+        }
         const ci_shape = mlx.getShape(entry.spec_conv_input); // [B, (k-1)+T, conv_dim]
         const t_len: c_int = @intCast(verify_len);
         const km1 = ci_shape[1] - t_len; // kernel - 1
@@ -955,9 +975,53 @@ pub fn ssmEvalHandles(arrs: []const mlx.mlx_array) !void {
     if (count > 0) try mlx.check(mlx.mlx_eval(vec));
 }
 
-fn ssmSliceUpdateRow(s: mlx.mlx_stream, parent: *mlx.mlx_array, row: usize, update: mlx.mlx_array) !void {
+fn ssmSliceUpdateRow(
+    s: mlx.mlx_stream,
+    parent: *mlx.mlx_array,
+    fixed: *[2]?mlx.mlx_array,
+    turn: *u1,
+    row: usize,
+    update: mlx.mlx_array,
+) !void {
     const sh = mlx.getShape(parent.*);
     if (sh.len > 8) return error.SsmRankTooHigh;
+    if (mlx.engine.isStream(s) and fixed[0] != null) {
+        const total_elems = mlx.mlx_array_size(parent.*);
+        const row_elems = mlx.mlx_array_size(update);
+        if (total_elems > std.math.maxInt(c_int) or row_elems > std.math.maxInt(c_int)) return error.TensorShape;
+        const elems_ci: c_int = @intCast(total_elems);
+        const row_ci: c_int = @intCast(row_elems);
+        const row_off: c_int = @intCast(row * row_elems);
+        const slot = try fixed_ring.pickSolePair(fixed, turn, s, true);
+        // Copy `parent.*` into the sole ping-pong slot and immediately drop the temporary view
+        // so `fixed[slot]` remains sole (`refs == 1`) for the in-place row write below.
+        const copied_view = try fixed_ring.storeFixed(&fixed[slot], parent.*, elems_ci, s);
+        _ = mlx.mlx_array_free(copied_view);
+        if (row_ci > 0) {
+            var cont = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(cont);
+            try mlx.check(mlx.mlx_contiguous(&cont, update, false, s));
+            var flat = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(flat);
+            try mlx.check(mlx.mlx_reshape(&flat, cont, &[_]c_int{ row_ci, 1 }, 2, s));
+            try mlx.engine.writeSlice(&fixed[slot].?, flat, &.{ row_off, 0 }, &.{ row_off + row_ci, 1 });
+        }
+        var head = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(head);
+        try mlx.check(mlx.mlx_slice(&head, fixed[slot].?, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ elems_ci, 1 }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        var reshaped = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(reshaped);
+        try mlx.check(mlx.mlx_reshape(&reshaped, head, sh.ptr, sh.len, s));
+        _ = mlx.mlx_array_free(parent.*);
+        parent.* = reshaped;
+        return;
+    }
+    if (mlx.engine.isStream(s) and mlx.engine.arenaActive()) {
+        if (!mlx.engine.isOurs(parent.*) or !(try mlx.engine.sole(parent.*))) {
+            mlx.engine.setRefusal("ssm_cache.ssmSliceUpdateRow: merged group state is held by another live view during an active arena execution");
+            return error.FixedBlocksHeld;
+        }
+    }
     var start: [8]c_int = @splat(0);
     var stop: [8]c_int = @splat(0);
     const strides: [8]c_int = @splat(1);
@@ -969,6 +1033,12 @@ fn ssmSliceUpdateRow(s: mlx.mlx_stream, parent: *mlx.mlx_array, row: usize, upda
     try mlx.check(mlx.mlx_slice_update(&updated, parent.*, update, &start, sh.len, &stop, sh.len, &strides, sh.len, s));
     _ = mlx.mlx_array_free(parent.*);
     parent.* = updated;
+    if (mlx.engine.isStream(s) and mlx.engine.isOurs(parent.*)) {
+        mlx.engine.settleNow(parent.*) catch |e| {
+            if (mlx.engine.arenaActive()) mlx.engine.dropPending(parent.*);
+            return e;
+        };
+    }
 }
 
 fn ssmPatchGroupRow(
@@ -984,13 +1054,13 @@ fn ssmPatchGroupRow(
     if (!group.live or layer >= group.layers.len) return;
     const m = &group.layers[layer];
     if (fields.conv and conv.ctx != null and m.conv_state.ctx != null) {
-        try ssmSliceUpdateRow(s, &m.conv_state, row, conv);
+        try ssmSliceUpdateRow(s, &m.conv_state, &m.conv_fixed, &m.conv_turn, row, conv);
     }
     if (fields.ssm and ssm.ctx != null and m.ssm_state.ctx != null) {
-        try ssmSliceUpdateRow(s, &m.ssm_state, row, ssm);
+        try ssmSliceUpdateRow(s, &m.ssm_state, &m.ssm_fixed, &m.ssm_turn, row, ssm);
     }
     if (fields.aux and aux.ctx != null and m.aux_state.ctx != null) {
-        try ssmSliceUpdateRow(s, &m.aux_state, row, aux);
+        try ssmSliceUpdateRow(s, &m.aux_state, &m.ple_fixed, &m.ple_turn, row, aux);
     }
 }
 

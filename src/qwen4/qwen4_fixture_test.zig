@@ -3414,6 +3414,7 @@ test "qwen4 plan: abortExec on wide Exec and qwen4_sample_plan.begin both releas
     var xfm = @import("../test_support.zig").testTrunk("qwen4_exp");
     xfm.s = mlx.engine.stream();
     xfm.qk_angle_cache = @splat(.{});
+    xfm.qk_angle_cache_owned = false;
     xfm.arch_state = .{ .qwen4 = .{ .plans = &plans } };
     try sample_plan.makeTokens(&xfm, &plans.sample);
 

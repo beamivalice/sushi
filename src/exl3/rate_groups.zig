@@ -805,11 +805,17 @@ const reduce_expand_mlx = src_f16.metalReplaceFound(
     "*(const device float4 *)(post + row * 4u)",
     "float4(post[row * 4u], post[row * 4u + 1u], post[row * 4u + 2u], post[row * 4u + 3u])",
 );
+const reduce_expand_fp32_mlx = src_f16.metalReplaceFound(
+    rg_kernels.REDUCE_EXPAND_FP32_SOURCE,
+    "*(const device float4 *)(post + row * 4u)",
+    "float4(post[row * 4u], post[row * 4u + 1u], post[row * 4u + 2u], post[row * 4u + 3u])",
+);
 var fused_reduce_expand_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var fused_reduce_expand_fp32_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 /// The hyper-connection expand a decode reduce can write its sum through: the stream `x` `[rows, 4, hidden]`, the new
 /// stream's `post` `[rows, 4]` and `comb` `[rows, 4, 4]` (f32).
-pub const StreamExpand = struct { x: mlx.mlx_array, post: mlx.mlx_array, comb: mlx.mlx_array };
+pub const StreamExpand = struct { x: mlx.mlx_array, post: mlx.mlx_array, comb: mlx.mlx_array, fp32: bool = false };
 
 var fused_reduce_redo_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
@@ -967,7 +973,10 @@ fn routedPart(alloc: std.mem.Allocator, k: FuseKey, header_text: []const u8) !fu
         },
         .pair => return .{
             .launch = try decodeLaunch(alloc, .{ .in_dim = k.hidden, .out_dim = k.inter, .nslots = k.nslots, .topk = k.topk, .down = false, .layout = .{ .funnel = k.funnel, .tiles = k.tiles }, .group = k.group, .shared_nax = k.shared_nax, .split_proj = true, .nsplit = k.nsplit }),
-            .body = try rg_kernels.mixedText(alloc, .pair_prepared, classes, 0, k.group, k.tile_major),
+            .body = if (k.group > 0)
+                try rg_kernels.mixedGroupedSource(alloc, .pair_prepared, classes, k.group, k.tile_major, k.shared_nax)
+            else
+                try rg_kernels.mixedText(alloc, .pair_prepared, classes, 0, k.group, k.tile_major),
             .ins = &.{ "prep", "tg", "tu", "slots", "meta" },
             .outs = &.{ "yg", "yu" },
             .header = header_text,
@@ -984,7 +993,10 @@ fn routedPart(alloc: std.mem.Allocator, k: FuseKey, header_text: []const u8) !fu
         },
         .down => return .{
             .launch = try decodeLaunch(alloc, .{ .in_dim = k.inter, .out_dim = k.hidden, .nslots = k.nslots, .topk = 0, .down = true, .layout = .{ .funnel = k.funnel, .tiles = k.tiles }, .group = k.group, .shared_nax = k.shared_nax, .nsplit = k.nsplit }),
-            .body = try rg_kernels.mixedText(alloc, .down_prepared, classes, 0, k.group, k.tile_major),
+            .body = if (k.group > 0)
+                try rg_kernels.mixedGroupedSource(alloc, .down_prepared, classes, k.group, k.tile_major, k.shared_nax)
+            else
+                try rg_kernels.mixedText(alloc, .down_prepared, classes, 0, k.group, k.tile_major),
             .ins = &.{ "middle", "trellis", "slots", "meta" },
             .outs = &.{"y"},
             .header = header_text,
@@ -1267,7 +1279,10 @@ pub fn reduceFused(s: mlx.mlx_stream, down: mlx.mlx_array, rb: *const Ragged, sl
     };
     const ins = [_]mlx.mlx_array{ down, rb.svh[2], slots, scores, sdown, se.bank.down.svh, try unitScore(s) };
     if (expand) |e| {
-        const kernel = try kernels.getNamedKernel(&fused_reduce_expand_kernel, "sushi_exl3_down_reduce_fused_expand", &.{ "inner", "svh", "slots", "sc", "s_inner", "s_svh", "unit", "x1", "post", "comb" }, &.{"y"}, reduce_expand_mlx, "");
+        const kernel = if (e.fp32)
+            try kernels.getNamedKernel(&fused_reduce_expand_fp32_kernel, "sushi_exl3_down_reduce_fused_expand_fp32", &.{ "inner", "svh", "slots", "sc", "s_inner", "s_svh", "unit", "x1", "post", "comb" }, &.{"y"}, reduce_expand_fp32_mlx, "")
+        else
+            try kernels.getNamedKernel(&fused_reduce_expand_kernel, "sushi_exl3_down_reduce_fused_expand", &.{ "inner", "svh", "slots", "sc", "s_inner", "s_svh", "unit", "x1", "post", "comb" }, &.{"y"}, reduce_expand_mlx, "");
         const ov = try kernels.applyOuts(s, kernel, &(ins ++ [_]mlx.mlx_array{ e.x, e.post, e.comb }), cfg, 1);
         defer _ = mlx.mlx_vector_array_free(ov);
         return getOut(ov, 0);
@@ -1485,6 +1500,7 @@ fn validateSharedLora(sl: SharedLora, rb: *const Ragged, rows: c_int, out_dtype:
         const bsh = mlx.getShape(bd);
         if (ash.len != 2 or bsh.len != 2 or ash[1] != rb.inter or bsh[1] != rb.hidden or ash[0] <= 0 or ash[0] != bsh[0]) return null;
         if (expand) |e| {
+            if (e.fp32) return null;
             const xdt = mlx.mlx_array_dtype(e.x);
             if (!isLoraWeightDtype(xdt) or out_dtype != .float32) return null;
         } else {
@@ -2127,6 +2143,7 @@ pub fn routedNaxPrecheck(dp: policy.DecodePolicy, rows: c_int, nslots: c_int, to
 /// The sorted NAX arm for `moeDecodeClampedWith`: the cheap pre-check first, then the dtype queries and
 /// `policy.raggedDecodeArm`.
 pub fn sortedNaxArm(dp: policy.DecodePolicy, x: mlx.mlx_array, slots: mlx.mlx_array, scores: mlx.mlx_array, shared: ?mlx.mlx_array, gate: ?mlx.mlx_array, expand: ?StreamExpand, rows: c_int, nslots: c_int, topk: c_int, limit: c_int, finish_dt: mlx.mlx_dtype) policy.RaggedDecodeArm {
+    if (expand) |e| if (e.fp32) return .simd_decode;
     if (!routedNaxPrecheck(dp, rows, nslots, topk, limit, shared != null, gate != null, expand != null)) return .simd_decode;
     const xdt = mlx.mlx_array_dtype(x);
     const shared_dtypes_ok = if (shared) |sh| blk: {
@@ -2215,7 +2232,7 @@ pub fn moeDecodeClampedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragg
     } else try downMixed(s, inner, rb, slots, downs, limit, pair_nsplit);
     defer _ = mlx.mlx_array_free(down);
     if (opts.expand) |e| {
-        return kernels.downFinishReduceSharedExpand(s, down, rb.svh[2], slots, scores, rb.hidden, rows, topk, out_dtype, shared.?, e.x, e.post, e.comb);
+        return kernels.downFinishReduceSharedExpandWith(s, down, rb.svh[2], slots, scores, rb.hidden, rows, topk, out_dtype, shared.?, e.x, e.post, e.comb, e.fp32);
     }
     return kernels.downFinishReduceWithShared(s, down, rb.svh[2], slots, scores, rb.hidden, rows, topk, out_dtype, shared, gate, false);
 }

@@ -111,6 +111,10 @@ pub const Rows = struct {
     /// `written`, evaluated) before any old one is freed, so a failure at any part frees what was built and leaves every
     /// part and `cap` as they were, never a part and `cap` that disagree.
     pub fn growTo(self: *Rows, cap: usize, s: S, written: bool) !void {
+        if (mlx.engine.isStream(s) and mlx.engine.arenaActive()) {
+            mlx.engine.setRefusal("dsv41_store.Rows.growTo: persistent row store growth refused during an active arena execution");
+            return error.FixedBlocksHeld;
+        }
         const owned = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
         defer if (owned) |o| o.end();
         const Shape = struct { cols: usize, dtype: mlx.mlx_dtype };
@@ -139,6 +143,12 @@ pub const Rows = struct {
     }
 
     pub fn put(buf: *mlx_pages.InPlace, x: A, at: usize, s: S) !void {
+        if (mlx.engine.isStream(s) and mlx.engine.arenaActive()) {
+            if (buf.array.ctx == null or !mlx.engine.isOurs(buf.array) or !(try mlx.engine.sole(buf.array))) {
+                mlx.engine.setRefusal("dsv41_store.Rows.put: buffer missing or held by another live view during an active arena execution");
+                return error.FixedBlocksHeld;
+            }
+        }
         const n = dim(x, 0);
         const cols = dim(x, 1);
         const next = blk: {
@@ -148,7 +158,12 @@ pub const Rows = struct {
         };
         _ = mlx.mlx_array_free(buf.array);
         buf.* = next;
-        if (@import("../tensor/plan/plan_api.zig").planned()) try next.landed(s);
+        if (@import("../tensor/plan/plan_api.zig").planned()) {
+            next.landed(s) catch |e| {
+                if (mlx.engine.isStream(s) and mlx.engine.arenaActive()) mlx.engine.dropPending(next.array);
+                return e;
+            };
+        }
     }
 
     /// `count` rows on MLX's page grid for every buffer that grows with these rows (`mlx_pages`), so each append writes in

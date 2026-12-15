@@ -107,7 +107,12 @@ pub const InPlace = struct {
     /// the buffer's own bytes at once and no pending write holds the forward's scratch past it (an owner's append is
     /// eager, docs/bill_redesign.md part 8). MLX's own stream keeps its lazy graph.
     pub fn landed(self: InPlace, s: mlx.mlx_stream) !void {
-        if (mlx.engine.isStream(s) and mlx.engine.isOurs(self.array)) try mlx.engine.settleNow(self.array);
+        if (mlx.engine.isStream(s) and mlx.engine.isOurs(self.array)) {
+            mlx.engine.settleNow(self.array) catch |e| {
+                if (mlx.engine.arenaActive()) mlx.engine.dropPending(self.array);
+                return e;
+            };
+        }
     }
 
     /// The buffer as another launch leaves it: `array` is this buffer's own shape (a ring a kernel wrote), so its record

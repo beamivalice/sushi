@@ -273,8 +273,10 @@ has no single slot size, so it keeps one slot pool per rate group instead of one
   layers a prediction can target) plus what earlier jobs left, and a read is one whole expert or none. A job ranks the distinct experts its rows want
   (`rankWanted`: rows that want it, then the predicted pick score, then the earlier row; under `--expert-cache-bias`, prediction ranks with the layer's host cache penalty over `top_k` candidates so uncached experts the biased router will skip are not queued) and reads down that order while the credit holds; the ones left over count in
   `experts_skipped`. `Engine.probeReadRate` pre-faults one layer's probe slots and measures `fill_ns` before the cache warm, clamping random picks per rate group to `gl.slots[g]` and leaving no trace in the caches or the engine's totals. A target that `Engine.canPrefetch` refuses is not predicted at all (when unreserved credit holds at least one expert but `slice + share` falls short, `nextAffords` carries the skipped layer's unspent share into `slice` so a later layer in the round can spend it, and queuing reserves `min_bytes` until the worker settles so consecutive layers do not burst-queue against the same credit), and a prediction whose candidates the pool already holds queues and wakes nothing while carrying its share forward (the line's `jobs queued` counts only jobs with something to read). `[expert-stream] prefetch: ...` is the engagement line (jobs queued, read, experts read, skipped for lack of credit). Measurements: [dsv41-arch](dsv41-arch.md#stq).
-  The host's wait is `specGrouped` of the targeted layer (the settle's `prepareHost` finds the job done) and the job's SSD read is
-  the time it waits out: a map read mid-job lists the job's experts as misses, so the settle would rebuild the layer; the wait stays.
+  Prefetch runs in two phases: Phase 1 reads uncached experts into worker-private staging without touching caches or slabs,
+  and Phase 2 copies RAM to slab under `committing_layer`. `specGrouped` holds Phase 2 via `detachForEncode` without waiting
+  on SSD reads so Phase 1 finishes into a parked slot; `tryConfirmSpecHit` drops parked/Phase-1 work on HIT and `prepareHost`
+  harvests matching parked buffers pinned against current-batch hits on MISS, making 1-row prefetch net-positive (lead 7 on non-NAX; lead 6 on NAX when `--expert-cache-bias > 0`).
 - A rate-grouped route (`prepareGrouped`) must be able to undo its cache moves when it fails before writing a slab: a group whose
   experts all sit ready logs the ages its resolve will touch (`CacheUndo.touched`, `Engine.age_log`), any group with a miss copies
   the pool first (`CacheUndo.full`, counted in `Engine.cache_snapshots`). A hit-only route copies nothing.
@@ -361,7 +363,8 @@ its reason read that trait. Named presets (`off`, `low`, `medium`, `high`, `max`
 ## I/O
 
 - `FillPool` = F_NOCACHE + F_RDAHEAD 0 positioned preads, fd cache validated by (dev, ino, size, mtime), spans sorted
-  and coalesced to 64 MiB, page-aligned bounce otherwise.
+  and coalesced to 16 MiB, page-aligned bounce otherwise. Serving fills claim P0 via `ssd_io_governor`; prefetch fills
+  run at P1, yield to P0, and abort on `CancelWatch`.
 - **A tile span** (`FillSpan.tile`, DeepSeek-V4.1 STQ pools) is read through the worker's bounce buffer and permuted
   into the slab by `layout.tileMajor`, in place of the direct read or the bounce copy. It is never coalesced with a
   neighbour, so a job is one projection of one expert (at most ~6 MB) and the bounce the ledger already bills

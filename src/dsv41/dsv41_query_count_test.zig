@@ -237,9 +237,9 @@ test "dsv41 queries: a decode token (DSV41_TINY, DSV41_STQ_TINY)" {
             // The two counts alternate with the compressed-attention cycle (shared unpacked-picks cache across non-owner
             // layers; fused STQ decode attention checks array metadata once per layer). The Engram gate reads no width,
             // `downFinishReduceSharedExpand` folds `hcExpand` directly into the routed finish reduce (-5 queries/layer,
-            // -40/token on `DSV41_STQ_TINY` `folds=true`, #493), and `projectRowsKernel` reuses `x_dt` (-1 query/call,
-            // -2/token on `DSV41_STQ_TINY`).
-            const want: [6]u64 = if (is_tiny) .{ 1142, 1191, 1142, 1191, 1142, 1191 } else if (folds) .{ 2224, 2280, 2224, 2280, 2224, 2280 } else .{ 2184, 2240, 2184, 2240, 2184, 2240 };
+            // -40/token on `DSV41_STQ_TINY` `folds=true`, #493), `projectRowsKernel` reuses `x_dt` (-1 query/call,
+            // -2/token on `DSV41_STQ_TINY`), and TP1 indexer known-reach skips `need_lt` (-2/token).
+            const want: [6]u64 = if (is_tiny) .{ 1140, 1189, 1140, 1189, 1140, 1189 } else if (folds) .{ 2222, 2278, 2222, 2278, 2222, 2278 } else .{ 2182, 2238, 2182, 2238, 2182, 2238 };
             try testing.expectEqual(want, got);
         }
     }

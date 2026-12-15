@@ -710,8 +710,29 @@ pub const KVCache = struct {
     /// Grow every restored non-ringed layer below the reservation to it, one layer per eval.
     /// Called before a warm prefill writes: left to the decode, the first step past the restored
     /// capacity grows every layer inside one forward, all the old buffers alive beside the new.
+    fn entryHasNonSole(entry: *const KVCacheEntry, n: usize, s: mlx.mlx_stream) !bool {
+        if (!mlx.engine.isStream(s)) return false;
+        const bufs = [_]mlx_pages.InPlace{ entry.keys, entry.values, entry.keys_scales, entry.keys_biases, entry.values_scales, entry.values_biases };
+        const views = [_]mlx.mlx_array{ entry.key_view, entry.value_view, entry.key_scales_view, entry.key_biases_view, entry.value_scales_view, entry.value_biases_view };
+        for (bufs[0..n], views[0..n]) |buf, view| {
+            if (buf.array.ctx == null) continue;
+            if (!mlx.engine.isOurs(buf.array) or !(try mlx.engine.soleWithView(buf.array, view))) return true;
+        }
+        return false;
+    }
+
+    fn bufNeedsDetach(buf: mlx_pages.InPlace, shared_view: bool, s: mlx.mlx_stream) !bool {
+        if (shared_view) return true;
+        if (!mlx.engine.isStream(s) or buf.array.ctx == null) return false;
+        return !mlx.engine.isOurs(buf.array) or !(try mlx.engine.sole(buf.array));
+    }
+
     pub fn growToReservation(self: *KVCache, s: mlx.mlx_stream) !void {
         if (self.reserve_tokens == 0) return;
+        if (mlx.engine.isStream(s) and mlx.engine.arenaActive()) {
+            mlx.engine.setRefusal("kv_cache.growToReservation: refused during an active arena execution");
+            return error.FixedBlocksHeld;
+        }
         const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
         defer if (owned_wide) |w| w.end();
         const n: usize = if (self.config.scheme == .off) 2 else 6;
@@ -721,7 +742,8 @@ pub const KVCache = struct {
             const cur_cap = maxBufferCapacity(entry);
             const shared_shrink = self.copiesSharedRestore(entry, self.reserve_tokens);
             const need_grow = shared_shrink or min_cap < self.reserve_tokens or min_cap < cur_cap;
-            if (!need_grow and !entry.shared_view) continue;
+            const need_detach = entry.shared_view or try entryHasNonSole(entry, n, s);
+            if (!need_grow and !need_detach) continue;
             const new_cap: c_int = @intCast(if (need_grow)
                 try self.grownCapacity(entry, if (shared_shrink) 0 else cur_cap, self.reserve_tokens, &entryRowBytes(entry, n), s)
             else
@@ -735,7 +757,7 @@ pub const KVCache = struct {
             // Grow payload buffers one at a time and settle each old copy before the next (matching `growAhead`)
             // so replaced buffers return to Metal instead of accumulating in Cooler's free list across layers.
             for (bufs[0..2]) |buf| {
-                if (!bufNeedsGrow(buf.*, entry.shared_view, false, new_cap)) continue;
+                if (!bufNeedsGrow(buf.*, try bufNeedsDetach(buf.*, entry.shared_view, s), false, new_cap)) continue;
                 const sh = mlx.getShape(buf.array);
                 try growQuantBuf(s, buf, true, false, entry.offset, new_cap, sh[0], sh[1], sh[3], mlx.mlx_array_dtype(buf.array));
                 try mlx.check(mlx.mlx_array_eval(buf.array));
@@ -745,7 +767,7 @@ pub const KVCache = struct {
                 const vec = mlx.mlx_vector_array_new();
                 defer _ = mlx.mlx_vector_array_free(vec);
                 for (bufs[2..n]) |buf| {
-                    if (!bufNeedsGrow(buf.*, entry.shared_view, false, new_cap)) continue;
+                    if (!bufNeedsGrow(buf.*, try bufNeedsDetach(buf.*, entry.shared_view, s), false, new_cap)) continue;
                     const sh = mlx.getShape(buf.array);
                     try growQuantBuf(s, buf, true, false, entry.offset, new_cap, sh[0], sh[1], sh[3], mlx.mlx_array_dtype(buf.array));
                     _ = mlx.mlx_vector_array_append_value(vec, buf.array);
@@ -773,17 +795,21 @@ pub const KVCache = struct {
         dtype: mlx.mlx_dtype,
         s: mlx.mlx_stream,
     ) !void {
+        if (mlx.engine.isStream(s) and mlx.engine.arenaActive()) {
+            mlx.engine.setRefusal("kv_cache.preallocateGlobalLayer: refused during an active arena execution");
+            return error.FixedBlocksHeld;
+        }
         const entry = &self.entries[layer];
         if (entry.ringed) return;
         const asked = self.hold() orelse return error.KvCacheUnbound;
         const target = @max(self.reserve_tokens, @max(asked.end, entry.offset + 1));
+        const n: usize = if (self.config.scheme == .off) 2 else 6;
         const min_cap = if (entry.initialized) inPlaceCapacity(entry) else 0;
         const cur_cap = if (entry.initialized) maxBufferCapacity(entry) else 0;
         const shared_shrink = self.copiesSharedRestore(entry, target);
         const need_grow = !entry.initialized or shared_shrink or min_cap < target or min_cap < cur_cap;
-        if (!need_grow and !entry.shared_view) return;
-
-        const n: usize = if (self.config.scheme == .off) 2 else 6;
+        const need_detach = entry.shared_view or (entry.initialized and try entryHasNonSole(entry, n, s));
+        if (!need_grow and !need_detach) return;
         const new_cap: c_int = @intCast(if (!need_grow)
             cur_cap
         else if (entry.initialized) blk: {
@@ -820,12 +846,12 @@ pub const KVCache = struct {
 
         if (self.config.scheme == .off) {
             if (was_init) {
-                if (bufNeedsGrow(entry.keys, entry.shared_view, false, new_cap)) {
+                if (bufNeedsGrow(entry.keys, try bufNeedsDetach(entry.keys, entry.shared_view, s), false, new_cap)) {
                     try growQuantBuf(s, &entry.keys, true, false, entry.offset, new_cap, B, heads, k_dim, dtype);
                     try mlx.check(mlx.mlx_array_eval(entry.keys.array));
                     try mlx_pages.settleGrown(s);
                 }
-                if (bufNeedsGrow(entry.values, entry.shared_view, false, new_cap)) {
+                if (bufNeedsGrow(entry.values, try bufNeedsDetach(entry.values, entry.shared_view, s), false, new_cap)) {
                     try growQuantBuf(s, &entry.values, true, false, entry.offset, new_cap, B, heads, v_dim, dtype);
                     try mlx.check(mlx.mlx_array_eval(entry.values.array));
                     try mlx_pages.settleGrown(s);
@@ -847,12 +873,12 @@ pub const KVCache = struct {
             const k_groups = @divExact(k_dim, gs);
             const v_groups = @divExact(v_dim, gs);
             if (was_init) {
-                if (bufNeedsGrow(entry.keys, entry.shared_view, false, new_cap)) {
+                if (bufNeedsGrow(entry.keys, try bufNeedsDetach(entry.keys, entry.shared_view, s), false, new_cap)) {
                     try growQuantBuf(s, &entry.keys, true, false, entry.offset, new_cap, B, heads, k_words, .uint32);
                     try mlx.check(mlx.mlx_array_eval(entry.keys.array));
                     try mlx_pages.settleGrown(s);
                 }
-                if (bufNeedsGrow(entry.values, entry.shared_view, false, new_cap)) {
+                if (bufNeedsGrow(entry.values, try bufNeedsDetach(entry.values, entry.shared_view, s), false, new_cap)) {
                     try growQuantBuf(s, &entry.values, true, false, entry.offset, new_cap, B, heads, v_words, .uint32);
                     try mlx.check(mlx.mlx_array_eval(entry.values.array));
                     try mlx_pages.settleGrown(s);
@@ -862,7 +888,7 @@ pub const KVCache = struct {
                 const meta_bufs = [_]*mlx_pages.InPlace{ &entry.keys_scales, &entry.keys_biases, &entry.values_scales, &entry.values_biases };
                 const meta_dims = [_]c_int{ k_groups, k_groups, v_groups, v_groups };
                 for (meta_bufs, meta_dims) |buf, dim| {
-                    if (!bufNeedsGrow(buf.*, entry.shared_view, false, new_cap)) continue;
+                    if (!bufNeedsGrow(buf.*, try bufNeedsDetach(buf.*, entry.shared_view, s), false, new_cap)) continue;
                     try growQuantBuf(s, buf, true, false, entry.offset, new_cap, B, heads, dim, dtype);
                     _ = mlx.mlx_vector_array_append_value(vec, buf.array);
                 }
@@ -1160,19 +1186,6 @@ pub const KVCache = struct {
         const entry = &self.entries[layer];
         const group_size: u32 = self.config.group_size;
         const bits: u8 = self.config.bits;
-        if (self.swa_ring_window > 0 and max_seq > 0) entry.ringed = true;
-        _ = mlx.mlx_array_free(entry.key_view);
-        _ = mlx.mlx_array_free(entry.value_view);
-        _ = mlx.mlx_array_free(entry.key_scales_view);
-        _ = mlx.mlx_array_free(entry.key_biases_view);
-        _ = mlx.mlx_array_free(entry.value_scales_view);
-        _ = mlx.mlx_array_free(entry.value_biases_view);
-        entry.key_view = mlx.mlx_array_new();
-        entry.value_view = mlx.mlx_array_new();
-        entry.key_scales_view = mlx.mlx_array_new();
-        entry.key_biases_view = mlx.mlx_array_new();
-        entry.value_scales_view = mlx.mlx_array_new();
-        entry.value_biases_view = mlx.mlx_array_new();
 
         const k_shape = mlx.getShape(new_k);
         const v_shape = mlx.getShape(new_v);
@@ -1186,10 +1199,34 @@ pub const KVCache = struct {
         const sc_last = @divExact(k_shape[3], gs);
         const vsc_last = @divExact(v_shape[3], gs);
 
-        const shared = self.copiesSharedRestore(entry, entry.offset + new_len);
+        const will_ring = entry.ringed or (self.swa_ring_window > 0 and max_seq > 0);
+        const shared = !will_ring and self.copiesSharedRestore(entry, entry.offset + new_len);
         const min_cap = inPlaceCapacity(entry);
         const max_cap = maxBufferCapacity(entry);
         const will_grow = !entry.initialized or shared or entry.offset + new_len > min_cap or min_cap < max_cap;
+        if (mlx.engine.isStream(s) and mlx.engine.arenaActive()) {
+            if (will_grow or (entry.initialized and entry.shared_view)) {
+                mlx.engine.setRefusal("kv_cache.updateAffine: buffer grow or shared-view CoW refused during an active arena execution");
+                return error.FixedBlocksHeld;
+            }
+            if (try entryHasNonSole(entry, 6, s)) {
+                mlx.engine.setRefusal("kv_cache.updateAffine: buffer is held by another live view during an active arena execution");
+                return error.FixedBlocksHeld;
+            }
+        }
+        if (will_ring) entry.ringed = true;
+        _ = mlx.mlx_array_free(entry.key_view);
+        _ = mlx.mlx_array_free(entry.value_view);
+        _ = mlx.mlx_array_free(entry.key_scales_view);
+        _ = mlx.mlx_array_free(entry.key_biases_view);
+        _ = mlx.mlx_array_free(entry.value_scales_view);
+        _ = mlx.mlx_array_free(entry.value_biases_view);
+        entry.key_view = mlx.mlx_array_new();
+        entry.value_view = mlx.mlx_array_new();
+        entry.key_scales_view = mlx.mlx_array_new();
+        entry.key_biases_view = mlx.mlx_array_new();
+        entry.value_scales_view = mlx.mlx_array_new();
+        entry.value_biases_view = mlx.mlx_array_new();
         if (entry.initialized and entry.shared_view and !will_grow) try cowAffineBuffers(s, entry);
 
         if (will_grow) {
@@ -1371,21 +1408,6 @@ pub const KVCache = struct {
         max_seq: u32,
     ) !bool {
         const entry = &self.entries[layer];
-        // A non-zero `max_seq` IS the ring predicate: it says this forward will
-        // only ever read the tail of this layer.
-        if (self.swa_ring_window > 0 and max_seq > 0) entry.ringed = true;
-        _ = mlx.mlx_array_free(entry.key_view);
-        _ = mlx.mlx_array_free(entry.value_view);
-        _ = mlx.mlx_array_free(entry.key_scales_view);
-        _ = mlx.mlx_array_free(entry.key_biases_view);
-        _ = mlx.mlx_array_free(entry.value_scales_view);
-        _ = mlx.mlx_array_free(entry.value_biases_view);
-        entry.key_view = mlx.mlx_array_new();
-        entry.value_view = mlx.mlx_array_new();
-        entry.key_scales_view = mlx.mlx_array_new();
-        entry.key_biases_view = mlx.mlx_array_new();
-        entry.value_scales_view = mlx.mlx_array_new();
-        entry.value_biases_view = mlx.mlx_array_new();
 
         const q_shape = mlx.getShape(new_kq.q);
         const vq_shape = mlx.getShape(new_vq.q);
@@ -1399,10 +1421,36 @@ pub const KVCache = struct {
         const sc_last = sc_shape[3];
         const vsc_last = vsc_shape[3];
 
-        const shared = self.copiesSharedRestore(entry, entry.offset + new_len);
+        const will_ring = entry.ringed or (self.swa_ring_window > 0 and max_seq > 0);
+        const shared = !will_ring and self.copiesSharedRestore(entry, entry.offset + new_len);
         const min_cap = inPlaceCapacity(entry);
         const max_cap = maxBufferCapacity(entry);
         const will_grow = !entry.initialized or shared or entry.offset + new_len > min_cap or min_cap < max_cap;
+        if (mlx.engine.isStream(s) and mlx.engine.arenaActive()) {
+            if (will_grow or (entry.initialized and entry.shared_view)) {
+                mlx.engine.setRefusal("kv_cache.updateAffine: buffer grow or shared-view CoW refused during an active arena execution");
+                return error.FixedBlocksHeld;
+            }
+            if (try entryHasNonSole(entry, 6, s)) {
+                mlx.engine.setRefusal("kv_cache.updateAffine: buffer is held by another live view during an active arena execution");
+                return error.FixedBlocksHeld;
+            }
+        }
+        // A non-zero `max_seq` IS the ring predicate: it says this forward will
+        // only ever read the tail of this layer.
+        if (will_ring) entry.ringed = true;
+        _ = mlx.mlx_array_free(entry.key_view);
+        _ = mlx.mlx_array_free(entry.value_view);
+        _ = mlx.mlx_array_free(entry.key_scales_view);
+        _ = mlx.mlx_array_free(entry.key_biases_view);
+        _ = mlx.mlx_array_free(entry.value_scales_view);
+        _ = mlx.mlx_array_free(entry.value_biases_view);
+        entry.key_view = mlx.mlx_array_new();
+        entry.value_view = mlx.mlx_array_new();
+        entry.key_scales_view = mlx.mlx_array_new();
+        entry.key_biases_view = mlx.mlx_array_new();
+        entry.value_scales_view = mlx.mlx_array_new();
+        entry.value_biases_view = mlx.mlx_array_new();
         if (entry.initialized and entry.shared_view and !will_grow) try cowAffineBuffers(s, entry);
 
         // 4. Grow buffers if needed (6 of them, in lockstep on the seq axis).
@@ -1519,19 +1567,8 @@ pub const KVCache = struct {
 
     fn updateDense(self: *KVCache, layer: u32, new_k: mlx.mlx_array, new_v: mlx.mlx_array, s: mlx.mlx_stream, max_seq: u32) !DenseKVView {
         const entry = &self.entries[layer];
-        // A non-zero `max_seq` IS the ring predicate: it says this forward will
-        // only ever read the tail of this layer.
-        if (self.swa_ring_window > 0 and max_seq > 0) entry.ringed = true;
 
-        // 1. Free stale views — drops refcount on buffer → enables buffer donation.
-        //    Reset the handles at once: a failing op below must not leave freed
-        //    handles for `freeKVEntry` to free again.
-        _ = mlx.mlx_array_free(entry.key_view);
-        _ = mlx.mlx_array_free(entry.value_view);
-        entry.key_view = mlx.mlx_array_new();
-        entry.value_view = mlx.mlx_array_new();
-
-        // 2. Get shape info from new_k: [B, heads, new_len, head_dim]. The V
+        // 1. Get shape info from new_k: [B, heads, new_len, head_dim]. The V
         //    head dim is read off new_v, NOT new_k: an MLA arch scores over
         //    nope+rope (192) but stores values at v_head_dim (128), and MLX's
         //    SDPA serves exactly that pair with a fused vector kernel. Every
@@ -1541,10 +1578,32 @@ pub const KVCache = struct {
         const new_len: usize = @intCast(new_shape[2]);
         const v_head_dim = mlx.getShape(new_v)[3];
 
-        const shared = self.copiesSharedRestore(entry, entry.offset + new_len);
+        const will_ring = entry.ringed or (self.swa_ring_window > 0 and max_seq > 0);
+        const shared = !will_ring and self.copiesSharedRestore(entry, entry.offset + new_len);
         const min_cap = inPlaceCapacity(entry);
         const max_cap = maxBufferCapacity(entry);
         const will_grow = !entry.initialized or shared or entry.offset + new_len > min_cap or min_cap < max_cap;
+        if (mlx.engine.isStream(s) and mlx.engine.arenaActive()) {
+            if (will_grow or (entry.initialized and entry.shared_view)) {
+                mlx.engine.setRefusal("kv_cache.updateDense: buffer grow or shared-view CoW refused during an active arena execution");
+                return error.FixedBlocksHeld;
+            }
+            if (try entryHasNonSole(entry, 2, s)) {
+                mlx.engine.setRefusal("kv_cache.updateDense: buffer is held by another live view during an active arena execution");
+                return error.FixedBlocksHeld;
+            }
+        }
+        // A non-zero `max_seq` IS the ring predicate: it says this forward will
+        // only ever read the tail of this layer.
+        if (will_ring) entry.ringed = true;
+
+        // 2. Free stale views — drops refcount on buffer → enables buffer donation.
+        //    Reset the handles at once: a failing op below must not leave freed
+        //    handles for `freeKVEntry` to free again.
+        _ = mlx.mlx_array_free(entry.key_view);
+        _ = mlx.mlx_array_free(entry.value_view);
+        entry.key_view = mlx.mlx_array_new();
+        entry.value_view = mlx.mlx_array_new();
         if (entry.initialized and entry.shared_view and !will_grow) {
             const k_owned = try materializedOwnedCopy(s, entry.keys.array);
             _ = mlx.mlx_array_free(entry.keys.array);
@@ -1878,6 +1937,12 @@ pub const KVCache = struct {
     }
 
     pub fn writeAtOffset(s: mlx.mlx_stream, buf: *mlx_pages.InPlace, offset: usize, new_chunk: mlx.mlx_array) !void {
+        if (mlx.engine.isStream(s) and mlx.engine.arenaActive()) {
+            if (buf.array.ctx == null or !mlx.engine.isOurs(buf.array) or !(try mlx.engine.sole(buf.array))) {
+                mlx.engine.setRefusal("kv_cache.writeAtOffset: buffer is missing or held by another live view during an active arena execution");
+                return error.FixedBlocksHeld;
+            }
+        }
         const new_shape = mlx.getShape(new_chunk);
         const new_len: c_int = new_shape[2];
         const buf_shape = mlx.getShape(buf.array);
@@ -1885,11 +1950,14 @@ pub const KVCache = struct {
         const off_end: c_int = off + new_len;
         const su_start = [_]c_int{ 0, 0, off, 0 };
         const su_stop = [_]c_int{ buf_shape[0], buf_shape[1], off_end, buf_shape[3] };
-        var updated = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(updated);
-        const next = try buf.write(&updated, new_chunk, &su_start, &su_stop, s);
+        const next = blk: {
+            var updated = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(updated);
+            break :blk try buf.write(&updated, new_chunk, &su_start, &su_stop, s);
+        };
         _ = mlx.mlx_array_free(buf.array);
         buf.* = next;
+        try buf.landed(s);
     }
 
     fn buildSliceView(s: mlx.mlx_stream, view: *mlx.mlx_array, buf: mlx.mlx_array, total: c_int, view_start: c_int) !void {

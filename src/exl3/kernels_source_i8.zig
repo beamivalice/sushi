@@ -1015,14 +1015,10 @@ fn denseI8FastBody(comptime t: DenseI8Tile, comptime epilogue: []const u8) [:0]c
         \\const uint row0 = grp * rows + sg_row_in_grp;
         \\const uint rem_rows = active ? (rows - 1u - sg_row_in_grp) : 0u;
         \\uint x_off[2u * NP];
-        \\size_t xsb[2u * NP];
         \\#pragma clang loop unroll(full)
         \\for (uint j = 0u; j < 2u * NP; j++) {
-        \\  const uint r_off = min(uint(origin.y) + (j & 1u) * 8u + (j >> 1u) * 16u, rem_rows);
-        \\  x_off[j] = r_off * uint(IDIM);
-        \\  xsb[j] = (size_t)(row0 + r_off) * (size_t)KB;
+        \\  x_off[j] = min(uint(origin.y) + j * 8u, rem_rows) * uint(IDIM);
         \\}
-        \\const device int8_t *x_base = x + (size_t)row0 * (size_t)IDIM + (size_t)uint(origin.x);
         \\const device int8_t *w_lane = w + (((size_t)grp * ((size_t)ODIM / 32u) + (size_t)(output_base / 32u + sg_n)) * ((size_t)IDIM / 32u)) * 1024u + (size_t)lane * 32u;
         \\constexpr auto desc_mul = matmul2d_descriptor(RPS, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
         \\constexpr auto desc_acc = matmul2d_descriptor(RPS, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
@@ -1030,11 +1026,9 @@ fn denseI8FastBody(comptime t: DenseI8Tile, comptime epilogue: []const u8) [:0]c
         \\matmul2d<desc_acc, execution_simdgroup> op_acc;
         \\float4 acc[4u * NP] = {};
         \\if (active) {
+        \\  const device int8_t *x_base = x + (size_t)row0 * (size_t)IDIM + (size_t)uint(origin.x);
+        \\  const device float *xs_base = xs + (size_t)row0 * KB;
         \\  for (uint kb = 0u; kb < KB; kb++) {
-        \\    // Issue the independent scale loads before the four dependent MMAs.
-        \\    float scales[2u * NP];
-        \\    #pragma clang loop unroll(full)
-        \\    for (uint j = 0u; j < 2u * NP; j++) scales[j] = xs[xsb[j] + kb];
         \\    auto left = op_mul.get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
         \\    auto right = op_mul.get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
         \\    auto cT = op_mul.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, int32_t>();
@@ -1062,26 +1056,15 @@ fn denseI8FastBody(comptime t: DenseI8Tile, comptime epilogue: []const u8) [:0]c
         \\      else op_acc.run(left, right, cT);
         \\    }
         \\    #pragma clang loop unroll(full)
-        \\    for (uint ps = 0u; ps < NP; ps++) {
-        \\      const float s0 = scales[2u * ps], s1 = scales[2u * ps + 1u];
-        \\      const bool neg_s = __builtin_expect((s0 < 0.0f) || (s1 < 0.0f), 0);
-        \\      const uint ao = ps * 4u;
-        \\      const uint ci = ps * 16u;
-        \\      const float4 v0 = float4(cT[ci + 0], cT[ci + 1], cT[ci + 2], cT[ci + 3]);
-        \\      const float4 v1 = float4(cT[ci + 4], cT[ci + 5], cT[ci + 6], cT[ci + 7]);
-        \\      const float4 v2 = float4(cT[ci + 8], cT[ci + 9], cT[ci + 10], cT[ci + 11]);
-        \\      const float4 v3 = float4(cT[ci + 12], cT[ci + 13], cT[ci + 14], cT[ci + 15]);
-        \\      if (neg_s) {
-        \\        acc[ao + 0u] = nax_i8_deq(v0, s0, acc[ao + 0u]);
-        \\        acc[ao + 1u] = nax_i8_deq(v1, s1, acc[ao + 1u]);
-        \\        acc[ao + 2u] = nax_i8_deq(v2, s0, acc[ao + 2u]);
-        \\        acc[ao + 3u] = nax_i8_deq(v3, s1, acc[ao + 3u]);
-        \\      } else {
-        \\        acc[ao + 0u] = fma(v0, float4(s0), acc[ao + 0u]);
-        \\        acc[ao + 1u] = fma(v1, float4(s1), acc[ao + 1u]);
-        \\        acc[ao + 2u] = fma(v2, float4(s0), acc[ao + 2u]);
-        \\        acc[ao + 3u] = fma(v3, float4(s1), acc[ao + 3u]);
-        \\      }
+        \\    for (uint j = 0u; j < 2u * NP; j++) {
+        \\      // Both column fragments share a scale. IDIM is a multiple of 128.
+        \\      const float s = xs_base[(x_off[j] >> 7u) + kb];
+        \\      const uint a = (j >> 1u) * 4u + (j & 1u);
+        \\      const uint i = a * 4u;
+        \\      const float4 lo = float4(cT[i], cT[i + 1], cT[i + 2], cT[i + 3]);
+        \\      const float4 hi = float4(cT[i + 8], cT[i + 9], cT[i + 10], cT[i + 11]);
+        \\      acc[a] = nax_i8_deq(lo, s, acc[a]);
+        \\      acc[a + 2u] = nax_i8_deq(hi, s, acc[a + 2u]);
         \\    }
         \\  }
         \\}
@@ -1118,7 +1101,6 @@ pub fn denseI8FastFusedSource(comptime t: DenseI8Tile) [:0]const u8 {
     ;
     return denseI8FastBody(t, defs ++
         \\const float sc = 0.08838834764831845f;
-        \\const float4 sh = float4(*(const device half4 *)(svh + (size_t)grp * (size_t)ODIM + output_base + (size_t)lane * 4u));
         \\const uint out_stride = (ROW_MAJOR_OUT != 0) ? (groups * uint(ODIM)) : uint(ODIM);
         \\const uint col_base = ((ROW_MAJOR_OUT != 0) ? (grp * uint(ODIM)) : 0u) + output_base + lane * 4u;
         \\using Out4 = vec<OutT, 4>;
@@ -1138,6 +1120,7 @@ pub fn denseI8FastFusedSource(comptime t: DenseI8Tile) [:0]const u8 {
         \\threadgroup_barrier(mem_flags::mem_threadgroup);
         \\if (row_in_grp < rows) {
         \\  const uint m_live = min(BM, rows - row_in_grp);
+        \\  const float4 sh = float4(*(const device half4 *)(svh + (size_t)grp * (size_t)ODIM + output_base + (size_t)lane * 4u));
         \\  for (uint r = sg; r < m_live; r += NSG) {
         \\    const uint swz = lane ^ ((r & 7u) << 2u);
         \\    float4 v = float4(ep_tg[r][swz]);

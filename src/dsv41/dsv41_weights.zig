@@ -604,6 +604,8 @@ pub const Experts = union(enum) {
         penalty_host: ?*const fn (ctx: *anyopaque, layer: usize, out: []f32) anyerror!bool = null,
         /// Pure predicate: whether `penalty_host` will apply a penalty on `layer` (checked in dry recordings too).
         has_penalty: ?*const fn (ctx: *anyopaque, layer: usize) bool = null,
+        /// Pure predicate: whether expert cache residency is tight (<50% resident), gating NAX 1-row prefetch.
+        tight_residency: ?*const fn (ctx: *anyopaque) bool = null,
         /// Host copy of the layer's `--expert-cache-bias` penalty (`[experts]`) for prefetch ranking; false when off or busy.
         prefetch_penalty: ?*const fn (ctx: *anyopaque, layer: usize, out: []f32) bool = null,
         /// Fixes GPU cache maps in place at load before dry plan recording.
@@ -1793,7 +1795,7 @@ pub fn hcPre(sc: *Scope, c: *const Config, fused: bool, hc_mix_nax: bool, x: A, 
         const rows = dim(x, 0);
         const joined_fast = sc.rows.i8_row32 and rows > NARROW_ROWS and rows <= JOINED_NARROW_ROWS;
         if (mlx.engine.isStream(sc.s) and kernels.hcStageFastFits(x, hw) and
-            ((rows <= NARROW_ROWS and (ex == null or (tp.on() and kernels.hcExpandProbed()))) or joined_fast))
+            ((rows <= NARROW_ROWS and (ex == null or kernels.hcExpandProbed())) or joined_fast))
         {
             if (ex) |e| {
                 const s = try e.prev.split(sc, c);

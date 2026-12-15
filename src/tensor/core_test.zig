@@ -4346,3 +4346,71 @@ test "recoverTickState resets registered and legacy offload hooks" {
     _ = core.recoverTickState();
     try std.testing.expectEqual(2, b.resets);
 }
+
+test "arena: ops.settle refuses non-sole persistent store during narrow and wide arenas without escaping" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const ops = @import("ops.zig");
+
+    const init_vals = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    var owner = try core.fromHost(std.mem.sliceAsBytes(&init_vals), .float32, &.{8});
+    defer core.release(owner);
+    const alias = try core.share(owner);
+    defer core.release(alias);
+    const orig_store = owner.store;
+    try t.expect(owner.store.origin == .pool);
+
+    const page: u64 = 1 << 20;
+    try core.arenaFor(.{ .g = page, .h = page });
+    defer core.arenaRelease() catch {};
+
+    // 1. Wide arena refusal: must refuse BEFORE adopting an arena copy, drop pending arena ref, and endWide cleanly.
+    {
+        try core.beginWide();
+        errdefer core.abortWide();
+        {
+            const upd_vals = [_]f32{ 10, 20, 30, 40 };
+            const src = try core.fromHost(std.mem.sliceAsBytes(&upd_vals), .float32, &.{4});
+            defer core.release(src);
+            try t.expect(src.store.origin == .arena);
+            const cp = try ops.sliceUpdate(owner, src, &.{0}, &.{4});
+            core.release(owner);
+            owner = cp;
+            try t.expectError(error.PlanEscape, ops.settle(owner));
+            _ = core.takeRefusal();
+            try t.expect(owner.pending == null);
+        }
+        try core.endWide();
+    }
+    try t.expectEqual(orig_store, owner.store);
+    try t.expect(owner.store.origin == .pool);
+    try t.expect(!owner.store.escaped);
+
+    // 2. Narrow arena refusal: identical invariant under narrow execution.
+    {
+        try core.beginNarrow();
+        errdefer core.abortNarrow();
+        {
+            const upd_vals = [_]f32{ 9, 8, 7, 6 };
+            const src = try core.fromHost(std.mem.sliceAsBytes(&upd_vals), .float32, &.{4});
+            defer core.release(src);
+            const cp = try ops.sliceUpdate(owner, src, &.{4}, &.{8});
+            core.release(owner);
+            owner = cp;
+            try t.expectError(error.PlanEscape, ops.settle(owner));
+            _ = core.takeRefusal();
+            try t.expect(owner.pending == null);
+        }
+        try core.endNarrow();
+    }
+    try t.expectEqual(orig_store, owner.store);
+    try t.expect(owner.store.origin == .pool);
+    try t.expect(!owner.store.escaped);
+
+    // Subsequent dispatch binding `owner` must succeed without panicking at pass.zig:1174 and see original bytes.
+    const doubled = try ops.binary(.add, owner, owner);
+    defer core.release(doubled);
+    try core.sync();
+    const got: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, try core.hostBytes(doubled)));
+    try t.expectEqualSlices(f32, &.{ 2, 4, 6, 8, 10, 12, 14, 16 }, got);
+}

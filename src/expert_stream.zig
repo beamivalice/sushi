@@ -62,7 +62,7 @@ pub const activeFillWaitHook = prepare_mod.activeFillWaitHook;
 
 pub const Options = struct {
     io_workers: usize = prefetch_mod.SERVE_FILL_WORKERS,
-    bounce_size: usize = 64 * 1024 * 1024,
+    bounce_size: usize = 16 * 1024 * 1024,
     layout: quant.Layout = .bf16_fused,
     /// A drop the engine frees with itself once `initWithOptions` returns; `geometry.drop` must point at it.
     drop_owned: ?*expert_usage.Drop = null,
@@ -414,10 +414,13 @@ pub const Engine = struct {
         const fds = try allocator.alloc(std.c.fd_t, engine.store.fileCount());
         for (fds, 0..) |*fd, i| fd.* = engine.store.fdAt(i);
         engine.fds = fds;
+        const min_bounce: usize = @intCast(io_mod.pageRoundUp(engine.store.maxSpanBytes() + io_mod.pageSize()));
+        const bounce_cap = @max(opts.bounce_size, min_bounce);
+        const coalesce_max = @max(COALESCE_MAX, @as(u64, bounce_cap));
         engine.io_pool = try io_mod.FillPool.create(allocator, .{
             .workers = opts.io_workers,
-            .bounce_cap = opts.bounce_size,
-            .coalesce_max = COALESCE_MAX,
+            .bounce_cap = bounce_cap,
+            .coalesce_max = coalesce_max,
         });
         const before_fallback = io_mod.fallback_imports.load(.monotonic);
         const layers = try allocator.alloc(LayerState, geometry.layers);
@@ -685,6 +688,7 @@ pub const Engine = struct {
     }
 
     pub fn beginForward(self: *Engine) void {
+        if (self.prefetcher) |pf| pf.clearEncodeHolds();
         for (self.layers) |*layer| layer.stats = .{};
         self.route_linear = .{};
         self.route_full = .{};
@@ -737,7 +741,10 @@ pub const Engine = struct {
         const read_total = self.fillStats().bytes_read;
         expert_stats.process.recordForward(.{ .wall_ns = wall_ns, .routes = acc.union_members, .hits = acc.hits, .fill_bytes = acc.fill_bytes, .fill_ns = acc.fill_ns, .ssd_read_bytes = read_total -| self.read_reported });
         self.read_reported = read_total;
-        if (self.prefetcher) |pf| pf.refillCredit(wall_ns, acc.fill_bytes);
+        if (self.prefetcher) |pf| {
+            pf.clearEncodeHolds();
+            pf.refillCredit(wall_ns, acc.fill_bytes);
+        }
         // A load whose every expert is resident streams nothing: its breakdown is all zeros, shown only at debug level.
         if (!log.isDebug() and self.allResident()) return;
         const scheduled = self.forward_count <= 2 or self.forward_count % BREAKDOWN_EVERY == 0;
@@ -948,6 +955,18 @@ pub const Engine = struct {
 
     pub fn prefetchWait(self: *Engine, layer: u16) void {
         prefetch_ops.prefetchWait(self, layer);
+    }
+
+    pub fn prefetchDetachForEncode(self: *Engine, layer: u16) void {
+        prefetch_ops.prefetchDetachForEncode(self, layer);
+    }
+
+    pub fn prefetchClaimSpec(self: *Engine, layer: u16, occurrences: []const u16, map: []const i32) void {
+        prefetch_ops.prefetchClaimSpec(self, layer, occurrences, map);
+    }
+
+    pub fn prefetchClaimRoute(self: *Engine, layer: u16, occurrences: []const u16) void {
+        prefetch_ops.prefetchClaimRoute(self, layer, occurrences);
     }
 
     pub fn prefetchQuiesce(self: *Engine) void {
