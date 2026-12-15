@@ -1284,6 +1284,7 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
     const seg_max_rows: usize = if (expanded) 4 else 6;
     const tp1_stream_seg = !tp.on() and c.expert_dec != null and @import("../expert_plan.zig").pick_tolerance == 0 and (expanded or kernels.hcExpandProbed());
     const seg_ok = (tp.on() or tp1_stream_seg) and fusedOn(sc, m) and sh.img.ctx == null and rows <= seg_max_rows and
+        c.dim >= 512 and c.dim % 512 == 0 and
         m.trace == null and m.tap == null and w_mod.width_probe == null and prof(m, rows) == null and
         pa.mix.sp != null and (li >= c.layers or moe_mod.residentLayer(mctx, li) or tp1_stream_seg) and
         kernels.segFfnInServes(sc.s, rows, c.dim, dim(ly.gate_w, 0), K, c.hc_mult, dim(ly.hc_ffn.fn_w, 0), x_attn, ly.ffn_norm, ly.gate_w);

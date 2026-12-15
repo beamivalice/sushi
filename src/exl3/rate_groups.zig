@@ -1494,6 +1494,7 @@ fn validateSharedLora(sl: SharedLora, rb: *const Ragged, rows: c_int, out_dtype:
         const bsh = mlx.getShape(bd);
         if (ash.len != 2 or bsh.len != 2 or ash[1] != rb.inter or bsh[1] != rb.hidden or ash[0] <= 0 or ash[0] != bsh[0]) return null;
         if (expand) |e| {
+            if (e.fp32) return null;
             const xdt = mlx.mlx_array_dtype(e.x);
             if (!isLoraWeightDtype(xdt) or out_dtype != .float32) return null;
         } else {
