@@ -19,6 +19,45 @@ pub fn ksteps(rate: format.Rate) [8]u8 {
     return out;
 }
 
+pub const Pair1I8Aware = enum { off, blend, pure };
+
+/// Bento sets this once before starting workers. Standalone library callers
+/// retain the legacy objective unless they opt in.
+pub var i8_aware: Pair1I8Aware = .off;
+
+pub const Objective = struct {
+    mode: Pair1I8Aware,
+    scale: format.Int8WeightScale,
+
+    pub fn init(rate: format.Rate, mode: Pair1I8Aware) Objective {
+        return .{
+            .mode = mode,
+            .scale = if (mode == .off) .{ .inv_sw_h_bits = 0, .sw_f32 = 0 } else format.int8WeightScale(.{ .codebook = .pair1 }, rate).?,
+        };
+    }
+
+    /// nax_pack_i8_4 takes the signed low byte of the biased half.
+    /// Scaling both FMA terms by 4096 preserves its mantissa and avoids subnormals.
+    pub fn quantized(self: Objective, w: f32) f32 {
+        const inv: f16 = @bitCast(self.scale.inv_sw_h_bits);
+        // A float intermediate can double-round near a half-ULP boundary.
+        const biased = @mulAdd(f16, @floatCast(w), inv, 1536.0);
+        const byte: u8 = @truncate(@as(u16, @bitCast(biased)));
+        return @as(f32, @floatFromInt(@as(i8, @bitCast(byte)))) * self.scale.sw_f32;
+    }
+
+    pub fn weights(self: Objective, raw: [2]u16) [2]u16 {
+        if (self.mode == .off) return raw;
+        var result: [2]u16 = undefined;
+        for (raw, &result) |bits, *dst| {
+            const w = format.f16BitsToF32(bits);
+            const q = self.quantized(w);
+            dst.* = format.f32ToF16Bits(if (self.mode == .pure) q else (w + q) * 0.5);
+        }
+        return result;
+    }
+};
+
 pub const Search = struct {
     w0: []f32,
     w1: []f32,
@@ -36,8 +75,9 @@ pub const Search = struct {
         errdefer allocator.free(w0);
         const w1 = try allocator.alloc(f32, 1 << 16);
         errdefer allocator.free(w1);
+        const objective = Objective.init(rate, i8_aware);
         for (0..1 << 16) |cw| {
-            const v = format.decodePair(@intCast(cw), p);
+            const v = objective.weights(format.decodePair(@intCast(cw), p));
             w0[cw] = format.f16BitsToF32(v[0]);
             w1[cw] = format.f16BitsToF32(v[1]);
         }

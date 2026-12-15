@@ -180,6 +180,7 @@ The file's `__metadata__` carries top-level provenance (`format`, `stq_version`,
 | `--codebook-table <name>` | auto | `spec1-w16`, `spec1-w15`, or `pair1-w16-v1` |
 | `--window <12..16>` | `16` | Trellis search window (`pair1` requires `16`) |
 | `--tile-order <order>` | `pair-major` | `pair-major` (16 KiB aligned `.trellis_pm`) or `pack` (`.trellis`) |
+| `--pair1-i8-aware <mode>` | `blend` | PAIR1 search in `quant` and `pack`. Use the FP16 and INT8 midpoint (`blend`), INT8 alone (`pure`), or legacy FP16 (`off`). The pack format and decoder stay the same. |
 | `--pin-pass <16..128>` | `64` | Tail-biting search pin pass width (multiple of 16; `128` = full) |
 | `--hessians <file\|dir>` | none | Optional `.safetensors` file or per-shard directory of `[in, in]` / `[E, in, in]` Grams for LDLQ |
 | `--k-rule <glob>=<spec>` | none | Per-tensor override `<K>[:<codebook>[:<table>]]` or `skip` (repeatable, up to 32; last match wins) |

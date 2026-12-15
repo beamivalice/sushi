@@ -28,6 +28,7 @@ const encode = @import("encode.zig");
 const gpu_factor = @import("gpu_factor.zig");
 const pool_mod = @import("pool.zig");
 const drv = @import("stq_driver.zig");
+const pair_search = @import("pair_search.zig");
 
 const dsv = host.dsv41_model;
 const dsv_cfg = host.dsv41_config;
@@ -52,6 +53,7 @@ pub const Options = struct {
     plan: ?*const rate_plan.Plan = null,
     pin_pass: u32 = encode.default_pin_pass,
     factor_precision: gpu_factor.Precision = .f64,
+    pair1_i8_aware: ?pair_search.Pair1I8Aware = null,
     batch: usize = 16,
     min_rows: u64 = 64,
     resuming: bool = false,
@@ -1312,8 +1314,11 @@ fn policyKey(a: std.mem.Allocator, opts: *const Options, tokens: u64) ![]u8 {
     defer a.free(base);
     // A drafter trunk at the trunk's rate leaves the key as it was before the flag existed; the order the shards are in is part of it.
     const f_tag: []const u8 = if (opts.factor_precision == .f32) "|factor f32" else "";
-    if (opts.drafterTrunkRate().n == opts.trunk_rate.n) return std.fmt.allocPrint(a, "{s}{s}|pair_major", .{ base, f_tag });
-    return std.fmt.allocPrint(a, "{s}|drafter trunk n{d}{s}|pair_major", .{ base, opts.drafterTrunkRate().n, f_tag });
+    const i8_mode = opts.pair1_i8_aware orelse pair_search.i8_aware;
+    var i8_buf: [24]u8 = undefined;
+    const i8_tag: []const u8 = if (i8_mode != .off) try std.fmt.bufPrint(&i8_buf, "|pair1_i8={s}", .{@tagName(i8_mode)}) else "";
+    if (opts.drafterTrunkRate().n == opts.trunk_rate.n) return std.fmt.allocPrint(a, "{s}{s}{s}|pair_major", .{ base, f_tag, i8_tag });
+    return std.fmt.allocPrint(a, "{s}|drafter trunk n{d}{s}{s}|pair_major", .{ base, opts.drafterTrunkRate().n, f_tag, i8_tag });
 }
 
 /// The source's `config.json` plus `expert_quant` (the routed experts) and `trunk_quant` (the trunk banks), each stamped
@@ -1405,6 +1410,9 @@ fn seconds(since: std.Io.Timestamp, io: std.Io) f64 {
 }
 
 pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summary {
+    const prev_i8 = pair_search.i8_aware;
+    if (opts.pair1_i8_aware) |m| pair_search.i8_aware = m;
+    defer pair_search.i8_aware = prev_i8;
     const cwd = std.Io.Dir.cwd();
     var src_dir = try cwd.openDir(io, opts.model_dir, .{ .iterate = true });
     defer src_dir.close(io);
@@ -2590,6 +2598,25 @@ test "encoder v41: double-buffer PreparedTrunk CPU prep matches single-buffer bi
     const k_sb = try policyKey(a, &o_sb, 1024);
     defer a.free(k_sb);
     try testing.expectEqualStrings(k_sb, k_db);
+
+    // 1b. policyKey must separate off, blend, and pure PAIR1 objectives while preserving off.
+    const prev_i8 = pair_search.i8_aware;
+    defer pair_search.i8_aware = prev_i8;
+    pair_search.i8_aware = .off;
+    var o_i8 = o_db;
+    o_i8.pair1_i8_aware = .off;
+    const k_off = try policyKey(a, &o_i8, 1024);
+    defer a.free(k_off);
+    try testing.expectEqualStrings(k_db, k_off);
+    o_i8.pair1_i8_aware = .blend;
+    const k_blend = try policyKey(a, &o_i8, 1024);
+    defer a.free(k_blend);
+    o_i8.pair1_i8_aware = .pure;
+    const k_pure = try policyKey(a, &o_i8, 1024);
+    defer a.free(k_pure);
+    try testing.expect(!std.mem.eql(u8, k_off, k_blend));
+    try testing.expect(!std.mem.eql(u8, k_off, k_pure));
+    try testing.expect(!std.mem.eql(u8, k_blend, k_pure));
 
     // 2. Build a synthetic source checkpoint + trunk-00.safetensors capture sums (100% pure CPU, zero GPU).
     var src_dir = try tmp.dir.createDirPathOpen(io, "src", .{ .open_options = .{ .iterate = true } });

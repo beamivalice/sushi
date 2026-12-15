@@ -890,7 +890,7 @@ fn compilePairPipeline(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, key: [
 fn getPairBeamKernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, n: u32, beam: u32) Error!metal.Pipeline {
     const is_warp = pair_kernel.warpBeamEligible(n, beam);
     var name_buf: [64]u8 = undefined;
-    const key = std.fmt.bufPrint(&name_buf, "pair1_{s}_n{d}_b{d}", .{ if (is_warp) "wbeam" else "beam", n, beam }) catch unreachable;
+    const key = std.fmt.bufPrint(&name_buf, "pair1_{s}_{s}_n{d}_b{d}", .{ @tagName(pair_search.i8_aware), if (is_warp) "wbeam" else "beam", n, beam }) catch unreachable;
     if (ctx.getCached(key)) |p| return p;
     const src = (if (is_warp) pair_kernel.warpBeamSource(allocator, n, beam) else pair_kernel.beamSource(allocator, n, beam)) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.RateUnsupported;
     defer allocator.free(src);
@@ -1192,7 +1192,7 @@ fn compilePairPipeline7(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, key: 
 fn getPairKernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, n: u32, plan: pair_kernel.Plan, pin: u32) Error!metal.Pipeline {
     const fp16 = pairUseFp16();
     var name_buf: [80]u8 = undefined;
-    const key = std.fmt.bufPrint(&name_buf, "pair1_search_n{d}_g{d}_t{d}_r{d}_pin{d}{s}", .{ n, plan.tiles, plan.threads, plan.table_rows, pin, if (fp16) "_h16" else "" }) catch unreachable;
+    const key = std.fmt.bufPrint(&name_buf, "pair1_{s}_search_n{d}_g{d}_t{d}_r{d}_pin{d}{s}", .{ @tagName(pair_search.i8_aware), n, plan.tiles, plan.threads, plan.table_rows, pin, if (fp16) "_h16" else "" }) catch unreachable;
     if (ctx.getCached(key)) |p| return p;
     const src = pair_kernel.sourceEx(allocator, n, plan, pin, fp16) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.RateUnsupported;
     defer allocator.free(src);
@@ -1203,7 +1203,7 @@ fn getPairKernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, n: u32, plan
 
 fn getPairWavaKernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, n: u32, plan: pair_kernel.Plan, warm_steps: u32) Error!metal.Pipeline {
     var name_buf: [80]u8 = undefined;
-    const key = std.fmt.bufPrint(&name_buf, "pair1_fpwava_n{d}_g{d}_t{d}_r{d}_w{d}", .{ n, plan.tiles, plan.threads, plan.table_rows, warm_steps }) catch unreachable;
+    const key = std.fmt.bufPrint(&name_buf, "pair1_{s}_fpwava_n{d}_g{d}_t{d}_r{d}_w{d}", .{ @tagName(pair_search.i8_aware), n, plan.tiles, plan.threads, plan.table_rows, warm_steps }) catch unreachable;
     if (ctx.getCached(key)) |p| return p;
     const src = pair_kernel.fpWavaSource(allocator, n, plan, warm_steps) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.RateUnsupported;
     defer allocator.free(src);
@@ -1214,7 +1214,7 @@ fn getPairWavaKernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, n: u32, 
 
 fn getPairFallbackKernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, n: u32, plan: pair_kernel.Plan) Error!metal.Pipeline {
     var name_buf: [80]u8 = undefined;
-    const key = std.fmt.bufPrint(&name_buf, "pair1_fb128_n{d}_t{d}_r{d}", .{ n, plan.threads, plan.table_rows }) catch unreachable;
+    const key = std.fmt.bufPrint(&name_buf, "pair1_{s}_fb128_n{d}_t{d}_r{d}", .{ @tagName(pair_search.i8_aware), n, plan.threads, plan.table_rows }) catch unreachable;
     if (ctx.getCached(key)) |p| return p;
     const src = pair_kernel.fallbackPinnedSource(allocator, n, plan) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.RateUnsupported;
     defer allocator.free(src);
@@ -1225,7 +1225,7 @@ fn getPairFallbackKernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, n: u
 
 fn getPairScaleKernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, n: u32, plan: pair_kernel.Plan, nsteps: u32) Error!metal.Pipeline {
     var name_buf: [80]u8 = undefined;
-    const key = std.fmt.bufPrint(&name_buf, "pair1_scale{d}_n{d}_g{d}_t{d}_r{d}", .{ nsteps, n, plan.tiles, plan.threads, plan.table_rows }) catch unreachable;
+    const key = std.fmt.bufPrint(&name_buf, "pair1_{s}_scale{d}_n{d}_g{d}_t{d}_r{d}", .{ @tagName(pair_search.i8_aware), nsteps, n, plan.tiles, plan.threads, plan.table_rows }) catch unreachable;
     if (ctx.getCached(key)) |p| return p;
     const src = pair_kernel.scaleScoreSource(allocator, n, plan, nsteps) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.RateUnsupported;
     defer allocator.free(src);
@@ -1237,7 +1237,7 @@ fn getPairScaleKernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, n: u32,
 fn getPairSphereWavaKernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, n: u32, warm_steps: u32) Error!metal.Pipeline {
     var name_buf: [80]u8 = undefined;
     const kind = if (pair_kernel.sphereUsesScatter(n)) "scat" else "pull";
-    const key = std.fmt.bufPrint(&name_buf, "pair1_sphere_{s}_wava_n{d}_w{d}", .{ kind, n, warm_steps }) catch unreachable;
+    const key = std.fmt.bufPrint(&name_buf, "pair1_{s}_sphere_{s}_wava_n{d}_w{d}", .{ @tagName(pair_search.i8_aware), kind, n, warm_steps }) catch unreachable;
     if (ctx.getCached(key)) |p| return p;
     const src = (if (pair_kernel.sphereUsesScatter(n))
         pair_kernel.sphereScatterWavaSource(allocator, n, warm_steps)
@@ -1252,7 +1252,7 @@ fn getPairSphereWavaKernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, n:
 fn getPairSphereScaleKernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, n: u32) Error!metal.Pipeline {
     var name_buf: [80]u8 = undefined;
     const kind = if (pair_kernel.sphereUsesScatter(n)) "scat" else "pull";
-    const key = std.fmt.bufPrint(&name_buf, "pair1_sphere_{s}_scale128_n{d}", .{ kind, n }) catch unreachable;
+    const key = std.fmt.bufPrint(&name_buf, "pair1_{s}_sphere_{s}_scale128_n{d}", .{ @tagName(pair_search.i8_aware), kind, n }) catch unreachable;
     if (ctx.getCached(key)) |p| return p;
     const src = (if (pair_kernel.sphereUsesScatter(n))
         pair_kernel.sphereScatterScaleSource(allocator, n)
@@ -1271,22 +1271,21 @@ const SphereTables = struct {
     lookup_cap: usize,
 };
 
-var sphere_tables: [5]?SphereTables = @splat(null);
+var sphere_tables: [3 * 5]?SphereTables = @splat(null);
 
 /// Process-lifetime non-evicting GPU cache of Polar 24x24 lookup tables for `n = 56, 58, 60, 62, 64`.
 /// Protected by `cache_mu`; duplicate allocations from concurrent init races are released through
 /// `ctx.releaseTracked` (Metal 4 stall-quarantine safe).
 fn getSphereTables(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, rate: format.Rate) Error!SphereTables {
     if (!pair_kernel.sphereEligible(rate.n)) return error.RateUnsupported;
-    const idx: usize = (rate.n - 56) / 2;
+    const idx: usize = @as(usize, @backingInt(pair_search.i8_aware)) * 5 + (rate.n - 56) / 2;
     {
         _ = std.c.pthread_mutex_lock(&cache_mu);
         defer _ = std.c.pthread_mutex_unlock(&cache_mu);
         if (sphere_tables[idx]) |t| return t;
     }
 
-    const p = format.pair1Pair(rate) orelse return error.RateUnsupported;
-    var grid = try pair_kernel.PolarGrid.init(allocator, p);
+    var grid = try pair_kernel.PolarGrid.init(allocator, rate, pair_search.i8_aware);
     defer grid.deinit(allocator);
 
     const radial_bytes = grid.radial_bounds.len * @sizeOf(f32);
@@ -1328,17 +1327,17 @@ fn getSphereTables(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, rate: form
     return built;
 }
 
-var pair_tables: [21]?metal.Buffer = @splat(null);
+var pair_tables: [3 * 21]?metal.Buffer = @splat(null);
 
 /// Both weights of every codeword at `rate` as one half2 word, built on the host from `format.decodePair`.
 fn pairTable(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, rate: format.Rate) Error!metal.Buffer {
-    const idx = (rate.n - 24) / 2;
+    const idx = @as(usize, @backingInt(pair_search.i8_aware)) * 21 + (rate.n - 24) / 2;
     {
         _ = std.c.pthread_mutex_lock(&cache_mu);
         defer _ = std.c.pthread_mutex_unlock(&cache_mu);
         if (pair_tables[idx]) |t| return t;
     }
-    const words = try pair_kernel.decodeTableWords(allocator, format.pair1Pair(rate).?);
+    const words = try pair_kernel.decodeTableWords(allocator, rate, pair_search.i8_aware);
     defer allocator.free(words);
     const buf = try ctx.dev.alloc(words.len * @sizeOf(u32));
     @memcpy(buf.bytes()[0 .. words.len * @sizeOf(u32)], std.mem.sliceAsBytes(words));
@@ -1352,6 +1351,15 @@ fn pairTable(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, rate: format.Rat
     return buf;
 }
 
+// Keep quantization outside the default dense DP loop (including scale and fallback),
+// while honoring explicit `pair_plan_override` plans verbatim.
+fn pairPlan(n: u32) pair_kernel.Plan {
+    if (pair_plan_override) |p| return p;
+    var plan = pair_kernel.planFor(n);
+    if (pair_search.i8_aware != .off and plan.table_rows == 0) plan.table_rows = 256;
+    return plan;
+}
+
 fn pairTileGroup(rate: format.Rate, dec: format.Decode) usize {
     if (dec.codebook == .spec1 and spec1_kernel.wavaEligible(rate, dec)) {
         if (spec1UsePull(rate, dec)) return @as(usize, spec1_kernel.pullTilesPerTg(rate, dec.window));
@@ -1363,7 +1371,7 @@ fn pairTileGroup(rate: format.Rate, dec: format.Decode) usize {
     if (beam > 0 and pair_kernel.anyBeamEligible(rate.n, beam)) {
         return if (pair_kernel.warpBeamEligible(rate.n, beam)) pair_kernel.warpBeamTiles(beam) else 1;
     }
-    const plan = pair_plan_override orelse pair_kernel.planFor(rate.n);
+    const plan = pairPlan(rate.n);
     return @max(@as(usize, 1), @as(usize, plan.tiles));
 }
 
@@ -1533,7 +1541,7 @@ pub const Search = struct {
                 return submitPairBeam(allocator, ctx, pool, rate, tiles, pre_permuted, beam, ring_slot);
             }
         }
-        var plan = pair_plan_override orelse pair_kernel.planFor(rate.n);
+        var plan = pairPlan(rate.n);
         if (!pair_kernel.isValidPlan(rate.n, plan)) return error.GeometryUnsupported;
         while (plan.threads > cap and plan.threads / 2 >= 32 * plan.tiles) plan.threads /= 2;
         if (plan.threads > cap or !pair_kernel.isValidPlan(rate.n, plan)) return error.GeometryUnsupported;
@@ -2838,7 +2846,7 @@ pub fn globalScaleBatch(
             if (d.codebook == .pair1 and activePairBeam(r.n) == 0 and pairUseFastScale(pp)) {
                 const mctx = try metal_ctx.default();
                 const use_sphere = pair_plan_override == null and pairUseSphere(r.n);
-                var plan = pair_plan_override orelse pair_kernel.planFor(r.n);
+                var plan = pairPlan(r.n);
                 if (!use_sphere and !pair_kernel.isValidPlan(r.n, plan)) return error.GeometryUnsupported;
                 var pipe = if (use_sphere)
                     try getPairSphereScaleKernel(a, mctx, r.n)

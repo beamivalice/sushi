@@ -16,6 +16,7 @@ const fisher = @import("fisher.zig");
 const trunk_mod = @import("trunk.zig");
 const layer_stage = @import("layer_stage.zig");
 const gptq = @import("gptq.zig");
+const pair_search = @import("pair_search.zig");
 
 pub const Error = error{
     OutputNotEmpty,
@@ -102,6 +103,7 @@ pub const Options = struct {
     min_rows: u64 = 64,
     batch: usize = 16,
     factor_precision: gpu_factor.Precision = .f64,
+    pair1_i8_aware: ?pair_search.Pair1I8Aware = null,
     pin_pass: u32 = encode.default_pin_pass,
     plan: ?*const rate_plan.Plan = null,
     /// A pack of the same model whose non-expert tensors are taken as stored.
@@ -177,15 +179,18 @@ fn sayStages(sink: ?Sink, label: []const u8, times: *const stages_mod.Stages) vo
     s.write(s.ctx, w.buffered());
 }
 
-/// The float64 factor and the full pin pass add nothing to the key, so a conversion begun before either choice
-/// existed still resumes.
+/// The float64 factor, full pin pass, and legacy `off` PAIR1 objective add nothing to the key,
+/// so a conversion begun before those choices existed still resumes under matching settings.
 fn policyKey(allocator: std.mem.Allocator, opts: Options, bits: u32, group: u32) ![]u8 {
     const factor = if (opts.factor_precision == .f32) "|factor=32" else "";
     const mode = if (opts.trunk == .gptq) "|trunk_mode=gptq" else "";
     var pin_buf: [16]u8 = undefined;
     const pin = if (opts.pin_pass == encode.full_pin_pass) "" else try std.fmt.bufPrint(&pin_buf, "|pin={d}", .{opts.pin_pass});
-    const base = try std.fmt.allocPrint(allocator, "{s}|n={d}|{s}|w={d}|trunk={d}/{d}|calib={s}:{d}|min_rows={d}{s}{s}{s}", .{
-        opts.version, opts.rate.n, @tagName(opts.dec.codebook), opts.dec.window.bits(), bits, group, opts.calib_sha256, opts.calib_tokens, opts.min_rows, factor, mode, pin,
+    const i8_mode = opts.pair1_i8_aware orelse pair_search.i8_aware;
+    var i8_buf: [24]u8 = undefined;
+    const i8_tag = if (opts.dec.codebook == .pair1 and i8_mode != .off) try std.fmt.bufPrint(&i8_buf, "|pair1_i8={s}", .{@tagName(i8_mode)}) else "";
+    const base = try std.fmt.allocPrint(allocator, "{s}|n={d}|{s}|w={d}|trunk={d}/{d}|calib={s}:{d}|min_rows={d}{s}{s}{s}{s}", .{
+        opts.version, opts.rate.n, @tagName(opts.dec.codebook), opts.dec.window.bits(), bits, group, opts.calib_sha256, opts.calib_tokens, opts.min_rows, factor, mode, pin, i8_tag,
     });
     if (opts.dec.table == null and opts.plan == null and opts.trunk_from == null and opts.fisher_dir == null and opts.target_boundaries == null and !opts.target_in_run) return base;
     defer allocator.free(base);
@@ -479,6 +484,9 @@ pub fn run(
     calibrator: ?Calibrator,
     sink: ?Sink,
 ) !Summary {
+    const prev_i8 = pair_search.i8_aware;
+    if (opts.pair1_i8_aware) |m| pair_search.i8_aware = m;
+    defer pair_search.i8_aware = prev_i8;
     const cwd = std.Io.Dir.cwd();
     var src_dir = try cwd.openDir(io, opts.model_dir, .{ .iterate = true });
     defer src_dir.close(io);
@@ -1890,4 +1898,40 @@ test "driver: a PAIR1 pack stamps pair1-w16-v1, and the engine's served MoE deco
         energy += w * w;
     }
     try t.expect(energy > 0 and err / energy < 1e-4);
+}
+
+test "driver: policyKey binds pair1_i8_aware for PAIR1 and leaves off and SPEC1 unchanged" {
+    const t = std.testing;
+    const prev = pair_search.i8_aware;
+    defer pair_search.i8_aware = prev;
+    pair_search.i8_aware = .off;
+
+    const p1_dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = api.codebook_tables.indexOf("pair1-w16-v1") };
+    const s1_dec = format.Decode{ .codebook = .spec1, .window = .w15, .table = api.codebook_tables.indexOf("spec1-w15") };
+    var base = Options{ .model_dir = "m", .out_dir = "o", .rate = .{ .n = 40 }, .dec = p1_dec, .version = "v1" };
+    const k_legacy = try policyKey(t.allocator, base, 8, 64);
+    defer t.allocator.free(k_legacy);
+    base.pair1_i8_aware = .off;
+    const k_off = try policyKey(t.allocator, base, 8, 64);
+    defer t.allocator.free(k_off);
+    try t.expectEqualStrings(k_legacy, k_off);
+
+    base.pair1_i8_aware = .blend;
+    const k_blend = try policyKey(t.allocator, base, 8, 64);
+    defer t.allocator.free(k_blend);
+    base.pair1_i8_aware = .pure;
+    const k_pure = try policyKey(t.allocator, base, 8, 64);
+    defer t.allocator.free(k_pure);
+    try t.expect(!std.mem.eql(u8, k_off, k_blend));
+    try t.expect(!std.mem.eql(u8, k_off, k_pure));
+    try t.expect(!std.mem.eql(u8, k_blend, k_pure));
+
+    // SPEC1 packs ignore pair1_i8_aware so resume keys stay invariant.
+    var s1 = Options{ .model_dir = "m", .out_dir = "o", .rate = .{ .n = 40 }, .dec = s1_dec, .version = "v1", .pair1_i8_aware = .off };
+    const ks_off = try policyKey(t.allocator, s1, 8, 64);
+    defer t.allocator.free(ks_off);
+    s1.pair1_i8_aware = .blend;
+    const ks_blend = try policyKey(t.allocator, s1, 8, 64);
+    defer t.allocator.free(ks_blend);
+    try t.expectEqualStrings(ks_off, ks_blend);
 }
