@@ -1005,6 +1005,7 @@ fn calibrateStages(a: std.mem.Allocator, io: std.Io, opts: *const Options, cfg: 
     for (stap.ffn_fd, stap.route_fd) |f, r| for ([2]std.c.fd_t{ f, r }) |fd| if (fd >= 0) shard_mod.fullSync(fd) catch return error.StageWriteFailed;
     try shard_mod.writeAtomicSynced(io, dir, "done", "");
     cooler_ops.eng.trim();
+    mctx.drainPool();
 }
 
 // ── the pack ────────────────────────────────────────────────────────────────────────────────────────

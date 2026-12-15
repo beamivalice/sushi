@@ -719,7 +719,10 @@ pub fn run(
             @as(f64, @floatFromInt(convert_done - convert_at)) / 1e9,
             @as(f64, @floatFromInt(stages_mod.nowNs() - advance_at)) / 1e9,
         });
-        if (opts.layer_cooldown != 0) if (metal_ctx.default()) |ctx| ctx.sync() catch {} else |_| {};
+        if (metal_ctx.default()) |ctx| {
+            if (opts.layer_cooldown != 0) ctx.sync() catch {};
+            ctx.drainPool();
+        } else |_| {}
         rest(sink, layer, opts.layer_cooldown, sleepSeconds);
     }
     if (!any_experts) return error.SourceHasNoExperts;

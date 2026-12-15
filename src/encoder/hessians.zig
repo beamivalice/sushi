@@ -574,23 +574,28 @@ pub const RowsHessians = struct {
             const rows_entry = try self.ctx.acquirePooled(max_eff * h_dim * @sizeOf(u16));
             defer self.ctx.releasePooled(rows_entry);
 
-            const pass = try self.ctx.beginSecondary();
+            const batch_down_cb_chunk: usize = 16;
             var cur_idx: usize = 0;
-            for (0..nv) |k| {
-                const eff = effs[k];
-                const w_base_bytes = k * 2 * per_w * @sizeOf(u16);
-                if (k > 0) metal_ops.barrierIfM3(pass);
-                metal_ops.encodeGatherBf16(pass, pipes, self.x, idx_entry.buf, cur_idx * @sizeOf(i32), rows_entry.buf, 0, eff);
-                metal_ops.barrierIfM3(pass);
-                metal_ops.encodeGemmBf16ToF32(pass, pipes, rows_entry.buf, 0, w_entry.buf, w_base_bytes, g_entry.buf, 0, eff, i_dim, h_dim);
-                metal_ops.encodeGemmBf16ToF32(pass, pipes, rows_entry.buf, 0, w_entry.buf, w_base_bytes + per_w * @sizeOf(u16), u_entry.buf, 0, eff, i_dim, h_dim);
-                metal_ops.barrierIfM3(pass);
-                metal_ops.encodeSwiglu(pass, pipes, g_entry.buf, 0, u_entry.buf, 0, act_entry.buf, 0, eff, i_dim, self.limit, self.post_silu_clamp);
-                metal_ops.barrierIfM3(pass);
-                metal_ops.encodeSyrkAta(pass, pipes, act_entry.buf, 0, .f32, out_entry.buf, k * stride * @sizeOf(f32), eff, i_dim, self.gramScale(totals[k]), 0.0);
-                cur_idx += eff;
+            var k0: usize = 0;
+            while (k0 < nv) : (k0 += batch_down_cb_chunk) {
+                const k_end = @min(nv, k0 + batch_down_cb_chunk);
+                const pass = try self.ctx.beginSecondary();
+                for (k0..k_end) |k| {
+                    const eff = effs[k];
+                    const w_base_bytes = k * 2 * per_w * @sizeOf(u16);
+                    if (k > k0) metal_ops.barrierIfM3(pass);
+                    metal_ops.encodeGatherBf16(pass, pipes, self.x, idx_entry.buf, cur_idx * @sizeOf(i32), rows_entry.buf, 0, eff);
+                    metal_ops.barrierIfM3(pass);
+                    metal_ops.encodeGemmBf16ToF32(pass, pipes, rows_entry.buf, 0, w_entry.buf, w_base_bytes, g_entry.buf, 0, eff, i_dim, h_dim);
+                    metal_ops.encodeGemmBf16ToF32(pass, pipes, rows_entry.buf, 0, w_entry.buf, w_base_bytes + per_w * @sizeOf(u16), u_entry.buf, 0, eff, i_dim, h_dim);
+                    metal_ops.barrierIfM3(pass);
+                    metal_ops.encodeSwiglu(pass, pipes, g_entry.buf, 0, u_entry.buf, 0, act_entry.buf, 0, eff, i_dim, self.limit, self.post_silu_clamp);
+                    metal_ops.barrierIfM3(pass);
+                    metal_ops.encodeSyrkAta(pass, pipes, act_entry.buf, 0, .f32, out_entry.buf, k * stride * @sizeOf(f32), eff, i_dim, self.gramScale(totals[k]), 0.0);
+                    cur_idx += eff;
+                }
+                try waitPass(pass);
             }
-            try waitPass(pass);
         } else {
             // Pre-read & dequantize all active gate+up weights directly into a unified-memory Metal buffer.
             const per_w = h_dim * i_dim;
@@ -642,23 +647,28 @@ pub const RowsHessians = struct {
             const rows_entry = try self.ctx.acquirePooled(max_eff * h_dim * @sizeOf(f32));
             defer self.ctx.releasePooled(rows_entry);
 
-            const pass = try self.ctx.beginSecondary();
+            const batch_down_cb_chunk: usize = 16;
             var cur_idx: usize = 0;
-            for (0..nv) |k| {
-                const eff = effs[k];
-                const w_base_bytes = k * 2 * per_w * @sizeOf(f32);
-                if (k > 0) metal_ops.barrierIfM3(pass);
-                metal_ops.encodeGatherF32(pass, pipes, self.x, idx_entry.buf, cur_idx * @sizeOf(i32), rows_entry.buf, 0, eff);
-                metal_ops.barrierIfM3(pass);
-                metal_ops.encodeGemmF32(pass, pipes, .nn, rows_entry.buf, 0, w_entry.buf, w_base_bytes, g_entry.buf, 0, eff, i_dim, h_dim, 1.0, 0.0);
-                metal_ops.encodeGemmF32(pass, pipes, .nn, rows_entry.buf, 0, w_entry.buf, w_base_bytes + per_w * @sizeOf(f32), u_entry.buf, 0, eff, i_dim, h_dim, 1.0, 0.0);
-                metal_ops.barrierIfM3(pass);
-                metal_ops.encodeSwiglu(pass, pipes, g_entry.buf, 0, u_entry.buf, 0, act_entry.buf, 0, eff, i_dim, self.limit, self.post_silu_clamp);
-                metal_ops.barrierIfM3(pass);
-                metal_ops.encodeSyrkAta(pass, pipes, act_entry.buf, 0, .f32, out_entry.buf, k * stride * @sizeOf(f32), eff, i_dim, self.gramScale(totals[k]), 0.0);
-                cur_idx += eff;
+            var k0: usize = 0;
+            while (k0 < nv) : (k0 += batch_down_cb_chunk) {
+                const k_end = @min(nv, k0 + batch_down_cb_chunk);
+                const pass = try self.ctx.beginSecondary();
+                for (k0..k_end) |k| {
+                    const eff = effs[k];
+                    const w_base_bytes = k * 2 * per_w * @sizeOf(f32);
+                    if (k > k0) metal_ops.barrierIfM3(pass);
+                    metal_ops.encodeGatherF32(pass, pipes, self.x, idx_entry.buf, cur_idx * @sizeOf(i32), rows_entry.buf, 0, eff);
+                    metal_ops.barrierIfM3(pass);
+                    metal_ops.encodeGemmF32(pass, pipes, .nn, rows_entry.buf, 0, w_entry.buf, w_base_bytes, g_entry.buf, 0, eff, i_dim, h_dim, 1.0, 0.0);
+                    metal_ops.encodeGemmF32(pass, pipes, .nn, rows_entry.buf, 0, w_entry.buf, w_base_bytes + per_w * @sizeOf(f32), u_entry.buf, 0, eff, i_dim, h_dim, 1.0, 0.0);
+                    metal_ops.barrierIfM3(pass);
+                    metal_ops.encodeSwiglu(pass, pipes, g_entry.buf, 0, u_entry.buf, 0, act_entry.buf, 0, eff, i_dim, self.limit, self.post_silu_clamp);
+                    metal_ops.barrierIfM3(pass);
+                    metal_ops.encodeSyrkAta(pass, pipes, act_entry.buf, 0, .f32, out_entry.buf, k * stride * @sizeOf(f32), eff, i_dim, self.gramScale(totals[k]), 0.0);
+                    cur_idx += eff;
+                }
+                try waitPass(pass);
             }
-            try waitPass(pass);
         }
 
         const src_all: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, out_entry.buf.bytes()[0 .. nv * stride * @sizeOf(f32)]));

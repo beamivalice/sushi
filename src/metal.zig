@@ -1960,9 +1960,11 @@ pub const Device = struct {
             if (candidate.queue == null) gpu_unhealthy.store(true, .release);
         }
         _ = std.c.pthread_mutex_lock(&shared_mu);
+        _ = std.c.pthread_mutex_lock(&sets_mu);
         dev.m4 = candidate.m4;
         dev.queue = candidate.queue;
         dev.has_unretained = candidate.has_unretained;
+        _ = std.c.pthread_mutex_unlock(&sets_mu);
         _ = std.c.pthread_mutex_unlock(&shared_mu);
         old.retireState();
         if (gpu_unhealthy.load(.acquire)) {
@@ -2140,6 +2142,51 @@ pub const Queue = struct {
 
     pub fn metal4Active(q: *const Queue) bool {
         return q.m4 != null;
+    }
+
+    pub fn isStalled(q: *const Queue) bool {
+        const m4 = q.m4 orelse return false;
+        return m4.stalled_val.load(.acquire) != 0;
+    }
+
+    /// Recovers a stalled Metal 4 secondary `Queue` (mirroring `Device.recoverAfterStall`).
+    /// Returns true if the queue is healthy or recovered, false if both Metal 4 and Metal 3 failed.
+    pub fn recoverAfterStall(q: *Queue) bool {
+        const old = q.m4 orelse return !gpu_unhealthy.load(.acquire);
+        const stalled = old.stalled_val.load(.acquire);
+        if (stalled == 0) return true;
+        if (old.done_event.signaledValue() >= old.lastSubmitted()) {
+            old.reclaimSignaled();
+            if (old.quarantined == null and !old.feedbackHadError(stalled) and
+                old.stalled_val.cmpxchgStrong(stalled, 0, .acq_rel, .acquire) == null)
+                return true;
+        }
+        const pool = objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
+        var next_m4 = probeMetal4(q.raw_dev);
+        var next_q: id = null;
+        var next_unretained: bool = false;
+        if (next_m4 == null) {
+            next_q = send(id, q.raw_dev, "newCommandQueueWithMaxCommandBufferCount:", .{@as(usize, 256)});
+            if (next_q) |nq| {
+                next_unretained = verifyObjcMethod(nq, sel("commandBufferWithUnretainedReferences"), "@@:", false);
+            } else {
+                gpu_unhealthy.store(true, .release);
+                return false;
+            }
+        }
+        q.m4 = next_m4;
+        q.queue = next_q;
+        q.has_unretained = next_unretained;
+        q.sets_attached.store(0, .release);
+        q.syncSets();
+        old.retireState();
+        if (next_m4 != null) {
+            log.info("[metal] recovered secondary Metal 4 command queue after timeout/fault\n", .{});
+        } else {
+            log.warn("[metal] recovered secondary queue with Metal 3 after Metal 4 timeout/fault\n", .{});
+        }
+        return true;
     }
 
     /// A command buffer on this queue with one serial compute encoder.
@@ -3116,6 +3163,11 @@ pub const Committed = struct {
         defer objc_autoreleasePoolPop(pool);
         noteError(send(id, c.cmd, "error", .{}), "the command buffer failed");
         return true;
+    }
+
+    /// True when this Metal 4 command buffer timed out on `wait` / `waitDone` (the GPU may still be executing it).
+    pub fn timedOut(c: Committed) bool {
+        return if (c.m4) |slot| slot.timed_out else false;
     }
 
     /// Whether the command buffer has run, or failed.

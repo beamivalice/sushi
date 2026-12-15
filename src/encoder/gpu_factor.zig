@@ -397,7 +397,8 @@ fn getPipelines(ctx: *metal_ctx.Ctx) Error!Pipelines {
     };
 }
 
-fn clampThreads(want: u32, pipe_max: usize) u32 {
+fn clampThreads(want: u32, pipe_max: usize) Error!u32 {
+    if (pipe_max < min_threads) return error.GeometryUnsupported;
     const hw_cap: u32 = @intCast(@min(pipe_max, device_threads));
     const clamped = @min(want, hw_cap) / simd_width * simd_width;
     return @max(min_threads, clamped);
@@ -511,7 +512,7 @@ pub fn factorBatch(
     const ctx = try metal_ctx.default();
     const pipes = try getPipelines(ctx);
     const blocked = n >= 512 and n % nb_block == 0;
-    const threads = clampThreads(opts.max_threads, if (blocked) pipes.panel.max_threads else pipes.full.max_threads);
+    const threads = try clampThreads(opts.max_threads, if (blocked) pipes.panel.max_threads else pipes.full.max_threads);
 
     const per_chunk = @max(1, opts.chunk_elems / (n * n));
     const max_batch = @min(damped.len, per_chunk);

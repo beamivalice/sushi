@@ -69,6 +69,8 @@ pub const PoolEntry = struct {
 pub const BufferPool = struct {
     mu: std.c.pthread_mutex_t = .{},
     free_list: std.ArrayListUnmanaged(PoolEntry) = .empty,
+    /// Buffers released while a Metal 4 queue was stalled (timed-out CB may still reference their `gpuAddress`).
+    quarantined: std.ArrayListUnmanaged(metal.Buffer) = .empty,
     live_bytes: usize = 0,
     peak_bytes: usize = 0,
     cached_bytes: usize = 0,
@@ -87,10 +89,11 @@ pub const BufferPool = struct {
             }
         }
         if (best_idx) |idx| {
-            const entry = self.free_list.swapRemove(idx);
+            const entry = self.free_list.orderedRemove(idx);
             self.cached_bytes -= entry.cap;
             self.live_bytes += entry.cap;
-            if (self.live_bytes > self.peak_bytes) self.peak_bytes = self.live_bytes;
+            const total = self.live_bytes + self.cached_bytes;
+            if (total > self.peak_bytes) self.peak_bytes = total;
             _ = std.c.pthread_mutex_unlock(&self.mu);
             return entry;
         }
@@ -99,17 +102,46 @@ pub const BufferPool = struct {
         const buf = try dev.alloc(need);
         _ = std.c.pthread_mutex_lock(&self.mu);
         self.live_bytes += need;
-        if (self.live_bytes > self.peak_bytes) self.peak_bytes = self.live_bytes;
+        const total = self.live_bytes + self.cached_bytes;
+        if (total > self.peak_bytes) self.peak_bytes = total;
         _ = std.c.pthread_mutex_unlock(&self.mu);
         return .{ .buf = buf, .cap = need };
     }
 
+    pub fn quarantine(self: *BufferPool, allocator: std.mem.Allocator, buf: metal.Buffer, cap: usize) void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        self.live_bytes -|= cap;
+        self.quarantined.append(allocator, buf) catch {};
+    }
+
     pub fn release(self: *BufferPool, allocator: std.mem.Allocator, entry: PoolEntry) void {
+        var evicted_bufs: [32]metal.Buffer = undefined;
+        var evicted_n: usize = 0;
+        var extra_evicted: std.ArrayListUnmanaged(metal.Buffer) = .empty;
+        defer {
+            for (evicted_bufs[0..evicted_n]) |b| b.release();
+            for (extra_evicted.items) |b| b.release();
+            extra_evicted.deinit(allocator);
+        }
+
         _ = std.c.pthread_mutex_lock(&self.mu);
         self.live_bytes -|= entry.cap;
-        if (self.cached_bytes + entry.cap <= self.max_cached_bytes) {
+        if (entry.cap <= self.max_cached_bytes) {
+            while (self.cached_bytes + entry.cap > self.max_cached_bytes and self.free_list.items.len > 0) {
+                const old = self.free_list.orderedRemove(0);
+                self.cached_bytes -= old.cap;
+                if (evicted_n < evicted_bufs.len) {
+                    evicted_bufs[evicted_n] = old.buf;
+                    evicted_n += 1;
+                } else {
+                    extra_evicted.append(allocator, old.buf) catch old.buf.release();
+                }
+            }
             if (self.free_list.append(allocator, entry)) |_| {
                 self.cached_bytes += entry.cap;
+                const total = self.live_bytes + self.cached_bytes;
+                if (total > self.peak_bytes) self.peak_bytes = total;
                 _ = std.c.pthread_mutex_unlock(&self.mu);
                 return;
             } else |_| {}
@@ -121,7 +153,8 @@ pub const BufferPool = struct {
     pub fn noteAlloc(self: *BufferPool, bytes_n: usize) void {
         _ = std.c.pthread_mutex_lock(&self.mu);
         self.live_bytes += bytes_n;
-        if (self.live_bytes > self.peak_bytes) self.peak_bytes = self.live_bytes;
+        const total = self.live_bytes + self.cached_bytes;
+        if (total > self.peak_bytes) self.peak_bytes = total;
         _ = std.c.pthread_mutex_unlock(&self.mu);
     }
 
@@ -139,11 +172,21 @@ pub const BufferPool = struct {
 
     pub fn drain(self: *BufferPool, allocator: std.mem.Allocator) void {
         _ = std.c.pthread_mutex_lock(&self.mu);
-        defer _ = std.c.pthread_mutex_unlock(&self.mu);
-        for (self.free_list.items) |entry| entry.buf.release();
-        self.free_list.deinit(allocator);
+        var to_free = self.free_list;
         self.free_list = .empty;
         self.cached_bytes = 0;
+        _ = std.c.pthread_mutex_unlock(&self.mu);
+        for (to_free.items) |entry| entry.buf.release();
+        to_free.deinit(allocator);
+    }
+
+    pub fn drainQuarantine(self: *BufferPool, allocator: std.mem.Allocator) void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        var to_free = self.quarantined;
+        self.quarantined = .empty;
+        _ = std.c.pthread_mutex_unlock(&self.mu);
+        for (to_free.items) |buf| buf.release();
+        to_free.deinit(allocator);
     }
 };
 
@@ -173,6 +216,7 @@ pub const Ctx = struct {
         }
         self.queue.deinit();
         self.pool.drain(self.allocator);
+        self.pool.drainQuarantine(self.allocator);
         _ = std.c.pthread_mutex_lock(&self.mu);
         var it = self.pipelines.iterator();
         while (it.next()) |kv| {
@@ -268,7 +312,18 @@ pub const Ctx = struct {
         return b;
     }
 
+    fn anyQueueStalled(self: *Ctx) bool {
+        if (self.queue.isStalled()) return true;
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        return if (self.secondary_queue) |*sq| sq.isStalled() else false;
+    }
+
     pub fn releaseTracked(self: *Ctx, buf: metal.Buffer, cap: usize) void {
+        if (self.anyQueueStalled()) {
+            self.pool.quarantine(self.allocator, buf, cap);
+            return;
+        }
         buf.release();
         self.pool.noteFree(cap);
     }
@@ -278,7 +333,30 @@ pub const Ctx = struct {
     }
 
     pub fn releasePooled(self: *Ctx, entry: PoolEntry) void {
+        if (self.anyQueueStalled()) {
+            self.pool.quarantine(self.allocator, entry.buf, entry.cap);
+            return;
+        }
         self.pool.release(self.allocator, entry);
+    }
+
+    /// Releases idle pooled buffers and commits residency changes (safe at layer boundaries).
+    pub fn drainPool(self: *Ctx) void {
+        self.pool.drain(self.allocator);
+        if (!self.anyQueueStalled()) self.pool.drainQuarantine(self.allocator);
+        metal.commitResident();
+    }
+
+    /// Attempts recovery of any stalled Metal 4 encoder queue (`queue` and `secondary_queue`).
+    pub fn recoverStalledQueues(self: *Ctx) bool {
+        var ok = self.queue.recoverAfterStall();
+        const maybe_sq: ?*metal.Queue = blk: {
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            defer _ = std.c.pthread_mutex_unlock(&self.mu);
+            break :blk if (self.secondary_queue != null) &self.secondary_queue.? else null;
+        };
+        if (maybe_sq) |sq| ok = sq.recoverAfterStall() and ok;
+        return ok;
     }
 
     pub fn begin(self: *Ctx) metal.Pass {
@@ -297,10 +375,20 @@ pub const Ctx = struct {
         return sq.begin();
     }
 
-    /// Waits for all work previously committed to the primary encoder queue to complete.
+    /// Waits for all work previously committed to both encoder queues to complete.
     pub fn sync(self: *Ctx) metal.Error!void {
         const pass = self.queue.begin();
         try pass.commit().wait();
+        const maybe_sq: ?*metal.Queue = blk: {
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            defer _ = std.c.pthread_mutex_unlock(&self.mu);
+            break :blk if (self.secondary_queue != null) &self.secondary_queue.? else null;
+        };
+        if (maybe_sq) |sq| {
+            const spass = sq.begin();
+            try spass.commit().wait();
+        }
+        if (!self.anyQueueStalled()) self.pool.drainQuarantine(self.allocator);
     }
 
     pub fn peakAllocatedBytes(self: *Ctx) usize {
