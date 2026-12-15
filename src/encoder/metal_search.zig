@@ -2793,6 +2793,7 @@ const Prep = struct {
     means: []f64,
     factor_owner: []const usize,
     failed: []?Error,
+    single_threaded_blas: bool = false,
 
     fn runReg(self: *Prep, b: usize) void {
         if (self.factor_owner[b] != b) return;
@@ -2825,6 +2826,8 @@ const Prep = struct {
         }
         const rotated = quantize.rotatedHessian(self.allocator, job.h, self.reg[b].suh) catch |e| return self.fail(b, e);
         defer self.allocator.free(rotated);
+        const blas_scope = BlasSingleThreadScope.enter(self.single_threaded_blas);
+        defer blas_scope.exit();
         self.l[b] = quantize.ldlFactor(self.allocator, rotated, self.in) catch |e| return self.fail(b, e);
     }
 
@@ -2894,6 +2897,11 @@ pub fn prepareBatch(allocator: std.mem.Allocator, pool: ?*Pool, jobs: []const Te
             }
         }
     }
+    var n_owners: usize = 0;
+    for (0..count) |b| {
+        if (failed[b] == null and factor_owner[b] == b) n_owners += 1;
+    }
+    prep.single_threaded_blas = n_owners > 1;
     runParallel(pool, count, &prep, Prep.runRot);
     for (failed) |f| if (f) |e| return e;
     return .{ .allocator = allocator, .in = in, .out = out, .reg = reg, .l = l, .damped = damped, .means = means, .factor_owner = factor_owner, .precision = precision };
