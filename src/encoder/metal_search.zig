@@ -974,7 +974,9 @@ pub fn spec1UsePull(rate: format.Rate, dec: format.Decode) bool {
     if (!spec1_kernel.pullEligible(rate, dec)) return false;
     if (spec1_pull_override) |v| return v;
     if (std.c.getenv("SUSHI_ENCODER_SPEC1_PULL") != null) return envEnabled("SUSHI_ENCODER_SPEC1_PULL");
-    return true;
+    // At K = 5 (kk = 32), exact dense Lever 1 FP-WAVA (ALU hash) beats 1D Sorted Pull memory loads;
+    // at K >= 6 (kk >= 64..256), 1D Sorted Pull delivers 2.5x-12x GPU speedup.
+    return rate.n >= 96;
 }
 
 pub fn activeSpec1Wava(rate: format.Rate, dec: format.Decode, pin_pass: u32) u32 {
@@ -1129,16 +1131,20 @@ const Spec1PullKey = struct {
     k_min: u5,
     has_k_max: bool,
 };
+const Spec1PullBufs = struct {
+    sorted: metal.Buffer,
+    bin_meta: metal.Buffer,
+};
 const Spec1PullEntry = struct {
     key: Spec1PullKey,
-    buf: metal.Buffer,
+    bufs: Spec1PullBufs,
 };
 var spec1_pull_tables: std.ArrayListUnmanaged(Spec1PullEntry) = .empty;
 
-/// Process-lifetime non-evicting GPU cache of 1D Sorted Pull SOA tables (`128 KiB` for w15, `256 KiB` for w16).
+/// Process-lifetime non-evicting GPU cache of 1D Sorted Pull SOA + 128-bin quantile LUT buffers.
 /// Protected by `cache_mu`; duplicate allocations from concurrent init races are released via `ctx.releaseTracked`
 /// (Metal 4 stall-quarantine safe).
-fn getSpec1PullTable(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, rate: format.Rate, window: format.Window, hm: format.HashMask) Error!metal.Buffer {
+fn getSpec1PullTables(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, rate: format.Rate, window: format.Window, hm: format.HashMask) Error!Spec1PullBufs {
     const ks = spec1_kernel.ksteps(rate);
     const k_min: u5 = @intCast(std.mem.min(u8, &ks));
     const has_k_max = std.mem.max(u8, &ks) > k_min;
@@ -1146,24 +1152,31 @@ fn getSpec1PullTable(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, rate: fo
     {
         _ = std.c.pthread_mutex_lock(&cache_mu);
         defer _ = std.c.pthread_mutex_unlock(&cache_mu);
-        for (spec1_pull_tables.items) |entry| if (std.meta.eql(entry.key, key)) return entry.buf;
+        for (spec1_pull_tables.items) |entry| if (std.meta.eql(entry.key, key)) return entry.bufs;
     }
 
-    const tab = try spec1_kernel.buildPullTables(allocator, hm, window, k_min, has_k_max);
-    defer allocator.free(tab);
-    const bytes = tab.len * @sizeOf(u32);
-    const buf = try ctx.allocTracked(bytes);
-    errdefer ctx.releaseTracked(buf, bytes);
-    @memcpy(buf.bytes()[0..bytes], std.mem.sliceAsBytes(tab));
+    var tabs = try spec1_kernel.buildPullTables(allocator, hm, window, k_min, has_k_max);
+    defer tabs.deinit(allocator);
+    const sorted_bytes = tabs.sorted.len * @sizeOf(u32);
+    const sorted_buf = try ctx.allocTracked(sorted_bytes);
+    errdefer ctx.releaseTracked(sorted_buf, sorted_bytes);
+    @memcpy(sorted_buf.bytes()[0..sorted_bytes], std.mem.sliceAsBytes(tabs.sorted));
 
+    const meta_bytes = tabs.bin_meta.len;
+    const meta_buf = try ctx.allocTracked(meta_bytes);
+    errdefer ctx.releaseTracked(meta_buf, meta_bytes);
+    @memcpy(meta_buf.bytes()[0..meta_bytes], tabs.bin_meta);
+
+    const built = Spec1PullBufs{ .sorted = sorted_buf, .bin_meta = meta_buf };
     _ = std.c.pthread_mutex_lock(&cache_mu);
     defer _ = std.c.pthread_mutex_unlock(&cache_mu);
     for (spec1_pull_tables.items) |entry| if (std.meta.eql(entry.key, key)) {
-        ctx.releaseTracked(buf, bytes);
-        return entry.buf;
+        ctx.releaseTracked(meta_buf, meta_bytes);
+        ctx.releaseTracked(sorted_buf, sorted_bytes);
+        return entry.bufs;
     };
-    try spec1_pull_tables.append(std.heap.c_allocator, .{ .key = key, .buf = buf });
-    return buf;
+    try spec1_pull_tables.append(std.heap.c_allocator, .{ .key = key, .bufs = built });
+    return built;
 }
 
 fn compilePairPipeline7(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, key: []const u8, hdr: [:0]const u8, body: [:0]const u8) Error!metal.Pipeline {
@@ -1820,7 +1833,7 @@ pub const Search = struct {
             fb_pipe = try getSpec1FallbackKernel(allocator, ctx, rate, dec.window, hm, fb_plan);
         }
 
-        const pull_buf = try getSpec1PullTable(allocator, ctx, rate, dec.window, hm);
+        const pull_bufs = try getSpec1PullTables(allocator, ctx, rate, dec.window, hm);
         const dummy = try dummyBuf(ctx);
         const sm = spec1_kernel.pullSm(rate, dec.window);
         const fb_shape = spec1_kernel.shapeOf(rate, dec.window, fb_plan);
@@ -1940,11 +1953,11 @@ pub const Search = struct {
             const pass = ctx.begin();
             pass.pipeline(pipe);
             pass.buffer(in_buf, start * tile_len * @sizeOf(f32), 0);
-            pass.buffer(pull_buf, 0, 1);
+            pass.buffer(pull_bufs.sorted, 0, 1);
             pass.buffer(q_buf, start * tile_len * @sizeOf(f32), 2);
             pass.buffer(idx_buf, start * tile_len * @sizeOf(u16), 3);
             pass.buffer(back_buf, 0, 4);
-            pass.buffer(dummy, 0, 5);
+            pass.buffer(pull_bufs.bin_meta, 0, 5);
             pass.buffer(fail_meta_buf, 0, 6);
             pass.dispatchGroups(.{ .x = rows / group }, .{ .x = pull_threads });
             const c = pass.commit();
@@ -2038,6 +2051,7 @@ pub const Search = struct {
 
         const shape = spec1_kernel.shapeOf(rate, dec.window, plan);
         const dummy = try dummyBuf(ctx);
+        const dq_buf = if (spec1_kernel.planNeedsDecodeTable(plan)) try decodeTable(allocator, ctx, .{ .hash_mask = hm }, dec.window) else dummy;
         const n_tiles: usize = tiles.len / tile_len;
         const group: usize = plan.tiles;
         const total_rows: usize = (n_tiles + group - 1) / group * group;
@@ -2157,7 +2171,7 @@ pub const Search = struct {
             const pass = ctx.begin();
             pass.pipeline(pipe);
             pass.buffer(in_buf, start * tile_len * @sizeOf(f32), 0);
-            pass.buffer(dummy, 0, 1);
+            pass.buffer(dq_buf, 0, 1);
             pass.buffer(q_buf, start * tile_len * @sizeOf(f32), 2);
             pass.buffer(idx_buf, start * tile_len * @sizeOf(u16), 3);
             pass.buffer(edges_buf, 0, 4);
@@ -2172,7 +2186,7 @@ pub const Search = struct {
                     const fb_pass = ctx.begin();
                     fb_pass.pipeline(fb_pipe);
                     fb_pass.buffer(in_buf, start * tile_len * @sizeOf(f32), 0);
-                    fb_pass.buffer(dummy, 0, 1);
+                    fb_pass.buffer(dq_buf, 0, 1);
                     fb_pass.buffer(q_buf, start * tile_len * @sizeOf(f32), 2);
                     fb_pass.buffer(idx_buf, start * tile_len * @sizeOf(u16), 3);
                     fb_pass.buffer(edges_buf, 0, 4);
@@ -2212,7 +2226,7 @@ pub const Search = struct {
             .fb_pipe = fb_pipe,
             .fb_threads = plan.threads,
             .fb_in_buf = in_buf,
-            .fb_dq_buf = dummy,
+            .fb_dq_buf = dq_buf,
             .fb_q_buf = q_buf,
             .fb_idx_buf = idx_buf,
             .fb_edges_buf = edges_buf,
@@ -2964,12 +2978,22 @@ pub fn globalScaleBatch(
                 const max_batch: usize = @max(group, @min(launch_tiles_cap, max_scratch_bytes / per_tile_costs) / group * group);
                 const launch_rows: usize = (@min(n_tiles, max_batch) + group - 1) / group * group;
 
-                const buf1 = if (use_pull) try getSpec1PullTable(a, mctx, r, d.window, hm) else dummy;
-                const costs_buf = if (use_pull) dummy else blk: {
+                var buf1 = dummy;
+                var costs_buf = dummy;
+                if (use_pull) {
+                    const pull_bufs = try getSpec1PullTables(a, mctx, r, d.window, hm);
+                    buf1 = pull_bufs.sorted;
+                    costs_buf = pull_bufs.bin_meta;
+                } else {
+                    if (spec1_kernel.planNeedsDecodeTable(plan)) {
+                        buf1 = try decodeTable(a, mctx, .{ .hash_mask = hm }, d.window);
+                    }
                     const shape = spec1_kernel.shapeOf(r, d.window, plan);
-                    const costs_bytes = spec1_kernel.tempCostsBytes(shape, plan, launch_rows);
-                    break :blk if (costs_bytes > 16) try slot.temp_costs.ensure(mctx, costs_bytes) else dummy;
-                };
+                    if (plan.cost_mode == .global or shape.meta_device) {
+                        const costs_bytes = spec1_kernel.tempCostsBytes(shape, plan, launch_rows);
+                        costs_buf = try slot.temp_costs.ensure(mctx, costs_bytes);
+                    }
+                }
 
                 const in_bytes: usize = total_rows * tile_len * @sizeOf(f32);
                 const in_buf = try slot.in_tiles.ensure(mctx, in_bytes);
