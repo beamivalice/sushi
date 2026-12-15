@@ -8,6 +8,7 @@ const stamp = @import("ubench_stamp");
 // pub: src/exl3 and src/exl3_ubench reach mlx, log, io_util and the bench types through this host root.
 pub const mlx = @import("mlx.zig");
 pub const metal = @import("metal.zig");
+pub const timeline = @import("timeline_trace.zig");
 pub const io_util = @import("io_util.zig");
 pub const log = @import("log.zig");
 pub const report = @import("ubench_report.zig");

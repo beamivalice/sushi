@@ -10,6 +10,7 @@ const registry = @import("arch/registry.zig");
 
 pub const mlx = @import("mlx.zig");
 pub const metal = @import("metal.zig");
+pub const timeline = @import("timeline_trace.zig");
 pub const log = @import("log.zig");
 pub const io_util = @import("io_util.zig");
 pub const tokenizer = @import("text/tokenizer.zig");

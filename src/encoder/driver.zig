@@ -1,4 +1,5 @@
 const std = @import("std");
+const timeline = @import("mlx_host").timeline;
 const api = @import("sushi_exl3");
 const format = api.format;
 const convert = @import("convert.zig");
@@ -698,6 +699,11 @@ pub fn run(
             continue;
         }
         out.deleteFile(io, name) catch {};
+        const trace_on = timeline.enabled();
+        const layer_i32: i32 = @intCast(layer);
+        const layer_scope = stages_mod.LayerScope.enter(layer_i32);
+        defer layer_scope.exit();
+        const layer_ts_ns: u64 = if (trace_on) timeline.nowNs() else 0;
         const begin_at = stages_mod.nowNs();
         const hs = if (calibrator) |c| try c.begin(c.ctx, layer, false) else null;
         const convert_at = stages_mod.nowNs();
@@ -722,14 +728,40 @@ pub fn run(
         var label_buf: [32]u8 = undefined;
         sayStages(sink, std.fmt.bufPrint(&label_buf, "layer {d}", .{layer}) catch "layer", &stats.stages);
         sayFactor(sink, layer, policy.factor_precision, &stats);
+        const adv_ts_ns: u64 = if (trace_on and calibrator != null) timeline.nowNs() else 0;
         const advance_at = stages_mod.nowNs();
         if (calibrator) |c| try c.done(c.ctx, layer, false, false);
+        const advance_done = stages_mod.nowNs();
+        const advance_ns = advance_done - advance_at;
         say(sink, "layer {d}: capture {d:.1}s, convert {d:.1}s, advance {d:.1}s", .{
             layer,
             @as(f64, @floatFromInt(convert_at - begin_at)) / 1e9,
             @as(f64, @floatFromInt(convert_done - convert_at)) / 1e9,
-            @as(f64, @floatFromInt(stages_mod.nowNs() - advance_at)) / 1e9,
+            @as(f64, @floatFromInt(advance_ns)) / 1e9,
         });
+        if (trace_on) {
+            const end_ts_ns = timeline.nowNs();
+            if (calibrator != null) {
+                timeline.recordBentoCaptureAdvance(layer_i32, adv_ts_ns, end_ts_ns -| adv_ts_ns, 0);
+            }
+            var gpu_peak_bytes: u64 = 0;
+            if (metal_ctx.default()) |ctx| {
+                gpu_peak_bytes = ctx.peakAllocatedBytes();
+                const snap = ctx.pool.snapshot();
+                timeline.recordBentoPool(end_ts_ns, layer_i32, snap.live_bytes, snap.peak_bytes, snap.cached_bytes, snap.quarantined_count);
+            } else |_| {}
+            timeline.recordBentoLayer(
+                layer_i32,
+                layer_ts_ns,
+                end_ts_ns -| layer_ts_ns,
+                stats.factor_gate_up_ns,
+                stats.factor_down_ns,
+                stats.factor_retries,
+                stats.factor_fallbacks,
+                advance_ns,
+                gpu_peak_bytes,
+            );
+        }
         if (metal_ctx.default()) |ctx| {
             if (opts.layer_cooldown != 0) ctx.sync() catch {};
             ctx.drainPool();
@@ -743,6 +775,11 @@ pub fn run(
         const name = try shard.mtpShardFileName(&name_buf, 0);
         if (!layerShardComplete(allocator, io, out, name, shard.mtp_prefix, 0)) {
             out.deleteFile(io, name) catch {};
+            const trace_on = timeline.enabled();
+            const mtp_layer: i32 = -1;
+            const layer_scope = stages_mod.LayerScope.enter(mtp_layer);
+            defer layer_scope.exit();
+            const mtp_ts_ns: u64 = if (trace_on) timeline.nowNs() else 0;
             const hs = if (calibrator) |c| try c.begin(c.ctx, 0, true) else null;
             const stats = try convert.convertQwenLayer(allocator, io, out, &src, 0, true, geometry, policy, hs);
             summary.mtp_written = true;
@@ -750,6 +787,26 @@ pub fn run(
             summary.down_identity += stats.down_identity;
             say(sink, "mtp: written (identity Hessian: {d} gate/up, {d} down of {d} experts)", .{ stats.gate_up_identity, stats.down_identity, stats.experts });
             sayStages(sink, "mtp", &stats.stages);
+            if (trace_on) {
+                const end_ts_ns = timeline.nowNs();
+                var gpu_peak_bytes: u64 = 0;
+                if (metal_ctx.default()) |ctx| {
+                    gpu_peak_bytes = ctx.peakAllocatedBytes();
+                    const snap = ctx.pool.snapshot();
+                    timeline.recordBentoPool(end_ts_ns, mtp_layer, snap.live_bytes, snap.peak_bytes, snap.cached_bytes, snap.quarantined_count);
+                } else |_| {}
+                timeline.recordBentoLayer(
+                    mtp_layer,
+                    mtp_ts_ns,
+                    end_ts_ns -| mtp_ts_ns,
+                    stats.factor_gate_up_ns,
+                    stats.factor_down_ns,
+                    stats.factor_retries,
+                    stats.factor_fallbacks,
+                    0,
+                    gpu_peak_bytes,
+                );
+            }
         }
     }
 
@@ -1934,4 +1991,76 @@ test "driver: policyKey binds pair1_i8_aware for PAIR1 and leaves off and SPEC1 
     const ks_blend = try policyKey(t.allocator, s1, 8, 64);
     defer t.allocator.free(ks_blend);
     try t.expectEqualStrings(ks_off, ks_blend);
+}
+
+test "driver: timeline trace emits bento.stage, bento.layer, bento.search, mem.bento_pool, and bento.capture_advance" {
+    try metal_ctx.requireGpu();
+    const t = std.testing;
+    const io = t.io;
+    var work = t.tmpDir(.{});
+    defer work.cleanup();
+    try work.dir.createDir(io, "src", .default_dir);
+    var src_dir = try work.dir.openDir(io, "src", .{});
+    defer src_dir.close(io);
+    try writeTinySource(t.allocator, io, src_dir);
+    const src_path = try tmpPath(t.allocator, &work, "src");
+    defer t.allocator.free(src_path);
+    const pack_path = try tmpPath(t.allocator, &work, "pack");
+    defer t.allocator.free(pack_path);
+    const trace_path = try tmpPath(t.allocator, &work, "bento-driver.jsonl");
+    defer t.allocator.free(trace_path);
+    var trace_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const trace_z = try std.fmt.bufPrintSentinel(&trace_buf, "{s}", .{trace_path}, 0);
+
+    try timeline.openPathForTest(trace_z.ptr);
+    defer timeline.closeForTest();
+
+    var fake = Fake{};
+    defer fake.deinit();
+    const opts = tinyOptions(src_path, pack_path, false);
+    const sum = try run(t.allocator, io, opts, fake.calibrator(), null);
+    try t.expectEqual(@as(usize, 2), sum.layers_written);
+    try t.expect(sum.mtp_written);
+    timeline.flush();
+
+    try t.expectEqual(@as(u64, 0), timeline.droppedCount());
+    const data = try work.dir.readFileAlloc(io, "bento-driver.jsonl", t.allocator, .limited(2 * 1024 * 1024));
+    defer t.allocator.free(data);
+
+    var n_stage: usize = 0;
+    var n_layer: usize = 0;
+    var n_mtp_layer: usize = 0;
+    var n_search: usize = 0;
+    var n_pool: usize = 0;
+    var n_adv: usize = 0;
+    var it = std.mem.tokenizeScalar(u8, data, '\n');
+    while (it.next()) |line| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, line, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try t.expectEqual(@as(i64, 1), obj.get("v").?.integer);
+        const ev = obj.get("event").?.string;
+        if (std.mem.eql(u8, ev, "bento.stage")) {
+            try t.expectEqualStrings("cpu", obj.get("lane").?.string);
+            n_stage += 1;
+        } else if (std.mem.eql(u8, ev, "bento.layer")) {
+            try t.expectEqualStrings("cpu", obj.get("lane").?.string);
+            if (obj.get("layer").?.integer == -1) n_mtp_layer += 1 else n_layer += 1;
+        } else if (std.mem.eql(u8, ev, "bento.search")) {
+            try t.expectEqualStrings("gpu", obj.get("lane").?.string);
+            n_search += 1;
+        } else if (std.mem.eql(u8, ev, "mem.bento_pool")) {
+            try t.expectEqualStrings("mem", obj.get("lane").?.string);
+            n_pool += 1;
+        } else if (std.mem.eql(u8, ev, "bento.capture_advance")) {
+            try t.expectEqualStrings("cpu", obj.get("lane").?.string);
+            n_adv += 1;
+        }
+    }
+    try t.expect(n_stage > 0);
+    try t.expectEqual(@as(usize, 2), n_layer);
+    try t.expectEqual(@as(usize, 1), n_mtp_layer);
+    try t.expect(n_search > 0);
+    try t.expectEqual(@as(usize, 3), n_pool);
+    try t.expectEqual(@as(usize, 2), n_adv);
 }

@@ -688,6 +688,8 @@ const Layer = struct {
     /// read, target and output scales, then regularize, rotate and factor. In target mode the first stage has a
     /// pool of its own, so a bank's target solves overlap the bank before's factors.
     fn prep(self: *const Layer, slot: *Slot, chain: *const Chain, v: usize) void {
+        const layer_scope = stages_mod.LayerScope.enter(if (self.mtp) -1 else @intCast(self.layer));
+        defer layer_scope.exit();
         if (v > 0) (if (self.target_pool != null) &chain.targeted[v - 1] else &chain.prepared[v - 1]).wait();
         self.prepTarget(slot) catch |e| {
             slot.err = e;
@@ -1019,6 +1021,8 @@ pub const LayerSession = struct {
     /// Returns `true` if more preamble slots remain, `false` once all leading slots are kicked off.
     pub fn primeOne(self: *LayerSession) !bool {
         if (self.primed >= self.prime_target) return false;
+        const layer_scope = stages_mod.LayerScope.enter(if (self.ly.mtp) -1 else @intCast(self.layer));
+        defer layer_scope.exit();
         const k = self.primed;
         self.slots_buf[k].unit = self.units.items[k];
         try self.ly.hessians(&self.slots_buf[k], self.hessians);
@@ -1030,6 +1034,8 @@ pub const LayerSession = struct {
     /// Finishes any remaining preamble slots, executes all GPU units (driving `trailing_side` during the
     /// last `active_slots - 1` units once this layer's own lookahead completes), and writes/submits the shard.
     pub fn finish(self: *LayerSession, trailing_side: ?metal_search.Side) !LayerStats {
+        const layer_scope = stages_mod.LayerScope.enter(if (self.ly.mtp) -1 else @intCast(self.layer));
+        defer layer_scope.exit();
         while (try self.primeOne()) {}
         const a = self.allocator;
         const slots = self.slots_buf[0..self.active_slots];

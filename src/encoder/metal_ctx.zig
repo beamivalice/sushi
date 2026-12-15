@@ -174,6 +174,24 @@ pub const BufferPool = struct {
         _ = std.c.pthread_mutex_unlock(&self.mu);
     }
 
+    pub const Snapshot = struct {
+        live_bytes: u64,
+        peak_bytes: u64,
+        cached_bytes: u64,
+        quarantined_count: u64,
+    };
+
+    pub fn snapshot(self: *BufferPool) Snapshot {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        return .{
+            .live_bytes = self.live_bytes,
+            .peak_bytes = self.peak_bytes,
+            .cached_bytes = self.cached_bytes,
+            .quarantined_count = self.quarantined.items.len,
+        };
+    }
+
     pub fn peakBytes(self: *BufferPool) usize {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);

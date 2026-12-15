@@ -1,4 +1,5 @@
 const std = @import("std");
+const timeline = @import("mlx_host").timeline;
 
 pub const Stage = enum { read, hessian, prep, target, factor, wait, scale, feedback, search, pack };
 
@@ -40,6 +41,23 @@ pub const Stages = struct {
 /// This thread's time blocked on GPU results; a lap charges its share to `Stages.blocked`.
 pub threadlocal var gpu_wait_ns: u64 = 0;
 
+/// Active encoder layer on this thread for timeline attribution (`-1` when outside a trunk layer).
+pub threadlocal var current_layer: i32 = -1;
+
+pub const LayerScope = struct {
+    prev: i32,
+
+    pub fn enter(layer: i32) LayerScope {
+        const prev = current_layer;
+        current_layer = layer;
+        return .{ .prev = prev };
+    }
+
+    pub fn exit(self: LayerScope) void {
+        current_layer = self.prev;
+    }
+};
+
 pub fn waitedSince(t0: u64) void {
     gpu_wait_ns += nowNs() - t0;
 }
@@ -54,22 +72,45 @@ pub const Lap = struct {
     last: u64,
     last_blocked: u64,
     stages: ?*Stages,
+    /// `CLOCK_UPTIME_RAW` timestamp of the lap start when `timeline.enabled()` is true (0 otherwise).
+    trace_ts: u64 = 0,
+    layer: i32 = -1,
 
     pub fn start(stages: ?*Stages) Lap {
-        return .{ .last = if (stages != null) nowNs() else 0, .last_blocked = gpu_wait_ns, .stages = stages };
+        const trace_on = stages != null and timeline.enabled();
+        return .{
+            .last = if (stages != null) nowNs() else 0,
+            .last_blocked = gpu_wait_ns,
+            .stages = stages,
+            .trace_ts = if (trace_on) timeline.nowNs() else 0,
+            .layer = if (trace_on) current_layer else -1,
+        };
     }
 
     /// Restart the lap without charging any stage: the time between was charged elsewhere.
     pub fn skip(self: *Lap) void {
-        if (self.stages != null) self.last = nowNs();
+        if (self.stages != null) {
+            self.last = nowNs();
+            if (timeline.enabled()) self.trace_ts = timeline.nowNs();
+        }
         self.last_blocked = gpu_wait_ns;
     }
 
     pub fn mark(self: *Lap, stage: Stage) void {
         const s = self.stages orelse return;
         const now = nowNs();
-        s.add(stage, now - self.last);
-        _ = @atomicRmw(u64, &s.blocked[@intFromEnum(stage)], .Add, gpu_wait_ns - self.last_blocked, .monotonic);
+        const dur_ns = now - self.last;
+        const blocked_delta = gpu_wait_ns - self.last_blocked;
+        s.add(stage, dur_ns);
+        _ = @atomicRmw(u64, &s.blocked[@intFromEnum(stage)], .Add, blocked_delta, .monotonic);
+        if (timeline.enabled()) {
+            const end_ts = timeline.nowNs();
+            const start_ts = if (self.trace_ts != 0) self.trace_ts else (end_ts -| dur_ns);
+            const trace_dur = if (self.trace_ts != 0) end_ts -| self.trace_ts else dur_ns;
+            const layer = if (self.layer >= 0) self.layer else current_layer;
+            timeline.recordBentoStage(@tagName(stage), layer, start_ts, trace_dur, blocked_delta, 0);
+            self.trace_ts = end_ts;
+        }
         self.last = now;
         self.last_blocked = gpu_wait_ns;
     }
@@ -87,4 +128,71 @@ test "stages: laps land in their stage and total sums them" {
     try std.testing.expectEqual(s.get(.scale) + 7, s.total());
     var none = Lap.start(null);
     none.mark(.read);
+}
+
+test "stages: Lap.mark emits bento.stage timeline spans with layer and gpu_blocked_ns when enabled" {
+    const t = std.testing;
+    var tmp_dir = t.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    var path_buf: [512]u8 = undefined;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir_path = try tmp_dir.dir.realPathFileAlloc(io, ".", t.allocator);
+    defer t.allocator.free(dir_path);
+    const slice = try std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "{s}/stages.jsonl", .{dir_path});
+    path_buf[slice.len] = 0;
+    const full: [*:0]const u8 = path_buf[0..slice.len :0];
+
+    // Disabled path records nothing and never touches trace_ts.
+    timeline.closeForTest();
+    var disabled_stages = Stages{};
+    var disabled_lap = Lap.start(&disabled_stages);
+    try t.expectEqual(@as(u64, 0), disabled_lap.trace_ts);
+    disabled_lap.mark(.prep);
+
+    try timeline.openPathForTest(full);
+    defer timeline.closeForTest();
+
+    var s = Stages{};
+    const saved_wait = gpu_wait_ns;
+    defer gpu_wait_ns = saved_wait;
+    {
+        const scope = LayerScope.enter(7);
+        defer scope.exit();
+        var lap = Lap.start(&s);
+        try t.expect(lap.trace_ts > 0);
+        gpu_wait_ns += 123_456;
+        lap.mark(.search);
+        lap.skip();
+        lap.mark(.pack);
+    }
+    try t.expectEqual(@as(i32, -1), current_layer);
+    timeline.flush();
+
+    try t.expectEqual(@as(u64, 0), timeline.droppedCount());
+    const data = try tmp_dir.dir.readFileAlloc(io, "stages.jsonl", t.allocator, .limited(64 * 1024));
+    defer t.allocator.free(data);
+
+    var it = std.mem.tokenizeScalar(u8, data, '\n');
+    const line0 = it.next() orelse return error.MissingLine;
+    const line1 = it.next() orelse return error.MissingLine;
+    try t.expect(it.next() == null);
+
+    const p0 = try std.json.parseFromSlice(std.json.Value, t.allocator, line0, .{});
+    defer p0.deinit();
+    const o0 = p0.value.object;
+    try t.expectEqual(@as(i64, 1), o0.get("v").?.integer);
+    try t.expectEqualStrings("cpu", o0.get("lane").?.string);
+    try t.expectEqualStrings("bento.stage", o0.get("event").?.string);
+    try t.expectEqualStrings("bento", o0.get("tid").?.string);
+    try t.expectEqual(@as(i64, 7), o0.get("layer").?.integer);
+    try t.expectEqualStrings("search", o0.get("meta").?.object.get("stage").?.string);
+    try t.expectEqual(@as(i64, 123_456), o0.get("meta").?.object.get("gpu_blocked_ns").?.integer);
+
+    const p1 = try std.json.parseFromSlice(std.json.Value, t.allocator, line1, .{});
+    defer p1.deinit();
+    const o1 = p1.value.object;
+    try t.expectEqualStrings("pack", o1.get("meta").?.object.get("stage").?.string);
+    try t.expectEqual(@as(i64, 0), o1.get("meta").?.object.get("gpu_blocked_ns").?.integer);
+    try t.expectEqual(@as(i64, 7), o1.get("layer").?.integer);
 }
