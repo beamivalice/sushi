@@ -423,6 +423,7 @@ pub fn build(b: *std.Build) void {
             .name = "test-encoder",
             .root_module = encoder_mod,
         });
+        encoder_tests.stack_size = 32 * 1024 * 1024;
         test_build.dependOn(&b.addInstallArtifact(encoder_tests, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
         if (runs.add(encoder_tests, encoder_tests.name, &.{}, false, 7, encoder_no_mlx, .gpu, .{ null, null, null })) |run_enc| {
             if (encoder_no_mlx) {
@@ -442,6 +443,7 @@ pub fn build(b: *std.Build) void {
         .name = "test-encoder-nomlx",
         .root_module = encoder_nomlx_mod,
     });
+    encoder_nomlx_tests.stack_size = 32 * 1024 * 1024;
     const install_encoder_nomlx = b.addInstallArtifact(encoder_nomlx_tests, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } });
     const build_encoder_nomlx_step = b.step("build-encoder-nomlx", "Compile and install zig-out/tests/test-encoder-nomlx with enable_mlx=false and zero libmlxc linkage");
     build_encoder_nomlx_step.dependOn(&install_encoder_nomlx.step);
