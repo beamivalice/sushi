@@ -550,6 +550,7 @@ pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) !*Load
     }
 
     if (!cooler_side.onEngine(&self.config)) {
+        if (comptime !mlx.enable_mlx) return error.CoolerRequired;
         var metal_available: bool = false;
         try mlx.check(mlx.mlx_metal_is_available(&metal_available));
         if (metal_available) {

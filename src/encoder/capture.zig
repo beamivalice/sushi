@@ -2573,3 +2573,74 @@ test "capture: a calibration window's forward runs on the cut Qwen pack, bound a
     try cap.forwardWindows(loaded, 0, &hidden);
     try t.expect(hidden != null);
 }
+
+test "capture: enable_mlx=false maxRecommendedWorkingSet reports Metal working set" {
+    const t = std.testing;
+    try metal_ctx.requireGpu();
+    if (comptime host.mlx.enable_mlx) return error.SkipZigTest;
+    const ws = host.mlx.maxRecommendedWorkingSet();
+    try t.expect(ws > 0);
+}
+
+test "capture: enable_mlx=false mlx_metal_command_buffer_count does not poison MLX error latch" {
+    const t = std.testing;
+    if (comptime host.mlx.enable_mlx) return error.SkipZigTest;
+    var scratch: [512]u8 = undefined;
+    _ = host.mlx.takeError(&scratch);
+    var count: usize = 99;
+    try t.expectEqual(@as(c_int, 0), host.mlx.mlx_metal_command_buffer_count(&count));
+    try t.expectEqual(@as(usize, 0), count);
+    const poisoned = host.mlx.errorPending();
+    _ = host.mlx.takeError(&scratch);
+    try t.expect(!poisoned);
+}
+
+test "capture: enable_mlx=false kld.loadModel refuses coolerGap config with CoolerRequired and zero latch poison" {
+    const t = std.testing;
+    const io = t.io;
+    if (comptime host.mlx.enable_mlx) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    // Minimal valid qwen4_exp config with affine trunk (quant_bits=4) and BF16 experts -> trips qwen4_cooler.coolerGap.
+    const cfg_json =
+        \\{"architectures":["Qwen4ExpForConditionalGeneration"],"model_type":"qwen4_exp","quantization":{"bits":4,"group_size":64},"text_config":{"model_type":"qwen4_exp_text","hidden_size":2560,"num_hidden_layers":48,"full_attention_interval":4,"num_attention_heads":24,"num_key_value_heads":2,"head_dim":256,"num_experts":512,"num_experts_per_tok":10,"moe_intermediate_size":640,"ple_layer_ids":[2],"vocab_size":248320,"eos_token_id":248044,"max_position_embeddings":262144,"rope_parameters":{"rope_type":"default","rope_theta":10000000,"partial_rotary_factor":0.25,"mrope_section":[11,11,10],"mrope_interleaved":true}}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    var scratch: [512]u8 = undefined;
+    _ = host.mlx.takeError(&scratch);
+    const res = kld.loadModel(io, t.allocator, .{
+        .model_dir = dir_path,
+        .force_cooler = true,
+        .test_skip_warm = true,
+    });
+    const poisoned = host.mlx.errorPending();
+    _ = host.mlx.takeError(&scratch);
+    try t.expectError(error.CoolerRequired, res);
+    try t.expect(!poisoned);
+}
+
+test "capture: enable_mlx=false model_weights.loadWeightsSingleFile does not poison MLX error latch" {
+    const t = std.testing;
+    const io = t.io;
+    if (comptime host.mlx.enable_mlx) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "empty.safetensors", .data = "{}" });
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    const file_path = try std.fmt.allocPrint(t.allocator, "{s}/empty.safetensors", .{dir_path});
+    defer t.allocator.free(file_path);
+    var scratch: [512]u8 = undefined;
+    _ = host.mlx.takeError(&scratch);
+    const res = host.model_weights.loadWeightsSingleFile(t.allocator, file_path);
+    const poisoned = host.mlx.errorPending();
+    _ = host.mlx.takeError(&scratch);
+    if (res) |*w| {
+        var wm = w.*;
+        wm.deinit();
+        return error.TestUnexpectedResult;
+    } else |_| {}
+    try t.expect(!poisoned);
+}
