@@ -90,7 +90,7 @@ pub const Search = struct {
             }
             var edge: usize = pin;
             if (pass == 0) {
-                const closing = @as(usize, 1) << @intCast(16 - self.ks[roll & 7]);
+                const closing = @as(usize, 1) << @intCast(16 - self.ks[(roll + steps) & 7]);
                 edge = encode.argminF16Below(prev[0..closing], h_inf);
             }
             var st: usize = steps;
@@ -484,6 +484,44 @@ test "pair_search: vectorized pair DP steps match scalar bit for bit across all 
             }
             try t.expectEqualSlices(u8, std.mem.sliceAsBytes(want_c), std.mem.sliceAsBytes(got_c));
             try t.expectEqualSlices(u8, want_b, got_b);
+        }
+    }
+}
+
+test "pair_search: arbitrary non-multiple-of-8 pin_pass produces valid tail-biting tiles on mixed-ks rates" {
+    const t = std.testing;
+    var perm: [tile_len]usize = undefined;
+    format.tensorCorePerm(&perm);
+    var prng = std.Random.DefaultPrng.init(0x28_7B01);
+    for ([_]u32{ 26, 28, 30, 34, 42, 58 }) |n| {
+        const rate = format.Rate{ .n = n };
+        var s = try Search.init(t.allocator, rate);
+        defer s.deinit(t.allocator);
+        var x: [tile_len]f32 = undefined;
+        gaussTile(&prng, &x);
+        // Non-multiple-of-8 pair pin widths where (roll & 7) != ((roll + 2*pin) & 7).
+        for ([_]u32{ 4, 10, 12, 20 }) |pin| {
+            var cws: [pairs]u16 = undefined;
+            s.run(&x, pin, &cws);
+            // Verify circular tail-biting continuity at every pair boundary.
+            for (0..pairs) |pi| {
+                const kc: u4 = @intCast(s.ks[pi & 7]);
+                const prev_pi = (pi + pairs - 1) & (pairs - 1);
+                const mask: u16 = @intCast((@as(u32, 1) << (16 - @as(u5, kc))) - 1);
+                try t.expectEqual(cws[pi] >> kc, cws[prev_pi] & mask);
+            }
+            var states: [tile_len]u16 = undefined;
+            var ks: [tile_len]u8 = undefined;
+            expandScalar(rate, &cws, &states, &ks);
+            const words = try t.allocator.alloc(u16, n);
+            defer t.allocator.free(words);
+            encode.Encoder.packStates(rate, &ks, &states, words);
+            var got: [tile_len]u16 = undefined;
+            format.decodeTile(words, rate, .{ .codebook = .pair1, .window = .w16 }, &got);
+            for (0..pairs) |j| {
+                try t.expectEqual(format.f32ToF16Bits(s.w0[cws[j]]), got[perm[2 * j]]);
+                try t.expectEqual(format.f32ToF16Bits(s.w1[cws[j]]), got[perm[2 * j + 1]]);
+            }
         }
     }
 }
