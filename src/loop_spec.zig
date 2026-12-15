@@ -315,6 +315,7 @@ fn findTensorOffsetsInHeader(allocator: std.mem.Allocator, hdr: []const u8, tens
 }
 
 fn scanU64Token(scanner: *std.json.Scanner, allocator: std.mem.Allocator) !u64 {
+    if ((try scanner.peekNextTokenType()) != .number) return error.InvalidSafetensors;
     const tok = try scanner.nextAlloc(allocator, .alloc_if_needed);
     const num = switch (tok) {
         .number => |s| s,
@@ -368,6 +369,7 @@ fn findShardInIndex(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, t
                 scanner.skipValue() catch return null;
                 continue;
             }
+            if ((scanner.peekNextTokenType() catch return null) != .string) return null;
             const val_tok = scanner.nextAlloc(allocator, .alloc_if_needed) catch return null;
             return switch (val_tok) {
                 .string => |s| allocator.dupe(u8, s) catch null,
@@ -2458,5 +2460,28 @@ test "loop_spec: matchesWeightProbe and catalogEntryForDir gate checkpoints by u
         const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
         try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = good_st });
         try testing.expect(matchesWeightProbe(a, io, dir, probe));
+    }
+
+    // 5. Malformed escaped-string `data_offsets` and non-string `weight_map` values fail closed without leaking.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+        const bad_hdr = "{\"layers.0.hc_attn_fn\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[\"bad\\nescaped\",16]}}";
+        const bad_st = try a.alloc(u8, 8 + bad_hdr.len + 16);
+        defer a.free(bad_st);
+        std.mem.writeInt(u64, bad_st[0..8], bad_hdr.len, .little);
+        @memcpy(bad_st[8 .. 8 + bad_hdr.len], bad_hdr);
+        @memset(bad_st[8 + bad_hdr.len ..], 0);
+        try tmp.dir.writeFile(io, .{ .sub_path = "model-trunk-00.safetensors", .data = bad_st });
+        try testing.expect(!matchesWeightProbe(a, io, dir, probe));
+
+        try tmp.dir.deleteFile(io, "model-trunk-00.safetensors");
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "model.safetensors.index.json",
+            .data = "{\"weight_map\":{\"layers.0.hc_attn_fn\":12345678901234567890}}",
+        });
+        try testing.expect(!matchesWeightProbe(a, io, dir, probe));
     }
 }

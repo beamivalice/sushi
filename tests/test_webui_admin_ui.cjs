@@ -2521,7 +2521,7 @@ async function main() {
       assert.equal(await page.locator(row('loop')).count(), 0, 'loop controls stay hidden until /loop is installed or active');
       const dlText = await page.textContent('.grp[data-group="loop"] .loop-dl');
       assert.match(dlText, /Looped-DeepSeek-V4\.1-Flash/);
-      assert.doesNotMatch(dlText, /\bnull\b/, 'null children must never stringify into the loop panel');
+      assert.doesNotMatch(dlText, /null/i, 'null children must never stringify into the loop panel');
       assert.equal(await page.locator('.grp[data-group="loop"] .loop-dl button:has-text("Download loop adapter")').count(), 1);
     });
     await scenario('Looped reasoning section stays hidden when supported checkpoint has no /loop and no cataloged official adapter (e.g. DS4.1 1214)', { path: '/models#Deep-C', mode: 'advanced', setup: (s) => {
