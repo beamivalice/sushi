@@ -401,7 +401,7 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
         .rows = rows,
         .span_lm = span,
         .nax_avail = exl3.kernels.gemmNaxOn(),
-        .moe_bm32_tail = exl3.policy.moeI8Bm32WarmRows(rows, m.config.experts, @intCast(m.config.top_k)),
+        .moe_bm32_tail = exl3.policy.moeI8Bm32WarmRowsFor(rows, m.config.experts, @intCast(m.config.top_k), exl3.device.current().class),
     }, &widths_buf);
     var most: plan.region.Need = .{};
     for (widths) |r| {

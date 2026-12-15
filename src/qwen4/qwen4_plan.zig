@@ -2577,7 +2577,7 @@ fn wideProbeContext(xfm: *const Trunk, rows: usize, reach: usize) WideProbeConte
         .affine_on = affine_on,
         .fp8_block_on = !fp8_ref and fp8_int8.blockEnabled() and trunkHasFp8Block(xfm),
         .mxfp8_on = !fp8_ref and fp8_int8.mxfp8Enabled() and trunkHasMxfp8(xfm),
-        .moe_bm32_tail = exl3.policy.moeI8Bm32WarmRows(r_use, xfm.config.num_experts, @intCast(xfm.config.num_experts_per_tok)),
+        .moe_bm32_tail = exl3.policy.moeI8Bm32WarmRowsFor(r_use, xfm.config.num_experts, @intCast(xfm.config.num_experts_per_tok), exl3.device.current().class),
     };
 }
 

@@ -924,6 +924,9 @@ pub fn resolveSingleRateTyped(
     } else if (std.mem.eql(u8, parsed.base, "sushi_exl3_resident_gemm_i8_pm_bn64")) blk: {
         if (!hasResidentGemmArgs(targs)) return false;
         break :blk "sushi_exl3_k4_gemm_nax_i8_tm_bn64";
+    } else if (std.mem.eql(u8, parsed.base, "sushi_exl3_resident_gemm_i8_pm_bn64_4sg")) blk: {
+        if (!hasResidentGemmArgs(targs)) return false;
+        break :blk "sushi_exl3_k4_gemm_nax_i8_tm_bn64_4sg";
     } else parsed.base;
 
     const spec_name = mapped_base;
