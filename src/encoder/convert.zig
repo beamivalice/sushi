@@ -5,6 +5,7 @@ const format = api.format;
 const quantize = @import("quantize.zig");
 const encode = @import("encode.zig");
 const metal_search = @import("metal_search.zig");
+const pack = @import("pack.zig");
 const shard = @import("shard.zig");
 const source = @import("source.zig");
 const st = @import("safetensors.zig");
@@ -43,6 +44,207 @@ pub const Policy = struct {
     arch: source.Arch = .qwen4_exp,
     /// The bank names and shard file; null keeps the Qwen layout. A named layer is always written as rate groups.
     naming: ?shard.Naming = null,
+    /// Double-buffer host prep (3 units ahead) and hand off shard writes to `async_writer` when set.
+    double_buffer: bool = false,
+    async_writer: ?*AsyncWriter = null,
+};
+
+/// Single-slot background shard writer so expert (`~2.4 GB`) and trunk (`~100 MB`) atomic file writes
+/// overlap with the next GPU stage while capping extra memory to one in-flight shard.
+pub const AsyncWriter = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    thread: ?std.Thread = null,
+    active: ?*Job = null,
+
+    const Job = struct {
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        dir: std.Io.Dir,
+        err: ?anyerror = null,
+        payload: Payload,
+
+        const Payload = union(enum) {
+            groups: struct {
+                all_banks: []Banks,
+                groups: []shard.Group,
+                nest: []u8,
+                file: []u8,
+                pair_major: bool,
+                dec: format.Decode,
+                prov_pairs: [][2][]const u8,
+                prov_owned: [][]u8,
+            },
+            trunk: struct {
+                builder: pack.ShardBuilder,
+                file: []u8,
+                k_text: []u8,
+                version: []u8,
+            },
+        };
+
+        fn deinit(self: *Job) void {
+            const a = self.allocator;
+            switch (self.payload) {
+                .groups => |*g| {
+                    for (g.all_banks) |*b| b.deinit(a);
+                    a.free(g.all_banks);
+                    a.free(g.groups);
+                    a.free(g.nest);
+                    a.free(g.file);
+                    for (g.prov_owned) |s| a.free(s);
+                    a.free(g.prov_owned);
+                    a.free(g.prov_pairs);
+                },
+                .trunk => |*t| {
+                    t.builder.deinit();
+                    a.free(t.file);
+                    a.free(t.k_text);
+                    a.free(t.version);
+                },
+            }
+            a.destroy(self);
+        }
+
+        fn run(self: *Job) void {
+            switch (self.payload) {
+                .groups => |*g| {
+                    shard.writeGroupsNamed(
+                        self.allocator,
+                        self.io,
+                        self.dir,
+                        .{ .nest = g.nest, .file = g.file, .pair_major = g.pair_major },
+                        g.groups,
+                        g.dec,
+                        g.prov_pairs,
+                    ) catch |e| {
+                        self.err = e;
+                    };
+                },
+                .trunk => |*t| {
+                    t.builder.flush(self.io, self.dir, t.file, &.{
+                        .{ "format", "stq" },
+                        .{ "codebook", "spec1" },
+                        .{ "codebook_table", "spec1-w15" },
+                        .{ "k", t.k_text },
+                        .{ "encoder", t.version },
+                    }) catch |e| {
+                        self.err = e;
+                    };
+                },
+            }
+        }
+    };
+
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) AsyncWriter {
+        return .{ .allocator = allocator, .io = io, .dir = dir };
+    }
+
+    pub fn wait(self: *AsyncWriter) !void {
+        if (self.thread) |th| {
+            th.join();
+            self.thread = null;
+        }
+        if (self.active) |job| {
+            self.active = null;
+            const err = job.err;
+            job.deinit();
+            if (err) |e| return e;
+        }
+    }
+
+    pub fn deinit(self: *AsyncWriter) void {
+        self.wait() catch {};
+    }
+
+    /// Takes ownership of `all_banks` and `groups` on success; on error caller retains ownership.
+    pub fn submitGroups(
+        self: *AsyncWriter,
+        all_banks: []Banks,
+        groups: []shard.Group,
+        naming: shard.Naming,
+        dec: format.Decode,
+        provenance: []const [2][]const u8,
+    ) !void {
+        try self.wait();
+        const a = self.allocator;
+        const nest = try a.dupe(u8, naming.nest);
+        errdefer a.free(nest);
+        const file = try a.dupe(u8, naming.file);
+        errdefer a.free(file);
+        const prov_pairs = try a.alloc([2][]const u8, provenance.len);
+        errdefer a.free(prov_pairs);
+        const prov_owned = try a.alloc([]u8, provenance.len * 2);
+        errdefer a.free(prov_owned);
+        var owned_n: usize = 0;
+        errdefer for (prov_owned[0..owned_n]) |s| a.free(s);
+        for (provenance, 0..) |p, i| {
+            const k = try a.dupe(u8, p[0]);
+            prov_owned[owned_n] = k;
+            owned_n += 1;
+            const v = try a.dupe(u8, p[1]);
+            prov_owned[owned_n] = v;
+            owned_n += 1;
+            prov_pairs[i] = .{ k, v };
+        }
+        const job = try a.create(Job);
+        errdefer a.destroy(job);
+        job.* = .{
+            .allocator = a,
+            .io = self.io,
+            .dir = self.dir,
+            .payload = .{ .groups = .{
+                .all_banks = all_banks,
+                .groups = groups,
+                .nest = nest,
+                .file = file,
+                .pair_major = naming.pair_major,
+                .dec = dec,
+                .prov_pairs = prov_pairs,
+                .prov_owned = prov_owned,
+            } },
+        };
+        self.thread = try std.Thread.spawn(.{}, Job.run, .{job});
+        self.active = job;
+    }
+
+    /// Moves `builder.*` into the background writer (resetting `builder.*` to empty) on success.
+    pub fn submitTrunk(
+        self: *AsyncWriter,
+        builder: *pack.ShardBuilder,
+        file_name: []const u8,
+        k_text: []const u8,
+        version: []const u8,
+    ) !void {
+        try self.wait();
+        const a = self.allocator;
+        const file = try a.dupe(u8, file_name);
+        errdefer a.free(file);
+        const kt = try a.dupe(u8, k_text);
+        errdefer a.free(kt);
+        const ver = try a.dupe(u8, version);
+        errdefer a.free(ver);
+        const job = try a.create(Job);
+        errdefer a.destroy(job);
+        job.* = .{
+            .allocator = a,
+            .io = self.io,
+            .dir = self.dir,
+            .payload = .{ .trunk = .{
+                .builder = builder.*,
+                .file = file,
+                .k_text = kt,
+                .version = ver,
+            } },
+        };
+        self.thread = std.Thread.spawn(.{}, Job.run, .{job}) catch |e| {
+            // Spawn failed: builder ownership remains with caller, do not double-free it.
+            return e;
+        };
+        builder.* = pack.ShardBuilder.init(a);
+        self.active = job;
+    }
 };
 
 pub const HessianSource = struct {
@@ -626,10 +828,11 @@ pub fn convertQwenLayer(
     };
     if (covered != geom.experts) return error.RateGroupsInvalid;
 
+    var all_banks_owned = true;
     const all_banks = try allocator.alloc(Banks, classes.len);
-    defer allocator.free(all_banks);
+    defer if (all_banks_owned) allocator.free(all_banks);
     var banks_made: usize = 0;
-    defer for (all_banks[0..banks_made]) |*b| b.deinit(allocator);
+    defer if (all_banks_owned) for (all_banks[0..banks_made]) |*b| b.deinit(allocator);
     while (banks_made < classes.len) : (banks_made += 1) all_banks[banks_made] = try Banks.init(allocator, geom, classes[banks_made]);
 
     const group = @max(1, @min(policy.batch, geom.experts));
@@ -698,8 +901,10 @@ pub fn convertQwenLayer(
     defer allocator.free(events);
     @memset(events, .{});
     const chain = Chain{ .targeted = events[0..n_units], .prepared = events[n_units..] };
-    // Host work runs two banks ahead: a light down bank alone is too short to hide the next gate/up bank's factors.
-    var slots: [3]Slot = undefined;
+    // Host work runs three banks ahead in double-buffer mode (two ahead in target/single-buffer mode).
+    const active_slots: usize = if (policy.double_buffer and !policy.target) 4 else 3;
+    var slots_buf: [4]Slot = undefined;
+    const slots = slots_buf[0..active_slots];
     var made: usize = 0;
     defer for (slots[0..made]) |*sl| sl.deinit();
     while (made < slots.len) : (made += 1) {
@@ -780,16 +985,27 @@ pub fn convertQwenLayer(
         }, &quant_buf);
         return stats;
     }
+    var groups_owned = true;
     const groups = try allocator.alloc(shard.Group, classes.len);
-    defer allocator.free(groups);
+    defer if (groups_owned) allocator.free(groups);
     for (groups, classes, all_banks) |*g, c, b| g.* = .{
         .banks = .{ bank(geom, b, 0, c.ids.len), bank(geom, b, 1, c.ids.len), bank(geom, b, 2, c.ids.len) },
         .rates = .{ c.gate_up, c.gate_up, c.down },
     };
-    if (policy.naming) |nm|
-        try shard.writeGroupsNamed(allocator, io, dir, nm, groups, policy.dec, policy.provenance)
-    else
-        try shard.writeGroups(allocator, io, dir, ly.prefix, layer, groups, policy.dec, policy.provenance);
+    if (policy.naming) |nm| {
+        if (policy.double_buffer) {
+            if (policy.async_writer) |aw| {
+                // Ensure target decode threads (if any) have finished reading `all_banks` before transfer.
+                for (decoding.items) |th| th.join();
+                decoding.clearRetainingCapacity();
+                try aw.submitGroups(all_banks, groups, nm, policy.dec, policy.provenance);
+                all_banks_owned = false;
+                groups_owned = false;
+                return stats;
+            }
+        }
+        try shard.writeGroupsNamed(allocator, io, dir, nm, groups, policy.dec, policy.provenance);
+    } else try shard.writeGroups(allocator, io, dir, ly.prefix, layer, groups, policy.dec, policy.provenance);
     return stats;
 }
 
@@ -1396,4 +1612,84 @@ test "convert: Ahead.step uses batch_gate_up/batch_down across all units, matche
         try t.expectEqual(@as(usize, tiny.experts), st_cap.gate_up_identity);
         try t.expectEqual(@as(usize, tiny.experts), st_cap.down_identity);
     }
+}
+
+test "convert: AsyncWriter matches synchronous shard writes byte-for-byte" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var sync_dir = try tmp.dir.createDirPathOpen(io, "sync", .{});
+    defer sync_dir.close(io);
+    var async_dir = try tmp.dir.createDirPathOpen(io, "async", .{});
+    defer async_dir.close(io);
+
+    // 1. Groups expert shard write: sync vs AsyncWriter.submitGroups (same filename stem for `__pad__.<stem>` parity).
+    const geom: Geometry = .{ .experts = 2, .hidden = 128, .inter = 128 };
+    const ids = [_]u32{ 0, 1 };
+    const cls = Class{ .gate_up = .{ .n = 32 }, .down = .{ .n = 24 }, .ids = &ids };
+    const dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = api.codebook_tables.indexOf("pair1-w16-v1") };
+    const prov = [_][2][]const u8{ .{ "encoder", "test-v1" }, .{ "quantizer", "ldlq" } };
+
+    var sync_banks = try Banks.init(t.allocator, geom, cls);
+    defer sync_banks.deinit(t.allocator);
+    var prng = std.Random.DefaultPrng.init(0x2026_a5c1);
+    for (0..3) |p| {
+        prng.random().bytes(std.mem.sliceAsBytes(sync_banks.trellis[p]));
+        prng.random().bytes(std.mem.sliceAsBytes(sync_banks.suh[p]));
+        prng.random().bytes(std.mem.sliceAsBytes(sync_banks.svh[p]));
+    }
+    const sync_groups = [_]shard.Group{.{
+        .banks = .{ bank(geom, sync_banks, 0, ids.len), bank(geom, sync_banks, 1, ids.len), bank(geom, sync_banks, 2, ids.len) },
+        .rates = .{ cls.gate_up, cls.gate_up, cls.down },
+    }};
+    try shard.writeGroupsNamed(t.allocator, io, sync_dir, .{ .nest = "model.layers.0", .file = "model-layer-00.safetensors", .pair_major = true }, &sync_groups, dec, &prov);
+
+    const async_banks = try t.allocator.alloc(Banks, 1);
+    async_banks[0] = try Banks.init(t.allocator, geom, cls);
+    for (0..3) |p| {
+        @memcpy(async_banks[0].trellis[p], sync_banks.trellis[p]);
+        @memcpy(async_banks[0].suh[p], sync_banks.suh[p]);
+        @memcpy(async_banks[0].svh[p], sync_banks.svh[p]);
+    }
+    const async_groups = try t.allocator.alloc(shard.Group, 1);
+    async_groups[0] = .{
+        .banks = .{ bank(geom, async_banks[0], 0, ids.len), bank(geom, async_banks[0], 1, ids.len), bank(geom, async_banks[0], 2, ids.len) },
+        .rates = .{ cls.gate_up, cls.gate_up, cls.down },
+    };
+
+    var aw = AsyncWriter.init(t.allocator, io, async_dir);
+    defer aw.deinit();
+    try aw.submitGroups(async_banks, async_groups, .{ .nest = "model.layers.0", .file = "model-layer-00.safetensors", .pair_major = true }, dec, &prov);
+
+    // 2. Trunk shard write: submit back-to-back (tests wait() chaining + submitTrunk bit-exactness).
+    var sb_sync = pack.ShardBuilder.init(t.allocator);
+    defer sb_sync.deinit();
+    var sb_async = pack.ShardBuilder.init(t.allocator);
+    defer sb_async.deinit();
+    const payload = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    try sb_sync.add("layers.0.norm.weight", "BF16", &.{8}, &payload);
+    try sb_async.add("layers.0.norm.weight", "BF16", &.{8}, &payload);
+    try sb_sync.flush(io, sync_dir, "model-trunk-00.safetensors", &.{
+        .{ "format", "stq" },
+        .{ "codebook", "spec1" },
+        .{ "codebook_table", "spec1-w15" },
+        .{ "k", "4" },
+        .{ "encoder", "test-v1" },
+    });
+    try aw.submitTrunk(&sb_async, "model-trunk-00.safetensors", "4", "test-v1");
+    try aw.wait();
+
+    const g_sync = try sync_dir.readFileAlloc(io, "model-layer-00.safetensors", t.allocator, .limited(64 << 20));
+    defer t.allocator.free(g_sync);
+    const g_async = try async_dir.readFileAlloc(io, "model-layer-00.safetensors", t.allocator, .limited(64 << 20));
+    defer t.allocator.free(g_async);
+    try t.expectEqualSlices(u8, g_sync, g_async);
+
+    const t_sync = try sync_dir.readFileAlloc(io, "model-trunk-00.safetensors", t.allocator, .limited(1 << 20));
+    defer t.allocator.free(t_sync);
+    const t_async = try async_dir.readFileAlloc(io, "model-trunk-00.safetensors", t.allocator, .limited(1 << 20));
+    defer t.allocator.free(t_async);
+    try t.expectEqualSlices(u8, t_sync, t_async);
 }
