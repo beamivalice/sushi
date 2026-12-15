@@ -6,8 +6,8 @@
 const std = @import("std");
 const pool_mod = @import("pool.zig");
 
-const Vec8 = @Vector(8, f32);
-const Vec8U32 = @Vector(8, u32);
+const Vec4 = @Vector(4, f32);
+const Vec4U32 = @Vector(4, u32);
 
 pub const Quantized = struct {
     weight: []u32,
@@ -37,9 +37,9 @@ pub inline fn bf16FromF32(v: f32) u16 {
     return @truncate(out);
 }
 
-inline fn bf16VecToF32(src: *const [8]u16) Vec8 {
-    const raw: @Vector(8, u16) = src.*;
-    const wide: Vec8U32 = @as(Vec8U32, raw) << @as(@Vector(8, u5), @splat(16));
+inline fn bf16VecToF32(src: *const [4]u16) Vec4 {
+    const raw: @Vector(4, u16) = src.*;
+    const wide: Vec4U32 = @as(Vec4U32, raw) << @as(@Vector(4, u5), @splat(16));
     return @bitCast(wide);
 }
 
@@ -53,13 +53,13 @@ pub inline fn rintF32(x: f32) f32 {
     return (x + magic) - magic;
 }
 
-inline fn rintF32Vec(x: Vec8) Vec8 {
-    const two23: Vec8 = @splat(8388608.0);
-    const sign_mask: Vec8U32 = @splat(0x8000_0000);
-    const abs_mask: Vec8U32 = @splat(0x7FFF_FFFF);
-    const bits: Vec8U32 = @bitCast(x);
-    const abs_x: Vec8 = @bitCast(bits & abs_mask);
-    const magic: Vec8 = @bitCast((bits & sign_mask) | @as(Vec8U32, @bitCast(two23)));
+inline fn rintF32Vec(x: Vec4) Vec4 {
+    const two23: Vec4 = @splat(8388608.0);
+    const sign_mask: Vec4U32 = @splat(0x8000_0000);
+    const abs_mask: Vec4U32 = @splat(0x7FFF_FFFF);
+    const bits: Vec4U32 = @bitCast(x);
+    const abs_x: Vec4 = @bitCast(bits & abs_mask);
+    const magic: Vec4 = @bitCast((bits & sign_mask) | @as(Vec4U32, @bitCast(two23)));
     const rounded = (x + magic) - magic;
     return @select(f32, abs_x < two23, rounded, x);
 }
@@ -171,8 +171,8 @@ fn quantizeGroupsRange(
 ) void {
     const n_bins: f32 = @floatFromInt((@as(u32, 1) << @intCast(bits)) - 1);
     const eps: f32 = 1e-7;
-    const zero_v: Vec8 = @splat(0.0);
-    const bins_v: Vec8 = @splat(n_bins);
+    const zero_v: Vec4 = @splat(0.0);
+    const bins_v: Vec4 = @splat(n_bins);
     const group_out_bytes: usize = group_size * bits / 8;
 
     var vals: [group_size]f32 = undefined;
@@ -180,16 +180,16 @@ fn quantizeGroupsRange(
 
     for (g_start..g_end) |g| {
         const base = g * group_size;
-        var min_v: Vec8 = @splat(std.math.inf(f32));
-        var max_v: Vec8 = @splat(-std.math.inf(f32));
+        var min_v: Vec4 = @splat(std.math.inf(f32));
+        var max_v: Vec4 = @splat(-std.math.inf(f32));
 
         var j: usize = 0;
-        while (j < group_size) : (j += 8) {
-            const v: Vec8 = if (InputT == u16)
-                bf16VecToF32(src[base + j ..][0..8])
+        while (j < group_size) : (j += 4) {
+            const v: Vec4 = if (InputT == u16)
+                bf16VecToF32(src[base + j ..][0..4])
             else
-                src[base + j ..][0..8].*;
-            vals[j..][0..8].* = v;
+                src[base + j ..][0..4].*;
+            vals[j..][0..4].* = v;
             min_v = @min(min_v, v);
             max_v = @max(max_v, v);
         }
@@ -208,15 +208,15 @@ fn quantizeGroupsRange(
             bias = edge;
         }
 
-        const scale_v: Vec8 = @splat(scale);
-        const bias_v: Vec8 = @splat(bias);
+        const scale_v: Vec4 = @splat(scale);
+        const bias_v: Vec4 = @splat(bias);
         j = 0;
-        while (j < group_size) : (j += 8) {
-            const v: Vec8 = vals[j..][0..8].*;
+        while (j < group_size) : (j += 4) {
+            const v: Vec4 = vals[j..][0..4].*;
             // Exact vector division preserves 0-ULP parity with MLX's `(w_el - bias) / scale`.
             const qf = @min(@max(rintF32Vec((v - bias_v) / scale_v), zero_v), bins_v);
-            const qi: @Vector(8, u8) = @intFromFloat(qf);
-            q_buf[j..][0..8].* = qi;
+            const qi: @Vector(4, u32) = @intFromFloat(qf);
+            inline for (0..4) |k| q_buf[j + k] = @truncate(qi[k]);
         }
 
         packGroupBits(bits, &q_buf, out_bytes[g * group_out_bytes ..][0..group_out_bytes]);
@@ -451,15 +451,15 @@ fn dequantizeGroups(
     const n_groups = scales.len;
     var q_buf: [group_size]u8 = undefined;
     for (0..n_groups) |g| {
-        const s_v: Vec8 = @splat(bf16ToF32(scales[g]));
-        const b_v: Vec8 = @splat(bf16ToF32(biases[g]));
+        const s_v: Vec4 = @splat(bf16ToF32(scales[g]));
+        const b_v: Vec4 = @splat(bf16ToF32(biases[g]));
         unpackGroupBits(bits, weight_bytes[g * group_in_bytes ..][0..group_in_bytes], &q_buf);
         const out_g = dst[g * group_size ..][0..group_size];
         var j: usize = 0;
-        while (j < group_size) : (j += 8) {
-            const qv: @Vector(8, u8) = q_buf[j..][0..8].*;
-            const qf: Vec8 = @floatFromInt(qv);
-            out_g[j..][0..8].* = qf * s_v + b_v;
+        while (j < group_size) : (j += 4) {
+            const qv: @Vector(4, u32) = .{ q_buf[j], q_buf[j + 1], q_buf[j + 2], q_buf[j + 3] };
+            const qf: Vec4 = @floatFromInt(qv);
+            out_g[j..][0..4].* = qf * s_v + b_v;
         }
     }
 }
