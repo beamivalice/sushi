@@ -613,33 +613,70 @@ const SeenKeys = struct {
     }
 };
 
+const MAX_SKIP_DEPTH: usize = 64;
+
 fn scanSkip(scanner: *std.json.Scanner, a: std.mem.Allocator) ScanErr!void {
     const tok = try scanNext(scanner, a);
     return scanSkipFromToken(scanner, a, tok);
 }
 
-fn scanSkipFromToken(scanner: *std.json.Scanner, a: std.mem.Allocator, tok: std.json.Token) ScanErr!void {
-    switch (tok) {
-        .object_begin => {
-            var seen: std.StringHashMapUnmanaged(void) = .empty;
-            while (true) {
-                const ktok = try scanNext(scanner, a);
-                if (ktok == .object_end) break;
-                const key = tokenString(ktok) orelse return error.InvalidJson;
-                const gop = try seen.getOrPut(a, key);
-                if (gop.found_existing) return error.InvalidJson;
-                try scanSkip(scanner, a);
+fn scanSkipFromToken(scanner: *std.json.Scanner, a: std.mem.Allocator, first_tok: std.json.Token) ScanErr!void {
+    const Frame = union(enum) {
+        object: std.StringHashMapUnmanaged(void),
+        array: void,
+    };
+    var stack: [MAX_SKIP_DEPTH]Frame = undefined;
+    var depth: usize = 0;
+    defer while (depth > 0) {
+        depth -= 1;
+        switch (stack[depth]) {
+            .object => |*seen| seen.deinit(a),
+            .array => {},
+        }
+    };
+    var tok = first_tok;
+    while (true) {
+        switch (tok) {
+            .object_begin => {
+                if (depth >= MAX_SKIP_DEPTH) return error.InvalidJson;
+                stack[depth] = .{ .object = .empty };
+                depth += 1;
+            },
+            .array_begin => {
+                if (depth >= MAX_SKIP_DEPTH) return error.InvalidJson;
+                stack[depth] = .array;
+                depth += 1;
+            },
+            .allocated_string, .allocated_number => |s| a.free(s),
+            .string, .number, .true, .false, .null => {},
+            else => return error.InvalidJson,
+        }
+        while (depth > 0) {
+            switch (stack[depth - 1]) {
+                .object => |*seen| {
+                    const ktok = try scanNext(scanner, a);
+                    if (ktok == .object_end) {
+                        seen.deinit(a);
+                        depth -= 1;
+                        continue;
+                    }
+                    const key = tokenString(ktok) orelse return error.InvalidJson;
+                    const gop = try seen.getOrPut(a, key);
+                    if (gop.found_existing) return error.InvalidJson;
+                    tok = try scanNext(scanner, a);
+                    break;
+                },
+                .array => {
+                    const etok = try scanNext(scanner, a);
+                    if (etok == .array_end) {
+                        depth -= 1;
+                        continue;
+                    }
+                    tok = etok;
+                    break;
+                },
             }
-        },
-        .array_begin => {
-            while (true) {
-                const etok = try scanNext(scanner, a);
-                if (etok == .array_end) break;
-                try scanSkipFromToken(scanner, a, etok);
-            }
-        },
-        .string, .allocated_string, .number, .allocated_number, .true, .false, .null => {},
-        else => return error.InvalidJson,
+        } else return;
     }
 }
 
@@ -2137,4 +2174,129 @@ test "parseManifestSlice matches DOM parseManifest bit-for-bit across v2..v12, k
         ,
     };
     for (samples) |raw| try expectManifestParity(raw);
+}
+
+test "parseManifestSlice rejects deeply nested unknown values without stack overflow" {
+    const a = std.testing.allocator;
+    const prefix = "{\"v\":2,\"kv_len\":1,\"tokens\":1,\"chunk_tokens\":1,\"has_tools\":false,\"chunk_bytes\":[],\"scheme\":\"off\",\"extra\":";
+
+    // 45,000-deep truncated array (under the 64 KiB meta.json read cap) must return null cleanly.
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        try buf.appendSlice(a, prefix);
+        try buf.appendNTimes(a, '[', 45_000);
+        try std.testing.expect(buf.items.len <= 64 * 1024);
+        try std.testing.expect(parseManifestSlice(a, buf.items) == null);
+    }
+
+    // Well-formed balanced array deeper than MAX_SKIP_DEPTH must also be rejected cleanly.
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        try buf.appendSlice(a, prefix);
+        try buf.appendNTimes(a, '[', MAX_SKIP_DEPTH + 1);
+        try buf.appendNTimes(a, ']', MAX_SKIP_DEPTH + 1);
+        try buf.append(a, '}');
+        try std.testing.expect(parseManifestSlice(a, buf.items) == null);
+    }
+
+    // Well-formed nested object deeper than MAX_SKIP_DEPTH must be rejected cleanly.
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        try buf.appendSlice(a, prefix);
+        for (0..MAX_SKIP_DEPTH + 1) |_| try buf.appendSlice(a, "{\"k\":");
+        try buf.append(a, '1');
+        try buf.appendNTimes(a, '}', MAX_SKIP_DEPTH + 2);
+        try std.testing.expect(parseManifestSlice(a, buf.items) == null);
+    }
+
+    // Exactly MAX_SKIP_DEPTH nested arrays still parses cleanly.
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        try buf.appendSlice(a, prefix);
+        try buf.appendNTimes(a, '[', MAX_SKIP_DEPTH);
+        try buf.appendNTimes(a, ']', MAX_SKIP_DEPTH);
+        try buf.append(a, '}');
+        var m = parseManifestSlice(a, buf.items) orelse return error.TestUnexpectedResult;
+        defer m.deinit();
+        try std.testing.expectEqual(@as(u64, 2), m.version);
+    }
+
+    // Exactly MAX_SKIP_DEPTH nested objects parses cleanly and matches DOM parity.
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        try buf.appendSlice(a, prefix);
+        for (0..MAX_SKIP_DEPTH) |_| try buf.appendSlice(a, "{\"k\":");
+        try buf.append(a, '1');
+        try buf.appendNTimes(a, '}', MAX_SKIP_DEPTH + 1);
+        try expectManifestParity(buf.items);
+        var m = parseManifestSlice(a, buf.items) orelse return error.TestUnexpectedResult;
+        defer m.deinit();
+        try std.testing.expectEqual(@as(u64, 2), m.version);
+    }
+
+    // Deeply nested wrong-typed known field (`chunk_bytes` element) is also rejected without stack overflow.
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        try buf.appendSlice(a, "{\"v\":2,\"kv_len\":1,\"tokens\":1,\"chunk_tokens\":1,\"has_tools\":false,\"scheme\":\"off\",\"chunk_bytes\":[");
+        try buf.appendNTimes(a, '[', 45_000);
+        try std.testing.expect(buf.items.len <= 64 * 1024);
+        try std.testing.expect(parseManifestSlice(a, buf.items) == null);
+    }
+}
+
+test "parseManifestSlice scanSkipFromToken edge cases, DOM parity, OOM safety, and bounded 64 KiB arena" {
+    const a = std.testing.allocator;
+    const base = "\"v\":2,\"kv_len\":1,\"tokens\":1,\"chunk_tokens\":1,\"has_tools\":false,\"chunk_bytes\":[],\"scheme\":\"off\"";
+
+    // Parity cases for skipped containers: empty objects/arrays, sibling/nested duplicate keys, escaped duplicate keys, malformed syntax.
+    const parity_samples = [_][]const u8{
+        "{" ++ base ++ ",\"e1\":{},\"e2\":[],\"e3\":[{},[]],\"e4\":{\"a\":{},\"b\":[]}}",
+        "{" ++ base ++ ",\"e\":{\"a\":{\"a\":1},\"b\":[{\"a\":1},{\"a\":2}]}}",
+        "{" ++ base ++ ",\"e\":{\"a\":{\"b\":1},\"a\":2}}",
+        "{" ++ base ++ ",\"e\":{\"a\":1,\"\\u0061\":2}}",
+        "{" ++ base ++ ",\"e\":[{\"x\":1,\"x\":2}]}",
+        "{" ++ base ++ ",\"e\":{\"a\":[1,2}}}",
+        "{" ++ base ++ ",\"e\":{\"a\":1,}}",
+        "{" ++ base ++ ",\"e\":[1,2,]}",
+        "{" ++ base ++ ",\"e\":{}} trailing",
+    };
+    for (parity_samples) |raw| try expectManifestParity(raw);
+
+    // 64 KiB adversarial inputs with thousands of skipped empty objects, 1-key objects, and escaped strings must not blow up the arena.
+    const payloads = [_][]const u8{ "{}", "[]", "{\"a\":1}", "\"a\\nb\"" };
+    for (payloads) |item| {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        try buf.appendSlice(a, "{" ++ base ++ ",\"extra\":[");
+        var first = true;
+        while (buf.items.len + item.len + 4 <= 64 * 1024) {
+            if (!first) try buf.append(a, ',');
+            first = false;
+            try buf.appendSlice(a, item);
+        }
+        try buf.appendSlice(a, "]}");
+        var m = parseManifestSlice(a, buf.items) orelse return error.TestUnexpectedResult;
+        defer m.deinit();
+        try std.testing.expectEqual(@as(u64, 2), m.version);
+        try std.testing.expect(m.arena.queryCapacity() <= 16 * 1024);
+    }
+
+    // OOM at every allocation point inside parseManifestSlice + nested scanSkipFromToken must unwind with zero leaks.
+    const nested = "{" ++ base ++ ",\"extra\":{\"a\":{\"b\":[1,\"x\\ny\",{\"c\":true,\"d\":null}]},\"z\":{}}}";
+    var fail_idx: usize = 0;
+    while (fail_idx < 128) : (fail_idx += 1) {
+        var fa = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_idx });
+        if (parseManifestSlice(fa.allocator(), nested)) |m_val| {
+            var m = m_val;
+            m.deinit();
+            break;
+        }
+    }
+    try std.testing.expect(fail_idx > 0 and fail_idx < 128);
 }
