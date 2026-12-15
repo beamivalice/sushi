@@ -227,6 +227,8 @@ fn runPair1(run: *report.Run) anyerror!void {
 
         {
             defer metal_search.pair_plan_override = null;
+            metal_search.pair_sphere_override = false;
+            defer metal_search.pair_sphere_override = null;
             const ct = tiles[0 .. check_tiles * metal_search.tile_len];
             metal_search.pair_plan_override = null;
             try metal_search.encodeTiles(alloc, rate, pair1_dec, ct, check_p_ship[0 .. check_tiles * n], check_r_ship[0 .. check_tiles * metal_search.tile_len], pin_pass);
