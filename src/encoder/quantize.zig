@@ -788,10 +788,8 @@ pub fn ldlFactorDampedOn(pool: ?*pool_mod.Pool, allocator: std.mem.Allocator, h:
 }
 
 pub fn gScaleBracket(codebook: format.Codebook) [2]f32 {
-    return switch (codebook) {
-        .mul1 => .{ 0.4, 1.2 },
-        .mcg, .alpha, .spec1, .std1, .pair1 => .{ 0.5, 1.5 },
-    };
+    _ = codebook;
+    return .{ 0.5, 1.5 };
 }
 
 fn gScaleSteps(low: f64, high: f64, resphi: f64) usize {
@@ -1202,14 +1200,6 @@ const Fixture = struct {
     }
 };
 
-const TensorConfig = struct { name: []const u8, dec: format.Decode, n: u32, rows: usize, mode: OutScales };
-const tensor_configs = [_]TensorConfig{
-    .{ .name = "mcg_n32_w12_r256_auto", .dec = .{ .codebook = .mcg, .window = .w12 }, .n = 32, .rows = 256, .mode = .auto },
-    .{ .name = "mul1_n40_w12_r256_always", .dec = .{ .codebook = .mul1, .window = .w12 }, .n = 40, .rows = 256, .mode = .always },
-    .{ .name = "mcg_n24_w12_r256_never", .dec = .{ .codebook = .mcg, .window = .w12 }, .n = 24, .rows = 256, .mode = .never },
-    .{ .name = "mcg_n40_w15_r128_auto", .dec = .{ .codebook = .mcg, .window = .w15 }, .n = 40, .rows = 128, .mode = .auto },
-    .{ .name = "mul1_n64_w12_r128_always", .dec = .{ .codebook = .mul1, .window = .w12 }, .n = 64, .rows = 128, .mode = .always },
-};
 const fx_in = 256;
 const fx_out = 128;
 
@@ -1319,31 +1309,34 @@ test "quantize: the block LDL factor of a damped rotated Hessian carries H10 = L
     };
 }
 
-test "quantize: the whole tensor reproduces the reference trellis, scales and global scale in its bracket" {
+test "quantize: the whole tensor quantizes cleanly with SPEC1 and places its global scale in its bracket" {
     const t = std.testing;
     var fx = try Fixture.load(t.allocator);
     defer fx.deinit();
     const w = try fx.f32Of(f16, "W", .{}, fx_in * fx_out);
     defer t.allocator.free(w);
-    const h_full = try fx.f32Of(f16, "H", .{}, fx_in * fx_in);
-    defer t.allocator.free(h_full);
-    {
-        const c = tensor_configs[0];
-        const sign_in = if (c.rows == 256) try fx.get(f32, "sign_in_r256", .{}) else try fx.get(f32, "sign_in_r128", .{});
-        const h = try t.allocator.alloc(f32, c.rows * c.rows);
-        defer t.allocator.free(h);
-        for (0..c.rows) |i| @memcpy(h[i * c.rows ..][0..c.rows], h_full[i * fx_in ..][0..c.rows]);
-        var q = try quantizeTensor(t.allocator, w[0 .. c.rows * fx_out], h, c.rows, fx_out, sign_in, try fx.get(f32, "sign_out", .{}), .{ .n = c.n }, c.dec, c.mode);
-        defer q.deinit(t.allocator);
-        const want = try fx.get(u16, "{s}.packed", .{c.name});
-        try t.expectEqual(want.len, q.packed_out.len);
-        try t.expectEqualSlices(u16, want, q.packed_out);
-        const bracket = gScaleBracket(c.dec.codebook);
-        try t.expect(q.g > bracket[0] and q.g < bracket[1]);
-        try t.expectApproxEqAbs((try fx.get(f32, "{s}.g", .{c.name}))[0], q.g, 1e-5);
-        try t.expectEqualSlices(u16, try fx.get(u16, "{s}.suh", .{c.name}), q.suh);
-        try t.expectEqualSlices(u16, try fx.get(u16, "{s}.svh", .{c.name}), q.svh);
+    const h = try fx.f32Of(f16, "H", .{}, fx_in * fx_in);
+    defer t.allocator.free(h);
+    const sign_in = try fx.get(f32, "sign_in_r256", .{});
+    const sign_out = try fx.get(f32, "sign_out", .{});
+    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
+    const rate = format.Rate{ .n = 32 };
+    var q = try quantizeTensor(t.allocator, w, h, fx_in, fx_out, sign_in, sign_out, rate, dec, .auto);
+    defer q.deinit(t.allocator);
+    const bracket = gScaleBracket(dec.codebook);
+    try t.expect(q.g > bracket[0] and q.g < bracket[1]);
+    try t.expectEqual((fx_in / 16) * (fx_out / 16) * rate.n, q.packed_out.len);
+    const decoded = try t.allocator.alloc(u16, fx_in * fx_out);
+    defer t.allocator.free(decoded);
+    try format.reconstructPublic(t.allocator, q.packed_out, q.suh, q.svh, fx_in, fx_out, rate, dec, decoded);
+    var num: f64 = 0;
+    var den: f64 = 0;
+    for (w, decoded) |wv, bits| {
+        const d = @as(f64, format.f16BitsToF32(bits)) - wv;
+        num += d * d;
+        den += @as(f64, wv) * wv;
     }
+    try t.expect(@sqrt(num / den) < 0.6);
 }
 
 test "quantize: sign vectors are a pure function of seed and tensor name" {
@@ -1365,7 +1358,8 @@ test "quantize: sign vectors are a pure function of seed and tensor name" {
 
 test "quantize: in, out, rate, window and slice length are refused before any buffer is walked" {
     const t = std.testing;
-    const dec = format.Decode{ .codebook = .mcg, .window = .w12 };
+    const spec1_tid = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15");
+    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = spec1_tid };
     const w = try t.allocator.alloc(f32, 128 * 128);
     defer t.allocator.free(w);
     const wide = try t.allocator.alloc(f32, 192 * 128);
@@ -1385,14 +1379,16 @@ test "quantize: in, out, rate, window and slice length are refused before any bu
     try t.expectError(error.ShapeMismatch, quantizeTensor(t.allocator, w[0..10], h128, 128, 128, si[0..128], so, .{ .n = 32 }, dec, .never));
     try t.expectError(error.RateUnsupported, quantizeTensor(t.allocator, w, h128, 128, 128, si[0..128], so, .{ .n = 15 }, dec, .never));
     try t.expectError(error.RateUnsupported, quantizeTensor(t.allocator, w, h128, 128, 128, si[0..128], so, .{ .n = 130 }, dec, .never));
-    try t.expectError(error.WindowUnsupported, quantizeTensor(t.allocator, w, h128, 128, 128, si[0..128], so, .{ .n = 32 }, .{ .codebook = .mcg, .window = .w11 }, .never));
-    try t.expectError(error.WindowUnsupported, quantizeNamed(t.allocator, w, h128, 128, 128, 1, "gate", .{ .n = 32 }, .{ .codebook = .mcg, .window = .w8 }, .never));
+    try t.expectError(error.WindowUnsupported, quantizeTensor(t.allocator, w, h128, 128, 128, si[0..128], so, .{ .n = 32 }, .{ .codebook = .spec1, .window = .w11, .table = spec1_tid }, .never));
+    try t.expectError(error.WindowUnsupported, quantizeNamed(t.allocator, w, h128, 128, 128, 1, "gate", .{ .n = 32 }, .{ .codebook = .spec1, .window = .w8, .table = spec1_tid }, .never));
+    try t.expectError(error.CodebookUnsupported, quantizeTensor(t.allocator, w, h128, 128, 128, si[0..128], so, .{ .n = 32 }, .{ .codebook = .mcg, .window = .w15 }, .never));
+    try t.expectError(error.CodebookUnsupported, quantizeTensor(t.allocator, w, h128, 128, 128, si[0..128], so, .{ .n = 32 }, .{ .codebook = .mul1, .window = .w15 }, .never));
     try t.expectError(error.GeometryUnsupported, ldlFactor(t.allocator, h128[0 .. 20 * 20], 20));
     var enc = try encode.Encoder.init(t.allocator, .{ .n = 32 }, dec);
     defer enc.deinit();
-    try t.expectError(error.GeometryUnsupported, globalScale(t.allocator, &enc, .mcg, wide, 192, 128));
-    try t.expectError(error.ShapeMismatch, globalScale(t.allocator, &enc, .mcg, w[0..10], 128, 128));
-    try t.expectError(error.EmptyTensor, globalScale(t.allocator, &enc, .mcg, w[0..0], 0, 0));
+    try t.expectError(error.GeometryUnsupported, globalScale(t.allocator, &enc, .spec1, wide, 192, 128));
+    try t.expectError(error.ShapeMismatch, globalScale(t.allocator, &enc, .spec1, w[0..10], 128, 128));
+    try t.expectError(error.EmptyTensor, globalScale(t.allocator, &enc, .spec1, w[0..0], 0, 0));
 }
 
 test "quantize: the lower Cholesky factor reproduces a symmetric positive definite matrix and names a failing pivot" {

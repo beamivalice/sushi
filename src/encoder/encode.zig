@@ -222,10 +222,11 @@ pub const Encoder = struct {
 
     pub fn initPinned(allocator: std.mem.Allocator, rate: format.Rate, dec: format.Decode, pin_pass: u32) Error!Encoder {
         if (dec.codebook == .pair1) return initPair(allocator, rate, dec, pin_pass);
-        const code = Code.of(dec, rate) orelse return error.CodebookUnsupported;
+        if (dec.codebook != .spec1) return error.CodebookUnsupported;
         if (rate.n % 2 != 0 or rate.n < format.Rate.min_n or rate.n > format.Rate.max_n) return error.RateUnsupported;
         if (dec.window.bits() < 12 or dec.window.bits() > 16) return error.WindowUnsupported;
         if (!validPinPass(pin_pass)) return error.PinPassUnsupported;
+        const code = Code.of(dec, rate) orelse return error.CodebookUnsupported;
         const w: u5 = @intCast(dec.window.bits());
         var self: Encoder = undefined;
         self.allocator = allocator;

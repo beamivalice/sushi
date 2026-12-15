@@ -104,7 +104,7 @@ const SearchRung = struct {
 /// sample is sustained work, not one burst.
 fn searchSample(c: SearchRung, _: usize) anyerror!f64 {
     const rate: format.Rate = .{ .n = 40 };
-    const dec: format.Decode = .{ .codebook = .mcg, .window = .w15 };
+    const dec: format.Decode = .{ .codebook = .spec1, .window = .w15, .table = codebook_tables.indexOf("spec1-w15") };
     const t0 = stages.nowNs();
     for (0..c.steps) |_| try metal_search.encodeTiles(std.heap.page_allocator, rate, dec, c.tiles, c.packed_out, c.recon, @import("encode.zig").full_pin_pass);
     const dt = stages.nowNs() - t0;
@@ -123,7 +123,7 @@ fn runSearch(run: *report.Run) anyerror!void {
     const recon = try alloc.alloc(f32, SEARCH_TILES * metal_search.tile_len);
     defer alloc.free(recon);
     const c: SearchRung = .{ .tiles = tiles, .packed_out = packed_out, .recon = recon, .steps = run.steps(50) };
-    try run.interleave("K2.5 mcg w15, 4096 tiles", c, searchSample);
+    try run.interleave("K2.5 spec1 w15, 4096 tiles", c, searchSample);
 }
 
 const PAIR1_DEFAULT_TILES: usize = 1024;

@@ -148,13 +148,6 @@ fn planFor(rate: format.Rate, dec: format.Decode, max_threads: u32) Error!Plan {
 
 fn appendDecodeExpr(out: *std.ArrayList(u8), allocator: std.mem.Allocator, code: encode.Code, cw_in: []const u8, dst: []const u8) !void {
     switch (code) {
-        .mcg => try out.print(allocator,
-            \\                uint dq_cw = {s} * 0xCBAC1FEDu;
-            \\                uint dq_r = (dq_cw & 0x8FFF8FFFu) ^ 0x3B603B60u;
-            \\                half2 dq_h2 = as_type<half2>(dq_r);
-            \\                float {s} = float(dq_h2.x + dq_h2.y);
-            \\
-        , .{ cw_in, dst }),
         // One half sum rounding, then the power-of-two rescale, exactly as `format.decodeHashMask`.
         .hash_mask => |hm| try out.print(allocator,
             \\                uint dq_r = ({s} * 0x{X}u) & 0x{X}u;
@@ -162,18 +155,6 @@ fn appendDecodeExpr(out: *std.ArrayList(u8), allocator: std.mem.Allocator, code:
             \\                float {s} = float(dq_h2.x + dq_h2.y) * {d}.0f;
             \\
         , .{ cw_in, hm.mult, hm.mask, dst, hm.scale }),
-        .mul1 => try out.print(allocator,
-            \\                uint dq_cw = {s} * 0x83DCD12Du;
-            \\                uint dq_sum = 0x6400u;
-            \\                for (uint dq_lane = 0u; dq_lane < 4u; dq_lane++) {{
-            \\                    dq_sum += (dq_cw >> (8u * dq_lane)) & 0xFFu;
-            \\                }}
-            \\                half dq_h = as_type<half>(ushort(dq_sum & 0xFFFFu));
-            \\                half dq_k_inv = as_type<half>(ushort(0x1EEEu));
-            \\                half dq_k_bias = as_type<half>(ushort(0xC931u));
-            \\                float {s} = float(fma(dq_h, dq_k_inv, dq_k_bias));
-            \\
-        , .{ cw_in, dst }),
     }
 }
 
@@ -738,7 +719,6 @@ fn getKernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, rate: format.Rat
     var code_buf: [48]u8 = undefined;
     const code_tag = switch (code) {
         .hash_mask => |hm| std.fmt.bufPrint(&code_buf, "{s}_{x}_{x}_{d}", .{ @tagName(dec.codebook), hm.mult, hm.mask, hm.scale }) catch unreachable,
-        else => @tagName(dec.codebook),
     };
     var pin_buf: [16]u8 = undefined;
     const pin_tag = if (pin_pass == encode.full_pin_pass) "" else std.fmt.bufPrint(&pin_buf, "_pin{d}", .{pin_pass}) catch unreachable;
@@ -821,7 +801,6 @@ fn decodeTable(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, code: encode.C
     var name_buf: [128]u8 = undefined;
     const pipe_key = switch (code) {
         .hash_mask => |hm| std.fmt.bufPrint(&name_buf, "exl3_decode_table_{s}_{x}_{x}_{d}", .{ @tagName(code), hm.mult, hm.mask, hm.scale }) catch unreachable,
-        else => std.fmt.bufPrint(&name_buf, "exl3_decode_table_{s}", .{@tagName(code)}) catch unreachable,
     };
     const pipe = try ctx.getOrCompile(pipe_key, full_src, "exl3_decode_table", true);
 
@@ -1814,10 +1793,7 @@ pub const Search = struct {
         cap_in: u32,
         ring_slot: ?*RingSlot,
     ) Error!Search {
-        const hm = switch (encode.Code.of(dec, rate) orelse return error.CodebookUnsupported) {
-            .hash_mask => |v| v,
-            else => return error.CodebookUnsupported,
-        };
+        const hm = (encode.Code.of(dec, rate) orelse return error.CodebookUnsupported).hash_mask;
         const ctx = try metal_ctx.default();
         const pull_threads = spec1_kernel.pullThreads(rate, dec.window);
         const pipe = try getSpec1PullWavaKernel(allocator, ctx, rate, dec.window, hm, warm_steps);
@@ -2032,10 +2008,7 @@ pub const Search = struct {
         cap_in: u32,
         ring_slot: ?*RingSlot,
     ) Error!Search {
-        const hm = switch (encode.Code.of(dec, rate) orelse return error.CodebookUnsupported) {
-            .hash_mask => |v| v,
-            else => return error.CodebookUnsupported,
-        };
+        const hm = (encode.Code.of(dec, rate) orelse return error.CodebookUnsupported).hash_mask;
         const ctx = try metal_ctx.default();
         var plan = spec1_kernel.planFor(rate, dec.window, cap_in);
         if (!spec1_kernel.isValidPlan(rate, dec.window, plan)) return error.GeometryUnsupported;
@@ -2942,10 +2915,7 @@ pub fn globalScaleBatch(
                 return;
             }
             if (d.codebook == .spec1 and spec1UseFastScale(r, d, pp)) {
-                const hm = switch (encode.Code.of(d, r) orelse return error.CodebookUnsupported) {
-                    .hash_mask => |v| v,
-                    else => return error.CodebookUnsupported,
-                };
+                const hm = (encode.Code.of(d, r) orelse return error.CodebookUnsupported).hash_mask;
                 const mctx = try metal_ctx.default();
                 var use_pull = spec1UsePull(r, d);
                 var plan = spec1_kernel.planFor(r, d.window, device_threads);
@@ -4169,15 +4139,24 @@ pub fn quantizeNamed(
 
 test "metal_search: invalid rate, window or slice length is refused by name" {
     const t = std.testing;
+    const spec1_w15: format.Decode = .{ .codebook = .spec1, .window = .w15, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
     var tile: [tile_len]f32 = @splat(0);
     var out: [32]u16 = undefined;
-    try t.expectError(error.RateUnsupported, encodeTiles(t.allocator, .{ .n = 22 }, .mcg, &tile, out[0..22], null, encode.full_pin_pass));
-    try t.expectError(error.RateUnsupported, encodeTiles(t.allocator, .{ .n = 33 }, .mcg, &tile, &out, null, encode.full_pin_pass));
-    try t.expectError(error.RateUnsupported, encodeTiles(t.allocator, .{ .n = 130 }, .mcg, &tile, &out, null, encode.full_pin_pass));
-    try t.expectError(error.WindowUnsupported, encodeTiles(t.allocator, .{ .n = 32 }, .{ .codebook = .mcg, .window = .w11 }, &tile, &out, null, encode.full_pin_pass));
-    try t.expectError(error.EmptyTensor, encodeTiles(t.allocator, .{ .n = 32 }, .mcg, tile[0..0], out[0..0], null, encode.full_pin_pass));
-    try t.expectError(error.ShapeMismatch, encodeTiles(t.allocator, .{ .n = 32 }, .mcg, tile[0..100], &out, null, encode.full_pin_pass));
-    try t.expectError(error.ShapeMismatch, encodeTiles(t.allocator, .{ .n = 32 }, .mcg, &tile, out[0..16], null, encode.full_pin_pass));
+    try t.expectError(error.RateUnsupported, encodeTiles(t.allocator, .{ .n = 22 }, spec1_w15, &tile, out[0..22], null, encode.full_pin_pass));
+    try t.expectError(error.RateUnsupported, encodeTiles(t.allocator, .{ .n = 33 }, spec1_w15, &tile, &out, null, encode.full_pin_pass));
+    try t.expectError(error.RateUnsupported, encodeTiles(t.allocator, .{ .n = 130 }, spec1_w15, &tile, &out, null, encode.full_pin_pass));
+    try t.expectError(error.WindowUnsupported, encodeTiles(t.allocator, .{ .n = 32 }, .{ .codebook = .spec1, .window = .w11, .table = spec1_w15.table }, &tile, &out, null, encode.full_pin_pass));
+    try t.expectError(error.EmptyTensor, encodeTiles(t.allocator, .{ .n = 32 }, spec1_w15, tile[0..0], out[0..0], null, encode.full_pin_pass));
+    try t.expectError(error.ShapeMismatch, encodeTiles(t.allocator, .{ .n = 32 }, spec1_w15, tile[0..100], &out, null, encode.full_pin_pass));
+    try t.expectError(error.ShapeMismatch, encodeTiles(t.allocator, .{ .n = 32 }, spec1_w15, &tile, out[0..16], null, encode.full_pin_pass));
+    for ([_]format.Decode{
+        .{ .codebook = .mcg, .window = .w15 },
+        .{ .codebook = .mul1, .window = .w15 },
+        .{ .codebook = .std1, .window = .w15, .table = @import("sushi_exl3").codebook_tables.indexOf("std1") },
+        .{ .codebook = .alpha, .window = .w15 },
+    }) |retired| {
+        try t.expectError(error.CodebookUnsupported, encodeTiles(t.allocator, .{ .n = 32 }, retired, &tile, &out, null, encode.full_pin_pass));
+    }
 }
 
 test "metal_search: every admitted rate and window matches the CPU search code for code" {
@@ -4191,28 +4170,24 @@ test "metal_search: every admitted rate and window matches the CPU search code f
     @memset(tiles[tile_len * 2 .. tile_len * 3], 0);
     for (tile_len * 3..tile_len * 4) |i| tiles[i] = r.floatNorm(f32) * (if (i % 7 == 0) @as(f32, 3.0) else @as(f32, 0.5));
 
-    const std1 = @import("sushi_exl3").codebook_tables.indexOf("std1");
     const spec1 = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15");
+    const spec1_16 = @import("sushi_exl3").codebook_tables.indexOf("spec1-w16");
     const Case = struct { dec: format.Decode, n: u32 };
     const cases = [_]Case{
-        // All 5 codebooks and all 5 windows: pairs (w15, n=24), 256-thread (w13/w14), global_costs (w16), and n=128.
-        .{ .dec = .{ .codebook = .mcg, .window = .w12 }, .n = 24 },
-        .{ .dec = .{ .codebook = .mcg, .window = .w12 }, .n = 32 },
-        .{ .dec = .{ .codebook = .mcg, .window = .w12 }, .n = 48 },
-        .{ .dec = .{ .codebook = .mcg, .window = .w12 }, .n = 128 },
-        .{ .dec = .{ .codebook = .mcg, .window = .w13 }, .n = 40 },
-        .{ .dec = .{ .codebook = .mcg, .window = .w14 }, .n = 48 },
-        .{ .dec = .{ .codebook = .mcg, .window = .w15 }, .n = 24 },
-        .{ .dec = .{ .codebook = .mcg, .window = .w16 }, .n = 40 },
-        .{ .dec = .{ .codebook = .mcg, .window = .w16 }, .n = 64 },
-        .{ .dec = .{ .codebook = .mul1, .window = .w12 }, .n = 32 },
-        .{ .dec = .{ .codebook = .mul1, .window = .w15 }, .n = 64 },
-        .{ .dec = .{ .codebook = .alpha, .window = .w15 }, .n = 24 },
-        .{ .dec = .{ .codebook = .alpha, .window = .w12 }, .n = 48 },
-        .{ .dec = .{ .codebook = .std1, .window = .w15, .table = std1 }, .n = 32 },
+        // All 5 windows across SPEC1: pairs (w15, n=24), 256-thread (w13/w14), global_costs (w16), and n=128.
+        .{ .dec = .{ .codebook = .spec1, .window = .w12, .table = spec1 }, .n = 24 },
+        .{ .dec = .{ .codebook = .spec1, .window = .w12, .table = spec1 }, .n = 32 },
+        .{ .dec = .{ .codebook = .spec1, .window = .w12, .table = spec1 }, .n = 48 },
+        .{ .dec = .{ .codebook = .spec1, .window = .w12, .table = spec1 }, .n = 128 },
+        .{ .dec = .{ .codebook = .spec1, .window = .w13, .table = spec1 }, .n = 40 },
+        .{ .dec = .{ .codebook = .spec1, .window = .w14, .table = spec1 }, .n = 48 },
+        .{ .dec = .{ .codebook = .spec1, .window = .w15, .table = spec1 }, .n = 24 },
         .{ .dec = .{ .codebook = .spec1, .window = .w15, .table = spec1 }, .n = 32 },
-        .{ .dec = .{ .codebook = .alpha, .window = .w15 }, .n = 80 },
-        .{ .dec = .{ .codebook = .std1, .window = .w12, .table = std1 }, .n = 96 },
+        .{ .dec = .{ .codebook = .spec1, .window = .w15, .table = spec1 }, .n = 64 },
+        .{ .dec = .{ .codebook = .spec1, .window = .w15, .table = spec1 }, .n = 80 },
+        .{ .dec = .{ .codebook = .spec1, .window = .w16, .table = spec1_16 }, .n = 40 },
+        .{ .dec = .{ .codebook = .spec1, .window = .w16, .table = spec1_16 }, .n = 64 },
+        .{ .dec = .{ .codebook = .spec1, .window = .w16, .table = spec1_16 }, .n = 96 },
     };
     const Job = struct { ci: usize, ti: usize };
     var jobs: [cases.len * n_tiles]Job = undefined;
@@ -4338,7 +4313,7 @@ test "metal_search: every admitted rate and window matches the CPU search code f
 
 test "metal_search: the 1024-thread single-cost plan needs 1024 threads and a lower pipeline limit plans another" {
     const t = std.testing;
-    const dec = format.Decode{ .codebook = .mcg, .window = .w15 };
+    const dec = format.Decode{ .codebook = .spec1, .window = .w15, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
     // K2 runs the single-cost plan and K1.5 its paired steps; both need all 1024 threads.
     for ([_]u32{ 32, 24 }) |n| {
         const rate = format.Rate{ .n = n };
@@ -4367,12 +4342,12 @@ test "metal_search: a pipeline limit below the launch size searches the same cod
     const spec1 = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15");
     const Case = struct { n: u32, dec: format.Decode, pin_pass: u32 = encode.full_pin_pass };
     const cases = [_]Case{
-        .{ .n = 32, .dec = .{ .codebook = .mcg, .window = .w15 } },
-        .{ .n = 40, .dec = .{ .codebook = .mul1, .window = .w15 } },
-        .{ .n = 32, .dec = .{ .codebook = .mcg, .window = .w12 } },
-        .{ .n = 24, .dec = .{ .codebook = .mcg, .window = .w15 }, .pin_pass = encode.default_pin_pass },
+        .{ .n = 32, .dec = .{ .codebook = .spec1, .window = .w15, .table = spec1 } },
+        .{ .n = 40, .dec = .{ .codebook = .spec1, .window = .w15, .table = spec1 } },
+        .{ .n = 32, .dec = .{ .codebook = .spec1, .window = .w12, .table = spec1 } },
+        .{ .n = 24, .dec = .{ .codebook = .spec1, .window = .w15, .table = spec1 }, .pin_pass = encode.default_pin_pass },
         .{ .n = 32, .dec = .{ .codebook = .spec1, .window = .w15, .table = spec1 }, .pin_pass = encode.default_pin_pass },
-        .{ .n = 128, .dec = .{ .codebook = .mcg, .window = .w15 } },
+        .{ .n = 128, .dec = .{ .codebook = .spec1, .window = .w15, .table = spec1 } },
     };
     const caps = [_]u32{ 2048, 832, 384, 128 };
     const want_packed = try t.allocator.alloc([n_tiles][128]u16, cases.len);
@@ -4494,13 +4469,14 @@ test "metal_search: full tensor LDLQ and global scale match the CPU quantizer co
     defer t.allocator.free(h_full);
     for (h_full, h_raw) |*o, v| o.* = @floatCast(v);
 
-    const Config = struct { name: []const u8, dec: format.Decode, n: u32, rows: usize, mode: quantize.OutScales };
+    const spec1_tid = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15");
+    const Config = struct { dec: format.Decode, n: u32, rows: usize, mode: quantize.OutScales };
     const configs = [_]Config{
-        .{ .name = "mcg_n32_w12_r256_auto", .dec = .{ .codebook = .mcg, .window = .w12 }, .n = 32, .rows = 256, .mode = .auto },
-        .{ .name = "mul1_n40_w12_r256_always", .dec = .{ .codebook = .mul1, .window = .w12 }, .n = 40, .rows = 256, .mode = .always },
-        .{ .name = "mcg_n24_w12_r256_never", .dec = .{ .codebook = .mcg, .window = .w12 }, .n = 24, .rows = 256, .mode = .never },
-        .{ .name = "mcg_n40_w15_r128_auto", .dec = .{ .codebook = .mcg, .window = .w15 }, .n = 40, .rows = 128, .mode = .auto },
-        .{ .name = "mul1_n64_w12_r128_always", .dec = .{ .codebook = .mul1, .window = .w12 }, .n = 64, .rows = 128, .mode = .always },
+        .{ .dec = .{ .codebook = .spec1, .window = .w12, .table = spec1_tid }, .n = 32, .rows = 256, .mode = .auto },
+        .{ .dec = .{ .codebook = .spec1, .window = .w12, .table = spec1_tid }, .n = 40, .rows = 256, .mode = .always },
+        .{ .dec = .{ .codebook = .spec1, .window = .w12, .table = spec1_tid }, .n = 24, .rows = 256, .mode = .never },
+        .{ .dec = .{ .codebook = .spec1, .window = .w15, .table = spec1_tid }, .n = 40, .rows = 128, .mode = .auto },
+        .{ .dec = .{ .codebook = .spec1, .window = .w12, .table = spec1_tid }, .n = 64, .rows = 128, .mode = .always },
     };
     const sign_out = st.slice(f32, file.tensors.get("sign_out").?);
     for (configs) |c| {
@@ -4510,16 +4486,13 @@ test "metal_search: full tensor LDLQ and global scale match the CPU quantizer co
         for (0..c.rows) |i| @memcpy(h[i * c.rows ..][0..c.rows], h_full[i * fx_in ..][0..c.rows]);
         var q = try quantizeTensor(t.allocator, w[0 .. c.rows * fx_out], h, c.rows, fx_out, sign_in, sign_out, .{ .n = c.n }, c.dec, c.mode, null);
         defer q.deinit(t.allocator);
+        var want = try quantize.quantizeTensor(t.allocator, w[0 .. c.rows * fx_out], h, c.rows, fx_out, sign_in, sign_out, .{ .n = c.n }, c.dec, c.mode);
+        defer want.deinit(t.allocator);
 
-        var key: [96]u8 = undefined;
-        const want_packed = st.slice(u16, file.tensors.get(try std.fmt.bufPrint(&key, "{s}.packed", .{c.name})).?);
-        const want_suh = st.slice(u16, file.tensors.get(try std.fmt.bufPrint(&key, "{s}.suh", .{c.name})).?);
-        const want_svh = st.slice(u16, file.tensors.get(try std.fmt.bufPrint(&key, "{s}.svh", .{c.name})).?);
-        const want_g = st.slice(f32, file.tensors.get(try std.fmt.bufPrint(&key, "{s}.g", .{c.name})).?)[0];
-        try t.expectEqualSlices(u16, want_packed, q.packed_out);
-        try t.expectEqualSlices(u16, want_suh, q.suh);
-        try t.expectEqualSlices(u16, want_svh, q.svh);
-        try t.expectApproxEqAbs(want_g, q.g, 1e-5);
+        try t.expectEqualSlices(u16, want.packed_out, q.packed_out);
+        try t.expectEqualSlices(u16, want.suh, q.suh);
+        try t.expectEqualSlices(u16, want.svh, q.svh);
+        try t.expectApproxEqAbs(want.g, q.g, 1e-5);
     }
 }
 
@@ -4564,7 +4537,7 @@ test "metal_search: a Flash-Next sized tensor quantizes near its source at K1.5 
     defer alloc.free(h);
     @memset(h, 0);
     for (0..in) |i| h[i * in + i] = 1;
-    const dec = format.Decode{ .codebook = .mcg, .window = .w12 };
+    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
     const both = try quantize.signs(alloc, 7, "language_model.model.layers.0.mlp.switch_mlp.gate_proj.e0", in + out);
     defer alloc.free(both);
     const jobs = [_]TensorJob{.{ .w = w, .h = h, .sign_in = both[0..in], .sign_out = both[in..] }};
@@ -4628,7 +4601,7 @@ test "metal_search: a batch of tensors quantizes to the same bytes as one tensor
     };
 
     const rate = format.Rate{ .n = 32 };
-    const dec = format.Decode{ .codebook = .mcg, .window = .w12 };
+    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
     var got: [batch]quantize.Quantized = undefined;
     try quantizeBatch(t.allocator, &jobs, in, out, rate, dec, .auto, null, &got);
     defer for (&got) |*q| q.deinit(t.allocator);
@@ -4908,7 +4881,7 @@ test "metal_search: parallel CPU reference helper matches quantize.quantizeNamed
     @memset(h, 0);
     for (0..in) |i| h[i * in + i] = 1.0 + 0.01 * @as(f32, @floatFromInt(i % 7));
     const rate = format.Rate{ .n = 32 };
-    const dec = format.Decode{ .codebook = .mcg, .window = .w12 };
+    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = comptime @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
     const SerialJob = struct {
         alloc: std.mem.Allocator,
         w: []const f32,
@@ -4945,7 +4918,7 @@ test "metal_search: parallel CPU reference helper matches quantize.quantizeNamed
     try t.expectEqual(serial.g, parallel.g);
 }
 
-test "metal_search: a tensor of several 128-row chunks quantizes to the CPU quantizer's bytes at MCG and GPU PAIR1 matches fixtures" {
+test "metal_search: a tensor of several 128-row chunks quantizes to the CPU quantizer's bytes at SPEC1 and GPU PAIR1 matches fixtures" {
     try metal_ctx.requireGpu();
     const t = std.testing;
     const in = 512;
@@ -4965,9 +4938,9 @@ test "metal_search: a tensor of several 128-row chunks quantizes to the CPU quan
         for (0..24) |m| acc += x[i * 24 + m] * x[j * 24 + m];
         h[i * in + j] = acc;
     };
-    const rate_mcg = format.Rate{ .n = 32 };
-    const dec_mcg = format.Decode{ .codebook = .mcg, .window = .w12 };
-    // Run the pure-CPU reference quantization concurrently while the main thread runs GPU MCG and PAIR1 checks.
+    const rate_spec1 = format.Rate{ .n = 32 };
+    const dec_spec1 = format.Decode{ .codebook = .spec1, .window = .w12, .table = comptime @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
+    // Run the pure-CPU reference quantization concurrently while the main thread runs GPU SPEC1 and PAIR1 checks.
     const RefJob = struct {
         alloc: std.mem.Allocator,
         w: []const f32,
@@ -4976,7 +4949,7 @@ test "metal_search: a tensor of several 128-row chunks quantizes to the CPU quan
         err: ?anyerror = null,
 
         fn run(self: *@This()) void {
-            self.result = cpuQuantizeNamedParallel(self.alloc, self.w, self.h, in, out, 5, "chunks", rate_mcg, dec_mcg, .auto) catch |e| {
+            self.result = cpuQuantizeNamedParallel(self.alloc, self.w, self.h, in, out, 5, "chunks", rate_spec1, dec_spec1, .auto) catch |e| {
                 self.err = e;
                 return;
             };
@@ -4988,8 +4961,8 @@ test "metal_search: a tensor of several 128-row chunks quantizes to the CPU quan
         if (ref_thread) |th| th.join();
         if (ref_job.result) |*q| q.deinit(t.allocator);
     }
-    var got_mcg = try quantizeNamed(t.allocator, w, h, in, out, 5, "chunks", rate_mcg, dec_mcg, .auto, null);
-    defer got_mcg.deinit(t.allocator);
+    var got_spec1 = try quantizeNamed(t.allocator, w, h, in, out, 5, "chunks", rate_spec1, dec_spec1, .auto, null);
+    defer got_spec1.deinit(t.allocator);
 
     const pair1: format.Decode = .{ .codebook = .pair1, .window = .w16, .table = @import("sushi_exl3").codebook_tables.indexOf("pair1-w16-v1") };
     const n_tiles = pair_search.fixture_tiles;
@@ -5038,10 +5011,10 @@ test "metal_search: a tensor of several 128-row chunks quantizes to the CPU quan
         ref_job.run();
     }
     if (ref_job.err) |e| return e;
-    const want_mcg = ref_job.result.?;
-    try t.expectEqualSlices(u16, want_mcg.packed_out, got_mcg.packed_out);
-    try t.expectEqualSlices(u16, want_mcg.suh, got_mcg.suh);
-    try t.expectEqualSlices(u16, want_mcg.svh, got_mcg.svh);
+    const want_spec1 = ref_job.result.?;
+    try t.expectEqualSlices(u16, want_spec1.packed_out, got_spec1.packed_out);
+    try t.expectEqualSlices(u16, want_spec1.suh, got_spec1.suh);
+    try t.expectEqualSlices(u16, want_spec1.svh, got_spec1.svh);
 }
 
 /// tr((W - What)^T H (W - What)) / tr(W^T H W): the error LDLQ minimizes, in the public basis.
@@ -5081,7 +5054,7 @@ test "metal_search: a float32 GPU factor quantizes as well as the float64 factor
     defer t.allocator.free(both);
     const jobs = [_]TensorJob{.{ .w = w, .h = h, .sign_in = both[0..in], .sign_out = both[in..] }};
     const rate = format.Rate{ .n = 32 };
-    const dec = format.Decode{ .codebook = .mcg, .window = .w12 };
+    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
 
     var want: [1]quantize.Quantized = undefined;
     try quantizeBatch(t.allocator, &jobs, in, out, rate, dec, .auto, null, &want);
@@ -5129,10 +5102,11 @@ test "metal_search: a shortened pin pass picks the reference search's codes, cod
 
 test "metal_search: a pin pass outside the admitted set is refused by name" {
     const t = std.testing;
+    const spec1_w15: format.Decode = .{ .codebook = .spec1, .window = .w15, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
     var tile: [tile_len]f32 = @splat(0);
     var out: [32]u16 = undefined;
     for ([_]u32{ 0, 8, 24, 144 }) |a| {
-        try t.expectError(error.PinPassUnsupported, encodeTiles(t.allocator, .{ .n = 32 }, .mcg, &tile, &out, null, a));
+        try t.expectError(error.PinPassUnsupported, encodeTiles(t.allocator, .{ .n = 32 }, spec1_w15, &tile, &out, null, a));
     }
 }
 
@@ -5154,7 +5128,7 @@ test "metal_search: a shortened pin pass reaches the global scale and the LDLQ s
     defer t.allocator.free(both);
     const jobs = [_]TensorJob{.{ .w = w, .h = h, .sign_in = both[0..in], .sign_out = both[in..] }};
     const rate = format.Rate{ .n = 32 };
-    const dec = format.Decode{ .codebook = .mcg, .window = .w12 };
+    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
 
     var results: [2]quantize.Quantized = undefined;
     for ([_]u32{ encode.full_pin_pass, 32 }, &results) |a, *r| {
@@ -5208,14 +5182,16 @@ test "metal_search: parallel argmin and backward decode match CPU oracle on tied
     @memset(tiles[tile_len * 2 .. tile_len * 3], 1000.0);
     for (tile_len * 3..tile_len * 4) |i| tiles[i] = if (i % 2 == 0) 500.0 else -500.0;
 
+    const spec1_w15 = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15");
+    const spec1_w16 = @import("sushi_exl3").codebook_tables.indexOf("spec1-w16");
     const Case = struct { dec: format.Decode, n: u32 };
     const cases = [_]Case{
         // single_costs 1024t (alias_costs), pairs 1024t, plain 256t (alias_costs), plain 16t (<1 simdgroup, sh_scratch), global_costs 256t (sh_scratch).
-        .{ .dec = .{ .codebook = .mcg, .window = .w15 }, .n = 40 },
-        .{ .dec = .{ .codebook = .mcg, .window = .w15 }, .n = 24 },
-        .{ .dec = .{ .codebook = .mcg, .window = .w15 }, .n = 48 },
-        .{ .dec = .{ .codebook = .mcg, .window = .w12 }, .n = 128 },
-        .{ .dec = .{ .codebook = .mcg, .window = .w16 }, .n = 24 },
+        .{ .dec = .{ .codebook = .spec1, .window = .w15, .table = spec1_w15 }, .n = 40 },
+        .{ .dec = .{ .codebook = .spec1, .window = .w15, .table = spec1_w15 }, .n = 24 },
+        .{ .dec = .{ .codebook = .spec1, .window = .w15, .table = spec1_w15 }, .n = 48 },
+        .{ .dec = .{ .codebook = .spec1, .window = .w12, .table = spec1_w15 }, .n = 128 },
+        .{ .dec = .{ .codebook = .spec1, .window = .w16, .table = spec1_w16 }, .n = 24 },
     };
     for (cases) |c| {
         const rate = format.Rate{ .n = c.n };
@@ -5809,7 +5785,7 @@ test "metal_search: factor_owner dedup shares Cholesky factors cleanly on exact 
     for (0..in) |i| h[i * in + i] = 1.0 + @as(f32, @floatFromInt(i % 5)) * 0.25;
 
     const rate = format.Rate{ .n = 32 };
-    const dec = format.Decode{ .codebook = .mcg, .window = .w12 };
+    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
 
     // 1. Default mode: identical (h.ptr, w, sign_in) deduplicates factor_owner[1] == 0.
     {

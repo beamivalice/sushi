@@ -11,6 +11,7 @@
 
 set -u
 cd "$(dirname "$0")/.." || exit 1
+. "$(dirname "$0")/private_cache.sh"
 ZIG="${ZIG:-$PWD/.zig-toolchain/zig}"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT

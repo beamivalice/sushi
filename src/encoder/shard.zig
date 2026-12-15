@@ -42,6 +42,17 @@ pub fn writeLayer(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, pre
     const one = [_]Group{.{ .banks = .{ banks.gate, banks.up, banks.down }, .rates = @splat(banks.rate) }};
     try writeShard(allocator, io, dir, prefix, layer, &one, false, banks.dec, banks.provenance);
     var k_buf: [16]u8 = undefined;
+    if (banks.dec.table) |tid| {
+        const tb = &api.codebook_tables.tables[tid];
+        return std.fmt.bufPrint(quant_buf, "{{\"format\":\"{s}\",\"k\":{s},\"codebook\":\"{s}\",\"window\":{d},\"codebook_table\":\"{s}\",\"codebook_digest\":\"{s}\"}}", .{
+            formatName(banks.dec.codebook),
+            banks.rate.kText(&k_buf),
+            @tagName(banks.dec.codebook),
+            banks.dec.window.bits(),
+            tb.name,
+            tb.digest,
+        });
+    }
     return std.fmt.bufPrint(quant_buf, "{{\"format\":\"{s}\",\"k\":{s},\"codebook\":\"{s}\",\"window\":{d}}}", .{ formatName(banks.dec.codebook), banks.rate.kText(&k_buf), @tagName(banks.dec.codebook), banks.dec.window.bits() });
 }
 

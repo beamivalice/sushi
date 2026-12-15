@@ -71,7 +71,7 @@ pub fn printGuestManifest(allocator: std.mem.Allocator, io: std.Io, app_version:
 }
 
 /// Crisp one-line redirect printed when someone runs the removed `sushi convert` command.
-pub const convert_moved_msg = "sushi convert has moved to the standalone `bento` binary — run `bento --help` (e.g. `bento exl3 ...` or `bento stq ...`)";
+pub const convert_moved_msg = "sushi convert has moved to the standalone `bento` binary — run `bento --help` (e.g. `bento pack ...` or `bento quant ...`)";
 
 /// True when the leading subcommand `cmd` never touches MLX/Metal in the `sushi` process
 /// (including removed `convert`, which exits immediately with a pointer to `bento`).

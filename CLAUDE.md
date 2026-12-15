@@ -31,7 +31,7 @@ that architecture as its prefix (`qwen4-`, `mimo2-`, `glm5-`, `dsv41-`, `hy4-`, 
 | [docs/source-map.md](docs/source-map.md) | which `src/` file holds what, and the doc for each |
 | [docs/usage.md](docs/usage.md) | install, `sushibar`, `pull`/`list`, WebUI downloads, per-Mac launches, flags, coding agents |
 | [docs/usage-streaming.md](docs/usage-streaming.md) | pack choice, GPU/user-wire `sysctl` limits, `--memory-budget-gb`, streaming benchmarks |
-| [docs/usage-stq.md](docs/usage-stq.md) | `sushi convert stq` quick usage, codebooks, `pair_major` layout, `--hessians`, flags |
+| [docs/usage-stq.md](docs/usage-stq.md) | `bento quant\|dequant\|verify` quick usage, codebooks, `pair_major` layout, `--hessians`, flags |
 | [docs/engine-arch-seam.md](docs/engine-arch-seam.md) | the arch seam: registry, `arch.zig`, `-Darchs`, adding and dropping an arch, the drop test |
 | [docs/qwen4-arch.md](docs/qwen4-arch.md) | Flash-Next trunk, hyper-connections, n-gram PLE, oracle and ties, packs |
 | [docs/qwen4-perf.md](docs/qwen4-perf.md) | Flash-Next tok/s: decode/MTP ladders, GDN/QSA/HC kernel A/Bs, M1/M2 Max |
@@ -56,7 +56,7 @@ that architecture as its prefix (`qwen4-`, `mimo2-`, `glm5-`, `dsv41-`, `hy4-`, 
 | [docs/hy4-parity.md](docs/hy4-parity.md) | Hy4-Flash against Qwen and DeepSeek: feature matrix, larger gaps, live checks |
 | [docs/step5-arch.md](docs/step5-arch.md) | Step-5 (`step5_vl`, experimental/unshipped): Cooler forward, precision contract, DSA sparse attn, MTP-3, prefix cache, static bill, capture |
 | [docs/engine-exl3-experts.md](docs/engine-exl3-experts.md) | EXL3 rate/codebook/window, prefill GEMM, decode chain, f32 SwiGLU, parity bars |
-| [docs/encoder.md](docs/encoder.md) | `sushi convert exl3`: flags, what a pack holds, trunk rules, calibration, Hessians, resume, stamps |
+| [docs/encoder.md](docs/encoder.md) | `bento pack` / `vision` / `fold`: flags, what a pack holds, trunk rules, calibration, Hessians, resume, stamps |
 | [docs/engine-exl3-encoder.md](docs/engine-exl3-encoder.md) | EXL3 encoder core: trellis search, LDLQ, signs, shard writer, Qwen BF16 reader |
 | [docs/mlx-serve-integration.md](docs/mlx-serve-integration.md) | how legacy `mlx-serve` vendors `sushi_exl3`, the API it calls, what the MLX host owes |
 | [docs/mlx-serve-sync.md](docs/mlx-serve-sync.md) | upstream `mlx-serve` review ledger (legacy MLX reference): cursor, verdicts, next pass |
@@ -113,8 +113,7 @@ Zig 0.17.1 (`scripts/fetch-zig.sh` -> `.zig-toolchain/`) + **Sushi Cooler** (`sr
 
 - **ALWAYS `zig build -Doptimize=ReleaseFast`, never bare `zig build`** (Debug is 2–4× slower ⇒ fake regressions; `ReleaseFast`
   defaults to `-Dstrip=true`, pass `-Dstrip=false` for DWARF). `zig build test` does NOT refresh `zig-out/bin/sushi`: rebuild before live A/Bs.
-- `zig build` builds `sushi`, `sushibar`, and `zig-out/lib/sushi.metallib` in parallel (`zig build sushi-metallib` builds the library
-  alone). `sushi.metallib` precompiles every Cooler kernel (stock MLX, `ops`/chains, EXL3/shared/arch); Cooler never compiles Metal source at runtime or falls back to `mlx.metallib`.
+- `zig build` builds `sushi`, `sushibar`, `bento`, and `zig-out/lib/sushi.metallib` in parallel (`zig build bento` builds `bento` + `sushi.metallib` alone; `zig build sushi-metallib` builds the library alone). `sushi.metallib` precompiles every Cooler kernel (stock MLX, `ops`/chains, EXL3/shared/arch); Cooler never compiles Metal source at runtime or falls back to `mlx.metallib`.
 - Dry pipeline discovery (`manifest.bin`, `archive.bin`, `<key>.plan.bin` via `cooler_pipelines.zig` / `pipeline_manifest.zig`)
   overlaps pipeline loading with weight I/O (`beginPipelinesAsync`) and reloads D97 plan envelopes (`loadPlanEnvelope` /
   `readPlanEnvelope`); `cooler_warm.zig` runs served warm sweeps (`warmServed`) and `plan_api.zig` drives `choose`/`bound` probes.
