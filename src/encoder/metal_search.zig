@@ -780,17 +780,20 @@ fn getKernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, rate: format.Rat
     return ctx.getOrCompile(key, full_src, "exl3_search", true);
 }
 
-var cached_tables: [8]?metal.Buffer = @splat(null);
-var cached_table_keys: [8]struct { encode.Code, format.Window } = undefined;
+const TableCacheEntry = struct {
+    key: struct { encode.Code, format.Window },
+    buf: metal.Buffer,
+};
+var cached_tables: std.ArrayListUnmanaged(TableCacheEntry) = .empty;
 
 /// Every codeword's decoded value as F16, from the same expression the search hashes, so a table read
 /// scores exactly what the hash would.
 fn decodeTable(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, code: encode.Code, window: format.Window) Error!metal.Buffer {
-    const key: @TypeOf(cached_table_keys[0]) = .{ code, window };
+    const key: @FieldType(TableCacheEntry, "key") = .{ code, window };
     {
         _ = std.c.pthread_mutex_lock(&cache_mu);
         defer _ = std.c.pthread_mutex_unlock(&cache_mu);
-        for (cached_tables, 0..) |t_opt, i| if (t_opt) |t| if (std.meta.eql(cached_table_keys[i], key)) return t;
+        for (cached_tables.items) |entry| if (std.meta.eql(entry.key, key)) return entry.buf;
     }
 
     var src = std.ArrayList(u8).empty;
@@ -832,18 +835,11 @@ fn decodeTable(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, code: encode.C
 
     _ = std.c.pthread_mutex_lock(&cache_mu);
     defer _ = std.c.pthread_mutex_unlock(&cache_mu);
-    for (cached_tables, 0..) |t_opt, i| if (t_opt) |t| if (std.meta.eql(cached_table_keys[i], key)) {
+    for (cached_tables.items) |entry| if (std.meta.eql(entry.key, key)) {
         table_buf.release();
-        return t;
+        return entry.buf;
     };
-    for (&cached_tables, 0..) |*slot, i| if (slot.* == null) {
-        slot.* = table_buf;
-        cached_table_keys[i] = key;
-        return table_buf;
-    };
-    cached_tables[0].?.release();
-    cached_tables[0] = table_buf;
-    cached_table_keys[0] = key;
+    try cached_tables.append(std.heap.c_allocator, .{ .key = key, .buf = table_buf });
     return table_buf;
 }
 
@@ -2552,6 +2548,7 @@ fn ldlqBatch(
             runParallel(pool, ln.states.len, ln, Lane.prepare);
         }
         ln.search = try Search.submitRaw(allocator, pool, rate, dec, ln.tiles, true, true, true, pin_pass, device_threads, ln.ring);
+        ln.tiles = ln.ring.in_tiles.slice(f32, ln.tiles.len);
     }
     lap.mark(.feedback);
     for (steps, 0..) |step, k| {
@@ -2592,6 +2589,7 @@ fn ldlqBatch(
                     runParallel(pool, ln.states.len, ln, Lane.prepare);
                 }
                 ln.search = try Search.submitRaw(allocator, pool, rate, dec, ln.tiles, true, true, true, pin_pass, device_threads, ln.ring);
+        ln.tiles = ln.ring.in_tiles.slice(f32, ln.tiles.len);
             }
             if (gpu_feedback) {
                 if (step.last_in_chunk) {

@@ -381,11 +381,11 @@ fn commitSets() void {
     _ = std.c.pthread_mutex_lock(&sets_mu);
     defer _ = std.c.pthread_mutex_unlock(&sets_mu);
     if (!any_dirty.load(.monotonic)) return;
-    any_dirty.store(false, .release);
     for (sets[0..n_sets]) |*set| if (set.dirty) {
         set.dirty = false;
         send(void, set.raw, "commit", .{});
     };
+    any_dirty.store(false, .release);
 }
 
 var touch_scratch: ?Buffer = null;
@@ -1232,15 +1232,16 @@ const M4State = struct {
             if (self.free_slots) |s| {
                 self.free_slots = s.next_free;
                 s.next_free = null;
+                s.checked_out = true;
                 break :blk s;
             }
             const fresh = self.createSlot() catch @panic("metal: failed to allocate Metal 4 command slot");
+            fresh.checked_out = true;
             self.all_slots.append(std.heap.c_allocator, fresh) catch @panic("metal: out of memory tracking Metal 4 slots");
             break :blk fresh;
         };
         send(void, slot.allocator, "reset", .{});
         send(void, slot.cmd, "beginCommandBufferWithAllocator:", .{slot.allocator});
-        slot.checked_out = true;
         slot.param_used = 0;
         slot.wait_event_n = 0;
         slot.cur_pipe = null;
@@ -1277,8 +1278,10 @@ const M4State = struct {
     }
 
     fn recycleSlot(self: *M4State, slot: *M4Slot) void {
-        slot.checked_out = false;
         if (slot.timed_out and self.done_event.signaledValue() < slot.ev_val) {
+            _ = std.c.pthread_mutex_lock(&self.slot_mu);
+            defer _ = std.c.pthread_mutex_unlock(&self.slot_mu);
+            slot.checked_out = false;
             slot.next_free = self.quarantined;
             self.quarantined = slot;
             return;
@@ -1291,20 +1294,32 @@ const M4State = struct {
         slot.freeStaleBuffers();
         _ = std.c.pthread_mutex_lock(&self.slot_mu);
         defer _ = std.c.pthread_mutex_unlock(&self.slot_mu);
+        slot.checked_out = false;
         slot.next_free = self.free_slots;
         self.free_slots = slot;
     }
 
     fn reclaimSignaled(self: *M4State) void {
-        if (self.quarantined == null) return;
-        const done = self.done_event.signaledValue();
-        var link = &self.quarantined;
-        while (link.*) |slot| {
-            if (slot.ev_val <= done) {
-                link.* = slot.next_free;
-                slot.timed_out = false;
-                self.recycleSlot(slot);
-            } else link = &slot.next_free;
+        var ready_head: ?*M4Slot = null;
+        {
+            _ = std.c.pthread_mutex_lock(&self.slot_mu);
+            defer _ = std.c.pthread_mutex_unlock(&self.slot_mu);
+            if (self.quarantined == null) return;
+            const done = self.done_event.signaledValue();
+            var link = &self.quarantined;
+            while (link.*) |slot| {
+                if (slot.ev_val <= done) {
+                    link.* = slot.next_free;
+                    slot.timed_out = false;
+                    slot.next_free = ready_head;
+                    ready_head = slot;
+                } else link = &slot.next_free;
+            }
+        }
+        while (ready_head) |slot| {
+            ready_head = slot.next_free;
+            slot.next_free = null;
+            self.recycleSlot(slot);
         }
     }
 
@@ -1316,6 +1331,8 @@ const M4State = struct {
         const done = self.done_event.signaledValue();
         if (self.touch_ev_val > done and
             self.fb_ring[self.touch_ev_val & fb_ring_mask].load(.acquire) >> 1 != self.touch_ev_val) return false;
+        _ = std.c.pthread_mutex_lock(&self.slot_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.slot_mu);
         for (self.all_slots.items) |slot| {
             if (slot.checked_out) return false;
             if (slot.ev_val <= done) continue;
@@ -2137,13 +2154,13 @@ pub const Queue = struct {
             slot.serial = true;
             const enc = send(id, slot.cmd, "computeCommandEncoder", .{});
             send(void, enc, "setArgumentTable:", .{slot.arg_table});
-            return .{ .pool = pool, .cmd = slot.cmd, .encoder = enc, .m4 = slot };
+            return .{ .pool = pool, .cmd = slot.cmd, .encoder = enc, .m4 = slot, .queue = q };
         }
         const cmd = if (q.has_unretained)
             send(id, q.queue, "commandBufferWithUnretainedReferences", .{})
         else
             send(id, q.queue, "commandBuffer", .{});
-        return .{ .pool = pool, .cmd = cmd, .encoder = send(id, cmd, "computeCommandEncoder", .{}) };
+        return .{ .pool = pool, .cmd = cmd, .encoder = send(id, cmd, "computeCommandEncoder", .{}), .queue = q };
     }
 
     pub fn deinit(q: *Queue) void {
@@ -2752,9 +2769,11 @@ pub const Pass = struct {
     rec: ?*Recorder = null,
     /// Set on a Metal 4 pass; null on Metal 3 or dry recording passes.
     m4: ?*M4Slot = null,
+    /// Set on passes created from a secondary `Queue`; null on primary `Device` passes.
+    queue: ?*Queue = null,
 
     pub fn pipeline(p: Pass, state: Pipeline) void {
-        bound_pipeline = state.raw;
+        if (p.queue == null) @atomicStore(id, &bound_pipeline, state.raw, .monotonic);
         if (p.rec) |r| {
             r.pipe = state.raw;
             r.pipe_pso_id = state.pso_id;
@@ -2986,6 +3005,7 @@ pub const Pass = struct {
 
     /// Hands the command buffer to the GPU, optionally signaling `sig` and/or requesting GPU timing feedback.
     pub fn commitSignalWithTiming(p: Pass, sig: ?EventPoint, want_timing: bool) Committed {
+        if (p.queue) |q| q.syncSets();
         if (p.m4) |slot| {
             if (p.encoder) |enc| send(void, enc, "endEncoding", .{});
             slot.attachExternalResidency();

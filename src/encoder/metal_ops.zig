@@ -140,7 +140,7 @@ pub fn mapFile(a: std.mem.Allocator, ctx: *metal_ctx.Ctx, path: []const u8, rows
         return .{ .ctx = ctx, .buf = buf, .mapped = null, .tracked_cap = 16, .rows = rows, .cols = cols, .dtype = dtype };
     }
 
-    const mapped_raw = std.c.mmap(null, need_bytes, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
+    const mapped_raw = std.c.mmap(null, need_bytes, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE }, fd, 0);
     if (mapped_raw == std.c.MAP_FAILED) return error.OpsMmapFailed;
     const mapped_ptr: [*]align(std.heap.page_size_min) u8 = @ptrCast(@alignCast(mapped_raw));
     const mapped_slice = mapped_ptr[0..need_bytes];
@@ -184,10 +184,13 @@ const ops_entries = [_][:0]const u8{
     "gemm_f32_nn",
     "gemm_f32_tn",
     "gemm_f32_nt",
-    "gemm_bf16_to_f32_nn",
+    "gemm_bf16_to_f32_nn_fallback",
     "sub_f32",
     "dot_partial_f32",
 };
+
+const bf16_fast_key = ops_prefix ++ ":gemm_bf16_to_f32_nn_fast";
+var bf16_fast_unavailable: std.atomic.Value(bool) = .init(false);
 
 pub const Pipelines = struct {
     gather_cast_f32: metal.Pipeline,
@@ -205,6 +208,14 @@ pub const Pipelines = struct {
 
 pub fn pipelines(ctx: *metal_ctx.Ctx) (metal.Error || error{OutOfMemory})!Pipelines {
     try ctx.compileEntries(ops_prefix, ops_msl, &ops_entries, true);
+    const bf16_fallback = ctx.getCached(ops_prefix ++ ":gemm_bf16_to_f32_nn_fallback").?;
+    const bf16_pipe = if (bf16_fast_unavailable.load(.acquire))
+        bf16_fallback
+    else
+        ctx.getOrCompile(bf16_fast_key, bf16_fast_msl, "gemm_bf16_to_f32_nn_fast", true) catch blk: {
+            bf16_fast_unavailable.store(true, .release);
+            break :blk bf16_fallback;
+        };
     return .{
         .gather_cast_f32 = ctx.getCached(ops_prefix ++ ":gather_cast_f32").?,
         .gather_bf16 = ctx.getCached(ops_prefix ++ ":gather_bf16").?,
@@ -214,7 +225,7 @@ pub fn pipelines(ctx: *metal_ctx.Ctx) (metal.Error || error{OutOfMemory})!Pipeli
         .gemm_f32_nn = ctx.getCached(ops_prefix ++ ":gemm_f32_nn").?,
         .gemm_f32_tn = ctx.getCached(ops_prefix ++ ":gemm_f32_tn").?,
         .gemm_f32_nt = ctx.getCached(ops_prefix ++ ":gemm_f32_nt").?,
-        .gemm_bf16_to_f32_nn = ctx.getCached(ops_prefix ++ ":gemm_bf16_to_f32_nn").?,
+        .gemm_bf16_to_f32_nn = bf16_pipe,
         .sub_f32 = ctx.getCached(ops_prefix ++ ":sub_f32").?,
         .dot_partial_f32 = ctx.getCached(ops_prefix ++ ":dot_partial_f32").?,
     };
@@ -552,52 +563,58 @@ pub fn encodeDotPartialF32(
 
 /// Computes `tr(E H E^T) / tr(W H W^T)` on the secondary Metal queue where `E = deq - w`,
 /// `deq` and `w` are row-major `[out, in]`, and `h_buf` holds `H` (`[in, in]` F32).
+/// Chunks along `out` (~32 MiB/chunk) and computes `E = deq - w` in place to bound peak GPU memory
+/// even on full-vocabulary `lm_head` matrices (e.g. `248,320 x 2560`).
 pub fn relErr(ctx: *metal_ctx.Ctx, deq: []const f32, w: []const f32, out: usize, in: usize, h_buf: metal.Buffer, h_offset: usize) Error!f64 {
     if (deq.len != out * in or w.len != out * in) return error.OpsBadShape;
     if (out == 0 or in == 0) return 0;
     const pipes = try pipelines(ctx);
-    const elem_bytes = out * in * @sizeOf(f32);
+    const row_bytes = in * @sizeOf(f32);
+    const chunk_rows = @min(out, @max(@as(usize, 1), (32 << 20) / row_bytes));
+    const max_chunk_bytes = chunk_rows * row_bytes;
 
-    const w_entry = try ctx.acquirePooled(elem_bytes);
+    const w_entry = try ctx.acquirePooled(max_chunk_bytes);
     defer ctx.releasePooled(w_entry);
-    @memcpy(w_entry.buf.bytes()[0..elem_bytes], std.mem.sliceAsBytes(w));
-
-    const d_entry = try ctx.acquirePooled(elem_bytes);
+    const d_entry = try ctx.acquirePooled(max_chunk_bytes);
     defer ctx.releasePooled(d_entry);
-    @memcpy(d_entry.buf.bytes()[0..elem_bytes], std.mem.sliceAsBytes(deq));
-
-    const e_entry = try ctx.acquirePooled(elem_bytes);
-    defer ctx.releasePooled(e_entry);
-
-    const ah_entry = try ctx.acquirePooled(elem_bytes);
+    const ah_entry = try ctx.acquirePooled(max_chunk_bytes);
     defer ctx.releasePooled(ah_entry);
-
     const part_entry = try ctx.acquirePooled(2 * dot_max_tgs * @sizeOf(f32));
     defer ctx.releasePooled(part_entry);
 
-    const pass = try ctx.beginSecondary();
-    // 1. E = deq - w
-    encodeSubF32(pass, pipes, d_entry.buf, 0, w_entry.buf, 0, e_entry.buf, 0, out, in);
-    barrierIfM3(pass);
-    // 2. AH = E @ H
-    encodeGemmF32(pass, pipes, .nn, e_entry.buf, 0, h_buf, h_offset, ah_entry.buf, 0, out, in, in, 1.0, 0.0);
-    barrierIfM3(pass);
-    // 3. num_partials = dot(AH, E)
-    const n_tgs = encodeDotPartialF32(pass, pipes, ah_entry.buf, 0, e_entry.buf, 0, part_entry.buf, 0, out * in);
-    barrierIfM3(pass);
-    // 4. AH = W @ H (reuses ah_entry)
-    encodeGemmF32(pass, pipes, .nn, w_entry.buf, 0, h_buf, h_offset, ah_entry.buf, 0, out, in, in, 1.0, 0.0);
-    barrierIfM3(pass);
-    // 5. den_partials = dot(AH, W)
-    _ = encodeDotPartialF32(pass, pipes, ah_entry.buf, 0, w_entry.buf, 0, part_entry.buf, dot_max_tgs * @sizeOf(f32), out * in);
-    try pass.commit().wait();
-
-    const parts: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, part_entry.buf.bytes()[0 .. 2 * dot_max_tgs * @sizeOf(f32)]));
     var num: f64 = 0;
     var den: f64 = 0;
-    for (0..n_tgs) |k| {
-        num += parts[k];
-        den += parts[dot_max_tgs + k];
+    var row0: usize = 0;
+    while (row0 < out) : (row0 += chunk_rows) {
+        const chunk = @min(chunk_rows, out - row0);
+        const elem_count = chunk * in;
+        const elem_bytes = elem_count * @sizeOf(f32);
+        const start = row0 * in;
+        @memcpy(w_entry.buf.bytes()[0..elem_bytes], std.mem.sliceAsBytes(w[start .. start + elem_count]));
+        @memcpy(d_entry.buf.bytes()[0..elem_bytes], std.mem.sliceAsBytes(deq[start .. start + elem_count]));
+
+        const pass = try ctx.beginSecondary();
+        // 1. E = deq - w in place inside d_entry
+        encodeSubF32(pass, pipes, d_entry.buf, 0, w_entry.buf, 0, d_entry.buf, 0, chunk, in);
+        barrierIfM3(pass);
+        // 2. AH = E @ H
+        encodeGemmF32(pass, pipes, .nn, d_entry.buf, 0, h_buf, h_offset, ah_entry.buf, 0, chunk, in, in, 1.0, 0.0);
+        barrierIfM3(pass);
+        // 3. num_partials = dot(AH, E)
+        const n_tgs = encodeDotPartialF32(pass, pipes, ah_entry.buf, 0, d_entry.buf, 0, part_entry.buf, 0, elem_count);
+        barrierIfM3(pass);
+        // 4. AH = W @ H (reuses ah_entry)
+        encodeGemmF32(pass, pipes, .nn, w_entry.buf, 0, h_buf, h_offset, ah_entry.buf, 0, chunk, in, in, 1.0, 0.0);
+        barrierIfM3(pass);
+        // 5. den_partials = dot(AH, W)
+        _ = encodeDotPartialF32(pass, pipes, ah_entry.buf, 0, w_entry.buf, 0, part_entry.buf, dot_max_tgs * @sizeOf(f32), elem_count);
+        try pass.commit().wait();
+
+        const parts: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, part_entry.buf.bytes()[0 .. 2 * dot_max_tgs * @sizeOf(f32)]));
+        for (0..n_tgs) |k| {
+            num += parts[k];
+            den += parts[dot_max_tgs + k];
+        }
     }
     return num / den;
 }
@@ -698,11 +715,11 @@ const ops_msl: [:0]const u8 =
     \\    const float uc = (p.limit > 0.0f) ? clamp(uv, -p.limit, p.limit) : uv;
     \\    float sv;
     \\    if (p.limit > 0.0f && p.post_silu_clamp == 0u) {
-    \\        const float gc = min(gv, p.limit);
-    \\        sv = (gc > -88.0f) ? (gc / (1.0f + exp(-gc))) : 0.0f;
+    \\        const float gc = isnan(gv) ? gv : min(gv, p.limit);
+    \\        sv = (gc <= -88.0f) ? 0.0f : (gc / (1.0f + exp(-gc)));
     \\    } else {
-    \\        sv = (gv > -88.0f) ? (gv / (1.0f + exp(-gv))) : 0.0f;
-    \\        if (p.limit > 0.0f) sv = min(sv, p.limit);
+    \\        sv = (gv <= -88.0f) ? 0.0f : (gv / (1.0f + exp(-gv)));
+    \\        if (p.limit > 0.0f) sv = isnan(sv) ? sv : min(sv, p.limit);
     \\    }
     \\    out[off] = sv * uc;
     \\}
@@ -1213,9 +1230,8 @@ const ops_msl: [:0]const u8 =
     \\    }
     \\}
     \\
-    \\// BF16 -> FP32 GEMM NN: C_f32[m, n] = A_bf16[m, k] @ B_bf16[k, n]
-    \\// Uses hardware simdgroup_bfloat8x8 with FP32 accumulation on Metal 3.1+ (clean FP32 fallback otherwise).
-    \\kernel void gemm_bf16_to_f32_nn(
+    \\// BF16 -> FP32 GEMM NN (portable FP32 simdgroup_float8x8 fallback for Apple7/Apple8 GPUs).
+    \\kernel void gemm_bf16_to_f32_nn_fallback(
     \\    const device bfloat* A [[buffer(0)]],
     \\    const device bfloat* B [[buffer(1)]],
     \\    device float* C [[buffer(2)]],
@@ -1231,13 +1247,8 @@ const ops_msl: [:0]const u8 =
     \\    const uint sg_r = sg_id >> 1u;
     \\    const uint sg_c = sg_id & 1u;
     \\
-    \\#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 310)
-    \\    threadgroup bfloat As[64][40];
-    \\    threadgroup bfloat Bs[32][72];
-    \\#else
     \\    threadgroup float As[64][36];
     \\    threadgroup float Bs[32][68];
-    \\#endif
     \\    threadgroup float OutTile[4][64];
     \\
     \\    simdgroup_float8x8 acc[4][4];
@@ -1260,11 +1271,7 @@ const ops_msl: [:0]const u8 =
     \\            const ulong a_base = ulong(gr) * k_ul;
     \\            for (uint d = 0; d < 4u; ++d) {
     \\                const uint gk = k0 + a_c0 + d;
-    \\#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 310)
-    \\                As[r][a_c0 + d] = (r_ok && gk < p.k) ? A[a_base + gk] : bfloat(0.0f);
-    \\#else
     \\                As[r][a_c0 + d] = (r_ok && gk < p.k) ? float(A[a_base + gk]) : 0.0f;
-    \\#endif
     \\            }
     \\        }
     \\        for (uint s = 0; s < 4u; ++s) {
@@ -1274,31 +1281,18 @@ const ops_msl: [:0]const u8 =
     \\            const ulong b_base = ulong(gk) * n_ul;
     \\            for (uint d = 0; d < 4u; ++d) {
     \\                const uint gc = col0 + b_c0 + d;
-    \\#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 310)
-    \\                Bs[k][b_c0 + d] = (k_ok && gc < p.n) ? B[b_base + gc] : bfloat(0.0f);
-    \\#else
     \\                Bs[k][b_c0 + d] = (k_ok && gc < p.n) ? float(B[b_base + gc]) : 0.0f;
-    \\#endif
     \\            }
     \\        }
     \\        threadgroup_barrier(mem_flags::mem_threadgroup);
     \\
     \\        for (uint kk = 0; kk < 32u; kk += 8u) {
-    \\#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 310)
-    \\            simdgroup_bfloat8x8 af[4];
-    \\            simdgroup_bfloat8x8 bf[4];
-    \\            for (uint ir = 0; ir < 4u; ++ir)
-    \\                simdgroup_load(af[ir], &As[sg_r * 32u + ir * 8u][kk], 40, ulong2(0, 0), false);
-    \\            for (uint ic = 0; ic < 4u; ++ic)
-    \\                simdgroup_load(bf[ic], &Bs[kk][sg_c * 32u + ic * 8u], 72, ulong2(0, 0), false);
-    \\#else
     \\            simdgroup_float8x8 af[4];
     \\            simdgroup_float8x8 bf[4];
     \\            for (uint ir = 0; ir < 4u; ++ir)
     \\                simdgroup_load(af[ir], &As[sg_r * 32u + ir * 8u][kk], 36, ulong2(0, 0), false);
     \\            for (uint ic = 0; ic < 4u; ++ic)
     \\                simdgroup_load(bf[ic], &Bs[kk][sg_c * 32u + ic * 8u], 68, ulong2(0, 0), false);
-    \\#endif
     \\            for (uint ir = 0; ir < 4u; ++ir)
     \\                for (uint ic = 0; ic < 4u; ++ic)
     \\                    simdgroup_multiply_accumulate(acc[ir][ic], af[ir], bf[ic], acc[ir][ic]);
@@ -1364,6 +1358,109 @@ const ops_msl: [:0]const u8 =
     \\        threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    }
     \\    if (tid == 0u) partials[tg_id] = scratch[0];
+    \\}
+;
+
+// Hardware BF16 simdgroup_bfloat8x8 MMA fast path (compiled independently so Apple7/Apple8 GPUs
+// cleanly fall back to `gemm_bf16_to_f32_nn_fallback` without failing `ops_msl` compilation).
+const bf16_fast_msl: [:0]const u8 =
+    \\#include <metal_stdlib>
+    \\#include <metal_simdgroup_matrix>
+    \\using namespace metal;
+    \\#if !defined(__HAVE_BFLOAT__)
+    \\#error "simdgroup_bfloat8x8 requires __HAVE_BFLOAT__"
+    \\#endif
+    \\struct GemmParams {
+    \\    uint m;
+    \\    uint n;
+    \\    uint k;
+    \\    float alpha;
+    \\    float beta;
+    \\};
+    \\kernel void gemm_bf16_to_f32_nn_fast(
+    \\    const device bfloat* A [[buffer(0)]],
+    \\    const device bfloat* B [[buffer(1)]],
+    \\    device float* C [[buffer(2)]],
+    \\    constant GemmParams& p [[buffer(3)]],
+    \\    uint2 tg_pos [[threadgroup_position_in_grid]],
+    \\    uint2 tid2 [[thread_position_in_threadgroup]],
+    \\    uint sg_id [[simdgroup_index_in_threadgroup]],
+    \\    uint lane [[thread_index_in_simdgroup]]) {
+    \\    const uint tid = tid2.x;
+    \\    const uint row0 = tg_pos.y * 64u;
+    \\    const uint col0 = tg_pos.x * 64u;
+    \\    if (row0 >= p.m || col0 >= p.n) return;
+    \\    const uint sg_r = sg_id >> 1u;
+    \\    const uint sg_c = sg_id & 1u;
+    \\
+    \\    threadgroup bfloat As[64][40];
+    \\    threadgroup bfloat Bs[32][72];
+    \\    threadgroup float OutTile[4][64];
+    \\
+    \\    simdgroup_float8x8 acc[4][4];
+    \\    for (uint ir = 0; ir < 4; ++ir)
+    \\        for (uint ic = 0; ic < 4; ++ic)
+    \\            acc[ir][ic] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    \\
+    \\    const uint a_r0 = tid >> 3u;
+    \\    const uint a_c0 = (tid & 7u) * 4u;
+    \\    const uint b_r0 = tid >> 4u;
+    \\    const uint b_c0 = (tid & 15u) * 4u;
+    \\    const ulong k_ul = ulong(p.k);
+    \\    const ulong n_ul = ulong(p.n);
+    \\
+    \\    for (uint k0 = 0; k0 < p.k; k0 += 32u) {
+    \\        for (uint s = 0; s < 4u; ++s) {
+    \\            const uint r = a_r0 + s * 16u;
+    \\            const uint gr = row0 + r;
+    \\            const bool r_ok = (gr < p.m);
+    \\            const ulong a_base = ulong(gr) * k_ul;
+    \\            for (uint d = 0; d < 4u; ++d) {
+    \\                const uint gk = k0 + a_c0 + d;
+    \\                As[r][a_c0 + d] = (r_ok && gk < p.k) ? A[a_base + gk] : bfloat(0.0f);
+    \\            }
+    \\        }
+    \\        for (uint s = 0; s < 4u; ++s) {
+    \\            const uint k = b_r0 + s * 8u;
+    \\            const uint gk = k0 + k;
+    \\            const bool k_ok = (gk < p.k);
+    \\            const ulong b_base = ulong(gk) * n_ul;
+    \\            for (uint d = 0; d < 4u; ++d) {
+    \\                const uint gc = col0 + b_c0 + d;
+    \\                Bs[k][b_c0 + d] = (k_ok && gc < p.n) ? B[b_base + gc] : bfloat(0.0f);
+    \\            }
+    \\        }
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\
+    \\        for (uint kk = 0; kk < 32u; kk += 8u) {
+    \\            simdgroup_bfloat8x8 af[4];
+    \\            simdgroup_bfloat8x8 bf[4];
+    \\            for (uint ir = 0; ir < 4u; ++ir)
+    \\                simdgroup_load(af[ir], &As[sg_r * 32u + ir * 8u][kk], 40, ulong2(0, 0), false);
+    \\            for (uint ic = 0; ic < 4u; ++ic)
+    \\                simdgroup_load(bf[ic], &Bs[kk][sg_c * 32u + ic * 8u], 72, ulong2(0, 0), false);
+    \\            for (uint ir = 0; ir < 4u; ++ir)
+    \\                for (uint ic = 0; ic < 4u; ++ic)
+    \\                    simdgroup_multiply_accumulate(acc[ir][ic], af[ir], bf[ic], acc[ir][ic]);
+    \\        }
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    }
+    \\
+    \\    for (uint ir = 0; ir < 4u; ++ir) {
+    \\        for (uint ic = 0; ic < 4u; ++ic) {
+    \\            simdgroup_store(acc[ir][ic], &OutTile[sg_id][0], 8);
+    \\            simdgroup_barrier(mem_flags::mem_threadgroup);
+    \\            for (uint pass_i = 0; pass_i < 2u; ++pass_i) {
+    \\                const uint idx = lane + pass_i * 32u;
+    \\                const uint gr = row0 + sg_r * 32u + ir * 8u + (idx >> 3u);
+    \\                const uint gc = col0 + sg_c * 32u + ic * 8u + (idx & 7u);
+    \\                if (gr < p.m && gc < p.n) {
+    \\                    C[ulong(gr) * n_ul + gc] = OutTile[sg_id][idx];
+    \\                }
+    \\            }
+    \\            simdgroup_barrier(mem_flags::mem_threadgroup);
+    \\        }
+    \\    }
     \\}
 ;
 
@@ -1578,6 +1675,8 @@ test "metal_ops: BF16->FP32 GEMM, gather_cast_f32, fused_swiglu_clamp_f32, relEr
 
         var mapped = try mapFile(testing.allocator, ctx, full_path, total_rows, cols, .bf16);
         defer mapped.deinit();
+        // Verify PROT_READ|PROT_WRITE + MAP_PRIVATE enabled zero-copy dev.wrap without silent fallback copy.
+        try testing.expect(mapped.mapped != null and mapped.tracked_cap == 0);
 
         const idx_vals = [_]i32{ 16, 3, 0, 12, 3, 7 };
         const idx_entry = try ctx.acquirePooled(idx_vals.len * @sizeOf(i32));
@@ -1613,6 +1712,21 @@ test "metal_ops: BF16->FP32 GEMM, gather_cast_f32, fused_swiglu_clamp_f32, relEr
                 try testing.expectApproxEqAbs(want_post, got_post[r * cols + c], 1e-4);
             }
         }
+        // Verify NaN gate propagates instead of silently zeroing.
+        const nan_g = [_]f32{ std.math.nan(f32), -90.0 };
+        const one_u = [_]f32{ 1.0, 1.0 };
+        var mg = try uploadF32(ctx, &nan_g, 1, 2);
+        defer mg.deinit();
+        var mu = try uploadF32(ctx, &one_u, 1, 2);
+        defer mu.deinit();
+        const nan_out = try ctx.acquirePooled(2 * @sizeOf(f32));
+        defer ctx.releasePooled(nan_out);
+        const npass = try ctx.beginSecondary();
+        encodeSwiglu(npass, pipes, mg.entry.buf, 0, mu.entry.buf, 0, nan_out.buf, 0, 1, 2, 7.0, false);
+        try npass.commit().wait();
+        const got_nan: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, nan_out.buf.bytes()[0 .. 2 * @sizeOf(f32)]));
+        try testing.expect(std.math.isNan(got_nan[0]));
+        try testing.expectEqual(@as(f32, 0.0), got_nan[1]);
     }
 
     // 3. relErr matches CPU f64 tr(E H E^T) / tr(W H W^T).
