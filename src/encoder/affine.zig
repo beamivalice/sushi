@@ -1,0 +1,596 @@
+//! Pure-Zig SIMD affine quantization and dequantization, bit-for-bit identical to MLX's
+//! CPU `mlx_quantize(..., "affine")` and `mlx_dequantize(..., "affine")` implementations.
+//!
+//! Supports `bits ∈ {2, 3, 4, 5, 6, 8}` and `group_size ∈ {32, 64, 128}` with packed `u32`
+//! codewords and BF16 `scales` / `biases`, zero MLX dependencies.
+const std = @import("std");
+const pool_mod = @import("pool.zig");
+
+const Vec8 = @Vector(8, f32);
+const Vec8U32 = @Vector(8, u32);
+
+pub const Quantized = struct {
+    weight: []u32,
+    scales: []u16,
+    biases: []u16,
+    rows: usize,
+    w_cols: usize,
+    s_cols: usize,
+
+    pub fn deinit(self: *Quantized, allocator: std.mem.Allocator) void {
+        allocator.free(self.weight);
+        allocator.free(self.scales);
+        allocator.free(self.biases);
+        self.* = undefined;
+    }
+};
+
+pub inline fn bf16ToF32(bits: u16) f32 {
+    return @bitCast(@as(u32, bits) << 16);
+}
+
+/// Round-to-nearest-even float32 -> BF16, matching MLX's `_MLX_BFloat16(float)`.
+pub inline fn bf16FromF32(v: f32) u16 {
+    if (std.math.isNan(v)) return 0x7FC0;
+    const bits: u32 = @bitCast(v);
+    const out: u32 = (bits +% 0x7FFF +% ((bits >> 16) & 1)) >> 16;
+    return @truncate(out);
+}
+
+inline fn bf16VecToF32(src: *const [8]u16) Vec8 {
+    const raw: @Vector(8, u16) = src.*;
+    const wide: Vec8U32 = @as(Vec8U32, raw) << @as(@Vector(8, u5), @splat(16));
+    return @bitCast(wide);
+}
+
+/// Exact IEEE-754 round-to-nearest-even (`std::rint` / `frintn`), matching C++ `std::rint`.
+pub inline fn rintF32(x: f32) f32 {
+    const two23: f32 = 8388608.0; // 2^23
+    const bits: u32 = @bitCast(x);
+    const abs_x: f32 = @bitCast(bits & 0x7FFF_FFFF);
+    if (!(abs_x < two23)) return x;
+    const magic: f32 = @bitCast((bits & 0x8000_0000) | @as(u32, @bitCast(two23)));
+    return (x + magic) - magic;
+}
+
+inline fn rintF32Vec(x: Vec8) Vec8 {
+    const two23: Vec8 = @splat(8388608.0);
+    const sign_mask: Vec8U32 = @splat(0x8000_0000);
+    const abs_mask: Vec8U32 = @splat(0x7FFF_FFFF);
+    const bits: Vec8U32 = @bitCast(x);
+    const abs_x: Vec8 = @bitCast(bits & abs_mask);
+    const magic: Vec8 = @bitCast((bits & sign_mask) | @as(Vec8U32, @bitCast(two23)));
+    const rounded = (x + magic) - magic;
+    return @select(f32, abs_x < two23, rounded, x);
+}
+
+fn validateGeometry(rows: usize, cols: usize, bits: u32, group_size: u32) !void {
+    if (rows == 0 or cols == 0) return error.EmptyTensor;
+    if (bits != 2 and bits != 3 and bits != 4 and bits != 5 and bits != 6 and bits != 8) return error.GeometryUnsupported;
+    if (group_size != 32 and group_size != 64 and group_size != 128) return error.GeometryUnsupported;
+    if (cols % group_size != 0 or (cols * bits) % 32 != 0) return error.GeometryUnsupported;
+}
+
+inline fn packGroupBits(comptime bits: u32, q: []const u8, out_bytes: []u8) void {
+    switch (bits) {
+        2 => {
+            var j: usize = 0;
+            var qi: usize = 0;
+            while (qi < q.len) : ({
+                qi += 16;
+                j += 4;
+            }) {
+                var w: u32 = 0;
+                inline for (0..16) |k| {
+                    w |= @as(u32, q[qi + k]) << @as(u5, @intCast(k * 2));
+                }
+                std.mem.writeInt(u32, out_bytes[j..][0..4], w, .little);
+            }
+        },
+        3 => {
+            var j: usize = 0;
+            var qi: usize = 0;
+            while (qi < q.len) : ({
+                qi += 8;
+                j += 3;
+            }) {
+                var w: u32 = 0;
+                inline for (0..8) |k| {
+                    w |= @as(u32, q[qi + k]) << @as(u5, @intCast(k * 3));
+                }
+                out_bytes[j] = @truncate(w);
+                out_bytes[j + 1] = @truncate(w >> 8);
+                out_bytes[j + 2] = @truncate(w >> 16);
+            }
+        },
+        4 => {
+            var j: usize = 0;
+            var qi: usize = 0;
+            while (qi < q.len) : ({
+                qi += 8;
+                j += 4;
+            }) {
+                var w: u32 = 0;
+                inline for (0..8) |k| {
+                    w |= @as(u32, q[qi + k]) << @as(u5, @intCast(k * 4));
+                }
+                std.mem.writeInt(u32, out_bytes[j..][0..4], w, .little);
+            }
+        },
+        5 => {
+            var j: usize = 0;
+            var qi: usize = 0;
+            while (qi < q.len) : ({
+                qi += 8;
+                j += 5;
+            }) {
+                var w: u64 = 0;
+                inline for (0..8) |k| {
+                    w |= @as(u64, q[qi + k]) << @as(u6, @intCast(k * 5));
+                }
+                out_bytes[j] = @truncate(w);
+                out_bytes[j + 1] = @truncate(w >> 8);
+                out_bytes[j + 2] = @truncate(w >> 16);
+                out_bytes[j + 3] = @truncate(w >> 24);
+                out_bytes[j + 4] = @truncate(w >> 32);
+            }
+        },
+        6 => {
+            var j: usize = 0;
+            var qi: usize = 0;
+            while (qi < q.len) : ({
+                qi += 4;
+                j += 3;
+            }) {
+                var w: u32 = 0;
+                inline for (0..4) |k| {
+                    w |= @as(u32, q[qi + k]) << @as(u5, @intCast(k * 6));
+                }
+                out_bytes[j] = @truncate(w);
+                out_bytes[j + 1] = @truncate(w >> 8);
+                out_bytes[j + 2] = @truncate(w >> 16);
+            }
+        },
+        8 => {
+            @memcpy(out_bytes[0..q.len], q);
+        },
+        else => unreachable,
+    }
+}
+
+fn quantizeGroupsRange(
+    comptime InputT: type,
+    comptime bits: u32,
+    comptime group_size: u32,
+    src: []const InputT,
+    out_bytes: []u8,
+    scales: []u16,
+    biases: []u16,
+    g_start: usize,
+    g_end: usize,
+) void {
+    const n_bins: f32 = @floatFromInt((@as(u32, 1) << @intCast(bits)) - 1);
+    const eps: f32 = 1e-7;
+    const zero_v: Vec8 = @splat(0.0);
+    const bins_v: Vec8 = @splat(n_bins);
+    const group_out_bytes: usize = group_size * bits / 8;
+
+    var vals: [group_size]f32 = undefined;
+    var q_buf: [group_size]u8 = undefined;
+
+    for (g_start..g_end) |g| {
+        const base = g * group_size;
+        var min_v: Vec8 = @splat(std.math.inf(f32));
+        var max_v: Vec8 = @splat(-std.math.inf(f32));
+
+        var j: usize = 0;
+        while (j < group_size) : (j += 8) {
+            const v: Vec8 = if (InputT == u16)
+                bf16VecToF32(src[base + j ..][0..8])
+            else
+                src[base + j ..][0..8].*;
+            vals[j..][0..8].* = v;
+            min_v = @min(min_v, v);
+            max_v = @max(max_v, v);
+        }
+
+        const w_min = @reduce(.Min, min_v);
+        const w_max = @reduce(.Max, max_v);
+        const mask = @abs(w_min) > @abs(w_max);
+        var scale: f32 = @max((w_max - w_min) / n_bins, eps);
+        if (!mask) scale = -scale;
+
+        const edge: f32 = if (mask) w_min else w_max;
+        const q0 = rintF32(edge / scale);
+        var bias: f32 = 0.0;
+        if (q0 != 0.0) {
+            scale = edge / q0;
+            bias = edge;
+        }
+
+        const scale_v: Vec8 = @splat(scale);
+        const bias_v: Vec8 = @splat(bias);
+        j = 0;
+        while (j < group_size) : (j += 8) {
+            const v: Vec8 = vals[j..][0..8].*;
+            // Exact vector division preserves 0-ULP parity with MLX's `(w_el - bias) / scale`.
+            const qf = @min(@max(rintF32Vec((v - bias_v) / scale_v), zero_v), bins_v);
+            const qi: @Vector(8, u8) = @intFromFloat(qf);
+            q_buf[j..][0..8].* = qi;
+        }
+
+        packGroupBits(bits, &q_buf, out_bytes[g * group_out_bytes ..][0..group_out_bytes]);
+        scales[g] = bf16FromF32(scale);
+        biases[g] = bf16FromF32(bias);
+    }
+}
+
+fn dispatchQuantizeGroups(
+    comptime InputT: type,
+    bits: u32,
+    group_size: u32,
+    src: []const InputT,
+    out_bytes: []u8,
+    scales: []u16,
+    biases: []u16,
+    g_start: usize,
+    g_end: usize,
+) void {
+    switch (bits) {
+        2 => switch (group_size) {
+            32 => quantizeGroupsRange(InputT, 2, 32, src, out_bytes, scales, biases, g_start, g_end),
+            64 => quantizeGroupsRange(InputT, 2, 64, src, out_bytes, scales, biases, g_start, g_end),
+            128 => quantizeGroupsRange(InputT, 2, 128, src, out_bytes, scales, biases, g_start, g_end),
+            else => unreachable,
+        },
+        3 => switch (group_size) {
+            32 => quantizeGroupsRange(InputT, 3, 32, src, out_bytes, scales, biases, g_start, g_end),
+            64 => quantizeGroupsRange(InputT, 3, 64, src, out_bytes, scales, biases, g_start, g_end),
+            128 => quantizeGroupsRange(InputT, 3, 128, src, out_bytes, scales, biases, g_start, g_end),
+            else => unreachable,
+        },
+        4 => switch (group_size) {
+            32 => quantizeGroupsRange(InputT, 4, 32, src, out_bytes, scales, biases, g_start, g_end),
+            64 => quantizeGroupsRange(InputT, 4, 64, src, out_bytes, scales, biases, g_start, g_end),
+            128 => quantizeGroupsRange(InputT, 4, 128, src, out_bytes, scales, biases, g_start, g_end),
+            else => unreachable,
+        },
+        5 => switch (group_size) {
+            32 => quantizeGroupsRange(InputT, 5, 32, src, out_bytes, scales, biases, g_start, g_end),
+            64 => quantizeGroupsRange(InputT, 5, 64, src, out_bytes, scales, biases, g_start, g_end),
+            128 => quantizeGroupsRange(InputT, 5, 128, src, out_bytes, scales, biases, g_start, g_end),
+            else => unreachable,
+        },
+        6 => switch (group_size) {
+            32 => quantizeGroupsRange(InputT, 6, 32, src, out_bytes, scales, biases, g_start, g_end),
+            64 => quantizeGroupsRange(InputT, 6, 64, src, out_bytes, scales, biases, g_start, g_end),
+            128 => quantizeGroupsRange(InputT, 6, 128, src, out_bytes, scales, biases, g_start, g_end),
+            else => unreachable,
+        },
+        8 => switch (group_size) {
+            32 => quantizeGroupsRange(InputT, 8, 32, src, out_bytes, scales, biases, g_start, g_end),
+            64 => quantizeGroupsRange(InputT, 8, 64, src, out_bytes, scales, biases, g_start, g_end),
+            128 => quantizeGroupsRange(InputT, 8, 128, src, out_bytes, scales, biases, g_start, g_end),
+            else => unreachable,
+        },
+        else => unreachable,
+    }
+}
+
+fn quantizeImpl(
+    comptime InputT: type,
+    allocator: std.mem.Allocator,
+    src: []const InputT,
+    rows: usize,
+    cols: usize,
+    bits: u32,
+    group_size: u32,
+    pool: ?*pool_mod.Pool,
+) !Quantized {
+    try validateGeometry(rows, cols, bits, group_size);
+    if (src.len != rows * cols) return error.ShapeMismatch;
+
+    const w_cols = cols * bits / 32;
+    const s_cols = cols / group_size;
+    const n_groups = rows * s_cols;
+
+    const weight = try allocator.alloc(u32, rows * w_cols);
+    errdefer allocator.free(weight);
+    const scales = try allocator.alloc(u16, n_groups);
+    errdefer allocator.free(scales);
+    const biases = try allocator.alloc(u16, n_groups);
+    errdefer allocator.free(biases);
+
+    const out_bytes = std.mem.sliceAsBytes(weight);
+    if (pool != null and n_groups >= 256) {
+        const Ctx = struct {
+            src: []const InputT,
+            out_bytes: []u8,
+            scales: []u16,
+            biases: []u16,
+            bits: u32,
+            group_size: u32,
+            n_groups: usize,
+            chunk: usize,
+            fn run(self: *const @This(), i: usize) void {
+                const g0 = i * self.chunk;
+                const g1 = @min(self.n_groups, g0 + self.chunk);
+                dispatchQuantizeGroups(InputT, self.bits, self.group_size, self.src, self.out_bytes, self.scales, self.biases, g0, g1);
+            }
+        };
+        const chunk: usize = 64;
+        const tasks = (n_groups + chunk - 1) / chunk;
+        var ctx = Ctx{
+            .src = src,
+            .out_bytes = out_bytes,
+            .scales = scales,
+            .biases = biases,
+            .bits = bits,
+            .group_size = group_size,
+            .n_groups = n_groups,
+            .chunk = chunk,
+        };
+        pool.?.run(tasks, &ctx, Ctx.run);
+    } else {
+        dispatchQuantizeGroups(InputT, bits, group_size, src, out_bytes, scales, biases, 0, n_groups);
+    }
+
+    return .{
+        .weight = weight,
+        .scales = scales,
+        .biases = biases,
+        .rows = rows,
+        .w_cols = w_cols,
+        .s_cols = s_cols,
+    };
+}
+
+/// Affine-quantizes row-major BF16 `[rows, cols]` into packed `u32` + BF16 `scales`/`biases`.
+pub fn quantizeBf16(
+    allocator: std.mem.Allocator,
+    raw_bf16: []const u16,
+    rows: usize,
+    cols: usize,
+    bits: u32,
+    group_size: u32,
+    pool: ?*pool_mod.Pool,
+) !Quantized {
+    return quantizeImpl(u16, allocator, raw_bf16, rows, cols, bits, group_size, pool);
+}
+
+/// Affine-quantizes row-major F32 `[rows, cols]` into packed `u32` + BF16 `scales`/`biases`.
+pub fn quantizeF32(
+    allocator: std.mem.Allocator,
+    raw_f32: []const f32,
+    rows: usize,
+    cols: usize,
+    bits: u32,
+    group_size: u32,
+    pool: ?*pool_mod.Pool,
+) !Quantized {
+    return quantizeImpl(f32, allocator, raw_f32, rows, cols, bits, group_size, pool);
+}
+
+inline fn unpackGroupBits(comptime bits: u32, in_bytes: []const u8, q: []u8) void {
+    switch (bits) {
+        2 => {
+            var j: usize = 0;
+            var qi: usize = 0;
+            while (qi < q.len) : ({
+                qi += 16;
+                j += 4;
+            }) {
+                const w = std.mem.readInt(u32, in_bytes[j..][0..4], .little);
+                inline for (0..16) |k| q[qi + k] = @truncate((w >> @as(u5, @intCast(k * 2))) & 0x3);
+            }
+        },
+        3 => {
+            var j: usize = 0;
+            var qi: usize = 0;
+            while (qi < q.len) : ({
+                qi += 8;
+                j += 3;
+            }) {
+                const w: u32 = @as(u32, in_bytes[j]) | (@as(u32, in_bytes[j + 1]) << 8) | (@as(u32, in_bytes[j + 2]) << 16);
+                inline for (0..8) |k| q[qi + k] = @truncate((w >> @as(u5, @intCast(k * 3))) & 0x7);
+            }
+        },
+        4 => {
+            var j: usize = 0;
+            var qi: usize = 0;
+            while (qi < q.len) : ({
+                qi += 8;
+                j += 4;
+            }) {
+                const w = std.mem.readInt(u32, in_bytes[j..][0..4], .little);
+                inline for (0..8) |k| q[qi + k] = @truncate((w >> @as(u5, @intCast(k * 4))) & 0xF);
+            }
+        },
+        5 => {
+            var j: usize = 0;
+            var qi: usize = 0;
+            while (qi < q.len) : ({
+                qi += 8;
+                j += 5;
+            }) {
+                const w: u64 = @as(u64, in_bytes[j]) |
+                    (@as(u64, in_bytes[j + 1]) << 8) |
+                    (@as(u64, in_bytes[j + 2]) << 16) |
+                    (@as(u64, in_bytes[j + 3]) << 24) |
+                    (@as(u64, in_bytes[j + 4]) << 32);
+                inline for (0..8) |k| q[qi + k] = @truncate((w >> @as(u6, @intCast(k * 5))) & 0x1F);
+            }
+        },
+        6 => {
+            var j: usize = 0;
+            var qi: usize = 0;
+            while (qi < q.len) : ({
+                qi += 4;
+                j += 3;
+            }) {
+                const w: u32 = @as(u32, in_bytes[j]) | (@as(u32, in_bytes[j + 1]) << 8) | (@as(u32, in_bytes[j + 2]) << 16);
+                inline for (0..4) |k| q[qi + k] = @truncate((w >> @as(u5, @intCast(k * 6))) & 0x3F);
+            }
+        },
+        8 => {
+            @memcpy(q, in_bytes[0..q.len]);
+        },
+        else => unreachable,
+    }
+}
+
+fn dequantizeGroups(
+    comptime bits: u32,
+    comptime group_size: u32,
+    weight_bytes: []const u8,
+    scales: []const u16,
+    biases: []const u16,
+    dst: []f32,
+) void {
+    const group_in_bytes: usize = group_size * bits / 8;
+    const n_groups = scales.len;
+    var q_buf: [group_size]u8 = undefined;
+    for (0..n_groups) |g| {
+        const s_v: Vec8 = @splat(bf16ToF32(scales[g]));
+        const b_v: Vec8 = @splat(bf16ToF32(biases[g]));
+        unpackGroupBits(bits, weight_bytes[g * group_in_bytes ..][0..group_in_bytes], &q_buf);
+        const out_g = dst[g * group_size ..][0..group_size];
+        var j: usize = 0;
+        while (j < group_size) : (j += 8) {
+            const qv: @Vector(8, u8) = q_buf[j..][0..8].*;
+            const qf: Vec8 = @floatFromInt(qv);
+            out_g[j..][0..8].* = qf * s_v + b_v;
+        }
+    }
+}
+
+/// Dequantizes packed affine `weight` `[rows, cols * bits / 32]` + BF16 `scales`/`biases`
+/// `[rows, cols / group_size]` into row-major F32 `dst` `[rows, cols]`.
+pub fn dequantizeToF32(
+    weight: []const u32,
+    scales: []const u16,
+    biases: []const u16,
+    rows: usize,
+    cols: usize,
+    bits: u32,
+    group_size: u32,
+    dst: []f32,
+) !void {
+    try validateGeometry(rows, cols, bits, group_size);
+    const w_cols = cols * bits / 32;
+    const s_cols = cols / group_size;
+    if (weight.len != rows * w_cols or scales.len != rows * s_cols or biases.len != rows * s_cols or dst.len != rows * cols) {
+        return error.ShapeMismatch;
+    }
+    const wb = std.mem.sliceAsBytes(weight);
+    switch (bits) {
+        2 => switch (group_size) {
+            32 => dequantizeGroups(2, 32, wb, scales, biases, dst),
+            64 => dequantizeGroups(2, 64, wb, scales, biases, dst),
+            128 => dequantizeGroups(2, 128, wb, scales, biases, dst),
+            else => unreachable,
+        },
+        3 => switch (group_size) {
+            32 => dequantizeGroups(3, 32, wb, scales, biases, dst),
+            64 => dequantizeGroups(3, 64, wb, scales, biases, dst),
+            128 => dequantizeGroups(3, 128, wb, scales, biases, dst),
+            else => unreachable,
+        },
+        4 => switch (group_size) {
+            32 => dequantizeGroups(4, 32, wb, scales, biases, dst),
+            64 => dequantizeGroups(4, 64, wb, scales, biases, dst),
+            128 => dequantizeGroups(4, 128, wb, scales, biases, dst),
+            else => unreachable,
+        },
+        5 => switch (group_size) {
+            32 => dequantizeGroups(5, 32, wb, scales, biases, dst),
+            64 => dequantizeGroups(5, 64, wb, scales, biases, dst),
+            128 => dequantizeGroups(5, 128, wb, scales, biases, dst),
+            else => unreachable,
+        },
+        6 => switch (group_size) {
+            32 => dequantizeGroups(6, 32, wb, scales, biases, dst),
+            64 => dequantizeGroups(6, 64, wb, scales, biases, dst),
+            128 => dequantizeGroups(6, 128, wb, scales, biases, dst),
+            else => unreachable,
+        },
+        8 => switch (group_size) {
+            32 => dequantizeGroups(8, 32, wb, scales, biases, dst),
+            64 => dequantizeGroups(8, 64, wb, scales, biases, dst),
+            128 => dequantizeGroups(8, 128, wb, scales, biases, dst),
+            else => unreachable,
+        },
+        else => unreachable,
+    }
+}
+
+const testing = std.testing;
+
+test "affine: rintF32 and rintF32Vec match IEEE-754 round-to-nearest-even" {
+    const cases = [_][2]f32{
+        .{ 0.0, 0.0 },
+        .{ -0.0, -0.0 },
+        .{ 0.5, 0.0 },
+        .{ 1.5, 2.0 },
+        .{ 2.5, 2.0 },
+        .{ 3.5, 4.0 },
+        .{ -0.5, 0.0 },
+        .{ -1.5, -2.0 },
+        .{ -2.5, -2.0 },
+        .{ 127.499, 127.0 },
+        .{ 127.5, 128.0 },
+        .{ 1.0e7, 1.0e7 },
+        .{ -1.0e7, -1.0e7 },
+    };
+    for (cases) |c| {
+        try testing.expectEqual(c[1], rintF32(c[0]));
+        const v = rintF32Vec(@splat(c[0]));
+        try testing.expectEqual(c[1], v[0]);
+    }
+}
+
+test "affine: round-trip accuracy and packing across all supported bits and group sizes" {
+    const a = testing.allocator;
+    const rows: usize = 8;
+    const cols: usize = 128;
+    const src = try a.alloc(f32, rows * cols);
+    defer a.free(src);
+    for (src, 0..) |*v, i| {
+        const x: f32 = @floatFromInt(@as(i32, @intCast(i % 97)) - 48);
+        v.* = x * 0.03125;
+    }
+
+    const bit_list = [_]u32{ 2, 3, 4, 5, 6, 8 };
+    const gs_list = [_]u32{ 32, 64, 128 };
+    const dst = try a.alloc(f32, rows * cols);
+    defer a.free(dst);
+
+    for (bit_list) |bits| {
+        const tol: f32 = if (bits >= 8) 0.02 else if (bits >= 6) 0.06 else if (bits >= 4) 0.25 else 0.75;
+        for (gs_list) |gs| {
+            var q = try quantizeF32(a, src, rows, cols, bits, gs, null);
+            defer q.deinit(a);
+            try dequantizeToF32(q.weight, q.scales, q.biases, rows, cols, bits, gs, dst);
+            var max_err: f32 = 0;
+            for (src, dst) |s, d| max_err = @max(max_err, @abs(s - d));
+            try testing.expect(max_err <= tol);
+        }
+    }
+}
+
+test "affine: constant zero and non-zero constant groups stay finite" {
+    const a = testing.allocator;
+    var zeros: [64]u16 = @splat(0);
+    var q0 = try quantizeBf16(a, &zeros, 1, 64, 4, 64, null);
+    defer q0.deinit(a);
+    var out0: [64]f32 = undefined;
+    try dequantizeToF32(q0.weight, q0.scales, q0.biases, 1, 64, 4, 64, &out0);
+    for (out0) |v| try testing.expectEqual(@as(f32, 0.0), v);
+
+    var ones: [64]u16 = @splat(bf16FromF32(2.0));
+    var q1 = try quantizeBf16(a, &ones, 1, 64, 8, 64, null);
+    defer q1.deinit(a);
+    var out1: [64]f32 = undefined;
+    try dequantizeToF32(q1.weight, q1.scales, q1.biases, 1, 64, 8, 64, &out1);
+    for (out1) |v| try testing.expectApproxEqAbs(@as(f32, 2.0), v, 1e-2);
+}

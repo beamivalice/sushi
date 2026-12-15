@@ -1,0 +1,373 @@
+//! Lightweight direct-Metal runtime for `src/encoder/` built directly over `src/metal.zig`.
+//!
+//! Provides a dedicated Metal command queue (with an optional lazily-created secondary queue),
+//! a thread-safe runtime MSL pipeline cache (`MTLMathModeSafe`), a reusable unified-memory
+//! `MTLBuffer` pool + peak-byte tracking, and zero MLX dependencies.
+const std = @import("std");
+pub const metal = @import("mlx_host").metal;
+
+/// Returns true when GPU execution is disabled (`SUSHI_NO_GPU=1`) or Metal is unavailable.
+pub fn noGpuBackend() bool {
+    if (std.c.getenv("SUSHI_NO_GPU")) |v| {
+        const s = std.mem.span(v);
+        if (s.len > 0 and !std.mem.eql(u8, s, "0") and !std.ascii.eqlIgnoreCase(s, "false")) return true;
+    }
+    _ = metal.device() catch return true;
+    return false;
+}
+
+/// Test helper: skips the test cleanly when no Metal GPU backend is available.
+pub fn requireGpu() error{SkipZigTest}!void {
+    if (noGpuBackend()) return error.SkipZigTest;
+}
+
+/// Grow-only unified-memory `MTLBuffer` handle reused across steps (zero per-step alloc/free).
+pub const ReusableBuf = struct {
+    buf: ?metal.Buffer = null,
+    cap: usize = 0,
+
+    pub fn ensure(self: *ReusableBuf, ctx: *Ctx, min_bytes: usize) metal.Error!metal.Buffer {
+        const need = @max(min_bytes, 16);
+        if (self.buf) |b| {
+            if (self.cap >= need) return b;
+            ctx.releaseTracked(b, self.cap);
+            self.buf = null;
+            self.cap = 0;
+        }
+        const b = try ctx.allocTracked(need);
+        self.buf = b;
+        self.cap = need;
+        return b;
+    }
+
+    pub fn bytes(self: *const ReusableBuf) []u8 {
+        return self.buf.?.bytes();
+    }
+
+    pub fn slice(self: *const ReusableBuf, comptime T: type, count: usize) []T {
+        const raw = self.buf.?.bytes();
+        const aligned: []align(@alignOf(T)) u8 = @alignCast(raw[0 .. count * @sizeOf(T)]);
+        return std.mem.bytesAsSlice(T, aligned);
+    }
+
+    pub fn deinit(self: *ReusableBuf, ctx: *Ctx) void {
+        if (self.buf) |b| {
+            ctx.releaseTracked(b, self.cap);
+            self.buf = null;
+            self.cap = 0;
+        }
+    }
+};
+
+const PoolEntry = struct {
+    buf: metal.Buffer,
+    cap: usize,
+};
+
+/// Simple power-of-two / exact-fit freelist of unified-memory `MTLBuffer`s so transient
+/// scratch buffers avoid Metal page-table allocation churn while keeping memory bounded.
+pub const BufferPool = struct {
+    mu: std.c.pthread_mutex_t = .{},
+    free_list: std.ArrayListUnmanaged(PoolEntry) = .empty,
+    live_bytes: usize = 0,
+    peak_bytes: usize = 0,
+    cached_bytes: usize = 0,
+    max_cached_bytes: usize = 512 << 20, // 512 MiB cap for pooled idle buffers
+
+    pub fn acquire(self: *BufferPool, allocator: std.mem.Allocator, dev: *const metal.Device, min_bytes: usize) metal.Error!PoolEntry {
+        _ = allocator;
+        const need = @max(min_bytes, 16);
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        var best_idx: ?usize = null;
+        var best_cap: usize = std.math.maxInt(usize);
+        for (self.free_list.items, 0..) |entry, i| {
+            if (entry.cap >= need and entry.cap <= need *| 2 and entry.cap < best_cap) {
+                best_idx = i;
+                best_cap = entry.cap;
+            }
+        }
+        if (best_idx) |idx| {
+            const entry = self.free_list.swapRemove(idx);
+            self.cached_bytes -= entry.cap;
+            self.live_bytes += entry.cap;
+            if (self.live_bytes > self.peak_bytes) self.peak_bytes = self.live_bytes;
+            _ = std.c.pthread_mutex_unlock(&self.mu);
+            return entry;
+        }
+        _ = std.c.pthread_mutex_unlock(&self.mu);
+
+        const buf = try dev.alloc(need);
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        self.live_bytes += need;
+        if (self.live_bytes > self.peak_bytes) self.peak_bytes = self.live_bytes;
+        _ = std.c.pthread_mutex_unlock(&self.mu);
+        return .{ .buf = buf, .cap = need };
+    }
+
+    pub fn release(self: *BufferPool, allocator: std.mem.Allocator, entry: PoolEntry) void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        self.live_bytes -|= entry.cap;
+        if (self.cached_bytes + entry.cap <= self.max_cached_bytes) {
+            if (self.free_list.append(allocator, entry)) |_| {
+                self.cached_bytes += entry.cap;
+                _ = std.c.pthread_mutex_unlock(&self.mu);
+                return;
+            } else |_| {}
+        }
+        _ = std.c.pthread_mutex_unlock(&self.mu);
+        entry.buf.release();
+    }
+
+    pub fn noteAlloc(self: *BufferPool, bytes_n: usize) void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        self.live_bytes += bytes_n;
+        if (self.live_bytes > self.peak_bytes) self.peak_bytes = self.live_bytes;
+        _ = std.c.pthread_mutex_unlock(&self.mu);
+    }
+
+    pub fn noteFree(self: *BufferPool, bytes_n: usize) void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        self.live_bytes -|= bytes_n;
+        _ = std.c.pthread_mutex_unlock(&self.mu);
+    }
+
+    pub fn peakBytes(self: *BufferPool) usize {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        return self.peak_bytes;
+    }
+
+    pub fn drain(self: *BufferPool, allocator: std.mem.Allocator) void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        for (self.free_list.items) |entry| entry.buf.release();
+        self.free_list.deinit(allocator);
+        self.free_list = .empty;
+        self.cached_bytes = 0;
+    }
+};
+
+pub const Ctx = struct {
+    allocator: std.mem.Allocator,
+    dev: *const metal.Device,
+    queue: metal.Queue,
+    secondary_queue: ?metal.Queue = null,
+    mu: std.c.pthread_mutex_t = .{},
+    pipelines: std.StringHashMapUnmanaged(metal.Pipeline) = .empty,
+    pool: BufferPool = .{},
+
+    pub fn init(allocator: std.mem.Allocator) metal.Error!Ctx {
+        const dev = try metal.device();
+        const q = try dev.newQueue();
+        return .{
+            .allocator = allocator,
+            .dev = dev,
+            .queue = q,
+        };
+    }
+
+    pub fn deinit(self: *Ctx) void {
+        if (self.secondary_queue) |*sq| {
+            sq.deinit();
+            self.secondary_queue = null;
+        }
+        self.queue.deinit();
+        self.pool.drain(self.allocator);
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        var it = self.pipelines.iterator();
+        while (it.next()) |kv| {
+            self.allocator.free(kv.key_ptr.*);
+            kv.value_ptr.release();
+        }
+        self.pipelines.deinit(self.allocator);
+        _ = std.c.pthread_mutex_unlock(&self.mu);
+    }
+
+    /// Returns a cached compute pipeline by `key`, compiling `source` -> `entry` once on first use.
+    pub fn getOrCompile(
+        self: *Ctx,
+        key: []const u8,
+        source: [:0]const u8,
+        entry: [:0]const u8,
+        safe_math: bool,
+    ) (metal.Error || error{OutOfMemory})!metal.Pipeline {
+        {
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            defer _ = std.c.pthread_mutex_unlock(&self.mu);
+            if (self.pipelines.get(key)) |p| return p;
+        }
+
+        const lib = try self.dev.compileSource(source, safe_math);
+        defer lib.release();
+        const pipe = try self.dev.pipelineOf(lib, entry);
+        errdefer pipe.release();
+
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        if (self.pipelines.get(key)) |existing| {
+            pipe.release();
+            return existing;
+        }
+        const key_owned = try self.allocator.dupe(u8, key);
+        errdefer self.allocator.free(key_owned);
+        try self.pipelines.put(self.allocator, key_owned, pipe);
+        return pipe;
+    }
+
+    /// Compiles a multi-kernel MSL library once and caches every named entry under `<prefix>:<entry>`.
+    pub fn compileEntries(
+        self: *Ctx,
+        prefix: []const u8,
+        source: [:0]const u8,
+        entries: []const [:0]const u8,
+        safe_math: bool,
+    ) (metal.Error || error{OutOfMemory})!void {
+        var all_cached = true;
+        {
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            defer _ = std.c.pthread_mutex_unlock(&self.mu);
+            for (entries) |entry| {
+                var kbuf: [256]u8 = undefined;
+                const k = std.fmt.bufPrint(&kbuf, "{s}:{s}", .{ prefix, entry }) catch continue;
+                if (!self.pipelines.contains(k)) {
+                    all_cached = false;
+                    break;
+                }
+            }
+        }
+        if (all_cached) return;
+
+        const lib = try self.dev.compileSource(source, safe_math);
+        defer lib.release();
+        for (entries) |entry| {
+            var kbuf: [256]u8 = undefined;
+            const k = std.fmt.bufPrint(&kbuf, "{s}:{s}", .{ prefix, entry }) catch return error.OutOfMemory;
+            const pipe = try self.dev.pipelineOf(lib, entry);
+            errdefer pipe.release();
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            defer _ = std.c.pthread_mutex_unlock(&self.mu);
+            if (self.pipelines.contains(k)) {
+                pipe.release();
+                continue;
+            }
+            const key_owned = try self.allocator.dupe(u8, k);
+            errdefer self.allocator.free(key_owned);
+            try self.pipelines.put(self.allocator, key_owned, pipe);
+        }
+    }
+
+    pub fn getCached(self: *Ctx, key: []const u8) ?metal.Pipeline {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        return self.pipelines.get(key);
+    }
+
+    pub fn allocTracked(self: *Ctx, min_bytes: usize) metal.Error!metal.Buffer {
+        const b = try self.dev.alloc(min_bytes);
+        self.pool.noteAlloc(min_bytes);
+        return b;
+    }
+
+    pub fn releaseTracked(self: *Ctx, buf: metal.Buffer, cap: usize) void {
+        buf.release();
+        self.pool.noteFree(cap);
+    }
+
+    pub fn acquirePooled(self: *Ctx, min_bytes: usize) metal.Error!PoolEntry {
+        return self.pool.acquire(self.allocator, self.dev, min_bytes);
+    }
+
+    pub fn releasePooled(self: *Ctx, entry: PoolEntry) void {
+        self.pool.release(self.allocator, entry);
+    }
+
+    pub fn begin(self: *Ctx) metal.Pass {
+        return self.queue.begin();
+    }
+
+    pub fn beginSecondary(self: *Ctx) metal.Error!metal.Pass {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        if (self.secondary_queue == null) {
+            self.secondary_queue = try self.dev.newQueue();
+        }
+        const sq = &self.secondary_queue.?;
+        _ = std.c.pthread_mutex_unlock(&self.mu);
+        return sq.begin();
+    }
+
+    /// Waits for all work previously committed to the primary encoder queue to complete.
+    pub fn sync(self: *Ctx) metal.Error!void {
+        const pass = self.queue.begin();
+        try pass.commit().wait();
+    }
+
+    pub fn peakAllocatedBytes(self: *Ctx) usize {
+        return @max(self.pool.peakBytes(), self.dev.currentAllocatedSize());
+    }
+};
+
+var default_mu: std.c.pthread_mutex_t = .{};
+var default_ready: std.atomic.Value(bool) = .init(false);
+var default_ctx: Ctx = undefined;
+
+/// Process-lifetime shared encoder Metal context (dedicated encoder queue + shared PSO cache).
+/// Thread-safe via double-checked atomic load + mutex.
+pub fn default() metal.Error!*Ctx {
+    if (default_ready.load(.acquire)) return &default_ctx;
+    _ = std.c.pthread_mutex_lock(&default_mu);
+    defer _ = std.c.pthread_mutex_unlock(&default_mu);
+    if (default_ready.load(.monotonic)) return &default_ctx;
+    default_ctx = try Ctx.init(std.heap.c_allocator);
+    default_ready.store(true, .release);
+    return &default_ctx;
+}
+
+const testing = std.testing;
+
+test "metal_ctx: getOrCompile caches PSO and ReusableBuf runs zero-copy compute" {
+    try requireGpu();
+    var ctx = try Ctx.init(testing.allocator);
+    defer ctx.deinit();
+
+    const src: [:0]const u8 =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void double_vals(
+        \\    device float* buf [[buffer(0)]],
+        \\    uint gid [[thread_position_in_grid]]) {
+        \\    buf[gid] = buf[gid] * 2.0f + 1.0f;
+        \\}
+    ;
+    const p1 = try ctx.getOrCompile("test_double_vals", src, "double_vals", true);
+    const p2 = try ctx.getOrCompile("test_double_vals", src, "double_vals", true);
+    try testing.expectEqual(p1.raw, p2.raw);
+    try testing.expect(p1.max_threads >= 64);
+
+    var rbuf: ReusableBuf = .{};
+    defer rbuf.deinit(&ctx);
+    const n: usize = 32;
+    const mb = try rbuf.ensure(&ctx, n * @sizeOf(f32));
+    const vals = rbuf.slice(f32, n);
+    for (vals, 0..) |*v, i| v.* = @floatFromInt(i);
+
+    const pass = ctx.begin();
+    pass.pipeline(p1);
+    pass.buffer(mb, 0, 0);
+    pass.dispatch(.{ .x = n }, .{ .x = n });
+    try pass.commit().wait();
+
+    for (vals, 0..) |v, i| {
+        try testing.expectEqual(@as(f32, @floatFromInt(i)) * 2.0 + 1.0, v);
+    }
+
+    // Secondary queue execution on the same unified buffer.
+    const pass2 = try ctx.beginSecondary();
+    pass2.pipeline(p1);
+    pass2.buffer(mb, 0, 0);
+    pass2.dispatch(.{ .x = n }, .{ .x = n });
+    try pass2.commit().wait();
+    for (vals, 0..) |v, i| {
+        const once = @as(f32, @floatFromInt(i)) * 2.0 + 1.0;
+        try testing.expectEqual(once * 2.0 + 1.0, v);
+    }
+}

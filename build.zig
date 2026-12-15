@@ -953,7 +953,7 @@ fn addArchSlice(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
 }
 
 fn addEncoderModule(b: *std.Build, host: *std.Build.Module, exl3: *std.Build.Module, device: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool) *std.Build.Module {
-    return b.createModule(.{
+    const mod = b.createModule(.{
         .root_source_file = b.path("src/encoder/root.zig"),
         .target = target,
         .optimize = optimize,
@@ -965,6 +965,8 @@ fn addEncoderModule(b: *std.Build, host: *std.Build.Module, exl3: *std.Build.Mod
             .{ .name = "sushi_device", .module = device },
         },
     });
+    if (target.result.os.tag == .macos) mod.linkFramework("Accelerate", .{});
+    return mod;
 }
 
 fn addTpShim(b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool, macos_sdk: ?[]const u8) void {
@@ -986,11 +988,6 @@ fn addMlxLib(b: *std.Build, module: *std.Build.Module) void {
     module.addIncludePath(b.path("lib/mlx/include"));
     module.addLibraryPath(b.path("lib/mlx/lib"));
     module.linkSystemLibrary("mlxc", .{ .use_pkg_config = .no });
-    if (module.resolved_target) |rt| {
-        if (rt.result.os.tag == .macos) module.linkFramework("Accelerate", .{});
-    } else if (builtin.os.tag == .macos) {
-        module.linkFramework("Accelerate", .{});
-    }
     module.addRPath(.{ .cwd_relative = "@loader_path/../../lib/mlx/lib" });
     module.addRPath(.{ .cwd_relative = "@loader_path/../../../lib/mlx/lib" });
 }
