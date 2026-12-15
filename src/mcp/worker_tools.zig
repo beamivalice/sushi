@@ -661,7 +661,7 @@ pub fn execGrep(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8, args:
         },
     };
     var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
+    defer out.deinit(allocator);
     var matches: usize = 0;
     var truncated = false;
 
@@ -673,7 +673,6 @@ pub fn execGrep(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8, args:
             const data = fr.interface.allocRemaining(allocator, .limited(GREP_MAX_FILE_BYTES)) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.StreamTooLong => {
-                    out.deinit(allocator);
                     const shown_path = if (rel_prefix.len > 0) rel_prefix else path;
                     return .{
                         .output = try std.fmt.allocPrint(allocator, "skipped {s}: file exceeds {d} byte grep limit", .{ shown_path, GREP_MAX_FILE_BYTES }),
@@ -707,7 +706,6 @@ pub fn execGrep(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8, args:
     }
 
     if (matches == 0) {
-        out.deinit(allocator);
         return .{
             .output = try std.fmt.allocPrint(allocator, "no matches for \"{s}\" in {s}", .{ pattern, path }),
             .is_error = false,
@@ -1438,4 +1436,58 @@ test "worker_tools: clipOutputOwned passthrough, oversized clipping, zero/empty 
         try std.testing.expect(succeeded);
         try std.testing.expect(oom_hits >= 2);
     }
+}
+
+test "execGrep cleans up on allocation failure with no matches" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "f.txt", .data = "hello\n" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    const args = try std.json.parseFromSlice(std.json.Value, t.allocator, "{\"pattern\":\"absent\"}", .{});
+    defer args.deinit();
+    try t.checkAllAllocationFailures(t.allocator, checkGrepNoMatch, .{ root, args.value.object });
+}
+
+fn checkGrepNoMatch(a: std.mem.Allocator, root: []const u8, args: std.json.ObjectMap) !void {
+    const result = try execGrep(a, std.testing.io, root, args);
+    defer a.free(result.output);
+    try std.testing.expect(!result.is_error);
+    try std.testing.expectEqualStrings("no matches for \"absent\" in .", result.output);
+}
+
+test "execGrep cleans up on allocation failure for oversized file and match paths" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "hit.txt", .data = "needle on line 1\n" });
+    const big = try t.allocator.alloc(u8, GREP_MAX_FILE_BYTES + 1);
+    defer t.allocator.free(big);
+    @memset(big, 'x');
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "big.txt", .data = big });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(t.io, &buf)];
+
+    const oversized_args = try std.json.parseFromSlice(std.json.Value, t.allocator, "{\"pattern\":\"needle\",\"path\":\"big.txt\"}", .{});
+    defer oversized_args.deinit();
+    try t.checkAllAllocationFailures(t.allocator, checkGrepOversized, .{ root, oversized_args.value.object });
+
+    const match_args = try std.json.parseFromSlice(std.json.Value, t.allocator, "{\"pattern\":\"needle\",\"path\":\"hit.txt\"}", .{});
+    defer match_args.deinit();
+    try t.checkAllAllocationFailures(t.allocator, checkGrepMatch, .{ root, match_args.value.object });
+}
+
+fn checkGrepOversized(a: std.mem.Allocator, root: []const u8, args: std.json.ObjectMap) !void {
+    const result = try execGrep(a, std.testing.io, root, args);
+    defer a.free(result.output);
+    try std.testing.expect(!result.is_error);
+    try std.testing.expect(std.mem.startsWith(u8, result.output, "skipped big.txt: file exceeds "));
+}
+
+fn checkGrepMatch(a: std.mem.Allocator, root: []const u8, args: std.json.ObjectMap) !void {
+    const result = try execGrep(a, std.testing.io, root, args);
+    defer a.free(result.output);
+    try std.testing.expect(!result.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "hit.txt:1: needle on line 1") != null);
 }

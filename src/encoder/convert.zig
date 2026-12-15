@@ -1,4 +1,5 @@
 const std = @import("std");
+const startDecode = @import("convert_threads.zig").startDecode;
 const metal_ctx = @import("metal_ctx.zig");
 const api = @import("sushi_exl3");
 const format = api.format;
@@ -1079,7 +1080,9 @@ pub const LayerSession = struct {
                 @memcpy(banks.suh[p][e * in ..][0..in], q.suh);
                 @memcpy(banks.svh[p][e * out ..][0..out], q.svh);
             }
-            if (self.policy.target and !unit.down) try self.decoding.append(a, try std.Thread.spawn(.{}, decodeUnit, .{ &self.ly, banks, unit }));
+            if (self.policy.target and !unit.down) {
+                try startDecode(&self.decoding, a, std.Thread.spawn, decodeUnit, .{ &self.ly, banks, unit });
+            }
             cur.release();
             pack_lap.mark(.pack);
         }
