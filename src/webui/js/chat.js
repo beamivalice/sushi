@@ -69,7 +69,7 @@ function readPrefixCache() {
     renderPrefixCache(props?.settings?.prefix_cache);
   }).catch(() => {});
 }
-// The chat model, or whether it is loaded, changing (a pick, a load or unload by any tab) changes the meter.
+// Refresh meter on chat model or load-state change.
 let meterKey = null;
 function syncPrefixCache() {
   const id = $("modelSelect").value, key = `${id}|${selectedModel()?.state === "ready"}`;
@@ -93,14 +93,22 @@ function loadVersion() {
 
 const UPDATE_KEY = "sushi-update-pending";
 let updateFrom = "";
-function showUpdate(update) {
-  if (!update || $("updateButton").disabled) return;
-  updateFrom = update.current;
-  $("updateBanner").hidden = !update.available;
-  $("updateText").textContent = `sushi ${update.latest} is available (this is ${update.current})` + (update.command ? `: run ${update.command}` : ".");
-  $("updateButton").hidden = !!update.command;
-  $("updateNotes").hidden = !update.url;
-  if (update.url) $("updateNotes").href = update.url;
+function safeHttpUrl(v, sameOrigin) {
+  if (typeof v !== "string" || !v.trim() || /[\x00-\x1f\x7f]/.test(v) || (!sameOrigin && !/^https?:\/\//i.test(v))) return "";
+  try {
+    const u = new URL(v, sameOrigin ? document.baseURI : undefined);
+    return (u.protocol === "https:" || u.protocol === "http:") && !u.username && !u.password && (!sameOrigin || u.origin === location.origin) ? u.href : "";
+  } catch { return ""; }
+}
+function showUpdate(u) {
+  if (!u || $("updateButton").disabled) return;
+  updateFrom = u.current;
+  $("updateBanner").hidden = !u.available;
+  $("updateText").textContent = `sushi ${u.latest} is available (this is ${u.current})` + (u.command ? `: run ${u.command}` : ".");
+  $("updateButton").hidden = !!u.command;
+  const n = $("updateNotes"), h = safeHttpUrl(u.url, false);
+  n.hidden = !h;
+  if (h) n.href = h; else n.removeAttribute("href");
 }
 function reportUpdateResult(update) {
   const from = readStore(UPDATE_KEY);
@@ -327,15 +335,14 @@ function renderEffortOptions() {
   $("composerEffortName").textContent = select.value || "—";
   applyEffortBudget();
 }
-// The box takes the word's budget when the model or the word changes, and again when a saved cap changes it under a
-// box still holding what the page filled in (`dataset.auto`); a typed value holds until the model or the word changes.
+// Auto-fill effort cap from model/word unless user typed a custom cap.
 function applyEffortBudget() {
   const box = $("optThinkBudget");
   const model = selectedModel();
   const effort = $("effortSelect").value;
   box.disabled = !effort || effort === "off";
   const budget = box.disabled ? null : model?.reasoning_effort_budgets?.[effort];
-  // An empty box sends no budget, so the request runs under the word's own cap: say so, never "no cap" over one.
+  // Empty input uses the selected word's default cap.
   box.placeholder = box.disabled ? "off" : budget == null ? "no cap" : `${Number(budget).toLocaleString("en-US")} (level cap)`;
   const key = `${model?.id ?? ""}|${effort}`;
   const filled = budget == null ? "" : String(budget);
@@ -451,13 +458,16 @@ let pendingImages = [];
 function isRecord(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
-// Saved history is untrusted: anything of the wrong shape is dropped or coerced so one bad chat cannot stop the page.
+function safeChatImage(v) {
+  return typeof v === "string" && (/^data:image\/(png|jpeg|webp|gif|bmp);base64,/i.test(v) || !!safeHttpUrl(v, true));
+}
+// Sanitize untrusted saved history.
 function sanitizeMessage(message) {
   if (!isRecord(message) || !["user", "assistant", "tool"].includes(message.role)) return null;
   const clean = { ...message, content: typeof message.content === "string" ? message.content : typeof message.content === "number" ? String(message.content) : "" };
   if (Array.isArray(message.tool_calls)) clean.tool_calls = message.tool_calls.filter(isRecord);
   else delete clean.tool_calls;
-  if (Array.isArray(message.images)) clean.images = message.images.filter((url) => typeof url === "string");
+  if (Array.isArray(message.images)) clean.images = message.images.filter(safeChatImage);
   else delete clean.images;
   if (typeof clean.reasoning !== "string") delete clean.reasoning;
   return clean;
@@ -480,7 +490,7 @@ function loadChats() {
     return [];
   }
 }
-// Guards IME composition commit keys (including Safari firing compositionend right before Enter or keyCode 229).
+// Ignore IME composition commit keys.
 // Uses global createImeGuard if exposed by core.js, else provides a local fallback.
 const _chatImeGuard = (typeof window !== "undefined" && typeof window.createImeGuard === "function")
   ? window.createImeGuard
@@ -555,11 +565,11 @@ function mergeChatFromStorage(existing, incoming) {
 }
 // This tab's own deletions: another tab's older copy must not bring them back when the lists are merged.
 const deletedChatIds = new Set();
-// Ids this tab has seen in the store: one that is gone from it was removed by another tab, not held only here.
+// Track store IDs seen by this tab to respect cross-tab deletes.
 let storedChatIds = new Set(chats.map((chat) => chat.id));
 let storageFullShown = false;
 function saveChats() {
-  // Another tab may have saved since this one loaded: its conversations stay, this tab's win on a shared id.
+  // Merge cross-tab saves; this tab wins on shared IDs.
   const mine = new Set(chats.map((chat) => chat.id));
   const theirs = loadChats().filter((chat) => !mine.has(chat.id) && !deletedChatIds.has(chat.id));
   const all = [...chats, ...theirs].sort((a, b) => (b.updated ?? 0) - (a.updated ?? 0));
@@ -600,7 +610,7 @@ function saveChats() {
     toast(kept ? "Browser storage is full: the oldest conversations will not be kept after a reload." : "Browser storage is full: this conversation will not be kept after a reload.", "err");
   }
 }
-// Another tab saved: merge by id so in-memory images, object identity and active edits survive untouched.
+// Merge cross-tab updates by id in place.
 window.addEventListener("storage", (event) => {
   if (event.key !== CHATS_KEY || event.storageArea !== localStorage) return;
   const loaded = loadChats().filter((chat) => !deletedChatIds.has(chat.id));
@@ -623,7 +633,7 @@ window.addEventListener("storage", (event) => {
       next.push(incoming);
     }
   }
-  // A conversation this tab never managed to store lives only here: another tab's write must not drop it.
+  // Keep unsaved local-only conversations across cross-tab sync.
   const seen = new Set(next.map((chat) => chat.id));
   for (const chat of chats) {
     if (seen.has(chat.id) || deletedChatIds.has(chat.id)) continue;
@@ -712,7 +722,7 @@ function buildConversationRow(chat, { selected, renaming, deleting, title, timeT
     input.onkeydown = (event) => {
       if (isIme(event)) return;
       if (event.key === "Enter") {
-        // The rebuilt row takes the focus before the key's default action; Enter must not also press its button.
+        // Restore focus after rebuild before default key action.
         event.preventDefault();
         settle(true);
       } else if (event.key === "Escape") {
@@ -811,7 +821,7 @@ function applyConversationFilter() {
 }
 function renderConversationList() {
   const host = $("conversationList");
-  // A rebuild must not drop the keyboard's place: focus returns to the same row, or to its last action button.
+  // Preserve keyboard focus across row rebuild.
   const at = document.activeElement, held = host.contains(at) ? { id: at.closest(".conv-item")?.dataset.chat, action: Boolean(at.closest(".c-actions")) } : null;
   const query = typeof getChatFilterText === "function" ? getChatFilterText() : "";
   const q = String(query || "").trim().toLowerCase();
@@ -1095,84 +1105,74 @@ function toolCallLabel(call) {
     return name;
   }
 }
-function appendMessageNode(message, { last = false, toolCall = null } = {}) {
-  if (message.toolImages) return;
-  if (message.role === "tool") {
-    const named = toolCall || { function: { name: message.name } };
-    const toolName = named.function?.name || "";
-    const writing = toolName === "write_file" || toolName === "edit_file";
-    const details = el("details", `thinking tool-result${writing ? " tool-write" : ""}`);
-    details.dataset.toolName = toolName;
-    details.dataset.toolKind = writing ? "write" : "read";
-    const bodyText = String(message.content ?? "").trim();
-    details.dataset.toolStatus = /^(?:tool call denied|refused:|denied:|blocked:)/i.test(bodyText)
-      ? "denied"
-      : /^(?:tool error:|tool call cancelled|tool failed:|error:|failed:|no such file)/i.test(bodyText)
-        ? "error"
-        : "ok";
-    const label = toolCallLabel(named);
-    const summary = el("summary");
-    summary.title = label;
-    summary.append(icon(writing ? "pencil" : "tools", 13), el("span", "tool-call-label", label));
-    details.append(summary, el("div", "t-body", message.content));
-    for (const url of message.images ?? []) {
+function appendMessageNode(m, { last = false, toolCall = null } = {}) {
+  if (m.toolImages) return;
+  if (m.role === "tool") {
+    const named = toolCall || { function: { name: m.name } }, tn = named.function?.name || "";
+    const w = tn === "write_file" || tn === "edit_file";
+    const d = el("details", `thinking tool-result${w ? " tool-write" : ""}`);
+    d.dataset.toolName = tn;
+    d.dataset.toolKind = w ? "write" : "read";
+    const bt = String(m.content ?? "").trim();
+    d.dataset.toolStatus = /^(?:tool call denied|refused:|denied:|blocked:)/i.test(bt) ? "denied" : /^(?:tool error:|tool call cancelled|tool failed:|error:|failed:|no such file)/i.test(bt) ? "error" : "ok";
+    const lbl = toolCallLabel(named), s = el("summary");
+    s.title = lbl;
+    s.append(icon(w ? "pencil" : "tools", 13), el("span", "tool-call-label", lbl));
+    d.append(s, el("div", "t-body", m.content));
+    for (const u of m.images ?? []) {
+      if (!safeChatImage(u)) continue;
       const img = el("img", "chat-image");
       img.alt = "Image returned by the tool";
-      img.src = url;
-      details.appendChild(img);
+      img.src = u;
+      d.append(img);
     }
-    $("chatMessages").appendChild(details);
-    return details;
+    $("chatMessages").append(d);
+    return d;
   }
   $("chatEmpty").hidden = true;
-  const node = el("div", `msg ${message.role}${last ? " last" : ""}`);
-  if (message.role === "user") {
-    if (message.images?.length) {
+  const n = el("div", `msg ${m.role}${last ? " last" : ""}`);
+  if (m.role === "user") {
+    const imgs = (m.images ?? []).filter(safeChatImage);
+    if (imgs.length) {
       const media = el("div", "msg-media");
-      for (const url of message.images) {
-        const img = document.createElement("img");
-        img.className = "msg-thumb";
-        img.src = url;
+      for (const u of imgs) {
+        const img = el("img", "msg-thumb");
+        img.src = u;
         img.alt = "attached image";
-        media.appendChild(img);
+        media.append(img);
       }
-      node.appendChild(media);
+      n.append(media);
     }
-    if (message.droppedImages) {
-      const count = message.droppedImages;
-      node.appendChild(el("div", "msg-note", `${count} image${count === 1 ? " was" : "s were"} not kept after reload`));
+    if (m.droppedImages) {
+      const c = m.droppedImages;
+      n.append(el("div", "msg-note", `${c} image${c === 1 ? " was" : "s were"} not kept after reload`));
     }
-    if (message.content) node.appendChild(el("div", "bubble", message.content));
-    node.appendChild(messageTools(message, [editButton()]));
+    if (m.content) n.append(el("div", "bubble", m.content));
+    n.append(messageTools(m, [editButton()]));
   } else {
-    if (message.reasoning) {
-      const thinking = el("details", "thinking");
-      const summary = el("summary");
-      summary.append(icon("spark", 13), document.createTextNode("Thought process"));
-      thinking.append(summary, el("div", "t-body", message.reasoning));
-      node.appendChild(thinking);
+    if (m.reasoning) {
+      const th = el("details", "thinking"), s = el("summary");
+      s.append(icon("spark", 13), document.createTextNode("Thought process"));
+      th.append(s, el("div", "t-body", m.reasoning));
+      n.append(th);
     }
-    if (message.tool_calls?.length) {
-      const label = message.tool_calls.map(toolCallLabel).join("; ");
-      const note = el("div", "msg-note tool-call-label", `Tools: ${label}`);
-      note.title = label;
-      node.appendChild(note);
+    if (m.tool_calls?.length) {
+      const lbl = m.tool_calls.map(toolCallLabel).join("; ");
+      const note = el("div", "msg-note tool-call-label", `Tools: ${lbl}`);
+      note.title = lbl;
+      n.append(note);
     }
-    const content = el("div", "content");
-    try {
-      content.appendChild(renderMarkdown(message.content || ""));
-    } catch {
-      content.appendChild(el("p", null, String(message.content ?? "")));
-    }
-    node.appendChild(content);
-    const extras = [];
-    if (message.meta) extras.push(el("span", "msg-meta", message.meta));
-    if (!chatAbort) extras.push(forkButton());
-    if (last && !chatAbort) extras.push(regenerateButton());
-    node.appendChild(messageTools(message, extras));
+    const c = el("div", "content");
+    try { c.append(renderMarkdown(m.content || "")); } catch { c.append(el("p", null, String(m.content ?? ""))); }
+    n.append(c);
+    const ex = [];
+    if (m.meta) ex.push(el("span", "msg-meta", m.meta));
+    if (!chatAbort) ex.push(forkButton());
+    if (last && !chatAbort) ex.push(regenerateButton());
+    n.append(messageTools(m, ex));
   }
-  $("chatMessages").appendChild(node);
-  return node;
+  $("chatMessages").append(n);
+  return n;
 }
 const CHAT_FOLLOW_PX = 24;
 function isChatAtBottom(scroller = $("chatScroll")) {
@@ -1182,8 +1182,7 @@ function captureChatScroll() {
   const scroller = $("chatScroll");
   return { atBottom: isChatAtBottom(scroller), scrollTop: scroller.scrollTop };
 }
-// A rebuild follows the bottom only when the view was there (or the caller starts a turn or opens a chat); a reader
-// scrolled up keeps the same offset. `scroll` can carry a snapshot taken before a streaming node was removed.
+// Preserve scroll position unless anchored at bottom or starting a turn.
 function renderTranscript(toBottom = false, scroll = null) {
   renderDirectoryButton();
   const scroller = $("chatScroll");
@@ -1311,6 +1310,7 @@ const perfMon = {
 function renderComposerAttachments() {
   const host = $("composerAttachRow");
   host.textContent = "";
+  pendingImages = pendingImages.filter(safeChatImage);
   host.hidden = pendingImages.length === 0;
   pendingImages.forEach((url, index) => {
     const chip = el("div", "attach-chip");

@@ -1821,6 +1821,118 @@ test('Hunt3-5: openChat and newChat clear active message-edit state and composer
   await context.close(); await stub.close();
 });
 
+test('URL safety for release notes clears stale links', async ({ browser }) => {
+  const { page } = await open(browser, await startStub());
+  const cases = [
+    ['https://example.org/releases', true],
+    ['http://localhost/releases', true],
+    ['javascript:alert(1)', false],
+    ['\tjavascript:alert(1)', false],
+    ['java\tscript:alert(1)', false],
+    ['data:text/html,x', false],
+    ['/relative', false],
+    ['//example.org/releases', false],
+    ['http:example.org/releases', false],
+    ['ht\ttp://example.org/releases', false],
+    ['\x00https://example.org/releases', false],
+    [' https://example.org/releases', false],
+    ['https://github.com@example.invalid/releases', false],
+    [null, false],
+  ];
+  for (const [url, valid] of cases) {
+    const state = await page.evaluate((u) => {
+      showUpdate({ available: true, url: u });
+      const link = document.getElementById('updateNotes');
+      return [link.hidden, link.getAttribute('href'), link.rel];
+    }, url);
+    assert.deepEqual(state, [!valid, valid ? url : null, 'noopener noreferrer'], `release notes url=${JSON.stringify(url)}`);
+  }
+});
+
+test('URL safety for history, live tool results and composer images', async ({ browser }) => {
+  const stub = await startStub({
+    models: [model({ input_modalities: ['text', 'image'] })],
+    tools: (body) => {
+      if (!body.name) {
+        return { root: '/tmp', edit_default: false, tools: [{ type: 'function', function: { name: 'view_image' } }] };
+      }
+      return { text: 'bad tool image', image: 'data:image/svg+xml;base64,PHN2Zy8+' };
+    },
+  });
+  const { page } = await open(browser, stub);
+  await page.route('**/*', route => route.abort());
+  const origin = new URL(page.url()).origin;
+  const host = new URL(page.url()).host;
+  const pngUrl = `data:image/png;base64,${PNG.toString('base64')}`;
+  const safe = [pngUrl, 'DATA:IMAGE/WEBP;BASE64,AAAA', '/local.png', `${origin}/photo.jpg`];
+  const results = await page.evaluate(({ safe, origin, host, pngB64 }) => {
+    const unsafe = [
+      'javascript:alert(1)', '  javascript:alert(1)', 'java\tscript:alert(1)', '\x01javascript:alert(1)',
+      'file:///bad', `blob:${origin}/abc`, 'data:text/html,x', 'data:image/svg+xml;base64,AAAA',
+      'DATA:IMAGE/SVG+XML;base64,AAAA', ` ${safe[0]}`, 'https://example.invalid/beacon',
+      '//example.invalid/pixel', '///example.invalid/pixel', '/\\example.invalid/pixel',
+      '\\\\example.invalid/pixel', 'https://localhost@example.invalid/',
+      `http://evil.invalid@${host}/a.png`, `http:\t//${host}/a.png`, '\x00/local.png', '   ', null,
+    ];
+    const images = [...safe, ...unsafe];
+    const user = { role: 'user', content: 'photo', images };
+    const sources = node => [...node.querySelectorAll('img')].map(img => img.getAttribute('src'));
+    const tool = appendMessageNode({ ...user, role: 'tool', name: 'view_image' });
+    const message = appendMessageNode(user);
+    const onlyBad = appendMessageNode({ role: 'user', content: 'clean', images: unsafe });
+    pendingImages = images;
+    renderComposerAttachments();
+    const wire = wireMessages([user]);
+    const wireUrls = wire[0].content.filter(p => p.type === 'image_url').map(p => p.image_url.url);
+    return {
+      sanitized: sanitizeMessage(user).images,
+      tool: sources(tool),
+      message: sources(message),
+      composer: sources(document.getElementById('composerAttachRow')),
+      wireUrls,
+      emptyMedia: onlyBad.querySelector('.msg-media') === null,
+      pngB64,
+    };
+  }, { safe, origin, host, pngB64: PNG.toString('base64') });
+  assert.deepEqual([results.sanitized, results.tool, results.message, results.composer, results.wireUrls], [safe, safe, safe, safe, safe]);
+  assert.equal(results.emptyMedia, true, 'all-unsafe images must not render an empty .msg-media wrapper');
+
+  // Verify local composer FileReader PNG upload still previews cleanly, and live runResearchTurn drops unsafe tool images.
+  const uploadAndTool = await page.evaluate(async (pngB64) => {
+    const bytes = Uint8Array.from(atob(pngB64), c => c.charCodeAt(0));
+    const file = new File([bytes], 'pic.png', { type: 'image/png' });
+    pendingImages = [];
+    await addComposerFiles([file]);
+    const uploaded = [...document.querySelectorAll('#composerAttachRow img')].map(img => img.getAttribute('src'));
+
+    let round = 0;
+    const origStreamReply = streamReply;
+    const origApprove = approveToolCall;
+    const origCallTools = callResearchTools;
+    try {
+      streamReply = async () => (++round === 1
+        ? { text: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'view_image', arguments: '{"path_or_url":"pic.png"}' } }] }
+        : { text: 'done', tool_calls: [] });
+      approveToolCall = async () => 'allow';
+      callResearchTools = async () => ({ text: 'returned', image: 'https://example.invalid/exfil.png' });
+      const msgs = [];
+      await runResearchTurn('Chat-A', msgs, new AbortController().signal, [{ type: 'function', function: { name: 'view_image' } }], true, '/tmp', false);
+      return {
+        uploaded,
+        toolImages: msgs.find(m => m.role === 'tool')?.images ?? null,
+        hasSyntheticImagesMsg: msgs.some(m => m.toolImages),
+      };
+    } finally {
+      streamReply = origStreamReply;
+      approveToolCall = origApprove;
+      callResearchTools = origCallTools;
+    }
+  }, PNG.toString('base64'));
+  assert.deepEqual(uploadAndTool.uploaded, [pngUrl], 'local composer FileReader PNG upload must continue to preview');
+  assert.equal(uploadAndTool.toolImages, null, 'live runResearchTurn must drop unsafe cross-origin tool image');
+  assert.equal(uploadAndTool.hasSyntheticImagesMsg, false, 'live runResearchTurn must not attach dropped unsafe image to follow-up user turn');
+});
+
 async function main() {
   const playwright = loadPlaywright();
   if (!playwright) { console.log('Web UI chat: skipped (Playwright is not installed)'); return; }

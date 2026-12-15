@@ -8,7 +8,7 @@ const html = assembleWebuiHtml();
 const app = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 const purifier = html.match(/<script id="dompurify">([\s\S]*?)<\/script>/)?.[1] || '';
 const helpers = app.slice(app.indexOf('function icon('), app.indexOf('async function copyText('));
-const renderer = app.slice(app.indexOf('function inlineNodes('), app.indexOf('function readSsePayloads('));
+const renderer = app.slice(app.indexOf('function maskCodeSpans('), app.indexOf('function readSsePayloads('));
 // Node-level checks for the Board Workers "Active" time formatters (pure functions, no DOM).
 {
   const vm = require('node:vm');

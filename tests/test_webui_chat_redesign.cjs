@@ -671,7 +671,7 @@ function main() {
 
   // 6. Streaming incremental block freezing + thinkingBody Text.appendData + markdown indentOf/tableCells
   {
-    const mdStart = mainScript.indexOf('function inlineNodes(');
+    const mdStart = mainScript.indexOf('function maskCodeSpans(');
     const mdEnd = mainScript.indexOf('function readSsePayloads(');
     const svStart = mainScript.indexOf('function createStreamingView(');
     const svEnd = mainScript.indexOf('function replyMeta(');

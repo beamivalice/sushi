@@ -226,7 +226,7 @@ function wireMessages(history) {
   if (system) out.push({ role: "system", content: system });
   for (const message of history) {
     if (message.role === "user") {
-      const images = message.images ?? [];
+      const images = typeof safeChatImage === "function" ? (message.images ?? []).filter(safeChatImage) : (message.images ?? []);
       if (!images.length) {
         // Images are not kept across a reload; the model is told, instead of getting an empty message.
         const gone = message.droppedImages ? `[${message.droppedImages === 1 ? "an attached image is" : `${message.droppedImages} attached images are`} no longer available]` : "";
@@ -906,16 +906,17 @@ async function runResearchTurn(model, messages, signal, tools, vision, directory
         }
       }
       const isRemoteViewImage = call.function.name === "view_image" && !!outUrl;
+      const image = output.image && safeChatImage(output.image) ? output.image : null;
       const toolMsg = {
         role: "tool",
         tool_call_id: call.id,
         name: call.function.name,
         content: output.text,
         ...(isRemoteViewImage ? { outboundUrl: true } : {}),
-        ...(output.image ? { images: [output.image] } : {}),
+        ...(image ? { images: [image] } : {}),
       };
       messages.push(toolMsg);
-      if (output.image) images.push(output.image);
+      if (image) images.push(image);
       appendTurnMessage(toolMsg, messages.length - 1, { toolCall: call });
     }
     if (images.length) messages.push({ role: "user", content: "Images returned by the tools:", images, toolImages: true });
@@ -969,7 +970,7 @@ async function runTurn(chat) {
 }
 async function sendChat(text) {
   const content = text.trim();
-  const images = pendingImages.slice();
+  const images = pendingImages.filter(safeChatImage);
   if (!content && !images.length) return;
   if (!$("modelSelect").value) {
     noChatModel();
