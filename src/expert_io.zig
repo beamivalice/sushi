@@ -292,8 +292,8 @@ pub const CancelWatch = struct {
 pub const FillOptions = struct {
     workers: usize = 8,
     queue_capacity: usize = 1,
-    bounce_cap: usize = 64 * 1024 * 1024,
-    coalesce_max: u64 = 64 * 1024 * 1024,
+    bounce_cap: usize = 16 * 1024 * 1024,
+    coalesce_max: u64 = 16 * 1024 * 1024,
     force_bounce: bool = false,
     priority: FillPriority = .serving,
 };
@@ -332,7 +332,7 @@ pub const FillPool = struct {
     job_hook: ?*const fn (*FillPool, usize) void = null,
 
     /// The coalesce window a plan for this pool's reads may use right now: `opts.coalesce_max`, clamped to the SSD
-    /// governor's expert cap while KV offload is active (unchanged, 64 MiB by default, when it is not).
+    /// governor's expert cap while KV offload is active (unchanged, 16 MiB by default, when it is not).
     pub fn effectiveCoalesceMax(self: *const FillPool) u64 {
         return ssd_io_governor.global().effectiveExpertCoalesceMax(self.opts.coalesce_max);
     }

@@ -2860,6 +2860,8 @@ fn modelFlagsMask(m: *const Model, cache_bias_on: bool) u32 {
         m.attn_apart,
         m.fused and dsv41_kernels.hcExpandMode() == .fp32,
         m.fused and dsv41_kernels.hcExpandMode() == .tf32,
+        m.fused and dsv41_kernels.hcExpandProbed(),
+        m.fused and !dsv41_kernels.seg_ffn_in_off,
         m.prefetch_lead_rows > 0 and dsv41_moe.prefetchRow1OnFor(cache_bias_on),
         m.prefetch_lead_rows > 0 and dsv41_moe.prefetchRow1Early(),
     };

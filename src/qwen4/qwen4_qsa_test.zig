@@ -1815,3 +1815,146 @@ test "qwen4AttnWith: Cooler batched unpadded per-slot SDPA matches solo across r
         }
     }
 }
+
+test "issue #1053: ensureQsaLayerFixed detaches shared key_buf/key_alt and qsaInstallRing/capBufAppend refuse held buffers inside active arena" {
+    try mlx.requireGpu();
+    const core = @import("../tensor/core.zig");
+    const s = mlx.engine.stream();
+    const eng_was = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer mlx.engine.enabled = eng_was;
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    const page: u64 = 1 << 20;
+    try core.arenaFor(.{ .g = page, .h = page });
+    defer core.arenaRelease() catch {};
+
+    var xfm = testTrunk("qwen4_exp");
+    xfm.allocator = testing.allocator;
+    xfm.s = s;
+    xfm.config.num_hidden_layers = 1;
+    xfm.config.indexer_compress_ratio = 4;
+    xfm.config.indexer_head_dim = 8;
+    xfm.config.indexer_n_heads = 2;
+
+    var entry: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false, .qsa_ratio = 4 };
+    defer qwen4_qsa_state.ssmFreeQsaState(&entry);
+    qwen4_qsa_state.reserveQsaHistory((&entry)[0..1], .{ .reserve = 64, .end = 64 });
+
+    {
+        const w = core.widePhase();
+        defer w.end();
+        try qwen4_store.ensureQsaLayerFixed(&entry, 1, 8, 2, 4, 64, &xfm.config, true, s);
+    }
+    const acc = qwen4_qsa_state.qsaAccel(&entry);
+    const key_ptr0 = mlx.engine.storePointer(acc.key_buf.array);
+    const alt_ptr0 = mlx.engine.storePointer(acc.key_alt.array);
+
+    // Pin external views on BOTH key_buf and key_alt (simulating hot-cache snapshot + verify capture).
+    var ext_key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ext_key);
+    try mlx.check(mlx.mlx_array_set(&ext_key, acc.key_buf.array));
+    var ext_alt = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ext_alt);
+    try mlx.check(mlx.mlx_array_set(&ext_alt, acc.key_alt.array));
+
+    // 1. Inside an active arena WITHOUT detaching first, qsaInstallRing and capBufAppend MUST refuse
+    //    with FixedBlocksHeld without mutating key_buf or escaping any arena store.
+    {
+        try core.beginWide();
+        errdefer core.abortWide();
+        {
+            var k_chunk = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(k_chunk);
+            try mlx.check(mlx.mlx_ones(&k_chunk, &[_]c_int{ 1, 4, 8 }, 3, .bfloat16, s));
+            try testing.expectError(error.FixedBlocksHeld, qwen4_qsa_state.qsaInstallRing(&xfm, &entry, k_chunk, s, false));
+            _ = core.takeRefusal();
+            try testing.expectError(error.FixedBlocksHeld, qwen4_qsa_state.capBufAppend(s, &acc.key_buf, &entry.aux_state, &acc.key_rows, k_chunk, 1, .{ .reserve = 256, .end = 256 }, 1));
+            _ = core.takeRefusal();
+        }
+        try core.endWide();
+    }
+    try testing.expectEqual(key_ptr0, mlx.engine.storePointer(acc.key_buf.array));
+    try testing.expectEqual(alt_ptr0, mlx.engine.storePointer(acc.key_alt.array));
+
+    // 2. ensureQsaLayerFixed detaches non-sole key_buf AND key_alt upfront under widePhase().
+    {
+        const w = core.widePhase();
+        defer w.end();
+        try qwen4_store.ensureQsaLayerFixed(&entry, 1, 8, 2, 4, 64, &xfm.config, true, s);
+    }
+    try testing.expect(mlx.engine.storePointer(acc.key_buf.array) != key_ptr0);
+    try testing.expect(mlx.engine.storePointer(acc.key_alt.array) != alt_ptr0);
+    try testing.expect(try mlx.engine.soleWithView(acc.key_buf.array, entry.aux_state));
+    try testing.expect(try mlx.engine.sole(acc.key_alt.array));
+
+    // 3. Subsequent qsaInstallRing inside an active arena succeeds strictly in-place with 0 escapes.
+    {
+        try core.beginWide();
+        errdefer core.abortWide();
+        {
+            var k_chunk = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(k_chunk);
+            try mlx.check(mlx.mlx_ones(&k_chunk, &[_]c_int{ 1, 4, 8 }, 3, .bfloat16, s));
+            try qwen4_qsa_state.qsaInstallRing(&xfm, &entry, k_chunk, s, false);
+        }
+        try core.endWide();
+    }
+    try testing.expectEqual(@as(c_int, 4), acc.key_rows);
+    var probe = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(probe);
+    try mlx.check(mlx.mlx_add(&probe, entry.aux_state, entry.aux_state, s));
+    try mlx.check(mlx.mlx_array_eval(probe));
+}
+
+test "issue #1053: rollbackQsaAux fallback refuses inside active narrow arena without escaping" {
+    try mlx.requireGpu();
+    const core = @import("../tensor/core.zig");
+    const s = mlx.engine.stream();
+    const eng_was = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer mlx.engine.enabled = eng_was;
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    const page: u64 = 1 << 20;
+    try core.arenaFor(.{ .g = page, .h = page });
+    defer core.arenaRelease() catch {};
+
+    var entry: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false, .qsa_ratio = 4, .qsa_hist_rows = 8 };
+    defer qwen4_qsa_state.ssmFreeQsaState(&entry);
+    {
+        const w = core.widePhase();
+        defer w.end();
+        entry.aux_state = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_ones(&entry.aux_state, &[_]c_int{ 1, 8, 8 }, 3, .bfloat16, s));
+        entry.qsa_pooled = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_ones(&entry.qsa_pooled, &[_]c_int{ 1, 2, 8 }, 3, .bfloat16, s));
+        try mlx.check(mlx.mlx_array_eval(entry.aux_state));
+        try mlx.check(mlx.mlx_array_eval(entry.qsa_pooled));
+    }
+    // Deliberately leave `acc.key_buf` missing / `acc.key_rows == 0` so `qsaResliceToKeep` returns false
+    // and `rollbackQsaAux` reaches its fallback path.
+    const aux_ptr0 = mlx.engine.storePointer(entry.aux_state);
+    const pooled_ptr0 = mlx.engine.storePointer(entry.qsa_pooled);
+
+    {
+        const ssm_cache = @import("../ssm_cache.zig");
+        try core.beginNarrow();
+        errdefer core.abortNarrow();
+        try testing.expectError(
+            error.FixedBlocksHeld,
+            ssm_cache.ssmRollbackFromCaptureWith(&entry, 1, 4, s, &qwen4_qsa_state.ssm_hooks),
+        );
+        _ = core.takeRefusal();
+        try core.endNarrow();
+    }
+    // Original persistent buffers remain untouched and bindable (never poisoned with escaped arena stores).
+    try testing.expectEqual(aux_ptr0, mlx.engine.storePointer(entry.aux_state));
+    try testing.expectEqual(pooled_ptr0, mlx.engine.storePointer(entry.qsa_pooled));
+    var sum = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sum);
+    try mlx.check(mlx.mlx_add(&sum, entry.aux_state, entry.aux_state, s));
+    try mlx.check(mlx.mlx_array_eval(sum));
+}

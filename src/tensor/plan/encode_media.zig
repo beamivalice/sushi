@@ -103,7 +103,10 @@ pub fn writeRows(media: *Arr, row0: usize, rows_3d: Arr, out_dim: u32, s: mlx.ml
     };
     _ = mlx.mlx_array_free(media.*);
     media.* = next.array;
-    try next.landed(s);
+    next.landed(s) catch |e| {
+        if (mlx.engine.isStream(s) and mlx.engine.arenaActive()) mlx.engine.dropPending(next.array);
+        return e;
+    };
 }
 
 /// Runs `encode_fn(tower, media, row0, pixels, grid_h, grid_w)` inside the measured wide arena

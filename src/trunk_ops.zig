@@ -1711,10 +1711,30 @@ pub fn applyMrope(self: *Trunk, arr: mlx.mlx_array, cos: mlx.mlx_array, sin: mlx
 /// so callers in the same family with different `mscale` values (e.g. an
 /// hd=128 attention layer applying `yarn.mscale` separately vs a QSA indexer
 /// folding `yarn_attention_factor` into angles) never alias.
-pub fn qkAngleRowsFor(self: *Trunk, family: usize, rd: c_int, base: mlx.mlx_optional_float, freqs: mlx.mlx_array, offset: c_int, rows: c_int, mscale: f32) !mlx.mlx_array {
+pub const AngleRows = struct {
+    arr: mlx.mlx_array,
+    owned: bool = false,
+
+    pub fn deinit(self: AngleRows) void {
+        if (self.owned and self.arr.ctx != null) _ = mlx.mlx_array_free(self.arr);
+    }
+};
+
+pub fn qkAngleRowsFor(self: *Trunk, family: usize, rd: c_int, base: mlx.mlx_optional_float, freqs: mlx.mlx_array, offset: c_int, rows: c_int, mscale: f32) !AngleRows {
+    // Only cache inside an active plan/arena execution when the owning executor guarantees
+    // `clearQkAngleCache()` before leaving the region; external arenas/recordings stay transient
+    // so no arena-backed angle table escapes into `Trunk.qk_angle_cache`.
+    if (mlx.engine.isStream(self.s) and mlx.engine.planActive() and !self.qk_angle_cache_owned) {
+        return .{
+            .arr = try trunk_kernels.ropeAngleRows(self.s, rd, base, freqs, offset, rows, self.allocator, mscale),
+            .owned = true,
+        };
+    }
     const slot = &self.qk_angle_cache[family];
     const mscale_bits: u32 = @bitCast(mscale);
-    if (slot.arr.ctx != null and slot.offset == offset and slot.rd == rd and slot.rows == rows and @as(u32, @bitCast(slot.mscale)) == mscale_bits) return slot.arr;
+    if (slot.arr.ctx != null and slot.offset == offset and slot.rd == rd and slot.rows == rows and @as(u32, @bitCast(slot.mscale)) == mscale_bits) {
+        return .{ .arr = slot.arr, .owned = false };
+    }
     if (slot.arr.ctx != null) _ = mlx.mlx_array_free(slot.arr);
     slot.arr = .{ .ctx = null };
     slot.arr = try trunk_kernels.ropeAngleRows(self.s, rd, base, freqs, offset, rows, self.allocator, mscale);
@@ -1722,7 +1742,7 @@ pub fn qkAngleRowsFor(self: *Trunk, family: usize, rd: c_int, base: mlx.mlx_opti
     slot.rd = rd;
     slot.rows = rows;
     slot.mscale = mscale;
-    return slot.arr;
+    return .{ .arr = slot.arr, .owned = false };
 }
 
 pub fn clearQkAngleCache(self: *Trunk) void {

@@ -534,7 +534,7 @@ test "EXL3 streaming CPU Sushi geometry ledger at 20 GiB bills every bank" {
         }
         const spans = @sizeOf(expert_quant.SourceSpan) * 48 * 512 * 9;
         const cache_metadata = 48 * (512 * @sizeOf(i32) + @as(u64, ledger.slots_per_layer) * (@sizeOf(u16) + @sizeOf(u64) + @sizeOf(bool)));
-        const actual_bounce = expert_prefetch.FILL_WORKERS * 64 * 1024 * 1024;
+        const actual_bounce = expert_prefetch.FILL_WORKERS * (expert_plan.BOUNCE_BYTES / (expert_prefetch.SERVE_FILL_WORKERS + expert_prefetch.FILL_WORKERS));
         try std.testing.expect((6 << 30) + slab_pages + spans + cache_metadata + actual_bounce + ledger.selected_bytes <= 20 << 30);
     }
 }

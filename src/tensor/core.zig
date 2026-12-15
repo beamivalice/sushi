@@ -1653,6 +1653,14 @@ pub fn freePending(p: *Pending) void {
     gpa.destroy(p);
 }
 
+/// Drops any pending slice update on `t`, releasing its update tensor without applying it.
+pub fn dropPending(t: *Tensor) void {
+    if (t.pending) |p| {
+        t.pending = null;
+        freePending(p);
+    }
+}
+
 // ── Passes & host synchronization ──
 
 /// The open pass, begun now if none is.

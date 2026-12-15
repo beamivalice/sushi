@@ -1094,12 +1094,20 @@ pub fn pleForwardFromEmb(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, 
                     entry.aux_state = .{ .ctx = null };
                     entry.aux_state = try fixed_ring.storeFixedPair(&entry.ple_fixed, &entry.ple_turn, view, @intCast(mlx.mlx_array_size(view)), self.s);
                 } else {
+                    if (mlx.engine.isStream(self.s) and mlx.engine.arenaActive()) {
+                        mlx.engine.setRefusal("qwen4_hc.pleForward: ple_fixed missing during an active arena execution");
+                        return error.FixedBlocksHeld;
+                    }
                     const owned = try materializedOwnedCopy(self.s, view);
                     if (entry.aux_state.ctx != null) _ = mlx.mlx_array_free(entry.aux_state);
                     entry.aux_state = owned;
                 }
             }
             if (self.spec_capture_ssm and entry.spec_ple_len > 0) {
+                if (entry.spec_ple_fixed == null and mlx.engine.isStream(self.s) and mlx.engine.arenaActive()) {
+                    mlx.engine.setRefusal("qwen4_hc.pleForward: spec_ple_fixed missing during an active arena execution");
+                    return error.FixedBlocksHeld;
+                }
                 if (entry.spec_ple_input.ctx != null) _ = mlx.mlx_array_free(entry.spec_ple_input);
                 entry.spec_ple_input = .{ .ctx = null };
                 if (entry.spec_ple_fixed != null) {

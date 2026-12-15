@@ -363,7 +363,7 @@ its reason read that trait. Named presets (`off`, `low`, `medium`, `high`, `max`
 ## I/O
 
 - `FillPool` = F_NOCACHE + F_RDAHEAD 0 positioned preads, fd cache validated by (dev, ino, size, mtime), spans sorted
-  and coalesced to 64 MiB, page-aligned bounce otherwise. Serving fills claim P0 via `ssd_io_governor`; prefetch fills
+  and coalesced to 16 MiB, page-aligned bounce otherwise. Serving fills claim P0 via `ssd_io_governor`; prefetch fills
   run at P1, yield to P0, and abort on `CancelWatch`.
 - **A tile span** (`FillSpan.tile`, DeepSeek-V4.1 STQ pools) is read through the worker's bounce buffer and permuted
   into the slab by `layout.tileMajor`, in place of the direct read or the bounce copy. It is never coalesced with a

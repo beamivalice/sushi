@@ -775,6 +775,11 @@ pub fn settleNow(a: A) !void {
     _ = try core.ready(a);
 }
 
+/// Drops any pending slice update on `a`, releasing its update tensor without applying it.
+pub fn dropPending(a: A) void {
+    if (a.ctx != null and core.isOurs(a)) core.dropPending(core.of(a));
+}
+
 pub const dryOn = core.dryOn;
 pub const planActive = core.planActive;
 pub const arenaActive = core.arenaActive;
@@ -1666,7 +1671,10 @@ pub fn writeSlice(dst: *A, update: A, start: []const c_int, stop: []const c_int)
     };
     _ = mlx.mlx_array_free(dst.*);
     dst.* = up;
-    try settleNow(dst.*);
+    settleNow(dst.*) catch |e| {
+        if (core.arenaActive()) dropPending(dst.*);
+        return e;
+    };
 }
 
 /// `matmul(a, b)` into `dst` (`matmul.matmulInto`).

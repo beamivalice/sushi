@@ -26,7 +26,7 @@ const PrefetchCredit = prefetch_plan.PrefetchCredit;
 pub const FILL_WORKERS: usize = 4;
 /// A serving fill reads ~0.25 MB spans: an SSD reaches its rate at that size only with 8+ reads in flight.
 pub const SERVE_FILL_WORKERS: usize = 8;
-pub const COALESCE_MAX: u64 = 64 * 1024 * 1024;
+pub const COALESCE_MAX: u64 = 16 * 1024 * 1024;
 
 pub const probe_widths = [_]usize{ 2, 4, 8 };
 pub const probe_ns: u64 = 50 * std.time.ns_per_ms;
@@ -471,7 +471,7 @@ pub const Prefetcher = struct {
         const pool = try io_mod.FillPool.create(host.allocator, .{
             .workers = @min(serving_opts.workers, FILL_WORKERS),
             .bounce_cap = serving_opts.bounce_cap,
-            .coalesce_max = COALESCE_MAX,
+            .coalesce_max = @max(COALESCE_MAX, serving_opts.coalesce_max),
             .priority = .prefetch,
         });
         errdefer pool.destroy();

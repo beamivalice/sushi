@@ -1464,6 +1464,23 @@ pub const REDUCE_SHARED_EXPAND_SOURCE: [:0]const u8 = blk: {
     break :blk metalReplaceFound(r1, s_tail_old, s_tail_new);
 };
 
+/// Exact-FP32 variant of `REDUCE_SHARED_EXPAND_SOURCE` (without 10-bit TF32 truncation) for non-NAX GPUs
+/// where `hc_expand_v4_fp32` passed the probe.
+pub const REDUCE_SHARED_EXPAND_FP32_SOURCE: [:0]const u8 = blk: {
+    const r0 = metalReplaceFound(REDUCE_SHARED_EXPAND_SOURCE,
+        "for (uint j = 0u; j < 4u; j++) xv[j] = as_type<float>(as_type<uint>(float(x1[xo + j * uint(ODIM) + c])) & 0xFFFFE000u);",
+        "for (uint j = 0u; j < 4u; j++) xv[j] = float(x1[xo + j * uint(ODIM) + c]);",
+    );
+    const r1 = metalReplaceFound(r0,
+        "for (uint i = 0u; i < 16u; i++) cb[i] = as_type<float>(as_type<uint>(comb[row * 16u + i]) & 0xFFFFE000u);",
+        "for (uint i = 0u; i < 16u; i++) cb[i] = comb[row * 16u + i];",
+    );
+    break :blk metalReplaceFound(r1,
+        "for (uint j = 0u; j < 4u; j++) xv[u][j] = as_type<float>(as_type<uint>(float(x1[xo + j * uint(ODIM) + lane + 32u * u])) & 0xFFFFE000u);",
+        "for (uint j = 0u; j < 4u; j++) xv[u][j] = float(x1[xo + j * uint(ODIM) + lane + 32u * u]);",
+    );
+};
+
 /// `shared` is the shared expert's raw down projection and `gate[row]` its gate logit, both T = bf16. The gate and the
 /// product round to T at each step MLX's bf16 Sigmoid and Multiply do, so the sum equals the three-op chain's.
 pub const REDUCE_GATED_SHARED_SOURCE: [:0]const u8 = blk: {

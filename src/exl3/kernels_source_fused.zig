@@ -828,8 +828,17 @@ pub fn pairGroupedSource(comptime g: u32) [:0]const u8 {
     ;
 }
 
-/// Consume one K tile before loading the next. Keep the explicit two-member
-/// intermediate rung as the rewrite anchor for metallib_exl3_rg.snaxFour.
+/// Stop before the final pointer advance so the last expert stays within its allocation
+/// for nonzero `sg` or `ot`, while keeping a single counted-loop exit on SNAX raw bodies.
+fn boundStride(comptime limit: []const u8, comptime body: []const u8) []const u8 {
+    return src_f16.metalReplaceFound(
+        body,
+        "wp += 2u * SGS * OT * PACKED_W;",
+        "wp += (tk + 2u * SGS < " ++ limit ++ ") ? (2u * SGS * OT * PACKED_W) : 0u;",
+    );
+}
+
+/// Consume one K tile before loading the next (non-SNAX grouped kernels).
 fn preparedStep(comptime size: u32, comptime mc: []const u8, comptime limit: []const u8, comptime body: []const u8) []const u8 {
     const replace = src_f16.metalReplaceFound;
     // The last stride can form pointers beyond one-past-end for nonzero sg or ot.
@@ -840,8 +849,8 @@ fn preparedStep(comptime size: u32, comptime mc: []const u8, comptime limit: []c
     return if (size > GROUP_STASH_ABOVE) replace(single, "wq[2]", "wq[1]") else single;
 }
 
-fn downGroupedBody(comptime size: u32, comptime mc: []const u8) []const u8 {
-    return preparedStep(size, mc, "IT", "float acc[" ++ mc ++ "][OTPT_CAP][4] = {};\n" ++
+fn downGroupedTemplate(comptime size: u32, comptime mc: []const u8) []const u8 {
+    return "float acc[" ++ mc ++ "][OTPT_CAP][4] = {};\n" ++
         \\const device uint *trellis_e = (const device uint *)(trellis + ((size_t)eid * (size_t)IT * (size_t)OT) * N);
         \\const device uint *wp = trellis_e + ((size_t)sg * (size_t)OT + ot) * PACKED_W;
         \\const device half *pbase = middle + sg * TILE;
@@ -853,11 +862,18 @@ fn downGroupedBody(comptime size: u32, comptime mc: []const u8) []const u8 {
         \\  pbase += 2u * SGS * TILE;
         \\}
         \\
-    ++ groupEpilogue(size, mc, "y[(size_t)mj * (size_t)(ODIM) + (ot + o) * TILE + e]", "half", false));
+    ++ groupEpilogue(size, mc, "y[(size_t)mj * (size_t)(ODIM) + (ot + o) * TILE + e]", "half", false);
 }
 
-/// `DOWN_PREPARED_SOURCE`'s lane-funnel arm, grouped to `g` members; each member reads its own lane-ordered middle.
-pub fn downGroupedSource(comptime g: u32) [:0]const u8 {
+fn downGroupedRawBody(comptime size: u32, comptime mc: []const u8) []const u8 {
+    return boundStride("IT", downGroupedTemplate(size, mc));
+}
+
+fn downGroupedBody(comptime size: u32, comptime mc: []const u8) []const u8 {
+    return preparedStep(size, mc, "IT", downGroupedTemplate(size, mc));
+}
+
+fn downGroupedWith(comptime g: u32, comptime body: fn (comptime u32, comptime []const u8) []const u8) [:0]const u8 {
     @setEvalBranchQuota(1000000);
     return laneQuadReads(
         \\constexpr uint TILE = 16u;
@@ -878,7 +894,18 @@ pub fn downGroupedSource(comptime g: u32) [:0]const u8 {
         \\const uint lane = uint(thread_index_in_simdgroup);
         \\const uint lid = uint(thread_index_in_threadgroup);
         \\
-    ++ GROUP_MEMBERS_SOURCE ++ groupLadder(g, downGroupedBody));
+    ++ GROUP_MEMBERS_SOURCE ++ groupLadder(g, body));
+}
+
+/// `DOWN_PREPARED_SOURCE`'s lane-funnel arm, grouped to `g` members; each member reads its own lane-ordered middle.
+pub fn downGroupedSource(comptime g: u32) [:0]const u8 {
+    return downGroupedWith(g, downGroupedBody);
+}
+
+/// Shared-NAX (`fz_down_g2_snax` / `snaxFour` base) down GEMV: keeps the two-K-tile funnel and
+/// simultaneous two-output-tile pass with the bounds-checked stride (`snaxFour` narrows `m >= 2`).
+pub fn downGroupedSnaxSource(comptime g: u32) [:0]const u8 {
+    return downGroupedWith(g, downGroupedRawBody);
 }
 
 /// A decode GEMV source reading its prepared input as one device half4 per lane and k-tile from a
@@ -1015,12 +1042,12 @@ pub const PAIR_GEMV_PREPARED_SOURCE: [:0]const u8 = blk: {
     break :blk laneQuadReads(src_f16.metalReplaceFound(src_f16.metalReplaceFound(body, "const uint xb = proj * KSPAN;", "const uint xb = proj * uint(IDIM);"), "const threadgroup half *pp", "const device half *pp"));
 };
 
-fn pairPreparedGroupedBody(comptime size: u32, comptime mc: []const u8) []const u8 {
-    return preparedStep(size, mc, "tk1",
-        \\for (uint proj = 0u; proj < 2u; proj++) {
-        \\  const device ushort *trellis = (proj == 0u) ? tg : tu;
-        \\  device float *y = (proj == 0u) ? yg : yu;
-        \\
+fn pairPreparedGroupedTemplate(comptime size: u32, comptime mc: []const u8) []const u8 {
+    return
+    \\for (uint proj = 0u; proj < 2u; proj++) {
+    \\  const device ushort *trellis = (proj == 0u) ? tg : tu;
+    \\  device float *y = (proj == 0u) ? yg : yu;
+    \\
     ++ "  float acc[" ++ mc ++ "][OTPT_CAP][4] = {};\n" ++
         \\  const device uint *trellis_e = (const device uint *)(trellis + ((size_t)eid * (size_t)IT * (size_t)OT) * N);
         \\  const device uint *wp = trellis_e + ((size_t)(tk0 + sg) * (size_t)OT + ot) * PACKED_W;
@@ -1036,12 +1063,19 @@ fn pairPreparedGroupedBody(comptime size: u32, comptime mc: []const u8) []const 
     ++ groupEpilogue(size, mc, "y[(size_t)(mj * uint(NSPLIT) + split) * (size_t)(ODIM) + (ot + o) * TILE + e]", "", true) ++
         \\}
         \\
-    );
+    ;
+}
+
+fn pairPreparedGroupedRawBody(comptime size: u32, comptime mc: []const u8) []const u8 {
+    return boundStride("tk1", pairPreparedGroupedTemplate(size, mc));
+}
+
+fn pairPreparedGroupedBody(comptime size: u32, comptime mc: []const u8) []const u8 {
+    return preparedStep(size, mc, "tk1", pairPreparedGroupedTemplate(size, mc));
 }
 
 /// Reuse one accumulator bank across output tiles. Write each tile to its
-/// original partials before the shared barrier. Keep the store index named
-/// o for the fused SNAX plane rewrite.
+/// original partials before the shared barrier.
 fn pairTwoTileBody(comptime size: u32, comptime mc: []const u8) []const u8 {
     const body = pairPreparedGroupedBody(size, mc);
     const start = std.mem.indexOf(u8, body, "float acc[").?;
@@ -1060,8 +1094,7 @@ fn pairTwoTileBody(comptime size: u32, comptime mc: []const u8) []const u8 {
         replace(loads[stores..], "acc[j][o]", "acc[j][0]") ++ "}\n" ++ body[end..];
 }
 
-/// `pairGroupedSource` on the prepared input: members read their own prepared rows.
-pub fn pairPreparedGroupedSource(comptime g: u32) [:0]const u8 {
+fn pairPreparedGroupedWith(comptime g: u32, comptime body: fn (comptime u32, comptime []const u8) []const u8) [:0]const u8 {
     @setEvalBranchQuota(1000000);
     return laneQuadReads(
         \\constexpr uint TILE = 16u;
@@ -1086,7 +1119,18 @@ pub fn pairPreparedGroupedSource(comptime g: u32) [:0]const u8 {
         \\const uint tk0 = split * tiles_per_split;
         \\const uint tk1 = min(tk0 + tiles_per_split, IT);
         \\
-    ++ GROUP_MEMBERS_SOURCE ++ groupLadder(g, if (g == 2) pairTwoTileBody else pairPreparedGroupedBody));
+    ++ GROUP_MEMBERS_SOURCE ++ groupLadder(g, body));
+}
+
+/// `pairGroupedSource` on the prepared input: members read their own prepared rows.
+pub fn pairPreparedGroupedSource(comptime g: u32) [:0]const u8 {
+    return pairPreparedGroupedWith(g, if (g == 2) pairTwoTileBody else pairPreparedGroupedBody);
+}
+
+/// Shared-NAX (`fz_pair_g2_snax` / `snaxFour` base) pair GEMV: keeps the two-K-tile funnel and
+/// simultaneous two-output-tile pass with the bounds-checked stride (`snaxFour` narrows `m >= 2`).
+pub fn pairPreparedGroupedSnaxSource(comptime g: u32) [:0]const u8 {
+    return pairPreparedGroupedWith(g, pairPreparedGroupedRawBody);
 }
 
 pub const CLAMPED_MIDDLE_DOWN_SOURCE: [:0]const u8 = blk: {

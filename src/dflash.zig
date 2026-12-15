@@ -1859,6 +1859,9 @@ var tail_mask_shape: [4]usize = .{ 0, 0, 0, 0 };
 /// returned reference.
 fn tailMask(q_len: u32, ctx_len: usize, relative: usize, window: u32, s: mlx.mlx_stream) !?mlx.mlx_array {
     if (relative + q_len - 1 < window) return null;
+    if (mlx.engine.isStream(s) and mlx.engine.planActive()) {
+        return buildBlockMask(.sliding_attention, 0, ctx_len, relative, q_len, window, s);
+    }
     const shape = [4]usize{ q_len, ctx_len, relative, window };
     if (tail_mask == null or !std.mem.eql(usize, &shape, &tail_mask_shape)) {
         const built = (try buildBlockMask(.sliding_attention, 0, ctx_len, relative, q_len, window, s)) orelse return null;

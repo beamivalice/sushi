@@ -137,7 +137,7 @@ pub fn build(b: *std.Build) void {
     const exe = b.addExecutable(.{ .name = "sushi", .root_module = mod });
     exe.headerpad_max_install_names = true;
 
-    const sushi_metallibs = metallib.addSushiMetallib(b, target, archs, folders);
+    const sushi_metallibs = metallib.addSushiMetallib(b, archs, folders);
     const install_metallib = b.addInstallFileWithDir(sushi_metallibs.ship, .lib, "sushi.metallib");
     const install_manifest = b.addInstallFileWithDir(sushi_metallibs.manifest, .lib, "sushi.metallib.manifest.json");
     const install_ubench_metallib = b.addInstallFileWithDir(sushi_metallibs.with_tests, .lib, "sushi-ubench.metallib");
@@ -986,6 +986,11 @@ fn addMlxLib(b: *std.Build, module: *std.Build.Module) void {
     module.addIncludePath(b.path("lib/mlx/include"));
     module.addLibraryPath(b.path("lib/mlx/lib"));
     module.linkSystemLibrary("mlxc", .{ .use_pkg_config = .no });
+    if (module.resolved_target) |rt| {
+        if (rt.result.os.tag == .macos) module.linkFramework("Accelerate", .{});
+    } else if (builtin.os.tag == .macos) {
+        module.linkFramework("Accelerate", .{});
+    }
     module.addRPath(.{ .cwd_relative = "@loader_path/../../lib/mlx/lib" });
     module.addRPath(.{ .cwd_relative = "@loader_path/../../../lib/mlx/lib" });
 }

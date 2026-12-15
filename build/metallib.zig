@@ -50,7 +50,6 @@ const custom_warn_suppress = [_][]const u8{
 
 pub fn addSushiMetallib(
     b: *std.Build,
-    target: std.Build.ResolvedTarget,
     built_archs: []const []const u8,
     folders: []const []const u8,
 ) SushiMetallibs {
@@ -130,19 +129,20 @@ pub fn addSushiMetallib(
         gen_units.append(b.allocator, b.fmt("arch_{s}_simd", .{folder})) catch @panic("OOM");
     }
 
+    const host = b.graph.host;
     const exl3_host_stub = b.createModule(.{
         .root_source_file = b.path("src/metallib_exl3_host.zig"),
-        .target = target,
+        .target = host,
         .optimize = .Debug,
     });
     const gen_device_mod = b.createModule(.{
         .root_source_file = b.path("src/device.zig"),
-        .target = target,
+        .target = host,
         .optimize = .Debug,
     });
     const exl3_gen_mod = b.createModule(.{
         .root_source_file = b.path("src/exl3/root.zig"),
-        .target = target,
+        .target = host,
         .optimize = .Debug,
         .imports = &.{
             .{ .name = "mlx_host", .module = exl3_host_stub },
@@ -158,7 +158,7 @@ pub fn addSushiMetallib(
         .name = "gen-metallib",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/metallib_gen_main.zig"),
-            .target = target,
+            .target = host,
             .optimize = .Debug,
             .imports = &.{
                 .{ .name = "build_options", .module = gen_options.createModule() },

@@ -229,7 +229,7 @@ pub fn yarnScaleRotated(self: *Trunk, q: *mlx.mlx_array, rope_dims: c_int) !void
 
 /// The angle row for `offset` in the given rope family, rebuilt when the
 /// offset moves (per decode token: 38-of-40 layers hit the cache).
-pub fn qkAngleFor(self: *Trunk, family: usize, rd: c_int, base: mlx.mlx_optional_float, freqs: mlx.mlx_array, offset: c_int, mscale: f32) !mlx.mlx_array {
+pub fn qkAngleFor(self: *Trunk, family: usize, rd: c_int, base: mlx.mlx_optional_float, freqs: mlx.mlx_array, offset: c_int, mscale: f32) !@import("../trunk_ops.zig").AngleRows {
     return self.qkAngleRowsFor(family, rd, base, freqs, offset, 1, mscale);
 }
 

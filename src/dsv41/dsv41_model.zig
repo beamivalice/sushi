@@ -1282,9 +1282,11 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
     const K = ly.top_k;
     const mctx = m.moeCtx();
     const seg_max_rows: usize = if (expanded) 4 else 6;
-    const seg_ok = tp.on() and fusedOn(sc, m) and sh.img.ctx == null and rows <= seg_max_rows and
+    const tp1_stream_seg = !tp.on() and c.expert_dec != null and @import("../expert_plan.zig").pick_tolerance == 0 and (expanded or kernels.hcExpandProbed());
+    const seg_ok = (tp.on() or tp1_stream_seg) and fusedOn(sc, m) and sh.img.ctx == null and rows <= seg_max_rows and
+        c.dim >= 512 and c.dim % 512 == 0 and
         m.trace == null and m.tap == null and w_mod.width_probe == null and prof(m, rows) == null and
-        pa.mix.sp != null and (li >= c.layers or moe_mod.residentLayer(mctx, li)) and
+        pa.mix.sp != null and (li >= c.layers or moe_mod.residentLayer(mctx, li) or tp1_stream_seg) and
         kernels.segFfnInServes(sc.s, rows, c.dim, dim(ly.gate_w, 0), K, c.hc_mult, dim(ly.hc_ffn.fn_w, 0), x_attn, ly.ffn_norm, ly.gate_w);
     const ffn_in: moe_mod.SegFfnIn = if (seg_ok)
         try moe_mod.segFfnIn(sc, mctx, li, x_attn, a, expanded, pa.mix.sp.?, sh.spec_on)

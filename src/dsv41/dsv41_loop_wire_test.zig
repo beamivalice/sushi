@@ -1751,8 +1751,8 @@ test "dsv41 loop wire: resident adapted MoE folds expand 0-ULP bit-exact, avoids
         const post = try sc.floats(post_buf, &.{ @intCast(L), @intCast(hc) });
         const comb = try sc.floats(comb_buf, &.{ @intCast(L), @intCast(hc), @intCast(hc) });
 
-        // 1. foldsExpand is true on resident adapted layers (!spec_on) and false under spec_on.
-        const expect_fold = dsv41_kernels.hcExpandProbed();
+        // 1. foldsExpand is true on resident adapted layers (!spec_on) and false under spec_on (TF32 expand only).
+        const expect_fold = dsv41_kernels.hcExpandProbed() and !dsv41_kernels.hcExpandIsFp32();
         try testing.expectEqual(expect_fold, dsv41_moe.foldsExpand(mctx, &sh_res, li, x1));
         try testing.expect(!dsv41_moe.foldsExpand(mctx, &sh_spec, li, x1));
 
@@ -1801,7 +1801,7 @@ test "dsv41 loop wire: resident adapted MoE folds expand 0-ULP bit-exact, avoids
     core.sealed = false;
 
     try testing.expectEqual(@as(u64, 0), late_psos);
-    if (dsv41_kernels.hcExpandProbed()) {
+    if (dsv41_kernels.hcExpandProbed() and !dsv41_kernels.hcExpandIsFp32()) {
         try testing.expect(dsv41_moe.expands_folded > folded_before);
     }
 }
@@ -1861,7 +1861,7 @@ test "dsv41 loop wire: shared-folded LoRA rides resident adapted layers (shared_
             .usrc = &.{},
             .uclen = &.{},
         };
-        const expect_fold = dsv41_kernels.hcExpandProbed();
+        const expect_fold = dsv41_kernels.hcExpandProbed() and !dsv41_kernels.hcExpandIsFp32();
         const was_sealed = core.sealed;
         defer core.sealed = was_sealed;
 

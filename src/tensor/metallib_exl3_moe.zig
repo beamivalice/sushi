@@ -786,6 +786,14 @@ const static_simd_specs_base = [_]KernelSpec{
         .fc_filter = common.capTopk,
     },
     .{
+        .name = "sushi_exl3_down_reduce_shared_expand_fp32",
+        .source_fn = srcReduceFc(src_f16.REDUCE_SHARED_EXPAND_FP32_SOURCE, .shared_expand),
+        .inputs = &.{ common.inSlot("inner", common.fix(.float16)), common.inSlot("svh", common.fix(.float16)), common.idxSlot("slots"), common.inSlot("sc", common.fix(.float32)), common.inSlot("shared", common.par("SH")), common.inSlot("x1", common.par("XT")), common.inSlot("post", common.fix(.float32)), common.inSlot("comb", common.fix(.float32)) },
+        .outputs = &.{common.outSlot("y", common.par("XT"))},
+        .params = &.{ .{ .name = "T", .kind = .fc_dtype, .dtypes = &common.bf_f32 }, .{ .name = "XT", .kind = .fc_dtype, .dtypes = &common.bf_f32 }, .{ .name = "SH", .kind = .fc_io_dtype, .dtypes = &common.bf_f32 }, common.fcInt("ODIM"), common.fcInt("TOPK") },
+        .fc_filter = common.capTopk,
+    },
+    .{
         .name = "sushi_exl3_down_reduce_gated_shared",
         .source_fn = srcReduceFc(src_f16.REDUCE_GATED_SHARED_SOURCE, .gated_shared),
         .inputs = &.{ common.inSlot("inner", common.fix(.float16)), common.inSlot("svh", common.fix(.float16)), common.idxSlot("slots"), common.inSlot("sc", common.par("SC")), common.inSlot("shared", common.par("T")), common.inSlot("gate", common.par("T")) },
@@ -845,6 +853,14 @@ const static_simd_specs_base = [_]KernelSpec{
     .{
         .name = "sushi_exl3_down_reduce_fused_expand",
         .source_fn = srcReduceFc(rg_kernels.REDUCE_EXPAND_SOURCE, .fused_expand),
+        .inputs = &.{ common.inSlot("inner", common.fix(.float16)), common.inSlot("svh", common.fix(.float16)), common.inSlot("slots", common.fix(.uint32)), common.inSlot("sc", common.fix(.float32)), common.inSlot("s_inner", common.par("SI")), common.inSlot("s_svh", common.fix(.float16)), common.inSlot("unit", common.fix(.float32)), common.inSlot("x1", common.par("XT")), common.inSlot("post", common.fix(.float32)), common.inSlot("comb", common.fix(.float32)) },
+        .outputs = &.{common.outSlot("y", common.par("XT"))},
+        .params = &.{ .{ .name = "T", .kind = .fc_dtype, .dtypes = &common.bf_f32 }, .{ .name = "ST", .kind = .ct_dtype, .dtypes = &.{.bfloat16} }, .{ .name = "XT", .kind = .fc_dtype, .dtypes = &common.bf_f32 }, .{ .name = "SI", .kind = .fc_io_dtype, .dtypes = &.{ .float16, .float32 } }, common.fcInt("ODIM"), common.fcInt("TOPK"), common.fcInt("S_DOWN_NSPLIT") },
+        .fc_filter = common.capTopkFused,
+    },
+    .{
+        .name = "sushi_exl3_down_reduce_fused_expand_fp32",
+        .source_fn = srcReduceFc(rg_kernels.REDUCE_EXPAND_FP32_SOURCE, .fused_expand),
         .inputs = &.{ common.inSlot("inner", common.fix(.float16)), common.inSlot("svh", common.fix(.float16)), common.inSlot("slots", common.fix(.uint32)), common.inSlot("sc", common.fix(.float32)), common.inSlot("s_inner", common.par("SI")), common.inSlot("s_svh", common.fix(.float16)), common.inSlot("unit", common.fix(.float32)), common.inSlot("x1", common.par("XT")), common.inSlot("post", common.fix(.float32)), common.inSlot("comb", common.fix(.float32)) },
         .outputs = &.{common.outSlot("y", common.par("XT"))},
         .params = &.{ .{ .name = "T", .kind = .fc_dtype, .dtypes = &common.bf_f32 }, .{ .name = "ST", .kind = .ct_dtype, .dtypes = &.{.bfloat16} }, .{ .name = "XT", .kind = .fc_dtype, .dtypes = &common.bf_f32 }, .{ .name = "SI", .kind = .fc_io_dtype, .dtypes = &.{ .float16, .float32 } }, common.fcInt("ODIM"), common.fcInt("TOPK"), common.fcInt("S_DOWN_NSPLIT") },

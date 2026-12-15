@@ -22,7 +22,6 @@ const ScaleRead = slabs_mod.ScaleRead;
 const GroupedLayer = slabs_mod.GroupedLayer;
 const FillTxn = txn_mod.FillTxn;
 const PrefillTask = prefetch_mod.PrefillTask;
-const COALESCE_MAX = prefetch_mod.COALESCE_MAX;
 const Ragged = sushi_exl3.Ragged;
 
 /// In-flight non-speculative decode HIT/MISS overlap state (`beginDecodeOverlap` -> GPU HITs on `cache_ragged`
@@ -265,7 +264,7 @@ pub fn DecodeOverlapFor(comptime Deps: type) type {
             std.debug.assert(self.fill_scratch.spans.items.len > 0);
 
             const pool = self.io_pool orelse return error.MissingFillPool;
-            var plan = try io_mod.FillPlan.init(self.allocator, self.fill_scratch.spans.items, COALESCE_MAX, pool.opts.workers, false);
+            var plan = try io_mod.FillPlan.init(self.allocator, self.fill_scratch.spans.items, pool.opts.coalesce_max, pool.opts.workers, false);
             if (!task.trySubmitIfIdle(plan)) {
                 plan.deinit();
                 ov.deinit();

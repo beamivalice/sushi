@@ -321,7 +321,7 @@ pub fn compress(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, x: A, p0: usize
 /// block is kept.
 pub fn candidateBlocks(sc: *Scope, fused: bool, trace: ?*Trace, li: usize, scores: A, lens: A, bs: usize, kb: usize) !A {
     if ((dim(scores, 1) + bs - 1) / bs <= kb) return none;
-    const pinned = tp.on() and fused and mlx.streamIsGpu(sc.s) and trace == null;
+    const pinned = fused and mlx.streamIsGpu(sc.s) and trace == null;
     const blocks = if (pinned) try kernels.blockMaxPin(sc, scores, lens, bs) else try blockMax(sc, scores, bs);
     return candidateMask(sc, fused, trace, li, blocks, lens, bs, kb, pinned);
 }
@@ -340,7 +340,7 @@ fn blockMax(sc: *Scope, scores: A, bs: usize) !A {
 /// every block is kept.
 pub fn candidateBlockIds(sc: *Scope, fused: bool, trace: ?*Trace, li: usize, scores: A, lens: A, bs: usize, kb: usize) !A {
     if ((dim(scores, 1) + bs - 1) / bs <= kb) return none;
-    const pinned = tp.on() and fused and mlx.streamIsGpu(sc.s) and trace == null;
+    const pinned = fused and mlx.streamIsGpu(sc.s) and trace == null;
     const blocks = if (pinned) try kernels.blockMaxPin(sc, scores, lens, bs) else try blockMax(sc, scores, bs);
     const p = try candidatePicks(sc, fused, trace, li, blocks, lens, bs, kb, pinned);
     return sc.where(p.reach, p.chosen, try sc.i(-1));
@@ -695,7 +695,7 @@ fn indexer(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, x: A, qr: A, p0: usi
             // ids when `nb` exceeds 1.5x the candidate window so later layers score only candidate blocks via wide gather.
             const emit_ids = (packed_scan or (wide_nax and nb > (3 * c.cand_blocks * bs) / 2)) and ctx.trace == null and (c.cand_blocks -| 1) * bs >= c.index_topk;
             const picks = if (emit_ids)
-                (if (tp.on() and (p0 + 1) / r >= c.cand_blocks * bs)
+                (if (ctx.fused and mlx.streamIsGpu(sc.s) and (p0 + 1) / r >= c.cand_blocks * bs)
                     try candidateBlockIdsKnownReach(sc, ctx.fused, scores, lens, bs, c.cand_blocks)
                 else
                     try candidateBlockIds(sc, ctx.fused, ctx.trace, li, scores, lens, bs, c.cand_blocks))
@@ -726,7 +726,7 @@ fn indexer(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, x: A, qr: A, p0: usi
             idx = try w_mod.topkRows(sc, ctx.fused, scores, kk);
         if (ctx.trace) |t| try t.put("index_scores_{d}", .{li}, scores);
     }
-    const need_lt = if (below.ctx != null) false else if (!tp.on()) true else !((p0 + 1) / r >= kk and (!masked or (bs > 0 and c.cand_blocks > 0 and (p0 + 1) / r >= c.cand_blocks * bs and (c.cand_blocks -| 1) * bs + 1 >= kk)));
+    const need_lt = if (below.ctx != null) false else !((p0 + 1) / r >= kk and (!masked or (bs > 0 and c.cand_blocks > 0 and (p0 + 1) / r >= c.cand_blocks * bs and (c.cand_blocks -| 1) * bs + 1 >= kk)));
     const picked = if (!need_lt) (if (below.ctx != null) below else idx) else try sc.where(try sc.lt(idx, lens), idx, try sc.i(-1));
     if (ctx.trace) |t| try t.put("index_idx_{d}", .{li}, picked);
     return picked;

@@ -69,13 +69,13 @@ fn buildMixedRateBody(a: std.mem.Allocator, kind: common.RgKind, group: u32, com
 
     const raw_base: []const u8 = if (group > 0) switch (kind) {
         .pair_prepared => switch (group) {
-            2 => comptime src_fused.pairPreparedGroupedSource(2),
-            4 => comptime if (snax) snaxFour(src_fused.pairPreparedGroupedSource(4)) else src_fused.pairPreparedGroupedSource(4),
+            2 => comptime if (snax) src_fused.pairPreparedGroupedSnaxSource(2) else src_fused.pairPreparedGroupedSource(2),
+            4 => comptime if (snax) snaxFour(src_fused.pairPreparedGroupedSnaxSource(4)) else src_fused.pairPreparedGroupedSource(4),
             else => unreachable,
         },
         .down_prepared => switch (group) {
-            2 => comptime src_fused.downGroupedSource(2),
-            4 => comptime if (snax) snaxFour(src_fused.downGroupedSource(4)) else src_fused.downGroupedSource(4),
+            2 => comptime if (snax) src_fused.downGroupedSnaxSource(2) else src_fused.downGroupedSource(2),
+            4 => comptime if (snax) snaxFour(src_fused.downGroupedSnaxSource(4)) else src_fused.downGroupedSource(4),
             else => unreachable,
         },
         else => unreachable,
