@@ -37,6 +37,16 @@ extern "c" fn cblas_sgemm(
     ldc: c_int,
 ) void;
 
+fn reverseCast(comptime D: type, comptime S: type, dst: []D, src: []const S) void {
+    std.debug.assert(dst.len == src.len);
+    var i: usize = 0;
+    while (i + 4 <= dst.len) : (i += 4) {
+        const x: @Vector(4, S) = src[src.len - i - 4 ..][0..4].*;
+        dst[i..][0..4].* = @as(@Vector(4, D), @floatCast(@shuffle(S, x, undefined, [4]i32{ 3, 2, 1, 0 })));
+    }
+    while (i < dst.len) : (i += 1) dst[i] = @floatCast(src[src.len - 1 - i]);
+}
+
 const BlasSingleThreadScope = struct {
     active: bool,
     prev: c_uint,
@@ -94,7 +104,7 @@ pub const Factor = struct {
                 for (0..n) |i| {
                     const row = m[i * n ..][0 .. i + 1];
                     const h_row = h[(n - 1 - i) * n ..][0..n];
-                    for (0..i) |j| row[j] = h_row[n - 1 - j];
+                    reverseCast(f64, f32, row[0..i], h_row[n - i ..]);
                     row[i] = @as(f64, hd[n - 1 - i] + ridge);
                 }
                 var uplo: u8 = 'U';
@@ -113,7 +123,7 @@ pub const Factor = struct {
                 for (0..n) |i| {
                     const dst = u[i * n ..][0..n];
                     const src = m[(n - 1 - i) * n ..][0..n];
-                    for (i..n) |j| dst[j] = @floatCast(src[n - 1 - j]);
+                    reverseCast(f32, f64, dst[i..], src[0 .. n - i]);
                 }
                 return .{ .n = n, .u = u, .dead = dead };
             }
@@ -1053,4 +1063,19 @@ test "gptq: Factor.init rejects non-PD matrices and matches choleskyLower refere
         const want: f64 = if (i == j) 1.0 else 0.0;
         try t.expectApproxEqAbs(want, prod, 1e-4);
     };
+}
+
+test "gptq: flipped triangle casts preserve scalar bits on ragged rows" {
+    const src = [_]f64{ 0, -0.0, 1.0000000596046448, -3.125, 1e-40, 1e-20, 12.9, -0.0, 1.0 };
+    var narrow: [src.len]f32 = undefined;
+    var wide: [src.len]f64 = undefined;
+    for (0..src.len + 1) |n| {
+        reverseCast(f32, f64, narrow[0..n], src[0..n]);
+        reverseCast(f64, f32, wide[0..n], narrow[0..n]);
+        for (0..n) |i| {
+            const v: f32 = @floatCast(src[i]);
+            try std.testing.expectEqual(@as(u32, @bitCast(v)), @as(u32, @bitCast(narrow[n - i - 1])));
+            try std.testing.expectEqual(@as(u64, @bitCast(@as(f64, v))), @as(u64, @bitCast(wide[i])));
+        }
+    }
 }
