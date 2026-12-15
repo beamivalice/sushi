@@ -94,6 +94,8 @@ pub const WideCliffOpts = struct {
     nax_avail: bool = true,
     /// Optional pre-threshold widths (e.g. INT8 NAX `MIN_M - 1`); ignored when `!nax_avail` or `0`.
     pre_thresholds: [3]usize = .{ 0, 0, 0 },
+    /// Optional mid-tier MoE INT8 `.bm32_bn64` warm width when `rows` crosses into `.bm64_bn64_8sg`.
+    moe_bm32_tail: usize = 0,
 };
 
 /// Deduplicated wide prefill probe widths covering `{rows, span_lm, rows-1, extra}`, active INT8 NAX
@@ -110,6 +112,9 @@ pub fn wideCliffWidths(opts: WideCliffOpts, out: *[9]usize) []usize {
         if (opts.rows > 64) appendUnique(out, &len, 64, 1);
         for (opts.pre_thresholds) |t| {
             if (t > 0 and t < opts.rows) appendUnique(out, &len, t, 1);
+        }
+        if (opts.moe_bm32_tail > 0 and opts.moe_bm32_tail < opts.rows) {
+            appendUnique(out, &len, opts.moe_bm32_tail, 1);
         }
     } else {
         appendUnique(out, &len, @min(project_rows_max, opts.rows), 1);

@@ -45,7 +45,6 @@ pub const MOE_GEMM_I8_BN128_PACK_SOURCE: [:0]const u8 =
     \\const uint n = wnlive[win];
     \\if (n == 0u || n > uint(WIN & 65535)) return;
     \\const half inv_sw_h = as_type<half>(ushort(uint(INV_SW_H)));
-    \\const float sw_f32 = 1.0f / float(inv_sw_h);
     \\const short2 origin = nax_origin(lane);
     \\const uint output_base = (grid_yx ? uint(threadgroup_position_in_grid.y) : uint(threadgroup_position_in_grid.x)) * 128u + sg * 32u;
     \\const uint last_row = uint(x_shape[0]) - 1u;
@@ -64,11 +63,9 @@ pub const MOE_GEMM_I8_BN128_PACK_SOURCE: [:0]const u8 =
     \\  while (run_end < end && uint(eids[run_end]) == eid) run_end++;
     \\  const device uint *trellis_e = (const device uint *)(trellis + ((size_t)eid * (size_t)IT * (size_t)OT) * PACKED_HW);
     \\  for (uint base_r = run0; base_r < run_end; base_r += 16u) {
-    \\    const uint sg_nlive = min(16u, run_end - base_r);
-    \\    const uint r0 = min(base_r + uint(origin.y), last_row);
-    \\    const uint r1 = min(base_r + uint(origin.y) + 8u, last_row);
-    \\    const device int8_t *x0 = x + (size_t)r0 * IDIM + uint(origin.x);
-    \\    const device int8_t *x1 = x + (size_t)r1 * IDIM + uint(origin.x);
+    \\    if (base_r > last_row) break;
+    \\    const uint rem = last_row - base_r;
+    \\    const device int8_t *x_run = x + (size_t)base_r * (size_t)IDIM;
     \\    const device uint *wp = trellis_e + col_offset;
     \\    float4 acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
     \\    for (uint kb = 0u; kb < KB; kb++) {
@@ -77,27 +74,28 @@ pub const MOE_GEMM_I8_BN128_PACK_SOURCE: [:0]const u8 =
     \\      auto cT = op_mul.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, int32_t>();
     \\      thread uint *ap = (thread uint *)&left;
     \\      thread uint *bp = (thread uint *)&right;
-    \\      #pragma clang loop unroll(full)
+    \\      const device int8_t *xb = x_run + (size_t)kb * 128u;
+    \\      #pragma clang loop unroll(disable)
     \\      for (uint sub = 0u; sub < 4u; sub++) {
-    \\        const uint k_off = kb * 128u + sub * 32u;
-    \\        ap[0] = *(const device uint *)(x0 + k_off);
-    \\        ap[1] = *(const device uint *)(x1 + k_off);
-    \\        ap[2] = *(const device uint *)(x0 + k_off + 16u);
-    \\        ap[3] = *(const device uint *)(x1 + k_off + 16u);
     \\        const uint2 t00 = nax_wfrag_i8_k<N>(wp, lane, inv_sw_h);
     \\        const uint2 t01 = nax_wfrag_i8_k<N>(wp + PACKED_W, lane, inv_sw_h);
     \\        const uint2 t10 = nax_wfrag_i8_k<N>(wp + k_step, lane, inv_sw_h);
     \\        const uint2 t11 = nax_wfrag_i8_k<N>(wp + k_step + PACKED_W, lane, inv_sw_h);
     \\        wp += 2u * k_step;
-    \\        bp[0] = t00.x; bp[1] = t00.y;
-    \\        bp[2] = t01.x; bp[3] = t01.y;
-    \\        bp[4] = t10.x; bp[5] = t10.y;
-    \\        bp[6] = t11.x; bp[7] = t11.y;
+    \\        bp[0] = t00.x; bp[1] = t00.y; bp[2] = t01.x; bp[3] = t01.y;
+    \\        bp[4] = t10.x; bp[5] = t10.y; bp[6] = t11.x; bp[7] = t11.y;
+    \\        const device int8_t *xk = xb + sub * 32u + uint(origin.x);
+    \\        const uint r0o = min(uint(origin.y), rem) * uint(IDIM);
+    \\        const uint r1o = min(uint(origin.y) + 8u, rem) * uint(IDIM);
+    \\        ap[0] = *(const device uint *)(xk + r0o);
+    \\        ap[1] = *(const device uint *)(xk + r1o);
+    \\        ap[2] = *(const device uint *)(xk + r0o + 16u);
+    \\        ap[3] = *(const device uint *)(xk + r1o + 16u);
     \\        if (sub == 0u) op_mul.run(left, right, cT);
     \\        else op_acc.run(left, right, cT);
     \\      }
     \\      // Finish one row before branching on the next scale so only two float4s cross each merge.
-    \\      const float s0 = xs[(size_t)r0 * KB + kb];
+    \\      const float s0 = xs[(size_t)(base_r + min(uint(origin.y), rem)) * (size_t)KB + kb];
     \\      if (__builtin_expect(s0 < 0.0f, 0)) {
     \\        #pragma clang loop unroll(full)
     \\        for (uint c = 0u; c < 4u; c++) {
@@ -111,7 +109,7 @@ pub const MOE_GEMM_I8_BN128_PACK_SOURCE: [:0]const u8 =
     \\          acc2[c] = fma(float(cT[8u + c]), s0, acc2[c]);
     \\        }
     \\      }
-    \\      const float s1 = xs[(size_t)r1 * KB + kb];
+    \\      const float s1 = xs[(size_t)(base_r + min(uint(origin.y) + 8u, rem)) * (size_t)KB + kb];
     \\      if (__builtin_expect(s1 < 0.0f, 0)) {
     \\        #pragma clang loop unroll(full)
     \\        for (uint c = 0u; c < 4u; c++) {
@@ -126,6 +124,8 @@ pub const MOE_GEMM_I8_BN128_PACK_SOURCE: [:0]const u8 =
     \\        }
     \\      }
     \\    }
+    \\    const float sw_f32 = 1.0f / float(inv_sw_h);
+    \\    const uint sg_nlive = min(16u, run_end - base_r);
     \\    const size_t o0 = (size_t)(base_r + uint(origin.y)) * ODIM + output_base + uint(origin.x);
     \\    const size_t o1 = o0 + 8u * uint(ODIM);
     \\    if (uint(origin.y) < sg_nlive) {

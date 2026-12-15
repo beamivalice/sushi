@@ -1,5 +1,7 @@
 const std = @import("std");
 const bn128 = @import("moe_i8_bn128.zig");
+const bm32 = @import("moe_i8_bm32.zig");
+const bn64 = @import("moe_i8_bn64.zig");
 const mlx = @import("mlx_host").mlx;
 const host_side = @import("host_side.zig");
 const device = @import("sushi_device");
@@ -934,7 +936,13 @@ fn applyGemmInputs(s: mlx.mlx_stream, kernel: mlx.mlx_fast_metal_kernel, cfg: ml
     return out;
 }
 
-pub const WindowTable = struct { starts: mlx.mlx_array, nlives: mlx.mlx_array, nwin: c_int, sparse_verify: bool = false };
+pub const WindowTable = struct {
+    starts: mlx.mlx_array,
+    nlives: mlx.mlx_array,
+    nwin: c_int,
+    sparse_verify: bool = false,
+    moe_i8_schedule: ?policy.MoeI8Schedule = null,
+};
 
 var gemm_sel_logged: bool = false;
 
@@ -1227,7 +1235,7 @@ pub fn residentGemmSortedFor(
         return error.BadExl3Shape;
     const rate = try packedRate(ts[3]);
     const out_dim = tiles.ot * 16;
-    if (out_dim <= 0 or @rem(out_dim, 128) != 0) return error.BadExl3Shape;
+    if (out_dim <= 0 or @rem(out_dim, 64) != 0) return error.BadExl3Shape;
     const inv_sw: ?u16 = if (xs) |scales| blk: {
         const ss = mlx.getShape(scales);
         if (mlx.mlx_array_dtype(x) != .int8 or mlx.mlx_array_dtype(scales) != .float32 or ss.len != 2 or
@@ -1237,7 +1245,28 @@ pub fn residentGemmSortedFor(
         if (mlx.mlx_array_dtype(x) != .float16 or win > GEMM_WINDOW_MAX_ROWS) return error.BadExl3Shape;
         break :blk null;
     };
-    const sparse = xs != null and tab.sparse_verify and bn128.serves(tiles, order);
+    const allow_bn128 = !@import("builtin").is_test or bn128.moe_i8_bn128_force != false;
+    const allow_bm32 = !@import("builtin").is_test or bm32.force != false;
+    const want_bm16 = xs != null and allow_bn128 and (tab.sparse_verify or tab.moe_i8_schedule == .bm16_bn128);
+    if (xs) |scales| {
+        if (want_bm16) {
+            if (!bn128.serves(tiles, order)) {
+                if (allow_bm32 and bm32.serves(tiles, order))
+                    return bm32.gemmSortedFor(s, x, scales, trellis, eids, win, tab, order, tiles, into, dec);
+                if (bn64.serves(tiles, order))
+                    return bn64.gemmSortedOrdered(s, x, scales, trellis, eids, win, tab, order, tiles, into, dec);
+            }
+        } else {
+            const want_bm32 = tab.moe_i8_schedule == .bm32_bn64 or (tab.moe_i8_schedule == .bm16_bn128 and !allow_bn128);
+            if (want_bm32 and allow_bm32 and bm32.serves(tiles, order))
+                return bm32.gemmSortedFor(s, x, scales, trellis, eids, win, tab, order, tiles, into, dec);
+            const want_bn64 = tab.moe_i8_schedule == .bm64_bn64_8sg or (want_bm32 and !allow_bm32);
+            if (want_bn64 and bn64.serves(tiles, order))
+                return bn64.gemmSortedOrdered(s, x, scales, trellis, eids, win, tab, order, tiles, into, dec);
+        }
+    }
+    if (@rem(out_dim, 128) != 0) return error.BadExl3Shape;
+    const sparse = want_bm16 and bn128.serves(tiles, order);
     const grid_yx = (xs == null or sparse) and gemmGridYx(sh[1], out_dim, tab.nwin, win);
     const eff_win: c_int = if (grid_yx) win + 65536 else win;
     const key: ResidentGemmKey = .{ .tiles = tiles, .it_stride = ts[1], .ot_stride = ts[2], .rows = sh[0], .n = rate.n, .win = eff_win, .inv_sw = inv_sw };
@@ -1348,9 +1377,18 @@ fn gemmSortedI8Into(
     const dec = activeDecode();
     const ws = exl3.int8WeightScale(dec, rate) orelse return error.BadExl3Shape;
     logGemmSelector(win, aligned, tab.nwin, n);
-    if (tab.sparse_verify) {
+    const allow_bn128 = !@import("builtin").is_test or bn128.moe_i8_bn128_force != false;
+    const allow_bm32 = !@import("builtin").is_test or bm32.force != false;
+    if (tab.sparse_verify or (tab.moe_i8_schedule != null and tab.moe_i8_schedule != .bm64_bn32)) {
         const tiles: TileView = .{ .it = tsh[1], .ot = tsh[2] };
-        if (bn128.serves(tiles, order)) return residentGemmSortedFor(s, x.q, x.scales, trellis, eids, win, tab, order, tiles, into, dec);
+        const sched = if (tab.sparse_verify) policy.MoeI8Schedule.bm16_bn128 else tab.moe_i8_schedule.?;
+        const served = switch (sched) {
+            .bm16_bn128 => (allow_bn128 and bn128.serves(tiles, order)) or (allow_bm32 and bm32.serves(tiles, order)) or (!allow_bn128 and !allow_bm32 and bn64.serves(tiles, order)),
+            .bm32_bn64 => (allow_bm32 and bm32.serves(tiles, order)) or (!allow_bm32 and bn64.serves(tiles, order)),
+            .bm64_bn64_8sg => bn64.serves(tiles, order),
+            .bm64_bn32 => false,
+        };
+        if (served) return residentGemmSortedFor(s, x.q, x.scales, trellis, eids, win, tab, order, tiles, into, dec);
     }
     const nk = try getGemmNaxI8KernelFor(dec, order, s);
     const cfg = try gemmNaxI8Cfg(.{ .in_dim = in_dim, .out_dim = out_dim, .rows = n, .win = win, .n = rate.n, .inv_sw_h_bits = ws.inv_sw_h_bits });
@@ -2940,6 +2978,12 @@ pub fn moePrefillWith(
         defer _ = mlx.mlx_array_free(m.table.nlives);
         var table = m.table;
         table.sparse_verify = bn128.preferFor(rows, @intCast(gt[0]), topk, .pack);
+        table.moe_i8_schedule = if (table.sparse_verify)
+            .bm16_bn128
+        else if (@import("builtin").is_test and bm32.force == true)
+            .bm32_bn64
+        else
+            policy.moeI8Schedule(rows, @intCast(gt[0]), topk, false);
         const d_inner = blk: {
             var down_x = mid: {
                 const inner = pair: {
