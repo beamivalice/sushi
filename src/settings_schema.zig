@@ -47,6 +47,7 @@ pub const board_compact_pct_max: u8 = 98;
 pub const default_board_max_turns: u16 = 96;
 pub const board_max_turns_min: u16 = 1;
 pub const board_max_turns_max: u16 = 256;
+pub const board_thinking_watchdog_max: usize = 524288;
 pub const board_access_choices = [_][]const u8{ "read_only", "full_access" };
 pub const default_board_access: []const u8 = "read_only";
 pub const max_fast_model_id_bytes: usize = flag_value.MAX_FAST_MODEL_BYTES;
@@ -85,6 +86,13 @@ pub fn parseBoardCompactPctJson(v: std.json.Value) ?u8 {
 pub fn parseBoardMaxTurnsJson(v: std.json.Value) ?u16 {
     return switch (v) {
         .integer => |i| if (i >= board_max_turns_min and i <= board_max_turns_max) std.math.cast(u16, i) else null,
+        else => null,
+    };
+}
+
+pub fn parseBoardThinkingWatchdogJson(v: std.json.Value) ?usize {
+    return switch (v) {
+        .integer => |i| if (i <= board_thinking_watchdog_max) std.math.cast(usize, i) else null,
         else => null,
     };
 }
@@ -467,6 +475,7 @@ pub const board_keys = [_]KeySpec{
     .{ .name = "fast_model", .kind = .string, .reaches_load = false, .cli_flag = "--fast-model" },
     .{ .name = "workspace_root", .kind = .choice, .reaches_load = false, .cli_flag = "--mcp-root" },
     .{ .name = "default_compact_pct", .kind = .int, .min = 0, .max = board_compact_pct_max, .reaches_load = false },
+    .{ .name = "thinking_watchdog_chars", .kind = .int, .min = 0, .max = board_thinking_watchdog_max, .reaches_load = false },
     .{ .name = "default_max_turns", .kind = .int, .min = board_max_turns_min, .max = board_max_turns_max, .reaches_load = false },
     .{ .name = "default_access", .kind = .choice, .choices = &board_access_choices, .reaches_load = false },
 };

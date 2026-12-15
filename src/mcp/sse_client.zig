@@ -8,12 +8,14 @@ const worker_types = @import("worker_types.zig");
 const Telemetry = worker_types.Telemetry;
 const ToolCall = worker_types.ToolCall;
 
-/// Runaway-thinking watchdog: single-turn thinking budget (chars).
-pub const MAX_THINKING_CHARS_PER_TURN: usize = 24 * 1024;
+/// Runaway-thinking watchdog: single-turn thinking budget (UTF-8 bytes).
+pub const MAX_THINKING_CHARS_PER_TURN: usize = 64_000;
+pub const WATCHDOG_SOFT_NUDGE_MSG: []const u8 = "You're thinking too much, act now!";
 /// Runaway-thinking watchdog: tail window (bytes) & consecutive repeat threshold.
 pub const THINKING_LOOP_MIN_WINDOW: usize = 24;
 pub const THINKING_LOOP_MAX_WINDOW: usize = 64;
 pub const THINKING_LOOP_REPEATS: usize = 6;
+pub const THINKING_LOOP_TAIL_BYTES: usize = THINKING_LOOP_MAX_WINDOW * THINKING_LOOP_REPEATS;
 /// Max automatic watchdog recoveries per burst before settling cleanly.
 pub const MAX_WATCHDOG_RECOVERIES: u8 = 2;
 /// One-shot recovery prompt injected after a thinking-loop cancellation.
@@ -123,7 +125,16 @@ pub const SseTurnAcc = struct {
     io: std.Io,
     tel: *Telemetry,
     turn_no: u64 = 0,
+    max_thinking_chars: usize = MAX_THINKING_CHARS_PER_TURN,
     thinking: std.ArrayList(u8) = .empty,
+    /// Exact cumulative UTF-8 reasoning bytes seen this turn (never capped at `MAX_DISK_TEXT_BYTES`
+    /// and never reset by mid-turn `flushThinking`, so limits > 64 KiB and interleaved reasoning
+    /// stay exact even under log-buffer truncation or OOM).
+    thinking_bytes: usize = 0,
+    /// Fixed zero-allocation rolling tail window so repetition/counting loop detection stays live
+    /// past `MAX_DISK_TEXT_BYTES` (including when `max_thinking_chars == 0`).
+    thinking_tail: [THINKING_LOOP_TAIL_BYTES]u8 = undefined,
+    thinking_tail_len: usize = 0,
     content: std.ArrayList(u8) = .empty,
     tool_calls: std.ArrayList(PendingToolCall) = .empty,
     finish_reason: std.ArrayList(u8) = .empty,
@@ -132,6 +143,9 @@ pub const SseTurnAcc = struct {
     cached_tokens: u64 = 0,
     /// Set when the runaway-thinking watchdog tripped during this turn.
     watchdog_tripped: bool = false,
+    soft_nudge_sent: bool = false,
+    on_soft_nudge_ctx: ?*anyopaque = null,
+    on_soft_nudge_fn: ?*const fn (ctx: *anyopaque, thinking_len: usize, limit: usize) void = null,
     watchdog_reason: []const u8 = "",
     /// Cancels the in-flight SSE turn when the watchdog trips.
     cancel_slot: ?*mcp_http.CancelSlot = null,
@@ -145,6 +159,7 @@ pub const SseTurnAcc = struct {
     }
 
     pub fn flushThinking(self: *SseTurnAcc) void {
+        self.thinking_tail_len = 0;
         if (self.thinking.items.len == 0) return;
         self.tel.mu.lockUncancelable(self.io);
         self.tel.clearLiveThinkingLocked();
@@ -162,20 +177,56 @@ pub const SseTurnAcc = struct {
         self.thinking.clearRetainingCapacity();
     }
 
+    fn appendThinkingTail(self: *SseTurnAcc, chunk: []const u8) void {
+        if (chunk.len == 0) return;
+        const cap = self.thinking_tail.len;
+        if (chunk.len >= cap) {
+            @memcpy(&self.thinking_tail, chunk[chunk.len - cap ..]);
+            self.thinking_tail_len = cap;
+            return;
+        }
+        const total = self.thinking_tail_len + chunk.len;
+        if (total > cap) {
+            const drop = total - cap;
+            const keep = self.thinking_tail_len - drop;
+            std.mem.copyForwards(u8, self.thinking_tail[0..keep], self.thinking_tail[drop..self.thinking_tail_len]);
+            self.thinking_tail_len = keep;
+        }
+        @memcpy(self.thinking_tail[self.thinking_tail_len .. self.thinking_tail_len + chunk.len], chunk);
+        self.thinking_tail_len += chunk.len;
+    }
+
+    fn recordThinkingDelta(self: *SseTurnAcc, rd: []const u8) void {
+        Telemetry.appendBounded(self.allocator, &self.thinking, rd, worker_log.MAX_DISK_TEXT_BYTES);
+        self.thinking_bytes +|= rd.len;
+        self.appendThinkingTail(rd);
+        self.tel.mu.lockUncancelable(self.io);
+        self.tel.thinking_chars += rd.len;
+        self.tel.appendLiveThinkingLocked(rd);
+        self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+        self.tel.mu.unlock(self.io);
+        self.checkThinkingWatchdog();
+    }
+
     /// Runaway-thinking watchdog: trips on an oversized single-turn thinking budget or a
     /// repetitive tail loop, cancelling the stuck SSE turn so the worker loop can recover.
     fn checkThinkingWatchdog(self: *SseTurnAcc) void {
         if (self.watchdog_tripped) return;
         const reason: ?[]const u8 = blk: {
-            if (self.thinking.items.len >= MAX_THINKING_CHARS_PER_TURN) break :blk "thinking_chars_limit";
-            const tail_len = @min(self.thinking.items.len, THINKING_LOOP_MAX_WINDOW * THINKING_LOOP_REPEATS);
-            if (tail_len == 0) break :blk null;
-            const tail = self.thinking.items[self.thinking.items.len - tail_len ..];
+            if (self.max_thinking_chars > 0 and self.thinking_bytes >= self.max_thinking_chars) break :blk "thinking_chars_limit";
+            if (self.thinking_tail_len == 0) break :blk null;
+            const tail = self.thinking_tail[0..self.thinking_tail_len];
             if (detectThinkingLoop(tail) != null) break :blk "thinking_tail_loop";
             if (detectCountingLoop(tail)) break :blk "thinking_count_loop";
             break :blk null;
         };
-        const why = reason orelse return;
+        const why = reason orelse {
+            if (!self.soft_nudge_sent and self.max_thinking_chars >= 2 and self.thinking_bytes >= self.max_thinking_chars / 2) {
+                self.soft_nudge_sent = true;
+                if (self.on_soft_nudge_fn) |cb| if (self.on_soft_nudge_ctx) |ctx| cb(ctx, self.thinking_bytes, self.max_thinking_chars);
+            }
+            return;
+        };
         self.watchdog_tripped = true;
         self.watchdog_reason = why;
         if (self.cancel_slot) |cs| cs.cancel(self.io);
@@ -232,13 +283,7 @@ pub const SseTurnAcc = struct {
             break :blk null;
         };
         if (reasoning_delta) |rd| {
-            Telemetry.appendBounded(self.allocator, &self.thinking, rd, worker_log.MAX_DISK_TEXT_BYTES);
-            self.tel.mu.lockUncancelable(self.io);
-            self.tel.thinking_chars += rd.len;
-            self.tel.appendLiveThinkingLocked(rd);
-            self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
-            self.tel.mu.unlock(self.io);
-            self.checkThinkingWatchdog();
+            self.recordThinkingDelta(rd);
             if (self.watchdog_tripped) return false;
         }
 
@@ -353,4 +398,183 @@ test "sse_client: SseTurnAcc parses usage, reasoning, content, and trips watchdo
     try std.testing.expect(acc.watchdog_tripped);
     try std.testing.expectEqualStrings("thinking_tail_loop", acc.watchdog_reason);
     try std.testing.expect(cancel.isCancelled(io));
+}
+
+test "sse_client: disabling the thinking cap preserves loop detection past 64 KiB and custom limits are inclusive" {
+    const t = std.testing;
+    var tel: Telemetry = .{ .allocator = t.allocator, .io = t.io };
+    defer tel.deinit();
+
+    const fillNonRepeating = struct {
+        fn fill(buf: []u8, seed: u64) void {
+            var x: u64 = seed ^ 0x9e3779b97f4a7c15;
+            for (buf) |*b| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                // Lowercase letters only (no '=' so counting loop can never false-positive).
+                b.* = @intCast('a' + (x % 26));
+            }
+        }
+    }.fill;
+
+    // 1. max_thinking_chars == 0 streamed via real delta path past 64 KiB MUST keep tail-loop detection alive.
+    {
+        var acc: SseTurnAcc = .{ .allocator = t.allocator, .io = t.io, .tel = &tel, .max_thinking_chars = 0 };
+        defer acc.deinit();
+
+        var pad: [4096]u8 = undefined;
+        for (0..17) |i| {
+            fillNonRepeating(&pad, i + 1);
+            acc.recordThinkingDelta(&pad);
+        }
+        try t.expect(acc.thinking_bytes > worker_log.MAX_DISK_TEXT_BYTES);
+        try t.expectEqual(worker_log.MAX_DISK_TEXT_BYTES, acc.thinking.items.len);
+        try t.expect(!acc.watchdog_tripped and !acc.soft_nudge_sent);
+
+        for (0..THINKING_LOOP_REPEATS) |i| {
+            const cont = try SseTurnAcc.onLine(&acc, "data: {\"choices\":[{\"delta\":{\"reasoning\":\"abcdefghijklmnopqrstuvwx\"}}]}");
+            try t.expectEqual(i + 1 < THINKING_LOOP_REPEATS, cont);
+        }
+        try t.expect(acc.watchdog_tripped);
+        try t.expectEqualStrings("thinking_tail_loop", acc.watchdog_reason);
+    }
+
+    // 2. max_thinking_chars == 0 streamed past 64 KiB MUST keep counting-loop detection alive too.
+    {
+        var counting: SseTurnAcc = .{ .allocator = t.allocator, .io = t.io, .tel = &tel, .max_thinking_chars = 0 };
+        defer counting.deinit();
+        var pad: [4096]u8 = undefined;
+        for (0..17) |i| {
+            fillNonRepeating(&pad, i + 100);
+            counting.recordThinkingDelta(&pad);
+        }
+        try t.expect(counting.thinking_bytes > worker_log.MAX_DISK_TEXT_BYTES);
+        try t.expect(!counting.watchdog_tripped);
+        try t.expect(!try SseTurnAcc.onLine(&counting, "data: {\"choices\":[{\"delta\":{\"reasoning\":\" m=1 m=2 m=3 m=4 m=5 m=6\"}}]}"));
+        try t.expectEqualStrings("thinking_count_loop", counting.watchdog_reason);
+    }
+
+    // 3. Inclusive custom limit.
+    {
+        var capped: SseTurnAcc = .{ .allocator = t.allocator, .io = t.io, .tel = &tel, .max_thinking_chars = 4 };
+        defer capped.deinit();
+        capped.recordThinkingDelta("abc");
+        try t.expect(!capped.watchdog_tripped);
+        capped.recordThinkingDelta("d");
+        try t.expectEqualStrings("thinking_chars_limit", capped.watchdog_reason);
+    }
+
+    // 4. Single SSE delta crossing both thresholds skips the nudge, even above 64 KiB with a 4-byte UTF-8 scalar,
+    //    while keeping acc.thinking capped at MAX_DISK_TEXT_BYTES.
+    {
+        var large: SseTurnAcc = .{ .allocator = t.allocator, .io = t.io, .tel = &tel, .max_thinking_chars = worker_log.MAX_DISK_TEXT_BYTES + 1 };
+        defer large.deinit();
+        large.thinking_bytes = worker_log.MAX_DISK_TEXT_BYTES;
+        try large.thinking.appendNTimes(t.allocator, 'x', worker_log.MAX_DISK_TEXT_BYTES);
+        try t.expect(!try SseTurnAcc.onLine(&large, "data: {\"choices\":[{\"delta\":{\"reasoning\":\"🙂\"}}]}"));
+        try t.expectEqualStrings("thinking_chars_limit", large.watchdog_reason);
+        try t.expect(!large.soft_nudge_sent);
+        try t.expectEqual(worker_log.MAX_DISK_TEXT_BYTES + 4, large.thinking_bytes);
+        try t.expectEqual(worker_log.MAX_DISK_TEXT_BYTES, large.thinking.items.len);
+    }
+
+    // 5. Custom limit > 64 KiB (131072): nudges once at 65536 and cancels at 131072 without growing acc.thinking past 64 KiB.
+    {
+        const Probe = struct {
+            calls: usize = 0,
+            len: usize = 0,
+            limit: usize = 0,
+            fn record(ctx: *anyopaque, len: usize, limit: usize) void {
+                const p: *@This() = @ptrCast(@alignCast(ctx));
+                p.calls += 1;
+                p.len = len;
+                p.limit = limit;
+            }
+        };
+        var probe: Probe = .{};
+        var cancel: mcp_http.CancelSlot = .{};
+        var big: SseTurnAcc = .{
+            .allocator = t.allocator,
+            .io = t.io,
+            .tel = &tel,
+            .max_thinking_chars = 131_072,
+            .cancel_slot = &cancel,
+            .on_soft_nudge_ctx = &probe,
+            .on_soft_nudge_fn = Probe.record,
+        };
+        defer big.deinit();
+        var chunk: [4096]u8 = undefined;
+        for (0..32) |i| {
+            fillNonRepeating(&chunk, i + 200);
+            big.recordThinkingDelta(&chunk);
+            if (i < 15) {
+                try t.expect(!big.soft_nudge_sent);
+                try t.expect(!big.watchdog_tripped);
+            } else if (i < 31) {
+                try t.expect(big.soft_nudge_sent);
+                try t.expect(!big.watchdog_tripped);
+            } else {
+                try t.expect(big.watchdog_tripped);
+                try t.expectEqualStrings("thinking_chars_limit", big.watchdog_reason);
+                try t.expect(cancel.isCancelled(t.io));
+            }
+        }
+        try t.expectEqualDeep(Probe{ .calls = 1, .len = 65_536, .limit = 131_072 }, probe);
+        try t.expectEqual(@as(usize, 131_072), big.thinking_bytes);
+        try t.expectEqual(worker_log.MAX_DISK_TEXT_BYTES, big.thinking.items.len);
+    }
+
+    // 6. Mid-turn flushThinking (interleaved content) must NOT reset cumulative turn thinking_bytes.
+    {
+        var inter: SseTurnAcc = .{ .allocator = t.allocator, .io = t.io, .tel = &tel, .max_thinking_chars = 10 };
+        defer inter.deinit();
+        try t.expect(try SseTurnAcc.onLine(&inter, "data: {\"choices\":[{\"delta\":{\"reasoning\":\"123456\"}}]}"));
+        try t.expect(inter.soft_nudge_sent and !inter.watchdog_tripped);
+        try t.expect(try SseTurnAcc.onLine(&inter, "data: {\"choices\":[{\"delta\":{\"content\":\"mid\"}}]}"));
+        try t.expectEqual(@as(usize, 0), inter.thinking.items.len);
+        try t.expectEqual(@as(usize, 6), inter.thinking_bytes);
+        try t.expect(!try SseTurnAcc.onLine(&inter, "data: {\"choices\":[{\"delta\":{\"reasoning\":\"7890\"}}]}"));
+        try t.expectEqualStrings("thinking_chars_limit", inter.watchdog_reason);
+    }
+}
+
+test "sse_client: thinking watchdog nudges once halfway and cancels only at the limit" {
+    const t = std.testing;
+    try t.expectEqual(@as(usize, 64_000), MAX_THINKING_CHARS_PER_TURN);
+    const Probe = struct {
+        calls: usize = 0,
+        len: usize = 0,
+        limit: usize = 0,
+
+        fn record(ctx: *anyopaque, len: usize, limit: usize) void {
+            const p: *@This() = @ptrCast(@alignCast(ctx));
+            p.calls += 1;
+            p.len = len;
+            p.limit = limit;
+        }
+    };
+    var probe: Probe = .{};
+    var tel: Telemetry = .{ .allocator = t.allocator, .io = t.io };
+    defer tel.deinit();
+    var cancel: mcp_http.CancelSlot = .{};
+    var acc: SseTurnAcc = .{
+        .allocator = t.allocator,
+        .io = t.io,
+        .tel = &tel,
+        .max_thinking_chars = 10,
+        .cancel_slot = &cancel,
+        .on_soft_nudge_ctx = &probe,
+        .on_soft_nudge_fn = Probe.record,
+    };
+    defer acc.deinit();
+    for ("abcdefghi", 1..) |c, len| {
+        const one = [_]u8{c};
+        acc.recordThinkingDelta(&one);
+        try t.expectEqual(len >= 5, acc.soft_nudge_sent);
+        try t.expect(!cancel.isCancelled(t.io));
+    }
+    acc.recordThinkingDelta("j");
+    try t.expect(acc.watchdog_tripped and cancel.isCancelled(t.io));
+    try t.expectEqualDeep(Probe{ .calls = 1, .len = 5, .limit = 10 }, probe);
 }

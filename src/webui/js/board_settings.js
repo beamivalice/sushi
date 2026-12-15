@@ -13,6 +13,7 @@
       fastInfo: { configured: "", active: "", mode: "default_primary" },
       defaultCompactPct: 90,
       defaultMaxTurns: 96,
+      thinkingWatchdogChars: null,
       defaultAccess: "read_only",
       workspaceRoot: "",
       workspaceRootFile: "",
@@ -33,6 +34,7 @@
       if (text.split("/").includes("..")) return { ok: false, value: null, error: "Path must not contain '..' segments." };
       return { ok: true, value: text, error: "" };
     }
+    const parseWatchdog = (v) => (v === null ? null : typeof v !== "boolean" && /^\d+$/.test(String(v).trim()) && Number(v) <= 524288 ? Number(v) : undefined);
 
     const fastModelPill = UI.StatusPill.create({
       id: "boardFastModelChip",
@@ -49,24 +51,14 @@
     if (fastHost) fastHost.replaceChildren(fastModelPill.el);
 
     const sFastModel = UI.el("select", { id: "boardSettingFastModel", "aria-label": "Fast model for context compaction" });
-    const sCompactPct = UI.el("input", {
-      id: "boardSettingCompactPct",
-      type: "number",
-      class: "mono",
-      min: "0",
-      max: "98",
-      step: "1",
-      value: "90",
-    });
-    const sMaxTurns = UI.el("input", {
-      id: "boardSettingMaxTurns",
-      type: "number",
-      class: "mono",
-      min: "1",
-      max: "256",
-      step: "1",
-      value: "96",
-    });
+    function numberField(suffix, name, label, hint, min, max, value, placeholder = hint) {
+      const id = "boardSetting" + suffix;
+      const control = UI.el("input", { id, type: "number", class: "mono", min, max, step: "1", value, placeholder });
+      return [control, UI.FieldRow.create({ name, label, forId: id, className: "board-col-2", hint, control })];
+    }
+    const [sCompactPct, compactRow] = numberField("CompactPct", "default_compact_pct", "Auto-Compact @ %", "0 = off, or 50–98", "0", "98", "90");
+    const [sMaxTurns, turnsRow] = numberField("MaxTurns", "default_max_turns", "Default Max Turns", "1–256", "1", "256", "96");
+    const [sWatchdog, watchdogRow] = numberField("ThinkingWatchdogChars", "thinking_watchdog_chars", "Thinking watchdog (chars)", "Default 64000 (nudge at 50%, cancel at 100%, 0 = off)", "0", "524288", "", "64000 (0 = off)");
     const sDefaultAccess = UI.el("select", { id: "boardSettingDefaultAccess", "aria-label": "Default worker access mode" },
       UI.el("option", { value: "read_only", text: "Read Only" }),
       UI.el("option", { value: "full_access", text: "Full Access" }),
@@ -94,24 +86,8 @@
       name: "fast_model",
       label: "Fast Model (Context Compaction)",
       forId: "boardSettingFastModel",
-      className: "board-col-5",
+      className: "board-col-3",
       control: sFastModel,
-    });
-    const compactRow = UI.FieldRow.create({
-      name: "default_compact_pct",
-      label: "Auto-Compact @ %",
-      forId: "boardSettingCompactPct",
-      className: "board-col-2",
-      hint: "0 = off, or 50–98",
-      control: sCompactPct,
-    });
-    const turnsRow = UI.FieldRow.create({
-      name: "default_max_turns",
-      label: "Default Max Turns",
-      forId: "boardSettingMaxTurns",
-      className: "board-col-2",
-      hint: "1–256",
-      control: sMaxTurns,
     });
     const accessRow = UI.FieldRow.create({
       name: "default_access",
@@ -131,7 +107,7 @@
     });
 
     const grid = q("boardSettingsGrid");
-    if (grid) grid.replaceChildren(fastRow.el, compactRow.el, turnsRow.el, accessRow.el, workspaceRow.el);
+    if (grid) grid.replaceChildren(fastRow.el, compactRow.el, turnsRow.el, watchdogRow.el, accessRow.el, workspaceRow.el);
 
     let wsBadgeSig = "";
     function syncWorkspaceRowUi({ validate = false } = {}) {
@@ -196,12 +172,15 @@
       state.dirty =
         sFastModel.value !== state.fastModel ||
         sCompactPct.value.trim() !== String(state.defaultCompactPct) ||
+        Boolean(sWatchdog.validity?.badInput) ||
+        sWatchdog.value.trim() !== String(state.thinkingWatchdogChars ?? "") ||
         sMaxTurns.value.trim() !== String(state.defaultMaxTurns) ||
         sDefaultAccess.value !== state.defaultAccess ||
         state.wsDirty;
     };
     sFastModel.addEventListener("change", recomputeDirty);
     sCompactPct.addEventListener("input", recomputeDirty);
+    sWatchdog.addEventListener("input", recomputeDirty);
     sMaxTurns.addEventListener("input", recomputeDirty);
     sDefaultAccess.addEventListener("change", recomputeDirty);
     sWorkspaceRoot.addEventListener("input", () => {
@@ -304,6 +283,7 @@
       fastRow.setLocked(Boolean(state.fastModelLocked));
       fastRow.setHint(state.fastModelLocked ? "Locked by --fast-model launch flag" : "");
       sCompactPct.value = String(state.defaultCompactPct);
+      sWatchdog.value = String(state.thinkingWatchdogChars ?? "");
       sMaxTurns.value = String(state.defaultMaxTurns);
       sDefaultAccess.value = state.defaultAccess;
       sWorkspaceRoot.value = state.workspaceRootLocked
@@ -311,6 +291,7 @@
         : state.workspaceRootFile;
       compactRow.setError("");
       turnsRow.setError("");
+      watchdogRow.setError("");
       workspaceRow.setError("");
       errBanner?.clear();
       state.wsDirty = false;
@@ -365,6 +346,11 @@
         else if (fmVal === null) state.fastModel = "";
         const cpVal = Number(unwrap(bs.default_compact_pct));
         if (Number.isFinite(cpVal) && (cpVal === 0 || (cpVal >= 50 && cpVal <= 98))) state.defaultCompactPct = cpVal;
+        const wd = bs.thinking_watchdog_chars;
+        if (wd !== undefined) {
+          const wv = parseWatchdog(wd && typeof wd === "object" && "file" in wd ? wd.file : unwrap(wd));
+          if (wv !== undefined) state.thinkingWatchdogChars = wv;
+        }
         const mtVal = Number(unwrap(bs.default_max_turns));
         if (Number.isFinite(mtVal) && mtVal >= 1 && mtVal <= 256) state.defaultMaxTurns = mtVal;
         const accVal = unwrap(bs.default_access);
@@ -442,6 +428,11 @@
       const badCompact = !Number.isInteger(compactVal) || (compactVal !== 0 && (compactVal < 50 || compactVal > 98));
       compactRow.setError(badCompact ? "Enter 0 (off) or 50–98." : "");
 
+      const wdRaw = sWatchdog.value.trim();
+      const watchdogVal = wdRaw === "" ? null : parseWatchdog(wdRaw);
+      const badWatchdog = Boolean(sWatchdog.validity?.badInput) || watchdogVal === undefined;
+      watchdogRow.setError(badWatchdog ? "Enter a whole number from 0 to 524288." : "");
+
       const turnsVal = Number(sMaxTurns.value.trim());
       const badTurns = !Number.isInteger(turnsVal) || turnsVal < 1 || turnsVal > 256;
       turnsRow.setError(badTurns ? "Enter a whole number from 1 to 256." : "");
@@ -451,7 +442,7 @@
         : validateWorkspaceRoot(sWorkspaceRoot.value);
       workspaceRow.setError(wsCheck.ok ? "" : wsCheck.error);
 
-      if (badCompact || badTurns || !wsCheck.ok) return;
+      if (badWatchdog || badCompact || badTurns || !wsCheck.ok) return;
 
       const nextFast = sFastModel.value.trim();
       const nextAccess = sDefaultAccess.value === "full_access" ? "full_access" : "read_only";
@@ -471,6 +462,7 @@
         const boardPayload = {
           default_compact_pct: compactVal,
           default_max_turns: turnsVal,
+          thinking_watchdog_chars: watchdogVal,
           default_access: nextAccess,
         };
         if (!state.fastModelLocked) boardPayload.fast_model = nextFast || null;
@@ -486,20 +478,24 @@
         });
         const raw = await resp.text();
         const isPre110Settings = resp.status === 404 || (resp.status === 400 && /unknown_setting|unknown.*board/i.test(raw));
-        if (isPre110Settings) {
+        const commitSaved = () => {
           settingsAppliedSeq = ++settingsFetchSeq;
-          if (!state.fastModelLocked) {
-            state.fastModel = nextFast;
-            state.fastInfo = nextFast
-              ? { configured: nextFast, active: nextFast, mode: "explicit_loaded" }
-              : { configured: "", active: "", mode: "default_primary" };
-          }
+          if (!state.fastModelLocked) state.fastModel = nextFast;
           state.defaultCompactPct = compactVal;
           state.defaultMaxTurns = turnsVal;
+          state.thinkingWatchdogChars = watchdogVal;
           state.defaultAccess = nextAccess;
           if (wsChanged) state.workspaceRootFile = nextWorkspaceRoot;
           state.wsDirty = false;
           state.dirty = false;
+        };
+        if (isPre110Settings) {
+          commitSaved();
+          if (!state.fastModelLocked) {
+            state.fastInfo = nextFast
+              ? { configured: nextFast, active: nextFast, mode: "explicit_loaded" }
+              : { configured: "", active: "", mode: "default_primary" };
+          }
           syncWorkspaceRowUi();
           renderFastModelChip();
           errBanner?.show(ctx.formatErrorBody(raw, "Applied for this session (server does not persist board defaults yet)."), { tone: "warn" });
@@ -511,14 +507,7 @@
           if (wsChanged && /workspace_root|--mcp-root|directory/i.test(msg)) workspaceRow.setError(msg);
           return;
         }
-        settingsAppliedSeq = ++settingsFetchSeq;
-        if (!state.fastModelLocked) state.fastModel = nextFast;
-        state.defaultCompactPct = compactVal;
-        state.defaultMaxTurns = turnsVal;
-        state.defaultAccess = nextAccess;
-        if (wsChanged) state.workspaceRootFile = nextWorkspaceRoot;
-        state.wsDirty = false;
-        state.dirty = false;
+        commitSaved();
         try {
           const parsed = JSON.parse(raw);
           applyServerSnapshot(parsed);
@@ -583,6 +572,7 @@
           fastModel: state.fastModel,
           defaultCompactPct: state.defaultCompactPct,
           defaultMaxTurns: state.defaultMaxTurns,
+          thinkingWatchdogChars: state.thinkingWatchdogChars,
           defaultAccess: state.defaultAccess,
           workspaceRoot: state.workspaceRoot,
           workspaceRootFile: state.workspaceRootFile,

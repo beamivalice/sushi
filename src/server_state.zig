@@ -338,6 +338,17 @@ pub fn boardDefaultMaxTurns() u16 {
     return if (v == board_unset_u16) model_settings.default_board_max_turns else v;
 }
 
+pub const default_thinking_watchdog_chars = @import("mcp/sse_client.zig").MAX_THINKING_CHARS_PER_TURN;
+const worker_types = @import("mcp/worker_types.zig");
+
+pub fn setBoardThinkingWatchdogChars(chars: ?usize) void {
+    worker_types.thinking_watchdog_chars.store(chars orelse default_thinking_watchdog_chars, .monotonic);
+}
+
+pub fn boardThinkingWatchdogChars() usize {
+    return worker_types.thinking_watchdog_chars.load(.monotonic);
+}
+
 pub fn setBoardDefaultAccess(access: ?model_settings.BoardAccess) void {
     board_access_file.store(if (access) |a| @backingInt(a) else board_unset_u8, .monotonic);
 }
@@ -378,6 +389,7 @@ pub fn applyBoardSettings(io: std.Io, board: model_settings.Board) void {
     setBoardFastModelFile(io, board.fast_model);
     setBoardDefaultCompactPct(board.default_compact_pct);
     setBoardDefaultMaxTurns(board.default_max_turns);
+    setBoardThinkingWatchdogChars(board.thinking_watchdog_chars);
     setBoardDefaultAccess(board.default_access);
 }
 
@@ -1126,4 +1138,23 @@ test "mcp workspace root: resolution priority, ~/.sushi/workspace auto-create, f
     try t.expectError(error.InvalidCharacters, settings_schema.expandWorkspaceRoot(&exp_buf, "~/proj", "/Users/\xff"));
     try t.expectEqualStrings("", settings_schema.defaultWorkspaceRootForHome(&exp_buf, "/Users/\xff"));
     try t.expectError(error.HomeNotSet, settings_schema.expandWorkspaceRoot(&exp_buf, "~/proj", null));
+}
+
+test "board settings: validate and apply the live thinking watchdog" {
+    const t = std.testing;
+    const watchdog = model_settings.findKey(&model_settings.board_keys, "thinking_watchdog_chars") orelse return error.MissingWatchdog;
+    for ([_]i64{ 0, 64_000, 131072, 524288 }) |v| try model_settings.validate(watchdog, .{ .integer = v });
+    for ([_]i64{ -1, 524289 }) |v| try t.expectError(error.InvalidSetting, model_settings.validate(watchdog, .{ .integer = v }));
+
+    defer applyBoardSettings(t.io, .{});
+    var settings = try model_settings.parse(t.allocator,
+        \\{"server":{"board":{"thinking_watchdog_chars":131072}}}
+    );
+    defer settings.deinit();
+    applyBoardSettings(t.io, model_settings.server(&settings).board);
+    try t.expectEqual(@as(usize, 131072), boardThinkingWatchdogChars());
+    applyBoardSettings(t.io, .{ .thinking_watchdog_chars = 0 });
+    try t.expectEqual(@as(usize, 0), boardThinkingWatchdogChars());
+    applyBoardSettings(t.io, .{});
+    try t.expectEqual(@as(usize, 64_000), boardThinkingWatchdogChars());
 }

@@ -161,6 +161,7 @@ async function main() {
               fast_model: { file: 'Model-Fast-8B', locked: false },
               default_compact_pct: { file: 88, default: 90 },
               default_max_turns: { file: 80, default: 96 },
+              thinking_watchdog_chars: { file: 131072, default: 64000 },
               default_access: { file: 'read_only', default: 'read_only' },
             },
           },
@@ -301,6 +302,12 @@ async function main() {
     assert.equal(settingsBtn.getAttribute('aria-expanded'), 'true');
 
     // Saving Board Settings posts server.board payload
+    const watchdog = document.getElementById('boardSettingThinkingWatchdogChars');
+    assert.equal(watchdog.value, '131072');
+    assert.equal(watchdog.getAttribute('placeholder'), '64000 (0 = off)');
+    assert.equal(document.getElementById(watchdog.getAttribute('aria-describedby')).textContent,
+      'Default 64000 (nudge at 50%, cancel at 100%, 0 = off)');
+    watchdog.value = '0';
     document.getElementById('boardSettingCompactPct').value = '85';
     document.getElementById('boardSettingMaxTurns').value = '64';
     document.getElementById('boardSettingDefaultAccess').value = 'full_access';
@@ -314,6 +321,7 @@ async function main() {
           fast_model: 'Model-Fast-8B',
           default_compact_pct: 85,
           default_max_turns: 64,
+          thinking_watchdog_chars: 0,
           default_access: 'full_access',
         },
       },
@@ -691,6 +699,35 @@ async function main() {
     assert.equal(document.getElementById('boardSettingMaxTurns').value, '72');
     assert.equal(document.getElementById('boardSettingFastModel').disabled, true);
 
+    const watchdogInput = document.getElementById('boardSettingThinkingWatchdogChars');
+    assert.equal(watchdogInput.value, '');
+    assert.equal(win.sushiBoard._modules.settings.getDefaults().thinkingWatchdogChars, null);
+    // Reject out-of-range, non-digit, scientific, and browser validity.badInput values without posting
+    for (const badVal of ['524289', '-1', '-0', '1.5', '1e3']) {
+      watchdogInput.value = badVal;
+      document.getElementById('boardSettingsForm').dispatchEvent({ type: 'submit' });
+      await flushMicrotasks();
+      assert.equal(requests.some((r) => r.method === 'POST' && r.url === '/v1/settings'), false, `bad watchdog value ${badVal} must not POST`);
+    }
+    watchdogInput.value = '';
+    watchdogInput.validity = { badInput: true };
+    watchdogInput.dispatchEvent({ type: 'input' });
+    // While validity.badInput is true, external snapshots must NOT clobber the dirty open form
+    win.sushiBoard._modules.settings.applyServerSnapshot({ server: { board: { thinking_watchdog_chars: { file: 99999 } } } });
+    assert.equal(watchdogInput.value, '', 'dirty badInput form must not be clobbered by background snapshot');
+    document.getElementById('boardSettingsForm').dispatchEvent({ type: 'submit' });
+    await flushMicrotasks();
+    assert.equal(requests.some((r) => r.method === 'POST' && r.url === '/v1/settings'), false, 'validity.badInput must block POST');
+    watchdogInput.validity = { badInput: false };
+    watchdogInput.dispatchEvent({ type: 'input' });
+    // Malformed snapshots must not corrupt thinkingWatchdogChars
+    win.sushiBoard._modules.settings.applyServerSnapshot({ server: { board: { thinking_watchdog_chars: { file: 999999 } } } });
+    assert.equal(win.sushiBoard._modules.settings.getDefaults().thinkingWatchdogChars, 99999);
+    win.sushiBoard._modules.settings.applyServerSnapshot({ server: { board: { thinking_watchdog_chars: { file: null } } } });
+    assert.equal(win.sushiBoard._modules.settings.getDefaults().thinkingWatchdogChars, null);
+    watchdogInput.value = '';
+    watchdogInput.dispatchEvent({ type: 'input' });
+
     // Real 400 validation error shows tone="err" and does NOT mutate saved defaults
     document.getElementById('boardSettingMaxTurns').value = '50';
     document.getElementById('boardSettingsForm').dispatchEvent({ type: 'submit' });
@@ -704,6 +741,7 @@ async function main() {
     await flushMicrotasks();
     const postReqs = requests.filter((r) => r.method === 'POST' && r.url === '/v1/settings');
     assert.equal(postReqs.length, 2);
+    assert.equal(postReqs[1].body.server.board.thinking_watchdog_chars, null);
     assert.equal('fast_model' in postReqs[1].body.server.board, false, 'locked fast_model must be omitted from save payload');
 
     // Resume on pruned worker (404 not_found_error) must NOT cascade to /pause or /api/board/post

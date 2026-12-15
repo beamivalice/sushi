@@ -253,6 +253,13 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
 <a id="settings"></a>
 ## Settings precedence
 
+- Native workers read `server.board.thinking_watchdog_chars` at the start of each turn. Board Settings
+  accepts 0–524288. Clearing the field or setting it to `null` restores the default of 64000 UTF-8 bytes.
+  For limits of at least two bytes, the worker queues “You're thinking too much, act now!” once at
+  half the limit (32000 bytes by default, rounded down for odd limits) without interrupting the turn.
+  Reaching the limit or detecting a loop cancels the turn and removes any pending automatic nudge
+  before recovery or settlement. Zero disables both the nudge and the size cap and keeps both repetition and counting loop detection active.
+
 - **An explicit launch flag outranks `model-settings.json`**, which outranks the default (`settings_resolve.resolve`,
   the one single-key resolver: `Setting(T) = { value, source: flag | model_settings | default }`; `--ctx-size 0` = not given). Applies to `--mtp/--no-mtp`, `--kv-quant`, `--ctx-size`,
   `--ssd-prefetch`, `--preserve-thinking`, `--vision/--no-vision`, `--max-tokens`; a request's own field still applies on top. Streaming budgets use `streaming_budget.resolveBudget` (the dedicated two-mode resolver for `--memory-budget-gb` / `--ssd-budget-gb` and `memory_budget_gb` / `ssd_budget_gb`, enforcing the same flag > `model-settings.json` > RAM-default precedence while letting an explicit flag switch modes cleanly over a saved setting). Design reviews reject "file beats

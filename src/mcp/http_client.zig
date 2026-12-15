@@ -579,6 +579,7 @@ pub fn postSseStream(
     if (cancel_slot) |cs| if (cs.isCancelled(io)) return error.Cancelled;
     if (!line_sink.stopped_early) {
         try line_sink.flushTrailing();
+        if (cancel_slot) |cs| if (cs.isCancelled(io)) return error.Cancelled;
         if ((is_chunked or content_length != null) and !finished) return error.BadHttpResponse;
     }
     return .{ .status = status, .error_body = null };
@@ -1010,6 +1011,16 @@ test "mcp_http: postSseStream handles chunked SSE incrementally, non-200 error b
                 } else if (std.mem.startsWith(u8, req, "POST /sse-trunc ")) {
                     const hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 100\r\nConnection: close\r\n\r\ndata: {\"n\":1}\n\n";
                     _ = std.c.write(cfd, hdr.ptr, hdr.len);
+                } else if (std.mem.startsWith(u8, req, "POST /sse-trailing-cancel ")) {
+                    const body = "data: {\"n\":99}";
+                    var hdr_buf: [256]u8 = undefined;
+                    const hdr = std.fmt.bufPrint(
+                        &hdr_buf,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+                        .{body.len},
+                    ) catch continue;
+                    _ = std.c.write(cfd, hdr.ptr, hdr.len);
+                    _ = std.c.write(cfd, body.ptr, body.len);
                 } else if (std.mem.startsWith(u8, req, "POST /sse-cancel ")) {
                     const hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
                     _ = std.c.write(cfd, hdr.ptr, hdr.len);
@@ -1143,5 +1154,22 @@ test "mcp_http: postSseStream handles chunked SSE incrementally, non-200 error b
         var dummy: u8 = 0;
         const trunc_res = postSseStream(a, io, url, "/sse-trunc", null, "{}", null, &dummy, Dummy.onLine, .{});
         try std.testing.expectError(error.BadHttpResponse, trunc_res);
+    }
+
+    // (e) Cancellation triggered inside flushTrailing() (final line without '\n') returns error.Cancelled.
+    {
+        var cancel_slot: CancelSlot = .{};
+        const TrailingCancel = struct {
+            slot: *CancelSlot,
+            io: std.Io,
+            fn onLine(raw_ctx: *anyopaque, _: []const u8) anyerror!bool {
+                const self: *@This() = @ptrCast(@alignCast(raw_ctx));
+                self.slot.cancel(self.io);
+                return false;
+            }
+        };
+        var tctx: TrailingCancel = .{ .slot = &cancel_slot, .io = io };
+        const res = postSseStream(a, io, url, "/sse-trailing-cancel", null, "{}", &cancel_slot, &tctx, TrailingCancel.onLine, .{});
+        try std.testing.expectError(error.Cancelled, res);
     }
 }
