@@ -309,6 +309,11 @@ pub const Prefetcher = struct {
     }
 
     pub const parked_max: usize = 4;
+    /// Soft cap for steady-state retained staging buffers (`self.staging` and `self.parked[*].buf`); buffers grown
+    /// beyond `@max(bounce_cap, staging_retain_cap)` are freed once idle so multi-row bursts never pin unbilled RAM.
+    pub const staging_retain_cap: usize = 16 * 1024 * 1024;
+    /// Per-job staging cap for Phase 1 reads (always admits at least 1 expert; widens to `bounce_cap` for wide BF16).
+    pub const staging_job_cap: usize = 24 * 1024 * 1024;
 
     const ParkedSlot = struct {
         valid: bool = false,
@@ -370,7 +375,19 @@ pub const Prefetcher = struct {
                     break :blk raw >= 0 and gl.caches[g].ready[@intCast(raw)];
                 };
             }
-            return prefetch_plan.rankWanted(cand, score, held[0..cand.len], rows, n, m, want);
+            const total = prefetch_plan.rankWanted(cand, score, held[0..cand.len], rows, n, m, want);
+            // Cap accepted experts per rate group to that group's cache slot capacity so Phase 1 never wastes SSD I/O
+            // on experts that Phase 2 would reject with `error.PrefetchTooWide`.
+            var group_used: [quant.rate_group_limit]usize = @splat(0);
+            var out_len: usize = 0;
+            for (want[0..total]) |expert| {
+                const g = gl.groups.groupOf(expert);
+                if (group_used[g] >= gl.caches[g].ready.len) continue;
+                group_used[g] += 1;
+                want[out_len] = expert;
+                out_len += 1;
+            }
+            return out_len;
         }
 
         /// Fast lock-held check matching `spec.zig:tryConfirmSpecHit` without mutating cache state.
@@ -498,7 +515,9 @@ pub const Prefetcher = struct {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         self.quit = true;
+        for (0..self.layer_gen.len) |l| self.bumpGen(@intCast(l));
         self.pool.requestCancel();
+        self.pool.notifyCancelWatch();
         self.cv.broadcast(io);
         self.mu.unlock(io);
         self.thread.join();
@@ -561,12 +580,39 @@ pub const Prefetcher = struct {
         return null;
     }
 
+    fn trimIdleBuf(self: *Prefetcher, buf: *[]align(io_mod.align_bytes) u8) void {
+        const cap = @max(self.pool.opts.bounce_cap, staging_retain_cap);
+        if (buf.*.len > cap) {
+            self.host.allocator.free(buf.*);
+            buf.* = &.{};
+        }
+    }
+
+    fn copyMatchingStaged(
+        slot: *const ParkedSlot,
+        occurrences: []const u16,
+        want_out: *[prefetch_plan.candidates_max]u16,
+        offsets_out: *[prefetch_plan.candidates_max][quant.component_count]u32,
+        lens_out: *[prefetch_plan.candidates_max][quant.component_count]u32,
+    ) usize {
+        var out_len: usize = 0;
+        for (slot.want[0..slot.want_len], 0..) |expert, wi| {
+            if (std.mem.indexOfScalar(u16, occurrences, expert) == null) continue;
+            want_out[out_len] = expert;
+            offsets_out[out_len] = slot.offsets[wi];
+            lens_out[out_len] = slot.lens[wi];
+            out_len += 1;
+        }
+        return out_len;
+    }
+
     fn dropParkedForLayer(self: *Prefetcher, layer: u16, count_stale: bool) bool {
         var dropped = false;
         for (&self.parked) |*slot| {
             if (slot.valid and slot.layer == layer) {
                 slot.valid = false;
                 slot.want_len = 0;
+                self.trimIdleBuf(&slot.buf);
                 _ = self.live.fetchSub(1, .release);
                 if (count_stale) _ = self.jobs_stale_dropped.fetchAdd(1, .monotonic);
                 dropped = true;
@@ -639,6 +685,7 @@ pub const Prefetcher = struct {
                 _ = self.live.fetchSub(1, .release);
                 _ = self.jobs_stale_dropped.fetchAdd(1, .monotonic);
             }
+            self.trimIdleBuf(&slot.buf);
         }
         self.mu.unlock(io);
     }
@@ -750,15 +797,10 @@ pub const Prefetcher = struct {
         if (self.findParked(layer)) |pi| {
             const slot = &self.parked[pi];
             if (self.host.anyMissIn(layer, occurrences, slot.want[0..slot.want_len])) {
-                const want_len: usize = slot.want_len;
                 var want_buf: [prefetch_plan.candidates_max]u16 = undefined;
                 var offsets_buf: [prefetch_plan.candidates_max][quant.component_count]u32 = undefined;
                 var lens_buf: [prefetch_plan.candidates_max][quant.component_count]u32 = undefined;
-                @memcpy(want_buf[0..want_len], slot.want[0..want_len]);
-                for (0..want_len) |wi| {
-                    offsets_buf[wi] = slot.offsets[wi];
-                    lens_buf[wi] = slot.lens[wi];
-                }
+                const want_len = copyMatchingStaged(slot, occurrences, &want_buf, &offsets_buf, &lens_buf);
                 const taken_buf = slot.buf;
                 slot.valid = false;
                 slot.want_len = 0;
@@ -770,10 +812,13 @@ pub const Prefetcher = struct {
                 _ = self.claims_parked_harvest.fetchAdd(1, .monotonic);
                 self.mu.unlock(io);
 
-                self.commitStaged(layer, want_buf[0..want_len], &offsets_buf, &lens_buf, taken_buf, occurrences) catch {};
+                if (want_len > 0) {
+                    self.commitStaged(layer, want_buf[0..want_len], &offsets_buf, &lens_buf, taken_buf, occurrences) catch {};
+                }
 
                 self.mu.lockUncancelable(io);
-                if (!self.parked[pi].valid and self.parked[pi].buf.len == 0) {
+                const retain_cap = @max(self.pool.opts.bounce_cap, staging_retain_cap);
+                if (!self.parked[pi].valid and self.parked[pi].buf.len == 0 and taken_buf.len <= retain_cap) {
                     self.parked[pi].buf = taken_buf;
                 } else {
                     self.host.allocator.free(taken_buf);
@@ -794,15 +839,10 @@ pub const Prefetcher = struct {
 
             if (self.findParked(layer)) |pi| {
                 const slot = &self.parked[pi];
-                const want_len: usize = slot.want_len;
                 var want_buf: [prefetch_plan.candidates_max]u16 = undefined;
                 var offsets_buf: [prefetch_plan.candidates_max][quant.component_count]u32 = undefined;
                 var lens_buf: [prefetch_plan.candidates_max][quant.component_count]u32 = undefined;
-                @memcpy(want_buf[0..want_len], slot.want[0..want_len]);
-                for (0..want_len) |wi| {
-                    offsets_buf[wi] = slot.offsets[wi];
-                    lens_buf[wi] = slot.lens[wi];
-                }
+                const want_len = copyMatchingStaged(slot, occurrences, &want_buf, &offsets_buf, &lens_buf);
                 const taken_buf = slot.buf;
                 slot.valid = false;
                 slot.want_len = 0;
@@ -812,10 +852,13 @@ pub const Prefetcher = struct {
                 self.bumpGen(layer);
                 self.mu.unlock(io);
 
-                self.commitStaged(layer, want_buf[0..want_len], &offsets_buf, &lens_buf, taken_buf, occurrences) catch {};
+                if (want_len > 0) {
+                    self.commitStaged(layer, want_buf[0..want_len], &offsets_buf, &lens_buf, taken_buf, occurrences) catch {};
+                }
 
                 self.mu.lockUncancelable(io);
-                if (!self.parked[pi].valid and self.parked[pi].buf.len == 0) {
+                const retain_cap = @max(self.pool.opts.bounce_cap, staging_retain_cap);
+                if (!self.parked[pi].valid and self.parked[pi].buf.len == 0 and taken_buf.len <= retain_cap) {
                     self.parked[pi].buf = taken_buf;
                 } else {
                     self.host.allocator.free(taken_buf);
@@ -859,6 +902,7 @@ pub const Prefetcher = struct {
                 _ = self.live.fetchSub(1, .release);
                 _ = self.jobs_stale_dropped.fetchAdd(1, .monotonic);
             }
+            self.trimIdleBuf(&slot.buf);
         }
         while (self.len != 0 or self.reading_layer >= 0 or self.committing_layer >= 0) self.cv.wait(io, &self.mu) catch {};
         self.mu.unlock(io);
@@ -917,6 +961,19 @@ pub const Prefetcher = struct {
         while (true) {
             self.mu.lockUncancelable(io);
             while (self.len == 0 and !self.quit) self.cv.wait(io, &self.mu) catch {};
+            if (self.quit) {
+                while (self.len > 0) {
+                    const dropped = self.jobs[self.head];
+                    self.head = (self.head + 1) % jobs_max;
+                    self.len -= 1;
+                    if (dropped.reserved != 0) self.credit.unreserve(dropped.reserved);
+                    _ = self.jobs_stale_dropped.fetchAdd(1, .monotonic);
+                    _ = self.live.fetchSub(1, .release);
+                }
+                self.cv.broadcast(io);
+                self.mu.unlock(io);
+                return;
+            }
             if (self.len == 0) {
                 self.mu.unlock(io);
                 return;
@@ -978,33 +1035,47 @@ pub const Prefetcher = struct {
         if (layer.slabs.len != n) return error.MissingExpertSlab;
         const allocator = self.host.allocator;
 
-        // Phase 1: lay out page-aligned staging slices and execute SSD I/O without touching `gl.caches` or `layer.slabs`.
+        // Phase 1: lay out page-aligned staging slices (bounded to `stage_cap`, always admitting at least 1 expert)
+        // and execute SSD I/O without touching `gl.caches` or `layer.slabs`.
         var offsets: [prefetch_plan.candidates_max][quant.component_count]u32 = undefined;
         var lens: [prefetch_plan.candidates_max][quant.component_count]u32 = undefined;
         var total_stage: usize = 0;
+        const stage_cap: usize = @max(self.pool.opts.bounce_cap, staging_job_cap);
+        var admitted: usize = 0;
         if (!layer.active or layer.borrowed) return;
         for (want, 0..) |expert, wi| {
+            var next_stage: usize = total_stage;
+            var exp_offs: [quant.component_count]u32 = undefined;
+            var exp_lens: [quant.component_count]u32 = undefined;
             for (0..n) |ci| {
                 const src_span = self.host.store.spanAt(job.layer, expert, ci);
                 if (src_span.strided) |st| {
-                    const prod = std.math.mul(u64, st.outer, st.piece) catch return error.InvalidExpertSlab;
-                    if (st.outer == 0 or prod != src_span.len or (st.outer > 1 and st.stride < st.piece)) return error.InvalidExpertSlab;
+                    if (io_mod.checkedStridedFileLen(src_span.len, st) == null) return error.InvalidExpertSlab;
                 }
                 const sl: usize = @intCast(src_span.len);
-                const off: usize = @intCast(io_mod.pageRoundUp(total_stage));
+                const off: usize = @intCast(io_mod.pageRoundUp(next_stage));
                 if (off > std.math.maxInt(u32) or sl > std.math.maxInt(u32) or off + sl > std.math.maxInt(u32)) return error.InvalidExpertSlab;
-                offsets[wi][ci] = @intCast(off);
-                lens[wi][ci] = @intCast(sl);
-                total_stage = off + sl;
+                exp_offs[ci] = @intCast(off);
+                exp_lens[ci] = @intCast(sl);
+                next_stage = off + sl;
             }
+            if (admitted > 0 and next_stage > stage_cap) break;
+            offsets[wi] = exp_offs;
+            lens[wi] = exp_lens;
+            total_stage = next_stage;
+            admitted += 1;
         }
-        if (total_stage == 0) return;
+        if (admitted < want.len) {
+            _ = self.experts_skipped.fetchAdd(want.len - admitted, .monotonic);
+        }
+        const active_want = want[0..admitted];
+        if (total_stage == 0 or active_want.len == 0) return;
         const stage = try self.ensureStaging(total_stage);
 
         var spans: std.ArrayList(io_mod.FillSpan) = .empty;
         defer spans.deinit(allocator);
-        try spans.ensureTotalCapacity(allocator, want.len * n);
-        for (want, 0..) |expert, wi| {
+        try spans.ensureTotalCapacity(allocator, active_want.len * n);
+        for (active_want, 0..) |expert, wi| {
             const g = gl.groups.groupOf(expert);
             for (0..n) |ci| {
                 const source = self.host.store.spanAt(job.layer, expert, ci);
@@ -1014,14 +1085,18 @@ pub const Prefetcher = struct {
         }
         const watch: io_mod.CancelWatch = .{ .ptr = &self.layer_gen[job.layer], .expected = job.gen };
         {
-            var plan = try io_mod.FillPlan.init(allocator, spans.items, COALESCE_MAX, self.pool.opts.workers, false);
+            var plan = try io_mod.FillPlan.init(allocator, spans.items, self.pool.opts.coalesce_max, self.pool.opts.workers, false);
             defer plan.deinit();
             self.pool.runWithWatch(self.host.fds, &plan, watch) catch |err| switch (err) {
                 error.FillCancelled => {
                     _ = self.jobs_stale_dropped.fetchAdd(1, .monotonic);
+                    self.trimIdleBuf(&self.staging);
                     return;
                 },
-                else => return err,
+                else => {
+                    self.trimIdleBuf(&self.staging);
+                    return err;
+                },
             };
         }
 
@@ -1032,12 +1107,13 @@ pub const Prefetcher = struct {
         const stale_after = job.layer >= self.layer_gen.len or job.gen != self.layer_gen[job.layer].load(.acquire);
         if (self.quit or stale_after or !layer.active or layer.borrowed or layer.grouped == null or layer.slabs.len != n) {
             _ = self.jobs_stale_dropped.fetchAdd(1, .monotonic);
+            self.trimIdleBuf(&self.staging);
             self.cv.broadcast(io);
             self.mu.unlock(io);
             return;
         }
         if (self.isLayerHeld(job.layer)) {
-            self.parkJob(job, want, &offsets, &lens);
+            self.parkJob(job, active_want, &offsets, &lens);
             self.cv.broadcast(io);
             self.mu.unlock(io);
             return;
@@ -1047,7 +1123,8 @@ pub const Prefetcher = struct {
         self.mu.unlock(io);
 
         // Phase 2: microsecond RAM->slab commit of staged experts.
-        try self.commitStaged(job.layer, want, &offsets, &lens, stage, &.{});
+        defer self.trimIdleBuf(&self.staging);
+        try self.commitStaged(job.layer, active_want, &offsets, &lens, stage, &.{});
     }
 
     fn parkJob(

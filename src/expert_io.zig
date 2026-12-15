@@ -81,12 +81,21 @@ pub const FillSpan = struct {
     strided: ?Strided = null,
 };
 
-fn spanFileLen(s: FillSpan) u64 {
-    if (s.strided) |st| {
-        if (st.outer == 0) return 0;
-        return (@as(u64, st.outer) - 1) * st.stride + st.piece;
-    }
+pub fn checkedStridedFileLen(len: u64, st: Strided) ?u64 {
+    if (st.outer == 0) return null;
+    const prod = std.math.mul(u64, st.outer, st.piece) catch return null;
+    if (prod != len or (st.outer > 1 and st.stride < st.piece)) return null;
+    const span_tail = std.math.mul(u64, @as(u64, st.outer) - 1, st.stride) catch return null;
+    return std.math.add(u64, span_tail, st.piece) catch null;
+}
+
+pub fn checkedSpanFileLen(s: FillSpan) ?u64 {
+    if (s.strided) |st| return checkedStridedFileLen(s.len, st);
     return s.len;
+}
+
+fn spanFileLen(s: FillSpan) u64 {
+    return checkedSpanFileLen(s) orelse 0;
 }
 
 pub const ReadJob = struct {
@@ -140,13 +149,9 @@ pub fn coalesceSpans(allocator: std.mem.Allocator, spans: []const FillSpan, max_
     var i: usize = 0;
     while (i < spans.len) {
         const first = i;
-        if (spans[i].strided) |st| {
-            const prod = std.math.mul(u64, st.outer, st.piece) catch return error.InvalidFillSpan;
-            if (st.outer == 0 or prod != spans[i].len or (st.outer > 1 and st.stride < st.piece)) return error.InvalidFillSpan;
-        }
         const file = spans[i].file;
         const offset = spans[i].offset;
-        var len = spanFileLen(spans[i]);
+        var len = checkedSpanFileLen(spans[i]) orelse return error.InvalidFillSpan;
         if (len == 0 or len > max_bytes) return error.InvalidFillSpan;
         i += 1;
         while (i < spans.len) : (i += 1) {
@@ -226,7 +231,7 @@ fn effectiveCoalesceBound(spans: []const FillSpan, max_bytes: u64) u64 {
     const eff = ssd_io_governor.global().effectiveExpertCoalesceMax(max_bytes);
     if (eff >= max_bytes) return max_bytes;
     var largest: u64 = 0;
-    for (spans) |s| largest = @max(largest, spanFileLen(s));
+    for (spans) |s| largest = @max(largest, checkedSpanFileLen(s) orelse 0);
     return @max(eff, @min(max_bytes, largest));
 }
 
@@ -429,14 +434,19 @@ pub const FillPool = struct {
         self.cancel_flag.store(true, .release);
         self.mu.lockUncancelable(io);
         self.cancel = true;
+        self.cancel_flag.store(true, .release);
         self.cv.broadcast(io);
         self.mu.unlock(io);
     }
 
-    fn isCancelled(self: *const FillPool) bool {
+    fn isCancelledWith(self: *const FillPool, watch: ?CancelWatch) bool {
         if (self.cancel_flag.load(.acquire)) return true;
-        if (self.cancel_watch) |w| return w.ptr.load(.acquire) != w.expected;
+        if (watch) |w| return w.ptr.load(.acquire) != w.expected;
         return false;
+    }
+
+    fn isCancelled(self: *const FillPool) bool {
+        return self.isCancelledWith(self.cancel_watch);
     }
 
     /// Wakes `submitWithWatch`, `join`, and parked workers after an external `CancelWatch` atomic changes,
@@ -620,8 +630,13 @@ pub const FillPool = struct {
         return .{ .done = done, .reason = if (done < required) .past_eof else null };
     }
 
-    fn runJob(self: *FillPool, worker: usize, files: []const std.c.fd_t, plan: *const FillPlan, index: usize) void {
+    fn runJob(self: *FillPool, worker: usize, files: []const std.c.fd_t, plan: *const FillPlan, index: usize, watch: ?CancelWatch) void {
         const io = std.Io.Threaded.global_single_threaded.io();
+        const is_prefetch = self.opts.priority == .prefetch;
+        if (is_prefetch and self.isCancelledWith(watch)) {
+            self.finishCancelled(worker);
+            return;
+        }
         const job = plan.jobs[index];
         const len: usize = @intCast(job.len);
         var head: usize = 0;
@@ -660,22 +675,21 @@ pub const FillPool = struct {
         // Coordinate NVMe queue priority with `ssd_io_governor`: serving fills claim P0 so background prefetch
         // and P2 flushes yield; prefetch fills defer briefly while any P0 serving read is in flight and abort on cancel.
         const governor = ssd_io_governor.global();
-        const is_prefetch = self.opts.priority == .prefetch;
         if (is_prefetch) {
-            if (self.isCancelled()) {
+            if (self.isCancelledWith(watch)) {
                 self.finishCancelled(worker);
                 return;
             }
             var waited_us: usize = 0;
             while (governor.inflight_p0.load(.acquire) > 0 and waited_us < 8000) : (waited_us += 100) {
-                if (self.isCancelled()) {
+                if (self.isCancelledWith(watch)) {
                     self.finishCancelled(worker);
                     return;
                 }
                 const req: std.c.timespec = .{ .sec = 0, .nsec = 100_000 };
                 _ = std.c.nanosleep(&req, null);
             }
-            if (self.isCancelled()) {
+            if (self.isCancelledWith(watch)) {
                 self.finishCancelled(worker);
                 return;
             }
@@ -783,6 +797,8 @@ pub const FillPool = struct {
     fn finishCancelled(self: *FillPool, worker: usize) void {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
+        self.cancel = true;
+        self.cancel_flag.store(true, .release);
         self.skipped_cancelled = true;
         self.workers[worker].completed += 1;
         self.cv.broadcast(io);
@@ -835,9 +851,10 @@ pub const FillPool = struct {
             }
             const files = self.files;
             const plan = self.plan.?;
+            const watch = self.cancel_watch;
             self.mu.unlock(io);
             if (self.job_hook) |hook| hook(self, index);
-            self.runJob(worker, files, plan, index);
+            self.runJob(worker, files, plan, index, watch);
         }
     }
 };
@@ -3022,16 +3039,29 @@ test "expert io FillPool priority: serving marks P0 and prefetch aborts cleanly 
     var plan = try FillPlan.init(t.allocator, &spans, 1 << 20, 1, false);
     defer plan.deinit();
 
-    // Hold P0 and cancel prefetch immediately: must surface error.FillCancelled without blocking.
+    // 1. Serving pool runs P0 and leaves inflight_p0 balanced at 0 on exit.
     const gov = ssd_io_governor.global();
+    const p0_before = gov.inflight_p0.load(.acquire);
+    const serve_pool = try FillPool.create(t.allocator, .{ .workers = 1, .bounce_cap = 1 << 20, .coalesce_max = 1 << 20, .priority = .serving });
+    defer serve_pool.destroy();
+    const fds = [_]std.c.fd_t{f.handle};
+    try serve_pool.run(&fds, &plan);
+    try t.expectEqualSlices(u8, payload, dst);
+    try t.expectEqual(p0_before, gov.inflight_p0.load(.acquire));
+
+    // 2. Hold P0 and cancel prefetch via job_hook before pread: must deterministically return error.FillCancelled.
+    @memset(dst, 0);
     gov.enterP0();
     defer gov.exitP0();
-    pool.requestCancel();
-    const fds = [_]std.c.fd_t{f.handle};
-    try pool.submit(&fds, &plan);
-    pool.requestCancel();
-    const res = pool.join();
-    if (res) |_| {} else |err| try t.expectEqual(error.FillCancelled, err);
+    try t.expect(gov.inflight_p0.load(.acquire) >= p0_before + 1);
+    pool.job_hook = struct {
+        fn hook(p: *FillPool, _: usize) void {
+            p.requestCancel();
+        }
+    }.hook;
+    defer pool.job_hook = null;
+    try t.expectError(error.FillCancelled, pool.run(&fds, &plan));
+    try t.expectEqual(@as(u8, 0), dst[0]);
 }
 
 test "expert io FillPool CancelWatch: pre-submit generation bump cancels without lost-cancel window" {
@@ -3124,6 +3154,11 @@ test "expert io FillPlan: rejects malformed strided spans before bounce allocati
     // 3. outer == 0.
     const bad_outer = [_]FillSpan{.{ .file = 0, .offset = 0, .len = 128, .dst = &dst, .strided = .{ .outer = 0, .piece = 64, .stride = 64 } }};
     try t.expectError(error.InvalidFillSpan, FillPlan.init(t.allocator, &bad_outer, 1 << 20, 1, false));
+    // 4. u64 overflow in (outer - 1) * stride + piece must reject with InvalidFillSpan, never wrap or panic.
+    const bad_overflow_add = [_]FillSpan{.{ .file = 0, .offset = 0, .len = 128, .dst = &dst, .strided = .{ .outer = 2, .piece = 64, .stride = std.math.maxInt(u64) } }};
+    try t.expectError(error.InvalidFillSpan, FillPlan.init(t.allocator, &bad_overflow_add, 1 << 20, 1, false));
+    const bad_overflow_mul = [_]FillSpan{.{ .file = 0, .offset = 0, .len = 192, .dst = &dst, .strided = .{ .outer = 3, .piece = 64, .stride = (@as(u64, 1) << 63) + 1 } }};
+    try t.expectError(error.InvalidFillSpan, FillPlan.init(t.allocator, &bad_overflow_mul, 1 << 20, 1, false));
 }
 
 test "expert io FillPool CancelWatch: mid-run watch bump + notifyCancelWatch stops remaining jobs without poisoning next run" {
