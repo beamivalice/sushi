@@ -158,6 +158,78 @@ pub fn fileArray(a: std.mem.Allocator, path: []const u8, rows: usize, cols: usiz
     return t.array;
 }
 
+/// Capture rows read asynchronously on a background thread using pure POSIX I/O (`IoPool.readOne` into
+/// `MappedRegion` or a small host buffer), then wrapped into an `mlx_array` on the main thread (`<1 ms`,
+/// zero-copy for mapped regions). Keeps all MLX/Metal calls strictly on the main thread.
+pub const PrefetchedFile = struct {
+    a: std.mem.Allocator,
+    rows: usize,
+    cols: usize,
+    dtype: mlx.mlx_dtype,
+    len: usize,
+    region: ?*host.model_weights.MappedRegion = null,
+    small_host: ?[]u8 = null,
+
+    pub fn read(a: std.mem.Allocator, path: []const u8, rows: usize, cols: usize, dtype: mlx.mlx_dtype, itemsize: usize) !PrefetchedFile {
+        const len = rows * cols * itemsize;
+        const z = try a.dupeSentinel(u8, path, 0);
+        defer a.free(z);
+        const fd = std.c.open(z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+        if (fd < 0) return error.CaptureFileMissing;
+        defer _ = std.c.close(fd);
+        var pool = host.expert_io.IoPool.init(a, host.expert_io.IoPool.default_workers);
+        defer pool.deinit();
+        if (len == 0 or len < host.model_weights.importFloor(mlx.engine.own_weights)) {
+            const buf = try a.alloc(u8, @max(len, 1));
+            errdefer a.free(buf);
+            try pool.readOne(fd, buf[0..len], 0);
+            return .{ .a = a, .rows = rows, .cols = cols, .dtype = dtype, .len = len, .small_host = buf };
+        }
+        const region = try host.model_weights.ownedRegion(len);
+        pool.readOne(fd, region.ptr[0..len], 0) catch |err| {
+            host.model_weights.destroyRegion(region);
+            return err;
+        };
+        return .{ .a = a, .rows = rows, .cols = cols, .dtype = dtype, .len = len, .region = region };
+    }
+
+    pub fn rawBytes(self: *const PrefetchedFile) []const u8 {
+        if (self.region) |reg| return reg.ptr[0..self.len];
+        if (self.small_host) |buf| return buf[0..self.len];
+        return &.{};
+    }
+
+    /// Main-thread Metal/MLX wrap; consumes the underlying mapping/buffer on every path.
+    pub fn intoArray(self: *PrefetchedFile) !A {
+        const shape = [_]c_int{ @intCast(self.rows), @intCast(self.cols) };
+        if (self.region) |reg| {
+            self.region = null;
+            const t = try host.model_weights.wrapFilledRegion(reg, self.len, &shape, self.dtype);
+            return t.array;
+        }
+        if (self.small_host) |buf| {
+            defer {
+                self.a.free(buf);
+                self.small_host = null;
+            }
+            const t = try host.model_weights.wrapSmallHostBytes(buf, self.len, &shape, self.dtype);
+            return t.array;
+        }
+        return error.CaptureFileMissing;
+    }
+
+    pub fn deinit(self: *PrefetchedFile) void {
+        if (self.region) |reg| {
+            host.model_weights.destroyRegion(reg);
+            self.region = null;
+        }
+        if (self.small_host) |buf| {
+            self.a.free(buf);
+            self.small_host = null;
+        }
+    }
+};
+
 pub fn fileSize(a: std.mem.Allocator, path: []const u8) !u64 {
     const z = try a.dupeSentinel(u8, path, 0);
     defer a.free(z);
@@ -1457,4 +1529,40 @@ test "stq_driver: synthetic writeExperts frees partial banks when p>0 fails befo
     // p==0 (gate) and p==1 (up) allocate SynthBanks; p==2 (down) fails in synthExpertSeed before SynthBank.init.
     // testing.allocator asserts zero leaked bytes on exit.
     try testing.expectError(error.NoSpaceLeft, w.writeExperts(0, &classes, "unused.safetensors"));
+}
+
+test "stq_driver: PrefetchedFile reads exact bytes on background thread and cleans up" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var prng = std.Random.DefaultPrng.init(0x2026_beef);
+    const payload = try t.allocator.alloc(u8, 64 * 128 * 2);
+    defer t.allocator.free(payload);
+    prng.random().bytes(payload);
+    try tmp.dir.writeFile(io, .{ .sub_path = "rows.bf16", .data = payload });
+
+    const full_path = try std.fmt.allocPrint(t.allocator, ".zig-cache/tmp/{s}/rows.bf16", .{tmp.sub_path});
+    defer t.allocator.free(full_path);
+
+    const Bg = struct {
+        a: std.mem.Allocator,
+        path: []const u8,
+        res: ?PrefetchedFile = null,
+        err: ?anyerror = null,
+        fn run(self: *@This()) void {
+            self.res = PrefetchedFile.read(self.a, self.path, 64, 128, .bfloat16, 2) catch |e| {
+                self.err = e;
+                return;
+            };
+        }
+    };
+    var bg = Bg{ .a = t.allocator, .path = full_path };
+    const th = try std.Thread.spawn(.{}, Bg.run, .{&bg});
+    th.join();
+    if (bg.err) |e| return e;
+    var pf = bg.res.?;
+    defer pf.deinit();
+    try t.expectEqualSlices(u8, payload, pf.rawBytes());
 }
