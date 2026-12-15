@@ -705,8 +705,26 @@ fn blocksUpdate(dir: []const u8, exe: []const u8) bool {
     return !eql(u8, std.fs.path.basename(exe), "sushibar");
 }
 
+pub const OtherProcess = struct {
+    pid: c_int,
+    name_buf: [64]u8 = undefined,
+    name_len: usize = 0,
+
+    pub fn init(pid: c_int, exe_name: []const u8) OtherProcess {
+        var p: OtherProcess = .{ .pid = pid };
+        const n = @min(exe_name.len, p.name_buf.len);
+        @memcpy(p.name_buf[0..n], exe_name[0..n]);
+        p.name_len = n;
+        return p;
+    }
+
+    pub fn name(self: *const OtherProcess) []const u8 {
+        return if (self.name_len > 0) self.name_buf[0..self.name_len] else "sushi";
+    }
+};
+
 /// Another process running a binary from `dir`, or null.
-fn otherProcessIn(dir: []const u8) ?c_int {
+fn otherProcessIn(dir: []const u8) ?OtherProcess {
     var pids: [8192]c_int = undefined;
     const n = proc_listallpids(&pids, @sizeOf(@TypeOf(pids)));
     if (n <= 0) return null;
@@ -716,7 +734,8 @@ fn otherProcessIn(dir: []const u8) ?c_int {
         if (pid == self or pid <= 0) continue;
         const len = proc_pidpath(pid, &buf, buf.len);
         if (len <= 0) continue;
-        if (blocksUpdate(dir, buf[0..@intCast(len)])) return pid;
+        const exe = buf[0..@intCast(len)];
+        if (blocksUpdate(dir, exe)) return OtherProcess.init(pid, std.fs.path.basename(exe));
     }
     return null;
 }
@@ -728,15 +747,15 @@ fn selfDir(io: std.Io, buf: []u8) ?[]const u8 {
 }
 
 /// Refusal message when another process is running a binary from `dir`.
-pub fn busyInstallRefusal(dir: []const u8, buf: []u8, other_pid: ?c_int) ?[]const u8 {
-    const pid = other_pid orelse return null;
-    return std.fmt.bufPrint(buf, "sushi (pid {d}) is running from {s}: stop it first, or pass --force", .{ pid, dir }) catch "another sushi process is running from this install";
+pub fn busyInstallRefusal(dir: []const u8, buf: []u8, other: ?OtherProcess) ?[]const u8 {
+    const proc = other orelse return null;
+    return std.fmt.bufPrint(buf, "{s} (pid {d}) is running from {s}: stop it first, or pass --force", .{ proc.name(), proc.pid, dir }) catch "another process is running from this install";
 }
 
 /// Combined install + busy-process check for a directory, testable without probing the live process table.
-pub fn installOrBusyRefusal(io: std.Io, dir: []const u8, buf: []u8, other_pid: ?c_int) ?[]const u8 {
+pub fn installOrBusyRefusal(io: std.Io, dir: []const u8, buf: []u8, other: ?OtherProcess) ?[]const u8 {
     if (installRefusal(io, dir, buf)) |why| return why;
-    return busyInstallRefusal(dir, buf, other_pid);
+    return busyInstallRefusal(dir, buf, other);
 }
 
 pub fn selfInstallRefusal(io: std.Io, path_buf: []u8, buf: []u8) ?[]const u8 {
@@ -919,7 +938,7 @@ fn update(arena: Allocator, io: std.Io, opts: Options) !void {
     if (strayEntry(io, inst.dir, incoming, &nbuf) catch return fail("cannot list {s}", .{inst.dir})) |name|
         return fail("{s} holds '{s}', which is not part of sushi: keep the install in a folder of its own", .{ inst.dir, name });
 
-    try verifySignature(arena, io, inst, new_bin);
+    try verifySignature(arena, io, inst, incoming);
 
     swapPaths(io, inst.dir, incoming) catch |err| return fail("cannot swap in the new install: {t}", .{err});
     if (try runsAs(arena, io, inst, r.version)) |why| {
@@ -952,20 +971,36 @@ fn codesignOf(arena: Allocator, inst: Install, io: std.Io, bin: []const u8) !Sig
     return parseCodesign(text);
 }
 
-fn verifySignature(arena: Allocator, io: std.Io, inst: Install, new_bin: []const u8) !void {
-    const running = try codesignOf(arena, inst, io, inst.exe);
-    const incoming = try codesignOf(arena, inst, io, new_bin);
+fn verifyOneSignature(arena: Allocator, io: std.Io, inst: Install, running: Signature, bin: []const u8, label: []const u8, log_ok: bool) !void {
+    const incoming = try codesignOf(arena, inst, io, bin);
     const out = try std.fmt.allocPrint(arena, "{s}/verify.txt", .{inst.work});
-    const verifies = try runTool(arena, &.{ "/usr/bin/codesign", "--verify", "--strict", new_bin }, .{ .path = out, .stderr = true }) == 0;
-    if (signatureRefusal(running, incoming, verifies)) |why| return fail("{s}", .{why});
-    if (incoming.team) |t| {
-        log.info("signature ok: Developer ID team {s}{s}\n", .{ t, if (running.team == null) " (the running build is ad-hoc signed)" else "" });
-    } else {
-        log.info("signature ok: ad-hoc, like the running build\n", .{});
+    const verifies = try runTool(arena, &.{ "/usr/bin/codesign", "--verify", "--strict", bin }, .{ .path = out, .stderr = true }) == 0;
+    if (signatureRefusal(running, incoming, verifies)) |why| {
+        if (eql(u8, label, "sushi")) return fail("{s}", .{why});
+        return fail("{s}: {s}", .{ label, why });
+    }
+    if (log_ok) {
+        if (incoming.team) |t| {
+            log.info("signature ok: Developer ID team {s}{s}\n", .{ t, if (running.team == null) " (the running build is ad-hoc signed)" else "" });
+        } else {
+            log.info("signature ok: ad-hoc, like the running build\n", .{});
+        }
     }
 }
 
-/// Null when `<dir>/sushi` reports `want` from both `--version` and `--guest-manifest`, else what went wrong.
+fn verifySignature(arena: Allocator, io: std.Io, inst: Install, incoming_dir: []const u8) !void {
+    const running = try codesignOf(arena, inst, io, inst.exe);
+    const new_sushi = try std.fmt.allocPrint(arena, "{s}/sushi", .{incoming_dir});
+    try verifyOneSignature(arena, io, inst, running, new_sushi, "sushi", true);
+    for ([_][]const u8{ "bento", "sushibar" }) |extra| {
+        const path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ incoming_dir, extra });
+        std.Io.Dir.cwd().access(io, path, .{}) catch continue;
+        try verifyOneSignature(arena, io, inst, running, path, extra, false);
+    }
+}
+
+/// Null when `<dir>/sushi` (and `<dir>/bento` when present) report `want` from `--version`
+/// (and `--guest-manifest` for `sushi`), else what went wrong.
 fn runsAs(arena: Allocator, io: std.Io, inst: Install, want: []const u8) !?[]const u8 {
     const bin = try std.fmt.allocPrint(arena, "{s}/sushi", .{inst.dir});
     const out = try std.fmt.allocPrint(arena, "{s}/run.txt", .{inst.work});
@@ -981,6 +1016,15 @@ fn runsAs(arena: Allocator, io: std.Io, inst: Install, want: []const u8) !?[]con
     const M = struct { version: []const u8 = "" };
     const m = std.json.parseFromSliceLeaky(M, arena, manifest, .{ .ignore_unknown_fields = true }) catch return "prints no guest manifest";
     if (!eql(u8, m.version, want)) return "reports another version in its guest manifest";
+    const bento_bin = try std.fmt.allocPrint(arena, "{s}/bento", .{inst.dir});
+    if (std.Io.Dir.cwd().access(io, bento_bin, .{})) |_| {
+        const bento_code = runTool(arena, &.{ bento_bin, "--version" }, .{ .path = out }) catch return "bento does not run";
+        if (bento_code != 0) return "bento does not run";
+        const btext = std.Io.Dir.cwd().readFileAlloc(io, out, arena, .limited(64 * 1024)) catch "";
+        const bfirst = std.mem.sliceTo(btext, '\n');
+        const bexpect = try std.fmt.allocPrint(arena, "bento {s}", .{want});
+        if (!eql(u8, bfirst, bexpect)) return try std.fmt.allocPrint(arena, "bento reports '{s}', not '{s}'", .{ bfirst, bexpect });
+    } else |_| {}
     log.info("sushi {s} runs (--version, --guest-manifest)\n", .{want});
     return null;
 }
@@ -1209,9 +1253,13 @@ test "update: a source build refuses by name; a release install passes" {
     try testing.expect(!isSourceBuild(io, release));
     try testing.expect(installRefusal(io, release, &buf) == null);
     try testing.expect(installOrBusyRefusal(io, release, &buf, null) == null);
-    const busy_why = installOrBusyRefusal(io, release, &buf, 4242).?;
-    try testing.expect(std.mem.indexOf(u8, busy_why, "pid 4242") != null);
+    const busy_why = installOrBusyRefusal(io, release, &buf, OtherProcess.init(4242, "sushi")).?;
+    try testing.expect(std.mem.startsWith(u8, busy_why, "sushi (pid 4242)"));
     try testing.expect(std.mem.indexOf(u8, busy_why, "is running from") != null);
+    var bbuf: [512]u8 = undefined;
+    const bento_busy = installOrBusyRefusal(io, release, &bbuf, OtherProcess.init(5151, "bento")).?;
+    try testing.expect(std.mem.startsWith(u8, bento_busy, "bento (pid 5151)"));
+    try testing.expect(std.mem.indexOf(u8, bento_busy, "is running from") != null);
     // Guard turns busy-install refusal into 409 Conflict before shutting down the server.
     const g = guard(.{
         .bind_host = "127.0.0.1",
@@ -1642,4 +1690,62 @@ test "update: runsAs and rollbackInstall map spawn failure so swapPaths restores
     try testing.expectError(error.UpdateFailed, rollbackInstall(arena, io, inst));
     try expectMarker(tmp.dir, "inst/sushi", "current-good-marker");
     try expectMarker(tmp.dir, "inst.previous/sushi", "corrupt-previous-binary");
+}
+
+test "update: runsAs verifies bento --version when present, strayEntry allows bento downgrades, and busyInstallRefusal names bento" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "inst");
+    try tmp.dir.createDirPath(io, "old_tarball");
+    try tmp.dir.createDirPath(io, "work");
+
+    // 1) `bento` in `inst` is NOT treated as a stray entry when `incoming` lacks `bento` (downgrade/rollback).
+    try tmp.dir.writeFile(io, .{ .sub_path = "inst/sushi", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "inst/bento", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "old_tarball/sushi", .data = "" });
+    const dir = try tmpPath(&tmp, "inst");
+    defer testing.allocator.free(dir);
+    const old_tar = try tmpPath(&tmp, "old_tarball");
+    defer testing.allocator.free(old_tar);
+    var nbuf: [64]u8 = undefined;
+    try testing.expect(try strayEntry(io, dir, old_tar, &nbuf) == null);
+
+    // 2) Working `inst/sushi` stub + corrupt `inst/bento` stub: `runsAs` refuses so update() rolls back.
+    const good_sushi =
+        "#!/bin/sh\n" ++
+        "if [ \"$1\" = --version ]; then echo 'sushi 9.9.9'; exit 0; fi\n" ++
+        "if [ \"$1\" = --guest-manifest ]; then echo '{\"version\":\"9.9.9\"}'; exit 0; fi\n" ++
+        "exit 1\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "inst/sushi", .data = good_sushi });
+    try tmp.dir.writeFile(io, .{ .sub_path = "inst/bento", .data = "corrupt-not-a-mach-o" });
+    const work = try tmpPath(&tmp, "work");
+    defer testing.allocator.free(work);
+    const sushi_bin = try tmpPath(&tmp, "inst/sushi");
+    defer testing.allocator.free(sushi_bin);
+    const bento_bin = try tmpPath(&tmp, "inst/bento");
+    defer testing.allocator.free(bento_bin);
+    try testing.expectEqual(@as(c_int, 0), std.c.chmod(sushi_bin.ptr, 0o755));
+    try testing.expectEqual(@as(c_int, 0), std.c.chmod(bento_bin.ptr, 0o755));
+
+    const inst: Install = .{ .exe = sushi_bin, .dir = dir, .work = work };
+    const why_corrupt = (try runsAs(arena, io, inst, "9.9.9")) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("bento does not run", why_corrupt);
+
+    // 3) Working `bento` reporting wrong version is refused.
+    const wrong_bento = "#!/bin/sh\necho 'bento 8.8.8'\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "inst/bento", .data = wrong_bento });
+    try testing.expectEqual(@as(c_int, 0), std.c.chmod(bento_bin.ptr, 0o755));
+    const why_wrong = (try runsAs(arena, io, inst, "9.9.9")) orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, why_wrong, "bento reports 'bento 8.8.8'") != null);
+
+    // 4) Working `bento` reporting `bento 9.9.9` passes.
+    const good_bento = "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'bento 9.9.9'; exit 0; fi\nexit 1\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "inst/bento", .data = good_bento });
+    try testing.expectEqual(@as(c_int, 0), std.c.chmod(bento_bin.ptr, 0o755));
+    try testing.expect((try runsAs(arena, io, inst, "9.9.9")) == null);
 }

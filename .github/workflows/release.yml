@@ -271,14 +271,29 @@ jobs:
             DEPS="$(otool -L "$bin" | tail -n +2 | sed -E 's/^[[:space:]]+//; s/ \(compatibility version.*$//')"
             while IFS= read -r dep; do
               [ -n "$dep" ] || continue
-              case "$dep" in
-                /System/Library/*|/usr/lib/*|@executable_path/*|@loader_path/*|@rpath/*)
-                  ;;
-                /opt/homebrew/*|/usr/local/*|/Users/*|*)
-                  echo "::error::disallowed dylib reference in $bin: $dep" >&2
-                  FAIL=1
-                  ;;
-              esac
+              if [ "$bin" = "$STAGING/bento" ]; then
+                case "$dep" in
+                  /usr/lib/libc++*)
+                    echo "::error::disallowed C++ runtime dylib in $bin: $dep" >&2
+                    FAIL=1
+                    ;;
+                  /System/Library/*|/usr/lib/*)
+                    ;;
+                  *)
+                    echo "::error::disallowed non-system dylib reference in $bin: $dep" >&2
+                    FAIL=1
+                    ;;
+                esac
+              else
+                case "$dep" in
+                  /System/Library/*|/usr/lib/*|@executable_path/*|@loader_path/*|@rpath/*)
+                    ;;
+                  /opt/homebrew/*|/usr/local/*|/Users/*|*)
+                    echo "::error::disallowed dylib reference in $bin: $dep" >&2
+                    FAIL=1
+                    ;;
+                esac
+              fi
             done <<< "$DEPS"
           done
           if [ "$FAIL" -ne 0 ]; then

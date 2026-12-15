@@ -78,11 +78,12 @@ if [ -z "$NEW" ]; then
     NEW="$WORK/next/bin/sushi"
 fi
 
-# The release.yml packaging, ad-hoc signed: `stage <binary> <dir> [nolib]`.
+# The release.yml packaging, ad-hoc signed: `stage <binary> <dir> [nolib|corrupt_bento]`.
 stage() {
     local bin="$1" dir="$2"
     mkdir -p "$dir/lib"
     cp "$bin" "$dir/sushi"
+    [ -x "$(dirname "$bin")/bento" ] && cp "$(dirname "$bin")/bento" "$dir/bento"
     cp LICENSE LICENSE-APACHE-2.0 NOTICE "$dir/"
     cp lib/mlx/lib/*.dylib lib/mlx/lib/mlx.metallib "$dir/lib/"
     [ -f "$(dirname "$bin")/../lib/sushi.metallib" ] && cp "$(dirname "$bin")/../lib/sushi.metallib" "$dir/lib/"
@@ -90,8 +91,14 @@ stage() {
     install_name_tool -change @rpath/libmlx.dylib @loader_path/libmlx.dylib "$dir/lib/libmlxc.dylib" 2>/dev/null
     install_name_tool -add_rpath @loader_path "$dir/lib/libmlx.dylib" 2>/dev/null
     for f in "$dir/lib/"*.dylib "$dir/sushi"; do codesign --force --sign - "$f" 2>/dev/null; done
+    [ -f "$dir/bento" ] && codesign --force --sign - "$dir/bento" 2>/dev/null
     "$dir/sushi" --guest-manifest > "$dir/guest.json" 2>/dev/null
     [ "${3:-}" = nolib ] && rm -rf "$dir/lib"
+    if [ "${3:-}" = corrupt_bento ]; then
+        printf '#!/bin/sh\nexit 1\n' > "$dir/bento"
+        chmod 755 "$dir/bento"
+        codesign --force --sign - "$dir/bento" 2>/dev/null || true
+    fi
     return 0
 }
 # `pack <name> <binary> [nolib]`: a release tarball and its .sha256 under $WORK/rel/<name>.
@@ -121,6 +128,7 @@ echo "  staging the releases..."
 stage "$BINARY" "$INST"
 pack good "$NEW"
 pack broken "$NEW" nolib
+pack corrupt_bento "$NEW" corrupt_bento
 mkdir -p "$WORK/rel/corrupt"
 cp "$WORK/rel/good/"* "$WORK/rel/corrupt/"
 printf 'corrupt' | dd of="$WORK/rel/corrupt/sushi-bin-macos-arm64.tar.gz" bs=1 seek=4096 conv=notrunc 2>/dev/null
@@ -174,6 +182,10 @@ upd
 check "a new build that does not run is swapped back out" "$(has "$WORK/upd.log" "the new build does not run; the old install is back")"
 check "... and the install still runs $CUR" "$(is "$(installed)" "$CUR")"
 check "... with no .previous made" "$([ ! -e "$INST.previous" ] && echo 1 || echo 0)"
+publish corrupt_bento
+upd
+check "a corrupt bento binary beside working sushi is swapped back out" "$(has "$WORK/upd.log" "bento does not run; the old install is back")"
+check "... and the install still runs $CUR after bento rollback" "$(is "$(installed)" "$CUR")"
 "$BINARY" update > "$WORK/src.log" 2>&1
 check "a source build refuses by name" "$(has "$WORK/src.log" "built from source: git pull and rebuild")"
 
@@ -182,6 +194,7 @@ publish good
 upd
 check "sushi update installs $NEXT" "$(has "$WORK/upd.log" "updated $CUR -> $NEXT")"
 check "the install now runs $NEXT" "$(is "$(installed)" "$NEXT")"
+[ -x "$INST/bento" ] && check "bento also upgraded to $NEXT" "$(is "$("$INST/bento" --version 2>/dev/null | head -1)" "bento $NEXT")"
 check "the old install is kept as .previous" "$(is "$("$INST.previous/sushi" --version 2>/dev/null | head -1)" "sushi $CUR")"
 check "the download folder is cleaned up" "$([ ! -e "$WORK/inst/.sushi-macos-arm64.update" ] && echo 1 || echo 0)"
 upd
@@ -189,6 +202,7 @@ check "a second run finds nothing newer" "$(has "$WORK/upd.log" "sushi $NEXT is 
 upd --rollback
 check "--rollback swaps the previous install back" "$(has "$WORK/upd.log" "rolled back $NEXT -> $CUR")"
 check "the install runs $CUR again" "$(is "$(installed)" "$CUR")"
+[ -x "$INST/bento" ] && check "bento also rolled back to $CUR" "$(is "$("$INST/bento" --version 2>/dev/null | head -1)" "bento $CUR")"
 check "... and keeps $NEXT as .previous" "$(is "$("$INST.previous/sushi" --version 2>/dev/null | head -1)" "sushi $NEXT")"
 check "every step reached ~/.sushi/logs/update.log" "$(has "$HOME/.sushi/logs/update.log" "rolled back")"
 
@@ -381,6 +395,7 @@ EOF
     check "/update updated, restarted the chat, and /bye exited 0" "$(is "$REPL_OK" 0)"
     check "... announcing $NEXT" "$(has "$WORK/repl.txt" "updating to sushi $NEXT")"
     check "the install now runs $NEXT" "$(is "$(installed)" "$NEXT")"
+[ -x "$INST/bento" ] && check "bento also upgraded to $NEXT" "$(is "$("$INST/bento" --version 2>/dev/null | head -1)" "bento $NEXT")"
 fi
 
 echo

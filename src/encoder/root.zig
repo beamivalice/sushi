@@ -1,4 +1,4 @@
-//! The EXL3 encoder behind `sushi convert exl3`. Imports `sushi_exl3` for the codebooks and decoders.
+//! The STQ/EXL3 encoder behind `bento`. Imports `sushi_exl3` for the codebooks and decoders.
 pub const affine = @import("affine.zig");
 pub const capture = @import("capture.zig");
 pub const calib = @import("calib.zig");

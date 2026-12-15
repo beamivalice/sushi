@@ -19,7 +19,7 @@ const bundle = @import("../loop_bundle.zig");
 pub const format = "mlx_serve_looped_qwen4_exp_v1";
 pub const manifest_filename = "loop_adapter_mlx.json";
 pub const weights_filename = "loop_adapter_mlx.safetensors";
-/// Calibrated folded trunk written by `sushi convert stq fold-loop` (offline LDA/BF16
+/// Calibrated folded trunk written by `bento fold loop` (offline LDA/BF16
 /// `W_base + (a_t @ b_eff_t)^T` fold, re-encoded to the base representation per
 /// projection) and consumed at load, mirroring DeepSeek-V4.1's `folded_trunk.safetensors`.
 pub const folded_filename = "folded_trunk.safetensors";

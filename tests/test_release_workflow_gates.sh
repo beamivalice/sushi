@@ -538,6 +538,11 @@ with tempfile.TemporaryDirectory() as d:
         ("sushi-macos-arm64/lib/libwebp.dylib", "/opt/homebrew/opt/webp/lib/libwebp.7.dylib", "/opt/homebrew in libwebp.dylib"),
         ("sushi-macos-arm64/sushibar", "/usr/local/lib/libfoo.dylib", "/usr/local in sushibar"),
         ("sushi-macos-arm64/bento", "/opt/homebrew/opt/webp/lib/libwebp.7.dylib", "/opt/homebrew in bento"),
+        ("sushi-macos-arm64/bento", "@rpath/libmlxc.dylib", "@rpath/libmlxc.dylib in bento"),
+        ("sushi-macos-arm64/bento", "@executable_path/lib/libmlxc.dylib", "@executable_path/lib/libmlxc.dylib in bento"),
+        ("sushi-macos-arm64/bento", "@loader_path/libmlx.dylib", "@loader_path/libmlx.dylib in bento"),
+        ("sushi-macos-arm64/bento", "/usr/lib/libc++.1.dylib", "/usr/lib/libc++.1.dylib in bento"),
+        ("sushi-macos-arm64/bento", "@executable_path/lib/libwebp.dylib", "@executable_path/lib/libwebp.dylib in bento"),
         ("sushi-macos-arm64/lib/libmlx.dylib", "/usr/local/opt/mlx/lib/libmlx.dylib", "/usr/local in libmlx.dylib"),
         ("sushi-macos-arm64/sushi", "/Users/runner/work/sushi/lib/libbad.dylib", "/Users/ path in sushi"),
         ("sushi-macos-arm64/lib/libmlx.dylib", "/Library/Frameworks/Custom.framework/Custom", "non-system /Library path in dylib"),
@@ -545,6 +550,11 @@ with tempfile.TemporaryDirectory() as d:
         rc, out = run_hygiene(target, dep)
         check(rc != 0 and dep in out and target in out,
               f"dylib hygiene self-test: rejects {label}")
+
+    os.remove(os.path.join(staging, "bento"))
+    rc, out = run_hygiene()
+    check(rc != 0 and "bento" in out, "dylib hygiene self-test: fails if staged bento is missing")
+    open(os.path.join(staging, "bento"), "w").write("stub")
 
     os.remove(os.path.join(staging, "sushibar"))
     rc, out = run_hygiene()

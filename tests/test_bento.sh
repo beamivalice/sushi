@@ -13,9 +13,12 @@ set -u
 cd "$(dirname "$0")/.." || exit 1
 . "$(dirname "$0")/private_cache.sh"
 ZIG="${ZIG:-$PWD/.zig-toolchain/zig}"
+QUIET="$HOME/.sushi/runs/QUIET"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 FAIL=0
+
+while [ -e "$QUIET" ]; do sleep 5; done
 
 check() {
   local desc="$1"
@@ -29,7 +32,7 @@ check() {
 }
 
 # 1. Dedicated `zig build bento` step compiles `bento` without compiling `sushi`.
-if ! "$ZIG" build bento -Doptimize=ReleaseFast --summary all >"$TMP/bento-build.out" 2>&1; then
+if ! taskpolicy -a "$ZIG" build bento -Doptimize=ReleaseFast --summary all >"$TMP/bento-build.out" 2>&1; then
   echo "  FAIL: zig build bento failed"
   tail -20 "$TMP/bento-build.out" | sed 's/^/    /'
   exit 1
@@ -53,7 +56,7 @@ check "bento links Accelerate + Metal + Foundation" bash -c 'grep -q "Accelerate
 check "bento has zero undefined mlx* symbols" bash -c '! grep -qi "mlx" "'"$TMP/bento.nm"'"'
 
 # 3. Full `zig build` installs both `sushi` and `bento` in parallel, and `sushi` no longer links Accelerate.
-if ! "$ZIG" build -Doptimize=ReleaseFast >"$TMP/full-build.out" 2>&1; then
+if ! taskpolicy -a "$ZIG" build -Doptimize=ReleaseFast >"$TMP/full-build.out" 2>&1; then
   echo "  FAIL: zig build failed"
   tail -20 "$TMP/full-build.out" | sed 's/^/    /'
   exit 1

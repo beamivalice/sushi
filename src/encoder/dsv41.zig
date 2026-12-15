@@ -1875,7 +1875,7 @@ fn expectTinyRates(a: std.mem.Allocator, io: std.Io, out_dir: []const u8, recipe
     }
 }
 
-/// The three rates `sushi convert` takes for a DeepSeek pack: the trunk, the DSpark trunk (null: the trunk's) and the
+/// The three rates `bento pack` takes for a DeepSeek pack: the trunk, the DSpark trunk (null: the trunk's) and the
 /// DSpark experts.
 const TinyRecipe = struct {
     trunk: format.Rate = .{ .n = 64 },

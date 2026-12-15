@@ -1,4 +1,4 @@
-//! `sushi convert stq`: architecture-agnostic STQ quantization, dequantization, and verification
+//! `bento quant` / `dequant` / `verify`: architecture-agnostic STQ quantization, dequantization, and verification
 //! for arbitrary `.safetensors` files or sharded directories.
 //!
 //! Writes self-describing STQ safetensors with `<name>.trellis_pm` (default, 16 KiB page-aligned
@@ -1649,7 +1649,7 @@ fn verifyOneFile(
     summary.shards += 1;
 }
 
-/// Executes `sushi convert stq` (quantize, dequantize, or verify) on a file or sharded directory.
+/// Executes `bento quant` / `dequant` / `verify` (quantize, dequantize, or verify) on a file or sharded directory.
 pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options, report: ?ReportFn, report_ctx: ?*anyopaque) !Summary {
     const cwd = std.Io.Dir.cwd();
     const in_is_dir = try isDirectory(io, opts.in_path);
