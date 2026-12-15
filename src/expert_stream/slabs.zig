@@ -468,6 +468,8 @@ pub const LayerState = struct {
     starved: []u8 = &.{},
     slabs: []SlabOperand = &.{},
     stats: metrics.LayerStats = .{},
+    /// Per-route timeline telemetry accumulator (populated only when `SUSHI_TIMELINE_TRACE` is active).
+    route_trace: RouteTraceAcc = .{},
     spec_host: []i32 = &.{},
     spec_slots: mlx.mlx_array = .{ .ctx = null },
     spec_raw: mlx.mlx_array = .{ .ctx = null },
@@ -482,6 +484,21 @@ pub const LayerState = struct {
     /// True once pre-allocated on Cooler so subsequent updates overwrite in place (`hostWritable`) with zero allocs.
     spec_fixed: bool = false,
     spec_dirty: bool = false,
+
+    pub const RouteTraceAcc = struct {
+        flips: u64 = 0,
+        dlogit_sum: f64 = 0,
+        starved: u64 = 0,
+        pf_hit: u64 = 0,
+        pf_wasted: u64 = 0,
+        pf_late: u64 = 0,
+
+        pub fn take(self: *RouteTraceAcc) RouteTraceAcc {
+            const out = self.*;
+            self.* = .{};
+            return out;
+        }
+    };
 
     /// Frees every GPU map the layer holds (both halves of the ping-pong), leaving none bound.
     pub fn freeSpecMaps(self: *LayerState) void {

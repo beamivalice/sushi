@@ -17,6 +17,7 @@ pub const GroupResolution = struct {
     hits: usize,
     misses: usize,
     declined: usize,
+    evictions: usize = 0,
     workspace: bool,
 
     pub fn deinit(self: *GroupResolution, allocator: std.mem.Allocator) void {
@@ -318,9 +319,14 @@ pub const GroupCache = struct {
         return slot;
     }
 
-    fn admit(self: *GroupCache, expert: u16, pinned_last: []const usize) u16 {
+    fn admitEx(self: *GroupCache, expert: u16, pinned_last: []const usize) struct { slot: u16, evicted: bool } {
         const slot = self.victim(pinned_last);
-        return self.installSlot(slot, expert, false);
+        const evicted = self.slot_to_expert[slot] != std.math.maxInt(u16);
+        return .{ .slot = self.installSlot(slot, expert, false), .evicted = evicted };
+    }
+
+    fn admit(self: *GroupCache, expert: u16, pinned_last: []const usize) u16 {
+        return self.admitEx(expert, pinned_last).slot;
     }
 
     /// Speculative prefetch admission: fills empty slots first, skips current-batch pinned slots and
@@ -404,6 +410,7 @@ pub const GroupCache = struct {
         }
         const order = scratch.order.items;
         var admitted: usize = 0;
+        var evictions: usize = 0;
         if (workspace) {
             const Sorter = struct {
                 counts: []const u32,
@@ -422,12 +429,16 @@ pub const GroupCache = struct {
             while (taken > 0) {
                 taken -= 1;
                 const i = order[taken];
-                bindings[i].slot = self.admit(bindings[i].expert, last);
+                const adm = self.admitEx(bindings[i].expert, last);
+                bindings[i].slot = adm.slot;
+                if (adm.evicted) evictions += 1;
                 admitted += 1;
             }
         } else {
             for (order[0..admit_count]) |i| {
-                bindings[i].slot = self.admit(bindings[i].expert, last);
+                const adm = self.admitEx(bindings[i].expert, last);
+                bindings[i].slot = adm.slot;
+                if (adm.evicted) evictions += 1;
                 admitted += 1;
             }
         }
@@ -455,6 +466,7 @@ pub const GroupCache = struct {
             .hits = hits,
             .misses = misses,
             .declined = misses - admitted,
+            .evictions = evictions,
             .workspace = workspace,
         };
     }

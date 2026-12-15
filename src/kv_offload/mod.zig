@@ -25,6 +25,7 @@ pub const warmup = @import("warmup.zig");
 const governor_mod = @import("../ssd_io_governor.zig");
 const io_util = @import("../io_util.zig");
 const test_wait = @import("../test_wait.zig");
+const timeline = @import("../timeline_trace.zig");
 
 pub const PageGeometry = types.PageGeometry;
 pub const PageKey = types.PageKey;
@@ -296,10 +297,22 @@ pub const Manager = struct {
                 keys[i] = self.pool.keyOf(ids[i]);
                 pages[i] = self.pool.slabBytes(ids[i]);
             }
+            const tl_on = timeline.enabled();
+            const tl_t0 = if (tl_on) timeline.nowNs() else 0;
             const res = d.appendPages(pages[0..n], &crcs, true) catch |e| {
                 for (ids[0..n]) |id| _ = self.pool.finishFlush(id, false);
                 return e;
             };
+            if (tl_on and res.written > 0) {
+                const tl_end = timeline.nowNs();
+                const dur = if (tl_end > tl_t0) tl_end - tl_t0 else 0;
+                const bytes = @as(u64, res.written) * self.pool.page_bytes;
+                const dirty_pct: f64 = if (self.pool.n_slabs > 0)
+                    (@as(f64, @floatFromInt(self.pool.dirtyCount())) * 100.0) / @as(f64, @floatFromInt(self.pool.n_slabs))
+                else
+                    0.0;
+                timeline.recordKvP2Flush(tl_t0, dur, bytes, res.written, dirty_pct, 0, self.st.devLabel());
+            }
             for (0..n) |i| {
                 if (i < res.written) {
                     if (self.pool.finishFlush(ids[i], true)) d.commit(keys[i].layer, keys[i].page_id, res.first_file_idx + @as(u32, @intCast(i)), crcs[i]);
@@ -529,9 +542,20 @@ pub const Manager = struct {
     pub fn prefetch(self: *Manager, req_slot: u8, layer: u8, pages: []const u32) Error!FetchResult {
         const gen = try self.beginRead(req_slot);
         defer self.endRead();
+        const tl_on = timeline.enabled();
+        const tl_t0 = if (tl_on) timeline.nowNs() else 0;
         var total: FetchResult = .{};
         // Fast check before scanning if P0 is already in flight.
         if (!self.engine.gov.tryAcquireBgRead(@intCast(self.engine.w_max))) {
+            if (tl_on) {
+                const reason: []const u8 = if (self.engine.gov.inflight_p0.load(.acquire) > 0)
+                    "inflight_p0"
+                else if (self.engine.gov.expert_active.load(.acquire) > 0)
+                    "expert_active"
+                else
+                    "bg_saturated";
+                timeline.recordKvP1Prefetch(tl_t0, 0, @intCast(layer), 0, 0, self.st.devLabel(), reason);
+            }
             return .{ .busy = true };
         }
         self.engine.gov.releaseBgRead();
@@ -610,9 +634,27 @@ pub const Manager = struct {
             if (bg_ctx.io_err.load(.acquire)) return error.ReadFailed;
             if (bg_ctx.busy.load(.acquire)) {
                 total.busy = true;
+                if (tl_on) {
+                    const tl_end = timeline.nowNs();
+                    const dur = if (tl_end > tl_t0) tl_end - tl_t0 else 0;
+                    const bytes = @as(u64, total.misses) * self.pool.page_bytes;
+                    const reason: []const u8 = if (self.engine.gov.inflight_p0.load(.acquire) > 0)
+                        "inflight_p0"
+                    else if (self.engine.gov.expert_active.load(.acquire) > 0)
+                        "expert_active"
+                    else
+                        "bg_saturated";
+                    timeline.recordKvP1Prefetch(tl_t0, dur, @intCast(layer), bytes, total.misses, self.st.devLabel(), reason);
+                }
                 return total;
             }
-            if (bg_ctx.stop.load(.acquire)) return total;
+            if (bg_ctx.stop.load(.acquire)) break;
+        }
+        if (tl_on and total.misses > 0) {
+            const tl_end = timeline.nowNs();
+            const dur = if (tl_end > tl_t0) tl_end - tl_t0 else 0;
+            const bytes = @as(u64, total.misses) * self.pool.page_bytes;
+            timeline.recordKvP1Prefetch(tl_t0, dur, @intCast(layer), bytes, total.misses, self.st.devLabel(), "");
         }
         return total;
     }
@@ -720,7 +762,7 @@ pub const Manager = struct {
                 return error.PageNotOnDisk;
             }
 
-            switch (self.engine.preadBatch(self.reqs[0..n_miss], .p0)) {
+            switch (self.engine.preadBatchLayer(self.reqs[0..n_miss], .p0, @intCast(layer), self.st.devLabel())) {
                 .ok => {},
                 .busy => {
                     self.rollback(phys_out[0..acquired], n_miss);
@@ -783,7 +825,8 @@ pub const Manager = struct {
         const s = &self.slots[req_slot];
         if (!s.active or s.closing) return error.SlotInactive;
         const dropped = self.pool.invalidateFromPage(req_slot, s.gen, keep_pages);
-        _ = s.delta.?.truncate(keep_pages);
+        const cleared = s.delta.?.truncate(keep_pages);
+        if (cleared > 0) self.pool.noteSpecUnacceptedWriteBytes(@as(u64, cleared) * self.pool.page_bytes);
         return dropped;
     }
 
@@ -798,7 +841,8 @@ pub const Manager = struct {
         const s = &self.slots[req_slot];
         if (!s.active or s.closing) return error.SlotInactive;
         const dropped = self.pool.invalidateFromPageLayer(req_slot, s.gen, layer, keep_pages);
-        _ = s.delta.?.truncateLayer(layer, keep_pages);
+        const cleared = s.delta.?.truncateLayer(layer, keep_pages);
+        if (cleared > 0) self.pool.noteSpecUnacceptedWriteBytes(@as(u64, cleared) * self.pool.page_bytes);
         return dropped;
     }
 
@@ -964,11 +1008,24 @@ pub const Manager = struct {
         var pages: [flush_batch][]const u8 = undefined;
         var crcs: [flush_batch]u32 = undefined;
         for (ids, 0..) |id, k| pages[k] = self.pool.slabBytes(id);
+        const tl_on = timeline.enabled();
+        const tl_t0 = if (tl_on) timeline.nowNs() else 0;
         const res = d.appendPages(pages[0..ids.len], &crcs, false) catch {
             _ = self.flush_errors.fetchAdd(1, .monotonic);
             for (ids) |id| _ = self.pool.finishFlush(id, false);
             return .{ .yielded = true };
         };
+        if (tl_on and (res.written > 0 or res.yielded)) {
+            const tl_end = timeline.nowNs();
+            const dur = if (tl_end > tl_t0) tl_end - tl_t0 else 0;
+            const bytes = @as(u64, res.written) * self.pool.page_bytes;
+            const dirty_pct: f64 = if (self.pool.n_slabs > 0)
+                (@as(f64, @floatFromInt(self.pool.dirtyCount())) * 100.0) / @as(f64, @floatFromInt(self.pool.n_slabs))
+            else
+                0.0;
+            const yielded_ns = self.engine.flush_yielded_ns.swap(0, .monotonic);
+            timeline.recordKvP2Flush(tl_t0, dur, bytes, res.written, dirty_pct, yielded_ns, self.st.devLabel());
+        }
         self.mu.lockUncancelable(io_);
         defer self.mu.unlock(io_);
         const s = &self.slots[slot_idx];
@@ -1899,4 +1956,67 @@ test "kv_offload: a miss flushes a full dirty pool below the background threshol
     defer m.unpin(&phys);
     try testing.expectEqual(1, result.misses);
     try expectSlab(m, phys[0], 7, 0, 0);
+}
+
+test "kv_offload timeline trace emits valid P0 pread, P1 prefetch/skip, P2 flush, and mem.kv_pool JSONL" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var rb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmpRoot(&tmp, &rb);
+
+    var path_buf: [std.fs.max_path_bytes:0]u8 = undefined;
+    const trace_path = try std.fmt.bufPrintSentinel(&path_buf, "{s}/kv_trace.jsonl", .{root}, 0);
+    try timeline.openPathForTest(trace_path.ptr);
+    defer timeline.closeForTest();
+
+    var gov: governor_mod.Governor = .{};
+    var o = testOptions(root, &gov, 48);
+    o.flush_watermark_percent = 100;
+    const m = try Manager.create(testing.allocator, o);
+    defer m.destroy();
+    try m.beginRequest(0, 1, null);
+    try writeTailPages(m, 0, 0, 0, 8, 5);
+    // P2 flush -> ssd.kv_p2_flush
+    try testing.expect(m.flushAll(5000));
+    // Evict layer 0 pages so P0 fetch + P1 prefetch hit SSD
+    _ = m.pool.invalidateFromPageLayer(0, 1, 0, 0);
+    // P1 skip marker while P0 is active -> ssd.kv_p1_prefetch with skipped_reason="inflight_p0"
+    gov.enterP0();
+    const skipped = try m.prefetch(0, 0, &.{ 0, 1 });
+    try testing.expect(skipped.busy);
+    gov.exitP0();
+    // P1 prefetch -> ssd.kv_p1_prefetch
+    const pf = try m.prefetch(0, 0, &.{ 0, 1 });
+    try testing.expect(!pf.busy);
+    try testing.expectEqual(@as(u32, 2), pf.misses);
+    // P0 demand fetch -> hits 0,1 (pf_hit!) and misses 2, 4 (1-page gap at 3 bridged!)
+    var phys: [4]SlabId = undefined;
+    const fr = try m.fetch(0, 0, &.{ 0, 1, 2, 4 }, &phys, null);
+    defer m.unpin(&phys);
+    try testing.expectEqual(@as(u32, 2), fr.hits);
+    try testing.expectEqual(@as(u32, 2), fr.misses);
+    // Snapshot pool state -> mem.kv_pool
+    timeline.recordKvPoolSnapshot(0, m.pool.traceSnap());
+    timeline.flush();
+
+    try testing.expectEqual(@as(u64, 0), timeline.droppedCount());
+    const data = try tmp.dir.readFileAlloc(testing.io, "kv_trace.jsonl", testing.allocator, .limited(64 * 1024));
+    defer testing.allocator.free(data);
+
+    var lines: usize = 0;
+    var it = std.mem.tokenizeScalar(u8, data, '\n');
+    while (it.next()) |line| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, line, .{});
+        defer parsed.deinit();
+        try testing.expectEqual(@as(i64, 1), parsed.value.object.get("v").?.integer);
+        lines += 1;
+    }
+    try testing.expect(lines >= 4);
+    try testing.expect(std.mem.indexOf(u8, data, "\"event\":\"ssd.kv_p2_flush\"") != null);
+    try testing.expect(std.mem.indexOf(u8, data, "\"event\":\"ssd.kv_p1_prefetch\"") != null);
+    try testing.expect(std.mem.indexOf(u8, data, "\"skipped_reason\":\"inflight_p0\"") != null);
+    try testing.expect(std.mem.indexOf(u8, data, "\"event\":\"ssd.kv_p0_pread\"") != null);
+    try testing.expect(std.mem.indexOf(u8, data, "\"event\":\"mem.kv_pool\"") != null);
+    try testing.expect(std.mem.indexOf(u8, data, "\"pf_hit\":2") != null);
+    try testing.expect(std.mem.indexOf(u8, data, "\"pf_issued\":2") != null);
 }

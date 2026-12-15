@@ -7,6 +7,7 @@
 //! `expert_stream.zig`, runtime/server callers, or architecture modules.
 const std = @import("std");
 const fill_marks = @import("../fill_marks.zig");
+const timeline = @import("../timeline_trace.zig");
 const mlx = @import("../mlx.zig");
 const log = @import("../log.zig");
 const quant = @import("../expert_quant.zig");
@@ -119,6 +120,8 @@ pub fn SpecFor(comptime Engine: type) type {
         /// and stats completely untouched) on any miss, stale map entry, borrowed/inactive/non-grouped layer, or
         /// dropped/out-of-range pick so the caller falls back to `prepareHost`.
         pub fn tryConfirmSpecHit(self: *Engine, layer_index: u16, occurrences: []const u16, map: []const i32) bool {
+            const tl_on = timeline.enabled();
+            const tl_t0 = if (tl_on) timeline.nowNs() else 0;
             if (layer_index >= self.layers.len) return false;
             const layer = &self.layers[layer_index];
             if (!layer.active) return false;
@@ -180,6 +183,13 @@ pub fn SpecFor(comptime Engine: type) type {
             // this layer's router ids, so any deferred reader leases from an earlier missed layer are retired
             // instead of lingering in `.leased` across a streak of hits and blocking `Prefetcher.fillJob`.
             self.drainPendingReaders();
+            if (tl_on) {
+                const tl_end = timeline.nowNs();
+                const dur = if (tl_end > tl_t0) tl_end - tl_t0 else 0;
+                const tr = layer.route_trace.take();
+                const mean_dlogit: f64 = if (tr.flips > 0) tr.dlogit_sum / @as(f64, @floatFromInt(tr.flips)) else 0.0;
+                timeline.recordExpertRoute(@intCast(layer_index), dur, distinct, 0, tr.flips, mean_dlogit, tr.starved, 0, tr.pf_hit, tr.pf_wasted, tr.pf_late, "spec_hit");
+            }
             return true;
         }
 
@@ -331,7 +341,13 @@ pub fn SpecFor(comptime Engine: type) type {
                 const slot = gl.caches[g].expert_to_slot[e - gl.groups.base[g]];
                 cached.* = slot >= 0 and gl.caches[g].ready[@intCast(slot)];
             }
-            const swapped = plan_mod.substituteMisses(ids, scores, flags[0..experts], tolerance, k, flags[experts .. 2 * experts], flags[2 * experts ..], layer.starved);
+            const swapped = if (timeline.enabled()) blk: {
+                const st = plan_mod.substituteMissesTracked(ids, scores, flags[0..experts], tolerance, k, flags[experts .. 2 * experts], flags[2 * experts ..], layer.starved);
+                layer.route_trace.flips += st.swapped;
+                layer.route_trace.dlogit_sum += st.dlogit_sum;
+                layer.route_trace.starved += st.starved;
+                break :blk st.swapped;
+            } else plan_mod.substituteMisses(ids, scores, flags[0..experts], tolerance, k, flags[experts .. 2 * experts], flags[2 * experts ..], layer.starved);
             if (self.swap_seen_ids == 0) log.info("[expert-swap] engaged on rate-grouped layers: tolerance={d:.2} (lossy: a missed expert is replaced by a pooled one within that relative score)\n", .{tolerance});
             const first = swapped > 0 and self.swapped_ids == 0;
             self.swapped_ids += swapped;

@@ -19,6 +19,7 @@ const kv_offload = @import("../kv_offload/mod.zig");
 const kv_quant = @import("../kv_quant.zig");
 const governor_mod = @import("../ssd_io_governor.zig");
 const log = @import("../log.zig");
+const timeline = @import("../timeline_trace.zig");
 const model_mod = @import("../model.zig");
 const qwen4_slab_layout = @import("qwen4_slab_layout.zig");
 pub const SlabLayout = qwen4_slab_layout.SlabLayout;
@@ -516,6 +517,9 @@ pub const Runtime = struct {
     p0_pread_ns_total: std.atomic.Value(u64) = .init(0),
     decode_p0_pread_ns_total: std.atomic.Value(u64) = .init(0),
     p1_prefetch_ns_total: std.atomic.Value(u64) = .init(0),
+    tl_signal_ts: [64]std.atomic.Value(u64) = @splat(.init(0)),
+    tl_signal_seq: [64]std.atomic.Value(u64) = @splat(.init(0)),
+    tl_signal_layer: [64]std.atomic.Value(i32) = @splat(.init(-1)),
 
     worker: ?std.Thread = null,
     p1_worker: ?std.Thread = null,
@@ -870,6 +874,10 @@ pub const Runtime = struct {
 
     pub fn recordDirectLutDispatch(self: *Runtime) void {
         _ = self.direct_lut_dispatches.fetchAdd(1, .monotonic);
+        if (timeline.enabled()) {
+            const now = timeline.nowNs();
+            timeline.recordKvResolve(now, 0, -1, true, 0, 0, now);
+        }
     }
 
     inline fn directLutMargin(self: *const Runtime) u32 {
@@ -2346,7 +2354,18 @@ pub const Runtime = struct {
         if (api.core_mod.dryOn() or seq == 0) return;
         if (self.poisoned.load(.acquire)) return error.Poisoned;
         _ = self.wait_ready_calls.fetchAdd(1, .monotonic);
+        const tl_on = timeline.enabled();
+        const tl_t0 = if (tl_on) timeline.nowNs() else 0;
         try api.flushEncoderAndWaitEvent(self.ev_cpu_ready, seq);
+        if (tl_on) {
+            const tl_end = timeline.nowNs();
+            const idx = seq & 63;
+            const matched = self.tl_signal_seq[idx].load(.acquire) == seq;
+            const sig_ts: ?u64 = if (matched) self.tl_signal_ts[idx].load(.monotonic) else null;
+            const layer_id: i32 = if (matched) self.tl_signal_layer[idx].load(.monotonic) else -1;
+            const dur = if (tl_end > tl_t0) tl_end - tl_t0 else 0;
+            timeline.recordKvWaitReady(tl_t0, dur, layer_id, sig_ts);
+        }
         if (self.poisoned.load(.acquire)) return error.Poisoned;
     }
 
@@ -2374,6 +2393,7 @@ pub const Runtime = struct {
             } }) catch {};
         }
         self.releaseLookaheadPins();
+        if (timeline.enabled()) timeline.recordKvPoolSnapshot(-1, self.manager.pool.traceSnap());
         if (self.poisoned.load(.acquire)) return error.Poisoned;
         if (self.worker_errors.load(.acquire) != 0) return error.Qwen4OffloadWorkerError;
     }
@@ -2547,6 +2567,9 @@ pub const Runtime = struct {
             self.gov.expert_active.load(.acquire) > 0)
         {
             _ = self.p1_dropped_busy.fetchAdd(1, .monotonic);
+            if (timeline.enabled() and self.gov.expert_active.load(.acquire) > 0) {
+                timeline.recordKvP1Prefetch(timeline.nowNs(), 0, @intCast(next_layer), 0, 0, self.manager.st.devLabel(), "expert_active");
+            }
             return;
         }
         const io_ = io();
@@ -2625,6 +2648,15 @@ pub const Runtime = struct {
                 .superseded => continue,
                 .busy => {
                     _ = self.p1_dropped_busy.fetchAdd(1, .monotonic);
+                    if (timeline.enabled()) {
+                        const reason: []const u8 = if (self.gov.expert_active.load(.acquire) > 0)
+                            "expert_active"
+                        else if (self.gov.inflight_p0.load(.acquire) > 0 or self.p0_resolving.load(.acquire))
+                            "inflight_p0"
+                        else
+                            "busy";
+                        timeline.recordKvP1Prefetch(timeline.nowNs(), 0, @intCast(hint.next_layer), 0, 0, self.manager.st.devLabel(), reason);
+                    }
                     continue;
                 },
             }
@@ -2760,6 +2792,8 @@ pub const Runtime = struct {
 
         // (A) Lock-free unpin of prior completed windows & seal ready deferred tail slabs.
         const io_ = io();
+        const tl_on = timeline.enabled();
+        const tl_t0 = if (tl_on) timeline.nowNs() else 0;
         const t_resolve_start = std.Io.Clock.awake.now(io_).nanoseconds;
         self.manager.ring.observeGpuStep(job.seq);
         self.drainReadyDeferredSeals(job.seq);
@@ -2784,8 +2818,10 @@ pub const Runtime = struct {
 
         var ok = true;
         var req_misses: [max_joined_reqs]u32 = @splat(0);
+        var job_hits_tl: u64 = 0;
+        var job_misses_tl: u64 = 0;
         for (job.reqs[0..job.n_reqs], 0..) |r, ri| {
-            req_misses[ri] = self.resolveOneReq(
+            const rr = self.resolveOneReq(
                 r,
                 phys_all + win_base + r.phys_elem_offset,
                 tail_all + tail_base + r.tail_elem_offset,
@@ -2798,6 +2834,9 @@ pub const Runtime = struct {
                 ok = false;
                 break;
             };
+            req_misses[ri] = rr.misses;
+            job_hits_tl += rr.hits;
+            job_misses_tl += rr.misses;
         }
         if (!ok) {
             // Poison BEFORE signaling ev_cpu_ready: waitReady/next scheduleResolve must see
@@ -2808,7 +2847,20 @@ pub const Runtime = struct {
 
         // (C) Signal GPU Encoder 2 unconditionally so Metal never hangs on error, then release P1 gate.
         self.ev_cpu_ready.setSignaledValue(job.seq);
+        const tl_sig_ts = if (tl_on) timeline.nowNs() else 0;
         self.p0_resolving.store(false, .release);
+        if (tl_on) {
+            const layer_id: i32 = if (job.n_reqs > 0) @intCast(job.reqs[0].layer_ord) else -1;
+            const idx = job.seq & 63;
+            self.tl_signal_ts[idx].store(tl_sig_ts, .monotonic);
+            self.tl_signal_layer[idx].store(layer_id, .monotonic);
+            self.tl_signal_seq[idx].store(job.seq, .release);
+            const dur = if (tl_sig_ts > tl_t0) tl_sig_ts - tl_t0 else 0;
+            timeline.recordKvResolve(tl_t0, dur, layer_id, false, job_hits_tl, job_misses_tl, tl_sig_ts);
+            if (job.n_reqs > 0 and job.reqs[0].layer_ord + 1 == self.offloaded_layers) {
+                timeline.recordKvPoolSnapshot(layer_id, self.manager.pool.traceSnap());
+            }
+        }
         const t_resolve_end = std.Io.Clock.awake.now(io_).nanoseconds;
         const resolve_ns: u64 = @intCast(@max(t_resolve_end - t_resolve_start, 0));
         _ = self.cpu_resolve_ns_total.fetchAdd(resolve_ns, .monotonic);
@@ -2852,6 +2904,10 @@ pub const Runtime = struct {
         // (D) Non-blocking Phase-1 hint handoff to dedicated `p1Worker` (NEVER runs SSD I/O on `workerMain`!).
         if (self.gov.expert_active.load(.acquire) > 0) {
             _ = self.prefetches_skipped_expert.fetchAdd(1, .acq_rel);
+            if (tl_on) {
+                const layer_id: i32 = if (job.n_reqs > 0) @intCast(job.reqs[0].layer_ord) else -1;
+                timeline.recordKvP1Prefetch(timeline.nowNs(), 0, layer_id, 0, 0, self.manager.st.devLabel(), "expert_active");
+            }
             return;
         }
         const off_l: usize = self.offloaded_layers;
@@ -3236,7 +3292,7 @@ pub const Runtime = struct {
         }
     }
 
-    fn resolveOneReq(self: *Runtime, r: QueuedReq, phys_dst: [*]i32, tail_dst: [*]i32, win_slot: ?*kv_offload.window.Slot) !u32 {
+    fn resolveOneReq(self: *Runtime, r: QueuedReq, phys_dst: [*]i32, tail_dst: [*]i32, win_slot: ?*kv_offload.window.Slot) !kv_offload.FetchResult {
         const blk_src: [*]const i32 = @ptrFromInt(r.blocks_ptr);
         const layout = self.layer_layouts[r.layer_ord];
         const rows: usize = r.rows;
@@ -3248,6 +3304,7 @@ pub const Runtime = struct {
         // O(1) epoch bump replaces O(ht_cap) `@memset(dedup_ht_keys, sentinel)` on every layer!
         const epoch = self.nextDedupEpoch();
         var n_unique: u32 = 0;
+        var out_hits: u32 = 0;
         var out_misses: u32 = 0;
 
         if (r.kind == .rows) {
@@ -3359,6 +3416,7 @@ pub const Runtime = struct {
             };
             const t_p0_end = std.Io.Clock.awake.now(io_).nanoseconds;
             const p0_ns: u64 = @intCast(@max(t_p0_end - t_p0_start, 0));
+            out_hits = fres.hits;
             out_misses = fres.misses;
             _ = self.p0_requests.fetchAdd(n_unique, .monotonic);
             _ = self.p0_lru_hits.fetchAdd(fres.hits, .monotonic);
@@ -3454,7 +3512,7 @@ pub const Runtime = struct {
         const save_n: u32 = @min(n_unique, self.prev_cap);
         @memcpy(self.prev_pages_buf[hist_idx * self.prev_cap ..][0..save_n], self.dedup_pages[0..save_n]);
         self.prev_pages_len[hist_idx] = save_n;
-        return out_misses;
+        return .{ .hits = out_hits, .misses = out_misses };
     }
 };
 

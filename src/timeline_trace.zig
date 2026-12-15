@@ -598,54 +598,522 @@ pub fn recordGpuDispatch(
     appendLine(line_buf[0..pos]);
 }
 
+const DarwinStatfs = extern struct {
+    f_bsize: u32,
+    f_iosize: i32,
+    f_blocks: u64,
+    f_bfree: u64,
+    f_bavail: u64,
+    f_files: u64,
+    f_ffree: u64,
+    f_fsid: [2]i32,
+    f_owner: u32,
+    f_type: u32,
+    f_flags: u32,
+    f_fssubtype: u32,
+    f_fstypename: [16]u8,
+    f_mntonname: [1024]u8,
+    f_mntfromname: [1024]u8,
+    f_flags_ext: u32,
+    f_reserved: [7]u32,
+};
+extern "c" fn fstatfs(fd: c_int, buf: *DarwinStatfs) c_int;
+
+var next_batch_id: std.atomic.Value(u64) = .init(1);
+
+/// Monotonic batch ID for correlating multi-worker FillPool `ssd.pread` spans.
+pub inline fn nextBatchId() u64 {
+    return next_batch_id.fetchAdd(1, .monotonic);
+}
+
+/// Derive a short physical-device label (e.g. `"disk3s5"` or `"default"`) from an open fd.
+/// Intended for setup-time or trace-enabled lazy caching, never uncached hot paths.
+pub fn fdDevLabel(fd_in: std.c.fd_t, buf: *[32]u8) []const u8 {
+    if (comptime builtin.os.tag != .macos) return "default";
+    if (fd_in < 0) return "default";
+    var st: DarwinStatfs = undefined;
+    if (fstatfs(fd_in, &st) != 0) return "default";
+    const raw = std.mem.sliceTo(&st.f_mntfromname, 0);
+    if (raw.len == 0) return "default";
+    const base = if (std.mem.lastIndexOfScalar(u8, raw, '/')) |idx| raw[idx + 1 ..] else raw;
+    if (base.len == 0) return "default";
+    const n = @min(base.len, buf.len);
+    @memcpy(buf[0..n], base[0..n]);
+    return buf[0..n];
+}
+
 /// Record an SSD `pread` executed by an `expert_io.FillPool` worker.
 pub fn recordSsdPread(worker: usize, ts_ns: u64, dur_ns: u64, delivered: usize, direct: bool, issued: usize) void {
+    recordSsdPreadEx(worker, ts_ns, dur_ns, -1, delivered, direct, issued, "", null);
+}
+
+/// Extended SSD `pread` span with layer, device label, and FillPool batch correlation ID.
+pub fn recordSsdPreadEx(
+    worker: usize,
+    ts_ns: u64,
+    dur_ns: u64,
+    layer: i32,
+    delivered: usize,
+    direct: bool,
+    issued: usize,
+    dev: []const u8,
+    batch_id: ?u64,
+) void {
     if (!enabled()) return;
-    var line_buf: [320]u8 = undefined;
-    const line = std.fmt.bufPrint(
+    var line_buf: [512]u8 = undefined;
+    var pos: usize = 0;
+    appendFmt(
         &line_buf,
-        "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"ssd\",\"event\":\"ssd.pread\",\"tid\":\"fill-{d}\",\"layer\":-1,\"bytes\":{d},\"meta\":{{\"direct\":{},\"issued\":{d}}}}}\n",
-        .{ ts_ns, dur_ns, worker, delivered, direct, issued },
-    ) catch return;
-    appendLine(line);
+        &pos,
+        "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"ssd\",\"event\":\"ssd.pread\",\"tid\":\"fill-{d}\",\"layer\":{d},\"bytes\":{d},\"meta\":{{\"direct\":{},\"issued\":{d}",
+        .{ ts_ns, dur_ns, worker, layer, delivered, direct, issued },
+    ) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    if (dev.len > 0) {
+        appendFmt(&line_buf, &pos, ",\"dev\":\"", .{}) catch {
+            _ = dropped_records.fetchAdd(1, .monotonic);
+            return;
+        };
+        appendJsonEscaped(&line_buf, &pos, dev) catch {
+            _ = dropped_records.fetchAdd(1, .monotonic);
+            return;
+        };
+        appendFmt(&line_buf, &pos, "\"", .{}) catch {
+            _ = dropped_records.fetchAdd(1, .monotonic);
+            return;
+        };
+    }
+    if (batch_id) |bid| {
+        appendFmt(&line_buf, &pos, ",\"batch_id\":{d}", .{bid}) catch {
+            _ = dropped_records.fetchAdd(1, .monotonic);
+            return;
+        };
+    }
+    appendFmt(&line_buf, &pos, "}}}}\n", .{}) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    appendLine(line_buf[0..pos]);
 }
 
 /// Record a CPU bounce-buffer copy / reshuffle inside a FillPool worker.
 pub fn recordBounceCopy(worker: usize, ts_ns: u64, dur_ns: u64, bytes: usize) void {
+    recordBounceCopyEx(worker, ts_ns, dur_ns, -1, bytes, 0);
+}
+
+/// Extended CPU bounce-buffer copy span with layer and `tileMajor` reshuffle breakdown.
+pub fn recordBounceCopyEx(worker: usize, ts_ns: u64, dur_ns: u64, layer: i32, bytes: usize, reshuffle_ns: u64) void {
     if (!enabled() or dur_ns == 0) return;
-    var line_buf: [256]u8 = undefined;
-    const line = std.fmt.bufPrint(
+    var line_buf: [320]u8 = undefined;
+    var pos: usize = 0;
+    appendFmt(
         &line_buf,
-        "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"cpu\",\"event\":\"cpu.bounce_copy\",\"tid\":\"fill-{d}\",\"layer\":-1,\"bytes\":{d}}}\n",
-        .{ ts_ns, dur_ns, worker, bytes },
-    ) catch return;
-    appendLine(line);
+        &pos,
+        "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"cpu\",\"event\":\"cpu.bounce_copy\",\"tid\":\"fill-{d}\",\"layer\":{d},\"bytes\":{d}",
+        .{ ts_ns, dur_ns, worker, layer, bytes },
+    ) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    if (reshuffle_ns > 0) {
+        appendFmt(&line_buf, &pos, ",\"meta\":{{\"reshuffle_ns\":{d}}}", .{reshuffle_ns}) catch {
+            _ = dropped_records.fetchAdd(1, .monotonic);
+            return;
+        };
+    }
+    appendFmt(&line_buf, &pos, "}}\n", .{}) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    appendLine(line_buf[0..pos]);
 }
 
 /// Record a causal stall waiting for a streamed expert slab on `layer`.
 pub fn recordSlabWait(layer: i32, dur_ns: u64, bytes: u64) void {
-    recordSlabWaitHits(layer, dur_ns, bytes, null, null);
+    recordSlabWaitEx(layer, dur_ns, bytes, null, null, "");
 }
 
 /// Record a causal stall waiting for a streamed expert slab on `layer` with optional cache hit/miss counts.
 pub fn recordSlabWaitHits(layer: i32, dur_ns: u64, bytes: u64, hits: ?u64, misses: ?u64) void {
+    recordSlabWaitEx(layer, dur_ns, bytes, hits, misses, "");
+}
+
+/// Extended causal slab-wait span with optional cache hit/miss counts and overlap mode.
+pub fn recordSlabWaitEx(layer: i32, dur_ns: u64, bytes: u64, hits: ?u64, misses: ?u64, overlap_mode: []const u8) void {
     if (!enabled() or dur_ns == 0) return;
     const end_ns = nowNs();
     const ts_ns = if (end_ns >= dur_ns) end_ns - dur_ns else 0;
+    var line_buf: [448]u8 = undefined;
+    var pos: usize = 0;
+    appendFmt(
+        &line_buf,
+        &pos,
+        "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"gpu\",\"event\":\"gpu.wait_slab\",\"tid\":\"main\",\"layer\":{d},\"bytes\":{d}",
+        .{ ts_ns, dur_ns, layer, bytes },
+    ) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    if (hits != null or misses != null or overlap_mode.len > 0) {
+        appendFmt(&line_buf, &pos, ",\"meta\":{{", .{}) catch {
+            _ = dropped_records.fetchAdd(1, .monotonic);
+            return;
+        };
+        var first = true;
+        if (hits) |h| {
+            appendFmt(&line_buf, &pos, "\"hits\":{d}", .{h}) catch {
+                _ = dropped_records.fetchAdd(1, .monotonic);
+                return;
+            };
+            first = false;
+        }
+        if (misses) |m| {
+            appendFmt(&line_buf, &pos, "{s}\"misses\":{d}", .{ if (first) "" else ",", m }) catch {
+                _ = dropped_records.fetchAdd(1, .monotonic);
+                return;
+            };
+            first = false;
+        }
+        if (overlap_mode.len > 0) {
+            appendFmt(&line_buf, &pos, "{s}\"overlap_mode\":\"", .{if (first) "" else ","}) catch {
+                _ = dropped_records.fetchAdd(1, .monotonic);
+                return;
+            };
+            appendJsonEscaped(&line_buf, &pos, overlap_mode) catch {
+                _ = dropped_records.fetchAdd(1, .monotonic);
+                return;
+            };
+            appendFmt(&line_buf, &pos, "\"", .{}) catch {
+                _ = dropped_records.fetchAdd(1, .monotonic);
+                return;
+            };
+        }
+        appendFmt(&line_buf, &pos, "}}", .{}) catch {
+            _ = dropped_records.fetchAdd(1, .monotonic);
+            return;
+        };
+    }
+    appendFmt(&line_buf, &pos, "}}\n", .{}) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    appendLine(line_buf[0..pos]);
+}
+
+/// Record a host expert-routing decision (`cpu.expert_route`) with cache, swap/bias, eviction, and prefetch metrics.
+pub fn recordExpertRoute(
+    layer: i32,
+    dur_ns: u64,
+    hits: u64,
+    misses: u64,
+    flips: u64,
+    mean_dlogit: f64,
+    starved: u64,
+    evictions: u64,
+    pf_hit: u64,
+    pf_wasted: u64,
+    pf_late: u64,
+    overlap_mode: []const u8,
+) void {
+    if (!enabled()) return;
+    const end_ns = nowNs();
+    const ts_ns = if (end_ns >= dur_ns) end_ns - dur_ns else 0;
+    const safe_dlogit: f64 = if (std.math.isFinite(mean_dlogit)) mean_dlogit else 0.0;
+    var line_buf: [576]u8 = undefined;
+    var pos: usize = 0;
+    appendFmt(
+        &line_buf,
+        &pos,
+        "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"cpu\",\"event\":\"cpu.expert_route\",\"tid\":\"main\",\"layer\":{d},\"bytes\":0,\"meta\":{{\"hits\":{d},\"misses\":{d},\"flips\":{d},\"mean_dlogit\":{d:.6},\"starved\":{d},\"evictions\":{d},\"pf_hit\":{d},\"pf_wasted\":{d},\"pf_late\":{d}",
+        .{ ts_ns, dur_ns, layer, hits, misses, flips, safe_dlogit, starved, evictions, pf_hit, pf_wasted, pf_late },
+    ) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    if (overlap_mode.len > 0) {
+        appendFmt(&line_buf, &pos, ",\"overlap_mode\":\"", .{}) catch {
+            _ = dropped_records.fetchAdd(1, .monotonic);
+            return;
+        };
+        appendJsonEscaped(&line_buf, &pos, overlap_mode) catch {
+            _ = dropped_records.fetchAdd(1, .monotonic);
+            return;
+        };
+        appendFmt(&line_buf, &pos, "\"", .{}) catch {
+            _ = dropped_records.fetchAdd(1, .monotonic);
+            return;
+        };
+    }
+    appendFmt(&line_buf, &pos, "}}}}\n", .{}) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    appendLine(line_buf[0..pos]);
+}
+
+/// Snapshot of KV offload SLRU pool tiers, hit/miss counters, prefetch efficacy, and speculative waste (`mem.kv_pool`).
+pub const KvPoolTraceSnap = struct {
+    protected_pages: u64 = 0,
+    probation_pages: u64 = 0,
+    spec_quarantine_pages: u64 = 0,
+    pinned_tail_pages: u64 = 0,
+    dirty_pages: u64 = 0,
+    total_pages: u64 = 0,
+    protected_hits: u64 = 0,
+    probation_hits: u64 = 0,
+    quarantine_hits: u64 = 0,
+    pinned_hits: u64 = 0,
+    misses: u64 = 0,
+    evictions: u64 = 0,
+    scan_mode: bool = false,
+    pf_issued: u64 = 0,
+    pf_hit: u64 = 0,
+    pf_evicted_unused: u64 = 0,
+    spec_rejected_bytes: u64 = 0,
+    spec_unaccepted_write_bytes: u64 = 0,
+};
+
+/// Record a demand KV offload P0 `preadBatch` span (`ssd.kv_p0_pread`).
+pub fn recordKvP0Pread(
+    ts_ns: u64,
+    dur_ns: u64,
+    layer: i32,
+    bytes: u64,
+    pages: u64,
+    iovecs: u64,
+    gap_bytes: u64,
+    workers: u32,
+    dev: []const u8,
+) void {
+    if (!enabled()) return;
+    var line_buf: [512]u8 = undefined;
+    var pos: usize = 0;
+    appendFmt(
+        &line_buf,
+        &pos,
+        "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"ssd\",\"event\":\"ssd.kv_p0_pread\",\"tid\":\"kv-p0\",\"layer\":{d},\"bytes\":{d},\"meta\":{{\"pages\":{d},\"iovecs\":{d},\"gap_bytes\":{d},\"workers\":{d}",
+        .{ ts_ns, dur_ns, layer, bytes, pages, iovecs, gap_bytes, workers },
+    ) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    if (dev.len > 0) {
+        appendFmt(&line_buf, &pos, ",\"dev\":\"", .{}) catch {
+            _ = dropped_records.fetchAdd(1, .monotonic);
+            return;
+        };
+        appendJsonEscaped(&line_buf, &pos, dev) catch {
+            _ = dropped_records.fetchAdd(1, .monotonic);
+            return;
+        };
+        appendFmt(&line_buf, &pos, "\"", .{}) catch {
+            _ = dropped_records.fetchAdd(1, .monotonic);
+            return;
+        };
+    }
+    appendFmt(&line_buf, &pos, "}}}}\n", .{}) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    appendLine(line_buf[0..pos]);
+}
+
+/// Record a KV offload P1 background prefetch span or governor skip marker (`ssd.kv_p1_prefetch`).
+/// Allows `dur_ns == 0` when `skipped_reason.len > 0`.
+pub fn recordKvP1Prefetch(
+    ts_ns: u64,
+    dur_ns: u64,
+    layer: i32,
+    bytes: u64,
+    pages: u64,
+    dev: []const u8,
+    skipped_reason: []const u8,
+) void {
+    if (!enabled()) return;
+    if (dur_ns == 0 and skipped_reason.len == 0) return;
+    var line_buf: [512]u8 = undefined;
+    var pos: usize = 0;
+    appendFmt(
+        &line_buf,
+        &pos,
+        "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"ssd\",\"event\":\"ssd.kv_p1_prefetch\",\"tid\":\"kv-p1\",\"layer\":{d},\"bytes\":{d},\"meta\":{{\"pages\":{d}",
+        .{ ts_ns, dur_ns, layer, bytes, pages },
+    ) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    if (dev.len > 0) {
+        appendFmt(&line_buf, &pos, ",\"dev\":\"", .{}) catch {
+            _ = dropped_records.fetchAdd(1, .monotonic);
+            return;
+        };
+        appendJsonEscaped(&line_buf, &pos, dev) catch {
+            _ = dropped_records.fetchAdd(1, .monotonic);
+            return;
+        };
+        appendFmt(&line_buf, &pos, "\"", .{}) catch {
+            _ = dropped_records.fetchAdd(1, .monotonic);
+            return;
+        };
+    }
+    if (skipped_reason.len > 0) {
+        appendFmt(&line_buf, &pos, ",\"skipped_reason\":\"", .{}) catch {
+            _ = dropped_records.fetchAdd(1, .monotonic);
+            return;
+        };
+        appendJsonEscaped(&line_buf, &pos, skipped_reason) catch {
+            _ = dropped_records.fetchAdd(1, .monotonic);
+            return;
+        };
+        appendFmt(&line_buf, &pos, "\"", .{}) catch {
+            _ = dropped_records.fetchAdd(1, .monotonic);
+            return;
+        };
+    }
+    appendFmt(&line_buf, &pos, "}}}}\n", .{}) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    appendLine(line_buf[0..pos]);
+}
+
+/// Record a KV offload P2 background dirty-page flush (`ssd.kv_p2_flush`).
+pub fn recordKvP2Flush(
+    ts_ns: u64,
+    dur_ns: u64,
+    bytes: u64,
+    pages: u64,
+    dirty_pct: f64,
+    yielded_ns: u64,
+    dev: []const u8,
+) void {
+    if (!enabled()) return;
+    const safe_dirty: f64 = if (std.math.isFinite(dirty_pct)) dirty_pct else 0.0;
+    var line_buf: [512]u8 = undefined;
+    var pos: usize = 0;
+    appendFmt(
+        &line_buf,
+        &pos,
+        "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"ssd\",\"event\":\"ssd.kv_p2_flush\",\"tid\":\"kv-p2\",\"layer\":-1,\"bytes\":{d},\"meta\":{{\"pages\":{d},\"dirty_pct\":{d:.2},\"yielded_ns\":{d}",
+        .{ ts_ns, dur_ns, bytes, pages, safe_dirty, yielded_ns },
+    ) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    if (dev.len > 0) {
+        appendFmt(&line_buf, &pos, ",\"dev\":\"", .{}) catch {
+            _ = dropped_records.fetchAdd(1, .monotonic);
+            return;
+        };
+        appendJsonEscaped(&line_buf, &pos, dev) catch {
+            _ = dropped_records.fetchAdd(1, .monotonic);
+            return;
+        };
+        appendFmt(&line_buf, &pos, "\"", .{}) catch {
+            _ = dropped_records.fetchAdd(1, .monotonic);
+            return;
+        };
+    }
+    appendFmt(&line_buf, &pos, "}}}}\n", .{}) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    appendLine(line_buf[0..pos]);
+}
+
+/// Record a CPU KV-page resolve span (`cpu.kv_resolve`) with Direct-LUT / hit-miss / signal timestamp metadata.
+pub fn recordKvResolve(
+    ts_ns: u64,
+    dur_ns: u64,
+    layer: i32,
+    direct_lut: bool,
+    hits: u64,
+    misses: u64,
+    signal_ts_ns: u64,
+) void {
+    if (!enabled()) return;
+    var line_buf: [448]u8 = undefined;
+    var pos: usize = 0;
+    appendFmt(
+        &line_buf,
+        &pos,
+        "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"cpu\",\"event\":\"cpu.kv_resolve\",\"tid\":\"kv-resolve\",\"layer\":{d},\"bytes\":0,\"meta\":{{\"direct_lut\":{},\"hits\":{d},\"misses\":{d},\"signal_ts_ns\":{d}}}}}\n",
+        .{ ts_ns, dur_ns, layer, direct_lut, hits, misses, signal_ts_ns },
+    ) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    appendLine(line_buf[0..pos]);
+}
+
+/// Record a GPU KV-ready wait boundary (`gpu.kv_wait_ready`).
+/// Allows `dur_ns == 0` when `signal_ts_ns != null` so positive-slack non-stalling waits are recorded.
+pub fn recordKvWaitReady(ts_ns: u64, dur_ns: u64, layer: i32, signal_ts_ns: ?u64) void {
+    if (!enabled()) return;
+    if (dur_ns == 0 and signal_ts_ns == null) return;
     var line_buf: [320]u8 = undefined;
-    const line = if (hits != null and misses != null)
-        std.fmt.bufPrint(
-            &line_buf,
-            "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"gpu\",\"event\":\"gpu.wait_slab\",\"tid\":\"main\",\"layer\":{d},\"bytes\":{d},\"meta\":{{\"hits\":{d},\"misses\":{d}}}}}\n",
-            .{ ts_ns, dur_ns, layer, bytes, hits.?, misses.? },
-        ) catch return
-    else
-        std.fmt.bufPrint(
-            &line_buf,
-            "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"gpu\",\"event\":\"gpu.wait_slab\",\"tid\":\"main\",\"layer\":{d},\"bytes\":{d}}}\n",
-            .{ ts_ns, dur_ns, layer, bytes },
-        ) catch return;
-    appendLine(line);
+    var pos: usize = 0;
+    appendFmt(
+        &line_buf,
+        &pos,
+        "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"gpu\",\"event\":\"gpu.kv_wait_ready\",\"tid\":\"main\",\"layer\":{d},\"bytes\":0",
+        .{ ts_ns, dur_ns, layer },
+    ) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    if (signal_ts_ns) |sig| {
+        appendFmt(&line_buf, &pos, ",\"meta\":{{\"signal_ts_ns\":{d}}}", .{sig}) catch {
+            _ = dropped_records.fetchAdd(1, .monotonic);
+            return;
+        };
+    }
+    appendFmt(&line_buf, &pos, "}}\n", .{}) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    appendLine(line_buf[0..pos]);
+}
+
+/// Record a KV offload pool state snapshot (`lane: "mem"`, `event: "mem.kv_pool"`).
+pub fn recordKvPoolSnapshot(layer: i32, snap: KvPoolTraceSnap) void {
+    if (!enabled()) return;
+    const ts_ns = nowNs();
+    var line_buf: [768]u8 = undefined;
+    var pos: usize = 0;
+    appendFmt(
+        &line_buf,
+        &pos,
+        "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":0,\"lane\":\"mem\",\"event\":\"mem.kv_pool\",\"tid\":\"kv-pool\",\"layer\":{d},\"bytes\":0,\"meta\":{{\"protected_pages\":{d},\"probation_pages\":{d},\"spec_quarantine_pages\":{d},\"pinned_tail_pages\":{d},\"dirty_pages\":{d},\"total_pages\":{d},\"protected_hits\":{d},\"probation_hits\":{d},\"quarantine_hits\":{d},\"pinned_hits\":{d},\"misses\":{d},\"evictions\":{d},\"scan_mode\":{},\"pf_issued\":{d},\"pf_hit\":{d},\"pf_evicted_unused\":{d},\"spec_rejected_bytes\":{d},\"spec_unaccepted_write_bytes\":{d}}}}}\n",
+        .{
+            ts_ns,
+            layer,
+            snap.protected_pages,
+            snap.probation_pages,
+            snap.spec_quarantine_pages,
+            snap.pinned_tail_pages,
+            snap.dirty_pages,
+            snap.total_pages,
+            snap.protected_hits,
+            snap.probation_hits,
+            snap.quarantine_hits,
+            snap.pinned_hits,
+            snap.misses,
+            snap.evictions,
+            snap.scan_mode,
+            snap.pf_issued,
+            snap.pf_hit,
+            snap.pf_evicted_unused,
+            snap.spec_rejected_bytes,
+            snap.spec_unaccepted_write_bytes,
+        },
+    ) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    appendLine(line_buf[0..pos]);
 }
 
 /// Record a CPU-side boundary span (`cpu.verify_build`, `cpu.ple_sync`, `cpu.engram_wait`, etc.).
@@ -1153,4 +1621,87 @@ test "timeline_trace repeated sampler registration balances Mach send rights" {
     stopCpuSampler();
     try std.testing.expectEqual(0, Mach.mach_port_get_refs(task, port, 0, &after));
     try std.testing.expectEqual(before, after);
+}
+
+test "timeline_trace emits valid expert streaming, cache bias, dual-SSD IO, and KV offload JSONL" {
+    const t = std.testing;
+    var tmp_dir = t.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    var path_buf: [512]u8 = undefined;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir_path = try tmp_dir.dir.realPathFileAlloc(io, ".", t.allocator);
+    defer t.allocator.free(dir_path);
+    const slice = try std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "{s}/expert_kv.jsonl", .{dir_path});
+    path_buf[slice.len] = 0;
+    const full: [*:0]const u8 = path_buf[0..slice.len :0];
+
+    try openPathForTest(full);
+    defer closeForTest();
+
+    const bid = nextBatchId();
+    recordSsdPreadEx(1, 20_000_000_000, 950_000, 12, 524_288, false, 524_288, "disk3s5\"tb", bid);
+    recordBounceCopyEx(1, 20_000_950_000, 140_000, 12, 524_288, 95_000);
+    recordSlabWaitEx(12, 600_000, 524_288, 6, 2, "overlap");
+    recordExpertRoute(12, 85_000, 6, 2, 1, 0.125, 0, 2, 1, 1, 0, "overlap");
+    recordExpertRoute(13, 12_000, 8, 0, 0, std.math.nan(f64), 0, 0, 0, 0, 0, "spec_hit");
+    recordKvP0Pread(20_001_500_000, 320_000, 4, 65_536, 4, 5, 16_384, 2, "disk5s1");
+    recordKvP1Prefetch(20_002_000_000, 0, 5, 0, 0, "disk5s1", "expert_active");
+    recordKvP1Prefetch(20_002_100_000, 180_000, 5, 32_768, 2, "disk5s1", "");
+    recordKvP2Flush(20_002_500_000, 410_000, 131_072, 8, 78.25, 250_000, "disk5s1");
+    recordKvResolve(20_001_400_000, 450_000, 4, false, 12, 4, 20_001_850_000);
+    recordKvWaitReady(20_001_900_000, 0, 4, 20_001_850_000);
+    recordKvPoolSnapshot(4, .{
+        .protected_pages = 64,
+        .probation_pages = 32,
+        .spec_quarantine_pages = 4,
+        .pinned_tail_pages = 8,
+        .dirty_pages = 10,
+        .total_pages = 128,
+        .protected_hits = 500,
+        .probation_hits = 120,
+        .quarantine_hits = 6,
+        .pinned_hits = 40,
+        .misses = 35,
+        .evictions = 22,
+        .scan_mode = true,
+        .pf_issued = 18,
+        .pf_hit = 14,
+        .pf_evicted_unused = 3,
+        .spec_rejected_bytes = 32_768,
+        .spec_unaccepted_write_bytes = 16_384,
+    });
+    flush();
+
+    try t.expectEqual(@as(u64, 0), droppedCount());
+    const data = try tmp_dir.dir.readFileAlloc(io, "expert_kv.jsonl", t.allocator, .limited(64 * 1024));
+    defer t.allocator.free(data);
+
+    var lines: usize = 0;
+    var it = std.mem.tokenizeScalar(u8, data, '\n');
+    while (it.next()) |line| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, line, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try t.expectEqual(@as(i64, 1), obj.get("v").?.integer);
+        try t.expect(obj.get("lane") != null);
+        try t.expect(obj.get("event") != null);
+        lines += 1;
+    }
+    try t.expectEqual(@as(usize, 12), lines);
+    try t.expect(std.mem.indexOf(u8, data, "\"dev\":\"disk3s5\\\"tb\"") != null);
+    try t.expect(std.mem.indexOf(u8, data, "\"reshuffle_ns\":95000") != null);
+    try t.expect(std.mem.indexOf(u8, data, "\"overlap_mode\":\"overlap\"") != null);
+    try t.expect(std.mem.indexOf(u8, data, "\"event\":\"cpu.expert_route\"") != null);
+    try t.expect(std.mem.indexOf(u8, data, "\"event\":\"ssd.kv_p0_pread\"") != null);
+    try t.expect(std.mem.indexOf(u8, data, "\"gap_bytes\":16384") != null);
+    try t.expect(std.mem.indexOf(u8, data, "\"event\":\"ssd.kv_p1_prefetch\"") != null);
+    try t.expect(std.mem.indexOf(u8, data, "\"skipped_reason\":\"expert_active\"") != null);
+    try t.expect(std.mem.indexOf(u8, data, "\"event\":\"ssd.kv_p2_flush\"") != null);
+    try t.expect(std.mem.indexOf(u8, data, "\"yielded_ns\":250000") != null);
+    try t.expect(std.mem.indexOf(u8, data, "\"event\":\"cpu.kv_resolve\"") != null);
+    try t.expect(std.mem.indexOf(u8, data, "\"event\":\"gpu.kv_wait_ready\"") != null);
+    try t.expect(std.mem.indexOf(u8, data, "\"signal_ts_ns\":20001850000") != null);
+    try t.expect(std.mem.indexOf(u8, data, "\"event\":\"mem.kv_pool\"") != null);
+    try t.expect(std.mem.indexOf(u8, data, "\"spec_unaccepted_write_bytes\":16384") != null);
 }

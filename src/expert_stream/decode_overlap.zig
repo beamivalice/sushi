@@ -54,6 +54,7 @@ pub const DecodeOverlap = struct {
     n_scale_reads: usize = 0,
     total_hits: u64 = 0,
     total_misses: u64 = 0,
+    total_evictions: u64 = 0,
     total_union_members: u64 = 0,
     fill_bytes: u64 = 0,
 
@@ -105,6 +106,8 @@ pub fn DecodeOverlapFor(comptime Deps: type) type {
         /// without triggering `error.ReadsFillingSlab`. Returns `null` (leaving caches untouched) when all picks hit,
         /// all picks miss, any group overflows, `grouped_union` is absent, or the async coordinator is busy.
         pub fn beginDecodeOverlap(self: *Engine, layer_index: u16, occurrences: []const u16) !?DecodeOverlap {
+            const tl_on = timeline.enabled();
+            const tl_t0 = if (tl_on) timeline.nowNs() else 0;
             if (!canDecodeOverlap(self, layer_index)) return null;
             if (occurrences.len < 2 or occurrences.len > DecodeOverlap.max_picks) return null;
             if (self.io_pool == null or self.prefill_prep != null) return null;
@@ -217,6 +220,7 @@ pub fn DecodeOverlapFor(comptime Deps: type) type {
             for (resolutions[0..count], 0..) |resolution, g| {
                 ov.total_hits += resolution.hits;
                 ov.total_misses += resolution.misses;
+                ov.total_evictions += resolution.evictions;
                 ov.total_union_members += resolution.union_ids.len;
                 for (resolution.bindings, 0..) |binding, pos| {
                     const global = gl.groups.base[g] + binding.expert;
@@ -265,12 +269,20 @@ pub fn DecodeOverlapFor(comptime Deps: type) type {
 
             const pool = self.io_pool orelse return error.MissingFillPool;
             var plan = try io_mod.FillPlan.init(self.allocator, self.fill_scratch.spans.items, pool.opts.coalesce_max, pool.opts.workers, false);
+            plan.layer = @intCast(layer_index);
             if (!task.trySubmitIfIdle(plan)) {
                 plan.deinit();
                 ov.deinit();
                 return null;
             }
             ov.joined = false;
+            if (tl_on) {
+                const tl_end = timeline.nowNs();
+                const dur = if (tl_end > tl_t0) tl_end - tl_t0 else 0;
+                const tr = layer.route_trace.take();
+                const mean_dlogit: f64 = if (tr.flips > 0) tr.dlogit_sum / @as(f64, @floatFromInt(tr.flips)) else 0.0;
+                timeline.recordExpertRoute(@intCast(layer_index), dur, ov.total_hits, ov.total_misses, tr.flips, mean_dlogit, tr.starved, ov.total_evictions, tr.pf_hit, tr.pf_wasted, tr.pf_late, "overlap");
+            }
             return ov;
         }
 
@@ -291,7 +303,7 @@ pub fn DecodeOverlapFor(comptime Deps: type) type {
             self.fill_ns_total += res.elapsed_ns;
             layer.stats.fill_ns += res.elapsed_ns;
             layer.stats.fill_wait_ns += wait_wall;
-            timeline.recordSlabWaitHits(@intCast(ov.layer_index), wait_wall, ov.fill_bytes, ov.total_hits, ov.total_misses);
+            timeline.recordSlabWaitEx(@intCast(ov.layer_index), wait_wall, ov.fill_bytes, ov.total_hits, ov.total_misses, "overlap");
             if (res.err) |e| return e;
 
             try Deps.keepRead(self, ov.layer_index, ov.scale_reads[0..ov.n_scale_reads]);

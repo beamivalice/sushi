@@ -80,6 +80,12 @@ pub fn PrepareFor(comptime Deps: type) type {
         err: ?anyerror,
     };
 
+    const FillTraceMeta = struct {
+        hits: ?u64 = null,
+        misses: ?u64 = null,
+        overlap_mode: []const u8 = "fallback",
+    };
+
     return struct {
         fn splitViews(self: *Engine, gate_up: mlx.mlx_array, down_raw: mlx.mlx_array, slots: c_int) !FusedViews {
             const inter: c_int = @intCast(self.geometry.intermediate);
@@ -293,6 +299,7 @@ pub fn PrepareFor(comptime Deps: type) type {
             }
             const task = try ensurePrefillTask(self);
             var plan = try io_mod.FillPlan.init(self.allocator, spans, task.pool.opts.coalesce_max, task.pool.opts.workers, false);
+            plan.layer = @intCast(layer_index);
             errdefer plan.deinit();
             self.prefill_spans = spans;
             self.prefill_prep = prepared;
@@ -369,7 +376,9 @@ pub fn PrepareFor(comptime Deps: type) type {
                     if (layer_idx) |li| {
                         self.layers[li].stats.fill_ns += res.elapsed_ns;
                         self.layers[li].stats.fill_wait_ns += res.wait_wall_ns;
-                        timeline.recordSlabWait(@intCast(li), res.wait_wall_ns, bytes);
+                        const split_mode: []const u8 = if (self.prefill_prep) |*p| (if (p.workspace) "union_overflow" else "fallback") else "fallback";
+                        const split_misses: ?u64 = if (self.prefill_prep) |*p| (if (p.staged) |st| st.misses else null) else null;
+                        timeline.recordSlabWaitEx(@intCast(li), res.wait_wall_ns, bytes, null, split_misses, split_mode);
                     }
                     self.fill_bytes_total += bytes;
                     self.allocator.free(spans);
@@ -409,10 +418,11 @@ pub fn PrepareFor(comptime Deps: type) type {
             }
         }
 
-        fn runFill(self: *Engine, layer_index: u16, spans: []const io_mod.FillSpan) !void {
+        fn runFill(self: *Engine, layer_index: u16, spans: []const io_mod.FillSpan, meta: FillTraceMeta) !void {
             if (spans.len == 0) return;
             const pool = self.io_pool orelse return error.MissingFillPool;
             var plan = try io_mod.FillPlan.init(self.allocator, spans, pool.opts.coalesce_max, pool.opts.workers, false);
+            plan.layer = @intCast(layer_index);
             var plan_owned = true;
             defer if (plan_owned) plan.deinit();
             var bytes: u64 = 0;
@@ -431,7 +441,7 @@ pub fn PrepareFor(comptime Deps: type) type {
                         self.fill_ns_total += res.elapsed_ns;
                         self.layers[layer_index].stats.fill_ns += res.elapsed_ns;
                         self.layers[layer_index].stats.fill_wait_ns += res.wait_wall_ns;
-                        timeline.recordSlabWait(@intCast(layer_index), res.wait_wall_ns, bytes);
+                        timeline.recordSlabWaitEx(@intCast(layer_index), res.wait_wall_ns, bytes, meta.hits, meta.misses, meta.overlap_mode);
                         if (res.err) |e| return e;
                         self.fill_bytes_total += bytes;
                         return;
@@ -445,7 +455,7 @@ pub fn PrepareFor(comptime Deps: type) type {
             self.fill_ns_total += elapsed;
             self.layers[layer_index].stats.fill_ns += elapsed;
             self.layers[layer_index].stats.fill_wait_ns += elapsed;
-            timeline.recordSlabWait(@intCast(layer_index), elapsed, bytes);
+            timeline.recordSlabWaitEx(@intCast(layer_index), elapsed, bytes, meta.hits, meta.misses, meta.overlap_mode);
             try outcome;
             self.fill_bytes_total += bytes;
         }
@@ -453,6 +463,8 @@ pub fn PrepareFor(comptime Deps: type) type {
         /// A released layer's route: each distinct pick is read into the union workspace at its group position and the
         /// union bank serves the route.
         fn prepareBorrowed(self: *Engine, layer_index: u16, gl: *GroupedLayer, occurrences: []const u16) !Prepared {
+            const tl_on = timeline.enabled();
+            const tl_t0 = if (tl_on) timeline.nowNs() else 0;
             const layer = &self.layers[layer_index];
             const n = quant.component_count;
             if (self.grouped_union.len != n or gl.union_ragged.meta.ctx == null) return error.MissingExpertSlab;
@@ -479,10 +491,17 @@ pub fn PrepareFor(comptime Deps: type) type {
                 }
                 next[g] += 1;
             }
-            txn.markIoStarted();
-            try runFill(self, layer_index, self.fill_scratch.spans.items);
             var distinct: u64 = 0;
             for (next[0..gl.groups.count]) |count| distinct += count;
+            if (tl_on) {
+                const tl_end = timeline.nowNs();
+                const dur = if (tl_end > tl_t0) tl_end - tl_t0 else 0;
+                const tr = layer.route_trace.take();
+                const mean_dlogit: f64 = if (tr.flips > 0) tr.dlogit_sum / @as(f64, @floatFromInt(tr.flips)) else 0.0;
+                timeline.recordExpertRoute(@intCast(layer_index), dur, 0, distinct, tr.flips, mean_dlogit, tr.starved, 0, tr.pf_hit, tr.pf_wasted, tr.pf_late, "union_overflow");
+            }
+            txn.markIoStarted();
+            try runFill(self, layer_index, self.fill_scratch.spans.items, .{ .hits = 0, .misses = distinct, .overlap_mode = "union_overflow" });
 
             try txn.publishAndLease(union_set);
             const remapped = try self.allocator.alloc(u16, occurrences.len);
@@ -512,6 +531,8 @@ pub fn PrepareFor(comptime Deps: type) type {
         /// its pool sends the whole layer through the union workspace. Ids in `remapped` are global slot ids of the
         /// layer's `Ragged` bank: pool g's slots, or its union positions, follow those of group g-1.
         fn prepareGrouped(self: *Engine, layer_index: u16, gl: *GroupedLayer, occurrences: []const u16, wide: bool) !Prepared {
+            const tl_on = timeline.enabled();
+            const tl_t0 = if (tl_on) timeline.nowNs() else 0;
             const layer = &self.layers[layer_index];
             const n = quant.component_count;
             const count: usize = gl.groups.count;
@@ -555,10 +576,23 @@ pub fn PrepareFor(comptime Deps: type) type {
             }
             if ((use_union or wide) and self.geometry.union_within_cache) return error.RouteWiderThanCache;
             if (use_union and (self.grouped_union.len != n or gl.union_ragged.meta.ctx == null)) return error.MissingExpertSlab;
-            if (wide) return prepareSplit(self, &txn, layer_index, gl, occurrences, resolutions[0..count]);
-
+            var total_hits: u64 = 0;
             var misses: u64 = 0;
-            for (resolutions[0..count]) |resolution| misses += resolution.misses;
+            var total_evictions: u64 = 0;
+            for (resolutions[0..count]) |resolution| {
+                total_hits += resolution.hits;
+                misses += resolution.misses;
+                total_evictions += resolution.evictions;
+            }
+            const overlap_mode: []const u8 = if (use_union) "union_overflow" else "fallback";
+            if (tl_on) {
+                const tl_end = timeline.nowNs();
+                const dur = if (tl_end > tl_t0) tl_end - tl_t0 else 0;
+                const tr = layer.route_trace.take();
+                const mean_dlogit: f64 = if (tr.flips > 0) tr.dlogit_sum / @as(f64, @floatFromInt(tr.flips)) else 0.0;
+                timeline.recordExpertRoute(@intCast(layer_index), dur, total_hits, misses, tr.flips, mean_dlogit, tr.starved, total_evictions, tr.pf_hit, tr.pf_wasted, tr.pf_late, overlap_mode);
+            }
+            if (wide) return prepareSplit(self, &txn, layer_index, gl, occurrences, resolutions[0..count]);
 
             // Defer slab fill-locks and `fill_marks` until a miss, union spill, or active fill mark requires them,
             // so steady-state 0-miss non-speculative routes skip all `PageSlab.mu` locks and `fill_marks` traffic
@@ -602,7 +636,7 @@ pub fn PrepareFor(comptime Deps: type) type {
                 layer.stats.copy_ns += copied;
                 self.copy_ns_total += copied;
                 if (!use_union and self.fill_scratch.spans.items.len > 0) txn.markIoStarted();
-                try runFill(self, layer_index, self.fill_scratch.spans.items);
+                try runFill(self, layer_index, self.fill_scratch.spans.items, .{ .hits = total_hits, .misses = misses, .overlap_mode = overlap_mode });
                 try Deps.keepRead(self, layer_index, self.fill_scratch.scale_reads.items);
 
                 if (use_union) {
@@ -829,7 +863,7 @@ pub fn PrepareFor(comptime Deps: type) type {
         pub fn stageScales(self: *Engine, p: *Prepared) !void {
             const st = p.staged orelse return;
             if (st.done >= 1) return;
-            try runFill(self, st.layer, st.spans[0].items);
+            try runFill(self, st.layer, st.spans[0].items, .{ .misses = st.misses, .overlap_mode = if (p.workspace) "union_overflow" else "fallback" });
             try Deps.keepRead(self, st.layer, st.scale_reads.items);
             st.scale_reads.clearRetainingCapacity();
             st.done = 1;
@@ -845,7 +879,7 @@ pub fn PrepareFor(comptime Deps: type) type {
         /// Reads rate group `g`'s trellis of a staged route.
         pub fn stageGroup(self: *Engine, p: *Prepared, g: usize) !void {
             const st = p.staged orelse return;
-            if (st.spans[1 + g].items.len > 0) try runFill(self, st.layer, st.spans[1 + g].items);
+            if (st.spans[1 + g].items.len > 0) try runFill(self, st.layer, st.spans[1 + g].items, .{ .misses = st.misses, .overlap_mode = if (p.workspace) "union_overflow" else "fallback" });
             st.done = 2 + g;
             st.unmark(1 + g);
         }
@@ -922,8 +956,18 @@ pub fn PrepareFor(comptime Deps: type) type {
             defer self.route_scratch.end();
             self.fill_scratch.clear();
 
+            const tl_on = timeline.enabled();
+            const tl_t0 = if (tl_on) timeline.nowNs() else 0;
             const resolution = try layer.cache.resolveInto(&self.route_scratch, eff_occurrences, true);
             const use_union = resolution.workspace;
+            const slab_mode: []const u8 = if (use_union) "union_overflow" else "fallback";
+            if (tl_on) {
+                const tl_end = timeline.nowNs();
+                const dur = if (tl_end > tl_t0) tl_end - tl_t0 else 0;
+                const tr = layer.route_trace.take();
+                const mean_dlogit: f64 = if (tr.flips > 0) tr.dlogit_sum / @as(f64, @floatFromInt(tr.flips)) else 0.0;
+                timeline.recordExpertRoute(@intCast(layer_index), dur, resolution.hits, resolution.misses, tr.flips, mean_dlogit, tr.starved, resolution.evictions, tr.pf_hit, tr.pf_wasted, tr.pf_late, slab_mode);
+            }
             // A store with no union workspace serves routes of at most its cache's slots (`Geometry.union_within_cache`).
             if (use_union and self.geometry.union_within_cache) return error.RouteWiderThanCache;
             if (use_union and self.union_slabs.len != n) return error.MissingExpertSlab;
@@ -959,7 +1003,7 @@ pub fn PrepareFor(comptime Deps: type) type {
                 }
             }
             if (!use_union and self.fill_scratch.spans.items.len > 0) txn.markIoStarted();
-            try runFill(self, layer_index, self.fill_scratch.spans.items);
+            try runFill(self, layer_index, self.fill_scratch.spans.items, .{ .hits = resolution.hits, .misses = misses, .overlap_mode = slab_mode });
 
             if (use_union) {
                 for (resolution.bindings, 0..) |binding, position| {
