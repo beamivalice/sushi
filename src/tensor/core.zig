@@ -28,6 +28,7 @@ const arena_mod = @import("arena.zig");
 
 const gpa = storage.gpa;
 
+pub const enable_mlx = storage.enable_mlx;
 pub const max_dims = storage.max_dims;
 pub const Dtype = storage.Dtype;
 pub const Error = storage.Error;
@@ -839,6 +840,7 @@ fn takeBack() void {
 
 /// `t` as an MLX array over the same bytes, for an op on MLX's queue: ours is waited on first.
 pub fn lend(t: *Tensor) Error!mlx.mlx_array {
+    if (comptime !enable_mlx) return error.MlxAtRest;
     if (t.twin.ctx != null) return t.twin;
     // A lent store dies on MLX's thread, at a time no recording can order.
     if (plan.session.mode != .off) return refusing("a tensor lent to MLX inside a recording", error.TensorUnsupported);
@@ -1576,7 +1578,9 @@ pub fn release(t: *Tensor) void {
         double_releases += 1;
         return mlx.latchError("[engine] release: a tensor released twice");
     }
-    if (t.twin.ctx != null) _ = mlx.mlx_array_free(t.twin);
+    if (comptime enable_mlx) {
+        if (t.twin.ctx != null) _ = mlx.mlx_array_free(t.twin);
+    }
     if (t.pending) |p| freePending(p);
     dropStore(t.store);
     state.?.boxes.unbox(t);
@@ -1584,6 +1588,7 @@ pub fn release(t: *Tensor) void {
 
 /// A tensor over the memory of an MLX array, evaluated here if it was not; no copy.
 pub fn import(a: mlx.mlx_array) Error!*Tensor {
+    if (comptime !enable_mlx) return error.MlxAtRest;
     // At rest MLX is asked nothing: an array of its own that reaches an op of ours is a model on MLX's work outside
     // its turn, refused by name.
     if (mlx.engine.mlx_at_rest.on.load(.monotonic)) return error.MlxAtRest;
@@ -1615,9 +1620,11 @@ pub fn ready(a: mlx.mlx_array) Error!*Tensor {
 
 /// `t` now owns `from`'s bytes and layout; `from` is gone.
 pub fn adopt(t: *Tensor, from: *Tensor) void {
-    if (t.twin.ctx != null) {
-        _ = mlx.mlx_array_free(t.twin);
-        t.twin = .{};
+    if (comptime enable_mlx) {
+        if (t.twin.ctx != null) {
+            _ = mlx.mlx_array_free(t.twin);
+            t.twin = .{};
+        }
     }
     dropStore(t.store);
     t.store = from.store;
