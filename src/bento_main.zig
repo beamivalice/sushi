@@ -31,7 +31,9 @@ fn printVersion(io: std.Io) void {
 }
 
 pub fn main(init: std.process.Init) void {
+    defer host.timeline.flush();
     runCli(init) catch |err| {
+        host.timeline.flush();
         host.log.err("{s}\n", .{host.cli_error.describe(err)});
         std.process.exit(1);
     };

@@ -1705,3 +1705,225 @@ test "timeline_trace emits valid expert streaming, cache bias, dual-SSD IO, and 
     try t.expect(std.mem.indexOf(u8, data, "\"event\":\"mem.kv_pool\"") != null);
     try t.expect(std.mem.indexOf(u8, data, "\"spec_unaccepted_write_bytes\":16384") != null);
 }
+
+// --- Bento encoder timeline hooks ---
+
+/// Record a `bento` encoder stage lap (`lane: "cpu"`, `event: "bento.stage"`).
+pub fn recordBentoStage(stage: []const u8, layer: i32, ts_ns: u64, dur_ns: u64, gpu_blocked_ns: u64, bytes: u64) void {
+    if (!enabled()) return;
+    var line_buf: [384]u8 = undefined;
+    var pos: usize = 0;
+    appendFmt(
+        &line_buf,
+        &pos,
+        "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"cpu\",\"event\":\"bento.stage\",\"tid\":\"bento\",\"layer\":{d},\"bytes\":{d},\"meta\":{{\"stage\":\"",
+        .{ ts_ns, dur_ns, layer, bytes },
+    ) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    appendJsonEscaped(&line_buf, &pos, stage) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    appendFmt(&line_buf, &pos, "\",\"gpu_blocked_ns\":{d}}}}}\n", .{gpu_blocked_ns}) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    appendLine(line_buf[0..pos]);
+}
+
+/// Record a `bento` per-layer summary span (`lane: "cpu"`, `event: "bento.layer"`).
+pub fn recordBentoLayer(
+    layer: i32,
+    ts_ns: u64,
+    dur_ns: u64,
+    factor_gate_up_ns: u64,
+    factor_down_ns: u64,
+    factor_retries: u64,
+    factor_fallbacks: u64,
+    advance_ns: u64,
+    gpu_peak_bytes: u64,
+) void {
+    if (!enabled()) return;
+    var line_buf: [512]u8 = undefined;
+    const line = std.fmt.bufPrint(
+        &line_buf,
+        "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"cpu\",\"event\":\"bento.layer\",\"tid\":\"bento\",\"layer\":{d},\"bytes\":{d},\"meta\":{{\"factor_gate_up_ns\":{d},\"factor_down_ns\":{d},\"factor_retries\":{d},\"factor_fallbacks\":{d},\"advance_ns\":{d},\"gpu_peak_bytes\":{d}}}}}\n",
+        .{ ts_ns, dur_ns, layer, gpu_peak_bytes, factor_gate_up_ns, factor_down_ns, factor_retries, factor_fallbacks, advance_ns, gpu_peak_bytes },
+    ) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    appendLine(line);
+}
+
+/// Record a `bento` GPU trellis search batch execution (`lane: "gpu"`, `event: "bento.search"`).
+pub fn recordBentoSearch(
+    layer: i32,
+    ts_ns: u64,
+    dur_ns: u64,
+    kernel: []const u8,
+    codebook: []const u8,
+    rate_k: f64,
+    window: u32,
+    tensors: u64,
+    tiles: u64,
+    pin_pass: u32,
+) void {
+    if (!enabled()) return;
+    const safe_k: f64 = if (std.math.isFinite(rate_k)) rate_k else 0.0;
+    var line_buf: [512]u8 = undefined;
+    var pos: usize = 0;
+    appendFmt(
+        &line_buf,
+        &pos,
+        "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"gpu\",\"event\":\"bento.search\",\"tid\":\"gpu0\",\"layer\":{d},\"bytes\":0,\"meta\":{{\"kernel\":\"",
+        .{ ts_ns, dur_ns, layer },
+    ) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    appendJsonEscaped(&line_buf, &pos, kernel) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    appendFmt(&line_buf, &pos, "\",\"codebook\":\"", .{}) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    appendJsonEscaped(&line_buf, &pos, codebook) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    appendFmt(
+        &line_buf,
+        &pos,
+        "\",\"rate_k\":{d},\"window\":{d},\"tensors\":{d},\"tiles\":{d},\"pin_pass\":{d}}}}}\n",
+        .{ safe_k, window, tensors, tiles, pin_pass },
+    ) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    appendLine(line_buf[0..pos]);
+}
+
+/// Record a `bento` Metal buffer-pool snapshot (`lane: "mem"`, `event: "mem.bento_pool"`).
+pub fn recordBentoPool(ts_ns: u64, layer: i32, live_bytes: u64, peak_bytes: u64, cached_bytes: u64, quarantined_count: u64) void {
+    if (!enabled()) return;
+    var line_buf: [384]u8 = undefined;
+    const line = std.fmt.bufPrint(
+        &line_buf,
+        "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":0,\"lane\":\"mem\",\"event\":\"mem.bento_pool\",\"tid\":\"mem\",\"layer\":{d},\"bytes\":{d},\"meta\":{{\"live_bytes\":{d},\"peak_bytes\":{d},\"cached_bytes\":{d},\"quarantined_count\":{d}}}}}\n",
+        .{ ts_ns, layer, live_bytes, live_bytes, peak_bytes, cached_bytes, quarantined_count },
+    ) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    appendLine(line);
+}
+
+/// Record a `bento` calibration capture-advance span (`lane: "cpu"`, `event: "bento.capture_advance"`).
+pub fn recordBentoCaptureAdvance(layer: i32, ts_ns: u64, dur_ns: u64, bytes: u64) void {
+    if (!enabled()) return;
+    var line_buf: [320]u8 = undefined;
+    const line = std.fmt.bufPrint(
+        &line_buf,
+        "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"cpu\",\"event\":\"bento.capture_advance\",\"tid\":\"bento\",\"layer\":{d},\"bytes\":{d}}}\n",
+        .{ ts_ns, dur_ns, layer, bytes },
+    ) catch {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        return;
+    };
+    appendLine(line);
+}
+
+test "timeline_trace bento encoder hooks emit valid sushi.timeline.v1 JSONL and no-op when disabled" {
+    const t = std.testing;
+    var tmp_dir = t.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    var path_buf: [512]u8 = undefined;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir_path = try tmp_dir.dir.realPathFileAlloc(io, ".", t.allocator);
+    defer t.allocator.free(dir_path);
+    const slice = try std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "{s}/bento.jsonl", .{dir_path});
+    path_buf[slice.len] = 0;
+    const full: [*:0]const u8 = path_buf[0..slice.len :0];
+
+    // Disabled path must be a strict no-op.
+    closeForTest();
+    try t.expect(!enabled());
+    recordBentoStage("search", 0, 100, 50, 10, 0);
+    recordBentoLayer(0, 100, 500, 10, 20, 1, 0, 30, 4096);
+    recordBentoSearch(0, 110, 40, "pair1_fpwava", "pair1", 2.5, 15, 16, 2048, 64);
+    recordBentoPool(150, 0, 1024, 2048, 512, 0);
+    recordBentoCaptureAdvance(0, 200, 80, 65536);
+
+    try openPathForTest(full);
+    defer closeForTest();
+
+    recordBentoStage("search", 3, 1_000_000, 250_000, 200_000, 128);
+    recordBentoLayer(3, 1_000_000, 5_000_000, 800_000, 600_000, 2, 1, 400_000, 1_048_576);
+    recordBentoSearch(3, 1_100_000, 180_000, "pair1_sphere_wava", "pair1", 2.625, 15, 16, 1024, 64);
+    recordBentoSearch(3, 1_300_000, 90_000, "spec1_pull_wava", "spec1", std.math.nan(f64), 15, 8, 512, 128);
+    recordBentoPool(1_500_000, 3, 262_144, 1_048_576, 524_288, 2);
+    recordBentoCaptureAdvance(3, 1_600_000, 350_000, 131_072);
+    flush();
+
+    try t.expectEqual(@as(u64, 0), droppedCount());
+    const data = try tmp_dir.dir.readFileAlloc(io, "bento.jsonl", t.allocator, .limited(64 * 1024));
+    defer t.allocator.free(data);
+
+    var lines: usize = 0;
+    var it = std.mem.tokenizeScalar(u8, data, '\n');
+    while (it.next()) |line| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, line, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try t.expectEqual(@as(i64, 1), obj.get("v").?.integer);
+        try t.expectEqual(@as(i64, 3), obj.get("layer").?.integer);
+        const ev = obj.get("event").?.string;
+        if (std.mem.eql(u8, ev, "bento.stage")) {
+            try t.expectEqualStrings("cpu", obj.get("lane").?.string);
+            try t.expectEqualStrings("bento", obj.get("tid").?.string);
+            try t.expectEqual(@as(i64, 128), obj.get("bytes").?.integer);
+            const meta = obj.get("meta").?.object;
+            try t.expectEqualStrings("search", meta.get("stage").?.string);
+            try t.expectEqual(@as(i64, 200_000), meta.get("gpu_blocked_ns").?.integer);
+        } else if (std.mem.eql(u8, ev, "bento.layer")) {
+            try t.expectEqualStrings("cpu", obj.get("lane").?.string);
+            try t.expectEqualStrings("bento", obj.get("tid").?.string);
+            const meta = obj.get("meta").?.object;
+            try t.expectEqual(@as(i64, 800_000), meta.get("factor_gate_up_ns").?.integer);
+            try t.expectEqual(@as(i64, 600_000), meta.get("factor_down_ns").?.integer);
+            try t.expectEqual(@as(i64, 2), meta.get("factor_retries").?.integer);
+            try t.expectEqual(@as(i64, 1), meta.get("factor_fallbacks").?.integer);
+            try t.expectEqual(@as(i64, 400_000), meta.get("advance_ns").?.integer);
+            try t.expectEqual(@as(i64, 1_048_576), meta.get("gpu_peak_bytes").?.integer);
+        } else if (std.mem.eql(u8, ev, "bento.search")) {
+            try t.expectEqualStrings("gpu", obj.get("lane").?.string);
+            try t.expectEqualStrings("gpu0", obj.get("tid").?.string);
+            const meta = obj.get("meta").?.object;
+            try t.expect(meta.get("kernel") != null);
+            try t.expect(meta.get("codebook") != null);
+            try t.expectEqual(@as(i64, 15), meta.get("window").?.integer);
+        } else if (std.mem.eql(u8, ev, "mem.bento_pool")) {
+            try t.expectEqualStrings("mem", obj.get("lane").?.string);
+            try t.expectEqualStrings("mem", obj.get("tid").?.string);
+            const meta = obj.get("meta").?.object;
+            try t.expectEqual(@as(i64, 262_144), meta.get("live_bytes").?.integer);
+            try t.expectEqual(@as(i64, 1_048_576), meta.get("peak_bytes").?.integer);
+            try t.expectEqual(@as(i64, 524_288), meta.get("cached_bytes").?.integer);
+            try t.expectEqual(@as(i64, 2), meta.get("quarantined_count").?.integer);
+        } else if (std.mem.eql(u8, ev, "bento.capture_advance")) {
+            try t.expectEqualStrings("cpu", obj.get("lane").?.string);
+            try t.expectEqualStrings("bento", obj.get("tid").?.string);
+            try t.expectEqual(@as(i64, 131_072), obj.get("bytes").?.integer);
+        } else {
+            return error.UnexpectedEvent;
+        }
+        lines += 1;
+    }
+    try t.expectEqual(@as(usize, 6), lines);
+}

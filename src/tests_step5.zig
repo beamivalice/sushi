@@ -3,6 +3,7 @@
 
 // src/exl3 and src/encoder reach these through `mlx_host`.
 pub const mlx = @import("mlx.zig");
+pub const timeline = @import("timeline_trace.zig");
 pub const log = @import("log.zig");
 pub const io_util = @import("io_util.zig");
 pub const has_step5 = true;

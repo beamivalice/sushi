@@ -1,4 +1,5 @@
 const std = @import("std");
+const timeline = @import("mlx_host").timeline;
 const metal_ctx = @import("metal_ctx.zig");
 const metal = metal_ctx.metal;
 const format = @import("sushi_exl3").format;
@@ -1416,6 +1417,57 @@ pub fn encodeTiles(
     try search.collect(null, packed_out, recon);
 }
 
+const SearchTrace = struct {
+    enabled: bool = false,
+    start_ns: u64 = 0,
+    kernel: []const u8 = "",
+    fb_kernel: []const u8 = "",
+    dec: format.Decode = .{ .codebook = .spec1 },
+    pin_pass: u32 = 0,
+    tensors: u64 = 1,
+    tiles: u64 = 0,
+
+    fn emit(self: SearchTrace, rate: format.Rate, span: [2]u64, kernel_override: ?[]const u8, tiles_override: ?u64) void {
+        if (!self.enabled) return;
+        emitBentoSearch(rate, self.dec, kernel_override orelse self.kernel, span, self.tensors, tiles_override orelse self.tiles, self.pin_pass);
+    }
+};
+
+fn emitBentoSearch(rate: format.Rate, dec: format.Decode, kernel: []const u8, span: [2]u64, tensors: u64, tiles: u64, pin_pass: u32) void {
+    timeline.recordBentoSearch(
+        stages_mod.current_layer,
+        span[0],
+        span[1],
+        kernel,
+        @tagName(dec.codebook),
+        @as(f64, @floatFromInt(rate.n)) / 16.0,
+        dec.window.bits(),
+        tensors,
+        tiles,
+        pin_pass,
+    );
+}
+
+fn waitCommittedSpan(c: metal.Committed, trace_on: bool, fallback_start_ns: u64) metal.Error![2]u64 {
+    if (!trace_on) {
+        try c.wait();
+        return .{ 0, 0 };
+    }
+    defer c.release();
+    c.waitDone();
+    if (c.failed()) return error.MetalCommand;
+    if (c.hasTiming()) {
+        const span = c.gpuSpan();
+        if (std.math.isFinite(span[0]) and std.math.isFinite(span[1]) and span[0] > 0 and span[1] > span[0] and span[1] < 1e10) {
+            const ts_ns: u64 = @intFromFloat(span[0] * 1e9);
+            const dur_ns: u64 = @intFromFloat((span[1] - span[0]) * 1e9);
+            return .{ ts_ns, dur_ns };
+        }
+    }
+    const end_ns = timeline.nowNs();
+    return .{ fallback_start_ns, end_ns -| fallback_start_ns };
+}
+
 /// One `encodeTiles` call split in two: `submit` queues every launch on the GPU and returns, so the
 /// caller can work on the host until `collect` waits for the codes.
 pub const Search = struct {
@@ -1433,6 +1485,7 @@ pub const Search = struct {
     q_ptr: [*]const f32,
     idx_ptr: [*]const u16,
     committed: ?metal.Committed = null,
+    trace: SearchTrace = .{},
     // Optional split-fallback state for FP-WAVA (dispatched in waitEval only when fail_meta[0] > 0).
     owns_fail_meta: bool = false,
     fail_meta_entry: metal_ctx.PoolEntry = undefined,
@@ -1458,7 +1511,7 @@ pub const Search = struct {
 
     /// Asks for `max_threads` per threadgroup, clamping directly against `pipeline.max_threads`.
     pub fn submitCapped(allocator: std.mem.Allocator, pool: ?*Pool, rate: format.Rate, dec: format.Decode, tiles: []const f32, want_recon: bool, pin_pass: u32, max_threads: u32) Error!Search {
-        return submitRaw(allocator, pool, rate, dec, tiles, true, want_recon, false, pin_pass, max_threads, null);
+        return submitRawTensors(allocator, pool, rate, dec, tiles, true, want_recon, false, pin_pass, max_threads, null, 1);
     }
 
     fn submitRaw(
@@ -1474,9 +1527,26 @@ pub const Search = struct {
         max_threads: u32,
         ring_slot: ?*RingSlot,
     ) Error!Search {
+        return submitRawTensors(allocator, pool, rate, dec, tiles, want_idx, want_recon, pre_permuted, pin_pass, max_threads, ring_slot, 1);
+    }
+
+    fn submitRawTensors(
+        allocator: std.mem.Allocator,
+        pool: ?*Pool,
+        rate: format.Rate,
+        dec: format.Decode,
+        tiles: []const f32,
+        want_idx: bool,
+        want_recon: bool,
+        pre_permuted: bool,
+        pin_pass: u32,
+        max_threads: u32,
+        ring_slot: ?*RingSlot,
+        tensors: u64,
+    ) Error!Search {
         _ = want_idx;
         _ = want_recon;
-        if (dec.codebook == .pair1) return submitPair(allocator, pool, rate, dec, tiles, pre_permuted, pin_pass, max_threads, ring_slot);
+        if (dec.codebook == .pair1) return submitPair(allocator, pool, rate, dec, tiles, pre_permuted, pin_pass, max_threads, ring_slot, tensors);
         var cap = @min(max_threads, device_threads);
         if (!encode.validPinPass(pin_pass)) return error.PinPassUnsupported;
         if (tiles.len == 0) return error.EmptyTensor;
@@ -1486,9 +1556,9 @@ pub const Search = struct {
             const wava_warm = activeSpec1Wava(rate, dec, pin_pass);
             if (wava_warm > 0) {
                 if (spec1UsePull(rate, dec) and cap >= spec1_kernel.pullThreads(rate, dec.window)) {
-                    return submitSpec1Pull(allocator, pool, rate, dec, tiles, pre_permuted, wava_warm, cap, ring_slot);
+                    return submitSpec1Pull(allocator, pool, rate, dec, tiles, pre_permuted, wava_warm, cap, ring_slot, pin_pass, tensors);
                 }
-                return submitSpec1Wava(allocator, pool, rate, dec, tiles, pre_permuted, wava_warm, cap, ring_slot);
+                return submitSpec1Wava(allocator, pool, rate, dec, tiles, pre_permuted, wava_warm, cap, ring_slot, pin_pass, tensors);
             }
         }
         var plan = try buildPlan(rate, dec, cap);
@@ -1514,7 +1584,7 @@ pub const Search = struct {
         const edges_bytes: usize = launch_cap * 256 * @as(usize, plan.row_bytes);
         const costs_bytes: usize = if (plan.global_costs) launch_cap * 2 * @as(usize, plan.edges_max) * @sizeOf(u16) else 16;
 
-        return dispatchPrepared(ctx, pool, rate, pipe, dq_buf, tiles, n_tiles, n_tiles, max_batch, 1, plan.threads, tile_len, in_bytes, q_bytes, idx_bytes, edges_bytes, costs_bytes, pre_permuted, false, ring_slot);
+        return dispatchPrepared(ctx, pool, rate, dec, "exl3_search", pin_pass, tensors, pipe, dq_buf, tiles, n_tiles, n_tiles, max_batch, 1, plan.threads, tile_len, in_bytes, q_bytes, idx_bytes, edges_bytes, costs_bytes, pre_permuted, false, ring_slot);
     }
 
     fn submitPair(
@@ -1527,6 +1597,7 @@ pub const Search = struct {
         pin_pass: u32,
         cap: u32,
         ring_slot: ?*RingSlot,
+        tensors: u64,
     ) Error!Search {
         if (!encode.pairSearchable(dec, rate)) return error.CodebookUnsupported;
         if (!encode.validPinPass(pin_pass)) return error.PinPassUnsupported;
@@ -1538,7 +1609,7 @@ pub const Search = struct {
         if (beam > 0 and pair_kernel.anyBeamEligible(rate.n, beam)) {
             const need_threads = if (pair_kernel.warpBeamEligible(rate.n, beam)) pair_kernel.warp_beam_threads else pair_kernel.beam_threads;
             if (need_threads <= cap) {
-                return submitPairBeam(allocator, ctx, pool, rate, tiles, pre_permuted, beam, ring_slot);
+                return submitPairBeam(allocator, ctx, pool, rate, dec, tiles, pre_permuted, beam, ring_slot, pin_pass, tensors);
             }
         }
         var plan = pairPlan(rate.n);
@@ -1549,9 +1620,9 @@ pub const Search = struct {
         const wava_warm = activePairWava(rate.n, pin_pass);
         if (wava_warm > 0) {
             if (pair_plan_override == null and cap >= pair_kernel.sphere_threads and pairUseSphere(rate.n)) {
-                return submitPairSphere(allocator, ctx, pool, rate, tiles, pre_permuted, plan, wava_warm, ring_slot);
+                return submitPairSphere(allocator, ctx, pool, rate, dec, tiles, pre_permuted, plan, wava_warm, ring_slot, pin_pass, tensors);
             }
-            return submitPairWava(allocator, ctx, pool, rate, tiles, pre_permuted, plan, wava_warm, ring_slot);
+            return submitPairWava(allocator, ctx, pool, rate, dec, tiles, pre_permuted, plan, wava_warm, ring_slot, pin_pass, tensors);
         }
 
         var pipe = try getPairKernel(allocator, ctx, rate.n, plan, pin_pass / 2);
@@ -1577,7 +1648,7 @@ pub const Search = struct {
         const edges_bytes: usize = launch_rows * pair_search.pairs * @as(usize, shape.sm) * 2;
         const costs_bytes: usize = if (shape.pins_device) launch_rows * @sizeOf(u32) else 16;
 
-        return dispatchPrepared(ctx, pool, rate, pipe, dq_buf, tiles, n_tiles, total_rows, max_batch, group, plan.threads, pair_search.pairs, in_bytes, q_bytes, idx_bytes, edges_bytes, costs_bytes, pre_permuted, true, ring_slot);
+        return dispatchPrepared(ctx, pool, rate, dec, "pair1_search", pin_pass, tensors, pipe, dq_buf, tiles, n_tiles, total_rows, max_batch, group, plan.threads, pair_search.pairs, in_bytes, q_bytes, idx_bytes, edges_bytes, costs_bytes, pre_permuted, true, ring_slot);
     }
 
     fn submitPairSphere(
@@ -1585,11 +1656,14 @@ pub const Search = struct {
         ctx: *metal_ctx.Ctx,
         pool: ?*Pool,
         rate: format.Rate,
+        dec: format.Decode,
         tiles: []const f32,
         pre_permuted: bool,
         dense_plan_in: pair_kernel.Plan,
         warm_steps: u32,
         ring_slot: ?*RingSlot,
+        pin_pass: u32,
+        tensors: u64,
     ) Error!Search {
         const pipe = try getPairSphereWavaKernel(allocator, ctx, rate.n, warm_steps);
         if (pair_kernel.sphere_threads > pipe.max_threads) return error.GeometryUnsupported;
@@ -1709,6 +1783,9 @@ pub const Search = struct {
         var committed: ?metal.Committed = null;
         var last_start: usize = 0;
         var last_rows: usize = 0;
+        var last_count: usize = 0;
+        const trace_on = timeline.enabled();
+        var last_start_ns: u64 = 0;
 
         var start: usize = 0;
         while (start < n_tiles) {
@@ -1717,6 +1794,7 @@ pub const Search = struct {
             const is_last = (start + count >= n_tiles);
             fail_meta_u32[0] = 0;
 
+            const chunk_start_ns: u64 = if (trace_on) timeline.nowNs() else 0;
             const pass = ctx.begin();
             pass.pipeline(pipe);
             pass.buffer(in_buf, start * tile_len * @sizeOf(f32), 0);
@@ -1727,13 +1805,15 @@ pub const Search = struct {
             pass.buffer(tables.radial_bounds, 0, 5);
             pass.buffer(fail_meta_buf, 0, 6);
             pass.dispatchGroups(.{ .x = rows / group }, .{ .x = pair_kernel.sphere_threads });
-            const c = pass.commit();
+            const c = pass.commitWithTiming(trace_on);
             if (!is_last) {
-                try c.wait();
+                const span = try waitCommittedSpan(c, trace_on, chunk_start_ns);
+                if (trace_on) emitBentoSearch(rate, dec, "pair1_sphere_wava", span, tensors, count, pin_pass);
                 const nfail = @min(@as(usize, fail_meta_u32[0]), rows);
                 if (nfail > 0) {
                     const fb_edges = try ctx.acquirePooled(nfail * pair_kernel.fp_wava_rows * @as(usize, sm) * 2);
                     defer ctx.releasePooled(fb_edges);
+                    const fb_start_ns: u64 = if (trace_on) timeline.nowNs() else 0;
                     const fb_pass = ctx.begin();
                     fb_pass.pipeline(fb_pipe);
                     fb_pass.buffer(in_buf, start * tile_len * @sizeOf(f32), 0);
@@ -1744,12 +1824,15 @@ pub const Search = struct {
                     fb_pass.buffer(dummy, 0, 5);
                     fb_pass.buffer(fail_meta_buf, 0, 6);
                     fb_pass.dispatchGroups(.{ .x = nfail }, .{ .x = fb_plan.threads });
-                    try fb_pass.commit().wait();
+                    const fb_span = try waitCommittedSpan(fb_pass.commitWithTiming(trace_on), trace_on, fb_start_ns);
+                    if (trace_on) emitBentoSearch(rate, dec, "pair1_fb128", fb_span, tensors, nfail, pin_pass);
                 }
             } else {
                 committed = c;
                 last_start = start;
                 last_rows = rows;
+                last_count = count;
+                last_start_ns = chunk_start_ns;
             }
             start += count;
         }
@@ -1770,6 +1853,16 @@ pub const Search = struct {
             .q_ptr = q_f32.ptr,
             .idx_ptr = idx_u16.ptr,
             .committed = committed,
+            .trace = if (trace_on) .{
+                .enabled = true,
+                .start_ns = last_start_ns,
+                .kernel = "pair1_sphere_wava",
+                .fb_kernel = "pair1_fb128",
+                .dec = dec,
+                .pin_pass = pin_pass,
+                .tensors = tensors,
+                .tiles = last_count,
+            } else .{},
             .owns_fail_meta = owns_fail_meta,
             .fail_meta_entry = fail_meta_entry orelse undefined,
             .fail_meta_buf = fail_meta_buf,
@@ -1800,13 +1893,15 @@ pub const Search = struct {
         warm_steps: u32,
         cap_in: u32,
         ring_slot: ?*RingSlot,
+        pin_pass: u32,
+        tensors: u64,
     ) Error!Search {
         const hm = (encode.Code.of(dec, rate) orelse return error.CodebookUnsupported).hash_mask;
         const ctx = try metal_ctx.default();
         const pull_threads = spec1_kernel.pullThreads(rate, dec.window);
         const pipe = try getSpec1PullWavaKernel(allocator, ctx, rate, dec.window, hm, warm_steps);
         if (pull_threads > pipe.max_threads) {
-            return submitSpec1Wava(allocator, pool, rate, dec, tiles, pre_permuted, warm_steps, cap_in, ring_slot);
+            return submitSpec1Wava(allocator, pool, rate, dec, tiles, pre_permuted, warm_steps, cap_in, ring_slot, pin_pass, tensors);
         }
         var fb_plan = spec1_kernel.fallbackPlan(spec1_kernel.planFor(rate, dec.window, cap_in));
         var fb_pipe = try getSpec1FallbackKernel(allocator, ctx, rate, dec.window, hm, fb_plan);
@@ -1926,6 +2021,9 @@ pub const Search = struct {
         var committed: ?metal.Committed = null;
         var last_start: usize = 0;
         var last_rows: usize = 0;
+        var last_count: usize = 0;
+        const trace_on = timeline.enabled();
+        var last_start_ns: u64 = 0;
 
         var start: usize = 0;
         while (start < n_tiles) {
@@ -1934,6 +2032,7 @@ pub const Search = struct {
             const is_last = (start + count >= n_tiles);
             fail_meta_u32[0] = 0;
 
+            const chunk_start_ns: u64 = if (trace_on) timeline.nowNs() else 0;
             const pass = ctx.begin();
             pass.pipeline(pipe);
             pass.buffer(in_buf, start * tile_len * @sizeOf(f32), 0);
@@ -1944,11 +2043,13 @@ pub const Search = struct {
             pass.buffer(pull_bufs.bin_meta, 0, 5);
             pass.buffer(fail_meta_buf, 0, 6);
             pass.dispatchGroups(.{ .x = rows / group }, .{ .x = pull_threads });
-            const c = pass.commit();
+            const c = pass.commitWithTiming(trace_on);
             if (!is_last) {
-                try c.wait();
+                const span = try waitCommittedSpan(c, trace_on, chunk_start_ns);
+                if (trace_on) emitBentoSearch(rate, dec, "spec1_pull_wava", span, tensors, count, pin_pass);
                 const nfail = @min(@as(usize, fail_meta_u32[0]), rows);
                 if (nfail > 0) {
+                    const fb_start_ns: u64 = if (trace_on) timeline.nowNs() else 0;
                     const fb_pass = ctx.begin();
                     fb_pass.pipeline(fb_pipe);
                     fb_pass.buffer(in_buf, start * tile_len * @sizeOf(f32), 0);
@@ -1959,12 +2060,15 @@ pub const Search = struct {
                     fb_pass.buffer(dummy, 0, 5);
                     fb_pass.buffer(fail_meta_buf, 0, 6);
                     fb_pass.dispatchGroups(.{ .x = nfail }, .{ .x = fb_plan.threads });
-                    try fb_pass.commit().wait();
+                    const fb_span = try waitCommittedSpan(fb_pass.commitWithTiming(trace_on), trace_on, fb_start_ns);
+                    if (trace_on) emitBentoSearch(rate, dec, "spec1_fb", fb_span, tensors, nfail, pin_pass);
                 }
             } else {
                 committed = c;
                 last_start = start;
                 last_rows = rows;
+                last_count = count;
+                last_start_ns = chunk_start_ns;
             }
             start += count;
         }
@@ -1985,6 +2089,16 @@ pub const Search = struct {
             .q_ptr = q_f32.ptr,
             .idx_ptr = idx_u16.ptr,
             .committed = committed,
+            .trace = if (trace_on) .{
+                .enabled = true,
+                .start_ns = last_start_ns,
+                .kernel = "spec1_pull_wava",
+                .fb_kernel = "spec1_fb",
+                .dec = dec,
+                .pin_pass = pin_pass,
+                .tensors = tensors,
+                .tiles = last_count,
+            } else .{},
             .owns_fail_meta = owns_fail_meta,
             .fail_meta_entry = fail_meta_entry orelse undefined,
             .fail_meta_buf = fail_meta_buf,
@@ -2015,6 +2129,8 @@ pub const Search = struct {
         warm_steps: u32,
         cap_in: u32,
         ring_slot: ?*RingSlot,
+        pin_pass: u32,
+        tensors: u64,
     ) Error!Search {
         const hm = (encode.Code.of(dec, rate) orelse return error.CodebookUnsupported).hash_mask;
         const ctx = try metal_ctx.default();
@@ -2141,6 +2257,9 @@ pub const Search = struct {
         var committed: ?metal.Committed = null;
         var last_start: usize = 0;
         var last_rows: usize = 0;
+        var last_count: usize = 0;
+        const trace_on = timeline.enabled();
+        var last_start_ns: u64 = 0;
 
         var start: usize = 0;
         while (start < n_tiles) {
@@ -2149,6 +2268,7 @@ pub const Search = struct {
             const is_last = (start + count >= n_tiles);
             fail_meta_u32[0] = 0;
 
+            const chunk_start_ns: u64 = if (trace_on) timeline.nowNs() else 0;
             const pass = ctx.begin();
             pass.pipeline(pipe);
             pass.buffer(in_buf, start * tile_len * @sizeOf(f32), 0);
@@ -2159,11 +2279,13 @@ pub const Search = struct {
             pass.buffer(costs_buf, 0, 5);
             pass.buffer(fail_meta_buf, 0, 6);
             pass.dispatchGroups(.{ .x = rows / group }, .{ .x = plan.threads });
-            const c = pass.commit();
+            const c = pass.commitWithTiming(trace_on);
             if (!is_last) {
-                try c.wait();
+                const span = try waitCommittedSpan(c, trace_on, chunk_start_ns);
+                if (trace_on) emitBentoSearch(rate, dec, "spec1_fpwava", span, tensors, count, pin_pass);
                 const nfail = @min(@as(usize, fail_meta_u32[0]), rows);
                 if (nfail > 0) {
+                    const fb_start_ns: u64 = if (trace_on) timeline.nowNs() else 0;
                     const fb_pass = ctx.begin();
                     fb_pass.pipeline(fb_pipe);
                     fb_pass.buffer(in_buf, start * tile_len * @sizeOf(f32), 0);
@@ -2174,12 +2296,15 @@ pub const Search = struct {
                     fb_pass.buffer(costs_buf, 0, 5);
                     fb_pass.buffer(fail_meta_buf, 0, 6);
                     fb_pass.dispatchGroups(.{ .x = nfail }, .{ .x = plan.threads });
-                    try fb_pass.commit().wait();
+                    const fb_span = try waitCommittedSpan(fb_pass.commitWithTiming(trace_on), trace_on, fb_start_ns);
+                    if (trace_on) emitBentoSearch(rate, dec, "spec1_fb", fb_span, tensors, nfail, pin_pass);
                 }
             } else {
                 committed = c;
                 last_start = start;
                 last_rows = rows;
+                last_count = count;
+                last_start_ns = chunk_start_ns;
             }
             start += count;
         }
@@ -2200,6 +2325,16 @@ pub const Search = struct {
             .q_ptr = q_f32.ptr,
             .idx_ptr = idx_u16.ptr,
             .committed = committed,
+            .trace = if (trace_on) .{
+                .enabled = true,
+                .start_ns = last_start_ns,
+                .kernel = "spec1_fpwava",
+                .fb_kernel = "spec1_fb",
+                .dec = dec,
+                .pin_pass = pin_pass,
+                .tensors = tensors,
+                .tiles = last_count,
+            } else .{},
             .owns_fail_meta = owns_fail_meta,
             .fail_meta_entry = fail_meta_entry orelse undefined,
             .fail_meta_buf = fail_meta_buf,
@@ -2225,11 +2360,14 @@ pub const Search = struct {
         ctx: *metal_ctx.Ctx,
         pool: ?*Pool,
         rate: format.Rate,
+        dec: format.Decode,
         tiles: []const f32,
         pre_permuted: bool,
         plan_in: pair_kernel.Plan,
         warm_steps: u32,
         ring_slot: ?*RingSlot,
+        pin_pass: u32,
+        tensors: u64,
     ) Error!Search {
         var plan = plan_in;
         var pipe = try getPairWavaKernel(allocator, ctx, rate.n, plan, warm_steps);
@@ -2352,6 +2490,9 @@ pub const Search = struct {
         var committed: ?metal.Committed = null;
         var last_start: usize = 0;
         var last_rows: usize = 0;
+        var last_count: usize = 0;
+        const trace_on = timeline.enabled();
+        var last_start_ns: u64 = 0;
 
         var start: usize = 0;
         while (start < n_tiles) {
@@ -2360,6 +2501,7 @@ pub const Search = struct {
             const is_last = (start + count >= n_tiles);
             fail_meta_u32[0] = 0;
 
+            const chunk_start_ns: u64 = if (trace_on) timeline.nowNs() else 0;
             const pass = ctx.begin();
             pass.pipeline(pipe);
             pass.buffer(in_buf, start * tile_len * @sizeOf(f32), 0);
@@ -2370,11 +2512,13 @@ pub const Search = struct {
             pass.buffer(costs_buf, 0, 5);
             pass.buffer(fail_meta_buf, 0, 6);
             pass.dispatchGroups(.{ .x = rows / group }, .{ .x = plan.threads });
-            const c = pass.commit();
+            const c = pass.commitWithTiming(trace_on);
             if (!is_last) {
-                try c.wait();
+                const span = try waitCommittedSpan(c, trace_on, chunk_start_ns);
+                if (trace_on) emitBentoSearch(rate, dec, "pair1_fpwava", span, tensors, count, pin_pass);
                 const nfail = @min(@as(usize, fail_meta_u32[0]), rows);
                 if (nfail > 0) {
+                    const fb_start_ns: u64 = if (trace_on) timeline.nowNs() else 0;
                     const fb_pass = ctx.begin();
                     fb_pass.pipeline(fb_pipe);
                     fb_pass.buffer(in_buf, start * tile_len * @sizeOf(f32), 0);
@@ -2385,12 +2529,15 @@ pub const Search = struct {
                     fb_pass.buffer(costs_buf, 0, 5);
                     fb_pass.buffer(fail_meta_buf, 0, 6);
                     fb_pass.dispatchGroups(.{ .x = nfail }, .{ .x = plan.threads });
-                    try fb_pass.commit().wait();
+                    const fb_span = try waitCommittedSpan(fb_pass.commitWithTiming(trace_on), trace_on, fb_start_ns);
+                    if (trace_on) emitBentoSearch(rate, dec, "pair1_fb128", fb_span, tensors, nfail, pin_pass);
                 }
             } else {
                 committed = c;
                 last_start = start;
                 last_rows = rows;
+                last_count = count;
+                last_start_ns = chunk_start_ns;
             }
             start += count;
         }
@@ -2411,6 +2558,16 @@ pub const Search = struct {
             .q_ptr = q_f32.ptr,
             .idx_ptr = idx_u16.ptr,
             .committed = committed,
+            .trace = if (trace_on) .{
+                .enabled = true,
+                .start_ns = last_start_ns,
+                .kernel = "pair1_fpwava",
+                .fb_kernel = "pair1_fb128",
+                .dec = dec,
+                .pin_pass = pin_pass,
+                .tensors = tensors,
+                .tiles = last_count,
+            } else .{},
             .owns_fail_meta = owns_fail_meta,
             .fail_meta_entry = fail_meta_entry orelse undefined,
             .fail_meta_buf = fail_meta_buf,
@@ -2433,10 +2590,13 @@ pub const Search = struct {
         ctx: *metal_ctx.Ctx,
         pool: ?*Pool,
         rate: format.Rate,
+        dec: format.Decode,
         tiles: []const f32,
         pre_permuted: bool,
         beam: u32,
         ring_slot: ?*RingSlot,
+        pin_pass: u32,
+        tensors: u64,
     ) Error!Search {
         const is_warp = pair_kernel.warpBeamEligible(rate.n, beam);
         const pipe = try getPairBeamKernel(allocator, ctx, rate.n, beam);
@@ -2459,13 +2619,17 @@ pub const Search = struct {
         const edges_bytes: usize = launch_rows * edge_elems * @sizeOf(u16);
         const costs_bytes: usize = launch_rows * par_elems;
 
-        return dispatchPrepared(ctx, pool, rate, pipe, dq_buf, tiles, n_tiles, total_rows, max_batch, group, tg_threads, pair_search.pairs, in_bytes, q_bytes, idx_bytes, edges_bytes, costs_bytes, pre_permuted, true, ring_slot);
+        return dispatchPrepared(ctx, pool, rate, dec, if (is_warp) "pair1_wbeam" else "pair1_beam", pin_pass, tensors, pipe, dq_buf, tiles, n_tiles, total_rows, max_batch, group, tg_threads, pair_search.pairs, in_bytes, q_bytes, idx_bytes, edges_bytes, costs_bytes, pre_permuted, true, ring_slot);
     }
 
     fn dispatchPrepared(
         ctx: *metal_ctx.Ctx,
         pool: ?*Pool,
         rate: format.Rate,
+        dec: format.Decode,
+        kernel: []const u8,
+        pin_pass: u32,
+        tensors: u64,
         pipe: metal.Pipeline,
         dq_buf: metal.Buffer,
         tiles: []const f32,
@@ -2569,6 +2733,8 @@ pub const Search = struct {
             if (total_rows > n_tiles) @memset(in_f32[n_tiles * tile_len .. total_rows * tile_len], 0);
         }
 
+        const trace_on = timeline.enabled();
+        const start_ns: u64 = if (trace_on) timeline.nowNs() else 0;
         const pass = ctx.begin();
         pass.pipeline(pipe);
         var start: usize = 0;
@@ -2585,7 +2751,7 @@ pub const Search = struct {
             pass.dispatchGroups(.{ .x = rows / group }, .{ .x = tg_threads });
             start += count;
         }
-        const committed = pass.commit();
+        const committed = pass.commitWithTiming(trace_on);
         const q_f32: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, q_buf.bytes()[0..q_bytes]));
         const idx_u16: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, idx_buf.bytes()[0..idx_bytes]));
         return .{
@@ -2602,16 +2768,29 @@ pub const Search = struct {
             .q_ptr = q_f32.ptr,
             .idx_ptr = idx_u16.ptr,
             .committed = committed,
+            .trace = if (trace_on) .{
+                .enabled = true,
+                .start_ns = start_ns,
+                .kernel = kernel,
+                .fb_kernel = "",
+                .dec = dec,
+                .pin_pass = pin_pass,
+                .tensors = tensors,
+                .tiles = n_tiles,
+            } else .{},
         };
     }
 
     fn waitEval(self: *Search, pool: ?*Pool, want_idx: bool, want_recon: bool) Error!void {
         _ = want_idx;
         _ = want_recon;
+        const trace_on = self.trace.enabled;
+        defer self.trace.enabled = false;
         const t0 = stages_mod.nowNs();
         if (self.committed) |c| {
             self.committed = null;
-            try c.wait();
+            const span = try waitCommittedSpan(c, trace_on, self.trace.start_ns);
+            if (trace_on) self.trace.emit(self.rate, span, null, null);
         }
         if (self.fail_meta_ptr) |fm| {
             self.fail_meta_ptr = null;
@@ -2624,6 +2803,7 @@ pub const Search = struct {
                     lazy_edges = le;
                     break :blk le.buf;
                 } else self.fb_edges_buf;
+                const fb_start_ns: u64 = if (trace_on) timeline.nowNs() else 0;
                 const fb_pass = self.ctx.begin();
                 fb_pass.pipeline(self.fb_pipe.?);
                 fb_pass.buffer(self.fb_in_buf, self.fb_start * tile_len * @sizeOf(f32), 0);
@@ -2634,7 +2814,8 @@ pub const Search = struct {
                 fb_pass.buffer(self.fb_costs_buf, 0, 5);
                 fb_pass.buffer(self.fail_meta_buf, 0, 6);
                 fb_pass.dispatchGroups(.{ .x = nfail }, .{ .x = self.fb_threads });
-                try fb_pass.commit().wait();
+                const fb_span = try waitCommittedSpan(fb_pass.commitWithTiming(trace_on), trace_on, fb_start_ns);
+                if (trace_on) self.trace.emit(self.rate, fb_span, self.trace.fb_kernel, nfail);
             }
         }
         stages_mod.waitedSince(t0);
@@ -2892,6 +3073,8 @@ pub fn globalScaleBatch(
                 const sse_bytes: usize = total_rows * @sizeOf(f32);
                 const sse_buf = try slot.out_q.ensure(mctx, sse_bytes);
 
+                const trace_on = timeline.enabled();
+                const trace_start_ns: u64 = if (trace_on) timeline.nowNs() else 0;
                 const t0 = stages_mod.nowNs();
                 const pass = mctx.begin();
                 pass.pipeline(pipe);
@@ -2909,8 +3092,9 @@ pub fn globalScaleBatch(
                     pass.dispatchGroups(.{ .x = rows_b / group }, .{ .x = tg_threads });
                     start += count_b;
                 }
-                try pass.commit().wait();
+                const span = try waitCommittedSpan(pass.commitWithTiming(trace_on), trace_on, trace_start_ns);
                 stages_mod.waitedSince(t0);
+                if (trace_on) emitBentoSearch(r, d, if (use_sphere) "pair1_sphere_scale" else "pair1_scale", span, cnt, n_tiles, pp);
 
                 const tile_sse: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, sse_buf.bytes()[0..sse_bytes]));
                 for (0..n_probes) |p_idx| {
@@ -2982,6 +3166,8 @@ pub fn globalScaleBatch(
                 const sse_bytes: usize = total_rows * @sizeOf(f32);
                 const sse_buf = try slot.out_q.ensure(mctx, sse_bytes);
 
+                const trace_on = timeline.enabled();
+                const trace_start_ns: u64 = if (trace_on) timeline.nowNs() else 0;
                 const t0 = stages_mod.nowNs();
                 const pass = mctx.begin();
                 pass.pipeline(pipe);
@@ -2999,8 +3185,9 @@ pub fn globalScaleBatch(
                     pass.dispatchGroups(.{ .x = rows_b / group }, .{ .x = tg_threads });
                     start += count_b;
                 }
-                try pass.commit().wait();
+                const span = try waitCommittedSpan(pass.commitWithTiming(trace_on), trace_on, trace_start_ns);
                 stages_mod.waitedSince(t0);
+                if (trace_on) emitBentoSearch(r, d, if (use_pull) "spec1_pull_scale" else "spec1_scale", span, cnt, n_tiles, pp);
 
                 const tile_sse: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, sse_buf.bytes()[0..sse_bytes]));
                 for (0..n_probes) |p_idx| {
@@ -3012,7 +3199,7 @@ pub fn globalScaleBatch(
                 }
                 return;
             }
-            var search = try Search.submitRaw(a, pl, r, d, scl[0 .. n_probes * n], false, true, true, pp, device_threads, slot);
+            var search = try Search.submitRawTensors(a, pl, r, d, scl[0 .. n_probes * n], false, true, true, pp, device_threads, slot, cnt);
             defer search.deinit();
             try search.waitEval(pl, false, true);
             const ScoreJob = struct {
@@ -4045,7 +4232,7 @@ fn ldlqBatch(
         } else {
             runParallel(pool, ln.states.len, ln, Lane.prepare);
         }
-        ln.search = try Search.submitRaw(allocator, pool, rate, dec, ln.tiles, true, true, true, pin_pass, device_threads, ln.ring);
+        ln.search = try Search.submitRawTensors(allocator, pool, rate, dec, ln.tiles, true, true, true, pin_pass, device_threads, ln.ring, ln.states.len);
         ln.tiles = ln.ring.in_tiles.slice(f32, ln.tiles.len);
     }
     lap.mark(.feedback);
@@ -4086,7 +4273,7 @@ fn ldlqBatch(
                 } else {
                     runParallel(pool, ln.states.len, ln, Lane.prepare);
                 }
-                ln.search = try Search.submitRaw(allocator, pool, rate, dec, ln.tiles, true, true, true, pin_pass, device_threads, ln.ring);
+                ln.search = try Search.submitRawTensors(allocator, pool, rate, dec, ln.tiles, true, true, true, pin_pass, device_threads, ln.ring, ln.states.len);
         ln.tiles = ln.ring.in_tiles.slice(f32, ln.tiles.len);
             }
             if (gpu_feedback) {
@@ -6610,4 +6797,63 @@ test "metal_search: SPEC1 1D Sorted Pull + FP-WAVA + scale256 emit 0 BadTB, matc
             try t.expect(std.math.isFinite(res[0].g) and res[0].g > 0);
         }
     }
+}
+
+test "metal_search: timeline trace emits bento.search on gpu lane when enabled" {
+    try metal_ctx.requireGpu();
+    const t = std.testing;
+    var tmp_dir = t.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    var path_buf: [512]u8 = undefined;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir_path = try tmp_dir.dir.realPathFileAlloc(io, ".", t.allocator);
+    defer t.allocator.free(dir_path);
+    const slice = try std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "{s}/search.jsonl", .{dir_path});
+    path_buf[slice.len] = 0;
+    const full: [*:0]const u8 = path_buf[0..slice.len :0];
+
+    const n_tiles: usize = 2;
+    var tiles: [n_tiles * tile_len]f32 = @splat(0.25);
+    const rate = format.Rate{ .n = 32 };
+    const dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = @import("sushi_exl3").codebook_tables.indexOf("pair1-w16-v1") };
+    var packed_out: [n_tiles * 32]u16 = undefined;
+
+    // Disabled run leaves trace unpopulated.
+    timeline.closeForTest();
+    try encodeTiles(t.allocator, rate, dec, &tiles, &packed_out, null, encode.default_pin_pass);
+
+    try timeline.openPathForTest(full);
+    defer timeline.closeForTest();
+
+    {
+        const scope = stages_mod.LayerScope.enter(5);
+        defer scope.exit();
+        try encodeTiles(t.allocator, rate, dec, &tiles, &packed_out, null, encode.default_pin_pass);
+    }
+    timeline.flush();
+
+    try t.expectEqual(@as(u64, 0), timeline.droppedCount());
+    const data = try tmp_dir.dir.readFileAlloc(io, "search.jsonl", t.allocator, .limited(64 * 1024));
+    defer t.allocator.free(data);
+
+    var found_search = false;
+    var it = std.mem.tokenizeScalar(u8, data, '\n');
+    while (it.next()) |line| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, line, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        if (!std.mem.eql(u8, obj.get("event").?.string, "bento.search")) continue;
+        try t.expectEqual(@as(i64, 1), obj.get("v").?.integer);
+        try t.expectEqualStrings("gpu", obj.get("lane").?.string);
+        try t.expectEqual(@as(i64, 5), obj.get("layer").?.integer);
+        const meta = obj.get("meta").?.object;
+        try t.expectEqualStrings("pair1", meta.get("codebook").?.string);
+        try t.expectEqual(@as(i64, 16), meta.get("window").?.integer);
+        try t.expectEqual(@as(i64, 1), meta.get("tensors").?.integer);
+        try t.expectEqual(@as(i64, @intCast(n_tiles)), meta.get("tiles").?.integer);
+        try t.expectEqual(@as(i64, @intCast(encode.default_pin_pass)), meta.get("pin_pass").?.integer);
+        found_search = true;
+    }
+    try t.expect(found_search);
 }
