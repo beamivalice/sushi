@@ -324,10 +324,7 @@ pub const Manager = struct {
         var random: [4]u8 = undefined;
         io.random(&random);
         const psn = std.mem.readInt(u32, &random, .little) & 0xffffff;
-        const lease = if (t.qp_ring_bytes > 0)
-            (if (role == .sender) try svc.reserveForExport(t.qp_ring_bytes) else try svc.reserve(t.qp_ring_bytes))
-        else
-            transfer.Lease{};
+        const lease = if (t.qp_ring_bytes > 0) try svc.reserve(t.qp_ring_bytes) else transfer.Lease{};
         errdefer lease.release();
         const qp = t.qp_create(t.ctx, dev, psn, role == .sender, &local, &detail) orelse return error.Unavailable;
         errdefer t.qp_destroy(t.ctx, qp);

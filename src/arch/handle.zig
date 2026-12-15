@@ -1082,9 +1082,9 @@ pub fn capture(lm: *model_registry.LoadedModel, a: std.mem.Allocator, session: [
     }
 }
 
-pub fn captureAllParked(lm: *model_registry.LoadedModel, a: std.mem.Allocator, budget: cache_transfer.Budget) ![]cache_transfer.ParkedCapture {
+pub fn parkAll(lm: *model_registry.LoadedModel, a: std.mem.Allocator, io: std.Io, dst: *cache_transfer.ParkedExportStore, budget: cache_transfer.Budget) usize {
     switch (trunk(lm.handle.?).arch) {
-        inline else => |k| return if (comptime rt(k).adaptive_capture_all) |f| f(lm, a, budget) else a.alloc(cache_transfer.ParkedCapture, 0),
+        inline else => |k| return if (comptime rt(k).adaptive_park_all) |f| f(lm, a, io, dst, budget) else 0,
     }
 }
 

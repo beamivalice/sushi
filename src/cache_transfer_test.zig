@@ -24,6 +24,7 @@ const Cache = struct {
     pause_capture: ?*CapturePause = null,
     pause_attach: ?*CapturePause = null,
     readiness_error: ?anyerror = null,
+    parked: ?*transfer.ParkedExportStore = null,
     current: transfer.Identity = identity,
     captured: transfer.Identity = identity,
     capacity: u64 = 8192,
@@ -62,8 +63,18 @@ const Cache = struct {
         return .{ .ctx = self, .acquire = acquire, .relinquish = relinquish };
     }
 
+    fn identifyExport(ctx: *anyopaque) anyerror!transfer.Identity {
+        return identify(ctx) catch |err| if (err == error.IdentityPending)
+            (if (from(ctx).parked) |p| p.exportIdentity(t.io) orelse error.IdentityPending else error.IdentityPending)
+        else
+            err;
+    }
+
     fn capture(ctx: *anyopaque, alloc: std.mem.Allocator, session_key: []const u8, deadline: ?u64) anyerror!transfer.Snapshot {
         const self = from(ctx);
+        if (self.readiness_error) |err| if (err == error.IdentityPending) {
+            if (self.parked) |p| return p.load(t.io, alloc, session_key, self.budget());
+        };
         if (self.pause_capture) |pause| {
             pause.started.set(t.io);
             pause.resume_capture.waitUncancelable(t.io);
@@ -93,7 +104,7 @@ const Cache = struct {
     }
 
     fn service(self: *Cache) transfer.Service {
-        return .{ .ctx = self, .key = transfer.TransferKey.init(hash("transfer-test-key"), null, null) catch unreachable, .version = "sushi-test", .identity = identify, .headroom = check, .export_session = capture, .import_session = attach, .budget = self.budget() };
+        return .{ .ctx = self, .key = transfer.TransferKey.init(hash("transfer-test-key"), null, null) catch unreachable, .version = "sushi-test", .identity = identify, .export_identity = if (self.parked != null) identifyExport else null, .headroom = check, .export_session = capture, .import_session = attach, .budget = self.budget() };
     }
 };
 
@@ -980,75 +991,26 @@ test "cache_rdma quiesce waits for active handlePull after reserve drops receivi
     }
 }
 
-test "ParkedExportStore serves HTTP export and RDMA offer while model is unloaded, keeping import/accept 409" {
-    var tmp = t.tmpDir(.{});
+test "ParkedExportStore serves HTTP export and RDMA offer while unloaded, fails closed on import and unlinks backing file" {
+    var tmp = t.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = path_buf[0..try tmp.dir.realPath(t.io, &path_buf)];
-    const park_dir = try std.fmt.allocPrint(a, "{s}/parked", .{root});
-    defer a.free(park_dir);
 
-    const base_id = identity;
-    var sess_id = base_id;
+    var sess_id = identity;
     sess_id.ablation_key = @splat(0x42);
 
-    var store = transfer.ParkedExportStore.init(a);
+    var store: transfer.ParkedExportStore = .{ .allocator = a };
     defer store.deinit(t.io);
-    try store.beginPark(t.io, park_dir, base_id);
+    try t.expectError(error.BadRequest, store.beginPark(t.io, "relative/path", identity));
+    try store.beginPark(t.io, root, identity);
+    try store.put(t.io, hash(session), .{ .identity = sess_id, .ids = @constCast(&ids), .payload = @constCast(payload), .import_peak = 4096 });
 
-    var sess_tag: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(session, &sess_tag, .{});
-    try store.put(t.io, sess_tag, .{
-        .identity = sess_id,
-        .ids = @constCast(&ids),
-        .payload = @constCast(payload),
-        .import_peak = 4096,
-    });
+    var src_cache: Cache = .{ .readiness_error = error.IdentityPending, .parked = &store };
+    var src_svc = src_cache.service();
+    src_svc.session_variants = true;
 
-    const UnloadedPeer = struct {
-        store: *transfer.ParkedExportStore,
-
-        fn strictIdentity(_: *anyopaque) anyerror!transfer.Identity {
-            return error.IdentityPending;
-        }
-        fn exportIdentity(ctx: *anyopaque) anyerror!transfer.Identity {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            return self.store.exportIdentity(t.io) orelse error.IdentityPending;
-        }
-        fn strictHeadroom(_: *anyopaque, _: u64) anyerror!void {
-            return error.IdentityPending;
-        }
-        fn exportFn(ctx: *anyopaque, alloc: std.mem.Allocator, session_key: []const u8, _: ?u64) anyerror!transfer.Snapshot {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            return self.store.load(t.io, alloc, session_key, null);
-        }
-        fn importFn(_: *anyopaque, _: []const u8, _: transfer.Decoded, _: ?u64) anyerror!void {
-            return error.IdentityPending;
-        }
-        fn service(self: *@This()) transfer.Service {
-            return .{
-                .ctx = self,
-                .version = "sushi-test",
-                .session_variants = true,
-                .key = .{ .sha256 = hash("transfer-test-key") },
-                .identity = strictIdentity,
-                .export_identity = exportIdentity,
-                .headroom = strictHeadroom,
-                .export_session = exportFn,
-                .import_session = importFn,
-            };
-        }
-    };
-
-    var unloaded: UnloadedPeer = .{ .store = &store };
-    const src_svc = unloaded.service();
-
-    // 1. HTTP export succeeds from SSD while strict identity reports IdentityPending.
-    const exp = try src_svc.handleHttpExport(a, .{
-        .authorization = bearer,
-        .body = "{\"session_key\":\"session-42\",\"deadline_ms\":5000}",
-    });
+    const exp = try src_svc.handleHttpExport(a, export_req);
     defer exp.deinit(a);
     try t.expectEqual(@as(u16, 200), exp.status);
     try t.expectEqual(@as(usize, ids.len), exp.token_count);
@@ -1056,27 +1018,15 @@ test "ParkedExportStore serves HTTP export and RDMA offer while model is unloade
     try t.expectEqualSlices(u8, token_bytes, decoded.token_bytes);
     try t.expectEqualSlices(u8, payload, decoded.payload);
 
-    // 2. Missing session key returns 404 cache_miss (not 409 identity_pending).
-    const miss = try src_svc.handleHttpExport(a, .{
-        .authorization = bearer,
-        .body = "{\"session_key\":\"does-not-exist\",\"deadline_ms\":5000}",
-    });
+    const miss = try src_svc.handleHttpExport(a, .{ .authorization = bearer, .body = "{\"session_key\":\"missing\",\"deadline_ms\":5000}" });
     defer miss.deinit(a);
     try t.expectEqual(@as(u16, 404), miss.status);
 
-    // 3. HTTP import into the unloaded peer MUST still return 409 identity_pending.
-    const imp = try src_svc.handleHttpImport(a, .{
-        .authorization = bearer,
-        .session_key = session,
-        .deadline_ms = 5000,
-        .body = exp.body,
-    });
+    const imp = try src_svc.handleHttpImport(a, importReq(exp.body));
     defer imp.deinit(a);
     try t.expectEqual(@as(u16, 409), imp.status);
     try t.expect(std.mem.indexOf(u8, imp.body, "identity_pending") != null);
 
-    // 4. Full RDMA offer -> connect -> pull -> import from the unloaded sender onto a loaded receiver succeeds,
-    //    while receiver-side RDMA accept onto the unloaded peer still returns 409 identity_pending.
     var fabric = rdma.LoopbackFabric.init(a);
     defer fabric.deinit();
     var sender = rdma.Manager.init(a, fabric.transport());
@@ -1092,7 +1042,6 @@ test "ParkedExportStore serves HTTP export and RDMA offer while model is unloade
     try t.expectEqual(@as(u16, 200), offer_reply.status);
     const parsed_offer = try readReply(Offer, offer_reply);
     defer parsed_offer.deinit();
-    try t.expectEqual(@as(usize, ids.len), parsed_offer.value.token_count);
     try connectOffer(&sender, &src_svc, &receiver, &dst_svc, parsed_offer.value);
     const pull_reply = try pullOffer(&receiver, &dst_svc, parsed_offer.value);
     defer pull_reply.deinit(a);
@@ -1110,12 +1059,11 @@ test "ParkedExportStore serves HTTP export and RDMA offer while model is unloade
     defer accept_reply.deinit(a);
     try t.expectEqual(@as(u16, 409), accept_reply.status);
 
-    // 5. After clear() (simulating model reload), export reverts to 409 identity_pending.
+    var it = tmp.dir.iterate();
+    try t.expect((try it.next(t.io)) == null);
+
     store.clear(t.io);
-    const cleared = try src_svc.handleHttpExport(a, .{
-        .authorization = bearer,
-        .body = "{\"session_key\":\"session-42\",\"deadline_ms\":5000}",
-    });
+    const cleared = try src_svc.handleHttpExport(a, export_req);
     defer cleared.deinit(a);
     try t.expectEqual(@as(u16, 409), cleared.status);
 }

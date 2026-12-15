@@ -30,19 +30,7 @@ fn installPeak(lm: *Loaded, m: *model.Model, n: usize) !u64 {
     return terms.fixed +| terms.points +| m.cfg.stateReservedBytes(true, n) +| n *| 16;
 }
 
-fn isZeroTag(session_tag: [32]u8) bool {
-    return std.mem.allEqual(u8, &session_tag, 0);
-}
-
-fn captureSeat(
-    lm: *Loaded,
-    m: *model.Model,
-    base_id: transfer.Identity,
-    live: anytype,
-    st: *const store.State,
-    a: Allocator,
-    budget: transfer.Budget,
-) !transfer.Snapshot {
+fn captureSeat(lm: *Loaded, m: *model.Model, base_id: transfer.Identity, live: anytype, st: *const store.State, a: Allocator, budget: transfer.Budget) !transfer.Snapshot {
     if (st.id != live.state_id or st.n == 0 or live.tokens.len != st.n) return error.NotFound;
     if (live.media_start != null or live.vision_key != 0 or st.extra_rings.len != 0) return error.UnsupportedModel;
     const peak = m.cfg.stateFixedBytes(m.dspark != null) +| m.cfg.stateReservedBytes(true, st.n) +| live.tokens.len * 4;
@@ -57,13 +45,7 @@ fn captureSeat(
     var id = base_id;
     id.ablation_key = ablation.ablationCacheKey(live.ablation);
     const install_peak = try installPeak(lm, m, st.n);
-    return .{
-        .identity = id,
-        .payload = payload,
-        .ids = try a.dupe(u32, live.tokens),
-        .lease = lease,
-        .import_peak = install_peak +| payload.len +| live.tokens.len * 4 +| 256,
-    };
+    return .{ .identity = id, .payload = payload, .ids = try a.dupe(u32, live.tokens), .lease = lease, .import_peak = install_peak +| payload.len +| live.tokens.len * 4 +| 256 };
 }
 
 pub fn capture(lm: *Loaded, a: Allocator, session: []const u8, budget: transfer.Budget) !transfer.Snapshot {
@@ -73,37 +55,35 @@ pub fn capture(lm: *Loaded, a: Allocator, session: []const u8, budget: transfer.
     const session_tag = tag(session);
     for (prefix.records(hc), 0..) |*live, i| {
         if (!live.ready or !std.mem.eql(u8, &session_tag, &live.session_tag)) continue;
-        const at = parked(m, i) orelse continue;
-        const st = if (at.*) |*state| state else continue;
-        return captureSeat(lm, m, id, live, st, a, budget) catch |err| switch (err) {
-            error.NotFound => continue,
-            else => return err,
-        };
+        const st = if ((parked(m, i) orelse continue).*) |*state| state else continue;
+        return captureSeat(lm, m, id, live, st, a, budget) catch |err| if (err == error.NotFound) continue else return err;
     }
     return error.NotFound;
 }
 
-pub fn captureAllParked(lm: *Loaded, a: Allocator, budget: transfer.Budget) ![]transfer.ParkedCapture {
-    const m = ds.modelOf(handle.trunk(lm.handle.?)) orelse return a.alloc(transfer.ParkedCapture, 0);
-    const id = lm.config.?.cache_identity orelse return a.alloc(transfer.ParkedCapture, 0);
-    const hc = if (lm.prefix_cache) |*cache| cache else return a.alloc(transfer.ParkedCapture, 0);
-    var out: std.ArrayList(transfer.ParkedCapture) = .empty;
-    errdefer {
-        for (out.items) |item| {
-            item.snapshot.lease.release();
-            a.free(item.snapshot.ids);
-            a.free(item.snapshot.payload);
-        }
-        out.deinit(a);
-    }
+pub fn parkAll(lm: *Loaded, a: Allocator, io: std.Io, dst: *transfer.ParkedExportStore, budget: transfer.Budget) usize {
+    const m = ds.modelOf(handle.trunk(lm.handle.?)) orelse return 0;
+    const id = lm.config.?.cache_identity orelse return 0;
+    const hc = if (lm.prefix_cache) |*cache| cache else return 0;
+    var parked_n: usize = 0;
     for (prefix.records(hc), 0..) |*live, i| {
-        if (!live.ready or isZeroTag(live.session_tag)) continue;
-        const at = parked(m, i) orelse continue;
-        const st = if (at.*) |*state| state else continue;
-        const snap = captureSeat(lm, m, id, live, st, a, budget) catch continue;
-        try out.append(a, .{ .session_tag = live.session_tag, .snapshot = snap });
+        if (!live.ready or std.mem.allEqual(u8, &live.session_tag, 0)) continue;
+        const st = if ((parked(m, i) orelse continue).*) |*state| state else continue;
+        const ok: ?anyerror = blk: {
+            const snap = captureSeat(lm, m, id, live, st, a, budget) catch |err| break :blk err;
+            defer {
+                snap.lease.release();
+                a.free(snap.ids);
+                a.free(snap.payload);
+            }
+            dst.put(io, live.session_tag, snap) catch |err| break :blk err;
+            break :blk null;
+        };
+        if (ok) |err| {
+            @import("../log.zig").warn("[cache-transfer] parkAll skipped seat {d}: {s}\n", .{ i, @errorName(err) });
+        } else parked_n += 1;
     }
-    return out.toOwnedSlice(a);
+    return parked_n;
 }
 
 pub fn attach(lm: *Loaded, session: []const u8, view: transfer.Decoded, budget: transfer.Budget, reg: ?*const ablation.Registry) !void {
