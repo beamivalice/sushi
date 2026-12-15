@@ -173,7 +173,10 @@ const cost_policy: group_policy.CostPolicy = .{
     // Streamed starts at `row_ms = 5.0` (matching partial-resident streaming ~3-5 ms/row) so cold-start
     // `require_measured_plain` does not lock out high-hit streamed loads at `q_min > 0.93`; slower SSD-bound
     // loads converge upward within 2 dense verify rounds.
-    .resident = .{ .base_ms = 24.0, .row_ms = 2.0, .draft_ms = 4.5, .cliff_rows = 0, .outlier_cap_mult = 2.5 },
+    // A short verify can spread fixed overhead over just a few extra rows.
+    // Limit its slope sample to 1.5x the larger of the prior and learned slope
+    // so repeated slow rounds can still raise the break-even probability.
+    .resident = .{ .base_ms = 24.0, .row_ms = 2.0, .draft_ms = 4.5, .cliff_rows = 0, .outlier_cap_mult = 1.5 },
     .streamed = .{
         .base_ms = 35.0,
         .row_ms = 5.0,
@@ -2061,11 +2064,11 @@ test "dsv41 State.group_sched isolates per-model gates/cost, pins cost_policy pr
     try std.testing.expectApproxEqAbs(@as(f64, 5.0), st_streamed.group_sched.cost.draft_ms, 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 0.02), cost_policy.plain_row_drift, 1e-9);
     try std.testing.expectEqual(@as(?f64, null), cost_policy.resident.plain_row_drift);
-    try std.testing.expectApproxEqAbs(@as(f64, 2.5), cost_policy.resident.outlier_cap_mult, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.5), cost_policy.resident.outlier_cap_mult, 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 0.08), cost_policy.streamed.plain_row_drift.?, 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 2.0), cost_policy.streamed.outlier_cap_mult, 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 0.02), st_resident.group_sched.cost.plain_row_drift, 1e-9);
-    try std.testing.expectApproxEqAbs(@as(f64, 2.5), st_resident.group_sched.cost.outlier_cap_mult, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.5), st_resident.group_sched.cost.outlier_cap_mult, 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 0.08), st_streamed.group_sched.cost.plain_row_drift, 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 2.0), st_streamed.group_sched.cost.outlier_cap_mult, 1e-9);
     try std.testing.expect(cost_policy.require_measured_plain);
@@ -3359,13 +3362,48 @@ test "dsv41_sched paid draft changes marginal width without changing plain timin
     }
 }
 
+test "dsv41_sched resident short verifies do not price profitable c=2..8 drafts out of the batch" {
+    var m: dsv41_model.Model = undefined;
+    m.plans = null;
+    var gs: group_policy.GroupSchedState = .{};
+    gs.ensure(groupCostPolicy(40, 0), true);
+    // Synthetic 24 ms grouped plain baseline. Two short verifies charge all
+    // overhead to eight extra rows before the median window fills.
+    for (2..9) |n| gs.cost.observePlain(n, 24);
+    for (0..2) |_| gs.cost.observeVerify(8, 16, 64.05, 0, 5.62);
+    gs.cost.sunk_draft_ms = 5.62;
+    const mins: [8]usize = @splat(1);
+    const maxs: [8]usize = @splat(4);
+    var perm: [8]usize = undefined;
+    var out: [8]usize = undefined;
+    for (2..9) |n| {
+        for ([_]f32{ 0.807, 0.75, 0.85 }) |q| {
+            const p: [3]f32 = @splat(q);
+            const probs: [8][]const f32 = @splat(&p);
+            _ = GroupTraits.finalizeWidths(&m, &gs, n, 32, false, mins[0..n], maxs[0..n], probs[0..n], mins[0..n], perm[0..n], out[0..n]);
+            for (out[0..n]) |w| try std.testing.expect(w >= 2);
+        }
+    }
+    const low: [3]f32 = @splat(0.34);
+    const high: [3]f32 = @splat(0.807);
+    for ([_][]const f32{ &low, &high }, 0..) |p, i| {
+        if (i == 1) {
+            // Repeated expensive verifies must still defeat high confidence.
+            for (0..12) |_| gs.cost.observeVerify(8, 16, 64.05, 0, 5.62);
+        }
+        const probs: [8][]const f32 = @splat(p);
+        _ = GroupTraits.finalizeWidths(&m, &gs, 8, 32, false, &mins, &maxs, &probs, &mins, &perm, &out);
+        try std.testing.expectEqual(mins, out);
+    }
+}
+
 test "dsv41_sched cost_model bounded narrow verify spike and stale plain recovery" {
     var cost = group_policy.GroupCost.forLoad(cost_policy, true);
     cost.observePlain(4, 32);
     cost.observeVerify(4, 8, 320, 0, 0);
-    try std.testing.expectApproxEqAbs(@as(f64, 2.75), cost.row_ms, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.25), cost.row_ms, 1e-9);
     for (0..15) |_| cost.observePlainWithFillOptDrift(4, 34, null, false);
-    try std.testing.expectEqual(@as(f64, 2.75), cost.row_ms);
+    try std.testing.expectEqual(@as(f64, 2.25), cost.row_ms);
     for (0..32) |_| cost.observePlainWithFillOptDrift(4, 34, null, false);
     try std.testing.expect(cost.row_ms < 2.1 and cost.row_ms >= 2);
 }
