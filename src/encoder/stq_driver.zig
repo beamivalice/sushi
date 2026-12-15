@@ -310,11 +310,11 @@ pub const Dense = struct {
 };
 
 /// One tensor `w` (public `[in, out]`) rounded with input Hessian `h` (identity when null), signs seeded by `name`.
-pub fn quantizeDense(a: std.mem.Allocator, s: mlx.mlx_stream, pool: *pool_mod.Pool, w: []const f32, h_in: ?[]const f32, in: usize, out: usize, rate: format.Rate, pin_pass: u32, name: []const u8, stages: *stages_mod.Stages) !Dense {
-    return quantizeDensePrec(a, s, pool, w, h_in, in, out, rate, pin_pass, name, stages, .f64);
+pub fn quantizeDense(a: std.mem.Allocator, pool: *pool_mod.Pool, w: []const f32, h_in: ?[]const f32, in: usize, out: usize, rate: format.Rate, pin_pass: u32, name: []const u8, stages: *stages_mod.Stages) !Dense {
+    return quantizeDensePrec(a, pool, w, h_in, in, out, rate, pin_pass, name, stages, .f64);
 }
 
-pub fn quantizeDensePrec(a: std.mem.Allocator, s: mlx.mlx_stream, pool: *pool_mod.Pool, w: []const f32, h_in: ?[]const f32, in: usize, out: usize, rate: format.Rate, pin_pass: u32, name: []const u8, stages: *stages_mod.Stages, prec: @import("gpu_factor.zig").Precision) !Dense {
+pub fn quantizeDensePrec(a: std.mem.Allocator, pool: *pool_mod.Pool, w: []const f32, h_in: ?[]const f32, in: usize, out: usize, rate: format.Rate, pin_pass: u32, name: []const u8, stages: *stages_mod.Stages, prec: @import("gpu_factor.zig").Precision) !Dense {
     const h = try a.alloc(f32, in * in);
     defer a.free(h);
     if (h_in) |given| {
@@ -330,7 +330,7 @@ pub fn quantizeDensePrec(a: std.mem.Allocator, s: mlx.mlx_stream, pool: *pool_mo
     var prepared = try metal_search.prepareBatch(a, pool, &job, in, out, .auto, prec);
     defer prepared.deinit();
     var result: [1]quantize.Quantized = undefined;
-    try metal_search.finishBatch(a, s, pool, &prepared, rate, trunk_dec, pin_pass, stages, &result, null);
+    try metal_search.finishBatch(a, pool, &prepared, rate, trunk_dec, pin_pass, stages, &result, null);
     return .{ .trellis = result[0].packed_out, .suh = result[0].suh, .svh = result[0].svh };
 }
 
@@ -950,7 +950,7 @@ pub fn StqWriter(comptime Arch: type) type {
             defer prepared.deinit();
             const results = try self.a.alloc(quantize.Quantized, n);
             defer self.a.free(results);
-            try metal_search.finishBatch(self.a, self.s, self.pool, &prepared, rate, trunk_dec, self.opts.pin_pass, &self.stages, results, null);
+            try metal_search.finishBatch(self.a, self.pool, &prepared, rate, trunk_dec, self.opts.pin_pass, &self.stages, results, null);
             var kept: usize = 0;
             errdefer for (results[kept..]) |*r| r.deinit(self.a);
             try self.rounded.ensureUnusedCapacity(@intCast(n));
@@ -1057,7 +1057,7 @@ pub fn StqWriter(comptime Arch: type) type {
                 .{ "pin_pass", try std.fmt.bufPrint(&pin_buf, "{d}", .{self.opts.pin_pass}) },
                 .{ "pack_revision", self.revision },
             };
-            const stats = try convert.convertQwenLayer(self.a, self.s, self.io, self.out, self.src, layer, false, geom, .{
+            const stats = try convert.convertQwenLayer(self.a, self.io, self.out, self.src, layer, false, geom, .{
                 .rate = widest,
                 .dec = self.opts.expert_dec,
                 .min_rows = self.opts.min_rows,

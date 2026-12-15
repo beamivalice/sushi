@@ -722,7 +722,7 @@ test "hy4 convert: an identity-Hessian pack holds every census tensor and decode
         const w = try a.alloc(f32, loc.shape[0] * loc.shape[1]);
         defer a.free(w);
         try src.readLinearPublic(a, base, loc.shape[0], loc.shape[1], w);
-        var alone = try drv.quantizeDense(a, mlx.gpuStream(), pool, w, null, loc.shape[1], loc.shape[0], default_trunk_rate, encode.default_pin_pass, base, &stages);
+        var alone = try drv.quantizeDense(a, pool, w, null, loc.shape[1], loc.shape[0], default_trunk_rate, encode.default_pin_pass, base, &stages);
         defer alone.deinit(a);
         try testing.expectEqualSlices(u16, alone.trellis, st.slice(u16, pk.get(try std.fmt.bufPrint(&wb, "{s}.trellis", .{base})).?));
         try testing.expectEqualSlices(u16, alone.suh, st.slice(u16, pk.get(try std.fmt.bufPrint(&wb, "{s}.suh", .{base})).?));
@@ -1267,7 +1267,7 @@ test "hy4 convert: the drafter's banks round at their own rate, the trunk's at i
         const pool = try pool_mod.Pool.init(a, 4);
         defer pool.deinit();
         var stages: @import("stages.zig").Stages = .{};
-        var dense = try drv.quantizeDense(a, mlx.gpuStream(), pool, w, null, in_dim, out_dim, k4, encode.default_pin_pass, base, &stages);
+        var dense = try drv.quantizeDense(a, pool, w, null, in_dim, out_dim, k4, encode.default_pin_pass, base, &stages);
         defer dense.deinit(a);
         const dec = try a.alloc(u16, in_dim * out_dim);
         defer a.free(dec);

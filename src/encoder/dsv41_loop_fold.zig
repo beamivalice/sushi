@@ -713,7 +713,6 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
     var builder = pack.ShardBuilder.init(a);
     defer builder.deinit();
 
-    const s_gpu = mlx.gpuStream();
     const shapes = [8][2]usize{
         .{ geom.dim, geom.q_lora }, // 0: attn.wq_a
         .{ geom.dim, geom.kv_out }, // 1: attn.wkv
@@ -792,7 +791,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
                     var nb: [160]u8 = undefined;
                     const sign_name = try std.fmt.bufPrint(&nb, "{s}@{d}", .{ out_base, g });
                     const h_g: ?[]const f32 = if (h_f32) |hf| hf[g * gin * gin ..][0 .. gin * gin] else null;
-                    var d = try dsv41.quantizeDense(a, s_gpu, cpu_pool, part, h_g, gin, ol, opts.rate, opts.pin_pass, sign_name, &stages);
+                    var d = try dsv41.quantizeDense(a, cpu_pool, part, h_g, gin, ol, opts.rate, opts.pin_pass, sign_name, &stages);
                     defer d.deinit(a);
                     @memcpy(tr_all[g * tiles ..][0..tiles], d.trellis);
                     @memcpy(suh_all[g * gin ..][0..gin], d.suh);
@@ -820,7 +819,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
                 if (loraPairForMatrix(al, mi)) |p| if (!p.b.zero) {
                     addLoraDelta(w, p.a.data, p.b.data, in_d, p.a.cols, out_d, scale);
                 };
-                var d = try dsv41.quantizeDense(a, s_gpu, cpu_pool, w, h_f32, in_d, out_d, opts.rate, opts.pin_pass, out_base, &stages);
+                var d = try dsv41.quantizeDense(a, cpu_pool, w, h_f32, in_d, out_d, opts.rate, opts.pin_pass, out_base, &stages);
                 defer d.deinit(a);
                 try addStqBank(&builder, out_base, d, &.{}, in_d, out_d, opts.rate);
             }

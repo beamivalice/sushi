@@ -1,5 +1,5 @@
 const std = @import("std");
-const mlx = @import("mlx_host").mlx;
+const metal_ctx = @import("metal_ctx.zig");
 const api = @import("sushi_exl3");
 const format = api.format;
 const quantize = @import("quantize.zig");
@@ -801,7 +801,6 @@ const Ahead = struct {
 
 pub fn convertQwenLayer(
     allocator: std.mem.Allocator,
-    s: mlx.mlx_stream,
     io: std.Io,
     dir: std.Io.Dir,
     src: *const source.SafetensorsSource,
@@ -946,7 +945,7 @@ pub fn convertQwenLayer(
 
         const d = ly.dims(unit.down);
         const n_t = cur.tensors();
-        try metal_search.finishBatch(allocator, s, feed_pool, &cur.prepared.?, unit.rate, policy.dec, policy.pin_pass, &stats.stages, results[0..n_t], if (ahead) |*a| a.side() else null);
+        try metal_search.finishBatch(allocator, feed_pool, &cur.prepared.?, unit.rate, policy.dec, policy.pin_pass, &stats.stages, results[0..n_t], if (ahead) |*a| a.side() else null);
         defer for (results[0..n_t]) |*q| q.deinit(allocator);
         if (ahead) |*a| while (try Ahead.step(a)) {};
         const factored = cur.prepared.?.factor_stats;
@@ -1088,7 +1087,7 @@ const FixedHessians = struct {
 };
 
 test "convert: a tiny layer converts to a shard that decodes near its source, and a starved expert falls back to identity" {
-    try mlx.requireGpu();
+    try metal_ctx.requireGpu();
     const t = std.testing;
     const io = t.io;
     var prng = std.Random.DefaultPrng.init(77);
@@ -1105,7 +1104,6 @@ test "convert: a tiny layer converts to a shard that decodes near its source, an
     var fixed = FixedHessians{ .rows = 500, .scale = 40 };
     const stats = try convertQwenLayer(
         t.allocator,
-        mlx.gpuStream(),
         io,
         out_dir.dir,
         &src,
@@ -1155,7 +1153,7 @@ test "convert: a tiny layer converts to a shard that decodes near its source, an
 }
 
 test "convert: the MTP head's layer reads mtp.* and writes the mtp shard with the policy's provenance" {
-    try mlx.requireGpu();
+    try metal_ctx.requireGpu();
     const t = std.testing;
     const io = t.io;
     var prng = std.Random.DefaultPrng.init(78);
@@ -1169,7 +1167,6 @@ test "convert: the MTP head's layer reads mtp.* and writes the mtp shard with th
     const prov = [_][2][]const u8{.{ "g_search", "on" }};
     const stats = try convertQwenLayer(
         t.allocator,
-        mlx.gpuStream(),
         io,
         out_dir.dir,
         &src,
@@ -1193,7 +1190,7 @@ test "convert: the MTP head's layer reads mtp.* and writes the mtp shard with th
 }
 
 test "convert: expert groups of any size write the same shard bytes" {
-    try mlx.requireGpu();
+    try metal_ctx.requireGpu();
     const t = std.testing;
     const io = t.io;
     var prng = std.Random.DefaultPrng.init(79);
@@ -1214,7 +1211,6 @@ test "convert: expert groups of any size write the same shard bytes" {
         var fixed = FixedHessians{ .rows = 500, .scale = 40 };
         _ = try convertQwenLayer(
             t.allocator,
-            mlx.gpuStream(),
             io,
             out_dir.dir,
             &src,
@@ -1253,7 +1249,7 @@ test "convert: a layer under the default policy is the pin-64 layer, and not the
         var out_dir = t.tmpDir(.{});
         defer out_dir.cleanup();
         var fixed = FixedHessians{ .rows = 500, .scale = 40 };
-        _ = try convertQwenLayer(t.allocator, mlx.gpuStream(), io, out_dir.dir, &src, 0, false, .{ .experts = tiny.experts, .hidden = tiny.hidden, .inter = tiny.inter }, policy, fixed.source());
+        _ = try convertQwenLayer(t.allocator, io, out_dir.dir, &src, 0, false, .{ .experts = tiny.experts, .hidden = tiny.hidden, .inter = tiny.inter }, policy, fixed.source());
         shards[made] = try out_dir.dir.readFileAlloc(io, "layer-0.safetensors", t.allocator, .limited(1 << 24));
         made += 1;
     }
@@ -1296,7 +1292,7 @@ test "convert: a rate-grouped layer writes each expert at its group's rates with
         var out_dir = t.tmpDir(.{});
         defer out_dir.cleanup();
         var fixed = FixedHessians{ .rows = 500, .scale = 40 };
-        _ = try convertQwenLayer(t.allocator, mlx.gpuStream(), io, out_dir.dir, &src, 0, false, geom, .{ .rate = rate, .dec = dec, .batch = 2 }, fixed.source());
+        _ = try convertQwenLayer(t.allocator, io, out_dir.dir, &src, 0, false, geom, .{ .rate = rate, .dec = dec, .batch = 2 }, fixed.source());
         uniform[made] = try readShard(t.allocator, io, out_dir.dir, "layer-0.safetensors");
         made += 1;
     }
@@ -1308,7 +1304,7 @@ test "convert: a rate-grouped layer writes each expert at its group's rates with
     var out_dir = t.tmpDir(.{});
     defer out_dir.cleanup();
     var fixed = FixedHessians{ .rows = 500, .scale = 40 };
-    _ = try convertQwenLayer(t.allocator, mlx.gpuStream(), io, out_dir.dir, &src, 0, false, geom, .{ .rate = wide, .dec = dec, .batch = 2, .classes = &classes }, fixed.source());
+    _ = try convertQwenLayer(t.allocator, io, out_dir.dir, &src, 0, false, geom, .{ .rate = wide, .dec = dec, .batch = 2, .classes = &classes }, fixed.source());
     var grouped = try readShard(t.allocator, io, out_dir.dir, "layer-0.safetensors");
     defer {
         grouped.file.deinit(t.allocator);
@@ -1361,7 +1357,7 @@ test "convert: an output Fisher moves each expert's error out of the channels it
         var out_dir = t.tmpDir(.{});
         defer out_dir.cleanup();
         var fixed = FixedHessians{ .rows = 500, .scale = 40 };
-        _ = try convertQwenLayer(t.allocator, mlx.gpuStream(), io, out_dir.dir, &src, 0, false, geom, .{ .rate = rate, .dec = dec, .fisher = f }, fixed.source());
+        _ = try convertQwenLayer(t.allocator, io, out_dir.dir, &src, 0, false, geom, .{ .rate = rate, .dec = dec, .fisher = f }, fixed.source());
         var shard_file = try readShard(t.allocator, io, out_dir.dir, "layer-0.safetensors");
         defer {
             shard_file.file.deinit(t.allocator);
@@ -1485,7 +1481,7 @@ test "convert: the compensated target is W when the BF16 path agrees, moves the 
         p.target = arm > 0;
         var plain = TargetFake{ .src = &src, .drift = 0 };
         const hs = if (arm == 0) plain.hessianSource() else fakes[arm - 1].hessianSource();
-        _ = try convertQwenLayer(t.allocator, mlx.gpuStream(), io, out_dir.dir, &src, 0, false, geom, p, hs);
+        _ = try convertQwenLayer(t.allocator, io, out_dir.dir, &src, 0, false, geom, p, hs);
         shards[made] = try readShard(t.allocator, io, out_dir.dir, "layer-0.safetensors");
         made += 1;
     }
@@ -1579,7 +1575,7 @@ test "convert: Ahead.step uses batch_gate_up/batch_down across all units, matche
         defer out_dir.cleanup();
         var hs = CountingHs{};
         const policy = Policy{ .rate = .{ .n = 32 }, .dec = .{ .codebook = .mcg, .window = .w12 }, .batch = bs, .min_rows = 64 };
-        _ = try convertQwenLayer(t.allocator, mlx.gpuStream(), io, out_dir.dir, &src, 0, false, geom, policy, hs.asSource());
+        _ = try convertQwenLayer(t.allocator, io, out_dir.dir, &src, 0, false, geom, policy, hs.asSource());
         try t.expectEqual(@as(usize, 0), hs.gu_single);
         try t.expectEqual(@as(usize, 0), hs.down_single);
         const expected_calls = (tiny.experts + bs - 1) / bs;
@@ -1597,7 +1593,7 @@ test "convert: Ahead.step uses batch_gate_up/batch_down across all units, matche
         defer out_dir.cleanup();
         var hs = CountingHs{ .rows_return = 0 };
         const policy = Policy{ .rate = .{ .n = 32 }, .dec = .{ .codebook = .mcg, .window = .w12 }, .batch = 2, .min_rows = 0 };
-        const st_zero = try convertQwenLayer(t.allocator, mlx.gpuStream(), io, out_dir.dir, &src, 0, false, geom, policy, hs.asSource());
+        const st_zero = try convertQwenLayer(t.allocator, io, out_dir.dir, &src, 0, false, geom, policy, hs.asSource());
         try t.expectEqual(@as(usize, tiny.experts), st_zero.gate_up_identity);
         try t.expectEqual(@as(usize, tiny.experts), st_zero.down_identity);
     }
@@ -1608,7 +1604,7 @@ test "convert: Ahead.step uses batch_gate_up/batch_down across all units, matche
         defer out_dir.cleanup();
         var hs = CountingHs{ .rows_return = 16 };
         const policy = Policy{ .rate = .{ .n = 32 }, .dec = .{ .codebook = .mcg, .window = .w12 }, .batch = 2, .min_rows = 64 };
-        const st_cap = try convertQwenLayer(t.allocator, mlx.gpuStream(), io, out_dir.dir, &src, 0, false, geom, policy, hs.asSource());
+        const st_cap = try convertQwenLayer(t.allocator, io, out_dir.dir, &src, 0, false, geom, policy, hs.asSource());
         try t.expectEqual(@as(usize, tiny.experts), st_cap.gate_up_identity);
         try t.expectEqual(@as(usize, tiny.experts), st_cap.down_identity);
     }

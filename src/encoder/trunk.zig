@@ -662,7 +662,7 @@ pub const Rounding = struct {
         const t = &self.trunk.tensors.items[i];
         const dec = self.trunk.stq.dec();
         var result: [1]quantize.Quantized = undefined;
-        try metal_search.finishBatch(a, grams.s, self.pool, &self.prep[i].?, t.rate, dec, self.trunk.stq.pin_pass, &self.stages, &result, null);
+        try metal_search.finishBatch(a, self.pool, &self.prep[i].?, t.rate, dec, self.trunk.stq.pin_pass, &self.stages, &result, null);
         self.prep[i].?.deinit();
         self.prep[i] = null;
         t.bank = .{ .trellis = result[0].packed_out, .suh = result[0].suh, .svh = result[0].svh, .rate = t.rate };
@@ -834,7 +834,7 @@ test "trunk stq: a tensor rounds to the bytes the DeepSeek-V4.1 trunk's search g
     defer t.allocator.free(public);
     try source.publicFromBf16(tensor.source, out, in, public);
     var stages = stages_mod.Stages{};
-    var want = try dsv41.quantizeDense(t.allocator, s, pool, public, h, in, out, .{ .n = 64 }, case.trunk.stq.pin_pass, tensor.base, &stages);
+    var want = try dsv41.quantizeDense(t.allocator, pool, public, h, in, out, .{ .n = 64 }, case.trunk.stq.pin_pass, tensor.base, &stages);
     defer want.deinit(t.allocator);
     try t.expectEqualSlices(u16, want.trellis, bank.trellis);
     try t.expectEqualSlices(u16, want.suh, bank.suh);
@@ -886,7 +886,7 @@ test "trunk stq: at the K6 trunk rate a tensor rounds to the K6 bytes of the sam
         defer t.allocator.free(public);
         try source.publicFromBf16(tensor.source, out, in, public);
         var stages = stages_mod.Stages{};
-        var want = try dsv41.quantizeDense(t.allocator, s, pool, public, h, in, out, .{ .n = 96 }, case.trunk.stq.pin_pass, tensor.base, &stages);
+        var want = try dsv41.quantizeDense(t.allocator, pool, public, h, in, out, .{ .n = 96 }, case.trunk.stq.pin_pass, tensor.base, &stages);
         defer want.deinit(t.allocator);
         try t.expectEqualSlices(u16, want.trellis, bank.trellis);
     }

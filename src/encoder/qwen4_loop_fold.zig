@@ -4,13 +4,13 @@
 //! For every adapted core pass (`pass.1..pass.(num_passes-1)`, layers
 //! `core_start..core_end`) and coda layer (`core_end..core_end+coda_lora_layers`):
 //!   1. Dequantize the base projection `W_base` in public `[in, out]` layout
-//!      (STQ trellis via `api.linear.decodeDense`, MLX affine 8-bit via `mlx_dequantize`,
+//!      (STQ trellis via `api.linear.decodeDense`, affine 8-bit via `affine.dequantizeToF32`,
 //!      or dense BF16 for the router `mlp.gate.weight`).
 //!   2. Fold the exact live-LoRA delta `W_folded = W_base + (a_t @ b_eff_t)^T` with
 //!      `qwen4_loop.addLoraDelta` (scale 1.0, matching `loop_ops.loraDown`/`loraUp`:
 //!      `x @ W_folded == x @ W_base + (x @ a_t) @ b_eff_t`).
 //!   3. Re-encode to the exact base representation: STQ LDLQ (`stq_driver.quantizeDense`,
-//!      identity Hessian when `--calib` is omitted), affine 8-bit (`mlx_quantize`, group
+//!      identity Hessian when `--calib` is omitted), affine 8-bit (`affine.quantizeF32`, group
 //!      128, per-output-row scales/biases), or BF16 (router gate).
 //!   4. Write `<loop_dir>/folded_trunk.safetensors` atomically with self-verifying
 //!      `__metadata__` (`format`, `adapter_sha256`, `base_trunk_sha256`, `core_start`/
@@ -20,7 +20,6 @@
 //! `LayerLoraGpu == null` everywhere folded — zero `loraDown`/`loraUp` dispatches.
 const std = @import("std");
 const host = @import("mlx_host");
-const mlx = host.mlx;
 const api = @import("sushi_exl3");
 const format = api.format;
 const affine = @import("affine.zig");
@@ -375,8 +374,6 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
     var stages: stages_mod.Stages = .{};
     var builder = pack.ShardBuilder.init(a);
     defer builder.deinit();
-    const s_gpu = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(s_gpu);
 
     // Per-bank rep tags for `__metadata__` (must match verifyFoldedProj's `<base>.rep`).
     var rep_tags = std.ArrayList([2][]const u8).empty;
@@ -431,7 +428,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
                 if (p.in_dim % 16 != 0 or p.out_dim % 16 != 0) return error.FoldRateUnsupported;
                 var name_buf: [384]u8 = undefined;
                 const sign_name = try std.fmt.bufPrint(&name_buf, "{s}", .{out_base});
-                var d = try drv.quantizeDense(a, s_gpu, cpu_pool, w, null, p.in_dim, p.out_dim, opts.rate, opts.pin_pass, sign_name, &stages);
+                var d = try drv.quantizeDense(a, cpu_pool, w, null, p.in_dim, p.out_dim, opts.rate, opts.pin_pass, sign_name, &stages);
                 defer d.deinit(a);
                 try addStqBank(&builder, out_base, d, p.in_dim, p.out_dim, opts.rate);
                 n_stq += 1;

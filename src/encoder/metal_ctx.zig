@@ -59,7 +59,7 @@ pub const ReusableBuf = struct {
     }
 };
 
-const PoolEntry = struct {
+pub const PoolEntry = struct {
     buf: metal.Buffer,
     cap: usize,
 };

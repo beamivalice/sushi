@@ -704,7 +704,7 @@ pub fn run(
             lf = try fisher.loadLayer(allocator, io, dir, layer, geom.experts, geom.hidden, geom.inter);
             layer_policy.fisher = &lf.?;
         }
-        const stats = try convert.convertQwenLayer(allocator, s, io, out, &src, layer, false, geometry, layer_policy, hs);
+        const stats = try convert.convertQwenLayer(allocator, io, out, &src, layer, false, geometry, layer_policy, hs);
         const convert_done = stages_mod.nowNs();
         summary.layers_written += 1;
         summary.gate_up_identity += stats.gate_up_identity;
@@ -732,7 +732,7 @@ pub fn run(
         if (!layerShardComplete(allocator, io, out, name, shard.mtp_prefix, 0)) {
             out.deleteFile(io, name) catch {};
             const hs = if (calibrator) |c| try c.begin(c.ctx, 0, true) else null;
-            const stats = try convert.convertQwenLayer(allocator, s, io, out, &src, 0, true, geometry, policy, hs);
+            const stats = try convert.convertQwenLayer(allocator, io, out, &src, 0, true, geometry, policy, hs);
             summary.mtp_written = true;
             summary.gate_up_identity += stats.gate_up_identity;
             summary.down_identity += stats.down_identity;

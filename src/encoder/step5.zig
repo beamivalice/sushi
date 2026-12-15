@@ -1174,7 +1174,7 @@ test "step5 convert: identity-Hessian pack decodes near source and matches singl
         const w = try a.alloc(f32, loc.shape[0] * loc.shape[1]);
         defer a.free(w);
         try src.readLinearPublic(a, base, loc.shape[0], loc.shape[1], w);
-        var alone = try drv.quantizeDense(a, mlx.gpuStream(), pool, w, null, loc.shape[1], loc.shape[0], default_trunk_rate, encode.default_pin_pass, base, &stages);
+        var alone = try drv.quantizeDense(a, pool, w, null, loc.shape[1], loc.shape[0], default_trunk_rate, encode.default_pin_pass, base, &stages);
         defer alone.deinit(a);
         try testing.expectEqualSlices(u16, alone.trellis, st.slice(u16, pk.get(try std.fmt.bufPrint(&wb, "{s}.trellis", .{base})).?));
         try testing.expectEqualSlices(u16, alone.suh, st.slice(u16, pk.get(try std.fmt.bufPrint(&wb, "{s}.suh", .{base})).?));

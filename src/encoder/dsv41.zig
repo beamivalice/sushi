@@ -207,7 +207,7 @@ const TrunkWriter = struct {
         try self.src.readLinearPublic(self.a, base, out, in, w);
         const h = try self.gramFor(sums, gram_key, in * in);
         if (h == null) self.identity += 1;
-        var d = try quantizeDensePrec(self.a, self.s, self.pool, w, h, in, out, self.rate, self.opts.pin_pass, base, &self.stages, self.opts.factor_precision);
+        var d = try quantizeDensePrec(self.a, self.pool, w, h, in, out, self.rate, self.opts.pin_pass, base, &self.stages, self.opts.factor_precision);
         defer d.deinit(self.a);
         try self.addBank(base, d, &.{}, in, out, self.rate);
         try self.markBase(base);
@@ -240,7 +240,7 @@ const TrunkWriter = struct {
             for (0..in) |r| @memcpy(part[r * ol ..][0..ol], w[r * rows + g * ol ..][0..ol]);
             var nb: [192]u8 = undefined;
             const name = try std.fmt.bufPrint(&nb, "{s}@{d}", .{ base, g });
-            var d = try quantizeDensePrec(self.a, self.s, self.pool, part, if (all) |x| x[g * in * in ..][0 .. in * in] else null, in, ol, self.rate, self.opts.pin_pass, name, &self.stages, self.opts.factor_precision);
+            var d = try quantizeDensePrec(self.a, self.pool, part, if (all) |x| x[g * in * in ..][0 .. in * in] else null, in, ol, self.rate, self.opts.pin_pass, name, &self.stages, self.opts.factor_precision);
             defer d.deinit(self.a);
             @memcpy(tr[g * tiles ..][0..tiles], d.trellis);
             @memcpy(suh[g * in ..][0..in], d.suh);
@@ -739,7 +739,7 @@ fn convertExperts(a: std.mem.Allocator, io: std.Io, s: mlx.mlx_stream, out: std.
         .{ "hessian_min_rows", try std.fmt.bufPrint(&rows_buf, "{d}", .{opts.min_rows}) },
         .{ "pin_pass", try std.fmt.bufPrint(&pin_buf, "{d}", .{opts.pin_pass}) },
     };
-    return convert.convertQwenLayer(a, s, io, out, src, unit.layer, unit.stage, geom, .{
+    return convert.convertQwenLayer(a, io, out, src, unit.layer, unit.stage, geom, .{
         .rate = widest,
         .dec = expert_dec,
         .min_rows = opts.min_rows,

@@ -2,7 +2,6 @@
 //! the float64 CPU oracle), the scalar trellis search, and the PAIR1 per-rate search plan bench. Run by `sushi-ubench`,
 //! never by a test.
 const std = @import("std");
-const mlx = @import("mlx_host").mlx;
 const report = @import("mlx_host").report;
 const format = @import("sushi_exl3").format;
 const codebook_tables = @import("sushi_exl3").codebook_tables;
@@ -95,7 +94,6 @@ pub const search: report.Bench = .{
 };
 
 const SearchRung = struct {
-    s: mlx.mlx_stream,
     tiles: []const f32,
     packed_out: []u16,
     recon: []f32,
@@ -108,7 +106,7 @@ fn searchSample(c: SearchRung, _: usize) anyerror!f64 {
     const rate: format.Rate = .{ .n = 40 };
     const dec: format.Decode = .{ .codebook = .mcg, .window = .w15 };
     const t0 = stages.nowNs();
-    for (0..c.steps) |_| try metal_search.encodeTiles(std.heap.page_allocator, c.s, rate, dec, c.tiles, c.packed_out, c.recon, @import("encode.zig").full_pin_pass);
+    for (0..c.steps) |_| try metal_search.encodeTiles(std.heap.page_allocator, rate, dec, c.tiles, c.packed_out, c.recon, @import("encode.zig").full_pin_pass);
     const dt = stages.nowNs() - t0;
     return @as(f64, @floatFromInt(dt)) / @as(f64, @floatFromInt(c.steps * SEARCH_TILES));
 }
@@ -124,7 +122,7 @@ fn runSearch(run: *report.Run) anyerror!void {
     defer alloc.free(packed_out);
     const recon = try alloc.alloc(f32, SEARCH_TILES * metal_search.tile_len);
     defer alloc.free(recon);
-    const c: SearchRung = .{ .s = mlx.gpuStream(), .tiles = tiles, .packed_out = packed_out, .recon = recon, .steps = run.steps(50) };
+    const c: SearchRung = .{ .tiles = tiles, .packed_out = packed_out, .recon = recon, .steps = run.steps(50) };
     try run.interleave("K2.5 mcg w15, 4096 tiles", c, searchSample);
 }
 
@@ -163,7 +161,6 @@ fn altPair1Plan(n: u32) pair_kernel.Plan {
 }
 
 const Pair1Rung = struct {
-    s: mlx.mlx_stream,
     rate: format.Rate,
     pair1_dec: format.Decode,
     spec1_dec: format.Decode,
@@ -182,14 +179,13 @@ fn pair1Sample(c: Pair1Rung, arm: usize) anyerror!f64 {
     metal_search.pair_plan_override = if (arm == 1) c.alt_plan else null;
     const out_slice = c.packed_out[0 .. c.n_tiles * c.rate.n];
     const t0 = stages.nowNs();
-    for (0..c.steps) |_| try metal_search.encodeTiles(std.heap.page_allocator, c.s, c.rate, dec, c.tiles, out_slice, c.recon, c.pin_pass);
+    for (0..c.steps) |_| try metal_search.encodeTiles(std.heap.page_allocator, c.rate, dec, c.tiles, out_slice, c.recon, c.pin_pass);
     const dt = stages.nowNs() - t0;
     return @as(f64, @floatFromInt(dt)) / @as(f64, @floatFromInt(c.steps * c.n_tiles));
 }
 
 fn runPair1(run: *report.Run) anyerror!void {
     const alloc = std.heap.page_allocator;
-    const s = mlx.gpuStream();
     const pin_pass: u32 = if (run.opt("pin")) |v| std.fmt.parseUnsigned(u32, v, 10) catch return error.BadOpt else encode.default_pin_pass;
     if (!encode.validPinPass(pin_pass)) return error.BadOpt;
     const n_tiles: usize = if (run.opt("tiles")) |v| std.fmt.parseUnsigned(usize, v, 10) catch return error.BadOpt else PAIR1_DEFAULT_TILES;
@@ -233,9 +229,9 @@ fn runPair1(run: *report.Run) anyerror!void {
             defer metal_search.pair_plan_override = null;
             const ct = tiles[0 .. check_tiles * metal_search.tile_len];
             metal_search.pair_plan_override = null;
-            try metal_search.encodeTiles(alloc, s, rate, pair1_dec, ct, check_p_ship[0 .. check_tiles * n], check_r_ship[0 .. check_tiles * metal_search.tile_len], pin_pass);
+            try metal_search.encodeTiles(alloc, rate, pair1_dec, ct, check_p_ship[0 .. check_tiles * n], check_r_ship[0 .. check_tiles * metal_search.tile_len], pin_pass);
             metal_search.pair_plan_override = alt;
-            try metal_search.encodeTiles(alloc, s, rate, pair1_dec, ct, check_p_alt[0 .. check_tiles * n], check_r_alt[0 .. check_tiles * metal_search.tile_len], pin_pass);
+            try metal_search.encodeTiles(alloc, rate, pair1_dec, ct, check_p_alt[0 .. check_tiles * n], check_r_alt[0 .. check_tiles * metal_search.tile_len], pin_pass);
             if (!std.mem.eql(u16, check_p_ship[0 .. check_tiles * n], check_p_alt[0 .. check_tiles * n]) or
                 !std.mem.eql(u8, std.mem.sliceAsBytes(check_r_ship[0 .. check_tiles * metal_search.tile_len]), std.mem.sliceAsBytes(check_r_alt[0 .. check_tiles * metal_search.tile_len])))
             {
@@ -245,7 +241,6 @@ fn runPair1(run: *report.Run) anyerror!void {
 
         const label = try std.fmt.allocPrint(run.a, "n{d} ({d},{d},{d} vs {d},{d},{d})", .{ n, ship.tiles, ship.threads, ship.table_rows, alt.tiles, alt.threads, alt.table_rows });
         const c: Pair1Rung = .{
-            .s = s,
             .rate = rate,
             .pair1_dec = pair1_dec,
             .spec1_dec = spec1_dec,
