@@ -783,6 +783,10 @@ pub fn StqWriter(comptime Arch: type) type {
         }
 
         pub fn writeUnit(self: *Self, unit: Arch.Unit, file: []const u8, perm: ?[]const u32) !void {
+            return self.writeUnitWith(unit, file, perm, null);
+        }
+
+        fn writeUnitWith(self: *Self, unit: Arch.Unit, file: []const u8, perm: ?[]const u32, async_writer: ?*convert.AsyncWriter) !void {
             const names = try self.unitNames(unit);
             defer self.a.free(names);
             var b = pack.ShardBuilder.init(self.a);
@@ -804,7 +808,11 @@ pub fn StqWriter(comptime Arch: type) type {
             self.summary.bytes_written += b.size();
             var k_buf: [16]u8 = undefined;
             const md = self.metadata(&k_buf, Arch.unitRate(self.cfg, self.opts, unit));
-            try b.flush(self.io, self.out, file, &md);
+            if (async_writer) |aw| {
+                try aw.submitShard(&b, file, &md);
+            } else {
+                try b.flush(self.io, self.out, file, &md);
+            }
             Arch.onUnitWritten(self.cfg, self.summary, unit);
         }
 
@@ -965,7 +973,7 @@ pub fn StqWriter(comptime Arch: type) type {
 
         pub fn writeExperts(self: *Self, layer: u32, classes: []const convert.Class, file: []const u8) !void {
             const g = try Arch.expertGeometry(self.src, layer);
-            if (self.opts.codes != .synthetic) return self.searchExperts(layer, classes, file, g);
+            if (self.opts.codes != .synthetic) return self.searchExperts(layer, classes, file, g, null);
 
             const rms = try Arch.readExpert0Rms(self.a, self.src, layer, g);
             const dims = [3][2]usize{ .{ g.in, g.inter }, .{ g.in, g.inter }, .{ g.inter, g.in } };
@@ -1009,7 +1017,7 @@ pub fn StqWriter(comptime Arch: type) type {
             self.summary.expert_groups += groups.len;
         }
 
-        fn searchExperts(self: *Self, layer: u32, classes: []const convert.Class, file: []const u8, g: ExpertGeom) !void {
+        fn searchExperts(self: *Self, layer: u32, classes: []const convert.Class, file: []const u8, g: ExpertGeom, async_writer: ?*convert.AsyncWriter) !void {
             var widest = format.Rate{ .n = 0 };
             for (classes) |c| widest.n = @max(widest.n, @max(c.gate_up.n, c.down.n));
             var tok_buf: [24]u8 = undefined;
@@ -1058,10 +1066,12 @@ pub fn StqWriter(comptime Arch: type) type {
                 .classes = classes,
                 .arch = Arch.convert_arch,
                 .naming = .{ .nest = try std.fmt.bufPrint(&nest_buf, "model.layers.{d}", .{layer}), .file = file, .pair_major = self.pair_major },
+                .double_buffer = async_writer != null,
+                .async_writer = async_writer,
             }, if (rh) |*r| r.hessianSource() else null);
             self.stages.merge(&stats.stages);
             self.summary.short_banks += if (self.opts.codes == .capture) stats.gate_up_identity + stats.down_identity else 0;
-            self.summary.bytes_written += try fileBytes(self.io, self.out, file);
+            if (async_writer == null) self.summary.bytes_written += try fileBytes(self.io, self.out, file);
             self.summary.expert_layers += 1;
             self.summary.expert_groups += classes.len;
         }
@@ -1095,6 +1105,10 @@ pub fn StqWriter(comptime Arch: type) type {
         pub fn runExperts(self: *Self, layers: []const u32, perms: []?[]u32, widest: *format.Rate, sink: ?Sink) !void {
             const total_layers = Arch.numLayers(self.cfg);
             const num_experts = Arch.numExperts(self.cfg);
+            var aw = convert.AsyncWriter.init(self.a, self.io, self.out);
+            defer aw.deinit();
+            var written_async = std.ArrayList(u32).empty;
+            defer written_async.deinit(self.a);
             for (layers, perms) |layer, *perm| {
                 if (!Arch.isMoeLayer(self.cfg, layer)) continue;
                 const t0 = std.Io.Timestamp.now(self.io, .awake);
@@ -1112,15 +1126,28 @@ pub fn StqWriter(comptime Arch: type) type {
                     self.summary.experts_resumed += 1;
                     continue;
                 }
-                try self.writeExperts(layer, classes, file);
+                if (self.opts.codes != .synthetic) {
+                    const g = try Arch.expertGeometry(self.src, layer);
+                    try self.searchExperts(layer, classes, file, g, &aw);
+                    try written_async.append(self.a, layer);
+                    if (metal_ctx.default()) |mctx| mctx.drainPool() else |_| {}
+                } else {
+                    try self.writeExperts(layer, classes, file);
+                }
                 say(sink, "layer {d}/{d} experts: {d:.1} s", .{ layer + 1, total_layers, secondsBetween(t0, std.Io.Timestamp.now(self.io, .awake)) });
                 sayStages(sink, "experts stages", &self.stages);
                 self.stages = .{};
             }
+            try aw.wait();
+            for (written_async.items) |layer| {
+                var eb: [64]u8 = undefined;
+                const file = try layerExpertsFile(&eb, layer);
+                self.summary.bytes_written += try fileBytes(self.io, self.out, file);
+            }
         }
 
         /// Filters `pending` against already-resumed shards, runs batched trunk rounding for non-synthetic runs,
-        /// and writes every remaining unit shard.
+        /// and writes every remaining unit shard (overlapping disk I/O via `AsyncWriter`).
         pub fn runUnits(self: *Self, pending: *std.ArrayList(PendingUnit), sink: ?Sink) !void {
             var units = std.ArrayList(Arch.Unit).empty;
             defer units.deinit(self.a);
@@ -1141,7 +1168,10 @@ pub fn StqWriter(comptime Arch: type) type {
                 say(sink, "trunk banks: {d:.1} s", .{secondsBetween(t0, std.Io.Timestamp.now(self.io, .awake))});
                 sayStages(sink, "trunk stages", &self.stages);
             }
-            for (pending.items) |p| try self.writeUnit(p.unit, p.file, p.perm);
+            var aw = convert.AsyncWriter.init(self.a, self.io, self.out);
+            defer aw.deinit();
+            for (pending.items) |p| try self.writeUnitWith(p.unit, p.file, p.perm, &aw);
+            try aw.wait();
         }
     };
 }

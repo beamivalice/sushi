@@ -682,7 +682,7 @@ fn isLayerOrStage(name: []const u8) bool {
 
 /// A block's trunk: every on-grid linear as a SPEC1 bank at the writer's rate, the grouped `wo_a`, the router in group order, the
 /// rest as stored.
-fn writeBlockTrunk(tw: *TrunkWriter, io: std.Io, out: std.Io.Dir, prefix: []const u8, sums: ?*const Sums, sum_prefix: []const u8, groups: usize, perm: []const u32, file: []const u8) !void {
+fn writeBlockTrunk(tw: *TrunkWriter, io: std.Io, out: std.Io.Dir, prefix: []const u8, sums: ?*const Sums, sum_prefix: []const u8, groups: usize, perm: []const u32, file: []const u8, async_writer: ?*convert.AsyncWriter) !void {
     for (block_linears) |l| {
         var bb: [192]u8 = undefined;
         var gb: [192]u8 = undefined;
@@ -695,7 +695,11 @@ fn writeBlockTrunk(tw: *TrunkWriter, io: std.Io, out: std.Io.Dir, prefix: []cons
     try tw.groupedWoA(try std.fmt.bufPrint(&bb, "{s}.attn.wo_a", .{prefix}), sums, try std.fmt.bufPrint(&gb, "{s}.wo_a_in", .{sum_prefix}), groups);
     try tw.router(prefix, perm);
     try tw.rest(prefix, isRoutedOrEngramTable);
-    try tw.flush(io, out, file);
+    if (async_writer) |aw| {
+        try tw.flushAsync(aw, file);
+    } else {
+        try tw.flush(io, out, file);
+    }
 }
 
 // ── the routed experts of one block ─────────────────────────────────────────────────────────────────
@@ -1258,7 +1262,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
                 defer sums.deinit(a);
                 var pb: [32]u8 = undefined;
                 const prefix = try std.fmt.bufPrint(&pb, "layers.{d}", .{layer});
-                try writeBlockTrunk(&tw, io, out, prefix, &sums, prefix, cfg.o_groups, perm, tf);
+                try writeBlockTrunk(&tw, io, out, prefix, &sums, prefix, cfg.o_groups, perm, tf, null);
             }
             summary.trunk_identity += tw.identity;
             sayStages(sink, "layer trunk", layer, &tw.stages, seconds(t0, io));
@@ -1269,7 +1273,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
     try async_writer.wait();
     if (opts.only_layers != null) return summary;
 
-    if (cfg.n_mtp > 0 and cfg.dspark.block > 0) try convertStages(a, io, &opts, &cfg, &src, out, pool, &summary, sink);
+    if (cfg.n_mtp > 0 and cfg.dspark.block > 0) try convertStages(a, io, &opts, &cfg, &src, out, pool, &summary, sink, if (opts.double_buffer) &async_writer else null);
 
     if (!exists(io, out, globals_file)) {
         const t0 = std.Io.Timestamp.now(io, .awake);
@@ -1330,7 +1334,7 @@ fn writeEmbed(tw: *TrunkWriter) !void {
     try tw.mark("embed.weight");
 }
 
-fn convertStages(a: std.mem.Allocator, io: std.Io, opts: *const Options, cfg: *const dsv_cfg.Config, src: *const source.SafetensorsSource, out: std.Io.Dir, pool: *pool_mod.Pool, summary: *Summary, sink: ?Sink) !void {
+fn convertStages(a: std.mem.Allocator, io: std.Io, opts: *const Options, cfg: *const dsv_cfg.Config, src: *const source.SafetensorsSource, out: std.Io.Dir, pool: *pool_mod.Pool, summary: *Summary, sink: ?Sink, async_writer: ?*convert.AsyncWriter) !void {
     const dspark_dir = try std.fmt.allocPrint(a, "{s}/.dspark", .{opts.out_dir});
     defer a.free(dspark_dir);
     try io_util.makeDirPath(io, dspark_dir);
@@ -1379,7 +1383,7 @@ fn convertStages(a: std.mem.Allocator, io: std.Io, opts: *const Options, cfg: *c
                 .classes = classes,
                 .nest = try std.fmt.bufPrint(&nest_buf, "mtp.{d}", .{si}),
                 .file = ef,
-            }, null);
+            }, async_writer);
             addStats(summary, stats);
             sayStages(sink, "stage experts", si, &stats.stages, seconds(t0, io));
         }
@@ -1391,12 +1395,14 @@ fn convertStages(a: std.mem.Allocator, io: std.Io, opts: *const Options, cfg: *c
             var sb: [32]u8 = undefined;
             const prefix = try std.fmt.bufPrint(&pb, "mtp.{d}", .{si});
             const sum_prefix = try std.fmt.bufPrint(&sb, "layers.{d}", .{cfg.layers + si});
-            try writeBlockTrunk(&tw, io, out, prefix, &sums, sum_prefix, cfg.o_groups, classes[0].ids, tf);
+            try writeBlockTrunk(&tw, io, out, prefix, &sums, sum_prefix, cfg.o_groups, classes[0].ids, tf, async_writer);
             summary.trunk_identity += tw.identity;
             sayStages(sink, "stage trunk", si, &tw.stages, seconds(t0, io));
         }
         summary.stages_written += 1;
+        if (metal_ctx.default()) |mctx| mctx.drainPool() else |_| {}
     }
+    if (async_writer) |aw| try aw.wait();
 }
 
 // ── tests ───────────────────────────────────────────────────────────────────────────────────────────

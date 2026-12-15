@@ -76,11 +76,11 @@ pub const AsyncWriter = struct {
                 prov_pairs: [][2][]const u8,
                 prov_owned: [][]u8,
             },
-            trunk: struct {
+            shard: struct {
                 builder: pack.ShardBuilder,
                 file: []u8,
-                k_text: []u8,
-                version: []u8,
+                meta_pairs: [][2][]const u8,
+                meta_owned: [][]u8,
             },
         };
 
@@ -97,11 +97,12 @@ pub const AsyncWriter = struct {
                     a.free(g.prov_owned);
                     a.free(g.prov_pairs);
                 },
-                .trunk => |*t| {
-                    t.builder.deinit();
-                    a.free(t.file);
-                    a.free(t.k_text);
-                    a.free(t.version);
+                .shard => |*s| {
+                    s.builder.deinit();
+                    a.free(s.file);
+                    for (s.meta_owned) |m| a.free(m);
+                    a.free(s.meta_owned);
+                    a.free(s.meta_pairs);
                 },
             }
             a.destroy(self);
@@ -122,14 +123,8 @@ pub const AsyncWriter = struct {
                         self.err = e;
                     };
                 },
-                .trunk => |*t| {
-                    t.builder.flush(self.io, self.dir, t.file, &.{
-                        .{ "format", "stq" },
-                        .{ "codebook", "spec1" },
-                        .{ "codebook_table", "spec1-w15" },
-                        .{ "k", t.k_text },
-                        .{ "encoder", t.version },
-                    }) catch |e| {
+                .shard => |*s| {
+                    s.builder.flush(self.io, self.dir, s.file, s.meta_pairs) catch |e| {
                         self.err = e;
                     };
                 },
@@ -209,33 +204,44 @@ pub const AsyncWriter = struct {
         self.active = job;
     }
 
-    /// Moves `builder.*` into the background writer (resetting `builder.*` to empty) on success.
-    pub fn submitTrunk(
+    /// Moves `builder.*` into the background writer with arbitrary safetensors metadata pairs
+    /// (resetting `builder.*` to empty) on success; on error caller retains ownership of `builder.*`.
+    pub fn submitShard(
         self: *AsyncWriter,
         builder: *pack.ShardBuilder,
         file_name: []const u8,
-        k_text: []const u8,
-        version: []const u8,
+        metadata: []const [2][]const u8,
     ) !void {
         try self.wait();
         const a = self.allocator;
         const file = try a.dupe(u8, file_name);
         errdefer a.free(file);
-        const kt = try a.dupe(u8, k_text);
-        errdefer a.free(kt);
-        const ver = try a.dupe(u8, version);
-        errdefer a.free(ver);
+        const meta_pairs = try a.alloc([2][]const u8, metadata.len);
+        errdefer a.free(meta_pairs);
+        const meta_owned = try a.alloc([]u8, metadata.len * 2);
+        errdefer a.free(meta_owned);
+        var owned_n: usize = 0;
+        errdefer for (meta_owned[0..owned_n]) |s| a.free(s);
+        for (metadata, 0..) |m, i| {
+            const k = try a.dupe(u8, m[0]);
+            meta_owned[owned_n] = k;
+            owned_n += 1;
+            const v = try a.dupe(u8, m[1]);
+            meta_owned[owned_n] = v;
+            owned_n += 1;
+            meta_pairs[i] = .{ k, v };
+        }
         const job = try a.create(Job);
         errdefer a.destroy(job);
         job.* = .{
             .allocator = a,
             .io = self.io,
             .dir = self.dir,
-            .payload = .{ .trunk = .{
+            .payload = .{ .shard = .{
                 .builder = builder.*,
                 .file = file,
-                .k_text = kt,
-                .version = ver,
+                .meta_pairs = meta_pairs,
+                .meta_owned = meta_owned,
             } },
         };
         self.thread = std.Thread.spawn(.{}, Job.run, .{job}) catch |e| {
@@ -244,6 +250,23 @@ pub const AsyncWriter = struct {
         };
         builder.* = pack.ShardBuilder.init(a);
         self.active = job;
+    }
+
+    /// Moves `builder.*` into the background writer (resetting `builder.*` to empty) on success.
+    pub fn submitTrunk(
+        self: *AsyncWriter,
+        builder: *pack.ShardBuilder,
+        file_name: []const u8,
+        k_text: []const u8,
+        version: []const u8,
+    ) !void {
+        return self.submitShard(builder, file_name, &.{
+            .{ "format", "stq" },
+            .{ "codebook", "spec1" },
+            .{ "codebook_table", "spec1-w15" },
+            .{ "k", k_text },
+            .{ "encoder", version },
+        });
     }
 };
 

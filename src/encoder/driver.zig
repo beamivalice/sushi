@@ -696,6 +696,9 @@ pub fn run(
         var layer_policy = policy;
         layer_policy.classes = if (opts.plan) |p| p.classes(layer) else null;
         layer_policy.target = opts.target_boundaries != null or opts.target_in_run;
+        // Overlap host prep 3 units ahead when not in compensated-target mode; shard write stays
+        // synchronous (`async_writer == null`) because `calibrator.done` advances over the written shard.
+        layer_policy.double_buffer = !layer_policy.target;
         var lf: ?fisher.LayerFisher = null;
         defer if (lf) |*f| f.deinit();
         if (opts.fisher_dir) |dir| {
