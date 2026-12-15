@@ -1893,3 +1893,90 @@ test "convert: LayerSession incremental primeOne matches direct prep and cleans 
     _ = try sess_c.primeOne();
     sess_c.deinit();
 }
+
+test "convert: Fisher Scaler indexes LayerFisher by source expert id under permuted rate groups" {
+    const t = std.testing;
+    const io = t.io;
+    const a = t.allocator;
+    var prng = std.Random.DefaultPrng.init(0x2026_f154);
+    var src_dir = t.tmpDir(.{});
+    defer src_dir.cleanup();
+    try tiny.writeSource(a, io, src_dir.dir, &prng, "model.language_model.layers");
+    var src = try source.SafetensorsSource.open(a, io, src_dir.dir);
+    defer src.deinit();
+    var out_dir = t.tmpDir(.{});
+    defer out_dir.cleanup();
+
+    const geom = Geometry{ .experts = tiny.experts, .hidden = tiny.hidden, .inter = tiny.inter };
+    // Permuted rate plan: group 0 starts with source expert 2 (NOT expert 0), group 1 holds [0, 1].
+    const g0_ids = [_]u32{2};
+    const g1_ids = [_]u32{ 0, 1 };
+    const classes = [_]Class{
+        .{ .gate_up = .{ .n = 32 }, .down = .{ .n = 32 }, .ids = &g0_ids },
+        .{ .gate_up = .{ .n = 40 }, .down = .{ .n = 40 }, .ids = &g1_ids },
+    };
+
+    var lf = fisher_mod.LayerFisher{
+        .allocator = a,
+        .experts = geom.experts,
+        .hidden = geom.hidden,
+        .inter = geom.inter,
+        .gate = try a.alloc(f32, geom.experts * geom.inter),
+        .up = try a.alloc(f32, geom.experts * geom.inter),
+        .down = try a.alloc(f32, geom.experts * geom.hidden),
+    };
+    defer lf.deinit();
+    @memset(lf.gate, 1.0);
+    @memset(lf.up, 1.0);
+    @memset(lf.down, 1.0);
+    // Distinct hot channel per (role, source expert id): expert e spikes channel 3*e + role_idx.
+    for (0..geom.experts) |e| {
+        lf.gate[e * geom.inter + 3 * e + 0] = 1000.0;
+        lf.up[e * geom.inter + 3 * e + 1] = 1000.0;
+        lf.down[e * geom.hidden + 3 * e + 2] = 1000.0;
+    }
+
+    var fixed = FixedHessians{ .rows = 500, .scale = 40 };
+    const sess = try LayerSession.init(a, io, out_dir.dir, &src, 0, false, geom, .{
+        .rate = .{ .n = 40 },
+        .dec = .{ .codebook = .pair1, .window = .w16, .table = api.codebook_tables.indexOf("pair1-w16-v1") },
+        .batch = 2,
+        .classes = &classes,
+        .fisher = &lf,
+        .double_buffer = true,
+    }, fixed.source());
+    defer sess.deinit();
+
+    // Prime leading units (unit 0: group 0 gate/up = source expert 2; unit 1: group 0 down = source expert 2;
+    // unit 2: group 1 gate/up = source experts [0, 1]).
+    while (try sess.primeOne()) {}
+    try t.expectEqual(@as(usize, 3), sess.primed);
+
+    const w_buf = try a.alloc(f32, geom.hidden * geom.inter);
+    defer a.free(w_buf);
+    const want_sc = try a.alloc(f32, @max(geom.hidden, geom.inter));
+    defer a.free(want_sc);
+
+    for (0..sess.primed) |k| {
+        sess.slots_buf[k].thread.?.join();
+        sess.slots_buf[k].thread = null;
+        try t.expectEqual(@as(?anyerror, null), sess.slots_buf[k].err);
+        const slot = &sess.slots_buf[k];
+        const d = sess.ly.dims(slot.unit.down);
+        for (0..slot.tensors()) |ti| {
+            const role_t = Layer.role(slot, ti);
+            const src_e = Layer.expertOf(slot, ti);
+            try src.readExpertPublic(a, .qwen4_exp, 0, false, role_t, src_e, d[0], d[1], w_buf[0 .. d[0] * d[1]]);
+            fisher_mod.scales(w_buf[0 .. d[0] * d[1]], d[0], d[1], lf.row(role_t, src_e), want_sc[0..d[1]]);
+            const got_sc = slot.jobs[ti].out_scales orelse return error.TestUnexpectedResult;
+            try t.expectEqualSlices(f32, want_sc[0..d[1]], got_sc);
+            // Explicitly ensure group 0 (slot index 0) did NOT mistakenly read source expert 0's Fisher!
+            if (k < 2) {
+                try t.expectEqual(@as(usize, 2), src_e);
+                var wrong_sc: [tiny.hidden]f32 = undefined;
+                fisher_mod.scales(w_buf[0 .. d[0] * d[1]], d[0], d[1], lf.row(role_t, 0), wrong_sc[0..d[1]]);
+                try t.expect(!std.mem.eql(f32, wrong_sc[0..d[1]], got_sc));
+            }
+        }
+    }
+}

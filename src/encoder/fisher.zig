@@ -73,7 +73,12 @@ pub fn npyF32(allocator: std.mem.Allocator, bytes: []const u8, want: []const usi
     const data = bytes[at + header_len ..];
     if (data.len != count * 4) return error.FisherFileInvalid;
     const out = try allocator.alloc(f32, count);
-    for (out, 0..) |*v, i| v.* = @bitCast(std.mem.readInt(u32, data[i * 4 ..][0..4], .little));
+    errdefer allocator.free(out);
+    for (out, 0..) |*v, i| {
+        const val: f32 = @bitCast(std.mem.readInt(u32, data[i * 4 ..][0..4], .little));
+        if (!std.math.isFinite(val) or val < 0) return error.FisherFileInvalid;
+        v.* = val;
+    }
     return out;
 }
 
@@ -99,27 +104,98 @@ pub fn loadLayer(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, laye
     return .{ .allocator = allocator, .experts = experts, .hidden = hidden, .inter = inter, .gate = gate, .up = up, .down = down };
 }
 
+/// Squared Jacobian norms under isotropic output gradients. z and u are [rows, inter],
+/// public down is [inter, hidden]. A saturated DeepSeek clamp has zero derivative.
+pub fn swigluLocalFisher(z: []const f32, u: []const f32, down: []const f32, weights: ?[]const f32, limit: f32, gate_f: []f32, up_f: []f32) void {
+    const inter = gate_f.len;
+    std.debug.assert(up_f.len == inter);
+    @memset(gate_f, 0);
+    @memset(up_f, 0);
+    if (inter == 0) {
+        std.debug.assert(z.len == 0 and u.len == 0 and down.len == 0);
+        return;
+    }
+    const rows = z.len / inter;
+    const hidden = down.len / inter;
+    std.debug.assert(z.len == rows * inter and u.len == z.len and down.len == inter * hidden);
+    if (weights) |w| std.debug.assert(w.len == rows);
+    if (rows == 0) return;
+    const max_f32: f64 = std.math.floatMax(f32);
+    for (0..inter) |j| {
+        const col = down[j * hidden ..][0..hidden];
+        var acc: Lanes = @splat(0);
+        var k: usize = 0;
+        while (k + lanes <= hidden) : (k += lanes) {
+            const x: Lanes = @floatCast(@as(@Vector(lanes, f32), col[k..][0..lanes].*));
+            acc += x * x;
+        }
+        var norm: f64 = @reduce(.Add, acc);
+        for (col[k..]) |v| norm += @as(f64, v) * v;
+        if (!std.math.isFinite(norm) or norm <= 0) continue;
+        var fg: f64 = 0;
+        var fu: f64 = 0;
+        var valid: usize = 0;
+        for (0..rows) |r| {
+            const i = r * inter + j;
+            const zi = z[i];
+            const ui = u[i];
+            const wi: f32 = if (weights) |ws| ws[r] else 1;
+            if (!std.math.isFinite(zi) or !std.math.isFinite(ui) or !std.math.isFinite(wi)) continue;
+            valid += 1;
+            const w: f64 = wi;
+            const g: f64 = if (limit > 0) @min(zi, limit) else zi;
+            const up: f64 = if (limit > 0) std.math.clamp(ui, -limit, limit) else ui;
+            const sigmoid = 1 / (1 + @exp(-g));
+            const silu = g * sigmoid;
+            const dg = w * up * (sigmoid + silu * (1 - sigmoid));
+            const du = w * silu;
+            if (limit <= 0 or zi < limit) fg += dg * dg;
+            if (limit <= 0 or @abs(ui) < limit) fu += du * du;
+        }
+        if (valid == 0) continue;
+        const factor = norm / @as(f64, @floatFromInt(valid));
+        const gv = factor * fg;
+        const uv = factor * fu;
+        gate_f[j] = if (std.math.isNan(gv) or gv <= 0) 0 else if (gv > max_f32) std.math.floatMax(f32) else @floatCast(gv);
+        up_f[j] = if (std.math.isNan(uv) or uv <= 0) 0 else if (uv > max_f32) std.math.floatMax(f32) else @floatCast(uv);
+    }
+}
+
 /// The output scales of weight `w` [in, out] (row-major) under output Fisher `f`, geometric mean 1. A tensor no
 /// calibration row reached (`f` all zero) keeps the RMS scales t_j ~ c_j^(1/2).
 pub fn scales(w: []const f32, in: usize, out: usize, f: []const f32, t: []f32) void {
     std.debug.assert(w.len == in * out and f.len == out and t.len == out);
     var f_sum: f64 = 0;
-    for (f) |v| f_sum += v;
+    for (f) |v| {
+        if (std.math.isFinite(v) and v > 0) f_sum += v;
+    }
     const f_floor = damp * f_sum / @as(f64, @floatFromInt(out));
     var log_sum: f64 = 0;
     var j: usize = 0;
-    while (j + lanes <= out) : (j += lanes) {
-        var acc: Lanes = @splat(0);
+    // Stream adjacent vectors per row to amortize cache-line and TLB misses on wide experts.
+    // Each channel still accumulates in row order, including the final partial tile.
+    const tile = 256;
+    while (j + lanes <= out) {
+        const count = @min(tile, out - j) / lanes;
+        var sums: [tile / lanes]Lanes = undefined;
+        @memset(sums[0..count], @as(Lanes, @splat(0)));
         for (0..in) |i| {
-            const x: Lanes = @floatCast(@as(@Vector(lanes, f32), w[i * out + j ..][0..lanes].*));
-            acc += x * x;
+            const row = w[i * out + j ..][0 .. count * lanes];
+            for (sums[0..count], 0..) |*acc, b| {
+                const x: Lanes = @floatCast(@as(@Vector(lanes, f32), row[b * lanes ..][0..lanes].*));
+                acc.* += x * x;
+            }
         }
         const n: Lanes = @splat(@as(f64, @floatFromInt(in)));
-        const c = @max(acc / n, @as(Lanes, @splat(1e-30)));
-        inline for (0..lanes) |lane| {
-            const v = if (f_sum > 0) std.math.pow(f64, c[lane], 0.25) * std.math.pow(f64, @as(f64, f[j + lane]) + f_floor, -0.25) else @sqrt(c[lane]);
-            t[j + lane] = @floatCast(v);
-            log_sum += @log(v);
+        for (sums[0..count]) |acc| {
+            const c = @max(acc / n, @as(Lanes, @splat(1e-30)));
+            inline for (0..lanes) |lane| {
+                const fj: f64 = if (std.math.isFinite(f[j + lane]) and f[j + lane] > 0) f[j + lane] else 0;
+                const v = if (f_sum > 0) std.math.pow(f64, c[lane], 0.25) * std.math.pow(f64, fj + f_floor, -0.25) else @sqrt(c[lane]);
+                t[j + lane] = @floatCast(v);
+                log_sum += @log(v);
+            }
+            j += lanes;
         }
     }
     while (j < out) : (j += 1) {
@@ -129,7 +205,8 @@ pub fn scales(w: []const f32, in: usize, out: usize, f: []const f32, t: []f32) v
             c += v * v;
         }
         c = @max(c / @as(f64, @floatFromInt(in)), 1e-30);
-        const v = if (f_sum > 0) std.math.pow(f64, c, 0.25) * std.math.pow(f64, @as(f64, f[j]) + f_floor, -0.25) else @sqrt(c);
+        const fj: f64 = if (std.math.isFinite(f[j]) and f[j] > 0) f[j] else 0;
+        const v = if (f_sum > 0) std.math.pow(f64, c, 0.25) * std.math.pow(f64, fj + f_floor, -0.25) else @sqrt(c);
         t[j] = @floatCast(v);
         log_sum += @log(v);
     }
@@ -258,4 +335,186 @@ fn scalesScalar(w: []const f32, in: usize, out: usize, f: []const f32, t: []f32)
     }
     const g = @exp(log_sum / @as(f64, @floatFromInt(out)));
     for (t) |*v| v.* = @floatCast(@as(f64, v.*) / g);
+}
+
+test "fisher: SwiGLU Jacobian squared agrees with central differences for weighted and uniform routes" {
+    const z = [_]f32{ -1, 0.5, 2, -0.25 };
+    const u = [_]f32{ 0.25, -2, 1, 0.75 };
+    const down = [_]f32{ 1, 2, -1, 0.5, 0.25, 1 };
+    const eps = 1e-4;
+    for ([_]?[]const f32{ null, &.{ 0.5, 0.25 } }) |weights| {
+        var fg: [2]f32 = undefined;
+        var fu: [2]f32 = undefined;
+        swigluLocalFisher(&z, &u, &down, weights, 0, &fg, &fu);
+        for (0..2) |j| for (0..2) |side| {
+            var sum: f64 = 0;
+            for (0..2) |r| {
+                const i = r * 2 + j;
+                const w: f64 = if (weights) |ws| ws[r] else 1;
+                for (down[j * 3 ..][0..3]) |d| {
+                    var y: [2]f64 = undefined;
+                    for ([_]f64{ eps, -eps }, &y) |delta, *v| {
+                        const g = @as(f64, z[i]) + (if (side == 0) delta else 0);
+                        const up = @as(f64, u[i]) + (if (side == 1) delta else 0);
+                        v.* = w * d * up * g / (1 + @exp(-g));
+                    }
+                    const grad = (y[0] - y[1]) / (2 * eps);
+                    sum += grad * grad;
+                }
+            }
+            try std.testing.expectApproxEqRel(sum / 2, @as(f64, if (side == 0) fg[j] else fu[j]), 1e-6);
+        };
+    }
+}
+
+test "fisher: dsv41 NPZ source expert 383 supplies gate, up and down output scales" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = t.allocator;
+    var zip = std.ArrayList(u8).empty;
+    defer zip.deinit(a);
+    try zip.ensureTotalCapacity(a, 384 * (5120 + 2 * 2304) * 4 + 1024);
+    var central: [3]std.zip.CentralDirectoryFileHeader = undefined;
+    const names = [_][]const u8{ "fisher_gate.npy", "fisher_up.npy", "fisher_down.npy" };
+    for (names, &central, 0..) |name, *entry, i| {
+        const width: usize = if (i == 2) 5120 else 2304;
+        const size = 128 + 384 * width * 4;
+        var local = std.mem.zeroes(std.zip.LocalFileHeader);
+        local.signature = std.zip.local_file_header_sig;
+        local.version_needed_to_extract = 20;
+        local.filename_len = @intCast(name.len);
+        local.compressed_size = @intCast(size);
+        local.uncompressed_size = @intCast(size);
+        entry.* = std.mem.zeroes(std.zip.CentralDirectoryFileHeader);
+        entry.signature = std.zip.central_file_header_sig;
+        entry.local_file_header_offset = @intCast(zip.items.len);
+        entry.version_needed_to_extract = 20;
+        entry.filename_len = local.filename_len;
+        entry.compressed_size = local.compressed_size;
+        entry.uncompressed_size = local.uncompressed_size;
+        zip.appendSliceAssumeCapacity(std.mem.asBytes(&local));
+        zip.appendSliceAssumeCapacity(name);
+        const data = zip.addManyAsSliceAssumeCapacity(size);
+        @memset(data, 0);
+        const header = try std.fmt.bufPrint(data[0..128], "\x93NUMPY\x01\x00\x76\x00{{'descr': '<f4', 'fortran_order': False, 'shape': (384, {d}), }}", .{width});
+        @memset(data[header.len..127], ' ');
+        data[127] = '\n';
+        std.mem.writeInt(u32, data[size - 4 ..][0..4], @bitCast(@as(f32, @floatFromInt(i + 1))), .little);
+        entry.crc32 = std.hash.Crc32.hash(data);
+        const offset = entry.local_file_header_offset + @offsetOf(std.zip.LocalFileHeader, "crc32");
+        std.mem.writeInt(u32, zip.items[offset..][0..4], entry.crc32, .little);
+    }
+    var end = std.mem.zeroes(std.zip.EndRecord);
+    end.signature = std.zip.end_record_sig;
+    end.record_count_disk = 3;
+    end.record_count_total = 3;
+    end.central_directory_offset = @intCast(zip.items.len);
+    for (&central, names) |*entry, name| {
+        zip.appendSliceAssumeCapacity(std.mem.asBytes(entry));
+        zip.appendSliceAssumeCapacity(name);
+    }
+    end.central_directory_size = @intCast(zip.items.len - end.central_directory_offset);
+    zip.appendSliceAssumeCapacity(std.mem.asBytes(&end));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "fisher-07.npz", .data = zip.items });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    var layer = try loadLayer(a, t.io, dir, 7, 384, 5120, 2304);
+    defer layer.deinit();
+    for ([_]source.ProjRole{ .gate, .up, .down }, 0..) |role, i| {
+        const f = layer.row(role, 383);
+        try t.expectEqual(@as(f32, @floatFromInt(i + 1)), f[f.len - 1]);
+        try t.expectEqual(0, layer.row(role, 382)[f.len - 1]);
+        const w: [5120]f32 = @splat(1);
+        var out: [5120]f32 = undefined;
+        scales(w[0..f.len], 1, f.len, f, out[0..f.len]);
+        try t.expectApproxEqRel(@sqrt(@sqrt(1 + 100 * @as(f32, @floatFromInt(f.len)))), out[0] / out[f.len - 1], 1e-6);
+        try t.expectApproxEqAbs(@as(f64, 0), @log(@as(f64, out[0])) * @as(f64, @floatFromInt(f.len - 1)) + @log(@as(f64, out[f.len - 1])), 0.001);
+    }
+}
+
+test "fisher: DeepSeek saturation blocks only the clipped branch derivative" {
+    var fg: [2]f32 = undefined;
+    var fu: [2]f32 = undefined;
+    swigluLocalFisher(&.{ 3, 1 }, &.{ 1, -4 }, &.{ 1, 1 }, null, 2, &fg, &fu);
+    const capped = 2 / (1 + @exp(@as(f32, -2)));
+    try std.testing.expectEqual(0, fg[0]);
+    const sigmoid = 1 / (1 + @exp(@as(f32, -1)));
+    const dg = -2 * sigmoid * (2 - sigmoid);
+    try std.testing.expectApproxEqRel(dg * dg, fg[1], 1e-6);
+    try std.testing.expectApproxEqRel(capped * capped, fu[0], 1e-6);
+    try std.testing.expectEqual(0, fu[1]);
+}
+
+test "fisher: npyF32 refuses negative, NaN and Inf values without leaking" {
+    const t = std.testing;
+    const bads = [_]f32{ -0.1, std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) };
+    for (bads) |bad| {
+        var bytes: [128 + 16]u8 = undefined;
+        const header = "{'descr': '<f4', 'fortran_order': False, 'shape': (2, 2), }";
+        @memcpy(bytes[0..6], "\x93NUMPY");
+        bytes[6] = 1;
+        bytes[7] = 0;
+        std.mem.writeInt(u16, bytes[8..10], 118, .little);
+        @memset(bytes[10..128], ' ');
+        @memcpy(bytes[10..][0..header.len], header);
+        bytes[127] = '\n';
+        const vals = [_]f32{ 1.0, 2.0, bad, 3.0 };
+        for (vals, 0..) |v, i| std.mem.writeInt(u32, bytes[128 + i * 4 ..][0..4], @bitCast(v), .little);
+        try t.expectError(error.FisherFileInvalid, npyF32(t.allocator, &bytes, &.{ 2, 2 }));
+    }
+}
+
+test "fisher: swigluLocalFisher and scales guard zero-rows, zero-inter, non-finite inputs, and f32 overflow" {
+    const t = std.testing;
+    // Zero-inter and zero-rows return cleanly without dividing by zero.
+    var empty: [0]f32 = .{};
+    swigluLocalFisher(&.{}, &.{}, &.{}, null, 10, &empty, &empty);
+    var fg2: [2]f32 = .{ 7, 7 };
+    var fu2: [2]f32 = .{ 7, 7 };
+    swigluLocalFisher(&.{}, &.{}, &.{ 1, 2 }, null, 10, &fg2, &fu2);
+    try t.expectEqualSlices(f32, &.{ 0, 0 }, &fg2);
+    try t.expectEqualSlices(f32, &.{ 0, 0 }, &fu2);
+
+    // Non-finite inputs (-Inf / NaN / +Inf) are ignored instead of poisoning outputs with NaN.
+    var fg: [2]f32 = undefined;
+    var fu: [2]f32 = undefined;
+    const z_bad = [_]f32{ -std.math.inf(f32), std.math.nan(f32), 1.0, 0.5 };
+    const u_bad = [_]f32{ 1.0, 1.0, 2.0, -1.0 };
+    const down_ok = [_]f32{ 1.0, 1.0, 2.0, 0.0 };
+    swigluLocalFisher(&z_bad, &u_bad, &down_ok, null, 10.0, &fg, &fu);
+    var fg_ref: [2]f32 = undefined;
+    var fu_ref: [2]f32 = undefined;
+    swigluLocalFisher(&.{ 1.0, 0.5 }, &.{ 2.0, -1.0 }, &down_ok, null, 10.0, &fg_ref, &fu_ref);
+    for (0..2) |j| {
+        try t.expect(std.math.isFinite(fg[j]) and fg[j] >= 0);
+        try t.expect(std.math.isFinite(fu[j]) and fu[j] >= 0);
+        try t.expectApproxEqRel(fg_ref[j], fg[j], 1e-6);
+        try t.expectApproxEqRel(fu_ref[j], fu[j], 1e-6);
+    }
+
+    // Extreme magnitudes that overflow f32 saturate to finite floatMax(f32), keeping scales finite with geomean 1.
+    const z_big = [_]f32{ 1e15, 1.0 };
+    const u_big = [_]f32{ 1e15, 1.0 };
+    const down_big = [_]f32{ 1e15, 1.0 };
+    swigluLocalFisher(&z_big, &u_big, &down_big, null, 0, &fg, &fu);
+    try t.expectEqual(std.math.floatMax(f32), fg[0]);
+    try t.expectEqual(std.math.floatMax(f32), fu[0]);
+    const w = [_]f32{ 1, 1, 1, 1 };
+    var sc: [2]f32 = undefined;
+    scales(&w, 2, 2, &fg, &sc);
+    for (sc) |v| try t.expect(std.math.isFinite(v) and v > 0);
+    try t.expectApproxEqAbs(@as(f64, 0), @log(@as(f64, sc[0])) + @log(@as(f64, sc[1])), 1e-5);
+
+    // Non-finite or negative Fisher entries passed directly to scales never produce NaN.
+    const f_poison = [_]f32{ -5.0, std.math.nan(f32), std.math.inf(f32), 2.0 };
+    const w4: [8]f32 = @splat(1.0);
+    var sc4: [4]f32 = undefined;
+    scales(&w4, 2, 4, &f_poison, &sc4);
+    var log_sum: f64 = 0;
+    for (sc4) |v| {
+        try t.expect(std.math.isFinite(v) and v > 0);
+        log_sum += @log(@as(f64, v));
+    }
+    try t.expectApproxEqAbs(@as(f64, 0), log_sum, 1e-5);
 }

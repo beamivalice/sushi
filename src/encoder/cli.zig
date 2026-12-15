@@ -47,6 +47,7 @@ pub const ArgError = error{
     Pair1DrafterRateUnsupported,
     CalibWindowsMissing,
     CalibSourceConflict,
+    FisherSourceConflict,
     MissingIn,
     MissingStq,
 };
@@ -96,6 +97,7 @@ pub const Options = struct {
     trunk: driver.TrunkMode = .gptq,
     trunk_given: bool = false,
     fisher_dir: []const u8 = "",
+    fisher_swiglu: bool = false,
     target_boundaries: []const u8 = "",
     /// null when the command line does not say: `--target-boundaries` then implies the compensated target.
     target: ?Target = null,
@@ -172,7 +174,7 @@ pub const value_flags = [_]struct { []const u8, Flag }{
     .{ "--cpu-threads", .cpu_threads },
 };
 
-pub const switch_flags = [_][]const u8{ "--resume", "--single-buffer", "--synthetic-codes", "--identity-hessian", "--help", "-h" };
+pub const switch_flags = [_][]const u8{ "--resume", "--fisher-swiglu", "--single-buffer", "--synthetic-codes", "--identity-hessian", "--help", "-h" };
 
 pub const min_calib_tokens: u32 = 2048;
 pub const max_batch: u32 = 64;
@@ -267,6 +269,8 @@ pub const USAGE_PACK =
     \\                        --trunk stq, which keeps its experts as stored)
     \\  --fisher-dir <dir>    per-layer output Fishers (fisher-LL.npz): routed
     \\                        experts take Fisher-weighted output scales
+    \\  --fisher-swiglu       DeepSeek-V4.1 local gate/up Fisher from capture
+    \\                        (backbone only, excludes --fisher-dir)
     \\  --target <t>          none (default) or compensated: routed experts round
     \\                        toward the BF16 model's layer, its inputs computed
     \\                        in the run one boundary at a time
@@ -1031,6 +1035,10 @@ pub fn parseArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
             o.resuming = true;
             continue;
         }
+        if (std.mem.eql(u8, a, "--fisher-swiglu")) {
+            o.fisher_swiglu = true;
+            continue;
+        }
         if (std.mem.eql(u8, a, "--single-buffer")) {
             o.double_buffer = false;
             continue;
@@ -1210,6 +1218,7 @@ pub fn parseArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
     } else if (encode.needsTable(o.expert_codebook)) return error.CodebookTableMismatch;
     o.trunk_decode = try trunkDecode(o);
     if (o.trunk_k_given and o.trunk != .stq) return error.TrunkKNeedsStq;
+    if (o.fisher_swiglu and o.fisher_dir.len != 0) return error.FisherSourceConflict;
     if (o.target == .none and o.target_boundaries.len != 0) return error.TargetNoneWithBoundaries;
     if ((o.calib_ids.len == 0) != (o.calib_windows.len == 0)) return error.CalibWindowsMissing;
     if (o.calib_ids.len != 0 and o.calib.len != 0) return error.CalibSourceConflict;
@@ -1275,6 +1284,7 @@ fn argMessage(err: ArgError) []const u8 {
         error.Pair1RateUnsupported => "PAIR1 has no table row at this rate (valid range: 1.5..4 in 0.125 steps)",
         error.Pair1DrafterRateUnsupported => "PAIR1 has no table row at this --drafter-experts-k (valid range: 1.5..4 in 0.125 steps)",
         error.CalibWindowsMissing => "--calib-ids and --calib-windows go together",
+        error.FisherSourceConflict => "--fisher-swiglu and --fisher-dir are mutually exclusive",
         error.CalibSourceConflict => "--calib-ids and --calib are two calibration sources: give one",
     };
 }
@@ -1464,6 +1474,8 @@ fn archRefusal(opts: Options, arch: source.Arch) ?[]const u8 {
         return "DrafterKUnsupported (--drafter-k sets the drafter's rate of Hy4-Flash and DeepSeek-V4.1)";
     if (opts.drafter_experts_n != null and arch != .deepseek_v41)
         return "DrafterExpertsKDsv41Only (--drafter-experts-k sets the DeepSeek-V4.1 DSpark experts' rate)";
+    if (opts.fisher_swiglu and arch != .deepseek_v41)
+        return "FisherSwigluDsv41Only (--fisher-swiglu requires DeepSeek-V4.1)";
     if (!opts.double_buffer and arch != .deepseek_v41)
         return "SingleBufferDsv41Only (--single-buffer controls DeepSeek-V4.1 inter-layer double-buffering only)";
     if (opts.trunk_from.len != 0 and (arch == .hy_v4_flash or arch == .deepseek_v41 or arch == .step5_vl))
@@ -1480,7 +1492,7 @@ fn unhonoredFlag(opts: Options, arch: source.Arch) ?[]const u8 {
     const own_writer = arch == .hy_v4_flash or arch == .deepseek_v41 or arch == .step5_vl;
     const flags = [_]DriverFlag{
         .{ .name = "--layer-cooldown", .given = opts.layer_cooldown != 0 },
-        .{ .name = "--fisher-dir", .given = opts.fisher_dir.len != 0 },
+        .{ .name = "--fisher-dir", .given = opts.fisher_dir.len != 0 and arch != .deepseek_v41 },
         .{ .name = "--target-boundaries", .given = opts.target_boundaries.len != 0 },
         .{ .name = "--target", .given = opts.target != null },
         .{ .name = "--trunk-bits", .given = opts.trunk_bits != null },
@@ -1839,6 +1851,8 @@ fn convertDsv41(allocator: std.mem.Allocator, io: std.Io, opts: Options, model_a
         .batch = opts.batch,
         .resuming = opts.resuming,
         .double_buffer = opts.double_buffer,
+        .fisher_dir = if (opts.fisher_dir.len != 0) opts.fisher_dir else null,
+        .fisher_swiglu = opts.fisher_swiglu,
         .version = version,
         .only_layers = if (only.items.len > 0) only.items else null,
         .trunk_rate = rates.trunk,
@@ -2323,7 +2337,7 @@ test "convert cli: a flag only the generic driver reads is refused on the Hy4-Fl
     for ([_]source.Arch{ .hy_v4_flash, .deepseek_v41, .step5_vl }) |arch| for (setters) |apply| {
         var o: Options = .{};
         apply(&o);
-        if (arch == .deepseek_v41 and apply == set.precision) {
+        if (arch == .deepseek_v41 and (apply == set.precision or apply == set.fisher)) {
             try t.expect(archRefusal(o, arch) == null);
         } else {
             try t.expect(std.mem.startsWith(u8, archRefusal(o, arch) orelse return error.TestUnexpectedResult, "FlagUnsupported"));
@@ -2664,4 +2678,24 @@ test "pair1 window auto and 16+18 on either side of K2.75" {
         try t.expectError(error.BadFlagValue, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--codebook", "spec1", "--pair1-window", value }, null));
         try t.expectError(error.BadFlagValue, parseArgs(&.{ "pack", "--model", "m", "--out", "o", "--expert-codebook", "spec1", "--pair1-window", value }, null));
     }
+}
+
+test "cli dsv41 fisher modes are exclusive and local SwiGLU is DeepSeek only" {
+    const base = [_][]const u8{ "pack", "--model", "m", "--out", "o" };
+    const offline = try expectParse(&(base ++ [_][]const u8{ "--fisher-dir", "fish" }));
+    try std.testing.expectEqualStrings("fish", offline.fisher_dir);
+    try std.testing.expect(archRefusal(offline, .deepseek_v41) == null);
+    try std.testing.expect(archRefusal(offline, .qwen4_exp) == null);
+    for ([_]source.Arch{ .hy_v4_flash, .step5_vl }) |arch| {
+        try std.testing.expect(archRefusal(offline, arch) != null);
+    }
+    const local = try expectParse(&(base ++ [_][]const u8{"--fisher-swiglu"}));
+    try std.testing.expect(local.fisher_swiglu and !offline.fisher_swiglu);
+    try std.testing.expect(archRefusal(local, .deepseek_v41) == null);
+    for ([_]source.Arch{ .qwen4_exp, .hy_v4_flash, .step5_vl, .glm5_next, .mimo_v2 }) |arch| {
+        try std.testing.expect(std.mem.startsWith(u8, archRefusal(local, arch) orelse return error.TestUnexpectedResult, "FisherSwigluDsv41Only"));
+    }
+    try std.testing.expectError(error.FisherSourceConflict, parseArgs(&(base ++ [_][]const u8{ "--fisher-swiglu", "--fisher-dir", "fish" }), null));
+    try std.testing.expectError(error.FisherSourceConflict, parseArgs(&(base ++ [_][]const u8{ "--fisher-dir", "fish", "--fisher-swiglu" }), null));
+    try std.testing.expectError(error.BadFlagValue, parseArgs(&(base ++ [_][]const u8{ "--fisher-dir", "" }), null));
 }
