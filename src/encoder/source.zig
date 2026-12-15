@@ -1,5 +1,5 @@
 const std = @import("std");
-const mlx = @import("mlx_host").mlx;
+const affine = @import("affine.zig");
 const format = @import("sushi_exl3").format;
 const st = @import("safetensors.zig");
 
@@ -358,71 +358,16 @@ pub fn quantizeAffineBf16(
     if (cols % group_size != 0 or (cols * bits) % 32 != 0) return error.GeometryUnsupported;
     if (!isBf16SliceFinite(raw_bf16)) return error.NonFiniteSourceWeight;
 
-    const w_cols = cols * bits / 32;
-    const s_cols = cols / group_size;
-    const weight = try allocator.alloc(u32, rows * w_cols);
-    errdefer allocator.free(weight);
-    const scales = try allocator.alloc(u16, rows * s_cols);
-    errdefer allocator.free(scales);
-    const biases = try allocator.alloc(u16, rows * s_cols);
-    errdefer allocator.free(biases);
-
-    const cpu = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(cpu);
-
-    const chunk_rows: usize = 4096;
-    var r0: usize = 0;
-    while (r0 < rows) {
-        const r1 = @min(rows, r0 + chunk_rows);
-        const nr: c_int = @intCast(r1 - r0);
-        const nc: c_int = @intCast(cols);
-        const wb = mlx.mlx_array_new_data(raw_bf16[r0 * cols ..].ptr, &[_]c_int{ nr, nc }, 2, .bfloat16);
-        defer _ = mlx.mlx_array_free(wb);
-
-        var vec = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(vec);
-        try mlx.check(mlx.mlx_quantize(
-            &vec,
-            wb,
-            mlx.mlx_optional_int.some(@intCast(group_size)),
-            mlx.mlx_optional_int.some(@intCast(bits)),
-            "affine",
-            .{},
-            cpu,
-        ));
-        if (mlx.mlx_vector_array_size(vec) != 3) return error.UnexpectedQuantizeOutput;
-        var q_arr = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(q_arr);
-        var s_arr = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(s_arr);
-        var b_arr = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(b_arr);
-        try mlx.check(mlx.mlx_vector_array_get(&q_arr, vec, 0));
-        try mlx.check(mlx.mlx_vector_array_get(&s_arr, vec, 1));
-        try mlx.check(mlx.mlx_vector_array_get(&b_arr, vec, 2));
-        try mlx.check(mlx.mlx_array_eval(q_arr));
-        try mlx.check(mlx.mlx_array_eval(s_arr));
-        try mlx.check(mlx.mlx_array_eval(b_arr));
-
-        const q_ptr = mlx.mlx_array_data_uint32(q_arr).?;
-        const s_ptr: [*]const u16 = @ptrCast(mlx.mlx_array_data_bfloat16(s_arr).?);
-        const b_ptr: [*]const u16 = @ptrCast(mlx.mlx_array_data_bfloat16(b_arr).?);
-        const w_count = (r1 - r0) * w_cols;
-        const s_count = (r1 - r0) * s_cols;
-        @memcpy(weight[r0 * w_cols ..][0..w_count], q_ptr[0..w_count]);
-        @memcpy(scales[r0 * s_cols ..][0..s_count], s_ptr[0..s_count]);
-        @memcpy(biases[r0 * s_cols ..][0..s_count], b_ptr[0..s_count]);
-        if (!isBf16SliceFinite(scales[r0 * s_cols ..][0..s_count])) return error.NonFiniteAffineGrid;
-        if (!isBf16SliceFinite(biases[r0 * s_cols ..][0..s_count])) return error.NonFiniteAffineGrid;
-        r0 = r1;
-    }
+    var q = try affine.quantizeBf16(allocator, raw_bf16, rows, cols, bits, group_size, null);
+    errdefer q.deinit(allocator);
+    if (!isBf16SliceFinite(q.scales) or !isBf16SliceFinite(q.biases)) return error.NonFiniteAffineGrid;
     return .{
-        .weight = weight,
-        .scales = scales,
-        .biases = biases,
-        .rows = rows,
-        .w_cols = w_cols,
-        .s_cols = s_cols,
+        .weight = q.weight,
+        .scales = q.scales,
+        .biases = q.biases,
+        .rows = q.rows,
+        .w_cols = q.w_cols,
+        .s_cols = q.s_cols,
     };
 }
 

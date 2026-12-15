@@ -23,7 +23,7 @@ pub fn planFor(n: u32) Plan {
         0...30 => .{ .tiles = 1, .threads = 1024, .table_rows = 0 },
         32...38 => .{ .tiles = 2, .threads = 256, .table_rows = 256 },
         40...46 => .{ .tiles = 4, .threads = 256, .table_rows = 256 },
-        48...64 => .{ .tiles = 4, .threads = 128, .table_rows = 256 },
+        48...64 => .{ .tiles = 4, .threads = 128, .table_rows = 0 },
         else => .{ .tiles = 2, .threads = 128, .table_rows = 256 },
     };
 }

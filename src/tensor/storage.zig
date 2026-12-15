@@ -5,11 +5,16 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const metal = @import("../metal.zig");
 const metal_mlx = @import("../metal_mlx.zig");
 const mlx = @import("../mlx.zig");
 const plan_trace = @import("plan/plan_trace.zig");
 const pool_class = @import("pool_class.zig");
+
+/// True when `libmlxc` and MLX↔Cooler boundary interop (`importMlxArray`, `lendTensor`, `.mlx` stores)
+/// are compiled in; false for zero-`libmlxc` targets (`-Denable-mlx=false` / `test-encoder-nomlx`).
+pub const enable_mlx: bool = !@hasDecl(build_options, "enable_mlx") or build_options.enable_mlx;
 
 pub const max_dims = 8;
 pub const Dtype = mlx.mlx_dtype;
@@ -767,7 +772,9 @@ pub const MappedStorage = struct {
         hooks.removeWriter(store);
         switch (store.origin) {
             .pool, .held, .dry, .arena => unreachable,
-            .mlx => |kept| _ = mlx.mlx_array_free(kept),
+            .mlx => |kept| if (comptime enable_mlx) {
+                _ = mlx.mlx_array_free(kept);
+            } else unreachable,
             .mapped => |m| {
                 if (m.slab) |slab| {
                     releaseMappedSlab(slab, counters, stats);
@@ -812,6 +819,7 @@ pub const MappedStorage = struct {
 
     /// Imports an already-validated non-empty MLX array into an engine tensor without copying its Metal buffer.
     pub fn importMlxArray(boxes: *BoxPool, stats: *Stats, a: mlx.mlx_array, dims: []const c_int) Error!*Tensor {
+        if (comptime !enable_mlx) return error.MlxAtRest;
         var available = false;
         try mlx.check(mlx._mlx_array_is_available(&available, a));
         if (!available) try mlx.check(mlx.rawArrayEval(a));
@@ -879,6 +887,7 @@ pub const LendQueue = struct {
 
 /// Whether `t` reads the whole of the MLX array `a` as `a` itself does.
 pub fn sameLayout(t: *const Tensor, a: mlx.mlx_array) bool {
+    if (comptime !enable_mlx) return false;
     if (t.dtype != mlx.mlx_array_dtype(a) or !std.mem.eql(c_int, t.dims(), mlx.getShape(a))) return false;
     const strides = mlx.mlx_array_strides(a);
     for (0..t.ndim) |axis| if (t.strides[axis] != strides[axis]) return false;
@@ -907,6 +916,7 @@ pub fn lendTensor(
     stats: *Stats,
     twin_gone_cb: *const fn (?*anyopaque) callconv(.c) void,
 ) Error!mlx.mlx_array {
+    if (comptime !enable_mlx) return error.MlxAtRest;
     if (t.store.origin == .mlx and sameLayout(t, t.store.origin.mlx)) {
         var twin = mlx.raw.mlx_array_new();
         errdefer _ = mlx.raw.mlx_array_free(twin);
@@ -944,6 +954,7 @@ pub fn soleWith(store: *const Store, extra_refs: u32) Error!bool {
     switch (store.origin) {
         .pool, .dry, .arena => return true,
         .mlx => |kept| {
+            if (comptime !enable_mlx) unreachable;
             var only = false;
             try mlx.check(mlx._mlx_array_is_donatable(&only, kept));
             return only;

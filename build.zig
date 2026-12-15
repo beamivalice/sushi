@@ -38,10 +38,12 @@ pub fn build(b: *std.Build) void {
 
     const macos_sdk = deps.resolveMacosSdk(b, target);
     const macos_sdk_frameworks: ?[]const u8 = if (macos_sdk) |sdk| b.fmt("{s}/System/Library/Frameworks", .{sdk}) else null;
+    const enable_mlx = b.option(bool, "enable-mlx", "Link libmlxc and enable MLX interop paths in src/tensor and src/mlx.zig (default: true)") orelse true;
+    const encoder_no_mlx = b.option(bool, "encoder-no-mlx", "Build test-encoder with enable_mlx=false and zero libmlxc linkage (default: true)") orelse true;
 
     if (target.result.os.tag == .macos) {
         deps.verifyBrewDeps(b);
-        deps.verifyMlxStage(b);
+        if (enable_mlx) deps.verifyMlxStage(b);
     }
     if (builtin.os.tag != .macos) return;
 
@@ -67,10 +69,10 @@ pub fn build(b: *std.Build) void {
         .mlx_sha = mlx_sha,
         .git_sha = git_sha,
     };
-    const build_options = addBuildOptions(b, opts_cfg, archs, false, false);
-    const test_options_mod = addBuildOptions(b, opts_cfg, archs, false, true).createModule();
+    const build_options = addBuildOptions(b, opts_cfg, archs, false, false, enable_mlx);
+    const test_options_mod = addBuildOptions(b, opts_cfg, archs, false, true, enable_mlx).createModule();
     test_options_mod.strip = strip;
-    const ubench_options = addBuildOptions(b, opts_cfg, archs, false, true);
+    const ubench_options = addBuildOptions(b, opts_cfg, archs, false, true, enable_mlx);
     const git_describe = b.option([]const u8, "git-describe", "Build-time git describe string for --version (default: git describe --tags --always --dirty)") orelse deps.readGitDescribe(b);
 
     // Keep `.version` and `.git_describe` in a dedicated options module imported only by `src/version.zig`
@@ -82,7 +84,7 @@ pub fn build(b: *std.Build) void {
     const version_options_mod = version_options.createModule();
     version_options_mod.strip = strip;
 
-    const host_options_mod = addBuildOptions(b, opts_cfg, archs, true, false).createModule();
+    const host_options_mod = addBuildOptions(b, opts_cfg, archs, true, false, false).createModule();
     host_options_mod.strip = strip;
     const build_options_mod = build_options.createModule();
     build_options_mod.strip = strip;
@@ -130,12 +132,13 @@ pub fn build(b: *std.Build) void {
             .{ .name = "sushi_device", .module = device_mod },
         },
     });
-    attachEngineDeps(b, mod, target, optimize, strip, macos_sdk, macos_sdk_frameworks);
+    attachEngineDeps(b, mod, target, optimize, strip, macos_sdk, macos_sdk_frameworks, enable_mlx);
     const exl3_mod = addExl3Module(b, mod, device_mod, target, optimize, strip);
     mod.addImport("sushi_encoder", addEncoderModule(b, mod, exl3_mod, device_mod, target, optimize, strip));
 
     const exe = b.addExecutable(.{ .name = "sushi", .root_module = mod });
     exe.headerpad_max_install_names = true;
+    exe.stack_size = 32 * 1024 * 1024;
 
     const sushi_metallibs = metallib.addSushiMetallib(b, archs, folders);
     const install_metallib = b.addInstallFileWithDir(sushi_metallibs.ship, .lib, "sushi.metallib");
@@ -167,6 +170,8 @@ pub fn build(b: *std.Build) void {
         .macos_sdk = macos_sdk,
         .macos_sdk_frameworks = macos_sdk_frameworks,
         .opts_cfg = opts_cfg,
+        .archs = archs,
+        .enable_mlx = enable_mlx,
         .build_options_mod = test_options_mod,
         .engine_digest_mod = test_engine_digest_mod,
         .version_options_mod = version_options_mod,
@@ -175,8 +180,9 @@ pub fn build(b: *std.Build) void {
         .webp_mod = webp_mod,
         .device_mod = device_mod,
     };
-    const exl3_test_mod = makeMlxTestModule(test_env, "src/tests_exl3_host.zig", false, false, false, null).exl3;
-    const encoder_mod = makeMlxTestModule(test_env, "src/tests_encoder_host.zig", false, false, true, null).encoder.?;
+    const exl3_test_mod = makeMlxTestModule(test_env, "src/tests_exl3_host.zig", false, false, false, null, enable_mlx).exl3;
+    const encoder_mod = makeMlxTestModule(test_env, "src/tests_encoder_host.zig", false, false, true, null, !encoder_no_mlx).encoder.?;
+    const encoder_nomlx_mod = makeMlxTestModule(test_env, "src/tests_encoder_host.zig", false, false, true, null, false).encoder.?;
 
     const test_filter = b.option([]const []const u8, "test-filter", "Only run tests whose name contains this substring (repeat for several)");
     const test_model = b.option(tp.TestModel, "model", "Make one model folder's test step (qwen4: test-qwen, mimo2: test-mimo, glm5: test-glm, dsv41: test-deepseek, hy4flash: test-hy4, step5: test-step5) and every shared step, which `zig build test` all runs (-Dtest-step=<step> runs one alone); or only the exl3 or encoder module's");
@@ -341,6 +347,7 @@ pub fn build(b: *std.Build) void {
                 d.needs_webui,
                 d.needs_encoder,
                 tp.domainScopedArch(archs, d.scoped_arch),
+                enable_mlx,
             ).root;
             const compile = b.addTest(.{
                 .name = b.fmt("test-{s}", .{d.name}),
@@ -349,6 +356,7 @@ pub fn build(b: *std.Build) void {
                 .test_runner = testRunner(b),
                 .max_rss = d.compile_gib * tp.gib,
             });
+            if (d.scoped_arch == null) compile.stack_size = 32 * 1024 * 1024;
             test_build.dependOn(&b.addInstallArtifact(compile, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
 
             var runs_any = false;
@@ -417,13 +425,44 @@ pub fn build(b: *std.Build) void {
             .name = "test-encoder",
             .root_module = encoder_mod,
         });
+        encoder_tests.stack_size = 32 * 1024 * 1024;
         test_build.dependOn(&b.addInstallArtifact(encoder_tests, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
-        if (runs.add(encoder_tests, encoder_tests.name, &.{}, false, 7, false, .gpu, .{ null, null, null })) |run_enc| {
-            run_enc.addArg("--env=SUSHI_METALLIB=/dev/null");
+        if (runs.add(encoder_tests, encoder_tests.name, &.{}, false, 7, encoder_no_mlx, .gpu, .{ null, null, null })) |run_enc| {
+            if (encoder_no_mlx) {
+                run_enc.addFileArg2(sushi_metallibs.with_tests, .{ .prefix = "--env=SUSHI_METALLIB=", .make_absolute = true });
+            } else {
+                run_enc.addArg("--env=SUSHI_METALLIB=/dev/null");
+            }
             scheduled_runs.append(b.allocator, .{ .run = run_enc, .weight = 45 }) catch @panic("OOM");
             count_guards.append(b.allocator, countGuard(b, count_guard, encoder_tests)) catch @panic("OOM");
         }
     }
+
+    // Zero-libmlxc encoder test binary (`enable_mlx = false`, no `addMlxLib`, no `libc++`).
+    const encoder_nomlx_tests = b.addTest(.{
+        .test_runner = testRunner(b),
+        .max_rss = 7 * tp.gib,
+        .name = "test-encoder-nomlx",
+        .root_module = encoder_nomlx_mod,
+    });
+    encoder_nomlx_tests.stack_size = 32 * 1024 * 1024;
+    const install_encoder_nomlx = b.addInstallArtifact(encoder_nomlx_tests, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } });
+    const build_encoder_nomlx_step = b.step("build-encoder-nomlx", "Compile and install zig-out/tests/test-encoder-nomlx with enable_mlx=false and zero libmlxc linkage");
+    build_encoder_nomlx_step.dependOn(&install_encoder_nomlx.step);
+    build_encoder_nomlx_step.dependOn(&install_metallib.step);
+
+    const run_encoder_nomlx = b.addRunArtifact(encoder_nomlx_tests);
+    run_encoder_nomlx.has_side_effects = true;
+    run_encoder_nomlx.setName("run test-encoder-nomlx");
+    run_encoder_nomlx.addArg("--env=SUSHI_TEST_STEP=test-encoder-nomlx");
+    run_encoder_nomlx.addFileArg2(sushi_metallibs.with_tests, .{ .prefix = "--env=SUSHI_METALLIB=", .make_absolute = true });
+    if (user_filter_env) |uf| run_encoder_nomlx.addArg(b.fmt("--env=SUSHI_TEST_FILTER={s}", .{uf}));
+    if (test_log) |path| run_encoder_nomlx.addArg(b.fmt("--env=SUSHI_TEST_LOG={s}", .{path}));
+    tp.addLaneArgs(b, run_encoder_nomlx, .gpu, slot_caps);
+    run_encoder_nomlx.step.max_rss = 7 * tp.gib;
+    const test_encoder_nomlx_step = b.step("test-encoder-nomlx", "Build and run encoder tests with enable_mlx=false and zero libmlxc linkage (supports -Dtest-filter=...)");
+    test_encoder_nomlx_step.dependOn(&install_encoder_nomlx.step);
+    test_encoder_nomlx_step.dependOn(&run_encoder_nomlx.step);
 
     if (test_model == null) runs.registerKnown("test-sushibar", .{ null, null, null });
     const run_sushibar = test_model == null and
@@ -464,7 +503,7 @@ pub fn build(b: *std.Build) void {
     const ubench_step = b.step("ubench", "Build zig-out/bin/sushi-ubench (always ReleaseFast): the microbenches, which no test step builds");
     ubench_step.dependOn(&install_metallib.step);
     ubench_step.dependOn(&install_ubench_metallib.step);
-    ubench_step.dependOn(&b.addInstallArtifact(addUbench(b, ubench_options, &engine_tree, opts_cfg, target, strip_opt, macos_sdk, macos_sdk_frameworks), .{}).step);
+    ubench_step.dependOn(&b.addInstallArtifact(addUbench(b, ubench_options, &engine_tree, opts_cfg, target, strip_opt, macos_sdk, macos_sdk_frameworks, enable_mlx), .{}).step);
 
     const host_check_step = b.step("exl3-host-check", "Compile the sushi_exl3 module and its tests against the minimal host root src/exl3/host_min.zig (nothing links or runs)");
     for (addExl3HostCheck(b, target, strip_opt, build_options, &engine_tree, opts_cfg)) |check| host_check_step.dependOn(&check.step);
@@ -495,6 +534,7 @@ fn addBuildOptions(
     archs: []const []const u8,
     host_tier: bool,
     include_test_kernels: bool,
+    enable_mlx: bool,
 ) *std.Build.Step.Options {
     const opts = b.addOptions();
     if (!host_tier) opts.addOption([]const u8, "tool", cfg.tool);
@@ -505,6 +545,7 @@ fn addBuildOptions(
     opts.addOption(bool, "host_tier", host_tier);
     opts.addOption(bool, "metallib_codegen", false);
     opts.addOption(bool, "include_test_kernels", include_test_kernels);
+    opts.addOption(bool, "enable_mlx", enable_mlx);
     return opts;
 }
 
@@ -536,7 +577,7 @@ fn sushibarModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std
     return mod;
 }
 
-fn addUbench(b: *std.Build, build_options: *std.Build.Step.Options, engine_tree: *const engine_digest.TreeHashes, opts_cfg: BuildOptionsConfig, target: std.Build.ResolvedTarget, strip_opt: ?bool, macos_sdk: ?[]const u8, macos_sdk_frameworks: ?[]const u8) *std.Build.Step.Compile {
+fn addUbench(b: *std.Build, build_options: *std.Build.Step.Options, engine_tree: *const engine_digest.TreeHashes, opts_cfg: BuildOptionsConfig, target: std.Build.ResolvedTarget, strip_opt: ?bool, macos_sdk: ?[]const u8, macos_sdk_frameworks: ?[]const u8, enable_mlx: bool) *std.Build.Step.Compile {
     const ubench_strip = resolveStrip(strip_opt, .ReleaseFast);
     const stamp_run = b.addSystemCommand(&.{ "sh", "-c", stamp_script });
     stamp_run.setCwd(b.path("."));
@@ -559,7 +600,7 @@ fn addUbench(b: *std.Build, build_options: *std.Build.Step.Options, engine_tree:
         .target = target,
         .optimize = .ReleaseFast,
         .strip = ubench_strip,
-        .link_libcpp = true,
+        .link_libcpp = enable_mlx,
         .imports = &.{
             .{ .name = "build_options", .module = opts_mod },
             .{ .name = "engine_digest", .module = ubench_engine_digest_mod },
@@ -567,7 +608,7 @@ fn addUbench(b: *std.Build, build_options: *std.Build.Step.Options, engine_tree:
             .{ .name = "sushi_device", .module = ubench_device },
         },
     });
-    addMlxLib(b, mod);
+    if (enable_mlx) addMlxLib(b, mod);
     const exl3 = addExl3Module(b, mod, ubench_device, target, .ReleaseFast, ubench_strip);
     mod.addImport("sushi_encoder", addEncoderModule(b, mod, exl3, ubench_device, target, .ReleaseFast, ubench_strip));
     mod.addImport("sushi_exl3_ubench", b.createModule(.{
@@ -621,6 +662,7 @@ fn attachEngineDeps(
     strip: bool,
     macos_sdk: ?[]const u8,
     macos_sdk_frameworks: ?[]const u8,
+    enable_mlx: bool,
 ) void {
     mod.addCSourceFile(.{ .file = b.path("lib/stb_image_impl.c"), .flags = &.{"-O2"} });
     mod.addCSourceFile(.{ .file = b.path("lib/dflash_cache_space.c"), .flags = &.{"-O2"} });
@@ -628,7 +670,7 @@ fn attachEngineDeps(
     addVideoFrames(b, mod);
     linkImageIO(mod, target);
     mod.addIncludePath(b.path("lib"));
-    addMlxLib(b, mod);
+    if (enable_mlx) addMlxLib(b, mod);
     mod.addIncludePath(.{ .cwd_relative = "/opt/homebrew/include" });
     mod.addLibraryPath(.{ .cwd_relative = "/opt/homebrew/lib" });
     mod.linkSystemLibrary("webp", .{});
@@ -644,6 +686,8 @@ const MlxTestEnv = struct {
     macos_sdk: ?[]const u8,
     macos_sdk_frameworks: ?[]const u8,
     opts_cfg: BuildOptionsConfig,
+    archs: []const []const u8,
+    enable_mlx: bool,
     build_options_mod: *std.Build.Module,
     engine_digest_mod: *std.Build.Module,
     version_options_mod: *std.Build.Module,
@@ -666,11 +710,12 @@ fn makeMlxTestModule(
     needs_webui: bool,
     needs_encoder: bool,
     scoped_arch: ?[]const u8,
+    mod_enable_mlx: bool,
 ) MlxTestBundle {
     const b = env.b;
-    const domain_opts_mod = if (scoped_arch) |arch| blk: {
-        const single = b.allocator.dupe([]const u8, &.{arch}) catch @panic("OOM");
-        const m_opts = addBuildOptions(b, env.opts_cfg, single, false, true).createModule();
+    const domain_opts_mod = if (scoped_arch != null or mod_enable_mlx != env.enable_mlx) blk: {
+        const mod_archs = if (scoped_arch) |arch| b.allocator.dupe([]const u8, &.{arch}) catch @panic("OOM") else env.archs;
+        const m_opts = addBuildOptions(b, env.opts_cfg, mod_archs, false, true, mod_enable_mlx).createModule();
         m_opts.strip = env.strip;
         break :blk m_opts;
     } else env.build_options_mod;
@@ -679,7 +724,7 @@ fn makeMlxTestModule(
         .target = env.target,
         .optimize = env.optimize,
         .strip = env.strip,
-        .link_libcpp = true,
+        .link_libcpp = mod_enable_mlx,
         .imports = &.{
             .{ .name = "build_options", .module = domain_opts_mod },
             .{ .name = "engine_digest", .module = env.engine_digest_mod },
@@ -690,8 +735,8 @@ fn makeMlxTestModule(
     });
     if (needs_version) m.addImport("version_options", env.version_options_mod);
     if (needs_webui) m.addImport("webui_generated", env.webui_mod);
-    m.linkSystemLibrary("c++", .{});
-    attachEngineDeps(b, m, env.target, env.optimize, env.strip, env.macos_sdk, env.macos_sdk_frameworks);
+    if (mod_enable_mlx) m.linkSystemLibrary("c++", .{});
+    attachEngineDeps(b, m, env.target, env.optimize, env.strip, env.macos_sdk, env.macos_sdk_frameworks, mod_enable_mlx);
     const exl3 = addExl3Module(b, m, env.device_mod, env.target, env.optimize, env.strip);
     const encoder: ?*std.Build.Module = if (needs_encoder) blk: {
         const enc = addEncoderModule(b, m, exl3, env.device_mod, env.target, env.optimize, env.strip);
@@ -845,6 +890,7 @@ fn addLiteGpuTest(
     lite_opts.addOption(bool, "host_tier", true);
     lite_opts.addOption(bool, "metallib_codegen", false);
     lite_opts.addOption(bool, "include_test_kernels", false);
+    lite_opts.addOption(bool, "enable_mlx", false);
     const lite_opts_mod = lite_opts.createModule();
     lite_opts_mod.strip = strip;
 
@@ -953,7 +999,7 @@ fn addArchSlice(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
 }
 
 fn addEncoderModule(b: *std.Build, host: *std.Build.Module, exl3: *std.Build.Module, device: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool) *std.Build.Module {
-    return b.createModule(.{
+    const mod = b.createModule(.{
         .root_source_file = b.path("src/encoder/root.zig"),
         .target = target,
         .optimize = optimize,
@@ -965,6 +1011,8 @@ fn addEncoderModule(b: *std.Build, host: *std.Build.Module, exl3: *std.Build.Mod
             .{ .name = "sushi_device", .module = device },
         },
     });
+    if (target.result.os.tag == .macos) mod.linkFramework("Accelerate", .{});
+    return mod;
 }
 
 fn addTpShim(b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool, macos_sdk: ?[]const u8) void {
@@ -986,11 +1034,6 @@ fn addMlxLib(b: *std.Build, module: *std.Build.Module) void {
     module.addIncludePath(b.path("lib/mlx/include"));
     module.addLibraryPath(b.path("lib/mlx/lib"));
     module.linkSystemLibrary("mlxc", .{ .use_pkg_config = .no });
-    if (module.resolved_target) |rt| {
-        if (rt.result.os.tag == .macos) module.linkFramework("Accelerate", .{});
-    } else if (builtin.os.tag == .macos) {
-        module.linkFramework("Accelerate", .{});
-    }
     module.addRPath(.{ .cwd_relative = "@loader_path/../../lib/mlx/lib" });
     module.addRPath(.{ .cwd_relative = "@loader_path/../../../lib/mlx/lib" });
 }

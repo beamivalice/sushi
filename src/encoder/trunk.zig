@@ -4,12 +4,13 @@
 //! projection (pass C), each pass running through the linears the passes before it rounded.
 const std = @import("std");
 const host = @import("mlx_host");
-const mlx = host.mlx;
 const api = @import("sushi_exl3");
 const format = api.format;
 const codebook_tables = api.codebook_tables;
 const encode = @import("encode.zig");
 const gptq = @import("gptq.zig");
+const metal_ctx = @import("metal_ctx.zig");
+const metal_ops = @import("metal_ops.zig");
 const metal_search = @import("metal_search.zig");
 const pack = @import("pack.zig");
 const pool_mod = @import("pool.zig");
@@ -160,13 +161,13 @@ pub fn strided(batch_index: usize) bool {
     return batch_index % gram_stride == 0;
 }
 
-/// Each watched group's X'X (float32) over the rows a forward feeds its linears, through `linear_tap`.
+/// Each watched group's X'X (float32) over the rows a forward feeds its linears.
 pub const Grams = struct {
     allocator: std.mem.Allocator,
-    s: mlx.mlx_stream,
+    ctx: *metal_ctx.Ctx,
     targets: std.ArrayList(Target) = .empty,
     want: std.EnumSet(Group) = .empty,
-    acc: std.EnumArray(Group, mlx.mlx_array) = .initFill(.{ .ctx = null }),
+    acc: std.EnumArray(Group, ?metal_ops.OwnedMatrix) = .initFill(null),
     rows: std.EnumArray(Group, u64) = .initFill(0),
     /// Groups recorded since the last `settle`: the linears of a group read one input, which the forward may hand
     /// each of them as a different array.
@@ -175,8 +176,8 @@ pub const Grams = struct {
 
     const Target = struct { w: ?*anyopaque, group: Group };
 
-    pub fn init(allocator: std.mem.Allocator, s: mlx.mlx_stream) Grams {
-        return .{ .allocator = allocator, .s = s };
+    pub fn init(allocator: std.mem.Allocator) !Grams {
+        return .{ .allocator = allocator, .ctx = try metal_ctx.default() };
     }
 
     pub fn deinit(self: *Grams) void {
@@ -188,92 +189,90 @@ pub const Grams = struct {
     pub fn reset(self: *Grams) void {
         for (std.enums.values(Group)) |g| {
             const a = self.acc.getPtr(g);
-            if (a.ctx != null) _ = mlx.mlx_array_free(a.*);
-            a.* = .{ .ctx = null };
+            if (a.*) |*m| m.deinit();
+            a.* = null;
             self.rows.set(g, 0);
         }
     }
 
-    pub fn watch(self: *Grams, w: mlx.mlx_array, g: Group) !void {
-        if (w.ctx == null) return error.TrunkLinearMissing;
-        try self.targets.append(self.allocator, .{ .w = w.ctx, .group = g });
+    pub fn watchPtr(self: *Grams, w_ptr: ?*anyopaque, g: Group) !void {
+        if (w_ptr == null) return error.TrunkLinearMissing;
+        try self.targets.append(self.allocator, .{ .w = w_ptr, .group = g });
+    }
+
+    pub fn groupFor(self: *const Grams, w_ptr: ?*anyopaque) ?Group {
+        for (self.targets.items) |t| {
+            if (t.w == w_ptr) return t.group;
+        }
+        return null;
     }
 
     pub fn forget(self: *Grams) void {
         self.targets.clearRetainingCapacity();
     }
 
-    pub fn arm(self: *Grams) void {
-        host.trunk.linear_tap = .{ .ctx = self, .record = record };
-    }
-
-    pub fn disarm(_: *Grams) void {
-        host.trunk.linear_tap = null;
-    }
-
-    fn record(ctx: *anyopaque, w: mlx.mlx_array, x: mlx.mlx_array) void {
-        const self: *Grams = @ptrCast(@alignCast(ctx));
-        const g = for (self.targets.items) |t| {
-            if (t.w == w.ctx) break t.group;
-        } else return;
-        if (!self.want.contains(g) or self.seen.contains(g)) return;
-        self.seen.insert(g);
-        self.add(g, x) catch |e| {
-            if (self.failed == null) self.failed = e;
-        };
-    }
-
-    /// Adds X'X of `x`'s rows ([..., in]) to group `g`'s sum, lazily.
-    pub fn add(self: *Grams, g: Group, x: mlx.mlx_array) !void {
-        const shape = mlx.getShape(x);
-        const in = shape[shape.len - 1];
-        const rows: c_int = @intCast(@divExact(mlx.mlx_array_size(x), @as(usize, @intCast(in))));
-        var flat = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(flat);
-        try mlx.check(mlx.mlx_reshape(&flat, x, &[_]c_int{ rows, in }, 2, self.s));
-        var f = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(f);
-        try mlx.check(mlx.mlx_astype(&f, flat, .float32, self.s));
-        var ft = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(ft);
-        try mlx.check(mlx.mlx_transpose(&ft, f, self.s));
-        var gm = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(gm);
-        try mlx.check(mlx.mlx_matmul(&gm, ft, f, self.s));
-        const a = self.acc.getPtr(g);
-        if (a.ctx == null) {
-            a.* = gm;
+    /// Adds X'X of `x` (`[rows, in]`, f32 or bf16) to group `g`'s exact FP32 Gram accumulator on Metal.
+    pub fn addMatrix(self: *Grams, g: Group, x: metal_ops.MatrixView) !void {
+        if (x.rows == 0 or x.cols == 0) return;
+        const pipes = try metal_ops.pipelines(self.ctx);
+        const a_ptr = self.acc.getPtr(g);
+        const beta: f32 = if (a_ptr.* != null) 1.0 else 0.0;
+        if (a_ptr.* == null) {
+            const entry = try self.ctx.acquirePooled(x.cols * x.cols * @sizeOf(f32));
+            a_ptr.* = .{
+                .ctx = self.ctx,
+                .entry = entry,
+                .rows = x.cols,
+                .cols = x.cols,
+                .dtype = .f32,
+            };
         } else {
-            var sum = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(sum);
-            try mlx.check(mlx.mlx_add(&sum, a.*, gm, self.s));
-            _ = mlx.mlx_array_free(gm);
-            _ = mlx.mlx_array_free(a.*);
-            a.* = sum;
+            if (a_ptr.*.?.rows != x.cols or a_ptr.*.?.cols != x.cols) return error.TrunkSourceShape;
         }
-        self.rows.set(g, self.rows.get(g) + @as(u64, @intCast(rows)));
+        errdefer if (beta == 0.0) {
+            a_ptr.*.?.deinit();
+            a_ptr.* = null;
+        };
+        const pass = try self.ctx.beginSecondary();
+        metal_ops.encodeSyrkAta(pass, pipes, x.buf, x.byte_offset, x.dtype, a_ptr.*.?.entry.buf, 0, x.rows, x.cols, 1.0, beta);
+        try pass.commit().wait();
+        self.rows.set(g, self.rows.get(g) + @as(u64, x.rows));
     }
 
-    /// Evaluates the sums so far; the next forward's inputs count afresh.
+    /// Uploads contiguous raw bytes (`[rows_n, cols]` of `dtype`) and accumulates X'X into group `g`.
+    pub fn addBytes(self: *Grams, g: Group, raw: []const u8, rows_n: usize, cols: usize, dtype: metal_ops.DType) !void {
+        if (rows_n == 0 or cols == 0) return;
+        const need = rows_n * cols * dtype.itemsize();
+        if (raw.len < need) return error.TrunkSourceShape;
+        const entry = try self.ctx.acquirePooled(@max(need, 16));
+        defer self.ctx.releasePooled(entry);
+        @memcpy(entry.buf.bytes()[0..need], raw[0..need]);
+        try self.addMatrix(g, .{
+            .buf = entry.buf,
+            .byte_offset = 0,
+            .rows = rows_n,
+            .cols = cols,
+            .dtype = dtype,
+        });
+    }
+
+    pub fn data(self: *const Grams, g: Group) ?[]const f32 {
+        const m = self.acc.get(g) orelse return null;
+        return m.slice(f32);
+    }
+
+    pub fn buffer(self: *const Grams, g: Group) ?metal_ops.metal.Buffer {
+        const m = self.acc.get(g) orelse return null;
+        return m.entry.buf;
+    }
+
+    /// Resets per-step seen groups and surfaces any recorded tap error.
     pub fn settle(self: *Grams) !void {
         self.seen = .empty;
         if (self.failed) |e| {
             self.failed = null;
             return e;
         }
-        var live: [std.enums.values(Group).len]mlx.mlx_array = undefined;
-        var n: usize = 0;
-        for (std.enums.values(Group)) |g| {
-            const a = self.acc.get(g);
-            if (a.ctx != null) {
-                live[n] = a;
-                n += 1;
-            }
-        }
-        if (n == 0) return;
-        const vec = mlx.mlx_vector_array_new_data(&live, n);
-        defer _ = mlx.mlx_vector_array_free(vec);
-        try mlx.check(mlx.mlx_eval(vec));
     }
 
     /// Every wanted group that has a watched linear saw exactly `rows` rows.
@@ -585,10 +584,8 @@ pub const Rounding = struct {
             } else continue;
             const in = trunk.tensors.items[fi].in;
             const rows = grams.rows.get(g);
-            const acc = grams.acc.get(g);
-            if (rows == 0 or acc.ctx == null) return error.TrunkGramEmpty;
-            try mlx.check(mlx.mlx_array_eval(acc));
-            const data = mlx.mlx_array_data_float32(acc) orelse return error.TrunkGramEmpty;
+            const data = grams.data(g) orelse return error.TrunkGramEmpty;
+            if (rows == 0 or data.len < in * in) return error.TrunkGramEmpty;
             const h = try a.alloc(f32, in * in);
             for (h, data[0 .. in * in]) |*o, v| o.* = @floatCast(@as(f64, v) / @as(f64, @floatFromInt(rows)));
             self.h.set(g, h);
@@ -662,7 +659,7 @@ pub const Rounding = struct {
         const t = &self.trunk.tensors.items[i];
         const dec = self.trunk.stq.dec();
         var result: [1]quantize.Quantized = undefined;
-        try metal_search.finishBatch(a, grams.s, self.pool, &self.prep[i].?, t.rate, dec, self.trunk.stq.pin_pass, &self.stages, &result, null);
+        try metal_search.finishBatch(a, self.pool, &self.prep[i].?, t.rate, dec, self.trunk.stq.pin_pass, &self.stages, &result, null);
         self.prep[i].?.deinit();
         self.prep[i] = null;
         t.bank = .{ .trellis = result[0].packed_out, .suh = result[0].suh, .svh = result[0].svh, .rate = t.rate };
@@ -671,7 +668,8 @@ pub const Rounding = struct {
         const deq = try a.alloc(f32, dense.len);
         defer a.free(deq);
         for (deq, dense) |*o, d| o.* = @bitCast(@as(u32, d) << 16);
-        t.rel_err = try relErr(grams.s, deq, self.w[i], t.out, t.in, grams.acc.get(t.group));
+        const h_buf = grams.buffer(t.group) orelse return error.TrunkGramEmpty;
+        t.rel_err = try metal_ops.relErr(grams.ctx, deq, self.w[i], t.out, t.in, h_buf, 0);
     }
 
     pub fn start(self: *Rounding) !void {
@@ -689,7 +687,8 @@ pub const Rounding = struct {
                 continue;
             }
             const r = &(self.out[i] orelse continue);
-            t.rel_err = try relErr(grams.s, r.deq, self.w[i], t.out, t.in, grams.acc.get(t.group));
+            const h_buf = grams.buffer(t.group) orelse return error.TrunkGramEmpty;
+            t.rel_err = try metal_ops.relErr(grams.ctx, r.deq, self.w[i], t.out, t.in, h_buf, 0);
             const words = try r.packed32(a, t.grid.bits);
             errdefer a.free(words);
             const scales = try a.dupe(u16, r.scales);
@@ -698,36 +697,6 @@ pub const Rounding = struct {
         }
     }
 };
-
-fn relErr(s: mlx.mlx_stream, deq: []const f32, w: []const f32, out: usize, in: usize, h: mlx.mlx_array) !f64 {
-    const shape = [_]c_int{ @intCast(out), @intCast(in) };
-    const wa = mlx.mlx_array_new_data(w.ptr, &shape, 2, .float32);
-    defer _ = mlx.mlx_array_free(wa);
-    const da = mlx.mlx_array_new_data(deq.ptr, &shape, 2, .float32);
-    defer _ = mlx.mlx_array_free(da);
-    var e = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(e);
-    try mlx.check(mlx.mlx_subtract(&e, da, wa, s));
-    const num = try quadratic(s, e, h);
-    const den = try quadratic(s, wa, h);
-    return num / den;
-}
-
-fn quadratic(s: mlx.mlx_stream, a: mlx.mlx_array, h: mlx.mlx_array) !f64 {
-    var ah = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(ah);
-    try mlx.check(mlx.mlx_matmul(&ah, a, h, s));
-    var p = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(p);
-    try mlx.check(mlx.mlx_multiply(&p, ah, a, s));
-    var sum = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(sum);
-    try mlx.check(mlx.mlx_sum(&sum, p, false, s));
-    try mlx.check(mlx.mlx_array_eval(sum));
-    var v: f32 = 0;
-    try mlx.check(mlx.mlx_array_item_float32(&v, sum));
-    return v;
-}
 
 test "trunk: batches pack consecutive equal-length windows to 8192 tokens, and the Grams read every fourth" {
     const t = std.testing;
@@ -771,10 +740,10 @@ const StqCase = struct {
     grams: Grams,
     rows: usize,
 
-    fn init(allocator: std.mem.Allocator, s: mlx.mlx_stream, base: []const u8, group: Group, out: usize, in: usize, rows: usize, seed: u64) !StqCase {
+    fn init(allocator: std.mem.Allocator, base: []const u8, group: Group, out: usize, in: usize, rows: usize, seed: u64) !StqCase {
         var prng = std.Random.DefaultPrng.init(seed);
         const rnd = prng.random();
-        var self = StqCase{ .trunk = .{ .allocator = allocator }, .grams = Grams.init(allocator, s), .rows = rows };
+        var self = StqCase{ .trunk = .{ .allocator = allocator }, .grams = try Grams.init(allocator), .rows = rows };
         errdefer self.deinit();
         const w = try allocator.alloc(u16, out * in);
         errdefer allocator.free(w);
@@ -786,9 +755,9 @@ const StqCase = struct {
         const x = try allocator.alloc(f32, rows * in);
         defer allocator.free(x);
         for (x, 0..) |*v, i| v.* = (rnd.float(f32) - 0.5) * (if (i % in < 8) @as(f32, 4) else 1);
-        const arr = mlx.mlx_array_new_data(x.ptr, &[_]c_int{ @intCast(rows), @intCast(in) }, 2, .float32);
-        defer _ = mlx.mlx_array_free(arr);
-        try self.grams.add(group, arr);
+        var xm = try metal_ops.uploadF32(self.grams.ctx, x, rows, in);
+        defer xm.deinit();
+        try self.grams.addMatrix(group, xm.view());
         try self.grams.settle();
         return self;
     }
@@ -800,9 +769,7 @@ const StqCase = struct {
 
     /// The Gram `Rounding.begin` reads: the sum over the rows, divided by them.
     fn gram(self: *StqCase, allocator: std.mem.Allocator, group: Group, in: usize) ![]f32 {
-        const acc = self.grams.acc.get(group);
-        try mlx.check(mlx.mlx_array_eval(acc));
-        const data = mlx.mlx_array_data_float32(acc).?;
+        const data = self.grams.data(group).?;
         const h = try allocator.alloc(f32, in * in);
         for (h, data[0 .. in * in]) |*o, v| o.* = @floatCast(@as(f64, v) / @as(f64, @floatFromInt(self.rows)));
         return h;
@@ -810,12 +777,12 @@ const StqCase = struct {
 };
 
 test "trunk stq: a tensor rounds to the bytes the DeepSeek-V4.1 trunk's search gives on the same Gram, and its dense twin is what the kernels apply" {
+    try metal_ctx.requireGpu();
     const t = std.testing;
     const dsv41 = @import("dsv41.zig");
-    const s = mlx.gpuStream();
     const out: usize = 256;
     const in: usize = 384;
-    var case = try StqCase.init(t.allocator, s, "language_model.model.layers.0.self_attn.k_proj", .attn_in, out, in, 2048, 7);
+    var case = try StqCase.init(t.allocator, "language_model.model.layers.0.self_attn.k_proj", .attn_in, out, in, 2048, 7);
     defer case.deinit();
     const pool = try pool_mod.Pool.init(t.allocator, 4);
     defer pool.deinit();
@@ -834,7 +801,7 @@ test "trunk stq: a tensor rounds to the bytes the DeepSeek-V4.1 trunk's search g
     defer t.allocator.free(public);
     try source.publicFromBf16(tensor.source, out, in, public);
     var stages = stages_mod.Stages{};
-    var want = try dsv41.quantizeDense(t.allocator, s, pool, public, h, in, out, .{ .n = 64 }, case.trunk.stq.pin_pass, tensor.base, &stages);
+    var want = try dsv41.quantizeDense(t.allocator, pool, public, h, in, out, .{ .n = 64 }, case.trunk.stq.pin_pass, tensor.base, &stages);
     defer want.deinit(t.allocator);
     try t.expectEqualSlices(u16, want.trellis, bank.trellis);
     try t.expectEqualSlices(u16, want.suh, bank.suh);
@@ -860,16 +827,16 @@ test "trunk stq: a tensor rounds to the bytes the DeepSeek-V4.1 trunk's search g
 }
 
 test "trunk stq: at the K6 trunk rate a tensor rounds to the K6 bytes of the same search, closer than K4" {
+    try metal_ctx.requireGpu();
     const t = std.testing;
     const dsv41 = @import("dsv41.zig");
-    const s = mlx.gpuStream();
     const out: usize = 256;
     const in: usize = 384;
     const pool = try pool_mod.Pool.init(t.allocator, 4);
     defer pool.deinit();
     var errs: [2]f64 = undefined;
     for ([_]u32{ 64, 96 }, 0..) |n, i| {
-        var case = try StqCase.init(t.allocator, s, "language_model.model.layers.0.self_attn.k_proj", .attn_in, out, in, 2048, 7);
+        var case = try StqCase.init(t.allocator, "language_model.model.layers.0.self_attn.k_proj", .attn_in, out, in, 2048, 7);
         defer case.deinit();
         case.trunk.stq.rate = .{ .n = n };
         case.trunk.tensors.items[0].rate = .{ .n = n };
@@ -886,7 +853,7 @@ test "trunk stq: at the K6 trunk rate a tensor rounds to the K6 bytes of the sam
         defer t.allocator.free(public);
         try source.publicFromBf16(tensor.source, out, in, public);
         var stages = stages_mod.Stages{};
-        var want = try dsv41.quantizeDense(t.allocator, s, pool, public, h, in, out, .{ .n = 96 }, case.trunk.stq.pin_pass, tensor.base, &stages);
+        var want = try dsv41.quantizeDense(t.allocator, pool, public, h, in, out, .{ .n = 96 }, case.trunk.stq.pin_pass, tensor.base, &stages);
         defer want.deinit(t.allocator);
         try t.expectEqualSlices(u16, want.trellis, bank.trellis);
     }

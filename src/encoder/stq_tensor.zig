@@ -11,7 +11,7 @@ const api = @import("sushi_exl3");
 const format = api.format;
 const codebook_tables = api.codebook_tables;
 const host = @import("mlx_host");
-const mlx = host.mlx;
+const metal_ctx = @import("metal_ctx.zig");
 const io_util = host.io_util;
 const encode = @import("encode.zig");
 const metal_search = @import("metal_search.zig");
@@ -853,7 +853,6 @@ fn unpadMatrix(dst: []f32, src: []const f32, orig_in: usize, orig_out: usize, pa
 /// Skips `in x in` Hessian allocation and Cholesky since `H = I` has no input cross-correlation.
 pub fn quantizeMatrixIdentity(
     allocator: std.mem.Allocator,
-    s: mlx.mlx_stream,
     w_pad: []const f32,
     pad_in: usize,
     pad_out: usize,
@@ -870,7 +869,7 @@ pub fn quantizeMatrixIdentity(
 
     var gs: [1]f32 = undefined;
     const inners = [_][]const f32{reg.inner};
-    try metal_search.globalScaleBatch(allocator, s, null, rate, dec, pin_pass, &inners, pad_in, pad_out, &gs);
+    try metal_search.globalScaleBatch(allocator, null, rate, dec, pin_pass, &inners, pad_in, pad_out, &gs);
     const g = gs[0];
     {
         const gv: @Vector(8, f32) = @splat(g);
@@ -895,7 +894,7 @@ pub fn quantizeMatrixIdentity(
 
     const packed_out = try allocator.alloc(u16, n_tiles * rate.n);
     errdefer allocator.free(packed_out);
-    try metal_search.encodeTiles(allocator, s, rate, dec, tiles, packed_out, null, pin_pass);
+    try metal_search.encodeTiles(allocator, rate, dec, tiles, packed_out, null, pin_pass);
 
     const suh = try allocator.alloc(u16, pad_in);
     errdefer allocator.free(suh);
@@ -911,7 +910,6 @@ pub fn quantizeMatrixIdentity(
 /// Calibrated GPU STQ quantization of a padded `[pad_in, pad_out]` matrix with Hessian `[pad_in, pad_in]`.
 pub fn quantizeMatrixWithHessian(
     allocator: std.mem.Allocator,
-    s: mlx.mlx_stream,
     w_pad: []const f32,
     h_pad: []const f32,
     pad_in: usize,
@@ -933,7 +931,7 @@ pub fn quantizeMatrixWithHessian(
     var prepared = try metal_search.prepareBatch(allocator, null, &jobs, pad_in, pad_out, .auto, .f64);
     defer prepared.deinit();
     var res: [1]quantize.Quantized = undefined;
-    metal_search.finishBatch(allocator, s, null, &prepared, rate, dec, pin_pass, null, &res, null) catch |e| return @errorCast(e);
+    metal_search.finishBatch(allocator, null, &prepared, rate, dec, pin_pass, null, &res, null) catch |e| return @errorCast(e);
     return res[0];
 }
 
@@ -1128,7 +1126,6 @@ fn decEql(a: format.Decode, b: format.Decode) bool {
 fn quantizeOneFile(
     allocator: std.mem.Allocator,
     io: std.Io,
-    s: mlx.mlx_stream,
     in_file: []const u8,
     out_dir: std.Io.Dir,
     out_name: []const u8,
@@ -1251,9 +1248,9 @@ fn quantizeOneFile(
             if (h_use != null) slice_hessians_used += 1;
 
             var q = if (h_use) |hp|
-                try quantizeMatrixWithHessian(allocator, s, w_pad, hp, pad_in, pad_out, opts.seed, sname, spec.rate, spec.dec, opts.pin_pass)
+                try quantizeMatrixWithHessian(allocator, w_pad, hp, pad_in, pad_out, opts.seed, sname, spec.rate, spec.dec, opts.pin_pass)
             else
-                try quantizeMatrixIdentity(allocator, s, w_pad, pad_in, pad_out, opts.seed, sname, spec.rate, spec.dec, opts.pin_pass);
+                try quantizeMatrixIdentity(allocator, w_pad, pad_in, pad_out, opts.seed, sname, spec.rate, spec.dec, opts.pin_pass);
             defer q.deinit(allocator);
 
             const dst_t = all_trellis[sl * per_trellis ..][0..per_trellis];
@@ -1720,8 +1717,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options, report: ?Rep
         return summary;
     }
 
-    const s = if (opts.mode == .quantize) mlx.gpuStream() else undefined;
-
     if (!in_is_dir) {
         var target = try openParentAndName(io, opts.out_path, true);
         defer if (target.close_dir) target.dir.close(io);
@@ -1730,7 +1725,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options, report: ?Rep
             var shard_hf: ?OpenedFile = if (hessians_is_dir) try openShardHessians(allocator, io, opts.hessians_path, std.fs.path.basename(opts.in_path)) else null;
             defer if (shard_hf) |*hf| hf.close();
             const hf_ptr: ?*const OpenedFile = if (shard_hf) |*hf| hf else hf_single;
-            try quantizeOneFile(allocator, io, s, opts.in_path, target.dir, target.name, hf_ptr, recipe_rules, opts, &summary, report, report_ctx);
+            try quantizeOneFile(allocator, io, opts.in_path, target.dir, target.name, hf_ptr, recipe_rules, opts, &summary, report, report_ctx);
         } else {
             try dequantizeOneFile(allocator, io, opts.in_path, target.dir, target.name, opts, &summary, report, report_ctx);
         }
@@ -1772,7 +1767,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options, report: ?Rep
             var shard_hf: ?OpenedFile = if (hessians_is_dir) try openShardHessians(allocator, io, opts.hessians_path, fname) else null;
             defer if (shard_hf) |*hf| hf.close();
             const hf_ptr: ?*const OpenedFile = if (shard_hf) |*hf| hf else hf_single;
-            try quantizeOneFile(allocator, io, s, in_file, out_dir, fname, hf_ptr, recipe_rules, opts, &summary, report, report_ctx);
+            try quantizeOneFile(allocator, io, in_file, out_dir, fname, hf_ptr, recipe_rules, opts, &summary, report, report_ctx);
         } else {
             try dequantizeOneFile(allocator, io, in_file, out_dir, fname, opts, &summary, report, report_ctx);
         }
@@ -2193,7 +2188,7 @@ test "stq_tensor: isStqCompanionTensor protects 3D STQ scale arrays from double-
 }
 
 test "stq_tensor: mixed-precision recipe, 3D stacked/per-slice/shared Hessians, and sharded --hessians dir round-trip" {
-    try mlx.requireGpu();
+    try metal_ctx.requireGpu();
     const t = std.testing;
     const io = t.io;
     var tmp = t.tmpDir(.{});

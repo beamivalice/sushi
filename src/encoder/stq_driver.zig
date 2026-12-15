@@ -8,8 +8,6 @@
 //! - `StqWriter(ArchSpec)`: unified checkpoint-to-STQ writer for architectures with per-layer expert + trunk
 //!   shards, synthetic / identity-Hessian / capture modes, batched trunk LDLQ rounding, and atomic synced publish.
 const std = @import("std");
-const host = @import("mlx_host");
-const mlx = host.mlx;
 const api = @import("sushi_exl3");
 const format = api.format;
 const codebook_tables = api.codebook_tables;
@@ -25,9 +23,9 @@ const hessians = @import("hessians.zig");
 const stages_mod = @import("stages.zig");
 const trunk_from = @import("trunk_from.zig");
 const quantize = @import("quantize.zig");
+const metal_ctx = @import("metal_ctx.zig");
+const metal_ops = @import("metal_ops.zig");
 const metal_search = @import("metal_search.zig");
-
-const A = mlx.mlx_array;
 
 pub const default_min_rows: u64 = 64;
 /// The seed the expert converter's signs use (`convert.Policy.seed`).
@@ -144,91 +142,15 @@ pub fn permuteRows(a: std.mem.Allocator, raw: []const u8, shape0: usize, perm: [
 
 // ── capture file & Gram I/O ──────────────────────────────────────────────────────────────────────────
 
-/// A file's bytes as a GPU array `[rows, cols]` without a copy where Metal takes the mapping.
-pub fn fileArray(a: std.mem.Allocator, path: []const u8, rows: usize, cols: usize, dtype: mlx.mlx_dtype, itemsize: usize) !A {
-    const z = try a.dupeSentinel(u8, path, 0);
-    defer a.free(z);
-    const fd = std.c.open(z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-    if (fd < 0) return error.CaptureFileMissing;
-    defer _ = std.c.close(fd);
-    var pool = host.expert_io.IoPool.init(a, host.expert_io.IoPool.default_workers);
-    defer pool.deinit();
-    const shape = [_]c_int{ @intCast(rows), @intCast(cols) };
-    const t = try host.model_weights.readTensorArray(&pool, fd, 0, rows * cols * itemsize, &shape, dtype);
-    return t.array;
+/// A file's bytes as a zero-copy GPU matrix `[rows, cols]` via `mmap` -> `metal.Device.wrap`.
+pub fn fileMatrix(a: std.mem.Allocator, path: []const u8, rows: usize, cols: usize, dtype: metal_ops.DType) !metal_ops.MappedMatrix {
+    const ctx = try metal_ctx.default();
+    return metal_ops.mapFile(a, ctx, path, rows, cols, dtype) catch |err| switch (err) {
+        error.OpsFileMissing => error.CaptureFileMissing,
+        error.OpsFileShort => error.CaptureRowsMismatch,
+        else => err,
+    };
 }
-
-/// Capture rows read asynchronously on a background thread using pure POSIX I/O (`IoPool.readOne` into
-/// `MappedRegion` or a small host buffer), then wrapped into an `mlx_array` on the main thread (`<1 ms`,
-/// zero-copy for mapped regions). Keeps all MLX/Metal calls strictly on the main thread.
-pub const PrefetchedFile = struct {
-    a: std.mem.Allocator,
-    rows: usize,
-    cols: usize,
-    dtype: mlx.mlx_dtype,
-    len: usize,
-    region: ?*host.model_weights.MappedRegion = null,
-    small_host: ?[]u8 = null,
-
-    pub fn read(a: std.mem.Allocator, path: []const u8, rows: usize, cols: usize, dtype: mlx.mlx_dtype, itemsize: usize) !PrefetchedFile {
-        const len = rows * cols * itemsize;
-        const z = try a.dupeSentinel(u8, path, 0);
-        defer a.free(z);
-        const fd = std.c.open(z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-        if (fd < 0) return error.CaptureFileMissing;
-        defer _ = std.c.close(fd);
-        var pool = host.expert_io.IoPool.init(a, host.expert_io.IoPool.default_workers);
-        defer pool.deinit();
-        if (len == 0 or len < host.model_weights.importFloor(mlx.engine.own_weights)) {
-            const buf = try a.alloc(u8, @max(len, 1));
-            errdefer a.free(buf);
-            try pool.readOne(fd, buf[0..len], 0);
-            return .{ .a = a, .rows = rows, .cols = cols, .dtype = dtype, .len = len, .small_host = buf };
-        }
-        const region = try host.model_weights.ownedRegion(len);
-        pool.readOne(fd, region.ptr[0..len], 0) catch |err| {
-            host.model_weights.destroyRegion(region);
-            return err;
-        };
-        return .{ .a = a, .rows = rows, .cols = cols, .dtype = dtype, .len = len, .region = region };
-    }
-
-    pub fn rawBytes(self: *const PrefetchedFile) []const u8 {
-        if (self.region) |reg| return reg.ptr[0..self.len];
-        if (self.small_host) |buf| return buf[0..self.len];
-        return &.{};
-    }
-
-    /// Main-thread Metal/MLX wrap; consumes the underlying mapping/buffer on every path.
-    pub fn intoArray(self: *PrefetchedFile) !A {
-        const shape = [_]c_int{ @intCast(self.rows), @intCast(self.cols) };
-        if (self.region) |reg| {
-            self.region = null;
-            const t = try host.model_weights.wrapFilledRegion(reg, self.len, &shape, self.dtype);
-            return t.array;
-        }
-        if (self.small_host) |buf| {
-            defer {
-                self.a.free(buf);
-                self.small_host = null;
-            }
-            const t = try host.model_weights.wrapSmallHostBytes(buf, self.len, &shape, self.dtype);
-            return t.array;
-        }
-        return error.CaptureFileMissing;
-    }
-
-    pub fn deinit(self: *PrefetchedFile) void {
-        if (self.region) |reg| {
-            host.model_weights.destroyRegion(reg);
-            self.region = null;
-        }
-        if (self.small_host) |buf| {
-            self.a.free(buf);
-            self.small_host = null;
-        }
-    }
-};
 
 pub fn fileSize(a: std.mem.Allocator, path: []const u8) !u64 {
     const z = try a.dupeSentinel(u8, path, 0);
@@ -290,12 +212,12 @@ pub fn readRoutes(a: std.mem.Allocator, io: std.Io, path: []const u8, experts: u
 
 /// A MoE layer's captured rows: `mlp-in-LL.bf16` at the BF16 products, `mlp-in-LL.f32` at the f32 products a
 /// lossless teacher runs. Holding both or neither is refused.
-pub const RowsFile = struct { path: []const u8, dtype: mlx.mlx_dtype, itemsize: usize };
+pub const RowsFile = struct { path: []const u8, dtype: metal_ops.DType, itemsize: usize };
 
 pub fn rowsFile(a: std.mem.Allocator, buf: []u8, capture_dir: []const u8, layer: usize) !RowsFile {
-    const forms = [_]struct { ext: []const u8, dtype: mlx.mlx_dtype, itemsize: usize }{
-        .{ .ext = "bf16", .dtype = .bfloat16, .itemsize = 2 },
-        .{ .ext = "f32", .dtype = .float32, .itemsize = 4 },
+    const forms = [_]struct { ext: []const u8, dtype: metal_ops.DType, itemsize: usize }{
+        .{ .ext = "bf16", .dtype = .bf16, .itemsize = 2 },
+        .{ .ext = "f32", .dtype = .f32, .itemsize = 4 },
     };
     var found: ?usize = null;
     for (forms, 0..) |f, i| {
@@ -382,11 +304,11 @@ pub const Dense = struct {
 };
 
 /// One tensor `w` (public `[in, out]`) rounded with input Hessian `h` (identity when null), signs seeded by `name`.
-pub fn quantizeDense(a: std.mem.Allocator, s: mlx.mlx_stream, pool: *pool_mod.Pool, w: []const f32, h_in: ?[]const f32, in: usize, out: usize, rate: format.Rate, pin_pass: u32, name: []const u8, stages: *stages_mod.Stages) !Dense {
-    return quantizeDensePrec(a, s, pool, w, h_in, in, out, rate, pin_pass, name, stages, .f64);
+pub fn quantizeDense(a: std.mem.Allocator, pool: *pool_mod.Pool, w: []const f32, h_in: ?[]const f32, in: usize, out: usize, rate: format.Rate, pin_pass: u32, name: []const u8, stages: *stages_mod.Stages) !Dense {
+    return quantizeDensePrec(a, pool, w, h_in, in, out, rate, pin_pass, name, stages, .f64);
 }
 
-pub fn quantizeDensePrec(a: std.mem.Allocator, s: mlx.mlx_stream, pool: *pool_mod.Pool, w: []const f32, h_in: ?[]const f32, in: usize, out: usize, rate: format.Rate, pin_pass: u32, name: []const u8, stages: *stages_mod.Stages, prec: @import("gpu_factor.zig").Precision) !Dense {
+pub fn quantizeDensePrec(a: std.mem.Allocator, pool: *pool_mod.Pool, w: []const f32, h_in: ?[]const f32, in: usize, out: usize, rate: format.Rate, pin_pass: u32, name: []const u8, stages: *stages_mod.Stages, prec: @import("gpu_factor.zig").Precision) !Dense {
     const h = try a.alloc(f32, in * in);
     defer a.free(h);
     if (h_in) |given| {
@@ -402,7 +324,7 @@ pub fn quantizeDensePrec(a: std.mem.Allocator, s: mlx.mlx_stream, pool: *pool_mo
     var prepared = try metal_search.prepareBatch(a, pool, &job, in, out, .auto, prec);
     defer prepared.deinit();
     var result: [1]quantize.Quantized = undefined;
-    try metal_search.finishBatch(a, s, pool, &prepared, rate, trunk_dec, pin_pass, stages, &result, null);
+    try metal_search.finishBatch(a, pool, &prepared, rate, trunk_dec, pin_pass, stages, &result, null);
     return .{ .trellis = result[0].packed_out, .suh = result[0].suh, .svh = result[0].svh };
 }
 
@@ -804,7 +726,6 @@ pub fn StqWriter(comptime Arch: type) type {
         out: std.Io.Dir,
         opts: *const Arch.Options,
         entries: std.StringHashMap(Arch.Entry),
-        s: mlx.mlx_stream,
         pool: *pool_mod.Pool,
         trunk_code_rms: [format.Rate.max_n + 1]f32 = @splat(0),
         expert_code_rms: [format.Rate.max_n + 1]f32 = @splat(0),
@@ -862,6 +783,10 @@ pub fn StqWriter(comptime Arch: type) type {
         }
 
         pub fn writeUnit(self: *Self, unit: Arch.Unit, file: []const u8, perm: ?[]const u32) !void {
+            return self.writeUnitWith(unit, file, perm, null);
+        }
+
+        fn writeUnitWith(self: *Self, unit: Arch.Unit, file: []const u8, perm: ?[]const u32, async_writer: ?*convert.AsyncWriter) !void {
             const names = try self.unitNames(unit);
             defer self.a.free(names);
             var b = pack.ShardBuilder.init(self.a);
@@ -883,7 +808,11 @@ pub fn StqWriter(comptime Arch: type) type {
             self.summary.bytes_written += b.size();
             var k_buf: [16]u8 = undefined;
             const md = self.metadata(&k_buf, Arch.unitRate(self.cfg, self.opts, unit));
-            try b.flush(self.io, self.out, file, &md);
+            if (async_writer) |aw| {
+                try aw.submitShard(&b, file, &md);
+            } else {
+                try b.flush(self.io, self.out, file, &md);
+            }
             Arch.onUnitWritten(self.cfg, self.summary, unit);
         }
 
@@ -1022,7 +951,7 @@ pub fn StqWriter(comptime Arch: type) type {
             defer prepared.deinit();
             const results = try self.a.alloc(quantize.Quantized, n);
             defer self.a.free(results);
-            try metal_search.finishBatch(self.a, self.s, self.pool, &prepared, rate, trunk_dec, self.opts.pin_pass, &self.stages, results, null);
+            try metal_search.finishBatch(self.a, self.pool, &prepared, rate, trunk_dec, self.opts.pin_pass, &self.stages, results, null);
             var kept: usize = 0;
             errdefer for (results[kept..]) |*r| r.deinit(self.a);
             try self.rounded.ensureUnusedCapacity(@intCast(n));
@@ -1044,7 +973,7 @@ pub fn StqWriter(comptime Arch: type) type {
 
         pub fn writeExperts(self: *Self, layer: u32, classes: []const convert.Class, file: []const u8) !void {
             const g = try Arch.expertGeometry(self.src, layer);
-            if (self.opts.codes != .synthetic) return self.searchExperts(layer, classes, file, g);
+            if (self.opts.codes != .synthetic) return self.searchExperts(layer, classes, file, g, null);
 
             const rms = try Arch.readExpert0Rms(self.a, self.src, layer, g);
             const dims = [3][2]usize{ .{ g.in, g.inter }, .{ g.in, g.inter }, .{ g.inter, g.in } };
@@ -1088,7 +1017,7 @@ pub fn StqWriter(comptime Arch: type) type {
             self.summary.expert_groups += groups.len;
         }
 
-        fn searchExperts(self: *Self, layer: u32, classes: []const convert.Class, file: []const u8, g: ExpertGeom) !void {
+        fn searchExperts(self: *Self, layer: u32, classes: []const convert.Class, file: []const u8, g: ExpertGeom, async_writer: ?*convert.AsyncWriter) !void {
             var widest = format.Rate{ .n = 0 };
             for (classes) |c| widest.n = @max(widest.n, @max(c.gate_up.n, c.down.n));
             var tok_buf: [24]u8 = undefined;
@@ -1100,11 +1029,9 @@ pub fn StqWriter(comptime Arch: type) type {
             var rh: ?hessians.RowsHessians = null;
             var ids: []i32 = &.{};
             defer if (ids.len > 0) self.a.free(ids);
-            var x: ?A = null;
+            var x: ?metal_ops.MappedMatrix = null;
             defer if (rh) |*r| r.deinit();
-            defer if (x) |arr| {
-                _ = mlx.mlx_array_free(arr);
-            };
+            defer if (x) |*m| m.deinit();
             if (self.opts.codes == .capture) {
                 var pb: [2][std.fs.max_path_bytes]u8 = undefined;
                 const routes_path = try std.fmt.bufPrint(&pb[0], "{s}/route-{d:0>2}.u16", .{ self.opts.capture_dir, layer });
@@ -1113,8 +1040,8 @@ pub fn StqWriter(comptime Arch: type) type {
                 if (top_k == 0 or ids.len % top_k != 0) return error.CaptureRowsMismatch;
                 const tokens = ids.len / top_k;
                 if (try fileSize(self.a, rf.path) != tokens * g.in * rf.itemsize) return error.CaptureRowsMismatch;
-                x = try fileArray(self.a, rf.path, tokens, g.in, rf.dtype, rf.itemsize);
-                rh = try hessians.RowsHessians.init(self.a, self.s, self.src, layer, false, geom, x.?, ids, top_k);
+                x = try fileMatrix(self.a, rf.path, tokens, g.in, rf.dtype);
+                rh = try hessians.RowsHessians.init(self.a, self.src, layer, false, geom, x.?.view(), ids, top_k);
                 rh.?.arch = Arch.convert_arch;
                 rh.?.limit = Arch.swigluLimit(self.cfg, layer);
                 rh.?.post_silu_clamp = Arch.post_silu_clamp;
@@ -1129,7 +1056,7 @@ pub fn StqWriter(comptime Arch: type) type {
                 .{ "pin_pass", try std.fmt.bufPrint(&pin_buf, "{d}", .{self.opts.pin_pass}) },
                 .{ "pack_revision", self.revision },
             };
-            const stats = try convert.convertQwenLayer(self.a, self.s, self.io, self.out, self.src, layer, false, geom, .{
+            const stats = try convert.convertQwenLayer(self.a, self.io, self.out, self.src, layer, false, geom, .{
                 .rate = widest,
                 .dec = self.opts.expert_dec,
                 .min_rows = self.opts.min_rows,
@@ -1139,10 +1066,12 @@ pub fn StqWriter(comptime Arch: type) type {
                 .classes = classes,
                 .arch = Arch.convert_arch,
                 .naming = .{ .nest = try std.fmt.bufPrint(&nest_buf, "model.layers.{d}", .{layer}), .file = file, .pair_major = self.pair_major },
+                .double_buffer = async_writer != null,
+                .async_writer = async_writer,
             }, if (rh) |*r| r.hessianSource() else null);
             self.stages.merge(&stats.stages);
             self.summary.short_banks += if (self.opts.codes == .capture) stats.gate_up_identity + stats.down_identity else 0;
-            self.summary.bytes_written += try fileBytes(self.io, self.out, file);
+            if (async_writer == null) self.summary.bytes_written += try fileBytes(self.io, self.out, file);
             self.summary.expert_layers += 1;
             self.summary.expert_groups += classes.len;
         }
@@ -1176,6 +1105,10 @@ pub fn StqWriter(comptime Arch: type) type {
         pub fn runExperts(self: *Self, layers: []const u32, perms: []?[]u32, widest: *format.Rate, sink: ?Sink) !void {
             const total_layers = Arch.numLayers(self.cfg);
             const num_experts = Arch.numExperts(self.cfg);
+            var aw = convert.AsyncWriter.init(self.a, self.io, self.out);
+            defer aw.deinit();
+            var written_async = std.ArrayList(u32).empty;
+            defer written_async.deinit(self.a);
             for (layers, perms) |layer, *perm| {
                 if (!Arch.isMoeLayer(self.cfg, layer)) continue;
                 const t0 = std.Io.Timestamp.now(self.io, .awake);
@@ -1193,15 +1126,28 @@ pub fn StqWriter(comptime Arch: type) type {
                     self.summary.experts_resumed += 1;
                     continue;
                 }
-                try self.writeExperts(layer, classes, file);
+                if (self.opts.codes != .synthetic) {
+                    const g = try Arch.expertGeometry(self.src, layer);
+                    try self.searchExperts(layer, classes, file, g, &aw);
+                    try written_async.append(self.a, layer);
+                    if (metal_ctx.default()) |mctx| mctx.drainPool() else |_| {}
+                } else {
+                    try self.writeExperts(layer, classes, file);
+                }
                 say(sink, "layer {d}/{d} experts: {d:.1} s", .{ layer + 1, total_layers, secondsBetween(t0, std.Io.Timestamp.now(self.io, .awake)) });
                 sayStages(sink, "experts stages", &self.stages);
                 self.stages = .{};
             }
+            try aw.wait();
+            for (written_async.items) |layer| {
+                var eb: [64]u8 = undefined;
+                const file = try layerExpertsFile(&eb, layer);
+                self.summary.bytes_written += try fileBytes(self.io, self.out, file);
+            }
         }
 
         /// Filters `pending` against already-resumed shards, runs batched trunk rounding for non-synthetic runs,
-        /// and writes every remaining unit shard.
+        /// and writes every remaining unit shard (overlapping disk I/O via `AsyncWriter`).
         pub fn runUnits(self: *Self, pending: *std.ArrayList(PendingUnit), sink: ?Sink) !void {
             var units = std.ArrayList(Arch.Unit).empty;
             defer units.deinit(self.a);
@@ -1222,7 +1168,10 @@ pub fn StqWriter(comptime Arch: type) type {
                 say(sink, "trunk banks: {d:.1} s", .{secondsBetween(t0, std.Io.Timestamp.now(self.io, .awake))});
                 sayStages(sink, "trunk stages", &self.stages);
             }
-            for (pending.items) |p| try self.writeUnit(p.unit, p.file, p.perm);
+            var aw = convert.AsyncWriter.init(self.a, self.io, self.out);
+            defer aw.deinit();
+            for (pending.items) |p| try self.writeUnitWith(p.unit, p.file, p.perm, &aw);
+            try aw.wait();
         }
     };
 }
@@ -1394,7 +1343,6 @@ test "stq_driver: trunkHessian rejects non-I64 rows dtype and negative row count
     var w: W = .{
         .a = a,
         .io = io,
-        .s = undefined,
         .src = undefined,
         .cfg = &cfg,
         .opts = &opts,
@@ -1509,7 +1457,6 @@ test "stq_driver: synthetic writeExperts frees partial banks when p>0 fails befo
     var w: W = .{
         .a = a,
         .io = io,
-        .s = undefined,
         .src = undefined,
         .cfg = &cfg,
         .opts = &opts,
@@ -1529,40 +1476,4 @@ test "stq_driver: synthetic writeExperts frees partial banks when p>0 fails befo
     // p==0 (gate) and p==1 (up) allocate SynthBanks; p==2 (down) fails in synthExpertSeed before SynthBank.init.
     // testing.allocator asserts zero leaked bytes on exit.
     try testing.expectError(error.NoSpaceLeft, w.writeExperts(0, &classes, "unused.safetensors"));
-}
-
-test "stq_driver: PrefetchedFile reads exact bytes on background thread and cleans up" {
-    const t = std.testing;
-    const io = t.io;
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var prng = std.Random.DefaultPrng.init(0x2026_beef);
-    const payload = try t.allocator.alloc(u8, 64 * 128 * 2);
-    defer t.allocator.free(payload);
-    prng.random().bytes(payload);
-    try tmp.dir.writeFile(io, .{ .sub_path = "rows.bf16", .data = payload });
-
-    const full_path = try std.fmt.allocPrint(t.allocator, ".zig-cache/tmp/{s}/rows.bf16", .{tmp.sub_path});
-    defer t.allocator.free(full_path);
-
-    const Bg = struct {
-        a: std.mem.Allocator,
-        path: []const u8,
-        res: ?PrefetchedFile = null,
-        err: ?anyerror = null,
-        fn run(self: *@This()) void {
-            self.res = PrefetchedFile.read(self.a, self.path, 64, 128, .bfloat16, 2) catch |e| {
-                self.err = e;
-                return;
-            };
-        }
-    };
-    var bg = Bg{ .a = t.allocator, .path = full_path };
-    const th = try std.Thread.spawn(.{}, Bg.run, .{&bg});
-    th.join();
-    if (bg.err) |e| return e;
-    var pf = bg.res.?;
-    defer pf.deinit();
-    try t.expectEqualSlices(u8, payload, pf.rawBytes());
 }

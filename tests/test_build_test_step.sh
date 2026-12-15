@@ -77,12 +77,12 @@ missing = [s for s in need if s not in plan]
 if missing:
     print(f"  FAIL: test-plan missing split steps: {missing}")
     sys.exit(1)
-no_mlib = ["test-host-text", "test-host-bills", "test-host-core", "test-sushibar", "test-encoder", "test-glm-core", "test-glm-attn", "test-glm-capture", "test-mimo", "test-exl3-format"]
+no_mlib = ["test-host-text", "test-host-bills", "test-host-core", "test-sushibar", "test-glm-core", "test-glm-attn", "test-glm-capture", "test-mimo", "test-exl3-format"]
 bad_no = [s for s in no_mlib if plan[s].get("metallib") is not False]
 if bad_no:
     print(f"  FAIL: expected metallib=false for {bad_no}")
     sys.exit(1)
-yes_mlib = ["test-server", "cooler-load", "test-deepseek-core", "test-deepseek-core-model", "test-hy4-plan",
+yes_mlib = ["test-server", "test-encoder", "cooler-load", "test-deepseek-core", "test-deepseek-core-model", "test-hy4-plan",
             "test-qwen-core", "test-qwen-shared", "test-qwen-qsa",
             "test-kernels-core", "test-kernels-stock", "test-kernels-nax",
             "test-kernels-affine-f16", "test-kernels-affine-bf16", "test-kernels-route",

@@ -15,6 +15,7 @@ const stock = @import("stock.zig");
 const kernel = @import("kernel.zig");
 const log = @import("../log.zig");
 
+const enable_mlx = core.enable_mlx;
 const Tensor = core.Tensor;
 const Error = core.Error;
 const max_batch = core.max_dims;
@@ -66,7 +67,7 @@ pub fn gpu() Error!Gpu {
     if (tf32_known == null) {
         // MLX's own override, read as MLX reads it.
         var tf32 = if (std.c.getenv("MLX_ENABLE_TF32")) |v| atoi(std.mem.span(v)) != 0 else true;
-        if (comptime builtin.is_test) {
+        if (comptime builtin.is_test and enable_mlx) {
             if (p.chip.contains(.matrix_g17)) tf32 = mlxTf32() catch tf32;
         }
         tf32_known = tf32;
@@ -86,7 +87,12 @@ pub fn cacheTf32ForTest(v: ?bool) void {
 /// on TF32 tiles (only a chip with the units has them).
 pub fn rereadTf32() Error!bool {
     const p = device.current();
-    tf32_known = if (p.chip.contains(.matrix_g17)) try mlxTf32() else if (std.c.getenv("MLX_ENABLE_TF32")) |v| atoi(std.mem.span(v)) != 0 else true;
+    tf32_known = if (enable_mlx and p.chip.contains(.matrix_g17))
+        try mlxTf32()
+    else if (std.c.getenv("MLX_ENABLE_TF32")) |v|
+        atoi(std.mem.span(v)) != 0
+    else
+        true;
     const g = try gpu();
     return g.nax and g.tf32;
 }
@@ -107,6 +113,7 @@ pub fn tf32Units() bool {
 /// process, so a test that changes the variable around an MLX product leaves MLX on a value the environment no
 /// longer shows, and every test after it that holds the engine to MLX's bytes would fail by the order they ran in.
 fn mlxTf32() !bool {
+    if (comptime !enable_mlx) return if (std.c.getenv("MLX_ENABLE_TF32")) |v| atoi(std.mem.span(v)) != 0 else true;
     if (builtin.is_test) if (mlx_tf32_for_test) |v| return v;
     const n = 64;
     const values: [n * n]f32 = @splat(1.0 + 1.0 / 4096.0);

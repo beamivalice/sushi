@@ -4,11 +4,17 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const log = @import("log.zig");
+const metal = @import("metal.zig");
 const wired_pin = @import("wired_pin.zig");
 const io_util = @import("io_util.zig");
 const metal_minify = @import("metal_minify.zig");
 pub const kernel_keys = @import("mlx_kernel_keys.zig");
+
+/// True when `libmlxc` is linked and MLX C FFI calls are active; false when compiled with
+/// `-Denable-mlx=false` or for zero-`libmlxc` targets (zero `@extern("mlx_*")` symbols emitted).
+pub const enable_mlx: bool = !@hasDecl(build_options, "enable_mlx") or build_options.enable_mlx;
 
 // ── Opaque handle types ──
 pub const mlx_array = extern struct { ctx: ?*anyopaque = null };
@@ -151,6 +157,7 @@ const untallied = struct {
 
 /// An attention call MLX runs, tallied as `sdpa <route> ...` (`attention.tallyKey`), for the arms a load reaches.
 fn noteAttention(q: mlx_array, k: mlx_array, v: mlx_array, mode: [*:0]const u8, mask: mlx_array, force_fused: bool) void {
+    if (comptime !enable_mlx) return;
     if (comptime !builtin.is_test) if (!callNamesTraced()) return;
     if (untallied.ndim(q) != 4 or untallied.ndim(k) != 4 or untallied.ndim(v) != 4) return;
     const qs = untallied.shape(q);
@@ -288,7 +295,30 @@ pub fn opsByName(out: *std.ArrayList(NameCount), gpa: std.mem.Allocator) !void {
 
 /// An address inside the mlx-c library, to find the files beside it. Naming a symbol is no call.
 pub fn libraryAnchor() *const anyopaque {
+    if (comptime !enable_mlx) return @ptrCast(&calls);
     return @ptrCast(@extern(*const fn (*mlx_string) callconv(.c) c_int, .{ .name = "mlx_version" }));
+}
+
+const disabled_shape_sentinel: [8]c_int = @splat(0);
+const disabled_stride_sentinel: [8]usize = @splat(0);
+
+/// Fail-closed stub returned when a `counted`/`routed` MLX C FFI entry point is reached in a build
+/// with `build_options.enable_mlx == false` (no `@extern` symbols emitted).
+fn mlxDisabled(comptime name: [:0]const u8, comptime R: type) R {
+    latchError("[mlx] disabled in this build (enable_mlx=false): " ++ name);
+    if (R == void) return;
+    if (R == c_int) return 1;
+    if (R == bool) return false;
+    if (R == usize) return 0;
+    if (R == mlx_dtype) return .float32;
+    if (R == [*:0]const u8) return "";
+    if (R == [*]const c_int) return &disabled_shape_sentinel;
+    if (R == [*]const usize) return &disabled_stride_sentinel;
+    return switch (@typeInfo(R)) {
+        .optional => null,
+        .@"struct" => .{},
+        else => @compileError("mlxDisabled: unsupported return type " ++ @typeName(R) ++ " for " ++ name),
+    };
 }
 
 /// The `_new()` of a handle that mlx-c makes as a zero `ctx` and allocates nothing for: no call into mlx-c.
@@ -301,8 +331,10 @@ fn emptyHandle(comptime T: type) fn () T {
 }
 
 fn Counted(comptime name: [:0]const u8, comptime F: type) type {
+    const R = @typeInfo(F).@"fn".return_type.?;
     return struct {
-        inline fn go(args: std.meta.ArgsTuple(F)) @typeInfo(F).@"fn".return_type.? {
+        inline fn go(args: std.meta.ArgsTuple(F)) R {
+            if (comptime !enable_mlx) return mlxDisabled(name, R);
             tally(name);
             if (comptime std.mem.eql(u8, name, "mlx_fast_scaled_dot_product_attention")) noteAttention(args[1], args[2], args[3], args[5], args[6], args[8]);
             return @call(.auto, @extern(*const F, .{ .name = name }), args);
@@ -326,6 +358,27 @@ fn Routed(comptime name: [:0]const u8, comptime F: type) type {
 
         inline fn go(args: Args) R {
             if (comptime faultable(name, F)) if (faultAtEntry()) return 1;
+            if (comptime !enable_mlx) {
+                if (comptime std.mem.eql(u8, name, "mlx_array_free")) {
+                    if (engine.isOurs(args[0])) return engine.mlx_array_free(args[0]);
+                    return 0;
+                }
+                switch (engine.side(args)) {
+                    .engine => {
+                        if (@hasDecl(engine, name)) return @call(.auto, @field(engine, name), args);
+                        if (R != c_int) @compileError("routed: the engine has no " ++ name);
+                        return engine.refuse(name, "the engine has no such op");
+                    },
+                    .leak => return if (R == c_int) blk: {
+                        engine.traceRefusal();
+                        break :blk engine.refuse(name, "an MLX stream inside a forward of the engine");
+                    } else mlxDisabled(name, R),
+                    .mlx => return if (R == c_int)
+                        engine.refuse(name, "mlx disabled in this build")
+                    else
+                        mlxDisabled(name, R),
+                }
+            }
             if (!engine.enabled) {
                 // A handle of the engine's can outlive the switch in a cache; MLX's free would read memory MLX never made.
                 if (comptime std.mem.eql(u8, name, "mlx_array_free")) if (engine.isOurs(args[0])) return engine.mlx_array_free(args[0]);
@@ -537,6 +590,7 @@ pub const mlx_stream_set = counted("mlx_stream_set", fn (stream: *mlx_stream, sr
 pub const mlx_stream_equal = counted("mlx_stream_equal", fn (lhs: mlx_stream, rhs: mlx_stream) callconv(.c) bool);
 pub const mlx_stream_new_device = counted("mlx_stream_new_device", fn (dev: mlx_device) callconv(.c) mlx_stream);
 pub fn mlx_stream_free(s: mlx_stream) c_int {
+    if (comptime !enable_mlx) return 0;
     if (engine.enabled and engine.isStream(s)) return 0;
     return raw.mlx_stream_free(s);
 }
@@ -548,6 +602,7 @@ pub const mlx_device_get_type = counted("mlx_device_get_type", fn (dtype: *mlx_d
 /// True when the stream targets the GPU (custom Metal kernels require it).
 pub fn streamIsGpu(s: mlx_stream) bool {
     if (engine.enabled and engine.isStream(s)) return true;
+    if (comptime !enable_mlx) return false;
     var dev = mlx_device{ .ctx = null };
     if (mlx_stream_get_device(&dev, s) != 0) return false;
     defer _ = mlx_device_free(dev);
@@ -557,6 +612,7 @@ pub fn streamIsGpu(s: mlx_stream) bool {
 }
 pub fn mlx_synchronize(s: mlx_stream) c_int {
     if (engine.enabled and engine.isStream(s)) return engine.mlx_synchronize(s);
+    if (comptime !enable_mlx) return 0;
     return raw.mlx_synchronize(s);
 }
 
@@ -567,16 +623,16 @@ pub const _mlx_array_is_available = routed("_mlx_array_is_available", fn (res: *
 // Array creation
 pub const mlx_array_new = emptyHandle(mlx_array);
 pub fn mlx_array_new_int(val: c_int) mlx_array {
-    return if (engine.active) engine.mlx_array_new_int(val) else raw.mlx_array_new_int(val);
+    return if (engine.active or comptime !enable_mlx) engine.mlx_array_new_int(val) else raw.mlx_array_new_int(val);
 }
 pub fn mlx_array_new_float(val: f32) mlx_array {
-    return if (engine.active) engine.mlx_array_new_float(val) else raw.mlx_array_new_float(val);
+    return if (engine.active or comptime !enable_mlx) engine.mlx_array_new_float(val) else raw.mlx_array_new_float(val);
 }
 pub fn mlx_array_new_bool(val: bool) mlx_array {
-    return if (engine.active) engine.mlx_array_new_bool(val) else raw.mlx_array_new_bool(val);
+    return if (engine.active or comptime !enable_mlx) engine.mlx_array_new_bool(val) else raw.mlx_array_new_bool(val);
 }
 pub fn mlx_array_new_data(data: ?*const anyopaque, shape: [*]const c_int, dim: c_int, dtype: mlx_dtype) mlx_array {
-    return if (engine.active) engine.mlx_array_new_data(data, shape, dim, dtype) else raw.mlx_array_new_data(data, shape, dim, dtype);
+    return if (engine.active or comptime !enable_mlx) engine.mlx_array_new_data(data, shape, dim, dtype) else raw.mlx_array_new_data(data, shape, dim, dtype);
 }
 /// MLX's makers never fail; an engine's may (its pool refuses the buffer and hands back an empty handle), so a host
 /// array a request or a cache makes comes from these.
@@ -610,6 +666,7 @@ pub fn mlx_array_free(arr: mlx_array) c_int {
 }
 pub fn mlx_array_set(arr: *mlx_array, src: mlx_array) c_int {
     if (engine.enabled and (engine.isOurs(src) or engine.isOurs(arr.*))) return engine.mlx_array_set(arr, src);
+    if (comptime !enable_mlx) return if (src.ctx == null) 0 else engine.refuse("mlx_array_set", "mlx disabled in this build");
     return raw.mlx_array_set(arr, src);
 }
 
@@ -694,10 +751,10 @@ pub fn hostResult(comptime T: type, arr: mlx_array, below: ?u32) ![]const T {
 
 // Vector array
 pub fn mlx_vector_array_new() mlx_vector_array {
-    return if (engine.active) engine.mlx_vector_array_new() else raw.mlx_vector_array_new();
+    return if (engine.active or comptime !enable_mlx) engine.mlx_vector_array_new() else raw.mlx_vector_array_new();
 }
 pub fn mlx_vector_array_new_data(data: [*]const mlx_array, size: usize) mlx_vector_array {
-    if (engine.active) return engine.mlx_vector_array_new_data(data, size);
+    if (engine.active or comptime !enable_mlx) return engine.mlx_vector_array_new_data(data, size);
     if (engine.enabled) return engine.lentVector(data[0..size]);
     return raw.mlx_vector_array_new_data(data, size);
 }
@@ -705,11 +762,15 @@ pub const mlx_vector_array_free = routed("mlx_vector_array_free", fn (vec: mlx_v
 pub const mlx_vector_array_size = routed("mlx_vector_array_size", fn (vec: mlx_vector_array) callconv(.c) usize);
 pub const mlx_vector_array_get = routed("mlx_vector_array_get", fn (res: *mlx_array, vec: mlx_vector_array, idx: usize) callconv(.c) c_int);
 pub fn mlx_vector_array_new_value(val: mlx_array) mlx_vector_array {
-    if (engine.active) return engine.mlx_vector_array_new_value(val);
+    if (engine.active or comptime !enable_mlx) return engine.mlx_vector_array_new_value(val);
     if (engine.enabled) return engine.lentVector(&.{val});
     return raw.mlx_vector_array_new_value(val);
 }
 pub fn mlx_vector_array_append_value(vec: mlx_vector_array, val: mlx_array) c_int {
+    if (comptime !enable_mlx) {
+        if (engine.isVec(vec)) return engine.mlx_vector_array_append_value(vec, val);
+        return engine.refuse("mlx_vector_array_append_value", "mlx disabled in this build");
+    }
     if (!engine.enabled) return raw.mlx_vector_array_append_value(vec, val);
     if (engine.isVec(vec)) return engine.mlx_vector_array_append_value(vec, val);
     if (!engine.isOurs(val)) return raw.mlx_vector_array_append_value(vec, val);
@@ -901,11 +962,11 @@ pub const mlx_fast_scaled_dot_product_attention = routed("mlx_fast_scaled_dot_pr
 pub const mlx_vector_string = extern struct { ctx: ?*anyopaque = null };
 /// A list of names made while the engine is on is the engine's (`engine.isStrings`); only a kernel's maker reads one.
 pub fn mlx_vector_string_new() mlx_vector_string {
-    if (engine.enabled) return engine.stringsNew(null, 0);
+    if (engine.enabled or comptime !enable_mlx) return engine.stringsNew(null, 0);
     return raw_kernel.mlx_vector_string_new();
 }
 pub fn mlx_vector_string_new_data(data: [*]const [*:0]const u8, size: usize) mlx_vector_string {
-    if (engine.enabled) return engine.stringsNew(data, size);
+    if (engine.enabled or comptime !enable_mlx) return engine.stringsNew(data, size);
     return raw_kernel.mlx_vector_string_new_data(data, size);
 }
 pub fn mlx_vector_string_free(vec: mlx_vector_string) c_int {
@@ -913,10 +974,12 @@ pub fn mlx_vector_string_free(vec: mlx_vector_string) c_int {
         engine.stringsFree(vec);
         return 0;
     }
+    if (comptime !enable_mlx) return 0;
     return raw_kernel.mlx_vector_string_free(vec);
 }
 pub fn mlx_vector_string_size(vec: mlx_vector_string) usize {
     if (engine.isStrings(vec)) return engine.stringsItems(vec).len;
+    if (comptime !enable_mlx) return 0;
     return raw_kernel.mlx_vector_string_size(vec);
 }
 pub fn mlx_vector_string_get(res: *[*:0]u8, vec: mlx_vector_string, idx: usize) c_int {
@@ -926,6 +989,7 @@ pub fn mlx_vector_string_get(res: *[*:0]u8, vec: mlx_vector_string, idx: usize) 
         res.* = items[idx].ptr;
         return 0;
     }
+    if (comptime !enable_mlx) return engine.refuse("mlx_vector_string_get", "mlx disabled in this build");
     return raw_kernel.mlx_vector_string_get(res, vec, idx);
 }
 
@@ -935,12 +999,13 @@ pub const mlx_fast_metal_kernel_config = extern struct { ctx: ?*anyopaque = null
 /// config of the same contents (its twin) is made when it first launches on MLX's side. With the engine off, MLX's
 /// config; a test process mirrors that one for the engine as it is filled.
 pub fn mlx_fast_metal_kernel_config_new() mlx_fast_metal_kernel_config {
-    if (engine.enabled) return engine.configNew();
+    if (engine.enabled or comptime !enable_mlx) return engine.configNew();
     return raw_kernel.mlx_fast_metal_kernel_config_new();
 }
 
 /// Frees the MLX twin of a config of the engine's own: its contents changed, or it is freed.
 fn dropConfigTwin(c: *engine.kernel.Config) void {
+    if (comptime !enable_mlx) return;
     const twin: mlx_fast_metal_kernel_config = .{ .ctx = c.twin orelse return };
     kernel_keys.configFree(twin);
     c.twin = null;
@@ -961,6 +1026,7 @@ const owed = struct {
 
 /// Inference thread, MLX's allocator not at rest.
 pub fn payOwed() void {
+    if (comptime !enable_mlx) return;
     for (owed.configs.items) |twin| _ = raw_kernel.mlx_fast_metal_kernel_config_free(twin);
     owed.configs.clearRetainingCapacity();
     if (owed.cache_limit) |limit| {
@@ -1051,6 +1117,7 @@ pub fn mlx_fast_metal_kernel_config_free(cls: mlx_fast_metal_kernel_config) c_in
     }
     engine.forgetConfig(cls);
     kernel_keys.configFree(cls);
+    if (comptime !enable_mlx) return 0;
     if (atRest() != null) if (owed.configs.append(std.heap.c_allocator, cls)) |_| return 0 else |_| {};
     return raw_kernel.mlx_fast_metal_kernel_config_free(cls);
 }
@@ -1150,7 +1217,7 @@ fn minifiedText(alloc: std.mem.Allocator, source: [*:0]const u8, header: [*:0]co
 /// The kernel exactly as given, its strings copied. With the engine on it is a kernel of the engine's own
 /// (`engine.isKernel`), and MLX's kernel of the same source (its twin) is made when it first launches on MLX's side.
 pub fn kernelNewSource(name: [*:0]const u8, input_names: mlx_vector_string, output_names: mlx_vector_string, source: [*:0]const u8, header: [*:0]const u8, ensure_row_contiguous: bool, atomic_outputs: bool) mlx_fast_metal_kernel {
-    if (engine.enabled) return engine.kernelNative(name, input_names, output_names, source, header, ensure_row_contiguous, atomic_outputs);
+    if (engine.enabled or comptime !enable_mlx) return engine.kernelNative(name, input_names, output_names, source, header, ensure_row_contiguous, atomic_outputs);
     const ins = MlxStrings.of(input_names) orelse return .{};
     defer ins.deinit();
     const outs = MlxStrings.of(output_names) orelse return .{};
@@ -1221,6 +1288,7 @@ fn mlxKernel(cls: mlx_fast_metal_kernel) ?mlx_fast_metal_kernel {
 
 pub fn mlx_fast_metal_kernel_free(cls: mlx_fast_metal_kernel) c_int {
     if (engine.isKernel(cls)) {
+        if (comptime !enable_mlx) return 0;
         const def = engine.kernelOf(cls);
         const twin: mlx_fast_metal_kernel = .{ .ctx = def.twin orelse return 0 };
         def.twin = null;
@@ -1229,6 +1297,7 @@ pub fn mlx_fast_metal_kernel_free(cls: mlx_fast_metal_kernel) c_int {
     }
     engine.kernelFree(cls);
     kernel_keys.kernelFree(cls);
+    if (comptime !enable_mlx) return 0;
     return raw_kernel.mlx_fast_metal_kernel_free(cls);
 }
 /// A kernel's one output written over `into` on the engine's stream (`engine.kernelApplyInto`); null where the stream
@@ -1268,6 +1337,7 @@ pub fn mlx_fast_metal_kernel_apply(outputs: *mlx_vector_array, cls: mlx_fast_met
         .leak => return engine.refuse("mlx_fast_metal_kernel_apply", "an MLX stream inside a forward of the engine"),
         .mlx => if (engine.isVec(inputs)) return engine.refuse("mlx_fast_metal_kernel_apply", "a vector of the engine on an MLX stream"),
     };
+    if (comptime !enable_mlx) return engine.refuse("mlx_fast_metal_kernel_apply", "mlx disabled in this build");
     const k = mlxKernel(cls) orelse return engine.refuse("mlx_fast_metal_kernel_apply", "MLX could not make the kernel");
     const c = mlxConfig(config) orelse return engine.refuse("mlx_fast_metal_kernel_apply", "MLX could not make the config");
     kernel_keys.apply(k, inputs, c);
@@ -1384,6 +1454,10 @@ fn readAllocator(r: *engine.MlxAtRest, empty: bool) void {
 /// MLX's allocator goes to rest (inference thread): for the first hold with its pool emptied (`empty`), after a turn
 /// of a model on MLX as that model left it, since the pool is that model's to reuse at its next turn.
 pub fn restAllocator(r: *engine.MlxAtRest, empty: bool) void {
+    if (comptime !enable_mlx) {
+        r.on.store(true, .release);
+        return;
+    }
     engine.settleMlxAliases();
     readAllocator(r, empty);
     r.on.store(true, .release);
@@ -1392,27 +1466,41 @@ pub fn restAllocator(r: *engine.MlxAtRest, empty: bool) void {
 /// The end of a process's MLX setup, on the thread that loads: a load that is the engine's and finds MLX as it was
 /// left here asks it nothing.
 pub fn noteAllocator() void {
+    if (comptime !enable_mlx) return;
     readAllocator(&engine.mlx_at_rest, true);
 }
 
 /// At rest the clear is owed to MLX's next turn (`payOwed`): a pool a caller empties is never kept by a held scope.
 pub fn mlx_clear_cache() c_int {
+    if (comptime !enable_mlx) return 0;
     if (!swallowedAtRest("mlx_clear_cache")) return raw.mlx_clear_cache();
     owed.clear = true;
     return 0;
 }
 pub fn mlx_get_active_memory(res: *usize) c_int {
+    if (comptime !enable_mlx) {
+        res.* = 0;
+        return 0;
+    }
     const r = atRest() orelse return raw.mlx_get_active_memory(res);
     res.* = r.active.load(.monotonic);
     return 0;
 }
 pub fn mlx_get_cache_memory(res: *usize) c_int {
+    if (comptime !enable_mlx) {
+        res.* = 0;
+        return 0;
+    }
     const r = atRest() orelse return raw.mlx_get_cache_memory(res);
     res.* = r.cache.load(.monotonic);
     return 0;
 }
 /// MLX's reset starts its peak from zero, not from what is active: the high-water read here never sits under it.
 pub fn mlx_get_peak_memory(res: *usize) c_int {
+    if (comptime !enable_mlx) {
+        res.* = 0;
+        return 0;
+    }
     const r = atRest() orelse return livePeak(res);
     res.* = r.peak.load(.monotonic);
     return 0;
@@ -1425,22 +1513,32 @@ fn livePeak(res: *usize) c_int {
     return 0;
 }
 pub fn mlx_reset_peak_memory() c_int {
+    if (comptime !enable_mlx) return 0;
     const r = atRest() orelse return raw.mlx_reset_peak_memory();
     r.peak.store(r.active.load(.monotonic), .monotonic);
     return 0;
 }
 pub fn mlx_get_external_memory(res: *usize) c_int {
+    if (comptime !enable_mlx) {
+        res.* = 0;
+        return 0;
+    }
     const r = atRest() orelse return raw.mlx_get_external_memory(res);
     res.* = r.external.load(.monotonic);
     return 0;
 }
 /// High-water of MLX's own active bytes; at rest, what it holds.
 pub fn mlx_get_transient_peak(res: *usize) c_int {
+    if (comptime !enable_mlx) {
+        res.* = 0;
+        return 0;
+    }
     const r = atRest() orelse return raw.mlx_get_transient_peak(res);
     res.* = r.active.load(.monotonic) -| r.external.load(.monotonic);
     return 0;
 }
 pub fn mlx_reset_transient_peak() c_int {
+    if (comptime !enable_mlx) return 0;
     return if (swallowedAtRest("mlx_reset_transient_peak")) 0 else raw.mlx_reset_transient_peak();
 }
 fn limitAtRest(comptime name: []const u8, res: *usize, limit: usize) bool {
@@ -1449,21 +1547,41 @@ fn limitAtRest(comptime name: []const u8, res: *usize, limit: usize) bool {
     return true;
 }
 pub fn mlx_set_memory_limit(res: *usize, limit: usize) c_int {
+    if (comptime !enable_mlx) {
+        res.* = limit;
+        return 0;
+    }
     return if (limitAtRest("mlx_set_memory_limit", res, limit)) 0 else raw.mlx_set_memory_limit(res, limit);
 }
 /// At rest the pool's cap is owed to MLX's next turn, the last one asked.
 pub fn mlx_set_cache_limit(res: *usize, limit: usize) c_int {
+    if (comptime !enable_mlx) {
+        res.* = limit;
+        return 0;
+    }
     if (!limitAtRest("mlx_set_cache_limit", res, limit)) return raw.mlx_set_cache_limit(res, limit);
     owed.cache_limit = limit;
     return 0;
 }
 pub fn mlx_set_wired_limit(res: *usize, limit: usize) c_int {
+    if (comptime !enable_mlx) {
+        res.* = limit;
+        return 0;
+    }
     return if (limitAtRest("mlx_set_wired_limit", res, limit)) 0 else raw.mlx_set_wired_limit(res, limit);
 }
 pub fn mlx_set_transient_limit(res: *usize, limit: usize) c_int {
+    if (comptime !enable_mlx) {
+        res.* = limit;
+        return 0;
+    }
     return if (limitAtRest("mlx_set_transient_limit", res, limit)) 0 else raw.mlx_set_transient_limit(res, limit);
 }
 pub fn mlx_metal_set_max_mb_per_buffer(prev: *c_int, mb: c_int) c_int {
+    if (comptime !enable_mlx) {
+        prev.* = mb;
+        return 0;
+    }
     if (!swallowedAtRest("mlx_metal_set_max_mb_per_buffer")) return raw.mlx_metal_set_max_mb_per_buffer(prev, mb);
     prev.* = mb;
     return 0;
@@ -1518,9 +1636,14 @@ var no_gpu_backend_cache: ?bool = null;
 /// GPU-only work (kernel-fusion JIT compilation). Always false on real hardware.
 pub fn noGpuBackend() bool {
     if (no_gpu_backend_cache == null) {
-        var avail: bool = false;
-        _ = mlx_metal_is_available(&avail);
-        no_gpu_backend_cache = !avail or (builtin.is_test and testNoGpuEnv());
+        if (comptime !enable_mlx) {
+            const avail = if (metal.device()) |_| true else |_| false;
+            no_gpu_backend_cache = !avail or (builtin.is_test and testNoGpuEnv());
+        } else {
+            var avail: bool = false;
+            _ = mlx_metal_is_available(&avail);
+            no_gpu_backend_cache = !avail or (builtin.is_test and testNoGpuEnv());
+        }
     }
     return no_gpu_backend_cache.?;
 }
@@ -1541,6 +1664,7 @@ var test_error_handler_installed = std.atomic.Value(bool).init(false);
 /// A test reaches the GPU through this stream, so it latches MLX's errors like `main()` does instead of mlx-c's
 /// exiting the process: a retry that reads a refusal must not depend on which test ran first.
 pub fn gpuStream() mlx_stream {
+    if (comptime !enable_mlx) return engine.stream();
     if (builtin.is_test and !test_error_handler_installed.swap(true, .acq_rel)) installErrorHandler();
     return if (noGpuBackend()) mlx_default_cpu_stream_new() else mlx_default_gpu_stream_new();
 }
@@ -1549,6 +1673,7 @@ pub fn gpuStream() mlx_stream {
 /// queue gets a pass too when it keeps weights resident, and it alone while MLX is at rest.
 pub fn gpuTouch() void {
     engine.touch();
+    if (comptime !enable_mlx) return;
     if (atRest() != null) return;
     const had_error = errorPending();
     defer dropLatchedErrorUnless(had_error);
@@ -2116,6 +2241,7 @@ pub fn forgetDeviceForTest() void {
 }
 
 fn deviceFacts() ?*const DeviceFacts {
+    if (comptime !enable_mlx) return null;
     if (device_known.load(.acquire)) return &device_facts;
     var dev = mlx_device{ .ctx = null };
     if (mlx_get_default_device(&dev) != 0) return null;
@@ -2139,6 +2265,7 @@ pub fn maxRecommendedWorkingSet() usize {
 /// Returns the limit set, or null when there is no GPU or the device query
 /// failed. The caller logs the result.
 pub fn applyWiredPolicy() ?usize {
+    if (comptime !enable_mlx) return null;
     if (noGpuBackend()) return null;
     // Under a held scope MLX's limit is not set now: it is owed to MLX's next turn (`payOwed`), where a model on MLX
     // beside the engine's gets the limit less what the engine wraps. No limit is reported as set.
@@ -2266,6 +2393,7 @@ fn errorLogLevel(span: []const u8) log.Level {
 
 /// Install the latching handler (mlx-c's default exits the process). Called once from `main()`.
 pub fn installErrorHandler() void {
+    if (comptime !enable_mlx) return;
     mlx_set_error_handler(latchMlxError, null, null);
 }
 

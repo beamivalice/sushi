@@ -4,13 +4,13 @@
 //! For every adapted core pass (`pass.1..pass.(num_passes-1)`, layers
 //! `core_start..core_end`) and coda layer (`core_end..core_end+coda_lora_layers`):
 //!   1. Dequantize the base projection `W_base` in public `[in, out]` layout
-//!      (STQ trellis via `api.linear.decodeDense`, MLX affine 8-bit via `mlx_dequantize`,
+//!      (STQ trellis via `api.linear.decodeDense`, affine 8-bit via `affine.dequantizeToF32`,
 //!      or dense BF16 for the router `mlp.gate.weight`).
 //!   2. Fold the exact live-LoRA delta `W_folded = W_base + (a_t @ b_eff_t)^T` with
 //!      `qwen4_loop.addLoraDelta` (scale 1.0, matching `loop_ops.loraDown`/`loraUp`:
 //!      `x @ W_folded == x @ W_base + (x @ a_t) @ b_eff_t`).
 //!   3. Re-encode to the exact base representation: STQ LDLQ (`stq_driver.quantizeDense`,
-//!      identity Hessian when `--calib` is omitted), affine 8-bit (`mlx_quantize`, group
+//!      identity Hessian when `--calib` is omitted), affine 8-bit (`affine.quantizeF32`, group
 //!      128, per-output-row scales/biases), or BF16 (router gate).
 //!   4. Write `<loop_dir>/folded_trunk.safetensors` atomically with self-verifying
 //!      `__metadata__` (`format`, `adapter_sha256`, `base_trunk_sha256`, `core_start`/
@@ -20,9 +20,9 @@
 //! `LayerLoraGpu == null` everywhere folded — zero `loraDown`/`loraUp` dispatches.
 const std = @import("std");
 const host = @import("mlx_host");
-const mlx = host.mlx;
 const api = @import("sushi_exl3");
 const format = api.format;
+const affine = @import("affine.zig");
 const drv = @import("stq_driver.zig");
 const encode = @import("encode.zig");
 const pack = @import("pack.zig");
@@ -180,7 +180,7 @@ fn wordsToF32(a: std.mem.Allocator, words: []const u16, wdt: qwen4_loop.WeightDt
 }
 
 /// Dequantizes one base projection into public `[in, out]` f32 (row-major, `W[i*out+j]`).
-/// STQ: `decodeDense` public layout. Affine: MLX dequant (GPU) then host transpose read.
+/// STQ: `decodeDense` public layout. Affine: pure-Zig SIMD dequant then host transpose.
 /// BF16: stored `[out, in]` words transposed on host.
 fn decodeBase(
     a: std.mem.Allocator,
@@ -190,7 +190,6 @@ fn decodeBase(
     in_dim: usize,
     out_dim: usize,
     trunk_dec: format.Decode,
-    s: mlx.mlx_stream,
 ) ![]f32 {
     var nb: [3][320]u8 = undefined;
     switch (rep) {
@@ -222,7 +221,6 @@ fn decodeBase(
             const sv = try reader.tensor(sname);
             const bv = try reader.tensor(bname);
             if (wv.dtype.len == 0) return error.BaseTrunkTensorMissing;
-            // Upload packed codes + scales/biases, MLX-dequantize on GPU, read back [out, in] f32.
             const w_codes = try copyU32(a, wv.bytes);
             defer a.free(w_codes);
             const sc_words = try copyU16(a, sv.bytes);
@@ -231,38 +229,9 @@ fn decodeBase(
             defer a.free(bi_words);
             const gs: usize = 128;
             if (in_dim % gs != 0) return error.BaseTrunkShapeMismatch;
-            const w_arr = blk: {
-                const h = mlx.engine.enter(s);
-                defer h.end();
-                break :blk try mlx.newData(w_codes.ptr, &.{ @intCast(out_dim), @intCast(in_dim / 4) }, .uint32);
-            };
-            defer _ = mlx.mlx_array_free(w_arr);
-            const sc_arr = blk: {
-                const h = mlx.engine.enter(s);
-                defer h.end();
-                break :blk try mlx.newData(sc_words.ptr, &.{ @intCast(out_dim), @intCast(in_dim / gs) }, .bfloat16);
-            };
-            defer _ = mlx.mlx_array_free(sc_arr);
-            const bi_arr = blk: {
-                const h = mlx.engine.enter(s);
-                defer h.end();
-                break :blk try mlx.newData(bi_words.ptr, &.{ @intCast(out_dim), @intCast(in_dim / gs) }, .bfloat16);
-            };
-            defer _ = mlx.mlx_array_free(bi_arr);
-            var dense = mlx.mlx_array_new();
-            defer if (dense.ctx != null) {
-                _ = mlx.mlx_array_free(dense);
-            };
-            try mlx.check(mlx.mlx_dequantize(&dense, w_arr, sc_arr, bi_arr, .{ .value = @intCast(gs), .has_value = true }, .{ .value = 8, .has_value = true }, "affine", .{ .ctx = null }, .{ .has_value = true, .value = .float32 }, s));
-            var dense32 = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(dense32);
-            try mlx.check(mlx.mlx_astype(&dense32, dense, .float32, s));
-            _ = mlx.mlx_array_free(dense);
-            dense = .{ .ctx = null };
-            try mlx.check(mlx.mlx_contiguous(&dense32, dense32, false, s));
-            try mlx.check(mlx.mlx_array_eval(dense32));
-            const ptr = mlx.mlx_array_data_float32(dense32) orelse return error.MlxArrayDataNull;
-            const stored = ptr[0 .. out_dim * in_dim]; // [out, in]
+            const stored = try a.alloc(f32, out_dim * in_dim);
+            defer a.free(stored);
+            try affine.dequantizeToF32(w_codes, sc_words, bi_words, out_dim, in_dim, 8, gs, stored);
             const dst = try a.alloc(f32, in_dim * out_dim);
             errdefer a.free(dst);
             for (0..out_dim) |o| {
@@ -330,76 +299,18 @@ fn addStqBank(builder: *pack.ShardBuilder, base: []const u8, d: drv.Dense, in_di
 }
 
 /// Affine 8-bit re-encode of public `[in, out]` f32 `w`: per-output-row scales/biases at
-/// group 128 along `in`, MLX-packed U32 codes `[out, in/4]`. Returns owned buffers.
-fn encodeAffine8(a: std.mem.Allocator, w: []const f32, in_dim: usize, out_dim: usize, s: mlx.mlx_stream) !struct { codes: []u32, scales: []u16, biases: []u16 } {
+/// group 128 along `in`, MLX-compatible packed U32 codes `[out, in/4]`. Returns owned buffers.
+fn encodeAffine8(a: std.mem.Allocator, w: []const f32, in_dim: usize, out_dim: usize, pool: *pool_mod.Pool) !struct { codes: []u32, scales: []u16, biases: []u16 } {
     const gs: usize = 128;
     if (in_dim % gs != 0) return error.BaseTrunkShapeMismatch;
-    const groups = in_dim / gs;
     // Stored layout is [out, in]; build it from public [in, out].
     const stored = try a.alloc(f32, in_dim * out_dim);
     defer a.free(stored);
     for (0..out_dim) |o| {
         for (0..in_dim) |i| stored[o * in_dim + i] = w[i * out_dim + o];
     }
-    var dense: mlx.mlx_array = .{ .ctx = null };
-    defer if (dense.ctx != null) {
-        _ = mlx.mlx_array_free(dense);
-    };
-    {
-        const h = mlx.engine.enter(s);
-        defer h.end();
-        dense = try mlx.newData(stored.ptr, &.{ @intCast(out_dim), @intCast(in_dim) }, .float32);
-    }
-    var parts = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(parts);
-    try mlx.check(mlx.mlx_quantize(&parts, dense, .{ .value = @intCast(gs), .has_value = true }, .{ .value = 8, .has_value = true }, "affine", .{ .ctx = null }, s));
-    _ = mlx.mlx_array_free(dense);
-    dense = .{ .ctx = null };
-    var codes_arr = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(codes_arr);
-    var scales_arr = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(scales_arr);
-    var biases_arr = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(biases_arr);
-    try mlx.check(mlx.mlx_vector_array_get(&codes_arr, parts, 0));
-    try mlx.check(mlx.mlx_vector_array_get(&scales_arr, parts, 1));
-    try mlx.check(mlx.mlx_vector_array_get(&biases_arr, parts, 2));
-    try mlx.check(mlx.mlx_contiguous(&codes_arr, codes_arr, false, s));
-    try mlx.check(mlx.mlx_array_eval(codes_arr));
-    try mlx.check(mlx.mlx_array_eval(scales_arr));
-    try mlx.check(mlx.mlx_array_eval(biases_arr));
-    const cp = mlx.mlx_array_data_uint32(codes_arr) orelse return error.MlxArrayDataNull;
-    const codes = try a.dupe(u32, cp[0 .. out_dim * (in_dim / 4)]);
-    errdefer a.free(codes);
-    // scales/biases come back BF16; read as u16 words via a BF16 data view if present,
-    // else convert through f32.
-    const sc_f32 = blk: {
-        var t = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(t);
-        try mlx.check(mlx.mlx_astype(&t, scales_arr, .float32, s));
-        try mlx.check(mlx.mlx_contiguous(&t, t, false, s));
-        try mlx.check(mlx.mlx_array_eval(t));
-        const p = mlx.mlx_array_data_float32(t) orelse return error.MlxArrayDataNull;
-        break :blk try a.dupe(f32, p[0 .. out_dim * groups]);
-    };
-    defer a.free(sc_f32);
-    const bi_f32 = blk: {
-        var t = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(t);
-        try mlx.check(mlx.mlx_astype(&t, biases_arr, .float32, s));
-        try mlx.check(mlx.mlx_contiguous(&t, t, false, s));
-        try mlx.check(mlx.mlx_array_eval(t));
-        const p = mlx.mlx_array_data_float32(t) orelse return error.MlxArrayDataNull;
-        break :blk try a.dupe(f32, p[0 .. out_dim * groups]);
-    };
-    defer a.free(bi_f32);
-    const scales = try a.alloc(u16, sc_f32.len);
-    errdefer a.free(scales);
-    for (scales, sc_f32) |*o, v| o.* = bf16FromF32(v);
-    const biases = try a.alloc(u16, bi_f32.len);
-    errdefer a.free(biases);
-    for (biases, bi_f32) |*o, v| o.* = bf16FromF32(v);
-    return .{ .codes = codes, .scales = scales, .biases = biases };
+    const q = try affine.quantizeF32(a, stored, out_dim, in_dim, 8, gs, pool);
+    return .{ .codes = q.weight, .scales = q.scales, .biases = q.biases };
 }
 
 fn bf16FromF32(v: f32) u16 {
@@ -463,8 +374,6 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
     var stages: stages_mod.Stages = .{};
     var builder = pack.ShardBuilder.init(a);
     defer builder.deinit();
-    const s_gpu = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(s_gpu);
 
     // Per-bank rep tags for `__metadata__` (must match verifyFoldedProj's `<base>.rep`).
     var rep_tags = std.ArrayList([2][]const u8).empty;
@@ -494,7 +403,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
 
         var bb: [320]u8 = undefined;
         const base_key = try std.fmt.bufPrint(&bb, "language_model.model.layers.{d}.{s}", .{ p.layer, p.target.baseSuffix() });
-        const w = try decodeBase(a, &reader, base_key, p.rep, p.in_dim, p.out_dim, trunk_dec, s_gpu);
+        const w = try decodeBase(a, &reader, base_key, p.rep, p.in_dim, p.out_dim, trunk_dec);
         defer a.free(w);
 
         const a_f32 = try wordsToF32(a, pair.a_t, mt.dtype);
@@ -519,13 +428,13 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
                 if (p.in_dim % 16 != 0 or p.out_dim % 16 != 0) return error.FoldRateUnsupported;
                 var name_buf: [384]u8 = undefined;
                 const sign_name = try std.fmt.bufPrint(&name_buf, "{s}", .{out_base});
-                var d = try drv.quantizeDense(a, s_gpu, cpu_pool, w, null, p.in_dim, p.out_dim, opts.rate, opts.pin_pass, sign_name, &stages);
+                var d = try drv.quantizeDense(a, cpu_pool, w, null, p.in_dim, p.out_dim, opts.rate, opts.pin_pass, sign_name, &stages);
                 defer d.deinit(a);
                 try addStqBank(&builder, out_base, d, p.in_dim, p.out_dim, opts.rate);
                 n_stq += 1;
             },
             .affine8 => {
-                const enc = try encodeAffine8(a, w, p.in_dim, p.out_dim, s_gpu);
+                const enc = try encodeAffine8(a, w, p.in_dim, p.out_dim, cpu_pool);
                 defer a.free(enc.codes);
                 defer a.free(enc.scales);
                 defer a.free(enc.biases);

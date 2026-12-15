@@ -401,18 +401,56 @@ pub fn stageLayer(allocator: std.mem.Allocator, io: std.Io, map: *const PackMap,
     const names = try map.sortedNames(allocator);
     defer allocator.free(names);
 
-    var globals = std.ArrayList([]u8).empty;
-    defer {
-        for (globals.items) |n| allocator.free(n);
-        globals.deinit(allocator);
+    switch (stage.experts) {
+        .source_bf16 => |sb| {
+            var gb = pack.ShardBuilder.init(allocator);
+            defer gb.deinit();
+            const emb_loc = sb.src.tensors.get("model.language_model.embed_tokens.weight") orelse return error.SourceExpertsMissing;
+            const hidden: usize = if (emb_loc.shape.len >= 2) emb_loc.shape[1] else return error.SourceExpertsMissing;
+            const zero_row = try allocator.alloc(u8, hidden * 2);
+            defer allocator.free(zero_row);
+            @memset(zero_row, 0);
+            for (names) |name| {
+                if (isLayerTensor(name) or isNgramShardTensor(name) or std.mem.startsWith(u8, name, "language_model.mtp.") or std.mem.startsWith(u8, name, "vision_tower.")) continue;
+                if (std.mem.endsWith(u8, name, ".scales") or std.mem.endsWith(u8, name, ".biases")) continue;
+                if (std.mem.endsWith(u8, name, "embed_tokens.weight") or std.mem.endsWith(u8, name, "lm_head.weight")) {
+                    try gb.add(name, "BF16", &.{ 1, hidden }, zero_row);
+                    try appendIndexEntry(allocator, &index, name, "globals.safetensors");
+                    continue;
+                }
+                const t = map.map.get(name).?;
+                if (std.mem.eql(u8, t.dtype, "U32")) {
+                    if (std.mem.startsWith(u8, name, "language_model.model.")) {
+                        var src_key_buf: [256]u8 = undefined;
+                        const src_key = try std.fmt.bufPrint(&src_key_buf, "model.language_model.{s}", .{name["language_model.model.".len..]});
+                        if (sb.src.tensors.get(src_key)) |loc| {
+                            const raw = try allocator.alloc(u8, loc.end - loc.start);
+                            defer allocator.free(raw);
+                            try sb.src.readRange(loc, 0, raw);
+                            try gb.add(name, loc.dtype, loc.shape, raw);
+                            try appendIndexEntry(allocator, &index, name, "globals.safetensors");
+                        }
+                    }
+                    continue;
+                }
+                const raw = try allocator.alloc(u8, @intCast(t.len));
+                defer allocator.free(raw);
+                try map.read(io, t, raw);
+                try gb.add(name, t.dtype, t.shape, raw);
+                try appendIndexEntry(allocator, &index, name, "globals.safetensors");
+            }
+            try gb.flush(io, dir, "globals.safetensors", &.{.{ "format", "mlx" }});
+        },
+        else => {
+            for (names) |name| {
+                if (isLayerTensor(name) or isNgramShardTensor(name) or std.mem.startsWith(u8, name, "language_model.mtp.") or std.mem.startsWith(u8, name, "vision_tower.")) continue;
+                try appendIndexEntry(allocator, &index, name, "globals.safetensors");
+            }
+            var globals_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const globals_path = try std.fmt.bufPrint(&globals_path_buf, "{s}/globals.safetensors", .{stage.root_abs});
+            try link(io, dir, globals_path, "globals.safetensors");
+        },
     }
-    for (names) |name| {
-        if (isLayerTensor(name) or isNgramShardTensor(name) or std.mem.startsWith(u8, name, "language_model.mtp.") or std.mem.startsWith(u8, name, "vision_tower.")) continue;
-        try appendIndexEntry(allocator, &index, name, "globals.safetensors");
-    }
-    var globals_path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const globals_path = try std.fmt.bufPrint(&globals_path_buf, "{s}/globals.safetensors", .{stage.root_abs});
-    try link(io, dir, globals_path, "globals.safetensors");
 
     var b = pack.ShardBuilder.init(allocator);
     defer b.deinit();
@@ -513,7 +551,16 @@ pub fn stageLayer(allocator: std.mem.Allocator, io: std.Io, map: *const PackMap,
 
     const patched = try patchedSourceConfig(allocator, stage);
     defer allocator.free(patched);
-    const config = try pack.buildConfig(allocator, patched, stage.trunk_bits, stage.trunk_group, renamed.items, stage.ngram, if (stage.experts == .source_bf16) null else stage.eq);
+    const is_bf16_stage = stage.experts == .source_bf16;
+    const config = try pack.buildConfig(
+        allocator,
+        patched,
+        if (is_bf16_stage) 0 else stage.trunk_bits,
+        stage.trunk_group,
+        if (is_bf16_stage) &.{} else renamed.items,
+        stage.ngram,
+        if (is_bf16_stage) null else stage.eq,
+    );
     defer allocator.free(config);
     try dir.writeFile(io, .{ .sub_path = "config.json", .data = config });
 
@@ -552,7 +599,6 @@ pub fn stageLayer(allocator: std.mem.Allocator, io: std.Io, map: *const PackMap,
 
 const driver = @import("driver.zig");
 const st = @import("safetensors.zig");
-const host = @import("mlx_host");
 
 const StageFixture = struct {
     work: std.testing.TmpDir,
@@ -572,7 +618,7 @@ const StageFixture = struct {
         errdefer allocator.free(model);
         const out = try driver.tmpPath(allocator, &work, "pack");
         errdefer allocator.free(out);
-        _ = try driver.run(allocator, io, host.mlx.gpuStream(), driver.tinyOptions(model, out, false), null, null);
+        _ = try driver.run(allocator, io, driver.tinyOptions(model, out, false), null, null);
         const cfg = try src_dir.readFileAlloc(io, "config.json", allocator, .limited(1 << 20));
         return .{ .work = work, .model = model, .out = out, .cfg = cfg };
     }
@@ -672,7 +718,7 @@ test "layer_stage: a pack shard whose header length runs past the file is refuse
 }
 
 test "layer_stage: one layer of a pack becomes a one-layer model whose names, index and config say so" {
-    try host.mlx.requireGpu();
+    try @import("metal_ctx.zig").requireGpu();
     const t = std.testing;
     const io = t.io;
     var fx = try StageFixture.init(t.allocator);

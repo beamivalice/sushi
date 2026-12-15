@@ -2,6 +2,7 @@ const std = @import("std");
 const pipeline_manifest = @import("pipeline_manifest.zig");
 // pub: src/exl3 reaches mlx, log and io_util through its host root.
 pub const mlx = @import("mlx.zig");
+pub const metal = @import("metal.zig");
 const gpu_mem = @import("gpu_mem.zig");
 pub const io_util = @import("io_util.zig");
 pub const tokenizer = @import("text/tokenizer.zig");

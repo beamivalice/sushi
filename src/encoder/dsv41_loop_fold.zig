@@ -13,12 +13,13 @@
 //!    `lora_scale`, `core_start`, `core_end`, `coda_layers`, `calib_rows`).
 const std = @import("std");
 const host = @import("mlx_host");
-const mlx = host.mlx;
 const api = @import("sushi_exl3");
 const format = api.format;
 const calib = @import("calib.zig");
+const cooler_ops = @import("cooler_ops.zig");
 const dsv41 = @import("dsv41.zig");
 const encode = @import("encode.zig");
+const metal_ctx = @import("metal_ctx.zig");
 const pack = @import("pack.zig");
 const pool_mod = @import("pool.zig");
 const source = @import("source.zig");
@@ -32,8 +33,7 @@ const dsv_cfg = host.dsv41_config;
 const dsv_model = host.dsv41_model;
 const dsv_loop = dsv_model.loop_mod;
 const dsv_lora = dsv_model.lora_mod;
-const dsv_scope = host.dsv41_scope;
-const A = mlx.mlx_array;
+const A = cooler_ops.Arr;
 
 pub const Options = struct {
     pack_dir: []const u8,
@@ -162,7 +162,7 @@ const LayerGrams = struct {
 /// `control`, plus `coda` layers `>= core_end`) and accumulates `H = X^T X` in f64 on host from GPU f32 matmuls.
 const FoldTap = struct {
     a: std.mem.Allocator,
-    s: mlx.mlx_stream,
+    ctx: *metal_ctx.Ctx,
     model: *const dsv_model.Model,
     meta: dsv_loop.Meta,
     layer_to_slot: []const ?usize,
@@ -176,8 +176,8 @@ const FoldTap = struct {
     fn onRoutes(_: *anyopaque, _: usize, _: A, _: A) anyerror!void {}
     fn onExpertAct(_: *anyopaque, _: usize, _: A, _: A) anyerror!void {}
 
-    fn onInput(ctx: *anyopaque, layer: usize, kind: dsv_model.TapKind, x: A) anyerror!void {
-        const self: *FoldTap = @ptrCast(@alignCast(ctx));
+    fn onInput(ctx_raw: *anyopaque, layer: usize, kind: dsv_model.TapKind, x: A) anyerror!void {
+        const self: *FoldTap = @ptrCast(@alignCast(ctx_raw));
         if (layer >= self.layer_to_slot.len) return;
         const slot_idx = self.layer_to_slot[layer] orelse return;
         // Strictly exclude stock pass q == 0 visits inside the core (unless control export).
@@ -194,35 +194,16 @@ const FoldTap = struct {
             else => return,
         };
         const grouped = gs == .wo_a_in;
-        var sc = dsv_scope.Scope.plain(self.a, self.s);
-        defer sc.deinit();
-        const shape = mlx.getShape(x);
-        var g: A = undefined;
-        var n_rows: u64 = 0;
-        if (grouped) {
-            // x is [L, o_groups, gin] -> transpose to [o_groups, L, gin] -> batched X^T X [o_groups, gin, gin].
-            const xf = try sc.astype(try sc.transpose(x, &.{ 1, 0, 2 }), .float32);
-            g = try sc.matmul(try sc.transpose(xf, &.{ 0, 2, 1 }), xf);
-            n_rows = @intCast(shape[0]);
-        } else {
-            const width: usize = @intCast(shape[shape.len - 1]);
-            const n = mlx.mlx_array_size(x) / width;
-            const xf = try sc.astype(try sc.reshape(x, &.{ @intCast(n), @intCast(width) }), .float32);
-            g = try sc.matmul(try sc.t2(xf), xf);
-            n_rows = n;
-        }
-        var c = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(c);
-        try mlx.check(mlx.mlx_contiguous(&c, g, false, self.s));
-        try mlx.check(mlx.mlx_array_eval(c));
-        const count = mlx.mlx_array_size(c);
+        var gram_entry: ?metal_ctx.PoolEntry = null;
+        defer if (gram_entry) |e| self.ctx.releasePooled(e);
+        const info = try cooler_ops.syrkIntoPool(self.ctx, x, grouped, &gram_entry);
         const dst = self.grams[slot_idx].acc[@backingInt(gs)];
+        const count = if (info.ndim == 3) info.dims[0] * info.dims[1] * info.dims[2] else info.dims[0] * info.dims[1];
         if (count != dst.len) return error.FoldGramShapeMismatch;
-        const src_ptr = mlx.mlx_array_data_float32(c) orelse return error.MlxArrayDataNull;
-        const src_slice = src_ptr[0..count];
+        const src_slice: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, gram_entry.?.buf.bytes()[0 .. count * @sizeOf(f32)]));
         addF32IntoF64(dst, src_slice);
-        self.grams[slot_idx].rows[@backingInt(gs)] += n_rows;
-        if (gs == .attn_in) self.total_adapted_rows += n_rows;
+        self.grams[slot_idx].rows[@backingInt(gs)] += info.rows;
+        if (gs == .attn_in) self.total_adapted_rows += info.rows;
     }
 };
 
@@ -633,8 +614,9 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
     // ── Step A: Run live-LoRA looped calibration forward with pass-aware Tap ──
     var total_adapted_rows: u64 = 0;
     {
-        const cap_was = mlx.engine.uncapped();
-        defer mlx.engine.capped(cap_was);
+        const cap_was = cooler_ops.eng.uncapped();
+        defer cooler_ops.eng.capped(cap_was);
+        defer cooler_ops.eng.trim();
 
         var run_cfg = try host.model_parse.parseConfig(io, a, opts.pack_dir);
         defer run_cfg.deinit(a);
@@ -661,9 +643,11 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
         const lent = dsv_model.lendOwn(mdl);
         defer lent.end();
 
+        const mctx = try metal_ctx.default();
+        defer mctx.drainPool();
         var ftap: FoldTap = .{
             .a = a,
-            .s = mdl.s,
+            .ctx = mctx,
             .model = mdl,
             .meta = ex.meta,
             .layer_to_slot = layer_to_slot,
@@ -675,8 +659,8 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
         for (calib_wins.slices, 0..) |win, wi| {
             dsv_model.resetState(mdl);
             const logits = try dsv_model.extend(mdl, win, .last);
-            defer _ = mlx.mlx_array_free(logits);
-            try mlx.check(mlx.mlx_array_eval(logits));
+            defer cooler_ops.free(logits);
+            try cooler_ops.eval(logits);
             if ((wi + 1) % 8 == 0 or wi + 1 == calib_wins.slices.len) {
                 say(sink, "  calib window {d}/{d} done ({d} adapted rows)", .{ wi + 1, calib_wins.slices.len, ftap.total_adapted_rows });
             }
@@ -684,7 +668,6 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
         dsv_model.resetState(mdl);
         total_adapted_rows = ftap.total_adapted_rows;
     }
-    _ = mlx.mlx_clear_cache();
 
     // ── Step B: Merge W_base + scale * (A @ B) and quantize via calibrated LDLQ ──
     say(sink, "step B: merging + LDLQ quantizing {d} layers x 8 matrices (spec1-w15, rate.n={d}, base={s})", .{
@@ -713,7 +696,6 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
     var builder = pack.ShardBuilder.init(a);
     defer builder.deinit();
 
-    const s_gpu = mlx.gpuStream();
     const shapes = [8][2]usize{
         .{ geom.dim, geom.q_lora }, // 0: attn.wq_a
         .{ geom.dim, geom.kv_out }, // 1: attn.wkv
@@ -792,7 +774,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
                     var nb: [160]u8 = undefined;
                     const sign_name = try std.fmt.bufPrint(&nb, "{s}@{d}", .{ out_base, g });
                     const h_g: ?[]const f32 = if (h_f32) |hf| hf[g * gin * gin ..][0 .. gin * gin] else null;
-                    var d = try dsv41.quantizeDense(a, s_gpu, cpu_pool, part, h_g, gin, ol, opts.rate, opts.pin_pass, sign_name, &stages);
+                    var d = try dsv41.quantizeDense(a, cpu_pool, part, h_g, gin, ol, opts.rate, opts.pin_pass, sign_name, &stages);
                     defer d.deinit(a);
                     @memcpy(tr_all[g * tiles ..][0..tiles], d.trellis);
                     @memcpy(suh_all[g * gin ..][0..gin], d.suh);
@@ -820,7 +802,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
                 if (loraPairForMatrix(al, mi)) |p| if (!p.b.zero) {
                     addLoraDelta(w, p.a.data, p.b.data, in_d, p.a.cols, out_d, scale);
                 };
-                var d = try dsv41.quantizeDense(a, s_gpu, cpu_pool, w, h_f32, in_d, out_d, opts.rate, opts.pin_pass, out_base, &stages);
+                var d = try dsv41.quantizeDense(a, cpu_pool, w, h_f32, in_d, out_d, opts.rate, opts.pin_pass, out_base, &stages);
                 defer d.deinit(a);
                 try addStqBank(&builder, out_base, d, &.{}, in_d, out_d, opts.rate);
             }

@@ -1,5 +1,6 @@
 const std = @import("std");
-const mlx = @import("mlx_host").mlx;
+const metal_ctx = @import("metal_ctx.zig");
+const metal = metal_ctx.metal;
 const format = @import("sushi_exl3").format;
 const encode = @import("encode.zig");
 const quantize = @import("quantize.zig");
@@ -14,12 +15,10 @@ pub const tile_len = encode.tile_len;
 const max_scratch_bytes: usize = 2048 * 1024 * 1024;
 const launch_tiles_cap: usize = 4096;
 
-pub const Error = encode.Error || error{
+pub const Error = encode.Error || metal.Error || error{
     EmptyTensor,
     GeometryUnsupported,
     MetalKernelCompileFailed,
-    MetalKernelBadOutputCount,
-    MlxError,
     HessianNotPositiveDefinite,
 };
 
@@ -62,8 +61,6 @@ const single_prev_regs = 32;
 const device_threads = 1024;
 const single_threads = device_threads;
 const plain_threads = 256;
-// The smallest pipeline limit MLX has reported so far; a launch never asks for more.
-var learned_threads: u32 = std.math.maxInt(u32);
 
 /// Wide windows keep one cost row in threadgroup memory, read a decode table and run 1024 threads per tile
 /// when every phase's predecessor costs fit in registers; other plans keep both rows and hash every codeword.
@@ -722,109 +719,129 @@ fn buildKernelSource(allocator: std.mem.Allocator, plan: Plan, code: encode.Code
     return out.toOwnedSliceSentinel(allocator, 0);
 }
 
-const KernelKey = struct {
-    n: u32,
-    code: encode.Code,
-    win: format.Window,
-    single: bool,
-    threads: u32,
-    pairs: bool,
-    pin_pass: u32,
-};
+var cache_mu: std.c.pthread_mutex_t = .{};
+var dummy_buf_cached: ?metal.Buffer = null;
 
-var cached_keys: [64]KernelKey = undefined;
-var cached_kernels: [64]?mlx.mlx_fast_metal_kernel = @splat(null);
-var cached_len: usize = 0;
-
-fn getKernel(allocator: std.mem.Allocator, rate: format.Rate, dec: format.Decode, plan: Plan, pin_pass: u32) Error!mlx.mlx_fast_metal_kernel {
-    const code = encode.Code.of(dec, rate) orelse return error.CodebookUnsupported;
-    const key = KernelKey{ .n = rate.n, .code = code, .win = dec.window, .single = plan.single_costs, .threads = plan.threads, .pairs = plan.pairs, .pin_pass = pin_pass };
-    for (cached_kernels[0..cached_len], 0..) |k_opt, i| {
-        if (k_opt) |k| if (std.meta.eql(cached_keys[i], key)) return k;
-    }
-    const source = try buildKernelSource(allocator, plan, code, pin_pass);
-    defer allocator.free(source);
-    var name_buf: [112]u8 = undefined;
-    const pair: u32 = if (code == .hash_mask) code.hash_mask.mult else 0;
-    var pin_buf: [16]u8 = undefined;
-    const pin_tag = if (pin_pass == encode.full_pin_pass) "" else std.fmt.bufPrint(&pin_buf, "_pin{d}", .{pin_pass}) catch unreachable;
-    const name_s = std.fmt.bufPrint(&name_buf, "sushi_exl3_search_n{d}_{s}{x}_w{d}{s}{s}", .{ rate.n, @tagName(dec.codebook), pair, dec.window.bits(), if (plan.pairs) "_pairs" else if (plan.single_costs) "_single" else "", pin_tag }) catch unreachable;
-    name_buf[name_s.len] = 0;
-    const name: [:0]const u8 = name_buf[0..name_s.len :0];
-    const ins_all = [_][*:0]const u8{ "tiles", "dq_tab" };
-    const ins = ins_all[0..if (plan.table) 2 else 1];
-    const outs = [_][*:0]const u8{ "q_tiles", "indices", "temp_edges", "temp_costs" };
-    const in_vec = mlx.mlx_vector_string_new_data(ins.ptr, ins.len);
-    defer _ = mlx.mlx_vector_string_free(in_vec);
-    const out_vec = mlx.mlx_vector_string_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_string_free(out_vec);
-    const kernel = mlx.mlx_fast_metal_kernel_new(name.ptr, in_vec, out_vec, source.ptr, "", true, false);
-    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
-    if (cached_len < cached_kernels.len) {
-        cached_keys[cached_len] = key;
-        cached_kernels[cached_len] = kernel;
-        cached_len += 1;
-    } else {
-        _ = mlx.mlx_fast_metal_kernel_free(cached_kernels[0].?);
-        cached_keys[0] = key;
-        cached_kernels[0] = kernel;
-    }
-    return kernel;
+fn dummyBuf(ctx: *metal_ctx.Ctx) Error!metal.Buffer {
+    _ = std.c.pthread_mutex_lock(&cache_mu);
+    defer _ = std.c.pthread_mutex_unlock(&cache_mu);
+    if (dummy_buf_cached) |b| return b;
+    const b = try ctx.dev.alloc(16);
+    dummy_buf_cached = b;
+    return b;
 }
 
-var cached_tables: [4]?mlx.mlx_array = @splat(null);
-var cached_table_keys: [4]struct { encode.Code, format.Window } = undefined;
+fn getKernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, rate: format.Rate, dec: format.Decode, plan: Plan, pin_pass: u32) Error!metal.Pipeline {
+    const code = encode.Code.of(dec, rate) orelse return error.CodebookUnsupported;
+    var name_buf: [160]u8 = undefined;
+    var code_buf: [48]u8 = undefined;
+    const code_tag = switch (code) {
+        .hash_mask => |hm| std.fmt.bufPrint(&code_buf, "{s}_{x}_{x}_{d}", .{ @tagName(dec.codebook), hm.mult, hm.mask, hm.scale }) catch unreachable,
+        else => @tagName(dec.codebook),
+    };
+    var pin_buf: [16]u8 = undefined;
+    const pin_tag = if (pin_pass == encode.full_pin_pass) "" else std.fmt.bufPrint(&pin_buf, "_pin{d}", .{pin_pass}) catch unreachable;
+    const key = std.fmt.bufPrint(&name_buf, "exl3_search_n{d}_{s}_w{d}_t{d}{s}{s}", .{
+        rate.n,
+        code_tag,
+        dec.window.bits(),
+        plan.threads,
+        if (plan.pairs) "_pairs" else if (plan.single_costs) "_single" else "",
+        pin_tag,
+    }) catch unreachable;
+    if (ctx.getCached(key)) |p| return p;
+
+    const body = try buildKernelSource(allocator, plan, code, pin_pass);
+    defer allocator.free(body);
+    const full_src = try std.fmt.allocPrintSentinel(allocator,
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void exl3_search(
+        \\    const device float* tiles [[buffer(0)]],
+        \\    const device half* dq_tab [[buffer(1)]],
+        \\    device float* q_tiles [[buffer(2)]],
+        \\    device ushort* indices [[buffer(3)]],
+        \\    device uint* temp_edges [[buffer(4)]],
+        \\    device half* temp_costs [[buffer(5)]],
+        \\    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+        \\    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+        \\    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+        \\    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]])
+        \\{{
+        \\    (void)dq_tab;
+        \\    (void)temp_costs;
+        \\    (void)thread_index_in_simdgroup;
+        \\    (void)simdgroup_index_in_threadgroup;
+        \\{s}
+        \\}}
+        \\
+    , .{body}, 0);
+    defer allocator.free(full_src);
+    return ctx.getOrCompile(key, full_src, "exl3_search", true);
+}
+
+const TableCacheEntry = struct {
+    key: struct { encode.Code, format.Window },
+    buf: metal.Buffer,
+};
+var cached_tables: std.ArrayListUnmanaged(TableCacheEntry) = .empty;
 
 /// Every codeword's decoded value as F16, from the same expression the search hashes, so a table read
 /// scores exactly what the hash would.
-fn decodeTable(allocator: std.mem.Allocator, s: mlx.mlx_stream, code: encode.Code, window: format.Window) Error!mlx.mlx_array {
-    const key: @TypeOf(cached_table_keys[0]) = .{ code, window };
-    for (cached_tables, 0..) |t_opt, i| if (t_opt) |t| if (std.meta.eql(cached_table_keys[i], key)) return t;
+fn decodeTable(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, code: encode.Code, window: format.Window) Error!metal.Buffer {
+    const key: @FieldType(TableCacheEntry, "key") = .{ code, window };
+    {
+        _ = std.c.pthread_mutex_lock(&cache_mu);
+        defer _ = std.c.pthread_mutex_unlock(&cache_mu);
+        for (cached_tables.items) |entry| if (std.meta.eql(entry.key, key)) return entry.buf;
+    }
+
     var src = std.ArrayList(u8).empty;
     defer src.deinit(allocator);
-    try src.appendSlice(allocator, "    uint cw = thread_position_in_grid.x;\n");
+    try src.appendSlice(allocator,
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void exl3_decode_table(
+        \\    device half* table [[buffer(0)]],
+        \\    uint3 thread_position_in_grid [[thread_position_in_grid]])
+        \\{
+        \\    uint cw = thread_position_in_grid.x;
+        \\
+    );
     try appendDecodeExpr(&src, allocator, code, "cw", "value");
-    try src.appendSlice(allocator, "    table[cw] = half(value);\n");
-    try src.append(allocator, 0);
-    var name_buf: [64]u8 = undefined;
-    const name = std.fmt.bufPrintSentinel(&name_buf, "sushi_exl3_decode_table_{s}{x}", .{ @tagName(code), if (code == .hash_mask) code.hash_mask.mult else 0 }, 0) catch unreachable;
-    const ins = [_][*:0]const u8{"like"};
-    const outs = [_][*:0]const u8{"table"};
-    const in_vec = mlx.mlx_vector_string_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_string_free(in_vec);
-    const out_vec = mlx.mlx_vector_string_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_string_free(out_vec);
-    const kernel = mlx.mlx_fast_metal_kernel_new(name.ptr, in_vec, out_vec, @ptrCast(src.items.ptr), "", true, false);
-    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
-    defer _ = mlx.mlx_fast_metal_kernel_free(kernel);
-    const codewords: c_int = @as(c_int, 1) << @intCast(window.bits());
-    const like_data = [_]f32{0};
-    const like = mlx.mlx_array_new_data(&like_data, &[_]c_int{1}, 1, .float32);
-    defer _ = mlx.mlx_array_free(like);
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{codewords}, 1, .float16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, codewords, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
-    const inputs = [_]mlx.mlx_array{like};
-    const inputs_vec = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
-    defer _ = mlx.mlx_vector_array_free(inputs_vec);
-    var outputs_vec = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(outputs_vec);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, cfg, s));
-    var table = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(table);
-    try mlx.check(mlx.mlx_vector_array_get(&table, outputs_vec, 0));
-    try mlx.check(mlx.mlx_array_eval(table));
-    for (&cached_tables, 0..) |*slot, i| if (slot.* == null) {
-        slot.* = table;
-        cached_table_keys[i] = key;
-        return table;
+    try src.appendSlice(allocator,
+        \\    table[cw] = half(value);
+        \\}
+        \\
+    );
+    const full_src = try src.toOwnedSliceSentinel(allocator, 0);
+    defer allocator.free(full_src);
+
+    var name_buf: [128]u8 = undefined;
+    const pipe_key = switch (code) {
+        .hash_mask => |hm| std.fmt.bufPrint(&name_buf, "exl3_decode_table_{s}_{x}_{x}_{d}", .{ @tagName(code), hm.mult, hm.mask, hm.scale }) catch unreachable,
+        else => std.fmt.bufPrint(&name_buf, "exl3_decode_table_{s}", .{@tagName(code)}) catch unreachable,
     };
-    _ = mlx.mlx_array_free(cached_tables[0].?);
-    cached_tables[0] = table;
-    cached_table_keys[0] = key;
-    return table;
+    const pipe = try ctx.getOrCompile(pipe_key, full_src, "exl3_decode_table", true);
+
+    const codewords: usize = @as(usize, 1) << @intCast(window.bits());
+    const table_bytes = codewords * @sizeOf(u16);
+    const table_buf = try ctx.allocTracked(table_bytes);
+    errdefer ctx.releaseTracked(table_buf, table_bytes);
+    const pass = ctx.begin();
+    pass.pipeline(pipe);
+    pass.buffer(table_buf, 0, 0);
+    pass.dispatch(.{ .x = codewords }, .{ .x = 256 });
+    try pass.commit().wait();
+
+    _ = std.c.pthread_mutex_lock(&cache_mu);
+    defer _ = std.c.pthread_mutex_unlock(&cache_mu);
+    for (cached_tables.items) |entry| if (std.meta.eql(entry.key, key)) {
+        ctx.releaseTracked(table_buf, table_bytes);
+        return entry.buf;
+    };
+    try cached_tables.append(std.heap.c_allocator, .{ .key = key, .buf = table_buf });
+    return table_buf;
 }
 
 /// Plan override for `enc.pair1` microbenches and plan-invariance tests; validated by `pair_kernel.isValidPlan` and
@@ -861,45 +878,46 @@ pub fn activePairBeam(n: u32) u32 {
     return parseEnvU32("SUSHI_ENCODER_PAIR1_BEAM") orelse 0;
 }
 
-const PairBeamKey = struct { n: u32, beam: u32 };
-var pair_beam_keys: [16]PairBeamKey = undefined;
-var pair_beam_kernels: [16]?mlx.mlx_fast_metal_kernel = @splat(null);
-var pair_beam_len: usize = 0;
+fn compilePairPipeline(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, key: []const u8, hdr: [:0]const u8, body: [:0]const u8) Error!metal.Pipeline {
+    const full_src = try std.fmt.allocPrintSentinel(allocator,
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\{s}
+        \\kernel void pair1_entry(
+        \\    const device float* tiles [[buffer(0)]],
+        \\    const device uint* dq_tab [[buffer(1)]],
+        \\    device float* q_tiles [[buffer(2)]],
+        \\    device ushort* indices [[buffer(3)]],
+        \\    device uint* temp_edges [[buffer(4)]],
+        \\    device uint* temp_costs [[buffer(5)]],
+        \\    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+        \\    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+        \\    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+        \\    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]])
+        \\{{
+        \\    (void)dq_tab;
+        \\    (void)temp_costs;
+        \\    (void)thread_index_in_simdgroup;
+        \\    (void)simdgroup_index_in_threadgroup;
+        \\{s}
+        \\}}
+        \\
+    , .{ hdr, body }, 0);
+    defer allocator.free(full_src);
+    return ctx.getOrCompile(key, full_src, "pair1_entry", true);
+}
 
-fn getPairBeamKernel(allocator: std.mem.Allocator, n: u32, beam: u32) Error!mlx.mlx_fast_metal_kernel {
-    const key = PairBeamKey{ .n = n, .beam = beam };
-    for (pair_beam_kernels[0..pair_beam_len], 0..) |k_opt, i| if (k_opt) |k| if (std.meta.eql(pair_beam_keys[i], key)) return k;
+fn getPairBeamKernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, n: u32, beam: u32) Error!metal.Pipeline {
     const is_warp = pair_kernel.warpBeamEligible(n, beam);
+    var name_buf: [64]u8 = undefined;
+    const key = std.fmt.bufPrint(&name_buf, "pair1_{s}_n{d}_b{d}", .{ if (is_warp) "wbeam" else "beam", n, beam }) catch unreachable;
+    if (ctx.getCached(key)) |p| return p;
     const src = (if (is_warp) pair_kernel.warpBeamSource(allocator, n, beam) else pair_kernel.beamSource(allocator, n, beam)) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.RateUnsupported;
     defer allocator.free(src);
     const hdr = try pair_kernel.header(allocator, n);
     defer allocator.free(hdr);
-    var name_buf: [64]u8 = undefined;
-    const name = std.fmt.bufPrintSentinel(&name_buf, "sushi_exl3_pair1_{s}_n{d}_b{d}", .{ if (is_warp) "wbeam" else "beam", n, beam }, 0) catch unreachable;
-    const ins = [_][*:0]const u8{ "tiles", "dq_tab" };
-    const outs = [_][*:0]const u8{ "q_tiles", "indices", "temp_edges", "temp_costs" };
-    const in_vec = mlx.mlx_vector_string_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_string_free(in_vec);
-    const out_vec = mlx.mlx_vector_string_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_string_free(out_vec);
-    const kernel = mlx.mlx_fast_metal_kernel_new(name.ptr, in_vec, out_vec, src.ptr, hdr.ptr, true, false);
-    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
-    const slot = if (pair_beam_len < pair_beam_kernels.len) blk: {
-        pair_beam_len += 1;
-        break :blk pair_beam_len - 1;
-    } else blk: {
-        _ = mlx.mlx_fast_metal_kernel_free(pair_beam_kernels[0].?);
-        break :blk 0;
-    };
-    pair_beam_keys[slot] = key;
-    pair_beam_kernels[slot] = kernel;
-    return kernel;
+    return compilePairPipeline(allocator, ctx, key, hdr, src);
 }
-
-const PairKey = struct { n: u32, threads: u32, pin: u32, tiles: u32, table_rows: u32, fp16: bool };
-var pair_keys: [16]PairKey = undefined;
-var pair_kernels: [16]?mlx.mlx_fast_metal_kernel = @splat(null);
-var pair_len: usize = 0;
 
 pub var pair_fp16_override: ?bool = null;
 
@@ -908,56 +926,75 @@ fn pairUseFp16() bool {
     return (parseEnvU32("SUSHI_ENCODER_PAIR1_FP16") orelse 0) != 0;
 }
 
-fn getPairKernel(allocator: std.mem.Allocator, n: u32, plan: pair_kernel.Plan, pin: u32) Error!mlx.mlx_fast_metal_kernel {
+fn getPairKernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, n: u32, plan: pair_kernel.Plan, pin: u32) Error!metal.Pipeline {
     const fp16 = pairUseFp16();
-    const key = PairKey{ .n = n, .threads = plan.threads, .pin = pin, .tiles = plan.tiles, .table_rows = plan.table_rows, .fp16 = fp16 };
-    for (pair_kernels[0..pair_len], 0..) |k_opt, i| if (k_opt) |k| if (std.meta.eql(pair_keys[i], key)) return k;
+    var name_buf: [80]u8 = undefined;
+    const key = std.fmt.bufPrint(&name_buf, "pair1_search_n{d}_g{d}_t{d}_r{d}_pin{d}{s}", .{ n, plan.tiles, plan.threads, plan.table_rows, pin, if (fp16) "_h16" else "" }) catch unreachable;
+    if (ctx.getCached(key)) |p| return p;
     const src = pair_kernel.sourceEx(allocator, n, plan, pin, fp16) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.RateUnsupported;
     defer allocator.free(src);
     const hdr = try pair_kernel.header(allocator, n);
     defer allocator.free(hdr);
-    var name_buf: [64]u8 = undefined;
-    const name = std.fmt.bufPrintSentinel(&name_buf, "sushi_exl3_pair1_search_n{d}_g{d}_t{d}_r{d}_pin{d}{s}", .{ n, plan.tiles, plan.threads, plan.table_rows, pin, if (fp16) "_h16" else "" }, 0) catch unreachable;
-    const ins = [_][*:0]const u8{ "tiles", "dq_tab" };
-    const outs = [_][*:0]const u8{ "q_tiles", "indices", "temp_edges", "temp_costs" };
-    const in_vec = mlx.mlx_vector_string_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_string_free(in_vec);
-    const out_vec = mlx.mlx_vector_string_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_string_free(out_vec);
-    const kernel = mlx.mlx_fast_metal_kernel_new(name.ptr, in_vec, out_vec, src.ptr, hdr.ptr, true, false);
-    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
-    const slot = if (pair_len < pair_kernels.len) blk: {
-        pair_len += 1;
-        break :blk pair_len - 1;
-    } else blk: {
-        _ = mlx.mlx_fast_metal_kernel_free(pair_kernels[0].?);
-        break :blk 0;
-    };
-    pair_keys[slot] = key;
-    pair_kernels[slot] = kernel;
-    return kernel;
+    return compilePairPipeline(allocator, ctx, key, hdr, src);
 }
 
-var pair_tables: [21]?mlx.mlx_array = @splat(null);
+var pair_tables: [21]?metal.Buffer = @splat(null);
 
 /// Both weights of every codeword at `rate` as one half2 word, built on the host from `format.decodePair`.
-fn pairTable(allocator: std.mem.Allocator, rate: format.Rate) Error!mlx.mlx_array {
-    const slot = &pair_tables[(rate.n - 24) / 2];
-    if (slot.*) |t| return t;
+fn pairTable(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, rate: format.Rate) Error!metal.Buffer {
+    const idx = (rate.n - 24) / 2;
+    {
+        _ = std.c.pthread_mutex_lock(&cache_mu);
+        defer _ = std.c.pthread_mutex_unlock(&cache_mu);
+        if (pair_tables[idx]) |t| return t;
+    }
     const words = try pair_kernel.decodeTableWords(allocator, format.pair1Pair(rate).?);
     defer allocator.free(words);
-    const table = mlx.mlx_array_new_data(words.ptr, &[_]c_int{1 << 16}, 1, .uint32);
-    try mlx.check(mlx.mlx_array_eval(table));
-    slot.* = table;
-    return table;
+    const buf = try ctx.dev.alloc(words.len * @sizeOf(u32));
+    @memcpy(buf.bytes()[0 .. words.len * @sizeOf(u32)], std.mem.sliceAsBytes(words));
+    _ = std.c.pthread_mutex_lock(&cache_mu);
+    defer _ = std.c.pthread_mutex_unlock(&cache_mu);
+    if (pair_tables[idx]) |existing| {
+        buf.release();
+        return existing;
+    }
+    pair_tables[idx] = buf;
+    return buf;
 }
+
+fn pairTileGroup(rate: format.Rate, dec: format.Decode) usize {
+    if (dec.codebook != .pair1) return 1;
+    const beam = activePairBeam(rate.n);
+    if (beam > 0 and pair_kernel.anyBeamEligible(rate.n, beam)) {
+        return if (pair_kernel.warpBeamEligible(rate.n, beam)) pair_kernel.warpBeamTiles(beam) else 1;
+    }
+    const plan = pair_plan_override orelse pair_kernel.planFor(rate.n);
+    return @max(@as(usize, 1), @as(usize, plan.tiles));
+}
+
+/// Persistent unified-memory ping-pong ring slot shared directly between CPU Accelerate LDLQ
+/// (`Lane.prepareBlas` / `LdlqUnpack`) and GPU trellis/PAIR1 search kernels (zero staging copies).
+const RingSlot = struct {
+    in_tiles: metal_ctx.ReusableBuf = .{},
+    out_q: metal_ctx.ReusableBuf = .{},
+    out_idx: metal_ctx.ReusableBuf = .{},
+    temp_edges: metal_ctx.ReusableBuf = .{},
+    temp_costs: metal_ctx.ReusableBuf = .{},
+
+    fn deinit(self: *RingSlot, ctx: *metal_ctx.Ctx) void {
+        self.in_tiles.deinit(ctx);
+        self.out_q.deinit(ctx);
+        self.out_idx.deinit(ctx);
+        self.temp_edges.deinit(ctx);
+        self.temp_costs.deinit(ctx);
+    }
+};
 
 /// Searches `tiles` (`n_tiles * 256` row-major 16x16 tiles) on the Metal GPU, packs the chosen
 /// codewords into `packed_out` (`n_tiles * rate.n`), and if `recon` is provided writes the decoded
 /// row-major values into `recon`.
 pub fn encodeTiles(
     allocator: std.mem.Allocator,
-    s: mlx.mlx_stream,
     rate: format.Rate,
     dec: format.Decode,
     tiles: []const f32,
@@ -969,7 +1006,7 @@ pub fn encodeTiles(
         _ = try buildPlan(rate, dec, device_threads);
         return if (tiles.len == 0) error.EmptyTensor else error.ShapeMismatch;
     }
-    var search = try Search.submit(allocator, s, null, rate, dec, tiles, recon != null, pin_pass);
+    var search = try Search.submit(allocator, null, rate, dec, tiles, recon != null, pin_pass);
     defer search.deinit();
     try search.collect(null, packed_out, recon);
 }
@@ -977,27 +1014,32 @@ pub fn encodeTiles(
 /// One `encodeTiles` call split in two: `submit` queues every launch on the GPU and returns, so the
 /// caller can work on the host until `collect` waits for the codes.
 pub const Search = struct {
-    const Pending = struct { start: usize, count: usize, q: mlx.mlx_array, idx: ?mlx.mlx_array };
-
-    allocator: std.mem.Allocator,
+    ctx: *metal_ctx.Ctx,
     rate: format.Rate,
     n_tiles: usize,
-    launches: []Pending,
-    /// PAIR1: `idx` holds 128 pair codewords per tile, expanded to the scalar windows on unpacking.
+    /// PAIR1: `idx_ptr` holds 128 pair codewords per tile, expanded to scalar windows on unpacking.
     pair: bool = false,
+    owns_bufs: bool = true,
+    in_entry: metal_ctx.PoolEntry = undefined,
+    q_entry: metal_ctx.PoolEntry = undefined,
+    idx_entry: metal_ctx.PoolEntry = undefined,
+    edges_entry: metal_ctx.PoolEntry = undefined,
+    costs_entry: metal_ctx.PoolEntry = undefined,
+    q_ptr: [*]const f32,
+    idx_ptr: [*]const u16,
+    committed: ?metal.Committed = null,
 
-    pub fn submit(allocator: std.mem.Allocator, s: mlx.mlx_stream, pool: ?*Pool, rate: format.Rate, dec: format.Decode, tiles: []const f32, want_recon: bool, pin_pass: u32) Error!Search {
-        return submitCapped(allocator, s, pool, rate, dec, tiles, want_recon, pin_pass, device_threads);
+    pub fn submit(allocator: std.mem.Allocator, pool: ?*Pool, rate: format.Rate, dec: format.Decode, tiles: []const f32, want_recon: bool, pin_pass: u32) Error!Search {
+        return submitCapped(allocator, pool, rate, dec, tiles, want_recon, pin_pass, device_threads);
     }
 
-    /// Asks for `max_threads` per threadgroup, or for the pipeline limit MLX reports when a kernel cannot take that many.
-    pub fn submitCapped(allocator: std.mem.Allocator, s: mlx.mlx_stream, pool: ?*Pool, rate: format.Rate, dec: format.Decode, tiles: []const f32, want_recon: bool, pin_pass: u32, max_threads: u32) Error!Search {
-        return submitRaw(allocator, s, pool, rate, dec, tiles, true, want_recon, false, pin_pass, max_threads);
+    /// Asks for `max_threads` per threadgroup, clamping directly against `pipeline.max_threads`.
+    pub fn submitCapped(allocator: std.mem.Allocator, pool: ?*Pool, rate: format.Rate, dec: format.Decode, tiles: []const f32, want_recon: bool, pin_pass: u32, max_threads: u32) Error!Search {
+        return submitRaw(allocator, pool, rate, dec, tiles, true, want_recon, false, pin_pass, max_threads, null);
     }
 
     fn submitRaw(
         allocator: std.mem.Allocator,
-        s: mlx.mlx_stream,
         pool: ?*Pool,
         rate: format.Rate,
         dec: format.Decode,
@@ -1007,331 +1049,280 @@ pub const Search = struct {
         pre_permuted: bool,
         pin_pass: u32,
         max_threads: u32,
+        ring_slot: ?*RingSlot,
     ) Error!Search {
-        var cap = @min(max_threads, learned_threads);
-        while (true) {
-            return submitAt(allocator, s, pool, rate, dec, tiles, want_idx, want_recon, pre_permuted, pin_pass, cap) catch |e| {
-                const limit = (if (e == error.MlxError) mlx.takeThreadgroupLimit() else null) orelse return e;
-                learned_threads = @min(learned_threads, limit);
-                if (limit == 0 or limit >= cap) return e;
-                cap = limit;
-                continue;
-            };
-        }
-    }
-
-    fn submitAt(
-        allocator: std.mem.Allocator,
-        s: mlx.mlx_stream,
-        pool: ?*Pool,
-        rate: format.Rate,
-        dec: format.Decode,
-        tiles: []const f32,
-        want_idx: bool,
-        want_recon: bool,
-        pre_permuted: bool,
-        pin_pass: u32,
-        cap: u32,
-    ) Error!Search {
-        if (dec.codebook == .pair1) return submitPair(allocator, s, pool, rate, dec, tiles, want_idx, want_recon, pre_permuted, pin_pass, cap);
-        const plan = try buildPlan(rate, dec, cap);
+        _ = want_idx;
+        _ = want_recon;
+        if (dec.codebook == .pair1) return submitPair(allocator, pool, rate, dec, tiles, pre_permuted, pin_pass, max_threads, ring_slot);
+        var cap = @min(max_threads, device_threads);
+        var plan = try buildPlan(rate, dec, cap);
         if (!encode.validPinPass(pin_pass)) return error.PinPassUnsupported;
         if (tiles.len == 0) return error.EmptyTensor;
         if (tiles.len % tile_len != 0) return error.ShapeMismatch;
-        const n_tiles = tiles.len / tile_len;
-        var perm: [tile_len]usize = undefined;
-        if (!pre_permuted) format.tensorCorePerm(&perm);
 
-        const kernel = try getKernel(allocator, rate, dec, plan, pin_pass);
-        const table = if (plan.table) try decodeTable(allocator, s, encode.Code.of(dec, rate).?, dec.window) else mlx.mlx_array_new();
-        defer if (!plan.table) {
-            _ = mlx.mlx_array_free(table);
-        };
+        const ctx = try metal_ctx.default();
+        var pipe = try getKernel(allocator, ctx, rate, dec, plan, pin_pass);
+        if (plan.threads > pipe.max_threads) {
+            cap = @intCast(@min(pipe.max_threads, device_threads));
+            plan = try buildPlan(rate, dec, cap);
+            pipe = try getKernel(allocator, ctx, rate, dec, plan, pin_pass);
+        }
+        const dq_buf = if (plan.table) try decodeTable(allocator, ctx, encode.Code.of(dec, rate).?, dec.window) else try dummyBuf(ctx);
+
+        const n_tiles: usize = tiles.len / tile_len;
         const per_tile_bytes: usize = 256 * @as(usize, plan.row_bytes) +
             (if (plan.global_costs) 2 * @as(usize, plan.edges_max) * 2 else 0);
-        const max_batch = @max(@as(usize, 1), @min(launch_tiles_cap, max_scratch_bytes / per_tile_bytes));
-        const n_launch = (n_tiles + max_batch - 1) / max_batch;
-        const launches = try allocator.alloc(Pending, n_launch);
-        var made: usize = 0;
-        errdefer {
-            for (launches[0..made]) |l| {
-                _ = mlx.mlx_array_free(l.q);
-                if (l.idx) |idx| {
-                    _ = mlx.mlx_array_free(idx);
-                }
-            }
-            allocator.free(launches);
-        }
-        const k_tiles_buf: ?[]f32 = if (pre_permuted) null else try allocator.alloc(f32, @min(n_tiles, max_batch) * tile_len);
-        defer if (k_tiles_buf) |b| allocator.free(b);
-        const evals = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(evals);
+        const max_batch: usize = @max(@as(usize, 1), @min(launch_tiles_cap, max_scratch_bytes / per_tile_bytes));
+        const launch_cap: usize = @min(n_tiles, max_batch);
 
-        var start: usize = 0;
-        while (start < n_tiles) : (made += 1) {
-            const count = @min(max_batch, n_tiles - start);
-            const in_ptr: [*]const f32 = if (k_tiles_buf) |buf| blk: {
-                var gather = Permute{ .src = tiles[start * tile_len ..][0 .. count * tile_len], .dst = buf[0 .. count * tile_len], .perm = &perm };
-                runChunks(pool, count, &gather, Permute.gather);
-                break :blk buf.ptr;
-            } else tiles.ptr + start * tile_len;
-            const nt_c: c_int = @intCast(count);
-            const in_arr = mlx.mlx_array_new_data(in_ptr, &[_]c_int{ nt_c, 256 }, 2, .float32);
-            defer _ = mlx.mlx_array_free(in_arr);
+        const in_bytes: usize = n_tiles * tile_len * @sizeOf(f32);
+        const q_bytes: usize = n_tiles * tile_len * @sizeOf(f32);
+        const idx_bytes: usize = n_tiles * tile_len * @sizeOf(u16);
+        const edges_bytes: usize = launch_cap * 256 * @as(usize, plan.row_bytes);
+        const costs_bytes: usize = if (plan.global_costs) launch_cap * 2 * @as(usize, plan.edges_max) * @sizeOf(u16) else 16;
 
-            const cfg = mlx.mlx_fast_metal_kernel_config_new();
-            defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ nt_c, 256 }, 2, .float32));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ nt_c, 256 }, 2, .uint16));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ nt_c, @intCast(256 * plan.row_words) }, 2, .uint32));
-            const cost_shape = if (plan.global_costs) [_]c_int{ nt_c, 2, @intCast(plan.edges_max) } else [_]c_int{ 1, 1, 1 };
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &cost_shape, 3, .float16));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, nt_c * @as(c_int, @intCast(plan.threads)), 1, 1));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, @intCast(plan.threads), 1, 1));
-
-            const inputs = [_]mlx.mlx_array{ in_arr, table };
-            const inputs_vec = mlx.mlx_vector_array_new_data(&inputs, if (plan.table) 2 else 1);
-            defer _ = mlx.mlx_vector_array_free(inputs_vec);
-            var outputs_vec = mlx.mlx_vector_array_new();
-            defer _ = mlx.mlx_vector_array_free(outputs_vec);
-            try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, cfg, s));
-            if (mlx.mlx_vector_array_size(outputs_vec) != 4) return error.MetalKernelBadOutputCount;
-
-            // This launch's pair until `made` counts it, when the loop's errdefer takes over.
-            var q_arr = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(q_arr);
-            try mlx.check(mlx.mlx_vector_array_get(&q_arr, outputs_vec, 0));
-            var idx_opt: ?mlx.mlx_array = null;
-            errdefer if (idx_opt) |idx| {
-                _ = mlx.mlx_array_free(idx);
-            };
-            if (want_idx) {
-                var idx_arr = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(idx_arr);
-                try mlx.check(mlx.mlx_vector_array_get(&idx_arr, outputs_vec, 1));
-                idx_opt = idx_arr;
-            }
-            launches[made] = .{ .start = start, .count = count, .q = q_arr, .idx = idx_opt };
-            if (idx_opt) |idx| try mlx.check(mlx.mlx_vector_array_append_value(evals, idx));
-            if (want_recon) try mlx.check(mlx.mlx_vector_array_append_value(evals, q_arr));
-            start += count;
-        }
-        try mlx.check(mlx.mlx_async_eval(evals));
-        return .{ .allocator = allocator, .rate = rate, .n_tiles = n_tiles, .launches = launches };
+        return dispatchPrepared(ctx, pool, rate, pipe, dq_buf, tiles, n_tiles, n_tiles, max_batch, 1, plan.threads, tile_len, in_bytes, q_bytes, idx_bytes, edges_bytes, costs_bytes, pre_permuted, false, ring_slot);
     }
 
     fn submitPair(
         allocator: std.mem.Allocator,
-        s: mlx.mlx_stream,
         pool: ?*Pool,
         rate: format.Rate,
         dec: format.Decode,
         tiles: []const f32,
-        want_idx: bool,
-        want_recon: bool,
         pre_permuted: bool,
         pin_pass: u32,
         cap: u32,
+        ring_slot: ?*RingSlot,
     ) Error!Search {
         if (!encode.pairSearchable(dec, rate)) return error.CodebookUnsupported;
         if (!encode.validPinPass(pin_pass)) return error.PinPassUnsupported;
         if (tiles.len == 0) return error.EmptyTensor;
         if (tiles.len % tile_len != 0) return error.ShapeMismatch;
+
+        const ctx = try metal_ctx.default();
         const beam = activePairBeam(rate.n);
         if (beam > 0 and pair_kernel.anyBeamEligible(rate.n, beam)) {
             const need_threads = if (pair_kernel.warpBeamEligible(rate.n, beam)) pair_kernel.warp_beam_threads else pair_kernel.beam_threads;
             if (need_threads <= cap) {
-                return submitPairBeam(allocator, s, pool, rate, tiles, want_idx, want_recon, pre_permuted, beam);
+                return submitPairBeam(allocator, ctx, pool, rate, tiles, pre_permuted, beam, ring_slot);
             }
         }
         var plan = pair_plan_override orelse pair_kernel.planFor(rate.n);
         if (!pair_kernel.isValidPlan(rate.n, plan)) return error.GeometryUnsupported;
-        // Fewer threads each carry more states; the codewords do not change.
         while (plan.threads > cap and plan.threads / 2 >= 32 * plan.tiles) plan.threads /= 2;
         if (plan.threads > cap or !pair_kernel.isValidPlan(rate.n, plan)) return error.GeometryUnsupported;
+
+        var pipe = try getPairKernel(allocator, ctx, rate.n, plan, pin_pass / 2);
+        if (plan.threads > pipe.max_threads) {
+            const pmax: u32 = @intCast(@min(pipe.max_threads, device_threads));
+            while (plan.threads > pmax and plan.threads / 2 >= 32 * plan.tiles) plan.threads /= 2;
+            if (plan.threads > pmax or !pair_kernel.isValidPlan(rate.n, plan)) return error.GeometryUnsupported;
+            pipe = try getPairKernel(allocator, ctx, rate.n, plan, pin_pass / 2);
+        }
+
         const shape = pair_kernel.shapeOf(rate.n, plan);
-        const kernel = try getPairKernel(allocator, rate.n, plan, pin_pass / 2);
-        const table = if (plan.table_rows > 0) try pairTable(allocator, rate) else mlx.mlx_array_new_int(0);
-        defer if (plan.table_rows == 0) {
-            _ = mlx.mlx_array_free(table);
-        };
-        const n_tiles = tiles.len / tile_len;
-        var perm: [tile_len]usize = undefined;
-        if (!pre_permuted) format.tensorCorePerm(&perm);
-        const per_tile_bytes: usize = pair_search.pairs * @as(usize, shape.sm) * 2;
+        const dq_buf = if (plan.table_rows > 0) try pairTable(allocator, ctx, rate) else try dummyBuf(ctx);
+        const n_tiles: usize = tiles.len / tile_len;
         const group: usize = plan.tiles;
-        const max_batch = @max(group, @min(launch_tiles_cap, max_scratch_bytes / per_tile_bytes) / group * group);
-        const n_launch = (n_tiles + max_batch - 1) / max_batch;
-        const launches = try allocator.alloc(Pending, n_launch);
-        var made: usize = 0;
-        errdefer {
-            for (launches[0..made]) |l| {
-                _ = mlx.mlx_array_free(l.q);
-                if (l.idx) |idx| {
-                    _ = mlx.mlx_array_free(idx);
-                }
-            }
-            allocator.free(launches);
-        }
-        const need_pad = (n_tiles % group) != 0;
-        const buf_rows = (@min(n_tiles, max_batch) + group - 1) / group * group;
-        const k_tiles_buf: ?[]f32 = if (pre_permuted and !need_pad) null else try allocator.alloc(f32, buf_rows * tile_len);
-        defer if (k_tiles_buf) |b| allocator.free(b);
-        const evals = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(evals);
-        var start: usize = 0;
-        while (start < n_tiles) {
-            const count = @min(max_batch, n_tiles - start);
-            const rows = (count + group - 1) / group * group;
-            const in_ptr: [*]const f32 = if (!pre_permuted) blk: {
-                const buf = k_tiles_buf.?;
-                var gather = Permute{ .src = tiles[start * tile_len ..][0 .. count * tile_len], .dst = buf[0 .. count * tile_len], .perm = &perm };
-                runChunks(pool, count, &gather, Permute.gather);
-                @memset(buf[count * tile_len .. rows * tile_len], 0);
-                break :blk buf.ptr;
-            } else if (rows > count) blk: {
-                const buf = k_tiles_buf.?;
-                @memcpy(buf[0 .. count * tile_len], tiles[start * tile_len ..][0 .. count * tile_len]);
-                @memset(buf[count * tile_len .. rows * tile_len], 0);
-                break :blk buf.ptr;
-            } else tiles.ptr + start * tile_len;
-            const rows_c: c_int = @intCast(rows);
-            const in_arr = mlx.mlx_array_new_data(in_ptr, &[_]c_int{ rows_c, 256 }, 2, .float32);
-            defer _ = mlx.mlx_array_free(in_arr);
-            const cfg = mlx.mlx_fast_metal_kernel_config_new();
-            defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rows_c, 256 }, 2, .float32));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rows_c, 128 }, 2, .uint16));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rows_c, @intCast(128 * shape.sm / 2) }, 2, .uint32));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{if (shape.pins_device) rows_c else 1}, 1, .uint32));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @as(c_int, @intCast(rows / group)) * @as(c_int, @intCast(plan.threads)), 1, 1));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, @intCast(plan.threads), 1, 1));
-            const inputs = [_]mlx.mlx_array{ in_arr, table };
-            const inputs_vec = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
-            defer _ = mlx.mlx_vector_array_free(inputs_vec);
-            var outputs_vec = mlx.mlx_vector_array_new();
-            defer _ = mlx.mlx_vector_array_free(outputs_vec);
-            try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, cfg, s));
-            if (mlx.mlx_vector_array_size(outputs_vec) != 4) return error.MetalKernelBadOutputCount;
-            // Owned by `launches` before the first fill, so the errdefer frees whatever a failed get left.
-            const l = &launches[made];
-            l.* = .{ .start = start, .count = count, .q = mlx.mlx_array_new(), .idx = null };
-            made += 1;
-            try mlx.check(mlx.mlx_vector_array_get(&l.q, outputs_vec, 0));
-            if (want_idx) {
-                var idx_arr = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(idx_arr);
-                try mlx.check(mlx.mlx_vector_array_get(&idx_arr, outputs_vec, 1));
-                l.idx = idx_arr;
-            }
-            if (l.idx) |idx| try mlx.check(mlx.mlx_vector_array_append_value(evals, idx));
-            if (want_recon) try mlx.check(mlx.mlx_vector_array_append_value(evals, l.q));
-            start += count;
-        }
-        try mlx.check(mlx.mlx_async_eval(evals));
-        return .{ .allocator = allocator, .rate = rate, .n_tiles = n_tiles, .launches = launches, .pair = true };
+        const total_rows: usize = (n_tiles + group - 1) / group * group;
+        const per_tile_bytes: usize = pair_search.pairs * @as(usize, shape.sm) * 2;
+        const max_batch: usize = @max(group, @min(launch_tiles_cap, max_scratch_bytes / per_tile_bytes) / group * group);
+        const launch_rows: usize = (@min(n_tiles, max_batch) + group - 1) / group * group;
+
+        const in_bytes: usize = total_rows * tile_len * @sizeOf(f32);
+        const q_bytes: usize = total_rows * tile_len * @sizeOf(f32);
+        const idx_bytes: usize = total_rows * pair_search.pairs * @sizeOf(u16);
+        const edges_bytes: usize = launch_rows * pair_search.pairs * @as(usize, shape.sm) * 2;
+        const costs_bytes: usize = if (shape.pins_device) launch_rows * @sizeOf(u32) else 16;
+
+        return dispatchPrepared(ctx, pool, rate, pipe, dq_buf, tiles, n_tiles, total_rows, max_batch, group, plan.threads, pair_search.pairs, in_bytes, q_bytes, idx_bytes, edges_bytes, costs_bytes, pre_permuted, true, ring_slot);
     }
 
     fn submitPairBeam(
         allocator: std.mem.Allocator,
-        s: mlx.mlx_stream,
+        ctx: *metal_ctx.Ctx,
         pool: ?*Pool,
         rate: format.Rate,
         tiles: []const f32,
-        want_idx: bool,
-        want_recon: bool,
         pre_permuted: bool,
         beam: u32,
+        ring_slot: ?*RingSlot,
     ) Error!Search {
         const is_warp = pair_kernel.warpBeamEligible(rate.n, beam);
-        const kernel = try getPairBeamKernel(allocator, rate.n, beam);
-        const table = try pairTable(allocator, rate);
+        const pipe = try getPairBeamKernel(allocator, ctx, rate.n, beam);
+        const tg_threads: u32 = if (is_warp) pair_kernel.warp_beam_threads else pair_kernel.beam_threads;
+        if (tg_threads > pipe.max_threads) return error.GeometryUnsupported;
+        const dq_buf = try pairTable(allocator, ctx, rate);
         const sm = pair_kernel.beamSm(rate.n);
-        const n_tiles = tiles.len / tile_len;
-        var perm: [tile_len]usize = undefined;
-        if (!pre_permuted) format.tensorCorePerm(&perm);
+        const n_tiles: usize = tiles.len / tile_len;
         const group: usize = if (is_warp) pair_kernel.warpBeamTiles(beam) else 1;
+        const total_rows: usize = (n_tiles + group - 1) / group * group;
         const edge_elems: usize = if (is_warp) 128 * @as(usize, beam) else 128 * @as(usize, beam) + 4 * @as(usize, sm);
         const par_elems: usize = 128 * @as(usize, beam);
         const per_tile_bytes: usize = edge_elems * 2 + par_elems;
-        const max_batch = @max(group, @min(launch_tiles_cap, max_scratch_bytes / per_tile_bytes) / group * group);
-        const n_launch = (n_tiles + max_batch - 1) / max_batch;
-        const launches = try allocator.alloc(Pending, n_launch);
-        var made: usize = 0;
-        errdefer {
-            for (launches[0..made]) |l| {
-                _ = mlx.mlx_array_free(l.q);
-                if (l.idx) |idx| {
-                    _ = mlx.mlx_array_free(idx);
+        const max_batch: usize = @max(group, @min(launch_tiles_cap, max_scratch_bytes / per_tile_bytes) / group * group);
+        const launch_rows: usize = (@min(n_tiles, max_batch) + group - 1) / group * group;
+
+        const in_bytes: usize = total_rows * tile_len * @sizeOf(f32);
+        const q_bytes: usize = total_rows * tile_len * @sizeOf(f32);
+        const idx_bytes: usize = total_rows * pair_search.pairs * @sizeOf(u16);
+        const edges_bytes: usize = launch_rows * edge_elems * @sizeOf(u16);
+        const costs_bytes: usize = launch_rows * par_elems;
+
+        return dispatchPrepared(ctx, pool, rate, pipe, dq_buf, tiles, n_tiles, total_rows, max_batch, group, tg_threads, pair_search.pairs, in_bytes, q_bytes, idx_bytes, edges_bytes, costs_bytes, pre_permuted, true, ring_slot);
+    }
+
+    fn dispatchPrepared(
+        ctx: *metal_ctx.Ctx,
+        pool: ?*Pool,
+        rate: format.Rate,
+        pipe: metal.Pipeline,
+        dq_buf: metal.Buffer,
+        tiles: []const f32,
+        n_tiles: usize,
+        total_rows: usize,
+        max_batch: usize,
+        group: usize,
+        tg_threads: u32,
+        idx_stride: usize,
+        in_bytes: usize,
+        q_bytes: usize,
+        idx_bytes: usize,
+        edges_bytes: usize,
+        costs_bytes: usize,
+        pre_permuted: bool,
+        pair: bool,
+        ring_slot: ?*RingSlot,
+    ) Error!Search {
+        var in_buf: metal.Buffer = undefined;
+        var q_buf: metal.Buffer = undefined;
+        var idx_buf: metal.Buffer = undefined;
+        var edges_buf: metal.Buffer = undefined;
+        var costs_buf: metal.Buffer = undefined;
+
+        var owns_bufs = true;
+        var in_entry: metal_ctx.PoolEntry = undefined;
+        var q_entry: metal_ctx.PoolEntry = undefined;
+        var idx_entry: metal_ctx.PoolEntry = undefined;
+        var edges_entry: metal_ctx.PoolEntry = undefined;
+        var costs_entry: metal_ctx.PoolEntry = undefined;
+
+        if (ring_slot) |slot| {
+            owns_bufs = false;
+            // Fast zero-copy path: `tiles` may already point into `slot.in_tiles` when `pre_permuted` is true.
+            // If `slot.in_tiles` must grow while `tiles` aliases it, allocate the larger buffer and copy
+            // `tiles` before releasing the old buffer so we never dereference freed memory.
+            const need_in = @max(in_bytes, 16);
+            if (slot.in_tiles.buf != null and slot.in_tiles.cap < need_in) {
+                const old_buf = slot.in_tiles.buf.?;
+                const old_cap = slot.in_tiles.cap;
+                const new_buf = try ctx.allocTracked(need_in);
+                const new_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, new_buf.bytes()[0..in_bytes]));
+                if (!pre_permuted) {
+                    var perm: [tile_len]usize = undefined;
+                    format.tensorCorePerm(&perm);
+                    var gather = Permute{ .src = tiles, .dst = new_f32[0 .. n_tiles * tile_len], .perm = &perm };
+                    runChunks(pool, n_tiles, &gather, Permute.gather);
+                } else {
+                    @memcpy(new_f32[0 .. n_tiles * tile_len], tiles);
                 }
+                if (total_rows > n_tiles) @memset(new_f32[n_tiles * tile_len .. total_rows * tile_len], 0);
+                // Release the old buffer only after copying out of it (in case `tiles` aliases it).
+                ctx.releaseTracked(old_buf, old_cap);
+                slot.in_tiles.buf = new_buf;
+                slot.in_tiles.cap = need_in;
+                in_buf = new_buf;
+            } else {
+                in_buf = try slot.in_tiles.ensure(ctx, in_bytes);
+                const in_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, in_buf.bytes()[0..in_bytes]));
+                if (!pre_permuted) {
+                    var perm: [tile_len]usize = undefined;
+                    format.tensorCorePerm(&perm);
+                    var gather = Permute{ .src = tiles, .dst = in_f32[0 .. n_tiles * tile_len], .perm = &perm };
+                    runChunks(pool, n_tiles, &gather, Permute.gather);
+                } else if (in_f32.ptr != tiles.ptr) {
+                    @memcpy(in_f32[0 .. n_tiles * tile_len], tiles);
+                }
+                if (total_rows > n_tiles) @memset(in_f32[n_tiles * tile_len .. total_rows * tile_len], 0);
             }
-            allocator.free(launches);
+            q_buf = try slot.out_q.ensure(ctx, q_bytes);
+            idx_buf = try slot.out_idx.ensure(ctx, idx_bytes);
+            edges_buf = try slot.temp_edges.ensure(ctx, edges_bytes);
+            costs_buf = try slot.temp_costs.ensure(ctx, costs_bytes);
+        } else {
+            in_entry = try ctx.acquirePooled(in_bytes);
+            errdefer ctx.releasePooled(in_entry);
+            q_entry = try ctx.acquirePooled(q_bytes);
+            errdefer ctx.releasePooled(q_entry);
+            idx_entry = try ctx.acquirePooled(idx_bytes);
+            errdefer ctx.releasePooled(idx_entry);
+            edges_entry = try ctx.acquirePooled(edges_bytes);
+            errdefer ctx.releasePooled(edges_entry);
+            costs_entry = try ctx.acquirePooled(costs_bytes);
+            errdefer ctx.releasePooled(costs_entry);
+
+            in_buf = in_entry.buf;
+            q_buf = q_entry.buf;
+            idx_buf = idx_entry.buf;
+            edges_buf = edges_entry.buf;
+            costs_buf = costs_entry.buf;
+
+            const in_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, in_buf.bytes()[0..in_bytes]));
+            if (!pre_permuted) {
+                var perm: [tile_len]usize = undefined;
+                format.tensorCorePerm(&perm);
+                var gather = Permute{ .src = tiles, .dst = in_f32[0 .. n_tiles * tile_len], .perm = &perm };
+                runChunks(pool, n_tiles, &gather, Permute.gather);
+            } else {
+                @memcpy(in_f32[0 .. n_tiles * tile_len], tiles);
+            }
+            if (total_rows > n_tiles) @memset(in_f32[n_tiles * tile_len .. total_rows * tile_len], 0);
         }
-        const need_pad = (n_tiles % group) != 0;
-        const buf_rows = (@min(n_tiles, max_batch) + group - 1) / group * group;
-        const k_tiles_buf: ?[]f32 = if (pre_permuted and !need_pad) null else try allocator.alloc(f32, buf_rows * tile_len);
-        defer if (k_tiles_buf) |b| allocator.free(b);
-        const evals = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(evals);
+
+        const pass = ctx.begin();
+        pass.pipeline(pipe);
         var start: usize = 0;
         while (start < n_tiles) {
             const count = @min(max_batch, n_tiles - start);
             const rows = (count + group - 1) / group * group;
-            const in_ptr: [*]const f32 = if (!pre_permuted) blk: {
-                const buf = k_tiles_buf.?;
-                var gather = Permute{ .src = tiles[start * tile_len ..][0 .. count * tile_len], .dst = buf[0 .. count * tile_len], .perm = &perm };
-                runChunks(pool, count, &gather, Permute.gather);
-                @memset(buf[count * tile_len .. rows * tile_len], 0);
-                break :blk buf.ptr;
-            } else if (rows > count) blk: {
-                const buf = k_tiles_buf.?;
-                @memcpy(buf[0 .. count * tile_len], tiles[start * tile_len ..][0 .. count * tile_len]);
-                @memset(buf[count * tile_len .. rows * tile_len], 0);
-                break :blk buf.ptr;
-            } else tiles.ptr + start * tile_len;
-            const rows_c: c_int = @intCast(rows);
-            const in_arr = mlx.mlx_array_new_data(in_ptr, &[_]c_int{ rows_c, 256 }, 2, .float32);
-            defer _ = mlx.mlx_array_free(in_arr);
-            const cfg = mlx.mlx_fast_metal_kernel_config_new();
-            defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rows_c, 256 }, 2, .float32));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rows_c, 128 }, 2, .uint16));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rows_c, @intCast(edge_elems) }, 2, .uint16));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rows_c, @intCast(par_elems) }, 2, .uint8));
-            const n_tgs: c_int = @intCast(rows / group);
-            const tg_threads: c_int = @intCast(if (is_warp) pair_kernel.warp_beam_threads else pair_kernel.beam_threads);
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, n_tgs * tg_threads, 1, 1));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg_threads, 1, 1));
-            const inputs = [_]mlx.mlx_array{ in_arr, table };
-            const inputs_vec = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
-            defer _ = mlx.mlx_vector_array_free(inputs_vec);
-            var outputs_vec = mlx.mlx_vector_array_new();
-            defer _ = mlx.mlx_vector_array_free(outputs_vec);
-            try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, cfg, s));
-            if (mlx.mlx_vector_array_size(outputs_vec) != 4) return error.MetalKernelBadOutputCount;
-            const l = &launches[made];
-            l.* = .{ .start = start, .count = count, .q = mlx.mlx_array_new(), .idx = null };
-            made += 1;
-            try mlx.check(mlx.mlx_vector_array_get(&l.q, outputs_vec, 0));
-            if (want_idx) {
-                var idx_arr = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(idx_arr);
-                try mlx.check(mlx.mlx_vector_array_get(&idx_arr, outputs_vec, 1));
-                l.idx = idx_arr;
-            }
-            if (l.idx) |idx| try mlx.check(mlx.mlx_vector_array_append_value(evals, idx));
-            if (want_recon) try mlx.check(mlx.mlx_vector_array_append_value(evals, l.q));
+            if (start > 0 and !pass.isMetal4()) pass.memoryBarrier();
+            pass.buffer(in_buf, start * tile_len * @sizeOf(f32), 0);
+            pass.buffer(dq_buf, 0, 1);
+            pass.buffer(q_buf, start * tile_len * @sizeOf(f32), 2);
+            pass.buffer(idx_buf, start * idx_stride * @sizeOf(u16), 3);
+            pass.buffer(edges_buf, 0, 4);
+            pass.buffer(costs_buf, 0, 5);
+            pass.dispatchGroups(.{ .x = rows / group }, .{ .x = tg_threads });
             start += count;
         }
-        try mlx.check(mlx.mlx_async_eval(evals));
-        return .{ .allocator = allocator, .rate = rate, .n_tiles = n_tiles, .launches = launches, .pair = true };
+        const committed = pass.commit();
+        const q_f32: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, q_buf.bytes()[0..q_bytes]));
+        const idx_u16: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, idx_buf.bytes()[0..idx_bytes]));
+        return .{
+            .ctx = ctx,
+            .rate = rate,
+            .n_tiles = n_tiles,
+            .pair = pair,
+            .owns_bufs = owns_bufs,
+            .in_entry = in_entry,
+            .q_entry = q_entry,
+            .idx_entry = idx_entry,
+            .edges_entry = edges_entry,
+            .costs_entry = costs_entry,
+            .q_ptr = q_f32.ptr,
+            .idx_ptr = idx_u16.ptr,
+            .committed = committed,
+        };
     }
 
     fn waitEval(self: *Search, pool: ?*Pool, want_idx: bool, want_recon: bool) Error!void {
+        _ = want_idx;
+        _ = want_recon;
         const t0 = stages_mod.nowNs();
-        for (self.launches) |l| {
-            if (want_recon) try mlx.check(mlx.mlx_array_eval(l.q));
-            if (want_idx) if (l.idx) |idx| try mlx.check(mlx.mlx_array_eval(idx));
+        if (self.committed) |c| {
+            self.committed = null;
+            try c.wait();
         }
         stages_mod.waitedSince(t0);
         // The pool may still run work started before the wait; unpacking needs it.
@@ -1349,29 +1340,31 @@ pub const Search = struct {
         }
         try self.waitEval(pool, packed_out != null, recon != null);
         if (packed_out == null and recon == null) return;
-        for (self.launches) |l| {
-            var unpack = Unpack{
-                .rate = self.rate,
-                .ks = &ks,
-                .perm = &perm,
-                .states = if (packed_out != null) mlx.mlx_array_data_uint16(l.idx.?).? else undefined,
-                .values = if (recon != null) mlx.mlx_array_data_float32(l.q).? else undefined,
-                .packed_out = if (packed_out) |p| p[l.start * self.rate.n ..][0 .. l.count * self.rate.n] else null,
-                .pair = self.pair,
-                .recon = if (recon) |r| r[l.start * tile_len ..][0 .. l.count * tile_len] else null,
-            };
-            runChunks(pool, l.count, &unpack, Unpack.run);
-        }
+        var unpack = Unpack{
+            .rate = self.rate,
+            .ks = &ks,
+            .perm = &perm,
+            .states = self.idx_ptr,
+            .values = self.q_ptr,
+            .packed_out = packed_out,
+            .pair = self.pair,
+            .recon = recon,
+        };
+        runChunks(pool, self.n_tiles, &unpack, Unpack.run);
     }
 
     pub fn deinit(self: *Search) void {
-        for (self.launches) |l| {
-            _ = mlx.mlx_array_free(l.q);
-            if (l.idx) |idx| {
-                _ = mlx.mlx_array_free(idx);
-            }
+        if (self.committed) |c| {
+            self.committed = null;
+            c.wait() catch {};
         }
-        self.allocator.free(self.launches);
+        if (self.owns_bufs) {
+            self.ctx.releasePooled(self.costs_entry);
+            self.ctx.releasePooled(self.edges_entry);
+            self.ctx.releasePooled(self.idx_entry);
+            self.ctx.releasePooled(self.q_entry);
+            self.ctx.releasePooled(self.in_entry);
+        }
     }
 };
 
@@ -1462,7 +1455,6 @@ fn sampleTilesTc(allocator: std.mem.Allocator, inner: []const f32, rows: usize, 
 /// golden-section probe of all tensors is one search launch, and each tensor walks the probes it would alone.
 pub fn globalScaleBatch(
     allocator: std.mem.Allocator,
-    s: mlx.mlx_stream,
     pool: ?*Pool,
     rate: format.Rate,
     dec: format.Decode,
@@ -1492,15 +1484,19 @@ pub fn globalScaleBatch(
     while (made < count) : (made += 1) samples[made] = try sampleTilesTc(allocator, inners[made], rows, cols, &perm);
     const per = samples[0].len;
     const n_sample = per / tile_len;
-    const scaled = try allocator.alloc(f32, 2 * count * per);
-    defer allocator.free(scaled);
+    const ctx = try metal_ctx.default();
+    var ring: RingSlot = .{};
+    defer ring.deinit(ctx);
+    const tile_group = pairTileGroup(rate, dec);
+    const max_probe_tiles = ((2 * count * n_sample + tile_group - 1) / tile_group) * tile_group;
+    _ = try ring.in_tiles.ensure(ctx, max_probe_tiles * tile_len * @sizeOf(f32));
+    const scaled = ring.in_tiles.slice(f32, max_probe_tiles * tile_len)[0 .. 2 * count * per];
     const scores = try allocator.alloc(f64, 2 * count);
     defer allocator.free(scores);
 
     const Probe = struct {
         fn run(
             a: std.mem.Allocator,
-            st_: mlx.mlx_stream,
             pl: ?*Pool,
             r: format.Rate,
             d: format.Decode,
@@ -1511,6 +1507,7 @@ pub fn globalScaleBatch(
             sc: []f64,
             inv_p: *const [tile_len]usize,
             n_samp: usize,
+            slot: *RingSlot,
         ) Error!void {
             const cnt = sm.len;
             const n_probes = gs.len;
@@ -1529,17 +1526,13 @@ pub fn globalScaleBatch(
             };
             const scale_job = ScaleJob{ .sm = sm, .gs = gs, .scl = scl, .cnt = cnt, .n = n };
             runParallel(pl, n_probes, &scale_job, ScaleJob.work);
-            var search = try Search.submitRaw(a, st_, pl, r, d, scl[0 .. n_probes * n], false, true, true, pp, device_threads);
+            var search = try Search.submitRaw(a, pl, r, d, scl[0 .. n_probes * n], false, true, true, pp, device_threads, slot);
             defer search.deinit();
             try search.waitEval(pl, false, true);
-            const q_ptrs = try a.alloc([*]const f32, search.launches.len);
-            defer a.free(q_ptrs);
-            for (search.launches, q_ptrs) |l, *qp| qp.* = mlx.mlx_array_data_float32(l.q).?;
             const ScoreJob = struct {
                 sm: []const []f32,
                 gs: []const f32,
-                launches: []const Search.Pending,
-                q_ptrs: []const [*]const f32,
+                q_ptr: [*]const f32,
                 inv_p: *const [tile_len]usize,
                 sc: []f64,
                 cnt: usize,
@@ -1549,12 +1542,8 @@ pub fn globalScaleBatch(
                     const g = self.gs[p_idx];
                     const base_tile = p_idx * self.n_samp;
                     var sse: f64 = 0;
-                    var li: usize = 0;
-                    while (li + 1 < self.launches.len and self.launches[li].start + self.launches[li].count <= base_tile) : (li += 1) {}
                     for (0..self.n_samp) |ti| {
-                        const gti = base_tile + ti;
-                        while (self.launches[li].start + self.launches[li].count <= gti) : (li += 1) {}
-                        const qt = self.q_ptrs[li] + (gti - self.launches[li].start) * tile_len;
+                        const qt = self.q_ptr + (base_tile + ti) * tile_len;
                         const st_tile = sample[ti * tile_len ..][0..tile_len];
                         for (self.inv_p) |j| {
                             const dd = qt[j] / g - st_tile[j];
@@ -1567,8 +1556,7 @@ pub fn globalScaleBatch(
             const score_job = ScoreJob{
                 .sm = sm,
                 .gs = gs,
-                .launches = search.launches,
-                .q_ptrs = q_ptrs,
+                .q_ptr = search.q_ptr,
                 .inv_p = inv_p,
                 .sc = sc,
                 .cnt = cnt,
@@ -1602,7 +1590,7 @@ pub fn globalScaleBatch(
         probes[b] = st_.x1;
         probes[count + b] = st_.x2;
     }
-    try Probe.run(allocator, s, pool, rate, dec, pin_pass, samples, probes[0 .. 2 * count], scaled, scores[0 .. 2 * count], &inv_perm, n_sample);
+    try Probe.run(allocator, pool, rate, dec, pin_pass, samples, probes[0 .. 2 * count], scaled, scores[0 .. 2 * count], &inv_perm, n_sample, &ring);
     for (states, 0..) |*st_, b| {
         st_.f1 = scores[b];
         st_.f2 = scores[count + b];
@@ -1616,7 +1604,7 @@ pub fn globalScaleBatch(
             st_.a = a_n;
             st_.b = b_n;
         }
-        try Probe.run(allocator, s, pool, rate, dec, pin_pass, samples, probes[0..count], scaled[0 .. count * per], scores[0..count], &inv_perm, n_sample);
+        try Probe.run(allocator, pool, rate, dec, pin_pass, samples, probes[0..count], scaled[0 .. count * per], scores[0..count], &inv_perm, n_sample, &ring);
         for (states, scores[0..count], probes[0..count]) |*st_, fp, probe| {
             const left = st_.f1 < st_.f2;
             if (left) {
@@ -2181,7 +2169,6 @@ pub const Side = struct {
 /// The GPU half of `quantizeBatch`: the global scale and the LDLQ search of every prepared tensor.
 pub fn finishBatch(
     allocator: std.mem.Allocator,
-    s: mlx.mlx_stream,
     pool: ?*Pool,
     prepared: *Prepared,
     rate: format.Rate,
@@ -2204,7 +2191,7 @@ pub fn finishBatch(
             uniq_n += 1;
         };
         if (uniq_n == count) {
-            try gpu_factor.factorBatch(allocator, s, @ptrCast(prepared.damped), prepared.means, in, .{}, &prepared.factor_stats, prepared.l);
+            try gpu_factor.factorBatch(allocator, @ptrCast(prepared.damped), prepared.means, in, .{}, &prepared.factor_stats, prepared.l);
         } else {
             const u_idx = try allocator.alloc(usize, uniq_n);
             defer allocator.free(u_idx);
@@ -2224,7 +2211,7 @@ pub fn finishBatch(
                     ui += 1;
                 }
             }
-            try gpu_factor.factorBatch(allocator, s, u_damped, u_means, in, .{}, &prepared.factor_stats, u_l);
+            try gpu_factor.factorBatch(allocator, u_damped, u_means, in, .{}, &prepared.factor_stats, u_l);
             for (u_idx, u_l) |b, lf| prepared.l[b] = lf;
         }
         for (prepared.damped) |*d| {
@@ -2238,7 +2225,7 @@ pub fn finishBatch(
     for (inners, prepared.reg) |*o, r| o.* = r.inner;
     const gs = try allocator.alloc(f32, count);
     defer allocator.free(gs);
-    try globalScaleBatch(allocator, s, pool, rate, dec, pin_pass, inners, in, out, gs);
+    try globalScaleBatch(allocator, pool, rate, dec, pin_pass, inners, in, out, gs);
     const ScaleInner = struct {
         reg: []quantize.Regularized,
         gs: []const f32,
@@ -2259,7 +2246,7 @@ pub fn finishBatch(
     const ls = try allocator.alloc([]const f32, count);
     defer allocator.free(ls);
     for (ls, prepared.factor_owner) |*o, ow| o.* = prepared.l[ow];
-    try ldlqBatch(allocator, s, pool, rate, dec, pin_pass, inners, ls, in, out, packed_out, &lap, side, prepared.precision == .f32);
+    try ldlqBatch(allocator, pool, rate, dec, pin_pass, inners, ls, in, out, packed_out, &lap, side, prepared.precision == .f32);
 
     var done: usize = 0;
     errdefer for (results[0..done]) |r| {
@@ -2282,7 +2269,6 @@ pub fn finishBatch(
 /// on that tensor alone.
 pub fn quantizeBatch(
     allocator: std.mem.Allocator,
-    s: mlx.mlx_stream,
     jobs: []const TensorJob,
     in: usize,
     out: usize,
@@ -2299,14 +2285,16 @@ pub fn quantizeBatch(
     defer prepared.deinit();
     lap.mark(.prep);
     // Without a side job only the search's own errors can surface.
-    finishBatch(allocator, s, null, &prepared, rate, dec, encode.full_pin_pass, stages, results, null) catch |e| return @errorCast(e);
+    finishBatch(allocator, null, &prepared, rate, dec, encode.full_pin_pass, stages, results, null) catch |e| return @errorCast(e);
 }
 
 /// One lane's tensors through the LDLQ steps: host feedback before each step's search, commit after.
+/// `tiles` points directly into `ring.in_tiles` (unified memory) for zero-copy CPU->GPU handoff.
 const Lane = struct {
     states: []Ldlq,
     packed_out: []const []u16,
     tiles: []f32,
+    ring: *RingSlot,
     perm: *const [tile_len]usize,
     stride: usize,
     single_threaded_blas: bool = false,
@@ -2479,10 +2467,10 @@ extern "c" fn cblas_sgemm(
     ldc: c_int,
 ) void;
 
-/// Two lanes alternate so the GPU searches one lane's step while the host feeds the other.
+/// Two lanes alternate on a 2-slot unified-memory zero-copy ping-pong ring so the GPU searches
+/// one lane's step while CPU Accelerate `cblas_sgemm` feeds the other.
 fn ldlqBatch(
     allocator: std.mem.Allocator,
-    s: mlx.mlx_stream,
     pool: ?*Pool,
     rate: format.Rate,
     dec: format.Decode,
@@ -2506,15 +2494,20 @@ fn ldlqBatch(
     defer allocator.free(steps);
     const out_tiles = cols / 16;
     const stride = out_tiles * tile_len;
-    const tiles = try allocator.alloc(f32, count * stride);
-    defer allocator.free(tiles);
     var perm: [tile_len]usize = undefined;
     format.tensorCorePerm(&perm);
     var ks: [tile_len]u8 = undefined;
     for (&ks, 0..) |*k, i| k.* = @intCast(rate.freshBits(i));
     const pair_ks = pair_search.ksteps(rate);
 
-    const n_split = @max(1, @min(ldlq_lanes, count));
+    const ctx = try metal_ctx.default();
+    var rings: [ldlq_lanes]RingSlot = .{ .{}, .{} };
+    defer for (&rings) |*r| r.deinit(ctx);
+
+    // Splitting small tile batches (<= 2048 tiles) across two LDLQ lanes under-fills wide Apple GPUs
+    // (wave quantization costs ~10-20% per tile) for minimal CPU feedback overlap; keep them in one
+    // full-width launch and reserve dual-lane overlap for larger hidden dimensions (> 2048 tiles).
+    const n_split = if (count * out_tiles <= 2048) @as(usize, 1) else @max(1, @min(ldlq_lanes, count));
     var single_threaded_blas = false;
     if (gpu_feedback) {
         for (0..n_split) |li| {
@@ -2525,15 +2518,20 @@ fn ldlqBatch(
             }
         }
     }
+    const tile_group = pairTileGroup(rate, dec);
     var lanes_buf: [ldlq_lanes]Lane = undefined;
     var n_lanes: usize = 0;
     for (0..n_split) |li| {
         const range = [2]usize{ li * count / n_split, (li + 1) * count / n_split };
         if (range[0] == range[1]) continue;
+        const ln_tiles = (range[1] - range[0]) * out_tiles;
+        const padded_tiles = ((ln_tiles + tile_group - 1) / tile_group) * tile_group;
+        _ = try rings[n_lanes].in_tiles.ensure(ctx, padded_tiles * tile_len * @sizeOf(f32));
         lanes_buf[n_lanes] = .{
             .states = states[range[0]..range[1]],
             .packed_out = packed_out[range[0]..range[1]],
-            .tiles = tiles[range[0] * stride .. range[1] * stride],
+            .tiles = rings[n_lanes].in_tiles.slice(f32, padded_tiles * tile_len)[0 .. ln_tiles * tile_len],
+            .ring = &rings[n_lanes],
             .perm = &perm,
             .stride = stride,
             .single_threaded_blas = single_threaded_blas,
@@ -2541,6 +2539,7 @@ fn ldlqBatch(
         n_lanes += 1;
     }
     const lanes = lanes_buf[0..n_lanes];
+    // Wait for any in-flight GPU passes and worker threads BEFORE `rings` are released above.
     defer for (lanes) |*ln| if (ln.search) |*sr| sr.deinit();
     defer if (pool) |p| p.wait();
     var side_left = side != null;
@@ -2552,7 +2551,8 @@ fn ldlqBatch(
         } else {
             runParallel(pool, ln.states.len, ln, Lane.prepare);
         }
-        ln.search = try Search.submitRaw(allocator, s, pool, rate, dec, ln.tiles, true, true, true, pin_pass, device_threads);
+        ln.search = try Search.submitRaw(allocator, pool, rate, dec, ln.tiles, true, true, true, pin_pass, device_threads, ln.ring);
+        ln.tiles = ln.ring.in_tiles.slice(f32, ln.tiles.len);
     }
     lap.mark(.feedback);
     for (steps, 0..) |step, k| {
@@ -2561,24 +2561,22 @@ fn ldlqBatch(
             ln.search = null;
             defer sr.deinit();
             try sr.waitEval(pool, true, true);
-            for (sr.launches) |l| {
-                const unpack = LdlqUnpack{
-                    .rate = rate,
-                    .ks = &ks,
-                    .pair_ks = pair_ks,
-                    .perm = &perm,
-                    .states_in = mlx.mlx_array_data_uint16(l.idx.?).?,
-                    .values_in = mlx.mlx_array_data_float32(l.q).?,
-                    .start_tile = l.start,
-                    .out_tiles = out_tiles,
-                    .cols = cols,
-                    .step = step,
-                    .states = ln.states,
-                    .packed_out = ln.packed_out,
-                    .pair = sr.pair,
-                };
-                runChunks(pool, l.count, &unpack, LdlqUnpack.run);
-            }
+            const unpack = LdlqUnpack{
+                .rate = rate,
+                .ks = &ks,
+                .pair_ks = pair_ks,
+                .perm = &perm,
+                .states_in = sr.idx_ptr,
+                .values_in = sr.q_ptr,
+                .start_tile = 0,
+                .out_tiles = out_tiles,
+                .cols = cols,
+                .step = step,
+                .states = ln.states,
+                .packed_out = ln.packed_out,
+                .pair = sr.pair,
+            };
+            runChunks(pool, sr.n_tiles, &unpack, LdlqUnpack.run);
             lap.mark(.search);
             if (step.last_in_chunk) {
                 if (gpu_feedback) {
@@ -2594,7 +2592,8 @@ fn ldlqBatch(
                 } else {
                     runParallel(pool, ln.states.len, ln, Lane.prepare);
                 }
-                ln.search = try Search.submitRaw(allocator, s, pool, rate, dec, ln.tiles, true, true, true, pin_pass, device_threads);
+                ln.search = try Search.submitRaw(allocator, pool, rate, dec, ln.tiles, true, true, true, pin_pass, device_threads, ln.ring);
+        ln.tiles = ln.ring.in_tiles.slice(f32, ln.tiles.len);
             }
             if (gpu_feedback) {
                 if (step.last_in_chunk) {
@@ -2614,7 +2613,6 @@ fn ldlqBatch(
 
 pub fn quantizeTensor(
     allocator: std.mem.Allocator,
-    s: mlx.mlx_stream,
     w: []const f32,
     h: []const f32,
     in: usize,
@@ -2627,13 +2625,12 @@ pub fn quantizeTensor(
     stages: ?*stages_mod.Stages,
 ) Error!quantize.Quantized {
     var result: [1]quantize.Quantized = undefined;
-    try quantizeBatch(allocator, s, &.{.{ .w = w, .h = h, .sign_in = sign_in, .sign_out = sign_out }}, in, out, rate, dec, mode, stages, &result);
+    try quantizeBatch(allocator, &.{.{ .w = w, .h = h, .sign_in = sign_in, .sign_out = sign_out }}, in, out, rate, dec, mode, stages, &result);
     return result[0];
 }
 
 pub fn quantizeNamed(
     allocator: std.mem.Allocator,
-    s: mlx.mlx_stream,
     w: []const f32,
     h: []const f32,
     in: usize,
@@ -2651,27 +2648,25 @@ pub fn quantizeNamed(
     _ = try buildPlan(rate, dec, device_threads);
     const both = try quantize.signs(allocator, seed, name, in + out);
     defer allocator.free(both);
-    return quantizeTensor(allocator, s, w, h, in, out, both[0..in], both[in..], rate, dec, mode, stages);
+    return quantizeTensor(allocator, w, h, in, out, both[0..in], both[in..], rate, dec, mode, stages);
 }
 
 test "metal_search: invalid rate, window or slice length is refused by name" {
     const t = std.testing;
-    const s = mlx.gpuStream();
     var tile: [tile_len]f32 = @splat(0);
     var out: [32]u16 = undefined;
-    try t.expectError(error.RateUnsupported, encodeTiles(t.allocator, s, .{ .n = 22 }, .mcg, &tile, out[0..22], null, encode.full_pin_pass));
-    try t.expectError(error.RateUnsupported, encodeTiles(t.allocator, s, .{ .n = 33 }, .mcg, &tile, &out, null, encode.full_pin_pass));
-    try t.expectError(error.RateUnsupported, encodeTiles(t.allocator, s, .{ .n = 130 }, .mcg, &tile, &out, null, encode.full_pin_pass));
-    try t.expectError(error.WindowUnsupported, encodeTiles(t.allocator, s, .{ .n = 32 }, .{ .codebook = .mcg, .window = .w11 }, &tile, &out, null, encode.full_pin_pass));
-    try t.expectError(error.EmptyTensor, encodeTiles(t.allocator, s, .{ .n = 32 }, .mcg, tile[0..0], out[0..0], null, encode.full_pin_pass));
-    try t.expectError(error.ShapeMismatch, encodeTiles(t.allocator, s, .{ .n = 32 }, .mcg, tile[0..100], &out, null, encode.full_pin_pass));
-    try t.expectError(error.ShapeMismatch, encodeTiles(t.allocator, s, .{ .n = 32 }, .mcg, &tile, out[0..16], null, encode.full_pin_pass));
+    try t.expectError(error.RateUnsupported, encodeTiles(t.allocator, .{ .n = 22 }, .mcg, &tile, out[0..22], null, encode.full_pin_pass));
+    try t.expectError(error.RateUnsupported, encodeTiles(t.allocator, .{ .n = 33 }, .mcg, &tile, &out, null, encode.full_pin_pass));
+    try t.expectError(error.RateUnsupported, encodeTiles(t.allocator, .{ .n = 130 }, .mcg, &tile, &out, null, encode.full_pin_pass));
+    try t.expectError(error.WindowUnsupported, encodeTiles(t.allocator, .{ .n = 32 }, .{ .codebook = .mcg, .window = .w11 }, &tile, &out, null, encode.full_pin_pass));
+    try t.expectError(error.EmptyTensor, encodeTiles(t.allocator, .{ .n = 32 }, .mcg, tile[0..0], out[0..0], null, encode.full_pin_pass));
+    try t.expectError(error.ShapeMismatch, encodeTiles(t.allocator, .{ .n = 32 }, .mcg, tile[0..100], &out, null, encode.full_pin_pass));
+    try t.expectError(error.ShapeMismatch, encodeTiles(t.allocator, .{ .n = 32 }, .mcg, &tile, out[0..16], null, encode.full_pin_pass));
 }
 
 test "metal_search: every admitted rate and window matches the CPU search code for code" {
-    try mlx.requireGpu();
+    try metal_ctx.requireGpu();
     const t = std.testing;
-    const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(20261017);
     const r = prng.random();
     const n_tiles = 4;
@@ -2800,7 +2795,7 @@ test "metal_search: every admitted rate and window matches the CPU search code f
         defer t.allocator.free(gp);
         const gr = try t.allocator.alloc(f32, n_tiles * tile_len);
         defer t.allocator.free(gr);
-        try encodeTiles(t.allocator, s, rate, dec, &tiles, gp, gr, encode.full_pin_pass);
+        try encodeTiles(t.allocator, rate, dec, &tiles, gp, gr, encode.full_pin_pass);
         for (0..n_tiles) |ti| {
             @memcpy(got_packed[ci][ti][0..c.n], gp[ti * c.n ..][0..c.n]);
             @memcpy(&got_recon[ci][ti], gr[ti * tile_len ..][0..tile_len]);
@@ -2844,9 +2839,8 @@ test "metal_search: the 1024-thread single-cost plan needs 1024 threads and a lo
 }
 
 test "metal_search: a pipeline limit below the launch size searches the same codes at a smaller threadgroup" {
-    try mlx.requireGpu();
+    try metal_ctx.requireGpu();
     const t = std.testing;
-    const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(20261019);
     const r = prng.random();
     const n_tiles = 3;
@@ -2942,7 +2936,7 @@ test "metal_search: a pipeline limit below the launch size searches the same cod
         const gr = try t.allocator.alloc(f32, n_tiles * tile_len);
         defer t.allocator.free(gr);
         for (caps, 0..) |cap, k| {
-            var search = try Search.submitCapped(t.allocator, s, null, rate, dec, &tiles, true, c.pin_pass, cap);
+            var search = try Search.submitCapped(t.allocator, null, rate, dec, &tiles, true, c.pin_pass, cap);
             defer search.deinit();
             try search.collect(null, gp, gr);
             for (0..n_tiles) |ti| {
@@ -2964,13 +2958,11 @@ test "metal_search: a pipeline limit below the launch size searches the same cod
             }
         }
     }
-    try t.expect(!mlx.errorPending());
 }
 
 test "metal_search: full tensor LDLQ and global scale match the CPU quantizer code for code" {
-    try mlx.requireGpu();
+    try metal_ctx.requireGpu();
     const t = std.testing;
-    const s = mlx.gpuStream();
     var file = try st.parse(t.allocator, st.tensor);
     defer file.deinit(t.allocator);
     const fx_in = 256;
@@ -2998,7 +2990,7 @@ test "metal_search: full tensor LDLQ and global scale match the CPU quantizer co
         const h = try t.allocator.alloc(f32, c.rows * c.rows);
         defer t.allocator.free(h);
         for (0..c.rows) |i| @memcpy(h[i * c.rows ..][0..c.rows], h_full[i * fx_in ..][0..c.rows]);
-        var q = try quantizeTensor(t.allocator, s, w[0 .. c.rows * fx_out], h, c.rows, fx_out, sign_in, sign_out, .{ .n = c.n }, c.dec, c.mode, null);
+        var q = try quantizeTensor(t.allocator, w[0 .. c.rows * fx_out], h, c.rows, fx_out, sign_in, sign_out, .{ .n = c.n }, c.dec, c.mode, null);
         defer q.deinit(t.allocator);
 
         var key: [96]u8 = undefined;
@@ -3014,14 +3006,13 @@ test "metal_search: full tensor LDLQ and global scale match the CPU quantizer co
 }
 
 test "metal_search: a Flash-Next sized tensor quantizes near its source at K1.5 and K2.5" {
-    try mlx.requireGpu();
+    try metal_ctx.requireGpu();
     const t = std.testing;
     var fast_gpa: std.heap.DebugAllocator(.{ .safety = true, .thread_safe = true, .stack_trace_frames = 0 }) = .{};
     var fast_gpa_deinited = false;
     defer if (!fast_gpa_deinited) { _ = fast_gpa.deinit(); };
     const alloc = fast_gpa.allocator();
     {
-    const s = mlx.gpuStream();
     const in = 2560;
     const out = 640;
     const w = try alloc.alloc(f32, in * out);
@@ -3070,7 +3061,7 @@ test "metal_search: a Flash-Next sized tensor quantizes near its source at K1.5 
         for ([_]u32{ 24, 40 }, 0..) |n, idx| {
             if (idx > 0) @memcpy(prepared.reg[0].inner, orig_inner);
             var out_q: [1]quantize.Quantized = undefined;
-            try finishBatch(alloc, s, pool, &prepared, .{ .n = n }, dec, encode.full_pin_pass, null, &out_q, null);
+            try finishBatch(alloc, pool, &prepared, .{ .n = n }, dec, encode.full_pin_pass, null, &out_q, null);
             var q = out_q[0];
             defer q.deinit(alloc);
             try format.reconstructPublic(alloc, q.packed_out, q.suh, q.svh, in, out, .{ .n = n }, dec, decoded);
@@ -3089,9 +3080,8 @@ test "metal_search: a Flash-Next sized tensor quantizes near its source at K1.5 
 }
 
 test "metal_search: a batch of tensors quantizes to the same bytes as one tensor at a time" {
-    try mlx.requireGpu();
+    try metal_ctx.requireGpu();
     const t = std.testing;
-    const s = mlx.gpuStream();
     var file = try st.parse(t.allocator, st.tensor);
     defer file.deinit(t.allocator);
     const in = 256;
@@ -3122,10 +3112,10 @@ test "metal_search: a batch of tensors quantizes to the same bytes as one tensor
     const rate = format.Rate{ .n = 32 };
     const dec = format.Decode{ .codebook = .mcg, .window = .w12 };
     var got: [batch]quantize.Quantized = undefined;
-    try quantizeBatch(t.allocator, s, &jobs, in, out, rate, dec, .auto, null, &got);
+    try quantizeBatch(t.allocator, &jobs, in, out, rate, dec, .auto, null, &got);
     defer for (&got) |*q| q.deinit(t.allocator);
     for (jobs, got) |job, g| {
-        var want = try quantizeTensor(t.allocator, s, job.w, job.h, in, out, job.sign_in, job.sign_out, rate, dec, .auto, null);
+        var want = try quantizeTensor(t.allocator, job.w, job.h, in, out, job.sign_in, job.sign_out, rate, dec, .auto, null);
         defer want.deinit(t.allocator);
         try t.expectEqualSlices(u16, want.packed_out, g.packed_out);
         try t.expectEqualSlices(u16, want.suh, g.suh);
@@ -3438,9 +3428,8 @@ test "metal_search: parallel CPU reference helper matches quantize.quantizeNamed
 }
 
 test "metal_search: a tensor of several 128-row chunks quantizes to the CPU quantizer's bytes at MCG and GPU PAIR1 matches fixtures" {
-    try mlx.requireGpu();
+    try metal_ctx.requireGpu();
     const t = std.testing;
-    const s = mlx.gpuStream();
     const in = 512;
     const out = 128;
     var prng = std.Random.DefaultPrng.init(512);
@@ -3481,7 +3470,7 @@ test "metal_search: a tensor of several 128-row chunks quantizes to the CPU quan
         if (ref_thread) |th| th.join();
         if (ref_job.result) |*q| q.deinit(t.allocator);
     }
-    var got_mcg = try quantizeNamed(t.allocator, s, w, h, in, out, 5, "chunks", rate_mcg, dec_mcg, .auto, null);
+    var got_mcg = try quantizeNamed(t.allocator, w, h, in, out, 5, "chunks", rate_mcg, dec_mcg, .auto, null);
     defer got_mcg.deinit(t.allocator);
 
     const pair1: format.Decode = .{ .codebook = .pair1, .window = .w16, .table = @import("sushi_exl3").codebook_tables.indexOf("pair1-w16-v1") };
@@ -3505,7 +3494,7 @@ test "metal_search: a tensor of several 128-row chunks quantizes to the CPU quan
             const got_packed = try t.allocator.alloc(u16, n_tiles * n);
             defer t.allocator.free(got_packed);
             var got_recon: [n_tiles * tile_len]f32 = undefined;
-            try encodeTiles(t.allocator, s, rate, pair1, &row_tiles, got_packed, &got_recon, fx.pin * 2);
+            try encodeTiles(t.allocator, rate, pair1, &row_tiles, got_packed, &got_recon, fx.pin * 2);
             var want_packed: [64]u16 = undefined;
             for (0..n_tiles) |ti| {
                 var cws: [pair_search.pairs]u16 = undefined;
@@ -3554,9 +3543,8 @@ fn hessianError(allocator: std.mem.Allocator, w: []const f32, decoded: []const u
 }
 
 test "metal_search: a float32 GPU factor quantizes as well as the float64 factor" {
-    try mlx.requireGpu();
+    try metal_ctx.requireGpu();
     const t = std.testing;
-    const s = mlx.gpuStream();
     var file = try st.parse(t.allocator, st.tensor);
     defer file.deinit(t.allocator);
     const in = 256;
@@ -3576,12 +3564,12 @@ test "metal_search: a float32 GPU factor quantizes as well as the float64 factor
     const dec = format.Decode{ .codebook = .mcg, .window = .w12 };
 
     var want: [1]quantize.Quantized = undefined;
-    try quantizeBatch(t.allocator, s, &jobs, in, out, rate, dec, .auto, null, &want);
+    try quantizeBatch(t.allocator, &jobs, in, out, rate, dec, .auto, null, &want);
     defer want[0].deinit(t.allocator);
     var prepared = try prepareBatch(t.allocator, null, &jobs, in, out, .auto, .f32);
     defer prepared.deinit();
     var got: [1]quantize.Quantized = undefined;
-    try finishBatch(t.allocator, s, null, &prepared, rate, dec, encode.full_pin_pass, null, &got, null);
+    try finishBatch(t.allocator, null, &prepared, rate, dec, encode.full_pin_pass, null, &got, null);
     defer got[0].deinit(t.allocator);
     try t.expectEqual(@as(usize, 0), prepared.factor_stats.fallbacks);
 
@@ -3597,7 +3585,6 @@ test "metal_search: a float32 GPU factor quantizes as well as the float64 factor
 
 test "metal_search: a shortened pin pass picks the reference search's codes, code for code" {
     const t = std.testing;
-    const s = mlx.gpuStream();
     var fx = try encode.PinFixture.load(t.allocator);
     defer fx.deinit();
     const n_tiles = fx.tiles.len / tile_len;
@@ -3607,8 +3594,8 @@ test "metal_search: a shortened pin pass picks the reference search's codes, cod
         defer t.allocator.free(got);
         const exact = try t.allocator.alloc(u16, n_tiles * c.n);
         defer t.allocator.free(exact);
-        try encodeTiles(t.allocator, s, rate, c.dec, fx.tiles, got, null, c.pin_pass);
-        try encodeTiles(t.allocator, s, rate, c.dec, fx.tiles, exact, null, encode.full_pin_pass);
+        try encodeTiles(t.allocator, rate, c.dec, fx.tiles, got, null, c.pin_pass);
+        try encodeTiles(t.allocator, rate, c.dec, fx.tiles, exact, null, encode.full_pin_pass);
         for (0..n_tiles) |ti| {
             var want: [64]u16 = undefined;
             fx.packedTile(c, ti, want[0..c.n]);
@@ -3620,17 +3607,15 @@ test "metal_search: a shortened pin pass picks the reference search's codes, cod
 
 test "metal_search: a pin pass outside the admitted set is refused by name" {
     const t = std.testing;
-    const s = mlx.gpuStream();
     var tile: [tile_len]f32 = @splat(0);
     var out: [32]u16 = undefined;
     for ([_]u32{ 0, 8, 24, 144 }) |a| {
-        try t.expectError(error.PinPassUnsupported, encodeTiles(t.allocator, s, .{ .n = 32 }, .mcg, &tile, &out, null, a));
+        try t.expectError(error.PinPassUnsupported, encodeTiles(t.allocator, .{ .n = 32 }, .mcg, &tile, &out, null, a));
     }
 }
 
 test "metal_search: a shortened pin pass reaches the global scale and the LDLQ search" {
     const t = std.testing;
-    const s = mlx.gpuStream();
     var file = try st.parse(t.allocator, st.tensor);
     defer file.deinit(t.allocator);
     const in = 256;
@@ -3654,7 +3639,7 @@ test "metal_search: a shortened pin pass reaches the global scale and the LDLQ s
         var prepared = try prepareBatch(t.allocator, null, &jobs, in, out, .auto, .f64);
         defer prepared.deinit();
         var one: [1]quantize.Quantized = undefined;
-        try finishBatch(t.allocator, s, null, &prepared, rate, dec, a, null, &one, null);
+        try finishBatch(t.allocator, null, &prepared, rate, dec, a, null, &one, null);
         r.* = one[0];
     }
     defer for (&results) |*r| r.deinit(t.allocator);
@@ -3691,9 +3676,8 @@ test "metal_search: the blocked feedback update equals the row-at-a-time loop bi
 }
 
 test "metal_search: parallel argmin and backward decode match CPU oracle on tied and overflow tiles across all plan shapes" {
-    try mlx.requireGpu();
+    try metal_ctx.requireGpu();
     const t = std.testing;
-    const s = mlx.gpuStream();
     const n_tiles = 4;
     var tiles: [n_tiles * tile_len]f32 = undefined;
     // Tile 0: all zeros (dense ties); Tile 1: constant; Tile 2: extreme +/-1000 (every edge clamps to H_INF_F); Tile 3: alternating +/-500.
@@ -3719,7 +3703,7 @@ test "metal_search: parallel argmin and backward decode match CPU oracle on tied
         defer t.allocator.free(gp);
         const gr = try t.allocator.alloc(f32, n_tiles * tile_len);
         defer t.allocator.free(gr);
-        try encodeTiles(t.allocator, s, rate, c.dec, &tiles, gp, gr, encode.full_pin_pass);
+        try encodeTiles(t.allocator, rate, c.dec, &tiles, gp, gr, encode.full_pin_pass);
         var wp: [128]u16 = undefined;
         var wr: [tile_len]f32 = undefined;
         for (0..n_tiles) |ti| {
@@ -3778,9 +3762,8 @@ test "metal_search: 16-lane subRowVec, fmaRowVec, and addRowVec match scalar bit
 }
 
 test "metal_search: pair_plan_override keeps PAIR1 codes byte-identical and refuses invalid plans" {
-    try mlx.requireGpu();
+    try metal_ctx.requireGpu();
     const t = std.testing;
-    const s = mlx.gpuStream();
     defer pair_plan_override = null;
 
     const pair1: format.Decode = .{ .codebook = .pair1, .window = .w16, .table = @import("sushi_exl3").codebook_tables.indexOf("pair1-w16-v1") };
@@ -3799,7 +3782,7 @@ test "metal_search: pair_plan_override keeps PAIR1 codes byte-identical and refu
     var bad_out: [n_tiles * 64]u16 = undefined;
     for (bad_cases) |bc| {
         pair_plan_override = bc.plan;
-        try t.expectError(error.GeometryUnsupported, encodeTiles(t.allocator, s, .{ .n = bc.n }, pair1, &tiles, bad_out[0 .. n_tiles * bc.n], null, encode.default_pin_pass));
+        try t.expectError(error.GeometryUnsupported, encodeTiles(t.allocator, .{ .n = bc.n }, pair1, &tiles, bad_out[0 .. n_tiles * bc.n], null, encode.default_pin_pass));
     }
 
     // Valid alternative plans must produce byte-identical packed codes and reconstructions.
@@ -3817,9 +3800,9 @@ test "metal_search: pair_plan_override keeps PAIR1 codes byte-identical and refu
         var got_r: [n_tiles * tile_len]f32 = undefined;
 
         pair_plan_override = null;
-        try encodeTiles(t.allocator, s, rate, pair1, &tiles, want_p[0 .. n_tiles * c.n], &want_r, encode.default_pin_pass);
+        try encodeTiles(t.allocator, rate, pair1, &tiles, want_p[0 .. n_tiles * c.n], &want_r, encode.default_pin_pass);
         pair_plan_override = c.alt;
-        try encodeTiles(t.allocator, s, rate, pair1, &tiles, got_p[0 .. n_tiles * c.n], &got_r, encode.default_pin_pass);
+        try encodeTiles(t.allocator, rate, pair1, &tiles, got_p[0 .. n_tiles * c.n], &got_r, encode.default_pin_pass);
 
         try t.expectEqualSlices(u16, want_p[0 .. n_tiles * c.n], got_p[0 .. n_tiles * c.n]);
         try t.expectEqualSlices(u8, std.mem.sliceAsBytes(&want_r), std.mem.sliceAsBytes(&got_r));
@@ -3827,9 +3810,8 @@ test "metal_search: pair_plan_override keeps PAIR1 codes byte-identical and refu
 }
 
 test "metal_search: PAIR1 beam search emits valid tail-biting tiles and tracks exhaustive MSE" {
-    try mlx.requireGpu();
+    try metal_ctx.requireGpu();
     const t = std.testing;
-    const s = mlx.gpuStream();
     const n_tiles = 16;
     var tiles: [n_tiles * tile_len]f32 = undefined;
     var prng = std.Random.DefaultPrng.init(0xB3A0_1214);
@@ -3851,13 +3833,13 @@ test "metal_search: PAIR1 beam search emits valid tail-biting tiles and tracks e
 
         pair_beam_override = 0;
         defer pair_beam_override = null;
-        try encodeTiles(t.allocator, s, rate, dec, &tiles, ex_p, ex_r, encode.default_pin_pass);
+        try encodeTiles(t.allocator, rate, dec, &tiles, ex_p, ex_r, encode.default_pin_pass);
         var ex_mse: f64 = 0;
         for (tiles, ex_r) |a, b| ex_mse += @as(f64, a - b) * @as(f64, a - b);
 
         for ([_]u32{ 16, 32, 64, 128 }) |beam| {
             pair_beam_override = beam;
-            try encodeTiles(t.allocator, s, rate, dec, &tiles, gp, gr, encode.default_pin_pass);
+            try encodeTiles(t.allocator, rate, dec, &tiles, gp, gr, encode.default_pin_pass);
             // Verify Sushi's actual runtime PAIR1 decoder decodes `gp` back to `gr` bit-for-bit!
             var beam_mse: f64 = 0;
             for (0..n_tiles) |ti| {
@@ -3878,7 +3860,7 @@ test "metal_search: PAIR1 beam search emits valid tail-biting tiles and tracks e
         pair_beam_override = 0;
         pair_fp16_override = true;
         defer pair_fp16_override = null;
-        try encodeTiles(t.allocator, s, rate, dec, &tiles, gp, gr, encode.default_pin_pass);
+        try encodeTiles(t.allocator, rate, dec, &tiles, gp, gr, encode.default_pin_pass);
         var fp16_mse: f64 = 0;
         for (0..n_tiles) |ti| {
             var dec_bits: [tile_len]u16 = undefined;
@@ -4033,9 +4015,8 @@ test "metal_search: prepareBatch cleans up without double-free on non-SPD Hessia
 }
 
 test "metal_search: PAIR1 beam search handles cold rates n=32,34,38 and extreme outlier saturation bit-exact" {
-    try mlx.requireGpu();
+    try metal_ctx.requireGpu();
     const t = std.testing;
-    const s = mlx.gpuStream();
     const dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = @import("sushi_exl3").codebook_tables.indexOf("pair1-w16-v1") };
 
     // 1. Cold rates n=24..38 dispatch via warpBeamSource (beam 16, 32) and round-trip bit-exact.
@@ -4055,7 +4036,7 @@ test "metal_search: PAIR1 beam search handles cold rates n=32,34,38 and extreme 
                 try t.expect(pair_kernel.anyBeamEligible(n, beam));
                 pair_beam_override = beam;
                 defer pair_beam_override = null;
-                try encodeTiles(t.allocator, s, rate, dec, &tiles, gp, gr, encode.default_pin_pass);
+                try encodeTiles(t.allocator, rate, dec, &tiles, gp, gr, encode.default_pin_pass);
                 for (0..n_tiles) |ti| {
                     var dec_bits: [tile_len]u16 = undefined;
                     format.decodeTile(gp[ti * n ..][0..n], rate, dec, &dec_bits);
@@ -4096,7 +4077,7 @@ test "metal_search: PAIR1 beam search handles cold rates n=32,34,38 and extreme 
                 if (!pair_kernel.anyBeamEligible(n, beam)) continue;
                 pair_beam_override = beam;
                 defer pair_beam_override = null;
-                try encodeTiles(t.allocator, s, rate, dec, &tiles, gp, gr, encode.default_pin_pass);
+                try encodeTiles(t.allocator, rate, dec, &tiles, gp, gr, encode.default_pin_pass);
                 for (0..n_tiles) |ti| {
                     var dec_bits: [tile_len]u16 = undefined;
                     format.decodeTile(gp[ti * n ..][0..n], rate, dec, &dec_bits);
@@ -4110,9 +4091,8 @@ test "metal_search: PAIR1 beam search handles cold rates n=32,34,38 and extreme 
 }
 
 test "metal_search: PAIR1 beam high-concurrency stress (4096 tiles) is 100% bit-exact" {
-    try mlx.requireGpu();
+    try metal_ctx.requireGpu();
     const t = std.testing;
-    const s = mlx.gpuStream();
     const dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = @import("sushi_exl3").codebook_tables.indexOf("pair1-w16-v1") };
     const n_tiles: usize = 4096;
     const tiles = try t.allocator.alloc(f32, n_tiles * tile_len);
@@ -4127,7 +4107,7 @@ test "metal_search: PAIR1 beam high-concurrency stress (4096 tiles) is 100% bit-
     for ([_]u32{ 32, 64 }) |beam| {
         pair_beam_override = beam;
         defer pair_beam_override = null;
-        try encodeTiles(t.allocator, s, rate, dec, tiles, gp, gr, encode.default_pin_pass);
+        try encodeTiles(t.allocator, rate, dec, tiles, gp, gr, encode.default_pin_pass);
         for (0..n_tiles) |ti| {
             var dec_bits: [tile_len]u16 = undefined;
             format.decodeTile(gp[ti * rate.n ..][0..rate.n], rate, dec, &dec_bits);
@@ -4220,9 +4200,8 @@ test "metal_search: activePairBeam COLD=0 override and envEnabled parse 0/empty/
 }
 
 test "metal_search: PAIR1 fp16 inner loop scaled-tile (4x and 8x) MSE measurement" {
-    try mlx.requireGpu();
+    try metal_ctx.requireGpu();
     const t = std.testing;
-    const s = mlx.gpuStream();
     const dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = @import("sushi_exl3").codebook_tables.indexOf("pair1-w16-v1") };
     const n_tiles: usize = 16;
     var tiles: [n_tiles * tile_len]f32 = undefined;
@@ -4244,9 +4223,9 @@ test "metal_search: PAIR1 fp16 inner loop scaled-tile (4x and 8x) MSE measuremen
             defer pair_beam_override = null;
             pair_fp16_override = false;
             defer pair_fp16_override = null;
-            try encodeTiles(t.allocator, s, rate, dec, &tiles, ex_p, ex_r, encode.default_pin_pass);
+            try encodeTiles(t.allocator, rate, dec, &tiles, ex_p, ex_r, encode.default_pin_pass);
             pair_fp16_override = true;
-            try encodeTiles(t.allocator, s, rate, dec, &tiles, fp_p, fp_r, encode.default_pin_pass);
+            try encodeTiles(t.allocator, rate, dec, &tiles, fp_p, fp_r, encode.default_pin_pass);
 
             var ex_mse: f64 = 0;
             var fp_mse: f64 = 0;
@@ -4269,9 +4248,8 @@ test "metal_search: PAIR1 fp16 inner loop scaled-tile (4x and 8x) MSE measuremen
 }
 
 test "metal_search: factor_owner dedup shares Cholesky factors cleanly on exact suh match and SUSHI_ENCODER_SHARE_GATE_UP_SUH" {
-    try mlx.requireGpu();
+    try metal_ctx.requireGpu();
     const t = std.testing;
-    const s = mlx.gpuStream();
     const in: usize = 128;
     const out: usize = 128;
     var prng = std.Random.DefaultPrng.init(0x1054_DED0);
@@ -4312,7 +4290,7 @@ test "metal_search: factor_owner dedup shares Cholesky factors cleanly on exact 
         try t.expect(prep.damped[0].len == in * in);
         try t.expectEqual(@as(usize, 0), prep.damped[1].len);
         var res: [2]quantize.Quantized = undefined;
-        try finishBatch(t.allocator, s, null, &prep, rate, dec, encode.default_pin_pass, null, &res, null);
+        try finishBatch(t.allocator, null, &prep, rate, dec, encode.default_pin_pass, null, &res, null);
         defer for (&res) |*q| q.deinit(t.allocator);
         try t.expect(prep.l[0].len == in * in);
         try t.expectEqual(@as(usize, 0), prep.l[1].len);
@@ -4333,10 +4311,113 @@ test "metal_search: factor_owner dedup shares Cholesky factors cleanly on exact 
         try t.expectEqualSlices(f32, prep.reg[0].suh, prep.reg[1].suh);
         try t.expectEqual(@as(usize, 0), prep.damped[1].len);
         var res: [2]quantize.Quantized = undefined;
-        try finishBatch(t.allocator, s, null, &prep, rate, dec, encode.default_pin_pass, null, &res, null);
+        try finishBatch(t.allocator, null, &prep, rate, dec, encode.default_pin_pass, null, &res, null);
         defer for (&res) |*q| q.deinit(t.allocator);
         try t.expect(prep.l[0].len == in * in);
         try t.expectEqual(@as(usize, 0), prep.l[1].len);
         try t.expect(!std.mem.eql(u16, res[0].packed_out, res[1].packed_out));
+    }
+}
+
+test "metal_search: PAIR1 beam=16 group=8 RingSlot padding, aliased growth, and LDLQ batch parity" {
+    try metal_ctx.requireGpu();
+    const t = std.testing;
+    const rate = format.Rate{ .n = 32 };
+    const dec = format.Decode{ .codebook = .pair1, .window = .w16 };
+    try t.expectEqual(@as(usize, 8), pair_kernel.warpBeamTiles(16));
+
+    pair_beam_override = 16;
+    defer pair_beam_override = null;
+
+    var prng = std.Random.DefaultPrng.init(0xBE16_0008);
+    const rng = prng.random();
+    const ctx = try metal_ctx.default();
+
+    // 1. Direct aliased RingSlot growth when ring.in_tiles is initially sized for n_tiles (4 or 12,
+    //    not a multiple of group=8) while tiles aliases slot.in_tiles (pre_permuted=true).
+    var perm: [tile_len]usize = undefined;
+    format.tensorCorePerm(&perm);
+    for ([_]usize{ 4, 12 }) |n_tiles| {
+        const raw_tiles = try t.allocator.alloc(f32, n_tiles * tile_len);
+        defer t.allocator.free(raw_tiles);
+        for (raw_tiles) |*v| v.* = rng.floatNorm(f32) * 0.75;
+
+        const ref_packed = try t.allocator.alloc(u16, n_tiles * rate.n);
+        defer t.allocator.free(ref_packed);
+        const ref_recon = try t.allocator.alloc(f32, n_tiles * tile_len);
+        defer t.allocator.free(ref_recon);
+        try encodeTiles(t.allocator, rate, dec, raw_tiles, ref_packed, ref_recon, encode.default_pin_pass);
+
+        var ring: RingSlot = .{};
+        defer ring.deinit(ctx);
+        // Deliberately under-size ring.in_tiles to exact n_tiles (< total_rows = ceil(n_tiles/8)*8)
+        // so dispatchPrepared must reallocate while `aliased` points inside the old buffer.
+        const small_buf = try ring.in_tiles.ensure(ctx, n_tiles * tile_len * @sizeOf(f32));
+        const aliased: []f32 = @alignCast(std.mem.bytesAsSlice(f32, small_buf.bytes()[0 .. n_tiles * tile_len * @sizeOf(f32)]));
+        for (0..n_tiles) |ti| {
+            const src = raw_tiles[ti * tile_len ..][0..tile_len];
+            const dst = aliased[ti * tile_len ..][0..tile_len];
+            for (dst, perm) |*dv, p| dv.* = src[p];
+        }
+        var search = try Search.submitRaw(t.allocator, null, rate, dec, aliased, true, true, true, encode.default_pin_pass, device_threads, &ring);
+        defer search.deinit();
+        const got_packed = try t.allocator.alloc(u16, n_tiles * rate.n);
+        defer t.allocator.free(got_packed);
+        const got_recon = try t.allocator.alloc(f32, n_tiles * tile_len);
+        defer t.allocator.free(got_recon);
+        try search.collect(null, got_packed, got_recon);
+        try t.expectEqualSlices(u16, ref_packed, got_packed);
+        try t.expectEqualSlices(f32, ref_recon, got_recon);
+    }
+
+    // 2. End-to-end prepareBatch + finishBatch (globalScaleBatch + ldlqBatch) for 128x128:
+    //    (a) PAIR1 beam=16 (group=8) at n=32, and
+    //    (b) custom pair_plan_override with tiles=12 (group=12 > cols/16=8) at n=56.
+    {
+        const rows: usize = 128;
+        const cols: usize = 128;
+        const w = try t.allocator.alloc(f32, rows * cols);
+        defer t.allocator.free(w);
+        const h = try t.allocator.alloc(f32, rows * rows);
+        defer t.allocator.free(h);
+        const sign_in = try t.allocator.alloc(f32, rows);
+        defer t.allocator.free(sign_in);
+        const sign_out = try t.allocator.alloc(f32, cols);
+        defer t.allocator.free(sign_out);
+        for (w) |*v| v.* = rng.floatNorm(f32) * 0.25;
+        for (sign_in) |*v| v.* = if (rng.boolean()) 1.0 else -1.0;
+        for (sign_out) |*v| v.* = if (rng.boolean()) 1.0 else -1.0;
+        @memset(h, 0);
+        for (0..rows) |i| h[i * rows + i] = 1.0 + @as(f32, @floatFromInt(i % 7)) * 0.1;
+
+        const job = TensorJob{ .w = w, .h = h, .sign_in = sign_in, .sign_out = sign_out, .out_scales = null };
+
+        // (a) beam=16 (group=8)
+        {
+            var prep = try prepareBatch(t.allocator, null, &.{job}, rows, cols, .auto, .f32);
+            defer prep.deinit();
+            var res: [1]quantize.Quantized = undefined;
+            try finishBatch(t.allocator, null, &prep, rate, dec, encode.default_pin_pass, null, &res, null);
+            defer res[0].deinit(t.allocator);
+            try t.expectEqual((rows / 16) * (cols / 16) * rate.n, res[0].packed_out.len);
+            try t.expect(std.math.isFinite(res[0].g) and res[0].g > 0);
+        }
+
+        // (b) custom pair_plan_override with tiles=12 (group=12 > cols/16=8)
+        {
+            const rate56 = format.Rate{ .n = 56 };
+            const plan12 = pair_kernel.Plan{ .tiles = 12, .threads = 512, .table_rows = 256 };
+            try t.expect(pair_kernel.isValidPlan(rate56.n, plan12));
+            pair_beam_override = 0;
+            pair_plan_override = plan12;
+            defer pair_plan_override = null;
+            var prep = try prepareBatch(t.allocator, null, &.{job}, rows, cols, .auto, .f32);
+            defer prep.deinit();
+            var res: [1]quantize.Quantized = undefined;
+            try finishBatch(t.allocator, null, &prep, rate56, dec, encode.default_pin_pass, null, &res, null);
+            defer res[0].deinit(t.allocator);
+            try t.expectEqual((rows / 16) * (cols / 16) * rate56.n, res[0].packed_out.len);
+            try t.expect(std.math.isFinite(res[0].g) and res[0].g > 0);
+        }
     }
 }

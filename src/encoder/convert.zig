@@ -1,5 +1,5 @@
 const std = @import("std");
-const mlx = @import("mlx_host").mlx;
+const metal_ctx = @import("metal_ctx.zig");
 const api = @import("sushi_exl3");
 const format = api.format;
 const quantize = @import("quantize.zig");
@@ -49,7 +49,7 @@ pub const Policy = struct {
     async_writer: ?*AsyncWriter = null,
 };
 
-/// Two-lane background shard writer (lane 0 = expert shards `~2.4–3.3 GB`, lane 1 = trunk shards `~90 MB`)
+/// Two-lane background shard writer (lane 0 = expert shards `~2.4–3.3 GB`, lane 1 = trunk/generic shards)
 /// so atomic `.tmp` + rename + `fsync` writes overlap with GPU work without trunk submission ever stalling
 /// behind an in-flight expert shard `fsync`.
 pub const AsyncWriter = struct {
@@ -94,11 +94,11 @@ pub const AsyncWriter = struct {
                 prov_pairs: [][2][]const u8,
                 prov_owned: [][]u8,
             },
-            trunk: struct {
+            shard: struct {
                 builder: pack.ShardBuilder,
                 file: []u8,
-                k_text: []u8,
-                version: []u8,
+                meta_pairs: [][2][]const u8,
+                meta_owned: [][]u8,
             },
         };
 
@@ -115,11 +115,12 @@ pub const AsyncWriter = struct {
                     a.free(g.prov_owned);
                     a.free(g.prov_pairs);
                 },
-                .trunk => |*t| {
-                    t.builder.deinit();
-                    a.free(t.file);
-                    a.free(t.k_text);
-                    a.free(t.version);
+                .shard => |*s| {
+                    s.builder.deinit();
+                    a.free(s.file);
+                    for (s.meta_owned) |m| a.free(m);
+                    a.free(s.meta_owned);
+                    a.free(s.meta_pairs);
                 },
             }
             a.destroy(self);
@@ -140,14 +141,8 @@ pub const AsyncWriter = struct {
                         self.err = e;
                     };
                 },
-                .trunk => |*t| {
-                    t.builder.flush(self.io, self.dir, t.file, &.{
-                        .{ "format", "stq" },
-                        .{ "codebook", "spec1" },
-                        .{ "codebook_table", "spec1-w15" },
-                        .{ "k", t.k_text },
-                        .{ "encoder", t.version },
-                    }) catch |e| {
+                .shard => |*s| {
+                    s.builder.flush(self.io, self.dir, s.file, s.meta_pairs) catch |e| {
                         self.err = e;
                     };
                 },
@@ -224,33 +219,44 @@ pub const AsyncWriter = struct {
         self.lanes[0].active = job;
     }
 
-    /// Moves `builder.*` into the background writer (resetting `builder.*` to empty) on success.
-    pub fn submitTrunk(
+    /// Moves `builder.*` into the background writer with arbitrary safetensors metadata pairs
+    /// (resetting `builder.*` to empty) on success; on error caller retains ownership of `builder.*`.
+    pub fn submitShard(
         self: *AsyncWriter,
         builder: *pack.ShardBuilder,
         file_name: []const u8,
-        k_text: []const u8,
-        version: []const u8,
+        metadata: []const [2][]const u8,
     ) !void {
         try self.lanes[1].wait();
         const a = self.allocator;
         const file = try a.dupe(u8, file_name);
         errdefer a.free(file);
-        const kt = try a.dupe(u8, k_text);
-        errdefer a.free(kt);
-        const ver = try a.dupe(u8, version);
-        errdefer a.free(ver);
+        const meta_pairs = try a.alloc([2][]const u8, metadata.len);
+        errdefer a.free(meta_pairs);
+        const meta_owned = try a.alloc([]u8, metadata.len * 2);
+        errdefer a.free(meta_owned);
+        var owned_n: usize = 0;
+        errdefer for (meta_owned[0..owned_n]) |s| a.free(s);
+        for (metadata, 0..) |m, i| {
+            const k = try a.dupe(u8, m[0]);
+            meta_owned[owned_n] = k;
+            owned_n += 1;
+            const v = try a.dupe(u8, m[1]);
+            meta_owned[owned_n] = v;
+            owned_n += 1;
+            meta_pairs[i] = .{ k, v };
+        }
         const job = try a.create(Job);
         errdefer a.destroy(job);
         job.* = .{
             .allocator = a,
             .io = self.io,
             .dir = self.dir,
-            .payload = .{ .trunk = .{
+            .payload = .{ .shard = .{
                 .builder = builder.*,
                 .file = file,
-                .k_text = kt,
-                .version = ver,
+                .meta_pairs = meta_pairs,
+                .meta_owned = meta_owned,
             } },
         };
         self.lanes[1].thread = std.Thread.spawn(.{}, Job.run, .{job}) catch |e| {
@@ -259,6 +265,23 @@ pub const AsyncWriter = struct {
         };
         builder.* = pack.ShardBuilder.init(a);
         self.lanes[1].active = job;
+    }
+
+    /// Moves `builder.*` into the background writer (resetting `builder.*` to empty) on success.
+    pub fn submitTrunk(
+        self: *AsyncWriter,
+        builder: *pack.ShardBuilder,
+        file_name: []const u8,
+        k_text: []const u8,
+        version: []const u8,
+    ) !void {
+        return self.submitShard(builder, file_name, &.{
+            .{ "format", "stq" },
+            .{ "codebook", "spec1" },
+            .{ "codebook_table", "spec1-w15" },
+            .{ "k", k_text },
+            .{ "encoder", version },
+        });
     }
 };
 
@@ -819,7 +842,6 @@ const Ahead = struct {
 /// `metal_search.Side` calling `primeOne()`), then completed with zero Unit-0 cold-start wait in `finish()`.
 pub const LayerSession = struct {
     allocator: std.mem.Allocator,
-    s: mlx.mlx_stream,
     io: std.Io,
     dir: std.Io.Dir,
     layer: u32,
@@ -854,7 +876,6 @@ pub const LayerSession = struct {
 
     pub fn init(
         allocator: std.mem.Allocator,
-        s: mlx.mlx_stream,
         io: std.Io,
         dir: std.Io.Dir,
         src: *const source.SafetensorsSource,
@@ -868,7 +889,6 @@ pub const LayerSession = struct {
         const self = try allocator.create(LayerSession);
         self.* = .{
             .allocator = allocator,
-            .s = s,
             .io = io,
             .dir = dir,
             .layer = layer,
@@ -1036,7 +1056,7 @@ pub const LayerSession = struct {
             const d = self.ly.dims(unit.down);
             const n_t = cur.tensors();
             const side: ?metal_search.Side = if (ahead) |*ah| ah.side() else trailing_side;
-            try metal_search.finishBatch(a, self.s, feed_pool, &cur.prepared.?, unit.rate, self.policy.dec, self.policy.pin_pass, &self.stats.stages, self.results[0..n_t], side);
+            try metal_search.finishBatch(a, feed_pool, &cur.prepared.?, unit.rate, self.policy.dec, self.policy.pin_pass, &self.stats.stages, self.results[0..n_t], side);
             defer for (self.results[0..n_t]) |*q| q.deinit(a);
             if (ahead) |*ah| while (try Ahead.step(ah)) {};
             const factored = cur.prepared.?.factor_stats;
@@ -1102,7 +1122,6 @@ pub const LayerSession = struct {
 
 pub fn convertQwenLayer(
     allocator: std.mem.Allocator,
-    s: mlx.mlx_stream,
     io: std.Io,
     dir: std.Io.Dir,
     src: *const source.SafetensorsSource,
@@ -1112,7 +1131,7 @@ pub fn convertQwenLayer(
     policy: Policy,
     hessians: ?HessianSource,
 ) !LayerStats {
-    const sess = try LayerSession.init(allocator, s, io, dir, src, layer, mtp, geom, policy, hessians);
+    const sess = try LayerSession.init(allocator, io, dir, src, layer, mtp, geom, policy, hessians);
     defer sess.deinit();
     return sess.finish(null);
 }
@@ -1196,7 +1215,7 @@ const FixedHessians = struct {
 };
 
 test "convert: a tiny layer converts to a shard that decodes near its source, and a starved expert falls back to identity" {
-    try mlx.requireGpu();
+    try metal_ctx.requireGpu();
     const t = std.testing;
     const io = t.io;
     var prng = std.Random.DefaultPrng.init(77);
@@ -1213,7 +1232,6 @@ test "convert: a tiny layer converts to a shard that decodes near its source, an
     var fixed = FixedHessians{ .rows = 500, .scale = 40 };
     const stats = try convertQwenLayer(
         t.allocator,
-        mlx.gpuStream(),
         io,
         out_dir.dir,
         &src,
@@ -1263,7 +1281,7 @@ test "convert: a tiny layer converts to a shard that decodes near its source, an
 }
 
 test "convert: the MTP head's layer reads mtp.* and writes the mtp shard with the policy's provenance" {
-    try mlx.requireGpu();
+    try metal_ctx.requireGpu();
     const t = std.testing;
     const io = t.io;
     var prng = std.Random.DefaultPrng.init(78);
@@ -1277,7 +1295,6 @@ test "convert: the MTP head's layer reads mtp.* and writes the mtp shard with th
     const prov = [_][2][]const u8{.{ "g_search", "on" }};
     const stats = try convertQwenLayer(
         t.allocator,
-        mlx.gpuStream(),
         io,
         out_dir.dir,
         &src,
@@ -1301,7 +1318,7 @@ test "convert: the MTP head's layer reads mtp.* and writes the mtp shard with th
 }
 
 test "convert: expert groups of any size write the same shard bytes" {
-    try mlx.requireGpu();
+    try metal_ctx.requireGpu();
     const t = std.testing;
     const io = t.io;
     var prng = std.Random.DefaultPrng.init(79);
@@ -1322,7 +1339,6 @@ test "convert: expert groups of any size write the same shard bytes" {
         var fixed = FixedHessians{ .rows = 500, .scale = 40 };
         _ = try convertQwenLayer(
             t.allocator,
-            mlx.gpuStream(),
             io,
             out_dir.dir,
             &src,
@@ -1361,7 +1377,7 @@ test "convert: a layer under the default policy is the pin-64 layer, and not the
         var out_dir = t.tmpDir(.{});
         defer out_dir.cleanup();
         var fixed = FixedHessians{ .rows = 500, .scale = 40 };
-        _ = try convertQwenLayer(t.allocator, mlx.gpuStream(), io, out_dir.dir, &src, 0, false, .{ .experts = tiny.experts, .hidden = tiny.hidden, .inter = tiny.inter }, policy, fixed.source());
+        _ = try convertQwenLayer(t.allocator, io, out_dir.dir, &src, 0, false, .{ .experts = tiny.experts, .hidden = tiny.hidden, .inter = tiny.inter }, policy, fixed.source());
         shards[made] = try out_dir.dir.readFileAlloc(io, "layer-0.safetensors", t.allocator, .limited(1 << 24));
         made += 1;
     }
@@ -1404,7 +1420,7 @@ test "convert: a rate-grouped layer writes each expert at its group's rates with
         var out_dir = t.tmpDir(.{});
         defer out_dir.cleanup();
         var fixed = FixedHessians{ .rows = 500, .scale = 40 };
-        _ = try convertQwenLayer(t.allocator, mlx.gpuStream(), io, out_dir.dir, &src, 0, false, geom, .{ .rate = rate, .dec = dec, .batch = 2 }, fixed.source());
+        _ = try convertQwenLayer(t.allocator, io, out_dir.dir, &src, 0, false, geom, .{ .rate = rate, .dec = dec, .batch = 2 }, fixed.source());
         uniform[made] = try readShard(t.allocator, io, out_dir.dir, "layer-0.safetensors");
         made += 1;
     }
@@ -1416,7 +1432,7 @@ test "convert: a rate-grouped layer writes each expert at its group's rates with
     var out_dir = t.tmpDir(.{});
     defer out_dir.cleanup();
     var fixed = FixedHessians{ .rows = 500, .scale = 40 };
-    _ = try convertQwenLayer(t.allocator, mlx.gpuStream(), io, out_dir.dir, &src, 0, false, geom, .{ .rate = wide, .dec = dec, .batch = 2, .classes = &classes }, fixed.source());
+    _ = try convertQwenLayer(t.allocator, io, out_dir.dir, &src, 0, false, geom, .{ .rate = wide, .dec = dec, .batch = 2, .classes = &classes }, fixed.source());
     var grouped = try readShard(t.allocator, io, out_dir.dir, "layer-0.safetensors");
     defer {
         grouped.file.deinit(t.allocator);
@@ -1469,7 +1485,7 @@ test "convert: an output Fisher moves each expert's error out of the channels it
         var out_dir = t.tmpDir(.{});
         defer out_dir.cleanup();
         var fixed = FixedHessians{ .rows = 500, .scale = 40 };
-        _ = try convertQwenLayer(t.allocator, mlx.gpuStream(), io, out_dir.dir, &src, 0, false, geom, .{ .rate = rate, .dec = dec, .fisher = f }, fixed.source());
+        _ = try convertQwenLayer(t.allocator, io, out_dir.dir, &src, 0, false, geom, .{ .rate = rate, .dec = dec, .fisher = f }, fixed.source());
         var shard_file = try readShard(t.allocator, io, out_dir.dir, "layer-0.safetensors");
         defer {
             shard_file.file.deinit(t.allocator);
@@ -1593,7 +1609,7 @@ test "convert: the compensated target is W when the BF16 path agrees, moves the 
         p.target = arm > 0;
         var plain = TargetFake{ .src = &src, .drift = 0 };
         const hs = if (arm == 0) plain.hessianSource() else fakes[arm - 1].hessianSource();
-        _ = try convertQwenLayer(t.allocator, mlx.gpuStream(), io, out_dir.dir, &src, 0, false, geom, p, hs);
+        _ = try convertQwenLayer(t.allocator, io, out_dir.dir, &src, 0, false, geom, p, hs);
         shards[made] = try readShard(t.allocator, io, out_dir.dir, "layer-0.safetensors");
         made += 1;
     }
@@ -1687,7 +1703,7 @@ test "convert: Ahead.step uses batch_gate_up/batch_down across all units, matche
         defer out_dir.cleanup();
         var hs = CountingHs{};
         const policy = Policy{ .rate = .{ .n = 32 }, .dec = .{ .codebook = .mcg, .window = .w12 }, .batch = bs, .min_rows = 64 };
-        _ = try convertQwenLayer(t.allocator, mlx.gpuStream(), io, out_dir.dir, &src, 0, false, geom, policy, hs.asSource());
+        _ = try convertQwenLayer(t.allocator, io, out_dir.dir, &src, 0, false, geom, policy, hs.asSource());
         try t.expectEqual(@as(usize, 0), hs.gu_single);
         try t.expectEqual(@as(usize, 0), hs.down_single);
         const expected_calls = (tiny.experts + bs - 1) / bs;
@@ -1705,7 +1721,7 @@ test "convert: Ahead.step uses batch_gate_up/batch_down across all units, matche
         defer out_dir.cleanup();
         var hs = CountingHs{ .rows_return = 0 };
         const policy = Policy{ .rate = .{ .n = 32 }, .dec = .{ .codebook = .mcg, .window = .w12 }, .batch = 2, .min_rows = 0 };
-        const st_zero = try convertQwenLayer(t.allocator, mlx.gpuStream(), io, out_dir.dir, &src, 0, false, geom, policy, hs.asSource());
+        const st_zero = try convertQwenLayer(t.allocator, io, out_dir.dir, &src, 0, false, geom, policy, hs.asSource());
         try t.expectEqual(@as(usize, tiny.experts), st_zero.gate_up_identity);
         try t.expectEqual(@as(usize, tiny.experts), st_zero.down_identity);
     }
@@ -1716,7 +1732,7 @@ test "convert: Ahead.step uses batch_gate_up/batch_down across all units, matche
         defer out_dir.cleanup();
         var hs = CountingHs{ .rows_return = 16 };
         const policy = Policy{ .rate = .{ .n = 32 }, .dec = .{ .codebook = .mcg, .window = .w12 }, .batch = 2, .min_rows = 64 };
-        const st_cap = try convertQwenLayer(t.allocator, mlx.gpuStream(), io, out_dir.dir, &src, 0, false, geom, policy, hs.asSource());
+        const st_cap = try convertQwenLayer(t.allocator, io, out_dir.dir, &src, 0, false, geom, policy, hs.asSource());
         try t.expectEqual(@as(usize, tiny.experts), st_cap.gate_up_identity);
         try t.expectEqual(@as(usize, tiny.experts), st_cap.down_identity);
     }
@@ -1824,10 +1840,9 @@ test "convert: LayerSession incremental primeOne matches direct prep and cleans 
     var fixed_a = FixedHessians{ .rows = 500, .scale = 40 };
     var fixed_b = FixedHessians{ .rows = 500, .scale = 40 };
 
-    // 1. Incremental primeOne() produces bit-exact Prepared batches vs priming all at once (pure CPU, no GPU).
-    const sess_a = try LayerSession.init(t.allocator, undefined, io, out_dir.dir, &src, 0, false, geom, policy, fixed_a.source());
+    const sess_a = try LayerSession.init(t.allocator, io, out_dir.dir, &src, 0, false, geom, policy, fixed_a.source());
     defer sess_a.deinit();
-    const sess_b = try LayerSession.init(t.allocator, undefined, io, out_dir.dir, &src, 0, false, geom, policy, fixed_b.source());
+    const sess_b = try LayerSession.init(t.allocator, io, out_dir.dir, &src, 0, false, geom, policy, fixed_b.source());
     defer sess_b.deinit();
 
     try t.expectEqual(@as(usize, 3), sess_a.prime_target);
@@ -1859,9 +1874,8 @@ test "convert: LayerSession incremental primeOne matches direct prep and cleans 
         for (pa.l, pb.l) |la, lb| try t.expectEqualSlices(f32, la, lb);
     }
 
-    // 2. Aborting mid-prime (deinit after 1 primeOne without joining) leaks zero bytes under testing.allocator.
     var fixed_c = FixedHessians{ .rows = 500, .scale = 40 };
-    const sess_c = try LayerSession.init(t.allocator, undefined, io, out_dir.dir, &src, 0, false, geom, policy, fixed_c.source());
+    const sess_c = try LayerSession.init(t.allocator, io, out_dir.dir, &src, 0, false, geom, policy, fixed_c.source());
     _ = try sess_c.primeOne();
     sess_c.deinit();
 }

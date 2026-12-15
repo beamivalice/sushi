@@ -293,6 +293,11 @@ pub fn healthFault() ?[]const u8 {
     return null;
 }
 
+/// True while any retired Metal 4 queue state is still awaiting completion before destruction.
+pub fn hasRetiredQueues() bool {
+    return has_retired.load(.acquire);
+}
+
 pub fn isMetal4Stalled() bool {
     if (!deviceInitialized()) return false;
     _ = std.c.pthread_mutex_lock(&shared_mu);
@@ -338,16 +343,20 @@ const Set = struct {
     /// Buffers were added to or taken from it since its last commit.
     dirty: bool = false,
 };
+var sets_mu: std.c.pthread_mutex_t = .{};
 var sets: [max_sets]Set = undefined;
 var n_sets: u8 = 0;
+var n_sets_atomic: std.atomic.Value(u8) = .init(0);
 /// MLX's share of the working set for one set (`MLX_RESIDENCY_SET_MAX_PCT`'s default) and its floor.
 const set_percent = 5;
 const set_floor: usize = 64 << 20;
 var set_cap: usize = set_floor;
-var any_dirty = false;
+var any_dirty: std.atomic.Value(bool) = .init(false);
 
 /// How many residency sets hold the engine's buffers, and the bytes in them.
 pub fn residentSets() struct { count: usize, bytes: usize } {
+    _ = std.c.pthread_mutex_lock(&sets_mu);
+    defer _ = std.c.pthread_mutex_unlock(&sets_mu);
     var bytes: usize = 0;
     for (sets[0..n_sets]) |set| bytes += set.bytes;
     return .{ .count = n_sets, .bytes = bytes };
@@ -355,6 +364,8 @@ pub fn residentSets() struct { count: usize, bytes: usize } {
 
 /// TEST-ONLY: the cap of a set for the buffers added from now on; returns the cap it replaces.
 pub fn setResidentCapForTest(bytes: usize) usize {
+    _ = std.c.pthread_mutex_lock(&sets_mu);
+    defer _ = std.c.pthread_mutex_unlock(&sets_mu);
     defer set_cap = bytes;
     return set_cap;
 }
@@ -367,16 +378,19 @@ pub fn commitResident() void {
 
 /// Whether a set holds a change the driver has not been told of.
 pub fn residentDirty() bool {
-    return any_dirty;
+    return any_dirty.load(.acquire);
 }
 
 fn commitSets() void {
-    if (!any_dirty) return;
-    any_dirty = false;
+    if (!any_dirty.load(.acquire)) return;
+    _ = std.c.pthread_mutex_lock(&sets_mu);
+    defer _ = std.c.pthread_mutex_unlock(&sets_mu);
+    if (!any_dirty.load(.monotonic)) return;
     for (sets[0..n_sets]) |*set| if (set.dirty) {
         set.dirty = false;
         send(void, set.raw, "commit", .{});
     };
+    any_dirty.store(false, .release);
 }
 
 var touch_scratch: ?Buffer = null;
@@ -387,7 +401,7 @@ pub fn touchesCount() u64 {
     return @atomicLoad(u64, &touches, .acquire);
 }
 
-fn addSet(dev: *const Device, kind: Kind) ?u8 {
+fn addSetLocked(dev: *const Device, kind: Kind) ?u8 {
     if (n_sets == max_sets) return null;
     const pool = objc_autoreleasePoolPush();
     defer objc_autoreleasePoolPop(pool);
@@ -406,13 +420,20 @@ fn addSet(dev: *const Device, kind: Kind) ?u8 {
     }
     sets[n_sets] = .{ .raw = raw, .kind = kind };
     n_sets += 1;
+    n_sets_atomic.store(n_sets, .release);
     return n_sets - 1;
+}
+
+fn addSet(dev: *const Device, kind: Kind) ?u8 {
+    _ = std.c.pthread_mutex_lock(&sets_mu);
+    defer _ = std.c.pthread_mutex_unlock(&sets_mu);
+    return addSetLocked(dev, kind);
 }
 
 /// The first set of `kind` that `bytes` fit in; else an emptied set, which takes the kind, or a new one (a buffer over
 /// the cap has a set of its own); else, at the most sets a queue takes, the emptiest of the kind, or of all when the
 /// kind has none. As MLX's `choose_set_locked`, by kind.
-fn chooseSet(dev: *const Device, kind: Kind, bytes: usize) u8 {
+fn chooseSetLocked(dev: *const Device, kind: Kind, bytes: usize) u8 {
     var empty: u8 = no_set;
     var emptiest: u8 = no_set;
     var emptiest_any: u8 = 0;
@@ -428,7 +449,7 @@ fn chooseSet(dev: *const Device, kind: Kind, bytes: usize) u8 {
         sets[empty].kind = kind;
         return empty;
     }
-    if (addSet(dev, kind)) |made| return made;
+    if (addSetLocked(dev, kind)) |made| return made;
     return if (emptiest != no_set) emptiest else emptiest_any;
 }
 
@@ -1149,22 +1170,24 @@ const M4State = struct {
     /// Adds an internal Metal 4 parameter staging buffer to `sets[0]` (the permanent pool residency set,
     /// without altering `sets[0].bytes`) so `q4` never exceeds Apple's 32-residency-set queue limit.
     fn addInternalBuffer(self: *M4State, buf: id) void {
-        _ = std.c.pthread_mutex_lock(&self.res_mu);
-        defer _ = std.c.pthread_mutex_unlock(&self.res_mu);
+        _ = self;
+        _ = std.c.pthread_mutex_lock(&sets_mu);
+        defer _ = std.c.pthread_mutex_unlock(&sets_mu);
         if (n_sets > 0) {
             send(void, sets[0].raw, "addAllocation:", .{buf});
             sets[0].dirty = true;
-            any_dirty = true;
+            any_dirty.store(true, .release);
         }
     }
 
     fn removeInternalBuffer(self: *M4State, buf: id) void {
-        _ = std.c.pthread_mutex_lock(&self.res_mu);
-        defer _ = std.c.pthread_mutex_unlock(&self.res_mu);
+        _ = self;
+        _ = std.c.pthread_mutex_lock(&sets_mu);
+        defer _ = std.c.pthread_mutex_unlock(&sets_mu);
         if (n_sets > 0) {
             send(void, sets[0].raw, "removeAllocation:", .{buf});
             sets[0].dirty = true;
-            any_dirty = true;
+            any_dirty.store(true, .release);
         }
     }
 
@@ -1214,15 +1237,16 @@ const M4State = struct {
             if (self.free_slots) |s| {
                 self.free_slots = s.next_free;
                 s.next_free = null;
+                s.checked_out = true;
                 break :blk s;
             }
             const fresh = self.createSlot() catch @panic("metal: failed to allocate Metal 4 command slot");
+            fresh.checked_out = true;
             self.all_slots.append(std.heap.c_allocator, fresh) catch @panic("metal: out of memory tracking Metal 4 slots");
             break :blk fresh;
         };
         send(void, slot.allocator, "reset", .{});
         send(void, slot.cmd, "beginCommandBufferWithAllocator:", .{slot.allocator});
-        slot.checked_out = true;
         slot.param_used = 0;
         slot.wait_event_n = 0;
         slot.cur_pipe = null;
@@ -1259,8 +1283,10 @@ const M4State = struct {
     }
 
     fn recycleSlot(self: *M4State, slot: *M4Slot) void {
-        slot.checked_out = false;
         if (slot.timed_out and self.done_event.signaledValue() < slot.ev_val) {
+            _ = std.c.pthread_mutex_lock(&self.slot_mu);
+            defer _ = std.c.pthread_mutex_unlock(&self.slot_mu);
+            slot.checked_out = false;
             slot.next_free = self.quarantined;
             self.quarantined = slot;
             return;
@@ -1273,21 +1299,39 @@ const M4State = struct {
         slot.freeStaleBuffers();
         _ = std.c.pthread_mutex_lock(&self.slot_mu);
         defer _ = std.c.pthread_mutex_unlock(&self.slot_mu);
+        slot.checked_out = false;
         slot.next_free = self.free_slots;
         self.free_slots = slot;
     }
 
     fn reclaimSignaled(self: *M4State) void {
-        if (self.quarantined == null) return;
-        const done = self.done_event.signaledValue();
-        var link = &self.quarantined;
-        while (link.*) |slot| {
-            if (slot.ev_val <= done) {
-                link.* = slot.next_free;
-                slot.timed_out = false;
-                self.recycleSlot(slot);
-            } else link = &slot.next_free;
+        var ready_head: ?*M4Slot = null;
+        {
+            _ = std.c.pthread_mutex_lock(&self.slot_mu);
+            defer _ = std.c.pthread_mutex_unlock(&self.slot_mu);
+            if (self.quarantined == null) return;
+            const done = self.done_event.signaledValue();
+            var link = &self.quarantined;
+            while (link.*) |slot| {
+                if (slot.ev_val <= done) {
+                    link.* = slot.next_free;
+                    slot.timed_out = false;
+                    slot.next_free = ready_head;
+                    ready_head = slot;
+                } else link = &slot.next_free;
+            }
         }
+        while (ready_head) |slot| {
+            ready_head = slot.next_free;
+            slot.next_free = null;
+            self.recycleSlot(slot);
+        }
+    }
+
+    fn hasQuarantined(self: *M4State) bool {
+        _ = std.c.pthread_mutex_lock(&self.slot_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.slot_mu);
+        return self.quarantined != null;
     }
 
     // A late timing read or an open encoder may still own a slot even after
@@ -1298,6 +1342,8 @@ const M4State = struct {
         const done = self.done_event.signaledValue();
         if (self.touch_ev_val > done and
             self.fb_ring[self.touch_ev_val & fb_ring_mask].load(.acquire) >> 1 != self.touch_ev_val) return false;
+        _ = std.c.pthread_mutex_lock(&self.slot_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.slot_mu);
         for (self.all_slots.items) |slot| {
             if (slot.checked_out) return false;
             if (slot.ev_val <= done) continue;
@@ -1314,8 +1360,13 @@ const M4State = struct {
 
     // Retire with residency intact. Only destroy releases the queue and its sets.
     fn retireState(self: *M4State) void {
-        self.next_retired = retired_states;
-        retired_states = self;
+        {
+            _ = std.c.pthread_mutex_lock(&retired_mu);
+            defer _ = std.c.pthread_mutex_unlock(&retired_mu);
+            self.next_retired = retired_states;
+            retired_states = self;
+            has_retired.store(true, .release);
+        }
         reapRetired();
     }
 
@@ -1339,17 +1390,31 @@ const M4State = struct {
     }
 };
 
-// Only the inference thread mutates residency or destroys retired queues.
+// Synchronized retired Metal 4 states across primary and secondary queues.
 // Block disposal just drops its reference, even if the driver calls it much later.
+var retired_mu: std.c.pthread_mutex_t = .{};
+var has_retired: std.atomic.Value(bool) = .init(false);
 var retired_states: ?*M4State = null;
 
 fn reapRetired() void {
-    var link = &retired_states;
-    while (link.*) |state| {
-        if (state.canDestroy()) {
-            link.* = state.next_retired;
-            state.destroy();
-        } else link = &state.next_retired;
+    var ready: ?*M4State = null;
+    {
+        _ = std.c.pthread_mutex_lock(&retired_mu);
+        defer _ = std.c.pthread_mutex_unlock(&retired_mu);
+        var link = &retired_states;
+        while (link.*) |state| {
+            if (state.canDestroy()) {
+                link.* = state.next_retired;
+                state.next_retired = ready;
+                ready = state;
+            } else link = &state.next_retired;
+        }
+        has_retired.store(retired_states != null, .release);
+    }
+    while (ready) |state| {
+        const next = state.next_retired;
+        state.destroy();
+        ready = next;
     }
 }
 
@@ -1565,6 +1630,7 @@ pub const Device = struct {
             .{ "newResidencySetWithDescriptor:error:", "@@:@^@" },
             .{ "newBinaryArchiveWithDescriptor:error:", "@@:@^@" },
             .{ "newLibraryWithURL:error:", "@@:@^@" },
+            .{ "newLibraryWithSource:options:error:", "@@:@@^@" },
             .{ "newComputePipelineStateWithFunction:error:", "@@:@^@" },
             .{ "newComputePipelineStateWithDescriptor:options:reflection:error:", "@@:@Q^@^@" },
             .{ "newSharedEvent", "@@:" },
@@ -1581,6 +1647,7 @@ pub const Device = struct {
             "MTLBinaryArchiveDescriptor",
             "MTLComputePipelineDescriptor",
             "MTLFunctionConstantValues",
+            "MTLCompileOptions",
         };
         inline for (classes) |cls_name| {
             if (!verifyObjcMethod(objc_getClass(cls_name), sel("alloc"), "@@:", true)) {
@@ -1647,6 +1714,66 @@ pub const Device = struct {
             return error.MetalCompile;
         };
         return .{ .raw = raw };
+    }
+
+    /// Compiles Metal Shading Language source at runtime into a `Library`.
+    /// When `safe_math` is true, requests strict IEEE-754 `MTLMathModeSafe` (`0`) and
+    /// `MTLMathFloatingPointFunctionsPrecise` (`1`) on macOS 15+, falling back to
+    /// `fastMathEnabled = NO` on older SDKs.
+    pub fn compileSource(dev: *const Device, source: [:0]const u8, safe_math: bool) Error!Library {
+        const pool = objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
+        var ns_error: id = null;
+        const ns_src = send(id, objc_getClass("NSString"), "stringWithUTF8String:", .{source.ptr}) orelse {
+            noteError(null, "failed to create NSString for MSL source");
+            return error.MetalCompile;
+        };
+        const opts = send(id, send(id, objc_getClass("MTLCompileOptions"), "alloc", .{}), "init", .{}) orelse {
+            noteError(null, "failed to allocate MTLCompileOptions");
+            return error.MetalCompile;
+        };
+        defer send(void, opts, "release", .{});
+        if (verifyObjcMethod(opts, sel("setMathMode:"), "v@:q", false)) {
+            // MTLMathModeSafe = 0, MTLMathModeFast = 2
+            const mode: isize = if (safe_math) 0 else 2;
+            send(void, opts, "setMathMode:", .{mode});
+            if (safe_math and verifyObjcMethod(opts, sel("setMathFloatingPointFunctions:"), "v@:q", false)) {
+                // MTLMathFloatingPointFunctionsPrecise = 1
+                send(void, opts, "setMathFloatingPointFunctions:", .{@as(isize, 1)});
+            }
+        } else if (verifyObjcMethod(opts, sel("setFastMathEnabled:"), "v@:B", false)) {
+            send(void, opts, "setFastMathEnabled:", .{@as(u8, if (safe_math) 0 else 1)});
+        }
+        const raw = send(id, dev.raw, "newLibraryWithSource:options:error:", .{ ns_src, opts, &ns_error }) orelse {
+            noteError(ns_error, "Metal shader compilation failed");
+            return error.MetalCompile;
+        };
+        return .{ .raw = raw };
+    }
+
+    /// Creates an independent secondary command queue on `dev`, sharing the device's residency sets
+    /// so secondary compute work (e.g. encoder search/factor or concurrent Hessian Grams) can overlap
+    /// without serializing behind `dev`'s primary queue.
+    pub fn newQueue(dev: *const Device) Error!Queue {
+        const m4: ?*M4State = if (dev.m4 != null) probeMetal4(dev.raw) else null;
+        errdefer if (m4) |s| s.deinit();
+        const queue: id = if (m4 == null)
+            (send(id, dev.raw, "newCommandQueueWithMaxCommandBufferCount:", .{@as(usize, 256)}) orelse return error.MetalUnavailable)
+        else
+            null;
+        errdefer if (queue != null) send(void, queue, "release", .{});
+        const has_unretained = if (queue != null)
+            verifyObjcMethod(queue, sel("commandBufferWithUnretainedReferences"), "@@:", false)
+        else
+            false;
+        var q: Queue = .{
+            .raw_dev = dev.raw,
+            .queue = queue,
+            .has_unretained = has_unretained,
+            .m4 = m4,
+        };
+        q.syncSets();
+        return q;
     }
 
     /// The compute pipeline of `function`, a kernel `lib` holds.
@@ -1785,8 +1912,10 @@ pub const Device = struct {
     }
 
     fn attachSets(dev: *const Device) void {
+        _ = std.c.pthread_mutex_lock(&sets_mu);
         const queue = if (dev.m4) |state| state.queue else dev.queue;
         for (sets[0..n_sets]) |set| send(void, queue, "addResidencySet:", .{set.raw});
+        _ = std.c.pthread_mutex_unlock(&sets_mu);
         commitSets();
     }
 
@@ -1814,7 +1943,7 @@ pub const Device = struct {
         // the first timeout says nothing about subsequent submissions.
         if (old.done_event.signaledValue() >= old.lastSubmitted()) {
             old.reclaimSignaled();
-            if (old.quarantined == null and !old.feedbackHadError(stalled) and check(dev) and
+            if (!old.hasQuarantined() and !old.feedbackHadError(stalled) and check(dev) and
                 !old.feedbackHadError(stalled) and old.stalled_val.cmpxchgStrong(stalled, 0, .acq_rel, .acquire) == null)
                 return true;
         }
@@ -1842,9 +1971,11 @@ pub const Device = struct {
             if (candidate.queue == null) gpu_unhealthy.store(true, .release);
         }
         _ = std.c.pthread_mutex_lock(&shared_mu);
+        _ = std.c.pthread_mutex_lock(&sets_mu);
         dev.m4 = candidate.m4;
         dev.queue = candidate.queue;
         dev.has_unretained = candidate.has_unretained;
+        _ = std.c.pthread_mutex_unlock(&sets_mu);
         _ = std.c.pthread_mutex_unlock(&shared_mu);
         old.retireState();
         if (gpu_unhealthy.load(.acquire)) {
@@ -1878,7 +2009,7 @@ pub const Device = struct {
 
     fn submitTouch(dev: *const Device, wait: bool, timeout_ms: u64, probe: bool) bool {
         if (gpu_unhealthy.load(.acquire)) return false;
-        if (retired_states != null) reapRetired();
+        if (has_retired.load(.acquire)) reapRetired();
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
         if (touch_scratch == null) touch_scratch = dev.alloc(4) catch return false;
@@ -1957,18 +2088,20 @@ pub const Device = struct {
 
     fn keepResident(dev: *const Device, buffer: id, kind: Kind) u8 {
         const len = send(usize, buffer, "length", .{});
-        const at = chooseSet(dev, kind, len);
+        _ = std.c.pthread_mutex_lock(&sets_mu);
+        defer _ = std.c.pthread_mutex_unlock(&sets_mu);
+        const at = chooseSetLocked(dev, kind, len);
         send(void, sets[at].raw, "addAllocation:", .{buffer});
         sets[at].bytes += len;
         sets[at].dirty = true;
-        any_dirty = true;
+        any_dirty.store(true, .release);
         return at;
     }
 
     /// A command buffer with one compute encoder whose dispatches run in the order they are encoded.
     pub fn begin(dev: *const Device) Pass {
         const pool = objc_autoreleasePoolPush();
-        if (retired_states != null) reapRetired();
+        if (has_retired.load(.acquire)) reapRetired();
         if (dev.unavailable()) return .{ .pool = pool, .cmd = null, .encoder = null };
         if (dev.m4) |m4| {
             const slot = m4.acquireSlot();
@@ -1986,7 +2119,7 @@ pub const Device = struct {
     pub fn beginConcurrent(dev: *const Device, rec: *Recorder) Pass {
         const pool = objc_autoreleasePoolPush();
         rec.clear();
-        if (retired_states != null) reapRetired();
+        if (has_retired.load(.acquire)) reapRetired();
         if (dev.unavailable()) return .{ .pool = pool, .cmd = null, .encoder = null };
         if (dev.m4) |m4| {
             const slot = m4.acquireSlot();
@@ -1994,6 +2127,112 @@ pub const Device = struct {
         }
         const cmd = dev.newM3CommandBuffer();
         return .{ .pool = pool, .cmd = cmd, .encoder = null, .rec = rec };
+    }
+};
+
+/// An independent command queue on `Device`, sharing its residency sets so secondary compute
+/// workloads can submit and wait concurrently with the primary queue.
+pub const Queue = struct {
+    raw_dev: id,
+    queue: id = null,
+    has_unretained: bool = false,
+    m4: ?*M4State = null,
+    sets_attached: std.atomic.Value(u8) = .init(0),
+
+    fn syncSets(q: *Queue) void {
+        if (q.sets_attached.load(.acquire) >= n_sets_atomic.load(.acquire)) return;
+        _ = std.c.pthread_mutex_lock(&sets_mu);
+        defer _ = std.c.pthread_mutex_unlock(&sets_mu);
+        const target = if (q.m4) |m4| m4.queue else q.queue;
+        var attached = q.sets_attached.load(.monotonic);
+        while (attached < n_sets) : (attached += 1) {
+            send(void, target, "addResidencySet:", .{sets[attached].raw});
+        }
+        q.sets_attached.store(attached, .release);
+    }
+
+    pub fn metal4Active(q: *const Queue) bool {
+        return q.m4 != null;
+    }
+
+    pub fn isStalled(q: *const Queue) bool {
+        const m4 = q.m4 orelse return false;
+        return m4.stalled_val.load(.acquire) != 0;
+    }
+
+    /// Recovers a stalled Metal 4 secondary `Queue` (mirroring `Device.recoverAfterStall`).
+    /// Returns true if the queue is healthy or recovered, false if both Metal 4 and Metal 3 failed.
+    pub fn recoverAfterStall(q: *Queue) bool {
+        const old = q.m4 orelse return !gpu_unhealthy.load(.acquire);
+        const stalled = old.stalled_val.load(.acquire);
+        if (stalled == 0) return true;
+        if (old.done_event.signaledValue() >= old.lastSubmitted()) {
+            old.reclaimSignaled();
+            if (!old.hasQuarantined() and !old.feedbackHadError(stalled) and
+                old.stalled_val.cmpxchgStrong(stalled, 0, .acq_rel, .acquire) == null)
+                return true;
+        }
+        const pool = objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
+        const next_m4 = probeMetal4(q.raw_dev);
+        var next_q: id = null;
+        var next_unretained: bool = false;
+        if (next_m4 == null) {
+            next_q = send(id, q.raw_dev, "newCommandQueueWithMaxCommandBufferCount:", .{@as(usize, 256)});
+            if (next_q) |nq| {
+                next_unretained = verifyObjcMethod(nq, sel("commandBufferWithUnretainedReferences"), "@@:", false);
+            } else {
+                gpu_unhealthy.store(true, .release);
+                return false;
+            }
+        }
+        q.m4 = next_m4;
+        q.queue = next_q;
+        q.has_unretained = next_unretained;
+        q.sets_attached.store(0, .release);
+        q.syncSets();
+        old.retireState();
+        if (next_m4 != null) {
+            log.info("[metal] recovered secondary Metal 4 command queue after timeout/fault\n", .{});
+        } else {
+            log.warn("[metal] recovered secondary queue with Metal 3 after Metal 4 timeout/fault\n", .{});
+        }
+        return true;
+    }
+
+    /// A command buffer on this queue with one serial compute encoder.
+    pub fn begin(q: *Queue) Pass {
+        const pool = objc_autoreleasePoolPush();
+        if (has_retired.load(.acquire)) reapRetired();
+        if (gpu_unhealthy.load(.acquire)) return .{ .pool = pool, .cmd = null, .encoder = null };
+        q.syncSets();
+        if (q.m4) |m4| {
+            if (m4.stalled_val.load(.acquire) != 0) return .{ .pool = pool, .cmd = null, .encoder = null };
+            const slot = m4.acquireSlot();
+            slot.serial = true;
+            const enc = send(id, slot.cmd, "computeCommandEncoder", .{});
+            send(void, enc, "setArgumentTable:", .{slot.arg_table});
+            return .{ .pool = pool, .cmd = slot.cmd, .encoder = enc, .m4 = slot, .queue = q };
+        }
+        const cmd = if (q.has_unretained)
+            send(id, q.queue, "commandBufferWithUnretainedReferences", .{})
+        else
+            send(id, q.queue, "commandBuffer", .{});
+        return .{ .pool = pool, .cmd = cmd, .encoder = send(id, cmd, "computeCommandEncoder", .{}), .queue = q };
+    }
+
+    pub fn deinit(q: *Queue) void {
+        if (q.m4) |m4| {
+            const done = m4.lastSubmitted();
+            if (done > 0) _ = m4.waitEvent(done, null, m4_wait_timeout_ms);
+            m4.retireState();
+            q.m4 = null;
+        }
+        if (q.queue) |raw_q| {
+            send(void, raw_q, "release", .{});
+            q.queue = null;
+        }
+        q.sets_attached.store(0, .release);
     }
 };
 
@@ -2332,14 +2571,16 @@ pub const Buffer = struct {
         return send(usize, b.raw, "allocatedSize", .{});
     }
 
-    /// The owner's release: the buffer leaves its residency set. The inference thread only.
+    /// The owner's release: the buffer leaves its residency set.
     pub fn release(b: Buffer) void {
         if (b.set != no_set) {
+            _ = std.c.pthread_mutex_lock(&sets_mu);
             const set = &sets[b.set];
             send(void, set.raw, "removeAllocation:", .{b.raw});
             set.bytes -= send(usize, b.raw, "length", .{});
             set.dirty = true;
-            any_dirty = true;
+            any_dirty.store(true, .release);
+            _ = std.c.pthread_mutex_unlock(&sets_mu);
         }
         send(void, b.raw, "release", .{});
     }
@@ -2586,9 +2827,11 @@ pub const Pass = struct {
     rec: ?*Recorder = null,
     /// Set on a Metal 4 pass; null on Metal 3 or dry recording passes.
     m4: ?*M4Slot = null,
+    /// Set on passes created from a secondary `Queue`; null on primary `Device` passes.
+    queue: ?*Queue = null,
 
     pub fn pipeline(p: Pass, state: Pipeline) void {
-        bound_pipeline = state.raw;
+        if (p.queue == null) @atomicStore(id, &bound_pipeline, state.raw, .monotonic);
         if (p.rec) |r| {
             r.pipe = state.raw;
             r.pipe_pso_id = state.pso_id;
@@ -2820,6 +3063,7 @@ pub const Pass = struct {
 
     /// Hands the command buffer to the GPU, optionally signaling `sig` and/or requesting GPU timing feedback.
     pub fn commitSignalWithTiming(p: Pass, sig: ?EventPoint, want_timing: bool) Committed {
+        if (p.queue) |q| q.syncSets();
         if (p.m4) |slot| {
             if (p.encoder) |enc| send(void, enc, "endEncoding", .{});
             slot.attachExternalResidency();
@@ -2930,6 +3174,11 @@ pub const Committed = struct {
         defer objc_autoreleasePoolPop(pool);
         noteError(send(id, c.cmd, "error", .{}), "the command buffer failed");
         return true;
+    }
+
+    /// True when this Metal 4 command buffer timed out on `wait` / `waitDone` (the GPU may still be executing it).
+    pub fn timedOut(c: Committed) bool {
+        return if (c.m4) |slot| slot.timed_out else false;
     }
 
     /// Whether the command buffer has run, or failed.
@@ -4138,4 +4387,50 @@ test "Metal 4 idle and synchronous touches recover without hiding feedback error
     try t.expect(shared.m4 == recovered);
     try t.expectEqual(before + 2, touchesCount());
     try t.expect(healthFault() == null);
+}
+
+test "Device.compileSource compiles safe-math MSL and executes on secondary Queue" {
+    const t = std.testing;
+    const dev = device() catch return error.SkipZigTest;
+    const src: [:0]const u8 =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void add_const(
+        \\    device const float* inp [[buffer(0)]],
+        \\    device float* out [[buffer(1)]],
+        \\    constant float& bias [[buffer(2)]],
+        \\    uint gid [[thread_position_in_grid]]) {
+        \\    out[gid] = inp[gid] + bias;
+        \\}
+    ;
+    const lib = try dev.compileSource(src, true);
+    defer lib.release();
+    const pipe = try dev.pipelineOf(lib, "add_const");
+    defer pipe.release();
+    try t.expect(pipe.max_threads >= 64);
+
+    var q = try dev.newQueue();
+    defer q.deinit();
+
+    const n: usize = 64;
+    const in_buf = try dev.alloc(n * @sizeOf(f32));
+    defer in_buf.release();
+    const out_buf = try dev.alloc(n * @sizeOf(f32));
+    defer out_buf.release();
+    const in_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, in_buf.bytes()));
+    for (in_f32, 0..) |*v, i| v.* = @floatFromInt(i);
+
+    const bias: f32 = 3.5;
+    const pass = q.begin();
+    pass.pipeline(pipe);
+    pass.buffer(in_buf, 0, 0);
+    pass.buffer(out_buf, 0, 1);
+    pass.constant(bias, 2);
+    pass.dispatch(.{ .x = n }, .{ .x = n });
+    try pass.commit().wait();
+
+    const out_f32: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, out_buf.bytes()));
+    for (out_f32, 0..) |v, i| {
+        try t.expectEqual(@as(f32, @floatFromInt(i)) + bias, v);
+    }
 }

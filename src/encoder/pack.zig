@@ -659,19 +659,24 @@ pub fn buildConfig(
     if (parsed != .object) return error.UnknownSourceFormat;
     var root = parsed.object;
 
-    var quant = std.json.ObjectMap.empty;
-    try quant.put(a, "group_size", .{ .integer = trunk_group });
-    try quant.put(a, "bits", .{ .integer = trunk_bits });
-    try quant.put(a, "mode", .{ .string = "affine" });
-    for (overrides) |o| {
-        var entry = std.json.ObjectMap.empty;
-        try entry.put(a, "bits", .{ .integer = o.bits });
-        try entry.put(a, "group_size", .{ .integer = o.group });
-        try entry.put(a, "mode", .{ .string = "affine" });
-        try quant.put(a, try a.dupe(u8, o.base), .{ .object = entry });
+    if (trunk_bits > 0) {
+        var quant = std.json.ObjectMap.empty;
+        try quant.put(a, "group_size", .{ .integer = trunk_group });
+        try quant.put(a, "bits", .{ .integer = trunk_bits });
+        try quant.put(a, "mode", .{ .string = "affine" });
+        for (overrides) |o| {
+            var entry = std.json.ObjectMap.empty;
+            try entry.put(a, "bits", .{ .integer = o.bits });
+            try entry.put(a, "group_size", .{ .integer = o.group });
+            try entry.put(a, "mode", .{ .string = "affine" });
+            try quant.put(a, try a.dupe(u8, o.base), .{ .object = entry });
+        }
+        try root.put(a, "quantization", .{ .object = quant });
+        try root.put(a, "quantization_config", .{ .object = quant });
+    } else {
+        _ = root.orderedRemove("quantization");
+        _ = root.orderedRemove("quantization_config");
     }
-    try root.put(a, "quantization", .{ .object = quant });
-    try root.put(a, "quantization_config", .{ .object = quant });
 
     if (ngram) |n| if (!n.in_safetensors) {
         var table = std.json.ObjectMap.empty;

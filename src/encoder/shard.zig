@@ -2,7 +2,7 @@ const std = @import("std");
 const api = @import("sushi_exl3");
 const format = api.format;
 const st = @import("safetensors.zig");
-const mlx = @import("mlx_host").mlx;
+const metal_ctx = @import("metal_ctx.zig");
 const metal_search = @import("metal_search.zig");
 
 pub const trunk_prefix = "language_model.model";
@@ -463,8 +463,8 @@ test "shard: quantizeNamed written and loaded matches its reconstruction and sta
     };
     const dec = format.Decode{ .codebook = .mcg, .window = .w12 };
     const rate = format.Rate{ .n = 32 };
-    try mlx.requireGpu();
-    var q = try metal_search.quantizeNamed(t.allocator, mlx.gpuStream(), weight, hessian, in, out, 3, "language_model.model.layers.0.mlp.switch_mlp.gate_proj.e0", rate, dec, .never, null);
+    try metal_ctx.requireGpu();
+    var q = try metal_search.quantizeNamed(t.allocator, weight, hessian, in, out, 3, "language_model.model.layers.0.mlp.switch_mlp.gate_proj.e0", rate, dec, .never, null);
     defer q.deinit(t.allocator);
     const memory = try t.allocator.alloc(u16, in * out);
     defer t.allocator.free(memory);
