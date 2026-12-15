@@ -1,12 +1,11 @@
 const std = @import("std");
-const builtin = @import("builtin");
 const io_util = @import("mlx_host").io_util;
 const host = @import("mlx_host");
-const mlx = host.mlx;
 const kld = host.kld;
 const imatrix = host.imatrix;
 const calib = @import("calib.zig");
 const convert = @import("convert.zig");
+const cooler_ops = @import("cooler_ops.zig");
 const driver = @import("driver.zig");
 const hessians = @import("hessians.zig");
 const layer_stage = @import("layer_stage.zig");
@@ -30,197 +29,68 @@ const stage_bf16 = "stage-bf16";
 
 const max_rank = 4;
 
-extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-extern "c" fn unsetenv(name: [*:0]const u8) c_int;
-
-var mlx_tf32_for_test: ?bool = null;
-
-pub fn cacheTf32ForTest(v: ?bool) void {
-    mlx_tf32_for_test = v;
+fn addCoolerToGrams(grams: *trunk_mod.Grams, g: trunk_mod.Group, x: cooler_ops.Arr) !void {
+    var mat = try cooler_ops.toOwnedMatrix(grams.ctx, x);
+    defer mat.deinit();
+    try grams.addMatrix(g, mat.view());
 }
 
-/// Probes whether MLX executes F32 matmuls on NAX TF32 tiles (retained for Wave-3 MLX forwards).
-fn mlxTf32Active() !bool {
-    if (builtin.is_test) if (mlx_tf32_for_test) |v| return v;
-    if (mlx.noGpuBackend()) return false;
-    const n = 64;
-    const values: [n * n]f32 = @splat(1.0 + 1.0 / 4096.0);
-    const x = mlx.mlx_array_new_data(&values, &[_]c_int{ n, n }, 2, .float32);
-    defer _ = mlx.mlx_array_free(x);
-    const s = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(s);
-    var squared = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(squared);
-    try mlx.check(mlx.mlx_matmul(&squared, x, x, s));
-    try mlx.check(mlx.mlx_array_eval(squared));
-    const got = mlx.mlx_array_data_float32(squared) orelse return error.HessianBadShape;
-    return got[0] == n;
-}
-
-pub fn ensureTf32Env() !void {
-    if (std.c.getenv("MLX_ENABLE_TF32")) |v| {
-        if (!std.mem.eql(u8, std.mem.span(v), "0")) return error.EncoderNeedsTf32Off;
-    } else if (setenv("MLX_ENABLE_TF32", "0", 0) != 0) return error.EncoderEnvironmentFailed;
-}
-
-pub fn allowTf32() bool {
-    return hessians.allowTf32();
-}
-
-pub fn ensureTf32Off() !void {
-    try ensureTf32Env();
-    if (try mlxTf32Active()) return error.EncoderTf32AlreadyRead;
-}
-
-pub fn enforceTf32Off() !void {
-    if (!allowTf32()) try ensureTf32Off();
-}
-
-/// Bridge converting an MLX `[rows, cols]` activation array (BF16 or F32) to a pooled Metal matrix
-/// while Wave 3 migrates `capture.zig` onto Cooler.
-fn mlxArrayToOwnedMatrix(ctx: *metal_ctx.Ctx, s: mlx.mlx_stream, arr: mlx.mlx_array) !metal_ops.OwnedMatrix {
-    const shape = mlx.getShape(arr);
-    if (shape.len != 2) return error.HessianBadShape;
-    const rows: usize = @intCast(shape[0]);
-    const cols: usize = @intCast(shape[1]);
-    var flat = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(flat);
-    try mlx.check(mlx.mlx_contiguous(&flat, arr, false, s));
-    try mlx.check(mlx.mlx_array_eval(flat));
-    const dt: metal_ops.DType = switch (mlx.mlx_array_dtype(flat)) {
-        .float32 => .f32,
-        .bfloat16 => .bf16,
-        else => blk: {
-            var wide = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(wide);
-            try mlx.check(mlx.mlx_astype(&wide, flat, .float32, s));
-            try mlx.check(mlx.mlx_array_eval(wide));
-            _ = mlx.mlx_array_free(flat);
-            flat = wide;
-            break :blk .f32;
-        },
-    };
-    const need = rows * cols * dt.itemsize();
-    const raw = mlx.mlx_array_data_uint8(flat) orelse return error.HessianBadShape;
-    const entry = try ctx.acquirePooled(@max(need, 16));
-    if (need > 0) @memcpy(entry.buf.bytes()[0..need], raw[0..need]);
-    return .{ .ctx = ctx, .entry = entry, .rows = rows, .cols = cols, .dtype = dt };
-}
-
-fn addMlxToGrams(grams: *trunk_mod.Grams, s: mlx.mlx_stream, g: trunk_mod.Group, x: mlx.mlx_array) !void {
-    const shape = mlx.getShape(x);
-    const in: usize = @intCast(shape[shape.len - 1]);
-    const rows: usize = @divExact(mlx.mlx_array_size(x), in);
-    var flat = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(flat);
-    var shaped = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(shaped);
-    try mlx.check(mlx.mlx_reshape(&shaped, x, &[_]c_int{ @intCast(rows), @intCast(in) }, 2, s));
-    try mlx.check(mlx.mlx_contiguous(&flat, shaped, false, s));
-    try mlx.check(mlx.mlx_array_eval(flat));
-    const dt: metal_ops.DType = switch (mlx.mlx_array_dtype(flat)) {
-        .float32 => .f32,
-        .bfloat16 => .bf16,
-        else => blk: {
-            var wide = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(wide);
-            try mlx.check(mlx.mlx_astype(&wide, flat, .float32, s));
-            try mlx.check(mlx.mlx_array_eval(wide));
-            _ = mlx.mlx_array_free(flat);
-            flat = wide;
-            break :blk .f32;
-        },
-    };
-    const raw = mlx.mlx_array_data_uint8(flat) orelse return error.TrunkGramEmpty;
-    try grams.addBytes(g, raw[0 .. rows * in * dt.itemsize()], rows, in, dt);
-}
-
-/// Temporary Wave-2 MLX linear-tap bridge feeding lazy MLX forward activations into direct-Metal `trunk.Grams`.
-const MlxGramsTap = struct {
+/// Linear-tap bridge feeding Sushi Cooler forward activations into direct-Metal `trunk.Grams`.
+const CoolerGramsTap = struct {
     allocator: std.mem.Allocator,
     grams: *trunk_mod.Grams,
-    s: mlx.mlx_stream,
     pending: std.ArrayList(Pending) = .empty,
 
-    const Pending = struct { group: trunk_mod.Group, arr: mlx.mlx_array, rows: usize, cols: usize };
+    const Pending = struct { group: trunk_mod.Group, arr: cooler_ops.Arr };
 
-    fn init(allocator: std.mem.Allocator, grams: *trunk_mod.Grams, s: mlx.mlx_stream) MlxGramsTap {
-        return .{ .allocator = allocator, .grams = grams, .s = s };
+    fn init(allocator: std.mem.Allocator, grams: *trunk_mod.Grams) CoolerGramsTap {
+        return .{ .allocator = allocator, .grams = grams };
     }
 
-    fn deinit(self: *MlxGramsTap) void {
-        for (self.pending.items) |p| _ = mlx.mlx_array_free(p.arr);
+    fn deinit(self: *CoolerGramsTap) void {
+        for (self.pending.items) |p| cooler_ops.free(p.arr);
         self.pending.deinit(self.allocator);
     }
 
-    fn arm(self: *MlxGramsTap) void {
+    fn arm(self: *CoolerGramsTap) void {
         host.trunk.linear_tap = .{ .ctx = self, .record = record };
     }
 
-    fn disarm(_: *MlxGramsTap) void {
+    fn disarm(_: *CoolerGramsTap) void {
         host.trunk.linear_tap = null;
     }
 
-    fn record(ctx: *anyopaque, w: mlx.mlx_array, x: mlx.mlx_array) void {
-        const self: *MlxGramsTap = @ptrCast(@alignCast(ctx));
+    fn record(ctx: *anyopaque, w: cooler_ops.Arr, x: cooler_ops.Arr) void {
+        const self: *CoolerGramsTap = @ptrCast(@alignCast(ctx));
         const g = self.grams.groupFor(w.ctx) orelse return;
         if (!self.grams.want.contains(g) or self.grams.seen.contains(g)) return;
         self.grams.seen.insert(g);
-        const shape = mlx.getShape(x);
-        const cols: usize = @intCast(shape[shape.len - 1]);
-        const rows: usize = @divExact(mlx.mlx_array_size(x), cols);
-        var shaped = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(shaped);
-        var flat = mlx.mlx_array_new();
-        mlx.check(mlx.mlx_reshape(&shaped, x, &[_]c_int{ @intCast(rows), @intCast(cols) }, 2, self.s)) catch |e| {
+        const sh = cooler_ops.shape(x);
+        const cols: usize = @intCast(sh[sh.len - 1]);
+        const rows: usize = @divExact(cooler_ops.size(x), cols);
+        const shaped = cooler_ops.reshape(x, &.{ @intCast(rows), @intCast(cols) }) catch |e| {
             if (self.grams.failed == null) self.grams.failed = e;
             return;
         };
-        mlx.check(mlx.mlx_contiguous(&flat, shaped, false, self.s)) catch |e| {
-            _ = mlx.mlx_array_free(flat);
+        defer cooler_ops.free(shaped);
+        const flat = cooler_ops.contiguous(shaped) catch |e| {
             if (self.grams.failed == null) self.grams.failed = e;
             return;
         };
-        self.pending.append(self.allocator, .{ .group = g, .arr = flat, .rows = rows, .cols = cols }) catch |e| {
-            _ = mlx.mlx_array_free(flat);
+        self.pending.append(self.allocator, .{ .group = g, .arr = flat }) catch |e| {
+            cooler_ops.free(flat);
             if (self.grams.failed == null) self.grams.failed = e;
         };
     }
 
-    fn settle(self: *MlxGramsTap) !void {
+    fn settle(self: *CoolerGramsTap) !void {
         defer {
-            for (self.pending.items) |p| _ = mlx.mlx_array_free(p.arr);
+            for (self.pending.items) |p| cooler_ops.free(p.arr);
             self.pending.clearRetainingCapacity();
         }
         try self.grams.settle();
-        if (self.pending.items.len == 0) return;
-        const arrs = try self.allocator.alloc(mlx.mlx_array, self.pending.items.len);
-        defer self.allocator.free(arrs);
-        for (self.pending.items, 0..) |p, idx| arrs[idx] = p.arr;
-        const vec = mlx.mlx_vector_array_new_data(arrs.ptr, arrs.len);
-        defer _ = mlx.mlx_vector_array_free(vec);
-        try mlx.check(mlx.mlx_eval(vec));
         for (self.pending.items) |p| {
-            var cur = p.arr;
-            var owned_wide = false;
-            defer if (owned_wide) {
-                _ = mlx.mlx_array_free(cur);
-            };
-            const dt: metal_ops.DType = switch (mlx.mlx_array_dtype(cur)) {
-                .float32 => .f32,
-                .bfloat16 => .bf16,
-                else => blk: {
-                    var wide = mlx.mlx_array_new();
-                    errdefer _ = mlx.mlx_array_free(wide);
-                    try mlx.check(mlx.mlx_astype(&wide, cur, .float32, self.s));
-                    try mlx.check(mlx.mlx_array_eval(wide));
-                    cur = wide;
-                    owned_wide = true;
-                    break :blk .f32;
-                },
-            };
-            const raw = mlx.mlx_array_data_uint8(cur) orelse return error.TrunkGramEmpty;
-            try self.grams.addBytes(p.group, raw[0 .. p.rows * p.cols * dt.itemsize()], p.rows, p.cols, dt);
+            try addCoolerToGrams(self.grams, p.group, p.arr);
         }
     }
 };
@@ -232,13 +102,13 @@ pub const Hidden = struct {
     starts: []const usize,
     rank: usize,
     shape: [max_rank]c_int,
-    dtype: mlx.mlx_dtype,
+    dtype: cooler_ops.Dtype,
     itemsize: usize,
     token_bytes: usize,
     bytes: []u8,
     boundary: ?u32 = null,
 
-    pub fn init(allocator: std.mem.Allocator, starts: []const usize, extents: []const c_int, dtype: mlx.mlx_dtype, itemsize: usize) !Hidden {
+    pub fn init(allocator: std.mem.Allocator, starts: []const usize, extents: []const c_int, dtype: cooler_ops.Dtype, itemsize: usize) !Hidden {
         if (extents.len < 2 or extents.len > max_rank or itemsize == 0 or starts.len == 0) return error.HiddenShapeMismatch;
         var shape: [max_rank]c_int = @splat(1);
         var per: usize = itemsize;
@@ -267,29 +137,28 @@ pub const Hidden = struct {
         return self.bytes[self.starts[b.first] * self.token_bytes .. self.starts[b.first + b.count] * self.token_bytes];
     }
 
-    pub fn array(self: *const Hidden, i: usize) mlx.mlx_array {
+    pub fn array(self: *const Hidden, i: usize) cooler_ops.Arr {
         return self.batchArray(.{ .first = i, .count = 1, .len = self.starts[i + 1] - self.starts[i] });
     }
 
-    pub fn batchArray(self: *const Hidden, b: trunk_mod.Batch) mlx.mlx_array {
+    pub fn batchArray(self: *const Hidden, b: trunk_mod.Batch) cooler_ops.Arr {
         var shape = self.shape;
         shape[0] = @intCast(b.count);
         shape[1] = @intCast(b.len);
-        return mlx.mlx_array_new_data(self.batchBytes(b).ptr, &shape, @intCast(self.rank), self.dtype);
+        return cooler_ops.newData(self.batchBytes(b).ptr, shape[0..self.rank], self.dtype);
     }
 
-    pub fn store(self: *Hidden, s: mlx.mlx_stream, i: usize, arr: mlx.mlx_array) !void {
-        return self.storeBatch(s, .{ .first = i, .count = 1, .len = self.starts[i + 1] - self.starts[i] }, arr);
+    pub fn store(self: *Hidden, i: usize, arr: cooler_ops.Arr) !void {
+        return self.storeBatch(.{ .first = i, .count = 1, .len = self.starts[i + 1] - self.starts[i] }, arr);
     }
 
-    pub fn storeBatch(self: *Hidden, s: mlx.mlx_stream, b: trunk_mod.Batch, arr: mlx.mlx_array) !void {
-        var flat = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(flat);
-        try mlx.check(mlx.mlx_contiguous(&flat, arr, false, s));
-        try mlx.check(mlx.mlx_array_eval(flat));
+    pub fn storeBatch(self: *Hidden, b: trunk_mod.Batch, arr: cooler_ops.Arr) !void {
+        const flat = try cooler_ops.contiguous(arr);
+        defer cooler_ops.free(flat);
+        try cooler_ops.eval(flat);
         const dst = self.batchBytes(b);
-        if (mlx.mlx_array_size(flat) * mlx.mlx_array_itemsize(flat) != dst.len) return error.HiddenShapeMismatch;
-        const data = mlx.mlx_array_data_uint8(flat) orelse return error.HiddenUnreadable;
+        if (cooler_ops.size(flat) * cooler_ops.itemsize(flat) != dst.len) return error.HiddenShapeMismatch;
+        const data = cooler_ops.eng.data(u8, flat) orelse return error.HiddenUnreadable;
         @memcpy(dst, data[0..dst.len]);
     }
 };
@@ -334,11 +203,11 @@ fn watchTrunk(grams: *trunk_mod.Grams, xfm: *host.trunk.Trunk, ple: bool) !void 
     try grams.watchPtr(hc_mlp.up_w.ctx, .mlp_mix);
     switch (lw.attn) {
         .linear => |la| {
-            for ([_]mlx.mlx_array{ la.qkv_w, la.z_w, la.a_w, la.b_w }) |w| try grams.watchPtr(w.ctx, .attn_in);
+            for ([_]cooler_ops.Arr{ la.qkv_w, la.z_w, la.a_w, la.b_w }) |w| try grams.watchPtr(w.ctx, .attn_in);
             try grams.watchPtr(la.out_w.ctx, .attn_out);
         },
         .full => |fa| {
-            for ([_]mlx.mlx_array{ fa.q_w, fa.k_w, fa.v_w, fa.idx_qk_w }) |w| try grams.watchPtr(w.ctx, .attn_in);
+            for ([_]cooler_ops.Arr{ fa.q_w, fa.k_w, fa.v_w, fa.idx_qk_w }) |w| try grams.watchPtr(w.ctx, .attn_in);
             try grams.watchPtr(fa.o_w.ctx, .attn_out);
         },
     }
@@ -359,64 +228,47 @@ fn watchTrunk(grams: *trunk_mod.Grams, xfm: *host.trunk.Trunk, ple: bool) !void 
 
 /// The final mixer's inputs over one window's last boundary `x` ([..., hc * hidden] rows): the group-normalized
 /// streams, the low-rank mix input and the mixed row lm_head reads.
-fn headGrams(grams: *trunk_mod.Grams, s: mlx.mlx_stream, x: mlx.mlx_array, norm: mlx.mlx_array, down: mlx.mlx_array, up: mlx.mlx_array, hc: c_int, hidden: c_int, eps: f32) !void {
-    const rows: c_int = @intCast(@divExact(mlx.mlx_array_size(x), @as(usize, @intCast(hc * hidden))));
-    var x3 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(x3);
-    try mlx.check(mlx.mlx_reshape(&x3, x, &[_]c_int{ rows, hc, hidden }, 3, s));
-    var ones = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(ones);
-    try mlx.check(mlx.mlx_ones(&ones, &[_]c_int{hidden}, 1, .bfloat16, s));
-    var rn = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(rn);
-    try mlx.check(mlx.mlx_fast_rms_norm(&rn, x3, ones, eps, s));
-    var n3 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(n3);
-    try mlx.check(mlx.mlx_multiply(&n3, rn, norm, s));
-    var n = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(n);
-    try mlx.check(mlx.mlx_reshape(&n, n3, &[_]c_int{ rows, hc * hidden }, 2, s));
-    var dt = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(dt);
-    try mlx.check(mlx.mlx_transpose(&dt, down, s));
-    var d = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(d);
-    try mlx.check(mlx.mlx_matmul(&d, n, dt, s));
-    const inv = mlx.mlx_array_new_float(1.0 / @as(f32, @floatFromInt(hc)));
-    defer _ = mlx.mlx_array_free(inv);
-    var inv_bf = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(inv_bf);
-    try mlx.check(mlx.mlx_astype(&inv_bf, inv, .bfloat16, s));
-    var ds = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(ds);
-    try mlx.check(mlx.mlx_multiply(&ds, d, inv_bf, s));
-    var dsig = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(dsig);
-    try mlx.check(mlx.mlx_sigmoid(&dsig, ds, s));
-    var mix_in = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(mix_in);
-    try mlx.check(mlx.mlx_multiply(&mix_in, ds, dsig, s));
-    var ut = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(ut);
-    try mlx.check(mlx.mlx_transpose(&ut, up, s));
-    var u = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(u);
-    try mlx.check(mlx.mlx_matmul(&u, mix_in, ut, s));
-    var mix = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(mix);
-    try mlx.check(mlx.mlx_sigmoid(&mix, u, s));
-    var m3 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(m3);
-    try mlx.check(mlx.mlx_reshape(&m3, mix, &[_]c_int{ rows, hc, hidden }, 3, s));
-    var prod = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(prod);
-    try mlx.check(mlx.mlx_multiply(&prod, m3, n3, s));
-    var mixed = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(mixed);
-    try mlx.check(mlx.mlx_mean_axis(&mixed, prod, 1, false, s));
-    if (grams.want.contains(.final_n)) try addMlxToGrams(grams, s, .final_n, n);
-    if (grams.want.contains(.final_mix)) try addMlxToGrams(grams, s, .final_mix, mix_in);
-    try addMlxToGrams(grams, s, .head_in, mixed);
+fn headGrams(grams: *trunk_mod.Grams, x: cooler_ops.Arr, norm: cooler_ops.Arr, down: cooler_ops.Arr, up: cooler_ops.Arr, hc: c_int, hidden: c_int, eps: f32) !void {
+    const rows: c_int = @intCast(@divExact(cooler_ops.size(x), @as(usize, @intCast(hc * hidden))));
+    const x3 = try cooler_ops.reshape(x, &.{ rows, hc, hidden });
+    defer cooler_ops.free(x3);
+    const ones = try cooler_ops.ones(&.{hidden}, .bfloat16);
+    defer cooler_ops.free(ones);
+    const rn = try cooler_ops.rmsNorm(x3, ones, eps);
+    defer cooler_ops.free(rn);
+    const n3 = try cooler_ops.multiply(rn, norm);
+    defer cooler_ops.free(n3);
+    const n = try cooler_ops.reshape(n3, &.{ rows, hc * hidden });
+    defer cooler_ops.free(n);
+    const dt = try cooler_ops.transpose(down);
+    defer cooler_ops.free(dt);
+    const d = try cooler_ops.matmul(n, dt);
+    defer cooler_ops.free(d);
+    const inv = cooler_ops.newFloat(1.0 / @as(f32, @floatFromInt(hc)));
+    defer cooler_ops.free(inv);
+    const inv_bf = try cooler_ops.astype(inv, .bfloat16);
+    defer cooler_ops.free(inv_bf);
+    const ds = try cooler_ops.multiply(d, inv_bf);
+    defer cooler_ops.free(ds);
+    const dsig = try cooler_ops.sigmoid(ds);
+    defer cooler_ops.free(dsig);
+    const mix_in = try cooler_ops.multiply(ds, dsig);
+    defer cooler_ops.free(mix_in);
+    const ut = try cooler_ops.transpose(up);
+    defer cooler_ops.free(ut);
+    const u = try cooler_ops.matmul(mix_in, ut);
+    defer cooler_ops.free(u);
+    const mix = try cooler_ops.sigmoid(u);
+    defer cooler_ops.free(mix);
+    const m3 = try cooler_ops.reshape(mix, &.{ rows, hc, hidden });
+    defer cooler_ops.free(m3);
+    const prod = try cooler_ops.multiply(m3, n3);
+    defer cooler_ops.free(prod);
+    const mixed = try cooler_ops.meanAxis(prod, 1, false);
+    defer cooler_ops.free(mixed);
+    if (grams.want.contains(.final_n)) try addCoolerToGrams(grams, .final_n, n);
+    if (grams.want.contains(.final_mix)) try addCoolerToGrams(grams, .final_mix, mix_in);
+    try addCoolerToGrams(grams, .head_in, mixed);
 }
 
 fn hiddenName(buf: []u8, boundary: u32) ![]const u8 {
@@ -444,7 +296,6 @@ pub const Isolate = struct { inputs: []const []const u8, outputs: std.ArrayList(
 pub const Capture = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
-    s: mlx.mlx_stream,
     windows: *const calib.Windows,
     src: *const source.SafetensorsSource,
     scratch: std.Io.Dir = undefined,
@@ -485,8 +336,8 @@ pub const Capture = struct {
     /// Each re-rounded tensor's tr(E H E') / tr(W H W'), by served name, as the log reports it.
     trunk_errors: ?*std.ArrayList(TrunkError) = null,
 
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, s: mlx.mlx_stream, windows: *const calib.Windows, src: *const source.SafetensorsSource, ssd_budget_bytes: u64) Capture {
-        return .{ .allocator = allocator, .io = io, .s = s, .windows = windows, .src = src, .ssd_budget_bytes = ssd_budget_bytes };
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, windows: *const calib.Windows, src: *const source.SafetensorsSource, ssd_budget_bytes: u64) Capture {
+        return .{ .allocator = allocator, .io = io, .windows = windows, .src = src, .ssd_budget_bytes = ssd_budget_bytes };
     }
 
     pub fn deinit(self: *Capture) void {
@@ -522,7 +373,7 @@ pub const Capture = struct {
         }
         for ([_]*?imatrix.CapturedRows{ &self.rows, &self.rows_f, &self.rows_c }) |slot| {
             if (slot.*) |r| {
-                _ = mlx.mlx_array_free(r.x);
+                cooler_ops.free(r.x);
                 self.allocator.free(r.ids);
             }
             slot.* = null;
@@ -581,7 +432,7 @@ pub const Capture = struct {
         if (size < header_bytes.len or try file.readPositionalAll(self.io, header_bytes, 0) != header_bytes.len) return error.HiddenScratchCorrupt;
         if (header[0] < 2 or header[0] > max_rank) return error.HiddenScratchCorrupt;
         const rank: usize = @intCast(header[0]);
-        const dtype = std.enums.fromInt(mlx.mlx_dtype, header[max_rank + 1]) orelse return error.HiddenScratchCorrupt;
+        const dtype = std.enums.fromInt(cooler_ops.Dtype, header[max_rank + 1]) orelse return error.HiddenScratchCorrupt;
         if (header[max_rank + 2] <= 0) return error.HiddenScratchCorrupt;
         const itemsize: usize = @intCast(header[max_rank + 2]);
         const extents = header[1..][0..rank];
@@ -674,16 +525,15 @@ pub const Capture = struct {
         next: ?std.Io.File = null,
     };
 
-    fn writeNext(self: *Capture, st: Stored, b: trunk_mod.Batch, slot: mlx.mlx_array) !void {
-        if (mlx.mlx_array_dtype(slot) != .bfloat16) return error.BoundaryDtype;
+    fn writeNext(self: *Capture, st: Stored, b: trunk_mod.Batch, slot: cooler_ops.Arr) !void {
+        if (cooler_ops.dtype(slot) != .bfloat16) return error.BoundaryDtype;
         const row_bytes: usize = @intCast(st.hc * st.hidden * 2);
-        var flat = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(flat);
-        try mlx.check(mlx.mlx_contiguous(&flat, slot, false, self.s));
-        try mlx.check(mlx.mlx_array_eval(flat));
+        const flat = try cooler_ops.contiguous(slot);
+        defer cooler_ops.free(flat);
+        try cooler_ops.eval(flat);
         const len = b.count * b.len * row_bytes;
-        if (mlx.mlx_array_size(flat) * 2 != len) return error.BoundaryRowsMismatch;
-        const data = mlx.mlx_array_data_uint8(flat) orelse return error.HiddenUnreadable;
+        if (cooler_ops.size(flat) * 2 != len) return error.BoundaryRowsMismatch;
+        const data = cooler_ops.eng.data(u8, flat) orelse return error.HiddenUnreadable;
         try st.next.?.writePositionalAll(self.io, data[0..len], self.windows.starts[b.first] * row_bytes);
     }
 
@@ -744,16 +594,16 @@ pub const Capture = struct {
         try self.stepDone();
     }
 
-    fn storedWindow(self: *Capture, st: Stored, w: usize) !mlx.mlx_array {
+    fn storedWindow(self: *Capture, st: Stored, w: usize) !cooler_ops.Arr {
         return self.storedBatch(st, .{ .first = w, .count = 1, .len = self.windows.starts[w + 1] - self.windows.starts[w] });
     }
 
-    fn storedBatch(self: *Capture, st: Stored, b: trunk_mod.Batch) !mlx.mlx_array {
+    fn storedBatch(self: *Capture, st: Stored, b: trunk_mod.Batch) !cooler_ops.Arr {
         const row_bytes: usize = @intCast(st.hc * st.hidden * 2);
         const lo = self.windows.starts[b.first];
         const bytes = st.buf[0 .. b.count * b.len * row_bytes];
         if (try st.file.readPositionalAll(self.io, bytes, lo * row_bytes) != bytes.len) return error.BoundaryFileShort;
-        return mlx.mlx_array_new_data(bytes.ptr, &[_]c_int{ @intCast(b.count), @intCast(b.len), st.hc * st.hidden }, 3, .bfloat16);
+        return cooler_ops.newData(bytes.ptr, &.{ @intCast(b.count), @intCast(b.len), st.hc * st.hidden }, .bfloat16);
     }
 
     fn forwardWindows(self: *Capture, loaded: *kld.Loaded, layer: u32, out: ?*?Hidden) !void {
@@ -781,40 +631,42 @@ pub const Capture = struct {
     const Tap = struct { grams: ?*trunk_mod.Grams = null, only_tapped: bool = false, skip_tapped: bool = false };
 
     fn forwardFrom(self: *Capture, loaded: *kld.Loaded, layer: u32, out: ?*?Hidden, stored: ?Stored, tap: Tap) !void {
+        const es = cooler_ops.eng.enter(cooler_ops.stream());
+        defer es.end();
         const info = self.info.?;
         for (self.batches, 0..) |b, bi| {
             if (tap.skip_tapped and trunk_mod.strided(bi)) continue;
             const tapped = tap.grams != null and trunk_mod.strided(bi);
             if (tap.only_tapped and !tapped) continue;
-            var mlx_tap = if (tapped) MlxGramsTap.init(self.allocator, tap.grams.?, self.s) else null;
-            defer if (mlx_tap) |*mt| mt.deinit();
-            if (mlx_tap) |*mt| mt.arm();
-            defer if (mlx_tap) |*mt| mt.disarm();
+            var cooler_tap = if (tapped) CoolerGramsTap.init(self.allocator, tap.grams.?) else null;
+            defer if (cooler_tap) |*ct| ct.deinit();
+            if (cooler_tap) |*ct| ct.arm();
+            defer if (cooler_tap) |*ct| ct.disarm();
             try loaded.xfm.resetCache();
             loaded.xfm.bindOwnRows(calib.window_len);
             var ctx = loaded.xfm.defaultCtx();
             ctx.skip_lm_head = true;
-            const input = if (stored) |st| try self.storedBatch(st, b) else if (layer > 0) self.hidden.?.batchArray(b) else mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(input);
+            const input = if (stored) |st| try self.storedBatch(st, b) else if (layer > 0) self.hidden.?.batchArray(b) else cooler_ops.empty();
+            defer cooler_ops.free(input);
             host.model_handle.setLayerCapture(&ctx, if (layer > 0 or stored != null) input else null, layer != info.ple_layer);
-            var slot = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(slot);
+            var slot = cooler_ops.empty();
+            defer cooler_ops.free(slot);
             const ids = [_]u32{0};
             var cl = host.model_handle.CaptureLayers{ .ids = &ids, .out = (&slot)[0..1] };
             const next = if (stored) |st| st.next != null else false;
             if (out != null or next) ctx.capture_layers = &cl;
             const tokens = batchTokensOf(self.allocator, self.windows, b);
-            defer _ = mlx.mlx_array_free(tokens);
+            defer cooler_ops.free(tokens);
             const result = try loaded.xfm.forwardWith(&ctx, tokens);
-            defer _ = mlx.mlx_array_free(result);
-            try mlx.check(mlx.mlx_array_eval(result));
-            if (mlx_tap) |*mt| try mt.settle();
+            defer cooler_ops.free(result);
+            try cooler_ops.eval(result);
+            if (cooler_tap) |*ct| try ct.settle();
             if (next) try self.writeNext(stored.?, b, slot);
             if (out) |o| {
                 if (o.* == null) {
-                    o.* = try Hidden.init(self.allocator, self.windows.starts, mlx.getShape(slot), mlx.mlx_array_dtype(slot), mlx.mlx_array_itemsize(slot));
+                    o.* = try Hidden.init(self.allocator, self.windows.starts, cooler_ops.shape(slot), cooler_ops.dtype(slot), cooler_ops.itemsize(slot));
                 }
-                try o.*.?.storeBatch(self.s, b, slot);
+                try o.*.?.storeBatch(b, slot);
             }
         }
     }
@@ -829,21 +681,30 @@ pub const Capture = struct {
         defer self.allocator.free(dir);
         imatrix.rows_request = 0;
         defer imatrix.rows_request = null;
-        var loaded = try kld.loadModel(self.io, self.allocator, .{ .model_dir = dir, .ssd_budget_bytes = self.ssd_budget_bytes, .disable_cooler = true });
+        const cap_was = cooler_ops.eng.uncapped();
+        defer {
+            cooler_ops.eng.capped(cap_was);
+            cooler_ops.eng.trim();
+        }
+        var loaded = try kld.loadModel(self.io, self.allocator, .{ .model_dir = dir, .ssd_budget_bytes = self.ssd_budget_bytes, .force_cooler = true, .test_skip_warm = true });
         defer loaded.deinit();
         try self.forwardWindows(loaded, layer, null);
         const tap = loaded.xfm.imatrix orelse return error.CaptureTapNotArmed;
-        self.rows = try tap.takeRows();
+        {
+            const es = cooler_ops.eng.enter(cooler_ops.stream());
+            defer es.end();
+            self.rows = try tap.takeRows();
+        }
         const info = self.info.?;
         if (layer < info.perms.len) if (info.perms[layer]) |perm| try toSourceIds(self.rows.?.ids, perm);
-        if (self.rows_trace) |list| try list.append(self.allocator, try copyRows(self.allocator, self.s, self.rows.?));
+        if (self.rows_trace) |list| try list.append(self.allocator, try copyRows(self.allocator, self.rows.?));
         if (self.targetDir()) |bdir| {
             self.rows_f = try self.targetRows(loaded, dir, layer, bdir);
             try self.logDrift(layer);
         }
         const mctx = try metal_ctx.default();
-        self.rows_mat = try mlxArrayToOwnedMatrix(mctx, self.s, self.rows.?.x);
-        if (self.rows_f) |f| self.rows_f_mat = try mlxArrayToOwnedMatrix(mctx, self.s, f.x);
+        self.rows_mat = try cooler_ops.toOwnedMatrix(mctx, self.rows.?.x);
+        if (self.rows_f) |f| self.rows_f_mat = try cooler_ops.toOwnedMatrix(mctx, f.x);
         self.rows_h = try hessians.RowsHessians.init(self.allocator, self.src, layer, false, info.geom, self.rows_mat.?.view(), self.rows.?.ids, self.rows.?.topk);
         if (self.rows_f_mat) |fm| self.rows_h.?.xf = fm.view();
         return self.rows_h.?.hessianSource();
@@ -872,7 +733,12 @@ pub const Capture = struct {
             const t0 = stages_mod.nowNs();
             const dir = try self.stageFor(stage_a, layer, .placeholder);
             defer self.allocator.free(dir);
-            var loaded = try kld.loadModel(self.io, self.allocator, .{ .model_dir = dir, .ssd_budget_bytes = self.ssd_budget_bytes, .disable_cooler = true });
+            const cap_was = cooler_ops.eng.uncapped();
+            defer {
+                cooler_ops.eng.capped(cap_was);
+                cooler_ops.eng.trim();
+            }
+            var loaded = try kld.loadModel(self.io, self.allocator, .{ .model_dir = dir, .ssd_budget_bytes = self.ssd_budget_bytes, .force_cooler = true, .test_skip_warm = true });
             defer loaded.deinit();
             const tap = loaded.xfm.imatrix orelse return error.CaptureTapNotArmed;
             grams.reset();
@@ -887,8 +753,12 @@ pub const Capture = struct {
             switch (pass) {
                 .a => {
                     try self.forwardFrom(loaded, layer, null, null, .{ .grams = grams, .only_tapped = true });
-                    const strided = try tap.takeRows();
-                    _ = mlx.mlx_array_free(strided.x);
+                    const strided = blk: {
+                        const es = cooler_ops.eng.enter(cooler_ops.stream());
+                        defer es.end();
+                        break :blk try tap.takeRows();
+                    };
+                    cooler_ops.free(strided.x);
                     self.allocator.free(strided.ids);
                     try grams.expectRows(self.strided_rows);
                     t1 = stages_mod.nowNs();
@@ -905,11 +775,19 @@ pub const Capture = struct {
                     try self.forwardFrom(loaded, layer, null, null, .{ .skip_tapped = true });
                     const order = try stridedFirstOrder(self.allocator, self.batches.len);
                     defer self.allocator.free(order);
-                    self.rows = try tap.takeRowsInOrder(order);
+                    {
+                        const es = cooler_ops.eng.enter(cooler_ops.stream());
+                        defer es.end();
+                        self.rows = try tap.takeRowsInOrder(order);
+                    }
                 },
                 .c => {
                     try self.forwardFrom(loaded, layer, null, null, .{ .grams = grams });
-                    self.rows_c = try tap.takeRows();
+                    {
+                        const es = cooler_ops.eng.enter(cooler_ops.stream());
+                        defer es.end();
+                        self.rows_c = try tap.takeRows();
+                    }
                     try grams.expectRows(self.strided_rows);
                     t1 = stages_mod.nowNs();
                 },
@@ -925,12 +803,12 @@ pub const Capture = struct {
         try self.trunk.?.write(self.io, info.pack_dir, try trunk_mod.shardName(&name_buf, layer));
         self.reportTrunk(layer, &self.trunk.?);
 
-        if (self.rows_trace) |list| try list.append(self.allocator, try copyRows(self.allocator, self.s, self.rows.?));
+        if (self.rows_trace) |list| try list.append(self.allocator, try copyRows(self.allocator, self.rows.?));
         if (self.rows_f != null) try self.logDrift(layer);
         const mctx = try metal_ctx.default();
-        self.rows_mat = try mlxArrayToOwnedMatrix(mctx, self.s, self.rows.?.x);
-        self.rows_c_mat = try mlxArrayToOwnedMatrix(mctx, self.s, self.rows_c.?.x);
-        if (self.rows_f) |f| self.rows_f_mat = try mlxArrayToOwnedMatrix(mctx, self.s, f.x);
+        self.rows_mat = try cooler_ops.toOwnedMatrix(mctx, self.rows.?.x);
+        self.rows_c_mat = try cooler_ops.toOwnedMatrix(mctx, self.rows_c.?.x);
+        if (self.rows_f) |f| self.rows_f_mat = try cooler_ops.toOwnedMatrix(mctx, f.x);
         self.rows_h = try hessians.RowsHessians.init(self.allocator, self.src, layer, false, info.geom, self.rows_mat.?.view(), self.rows.?.ids, self.rows.?.topk);
         self.rows_hd = try hessians.RowsHessians.init(self.allocator, self.src, layer, false, info.geom, self.rows_c_mat.?.view(), self.rows_c.?.ids, self.rows_c.?.topk);
         if (self.rows_f_mat) |fm| {
@@ -959,7 +837,12 @@ pub const Capture = struct {
             const t0 = stages_mod.nowNs();
             const dir = try self.stageFor(stage_a, layer, .placeholder);
             defer self.allocator.free(dir);
-            var loaded = try kld.loadModel(self.io, self.allocator, .{ .model_dir = dir, .ssd_budget_bytes = self.ssd_budget_bytes, .disable_cooler = true });
+            const cap_was = cooler_ops.eng.uncapped();
+            defer {
+                cooler_ops.eng.capped(cap_was);
+                cooler_ops.eng.trim();
+            }
+            var loaded = try kld.loadModel(self.io, self.allocator, .{ .model_dir = dir, .ssd_budget_bytes = self.ssd_budget_bytes, .force_cooler = true, .test_skip_warm = true });
             defer loaded.deinit();
             grams.reset();
             grams.forget();
@@ -983,7 +866,12 @@ pub const Capture = struct {
         const shard_name = try std.fmt.bufPrint(&name_buf, "layer-{d}.safetensors", .{layer});
         const dir = try self.stageFor(stage_b, layer, .{ .shard = shard_name });
         defer self.allocator.free(dir);
-        var loaded = try kld.loadModel(self.io, self.allocator, .{ .model_dir = dir, .disable_cooler = true });
+        const cap_was = cooler_ops.eng.uncapped();
+        defer {
+            cooler_ops.eng.capped(cap_was);
+            cooler_ops.eng.trim();
+        }
+        var loaded = try kld.loadModel(self.io, self.allocator, .{ .model_dir = dir, .force_cooler = true, .test_skip_warm = true });
         defer loaded.deinit();
         if (layer > 0) {
             try self.loadBoundary(layer);
@@ -1036,6 +924,13 @@ pub const Capture = struct {
     /// The head groups `grams.want` names, summed over the strided windows of the last boundary through the source
     /// mixer (`t`'s first two tensors).
     fn headGramsOver(self: *Capture, t: *const trunk_mod.Trunk, grams: *trunk_mod.Grams) !void {
+        const cap_was = cooler_ops.eng.uncapped();
+        defer {
+            cooler_ops.eng.capped(cap_was);
+            cooler_ops.eng.trim();
+        }
+        const es = cooler_ops.eng.enter(cooler_ops.stream());
+        defer es.end();
         const info = self.info.?;
         const hc = try configInt(self.allocator, info.source_config, "hc_count");
         const eps = try configFloat(self.allocator, info.source_config, "rms_norm_eps");
@@ -1044,19 +939,19 @@ pub const Capture = struct {
         const norm_raw = try map.bytes(self.allocator, self.io, "language_model.model.hyper_connection_mixer.hc_norm.weight");
         defer self.allocator.free(norm_raw);
         const hidden: c_int = @intCast(info.geom.hidden);
-        const norm = mlx.mlx_array_new_data(norm_raw.ptr, &[_]c_int{ hc, hidden }, 2, .bfloat16);
-        defer _ = mlx.mlx_array_free(norm);
+        const norm = cooler_ops.newData(norm_raw.ptr, &.{ hc, hidden }, .bfloat16);
+        defer cooler_ops.free(norm);
         const down = &t.tensors.items[0];
         const up = &t.tensors.items[1];
-        const dw = mlx.mlx_array_new_data(down.source.ptr, &[_]c_int{ @intCast(down.out), @intCast(down.in) }, 2, .bfloat16);
-        defer _ = mlx.mlx_array_free(dw);
-        const uw = mlx.mlx_array_new_data(up.source.ptr, &[_]c_int{ @intCast(up.out), @intCast(up.in) }, 2, .bfloat16);
-        defer _ = mlx.mlx_array_free(uw);
+        const dw = cooler_ops.newData(down.source.ptr, &.{ @intCast(down.out), @intCast(down.in) }, .bfloat16);
+        defer cooler_ops.free(dw);
+        const uw = cooler_ops.newData(up.source.ptr, &.{ @intCast(up.out), @intCast(up.in) }, .bfloat16);
+        defer cooler_ops.free(uw);
         for (self.batches, 0..) |b, bi| {
             if (!trunk_mod.strided(bi)) continue;
             const x = self.hidden.?.batchArray(b);
-            defer _ = mlx.mlx_array_free(x);
-            try headGrams(grams, self.s, x, norm, dw, uw, hc, hidden, eps);
+            defer cooler_ops.free(x);
+            try headGrams(grams, x, norm, dw, uw, hc, hidden, eps);
             try grams.settle();
         }
         for ([_]trunk_mod.Group{ .final_n, .final_mix, .head_in }) |g| {
@@ -1093,15 +988,24 @@ pub const Capture = struct {
         const info = self.info.?;
         var result: imatrix.CapturedRows = undefined;
         if (layer == info.ple_layer) {
-            const bf16 = try kld.loadModel(self.io, self.allocator, .{ .model_dir = dir, .ssd_budget_bytes = self.ssd_budget_bytes, .ngram_bf16_dir = info.source_dir_abs, .disable_cooler = true });
+            const cap_was = cooler_ops.eng.uncapped();
+            defer {
+                cooler_ops.eng.capped(cap_was);
+                cooler_ops.eng.trim();
+            }
+            const bf16 = try kld.loadModel(self.io, self.allocator, .{ .model_dir = dir, .ssd_budget_bytes = self.ssd_budget_bytes, .ngram_bf16_dir = info.source_dir_abs, .force_cooler = true, .test_skip_warm = true });
             defer bf16.deinit();
             try self.forwardStoredBoundary(bf16, layer, bdir, null);
+            const es = cooler_ops.eng.enter(cooler_ops.stream());
+            defer es.end();
             result = try (bf16.xfm.imatrix orelse return error.CaptureTapNotArmed).takeRows();
         } else {
             try self.forwardStoredBoundary(loaded, layer, bdir, null);
+            const es = cooler_ops.eng.enter(cooler_ops.stream());
+            defer es.end();
             result = try (loaded.xfm.imatrix orelse return error.CaptureTapNotArmed).takeRows();
         }
-        if (self.rows_f_trace) |list| try list.append(self.allocator, try copyRows(self.allocator, self.s, result));
+        if (self.rows_f_trace) |list| try list.append(self.allocator, try copyRows(self.allocator, result));
         return result;
     }
 
@@ -1129,29 +1033,20 @@ pub const Capture = struct {
     /// How far the BF16 path's MLP inputs sit from the quantized path's, over all calibration rows: a sanity line
     /// (a misaligned boundary file reads as a drift near 1).
     fn logDrift(self: *Capture, layer: u32) !void {
+        const es = cooler_ops.eng.enter(cooler_ops.stream());
+        defer es.end();
         const q = self.rows.?.x;
         const f = self.rows_f.?.x;
-        if (mlx.mlx_array_size(q) != mlx.mlx_array_size(f)) return error.BoundaryRowsMismatch;
-        var d = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(d);
-        try mlx.check(mlx.mlx_subtract(&d, f, q, self.s));
-        var sq = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(sq);
-        try mlx.check(mlx.mlx_multiply(&sq, d, d, self.s));
-        var dn = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(dn);
-        try mlx.check(mlx.mlx_sum(&dn, sq, false, self.s));
-        var qq = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(qq);
-        try mlx.check(mlx.mlx_multiply(&qq, q, q, self.s));
-        var qn = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(qn);
-        try mlx.check(mlx.mlx_sum(&qn, qq, false, self.s));
-        try mlx.check(mlx.mlx_array_eval(dn));
-        try mlx.check(mlx.mlx_array_eval(qn));
-        const a = mlx.mlx_array_data_float32(dn) orelse return error.HiddenUnreadable;
-        const b = mlx.mlx_array_data_float32(qn) orelse return error.HiddenUnreadable;
-        host.log.info("[convert] layer {d}: BF16-path MLP inputs differ from the quantized path's by {d:.4} (relative)\n", .{ layer, @sqrt(a[0] / b[0]) });
+        if (cooler_ops.size(q) != cooler_ops.size(f)) return error.BoundaryRowsMismatch;
+        const d = try cooler_ops.subtract(f, q);
+        defer cooler_ops.free(d);
+        const sq = try cooler_ops.multiply(d, d);
+        defer cooler_ops.free(sq);
+        const qq = try cooler_ops.multiply(q, q);
+        defer cooler_ops.free(qq);
+        const a = try cooler_ops.sumAll(sq);
+        const b = try cooler_ops.sumAll(qq);
+        host.log.info("[convert] layer {d}: BF16-path MLP inputs differ from the quantized path's by {d:.4} (relative)\n", .{ layer, @sqrt(a / b) });
     }
 
     /// The BF16 model's layer `layer` over the in-run boundary of its input, written as the next one: the source's
@@ -1163,8 +1058,13 @@ pub const Capture = struct {
         const perm = if (layer < info.perms.len) info.perms[layer] else null;
         const dir = try self.stageWith(stage_bf16, layer, .{ .source_bf16 = .{ .src = self.src, .perm = perm } }, &source_trunk);
         defer self.allocator.free(dir);
+        const cap_was = cooler_ops.eng.uncapped();
+        defer {
+            cooler_ops.eng.capped(cap_was);
+            cooler_ops.eng.trim();
+        }
         // The PLE layer reads the source's BF16 n-gram shards, not the pack's table, which may be quantized.
-        var loaded = try kld.loadModel(self.io, self.allocator, .{ .model_dir = dir, .ngram_bf16_dir = if (layer == info.ple_layer) info.source_dir_abs else "", .disable_cooler = true });
+        var loaded = try kld.loadModel(self.io, self.allocator, .{ .model_dir = dir, .ngram_bf16_dir = if (layer == info.ple_layer) info.source_dir_abs else "", .force_cooler = true, .test_skip_warm = true });
         defer loaded.deinit();
         var name_buf: [48]u8 = undefined;
         var next = try self.scratch.createFile(self.io, try boundaryName(&name_buf, layer + 1, true), .{});
@@ -1174,6 +1074,8 @@ pub const Capture = struct {
     }
 
     fn isolateWindow0(self: *Capture, loaded: *kld.Loaded, layer: u32, iso: *Isolate) !void {
+        const es = cooler_ops.eng.enter(cooler_ops.stream());
+        defer es.end();
         const info = self.info.?;
         const hc = try configInt(self.allocator, info.source_config, "hc_count");
         var name_buf: [48]u8 = undefined;
@@ -1181,22 +1083,22 @@ pub const Capture = struct {
         defer if (first) |f| self.allocator.free(f);
         const rows = first orelse iso.inputs[layer - 1];
         const len: c_int = @intCast(self.windows.starts[1] - self.windows.starts[0]);
-        const input = mlx.mlx_array_new_data(rows.ptr, &[_]c_int{ 1, len, hc * @as(c_int, @intCast(info.geom.hidden)) }, 3, .bfloat16);
-        defer _ = mlx.mlx_array_free(input);
+        const input = cooler_ops.newData(rows.ptr, &.{ 1, len, hc * @as(c_int, @intCast(info.geom.hidden)) }, .bfloat16);
+        defer cooler_ops.free(input);
         try loaded.xfm.resetCache();
         var ctx = loaded.xfm.defaultCtx();
         ctx.skip_lm_head = true;
         host.model_handle.setLayerCapture(&ctx, input, layer != info.ple_layer);
-        var slot = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(slot);
+        var slot = cooler_ops.empty();
+        defer cooler_ops.free(slot);
         const ids = [_]u32{0};
         var cl = host.model_handle.CaptureLayers{ .ids = &ids, .out = (&slot)[0..1] };
         ctx.capture_layers = &cl;
         const tokens = windowTokensOf(self.allocator, self.windows, 0);
-        defer _ = mlx.mlx_array_free(tokens);
+        defer cooler_ops.free(tokens);
         const result = try loaded.xfm.forwardWith(&ctx, tokens);
-        defer _ = mlx.mlx_array_free(result);
-        try mlx.check(mlx.mlx_array_eval(result));
+        defer cooler_ops.free(result);
+        try cooler_ops.eval(result);
         try iso.outputs.append(self.allocator, try bf16Bytes(self.allocator, slot, rows.len));
     }
 
@@ -1217,7 +1119,12 @@ pub const Capture = struct {
         const shard_name = try std.fmt.bufPrint(&name_buf, "layer-{d}.safetensors", .{layer});
         const dir = try self.stageFor(stage_b, layer, .{ .shard = shard_name });
         defer self.allocator.free(dir);
-        var loaded = try kld.loadModel(self.io, self.allocator, .{ .model_dir = dir, .disable_cooler = true });
+        const cap_was = cooler_ops.eng.uncapped();
+        defer {
+            cooler_ops.eng.capped(cap_was);
+            cooler_ops.eng.trim();
+        }
+        var loaded = try kld.loadModel(self.io, self.allocator, .{ .model_dir = dir, .force_cooler = true, .test_skip_warm = true });
         defer loaded.deinit();
         if (layer > 0) {
             // Each window's input is copied into its array before the window runs, so the next boundary
@@ -1255,13 +1162,12 @@ fn toSourceIds(ids: []i32, perm: []const u32) !void {
     }
 }
 
-pub fn copyRows(allocator: std.mem.Allocator, s: mlx.mlx_stream, rows: imatrix.CapturedRows) !RowsTrace {
-    var flat = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(flat);
-    try mlx.check(mlx.mlx_contiguous(&flat, rows.x, false, s));
-    try mlx.check(mlx.mlx_array_eval(flat));
-    const data = mlx.mlx_array_data_float32(flat) orelse return error.HiddenUnreadable;
-    const x = try allocator.dupe(f32, data[0..mlx.mlx_array_size(flat)]);
+pub fn copyRows(allocator: std.mem.Allocator, rows: imatrix.CapturedRows) !RowsTrace {
+    const flat = try cooler_ops.contiguous(rows.x);
+    defer cooler_ops.free(flat);
+    try cooler_ops.eval(flat);
+    const data = cooler_ops.eng.data(f32, flat) orelse return error.HiddenUnreadable;
+    const x = try allocator.dupe(f32, data[0..cooler_ops.size(flat)]);
     errdefer allocator.free(x);
     return .{ .x = x, .ids = try allocator.dupe(i32, rows.ids), .topk = rows.topk };
 }
@@ -1274,34 +1180,31 @@ fn modelsPath(buf: []u8, name: []const u8) ![]const u8 {
     return std.fmt.bufPrint(buf, "{s}/{s}", .{ text, name }) catch error.SkipZigTest;
 }
 
-fn batchTokensOf(allocator: std.mem.Allocator, windows: *const calib.Windows, b: trunk_mod.Batch) mlx.mlx_array {
+fn batchTokensOf(allocator: std.mem.Allocator, windows: *const calib.Windows, b: trunk_mod.Batch) cooler_ops.Arr {
     const ids = windows.ids[windows.starts[b.first]..windows.starts[b.first + b.count]];
     const as_i32 = allocator.alloc(i32, ids.len) catch unreachable;
     defer allocator.free(as_i32);
     for (ids, as_i32) |id, *o| o.* = @intCast(id);
-    return mlx.mlx_array_new_data(as_i32.ptr, &[_]c_int{ @intCast(b.count), @intCast(b.len) }, 2, .int32);
+    return cooler_ops.newData(as_i32.ptr, &.{ @intCast(b.count), @intCast(b.len) }, .int32);
 }
 
 /// The first `len` bytes of `arr` as contiguous bf16.
-fn bf16Bytes(allocator: std.mem.Allocator, arr: mlx.mlx_array, len: usize) ![]u8 {
-    const s = mlx.gpuStream();
-    var cast = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(cast);
-    try mlx.check(mlx.mlx_astype(&cast, arr, .bfloat16, s));
-    var flat = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(flat);
-    try mlx.check(mlx.mlx_contiguous(&flat, cast, false, s));
-    try mlx.check(mlx.mlx_array_eval(flat));
-    if (mlx.mlx_array_size(flat) * 2 < len) return error.BoundaryRowsMismatch;
-    return allocator.dupe(u8, mlx.mlx_array_data_uint8(flat).?[0..len]);
+fn bf16Bytes(allocator: std.mem.Allocator, arr: cooler_ops.Arr, len: usize) ![]u8 {
+    const cast = try cooler_ops.astype(arr, .bfloat16);
+    defer cooler_ops.free(cast);
+    const flat = try cooler_ops.contiguous(cast);
+    defer cooler_ops.free(flat);
+    try cooler_ops.eval(flat);
+    if (cooler_ops.size(flat) * 2 < len) return error.BoundaryRowsMismatch;
+    return allocator.dupe(u8, (cooler_ops.eng.data(u8, flat) orelse return error.HiddenUnreadable)[0..len]);
 }
 
-fn windowTokensOf(allocator: std.mem.Allocator, windows: *const calib.Windows, i: usize) mlx.mlx_array {
+fn windowTokensOf(allocator: std.mem.Allocator, windows: *const calib.Windows, i: usize) cooler_ops.Arr {
     const ids = windows.window(i);
     const as_i32 = allocator.alloc(i32, ids.len) catch unreachable;
     defer allocator.free(as_i32);
     for (ids, as_i32) |id, *o| o.* = @intCast(id);
-    return mlx.mlx_array_new_data(as_i32.ptr, &[_]c_int{ 1, @intCast(ids.len) }, 2, .int32);
+    return cooler_ops.newData(as_i32.ptr, &.{ 1, @intCast(ids.len) }, .int32);
 }
 
 fn freeRowsTrace(allocator: std.mem.Allocator, list: *std.ArrayList(RowsTrace)) void {
@@ -1315,8 +1218,15 @@ fn freeRowsTrace(allocator: std.mem.Allocator, list: *std.ArrayList(RowsTrace)) 
 fn fullForwardRows(allocator: std.mem.Allocator, io: std.Io, pack_abs: []const u8, windows: *const calib.Windows, layers: usize, out: *std.ArrayList(RowsTrace)) !void {
     imatrix.rows_request = 0;
     defer imatrix.rows_request = null;
-    var full = try kld.loadModel(io, allocator, .{ .model_dir = pack_abs, .ssd_budget_bytes = 4 << 30 });
+    const cap_was = cooler_ops.eng.uncapped();
+    defer {
+        cooler_ops.eng.capped(cap_was);
+        cooler_ops.eng.trim();
+    }
+    var full = try kld.loadModel(io, allocator, .{ .model_dir = pack_abs, .ssd_budget_bytes = 4 << 30, .force_cooler = true, .test_skip_warm = true });
     defer full.deinit();
+    const es = cooler_ops.eng.enter(cooler_ops.stream());
+    defer es.end();
     const tap = full.xfm.imatrix orelse return error.CaptureTapNotArmed;
     for (0..layers) |layer| {
         tap.armRows(layer);
@@ -1326,17 +1236,17 @@ fn fullForwardRows(allocator: std.mem.Allocator, io: std.Io, pack_abs: []const u
             var ctx = full.xfm.defaultCtx();
             ctx.skip_lm_head = true;
             const tokens = windowTokensOf(allocator, windows, w);
-            defer _ = mlx.mlx_array_free(tokens);
+            defer cooler_ops.free(tokens);
             const result = try full.xfm.forwardWith(&ctx, tokens);
-            defer _ = mlx.mlx_array_free(result);
-            try mlx.check(mlx.mlx_array_eval(result));
+            defer cooler_ops.free(result);
+            try cooler_ops.eval(result);
         }
         const rows = try tap.takeRows();
         defer {
-            _ = mlx.mlx_array_free(rows.x);
+            cooler_ops.free(rows.x);
             allocator.free(rows.ids);
         }
-        try out.append(allocator, try copyRows(allocator, mlx.gpuStream(), rows));
+        try out.append(allocator, try copyRows(allocator, rows));
     }
 }
 
@@ -1361,7 +1271,7 @@ fn rowsAgree(want: RowsTrace, got: RowsTrace) !void {
     try t.expect(worst <= rows_rel_tolerance * peak);
 }
 
-fn hessianRelDiff(allocator: std.mem.Allocator, _: mlx.mlx_stream, src: *const source.SafetensorsSource, layer: u32, geom: convert.Geometry, want: RowsTrace, got: RowsTrace, expert: usize, down: bool) !f64 {
+fn hessianRelDiff(allocator: std.mem.Allocator, src: *const source.SafetensorsSource, layer: u32, geom: convert.Geometry, want: RowsTrace, got: RowsTrace, expert: usize, down: bool) !f64 {
     const n = if (down) geom.inter else geom.hidden;
     const mctx = try metal_ctx.default();
     var sides: [2][]f32 = undefined;
@@ -1436,7 +1346,7 @@ test "capture (real Qwen checkpoint, SUSHI_ENCODER_REAL_MODEL=1 and SUSHI_MODELS
     }
     var streamed = std.ArrayList(RowsTrace).empty;
     defer freeRowsTrace(t.allocator, &streamed);
-    var cap = Capture.init(t.allocator, io, mlx.gpuStream(), &windows, &slice_src, 4 << 30);
+    var cap = Capture.init(t.allocator, io, &windows, &slice_src, 4 << 30);
     defer cap.deinit();
     cap.trace = &trace;
     cap.rows_trace = &streamed;
@@ -1454,32 +1364,38 @@ test "capture (real Qwen checkpoint, SUSHI_ENCODER_REAL_MODEL=1 and SUSHI_MODELS
     try t.expectEqual(@as(usize, layers - 1), trace.items.len);
     try t.expectEqual(@as(usize, layers), streamed.items.len);
 
-    var full = try kld.loadModel(io, t.allocator, .{ .model_dir = pack_abs });
+    const cap_was = cooler_ops.eng.uncapped();
+    defer {
+        cooler_ops.eng.capped(cap_was);
+        cooler_ops.eng.trim();
+    }
+    var full = try kld.loadModel(io, t.allocator, .{ .model_dir = pack_abs, .force_cooler = true, .test_skip_warm = true });
     defer full.deinit();
-    try full.xfm.resetCache();
-    full.xfm.bindOwnRows(calib.window_len);
-    var ctx = full.xfm.defaultCtx();
-    ctx.skip_lm_head = true;
-    const layer_ids = [_]u32{ 0, 1, 2, 3 };
-    var outs: [layers]mlx.mlx_array = undefined;
-    for (&outs) |*o| o.* = mlx.mlx_array_new();
-    defer for (outs) |o| {
-        _ = mlx.mlx_array_free(o);
-    };
-    var cl = host.model_handle.CaptureLayers{ .ids = &layer_ids, .out = &outs };
-    ctx.capture_layers = &cl;
-    const tokens = windowTokensOf(t.allocator, &windows, 0);
-    defer _ = mlx.mlx_array_free(tokens);
-    const result = try full.xfm.forwardWith(&ctx, tokens);
-    defer _ = mlx.mlx_array_free(result);
-    try mlx.check(mlx.mlx_array_eval(result));
-    for (trace.items, 0..) |want, i| {
-        var flat = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(flat);
-        try mlx.check(mlx.mlx_contiguous(&flat, outs[i], false, mlx.gpuStream()));
-        try mlx.check(mlx.mlx_array_eval(flat));
-        const got = mlx.mlx_array_data_uint8(flat).?;
-        try t.expectEqualSlices(u8, want, got[0..want.len]);
+    {
+        const es = cooler_ops.eng.enter(cooler_ops.stream());
+        defer es.end();
+        try full.xfm.resetCache();
+        full.xfm.bindOwnRows(calib.window_len);
+        var ctx = full.xfm.defaultCtx();
+        ctx.skip_lm_head = true;
+        const layer_ids = [_]u32{ 0, 1, 2, 3 };
+        var outs: [layers]cooler_ops.Arr = undefined;
+        for (&outs) |*o| o.* = cooler_ops.empty();
+        defer for (outs) |o| cooler_ops.free(o);
+        var cl = host.model_handle.CaptureLayers{ .ids = &layer_ids, .out = &outs };
+        ctx.capture_layers = &cl;
+        const tokens = windowTokensOf(t.allocator, &windows, 0);
+        defer cooler_ops.free(tokens);
+        const result = try full.xfm.forwardWith(&ctx, tokens);
+        defer cooler_ops.free(result);
+        try cooler_ops.eval(result);
+        for (trace.items, 0..) |want, i| {
+            const flat = try cooler_ops.contiguous(outs[i]);
+            defer cooler_ops.free(flat);
+            try cooler_ops.eval(flat);
+            const got = cooler_ops.eng.data(u8, flat).?;
+            try t.expectEqualSlices(u8, want, got[0..want.len]);
+        }
     }
 
     var reference = std.ArrayList(RowsTrace).empty;
@@ -1489,8 +1405,8 @@ test "capture (real Qwen checkpoint, SUSHI_ENCODER_REAL_MODEL=1 and SUSHI_MODELS
     for (streamed.items, reference.items, 0..) |want, got, layer| {
         try rowsAgree(want, got);
         for ([_]usize{ 0, 5, 11 }) |e| {
-            try t.expect(try hessianRelDiff(t.allocator, mlx.gpuStream(), &slice_src, @intCast(layer), geom, want, got, e, false) <= hessian_rel_tolerance);
-            try t.expect(try hessianRelDiff(t.allocator, mlx.gpuStream(), &slice_src, @intCast(layer), geom, want, got, e, true) <= hessian_rel_tolerance);
+            try t.expect(try hessianRelDiff(t.allocator, &slice_src, @intCast(layer), geom, want, got, e, false) <= hessian_rel_tolerance);
+            try t.expect(try hessianRelDiff(t.allocator, &slice_src, @intCast(layer), geom, want, got, e, true) <= hessian_rel_tolerance);
         }
     }
 }
@@ -1563,7 +1479,7 @@ test "capture (real Qwen checkpoint, SUSHI_ENCODER_REAL_MODEL=1 and SUSHI_MODELS
         defer t.allocator.free(served_abs);
         const pack_abs = try std.fmt.allocPrint(t.allocator, "{s}/pack_{d}", .{ work_abs, arm });
         defer t.allocator.free(pack_abs);
-        var cap = Capture.init(t.allocator, io, mlx.gpuStream(), &windows, &slice_src, 4 << 30);
+        var cap = Capture.init(t.allocator, io, &windows, &slice_src, 4 << 30);
         defer cap.deinit();
         cap.rows_trace = &rows[arm];
         cap.rows_f_trace = &target[arm];
@@ -1680,25 +1596,30 @@ test "capture (real Qwen checkpoint, SUSHI_ENCODER_REAL_MODEL=1 and SUSHI_MODELS
     const w0 = (windows.starts[1] - windows.starts[0]) * width * 2;
     var ref: [2][layers - 1][]u8 = undefined;
     {
-        var full = try kld.loadModel(io, t.allocator, .{ .model_dir = slice_abs, .ssd_budget_bytes = 4 << 30 });
+        const cap_was = cooler_ops.eng.uncapped();
+        defer {
+            cooler_ops.eng.capped(cap_was);
+            cooler_ops.eng.trim();
+        }
+        var full = try kld.loadModel(io, t.allocator, .{ .model_dir = slice_abs, .ssd_budget_bytes = 4 << 30, .force_cooler = true, .test_skip_warm = true });
         defer full.deinit();
+        const es = cooler_ops.eng.enter(cooler_ops.stream());
+        defer es.end();
         for (0..2) |arm| {
             try full.xfm.resetCache();
             var ctx = full.xfm.defaultCtx();
             ctx.skip_lm_head = true;
             const layer_ids = [_]u32{ 0, 1, 2 };
-            var outs: [layers - 1]mlx.mlx_array = undefined;
-            for (&outs) |*o| o.* = mlx.mlx_array_new();
-            defer for (outs) |o| {
-                _ = mlx.mlx_array_free(o);
-            };
+            var outs: [layers - 1]cooler_ops.Arr = undefined;
+            for (&outs) |*o| o.* = cooler_ops.empty();
+            defer for (outs) |o| cooler_ops.free(o);
             var cl = host.model_handle.CaptureLayers{ .ids = &layer_ids, .out = &outs };
             ctx.capture_layers = &cl;
             const tokens = if (arm == 0) windowTokensOf(t.allocator, &windows, 0) else batchTokensOf(t.allocator, &windows, .{ .first = 0, .count = 2, .len = calib.window_len });
-            defer _ = mlx.mlx_array_free(tokens);
+            defer cooler_ops.free(tokens);
             const result = try full.xfm.forwardWith(&ctx, tokens);
-            defer _ = mlx.mlx_array_free(result);
-            try mlx.check(mlx.mlx_array_eval(result));
+            defer cooler_ops.free(result);
+            try cooler_ops.eval(result);
             for (outs, 0..) |o, i| ref[arm][i] = try bf16Bytes(t.allocator, o, w0);
         }
     }
@@ -1709,7 +1630,7 @@ test "capture (real Qwen checkpoint, SUSHI_ENCODER_REAL_MODEL=1 and SUSHI_MODELS
         for (iso.outputs.items) |b| t.allocator.free(b);
         iso.outputs.deinit(t.allocator);
     }
-    var cap = Capture.init(t.allocator, io, mlx.gpuStream(), &windows, &slice_src, 4 << 30);
+    var cap = Capture.init(t.allocator, io, &windows, &slice_src, 4 << 30);
     defer cap.deinit();
     cap.bf16_trace = &bf16;
     cap.bf16_isolate = &iso;
@@ -1791,7 +1712,7 @@ test "capture (real Qwen checkpoint, SUSHI_ENCODER_REAL_MODEL=1 and SUSHI_MODELS
         for (errors.items) |e| t.allocator.free(e.name);
         errors.deinit(t.allocator);
     }
-    var cap = Capture.init(t.allocator, io, mlx.gpuStream(), &windows, &slice_src, 4 << 30);
+    var cap = Capture.init(t.allocator, io, &windows, &slice_src, 4 << 30);
     defer cap.deinit();
     cap.trace = &trace;
     cap.trunk_errors = &errors;
@@ -1810,141 +1731,122 @@ test "capture (real Qwen checkpoint, SUSHI_ENCODER_REAL_MODEL=1 and SUSHI_MODELS
     try t.expectEqual(@as(usize, 12 + 14 + 12 + 12 + 3), errors.items.len);
     for (errors.items) |e| try t.expect(e.rel_err > 0 and e.rel_err < 1e-3);
 
-    var full = try kld.loadModel(io, t.allocator, .{ .model_dir = pack_abs });
+    const cap_was = cooler_ops.eng.uncapped();
+    defer {
+        cooler_ops.eng.capped(cap_was);
+        cooler_ops.eng.trim();
+    }
+    var full = try kld.loadModel(io, t.allocator, .{ .model_dir = pack_abs, .force_cooler = true, .test_skip_warm = true });
     defer full.deinit();
     const tokens = windowTokensOf(t.allocator, &windows, 0);
-    defer _ = mlx.mlx_array_free(tokens);
+    defer cooler_ops.free(tokens);
     // Both windows fit one 8192-token batch, the shape the capture ran them in.
     const both = batchTokensOf(t.allocator, &windows, .{ .first = 0, .count = 2, .len = calib.window_len });
-    defer _ = mlx.mlx_array_free(both);
+    defer cooler_ops.free(both);
     const layer_ids = [_]u32{ 0, 1, 2, 3 };
-    var outs: [layers]mlx.mlx_array = undefined;
-    for (&outs) |*o| o.* = mlx.mlx_array_new();
-    defer for (outs) |o| {
-        _ = mlx.mlx_array_free(o);
-    };
+    var outs: [layers]cooler_ops.Arr = undefined;
+    for (&outs) |*o| o.* = cooler_ops.empty();
+    defer for (outs) |o| cooler_ops.free(o);
     {
+        const es = cooler_ops.eng.enter(cooler_ops.stream());
+        defer es.end();
         try full.xfm.resetCache();
         var ctx = full.xfm.defaultCtx();
         ctx.skip_lm_head = true;
         var cl = host.model_handle.CaptureLayers{ .ids = &layer_ids, .out = &outs };
         ctx.capture_layers = &cl;
         const result = try full.xfm.forwardWith(&ctx, both);
-        defer _ = mlx.mlx_array_free(result);
-        try mlx.check(mlx.mlx_array_eval(result));
+        defer cooler_ops.free(result);
+        try cooler_ops.eval(result);
     }
     try t.expectEqual(@as(usize, layers - 1), trace.items.len);
     for (trace.items, 0..) |want, i| {
-        var flat = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(flat);
-        try mlx.check(mlx.mlx_contiguous(&flat, outs[i], false, mlx.gpuStream()));
-        try mlx.check(mlx.mlx_array_eval(flat));
-        try t.expectEqualSlices(u8, want, mlx.mlx_array_data_uint8(flat).?[0..want.len]);
+        const flat = try cooler_ops.contiguous(outs[i]);
+        defer cooler_ops.free(flat);
+        try cooler_ops.eval(flat);
+        try t.expectEqualSlices(u8, want, cooler_ops.eng.data(u8, flat).?[0..want.len]);
     }
 
     imatrix.rows_request = 0;
     defer imatrix.rows_request = null;
-    var tapped = try kld.loadModel(io, t.allocator, .{ .model_dir = pack_abs, .ssd_budget_bytes = 4 << 30 });
+    var tapped = try kld.loadModel(io, t.allocator, .{ .model_dir = pack_abs, .ssd_budget_bytes = 4 << 30, .force_cooler = true, .test_skip_warm = true });
     defer tapped.deinit();
     var grams = try trunk_mod.Grams.init(t.allocator);
     defer grams.deinit();
     try watchTrunk(&grams, &tapped.xfm, false);
     grams.want = std.EnumSet(trunk_mod.Group).full;
     var mixed: [2][]u8 = undefined;
-    for (&mixed, [_]bool{ false, true }) |*o, arm| {
-        try tapped.xfm.resetCache();
-        var ctx = tapped.xfm.defaultCtx();
-        ctx.skip_lm_head = true;
-        var mlx_tap = if (arm) MlxGramsTap.init(t.allocator, &grams, mlx.gpuStream()) else null;
-        defer if (mlx_tap) |*mt| mt.deinit();
-        if (mlx_tap) |*mt| mt.arm();
-        defer if (mlx_tap) |*mt| mt.disarm();
-        const result = try tapped.xfm.forwardWith(&ctx, tokens);
-        defer _ = mlx.mlx_array_free(result);
-        try mlx.check(mlx.mlx_array_eval(result));
-        if (mlx_tap) |*mt| try mt.settle();
-        o.* = try t.allocator.dupe(u8, mlx.mlx_array_data_uint8(result).?[0 .. mlx.mlx_array_size(result) * mlx.mlx_array_itemsize(result)]);
+    {
+        const es = cooler_ops.eng.enter(cooler_ops.stream());
+        defer es.end();
+        for (&mixed, [_]bool{ false, true }) |*o, arm| {
+            try tapped.xfm.resetCache();
+            var ctx = tapped.xfm.defaultCtx();
+            ctx.skip_lm_head = true;
+            var cooler_tap = if (arm) CoolerGramsTap.init(t.allocator, &grams) else null;
+            defer if (cooler_tap) |*ct| ct.deinit();
+            if (cooler_tap) |*ct| ct.arm();
+            defer if (cooler_tap) |*ct| ct.disarm();
+            const result = try tapped.xfm.forwardWith(&ctx, tokens);
+            defer cooler_ops.free(result);
+            try cooler_ops.eval(result);
+            if (cooler_tap) |*ct| try ct.settle();
+            o.* = try t.allocator.dupe(u8, cooler_ops.eng.data(u8, result).?[0 .. cooler_ops.size(result) * cooler_ops.itemsize(result)]);
+        }
     }
     defer for (mixed) |m| t.allocator.free(m);
     try t.expectEqualSlices(u8, mixed[0], mixed[1]);
     try grams.expectRows(calib.window_len);
-    const rows = try tapped.xfm.imatrix.?.takeRows();
+    const rows = blk: {
+        const es = cooler_ops.eng.enter(cooler_ops.stream());
+        defer es.end();
+        break :blk try tapped.xfm.imatrix.?.takeRows();
+    };
     defer {
-        _ = mlx.mlx_array_free(rows.x);
+        cooler_ops.free(rows.x);
         t.allocator.free(rows.ids);
     }
     var once = try trunk_mod.Grams.init(t.allocator);
     defer once.deinit();
-    var first = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(first);
-    try mlx.check(mlx.mlx_slice(&first, rows.x, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ calib.window_len, 2560 }, 2, &[_]c_int{ 1, 1 }, 2, mlx.gpuStream()));
-    try addMlxToGrams(&once, mlx.gpuStream(), .moe_in, first);
+    {
+        const es = cooler_ops.eng.enter(cooler_ops.stream());
+        defer es.end();
+        const first = try cooler_ops.slice(rows.x, &.{ 0, 0 }, &.{ calib.window_len, 2560 }, &.{ 1, 1 });
+        defer cooler_ops.free(first);
+        try addCoolerToGrams(&once, .moe_in, first);
+    }
     try once.settle();
     const want = once.data(.moe_in).?;
     const got = grams.data(.moe_in).?;
     for (0..2560) |i| try t.expectApproxEqRel(want[i * 2560 + i], got[i * 2560 + i], 1e-4);
 }
 
-test "capture: ensureTf32Off enforces MLX_ENABLE_TF32=0 and refuses latched TF32" {
+test "capture: cooler_ops + CoolerGramsTap + Hidden run on Sushi Cooler with zero MLX calls" {
+    try metal_ctx.requireGpu();
     const t = std.testing;
-    const saved = if (std.c.getenv("MLX_ENABLE_TF32")) |v| try t.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
-    defer {
-        cacheTf32ForTest(null);
-        if (saved) |v| {
-            _ = setenv("MLX_ENABLE_TF32", v, 1);
-            t.allocator.free(v);
-        } else _ = unsetenv("MLX_ENABLE_TF32");
-    }
-
-    // Explicit non-zero MLX_ENABLE_TF32 is refused before touching the GPU.
-    _ = setenv("MLX_ENABLE_TF32", "1", 1);
-    try t.expectError(error.EncoderNeedsTf32Off, ensureTf32Off());
-
-    // Unset MLX_ENABLE_TF32 is normalized to "0" and succeeds when MLX is not latched to TF32.
-    _ = unsetenv("MLX_ENABLE_TF32");
-    cacheTf32ForTest(false);
-    try ensureTf32Off();
-    try t.expectEqualStrings("0", std.mem.span(std.c.getenv("MLX_ENABLE_TF32").?));
-
-    // Process where MLX already read TF32=1 before env normalization is refused cleanly.
-    cacheTf32ForTest(true);
-    try t.expectError(error.EncoderTf32AlreadyRead, ensureTf32Off());
-}
-
-test "capture: allowTf32 and enforceTf32Off treat unset, empty, 0, false as disabled" {
-    const t = std.testing;
-    const saved_allow = if (std.c.getenv("SUSHI_ENCODER_ALLOW_TF32")) |v| try t.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
-    const saved_tf32 = if (std.c.getenv("MLX_ENABLE_TF32")) |v| try t.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
-    defer {
-        cacheTf32ForTest(null);
-        if (saved_allow) |v| {
-            _ = setenv("SUSHI_ENCODER_ALLOW_TF32", v, 1);
-            t.allocator.free(v);
-        } else _ = unsetenv("SUSHI_ENCODER_ALLOW_TF32");
-        if (saved_tf32) |v| {
-            _ = setenv("MLX_ENABLE_TF32", v, 1);
-            t.allocator.free(v);
-        } else _ = unsetenv("MLX_ENABLE_TF32");
-    }
-
-    _ = unsetenv("MLX_ENABLE_TF32");
-    cacheTf32ForTest(true);
-
-    // Unset, "", "0", "false" must all disable allowTf32 and enforce ensureTf32Off (rejecting latched TF32).
-    _ = unsetenv("SUSHI_ENCODER_ALLOW_TF32");
-    try t.expect(!allowTf32());
-    try t.expectError(error.EncoderTf32AlreadyRead, enforceTf32Off());
-
-    for ([_][:0]const u8{ "", "0", "false" }) |val| {
-        _ = setenv("SUSHI_ENCODER_ALLOW_TF32", val, 1);
-        try t.expect(!allowTf32());
-        try t.expectError(error.EncoderTf32AlreadyRead, enforceTf32Off());
-    }
-
-    // "1" enables allowTf32 and bypasses ensureTf32Off.
-    _ = setenv("SUSHI_ENCODER_ALLOW_TF32", "1", 1);
-    try t.expect(allowTf32());
-    try enforceTf32Off();
+    const before = cooler_ops.eng.mlxCalls();
+    const es = cooler_ops.eng.enter(cooler_ops.stream());
+    defer es.end();
+    var grams = try trunk_mod.Grams.init(t.allocator);
+    defer grams.deinit();
+    var w_vals = [_]f32{ 1, 2, 3, 4 };
+    const w = cooler_ops.newData(&w_vals, &.{ 2, 2 }, .float32);
+    defer cooler_ops.free(w);
+    try grams.watchPtr(w.ctx, .moe_in);
+    grams.want = std.EnumSet(trunk_mod.Group).initOne(.moe_in);
+    var tap = CoolerGramsTap.init(t.allocator, &grams);
+    defer tap.deinit();
+    var x_vals = [_]f32{ 1, 2, 3, 4, 5, 6 };
+    const x = cooler_ops.newData(&x_vals, &.{ 1, 3, 2 }, .float32);
+    defer cooler_ops.free(x);
+    CoolerGramsTap.record(&tap, w, x);
+    try tap.settle();
+    try grams.expectRows(3);
+    const g = grams.data(.moe_in).?;
+    try t.expectApproxEqAbs(@as(f32, 35.0), g[0], 1e-5);
+    try t.expectApproxEqAbs(@as(f32, 44.0), g[1], 1e-5);
+    try t.expectApproxEqAbs(@as(f32, 56.0), g[3], 1e-5);
+    try t.expectEqual(before, cooler_ops.eng.mlxCalls());
 }
 
 /// `pack_abs` with every STQ bank replaced by its dense twin (the bank's weight as the kernels apply it, BF16, under
@@ -2072,7 +1974,7 @@ test "capture (real Qwen checkpoint, SUSHI_ENCODER_REAL_MODEL=1 and SUSHI_MODELS
 
     // The base: a pack with the GPTQ-rounded affine trunk, as the served ones have.
     {
-        var cap = Capture.init(t.allocator, io, mlx.gpuStream(), &windows, &slice_src, 4 << 30);
+        var cap = Capture.init(t.allocator, io, &windows, &slice_src, 4 << 30);
         defer cap.deinit();
         _ = try driver.run(t.allocator, io, .{
             .model_dir = slice_abs,
@@ -2096,7 +1998,7 @@ test "capture (real Qwen checkpoint, SUSHI_ENCODER_REAL_MODEL=1 and SUSHI_MODELS
         for (errors.items) |e| t.allocator.free(e.name);
         errors.deinit(t.allocator);
     }
-    var cap = Capture.init(t.allocator, io, mlx.gpuStream(), &windows, &slice_src, 4 << 30);
+    var cap = Capture.init(t.allocator, io, &windows, &slice_src, 4 << 30);
     defer cap.deinit();
     cap.trace = &trace;
     cap.trunk_errors = &errors;
@@ -2189,16 +2091,21 @@ test "capture (real Qwen checkpoint, SUSHI_ENCODER_REAL_MODEL=1 and SUSHI_MODELS
     // run stored.
     const dec = (trunk_mod.Stq{}).dec();
     try t.expectEqual(@as(usize, 6 + 6 + 6 + 8 + 1), try writeDenseTwin(t.allocator, io, pack_abs, twin_abs, dec));
-    var full = try kld.loadModel(io, t.allocator, .{ .model_dir = twin_abs });
+    const cap_was = cooler_ops.eng.uncapped();
+    defer {
+        cooler_ops.eng.capped(cap_was);
+        cooler_ops.eng.trim();
+    }
+    var full = try kld.loadModel(io, t.allocator, .{ .model_dir = twin_abs, .force_cooler = true, .test_skip_warm = true });
     defer full.deinit();
+    const es = cooler_ops.eng.enter(cooler_ops.stream());
+    defer es.end();
     const both = batchTokensOf(t.allocator, &windows, .{ .first = 0, .count = 2, .len = calib.window_len });
-    defer _ = mlx.mlx_array_free(both);
+    defer cooler_ops.free(both);
     const layer_ids = [_]u32{ 0, 1, 2, 3 };
-    var outs: [layers]mlx.mlx_array = undefined;
-    for (&outs) |*o| o.* = mlx.mlx_array_new();
-    defer for (outs) |o| {
-        _ = mlx.mlx_array_free(o);
-    };
+    var outs: [layers]cooler_ops.Arr = undefined;
+    for (&outs) |*o| o.* = cooler_ops.empty();
+    defer for (outs) |o| cooler_ops.free(o);
     {
         try full.xfm.resetCache();
         var ctx = full.xfm.defaultCtx();
@@ -2206,16 +2113,15 @@ test "capture (real Qwen checkpoint, SUSHI_ENCODER_REAL_MODEL=1 and SUSHI_MODELS
         var cl = host.model_handle.CaptureLayers{ .ids = &layer_ids, .out = &outs };
         ctx.capture_layers = &cl;
         const result = try full.xfm.forwardWith(&ctx, both);
-        defer _ = mlx.mlx_array_free(result);
-        try mlx.check(mlx.mlx_array_eval(result));
+        defer cooler_ops.free(result);
+        try cooler_ops.eval(result);
     }
     try t.expectEqual(@as(usize, layers), trace.items.len);
     for (trace.items, 0..) |want, i| {
-        var flat = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(flat);
-        try mlx.check(mlx.mlx_contiguous(&flat, outs[i], false, mlx.gpuStream()));
-        try mlx.check(mlx.mlx_array_eval(flat));
-        try t.expectEqualSlices(u8, want, mlx.mlx_array_data_uint8(flat).?[0..want.len]);
+        const flat = try cooler_ops.contiguous(outs[i]);
+        defer cooler_ops.free(flat);
+        try cooler_ops.eval(flat);
+        try t.expectEqualSlices(u8, want, cooler_ops.eng.data(u8, flat).?[0..want.len]);
     }
 }
 
@@ -2259,28 +2165,35 @@ test "capture (real Qwen checkpoint, SUSHI_ENCODER_REAL_MODEL=1 and SUSHI_MODELS
 
     imatrix.rows_request = 0;
     defer imatrix.rows_request = null;
-    var m = try kld.loadModel(io, t.allocator, .{ .model_dir = pack_abs, .ssd_budget_bytes = 4 << 30 });
+    const cap_was = cooler_ops.eng.uncapped();
+    defer {
+        cooler_ops.eng.capped(cap_was);
+        cooler_ops.eng.trim();
+    }
+    var m = try kld.loadModel(io, t.allocator, .{ .model_dir = pack_abs, .ssd_budget_bytes = 4 << 30, .force_cooler = true, .test_skip_warm = true });
     defer m.deinit();
+    const es = cooler_ops.eng.enter(cooler_ops.stream());
+    defer es.end();
     const layer_ids = [_]u32{ 0, 1, 2, 3 };
     var each: [count][layers][]f32 = undefined;
     for (0..count) |w| {
-        const tok = mlx.mlx_array_new_data(code_ids[w * len ..].ptr, &[_]c_int{ 1, len }, 2, .uint32);
-        defer _ = mlx.mlx_array_free(tok);
+        const tok = cooler_ops.newData(code_ids[w * len ..].ptr, &.{ 1, len }, .uint32);
+        defer cooler_ops.free(tok);
         each[w] = try forwardLayers(t.allocator, &m.xfm, tok, &layer_ids);
     }
     defer for (each) |e| for (e) |l| t.allocator.free(l);
     const rows_each = try m.xfm.imatrix.?.takeRows();
     defer {
-        _ = mlx.mlx_array_free(rows_each.x);
+        cooler_ops.free(rows_each.x);
         t.allocator.free(rows_each.ids);
     }
-    const tok = mlx.mlx_array_new_data(code_ids.ptr, &[_]c_int{ count, len }, 2, .uint32);
-    defer _ = mlx.mlx_array_free(tok);
+    const tok = cooler_ops.newData(code_ids.ptr, &.{ count, len }, .uint32);
+    defer cooler_ops.free(tok);
     const batched = try forwardLayers(t.allocator, &m.xfm, tok, &layer_ids);
     defer for (batched) |l| t.allocator.free(l);
     const rows_batched = try m.xfm.imatrix.?.takeRows();
     defer {
-        _ = mlx.mlx_array_free(rows_batched.x);
+        cooler_ops.free(rows_batched.x);
         t.allocator.free(rows_batched.ids);
     }
     for (0..layers) |l| {
@@ -2298,45 +2211,41 @@ test "capture (real Qwen checkpoint, SUSHI_ENCODER_REAL_MODEL=1 and SUSHI_MODELS
     const bf = try t.allocator.alloc(u16, batched[0].len);
     defer t.allocator.free(bf);
     for (bf, batched[0]) |*o, v| o.* = @truncate(@as(u32, @bitCast(v)) >> 16);
-    const stream = mlx.mlx_array_new_data(bf.ptr, &[_]c_int{ count, len, @intCast(per / len) }, 3, .bfloat16);
-    defer _ = mlx.mlx_array_free(stream);
+    const stream = cooler_ops.newData(bf.ptr, &.{ count, len, @intCast(per / len) }, .bfloat16);
+    defer cooler_ops.free(stream);
     try m.xfm.resetCache();
     var ctx = m.xfm.defaultCtx();
     ctx.skip_lm_head = true;
     host.model_handle.setLayerCapture(&ctx, stream, true);
     const out = try m.xfm.forwardWith(&ctx, tok);
-    defer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_array_eval(out));
+    defer cooler_ops.free(out);
+    try cooler_ops.eval(out);
     const rows_stream = try m.xfm.imatrix.?.takeRows();
-    _ = mlx.mlx_array_free(rows_stream.x);
+    cooler_ops.free(rows_stream.x);
     t.allocator.free(rows_stream.ids);
 }
 
-fn readF32(allocator: std.mem.Allocator, x: mlx.mlx_array) ![]f32 {
-    var f = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(f);
-    try mlx.check(mlx.mlx_astype(&f, x, .float32, mlx.gpuStream()));
-    var c = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(c);
-    try mlx.check(mlx.mlx_contiguous(&c, f, false, mlx.gpuStream()));
-    try mlx.check(mlx.mlx_array_eval(c));
-    return allocator.dupe(f32, mlx.mlx_array_data_float32(c).?[0..mlx.mlx_array_size(c)]);
+fn readF32(allocator: std.mem.Allocator, x: cooler_ops.Arr) ![]f32 {
+    const f = try cooler_ops.astype(x, .float32);
+    defer cooler_ops.free(f);
+    const c = try cooler_ops.contiguous(f);
+    defer cooler_ops.free(c);
+    try cooler_ops.eval(c);
+    return allocator.dupe(f32, cooler_ops.eng.data(f32, c).?[0..cooler_ops.size(c)]);
 }
 
-fn forwardLayers(allocator: std.mem.Allocator, xfm: *host.trunk.Trunk, tok: mlx.mlx_array, ids: []const u32) ![4][]f32 {
+fn forwardLayers(allocator: std.mem.Allocator, xfm: *host.trunk.Trunk, tok: cooler_ops.Arr, ids: []const u32) ![4][]f32 {
     try xfm.resetCache();
     var ctx = xfm.defaultCtx();
     ctx.skip_lm_head = true;
-    var outs: [4]mlx.mlx_array = undefined;
-    for (&outs) |*o| o.* = mlx.mlx_array_new();
-    defer for (outs) |o| {
-        _ = mlx.mlx_array_free(o);
-    };
+    var outs: [4]cooler_ops.Arr = undefined;
+    for (&outs) |*o| o.* = cooler_ops.empty();
+    defer for (outs) |o| cooler_ops.free(o);
     var cl = host.model_handle.CaptureLayers{ .ids = ids, .out = &outs };
     ctx.capture_layers = &cl;
     const result = try xfm.forwardWith(&ctx, tok);
-    defer _ = mlx.mlx_array_free(result);
-    try mlx.check(mlx.mlx_array_eval(result));
+    defer cooler_ops.free(result);
+    try cooler_ops.eval(result);
     var got: [4][]f32 = undefined;
     for (outs, &got) |o, *g| g.* = try readF32(allocator, o);
     return got;
@@ -2364,7 +2273,7 @@ test "capture: a hidden boundary survives a save and a load, an older boundary i
     for (&ids, 0..) |*v, i| v.* = @intCast(i);
     var windows = try calib.fromLengths(t.allocator, &ids, &.{ 4, 8 });
     defer windows.deinit();
-    var cap = Capture.init(t.allocator, io, mlx.gpuStream(), &windows, undefined, 0);
+    var cap = Capture.init(t.allocator, io, &windows, undefined, 0);
     cap.scratch = try tmp.dir.openDir(io, "scratch", .{ .iterate = true });
     var abs: [std.fs.max_path_bytes]u8 = undefined;
     cap.scratch_abs = try t.allocator.dupe(u8, abs[0..try cap.scratch.realPath(io, &abs)]);
@@ -2396,7 +2305,7 @@ test "capture: a hidden boundary survives a save and a load, an older boundary i
     cap.hidden = null;
     try cap.loadBoundary(3);
     try t.expectEqualSlices(u8, want, cap.hidden.?.bytes);
-    try t.expectEqual(mlx.mlx_dtype.bfloat16, cap.hidden.?.dtype);
+    try t.expectEqual(cooler_ops.Dtype.bfloat16, cap.hidden.?.dtype);
     try t.expectEqualSlices(c_int, &.{ 1, 4, 16 }, cap.hidden.?.dims());
     try t.expectError(error.FileNotFound, cap.loadBoundary(4));
 
@@ -2411,11 +2320,11 @@ test "capture: a hidden boundary survives a save and a load, an older boundary i
     var copy = try Hidden.init(t.allocator, windows.starts, &.{ 1, 4, 16 }, .bfloat16, 2);
     defer copy.deinit();
     const arr = cap.hidden.?.array(1);
-    defer _ = mlx.mlx_array_free(arr);
-    try t.expectEqualSlices(c_int, &.{ 1, 8, 16 }, mlx.getShape(arr));
-    try copy.store(mlx.gpuStream(), 1, arr);
+    defer cooler_ops.free(arr);
+    try t.expectEqualSlices(c_int, &.{ 1, 8, 16 }, cooler_ops.shape(arr));
+    try copy.store(1, arr);
     try t.expectEqualSlices(u8, want[4 * 16 * 2 ..], copy.window(1));
-    try t.expectError(error.HiddenShapeMismatch, copy.store(mlx.gpuStream(), 0, arr));
+    try t.expectError(error.HiddenShapeMismatch, copy.store(0, arr));
 }
 
 test "capture: loadBoundary rejects corrupt headers (negative/overflow dims, bad itemsize, bad dtype, bad rank) before allocating" {
@@ -2427,13 +2336,13 @@ test "capture: loadBoundary rejects corrupt headers (negative/overflow dims, bad
     const ids = [_]u32{ 1, 2, 3, 4 };
     var windows = try calib.fromLengths(t.allocator, &ids, &.{4});
     defer windows.deinit();
-    var cap = Capture.init(t.allocator, io, mlx.gpuStream(), &windows, undefined, 0);
+    var cap = Capture.init(t.allocator, io, &windows, undefined, 0);
     cap.scratch = try tmp.dir.openDir(io, "scratch", .{ .iterate = true });
     var abs: [std.fs.max_path_bytes]u8 = undefined;
     cap.scratch_abs = try t.allocator.dupe(u8, abs[0..try cap.scratch.realPath(io, &abs)]);
     defer cap.deinit();
 
-    const valid_dt: c_int = @backingInt(mlx.mlx_dtype.bfloat16);
+    const valid_dt: c_int = @backingInt(cooler_ops.Dtype.bfloat16);
     const cases = [_][max_rank + 3]c_int{
         .{ 1, 1, 4, 16, 1, valid_dt, 2 }, // rank < 2
         .{ 5, 1, 4, 16, 1, valid_dt, 2 }, // rank > max_rank
@@ -2463,7 +2372,7 @@ test "capture: a stored BF16 boundary window is the window's own rows of every s
     for (&ids, 0..) |*v, i| v.* = @intCast(i);
     var windows = try calib.fromLengths(t.allocator, &ids, &.{ 4, 8 });
     defer windows.deinit();
-    var cap = Capture.init(t.allocator, io, mlx.gpuStream(), &windows, undefined, 0);
+    var cap = Capture.init(t.allocator, io, &windows, undefined, 0);
     defer cap.deinit();
     const hc = 2;
     const hidden = 3;
@@ -2474,11 +2383,11 @@ test "capture: a stored BF16 boundary window is the window's own rows of every s
     defer file.close(io);
     var buf: [8 * hc * hidden * 2]u8 = undefined;
     const arr = try cap.storedWindow(.{ .file = file, .hc = hc, .hidden = hidden, .buf = &buf }, 1);
-    defer _ = mlx.mlx_array_free(arr);
-    try t.expectEqualSlices(c_int, &.{ 1, 8, hc * hidden }, mlx.getShape(arr));
-    try t.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(arr));
-    try mlx.check(mlx.mlx_array_eval(arr));
-    const got: [*]const u16 = @ptrCast(@alignCast(mlx.mlx_array_data_uint8(arr).?));
+    defer cooler_ops.free(arr);
+    try t.expectEqualSlices(c_int, &.{ 1, 8, hc * hidden }, cooler_ops.shape(arr));
+    try t.expectEqual(cooler_ops.Dtype.bfloat16, cooler_ops.dtype(arr));
+    try cooler_ops.eval(arr);
+    const got: [*]const u16 = @ptrCast(@alignCast(cooler_ops.eng.data(u8, arr).?));
     try t.expectEqualSlices(u16, rows[4 * hc * hidden ..], got[0 .. 8 * hc * hidden]);
 }
 
@@ -2493,7 +2402,7 @@ test "capture: the in-run BF16 path's first boundary is each calibration token's
     const ids = [_]u32{ 3, 0, 15, 3, 7, 9, 1, 2, 4, 4, 11 };
     var windows = try calib.fromLengths(t.allocator, &ids, &.{ 4, 7 });
     defer windows.deinit();
-    var cap = Capture.init(t.allocator, io, mlx.gpuStream(), &windows, &src, 0);
+    var cap = Capture.init(t.allocator, io, &windows, &src, 0);
     defer cap.deinit();
     const hc = 3;
     try cap.writeEmbeddingBoundary(tmp.dir, "boundary-00.u16", hc, 8, 4);
@@ -2519,7 +2428,7 @@ test "capture: a batch's layer output rows land at the batch's own rows of the n
     for (&ids, 0..) |*v, i| v.* = @intCast(i);
     var windows = try calib.fromLengths(t.allocator, &ids, &.{ 4, 4, 4 });
     defer windows.deinit();
-    var cap = Capture.init(t.allocator, io, mlx.gpuStream(), &windows, undefined, 0);
+    var cap = Capture.init(t.allocator, io, &windows, undefined, 0);
     defer cap.deinit();
     const hc = 2;
     const hidden = 3;
@@ -2530,17 +2439,17 @@ test "capture: a batch's layer output rows land at the batch's own rows of the n
     var rows: [8 * hc * hidden]u16 = undefined;
     for (&rows, 0..) |*v, i| v.* = @intCast(1000 + i);
     // The forward's own four-axis [batch, len, streams, hidden] output of windows 1 and 2.
-    const slot = mlx.mlx_array_new_data(&rows, &[_]c_int{ 2, 4, hc, hidden }, 4, .bfloat16);
-    defer _ = mlx.mlx_array_free(slot);
+    const slot = cooler_ops.newData(&rows, &.{ 2, 4, hc, hidden }, .bfloat16);
+    defer cooler_ops.free(slot);
     try cap.writeNext(st, .{ .first = 1, .count = 2, .len = 4 }, slot);
     var got: [8 * hc * hidden]u16 = undefined;
     try t.expectEqual(got.len * 2, try next.readPositionalAll(io, std.mem.sliceAsBytes(&got), 4 * hc * hidden * 2));
     try t.expectEqualSlices(u16, &rows, &got);
-    const wide = mlx.mlx_array_new_data(&rows, &[_]c_int{ 1, 4, hc, hidden }, 4, .float32);
-    defer _ = mlx.mlx_array_free(wide);
+    const wide = cooler_ops.newData(&rows, &.{ 1, 4, hc, hidden }, .float32);
+    defer cooler_ops.free(wide);
     try t.expectError(error.BoundaryDtype, cap.writeNext(st, .{ .first = 0, .count = 1, .len = 4 }, wide));
-    const short = mlx.mlx_array_new_data(&rows, &[_]c_int{ 1, 4, hc, hidden }, 4, .bfloat16);
-    defer _ = mlx.mlx_array_free(short);
+    const short = cooler_ops.newData(&rows, &.{ 1, 4, hc, hidden }, .bfloat16);
+    defer cooler_ops.free(short);
     try t.expectError(error.BoundaryRowsMismatch, cap.writeNext(st, .{ .first = 1, .count = 2, .len = 4 }, short));
 }
 
@@ -2556,7 +2465,7 @@ test "capture: a run stopped after any step of the boundary roll resumes with bo
     while (step <= 4) : (step += 1) {
         var tmp = t.tmpDir(.{});
         defer tmp.cleanup();
-        var cap = Capture.init(t.allocator, io, mlx.gpuStream(), &windows, undefined, 0);
+        var cap = Capture.init(t.allocator, io, &windows, undefined, 0);
         defer cap.deinit();
         cap.scratch = try tmp.dir.openDir(io, ".", .{ .iterate = true });
         cap.scratch_abs = try t.allocator.dupe(u8, "x");
@@ -2585,7 +2494,7 @@ test "capture: the in-run BF16 boundary rolls with the quantized one and drops t
     for (&ids, 0..) |*v, i| v.* = @intCast(i);
     var windows = try calib.fromLengths(t.allocator, &ids, &.{4});
     defer windows.deinit();
-    var cap = Capture.init(t.allocator, io, mlx.gpuStream(), &windows, undefined, 0);
+    var cap = Capture.init(t.allocator, io, &windows, undefined, 0);
     defer cap.deinit();
     cap.scratch = try tmp.dir.openDir(io, ".", .{ .iterate = true });
     cap.scratch_abs = try t.allocator.dupe(u8, "x");
@@ -2609,14 +2518,19 @@ test "capture: the in-run BF16 boundary rolls with the quantized one and drops t
 test "capture: a calibration window's forward runs on the cut Qwen pack, bound at the window's rows (QWEN4_TEST_MODEL)" {
     const t = std.testing;
     const dir = std.mem.span(std.c.getenv("QWEN4_TEST_MODEL") orelse return error.SkipZigTest);
-    try mlx.requireGpu();
-    var loaded = try kld.loadModel(t.io, t.allocator, .{ .model_dir = dir });
+    try metal_ctx.requireGpu();
+    const cap_was = cooler_ops.eng.uncapped();
+    defer {
+        cooler_ops.eng.capped(cap_was);
+        cooler_ops.eng.trim();
+    }
+    var loaded = try kld.loadModel(t.io, t.allocator, .{ .model_dir = dir, .force_cooler = true, .test_skip_warm = true });
     defer loaded.deinit();
     var ids: [8]u32 = undefined;
     for (&ids, 0..) |*v, i| v.* = @intCast((i * 7 + 3) % @as(usize, loaded.config.vocab_size));
     var windows = try calib.fromLengths(t.allocator, &ids, &.{@intCast(ids.len)});
     defer windows.deinit();
-    var cap = Capture.init(t.allocator, t.io, mlx.gpuStream(), &windows, undefined, 0);
+    var cap = Capture.init(t.allocator, t.io, &windows, undefined, 0);
     defer cap.deinit();
     cap.info = .{
         .pack_dir = std.Io.Dir.cwd(),

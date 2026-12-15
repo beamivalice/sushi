@@ -8,11 +8,12 @@
 const std = @import("std");
 const io_util = @import("mlx_host").io_util;
 const host = @import("mlx_host");
-const mlx = host.mlx;
 const api = @import("sushi_exl3");
 const format = api.format;
 const codebook_tables = api.codebook_tables;
-const capture_mod = @import("capture.zig");
+const cooler_ops = @import("cooler_ops.zig");
+const metal_ctx = @import("metal_ctx.zig");
+const metal_ops = @import("metal_ops.zig");
 const source = @import("source.zig");
 const convert = @import("convert.zig");
 const metal_search = @import("metal_search.zig");
@@ -30,7 +31,7 @@ const drv = @import("stq_driver.zig");
 
 const dsv = host.dsv41_model;
 const dsv_cfg = host.dsv41_config;
-const A = mlx.mlx_array;
+const A = cooler_ops.Arr;
 
 /// The recipe every DeepSeek-V4.1 STQ pack of this converter follows, unless `Options` says another rate.
 pub const default_trunk_rate = format.Rate{ .n = 64 };
@@ -125,20 +126,6 @@ const globals_file = drv.globals_file;
 const exists = drv.exists;
 pub const fileMatrix = drv.fileMatrix;
 pub const fileSize = drv.fileSize;
-
-/// MLX array file loader retained locally for `calibrateStages` until Wave 3 moves DSpark onto Cooler.
-fn fileArrayMlx(a: std.mem.Allocator, path: []const u8, rows: usize, cols: usize, dtype: mlx.mlx_dtype, itemsize: usize) !A {
-    const z = try a.dupeSentinel(u8, path, 0);
-    defer a.free(z);
-    const fd = std.c.open(z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-    if (fd < 0) return error.CaptureFileMissing;
-    defer _ = std.c.close(fd);
-    var pool = host.expert_io.IoPool.init(a, host.expert_io.IoPool.default_workers);
-    defer pool.deinit();
-    const shape = [_]c_int{ @intCast(rows), @intCast(cols) };
-    const t = try host.model_weights.readTensorArray(&pool, fd, 0, rows * cols * itemsize, &shape, dtype);
-    return t.array;
-}
 const readWhole = drv.readWhole;
 pub const hashCaptureFile = drv.hashCaptureFile;
 pub const readRoutes = drv.readRoutes;
@@ -775,12 +762,16 @@ fn convertExperts(a: std.mem.Allocator, io: std.Io, out: std.Io.Dir, src: *const
 /// input's X^T X on the GPU, and the main projection's.
 const StageTap = struct {
     a: std.mem.Allocator,
-    s: mlx.mlx_stream,
+    ctx: *metal_ctx.Ctx,
     layers: usize,
     stages: usize,
-    acc: [max_stages][kinds]A = @splat(@splat(.{ .ctx = null })),
+    acc: [max_stages][kinds]?metal_ctx.PoolEntry = @splat(@splat(null)),
+    acc_dims: [max_stages][kinds][3]usize = @splat(@splat(.{ 0, 0, 0 })),
+    acc_ndim: [max_stages][kinds]usize = @splat(@splat(0)),
     rows: [max_stages][kinds]u64 = @splat(@splat(0)),
-    main_acc: A = .{ .ctx = null },
+    main_acc: ?metal_ctx.PoolEntry = null,
+    main_dims: [3]usize = .{ 0, 0, 0 },
+    main_ndim: usize = 0,
     main_rows: u64 = 0,
     ffn_fd: [max_stages]std.c.fd_t = @splat(-1),
     route_fd: [max_stages]std.c.fd_t = @splat(-1),
@@ -793,59 +784,48 @@ const StageTap = struct {
     }
 
     fn deinit(self: *StageTap) void {
-        for (&self.acc) |*row| for (row) |*x| if (x.ctx != null) {
-            _ = mlx.mlx_array_free(x.*);
-            x.* = .{ .ctx = null };
+        for (&self.acc) |*row| for (row) |*x| if (x.*) |e| {
+            self.ctx.releasePooled(e);
+            x.* = null;
         };
-        if (self.main_acc.ctx != null) _ = mlx.mlx_array_free(self.main_acc);
+        if (self.main_acc) |e| {
+            self.ctx.releasePooled(e);
+            self.main_acc = null;
+        }
         for (self.ffn_fd, self.route_fd) |f, r| for ([2]std.c.fd_t{ f, r }) |fd| if (fd >= 0) {
             _ = std.c.close(fd);
         };
     }
 
-    fn gramInto(self: *StageTap, acc: *A, rows: *u64, x: A, grouped: bool) !void {
-        var sc = host.dsv41_scope.Scope.plain(self.a, self.s);
-        defer sc.deinit();
-        const shape = mlx.getShape(x);
-        var g: A = undefined;
-        if (grouped) {
-            const xf = try sc.astype(try sc.transpose(x, &.{ 1, 0, 2 }), .float32);
-            g = try sc.matmul(try sc.transpose(xf, &.{ 0, 2, 1 }), xf);
-            rows.* += @intCast(shape[0]);
-        } else {
-            const width: usize = @intCast(shape[shape.len - 1]);
-            const n = mlx.mlx_array_size(x) / width;
-            const xf = try sc.astype(try sc.reshape(x, &.{ @intCast(n), @intCast(width) }), .float32);
-            g = try sc.matmul(try sc.t2(xf), xf);
-            rows.* += n;
-        }
-        const total = if (acc.ctx != null) sc.out(try sc.add(acc.*, g)) else sc.out(g);
-        try mlx.check(mlx.mlx_array_eval(total));
-        if (acc.ctx != null) _ = mlx.mlx_array_free(acc.*);
-        acc.* = total;
+    fn gramInto(self: *StageTap, acc: *?metal_ctx.PoolEntry, dims: *[3]usize, ndim: *usize, rows: *u64, x: A, grouped: bool) !void {
+        const res = try cooler_ops.syrkIntoPool(self.ctx, x, grouped, acc);
+        dims.* = res.dims;
+        ndim.* = res.ndim;
+        rows.* += res.rows;
     }
 
     fn input(ctx: *anyopaque, layer: usize, kind: dsv.TapKind, x: A) anyerror!void {
         const self: *StageTap = @ptrCast(@alignCast(ctx));
         if (kind == .dspark_in) {
             if (layer != self.layers) return error.StageTapOutOfOrder;
-            return self.gramInto(&self.main_acc, &self.main_rows, x, false);
+            return self.gramInto(&self.main_acc, &self.main_dims, &self.main_ndim, &self.main_rows, x, false);
         }
         if (layer < self.layers or layer >= self.layers + self.stages) return error.StageTapOutOfOrder;
         const si = layer - self.layers;
         if (kind == .ffn_in) {
-            const bytes = try hostBytes(self.a, self.s, x);
+            const bytes = try cooler_ops.hostBytesAlloc(self.a, x);
             defer self.a.free(bytes);
             try writeFd(self.ffn_fd[si], bytes);
         }
-        try self.gramInto(&self.acc[si][@backingInt(kind)], &self.rows[si][@backingInt(kind)], x, kind == .wo_a_in);
+        const ki = @backingInt(kind);
+        try self.gramInto(&self.acc[si][ki], &self.acc_dims[si][ki], &self.acc_ndim[si][ki], &self.rows[si][ki], x, kind == .wo_a_in);
     }
 
     fn routes(ctx: *anyopaque, layer: usize, idx: A, wts: A) anyerror!void {
         _ = wts;
         const self: *StageTap = @ptrCast(@alignCast(ctx));
         if (layer < self.layers or layer >= self.layers + self.stages) return error.StageTapOutOfOrder;
-        const raw = try hostBytes(self.a, self.s, idx);
+        const raw = try cooler_ops.hostBytesAlloc(self.a, idx);
         defer self.a.free(raw);
         const n = raw.len / 4;
         const ids = try self.a.alloc(u16, n);
@@ -861,41 +841,28 @@ const StageTap = struct {
         var b = pack.ShardBuilder.init(self.a);
         defer b.deinit();
         for (0..self.stages) |si| for (0..kinds) |k| {
-            const acc = self.acc[si][k];
-            if (acc.ctx == null) continue;
+            const acc = self.acc[si][k] orelse continue;
             var nb: [96]u8 = undefined;
             const name = try std.fmt.bufPrint(&nb, "layers.{d}.{s}", .{ self.layers + si, @tagName(@as(dsv.TapKind, @fromBackingInt(@intCast(k)))) });
-            try addSum(&b, self.a, self.s, name, acc, self.rows[si][k]);
+            try addSum(&b, name, acc, self.acc_dims[si][k][0..self.acc_ndim[si][k]], self.rows[si][k]);
         };
         // Stage 0 holds the main projection.
-        if (self.main_acc.ctx != null) {
+        if (self.main_acc) |acc| {
             var nb: [96]u8 = undefined;
-            try addSum(&b, self.a, self.s, try std.fmt.bufPrint(&nb, "layers.{d}.main_in", .{self.layers}), self.main_acc, self.main_rows);
+            try addSum(&b, try std.fmt.bufPrint(&nb, "layers.{d}.main_in", .{self.layers}), acc, self.main_dims[0..self.main_ndim], self.main_rows);
         }
         try b.flush(io, dir, file, &.{.{ "producer", "dsv41 stage calibration" }});
     }
 };
 
-fn addSum(b: *pack.ShardBuilder, a: std.mem.Allocator, s: mlx.mlx_stream, name: []const u8, acc: A, rows: u64) !void {
-    const bytes = try hostBytes(a, s, acc);
-    defer a.free(bytes);
-    const shape = mlx.getShape(acc);
-    var dims: [3]usize = undefined;
-    for (shape, 0..) |d, i| dims[i] = @intCast(d);
-    try b.add(name, "F32", dims[0..shape.len], bytes);
+fn addSum(b: *pack.ShardBuilder, name: []const u8, acc: metal_ctx.PoolEntry, dims: []const usize, rows: u64) !void {
+    var elems: usize = 1;
+    for (dims) |d| elems *= d;
+    const bytes = acc.buf.bytes()[0 .. elems * @sizeOf(f32)];
+    try b.add(name, "F32", dims, bytes);
     var nb: [128]u8 = undefined;
     const r: i64 = @intCast(rows);
     try b.add(try std.fmt.bufPrint(&nb, "{s}.rows", .{name}), "I64", &.{1}, std.mem.asBytes(&r));
-}
-
-fn hostBytes(a: std.mem.Allocator, s: mlx.mlx_stream, x: A) ![]u8 {
-    var c = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(c);
-    try mlx.check(mlx.mlx_contiguous(&c, x, false, s));
-    try mlx.check(mlx.mlx_array_eval(c));
-    const n = mlx.mlx_array_size(c) * mlx.mlx_array_itemsize(c);
-    const data: [*]const u8 = @ptrCast(mlx.mlx_array_data_uint8(c) orelse return error.MlxArrayDataNull);
-    return a.dupe(u8, data[0..n]);
 }
 
 fn writeFd(fd: std.c.fd_t, bytes: []const u8) !void {
@@ -950,15 +917,27 @@ fn decodeTokensBin(a: std.mem.Allocator, tok_raw: []const u8) ![]u32 {
     return all_ids;
 }
 
-/// Runs the stages over every window's stored main rows; writes `<dspark_dir>/ffn-in-S.bf16`, `route-S.u16` and
-/// `sums.safetensors`, and `done` last.
-fn calibrateStages(a: std.mem.Allocator, io: std.Io, s: mlx.mlx_stream, opts: *const Options, cfg: *const dsv_cfg.Config, dspark_dir: []const u8, sink: ?Sink) !void {
+/// Runs the stages over every window's stored main rows on Sushi Cooler; writes `<dspark_dir>/ffn-in-S.bf16`,
+/// `route-S.u16` and `sums.safetensors`, and `done` last.
+fn calibrateStages(a: std.mem.Allocator, io: std.Io, opts: *const Options, cfg: *const dsv_cfg.Config, dspark_dir: []const u8, sink: ?Sink) !void {
     const c = cfg;
+    const cap_was = cooler_ops.eng.uncapped();
+    defer cooler_ops.eng.capped(cap_was);
+    const was_own = cooler_ops.eng.own_weights;
+    cooler_ops.eng.own_weights = true;
+    defer cooler_ops.eng.own_weights = was_own;
+
     var w = try host.dsv41_source.loadResident(io, a, opts.model_dir, .{ .experts = false, .dspark = true });
     defer w.deinit();
-    const m = try dsv.init(a, c.*, &w, opts.model_dir, s, .{ .act = .bfloat16, .qat = true, .experts = false, .dspark = true });
+    const m = try dsv.init(a, c.*, &w, opts.model_dir, cooler_ops.stream(), .{ .act = .bfloat16, .qat = true, .experts = false, .dspark = true, .on_engine = true });
     defer m.deinit();
-    var stap = StageTap{ .a = a, .s = s, .layers = c.layers, .stages = c.n_mtp };
+    const own = dsv.ownBegin(m);
+    defer dsv.ownEnd(m, own);
+    const lent = dsv.lendOwn(m);
+    defer lent.end();
+
+    const mctx = try metal_ctx.default();
+    var stap = StageTap{ .a = a, .ctx = mctx, .layers = c.layers, .stages = c.n_mtp };
     defer stap.deinit();
     if (c.n_mtp > StageTap.max_stages) return error.TooManyStages;
     for (0..c.n_mtp) |si| {
@@ -978,16 +957,14 @@ fn calibrateStages(a: std.mem.Allocator, io: std.Io, s: mlx.mlx_stream, opts: *c
     const all_ids = try decodeTokensBin(a, tok_raw);
     defer a.free(all_ids);
     const targets = c.dspark.targets[0..c.dspark.n_targets];
-    var maps: [dsv_cfg.max_targets]A = undefined;
+    var maps: [dsv_cfg.max_targets]metal_ops.MappedMatrix = undefined;
     var mapped: usize = 0;
-    defer for (maps[0..mapped]) |x| {
-        _ = mlx.mlx_array_free(x);
-    };
+    defer for (maps[0..mapped]) |*x| x.deinit();
     for (targets) |t| {
         const p = try std.fmt.allocPrint(a, "{s}/dspark-in-{d:0>2}.bf16", .{ opts.capture_dir, t });
         defer a.free(p);
         if (try fileSize(a, p) != all_ids.len * c.dim * 2) return error.CaptureRowsMismatch;
-        maps[mapped] = try fileArrayMlx(a, p, all_ids.len, c.dim, .bfloat16, 2);
+        maps[mapped] = try fileMatrix(a, p, all_ids.len, c.dim, .bf16);
         mapped += 1;
     }
     const anchors = try a.alloc(usize, opts.anchor_batch);
@@ -995,12 +972,20 @@ fn calibrateStages(a: std.mem.Allocator, io: std.Io, s: mlx.mlx_stream, opts: *c
     var done_windows: usize = 0;
     for (windows) |win| {
         if (win.offset + win.len > all_ids.len) return error.CaptureWindowsInvalid;
-        var sc = host.dsv41_scope.Scope.plain(a, s);
-        defer sc.deinit();
-        var parts: [dsv_cfg.max_targets]A = undefined;
-        for (maps[0..mapped], 0..) |mp, i| parts[i] = try sc.slice(mp, 0, win.offset, win.offset + win.len);
-        const main_rows = try sc.contiguous(try sc.concat(parts[0..mapped], -1));
-        try mlx.check(mlx.mlx_array_eval(main_rows));
+        const row_bytes = c.dim * 2;
+        const joined_row_bytes = mapped * row_bytes;
+        const win_bytes = try a.alloc(u8, win.len * joined_row_bytes);
+        defer a.free(win_bytes);
+        for (maps[0..mapped], 0..) |mp, ti| {
+            const src_all = mp.buf.bytes();
+            for (0..win.len) |r| {
+                const src_off = (win.offset + r) * row_bytes;
+                const dst_off = r * joined_row_bytes + ti * row_bytes;
+                @memcpy(win_bytes[dst_off .. dst_off + row_bytes], src_all[src_off .. src_off + row_bytes]);
+            }
+        }
+        const main_rows = cooler_ops.newData(win_bytes.ptr, &[_]c_int{ @intCast(win.len), @intCast(mapped * c.dim) }, .bfloat16);
+        defer cooler_ops.free(main_rows);
         const ids = all_ids[win.offset..][0..win.len];
         var p: usize = 1;
         while (p < win.len) {
@@ -1019,6 +1004,7 @@ fn calibrateStages(a: std.mem.Allocator, io: std.Io, s: mlx.mlx_stream, opts: *c
     try stap.write(io, dir, "sums.safetensors");
     for (stap.ffn_fd, stap.route_fd) |f, r| for ([2]std.c.fd_t{ f, r }) |fd| if (fd >= 0) shard_mod.fullSync(fd) catch return error.StageWriteFailed;
     try shard_mod.writeAtomicSynced(io, dir, "done", "");
+    cooler_ops.eng.trim();
 }
 
 // ── the pack ────────────────────────────────────────────────────────────────────────────────────────
@@ -1135,7 +1121,7 @@ fn seconds(since: std.Io.Timestamp, io: std.Io) f64 {
     return @as(f64, @floatFromInt(since.untilNow(io, .awake).nanoseconds)) / 1e9;
 }
 
-pub fn run(a: std.mem.Allocator, io: std.Io, s: mlx.mlx_stream, opts: Options, sink: ?Sink) !Summary {
+pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summary {
     const cwd = std.Io.Dir.cwd();
     var src_dir = try cwd.openDir(io, opts.model_dir, .{ .iterate = true });
     defer src_dir.close(io);
@@ -1277,7 +1263,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, s: mlx.mlx_stream, opts: Options, s
     try async_writer.wait();
     if (opts.only_layers != null) return summary;
 
-    if (cfg.n_mtp > 0 and cfg.dspark.block > 0) try convertStages(a, io, s, &opts, &cfg, &src, out, pool, &summary, sink);
+    if (cfg.n_mtp > 0 and cfg.dspark.block > 0) try convertStages(a, io, &opts, &cfg, &src, out, pool, &summary, sink);
 
     if (!exists(io, out, globals_file)) {
         const t0 = std.Io.Timestamp.now(io, .awake);
@@ -1335,7 +1321,7 @@ fn writeEmbed(tw: *TrunkWriter) !void {
     try tw.mark("embed.weight");
 }
 
-fn convertStages(a: std.mem.Allocator, io: std.Io, s: mlx.mlx_stream, opts: *const Options, cfg: *const dsv_cfg.Config, src: *const source.SafetensorsSource, out: std.Io.Dir, pool: *pool_mod.Pool, summary: *Summary, sink: ?Sink) !void {
+fn convertStages(a: std.mem.Allocator, io: std.Io, opts: *const Options, cfg: *const dsv_cfg.Config, src: *const source.SafetensorsSource, out: std.Io.Dir, pool: *pool_mod.Pool, summary: *Summary, sink: ?Sink) !void {
     const dspark_dir = try std.fmt.allocPrint(a, "{s}/.dspark", .{opts.out_dir});
     defer a.free(dspark_dir);
     try io_util.makeDirPath(io, dspark_dir);
@@ -1346,14 +1332,12 @@ fn convertStages(a: std.mem.Allocator, io: std.Io, s: mlx.mlx_stream, opts: *con
         if (!exists(io, out, try stageExpertsFile(&eb, @intCast(si))) or !exists(io, out, try stageTrunkFile(&tb, @intCast(si)))) all_done = false;
     }
     if (all_done) return;
-    // Enforce MLX_ENABLE_TF32=0 (and probe MLX precision) before DSpark calibration runs any MLX forward pass.
-    try capture_mod.enforceTf32Off();
     {
         var dd = try std.Io.Dir.cwd().openDir(io, dspark_dir, .{});
         defer dd.close(io);
         if (!exists(io, dd, "done")) {
             const t0 = std.Io.Timestamp.now(io, .awake);
-            try calibrateStages(a, io, s, opts, cfg, dspark_dir, sink);
+            try calibrateStages(a, io, opts, cfg, dspark_dir, sink);
             say(sink, "dspark calibration: {d:.1} s", .{seconds(t0, io)});
         }
     }
@@ -1443,6 +1427,8 @@ fn loadTiny(a: std.mem.Allocator, io: std.Io, root: []const u8) !*host.kld.Loade
     config.expert_streaming = true;
     config.expert_cache_bytes = 64 << 20;
     config.expert_source_dir = try a.dupe(u8, root);
+    config.test_skip_warm = true;
+    host.cooler_side.forTest(&config, true);
     l.* = .{ .allocator = a, .io = io, .config = config, .tok = try host.tokenizer.loadTokenizer(io, a, root), .chat_config = undefined, .weights = undefined, .xfm = undefined };
     errdefer l.tok.deinit();
     l.weights = try host.model_weights.loadWeightsForConfig(io, a, root, &l.config, false);
@@ -1461,10 +1447,15 @@ fn freeTiny(a: std.mem.Allocator, l: *host.kld.Loaded) void {
 
 fn lastLogits(a: std.mem.Allocator, l: *host.kld.Loaded, ids: []const u32) ![]f32 {
     const m = l.xfm.arch_state.dsv41.model.?;
+    const own = dsv.ownBegin(m);
+    defer dsv.ownEnd(m, own);
+    const lent = dsv.lendOwn(m);
+    defer lent.end();
     const logits = try dsv.extend(m, ids, .last);
-    defer _ = mlx.mlx_array_free(logits);
-    const n = mlx.mlx_array_size(logits);
-    const data = mlx.mlx_array_data_float32(logits) orelse return error.MlxArrayDataNull;
+    defer cooler_ops.free(logits);
+    try cooler_ops.eval(logits);
+    const n = cooler_ops.size(logits);
+    const data = cooler_ops.eng.data(f32, logits) orelse return error.CoolerDataNull;
     return a.dupe(f32, data[0..n]);
 }
 
@@ -1602,7 +1593,7 @@ fn expectSamePack(a: std.mem.Allocator, io: std.Io, want_dir: []const u8, got_di
 
 fn convertTiny(recipe: TinyRecipe) !void {
     const src_env = std.c.getenv("DSV41_STQ_SRC") orelse return error.SkipZigTest;
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (metal_ctx.noGpuBackend()) return error.SkipZigTest;
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     var tmp = testing.tmpDir(.{});
@@ -1662,7 +1653,7 @@ fn convertTiny(recipe: TinyRecipe) !void {
     defer a.free(out_dir);
     const calib = try std.fmt.allocPrint(a, "{s}/calib", .{cap_dir});
     defer a.free(calib);
-    const summary = try run(a, io, mlx.gpuStream(), .{
+    const summary = try run(a, io, .{
         .model_dir = src_root,
         .out_dir = out_dir,
         .capture_dir = calib,
@@ -1690,10 +1681,10 @@ fn convertTiny(recipe: TinyRecipe) !void {
         const again: Options = .{ .model_dir = src_root, .out_dir = out2, .capture_dir = calib, .rate = .{ .n = 32 }, .plan = &plan, .min_rows = 1, .version = "test", .anchor_stride = 3, .anchor_batch = 8, .trunk_rate = recipe.trunk, .drafter_rate = recipe.drafter, .drafter_experts_rate = recipe.drafter_experts };
         var first = again;
         first.only_layers = &cut;
-        _ = try run(a, io, mlx.gpuStream(), first, null);
+        _ = try run(a, io, first, null);
         var second = again;
         second.resuming = true;
-        const rest = try run(a, io, mlx.gpuStream(), second, null);
+        const rest = try run(a, io, second, null);
         try testing.expectEqual(@as(usize, cut.len), rest.layers_reused);
         try expectSamePack(a, io, out_dir, out2);
     }
@@ -1701,7 +1692,7 @@ fn convertTiny(recipe: TinyRecipe) !void {
     try testing.expectEqual(@as(usize, 0), summary.trunk_identity);
 
     // A rerun into the finished pack is refused and leaves it as it is.
-    try testing.expectError(error.ResumePackComplete, run(a, io, mlx.gpuStream(), .{ .model_dir = src_root, .out_dir = out_dir, .capture_dir = calib, .rate = .{ .n = 32 }, .plan = &plan, .min_rows = 1, .version = "test", .resuming = true, .anchor_stride = 3, .anchor_batch = 8, .trunk_rate = recipe.trunk, .drafter_rate = recipe.drafter, .drafter_experts_rate = recipe.drafter_experts }, null));
+    try testing.expectError(error.ResumePackComplete, run(a, io, .{ .model_dir = src_root, .out_dir = out_dir, .capture_dir = calib, .rate = .{ .n = 32 }, .plan = &plan, .min_rows = 1, .version = "test", .resuming = true, .anchor_stride = 3, .anchor_batch = 8, .trunk_rate = recipe.trunk, .drafter_rate = recipe.drafter, .drafter_experts_rate = recipe.drafter_experts }, null));
 
     const ids = [_]u32{ 3, 17, 42, 9, 100, 5, 77, 31, 64, 12, 8, 150 };
     const want = blk: {
@@ -1907,7 +1898,7 @@ test "encoder v41: --resume into a missing, empty, or stateless --out refuses wi
     const missing = try std.fmt.allocPrint(a, "{s}/missing", .{root});
     defer a.free(missing);
     const base_opts: Options = .{ .model_dir = model_dir, .out_dir = missing, .capture_dir = calib_dir, .rate = .{ .n = 32 }, .version = "test", .resuming = true };
-    try testing.expectError(error.ResumeNothingToResume, run(a, io, mlx.gpuStream(), base_opts, null));
+    try testing.expectError(error.ResumeNothingToResume, run(a, io, base_opts, null));
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "missing", .{}));
 
     try tmp.dir.createDirPath(io, "empty");
@@ -1915,7 +1906,7 @@ test "encoder v41: --resume into a missing, empty, or stateless --out refuses wi
     defer a.free(empty_out);
     var empty_opts = base_opts;
     empty_opts.out_dir = empty_out;
-    try testing.expectError(error.ResumeNothingToResume, run(a, io, mlx.gpuStream(), empty_opts, null));
+    try testing.expectError(error.ResumeNothingToResume, run(a, io, empty_opts, null));
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "empty/" ++ progress_name, .{}));
 
     try tmp.dir.createDirPath(io, "stray");
@@ -1924,7 +1915,7 @@ test "encoder v41: --resume into a missing, empty, or stateless --out refuses wi
     defer a.free(stray_out);
     var stray_opts = base_opts;
     stray_opts.out_dir = stray_out;
-    try testing.expectError(error.ResumeNothingToResume, run(a, io, mlx.gpuStream(), stray_opts, null));
+    try testing.expectError(error.ResumeNothingToResume, run(a, io, stray_opts, null));
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "stray/" ++ progress_name, .{}));
 
     try tmp.dir.createDirPath(io, "done");
@@ -1933,7 +1924,7 @@ test "encoder v41: --resume into a missing, empty, or stateless --out refuses wi
     defer a.free(done_out);
     var done_opts = base_opts;
     done_opts.out_dir = done_out;
-    try testing.expectError(error.ResumePackComplete, run(a, io, mlx.gpuStream(), done_opts, null));
+    try testing.expectError(error.ResumePackComplete, run(a, io, done_opts, null));
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "done/" ++ progress_name, .{}));
 
     // Regression: --resume refuses a truncated shard whose on-disk payload is shorter than data_offsets.
@@ -1958,7 +1949,7 @@ test "encoder v41: --resume into a missing, empty, or stateless --out refuses wi
     const full = try trunc_dir.readFileAlloc(io, "model-trunk-00.safetensors", a, .limited(1 << 20));
     defer a.free(full);
     try trunc_dir.writeFile(io, .{ .sub_path = "model-trunk-00.safetensors", .data = full[0 .. full.len - 1] });
-    try testing.expectError(error.TruncatedSafetensors, run(a, io, mlx.gpuStream(), trunc_opts, null));
+    try testing.expectError(error.TruncatedSafetensors, run(a, io, trunc_opts, null));
 }
 
 test "encoder v41: post-config.json finalization removes .dspark and progress file and preserves them on write failure" {

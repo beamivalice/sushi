@@ -83,6 +83,10 @@ pub const Options = struct {
     pause_file: []const u8 = "",
     /// Offline encoder capture opts out of Sushi Cooler when MLX linear taps (`trunk.Grams`) are armed.
     disable_cooler: bool = false,
+    /// Force Sushi Cooler on supported architectures even in `builtin.is_test` builds (e.g. encoder capture).
+    force_cooler: bool = false,
+    /// Skip Cooler warmup probes in `builtin.is_test` builds (light throwaway loads in encoder tests).
+    test_skip_warm: bool = false,
     /// Looped-reasoning launch flags (`--loop [<dir>|off]`, `--no-loop`, `--loop-depth`, `--loopcd-omega`,
     /// `--loopcd-ref`, `--loop-exit-cos`) shared with `sushi serve` (`cli_flags.LaunchArgs.loop`).
     loop: loop_spec.LoopSpec = .{},
@@ -492,6 +496,8 @@ pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) !*Load
     }
     applyKldModelSettings(io, allocator, &self.config, opts);
     if (opts.disable_cooler) cooler_side.stamp(&self.config, false, true);
+    if (opts.force_cooler) cooler_side.forTest(&self.config, true);
+    if (opts.test_skip_warm) self.config.test_skip_warm = true;
     // `kld` runs on the Sushi Cooler engine (`qwen4_cooler`/`dsv41` `coolerGap` is null there), exactly like `serve`,
     // so `arch_flags.supportsLoop` is true on a loop-capable arch and `applyModelSettings`'s
     // `settings_resolve.resolveLoop` resolved `--loop`/`--no-loop`/`--loop-depth`/`--loopcd-*` against
@@ -540,12 +546,14 @@ pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) !*Load
         });
     }
 
-    var metal_available: bool = false;
-    try mlx.check(mlx.mlx_metal_is_available(&metal_available));
-    if (metal_available) {
-        const gpu = mlx.mlx_device_new_type(.gpu, 0);
-        defer _ = mlx.mlx_device_free(gpu);
-        try mlx.check(mlx.mlx_set_default_device(gpu));
+    if (!cooler_side.onEngine(&self.config)) {
+        var metal_available: bool = false;
+        try mlx.check(mlx.mlx_metal_is_available(&metal_available));
+        if (metal_available) {
+            const gpu = mlx.mlx_device_new_type(.gpu, 0);
+            defer _ = mlx.mlx_device_free(gpu);
+            try mlx.check(mlx.mlx_set_default_device(gpu));
+        }
     }
 
     self.tok = try tokenizer_mod.loadTokenizer(io, allocator, opts.model_dir);

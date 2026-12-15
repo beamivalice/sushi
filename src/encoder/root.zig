@@ -4,6 +4,7 @@ pub const capture = @import("capture.zig");
 pub const calib = @import("calib.zig");
 pub const cli = @import("cli.zig");
 pub const convert = @import("convert.zig");
+pub const cooler_ops = @import("cooler_ops.zig");
 pub const driver = @import("driver.zig");
 pub const dsv41 = @import("dsv41.zig");
 pub const dsv41_dspark_fold = @import("dsv41_dspark_fold.zig");
@@ -47,6 +48,7 @@ test {
     _ = calib;
     _ = cli;
     _ = convert;
+    _ = cooler_ops;
     _ = driver;
     _ = dsv41;
     _ = dsv41_dspark_fold;

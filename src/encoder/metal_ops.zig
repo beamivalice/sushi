@@ -180,6 +180,7 @@ const ops_entries = [_][:0]const u8{
     "gather_bf16",
     "fused_swiglu_clamp_f32",
     "syrk_ata_f32",
+    "syrk_grouped_ata_f32",
     "gemm_f32_nn",
     "gemm_f32_tn",
     "gemm_f32_nt",
@@ -193,6 +194,7 @@ pub const Pipelines = struct {
     gather_bf16: metal.Pipeline,
     fused_swiglu_clamp_f32: metal.Pipeline,
     syrk_ata_f32: metal.Pipeline,
+    syrk_grouped_ata_f32: metal.Pipeline,
     gemm_f32_nn: metal.Pipeline,
     gemm_f32_tn: metal.Pipeline,
     gemm_f32_nt: metal.Pipeline,
@@ -208,6 +210,7 @@ pub fn pipelines(ctx: *metal_ctx.Ctx) (metal.Error || error{OutOfMemory})!Pipeli
         .gather_bf16 = ctx.getCached(ops_prefix ++ ":gather_bf16").?,
         .fused_swiglu_clamp_f32 = ctx.getCached(ops_prefix ++ ":fused_swiglu_clamp_f32").?,
         .syrk_ata_f32 = ctx.getCached(ops_prefix ++ ":syrk_ata_f32").?,
+        .syrk_grouped_ata_f32 = ctx.getCached(ops_prefix ++ ":syrk_grouped_ata_f32").?,
         .gemm_f32_nn = ctx.getCached(ops_prefix ++ ":gemm_f32_nn").?,
         .gemm_f32_tn = ctx.getCached(ops_prefix ++ ":gemm_f32_tn").?,
         .gemm_f32_nt = ctx.getCached(ops_prefix ++ ":gemm_f32_nt").?,
@@ -236,6 +239,17 @@ const SyrkParams = extern struct {
     n: u32,
     nb: u32,
     is_bf16: u32,
+    scale: f32,
+    beta: f32,
+};
+
+const SyrkGroupedParams = extern struct {
+    m: u32,
+    groups: u32,
+    n: u32,
+    nb: u32,
+    is_bf16: u32,
+    _pad: u32 = 0,
     scale: f32,
     beta: f32,
 };
@@ -380,6 +394,42 @@ pub fn encodeSyrkAta(
     pass.buffer(c_buf, c_offset, 1);
     pass.constant(p, 2);
     pass.dispatchGroups(.{ .x = n_tri }, .{ .x = 128 });
+}
+
+/// Encodes grouped upper-triangle blocked SYRK:
+/// `C[g, n, n] = scale * (A[:, g, :]^T @ A[:, g, :]) + beta * C[g, n, n]`
+/// where `A` is row-major `[m, groups, n]` (`f32` or `bf16`) and `C` is `[groups, n, n]` (`f32`).
+pub fn encodeSyrkGroupedAta(
+    pass: metal.Pass,
+    pipes: Pipelines,
+    a_buf: metal.Buffer,
+    a_offset: usize,
+    a_dtype: DType,
+    c_buf: metal.Buffer,
+    c_offset: usize,
+    m: usize,
+    groups: usize,
+    n: usize,
+    scale: f32,
+    beta: f32,
+) void {
+    if (groups == 0 or n == 0) return;
+    const nb: usize = (n + 63) / 64;
+    const n_tri: usize = nb * (nb + 1) / 2;
+    const p = SyrkGroupedParams{
+        .m = @intCast(m),
+        .groups = @intCast(groups),
+        .n = @intCast(n),
+        .nb = @intCast(nb),
+        .is_bf16 = @intFromBool(a_dtype == .bf16),
+        .scale = scale,
+        .beta = beta,
+    };
+    pass.pipeline(pipes.syrk_grouped_ata_f32);
+    pass.buffer(a_buf, a_offset, 0);
+    pass.buffer(c_buf, c_offset, 1);
+    pass.constant(p, 2);
+    pass.dispatchGroups(.{ .x = n_tri, .y = groups }, .{ .x = 128 });
 }
 
 /// Encodes exact IEEE-754 FP32 GEMM: `C[m, n] = alpha * op(A) @ op(B) + beta * C`.
@@ -771,6 +821,131 @@ const ops_msl: [:0]const u8 =
     \\                        if (p.beta != 0.0f) val += p.beta * C[ulong(gr) * n_ul + gc];
     \\                        C[ulong(gr) * n_ul + gc] = val;
     \\                        if (gr != gc) C[ulong(gc) * n_ul + gr] = val;
+    \\                    }
+    \\                }
+    \\            }
+    \\            simdgroup_barrier(mem_flags::mem_threadgroup);
+    \\        }
+    \\    }
+    \\}
+    \\
+    \\struct SyrkGroupedParams {
+    \\    uint m;
+    \\    uint groups;
+    \\    uint n;
+    \\    uint nb;
+    \\    uint is_bf16;
+    \\    uint _pad;
+    \\    float scale;
+    \\    float beta;
+    \\};
+    \\
+    \\// Grouped upper-triangle blocked simdgroup_float8x8 SYRK:
+    \\// C[g, n, n] = scale * (A[:, g, :]^T @ A[:, g, :]) + beta * C[g, n, n],
+    \\// where A is [m, groups, n] (f32 or bf16). Writes bitwise-symmetric output.
+    \\kernel void syrk_grouped_ata_f32(
+    \\    const device uchar* a_raw [[buffer(0)]],
+    \\    device float* C [[buffer(1)]],
+    \\    constant SyrkGroupedParams& p [[buffer(2)]],
+    \\    uint2 tg_pos [[threadgroup_position_in_grid]],
+    \\    uint2 tid2 [[thread_position_in_threadgroup]],
+    \\    uint sg_id [[simdgroup_index_in_threadgroup]],
+    \\    uint lane [[thread_index_in_simdgroup]]) {
+    \\    const uint tg_id = tg_pos.x;
+    \\    const uint g_idx = tg_pos.y;
+    \\    const uint tid = tid2.x;
+    \\    const uint n_tri = p.nb * (p.nb + 1u) / 2u;
+    \\    if (tg_id >= n_tri || g_idx >= p.groups) return;
+    \\    const uint rem = n_tri - 1u - tg_id;
+    \\    uint r_idx = uint((sqrt(8.0f * float(rem) + 1.0f) - 1.0f) * 0.5f);
+    \\    while ((r_idx + 1u) * (r_idx + 2u) / 2u <= rem) r_idx++;
+    \\    while (r_idx * (r_idx + 1u) / 2u > rem) r_idx--;
+    \\    const uint bi = p.nb - 1u - r_idx;
+    \\    const uint bj = p.nb - 1u - (rem - r_idx * (r_idx + 1u) / 2u);
+    \\    const uint row0 = bi * 64u;
+    \\    const uint col0 = bj * 64u;
+    \\    const bool diag = (bi == bj);
+    \\
+    \\    const uint sg_r = sg_id >> 1u;
+    \\    const uint sg_c = sg_id & 1u;
+    \\
+    \\    threadgroup float As[32][68];
+    \\    threadgroup float Bs[32][68];
+    \\    threadgroup float OutTile[4][64];
+    \\
+    \\    simdgroup_float8x8 acc[4][4];
+    \\    for (uint ir = 0; ir < 4; ++ir)
+    \\        for (uint ic = 0; ic < 4; ++ic)
+    \\            acc[ir][ic] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    \\
+    \\    const device float* Af = (const device float*)a_raw;
+    \\    const device bfloat* Ab = (const device bfloat*)a_raw;
+    \\
+    \\    const uint rk = tid >> 4u;
+    \\    const uint rc = (tid & 15u) * 4u;
+    \\    const ulong n_ul = ulong(p.n);
+    \\    const ulong g_ul = ulong(p.groups);
+    \\    const ulong g_off = ulong(g_idx);
+    \\    const ulong c_base = g_off * n_ul * n_ul;
+    \\
+    \\    for (uint k0 = 0; k0 < p.m; k0 += 32u) {
+    \\        for (uint s = 0; s < 4u; ++s) {
+    \\            const uint k = rk + s * 8u;
+    \\            const uint gk = k0 + k;
+    \\            const bool k_ok = (gk < p.m);
+    \\            const ulong base_row = (ulong(gk) * g_ul + g_off) * n_ul;
+    \\            for (uint d = 0; d < 4u; ++d) {
+    \\                const uint c_a = row0 + rc + d;
+    \\                float va = 0.0f;
+    \\                if (k_ok && c_a < p.n) {
+    \\                    va = (p.is_bf16 != 0u) ? float(Ab[base_row + c_a]) : Af[base_row + c_a];
+    \\                }
+    \\                As[k][rc + d] = va;
+    \\                if (!diag) {
+    \\                    const uint c_b = col0 + rc + d;
+    \\                    float vb = 0.0f;
+    \\                    if (k_ok && c_b < p.n) {
+    \\                        vb = (p.is_bf16 != 0u) ? float(Ab[base_row + c_b]) : Af[base_row + c_b];
+    \\                    }
+    \\                    Bs[k][rc + d] = vb;
+    \\                }
+    \\            }
+    \\        }
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\
+    \\        for (uint kk = 0; kk < 32u; kk += 8u) {
+    \\            simdgroup_float8x8 af[4];
+    \\            simdgroup_float8x8 bf[4];
+    \\            for (uint ir = 0; ir < 4u; ++ir)
+    \\                simdgroup_load(af[ir], &As[kk][sg_r * 32u + ir * 8u], 68, ulong2(0, 0), true);
+    \\            for (uint ic = 0; ic < 4u; ++ic) {
+    \\                if (diag) {
+    \\                    simdgroup_load(bf[ic], &As[kk][sg_c * 32u + ic * 8u], 68, ulong2(0, 0), false);
+    \\                } else {
+    \\                    simdgroup_load(bf[ic], &Bs[kk][sg_c * 32u + ic * 8u], 68, ulong2(0, 0), false);
+    \\                }
+    \\            }
+    \\            for (uint ir = 0; ir < 4u; ++ir)
+    \\                for (uint ic = 0; ic < 4u; ++ic)
+    \\                    simdgroup_multiply_accumulate(acc[ir][ic], af[ir], bf[ic], acc[ir][ic]);
+    \\        }
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    }
+    \\
+    \\    for (uint ir = 0; ir < 4u; ++ir) {
+    \\        for (uint ic = 0; ic < 4u; ++ic) {
+    \\            simdgroup_store(acc[ir][ic], &OutTile[sg_id][0], 8);
+    \\            simdgroup_barrier(mem_flags::mem_threadgroup);
+    \\            for (uint pass_i = 0; pass_i < 2u; ++pass_i) {
+    \\                const uint idx = lane + pass_i * 32u;
+    \\                const uint gr = row0 + sg_r * 32u + ir * 8u + (idx >> 3u);
+    \\                const uint gc = col0 + sg_c * 32u + ic * 8u + (idx & 7u);
+    \\                if (gr < p.n && gc < p.n) {
+    \\                    if (!diag || gr <= gc) {
+    \\                        float val = p.scale * OutTile[sg_id][idx];
+    \\                        if (p.beta != 0.0f) val += p.beta * C[c_base + ulong(gr) * n_ul + gc];
+    \\                        C[c_base + ulong(gr) * n_ul + gc] = val;
+    \\                        if (gr != gc) C[c_base + ulong(gc) * n_ul + gr] = val;
     \\                    }
     \\                }
     \\            }
@@ -1482,5 +1657,39 @@ test "metal_ops: BF16->FP32 GEMM, gather_cast_f32, fused_swiglu_clamp_f32, relEr
             }
         }
         try testing.expectApproxEqRel(num / den, got, 1e-4);
+    }
+
+    // 4. Grouped SYRK [m=77, groups=4, n=69] (BF16 input + beta=1.0 accum) matches CPU f64.
+    {
+        const M: usize = 77;
+        const G: usize = 4;
+        const N: usize = 69;
+        const a_bf16 = try testing.allocator.alloc(u16, M * G * N);
+        defer testing.allocator.free(a_bf16);
+        for (a_bf16) |*v| v.* = bf16FromF32(rng.floatNorm(f32) * 0.5);
+        var ma = try uploadBf16(ctx, a_bf16, M * G, N);
+        defer ma.deinit();
+        const c_entry = try ctx.acquirePooled(G * N * N * @sizeOf(f32));
+        defer ctx.releasePooled(c_entry);
+        const pass = try ctx.beginSecondary();
+        encodeSyrkGroupedAta(pass, pipes, ma.entry.buf, 0, .bf16, c_entry.buf, 0, M, G, N, 1.0, 0.0);
+        barrierIfM3(pass);
+        encodeSyrkGroupedAta(pass, pipes, ma.entry.buf, 0, .bf16, c_entry.buf, 0, M, G, N, 0.5, 1.0);
+        try pass.commit().wait();
+        const got: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, c_entry.buf.bytes()[0 .. G * N * N * @sizeOf(f32)]));
+        for (0..G) |g| {
+            for (0..N) |i| {
+                for (0..N) |j| {
+                    try testing.expectEqual(got[g * N * N + i * N + j], got[g * N * N + j * N + i]);
+                    var dot: f64 = 0;
+                    for (0..M) |k| {
+                        const ai: f64 = f32FromBf16(a_bf16[(k * G + g) * N + i]);
+                        const aj: f64 = f32FromBf16(a_bf16[(k * G + g) * N + j]);
+                        dot += ai * aj;
+                    }
+                    try testing.expectApproxEqAbs(@as(f32, @floatCast(1.5 * dot)), got[g * N * N + i * N + j], 5e-4);
+                }
+            }
+        }
     }
 }

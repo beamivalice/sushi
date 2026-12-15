@@ -1806,8 +1806,17 @@ test "driver: a PAIR1 pack stamps pair1-w16-v1, and the engine's served MoE deco
     try t.expectEqualStrings("pair1", shard_file.metadata.get("codebook").?);
     try t.expectEqualStrings("16", shard_file.metadata.get("window").?);
 
-    const mlx = @import("mlx_host").mlx;
-    const s = mlx.gpuStream();
+    const cooler_ops = @import("cooler_ops.zig");
+    cooler_ops.eng.hold();
+    defer cooler_ops.eng.unhold();
+    const cap_was = cooler_ops.eng.uncapped();
+    defer {
+        cooler_ops.eng.capped(cap_was);
+        cooler_ops.eng.trim();
+    }
+    const es = cooler_ops.eng.enter(cooler_ops.stream());
+    defer es.end();
+    const s = cooler_ops.stream();
     const dim = 128;
     const rate = format.Rate{ .n = 32 };
     const expert = 1;
@@ -1817,9 +1826,9 @@ test "driver: a PAIR1 pack stamps pair1-w16-v1, and the engine's served MoE deco
     var projs: [3]api.Proj = undefined;
     var weights: [3][dim * dim]f32 = undefined;
     defer for (projs) |p| {
-        _ = mlx.mlx_array_free(p.trellis);
-        _ = mlx.mlx_array_free(p.suh);
-        _ = mlx.mlx_array_free(p.svh);
+        cooler_ops.free(p.trellis);
+        cooler_ops.free(p.suh);
+        cooler_ops.free(p.svh);
     };
     for ([_][]const u8{ "gate_proj", "up_proj", "down_proj" }, 0..) |proj, pi| {
         var key: [160]u8 = undefined;
@@ -1835,9 +1844,9 @@ test "driver: a PAIR1 pack stamps pair1-w16-v1, and the engine's served MoE deco
         var shape: [4]c_int = undefined;
         for (tv.shape, 0..) |d, i| shape[i] = @intCast(d);
         projs[pi] = .{
-            .trellis = mlx.mlx_array_new_data(trellis.ptr, &shape, 4, .uint16),
-            .suh = mlx.mlx_array_new_data(suh.ptr, &[_]c_int{ 2, dim }, 2, .float16),
-            .svh = mlx.mlx_array_new_data(svh.ptr, &[_]c_int{ 2, dim }, 2, .float16),
+            .trellis = cooler_ops.newData(trellis.ptr, &shape, .uint16),
+            .suh = cooler_ops.newData(suh.ptr, &.{ 2, dim }, .float16),
+            .svh = cooler_ops.newData(svh.ptr, &.{ 2, dim }, .float16),
         };
     }
     var want: [dim]f32 = undefined;
@@ -1856,18 +1865,18 @@ test "driver: a PAIR1 pack stamps pair1-w16-v1, and the engine's served MoE deco
         for (0..dim) |r| acc += mid[r] * weights[2][r * dim + c];
         want[c] = acc;
     }
-    const xa = mlx.mlx_array_new_data(&x, &[_]c_int{ 1, 1, dim }, 3, .float32);
-    defer _ = mlx.mlx_array_free(xa);
+    const xa = cooler_ops.newData(&x, &.{ 1, 1, dim }, .float32);
+    defer cooler_ops.free(xa);
     const ind = [_]u32{expert};
-    const inds = mlx.mlx_array_new_data(&ind, &[_]c_int{ 1, 1, 1 }, 3, .uint32);
-    defer _ = mlx.mlx_array_free(inds);
+    const inds = cooler_ops.newData(&ind, &.{ 1, 1, 1 }, .uint32);
+    defer cooler_ops.free(inds);
     const one = [_]f32{1};
-    const scores = mlx.mlx_array_new_data(&one, &[_]c_int{ 1, 1, 1 }, 3, .float32);
-    defer _ = mlx.mlx_array_free(scores);
+    const scores = cooler_ops.newData(&one, &.{ 1, 1, 1 }, .float32);
+    defer cooler_ops.free(scores);
     const y = try api.moe(s, xa, .{ .gate = projs[0], .up = projs[1], .down = projs[2] }, inds, scores, dec, false);
-    defer _ = mlx.mlx_array_free(y);
-    try mlx.check(mlx.mlx_array_eval(y));
-    const got = mlx.mlx_array_data_float32(y).?;
+    defer cooler_ops.free(y);
+    try cooler_ops.eval(y);
+    const got = cooler_ops.eng.data(f32, y).?;
     var err: f64 = 0;
     var energy: f64 = 0;
     for (want, 0..) |w, i| {

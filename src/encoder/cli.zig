@@ -1086,11 +1086,7 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
             windows = try calib.defaultWindows(allocator, io, &tokenizer, cache, opts.calib_tokens, .{ .fetch = calib.curlFetch });
         }
         src = try source.SafetensorsSource.open(allocator, io, model_dir);
-        capture_mod.enforceTf32Off() catch |err| {
-            printOut("sushi convert: {s} (qwen4_exp requires MLX_ENABLE_TF32=0 unless SUSHI_ENCODER_ALLOW_TF32=1)\n", .{@errorName(err)});
-            return err;
-        };
-        capture = capture_mod.Capture.init(allocator, io, host.mlx.gpuStream(), &windows.?, &src.?, capture_budget_bytes);
+        capture = capture_mod.Capture.init(allocator, io, &windows.?, &src.?, capture_budget_bytes);
         progress(null, "calibration windows ready");
     }
 
@@ -1211,7 +1207,7 @@ fn convertStqTrunk(allocator: std.mem.Allocator, io: std.Io, opts: Options, mode
     defer windows.deinit();
     var src = try source.SafetensorsSource.open(allocator, io, model_dir);
     defer src.deinit();
-    var capture = capture_mod.Capture.init(allocator, io, host.mlx.gpuStream(), &windows, &src, capture_budget_bytes);
+    var capture = capture_mod.Capture.init(allocator, io, &windows, &src, capture_budget_bytes);
     defer capture.deinit();
     pool.setCpuCap(opts.cpu_threads);
     // Dev lever: round only the first N layers (a timing run); the pack is left without `config.json`.
@@ -1487,13 +1483,9 @@ fn convertDsv41(allocator: std.mem.Allocator, io: std.Io, opts: Options, model_a
         var it = std.mem.splitScalar(u8, std.mem.span(raw), ',');
         while (it.next()) |part| try only.append(allocator, try std.fmt.parseInt(u32, std.mem.trim(u8, part, " "), 10));
     }
-    capture_mod.enforceTf32Off() catch |err| {
-        printOut("sushi convert: {s} (deepseek_v41 requires MLX_ENABLE_TF32=0 unless SUSHI_ENCODER_ALLOW_TF32=1)\n", .{@errorName(err)});
-        return err;
-    };
     pool.setCpuCap(opts.cpu_threads);
     const rates = dsv41Rates(opts);
-    const summary = dsv41.run(allocator, io, host.mlx.gpuStream(), .{
+    const summary = dsv41.run(allocator, io, .{
         .model_dir = model_abs,
         .out_dir = opts.out,
         .capture_dir = cap_abs,
