@@ -27,6 +27,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-prefix-cache](engi
 `--kv-offload on` or `server.kv_offload = "on"` enables SSD paging on supported Cooler loads.
 The default is off. Settings → Advanced exposes the same switch. An explicit flag wins over the saved value.
 D97 sizes the RAM slab pool and checks disk space for live `.kvp` files before load.
+Each restored base keeps one `.kvp` descriptor per chain entry for reads. `Base.close()` releases the whole chain, and a failed open releases every descriptor it acquired.
 
 Qwen4-35B-A3B and Flash-Next can join projections across up to 64 rows on supported hardware.
 With a live slab pool, each projected slice appends and resolves its own KV pages. The 16-slot projected

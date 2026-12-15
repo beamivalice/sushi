@@ -1804,3 +1804,123 @@ test "kv_offload: sealed index overflow and incompatible parent geometry are rej
     try testing.expectError(error.BadPageBytes, Store.openBaseAtDirFd(testing.allocator, st.dir_fd, 2, 0));
     try testing.expectError(error.InvalidArgument, Store.open(testing.allocator, root, .{ .layers = h.layers, .max_pages = h.max_pages }));
 }
+
+fn countOpenFds() !usize {
+    var dir = try std.Io.Dir.openDirAbsolute(testing.io, "/dev/fd", .{ .iterate = true });
+    defer dir.close(testing.io);
+    var it = dir.iterate();
+    var count: usize = 0;
+    while (try it.next(testing.io)) |_| count += 1;
+    return count;
+}
+
+test "store: openBase and openBaseAtDir release all chain descriptors on close and error" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var rb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmpRoot(&tmp, &rb);
+    var gov: governor_mod.Governor = .{};
+    var st = try testStore(root, &gov);
+    defer st.close();
+    const dir = try std.fs.path.join(testing.allocator, &.{ root, "kvp" });
+    defer testing.allocator.free(dir);
+
+    for (0..3) |i| {
+        const page: u32 = @intCast(i);
+        const base = if (i == 0) null else try st.openBase(i);
+        errdefer if (base) |b| b.close();
+        const d = try st.createDelta(0, page + 1, base, page);
+        defer d.destroy();
+        _ = try writePages(d, 0, page, 1, false);
+        _ = try d.seal(i + 1);
+    }
+
+    const before = try countOpenFds();
+    for ([_]bool{ false, true }) |at_dir| {
+        {
+            const b = if (at_dir) try Store.openBaseAtDir(testing.allocator, dir, 3) else try st.openBase(3);
+            defer b.close();
+            try testing.expectEqual(before + 3, try countOpenFds());
+            for (0..3) |i| try expectBasePage(b, &st, 0, @intCast(i));
+        }
+        try testing.expectEqual(before, try countOpenFds());
+    }
+
+    // OOM at every allocation point across all 3 hops must leak zero descriptors and zero memory.
+    for ([_]bool{ false, true }) |at_dir| {
+        var oom_hits: usize = 0;
+        var fail_idx: usize = 0;
+        while (fail_idx < 64) : (fail_idx += 1) {
+            var fa = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_idx });
+            const res = if (at_dir)
+                Store.openBaseAtDir(fa.allocator(), dir, 3)
+            else blk: {
+                var st_oom = st;
+                st_oom.gpa = fa.allocator();
+                break :blk st_oom.openBase(3);
+            };
+            if (res) |b| {
+                b.close();
+                try testing.expectEqual(before, try countOpenFds());
+                break;
+            } else |err| {
+                try testing.expectEqual(error.OutOfMemory, err);
+                try testing.expectEqual(before, try countOpenFds());
+                oom_hits += 1;
+            }
+        }
+        try testing.expect(oom_hits >= 12);
+    }
+
+    // Parent-geometry mismatch on leaf after parents open (openBaseAtDir path) must release all descriptors.
+    {
+        const kvp_fd = try st.openNoFollow("e3.kvp", .{ .ACCMODE = .RDWR });
+        defer _ = c.close(kvp_fd);
+        var orig_hb: [header_bytes]u8 = undefined;
+        try testing.expect(preadAll(kvp_fd, &orig_hb, 0));
+        defer _ = pwriteAll(kvp_fd, &orig_hb, 0);
+
+        var bad = try KvpHeader.decode(&orig_hb);
+        bad.page_bytes *= 2;
+        var bad_hb: [header_bytes]u8 = undefined;
+        bad.encode(&bad_hb);
+        try testing.expect(pwriteAll(kvp_fd, &bad_hb, 0));
+        try testing.expectError(error.BadPageBytes, st.openBase(3));
+        try testing.expectEqual(before + 1, try countOpenFds());
+        try testing.expectError(error.BadPageBytes, Store.openBaseAtDir(testing.allocator, dir, 3));
+        try testing.expectEqual(before + 1, try countOpenFds());
+
+        // Self-cycle in chain walk must also release all descriptors.
+        var cyc = try KvpHeader.decode(&orig_hb);
+        cyc.base_entry_id = 3;
+        cyc.encode(&bad_hb);
+        try testing.expect(pwriteAll(kvp_fd, &bad_hb, 0));
+        try testing.expectError(error.ChainTooDeep, st.openBase(3));
+        try testing.expectEqual(before + 1, try countOpenFds());
+        try testing.expectError(error.ChainTooDeep, Store.openBaseAtDir(testing.allocator, dir, 3));
+        try testing.expectEqual(before + 1, try countOpenFds());
+    }
+    try testing.expectEqual(before, try countOpenFds());
+
+    // Keep all headers readable so both parents open before the leaf index fails.
+    const fd3 = try st.openNoFollow("e3.kvi", .{ .ACCMODE = .WRONLY, .TRUNC = true });
+    _ = c.close(fd3);
+    try testing.expectError(error.Truncated, st.openBase(3));
+    try testing.expectEqual(before, try countOpenFds());
+    try testing.expectError(error.Truncated, Store.openBaseAtDir(testing.allocator, dir, 3));
+    try testing.expectEqual(before, try countOpenFds());
+
+    // Mid-chain index failure: root opens, entry 2 fails before leaf is opened.
+    const fd2 = try st.openNoFollow("e2.kvi", .{ .ACCMODE = .WRONLY, .TRUNC = true });
+    _ = c.close(fd2);
+    try testing.expectError(error.Truncated, st.openBase(3));
+    try testing.expectEqual(before, try countOpenFds());
+    try testing.expectError(error.Truncated, Store.openBaseAtDir(testing.allocator, dir, 3));
+    try testing.expectEqual(before, try countOpenFds());
+
+    st.deleteEntry(1);
+    try testing.expectError(error.NotFound, st.openBase(3));
+    try testing.expectEqual(before, try countOpenFds());
+    try testing.expectError(error.NotFound, Store.openBaseAtDir(testing.allocator, dir, 3));
+    try testing.expectEqual(before, try countOpenFds());
+}
