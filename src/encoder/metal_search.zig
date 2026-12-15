@@ -2973,6 +2973,34 @@ pub fn globalScaleBatch(
     cols: usize,
     out: []f32,
 ) Error!void {
+    return scaleBatch(allocator, pool, rate, dec, pin_pass, inners, rows, cols, out, null);
+}
+
+fn waitProbe(pending: metal.Committed, tail: ?*Overlap, trace_on: bool, trace_start_ns: u64) Error![2]u64 {
+    if (tail) |prev| {
+        prev.advance() catch |err| {
+            pending.wait() catch {};
+            return err;
+        };
+    }
+    const t0 = stages_mod.nowNs();
+    const span = try waitCommittedSpan(pending, trace_on, trace_start_ns);
+    stages_mod.waitedSince(t0);
+    return span;
+}
+
+fn scaleBatch(
+    allocator: std.mem.Allocator,
+    pool: ?*Pool,
+    rate: format.Rate,
+    dec: format.Decode,
+    pin_pass: u32,
+    inners: []const []const f32,
+    rows: usize,
+    cols: usize,
+    out: []f32,
+    overlap: ?*Overlap,
+) Error!void {
     if (rows == 0 or cols == 0) return error.EmptyTensor;
     if (rows % 128 != 0 or cols % 128 != 0) return error.GeometryUnsupported;
     if (out.len != inners.len) return error.ShapeMismatch;
@@ -3017,6 +3045,7 @@ pub fn globalScaleBatch(
             inv_p: *const [tile_len]usize,
             n_samp: usize,
             slot: *RingSlot,
+            tail: ?*Overlap,
         ) Error!void {
             const cnt = sm.len;
             const n_probes = gs.len;
@@ -3030,7 +3059,7 @@ pub fn globalScaleBatch(
                 fn work(self: *const @This(), p_idx: usize) void {
                     const sample = self.sm[p_idx % self.cnt];
                     const g = self.gs[p_idx];
-                    for (self.scl[p_idx * self.n ..][0..self.n], sample) |*o, v| o.* = v * g;
+                    quantize.scaleInto(self.scl[p_idx * self.n ..][0..self.n], sample, g);
                 }
             };
             const scale_job = ScaleJob{ .sm = sm, .gs = gs, .scl = scl, .cnt = cnt, .n = n };
@@ -3086,7 +3115,6 @@ pub fn globalScaleBatch(
 
                 const trace_on = timeline.enabled();
                 const trace_start_ns: u64 = if (trace_on) timeline.nowNs() else 0;
-                const t0 = stages_mod.nowNs();
                 const pass = mctx.begin();
                 pass.pipeline(pipe);
                 var start: usize = 0;
@@ -3103,8 +3131,7 @@ pub fn globalScaleBatch(
                     pass.dispatchGroups(.{ .x = rows_b / group }, .{ .x = tg_threads });
                     start += count_b;
                 }
-                const span = try waitCommittedSpan(pass.commitWithTiming(trace_on), trace_on, trace_start_ns);
-                stages_mod.waitedSince(t0);
+                const span = try waitProbe(pass.commitWithTiming(trace_on), tail, trace_on, trace_start_ns);
                 if (trace_on) emitBentoSearch(r, d, if (use_sphere) "pair1_sphere_scale" else "pair1_scale", span, cnt, n_tiles, pp);
 
                 const tile_sse: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, sse_buf.bytes()[0..sse_bytes]));
@@ -3179,7 +3206,6 @@ pub fn globalScaleBatch(
 
                 const trace_on = timeline.enabled();
                 const trace_start_ns: u64 = if (trace_on) timeline.nowNs() else 0;
-                const t0 = stages_mod.nowNs();
                 const pass = mctx.begin();
                 pass.pipeline(pipe);
                 var start: usize = 0;
@@ -3196,8 +3222,7 @@ pub fn globalScaleBatch(
                     pass.dispatchGroups(.{ .x = rows_b / group }, .{ .x = tg_threads });
                     start += count_b;
                 }
-                const span = try waitCommittedSpan(pass.commitWithTiming(trace_on), trace_on, trace_start_ns);
-                stages_mod.waitedSince(t0);
+                const span = try waitProbe(pass.commitWithTiming(trace_on), tail, trace_on, trace_start_ns);
                 if (trace_on) emitBentoSearch(r, d, if (use_pull) "spec1_pull_scale" else "spec1_scale", span, cnt, n_tiles, pp);
 
                 const tile_sse: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, sse_buf.bytes()[0..sse_bytes]));
@@ -3212,6 +3237,7 @@ pub fn globalScaleBatch(
             }
             var search = try Search.submitRawTensors(a, pl, r, d, scl[0 .. n_probes * n], false, true, true, pp, device_threads, slot, cnt);
             defer search.deinit();
+            if (tail) |prev| try prev.advance();
             try search.waitEval(pl, false, true);
             const ScoreJob = struct {
                 sm: []const []f32,
@@ -3274,7 +3300,7 @@ pub fn globalScaleBatch(
         probes[b] = st_.x1;
         probes[count + b] = st_.x2;
     }
-    try Probe.run(allocator, pool, rate, dec, pin_pass, samples, probes[0 .. 2 * count], scaled, scores[0 .. 2 * count], &inv_perm, n_sample, &ring);
+    try Probe.run(allocator, pool, rate, dec, pin_pass, samples, probes[0 .. 2 * count], scaled, scores[0 .. 2 * count], &inv_perm, n_sample, &ring, overlap);
     for (states, 0..) |*st_, b| {
         st_.f1 = scores[b];
         st_.f2 = scores[count + b];
@@ -3288,7 +3314,7 @@ pub fn globalScaleBatch(
             st_.a = a_n;
             st_.b = b_n;
         }
-        try Probe.run(allocator, pool, rate, dec, pin_pass, samples, probes[0..count], scaled[0 .. count * per], scores[0..count], &inv_perm, n_sample, &ring);
+        try Probe.run(allocator, pool, rate, dec, pin_pass, samples, probes[0..count], scaled[0 .. count * per], scores[0..count], &inv_perm, n_sample, &ring, overlap);
         for (states, scores[0..count], probes[0..count]) |*st_, fp, probe| {
             const left = st_.f1 < st_.f2;
             if (left) {
@@ -3335,7 +3361,6 @@ const Ldlq = struct {
     rec: []f32,
     prod: []f32,
     comp: []f32,
-    err_row: []f32,
     err_blk: []f32,
     defer_err_blk: []f32,
     l_blk: []f32,
@@ -3346,32 +3371,51 @@ const Ldlq = struct {
     defer_i: usize = 0,
 
     fn init(allocator: std.mem.Allocator, inner: []const f32, l: []const f32, rows: usize, cols: usize) !Ldlq {
-        const rec = try allocator.alloc(f32, rows * cols);
+        // Unpack overwrites each row before use. Only errors survive the chunk boundary.
+        const rec = try allocator.alloc(f32, ldlq_chunk * cols);
         errdefer allocator.free(rec);
-        @memset(rec, 0);
         const prod = try allocator.alloc(f32, rows * cols);
         errdefer allocator.free(prod);
-        @memset(prod, 0);
         const comp = try allocator.alloc(f32, 16 * cols);
         errdefer allocator.free(comp);
-        const err_row = try allocator.alloc(f32, cols);
-        errdefer allocator.free(err_row);
         const err_blk = try allocator.alloc(f32, ldlq_chunk * cols);
         errdefer allocator.free(err_blk);
         const defer_err_blk = try allocator.alloc(f32, ldlq_chunk * cols);
         errdefer allocator.free(defer_err_blk);
         const l_blk = try allocator.alloc(f32, rows * ldlq_chunk);
-        return .{ .allocator = allocator, .rows = rows, .cols = cols, .inner = inner, .l = l, .rec = rec, .prod = prod, .comp = comp, .err_row = err_row, .err_blk = err_blk, .defer_err_blk = defer_err_blk, .l_blk = l_blk };
+        return .{ .allocator = allocator, .rows = rows, .cols = cols, .inner = inner, .l = l, .rec = rec, .prod = prod, .comp = comp, .err_blk = err_blk, .defer_err_blk = defer_err_blk, .l_blk = l_blk };
     }
 
     fn deinit(self: *Ldlq) void {
         self.allocator.free(self.rec);
         self.allocator.free(self.prod);
         self.allocator.free(self.comp);
-        self.allocator.free(self.err_row);
         self.allocator.free(self.err_blk);
         self.allocator.free(self.defer_err_blk);
         self.allocator.free(self.l_blk);
+    }
+
+    // The bottom chunk has no predecessors. First-touch the remaining product
+    // rows on feed workers as they become live instead of clearing a bank at launch.
+    fn loadProduct(self: *Ldlq, step: LdlqStep) void {
+        const start = (step.i + step.bi) * self.cols;
+        if (step.i + step.chunk == self.rows) {
+            @memset(self.comp, 0);
+        } else {
+            @memcpy(self.comp, self.prod[start..][0..self.comp.len]);
+        }
+    }
+
+    fn cacheError(self: *Ldlq, i: usize, m: usize) void {
+        const off = m * self.cols;
+        subRowVec(self.err_blk[off..][0 .. ldlq_feedback_rows * self.cols], self.inner[i * self.cols + off ..], self.rec[off..]);
+    }
+
+    fn finishErrors(self: *Ldlq, i: usize) void {
+        // prepare already cached the other seven blocks. Keep deferred readers
+        // on the finished chunk while prepare fills the next.
+        self.cacheError(i, 0);
+        std.mem.swap([]f32, &self.err_blk, &self.defer_err_blk);
     }
 
     fn prepare(self: *Ldlq, step: LdlqStep, tiles_out: []f32, perm: *const [tile_len]usize) void {
@@ -3380,13 +3424,14 @@ const Ldlq = struct {
         const i = step.i;
         const height = step.height;
         const comp = self.comp;
-        @memcpy(comp[0 .. height * cols], self.prod[(i + step.bi) * cols ..][0 .. height * cols]);
-        for (step.bj..step.chunk) |m| {
-            subRowVec(self.err_row, self.inner[(i + m) * cols ..][0..cols], self.rec[(i + m) * cols ..][0..cols]);
-            for (0..height) |r| {
-                const lv = self.l[(i + m) * rows + i + step.bi + r];
-                fmaRowVec(comp[r * cols ..][0..cols], self.err_row, lv);
-            }
+        self.loadProduct(step);
+        const width = step.chunk - step.bj;
+        if (width != 0) {
+            const err = self.err_blk[step.bj * cols .. step.chunk * cols];
+            self.cacheError(i, step.bj);
+            var lt: [16 * ldlq_chunk]f32 = undefined;
+            transposeBlock(lt[0 .. height * width], self.l[(i + step.bj) * rows + i + step.bi ..], rows, height, width);
+            feedbackUpdate(comp, cols, err, lt[0 .. height * width], width);
         }
         for (0..height) |r| addRowVec(comp[r * cols ..][0..cols], self.inner[(i + step.bi + r) * cols ..][0..cols]);
         const out_tiles = cols / 16;
@@ -3403,22 +3448,9 @@ const Ldlq = struct {
         const i = step.i;
         const height = step.height;
         const comp = self.comp;
-        @memcpy(comp[0 .. height * cols], self.prod[(i + step.bi) * cols ..][0 .. height * cols]);
+        self.loadProduct(step);
         if (step.bj < step.chunk) {
-            // Only the 16 rows just quantized at the prior step need err_blk updated; later rows in [bj..chunk) are already cached.
-            const fresh_hi = @min(step.chunk, step.bj + ldlq_feedback_rows);
-            for (step.bj..fresh_hi) |m| {
-                const eb = self.err_blk[m * cols ..][0..cols];
-                const wv = self.inner[(i + m) * cols ..][0..cols];
-                const rv = self.rec[(i + m) * cols ..][0..cols];
-                var c: usize = 0;
-                while (c + 16 <= cols) : (c += 16) {
-                    const a: FeedLanes = wv[c..][0..16].*;
-                    const b: FeedLanes = rv[c..][0..16].*;
-                    eb[c..][0..16].* = a - b;
-                }
-                while (c < cols) : (c += 1) eb[c] = wv[c] - rv[c];
-            }
+            self.cacheError(i, step.bj);
             const k_len = step.chunk - step.bj;
             if (comptime builtin.os.tag == .macos) {
                 cblas_sgemm(
@@ -3469,6 +3501,7 @@ const Ldlq = struct {
     fn feedRowsBlas(self: *Ldlq, lo: usize, hi: usize, chunk: usize, src_i: usize, err_src: []const f32) void {
         if (lo >= hi) return;
         const cols = self.cols;
+        if (src_i + chunk == self.rows) @memset(self.prod[lo * cols .. hi * cols], 0);
         const rows = self.rows;
         if (comptime builtin.os.tag == .macos) {
             cblas_sgemm(
@@ -3500,20 +3533,8 @@ const Ldlq = struct {
         }
         const i = step.i;
         if (i == 0) return;
-        const cols = self.cols;
         const chunk = step.chunk;
-        for (0..chunk) |m| {
-            const eb = self.defer_err_blk[m * cols ..][0..cols];
-            const wv = self.inner[(i + m) * cols ..][0..cols];
-            const rv = self.rec[(i + m) * cols ..][0..cols];
-            var c: usize = 0;
-            while (c + 16 <= cols) : (c += 16) {
-                const a: FeedLanes = wv[c..][0..16].*;
-                const b: FeedLanes = rv[c..][0..16].*;
-                eb[c..][0..16].* = a - b;
-            }
-            while (c < cols) : (c += 1) eb[c] = wv[c] - rv[c];
-        }
+        self.finishErrors(i);
         const near = i -| ldlq_chunk;
         self.feedRowsBlas(near, i, chunk, i, self.defer_err_blk);
         self.defer_next = 0;
@@ -3531,7 +3552,6 @@ const Ldlq = struct {
     }
 
     fn commitChunk(self: *Ldlq, step: LdlqStep) void {
-        const cols = self.cols;
         const i = step.i;
         // A finished chunk's error reaches the next chunk's rows at once and the rows above it in `feedDeferred`
         // slices over that chunk's steps, off the step's critical path; each row still takes the chunks in order.
@@ -3541,11 +3561,10 @@ const Ldlq = struct {
         }
         if (i > 0) {
             const chunk = step.chunk;
-            for (0..chunk) |m| {
-                subRowVec(self.err_blk[m * cols ..][0..cols], self.inner[(i + m) * cols ..][0..cols], self.rec[(i + m) * cols ..][0..cols]);
-            }
+            self.finishErrors(i);
             transposeBlock(self.l_blk[0 .. i * chunk], self.l[i * self.rows ..], self.rows, i, chunk);
             const near = i -| ldlq_chunk;
+            self.defer_i = i;
             self.feedRows(near, i, chunk);
             const steps_next = (i - near + ldlq_feedback_rows - 1) / ldlq_feedback_rows;
             self.defer_next = 0;
@@ -3564,7 +3583,8 @@ const Ldlq = struct {
 
     fn feedRows(self: *Ldlq, lo: usize, hi: usize, chunk: usize) void {
         const cols = self.cols;
-        feedbackUpdate(self.prod[lo * cols .. hi * cols], cols, self.err_blk[0 .. chunk * cols], self.l_blk[lo * chunk .. hi * chunk], chunk);
+        if (self.defer_i + chunk == self.rows) @memset(self.prod[lo * cols .. hi * cols], 0);
+        feedbackUpdate(self.prod[lo * cols .. hi * cols], cols, self.defer_err_blk[0 .. chunk * cols], self.l_blk[lo * chunk .. hi * chunk], chunk);
     }
 };
 
@@ -3660,7 +3680,7 @@ pub const TensorJob = struct {
 
 fn workerCount(jobs: usize) usize {
     const cpus = @import("pool.zig").cpuCount();
-    return @max(1, @min(jobs, @min(cpus, 16)));
+    return @max(1, @min(jobs, @min(cpus, 64)));
 }
 
 fn parallelFor(count: usize, ctx: anytype, comptime body: fn (@TypeOf(ctx), usize) void) void {
@@ -3682,7 +3702,7 @@ fn parallelFor(count: usize, ctx: anytype, comptime body: fn (@TypeOf(ctx), usiz
         }
     };
     var shared = Shared{ .count = count, .ctx = ctx };
-    var threads: [16]std.Thread = undefined;
+    var threads: [64]std.Thread = undefined;
     var spawned: usize = 0;
     while (spawned + 1 < workers) : (spawned += 1) {
         threads[spawned] = std.Thread.spawn(.{}, Shared.run, .{&shared}) catch break;
@@ -3870,10 +3890,49 @@ pub fn finishBatch(
     results: []quantize.Quantized,
     side: ?Side,
 ) anyerror!void {
+    if (results.len != prepared.reg.len) return error.ShapeMismatch;
+    if (results.len == 0) {
+        _ = try buildPlan(rate, dec, device_threads);
+        return;
+    }
+    const batch = try startBatch(allocator, pool, prepared, rate, dec, pin_pass, stages, results, null);
+    errdefer for (results) |*q| q.deinit(allocator);
+    defer batch.deinit();
+    try batch.run(side, null);
+}
+
+/// Advance one previously submitted lane while a scale probe is in flight. Both use the
+/// same host pool, so finish any deferred update before returning to the probe's scorer.
+const Overlap = struct {
+    batch: *Batch,
+    lap: *stages_mod.Lap,
+
+    fn advance(self: *Overlap) Error!void {
+        if (self.batch.remaining() <= 1) return;
+        self.lap.mark(.scale);
+        errdefer if (self.batch.pool) |p| p.wait();
+        try self.batch.advance();
+        if (self.batch.pool) |p| p.wait();
+        self.lap.skip();
+    }
+};
+
+/// On success the caller owns the result buffers. Keep them and prepared alive until batch.deinit.
+pub fn startBatch(
+    allocator: std.mem.Allocator,
+    pool: ?*Pool,
+    prepared: *Prepared,
+    rate: format.Rate,
+    dec: format.Decode,
+    pin_pass: u32,
+    stages: ?*stages_mod.Stages,
+    results: []quantize.Quantized,
+    previous: ?*Batch,
+) Error!*Batch {
     const count = prepared.reg.len;
     if (results.len != count) return error.ShapeMismatch;
     try validateSearch(rate, dec);
-    if (count == 0) return;
+    if (count == 0) return error.EmptyTensor;
     const in = prepared.in;
     const out = prepared.out;
     var lap = stages_mod.Lap.start(stages);
@@ -3917,28 +3976,39 @@ pub fn finishBatch(
     for (inners, prepared.reg) |*o, r| o.* = r.inner;
     const gs = try allocator.alloc(f32, count);
     defer allocator.free(gs);
-    try globalScaleBatch(allocator, pool, rate, dec, pin_pass, inners, in, out, gs);
+    var overlap: Overlap = undefined;
+    if (previous) |prev| overlap = .{ .batch = prev, .lap = &lap };
+    try scaleBatch(allocator, pool, rate, dec, pin_pass, inners, in, out, gs, if (previous != null) &overlap else null);
+    // The first search reads only the last 16 rows. Scale the rest under that dispatch.
+    const split = (in - 16) * out;
     const ScaleInner = struct {
         reg: []quantize.Regularized,
         gs: []const f32,
+        lo: usize,
+        hi: usize,
         fn run(self: *const @This(), b: usize) void {
-            const g = self.gs[b];
-            for (self.reg[b].inner) |*v| v.* *= g;
+            const inner = self.reg[b].inner[self.lo..self.hi];
+            quantize.scaleInto(inner, inner, self.gs[b]);
         }
     };
-    const scale_inner = ScaleInner{ .reg = prepared.reg, .gs = gs };
+    var scale_inner = ScaleInner{ .reg = prepared.reg, .gs = gs, .lo = split, .hi = in * out };
     runParallel(pool, count, &scale_inner, ScaleInner.run);
     lap.mark(.scale);
 
     var made: usize = 0;
     const packed_out = try allocator.alloc([]u16, count);
-    defer allocator.free(packed_out);
+    errdefer allocator.free(packed_out);
     errdefer for (packed_out[0..made]) |p| allocator.free(p);
     while (made < count) : (made += 1) packed_out[made] = try allocator.alloc(u16, in / 16 * (out / 16) * rate.n);
     const ls = try allocator.alloc([]const f32, count);
     defer allocator.free(ls);
     for (ls, prepared.factor_owner) |*o, ow| o.* = prepared.l[ow];
-    try ldlqBatch(allocator, pool, rate, dec, pin_pass, inners, ls, in, out, packed_out, &lap, side, prepared.precision == .f32);
+    const batch = try startSearch(allocator, pool, rate, dec, pin_pass, inners, ls, in, out, packed_out, &lap, prepared.precision == .f32);
+    errdefer batch.destroySearch();
+    scale_inner.lo = 0;
+    scale_inner.hi = split;
+    runParallel(pool, count, &scale_inner, ScaleInner.run);
+    lap.mark(.scale);
 
     var done: usize = 0;
     errdefer for (results[0..done]) |r| {
@@ -3953,7 +4023,8 @@ pub fn finishBatch(
         for (svh, prepared.reg[done].svh) |*o, v| o.* = format.f32ToF16Bits(v);
         results[done] = .{ .packed_out = packed_out[done], .suh = suh, .svh = svh, .g = gs[done] };
     }
-    made = 0;
+    lap.mark(.pack);
+    return batch;
 }
 
 /// Quantizes `jobs` (all `in` x `out`) together: the per-tensor host stages run on worker threads and
@@ -4091,7 +4162,7 @@ const LdlqUnpack = struct {
 
     fn run(self: *const @This(), lo: usize, hi: usize) void {
         const n = self.rate.n;
-        const row_base = self.step.i + self.step.bi;
+        const row_base = self.step.bi;
         for (lo..hi) |ti| {
             const gti = self.start_tile + ti;
             const b = gti / self.out_tiles;
@@ -4161,7 +4232,7 @@ extern "c" fn cblas_sgemm(
 
 /// Two lanes alternate on a 2-slot unified-memory zero-copy ping-pong ring so the GPU searches
 /// one lane's step while CPU Accelerate `cblas_sgemm` feeds the other.
-fn ldlqBatch(
+fn startSearch(
     allocator: std.mem.Allocator,
     pool: ?*Pool,
     rate: format.Rate,
@@ -4173,28 +4244,40 @@ fn ldlqBatch(
     cols: usize,
     packed_out: []const []u16,
     lap: *stages_mod.Lap,
-    side: ?Side,
     gpu_feedback: bool,
-) anyerror!void {
+) Error!*Batch {
     const count = inners.len;
     const states = try allocator.alloc(Ldlq, count);
-    defer allocator.free(states);
+    errdefer allocator.free(states);
     var made: usize = 0;
-    defer for (states[0..made]) |*st_| st_.deinit();
+    errdefer for (states[0..made]) |*st_| st_.deinit();
     while (made < count) : (made += 1) states[made] = try Ldlq.init(allocator, inners[made], ls[made], rows, cols);
     const steps = try ldlqSteps(allocator, rows);
-    defer allocator.free(steps);
+    errdefer allocator.free(steps);
     const out_tiles = cols / 16;
     const stride = out_tiles * tile_len;
-    var perm: [tile_len]usize = undefined;
-    format.tensorCorePerm(&perm);
-    var ks: [tile_len]u8 = undefined;
-    for (&ks, 0..) |*k, i| k.* = @intCast(rate.freshBits(i));
-    const pair_ks = pair_search.ksteps(rate);
-
     const ctx = try metal_ctx.default();
-    var rings: [ldlq_lanes]RingSlot = .{ .{}, .{} };
-    defer for (&rings) |*r| r.deinit(ctx);
+    const batch = try allocator.create(Batch);
+    errdefer allocator.destroy(batch);
+    batch.* = .{
+        .allocator = allocator,
+        .pool = pool,
+        .ctx = ctx,
+        .rate = rate,
+        .dec = dec,
+        .pin_pass = pin_pass,
+        .states = states,
+        .steps = steps,
+        .cols = cols,
+        .packed_out = packed_out,
+        .stages = lap.stages,
+        .gpu_feedback = gpu_feedback,
+        .pair_ks = pair_search.ksteps(rate),
+    };
+    format.tensorCorePerm(&batch.perm);
+    for (&batch.ks, 0..) |*k, i| k.* = @intCast(rate.freshBits(i));
+    const rings = &batch.rings;
+    errdefer for (rings) |*r| r.deinit(ctx);
 
     // Splitting small tile batches (<= 2048 tiles) across two LDLQ lanes under-fills wide Apple GPUs
     // (wave quantization costs ~10-20% per tile) for minimal CPU feedback overlap; keep them in one
@@ -4211,7 +4294,7 @@ fn ldlqBatch(
         }
     }
     const tile_group = pairTileGroup(rate, dec);
-    var lanes_buf: [ldlq_lanes]Lane = undefined;
+    const lanes_buf = &batch.lanes;
     var n_lanes: usize = 0;
     for (0..n_split) |li| {
         const range = [2]usize{ li * count / n_split, (li + 1) * count / n_split };
@@ -4224,84 +4307,143 @@ fn ldlqBatch(
             .packed_out = packed_out[range[0]..range[1]],
             .tiles = rings[n_lanes].in_tiles.slice(f32, padded_tiles * tile_len)[0 .. ln_tiles * tile_len],
             .ring = &rings[n_lanes],
-            .perm = &perm,
+            .perm = &batch.perm,
             .stride = stride,
             .single_threaded_blas = single_threaded_blas,
         };
         n_lanes += 1;
     }
+    batch.n_lanes = n_lanes;
     const lanes = lanes_buf[0..n_lanes];
-    // Wait for any in-flight GPU passes and worker threads BEFORE `rings` are released above.
-    defer for (lanes) |*ln| if (ln.search) |*sr| sr.deinit();
-    defer if (pool) |p| p.wait();
-    var side_left = side != null;
+    errdefer for (lanes) |*ln| if (ln.search) |*sr| sr.deinit();
+    for (lanes) |*ln| try batch.launch(ln, steps[0]);
+    lap.mark(.feedback);
+    return batch;
+}
 
-    for (lanes) |*ln| {
-        ln.step = steps[0];
-        if (gpu_feedback) {
-            runParallel(pool, ln.states.len, ln, Lane.prepareBlas);
-        } else {
-            runParallel(pool, ln.states.len, ln, Lane.prepare);
-        }
-        ln.search = try Search.submitRawTensors(allocator, pool, rate, dec, ln.tiles, true, true, true, pin_pass, device_threads, ln.ring, ln.states.len);
+/// Pinned because lanes borrow the permutation and ring buffers. Only the submitting
+/// thread advances the cursor. Each lane consumes its own previous reconstruction.
+pub const Batch = struct {
+    allocator: std.mem.Allocator,
+    pool: ?*Pool,
+    ctx: *metal_ctx.Ctx,
+    rate: format.Rate,
+    dec: format.Decode,
+    pin_pass: u32,
+    states: []Ldlq,
+    steps: []LdlqStep,
+    cols: usize,
+    packed_out: []const []u16,
+    stages: ?*stages_mod.Stages,
+    gpu_feedback: bool,
+    perm: [tile_len]usize = undefined,
+    ks: [tile_len]u8 = undefined,
+    pair_ks: [8]u8,
+    rings: [ldlq_lanes]RingSlot = .{ .{}, .{} },
+    lanes: [ldlq_lanes]Lane = undefined,
+    n_lanes: usize = 0,
+    cursor: usize = 0,
+    submit: *const fn (*Batch, *Lane) Error!void = submitMetal,
+
+    fn submitMetal(self: *Batch, ln: *Lane) Error!void {
+        ln.search = try Search.submitRawTensors(self.allocator, self.pool, self.rate, self.dec, ln.tiles, true, true, true, self.pin_pass, device_threads, ln.ring, ln.states.len);
         ln.tiles = ln.ring.in_tiles.slice(f32, ln.tiles.len);
     }
-    lap.mark(.feedback);
-    for (steps, 0..) |step, k| {
-        for (lanes) |*ln| {
-            var sr = ln.search.?;
-            ln.search = null;
-            defer sr.deinit();
-            try sr.waitEval(pool, true, true);
-            const unpack = LdlqUnpack{
-                .rate = rate,
-                .ks = &ks,
-                .pair_ks = pair_ks,
-                .perm = &perm,
-                .states_in = sr.idx_ptr,
-                .values_in = sr.q_ptr,
-                .start_tile = 0,
-                .out_tiles = out_tiles,
-                .cols = cols,
-                .step = step,
-                .states = ln.states,
-                .packed_out = ln.packed_out,
-                .pair = sr.pair,
-            };
-            runChunks(pool, sr.n_tiles, &unpack, LdlqUnpack.run);
-            lap.mark(.search);
-            if (step.last_in_chunk) {
-                if (gpu_feedback) {
-                    runParallel(pool, ln.states.len, ln, Lane.commitChunkBlas);
-                } else {
-                    runParallel(pool, ln.states.len, ln, Lane.commitChunk);
+
+    fn launch(self: *Batch, ln: *Lane, step: LdlqStep) Error!void {
+        ln.step = step;
+        if (self.gpu_feedback) {
+            runParallel(self.pool, ln.states.len, ln, Lane.prepareBlas);
+        } else {
+            runParallel(self.pool, ln.states.len, ln, Lane.prepare);
+        }
+        try self.submit(self, ln);
+    }
+
+    pub fn deinit(self: *Batch) void {
+        self.allocator.free(self.packed_out);
+        self.destroySearch();
+    }
+
+    fn destroySearch(self: *Batch) void {
+        if (self.pool) |p| p.wait();
+        for (self.lanes[0..self.n_lanes]) |*ln| if (ln.search) |*sr| sr.deinit();
+        for (&self.rings) |*r| r.deinit(self.ctx);
+        for (self.states) |*st_| st_.deinit();
+        self.allocator.free(self.states);
+        self.allocator.free(self.steps);
+        self.allocator.destroy(self);
+    }
+
+    fn remaining(self: *const Batch) usize {
+        return self.steps.len * self.n_lanes - self.cursor;
+    }
+
+    /// Leave one lane per golden-section launch (initial pair plus up to eight
+    /// refinements) and one for the next bank's first search, only if prep is ready.
+    pub fn run(self: *Batch, side: ?Side, next: ?*@import("pool.zig").Event) anyerror!void {
+        defer if (self.pool) |p| p.wait();
+        var work = side;
+        while (self.remaining() != 0) {
+            if (self.cursor % self.n_lanes == 0) {
+                if (work) |job| {
+                    if (!try job.step(job.ctx)) work = null;
                 }
+                if (work == null and self.remaining() <= 10 and next != null and next.?.isSet()) break;
             }
-            if (k + 1 < steps.len) {
-                ln.step = steps[k + 1];
-                if (gpu_feedback) {
-                    runParallel(pool, ln.states.len, ln, Lane.prepareBlas);
-                } else {
-                    runParallel(pool, ln.states.len, ln, Lane.prepare);
-                }
-                ln.search = try Search.submitRawTensors(allocator, pool, rate, dec, ln.tiles, true, true, true, pin_pass, device_threads, ln.ring, ln.states.len);
-                ln.tiles = ln.ring.in_tiles.slice(f32, ln.tiles.len);
-            }
+            try self.advance();
+        }
+    }
+
+    fn advance(self: *Batch) Error!void {
+        if (self.remaining() == 0) return;
+        var lap = stages_mod.Lap.start(self.stages);
+        const k = self.cursor / self.n_lanes;
+        const step = self.steps[k];
+        const ln = &self.lanes[self.cursor % self.n_lanes];
+        const pool = self.pool;
+        const gpu_feedback = self.gpu_feedback;
+        var sr = ln.search.?;
+        ln.search = null;
+        defer sr.deinit();
+        try sr.waitEval(pool, true, true);
+        const unpack = LdlqUnpack{
+            .rate = self.rate,
+            .ks = &self.ks,
+            .pair_ks = self.pair_ks,
+            .perm = &self.perm,
+            .states_in = sr.idx_ptr,
+            .values_in = sr.q_ptr,
+            .start_tile = 0,
+            .out_tiles = self.cols / 16,
+            .cols = self.cols,
+            .step = step,
+            .states = ln.states,
+            .packed_out = ln.packed_out,
+            .pair = sr.pair,
+        };
+        runChunks(pool, sr.n_tiles, &unpack, LdlqUnpack.run);
+        lap.mark(.search);
+        if (step.last_in_chunk) {
             if (gpu_feedback) {
-                if (step.last_in_chunk) {
-                    if (pool) |p| p.start(ln.states.len, ln, Lane.feedDeferredBlas) else for (0..ln.states.len) |b| ln.feedDeferredBlas(b);
-                }
+                runParallel(pool, ln.states.len, ln, Lane.commitChunkBlas);
+            } else {
+                runParallel(pool, ln.states.len, ln, Lane.commitChunk);
+            }
+        }
+        if (k + 1 < self.steps.len) try self.launch(ln, self.steps[k + 1]);
+        // The deferred range is identical for every tensor in this lane.
+        if (ln.states[0].defer_next < ln.states[0].defer_end) {
+            if (gpu_feedback) {
+                if (pool) |p| p.start(ln.states.len, ln, Lane.feedDeferredBlas) else for (0..ln.states.len) |b| ln.feedDeferredBlas(b);
             } else {
                 if (pool) |p| p.start(ln.states.len, ln, Lane.feedDeferred) else for (0..ln.states.len) |b| ln.feedDeferred(b);
             }
-            lap.mark(.feedback);
         }
-        if (side_left) {
-            side_left = try side.?.step(side.?.ctx);
-            lap.skip();
-        }
+        lap.mark(.feedback);
+        self.cursor += 1;
     }
-}
+};
 
 pub fn quantizeTensor(
     allocator: std.mem.Allocator,
@@ -5591,7 +5733,7 @@ test "metal_search: PAIR1 beam search emits valid tail-biting tiles and tracks e
     }
 }
 
-test "metal_search: Accelerate BLAS LDLQ prepare and commitChunk match reference across multiple chunks" {
+test "metal_search: convert Accelerate BLAS LDLQ prepare and commitChunk match reference across multiple chunks" {
     const t = std.testing;
     var prng = std.Random.DefaultPrng.init(20261214);
     const r = prng.random();
@@ -5626,7 +5768,7 @@ test "metal_search: Accelerate BLAS LDLQ prepare and commitChunk match reference
         blas_st.prepareBlas(step, blas_tiles, &perm);
         for (ref_tiles, blas_tiles) |a, b| try t.expectApproxEqAbs(a, b, 1e-4);
         // Simulate quantization by rounding the prepared tiles into rec.
-        const row_base = step.i + step.bi;
+        const row_base = step.bi;
         for (0..cols / 16) |tn| {
             const src = ref_tiles[tn * tile_len ..][0..tile_len];
             const col_base = tn * 16;
@@ -6869,4 +7011,216 @@ test "metal_search: timeline trace emits bento.search on gpu lane when enabled" 
         found_search = true;
     }
     try t.expect(found_search);
+}
+
+test "convert: staggered LDLQ lanes match serial CPU Viterbi across deferred chunks byte for byte" {
+    const t = std.testing;
+    const a = t.allocator;
+    const rows = 384;
+    const cols = 32;
+    const stride = 16 * cols;
+    const rate = format.Rate{ .n = 32 };
+    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
+    var enc = try encode.Encoder.initPinned(a, rate, dec, 16);
+    defer enc.deinit();
+    // Use real CPU paths and reconstructions in place of a Metal command buffer.
+    const Host = struct {
+        batch: Batch,
+        encoder: *encode.Encoder,
+        idx: [2][stride]u16 = undefined,
+
+        fn submit(batch: *Batch, ln: *Lane) Error!void {
+            const self: *@This() = @fieldParentPtr("batch", batch);
+            const codes = &self.idx[@intFromBool(ln == &batch.lanes[1])];
+            for (0..cols / 16) |tile| {
+                const base = tile * tile_len;
+                var x: [tile_len]f32 = undefined;
+                for (batch.perm, 0..) |p, j| x[p] = ln.tiles[base + j];
+                var words: [rate.n]u16 = undefined;
+                _ = try self.encoder.encodeTile(&x, &words, null);
+                for (self.encoder.path, 0..) |cw, j| {
+                    codes[base + j] = cw;
+                    ln.tiles[base + j] = self.encoder.table[cw];
+                }
+            }
+            ln.search = .{ .ctx = undefined, .rate = rate, .owns_bufs = false, .n_tiles = cols / 16, .idx_ptr = codes, .q_ptr = ln.tiles.ptr };
+        }
+    };
+    const pool = try Pool.init(a, 2);
+    defer pool.deinit();
+    var rng = std.Random.DefaultPrng.init(831);
+    var l: [rows * rows]f32 = undefined;
+    for (&l) |*v| v.* = rng.random().floatNorm(f32) * 0.03;
+    const steps = try ldlqSteps(a, rows);
+    defer a.free(steps);
+    var raw: [2][rows * cols]f32 = undefined;
+    var tiles: [2][stride]f32 = undefined;
+    var output: [2][rows * cols / tile_len * rate.n]u16 = undefined;
+    var packed_out = [_][]u16{ &output[0], &output[1] };
+    var states: [2]Ldlq = undefined;
+    var made: usize = 0;
+    defer for (states[0..made]) |*st_| st_.deinit();
+    defer pool.wait();
+    var host = Host{ .encoder = &enc, .batch = .{
+        .allocator = a, .pool = pool, .ctx = undefined, .rate = rate, .dec = dec, .pin_pass = 16,
+        .states = &states, .steps = steps, .cols = cols, .packed_out = &packed_out, .stages = null,
+        .gpu_feedback = false, .perm = enc.perm, .ks = enc.ks, .pair_ks = undefined, .n_lanes = 2, .submit = Host.submit,
+    } };
+    const batch = &host.batch;
+    for (&batch.lanes, 0..) |*ln, b| {
+        for (&raw[b]) |*v| v.* = rng.random().floatNorm(f32);
+        quantize.scaleInto(&raw[b], &raw[b], 0.731);
+        states[b] = try Ldlq.init(a, &raw[b], &l, rows, cols);
+        made += 1;
+        ln.* = .{ .states = states[b..][0..1], .packed_out = packed_out[b..][0..1], .tiles = &tiles[b], .ring = undefined, .perm = &batch.perm, .stride = stride };
+        try batch.launch(ln, steps[0]);
+    }
+    var ready: @import("pool.zig").Event = .{};
+    ready.signal();
+    try batch.run(null, &ready);
+    try t.expectEqual(@as(usize, 10), batch.remaining());
+    var lap = stages_mod.Lap.start(null);
+    var tail = Overlap{ .batch = batch, .lap = &lap };
+    for (0..9) |_| try tail.advance();
+    try t.expectEqual(@as(usize, 1), batch.remaining());
+    try batch.run(null, null);
+
+    @import("pool.zig").setCpuCap(1);
+    defer @import("pool.zig").setCpuCap(null);
+    for (&raw, packed_out) |*inner, got| {
+        var want: [rows * cols / tile_len * rate.n]u16 = undefined;
+        try quantize.ldlq(a, &enc, inner, &l, rows, cols, &want, null);
+        try t.expectEqualSlices(u16, &want, got);
+    }
+}
+
+test "convert: Batch.run drains async feedDeferred pool on side error and matches staggered BLAS feedback" {
+    const t = std.testing;
+    const a = t.allocator;
+    const rows = 384;
+    const cols = 32;
+    const stride = 16 * cols;
+    const rate = format.Rate{ .n = 32 };
+    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
+    var enc = try encode.Encoder.initPinned(a, rate, dec, 16);
+    defer enc.deinit();
+    const Host = struct {
+        batch: Batch,
+        encoder: *encode.Encoder,
+        idx: [2][stride]u16 = undefined,
+
+        fn submit(batch: *Batch, ln: *Lane) Error!void {
+            const self: *@This() = @fieldParentPtr("batch", batch);
+            const codes = &self.idx[@intFromBool(ln == &batch.lanes[1])];
+            for (0..cols / 16) |tile| {
+                const base = tile * tile_len;
+                var x: [tile_len]f32 = undefined;
+                for (batch.perm, 0..) |p, j| x[p] = ln.tiles[base + j];
+                var words: [rate.n]u16 = undefined;
+                _ = try self.encoder.encodeTile(&x, &words, null);
+                for (self.encoder.path, 0..) |cw, j| {
+                    codes[base + j] = cw;
+                    ln.tiles[base + j] = self.encoder.table[cw];
+                }
+            }
+            ln.search = .{ .ctx = undefined, .rate = rate, .owns_bufs = false, .n_tiles = cols / 16, .idx_ptr = codes, .q_ptr = ln.tiles.ptr };
+        }
+    };
+    const pool = try Pool.init(a, 2);
+    defer pool.deinit();
+    var rng = std.Random.DefaultPrng.init(832);
+    var l: [rows * rows]f32 = undefined;
+    for (&l) |*v| v.* = rng.random().floatNorm(f32) * 0.03;
+    const steps = try ldlqSteps(a, rows);
+    defer a.free(steps);
+    var raw: [2][rows * cols]f32 = undefined;
+    for (&raw) |*r| {
+        for (r) |*v| v.* = rng.random().floatNorm(f32);
+        quantize.scaleInto(r, r, 0.731);
+    }
+
+    // 1. Failing `side` right after chunk 0 commits (while `pool.start(feedDeferred)` is in flight)
+    //    must wait for `pool` to become completely idle before `Batch.run` returns.
+    {
+        var tiles: [2][stride]f32 = undefined;
+        var output: [2][rows * cols / tile_len * rate.n]u16 = undefined;
+        var packed_out = [_][]u16{ &output[0], &output[1] };
+        var states: [2]Ldlq = undefined;
+        var made: usize = 0;
+        defer for (states[0..made]) |*st_| st_.deinit();
+        var host = Host{ .encoder = &enc, .batch = .{
+            .allocator = a, .pool = pool, .ctx = undefined, .rate = rate, .dec = dec, .pin_pass = 16,
+            .states = &states, .steps = steps, .cols = cols, .packed_out = &packed_out, .stages = null,
+            .gpu_feedback = false, .perm = enc.perm, .ks = enc.ks, .pair_ks = undefined, .n_lanes = 2, .submit = Host.submit,
+        } };
+        const batch = &host.batch;
+        for (&batch.lanes, 0..) |*ln, b| {
+            states[b] = try Ldlq.init(a, &raw[b], &l, rows, cols);
+            made += 1;
+            ln.* = .{ .states = states[b..][0..1], .packed_out = packed_out[b..][0..1], .tiles = &tiles[b], .ring = undefined, .perm = &batch.perm, .stride = stride };
+            try batch.launch(ln, steps[0]);
+        }
+        const FailAfterCommit = struct {
+            calls: usize = 0,
+            fn step(ctx: *anyopaque) anyerror!bool {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                self.calls += 1;
+                // Call 9 runs at cursor=16, immediately after chunk 0's `feedDeferred` was started on `pool`.
+                if (self.calls == 9) return error.SideJobBoom;
+                return true;
+            }
+        };
+        var fail_side = FailAfterCommit{};
+        try t.expectError(error.SideJobBoom, batch.run(.{ .ctx = &fail_side, .step = FailAfterCommit.step }, null));
+        // Pool must already be idle (no manual `pool.wait()`), safe to dispatch immediately before `states.deinit()`.
+        try t.expectEqual(@as(usize, 0), pool.busy);
+        var hits: [16]std.atomic.Value(u32) = undefined;
+        for (&hits) |*h| h.* = .init(0);
+        const ProbeJob = struct {
+            fn work(hs: *[16]std.atomic.Value(u32), i: usize) void {
+                _ = hs[i].fetchAdd(1, .monotonic);
+            }
+        };
+        pool.run(hits.len, &hits, ProbeJob.work);
+        for (&hits) |*h| try t.expectEqual(@as(u32, 1), h.load(.monotonic));
+    }
+
+    // 2. Staggered `gpu_feedback = true` (`prepareBlas`/`commitChunkBlas`/`feedDeferredBlas`)
+    //    matches serial `gpu_feedback = true` byte for byte across lazy `prod` clear and `Overlap`.
+    var blas_staggered: [2][rows * cols / tile_len * rate.n]u16 = undefined;
+    var blas_serial: [2][rows * cols / tile_len * rate.n]u16 = undefined;
+    for ([_]bool{ true, false }) |stagger| {
+        var tiles: [2][stride]f32 = undefined;
+        const out_arr = if (stagger) &blas_staggered else &blas_serial;
+        var packed_out = [_][]u16{ &out_arr[0], &out_arr[1] };
+        var states: [2]Ldlq = undefined;
+        var made: usize = 0;
+        defer for (states[0..made]) |*st_| st_.deinit();
+        var host = Host{ .encoder = &enc, .batch = .{
+            .allocator = a, .pool = pool, .ctx = undefined, .rate = rate, .dec = dec, .pin_pass = 16,
+            .states = &states, .steps = steps, .cols = cols, .packed_out = &packed_out, .stages = null,
+            .gpu_feedback = true, .perm = enc.perm, .ks = enc.ks, .pair_ks = undefined, .n_lanes = 2, .submit = Host.submit,
+        } };
+        const batch = &host.batch;
+        for (&batch.lanes, 0..) |*ln, b| {
+            states[b] = try Ldlq.init(a, &raw[b], &l, rows, cols);
+            made += 1;
+            ln.* = .{ .states = states[b..][0..1], .packed_out = packed_out[b..][0..1], .tiles = &tiles[b], .ring = undefined, .perm = &batch.perm, .stride = stride, .single_threaded_blas = true };
+            try batch.launch(ln, steps[0]);
+        }
+        if (stagger) {
+            var ready: @import("pool.zig").Event = .{};
+            ready.signal();
+            try batch.run(null, &ready);
+            try t.expectEqual(@as(usize, 10), batch.remaining());
+            var lap = stages_mod.Lap.start(null);
+            var tail = Overlap{ .batch = batch, .lap = &lap };
+            for (0..9) |_| try tail.advance();
+            try t.expectEqual(@as(usize, 1), batch.remaining());
+            try batch.run(null, null);
+        } else {
+            try batch.run(null, null);
+        }
+    }
+    for (&blas_serial, &blas_staggered) |want, got| try t.expectEqualSlices(u16, &want, &got);
 }

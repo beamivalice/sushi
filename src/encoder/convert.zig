@@ -468,27 +468,28 @@ const Layer = struct {
         return slot.unit.ids[localOf(slot, t)];
     }
 
-    fn hessians(self: *const Layer, slot: *Slot, hs: ?HessianSource) !void {
+    fn hessians(self: *const Layer, slot: *Slot, hs: ?HessianSource, first: usize, end: usize) !void {
         if (!self.policy.target) if (hs) |src| {
             const batch_fn = if (slot.unit.down) src.batch_down else src.batch_gate_up;
             if (batch_fn) |bf| {
                 const in = self.dims(slot.unit.down)[0];
-                const n = slot.unit.ids.len;
+                const n = end - first;
+                const dest = slot.hessians[first * in * in .. end * in * in];
                 const rows_buf = try self.allocator.alloc(u64, n);
                 defer self.allocator.free(rows_buf);
                 var lap = stages_mod.Lap.start(&self.stats.stages);
-                try bf(src.ctx, slot.unit.ids, slot.hessians[0 .. n * in * in], rows_buf);
+                try bf(src.ctx, slot.unit.ids[first..end], dest, rows_buf);
                 lap.mark(.hessian);
                 for (0..n) |b| {
                     if (rows_buf[b] == 0 or rows_buf[b] < self.policy.min_rows) {
-                        identityHessian(slot.hessians[b * in * in ..][0 .. in * in], in);
+                        identityHessian(dest[b * in * in ..][0 .. in * in], in);
                         if (slot.unit.down) self.stats.down_identity += 1 else self.stats.gate_up_identity += 1;
                     }
                 }
                 return;
             }
         };
-        for (0..slot.unit.ids.len) |b| try self.hessianOne(slot, b, hs);
+        for (first..end) |b| try self.hessianOne(slot, b, hs);
     }
 
     fn hessianOne(self: *const Layer, slot: *Slot, b: usize, hs: ?HessianSource) !void {
@@ -823,8 +824,13 @@ const Ahead = struct {
             else
                 false;
             if (has_batch) {
-                try self.ly.hessians(self.slot, self.hs);
-                self.next = self.slot.unit.ids.len;
+                // A batch hook can block on a secondary Metal queue. Spread one
+                // bank across at most the eight search steps of an LDLQ chunk.
+                const n = self.slot.unit.ids.len;
+                const width = if (self.ly.policy.double_buffer) (n + 7) / 8 else n;
+                const end = @min(n, self.next + width);
+                try self.ly.hessians(self.slot, self.hs, self.next, end);
+                self.next = end;
             } else {
                 try self.ly.hessianOne(self.slot, self.next, self.hs);
                 self.next += 1;
@@ -833,10 +839,6 @@ const Ahead = struct {
         if (self.next < self.slot.unit.ids.len) return true;
         if (self.slot.thread == null) self.slot.thread = try std.Thread.spawn(.{}, Layer.prep, .{ self.ly, self.slot, self.chain, self.v });
         return false;
-    }
-
-    fn side(self: *Ahead) metal_search.Side {
-        return .{ .ctx = self, .step = step };
     }
 };
 
@@ -956,9 +958,13 @@ pub const LayerSession = struct {
             self.early = try EarlyDown.init(allocator, self.down_order[0..at], geom);
         }
 
-        self.prep_pool = try metal_search.Pool.init(allocator, workerThreads() / 2);
-        self.feed_pool = try metal_search.Pool.init(allocator, workerThreads());
-        if (policy.target) self.target_pool = try metal_search.Pool.init(allocator, workerThreads());
+        // The caller participates. Bound the factor pool by the largest bank and
+        // leave cores for simultaneous feed and compensated target work.
+        const workers = workerThreads();
+        const prep_workers = if (policy.target) workers / 2 else @min(workers, 2 * group - 1);
+        self.prep_pool = try metal_search.Pool.init(allocator, prep_workers);
+        self.feed_pool = try metal_search.Pool.init(allocator, workers);
+        if (policy.target) self.target_pool = try metal_search.Pool.init(allocator, workers);
 
         self.ly = .{
             .allocator = allocator,
@@ -989,7 +995,7 @@ pub const LayerSession = struct {
             self.slots_made += 1;
             if (policy.target) try self.slots_buf[self.slots_made - 1].initTarget(geom, group);
         }
-        self.results = try allocator.alloc(quantize.Quantized, 2 * group);
+        self.results = try allocator.alloc(quantize.Quantized, 4 * group);
         self.prime_target = @min(self.active_slots - 1, n_units);
         return self;
     }
@@ -1030,32 +1036,100 @@ pub const LayerSession = struct {
         defer layer_scope.exit();
         const k = self.primed;
         self.slots_buf[k].unit = self.units.items[k];
-        try self.ly.hessians(&self.slots_buf[k], self.hessians);
+        try self.ly.hessians(&self.slots_buf[k], self.hessians, 0, self.units.items[k].ids.len);
         self.slots_buf[k].thread = try std.Thread.spawn(.{}, Layer.prep, .{ &self.ly, &self.slots_buf[k], &self.chain, k });
         self.primed += 1;
         return self.primed < self.prime_target;
     }
 
-    /// Finishes any remaining preamble slots, executes all GPU units (driving `trailing_side` during the
-    /// last `active_slots - 1` units once this layer's own lookahead completes), and writes/submits the shard.
+    const Lookahead = struct {
+        session: *LayerSession,
+        queued: usize,
+        limit: usize,
+        ahead: ?Ahead = null,
+
+        fn step(raw: *anyopaque) anyerror!bool {
+            const self: *Lookahead = @ptrCast(@alignCast(raw));
+            if (self.queued == self.limit) return false;
+            const ses = self.session;
+            if (self.ahead == null) {
+                const slot = &ses.slots_buf[self.queued % ses.active_slots];
+                slot.unit = ses.units.items[self.queued];
+                self.ahead = .{ .ly = &ses.ly, .slot = slot, .hs = ses.hessians, .chain = &ses.chain, .v = self.queued };
+            }
+            if (try Ahead.step(&self.ahead.?)) return true;
+            self.ahead = null;
+            self.queued += 1;
+            return self.queued < self.limit;
+        }
+    };
+
+    const Flight = struct {
+        batch: *metal_search.Batch,
+        slot: *Slot,
+        results: []quantize.Quantized,
+
+        fn deinit(self: Flight) void {
+            self.batch.deinit();
+            for (self.results) |*q| q.deinit(self.slot.allocator);
+        }
+    };
+
+    fn collect(self: *LayerSession, flight: Flight) !void {
+        const cur = flight.slot;
+        flight.batch.run(null, null) catch |err| {
+            flight.deinit();
+            return err;
+        };
+        var pack_lap = stages_mod.Lap.start(&self.stats.stages);
+        defer pack_lap.mark(.pack);
+        defer cur.release();
+        defer flight.deinit();
+        const unit = cur.unit;
+        const d = self.ly.dims(unit.down);
+        const a = self.allocator;
+        const factored = cur.prepared.?.factor_stats;
+        self.stats.factor_retries += factored.retries;
+        self.stats.factor_fallbacks += factored.fallbacks;
+        if (unit.down) self.stats.factor_down_ns += factored.ns else self.stats.factor_gate_up_ns += factored.ns;
+        const in = d[0];
+        const out = d[1];
+        const tiles = (in / 16) * (out / 16) * unit.rate.n;
+        const banks = &self.all_banks[unit.group];
+        for (flight.results, 0..) |q, t| {
+            const p: usize = switch (Layer.role(cur, t)) {
+                .gate => 0,
+                .up => 1,
+                .down => 2,
+            };
+            const e = unit.at + Layer.localOf(cur, t);
+            @memcpy(banks.trellis[p][e * tiles ..][0..tiles], q.packed_out);
+            @memcpy(banks.suh[p][e * in ..][0..in], q.suh);
+            @memcpy(banks.svh[p][e * out ..][0..out], q.svh);
+        }
+        if (self.policy.target and !unit.down) {
+            try startDecode(&self.decoding, a, std.Thread.spawn, decodeUnit, .{ &self.ly, banks, unit });
+        }
+    }
+
+    /// Fill cold slots during searches. A carried bank must retire before its
+    /// slot can be reused for lookahead, even across a rate or projection change.
     pub fn finish(self: *LayerSession, trailing_side: ?metal_search.Side) !LayerStats {
         const layer_scope = stages_mod.LayerScope.enter(if (self.ly.mtp) -1 else @intCast(self.layer));
         defer layer_scope.exit();
-        while (try self.primeOne()) {}
+        const pipeline = self.policy.double_buffer and !self.policy.target;
+        if (pipeline) {
+            if (self.primed == 0) _ = try self.primeOne();
+        } else while (try self.primeOne()) {}
         const a = self.allocator;
         const slots = self.slots_buf[0..self.active_slots];
         const n_units = self.units.items.len;
-        const feed_pool = self.feed_pool.?;
+        var previous: ?Flight = null;
+        defer if (previous) |flight| flight.deinit();
+        var queued = self.primed;
 
         for (self.units.items, 0..) |unit, u| {
             const cur = &slots[u % slots.len];
-            const v = u + slots.len - 1;
-            var ahead: ?Ahead = null;
-            if (v < n_units) {
-                const slot = &slots[v % slots.len];
-                slot.unit = self.units.items[v];
-                ahead = .{ .ly = &self.ly, .slot = slot, .hs = self.hessians, .chain = &self.chain, .v = v };
-            }
             if (self.early) |*ed| while (!self.chain.prepared[u].isSet()) {
                 if (!try ed.one(&self.ly, self.hessians.?)) break;
             };
@@ -1065,37 +1139,24 @@ pub const LayerSession = struct {
             wait_lap.mark(.wait);
             if (cur.err) |e| return e;
 
-            const d = self.ly.dims(unit.down);
-            const n_t = cur.tensors();
-            const side: ?metal_search.Side = if (ahead) |*ah| ah.side() else trailing_side;
-            try metal_search.finishBatch(a, feed_pool, &cur.prepared.?, unit.rate, self.policy.dec.effectiveForRate(unit.rate), self.policy.pin_pass, &self.stats.stages, self.results[0..n_t], side);
-            defer for (self.results[0..n_t]) |*q| q.deinit(a);
-            if (ahead) |*ah| while (try Ahead.step(ah)) {};
-            const factored = cur.prepared.?.factor_stats;
-            self.stats.factor_retries += factored.retries;
-            self.stats.factor_fallbacks += factored.fallbacks;
-            if (unit.down) self.stats.factor_down_ns += factored.ns else self.stats.factor_gate_up_ns += factored.ns;
-            var pack_lap = stages_mod.Lap.start(&self.stats.stages);
-            const in = d[0];
-            const out = d[1];
-            const tiles = (in / 16) * (out / 16) * unit.rate.n;
-            const banks = &self.all_banks[unit.group];
-            for (self.results[0..n_t], 0..) |q, t| {
-                const p: usize = switch (Layer.role(cur, t)) {
-                    .gate => 0,
-                    .up => 1,
-                    .down => 2,
-                };
-                const e = unit.at + Layer.localOf(cur, t);
-                @memcpy(banks.trellis[p][e * tiles ..][0..tiles], q.packed_out);
-                @memcpy(banks.suh[p][e * in ..][0..in], q.suh);
-                @memcpy(banks.svh[p][e * out ..][0..out], q.svh);
+            const base = (u % 2) * (self.results.len / 2);
+            const results = self.results[base..][0..cur.tensors()];
+            const batch = try metal_search.startBatch(a, self.feed_pool, &cur.prepared.?, unit.rate, self.policy.dec.effectiveForRate(unit.rate), self.policy.pin_pass, &self.stats.stages, results, if (previous) |prev| prev.batch else null);
+            const current = Flight{ .slot = cur, .batch = batch, .results = results };
+            const prior = previous;
+            previous = current;
+            if (prior) |flight| try self.collect(flight);
+
+            var look = Lookahead{ .session = self, .queued = queued, .limit = @min(n_units, u + slots.len) };
+            const side = if (queued < look.limit) metal_search.Side{ .ctx = &look, .step = Lookahead.step } else trailing_side;
+            const next = if (pipeline and u + 1 < n_units) &self.chain.prepared[u + 1] else null;
+            try batch.run(side, next);
+            while (try Lookahead.step(&look)) {}
+            queued = look.queued;
+            if (next == null) {
+                previous = null;
+                try self.collect(current);
             }
-            if (self.policy.target and !unit.down) {
-                try startDecode(&self.decoding, a, std.Thread.spawn, decodeUnit, .{ &self.ly, banks, unit });
-            }
-            cur.release();
-            pack_lap.mark(.pack);
         }
         if (self.policy.classes == null and self.policy.naming == null) {
             var quant_buf: [shard.max_quant_json_len]u8 = undefined;
@@ -1152,7 +1213,7 @@ pub fn convertQwenLayer(
 
 fn workerThreads() usize {
     const cpus = pool_mod.cpuCount();
-    return @max(1, @min(cpus, 64) - 1);
+    return cpus - 1;
 }
 
 fn bank(geom: Geometry, banks: Banks, p: usize, experts: usize) shard.Bank {
@@ -1370,6 +1431,7 @@ test "convert: expert groups of any size write the same shard bytes" {
 }
 
 test "convert: a layer under the default policy is the pin-64 layer, and not the full-pass one" {
+    try metal_ctx.requireGpu();
     const t = std.testing;
     const io = t.io;
     var prng = std.Random.DefaultPrng.init(79);
@@ -1411,6 +1473,7 @@ fn readShard(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, name: []
 }
 
 test "convert: a rate-grouped layer writes each expert at its group's rates with the bytes a uniform layer at that rate gives it" {
+    try metal_ctx.requireGpu();
     const t = std.testing;
     const io = t.io;
     var prng = std.Random.DefaultPrng.init(80);
@@ -1446,7 +1509,7 @@ test "convert: a rate-grouped layer writes each expert at its group's rates with
     var out_dir = t.tmpDir(.{});
     defer out_dir.cleanup();
     var fixed = FixedHessians{ .rows = 500, .scale = 40 };
-    _ = try convertQwenLayer(t.allocator, io, out_dir.dir, &src, 0, false, geom, .{ .rate = wide, .dec = dec, .batch = 2, .classes = &classes }, fixed.source());
+    _ = try convertQwenLayer(t.allocator, io, out_dir.dir, &src, 0, false, geom, .{ .rate = wide, .dec = dec, .batch = 2, .classes = &classes, .double_buffer = true }, fixed.source());
     var grouped = try readShard(t.allocator, io, out_dir.dir, "layer-0.safetensors");
     defer {
         grouped.file.deinit(t.allocator);
@@ -1468,6 +1531,7 @@ test "convert: a rate-grouped layer writes each expert at its group's rates with
 }
 
 test "convert: an output Fisher moves each expert's error out of the channels it weights" {
+    try metal_ctx.requireGpu();
     const t = std.testing;
     const io = t.io;
     var prng = std.Random.DefaultPrng.init(81);
@@ -1597,6 +1661,7 @@ const TargetFake = struct {
 };
 
 test "convert: the compensated target is W when the BF16 path agrees, moves the bytes when it drifts, and down sees the rounded gate" {
+    try metal_ctx.requireGpu();
     const t = std.testing;
     const io = t.io;
     var prng = std.Random.DefaultPrng.init(82);
@@ -1643,6 +1708,7 @@ test "convert: the compensated target is W when the BF16 path agrees, moves the 
 }
 
 test "convert: Ahead.step uses batch_gate_up/batch_down across all units, matches across batch sizes, and guards min_rows=0 on zero rows" {
+    try metal_ctx.requireGpu();
     const t = std.testing;
     const io = t.io;
     var prng = std.Random.DefaultPrng.init(0x1054_C017);
@@ -1848,16 +1914,30 @@ test "convert: LayerSession incremental primeOne matches direct prep and cleans 
     const policy = Policy{
         .rate = .{ .n = 32 },
         .dec = .{ .codebook = .pair1, .window = .w16, .table = api.codebook_tables.indexOf("pair1-w16-v1") },
-        .batch = 1,
+        .batch = 2,
         .double_buffer = true,
     };
     var fixed_a = FixedHessians{ .rows = 500, .scale = 40 };
     var fixed_b = FixedHessians{ .rows = 500, .scale = 40 };
 
-    const sess_a = try LayerSession.init(t.allocator, io, out_dir.dir, &src, 0, false, geom, policy, fixed_a.source());
+    const Batched = struct {
+        fn gateUp(ctx: *anyopaque, ids: []const u32, out: []f32, rows: []u64) !void {
+            const stride = tiny.hidden * tiny.hidden;
+            for (ids, rows, 0..) |id, *n, b| n.* = try FixedHessians.gateUp(ctx, id, out[b * stride ..][0..stride]);
+        }
+    };
+    var hs_a = fixed_a.source();
+    hs_a.batch_gate_up = Batched.gateUp;
+    const sess_a = try LayerSession.init(t.allocator, io, out_dir.dir, &src, 0, false, geom, policy, hs_a);
     defer sess_a.deinit();
-    const sess_b = try LayerSession.init(t.allocator, io, out_dir.dir, &src, 0, false, geom, policy, fixed_b.source());
+    pool_mod.setCpuCap(1);
+    defer pool_mod.setCpuCap(null);
+    var hs_b = fixed_b.source();
+    hs_b.batch_gate_up = Batched.gateUp;
+    const sess_b = try LayerSession.init(t.allocator, io, out_dir.dir, &src, 0, false, geom, policy, hs_b);
     defer sess_b.deinit();
+    try t.expectEqual(@as(usize, 0), sess_b.feed_pool.?.threads.len);
+    try t.expectEqual(@as(usize, 0), sess_b.prep_pool.?.threads.len);
 
     try t.expectEqual(@as(usize, 3), sess_a.prime_target);
     try t.expect(try sess_a.primeOne());
@@ -1865,7 +1945,12 @@ test "convert: LayerSession incremental primeOne matches direct prep and cleans 
     try t.expect(!try sess_a.primeOne());
     try t.expect(!try sess_a.primeOne());
 
-    while (try sess_b.primeOne()) {}
+    var look = LayerSession.Lookahead{ .session = sess_b, .queued = 0, .limit = sess_b.prime_target };
+    try t.expect(try LayerSession.Lookahead.step(&look));
+    try t.expectEqual(@as(usize, 0), look.queued);
+    try t.expect(sess_b.slots_buf[0].thread == null);
+    while (try LayerSession.Lookahead.step(&look)) {}
+    try t.expectEqual(sess_a.stats.gate_up_identity, sess_b.stats.gate_up_identity);
 
     for (0..sess_a.prime_target) |k| {
         sess_a.slots_buf[k].thread.?.join();
@@ -1874,6 +1959,9 @@ test "convert: LayerSession incremental primeOne matches direct prep and cleans 
         sess_b.slots_buf[k].thread = null;
         try t.expect(sess_a.slots_buf[k].err == null);
         try t.expect(sess_b.slots_buf[k].err == null);
+        const stride = tiny.hidden * tiny.hidden;
+        const len = sess_a.slots_buf[k].unit.ids.len * stride;
+        try t.expectEqualSlices(f32, sess_a.slots_buf[k].hessians[0..len], sess_b.slots_buf[k].hessians[0..len]);
         const pa = &sess_a.slots_buf[k].prepared.?;
         const pb = &sess_b.slots_buf[k].prepared.?;
         try t.expectEqual(pa.reg.len, pb.reg.len);
@@ -1978,5 +2066,126 @@ test "convert: Fisher Scaler indexes LayerFisher by source expert id under permu
                 try t.expect(!std.mem.eql(f32, wrong_sc[0..d[1]], got_sc));
             }
         }
+    }
+}
+
+test "convert: double_buffer pipelining matches serial across slot reuse, rate changes, and cleans up mid-flight errors" {
+    try metal_ctx.requireGpu();
+    const t = std.testing;
+    const io = t.io;
+    var prng = std.Random.DefaultPrng.init(0x2026_b310);
+    const n_exp: usize = 6;
+    const hid: usize = 256;
+    const inter: usize = 128;
+    var src_dir = t.tmpDir(.{});
+    defer src_dir.cleanup();
+    try tiny.writeSourceDims(t.allocator, io, src_dir.dir, &prng, "model.language_model.layers", n_exp, hid, inter);
+    var src = try source.SafetensorsSource.open(t.allocator, io, src_dir.dir);
+    defer src.deinit();
+
+    const geom = Geometry{ .experts = n_exp, .hidden = hid, .inter = inter };
+    const cls0_ids = [_]u32{ 0, 1, 2, 3 };
+    const cls1_ids = [_]u32{ 4, 5 };
+    const classes = [_]Class{
+        .{ .gate_up = .{ .n = 40 }, .down = .{ .n = 32 }, .ids = &cls0_ids },
+        .{ .gate_up = .{ .n = 32 }, .down = .{ .n = 40 }, .ids = &cls1_ids },
+    };
+    const dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = api.codebook_tables.indexOf("pair1-w16-v1") };
+
+    const PipeHs = struct {
+        fail_down_expert: ?u32 = null,
+        nan_gu_expert: ?u32 = null,
+        gu_calls: usize = 0,
+        down_calls: usize = 0,
+
+        fn fill(h: []f32, n: usize, e: u32, bad: bool) void {
+            @memset(h, 0);
+            for (0..n) |i| h[i * n + i] = if (bad) std.math.nan(f32) else @as(f32, @floatFromInt(2 + (@as(usize, e) + i) % 11));
+        }
+
+        fn gateUp(_: *anyopaque, _: usize, _: []f32) anyerror!u64 {
+            return error.UnexpectedSingleHook;
+        }
+
+        fn down(_: *anyopaque, _: usize, _: []f32) anyerror!u64 {
+            return error.UnexpectedSingleHook;
+        }
+
+        fn batchGateUp(ctx: *anyopaque, experts: []const u32, outs: []f32, rows_out: []u64) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.gu_calls += 1;
+            const stride = hid * hid;
+            for (experts, 0..) |e, b| {
+                rows_out[b] = 128;
+                fill(outs[b * stride ..][0..stride], hid, e, self.nan_gu_expert != null and self.nan_gu_expert.? == e);
+            }
+        }
+
+        fn batchDown(ctx: *anyopaque, experts: []const u32, outs: []f32, rows_out: []u64) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.down_calls += 1;
+            const stride = inter * inter;
+            for (experts, 0..) |e, b| {
+                if (self.fail_down_expert != null and self.fail_down_expert.? == e) return error.HessianBoom;
+                rows_out[b] = 128;
+                fill(outs[b * stride ..][0..stride], inter, e + 10, false);
+            }
+        }
+
+        fn source(self: *@This()) HessianSource {
+            return .{ .ctx = self, .gate_up = gateUp, .down = down, .batch_gate_up = batchGateUp, .batch_down = batchDown };
+        }
+    };
+
+    // 1. Six units (batch=2 over 6 experts -> 6 units > 4 active slots): double_buffer=true
+    //    must match double_buffer=false byte for byte across slot reuse, asymmetric 256x128/128x256
+    //    projections, rate changes, and incremental batch_gate_up/batch_down hooks.
+    var dir_serial = t.tmpDir(.{});
+    defer dir_serial.cleanup();
+    var dir_pipe = t.tmpDir(.{});
+    defer dir_pipe.cleanup();
+    var hs_serial = PipeHs{};
+    var hs_pipe = PipeHs{};
+    _ = try convertQwenLayer(t.allocator, io, dir_serial.dir, &src, 0, false, geom, .{
+        .rate = .{ .n = 40 }, .dec = dec, .batch = 2, .classes = &classes, .double_buffer = false,
+    }, hs_serial.source());
+    _ = try convertQwenLayer(t.allocator, io, dir_pipe.dir, &src, 0, false, geom, .{
+        .rate = .{ .n = 40 }, .dec = dec, .batch = 2, .classes = &classes, .double_buffer = true,
+    }, hs_pipe.source());
+    // Double-buffered incremental Lookahead splits units 1..5 (`n=2`, `width=1`) into 2 calls each.
+    try t.expect(hs_pipe.gu_calls > hs_serial.gu_calls);
+    try t.expect(hs_pipe.down_calls > hs_serial.down_calls);
+    var sh_serial = try readShard(t.allocator, io, dir_serial.dir, "layer-0.safetensors");
+    defer {
+        sh_serial.file.deinit(t.allocator);
+        t.allocator.free(sh_serial.bytes);
+    }
+    var sh_pipe = try readShard(t.allocator, io, dir_pipe.dir, "layer-0.safetensors");
+    defer {
+        sh_pipe.file.deinit(t.allocator);
+        t.allocator.free(sh_pipe.bytes);
+    }
+    try t.expectEqualSlices(u8, sh_serial.bytes, sh_pipe.bytes);
+
+    // 2. Error inside Lookahead `batch_down` mid-layer while `previous` flight and lookahead threads
+    //    are live must unwind cleanly with zero leaks and zero unjoined threads.
+    {
+        var dir_err = t.tmpDir(.{});
+        defer dir_err.cleanup();
+        var hs_err = PipeHs{ .fail_down_expert = 4 };
+        try t.expectError(error.HessianBoom, convertQwenLayer(t.allocator, io, dir_err.dir, &src, 0, false, geom, .{
+            .rate = .{ .n = 40 }, .dec = dec, .batch = 2, .classes = &classes, .double_buffer = true,
+        }, hs_err.source()));
+    }
+
+    // 3. Prep-thread error (`cur.err != null`) on a later unit while `previous` flight is still live
+    //    must retire `previous`, join remaining slots, and leak nothing.
+    {
+        var dir_err = t.tmpDir(.{});
+        defer dir_err.cleanup();
+        var hs_err = PipeHs{ .nan_gu_expert = 2 };
+        try t.expectError(error.HessianNotPositiveDefinite, convertQwenLayer(t.allocator, io, dir_err.dir, &src, 0, false, geom, .{
+            .rate = .{ .n = 40 }, .dec = dec, .batch = 2, .classes = &classes, .double_buffer = true,
+        }, hs_err.source()));
     }
 }

@@ -274,6 +274,17 @@ fn hadamardColsF32(m: []f32, rows: usize, cols: usize) void {
     }
 }
 
+/// Scale in place or into a disjoint sample buffer with one f32 rounding.
+pub fn scaleInto(dst: []f32, src: []const f32, g: f32) void {
+    std.debug.assert(dst.len == src.len);
+    const scale: HadVec = @splat(g);
+    var i: usize = 0;
+    while (i + had_lanes <= dst.len) : (i += had_lanes) {
+        dst[i..][0..had_lanes].* = @as(HadVec, src[i..][0..had_lanes].*) * scale;
+    }
+    while (i < dst.len) : (i += 1) dst[i] = src[i] * g;
+}
+
 const rms_block = 32;
 
 fn blockRms(sq: f32, n: usize) f32 {
@@ -856,7 +867,7 @@ pub fn globalScale(allocator: std.mem.Allocator, enc: *encode.Encoder, codebook:
         try tiles.append(allocator, tile);
     }
     if (tiles.items.len == 0) return error.EmptyTensor;
-    const n_workers: usize = @min(@as(usize, 8), tiles.items.len);
+    const n_workers: usize = @min(pool_mod.cpuCount(), 8, tiles.items.len);
     var extra_encs: [7]encode.Encoder = undefined;
     var extra_made: usize = 0;
     defer for (extra_encs[0..extra_made]) |*e| e.deinit();
@@ -1052,7 +1063,7 @@ pub fn ldlq(allocator: std.mem.Allocator, enc: *encode.Encoder, inner: []const f
     const err_row = try allocator.alloc(f32, cols);
     defer allocator.free(err_row);
 
-    const n_workers: usize = @min(@as(usize, 8), out_tiles);
+    const n_workers: usize = @min(pool_mod.cpuCount(), 8, out_tiles);
 
     var extra_encs: [7]encode.Encoder = undefined;
     var extra_made: usize = 0;
@@ -1165,7 +1176,7 @@ pub fn quantizeTensor(allocator: std.mem.Allocator, w: []const f32, h: []const f
     const l = try ldlFactor(allocator, rotated, in);
     defer allocator.free(l);
     const g = try globalScale(allocator, &enc, dec.codebook, reg.inner, in, out);
-    for (reg.inner) |*v| v.* *= g;
+    scaleInto(reg.inner, reg.inner, g);
     const packed_out = try allocator.alloc(u16, in / 16 * (out / 16) * rate.n);
     errdefer allocator.free(packed_out);
     try ldlq(allocator, &enc, reg.inner, l, in, out, packed_out, null);
@@ -2126,4 +2137,16 @@ test "quantize: rotatedHessianF32 vs rotatedHessian on normal and massive-activa
         try t.expect(max_diff / max_abs < 1e-5);
         try t.expect(max_l_diff < 1e-3);
     }
+}
+
+test "quantize: probe and in-place scale preserve scalar bits including the tail" {
+    const src = [_]f32{ 0, -0.0, 1.25, -9, std.math.floatTrueMin(f32), std.math.floatMax(f32), std.math.inf(f32), -std.math.inf(f32), -3.14 };
+    var want: [src.len]f32 = undefined;
+    for (src, &want) |v, *o| o.* = v * 0.731;
+    var got: [src.len]f32 = undefined;
+    scaleInto(&got, &src, 0.731);
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&want), std.mem.asBytes(&got));
+    got = src;
+    scaleInto(&got, &got, 0.731);
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&want), std.mem.asBytes(&got));
 }
