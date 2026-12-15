@@ -645,7 +645,7 @@ fn fixtureStage(fx: *const StageFixture, layer: u32, kind: Kind, experts: Stage.
         .trunk_group = 64,
         .overrides = &.{},
         .ngram = .{ .bits = 16, .group = 0 },
-        .eq = .{ .k_text = "2", .codebook = "spec1", .window = 12, .table = "spec1-w15", .digest = "37f72431" },
+        .eq = .{ .k_text = "2", .codebook = "spec1", .window = .w12, .table = "spec1-w15", .digest = "37f72431" },
     };
 }
 

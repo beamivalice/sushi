@@ -89,6 +89,7 @@ pub const FoldQuery = struct {
 };
 
 fn parseWindowBits(s: []const u8) ?format.Window {
+    if (std.mem.eql(u8, s, "1618")) return .w16_18;
     if (s.len == 0) return null;
     const v = std.fmt.parseInt(u8, s, 10) catch return null;
     return switch (v) {
@@ -101,6 +102,7 @@ fn parseWindowBits(s: []const u8) ?format.Window {
         14 => .w14,
         15 => .w15,
         16 => .w16,
+        18 => .w18,
         else => null,
     };
 }
@@ -133,6 +135,8 @@ fn cbKindInt(cb: format.Codebook) i32 {
 const HashMaskPair = struct { mult: u32, mask: u32 };
 
 fn lookupSingleHashMask(meta: CodecMeta, n: u32) ?HashMaskPair {
+    if ((meta.win == .w18 or meta.win == .w16_18) and meta.cb != .pair1) return null;
+    if (meta.cb == .pair1 and meta.win == .w18 and n < 44) return null;
     switch (meta.cb) {
         .mul1, .mcg => return .{ .mult = 0, .mask = 0 },
         .pair1 => return if (format.pair1Pair(.{ .n = n }) != null) .{ .mult = 0, .mask = 0 } else null,
@@ -197,11 +201,13 @@ fn appendFcBool(out: *Resolved, slot: u32, val: bool) bool {
 }
 
 fn appendPrimarySingleCodec(out: *Resolved, meta: CodecMeta, n: u32, hm: HashMaskPair) bool {
+    if ((meta.win == .w18 or meta.win == .w16_18) and meta.cb != .pair1) return false;
     if (meta.cb == .pair1) {
+        if (meta.win == .w18 and n < 44) return false;
         const pair = format.pair1Pair(.{ .n = n }) orelse return false;
         if (!appendFcBool(out, common.fc_a_is_pair1, true)) return false;
         if (!appendFcU32(out, common.fc_pair1_rot, pair.rot)) return false;
-        if (!appendFcU32(out, common.fc_win_mask, meta.win.mask())) return false;
+        if (!appendFcU32(out, common.fc_win_mask, meta.win.effectiveForRate(.{ .n = n }).mask())) return false;
         if (!appendFcU32(out, common.fc_pair1_mult, pair.mult)) return false;
         if (!appendFcU32(out, common.fc_pair1_mask0, pair.mask0)) return false;
         if (!appendFcU32(out, common.fc_pair1_mask1, pair.mask1)) return false;
@@ -219,11 +225,13 @@ fn appendPrimarySingleCodec(out: *Resolved, meta: CodecMeta, n: u32, hm: HashMas
 }
 
 fn appendSecondaryCodec(out: *Resolved, b_meta: CodecMeta, b_n: u32) bool {
+    if ((b_meta.win == .w18 or b_meta.win == .w16_18) and b_meta.cb != .pair1) return false;
     if (b_meta.cb == .pair1) {
+        if (b_meta.win == .w18 and b_n < 44) return false;
         const pair = format.pair1Pair(.{ .n = b_n }) orelse return false;
         if (!appendFcBool(out, common.fc_b_is_pair1, true)) return false;
         if (!appendFcU32(out, common.fc_b_pair1_rot, pair.rot)) return false;
-        if (!appendFcU32(out, common.fc_b_win_mask, b_meta.win.mask())) return false;
+        if (!appendFcU32(out, common.fc_b_win_mask, b_meta.win.effectiveForRate(.{ .n = b_n }).mask())) return false;
         if (!appendFcU32(out, common.fc_b_pair1_mult, pair.mult)) return false;
         if (!appendFcU32(out, common.fc_b_pair1_mask0, pair.mask0)) return false;
         if (!appendFcU32(out, common.fc_b_pair1_mask1, pair.mask1)) return false;
@@ -337,7 +345,8 @@ fn appendMixedPartA(out: *Resolved, meta: CodecMeta, table_id: i32, tile_major: 
     // Always populate ODR-used scalar FCs (0 when `cb == .pair1`, dead-code-eliminated at PSO time).
     if (!appendFcInt(out, common.fc_cb_kind, cbKindInt(meta.cb))) return false;
     if (!appendFcInt(out, common.fc_table_id, table_id)) return false;
-    if (!appendFcU32(out, common.fc_win_mask, meta.win.mask())) return false;
+    if ((meta.win == .w18 or meta.win == .w16_18) and meta.cb != .pair1) return false;
+    if (!appendFcU32(out, common.fc_win_mask, if (meta.win == .w16_18) 0x40000 else meta.win.mask())) return false;
     if (!appendFcBool(out, common.fc_fold_out, true)) return false;
     if (!appendFcBool(out, common.fc_tile_major, tile_major)) return false;
     if (!appendFcU32(out, common.fc_rate_mask_g, rate_masks.g)) return false;
@@ -2378,4 +2387,51 @@ test "exl3 typed resolvers match legacy string-name resolution byte-for-byte wit
     try t.expect(appendFcBool(&collide, 12, true));
     try t.expect(appendFcInt(&collide, 12, 1));
     try t.expect(!sortAndFinalize(&collide));
+}
+
+test "pair1 window 16+18 specializes single codecs and keeps mixed selection in constant N cases" {
+    const t = std.testing;
+    const meta = CodecMeta.fromDecode(.{ .codebook = .pair1, .window = .w16_18 }, true);
+    try t.expectEqual(meta.win, parseWindowBits("1618").?);
+    for ([_]u32{ 24, 42, 44, 48, 64 }) |n| {
+        var single: Resolved = .{};
+        try t.expect(appendPrimarySingleCodec(&single, meta, n, .{ .mult = 0, .mask = 0 }));
+        try t.expect(appendSecondaryCodec(&single, meta, n));
+        var count: usize = 0;
+        for (single.ints[0..single.n_ints]) |fc| {
+            if (fc.index != common.fc_win_mask and fc.index != common.fc_b_win_mask) continue;
+            try t.expectEqual(@as(i32, if (n < 44) 0xffff else 0x3ffff), fc.value);
+            count += 1;
+        }
+        try t.expectEqual(2, count);
+    }
+    var mixed: Resolved = .{};
+    try t.expect(appendMixedPartA(&mixed, meta, 0, false, .{ .g = 1, .u = 1 }, false, null));
+    for (mixed.ints[0..mixed.n_ints]) |fc| {
+        if (fc.index == common.fc_win_mask) {
+            try t.expectEqual(0x40000, fc.value);
+            break;
+        }
+    } else return error.MissingWindowMask;
+    const header = try common.buildCodecHeader(t.allocator, .{ .mixed_rate = true });
+    defer t.allocator.free(header);
+    try t.expect(std.mem.indexOf(u8, header, "cw.y & EXL3_WIN_MASK_N(N)") != null);
+    try t.expect(std.mem.indexOf(u8, header, "shf + EXL3_WIDTH_N(N)") != null);
+
+    // Reject W18 below K2.75 (n < 44) and reject W18/W16_18 on non-PAIR1 codebooks.
+    const w18_meta = CodecMeta.fromDecode(.{ .codebook = .pair1, .window = .w18 }, true);
+    const rate42_bit = rateBit(&common.served_scalar_rates, 42).?;
+    const rate44_bit = rateBit(&common.served_scalar_rates, 44).?;
+    var bad: Resolved = .{};
+    try t.expect(!appendPrimarySingleCodec(&bad, w18_meta, 42, .{ .mult = 0, .mask = 0 }));
+    try t.expect(!appendSecondaryCodec(&bad, w18_meta, 42));
+    try t.expect(!validClassRateMasks(.{ .g = rate42_bit, .u = rate44_bit }, w18_meta, false));
+    try t.expect(validClassRateMasks(.{ .g = rate44_bit, .u = rate44_bit }, w18_meta, false));
+    for ([_]format.Window{ .w18, .w16_18 }) |bad_win| {
+        const bad_spec1 = CodecMeta.fromDecode(.{ .codebook = .spec1, .window = bad_win, .table = tables.index(tables.lookup("spec1-w16").?) }, true);
+        try t.expect(!appendPrimarySingleCodec(&bad, bad_spec1, 64, .{ .mult = 0, .mask = 0 }));
+        try t.expect(!appendSecondaryCodec(&bad, bad_spec1, 64));
+        try t.expect(!appendMixedPartA(&bad, bad_spec1, 2, false, .{ .g = rate44_bit, .u = rate44_bit }, false, null));
+        try t.expect(!validClassRateMasks(.{ .g = rate44_bit, .u = rate44_bit }, bad_spec1, false));
+    }
 }

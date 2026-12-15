@@ -158,6 +158,7 @@ pub fn validateShardStamps(source: *const SourceIndex, config: *const model.Mode
         .rate = config.expert_quant_rate,
         .codebook = config.expert_quant_codebook,
         .window = config.expert_quant_window,
+        .rates = config.expert_quant_rates,
     };
     var it = source.stamps.valueIterator();
     while (it.next()) |stamp| {
@@ -399,6 +400,9 @@ test "EXL3 shard stamp rejects invalid and nonfinite rates" {
     var config: model.ModelConfig = undefined;
     config.expert_layout = .exl3_k4;
     config.expert_quant_rate = .{ .n = 64 };
+    config.expert_quant_codebook = .mul1;
+    config.expert_quant_window = .w16;
+    config.expert_quant_rates = null;
     for ([_][]const u8{ "0", "0.5", "2.0625", "4.5", "nan", "inf", "-inf" }) |k| {
         try source.stamps.put("expert.safetensors", .{ .k = k });
         try std.testing.expectError(error.Exl3ShardStampMismatch, validateShardStamps(&source, &config));
@@ -407,6 +411,38 @@ test "EXL3 shard stamp rejects invalid and nonfinite rates" {
         try source.stamps.put("expert.safetensors", .{ .k = k });
         try validateShardStamps(&source, &config);
     }
+}
+
+test "EXL3 shard stamp enforces W18 rate floor and W16+18 mixed stamps" {
+    const exl3 = @import("sushi_exl3");
+    var source: SourceIndex = undefined;
+    source.stamps = std.StringHashMap(ShardStamp).init(std.testing.allocator);
+    defer source.stamps.deinit();
+
+    var config: model.ModelConfig = undefined;
+    config.expert_layout = .exl3_k4;
+    config.expert_quant_rate = .{ .n = 64 };
+    config.expert_quant_codebook = .pair1;
+    config.expert_quant_window = .w18;
+    config.expert_quant_rates = exl3.format.RateSet.range(.{ .n = 44 }, .{ .n = 64 });
+
+    try source.stamps.put("expert.safetensors", .{ .k = "2.75", .codebook = "pair1", .window = "18" });
+    try validateShardStamps(&source, &config);
+    try source.stamps.put("expert.safetensors", .{ .k = "2.625", .codebook = "pair1", .window = "18" });
+    try std.testing.expectError(error.Exl3ShardStampMismatch, validateShardStamps(&source, &config));
+
+    config.expert_quant_window = .w16_18;
+    config.expert_quant_rates = exl3.format.RateSet.range(.{ .n = 24 }, .{ .n = 64 });
+    try source.stamps.put("expert.safetensors", .{ .k = "2.625", .codebook = "pair1", .window = "16" });
+    try validateShardStamps(&source, &config);
+    try source.stamps.put("expert.safetensors", .{ .k = "2.75", .codebook = "pair1", .window = "18" });
+    try validateShardStamps(&source, &config);
+    try source.stamps.put("expert.safetensors", .{ .k = "4", .codebook = "pair1", .window = "16+18" });
+    try validateShardStamps(&source, &config);
+    try source.stamps.put("expert.safetensors", .{ .k = "2.625", .codebook = "pair1", .window = "16+18" });
+    try std.testing.expectError(error.Exl3ShardStampMismatch, validateShardStamps(&source, &config));
+    try source.stamps.put("expert.safetensors", .{ .k = "1.25", .codebook = "pair1", .window = "16" });
+    try std.testing.expectError(error.Exl3ShardStampMismatch, validateShardStamps(&source, &config));
 }
 
 test "pack_index preadExact rejects off_t overflows and maps short reads" {

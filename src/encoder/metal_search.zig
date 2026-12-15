@@ -74,6 +74,15 @@ fn buildPlan(rate: format.Rate, dec: format.Decode, max_threads: u32) Error!Plan
     return planFor(rate, dec, @min(plain_threads, floorPow2(max_threads)));
 }
 
+// PAIR1 has its own pair-step plan. The scalar planner cannot size W18 scratch.
+fn validateSearch(rate: format.Rate, dec: format.Decode) Error!void {
+    if (dec.window == .w18 or dec.window == .w16_18) {
+        if (!encode.pairSearchable(dec, rate)) return error.RateUnsupported;
+        return;
+    }
+    _ = try buildPlan(rate, dec, device_threads);
+}
+
 fn floorPow2(x: u32) u32 {
     return if (x == 0) 0 else @as(u32, 1) << @intCast(31 - @clz(x));
 }
@@ -1044,7 +1053,7 @@ fn compileSpec1Pipeline7(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, key:
 fn getSpec1WavaKernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, rate: format.Rate, window: format.Window, hm: format.HashMask, plan: spec1_kernel.Plan, warm_steps: u32) Error!metal.Pipeline {
     var name_buf: [144]u8 = undefined;
     const key = std.fmt.bufPrint(&name_buf, "spec1_fpwava_n{d}_w{d}_{x}_{x}_{d}_g{d}_t{d}_m{d}_W{d}", .{
-        rate.n, window.bits(), hm.mult, hm.mask, hm.scale, plan.tiles, plan.threads, @intFromEnum(plan.cost_mode), warm_steps,
+        rate.n, window.bits(), hm.mult, hm.mask, hm.scale, plan.tiles, plan.threads, @backingInt(plan.cost_mode), warm_steps,
     }) catch unreachable;
     if (ctx.getCached(key)) |p| return p;
     const src = spec1_kernel.fpWavaSource(allocator, rate, window, hm, plan, warm_steps) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.RateUnsupported;
@@ -1058,7 +1067,7 @@ fn getSpec1FallbackKernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, rat
     const fb = spec1_kernel.fallbackPlan(plan);
     var name_buf: [144]u8 = undefined;
     const key = std.fmt.bufPrint(&name_buf, "spec1_fb256_n{d}_w{d}_{x}_{x}_{d}_t{d}_m{d}", .{
-        rate.n, window.bits(), hm.mult, hm.mask, hm.scale, fb.threads, @intFromEnum(fb.cost_mode),
+        rate.n, window.bits(), hm.mult, hm.mask, hm.scale, fb.threads, @backingInt(fb.cost_mode),
     }) catch unreachable;
     if (ctx.getCached(key)) |p| return p;
     const src = spec1_kernel.fallbackPinnedSource(allocator, rate, window, hm, plan) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.RateUnsupported;
@@ -1071,7 +1080,7 @@ fn getSpec1FallbackKernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, rat
 fn getSpec1ScaleKernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, rate: format.Rate, window: format.Window, hm: format.HashMask, plan: spec1_kernel.Plan) Error!metal.Pipeline {
     var name_buf: [144]u8 = undefined;
     const key = std.fmt.bufPrint(&name_buf, "spec1_scale256_n{d}_w{d}_{x}_{x}_{d}_g{d}_t{d}_m{d}", .{
-        rate.n, window.bits(), hm.mult, hm.mask, hm.scale, plan.tiles, plan.threads, @intFromEnum(plan.cost_mode),
+        rate.n, window.bits(), hm.mult, hm.mask, hm.scale, plan.tiles, plan.threads, @backingInt(plan.cost_mode),
     }) catch unreachable;
     if (ctx.getCached(key)) |p| return p;
     const src = spec1_kernel.scaleScoreSource(allocator, rate, window, hm, plan) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.RateUnsupported;
@@ -1190,14 +1199,16 @@ fn compilePairPipeline7(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, key: 
     return ctx.getOrCompile(key, full_src, "pair1_entry", true);
 }
 
-fn getPairKernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, n: u32, plan: pair_kernel.Plan, pin: u32) Error!metal.Pipeline {
-    const fp16 = pairUseFp16();
+fn getPairKernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, n: u32, plan_in: pair_kernel.Plan, pin: u32) Error!metal.Pipeline {
+    var plan = plan_in;
+    plan.window = plan_in.window.effectiveForRate(.{ .n = n });
+    const fp16 = plan.window == .w16 and pairUseFp16();
     var name_buf: [80]u8 = undefined;
-    const key = std.fmt.bufPrint(&name_buf, "pair1_{s}_search_n{d}_g{d}_t{d}_r{d}_pin{d}{s}", .{ @tagName(pair_search.i8_aware), n, plan.tiles, plan.threads, plan.table_rows, pin, if (fp16) "_h16" else "" }) catch unreachable;
+    const key = std.fmt.bufPrint(&name_buf, "pair1_{s}_search_w{d}_n{d}_g{d}_t{d}_r{d}_pin{d}{s}", .{ @tagName(pair_search.i8_aware), plan.window.bits(), n, plan.tiles, plan.threads, plan.table_rows, pin, if (fp16) "_h16" else "" }) catch unreachable;
     if (ctx.getCached(key)) |p| return p;
     const src = pair_kernel.sourceEx(allocator, n, plan, pin, fp16) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.RateUnsupported;
     defer allocator.free(src);
-    const hdr = try pair_kernel.header(allocator, n);
+    const hdr = try pair_kernel.headerWindow(allocator, n, plan.window);
     defer allocator.free(hdr);
     return compilePairPipeline(allocator, ctx, key, hdr, src);
 }
@@ -1367,7 +1378,7 @@ fn pairTileGroup(rate: format.Rate, dec: format.Decode) usize {
         const plan = spec1_kernel.planFor(rate, dec.window, device_threads);
         return @max(@as(usize, 1), @as(usize, plan.tiles));
     }
-    if (dec.codebook != .pair1) return 1;
+    if (dec.codebook != .pair1 or dec.window.effectiveForRate(rate) == .w18) return 1;
     const beam = activePairBeam(rate.n);
     if (beam > 0 and pair_kernel.anyBeamEligible(rate.n, beam)) {
         return if (pair_kernel.warpBeamEligible(rate.n, beam)) pair_kernel.warpBeamTiles(beam) else 1;
@@ -1409,7 +1420,7 @@ pub fn encodeTiles(
     pin_pass: u32,
 ) Error!void {
     if (packed_out.len != tiles.len / tile_len * rate.n) {
-        _ = try buildPlan(rate, dec, device_threads);
+        try validateSearch(rate, dec);
         return if (tiles.len == 0) error.EmptyTensor else error.ShapeMismatch;
     }
     var search = try Search.submit(allocator, null, rate, dec, tiles, recon != null, pin_pass);
@@ -1546,7 +1557,7 @@ pub const Search = struct {
     ) Error!Search {
         _ = want_idx;
         _ = want_recon;
-        if (dec.codebook == .pair1) return submitPair(allocator, pool, rate, dec, tiles, pre_permuted, pin_pass, max_threads, ring_slot, tensors);
+        if (dec.codebook == .pair1) return submitPair(allocator, pool, rate, dec.effectiveForRate(rate), tiles, pre_permuted, pin_pass, max_threads, ring_slot, tensors);
         var cap = @min(max_threads, device_threads);
         if (!encode.validPinPass(pin_pass)) return error.PinPassUnsupported;
         if (tiles.len == 0) return error.EmptyTensor;
@@ -1605,19 +1616,19 @@ pub const Search = struct {
         if (tiles.len % tile_len != 0) return error.ShapeMismatch;
 
         const ctx = try metal_ctx.default();
-        const beam = activePairBeam(rate.n);
+        const beam = if (dec.window == .w18) 0 else activePairBeam(rate.n);
         if (beam > 0 and pair_kernel.anyBeamEligible(rate.n, beam)) {
             const need_threads = if (pair_kernel.warpBeamEligible(rate.n, beam)) pair_kernel.warp_beam_threads else pair_kernel.beam_threads;
             if (need_threads <= cap) {
                 return submitPairBeam(allocator, ctx, pool, rate, dec, tiles, pre_permuted, beam, ring_slot, pin_pass, tensors);
             }
         }
-        var plan = pairPlan(rate.n);
+        var plan: pair_kernel.Plan = if (dec.window == .w18) .{ .window = .w18, .threads = 512, .tiles = 1, .table_rows = 0 } else pairPlan(rate.n);
         if (!pair_kernel.isValidPlan(rate.n, plan)) return error.GeometryUnsupported;
         while (plan.threads > cap and plan.threads / 2 >= 32 * plan.tiles) plan.threads /= 2;
         if (plan.threads > cap or !pair_kernel.isValidPlan(rate.n, plan)) return error.GeometryUnsupported;
 
-        const wava_warm = activePairWava(rate.n, pin_pass);
+        const wava_warm = if (dec.window == .w18) 0 else activePairWava(rate.n, pin_pass);
         if (wava_warm > 0) {
             if (pair_plan_override == null and cap >= pair_kernel.sphere_threads and pairUseSphere(rate.n)) {
                 return submitPairSphere(allocator, ctx, pool, rate, dec, tiles, pre_permuted, plan, wava_warm, ring_slot, pin_pass, tensors);
@@ -2966,7 +2977,7 @@ pub fn globalScaleBatch(
     if (rows % 128 != 0 or cols % 128 != 0) return error.GeometryUnsupported;
     if (out.len != inners.len) return error.ShapeMismatch;
     for (inners) |inner| if (inner.len != rows * cols) return error.ShapeMismatch;
-    _ = try buildPlan(rate, dec, device_threads);
+    try validateSearch(rate, dec);
     const count = inners.len;
     if (count == 0) return;
 
@@ -3024,7 +3035,7 @@ pub fn globalScaleBatch(
             };
             const scale_job = ScaleJob{ .sm = sm, .gs = gs, .scl = scl, .cnt = cnt, .n = n };
             runParallel(pl, n_probes, &scale_job, ScaleJob.work);
-            if (d.codebook == .pair1 and activePairBeam(r.n) == 0 and pairUseFastScale(pp)) {
+            if (d.codebook == .pair1 and d.window.effectiveForRate(r) == .w16 and activePairBeam(r.n) == 0 and pairUseFastScale(pp)) {
                 const mctx = try metal_ctx.default();
                 const use_sphere = pair_plan_override == null and pairUseSphere(r.n);
                 var plan = pairPlan(r.n);
@@ -3861,7 +3872,7 @@ pub fn finishBatch(
 ) anyerror!void {
     const count = prepared.reg.len;
     if (results.len != count) return error.ShapeMismatch;
-    _ = try buildPlan(rate, dec, device_threads);
+    try validateSearch(rate, dec);
     if (count == 0) return;
     const in = prepared.in;
     const out = prepared.out;
@@ -3960,7 +3971,7 @@ pub fn quantizeBatch(
     results: []quantize.Quantized,
 ) Error!void {
     if (results.len != jobs.len) return error.ShapeMismatch;
-    _ = try buildPlan(rate, dec, device_threads);
+    try validateSearch(rate, dec);
     var lap = stages_mod.Lap.start(stages);
     var prepared = try prepareBatch(allocator, null, jobs, in, out, mode, .f64);
     defer prepared.deinit();
@@ -4274,7 +4285,7 @@ fn ldlqBatch(
                     runParallel(pool, ln.states.len, ln, Lane.prepare);
                 }
                 ln.search = try Search.submitRawTensors(allocator, pool, rate, dec, ln.tiles, true, true, true, pin_pass, device_threads, ln.ring, ln.states.len);
-        ln.tiles = ln.ring.in_tiles.slice(f32, ln.tiles.len);
+                ln.tiles = ln.ring.in_tiles.slice(f32, ln.tiles.len);
             }
             if (gpu_feedback) {
                 if (step.last_in_chunk) {
@@ -4326,7 +4337,7 @@ pub fn quantizeNamed(
     if (in == 0 or out == 0) return error.EmptyTensor;
     if (in % 128 != 0 or out % 128 != 0) return error.GeometryUnsupported;
     if (w.len != in * out or h.len != in * in) return error.ShapeMismatch;
-    _ = try buildPlan(rate, dec, device_threads);
+    try validateSearch(rate, dec);
     const both = try quantize.signs(allocator, seed, name, in + out);
     defer allocator.free(both);
     return quantizeTensor(allocator, w, h, in, out, both[0..in], both[in..], rate, dec, mode, stages);
@@ -4696,13 +4707,15 @@ test "metal_search: a Flash-Next sized tensor quantizes near its source at K1.5 
     const t = std.testing;
     var fast_gpa: std.heap.DebugAllocator(.{ .safety = true, .thread_safe = true, .stack_trace_frames = 0 }) = .{};
     var fast_gpa_deinited = false;
-    defer if (!fast_gpa_deinited) { _ = fast_gpa.deinit(); };
+    defer if (!fast_gpa_deinited) {
+        _ = fast_gpa.deinit();
+    };
     const alloc = fast_gpa.allocator();
     {
-    const in = 2560;
-    const out = 640;
-    const w = try alloc.alloc(f32, in * out);
-    defer alloc.free(w);
+        const in = 2560;
+        const out = 640;
+        const w = try alloc.alloc(f32, in * out);
+        defer alloc.free(w);
         const n_chunks: usize = 8;
         const total = in * out;
         const chunk = (total + n_chunks - 1) / n_chunks;
@@ -4728,22 +4741,22 @@ test "metal_search: a Flash-Next sized tensor quantizes near its source at K1.5 
         const last_lo = (n_chunks - 1) * chunk;
         if (last_lo < total) Fill.run(w[last_lo..total], 2560 + (n_chunks - 1));
         for (threads[0..spawned]) |th| th.join();
-    const h = try alloc.alloc(f32, in * in);
-    defer alloc.free(h);
-    @memset(h, 0);
-    for (0..in) |i| h[i * in + i] = 1;
-    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
-    const both = try quantize.signs(alloc, 7, "language_model.model.layers.0.mlp.switch_mlp.gate_proj.e0", in + out);
-    defer alloc.free(both);
-    const jobs = [_]TensorJob{.{ .w = w, .h = h, .sign_in = both[0..in], .sign_out = both[in..] }};
-    const pool = try Pool.init(alloc, @min(std.Thread.getCpuCount() catch 4, 8));
-    defer pool.deinit();
-    var prepared = try prepareBatch(alloc, pool, &jobs, in, out, .auto, .f64);
-    defer prepared.deinit();
-    const orig_inner = try alloc.dupe(f32, prepared.reg[0].inner);
-    defer alloc.free(orig_inner);
-    const decoded = try alloc.alloc(u16, in * out);
-    defer alloc.free(decoded);
+        const h = try alloc.alloc(f32, in * in);
+        defer alloc.free(h);
+        @memset(h, 0);
+        for (0..in) |i| h[i * in + i] = 1;
+        const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
+        const both = try quantize.signs(alloc, 7, "language_model.model.layers.0.mlp.switch_mlp.gate_proj.e0", in + out);
+        defer alloc.free(both);
+        const jobs = [_]TensorJob{.{ .w = w, .h = h, .sign_in = both[0..in], .sign_out = both[in..] }};
+        const pool = try Pool.init(alloc, @min(std.Thread.getCpuCount() catch 4, 8));
+        defer pool.deinit();
+        var prepared = try prepareBatch(alloc, pool, &jobs, in, out, .auto, .f64);
+        defer prepared.deinit();
+        const orig_inner = try alloc.dupe(f32, prepared.reg[0].inner);
+        defer alloc.free(orig_inner);
+        const decoded = try alloc.alloc(u16, in * out);
+        defer alloc.free(decoded);
         for ([_]u32{ 24, 40 }, 0..) |n, idx| {
             if (idx > 0) @memcpy(prepared.reg[0].inner, orig_inner);
             var out_q: [1]quantize.Quantized = undefined;

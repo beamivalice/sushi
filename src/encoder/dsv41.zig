@@ -44,6 +44,8 @@ pub const trunk_dec = drv.trunk_dec;
 pub const expert_dec = drv.default_expert_dec;
 
 pub const Options = struct {
+    expert_window: format.Window = .w16,
+
     model_dir: []const u8,
     out_dir: []const u8,
     /// The capture's `calib/` directory.
@@ -75,6 +77,12 @@ pub const Options = struct {
 
     fn drafterTrunkRate(self: *const Options) format.Rate {
         return self.drafter_rate orelse self.trunk_rate;
+    }
+
+    fn expertDecode(self: *const Options) format.Decode {
+        var dec = expert_dec;
+        dec.window = self.expert_window;
+        return dec;
     }
 };
 
@@ -748,7 +756,7 @@ fn convertExperts(a: std.mem.Allocator, io: std.Io, out: std.Io.Dir, src: *const
     };
     const sess = try convert.LayerSession.init(a, io, out, src, unit.layer, unit.stage, geom, .{
         .rate = widest,
-        .dec = expert_dec,
+        .dec = opts.expertDecode(),
         .min_rows = opts.min_rows,
         .batch = opts.batch,
         .factor_precision = opts.factor_precision,
@@ -946,7 +954,7 @@ const NextLayerPrewarm = struct {
         };
         self.session = try convert.LayerSession.init(self.a, self.io, self.out, self.src, self.layer, false, geom, .{
             .rate = widest,
-            .dec = expert_dec,
+            .dec = self.opts.expertDecode(),
             .min_rows = self.opts.min_rows,
             .batch = self.opts.batch,
             .factor_precision = self.opts.factor_precision,
@@ -1296,10 +1304,11 @@ fn calibrateStages(a: std.mem.Allocator, io: std.Io, opts: *const Options, cfg: 
 
 fn policyKey(a: std.mem.Allocator, opts: *const Options, tokens: u64) ![]u8 {
     var k_buf: [16]u8 = undefined;
-    const base = try std.fmt.allocPrint(a, "{s}|dsv41|experts {s} {s}|plan {s}|pin {d}|rows {d}|trunk spec1-w15 n{d} head n{d} stage n{d} embed {d}/{d}|calib {d} stride {d}", .{
+    const base = try std.fmt.allocPrint(a, "{s}|dsv41|experts {s} {s}{s}|plan {s}|pin {d}|rows {d}|trunk spec1-w15 n{d} head n{d} stage n{d} embed {d}/{d}|calib {d} stride {d}", .{
         opts.version,
         opts.rate.kText(&k_buf),
         codebook_tables.tables[expert_dec.table.?].name,
+        if (opts.expert_window == .w18) " w18" else if (opts.expert_window == .w16_18) " w16+18" else "",
         if (opts.plan) |p| p.sha256[0..] else "none",
         opts.pin_pass,
         opts.min_rows,
@@ -1323,7 +1332,7 @@ fn policyKey(a: std.mem.Allocator, opts: *const Options, tokens: u64) ![]u8 {
 
 /// The source's `config.json` plus `expert_quant` (the routed experts) and `trunk_quant` (the trunk banks), each stamped
 /// with its widest rate.
-fn buildConfig(a: std.mem.Allocator, source_config: []const u8, widest: format.Rate, trunk_widest: format.Rate, provenance: []const [2][]const u8) ![]u8 {
+fn buildConfig(a: std.mem.Allocator, dec: format.Decode, source_config: []const u8, widest: format.Rate, trunk_widest: format.Rate, provenance: []const [2][]const u8) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const ar = arena.allocator();
@@ -1331,7 +1340,7 @@ fn buildConfig(a: std.mem.Allocator, source_config: []const u8, widest: format.R
     if (parsed != .object) return error.UnknownSourceFormat;
     var root = parsed.object;
     var k_buf: [2][16]u8 = undefined;
-    try drv.putQuantObject(ar, &root, "expert_quant", expert_dec, widest.kText(&k_buf[0]), true, provenance);
+    try drv.putQuantObject(ar, &root, "expert_quant", dec, widest.kText(&k_buf[0]), true, provenance);
     try drv.putQuantObject(ar, &root, "trunk_quant", trunk_dec, trunk_widest.kText(&k_buf[1]), false, provenance);
     return std.json.Stringify.valueAlloc(a, std.json.Value{ .object = root }, .{ .whitespace = .indent_2 });
 }
@@ -1420,11 +1429,11 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
     var cfg = try dsv_cfg.readFile(io, a, opts.model_dir);
     _ = &cfg;
     if (cfg.swiglu_limit != @round(cfg.swiglu_limit)) return error.SwigluLimitNotWhole;
-    if (!encode.runnableRate(opts.rate) or !encode.searchable(expert_dec, opts.rate)) return error.RateUnsupported;
+    if (!encode.runnableRate(opts.rate) or !encode.searchable(opts.expertDecode(), opts.rate)) return error.RateUnsupported;
     if (!encode.validPinPass(opts.pin_pass)) return error.PinPassUnsupported;
     for ([_]format.Rate{ opts.trunk_rate, opts.drafterTrunkRate() }) |r| if (!encode.searchable(trunk_dec, r)) return error.RateUnsupported;
-    if (!encode.searchable(expert_dec, opts.drafter_experts_rate)) return error.RateUnsupported;
-    if (opts.plan) |plan| try drv.validatePlan(plan, cfg.layers, expert_dec);
+    if (!encode.searchable(opts.expertDecode(), opts.drafter_experts_rate)) return error.RateUnsupported;
+    if (opts.plan) |plan| try drv.validatePlan(plan, cfg.layers, opts.expertDecode());
     var src = try source.SafetensorsSource.open(a, io, src_dir);
     defer src.deinit();
 
@@ -1612,7 +1621,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
         .{ "calib_tokens", try std.fmt.bufPrint(&tok_buf, "{d}", .{tokens}) },
     };
     const trunk_widest = format.Rate{ .n = @max(head_rate.n, @max(opts.trunk_rate.n, opts.drafterTrunkRate().n)) };
-    const config = try buildConfig(a, source_config, widest, trunk_widest, &provenance);
+    const config = try buildConfig(a, opts.expertDecode(), source_config, widest, trunk_widest, &provenance);
     defer a.free(config);
     try finalizePackConfig(io, out, config);
     return summary;

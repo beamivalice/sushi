@@ -57,7 +57,7 @@ pub const INDEXED_COOP_SOURCE: [:0]const u8 =
     \\  const uint sh[8] = {28u, 24u, 20u, 16u, 12u, 8u, 4u, 0u};
     \\  const float ins[8] = {in0, in1, in2, in3, in0, in1, in2, in3};
     \\  for (uint p = 0u; p < 4u; p++) {
-    \\    const uint2 cw = uint2(uint(merged >> sh[p * 2u]), uint(merged >> sh[p * 2u + 1u])) & uint2(0xffffu);
+    \\    const uint2 cw = uint2(uint(merged >> sh[p * 2u]), uint(merged >> sh[p * 2u + 1u])) & uint2(EXL3_WIN_MASK_N(N));
     \\    const float2 w = exl3_decode2(cw);
     \\    acc[p * 2u] = fma(ins[p * 2u], w.x, acc[p * 2u]);
     \\    acc[p * 2u + 1u] = fma(ins[p * 2u + 1u], w.y, acc[p * 2u + 1u]);
@@ -73,7 +73,7 @@ pub const INDEXED_COOP_SOURCE: [:0]const u8 =
     \\    const float in3 = float(x[xb + tk * TILE + row3]);
     \\    const float ins[8] = {in0, in1, in2, in3, in0, in1, in2, in3};
     \\    for (uint p = 0u; p < 4u; p++) {
-    \\      const uint2 cw = uint2(exl3_lane_word(merged, exl3_lane_sh(N, p * 2u)), exl3_lane_word(merged, exl3_lane_sh(N, p * 2u + 1u))) & uint2(0xffffu);
+    \\      const uint2 cw = uint2(exl3_lane_word(merged, exl3_lane_sh(N, p * 2u)), exl3_lane_word(merged, exl3_lane_sh(N, p * 2u + 1u))) & uint2(EXL3_WIN_MASK_N(N));
     \\      const float2 w = exl3_decode2(cw);
     \\      acc[p * 2u] = fma(ins[p * 2u], w.x, acc[p * 2u]);
     \\      acc[p * 2u + 1u] = fma(ins[p * 2u + 1u], w.y, acc[p * 2u + 1u]);
@@ -266,7 +266,7 @@ pub const DOWN_FUSED_SOURCE: [:0]const u8 =
     \\        if (o >= uint(OTPT)) break;
     \\        #pragma clang loop unroll(full)
     \\        for (uint p = 0u; p < 4u; p++) {
-    \\          const uint2 cw = uint2(exl3_lane_word(merged[u][o], sh[p * 2u]), exl3_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(0xffffu);
+    \\          const uint2 cw = uint2(exl3_lane_word(merged[u][o], sh[p * 2u]), exl3_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(EXL3_WIN_MASK_N(N));
     \\          const float2 w = exl3_decode2(cw);
     \\          const uint ai = p & 2u;
     \\          const float2 x = (p & 1u) == 0u ? ins.xy : ins.zw;
@@ -301,7 +301,7 @@ pub const DOWN_FUSED_SOURCE: [:0]const u8 =
     \\    for (uint p = 0u; p < 4u; p++) {
     \\      const ulong merged = ((ulong)words[w0[p]] << 32) | (ulong)words[w1[p]];
     \\      const uint funnel = uint(merged >> shv[p]);
-    \\      const uint2 cw = uint2((funnel >> frv[p]) & 0xffffu, funnel & 0xffffu);
+    \\      const uint2 cw = uint2((funnel >> frv[p]) & EXL3_WIN_MASK_N(N), funnel & EXL3_WIN_MASK_N(N));
     \\      const float2 w = exl3_decode2(cw);
     \\      const uint ai = p & 2u;
     \\      acc[0][ai] = fma(ins[p * 2u], w.x, acc[0][ai]);
@@ -447,7 +447,7 @@ pub const PAIR_GEMV_SOURCE: [:0]const u8 =
     \\          if (o >= uint(OTPT)) break;
     \\          #pragma clang loop unroll(full)
     \\          for (uint p = 0u; p < 4u; p++) {
-    \\            const uint2 cw = uint2(exl3_lane_word(merged[u][o], sh[p * 2u]), exl3_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(0xffffu);
+    \\            const uint2 cw = uint2(exl3_lane_word(merged[u][o], sh[p * 2u]), exl3_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(EXL3_WIN_MASK_N(N));
     \\            const float2 w = exl3_decode2(cw);
     \\            const uint ai = p & 2u;
     \\            const float2 x = (p & 1u) == 0u ? ins.xy : ins.zw;
@@ -482,7 +482,7 @@ pub const PAIR_GEMV_SOURCE: [:0]const u8 =
     \\      for (uint p = 0u; p < 4u; p++) {
     \\        const ulong merged = ((ulong)words[w0[p]] << 32) | (ulong)words[w1[p]];
     \\        const uint funnel = uint(merged >> shv[p]);
-    \\        const uint2 cw = uint2((funnel >> frv[p]) & 0xffffu, funnel & 0xffffu);
+    \\        const uint2 cw = uint2((funnel >> frv[p]) & EXL3_WIN_MASK_N(N), funnel & EXL3_WIN_MASK_N(N));
     \\        const float2 w = exl3_decode2(cw);
     \\        const uint ai = p & 2u;
     \\        acc[0][ai] = fma(ins[p * 2u], w.x, acc[0][ai]);
@@ -631,7 +631,7 @@ fn groupFunnelStep(comptime size: u32, comptime mc: []const u8, comptime member_
         \\    if (o >= uint(OTPT)) break;
         \\    #pragma clang loop unroll(full)
         \\    for (uint p = 0u; p < 4u; p++) {
-        \\      wq[u][o][p] = exl3_decode2(uint2(exl3_lane_word(merged[u][o], sh[p * 2u]), exl3_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(0xffffu));
+        \\      wq[u][o][p] = exl3_decode2(uint2(exl3_lane_word(merged[u][o], sh[p * 2u]), exl3_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(EXL3_WIN_MASK_N(N)));
         \\    }
         \\  }
         \\}
@@ -672,7 +672,7 @@ fn groupFunnelStep(comptime size: u32, comptime mc: []const u8, comptime member_
         \\    if (o >= uint(OTPT)) break;
         \\    #pragma clang loop unroll(full)
         \\    for (uint p = 0u; p < 4u; p++) {
-        \\      const uint2 cw = uint2(exl3_lane_word(merged[u][o], sh[p * 2u]), exl3_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(0xffffu);
+        \\      const uint2 cw = uint2(exl3_lane_word(merged[u][o], sh[p * 2u]), exl3_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(EXL3_WIN_MASK_N(N));
         \\      const float2 w = exl3_decode2(cw);
         \\      const uint ai = p & 2u;
         \\
@@ -1266,7 +1266,7 @@ const COOP_OUTPUTS_SOURCE: [:0]const u8 =
     \\      }
     \\      #pragma clang loop unroll(full)
     \\      for (uint p = 0u; p < 4u; p++) {
-    \\        const uint2 cw = uint2(exl3_lane_word(merged[u][0], sh[p * 2u]), exl3_lane_word(merged[u][0], sh[p * 2u + 1u])) & uint2(0xffffu);
+    \\        const uint2 cw = uint2(exl3_lane_word(merged[u][0], sh[p * 2u]), exl3_lane_word(merged[u][0], sh[p * 2u + 1u])) & uint2(EXL3_WIN_MASK_N(N));
     \\        const float2 w = exl3_decode2(cw);
     \\        #pragma clang loop unroll(full)
     \\        for (uint r = 0u; r < outputs; r++) {
@@ -1281,7 +1281,7 @@ const COOP_OUTPUTS_SOURCE: [:0]const u8 =
     \\      for (uint o = 0u; o < 2u; o++) {
     \\        #pragma clang loop unroll(full)
     \\        for (uint p = 0u; p < 4u; p++) {
-    \\          const uint2 cw = uint2(exl3_lane_word(merged[u][o], sh[p * 2u]), exl3_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(0xffffu);
+    \\          const uint2 cw = uint2(exl3_lane_word(merged[u][o], sh[p * 2u]), exl3_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(EXL3_WIN_MASK_N(N));
     \\          const float2 w = exl3_decode2(cw);
     \\          acc[o][p * 2u] = fma(ins[p * 2u], w.x, acc[o][p * 2u]);
     \\          acc[o][p * 2u + 1u] = fma(ins[p * 2u + 1u], w.y, acc[o][p * 2u + 1u]);

@@ -128,7 +128,7 @@ pub const Codebook = enum(u8) {
 };
 
 /// The codeword width a pack's Viterbi search hashed: a decoder takes the low
-/// `w` bits of the 16-bit sliding window before it decodes. The bitstream and
+/// `w` bits of the circular bitstream before it decodes. The bitstream and
 /// the bits per weight are the same at every width — only the value each
 /// window decodes to changes. A pack that names no width is w16, which masks
 /// nothing. (Unrelated to the GEMM's row windows.)
@@ -145,27 +145,54 @@ pub const Window = enum(u8) {
     w13,
     w14,
     w15,
+    w18,
+    w16_18,
 
-    pub const min_bits: u8 = 8;
-    pub const count = 16 - min_bits + 1;
-
-    pub fn bits(self: Window) u8 {
-        if (self == .w16) return 16;
-        return @intFromEnum(self) + min_bits - 1;
+    pub fn effectiveForRate(self: Window, rate: Rate) Window {
+        if (self != .w16_18) return self;
+        return if (rate.n >= 44) .w18 else .w16;
     }
 
-    pub fn mask(self: Window) u16 {
-        return @truncate((@as(u32, 1) << @intCast(self.bits())) - 1);
+    /// Numeric suffix for kernel names and persistent cache keys.
+    pub fn key(self: Window) u16 {
+        return if (self == .w16_18) 1618 else self.bits();
+    }
+
+    pub fn text(self: Window) []const u8 {
+        return if (self == .w16_18) "16+18" else @tagName(self)[1..];
+    }
+
+    pub fn jsonValue(self: Window) std.json.Value {
+        return if (self == .w16_18) .{ .string = self.text() } else .{ .integer = self.bits() };
+    }
+
+    pub const min_bits: u8 = 8;
+    pub const count = std.enums.values(Window).len;
+
+    pub fn bits(self: Window) u8 {
+        if (self == .w16_18) unreachable;
+        if (self == .w18) return 18;
+        if (self == .w16) return 16;
+        return @backingInt(self) + min_bits - 1;
+    }
+
+    pub fn mask(self: Window) u32 {
+        return (@as(u32, 1) << @intCast(self.bits())) - 1;
+    }
+
+    pub fn scalarMask(self: Window) u16 {
+        return @truncate(self.mask());
     }
 
     pub fn index(self: Window) usize {
-        return @intFromEnum(self);
+        return @backingInt(self);
     }
 
     pub fn fromBits(w: i64) ?Window {
+        if (w == 18) return .w18;
         if (w == 16) return .w16;
         if (w < min_bits or w > 15) return null;
-        return @enumFromInt(w - min_bits + 1);
+        return @fromBackingInt(@intCast(w - min_bits + 1));
     }
 };
 
@@ -177,6 +204,12 @@ pub const Decode = struct {
     /// The pack's codebook table: an index into `codebook_tables.tables`, one row per rate. STD1 and SPEC1 always have
     /// one, a decode without it has no pair; PAIR1's is informational, every other codebook has none.
     table: ?u8 = null,
+
+    pub fn effectiveForRate(self: Decode, rate: Rate) Decode {
+        var dec = self;
+        dec.window = self.window.effectiveForRate(rate);
+        return dec;
+    }
 
     pub const mul1: Decode = .{ .codebook = .mul1 };
     pub const mcg: Decode = .{ .codebook = .mcg };
@@ -211,7 +244,7 @@ pub const Decode = struct {
 };
 
 /// A trellis rate K = n/16 bits per weight, `n` being the halfwords a packed
-/// 256-weight tile carries. Weight t's codeword is the 16-bit window ending at
+/// 256-weight tile carries. Weight t's codeword is the configured window ending at
 /// `bitEnd(t)`, so it takes `bitEnd(t) - bitEnd(t-1)` fresh bits; the pattern
 /// follows from n and is never stored. An integer K is the uniform case.
 pub const Rate = struct {
@@ -332,7 +365,7 @@ fn halfSumScaled(halves: u32, scale: u32) u16 {
 }
 
 /// Both weights of a PAIR1 pair from the odd weight's codeword: `.{ w0, w1 }` as half bits.
-pub fn decodePair(codeword: u16, p: Pair) [2]u16 {
+pub fn decodePair(codeword: u32, p: Pair) [2]u16 {
     const product = @as(u32, codeword) *% p.mult;
     return .{ halfSumScaled(product & p.mask0, p.scale), halfSumScaled(std.math.rotl(u32, product, p.rot) & p.mask1, p.scale) };
 }
@@ -418,7 +451,7 @@ inline fn decodeMul1_8(cws: DecU16x8) DecU16x8 {
     return @bitCast(@as(DecF16x8, @floatCast(@mulAdd(DecF32x8, h, inv, bias))));
 }
 
-inline fn decodePair8(cws: DecU16x8, p: Pair) [2]DecU16x8 {
+inline fn decodePair8(cws: DecU32x8, p: Pair) [2]DecU16x8 {
     const prod = @as(DecU32x8, cws) *% @as(DecU32x8, @splat(p.mult));
     const rotated: DecU32x8 = if (p.rot == 0) prod else blk: {
         const rs: DecShift8 = @splat(p.rot);
@@ -460,10 +493,25 @@ const TENSOR_CORE_PERM: [TILE_VALUES]usize = blk: {
     break :blk p;
 };
 
-pub fn decodeTile(words: []const u16, rate: Rate, dec: Decode, out: *[TILE_VALUES]u16) void {
+pub fn decodeTile(words: []const u16, rate: Rate, policy: Decode, out: *[TILE_VALUES]u16) void {
+    const dec = policy.effectiveForRate(rate);
+    if (dec.window == .w18) {
+        const pair = pair1Pair(rate).?;
+        for (0..128) |j| {
+            const end = rate.bitEnd(2 * j + 1);
+            const last = (end - 1) / 32;
+            const prev = if (last == 0) rate.words() - 1 else last - 1;
+            const merged = (@as(u64, wordU32(words, prev)) << 32) | wordU32(words, last);
+            const cw: u32 = @truncate(merged >> @as(u6, @intCast(32 * (last + 1) - end)));
+            const v = decodePair(cw & dec.window.mask(), pair);
+            out[TENSOR_CORE_PERM[2 * j]] = v[0];
+            out[TENSOR_CORE_PERM[2 * j + 1]] = v[1];
+        }
+        return;
+    }
     var codewords: [TILE_VALUES]u16 = undefined;
     unpackTile(words, rate, &codewords);
-    const mask_v: DecU16x8 = @splat(dec.window.mask());
+    const mask_v: DecU16x8 = @splat(dec.window.scalarMask());
     if (dec.codebook.pair(rate)) |p| {
         var j: usize = 0;
         while (j < TILE_VALUES / 2) : (j += 8) {
@@ -527,6 +575,7 @@ var max_abs_tabled_cache: [codebook_tables.tables.len][Window.count][n_even_rate
 
 fn cacheSlotForMaxAbs(dec: Decode, rate: Rate) ?*std.atomic.Value(u32) {
     if (rate.n % 2 != 0 or rate.n < Rate.min_n or rate.n > Rate.max_n) return null;
+    if (dec.window == .w18 and (dec.codebook != .pair1 or rate.n < 44)) return null;
     const wi = dec.window.index();
     return switch (dec.codebook) {
         .mul1 => &max_abs_scalar_cache[0][wi],
@@ -543,7 +592,9 @@ fn cacheSlotForMaxAbs(dec: Decode, rate: Rate) ?*std.atomic.Value(u32) {
 
 /// Hard algebraic ceiling `max |w|` over all masked codewords for `(dec, rate)`.
 /// Returns null if `dec`/`rate` has no valid decode (e.g. missing table row).
-pub fn maxAbsWeight(dec: Decode, rate: Rate) ?f32 {
+pub fn maxAbsWeight(policy: Decode, rate: Rate) ?f32 {
+    if (policy.window == .w16_18 and policy.codebook != .pair1) return null;
+    const dec = policy.effectiveForRate(rate);
     const slot = cacheSlotForMaxAbs(dec, rate) orelse return null;
     const cached = slot.load(.acquire);
     if (cached != 0) return @bitCast(cached);
@@ -553,7 +604,7 @@ pub fn maxAbsWeight(dec: Decode, rate: Rate) ?f32 {
     if (dec.codebook.pair(rate)) |p| {
         var cw: u32 = 0;
         while (cw < limit) : (cw += 8) {
-            const cws = @as(DecU16x8, @splat(@intCast(cw))) + iota8;
+            const cws = @as(DecU32x8, @splat(cw)) + @as(DecU32x8, iota8);
             const w = decodePair8(cws, p);
             const f0: DecF32x8 = @floatCast(@as(DecF16x8, @bitCast(w[0])));
             const f1: DecF32x8 = @floatCast(@as(DecF16x8, @bitCast(w[1])));
@@ -1323,19 +1374,19 @@ test "exl3 K2.5 MCG w12 packed fixture decodes to the library inner and public f
     try t.expect(!std.mem.eql(u16, asU16(inner), wide));
 }
 
-test "exl3 every codeword window from 8 to 16 has its own kernel slot" {
+test "exl3 every supported codeword window has its own kernel slot" {
     const t = std.testing;
     try t.expect(Window.fromBits(7) == null);
     try t.expect(Window.fromBits(17) == null);
     try t.expectEqual(@as(usize, 0), Window.w16.index());
     var seen: [Window.count]bool = @splat(false);
-    var w: i64 = Window.min_bits;
-    while (w <= 16) : (w += 1) {
+    for ([_]i64{ 8, 9, 10, 11, 12, 13, 14, 15, 16, 18 }) |w| {
         const win = Window.fromBits(w) orelse return error.TestUnexpectedResult;
         try t.expectEqual(@as(u8, @intCast(w)), win.bits());
         try t.expect(!seen[win.index()]);
         seen[win.index()] = true;
     }
+    seen[Window.w16_18.index()] = true;
     for (seen) |s| try t.expect(s);
 }
 
@@ -1357,7 +1408,7 @@ test "exl3 the reference decode narrows the codeword window at w8 and w10" {
         var got: [TILE_VALUES]u16 = undefined;
         decodeTile(tile, rate, .{ .codebook = .mcg, .window = win }, &got);
         var want: [TILE_VALUES]u16 = undefined;
-        for (codewords, 0..) |cw, i| want[perm[i]] = decodeCodeword(cw & win.mask(), .mcg);
+        for (codewords, 0..) |cw, i| want[perm[i]] = decodeCodeword(cw & win.scalarMask(), .mcg);
         try t.expectEqualSlices(u16, &want, &got);
         // The narrowed window is a different weight matrix, not a rounding of
         // the wide one: a pack read at the wrong width decodes to noise.
@@ -1407,7 +1458,7 @@ test "exl3 Sushi CPU scalar tiles match independent circular bit extraction" {
                     if (cb.tabledHashMask() and hm == null) continue;
                     decodeTile(words[0..n], rate, dec, &got);
                     for (want, 0..) |cw, slot| {
-                        const value = if (pair) |p| decodePair(want[slot | 1] & window.mask(), p)[slot & 1] else if (cb.tabledHashMask()) decodeHashMask(cw & window.mask(), hm.?) else decodeCodeword(cw & window.mask(), cb);
+                        const value = if (pair) |p| decodePair(want[slot | 1] & window.mask(), p)[slot & 1] else if (cb.tabledHashMask()) decodeHashMask(cw & window.scalarMask(), hm.?) else decodeCodeword(cw & window.scalarMask(), cb);
                         try std.testing.expectEqual(value, got[perm[slot]]);
                     }
                 }
@@ -1515,10 +1566,10 @@ test "exl3 the eight-lane column Hadamard keeps NaN, Inf, subnormals and signed 
     const got = try t.allocator.alloc(f32, HAD_DIM * out);
     defer t.allocator.free(got);
     const specials = [_]f32{
-        0.0,               -0.0,              std.math.floatMin(f32), std.math.floatTrueMin(f32),
-        1e-38,             -1e-38,            std.math.floatMax(f32), -std.math.floatMax(f32),
-        std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32),     1.0,
-        -1.0,              0.5,               -0.5,                   3.0,
+        0.0,               -0.0,               std.math.floatMin(f32), std.math.floatTrueMin(f32),
+        1e-38,             -1e-38,             std.math.floatMax(f32), -std.math.floatMax(f32),
+        std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32),      1.0,
+        -1.0,              0.5,                -0.5,                   3.0,
     };
     for (want, 0..) |*v, i| v.* = specials[i % specials.len];
     @memcpy(got, want);
@@ -1599,9 +1650,9 @@ test "exl3: vectorized codeword decoders, f16 slice casts, decodeTile, and inner
         0x7E00, 0xFE01, // NaN
     };
     const f32_specials = [_]f32{
-        0.0,               -0.0,             1e-8,             -1e-8,
-        6.0e-5,            -6.0e-5,          1.0,              -1.0,
-        65504.0,           -65504.0,         1e10,             -1e10,
+        0.0,               -0.0,               1e-8,              -1e-8,
+        6.0e-5,            -6.0e-5,            1.0,               -1.0,
+        65504.0,           -65504.0,           1e10,              -1e10,
         std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32), 0.33333334,
     };
     var prng = std.Random.DefaultPrng.init(0xE13_51AD);
@@ -1667,7 +1718,7 @@ test "exl3: vectorized codeword decoders, f16 slice casts, decodeTile, and inner
             var codewords: [TILE_VALUES]u16 = undefined;
             unpackTile(slice, c.rate, &codewords);
             var want_tile: [TILE_VALUES]u16 = undefined;
-            const mask = c.dec.window.mask();
+            const mask = c.dec.window.scalarMask();
             if (c.dec.codebook.pair(c.rate)) |p| {
                 for (0..TILE_VALUES / 2) |j| {
                     const w = decodePair(codewords[2 * j + 1] & mask, p);

@@ -543,7 +543,7 @@ fn mixedKernel(kind: rg_kernels.Kind, classes: []const rg_kernels.RateClass, lim
     defer alloc.free(src);
     var name: std.ArrayList(u8) = .empty;
     defer name.deinit(alloc);
-    try name.print(alloc, "sushi_exl3_rg_{s}_{s}_w{d}", .{ @tagName(kind), @tagName(dec.codebook), dec.window.bits() });
+    try name.print(alloc, "sushi_exl3_rg_{s}_{s}_w{d}", .{ @tagName(kind), @tagName(dec.codebook), dec.window.key() });
     if (group > 0) try name.print(alloc, "_g{d}", .{group});
     if (dec.codebook.tabledHashMask()) try name.print(alloc, "_t{s}", .{codebook_tables.tables[dec.table.?].digest});
     for (classes) |c| try name.print(alloc, "_{d}x{d}", .{ c.gate, c.up });
@@ -1096,9 +1096,9 @@ pub fn buildStage(gpa: std.mem.Allocator, k: FuseKey) !FusedStage {
     const src = if (resident) try rg_kernels.residentBody(alloc, full, rules) else full;
     const head = try fuse.header(alloc, a, b);
     var name: std.ArrayList(u8) = .empty;
-    try name.print(alloc, "sushi_exl3_fz_{s}_{s}_w{d}", .{ @tagName(k.stage), @tagName(k.dec.codebook), k.dec.window.bits() });
+    try name.print(alloc, "sushi_exl3_fz_{s}_{s}_w{d}", .{ @tagName(k.stage), @tagName(k.dec.codebook), k.dec.window.key() });
     if (k.dec.codebook.tabledHashMask()) try name.print(alloc, "_t{s}", .{codebook_tables.tables[k.dec.table.?].digest});
-    try name.print(alloc, "_s{s}_w{d}_n{d}", .{ @tagName(k.sdec.codebook), k.sdec.window.bits(), k.sn });
+    try name.print(alloc, "_s{s}_w{d}_n{d}", .{ @tagName(k.sdec.codebook), k.sdec.window.key(), k.sn });
     if (k.sdec.codebook.tabledHashMask()) try name.print(alloc, "_t{s}", .{codebook_tables.tables[k.sdec.table.?].digest});
     if (coded) {
         for (k.classes[0..k.class_count]) |c| try name.print(alloc, "_{d}x{d}", .{ c.gate, c.up });
@@ -1595,7 +1595,7 @@ pub fn moeDecodeClampedSharedFusedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: 
         .classes = std.mem.zeroes([max_groups]rg_kernels.RateClass),
         .class_count = 0,
         .dec = kernels.activeDecode(),
-        .sdec = se.dec,
+        .sdec = se.dec.effectiveForRate(.{ .n = sr.n }),
         .sn = sr.n,
         .coop = false,
         .b_first = dp.shared_first,
@@ -1889,14 +1889,14 @@ fn gatedStage(k_in: GatedFoldKey) !*const FusedStage {
     const src = try fuse.source(alloc, a, b);
     const header_text = try fuse.header(alloc, a, b);
     var name: std.ArrayList(u8) = .empty;
-    try name.print(alloc, "sushi_rg_fold_{s}_{s}_w{d}", .{ @tagName(k.kind), @tagName(k.dec.codebook), k.dec.window.bits() });
+    try name.print(alloc, "sushi_rg_fold_{s}_{s}_w{d}", .{ @tagName(k.kind), @tagName(k.dec.codebook), k.dec.window.key() });
     if (k.dec.codebook.tabledHashMask()) try name.print(alloc, "_t{s}", .{codebook_tables.tables[k.dec.table.?].digest});
     for (classes) |c| try name.print(alloc, "_{d}x{d}", .{ c.gate, c.up });
     if (!down and k.logit) try name.appendSlice(alloc, "_logit");
     if (k.tile_major) try name.appendSlice(alloc, "_tm");
     if (k.tr) |t| {
         const tag = if (t.gu.nax) "_tr_" else "_tr_simd_";
-        try name.print(alloc, "{s}{s}_w{d}_n{d}_{d}", .{ tag, @tagName(t.dec.codebook), t.dec.window.bits(), t.n_gu, t.n_dn });
+        try name.print(alloc, "{s}{s}_w{d}_n{d}_{d}", .{ tag, @tagName(t.dec.codebook), t.dec.window.key(), t.n_gu, t.n_dn });
         if (t.dec.codebook.tabledHashMask()) try name.print(alloc, "_t{s}", .{codebook_tables.tables[t.dec.table.?].digest});
     }
     try name.append(alloc, 0);
@@ -2640,6 +2640,9 @@ fn gemmPlaneOf(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, g: u
 
 /// `gemmPlaneOf`, its rows written over `into` where one is given (the plane the groups before wrote).
 fn gemmPlaneOn(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, g: usize, w: *const GroupWindows, win: c_int, into: ?mlx.mlx_array) !mlx.mlx_array {
+    const policy_dec = kernels.activeDecode();
+    kernels.setDecodeParams(policy_dec.effectiveForRate(.{ .n = rb.rates[g][pi] }));
+    defer kernels.setDecodeParams(policy_dec);
     const lo: c_int = @as(c_int, @intCast(g)) * w.per_all + @as(c_int, @intCast(rb.base[g]));
     const len = w.dispatchLen(rb.experts_of[g]);
     var starts = mlx.mlx_array_new();
@@ -3129,7 +3132,8 @@ fn zerosU32(s: mlx.mlx_stream, rows: c_int) !mlx.mlx_array {
 /// One shared-expert projection over every row: decoded NAX GEMM where admitted (same bytes, decoded once for the
 /// chunk), else the sorted GEMM on a window table of `rows`.
 fn sharedGemm(s: mlx.mlx_stream, prepared: PrepAct, p: root.Proj, dec: exl3.Decode, back: exl3.Decode, zeros: mlx.mlx_array, rows: c_int) !mlx.mlx_array {
-    kernels.setDecodeParams(dec);
+    const rate = try kernels.packedRate(mlx.getShape(p.trellis)[3]);
+    kernels.setDecodeParams(dec.effectiveForRate(rate));
     defer kernels.setDecodeParams(back);
     if (p.columns) |tiles| {
         if (prepared == .i8) return kernels.innerDenseNaxI8View(s, prepared.i8, p.trellis, tiles);

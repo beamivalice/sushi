@@ -401,7 +401,8 @@ pub fn gemmSortedOrdered(
         ss[0] != sh[0] or ss[1] != @divExact(tiles.it, 8) or !kernels.gemmNaxOn() or tab.nwin <= 0 or win <= 0 or
         win > kernels.GEMM_I8_WINDOW_MAX_ROWS or !serves(tiles, order)) return error.BadExl3Shape;
     const rate = try kernels.packedRate(ts[3]);
-    const ws = exl3.int8WeightScale(dec, rate) orelse return error.BadExl3Shape;
+    const eff_dec = dec.effectiveForRate(rate);
+    const ws = exl3.int8WeightScale(eff_dec, rate) orelse return error.BadExl3Shape;
     const out_dim = tiles.ot * 16;
     const yx = kernels.gemmGridYx(sh[1], out_dim, tab.nwin, win);
     const eff_win: c_int = if (yx) win + 65536 else win;
@@ -418,7 +419,7 @@ pub fn gemmSortedOrdered(
     };
     const dims = try grid(out_dim, tab.nwin, yx);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, dims[0], dims[1], 1));
-    const k = try kernel(dec, order);
+    const k = try kernel(eff_dec, order);
     const inputs = [_]mlx.mlx_array{ x, xs, trellis, eids, tab.starts, tab.nlives };
     const ov = if (into) |t|
         try kernels.applyOutsInto(s, k, &inputs, cfg, 1, t)
@@ -459,7 +460,8 @@ pub fn gemmSorted4Sg(
         ss[0] != sh[0] or ss[1] != @divExact(tiles.it, 8) or !kernels.gemmNaxOn() or tab.nwin <= 0 or win <= 0 or
         win > kernels.GEMM_I8_WINDOW_MAX_ROWS or !serves4Sg(tiles, .tile_major)) return error.BadExl3Shape;
     const rate = try kernels.packedRate(ts[3]);
-    const ws = exl3.int8WeightScale(dec, rate) orelse return error.BadExl3Shape;
+    const eff_dec = dec.effectiveForRate(rate);
+    const ws = exl3.int8WeightScale(eff_dec, rate) orelse return error.BadExl3Shape;
     const out_dim = tiles.ot * 16;
     const yx = kernels.gemmGridYx(sh[1], out_dim, tab.nwin, win);
     const eff_win: c_int = if (yx) win + 65536 else win;
@@ -478,7 +480,7 @@ pub fn gemmSorted4Sg(
     const gx = std.math.mul(c_int, if (yx) tab.nwin else col_tgs, 128) catch return error.BadExl3Shape;
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, gx, if (yx) col_tgs else tab.nwin, 1));
     const ins = [_][*:0]const u8{ "x", "xs", "trellis", "eids", "wstarts", "wnlive" };
-    const k = try kernel_src.codebookKernelWith(&kernel_slots_4sg, dec, tm_4sg_name, &ins, &.{"y"}, RESIDENT_4SG_SOURCE, src_f16.GEMM_NAX_INCLUDES ++ src_f16.GEMM_NAX_FRAGS);
+    const k = try kernel_src.codebookKernelWith(&kernel_slots_4sg, eff_dec, tm_4sg_name, &ins, &.{"y"}, RESIDENT_4SG_SOURCE, src_f16.GEMM_NAX_INCLUDES ++ src_f16.GEMM_NAX_FRAGS);
     const inputs = [_]mlx.mlx_array{ x, xs, trellis, eids, tab.starts, tab.nlives };
     const ov = if (into) |t|
         try kernels.applyOutsInto(s, k, &inputs, cfg, 1, t)

@@ -53,13 +53,15 @@ pub fn runnableRate(rate: format.Rate) bool {
 }
 
 /// The codebooks the encoder searches: SPEC1 at a rate its table has a row for,
-/// and PAIR1 (`pair_search`) at window 16 and a rate its table has a row for.
+/// and PAIR1 (`pair_search`) at window 16 or at window 18 from K2.75 to K4.
 pub fn searchable(dec: format.Decode, rate: format.Rate) bool {
+    if ((dec.window == .w18 or dec.window == .w16_18) and dec.codebook != .pair1) return false;
     return Code.of(dec, rate) != null or pairSearchable(dec, rate);
 }
 
-pub fn pairSearchable(dec: format.Decode, rate: format.Rate) bool {
-    if (dec.codebook != .pair1 or dec.window != .w16) return false;
+pub fn pairSearchable(policy: format.Decode, rate: format.Rate) bool {
+    const dec = policy.effectiveForRate(rate);
+    if (dec.codebook != .pair1 or (dec.window != .w16 and !(dec.window == .w18 and rate.n >= 44))) return false;
     if (dec.table) |tid| if (codebook_tables.tableAt(tid, .pair1) == null) return false;
     return format.pair1Pair(rate) != null;
 }
@@ -223,7 +225,8 @@ pub const Encoder = struct {
     }
 
     pub fn initPinned(allocator: std.mem.Allocator, rate: format.Rate, dec: format.Decode, pin_pass: u32) Error!Encoder {
-        if (dec.codebook == .pair1) return initPair(allocator, rate, dec, pin_pass);
+        if (dec.codebook == .pair1) return initPair(allocator, rate, dec.effectiveForRate(rate), pin_pass);
+        if (dec.window == .w16_18) return error.WindowUnsupported;
         if (dec.codebook != .spec1) return error.CodebookUnsupported;
         if (rate.n % 2 != 0 or rate.n < format.Rate.min_n or rate.n > format.Rate.max_n) return error.RateUnsupported;
         if (dec.window.bits() < 12 or dec.window.bits() > 16) return error.WindowUnsupported;
@@ -261,18 +264,18 @@ pub const Encoder = struct {
     }
 
     fn initPair(allocator: std.mem.Allocator, rate: format.Rate, dec: format.Decode, pin_pass: u32) Error!Encoder {
-        if (dec.window != .w16) return error.WindowUnsupported;
+        if (dec.window != .w16 and dec.window != .w18) return error.WindowUnsupported;
         if (!pairSearchable(dec, rate)) return error.RateUnsupported;
         if (!validPinPass(pin_pass)) return error.PinPassUnsupported;
         const search = try allocator.create(pair_search.Search);
         errdefer allocator.destroy(search);
-        search.* = pair_search.Search.init(allocator, rate) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.RateUnsupported;
+        search.* = pair_search.Search.initWindow(allocator, rate, dec.window) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.RateUnsupported;
         var self: Encoder = undefined;
         self.allocator = allocator;
         self.rate = rate;
         self.dec = dec;
         self.pin_pass = pin_pass;
-        self.w = 16;
+        self.w = @intCast(dec.window.bits());
         self.stride = 0;
         self.table = &.{};
         self.costs = .{ &.{}, &.{} };
@@ -285,12 +288,14 @@ pub const Encoder = struct {
 
     fn encodePairTile(self: *Encoder, search: *pair_search.Search, packed_out: []u16, recon: ?*[tile_len]f32) f64 {
         var cws: [pair_search.pairs]u16 = undefined;
-        search.run(&self.x, self.pin_pass / 2, &cws);
+        var wide: [pair_search.pairs]u32 = undefined;
+        search.runWide(&self.x, self.pin_pass / 2, &wide);
+        for (&cws, wide) |*dst, cw| dst.* = @truncate(cw);
         var ks: [tile_len]u8 = undefined;
         pair_search.expandScalar(self.rate, &cws, &self.path, &ks);
         self.pack(packed_out);
         var sse: f64 = 0;
-        for (cws, 0..) |cw, j| {
+        for (wide, 0..) |cw, j| {
             const v = [2]f32{ search.w0[cw], search.w1[cw] };
             for (0..2) |h| {
                 const d = @as(f64, self.x[2 * j + h]) - @as(f64, v[h]);
@@ -1165,4 +1170,113 @@ test "encode: Code.of and pairSearchable reject mismatched table codebooks and o
     // 4. A pair1 Decode carrying a mismatched or out-of-bounds table index is refused too.
     try t.expect(!pairSearchable(.{ .codebook = .pair1, .window = .w16, .table = spec1_tid }, rate));
     try t.expect(!pairSearchable(.{ .codebook = .pair1, .window = .w16, .table = 255 }, rate));
+}
+
+test "pair1 window 18 pinned search packs exactly the reconstructed tile" {
+    const t = std.testing;
+    const dec: format.Decode = .{ .codebook = .pair1, .window = .w18, .table = codebook_tables.indexOf("pair1-w16-v1") };
+    try t.expect(!searchable(dec, .{ .n = 42 }));
+    var rng = std.Random.DefaultPrng.init(18);
+    for ([_]u32{ 44, 48, 56, 64 }) |n| {
+        const rate: format.Rate = .{ .n = n };
+        var enc = try Encoder.initPinned(t.allocator, rate, dec, default_pin_pass);
+        defer enc.deinit();
+        var tile: [tile_len]f32 = undefined;
+        testTile(&rng, &tile);
+        var packed_words: [64]u16 = undefined;
+        var recon: [tile_len]f32 = undefined;
+        _ = try enc.encodeTile(&tile, packed_words[0..n], &recon);
+        var got: [tile_len]u16 = undefined;
+        format.decodeTile(packed_words[0..n], rate, dec, &got);
+        for (got, recon) |g, r| try t.expectEqual(g, format.f32ToF16Bits(r));
+    }
+}
+
+test "pair1 window 18 lane funnels and int8 bounds at every admitted rate" {
+    const t = std.testing;
+    const dec: format.Decode = .{ .codebook = .pair1, .window = .w18 };
+    var rng = std.Random.DefaultPrng.init(44);
+    var perm: [tile_len]usize = undefined;
+    format.tensorCorePerm(&perm);
+    for (22..33) |w| {
+        const rate: format.Rate = .{ .n = @intCast(2 * w) };
+        const pair = format.pair1Pair(rate).?;
+        var words: [32]u32 = undefined;
+        rng.random().bytes(std.mem.sliceAsBytes(words[0..w]));
+        var got: [tile_len]u16 = undefined;
+        format.decodeTile(std.mem.bytesAsSlice(u16, std.mem.sliceAsBytes(words[0..w])), rate, dec, &got);
+        for (0..32) |lane| {
+            const end = (lane + 1) * w;
+            const last = (end - 1) / 32;
+            const s = (last + 1) * 32 - end;
+            const prev = (last + w - 1) % w;
+            const curr = (@as(u64, words[prev]) << 32) | words[last];
+            const prior = (@as(u64, words[(prev + w - 1) % w]) << 32) | words[prev];
+            const low: u32 = @truncate(curr >> @intCast(s));
+            const high: u32 = if (w == 32) words[prev] else @truncate(if (s + w < 32) curr >> @intCast(s + w) else prior >> @intCast(s + w - 32));
+            const bits = @as(u64, low) | (@as(u64, high >> @intCast(32 - w)) << 32);
+            for (0..4) |j| {
+                const sh = w - rate.bitEnd(2 * j + 1);
+                const cw: u32 = @truncate((bits >> @intCast(sh)) & 0x3ffff);
+                const v = format.decodePair(cw, pair);
+                for (0..2) |h| try t.expectEqual(v[h], got[perm[8 * lane + 2 * j + h]]);
+            }
+        }
+        // NAX distributes two pairs from each of two adjacent groups to one
+        // lane. The last aligned window is shared by the two group reads.
+        for (0..32) |lane| {
+            const group = ((lane & 16) >> 1) + (lane & 7);
+            const b = (lane >> 3) & 1;
+            const end = group * 2 * w + w + rate.bitEnd(2 * b + 5);
+            const last = (end - 1) / 32;
+            try t.expect(last >= 1 and last < w);
+            const s = (last + 1) * 32 - end;
+            const d = rate.bitEnd(2 * b + 5) - rate.bitEnd(2 * b + 1);
+            try t.expect(s + w + d + 18 <= 96);
+            const hi = (@as(u64, words[last - 1]) << 32) | words[last];
+            const lo = (@as(u64, words[(last + w - 2) % w]) << 32) | words[last - 1];
+            const bottom = (hi >> @intCast(s)) & 0xffffffff;
+            const top = lo >> @intCast(s);
+            const earlier = (bottom >> @intCast(w)) | (top << @intCast(32 - w));
+            const later = bottom | (top << 32);
+            for ([_]u64{ earlier, later }, 0..) |bits, h| {
+                for ([_]usize{ d, 0 }, 0..) |sh, j| {
+                    const cw: u32 = @truncate((bits >> @intCast(sh)) & 0x3ffff);
+                    const v = format.decodePair(cw, pair);
+                    const slot = 16 * group + 8 * h + 2 * b + 4 * j;
+                    for (0..2) |k| try t.expectEqual(v[k], got[perm[slot + k]]);
+                }
+            }
+        }
+        const mx = format.maxAbsWeight(dec, rate).?;
+        // Independent scalar enumeration of both masked halves over 2^18 codes.
+        const expected: f32 = switch (rate.n) {
+            44...54 => 3.53515625,
+            56 => 3.5078125,
+            58 => 3.775390625,
+            else => 3.71875,
+        };
+        try t.expectEqual(expected, mx);
+        const sc = format.int8WeightScale(dec, rate).?;
+        try t.expect(mx * format.f16BitsToF32(sc.inv_sw_h_bits) < 127.5);
+    }
+}
+test "pair1 window 16+18 mixed search packs exactly the reconstructed tile" {
+    const t = std.testing;
+    const dec: format.Decode = .{ .codebook = .pair1, .window = .w16_18, .table = codebook_tables.indexOf("pair1-w16-v1") };
+    var rng = std.Random.DefaultPrng.init(18);
+    for ([_]u32{ 28, 48 }) |n| {
+        const rate: format.Rate = .{ .n = n };
+        var enc = try Encoder.initPinned(t.allocator, rate, dec, default_pin_pass);
+        defer enc.deinit();
+        try t.expectEqual(@as(u5, if (n == 28) 16 else 18), enc.w);
+        var tile: [tile_len]f32 = undefined;
+        testTile(&rng, &tile);
+        var packed_words: [64]u16 = undefined;
+        var recon: [tile_len]f32 = undefined;
+        _ = try enc.encodeTile(&tile, packed_words[0..n], &recon);
+        var got: [tile_len]u16 = undefined;
+        format.decodeTile(packed_words[0..n], rate, dec, &got);
+        for (got, recon) |g, r| try t.expectEqual(g, format.f32ToF16Bits(r));
+    }
 }

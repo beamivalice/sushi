@@ -436,8 +436,8 @@ fn launchDenseRow32I8(
     const out_dim = out_tiles * 16;
     if (xssh[0] != xsh[0] or xssh[1] * 128 != in_dim) return error.BadExl3Shape;
     if (mlx.mlx_array_dtype(svh) != .float16 or mlx.mlx_array_size(svh) != @as(usize, @intCast(groups)) * @as(usize, @intCast(out_dim))) return error.BadExl3Shape;
-    const dec = kernels.activeDecode();
     const rate = try kernels.packedRate(ts[ts.len - 1]);
+    const dec = kernels.activeDecode().effectiveForRate(rate);
     if (!kernels.int8NaxServes(dec, rate, out_dim)) return error.BadExl3Shape;
     const ws = exl3.int8WeightScale(dec, rate) orelse return error.BadExl3Shape;
     const kb_tot = @divExact(in_dim, 128);
@@ -853,8 +853,8 @@ fn denseTile(
     const out_dim = out_tiles * 16;
     if (mlx.mlx_array_dtype(suh) != .float16 or mlx.mlx_array_size(suh) != @as(usize, @intCast(groups)) * @as(usize, @intCast(in_dim))) return error.BadExl3Shape;
     if (mlx.mlx_array_dtype(svh) != .float16 or mlx.mlx_array_size(svh) != @as(usize, @intCast(groups)) * @as(usize, @intCast(out_dim))) return error.BadExl3Shape;
-    const dec = kernels.activeDecode();
     const rate = try kernels.packedRate(ts[ts.len - 1]);
+    const dec = kernels.activeDecode().effectiveForRate(rate);
     if (!kernels.int8NaxServes(dec, rate, out_dim)) return error.BadExl3Shape;
     if (exl3.int8WeightScale(dec, rate) == null) return error.BadExl3Shape;
     const kb_tot = @divExact(in_dim, 128);
@@ -897,8 +897,8 @@ pub fn projectRowsI8SinglePass(
     const out_dim = out_tiles * 16;
     if (mlx.mlx_array_dtype(suh) != .float16 or mlx.mlx_array_size(suh) != @as(usize, @intCast(groups)) * @as(usize, @intCast(in_dim))) return error.BadExl3Shape;
     if (mlx.mlx_array_dtype(svh) != .float16 or mlx.mlx_array_size(svh) != @as(usize, @intCast(groups)) * @as(usize, @intCast(out_dim))) return error.BadExl3Shape;
-    const dec = kernels.activeDecode();
     const rate = try kernels.packedRate(ts[ts.len - 1]);
+    const dec = kernels.activeDecode().effectiveForRate(rate);
     if (!kernels.int8NaxServes(dec, rate, out_dim)) return error.BadExl3Shape;
     const ws = exl3.int8WeightScale(dec, rate) orelse return error.BadExl3Shape;
     const kb_tot = @divExact(in_dim, 128);
@@ -972,7 +972,7 @@ pub fn projectRowsNax32(
     };
     const kernel = try kernel_src.codebookKernelWith(
         &rows_nax_32_kernel,
-        kernels.activeDecode(),
+        kernels.activeDecode().effectiveForRate(rate),
         "sushi_exl3_rows_nax_32",
         &ROWS_INS,
         &.{"y"},
@@ -1038,7 +1038,7 @@ pub fn projectRowsNax32Prepared(
     };
     const kernel = try kernel_src.codebookKernelWith(
         &rows_nax_32_prep_kernel,
-        kernels.activeDecode(),
+        kernels.activeDecode().effectiveForRate(rate),
         "sushi_exl3_rows_nax_32_prep",
         &.{ "x", "trellis", "svh" },
         &.{"y"},

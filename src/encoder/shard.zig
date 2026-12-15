@@ -58,19 +58,19 @@ pub fn writeLayer(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, pre
     var k_buf: [16]u8 = undefined;
     const quant_json = if (banks.dec.table) |tid| blk: {
         const tb = &api.codebook_tables.tables[tid];
-        break :blk try std.fmt.bufPrint(quant_buf, "{{\"format\":\"{s}\",\"k\":{s},\"codebook\":\"{s}\",\"window\":{d},\"codebook_table\":\"{s}\",\"codebook_digest\":\"{s}\"}}", .{
+        break :blk try std.fmt.bufPrint(quant_buf, "{{\"format\":\"{s}\",\"k\":{s},\"codebook\":\"{s}\",\"window\":{f},\"codebook_table\":\"{s}\",\"codebook_digest\":\"{s}\"}}", .{
             formatName(banks.dec.codebook),
             banks.rate.kText(&k_buf),
             @tagName(banks.dec.codebook),
-            banks.dec.window.bits(),
+            std.json.fmt(banks.dec.window.jsonValue(), .{}),
             tb.name,
             tb.digest,
         });
-    } else try std.fmt.bufPrint(quant_buf, "{{\"format\":\"{s}\",\"k\":{s},\"codebook\":\"{s}\",\"window\":{d}}}", .{
+    } else try std.fmt.bufPrint(quant_buf, "{{\"format\":\"{s}\",\"k\":{s},\"codebook\":\"{s}\",\"window\":{f}}}", .{
         formatName(banks.dec.codebook),
         banks.rate.kText(&k_buf),
         @tagName(banks.dec.codebook),
-        banks.dec.window.bits(),
+        std.json.fmt(banks.dec.window.jsonValue(), .{}),
     });
     const one = [_]Group{.{ .banks = .{ banks.gate, banks.up, banks.down }, .rates = @splat(banks.rate) }};
     try writeShard(allocator, io, dir, prefix, layer, &one, false, banks.dec, banks.provenance);
@@ -117,9 +117,10 @@ fn writeShard(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, prefix:
 
 fn writeNamed(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, naming: Naming, groups: []const Group, named: bool, dec: format.Decode, provenance: []const [2][]const u8) !void {
     try validateDecode(dec);
-    if (dec.window.bits() < 12 or dec.window.bits() > 16) return error.WindowUnsupported;
-    if (dec.codebook == .pair1 and dec.window != .w16) return error.WindowUnsupported;
+    if (dec.codebook != .pair1 and (dec.window == .w16_18 or dec.window.bits() < 12 or dec.window.bits() > 16)) return error.WindowUnsupported;
+    if (dec.codebook == .pair1 and dec.window != .w16 and dec.window != .w18 and dec.window != .w16_18) return error.WindowUnsupported;
     for (groups) |g| for (g.banks, g.rates) |b, rate| {
+        if (dec.codebook == .pair1 and (format.pair1Pair(rate) == null or (dec.window == .w18 and rate.n < 44))) return error.RateUnsupported;
         if (rate.n % 2 != 0 or rate.n < format.Rate.min_n or rate.n > format.Rate.max_n) return error.RateUnsupported;
         if (!bankOk(b, rate) or b.experts != g.banks[0].experts) return error.BankShape;
     };
@@ -227,14 +228,18 @@ fn packShard(allocator: std.mem.Allocator, naming: Naming, groups: []const Group
     const nest = naming.nest;
     const pm = naming.pair_major;
     const proj_names = [3][]const u8{ "gate_proj", "up_proj", "down_proj" };
+    var narrowest = format.Rate{ .n = format.Rate.max_n };
     var widest = format.Rate{ .n = 0 };
     for (groups) |g| for (g.rates) |r| {
+        narrowest.n = @min(narrowest.n, r.n);
         widest.n = @max(widest.n, r.n);
     };
     var k_buf: [16]u8 = undefined;
     var header = std.ArrayList(u8).empty;
     defer header.deinit(allocator);
-    try header.print(allocator, "{{\"__metadata__\":{{\"format\":\"{s}\",\"k\":\"{s}\",\"codebook\":\"{s}\",\"window\":\"{d}\"", .{ formatName(dec.codebook), widest.kText(&k_buf), @tagName(dec.codebook), dec.window.bits() });
+    const high = dec.window.effectiveForRate(widest);
+    const stamp = if (high == dec.window.effectiveForRate(narrowest)) high else dec.window;
+    try header.print(allocator, "{{\"__metadata__\":{{\"format\":\"{s}\",\"k\":\"{s}\",\"codebook\":\"{s}\",\"window\":\"{s}\"", .{ formatName(dec.codebook), widest.kText(&k_buf), @tagName(dec.codebook), stamp.text() });
     for (provenance) |pair| {
         try header.print(allocator, ",{f}:{f}", .{ std.json.fmt(pair[0], .{}), std.json.fmt(pair[1], .{}) });
     }
@@ -752,4 +757,27 @@ test "shard: writeLayer fails cleanly on undersized quant_buf, retired codebooks
         .dec = .{ .codebook = .spec1, .window = .w15, .table = api.codebook_tables.indexOf("pair1-w16-v1") },
     }, &quant_buf));
     try t.expectError(error.FileNotFound, tmp.dir.access(io, "layer-0.safetensors", .{}));
+}
+
+test "pair1 window stamps describe the actual banks in each shard" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dec: format.Decode = .{ .codebook = .pair1, .window = .w16_18, .table = api.codebook_tables.indexOf("pair1-w16-v1") };
+    var rng = std.Random.DefaultPrng.init(42);
+    var groups: [2]Group = undefined;
+    for (&groups, [_]u32{ 42, 44 }) |*g, n| {
+        const rate: format.Rate = .{ .n = n };
+        const bank = try fillBank(a, &rng, 1, 128, 128, rate);
+        g.* = .{ .banks = @splat(bank), .rates = @splat(rate) };
+    }
+    for ([_][]const Group{ groups[0..1], groups[1..], &groups }, [_][]const u8{ "16", "18", "16+18" }) |banks, expected| {
+        const raw = try packShard(a, .{ .nest = "model.layers.0", .file = "test.safetensors" }, banks, true, dec, &.{});
+        const aligned = try a.alignedAlloc(u8, .of(u16), raw.len);
+        @memcpy(aligned, raw);
+        var file = try st.parse(a, aligned);
+        defer file.deinit(a);
+        try t.expectEqualStrings(expected, file.metadata.get("window").?);
+    }
 }

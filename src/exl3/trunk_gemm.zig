@@ -71,7 +71,7 @@ pub fn decodeDenseColumns(s: mlx.mlx_stream, trellis: mlx.mlx_array, ot_lo: c_in
     return decodeDenseColumnsFor(s, trellis, ot_lo, ot, kernels.activeDecode());
 }
 
-pub fn decodeDenseColumnsFor(s: mlx.mlx_stream, trellis: mlx.mlx_array, ot_lo: c_int, ot: c_int, dec: fmt.Decode) !mlx.mlx_array {
+pub fn decodeDenseColumnsFor(s: mlx.mlx_stream, trellis: mlx.mlx_array, ot_lo: c_int, ot: c_int, policy_dec: fmt.Decode) !mlx.mlx_array {
     const tsh = mlx.getShape(trellis);
     if (tsh.len != 4 or tsh[0] < 1 or ot < 2 or @rem(ot, 2) != 0 or ot_lo < 0 or ot > tsh[2] or ot_lo > tsh[2] - ot)
         return error.BadExl3Shape;
@@ -80,6 +80,7 @@ pub fn decodeDenseColumnsFor(s: mlx.mlx_stream, trellis: mlx.mlx_array, ot_lo: c
     const in_dim = tsh[1] * 16;
     const out_dim = ot * 16;
     const rate = try kernels.packedRate(tsh[3]);
+    const dec = policy_dec.effectiveForRate(rate);
     const key = DenseKey{ .groups = groups, .in_dim = in_dim, .out_dim = out_dim, .n = @intCast(rate.n), .ot_lo = ot_lo, .ot_stride = tsh[2] };
     const cfg = dense_cfgs.get(key) orelse blk: {
         const c = mlx.mlx_fast_metal_kernel_config_new();

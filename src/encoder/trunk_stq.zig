@@ -129,7 +129,7 @@ pub fn buildConfig(allocator: std.mem.Allocator, base_config: []const u8, conver
     const k_text = try a.dupe(u8, (api.format.Rate{ .n = @max(stq.rate.n, stq.head_rate.n) }).kText(&k_buf));
     try tq.put(a, "k", .{ .number_string = k_text });
     try tq.put(a, "codebook", .{ .string = @tagName(dec.codebook) });
-    try tq.put(a, "window", .{ .integer = dec.window.bits() });
+    try tq.put(a, "window", dec.window.jsonValue());
     try tq.put(a, "codebook_table", .{ .string = table.name });
     try tq.put(a, "codebook_digest", .{ .string = table.digest });
     for (provenance) |pair| try tq.put(a, pair[0], .{ .string = pair[1] });

@@ -346,8 +346,11 @@ fn admitGeometry(in: usize, out: usize) !void {
     if (in % 16 != 0 or out % 16 != 0 or in % had_dim != 0 or out % had_dim != 0) return error.GeometryUnsupported;
 }
 
-fn admitRate(rate: format.Rate, window: format.Window) !void {
+fn admitRate(rate: format.Rate, dec: format.Decode) !void {
+    if (dec.window == .w16_18 and dec.codebook != .pair1) return error.WindowUnsupported;
+    const window = dec.window.effectiveForRate(rate);
     if (rate.n % 2 != 0 or rate.n < format.Rate.min_n or rate.n > format.Rate.max_n) return error.RateUnsupported;
+    if (encode.pairSearchable(dec, rate)) return;
     if (window.bits() < 12 or window.bits() > 16) return error.WindowUnsupported;
 }
 
@@ -835,7 +838,7 @@ pub fn globalScale(allocator: std.mem.Allocator, enc: *encode.Encoder, codebook:
     try admitGeometry(rows, cols);
     if (inner.len != rows * cols) return error.ShapeMismatch;
     if (enc.rate.n % 2 != 0 or enc.rate.n < format.Rate.min_n or enc.rate.n > format.Rate.max_n) return error.RateUnsupported;
-    if (enc.w < 12 or enc.w > 16) return error.WindowUnsupported;
+    if (enc.w < 12 or (enc.w > 16 and !encode.pairSearchable(enc.dec, enc.rate))) return error.WindowUnsupported;
     const tk = rows / 16;
     const tn = cols / 16;
     const pair_count = @max(tk, tn) * g_scale_width;
@@ -1138,7 +1141,7 @@ fn splitmix(x: u64) u64 {
 pub fn quantizeNamed(allocator: std.mem.Allocator, w: []const f32, h: []const f32, in: usize, out: usize, seed: u64, name: []const u8, rate: format.Rate, dec: format.Decode, mode: OutScales) !Quantized {
     try admitGeometry(in, out);
     if (w.len != in * out or h.len != in * in) return error.ShapeMismatch;
-    try admitRate(rate, dec.window);
+    try admitRate(rate, dec);
     const both = try signs(allocator, seed, name, in + out);
     defer allocator.free(both);
     return quantizeTensor(allocator, w, h, in, out, both[0..in], both[in..], rate, dec, mode);
@@ -1149,7 +1152,7 @@ pub fn quantizeNamed(allocator: std.mem.Allocator, w: []const f32, h: []const f3
 pub fn quantizeTensor(allocator: std.mem.Allocator, w: []const f32, h: []const f32, in: usize, out: usize, sign_in: []const f32, sign_out: []const f32, rate: format.Rate, dec: format.Decode, mode: OutScales) !Quantized {
     try admitGeometry(in, out);
     if (w.len != in * out or h.len != in * in or sign_in.len != in or sign_out.len != out) return error.ShapeMismatch;
-    try admitRate(rate, dec.window);
+    try admitRate(rate, dec);
     var enc = try encode.Encoder.init(allocator, rate, dec);
     defer enc.deinit();
     const hdiag = try allocator.alloc(f32, in);
@@ -1585,9 +1588,9 @@ test "quantize: the eight-lane Hadamard equals the scalar butterfly bit for bit"
     var prng = std.Random.DefaultPrng.init(61);
     const r = prng.random();
     const cases = [_][2]usize{
-        .{ 0, 128 },  .{ 1, 128 },  .{ 2, 128 },  .{ 3, 128 },  .{ 7, 128 },  .{ 8, 128 },
-        .{ 15, 128 }, .{ 16, 128 }, .{ 17, 128 }, .{ 31, 128 }, .{ 32, 128 }, .{ 33, 128 },
-        .{ 63, 128 }, .{ 64, 128 }, .{ 127, 128 }, .{ 128, 128 }, .{ 129, 128 }, .{ 256, 384 },
+        .{ 0, 128 },   .{ 1, 128 },     .{ 2, 128 },     .{ 3, 128 },   .{ 7, 128 },   .{ 8, 128 },
+        .{ 15, 128 },  .{ 16, 128 },    .{ 17, 128 },    .{ 31, 128 },  .{ 32, 128 },  .{ 33, 128 },
+        .{ 63, 128 },  .{ 64, 128 },    .{ 127, 128 },   .{ 128, 128 }, .{ 129, 128 }, .{ 256, 384 },
         .{ 512, 512 }, .{ 2304, 5120 }, .{ 5120, 2304 },
     };
     for (cases) |c| {
@@ -1619,10 +1622,10 @@ test "quantize: the eight-lane Hadamard keeps NaN, Inf, subnormals and signed ze
     const m = try t.allocator.alloc(f32, rows * cols);
     defer t.allocator.free(m);
     const specials = [_]f32{
-        0.0,               -0.0,              std.math.floatMin(f32), std.math.floatTrueMin(f32),
-        1e-38,             -1e-38,            std.math.floatMax(f32), -std.math.floatMax(f32),
-        std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32),     1.0,
-        -1.0,              0.5,               -0.5,                   3.0,
+        0.0,               -0.0,               std.math.floatMin(f32), std.math.floatTrueMin(f32),
+        1e-38,             -1e-38,             std.math.floatMax(f32), -std.math.floatMax(f32),
+        std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32),      1.0,
+        -1.0,              0.5,                -0.5,                   3.0,
     };
     for (m, 0..) |*v, i| v.* = specials[i % specials.len];
     const want = try t.allocator.dupe(f32, m);
@@ -1648,9 +1651,9 @@ test "quantize: the strided out-scales RMS equals the per-column loop bit for bi
     var prng = std.Random.DefaultPrng.init(62);
     const r = prng.random();
     const cases = [_][2]usize{
-        .{ 0, 0 },   .{ 1, 1 },   .{ 2, 3 },   .{ 3, 7 },   .{ 7, 8 },   .{ 8, 15 },
-        .{ 15, 16 }, .{ 16, 17 }, .{ 17, 31 }, .{ 31, 32 }, .{ 32, 33 }, .{ 33, 63 },
-        .{ 63, 64 }, .{ 64, 127 }, .{ 127, 128 }, .{ 128, 129 }, .{ 129, 255 }, .{ 256, 384 },
+        .{ 0, 0 },     .{ 1, 1 },       .{ 2, 3 },     .{ 3, 7 },     .{ 7, 8 },     .{ 8, 15 },
+        .{ 15, 16 },   .{ 16, 17 },     .{ 17, 31 },   .{ 31, 32 },   .{ 32, 33 },   .{ 33, 63 },
+        .{ 63, 64 },   .{ 64, 127 },    .{ 127, 128 }, .{ 128, 129 }, .{ 129, 255 }, .{ 256, 384 },
         .{ 512, 512 }, .{ 2304, 5120 },
     };
     for (cases) |c| {
@@ -1685,10 +1688,10 @@ test "quantize: the strided out-scales RMS keeps NaN, Inf and signed zeros" {
     const w = try t.allocator.alloc(f32, in * out);
     defer t.allocator.free(w);
     const specials = [_]f32{
-        0.0,               -0.0,              std.math.floatMin(f32), std.math.floatTrueMin(f32),
-        1e-38,             -1e-38,            std.math.floatMax(f32), -std.math.floatMax(f32),
-        std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32),     1.0,
-        -1.0,              0.5,               -0.5,                   3.0,
+        0.0,               -0.0,               std.math.floatMin(f32), std.math.floatTrueMin(f32),
+        1e-38,             -1e-38,             std.math.floatMax(f32), -std.math.floatMax(f32),
+        std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32),      1.0,
+        -1.0,              0.5,                -0.5,                   3.0,
     };
     for (w, 0..) |*v, i| v.* = specials[i % specials.len];
     const want = try t.allocator.alloc(f32, out);
@@ -1748,10 +1751,10 @@ test "quantize: the eight-lane Hessian rotation keeps NaN, Inf, subnormals and s
     const got = try t.allocator.alloc(f64, n * n);
     defer t.allocator.free(got);
     const specials = [_]f32{
-        0.0,               -0.0,              std.math.floatMin(f32), std.math.floatTrueMin(f32),
-        1e-38,             -1e-38,            std.math.floatMax(f32), -std.math.floatMax(f32),
-        std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32),     1.0,
-        -1.0,              0.5,               -0.5,                   3.0,
+        0.0,               -0.0,               std.math.floatMin(f32), std.math.floatTrueMin(f32),
+        1e-38,             -1e-38,             std.math.floatMax(f32), -std.math.floatMax(f32),
+        std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32),      1.0,
+        -1.0,              0.5,                -0.5,                   3.0,
     };
     for (h, 0..) |*v, i| v.* = specials[i % specials.len];
     for (suh, 0..) |*v, i| v.* = specials[(i + 6) % specials.len];
@@ -1806,10 +1809,10 @@ test "quantize: the sixteen-lane block row keeps NaN, Inf, subnormals and signed
     const got = try t.allocator.alloc(f32, ldl_block);
     defer t.allocator.free(got);
     const specials = [_]f32{
-        0.0,               -0.0,              std.math.floatMin(f32), std.math.floatTrueMin(f32),
-        1e-38,             -1e-38,            std.math.floatMax(f32), -std.math.floatMax(f32),
-        std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32),     1.0,
-        -1.0,              0.5,               -0.5,                   3.0,
+        0.0,               -0.0,               std.math.floatMin(f32), std.math.floatTrueMin(f32),
+        1e-38,             -1e-38,             std.math.floatMax(f32), -std.math.floatMax(f32),
+        std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32),      1.0,
+        -1.0,              0.5,                -0.5,                   3.0,
     };
     for (chol, 0..) |*v, i| v.* = specials[i % specials.len];
     for (&inv, 0..) |*v, i| v.* = specials[(i + 5) % specials.len];
@@ -1859,10 +1862,10 @@ test "quantize: the eight-lane LDLQ feedback row keeps NaN, Inf, subnormals and 
     const err = try t.allocator.alloc(f32, len);
     defer t.allocator.free(err);
     const specials = [_]f32{
-        0.0,               -0.0,              std.math.floatMin(f32), std.math.floatTrueMin(f32),
-        1e-38,             -1e-38,            std.math.floatMax(f32), -std.math.floatMax(f32),
-        std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32),     1.0,
-        -1.0,              0.5,               -0.5,                   3.0,
+        0.0,               -0.0,               std.math.floatMin(f32), std.math.floatTrueMin(f32),
+        1e-38,             -1e-38,             std.math.floatMax(f32), -std.math.floatMax(f32),
+        std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32),      1.0,
+        -1.0,              0.5,                -0.5,                   3.0,
     };
     for (dst, 0..) |*v, i| v.* = specials[i % specials.len];
     for (err, 0..) |*v, i| v.* = specials[(i + 9) % specials.len];
@@ -1883,7 +1886,7 @@ test "quantize: the eight-lane row Hadamard equals the scalar transform at odd c
     var prng = std.Random.DefaultPrng.init(66);
     const r = prng.random();
     const cases = [_][2]usize{
-        .{ 128, 1 },  .{ 128, 7 },  .{ 128, 13 }, .{ 128, 15 }, .{ 128, 17 }, .{ 128, 31 },
+        .{ 128, 1 },  .{ 128, 7 },  .{ 128, 13 },  .{ 128, 15 },  .{ 128, 17 },  .{ 128, 31 },
         .{ 128, 33 }, .{ 256, 13 }, .{ 384, 129 }, .{ 128, 255 }, .{ 128, 257 },
     };
     for (cases) |c| {
@@ -1913,10 +1916,10 @@ test "quantize: the eight-lane row Hadamard keeps NaN, Inf, subnormals and signe
     const m = try t.allocator.alloc(f32, rows * cols);
     defer t.allocator.free(m);
     const specials = [_]f32{
-        0.0,               -0.0,              std.math.floatMin(f32), std.math.floatTrueMin(f32),
-        1e-38,             -1e-38,            std.math.floatMax(f32), -std.math.floatMax(f32),
-        std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32),     1.0,
-        -1.0,              0.5,               -0.5,                   3.0,
+        0.0,               -0.0,               std.math.floatMin(f32), std.math.floatTrueMin(f32),
+        1e-38,             -1e-38,             std.math.floatMax(f32), -std.math.floatMax(f32),
+        std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32),      1.0,
+        -1.0,              0.5,                -0.5,                   3.0,
     };
     for (m, 0..) |*v, i| v.* = specials[i % specials.len];
     const want = try t.allocator.dupe(f32, m);
@@ -1940,7 +1943,7 @@ test "quantize: four-lane f64 row and col Hadamards equal scalar fwht bit for bi
     var prng = std.Random.DefaultPrng.init(67);
     const r = prng.random();
     const cases = [_][2]usize{
-        .{ 128, 1 },   .{ 128, 3 },   .{ 128, 5 },   .{ 128, 7 },   .{ 128, 13 },
+        .{ 128, 1 },   .{ 128, 3 },   .{ 128, 5 },   .{ 128, 7 }, .{ 128, 13 },
         .{ 256, 128 }, .{ 128, 256 }, .{ 256, 256 },
     };
     for (cases) |c| {
@@ -1982,10 +1985,10 @@ test "quantize: four-lane f64 Hadamards keep NaN, Inf, subnormals and signed zer
     const m = try t.allocator.alloc(f64, rows * cols);
     defer t.allocator.free(m);
     const specials = [_]f64{
-        0.0,               -0.0,              std.math.floatMin(f64), std.math.floatTrueMin(f64),
-        1e-300,            -1e-300,           std.math.floatMax(f64), -std.math.floatMax(f64),
-        std.math.inf(f64), -std.math.inf(f64), std.math.nan(f64),     1.0,
-        -1.0,              0.5,               -0.5,                   3.0,
+        0.0,               -0.0,               std.math.floatMin(f64), std.math.floatTrueMin(f64),
+        1e-300,            -1e-300,            std.math.floatMax(f64), -std.math.floatMax(f64),
+        std.math.inf(f64), -std.math.inf(f64), std.math.nan(f64),      1.0,
+        -1.0,              0.5,                -0.5,                   3.0,
     };
     for (m, 0..) |*v, i| v.* = specials[i % specials.len];
     const want = try t.allocator.dupe(f64, m);

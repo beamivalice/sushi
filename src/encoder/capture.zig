@@ -2564,7 +2564,7 @@ test "capture: a calibration window's forward runs on the cut Qwen pack, bound a
         .trunk_group = 0,
         .overrides = &.{},
         .ngram = null,
-        .eq = .{ .k_text = "", .codebook = "", .window = 12 },
+        .eq = .{ .k_text = "", .codebook = "", .window = .w12 },
     };
     // One window a forward, the plan a trunk that is not re-rounded takes.
     cap.batches = try trunk_mod.batchPlan(t.allocator, windows.starts, 0);

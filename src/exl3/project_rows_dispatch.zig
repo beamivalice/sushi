@@ -183,7 +183,8 @@ fn launchColumns(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, su
         .ot_stride = ts[2],
         .ot_lo = tiles.ot_lo,
     };
-    const kernel = if (g.nax) try columnKernel(kernels.activeDecode(), true) else try columnKernel(kernels.activeDecode(), false);
+    const eff = kernels.activeDecode().effectiveForRate(.{ .n = l.n });
+    const kernel = if (g.nax) try columnKernel(eff, true) else try columnKernel(eff, false);
     return launchRows(s, x, trellis, suh, svh, l, g, kernel, null, null);
 }
 
@@ -218,7 +219,7 @@ fn launchRowsDyn(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, su
         rows_dyn_cfgs.put(key, c);
         break :blk c;
     };
-    const dec = kernels.activeDecode();
+    const dec = kernels.activeDecode().effectiveForRate(.{ .n = l.n });
     const kernel = if (g.nax)
         try kernel_src.codebookKernelWith(&rows_nax_dyn_kernel, dec, "sushi_exl3_rows_nax_dyn", &ROWS_INS, &.{"y"}, ROWS_NAX_DYN_SOURCE, ROWS_NAX_FRAGS)
     else
@@ -464,7 +465,7 @@ pub fn launchRowsCountedBounded(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: ml
 
 fn launchRowsCountedChecked(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, g: RowsGeom, bounds: [3]c_int, c: Counted) !?mlx.mlx_array {
     const rk = RowsKey{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = l.groups, .n = l.n, .in_dt = l.xDt(), .out_dt = l.out_dt, .bounds = bounds, .geom = g, .thru = l.thru };
-    const dec = kernels.activeDecode();
+    const dec = kernels.activeDecode().effectiveForRate(.{ .n = l.n });
     const arm = countedArm(g);
     switch (c) {
         .thru, .stored, .f32_out => {
@@ -512,7 +513,7 @@ pub fn launchRowsPair(s: mlx.mlx_stream, x: mlx.mlx_array, a: [3]mlx.mlx_array, 
     const rk = RowsKey{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = 2, .n = l.n, .in_dt = l.xDt(), .out_dt = l.out_dt, .bounds = @splat(l.out_dim), .geom = g, .thru = true };
     const cfg = try countedCfg(.{ .rows = rk, .kind = .pair }, lp, g, .float32);
     const ins = ROWS_INS ++ [_][*:0]const u8{ "trellis2", "suh2", "svh2" };
-    const dec = kernels.activeDecode();
+    const dec = kernels.activeDecode().effectiveForRate(.{ .n = l.n });
     const arm = countedArm(g);
     const kernel = if (g.nax)
         try kernel_src.codebookKernelWith(&rows_counted_kernels[2][arm], dec, "sushi_exl3_rows_nax_thru_counted_pair", &ins, &ROWS_COUNTED_OUTS, ROWS_NAX_THRU_COUNTED_PAIR_SOURCE, ROWS_NAX_FRAGS ++ COUNTED_STORE)
@@ -754,7 +755,8 @@ pub fn projectRowsSegmented(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.ml
         defer _ = mlx.mlx_array_free(xp);
         try mlx.check(mlx.mlx_slice(&xp, x, &[_]c_int{ start, 0 }, 2, &[_]c_int{ stop, xs[1] }, 2, &[_]c_int{ 1, 1 }, 2, s));
         const gp = rowsGeometry(xs[1], out, len, 1, ts[3], mode);
-        const yp = try projectRowsKernel(s, xp, trellis, suh, svh, gp, try rowsKernel(gp), bounds, false, mode.out_f32, false);
+        const eff = kernels.activeDecode().effectiveForRate(try kernels.packedRate(ts[3]));
+        const yp = try projectRowsKernel(s, xp, trellis, suh, svh, gp, try rowsKernelFor(gp, eff), bounds, false, mode.out_f32, false);
         defer _ = mlx.mlx_array_free(yp);
         try mlx.check(mlx.mlx_reshape(&chunk_flats[ci], yp, &[_]c_int{len * out}, 1, s));
         start = stop;
@@ -797,7 +799,12 @@ pub fn projectRowsWith(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_arr
 
 /// `projectRowsWith` on `g`'s own kernel, through bf16 when `thru` (`Mode.thru_bf16`) or outputting exact f32 when `out_f32`.
 pub fn projectRowsThru(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, g: RowsGeom, seg_bounds: ?[3]c_int, thru: bool, out_f32: bool) !mlx.mlx_array {
-    return projectRowsKernel(s, x, trellis, suh, svh, g, if (thru) try rowsThruKernel(g) else try rowsKernel(g), seg_bounds, thru, out_f32, !thru);
+    const ts = mlx.getShape(trellis);
+    const eff = if (ts.len >= 3)
+        if (kernels.packedRate(ts[ts.len - 1])) |r| kernels.activeDecode().effectiveForRate(r) else |_| kernels.activeDecode()
+    else
+        kernels.activeDecode();
+    return projectRowsKernel(s, x, trellis, suh, svh, g, if (thru) try rowsThruKernelFor(g, eff) else try rowsKernelFor(g, eff), seg_bounds, thru, out_f32, !thru);
 }
 
 pub fn projectRowsKernel(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, g: RowsGeom, kernel: mlx.mlx_fast_metal_kernel, seg_bounds: ?[3]c_int, thru: bool, out_f32: bool, try_counted: bool) !mlx.mlx_array {
@@ -1002,10 +1009,11 @@ pub fn launchRowsRope(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_arra
             rows_nax_rope_cfgs.put(key, c);
             break :blk c;
         };
+        const eff = kernels.activeDecode().effectiveForRate(.{ .n = l.n });
         const kernel = if (l.ot_stride != 0)
-            try columnRopeKernel(kernels.activeDecode())
+            try columnRopeKernel(eff)
         else
-            try kernel_src.codebookKernelWith(&rows_nax_rope_kernel, kernels.activeDecode(), "sushi_exl3_rows_nax_rope", &ROWS_ROPE_INS, &.{"y"}, ROWS_NAX_ROPE_SOURCE, ROWS_NAX_FRAGS);
+            try kernel_src.codebookKernelWith(&rows_nax_rope_kernel, eff, "sushi_exl3_rows_nax_rope", &ROWS_ROPE_INS, &.{"y"}, ROWS_NAX_ROPE_SOURCE, ROWS_NAX_FRAGS);
         const ov = try kernels.applyOuts(s, kernel, &.{ x, trellis, suh, svh, rp.freqs, rp.pos }, cfg, 1);
         defer _ = mlx.mlx_vector_array_free(ov);
         var y = mlx.mlx_array_new();
@@ -1048,12 +1056,13 @@ pub fn launchRowsParts(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_arr
         rows_cfgs.put(key, c);
         break :blk c;
     };
+    const eff = kernels.activeDecode().effectiveForRate(.{ .n = l.n });
     const k = if (l.ot_stride != 0)
-        (if (g.nax) try columnKernel(kernels.activeDecode(), true) else try columnKernel(kernels.activeDecode(), false))
+        (if (g.nax) try columnKernel(eff, true) else try columnKernel(eff, false))
     else if (l.thru)
-        try rowsThruKernel(g)
+        try rowsThruKernelFor(g, eff)
     else
-        try rowsKernel(g);
+        try rowsKernelFor(g, eff);
     const ov = try kernels.applyOuts(s, k, &.{ x, trellis, suh, svh }, cfg, 1);
     defer _ = mlx.mlx_vector_array_free(ov);
     var part = mlx.mlx_array_new();
@@ -1080,7 +1089,8 @@ pub fn launchRowsFrom(s: mlx.mlx_stream, part: mlx.mlx_array, xsvh: mlx.mlx_arra
         rows_cfgs.put(key, c);
         break :blk c;
     };
-    const ov = try kernels.applyOuts(s, try rowsPendKernel(g), &.{ part, trellis, suh, svh, xsvh }, cfg, 1);
+    const eff = kernels.activeDecode().effectiveForRate(.{ .n = l.n });
+    const ov = try kernels.applyOuts(s, try rowsPendKernelFor(g, eff), &.{ part, trellis, suh, svh, xsvh }, cfg, 1);
     defer _ = mlx.mlx_vector_array_free(ov);
     var y = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(y);
