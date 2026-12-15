@@ -1540,6 +1540,14 @@ test "tp: M-89 peekRankSize, validateConfig, and ModelConfig.tpSlicePlan fail lo
     var cfg2 = model_mod.ModelConfig{ .model_type = "deepseek_v41", .num_hidden_layers = 40, .hidden_size = 5120 };
     var cfg3 = model_mod.ModelConfig{ .model_type = "deepseek_v41", .num_hidden_layers = 41, .hidden_size = 5120 };
     try t.expect(!std.mem.eql(u8, &cfg2.tpConfigDigest(), &cfg3.tpConfigDigest()));
+    var cfg_conc = cfg2;
+    cfg_conc.max_concurrent = 3;
+    try t.expect(!std.mem.eql(u8, &cfg2.tpConfigDigest(), &cfg_conc.tpConfigDigest()));
+    {
+        const h0_c = rpc.Handshake.init(0, 2, cfg2.tpConfigDigest());
+        const h1_c = rpc.Handshake.init(1, 2, cfg_conc.tpConfigDigest());
+        try t.expectError(error.SushiTpConfigMismatch, h0_c.verifyCluster(&(h0_c.encode() ++ h1_c.encode())));
+    }
     if (comptime @hasField(@import("arch/config.zig").Tag, "dsv41")) {
         defer model_mod.ModelConfig.tp_digest_env_for_test = null;
         cfg2.dsv41 = .{};

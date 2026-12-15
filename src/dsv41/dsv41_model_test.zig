@@ -4328,6 +4328,168 @@ test "dsv41 draftMeasured and draftBatch early-return on TP follower after shard
     }
 }
 
+test "dsv41 draftMeasured and draftBatch full-head TP leader preserves bf16 markov_head dtype" {
+    const core = @import("../tensor/core.zig");
+    const plan = @import("../tensor/plan/plan_api.zig");
+    const tp = @import("../tp.zig");
+    try mlx.requireGpu();
+
+    const was_eng = mlx.engine.enabled;
+    defer @import("../test_support.zig").restoreEngine(was_eng);
+    mlx.engine.enabled = true;
+
+    const saved_rank = tp.rank;
+    const saved_size = tp.size;
+    const saved_planned = tp.planned_size;
+    defer {
+        tp.rank = saved_rank;
+        tp.size = saved_size;
+        tp.setPlannedSize(saved_planned);
+    }
+
+    const s = mlx.engine.stream();
+    const eng_scope = mlx.engine.enter(s);
+    defer eng_scope.end();
+    const vocab: usize = 256;
+    const local_vocab: usize = 128;
+    const dim_sz: usize = 4;
+    const rank_sz: usize = 4;
+    const head_plan = try tp.SlicePlan.initWithVocab(0, 2, 2, 256, @intCast(vocab));
+
+    const emb_vals: [vocab * dim_sz]f32 = @splat(0);
+    const emb_f32 = try mlx.newData(&emb_vals, &[_]c_int{ @intCast(vocab), @intCast(dim_sz) }, .float32);
+    defer _ = mlx.mlx_array_free(emb_f32);
+    var emb_w = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_astype(&emb_w, emb_f32, .bfloat16, s));
+    defer _ = mlx.mlx_array_free(emb_w);
+
+    const head_vals: [local_vocab * dim_sz]f32 = @splat(0);
+    const head_w = try mlx.newData(&head_vals, &[_]c_int{ @intCast(local_vocab), @intCast(dim_sz) }, .float32);
+    defer _ = mlx.mlx_array_free(head_w);
+
+    const norm_vals: [dim_sz]f32 = @splat(1);
+    const norm_f32 = try mlx.newData(&norm_vals, &[_]c_int{@intCast(dim_sz)}, .float32);
+    defer _ = mlx.mlx_array_free(norm_f32);
+    var norm_w = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_astype(&norm_w, norm_f32, .bfloat16, s));
+    defer _ = mlx.mlx_array_free(norm_w);
+
+    const mhead_vals: [local_vocab * rank_sz]f32 = @splat(0);
+    const mhead_f32 = try mlx.newData(&mhead_vals, &[_]c_int{ @intCast(local_vocab), @intCast(rank_sz) }, .float32);
+    defer _ = mlx.mlx_array_free(mhead_f32);
+    var mhead_w = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_astype(&mhead_w, mhead_f32, .bfloat16, s));
+    defer _ = mlx.mlx_array_free(mhead_w);
+
+    const membed_vals: [vocab * rank_sz]f32 = @splat(0);
+    const membed_f32 = try mlx.newData(&membed_vals, &[_]c_int{ @intCast(vocab), @intCast(rank_sz) }, .float32);
+    defer _ = mlx.mlx_array_free(membed_f32);
+    var membed_w = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_astype(&membed_w, membed_f32, .bfloat16, s));
+    defer _ = mlx.mlx_array_free(membed_w);
+
+    const conf_vals: [dim_sz + rank_sz]f32 = @splat(0);
+    const conf_w = try mlx.newData(&conf_vals, &[_]c_int{ 1, @intCast(dim_sz + rank_sz) }, .float32);
+    defer _ = mlx.mlx_array_free(conf_w);
+    try mlx.check(mlx.mlx_array_eval(emb_w));
+    try mlx.check(mlx.mlx_array_eval(norm_w));
+    try mlx.check(mlx.mlx_array_eval(mhead_w));
+    try mlx.check(mlx.mlx_array_eval(membed_w));
+
+    const m = try testing.allocator.create(Model);
+    m.* = .{
+        .gpa = testing.allocator,
+        .s = s,
+        .cfg = .{
+            .layers = 0,
+            .window = 4,
+            .n_mtp = 0,
+            .dim = @intCast(dim_sz),
+            .hc_mult = 2,
+            .vocab = @intCast(vocab),
+            .eps = 1e-6,
+            .dspark = .{ .block = 4, .noise_id = 1, .rank = @intCast(rank_sz) },
+        },
+        .on_engine = true,
+        .fused = true,
+        .serves_rows = true,
+        .skip_head = false,
+        .head_plan = head_plan,
+        .vocab_lo = 0,
+        .vocab_hi = local_vocab,
+        .act = .bfloat16,
+        .qat_on = false,
+        .embed = .{ .w = emb_w },
+        .head = .{ .w = head_w },
+        .norm = none,
+        .layers = &.{},
+        .rope_plain = .{ .freqs = none },
+        .rope_yarn = .{ .freqs = none },
+        .dspark = .{
+            .main_proj = .{ .w = none },
+            .main_norm = none,
+            .norm = norm_w,
+            .markov_embed = membed_w,
+            .markov_head = mhead_w,
+            .conf = conf_w,
+            .banks = &.{},
+        },
+    };
+    defer m.deinit();
+
+    var req0: Request = .{ .model = m };
+    defer req0.deinit();
+    req0.state = .{ .gpa = testing.allocator, .n = 2, .layers = try testing.allocator.alloc(LState, 0) };
+    var req1: Request = .{ .model = m };
+    defer req1.deinit();
+    req1.state = .{ .gpa = testing.allocator, .n = 3, .layers = try testing.allocator.alloc(LState, 0) };
+
+    tp.size = 2;
+    tp.rank = 0;
+    tp.setPlannedSize(2);
+    try testing.expect(!tp.isFollower());
+    try testing.expect(m.vocabSharded());
+
+    const prev_dry_makes = core.dry_makes;
+    core.dry_makes = true;
+    defer core.dry_makes = prev_dry_makes;
+
+    var driver: plan.Driver = .{ .gpa = testing.allocator };
+    defer driver.deinit();
+    var rec = plan.Recorder.begin(testing.allocator);
+    defer rec.deinit();
+    try core.beginRecording(.{ .dry = .{ .driver = &driver, .fill = .zeros } }, &rec);
+    defer core.endRecording() catch {};
+
+    {
+        const scope = try dsv41_model.enterForward(m, &req0);
+        defer scope.endForward();
+        var d = try dsv41_forward.draftMeasured(m, 0, .full, 2, null);
+        defer d.deinit();
+        try testing.expectEqual(@as(usize, 3), d.ids.len);
+        try testing.expectEqual(@as(usize, 2 * vocab), d.logits.len);
+        try testing.expectEqual(@as(usize, 2), d.conf.len);
+    }
+
+    var drafts: [2]dsv41_forward.Draft = undefined;
+    try dsv41_forward.draftBatch(m, &.{ &req0, &req1 }, &.{ 0, 2 }, &.{ 2, 2 }, .full, &drafts);
+    for (&drafts) |*d| {
+        try testing.expectEqual(@as(usize, 3), d.ids.len);
+        try testing.expectEqual(@as(usize, 2 * vocab), d.logits.len);
+        try testing.expectEqual(@as(usize, 2), d.conf.len);
+        d.deinit();
+    }
+
+    // Uneven head_grains % size (e.g. TP4 on 129280 vocab) exercises GPU `dsv41_stitch_vocab` with bf16.
+    const uneven_plan = try tp.SlicePlan.initWithVocab(0, 2, 2, 256, 384);
+    var sc = m.scope();
+    defer sc.deinit();
+    const uneven_local = try sc.zeros(&.{ @intCast(rank_sz), 256 }, .bfloat16);
+    const uneven_full = try @import("dsv41_mla.zig").allGatherVocabNative(&sc, uneven_local, uneven_plan);
+    try testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(uneven_full));
+    try testing.expectEqual(@as(c_int, 384), mlx.getShape(uneven_full)[1]);
+}
+
 test "dsv41 sharedApply frees trailing output handles when Scope.keep hits OOM" {
     try mlx.requireGpu();
     const was_eng = mlx.engine.enabled;

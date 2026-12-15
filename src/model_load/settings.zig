@@ -1259,3 +1259,14 @@ test "replanKvOffloadForHeadroom accounts for streamed expert_cache + workspace 
     try testing.expect(cfg.kv_offload_slab_bytes <= 600 * mib);
     try testing.expect(held + cfg.kv_offload_slab_bytes + 1_700 * mib < gpu_limit_32g);
 }
+
+test "tpConfigDigest distinguishes resolved max_concurrent across TP ranks" {
+    const rpc = @import("../tp/rpc.zig");
+    var a = ModelConfig{ .model_type = "deepseek_v41", .num_hidden_layers = 40, .hidden_size = 5120, .max_concurrent = 1 };
+    var b = a;
+    b.max_concurrent = 3;
+    try testing.expect(!std.mem.eql(u8, &a.tpConfigDigest(), &b.tpConfigDigest()));
+    const h0 = rpc.Handshake.init(0, 2, a.tpConfigDigest());
+    const h1 = rpc.Handshake.init(1, 2, b.tpConfigDigest());
+    try testing.expectError(error.SushiTpConfigMismatch, h0.verifyCluster(&(h0.encode() ++ h1.encode())));
+}
