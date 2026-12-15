@@ -419,7 +419,6 @@ pub const RowsHessians = struct {
         defer self.allocator.free(totals);
         var nv: usize = 0;
         var total_idx: usize = 0;
-        var max_eff: usize = 0;
         for (experts, 0..) |e, b| {
             const m_total = self.starts[e + 1] - self.starts[e];
             const eff: usize = @intCast(self.effectiveRows(m_total));
@@ -429,7 +428,6 @@ pub const RowsHessians = struct {
             effs[nv] = eff;
             totals[nv] = m_total;
             total_idx += eff;
-            if (eff > max_eff) max_eff = eff;
             nv += 1;
         }
         if (nv == 0) return;
@@ -438,30 +436,31 @@ pub const RowsHessians = struct {
         const idx_entry = try self.ctx.acquirePooled(total_idx * @sizeOf(i32));
         defer self.ctx.releasePooled(idx_entry);
         const idx_slice: []i32 = @alignCast(std.mem.bytesAsSlice(i32, idx_entry.buf.bytes()[0 .. total_idx * @sizeOf(i32)]));
+
+        const meta_entry = try self.ctx.acquirePooled(nv * @sizeOf(metal_ops.ExpertSyrkMeta));
+        defer self.ctx.releasePooled(meta_entry);
+        const meta_slice: []metal_ops.ExpertSyrkMeta = @alignCast(std.mem.bytesAsSlice(metal_ops.ExpertSyrkMeta, meta_entry.buf.bytes()[0 .. nv * @sizeOf(metal_ops.ExpertSyrkMeta)]));
+
         var idx_off: usize = 0;
         for (0..nv) |k| {
             const e = experts[valid[k]];
             const written = self.fillRoutedIndices(e, idx_slice[idx_off .. idx_off + effs[k]]);
             std.debug.assert(written == effs[k]);
+            meta_slice[k] = .{
+                .row_off = @intCast(idx_off),
+                .m = @intCast(written),
+                .out_idx = @intCast(k),
+                .scale = self.gramScale(totals[k]),
+            };
             idx_off += written;
         }
 
-        // One shared scratch rows buffer reused serially across all experts in the single command buffer.
-        const rows_entry = try self.ctx.acquirePooled(max_eff * n * @sizeOf(f32));
-        defer self.ctx.releasePooled(rows_entry);
         const out_entry = try self.ctx.acquirePooled(nv * stride * @sizeOf(f32));
         defer self.ctx.releasePooled(out_entry);
 
+        // Single fused indexed SYRK dispatch across all active experts (zero gather buffer, zero barriers).
         const pass = try self.ctx.beginSecondary();
-        var cur_idx: usize = 0;
-        for (0..nv) |k| {
-            const eff = effs[k];
-            if (k > 0) metal_ops.barrierIfM3(pass);
-            metal_ops.encodeGatherF32(pass, pipes, self.x, idx_entry.buf, cur_idx * @sizeOf(i32), rows_entry.buf, 0, eff);
-            metal_ops.barrierIfM3(pass);
-            metal_ops.encodeSyrkAta(pass, pipes, rows_entry.buf, 0, .f32, out_entry.buf, k * stride * @sizeOf(f32), eff, n, self.gramScale(totals[k]), 0.0);
-            cur_idx += eff;
-        }
+        metal_ops.encodeSyrkIndexedBatched(pass, pipes, self.x, idx_entry.buf, 0, meta_entry.buf, 0, out_entry.buf, 0, nv);
         try waitPass(pass);
 
         const src_all: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, out_entry.buf.bytes()[0 .. nv * stride * @sizeOf(f32)]));
@@ -516,16 +515,39 @@ pub const RowsHessians = struct {
             idx_off += written;
         }
 
-        const g_entry = try self.ctx.acquirePooled(max_eff * i_dim * @sizeOf(f32));
+        const bf16_down = self.useBf16Down();
+        const x_elem_bytes: usize = if (bf16_down) @sizeOf(u16) else @sizeOf(f32);
+        // Bound batched scratch (`rows + g + u + act`) to <= 128 MiB per GPU chunk so memory stays low even at huge M.
+        const bytes_per_row: usize = h_dim * x_elem_bytes + 3 * i_dim * @sizeOf(f32);
+        const row_budget: usize = @max(max_eff, (128 << 20) / @max(bytes_per_row, 1));
+        var max_chunk_rows: usize = 0;
+        {
+            var k0: usize = 0;
+            while (k0 < nv) {
+                var c_rows: usize = 0;
+                var k1 = k0;
+                while (k1 < nv and (k1 == k0 or c_rows + effs[k1] <= row_budget)) : (k1 += 1) {
+                    c_rows += effs[k1];
+                }
+                max_chunk_rows = @max(max_chunk_rows, c_rows);
+                k0 = k1;
+            }
+        }
+
+        const g_entry = try self.ctx.acquirePooled(max_chunk_rows * i_dim * @sizeOf(f32));
         defer self.ctx.releasePooled(g_entry);
-        const u_entry = try self.ctx.acquirePooled(max_eff * i_dim * @sizeOf(f32));
+        const u_entry = try self.ctx.acquirePooled(max_chunk_rows * i_dim * @sizeOf(f32));
         defer self.ctx.releasePooled(u_entry);
-        const act_entry = try self.ctx.acquirePooled(max_eff * i_dim * @sizeOf(f32));
+        const act_entry = try self.ctx.acquirePooled(max_chunk_rows * i_dim * @sizeOf(f32));
         defer self.ctx.releasePooled(act_entry);
         const out_entry = try self.ctx.acquirePooled(nv * stride * @sizeOf(f32));
         defer self.ctx.releasePooled(out_entry);
+        const gemm_meta_entry = try self.ctx.acquirePooled(nv * @sizeOf(metal_ops.ExpertGemmMeta));
+        defer self.ctx.releasePooled(gemm_meta_entry);
+        const syrk_meta_entry = try self.ctx.acquirePooled(nv * @sizeOf(metal_ops.ExpertSyrkMeta));
+        defer self.ctx.releasePooled(syrk_meta_entry);
 
-        if (self.useBf16Down()) {
+        if (bf16_down) {
             // Decode MXFP4->BF16 directly into a unified-memory Metal buffer (zero host->GPU staging copy).
             const per_w = h_dim * i_dim;
             const w_bytes = nv * 2 * per_w * @sizeOf(u16);
@@ -571,30 +593,37 @@ pub const RowsHessians = struct {
             for (threads[0..spawned]) |th| th.join();
             for (errs) |maybe_e| if (maybe_e) |e| return e;
 
-            const rows_entry = try self.ctx.acquirePooled(max_eff * h_dim * @sizeOf(u16));
+            const rows_entry = try self.ctx.acquirePooled(max_chunk_rows * h_dim * @sizeOf(u16));
             defer self.ctx.releasePooled(rows_entry);
 
-            const batch_down_cb_chunk: usize = 16;
+            const gemm_meta: []metal_ops.ExpertGemmMeta = @alignCast(std.mem.bytesAsSlice(metal_ops.ExpertGemmMeta, gemm_meta_entry.buf.bytes()[0 .. nv * @sizeOf(metal_ops.ExpertGemmMeta)]));
+            const syrk_meta: []metal_ops.ExpertSyrkMeta = @alignCast(std.mem.bytesAsSlice(metal_ops.ExpertSyrkMeta, syrk_meta_entry.buf.bytes()[0 .. nv * @sizeOf(metal_ops.ExpertSyrkMeta)]));
             var cur_idx: usize = 0;
             var k0: usize = 0;
-            while (k0 < nv) : (k0 += batch_down_cb_chunk) {
-                const k_end = @min(nv, k0 + batch_down_cb_chunk);
-                const pass = try self.ctx.beginSecondary();
-                for (k0..k_end) |k| {
-                    const eff = effs[k];
-                    const w_base_bytes = k * 2 * per_w * @sizeOf(u16);
-                    if (k > k0) metal_ops.barrierIfM3(pass);
-                    metal_ops.encodeGatherBf16(pass, pipes, self.x, idx_entry.buf, cur_idx * @sizeOf(i32), rows_entry.buf, 0, eff);
-                    metal_ops.barrierIfM3(pass);
-                    metal_ops.encodeGemmBf16ToF32(pass, pipes, rows_entry.buf, 0, w_entry.buf, w_base_bytes, g_entry.buf, 0, eff, i_dim, h_dim);
-                    metal_ops.encodeGemmBf16ToF32(pass, pipes, rows_entry.buf, 0, w_entry.buf, w_base_bytes + per_w * @sizeOf(u16), u_entry.buf, 0, eff, i_dim, h_dim);
-                    metal_ops.barrierIfM3(pass);
-                    metal_ops.encodeSwiglu(pass, pipes, g_entry.buf, 0, u_entry.buf, 0, act_entry.buf, 0, eff, i_dim, self.limit, self.post_silu_clamp);
-                    metal_ops.barrierIfM3(pass);
-                    metal_ops.encodeSyrkAta(pass, pipes, act_entry.buf, 0, .f32, out_entry.buf, k * stride * @sizeOf(f32), eff, i_dim, self.gramScale(totals[k]), 0.0);
-                    cur_idx += eff;
+            while (k0 < nv) {
+                var c_rows: usize = 0;
+                var c_max_m: usize = 0;
+                var k1 = k0;
+                while (k1 < nv and (k1 == k0 or c_rows + effs[k1] <= row_budget)) : (k1 += 1) {
+                    const eff = effs[k1];
+                    const local = k1 - k0;
+                    gemm_meta[local] = .{ .row_off = @intCast(c_rows), .m = @intCast(eff), .w_idx = @intCast(k1) };
+                    syrk_meta[local] = .{ .row_off = @intCast(c_rows), .m = @intCast(eff), .out_idx = @intCast(k1), .scale = self.gramScale(totals[k1]) };
+                    c_rows += eff;
+                    c_max_m = @max(c_max_m, eff);
                 }
+                const c_nv = k1 - k0;
+                const pass = try self.ctx.beginSecondary();
+                metal_ops.encodeGatherBf16(pass, pipes, self.x, idx_entry.buf, cur_idx * @sizeOf(i32), rows_entry.buf, 0, c_rows);
+                metal_ops.barrierIfM3(pass);
+                metal_ops.encodeGemmBf16ToF32BatchedGu(pass, pipes, rows_entry.buf, 0, w_entry.buf, 0, g_entry.buf, 0, u_entry.buf, 0, gemm_meta_entry.buf, 0, c_max_m, i_dim, h_dim, c_nv);
+                metal_ops.barrierIfM3(pass);
+                metal_ops.encodeSwiglu(pass, pipes, g_entry.buf, 0, u_entry.buf, 0, act_entry.buf, 0, c_rows, i_dim, self.limit, self.post_silu_clamp);
+                metal_ops.barrierIfM3(pass);
+                metal_ops.encodeSyrkBatchedAta(pass, pipes, act_entry.buf, 0, syrk_meta_entry.buf, 0, out_entry.buf, 0, i_dim, c_nv);
                 try waitPass(pass);
+                cur_idx += c_rows;
+                k0 = k1;
             }
         } else {
             // Pre-read & dequantize all active gate+up weights directly into a unified-memory Metal buffer.
@@ -644,30 +673,37 @@ pub const RowsHessians = struct {
             for (threads[0..spawned]) |th| th.join();
             for (errs) |maybe_e| if (maybe_e) |e| return e;
 
-            const rows_entry = try self.ctx.acquirePooled(max_eff * h_dim * @sizeOf(f32));
+            const rows_entry = try self.ctx.acquirePooled(max_chunk_rows * h_dim * @sizeOf(f32));
             defer self.ctx.releasePooled(rows_entry);
 
-            const batch_down_cb_chunk: usize = 16;
+            const gemm_meta: []metal_ops.ExpertGemmMeta = @alignCast(std.mem.bytesAsSlice(metal_ops.ExpertGemmMeta, gemm_meta_entry.buf.bytes()[0 .. nv * @sizeOf(metal_ops.ExpertGemmMeta)]));
+            const syrk_meta: []metal_ops.ExpertSyrkMeta = @alignCast(std.mem.bytesAsSlice(metal_ops.ExpertSyrkMeta, syrk_meta_entry.buf.bytes()[0 .. nv * @sizeOf(metal_ops.ExpertSyrkMeta)]));
             var cur_idx: usize = 0;
             var k0: usize = 0;
-            while (k0 < nv) : (k0 += batch_down_cb_chunk) {
-                const k_end = @min(nv, k0 + batch_down_cb_chunk);
-                const pass = try self.ctx.beginSecondary();
-                for (k0..k_end) |k| {
-                    const eff = effs[k];
-                    const w_base_bytes = k * 2 * per_w * @sizeOf(f32);
-                    if (k > k0) metal_ops.barrierIfM3(pass);
-                    metal_ops.encodeGatherF32(pass, pipes, self.x, idx_entry.buf, cur_idx * @sizeOf(i32), rows_entry.buf, 0, eff);
-                    metal_ops.barrierIfM3(pass);
-                    metal_ops.encodeGemmF32(pass, pipes, .nn, rows_entry.buf, 0, w_entry.buf, w_base_bytes, g_entry.buf, 0, eff, i_dim, h_dim, 1.0, 0.0);
-                    metal_ops.encodeGemmF32(pass, pipes, .nn, rows_entry.buf, 0, w_entry.buf, w_base_bytes + per_w * @sizeOf(f32), u_entry.buf, 0, eff, i_dim, h_dim, 1.0, 0.0);
-                    metal_ops.barrierIfM3(pass);
-                    metal_ops.encodeSwiglu(pass, pipes, g_entry.buf, 0, u_entry.buf, 0, act_entry.buf, 0, eff, i_dim, self.limit, self.post_silu_clamp);
-                    metal_ops.barrierIfM3(pass);
-                    metal_ops.encodeSyrkAta(pass, pipes, act_entry.buf, 0, .f32, out_entry.buf, k * stride * @sizeOf(f32), eff, i_dim, self.gramScale(totals[k]), 0.0);
-                    cur_idx += eff;
+            while (k0 < nv) {
+                var c_rows: usize = 0;
+                var c_max_m: usize = 0;
+                var k1 = k0;
+                while (k1 < nv and (k1 == k0 or c_rows + effs[k1] <= row_budget)) : (k1 += 1) {
+                    const eff = effs[k1];
+                    const local = k1 - k0;
+                    gemm_meta[local] = .{ .row_off = @intCast(c_rows), .m = @intCast(eff), .w_idx = @intCast(k1) };
+                    syrk_meta[local] = .{ .row_off = @intCast(c_rows), .m = @intCast(eff), .out_idx = @intCast(k1), .scale = self.gramScale(totals[k1]) };
+                    c_rows += eff;
+                    c_max_m = @max(c_max_m, eff);
                 }
+                const c_nv = k1 - k0;
+                const pass = try self.ctx.beginSecondary();
+                metal_ops.encodeGatherF32(pass, pipes, self.x, idx_entry.buf, cur_idx * @sizeOf(i32), rows_entry.buf, 0, c_rows);
+                metal_ops.barrierIfM3(pass);
+                metal_ops.encodeGemmF32BatchedGu(pass, pipes, rows_entry.buf, 0, w_entry.buf, 0, g_entry.buf, 0, u_entry.buf, 0, gemm_meta_entry.buf, 0, c_max_m, i_dim, h_dim, c_nv);
+                metal_ops.barrierIfM3(pass);
+                metal_ops.encodeSwiglu(pass, pipes, g_entry.buf, 0, u_entry.buf, 0, act_entry.buf, 0, c_rows, i_dim, self.limit, self.post_silu_clamp);
+                metal_ops.barrierIfM3(pass);
+                metal_ops.encodeSyrkBatchedAta(pass, pipes, act_entry.buf, 0, syrk_meta_entry.buf, 0, out_entry.buf, 0, i_dim, c_nv);
                 try waitPass(pass);
+                cur_idx += c_rows;
+                k0 = k1;
             }
         }
 
