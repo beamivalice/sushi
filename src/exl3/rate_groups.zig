@@ -2697,6 +2697,12 @@ fn gemmPlaneOn(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, g: u
                     if (moe_i8_bn64.serves(tiles, order))
                         return moe_i8_bn64.gemmSortedOrdered(s, x.i8.q, x.i8.scales, trellis, w.local, win, tab, order, tiles, into, kernels.activeDecode());
                 },
+                .bm64_bn64_4sg => {
+                    if (moe_i8_bn64.serves4Sg(tiles, order))
+                        return moe_i8_bn64.gemmSorted4Sg(s, x.i8.q, x.i8.scales, trellis, w.local, win, tab, tiles, into, kernels.activeDecode());
+                    if (moe_i8_bn64.serves(tiles, order))
+                        return moe_i8_bn64.gemmSortedOrdered(s, x.i8.q, x.i8.scales, trellis, w.local, win, tab, order, tiles, into, kernels.activeDecode());
+                },
                 .bm64_bn64_8sg => {
                     if (moe_i8_bn64.serves(tiles, order))
                         return moe_i8_bn64.gemmSortedOrdered(s, x.i8.q, x.i8.scales, trellis, w.local, win, tab, order, tiles, into, kernels.activeDecode());
@@ -2895,7 +2901,7 @@ fn moePrefillFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slo
     const win = if (use_i8) kernels.GEMM_I8_WINDOW_MAX_ROWS else kernels.gemmWindowRows();
     var sw = try sortAndWindows(s, rb, slots, n, win);
     sw.w.sparse_verify = use_i8 and bn128.preferFor(rows, rb.experts, topk, if (rb.tile_major) .tile_major else .pack);
-    sw.w.moe_i8_schedule = if (use_i8) (if (sw.w.sparse_verify) .bm16_bn128 else policy.moeI8Schedule(rows, rb.experts, topk, rb.tile_major)) else null;
+    sw.w.moe_i8_schedule = if (use_i8) (if (sw.w.sparse_verify) .bm16_bn128 else policy.moeI8ScheduleFor(rows, rb.experts, topk, rb.tile_major, device.current().class)) else null;
     defer sw.deinit();
     var prep0: ?PrepAct = null;
     var prep1: ?PrepAct = null;
@@ -3222,7 +3228,7 @@ fn moePrefillSharedFusedFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: Plane
     const win = if (routed_i8) kernels.GEMM_I8_WINDOW_MAX_ROWS else kernels.gemmWindowRows();
     var sw = try sortAndWindows(s, rb, slots, n, win);
     sw.w.sparse_verify = routed_i8 and bn128.preferFor(rows, rb.experts, topk, if (rb.tile_major) .tile_major else .pack);
-    sw.w.moe_i8_schedule = if (routed_i8) (if (sw.w.sparse_verify) .bm16_bn128 else policy.moeI8Schedule(rows, rb.experts, topk, rb.tile_major)) else null;
+    sw.w.moe_i8_schedule = if (routed_i8) (if (sw.w.sparse_verify) .bm16_bn128 else policy.moeI8ScheduleFor(rows, rb.experts, topk, rb.tile_major, device.current().class)) else null;
     defer sw.deinit();
     const zeros = try zerosU32(s, rows);
     defer _ = mlx.mlx_array_free(zeros);

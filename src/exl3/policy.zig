@@ -33,27 +33,30 @@ pub const ROUTED_NAX_I8_MIN_ROWS: c_int = 5;
 /// (covers DSv4.1 `M=5..8, topk=8` and `M=7..8, topk=6`; small-E MoE also qualifies at `nslots >= 4 * experts`).
 pub const ROUTED_NAX_I8_MIN_SLOTS: c_int = 40;
 
-/// M5 Max silicon-proven routed MoE INT8 NAX kernel schedule selected by per-expert token count `M_expert`.
+/// Routed MoE INT8 NAX kernel schedule selected by per-expert token count `M_expert` and silicon class.
 pub const MoeI8Schedule = enum {
-    /// Register-direct `BM=16, BN=128` (`16x32x32`, 4 SGs, 0 B TG): `M_expert <= 16` & sparse verify.
+    /// Register-direct `BM=16, BN=128` (`16x32x32`, 4 SGs, 0 B TG): `M_expert <= 16` (non-Ultra) & sparse verify.
     bm16_bn128,
-    /// Register-direct `BM=32, BN=64` (`32x16x32`, 4 SGs, 0 B TG): `M_expert in [17..64]`.
+    /// Register-direct `BM=32, BN=64` (`32x16x32`, 4 SGs, 0 B TG): `M_expert in [17..24]` (non-Ultra).
     bm32_bn64,
-    /// Double-buffered `8-SG 64x64` (`16x32x32`, 8 SGs = 256t, 16 KB TG): `M_expert >= 65`.
+    /// 4-SG (`128`t) pair-major `BM=64, BN=64`: wide 80-core M5 Ultra (`Class.d`) prefill where 8-SG (`256`t)
+    /// and `BM=16 BN=128` regress prefill throughput by `-16.5%` on real DSv4.1 prompts.
+    bm64_bn64_4sg,
+    /// Double-buffered `8-SG 64x64` (`16x32x32`, 8 SGs = 256t, 16 KB TG): `M_expert > 24` on M5 Max (`Class.c`).
     bm64_bn64_8sg,
-    /// Fallback `BM=64, BN=32` (`16x32x32`, 4 SGs, 8 KB TG) when `out_dim` is not a multiple of 64.
+    /// Fallback `BM=64, BN=32` (`16x32x32`, 4 SGs, 8 KB TG) when `out_dim` is not a multiple of 64 (or `.pack` on `Class.d`).
     bm64_bn32,
 };
 
-/// Selects the routed MoE INT8 NAX schedule strictly monotonically from `(rows, experts, topk)`:
-/// - `rows <= 16` or `M_expert <= 16` (`rows * topk <= 16 * experts`) -> `.bm16_bn128`
-/// - `M_expert in (16..24]` (`rows > 16` and `rows * topk <= 24 * experts`) -> `.bm32_bn64`
-/// - `M_expert > 24` (`rows > 16` and `rows * topk > 24 * experts`) -> `.bm64_bn64_8sg`
-/// (In `(16..24]`, Poisson-routed expert counts stay `<= 32` for >95% of experts so register-direct
-/// `BM=32 BN=64` avoids 2-pass tails; above `24`, `8-SG 64x64` decodes weights once per 64-row window.)
-pub fn moeI8Schedule(rows: c_int, experts: u32, topk: c_int, _: bool) MoeI8Schedule {
+/// Selects the routed MoE INT8 NAX schedule strictly monotonically from `(rows, experts, topk)` for `class`:
+/// - `Class.d` (M5 Ultra, 80-core GPU): `rows <= 16 -> .bm16_bn128`; prefill `rows > 16 -> .bm64_bn64_4sg`
+///   (`.tile_major`) or `.bm64_bn32` (`.pack`), preserving M5 Ultra `5.36–5.62k tok/s` prefill.
+/// - Non-`Class.d` (e.g. M5 Max `Class.c`): 3-tier M-schedule (`<=16 -> .bm16_bn128`, `17..24 -> .bm32_bn64`,
+///   `>24 -> .bm64_bn64_8sg`).
+pub fn moeI8ScheduleFor(rows: c_int, experts: u32, topk: c_int, tile_major: bool, class: device.Class) MoeI8Schedule {
     if (rows <= 0 or experts == 0 or topk <= 0) return .bm64_bn32;
     if (rows <= @as(c_int, @intCast(DECODE_ROWS_MAX))) return .bm16_bn128;
+    if (class == .d) return if (tile_major) .bm64_bn64_4sg else .bm64_bn32;
     const nslots: i64 = @as(i64, rows) * @as(i64, topk);
     const exp: i64 = experts;
     if (nslots <= 16 * exp) return .bm16_bn128;
@@ -61,10 +64,19 @@ pub fn moeI8Schedule(rows: c_int, experts: u32, topk: c_int, _: bool) MoeI8Sched
     return .bm64_bn64_8sg;
 }
 
+/// Default non-Ultra (`Class.c` / M5 Max) 3-tier schedule helper.
+pub fn moeI8Schedule(rows: c_int, experts: u32, topk: c_int, tile_major: bool) MoeI8Schedule {
+    return moeI8ScheduleFor(rows, experts, topk, tile_major, .c);
+}
+
 /// Representative mid-tier `rows` width in `[17 .. max_rows - 1]` that exercises `.bm32_bn64`
-/// whenever `max_rows` crosses past `.bm32_bn64` into `.bm64_bn64_8sg` (so Cooler's pre-seal
-/// wide prefill warm-up compiles `moe_i8_bm32[_tm]` alongside `bn128` and `8-SG 64x64`).
-/// Returns `0` when `max_rows` does not enter `.bm64_bn64_8sg` or no `.bm32_bn64` width exists.
+/// whenever `max_rows` crosses past `.bm32_bn64` into `.bm64_bn64_8sg` on `class`.
+/// Returns `0` on `Class.d` (where prefill stays on `.bm64_bn64_4sg`) or when `max_rows` does not enter `.bm64_bn64_8sg`.
+pub fn moeI8Bm32WarmRowsFor(max_rows: usize, experts: u32, topk: c_int, class: device.Class) usize {
+    if (class == .d) return 0;
+    return moeI8Bm32WarmRows(max_rows, experts, topk);
+}
+
 pub fn moeI8Bm32WarmRows(max_rows: usize, experts: u32, topk: c_int) usize {
     if (max_rows <= 17 or experts == 0 or topk <= 0) return 0;
     const max_c: c_int = @intCast(@min(max_rows, std.math.maxInt(c_int)));
@@ -1784,6 +1796,15 @@ test "exl3 policy: moeI8Schedule 3-tier M crossovers (BM=16, BM=32, 8-SG 64x64) 
     const w_qwen = moeI8Bm32WarmRows(8192, 512, 10);
     try t.expect(w_qwen > 16 and w_qwen < 8192);
     try t.expectEqual(MoeI8Schedule.bm32_bn64, moeI8Schedule(@intCast(w_qwen), 512, 10, true));
+
+    // Class.d (M5 Ultra) keeps narrow decode on .bm16_bn128 and routes prefill (>16) to .bm64_bn64_4sg (.tile_major)
+    // or .bm64_bn32 (.pack), with zero bm32 warm rows.
+    try t.expectEqual(MoeI8Schedule.bm16_bn128, moeI8ScheduleFor(16, 384, 8, true, .d));
+    try t.expectEqual(MoeI8Schedule.bm64_bn64_4sg, moeI8ScheduleFor(128, 384, 8, true, .d));
+    try t.expectEqual(MoeI8Schedule.bm64_bn64_4sg, moeI8ScheduleFor(8192, 384, 8, true, .d));
+    try t.expectEqual(MoeI8Schedule.bm64_bn32, moeI8ScheduleFor(8192, 384, 8, false, .d));
+    try t.expectEqual(@as(usize, 0), moeI8Bm32WarmRowsFor(8192, 384, 8, .d));
+    try t.expectEqual(w_dsv6, moeI8Bm32WarmRowsFor(8192, 384, 6, .c));
 }
 
 test "exl3 policy: routedNaxI8PrefillOn engages BM=16 INT8 NAX at M_expert>=5 or rows=9..16 with zero M=1..4 or sparse M=5..8 regression" {

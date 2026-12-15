@@ -1260,7 +1260,9 @@ pub fn residentGemmSortedFor(
             const want_bm32 = tab.moe_i8_schedule == .bm32_bn64 or (tab.moe_i8_schedule == .bm16_bn128 and !allow_bn128);
             if (want_bm32 and allow_bm32 and bm32.serves(tiles, order))
                 return bm32.gemmSortedFor(s, x, scales, trellis, eids, win, tab, order, tiles, into, dec);
-            const want_bn64 = tab.moe_i8_schedule == .bm64_bn64_8sg or (want_bm32 and !allow_bm32);
+            if (tab.moe_i8_schedule == .bm64_bn64_4sg and bn64.serves4Sg(tiles, order))
+                return bn64.gemmSorted4Sg(s, x, scales, trellis, eids, win, tab, tiles, into, dec);
+            const want_bn64 = tab.moe_i8_schedule == .bm64_bn64_8sg or tab.moe_i8_schedule == .bm64_bn64_4sg or (want_bm32 and !allow_bm32);
             if (want_bn64 and bn64.serves(tiles, order))
                 return bn64.gemmSortedOrdered(s, x, scales, trellis, eids, win, tab, order, tiles, into, dec);
         }
@@ -1385,6 +1387,7 @@ fn gemmSortedI8Into(
         const served = switch (sched) {
             .bm16_bn128 => (allow_bn128 and bn128.serves(tiles, order)) or (allow_bm32 and bm32.serves(tiles, order)) or (!allow_bn128 and !allow_bm32 and bn64.serves(tiles, order)),
             .bm32_bn64 => (allow_bm32 and bm32.serves(tiles, order)) or (!allow_bm32 and bn64.serves(tiles, order)),
+            .bm64_bn64_4sg => bn64.serves4Sg(tiles, order) or bn64.serves(tiles, order),
             .bm64_bn64_8sg => bn64.serves(tiles, order),
             .bm64_bn32 => false,
         };
@@ -2983,7 +2986,7 @@ pub fn moePrefillWith(
         else if (@import("builtin").is_test and bm32.force == true)
             .bm32_bn64
         else
-            policy.moeI8Schedule(rows, @intCast(gt[0]), topk, false);
+            policy.moeI8ScheduleFor(rows, @intCast(gt[0]), topk, false, device.current().class);
         const d_inner = blk: {
             var down_x = mid: {
                 const inner = pair: {
