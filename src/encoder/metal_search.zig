@@ -2204,7 +2204,7 @@ pub fn finishBatch(
             uniq_n += 1;
         };
         if (uniq_n == count) {
-            try gpu_factor.factorBatch(allocator, s, @ptrCast(prepared.damped), prepared.means, in, .{}, &prepared.factor_stats, prepared.l);
+            try gpu_factor.factorBatch(allocator, @ptrCast(prepared.damped), prepared.means, in, .{}, &prepared.factor_stats, prepared.l);
         } else {
             const u_idx = try allocator.alloc(usize, uniq_n);
             defer allocator.free(u_idx);
@@ -2224,7 +2224,7 @@ pub fn finishBatch(
                     ui += 1;
                 }
             }
-            try gpu_factor.factorBatch(allocator, s, u_damped, u_means, in, .{}, &prepared.factor_stats, u_l);
+            try gpu_factor.factorBatch(allocator, u_damped, u_means, in, .{}, &prepared.factor_stats, u_l);
             for (u_idx, u_l) |b, lf| prepared.l[b] = lf;
         }
         for (prepared.damped) |*d| {

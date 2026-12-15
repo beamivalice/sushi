@@ -36,7 +36,6 @@ pub const factor: report.Bench = .{
 };
 
 const FactorRung = struct {
-    s: mlx.mlx_stream,
     n: usize,
     batch: usize,
     raw: []const f32,
@@ -51,7 +50,7 @@ fn factorSample(c: FactorRung, arm: usize) anyerror!f64 {
     const t0 = stages.nowNs();
     if (arm == 0) {
         var stats: gpu_factor.Stats = .{};
-        try gpu_factor.factorBatch(alloc, c.s, c.many, c.means, c.n, .{}, &stats, c.ls);
+        try gpu_factor.factorBatch(alloc, c.many, c.means, c.n, .{}, &stats, c.ls);
         const dt = stages.nowNs() - t0;
         for (c.ls) |l| alloc.free(l);
         return @as(f64, @floatFromInt(dt)) / @as(f64, @floatFromInt(c.batch));
@@ -63,7 +62,6 @@ fn factorSample(c: FactorRung, arm: usize) anyerror!f64 {
 }
 
 fn runFactor(run: *report.Run) anyerror!void {
-    const s = mlx.gpuStream();
     const alloc = std.heap.page_allocator;
     var prng = std.Random.DefaultPrng.init(77);
     for (SHAPES) |shape| {
@@ -78,7 +76,7 @@ fn runFactor(run: *report.Run) anyerror!void {
         const means = try run.a.alloc(f64, shape.batch);
         @memset(means, mean);
         const ls = try run.a.alloc([]f32, shape.batch);
-        const c: FactorRung = .{ .s = s, .n = shape.n, .batch = shape.batch, .raw = raw, .many = many, .means = means, .ls = ls };
+        const c: FactorRung = .{ .n = shape.n, .batch = shape.batch, .raw = raw, .many = many, .means = means, .ls = ls };
         try run.interleave(shape.key, c, factorSample);
     }
 }
