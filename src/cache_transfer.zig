@@ -188,6 +188,7 @@ pub const ParkedExportStore = struct {
     published: bool = false,
     entries: std.AutoHashMapUnmanaged([32]u8, Entry) = .empty,
     total_bytes: u64 = 0,
+    max_bytes: u64 = park_max_bytes,
 
     const Entry = struct { offset: u64, ids_len: usize, payload_len: usize, import_peak: u64, ablation_key: [32]u8 };
 
@@ -265,7 +266,7 @@ pub const ParkedExportStore = struct {
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
         const fd = self.fd orelse return error.IdentityPending;
-        if (self.total_bytes +| total > park_max_bytes) return error.NoHeadroom;
+        if (self.total_bytes +| total > self.max_bytes) return error.NoHeadroom;
         if (!ioAll(true, fd, id_bytes, self.total_bytes) or !ioAll(true, fd, snap.payload, self.total_bytes + id_bytes.len)) return error.Unavailable;
         try self.entries.put(self.allocator, session_tag, .{ .offset = self.total_bytes, .ids_len = snap.ids.len, .payload_len = snap.payload.len, .import_peak = snap.import_peak, .ablation_key = snap.identity.ablation_key });
         self.total_bytes += total;
@@ -274,7 +275,7 @@ pub const ParkedExportStore = struct {
     pub fn exportIdentity(self: *ParkedExportStore, io: std.Io) ?Identity {
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
-        return if (self.published and self.entries.count() > 0) self.identity else null;
+        return if (self.published) self.identity else null;
     }
 
     pub fn load(self: *ParkedExportStore, io: std.Io, a: Allocator, session_key: []const u8, budget: Budget) !Snapshot {
@@ -283,8 +284,7 @@ pub const ParkedExportStore = struct {
             defer self.mu.unlock(io);
             if (!self.published) return error.IdentityPending;
             const fd = self.fd orelse return error.IdentityPending;
-            const entry = self.entries.get(digest(session_key)) orelse
-                return if (self.entries.count() == 0) error.IdentityPending else error.NotFound;
+            const entry = self.entries.get(digest(session_key)) orelse return error.NotFound;
             const dup_fd = std.c.fcntl(fd, std.c.F.DUPFD_CLOEXEC, @as(c_int, 0));
             if (dup_fd < 0) return error.Unavailable;
             break :blk .{ .fd = dup_fd, .entry = entry, .base_id = self.identity.? };

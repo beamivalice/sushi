@@ -88,6 +88,14 @@ pub const Runtime = struct {
         }
     }
 
+    pub fn onModelReady(self: *Runtime, entry: *Loaded) void {
+        if (entry.config != null and entry.config.?.cache_identity != null) {
+            self.parked_exports.clear(self.scheduler.io);
+        } else {
+            self.parked_exports.clearIfModel(self.scheduler.io, entry.id);
+        }
+    }
+
     fn shutdown(ctx: *anyopaque) void {
         cast(ctx).teardown() catch cast(ctx).controller.quarantine(.teardown);
     }
@@ -569,7 +577,7 @@ test "evicted default model parks and keeps serving SSD exports across sidecar l
     sch.registry.markReadyLocked(model_b, 1);
     sch.registry.mutex.unlock(t.io);
     try t.expectEqualStrings("model-b", sch.registry.default_id);
-    rt.parked_exports.clearIfModel(t.io, model_b.id);
+    rt.onModelReady(model_b);
     try t.expectError(error.UnsupportedModel, identity(&rt));
     try t.expectEqualDeep(base_id, try exportIdentity(&rt));
     {
@@ -582,7 +590,18 @@ test "evicted default model parks and keeps serving SSD exports across sidecar l
         try t.expectEqualStrings("parked-kv", snap.payload);
     }
 
-    // Reloading A clears A's parked exports.
-    rt.parked_exports.clearIfModel(t.io, model_a.id);
+    // Loading an adaptive (identity-bearing) replacement model clears A's parked exports so nothing is stranded.
+    const id_b: transfer.Identity = .{ .pack_identity = @splat(0x44), .settings_key = @splat(0x55), .ablation_key = @splat(0x66) };
+    cfg_b.cache_identity = id_b;
+    rt.onModelReady(model_b);
+    try t.expectEqual(@as(?transfer.Identity, null), rt.parked_exports.exportIdentity(t.io));
+    try t.expectEqualDeep(id_b, try exportIdentity(&rt));
+
+    // Re-parking and reloading A clears A's parked exports via model_id match.
+    cfg_b.cache_identity = null;
+    try rt.parked_exports.beginPark(t.io, root, model_a.id, base_id);
+    try rt.parked_exports.put(t.io, tag, .{ .identity = base_id, .ids = @constCast(&ids_in), .payload = @constCast("parked-kv"), .import_peak = 4096 });
+    rt.parked_exports.publish(t.io);
+    rt.onModelReady(model_a);
     try t.expectError(error.UnsupportedModel, exportIdentity(&rt));
 }

@@ -1086,7 +1086,56 @@ test "ParkedExportStore serves HTTP export and RDMA offer while unloaded, fails 
     try t.expect((try it.next(t.io)) == null);
 
     store.clear(t.io);
+    try t.expect(!store.published);
     const cleared = try src_svc.handleHttpExport(a, export_req);
     defer cleared.deinit(a);
     try t.expectEqual(@as(u16, 409), cleared.status);
+
+    // Direct store invariants: empty publish, pre-publish load 409, cap enforcement, budget billing, clearIfModel.
+    const BudgetCounter = struct {
+        held: u64 = 0,
+        peak: u64 = 0,
+        fn acquire(ctx: *anyopaque, n: u64) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.held += n;
+            self.peak = @max(self.peak, self.held);
+        }
+        fn release(ctx: *anyopaque, n: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.held -= n;
+        }
+    };
+    var bc: BudgetCounter = .{};
+    const c_budget: transfer.Budget = .{ .ctx = &bc, .acquire = BudgetCounter.acquire, .relinquish = BudgetCounter.release };
+
+    store.max_bytes = 24;
+    try store.beginPark(t.io, root, "model-a", identity);
+    store.publish(t.io);
+    try t.expect(!store.published);
+    try t.expectEqual(@as(?transfer.Identity, null), store.exportIdentity(t.io));
+
+    const cap_ids = [_]u32{ 1, 2 };
+    const cap_payload = "0123456789abcdef"; // 8 + 16 = 24 bytes (fits cap)
+    try store.put(t.io, hash(session), .{ .identity = identity, .ids = @constCast(&cap_ids), .payload = @constCast(cap_payload), .import_peak = 4096 });
+    try t.expectError(error.NoHeadroom, store.put(t.io, hash("session-99"), .{ .identity = identity, .ids = @constCast(&cap_ids), .payload = @constCast("x"), .import_peak = 4096 }));
+    try t.expectError(error.IdentityPending, store.load(t.io, a, session, c_budget));
+    store.publish(t.io);
+    {
+        const loaded = try store.load(t.io, a, session, c_budget);
+        defer {
+            loaded.lease.release();
+            a.free(loaded.ids);
+            a.free(loaded.payload);
+        }
+        try t.expectEqual(@as(u64, 24), bc.held);
+        try t.expectEqualStrings(cap_payload, loaded.payload);
+    }
+    try t.expectEqual(@as(u64, 0), bc.held);
+    try t.expectEqual(@as(u64, 24), bc.peak);
+
+    store.clearIfModel(t.io, "model-other");
+    try t.expect(store.exportIdentity(t.io) != null);
+    store.clearIfModel(t.io, "model-a");
+    try t.expect(!store.published);
+    try t.expectEqual(@as(?transfer.Identity, null), store.exportIdentity(t.io));
 }
