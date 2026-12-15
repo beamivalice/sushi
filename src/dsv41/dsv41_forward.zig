@@ -2165,6 +2165,25 @@ pub fn cedFork(m: *const Model, p: *const Pass, want: Want) !?Pass {
     return .{ .st = p.st, .ids = p.ids[L - t ..], .p0 = p.p0 + L - t, .span = p.span, .rows = try gpa.alloc(u32, 0), .x = x, .cpre = pre, .sh = sh, .img = img };
 }
 
+/// Start one whole-chunk job in table order (L1, then L14) before embedding. Leave
+/// carried jobs and TP's microbatch-dependent row selection to prefetchEngram.
+fn prefetchStateEngram(m: *Model, st: *const State, ids: []const u32) !?*engram.Prefetch {
+    if (ids.len <= w_mod.NARROW_ROWS or plan_api.session.mode == .dry or
+        m.engram_ahead != null or m.engrams.len == 0 or tp.on()) return null;
+    const hs = &(m.hash orelse return null);
+    const rows = try m.gpa.alloc(u32, ids.len * hs.n_layers * hs.cols());
+    defer m.gpa.free(rows);
+    {
+        const comp = try m.gpa.alloc(u32, ids.len);
+        defer m.gpa.free(comp);
+        for (ids, comp) |id, *dst| dst.* = m.compressedId(id);
+        hs.rows(st.hist.items, comp, rows);
+    }
+    var tables: [cfg_mod.max_engram]*const engram.Table = undefined;
+    for (m.engrams, 0..) |*e, i| tables[i] = &e.table;
+    return try engram.Prefetch.startPriority(m.engram_pool, m.gpa, tables[0..m.engrams.len], &.{.{ .at = st.n, .len = ids.len, .ids = rows }}, hs.cols(), ids.len);
+}
+
 /// A prompt chunk whose CED decoder tail nothing reads: another chunk wider than the window follows it in the same
 /// prefill. The tail would only fill the decoder's and the DSpark stages' window rings (`window` rows), and the next
 /// chunk's tail overwrites those rows before any query reads one: its band starts at its own first row (`cedReplay`).
@@ -2179,7 +2198,14 @@ pub fn extendState(m: *Model, ids: []const u32, span: usize, vision: ?VisionRows
     if (st.verify != null or ids.len <= m.cfg.window) return error.Dsv41NoCedSplit;
     transient_peak.begin();
     defer transient_peak.end(.prefill_chunk, ids.len, null);
-    var pass = try dsv41_model.beginPassWith(m, st, ids, st.n, span, vision);
+    const early = prefetchStateEngram(m, st, ids) catch null;
+    var pass = dsv41_model.beginPassWith(m, st, ids, st.n, span, vision) catch |err| {
+        if (early) |pf| pf.finish();
+        return err;
+    };
+    // beginPassWith hashes the same committed history. Pass.deinit now owns
+    // cancellation, and prefetchEngram can still schedule the successor.
+    pass.engram_pf = early;
     defer pass.deinit(m.gpa);
     try dsv41_model.adoptInitialPassFixed(m, &pass);
     pass.ahead = ahead;
