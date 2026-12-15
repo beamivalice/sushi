@@ -1860,12 +1860,18 @@ pub const Search = struct {
 
         var owns_bufs = true;
         var owns_fail_meta = false;
-        var in_entry: metal_ctx.PoolEntry = undefined;
-        var q_entry: metal_ctx.PoolEntry = undefined;
-        var idx_entry: metal_ctx.PoolEntry = undefined;
-        var edges_entry: metal_ctx.PoolEntry = undefined;
-        var costs_entry: metal_ctx.PoolEntry = undefined;
-        var fail_meta_entry: metal_ctx.PoolEntry = undefined;
+        var in_entry: ?metal_ctx.PoolEntry = null;
+        errdefer if (in_entry) |e| ctx.releasePooled(e);
+        var q_entry: ?metal_ctx.PoolEntry = null;
+        errdefer if (q_entry) |e| ctx.releasePooled(e);
+        var idx_entry: ?metal_ctx.PoolEntry = null;
+        errdefer if (idx_entry) |e| ctx.releasePooled(e);
+        var edges_entry: ?metal_ctx.PoolEntry = null;
+        errdefer if (edges_entry) |e| ctx.releasePooled(e);
+        var costs_entry: ?metal_ctx.PoolEntry = null;
+        errdefer if (costs_entry) |e| ctx.releasePooled(e);
+        var fail_meta_entry: ?metal_ctx.PoolEntry = null;
+        errdefer if (fail_meta_entry) |e| ctx.releasePooled(e);
 
         if (ring_slot) |slot| {
             owns_bufs = false;
@@ -1907,24 +1913,18 @@ pub const Search = struct {
             fail_meta_buf = try slot.fail_meta.ensure(ctx, fail_meta_bytes);
         } else {
             in_entry = try ctx.acquirePooled(in_bytes);
-            errdefer ctx.releasePooled(in_entry);
             q_entry = try ctx.acquirePooled(q_bytes);
-            errdefer ctx.releasePooled(q_entry);
             idx_entry = try ctx.acquirePooled(idx_bytes);
-            errdefer ctx.releasePooled(idx_entry);
             edges_entry = try ctx.acquirePooled(back_bytes);
-            errdefer ctx.releasePooled(edges_entry);
             costs_entry = try ctx.acquirePooled(16);
-            errdefer ctx.releasePooled(costs_entry);
             fail_meta_entry = try ctx.acquirePooled(fail_meta_bytes);
-            errdefer ctx.releasePooled(fail_meta_entry);
             owns_fail_meta = true;
 
-            in_buf = in_entry.buf;
-            q_buf = q_entry.buf;
-            idx_buf = idx_entry.buf;
-            back_buf = edges_entry.buf;
-            fail_meta_buf = fail_meta_entry.buf;
+            in_buf = in_entry.?.buf;
+            q_buf = q_entry.?.buf;
+            idx_buf = idx_entry.?.buf;
+            back_buf = edges_entry.?.buf;
+            fail_meta_buf = fail_meta_entry.?.buf;
 
             const in_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, in_buf.bytes()[0..in_bytes]));
             if (!pre_permuted) {
@@ -1993,16 +1993,16 @@ pub const Search = struct {
             .n_tiles = n_tiles,
             .pair = false,
             .owns_bufs = owns_bufs,
-            .in_entry = in_entry,
-            .q_entry = q_entry,
-            .idx_entry = idx_entry,
-            .edges_entry = edges_entry,
-            .costs_entry = costs_entry,
+            .in_entry = in_entry orelse undefined,
+            .q_entry = q_entry orelse undefined,
+            .idx_entry = idx_entry orelse undefined,
+            .edges_entry = edges_entry orelse undefined,
+            .costs_entry = costs_entry orelse undefined,
             .q_ptr = q_f32.ptr,
             .idx_ptr = idx_u16.ptr,
             .committed = committed,
             .owns_fail_meta = owns_fail_meta,
-            .fail_meta_entry = fail_meta_entry,
+            .fail_meta_entry = fail_meta_entry orelse undefined,
             .fail_meta_buf = fail_meta_buf,
             .fail_meta_ptr = fail_meta_u32.ptr,
             .fb_pipe = fb_pipe,
@@ -2076,12 +2076,18 @@ pub const Search = struct {
 
         var owns_bufs = true;
         var owns_fail_meta = false;
-        var in_entry: metal_ctx.PoolEntry = undefined;
-        var q_entry: metal_ctx.PoolEntry = undefined;
-        var idx_entry: metal_ctx.PoolEntry = undefined;
-        var edges_entry: metal_ctx.PoolEntry = undefined;
-        var costs_entry: metal_ctx.PoolEntry = undefined;
-        var fail_meta_entry: metal_ctx.PoolEntry = undefined;
+        var in_entry: ?metal_ctx.PoolEntry = null;
+        errdefer if (in_entry) |e| ctx.releasePooled(e);
+        var q_entry: ?metal_ctx.PoolEntry = null;
+        errdefer if (q_entry) |e| ctx.releasePooled(e);
+        var idx_entry: ?metal_ctx.PoolEntry = null;
+        errdefer if (idx_entry) |e| ctx.releasePooled(e);
+        var edges_entry: ?metal_ctx.PoolEntry = null;
+        errdefer if (edges_entry) |e| ctx.releasePooled(e);
+        var costs_entry: ?metal_ctx.PoolEntry = null;
+        errdefer if (costs_entry) |e| ctx.releasePooled(e);
+        var fail_meta_entry: ?metal_ctx.PoolEntry = null;
+        errdefer if (fail_meta_entry) |e| ctx.releasePooled(e);
 
         if (ring_slot) |slot| {
             owns_bufs = false;
@@ -2124,25 +2130,19 @@ pub const Search = struct {
             fail_meta_buf = try slot.fail_meta.ensure(ctx, fail_meta_bytes);
         } else {
             in_entry = try ctx.acquirePooled(in_bytes);
-            errdefer ctx.releasePooled(in_entry);
             q_entry = try ctx.acquirePooled(q_bytes);
-            errdefer ctx.releasePooled(q_entry);
             idx_entry = try ctx.acquirePooled(idx_bytes);
-            errdefer ctx.releasePooled(idx_entry);
             edges_entry = try ctx.acquirePooled(edges_bytes);
-            errdefer ctx.releasePooled(edges_entry);
             costs_entry = try ctx.acquirePooled(costs_bytes);
-            errdefer ctx.releasePooled(costs_entry);
             fail_meta_entry = try ctx.acquirePooled(fail_meta_bytes);
-            errdefer ctx.releasePooled(fail_meta_entry);
             owns_fail_meta = true;
 
-            in_buf = in_entry.buf;
-            q_buf = q_entry.buf;
-            idx_buf = idx_entry.buf;
-            edges_buf = edges_entry.buf;
-            costs_buf = costs_entry.buf;
-            fail_meta_buf = fail_meta_entry.buf;
+            in_buf = in_entry.?.buf;
+            q_buf = q_entry.?.buf;
+            idx_buf = idx_entry.?.buf;
+            edges_buf = edges_entry.?.buf;
+            costs_buf = costs_entry.?.buf;
+            fail_meta_buf = fail_meta_entry.?.buf;
 
             const in_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, in_buf.bytes()[0..in_bytes]));
             if (!pre_permuted) {
@@ -2211,16 +2211,16 @@ pub const Search = struct {
             .n_tiles = n_tiles,
             .pair = false,
             .owns_bufs = owns_bufs,
-            .in_entry = in_entry,
-            .q_entry = q_entry,
-            .idx_entry = idx_entry,
-            .edges_entry = edges_entry,
-            .costs_entry = costs_entry,
+            .in_entry = in_entry orelse undefined,
+            .q_entry = q_entry orelse undefined,
+            .idx_entry = idx_entry orelse undefined,
+            .edges_entry = edges_entry orelse undefined,
+            .costs_entry = costs_entry orelse undefined,
             .q_ptr = q_f32.ptr,
             .idx_ptr = idx_u16.ptr,
             .committed = committed,
             .owns_fail_meta = owns_fail_meta,
-            .fail_meta_entry = fail_meta_entry,
+            .fail_meta_entry = fail_meta_entry orelse undefined,
             .fail_meta_buf = fail_meta_buf,
             .fail_meta_ptr = fail_meta_u32.ptr,
             .fb_pipe = fb_pipe,
@@ -2947,26 +2947,26 @@ pub fn globalScaleBatch(
                     else => return error.CodebookUnsupported,
                 };
                 const mctx = try metal_ctx.default();
-                const use_pull = spec1UsePull(r, d);
+                var use_pull = spec1UsePull(r, d);
                 var plan = spec1_kernel.planFor(r, d.window, device_threads);
-                if (!use_pull and !spec1_kernel.isValidPlan(r, d.window, plan)) return error.GeometryUnsupported;
-                var pipe = if (use_pull)
-                    try getSpec1PullScaleKernel(a, mctx, r, d.window)
-                else
-                    try getSpec1ScaleKernel(a, mctx, r, d.window, hm, plan);
-                const tg_threads: u32 = if (use_pull) blk: {
-                    const pt = spec1_kernel.pullThreads(r, d.window);
-                    if (pt > pipe.max_threads) return error.GeometryUnsupported;
-                    break :blk pt;
-                } else blk: {
+                var pipe: metal.Pipeline = undefined;
+                if (use_pull) {
+                    pipe = try getSpec1PullScaleKernel(a, mctx, r, d.window);
+                    if (spec1_kernel.pullThreads(r, d.window) > pipe.max_threads) {
+                        use_pull = false;
+                    }
+                }
+                if (!use_pull) {
+                    if (!spec1_kernel.isValidPlan(r, d.window, plan)) return error.GeometryUnsupported;
+                    pipe = try getSpec1ScaleKernel(a, mctx, r, d.window, hm, plan);
                     if (plan.threads > pipe.max_threads) {
                         const pmax: u32 = @intCast(@min(pipe.max_threads, device_threads));
                         plan = spec1_kernel.planFor(r, d.window, pmax);
                         if (!spec1_kernel.isValidPlan(r, d.window, plan)) return error.GeometryUnsupported;
                         pipe = try getSpec1ScaleKernel(a, mctx, r, d.window, hm, plan);
                     }
-                    break :blk plan.threads;
-                };
+                }
+                const tg_threads: u32 = if (use_pull) spec1_kernel.pullThreads(r, d.window) else plan.threads;
                 const dummy = try dummyBuf(mctx);
                 const n_tiles: usize = n_probes * n_samp;
                 const group: usize = if (use_pull) spec1_kernel.pullTilesPerTg(r, d.window) else plan.tiles;
