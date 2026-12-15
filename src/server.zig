@@ -240,6 +240,7 @@ pub fn serve(
         adaptive_cfg.active_profiles.store(null, .release);
         if (adaptive_started) {
             adaptive.current = null;
+            adaptive_rt.parked_exports.deinit(io);
             adaptive_rt.manager.deinit(io);
         }
         adaptive_rt.config.deinit();
@@ -931,6 +932,7 @@ fn handleTransfer(a: std.mem.Allocator, stream: *http_conn.Conn, head: http_conn
             .length => |n| n,
             .chunked => return http_conn.sendResponse(stream, "411 Length Required", "application/json", "{}"),
         };
+        svc.ready() catch |err| return sendTransfer(a, stream, try transfer.failure(a, err));
         svc.admit(@max(req.import_peak orelse 0, limit)) catch |err| return sendTransfer(a, stream, try transfer.failure(a, err));
         lease = svc.reserve(@max(head.total_read, head.header_end +| limit)) catch |err| return sendTransfer(a, stream, try transfer.failure(a, err));
         req.reserved_bytes = lease.bytes;

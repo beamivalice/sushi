@@ -979,3 +979,143 @@ test "cache_rdma quiesce waits for active handlePull after reserve drops receivi
         try releaseOffer(&sender, &source, parsed.value);
     }
 }
+
+test "ParkedExportStore serves HTTP export and RDMA offer while model is unloaded, keeping import/accept 409" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(t.io, &path_buf)];
+    const park_dir = try std.fmt.allocPrint(a, "{s}/parked", .{root});
+    defer a.free(park_dir);
+
+    const base_id = identity;
+    var sess_id = base_id;
+    sess_id.ablation_key = @splat(0x42);
+
+    var store = transfer.ParkedExportStore.init(a);
+    defer store.deinit(t.io);
+    try store.beginPark(t.io, park_dir, base_id);
+
+    var sess_tag: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(session, &sess_tag, .{});
+    try store.put(t.io, sess_tag, .{
+        .identity = sess_id,
+        .ids = @constCast(&ids),
+        .payload = @constCast(payload),
+        .import_peak = 4096,
+    });
+
+    const UnloadedPeer = struct {
+        store: *transfer.ParkedExportStore,
+
+        fn strictIdentity(_: *anyopaque) anyerror!transfer.Identity {
+            return error.IdentityPending;
+        }
+        fn exportIdentity(ctx: *anyopaque) anyerror!transfer.Identity {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.store.exportIdentity(t.io) orelse error.IdentityPending;
+        }
+        fn strictHeadroom(_: *anyopaque, _: u64) anyerror!void {
+            return error.IdentityPending;
+        }
+        fn exportFn(ctx: *anyopaque, alloc: std.mem.Allocator, session_key: []const u8, _: ?u64) anyerror!transfer.Snapshot {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.store.load(t.io, alloc, session_key, null);
+        }
+        fn importFn(_: *anyopaque, _: []const u8, _: transfer.Decoded, _: ?u64) anyerror!void {
+            return error.IdentityPending;
+        }
+        fn service(self: *@This()) transfer.Service {
+            return .{
+                .ctx = self,
+                .version = "sushi-test",
+                .session_variants = true,
+                .key = .{ .sha256 = hash("transfer-test-key") },
+                .identity = strictIdentity,
+                .export_identity = exportIdentity,
+                .headroom = strictHeadroom,
+                .export_session = exportFn,
+                .import_session = importFn,
+            };
+        }
+    };
+
+    var unloaded: UnloadedPeer = .{ .store = &store };
+    const src_svc = unloaded.service();
+
+    // 1. HTTP export succeeds from SSD while strict identity reports IdentityPending.
+    const exp = try src_svc.handleHttpExport(a, .{
+        .authorization = bearer,
+        .body = "{\"session_key\":\"session-42\",\"deadline_ms\":5000}",
+    });
+    defer exp.deinit(a);
+    try t.expectEqual(@as(u16, 200), exp.status);
+    try t.expectEqual(@as(usize, ids.len), exp.token_count);
+    const decoded = try transfer.decode(exp.body, sess_id);
+    try t.expectEqualSlices(u8, token_bytes, decoded.token_bytes);
+    try t.expectEqualSlices(u8, payload, decoded.payload);
+
+    // 2. Missing session key returns 404 cache_miss (not 409 identity_pending).
+    const miss = try src_svc.handleHttpExport(a, .{
+        .authorization = bearer,
+        .body = "{\"session_key\":\"does-not-exist\",\"deadline_ms\":5000}",
+    });
+    defer miss.deinit(a);
+    try t.expectEqual(@as(u16, 404), miss.status);
+
+    // 3. HTTP import into the unloaded peer MUST still return 409 identity_pending.
+    const imp = try src_svc.handleHttpImport(a, .{
+        .authorization = bearer,
+        .session_key = session,
+        .deadline_ms = 5000,
+        .body = exp.body,
+    });
+    defer imp.deinit(a);
+    try t.expectEqual(@as(u16, 409), imp.status);
+    try t.expect(std.mem.indexOf(u8, imp.body, "identity_pending") != null);
+
+    // 4. Full RDMA offer -> connect -> pull -> import from the unloaded sender onto a loaded receiver succeeds,
+    //    while receiver-side RDMA accept onto the unloaded peer still returns 409 identity_pending.
+    var fabric = rdma.LoopbackFabric.init(a);
+    defer fabric.deinit();
+    var sender = rdma.Manager.init(a, fabric.transport());
+    defer sender.deinit(t.io);
+    var receiver = rdma.Manager.init(a, fabric.transport());
+    defer receiver.deinit(t.io);
+    var dst_cache: Cache = .{ .current = sess_id };
+    var dst_svc = dst_cache.service();
+    dst_svc.session_variants = true;
+
+    const offer_reply = try api(&sender, &src_svc, "POST", "/v1/cache/rdma/offer", offer_request);
+    defer offer_reply.deinit(a);
+    try t.expectEqual(@as(u16, 200), offer_reply.status);
+    const parsed_offer = try readReply(Offer, offer_reply);
+    defer parsed_offer.deinit();
+    try t.expectEqual(@as(usize, ids.len), parsed_offer.value.token_count);
+    try connectOffer(&sender, &src_svc, &receiver, &dst_svc, parsed_offer.value);
+    const pull_reply = try pullOffer(&receiver, &dst_svc, parsed_offer.value);
+    defer pull_reply.deinit(a);
+    try t.expectEqual(@as(u16, 200), pull_reply.status);
+    try t.expectEqual(@as(usize, 1), dst_cache.imported);
+    try releaseOffer(&sender, &src_svc, parsed_offer.value);
+
+    const accept_reply = try api(&sender, &src_svc, "POST", "/v1/cache/rdma/accept", .{
+        .peer_id = "source",
+        .rdma_dev = "rdma_en3",
+        .peer_gid = "fe80:0000:0000:0000:0000:0000:0000:0001",
+        .peer_qpn = @as(u32, 1),
+        .peer_psn = @as(u32, 7),
+    });
+    defer accept_reply.deinit(a);
+    try t.expectEqual(@as(u16, 409), accept_reply.status);
+
+    // 5. After clear() (simulating model reload), export reverts to 409 identity_pending.
+    store.clear(t.io);
+    const cleared = try src_svc.handleHttpExport(a, .{
+        .authorization = bearer,
+        .body = "{\"session_key\":\"session-42\",\"deadline_ms\":5000}",
+    });
+    defer cleared.deinit(a);
+    try t.expectEqual(@as(u16, 409), cleared.status);
+}

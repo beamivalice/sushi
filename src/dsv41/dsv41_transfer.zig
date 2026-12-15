@@ -30,31 +30,80 @@ fn installPeak(lm: *Loaded, m: *model.Model, n: usize) !u64 {
     return terms.fixed +| terms.points +| m.cfg.stateReservedBytes(true, n) +| n *| 16;
 }
 
+fn isZeroTag(session_tag: [32]u8) bool {
+    return std.mem.allEqual(u8, &session_tag, 0);
+}
+
+fn captureSeat(
+    lm: *Loaded,
+    m: *model.Model,
+    base_id: transfer.Identity,
+    live: anytype,
+    st: *const store.State,
+    a: Allocator,
+    budget: transfer.Budget,
+) !transfer.Snapshot {
+    if (st.id != live.state_id or st.n == 0 or live.tokens.len != st.n) return error.NotFound;
+    if (live.media_start != null or live.vision_key != 0 or st.extra_rings.len != 0) return error.UnsupportedModel;
+    const peak = m.cfg.stateFixedBytes(m.dspark != null) +| m.cfg.stateReservedBytes(true, st.n) +| live.tokens.len * 4;
+    const lease = try budget.reserve(peak *| 3 +| meta.size);
+    errdefer lease.release();
+    const was = model.ownBegin(m);
+    defer model.ownEnd(m, was);
+    const raw = try snapshot.packState(a, m, st, true);
+    defer a.free(raw);
+    const payload = try meta.encode(a, raw, live.has_tools, live.ablation);
+    errdefer a.free(payload);
+    var id = base_id;
+    id.ablation_key = ablation.ablationCacheKey(live.ablation);
+    const install_peak = try installPeak(lm, m, st.n);
+    return .{
+        .identity = id,
+        .payload = payload,
+        .ids = try a.dupe(u32, live.tokens),
+        .lease = lease,
+        .import_peak = install_peak +| payload.len +| live.tokens.len * 4 +| 256,
+    };
+}
+
 pub fn capture(lm: *Loaded, a: Allocator, session: []const u8, budget: transfer.Budget) !transfer.Snapshot {
     const m = ds.modelOf(handle.trunk(lm.handle.?)) orelse return error.UnsupportedModel;
-    var id = lm.config.?.cache_identity orelse return error.UnsupportedModel;
+    const id = lm.config.?.cache_identity orelse return error.UnsupportedModel;
     const hc = if (lm.prefix_cache) |*cache| cache else return error.NotFound;
     const session_tag = tag(session);
     for (prefix.records(hc), 0..) |*live, i| {
         if (!live.ready or !std.mem.eql(u8, &session_tag, &live.session_tag)) continue;
         const at = parked(m, i) orelse continue;
         const st = if (at.*) |*state| state else continue;
-        if (st.id != live.state_id or st.n == 0 or live.tokens.len != st.n) continue;
-        if (live.media_start != null or live.vision_key != 0 or st.extra_rings.len != 0) return error.UnsupportedModel;
-        const peak = m.cfg.stateFixedBytes(m.dspark != null) +| m.cfg.stateReservedBytes(true, st.n) +| live.tokens.len * 4;
-        const lease = try budget.reserve(peak *| 3 +| meta.size);
-        errdefer lease.release();
-        const was = model.ownBegin(m);
-        defer model.ownEnd(m, was);
-        const raw = try snapshot.packState(a, m, st, true);
-        defer a.free(raw);
-        const payload = try meta.encode(a, raw, live.has_tools, live.ablation);
-        errdefer a.free(payload);
-        id.ablation_key = ablation.ablationCacheKey(live.ablation);
-        const install_peak = try installPeak(lm, m, st.n);
-        return .{ .identity = id, .payload = payload, .ids = try a.dupe(u32, live.tokens), .lease = lease, .import_peak = install_peak +| payload.len +| live.tokens.len * 4 +| 256 };
+        return captureSeat(lm, m, id, live, st, a, budget) catch |err| switch (err) {
+            error.NotFound => continue,
+            else => return err,
+        };
     }
     return error.NotFound;
+}
+
+pub fn captureAllParked(lm: *Loaded, a: Allocator, budget: transfer.Budget) ![]transfer.ParkedCapture {
+    const m = ds.modelOf(handle.trunk(lm.handle.?)) orelse return a.alloc(transfer.ParkedCapture, 0);
+    const id = lm.config.?.cache_identity orelse return a.alloc(transfer.ParkedCapture, 0);
+    const hc = if (lm.prefix_cache) |*cache| cache else return a.alloc(transfer.ParkedCapture, 0);
+    var out: std.ArrayList(transfer.ParkedCapture) = .empty;
+    errdefer {
+        for (out.items) |item| {
+            item.snapshot.lease.release();
+            a.free(item.snapshot.ids);
+            a.free(item.snapshot.payload);
+        }
+        out.deinit(a);
+    }
+    for (prefix.records(hc), 0..) |*live, i| {
+        if (!live.ready or isZeroTag(live.session_tag)) continue;
+        const at = parked(m, i) orelse continue;
+        const st = if (at.*) |*state| state else continue;
+        const snap = captureSeat(lm, m, id, live, st, a, budget) catch continue;
+        try out.append(a, .{ .session_tag = live.session_tag, .snapshot = snap });
+    }
+    return out.toOwnedSlice(a);
 }
 
 pub fn attach(lm: *Loaded, session: []const u8, view: transfer.Decoded, budget: transfer.Budget, reg: ?*const ablation.Registry) !void {

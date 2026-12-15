@@ -791,6 +791,7 @@ pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTrait
     .adaptive_follow = adaptive.follow,
     .adaptive_stamp_identity = adaptive.stampIdentity,
     .adaptive_capture = adaptive.snapshots.capture,
+    .adaptive_capture_all = adaptive.snapshots.captureAllParked,
     .adaptive_attach = adaptive.snapshots.attach,
     .reconfig_seats = reconfigSeats,
     .reconfig_loop_params = reconfigLoopParams,

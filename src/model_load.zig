@@ -1088,6 +1088,9 @@ fn applySyncedPrefillChunk(load_cfg: *ModelConfig, xfm_cfg: *ModelConfig, synced
 fn retire(entry: *LoadedModel, why: []const u8) void {
     const on_mlx = !arch_handle.onEngine(entry.handle, entry.config);
     scheduler_mod.flushLiveState(entry, why);
+    if (std.mem.eql(u8, why, "unload") or std.mem.eql(u8, why, "evict")) {
+        if (@import("adaptive_serving.zig").current) |rt| rt.parkExportsForUnload(entry);
+    }
     entry.unloadResident();
     if (entry.config) |c| arch_serve.unloadModel(c);
     if (on_mlx) _ = mlx.mlx_clear_cache();
@@ -1154,6 +1157,9 @@ pub fn runLoadRequest(sch: *Scheduler, req: *LoadRequest) bool {
         req.entry.id,
         @as(f64, @floatFromInt(req.entry.bytes_resident)) / 1_073_741_824.0,
     });
+    if (std.mem.eql(u8, req.entry.id, sch.registry.default_id)) {
+        if (@import("adaptive_serving.zig").current) |rt| rt.clearParkedExports();
+    }
     _ = mlx.applyWiredPolicy();
     finishLoadRequest(sch, req, .ok);
     return true;

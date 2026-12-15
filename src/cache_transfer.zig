@@ -174,6 +174,209 @@ pub const Snapshot = struct {
     lease: Lease = .{},
 };
 
+pub const ParkedCapture = struct {
+    session_tag: [32]u8,
+    snapshot: Snapshot,
+};
+
+const park_magic = "SUSHIPARK01";
+const park_header_len = park_magic.len + 32 + 32 + 32 + 8 + 4;
+const default_park_max_bytes: u64 = 4 * 1024 * 1024 * 1024;
+
+/// SSD-backed export archive populated when the default model unloads so in-flight
+/// or post-unload `/v1/cache/export` and `/v1/cache/rdma/offer` requests can still
+/// transfer parked sessions instead of failing with `409 identity_pending`.
+pub const ParkedExportStore = struct {
+    mu: std.Io.Mutex = .init,
+    allocator: Allocator,
+    identity: ?Identity = null,
+    dir_path: ?[]u8 = null,
+    entries: std.AutoHashMapUnmanaged([32]u8, Entry) = .empty,
+    total_bytes: u64 = 0,
+    max_bytes: u64 = default_park_max_bytes,
+
+    pub const Entry = struct {
+        import_peak: u64,
+        byte_len: u64,
+        token_count: usize,
+    };
+
+    pub fn init(allocator: Allocator) ParkedExportStore {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *ParkedExportStore, io: std.Io) void {
+        self.clear(io);
+        self.entries.deinit(self.allocator);
+    }
+
+    pub fn clear(self: *ParkedExportStore, io: std.Io) void {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        self.clearLocked(io);
+    }
+
+    fn clearLocked(self: *ParkedExportStore, io: std.Io) void {
+        if (self.dir_path) |dir| {
+            deleteTreeAbs(io, dir);
+            self.allocator.free(dir);
+            self.dir_path = null;
+        }
+        self.entries.clearRetainingCapacity();
+        self.identity = null;
+        self.total_bytes = 0;
+    }
+
+    pub fn beginPark(self: *ParkedExportStore, io: std.Io, dir_path: []const u8, id: Identity) !void {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        self.clearLocked(io);
+        deleteTreeAbs(io, dir_path);
+        try std.Io.Dir.createDirAbsolute(io, dir_path, .default_dir);
+        if (std.fmt.allocPrintSentinel(self.allocator, "{s}", .{dir_path}, 0)) |zpath| {
+            defer self.allocator.free(zpath);
+            _ = std.c.chmod(zpath, 0o700);
+        } else |_| {}
+        errdefer deleteTreeAbs(io, dir_path);
+        self.dir_path = try self.allocator.dupe(u8, dir_path);
+        self.identity = id;
+    }
+
+    pub fn put(self: *ParkedExportStore, io: std.Io, session_tag: [32]u8, snap: Snapshot) !void {
+        if (snap.ids.len > std.math.maxInt(u32)) return error.TooLarge;
+        const ids_bytes = try std.math.mul(usize, snap.ids.len, 4);
+        const total = try std.math.add(usize, try std.math.add(usize, park_header_len, ids_bytes), snap.payload.len);
+
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        const dir_path = self.dir_path orelse return error.IdentityPending;
+        if (self.total_bytes +| total > self.max_bytes) return error.NoHeadroom;
+
+        var buf = try self.allocator.alloc(u8, total);
+        defer self.allocator.free(buf);
+        var pos: usize = 0;
+        @memcpy(buf[pos..][0..park_magic.len], park_magic);
+        pos += park_magic.len;
+        @memcpy(buf[pos..][0..32], &snap.identity.pack_identity);
+        pos += 32;
+        @memcpy(buf[pos..][0..32], &snap.identity.settings_key);
+        pos += 32;
+        @memcpy(buf[pos..][0..32], &snap.identity.ablation_key);
+        pos += 32;
+        std.mem.writeInt(u64, buf[pos..][0..8], snap.import_peak, .little);
+        pos += 8;
+        std.mem.writeInt(u32, buf[pos..][0..4], @intCast(snap.ids.len), .little);
+        pos += 4;
+        for (snap.ids) |tok| {
+            std.mem.writeInt(u32, buf[pos..][0..4], tok, .little);
+            pos += 4;
+        }
+        @memcpy(buf[pos..][0..snap.payload.len], snap.payload);
+
+        const hex = std.fmt.bytesToHex(session_tag, .lower);
+        const file_name = try std.fmt.allocPrint(self.allocator, "{s}.sushipark", .{&hex});
+        defer self.allocator.free(file_name);
+
+        var dir = try std.Io.Dir.openDirAbsolute(io, dir_path, .{});
+        defer dir.close(io);
+        try dir.writeFile(io, .{ .sub_path = file_name, .data = buf });
+        if (std.fmt.allocPrintSentinel(self.allocator, "{s}/{s}", .{ dir_path, file_name }, 0)) |zpath| {
+            defer self.allocator.free(zpath);
+            _ = std.c.chmod(zpath, 0o600);
+        } else |_| {}
+
+        const prev_len = if (self.entries.get(session_tag)) |e| e.byte_len else 0;
+        try self.entries.put(self.allocator, session_tag, .{
+            .import_peak = snap.import_peak,
+            .byte_len = total,
+            .token_count = snap.ids.len,
+        });
+        self.total_bytes = self.total_bytes -| prev_len +| total;
+    }
+
+    pub fn exportIdentity(self: *ParkedExportStore, io: std.Io) ?Identity {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        if (self.entries.count() == 0) return null;
+        return self.identity;
+    }
+
+    pub fn count(self: *ParkedExportStore, io: std.Io) usize {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        return self.entries.count();
+    }
+
+    pub fn load(self: *ParkedExportStore, io: std.Io, a: Allocator, session_key: []const u8, budget: ?Budget) !Snapshot {
+        const session_tag = digest(session_key);
+        const opened = blk: {
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
+            const dir_path = self.dir_path orelse return error.IdentityPending;
+            if (self.identity == null or self.entries.count() == 0) return error.IdentityPending;
+            const entry = self.entries.get(session_tag) orelse return error.NotFound;
+
+            const hex = std.fmt.bytesToHex(session_tag, .lower);
+            const abs_path = try std.fmt.allocPrint(a, "{s}/{s}.sushipark", .{ dir_path, &hex });
+            defer a.free(abs_path);
+            const f = std.Io.Dir.openFileAbsolute(io, abs_path, .{}) catch return error.NotFound;
+            break :blk .{ .file = f, .byte_len = entry.byte_len };
+        };
+        defer opened.file.close(io);
+
+        // Reserve budget and read after releasing `self.mu` so budget callbacks that inspect
+        // `count()` cannot self-deadlock and concurrent transfers read from SSD in parallel.
+        const lease = if (budget) |b| try b.reserve(opened.byte_len) else Lease{};
+        errdefer lease.release();
+
+        var rb: [8192]u8 = undefined;
+        var rs = opened.file.reader(io, &rb);
+        const limit = std.math.cast(usize, opened.byte_len) orelse return error.TooLarge;
+        const raw = rs.interface.allocRemaining(a, .limited(limit +| 1)) catch return error.InvalidEnvelope;
+        defer a.free(raw);
+        if (raw.len < park_header_len or !std.mem.startsWith(u8, raw, park_magic)) return error.InvalidEnvelope;
+
+        var pos: usize = park_magic.len;
+        const id: Identity = .{
+            .pack_identity = raw[pos..][0..32].*,
+            .settings_key = raw[pos + 32 ..][0..32].*,
+            .ablation_key = raw[pos + 64 ..][0..32].*,
+        };
+        pos += 96;
+        const import_peak = std.mem.readInt(u64, raw[pos..][0..8], .little);
+        pos += 8;
+        const ids_len = std.mem.readInt(u32, raw[pos..][0..4], .little);
+        pos += 4;
+        const ids_bytes = try std.math.mul(usize, ids_len, 4);
+        if (pos + ids_bytes > raw.len) return error.InvalidEnvelope;
+
+        const ids = try a.alloc(u32, ids_len);
+        errdefer a.free(ids);
+        for (ids, 0..) |*tok, i| {
+            tok.* = std.mem.readInt(u32, raw[pos + i * 4 ..][0..4], .little);
+        }
+        pos += ids_bytes;
+        const payload = try a.dupe(u8, raw[pos..]);
+        errdefer a.free(payload);
+
+        return .{
+            .identity = id,
+            .ids = ids,
+            .payload = payload,
+            .import_peak = import_peak,
+            .lease = lease,
+        };
+    }
+
+    fn deleteTreeAbs(io: std.Io, dir_abs: []const u8) void {
+        const parent = std.fs.path.dirname(dir_abs) orelse return;
+        const name = std.fs.path.basename(dir_abs);
+        var pd = std.Io.Dir.openDirAbsolute(io, parent, .{ .iterate = true }) catch return;
+        defer pd.close(io);
+        pd.deleteTree(io, name) catch {};
+    }
+};
+
 /// In production these hooks charge the shared byte ledger before allocation.
 pub const Budget = struct {
     ctx: *anyopaque,
@@ -218,7 +421,11 @@ pub const Service = struct {
     session_variants: bool = false,
     key: ?TransferKey,
     budget: ?Budget = null,
+    /// Optional export-specific budget used when serving SSD-parked exports after model unload.
+    export_budget: ?Budget = null,
     identity: *const fn (*anyopaque) anyerror!Identity,
+    /// Optional export-specific identity hook; falls back to `identity` when null.
+    export_identity: ?*const fn (*anyopaque) anyerror!Identity = null,
     headroom: *const fn (*anyopaque, u64) anyerror!void,
     export_session: *const fn (*anyopaque, Allocator, []const u8, ?u64) anyerror!Snapshot,
     /// On the inference thread, recheck identity, reserve actual peak bytes and
@@ -243,12 +450,21 @@ pub const Service = struct {
         _ = try self.identity(self.ctx);
     }
 
+    pub fn readyForExport(self: *const Service) !void {
+        const id_fn = self.export_identity orelse self.identity;
+        _ = try id_fn(self.ctx);
+    }
+
     pub fn admit(self: *const Service, peak: u64) !void {
         try self.headroom(self.ctx, peak);
     }
 
     pub fn reserve(self: *const Service, bytes: u64) !Lease {
         return if (self.budget) |b| try b.reserve(bytes) else .{};
+    }
+
+    pub fn reserveForExport(self: *const Service, bytes: u64) !Lease {
+        return if (self.export_budget orelse self.budget) |b| try b.reserve(bytes) else .{};
     }
 
     pub fn renderPropsFragment(self: *const Service, a: Allocator, rdma: bool) ![]u8 {
@@ -274,8 +490,16 @@ pub const Service = struct {
         return self.identity(self.ctx);
     }
 
+    fn exportPreflight(self: *const Service, req: Request) !Identity {
+        if (self.key == null) return error.TransferDisabled;
+        if (!self.authorized(req)) return error.Unauthorized;
+        if (!std.mem.eql(u8, req.method, "POST")) return error.MethodNotAllowed;
+        const id_fn = self.export_identity orelse self.identity;
+        return id_fn(self.ctx);
+    }
+
     pub fn handleHttpExport(self: *const Service, a: Allocator, req: Request) !Response {
-        var id = self.preflight(req) catch |err| return failure(a, err);
+        var id = self.exportPreflight(req) catch |err| return failure(a, err);
         const Args = struct { session_key: []const u8, deadline_ms: ?u64 = null };
         const parsed = std.json.parseFromSlice(Args, a, req.body, .{ .ignore_unknown_fields = true }) catch |err|
             return failure(a, if (err == error.OutOfMemory) err else error.BadRequest);
@@ -289,7 +513,7 @@ pub const Service = struct {
         if (self.session_variants) id.ablation_key = snap.identity.ablation_key;
         if (!std.meta.eql(id, snap.identity)) return failure(a, error.IdentityMismatch);
         const size = envelopeSize(snap.ids.len, snap.payload.len) catch |err| return failure(a, err);
-        const lease = self.reserve(size) catch |err| return failure(a, err);
+        const lease = self.reserveForExport(size) catch |err| return failure(a, err);
         const body = encode(a, id, snap.ids, snap.payload) catch |err| {
             lease.release();
             return failure(a, err);
