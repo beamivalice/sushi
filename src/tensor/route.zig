@@ -448,7 +448,15 @@ pub fn lendsOnce(a: A) bool {
 fn lendOf(a: A) core.Error!A {
     const was_once = storage.lendsOnce(core.of(a));
     const t = try core.ready(a);
-    if (t.twin.ctx == null and (t.offset != 0 or !t.rowContiguous())) core.adopt(t, try ops.contiguousCopy(t));
+    if (t.twin.ctx == null) {
+        // Check `core.lend` refusal preconditions before `contiguousCopy`/`adopt` so a failed
+        // lend never moves a persistent tensor onto an active arena store.
+        if (core.planActive()) return core.refusing("a tensor lent to MLX inside a recording", error.TensorUnsupported);
+        if (t.store.escaped) return core.refusing("an arena store its execution left alive, lent to MLX", error.PlanEscape);
+        if (t.store.origin == .arena) return core.refusing("an arena store lent to MLX: its bytes are an execution's", error.TensorUnsupported);
+        if (mlx.engine.mlx_at_rest.on.load(.monotonic)) return error.MlxAtRest;
+        if (t.offset != 0 or !t.rowContiguous()) core.adopt(t, try ops.contiguousCopy(t));
+    }
     std.debug.assert(was_once == (t.store.origin == .mapped and t.twin.ctx == null));
     return core.lend(t);
 }

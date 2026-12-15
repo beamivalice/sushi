@@ -129,10 +129,15 @@ pub const ExpertStore = struct {
     }
 
     /// Largest single source span across every layer, expert, and component in the store.
+    /// Uses the on-disk file span for strided TP slices so bounce/coalesce caps never
+    /// under-size a single strided read.
     pub fn maxSpanBytes(self: *const ExpertStore) u64 {
         const spans = if (self.quantized) |*q| q.spans else self.spans;
         var max_len: u64 = 0;
-        for (spans) |s| max_len = @max(max_len, s.len);
+        for (spans) |s| {
+            const fl = if (s.strided) |st| io_mod.checkedStridedFileLen(s.len, st) orelse s.len else s.len;
+            max_len = @max(max_len, fl);
+        }
         return max_len;
     }
 
@@ -560,4 +565,23 @@ test "expert stream profiledAllotForVisits: non-loop full layer includes padByte
     defer t.allocator.free(out);
     try t.expectEqual(full_with_pad, out[0]);
     try t.expect(out[0] + out[1] <= 10 * expert_bytes);
+}
+
+test "ExpertStore.maxSpanBytes uses strided on-disk file length for TP slices" {
+    const t = std.testing;
+    const geometry: Geometry = .{ .layers = 1, .experts = 1, .hidden = 1024, .intermediate = 1024, .first_moe_layer = 0 };
+    // Logical TP4 slice: 4 outer strips * 4 MiB = 16 MiB, strided across 16 MiB rows -> 3 * 16 + 4 = 52 MiB on disk.
+    const piece: u64 = 4 * 1024 * 1024;
+    const stride: u64 = 16 * 1024 * 1024;
+    const spans = [_]SourceSpan{
+        .{ .file = 0, .offset = 0, .len = 4 * piece, .strided = .{ .outer = 4, .piece = piece, .stride = stride } },
+    };
+    const store: ExpertStore = .{
+        .allocator = t.allocator,
+        .geometry = geometry,
+        .files = &.{},
+        .spans = &spans,
+        .quantized = null,
+    };
+    try t.expectEqual(@as(u64, 3 * stride + piece), store.maxSpanBytes());
 }

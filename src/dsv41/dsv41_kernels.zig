@@ -7185,7 +7185,7 @@ pub const HC_EXPAND_V4_FP32_SOURCE: [:0]const u8 =
     \\const float4 c1 = dsv41_ld4(comb + size_t(l) * 16 + 4);
     \\const float4 c2 = dsv41_ld4(comb + size_t(l) * 16 + 8);
     \\const float4 c3 = dsv41_ld4(comb + size_t(l) * 16 + 12);
-    \\if (sizeof(T) == 2 && d0 + 8 <= D) {
+    \\if (sizeof(T) == 2 && (D & 7) == 0 && d0 + 8 <= D) {
     \\  const size_t xo = size_t(l) * 4 * D + d0;
     \\  const uint4 r0 = *(const device uint4*)(x + xo);
     \\  const uint4 r1 = *(const device uint4*)(x + xo + D);
