@@ -1557,9 +1557,9 @@ pub fn moeDecodeClampedSharedFusedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: 
     // `[experts, inter_stride]` scale arrays; `midLoraStageFor` lacks resident scale indexing.
     if (valid_lora != null and (rb.inter_lo != null or rb.inter_stride != 0)) return null;
     if ((dp.routed_nax_i8 or dp.routed_nax_prefill) and valid_lora == null and opts.keep == null and opts.expand == null and limit >= 0 and nslots == rows * topk and mlx.mlx_array_dtype(slots) == .uint32 and rb.count <= DIRECT_PLANES and sharedServed(se, rb)) {
-        const i8_serves = rateGroupsInt8Serves(rb, kernels.activeDecode()) and sharedInt8Serves(se, rb);
-        if (if (i8_serves) dp.routed_nax_i8 else dp.routed_nax_prefill) {
-            if (try moePrefillSharedFusedFromWith(s, x, .{ .filled = .{ .rb = rb, .early = null } }, slots, scores, topk, limit, se, !i8_serves, .float32)) |y| {
+        const use_i8 = dp.routed_nax_i8 and rateGroupsInt8Serves(rb, kernels.activeDecode()) and sharedInt8Serves(se, rb);
+        if (use_i8 or dp.routed_nax_prefill) {
+            if (try moePrefillSharedFusedFromWith(s, x, .{ .filled = .{ .rb = rb, .early = null } }, slots, scores, topk, limit, se, !use_i8, .float32)) |y| {
                 routed_nax_calls += 1;
                 if (out_dtype == .float32) return y;
                 defer _ = mlx.mlx_array_free(y);
@@ -2205,10 +2205,10 @@ pub fn moeDecodeClampedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragg
     const nslots: c_int = if (need_slots) @intCast(mlx.mlx_array_size(slots)) else 0;
     const dp = policy.decodePolicy(.none, geo, rows, nslots, device.current(), false, ov);
     const finish_dt = opts.nax_out_dtype orelse out_dtype;
-    const i8_serves = !opts.force_bf16 and (dp.routed_nax_i8 or dp.routed_nax_prefill) and rateGroupsInt8Serves(rb, kernels.activeDecode());
-    const arm = sortedNaxArmFor(dp, x, slots, scores, shared, gate, opts.expand, rows, nslots, topk, limit, finish_dt, i8_serves);
+    const use_i8 = !opts.force_bf16 and dp.routed_nax_i8 and rateGroupsInt8Serves(rb, kernels.activeDecode());
+    const arm = sortedNaxArmFor(dp, x, slots, scores, shared, gate, opts.expand, rows, nslots, topk, limit, finish_dt, use_i8);
     if (arm != .simd_decode) {
-        const force_bf16 = opts.force_bf16 or !i8_serves;
+        const force_bf16 = opts.force_bf16 or !use_i8;
         const y = try moePrefillFromWith(
             s,
             x,

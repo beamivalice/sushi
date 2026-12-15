@@ -46,16 +46,18 @@ pub const MoeI8Schedule = enum {
 };
 
 /// Selects the routed MoE INT8 NAX schedule strictly monotonically from `(rows, experts, topk)`:
-/// - `rows <= 16` or `M_expert <= 8` (`rows * topk <= 8 * experts`) -> `.bm16_bn128`
-/// - `M_expert in (8..64]` (`rows > 16` and `rows * topk <= 64 * experts`) -> `.bm32_bn64`
-/// - `M_expert > 64` (`rows > 16` and `rows * topk > 64 * experts`) -> `.bm64_bn64_8sg`
+/// - `rows <= 16` or `M_expert <= 16` (`rows * topk <= 16 * experts`) -> `.bm16_bn128`
+/// - `M_expert in (16..24]` (`rows > 16` and `rows * topk <= 24 * experts`) -> `.bm32_bn64`
+/// - `M_expert > 24` (`rows > 16` and `rows * topk > 24 * experts`) -> `.bm64_bn64_8sg`
+/// (In `(16..24]`, Poisson-routed expert counts stay `<= 32` for >95% of experts so register-direct
+/// `BM=32 BN=64` avoids 2-pass tails; above `24`, `8-SG 64x64` decodes weights once per 64-row window.)
 pub fn moeI8Schedule(rows: c_int, experts: u32, topk: c_int, _: bool) MoeI8Schedule {
     if (rows <= 0 or experts == 0 or topk <= 0) return .bm64_bn32;
     if (rows <= @as(c_int, @intCast(DECODE_ROWS_MAX))) return .bm16_bn128;
     const nslots: i64 = @as(i64, rows) * @as(i64, topk);
     const exp: i64 = experts;
-    if (nslots <= 8 * exp) return .bm16_bn128;
-    if (nslots <= 64 * exp) return .bm32_bn64;
+    if (nslots <= 16 * exp) return .bm16_bn128;
+    if (nslots <= 24 * exp) return .bm32_bn64;
     return .bm64_bn64_8sg;
 }
 
@@ -69,8 +71,8 @@ pub fn moeI8Bm32WarmRows(max_rows: usize, experts: u32, topk: c_int) usize {
     if (moeI8Schedule(max_c, experts, topk, true) != .bm64_bn64_8sg) return 0;
     const k: u64 = @intCast(topk);
     const e: u64 = experts;
-    const lo: u64 = @max(@as(u64, 17), (8 * e) / k + 1);
-    const hi: u64 = (64 * e) / k;
+    const lo: u64 = @max(@as(u64, 17), (16 * e) / k + 1);
+    const hi: u64 = (24 * e) / k;
     if (lo > hi or lo >= max_rows) return 0;
     return @intCast(lo);
 }
@@ -615,14 +617,12 @@ pub fn routedNaxI8PrefillOn(
     if (geo.hidden <= 0 or geo.inter <= 0 or @rem(geo.hidden, 128) != 0 or @rem(geo.inter, 128) != 0) return false;
     if (geo.experts <= 0 or geo.experts > GPU_WINDOW_MAX_EXPERTS) return false;
     if (geo.topk < 1 or geo.topk > maxTopkFor(mode)) return false;
-    // At decode widths (`5..16`), redirect onto BM=16 INT8 NAX only when per-expert occupancy
-    // crosses the FP-GEMV -> BM=16 NAX crossover (`M_expert >= 5`, i.e. `nslots >= 5 * experts`),
-    // or when the existing `rows >= 9, nslots >= 96` routed-NAX path would already engage.
-    // Sparse `E=256..384` at `rows=5..8` (`M_expert ~ 1.1..2`) stays on fast FP GEMV!
+    // At decode widths (`5..16`), redirect onto BM=16 INT8 NAX strictly when per-expert occupancy
+    // crosses the FP-GEMV/FP16-NAX -> BM=16 INT8 NAX crossover (`M_expert >= 5`, i.e. `nslots >= 5 * experts`).
+    // Sparse `E=256..384` at `rows=5..8` stays on FP GEMV, and sparse `rows=9..16` (`M_expert < 5`,
+    // memory-bandwidth bound) stays on `routedNaxPrefillOn` FP16 NAX with zero extra quantize overhead.
     if (rows <= @as(c_int, @intCast(DECODE_ROWS_MAX))) {
-        const dense_m5 = @as(i64, nslots) >= 5 * @as(i64, geo.experts);
-        const existing_nax = rows >= ROUTED_NAX_MIN_ROWS and nslots >= ROUTED_NAX_MIN_SLOTS;
-        return dense_m5 or existing_nax;
+        return @as(i64, nslots) >= 5 * @as(i64, geo.experts);
     }
     return nslots >= ROUTED_NAX_MIN_SLOTS;
 }
@@ -1743,13 +1743,16 @@ test "exl3 policy: moeI8Schedule 3-tier M crossovers (BM=16, BM=32, 8-SG 64x64) 
         }
     }
     // Exact monotonic tier boundaries across DSv4.1 (256x8, 384x6), checkWideVerify (16x8), and dense (8x8):
-    try t.expectEqual(MoeI8Schedule.bm16_bn128, moeI8Schedule(256, 256, 8, true)); // M_expert=8
-    try t.expectEqual(MoeI8Schedule.bm32_bn64, moeI8Schedule(257, 256, 8, true)); // M_expert>8
-    try t.expectEqual(MoeI8Schedule.bm32_bn64, moeI8Schedule(2048, 256, 8, true)); // M_expert=64
-    try t.expectEqual(MoeI8Schedule.bm64_bn64_8sg, moeI8Schedule(2049, 256, 8, true)); // M_expert>64
-    try t.expectEqual(MoeI8Schedule.bm32_bn64, moeI8Schedule(17, 16, 8, true)); // M_expert=8.5
-    try t.expectEqual(MoeI8Schedule.bm32_bn64, moeI8Schedule(64, 16, 8, false)); // M_expert=32
-    try t.expectEqual(MoeI8Schedule.bm64_bn64_8sg, moeI8Schedule(65, 8, 8, true)); // M_expert=65
+    try t.expectEqual(MoeI8Schedule.bm16_bn128, moeI8Schedule(512, 256, 8, true)); // M_expert=16
+    try t.expectEqual(MoeI8Schedule.bm32_bn64, moeI8Schedule(513, 256, 8, true)); // M_expert>16
+    try t.expectEqual(MoeI8Schedule.bm32_bn64, moeI8Schedule(768, 256, 8, true)); // M_expert=24
+    try t.expectEqual(MoeI8Schedule.bm64_bn64_8sg, moeI8Schedule(769, 256, 8, true)); // M_expert>24
+    try t.expectEqual(MoeI8Schedule.bm16_bn128, moeI8Schedule(17, 16, 8, true)); // M_expert=8.5
+    try t.expectEqual(MoeI8Schedule.bm16_bn128, moeI8Schedule(32, 16, 8, true)); // M_expert=16
+    try t.expectEqual(MoeI8Schedule.bm32_bn64, moeI8Schedule(33, 16, 8, true)); // M_expert=16.5
+    try t.expectEqual(MoeI8Schedule.bm32_bn64, moeI8Schedule(48, 16, 8, false)); // M_expert=24
+    try t.expectEqual(MoeI8Schedule.bm64_bn64_8sg, moeI8Schedule(49, 16, 8, false)); // M_expert=24.5
+    try t.expectEqual(MoeI8Schedule.bm64_bn64_8sg, moeI8Schedule(64, 16, 8, false)); // M_expert=32
     try t.expectEqual(MoeI8Schedule.bm64_bn64_8sg, moeI8Schedule(128, 8, 8, false)); // M_expert=128
 
     // Strict monotonicity across rows = 1..5000 (no rows=64 -> 65 drop-back cliff for any E/k!).
@@ -1771,15 +1774,15 @@ test "exl3 policy: moeI8Schedule 3-tier M crossovers (BM=16, BM=32, 8-SG 64x64) 
     }
 
     // moeI8Bm32WarmRows picks a valid .bm32_bn64 width whenever max_rows enters .bm64_bn64_8sg.
-    try t.expectEqual(@as(usize, 0), moeI8Bm32WarmRows(2048, 256, 8)); // stays in .bm32_bn64
+    try t.expectEqual(@as(usize, 0), moeI8Bm32WarmRows(768, 256, 8)); // stays in .bm32_bn64
     const w_dsv8 = moeI8Bm32WarmRows(4096, 256, 8);
     try t.expect(w_dsv8 > 16 and w_dsv8 < 4096);
     try t.expectEqual(MoeI8Schedule.bm32_bn64, moeI8Schedule(@intCast(w_dsv8), 256, 8, true));
     const w_dsv6 = moeI8Bm32WarmRows(8192, 384, 6);
     try t.expect(w_dsv6 > 16 and w_dsv6 < 8192);
     try t.expectEqual(MoeI8Schedule.bm32_bn64, moeI8Schedule(@intCast(w_dsv6), 384, 6, true));
-    const w_qwen = moeI8Bm32WarmRows(4096, 512, 10);
-    try t.expect(w_qwen > 16 and w_qwen < 4096);
+    const w_qwen = moeI8Bm32WarmRows(8192, 512, 10);
+    try t.expect(w_qwen > 16 and w_qwen < 8192);
     try t.expectEqual(MoeI8Schedule.bm32_bn64, moeI8Schedule(@intCast(w_qwen), 512, 10, true));
 }
 
@@ -1806,11 +1809,12 @@ test "exl3 policy: routedNaxI8PrefillOn engages BM=16 INT8 NAX at M_expert>=5 or
         try t.expect(!routedNaxI8PrefillOn(.ungated_fused, g_dsv8, rows, rows * 8, prof_m5_max, .{}));
         try t.expect(!routedNaxI8PrefillOn(.ungated_fused, g_dsv6, rows, rows * 6, prof_m5_max, .{}));
     }
-    // Existing 9..16 routed-NAX widths (`nslots >= 96`) upgrade to BM=16 INT8 NAX on M5 Max,
-    // while preserving Class.d's empirical `E >= 384 and nslots < 128` guard!
-    try t.expect(routedNaxI8PrefillOn(.ungated_fused, g_dsv8, 12, 96, prof_m5_max, .{}));
-    try t.expect(routedNaxI8PrefillOn(.ungated_fused, g_dsv6, 16, 96, prof_m5_max, .{}));
+    // Sparse 9..16 routed-NAX widths (`M_expert < 5`) stay on fast FP16 NAX (`routedNaxPrefillOn`),
+    // NOT INT8 (zero extra quantize overhead at 1 token/expert!), while preserving Class.d's guard!
+    try t.expect(!routedNaxI8PrefillOn(.ungated_fused, g_dsv8, 12, 96, prof_m5_max, .{}));
+    try t.expect(!routedNaxI8PrefillOn(.ungated_fused, g_dsv6, 16, 96, prof_m5_max, .{}));
     try t.expect(!routedNaxI8PrefillOn(.ungated_fused, g_dsv6, 16, 96, prof_m5_ultra, .{}));
+    try t.expect(routedNaxPrefillOn(.ungated_fused, g_dsv6, 16, 96, prof_m5_max, .{}));
 
     // Dense / high-reuse M_expert >= 5 (`nslots >= 5 * E`) at M=5..8 engages BM=16 INT8 NAX!
     try t.expect(routedNaxI8PrefillOn(.none, g_small, 5, 40, prof_m5_max, .{}));

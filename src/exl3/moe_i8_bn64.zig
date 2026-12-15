@@ -38,7 +38,6 @@ pub const MOE_GEMM_I8_BN64_PACK_SOURCE: [:0]const u8 =
     \\const uint n = wnlive[win];
     \\if (n == 0u || n > max_win) return;
     \\const half inv_sw_h = as_type<half>(ushort(uint(INV_SW_H)));
-    \\const float sw_f32 = 1.0f / float(inv_sw_h);
     \\const short2 origin = nax_origin(lane);
     \\const uint output_base = (grid_yx ? uint(threadgroup_position_in_grid.y) : uint(threadgroup_position_in_grid.x)) * 64u;
     \\const uint last_row = uint(x_shape[0]) - 1u;
@@ -62,14 +61,9 @@ pub const MOE_GEMM_I8_BN64_PACK_SOURCE: [:0]const u8 =
     \\  const device uint *trellis_e = (const device uint *)(trellis + ((size_t)eid * (size_t)IT * (size_t)OT) * PACKED_HW);
     \\  const device uint *p0 = trellis_e + ((size_t)sg * (size_t)OT + (size_t)(output_base / TILE)) * PACKED_W;
     \\  const bool active = sg_m < nlive;
-    \\  const uint sg_nlive = active ? min(16u, nlive - sg_m) : 0u;
     \\  const uint row0 = run0 + sg_m;
     \\  const uint r0 = min(row0 + uint(origin.y), last_row);
     \\  const uint r1 = min(row0 + uint(origin.y) + 8u, last_row);
-    \\  const device int8_t *x0 = x + (size_t)r0 * (size_t)IDIM + uint(origin.x);
-    \\  const device int8_t *x1 = x + (size_t)r1 * (size_t)IDIM + uint(origin.x);
-    \\  const size_t xsb0 = (size_t)r0 * (size_t)KB;
-    \\  const size_t xsb1 = (size_t)r1 * (size_t)KB;
     \\  float4 acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
     \\  {
     \\    const uint2 t0 = nax_wfrag_i8_k<N>(p0, lane, inv_sw_h);
@@ -86,15 +80,28 @@ pub const MOE_GEMM_I8_BN64_PACK_SOURCE: [:0]const u8 =
     \\  for (uint kb = 0u; kb < KB; kb++) {
     \\    const uint buf = kb & 1u;
     \\    const uint nxt = buf ^ 1u;
+    \\    if (kb + 1u < KB) {
+    \\      const uint2 t0 = nax_wfrag_i8_k<N>(p0, lane, inv_sw_h);
+    \\      const uint2 t1 = nax_wfrag_i8_k<N>(p0 + PACKED_W, lane, inv_sw_h);
+    \\      const uint2 t2 = nax_wfrag_i8_k<N>(p0 + 2u * PACKED_W, lane, inv_sw_h);
+    \\      const uint2 t3 = nax_wfrag_i8_k<N>(p0 + 3u * PACKED_W, lane, inv_sw_h);
+    \\      p0 += 8u * (size_t)OT * PACKED_W;
+    \\      bT_tg[nxt][d_sub][d_kh][0][0][lane] = t0.x; bT_tg[nxt][d_sub][d_kh][0][1][lane] = t0.y;
+    \\      bT_tg[nxt][d_sub][d_kh][1][0][lane] = t1.x; bT_tg[nxt][d_sub][d_kh][1][1][lane] = t1.y;
+    \\      bT_tg[nxt][d_sub][d_kh][2][0][lane] = t2.x; bT_tg[nxt][d_sub][d_kh][2][1][lane] = t2.y;
+    \\      bT_tg[nxt][d_sub][d_kh][3][0][lane] = t3.x; bT_tg[nxt][d_sub][d_kh][3][1][lane] = t3.y;
+    \\    }
     \\    if (active) {
     \\      auto left = op_mul.get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
     \\      auto right = op_mul.get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
     \\      auto cT = op_mul.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, int32_t>();
     \\      thread uint *ap = (thread uint *)&left;
     \\      thread uint *bp = (thread uint *)&right;
-    \\      #pragma clang loop unroll(disable)
+    \\      const device int8_t *x0 = x + (size_t)r0 * (size_t)IDIM + kb * 128u + uint(origin.x);
+    \\      const device int8_t *x1 = x + (size_t)r1 * (size_t)IDIM + kb * 128u + uint(origin.x);
+    \\      #pragma clang loop unroll(full)
     \\      for (uint sub = 0u; sub < 4u; sub++) {
-    \\        const uint k_off = kb * 128u + sub * 32u;
+    \\        const uint k_off = sub * 32u;
     \\        ap[0] = *(const device uint *)(x0 + k_off);
     \\        ap[1] = *(const device uint *)(x1 + k_off);
     \\        ap[2] = *(const device uint *)(x0 + k_off + 16u);
@@ -106,7 +113,7 @@ pub const MOE_GEMM_I8_BN64_PACK_SOURCE: [:0]const u8 =
     \\        if (sub == 0u) op_mul.run(left, right, cT);
     \\        else op_acc.run(left, right, cT);
     \\      }
-    \\      const float s0 = xs[xsb0 + kb];
+    \\      const float s0 = xs[(size_t)r0 * (size_t)KB + kb];
     \\      if (__builtin_expect(s0 < 0.0f, 0)) {
     \\        #pragma clang loop unroll(full)
     \\        for (uint c = 0u; c < 4u; c++) {
@@ -120,7 +127,7 @@ pub const MOE_GEMM_I8_BN64_PACK_SOURCE: [:0]const u8 =
     \\          acc2[c] = metal::fma(float(cT[8u + c]), s0, acc2[c]);
     \\        }
     \\      }
-    \\      const float s1 = xs[xsb1 + kb];
+    \\      const float s1 = xs[(size_t)r1 * (size_t)KB + kb];
     \\      if (__builtin_expect(s1 < 0.0f, 0)) {
     \\        #pragma clang loop unroll(full)
     \\        for (uint c = 0u; c < 4u; c++) {
@@ -135,20 +142,11 @@ pub const MOE_GEMM_I8_BN64_PACK_SOURCE: [:0]const u8 =
     \\        }
     \\      }
     \\    }
-    \\    if (kb + 1u < KB) {
-    \\      const uint2 t0 = nax_wfrag_i8_k<N>(p0, lane, inv_sw_h);
-    \\      const uint2 t1 = nax_wfrag_i8_k<N>(p0 + PACKED_W, lane, inv_sw_h);
-    \\      const uint2 t2 = nax_wfrag_i8_k<N>(p0 + 2u * PACKED_W, lane, inv_sw_h);
-    \\      const uint2 t3 = nax_wfrag_i8_k<N>(p0 + 3u * PACKED_W, lane, inv_sw_h);
-    \\      p0 += 8u * (size_t)OT * PACKED_W;
-    \\      bT_tg[nxt][d_sub][d_kh][0][0][lane] = t0.x; bT_tg[nxt][d_sub][d_kh][0][1][lane] = t0.y;
-    \\      bT_tg[nxt][d_sub][d_kh][1][0][lane] = t1.x; bT_tg[nxt][d_sub][d_kh][1][1][lane] = t1.y;
-    \\      bT_tg[nxt][d_sub][d_kh][2][0][lane] = t2.x; bT_tg[nxt][d_sub][d_kh][2][1][lane] = t2.y;
-    \\      bT_tg[nxt][d_sub][d_kh][3][0][lane] = t3.x; bT_tg[nxt][d_sub][d_kh][3][1][lane] = t3.y;
-    \\      threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    }
+    \\    if (kb + 1u < KB) threadgroup_barrier(mem_flags::mem_threadgroup);
     \\  }
     \\  if (active) {
+    \\    const float sw_f32 = 1.0f / float(inv_sw_h);
+    \\    const uint sg_nlive = min(16u, nlive - sg_m);
     \\    const size_t o0 = (size_t)(row0 + uint(origin.y)) * (size_t)ODIM + output_base + sg_n * 16u + uint(origin.x);
     \\    const size_t o1 = o0 + 8u * (size_t)ODIM;
     \\    if (uint(origin.y) < sg_nlive) {
@@ -182,7 +180,6 @@ pub const MOE_GEMM_I8_BN64_TM_SOURCE: [:0]const u8 =
     \\const uint n = wnlive[win];
     \\if (n == 0u || n > max_win) return;
     \\const half inv_sw_h = as_type<half>(ushort(uint(INV_SW_H)));
-    \\const float sw_f32 = 1.0f / float(inv_sw_h);
     \\const short2 origin = nax_origin(lane);
     \\const uint output_base = (grid_yx ? uint(threadgroup_position_in_grid.y) : uint(threadgroup_position_in_grid.x)) * 64u;
     \\const uint last_row = uint(x_shape[0]) - 1u;
@@ -190,7 +187,7 @@ pub const MOE_GEMM_I8_BN64_TM_SOURCE: [:0]const u8 =
     \\const uint sg_n = (sg & 1u) * 2u;
     \\const uint d_sub = sg >> 1u;
     \\const uint d_kh = sg & 1u;
-    \\const size_t strip_stride = (size_t)IT * 2u * PACKED_W;
+    \\const uint strip_stride = uint((size_t)IT * 2u * PACKED_W);
     \\threadgroup uint bT_tg[2][4][2][4][2][32];
     \\constexpr auto desc_mul = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
     \\constexpr auto desc_acc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
@@ -205,25 +202,16 @@ pub const MOE_GEMM_I8_BN64_TM_SOURCE: [:0]const u8 =
     \\  while (run_end < end && uint(eids[run_end]) == eid) run_end++;
     \\  const uint nlive = run_end - row;
     \\  const device uint *trellis_e = (const device uint *)(trellis + ((size_t)eid * (size_t)IT * (size_t)OT) * PACKED_HW);
-    \\  const device uint *p0 = trellis_e + (size_t)(output_base / (2u * TILE)) * strip_stride + (size_t)sg * 2u * PACKED_W;
-    \\  const device uint *p1 = p0 + strip_stride;
+    \\  const device uint *p0 = trellis_e + (size_t)(output_base / (2u * TILE)) * (size_t)strip_stride + (size_t)sg * 2u * PACKED_W;
     \\  const bool active = sg_m < nlive;
-    \\  const uint sg_nlive = active ? min(16u, nlive - sg_m) : 0u;
-    \\  const uint row0 = run0 + sg_m;
-    \\  const uint r0 = min(row0 + uint(origin.y), last_row);
-    \\  const uint r1 = min(row0 + uint(origin.y) + 8u, last_row);
-    \\  const device int8_t *x0 = x + (size_t)r0 * (size_t)IDIM + uint(origin.x);
-    \\  const device int8_t *x1 = x + (size_t)r1 * (size_t)IDIM + uint(origin.x);
-    \\  const size_t xsb0 = (size_t)r0 * (size_t)KB;
-    \\  const size_t xsb1 = (size_t)r1 * (size_t)KB;
     \\  float4 acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
     \\  {
+    \\    const device uint *p1 = p0 + strip_stride;
     \\    const uint2 t0 = nax_wfrag_i8_k<N>(p0, lane, inv_sw_h);
     \\    const uint2 t1 = nax_wfrag_i8_k<N>(p0 + PACKED_W, lane, inv_sw_h);
     \\    const uint2 t2 = nax_wfrag_i8_k<N>(p1, lane, inv_sw_h);
     \\    const uint2 t3 = nax_wfrag_i8_k<N>(p1 + PACKED_W, lane, inv_sw_h);
     \\    p0 += 16u * PACKED_W;
-    \\    p1 += 16u * PACKED_W;
     \\    bT_tg[0][d_sub][d_kh][0][0][lane] = t0.x; bT_tg[0][d_sub][d_kh][0][1][lane] = t0.y;
     \\    bT_tg[0][d_sub][d_kh][1][0][lane] = t1.x; bT_tg[0][d_sub][d_kh][1][1][lane] = t1.y;
     \\    bT_tg[0][d_sub][d_kh][2][0][lane] = t2.x; bT_tg[0][d_sub][d_kh][2][1][lane] = t2.y;
@@ -233,15 +221,31 @@ pub const MOE_GEMM_I8_BN64_TM_SOURCE: [:0]const u8 =
     \\  for (uint kb = 0u; kb < KB; kb++) {
     \\    const uint buf = kb & 1u;
     \\    const uint nxt = buf ^ 1u;
+    \\    if (kb + 1u < KB) {
+    \\      const device uint *p1 = p0 + strip_stride;
+    \\      const uint2 t0 = nax_wfrag_i8_k<N>(p0, lane, inv_sw_h);
+    \\      const uint2 t1 = nax_wfrag_i8_k<N>(p0 + PACKED_W, lane, inv_sw_h);
+    \\      const uint2 t2 = nax_wfrag_i8_k<N>(p1, lane, inv_sw_h);
+    \\      const uint2 t3 = nax_wfrag_i8_k<N>(p1 + PACKED_W, lane, inv_sw_h);
+    \\      p0 += 16u * PACKED_W;
+    \\      bT_tg[nxt][d_sub][d_kh][0][0][lane] = t0.x; bT_tg[nxt][d_sub][d_kh][0][1][lane] = t0.y;
+    \\      bT_tg[nxt][d_sub][d_kh][1][0][lane] = t1.x; bT_tg[nxt][d_sub][d_kh][1][1][lane] = t1.y;
+    \\      bT_tg[nxt][d_sub][d_kh][2][0][lane] = t2.x; bT_tg[nxt][d_sub][d_kh][2][1][lane] = t2.y;
+    \\      bT_tg[nxt][d_sub][d_kh][3][0][lane] = t3.x; bT_tg[nxt][d_sub][d_kh][3][1][lane] = t3.y;
+    \\    }
     \\    if (active) {
+    \\      const uint r0 = min(run0 + sg_m + uint(origin.y), last_row);
+    \\      const uint r1 = min(run0 + sg_m + uint(origin.y) + 8u, last_row);
     \\      auto left = op_mul.get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
     \\      auto right = op_mul.get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
     \\      auto cT = op_mul.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, int32_t>();
     \\      thread uint *ap = (thread uint *)&left;
     \\      thread uint *bp = (thread uint *)&right;
-    \\      #pragma clang loop unroll(disable)
+    \\      const device int8_t *x0 = x + (size_t)r0 * (size_t)IDIM + kb * 128u + uint(origin.x);
+    \\      const device int8_t *x1 = x + (size_t)r1 * (size_t)IDIM + kb * 128u + uint(origin.x);
+    \\      #pragma clang loop unroll(full)
     \\      for (uint sub = 0u; sub < 4u; sub++) {
-    \\        const uint k_off = kb * 128u + sub * 32u;
+    \\        const uint k_off = sub * 32u;
     \\        ap[0] = *(const device uint *)(x0 + k_off);
     \\        ap[1] = *(const device uint *)(x1 + k_off);
     \\        ap[2] = *(const device uint *)(x0 + k_off + 16u);
@@ -253,7 +257,7 @@ pub const MOE_GEMM_I8_BN64_TM_SOURCE: [:0]const u8 =
     \\        if (sub == 0u) op_mul.run(left, right, cT);
     \\        else op_acc.run(left, right, cT);
     \\      }
-    \\      const float s0 = xs[xsb0 + kb];
+    \\      const float s0 = xs[(size_t)r0 * (size_t)KB + kb];
     \\      if (__builtin_expect(s0 < 0.0f, 0)) {
     \\        #pragma clang loop unroll(full)
     \\        for (uint c = 0u; c < 4u; c++) {
@@ -267,7 +271,7 @@ pub const MOE_GEMM_I8_BN64_TM_SOURCE: [:0]const u8 =
     \\          acc2[c] = metal::fma(float(cT[8u + c]), s0, acc2[c]);
     \\        }
     \\      }
-    \\      const float s1 = xs[xsb1 + kb];
+    \\      const float s1 = xs[(size_t)r1 * (size_t)KB + kb];
     \\      if (__builtin_expect(s1 < 0.0f, 0)) {
     \\        #pragma clang loop unroll(full)
     \\        for (uint c = 0u; c < 4u; c++) {
@@ -282,22 +286,12 @@ pub const MOE_GEMM_I8_BN64_TM_SOURCE: [:0]const u8 =
     \\        }
     \\      }
     \\    }
-    \\    if (kb + 1u < KB) {
-    \\      const uint2 t0 = nax_wfrag_i8_k<N>(p0, lane, inv_sw_h);
-    \\      const uint2 t1 = nax_wfrag_i8_k<N>(p0 + PACKED_W, lane, inv_sw_h);
-    \\      const uint2 t2 = nax_wfrag_i8_k<N>(p1, lane, inv_sw_h);
-    \\      const uint2 t3 = nax_wfrag_i8_k<N>(p1 + PACKED_W, lane, inv_sw_h);
-    \\      p0 += 16u * PACKED_W;
-    \\      p1 += 16u * PACKED_W;
-    \\      bT_tg[nxt][d_sub][d_kh][0][0][lane] = t0.x; bT_tg[nxt][d_sub][d_kh][0][1][lane] = t0.y;
-    \\      bT_tg[nxt][d_sub][d_kh][1][0][lane] = t1.x; bT_tg[nxt][d_sub][d_kh][1][1][lane] = t1.y;
-    \\      bT_tg[nxt][d_sub][d_kh][2][0][lane] = t2.x; bT_tg[nxt][d_sub][d_kh][2][1][lane] = t2.y;
-    \\      bT_tg[nxt][d_sub][d_kh][3][0][lane] = t3.x; bT_tg[nxt][d_sub][d_kh][3][1][lane] = t3.y;
-    \\      threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    }
+    \\    if (kb + 1u < KB) threadgroup_barrier(mem_flags::mem_threadgroup);
     \\  }
     \\  if (active) {
-    \\    const size_t o0 = (size_t)(row0 + uint(origin.y)) * (size_t)ODIM + output_base + sg_n * 16u + uint(origin.x);
+    \\    const float sw_f32 = 1.0f / float(inv_sw_h);
+    \\    const uint sg_nlive = min(16u, nlive - sg_m);
+    \\    const size_t o0 = (size_t)(run0 + sg_m + uint(origin.y)) * (size_t)ODIM + output_base + sg_n * 16u + uint(origin.x);
     \\    const size_t o1 = o0 + 8u * (size_t)ODIM;
     \\    if (uint(origin.y) < sg_nlive) {
     \\      *(device half4 *)(y + o0) = half4(acc0 * sw_f32);

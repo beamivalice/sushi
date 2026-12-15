@@ -77,17 +77,13 @@ pub const MOE_GEMM_I8_BN128_PACK_SOURCE: [:0]const u8 =
     \\      const device int8_t *xb = x_run + (size_t)kb * 128u;
     \\      #pragma clang loop unroll(disable)
     \\      for (uint sub = 0u; sub < 4u; sub++) {
-    \\        uint2 b0 = uint2(0u), b1 = uint2(0u), b2 = uint2(0u), b3 = uint2(0u);
-    \\        #pragma clang loop unroll(disable)
-    \\        for (uint kh = 0u; kh < 2u; kh++) {
-    \\          const uint2 t0 = nax_wfrag_i8_k<N>(wp, lane, inv_sw_h);
-    \\          const uint2 t1 = nax_wfrag_i8_k<N>(wp + PACKED_W, lane, inv_sw_h);
-    \\          wp += k_step;
-    \\          if (kh == 0u) { b0 = t0; b1 = t1; }
-    \\          else { b2 = t0; b3 = t1; }
-    \\        }
-    \\        bp[0] = b0.x; bp[1] = b0.y; bp[2] = b1.x; bp[3] = b1.y;
-    \\        bp[4] = b2.x; bp[5] = b2.y; bp[6] = b3.x; bp[7] = b3.y;
+    \\        const uint2 t00 = nax_wfrag_i8_k<N>(wp, lane, inv_sw_h);
+    \\        const uint2 t01 = nax_wfrag_i8_k<N>(wp + PACKED_W, lane, inv_sw_h);
+    \\        const uint2 t10 = nax_wfrag_i8_k<N>(wp + k_step, lane, inv_sw_h);
+    \\        const uint2 t11 = nax_wfrag_i8_k<N>(wp + k_step + PACKED_W, lane, inv_sw_h);
+    \\        wp += 2u * k_step;
+    \\        bp[0] = t00.x; bp[1] = t00.y; bp[2] = t01.x; bp[3] = t01.y;
+    \\        bp[4] = t10.x; bp[5] = t10.y; bp[6] = t11.x; bp[7] = t11.y;
     \\        const device int8_t *xk = xb + sub * 32u + uint(origin.x);
     \\        const uint r0o = min(uint(origin.y), rem) * uint(IDIM);
     \\        const uint r1o = min(uint(origin.y) + 8u, rem) * uint(IDIM);
