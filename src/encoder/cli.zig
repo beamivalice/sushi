@@ -571,6 +571,15 @@ fn parseFoldArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
     return error.UnknownSubcommand;
 }
 
+fn nextValue(args: []const []const u8, i: *usize, flag: []const u8, diag: ?*Diag) ArgError![]const u8 {
+    if (i.* + 1 >= args.len) {
+        if (diag) |d| d.flag = flag;
+        return error.MissingFlagValue;
+    }
+    i.* += 1;
+    return args[i.*];
+}
+
 /// `bento fold loop --pack <dir> [--loop <dir>] [--base-model <src-dir>] [--calib <path>] [--out <path>] [--rate <n>] [--max-tokens <N>] [--pin-pass <A>]`
 fn parseFoldLoopArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
     if (diag) |d| d.subcommand = .fold_loop;
@@ -584,27 +593,26 @@ fn parseFoldLoopArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
             o.qwen4_fold_loop.pack_dir = a;
             continue;
         }
-        if (i + 1 >= args.len) {
-            if (diag) |d| d.flag = a;
-            return error.MissingFlagValue;
-        }
-        i += 1;
-        const v = args[i];
         if (std.mem.eql(u8, a, "--pack") or std.mem.eql(u8, a, "--model")) {
+            const v = try nextValue(args, &i, a, diag);
             o.fold_loop.pack_dir = v;
             o.qwen4_fold_loop.pack_dir = v;
         } else if (std.mem.eql(u8, a, "--loop")) {
+            const v = try nextValue(args, &i, a, diag);
             o.fold_loop.loop_dir = v;
             o.qwen4_fold_loop.loop_dir = v;
         } else if (std.mem.eql(u8, a, "--base-model")) {
-            o.fold_loop.base_model_dir = v;
+            o.fold_loop.base_model_dir = try nextValue(args, &i, a, diag);
         } else if (std.mem.eql(u8, a, "--calib")) {
+            const v = try nextValue(args, &i, a, diag);
             o.fold_loop.calib_path = v;
             o.qwen4_fold_loop.calib_path = v;
         } else if (std.mem.eql(u8, a, "--out")) {
+            const v = try nextValue(args, &i, a, diag);
             o.fold_loop.out_path = v;
             o.qwen4_fold_loop.out_path = v;
         } else if (std.mem.eql(u8, a, "--rate")) {
+            const v = try nextValue(args, &i, a, diag);
             const rn = std.fmt.parseInt(u32, v, 10) catch {
                 if (diag) |d| d.flag = a;
                 return error.BadFlagValue;
@@ -616,6 +624,7 @@ fn parseFoldLoopArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
             o.fold_loop.rate = .{ .n = rn };
             o.qwen4_fold_loop.rate = .{ .n = rn };
         } else if (std.mem.eql(u8, a, "--max-tokens")) {
+            const v = try nextValue(args, &i, a, diag);
             const mt = std.fmt.parseInt(u32, v, 10) catch {
                 if (diag) |d| d.flag = a;
                 return error.BadFlagValue;
@@ -626,6 +635,7 @@ fn parseFoldLoopArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
             }
             o.fold_loop.max_tokens = mt;
         } else if (std.mem.eql(u8, a, "--pin-pass")) {
+            const v = try nextValue(args, &i, a, diag);
             const pp = std.fmt.parseInt(u32, v, 10) catch {
                 if (diag) |d| d.flag = a;
                 return error.BadFlagValue;
@@ -657,25 +667,20 @@ fn parseFoldDsparkArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options 
             o.fold_dspark.pack_dir = a;
             continue;
         }
-        if (i + 1 >= args.len) {
-            if (diag) |d| d.flag = a;
-            return error.MissingFlagValue;
-        }
-        i += 1;
-        const v = args[i];
         if (std.mem.eql(u8, a, "--pack") or std.mem.eql(u8, a, "--model")) {
-            o.fold_dspark.pack_dir = v;
+            o.fold_dspark.pack_dir = try nextValue(args, &i, a, diag);
         } else if (std.mem.eql(u8, a, "--adapter")) {
-            o.fold_dspark.adapter_dir = v;
+            o.fold_dspark.adapter_dir = try nextValue(args, &i, a, diag);
         } else if (std.mem.eql(u8, a, "--loop")) {
-            o.fold_dspark.loop_dir = v;
+            o.fold_dspark.loop_dir = try nextValue(args, &i, a, diag);
         } else if (std.mem.eql(u8, a, "--base-model")) {
-            o.fold_dspark.base_model_dir = v;
+            o.fold_dspark.base_model_dir = try nextValue(args, &i, a, diag);
         } else if (std.mem.eql(u8, a, "--grams")) {
-            o.fold_dspark.grams_path = v;
+            o.fold_dspark.grams_path = try nextValue(args, &i, a, diag);
         } else if (std.mem.eql(u8, a, "--out")) {
-            o.fold_dspark.out_path = v;
+            o.fold_dspark.out_path = try nextValue(args, &i, a, diag);
         } else if (std.mem.eql(u8, a, "--rate")) {
+            const v = try nextValue(args, &i, a, diag);
             const rn = std.fmt.parseInt(u32, v, 10) catch {
                 if (diag) |d| d.flag = a;
                 return error.BadFlagValue;
@@ -686,6 +691,7 @@ fn parseFoldDsparkArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options 
             }
             o.fold_dspark.rate = .{ .n = rn };
         } else if (std.mem.eql(u8, a, "--block-size")) {
+            const v = try nextValue(args, &i, a, diag);
             const bs = std.fmt.parseInt(u32, v, 10) catch {
                 if (diag) |d| d.flag = a;
                 return error.BadFlagValue;
@@ -696,6 +702,7 @@ fn parseFoldDsparkArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options 
             }
             o.fold_dspark.block_size = bs;
         } else if (std.mem.eql(u8, a, "--pin-pass")) {
+            const v = try nextValue(args, &i, a, diag);
             const pp = std.fmt.parseInt(u32, v, 10) catch {
                 if (diag) |d| d.flag = a;
                 return error.BadFlagValue;
@@ -734,21 +741,16 @@ fn parseQuantArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
             o.stq.transpose = false;
             continue;
         }
-        if (i + 1 >= args.len) {
-            if (diag) |d| d.flag = a;
-            return error.MissingFlagValue;
-        }
-        i += 1;
-        const v = args[i];
         if (std.mem.eql(u8, a, "--in")) {
-            o.stq.in_path = v;
+            o.stq.in_path = try nextValue(args, &i, a, diag);
         } else if (std.mem.eql(u8, a, "--out")) {
-            o.stq.out_path = v;
+            o.stq.out_path = try nextValue(args, &i, a, diag);
         } else if (std.mem.eql(u8, a, "--hessians")) {
-            o.stq.hessians_path = v;
+            o.stq.hessians_path = try nextValue(args, &i, a, diag);
         } else if (std.mem.eql(u8, a, "--recipe")) {
-            o.stq.recipe_path = v;
+            o.stq.recipe_path = try nextValue(args, &i, a, diag);
         } else if (std.mem.eql(u8, a, "--k-rule")) {
+            const v = try nextValue(args, &i, a, diag);
             if (o.stq_rules_len >= o.stq_rules_buf.len) {
                 if (diag) |d| d.flag = a;
                 return error.BadFlagValue;
@@ -759,21 +761,25 @@ fn parseQuantArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
             };
             o.stq_rules_len += 1;
         } else if (std.mem.eql(u8, a, "--k")) {
+            const v = try nextValue(args, &i, a, diag);
             n = parseExpertsN(v) orelse {
                 if (diag) |d| d.flag = a;
                 return error.BadFlagValue;
             };
         } else if (std.mem.eql(u8, a, "--codebook")) {
+            const v = try nextValue(args, &i, a, diag);
             cb = parseCodec(v) orelse {
                 if (diag) |d| d.flag = a;
                 return error.BadFlagValue;
             };
         } else if (std.mem.eql(u8, a, "--codebook-table")) {
+            const v = try nextValue(args, &i, a, diag);
             table = parseTable(v) orelse {
                 if (diag) |d| d.flag = a;
                 return error.BadFlagValue;
             };
         } else if (std.mem.eql(u8, a, "--window")) {
+            const v = try nextValue(args, &i, a, diag);
             const w = std.fmt.parseInt(i64, v, 10) catch {
                 if (diag) |d| d.flag = a;
                 return error.BadFlagValue;
@@ -788,6 +794,7 @@ fn parseQuantArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
             };
             win_given = true;
         } else if (std.mem.eql(u8, a, "--tile-order")) {
+            const v = try nextValue(args, &i, a, diag);
             if (std.mem.eql(u8, v, "pair-major") or std.mem.eql(u8, v, "pair_major")) {
                 o.stq.tile_order = .pair_major;
             } else if (std.mem.eql(u8, v, "pack")) {
@@ -797,6 +804,7 @@ fn parseQuantArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
                 return error.BadFlagValue;
             }
         } else if (std.mem.eql(u8, a, "--pin-pass")) {
+            const v = try nextValue(args, &i, a, diag);
             const pp = std.fmt.parseInt(u32, v, 10) catch {
                 if (diag) |d| d.flag = a;
                 return error.BadFlagValue;
@@ -807,16 +815,19 @@ fn parseQuantArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
             }
             o.stq.pin_pass = pp;
         } else if (std.mem.eql(u8, a, "--min-numel")) {
+            const v = try nextValue(args, &i, a, diag);
             o.stq.min_numel = std.fmt.parseInt(usize, v, 10) catch {
                 if (diag) |d| d.flag = a;
                 return error.BadFlagValue;
             };
         } else if (std.mem.eql(u8, a, "--seed")) {
+            const v = try nextValue(args, &i, a, diag);
             o.stq.seed = std.fmt.parseInt(u64, v, 10) catch {
                 if (diag) |d| d.flag = a;
                 return error.BadFlagValue;
             };
         } else if (std.mem.eql(u8, a, "--include")) {
+            const v = try nextValue(args, &i, a, diag);
             if (o.stq_include_len >= o.stq_include_buf.len) {
                 if (diag) |d| d.flag = a;
                 return error.BadFlagValue;
@@ -824,6 +835,7 @@ fn parseQuantArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
             o.stq_include_buf[o.stq_include_len] = v;
             o.stq_include_len += 1;
         } else if (std.mem.eql(u8, a, "--exclude")) {
+            const v = try nextValue(args, &i, a, diag);
             if (o.stq_exclude_len >= o.stq_exclude_buf.len) {
                 if (diag) |d| d.flag = a;
                 return error.BadFlagValue;
@@ -881,17 +893,12 @@ fn parseDequantArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
     while (i < args.len) : (i += 1) {
         const a = args[i];
         if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) return .{ .help = true, .subcommand = .dequant };
-        if (i + 1 >= args.len) {
-            if (diag) |d| d.flag = a;
-            return error.MissingFlagValue;
-        }
-        i += 1;
-        const v = args[i];
         if (std.mem.eql(u8, a, "--in")) {
-            o.stq.in_path = v;
+            o.stq.in_path = try nextValue(args, &i, a, diag);
         } else if (std.mem.eql(u8, a, "--out")) {
-            o.stq.out_path = v;
+            o.stq.out_path = try nextValue(args, &i, a, diag);
         } else if (std.mem.eql(u8, a, "--dtype")) {
+            const v = try nextValue(args, &i, a, diag);
             o.stq.out_dtype = std.meta.stringToEnum(stq_tensor.OutDtype, v) orelse {
                 if (diag) |d| d.flag = a;
                 return error.BadFlagValue;
@@ -915,16 +922,10 @@ fn parseVerifyArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
     while (i < args.len) : (i += 1) {
         const a = args[i];
         if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) return .{ .help = true, .subcommand = .verify };
-        if (i + 1 >= args.len) {
-            if (diag) |d| d.flag = a;
-            return error.MissingFlagValue;
-        }
-        i += 1;
-        const v = args[i];
         if (std.mem.eql(u8, a, "--in")) {
-            o.stq.in_path = v;
+            o.stq.in_path = try nextValue(args, &i, a, diag);
         } else if (std.mem.eql(u8, a, "--stq")) {
-            o.stq.stq_path = v;
+            o.stq.stq_path = try nextValue(args, &i, a, diag);
         } else {
             if (diag) |d| d.flag = a;
             return error.UnknownFlag;
@@ -2111,12 +2112,19 @@ test "convert cli: quant, dequant, and verify parse their clean verbs and defaul
     try t.expectError(error.MissingOut, parseArgs(&.{ "quant", "--in", "a" }, null));
     try t.expectError(error.UnknownFlag, parseArgs(&.{ "quant", "--dequantize", "--in", "a", "--out", "b" }, null));
     try t.expectError(error.UnknownFlag, parseArgs(&.{ "quant", "--verify", "--in", "a", "--stq", "b" }, null));
+    try t.expectError(error.UnknownFlag, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--dequantize" }, null));
+    try t.expectError(error.UnknownFlag, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--verify" }, null));
+    try t.expectError(error.MissingFlagValue, parseArgs(&.{ "quant", "--in", "a", "--out" }, null));
     try t.expectError(error.MissingIn, parseArgs(&.{ "dequant", "--out", "b" }, null));
     try t.expectError(error.MissingOut, parseArgs(&.{ "dequant", "--in", "a" }, null));
     try t.expectError(error.UnknownFlag, parseArgs(&.{ "dequant", "--in", "a", "--out", "b", "--k", "4" }, null));
+    try t.expectError(error.UnknownFlag, parseArgs(&.{ "dequant", "--in", "a", "--out", "b", "--bogus" }, null));
+    try t.expectError(error.MissingFlagValue, parseArgs(&.{ "dequant", "--in", "a", "--dtype" }, null));
     try t.expectError(error.MissingIn, parseArgs(&.{ "verify", "--stq", "b" }, null));
     try t.expectError(error.MissingStq, parseArgs(&.{ "verify", "--in", "a" }, null));
     try t.expectError(error.UnknownFlag, parseArgs(&.{ "verify", "--in", "a", "--stq", "b", "--out", "c" }, null));
+    try t.expectError(error.UnknownFlag, parseArgs(&.{ "verify", "--in", "a", "--stq", "b", "--bogus" }, null));
+    try t.expectError(error.MissingFlagValue, parseArgs(&.{ "verify", "--in", "a", "--stq" }, null));
     try t.expectError(error.Pair1WindowNot16, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--codebook", "pair1", "--k", "2", "--window", "15" }, null));
     try t.expectError(error.Pair1RateUnsupported, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--codebook", "pair1", "--k", "5" }, null));
 
@@ -2285,6 +2293,9 @@ test "convert cli: fold loop parses pack, loop, base-model, calib, out, rate, an
     try t.expectError(error.BadFlagValue, parseArgs(&.{ "fold", "loop", "/tmp/pack", "--rate", "16" }, null));
     try t.expectError(error.BadFlagValue, parseArgs(&.{ "fold", "loop", "/tmp/pack", "--max-tokens", "0" }, null));
     try t.expectError(error.UnknownFlag, parseArgs(&.{ "fold", "loop", "/tmp/pack", "--bogus", "1" }, null));
+    try t.expectError(error.UnknownFlag, parseArgs(&.{ "fold", "loop", "/tmp/pack", "--bogus" }, null));
+    try t.expectError(error.UnknownFlag, parseArgs(&.{ "fold", "loop", "/tmp/pack", "extra" }, null));
+    try t.expectError(error.MissingFlagValue, parseArgs(&.{ "fold", "loop", "/tmp/pack", "--rate" }, null));
     // Qwen4 arm mirrors the same pack/loop/out/rate args for auto-dispatch.
     try t.expectEqualStrings("/tmp/pack", o.qwen4_fold_loop.pack_dir);
     try t.expectEqualStrings("/tmp/loop", o.qwen4_fold_loop.loop_dir.?);
@@ -2338,4 +2349,7 @@ test "convert cli: fold dspark parses pack, adapter, loop, base-model, grams, ou
     try t.expectError(error.BadFlagValue, parseArgs(&.{ "fold", "dspark", "/tmp/pack", "--adapter", "/tmp/ad", "--block-size", "17" }, null));
     try t.expectError(error.BadFlagValue, parseArgs(&.{ "fold", "dspark", "/tmp/pack", "--adapter", "/tmp/ad", "--block-size", "abc" }, null));
     try t.expectError(error.UnknownFlag, parseArgs(&.{ "fold", "dspark", "/tmp/pack", "--adapter", "/tmp/ad", "--bogus", "1" }, null));
+    try t.expectError(error.UnknownFlag, parseArgs(&.{ "fold", "dspark", "/tmp/pack", "--adapter", "/tmp/ad", "--bogus" }, null));
+    try t.expectError(error.UnknownFlag, parseArgs(&.{ "fold", "dspark", "/tmp/pack", "extra", "--adapter", "/tmp/ad" }, null));
+    try t.expectError(error.MissingFlagValue, parseArgs(&.{ "fold", "dspark", "/tmp/pack", "--adapter" }, null));
 }
