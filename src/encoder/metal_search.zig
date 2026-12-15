@@ -4038,19 +4038,19 @@ test "metal_search: PAIR1 beam search handles cold rates n=32,34,38 and extreme 
     const s = mlx.gpuStream();
     const dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = @import("sushi_exl3").codebook_tables.indexOf("pair1-w16-v1") };
 
-    // 1. Cold rates n=32,34,38 dispatch via warpBeamSource (beam 16, 32) and round-trip bit-exact.
+    // 1. Cold rates n=24..38 dispatch via warpBeamSource (beam 16, 32) and round-trip bit-exact.
     {
         const n_tiles = 8;
         var tiles: [n_tiles * tile_len]f32 = undefined;
         var prng = std.Random.DefaultPrng.init(0x1054_0032);
         for (&tiles) |*v| v.* = @floatCast(prng.random().floatNorm(f64) * 0.85);
-        for ([_]u32{ 32, 34, 38 }) |n| {
+        for ([_]u32{ 24, 26, 28, 30, 32, 34, 38 }) |n| {
             const rate = format.Rate{ .n = n };
             const gp = try t.allocator.alloc(u16, n_tiles * n);
             defer t.allocator.free(gp);
             const gr = try t.allocator.alloc(f32, n_tiles * tile_len);
             defer t.allocator.free(gr);
-            for ([_]u32{ 16, 32 }) |beam| {
+            for ([_]u32{ 16, 32, 64, 128 }) |beam| {
                 try t.expect(pair_kernel.warpBeamEligible(n, beam));
                 try t.expect(pair_kernel.anyBeamEligible(n, beam));
                 pair_beam_override = beam;
@@ -4086,7 +4086,7 @@ test "metal_search: PAIR1 beam search handles cold rates n=32,34,38 and extreme 
         // Tile 3: negative -195.0 uniform
         @memset(tiles[3 * tile_len .. 4 * tile_len], -195.0);
 
-        for ([_]u32{ 32, 40, 48, 64 }) |n| {
+        for ([_]u32{ 24, 28, 32, 40, 48, 64 }) |n| {
             const rate = format.Rate{ .n = n };
             const gp = try t.allocator.alloc(u16, n_tiles * n);
             defer t.allocator.free(gp);
