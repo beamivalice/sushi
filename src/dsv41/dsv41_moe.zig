@@ -571,9 +571,9 @@ fn routedWithShared(sc: *Scope, sl: SharedLayer, out_dt: mlx.mlx_dtype, limit: c
         shared_lora = cfg;
     }
     // `shared_nax` runs the same `16x32x16` NAX MMA and fixed split-K across `rows = 1..16`, so rows
-    // keep their one-row bytes at every width even under `sc.rows.exact`. Only `9..16`-row routed NAX
+    // keep their one-row bytes at every width even under `sc.rows.exact`. Only `5..16`-row routed NAX
     // changes sum order relative to 1-row decode and stays gated on `lm_head_nax`.
-    const allow_routed_nax = sc.rows.lm_head_nax and dim(x, 0) > @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX));
+    const allow_routed_nax = sc.rows.lm_head_nax and dim(x, 0) >= @as(usize, @intCast(exl3.policy.ROUTED_NAX_I8_MIN_ROWS));
     const y = try exl3.rate_groups.moeDecodeClampedSharedFusedWith(sc.s, x, rb, flat, scores, k, out_dt, se, limit, .{
         .expand = epi,
         .keep = keep,
