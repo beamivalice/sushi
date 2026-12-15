@@ -21,6 +21,7 @@ const builtin = @import("builtin");
 const governor_mod = @import("../ssd_io_governor.zig");
 const store = @import("store.zig");
 const io_util = @import("../io_util.zig");
+const timeline = @import("../timeline_trace.zig");
 
 pub const max_workers: usize = 16;
 pub const default_workers: usize = 16;
@@ -174,6 +175,10 @@ const BatchCtx = struct {
     engine: *IoEngine,
     reqs: []ReadReq,
     parts: usize,
+    trace_enabled: bool = false,
+    trace_iovecs: std.atomic.Value(u64) = .init(0),
+    trace_gap_bytes: std.atomic.Value(u64) = .init(0),
+    trace_bytes: std.atomic.Value(u64) = .init(0),
 };
 
 pub const IoEngine = struct {
@@ -223,6 +228,8 @@ pub const IoEngine = struct {
     /// Total worker entries into batches (tests assert exact-count wakeups).
     workers_entered: std.atomic.Value(u64) = .init(0),
     flush_runs: std.atomic.Value(u64) = .init(0),
+    /// Accumulated P2 flush yield sleep nanoseconds (populated only when `SUSHI_TIMELINE_TRACE` is active).
+    flush_yielded_ns: std.atomic.Value(u64) = .init(0),
 
     test_hook: ?TestHook = null,
 
@@ -305,6 +312,11 @@ pub const IoEngine = struct {
     /// Reads every request, `min(reqs.len, w_max)` parts wide, offset-sorted per part (`reqs` is sorted in place).
     /// `.busy` (background only): the governor had no background slot, or a P0 read is in flight; nothing was read.
     pub fn preadBatch(self: *IoEngine, reqs: []ReadReq, prio: Prio) BatchResult {
+        return self.preadBatchLayer(reqs, prio, -1, "");
+    }
+
+    /// Like `preadBatch`, attributing the `ssd.kv_p0_pread` timeline span to `layer` and `dev` when tracing is enabled.
+    pub fn preadBatchLayer(self: *IoEngine, reqs: []ReadReq, prio: Prio, layer: i32, dev: []const u8) BatchResult {
         if (reqs.len == 0) return .ok;
         switch (prio) {
             .p0 => self.gov.enterP0(),
@@ -314,11 +326,29 @@ pub const IoEngine = struct {
             .p0 => self.gov.exitP0(),
             .bg => self.gov.releaseBgRead(),
         };
+        const tl_on = timeline.enabled();
+        const tl_t0 = if (tl_on) timeline.nowNs() else 0;
         sortReqs(reqs);
         const parts = @min(reqs.len, self.w_max);
-        var ctx: BatchCtx = .{ .engine = self, .reqs = reqs, .parts = parts };
+        var ctx: BatchCtx = .{ .engine = self, .reqs = reqs, .parts = parts, .trace_enabled = tl_on };
         _ = self.batches.fetchAdd(1, .monotonic);
         const ok = self.runParts(&ctx, parts);
+        if (tl_on and prio == .p0) {
+            const tl_end = timeline.nowNs();
+            const dur = if (tl_end > tl_t0) tl_end - tl_t0 else 0;
+            const dev_label = if (dev.len > 0) dev else "default";
+            timeline.recordKvP0Pread(
+                tl_t0,
+                dur,
+                layer,
+                ctx.trace_bytes.load(.monotonic),
+                reqs.len,
+                ctx.trace_iovecs.load(.monotonic),
+                ctx.trace_gap_bytes.load(.monotonic),
+                @intCast(parts),
+                dev_label,
+            );
+        }
         return if (ok) .ok else .io_error;
     }
 
@@ -328,6 +358,10 @@ pub const IoEngine = struct {
         const hi = (part + 1) * n / ctx.parts;
         const slice = ctx.reqs[lo..hi];
         const allow_bridge = !(if (comptime builtin.is_test) ctx.engine.test_hook != null else false);
+        const tl_on = ctx.trace_enabled;
+        var part_iovecs: u64 = 0;
+        var part_gap_bytes: u64 = 0;
+        var part_bytes: u64 = 0;
         var ok = true;
         var i: usize = 0;
         while (i < slice.len) {
@@ -358,8 +392,19 @@ pub const IoEngine = struct {
                 }
             }
             if (bridges > 0) _ = ctx.engine.gap_bridges.fetchAdd(bridges, .monotonic);
+            if (tl_on) {
+                const gap_b = bridges * page_len;
+                part_iovecs += iov_slots;
+                part_gap_bytes += gap_b;
+                part_bytes += run_bytes -| gap_b;
+            }
             if (!ctx.engine.readRun(slice[i..j])) ok = false;
             i = j;
+        }
+        if (tl_on) {
+            _ = ctx.trace_iovecs.fetchAdd(part_iovecs, .monotonic);
+            _ = ctx.trace_gap_bytes.fetchAdd(part_gap_bytes, .monotonic);
+            _ = ctx.trace_bytes.fetchAdd(part_bytes, .monotonic);
         }
         return ok;
     }
@@ -667,6 +712,8 @@ pub const IoEngine = struct {
                     .more => backoff_ns = 100_000,
                     .blocked => {
                         // A read is in flight: sleep (woken early by stop), doubling up to 2 ms.
+                        const tl_on = timeline.enabled();
+                        const y_t0 = if (tl_on) timeline.nowNs() else 0;
                         self.fl_mu.lockUncancelable(io);
                         if (!self.fl_stop) {
                             self.fl_cv.waitTimeout(io, &self.fl_mu, .{ .duration = .{
@@ -675,6 +722,10 @@ pub const IoEngine = struct {
                             } }) catch {};
                         }
                         self.fl_mu.unlock(io);
+                        if (tl_on) {
+                            const y_end = timeline.nowNs();
+                            if (y_end > y_t0) _ = self.flush_yielded_ns.fetchAdd(y_end - y_t0, .monotonic);
+                        }
                         backoff_ns = @min(backoff_ns * 2, 2_000_000);
                     },
                 }

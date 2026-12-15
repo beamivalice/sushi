@@ -7,6 +7,7 @@
 const std = @import("std");
 const io_mod = @import("../expert_io.zig");
 const io_util = @import("../io_util.zig");
+const timeline = @import("../timeline_trace.zig");
 const quant = @import("../expert_quant.zig");
 const expert_drop = @import("../expert_drop.zig");
 const prefetch_plan = @import("../prefetch_plan.zig");
@@ -752,6 +753,9 @@ pub const Prefetcher = struct {
             return;
         }
         if (self.host.allSpecReady(layer, occurrences, map)) {
+            if (timeline.enabled()) {
+                if (parked_idx) |pi| self.host.layers[layer].route_trace.pf_wasted += self.parked[pi].want_len;
+            }
             self.setLayerHeld(layer, false);
             _ = self.dropParkedForLayer(layer, true);
             if (self.touches(layer)) {
@@ -767,6 +771,7 @@ pub const Prefetcher = struct {
                 self.setLayerHeld(layer, true);
                 return;
             }
+            if (timeline.enabled()) self.host.layers[layer].route_trace.pf_wasted += slot.want_len;
             _ = self.dropParkedForLayer(layer, true);
         }
         if (active_reading and self.host.anyMissIn(layer, occurrences, self.reading_experts[0..self.reading_count])) {
@@ -801,6 +806,10 @@ pub const Prefetcher = struct {
                 var offsets_buf: [prefetch_plan.candidates_max][quant.component_count]u32 = undefined;
                 var lens_buf: [prefetch_plan.candidates_max][quant.component_count]u32 = undefined;
                 const want_len = copyMatchingStaged(slot, occurrences, &want_buf, &offsets_buf, &lens_buf);
+                if (timeline.enabled()) {
+                    self.host.layers[layer].route_trace.pf_hit += want_len;
+                    self.host.layers[layer].route_trace.pf_wasted += @as(u64, slot.want_len) -| want_len;
+                }
                 const taken_buf = slot.buf;
                 slot.valid = false;
                 slot.want_len = 0;
@@ -826,6 +835,7 @@ pub const Prefetcher = struct {
                 self.mu.unlock(io);
                 return;
             }
+            if (timeline.enabled()) self.host.layers[layer].route_trace.pf_wasted += slot.want_len;
             _ = self.dropParkedForLayer(layer, true);
         }
 
@@ -843,6 +853,10 @@ pub const Prefetcher = struct {
                 var offsets_buf: [prefetch_plan.candidates_max][quant.component_count]u32 = undefined;
                 var lens_buf: [prefetch_plan.candidates_max][quant.component_count]u32 = undefined;
                 const want_len = copyMatchingStaged(slot, occurrences, &want_buf, &offsets_buf, &lens_buf);
+                if (timeline.enabled()) {
+                    self.host.layers[layer].route_trace.pf_late += want_len;
+                    self.host.layers[layer].route_trace.pf_wasted += @as(u64, slot.want_len) -| want_len;
+                }
                 const taken_buf = slot.buf;
                 slot.valid = false;
                 slot.want_len = 0;
@@ -1086,6 +1100,7 @@ pub const Prefetcher = struct {
         const watch: io_mod.CancelWatch = .{ .ptr = &self.layer_gen[job.layer], .expected = job.gen };
         {
             var plan = try io_mod.FillPlan.init(allocator, spans.items, self.pool.opts.coalesce_max, self.pool.opts.workers, false);
+            plan.layer = @intCast(job.layer);
             defer plan.deinit();
             self.pool.runWithWatch(self.host.fds, &plan, watch) catch |err| switch (err) {
                 error.FillCancelled => {

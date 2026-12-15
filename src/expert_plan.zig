@@ -480,12 +480,26 @@ fn pickCandidateVec(row_logits: []const f32, taken: []const bool, cached: []cons
     return best;
 }
 
+pub const SwapStats = struct {
+    swapped: u32 = 0,
+    dlogit_sum: f64 = 0,
+    starved: u32 = 0,
+};
+
 pub fn substituteMisses(ids: []u16, logits: []const f32, cached: []const bool, tolerance: f32, k: usize, taken: []bool, loading: []bool, starved: []u8) u32 {
-    if (!(tolerance > 0) or k == 0 or k > 32) return 0;
+    return substituteMissesImpl(false, ids, logits, cached, tolerance, k, taken, loading, starved).swapped;
+}
+
+pub fn substituteMissesTracked(ids: []u16, logits: []const f32, cached: []const bool, tolerance: f32, k: usize, taken: []bool, loading: []bool, starved: []u8) SwapStats {
+    return substituteMissesImpl(true, ids, logits, cached, tolerance, k, taken, loading, starved);
+}
+
+fn substituteMissesImpl(comptime track: bool, ids: []u16, logits: []const f32, cached: []const bool, tolerance: f32, k: usize, taken: []bool, loading: []bool, starved: []u8) SwapStats {
+    if (!(tolerance > 0) or k == 0 or k > 32) return .{};
     const experts = cached.len;
     const floor_gap: f32 = @log(1.0 - @min(tolerance, MAX_PICK_TOLERANCE));
     @memset(loading[0..experts], false);
-    var swapped: u32 = 0;
+    var out: SwapStats = .{};
     var row: usize = 0;
     while ((row + 1) * k <= ids.len) : (row += 1) {
         const row_ids = ids[row * k ..][0..k];
@@ -507,6 +521,7 @@ pub fn substituteMisses(ids: []u16, logits: []const f32, cached: []const bool, t
             if (starved[missed] >= PICK_STARVE_LIMIT) {
                 starved[missed] = 0;
                 loading[missed] = true;
+                if (comptime track) out.starved += 1;
                 continue;
             }
             const best = pickCandidateVec(row_logits, taken, cached, loading, missed, floor_gap);
@@ -514,14 +529,18 @@ pub fn substituteMisses(ids: []u16, logits: []const f32, cached: []const bool, t
                 taken[pick] = true;
                 row_ids[pos] = @intCast(pick);
                 starved[missed] +|= 1;
-                swapped += 1;
+                out.swapped += 1;
+                if (comptime track) {
+                    const dlogit = @abs(@as(f64, row_logits[missed]) - @as(f64, row_logits[pick]));
+                    if (std.math.isFinite(dlogit)) out.dlogit_sum += dlogit;
+                }
             } else {
                 starved[missed] = 0;
                 loading[missed] = true;
             }
         }
     }
-    return swapped;
+    return out;
 }
 
 test "biasPenalty: the 8-lane sign select matches the scalar over edge lengths and both signs" {

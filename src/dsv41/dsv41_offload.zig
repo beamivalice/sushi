@@ -20,6 +20,7 @@ const std = @import("std");
 const api = @import("../tensor/api.zig");
 const kv_offload = @import("../kv_offload/mod.zig");
 const governor_mod = @import("../ssd_io_governor.zig");
+const timeline = @import("../timeline_trace.zig");
 const mlx = @import("../mlx.zig");
 const metal_def = @import("../metal_def.zig");
 const dsv41_config = @import("dsv41_config.zig");
@@ -301,6 +302,9 @@ pub const Runtime = struct {
     aborts: std.atomic.Value(u64) = .init(0),
     worker_errors: std.atomic.Value(u64) = .init(0),
     direct_to_ssd_transitions: std.atomic.Value(u64) = .init(0),
+    tl_signal_ts: [64]std.atomic.Value(u64) = @splat(.init(0)),
+    tl_signal_seq: [64]std.atomic.Value(u64) = @splat(.init(0)),
+    tl_signal_layer: [64]std.atomic.Value(i32) = @splat(.init(-1)),
 
     worker: ?std.Thread = null,
 
@@ -1295,6 +1299,10 @@ pub const Runtime = struct {
             try self.waitReady(res.seq);
         } else {
             _ = self.direct_lut_hits.fetchAdd(1, .acq_rel);
+            if (timeline.enabled()) {
+                const now = timeline.nowNs();
+                timeline.recordKvResolve(now, 0, @intCast(kv_src_ord), true, 0, 0, now);
+            }
         }
 
         // Kernel (`dsv41_unpack_picks_slab.metal`) binding contract:
@@ -1435,7 +1443,18 @@ pub const Runtime = struct {
     pub fn waitReady(self: *Runtime, seq: u64) !void {
         if (self.poisoned.load(.acquire)) return error.Poisoned;
         if (api.core_mod.dryOn() or seq == 0) return;
+        const tl_on = timeline.enabled();
+        const tl_t0 = if (tl_on) timeline.nowNs() else 0;
         try api.flushEncoderAndWaitEvent(self.ev_cpu_ready, seq);
+        if (tl_on) {
+            const tl_end = timeline.nowNs();
+            const idx = seq & 63;
+            const matched = self.tl_signal_seq[idx].load(.acquire) == seq;
+            const sig_ts: ?u64 = if (matched) self.tl_signal_ts[idx].load(.monotonic) else null;
+            const layer_id: i32 = if (matched) self.tl_signal_layer[idx].load(.monotonic) else -1;
+            const dur = if (tl_end > tl_t0) tl_end - tl_t0 else 0;
+            timeline.recordKvWaitReady(tl_t0, dur, layer_id, sig_ts);
+        }
         if (self.poisoned.load(.acquire)) return error.Poisoned;
     }
 
@@ -1465,6 +1484,7 @@ pub const Runtime = struct {
         }
         if (self.poisoned.load(.acquire)) return error.Poisoned;
         if (self.worker_errors.load(.acquire) != 0) return error.Dsv41OffloadWorkerError;
+        if (timeline.enabled()) timeline.recordKvPoolSnapshot(-1, self.manager.pool.traceSnap());
     }
 
     fn enqueueJob(self: *Runtime, job: QueuedJob) !void {
@@ -1530,17 +1550,33 @@ pub const Runtime = struct {
 
         if (job.drain_only) return;
 
+        const tl_on = timeline.enabled();
+        const tl_t0 = if (tl_on) timeline.nowNs() else 0;
         var ok = true;
-        self.resolveJob(job) catch {
+        const fres: kv_offload.FetchResult = self.resolveJob(job) catch blk: {
             // Poison BEFORE signaling CPU-ready so `waitReady`/`flushEpoch` never
             // consume garbage phys buffers silently on a failed resolve.
             self.poisoned.store(true, .release);
             self.manager.poison();
             _ = self.worker_errors.fetchAdd(1, .acq_rel);
             ok = false;
+            break :blk .{};
         };
 
         self.ev_cpu_ready.setSignaledValue(job.seq);
+        if (tl_on) {
+            const tl_sig_ts = timeline.nowNs();
+            const layer_id: i32 = @intCast(job.kv_src_ord);
+            const idx = job.seq & 63;
+            self.tl_signal_ts[idx].store(tl_sig_ts, .monotonic);
+            self.tl_signal_layer[idx].store(layer_id, .monotonic);
+            self.tl_signal_seq[idx].store(job.seq, .release);
+            const dur = if (tl_sig_ts > tl_t0) tl_sig_ts - tl_t0 else 0;
+            timeline.recordKvResolve(tl_t0, dur, layer_id, false, fres.hits, fres.misses, tl_sig_ts);
+            if (job.kv_src_ord + 1 == self.n_kv_sources) {
+                timeline.recordKvPoolSnapshot(layer_id, self.manager.pool.traceSnap());
+            }
+        }
         _ = self.jobs_resolved.fetchAdd(1, .acq_rel);
 
         if (!ok or self.poisoned.load(.acquire)) return;
@@ -1549,6 +1585,7 @@ pub const Runtime = struct {
         // Phase-1 host-predictive prefetch (skipped while expert reads are in flight).
         if (self.gov.expert_active.load(.acquire) > 0) {
             _ = self.prefetches_skipped_expert.fetchAdd(1, .acq_rel);
+            if (tl_on) timeline.recordKvP1Prefetch(timeline.nowNs(), 0, @intCast(job.kv_src_ord), 0, 0, self.manager.st.devLabel(), "expert_active");
             return;
         }
         self.predictPrefetch(job);
@@ -1579,7 +1616,7 @@ pub const Runtime = struct {
     /// Worker body: dedup logical rows -> unique pages -> `manager.fetch` -> remap to packed
     /// phys rows in the window slab. Prefill jobs fetch into `prefill_slab_ext` (single slot)
     /// instead of the pool; decode jobs pin via the ring window slot.
-    fn resolveJob(self: *Runtime, job: QueuedJob) !void {
+    fn resolveJob(self: *Runtime, job: QueuedJob) !kv_offload.FetchResult {
         const rps: usize = self.layout.rows_per_slab;
         const topk_src: [*]const i32 = @ptrFromInt(job.topk_ptr);
         const n_elems: usize = job.topk_elems;
@@ -1651,9 +1688,10 @@ pub const Runtime = struct {
         if (job.use_prefill_slab and n_pages > self.prefill_slab_cap) return error.TooManyMisses;
 
         // 3. Fetch compact pages (prefill: stage into dedicated slab; decode: pool + pins).
+        var fres: kv_offload.FetchResult = .{};
         if (job.use_prefill_slab) {
             if (n_pages > 0) {
-                _ = try self.manager.fetchPrefill(job.req_slot, job.kv_src_ord, self.upage_list[0..n_pages], self.upage_phys[0..n_pages], null);
+                fres = try self.manager.fetchPrefill(job.req_slot, job.kv_src_ord, self.upage_list[0..n_pages], self.upage_phys[0..n_pages], null);
                 const dst_all: [*]u8 = self.prefill_slab_ext.ptr;
                 for (0..n_pages) |pi| {
                     const src = self.manager.pool.slabBytes(self.upage_phys[pi]);
@@ -1663,7 +1701,7 @@ pub const Runtime = struct {
             }
         } else {
             if (n_pages > 0) {
-                _ = try self.manager.fetch(job.req_slot, job.kv_src_ord, self.upage_list[0..n_pages], self.upage_phys[0..n_pages], job.win_slot);
+                fres = try self.manager.fetch(job.req_slot, job.kv_src_ord, self.upage_list[0..n_pages], self.upage_phys[0..n_pages], job.win_slot);
             }
         }
 
@@ -1700,6 +1738,7 @@ pub const Runtime = struct {
             @memcpy(ls.prev_pages[0..save_n], self.upage_list[0..save_n]);
         }
         ls.prev_pages_len = save_n;
+        return fres;
     }
 
     // ── Truncate (DSpark verify rollback) ──────────────────────────────────────────────────────

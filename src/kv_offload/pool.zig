@@ -22,6 +22,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const types = @import("types.zig");
+const timeline = @import("../timeline_trace.zig");
 
 pub const PageKey = types.PageKey;
 pub const SlabId = types.SlabId;
@@ -101,6 +102,15 @@ pub const Counters = struct {
     misses: u64 = 0,
     evictions: u64 = 0,
     invalidated: u64 = 0,
+    protected_hits: u64 = 0,
+    probation_hits: u64 = 0,
+    quarantine_hits: u64 = 0,
+    pinned_hits: u64 = 0,
+    pf_issued: u64 = 0,
+    pf_hit: u64 = 0,
+    pf_evicted_unused: u64 = 0,
+    spec_rejected_bytes: u64 = 0,
+    spec_unaccepted_write_bytes: u64 = 0,
 };
 
 pub const Census = struct {
@@ -503,6 +513,7 @@ pub const Pool = struct {
             // First P0 demand use of a P1-prefetched page: clear the prefetch tag without inflating
             // frequency so speculative cold pages do not displace genuinely reused working-set pages.
             s.prefetched = false;
+            self.counters.pf_hit += 1;
             return;
         }
         s.hit_count = if (s.hit_count == 0) 2 else @min(s.hit_count + 1, max_hit_count);
@@ -628,6 +639,8 @@ pub const Pool = struct {
         const s = &self.slabs[cur];
         const was_sealed = s.sealed;
         const was_spec = s.speculative;
+        if (s.prefetched) self.counters.pf_evicted_unused += 1;
+        if (was_spec) self.counters.spec_rejected_bytes += self.page_bytes;
         if (was_sealed) {
             s.sealed = false;
             self.sealed_n -= 1;
@@ -823,6 +836,17 @@ pub const Pool = struct {
 
     // ---------------------------------------------------------------- page access
 
+    inline fn countTierHit(self: *Pool, s: *const Slab) void {
+        if (s.state == .pinned_tail) {
+            self.counters.pinned_hits += 1;
+        } else switch (s.tier) {
+            .protected => self.counters.protected_hits += 1,
+            .probation => self.counters.probation_hits += 1,
+            .spec_quarantine => self.counters.quarantine_hits += 1,
+            .none => self.counters.pinned_hits += 1,
+        }
+    }
+
     /// Pins the page's slab if it is resident. The pin outlives the call; release it with `unpinSlab`.
     pub fn lookupPin(self: *Pool, key: PageKey) ?SlabId {
         self.lock();
@@ -833,6 +857,7 @@ pub const Pool = struct {
         const s = &self.slabs[id];
         if (s.state == .filling) return null;
         _ = s.pin_count.fetchAdd(1, .acq_rel);
+        if (timeline.enabled()) self.countTierHit(s);
         self.noteHit();
         self.touchOnHit(id);
         self.counters.hits += 1;
@@ -905,9 +930,11 @@ pub const Pool = struct {
             if (self.slabs[id].state == .filling) return false;
             phys_out[i] = id;
         }
+        const tl_on = timeline.enabled();
         for (phys_out[0..pages.len], 0..) |id, i| {
             const s = &self.slabs[id];
             _ = s.pin_count.fetchAdd(1, .acq_rel);
+            if (tl_on) self.countTierHit(s);
             if (promote) {
                 if ((i & 7) == 0) self.ageStep();
                 self.noteHit();
@@ -938,6 +965,7 @@ pub const Pool = struct {
         const prefetch_ahead = 8;
         self.lock();
         defer self.unlock();
+        const tl_on = timeline.enabled();
         var res: BatchResult = .{};
         for (pages, 0..) |pg, i| {
             if (i + prefetch_ahead < pages.len) {
@@ -951,6 +979,7 @@ pub const Pool = struct {
                 const id = self.table[pos];
                 const s = &self.slabs[id];
                 _ = s.pin_count.fetchAdd(1, .acq_rel);
+                if (tl_on) self.countTierHit(s);
                 if (is_committed) {
                     self.noteHit();
                     if (!(s.tier == .protected and s.prev == nil)) {
@@ -1006,6 +1035,7 @@ pub const Pool = struct {
             const id = self.table[pos];
             const s = &self.slabs[id];
             _ = s.pin_count.fetchAdd(1, .acq_rel);
+            if (timeline.enabled()) self.countTierHit(s);
             self.noteHit();
             self.touchOnHit(id);
             self.counters.hits += 1;
@@ -1138,6 +1168,7 @@ pub const Pool = struct {
         self.slabs[id].prefetched = true;
         self.probPushHead(id);
         self.counters.misses += 1;
+        self.counters.pf_issued += 1;
         return .{ .slab = id, .hit = false, .evicted = evicted };
     }
 
@@ -1449,6 +1480,7 @@ pub const Pool = struct {
                     self.probPushTail(id);
                 }
             } else {
+                if (!tails and s.speculative) self.counters.spec_rejected_bytes += self.page_bytes;
                 self.dropLocked(id);
             }
             n += 1;
@@ -1480,6 +1512,45 @@ pub const Pool = struct {
         c.prot_cap = self.prot_cap;
         c.scan_mode = self.scan_mode;
         return c;
+    }
+
+    pub fn noteSpecUnacceptedWriteBytes(self: *Pool, bytes: u64) void {
+        if (bytes == 0) return;
+        self.lock();
+        defer self.unlock();
+        self.counters.spec_unaccepted_write_bytes += bytes;
+    }
+
+    pub fn traceSnap(self: *Pool) timeline.KvPoolTraceSnap {
+        self.lock();
+        defer self.unlock();
+        var pinned_tail: u64 = 0;
+        var dirty: u64 = 0;
+        for (self.slabs) |*s| {
+            if (s.state == .pinned_tail) pinned_tail += 1;
+            if (s.dirty) dirty += 1;
+        }
+        const c = self.counters;
+        return .{
+            .protected_pages = self.prot_n,
+            .probation_pages = self.prob_n,
+            .spec_quarantine_pages = self.spec_n,
+            .pinned_tail_pages = pinned_tail,
+            .dirty_pages = dirty,
+            .total_pages = self.n_slabs,
+            .protected_hits = c.protected_hits,
+            .probation_hits = c.probation_hits,
+            .quarantine_hits = c.quarantine_hits,
+            .pinned_hits = c.pinned_hits,
+            .misses = c.misses,
+            .evictions = c.evictions,
+            .scan_mode = self.scan_mode,
+            .pf_issued = c.pf_issued,
+            .pf_hit = c.pf_hit,
+            .pf_evicted_unused = c.pf_evicted_unused,
+            .spec_rejected_bytes = c.spec_rejected_bytes,
+            .spec_unaccepted_write_bytes = c.spec_unaccepted_write_bytes,
+        };
     }
 
     pub fn countersSnapshot(self: *Pool) Counters {

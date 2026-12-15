@@ -240,6 +240,7 @@ pub const FillPlan = struct {
     spans: []FillSpan,
     jobs: []ReadJob,
     bounds: []usize,
+    layer: i32 = -1,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -333,6 +334,10 @@ pub const FillPool = struct {
     accepted: u64 = 0,
     max_depth: usize = 0,
     stats_acc: FillStats = .{},
+    batch_id: u64 = 0,
+    dev_cache_fds: [32]std.c.fd_t = @splat(-1),
+    dev_cache_buf: [32][32]u8 = undefined,
+    dev_cache_len: [32]u8 = @splat(0),
     /// Test seam: runs on the worker after it takes job `index`, before it reads, so a test can hold a read open.
     job_hook: ?*const fn (*FillPool, usize) void = null,
 
@@ -474,6 +479,19 @@ pub const FillPool = struct {
         self.failure = null;
         self.accepted = 0;
         self.max_depth = 0;
+        if (timeline.enabled()) {
+            self.batch_id = timeline.nextBatchId();
+            const n_cache = @min(files.len, self.dev_cache_fds.len);
+            for (0..n_cache) |fi| {
+                if (self.dev_cache_fds[fi] != files[fi]) {
+                    const lbl = timeline.fdDevLabel(files[fi], &self.dev_cache_buf[fi]);
+                    self.dev_cache_fds[fi] = files[fi];
+                    self.dev_cache_len[fi] = @intCast(lbl.len);
+                }
+            }
+        } else {
+            self.batch_id = 0;
+        }
         for (self.workers, 0..) |*w, i| {
             w.end = plan.bounds[i + 1];
             w.pushed = plan.bounds[i];
@@ -715,10 +733,17 @@ pub const FillPool = struct {
         const tl_pread_end = if (tl_on) timeline.nowNs() else 0;
         if (tl_on) {
             const tl_dur = if (tl_pread_end > tl_pread_t0) tl_pread_end - tl_pread_t0 else elapsed;
-            timeline.recordSsdPread(worker, tl_pread_t0, tl_dur, delivered, job.direct, result.done);
+            var local_dev_buf: [32]u8 = undefined;
+            const dev_label: []const u8 = if (job.file < self.dev_cache_fds.len and self.dev_cache_fds[job.file] == files[job.file] and self.dev_cache_len[job.file] > 0)
+                self.dev_cache_buf[job.file][0..self.dev_cache_len[job.file]]
+            else
+                timeline.fdDevLabel(files[job.file], &local_dev_buf);
+            const tl_batch_id: ?u64 = if (self.batch_id != 0) self.batch_id else null;
+            timeline.recordSsdPreadEx(worker, tl_pread_t0, tl_dur, plan.layer, delivered, job.direct, result.done, dev_label, tl_batch_id);
         }
         const tl_copy_t0 = tl_pread_end;
         if (!job.direct) {
+            var reshuffle_ns: u64 = 0;
             var written: usize = 0;
             var k: usize = 0;
             while (k < job.count and written < delivered) : (k += 1) {
@@ -736,7 +761,12 @@ pub const FillPool = struct {
                         if (s1.tile) |tile| {
                             const bytes = 2 * @as(usize, tile.n);
                             io_util.fastCopy(target[head + written ..][0..sl], s1.dst[0..sl]);
+                            const r_t0 = if (tl_on) timeline.nowNs() else 0;
                             layout.tileMajor(u8, s1.dst[0..sl], target[head + written ..][0..sl], tile.it, tile.ot, bytes);
+                            if (tl_on) {
+                                const r_end = timeline.nowNs();
+                                if (r_end > r_t0) reshuffle_ns += r_end - r_t0;
+                            }
                             reshuffled += sl;
                         }
                     }
@@ -746,7 +776,12 @@ pub const FillPool = struct {
                 const take = @min(sl, delivered - written);
                 if (s1.tile) |tile| if (take == sl) {
                     const bytes = 2 * @as(usize, tile.n);
+                    const r_t0 = if (tl_on) timeline.nowNs() else 0;
                     layout.tileMajor(u8, s1.dst[0..sl], target[head + written ..][0..sl], tile.it, tile.ot, bytes);
+                    if (tl_on) {
+                        const r_end = timeline.nowNs();
+                        if (r_end > r_t0) reshuffle_ns += r_end - r_t0;
+                    }
                     reshuffled += sl;
                     written += sl;
                     continue;
@@ -756,7 +791,7 @@ pub const FillPool = struct {
             }
             if (tl_on) {
                 const copy_end = timeline.nowNs();
-                if (copy_end > tl_copy_t0) timeline.recordBounceCopy(worker, tl_copy_t0, copy_end - tl_copy_t0, delivered);
+                if (copy_end > tl_copy_t0) timeline.recordBounceCopyEx(worker, tl_copy_t0, copy_end - tl_copy_t0, plan.layer, delivered, reshuffle_ns);
             }
         }
         self.mu.lockUncancelable(io);
@@ -3211,4 +3246,58 @@ test "expert io FillPool CancelWatch: mid-run watch bump + notifyCancelWatch sto
     const cur = Hook.gen.load(.acquire);
     try pool.runWithWatch(&fds, &plan, .{ .ptr = &Hook.gen, .expected = cur });
     try t.expectEqualSlices(u8, payload, dst);
+}
+
+test "expert io FillPool timeline trace emits ssd.pread with layer/dev/batch_id and cpu.bounce_copy with reshuffle_ns" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root);
+    var path_buf: [std.fs.max_path_bytes:0]u8 = undefined;
+    const trace_path = try std.fmt.bufPrintSentinel(&path_buf, "{s}/expert_io_trace.jsonl", .{root}, 0);
+    try timeline.openPathForTest(trace_path.ptr);
+    defer timeline.closeForTest();
+
+    const tile: TileShape = .{ .it = 4, .ot = 4, .n = 32 };
+    const tile_bytes: usize = 2 * @as(usize, tile.n);
+    const total_bytes: usize = @as(usize, tile.it) * @as(usize, tile.ot) * tile_bytes;
+    const payload = try t.allocator.alloc(u8, total_bytes);
+    defer t.allocator.free(payload);
+    for (payload, 0..) |*b, i| b.* = @intCast((i * 17 + 3) & 0xff);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "tiles.bin", .data = payload });
+    const f = try tmp.dir.openFile(t.io, "tiles.bin", .{});
+    defer f.close(t.io);
+
+    const pool = try FillPool.create(t.allocator, .{ .workers = 1, .queue_capacity = 2, .bounce_cap = 1 << 20, .coalesce_max = 1 << 20 });
+    defer pool.destroy();
+    const dst = try t.allocator.alloc(u8, total_bytes);
+    defer t.allocator.free(dst);
+    const spans = [_]FillSpan{.{ .file = 0, .offset = 0, .len = total_bytes, .dst = dst.ptr, .tile = tile }};
+    var plan = try FillPlan.init(t.allocator, &spans, 1 << 20, 1, false);
+    plan.layer = 7;
+    defer plan.deinit();
+
+    const fds = [_]std.c.fd_t{f.handle};
+    try pool.run(&fds, &plan);
+    timeline.flush();
+
+    try t.expectEqual(@as(u64, 0), timeline.droppedCount());
+    const data = try tmp.dir.readFileAlloc(t.io, "expert_io_trace.jsonl", t.allocator, .limited(64 * 1024));
+    defer t.allocator.free(data);
+
+    var lines: usize = 0;
+    var it = std.mem.tokenizeScalar(u8, data, '\n');
+    while (it.next()) |line| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, line, .{});
+        defer parsed.deinit();
+        try t.expectEqual(@as(i64, 1), parsed.value.object.get("v").?.integer);
+        lines += 1;
+    }
+    try t.expect(lines >= 1);
+    try t.expect(std.mem.indexOf(u8, data, "\"event\":\"ssd.pread\"") != null);
+    try t.expect(std.mem.indexOf(u8, data, "\"layer\":7") != null);
+    try t.expect(std.mem.indexOf(u8, data, "\"batch_id\":") != null);
+    try t.expect(std.mem.indexOf(u8, data, "\"dev\":\"") != null);
 }

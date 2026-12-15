@@ -24,6 +24,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const io_util = @import("../io_util.zig");
 const governor_mod = @import("../ssd_io_governor.zig");
+const timeline = @import("../timeline_trace.zig");
 
 const c = std.c;
 
@@ -407,6 +408,12 @@ pub const Store = struct {
     pwrite_yields: std.atomic.Value(u64) = .init(0),
     /// Largest single `pwritev` issued, in bytes (asserts the flush cap in tests).
     max_chunk_bytes: std.atomic.Value(u64) = .init(0),
+    dev_buf: [32]u8 = undefined,
+    dev_len: u8 = 0,
+
+    pub fn devLabel(self: *const Store) []const u8 {
+        return if (self.dev_len > 0) self.dev_buf[0..self.dev_len] else "default";
+    }
 
     /// Opens (creating) `<root>/kvp/`. `root` itself may be a symlink to another volume (the user's choice);
     /// `kvp/` and everything under it must not be.
@@ -414,6 +421,10 @@ pub const Store = struct {
         if (opts.page_bytes < 4096 or opts.page_bytes % 4096 != 0 or opts.layers == 0 or opts.max_pages == 0) return error.InvalidArgument;
         _ = indexSize(opts.layers, opts.max_pages, 0) catch return error.InvalidArgument;
         const fd = try openKvpDirFd(root, true);
+        var dev_buf: [32]u8 = undefined;
+        const lbl = timeline.fdDevLabel(fd, &dev_buf);
+        const dev_len: u8 = @intCast(lbl.len);
+        if (lbl.ptr != &dev_buf) @memcpy(dev_buf[0..dev_len], lbl);
         return .{
             .gpa = gpa,
             .dir_fd = fd,
@@ -422,6 +433,8 @@ pub const Store = struct {
             .max_pages = opts.max_pages,
             .gov = opts.gov orelse governor_mod.global(),
             .verify_reads = opts.verify_reads,
+            .dev_buf = dev_buf,
+            .dev_len = dev_len,
         };
     }
 
@@ -439,6 +452,10 @@ pub const Store = struct {
             .LOOP => error.SymlinkRejected,
             else => error.DirInvalid,
         };
+        var dev_buf: [32]u8 = undefined;
+        const lbl = timeline.fdDevLabel(fd, &dev_buf);
+        const dev_len: u8 = @intCast(lbl.len);
+        if (lbl.ptr != &dev_buf) @memcpy(dev_buf[0..dev_len], lbl);
         return .{
             .gpa = gpa,
             .dir_fd = fd,
@@ -447,6 +464,8 @@ pub const Store = struct {
             .max_pages = opts.max_pages,
             .gov = opts.gov orelse governor_mod.global(),
             .verify_reads = opts.verify_reads,
+            .dev_buf = dev_buf,
+            .dev_len = dev_len,
         };
     }
 

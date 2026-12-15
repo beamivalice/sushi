@@ -23,6 +23,7 @@ const api = @import("../tensor/api.zig");
 const kv_offload = @import("../kv_offload/mod.zig");
 const kv_quant = @import("../kv_quant.zig");
 const governor_mod = @import("../ssd_io_governor.zig");
+const timeline = @import("../timeline_trace.zig");
 const step5_config = @import("step5_config.zig");
 const step5_slab_layout = @import("step5_slab_layout.zig");
 pub const SlabLayout = step5_slab_layout.SlabLayout;
@@ -287,6 +288,9 @@ pub const Runtime = struct {
     prefetches_skipped_expert: std.atomic.Value(u64) = .init(0),
     aborts: std.atomic.Value(u64) = .init(0),
     worker_errors: std.atomic.Value(u64) = .init(0),
+    tl_signal_ts: [64]std.atomic.Value(u64) = @splat(.init(0)),
+    tl_signal_seq: [64]std.atomic.Value(u64) = @splat(.init(0)),
+    tl_signal_layer: [64]std.atomic.Value(i32) = @splat(.init(-1)),
 
     worker: ?std.Thread = null,
 
@@ -993,7 +997,18 @@ pub const Runtime = struct {
     pub fn waitReady(self: *Runtime, win: *const ResolvedWindow) !void {
         if (api.core_mod.dryOn() or win.seq == 0) return;
         if (self.poisoned.load(.acquire)) return error.Poisoned;
+        const tl_on = timeline.enabled();
+        const tl_t0 = if (tl_on) timeline.nowNs() else 0;
         try api.flushEncoderAndWaitEvent(self.ev_cpu_ready, win.seq);
+        if (tl_on) {
+            const tl_end = timeline.nowNs();
+            const idx = win.seq & 63;
+            const matched = self.tl_signal_seq[idx].load(.acquire) == win.seq;
+            const sig_ts: ?u64 = if (matched) self.tl_signal_ts[idx].load(.monotonic) else null;
+            const layer_id: i32 = if (matched) self.tl_signal_layer[idx].load(.monotonic) else -1;
+            const dur = if (tl_end > tl_t0) tl_end - tl_t0 else 0;
+            timeline.recordKvWaitReady(tl_t0, dur, layer_id, sig_ts);
+        }
         if (self.poisoned.load(.acquire)) return error.Poisoned;
     }
 
@@ -1026,6 +1041,7 @@ pub const Runtime = struct {
         }
         if (self.poisoned.load(.acquire)) return error.Poisoned;
         if (self.worker_errors.load(.acquire) != 0) return error.Step5OffloadWorkerError;
+        if (timeline.enabled()) timeline.recordKvPoolSnapshot(-1, self.manager.pool.traceSnap());
     }
 
     pub fn stats(self: *Runtime) kv_offload.OffloadStats {
@@ -1109,16 +1125,22 @@ pub const Runtime = struct {
         if (job.drain_only) return;
 
         // (B) Resolve tap_ids -> LRU + P0 pread-W16 residual misses -> write remapped phys_ids[w].
+        const tl_on = timeline.enabled();
+        const tl_t0 = if (tl_on) timeline.nowNs() else 0;
         const phys_all: [*]i32 = @ptrCast(@alignCast(self.phys_slab_ext.ptr));
         const win_base: usize = @as(usize, job.win_idx) * @as(usize, self.entries_per_window);
 
         var ok = true;
+        var job_hits_tl: u64 = 0;
+        var job_misses_tl: u64 = 0;
         for (job.reqs[0..job.n_reqs]) |r| {
-            self.resolveOneReq(r, phys_all + win_base + r.phys_elem_offset, job.win_slot) catch {
+            const fres = self.resolveOneReq(r, phys_all + win_base + r.phys_elem_offset, job.win_slot) catch {
                 _ = self.worker_errors.fetchAdd(1, .acq_rel);
                 ok = false;
                 break;
             };
+            job_hits_tl += fres.hits;
+            job_misses_tl += fres.misses;
         }
 
         if (!ok) {
@@ -1127,6 +1149,19 @@ pub const Runtime = struct {
         }
         // (C) Signal GPU Encoder 2 unconditionally (even on error, so Metal never hangs!).
         self.ev_cpu_ready.setSignaledValue(job.seq);
+        if (tl_on) {
+            const tl_sig_ts = timeline.nowNs();
+            const layer_id: i32 = if (job.n_reqs > 0) @intCast(job.reqs[0].sparse_layer) else -1;
+            const idx = job.seq & 63;
+            self.tl_signal_ts[idx].store(tl_sig_ts, .monotonic);
+            self.tl_signal_layer[idx].store(layer_id, .monotonic);
+            self.tl_signal_seq[idx].store(job.seq, .release);
+            const dur = if (tl_sig_ts > tl_t0) tl_sig_ts - tl_t0 else 0;
+            timeline.recordKvResolve(tl_t0, dur, layer_id, false, job_hits_tl, job_misses_tl, tl_sig_ts);
+            if (job.n_reqs > 0 and job.reqs[0].sparse_layer + 1 == self.geometry.offloaded_layers) {
+                timeline.recordKvPoolSnapshot(layer_id, self.manager.pool.traceSnap());
+            }
+        }
         _ = self.jobs_resolved.fetchAdd(1, .acq_rel);
 
         if (!ok or self.poisoned.load(.acquire)) return;
@@ -1134,6 +1169,10 @@ pub const Runtime = struct {
         // (D) Zero-GPU-cost Phase-1 host-predictive prefetch for next sparse layer (skipped when expert_io active!).
         if (self.gov.expert_active.load(.acquire) > 0) {
             _ = self.prefetches_skipped_expert.fetchAdd(1, .acq_rel);
+            if (tl_on) {
+                const layer_id: i32 = if (job.n_reqs > 0) @intCast(job.reqs[0].sparse_layer) else -1;
+                timeline.recordKvP1Prefetch(timeline.nowNs(), 0, layer_id, 0, 0, self.manager.st.devLabel(), "expert_active");
+            }
             return;
         }
         const off_l: usize = self.geometry.offloaded_layers;
@@ -1163,7 +1202,7 @@ pub const Runtime = struct {
     const Vec8I32 = @Vector(8, i32);
     const Vec8U32 = @Vector(8, u32);
 
-    fn resolveOneReq(self: *Runtime, r: QueuedReq, phys_dst: [*]i32, win_slot: ?*kv_offload.window.Slot) !void {
+    fn resolveOneReq(self: *Runtime, r: QueuedReq, phys_dst: [*]i32, win_slot: ?*kv_offload.window.Slot) !kv_offload.FetchResult {
         const tap_src: [*]const i32 = @ptrFromInt(r.tap_ptr);
         const counts_src: [*]const i32 = @ptrFromInt(r.counts_ptr);
         const rows_g: usize = @as(usize, self.g_groups) * @as(usize, r.rows);
@@ -1255,8 +1294,9 @@ pub const Runtime = struct {
         }
 
         // 2. Pin hits + batch P0 pread-W16 misses into `slab_pool`.
+        var fres: kv_offload.FetchResult = .{};
         if (n_unique > 0) {
-            _ = try self.manager.fetch(
+            fres = try self.manager.fetch(
                 r.req_slot,
                 r.sparse_layer,
                 self.dedup_pages[0..n_unique],
@@ -1310,6 +1350,7 @@ pub const Runtime = struct {
         const save_n: u32 = @min(n_unique, self.prev_cap);
         @memcpy(self.prev_pages_buf[hist_idx * self.prev_cap ..][0..save_n], self.dedup_pages[0..save_n]);
         self.prev_pages_len[hist_idx] = save_n;
+        return fres;
     }
 };
 
