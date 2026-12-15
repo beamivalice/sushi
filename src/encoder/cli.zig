@@ -87,9 +87,11 @@ pub const Options = struct {
     trunk: driver.TrunkMode = .gptq,
     fisher_dir: []const u8 = "",
     target_boundaries: []const u8 = "",
-    /// Null when the command line does not say: `--target-boundaries` then implies the compensated target.
+    /// null when the command line does not say: `--target-boundaries` then implies the compensated target.
     target: ?Target = null,
     resuming: bool = false,
+    /// Overlap trunk CPU prep and async shard I/O across layers (default true; opt out with `--single-buffer`).
+    double_buffer: bool = true,
     /// Hy4-Flash and Step-5 only: random trellis codes and RMS-matched scales, no calibration (a dev pack).
     synthetic_codes: bool = false,
     /// Hy4-Flash and Step-5 only: every bank rounded against an identity Hessian (no calibration capture).
@@ -156,7 +158,7 @@ pub const value_flags = [_]struct { []const u8, Flag }{
     .{ "--cpu-threads", .cpu_threads },
 };
 
-pub const switch_flags = [_][]const u8{ "--resume", "--synthetic-codes", "--identity-hessian", "--help", "-h" };
+pub const switch_flags = [_][]const u8{ "--resume", "--single-buffer", "--synthetic-codes", "--identity-hessian", "--help", "-h" };
 
 pub const min_calib_tokens: u32 = 2048;
 pub const max_batch: u32 = 64;
@@ -276,6 +278,9 @@ pub const USAGE =
     \\                        capture; the config's quant blocks say
     \\                        "hessian": "identity"
     \\  --resume              continue an interrupted conversion in --out
+    \\  --single-buffer       DeepSeek-V4.1 only: disable inter-layer double-buffered
+    \\                        trunk prep and async shard writes (lower RAM; the pack
+    \\                        bytes do not depend on it)
     \\  -h, --help            print this text
     \\
     \\vision-affine8:
@@ -751,6 +756,10 @@ pub fn parseArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
             o.resuming = true;
             continue;
         }
+        if (std.mem.eql(u8, a, "--single-buffer")) {
+            o.double_buffer = false;
+            continue;
+        }
         if (std.mem.eql(u8, a, "--synthetic-codes")) {
             o.synthetic_codes = true;
             continue;
@@ -1143,6 +1152,8 @@ fn archRefusal(opts: Options, arch: source.Arch) ?[]const u8 {
         return "DrafterKUnsupported (--drafter-k sets the drafter's rate of Hy4-Flash and DeepSeek-V4.1)";
     if (opts.drafter_experts_n != null and arch != .deepseek_v41)
         return "DrafterExpertsKDsv41Only (--drafter-experts-k sets the DeepSeek-V4.1 DSpark experts' rate)";
+    if (!opts.double_buffer and arch != .deepseek_v41)
+        return "SingleBufferDsv41Only (--single-buffer controls DeepSeek-V4.1 inter-layer double-buffering only)";
     if (opts.trunk_from.len != 0 and (arch == .hy_v4_flash or arch == .deepseek_v41 or arch == .step5_vl))
         return "TrunkFromUnsupported (--trunk-from takes a Qwen3.8-Flash-Next pack's trunk; Hy4-Flash, DeepSeek-V4.1 and Step-5 write theirs from the source)";
     return unhonoredFlag(opts, arch);
@@ -1505,6 +1516,7 @@ fn convertDsv41(allocator: std.mem.Allocator, io: std.Io, opts: Options, model_a
         .factor_precision = opts.factor_precision,
         .batch = opts.batch,
         .resuming = opts.resuming,
+        .double_buffer = opts.double_buffer,
         .version = version,
         .only_layers = if (only.items.len > 0) only.items else null,
         .trunk_rate = rates.trunk,
@@ -1529,6 +1541,8 @@ test "convert cli: defaults and every flag parse" {
     try t.expectEqual(format.Window.w15, o.window);
     try t.expectEqual(@as(u32, 65536), o.calib_tokens);
     try t.expect(!o.resuming);
+    try t.expect(o.double_buffer);
+    try t.expect(!(try expectParse(&.{ "exl3", "--model", "m", "--out", "o", "--single-buffer" })).double_buffer);
     try t.expect(o.trunk_bits == null and o.trunk_group == null);
     try t.expectEqual(driver.TrunkMode.gptq, o.trunk);
     try t.expectEqual(driver.TrunkMode.stored, (try expectParse(&.{ "exl3", "--model", "m", "--out", "o", "--trunk", "stored" })).trunk);

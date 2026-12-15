@@ -14,6 +14,8 @@ const format = api.format;
 const codebook_tables = api.codebook_tables;
 const source = @import("source.zig");
 const convert = @import("convert.zig");
+const metal_search = @import("metal_search.zig");
+const quantize = @import("quantize.zig");
 const hessians = @import("hessians.zig");
 const pack = @import("pack.zig");
 const shard_mod = @import("shard.zig");
@@ -51,6 +53,8 @@ pub const Options = struct {
     batch: usize = 16,
     min_rows: u64 = 64,
     resuming: bool = false,
+    /// Double-buffer trunk CPU prep alongside expert quantization and write shards asynchronously.
+    double_buffer: bool = true,
     version: []const u8,
     /// Only these backbone layers and nothing else (a timing run); the pack is left without `config.json`.
     only_layers: ?[]const u32 = null,
@@ -297,7 +301,375 @@ const TrunkWriter = struct {
             .{ "encoder", self.opts.version },
         });
     }
+
+    fn flushAsync(self: *TrunkWriter, aw: *convert.AsyncWriter, file: []const u8) !void {
+        var k_buf: [16]u8 = undefined;
+        try aw.submitTrunk(&self.builder, file, self.rate.kText(&k_buf), self.opts.version);
+    }
 };
+
+const PreparedLinear = struct {
+    base: []u8,
+    in: usize,
+    out: usize,
+    /// 0 for a normal 2D linear; `o_groups` (>0) for batched `groupedWoA`.
+    groups: usize,
+    prepared: metal_search.Prepared,
+
+    fn deinit(self: *PreparedLinear, a: std.mem.Allocator) void {
+        a.free(self.base);
+        self.prepared.deinit();
+    }
+};
+
+const RawTensor = struct {
+    name: []u8,
+    dtype: []u8,
+    shape: []usize,
+    bytes: []u8,
+
+    fn deinit(self: *RawTensor, a: std.mem.Allocator) void {
+        a.free(self.name);
+        a.free(self.dtype);
+        a.free(self.shape);
+        a.free(self.bytes);
+    }
+};
+
+/// Pure-CPU prepared state of one block's trunk (all on-grid `block_linears` + batched `groupedWoA`
+/// + pre-read `router`/`rest` raw tensors), computed on a background thread while `convertExperts`
+/// saturates the GPU. Produces byte-for-byte identical output to serial `writeBlockTrunk`.
+const PreparedTrunk = struct {
+    a: std.mem.Allocator,
+    linears: std.ArrayList(PreparedLinear) = .empty,
+    raws: std.ArrayList(RawTensor) = .empty,
+    identity: usize = 0,
+
+    fn deinit(self: *PreparedTrunk) void {
+        for (self.linears.items) |*item| item.deinit(self.a);
+        self.linears.deinit(self.a);
+        for (self.raws.items) |*rt| rt.deinit(self.a);
+        self.raws.deinit(self.a);
+    }
+};
+
+fn gramForMinRows(sums: ?*const Sums, key: []const u8, expected_floats: usize, min_rows: u64) error{CaptureSumShape}!?[]const f32 {
+    const sm = sums orelse return null;
+    const g = (try sm.get(key, expected_floats)) orelse return null;
+    if (g.rows < min_rows) return null;
+    return g.gram;
+}
+
+fn fillHessian(dst: []f32, h_in: ?[]const f32, dim: usize) !void {
+    if (h_in) |given| {
+        if (given.len != dst.len) return error.CaptureSumShape;
+        @memcpy(dst, given);
+    } else {
+        @memset(dst, 0);
+        for (0..dim) |i| dst[i * dim + i] = 1;
+    }
+}
+
+fn prepareBlockTrunk(
+    a: std.mem.Allocator,
+    io: std.Io,
+    src: *const source.SafetensorsSource,
+    prep_pool: *pool_mod.Pool,
+    min_rows: u64,
+    prec: gpu_factor.Precision,
+    prefix: []const u8,
+    sums_path: ?[]const u8,
+    sum_prefix: []const u8,
+    groups: usize,
+    perm: []const u32,
+) !PreparedTrunk {
+    var pt = PreparedTrunk{ .a = a };
+    errdefer pt.deinit();
+
+    var sums_opt: ?Sums = if (sums_path) |sp| try Sums.open(a, io, sp) else null;
+    defer if (sums_opt) |*sm| sm.deinit(a);
+    const sums: ?*const Sums = if (sums_opt) |*sm| sm else null;
+
+    var done = std.StringHashMap(void).init(a);
+    defer {
+        var it = done.keyIterator();
+        while (it.next()) |k| a.free(k.*);
+        done.deinit();
+    }
+    const mark = struct {
+        fn one(alloc: std.mem.Allocator, map: *std.StringHashMap(void), name: []const u8) !void {
+            if (map.contains(name)) return;
+            const k = try alloc.dupe(u8, name);
+            errdefer alloc.free(k);
+            try map.put(k, {});
+        }
+        fn basePair(alloc: std.mem.Allocator, map: *std.StringHashMap(void), base: []const u8) !void {
+            var b: [192]u8 = undefined;
+            try one(alloc, map, try std.fmt.bufPrint(&b, "{s}.weight", .{base}));
+            try one(alloc, map, try std.fmt.bufPrint(&b, "{s}.scale", .{base}));
+        }
+    };
+
+    for (block_linears) |l| {
+        var bb: [192]u8 = undefined;
+        var gb: [192]u8 = undefined;
+        var wb: [192]u8 = undefined;
+        const base = try std.fmt.bufPrint(&bb, "{s}.{s}", .{ prefix, l.tail });
+        const loc = src.tensors.get(try std.fmt.bufPrint(&wb, "{s}.weight", .{base})) orelse continue;
+        if (loc.shape.len != 2) continue;
+        const out = loc.shape[0];
+        const in = loc.shape[1];
+        if (out % 128 != 0 or in % 128 != 0) continue;
+
+        const w = try a.alloc(f32, in * out);
+        defer a.free(w);
+        try src.readLinearPublic(a, base, out, in, w);
+        const key = try std.fmt.bufPrint(&gb, "{s}.{s}", .{ sum_prefix, l.gram });
+        const h_in = try gramForMinRows(sums, key, in * in, min_rows);
+        if (h_in == null) pt.identity += 1;
+        const h = try a.alloc(f32, in * in);
+        defer a.free(h);
+        try fillHessian(h, h_in, in);
+        const signs = try quantize.signs(a, drv.sign_seed, base, in + out);
+        defer a.free(signs);
+        const job = [_]metal_search.TensorJob{.{ .w = w, .h = h, .sign_in = signs[0..in], .sign_out = signs[in..] }};
+        var prepared = try metal_search.prepareBatch(a, prep_pool, &job, in, out, .auto, prec);
+        errdefer prepared.deinit();
+        const base_owned = try a.dupe(u8, base);
+        errdefer a.free(base_owned);
+        try mark.basePair(a, &done, base);
+        try pt.linears.append(a, .{ .base = base_owned, .in = in, .out = out, .groups = 0, .prepared = prepared });
+    }
+
+    // Batched `groupedWoA`: prepare all `groups` identical-shape slices in one `prepareBatch`.
+    {
+        var bb: [192]u8 = undefined;
+        var gb: [192]u8 = undefined;
+        var wb: [192]u8 = undefined;
+        const base = try std.fmt.bufPrint(&bb, "{s}.attn.wo_a", .{prefix});
+        const loc = src.tensors.get(try std.fmt.bufPrint(&wb, "{s}.weight", .{base})) orelse return error.SourceTensorMissing;
+        if (groups == 0 or loc.shape.len != 2 or loc.shape[0] % groups != 0) return error.GeometryUnsupported;
+        const rows = loc.shape[0];
+        const in = loc.shape[1];
+        const ol = rows / groups;
+        const w = try a.alloc(f32, in * rows);
+        defer a.free(w);
+        try src.readLinearPublic(a, base, rows, in, w);
+        const key = try std.fmt.bufPrint(&gb, "{s}.wo_a_in", .{sum_prefix});
+        const all = try gramForMinRows(sums, key, groups * in * in, min_rows);
+        if (all == null) pt.identity += 1;
+
+        const parts = try a.alloc([]f32, groups);
+        defer a.free(parts);
+        var parts_n: usize = 0;
+        defer for (parts[0..parts_n]) |p_| a.free(p_);
+        const hs = try a.alloc([]f32, groups);
+        defer a.free(hs);
+        var hs_n: usize = 0;
+        defer for (hs[0..hs_n]) |h_| a.free(h_);
+        const signs_all = try a.alloc([]f32, groups);
+        defer a.free(signs_all);
+        var signs_n: usize = 0;
+        defer for (signs_all[0..signs_n]) |sg_| a.free(sg_);
+        const jobs = try a.alloc(metal_search.TensorJob, groups);
+        defer a.free(jobs);
+
+        for (0..groups) |g| {
+            parts[g] = try a.alloc(f32, in * ol);
+            parts_n += 1;
+            for (0..in) |r| @memcpy(parts[g][r * ol ..][0..ol], w[r * rows + g * ol ..][0..ol]);
+            hs[g] = try a.alloc(f32, in * in);
+            hs_n += 1;
+            try fillHessian(hs[g], if (all) |x| x[g * in * in ..][0 .. in * in] else null, in);
+            var nb: [192]u8 = undefined;
+            const name = try std.fmt.bufPrint(&nb, "{s}@{d}", .{ base, g });
+            signs_all[g] = try quantize.signs(a, drv.sign_seed, name, in + ol);
+            signs_n += 1;
+            jobs[g] = .{ .w = parts[g], .h = hs[g], .sign_in = signs_all[g][0..in], .sign_out = signs_all[g][in..] };
+        }
+        var prepared = try metal_search.prepareBatch(a, prep_pool, jobs, in, ol, .auto, prec);
+        errdefer prepared.deinit();
+        const base_owned = try a.dupe(u8, base);
+        errdefer a.free(base_owned);
+        try mark.basePair(a, &done, base);
+        try pt.linears.append(a, .{ .base = base_owned, .in = in, .out = ol, .groups = groups, .prepared = prepared });
+    }
+
+    // Router rows in stored group order.
+    for ([_][]const u8{ "weight", "bias", "bias_vl" }) |leaf| {
+        var buf: [192]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buf, "{s}.ffn.gate.{s}", .{ prefix, leaf });
+        const loc = src.tensors.get(name) orelse continue;
+        const raw = try src.readAllAlloc(a, name);
+        defer a.free(raw);
+        const out_bytes = try drv.permuteRows(a, raw, loc.shape[0], perm);
+        errdefer a.free(out_bytes);
+        const nm = try a.dupe(u8, name);
+        errdefer a.free(nm);
+        const dt = try a.dupe(u8, loc.dtype);
+        errdefer a.free(dt);
+        const sh = try a.dupe(usize, loc.shape);
+        errdefer a.free(sh);
+        try mark.one(a, &done, name);
+        try pt.raws.append(a, .{ .name = nm, .dtype = dt, .shape = sh, .bytes = out_bytes });
+    }
+
+    // Remaining tensors under `prefix.` in sorted name order.
+    var names = std.ArrayList([]const u8).empty;
+    defer names.deinit(a);
+    var it = src.tensors.keyIterator();
+    while (it.next()) |k| {
+        const name = k.*;
+        if (!std.mem.startsWith(u8, name, prefix) or name.len <= prefix.len or name[prefix.len] != '.') continue;
+        if (done.contains(name) or isRoutedOrEngramTable(name)) continue;
+        try names.append(a, name);
+    }
+    std.mem.sortUnstable([]const u8, names.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lt);
+    for (names.items) |name| {
+        const loc = src.tensors.get(name).?;
+        const raw = try src.readAllAlloc(a, name);
+        errdefer a.free(raw);
+        const nm = try a.dupe(u8, name);
+        errdefer a.free(nm);
+        const dt = try a.dupe(u8, loc.dtype);
+        errdefer a.free(dt);
+        const sh = try a.dupe(usize, loc.shape);
+        errdefer a.free(sh);
+        try pt.raws.append(a, .{ .name = nm, .dtype = dt, .shape = sh, .bytes = raw });
+    }
+    return pt;
+}
+
+const TrunkPrepThread = struct {
+    a: std.mem.Allocator,
+    io: std.Io,
+    src: *const source.SafetensorsSource,
+    prep_pool: *pool_mod.Pool,
+    min_rows: u64,
+    prec: gpu_factor.Precision,
+    prefix: []u8,
+    sums_path: []u8,
+    groups: usize,
+    perm: []const u32,
+    thread: ?std.Thread = null,
+    result: ?PreparedTrunk = null,
+    err: ?anyerror = null,
+
+    fn start(
+        a: std.mem.Allocator,
+        io: std.Io,
+        src: *const source.SafetensorsSource,
+        prep_pool: *pool_mod.Pool,
+        opts: *const Options,
+        prefix: []const u8,
+        sums_path: []const u8,
+        groups: usize,
+        perm: []const u32,
+    ) !*TrunkPrepThread {
+        const self = try a.create(TrunkPrepThread);
+        errdefer a.destroy(self);
+        const px = try a.dupe(u8, prefix);
+        errdefer a.free(px);
+        const sp = try a.dupe(u8, sums_path);
+        errdefer a.free(sp);
+        self.* = .{
+            .a = a,
+            .io = io,
+            .src = src,
+            .prep_pool = prep_pool,
+            .min_rows = opts.min_rows,
+            .prec = opts.factor_precision,
+            .prefix = px,
+            .sums_path = sp,
+            .groups = groups,
+            .perm = perm,
+        };
+        self.thread = try std.Thread.spawn(.{}, TrunkPrepThread.run, .{self});
+        return self;
+    }
+
+    fn run(self: *TrunkPrepThread) void {
+        self.result = prepareBlockTrunk(
+            self.a,
+            self.io,
+            self.src,
+            self.prep_pool,
+            self.min_rows,
+            self.prec,
+            self.prefix,
+            self.sums_path,
+            self.prefix,
+            self.groups,
+            self.perm,
+        ) catch |e| {
+            self.err = e;
+            return;
+        };
+    }
+
+    fn take(self: *TrunkPrepThread) !PreparedTrunk {
+        if (self.thread) |th| {
+            th.join();
+            self.thread = null;
+        }
+        if (self.err) |e| return e;
+        const res = self.result.?;
+        self.result = null;
+        return res;
+    }
+
+    fn deinit(self: *TrunkPrepThread) void {
+        if (self.thread) |th| {
+            th.join();
+            self.thread = null;
+        }
+        if (self.result) |*r| {
+            r.deinit();
+            self.result = null;
+        }
+        self.a.free(self.prefix);
+        self.a.free(self.sums_path);
+        self.a.destroy(self);
+    }
+};
+
+fn finishPreparedTrunk(tw: *TrunkWriter, pt: *PreparedTrunk) !void {
+    tw.identity += pt.identity;
+    for (pt.linears.items) |*item| {
+        if (item.groups == 0) {
+            var res: [1]quantize.Quantized = undefined;
+            try metal_search.finishBatch(tw.a, tw.s, tw.pool, &item.prepared, tw.rate, trunk_dec, tw.opts.pin_pass, &tw.stages, &res, null);
+            defer res[0].deinit(tw.a);
+            try tw.addBank(item.base, .{ .trellis = res[0].packed_out, .suh = res[0].suh, .svh = res[0].svh }, &.{}, item.in, item.out, tw.rate);
+        } else {
+            const g = item.groups;
+            const results = try tw.a.alloc(quantize.Quantized, g);
+            defer tw.a.free(results);
+            try metal_search.finishBatch(tw.a, tw.s, tw.pool, &item.prepared, tw.rate, trunk_dec, tw.opts.pin_pass, &tw.stages, results, null);
+            defer for (results) |*q| q.deinit(tw.a);
+            const tiles = (item.in / 16) * (item.out / 16) * tw.rate.n;
+            const tr = try tw.a.alloc(u16, g * tiles);
+            defer tw.a.free(tr);
+            const suh = try tw.a.alloc(u16, g * item.in);
+            defer tw.a.free(suh);
+            const svh = try tw.a.alloc(u16, g * item.out);
+            defer tw.a.free(svh);
+            for (results, 0..) |q, gi| {
+                @memcpy(tr[gi * tiles ..][0..tiles], q.packed_out);
+                @memcpy(suh[gi * item.in ..][0..item.in], q.suh);
+                @memcpy(svh[gi * item.out ..][0..item.out], q.svh);
+            }
+            try tw.addBank(item.base, .{ .trellis = tr, .suh = suh, .svh = svh }, &.{g}, item.in, item.out, tw.rate);
+        }
+    }
+    for (pt.raws.items) |rt| {
+        try tw.builder.add(rt.name, rt.dtype, rt.shape, rt.bytes);
+    }
+}
 
 fn isRoutedOrEngramTable(name: []const u8) bool {
     return std.mem.indexOf(u8, name, ".ffn.experts.") != null or std.mem.indexOf(u8, name, ".engram.embed.") != null;
@@ -340,7 +712,7 @@ const ExpertUnit = struct {
     file: []const u8,
 };
 
-fn convertExperts(a: std.mem.Allocator, io: std.Io, s: mlx.mlx_stream, out: std.Io.Dir, src: *const source.SafetensorsSource, cfg: *const dsv_cfg.Config, opts: *const Options, unit: ExpertUnit) !convert.LayerStats {
+fn convertExperts(a: std.mem.Allocator, io: std.Io, s: mlx.mlx_stream, out: std.Io.Dir, src: *const source.SafetensorsSource, cfg: *const dsv_cfg.Config, opts: *const Options, unit: ExpertUnit, async_writer: ?*convert.AsyncWriter) !convert.LayerStats {
     const hidden: usize = cfg.dim;
     const ids = try readRoutes(a, io, unit.routes_path, unit.experts);
     defer a.free(ids);
@@ -378,6 +750,8 @@ fn convertExperts(a: std.mem.Allocator, io: std.Io, s: mlx.mlx_stream, out: std.
         .classes = unit.classes,
         .arch = .deepseek_v41,
         .naming = .{ .nest = unit.nest, .file = unit.file, .pair_major = true },
+        .double_buffer = opts.double_buffer,
+        .async_writer = async_writer,
     }, rh.hessianSource());
 }
 
@@ -780,6 +1154,10 @@ pub fn run(a: std.mem.Allocator, io: std.Io, s: mlx.mlx_stream, opts: Options, s
 
     const pool = try pool_mod.Pool.init(a, @max(1, @min(pool_mod.cpuCount(), 16) - 1));
     defer pool.deinit();
+    const trunk_prep_pool = if (opts.double_buffer) try pool_mod.Pool.init(a, @max(1, @min(pool_mod.cpuCount(), 8) / 2)) else null;
+    defer if (trunk_prep_pool) |tp| tp.deinit();
+    var async_writer = convert.AsyncWriter.init(a, io, out);
+    defer async_writer.deinit();
     var summary = Summary{};
 
     const layers: []const u32 = opts.only_layers orelse blk: {
@@ -827,7 +1205,18 @@ pub fn run(a: std.mem.Allocator, io: std.Io, s: mlx.mlx_stream, opts: Options, s
         };
         const perm = try rate_plan.permutation(a, classes);
         defer a.free(perm);
-        if (!exists(io, out, ef)) {
+        const need_experts = !exists(io, out, ef);
+        const need_trunk = !exists(io, out, tf);
+        var trunk_prep: ?*TrunkPrepThread = null;
+        defer if (trunk_prep) |tp| tp.deinit();
+        if (opts.double_buffer and need_trunk) {
+            const sums_path = try std.fmt.allocPrint(a, "{s}/trunk-{d:0>2}.safetensors", .{ opts.capture_dir, layer });
+            defer a.free(sums_path);
+            var pb: [32]u8 = undefined;
+            const prefix = try std.fmt.bufPrint(&pb, "layers.{d}", .{layer});
+            trunk_prep = try TrunkPrepThread.start(a, io, &src, trunk_prep_pool.?, &opts, prefix, sums_path, cfg.o_groups, perm);
+        }
+        if (need_experts) {
             var nest_buf: [64]u8 = undefined;
             const rows_path = try std.fmt.allocPrint(a, "{s}/mlp-in-{d:0>2}.bf16", .{ opts.capture_dir, layer });
             defer a.free(rows_path);
@@ -843,27 +1232,35 @@ pub fn run(a: std.mem.Allocator, io: std.Io, s: mlx.mlx_stream, opts: Options, s
                 .classes = classes,
                 .nest = try std.fmt.bufPrint(&nest_buf, "model.layers.{d}", .{layer}),
                 .file = ef,
-            });
+            }, if (opts.double_buffer) &async_writer else null);
             addStats(&summary, stats);
             sayStages(sink, "layer experts", layer, &stats.stages, seconds(started, io));
             say(sink, "layer {d}: {d} experts, identity Hessians gate/up {d}, down {d}", .{ layer, stats.experts, stats.gate_up_identity, stats.down_identity });
         }
-        if (!exists(io, out, tf)) {
+        if (need_trunk) {
             const t0 = std.Io.Timestamp.now(io, .awake);
-            const sums_path = try std.fmt.allocPrint(a, "{s}/trunk-{d:0>2}.safetensors", .{ opts.capture_dir, layer });
-            defer a.free(sums_path);
-            var sums = try Sums.open(a, io, sums_path);
-            defer sums.deinit(a);
             var tw = TrunkWriter.init(a, s, &src, pool, &opts, opts.trunk_rate);
             defer tw.deinit();
-            var pb: [32]u8 = undefined;
-            const prefix = try std.fmt.bufPrint(&pb, "layers.{d}", .{layer});
-            try writeBlockTrunk(&tw, io, out, prefix, &sums, prefix, cfg.o_groups, perm, tf);
+            if (trunk_prep) |tp| {
+                var pt = try tp.take();
+                defer pt.deinit();
+                try finishPreparedTrunk(&tw, &pt);
+                try tw.flushAsync(&async_writer, tf);
+            } else {
+                const sums_path = try std.fmt.allocPrint(a, "{s}/trunk-{d:0>2}.safetensors", .{ opts.capture_dir, layer });
+                defer a.free(sums_path);
+                var sums = try Sums.open(a, io, sums_path);
+                defer sums.deinit(a);
+                var pb: [32]u8 = undefined;
+                const prefix = try std.fmt.bufPrint(&pb, "layers.{d}", .{layer});
+                try writeBlockTrunk(&tw, io, out, prefix, &sums, prefix, cfg.o_groups, perm, tf);
+            }
             summary.trunk_identity += tw.identity;
             sayStages(sink, "layer trunk", layer, &tw.stages, seconds(t0, io));
         }
         summary.layers_written += 1;
     }
+    try async_writer.wait();
     if (opts.only_layers != null) return summary;
 
     if (cfg.n_mtp > 0 and cfg.dspark.block > 0) try convertStages(a, io, s, &opts, &cfg, &src, out, pool, &summary, sink);
@@ -975,7 +1372,7 @@ fn convertStages(a: std.mem.Allocator, io: std.Io, s: mlx.mlx_stream, opts: *con
                 .classes = classes,
                 .nest = try std.fmt.bufPrint(&nest_buf, "mtp.{d}", .{si}),
                 .file = ef,
-            });
+            }, null);
             addStats(summary, stats);
             sayStages(sink, "stage experts", si, &stats.stages, seconds(t0, io));
         }
@@ -1845,7 +2242,7 @@ test "encoder v41: convertExperts rejects route count not divisible by top_k" {
         .nest = "layers.0",
         .file = "unused.safetensors",
     };
-    try testing.expectError(error.CaptureRowsMismatch, convertExperts(a, io, undefined, tmp.dir, undefined, &cfg, &opts, unit));
+    try testing.expectError(error.CaptureRowsMismatch, convertExperts(a, io, undefined, tmp.dir, undefined, &cfg, &opts, unit, null));
 }
 
 test "encoder v41: decodeTokensBin handles unaligned little-endian bytes and rejects non-u32-multiple lengths" {
@@ -1856,4 +2253,185 @@ test "encoder v41: decodeTokensBin handles unaligned little-endian bytes and rej
     defer a.free(decoded);
     try testing.expectEqualSlices(u32, &.{ 0x04030201, 0x12345678 }, decoded);
     try testing.expectError(error.CaptureRowsMismatch, decodeTokensBin(a, raw[1..7]));
+}
+
+test "encoder v41: double-buffer PreparedTrunk CPU prep matches single-buffer bit-for-bit and preserves policyKey" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // 1. policyKey must be identical for double_buffer=true vs false so --resume hot-swaps seamlessly.
+    const o_db = Options{ .model_dir = "m", .out_dir = "o", .capture_dir = "c", .rate = .{ .n = 40 }, .version = "v1", .double_buffer = true };
+    const o_sb = Options{ .model_dir = "m", .out_dir = "o", .capture_dir = "c", .rate = .{ .n = 40 }, .version = "v1", .double_buffer = false };
+    const k_db = try policyKey(a, &o_db, 1024);
+    defer a.free(k_db);
+    const k_sb = try policyKey(a, &o_sb, 1024);
+    defer a.free(k_sb);
+    try testing.expectEqualStrings(k_sb, k_db);
+
+    // 2. Build a synthetic source checkpoint + trunk-00.safetensors capture sums (100% pure CPU, zero GPU).
+    var src_dir = try tmp.dir.createDirPathOpen(io, "src", .{ .open_options = .{ .iterate = true } });
+    defer src_dir.close(io);
+    var prng = std.Random.DefaultPrng.init(0x2026_db77);
+    const rand = prng.random();
+    const dim: usize = 128;
+    const groups: usize = 2;
+
+    var sb = pack.ShardBuilder.init(a);
+    defer sb.deinit();
+    const addBf16 = struct {
+        fn run(alloc: std.mem.Allocator, b: *pack.ShardBuilder, r: std.Random, name: []const u8, shape: []const usize) !void {
+            var n: usize = 1;
+            for (shape) |d| n *= d;
+            const buf = try alloc.alloc(u16, n);
+            defer alloc.free(buf);
+            for (buf) |*v| {
+                const f: f32 = @floatCast(r.floatNorm(f64) * 0.25);
+                v.* = @truncate(@as(u32, @bitCast(f)) >> 16);
+            }
+            try b.add(name, "BF16", shape, std.mem.sliceAsBytes(buf));
+        }
+    }.run;
+    // Two block_linears (one with real Gram, one falling back to identity) + grouped wo_a + router + extra norm + skipped expert.
+    try addBf16(a, &sb, rand, "layers.0.attn.wq_a.weight", &.{ dim, dim });
+    try addBf16(a, &sb, rand, "layers.0.ffn.shared_experts.w2.weight", &.{ dim, dim });
+    try addBf16(a, &sb, rand, "layers.0.attn.wo_a.weight", &.{ groups * dim, dim });
+    try addBf16(a, &sb, rand, "layers.0.ffn.gate.weight", &.{ 4, dim });
+    try addBf16(a, &sb, rand, "layers.0.attn.norm.weight", &.{dim});
+    try addBf16(a, &sb, rand, "layers.0.ffn.experts.0.w1.weight", &.{ dim, dim });
+    try sb.flush(io, src_dir, "model.safetensors", &.{});
+
+    // Write trunk-00.safetensors with PSD Grams for `layers.0.attn_in` and `layers.0.wo_a_in` (leaving `shared_act` missing -> identity=1).
+    var cap_sb = pack.ShardBuilder.init(a);
+    defer cap_sb.deinit();
+    const makePsd = struct {
+        fn run(alloc: std.mem.Allocator, r: std.Random, d: usize, g_cnt: usize) ![]f32 {
+            const out = try alloc.alloc(f32, g_cnt * d * d);
+            @memset(out, 0);
+            for (0..g_cnt) |gi| {
+                const base = out[gi * d * d ..][0 .. d * d];
+                // A^T A + 0.5 I with 16 random rows -> guaranteed SPD.
+                for (0..16) |_| {
+                    var row: [128]f32 = undefined;
+                    for (0..d) |j| row[j] = @floatCast(r.floatNorm(f64) * 0.1);
+                    for (0..d) |i| for (0..d) |j| {
+                        base[i * d + j] += row[i] * row[j];
+                    };
+                }
+                for (0..d) |i| base[i * d + i] += 0.5;
+            }
+            return out;
+        }
+    }.run;
+    const g_attn = try makePsd(a, rand, dim, 1);
+    defer a.free(g_attn);
+    const g_woa = try makePsd(a, rand, dim, groups);
+    defer a.free(g_woa);
+    try cap_sb.add("layers.0.attn_in", "F32", &.{ dim, dim }, std.mem.sliceAsBytes(g_attn));
+    try cap_sb.add("layers.0.wo_a_in", "F32", &.{ groups, dim, dim }, std.mem.sliceAsBytes(g_woa));
+    const rows_i64: i64 = 128;
+    try cap_sb.add("layers.0.attn_in.rows", "I64", &.{1}, std.mem.asBytes(&rows_i64));
+    try cap_sb.add("layers.0.wo_a_in.rows", "I64", &.{1}, std.mem.asBytes(&rows_i64));
+    try cap_sb.flush(io, tmp.dir, "trunk-00.safetensors", &.{});
+
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+    const sums_path = try std.fmt.allocPrint(a, "{s}/trunk-00.safetensors", .{dir_path});
+    defer a.free(sums_path);
+
+    var src = try source.SafetensorsSource.open(a, io, src_dir);
+    defer src.deinit();
+    const prep_pool = try pool_mod.Pool.init(a, 2);
+    defer prep_pool.deinit();
+    const perm = [_]u32{ 3, 1, 2, 0 };
+    const opts = Options{
+        .model_dir = dir_path,
+        .out_dir = dir_path,
+        .capture_dir = dir_path,
+        .rate = .{ .n = 40 },
+        .min_rows = 64,
+        .factor_precision = .f64,
+        .version = "test",
+    };
+
+    // Run double-buffer background TrunkPrepThread.
+    const tp = try TrunkPrepThread.start(a, io, &src, prep_pool, &opts, "layers.0", sums_path, groups, &perm);
+    defer tp.deinit();
+    var pt = try tp.take();
+    defer pt.deinit();
+
+    // Expected: 2 block_linears (wq_a, shared_experts.w2) + 1 batched groupedWoA (groups=2), identity=1 (shared_act missing).
+    try testing.expectEqual(@as(usize, 1), pt.identity);
+    try testing.expectEqual(@as(usize, 3), pt.linears.items.len);
+    try testing.expectEqualStrings("layers.0.attn.wq_a", pt.linears.items[0].base);
+    try testing.expectEqualStrings("layers.0.ffn.shared_experts.w2", pt.linears.items[1].base);
+    try testing.expectEqualStrings("layers.0.attn.wo_a", pt.linears.items[2].base);
+    try testing.expectEqual(groups, pt.linears.items[2].groups);
+
+    // Compare every prepared linear bit-for-bit against single-buffer serial `prepareBatch`.
+    var sums = try Sums.open(a, io, sums_path);
+    defer sums.deinit(a);
+    const serial_specs = [_]struct { base: []const u8, gram: ?[]const u8 }{
+        .{ .base = "layers.0.attn.wq_a", .gram = "layers.0.attn_in" },
+        .{ .base = "layers.0.ffn.shared_experts.w2", .gram = null },
+    };
+    for (serial_specs, 0..) |sp, idx| {
+        const w = try a.alloc(f32, dim * dim);
+        defer a.free(w);
+        try src.readLinearPublic(a, sp.base, dim, dim, w);
+        const h = try a.alloc(f32, dim * dim);
+        defer a.free(h);
+        const h_in = if (sp.gram) |gk| try gramForMinRows(&sums, gk, dim * dim, opts.min_rows) else null;
+        try fillHessian(h, h_in, dim);
+        const sg = try quantize.signs(a, drv.sign_seed, sp.base, 2 * dim);
+        defer a.free(sg);
+        const job = [_]metal_search.TensorJob{.{ .w = w, .h = h, .sign_in = sg[0..dim], .sign_out = sg[dim..] }};
+        var ref = try metal_search.prepareBatch(a, prep_pool, &job, dim, dim, .auto, .f64);
+        defer ref.deinit();
+        const got = &pt.linears.items[idx].prepared;
+        try testing.expectEqualSlices(f32, ref.reg[0].inner, got.reg[0].inner);
+        try testing.expectEqualSlices(f32, ref.reg[0].suh, got.reg[0].suh);
+        try testing.expectEqualSlices(f32, ref.reg[0].svh, got.reg[0].svh);
+        try testing.expectEqualSlices(f32, ref.l[0], got.l[0]);
+    }
+    // Compare batched groupedWoA bit-for-bit against serial per-group `prepareBatch`.
+    {
+        const w_all = try a.alloc(f32, dim * groups * dim);
+        defer a.free(w_all);
+        try src.readLinearPublic(a, "layers.0.attn.wo_a", groups * dim, dim, w_all);
+        const all_g = (try gramForMinRows(&sums, "layers.0.wo_a_in", groups * dim * dim, opts.min_rows)).?;
+        const part = try a.alloc(f32, dim * dim);
+        defer a.free(part);
+        const got = &pt.linears.items[2].prepared;
+        for (0..groups) |gi| {
+            for (0..dim) |r| @memcpy(part[r * dim ..][0..dim], w_all[r * groups * dim + gi * dim ..][0..dim]);
+            const h = try a.alloc(f32, dim * dim);
+            defer a.free(h);
+            try fillHessian(h, all_g[gi * dim * dim ..][0 .. dim * dim], dim);
+            var nb: [64]u8 = undefined;
+            const nm = try std.fmt.bufPrint(&nb, "layers.0.attn.wo_a@{d}", .{gi});
+            const sg = try quantize.signs(a, drv.sign_seed, nm, 2 * dim);
+            defer a.free(sg);
+            const job = [_]metal_search.TensorJob{.{ .w = part, .h = h, .sign_in = sg[0..dim], .sign_out = sg[dim..] }};
+            var ref = try metal_search.prepareBatch(a, prep_pool, &job, dim, dim, .auto, .f64);
+            defer ref.deinit();
+            try testing.expectEqualSlices(f32, ref.reg[0].inner, got.reg[gi].inner);
+            try testing.expectEqualSlices(f32, ref.reg[0].suh, got.reg[gi].suh);
+            try testing.expectEqualSlices(f32, ref.reg[0].svh, got.reg[gi].svh);
+            try testing.expectEqualSlices(f32, ref.l[0], got.l[gi]);
+        }
+    }
+    // Verify router (permuted) and rest (norm included, routed expert excluded).
+    try testing.expectEqual(@as(usize, 2), pt.raws.items.len);
+    try testing.expectEqualStrings("layers.0.ffn.gate.weight", pt.raws.items[0].name);
+    try testing.expectEqualStrings("layers.0.attn.norm.weight", pt.raws.items[1].name);
+    const gate_raw = try src.readAllAlloc(a, "layers.0.ffn.gate.weight");
+    defer a.free(gate_raw);
+    const gate_perm = try drv.permuteRows(a, gate_raw, 4, &perm);
+    defer a.free(gate_perm);
+    try testing.expectEqualSlices(u8, gate_perm, pt.raws.items[0].bytes);
+    const norm_raw = try src.readAllAlloc(a, "layers.0.attn.norm.weight");
+    defer a.free(norm_raw);
+    try testing.expectEqualSlices(u8, norm_raw, pt.raws.items[1].bytes);
 }
