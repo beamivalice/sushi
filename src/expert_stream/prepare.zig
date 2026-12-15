@@ -219,8 +219,8 @@ pub fn PrepareFor(comptime Deps: type) type {
         pub fn prepareHost(self: *Engine, layer_index: u16, occurrences: []const u16) !Prepared {
             if (layer_index >= self.layers.len) return error.ExpertLayerOutOfRange;
             if (!self.layers[layer_index].active) return error.ExpertLayerAbsent;
-            self.prefetchWait(layer_index);
             self.drainPendingReaders();
+            self.prefetchClaimRoute(layer_index, occurrences);
             return prepareSlab(self, layer_index, occurrences, false);
         }
 

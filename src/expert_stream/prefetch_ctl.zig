@@ -344,6 +344,21 @@ pub fn PrefetchCtlFor(comptime Engine: type) type {
             pf.waitLayer(layer);
         }
 
+        pub fn prefetchDetachForEncode(self: *Engine, layer: u16) void {
+            const pf = self.prefetcher orelse return;
+            pf.detachForEncode(layer);
+        }
+
+        pub fn prefetchClaimSpec(self: *Engine, layer: u16, occurrences: []const u16, map: []const i32) void {
+            const pf = self.prefetcher orelse return;
+            pf.claimForSpec(layer, occurrences, map);
+        }
+
+        pub fn prefetchClaimRoute(self: *Engine, layer: u16, occurrences: []const u16) void {
+            const pf = self.prefetcher orelse return;
+            pf.claimForRoute(layer, occurrences);
+        }
+
         /// Blocks until every prefetch job is done.
         pub fn prefetchQuiesce(self: *Engine) void {
             const pf = self.prefetcher orelse return;

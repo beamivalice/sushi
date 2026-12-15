@@ -122,7 +122,7 @@ pub fn SpecFor(comptime Engine: type) type {
             if (layer_index >= self.layers.len) return false;
             const layer = &self.layers[layer_index];
             if (!layer.active) return false;
-            self.prefetchWait(layer_index);
+            self.prefetchClaimSpec(layer_index, occurrences, map);
             if (fill_marks.live.load(.acquire) != 0) return false;
             if (layer.borrowed or (self.warm_cache_only and !self.plan.resident)) return false;
             const gl = layer.grouped orelse return false;
@@ -223,7 +223,7 @@ pub fn SpecFor(comptime Engine: type) type {
         /// lent nor resident, its slabs all there.
         fn groupedLayer(self: *Engine, layer_index: u16) ?*LayerState {
             if (layer_index >= self.layers.len) return null;
-            self.prefetchWait(layer_index);
+            self.prefetchDetachForEncode(layer_index);
             const layer = &self.layers[layer_index];
             if (layer.grouped == null) return null;
             if (!layer.active or layer.borrowed or layer.resident_map.ctx != null or layer.slabs.len != quant.component_count) return null;

@@ -604,6 +604,8 @@ pub const Experts = union(enum) {
         penalty_host: ?*const fn (ctx: *anyopaque, layer: usize, out: []f32) anyerror!bool = null,
         /// Pure predicate: whether `penalty_host` will apply a penalty on `layer` (checked in dry recordings too).
         has_penalty: ?*const fn (ctx: *anyopaque, layer: usize) bool = null,
+        /// Pure predicate: whether expert cache residency is tight (<50% resident), gating NAX 1-row prefetch.
+        tight_residency: ?*const fn (ctx: *anyopaque) bool = null,
         /// Host copy of the layer's `--expert-cache-bias` penalty (`[experts]`) for prefetch ranking; false when off or busy.
         prefetch_penalty: ?*const fn (ctx: *anyopaque, layer: usize, out: []f32) bool = null,
         /// Fixes GPU cache maps in place at load before dry plan recording.
