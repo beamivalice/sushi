@@ -2163,7 +2163,7 @@ pub const Queue = struct {
         }
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
-        var next_m4 = probeMetal4(q.raw_dev);
+        const next_m4 = probeMetal4(q.raw_dev);
         var next_q: id = null;
         var next_unretained: bool = false;
         if (next_m4 == null) {
