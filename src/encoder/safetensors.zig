@@ -1,6 +1,5 @@
 const std = @import("std");
 
-pub const tiles = aligned(@embedFile("fixtures/exl3_encode_tiles.safetensors"));
 pub const pinpass = aligned(@embedFile("fixtures/exl3_encode_pinpass.safetensors"));
 pub const tensor = aligned(@embedFile("fixtures/exl3_encode_tensor.safetensors"));
 pub const sources = aligned(@embedFile("fixtures/exl3_encode_sources.safetensors"));

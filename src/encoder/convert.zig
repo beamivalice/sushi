@@ -1228,7 +1228,7 @@ test "convert: a tiny layer converts to a shard that decodes near its source, an
     var out_dir = t.tmpDir(.{});
     defer out_dir.cleanup();
     const rate = format.Rate{ .n = 48 };
-    const dec = format.Decode{ .codebook = .mcg, .window = .w12 };
+    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
     var fixed = FixedHessians{ .rows = 500, .scale = 40 };
     const stats = try convertQwenLayer(
         t.allocator,
@@ -1301,7 +1301,7 @@ test "convert: the MTP head's layer reads mtp.* and writes the mtp shard with th
         0,
         true,
         .{ .experts = tiny.experts, .hidden = tiny.hidden, .inter = tiny.inter },
-        .{ .rate = .{ .n = 32 }, .dec = .{ .codebook = .mcg, .window = .w12 }, .provenance = &prov },
+        .{ .rate = .{ .n = 32 }, .dec = .{ .codebook = .spec1, .window = .w12, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") }, .provenance = &prov },
         null,
     );
     try t.expectEqual(@as(usize, tiny.experts), stats.gate_up_identity);
@@ -1329,7 +1329,7 @@ test "convert: expert groups of any size write the same shard bytes" {
     defer src.deinit();
 
     const rate = format.Rate{ .n = 48 };
-    const dec = format.Decode{ .codebook = .mcg, .window = .w12 };
+    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
     var shards: [3][]u8 = undefined;
     var made: usize = 0;
     defer for (shards[0..made]) |raw| t.allocator.free(raw);
@@ -1365,7 +1365,7 @@ test "convert: a layer under the default policy is the pin-64 layer, and not the
     var src = try source.SafetensorsSource.open(t.allocator, io, src_dir.dir);
     defer src.deinit();
 
-    const base = Policy{ .rate = .{ .n = 48 }, .dec = .{ .codebook = .mcg, .window = .w12 } };
+    const base = Policy{ .rate = .{ .n = 48 }, .dec = .{ .codebook = .spec1, .window = .w12, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") } };
     var shards: [3][]u8 = undefined;
     var made: usize = 0;
     defer for (shards[0..made]) |raw| t.allocator.free(raw);
@@ -1406,7 +1406,7 @@ test "convert: a rate-grouped layer writes each expert at its group's rates with
     var src = try source.SafetensorsSource.open(t.allocator, io, src_dir.dir);
     defer src.deinit();
     const geom = Geometry{ .experts = tiny.experts, .hidden = tiny.hidden, .inter = tiny.inter };
-    const dec = format.Decode{ .codebook = .mcg, .window = .w12 };
+    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
     const wide = format.Rate{ .n = 48 };
     const narrow = format.Rate{ .n = 32 };
 
@@ -1464,7 +1464,7 @@ test "convert: an output Fisher moves each expert's error out of the channels it
     defer src.deinit();
     const geom = Geometry{ .experts = tiny.experts, .hidden = tiny.hidden, .inter = tiny.inter };
     const rate = format.Rate{ .n = 32 };
-    const dec = format.Decode{ .codebook = .mcg, .window = .w12 };
+    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
 
     var lf = fisher_mod.LayerFisher{
         .allocator = t.allocator,
@@ -1592,7 +1592,7 @@ test "convert: the compensated target is W when the BF16 path agrees, moves the 
     var src = try source.SafetensorsSource.open(t.allocator, io, src_dir.dir);
     defer src.deinit();
     const geom = Geometry{ .experts = tiny.experts, .hidden = tiny.hidden, .inter = tiny.inter };
-    const policy = Policy{ .rate = .{ .n = 32 }, .dec = .{ .codebook = .mcg, .window = .w12 }, .batch = 1 };
+    const policy = Policy{ .rate = .{ .n = 32 }, .dec = .{ .codebook = .spec1, .window = .w12, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") }, .batch = 1 };
 
     var shards: [3]ReadShard = undefined;
     var made: usize = 0;
@@ -1702,7 +1702,7 @@ test "convert: Ahead.step uses batch_gate_up/batch_down across all units, matche
         var out_dir = t.tmpDir(.{});
         defer out_dir.cleanup();
         var hs = CountingHs{};
-        const policy = Policy{ .rate = .{ .n = 32 }, .dec = .{ .codebook = .mcg, .window = .w12 }, .batch = bs, .min_rows = 64 };
+        const policy = Policy{ .rate = .{ .n = 32 }, .dec = .{ .codebook = .spec1, .window = .w12, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") }, .batch = bs, .min_rows = 64 };
         _ = try convertQwenLayer(t.allocator, io, out_dir.dir, &src, 0, false, geom, policy, hs.asSource());
         try t.expectEqual(@as(usize, 0), hs.gu_single);
         try t.expectEqual(@as(usize, 0), hs.down_single);
@@ -1720,7 +1720,7 @@ test "convert: Ahead.step uses batch_gate_up/batch_down across all units, matche
         var out_dir = t.tmpDir(.{});
         defer out_dir.cleanup();
         var hs = CountingHs{ .rows_return = 0 };
-        const policy = Policy{ .rate = .{ .n = 32 }, .dec = .{ .codebook = .mcg, .window = .w12 }, .batch = 2, .min_rows = 0 };
+        const policy = Policy{ .rate = .{ .n = 32 }, .dec = .{ .codebook = .spec1, .window = .w12, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") }, .batch = 2, .min_rows = 0 };
         const st_zero = try convertQwenLayer(t.allocator, io, out_dir.dir, &src, 0, false, geom, policy, hs.asSource());
         try t.expectEqual(@as(usize, tiny.experts), st_zero.gate_up_identity);
         try t.expectEqual(@as(usize, tiny.experts), st_zero.down_identity);
@@ -1731,7 +1731,7 @@ test "convert: Ahead.step uses batch_gate_up/batch_down across all units, matche
         var out_dir = t.tmpDir(.{});
         defer out_dir.cleanup();
         var hs = CountingHs{ .rows_return = 16 };
-        const policy = Policy{ .rate = .{ .n = 32 }, .dec = .{ .codebook = .mcg, .window = .w12 }, .batch = 2, .min_rows = 64 };
+        const policy = Policy{ .rate = .{ .n = 32 }, .dec = .{ .codebook = .spec1, .window = .w12, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") }, .batch = 2, .min_rows = 64 };
         const st_cap = try convertQwenLayer(t.allocator, io, out_dir.dir, &src, 0, false, geom, policy, hs.asSource());
         try t.expectEqual(@as(usize, tiny.experts), st_cap.gate_up_identity);
         try t.expectEqual(@as(usize, tiny.experts), st_cap.down_identity);

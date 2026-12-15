@@ -3,7 +3,7 @@
 //! routed rows of `mlp-in-LL` (`route-LL`), their down Hessians from the source expert's clamped SwiGLU over the same
 //! rows, then the LDLQ and the PAIR1 search at the planned rates, written as rate groups with the router in group
 //! order. The trunk linears take their Hessians from the stored X^T X sums (`trunk-LL`) and round to SPEC1 K4, the
-//! head to K6, the embedding to MLX affine 4-bit. The DSpark stages are calibrated in process: their forward runs over
+//! head to K6, the embedding to affine 4-bit. The DSpark stages are calibrated in process: their forward runs over
 //! the stored main rows (`dspark-in-LL`), and their experts round to PAIR1 K2, their trunk to the trunk's rate.
 const std = @import("std");
 const io_util = @import("mlx_host").io_util;

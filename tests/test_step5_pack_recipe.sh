@@ -67,7 +67,7 @@ for l in range(n_layers):
             assert not p.exists(), f"unexpected {pat} on dense layer {l}"
 PY
 
-encode=("$BENTO" exl3 --model "$SRC" --capture "$RUN/cap/calib" --out "$RUN/pack" --expert-codebook stq-pair1 \
+encode=("$BENTO" pack --model "$SRC" --capture "$RUN/cap/calib" --out "$RUN/pack" --expert-codebook pair1 \
     --experts-k 4 --trunk stq --trunk-k 5)
 step encode "${encode[@]}"
 (cd "$RUN/pack" && shasum -a 256 ./*.json ./*.safetensors) > "$RUN/pack.sha256"

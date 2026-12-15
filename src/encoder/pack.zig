@@ -618,7 +618,7 @@ pub fn writeNgramTable(
 }
 
 pub const ExpertQuantSpec = struct {
-    format: []const u8 = "exl3",
+    format: []const u8 = "stq",
     k_text: []const u8,
     codebook: []const u8,
     window: u32,
@@ -1049,7 +1049,7 @@ test "pack: config gains the quantization block, the n-gram table and the expert
     ;
     var overrides = [_]Override{.{ .base = @constCast("language_model.lm_head"), .bits = 8, .group = 128 }};
     const prov = [_][2][]const u8{ .{ "quantizer", "ldlq-rotated" }, .{ "calib_tokens", "65536" } };
-    const out = try buildConfig(t.allocator, src_cfg, 8, 64, &overrides, .{}, .{ .k_text = "2.5", .codebook = "mcg", .window = 15, .provenance = &prov });
+    const out = try buildConfig(t.allocator, src_cfg, 8, 64, &overrides, .{}, .{ .k_text = "2.5", .codebook = "spec1", .window = 15, .table = "spec1-w15", .digest = "37f72431", .provenance = &prov });
     defer t.allocator.free(out);
     const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, out, .{});
     defer parsed.deinit();
@@ -1062,7 +1062,7 @@ test "pack: config gains the quantization block, the n-gram table and the expert
     try t.expect(root.get("quantization_config") != null);
     try t.expectEqualStrings("ngram_table.bin", root.get("ngram_table").?.object.get("file").?.string);
     const eq = root.get("expert_quant").?.object;
-    try t.expectEqualStrings("exl3", eq.get("format").?.string);
+    try t.expectEqualStrings("stq", eq.get("format").?.string);
     try t.expectEqual(@as(f64, 2.5), eq.get("k").?.float);
     try t.expectEqual(@as(i64, 15), eq.get("window").?.integer);
     try t.expectEqualStrings("65536", eq.get("calib_tokens").?.string);
@@ -1092,21 +1092,22 @@ test "pack: config gains the quantization block, the n-gram table and the expert
 
 test "pack: a table codebook's stamp names its table and digest, and the engine's config parser takes it" {
     const t = std.testing;
-    const dec = exl3.format.Decode{ .codebook = .std1, .window = .w15, .table = exl3.codebook_tables.indexOf("std1") };
+    const dec = exl3.format.Decode{ .codebook = .spec1, .window = .w15, .table = exl3.codebook_tables.indexOf("spec1-w15") };
     const out = try buildConfig(t.allocator, "{\"model_type\":\"qwen4_exp\"}", 8, 64, &.{}, null, expertQuant(dec, "3", &.{}));
     defer t.allocator.free(out);
     const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, out, .{});
     defer parsed.deinit();
     const eq = parsed.value.object.get("expert_quant").?.object;
     try t.expectEqualStrings("stq", eq.get("format").?.string);
-    try t.expectEqualStrings("std1", eq.get("codebook_table").?.string);
-    try t.expectEqualStrings("c5dba171", eq.get("codebook_digest").?.string);
+    try t.expectEqualStrings("spec1-w15", eq.get("codebook_table").?.string);
+    try t.expectEqualStrings("37f72431", eq.get("codebook_digest").?.string);
     const spec = try exl3.parseExpertQuant(parsed.value.object);
     try t.expectEqual(@as(u32, 48), spec.rate.n);
     try t.expectEqual(dec.table, spec.table);
-    const mcg = expertQuant(.{ .codebook = .mcg, .window = .w15 }, "2", &.{});
-    try t.expectEqualStrings("exl3", mcg.format);
-    try t.expect(mcg.table == null and mcg.digest == null);
+    const p1 = expertQuant(.{ .codebook = .pair1, .window = .w16, .table = exl3.codebook_tables.indexOf("pair1-w16-v1") }, "2", &.{});
+    try t.expectEqualStrings("stq", p1.format);
+    try t.expectEqualStrings("pair1-w16-v1", p1.table.?);
+    try t.expectEqualStrings("c089b4eb", p1.digest.?);
 }
 
 fn modelsRoot(buf: []u8, name: []const u8) error{SkipZigTest}![]const u8 {
@@ -1208,7 +1209,7 @@ test "pack: a file read in chunks gives the bytes of one read, and a short file 
 
 test "pack: a config states an unquantized n-gram table as 16 bits, group 0" {
     const t = std.testing;
-    const out = try buildConfig(t.allocator, "{\"model_type\":\"qwen4_exp\"}", 8, 64, &.{}, .{ .bits = 16, .group = 0 }, .{ .k_text = "5", .codebook = "mcg", .window = 15 });
+    const out = try buildConfig(t.allocator, "{\"model_type\":\"qwen4_exp\"}", 8, 64, &.{}, .{ .bits = 16, .group = 0 }, .{ .k_text = "5", .codebook = "spec1", .window = 15, .table = "spec1-w15", .digest = "37f72431" });
     defer t.allocator.free(out);
     const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, out, .{});
     defer parsed.deinit();

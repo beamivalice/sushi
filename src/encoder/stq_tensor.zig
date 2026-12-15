@@ -134,26 +134,19 @@ pub fn parseRateText(text: []const u8) ?format.Rate {
     return parseRateFloat(k);
 }
 
-/// Accepts both bare (`spec1`, `pair1`, `std1`, `mcg`, `mul1`) and family-prefixed (`stq-*`, `exl3-*`) codebook names.
+/// Accepts bare (`spec1`, `pair1`) and `stq-`-prefixed (`stq-spec1`, `stq-pair1`) codebook names only.
 pub fn parseCodebookName(text: []const u8) ?format.Codebook {
-    const families = [_]struct { []const u8, []const format.Codebook }{
-        .{ "exl3-", &.{ .mcg, .mul1 } },
-        .{ "stq-", &.{ .std1, .spec1, .pair1 } },
-    };
-    for (families) |f| {
-        if (!std.mem.startsWith(u8, text, f[0])) continue;
-        const cb = format.Codebook.fromName(text[f[0].len..]) orelse return null;
-        return if (std.mem.indexOfScalar(format.Codebook, f[1], cb) != null) cb else null;
-    }
-    const cb = format.Codebook.fromName(text) orelse return null;
+    const bare = if (std.mem.startsWith(u8, text, "stq-")) text["stq-".len..] else text;
+    const cb = format.Codebook.fromName(bare) orelse return null;
     return switch (cb) {
-        .spec1, .pair1, .std1, .mcg, .mul1 => cb,
-        .alpha => null,
+        .spec1, .pair1 => cb,
+        .std1, .mcg, .mul1, .alpha => null,
     };
 }
 
-/// Validates and fills defaults for a `(rate, codebook, table, window)` tuple.
+/// Validates and fills defaults for a `(rate, codebook, table, window)` tuple (`pair1` or `spec1` only).
 pub fn resolveDecodeSpec(rate: format.Rate, cb: format.Codebook, table_name: []const u8, window_opt: ?format.Window) !format.Decode {
+    if (cb != .pair1 and cb != .spec1) return error.CodebookUnsupported;
     var table: ?*const codebook_tables.Table = null;
     if (table_name.len > 0) {
         table = codebook_tables.lookup(table_name) orelse return error.Exl3CodebookTableUnknown;
@@ -164,14 +157,9 @@ pub fn resolveDecodeSpec(rate: format.Rate, cb: format.Codebook, table_name: []c
         win = .w16;
         if (format.pair1Pair(rate) == null) return error.Pair1RateUnsupported;
         if (table == null) table = codebook_tables.lookup("pair1-w16-v1");
-    } else if (cb == .spec1) {
+    } else {
         if (window_opt == null) win = if (table) |tb| tb.window else .w16;
         if (table == null) table = codebook_tables.lookup(if (win == .w16) "spec1-w16" else "spec1-w15");
-    } else if (cb == .std1) {
-        if (window_opt == null) win = .w15;
-        if (table == null) table = codebook_tables.lookup("std1");
-    } else {
-        if (window_opt == null) win = .w15;
     }
     if (win.bits() < 12 or win.bits() > 16) return error.WindowUnsupported;
     if (table) |tb| {
@@ -552,14 +540,14 @@ const StqTensorMeta = struct {
         } else null;
         const dec: format.Decode = .{ .codebook = self.codebook, .window = self.window, .table = tid };
         switch (self.codebook) {
-            .spec1, .std1 => {
+            .spec1 => {
                 if (tid == null) return error.Exl3CodebookTableUnknown;
                 if (dec.hashMask(rate) == null) return error.Exl3CodebookTableRateMissing;
             },
             .pair1 => {
                 if (self.codebook.pair(rate) == null) return error.Exl3CodebookTableRateMissing;
             },
-            .mcg, .mul1, .alpha => {},
+            .std1, .mcg, .mul1, .alpha => return error.CodebookUnsupported,
         }
         return dec;
     }
@@ -1153,7 +1141,6 @@ fn quantizeOneFile(
     var widest_rate: format.Rate = opts.rate;
     var shard_dec: format.Decode = opts.dec;
     var mixed_dec = false;
-    var any_stq_codec = false;
     const trellis_suffix = if (pm) ".trellis_pm" else ".trellis";
 
     for (entries) |en| {
@@ -1300,7 +1287,6 @@ fn quantizeOneFile(
             if (spec.rate.n > widest_rate.n) widest_rate = spec.rate;
             if (!decEql(shard_dec, spec.dec)) mixed_dec = true;
         }
-        if (std.mem.eql(u8, shard_mod.formatName(spec.dec.codebook), "stq")) any_stq_codec = true;
 
         if (stq_count > 0) try stq_meta.append(allocator, ',');
         try stq_meta.print(allocator, "{f}:{{\"orig_shape\":[", .{std.json.fmt(en.name, .{})});
@@ -1350,7 +1336,7 @@ fn quantizeOneFile(
     var meta_pairs = std.ArrayList([2][]const u8).empty;
     defer meta_pairs.deinit(allocator);
     if (mixed_dec) {
-        try meta_pairs.append(allocator, .{ "format", if (any_stq_codec) "stq" else "exl3" });
+        try meta_pairs.append(allocator, .{ "format", "stq" });
         try meta_pairs.append(allocator, .{ "stq_version", stq_version });
         try meta_pairs.append(allocator, .{ "codebook", "mixed" });
     } else {
@@ -2089,11 +2075,18 @@ test "stq_tensor: parseRuleSpec, parseRecipeJson, and resolveTensorSpec handle m
     try t.expectEqual(format.Codebook.spec1, ok_override.dec.codebook);
     try t.expectEqual(@as(u32, 96), ok_override.rate.n);
 
-    // Direct resolveDecodeSpec callers cannot bypass the 12..16 window floor.
-    try t.expectError(error.WindowUnsupported, resolveDecodeSpec(.{ .n = 64 }, .mcg, "", .w8));
-    try t.expectError(error.WindowUnsupported, resolveDecodeSpec(.{ .n = 64 }, .mul1, "", .w11));
+    // Direct resolveDecodeSpec callers cannot bypass the 12..16 window floor or select retired codebooks.
+    try t.expectError(error.CodebookUnsupported, resolveDecodeSpec(.{ .n = 64 }, .mcg, "", .w15));
+    try t.expectError(error.CodebookUnsupported, resolveDecodeSpec(.{ .n = 64 }, .mul1, "", .w15));
+    try t.expectError(error.CodebookUnsupported, resolveDecodeSpec(.{ .n = 64 }, .std1, "", .w15));
     try t.expectError(error.WindowUnsupported, resolveDecodeSpec(.{ .n = 64 }, .spec1, "", .w11));
-    try t.expectError(error.WindowUnsupported, resolveDecodeSpec(.{ .n = 64 }, .std1, "", .w10));
+    for ([_][]const u8{ "mcg", "mul1", "std1", "exl3-mcg", "exl3-mul1", "stq-std1" }) |retired| {
+        try t.expect(parseCodebookName(retired) == null);
+    }
+    try t.expectEqual(format.Codebook.pair1, parseCodebookName("pair1").?);
+    try t.expectEqual(format.Codebook.pair1, parseCodebookName("stq-pair1").?);
+    try t.expectEqual(format.Codebook.spec1, parseCodebookName("spec1").?);
+    try t.expectEqual(format.Codebook.spec1, parseCodebookName("stq-spec1").?);
 }
 
 test "stq_tensor: findHessianEntry and findSliceHessianEntry return arena-backed TensorEntry.name" {

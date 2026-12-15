@@ -908,7 +908,7 @@ pub fn tinyOptions(model_dir: []const u8, out_dir: []const u8, again: bool) Opti
         .model_dir = model_dir,
         .out_dir = out_dir,
         .rate = .{ .n = 32 },
-        .dec = .{ .codebook = .mcg, .window = .w12 },
+        .dec = .{ .codebook = .spec1, .window = .w12, .table = api.codebook_tables.indexOf("spec1-w15") },
         .calib_sha256 = "abc123",
         .calib_tokens = 4096,
         .resuming = again,
@@ -1008,8 +1008,8 @@ test "driver: a tiny Qwen source becomes a complete pack, and a second run into 
 }
 
 test "driver: the default pin pass is 64, stamped on the shards, and 128 is the unstamped full search" {
-    try std.testing.expectEqual(@as(u32, 64), (Options{ .model_dir = "", .out_dir = "", .rate = .{ .n = 32 }, .dec = .{ .codebook = .mcg }, .version = "" }).pin_pass);
-    try std.testing.expectEqual(@as(u32, 64), (convert.Policy{ .rate = .{ .n = 32 }, .dec = .{ .codebook = .mcg } }).pin_pass);
+    try std.testing.expectEqual(@as(u32, 64), (Options{ .model_dir = "", .out_dir = "", .rate = .{ .n = 32 }, .dec = .{ .codebook = .spec1, .window = .w15, .table = api.codebook_tables.indexOf("spec1-w15") }, .version = "" }).pin_pass);
+    try std.testing.expectEqual(@as(u32, 64), (convert.Policy{ .rate = .{ .n = 32 }, .dec = .{ .codebook = .spec1, .window = .w15, .table = api.codebook_tables.indexOf("spec1-w15") } }).pin_pass);
 }
 
 test "driver: a shortened pin pass is stamped on its shards and config, and a resume at any other refuses" {
@@ -1197,7 +1197,7 @@ test "driver: a rate plan over another pack's trunk writes table-codebook rate g
     const out_path = try tmpPath(t.allocator, &work, "pack");
     defer t.allocator.free(out_path);
     var opts = tinyOptions(model, out_path, false);
-    opts.dec = .{ .codebook = .std1, .window = .w15, .table = api.codebook_tables.indexOf("std1") };
+    opts.dec = .{ .codebook = .spec1, .window = .w15, .table = api.codebook_tables.indexOf("spec1-w15") };
     opts.plan = &plan;
     opts.trunk_from = served_path;
     opts.trunk = .stored;
@@ -1268,7 +1268,7 @@ test "driver: a rate plan over the trunk written from the source reorders the ro
     const out_path = try tmpPath(t.allocator, &work, "pack");
     defer t.allocator.free(out_path);
     var opts = tinyOptions(model, out_path, false);
-    opts.dec = .{ .codebook = .std1, .window = .w15, .table = api.codebook_tables.indexOf("std1") };
+    opts.dec = .{ .codebook = .spec1, .window = .w15, .table = api.codebook_tables.indexOf("spec1-w15") };
     opts.plan = &plan;
     var fake = Fake{};
     defer fake.deinit();

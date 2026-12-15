@@ -4,8 +4,8 @@
 #   1. `zig build bento` builds `zig-out/bin/bento` without compiling `sushi`.
 #   2. `bento` links ZERO `libmlxc`, `libmlx`, `libjaccl`, `libc++`, `libwebp`, `/opt/homebrew/`, or `mlx*` symbols.
 #   3. `sushi` sheds `Accelerate.framework` alongside `sushi_encoder`.
-#   4. `bento --help`, `bento --version`, `bento convert --help`, `bento exl3 --help`, `bento stq --help`
-#      all work cleanly, and removed `sushi convert` exits non-zero with a 1-line pointer to `bento` (no execv shim).
+#   4. `bento` clean verb tree (`pack`, `quant`, `dequant`, `verify`, `fold loop|dspark`, `vision`),
+#      per-command `--help`, `--version`, retired-verb refusal, and removed `sushi convert` refusal (no execv).
 #
 # Usage: ./tests/test_bento.sh
 
@@ -55,14 +55,20 @@ check "zig build installs both sushi and bento" bash -c 'test -x zig-out/bin/sus
 otool -L zig-out/bin/sushi >"$TMP/sushi.otool"
 check "sushi serving binary no longer links Accelerate.framework" bash -c '! grep -q "Accelerate.framework" "'"$TMP/sushi.otool"'"'
 
-# 4. `bento` CLI ergonomics (direct subcommands, `convert` prefix, `--help`, `--version`).
-check "bento (no args) prints usage and exits 0" bash -c './zig-out/bin/bento | grep -q "bento — standalone zero-MLX"'
-check "bento --help prints usage and exits 0" bash -c './zig-out/bin/bento --help | grep -q "sushi convert exl3"'
+# 4. `bento` CLI verb tree, per-command `--help`, `--version`, and retired verb/codebook refusals.
+check "bento (no args) prints concise top-level usage and exits 0" bash -c './zig-out/bin/bento | grep -q "bento — standalone zero-MLX"'
+check "bento --help lists clean verbs and exits 0" bash -c 'out=$(./zig-out/bin/bento --help); echo "$out" | grep -q "^  pack " && echo "$out" | grep -q "^  quant " && echo "$out" | grep -q "^  dequant " && echo "$out" | grep -q "^  verify " && echo "$out" | grep -q "^  fold " && echo "$out" | grep -q "^  vision "'
 check "bento --version reports bento + mlx none" bash -c 'out=$(./zig-out/bin/bento --version); echo "$out" | grep -q "^bento " && echo "$out" | grep -q "^mlx none$"'
-check "bento convert --help prints usage and exits 0" bash -c './zig-out/bin/bento convert --help | grep -q "sushi convert stq"'
-check "bento exl3 --help prints usage and exits 0" bash -c './zig-out/bin/bento exl3 --help | grep -q "sushi convert exl3"'
-check "bento stq --help prints usage and exits 0" bash -c './zig-out/bin/bento stq --help | grep -q "sushi convert stq"'
-check "bento convert (no subcommand) exits 1 naming missing subcommand" bash -c 'out=$(./zig-out/bin/bento convert 2>&1); rc=$?; [ "$rc" -eq 1 ] && echo "$out" | grep -q "a subcommand is required"'
+check "bento pack --help prints pack usage and exits 0" bash -c './zig-out/bin/bento pack --help | grep -q "bento pack --model <dir> --out <dir>"'
+check "bento quant --help prints quant usage and exits 0" bash -c './zig-out/bin/bento quant --help | grep -q "bento quant --in <file|dir> --out <file|dir>"'
+check "bento dequant --help prints dequant usage and exits 0" bash -c './zig-out/bin/bento dequant --help | grep -q "bento dequant --in <stq> --out <file|dir>"'
+check "bento verify --help prints verify usage and exits 0" bash -c './zig-out/bin/bento verify --help | grep -q "bento verify --in <src> --stq <stq>"'
+check "bento fold --help prints fold usage and exits 0" bash -c './zig-out/bin/bento fold --help | grep -q "bento fold <subcommand>"'
+check "bento fold loop --help prints fold loop usage and exits 0" bash -c './zig-out/bin/bento fold loop --help | grep -q "bento fold loop --pack <dir>"'
+check "bento fold dspark --help prints fold dspark usage and exits 0" bash -c './zig-out/bin/bento fold dspark --help | grep -q "bento fold dspark --pack <dir> --adapter <dir>"'
+check "bento vision --help prints vision usage (no MLX wording) and exits 0" bash -c 'out=$(./zig-out/bin/bento vision --help); echo "$out" | grep -q "bento vision --pack <dir> --out <dir>" && ! echo "$out" | grep -q "MLX"'
+check "bento refuses retired exl3/stq/convert verbs" bash -c '! ./zig-out/bin/bento exl3 --help >/dev/null 2>&1 && ! ./zig-out/bin/bento stq --help >/dev/null 2>&1 && ! ./zig-out/bin/bento convert --help >/dev/null 2>&1'
+check "bento refuses retired mcg/mul1/std1 codebooks" bash -c '! ./zig-out/bin/bento quant --in a --out b --codebook mcg >/dev/null 2>&1 && ! ./zig-out/bin/bento pack --model a --out b --expert-codebook exl3-mcg >/dev/null 2>&1'
 
 # 5. Removed `sushi convert` exits non-zero with a crisp 1-line pointer to `bento` (no execv shim).
 check "sushi convert exits non-zero pointing to bento" bash -c 'out=$(./zig-out/bin/sushi convert 2>&1); rc=$?; [ "$rc" -ne 0 ] && echo "$out" | grep -q "bento --help"'

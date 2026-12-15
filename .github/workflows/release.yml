@@ -135,7 +135,8 @@ jobs:
           ./zig-out/bin/sushi --help > /dev/null
           ./zig-out/bin/bento --version
           ./zig-out/bin/bento --help > /dev/null
-          ./zig-out/bin/bento convert --help > /dev/null
+          ./zig-out/bin/bento pack --help > /dev/null
+          ./zig-out/bin/bento quant --help > /dev/null
 
       # Static guard: the staged metallib contains the *_nax kernels, minos
       # >= 26.2, and the built binary links no leftover brew mlx/mlx-c. A
@@ -234,7 +235,8 @@ jobs:
           "./$STAGING/sushibar" --help > /dev/null
           "./$STAGING/bento" --version
           "./$STAGING/bento" --help > /dev/null
-          "./$STAGING/bento" convert --help > /dev/null
+          "./$STAGING/bento" pack --help > /dev/null
+          "./$STAGING/bento" quant --help > /dev/null
 
           # What a host that runs this release as its engine checks first.
           "./$STAGING/sushi" --guest-manifest > "$STAGING/guest.json"

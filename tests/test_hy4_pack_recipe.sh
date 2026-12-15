@@ -23,7 +23,7 @@ step teacher "$BIN" kld capture --model "$SRC" --prompts "$RUN/prompts.jsonl" --
     --label hy4-recipe --kv-quant off --ctx-size 8192
 step capture "$BIN" kld capture --model "$SRC" --prompts "$RUN/windows.jsonl" --out "$RUN/cap" --tokens 1 --no-template \
     --layer-major
-encode=("$BENTO" exl3 --model "$SRC" --capture "$RUN/cap/calib" --out "$RUN/pack" --expert-codebook stq-pair1
+encode=("$BENTO" pack --model "$SRC" --capture "$RUN/cap/calib" --out "$RUN/pack" --expert-codebook pair1
     --experts-k 4 --drafter-k 4)
 step encode "${encode[@]}"
 (cd "$RUN/pack" && shasum -a 256 ./*.json ./*.safetensors) > "$RUN/pack.sha256"

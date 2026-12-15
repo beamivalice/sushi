@@ -57,9 +57,10 @@ pub fn writeGroups(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, pr
     try writeShard(allocator, io, dir, prefix, layer, groups, true, dec, provenance);
 }
 
-/// The `expert_quant.format` a codebook's pack names.
+/// The `expert_quant.format` a codebook's pack names (all bento-encoded packs are STQ).
 pub fn formatName(cb: format.Codebook) []const u8 {
-    return if (cb.hasTable()) "stq" else "exl3";
+    _ = cb;
+    return "stq";
 }
 
 /// Where a bank set's tensors live: `{nest}.mlp.switch_mlp.<proj>[.gN].<part>` in the shard `file`. `pair_major` writes the
@@ -300,7 +301,7 @@ test "shard: serialization and offsets round-trip through the loader and the eng
     const t = std.testing;
     const io = t.io;
     const rate = format.Rate{ .n = 32 };
-    const dec = format.Decode{ .codebook = .mcg, .window = .w12 };
+    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = api.codebook_tables.indexOf("spec1-w15") };
     var prng = std.Random.DefaultPrng.init(19);
     const gate = try fillBank(t.allocator, &prng, 2, 128, 128, rate);
     defer t.allocator.free(gate.trellis);
@@ -352,7 +353,7 @@ test "shard: serialization and offsets round-trip through the loader and the eng
     try t.expectEqualStrings(@tagName(dec.codebook), file.metadata.get("codebook").?);
     var win_buf: [8]u8 = undefined;
     try t.expectEqualStrings(try std.fmt.bufPrint(&win_buf, "{d}", .{dec.window.bits()}), file.metadata.get("window").?);
-    try t.expectEqualStrings("exl3", file.metadata.get("format").?);
+    try t.expectEqualStrings("stq", file.metadata.get("format").?);
 
     var plan = api.GroupLayout.init(128, 128, rate);
     const projs = [_][]const u8{ "gate_proj", "up_proj", "down_proj" };
@@ -410,21 +411,21 @@ test "shard: the writer refuses a bad rate, a window outside 12..16, and a bank 
         .up = gate,
         .down = gate,
         .rate = .{ .n = 32 },
-        .dec = .{ .codebook = .mcg, .window = .w12 },
+        .dec = .{ .codebook = .spec1, .window = .w12, .table = api.codebook_tables.indexOf("spec1-w15") },
     }, &quant));
     try t.expectError(error.RateUnsupported, writeLayer(t.allocator, io, tmp.dir, "language_model.model", 0, .{
         .gate = gate,
         .up = gate,
         .down = gate,
         .rate = .{ .n = 15 },
-        .dec = .{ .codebook = .mcg, .window = .w12 },
+        .dec = .{ .codebook = .spec1, .window = .w12, .table = api.codebook_tables.indexOf("spec1-w15") },
     }, &quant));
     try t.expectError(error.WindowUnsupported, writeLayer(t.allocator, io, tmp.dir, "language_model.model", 0, .{
         .gate = gate,
         .up = gate,
         .down = gate,
         .rate = .{ .n = 32 },
-        .dec = .{ .codebook = .mcg, .window = .w11 },
+        .dec = .{ .codebook = .spec1, .window = .w11, .table = api.codebook_tables.indexOf("spec1-w15") },
     }, &quant));
 }
 
@@ -432,7 +433,7 @@ test "shard: a mismatched bank, a foreign prefix, or an existing shard is refuse
     const t = std.testing;
     const io = t.io;
     const rate = format.Rate{ .n = 32 };
-    const dec = format.Decode{ .codebook = .mcg, .window = .w12 };
+    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = api.codebook_tables.indexOf("spec1-w15") };
     const empty: []const u16 = &.{};
     const gate = Bank{ .experts = 1, .in_features = 128, .out_features = 128, .trellis = empty, .suh = empty, .svh = empty };
     var tmp = t.tmpDir(.{});
@@ -461,7 +462,7 @@ test "shard: quantizeNamed written and loaded matches its reconstruction and sta
         for (0..16) |m| s += weight[i * out + m] * weight[j * out + m];
         hessian[i * in + j] = s;
     };
-    const dec = format.Decode{ .codebook = .mcg, .window = .w12 };
+    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = api.codebook_tables.indexOf("spec1-w15") };
     const rate = format.Rate{ .n = 32 };
     try metal_ctx.requireGpu();
     var q = try metal_search.quantizeNamed(t.allocator, weight, hessian, in, out, 3, "language_model.model.layers.0.mlp.switch_mlp.gate_proj.e0", rate, dec, .never, null);
@@ -512,7 +513,7 @@ test "shard: writing a layer twice refuses instead of clobbering the shard" {
     @memset(suh, 1);
     @memset(svh, 1);
     const bank = Bank{ .experts = 1, .in_features = 128, .out_features = 128, .trellis = trellis, .suh = suh, .svh = svh };
-    const layer = Layer{ .gate = bank, .up = bank, .down = bank, .rate = .{ .n = n }, .dec = .{ .codebook = .mcg, .window = .w12 } };
+    const layer = Layer{ .gate = bank, .up = bank, .down = bank, .rate = .{ .n = n }, .dec = .{ .codebook = .spec1, .window = .w12, .table = api.codebook_tables.indexOf("spec1-w15") } };
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var quant: [160]u8 = undefined;
@@ -533,7 +534,7 @@ test "shard: provenance pairs ride beside the engine's stamp keys" {
     const t = std.testing;
     const io = t.io;
     const rate = format.Rate{ .n = 32 };
-    const dec = format.Decode{ .codebook = .mcg, .window = .w12 };
+    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = api.codebook_tables.indexOf("spec1-w15") };
     var prng = std.Random.DefaultPrng.init(41);
     const bank = try fillBank(t.allocator, &prng, 1, 128, 128, rate);
     defer t.allocator.free(bank.trellis);
@@ -553,14 +554,14 @@ test "shard: provenance pairs ride beside the engine's stamp keys" {
     defer file.deinit(t.allocator);
     try t.expectEqualStrings("sushi-encoder-1", file.metadata.get("encoder").?);
     try t.expectEqualStrings("65536", file.metadata.get("calib_tokens").?);
-    try t.expectEqualStrings("exl3", file.metadata.get("format").?);
+    try t.expectEqualStrings("stq", file.metadata.get("format").?);
 }
 
 test "shard: the MTP head's bank takes its own prefix and file name" {
     const t = std.testing;
     const io = t.io;
     const rate = format.Rate{ .n = 32 };
-    const dec = format.Decode{ .codebook = .mcg, .window = .w12 };
+    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = api.codebook_tables.indexOf("spec1-w15") };
     var prng = std.Random.DefaultPrng.init(43);
     const bank = try fillBank(t.allocator, &prng, 1, 128, 128, rate);
     defer t.allocator.free(bank.trellis);
@@ -584,7 +585,7 @@ test "shard: the MTP head's bank takes its own prefix and file name" {
 test "shard: rate groups write .gN banks, each at its own rate, that the engine's group layout accepts and decodes" {
     const t = std.testing;
     const io = t.io;
-    const dec = format.Decode{ .codebook = .std1, .window = .w15, .table = api.codebook_tables.indexOf("std1") };
+    const dec = format.Decode{ .codebook = .spec1, .window = .w15, .table = api.codebook_tables.indexOf("spec1-w15") };
     const sizes = [2]usize{ 2, 1 };
     const rates = [2][3]format.Rate{ .{ .{ .n = 48 }, .{ .n = 48 }, .{ .n = 24 } }, .{ .{ .n = 32 }, .{ .n = 32 }, .{ .n = 40 } } };
     var prng = std.Random.DefaultPrng.init(23);
@@ -611,7 +612,7 @@ test "shard: rate groups write .gN banks, each at its own rate, that the engine'
     defer file.deinit(t.allocator);
     try t.expectEqualStrings("stq", file.metadata.get("format").?);
     try t.expectEqualStrings("3", file.metadata.get("k").?);
-    try t.expectEqualStrings("std1", file.metadata.get("codebook").?);
+    try t.expectEqualStrings("spec1", file.metadata.get("codebook").?);
 
     var plan = api.GroupLayout.init(128, 128, .{ .n = 48 });
     const prefix = "language_model.model.layers.4.mlp.switch_mlp.";

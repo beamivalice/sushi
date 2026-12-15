@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # sushi-test: tier=pack pack=default
 # Hy4-Flash's calibration contract end to end on the tiny STQ source (HY4_BF16_TINY_STQ): `sushi kld capture
-# --layer-major` writes calib/ over 64 windows, and `sushi convert exl3 --capture` reads it whole. Every bank whose input
+# --layer-major` writes calib/ over 64 windows, and `bento pack --capture` reads it whole. Every bank whose input
 # the capture taps rounds on its own sum (none under 64 rows); only the embedding and the DFly2 drafter, which have no
 # tap, round against the identity. SUSHI_CAPTURE_BIN runs the capture with another build (default SUSHI_BIN).
 set -euo pipefail
@@ -23,7 +23,7 @@ done > "$RUN/prompts.jsonl"
 # Run as a user does: MLX_ENABLE_TF32 unset (the capture turns TF32 off itself).
 env -u MLX_ENABLE_TF32 "$CAPTURE_BIN" kld capture --model "$SRC" --prompts "$RUN/prompts.jsonl" --out "$RUN/cap" --tokens 1 \
     --no-template --layer-major > "$RUN/capture.log" 2>&1 || { echo "FAIL: capture"; tail -5 "$RUN/capture.log"; exit 1; }
-"$BENTO" exl3 --model "$SRC" --capture "$RUN/cap/calib" --out "$RUN/pack" --expert-codebook stq-pair1 --experts-k 4 \
+"$BENTO" pack --model "$SRC" --capture "$RUN/cap/calib" --out "$RUN/pack" --expert-codebook pair1 --experts-k 4 \
     > "$RUN/convert.log" 2>&1 || { echo "FAIL: convert"; tail -5 "$RUN/convert.log"; exit 1; }
 
 untapped=$(python3 - "$SRC" <<'PY'

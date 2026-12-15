@@ -1,4 +1,4 @@
-//! `sushi convert vision-affine8`: a Hy4-Flash or Step-5-Preview pack's vision tower rewritten as MLX affine 8
+//! `bento vision`: a Hy4-Flash or Step-5-Preview pack's vision tower rewritten as affine 8
 //! (`docs/pack-format.md#hy4-stq`, `docs/step5-arch.md`).
 //! The tower's matrices (`visionAffine`) become affine triples at the tower's group (`visionGroup`); a matrix no
 //! group fits stays BF16 and `vision_quant.bf16_kept` names it; the tower's other tensors are kept as stored. Every
@@ -290,7 +290,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options) !Summary {
     defer b.deinit();
     var bf16_kept = std.json.Array.init(ar);
     var reason_buf: [96]u8 = undefined;
-    const reason = try std.fmt.bufPrint(&reason_buf, "input width {d} divides by no MLX affine group (32, 64, 128)", .{tower.keptInter()});
+    const reason = try std.fmt.bufPrint(&reason_buf, "input width {d} divides by no affine group (32, 64, 128)", .{tower.keptInter()});
     for (names.items) |owned| {
         const name = owned.name;
         const sh = shards.getPtr(owned.file).?;
@@ -441,7 +441,7 @@ fn bf16(x: u16) f32 {
     return @bitCast(@as(u32, x) << 16);
 }
 
-// `HY4_STQ_TINY`: an encoded Hy4-Flash STQ pack (`sushi convert exl3` of the tiny STQ source), its tower in
+// `HY4_STQ_TINY`: an encoded Hy4-Flash STQ pack (`bento pack` of the tiny STQ source), its tower in
 // `model-globals` as the encode stores it.
 test "hy4 vision affine8: the tower moves into model-vision as affine-8 triples that decode to the source within their rounding, every other file and tensor byte for byte (HY4_STQ_TINY)" {
     const src_env = std.c.getenv("HY4_STQ_TINY") orelse return error.SkipZigTest;
