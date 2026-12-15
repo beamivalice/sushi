@@ -237,11 +237,14 @@ check("NOTICE" not in staging_cp_files(_pkg_commented),
       "attribution guard ignores commented-out cp commands")
 check("NOTICE" not in staging_cp_files('cp LICENSE LICENSE-APACHE-2.0 "$STAGING/" # NOTICE\n'),
       "attribution guard ignores inline # comments mentioning NOTICE")
-# ── sushibar and sushi.metallib ship beside sushi: copied, signed (for binaries) with the same identity, verified.
+# ── sushibar, bento, and sushi.metallib ship beside sushi: copied, signed (for binaries) with the same identity, verified.
 check(any(l.startswith("cp ") and "sushibar" in l for l in _pkg.splitlines()), "release.yml packages sushibar into the CLI tarball")
+check(any(l.startswith("cp ") and "bento" in l for l in _pkg.splitlines()), "release.yml packages bento into the CLI tarball")
 check(any("sushi.metallib" in l and "$STAGING/lib/" in l for l in _pkg.splitlines()), "release.yml packages sushi.metallib into the CLI tarball")
 check('--sign "$SIGNING_IDENTITY" "$STAGING/sushibar"' in _pkg, "release.yml signs sushibar like sushi")
 check('--verbose=2 "$STAGING/sushibar"' in _pkg, "release.yml verifies sushibar's signature")
+check('--sign "$SIGNING_IDENTITY" "$STAGING/bento"' in _pkg, "release.yml signs bento like sushi")
+check('--verbose=2 "$STAGING/bento"' in _pkg, "release.yml verifies bento's signature")
 # ── A host that pins a release as its guest engine checks the tarball's sha256
 # and reads guest.json from inside it; both must ship with every release.
 package_run = str(steps.get("Package CLI binary", {}).get("run", ""))
@@ -392,7 +395,7 @@ with tempfile.TemporaryDirectory() as d:
     staging = os.path.join(d, "sushi-macos-arm64")
     os.makedirs(os.path.join(staging, "lib"))
     os.makedirs(bin_dir)
-    for rel in ("sushi", "sushibar", "lib/libmlx.dylib", "lib/libwebp.dylib"):
+    for rel in ("sushi", "sushibar", "bento", "lib/libmlx.dylib", "lib/libwebp.dylib"):
         open(os.path.join(staging, rel), "w").write("stub")
     open(os.path.join(d, "sushi-cli.zip"), "w").write("zip")
 
@@ -441,6 +444,7 @@ with tempfile.TemporaryDirectory() as d:
     check(rc == 0 and "notarytool log" not in log
           and "codesign --verify --deep --strict --verbose=2 sushi-macos-arm64/sushi" in log
           and "codesign --verify --deep --strict --verbose=2 sushi-macos-arm64/sushibar" in log
+          and "codesign --verify --deep --strict --verbose=2 sushi-macos-arm64/bento" in log
           and "codesign --verify --deep --strict --verbose=2 sushi-macos-arm64/lib/libmlx.dylib" in log,
           "notarization self-test: Accepted status + valid codesign passes and verifies binaries & dylibs")
 
@@ -473,7 +477,7 @@ with tempfile.TemporaryDirectory() as d:
     staging = os.path.join(d, "sushi-macos-arm64")
     os.makedirs(os.path.join(staging, "lib"))
     os.makedirs(bin_dir)
-    for rel in ("sushi", "sushibar", "lib/libmlx.dylib", "lib/libwebp.dylib"):
+    for rel in ("sushi", "sushibar", "bento", "lib/libmlx.dylib", "lib/libwebp.dylib"):
         open(os.path.join(staging, rel), "w").write("stub")
 
     otool_stub = os.path.join(bin_dir, "otool")
@@ -494,6 +498,12 @@ with tempfile.TemporaryDirectory() as d:
         "    ;;\n"
         "  */sushibar)\n"
         "    printf '\\t/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit (compatibility version 45.0.0, current version 45.0.0)\\n'\n"
+        "    printf '\\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1.0.0)\\n'\n"
+        "    ;;\n"
+        "  */bento)\n"
+        "    printf '\\t/System/Library/Frameworks/Accelerate.framework/Versions/A/Accelerate (compatibility version 1.0.0, current version 1.0.0)\\n'\n"
+        "    printf '\\t/System/Library/Frameworks/Metal.framework/Versions/A/Metal (compatibility version 1.0.0, current version 1.0.0)\\n'\n"
+        "    printf '\\t/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 300.0.0)\\n'\n"
         "    printf '\\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1.0.0)\\n'\n"
         "    ;;\n"
         "  */lib/libmlx.dylib)\n"
@@ -527,6 +537,12 @@ with tempfile.TemporaryDirectory() as d:
         ("sushi-macos-arm64/sushi", "/opt/homebrew/opt/webp/lib/libwebp.7.dylib", "/opt/homebrew in sushi"),
         ("sushi-macos-arm64/lib/libwebp.dylib", "/opt/homebrew/opt/webp/lib/libwebp.7.dylib", "/opt/homebrew in libwebp.dylib"),
         ("sushi-macos-arm64/sushibar", "/usr/local/lib/libfoo.dylib", "/usr/local in sushibar"),
+        ("sushi-macos-arm64/bento", "/opt/homebrew/opt/webp/lib/libwebp.7.dylib", "/opt/homebrew in bento"),
+        ("sushi-macos-arm64/bento", "@rpath/libmlxc.dylib", "@rpath/libmlxc.dylib in bento"),
+        ("sushi-macos-arm64/bento", "@executable_path/lib/libmlxc.dylib", "@executable_path/lib/libmlxc.dylib in bento"),
+        ("sushi-macos-arm64/bento", "@loader_path/libmlx.dylib", "@loader_path/libmlx.dylib in bento"),
+        ("sushi-macos-arm64/bento", "/usr/lib/libc++.1.dylib", "/usr/lib/libc++.1.dylib in bento"),
+        ("sushi-macos-arm64/bento", "@executable_path/lib/libwebp.dylib", "@executable_path/lib/libwebp.dylib in bento"),
         ("sushi-macos-arm64/lib/libmlx.dylib", "/usr/local/opt/mlx/lib/libmlx.dylib", "/usr/local in libmlx.dylib"),
         ("sushi-macos-arm64/sushi", "/Users/runner/work/sushi/lib/libbad.dylib", "/Users/ path in sushi"),
         ("sushi-macos-arm64/lib/libmlx.dylib", "/Library/Frameworks/Custom.framework/Custom", "non-system /Library path in dylib"),
@@ -534,6 +550,11 @@ with tempfile.TemporaryDirectory() as d:
         rc, out = run_hygiene(target, dep)
         check(rc != 0 and dep in out and target in out,
               f"dylib hygiene self-test: rejects {label}")
+
+    os.remove(os.path.join(staging, "bento"))
+    rc, out = run_hygiene()
+    check(rc != 0 and "bento" in out, "dylib hygiene self-test: fails if staged bento is missing")
+    open(os.path.join(staging, "bento"), "w").write("stub")
 
     os.remove(os.path.join(staging, "sushibar"))
     rc, out = run_hygiene()

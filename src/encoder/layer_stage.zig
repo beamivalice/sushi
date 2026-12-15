@@ -188,7 +188,7 @@ pub fn writePlaceholderExperts(allocator: std.mem.Allocator, io: std.Io, root: s
         @memset(svh, format.f32ToF16Bits(1.0));
         banks[made] = .{ .experts = geom.experts, .in_features = in, .out_features = out, .trellis = trellis, .suh = suh, .svh = svh };
     }
-    var quant_buf: [160]u8 = undefined;
+    var quant_buf: [shard.max_quant_json_len]u8 = undefined;
     root.deleteFile(io, "layer-0.safetensors") catch {};
     _ = try shard.writeLayer(allocator, io, root, shard.trunk_prefix, 0, .{ .gate = banks[0], .up = banks[1], .down = banks[2], .rate = rate, .dec = dec }, &quant_buf);
 }
@@ -645,7 +645,7 @@ fn fixtureStage(fx: *const StageFixture, layer: u32, kind: Kind, experts: Stage.
         .trunk_group = 64,
         .overrides = &.{},
         .ngram = .{ .bits = 16, .group = 0 },
-        .eq = .{ .k_text = "2", .codebook = "mcg", .window = 12 },
+        .eq = .{ .k_text = "2", .codebook = "spec1", .window = 12, .table = "spec1-w15", .digest = "37f72431" },
     };
 }
 
@@ -734,7 +734,7 @@ test "layer_stage: one layer of a pack becomes a one-layer model whose names, in
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root_abs = root_buf[0..try root.realPath(io, &root_buf)];
     try writeGlobals(t.allocator, io, &map, root);
-    try writePlaceholderExperts(t.allocator, io, root, .{ .experts = @as(usize, 2), .hidden = @as(usize, 128), .inter = @as(usize, 128) }, .{ .n = 32 }, .{ .codebook = .mcg, .window = .w12 });
+    try writePlaceholderExperts(t.allocator, io, root, .{ .experts = @as(usize, 2), .hidden = @as(usize, 128), .inter = @as(usize, 128) }, .{ .n = 32 }, .{ .codebook = .spec1, .window = .w12, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") });
 
     try stageLayer(t.allocator, io, &map, root, "real", fixtureStage(&fx, 1, .full, .{ .shard = "layer-1.safetensors" }, root_abs));
     var stage = try root.openDir(io, "real", .{ .iterate = true });
@@ -787,7 +787,7 @@ test "layer_stage: one layer of a pack becomes a one-layer model whose names, in
             try t.expectEqualSlices(u8, was.bytes, now.bytes);
         }
     }
-    try t.expectEqualStrings("exl3", moved.metadata.get("format").?);
+    try t.expectEqualStrings("stq", moved.metadata.get("format").?);
 
     var link_buf: [std.fs.max_path_bytes]u8 = undefined;
     for ([_][]const u8{ "globals.safetensors", "ngram_table.bin", "tokenizer.json" }) |name| {

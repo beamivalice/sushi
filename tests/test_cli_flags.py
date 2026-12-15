@@ -99,7 +99,7 @@ for flags, want in [
 # A subcommand's own errors are sentences, and its --help is usage on stdout.
 for args, message in [
     (("kld", "bogus"), "unknown subcommand"),
-    (("convert", "bogus"), "unknown subcommand"),
+    (("convert", "bogus"), "bento --help"),
     (("bench", "--bogus"), "--bogus: unrecognized argument"),
     (("repack",), "a pack is required"),
 ]:

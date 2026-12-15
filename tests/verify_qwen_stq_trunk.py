@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # sushi-test: tier=tool
-"""Checks a pack made by `sushi convert exl3 --trunk stq` against the pack it was made from.
+"""Checks a pack made by `bento pack --trunk stq` against the pack it was made from.
 
 usage: verify_qwen_stq_trunk.py <base pack> <new pack> [trunk n]
 

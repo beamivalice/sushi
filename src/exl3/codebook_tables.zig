@@ -256,9 +256,28 @@ pub fn index(t: *const Table) u8 {
     return @intCast(t - &tables[0]);
 }
 
-/// The SPEC1 pair a bank at `rate` decodes with under table `which`; null where the table has no row.
+/// Returns the shipped table at `which` if in bounds and matching `codebook`; null otherwise.
+pub fn tableAt(which: u8, codebook: format.Codebook) ?*const Table {
+    if (which >= tables.len) return null;
+    const t = &tables[which];
+    if (t.codebook != codebook) return null;
+    return t;
+}
+
+/// The hash-mask pair a bank at `rate` decodes with under table `which` for `codebook`; null where invalid or missing.
+pub fn tabledPairFor(which: u8, codebook: format.Codebook, rate: format.Rate) ?format.HashMask {
+    const t = tableAt(which, codebook) orelse return null;
+    if (!t.codebook.tabledHashMask()) return null;
+    const r = t.row(rate) orelse return null;
+    return .{ .mult = r[0], .mask = r[1] };
+}
+
+/// The hash-mask pair a bank at `rate` decodes with under table `which`; null where out of bounds, non-hash-mask, or missing.
 pub fn tabledPair(which: u8, rate: format.Rate) ?format.HashMask {
-    const r = tables[which].row(rate) orelse return null;
+    if (which >= tables.len) return null;
+    const t = &tables[which];
+    if (!t.codebook.tabledHashMask()) return null;
+    const r = t.row(rate) orelse return null;
     return .{ .mult = r[0], .mask = r[1] };
 }
 

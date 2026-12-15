@@ -1,4 +1,4 @@
-# Encoder: `sushi convert exl3`
+# Encoder: `bento` (`pack`, `quant`, `dequant`, `verify`, `fold`, `vision`)
 
 Turns a source checkpoint of a model Sushi serves into a Sushi pack: the routed experts as EXL3, everything else in the
 format that model's packs serve. Anyone can reproduce a pack with a fixed rate and judge it with `sushi kld`. The format
@@ -11,7 +11,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [quality-kld](quality-kld.
 ## Command
 
 ```
-sushi convert exl3 --model <source dir> --out <pack dir> [options]
+bento pack --model <source dir> --out <pack dir> [options]
 ```
 
 | flag | default | meaning |
@@ -20,14 +20,14 @@ sushi convert exl3 --model <source dir> --out <pack dir> [options]
 | `--out <dir>` | required | pack directory; refused when it already holds files, except with `--resume` |
 | `--experts-k <K>` | 2.5 | routed-expert rate in bits per weight, 1.5 to 8 in steps of 0.125; with `--rate-plan`, the rate of every layer the plan does not name (the MTP head) |
 | `--rate-plan <file>` | none | per-expert gate/up and down rates per layer; each planned layer is written as [rate groups](#rate-groups) |
-| `--expert-codebook exl3-mcg\|exl3-mul1\|stq-std1\|stq-spec1\|stq-pair1` | exl3-mcg | the routed experts' codebook; the pack stamp keeps the bare `mcg` / `mul1` / `std1` / `spec1` / `pair1`. `stq-std1` and `stq-spec1` need `--expert-codebook-table`; `stq-pair1` runs the [pair search](#pair1) at window 16 and K1.5 to K4 |
-| `--expert-codebook-table <name>` | none | the named table a `stq-std1` or `stq-spec1` pack decodes with (`src/exl3/codebook_tables.zig`); the search uses its row at each bank's rate. `stq-pair1` takes `pair1-w16-v1` without being told |
-| `--trunk-codebook stq-spec1` | stq-spec1 | with `--trunk stq`, the codec of the trunk banks and `lm_head`; `stq-std1`, `stq-pair1` and the EXL3 codecs are refused ([STQ trunk](#stq-trunk)) |
+| `--expert-codebook pair1\|spec1` | pair1 | the routed experts' codebook (`stq-pair1` / `stq-spec1` aliases accepted; retired `mcg`/`mul1`/`std1`/`exl3-*` are refused); the pack stamp keeps the bare `pair1` / `spec1`. `pair1` runs the [pair search](#pair1) at window 16 and K1.5 to K4 |
+| `--expert-codebook-table <name>` | auto | the named table (`src/exl3/codebook_tables.zig`): `pair1-w16-v1` (default for `pair1`), `spec1-w16`, or `spec1-w15` |
+| `--trunk-codebook spec1` | spec1 | with `--trunk stq`, the codec of the trunk banks and `lm_head`; `pair1` and retired codecs are refused ([STQ trunk](#stq-trunk)) |
 | `--trunk-codebook-table <name>` | spec1-w15 | with `--trunk stq`, the trunk's table, named in `config.json`'s `trunk_quant`; only `spec1-w15` is accepted |
 | `--trunk-k 4\|5\|6` | 4 (Hy4/Step-5: 6) | with `--trunk stq`, the rate of the trunk banks (`n = 64, 80, 96`) in bits per weight; `lm_head` (and Step-5's `embed_tokens` and untied MTP `shared_head.output`) stays K6. `--trunk-k` always requires `--trunk stq` (`cli.zig:538`), which own-writer archs (`hy_v4_flash` default K6, `deepseek_v41` default K4, `step5_vl` default K6) admit alongside `--trunk-k` (`cli.zig:757`) |
 | `--drafter-k 4\|5\|6` | the trunk's | Hy4-Flash and DeepSeek-V4.1 only (refused by name elsewhere, `DrafterKUnsupported`; Step-5 MTP layers follow `--trunk-k` / K6 head): the rate of the drafter's banks, the DFly2 drafter's or the DSpark stages' trunk; see [Hy4-Flash](#hy4-flash) |
 | `--drafter-experts-k <K>` | 2 | DeepSeek-V4.1 only (refused by name elsewhere, `DrafterExpertsKDsv41Only`): the rate of the DSpark stages' routed experts on the PAIR1 grid, 1.5 to 4 in steps of 0.125 (`Pair1DrafterRateUnsupported` beyond, whatever `--expert-codebook` is) |
-| `--window <12..16>` | 15 | trellis search window; `stq-pair1` is window 16, and another window beside it is refused (`Pair1WindowNot16`) |
+| `--window <12..16>` | 16 | trellis search window; `pair1` is window 16, and another window beside it is refused (`Pair1WindowNot16`) |
 | `--calib <file>` | built-in mix | calibration text |
 | `--calib-tokens <n>` | 65536 | calibration tokens, at least 2048 |
 | `--capture <dir>` | none | DeepSeek-V4.1, Hy4-Flash and Step-5, required for DeepSeek and one of three for Hy4-Flash and Step-5 (with `--identity-hessian`, `--synthetic-codes`); another arch refuses it: the `calib/` directory of a layer-major calibration capture (`mlp-in-LL.{bf16,f32}`, `route-LL.u16`, `trunk-LL.safetensors`, `trunk-head.safetensors`, plus DeepSeek's `dspark-in-37..39.bf16`, `../windows.jsonl`); see [DeepSeek-V4.1](#deepseek-v41) and [Step-5](#step5) |
@@ -49,8 +49,8 @@ sushi convert exl3 --model <source dir> --out <pack dir> [options]
 A bad value or an unknown argument exits with an error before anything runs. So do a rate plan or `--experts-k` rate the
 search cannot run (odd, or below 1.5), a missing `--rate-plan` file (`RatePlanFileMissing`), and, for a run that reads them
 per layer, a missing `fisher-LL.npz` (`FisherFileMissing`) or `boundary-LL.u16` (`TargetBoundaryMissing`); the log names the
-file. A resumed run does not look for the files of the layers it keeps. `sushi convert --help` and
-`sushi convert exl3 --help` list every flag.
+file. A resumed run does not look for the files of the layers it keeps. `bento --help` and
+`bento pack --help` list every flag.
 
 ## What is written
 
@@ -85,7 +85,7 @@ rewritten router and maps the ids back to source ids, so every expert's Hessian,
 layer at its rates would give it (a test proves this expert by expert). `expert_quant.k` and each shard's `k` stamp are the
 widest rate written; `config.json` adds `rate_plan_sha256`.
 
-A table codec (`stq-std1`, `stq-spec1`) writes `format: stq`, `codebook_table` and `codebook_digest`. The search decodes each candidate
+A table codec (`spec1`, `pair1`) writes `format: stq`, `codebook_table` and `codebook_digest`. The search decodes each candidate
 with the table's (multiplier, mask) row at the bank's rate, and the GPU search matches the CPU oracle code for code at
 every admitted rate and window for each table.
 
@@ -154,7 +154,7 @@ trellis and keeps everything else of it: the routed-expert shards, routers, embe
 tower are cloned (copy on write). `--model` is the BF16 checkpoint, `--calib-ids`/`--calib-windows` the calibration.
 `src/encoder/trunk_stq.zig` drives it; the rounding is `trunk.zig`'s `Rounding` with a third mode beside GPTQ.
 
-- **Recipe**: `--trunk-codebook stq-spec1 --trunk-codebook-table spec1-w15` (the defaults), the codec of the DeepSeek-V4.1 trunk and of the experts of the pack it starts from. The experts' own codec is whatever `--trunk-from` holds, and `--expert-codebook` does not touch them. Either trunk flag without `--trunk stq` is refused (`TrunkCodebookNeedsStq`). `stq-std1` has no table row at the head's K6 (its rows stop at n 64) and the dense quantizer is SPEC1's, so it is refused, with `stq-pair1` and the EXL3 codecs (`TrunkCodebookUnsupported`); another table is refused too (`TrunkCodebookTableUnsupported`), and a table of another codec is `CodebookTableMismatch`. `config.json`'s `trunk_quant` names the trunk's table apart from `expert_quant`'s.
+- **Recipe**: `--trunk-codebook spec1 --trunk-codebook-table spec1-w15` (the defaults), the codec of the DeepSeek-V4.1 trunk and of the experts of the pack it starts from. The experts' own codec is whatever `--trunk-from` holds, and `--expert-codebook` does not touch them. Either trunk flag without `--trunk stq` is refused (`TrunkCodebookNeedsStq`). Any codec other than `spec1` is refused (`TrunkCodebookUnsupported` / `BadFlagValue`), another table is refused (`TrunkCodebookTableUnsupported`), and a table of another codec is `CodebookTableMismatch`. `config.json`'s `trunk_quant` names the trunk's table apart from `expert_quant`'s.
 - **Banks**: every linear of the
   attention, GDN and shared-expert groups that sits on the 128 grid on both sides is a K4 bank (K6 with `--trunk-k 6`; all share one rate, as the stacked decode launches need)
   (`<base>.trellis` U16 `[in/16, out/16, 64]`, `.suh` F16 `[in]`, `.svh` F16 `[out]`); `lm_head` is K6 (`n` 96). The
@@ -212,7 +212,7 @@ biases and packed words against a reference implementation.
 ## Hessian rotation and the reference's gate/up error
 
 The encoder rotates each expert's Gram into the inner basis in float64 (`quantize.rotatedHessian`). The reference
-converter rotates it with MLX float32 matmuls on the GPU, whose error (see [Float32 factor](#float32-factor)) moves the
+converter rotates it with Cooler Metal float32 matmuls on the GPU, whose error (see [Float32 factor](#float32-factor)) moves the
 rotated Gram's eigenvalues by about ±2.5% of its mean diagonal. That is the size of the 0.025 damping. On a gate/up
 Gram that is rank-deficient or close to it, the reference's Cholesky then fails, and its retry adds 0.05 mean diag
 (0.075 in all). The extra damping lowers the weight-space error and raises the error on the calibration inputs.
@@ -275,7 +275,7 @@ projections. While the GPU searches one bank, the main thread computes the Hessi
 LDLQ step on a second GPU stream, and a host thread reads, regularizes, rotates and factors the banks ahead. The LDLQ runs
 each bank as two lanes, so one lane's 16-row step searches while the host feeds back the other's, and the rows a finished
 chunk updates beyond the next chunk are fed on worker threads while the main thread waits for the GPU. A tensor's bytes
-do not depend on the batch size. `sushi convert` logs the stage times of every layer: `hessian`, `scale`, `feedback`,
+do not depend on the batch size. `bento pack` logs the stage times of every layer: `hessian`, `scale`, `feedback`,
 `search` and `pack` are the main thread's wall time (`hessian` mostly overlaps the search), `wait` is the time it waited
 for host work, and `read` and `prep` are that host work, overlapped with the rest.
 
@@ -494,7 +494,7 @@ weights; a capture of identity sums whose experts all fall under 64 rows gives t
 capture of skewed rows gives a trunk bank and an expert a lower error than the identity pack's under the captured Hessian; the routed
 shards of a synthetic and an identity-Hessian pack are the pack order's tiles through `tileMajor`, and every other file the same bytes).
 
-**The vision tower at affine 8** (`sushi convert vision-affine8 --model <pack> --out <dir>`, flags `--model` and `--out`
+**The vision tower at affine 8** (`bento vision --pack <pack> --out <dir>`, flags `--pack` / `--model` and `--out`
 only): a copy of an encoded Hy4-Flash or Step-5 pack whose tower is MLX affine 8, the layout in
 [pack-format](pack-format.md#hy4-vision-affine8) and [pack-format](pack-format.md#step5-stq). The pack is read, never written: each file but the config, the index and
 the shards holding vision tensors (`vit.*` on Hy4-Flash; `vision_model.*` and `vit_large_projector.*` on Step-5) is cloned into `--out` (`CloneFailed` across volumes, never a copy), those shards are
@@ -511,11 +511,11 @@ tower takes seconds of CPU. Tests: `hy4 vision affine8` (`HY4_STQ_TINY`) and `st
 
 Code sources are selected with exactly one of `--capture <calib dir>` (reading `calib/{mlp-in-LL.{bf16,f32},route-LL.u16,trunk-LL.safetensors,trunk-head.safetensors}` from `sushi kld capture --layer-major`, verifying the capture manifest's source hashes, enforcing `MLX_ENABLE_TF32=0` for expert Hessian recomputation, and using Step-5's post-SiLU clamped SwiGLU `limit = 7` for routed `down_proj` Hessians), `--identity-hessian`, or `--synthetic-codes`. `--resume` validates every existing shard's `pack_revision`, `tile_order`, and file size against `data_offsets` up front, refuses an empty or missing `--out` (`ResumeNothingToResume`), and resumes from the remaining shards (with `F_FULLFSYNC` before publish); `SUSHI_ENCODER_STEP5_LAYERS=<L,...>` encodes a layer subset for timing runs. Tests: `step5 convert` (`STEP5_BF16_TINY_STQ`) and `./tests/test_step5_pack_recipe.sh`.
 
-## Generic tensor quantization (`sushi convert stq`)
+## Generic tensor quantization (`bento quant`, `dequant`, `verify`) & adapter folding (`bento fold`)
 
-`sushi convert stq` (`src/encoder/stq_tensor.zig`) quantizes, dequantizes, or verifies any `.safetensors` file or sharded directory with zero model-architecture assumptions:
+`bento quant` / `bento dequant` / `bento verify` (`src/encoder/stq_tensor.zig`) quantize, dequantize, or verify any `.safetensors` file or sharded directory with zero model-architecture assumptions (and `bento fold loop` / `bento fold dspark` fold LoRA loop and DSpark adapters into STQ weights):
 
-- **Modes:** default quantize (`--in`, `--out`), `--dequantize` (`--in`, `--out`, `--dtype bf16|f16|f32`), and `--verify` (`--in`, `--stq`, prints per-tensor and weighted NMSE + compression ratio).
+- **Subcommands:** `bento quant` (`--in`, `--out`), `bento dequant` (`--in`, `--out`, `--dtype bf16|f16|f32`), and `bento verify` (`--in`, `--stq`, prints per-tensor and weighted NMSE + compression ratio).
 - **Layout:** writes **pair-major** (`.trellis_pm`, shape `[..., OT/2, IT, 2, n]`, 16 KiB page-aligned with `__sushi_pad__*` alignment entries and `"tile_order":"pair_major"` in `__metadata__`) by default, or `--tile-order pack` (`.trellis`, `[..., IT, OT, n]`). All non-quantized tensors pass through untouched.
 - **Arbitrary shapes & dtypes:** accepts `F32`, `F16`, and `BF16` 2D/3D tensors (`numel >= --min-numel`, default `16384`, filtered by `--include`/`--exclude` globs; existing `.trellis`/`.trellis_pm`/`.suh`/`.svh` companion tensors always pass through), transposes PyTorch `[out, in]` to `[in, out]` unless `--no-transpose`, and zero-pads dimensions to multiples of 128 (`orig_shape` and `transposed` are recorded in `__metadata__.stq_tensors` for exact un-padding on decode).
 - **Mixed-precision recipes:** repeatable `--k-rule <glob>=<K>[:<codebook>[:<table>]]` (or `skip`) and `--recipe <file.json>` assign per-tensor rates, codebooks, tables, windows, or skips (last match wins; CLI `--k-rule` overrides `--recipe`).

@@ -1692,6 +1692,13 @@ pub const Device = struct {
         return send(usize, dev.raw, "currentAllocatedSize", .{});
     }
 
+    /// Metal's `MTLDevice.recommendedMaxWorkingSetSize` queried directly without opening Cooler's command queue.
+    pub fn recommendedMaxWorkingSetSize() usize {
+        if (comptime builtin.os.tag != .macos) return 0;
+        const raw = rawDevice() orelse return 0;
+        return send(usize, raw, "recommendedMaxWorkingSetSize", .{});
+    }
+
     /// Maximum single `MTLBuffer` allocation length in bytes supported by this device (`MTLDevice.maxBufferLength`).
     pub fn maxBufferLength(dev: *const Device) usize {
         return send(usize, dev.raw, "maxBufferLength", .{});

@@ -12,7 +12,7 @@ brew install beamivalice/tap/sushi
 curl -L https://github.com/beamivalice/sushi/releases/latest/download/sushi-bin-macos-arm64.tar.gz | tar xz
 ```
 
-The release tarball also holds `sushibar`, a menu bar item for the server: run `sushibar [--port N]` and it detaches from
+The release tarball also holds `bento` (the standalone zero-MLX Zig+Metal pack converter — see `bento --help` and [docs/usage-stq.md](usage-stq.md)) and `sushibar`, a menu bar item for the server: run `sushibar [--port N]` and it detaches from
 the terminal. The title is the live generation speed in tok/s while a request generates (the icon alone when idle), beside a menu bar icon
 that is filled while a server answers. Its menu opens on a status
 card (model, memory, generation speed, prompt speed and GPU numbers, a five-minute generation-speed graph) and then starts or stops the server

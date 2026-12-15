@@ -1,0 +1,78 @@
+//! `bento`: standalone, zero-MLX Zig+Metal model converter (`pack`, `quant`, `dequant`, `verify`, `fold`, `vision`).
+//!
+//! Links zero `libmlxc`, zero `libmlx`, and zero `libc++`.
+const std = @import("std");
+const host = @import("bento_host");
+const encoder_cli = @import("sushi_encoder").cli;
+const device = @import("sushi_device");
+const version_options = @import("version_options");
+
+// Keep frame-pointer unwinding active under `-Dstrip=true` (aarch64-macos ABI preserves x29 with zero DWARF).
+pub const std_options: std.Options = .{
+    .allow_stack_tracing = true,
+};
+
+fn writeStdout(io: std.Io, text: []const u8) void {
+    var buf: [4096]u8 = undefined;
+    var w = std.Io.File.stdout().writerStreaming(io, &buf);
+    w.interface.writeAll(text) catch {};
+    w.interface.flush() catch {};
+}
+
+fn printVersion(io: std.Io) void {
+    const git = if (version_options.git_describe.len == 0) "unknown" else version_options.git_describe;
+    var buf: [512]u8 = undefined;
+    const text = std.fmt.bufPrint(&buf, "bento {s}\ngit {s}\nencoder {s}\nmlx none\n", .{
+        version_options.version,
+        git,
+        encoder_cli.version,
+    }) catch return;
+    writeStdout(io, text);
+}
+
+pub fn main(init: std.process.Init) void {
+    runCli(init) catch |err| {
+        host.log.err("{s}\n", .{host.cli_error.describe(err)});
+        std.process.exit(1);
+    };
+}
+
+fn runCli(init: std.process.Init) !void {
+    const allocator = init.gpa;
+    const io = init.io;
+
+    var args_iter = try std.process.Args.Iterator.initAllocator(init.minimal.args, allocator);
+    defer args_iter.deinit();
+    var args_list: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (args_list.items) |a| allocator.free(a);
+        args_list.deinit(allocator);
+    }
+    while (args_iter.next()) |arg| {
+        try args_list.ensureUnusedCapacity(allocator, 1);
+        args_list.appendAssumeCapacity(try allocator.dupe(u8, arg));
+    }
+
+    const tail: []const []const u8 = if (args_list.items.len > 1) args_list.items[1..] else &.{};
+    if (tail.len == 0 or std.mem.eql(u8, tail[0], "--help") or std.mem.eql(u8, tail[0], "-h")) {
+        writeStdout(io, encoder_cli.USAGE);
+        return;
+    }
+    if (std.mem.eql(u8, tail[0], "--version") or std.mem.eql(u8, tail[0], "-V")) {
+        printVersion(io);
+        return;
+    }
+
+    if (!encoder_cli.skipsMetalBoot(tail)) {
+        if (std.c.getenv("HOME")) |home| {
+            host.pipeline_manifest.setRootFromHome(std.mem.span(home)) catch |e|
+                host.log.warn("no pipeline manifest root: {s}\n", .{@errorName(e)});
+        }
+        host.arch_config.warmEnvCaches();
+        // Pure Cooler/Metal device probe — zero MLX calls, zero poison-latch.
+        _ = host.mlx.engine.matrixUnits();
+        _ = device.current();
+    }
+
+    try encoder_cli.cmdConvert(allocator, io, tail);
+}

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Compile the local checkout (including uncommitted changes) to zig-out/bin/sushi and zig-out/bin/sushibar;
-# zig build compiles the two in parallel.
+# Compile the local checkout (including uncommitted changes) to zig-out/bin/sushi, zig-out/bin/sushibar, and
+# zig-out/bin/bento; zig build compiles all three in parallel.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -18,5 +18,5 @@ now_ms() {
 start_ms="$(now_ms)"
 .zig-toolchain/zig build -Doptimize=ReleaseFast --prefix "$REPO_ROOT/zig-out" "$@"
 elapsed_cs=$(( ($(now_ms) - start_ms + 5) / 10 ))
-printf 'Built %s/zig-out/bin/sushi and %s/zig-out/bin/sushibar in %d.%02ds\n' \
-  "$REPO_ROOT" "$REPO_ROOT" $((elapsed_cs / 100)) $((elapsed_cs % 100))
+printf 'Built %s/zig-out/bin/{sushi,sushibar,bento} in %d.%02ds\n' \
+  "$REPO_ROOT" $((elapsed_cs / 100)) $((elapsed_cs % 100))

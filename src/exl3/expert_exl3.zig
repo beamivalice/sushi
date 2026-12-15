@@ -191,17 +191,20 @@ pub const Decode = struct {
         return .{ .codebook = codebook, .window = window, .table = table };
     }
 
-    /// A table-keyed codebook (STD1, SPEC1) has no pair without its table; a dispatch refuses it by name.
+    /// A table-keyed codebook (STD1, SPEC1) has no pair without a valid table for its codebook; a dispatch refuses it by name.
     pub fn requireTable(self: Decode) error{Exl3CodebookTableUnknown}!void {
-        if (self.codebook.tabledHashMask() and self.table == null) return error.Exl3CodebookTableUnknown;
+        if (self.codebook.tabledHashMask()) {
+            const t = self.table orelse return error.Exl3CodebookTableUnknown;
+            if (codebook_tables.tableAt(t, self.codebook) == null) return error.Exl3CodebookTableUnknown;
+        }
     }
 
     /// The hash-mask pair a bank at `rate` decodes with: ALPHA's, or the STD1 or SPEC1 table's row; null for any other
-    /// codebook and for a rate the table has no row for.
+    /// codebook, an out-of-bounds or mismatched table index, and a rate the table has no row for.
     pub fn hashMask(self: Decode, rate: Rate) ?HashMask {
         return switch (self.codebook) {
             .alpha => ALPHA,
-            .spec1, .std1 => if (self.table) |t| codebook_tables.tabledPair(t, rate) else null,
+            .spec1, .std1 => if (self.table) |t| codebook_tables.tabledPairFor(t, self.codebook, rate) else null,
             else => null,
         };
     }

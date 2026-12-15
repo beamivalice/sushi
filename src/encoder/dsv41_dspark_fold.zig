@@ -844,10 +844,15 @@ fn adapterTailForMatrix(mi: usize) []const u8 {
 }
 
 /// Runs calibrated LDLQ DSpark folding and writes `<out_path>` (default `<loop_dir>/folded_dspark.safetensors`).
-pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summary {
-    if (!encode.validPinPass(opts.pin_pass)) return error.PinPassUnsupported;
-    if (!encode.runnableRate(opts.rate) or !encode.searchable(dsv41.trunk_dec, opts.rate)) return error.FoldRateUnsupported;
-    if (opts.block_size > dsv_loop.folded_dspark_max_block) return error.DsparkBlockSizeUnsupported;
+pub fn run(a: std.mem.Allocator, io: std.Io, raw_opts: Options, sink: ?Sink) !Summary {
+    if (!encode.validPinPass(raw_opts.pin_pass)) return error.PinPassUnsupported;
+    if (!encode.runnableRate(raw_opts.rate) or !encode.searchable(dsv41.trunk_dec, raw_opts.rate)) return error.FoldRateUnsupported;
+    if (raw_opts.block_size > dsv_loop.folded_dspark_max_block) return error.DsparkBlockSizeUnsupported;
+
+    const pack_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, raw_opts.pack_dir, a);
+    defer a.free(pack_abs);
+    var opts = raw_opts;
+    opts.pack_dir = pack_abs;
 
     var mcfg = try host.model_parse.parseConfig(io, a, opts.pack_dir);
     defer mcfg.deinit(a);

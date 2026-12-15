@@ -279,7 +279,7 @@ pub const test_domains = [_]TestDomain{
     },
     .{ .name = "generate", .root = "src/tests_generate.zig", .compile_gib = 10, .run_gib = 2, .weight = 14 },
     .{ .name = "load", .root = "src/tests.zig", .compile_gib = 10, .run_gib = 7, .weight = 24 },
-    .{ .name = "server", .root = "src/tests_server.zig", .compile_gib = 12, .run_gib = 3, .weight = 32, .needs_version = true, .needs_webui = true, .needs_encoder = true },
+    .{ .name = "server", .root = "src/tests_server.zig", .compile_gib = 12, .run_gib = 3, .weight = 32, .needs_version = true, .needs_webui = true },
     .{ .name = "prefix-cache", .root = "src/tests_prefix_cache.zig", .run_gib = 2, .weight = 24 },
 };
 

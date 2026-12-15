@@ -55,11 +55,6 @@ Commands:
                       drive a running server (--url; tests/bench.sh boots
                       it and takes the box rules).
                       `sushi bench --help` for options
-  convert exl3        Convert a Qwen3.8-Flash-Next, MiMo-V2.6-Flash,
-                      GLM-5.3-Flash, DeepSeek-V4.1-Flash, Hy4-Flash or
-                      Step-5 source checkpoint into a Sushi pack (routed
-                      experts as EXL3 / STQ). `sushi convert --help` for
-                      options
   repack <pack>       Rewrite an STQ pack in place into the
                       pair-major layout. A shard is replaced only after
                       its rewrite reads back equal; a cut-off run

@@ -58,6 +58,7 @@ pub const raw = struct {
     pub const mlx_clear_cache = counted("mlx_clear_cache", fn () callconv(.c) c_int);
     pub const mlx_set_memory_limit = counted("mlx_set_memory_limit", fn (res: *usize, limit: usize) callconv(.c) c_int);
     pub const mlx_set_cache_limit = counted("mlx_set_cache_limit", fn (res: *usize, limit: usize) callconv(.c) c_int);
+    pub const mlx_metal_command_buffer_count = counted("mlx_metal_command_buffer_count", fn (res: *usize) callconv(.c) c_int);
     pub const mlx_set_wired_limit = counted("mlx_set_wired_limit", fn (res: *usize, limit: usize) callconv(.c) c_int);
     pub const mlx_get_active_memory = counted("mlx_get_active_memory", fn (res: *usize) callconv(.c) c_int);
     pub const mlx_get_cache_memory = counted("mlx_get_cache_memory", fn (res: *usize) callconv(.c) c_int);
@@ -1588,7 +1589,13 @@ pub fn mlx_metal_set_max_mb_per_buffer(prev: *c_int, mb: c_int) c_int {
 }
 
 /// Command buffers committed since the process started: each costs host time in Metal's submit and completion queues.
-pub const mlx_metal_command_buffer_count = counted("mlx_metal_command_buffer_count", fn (res: *usize) callconv(.c) c_int);
+pub fn mlx_metal_command_buffer_count(res: *usize) c_int {
+    if (comptime !enable_mlx) {
+        res.* = 0;
+        return 0;
+    }
+    return raw.mlx_metal_command_buffer_count(res);
+}
 
 /// A decode tick's command buffers commit on their op count alone. MLX also commits a buffer once the inputs of its
 /// ops pass a size budget, which bounds the memory a buffer keeps from being freed; at decode widths what passes it is
@@ -2241,8 +2248,15 @@ pub fn forgetDeviceForTest() void {
 }
 
 fn deviceFacts() ?*const DeviceFacts {
-    if (comptime !enable_mlx) return null;
     if (device_known.load(.acquire)) return &device_facts;
+    if (comptime !enable_mlx) {
+        if (noGpuBackend()) return null;
+        const ws = metal.Device.recommendedMaxWorkingSetSize();
+        if (ws == 0) return null;
+        device_facts = .{ .working_set = ws };
+        device_known.store(true, .release);
+        return &device_facts;
+    }
     var dev = mlx_device{ .ctx = null };
     if (mlx_get_default_device(&dev) != 0) return null;
     defer _ = mlx_device_free(dev);

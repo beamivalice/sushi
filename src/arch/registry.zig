@@ -20,7 +20,7 @@ const archs = struct {
     pub const qwen4 = struct { const name = "qwen4"; const guest = true; const seam_terms = [_][]const u8{ "qsa", "gdn", "ple", "compiled_hc" }; const model_types = [_][]const u8{ "qwen4_exp", "qwen4_moe" }; const gate_rank = 0; const mod = @import("../qwen4/arch.zig"); const chat = @import("../qwen4/qwen4_chat.zig"); pub const metallib = @import("../qwen4/metallib.zig"); pub const loop_catalog = @import("../qwen4/qwen4_loop.zig").catalog_entries; }; // arch:qwen4
     pub const hy4flash = struct { const name = "hy4flash"; const guest = false; const seam_terms = [_][]const u8{}; const model_types = [_][]const u8{"hy_v4_flash"}; const gate_rank = 4; const mod = @import("../hy4flash/arch.zig"); const chat = @import("../hy4flash/hy4_chat.zig"); pub const metallib = @import("../hy4flash/metallib.zig"); }; // arch:hy4flash
     pub const mimo2 = struct { const name = "mimo2"; const guest = false; const seam_terms = [_][]const u8{}; const model_types = [_][]const u8{"mimo_v2"}; const gate_rank = 1; const mod = @import("../mimo2/arch.zig"); const chat = @import("../mimo2/mimo_chat.zig"); }; // arch:mimo2
-    pub const step5 = struct { const name = "step5"; const guest = false; const seam_terms = [_][]const u8{}; const model_types = [_][]const u8{"step5_vl"}; const gate_rank = 5; const mod = @import("../step5/arch.zig"); const chat = @import("../step5/step5_chat.zig"); pub const metallib = @import("../step5/metallib.zig"); }; // arch:step5
+    pub const step5 = struct { const name = "step5"; const guest = false; const seam_terms = [_][]const u8{}; const model_types = [_][]const u8{"step5_vl"}; const gate_rank = 5; const mod = @import("../step5/arch.zig"); const chat = @import("../step5/step5_chat.zig"); pub const metallib = @import("../step5/metallib.zig"); pub const config = @import("../step5/step5_config.zig"); pub const census = @import("../step5/step5_census.zig"); }; // arch:step5
 };
 
 const all_names = blk: {
@@ -95,6 +95,15 @@ fn Tagged(comptime decl: []const u8, comptime by_const_ptr: bool) type {
 /// The arch module behind a tag.
 pub fn Mod(comptime tag: Tag) type {
     return @field(archs, @tagName(tag)).mod;
+}
+
+/// Pure-host decl from a registered arch (even when omitted from `Tag`), or `struct {}` when dropped.
+pub fn RegisteredDecl(comptime arch_name: []const u8, comptime decl: []const u8) type {
+    if (@hasDecl(archs, arch_name)) {
+        const A = @field(archs, arch_name);
+        if (@hasDecl(A, decl)) return @field(A, decl);
+    }
+    return struct {};
 }
 
 /// Where the arch gate lists the arch: the `gate_rank` of its registry line.
