@@ -124,6 +124,8 @@ const Ctx = struct {
     p: format.Pair,
     pin_pass: u32,
     fp16: bool = false,
+    row_stride: u32 = pair_search.pairs,
+    use_base_ptrs: bool = false,
 
     fn w(self: Ctx, comptime fmt: []const u8, args: anytype) !void {
         try self.out.print(self.a, fmt, args);
@@ -137,7 +139,23 @@ const Ctx = struct {
         if (self.shape.pins_device) try self.w("((device uint*)temp_costs)[grp * {d}u + {s}]", .{ self.plan.tiles, j }) else try self.w("sh_pin[{s}]", .{j});
     }
 
+    fn emitRowStorePtr(self: Ctx, j: usize, comptime vec_type: []const u8) !void {
+        if (self.use_base_ptrs) {
+            if (j == 0) {
+                try self.w("((device {s}*)row_base)", .{vec_type});
+            } else {
+                try self.w("((device {s}*)(row_base + {d}ul))", .{ vec_type, @as(u64, j) * @as(u64, self.row_stride) * @as(u64, self.shape.sm) });
+            }
+        } else {
+            try self.w("((device {s}*)row{d})", .{ vec_type, j });
+        }
+    }
+
     fn firstBody(self: Ctx, kc: u32, kn: u32) !void {
+        return self.firstBodyEx(kc, kn, true, true);
+    }
+
+    fn firstBodyEx(self: Ctx, kc: u32, kn: u32, write_row: bool, allow_pin: bool) !void {
         const s_bits = 16 - kn;
         const nb = @as(u32, 1) << @intCast(kn);
         const gsz = (@as(u32, 1) << @intCast(s_bits)) / self.plan.threads;
@@ -151,27 +169,63 @@ const Ctx = struct {
                 \\                for (uint a = 0u; a < {d}u; a++) {{
                 \\                    const uint cw = (a << {d}u) | e;
                 \\                    float err;
-                \\                    if (pinned && (cw >> {d}u) != pin{d}) err = INF;
-                \\                    else {{
-                \\                        const float2 v =
-            , .{ gsz, gsz, if (nb <= 16) "#pragma clang loop unroll(full)" else "", nb, s_bits, kc, j });
-            try self.dec("cw");
+            , .{ gsz, gsz, if (nb <= 16) "#pragma clang loop unroll(full)" else "", nb, s_bits });
+            if (allow_pin) {
+                try self.w(
+                    \\
+                    \\                    if (pinned && (cw >> {d}u) != pin{d}) err = INF;
+                    \\                    else {{
+                    \\                        const float2 v =
+                , .{ kc, j });
+                try self.dec("cw");
+                try self.w(
+                    \\;
+                    \\                        const float2 d = v - t_{d};
+                    \\                        err = fma(d.y, d.y, d.x * d.x);
+                    \\                        if (err > INF) err = INF;
+                    \\                    }}
+                , .{j});
+            } else {
+                try self.w(
+                    \\
+                    \\                    const float2 v =
+                , .{});
+                try self.dec("cw");
+                try self.w(
+                    \\;
+                    \\                    const float2 d = v - t_{d};
+                    \\                    err = fma(d.y, d.y, d.x * d.x);
+                    \\                    if (err > INF) err = INF;
+                , .{j});
+            }
             try self.w(
-                \\;
-                \\                        const float2 d = v - t_{d};
-                \\                        err = fma(d.y, d.y, d.x * d.x);
-                \\                        if (err > INF) err = INF;
-                \\                    }}
+                \\
                 \\                    if (err < best) best = err;
                 \\                }}
                 \\                costs[{d}u + e] = half(best);
-                \\                if (keep) row{d}[ulong(pi) * {d}u + e] = half(best);
-                \\            }}
-            , .{ j, j * 2 * self.shape.sm, j, self.shape.sm });
+            , .{j * 2 * self.shape.sm});
+            if (write_row) {
+                if (self.use_base_ptrs) {
+                    try self.w(
+                        \\
+                        \\                if (keep) row_base[{d}ul + ulong(pi) * {d}u + e] = half(best);
+                    , .{ @as(u64, j) * @as(u64, self.row_stride) * @as(u64, self.shape.sm), self.shape.sm });
+                } else {
+                    try self.w(
+                        \\
+                        \\                if (keep) row{d}[ulong(pi) * {d}u + e] = half(best);
+                    , .{ j, self.shape.sm });
+                }
+            }
+            try self.w("\n            }}", .{});
         }
     }
 
     fn stepBody(self: Ctx, kc: u32, kn: u32) !void {
+        return self.stepBodyEx(kc, kn, true, true);
+    }
+
+    fn stepBodyEx(self: Ctx, kc: u32, kn: u32, write_row: bool, allow_full_unroll: bool) !void {
         const s_bits = 16 - kn;
         const nb = @as(u32, 1) << @intCast(kn);
         const gsz = (@as(u32, 1) << @intCast(s_bits)) / self.plan.threads;
@@ -191,7 +245,11 @@ const Ctx = struct {
             if (table) {
                 try self.w("            for (uint a = 0u; a < {d}u; a++) {{\n", .{rows});
             } else {
-                try self.w("            uint p_base = 0x{x}u + ebase * 0x{x}u;\n            {s}\n            for (uint a = {d}u; a < {d}u; a++) {{\n                uint p = p_base;\n", .{ rows *% pa_step, self.p.mult, if (nb - rows <= 16) "#pragma clang loop unroll(full)" else "", rows, nb });
+                const unroll_pragma: []const u8 = if (nb - rows <= 16)
+                    (if (allow_full_unroll and write_row) "#pragma clang loop unroll(full)" else "#pragma clang loop unroll_count(2)")
+                else
+                    "";
+                try self.w("            uint p_base = 0x{x}u + ebase * 0x{x}u;\n            {s}\n            for (uint a = {d}u; a < {d}u; a++) {{\n                uint p = p_base;\n", .{ rows *% pa_step, self.p.mult, unroll_pragma, rows, nb });
             }
             var gb: u32 = 0;
             while (gb * gi < gsz) : (gb += 1) {
@@ -297,31 +355,51 @@ const Ctx = struct {
                     const b = j * gsz + v * 4;
                     try self.w("((threadgroup half4*)costs)[({d}u + curr) * {d}u + (ebase >> 2u) + {d}u] = half4(best[{d}], best[{d}], best[{d}], best[{d}]); ", .{ j * 2, sm / 4, v, b, b + 1, b + 2, b + 3 });
                 }
-                try self.w("\n            if (keep) {{ ", .{});
-                v = 0;
-                while (v < gsz / 4) : (v += 1) {
-                    const b = j * gsz + v * 4;
-                    try self.w("((device half4*)row{d})[ulong(pi) * {d}u + (ebase >> 2u) + {d}u] = half4(best[{d}], best[{d}], best[{d}], best[{d}]); ", .{ j, sm / 4, v, b, b + 1, b + 2, b + 3 });
+                if (write_row) {
+                    try self.w("\n            if (keep) {{ ", .{});
+                    v = 0;
+                    while (v < gsz / 4) : (v += 1) {
+                        const b = j * gsz + v * 4;
+                        try self.emitRowStorePtr(j, "half4");
+                        try self.w("[ulong(pi) * {d}u + (ebase >> 2u) + {d}u] = half4(best[{d}], best[{d}], best[{d}], best[{d}]); ", .{ sm / 4, v, b, b + 1, b + 2, b + 3 });
+                    }
+                    try self.w("}}\n", .{});
+                } else {
+                    try self.w("\n", .{});
                 }
-                try self.w("}}\n", .{});
             } else if (sw == 2) {
                 var v: u32 = 0;
                 while (v < gsz / 2) : (v += 1) {
                     const b = j * gsz + v * 2;
                     try self.w("((threadgroup half2*)costs)[({d}u + curr) * {d}u + (ebase >> 1u) + {d}u] = half2(best[{d}], best[{d}]); ", .{ j * 2, sm / 2, v, b, b + 1 });
                 }
-                try self.w("\n            if (keep) {{ ", .{});
-                v = 0;
-                while (v < gsz / 2) : (v += 1) {
-                    const b = j * gsz + v * 2;
-                    try self.w("((device half2*)row{d})[ulong(pi) * {d}u + (ebase >> 1u) + {d}u] = half2(best[{d}], best[{d}]); ", .{ j, sm / 2, v, b, b + 1 });
+                if (write_row) {
+                    try self.w("\n            if (keep) {{ ", .{});
+                    v = 0;
+                    while (v < gsz / 2) : (v += 1) {
+                        const b = j * gsz + v * 2;
+                        try self.emitRowStorePtr(j, "half2");
+                        try self.w("[ulong(pi) * {d}u + (ebase >> 1u) + {d}u] = half2(best[{d}], best[{d}]); ", .{ sm / 2, v, b, b + 1 });
+                    }
+                    try self.w("}}\n", .{});
+                } else {
+                    try self.w("\n", .{});
                 }
-                try self.w("}}\n", .{});
             } else {
                 for (0..gsz) |g| try self.w("costs[({d}u + curr) * {d}u + ebase + {d}u] = half(best[{d}]); ", .{ j * 2, sm, g, j * gsz + g });
-                try self.w("\n            if (keep) {{ ", .{});
-                for (0..gsz) |g| try self.w("row{d}[ulong(pi) * {d}u + ebase + {d}u] = half(best[{d}]); ", .{ j, sm, g, j * gsz + g });
-                try self.w("}}\n", .{});
+                if (write_row) {
+                    try self.w("\n            if (keep) {{ ", .{});
+                    for (0..gsz) |g| {
+                        if (self.use_base_ptrs) {
+                            try self.w("row_base[{d}ul + ulong(pi) * {d}u + ebase + {d}u] = half(best[{d}]); ", .{ @as(u64, j) * @as(u64, self.row_stride) * @as(u64, sm), sm, g, j * gsz + g });
+                        } else {
+                            try self.w("row{d}[ulong(pi) * {d}u + ebase + {d}u] = half(best[{d}]); ", .{ j, sm, g, j * gsz + g });
+                        }
+                    }
+                    try self.w("}}\n", .{});
+                } else {
+                    try self.w("\n", .{});
+                }
             }
         }
     }
@@ -423,7 +501,7 @@ pub fn sourceEx(allocator: std.mem.Allocator, n: u32, plan: Plan, pin_pass: u32,
         \\            const uint lane = tid & 31u;
         \\            if (pass == 0u) {{
         \\                float lbest = INF; uint lidx = 0xFFFFFFFFu;
-        \\                const uint s_last4 = 1u << (14u - uint(KST[roll & 7u]));
+        \\                const uint s_last4 = 1u << (14u - uint(KST[(roll + nsteps) & 7u]));
         \\                const threadgroup half4* c4 = (const threadgroup half4*)costs + (j * 2u + curr) * {d}u;
         \\                for (uint e4 = lane; e4 < s_last4; e4 += 32u) {{
         \\                    const half4 hv = c4[e4];
@@ -508,6 +586,533 @@ pub fn sourceEx(allocator: std.mem.Allocator, n: u32, plan: Plan, pin_pass: u32,
     return out.toOwnedSliceSentinel(allocator, 0);
 }
 
+/// Number of `temp_edges` rows per tile for FP-WAVA: 128 pair steps + 1 persisted `row_init` row at slot 128.
+pub const fp_wava_rows: u32 = pair_search.pairs + 1;
+
+/// Split-Fallback Fixed-Point Wrap-Around Viterbi (`FP-WAVA`) kernel body for PAIR1 rate `n`:
+/// runs `warm_steps` warmup pair steps (`128 - warm_steps .. 127`) without writing `temp_edges`,
+/// re-centers costs in threadgroup SRAM (persisting `row_init` to row 128), runs the 128-step main
+/// pass (`0..127`), and closes via fixed-point traceback hops 1..3. Rare non-closing tiles are
+/// appended as `(tile, o0)` pairs to `fail_meta` (`buffer(6)`) for sparse `fallbackPinnedSource`.
+pub fn fpWavaSource(allocator: std.mem.Allocator, n: u32, plan: Plan, warm_steps: u32) ![:0]u8 {
+    if (warm_steps == 0 or warm_steps > 127) return error.RateUnsupported;
+    const p = format.pair1Pair(.{ .n = n }) orelse return error.RateUnsupported;
+    const shape = shapeOf(n, plan);
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    const c = Ctx{
+        .out = &out,
+        .a = allocator,
+        .plan = plan,
+        .shape = shape,
+        .p = p,
+        .pin_pass = 0,
+        .row_stride = fp_wava_rows,
+        .use_base_ptrs = true,
+    };
+    const m = plan.tiles;
+    const threads = plan.threads;
+    const sm = shape.sm;
+    const s0_len: u32 = @as(u32, 1) << @intCast(16 - shape.ks[0]);
+    const s0_len4: u32 = s0_len / 4;
+    const roll: u32 = (@as(u32, pair_search.pairs) - warm_steps) & 127;
+    var vs: [8][2]u8 = undefined;
+    const v = variants(shape.ks, &vs);
+
+    const metaAt = struct {
+        fn emit(cc: Ctx, idx: []const u8) !void {
+            if (cc.shape.pins_device) {
+                try cc.w("((device uint*)temp_costs)[grp * {d}u + ({s})]", .{ cc.plan.tiles, idx });
+            } else {
+                try cc.w("sh_meta[{s}]", .{idx});
+            }
+        }
+    };
+    const bar_meta: []const u8 = if (shape.pins_device)
+        "threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);"
+    else
+        "threadgroup_barrier(mem_flags::mem_threadgroup);";
+
+    try c.w(
+        \\    const uint grp = threadgroup_position_in_grid.x;
+        \\    const uint tid = thread_position_in_threadgroup.x;
+        \\    const device float2* in_base = (const device float2*)(tiles + grp * {d}u * 256u);
+        \\    device half* row_base = (device half*)temp_edges + ulong(grp * {d}u) * {d}u * {d}u;
+        \\    threadgroup ulong costs_qwords[{d}u];
+        \\    threadgroup half* costs = (threadgroup half*)costs_qwords;
+        \\
+    , .{ m, m, fp_wava_rows, sm, m * sm / 2 });
+    if (!shape.pins_device) try c.w("    threadgroup uint sh_meta[{d}];\n", .{m});
+    try c.w(
+        \\    const float INF = 65504.0f;
+        \\    const uint roll = {d}u;
+        \\    uint curr = 0u;
+        \\    {{
+        \\        const uint pi = roll;
+        \\        
+    , .{roll});
+    for (0..m) |j| try c.w("const float2 t_{d} = in_base[{d}u + pi]; ", .{ j, j * pair_search.pairs });
+    try c.w("\n        switch (VAR[pi & 7u]) {{\n", .{});
+    for (vs[0..v.count], 0..) |vv, vi| {
+        try c.w("        case {d}: {{", .{vi});
+        try c.firstBodyEx(vv[0], vv[1], false, false);
+        try c.w(" }} break;\n", .{});
+    }
+    try c.w(
+        \\        }}
+        \\    }}
+        \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\    for (uint step = 1u; step < {d}u; step++) {{
+        \\        if (step == {d}u) {{
+        \\            if ((tid >> 5u) < {d}u) {{
+        \\                const uint j = tid >> 5u;
+        \\                const uint lane = tid & 31u;
+        \\                float lmin = INF;
+        \\                const threadgroup half4* c4 = (const threadgroup half4*)costs + (j * 2u + curr) * {d}u;
+        \\                for (uint e4 = lane; e4 < {d}u; e4 += 32u) {{
+        \\                    const half4 hv = c4[e4];
+        \\                    lmin = fmin(lmin, fmin(fmin(float(hv.x), float(hv.y)), fmin(float(hv.z), float(hv.w))));
+        \\                }}
+        \\                const float sv = simd_min(lmin);
+        \\                if (lane == 0u)
+    , .{ warm_steps + pair_search.pairs, warm_steps, m, sm / 4, s0_len4 });
+    try c.w(" ", .{});
+    try metaAt.emit(c, "j");
+    try c.w(
+        \\ = as_type<uint>(sv >= INF ? 0.0f : sv);
+        \\            }}
+        \\            {s}
+        \\            for (uint j = 0u; j < {d}u; j++) {{
+        \\                const float mc = as_type<float>(
+    , .{ bar_meta, m });
+    try metaAt.emit(c, "j");
+    try c.w(
+        \\);
+        \\                threadgroup half4* c4 = (threadgroup half4*)costs + (j * 2u + curr) * {d}u;
+        \\                device half4* rinit = (device half4*)(row_base + ulong(j) * {d}ul * {d}u + 128ul * {d}u);
+        \\                for (uint e4 = tid; e4 < {d}u; e4 += {d}u) {{
+        \\                    const float4 fv = float4(c4[e4]);
+        \\                    const half4 rv = half4(select(fv - mc, float4(INF), fv >= INF));
+        \\                    c4[e4] = rv;
+        \\                    rinit[e4] = rv;
+        \\                }}
+        \\            }}
+        \\            threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\        }}
+        \\        const uint pi = (step + roll) & 127u;
+        \\        const uint prev_buf = curr;
+        \\        curr = 1u - curr;
+        \\        const bool keep = (step >= {d}u);
+        \\        
+    , .{ sm / 4, fp_wava_rows, sm, sm, s0_len4, threads, warm_steps });
+    for (0..m) |j| try c.w("const float2 t_{d} = in_base[{d}u + pi]; ", .{ j, j * pair_search.pairs });
+    try c.w("\n        switch (VAR[pi & 7u]) {{\n", .{});
+    for (vs[0..v.count], 0..) |vv, vi| {
+        try c.w("        case {d}: {{", .{vi});
+        try c.stepBodyEx(vv[0], vv[1], true, n > 30);
+        try c.w(" }} break;\n", .{});
+    }
+    try c.w(
+        \\        }}
+        \\        if (step == {d}u) {{ threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device); }} else {{ threadgroup_barrier(mem_flags::mem_threadgroup); }}
+        \\    }}
+        \\    if ((tid >> 5u) < {d}u) {{
+        \\        const uint j = tid >> 5u;
+        \\        const uint tile = grp * {d}u + j;
+        \\        const uint lane = tid & 31u;
+        \\        const device half* row = (const device half*)temp_edges + ulong(tile) * {d}u * {d}u;
+        \\        const device float2* in_t = (const device float2*)(tiles + tile * 256u);
+        \\        float lbest = INF; uint lidx = 0xFFFFFFFFu;
+        \\        const threadgroup half4* c4 = (const threadgroup half4*)costs + (j * 2u + curr) * {d}u;
+        \\        for (uint e4 = lane; e4 < {d}u; e4 += 32u) {{
+        \\            const half4 hv = c4[e4];
+        \\            const uint eb = e4 << 2u;
+        \\            if (float(hv.x) < lbest) {{ lbest = float(hv.x); lidx = eb; }}
+        \\            if (float(hv.y) < lbest) {{ lbest = float(hv.y); lidx = eb + 1u; }}
+        \\            if (float(hv.z) < lbest) {{ lbest = float(hv.z); lidx = eb + 2u; }}
+        \\            if (float(hv.w) < lbest) {{ lbest = float(hv.w); lidx = eb + 3u; }}
+        \\        }}
+        \\        const float sv0 = simd_min(lbest);
+        \\        const uint si0 = simd_min(lbest == sv0 ? lidx : 0xFFFFFFFFu);
+        \\        uint cur_start = (si0 == 0xFFFFFFFFu) ? 0u : si0;
+        \\        simdgroup_barrier(mem_flags::mem_threadgroup);
+        \\        // Disjoint per-tile scratch inside tile j's own 2*sm half slice (2*sm >= 512 >= 256 ushorts).
+        \\        threadgroup ushort* sh_cw = (threadgroup ushort*)(costs + j * 2u * {d}u);
+        \\        threadgroup ushort* sh_saved = sh_cw + 128u;
+        \\        uint o0 = 0u;
+        \\        bool closed = false;
+        \\        if (sv0 < INF && si0 != 0xFFFFFFFFu) {{
+        \\            for (uint hop = 1u; hop <= 3u; hop++) {{
+        \\                uint edge = cur_start;
+        \\                bool merged = false;
+        \\                bool dead = false;
+        \\                for (int pi = 127; pi >= 0; pi--) {{
+        \\                    if (hop == 2u && edge == uint(sh_saved[uint(pi)])) {{
+        \\                        merged = true;
+        \\                        break;
+        \\                    }}
+        \\                    const uint kn = uint(KST[(pi + 1) & 7]), kc = uint(KST[pi & 7]), s_bits = 16u - kn;
+        \\                    const float2 t = in_t[pi];
+        \\                    const ulong prow = (pi == 0 ? 128ul : ulong(pi - 1)) * {d}u;
+        \\                    float lb = INF; uint la = 0xFFFFFFFFu;
+        \\                    for (uint a = lane; a < (1u << kn); a += 32u) {{
+        \\                        const uint cw = (a << s_bits) | edge;
+        \\                        const float2 v =
+    , .{ warm_steps + pair_search.pairs - 1, m, m, fp_wava_rows, sm, sm / 4, s0_len4, sm, sm });
+    try c.dec("cw");
+    try c.w(
+        \\;
+        \\                        const float2 d = v - t;
+        \\                        const float err = fma(d.y, d.y, fma(d.x, d.x, float(row[prow + (cw >> kc)])));
+        \\                        if (err < lb) {{ lb = err; la = a; }}
+        \\                    }}
+        \\                    const float sv = simd_min(lb);
+        \\                    const uint sa = simd_min(lb == sv ? la : 0xFFFFFFFFu);
+        \\                    if (sv >= INF || sa == 0xFFFFFFFFu) {{
+        \\                        dead = true;
+        \\                        break;
+        \\                    }}
+        \\                    const uint cw = (sa << s_bits) | edge;
+        \\                    if (lane == 0u) {{
+        \\                        if (hop == 1u) sh_saved[uint(pi)] = ushort(edge);
+        \\                        sh_cw[uint(pi)] = ushort(cw);
+        \\                    }}
+        \\                    edge = cw >> kc;
+        \\                }}
+        \\                if (dead) {{
+        \\                    o0 = 0u;
+        \\                    closed = false;
+        \\                    break;
+        \\                }}
+        \\                if (hop == 1u) {{
+        \\                    o0 = edge;
+        \\                    simdgroup_barrier(mem_flags::mem_threadgroup);
+        \\                }}
+        \\                if (merged || edge == cur_start) {{
+        \\                    closed = true;
+        \\                    break;
+        \\                }}
+        \\                cur_start = edge;
+        \\            }}
+        \\        }}
+        \\        if (closed) {{
+        \\            simdgroup_barrier(mem_flags::mem_threadgroup);
+        \\            for (uint pi = lane; pi < 128u; pi += 32u) {{
+        \\                const uint cw = uint(sh_cw[pi]);
+        \\                indices[tile * 128u + pi] = ushort(cw);
+        \\                ((device float2*)q_tiles)[tile * 128u + pi] =
+    , .{});
+    try c.dec("cw");
+    try c.w(
+        \\;
+        \\            }}
+        \\        }} else if (lane == 0u) {{
+        \\            const uint idx = atomic_fetch_add_explicit(fail_meta, 1u, memory_order_relaxed);
+        \\            ((device uint*)fail_meta)[1u + idx * 2u] = tile;
+        \\            ((device uint*)fail_meta)[2u + idx * 2u] = o0;
+        \\        }}
+        \\    }}
+        \\
+    , .{});
+    return out.toOwnedSliceSentinel(allocator, 0);
+}
+
+/// Sparse 1-tile-per-TG exact pinned 128-step fallback kernel for rare non-closing `FP-WAVA` tiles
+/// recorded in `fail_meta` (`buffer(6)`). Re-centers every 8 steps with NaN/outlier clamping so even
+/// extreme targets (`+/-1000`, `NaN`) never saturate `half` costs and always produce valid tail-biting.
+pub fn fallbackPinnedSource(allocator: std.mem.Allocator, n: u32, plan: Plan) ![:0]u8 {
+    const p = format.pair1Pair(.{ .n = n }) orelse return error.RateUnsupported;
+    const fb_plan = Plan{ .tiles = 1, .threads = plan.threads, .table_rows = plan.table_rows };
+    const fb_shape = shapeOf(n, fb_plan);
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    const c = Ctx{
+        .out = &out,
+        .a = allocator,
+        .plan = fb_plan,
+        .shape = fb_shape,
+        .p = p,
+        .pin_pass = 0,
+        .row_stride = fp_wava_rows,
+        .use_base_ptrs = false,
+    };
+    const sm = fb_shape.sm;
+    const s0_len: u32 = @as(u32, 1) << @intCast(16 - fb_shape.ks[0]);
+    const s0_len4: u32 = s0_len / 4;
+    var vs: [8][2]u8 = undefined;
+    const v = variants(fb_shape.ks, &vs);
+    const min_at: []const u8 = if (fb_shape.pins_device) "((device uint*)temp_costs)[fidx]" else "sh_min[0]";
+    const bar_min: []const u8 = if (fb_shape.pins_device)
+        "threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);"
+    else
+        "threadgroup_barrier(mem_flags::mem_threadgroup);";
+
+    try c.w(
+        \\    const uint fidx = threadgroup_position_in_grid.x;
+        \\    const uint nfail = atomic_load_explicit(fail_meta, memory_order_relaxed);
+        \\    if (fidx >= nfail) return;
+        \\    const uint tile = ((const device uint*)fail_meta)[1u + fidx * 2u];
+        \\    const uint pin0 = ((const device uint*)fail_meta)[2u + fidx * 2u];
+        \\    const uint tid = thread_position_in_threadgroup.x;
+        \\    const device float2* in0 = (const device float2*)(tiles + tile * 256u);
+        \\    device half* row0 = (device half*)temp_edges + ulong(fidx) * {d}u * {d}u;
+        \\    threadgroup ulong costs_qwords[{d}u];
+        \\    threadgroup half* costs = (threadgroup half*)costs_qwords;
+        \\    threadgroup ushort* sh_cw = (threadgroup ushort*)costs_qwords;
+        \\
+    , .{ fp_wava_rows, sm, sm / 2 });
+    if (!fb_shape.pins_device) try c.w("    threadgroup uint sh_min[1];\n", .{});
+    try c.w(
+        \\    const bool pinned = true;
+        \\    const bool keep = true;
+        \\    const float INF = 65504.0f;
+        \\    uint curr = 0u;
+        \\    {{
+        \\        const uint pi = 0u;
+        \\        const float2 raw0 = in0[0];
+        \\        const float2 t_0 = select(clamp(raw0, float2(-56.0f), float2(56.0f)), float2(0.0f), isnan(raw0));
+        \\        switch (VAR[0]) {{
+        \\
+    , .{});
+    for (vs[0..v.count], 0..) |vv, vi| {
+        try c.w("        case {d}: {{", .{vi});
+        try c.firstBodyEx(vv[0], vv[1], true, true);
+        try c.w(" }} break;\n", .{});
+    }
+    try c.w(
+        \\        }}
+        \\    }}
+        \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\    for (uint pi = 1u; pi < 128u; pi++) {{
+        \\        if ((pi & 7u) == 0u) {{
+        \\            if (tid < 32u) {{
+        \\                float lmin = INF;
+        \\                const threadgroup half4* c4 = (const threadgroup half4*)costs + curr * {d}u;
+        \\                for (uint e4 = tid; e4 < {d}u; e4 += 32u) {{
+        \\                    const half4 hv = c4[e4];
+        \\                    lmin = fmin(lmin, fmin(fmin(float(hv.x), float(hv.y)), fmin(float(hv.z), float(hv.w))));
+        \\                }}
+        \\                const float sv = simd_min(lmin);
+        \\                if (tid == 0u) {s} = as_type<uint>(sv >= INF ? 0.0f : sv);
+        \\            }}
+        \\            {s}
+        \\            const float mc = as_type<float>({s});
+        \\            threadgroup half4* c4 = (threadgroup half4*)costs + curr * {d}u;
+        \\            device half4* rprev = (device half4*)(row0 + ulong(pi - 1u) * {d}u);
+        \\            for (uint e4 = tid; e4 < {d}u; e4 += {d}u) {{
+        \\                const float4 fv = float4(c4[e4]);
+        \\                const half4 rv = half4(select(fv - mc, float4(INF), fv >= INF));
+        \\                c4[e4] = rv;
+        \\                rprev[e4] = rv;
+        \\            }}
+        \\            threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\        }}
+        \\        const uint prev_buf = curr;
+        \\        curr = 1u - curr;
+        \\        const float2 raw_t = in0[pi];
+        \\        const float2 t_0 = select(clamp(raw_t, float2(-56.0f), float2(56.0f)), float2(0.0f), isnan(raw_t));
+        \\        switch (VAR[pi & 7u]) {{
+        \\
+    , .{ sm / 4, s0_len4, min_at, bar_min, min_at, sm / 4, sm, s0_len4, fb_plan.threads });
+    for (vs[0..v.count], 0..) |vv, vi| {
+        try c.w("        case {d}: {{", .{vi});
+        try c.stepBodyEx(vv[0], vv[1], true, n > 30);
+        try c.w(" }} break;\n", .{});
+    }
+    try c.w(
+        \\        }}
+        \\        if (pi == 127u) {{ threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device); }} else {{ threadgroup_barrier(mem_flags::mem_threadgroup); }}
+        \\    }}
+        \\    if (tid < 32u) {{
+        \\        const uint lane = tid;
+        \\        uint edge = pin0;
+        \\        for (int pi = 127; pi >= 0; pi--) {{
+        \\            const uint kn = uint(KST[(pi + 1) & 7]), kc = uint(KST[pi & 7]), s_bits = 16u - kn;
+        \\            const float2 raw_t = in0[pi];
+        \\            const float2 t = select(clamp(raw_t, float2(-56.0f), float2(56.0f)), float2(0.0f), isnan(raw_t));
+        \\            const ulong prow = ulong((pi + 127) & 127) * {d}u;
+        \\            float lb = INF; uint la = 0xFFFFFFFFu;
+        \\            for (uint a = lane; a < (1u << kn); a += 32u) {{
+        \\                const uint cw = (a << s_bits) | edge;
+        \\                const float2 v =
+    , .{sm});
+    try c.dec("cw");
+    try c.w(
+        \\;
+        \\                const float2 d = v - t;
+        \\                float err;
+        \\                if (pi == 0) {{
+        \\                    if ((cw >> kc) != pin0) err = INF;
+        \\                    else {{ err = fma(d.y, d.y, d.x * d.x); if (err > INF) err = INF; }}
+        \\                }} else {{
+        \\                    err = fma(d.y, d.y, fma(d.x, d.x, float(row0[prow + (cw >> kc)])));
+        \\                }}
+        \\                if (err < lb) {{ lb = err; la = a; }}
+        \\            }}
+        \\            const float sv = simd_min(lb);
+        \\            const uint sa = simd_min(lb == sv ? la : 0xFFFFFFFFu);
+        \\            const uint cw = ((sa == 0xFFFFFFFFu ? 0u : sa) << s_bits) | edge;
+        \\            if (lane == 0u) sh_cw[uint(pi)] = ushort(cw);
+        \\            edge = cw >> kc;
+        \\        }}
+        \\        simdgroup_barrier(mem_flags::mem_threadgroup);
+        \\        for (uint pi = lane; pi < 128u; pi += 32u) {{
+        \\            const uint cw = uint(sh_cw[pi]);
+        \\            indices[tile * 128u + pi] = ushort(cw);
+        \\            ((device float2*)q_tiles)[tile * 128u + pi] =
+    , .{});
+    try c.dec("cw");
+    try c.w(
+        \\;
+        \\        }}
+        \\    }}
+        \\
+    , .{});
+    return out.toOwnedSliceSentinel(allocator, 0);
+}
+
+/// Zero-traceback, zero-`temp_edges` re-centered Viterbi SSE kernel for `globalScaleBatch`.
+/// Runs `nsteps` (64 or 128) forward pair steps, re-centering once every 64 steps, and writes
+/// one `float` tile SSE per tile into `q_tiles[tile]` (`buffer(2)`).
+pub fn scaleScoreSource(allocator: std.mem.Allocator, n: u32, plan: Plan, nsteps: u32) ![:0]u8 {
+    if (nsteps != 64 and nsteps != 128) return error.RateUnsupported;
+    const p = format.pair1Pair(.{ .n = n }) orelse return error.RateUnsupported;
+    const shape = shapeOf(n, plan);
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    const c = Ctx{
+        .out = &out,
+        .a = allocator,
+        .plan = plan,
+        .shape = shape,
+        .p = p,
+        .pin_pass = 0,
+        .use_base_ptrs = true,
+    };
+    const m = plan.tiles;
+    const threads = plan.threads;
+    const sm = shape.sm;
+    var vs: [8][2]u8 = undefined;
+    const v = variants(shape.ks, &vs);
+
+    const metaAt = struct {
+        fn emit(cc: Ctx, idx: []const u8) !void {
+            if (cc.shape.pins_device) {
+                try cc.w("((device uint*)temp_costs)[grp * {d}u + ({s})]", .{ cc.plan.tiles, idx });
+            } else {
+                try cc.w("sh_min[{s}]", .{idx});
+            }
+        }
+    };
+    const bar_meta: []const u8 = if (shape.pins_device)
+        "threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);"
+    else
+        "threadgroup_barrier(mem_flags::mem_threadgroup);";
+
+    try c.w(
+        \\    (void)indices; (void)temp_edges;
+        \\    const uint grp = threadgroup_position_in_grid.x;
+        \\    const uint tid = thread_position_in_threadgroup.x;
+        \\    const device float2* in_base = (const device float2*)(tiles + grp * {d}u * 256u);
+        \\    threadgroup ulong costs_qwords[{d}u];
+        \\    threadgroup half* costs = (threadgroup half*)costs_qwords;
+        \\
+    , .{ m, m * sm / 2 });
+    if (!shape.pins_device) try c.w("    threadgroup uint sh_min[{d}];\n", .{m});
+    try c.w(
+        \\    const float INF = 65504.0f;
+        \\    float shift_acc = 0.0f;
+        \\    uint curr = 0u;
+        \\    {{
+        \\        const uint pi = 0u;
+        \\        
+    , .{});
+    for (0..m) |j| try c.w("const float2 t_{d} = in_base[{d}u + pi]; ", .{ j, j * pair_search.pairs });
+    try c.w("\n        switch (VAR[0]) {{\n", .{});
+    for (vs[0..v.count], 0..) |vv, vi| {
+        try c.w("        case {d}: {{", .{vi});
+        try c.firstBodyEx(vv[0], vv[1], false, false);
+        try c.w(" }} break;\n", .{});
+    }
+    try c.w(
+        \\        }}
+        \\    }}
+        \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\    for (uint blk = 0u; blk < {d}u; blk++) {{
+        \\        if (blk > 0u) {{
+        \\            const uint sc_pi = blk * 64u;
+        \\            const uint sc_len4 = 1u << (14u - uint(KST[sc_pi & 7u]));
+        \\            if ((tid >> 5u) < {d}u) {{
+        \\                const uint j = tid >> 5u;
+        \\                const uint lane = tid & 31u;
+        \\                float lmin = INF;
+        \\                const threadgroup half4* c4 = (const threadgroup half4*)costs + (j * 2u + curr) * {d}u;
+        \\                for (uint e4 = lane; e4 < sc_len4; e4 += 32u) {{
+        \\                    const half4 hv = c4[e4];
+        \\                    lmin = fmin(lmin, fmin(fmin(float(hv.x), float(hv.y)), fmin(float(hv.z), float(hv.w))));
+        \\                }}
+        \\                const float sv = simd_min(lmin);
+        \\                const float mv = sv >= INF ? 0.0f : sv;
+        \\                shift_acc += mv;
+        \\                if (lane == 0u)
+    , .{ nsteps / 64, m, sm / 4 });
+    try c.w(" ", .{});
+    try metaAt.emit(c, "j");
+    try c.w(
+        \\ = as_type<uint>(mv);
+        \\            }}
+        \\            {s}
+        \\            for (uint j = 0u; j < {d}u; j++) {{
+        \\                const float mc = as_type<float>(
+    , .{ bar_meta, m });
+    try metaAt.emit(c, "j");
+    try c.w(
+        \\);
+        \\                threadgroup half4* c4 = (threadgroup half4*)costs + (j * 2u + curr) * {d}u;
+        \\                for (uint e4 = tid; e4 < sc_len4; e4 += {d}u) {{
+        \\                    const float4 fv = float4(c4[e4]);
+        \\                    c4[e4] = half4(select(fv - mc, float4(INF), fv >= INF));
+        \\                }}
+        \\            }}
+        \\            threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\        }}
+        \\        const uint sub0 = (blk == 0u) ? 1u : 0u;
+        \\        for (uint sub = sub0; sub < 64u; sub++) {{
+        \\            const uint pi = blk * 64u + sub;
+        \\            const uint prev_buf = curr;
+        \\            curr = 1u - curr;
+        \\            
+    , .{ sm / 4, threads });
+    for (0..m) |j| try c.w("const float2 t_{d} = in_base[{d}u + pi]; ", .{ j, j * pair_search.pairs });
+    try c.w("\n            switch (VAR[pi & 7u]) {{\n", .{});
+    for (vs[0..v.count], 0..) |vv, vi| {
+        try c.w("            case {d}: {{", .{vi});
+        try c.stepBodyEx(vv[0], vv[1], false, n > 30);
+        try c.w(" }} break;\n", .{});
+    }
+    try c.w(
+        \\            }}
+        \\            threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\        }}
+        \\    }}
+        \\    if ((tid >> 5u) < {d}u) {{
+        \\        const uint j = tid >> 5u;
+        \\        const uint lane = tid & 31u;
+        \\        const uint s_last4 = 1u << (14u - uint(KST[{d}u]));
+        \\        float lmin = INF;
+        \\        const threadgroup half4* c4 = (const threadgroup half4*)costs + (j * 2u + curr) * {d}u;
+        \\        for (uint e4 = lane; e4 < s_last4; e4 += 32u) {{
+        \\            const half4 hv = c4[e4];
+        \\            lmin = fmin(lmin, fmin(fmin(float(hv.x), float(hv.y)), fmin(float(hv.z), float(hv.w))));
+        \\        }}
+        \\        const float sv = simd_min(lmin);
+        \\        if (lane == 0u) q_tiles[grp * {d}u + j] = shift_acc + sv;
+        \\    }}
+        \\
+    , .{ m, nsteps & 7, sm / 4, m });
+    return out.toOwnedSliceSentinel(allocator, 0);
+}
+
 /// Both weights of every codeword as one half2 (low = the even weight), as u32: the table the high rates read.
 pub fn decodeTableWords(allocator: std.mem.Allocator, p: format.Pair) ![]u32 {
     const words = try allocator.alloc(u32, 1 << 16);
@@ -516,6 +1121,744 @@ pub fn decodeTableWords(allocator: std.mem.Allocator, p: format.Pair) ![]u32 {
         v.* = @as(u32, h[0]) | (@as(u32, h[1]) << 16);
     }
     return words;
+}
+
+// ============================================================================
+// Lever 2: Polar Quantile 24x24 Sphere-Pruned Viterbi + FP-WAVA (n = 56..64)
+// ============================================================================
+
+pub const sphere_grid_g: u32 = 24;
+pub const sphere_num_cells: u32 = sphere_grid_g * sphere_grid_g;
+pub const sphere_tiles_tg: u32 = 4;
+pub const sphere_threads: u32 = sphere_tiles_tg * 32; // 1 simdgroup (32 threads) per tile, 0 TG barriers
+pub const sphere_scatter_k: u32 = 2048;
+pub const sphere_pull_m7: u32 = 8;
+pub const sphere_pull_m8: u32 = 12;
+
+pub fn sphereEligible(n: u32) bool {
+    return n >= 56 and n <= 64 and n % 2 == 0 and format.pair1Pair(.{ .n = n }) != null;
+}
+
+pub fn sphereUsesScatter(n: u32) bool {
+    return n == 64;
+}
+
+pub fn sphereSm(n: u32) u32 {
+    const ks = pair_search.ksteps(.{ .n = n });
+    return @as(u32, 1) << @intCast(16 - std.mem.min(u8, &ks));
+}
+
+pub const PolarGrid = struct {
+    w0: []f32,
+    w1: []f32,
+    radial_bounds: [sphere_grid_g + 1]f32,
+    cx: [sphere_num_cells]f32,
+    cy: [sphere_num_cells]f32,
+
+    pub fn init(allocator: std.mem.Allocator, p: format.Pair) !PolarGrid {
+        const w0 = try allocator.alloc(f32, 1 << 16);
+        errdefer allocator.free(w0);
+        const w1 = try allocator.alloc(f32, 1 << 16);
+        errdefer allocator.free(w1);
+        const sr = try allocator.alloc(f32, 1 << 16);
+        defer allocator.free(sr);
+        for (0..1 << 16) |cw| {
+            const h = format.decodePair(@intCast(cw), p);
+            w0[cw] = format.f16BitsToF32(h[0]);
+            w1[cw] = format.f16BitsToF32(h[1]);
+            sr[cw] = @sqrt(w0[cw] * w0[cw] + w1[cw] * w1[cw]);
+        }
+        std.mem.sort(f32, sr, {}, std.sort.asc(f32));
+        var radial_bounds: [sphere_grid_g + 1]f32 = undefined;
+        for (0..sphere_grid_g + 1) |i| {
+            radial_bounds[i] = sr[@min(i * 65536 / sphere_grid_g, 65535)];
+        }
+        var sx: [sphere_num_cells]f64 = @splat(0);
+        var sy: [sphere_num_cells]f64 = @splat(0);
+        var cnt: [sphere_num_cells]u32 = @splat(0);
+        for (0..1 << 16) |cw| {
+            const r = @sqrt(w0[cw] * w0[cw] + w1[cw] * w1[cw]);
+            var lo: u32 = 0;
+            var hi: u32 = sphere_grid_g - 1;
+            while (lo < hi) {
+                const mid = (lo + hi) >> 1;
+                if (r > radial_bounds[mid + 1]) lo = mid + 1 else hi = mid;
+            }
+            var ang = std.math.atan2(w1[cw], w0[cw]);
+            if (ang < 0.0) ang += 6.283185307;
+            const ia_raw: u32 = @intFromFloat(@max(ang, 0.0) * (@as(f32, @floatFromInt(sphere_grid_g)) * 0.159154943));
+            const ia = @min(ia_raw, sphere_grid_g - 1);
+            const c = lo * sphere_grid_g + ia;
+            sx[c] += w0[cw];
+            sy[c] += w1[cw];
+            cnt[c] += 1;
+        }
+        var cx: [sphere_num_cells]f32 = undefined;
+        var cy: [sphere_num_cells]f32 = undefined;
+        for (0..sphere_num_cells) |c| {
+            if (cnt[c] > 0) {
+                cx[c] = @floatCast(sx[c] / @as(f64, @floatFromInt(cnt[c])));
+                cy[c] = @floatCast(sy[c] / @as(f64, @floatFromInt(cnt[c])));
+            } else {
+                const ir = c / sphere_grid_g;
+                const ia = c % sphere_grid_g;
+                const rm: f32 = 0.5 * (radial_bounds[ir] + radial_bounds[ir + 1]);
+                const am: f32 = (@as(f32, @floatFromInt(ia)) + 0.5) / @as(f32, @floatFromInt(sphere_grid_g)) * 6.283185307;
+                cx[c] = rm * @cos(am);
+                cy[c] = rm * @sin(am);
+            }
+        }
+        return .{ .w0 = w0, .w1 = w1, .radial_bounds = radial_bounds, .cx = cx, .cy = cy };
+    }
+
+    pub fn deinit(self: *PolarGrid, allocator: std.mem.Allocator) void {
+        allocator.free(self.w0);
+        allocator.free(self.w1);
+    }
+};
+
+const DistCw = struct { d: f32, cw: u16 };
+
+fn distCwLt(_: void, a: DistCw, b: DistCw) bool {
+    return a.d < b.d or (a.d == b.d and a.cw < b.cw);
+}
+
+fn nthElementDistCw(items: []DistCw, nth: usize) void {
+    var lo: usize = 0;
+    var hi: usize = items.len;
+    while (hi - lo > 1) {
+        const mid = lo + (hi - lo) / 2;
+        const pivot = items[mid];
+        items[mid] = items[hi - 1];
+        items[hi - 1] = pivot;
+        var store = lo;
+        for (lo..hi - 1) |i| {
+            if (distCwLt({}, items[i], pivot)) {
+                const tmp = items[store];
+                items[store] = items[i];
+                items[i] = tmp;
+                store += 1;
+            }
+        }
+        items[hi - 1] = items[store];
+        items[store] = pivot;
+        if (store == nth) return;
+        if (store < nth) lo = store + 1 else hi = store;
+    }
+}
+
+/// Builds the `[576, K]` u16 spatial top-K codeword table for Polar 24x24 scatter-side Viterbi (`n = 64`).
+pub fn buildSphereScatterTable(allocator: std.mem.Allocator, grid: *const PolarGrid, k_cand: u32) ![]u16 {
+    const out = try allocator.alloc(u16, @as(usize, sphere_num_cells) * k_cand);
+    errdefer allocator.free(out);
+    const n_threads = @min(@max(@as(usize, 1), std.Thread.getCpuCount() catch 4), 8);
+    const Worker = struct {
+        grid: *const PolarGrid,
+        out: []u16,
+        k_cand: u32,
+        n_threads: usize,
+        failed: std.atomic.Value(bool),
+
+        fn run(self: *@This(), tid: usize) void {
+            const buf = std.heap.page_allocator.alloc(DistCw, 1 << 16) catch {
+                self.failed.store(true, .release);
+                return;
+            };
+            defer std.heap.page_allocator.free(buf);
+            var c: usize = tid;
+            while (c < sphere_num_cells) : (c += self.n_threads) {
+                const mx = self.grid.cx[c];
+                const my = self.grid.cy[c];
+                for (0..1 << 16) |cw| {
+                    const dx = self.grid.w0[cw] - mx;
+                    const dy = self.grid.w1[cw] - my;
+                    buf[cw] = .{ .d = dx * dx + dy * dy, .cw = @intCast(cw) };
+                }
+                nthElementDistCw(buf, self.k_cand);
+                std.mem.sort(DistCw, buf[0..self.k_cand], {}, distCwLt);
+                const dst = self.out[c * self.k_cand ..][0..self.k_cand];
+                for (dst, buf[0..self.k_cand]) |*d_cw, item| d_cw.* = item.cw;
+            }
+        }
+    };
+    var w = Worker{ .grid = grid, .out = out, .k_cand = k_cand, .n_threads = n_threads, .failed = .init(false) };
+    var threads: [8]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (1..n_threads) |tid| {
+        threads[spawned] = std.Thread.spawn(.{}, Worker.run, .{ &w, tid }) catch {
+            w.run(tid);
+            continue;
+        };
+        spawned += 1;
+    }
+    w.run(0);
+    for (threads[0..spawned]) |th| th.join();
+    if (w.failed.load(.acquire)) return error.OutOfMemory;
+    return out;
+}
+
+/// Builds the coalesced SOA `[576, M, 2^(16-kn)]` u8 pull-side per-state spatial top-M table.
+/// For mixed rates (`n = 58, 60, 62`), concatenates `kn = 7` (`M = 8`, `edges = 512`) followed by
+/// `kn = 8` (`M = 12`, `edges = 256`) into one contiguous buffer so the Metal kernel stays 7-buffer.
+pub fn buildSpherePullTables(allocator: std.mem.Allocator, grid: *const PolarGrid, n: u32) ![]u8 {
+    const ks = pair_search.ksteps(.{ .n = n });
+    var has_k8 = false;
+    for (ks) |k| if (k == 8) {
+        has_k8 = true;
+    };
+    const sz7: usize = @as(usize, sphere_num_cells) * sphere_pull_m7 * 512;
+    const sz8: usize = if (has_k8) @as(usize, sphere_num_cells) * sphere_pull_m8 * 256 else 0;
+    const out = try allocator.alloc(u8, sz7 + sz8);
+    errdefer allocator.free(out);
+
+    const fillPull = struct {
+        fn build(g: *const PolarGrid, dst_all: []u8, kn: u5, m_keep: u32) void {
+            const sb: u5 = 16 - kn;
+            const edges: usize = @as(usize, 1) << sb;
+            const kk: usize = @as(usize, 1) << kn;
+            const n_threads = @min(@max(@as(usize, 1), std.Thread.getCpuCount() catch 4), 8);
+            const W = struct {
+                grid: *const PolarGrid,
+                dst_all: []u8,
+                sb: u5,
+                edges: usize,
+                kk: usize,
+                m_keep: usize,
+                n_threads: usize,
+
+                fn run(self: *@This(), tid: usize) void {
+                    var best_d: [16]f32 = undefined;
+                    var best_a: [16]u8 = undefined;
+                    var c: usize = tid;
+                    while (c < sphere_num_cells) : (c += self.n_threads) {
+                        const mx = self.grid.cx[c];
+                        const my = self.grid.cy[c];
+                        const base = self.dst_all[c * self.m_keep * self.edges ..];
+                        for (0..self.edges) |e| {
+                            var filled: usize = 0;
+                            for (0..self.kk) |a| {
+                                const cw = (a << self.sb) | e;
+                                const dx = self.grid.w0[cw] - mx;
+                                const dy = self.grid.w1[cw] - my;
+                                const dist = dx * dx + dy * dy;
+                                if (filled < self.m_keep) {
+                                    var pos = filled;
+                                    while (pos > 0 and dist < best_d[pos - 1]) : (pos -= 1) {
+                                        best_d[pos] = best_d[pos - 1];
+                                        best_a[pos] = best_a[pos - 1];
+                                    }
+                                    best_d[pos] = dist;
+                                    best_a[pos] = @intCast(a);
+                                    filled += 1;
+                                } else if (dist < best_d[self.m_keep - 1]) {
+                                    var pos = self.m_keep - 1;
+                                    while (pos > 0 and dist < best_d[pos - 1]) : (pos -= 1) {
+                                        best_d[pos] = best_d[pos - 1];
+                                        best_a[pos] = best_a[pos - 1];
+                                    }
+                                    best_d[pos] = dist;
+                                    best_a[pos] = @intCast(a);
+                                }
+                            }
+                            for (0..self.m_keep) |i| base[i * self.edges + e] = best_a[i];
+                        }
+                    }
+                }
+            };
+            var w = W{ .grid = g, .dst_all = dst_all, .sb = sb, .edges = edges, .kk = kk, .m_keep = m_keep, .n_threads = n_threads };
+            var threads: [8]std.Thread = undefined;
+            var spawned: usize = 0;
+            for (1..n_threads) |tid| {
+                threads[spawned] = std.Thread.spawn(.{}, W.run, .{ &w, tid }) catch {
+                    w.run(tid);
+                    continue;
+                };
+                spawned += 1;
+            }
+            w.run(0);
+            for (threads[0..spawned]) |th| th.join();
+        }
+    };
+
+    fillPull.build(grid, out[0..sz7], 7, sphere_pull_m7);
+    if (has_k8) fillPull.build(grid, out[sz7..], 8, sphere_pull_m8);
+    return out;
+}
+
+const polar_cell_msl =
+    \\static inline uint polar_cell(float2 t, const device float* radial_bounds) {
+    \\    const float2 s = select(t, float2(0.0f), isnan(t) || isinf(t));
+    \\    const float r = sqrt(fma(s.y, s.y, s.x * s.x));
+    \\    uint lo = 0u, hi = 23u;
+    \\    while (lo < hi) {
+    \\        const uint mid = (lo + hi) >> 1u;
+    \\        if (r > radial_bounds[mid + 1u]) lo = mid + 1u;
+    \\        else hi = mid;
+    \\    }
+    \\    float ang = atan2(s.y, s.x);
+    \\    if (ang < 0.0f) ang += 6.283185307f;
+    \\    const uint ia = min(uint(max(ang, 0.0f) * (24.0f * 0.159154943f)), 23u);
+    \\    return lo * 24u + ia;
+    \\}
+    \\
+;
+
+pub fn sphereHeader(allocator: std.mem.Allocator, n: u32) ![:0]u8 {
+    const base_hdr = try header(allocator, n);
+    defer allocator.free(base_hdr);
+    return std.fmt.allocPrintSentinel(allocator, "{s}{s}", .{ base_hdr, polar_cell_msl }, 0);
+}
+
+/// 1-simdgroup/tile (4 tiles/TG, 128 threads, ZERO `threadgroup_barrier`) Polar 24x24 Scatter
+/// Sphere-Pruned Viterbi + `FP-WAVA` for `n = 64` (`K = 2048`, `N_s = 256`).
+/// Non-closing, dead-state, or extreme-outlier (`|t| > 56` / `NaN` / `Inf`) tiles are pushed to
+/// `fail_meta` (`buffer(6)`) and resolved by exact dense `fallbackPinnedSource`.
+pub fn sphereScatterWavaSource(allocator: std.mem.Allocator, n: u32, warm_steps: u32) ![:0]u8 {
+    if (n != 64 or warm_steps == 0 or warm_steps > 127) return error.RateUnsupported;
+    const p = format.pair1Pair(.{ .n = n }) orelse return error.RateUnsupported;
+    const roll: u32 = (@as(u32, pair_search.pairs) - warm_steps) & 127;
+    return std.fmt.allocPrintSentinel(allocator,
+        \\    const uint tid = thread_position_in_threadgroup.x;
+        \\    const uint j = tid >> 5u;
+        \\    const uint lane = tid & 31u;
+        \\    const uint tile = threadgroup_position_in_grid.x * {d}u + j;
+        \\    const device float2* in_t = (const device float2*)(tiles + tile * 256u);
+        \\    const device ushort* cell_topk = (const device ushort*)dq_tab;
+        \\    const device float* radial_bounds = (const device float*)temp_costs;
+        \\    device uchar* back = (device uchar*)temp_edges + ulong(tile) * 128u * 256u;
+        \\    threadgroup atomic_uint tg_curr[{d}u];
+        \\    threadgroup half tg_prev[{d}u];
+        \\    threadgroup atomic_uint* my_curr = tg_curr + j * 256u;
+        \\    threadgroup half* my_prev = tg_prev + j * 256u;
+        \\    constexpr uint EMPTY = 0x7C000000u;
+        \\    constexpr float INF = 65504.0f;
+        \\    bool tile_dead = false;
+        \\    for (uint step = 0u; step < {d}u; step++) {{
+        \\        const uint pi = (step + {d}u) & 127u;
+        \\        const float2 t = in_t[pi];
+        \\        if (isnan(t.x) || isnan(t.y) || isinf(t.x) || isinf(t.y) || fabs(t.x) > 56.0f || fabs(t.y) > 56.0f) tile_dead = true;
+        \\        for (uint e = lane; e < 256u; e += 32u) atomic_store_explicit(&my_curr[e], EMPTY, memory_order_relaxed);
+        \\        const uint cell = simd_broadcast_first(lane == 0u ? polar_cell(t, radial_bounds) : 0u);
+        \\        simdgroup_barrier(mem_flags::mem_threadgroup);
+        \\        const device ushort* cands = cell_topk + ulong(cell) * {d}u;
+        \\        for (uint i = lane; i < {d}u; i += 32u) {{
+        \\            const uint cw = uint(cands[i]);
+        \\            const float pv = (step == 0u) ? 0.0f : float(my_prev[cw >> 8u]);
+        \\            if (pv < INF) {{
+        \\                const float2 v = pair_dec_pm(cw * 0x{x}u, {d}u, 0x{x}u, 0x{x}u);
+        \\                const float2 d = v - t;
+        \\                const float err = min(fma(d.y, d.y, fma(d.x, d.x, pv)), INF);
+        \\                const uint pk = (uint(as_type<ushort>(half(err))) << 16u) | (cw >> 8u);
+        \\                atomic_fetch_min_explicit(&my_curr[cw & 255u], pk, memory_order_relaxed);
+        \\            }}
+        \\        }}
+        \\        simdgroup_barrier(mem_flags::mem_threadgroup);
+        \\        float lmin = INF;
+        \\        for (uint e = lane; e < 256u; e += 32u) {{
+        \\            const uint pk = atomic_load_explicit(&my_curr[e], memory_order_relaxed);
+        \\            const float cv = (pk >= EMPTY) ? INF : float(as_type<half>(ushort(pk >> 16u)));
+        \\            if (cv < lmin) lmin = cv;
+        \\        }}
+        \\        const float mc = simd_min(lmin);
+        \\        if (mc >= INF) tile_dead = true;
+        \\        const float sub = (mc < INF) ? mc : 0.0f;
+        \\        const bool keep = (step >= {d}u);
+        \\        for (uint e = lane; e < 256u; e += 32u) {{
+        \\            const uint pk = atomic_load_explicit(&my_curr[e], memory_order_relaxed);
+        \\            const float cv = (pk >= EMPTY) ? INF : min(float(as_type<half>(ushort(pk >> 16u))) - sub, INF);
+        \\            my_prev[e] = half(cv);
+        \\            if (keep) back[ulong(pi) * 256u + e] = uchar(pk & 0xFFu);
+        \\        }}
+        \\        simdgroup_barrier(mem_flags::mem_threadgroup);
+        \\    }}
+        \\    simdgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+        \\    float lb = INF; uint li = 0xFFFFFFFFu;
+        \\    for (uint e = lane; e < 256u; e += 32u) {{
+        \\        const float v = float(my_prev[e]);
+        \\        if (v < lb) {{ lb = v; li = e; }}
+        \\    }}
+        \\    const float sv0 = simd_min(lb);
+        \\    const uint si0 = simd_min(lb == sv0 ? li : 0xFFFFFFFFu);
+        \\    if (sv0 >= INF) tile_dead = true;
+        \\    // Alias sh_cw[128] + sh_saved[128] into dead my_curr (256 u32 = 512 u16), keeping my_prev intact.
+        \\    threadgroup ushort* sh_cw = (threadgroup ushort*)my_curr;
+        \\    threadgroup ushort* sh_saved = sh_cw + 128u;
+        \\    uint closed_u = 0u;
+        \\    uint o0_out = 0u;
+        \\    if (lane == 0u && !tile_dead) {{
+        \\        uint cur_start = (si0 == 0xFFFFFFFFu) ? 0u : si0;
+        \\        uint o0 = 0u;
+        \\        bool closed = false;
+        \\        for (uint hop = 1u; hop <= 3u; hop++) {{
+        \\            if (float(my_prev[cur_start]) >= INF) break;
+        \\            uint edge = cur_start;
+        \\            bool merged = false;
+        \\            for (int pi = 127; pi >= 0; pi--) {{
+        \\                if (hop == 2u && edge == uint(sh_saved[uint(pi)])) {{
+        \\                    merged = true;
+        \\                    break;
+        \\                }}
+        \\                const uint cw = (uint(back[ulong(pi) * 256u + edge]) << 8u) | edge;
+        \\                if (hop == 1u) sh_saved[uint(pi)] = ushort(edge);
+        \\                sh_cw[uint(pi)] = ushort(cw);
+        \\                edge = cw >> 8u;
+        \\            }}
+        \\            if (hop == 1u) o0 = edge;
+        \\            if (merged || edge == cur_start) {{
+        \\                closed = true;
+        \\                break;
+        \\            }}
+        \\            cur_start = edge;
+        \\        }}
+        \\        closed_u = closed ? 1u : 0u;
+        \\        o0_out = o0;
+        \\    }}
+        \\    const uint ok = simd_broadcast_first(closed_u);
+        \\    if (ok != 0u) {{
+        \\        simdgroup_barrier(mem_flags::mem_threadgroup);
+        \\        for (uint pi = lane; pi < 128u; pi += 32u) {{
+        \\            const uint cw = uint(sh_cw[pi]);
+        \\            indices[tile * 128u + pi] = ushort(cw);
+        \\            ((device float2*)q_tiles)[tile * 128u + pi] = pair_dec_pm(cw * 0x{x}u, {d}u, 0x{x}u, 0x{x}u);
+        \\        }}
+        \\    }} else if (lane == 0u) {{
+        \\        const uint idx = atomic_fetch_add_explicit(fail_meta, 1u, memory_order_relaxed);
+        \\        ((device uint*)fail_meta)[1u + idx * 2u] = tile;
+        \\        ((device uint*)fail_meta)[2u + idx * 2u] = tile_dead ? 0u : o0_out;
+        \\    }}
+        \\
+    , .{
+        sphere_tiles_tg,
+        sphere_tiles_tg * 256,
+        sphere_tiles_tg * 256,
+        warm_steps + pair_search.pairs,
+        roll,
+        sphere_scatter_k,
+        sphere_scatter_k,
+        p.mult,
+        p.rot,
+        p.mask0,
+        p.mask1,
+        warm_steps,
+        p.mult,
+        p.rot,
+        p.mask0,
+        p.mask1,
+    }, 0);
+}
+
+/// Zero-traceback, zero-`temp_back` Polar 24x24 Scatter `scale128` kernel for `n = 64`.
+/// Writes one `float` tile SSE per tile to `q_tiles[tile]` (`buffer(2)`).
+pub fn sphereScatterScaleSource(allocator: std.mem.Allocator, n: u32) ![:0]u8 {
+    if (n != 64) return error.RateUnsupported;
+    const p = format.pair1Pair(.{ .n = n }) orelse return error.RateUnsupported;
+    return std.fmt.allocPrintSentinel(allocator,
+        \\    (void)indices; (void)temp_edges;
+        \\    const uint tid = thread_position_in_threadgroup.x;
+        \\    const uint j = tid >> 5u;
+        \\    const uint lane = tid & 31u;
+        \\    const uint tile = threadgroup_position_in_grid.x * {d}u + j;
+        \\    const device float2* in_t = (const device float2*)(tiles + tile * 256u);
+        \\    const device ushort* cell_topk = (const device ushort*)dq_tab;
+        \\    const device float* radial_bounds = (const device float*)temp_costs;
+        \\    threadgroup atomic_uint tg_curr[{d}u];
+        \\    threadgroup half tg_prev[{d}u];
+        \\    threadgroup atomic_uint* my_curr = tg_curr + j * 256u;
+        \\    threadgroup half* my_prev = tg_prev + j * 256u;
+        \\    constexpr uint EMPTY = 0x7C000000u;
+        \\    constexpr float INF = 65504.0f;
+        \\    float shift_acc = 0.0f;
+        \\    for (uint pi = 0u; pi < 128u; pi++) {{
+        \\        const float2 t = in_t[pi];
+        \\        for (uint e = lane; e < 256u; e += 32u) atomic_store_explicit(&my_curr[e], EMPTY, memory_order_relaxed);
+        \\        const uint cell = simd_broadcast_first(lane == 0u ? polar_cell(t, radial_bounds) : 0u);
+        \\        simdgroup_barrier(mem_flags::mem_threadgroup);
+        \\        const device ushort* cands = cell_topk + ulong(cell) * {d}u;
+        \\        for (uint i = lane; i < {d}u; i += 32u) {{
+        \\            const uint cw = uint(cands[i]);
+        \\            const float pv = (pi == 0u) ? 0.0f : float(my_prev[cw >> 8u]);
+        \\            if (pv < INF) {{
+        \\                const float2 v = pair_dec_pm(cw * 0x{x}u, {d}u, 0x{x}u, 0x{x}u);
+        \\                const float2 d = v - t;
+        \\                const float err = min(fma(d.y, d.y, fma(d.x, d.x, pv)), INF);
+        \\                const uint pk = (uint(as_type<ushort>(half(err))) << 16u) | (cw >> 8u);
+        \\                atomic_fetch_min_explicit(&my_curr[cw & 255u], pk, memory_order_relaxed);
+        \\            }}
+        \\        }}
+        \\        simdgroup_barrier(mem_flags::mem_threadgroup);
+        \\        float lmin = INF;
+        \\        for (uint e = lane; e < 256u; e += 32u) {{
+        \\            const uint pk = atomic_load_explicit(&my_curr[e], memory_order_relaxed);
+        \\            const float cv = (pk >= EMPTY) ? INF : float(as_type<half>(ushort(pk >> 16u)));
+        \\            if (cv < lmin) lmin = cv;
+        \\        }}
+        \\        const float mc = simd_min(lmin);
+        \\        const float sub = (mc < INF) ? mc : 0.0f;
+        \\        if (lane == 0u) shift_acc += mc;
+        \\        for (uint e = lane; e < 256u; e += 32u) {{
+        \\            const uint pk = atomic_load_explicit(&my_curr[e], memory_order_relaxed);
+        \\            const float cv = (pk >= EMPTY) ? INF : min(float(as_type<half>(ushort(pk >> 16u))) - sub, INF);
+        \\            my_prev[e] = half(cv);
+        \\        }}
+        \\        simdgroup_barrier(mem_flags::mem_threadgroup);
+        \\    }}
+        \\    if (lane == 0u) q_tiles[tile] = shift_acc;
+        \\
+    , .{
+        sphere_tiles_tg,
+        sphere_tiles_tg * 256,
+        sphere_tiles_tg * 256,
+        sphere_scatter_k,
+        sphere_scatter_k,
+        p.mult,
+        p.rot,
+        p.mask0,
+        p.mask1,
+    }, 0);
+}
+
+/// 1-simdgroup/tile (4 tiles/TG, 128 threads, ZERO `threadgroup_barrier`, ZERO atomics, 0% dead states)
+/// Polar 24x24 Pull-Side SOA Sphere-Pruned Viterbi + `FP-WAVA` for `n = 56, 58, 60, 62`.
+pub fn spherePullWavaSource(allocator: std.mem.Allocator, n: u32, warm_steps: u32) ![:0]u8 {
+    if (n < 56 or n > 62 or n % 2 != 0 or warm_steps == 0 or warm_steps > 127) return error.RateUnsupported;
+    const p = format.pair1Pair(.{ .n = n }) orelse return error.RateUnsupported;
+    const ks = pair_search.ksteps(.{ .n = n });
+    const s0_len: u32 = @as(u32, 1) << @intCast(16 - ks[0]);
+    const roll: u32 = (@as(u32, pair_search.pairs) - warm_steps) & 127;
+    const alt_off: u64 = @as(u64, sphere_num_cells) * sphere_pull_m7 * 512;
+    return std.fmt.allocPrintSentinel(allocator,
+        \\    const uint tid = thread_position_in_threadgroup.x;
+        \\    const uint j = tid >> 5u;
+        \\    const uint lane = tid & 31u;
+        \\    const uint tile = threadgroup_position_in_grid.x * {d}u + j;
+        \\    const device float2* in_t = (const device float2*)(tiles + tile * 256u);
+        \\    const device uchar* top_a = (const device uchar*)dq_tab;
+        \\    const device float* radial_bounds = (const device float*)temp_costs;
+        \\    device uchar* back = (device uchar*)temp_edges + ulong(tile) * 128u * 512u;
+        \\    threadgroup half tg_costs[{d}u];
+        \\    threadgroup half* my_costs = tg_costs + j * 1024u;
+        \\    constexpr float INF = 65504.0f;
+        \\    bool tile_dead = false;
+        \\    uint curr = 0u;
+        \\    for (uint step = 0u; step < {d}u; step++) {{
+        \\        if (step == {d}u || step == {d}u) {{
+        \\            threadgroup half* c_rec = my_costs + curr * 512u;
+        \\            const uint rlen = 1u << (16u - uint(KST[((step + {d}u) & 127u) & 7u]));
+        \\            float lmin = INF;
+        \\            for (uint e = lane; e < rlen; e += 32u) lmin = fmin(lmin, float(c_rec[e]));
+        \\            const float mc = simd_min(lmin);
+        \\            if (mc >= INF) tile_dead = true;
+        \\            const float sub = (mc < INF) ? mc : 0.0f;
+        \\            for (uint e = lane; e < rlen; e += 32u) {{
+        \\                const float fv = float(c_rec[e]);
+        \\                c_rec[e] = half(fv >= INF ? INF : (fv - sub));
+        \\            }}
+        \\            simdgroup_barrier(mem_flags::mem_threadgroup);
+        \\        }}
+        \\        const uint pi = (step + {d}u) & 127u;
+        \\        const uint prev_buf = curr;
+        \\        curr = 1u - curr;
+        \\        const uint kc = uint(KST[pi & 7u]);
+        \\        const uint kn = uint(KST[(pi + 1u) & 7u]);
+        \\        const uint sb = 16u - kn;
+        \\        const uint edges = 1u << sb;
+        \\        const float2 t = in_t[pi];
+        \\        if (isnan(t.x) || isnan(t.y) || isinf(t.x) || isinf(t.y) || fabs(t.x) > 56.0f || fabs(t.y) > 56.0f) tile_dead = true;
+        \\        const bool keep = (step >= {d}u);
+        \\        const uint cell = simd_broadcast_first(lane == 0u ? polar_cell(t, radial_bounds) : 0u);
+        \\        const uint m_keep = (kn == 7u) ? {d}u : {d}u;
+        \\        const device uchar* tab = (kn == 7u)
+        \\            ? (top_a + ulong(cell) * ({d}u * 512u))
+        \\            : (top_a + {d}ul + ulong(cell) * ({d}u * 256u));
+        \\        threadgroup half* c_prev = my_costs + prev_buf * 512u;
+        \\        threadgroup half* c_curr = my_costs + curr * 512u;
+        \\        for (uint e = lane; e < edges; e += 32u) {{
+        \\            float best = INF;
+        \\            uchar bf = 0u;
+        \\            for (uint i = 0u; i < m_keep; i++) {{
+        \\                const uint a = uint(tab[i * edges + e]);
+        \\                const uint cw = (a << sb) | e;
+        \\                const float pv = (step == 0u) ? 0.0f : float(c_prev[cw >> kc]);
+        \\                const float2 v = pair_dec_pm(cw * 0x{x}u, {d}u, 0x{x}u, 0x{x}u);
+        \\                const float2 d = v - t;
+        \\                const float err = fma(d.y, d.y, fma(d.x, d.x, pv));
+        \\                if (err < best) {{ best = err; bf = uchar(a); }}
+        \\            }}
+        \\            c_curr[e] = half(min(best, INF));
+        \\            if (keep) back[ulong(pi) * 512u + e] = bf;
+        \\        }}
+        \\        simdgroup_barrier(mem_flags::mem_threadgroup);
+        \\    }}
+        \\    simdgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+        \\    threadgroup half* c_end = my_costs + curr * 512u;
+        \\    float lb = INF; uint li = 0xFFFFFFFFu;
+        \\    for (uint e = lane; e < {d}u; e += 32u) {{
+        \\        const float v = float(c_end[e]);
+        \\        if (v < lb) {{ lb = v; li = e; }}
+        \\    }}
+        \\    const float sv0 = simd_min(lb);
+        \\    const uint si0 = simd_min(lb == sv0 ? li : 0xFFFFFFFFu);
+        \\    if (sv0 >= INF) tile_dead = true;
+        \\    // Alias sh_cw[128] + sh_saved[128] into the dead ping-pong buffer (512 u16 >= 256 u16).
+        \\    threadgroup ushort* sh_cw = (threadgroup ushort*)(my_costs + (1u - curr) * 512u);
+        \\    threadgroup ushort* sh_saved = sh_cw + 128u;
+        \\    uint closed_u = 0u;
+        \\    uint o0_out = 0u;
+        \\    if (lane == 0u && !tile_dead) {{
+        \\        uint cur_start = (si0 == 0xFFFFFFFFu) ? 0u : si0;
+        \\        uint o0 = 0u;
+        \\        bool closed = false;
+        \\        for (uint hop = 1u; hop <= 3u; hop++) {{
+        \\            if (float(c_end[cur_start]) >= INF) break;
+        \\            uint edge = cur_start;
+        \\            bool merged = false;
+        \\            for (int pi = 127; pi >= 0; pi--) {{
+        \\                if (hop == 2u && edge == uint(sh_saved[uint(pi)])) {{
+        \\                    merged = true;
+        \\                    break;
+        \\                }}
+        \\                const uint kn = uint(KST[(pi + 1) & 7]);
+        \\                const uint kc = uint(KST[pi & 7]);
+        \\                const uint sb = 16u - kn;
+        \\                const uint cw = (uint(back[ulong(pi) * 512u + edge]) << sb) | edge;
+        \\                if (hop == 1u) sh_saved[uint(pi)] = ushort(edge);
+        \\                sh_cw[uint(pi)] = ushort(cw);
+        \\                edge = cw >> kc;
+        \\            }}
+        \\            if (hop == 1u) o0 = edge;
+        \\            if (merged || edge == cur_start) {{
+        \\                closed = true;
+        \\                break;
+        \\            }}
+        \\            cur_start = edge;
+        \\        }}
+        \\        closed_u = closed ? 1u : 0u;
+        \\        o0_out = o0;
+        \\    }}
+        \\    const uint ok = simd_broadcast_first(closed_u);
+        \\    if (ok != 0u) {{
+        \\        simdgroup_barrier(mem_flags::mem_threadgroup);
+        \\        for (uint pi = lane; pi < 128u; pi += 32u) {{
+        \\            const uint cw = uint(sh_cw[pi]);
+        \\            indices[tile * 128u + pi] = ushort(cw);
+        \\            ((device float2*)q_tiles)[tile * 128u + pi] = pair_dec_pm(cw * 0x{x}u, {d}u, 0x{x}u, 0x{x}u);
+        \\        }}
+        \\    }} else if (lane == 0u) {{
+        \\        const uint idx = atomic_fetch_add_explicit(fail_meta, 1u, memory_order_relaxed);
+        \\        ((device uint*)fail_meta)[1u + idx * 2u] = tile;
+        \\        ((device uint*)fail_meta)[2u + idx * 2u] = tile_dead ? 0u : o0_out;
+        \\    }}
+        \\
+    , .{
+        sphere_tiles_tg,
+        sphere_tiles_tg * 1024,
+        warm_steps + pair_search.pairs,
+        warm_steps,
+        warm_steps + 64,
+        roll,
+        roll,
+        warm_steps,
+        sphere_pull_m7,
+        sphere_pull_m8,
+        sphere_pull_m7,
+        alt_off,
+        sphere_pull_m8,
+        p.mult,
+        p.rot,
+        p.mask0,
+        p.mask1,
+        s0_len,
+        p.mult,
+        p.rot,
+        p.mask0,
+        p.mask1,
+    }, 0);
+}
+
+/// Zero-traceback, zero-`temp_back` Polar 24x24 Pull-SOA `scale128` kernel for `n = 56, 58, 60, 62`.
+pub fn spherePullScaleSource(allocator: std.mem.Allocator, n: u32) ![:0]u8 {
+    if (n < 56 or n > 62 or n % 2 != 0) return error.RateUnsupported;
+    const p = format.pair1Pair(.{ .n = n }) orelse return error.RateUnsupported;
+    const ks = pair_search.ksteps(.{ .n = n });
+    const s0_len: u32 = @as(u32, 1) << @intCast(16 - ks[0]);
+    const alt_off: u64 = @as(u64, sphere_num_cells) * sphere_pull_m7 * 512;
+    return std.fmt.allocPrintSentinel(allocator,
+        \\    (void)indices; (void)temp_edges;
+        \\    const uint tid = thread_position_in_threadgroup.x;
+        \\    const uint j = tid >> 5u;
+        \\    const uint lane = tid & 31u;
+        \\    const uint tile = threadgroup_position_in_grid.x * {d}u + j;
+        \\    const device float2* in_t = (const device float2*)(tiles + tile * 256u);
+        \\    const device uchar* top_a = (const device uchar*)dq_tab;
+        \\    const device float* radial_bounds = (const device float*)temp_costs;
+        \\    threadgroup half tg_costs[{d}u];
+        \\    threadgroup half* my_costs = tg_costs + j * 1024u;
+        \\    constexpr float INF = 65504.0f;
+        \\    float shift_acc = 0.0f;
+        \\    uint curr = 0u;
+        \\    for (uint pi = 0u; pi < 128u; pi++) {{
+        \\        if (pi == 64u) {{
+        \\            threadgroup half* c_rec = my_costs + curr * 512u;
+        \\            float lmin = INF;
+        \\            for (uint e = lane; e < {d}u; e += 32u) lmin = fmin(lmin, float(c_rec[e]));
+        \\            const float mc = simd_min(lmin);
+        \\            const float sub = (mc < INF) ? mc : 0.0f;
+        \\            if (lane == 0u) shift_acc += sub;
+        \\            for (uint e = lane; e < {d}u; e += 32u) {{
+        \\                const float fv = float(c_rec[e]);
+        \\                c_rec[e] = half(fv >= INF ? INF : (fv - sub));
+        \\            }}
+        \\            simdgroup_barrier(mem_flags::mem_threadgroup);
+        \\        }}
+        \\        const uint prev_buf = curr;
+        \\        curr = 1u - curr;
+        \\        const uint kc = uint(KST[pi & 7u]);
+        \\        const uint kn = uint(KST[(pi + 1u) & 7u]);
+        \\        const uint sb = 16u - kn;
+        \\        const uint edges = 1u << sb;
+        \\        const float2 t = in_t[pi];
+        \\        const uint cell = simd_broadcast_first(lane == 0u ? polar_cell(t, radial_bounds) : 0u);
+        \\        const device uchar* tab = (kn == 7u)
+        \\            ? (top_a + ulong(cell) * ({d}u * 512u))
+        \\            : (top_a + {d}ul + ulong(cell) * ({d}u * 256u));
+        \\        threadgroup half* c_prev = my_costs + prev_buf * 512u;
+        \\        threadgroup half* c_curr = my_costs + curr * 512u;
+        \\        for (uint e = lane; e < edges; e += 32u) {{
+        \\            float best = INF;
+        \\            for (uint i = 0u; i < {d}u; i++) {{
+        \\                const uint a = uint(tab[i * edges + e]);
+        \\                const uint cw = (a << sb) | e;
+        \\                const float pv = (pi == 0u) ? 0.0f : float(c_prev[cw >> kc]);
+        \\                const float2 v = pair_dec_pm(cw * 0x{x}u, {d}u, 0x{x}u, 0x{x}u);
+        \\                const float2 d = v - t;
+        \\                const float err = fma(d.y, d.y, fma(d.x, d.x, pv));
+        \\                if (err < best) best = err;
+        \\            }}
+        \\            c_curr[e] = half(min(best, INF));
+        \\        }}
+        \\        simdgroup_barrier(mem_flags::mem_threadgroup);
+        \\    }}
+        \\    threadgroup half* c_end = my_costs + curr * 512u;
+        \\    float lmin = INF;
+        \\    for (uint e = lane; e < {d}u; e += 32u) lmin = fmin(lmin, float(c_end[e]));
+        \\    const float sv = simd_min(lmin);
+        \\    if (lane == 0u) q_tiles[tile] = shift_acc + sv;
+        \\
+    , .{
+        sphere_tiles_tg,
+        sphere_tiles_tg * 1024,
+        s0_len,
+        s0_len,
+        sphere_pull_m7,
+        alt_off,
+        sphere_pull_m8,
+        sphere_pull_m7, // M=8 for both k=7 and k=8 during fast scale search
+        p.mult,
+        p.rot,
+        p.mask0,
+        p.mask1,
+        s0_len,
+    }, 0);
 }
 
 pub const beam_threads: u32 = 128;

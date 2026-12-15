@@ -1,8 +1,11 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const pool_mod = @import("pool.zig");
 const format = @import("sushi_exl3").format;
 const encode = @import("encode.zig");
 const st = @import("safetensors.zig");
+
+extern "c" fn dpotrf_(uplo: *u8, n: *c_int, a: [*]f64, lda: *c_int, info: *c_int) c_int;
 
 pub const had_dim = format.HAD_DIM;
 pub const sigma_reg: f32 = 0.025;
@@ -528,15 +531,48 @@ pub fn dotRows(a: []const f64, b: []const f64, len: usize) f64 {
     return sum;
 }
 
-/// In-place lower Cholesky factor of the row-major n x n matrix `a` (upper triangle untouched).
+/// In-place lower Cholesky factor of the row-major n x n matrix `a` (reads only the lower triangle;
+/// strictly upper triangle contents are unspecified on return).
 /// Returns 0, or the 1-based index of the first pivot that is not positive.
 pub fn choleskyLower(a: []f64, n: usize) usize {
     return choleskyLowerOn(null, a, n);
 }
 
-/// `choleskyLower` with the panel rows and the trailing update's column bands spread over `pool`: every element
-/// takes the same operations in the same order, so the factor is bit-identical.
+/// `choleskyLower` using Apple Accelerate `dpotrf_` (AMX/SME) on macOS with a portable blocked
+/// NEON fallback (`choleskyLowerFallback`) for non-macOS or `n > maxInt(c_int)`.
 pub fn choleskyLowerOn(pool: ?*pool_mod.Pool, a: []f64, n: usize) usize {
+    if (n == 0) return 0;
+    if (n == 1) {
+        const d = a[0];
+        if (!(d > 0) or !std.math.isFinite(d)) return 1;
+        a[0] = @sqrt(d);
+        return 0;
+    }
+    if (comptime builtin.os.tag == .macos) {
+        if (n <= std.math.maxInt(c_int)) {
+            // Row-major lower triangle `a[i*n + j]` (i >= j) is column-major upper triangle `A_col(j, i)`.
+            // `dpotrf_("U")` reads only `A_col(j, i)` (i >= j) and factors `A_col = U_col^T U_col` with
+            // `U_col = L_row^T` (note: Accelerate SME may clobber strictly upper row-major scratch).
+            var uplo: u8 = 'U';
+            var ni: c_int = @intCast(n);
+            var info: c_int = 0;
+            _ = dpotrf_(&uplo, &ni, a.ptr, &ni, &info);
+            if (info > 0) return @intCast(info);
+            if (info < 0) return 1;
+            // Guard against NaN/+Inf inputs that LAPACK may propagate onto the diagonal with info == 0.
+            for (0..n) |i| {
+                const d = a[i * n + i];
+                if (!(d > 0) or !std.math.isFinite(d)) return i + 1;
+            }
+            return 0;
+        }
+    }
+    return choleskyLowerFallback(pool, a, n);
+}
+
+/// Portable blocked Cholesky with the panel rows and trailing update's column bands spread over `pool`:
+/// every element takes the same operations in the same order, so the factor is bit-identical across thread counts.
+pub fn choleskyLowerFallback(pool: ?*pool_mod.Pool, a: []f64, n: usize) usize {
     var k: usize = 0;
     while (k < n) : (k += chol_block) {
         const kb = @min(chol_block, n - k);
@@ -1425,8 +1461,69 @@ test "quantize: the tiled trailing update equals the element-at-a-time Cholesky 
                 want[i * n + j] -= dotRows(want[i * n + k ..][0..kb], want[j * n + k ..][0..kb], kb);
             };
         }
-        try t.expectEqual(@as(usize, 0), choleskyLower(a, n));
+        try t.expectEqual(@as(usize, 0), choleskyLowerFallback(null, a, n));
         for (want, a) |w, g| try t.expectEqual(@as(u64, @bitCast(w)), @as(u64, @bitCast(g)));
+    }
+}
+
+test "quantize: Accelerate dpotrf_ choleskyLower matches fallback, ignores input upper triangle, and rejects non-PD/NaN/Inf" {
+    const t = std.testing;
+    // Edge sizes n = 0 and n = 1.
+    var empty: [0]f64 = .{};
+    try t.expectEqual(@as(usize, 0), choleskyLower(&empty, 0));
+    var one = [_]f64{9.0};
+    try t.expectEqual(@as(usize, 0), choleskyLower(&one, 1));
+    try t.expectEqual(@as(f64, 3.0), one[0]);
+    var one_bad = [_]f64{0.0};
+    try t.expectEqual(@as(usize, 1), choleskyLower(&one_bad, 1));
+    var one_nan = [_]f64{std.math.nan(f64)};
+    try t.expectEqual(@as(usize, 1), choleskyLower(&one_nan, 1));
+    var one_inf = [_]f64{std.math.inf(f64)};
+    try t.expectEqual(@as(usize, 1), choleskyLower(&one_inf, 1));
+
+    var prng = std.Random.DefaultPrng.init(0xD07F_2026);
+    const r = prng.random();
+    const upper_poison: f64 = -12345.6789;
+    for ([_]usize{ 2, 16, 128, 256, 331 }) |n| {
+        const x = try t.allocator.alloc(f64, n * 48);
+        defer t.allocator.free(x);
+        for (x) |*v| v.* = r.floatNorm(f64);
+        const orig = try t.allocator.alloc(f64, n * n);
+        defer t.allocator.free(orig);
+        const ref = try t.allocator.alloc(f64, n * n);
+        defer t.allocator.free(ref);
+        for (0..n) |i| for (0..n) |j| {
+            if (j > i) {
+                orig[i * n + j] = upper_poison;
+            } else {
+                var s: f64 = if (i == j) 0.4 else 0;
+                for (0..48) |m| s += x[i * 48 + m] * x[j * 48 + m];
+                orig[i * n + j] = s;
+            }
+        };
+        @memcpy(ref, orig);
+        const got = try t.allocator.dupe(f64, orig);
+        defer t.allocator.free(got);
+
+        try t.expectEqual(@as(usize, 0), choleskyLowerFallback(null, ref, n));
+        try t.expectEqual(@as(usize, 0), choleskyLower(got, n));
+        for (0..n) |i| {
+            for (0..i + 1) |j| {
+                try t.expectApproxEqAbs(ref[i * n + j], got[i * n + j], 1e-10);
+            }
+        }
+        if (n == 128) {
+            // Off-diagonal lower-triangle NaN and diagonal +Inf must be rejected.
+            const bad_off = try t.allocator.dupe(f64, orig);
+            defer t.allocator.free(bad_off);
+            bad_off[70 * n + 3] = std.math.nan(f64);
+            try t.expect(choleskyLower(bad_off, n) != 0);
+
+            const bad_inf = try t.allocator.dupe(f64, orig);
+            defer t.allocator.free(bad_inf);
+            bad_inf[70 * n + 70] = std.math.inf(f64);
+            try t.expect(choleskyLower(bad_inf, n) != 0);
+        }
     }
 }
 
