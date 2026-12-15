@@ -163,6 +163,10 @@ build_drop() {
   cd "$dir/wt" || exit 1
   {
     step taskpolicy -a "$ZIG" build -Darchs="$rest" &&
+      case "$arch" in
+        qwen4|dsv41|hy4flash) true ;;
+        *) test -x zig-out/bin/bento ;;
+      esac &&
       step taskpolicy -a "$ZIG" build test-build -Darchs="$rest" &&
       step taskpolicy -a "$ZIG" build test-host -Darchs="$rest" &&
       step ./tests/test_doc_links.sh

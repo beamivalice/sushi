@@ -33,8 +33,8 @@ pub const has_step5 = blk: {
     }
     break :blk false;
 };
-pub const step5_config = if (has_step5) @import("step5/step5_config.zig") else struct {};
-pub const step5_census = if (has_step5) @import("step5/step5_census.zig") else struct {};
+pub const step5_config = registry.RegisteredDecl("step5", "config");
+pub const step5_census = registry.RegisteredDecl("step5", "census");
 pub const expert_io = @import("expert_io.zig");
 pub const model = @import("model.zig");
 pub const model_parse = @import("model_parse.zig");

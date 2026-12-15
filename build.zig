@@ -154,7 +154,13 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(addSushibar(b, target, optimize, strip, macos_sdk_frameworks));
 
     const bento_step = b.step("bento", "Compile and install zig-out/bin/bento (standalone zero-MLX converter) and zig-out/lib/sushi.metallib");
-    if (hasFolder(folders, "qwen4") and hasFolder(folders, "dsv41") and hasFolder(folders, "hy4flash")) {
+    const bento_has_folders = hasFolder(folders, "qwen4") and hasFolder(folders, "dsv41") and hasFolder(folders, "hy4flash");
+    const bento_archs_ok = bentoArchsSelected(archs);
+    if (!bento_has_folders) {
+        bento_step.dependOn(&b.addFail("bento requires src/qwen4, src/dsv41, and src/hy4flash").step);
+    } else if (!bento_archs_ok) {
+        bento_step.dependOn(&b.addFail("bento requires -Darchs to be unset or include qwen4, dsv41, and hy4flash (sushi.metallib must include their kernels)").step);
+    } else {
         const bento_exe = addBento(
             b,
             opts_cfg,
@@ -171,10 +177,8 @@ pub fn build(b: *std.Build) void {
         bento_step.dependOn(&install_bento.step);
         bento_step.dependOn(&install_metallib.step);
         bento_step.dependOn(&install_manifest.step);
-        // Compile & install `bento` in parallel with `sushi` on default builds (skip on `-Darchs=<subset>` drop/single-arch builds).
-        if (archs.len == 0) b.getInstallStep().dependOn(&install_bento.step);
-    } else {
-        bento_step.dependOn(&b.addFail("bento requires src/qwen4, src/dsv41, and src/hy4flash").step);
+        // Compile & install `bento` in parallel with `sushi` whenever `tool == null` and bento's archs are selected.
+        if (tool == null) b.getInstallStep().dependOn(&install_bento.step);
     }
 
     const run_cmd = b.addRunArtifact(exe);
@@ -583,6 +587,14 @@ fn archList(b: *std.Build) []const []const u8 {
 fn hasFolder(folders: []const []const u8, name: []const u8) bool {
     for (folders) |f| if (std.mem.eql(u8, f, name)) return true;
     return false;
+}
+
+fn bentoArchsSelected(archs: []const []const u8) bool {
+    if (archs.len == 0) return true;
+    for ([_][]const u8{ "qwen4", "dsv41", "hy4flash" }) |req| {
+        if (!hasFolder(archs, req)) return false;
+    }
+    return true;
 }
 
 fn addBento(

@@ -36,6 +36,12 @@ if ! "$ZIG" build bento -Doptimize=ReleaseFast --summary all >"$TMP/bento-build.
 fi
 check "zig build bento produces zig-out/bin/bento" test -x zig-out/bin/bento
 check "zig build bento does not compile sushi" bash -c '! grep -q "compile exe sushi" "'"$TMP/bento-build.out"'"'
+check "zig build bento -Darchs=glm5 refuses incompatible subset naming -Darchs" bash -c '
+  if "'"$ZIG"'" build bento -Darchs=glm5 >"'"$TMP/bento-bad-archs.out"'" 2>&1; then
+    exit 1
+  fi
+  grep -q -- "-Darchs" "'"$TMP/bento-bad-archs.out"'"
+'
 
 # 2. Zero MLX / libc++ / Homebrew dylibs or undefined symbols in `bento`.
 otool -L zig-out/bin/bento >"$TMP/bento.otool"
