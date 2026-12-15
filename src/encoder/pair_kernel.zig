@@ -99,15 +99,32 @@ fn variants(ks: [8]u8, out: *[8][2]u8) struct { count: usize, of: [8]u8 } {
 }
 
 pub fn header(allocator: std.mem.Allocator, n: u32) ![:0]u8 {
+    if (format.pair1Pair(.{ .n = n }) == null) return error.RateUnsupported;
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
     const ks = pair_search.ksteps(.{ .n = n });
     var vs: [8][2]u8 = undefined;
     const v = variants(ks, &vs);
+    // Hash-only paths (sphere, warp beam, and table_rows < nb) must see exactly
+    // the same half2 as the dense candidate table, matching nax_pack_i8_4's signed low byte.
+    if (pair_search.i8_aware == .off) {
+        try out.appendSlice(allocator, "__attribute__((unused)) static inline float2 pair_score(half2 h) { return float2(h) * 4096.0f; }\n");
+    } else {
+        const sc = pair_search.Objective.init(.{ .n = n }, pair_search.i8_aware).scale;
+        try out.print(allocator,
+            \\__attribute__((unused)) static inline float2 pair_score(half2 h) {{
+            \\    const half2 b = fma(h, half2(as_type<half>(ushort({d}))), half2(0.375h));
+            \\    const char4 c = as_type<char4>(b);
+            \\    const float2 q = float2(char2(c.x, c.z)) * as_type<float>({d}u);
+            \\    return float2(half2({s}));
+            \\}}
+            \\
+        , .{ sc.inv_sw_h_bits, @as(u32, @bitCast(sc.sw_f32)), if (pair_search.i8_aware == .pure) "q" else "(float2(h) * 4096.0f + q) * 0.5f" });
+    }
     try out.appendSlice(allocator,
-        \\static inline float2 pair_dec_pm(uint p, uint rot, uint m0, uint m1) {
+        \\__attribute__((unused)) static inline float2 pair_dec_pm(uint p, uint rot, uint m0, uint m1) {
         \\    const half4 h = as_type<half4>(uint2(p & m0, rotate(p, rot) & m1));
-        \\    return float2(h.xz + h.yw) * 4096.0f;
+        \\    return pair_score(h.xz + h.yw);
         \\}
         \\
     );
@@ -132,6 +149,9 @@ const Ctx = struct {
     }
 
     fn dec(self: Ctx, cw: []const u8) !void {
+        if (pair_search.i8_aware != .off and self.plan.table_rows != 0) {
+            return self.w("float2(as_type<half2>(dq_tab[{s}]))", .{cw});
+        }
         try self.w("pair_dec_pm(({s}) * 0x{x}u, {d}u, 0x{x}u, 0x{x}u)", .{ cw, self.p.mult, self.p.rot, self.p.mask0, self.p.mask1 });
     }
 
@@ -323,16 +343,32 @@ const Ctx = struct {
                 } else {
                     for (gb * gi..(gb + 1) * gi) |g| {
                         if (self.fp16) {
-                            try self.w("                {{ const half4 h = as_type<half4>(uint2(p & 0x{x}u, rotate(p, {d}u) & 0x{x}u)); const half2 sf = h.xz + h.yw;", .{ self.p.mask0, self.p.rot, self.p.mask1 });
-                            for (0..m) |j| {
-                                const bi = j * gsz + g;
-                                try self.w(" {{ const half2 d = fma(sf, half2(4096.0h), -th_{d}); best[{d}] = fmin(best[{d}], fma(d.y, d.y, fma(d.x, d.x, prev{d}_{d}))); }}", .{ j, bi, bi, j, gb });
+                            if (pair_search.i8_aware == .off) {
+                                try self.w("                {{ const half4 h = as_type<half4>(uint2(p & 0x{x}u, rotate(p, {d}u) & 0x{x}u)); const half2 sf = h.xz + h.yw;", .{ self.p.mask0, self.p.rot, self.p.mask1 });
+                                for (0..m) |j| {
+                                    const bi = j * gsz + g;
+                                    try self.w(" {{ const half2 d = fma(sf, half2(4096.0h), -th_{d}); best[{d}] = fmin(best[{d}], fma(d.y, d.y, fma(d.x, d.x, prev{d}_{d}))); }}", .{ j, bi, bi, j, gb });
+                                }
+                            } else {
+                                try self.w("                {{ const half4 h = as_type<half4>(uint2(p & 0x{x}u, rotate(p, {d}u) & 0x{x}u)); const half2 v = half2(pair_score(h.xz + h.yw));", .{ self.p.mask0, self.p.rot, self.p.mask1 });
+                                for (0..m) |j| {
+                                    const bi = j * gsz + g;
+                                    try self.w(" {{ const half2 d = v - th_{d}; best[{d}] = fmin(best[{d}], fma(d.y, d.y, fma(d.x, d.x, prev{d}_{d}))); }}", .{ j, bi, bi, j, gb });
+                                }
                             }
                         } else {
-                            try self.w("                {{ const half4 h = as_type<half4>(uint2(p & 0x{x}u, rotate(p, {d}u) & 0x{x}u)); const float2 sf = float2(h.xz + h.yw);", .{ self.p.mask0, self.p.rot, self.p.mask1 });
-                            for (0..m) |j| {
-                                const bi = j * gsz + g;
-                                try self.w(" {{ const float2 d = fma(sf, float2(4096.0f), -t_{d}); best[{d}] = fmin(best[{d}], fma(d.y, d.y, fma(d.x, d.x, prev{d}_{d}))); }}", .{ j, bi, bi, j, gb });
+                            if (pair_search.i8_aware == .off) {
+                                try self.w("                {{ const half4 h = as_type<half4>(uint2(p & 0x{x}u, rotate(p, {d}u) & 0x{x}u)); const float2 sf = float2(h.xz + h.yw);", .{ self.p.mask0, self.p.rot, self.p.mask1 });
+                                for (0..m) |j| {
+                                    const bi = j * gsz + g;
+                                    try self.w(" {{ const float2 d = fma(sf, float2(4096.0f), -t_{d}); best[{d}] = fmin(best[{d}], fma(d.y, d.y, fma(d.x, d.x, prev{d}_{d}))); }}", .{ j, bi, bi, j, gb });
+                                }
+                            } else {
+                                try self.w("                {{ const half4 h = as_type<half4>(uint2(p & 0x{x}u, rotate(p, {d}u) & 0x{x}u)); const float2 v = pair_score(h.xz + h.yw);", .{ self.p.mask0, self.p.rot, self.p.mask1 });
+                                for (0..m) |j| {
+                                    const bi = j * gsz + g;
+                                    try self.w(" {{ const float2 d = v - t_{d}; best[{d}] = fmin(best[{d}], fma(d.y, d.y, fma(d.x, d.x, prev{d}_{d}))); }}", .{ j, bi, bi, j, gb });
+                                }
                             }
                         }
                         if (g + 1 < gsz) {
@@ -1114,10 +1150,12 @@ pub fn scaleScoreSource(allocator: std.mem.Allocator, n: u32, plan: Plan, nsteps
 }
 
 /// Both weights of every codeword as one half2 (low = the even weight), as u32: the table the high rates read.
-pub fn decodeTableWords(allocator: std.mem.Allocator, p: format.Pair) ![]u32 {
+pub fn decodeTableWords(allocator: std.mem.Allocator, rate: format.Rate, mode: pair_search.Pair1I8Aware) ![]u32 {
+    const p = format.pair1Pair(rate) orelse return error.RateUnsupported;
+    const objective = pair_search.Objective.init(rate, mode);
     const words = try allocator.alloc(u32, 1 << 16);
     for (words, 0..) |*v, cw| {
-        const h = format.decodePair(@intCast(cw), p);
+        const h = objective.weights(format.decodePair(@intCast(cw), p));
         v.* = @as(u32, h[0]) | (@as(u32, h[1]) << 16);
     }
     return words;
@@ -1155,7 +1193,9 @@ pub const PolarGrid = struct {
     cx: [sphere_num_cells]f32,
     cy: [sphere_num_cells]f32,
 
-    pub fn init(allocator: std.mem.Allocator, p: format.Pair) !PolarGrid {
+    pub fn init(allocator: std.mem.Allocator, rate: format.Rate, mode: pair_search.Pair1I8Aware) !PolarGrid {
+        const p = format.pair1Pair(rate) orelse return error.RateUnsupported;
+        const objective = pair_search.Objective.init(rate, mode);
         const w0 = try allocator.alloc(f32, 1 << 16);
         errdefer allocator.free(w0);
         const w1 = try allocator.alloc(f32, 1 << 16);
@@ -1163,7 +1203,7 @@ pub const PolarGrid = struct {
         const sr = try allocator.alloc(f32, 1 << 16);
         defer allocator.free(sr);
         for (0..1 << 16) |cw| {
-            const h = format.decodePair(@intCast(cw), p);
+            const h = objective.weights(format.decodePair(@intCast(cw), p));
             w0[cw] = format.f16BitsToF32(h[0]);
             w1[cw] = format.f16BitsToF32(h[1]);
             sr[cw] = @sqrt(w0[cw] * w0[cw] + w1[cw] * w1[cw]);
@@ -1947,7 +1987,7 @@ pub fn warpBeamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\
         \\    #define PAIR_DEC_F(P_VAL) (({{ \
         \\        const half4 _h = as_type<half4>(uint2((P_VAL) & PAIR_M0, rotate((P_VAL), PAIR_ROT) & PAIR_M1)); \
-        \\        float2(_h.xz + _h.yw) * 4096.0f; \
+        \\        pair_score(_h.xz + _h.yw); \
         \\    }}))
         \\
         \\    #define BITONIC_SORT_F(C, M, ASC) \
@@ -2116,7 +2156,7 @@ pub fn warpBeamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\                uint p = base_cw * PAIR_MULT;
         \\                for (uint f = 0u; f < F; f++) {{
         \\                    const half4 h = as_type<half4>(uint2(p & PAIR_M0, rotate(p, PAIR_ROT) & PAIR_M1));
-        \\                    const half2 d = fma(h.xz + h.yw, half2(4096.0h), neg_th);
+        \\                    const half2 d = half2(pair_score(h.xz + h.yw)) + neg_th;
         \\                    const half d2v = min(fma(d.y, d.y, d.x * d.x), half(65472.0f));
         \\                    if (USE_TOP4 != 0u) {{
         \\                        if (d2v < d3) {{
@@ -2186,7 +2226,7 @@ pub fn warpBeamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\            const uint cw = base0 | f;
         \\            const uint p = cw * PAIR_MULT;
         \\            const half4 h = as_type<half4>(uint2(p & PAIR_M0, rotate(p, PAIR_ROT) & PAIR_M1));
-        \\            const float2 d = fma(float2(h.xz + h.yw), float2(4096.0f), neg_t0);
+        \\            const float2 d = pair_score(h.xz + h.yw) + neg_t0;
         \\            const float err = fma(d.y, d.y, d.x * d.x);
         \\            if (err < best_e) {{ best_e = err; best_cw = cw; }}
         \\        }}
@@ -2211,7 +2251,7 @@ pub fn warpBeamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\            uint p = base_cw * PAIR_MULT;
         \\            for (uint f = 0u; f < F; f++) {{
         \\                const half4 h = as_type<half4>(uint2(p & PAIR_M0, rotate(p, PAIR_ROT) & PAIR_M1));
-        \\                const half2 d = fma(h.xz + h.yw, half2(4096.0h), neg_th);
+        \\                const half2 d = half2(pair_score(h.xz + h.yw)) + neg_th;
         \\                const half d2v = min(fma(d.y, d.y, d.x * d.x), half(65472.0f));
         \\                if (USE_TOP4 != 0u) {{
         \\                    if (d2v < d3) {{
@@ -2824,4 +2864,216 @@ test "pair_kernel: beamSource and warpBeamSource emit mem_device barriers before
     const b_p2 = std.mem.indexOf(u8, bsrc, "Phase 2: Forward beam") orelse return error.TestUnexpectedResult;
     const b_p1_bar = std.mem.indexOfPos(u8, bsrc, b_p1, "threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);") orelse return error.TestUnexpectedResult;
     try t.expect(b_p1_bar < b_p2);
+}
+
+test "pair1 i8 low byte matches folded NAX half FMA for every codeword across all 21 rates" {
+    const t = std.testing;
+    var subnormals_seen: usize = 0;
+    var ties_seen: usize = 0;
+    for (0..21) |ri| {
+        const rate = format.Rate{ .n = @intCast(24 + 2 * ri) };
+        const obj = pair_search.Objective.init(rate, .pure);
+        const inv: f16 = @bitCast(obj.scale.inv_sw_h_bits);
+        const p = format.pair1Pair(rate).?;
+        // Edge values: +0.0 and -0.0 must both quantize to exact 0.0.
+        try t.expectEqual(@as(f32, 0.0), obj.quantized(0.0));
+        try t.expectEqual(@as(f32, 0.0), obj.quantized(-0.0));
+        // Synthetic folded-half weights near half-integer boundaries (including subnormal h).
+        const inv_f32: f32 = @floatCast(inv);
+        for ([_]f32{ 0.5, 1.5, 2.5, 16.5, -0.5, -1.5, -2.5, -16.5 }) |half_step| {
+            const h_tie: f16 = @floatCast(half_step / (inv_f32 * 4096.0));
+            const w_tie: f32 = @as(f32, @floatCast(h_tie)) * 4096.0;
+            const b_tie = @mulAdd(f16, h_tie, inv, 0.375);
+            const c_tie: i8 = @bitCast(@as(u8, @truncate(@as(u16, @bitCast(b_tie)))));
+            const want_tie = @as(f32, @floatFromInt(c_tie)) * obj.scale.sw_f32;
+            try t.expectEqual(@as(u32, @bitCast(want_tie)), @as(u32, @bitCast(obj.quantized(w_tie))));
+            ties_seen += 1;
+        }
+        // Exact IEEE-754 ties-to-even verification with unit scale (`inv = 1.0`).
+        const unit_obj = pair_search.Objective{ .mode = .pure, .scale = .{ .inv_sw_h_bits = format.f32ToF16Bits(1.0), .sw_f32 = 1.0 } };
+        try t.expectEqual(@as(f32, 0.0), unit_obj.quantized(0.5));
+        try t.expectEqual(@as(f32, 2.0), unit_obj.quantized(1.5));
+        try t.expectEqual(@as(f32, 2.0), unit_obj.quantized(2.5));
+        try t.expectEqual(@as(f32, 0.0), unit_obj.quantized(-0.5));
+        try t.expectEqual(@as(f32, -2.0), unit_obj.quantized(-1.5));
+        try t.expectEqual(@as(f32, -2.0), unit_obj.quantized(-2.5));
+        for (0..65536) |cw| {
+            for (format.decodePair(@intCast(cw), p)) |bits| {
+                const w = format.f16BitsToF32(bits);
+                const h: f16 = @floatCast(w / 4096);
+                const h_bits: u16 = @bitCast(h);
+                if ((h_bits & 0x7C00) == 0 and (h_bits & 0x03FF) != 0) subnormals_seen += 1;
+                const b = @mulAdd(f16, h, inv, 0.375);
+                const code: i8 = @bitCast(@as(u8, @truncate(@as(u16, @bitCast(b)))));
+                // Zero clipping/wrap: every PAIR1 weight must land strictly inside [-127, 127].
+                try t.expect(code >= -127 and code <= 127);
+                const want = @as(f32, @floatFromInt(code)) * obj.scale.sw_f32;
+                try t.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(obj.quantized(w))));
+                // Cross-check against exact Sterbenz subtraction `(b - 0.375h) * 4096`.
+                const sub_q = @as(f32, @floatCast(b - @as(f16, 0.375))) * 4096.0 * obj.scale.sw_f32;
+                try t.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(sub_q)));
+            }
+        }
+    }
+    try t.expect(subnormals_seen > 0);
+    try t.expect(ties_seen > 0);
+}
+
+test "pair1 i8 table and polar grid agree at all rates and modes" {
+    const t = std.testing;
+    for (0..21) |i| {
+        const rate = format.Rate{ .n = @intCast(24 + 2 * i) };
+        const p = format.pair1Pair(rate).?;
+        const obj = pair_search.Objective.init(rate, .pure);
+        for ([_]pair_search.Pair1I8Aware{ .off, .blend, .pure }) |mode| {
+            const words = try decodeTableWords(t.allocator, rate, mode);
+            defer t.allocator.free(words);
+            var grid = try PolarGrid.init(t.allocator, rate, mode);
+            defer grid.deinit(t.allocator);
+            try t.expectEqual(65536, words.len);
+            for (0..sphere_grid_g) |j| try t.expect(grid.radial_bounds[j] <= grid.radial_bounds[j + 1]);
+            for (grid.cx, grid.cy) |x, y| try t.expect(std.math.isFinite(x) and std.math.isFinite(y));
+            for (words, 0..) |word, cw| {
+                const h = format.decodePair(@intCast(cw), p);
+                for (h, [_]f32{ grid.w0[cw], grid.w1[cw] }, 0..) |bits, v, lane| {
+                    const w = format.f16BitsToF32(bits);
+                    const q = obj.quantized(w);
+                    const expected = switch (mode) {
+                        .off => w,
+                        .pure => q,
+                        .blend => (w + q) * 0.5,
+                    };
+                    try t.expectEqual(format.f32ToF16Bits(expected), @as(u16, @truncate(word >> @intCast(lane * 16))));
+                    try t.expectEqual(format.f16BitsToF32(format.f32ToF16Bits(expected)), v);
+                }
+                const r = @sqrt(grid.w0[cw] * grid.w0[cw] + grid.w1[cw] * grid.w1[cw]);
+                try t.expect(r >= grid.radial_bounds[0] and r <= grid.radial_bounds[sphere_grid_g]);
+            }
+        }
+    }
+}
+
+test "pair1 i8 midpoint retains joint error gains in one-step candidate searches" {
+    // Compare the deployed half midpoint with exact joint SSE (including
+    // the codeword-dependent variance) over all predecessor sets at 4 bpw.
+    const rate = format.Rate{ .n = 64 };
+    const p = format.pair1Pair(rate).?;
+    const obj = pair_search.Objective.init(rate, .blend);
+    var total = [_]f64{ 0, 0, 0 };
+    for (0..256) |state| {
+        const target = [_]f32{ (@as(f32, @floatFromInt(state % 16)) - 7.5) / 6, (@as(f32, @floatFromInt(state / 16)) - 7.5) / 6 };
+        var best = [_]f32{ std.math.inf(f32), std.math.inf(f32), std.math.inf(f32) };
+        var joint: [3]f32 = undefined;
+        for (0..256) |a| {
+            const raw = format.decodePair(@intCast(a * 256 + state), p);
+            const mid = obj.weights(raw);
+            var cost = [_]f32{ 0, 0, 0 };
+            for (target, raw, mid) |x, bits, m| {
+                const dw = x - format.f16BitsToF32(bits);
+                const dq = x - obj.quantized(format.f16BitsToF32(bits));
+                const dm = x - format.f16BitsToF32(m);
+                cost[0] += dw * dw;
+                cost[1] += dm * dm;
+                cost[2] += (dw * dw + dq * dq) * 0.5;
+            }
+            for (cost, 0..) |c, k| {
+                if (c < best[k]) {
+                    best[k] = c;
+                    joint[k] = cost[2];
+                }
+            }
+        }
+        for (&total, joint) |*sum, j| sum.* += j;
+    }
+    try std.testing.expect(total[0] > total[2]);
+    try std.testing.expect(total[1] - total[2] < 0.1 * (total[0] - total[2]));
+}
+
+test "pair1 i8 dense search, fallback, scale and CPU oracle share table values" {
+    const t = std.testing;
+    const previous = pair_search.i8_aware;
+    defer pair_search.i8_aware = previous;
+    const rate = format.Rate{ .n = 48 };
+    var plan = planFor(rate.n);
+    plan.table_rows = 256;
+    for ([_]pair_search.Pair1I8Aware{ .blend, .pure }) |mode| {
+        pair_search.i8_aware = mode;
+        const hdr = try header(t.allocator, rate.n);
+        defer t.allocator.free(hdr);
+        try t.expect(std.mem.indexOf(u8, hdr, "0.375h") != null);
+        inline for (0..4) |i| {
+            const src = try switch (i) {
+                0 => sourceEx(t.allocator, rate.n, plan, 32, false),
+                1 => fpWavaSource(t.allocator, rate.n, plan, 24),
+                2 => fallbackPinnedSource(t.allocator, rate.n, plan),
+                3 => scaleScoreSource(t.allocator, rate.n, plan, 128),
+                else => unreachable,
+            };
+            defer t.allocator.free(src);
+            try t.expect(std.mem.indexOf(u8, src, "dq_tab") != null);
+            try t.expect(std.mem.indexOf(u8, src, "pair_dec_pm") == null);
+        }
+        var search = try pair_search.Search.init(t.allocator, rate);
+        defer search.deinit(t.allocator);
+        const words = try decodeTableWords(t.allocator, rate, mode);
+        defer t.allocator.free(words);
+        for (words, 0..) |word, cw| {
+            try t.expectEqual(format.f16BitsToF32(@truncate(word)), search.w0[cw]);
+            try t.expectEqual(format.f16BitsToF32(@truncate(word >> 16)), search.w1[cw]);
+        }
+    }
+}
+
+test "pair1 i8 hash and hybrid plan paths score via pair_score across all kernels and reject bad rates in header" {
+    const t = std.testing;
+    const previous = pair_search.i8_aware;
+    defer pair_search.i8_aware = previous;
+
+    for ([_]pair_search.Pair1I8Aware{ .off, .blend, .pure }) |mode| {
+        pair_search.i8_aware = mode;
+        for ([_]u32{ 0, 22, 25, 66 }) |bad_n| {
+            try t.expectError(error.RateUnsupported, header(t.allocator, bad_n));
+        }
+        // Check table_rows == 0 (planFor(24), planFor(48)) and partial hybrid table_rows == 2 (0 < table_rows < nb).
+        const cases = [_]struct { n: u32, plan: Plan, expect_dq: bool }{
+            .{ .n = 24, .plan = planFor(24), .expect_dq = false },
+            .{ .n = 48, .plan = planFor(48), .expect_dq = false },
+            .{ .n = 48, .plan = .{ .tiles = 4, .threads = 128, .table_rows = 2 }, .expect_dq = true },
+        };
+        for (cases) |c| {
+            try t.expect(isValidPlan(c.n, c.plan));
+            const hdr = try header(t.allocator, c.n);
+            defer t.allocator.free(hdr);
+            if (mode == .off) {
+                try t.expect(std.mem.indexOf(u8, hdr, "0.375h") == null);
+            } else {
+                try t.expect(std.mem.indexOf(u8, hdr, "0.375h") != null);
+                try t.expect(std.mem.indexOf(u8, hdr, "as_type<char4>(b)") != null);
+            }
+            inline for (0..5) |k| {
+                const src = try switch (k) {
+                    0 => sourceEx(t.allocator, c.n, c.plan, 32, false),
+                    1 => sourceEx(t.allocator, c.n, c.plan, 32, true),
+                    2 => fpWavaSource(t.allocator, c.n, c.plan, 24),
+                    3 => fallbackPinnedSource(t.allocator, c.n, c.plan),
+                    4 => scaleScoreSource(t.allocator, c.n, c.plan, 128),
+                    else => unreachable,
+                };
+                defer t.allocator.free(src);
+                if (mode == .off) {
+                    try t.expect(std.mem.indexOf(u8, src, if (k == 1) "4096.0h" else "4096.0f") != null);
+                } else {
+                    // Hash branch of stepBodyEx must route through pair_score, never raw 4096 scale.
+                    try t.expect(std.mem.indexOf(u8, src, "pair_score(h.xz + h.yw)") != null);
+                    try t.expect(std.mem.indexOf(u8, src, "4096.0f") == null);
+                    try t.expect(std.mem.indexOf(u8, src, "4096.0h") == null);
+                    if (c.expect_dq) {
+                        try t.expect(std.mem.indexOf(u8, src, "dq_tab") != null);
+                    } else {
+                        try t.expect(std.mem.indexOf(u8, src, "dq_tab") == null);
+                    }
+                }
+            }
+        }
+    }
 }

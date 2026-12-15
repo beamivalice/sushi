@@ -1,5 +1,6 @@
 const std = @import("std");
 const host = @import("mlx_host");
+const pair_search = @import("pair_search.zig");
 const format = @import("sushi_exl3").format;
 const calib = @import("calib.zig");
 const capture_mod = @import("capture.zig");
@@ -109,6 +110,7 @@ pub const Options = struct {
     trunk_group: ?u32 = null,
     batch: u32 = 16,
     factor_precision: gpu_factor.Precision = .f64,
+    pair1_i8_aware: pair_search.Pair1I8Aware = .blend,
     pin_pass: u32 = encode.default_pin_pass,
     layer_cooldown: u32 = 0,
     cpu_threads: ?u32 = null,
@@ -134,7 +136,7 @@ pub const Target = enum { none, compensated };
 
 pub const Diag = struct { flag: []const u8 = "", subcommand: Subcommand = .top };
 
-const Flag = enum { model, out, experts_k, expert_codebook, expert_codebook_table, trunk_codebook, trunk_codebook_table, trunk_k, drafter_k, drafter_experts_k, window, calib, calib_tokens, calib_ids, calib_windows, capture, rate_plan, trunk, trunk_from, fisher_dir, target, target_boundaries, trunk_bits, trunk_group, batch, factor_precision, pin_pass, layer_cooldown, cpu_threads };
+const Flag = enum { model, out, experts_k, expert_codebook, expert_codebook_table, trunk_codebook, trunk_codebook_table, trunk_k, drafter_k, drafter_experts_k, window, calib, calib_tokens, calib_ids, calib_windows, capture, rate_plan, trunk, trunk_from, fisher_dir, target, target_boundaries, trunk_bits, trunk_group, batch, factor_precision, pair1_i8_aware, pin_pass, layer_cooldown, cpu_threads };
 
 pub const value_flags = [_]struct { []const u8, Flag }{
     .{ "--model", .model },
@@ -163,6 +165,7 @@ pub const value_flags = [_]struct { []const u8, Flag }{
     .{ "--trunk-group", .trunk_group },
     .{ "--batch", .batch },
     .{ "--factor-precision", .factor_precision },
+    .{ "--pair1-i8-aware", .pair1_i8_aware },
     .{ "--pin-pass", .pin_pass },
     .{ "--layer-cooldown", .layer_cooldown },
     .{ "--cpu-threads", .cpu_threads },
@@ -281,6 +284,7 @@ pub const USAGE_PACK =
     \\  --factor-precision <p>
     \\                        Hessian factor: 64 on the CPU in float64 (default), or 32
     \\                        on the GPU in float32 (faster, changes the pack bytes)
+    \\  --pair1-i8-aware <mode> PAIR1 search objective: blend (default), pure, or off
     \\  --pin-pass <A>        positions on each side of the wrap that the search's
     \\                        first pass covers, a multiple of 16 from 16 to 128
     \\                        (default 64; 128 is the full pass); pair1 counts
@@ -328,6 +332,7 @@ pub const USAGE_QUANT =
     \\  --codebook-table <name> table name (default: spec1-w16, spec1-w15, or pair1-w16-v1)
     \\  --window <12..16>       trellis window (default 16; pair1 requires 16)
     \\  --tile-order <order>    pair-major (default, 16 KiB aligned .trellis_pm) or pack (.trellis)
+    \\  --pair1-i8-aware <mode> PAIR1 search objective: blend (default), pure, or off
     \\  --pin-pass <16..128>    search pin-pass width (default 64)
     \\  --hessians <file|dir>   optional .safetensors (or dir of per-shard files) of [in,in] / [E,in,in] Grams (default: fast H=I)
     \\  --k-rule <glob>=<spec>  per-tensor override: <K>[:<codebook>[:<table>]] or skip (repeatable, up to 32; last match wins)
@@ -761,6 +766,29 @@ fn parseFoldDsparkArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options 
     return o;
 }
 
+fn parsePairModeEq(a: []const u8, diag: ?*Diag, o: *Options) ArgError!bool {
+    const flag = "--pair1-i8-aware";
+    if (!std.mem.startsWith(u8, a, flag ++ "=")) return false;
+    o.pair1_i8_aware = std.meta.stringToEnum(pair_search.Pair1I8Aware, a[flag.len + 1 ..]) orelse {
+        if (diag) |d| d.flag = flag;
+        return error.BadFlagValue;
+    };
+    return true;
+}
+
+fn parsePairMode(args: []const []const u8, i: *usize, diag: ?*Diag, o: *Options) ArgError!bool {
+    const flag = "--pair1-i8-aware";
+    const a = args[i.*];
+    if (try parsePairModeEq(a, diag, o)) return true;
+    if (!std.mem.eql(u8, a, flag)) return false;
+    const v = try nextValue(args, i, a, diag);
+    o.pair1_i8_aware = std.meta.stringToEnum(pair_search.Pair1I8Aware, v) orelse {
+        if (diag) |d| d.flag = flag;
+        return error.BadFlagValue;
+    };
+    return true;
+}
+
 /// `bento quant`: architecture-agnostic STQ tensor quantizer (SPEC1 or PAIR1).
 fn parseQuantArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
     if (diag) |d| d.subcommand = .quant;
@@ -775,6 +803,7 @@ fn parseQuantArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
+        if (try parsePairMode(args, &i, diag, &o)) continue;
         if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) return .{ .help = true, .subcommand = .quant };
         if (std.mem.eql(u8, a, "--no-transpose")) {
             o.stq.transpose = false;
@@ -990,6 +1019,7 @@ pub fn parseArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const a = args[i];
+        if (try parsePairModeEq(a, diag, &o)) continue;
         if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) return .{ .help = true, .subcommand = .pack };
         if (std.mem.eql(u8, a, "--resume")) {
             o.resuming = true;
@@ -1121,6 +1151,10 @@ pub fn parseArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
             },
             .factor_precision => blk: {
                 o.factor_precision = parseFactorPrecision(v) orelse break :blk true;
+                break :blk false;
+            },
+            .pair1_i8_aware => blk: {
+                o.pair1_i8_aware = std.meta.stringToEnum(pair_search.Pair1I8Aware, v) orelse break :blk true;
                 break :blk false;
             },
             .pin_pass => blk: {
@@ -1274,6 +1308,9 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
         }
         std.process.exit(1);
     };
+    const previous = pair_search.i8_aware;
+    pair_search.i8_aware = opts.pair1_i8_aware;
+    defer pair_search.i8_aware = previous;
     if (opts.help) {
         printOut("{s}", .{usageFor(opts.subcommand)});
         return;
@@ -1380,6 +1417,7 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
         .trunk_group = opts.trunk_group,
         .batch = opts.batch,
         .factor_precision = opts.factor_precision,
+        .pair1_i8_aware = opts.pair1_i8_aware,
         .pin_pass = opts.pin_pass,
         .calib_sha256 = if (windows) |*w| &w.sha256 else "none",
         .calib_tokens = if (windows) |*w| w.tokens() else 0,
@@ -1673,6 +1711,7 @@ fn convertHy4(allocator: std.mem.Allocator, io: std.Io, opts: Options, model_abs
         .codes = if (opts.synthetic_codes) .synthetic else if (opts.identity_hessian) .identity_hessian else .capture,
         .capture_dir = cap_abs,
         .pin_pass = opts.pin_pass,
+        .pair1_i8_aware = opts.pair1_i8_aware,
         .batch = opts.batch,
         .expert_dec = expert_dec,
         .trunk_rate = if (opts.trunk_k_given) opts.trunk_rate else hy4.default_trunk_rate,
@@ -1730,6 +1769,7 @@ fn convertStep5(allocator: std.mem.Allocator, io: std.Io, opts: Options, model_a
         .codes = if (opts.synthetic_codes) .synthetic else if (opts.identity_hessian) .identity_hessian else .capture,
         .capture_dir = cap_abs,
         .pin_pass = opts.pin_pass,
+        .pair1_i8_aware = opts.pair1_i8_aware,
         .batch = opts.batch,
         .expert_dec = expert_dec,
         .trunk_rate = if (opts.trunk_k_given) opts.trunk_rate else step5.default_trunk_rate,
@@ -1790,6 +1830,7 @@ fn convertDsv41(allocator: std.mem.Allocator, io: std.Io, opts: Options, model_a
         .plan = plan,
         .pin_pass = opts.pin_pass,
         .factor_precision = opts.factor_precision,
+        .pair1_i8_aware = opts.pair1_i8_aware,
         .batch = opts.batch,
         .resuming = opts.resuming,
         .double_buffer = opts.double_buffer,
@@ -2561,4 +2602,30 @@ test "convert cli: bento quant Pair1RateUnsupported error names --k rather than 
     try t.expect(std.mem.indexOf(u8, argMessageFor(error.Pair1RateUnsupported, .quant), "--k") != null);
     try t.expect(std.mem.indexOf(u8, argMessageFor(error.Pair1RateUnsupported, .quant), "--experts-k") == null);
     try t.expect(std.mem.indexOf(u8, argMessageFor(error.Pair1RateUnsupported, .pack), "--experts-k") != null);
+}
+
+test "bento pair1 i8 awareness for quant and pack" {
+    const t = std.testing;
+    const base_q = [_][]const u8{ "quant", "--in", "a", "--out", "b", "--codebook", "pair1" };
+    const base_p = [_][]const u8{ "pack", "--model", "a", "--out", "b" };
+    try t.expectEqual(.blend, (try parseArgs(&base_q, null)).pair1_i8_aware);
+    try t.expectEqual(.blend, (try parseArgs(&base_p, null)).pair1_i8_aware);
+    inline for (.{ .off, .pure, .blend }) |mode| {
+        try t.expectEqual(mode, (try parseArgs(&(base_q ++ .{ "--pair1-i8-aware", @tagName(mode) }), null)).pair1_i8_aware);
+        try t.expectEqual(mode, (try parseArgs(&(base_q ++ .{"--pair1-i8-aware=" ++ @tagName(mode)}), null)).pair1_i8_aware);
+        try t.expectEqual(mode, (try parseArgs(&(base_p ++ .{ "--pair1-i8-aware", @tagName(mode) }), null)).pair1_i8_aware);
+        try t.expectEqual(mode, (try parseArgs(&(base_p ++ .{"--pair1-i8-aware=" ++ @tagName(mode)}), null)).pair1_i8_aware);
+    }
+    var diag = Diag{};
+    try t.expectError(error.BadFlagValue, parseArgs(&(base_q ++ .{"--pair1-i8-aware=no"}), &diag));
+    try t.expectEqualStrings("--pair1-i8-aware", diag.flag);
+    diag = .{};
+    try t.expectError(error.BadFlagValue, parseArgs(&(base_p ++ .{"--pair1-i8-aware="}), &diag));
+    try t.expectEqualStrings("--pair1-i8-aware", diag.flag);
+    diag = .{};
+    try t.expectError(error.MissingFlagValue, parseArgs(&(base_p ++ .{"--pair1-i8-aware"}), &diag));
+    try t.expectEqualStrings("--pair1-i8-aware", diag.flag);
+    diag = .{};
+    try t.expectError(error.MissingFlagValue, parseArgs(&(base_q ++ .{"--pair1-i8-aware"}), &diag));
+    try t.expectEqualStrings("--pair1-i8-aware", diag.flag);
 }

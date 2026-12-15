@@ -28,6 +28,7 @@ const pool_mod = @import("pool.zig");
 const encode = @import("encode.zig");
 const drv = @import("stq_driver.zig");
 const metal_ctx = @import("metal_ctx.zig");
+const pair_search = @import("pair_search.zig");
 
 const step5_config = host.step5_config;
 const census = host.step5_census;
@@ -62,6 +63,7 @@ pub const Options = struct {
     /// Experts quantized together per search batch.
     batch: usize = 16,
     pin_pass: u32 = encode.default_pin_pass,
+    pair1_i8_aware: ?pair_search.Pair1I8Aware = null,
     /// Continue an interrupted conversion in `out_dir`; keeps shards carrying this run's `pack_revision`.
     resuming: bool = false,
     /// Quantize and include trailing MTP layers (`num_hidden_layers .. num_hidden_layers + num_nextn_predict_layers`)
@@ -386,7 +388,7 @@ fn revisionId(buf: []u8, opts: *const Options, source_config: []const u8, index:
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     var k_buf: [16]u8 = undefined;
     h.update("step5");
-    drv.hashCommonRevisionPrefix(&h, opts.version, opts.rate, opts.plan, opts.seed, opts.codes, opts.expert_dec, opts.pin_pass);
+    drv.hashCommonRevisionPrefix(&h, opts.version, opts.rate, opts.plan, opts.seed, opts.codes, opts.expert_dec, opts.pin_pass, opts.pair1_i8_aware orelse pair_search.i8_aware);
     h.update(&.{@intFromBool(opts.include_mtp)});
     h.update(opts.trunk_rate.kText(&k_buf));
     h.update(opts.head_rate.kText(&k_buf));
@@ -400,6 +402,9 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
 
 /// `run` with explicit tile order; `pair_major = false` is test-only reference against which pair-major output is checked.
 fn runLayout(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink, pair_major: bool) !Summary {
+    const prev_i8 = pair_search.i8_aware;
+    if (opts.pair1_i8_aware) |m| pair_search.i8_aware = m;
+    defer pair_search.i8_aware = prev_i8;
     if (!encode.searchable(opts.expert_dec, opts.rate) or !encode.searchable(trunk_dec, opts.trunk_rate) or !encode.searchable(trunk_dec, opts.head_rate))
         return error.RateUnsupported;
     const cwd = std.Io.Dir.cwd();
@@ -1631,6 +1636,29 @@ test "step5 convert: revisionId hashes pin_pass, expert_dec window/table, and in
     diff_mtp.include_mtp = !base.include_mtp;
     const id_mtp = try revisionId(&bufs[5], &diff_mtp, "cfg", "idx", "cap");
     try testing.expect(!std.mem.eql(u8, id_base, id_mtp));
+
+    // PAIR1 i8_aware mode binds into revisionId for PAIR1, preserves off, and leaves SPEC1 unchanged.
+    const prev_i8 = pair_search.i8_aware;
+    defer pair_search.i8_aware = prev_i8;
+    pair_search.i8_aware = .off;
+    var i8_bufs: [4][64]u8 = undefined;
+    var o_off = base;
+    o_off.pair1_i8_aware = .off;
+    const id_i8_off = try revisionId(&i8_bufs[0], &o_off, "cfg", "idx", "cap");
+    try testing.expectEqualStrings(id_base, id_i8_off);
+    var o_blend = base;
+    o_blend.pair1_i8_aware = .blend;
+    const id_i8_blend = try revisionId(&i8_bufs[1], &o_blend, "cfg", "idx", "cap");
+    var o_pure = base;
+    o_pure.pair1_i8_aware = .pure;
+    const id_i8_pure = try revisionId(&i8_bufs[2], &o_pure, "cfg", "idx", "cap");
+    try testing.expect(!std.mem.eql(u8, id_i8_off, id_i8_blend));
+    try testing.expect(!std.mem.eql(u8, id_i8_off, id_i8_pure));
+    try testing.expect(!std.mem.eql(u8, id_i8_blend, id_i8_pure));
+    var s1_blend = diff_win;
+    s1_blend.pair1_i8_aware = .blend;
+    const id_s1_blend = try revisionId(&i8_bufs[3], &s1_blend, "cfg", "idx", "cap");
+    try testing.expectEqualStrings(id_spec1_w15, id_s1_blend);
 
     // Confirm --resume rejects changed --pin-pass on a real partial pack when fixture is available.
     const src_env = std.c.getenv("STEP5_BF16_TINY_STQ") orelse return;

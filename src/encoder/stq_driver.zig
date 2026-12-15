@@ -26,6 +26,7 @@ const quantize = @import("quantize.zig");
 const metal_ctx = @import("metal_ctx.zig");
 const metal_ops = @import("metal_ops.zig");
 const metal_search = @import("metal_search.zig");
+const pair_search = @import("pair_search.zig");
 
 pub const default_min_rows: u64 = 64;
 /// The seed the expert converter's signs use (`convert.Policy.seed`).
@@ -609,6 +610,7 @@ pub fn hashCommonRevisionPrefix(
     codes: Codes,
     expert_dec: format.Decode,
     pin_pass: u32,
+    pair1_i8_aware: pair_search.Pair1I8Aware,
 ) void {
     var k_buf: [16]u8 = undefined;
     h.update(version);
@@ -625,6 +627,10 @@ pub fn hashCommonRevisionPrefix(
         h.update(&.{0});
     }
     h.update(std.mem.asBytes(&pin_pass));
+    if (expert_dec.codebook == .pair1 and pair1_i8_aware != .off) {
+        h.update("pair1_i8:");
+        h.update(@tagName(pair1_i8_aware));
+    }
 }
 
 pub fn finishRevisionId(
