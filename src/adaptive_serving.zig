@@ -75,7 +75,7 @@ pub const Runtime = struct {
         const base_id = entry.config.?.cache_identity orelse return;
         const io = self.scheduler.io;
         const base_dir = if (env("TMPDIR")) |d| (if (std.fs.path.isAbsolute(d)) d else "/tmp") else "/tmp";
-        self.parked_exports.beginPark(io, base_dir, base_id) catch |err| {
+        self.parked_exports.beginPark(io, base_dir, entry.id, base_id) catch |err| {
             @import("log.zig").warn("[cache-transfer] parkExportsForUnload setup failed: {s}\n", .{@errorName(err)});
             return;
         };
@@ -325,7 +325,7 @@ fn identity(ctx: *anyopaque) !transfer.Identity {
 }
 
 fn exportIdentity(ctx: *anyopaque) !transfer.Identity {
-    return identity(ctx) catch |err| if (err == error.IdentityPending) cast(ctx).parked_exports.exportIdentity(cast(ctx).scheduler.io) orelse error.IdentityPending else err;
+    return identity(ctx) catch |err| (cast(ctx).parked_exports.exportIdentity(cast(ctx).scheduler.io) orelse return err);
 }
 
 fn headroom(ctx: *anyopaque, bytes: u64) !void {
@@ -416,9 +416,12 @@ fn exportSession(ctx: *anyopaque, a: std.mem.Allocator, session: []const u8, ms:
     const rt = cast(ctx);
     if (rt.distributed.load(.acquire)) return error.Unavailable;
     if (rt.holdDefault()) |lm| {
+        const has_id = lm.config != null and lm.config.?.cache_identity != null;
         rt.scheduler.registry.releaseStatus(lm);
-        var w = work(rt, a, session, ms);
-        if (w.dispatch()) |_| return w.output.? else |err| if (err != error.IdentityPending) return err;
+        if (has_id) {
+            var w = work(rt, a, session, ms);
+            if (w.dispatch()) |_| return w.output.? else |err| if (err != error.IdentityPending and err != error.UnsupportedModel) return err;
+        }
     } else |_| {}
     return rt.parked_exports.load(rt.scheduler.io, a, session, budget(rt));
 }
@@ -488,7 +491,7 @@ test "transfer staging lease reduces admission room until release and a refusal 
     try t.expectEqual(held_before, policy.transfer_bytes.load(.acquire));
 }
 
-test "unloaded or evicting default model parks and serves SSD exports while strict identity stays pending" {
+test "evicted default model parks and keeps serving SSD exports across sidecar load until original reloads" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -496,10 +499,16 @@ test "unloaded or evicting default model parks and serves SSD exports while stri
     const root = path_buf[0..try tmp.dir.realPath(t.io, &path_buf)];
 
     var sch = Scheduler.initForTest(t.io, t.allocator);
-    sch.registry = try @import("model_registry.zig").ModelRegistry.init(t.allocator, t.io, null, 1, 0, null);
+    sch.registry = try @import("model_registry.zig").ModelRegistry.init(t.allocator, t.io, null, 2, 0, null);
     defer sch.registry.deinit();
-    (try sch.registry.registerStub("default-model", "/m", 1)).state = .evicting;
-    sch.registry.default_id = "default-model";
+    const model_a = try sch.registry.registerStub("model-a", "/a", 1);
+    const model_b = try sch.registry.registerStub("model-b", "/b", 1);
+    sch.registry.default_id = "model-a";
+    sch.registry.default_source = .explicit;
+    sch.registry.mutex.lockUncancelable(t.io);
+    sch.registry.markReadyLocked(model_a, 1);
+    sch.registry.markEvictingLocked(model_a);
+    sch.registry.mutex.unlock(t.io);
 
     var rt: Runtime = undefined;
     rt.init(&sch, .{});
@@ -512,11 +521,15 @@ test "unloaded or evicting default model parks and serves SSD exports while stri
     (try (transfer.Budget{ .ctx = &rt, .acquire = reservePark, .relinquish = relinquish }).reserve(1024)).release();
 
     const base_id: transfer.Identity = .{ .pack_identity = @splat(0x11), .settings_key = @splat(0x22), .ablation_key = @splat(0x33) };
-    try rt.parked_exports.beginPark(t.io, root, base_id);
+    try rt.parked_exports.beginPark(t.io, root, model_a.id, base_id);
     var tag: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash("sid-after-unload", &tag, .{});
     const ids_in = [_]u32{ 10, 20, 30 };
     try rt.parked_exports.put(t.io, tag, .{ .identity = base_id, .ids = @constCast(&ids_in), .payload = @constCast("parked-kv"), .import_peak = 4096 });
+
+    sch.registry.mutex.lockUncancelable(t.io);
+    sch.registry.finalizeEvictionLocked(model_a);
+    sch.registry.mutex.unlock(t.io);
 
     try t.expectError(error.IdentityPending, identity(&rt));
     try t.expectError(error.IdentityPending, headroom(&rt, 1024));
@@ -536,7 +549,33 @@ test "unloaded or evicting default model parks and serves SSD exports while stri
     }
     try t.expectEqual(held_before, policy.transfer_bytes.load(.acquire));
 
-    rt.parked_exports.clear(t.io);
-    try t.expectError(error.IdentityPending, exportIdentity(&rt));
-    try t.expectError(error.IdentityPending, exportSession(&rt, t.allocator, "sid-after-unload", 5000));
+    // Loading a sidecar model B reassigns default_id to B; A's parked exports must survive and stay exportable.
+    var cfg_b: @import("model.zig").ModelConfig = .{};
+    const dummy_handle: arch.Handle = undefined;
+    model_b.config = &cfg_b;
+    model_b.handle = dummy_handle;
+    defer {
+        model_b.config = null;
+        model_b.handle = null;
+    }
+    sch.registry.mutex.lockUncancelable(t.io);
+    sch.registry.markReadyLocked(model_b, 1);
+    sch.registry.mutex.unlock(t.io);
+    try t.expectEqualStrings("model-b", sch.registry.default_id);
+    rt.parked_exports.clearIfModel(t.io, model_b.id);
+    try t.expectError(error.UnsupportedModel, identity(&rt));
+    try t.expectEqualDeep(base_id, try exportIdentity(&rt));
+    {
+        const snap = try exportSession(&rt, t.allocator, "sid-after-unload", 5000);
+        defer {
+            snap.lease.release();
+            t.allocator.free(snap.ids);
+            t.allocator.free(snap.payload);
+        }
+        try t.expectEqualStrings("parked-kv", snap.payload);
+    }
+
+    // Reloading A clears A's parked exports.
+    rt.parked_exports.clearIfModel(t.io, model_a.id);
+    try t.expectError(error.UnsupportedModel, exportIdentity(&rt));
 }

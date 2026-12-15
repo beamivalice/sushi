@@ -1002,8 +1002,8 @@ test "ParkedExportStore serves HTTP export and RDMA offer while unloaded, fails 
 
     var store: transfer.ParkedExportStore = .{ .allocator = a };
     defer store.deinit(t.io);
-    try t.expectError(error.BadRequest, store.beginPark(t.io, "relative/path", identity));
-    try store.beginPark(t.io, root, identity);
+    try t.expectError(error.BadRequest, store.beginPark(t.io, "relative/path", "default-model", identity));
+    try store.beginPark(t.io, root, "default-model", identity);
     try store.put(t.io, hash(session), .{ .identity = sess_id, .ids = @constCast(&ids), .payload = @constCast(payload), .import_peak = 4096 });
 
     var src_cache: Cache = .{ .readiness_error = error.IdentityPending, .parked = &store };

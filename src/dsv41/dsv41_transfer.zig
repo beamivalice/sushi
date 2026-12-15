@@ -69,7 +69,7 @@ pub fn parkAll(lm: *Loaded, a: Allocator, io: std.Io, dst: *transfer.ParkedExpor
     for (prefix.records(hc), 0..) |*live, i| {
         if (!live.ready or std.mem.allEqual(u8, &live.session_tag, 0)) continue;
         const st = if ((parked(m, i) orelse continue).*) |*state| state else continue;
-        const ok: ?anyerror = blk: {
+        const skipped: ?anyerror = blk: {
             const snap = captureSeat(lm, m, id, live, st, a, budget) catch |err| break :blk err;
             defer {
                 snap.lease.release();
@@ -79,7 +79,7 @@ pub fn parkAll(lm: *Loaded, a: Allocator, io: std.Io, dst: *transfer.ParkedExpor
             dst.put(io, live.session_tag, snap) catch |err| break :blk err;
             break :blk null;
         };
-        if (ok) |err| {
+        if (skipped) |err| {
             @import("../log.zig").warn("[cache-transfer] parkAll skipped seat {d}: {s}\n", .{ i, @errorName(err) });
         } else parked_n += 1;
     }

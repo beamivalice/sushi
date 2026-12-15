@@ -1157,9 +1157,7 @@ pub fn runLoadRequest(sch: *Scheduler, req: *LoadRequest) bool {
         req.entry.id,
         @as(f64, @floatFromInt(req.entry.bytes_resident)) / 1_073_741_824.0,
     });
-    if (std.mem.eql(u8, req.entry.id, sch.registry.default_id)) {
-        if (@import("adaptive_serving.zig").current) |rt| rt.parked_exports.clear(sch.io);
-    }
+    if (@import("adaptive_serving.zig").current) |rt| rt.parked_exports.clearIfModel(sch.io, req.entry.id);
     _ = mlx.applyWiredPolicy();
     finishLoadRequest(sch, req, .ok);
     return true;

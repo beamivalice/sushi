@@ -177,11 +177,12 @@ pub const Snapshot = struct {
 const park_max_bytes: u64 = 4 << 30;
 
 /// Unlinked-fd SSD archive of parked snapshots populated on default-model unload/evict.
-/// Created `O_CREAT|O_EXCL|O_NOFOLLOW` (0600) and unlinked immediately so no other process
-/// can open or tamper with it and the kernel reclaims it automatically on exit/crash.
+/// Created `O_CREAT|O_EXCL|O_NOFOLLOW` (0600) and unlinked before writing so no other process
+/// can open or tamper with it and the kernel reclaims it on exit/crash.
 pub const ParkedExportStore = struct {
     mu: std.Io.Mutex = .init,
     allocator: Allocator,
+    model_id: ?[]u8 = null,
     identity: ?Identity = null,
     fd: ?std.c.fd_t = null,
     entries: std.AutoHashMapUnmanaged([32]u8, Entry) = .empty,
@@ -200,15 +201,23 @@ pub const ParkedExportStore = struct {
         self.clearLocked();
     }
 
+    pub fn clearIfModel(self: *ParkedExportStore, io: std.Io, model_id: []const u8) void {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        if (self.model_id) |m| if (std.mem.eql(u8, m, model_id)) self.clearLocked();
+    }
+
     fn clearLocked(self: *ParkedExportStore) void {
         if (self.fd) |fd| _ = std.c.close(fd);
         self.fd = null;
+        if (self.model_id) |m| self.allocator.free(m);
+        self.model_id = null;
         self.entries.clearRetainingCapacity();
         self.identity = null;
         self.total_bytes = 0;
     }
 
-    pub fn beginPark(self: *ParkedExportStore, io: std.Io, base_dir: []const u8, id: Identity) !void {
+    pub fn beginPark(self: *ParkedExportStore, io: std.Io, base_dir: []const u8, model_id: []const u8, id: Identity) !void {
         if (!std.fs.path.isAbsolute(base_dir)) return error.BadRequest;
         var segs = std.mem.tokenizeScalar(u8, base_dir, '/');
         while (segs.next()) |seg| if (std.mem.eql(u8, seg, "..")) return error.BadRequest;
@@ -227,7 +236,14 @@ pub const ParkedExportStore = struct {
                 if (std.posix.errno(fd) == .EXIST) continue;
                 return error.Unavailable;
             }
-            _ = std.c.unlink(path.ptr);
+            if (std.c.unlink(path.ptr) != 0) {
+                _ = std.c.close(fd);
+                return error.Unavailable;
+            }
+            self.model_id = self.allocator.dupe(u8, model_id) catch |err| {
+                _ = std.c.close(fd);
+                return err;
+            };
             self.fd = fd;
             self.identity = id;
             return;
@@ -253,22 +269,21 @@ pub const ParkedExportStore = struct {
         return if (self.entries.count() > 0) self.identity else null;
     }
 
-    pub fn load(self: *ParkedExportStore, io: std.Io, a: Allocator, session_key: []const u8, budget: ?Budget) !Snapshot {
+    pub fn load(self: *ParkedExportStore, io: std.Io, a: Allocator, session_key: []const u8, budget: Budget) !Snapshot {
         const opened = blk: {
             self.mu.lockUncancelable(io);
             defer self.mu.unlock(io);
             const fd = self.fd orelse return error.IdentityPending;
-            const base_id = self.identity orelse return error.IdentityPending;
             const entry = self.entries.get(digest(session_key)) orelse
                 return if (self.entries.count() == 0) error.IdentityPending else error.NotFound;
             const dup_fd = std.c.fcntl(fd, std.c.F.DUPFD_CLOEXEC, @as(c_int, 0));
             if (dup_fd < 0) return error.Unavailable;
-            break :blk .{ .fd = dup_fd, .entry = entry, .base_id = base_id };
+            break :blk .{ .fd = dup_fd, .entry = entry, .base_id = self.identity.? };
         };
         defer _ = std.c.close(opened.fd);
 
         const id_bytes = opened.entry.ids_len * @sizeOf(u32);
-        const lease = if (budget) |b| try b.reserve(id_bytes +| opened.entry.payload_len) else Lease{};
+        const lease = try budget.reserve(id_bytes +| opened.entry.payload_len);
         errdefer lease.release();
         const ids = try a.alloc(u32, opened.entry.ids_len);
         errdefer a.free(ids);
