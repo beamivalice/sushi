@@ -128,6 +128,14 @@ pub const ExpertStore = struct {
         return total;
     }
 
+    /// Largest single source span across every layer, expert, and component in the store.
+    pub fn maxSpanBytes(self: *const ExpertStore) u64 {
+        const spans = if (self.quantized) |*q| q.spans else self.spans;
+        var max_len: u64 = 0;
+        for (spans) |s| max_len = @max(max_len, s.len);
+        return max_len;
+    }
+
     pub fn fileCount(self: *const ExpertStore) usize {
         if (self.quantized) |*q| return q.files.len;
         return self.files.len;

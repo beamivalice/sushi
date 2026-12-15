@@ -387,7 +387,7 @@ pub const Prefetcher = struct {
         const pool = try io_mod.FillPool.create(host.allocator, .{
             .workers = @min(serving_opts.workers, FILL_WORKERS),
             .bounce_cap = serving_opts.bounce_cap,
-            .coalesce_max = COALESCE_MAX,
+            .coalesce_max = @max(COALESCE_MAX, serving_opts.coalesce_max),
         });
         errdefer pool.destroy();
         pf.* = .{ .host = host, .pool = pool, .thread = undefined, .credit = credit, .min_bytes = min_bytes };
@@ -596,7 +596,7 @@ pub const Prefetcher = struct {
             }
         }
         {
-            var plan = try io_mod.FillPlan.init(allocator, spans.items, COALESCE_MAX, self.pool.opts.workers, false);
+            var plan = try io_mod.FillPlan.init(allocator, spans.items, self.pool.opts.coalesce_max, self.pool.opts.workers, false);
             defer plan.deinit();
             txn.markIoStarted();
             try self.pool.run(self.host.fds, &plan);

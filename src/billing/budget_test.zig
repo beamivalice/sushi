@@ -1038,7 +1038,7 @@ test "solveMemoryBudgetForPack: streamed Hy4 fills slabs in place with zero fill
     bills_server_state.server_config.max_context_size = 500_000;
     settings_resolve.launch.prefill_chunk_min = null;
 
-    // 1. Legacy --ssd-budget-gb 41 plan: raw prefill_peak_bytes is > 3 GB, yet billed expert_fill_peak_bytes is 0,
+    // 1. Legacy --ssd-budget-gb 41 plan: raw prefill_peak_bytes is > 2 GB, yet billed expert_fill_peak_bytes is 0,
     //    loadStagingBytes equals workspace_bytes (union_meta_bytes only), and warmFloorChunkBytes matches resident.
     const plan_41 = try planFromPack(&pack, 41 * GiB, true);
     try testing.expect(!plan_41.cache.resident);
@@ -1664,7 +1664,7 @@ test "issue #483: streamed --loop memory-budget-gb bills loop weights and extra 
     try testing.expect(!pack_loop_preload.streamed.loop.active);
     try testing.expectEqual(ple_cache_bytes + loop_adapter_weights, admission.residentExtra(&pack_loop_preload.streamed));
 
-    // 1. At 24 GiB with 131k context, stock fits while depth-3 looped reasoning honestly returns `.too_small`
+    // 1. At 23 GiB with 131k context, stock fits while depth-3 looped reasoning honestly returns `.too_small`
     //    (previously the solver ignored loop weights & extra layers, promised `.fits`, and crashed at `open`/`seal`).
     const tight_budget: u64 = 23 * GiB;
     const tight_off = try solveMemoryBudgetForPack(&pack_off, tight_budget, false, 0, false);

@@ -1489,7 +1489,7 @@ test "DeepSeek static bill: --memory-budget-gb scales expert slots down for --ma
         .free = 99 * GiB,
     };
     const fit_t = streaming_budget.memoryBudgetThatFits(1100, &pack, true, 0, false, readings_99);
-    const want_fit_t: u32 = 992;
+    const want_fit_t: u32 = if (@import("sushi_exl3").kernels.int8MoeActive()) 991 else 992;
     try t.expectEqual(want_fit_t, fit_t);
     const ev_fit = (try streaming_budget.solveMemoryBudgetForPack(&pack, streaming_budget.memoryBudgetTenthsToBytes(fit_t), true, 0, false)).fits;
     try t.expect(streaming_budget.expertCacheRefusal(&ev_fit.config, ev_fit.resident, readings_99) == null);

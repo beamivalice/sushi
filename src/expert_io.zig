@@ -310,7 +310,7 @@ pub const FillPool = struct {
     job_hook: ?*const fn (*FillPool, usize) void = null,
 
     /// The coalesce window a plan for this pool's reads may use right now: `opts.coalesce_max`, clamped to the SSD
-    /// governor's expert cap while KV offload is active (unchanged, 64 MiB by default, when it is not).
+    /// governor's expert cap while KV offload is active (unchanged, 16 MiB by default, when it is not).
     pub fn effectiveCoalesceMax(self: *const FillPool) u64 {
         return ssd_io_governor.global().effectiveExpertCoalesceMax(self.opts.coalesce_max);
     }

@@ -414,10 +414,13 @@ pub const Engine = struct {
         const fds = try allocator.alloc(std.c.fd_t, engine.store.fileCount());
         for (fds, 0..) |*fd, i| fd.* = engine.store.fdAt(i);
         engine.fds = fds;
+        const min_bounce: usize = @intCast(io_mod.pageRoundUp(engine.store.maxSpanBytes() + io_mod.pageSize()));
+        const bounce_cap = @max(opts.bounce_size, min_bounce);
+        const coalesce_max = @max(COALESCE_MAX, @as(u64, bounce_cap));
         engine.io_pool = try io_mod.FillPool.create(allocator, .{
             .workers = opts.io_workers,
-            .bounce_cap = opts.bounce_size,
-            .coalesce_max = COALESCE_MAX,
+            .bounce_cap = bounce_cap,
+            .coalesce_max = coalesce_max,
         });
         const before_fallback = io_mod.fallback_imports.load(.monotonic);
         const layers = try allocator.alloc(LayerState, geometry.layers);
