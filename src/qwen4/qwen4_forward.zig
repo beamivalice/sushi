@@ -1885,11 +1885,12 @@ pub fn runQsaLookaheadProbe(
         const rope_freqs: mlx.mlx_array = if (use_yarn) self.yarn.freqs.? else .{ .ctx = null };
         const rope_mscale: f32 = if (use_yarn) cfg.yarn_attention_factor else 1.0;
         const angles = try self.qkAngleRowsFor(rope_family, rope_dims, rope_base, rope_freqs, eff_off, la_rows, rope_mscale);
+        defer angles.deinit();
         const fused_q = (try qwen4_qsa_select.fusedIdxQNormRope(
             self.s,
             la_qk,
             fa.idx_q_norm,
-            angles,
+            angles.arr,
             self.scalars.rms_eps_arr,
             n_idx,
             la_rows,

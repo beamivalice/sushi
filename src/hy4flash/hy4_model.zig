@@ -1635,6 +1635,10 @@ pub const Model = struct {
                             into_dst = .{ .c_dst = r.buf(0), .k_dst = r.buf(1), .start_row = @intCast(r.used), .ring_len = 0 };
                         } else if (t == 1) {
                             const w_len: c_int = @intCast(c.window);
+                            if ((st.c == null or st.k_pe == null) and api.isStream(self.s) and api.engine.arenaActive()) {
+                                api.engine.setRefusal("hy4_model: lazy ring buffer allocation refused during an active arena execution");
+                                return error.FixedBlocksHeld;
+                            }
                             if (st.c == null) st.c = (try mlx_pages.ringBuffer(&.{ w_len, L.geometry.latent }, .bfloat16, self.s)).array;
                             if (st.k_pe == null) st.k_pe = (try mlx_pages.ringBuffer(&.{ w_len, L.geometry.rope }, .bfloat16, self.s)).array;
                             into_dst = .{ .c_dst = st.c.?, .k_dst = st.k_pe.?, .start_row = p0, .ring_len = w_len };
@@ -1654,6 +1658,10 @@ pub const Model = struct {
                             into_dst = .{ .c_dst = r.buf(0), .s_dst = r.buf(1), .b_dst = r.buf(2), .k_dst = r.buf(3), .start_row = @intCast(r.used), .ring_len = 0 };
                         } else if (t == 1) {
                             const w_len: c_int = @intCast(c.window);
+                            if ((st.c == null or st.c_scales == null or st.c_biases == null or st.k_pe == null) and api.isStream(self.s) and api.engine.arenaActive()) {
+                                api.engine.setRefusal("hy4_model: lazy quantized ring buffer allocation refused during an active arena execution");
+                                return error.FixedBlocksHeld;
+                            }
                             if (st.c == null) st.c = (try mlx_pages.ringBuffer(&.{ w_len, words }, .uint32, self.s)).array;
                             if (st.c_scales == null) st.c_scales = (try mlx_pages.ringBuffer(&.{ w_len, groups }, .bfloat16, self.s)).array;
                             if (st.c_biases == null) st.c_biases = (try mlx_pages.ringBuffer(&.{ w_len, groups }, .bfloat16, self.s)).array;
@@ -1861,6 +1869,10 @@ pub const Model = struct {
                 const k = @min(t, w_len);
                 const s0 = t - k;
                 const d0 = @mod(p0 + s0, w_len);
+                if ((st.c == null or st.c_scales == null or st.c_biases == null or st.k_pe == null) and api.isStream(self.s) and api.engine.arenaActive()) {
+                    api.engine.setRefusal("hy4_model: lazy copyRing buffer allocation refused during an active arena execution");
+                    return error.FixedBlocksHeld;
+                }
                 if (st.c == null) st.c = (try mlx_pages.ringBuffer(&.{ w_len, api.getShape(fresh.c.?)[1] }, .uint32, self.s)).array;
                 if (st.c_scales == null) st.c_scales = (try mlx_pages.ringBuffer(&.{ w_len, api.getShape(fresh.c_scales.?)[1] }, .bfloat16, self.s)).array;
                 if (st.c_biases == null) st.c_biases = (try mlx_pages.ringBuffer(&.{ w_len, api.getShape(fresh.c_biases.?)[1] }, .bfloat16, self.s)).array;

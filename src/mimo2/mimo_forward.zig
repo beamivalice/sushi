@@ -928,7 +928,8 @@ pub fn mimoDecodePrep(
     const kvc = ctx.cache.config;
     if (kvc.scheme != .affine or (kvc.bits != 8 and kvc.bits != 6) or kvc.group_size != 64) return null;
     const angles = try self.qkAngleRowsFor(if (is_global) 0 else 1, rope_dims, rope_base, .{ .ctx = null }, offset, rows, 1.0);
-    var prep = (try mimoDecodeQkvPrep(self.s, proj[0], proj[1], proj[2], angles, h_count, kv_h, rope_dims, rows, kvc.bits)) orelse return null;
+    defer angles.deinit();
+    var prep = (try mimoDecodeQkvPrep(self.s, proj[0], proj[1], proj[2], angles.arr, h_count, kv_h, rope_dims, rows, kvc.bits)) orelse return null;
     errdefer _ = mlx.mlx_array_free(prep.q);
     defer {
         prep.k.deinit();

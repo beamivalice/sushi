@@ -448,7 +448,20 @@ pub fn writeRing(s: api.Stream, window: usize, st: *LayerState, fresh: *const La
     const k = @min(t, w);
     inline for (.{ "c", "c_scales", "c_biases", "k_pe" }) |f| if (@field(fresh, f)) |new| {
         const cols = api.getShape(new)[1];
-        if (@field(st, f) == null) @field(st, f) = (try mlx_pages.ringBuffer(&.{ w, cols }, api.dtype(new), s)).array;
+        if (@field(st, f) == null) {
+            if (api.isStream(s) and api.engine.arenaActive()) {
+                api.engine.setRefusal("hy4_kv.writeRing: lazy ring buffer allocation refused during an active arena execution");
+                return error.FixedBlocksHeld;
+            }
+            @field(st, f) = (try mlx_pages.ringBuffer(&.{ w, cols }, api.dtype(new), s)).array;
+        }
+        if (api.isStream(s) and api.engine.arenaActive()) {
+            const cur = @field(st, f).?;
+            if (!api.engine.isOurs(cur) or !(try api.engine.sole(cur))) {
+                api.engine.setRefusal("hy4_kv.writeRing: ring buffer held by another live view during an active arena execution");
+                return error.FixedBlocksHeld;
+            }
+        }
         var i = t - k;
         while (i < t) {
             const slot = @mod(p0 + i, w);
@@ -477,6 +490,10 @@ pub fn writeRingLatent(s: api.Stream, window: usize, kv: kv_quant.KVQuantConfig,
     const rope = api.getShape(k_pe)[1];
     const words = kv_quant.packedWords(width, kv.bits);
     const groups = @divExact(width, @as(c_int, @intCast(kv.group_size)));
+    if ((st.c == null or st.c_scales == null or st.c_biases == null or st.k_pe == null) and api.isStream(s) and api.engine.arenaActive()) {
+        api.engine.setRefusal("hy4_kv.writeRingLatent: lazy ring buffer allocation refused during an active arena execution");
+        return error.FixedBlocksHeld;
+    }
     if (st.c == null) st.c = (try mlx_pages.ringBuffer(&.{ w, words }, .uint32, s)).array;
     if (st.c_scales == null) st.c_scales = (try mlx_pages.ringBuffer(&.{ w, groups }, .bfloat16, s)).array;
     if (st.c_biases == null) st.c_biases = (try mlx_pages.ringBuffer(&.{ w, groups }, .bfloat16, s)).array;

@@ -694,11 +694,12 @@ fn gatedFullAttnImpl(
     blk: {
         const eff_off: c_int = offset + ctx.arch_ctx.qwen4.mropeScalarShift();
         const angles = qkAngleFor(self, rope_family, rope_dims, rope_base, rope_freqs, eff_off, 1.0) catch break :blk;
+        defer angles.deinit();
         const ms: ?mlx.mlx_array = if (use_yarn)
             try constTableAs(self.yarn.mscale.?, mlx.mlx_array_dtype(queries.?), &self.yarn.mscale_cast, self.s)
         else
             null;
-        const pair = (try fusedQkNormRope(self.s, queries.?, k_r.?, fa.q_norm, fa.k_norm, angles, ms, self.scalars.rms_eps_arr, h_count, kv_h, rope_dims)) orelse break :blk;
+        const pair = (try fusedQkNormRope(self.s, queries.?, k_r.?, fa.q_norm, fa.k_norm, angles.arr, ms, self.scalars.rms_eps_arr, h_count, kv_h, rope_dims)) orelse break :blk;
         _ = mlx.mlx_array_free(q_rope);
         _ = mlx.mlx_array_free(k_rope.?);
         q_rope = pair[0];
@@ -716,7 +717,8 @@ fn gatedFullAttnImpl(
         // rotated slice, so folding it into the angle rows scales exactly the
         // rotation and nothing else (the pass-through dims never appear).
         const angles = try self.qkAngleRowsFor(rope_family, rope_dims, rope_base, rope_freqs, eff_off, seq_len, rope_mscale);
-        const pair = (try fusedQkNormRope256(self.s, q_gate_r orelse queries.?, k_r.?, fa.q_norm, fa.k_norm, angles, self.scalars.rms_eps_arr, h_count, kv_h, seq_len, rope_dims)) orelse break :blk;
+        defer angles.deinit();
+        const pair = (try fusedQkNormRope256(self.s, q_gate_r orelse queries.?, k_r.?, fa.q_norm, fa.k_norm, angles.arr, self.scalars.rms_eps_arr, h_count, kv_h, seq_len, rope_dims)) orelse break :blk;
         _ = mlx.mlx_array_free(q_rope);
         _ = mlx.mlx_array_free(k_rope.?);
         q_rope = pair[0];
@@ -1489,7 +1491,8 @@ pub fn qwen4AttnProjectedBatch(
         var k_rope = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(k_rope);
         const angles = try self.qkAngleRowsFor(rope_family, rope_dims, rope_base, rope_freqs, eff_off, seq_len, rope_mscale);
-        if (try fusedQkNormRope256(self.s, q_gate_rs[i] orelse queries, k_r, fa.q_norm, fa.k_norm, angles, self.scalars.rms_eps_arr, h_count, kv_h, seq_len, rope_dims)) |pair| {
+        defer angles.deinit();
+        if (try fusedQkNormRope256(self.s, q_gate_rs[i] orelse queries, k_r, fa.q_norm, fa.k_norm, angles.arr, self.scalars.rms_eps_arr, h_count, kv_h, seq_len, rope_dims)) |pair| {
             q_ropes[i] = pair[0];
             _ = mlx.mlx_array_free(k_rope);
             k_rope = pair[1];
@@ -2592,7 +2595,8 @@ fn qwen4AttnProjectedBatchOffloadSparse(
         var k_rope = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(k_rope);
         const angles = try self.qkAngleRowsFor(rope_family, rope_dims, rope_base, rope_freqs, eff_off, seq_len, rope_mscale);
-        if (try fusedQkNormRope256(self.s, q_gate_rs[i] orelse queries, k_r, fa.q_norm, fa.k_norm, angles, self.scalars.rms_eps_arr, h_count, kv_h, seq_len, rope_dims)) |pair| {
+        defer angles.deinit();
+        if (try fusedQkNormRope256(self.s, q_gate_rs[i] orelse queries, k_r, fa.q_norm, fa.k_norm, angles.arr, self.scalars.rms_eps_arr, h_count, kv_h, seq_len, rope_dims)) |pair| {
             q_ropes[i] = pair[0];
             _ = mlx.mlx_array_free(k_rope);
             k_rope = pair[1];

@@ -79,7 +79,10 @@ pub fn writeFixedAt(slot: *?Arr, src: Arr, row0: usize, shape: []const c_int, s:
     };
     api.free(slot.*.?);
     slot.* = next.array;
-    try next.landed(s);
+    next.landed(s) catch |e| {
+        if (api.isStream(s) and api.engine.arenaActive()) api.engine.dropPending(next.array);
+        return e;
+    };
 }
 
 /// Writes `src` into `slot.*` starting at index 0 along every axis.
@@ -175,6 +178,10 @@ pub const SlidingState = struct {
     /// Pre-allocates ring buffers via `mlx_pages.ringBuffer` so forwards allocate zero state.
     pub fn reserve(self: *SlidingState, s: api.Stream) !void {
         if (self.kv_cfg.isQuant() and self.head_dim % 64 != 0) return error.Step5KvWidthUnsupported;
+        if (api.isStream(s) and api.engine.arenaActive()) {
+            api.engine.setRefusal("step5_store.SlidingState.reserve: ring allocation refused during an active arena execution");
+            return error.FixedBlocksHeld;
+        }
         const owned = if (api.isStream(s)) api.engine.widePhase() else null;
         defer if (owned) |w| w.end();
         const cols = self.hkv * self.head_dim;
@@ -213,6 +220,12 @@ pub const SlidingState = struct {
     }
 
     fn writeSpan2d(dst: *Arr, src: Arr, start_slot: usize, count: usize, cols: usize, s: api.Stream) !void {
+        if (api.isStream(s) and api.engine.arenaActive()) {
+            if (dst.ctx == null or !api.engine.isOurs(dst.*) or !(try api.engine.sole(dst.*))) {
+                api.engine.setRefusal("step5_store.SlidingState.writeSpan2d: ring buffer held by another live view during an active arena execution");
+                return error.FixedBlocksHeld;
+            }
+        }
         const w = @as(usize, @intCast(api.getShape(dst.*)[0]));
         const first = @min(count, w - start_slot);
         {
@@ -840,6 +853,10 @@ pub const DsaState = struct {
         if (!self.kv_cfg.isQuant()) {
             const st = &self.kv_bf16.?;
             if (st.used + t > st.cap) {
+                if (api.isStream(s) and api.engine.arenaActive()) {
+                    api.engine.setRefusal("step5_store.DsaState.appendKv: kv_bf16 growth refused during an active arena execution");
+                    return error.FixedBlocksHeld;
+                }
                 const owned = if (api.isStream(s)) api.engine.widePhase() else null;
                 defer if (owned) |w| w.end();
                 try st.reserveAppend(t, s);
@@ -849,6 +866,10 @@ pub const DsaState = struct {
             var ks = &self.k_qstore.?;
             var vs = &self.v_qstore.?;
             if (ks.used + t > ks.cap or vs.used + t > vs.cap) {
+                if (api.isStream(s) and api.engine.arenaActive()) {
+                    api.engine.setRefusal("step5_store.DsaState.appendKv: quantized kv store growth refused during an active arena execution");
+                    return error.FixedBlocksHeld;
+                }
                 const owned = if (api.isStream(s)) api.engine.widePhase() else null;
                 defer if (owned) |w| w.end();
                 try ks.reserveAppend(t, s);
@@ -930,6 +951,10 @@ pub const DsaState = struct {
                 else
                     try compressRegionsHost(&o_full, kf, zf, n_full, self.region_size, self.proxy_dim);
                 if (self.summary.used + n_full > self.summary.cap) {
+                    if (api.isStream(s) and api.engine.arenaActive()) {
+                        api.engine.setRefusal("step5_store.DsaState.appendIndex: summary growth refused during an active arena execution");
+                        return error.FixedBlocksHeld;
+                    }
                     const owned = if (api.isStream(s)) api.engine.widePhase() else null;
                     defer if (owned) |w| w.end();
                     try self.summary.reserveAppend(n_full, s);

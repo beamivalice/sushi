@@ -793,12 +793,24 @@ pub fn settle(t: *Tensor) Error!void {
     // An update from or into an execution's store that ended with it alive reads/writes another execution's bytes.
     if (p.update.store.escaped) return core.refusing("a slice update owed from an arena store its execution left alive", error.PlanEscape);
     if (t.store.escaped) return core.refusing("a slice update into an arena store its execution left alive", error.PlanEscape);
-    // Off while the ops below read `t`; a write that fails leaves the update owed, for the next read to make.
+    // Off while the ops below read `t`; a write that fails leaves the update owed outside an arena,
+    // but never leaves a persistent store holding a pending arena update past a failed settle.
     t.pending = null;
-    errdefer t.pending = p;
+    errdefer {
+        if (core.arenaActive() and t.store.origin != .arena) {
+            core.freePending(p);
+        } else {
+            t.pending = p;
+        }
+    }
     // Through a broadcast axis one write would land on every element that axis reads.
     const in_place = !t.repeats() and try core.sole(t.store);
-    if (!in_place) core.adopt(t, try contiguousCopy(t));
+    if (!in_place) {
+        if (core.arenaActive() and t.store.origin != .arena) {
+            return core.refusing("in-place write onto a non-sole or repeated persistent store during an active arena execution", error.PlanEscape);
+        }
+        core.adopt(t, try contiguousCopy(t));
+    }
     var ones: [max_dims]c_int = @splat(1);
     const window = try slice(t, p.start[0..t.ndim], p.stop[0..t.ndim], ones[0..t.ndim]);
     defer core.release(window);
