@@ -339,7 +339,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   // Writes that skip an unchanged value, so a poll that finds nothing new touches no node.
   const setText = (n, t) => { if (n.textContent !== t) n.textContent = t; };
   const setHidden = (n, hide) => { if (n.hidden !== hide) n.hidden = hide; };
-  const fill = (n, sig, build) => { if (n.dataset.sig !== sig) { n.dataset.sig = sig; n.replaceChildren(...build()); } };
+  const fill = (n, sig, build) => { if (n.dataset.sig !== sig) { n.dataset.sig = sig; n.replaceChildren(...build().filter((x) => x != null && x !== false)); } };
   const modeNow = () => document.body.dataset.mode;
   const GiB = 1024 ** 3;
   const kvRows = (rows, mono) => rows.flatMap(([k, v]) => [h("span", { text: k }), h("span", { class: mono?.includes(k) ? "mono" : "", text: v })]);
@@ -532,7 +532,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     out.baked_available = !!(r?.baked_available || s?.baked_available || p?.baked_available);
     return out;
   };
-  const loopVisible = (m) => { const l = loopMeta(m); return !!(l && l.supported); };
+  const loopVisible = (m) => { const l = loopMeta(m); return !!(l && l.supported && (l.baked_available || l.active || l.download_repo)); };
   const loopControlsVisible = (m) => { const l = loopMeta(m); return !!(l && l.supported && (l.baked_available || l.active)); };
   const loopDlActive = (l) => !!l && (l.download_state === "downloading" || l.download_state === "verifying");
   function pruneModelProps(rows) {
