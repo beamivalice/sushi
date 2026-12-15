@@ -521,8 +521,14 @@ pub fn warmWide(self: *Trunk, m: *dsv41_model.Model, stq: ?*dsv41_stream.StqStre
     const eff_width = try tp.minUsize(raw_eff_width);
     if (!on_ledger) dsv41_borrow.enterWarmMlx(eff_width, eff_width, &m.cfg, m.onEngine());
     if (stq) |st| try st.warmSplit(m, eff_width, true);
-    const plans = try widePlans(m.gpa, eff_width, m.layers[0].top_k, m.cfg.ratios[0..m.cfg.layers]);
-    defer m.gpa.free(plans);
+    const base_plans = try widePlans(m.gpa, eff_width, m.layers[0].top_k, m.cfg.ratios[0..m.cfg.layers]);
+    defer m.gpa.free(base_plans);
+    var plan_list: std.ArrayList([2]usize) = .empty;
+    defer plan_list.deinit(m.gpa);
+    try plan_list.appendSlice(m.gpa, base_plans);
+    const moe_cut = sushi_exl3.policy.moeI8CutoverWarmRowsFor(eff_width, m.cfg.experts, @intCast(m.cfg.top_k), sushi_exl3.device.current().class);
+    for (moe_cut) |cw| if (cw > 0) try plan_list.append(m.gpa, .{ cw, 0 });
+    const plans = plan_list.items;
     const plan_api = @import("../tensor/plan/plan_api.zig");
     if (plan_api.dryWarmEligibleNow(m.onEngine(), m.plans != null, tp.on())) {
         const p = m.plans.?;

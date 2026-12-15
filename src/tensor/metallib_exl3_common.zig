@@ -365,7 +365,7 @@ pub fn buildCodecHeader(a: std.mem.Allocator, opts: CodecHeaderOpts) ![]u8 {
             \\    const uint c = cw.y & as_type<uint>(FC_I{d});
             \\    const uint p = c * as_type<uint>(FC_I{d});
             \\    const half4 h = as_type<half4>(uint2(p & as_type<uint>(FC_I{d}), rotate(p, as_type<uint>(FC_I{d})) & as_type<uint>(FC_I{d})));
-            \\    return half2(h.x + h.y, h.z + h.w);
+            \\    return h.xz + h.yw;
             \\  }}
             \\  cw &= uint2(as_type<uint>(FC_I{d}));
             \\  if (FC_I{d} == 2) {{
@@ -451,7 +451,7 @@ pub fn buildCodecHeader(a: std.mem.Allocator, opts: CodecHeaderOpts) ![]u8 {
             \\    const uint c = cw.y & as_type<uint>(FC_I{d});
             \\    const uint p = c * r.mult;
             \\    const half4 h = as_type<half4>(uint2(p & r.mask0, rotate(p, r.rot) & r.mask1));
-            \\    return half2(h.x + h.y, h.z + h.w);
+            \\    return h.xz + h.yw;
             \\  }}
             \\  cw &= uint2(as_type<uint>(FC_I{d}));
             \\  if (FC_I{d} == 2) {{

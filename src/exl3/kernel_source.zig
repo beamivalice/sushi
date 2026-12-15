@@ -350,7 +350,7 @@ fn pair1Helpers(comptime win: exl3.Window, comptime fold: u32) [:0]const u8 {
             "  static_assert(r.mult != 0u, \"PAIR1 has no pair row at this rate\");\n" ++ windowMask(win) ++
             "  const uint p = cw.y * r.mult;\n" ++
             "  const half4 h = as_type<half4>(uint2(p & r.mask0, rotate(p, r.rot) & r.mask1));\n" ++
-            "  return half2(h.x + h.y, h.z + h.w);\n}\n" ++
+            "  return h.xz + h.yw;\n}\n" ++
             rowedHelpers(fold, PAIR1_SCALE, "template<uint N> static inline float exl3_slot_n(thread const ushort *cw, uint slot) {\n" ++
                 "  const float2 w = exl3_decode2_n<N>(uint2(0u, uint(cw[slot | 1u])));\n" ++
                 "  return (slot & 1u) != 0u ? w.y : w.x;\n}\n");

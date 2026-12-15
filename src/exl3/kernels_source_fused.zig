@@ -260,7 +260,7 @@ pub const DOWN_FUSED_SOURCE: [:0]const u8 =
     \\      const float in1 = float(pp[u * SGS * TILE + row1]);
     \\      const float in2 = float(pp[u * SGS * TILE + row2]);
     \\      const float in3 = float(pp[u * SGS * TILE + row3]);
-    \\      const float ins[8] = {in0, in1, in2, in3, in0, in1, in2, in3};
+    \\      const float4 ins = float4(in0, in1, in2, in3);
     \\      #pragma clang loop unroll(full)
     \\      for (uint o = 0u; o < OTPT_CAP; o++) {
     \\        if (o >= uint(OTPT)) break;
@@ -269,8 +269,10 @@ pub const DOWN_FUSED_SOURCE: [:0]const u8 =
     \\          const uint2 cw = uint2(exl3_lane_word(merged[u][o], sh[p * 2u]), exl3_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(0xffffu);
     \\          const float2 w = exl3_decode2(cw);
     \\          const uint ai = p & 2u;
-    \\          acc[o][ai] = fma(ins[p * 2u], w.x, acc[o][ai]);
-    \\          acc[o][ai + 1u] = fma(ins[p * 2u + 1u], w.y, acc[o][ai + 1u]);
+    \\          const float2 x = (p & 1u) == 0u ? ins.xy : ins.zw;
+    \\          const float2 sum = fma(x, w, float2(acc[o][ai], acc[o][ai + 1u]));
+    \\          acc[o][ai] = sum.x;
+    \\          acc[o][ai + 1u] = sum.y;
     \\        }
     \\      }
     \\    }
@@ -439,7 +441,7 @@ pub const PAIR_GEMV_SOURCE: [:0]const u8 =
     \\        const float in1 = float(pp[u * SGS * TILE + row1]);
     \\        const float in2 = float(pp[u * SGS * TILE + row2]);
     \\        const float in3 = float(pp[u * SGS * TILE + row3]);
-    \\        const float ins[8] = {in0, in1, in2, in3, in0, in1, in2, in3};
+    \\        const float4 ins = float4(in0, in1, in2, in3);
     \\        #pragma clang loop unroll(full)
     \\        for (uint o = 0u; o < OTPT_CAP; o++) {
     \\          if (o >= uint(OTPT)) break;
@@ -448,8 +450,10 @@ pub const PAIR_GEMV_SOURCE: [:0]const u8 =
     \\            const uint2 cw = uint2(exl3_lane_word(merged[u][o], sh[p * 2u]), exl3_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(0xffffu);
     \\            const float2 w = exl3_decode2(cw);
     \\            const uint ai = p & 2u;
-    \\            acc[o][ai] = fma(ins[p * 2u], w.x, acc[o][ai]);
-    \\            acc[o][ai + 1u] = fma(ins[p * 2u + 1u], w.y, acc[o][ai + 1u]);
+    \\            const float2 x = (p & 1u) == 0u ? ins.xy : ins.zw;
+    \\            const float2 sum = fma(x, w, float2(acc[o][ai], acc[o][ai + 1u]));
+    \\            acc[o][ai] = sum.x;
+    \\            acc[o][ai + 1u] = sum.y;
     \\          }
     \\        }
     \\      }
@@ -657,7 +661,7 @@ fn groupFunnelStep(comptime size: u32, comptime mc: []const u8, comptime member_
         \\#pragma clang loop unroll(full)
         \\for (uint u = 0u; u < 2u; u++) {
         \\
-    ++ "  half ins[" ++ mc ++ "][4];\n  #pragma clang loop unroll(full)\n  for (uint j = 0u; j < " ++ mc ++ "; j++) {\n    const auto q = " ++ member_ptr ++ " + u * SGS * TILE;\n" ++
+    ++ "  half4 ins[" ++ mc ++ "];\n  #pragma clang loop unroll(full)\n  for (uint j = 0u; j < " ++ mc ++ "; j++) {\n    const auto q = " ++ member_ptr ++ " + u * SGS * TILE;\n" ++
         \\    ins[j][0] = q[prow];
         \\    ins[j][1] = q[prow + 1u];
         \\    ins[j][2] = q[prow + 8u];
@@ -673,8 +677,10 @@ fn groupFunnelStep(comptime size: u32, comptime mc: []const u8, comptime member_
         \\      const uint ai = p & 2u;
         \\
     ++ "      #pragma clang loop unroll(full)\n      for (uint j = 0u; j < " ++ mc ++ "; j++) {\n" ++
-        \\        acc[j][o][ai] = fma(float(ins[j][(p * 2u) & 3u]), w.x, acc[j][o][ai]);
-        \\        acc[j][o][ai + 1u] = fma(float(ins[j][(p * 2u + 1u) & 3u]), w.y, acc[j][o][ai + 1u]);
+        \\        const float2 x = float2((p & 1u) == 0u ? ins[j].xy : ins[j].zw);
+        \\        const float2 sum = fma(x, w, float2(acc[j][o][ai], acc[j][o][ai + 1u]));
+        \\        acc[j][o][ai] = sum.x;
+        \\        acc[j][o][ai + 1u] = sum.y;
         \\      }
         \\    }
         \\  }
