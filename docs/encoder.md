@@ -137,6 +137,7 @@ calibration.
   through the expert's rounded gate/up, so every gate/up bank of a layer rounds before its down banks. The staged
   layer's attention half uses the pack's trunk, so X carries that trunk's rounding.
 - The target costs about 0.85 s of host time per 2560-wide gate/up expert (one core), spread over the prep threads.
+- The layer reserves space for each gate/up decode thread handle before spawning so teardown can join every thread before freeing the banks.
 - While the main thread waits on a gate/up bank's host work, it computes the down banks' Hessians and target terms
   ahead (`EarlyDown`), each as soon as its expert's gate/up is decoded. They are held until their bank runs, which
   takes 4.2 GB for 512 experts at 2560 x 640.
