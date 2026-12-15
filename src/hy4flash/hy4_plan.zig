@@ -619,8 +619,9 @@ pub fn coveringProbes(
         if (reach >= 2) try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 2, .n = reach - 2, .readout = .last, .keep_hidden = false });
     }
 
-    // 4. Wide prefill widths covering unaligned tails, pooled/dense span switches, DECODED_MIN_ROWS, beside, and chunk.
+    // 4. Wide prefill widths covering unaligned tails, pooled/dense span switches, DECODED_MIN_ROWS, Class.d MoE INT8 cutover, beside, and chunk.
     const decoded_min: usize = @intCast(@import("sushi_exl3").trunk_gemm.DECODED_MIN_ROWS);
+    const moe_cut = exl3.policy.moeI8CutoverWarmRowsFor(wide_chunk, c.experts, @intCast(c.top_k), exl3.device.current().class);
     const wide_cands = [_]usize{
         narrow_cap + 1,
         64,
@@ -633,6 +634,8 @@ pub fn coveringProbes(
         512,
         decoded_min,
         decoded_min + 1,
+        moe_cut[0],
+        moe_cut[1],
         beside,
         wide_chunk -| 1,
         wide_chunk,

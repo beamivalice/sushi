@@ -1576,7 +1576,18 @@ pub fn makeWarmPipelines(xfm: *Trunk, chunk: usize, beside: usize) !bool {
     var cliffs_buf: [9]usize = undefined;
     const cliffs = wideProbeWidthsFor(xfm, wide_chunk, p.reach, &cliffs_buf);
     var wide_buf: [18]usize = undefined;
-    const wide_widths = coveringWarmWideWidths(narrow_cap, wide_chunk, beside_use, cliffs, &wide_buf);
+    const base_widths = coveringWarmWideWidths(narrow_cap, wide_chunk, beside_use, cliffs, &wide_buf);
+    var wide_all: [20]usize = undefined;
+    var wide_len: usize = base_widths.len;
+    @memcpy(wide_all[0..wide_len], base_widths);
+    const moe_cut = exl3.policy.moeI8CutoverWarmRowsFor(wide_chunk, cfg.num_experts, @intCast(cfg.num_experts_per_tok), exl3.device.current().class);
+    for (moe_cut) |rw| {
+        if (rw <= narrow_cap or rw > wide_chunk) continue;
+        if (std.mem.indexOfScalar(usize, wide_all[0..wide_len], rw) != null) continue;
+        wide_all[wide_len] = rw;
+        wide_len += 1;
+    }
+    const wide_widths = wide_all[0..wide_len];
     for (wide_widths) |rw| {
         const is_chunk_or_beside = rw == wide_chunk or (beside_use > 0 and rw == beside_use);
         try session.runProbe(.{

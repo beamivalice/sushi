@@ -8139,3 +8139,16 @@ test "exl3 PAIR1 NAX 3-tier parity: BM=16 BN=128, BM=32 BN=64, 8-SG 64x64, and B
         }
     }
 }
+
+test "exl3 PAIR1 prepared GEMV keeps adjacent half sums and paired float FMAs" {
+    const header = comptime kernel_src.codebookHelpers(.pair1, .w16);
+    try std.testing.expect(std.mem.indexOf(u8, header, "return h.xz + h.yw;") != null);
+    for ([_][]const u8{
+        src_fused.PAIR_GEMV_PREPARED_SOURCE,
+        src_fused.DOWN_PREPARED_SOURCE,
+        try src_fused.pairPreparedGroupedText(2),
+        try src_fused.downPreparedGroupedText(2),
+    }) |source| {
+        try std.testing.expect(std.mem.indexOf(u8, source, "const float2 sum = fma(x, w, float2(") != null);
+    }
+}

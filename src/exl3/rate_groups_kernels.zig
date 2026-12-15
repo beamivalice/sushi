@@ -1980,8 +1980,8 @@ pub const MOE_GEMM_I8_BN64_SOURCE: [:0]const u8 =
     \\const uint last_row = uint(x_shape[0]) - 1u;
     \\const uint dec_pair = sg >> 1u;
     \\const uint dec_k = sg & 1u;
-    \\// Each producer owns slots 2*sg and 2*sg+1. Keep both uint2 fragments in NAX order.
-    \\threadgroup uint4 bT_tg[2][4][4][32];
+    \\// Two 8 KiB K blocks. Each word plane maps the 32 lanes to consecutive banks.
+    \\threadgroup uint bT_tg[2][4][4][4][32];
     \\constexpr auto desc_mul = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
     \\constexpr auto desc_acc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     \\matmul2d<desc_mul, execution_simdgroup> op_mul;
@@ -2042,12 +2042,23 @@ pub const MOE_GEMM_I8_BN64_SOURCE: [:0]const u8 =
     \\    const uint2 t0 = nax_wfrag_i8_k<N>(wp, lane, inv_sw_h);
     \\    const uint2 t1 = nax_wfrag_i8_k<N>(wp + PACKED_W, lane, inv_sw_h);
     \\    wp += 4u * PACKED_W;
-    \\    bT_tg[0][sub][sg][lane] = uint4(t0, t1);
+    \\    bT_tg[0][sub][sg][0][lane] = t0.x; bT_tg[0][sub][sg][1][lane] = t0.y;
+    \\    bT_tg[0][sub][sg][2][lane] = t1.x; bT_tg[0][sub][sg][3][lane] = t1.y;
     \\  }
     \\  threadgroup_barrier(mem_flags::mem_threadgroup);
     \\  for (uint kb = 0u; kb < KB; kb++) {
     \\    const uint buf = kb & 1u;
     \\    const uint nxt = buf ^ 1u;
+    \\    if (kb + 1u < KB) {
+    \\      #pragma clang loop unroll(full)
+    \\      for (uint sub = 0u; sub < 4u; sub++) {
+    \\        const uint2 t0 = nax_wfrag_i8_k<N>(wp, lane, inv_sw_h);
+    \\        const uint2 t1 = nax_wfrag_i8_k<N>(wp + PACKED_W, lane, inv_sw_h);
+    \\        wp += 4u * PACKED_W;
+    \\        bT_tg[nxt][sub][sg][0][lane] = t0.x; bT_tg[nxt][sub][sg][1][lane] = t0.y;
+    \\        bT_tg[nxt][sub][sg][2][lane] = t1.x; bT_tg[nxt][sub][sg][3][lane] = t1.y;
+    \\      }
+    \\    }
     \\    if (active) {
     \\      auto left = op_mul.get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
     \\      auto right = op_mul.get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
@@ -2062,16 +2073,16 @@ pub const MOE_GEMM_I8_BN64_SOURCE: [:0]const u8 =
     \\        ap[1] = *(const device uint *)(x1 + k_off);
     \\        ap[2] = *(const device uint *)(x0 + k_off + 16u);
     \\        ap[3] = *(const device uint *)(x1 + k_off + 16u);
-    \\        const uint4 w0 = bT_tg[buf][sub][0][lane];
-    \\        bp[0] = w0.x; bp[1] = w0.y; bp[2] = w0.z; bp[3] = w0.w;
-    \\        const uint4 w1 = bT_tg[buf][sub][1][lane];
-    \\        bp[4] = w1.x; bp[5] = w1.y; bp[6] = w1.z; bp[7] = w1.w;
+    \\        bp[0] = bT_tg[buf][sub][0][0][lane]; bp[1] = bT_tg[buf][sub][0][1][lane];
+    \\        bp[2] = bT_tg[buf][sub][0][2][lane]; bp[3] = bT_tg[buf][sub][0][3][lane];
+    \\        bp[4] = bT_tg[buf][sub][1][0][lane]; bp[5] = bT_tg[buf][sub][1][1][lane];
+    \\        bp[6] = bT_tg[buf][sub][1][2][lane]; bp[7] = bT_tg[buf][sub][1][3][lane];
     \\        if (sub == 0u) op_mul.run(left, right, cT0);
     \\        else op_acc.run(left, right, cT0);
-    \\        const uint4 w2 = bT_tg[buf][sub][2][lane];
-    \\        bp[0] = w2.x; bp[1] = w2.y; bp[2] = w2.z; bp[3] = w2.w;
-    \\        const uint4 w3 = bT_tg[buf][sub][3][lane];
-    \\        bp[4] = w3.x; bp[5] = w3.y; bp[6] = w3.z; bp[7] = w3.w;
+    \\        bp[0] = bT_tg[buf][sub][2][0][lane]; bp[1] = bT_tg[buf][sub][2][1][lane];
+    \\        bp[2] = bT_tg[buf][sub][2][2][lane]; bp[3] = bT_tg[buf][sub][2][3][lane];
+    \\        bp[4] = bT_tg[buf][sub][3][0][lane]; bp[5] = bT_tg[buf][sub][3][1][lane];
+    \\        bp[6] = bT_tg[buf][sub][3][2][lane]; bp[7] = bT_tg[buf][sub][3][3][lane];
     \\        if (sub == 0u) op_mul.run(left, right, cT1);
     \\        else op_acc.run(left, right, cT1);
     \\      }
@@ -2144,16 +2155,7 @@ pub const MOE_GEMM_I8_BN64_SOURCE: [:0]const u8 =
     \\        acc31 = fma(float(cT1[12u + 3u]), s1, acc31);
     \\      }
     \\    }
-    \\    if (kb + 1u < KB) {
-    \\      #pragma clang loop unroll(full)
-    \\      for (uint sub = 0u; sub < 4u; sub++) {
-    \\        const uint2 t0 = nax_wfrag_i8_k<N>(wp, lane, inv_sw_h);
-    \\        const uint2 t1 = nax_wfrag_i8_k<N>(wp + PACKED_W, lane, inv_sw_h);
-    \\        wp += 4u * PACKED_W;
-    \\        bT_tg[nxt][sub][sg][lane] = uint4(t0, t1);
-    \\      }
-    \\      threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    }
+    \\    if (kb + 1u < KB) threadgroup_barrier(mem_flags::mem_threadgroup);
     \\  }
     \\  if (active) {
     \\    const size_t o0 = (size_t)(row0 + uint(origin.y)) * (size_t)(ODIM);

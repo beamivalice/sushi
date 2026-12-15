@@ -2650,8 +2650,9 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
         }
     }
 
-    // 2. Wide chunks: unaligned (`99`, `100`, `127`, `128`), `beside`, and `wide_chunk` (including CED state-only).
-    const wide_cands = [_]usize{ 64, 99, 100, 127, 128, beside, wide_chunk };
+    // 2. Wide chunks: unaligned (`99`, `100`, `127`, `128`), Class.d MoE INT8 cutover edges, `beside`, and `wide_chunk` (including CED state-only).
+    const moe_cut = exl3.policy.moeI8CutoverWarmRowsFor(wide_chunk, m.cfg.experts, @intCast(m.cfg.top_k), exl3.device.current().class);
+    const wide_cands = [_]usize{ 64, 99, 100, 127, 128, moe_cut[0], moe_cut[1], beside, wide_chunk };
     for (wide_cands, 0..) |rw, wi| {
         if (rw <= narrow_max or rw > wide_chunk) continue;
         var dup = false;
@@ -2978,7 +2979,7 @@ pub fn envelopeKeyFor(
         .prefetch_lead_rows = dsv41_moe.effectivePrefetchLead(m.prefetch_lead_rows, 1, cache_bias_on, tight_residency),
         .prefetch_lead_multi = dsv41_moe.effectivePrefetchLead(m.prefetch_lead_rows, 2, true, true),
         .streaming = cooler_pipelines.EnvelopeStreaming.fromEngine(engine != null and !engine.?.plan.resident, engine),
-        .kv_offload = if (m.kv_offload) |rt| cooler_pipelines.EnvelopeKvOffload.on(rt.geometry.page_bytes, @intFromEnum(@import("dsv41_bill.zig").kv_offload.policy), rt.n_slabs) else .off,
+        .kv_offload = if (m.kv_offload) |rt| cooler_pipelines.EnvelopeKvOffload.on(rt.geometry.page_bytes, @backingInt(@import("dsv41_bill.zig").kv_offload.policy), rt.n_slabs) else .off,
         .keeps_scales = if (engine) |e| e.kept != null else false,
         .has_engram = m.hash != null,
         .stq_experts = m.cfg.expert_dec != null,
