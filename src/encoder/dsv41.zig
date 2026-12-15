@@ -923,6 +923,11 @@ fn calibrateStages(a: std.mem.Allocator, io: std.Io, opts: *const Options, cfg: 
     const c = cfg;
     const cap_was = cooler_ops.eng.uncapped();
     defer cooler_ops.eng.capped(cap_was);
+    cooler_ops.eng.hold();
+    defer {
+        cooler_ops.eng.trim();
+        cooler_ops.eng.unhold();
+    }
     const was_own = cooler_ops.eng.own_weights;
     cooler_ops.eng.own_weights = true;
     defer cooler_ops.eng.own_weights = was_own;
@@ -937,6 +942,7 @@ fn calibrateStages(a: std.mem.Allocator, io: std.Io, opts: *const Options, cfg: 
     defer lent.end();
 
     const mctx = try metal_ctx.default();
+    defer mctx.drainPool();
     var stap = StageTap{ .a = a, .ctx = mctx, .layers = c.layers, .stages = c.n_mtp };
     defer stap.deinit();
     if (c.n_mtp > StageTap.max_stages) return error.TooManyStages;
@@ -1004,8 +1010,6 @@ fn calibrateStages(a: std.mem.Allocator, io: std.Io, opts: *const Options, cfg: 
     try stap.write(io, dir, "sums.safetensors");
     for (stap.ffn_fd, stap.route_fd) |f, r| for ([2]std.c.fd_t{ f, r }) |fd| if (fd >= 0) shard_mod.fullSync(fd) catch return error.StageWriteFailed;
     try shard_mod.writeAtomicSynced(io, dir, "done", "");
-    cooler_ops.eng.trim();
-    mctx.drainPool();
 }
 
 // ── the pack ────────────────────────────────────────────────────────────────────────────────────────

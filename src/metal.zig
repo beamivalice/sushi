@@ -293,6 +293,11 @@ pub fn healthFault() ?[]const u8 {
     return null;
 }
 
+/// True while any retired Metal 4 queue state is still awaiting completion before destruction.
+pub fn hasRetiredQueues() bool {
+    return has_retired.load(.acquire);
+}
+
 pub fn isMetal4Stalled() bool {
     if (!deviceInitialized()) return false;
     _ = std.c.pthread_mutex_lock(&shared_mu);
@@ -1323,6 +1328,12 @@ const M4State = struct {
         }
     }
 
+    fn hasQuarantined(self: *M4State) bool {
+        _ = std.c.pthread_mutex_lock(&self.slot_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.slot_mu);
+        return self.quarantined != null;
+    }
+
     // A late timing read or an open encoder may still own a slot even after
     // the last ObjC block has been disposed. A timeout alone proves neither
     // GPU completion nor cancellation.
@@ -1932,7 +1943,7 @@ pub const Device = struct {
         // the first timeout says nothing about subsequent submissions.
         if (old.done_event.signaledValue() >= old.lastSubmitted()) {
             old.reclaimSignaled();
-            if (old.quarantined == null and !old.feedbackHadError(stalled) and check(dev) and
+            if (!old.hasQuarantined() and !old.feedbackHadError(stalled) and check(dev) and
                 !old.feedbackHadError(stalled) and old.stalled_val.cmpxchgStrong(stalled, 0, .acq_rel, .acquire) == null)
                 return true;
         }
@@ -2157,7 +2168,7 @@ pub const Queue = struct {
         if (stalled == 0) return true;
         if (old.done_event.signaledValue() >= old.lastSubmitted()) {
             old.reclaimSignaled();
-            if (old.quarantined == null and !old.feedbackHadError(stalled) and
+            if (!old.hasQuarantined() and !old.feedbackHadError(stalled) and
                 old.stalled_val.cmpxchgStrong(stalled, 0, .acq_rel, .acquire) == null)
                 return true;
         }

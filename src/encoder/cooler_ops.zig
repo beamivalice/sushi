@@ -59,10 +59,6 @@ pub inline fn eval(a: Arr) error{CoolerOpFailed}!void {
     try check(eng.mlx_array_eval(a));
 }
 
-pub inline fn storeKey(a: Arr) ?*anyopaque {
-    return @ptrFromInt(eng.storeKey(a));
-}
-
 pub inline fn newData(ptr: ?*const anyopaque, dims: []const c_int, dt: Dtype) Arr {
     return eng.mlx_array_new_data(ptr, dims.ptr, @intCast(dims.len), dt);
 }

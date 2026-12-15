@@ -704,7 +704,14 @@ pub const Capture = struct {
         }
         const mctx = try metal_ctx.default();
         self.rows_mat = try cooler_ops.toOwnedMatrix(mctx, self.rows.?.x);
-        if (self.rows_f) |f| self.rows_f_mat = try cooler_ops.toOwnedMatrix(mctx, f.x);
+        cooler_ops.free(self.rows.?.x);
+        self.rows.?.x = cooler_ops.empty();
+        if (self.rows_f) |*f| {
+            self.rows_f_mat = try cooler_ops.toOwnedMatrix(mctx, f.x);
+            cooler_ops.free(f.x);
+            f.x = cooler_ops.empty();
+        }
+        cooler_ops.eng.trim();
         self.rows_h = try hessians.RowsHessians.init(self.allocator, self.src, layer, false, info.geom, self.rows_mat.?.view(), self.rows.?.ids, self.rows.?.topk);
         if (self.rows_f_mat) |fm| self.rows_h.?.xf = fm.view();
         return self.rows_h.?.hessianSource();
@@ -807,8 +814,17 @@ pub const Capture = struct {
         if (self.rows_f != null) try self.logDrift(layer);
         const mctx = try metal_ctx.default();
         self.rows_mat = try cooler_ops.toOwnedMatrix(mctx, self.rows.?.x);
+        cooler_ops.free(self.rows.?.x);
+        self.rows.?.x = cooler_ops.empty();
         self.rows_c_mat = try cooler_ops.toOwnedMatrix(mctx, self.rows_c.?.x);
-        if (self.rows_f) |f| self.rows_f_mat = try cooler_ops.toOwnedMatrix(mctx, f.x);
+        cooler_ops.free(self.rows_c.?.x);
+        self.rows_c.?.x = cooler_ops.empty();
+        if (self.rows_f) |*f| {
+            self.rows_f_mat = try cooler_ops.toOwnedMatrix(mctx, f.x);
+            cooler_ops.free(f.x);
+            f.x = cooler_ops.empty();
+        }
+        cooler_ops.eng.trim();
         self.rows_h = try hessians.RowsHessians.init(self.allocator, self.src, layer, false, info.geom, self.rows_mat.?.view(), self.rows.?.ids, self.rows.?.topk);
         self.rows_hd = try hessians.RowsHessians.init(self.allocator, self.src, layer, false, info.geom, self.rows_c_mat.?.view(), self.rows_c.?.ids, self.rows_c.?.topk);
         if (self.rows_f_mat) |fm| {
@@ -929,6 +945,7 @@ pub const Capture = struct {
             cooler_ops.eng.capped(cap_was);
             cooler_ops.eng.trim();
         }
+        cooler_ops.eng.enable();
         const es = cooler_ops.eng.enter(cooler_ops.stream());
         defer es.end();
         const info = self.info.?;

@@ -1374,6 +1374,7 @@ const bf16_fast_msl: [:0]const u8 =
     \\    uint m;
     \\    uint n;
     \\    uint k;
+    \\    uint _pad;
     \\    float alpha;
     \\    float beta;
     \\};

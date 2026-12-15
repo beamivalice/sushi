@@ -343,7 +343,7 @@ pub const Ctx = struct {
     /// Releases idle pooled buffers and commits residency changes (safe at layer boundaries).
     pub fn drainPool(self: *Ctx) void {
         self.pool.drain(self.allocator);
-        if (!self.anyQueueStalled()) self.pool.drainQuarantine(self.allocator);
+        if (!self.anyQueueStalled() and !metal.hasRetiredQueues()) self.pool.drainQuarantine(self.allocator);
         metal.commitResident();
     }
 
@@ -388,7 +388,7 @@ pub const Ctx = struct {
             const spass = sq.begin();
             try spass.commit().wait();
         }
-        if (!self.anyQueueStalled()) self.pool.drainQuarantine(self.allocator);
+        if (!self.anyQueueStalled() and !metal.hasRetiredQueues()) self.pool.drainQuarantine(self.allocator);
     }
 
     pub fn peakAllocatedBytes(self: *Ctx) usize {
