@@ -4,6 +4,9 @@ const std = @import("std");
 const workspace_fs = @import("../workspace_fs.zig");
 const worker_log = @import("worker_log.zig");
 
+/// Process-wide Board setting sampled once per native worker turn.
+pub var thinking_watchdog_chars: std.atomic.Value(usize) = .init(@import("sse_client.zig").MAX_THINKING_CHARS_PER_TURN);
+
 pub const MAX_RECENT_EVENTS: usize = 64;
 pub const MAX_EVENT_FIELD_BYTES: usize = 160;
 pub const MAX_ASSISTANT_TEXT_BYTES: usize = 128 * 1024;
@@ -664,6 +667,7 @@ pub const SpawnConfig = struct {
 };
 
 pub const QueuedPrompt = struct {
+    is_watchdog_nudge: bool = false,
     text: []u8,
     /// `null` for direct user `prompt`/`steer`/`follow_up` commands (NEVER pruned).
     /// `?u64` when delivered verbatim from a board `@mention` at this sequence number, so

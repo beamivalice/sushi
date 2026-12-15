@@ -2,7 +2,9 @@
 const std = @import("std");
 const json_text = @import("../text/json_text.zig");
 const mcp_http = @import("http_client.zig");
+const sse_client = @import("sse_client.zig");
 const worker_log = @import("worker_log.zig");
+const worker_types = @import("worker_types.zig");
 const posix = std.posix;
 const sut = @import("native_worker.zig");
 const BASH_HEAD_BYTES = sut.BASH_HEAD_BYTES;
@@ -141,7 +143,7 @@ test "mcp_native_worker: max_turns default 96, nudge math, thinking-loop watchdo
     }
 
     // 7. Thinking length cap constant.
-    try std.testing.expectEqual(@as(usize, 24 * 1024), MAX_THINKING_CHARS_PER_TURN);
+    try std.testing.expectEqual(@as(usize, 64_000), MAX_THINKING_CHARS_PER_TURN);
     try std.testing.expectEqual(@as(u8, 2), MAX_WATCHDOG_RECOVERIES);
 
     // 8. Steer grants only a bounded extension (never an unbounded reset).
@@ -4164,5 +4166,373 @@ test "mcp_native_worker: back-to-back HTTP 400 context overflow settles cleanly 
         defer tel.mu.unlock(io);
         try std.testing.expectEqual(@as(u32, 1), tel.compactions);
         try std.testing.expect(tel.run_had_error);
+    }
+}
+
+test "mcp_native_worker: thinking watchdog deduplicates nudges and preserves user steer order" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tel: Telemetry = .{ .allocator = a, .io = t.io, .state = .running };
+    defer tel.deinit();
+    var nw: NativeWorker = .{
+        .allocator = a,
+        .io = t.io,
+        .tel = &tel,
+        .worker_id = &.{},
+        .worker_name = &.{},
+        .cwd = &.{},
+        .model = &.{},
+        .sushi_url = &.{},
+        .system_prompt_text = &.{},
+        .allow = .{},
+        .api_key = null,
+        .thinking = null,
+        .board_hooks = null,
+        .max_turns = 8,
+        .abort_pipe = .{ -1, -1 },
+    };
+    defer {
+        while (nw.steer_queue.popFront()) |m| a.free(m.text);
+        nw.steer_queue.deinit(a);
+    }
+    a.free(try nw.steer("first"));
+    nw.enqueueWatchdogSoftNudge(32_000, 64_000);
+    nw.enqueueWatchdogSoftNudge(32_001, 64_000);
+    a.free(try nw.steer("last"));
+    {
+        nw.mailbox_mu.lockUncancelable(t.io);
+        defer nw.mailbox_mu.unlock(t.io);
+        try t.expectEqual(@as(u64, 3), nw.cmd_seq);
+        try t.expectEqual(@as(usize, 3), nw.steer_queue.len);
+        var it = nw.steer_queue.iterator();
+        _ = it.next();
+        const nudge = it.next().?;
+        try t.expect(nudge.is_watchdog_nudge);
+        try t.expectEqualStrings("You're thinking too much, act now!", nudge.text);
+        nw.clearWatchdogNudgesLocked();
+        try t.expectEqual(@as(usize, 2), nw.steer_queue.len);
+        it = nw.steer_queue.iterator();
+        try t.expectEqualStrings("first", it.next().?.text);
+        try t.expectEqualStrings("last", it.next().?.text);
+    }
+
+    // Enqueueing soft nudges must be ignored when abort/pause is active, and pause() clears pending nudges.
+    nw.enqueueWatchdogSoftNudge(32_000, 64_000);
+    try t.expectEqual(@as(usize, 3), nw.queuedSteers());
+    try t.expect(nw.pause());
+    try t.expectEqual(@as(usize, 2), nw.queuedSteers());
+    nw.enqueueWatchdogSoftNudge(32_000, 64_000);
+    try t.expectEqual(@as(usize, 2), nw.queuedSteers());
+}
+
+test "mcp_native_worker: thinking watchdog halfway nudge, budget cap, error/exhaustion settlement, and 400 retry" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    const prev_limit = worker_types.thinking_watchdog_chars.swap(20, .monotonic);
+    defer worker_types.thinking_watchdog_chars.store(prev_limit, .monotonic);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    // 1. Halfway nudge delivers once without extending turn_budget, and at max_turns=1 settles cleanly
+    //    to `.idle` without looping into a brand-new burst.
+    {
+        const lis = try bindLoopbackListener();
+        defer _ = std.c.close(lis.fd);
+
+        const MockHalfway = struct {
+            lfd: posix.socket_t,
+            stop: std.atomic.Value(bool) = .init(false),
+            calls: std.atomic.Value(u32) = .init(0),
+            saw_nudge_in_req2: std.atomic.Value(bool) = .init(false),
+
+            fn run(self: *@This()) void {
+                while (!self.stop.load(.acquire)) {
+                    const cfd = std.c.accept(self.lfd, null, null);
+                    if (cfd < 0) break;
+                    defer _ = std.c.close(cfd);
+
+                    var buf: [65536]u8 = undefined;
+                    const req = readHttpReqBuf(cfd, &buf) orelse continue;
+                    const call_no = self.calls.fetchAdd(1, .acq_rel) + 1;
+
+                    if (call_no == 2 and std.mem.indexOf(u8, req.body, sse_client.WATCHDOG_SOFT_NUDGE_MSG) != null) {
+                        self.saw_nudge_in_req2.store(true, .release);
+                    }
+                    sendSseHead(cfd);
+                    if (call_no == 1) {
+                        // 12 bytes >= 20/2 (10) -> queues soft nudge, < 20 -> does NOT cancel!
+                        sendSseChunk(cfd, "data: {\"choices\":[{\"delta\":{\"reasoning\":\"0123456789ab\"}}]}\n\n");
+                        sendSseChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"turn-1-answer\"}}]}\n\n");
+                    } else if (call_no == 2) {
+                        sendSseChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"turn-2-acted\"}}]}\n\n");
+                    } else {
+                        // Burst 2 (max_turns=1): 12 bytes >= 10 queues nudge on the final budget turn.
+                        sendSseChunk(cfd, "data: {\"choices\":[{\"delta\":{\"reasoning\":\"0123456789cd\"}}]}\n\n");
+                        sendSseChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"single-turn-done\"}}]}\n\n");
+                    }
+                    sendSseChunk(cfd, "data: [DONE]\n\n");
+                    sendSseChunk(cfd, "");
+                }
+            }
+        };
+
+        var mock: MockHalfway = .{ .lfd = lis.fd };
+        const srv_t = try std.Thread.spawn(.{}, MockHalfway.run, .{&mock});
+        defer {
+            mock.stop.store(true, .release);
+            _ = std.c.shutdown(lis.fd, std.c.SHUT.RDWR);
+            wakeLoopbackListener(lis.addr);
+            srv_t.join();
+        }
+
+        const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{lis.port});
+        defer a.free(url);
+
+        var tel: Telemetry = .{ .allocator = a, .io = io };
+        defer tel.deinit();
+
+        const nw = try NativeWorker.start(a, io, &tel, .{
+            .worker_id = "wd1",
+            .worker_name = "wd-halfway",
+            .cwd = root_real,
+            .model = "mock-model",
+            .sushi_url = url,
+            .initial_prompt = "Do task.",
+            .max_turns = 4,
+        });
+        defer nw.deinit();
+
+        try std.testing.expectEqual(WorkerState.idle, waitTelNotRunning(&tel, io, 4000));
+        try std.testing.expectEqual(@as(u32, 2), mock.calls.load(.acquire));
+        try std.testing.expect(mock.saw_nudge_in_req2.load(.acquire));
+        {
+            tel.mu.lockUncancelable(io);
+            defer tel.mu.unlock(io);
+            // Auto-nudge MUST NOT extend turn_budget past max_turns (4).
+            try std.testing.expectEqual(@as(u64, 4), tel.turn_budget);
+            try std.testing.expectEqualStrings("turn-2-acted", tel.latest_assistant_text.items);
+            var saw_nudge_ev = false;
+            for (tel.recent_events.items) |ev| {
+                if (std.mem.eql(u8, ev, "{\"type\":\"thinking_watchdog\",\"action\":\"nudge\"}")) saw_nudge_ev = true;
+            }
+            try std.testing.expect(saw_nudge_ev);
+        }
+
+        // Now verify max_turns=1 with 50% thinking nudge on turn 1 settles cleanly to `.idle` in 1 call (no infinite loop!).
+        var tel2: Telemetry = .{ .allocator = a, .io = io };
+        defer tel2.deinit();
+        const nw2 = try NativeWorker.start(a, io, &tel2, .{
+            .worker_id = "wd2",
+            .worker_name = "wd-max1",
+            .cwd = root_real,
+            .model = "mock-model",
+            .sushi_url = url,
+            .initial_prompt = "One turn only.",
+            .max_turns = 1,
+        });
+        defer nw2.deinit();
+
+        try std.testing.expectEqual(WorkerState.idle, waitTelNotRunning(&tel2, io, 4000));
+        try std.testing.expectEqual(@as(u32, 3), mock.calls.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 0), nw2.queuedSteers());
+        {
+            tel2.mu.lockUncancelable(io);
+            defer tel2.mu.unlock(io);
+            try std.testing.expectEqual(@as(u64, 1), tel2.turn_budget);
+            try std.testing.expectEqual(@as(u64, 1), tel2.turns);
+        }
+    }
+
+    // 2. Hard-cap exhaustion settles cleanly to `.idle` (never blocked by stale auto-nudge) and never duplicates
+    //    the auto-nudge alongside WATCHDOG_RECOVERY_MSG.
+    {
+        const lis = try bindLoopbackListener();
+        defer _ = std.c.close(lis.fd);
+
+        const MockExhaust = struct {
+            lfd: posix.socket_t,
+            stop: std.atomic.Value(bool) = .init(false),
+            calls: std.atomic.Value(u32) = .init(0),
+            saw_nudge_text: std.atomic.Value(bool) = .init(false),
+            saw_recovery_text: std.atomic.Value(bool) = .init(false),
+
+            fn run(self: *@This()) void {
+                while (!self.stop.load(.acquire)) {
+                    const cfd = std.c.accept(self.lfd, null, null);
+                    if (cfd < 0) break;
+                    defer _ = std.c.close(cfd);
+
+                    var buf: [65536]u8 = undefined;
+                    const req = readHttpReqBuf(cfd, &buf) orelse continue;
+                    _ = self.calls.fetchAdd(1, .acq_rel);
+                    if (std.mem.indexOf(u8, req.body, sse_client.WATCHDOG_SOFT_NUDGE_MSG) != null) {
+                        self.saw_nudge_text.store(true, .release);
+                    }
+                    if (std.mem.indexOf(u8, req.body, sut.WATCHDOG_RECOVERY_MSG) != null) {
+                        self.saw_recovery_text.store(true, .release);
+                    }
+                    sendSseHead(cfd);
+                    // First delta crosses 50% (12 >= 10 -> queues soft nudge); second crosses 100% (24 >= 20 -> trips hard cap!).
+                    sendSseChunk(cfd, "data: {\"choices\":[{\"delta\":{\"reasoning\":\"0123456789ab\"}}]}\n\n");
+                    sendSseChunk(cfd, "data: {\"choices\":[{\"delta\":{\"reasoning\":\"cdefghijklmn\"}}]}\n\n");
+                    sendSseChunk(cfd, "data: [DONE]\n\n");
+                    sendSseChunk(cfd, "");
+                }
+            }
+        };
+
+        var mock: MockExhaust = .{ .lfd = lis.fd };
+        const srv_t = try std.Thread.spawn(.{}, MockExhaust.run, .{&mock});
+        defer {
+            mock.stop.store(true, .release);
+            _ = std.c.shutdown(lis.fd, std.c.SHUT.RDWR);
+            wakeLoopbackListener(lis.addr);
+            srv_t.join();
+        }
+
+        const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{lis.port});
+        defer a.free(url);
+
+        var tel: Telemetry = .{ .allocator = a, .io = io };
+        defer tel.deinit();
+
+        const nw = try NativeWorker.start(a, io, &tel, .{
+            .worker_id = "wd3",
+            .worker_name = "wd-exhaust",
+            .cwd = root_real,
+            .model = "mock-model",
+            .sushi_url = url,
+            .initial_prompt = "Think forever.",
+            .max_turns = 8,
+        });
+        defer nw.deinit();
+
+        try std.testing.expectEqual(WorkerState.idle, waitTelNotRunning(&tel, io, 4000));
+        // 1 initial + MAX_WATCHDOG_RECOVERIES (2) = 3 attempts, then clean `.idle` settlement!
+        try std.testing.expectEqual(@as(u32, MAX_WATCHDOG_RECOVERIES + 1), mock.calls.load(.acquire));
+        try std.testing.expect(!mock.saw_nudge_text.load(.acquire));
+        try std.testing.expect(mock.saw_recovery_text.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 0), nw.queuedSteers());
+    }
+
+    // 3. Stream error AFTER halfway nudge settles cleanly to `.@"error"` (never auto-restarted by stale nudge),
+    //    and HTTP 400 context-overflow retry preserves `.max_thinking_chars` and soft-nudge callback.
+    {
+        const lis = try bindLoopbackListener();
+        defer _ = std.c.close(lis.fd);
+
+        const MockErrAndRetry = struct {
+            lfd: posix.socket_t,
+            stop: std.atomic.Value(bool) = .init(false),
+            mode: std.atomic.Value(u32) = .init(0), // 0 = err-after-nudge, 1 = 400-then-retry-nudge
+            stream_calls: std.atomic.Value(u32) = .init(0),
+            saw_retry_nudge: std.atomic.Value(bool) = .init(false),
+
+            fn run(self: *@This()) void {
+                while (!self.stop.load(.acquire)) {
+                    const cfd = std.c.accept(self.lfd, null, null);
+                    if (cfd < 0) break;
+                    defer _ = std.c.close(cfd);
+
+                    var buf: [65536]u8 = undefined;
+                    const req = readHttpReqBuf(cfd, &buf) orelse continue;
+
+                    if (std.mem.indexOf(u8, req.body, "\"stream\":false") != null) {
+                        sendJsonHttp(cfd, "200 OK", "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"1. Goal: retry\\n2. Files: None\\n3. Findings: compacted\\n4. Next: act\"}}]}");
+                        continue;
+                    }
+
+                    const call = self.stream_calls.fetchAdd(1, .acq_rel) + 1;
+                    if (self.mode.load(.acquire) == 0) {
+                        // Send chunked SSE crossing 50% thinking, then close WITHOUT terminal 0-chunk -> BadHttpResponse!
+                        sendSseHead(cfd);
+                        sendSseChunk(cfd, "data: {\"choices\":[{\"delta\":{\"reasoning\":\"0123456789ab\"}}]}\n\n");
+                        continue;
+                    }
+                    // Mode 1: Call 1 succeeds so history can compact; Call 2 returns 400 overflow;
+                    // Call 3 (overflow retry) crosses 50% thinking; Call 4 receives the nudge!
+                    if (call == 2) {
+                        sendSseHead(cfd);
+                        sendSseChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"seed-ok\"}}]}\n\n");
+                        sendSseChunk(cfd, "data: [DONE]\n\n");
+                        sendSseChunk(cfd, "");
+                    } else if (call == 3) {
+                        sendJsonHttp(cfd, "400 Bad Request", "{\"error\":{\"message\":\"context_length_exceeded: prompt too long\"}}");
+                    } else if (call == 4) {
+                        sendSseHead(cfd);
+                        sendSseChunk(cfd, "data: {\"choices\":[{\"delta\":{\"reasoning\":\"0123456789ab\"}}]}\n\n");
+                        sendSseChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"retried-ok\"}}]}\n\n");
+                        sendSseChunk(cfd, "data: [DONE]\n\n");
+                        sendSseChunk(cfd, "");
+                    } else {
+                        if (std.mem.indexOf(u8, req.body, sse_client.WATCHDOG_SOFT_NUDGE_MSG) != null) {
+                            self.saw_retry_nudge.store(true, .release);
+                        }
+                        sendSseHead(cfd);
+                        sendSseChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"after-retry-nudge\"}}]}\n\n");
+                        sendSseChunk(cfd, "data: [DONE]\n\n");
+                        sendSseChunk(cfd, "");
+                    }
+                }
+            }
+        };
+
+        var mock: MockErrAndRetry = .{ .lfd = lis.fd };
+        const srv_t = try std.Thread.spawn(.{}, MockErrAndRetry.run, .{&mock});
+        defer {
+            mock.stop.store(true, .release);
+            _ = std.c.shutdown(lis.fd, std.c.SHUT.RDWR);
+            wakeLoopbackListener(lis.addr);
+            srv_t.join();
+        }
+
+        const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{lis.port});
+        defer a.free(url);
+
+        // 3a: Stream error after halfway nudge MUST settle to `.@"error"` on call 1 (never restart).
+        {
+            var tel: Telemetry = .{ .allocator = a, .io = io };
+            defer tel.deinit();
+            const nw = try NativeWorker.start(a, io, &tel, .{
+                .worker_id = "wd4",
+                .worker_name = "wd-err",
+                .cwd = root_real,
+                .model = "mock-model",
+                .sushi_url = url,
+                .initial_prompt = "Fail mid-stream.",
+                .max_turns = 4,
+            });
+            defer nw.deinit();
+            try std.testing.expectEqual(WorkerState.@"error", waitTelNotRunning(&tel, io, 4000));
+            try std.testing.expectEqual(@as(u32, 1), mock.stream_calls.load(.acquire));
+            try std.testing.expectEqual(@as(usize, 0), nw.queuedSteers());
+        }
+
+        // 3b: Context-overflow HTTP 400 retry preserves `.max_thinking_chars` and soft-nudge callback.
+        mock.mode.store(1, .release);
+        {
+            var tel: Telemetry = .{ .allocator = a, .io = io };
+            defer tel.deinit();
+            const nw = try NativeWorker.start(a, io, &tel, .{
+                .worker_id = "wd5",
+                .worker_name = "wd-400",
+                .cwd = root_real,
+                .model = "mock-model",
+                .sushi_url = url,
+                .initial_prompt = "Seed turn.",
+                .max_turns = 6,
+                .max_context_tokens = 1000,
+                .compact_threshold_pct = 90,
+            });
+            defer nw.deinit();
+            try std.testing.expectEqual(WorkerState.idle, waitTelNotRunning(&tel, io, 4000));
+            a.free(try nw.followUp("Trigger overflow retry."));
+            try std.testing.expectEqual(WorkerState.idle, waitTelNotRunning(&tel, io, 4000));
+            try std.testing.expect(mock.saw_retry_nudge.load(.acquire));
+        }
     }
 }

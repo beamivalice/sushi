@@ -646,6 +646,7 @@ pub const NativeWorker = struct {
 
             self.is_paused = true;
             self.resume_requested = false;
+            self.clearWatchdogNudgesLocked();
             turn_snap = self.tel.turns;
             if (self.tel.state == .running or self.tel.compacting) {
                 self.pause_requested = true;
@@ -1402,6 +1403,7 @@ pub const NativeWorker = struct {
                     continue;
                 }
                 _ = self.pruneStaleBoardMailboxLocked();
+                self.clearWatchdogNudgesLocked();
                 if (self.steer_queue.len > 0) {
                     next_prompt = self.steer_queue.popFront();
                     self.resume_requested = false;
@@ -1516,6 +1518,7 @@ pub const NativeWorker = struct {
                 if (!has_budget) {
                     self.mailbox_mu.lockUncancelable(self.io);
                     _ = self.pruneStaleBoardMailboxLocked();
+                    self.clearWatchdogNudgesLocked();
                     const has_queued = self.steer_queue.len > 0 or self.follow_up_queue.len > 0;
                     self.tel.mu.lockUncancelable(self.io);
                     if (burst_turns < self.tel.turn_budget) {
@@ -1609,13 +1612,7 @@ pub const NativeWorker = struct {
                     }
                 };
 
-                var acc: SseTurnAcc = .{
-                    .allocator = a,
-                    .io = self.io,
-                    .tel = self.tel,
-                    .turn_no = turn_no,
-                    .cancel_slot = &self.turn_cancel,
-                };
+                var acc = self.initTurnAcc(turn_no);
                 defer acc.deinit();
 
                 var overflow_retried = false;
@@ -1644,7 +1641,7 @@ pub const NativeWorker = struct {
                         &self.turn_cancel,
                         &acc,
                     ) catch |err| {
-                        const thinking_len = acc.thinking.items.len;
+                        const thinking_len = acc.thinking_bytes;
                         acc.flushThinking();
                         if (err == error.Cancelled) {
                             switch (self.classifyCancel(acc.watchdog_tripped)) {
@@ -1653,8 +1650,16 @@ pub const NativeWorker = struct {
                                     self.settlePaused(false);
                                     break :burst;
                                 },
-                                .resumed => break :burst,
+                                .resumed => {
+                                    self.mailbox_mu.lockUncancelable(self.io);
+                                    self.clearWatchdogNudgesLocked();
+                                    self.mailbox_mu.unlock(self.io);
+                                    break :burst;
+                                },
                                 .watchdog => {
+                                    self.mailbox_mu.lockUncancelable(self.io);
+                                    self.clearWatchdogNudgesLocked();
+                                    self.mailbox_mu.unlock(self.io);
                                     const will_recover = watchdog_recoveries < MAX_WATCHDOG_RECOVERIES;
                                     self.noteWatchdogTrip(turn_no, acc.watchdog_reason, thinking_len, will_recover);
                                     if (will_recover) {
@@ -1693,13 +1698,7 @@ pub const NativeWorker = struct {
                         switch (self.runCompaction(&history, true, true)) {
                             .compacted => {
                                 acc.deinit();
-                                acc = .{
-                                    .allocator = a,
-                                    .io = self.io,
-                                    .tel = self.tel,
-                                    .turn_no = turn_no,
-                                    .cancel_slot = &self.turn_cancel,
-                                };
+                                acc = self.initTurnAcc(turn_no);
                                 continue;
                             },
                             .paused_thrash => break :burst,
@@ -1967,7 +1966,7 @@ pub const NativeWorker = struct {
                         break;
                     }
 
-                    var steered_any = false;
+                    var user_steered_any = false;
                     while (true) {
                         self.mailbox_mu.lockUncancelable(self.io);
                         if (self.terminating) {
@@ -1986,19 +1985,31 @@ pub const NativeWorker = struct {
                         }
                         _ = self.pruneStaleBoardMailboxLocked();
                         self.tel.mu.lockUncancelable(self.io);
-                        const max_steer_budget = @max(self.tel.turn_budget, extendTurnBudget(self.tel.turn_budget, self.tel.max_turns));
+                        const live_budget = self.tel.turn_budget;
+                        const max_steer_budget = @max(live_budget, extendTurnBudget(live_budget, self.tel.max_turns));
                         self.tel.mu.unlock(self.io);
-                        if (self.steer_queue.len == 0 or burst_turns >= max_steer_budget) {
+                        if (self.steer_queue.len == 0) {
+                            self.mailbox_mu.unlock(self.io);
+                            break;
+                        }
+                        if (burst_turns >= max_steer_budget) {
+                            self.clearWatchdogNudgesLocked();
+                            self.mailbox_mu.unlock(self.io);
+                            break;
+                        }
+                        const front = self.steer_queue.front().?;
+                        if (front.is_watchdog_nudge and burst_turns >= live_budget and !user_steered_any and !self.hasNonWatchdogSteerLocked()) {
+                            self.clearWatchdogNudgesLocked();
                             self.mailbox_mu.unlock(self.io);
                             break;
                         }
                         const steer_item = self.steer_queue.popFront().?;
                         self.mailbox_mu.unlock(self.io);
-                        steered_any = true;
+                        if (!steer_item.is_watchdog_nudge) user_steered_any = true;
                         if (steer_item.board_seq) |bs| self.recordDeliveredBoardSeq(bs, steer_item.board_clear_gen);
                         history.append(a, .{ .user = steer_item.text }) catch a.free(steer_item.text);
                     }
-                    if (steered_any) {
+                    if (user_steered_any) {
                         self.tel.mu.lockUncancelable(self.io);
                         self.tel.turn_budget = @max(self.tel.turn_budget, extendTurnBudget(self.tel.turn_budget, self.tel.max_turns));
                         self.tel.mu.unlock(self.io);
@@ -2079,11 +2090,16 @@ pub const NativeWorker = struct {
                     break :burst;
                 }
                 _ = self.pruneStaleBoardMailboxLocked();
-                if (self.steer_queue.len > 0) {
+                while (self.steer_queue.len > 0) {
+                    const front = self.steer_queue.front().?;
                     self.tel.mu.lockUncancelable(self.io);
-                    const next_budget = @max(self.tel.turn_budget, extendTurnBudget(self.tel.turn_budget, self.tel.max_turns));
+                    const live_budget = self.tel.turn_budget;
+                    const next_budget = if (front.is_watchdog_nudge)
+                        live_budget
+                    else
+                        @max(live_budget, extendTurnBudget(live_budget, self.tel.max_turns));
                     const can_continue = burst_turns < next_budget;
-                    if (can_continue) self.tel.turn_budget = next_budget;
+                    if (can_continue and !front.is_watchdog_nudge) self.tel.turn_budget = next_budget;
                     self.tel.mu.unlock(self.io);
                     if (can_continue) {
                         const sm = self.steer_queue.popFront().?;
@@ -2091,10 +2107,14 @@ pub const NativeWorker = struct {
                         if (sm.board_seq) |bs| self.recordDeliveredBoardSeq(bs, sm.board_clear_gen);
                         history.append(a, .{ .user = sm.text }) catch a.free(sm.text);
                         self.tel.cv.broadcast(self.io);
+                        continue :burst;
+                    }
+                    if (front.is_watchdog_nudge) {
+                        self.clearWatchdogNudgesLocked();
                         continue;
                     }
                     self.mailbox_mu.unlock(self.io);
-                    continue;
+                    continue :burst;
                 }
                 if (self.follow_up_queue.len > 0) {
                     const fm = self.follow_up_queue.popFront().?;
@@ -2328,6 +2348,7 @@ pub const NativeWorker = struct {
 
     fn settlePaused(self: *NativeWorker, force_pause: bool) void {
         self.mailbox_mu.lockUncancelable(self.io);
+        self.clearWatchdogNudgesLocked();
         if (self.terminating or self.abort_requested) {
             self.mailbox_mu.unlock(self.io);
             return;
@@ -2360,6 +2381,79 @@ pub const NativeWorker = struct {
         self.tel.cv.broadcast(self.io);
     }
 
+    fn initTurnAcc(self: *NativeWorker, turn_no: u64) SseTurnAcc {
+        return .{
+            .allocator = self.allocator,
+            .io = self.io,
+            .tel = self.tel,
+            .turn_no = turn_no,
+            .max_thinking_chars = worker_types.thinking_watchdog_chars.load(.monotonic),
+            .on_soft_nudge_ctx = self,
+            .on_soft_nudge_fn = onWatchdogSoftNudge,
+            .cancel_slot = &self.turn_cancel,
+        };
+    }
+
+    fn onWatchdogSoftNudge(ctx: *anyopaque, thinking_len: usize, limit: usize) void {
+        const self: *NativeWorker = @ptrCast(@alignCast(ctx));
+        self.enqueueWatchdogSoftNudge(thinking_len, limit);
+    }
+
+    pub fn enqueueWatchdogSoftNudge(self: *NativeWorker, thinking_len: usize, limit: usize) void {
+        const msg = sse_client.WATCHDOG_SOFT_NUDGE_MSG;
+        const turn = blk: {
+            self.mailbox_mu.lockUncancelable(self.io);
+            defer self.mailbox_mu.unlock(self.io);
+            if (self.terminating or self.abort_requested or self.pause_requested or self.is_paused) return;
+            self.tel.mu.lockUncancelable(self.io);
+            defer self.tel.mu.unlock(self.io);
+            if (self.tel.state == .exited) return;
+
+            var it = self.steer_queue.iterator();
+            while (it.next()) |item| {
+                if (item.is_watchdog_nudge) return;
+            }
+            self.steer_queue.ensureUnusedCapacity(self.allocator, 1) catch return;
+            const text = self.allocator.dupe(u8, msg) catch return;
+            self.steer_queue.pushBackAssumeCapacity(.{ .text = text, .is_watchdog_nudge = true });
+            self.cmd_seq += 1;
+            self.tel.pushEventLocked("{\"type\":\"thinking_watchdog\",\"action\":\"nudge\"}");
+            self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+            break :blk self.tel.turns;
+        };
+        self.mailbox_cv.broadcast(self.io);
+        self.tel.cv.broadcast(self.io);
+        var buf: [128]u8 = undefined;
+        const summary = std.fmt.bufPrint(&buf, "thinking reached {d} bytes (half of {d}), auto-sent steer", .{ thinking_len, limit }) catch "thinking nudge";
+        self.tel.appendLog(.{
+            .turn = turn,
+            .category = .thinking,
+            .kind = "thinking_nudge",
+            .summary = summary,
+            .text = msg,
+        });
+    }
+
+    /// Caller holds mailbox_mu. Rotate the original queue once to preserve steer order.
+    pub fn clearWatchdogNudgesLocked(self: *NativeWorker) void {
+        for (0..self.steer_queue.len) |_| {
+            const item = self.steer_queue.popFront().?;
+            if (item.is_watchdog_nudge) {
+                self.allocator.free(item.text);
+            } else {
+                self.steer_queue.pushBackAssumeCapacity(item);
+            }
+        }
+    }
+
+    fn hasNonWatchdogSteerLocked(self: *NativeWorker) bool {
+        var it = self.steer_queue.iterator();
+        while (it.next()) |item| {
+            if (!item.is_watchdog_nudge) return true;
+        }
+        return false;
+    }
+
     fn noteWatchdogTrip(self: *NativeWorker, turn_no: u64, reason: []const u8, thinking_len: usize, will_recover: bool) void {
         const a = self.allocator;
         const sum = std.fmt.allocPrint(a, "thinking watchdog tripped ({s}, {d} thinking chars)", .{ reason, thinking_len }) catch null;
@@ -2384,6 +2478,7 @@ pub const NativeWorker = struct {
     fn settleWatchdogExhausted(self: *NativeWorker, turn_no: u64) void {
         self.mailbox_mu.lockUncancelable(self.io);
         _ = self.pruneStaleBoardMailboxLocked();
+        self.clearWatchdogNudgesLocked();
         const has_queued = self.steer_queue.len > 0 or self.follow_up_queue.len > 0;
         self.tel.mu.lockUncancelable(self.io);
         self.tel.thinking_chars = 0;
@@ -2412,6 +2507,7 @@ pub const NativeWorker = struct {
         self.mailbox_mu.lockUncancelable(self.io);
         self.abort_requested = false;
         _ = self.pruneStaleBoardMailboxLocked();
+        self.clearWatchdogNudgesLocked();
         const has_queued = self.steer_queue.len > 0 or self.follow_up_queue.len > 0;
         self.tel.mu.lockUncancelable(self.io);
         const turn_snap = self.tel.turns;
@@ -2443,6 +2539,7 @@ pub const NativeWorker = struct {
     fn settleErrorMessage(self: *NativeWorker, msg: []const u8) void {
         self.mailbox_mu.lockUncancelable(self.io);
         _ = self.pruneStaleBoardMailboxLocked();
+        self.clearWatchdogNudgesLocked();
         const has_queued = self.steer_queue.len > 0 or self.follow_up_queue.len > 0;
         self.tel.mu.lockUncancelable(self.io);
         const turn_snap = self.tel.turns;

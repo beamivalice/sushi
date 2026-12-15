@@ -1316,12 +1316,15 @@ pub const Board = struct {
     default_compact_pct: ?u8 = null,
     /// Default turn cap for spawned board workers: `1..256` (default `96`).
     default_max_turns: ?u16 = null,
+    /// Per-turn thinking byte cap. Zero leaves only loop detection enabled.
+    thinking_watchdog_chars: ?usize = null,
     /// Default access mode for spawned board workers (`read_only` | `full_access`; default `read_only`).
     default_access: ?BoardAccess = null,
 
     pub fn isEmpty(b: Board) bool {
         return b.enabled == null and b.fast_model == null and b.workspace_root == null and
-            b.default_compact_pct == null and b.default_max_turns == null and b.default_access == null;
+            b.default_compact_pct == null and b.default_max_turns == null and
+            b.thinking_watchdog_chars == null and b.default_access == null;
     }
 };
 
@@ -1451,6 +1454,9 @@ fn boardFromObject(obj: std.json.ObjectMap) Board {
     }
     if (obj.get("default_compact_pct")) |v| {
         b.default_compact_pct = settings_schema.parseBoardCompactPctJson(v);
+    }
+    if (obj.get("thinking_watchdog_chars")) |v| {
+        b.thinking_watchdog_chars = settings_schema.parseBoardThinkingWatchdogJson(v);
     }
     if (obj.get("default_max_turns")) |v| {
         b.default_max_turns = settings_schema.parseBoardMaxTurnsJson(v);

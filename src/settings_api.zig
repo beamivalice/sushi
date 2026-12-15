@@ -671,6 +671,16 @@ pub fn render(
             try jw.fieldStr("applies", "applies to new workers at once");
             try jw.endObject();
 
+            try jw.beginObjectField("thinking_watchdog_chars");
+            try jw.fieldOptInt("file", srv.board.thinking_watchdog_chars);
+            try jw.fieldInt("default", server_state.default_thinking_watchdog_chars);
+            try jw.fieldInt("min", 0);
+            try jw.fieldInt("max", settings_schema.board_thinking_watchdog_max);
+            try jw.fieldStr("source", if (srv.board.thinking_watchdog_chars != null) "file" else "default");
+            try jw.fieldBool("locked", false);
+            try jw.fieldStr("applies", "applies on the next worker turn");
+            try jw.endObject();
+
             try jw.beginObjectField("default_access");
             try jw.fieldOptStr("file", if (srv.board.default_access) |a| a.wireName() else null);
             try jw.fieldStr("default", model_settings.default_board_access);
@@ -2327,6 +2337,8 @@ fn applyBoardEdit(io: std.Io, e: Edit) void {
         server_state.setBoardDefaultCompactPct(if (e.value) |v| std.math.cast(u8, v.integer) else null);
     } else if (eql(u8, e.key, "default_max_turns")) {
         server_state.setBoardDefaultMaxTurns(if (e.value) |v| std.math.cast(u16, v.integer) else null);
+    } else if (eql(u8, e.key, "thinking_watchdog_chars")) {
+        server_state.setBoardThinkingWatchdogChars(if (e.value) |v| std.math.cast(usize, v.integer) else null);
     } else if (eql(u8, e.key, "default_access")) {
         server_state.setBoardDefaultAccess(if (e.value) |v| model_settings.BoardAccess.parse(v.string) else null);
     }
@@ -5036,6 +5048,7 @@ test "settings api: server.board renders defaults, file values, and --fast-model
         try testing.expectEqual(@as(i64, 98), b.get("default_compact_pct").?.object.get("max").?.integer);
         try testing.expectEqual(@as(i64, 0), b.get("default_compact_pct").?.object.get("off").?.integer);
         try testing.expectEqual(@as(i64, 96), b.get("default_max_turns").?.object.get("default").?.integer);
+        try testing.expectEqual(@as(i64, 64_000), b.get("thinking_watchdog_chars").?.object.get("default").?.integer);
         try testing.expectEqualStrings("read_only", b.get("default_access").?.object.get("default").?.string);
     }
 
@@ -5109,6 +5122,10 @@ test "settings api: server.board renders defaults, file values, and --fast-model
     try expectRejected("{\"server\":{\"board\":{\"default_compact_pct\":99}}}", 400, "invalid_setting");
     try expectRejected("{\"server\":{\"board\":{\"default_max_turns\":0}}}", 400, "invalid_setting");
     try expectRejected("{\"server\":{\"board\":{\"default_max_turns\":257}}}", 400, "invalid_setting");
+    try expectRejected("{\"server\":{\"board\":{\"thinking_watchdog_chars\":-1}}}", 400, "invalid_setting");
+    try expectRejected("{\"server\":{\"board\":{\"thinking_watchdog_chars\":524289}}}", 400, "invalid_setting");
+    try expectRejected("{\"server\":{\"board\":{\"thinking_watchdog_chars\":\"64000\"}}}", 400, "invalid_setting");
+    try expectRejected("{\"server\":{\"board\":{\"thinking_watchdog_chars\":1.5}}}", 400, "invalid_setting");
     try expectRejected("{\"server\":{\"board\":{\"default_access\":\"admin\"}}}", 400, "invalid_setting");
     try expectRejected("{\"server\":{\"board\":{\"fast_model\":42}}}", 400, "invalid_setting");
     try expectRejected("{\"server\":{\"board\":{\"workspace_root\":\"relative/path\"}}}", 400, "invalid_setting");
@@ -5283,7 +5300,7 @@ test "settings api: saving server.board persists to file and updates live server
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
     const plan = parseRequest(arena_state.allocator(),
-        \\{"server":{"board":{"enabled":true,"fast_model":"compact-4bpw","default_compact_pct":80,"default_max_turns":48,"default_access":"full_access"}}}
+        \\{"server":{"board":{"enabled":true,"fast_model":"compact-4bpw","default_compact_pct":80,"default_max_turns":48,"thinking_watchdog_chars":131072,"default_access":"full_access"}}}
     ).ok;
     const out = try save(&host, arena_state.allocator(), io, path, plan, "", null);
     try testing.expect(out == .saved);
@@ -5295,6 +5312,7 @@ test "settings api: saving server.board persists to file and updates live server
     try testing.expectEqual(@as(u8, 80), server_state.boardDefaultCompactPct());
     try testing.expectEqual(@as(u16, 48), server_state.boardDefaultMaxTurns());
     try testing.expectEqual(model_settings.BoardAccess.full_access, server_state.boardDefaultAccess());
+    try testing.expectEqual(@as(usize, 131072), server_state.boardThinkingWatchdogChars());
 
     // Round-trip from disk matches live state.
     var disk = model_settings.load(a, io, path);
@@ -5304,9 +5322,26 @@ test "settings api: saving server.board persists to file and updates live server
     try testing.expectEqualStrings("compact-4bpw", b.fast_model.?);
     try testing.expectEqual(@as(?u8, 80), b.default_compact_pct);
     try testing.expectEqual(@as(?u16, 48), b.default_max_turns);
+    try testing.expectEqual(@as(?usize, 131072), b.thinking_watchdog_chars);
     try testing.expectEqual(@as(?model_settings.BoardAccess, .full_access), b.default_access);
 
-    // Board reset clears both file and live server_state back to defaults.
+    // Individual null reset restores thinking_watchdog_chars to default without clobbering siblings.
+    const null_wd_plan = parseRequest(arena_state.allocator(), "{\"server\":{\"board\":{\"thinking_watchdog_chars\":null}}}").ok;
+    try testing.expect((try save(&host, arena_state.allocator(), io, path, null_wd_plan, "", null)) == .saved);
+    try testing.expectEqual(@as(usize, 64_000), server_state.boardThinkingWatchdogChars());
+    {
+        var disk2 = model_settings.load(a, io, path);
+        defer disk2.deinit();
+        const b2 = model_settings.server(&disk2).board;
+        try testing.expectEqual(@as(?usize, null), b2.thinking_watchdog_chars);
+        try testing.expectEqual(@as(?u16, 48), b2.default_max_turns);
+    }
+
+    // Re-set non-default watchdog, then verify full board reset clears both file and live server_state back to defaults.
+    const set_wd_plan = parseRequest(arena_state.allocator(), "{\"server\":{\"board\":{\"thinking_watchdog_chars\":0}}}").ok;
+    try testing.expect((try save(&host, arena_state.allocator(), io, path, set_wd_plan, "", null)) == .saved);
+    try testing.expectEqual(@as(usize, 0), server_state.boardThinkingWatchdogChars());
+
     const reset_plan = parseRequest(arena_state.allocator(), "{\"server\":{\"board\":null}}").ok;
     const out2 = try save(&host, arena_state.allocator(), io, path, reset_plan, "", null);
     try testing.expect(out2 == .saved);
@@ -5314,6 +5349,7 @@ test "settings api: saving server.board persists to file and updates live server
     try testing.expect(server_state.configuredFastModel(io, &fast_buf) == null);
     try testing.expectEqual(@as(u8, 90), server_state.boardDefaultCompactPct());
     try testing.expectEqual(@as(u16, 96), server_state.boardDefaultMaxTurns());
+    try testing.expectEqual(@as(usize, 64_000), server_state.boardThinkingWatchdogChars());
     try testing.expectEqual(model_settings.BoardAccess.read_only, server_state.boardDefaultAccess());
 }
 
