@@ -2409,11 +2409,10 @@ pub fn stitchVocabShards(sc: *Scope, gathered: A, L: usize, plan: tp.SlicePlan) 
     return sc.concat(parts[0..sz], 1);
 }
 
-pub fn allGatherVocab(sc: *Scope, local_logits: A, plan: tp.SlicePlan) !A {
-    const L = dim(local_logits, 0);
-    const loc_v = dim(local_logits, 1);
-    const comm_dt = allGatherLogitsDtype();
-    const wire_local = if (comm_dt != mlx.mlx_array_dtype(local_logits)) try sc.astype(local_logits, comm_dt) else local_logits;
+fn allGatherVocabImpl(sc: *Scope, local_rows: A, plan: tp.SlicePlan, comm_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype) !A {
+    const L = dim(local_rows, 0);
+    const loc_v = dim(local_rows, 1);
+    const wire_local = if (comm_dt != mlx.mlx_array_dtype(local_rows)) try sc.astype(local_rows, comm_dt) else local_rows;
     const pad_vocab = (try tp.grainRange(plan.head_grains, 0, plan.size)).hi * 128;
     const padded = if (loc_v < pad_vocab)
         try sc.concat(&.{ wire_local, try sc.zeros(&.{ ci(L), ci(pad_vocab - loc_v) }, comm_dt) }, 1)
@@ -2421,7 +2420,17 @@ pub fn allGatherVocab(sc: *Scope, local_logits: A, plan: tp.SlicePlan) !A {
         wire_local;
     const gathered = try tp.allGather(sc, padded);
     const stitched = try stitchVocabShards(sc, gathered, L, plan);
-    return if (mlx.mlx_array_dtype(stitched) != .float32) sc.astype(stitched, .float32) else stitched;
+    return if (mlx.mlx_array_dtype(stitched) != out_dt) sc.astype(stitched, out_dt) else stitched;
+}
+
+pub fn allGatherVocab(sc: *Scope, local_logits: A, plan: tp.SlicePlan) !A {
+    return allGatherVocabImpl(sc, local_logits, plan, allGatherLogitsDtype(), .float32);
+}
+
+/// Gathers vocabulary-sharded rows `[L, local_vocab]` preserving the input dtype on wire and output.
+pub fn allGatherVocabNative(sc: *Scope, local_rows: A, plan: tp.SlicePlan) !A {
+    const dt = mlx.mlx_array_dtype(local_rows);
+    return allGatherVocabImpl(sc, local_rows, plan, dt, dt);
 }
 
 // ── synthetic attention / indexer data builders (shared by ubench & tests) ──

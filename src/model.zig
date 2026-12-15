@@ -1232,6 +1232,7 @@ pub const ModelConfig = struct {
             self.drop_expert,
             @intFromBool(self.keeps_tower),
             @intFromBool(self.drafterOn()),
+            self.max_concurrent,
         };
         for (fields) |v| h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, v)));
         if (comptime @hasField(arch_config.Tag, "dsv41")) {

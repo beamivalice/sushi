@@ -1373,6 +1373,18 @@ pub fn draftStart(sc: *Scope, m: *const Model, emb: A, rows: usize, active: ?@im
     return sc.keep(start.out(x));
 }
 
+fn gatherMarkovHead(sc: *Scope, m: *const Model, ds: *const w_mod.DsparkW) !A {
+    if (m.adaptive_modes) |am| if (am.full_markov_head.ctx != null) return am.full_markov_head;
+    const mh_t = try sc.transpose(ds.markov_head, &.{ 1, 0 });
+    const mh_all = try mla.allGatherVocabNative(sc, mh_t, m.head_plan.?);
+    const full = try sc.transpose(mh_all, &.{ 1, 0 });
+    if (ds.markov_embed.ctx != null) {
+        const target_dt = mlx.mlx_array_dtype(ds.markov_embed);
+        if (mlx.mlx_array_dtype(full) != target_dt) return sc.astype(full, target_dt);
+    }
+    return full;
+}
+
 fn draftPass(
     m: *Model,
     t1: u32,
@@ -1438,12 +1450,7 @@ fn draftPass(
     const fused = dsv41_model.fusedOn(&sc, m);
     const use_packed = sharded and markov_sharded and !with_heads and fused;
     const logits = if (sharded and !use_packed) try mla.allGatherVocab(&sc, local_logits, m.head_plan.?) else local_logits;
-    const mhead = if (markov_sharded and !use_packed) blk: {
-        if (m.adaptive_modes) |am| if (am.full_markov_head.ctx != null) break :blk am.full_markov_head;
-        const mh_t = try sc.transpose(ds.markov_head, &.{ 1, 0 });
-        const mh_all = try mla.allGatherVocab(&sc, mh_t, m.head_plan.?);
-        break :blk try sc.transpose(mh_all, &.{ 1, 0 });
-    } else ds.markov_head;
+    const mhead = if (markov_sharded and !use_packed) try gatherMarkovHead(&sc, m, ds) else ds.markov_head;
     if (sharded and !use_packed and (m.skip_head or tp.isFollower())) {
         try evalAll(&.{ logits, mhead });
         return .{ .gpa = gpa, .ids = &.{}, .logits = &.{}, .conf = &.{} };
@@ -1713,12 +1720,7 @@ pub fn draftBatch(
     const fused = dsv41_model.fusedOn(&sc, m);
     const use_packed = sharded and markov_sharded and !with_heads and fused;
     const logits = if (sharded and !use_packed) try mla.allGatherVocab(&sc, local_logits, m.head_plan.?) else local_logits;
-    const mhead = if (markov_sharded and !use_packed) blk: {
-        if (m.adaptive_modes) |am| if (am.full_markov_head.ctx != null) break :blk am.full_markov_head;
-        const mh_t = try sc.transpose(ds.markov_head, &.{ 1, 0 });
-        const mh_all = try mla.allGatherVocab(&sc, mh_t, m.head_plan.?);
-        break :blk try sc.transpose(mh_all, &.{ 1, 0 });
-    } else ds.markov_head;
+    const mhead = if (markov_sharded and !use_packed) try gatherMarkovHead(&sc, m, ds) else ds.markov_head;
     if (sharded and !use_packed and (m.skip_head or tp.isFollower())) {
         try evalAll(&.{ logits, mhead });
         for (out_drafts[0..n_reqs]) |*d| d.* = .{ .gpa = gpa, .ids = &.{}, .logits = &.{}, .conf = &.{} };
