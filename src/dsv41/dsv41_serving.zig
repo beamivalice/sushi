@@ -1016,7 +1016,54 @@ pub fn forwardDsv41With(self: *Trunk, ctx: *ForwardCtx, ids: mlx.mlx_array, m: *
     return out;
 }
 
-fn forwardDsv41Host(self: *Trunk, ctx: *ForwardCtx, m: *dsv41_model.Model, host: []const u32, reset_needed: bool) !mlx.mlx_array {
+/// Direct host-slice prefill entry for macro chunks (`ids_i32.len > Model.ids_rows`) without copying into `ids_fixed`.
+pub fn forwardDsv41HostIds(self: *Trunk, ctx: *ForwardCtx, ids_i32: []const i32) !mlx.mlx_array {
+    const m = dsv41_state.modelOf(self) orelse return error.InvalidDsv41Input;
+    if (m.plans == null) return error.InvalidDsv41Input;
+    const req_opt = dsv41_state.requestOf(ctx);
+    const scope = try dsv41_model.enterForward(m, req_opt);
+    defer scope.endForward();
+    if (m.loop) |lp| lp.cd_on = loopCdFor(ctx, req_opt);
+    const is_fresh = ctx.cache.step == 0;
+    const reset_needed = is_fresh and !dsv41_model.takeBoundState(m);
+    if (reset_needed) dsv41_model.resetState(m);
+    const st = try dsv41_model.ensureState(m);
+    if (st.n != ctx.cache.step) return error.Dsv41CachePositionMismatch;
+    if (is_fresh) st.tp_sync_needed = false;
+    st.owner = @intFromPtr(ctx.cache);
+    m.s = self.s;
+    const host = try m.gpa.alloc(u32, ids_i32.len);
+    defer m.gpa.free(host);
+    for (ids_i32, host) |v, *d| {
+        if (v < 0) return error.InvalidDsv41Input;
+        d.* = @intCast(v);
+    }
+    const vision: ?dsv41_model.VisionRows = if (ctx.vision_embeddings) |ve| .{ .rows = ve, .offset = ctx.vision_splice_offset } else null;
+    if (m.plans) |p| {
+        if (p.region_rows > 0 and host.len > p.region_rows and !dsv41_macro.canRun(m, host.len, vision, self.expert_stream)) {
+            if (vision != null) return error.InvalidDsv41Input;
+            var off: usize = 0;
+            while (off + p.region_rows < host.len) {
+                const sub_end = off + p.region_rows;
+                var sub_ctx = ctx.*;
+                sub_ctx.ahead_ids = ids_i32[sub_end..@min(host.len, sub_end + p.region_rows)];
+                sub_ctx.ahead_min_rows = if (ctx.ahead_min_rows > 0) @min(host.len - sub_end, p.region_rows) else 0;
+                sub_ctx.holds_point = false;
+                const part = try forwardDsv41Host(self, &sub_ctx, m, host[off..sub_end], off == 0 and is_fresh);
+                if (part.ctx != null) _ = mlx.mlx_array_free(part);
+                ctx.cache.step = sub_ctx.cache.step;
+                off = sub_end;
+            }
+            return forwardDsv41Host(self, ctx, m, host[off..], off == 0 and is_fresh);
+        }
+    }
+    return forwardDsv41Host(self, ctx, m, host, is_fresh);
+}
+
+/// Runs a host-id forward slice on Rank 0 (which already executed any needed local `resetState` above).
+/// `tp_reset` is the request-level `is_fresh` flag forwarded to TP followers so followers reset even when
+/// Rank 0's `bindRows` already consumed `bound_fresh` locally.
+fn forwardDsv41Host(self: *Trunk, ctx: *ForwardCtx, m: *dsv41_model.Model, host: []const u32, tp_reset: bool) !mlx.mlx_array {
     ProjectionBudget.trimIfPending(m);
     const st = try dsv41_model.ensureState(m);
     const n = host.len;
@@ -1046,18 +1093,38 @@ fn forwardDsv41Host(self: *Trunk, ctx: *ForwardCtx, m: *dsv41_model.Model, host:
     defer budget.end();
     if (tp.isLost()) return error.TpLost;
     if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
-        if (!reset_needed and st.tp_sync_needed) {
+        if (!tp_reset and st.tp_sync_needed) {
             try leadRestoreState(m, dsv41_state.requestOf(ctx), st, ctx.cache.end_tokens);
             st.tp_sync_needed = false;
         }
-        try leadForward(m.gpa, dsv41_state.requestOf(ctx), reset_needed, ctx.cache.end_tokens, ctx.lazy_logits, ctx.ahead_min_rows, ctx.holds_point, ctx.want_logprobs, m.greedy_head, m.use_suppress, host, ahead, ctx.vision_embeddings, ctx.vision_splice_offset);
+        try leadForward(m.gpa, dsv41_state.requestOf(ctx), tp_reset, ctx.cache.end_tokens, ctx.lazy_logits, ctx.ahead_min_rows, ctx.holds_point, ctx.want_logprobs, m.greedy_head, m.use_suppress, host, ahead, ctx.vision_embeddings, ctx.vision_splice_offset);
     }
     if (self.expert_stream) |engine| engine.beginForward();
     defer if (self.expert_stream) |engine| engine.finishForward(n);
     const vision: ?dsv41_model.VisionRows = if (ctx.vision_embeddings) |ve| .{ .rows = ve, .offset = ctx.vision_splice_offset } else null;
     const armed = m.arm(if (n == 1) .step else .prefill);
     defer armed.end();
-    if (m.ced_split != null and tailUnread(m.cfg.window, n, ctx.ahead_min_rows, ctx.holds_point) and st.verify == null) {
+    const is_state_only = m.ced_split != null and tailUnread(m.cfg.window, n, ctx.ahead_min_rows, ctx.holds_point) and st.verify == null;
+    if (dsv41_macro.canRun(m, n, vision, self.expert_stream)) {
+        _ = dsv41_model.ownBegin(m);
+        const mac = dsv41_macro.run(m, host, if (is_state_only) null else .last, self.expert_stream.?);
+        dsv41_model.ownEnd(m, self.s);
+        if (is_state_only) {
+            _ = try mac;
+            ctx.cache.step = st.n;
+            return mlx.mlx_array_new();
+        }
+        const last = try mac;
+        defer _ = mlx.mlx_array_free(last);
+        ctx.cache.step = st.n;
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        const is_picked = m.vocabSharded() and mlx.mlx_array_dtype(last) == .uint32 and mlx.mlx_array_size(last) == 1;
+        const out_shape = if (is_picked) [_]c_int{ 1, 1, 1 } else [_]c_int{ 1, 1, @intCast(m.cfg.vocab) };
+        try mlx.check(mlx.mlx_reshape(&out, last, &out_shape, 3, mlx.engine.stream()));
+        return out;
+    }
+    if (is_state_only) {
         _ = dsv41_model.ownBegin(m);
         const state_only = dsv41_plan.wideState(m, host, vision, ahead);
         dsv41_model.ownEnd(m, self.s);
@@ -1557,6 +1624,7 @@ pub fn dsv41FinishImpl(self: *Trunk, ctx: *ForwardCtx, accepted: usize) !void {
 }
 
 const dsv41_plan = @import("dsv41_plan.zig");
+const dsv41_macro = @import("dsv41_macro.zig");
 
 fn reqIdOf(req: ?*dsv41_model.Request) u64 {
     return if (req) |r| @intFromPtr(r) else 0;

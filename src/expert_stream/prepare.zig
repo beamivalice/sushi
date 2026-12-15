@@ -354,6 +354,11 @@ pub fn PrepareFor(comptime Deps: type) type {
 
         /// Joins an active `startPrefillSplit`, publishes filled slabs, and remaps `occurrences` via the split map.
         pub fn finishPrefillSplit(self: *Engine, occurrences: []const u16) !Prepared {
+            return finishPrefillSplitOn(self, occurrences, self.s);
+        }
+
+        /// `finishPrefillSplit` building the deferred split bank on stream `s` (for Cooler callers whose stream differs from `self.s`).
+        pub fn finishPrefillSplitOn(self: *Engine, occurrences: []const u16, s: mlx.mlx_stream) !Prepared {
             if (self.prefill_task) |task| {
                 const layer_idx: ?u16 = if (self.prefill_prep) |*prep| if (prep.staged) |st| st.layer else null else null;
                 const res = waitPrefillTaskWithYield(self, task, layer_idx);
@@ -382,7 +387,7 @@ pub fn PrepareFor(comptime Deps: type) type {
                 try Deps.keepRead(self, st.layer, st.scale_reads.items);
                 st.scale_reads.clearRetainingCapacity();
                 try stageEnd(self, &prepared);
-                if (prepared.ragged == null) _ = try self.stageBankOn(&prepared, self.s);
+                if (prepared.ragged == null) _ = try self.stageBankOn(&prepared, s);
             }
             const mapped = try self.allocator.alloc(u16, occurrences.len);
             errdefer self.allocator.free(mapped);

@@ -867,6 +867,10 @@ pub const Engine = struct {
         return prepare_ops.finishPrefillSplit(self, occurrences);
     }
 
+    pub fn finishPrefillSplitOn(self: *Engine, occurrences: []const u16, s: mlx.mlx_stream) !Prepared {
+        return prepare_ops.finishPrefillSplitOn(self, occurrences, s);
+    }
+
     pub fn cancelPrefillSplit(self: *Engine) void {
         prepare_ops.cancelPrefillSplit(self);
     }

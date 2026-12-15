@@ -474,6 +474,23 @@ pub fn forwardIds(xfm: *Trunk, ids: []const i32) !?mlx.mlx_array {
     return null;
 }
 
+/// Macro-prefill chunk ceiling for architectures that stream encoder layers across multiple sub-batches.
+/// Returns `base_step` when the architecture does not use macro prefill.
+pub fn macroPrefillChunkMax(xfm: *Trunk, ctx: *const model_handle.ForwardCtx, base_step: usize) usize {
+    switch (registry.handleOf(xfm)) {
+        inline else => |m, t| if (comptime rt(t).macro_prefill_chunk_max) |f| return f(m, ctx, base_step),
+    }
+    return base_step;
+}
+
+/// Forwards a host token-ID slice for macro-prefill architectures that split the span into sub-batches internally.
+pub fn forwardMacroPrefillIds(xfm: *Trunk, ctx: *model_handle.ForwardCtx, ids: []const i32) !?mlx.mlx_array {
+    switch (registry.handleOf(xfm)) {
+        inline else => |m, t| if (comptime rt(t).forward_macro_prefill_ids) |f| return try f(m, ctx, ids),
+    }
+    return null;
+}
+
 pub fn forcedToken(xfm: *Trunk, id: u32) !?mlx.mlx_array {
     switch (registry.handleOf(xfm)) {
         inline else => |m, t| if (comptime rt(t).sample_forced) |f| return f(m, id),

@@ -12,6 +12,7 @@ const dsv41_weights = @import("dsv41_weights.zig");
 const dsv41_forward = @import("dsv41_forward.zig");
 const dsv41_contract = @import("dsv41_contract.zig");
 const dsv41_plan = @import("dsv41_plan.zig");
+const dsv41_macro = @import("dsv41_macro.zig");
 const exl3 = @import("sushi_exl3");
 
 const Packed = struct {
@@ -1600,4 +1601,281 @@ test "dsv41 plan: GroupTicks.covering collapses 3D Cartesian product to 1D ortho
     try testing.expect(ticks_comp.ran > ticks.ran);
     for (1..ticks_comp.draftMax(1) + 1) |w| try testing.expect(rec_comp.drf_first_k1[w]);
     for (1..ticks_comp.draftMax(2) + 1) |w| try testing.expect(rec_comp.drf_first_k2[w]);
+}
+
+test "dsv41 macro: GPU run() matches chunked wideState+wideAhead for both final and state-only modes, and kv_offload disables macro (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    const per_expert: u64 = 256 * 128 * 3 * 64 / 128;
+    var pack = try Packed.openWithBudget("DSV41_STQ_TINY", false, 3 * 8 * per_expert);
+    defer pack.deinit();
+    const m = pack.mdl;
+    const stq = dsv41_state.stqExpertsOf(pack.loaded.xfm) orelse return error.MissingExpertStream;
+    const engine = stq.engine;
+    try testing.expect(!engine.plan.resident);
+    const split = m.ced_split orelse return error.SkipZigTest;
+    try testing.expect(split > 0 and split < m.cfg.layers);
+
+    const own = dsv41_model.ownBegin(m);
+    defer dsv41_model.ownEnd(m, own);
+    const lent = dsv41_model.lendOwn(m);
+    defer lent.end();
+
+    const sub_rows: usize = @max(@as(usize, 24), m.cfg.window);
+    const n_total: usize = 2 * sub_rows;
+    const warm_p0: usize = 5;
+    const tail_len: usize = 18; // > DECODE_ROWS_MAX (16), < sub_rows (24)
+    const n_warm: usize = 2 * sub_rows + tail_len;
+    const reach: usize = @min(@as(usize, m.cfg.max_pos), warm_p0 + n_warm + 16);
+    try testing.expect(reach >= warm_p0 + n_warm + 1);
+
+    const plans = try dsv41_plan.record(m, testing.allocator, reach, sub_rows, 0);
+    m.plans = plans;
+    try dsv41_plan.makeArenaWithBorrow(m, plans, engine);
+
+    // Verify geometry-derived macroMoeMaxRows enables merged MoE on DSV41_STQ_TINY so Band-1 merged MoE +
+    // Band-2 li+1 SSD overlap are exercised live on GPU (not silently skipped).
+    const moe_cap = dsv41_macro.macroMoeMaxRows(sub_rows, m.cfg.dim, m.cfg.moe_inter, m.layers[0].top_k, m.act, plans.layout().g, plans.layout().h);
+    try testing.expect(moe_cap > sub_rows);
+
+    const ids = try testing.allocator.alloc(u32, n_total);
+    defer testing.allocator.free(ids);
+    for (ids, 0..) |*tok, i| tok.* = @intCast((i * 11 + 5) % m.cfg.vocab);
+    const follow_tok = [_]u32{@intCast((n_total * 11 + 5) % m.cfg.vocab)};
+
+    // 1. Reference chunked prefill (wideState on sub-batch 0 + wideAhead on sub-batch 1) + 1 decode step.
+    try dsv41_model.reserveNew(m, reach);
+    try dsv41_plan.wideState(m, ids[0..sub_rows], null, &.{});
+    const ref_final = blk: {
+        const lg = try dsv41_plan.wideAhead(m, ids[sub_rows..n_total], .last, null, &.{});
+        defer _ = mlx.mlx_array_free(lg);
+        break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
+    };
+    defer testing.allocator.free(ref_final);
+    const ref_next = blk: {
+        const lg = try dsv41_plan.run(m, &follow_tok, .last, null);
+        defer _ = mlx.mlx_array_free(lg);
+        break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
+    };
+    defer testing.allocator.free(ref_next);
+    dsv41_model.resetState(m);
+
+    // 2. Macro final mode (want_opt = .last, use_merged_moe = true): matches chunked prefill logits & KV state.
+    try dsv41_model.reserveNew(m, reach);
+    const mac_final = blk: {
+        const lg = try dsv41_macro.run(m, ids, .last, engine);
+        defer _ = mlx.mlx_array_free(lg);
+        break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
+    };
+    defer testing.allocator.free(mac_final);
+    const mac_next = blk: {
+        const lg = try dsv41_plan.run(m, &follow_tok, .last, null);
+        defer _ = mlx.mlx_array_free(lg);
+        break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
+    };
+    defer testing.allocator.free(mac_next);
+    try testing.expectEqual(ref_final.len, mac_final.len);
+    for (ref_final, mac_final) |a, b| try testing.expectApproxEqAbs(a, b, 1e-2);
+    for (ref_next, mac_next) |a, b| try testing.expectApproxEqAbs(a, b, 1e-2);
+    dsv41_model.resetState(m);
+
+    // 3. Macro state-only mode (want_opt = null): leaves identical encoder + split-compressor KV state so a
+    //    subsequent `> window`-row chunk (the CED state-only contract) produces identical logits.
+    const follow_wide_len: usize = @min(sub_rows, @max(m.cfg.window + 4, 18));
+    try testing.expect(follow_wide_len > m.cfg.window);
+    try testing.expect(reach >= n_total + follow_wide_len);
+    const follow_wide = try testing.allocator.alloc(u32, follow_wide_len);
+    defer testing.allocator.free(follow_wide);
+    for (follow_wide, 0..) |*tok, i| tok.* = @intCast(((n_total + i) * 11 + 5) % m.cfg.vocab);
+
+    try dsv41_model.reserveNew(m, reach);
+    try dsv41_plan.wideState(m, ids[0..sub_rows], null, &.{});
+    try dsv41_plan.wideState(m, ids[sub_rows..n_total], null, &.{});
+    const ref_state_next = blk: {
+        const lg = try dsv41_plan.wideAhead(m, follow_wide, .last, null, &.{});
+        defer _ = mlx.mlx_array_free(lg);
+        break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
+    };
+    defer testing.allocator.free(ref_state_next);
+    dsv41_model.resetState(m);
+
+    try dsv41_model.reserveNew(m, reach);
+    const mac_state_lg = try dsv41_macro.run(m, ids, null, engine);
+    try testing.expect(mac_state_lg.ctx == null);
+    const mac_state_next = blk: {
+        const lg = try dsv41_plan.wideAhead(m, follow_wide, .last, null, &.{});
+        defer _ = mlx.mlx_array_free(lg);
+        break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
+    };
+    defer testing.allocator.free(mac_state_next);
+    for (ref_state_next, mac_state_next) |a, b| try testing.expectApproxEqAbs(a, b, 1e-2);
+    dsv41_model.resetState(m);
+
+    // 4. Warm odd p0 > 0 + K = 3 non-multiple N (`subs = [24, 24, 18]`): exercises warm odd p0 pend_kv/pend_gate,
+    //    merged MoE across K=3 sub-batches, Band-2 li+1 SSD overlap, and trailing partial sub-batch.
+    const warm_ids = try testing.allocator.alloc(u32, warm_p0 + n_warm);
+    defer testing.allocator.free(warm_ids);
+    for (warm_ids, 0..) |*tok, i| tok.* = @intCast((i * 13 + 7) % m.cfg.vocab);
+    const warm_follow = [_]u32{@intCast(((warm_p0 + n_warm) * 13 + 7) % m.cfg.vocab)};
+
+    try dsv41_model.reserveNew(m, reach);
+    {
+        const pre = try dsv41_plan.run(m, warm_ids[0..warm_p0], .last, null);
+        _ = mlx.mlx_array_free(pre);
+    }
+    try dsv41_plan.wideState(m, warm_ids[warm_p0 .. warm_p0 + sub_rows], null, &.{});
+    try dsv41_plan.wideState(m, warm_ids[warm_p0 + sub_rows .. warm_p0 + 2 * sub_rows], null, &.{});
+    const wref_final = blk: {
+        const lg = try dsv41_plan.wideAhead(m, warm_ids[warm_p0 + 2 * sub_rows ..], .last, null, &.{});
+        defer _ = mlx.mlx_array_free(lg);
+        break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
+    };
+    defer testing.allocator.free(wref_final);
+    const wref_next = blk: {
+        const lg = try dsv41_plan.run(m, &warm_follow, .last, null);
+        defer _ = mlx.mlx_array_free(lg);
+        break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
+    };
+    defer testing.allocator.free(wref_next);
+    dsv41_model.resetState(m);
+
+    try dsv41_model.reserveNew(m, reach);
+    defer dsv41_model.resetState(m);
+    {
+        const pre = try dsv41_plan.run(m, warm_ids[0..warm_p0], .last, null);
+        _ = mlx.mlx_array_free(pre);
+    }
+    const wmac_final = blk: {
+        const lg = try dsv41_macro.run(m, warm_ids[warm_p0..], .last, engine);
+        defer _ = mlx.mlx_array_free(lg);
+        break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
+    };
+    defer testing.allocator.free(wmac_final);
+    const wmac_next = blk: {
+        const lg = try dsv41_plan.run(m, &warm_follow, .last, null);
+        defer _ = mlx.mlx_array_free(lg);
+        break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
+    };
+    defer testing.allocator.free(wmac_next);
+    try testing.expectEqual(wref_final.len, wmac_final.len);
+    for (wref_final, wmac_final) |a, b| try testing.expectApproxEqAbs(a, b, 1e-2);
+    for (wref_next, wmac_next) |a, b| try testing.expectApproxEqAbs(a, b, 1e-2);
+
+    // 5. Reject rem <= DECODE_ROWS_MAX directly in run() as well as staticEligible guards.
+    try testing.expectError(error.Dsv41NoCedSplit, dsv41_macro.run(m, warm_ids[0 .. 2 * sub_rows + 4], .last, engine));
+    if (dsv41_macro.staticEligible(m, engine)) {
+        {
+            const saved_kv = m.kv_offload;
+            defer m.kv_offload = saved_kv;
+            var dummy_kv: @typeInfo(@typeInfo(@TypeOf(m.kv_offload)).optional.child).pointer.child = undefined;
+            m.kv_offload = &dummy_kv;
+            try testing.expect(!dsv41_macro.staticEligible(m, engine));
+        }
+        {
+            const saved_ds = m.dspark;
+            defer m.dspark = saved_ds;
+            m.dspark = @as(@typeInfo(@TypeOf(m.dspark)).optional.child, undefined);
+            try testing.expect(!dsv41_macro.staticEligible(m, engine));
+        }
+        {
+            const saved_al = engine.layers[0].aliased;
+            defer engine.layers[0].aliased = saved_al;
+            engine.layers[0].aliased = true;
+            try testing.expect(!dsv41_macro.staticEligible(m, engine));
+        }
+        {
+            const saved_gr = engine.layers[0].grouped;
+            defer engine.layers[0].grouped = saved_gr;
+            engine.layers[0].grouped = null;
+            try testing.expect(!dsv41_macro.staticEligible(m, engine));
+        }
+        if (m.cfg.engram.n > 0) {
+            const saved_h = m.hash;
+            defer m.hash = saved_h;
+            m.hash = null;
+            try testing.expect(!dsv41_macro.staticEligible(m, engine));
+        }
+    }
+}
+
+test "dsv41 macro: GPU cross-sub-batch tail concat (last_sb.len < window) with warm odd p0 matches wideState+wideAhead (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    const per_expert: u64 = 256 * 128 * 3 * 64 / 128;
+    var pack = try Packed.openWithBudget("DSV41_STQ_TINY", false, 3 * 8 * per_expert);
+    defer pack.deinit();
+    const m = pack.mdl;
+    const stq = dsv41_state.stqExpertsOf(pack.loaded.xfm) orelse return error.MissingExpertStream;
+    const engine = stq.engine;
+    try testing.expect(!engine.plan.resident);
+    const split = m.ced_split orelse return error.SkipZigTest;
+    try testing.expect(split > 0 and split < m.cfg.layers);
+
+    // Set window=20 (> DECODE_ROWS_MAX=16, < sub_rows=24) so last_sb.len=18 exercises cross-sub-batch tail concat
+    // (`prev_sb[22..24] ++ last_sb[0..18]`) while staying strictly wide (> 16 rows).
+    m.cfg.window = 20;
+    const own = dsv41_model.ownBegin(m);
+    defer dsv41_model.ownEnd(m, own);
+    const lent = dsv41_model.lendOwn(m);
+    defer lent.end();
+
+    const sub_rows: usize = 24;
+    const warm_p0: usize = 5;
+    const tail_len: usize = 18;
+    const n_warm: usize = 2 * sub_rows + tail_len; // 66 = 24 + 24 + 18 = 23 + 22 + 21
+    const reach: usize = @min(@as(usize, m.cfg.max_pos), warm_p0 + n_warm + 16);
+    try testing.expect(reach >= warm_p0 + n_warm + 1);
+
+    const plans = try dsv41_plan.record(m, testing.allocator, reach, sub_rows, 0);
+    m.plans = plans;
+    try dsv41_plan.makeArenaWithBorrow(m, plans, engine);
+    try testing.expect(dsv41_macro.macroMoeMaxRows(sub_rows, m.cfg.dim, m.cfg.moe_inter, m.layers[0].top_k, m.act, plans.layout().g, plans.layout().h) > sub_rows);
+
+    const ids = try testing.allocator.alloc(u32, warm_p0 + n_warm);
+    defer testing.allocator.free(ids);
+    for (ids, 0..) |*tok, i| tok.* = @intCast((i * 17 + 3) % m.cfg.vocab);
+    const follow = [_]u32{@intCast(((warm_p0 + n_warm) * 17 + 3) % m.cfg.vocab)};
+
+    // Reference: 23 + 22 + 21 = 66 (every chunk > window=20 and <= sub_rows=24, exact same CED floor = warm_p0 + 66 - 20).
+    try dsv41_model.reserveNew(m, reach);
+    {
+        const pre = try dsv41_plan.run(m, ids[0..warm_p0], .last, null);
+        _ = mlx.mlx_array_free(pre);
+    }
+    try dsv41_plan.wideState(m, ids[warm_p0 .. warm_p0 + 23], null, &.{});
+    try dsv41_plan.wideState(m, ids[warm_p0 + 23 .. warm_p0 + 45], null, &.{});
+    const ref_final = blk: {
+        const lg = try dsv41_plan.wideAhead(m, ids[warm_p0 + 45 ..], .last, null, &.{});
+        defer _ = mlx.mlx_array_free(lg);
+        break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
+    };
+    defer testing.allocator.free(ref_final);
+    const ref_next = blk: {
+        const lg = try dsv41_plan.run(m, &follow, .last, null);
+        defer _ = mlx.mlx_array_free(lg);
+        break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
+    };
+    defer testing.allocator.free(ref_next);
+    dsv41_model.resetState(m);
+
+    // Macro: subs = [24, 24, 18] with last_sb.len = 18 < window = 20 -> cross-sub-batch tail concat!
+    try dsv41_model.reserveNew(m, reach);
+    defer dsv41_model.resetState(m);
+    {
+        const pre = try dsv41_plan.run(m, ids[0..warm_p0], .last, null);
+        _ = mlx.mlx_array_free(pre);
+    }
+    const mac_final = blk: {
+        const lg = try dsv41_macro.run(m, ids[warm_p0..], .last, engine);
+        defer _ = mlx.mlx_array_free(lg);
+        break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
+    };
+    defer testing.allocator.free(mac_final);
+    const mac_next = blk: {
+        const lg = try dsv41_plan.run(m, &follow, .last, null);
+        defer _ = mlx.mlx_array_free(lg);
+        break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
+    };
+    defer testing.allocator.free(mac_next);
+    try testing.expectEqual(ref_final.len, mac_final.len);
+    for (ref_final, mac_final) |a, b| try testing.expectApproxEqAbs(a, b, 1e-2);
+    for (ref_next, mac_next) |a, b| try testing.expectApproxEqAbs(a, b, 1e-2);
 }

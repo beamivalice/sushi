@@ -14,6 +14,7 @@ const log = @import("../log.zig");
 const timeline = @import("../timeline_trace.zig");
 const builtin = @import("builtin");
 const cfg_mod = @import("dsv41_config.zig");
+pub const cfg_mod_max_engram = cfg_mod.max_engram;
 const mlx_pages = @import("../mlx_pages.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const qat_mod = @import("dsv41_qat.zig");
@@ -1892,6 +1893,8 @@ pub const Pass = struct {
     /// The prompt tokens after this chunk, whose Engram rows are read while the chunk runs (`aheadEngram`).
     ahead: []const u32 = &.{},
     ahead_started: bool = false,
+    /// Optional row count reported to `reportChunk` when the pass replays only a CED tail (`dsv41_macro.run`).
+    report_rows: usize = 0,
     /// `[L]` bool, the rows inside an image span (none for text): they route by the image bias and take no Engram write.
     img: A = none,
     /// In-flight speculative streamed layers (`1..4` deep on Cooler without `PassFixed`, else `1`).
@@ -4594,7 +4597,7 @@ fn preparePassHead(m: *Model, p: *Pass, want: Want) !A {
 pub fn advancePass(m: *Model, p: *Pass) !void {
     const c = &m.cfg;
     const L = p.ids.len;
-    reportChunk(m, L);
+    reportChunk(m, if (p.report_rows != 0) p.report_rows else L);
     p.st.n = p.p0 + L;
     if (p.st.ds.len > 0) {
         var msc = m.scope();
