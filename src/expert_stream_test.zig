@@ -1594,6 +1594,73 @@ test "expert stream stageEnd partial lease OOM releases leases, aborts remaining
     try expectReadySlotsHoldTheirExperts(eng, fx.source_file);
 }
 
+// Proof anchor: `proof/expert-stream/PrefetchGovernor.lean` (`premature_end`, `callback_gate`).
+test "expert stream stageEnd rejects premature finalization when scales or required group stages are unread" {
+    const t = std.testing;
+    const base_marks = fill_marks.live.load(.acquire);
+    var fx: OneSlotPools = undefined;
+    try fx.open(t.allocator);
+    defer fx.close();
+    const eng = &fx.eng;
+    const layer = &eng.layers[1];
+    const gl = layer.grouped.?;
+
+    // 1. Calling stageEnd immediately (done == 0, scales + groups skipped) fails and aborts cleanly.
+    {
+        gl.resetCaches();
+        var p = try eng.prepareHostStagedRanged(1, &.{ 0, 1, 2, 3 });
+        defer p.deinit();
+        try t.expect(p.staged.?.admitted.items.len > 0);
+        try t.expectError(error.StagedFillIncomplete, eng.stageEnd(&p));
+        try t.expect(p.staged.?.ended);
+        for (layer.slabs) |op| try t.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
+        for (eng.grouped_union) |op| try t.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
+        for (gl.caches[0..gl.groups.count]) |*cache| {
+            for (cache.ready) |flag| try t.expect(!flag);
+        }
+        try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+        // Second stageEnd is a safe no-op; subsequent stageScales/stageGroup reject ended route.
+        try eng.stageEnd(&p);
+        try t.expectError(error.StagedFillEnded, eng.stageScales(&p));
+        try t.expectError(error.StagedFillEnded, eng.stageGroup(&p, 0));
+    }
+
+    // 2. Calling stageEnd after stageScales alone (required group reads skipped) fails and aborts cleanly.
+    {
+        gl.resetCaches();
+        var p = try eng.prepareHostStagedRanged(1, &.{ 0, 1, 2, 3 });
+        defer p.deinit();
+        try eng.stageScales(&p);
+        try t.expectError(error.StagedFillIncomplete, eng.stageEnd(&p));
+        try t.expect(p.staged.?.ended);
+        for (gl.caches[0..gl.groups.count]) |*cache| {
+            for (cache.ready) |flag| try t.expect(!flag);
+        }
+        try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+    }
+
+    // 3. Calling stageEnd after stageGroup alone (scales skipped) fails and aborts cleanly.
+    {
+        gl.resetCaches();
+        var p = try eng.prepareHostStagedRanged(1, &.{ 0, 1, 2, 3 });
+        defer p.deinit();
+        for (0..p.staged.?.groups) |g| try eng.stageGroup(&p, g);
+        try t.expectError(error.StagedFillIncomplete, eng.stageEnd(&p));
+        try t.expect(p.staged.?.ended);
+        for (gl.caches[0..gl.groups.count]) |*cache| {
+            for (cache.ready) |flag| try t.expect(!flag);
+        }
+        try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+    }
+
+    // 4. Subsequent properly ordered staged route succeeds cleanly.
+    var ok = try eng.prepareHostWide(1, &.{ 0, 1, 2, 3 });
+    ok.deinit();
+    eng.drainPendingReaders();
+    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+    try expectReadySlotsHoldTheirExperts(eng, fx.source_file);
+}
+
 test "expert stream prepareSplit hitting SlabLeased mid-acquisition wedges zero slabs and preserves caches" {
     const t = std.testing;
     const base_marks = fill_marks.live.load(.acquire);

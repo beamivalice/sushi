@@ -414,7 +414,8 @@ pub const Engine = struct {
         const fds = try allocator.alloc(std.c.fd_t, engine.store.fileCount());
         for (fds, 0..) |*fd, i| fd.* = engine.store.fdAt(i);
         engine.fds = fds;
-        const min_bounce: usize = @intCast(io_mod.pageRoundUp(engine.store.maxSpanBytes() + io_mod.pageSize()));
+        const max_span_padded = try std.math.add(u64, engine.store.maxSpanBytes(), @as(u64, @intCast(io_mod.pageSize())));
+        const min_bounce: usize = std.math.cast(usize, try io_mod.checkedPageRoundUp(max_span_padded)) orelse return error.Overflow;
         const bounce_cap = @max(opts.bounce_size, min_bounce);
         const coalesce_max = @max(COALESCE_MAX, @as(u64, bounce_cap));
         engine.io_pool = try io_mod.FillPool.create(allocator, .{
@@ -1146,6 +1147,8 @@ pub const Engine = struct {
         return prepare_ops.stageGroup(self, p, g);
     }
 
+    /// Publishes and leases a staged route once all required scale and group stages have completed;
+    /// aborts cleanly with `error.StagedFillIncomplete` if called prematurely.
     pub fn stageEnd(self: *Engine, p: *Prepared) !void {
         return prepare_ops.stageEnd(self, p);
     }

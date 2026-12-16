@@ -395,6 +395,8 @@ pub fn PrepareFor(comptime Deps: type) type {
             if (prepared.staged) |st| {
                 try Deps.keepRead(self, st.layer, st.scale_reads.items);
                 st.scale_reads.clearRetainingCapacity();
+                st.done_mask |= requiredStagesMask(st);
+                st.done = @popCount(st.done_mask);
                 try stageEnd(self, &prepared);
                 if (prepared.ragged == null) _ = try self.stageBankOn(&prepared, s);
             }
@@ -859,14 +861,37 @@ pub fn PrepareFor(comptime Deps: type) type {
             return prepareHostStaged(self, layer_index, occurrences);
         }
 
+        comptime {
+            std.debug.assert(1 + quant.rate_group_limit <= @bitSizeOf(usize));
+        }
+
+        inline fn stageBit(stage: usize) usize {
+            std.debug.assert(stage < @bitSizeOf(usize));
+            return @as(usize, 1) << @intCast(stage);
+        }
+
+        /// Bitmask of stages that must complete before `stageEnd` may publish cold admissions as ready:
+        /// stage 0 whenever scales or any cold admission require reading, plus each group stage `1 + g`
+        /// with non-empty trellis spans.
+        fn requiredStagesMask(st: *const Staged) usize {
+            var req: usize = 0;
+            if (st.misses > 0 or st.spans[0].items.len > 0 or st.scale_reads.items.len > 0) req |= stageBit(0);
+            for (0..st.groups) |g| {
+                if (st.spans[1 + g].items.len > 0) req |= stageBit(1 + g);
+            }
+            return req;
+        }
+
         /// Reads stage 0 of a staged route: the scales of every miss.
         pub fn stageScales(self: *Engine, p: *Prepared) !void {
             const st = p.staged orelse return;
-            if (st.done >= 1) return;
+            if (st.ended) return error.StagedFillEnded;
+            if ((st.done_mask & stageBit(0)) != 0) return;
             try runFill(self, st.layer, st.spans[0].items, .{ .misses = st.misses, .overlap_mode = if (p.workspace) "union_overflow" else "fallback" });
             try Deps.keepRead(self, st.layer, st.scale_reads.items);
             st.scale_reads.clearRetainingCapacity();
-            st.done = 1;
+            st.done_mask |= stageBit(0);
+            st.done = @popCount(st.done_mask);
             st.unmark(0);
         }
 
@@ -879,17 +904,28 @@ pub fn PrepareFor(comptime Deps: type) type {
         /// Reads rate group `g`'s trellis of a staged route.
         pub fn stageGroup(self: *Engine, p: *Prepared, g: usize) !void {
             const st = p.staged orelse return;
+            if (st.ended) return error.StagedFillEnded;
+            if (g >= st.groups) return error.ExpertGroupOutOfRange;
+            const bit = stageBit(1 + g);
+            if ((st.done_mask & bit) != 0) return;
             if (st.spans[1 + g].items.len > 0) try runFill(self, st.layer, st.spans[1 + g].items, .{ .misses = st.misses, .overlap_mode = if (p.workspace) "union_overflow" else "fallback" });
-            st.done = 2 + g;
+            st.done_mask |= bit;
+            st.done = @popCount(st.done_mask);
             st.unmark(1 + g);
         }
 
         /// Every stage has landed: the admitted misses are ready, the slabs published and leased for the route.
+        /// Fails with `error.StagedFillIncomplete` and aborts cleanly if any required scale or group stage has not completed.
         pub fn stageEnd(self: *Engine, p: *Prepared) !void {
             const st = p.staged orelse return;
             if (st.ended) return;
-            st.done = st.stages();
             const layer = &self.layers[st.layer];
+            const required = requiredStagesMask(st);
+            if ((st.done_mask & required) != required) {
+                st.abort(layer.slabs, self.grouped_union);
+                st.ended = true;
+                return error.StagedFillIncomplete;
+            }
             var held: [HELD_MAX]?HeldLease = @splat(null);
             var leased: usize = 0;
             errdefer {
@@ -906,6 +942,8 @@ pub fn PrepareFor(comptime Deps: type) type {
             };
             for (st.admitted.items) |pair| st.gl.caches[pair[0]].markReady(pair[1]);
             p.held = held;
+            st.done_mask |= required;
+            st.done = st.stages();
             st.ended = true;
             self.fill_experts_total += st.misses;
             for (st.spans[0..st.stages()]) |list| for (list.items) |span_value| {

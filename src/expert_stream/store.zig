@@ -573,7 +573,7 @@ test "ExpertStore.maxSpanBytes uses strided on-disk file length for TP slices" {
     // Logical TP4 slice: 4 outer strips * 4 MiB = 16 MiB, strided across 16 MiB rows -> 3 * 16 + 4 = 52 MiB on disk.
     const piece: u64 = 4 * 1024 * 1024;
     const stride: u64 = 16 * 1024 * 1024;
-    const spans = [_]SourceSpan{
+    var spans = [_]SourceSpan{
         .{ .file = 0, .offset = 0, .len = 4 * piece, .strided = .{ .outer = 4, .piece = piece, .stride = stride } },
     };
     const store: ExpertStore = .{

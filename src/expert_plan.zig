@@ -24,7 +24,9 @@ pub const TensorLayout = struct {
         const len = self.tensor_bytes / self.experts;
         const base = std.math.add(u64, self.data_offset, self.tensor_offset) catch return error.InvalidExpertTensor;
         const delta = std.math.mul(u64, expert, len) catch return error.InvalidExpertTensor;
-        return .{ .offset = std.math.add(u64, base, delta) catch return error.InvalidExpertTensor, .len = len };
+        const start = std.math.add(u64, base, delta) catch return error.InvalidExpertTensor;
+        _ = std.math.add(u64, start, len) catch return error.InvalidExpertTensor;
+        return .{ .offset = start, .len = len };
     }
 };
 
@@ -1215,4 +1217,32 @@ test "R4M-09: parseCacheProfile rejects zero experts and a profile for the wrong
     const t = std.testing;
     try t.expect(parseCacheProfile(t.allocator, "{\"version\":1,\"layers\":[[100]]}", 1, 0) == null);
     try t.expect(parseCacheProfile(t.allocator, "{\"version\":1,\"layers\":[]}", 0, 2) == null);
+}
+
+// Proof anchor: `proof/expert-stream/ExpertPlacement.lean` (`unchecked_end`, `span_end`).
+test "TensorLayout.expertSpan rejects exclusive end exceeding u64 max" {
+    const t = std.testing;
+    const overflow_layout: TensorLayout = .{
+        .data_offset = std.math.maxInt(u64),
+        .tensor_offset = 0,
+        .tensor_bytes = 2,
+        .experts = 1,
+    };
+    try t.expectError(error.InvalidExpertTensor, overflow_layout.expertSpan(0));
+
+    // Exact boundary: start + len == maxInt(u64) succeeds; +1 fails.
+    const exact_layout: TensorLayout = .{
+        .data_offset = std.math.maxInt(u64) - 2,
+        .tensor_offset = 0,
+        .tensor_bytes = 2,
+        .experts = 1,
+    };
+    try t.expectEqual(Span{ .offset = std.math.maxInt(u64) - 2, .len = 2 }, try exact_layout.expertSpan(0));
+    const one_past: TensorLayout = .{
+        .data_offset = std.math.maxInt(u64) - 1,
+        .tensor_offset = 0,
+        .tensor_bytes = 2,
+        .experts = 1,
+    };
+    try t.expectError(error.InvalidExpertTensor, one_past.expertSpan(0));
 }

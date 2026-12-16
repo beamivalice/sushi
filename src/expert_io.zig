@@ -17,9 +17,19 @@ pub fn pageSize() usize {
     return std.heap.pageSize();
 }
 
+pub fn checkedRoundUp(n: u64, unit: u64) error{Overflow}!u64 {
+    std.debug.assert(unit > 0);
+    const rem = n % unit;
+    if (rem == 0) return n;
+    return std.math.add(u64, n, unit - rem);
+}
+
+pub fn checkedPageRoundUp(n: u64) error{Overflow}!u64 {
+    return checkedRoundUp(n, @intCast(pageSize()));
+}
+
 pub fn pageRoundUp(n: u64) u64 {
-    const p: u64 = @intCast(pageSize());
-    return (n + p - 1) / p * p;
+    return checkedPageRoundUp(n) catch std.math.maxInt(u64);
 }
 
 pub fn pageRoundDown(n: u64) u64 {
@@ -232,7 +242,7 @@ fn effectiveCoalesceBound(spans: []const FillSpan, max_bytes: u64) u64 {
     if (eff >= max_bytes) return max_bytes;
     var largest: u64 = 0;
     for (spans) |s| largest = @max(largest, checkedSpanFileLen(s) orelse 0);
-    return @max(eff, @min(max_bytes, largest));
+    return @min(max_bytes, @max(eff, largest));
 }
 
 pub const FillPlan = struct {
@@ -594,7 +604,8 @@ pub const FillPool = struct {
         const w = &self.workers[worker];
         if (w.bounce.len >= len) return w.bounce;
         if (len > self.opts.bounce_cap) return null;
-        const want: usize = @intCast(pageRoundUp(len));
+        const want_u64 = checkedPageRoundUp(len) catch return null;
+        const want = std.math.cast(usize, want_u64) orelse return null;
         const fresh = self.allocator.alignedAlloc(u8, .fromByteUnits(align_bytes), want) catch return null;
         if (w.bounce.len != 0) self.allocator.free(w.bounce);
         w.bounce = fresh;
@@ -670,7 +681,9 @@ pub const FillPool = struct {
             }
             read_offset = pageRoundDown(job.offset);
             head = @intCast(job.offset - read_offset);
-            var want: usize = @intCast(pageRoundUp(@as(u64, head) + job.len));
+            const padded = std.math.add(u64, @as(u64, head), job.len) catch null;
+            const want_u64 = if (padded) |p| checkedPageRoundUp(p) catch null else null;
+            var want: usize = if (want_u64) |w| std.math.cast(usize, w) orelse std.math.maxInt(usize) else std.math.maxInt(usize);
             self.mu.lockUncancelable(io);
             var buf = self.bounceFor(worker, want);
             if (buf == null and want > self.opts.bounce_cap) {
@@ -973,9 +986,11 @@ pub const PageSlab = struct {
         if (len == 0) return error.SlabEmpty;
         const slab = try allocator.create(PageSlab);
         errdefer allocator.destroy(slab);
+        const mapped_u64 = try checkedPageRoundUp(len);
+        const mapped_len = std.math.cast(usize, mapped_u64) orelse return error.Overflow;
         const mapped = try std.posix.mmap(
             null,
-            @intCast(pageRoundUp(len)),
+            mapped_len,
             .{ .READ = true, .WRITE = true },
             .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
             -1,
@@ -3300,4 +3315,40 @@ test "expert io FillPool timeline trace emits ssd.pread with layer/dev/batch_id 
     try t.expect(std.mem.indexOf(u8, data, "\"layer\":7") != null);
     try t.expect(std.mem.indexOf(u8, data, "\"batch_id\":") != null);
     try t.expect(std.mem.indexOf(u8, data, "\"dev\":\"") != null);
+}
+
+// Proof anchor: `proof/expert-stream/ExpertPlacement.lean` (`intermediate_overflow`, `shaped_overflow_witness`),
+// `proof/expert-stream/PrefetchGovernor.lean` (`effective_fused`, `large_span_exception`).
+test "expert io: checkedRoundUp avoids u64 intermediate overflow and effectiveCoalesceBound matches effective_fused" {
+    const t = std.testing;
+    const p: u64 = @intCast(pageSize());
+
+    // Exact Lean witness: 2 * 13421773 * 22369621 * 30720 == 2^64 - 4096 (already 4096-aligned).
+    const stride = try std.math.mul(u64, 2 * 13421773, 22369621);
+    const witness = try std.math.mul(u64, stride, 30720);
+    try t.expectEqual(std.math.maxInt(u64) - 4095, witness);
+    try t.expectEqual(witness, try checkedRoundUp(witness, 4096));
+    try t.expectError(error.Overflow, checkedRoundUp(witness + 1, 4096));
+
+    // Runtime pageSize() boundary: max aligned multiple succeeds, +1 returns Overflow, pageRoundUp never wraps/panics.
+    const max_aligned = std.math.maxInt(u64) - (p - 1);
+    try t.expectEqual(max_aligned, try checkedPageRoundUp(max_aligned));
+    try t.expectEqual(max_aligned, pageRoundUp(max_aligned));
+    try t.expectError(error.Overflow, checkedPageRoundUp(max_aligned + 1));
+    try t.expectEqual(std.math.maxInt(u64), pageRoundUp(max_aligned + 1));
+    try t.expectError(error.Overflow, PageSlab.create(t.allocator, @intCast(max_aligned + 1)));
+
+    // PrefetchGovernor.effective_fused + large_span_exception: @min(requested, @max(window, largest)).
+    const gov = ssd_io_governor.global();
+    gov.acquireKvOffload();
+    defer gov.releaseKvOffload();
+    var dummy: [1]u8 = .{0};
+    const small = [_]FillSpan{.{ .file = 0, .offset = 0, .len = 256 * 1024, .dst = &dummy }};
+    const large = [_]FillSpan{.{ .file = 0, .offset = 0, .len = 1024 * 1024, .dst = &dummy }};
+    const huge = [_]FillSpan{.{ .file = 0, .offset = 0, .len = 32 * 1024 * 1024, .dst = &dummy }};
+    try t.expectEqual(@as(u64, 512 * 1024), effectiveCoalesceBound(&small, 16 * 1024 * 1024));
+    try t.expectEqual(@as(u64, 1024 * 1024), effectiveCoalesceBound(&large, 16 * 1024 * 1024));
+    try t.expectEqual(@as(u64, 16 * 1024 * 1024), effectiveCoalesceBound(&huge, 16 * 1024 * 1024));
+    // Early return when requested <= window (256 KiB <= 512 KiB).
+    try t.expectEqual(@as(u64, 256 * 1024), effectiveCoalesceBound(&huge, 256 * 1024));
 }

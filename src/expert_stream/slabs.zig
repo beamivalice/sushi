@@ -57,9 +57,10 @@ pub const SlabOperand = struct {
 
     pub fn createFlatWithSlab(allocator: std.mem.Allocator, elems: usize, dtype: mlx.mlx_dtype, elem_bytes: u8, s: mlx.mlx_stream, backing: ?[]align(io_mod.align_bytes) u8) !SlabOperand {
         if (elems == 0 or elems > std.math.maxInt(c_int) or elem_bytes == 0) return error.InvalidExpertGeometry;
-        const stride = elems * elem_bytes;
+        const stride = try std.math.mul(usize, elems, elem_bytes);
         const slab = if (backing) |buf| blk: {
-            if (buf.len < io_mod.pageRoundUp(stride)) return error.InvalidExpertGeometry;
+            const need = try io_mod.checkedPageRoundUp(stride);
+            if (buf.len < need) return error.InvalidExpertGeometry;
             break :blk try io_mod.PageSlab.createAliased(allocator, buf);
         } else try io_mod.PageSlab.create(allocator, stride);
         errdefer slab.destroy();
@@ -90,7 +91,8 @@ pub const SlabOperand = struct {
         }
         const total = try std.math.mul(usize, stride, count);
         const slab = if (backing) |buf| blk: {
-            if (buf.len < io_mod.pageRoundUp(total)) return error.InvalidExpertGeometry;
+            const need = try io_mod.checkedPageRoundUp(total);
+            if (buf.len < need) return error.InvalidExpertGeometry;
             break :blk try io_mod.PageSlab.createAliased(allocator, buf);
         } else try io_mod.PageSlab.create(allocator, total);
         errdefer slab.destroy();
@@ -1135,4 +1137,22 @@ test "GroupedLayer sizePools handles maxInt(u64) budget without u64 multiplicati
     try gl.sizePools(std.math.maxInt(u64));
     try t.expectEqual(@as(u32, 16), gl.slots[0]);
     try t.expectEqual(@as(u32, 16), gl.slots[1]);
+}
+
+// Proof anchor: `proof/expert-stream/ExpertPlacement.lean` (`shaped_overflow_witness`, `intermediate_overflow`).
+test "SlabOperand.createShapedWithSlab handles 2^64 - 4096 witness without intermediate u64 overflow" {
+    const t = std.testing;
+    var backing: [io_mod.align_bytes]u8 align(io_mod.align_bytes) = undefined;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    // Exact Lean witness: 30720 * (2 * 13421773 * 22369621) == 2^64 - 4096.
+    // On 4 KiB pages checkedPageRoundUp returns 2^64 - 4096 (> backing.len -> InvalidExpertGeometry);
+    // on 16 KiB pages it returns error.Overflow. Neither panics or wraps.
+    const res = SlabOperand.createShapedWithSlab(t.allocator, 30720, &.{ 13421773, 22369621 }, .bfloat16, 2, s, &backing);
+    if (io_mod.pageSize() == 4096) {
+        try t.expectError(error.InvalidExpertGeometry, res);
+    } else {
+        try t.expectError(error.Overflow, res);
+    }
 }
