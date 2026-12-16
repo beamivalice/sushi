@@ -47,7 +47,7 @@ bento pack --model <source dir> --out <pack dir> [options]
 | `--pin-pass <A>` | 64 | positions on each side of the wrap that the search's first pass covers, a multiple of 16 from 16 to 128; 128 is the full pass, a smaller A is faster and changes the pack bytes ([pin pass](#pin-pass)); `stq-pair1` counts A/2 pairs |
 | `--layer-cooldown <s>` | 0 | seconds the encoder rests (Qwen, GLM and MiMo only; Hy4-Flash, DeepSeek-V4.1 and Step-5 refuse it, as every flag only the generic driver reads, by name), CPU and GPU idle, after each written layer; 0 is no rest, and no rest length paid on an M5 Max (see Calibration capture); the pack bytes and the resume key do not depend on it, so a resumed run may change it |
 | `--cpu-threads <n>` | all cores | cap on the CPU count every pool is sized from (prep, target, feed, the trunk rounding and the search workers); at least 1, a value above the core count is the core count; the pack bytes do not depend on it |
-| `--resume` | off | continue an interrupted conversion in `--out` |
+| `--resume` | off | continue an interrupted conversion in `--out`. Mixed PAIR1 conversions started with the K2.75 cutoff must restart in a fresh directory. |
 
 A bad value or an unknown argument exits with an error before anything runs. So do a rate plan or `--experts-k` rate the
 search cannot run (odd, or below 1.5), a missing `--rate-plan` file (`RatePlanFileMissing`), and, for a run that reads them

@@ -424,7 +424,8 @@ test "EXL3 shard stamp enforces W18 rate floor and W16+18 mixed stamps" {
     config.expert_quant_rate = .{ .n = 64 };
     config.expert_quant_codebook = .pair1;
     config.expert_quant_window = .w18;
-    config.expert_quant_rates = exl3.format.RateSet.range(.{ .n = 44 }, .{ .n = 64 });
+    const pair_rates = exl3.codebook_tables.lookup("pair1-w16-v1").?.rates();
+    config.expert_quant_rates = pair_rates & (~@as(u128, 0) << (44 / 2));
 
     try source.stamps.put("expert.safetensors", .{ .k = "2.75", .codebook = "pair1", .window = "18" });
     try validateShardStamps(&source, &config);
@@ -432,7 +433,7 @@ test "EXL3 shard stamp enforces W18 rate floor and W16+18 mixed stamps" {
     try std.testing.expectError(error.Exl3ShardStampMismatch, validateShardStamps(&source, &config));
 
     config.expert_quant_window = .w16_18;
-    config.expert_quant_rates = exl3.format.RateSet.range(.{ .n = 24 }, .{ .n = 64 });
+    config.expert_quant_rates = pair_rates;
     try source.stamps.put("expert.safetensors", .{ .k = "2.75", .codebook = "pair1", .window = "16" });
     try validateShardStamps(&source, &config);
     try source.stamps.put("expert.safetensors", .{ .k = "3", .codebook = "pair1", .window = "18" });

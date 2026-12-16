@@ -191,7 +191,7 @@ fn policyKey(allocator: std.mem.Allocator, opts: Options, bits: u32, group: u32)
     var i8_buf: [24]u8 = undefined;
     const i8_tag = if (opts.dec.codebook == .pair1 and i8_mode != .off) try std.fmt.bufPrint(&i8_buf, "|pair1_i8={s}", .{@tagName(i8_mode)}) else "";
     const base = try std.fmt.allocPrint(allocator, "{s}|n={d}|{s}|w={s}|trunk={d}/{d}|calib={s}:{d}|min_rows={d}{s}{s}{s}{s}", .{
-        opts.version, opts.rate.n, @tagName(opts.dec.codebook), opts.dec.window.text(), bits, group, opts.calib_sha256, opts.calib_tokens, opts.min_rows, factor, mode, pin, i8_tag,
+        opts.version, opts.rate.n, @tagName(opts.dec.codebook), opts.dec.window.resumeText(), bits, group, opts.calib_sha256, opts.calib_tokens, opts.min_rows, factor, mode, pin, i8_tag,
     });
     if (opts.dec.table == null and opts.plan == null and opts.trunk_from == null and opts.fisher_dir == null and opts.target_boundaries == null and !opts.target_in_run) return base;
     defer allocator.free(base);
@@ -2072,6 +2072,7 @@ test "pair1 window policies have distinct resume keys" {
     opts.dec = .{ .codebook = .pair1, .window = .w16_18, .table = api.codebook_tables.indexOf("pair1-w16-v1") };
     const mixed = try policyKey(t.allocator, opts, 8, 64);
     defer t.allocator.free(mixed);
+    try t.expect(std.mem.indexOf(u8, mixed, "|w=16+18@n48|") != null);
     for ([_]format.Window{ .w16, .w18 }) |win| {
         opts.dec.window = win;
         const fixed = try policyKey(t.allocator, opts, 8, 64);
