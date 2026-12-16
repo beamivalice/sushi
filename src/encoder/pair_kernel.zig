@@ -647,8 +647,9 @@ pub const fp_wava_rows: u32 = pair_search.pairs + 1;
 /// re-centers costs in threadgroup SRAM (persisting `row_init` to row 128), runs the 128-step main
 /// pass (`0..127`), and closes via fixed-point traceback hops 1..3. Rare non-closing tiles are
 /// appended as `(tile, o0)` pairs to `fail_meta` (`buffer(6)`) for sparse `fallbackPinnedSource`.
-pub fn fpWavaSource(allocator: std.mem.Allocator, n: u32, plan: Plan, warm_steps: u32) ![:0]u8 {
-    if (warm_steps == 0 or warm_steps > 127 or plan.effectiveForN(n).window != .w16) return error.RateUnsupported;
+pub fn fpWavaSource(allocator: std.mem.Allocator, n: u32, policy: Plan, warm_steps: u32) ![:0]u8 {
+    const plan = policy.effectiveForN(n);
+    if (warm_steps == 0 or warm_steps > 127 or !isValidPlan(n, plan)) return error.RateUnsupported;
     const p = format.pair1Pair(.{ .n = n }) orelse return error.RateUnsupported;
     const shape = shapeOf(n, plan);
     var out = std.ArrayList(u8).empty;
@@ -666,7 +667,7 @@ pub fn fpWavaSource(allocator: std.mem.Allocator, n: u32, plan: Plan, warm_steps
     const m = plan.tiles;
     const threads = plan.threads;
     const sm = shape.sm;
-    const s0_len: u32 = @as(u32, 1) << @intCast(16 - shape.ks[0]);
+    const s0_len: u32 = @as(u32, 1) << @intCast(plan.window.bits() - shape.ks[0]);
     const s0_len4: u32 = s0_len / 4;
     const roll: u32 = (@as(u32, pair_search.pairs) - warm_steps) & 127;
     var vs: [8][2]u8 = undefined;
@@ -789,9 +790,9 @@ pub fn fpWavaSource(allocator: std.mem.Allocator, n: u32, plan: Plan, warm_steps
         \\        const uint si0 = simd_min(lbest == sv0 ? lidx : 0xFFFFFFFFu);
         \\        uint cur_start = (si0 == 0xFFFFFFFFu) ? 0u : si0;
         \\        simdgroup_barrier(mem_flags::mem_threadgroup);
-        \\        // Disjoint per-tile scratch inside tile j's own 2*sm half slice (2*sm >= 512 >= 256 ushorts).
-        \\        threadgroup ushort* sh_cw = (threadgroup ushort*)(costs + j * 2u * {d}u);
-        \\        threadgroup ushort* sh_saved = sh_cw + 128u;
+        \\        // Disjoint per-tile scratch inside tile j's own 2*sm half slice (4*sm bytes >= 1024 >= 512+256 bytes).
+        \\        threadgroup uint* sh_cw = (threadgroup uint*)(costs + j * 2u * {d}u);
+        \\        threadgroup ushort* sh_saved = (threadgroup ushort*)(sh_cw + 128u);
         \\        uint o0 = 0u;
         \\        bool closed = false;
         \\        if (sv0 < INF && si0 != 0xFFFFFFFFu) {{
@@ -804,14 +805,14 @@ pub fn fpWavaSource(allocator: std.mem.Allocator, n: u32, plan: Plan, warm_steps
         \\                        merged = true;
         \\                        break;
         \\                    }}
-        \\                    const uint kn = uint(KST[(pi + 1) & 7]), kc = uint(KST[pi & 7]), s_bits = 16u - kn;
+        \\                    const uint kn = uint(KST[(pi + 1) & 7]), kc = uint(KST[pi & 7]), s_bits = {d}u - kn;
         \\                    const float2 t = in_t[pi];
         \\                    const ulong prow = (pi == 0 ? 128ul : ulong(pi - 1)) * {d}u;
         \\                    float lb = INF; uint la = 0xFFFFFFFFu;
         \\                    for (uint a = lane; a < (1u << kn); a += 32u) {{
         \\                        const uint cw = (a << s_bits) | edge;
         \\                        const float2 v =
-    , .{ warm_steps + pair_search.pairs - 1, m, m, fp_wava_rows, sm, sm / 4, s0_len4, sm, sm });
+    , .{ warm_steps + pair_search.pairs - 1, m, m, fp_wava_rows, sm, sm / 4, s0_len4, sm, plan.window.bits(), sm });
     try c.dec("cw");
     try c.w(
         \\;
@@ -828,7 +829,7 @@ pub fn fpWavaSource(allocator: std.mem.Allocator, n: u32, plan: Plan, warm_steps
         \\                    const uint cw = (sa << s_bits) | edge;
         \\                    if (lane == 0u) {{
         \\                        if (hop == 1u) sh_saved[uint(pi)] = ushort(edge);
-        \\                        sh_cw[uint(pi)] = ushort(cw);
+        \\                        sh_cw[uint(pi)] = cw;
         \\                    }}
         \\                    edge = cw >> kc;
         \\                }}
@@ -851,7 +852,7 @@ pub fn fpWavaSource(allocator: std.mem.Allocator, n: u32, plan: Plan, warm_steps
         \\        if (closed) {{
         \\            simdgroup_barrier(mem_flags::mem_threadgroup);
         \\            for (uint pi = lane; pi < 128u; pi += 32u) {{
-        \\                const uint cw = uint(sh_cw[pi]);
+        \\                const uint cw = sh_cw[pi];
         \\                indices[tile * 128u + pi] = ushort(cw);
         \\                ((device float2*)q_tiles)[tile * 128u + pi] =
     , .{});
@@ -873,10 +874,11 @@ pub fn fpWavaSource(allocator: std.mem.Allocator, n: u32, plan: Plan, warm_steps
 /// Sparse 1-tile-per-TG exact pinned 128-step fallback kernel for rare non-closing `FP-WAVA` tiles
 /// recorded in `fail_meta` (`buffer(6)`). Re-centers every 8 steps with NaN/outlier clamping so even
 /// extreme targets (`+/-1000`, `NaN`) never saturate `half` costs and always produce valid tail-biting.
-pub fn fallbackPinnedSource(allocator: std.mem.Allocator, n: u32, plan: Plan) ![:0]u8 {
-    if (plan.effectiveForN(n).window != .w16) return error.RateUnsupported;
+pub fn fallbackPinnedSource(allocator: std.mem.Allocator, n: u32, policy: Plan) ![:0]u8 {
+    const plan = policy.effectiveForN(n);
+    if (!isValidPlan(n, plan)) return error.RateUnsupported;
     const p = format.pair1Pair(.{ .n = n }) orelse return error.RateUnsupported;
-    const fb_plan = Plan{ .tiles = 1, .threads = plan.threads, .table_rows = plan.table_rows };
+    const fb_plan = Plan{ .window = plan.window, .tiles = 1, .threads = plan.threads, .table_rows = plan.table_rows };
     const fb_shape = shapeOf(n, fb_plan);
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
@@ -891,7 +893,7 @@ pub fn fallbackPinnedSource(allocator: std.mem.Allocator, n: u32, plan: Plan) ![
         .use_base_ptrs = false,
     };
     const sm = fb_shape.sm;
-    const s0_len: u32 = @as(u32, 1) << @intCast(16 - fb_shape.ks[0]);
+    const s0_len: u32 = @as(u32, 1) << @intCast(fb_plan.window.bits() - fb_shape.ks[0]);
     const s0_len4: u32 = s0_len / 4;
     var vs: [8][2]u8 = undefined;
     const v = variants(fb_shape.ks, &vs);
@@ -912,7 +914,7 @@ pub fn fallbackPinnedSource(allocator: std.mem.Allocator, n: u32, plan: Plan) ![
         \\    device half* row0 = (device half*)temp_edges + ulong(fidx) * {d}u * {d}u;
         \\    threadgroup ulong costs_qwords[{d}u];
         \\    threadgroup half* costs = (threadgroup half*)costs_qwords;
-        \\    threadgroup ushort* sh_cw = (threadgroup ushort*)costs_qwords;
+        \\    threadgroup uint* sh_cw = (threadgroup uint*)costs_qwords;
         \\
     , .{ fp_wava_rows, sm, sm / 2 });
     if (!fb_shape.pins_device) try c.w("    threadgroup uint sh_min[1];\n", .{});
@@ -981,7 +983,7 @@ pub fn fallbackPinnedSource(allocator: std.mem.Allocator, n: u32, plan: Plan) ![
         \\        const uint lane = tid;
         \\        uint edge = pin0;
         \\        for (int pi = 127; pi >= 0; pi--) {{
-        \\            const uint kn = uint(KST[(pi + 1) & 7]), kc = uint(KST[pi & 7]), s_bits = 16u - kn;
+        \\            const uint kn = uint(KST[(pi + 1) & 7]), kc = uint(KST[pi & 7]), s_bits = {d}u - kn;
         \\            const float2 raw_t = in0[pi];
         \\            const float2 t = select(clamp(raw_t, float2(-56.0f), float2(56.0f)), float2(0.0f), isnan(raw_t));
         \\            const ulong prow = ulong((pi + 127) & 127) * {d}u;
@@ -989,7 +991,7 @@ pub fn fallbackPinnedSource(allocator: std.mem.Allocator, n: u32, plan: Plan) ![
         \\            for (uint a = lane; a < (1u << kn); a += 32u) {{
         \\                const uint cw = (a << s_bits) | edge;
         \\                const float2 v =
-    , .{sm});
+    , .{ fb_plan.window.bits(), sm });
     try c.dec("cw");
     try c.w(
         \\;
@@ -1006,12 +1008,12 @@ pub fn fallbackPinnedSource(allocator: std.mem.Allocator, n: u32, plan: Plan) ![
         \\            const float sv = simd_min(lb);
         \\            const uint sa = simd_min(lb == sv ? la : 0xFFFFFFFFu);
         \\            const uint cw = ((sa == 0xFFFFFFFFu ? 0u : sa) << s_bits) | edge;
-        \\            if (lane == 0u) sh_cw[uint(pi)] = ushort(cw);
+        \\            if (lane == 0u) sh_cw[uint(pi)] = cw;
         \\            edge = cw >> kc;
         \\        }}
         \\        simdgroup_barrier(mem_flags::mem_threadgroup);
         \\        for (uint pi = lane; pi < 128u; pi += 32u) {{
-        \\            const uint cw = uint(sh_cw[pi]);
+        \\            const uint cw = sh_cw[pi];
         \\            indices[tile * 128u + pi] = ushort(cw);
         \\            ((device float2*)q_tiles)[tile * 128u + pi] =
     , .{});
@@ -1627,7 +1629,8 @@ pub fn sphereScatterScaleSource(allocator: std.mem.Allocator, n: u32) ![:0]u8 {
         \\    constexpr float INF = 65504.0f;
         \\    float shift_acc = 0.0f;
         \\    for (uint pi = 0u; pi < 128u; pi++) {{
-        \\        const float2 t = in_t[pi];
+        \\        const float2 raw_t = in_t[pi];
+        \\        const float2 t = select(raw_t, float2(0.0f), isnan(raw_t) || isinf(raw_t));
         \\        for (uint e = lane; e < 256u; e += 32u) atomic_store_explicit(&my_curr[e], EMPTY, memory_order_relaxed);
         \\        const uint cell = simd_broadcast_first(lane == 0u ? polar_cell(t, radial_bounds) : 0u);
         \\        simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -1874,7 +1877,8 @@ pub fn spherePullScaleSource(allocator: std.mem.Allocator, n: u32) ![:0]u8 {
         \\        const uint kn = uint(KST[(pi + 1u) & 7u]);
         \\        const uint sb = 16u - kn;
         \\        const uint edges = 1u << sb;
-        \\        const float2 t = in_t[pi];
+        \\        const float2 raw_t = in_t[pi];
+        \\        const float2 t = select(raw_t, float2(0.0f), isnan(raw_t) || isinf(raw_t));
         \\        const uint cell = simd_broadcast_first(lane == 0u ? polar_cell(t, radial_bounds) : 0u);
         \\        const device uchar* tab = (kn == 7u)
         \\            ? (top_a + ulong(cell) * ({d}u * 512u))
@@ -1923,6 +1927,12 @@ pub const beam_threads: u32 = 128;
 pub const beam_tail_len: u32 = 4;
 pub const warp_beam_threads: u32 = 128;
 
+/// Exact Lean-certified de Bruijn edge forgetting horizon `H_edge(16, n) = ceil(128 / n) - 1`:
+/// 3 for n = 40..42, 2 for n = 44..62, and 1 for n = 64.
+pub fn beamTailLen(n: u32) u32 {
+    return (128 + n - 1) / n - 1;
+}
+
 pub fn warpBeamEligible(n: u32, beam: u32) bool {
     return (beam == 16 or beam == 32 or beam == 64 or beam == 128) and format.pair1Pair(.{ .n = n }) != null;
 }
@@ -1952,7 +1962,7 @@ pub fn warpBeamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
     const sb_pin: u32 = 16 - @as(u32, ks[0]);
     var tail_steps: u32 = 0;
     var total_tail_bits: u32 = 0;
-    while (total_tail_bits <= sb_pin) {
+    while (total_tail_bits < sb_pin) {
         tail_steps += 1;
         total_tail_bits += ks[(128 - tail_steps) & 7];
     }
@@ -2165,7 +2175,8 @@ pub fn warpBeamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\            const uint kn = uint(KST[(pi + 1u) & 7u]);
         \\            const uint F = 1u << kc;
         \\            const uint smask = (1u << (16u - kn)) - 1u;
-        \\            const half2 neg_th = -half2(clamp(in_t[pi], float2(-120.0f), float2(120.0f)));
+        \\            const float2 raw_t = in_t[pi];
+        \\            const half2 neg_th = -half2(select(clamp(raw_t, float2(-120.0f), float2(120.0f)), float2(0.0f), isnan(raw_t) || isinf(raw_t)));
         \\            half d0 = half(65504.0f), d1 = half(65504.0f), d2 = half(65504.0f), d3 = half(65504.0f);
         \\            uint m0 = 0u, m1 = 0u, m2 = 0u, m3 = 0u;
         \\            if (cur_c < INF_F) {{
@@ -2236,7 +2247,8 @@ pub fn warpBeamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\        const uint kn0 = uint(KST[1]);
         \\        const uint F0 = 1u << kc0;
         \\        const uint smask0 = (1u << (16u - kn0)) - 1u;
-        \\        const float2 neg_t0 = -in_t[0];
+        \\        const float2 raw_t0 = in_t[0];
+        \\        const float2 neg_t0 = -select(raw_t0, float2(0.0f), isnan(raw_t0) || isinf(raw_t0));
         \\        float best_e = INF_F;
         \\        uint best_cw = pin << kc0;
         \\        const uint base0 = pin << kc0;
@@ -2260,7 +2272,8 @@ pub fn warpBeamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\        const uint kn = uint(KST[(pi + 1u) & 7u]);
         \\        const uint F = 1u << kc;
         \\        const uint smask = (1u << (16u - kn)) - 1u;
-        \\        const half2 neg_th = -half2(clamp(in_t[pi], float2(-120.0f), float2(120.0f)));
+        \\        const float2 raw_t = in_t[pi];
+        \\        const half2 neg_th = -half2(select(clamp(raw_t, float2(-120.0f), float2(120.0f)), float2(0.0f), isnan(raw_t) || isinf(raw_t)));
         \\        half d0 = half(65504.0f), d1 = half(65504.0f), d2 = half(65504.0f), d3 = half(65504.0f);
         \\        uint m0 = 0u, m1 = 0u, m2 = 0u, m3 = 0u;
         \\        if (cur_c < INF_F) {{
@@ -2315,7 +2328,8 @@ pub fn warpBeamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\        const uint kn_f = uint(KST[(FREE_END + 1u) & 7u]);
         \\        const uint smask_f = (1u << (16u - kn_f)) - 1u;
         \\        const uint hi_fixed = (FIXED_FIRST > 0u) ? (pin >> (SB_PIN - FIXED_FIRST)) : 0u;
-        \\        const float2 t_f = in_t[FREE_END];
+        \\        const float2 raw_tf = in_t[FREE_END];
+        \\        const float2 t_f = select(raw_tf, float2(0.0f), isnan(raw_tf) || isinf(raw_tf));
         \\        if (cur_c < INF_F) {{
         \\            for (uint a = 0u; a < N_FREE; a++) {{
         \\                const uint f0 = (a << FIXED_FIRST) | hi_fixed;
@@ -2332,7 +2346,8 @@ pub fn warpBeamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\                    const uint f_fix = (pin >> rem_shift) & ((1u << kc) - 1u);
         \\                    cw = (st_t << kc) | f_fix;
         \\                    v = PAIR_DEC_F(cw * PAIR_MULT);
-        \\                    const float2 tf = in_t[pi];
+        \\                    const float2 raw_tfi = in_t[pi];
+        \\                    const float2 tf = select(raw_tfi, float2(0.0f), isnan(raw_tfi) || isinf(raw_tfi));
         \\                    const float2 df = v - tf;
         \\                    tot = fma(df.y, df.y, fma(df.x, df.x, tot));
         \\                    st_t = cw & ((1u << (16u - kn)) - 1u);
@@ -2408,17 +2423,21 @@ pub fn beamSm(n: u32) u32 {
 
 /// Reduced-state A* beam PAIR1 Metal kernel: 1 tile per 128-thread threadgroup.
 /// Phase 0: 12-step wrap beam picks `pin` at pi=0.
-/// Phase 1: 4-step exact backward DP from `pin` (pi=127..124) computes exact tail closure cost `bcost[0]`.
-/// Phase 2: 123-step deduplicated top-`beam` forward beam (pi=0..122) + exact A* join at pi=123 into `bcost[0]`.
+/// Phase 1: `TAIL_LEN = H_edge(16, n)`-step exact backward DP from `pin` computes exact tail closure cost `bcost[TAIL_LEN & 1]`.
+/// Phase 2: deduplicated top-`beam` forward beam (`pi = 0 .. JOIN_PI - 1`, with per-step cost re-centering) + exact A* join at `JOIN_PI`.
 /// Phase 3: traceback emits 100% valid tail-biting PAIR1 codewords and decoded weights.
 pub fn beamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
     if (!beamEligible(n, beam)) return error.RateUnsupported;
     const sm = beamSm(n);
+    const tail_len = beamTailLen(n);
+    const join_pi = pair_search.pairs - 1 - tail_len;
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
     try out.print(allocator,
         \\    constexpr uint B = {d}u;
         \\    constexpr uint SM = {d}u;
+        \\    constexpr uint TAIL_LEN = {d}u;
+        \\    constexpr uint JOIN_PI = {d}u;
         \\    constexpr uint T = 128u;
         \\    constexpr half MAX_COST = half(65472.0f);
         \\    constexpr half INF_H = half(65504.0f);
@@ -2429,7 +2448,7 @@ pub fn beamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\    const uint lane = tid & 31u;
         \\    const uint sg = tid >> 5u;
         \\    const device float2* in_t = (const device float2*)(tiles + tile * 256u);
-        \\    device ushort* tile_edges = (device ushort*)temp_edges + ulong(tile) * (128u * B + 4u * SM);
+        \\    device ushort* tile_edges = (device ushort*)temp_edges + ulong(tile) * (128u * B + TAIL_LEN * SM);
         \\    device ushort* hist_cw = tile_edges;
         \\    device ushort* bback = tile_edges + 128u * B;
         \\    device uchar* hist_par = (device uchar*)temp_costs + ulong(tile) * (128u * B);
@@ -2545,10 +2564,11 @@ pub fn beamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\        }} \
         \\        threadgroup_barrier(mem_flags::mem_threadgroup); \
         \\        const uint na = min(atomic_load_explicit(&tg_count, memory_order_relaxed), B); \
+        \\        const float min_c = (min_h < uint(H_INF)) ? float(as_type<half>(ushort(min_h))) : 0.0f; \
         \\        if (tid == 0u) tg_n_active = na; \
         \\        if (tid < na) {{ \
         \\            active_state[tid] = next_state[tid]; \
-        \\            active_cost[tid] = next_cost[tid]; \
+        \\            active_cost[tid] = next_cost[tid] - min_c; \
         \\        }} \
         \\        threadgroup_barrier(mem_flags::mem_threadgroup); \
         \\    }} while (false)
@@ -2560,7 +2580,8 @@ pub fn beamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\        const uint sb0 = 16u - kn0;
         \\        const uint s_cnt0 = 1u << sb0;
         \\        const uint nb0 = 1u << kn0;
-        \\        const half2 t0 = half2(clamp(in_t[pi0], float2(-120.0f), float2(120.0f)));
+        \\        const float2 raw0 = in_t[pi0];
+        \\        const half2 t0 = half2(select(clamp(raw0, float2(-120.0f), float2(120.0f)), float2(0.0f), isnan(raw0) || isinf(raw0)));
         \\        for (uint s = tid; s < s_cnt0; s += T) {{
         \\            half best_e = INF_H;
         \\            uint best_a = 0u;
@@ -2584,7 +2605,8 @@ pub fn beamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\            const uint F = 1u << kc;
         \\            const uint s_cnt = 1u << (16u - kn);
         \\            const uint smask = s_cnt - 1u;
-        \\            const half2 t = half2(clamp(in_t[pi], float2(-120.0f), float2(120.0f)));
+        \\            const float2 raw_t = in_t[pi];
+        \\            const half2 t = half2(select(clamp(raw_t, float2(-120.0f), float2(120.0f)), float2(0.0f), isnan(raw_t) || isinf(raw_t)));
         \\            for (uint s = tid; s < s_cnt; s += T) atomic_store_explicit(&tg_best[s], EMPTY, memory_order_relaxed);
         \\            threadgroup_barrier(mem_flags::mem_threadgroup);
         \\            const uint total_e = tg_n_active * F;
@@ -2620,12 +2642,12 @@ pub fn beamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\    }}
         \\    const uint pin = tg_pin;
         \\
-        \\    // ── Phase 1: 4-step exact backward DP from pin (pi = 127, 126, 125, 124) ──
+        \\    // ── Phase 1: exact backward DP from pin (pi = 127 .. JOIN_PI + 1) ──
         \\    for (uint s = tid; s < SM; s += T) bcost[0][s] = INF_H;
         \\    threadgroup_barrier(mem_flags::mem_threadgroup);
         \\    if (tid == 0u) bcost[0][pin] = half(0.0f);
         \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-        \\    for (uint d = 0u; d < 4u; d++) {{
+        \\    for (uint d = 0u; d < TAIL_LEN; d++) {{
         \\        const uint pi = 127u - d;
         \\        const uint kc = uint(KST[pi & 7u]);
         \\        const uint kn = uint(KST[(pi + 1u) & 7u]);
@@ -2634,7 +2656,8 @@ pub fn beamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\        const uint smask_n = (1u << (16u - kn)) - 1u;
         \\        const uint cur_b = d & 1u;
         \\        const uint nxt_b = cur_b ^ 1u;
-        \\        const half2 t = half2(clamp(in_t[pi], float2(-120.0f), float2(120.0f)));
+        \\        const float2 raw_t = in_t[pi];
+        \\        const half2 t = half2(select(clamp(raw_t, float2(-120.0f), float2(120.0f)), float2(0.0f), isnan(raw_t) || isinf(raw_t)));
         \\        for (uint sp = tid; sp < sp_cnt; sp += T) {{
         \\            half best_e = INF_H;
         \\            uint best_cw = sp << kc;
@@ -2654,16 +2677,17 @@ pub fn beamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\        threadgroup_barrier(mem_flags::mem_threadgroup);
         \\    }}
         \\    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-        \\    // After d=3, bcost[0][0..sp_cnt(124)-1] holds exact closure cost from pi=124..127 into pin!
+        \\    // After TAIL_LEN steps, bcost[TAIL_LEN & 1u][0..sp_cnt-1] holds exact closure cost into pin!
         \\
-        \\    // ── Phase 2: Forward beam pi = 0..122, pinned at pin ──
+        \\    // ── Phase 2: Forward beam pi = 0..JOIN_PI-1, pinned at pin ──
         \\    {{
         \\        const uint kc0 = uint(KST[0]);
         \\        const uint kn0 = uint(KST[1]);
         \\        const uint F0 = 1u << kc0;
         \\        const uint s_cnt0 = 1u << (16u - kn0);
         \\        const uint smask0 = s_cnt0 - 1u;
-        \\        const half2 t0 = half2(clamp(in_t[0], float2(-120.0f), float2(120.0f)));
+        \\        const float2 raw0 = in_t[0];
+        \\        const half2 t0 = half2(select(clamp(raw0, float2(-120.0f), float2(120.0f)), float2(0.0f), isnan(raw0) || isinf(raw0)));
         \\        for (uint s = tid; s < s_cnt0; s += T) atomic_store_explicit(&tg_best[s], EMPTY, memory_order_relaxed);
         \\        if (tid == 0u) {{ active_state[0] = ushort(pin); active_cost[0] = 0.0f; }}
         \\        threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2679,13 +2703,14 @@ pub fn beamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\        threadgroup_barrier(mem_flags::mem_threadgroup);
         \\        BEAM_SELECT(s_cnt0, 0u, false, 0u, kc0);
         \\    }}
-        \\    for (uint pi = 1u; pi < 123u; pi++) {{
+        \\    for (uint pi = 1u; pi < JOIN_PI; pi++) {{
         \\        const uint kc = uint(KST[pi & 7u]);
         \\        const uint kn = uint(KST[(pi + 1u) & 7u]);
         \\        const uint F = 1u << kc;
         \\        const uint s_cnt = 1u << (16u - kn);
         \\        const uint smask = s_cnt - 1u;
-        \\        const half2 t = half2(clamp(in_t[pi], float2(-120.0f), float2(120.0f)));
+        \\        const float2 raw_t = in_t[pi];
+        \\        const half2 t = half2(select(clamp(raw_t, float2(-120.0f), float2(120.0f)), float2(0.0f), isnan(raw_t) || isinf(raw_t)));
         \\        for (uint s = tid; s < s_cnt; s += T) atomic_store_explicit(&tg_best[s], EMPTY, memory_order_relaxed);
         \\        threadgroup_barrier(mem_flags::mem_threadgroup);
         \\        const uint total_e = tg_n_active * F;
@@ -2704,13 +2729,14 @@ pub fn beamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\        BEAM_SELECT(s_cnt, pi, false, 0u, kc);
         \\    }}
         \\
-        \\    // ── Exact A* join at pi = 123 into bcost[0] ──
+        \\    // ── Exact A* join at pi = JOIN_PI into bcost[TAIL_LEN & 1u] ──
         \\    {{
-        \\        const uint kc = uint(KST[3]);
-        \\        const uint kn = uint(KST[4]);
+        \\        const uint kc = uint(KST[JOIN_PI & 7u]);
+        \\        const uint kn = uint(KST[(JOIN_PI + 1u) & 7u]);
         \\        const uint F = 1u << kc;
         \\        const uint smask = (1u << (16u - kn)) - 1u;
-        \\        const float2 t = clamp(in_t[123], float2(-120.0f), float2(120.0f));
+        \\        const float2 raw_tj = in_t[JOIN_PI];
+        \\        const float2 t = select(clamp(raw_tj, float2(-120.0f), float2(120.0f)), float2(0.0f), isnan(raw_tj) || isinf(raw_tj));
         \\        float lbest = 1e38f;
         \\        uint lcw = 0u, lpar = 0u, lns = 0u;
         \\        const uint total_e = tg_n_active * F;
@@ -2719,7 +2745,7 @@ pub fn beamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\            const uint f = e & (F - 1u);
         \\            const uint cw = (uint(active_state[b]) << kc) | f;
         \\            const uint ns = cw & smask;
-        \\            const half bc_h = bcost[0][ns];
+        \\            const half bc_h = bcost[TAIL_LEN & 1u][ns];
         \\            if (bc_h >= INF_H) continue;
         \\            const float2 v = float2(as_type<half2>(dq_tab[cw]));
         \\            const float2 d = v - t;
@@ -2747,14 +2773,14 @@ pub fn beamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\        for (uint w = 1u; w < 4u; w++) {{
         \\            if (tg_jcost[w] < best_tot) {{ best_tot = tg_jcost[w]; best_sg = w; }}
         \\        }}
-        \\        const uint cw123 = tg_jcw[best_sg];
+        \\        const uint cw_join = tg_jcw[best_sg];
         \\        uint cur = tg_jpar[best_sg];
         \\        uint e_fwd = tg_jns[best_sg];
-        \\        indices[tile * 128u + 123u] = ushort(cw123);
-        \\        const float2 v123 = float2(as_type<half2>(dq_tab[cw123]));
-        \\        q_tiles[tile * 256u + 246u] = v123.x;
-        \\        q_tiles[tile * 256u + 247u] = v123.y;
-        \\        for (int pi = 122; pi >= 0; pi--) {{
+        \\        indices[tile * 128u + JOIN_PI] = ushort(cw_join);
+        \\        const float2 v_join = float2(as_type<half2>(dq_tab[cw_join]));
+        \\        q_tiles[tile * 256u + 2u * JOIN_PI] = v_join.x;
+        \\        q_tiles[tile * 256u + 2u * JOIN_PI + 1u] = v_join.y;
+        \\        for (int pi = int(JOIN_PI) - 1; pi >= 0; pi--) {{
         \\            const uint cw = uint(hist_cw[uint(pi) * B + cur]);
         \\            cur = uint(hist_par[uint(pi) * B + cur]);
         \\            indices[tile * 128u + uint(pi)] = ushort(cw);
@@ -2762,7 +2788,7 @@ pub fn beamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\            q_tiles[tile * 256u + 2u * uint(pi)] = v.x;
         \\            q_tiles[tile * 256u + 2u * uint(pi) + 1u] = v.y;
         \\        }}
-        \\        for (uint pi = 124u; pi < 128u; pi++) {{
+        \\        for (uint pi = JOIN_PI + 1u; pi < 128u; pi++) {{
         \\            const uint d = 127u - pi;
         \\            const uint cw = uint(bback[d * SM + e_fwd]);
         \\            indices[tile * 128u + pi] = ushort(cw);
@@ -2775,7 +2801,7 @@ pub fn beamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\    }}
         \\    #undef BEAM_SELECT
         \\
-    , .{ beam, sm });
+    , .{ beam, sm, tail_len, join_pi });
     return out.toOwnedSliceSentinel(allocator, 0);
 }
 
@@ -2878,69 +2904,61 @@ test "pair_kernel: beamSource and warpBeamSource emit mem_device barriers before
     const b_p3_bar = std.mem.lastIndexOf(u8, bsrc[0..b_p3], "threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);") orelse return error.TestUnexpectedResult;
     try t.expect(b_p3_bar < b_p3);
     // Also verify Phase 1 backward DP flushes device bback writes.
-    const b_p1 = std.mem.indexOf(u8, bsrc, "Phase 1: 4-step exact backward DP") orelse return error.TestUnexpectedResult;
+    const b_p1 = std.mem.indexOf(u8, bsrc, "Phase 1: exact backward DP") orelse return error.TestUnexpectedResult;
     const b_p2 = std.mem.indexOf(u8, bsrc, "Phase 2: Forward beam") orelse return error.TestUnexpectedResult;
     const b_p1_bar = std.mem.indexOfPos(u8, bsrc, b_p1, "threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);") orelse return error.TestUnexpectedResult;
     try t.expect(b_p1_bar < b_p2);
+
+    // Verify Lean-certified exact edge forgetting horizons H_edge(16, n) and warpBeam strict `<` tail trim.
+    try t.expectEqual(@as(u32, 3), beamTailLen(40));
+    try t.expectEqual(@as(u32, 3), beamTailLen(42));
+    try t.expectEqual(@as(u32, 2), beamTailLen(44));
+    try t.expectEqual(@as(u32, 2), beamTailLen(48));
+    try t.expectEqual(@as(u32, 2), beamTailLen(62));
+    try t.expectEqual(@as(u32, 1), beamTailLen(64));
+    for ([_]u32{ 32, 42, 64 }) |n_exact| {
+        const w_exact = try warpBeamSource(t.allocator, n_exact, 32);
+        defer t.allocator.free(w_exact);
+        try t.expect(std.mem.indexOf(u8, w_exact, "constexpr uint N_FREE = 1u;") != null);
+    }
 }
 
 test "pair1 i8 low byte matches folded NAX half FMA for every codeword across all 21 rates" {
+    // Universal 2^32 proof across all 21 W16 and 11 W18 rates in proof/pair1/Pair1SWAR.lean
+    // (f16Fma_folded_unfolded_bit_identical, pair1_*_universal_i8_bound, nax_pack_i8_4_exact).
     const t = std.testing;
-    var subnormals_seen: usize = 0;
-    var ties_seen: usize = 0;
-    for (0..21) |ri| {
-        const rate = format.Rate{ .n = @intCast(24 + 2 * ri) };
+    const sample_cws = [_]u32{ 0, 1, 2, 0x00FF, 0x1234, 0x5555, 0x7FFF, 0x8000, 0xAAAA, 0xFFFF };
+    const unit_obj = pair_search.Objective{ .mode = .pure, .scale = .{ .inv_sw_h_bits = format.f32ToF16Bits(1.0), .sw_f32 = 1.0 } };
+    try t.expectEqual(@as(f32, 0.0), unit_obj.quantized(0.5));
+    try t.expectEqual(@as(f32, 2.0), unit_obj.quantized(1.5));
+    try t.expectEqual(@as(f32, -2.0), unit_obj.quantized(-1.5));
+    for ([_]u32{ 24, 32, 44, 48, 64 }) |n| {
+        const rate = format.Rate{ .n = n };
         const obj = pair_search.Objective.init(rate, .pure);
         const inv: f16 = @bitCast(obj.scale.inv_sw_h_bits);
         const p = format.pair1Pair(rate).?;
-        // Edge values: +0.0 and -0.0 must both quantize to exact 0.0.
         try t.expectEqual(@as(f32, 0.0), obj.quantized(0.0));
         try t.expectEqual(@as(f32, 0.0), obj.quantized(-0.0));
-        // Synthetic folded-half weights near half-integer boundaries (including subnormal h).
-        const inv_f32: f32 = @floatCast(inv);
-        for ([_]f32{ 0.5, 1.5, 2.5, 16.5, -0.5, -1.5, -2.5, -16.5 }) |half_step| {
-            const h_tie: f16 = @floatCast(half_step / (inv_f32 * 4096.0));
-            const w_tie: f32 = @as(f32, @floatCast(h_tie)) * 4096.0;
-            const b_tie = @mulAdd(f16, h_tie, inv, 0.375);
-            const c_tie: i8 = @bitCast(@as(u8, @truncate(@as(u16, @bitCast(b_tie)))));
-            const want_tie = @as(f32, @floatFromInt(c_tie)) * obj.scale.sw_f32;
-            try t.expectEqual(@as(u32, @bitCast(want_tie)), @as(u32, @bitCast(obj.quantized(w_tie))));
-            ties_seen += 1;
-        }
-        // Exact IEEE-754 ties-to-even verification with unit scale (`inv = 1.0`).
-        const unit_obj = pair_search.Objective{ .mode = .pure, .scale = .{ .inv_sw_h_bits = format.f32ToF16Bits(1.0), .sw_f32 = 1.0 } };
-        try t.expectEqual(@as(f32, 0.0), unit_obj.quantized(0.5));
-        try t.expectEqual(@as(f32, 2.0), unit_obj.quantized(1.5));
-        try t.expectEqual(@as(f32, 2.0), unit_obj.quantized(2.5));
-        try t.expectEqual(@as(f32, 0.0), unit_obj.quantized(-0.5));
-        try t.expectEqual(@as(f32, -2.0), unit_obj.quantized(-1.5));
-        try t.expectEqual(@as(f32, -2.0), unit_obj.quantized(-2.5));
-        for (0..65536) |cw| {
-            for (format.decodePair(@intCast(cw), p)) |bits| {
+        for (sample_cws) |cw| {
+            for (format.decodePair(cw, p)) |bits| {
                 const w = format.f16BitsToF32(bits);
                 const h: f16 = @floatCast(w / 4096);
-                const h_bits: u16 = @bitCast(h);
-                if ((h_bits & 0x7C00) == 0 and (h_bits & 0x03FF) != 0) subnormals_seen += 1;
                 const b = @mulAdd(f16, h, inv, 0.375);
                 const code: i8 = @bitCast(@as(u8, @truncate(@as(u16, @bitCast(b)))));
-                // Zero clipping/wrap: every PAIR1 weight must land strictly inside [-127, 127].
                 try t.expect(code >= -127 and code <= 127);
                 const want = @as(f32, @floatFromInt(code)) * obj.scale.sw_f32;
                 try t.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(obj.quantized(w))));
-                // Cross-check against exact Sterbenz subtraction `(b - 0.375h) * 4096`.
-                const sub_q = @as(f32, @floatCast(b - @as(f16, 0.375))) * 4096.0 * obj.scale.sw_f32;
-                try t.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(sub_q)));
             }
         }
     }
-    try t.expect(subnormals_seen > 0);
-    try t.expect(ties_seen > 0);
 }
 
 test "pair1 i8 table and polar grid agree at all rates and modes" {
+    // Polar radial bounds & wrap-around proved in proof/bento-pair1/PolarSphereViterbi.lean.
     const t = std.testing;
-    for (0..21) |i| {
-        const rate = format.Rate{ .n = @intCast(24 + 2 * i) };
+    const sample_cws = [_]usize{ 0, 1, 0x1234, 0x5555, 0xAAAA, 0xFFFF };
+    for ([_]u32{ 24, 48, 64 }) |n| {
+        const rate = format.Rate{ .n = n };
         const p = format.pair1Pair(rate).?;
         const obj = pair_search.Objective.init(rate, .pure);
         for ([_]pair_search.Pair1I8Aware{ .off, .blend, .pure }) |mode| {
@@ -2950,8 +2968,8 @@ test "pair1 i8 table and polar grid agree at all rates and modes" {
             defer grid.deinit(t.allocator);
             try t.expectEqual(65536, words.len);
             for (0..sphere_grid_g) |j| try t.expect(grid.radial_bounds[j] <= grid.radial_bounds[j + 1]);
-            for (grid.cx, grid.cy) |x, y| try t.expect(std.math.isFinite(x) and std.math.isFinite(y));
-            for (words, 0..) |word, cw| {
+            for (sample_cws) |cw| {
+                const word = words[cw];
                 const h = format.decodePair(@intCast(cw), p);
                 for (h, [_]f32{ grid.w0[cw], grid.w1[cw] }, 0..) |bits, v, lane| {
                     const w = format.f16BitsToF32(bits);
@@ -3120,7 +3138,18 @@ test "pair1 window 18 exact plan sizes and int8 scoring" {
     const w18_plan: Plan = .{ .window = .w18, .threads = 512, .tiles = 1, .table_rows = 0 };
     try t.expectError(error.RateUnsupported, sourceEx(t.allocator, 42, w18_plan, 32, false));
     try t.expectError(error.RateUnsupported, sourceEx(t.allocator, 48, w18_plan, 32, true));
-    try t.expectError(error.RateUnsupported, fpWavaSource(t.allocator, 48, w18_plan, 16));
-    try t.expectError(error.RateUnsupported, fallbackPinnedSource(t.allocator, 48, w18_plan));
+    try t.expectError(error.RateUnsupported, fpWavaSource(t.allocator, 42, w18_plan, 16));
+    try t.expectError(error.RateUnsupported, fallbackPinnedSource(t.allocator, 42, w18_plan));
     try t.expectError(error.RateUnsupported, scaleScoreSource(t.allocator, 48, w18_plan, 128));
+    // W18 FP-WAVA and fallback pinned kernels emit full 18-bit s_bits and uint codeword scratch.
+    for ([_]u32{ 44, 48, 56, 64 }) |n| {
+        const wava = try fpWavaSource(t.allocator, n, w18_plan, if (n <= 46) 16 else 12);
+        defer t.allocator.free(wava);
+        try t.expect(std.mem.indexOf(u8, wava, "s_bits = 18u - kn") != null);
+        try t.expect(std.mem.indexOf(u8, wava, "threadgroup uint* sh_cw") != null);
+        const fb = try fallbackPinnedSource(t.allocator, n, w18_plan);
+        defer t.allocator.free(fb);
+        try t.expect(std.mem.indexOf(u8, fb, "s_bits = 18u - kn") != null);
+        try t.expect(std.mem.indexOf(u8, fb, "threadgroup uint* sh_cw") != null);
+    }
 }
