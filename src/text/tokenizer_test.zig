@@ -2717,3 +2717,160 @@ test "tokenizer short BPE matches greedy rescan across ties and heap boundary" {
     for (ids[0..32768]) |id| try testing.expectEqual(@as(u32, 2), id);
     try testing.expectEqual(@as(u32, 0), ids[32768]);
 }
+
+test "integer-id BPE & lock-free piece memo: phantom symbols, maxInt rank, ignore_merges, NUL bytes, and multi-thread parity" {
+    const a = testing.allocator;
+    // Includes:
+    // - phantom intermediate merge ("a" + "b" -> "ab" NOT in vocab, then "ab" + "c" -> "abc" = 10 in vocab)
+    // - phantom surviving merge ("x" + "y" -> "xy" NOT in vocab, must fall back to byte ids "x"=3, "y"=4)
+    // - rank == 4294967295 (maxInt(u32)) tie-break and validity
+    // - leading spaces ("Ġ") and newlines ("Ċ") across <=8B memo, 9..32B short-ID mask, and >32B heap
+    const raw =
+        \\{"model": {
+        \\   "type": "BPE",
+        \\   "ignore_merges": true,
+        \\   "vocab": {
+        \\     "a": 0, "b": 1, "c": 2, "x": 3, "y": 4,
+        \\     "\u0120": 5, "\u010a": 6, "\u0100": 7,
+        \\     "abc": 10, "\u0120a": 11, "\u0120abc": 12,
+        \\     "wholeword": 13, "w": 14, "h": 15, "o": 16, "l": 17, "e": 18, "r": 19, "d": 20,
+        \\     "aa": 21, "\u0120whole": 22, "\u0120eightch": 23, "\u0120wholeword": 24
+        \\   },
+        \\   "merges": [
+        \\     ["a", "b"],
+        \\     ["ab", "c"],
+        \\     ["\u0120", "abc"],
+        \\     ["x", "y"],
+        \\     ["a", "a"]
+        \\   ]
+        \\ },
+        \\ "added_tokens": [{"id": 100, "content": "<|sep|>", "special": true}],
+        \\ "pre_tokenizer": {"type": "ByteLevel"}}
+    ;
+    var tok = try parseTokenizerContent(testing.io, a, raw);
+    defer tok.deinit();
+    try testing.expect(tok.hasCompiledIdBpe());
+
+    // Add a maxInt(u32) rank merge and verify dynamic invalidation -> re-index restores compiled ID BPE.
+    try tok.merge_ranks.put(.{ .left = tok.vocab.getKey("\u{0120}").?, .right = tok.vocab.getKey("a").? }, std.math.maxInt(u32));
+    try testing.expect(!tok.hasCompiledIdBpe());
+    try tok.indexSpecials();
+    try testing.expect(tok.hasCompiledIdBpe());
+
+    // Build an uncompiled oracle clone (mutated merge count bypasses compiled ID BPE + piece memo)
+    // so every assertion compares compiled ID-BPE + memo directly against the legacy string BPE engine.
+    var oracle = try parseTokenizerContent(testing.io, a, raw);
+    defer oracle.deinit();
+    try oracle.merge_ranks.put(.{ .left = oracle.vocab.getKey("\u{0120}").?, .right = oracle.vocab.getKey("a").? }, std.math.maxInt(u32));
+    try testing.expect(!oracle.hasCompiledIdBpe());
+
+    const samples = [_][]const u8{
+        "abc abc  abc\nabc",
+        "xy xy xya ab",
+        "wholeword wholeword wholer",
+        " whole eightch  wholeword eightchx",
+        " a a  a",
+        "a\x00b\x00abc\x00wholeword",
+        // 9..32B (>8B memo, <=32B bitmask ID BPE)
+        " abcabcabcabcabcabcabc",
+        // >32B (heap ID BPE)
+        " abcabcabcabcabcabcabcabcabcabcabcabcabcabcxy",
+        "aaaaa aaaaaaa aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    };
+
+    for (samples) |s| {
+        const want = try oracle.encodeRequest(a, s);
+        defer a.free(want);
+        const got1 = try tok.encodeRequest(a, s);
+        defer a.free(got1);
+        const got2 = try tok.encodeRequest(a, s);
+        defer a.free(got2);
+        try testing.expectEqualSlices(u32, want, got1);
+        try testing.expectEqualSlices(u32, want, got2);
+    }
+
+    // Concurrent lock-free piece-memo stress across 4 threads sharing `tok`.
+    const Ctx = struct {
+        tok_ptr: *const Tokenizer,
+        oracle_ptr: *const Tokenizer,
+        corpus: []const []const u8,
+        failed: std.atomic.Value(bool) = .init(false),
+
+        fn worker(ctx: *@This(), start_offset: usize) void {
+            const page = std.heap.page_allocator;
+            for (0..64) |iter| {
+                const text = ctx.corpus[(iter + start_offset) % ctx.corpus.len];
+                const got = ctx.tok_ptr.encodeRequest(page, text) catch {
+                    ctx.failed.store(true, .release);
+                    return;
+                };
+                defer page.free(got);
+                const want = ctx.oracle_ptr.encodeRequest(page, text) catch {
+                    ctx.failed.store(true, .release);
+                    return;
+                };
+                defer page.free(want);
+                if (!std.mem.eql(u32, want, got)) {
+                    ctx.failed.store(true, .release);
+                    return;
+                }
+            }
+        }
+    };
+    var ctx: Ctx = .{ .tok_ptr = &tok, .oracle_ptr = &oracle, .corpus = &samples };
+    var threads: [4]std.Thread = undefined;
+    for (&threads, 0..) |*t, tid| {
+        t.* = try std.Thread.spawn(.{}, Ctx.worker, .{ &ctx, tid * 3 });
+    }
+    for (threads) |t| t.join();
+    try testing.expect(!ctx.failed.load(.acquire));
+
+    // Regression 1: multiple >256-byte vocab keys of varying lengths under `ignore_merges = true`
+    // must not shrink `heap_raw` across `StringHashMap` iteration passes.
+    const long_a: [380]u8 = @splat('a');
+    const long_b: [265]u8 = @splat('b');
+    const long_c: [520]u8 = @splat('c');
+    const long_d: [270]u8 = @splat('d');
+    const long_sp_d_json = "\\u0120" ++ long_d;
+    const long_sp_d_raw = " " ++ long_d;
+    const long_json =
+        "{\"model\":{\"type\":\"BPE\",\"ignore_merges\":true,\"vocab\":{" ++
+        "\"a\":0,\"b\":1,\"c\":2,\"\\u010a\":3,\"d\":4,\"\\u0120\":5," ++
+        "\"" ++ long_a ++ "\":30," ++
+        "\"" ++ long_b ++ "\":31," ++
+        "\"" ++ long_c ++ "\":32," ++
+        "\"" ++ long_sp_d_json ++ "\":33" ++
+        "},\"merges\":[]},\"pre_tokenizer\":{\"type\":\"ByteLevel\"}}";
+    var long_tok = try parseTokenizerContent(testing.io, a, long_json);
+    defer long_tok.deinit();
+    try testing.expect(long_tok.hasCompiledIdBpe());
+    const long_ids = try long_tok.encodeRequest(a, long_c ++ "\n" ++ long_a ++ "\n" ++ long_b ++ long_sp_d_raw);
+    defer a.free(long_ids);
+    try testing.expectEqualSlices(u32, &.{ 32, 3, 30, 3, 31, 33 }, long_ids);
+
+    // Regression 2: non-injective `model.vocab` (two distinct strings sharing one `u32` ID)
+    // must decline `IdBpeIndex` compilation and preserve exact string-BPE semantics.
+    const dup_json =
+        \\{"model":{"type":"BPE","vocab":{"a":0,"b":1,"c":0,"ab":10},"merges":[["a","b"]]},
+        \\ "pre_tokenizer":{"type":"ByteLevel"}}
+    ;
+    var dup_tok = try parseTokenizerContent(testing.io, a, dup_json);
+    defer dup_tok.deinit();
+    try testing.expect(!dup_tok.hasCompiledIdBpe());
+    const dup_cb = try dup_tok.encodeRequest(a, "cb");
+    defer a.free(dup_cb);
+    try testing.expectEqualSlices(u32, &.{ 0, 1 }, dup_cb);
+    const dup_ab = try dup_tok.encodeRequest(a, "ab");
+    defer a.free(dup_ab);
+    try testing.expectEqualSlices(u32, &.{10}, dup_ab);
+
+    // Regression 3: `IdBpeIndex.init` hitting `SymbolOverflow` or `base_u64` headroom guard
+    // after/before allocation must free all internal buffers cleanly under `testing.allocator`.
+    const near_max_json =
+        \\{"model":{"type":"BPE","vocab":{"a":4294000000,"b":1},"merges":[["a","b"]]},
+        \\ "pre_tokenizer":{"type":"ByteLevel"}}
+    ;
+    var near_max_tok = try parseTokenizerContent(testing.io, a, near_max_json);
+    defer near_max_tok.deinit();
+    try testing.expect(!near_max_tok.hasCompiledIdBpe());
+}

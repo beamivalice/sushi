@@ -331,6 +331,9 @@ pub const Tokenizer = struct {
     // Loaded merges are immutable. Hand-built tokenizers populate merge_ranks
     // directly and leave this index empty.
     short_merges: std.HashMapUnmanaged(u64, u32, ShortContext, std.hash_map.default_max_load_percentage) = .empty,
+    /// Compiled integer-ID BPE tables and persistent lock-free `<= 8B` piece memo, built by `indexSpecials`.
+    id_bpe: ?IdBpeIndex = null,
+    piece_memo: []PieceMemoSlot = &.{},
 
     const ShortContext = struct {
         pub fn hash(_: ShortContext, key: u64) u64 {
@@ -447,6 +450,10 @@ pub const Tokenizer = struct {
     fn freeLoadIndexes(self: *Tokenizer) void {
         self.short_merges.deinit(self.allocator);
         self.short_merges = .empty;
+        if (self.id_bpe) |*idx| idx.deinit(self.allocator);
+        self.id_bpe = null;
+        if (self.piece_memo.len > 0) self.allocator.free(self.piece_memo);
+        self.piece_memo = &.{};
         if (self.specials_index) |*scan| scan.deinit(self.allocator);
         self.specials_index = null;
         if (self.newline_bits.len > 0) self.allocator.free(self.newline_bits);
@@ -520,14 +527,47 @@ pub const Tokenizer = struct {
     }
 
     /// Builds the special-token matcher every encode reads, caches `definedVocabSize`,
-    /// and precomputes the L1-resident `newline_bits` bitset for `tokenHasNewline`.
+    /// precomputes the L1-resident `newline_bits` bitset, and compiles integer-ID BPE + lock-free piece memo.
     pub fn indexSpecials(self: *Tokenizer) !void {
         const scan = try SpecialScan.init(self, self.allocator);
         if (self.specials_index) |*old| old.deinit(self.allocator);
         self.specials_index = scan;
         self.refreshDefinedVocabSize();
         try self.buildNewlineBitset();
+        try self.rebuildIdBpe();
         if (self.prompt_tok_cache) |c| c.clear();
+    }
+
+    pub fn hasCompiledIdBpe(self: *const Tokenizer) bool {
+        return self.activeIdBpe() != null;
+    }
+
+    inline fn activeIdBpe(self: *const Tokenizer) ?*const IdBpeIndex {
+        const idx = &(self.id_bpe orelse return null);
+        if (!self.useStdByteMap()) return null;
+        if (idx.vocab_count != self.vocab.count() or idx.merge_count != self.merge_ranks.count() or idx.ignore_merges != self.ignore_merges) {
+            return null;
+        }
+        return idx;
+    }
+
+    fn rebuildIdBpe(self: *Tokenizer) !void {
+        if (self.id_bpe) |*old| old.deinit(self.allocator);
+        self.id_bpe = null;
+        if (self.piece_memo.len > 0) self.allocator.free(self.piece_memo);
+        self.piece_memo = &.{};
+
+        if (!self.useStdByteMap()) return;
+        var built = try IdBpeIndex.init(self, self.allocator);
+        errdefer if (built) |*b| b.deinit(self.allocator);
+        var memo: []PieceMemoSlot = &.{};
+        if (built != null and (self.merge_ranks.count() > 0 or self.ignore_merges)) {
+            const memo_slots: usize = if (self.vocab.count() >= 4096) 16384 else 256;
+            memo = try self.allocator.alloc(PieceMemoSlot, memo_slots);
+            for (memo) |*slot| slot.* = .{};
+        }
+        self.id_bpe = built;
+        self.piece_memo = memo;
     }
 
     /// Precomputes a flat bitset (`(defined_vocab_size + 63) / 64` words) marking every token
@@ -1068,6 +1108,10 @@ pub const Tokenizer = struct {
         // Pre-size output conservatively: each pre-token produces at least one token ID.
         try all_ids.ensureUnusedCapacity(allocator, scratch.words.items.len);
 
+        if (self.activeIdBpe()) |id_bpe| {
+            return self.encodeWordsIdBpe(allocator, scratch, id_bpe, all_ids);
+        }
+
         // Cache only within this segment. Word indices refer to the current
         // pre-tokenization and output offsets survive ArrayList relocation.
         const words = scratch.words.items;
@@ -1548,10 +1592,12 @@ pub const Tokenizer = struct {
     /// O(1) steady-state allocations instead of per-word heap round-trips.
     const BpeScratch = struct {
         memo: []WordMemo = &.{},
+        memo_dirty: bool = false,
         words: std.ArrayList([]const u8) = .empty,
         unicode_str: std.ArrayList(u8) = .empty,
         nodes: std.ArrayList(BpeNode) = .empty,
         heap: BpeHeap = .initContext({}),
+        id_heap: IdBpeHeap = .initContext({}),
 
         fn deinit(self: *BpeScratch, allocator: std.mem.Allocator) void {
             self.words.deinit(allocator);
@@ -1559,8 +1605,766 @@ pub const Tokenizer = struct {
             allocator.free(self.memo);
             self.nodes.deinit(allocator);
             self.heap.deinit(allocator);
+            self.id_heap.deinit(allocator);
         }
     };
+
+    const no_sym_id: u32 = std.math.maxInt(u32);
+    const empty_pair_key: u64 = std.math.maxInt(u64);
+    const hot_grid_dim: usize = 512;
+
+    const MergeVal = extern struct {
+        rank: u32 = 0,
+        merged_id: u32 = no_sym_id,
+    };
+
+    const PairSlot = extern struct {
+        key: u64 = empty_pair_key,
+        rank: u32 = 0,
+        merged_id: u32 = no_sym_id,
+    };
+
+    const IdCand = struct {
+        rank: u32,
+        merged_id: u32,
+        left: u32,
+        right: u32,
+        lver: u32,
+        rver: u32,
+
+        fn order(_: void, a: IdCand, b: IdCand) std.math.Order {
+            if (a.rank != b.rank) return std.math.order(a.rank, b.rank);
+            return std.math.order(a.left, b.left);
+        }
+    };
+
+    const IdBpeHeap = std.PriorityQueue(IdCand, void, IdCand.order);
+
+    /// Lock-free C11 fence-free seqlock slot caching `2..8` raw-byte pre-tokens -> `1..4` `u32` output token IDs (32-byte aligned, 2 per cache line).
+    const PieceMemoSlot = struct {
+        key: std.atomic.Value(u64) align(32) = .init(0),
+        ids01: std.atomic.Value(u64) = .init(0),
+        ids23: std.atomic.Value(u64) = .init(0),
+        seq: std.atomic.Value(u32) = .init(0),
+        meta: std.atomic.Value(u32) = .init(0),
+
+        comptime {
+            std.debug.assert(@sizeOf(@This()) == 32 and @alignOf(@This()) == 32);
+        }
+    };
+
+    inline fn packWord8(word: []const u8) u64 {
+        return switch (word.len) {
+            1 => word[0],
+            2 => std.mem.readInt(u16, word[0..2], .little),
+            3 => @as(u64, std.mem.readInt(u16, word[0..2], .little)) | (@as(u64, word[2]) << 16),
+            4 => std.mem.readInt(u32, word[0..4], .little),
+            5 => @as(u64, std.mem.readInt(u32, word[0..4], .little)) | (@as(u64, word[4]) << 32),
+            6 => @as(u64, std.mem.readInt(u32, word[0..4], .little)) | (@as(u64, std.mem.readInt(u16, word[4..6], .little)) << 32),
+            7 => @as(u64, std.mem.readInt(u32, word[0..4], .little)) | (@as(u64, std.mem.readInt(u16, word[4..6], .little)) << 32) | (@as(u64, word[6]) << 48),
+            8 => std.mem.readInt(u64, word[0..8], .little),
+            else => unreachable,
+        };
+    }
+
+    inline fn pieceMemoIndex(key: u64, word_len: usize, mask: usize) usize {
+        const h = (key ^ (@as(u64, word_len) *% 0x9E3779B97F4A7C15)) *% 0xBF58476D1CE4E5B9;
+        return @as(usize, @intCast(h ^ (h >> 31))) & mask;
+    }
+
+    inline fn fastLongWordHash(word: []const u8) u64 {
+        const head = std.mem.readInt(u64, word[0..8], .little);
+        const tail = std.mem.readInt(u64, word[word.len - 8 ..][0..8], .little);
+        const mid = std.mem.readInt(u64, word[(word.len >> 1) - 4 ..][0..8], .little);
+        const h = (head ^ (tail *% 0x9E3779B97F4A7C15) ^ (mid *% 0xBF58476D1CE4E5B9)) +% (@as(u64, word.len) *% 0x94D049BB133111EB);
+        return h ^ (h >> 30);
+    }
+
+    const RawVocab7Slot = extern struct {
+        key: u64 = 0,
+        id: u32 = 0,
+        _pad: u32 = 0,
+    };
+
+    const IdBpeIndex = struct {
+        byte_sym: [256]u32,
+        synthetic_base: u32,
+        vocab_count: usize,
+        merge_count: usize,
+        ignore_merges: bool,
+        pair_mask: usize,
+        pairs: []PairSlot,
+        hot_grid: []MergeVal,
+        raw_vocab7_mask: usize,
+        raw_vocab7: []RawVocab7Slot,
+        ignore_long_max_len: usize,
+        ignore_bloom: []u64,
+        phantoms: [][]const u8,
+        phantom_pool: []u8,
+
+        fn deinit(self: *IdBpeIndex, allocator: std.mem.Allocator) void {
+            if (self.pairs.len > 0) allocator.free(self.pairs);
+            self.pairs = &.{};
+            if (self.hot_grid.len > 0) allocator.free(self.hot_grid);
+            self.hot_grid = &.{};
+            if (self.raw_vocab7.len > 0) allocator.free(self.raw_vocab7);
+            self.raw_vocab7 = &.{};
+            if (self.ignore_bloom.len > 0) allocator.free(self.ignore_bloom);
+            self.ignore_bloom = &.{};
+            if (self.phantoms.len > 0) allocator.free(self.phantoms);
+            self.phantoms = &.{};
+            if (self.phantom_pool.len > 0) allocator.free(self.phantom_pool);
+            self.phantom_pool = &.{};
+        }
+
+        fn internSym(
+            tok: *const Tokenizer,
+            ta: std.mem.Allocator,
+            phantom_map: *std.StringHashMapUnmanaged(u32),
+            phantom_list: *std.ArrayList([]const u8),
+            synthetic_base: u32,
+            bytes: []const u8,
+        ) !u32 {
+            if (tok.vocab.get(bytes)) |id| return id;
+            if (phantom_map.get(bytes)) |pid| return pid;
+            const pid_u64 = @as(u64, synthetic_base) + phantom_list.items.len;
+            if (pid_u64 >= no_sym_id) return error.SymbolOverflow;
+            const pid: u32 = @intCast(pid_u64);
+            const duped = try ta.dupe(u8, bytes);
+            try phantom_list.append(ta, duped);
+            try phantom_map.put(ta, duped, pid);
+            return pid;
+        }
+
+        /// Exact inverse of `expandByteLevelWord`: decodes `tok_str` to raw bytes into `dst` (capacity `>= tok_str.len`)
+        /// iff every codepoint belongs to the standard 256-entry GPT-2 byte bijection (`unicode_to_byte_lut`).
+        fn decodeStdByteLevelExact(dst: []u8, tok_str: []const u8) ?[]const u8 {
+            var w: usize = 0;
+            var i: usize = 0;
+            while (i < tok_str.len) {
+                const b0 = tok_str[i];
+                if (b0 >= '!' and b0 <= '~') {
+                    dst[w] = b0;
+                    w += 1;
+                    i += 1;
+                    continue;
+                }
+                if (b0 >= 0xC2 and b0 <= 0xC5 and i + 1 < tok_str.len) {
+                    const b1 = tok_str[i + 1];
+                    if ((b1 & 0xC0) == 0x80) {
+                        const cp: u32 = (@as(u32, b0 & 0x1F) << 6) | @as(u32, b1 & 0x3F);
+                        if (cp < unicode_to_byte_lut.len) {
+                            const mapped = unicode_to_byte_lut[cp];
+                            if (mapped != 0xFFFF) {
+                                dst[w] = @intCast(mapped);
+                                w += 1;
+                                i += 2;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                return null;
+            }
+            return dst[0..w];
+        }
+
+        inline fn pairSlotIndex(key: u64, mask: usize) usize {
+            const h = (key ^ (key >> 31)) *% 0x9E3779B97F4A7C15;
+            return @as(usize, @intCast(h ^ (h >> 32))) & mask;
+        }
+
+        fn init(tok: *const Tokenizer, allocator: std.mem.Allocator) !?IdBpeIndex {
+            if (!tok.useStdByteMap()) return null;
+            var highest: u32 = 0;
+            var has_vocab = false;
+            var raw7_count: usize = 0;
+            var ignore_long_count: usize = 0;
+            var ignore_long_max_len: usize = 0;
+            var stack_raw: [256]u8 = undefined;
+            var heap_raw: std.ArrayList(u8) = .empty;
+            defer heap_raw.deinit(allocator);
+
+            var vit = tok.vocab.iterator();
+            while (vit.next()) |entry| {
+                has_vocab = true;
+                if (entry.value_ptr.* > highest) highest = entry.value_ptr.*;
+                if (tok.ignore_merges) {
+                    const k = entry.key_ptr.*;
+                    if (k.len >= 2) {
+                        const dst = if (k.len <= stack_raw.len) stack_raw[0..k.len] else blk: {
+                            if (k.len > heap_raw.items.len) try heap_raw.resize(allocator, k.len);
+                            break :blk heap_raw.items[0..k.len];
+                        };
+                        if (decodeStdByteLevelExact(dst, k)) |raw| {
+                            if (raw.len >= 2 and raw.len <= 7) {
+                                raw7_count += 1;
+                            } else if (raw.len >= 8) {
+                                ignore_long_count += 1;
+                                if (raw.len > ignore_long_max_len) ignore_long_max_len = raw.len;
+                            }
+                        }
+                    }
+                }
+            }
+            const base_u64: u64 = if (has_vocab) @as(u64, highest) + 1 else 0;
+            if (base_u64 >= no_sym_id - 1_048_576) return null;
+            const synthetic_base: u32 = @intCast(base_u64);
+
+            var tmp_arena = std.heap.ArenaAllocator.init(allocator);
+            defer tmp_arena.deinit();
+            const ta = tmp_arena.allocator();
+
+            // `IdBpeIndex` identifies each symbol by its `u32` vocab ID; if two distinct `model.vocab` strings
+            // share the same ID, fall back cleanly to string BPE so merges never conflate distinct spellings.
+            if (has_vocab) {
+                if (base_u64 <= 4_194_304) {
+                    const seen_words = try ta.alloc(u64, @intCast((base_u64 + 63) >> 6));
+                    @memset(seen_words, 0);
+                    var vit_dup = tok.vocab.valueIterator();
+                    while (vit_dup.next()) |id_ptr| {
+                        const id = id_ptr.*;
+                        const mask = @as(u64, 1) << @intCast(id & 63);
+                        if ((seen_words[id >> 6] & mask) != 0) return null;
+                        seen_words[id >> 6] |= mask;
+                    }
+                } else {
+                    var seen_sparse: std.AutoHashMapUnmanaged(u32, void) = .empty;
+                    try seen_sparse.ensureTotalCapacity(ta, @intCast(tok.vocab.count()));
+                    var vit_dup = tok.vocab.valueIterator();
+                    while (vit_dup.next()) |id_ptr| {
+                        const gop = seen_sparse.getOrPutAssumeCapacity(id_ptr.*);
+                        if (gop.found_existing) return null;
+                    }
+                }
+            }
+
+            const merge_count = tok.merge_ranks.count();
+            var phantom_map: std.StringHashMapUnmanaged(u32) = .empty;
+            var phantom_list: std.ArrayList([]const u8) = .empty;
+
+            var byte_sym: [256]u32 = undefined;
+            for (0..256) |b| {
+                byte_sym[b] = internSym(tok, ta, &phantom_map, &phantom_list, synthetic_base, byte_to_utf8[b].slice()) catch |err| switch (err) {
+                    error.SymbolOverflow => return null,
+                    else => |e| return e,
+                };
+            }
+
+            var pairs: []PairSlot = &.{};
+            var hot_grid: []MergeVal = &.{};
+            var raw_vocab7: []RawVocab7Slot = &.{};
+            var ignore_bloom: []u64 = &.{};
+            var phantoms: [][]const u8 = &.{};
+            var phantom_pool: []u8 = &.{};
+            var ok = false;
+            defer if (!ok) {
+                if (pairs.len > 0) allocator.free(pairs);
+                if (hot_grid.len > 0) allocator.free(hot_grid);
+                if (raw_vocab7.len > 0) allocator.free(raw_vocab7);
+                if (ignore_bloom.len > 0) allocator.free(ignore_bloom);
+                if (phantoms.len > 0) allocator.free(phantoms);
+                if (phantom_pool.len > 0) allocator.free(phantom_pool);
+            };
+            var pair_mask: usize = 0;
+
+            if (merge_count > 0) {
+                const cap = try std.math.ceilPowerOfTwo(usize, @max(16, merge_count * 2));
+                pair_mask = cap - 1;
+                pairs = try allocator.alloc(PairSlot, cap);
+                @memset(pairs, .{});
+
+                if (merge_count >= 4096) {
+                    hot_grid = try allocator.alloc(MergeVal, hot_grid_dim * hot_grid_dim);
+                    @memset(hot_grid, .{});
+                }
+
+                var stack_concat: [256]u8 = undefined;
+                var concat_buf: std.ArrayList(u8) = .empty;
+                var mit = tok.merge_ranks.iterator();
+                while (mit.next()) |entry| {
+                    const pair = entry.key_ptr.*;
+                    const rank = entry.value_ptr.*;
+                    const l_id = internSym(tok, ta, &phantom_map, &phantom_list, synthetic_base, pair.left) catch |err| switch (err) {
+                        error.SymbolOverflow => return null,
+                        else => |e| return e,
+                    };
+                    const r_id = internSym(tok, ta, &phantom_map, &phantom_list, synthetic_base, pair.right) catch |err| switch (err) {
+                        error.SymbolOverflow => return null,
+                        else => |e| return e,
+                    };
+                    const joined_len = pair.left.len + pair.right.len;
+                    const joined: []const u8 = if (joined_len <= stack_concat.len) blk: {
+                        @memcpy(stack_concat[0..pair.left.len], pair.left);
+                        @memcpy(stack_concat[pair.left.len..joined_len], pair.right);
+                        break :blk stack_concat[0..joined_len];
+                    } else blk: {
+                        concat_buf.clearRetainingCapacity();
+                        try concat_buf.appendSlice(ta, pair.left);
+                        try concat_buf.appendSlice(ta, pair.right);
+                        break :blk concat_buf.items;
+                    };
+                    const m_id = internSym(tok, ta, &phantom_map, &phantom_list, synthetic_base, joined) catch |err| switch (err) {
+                        error.SymbolOverflow => return null,
+                        else => |e| return e,
+                    };
+
+                    const key: u64 = (@as(u64, l_id) << 32) | r_id;
+                    var s_idx = pairSlotIndex(key, pair_mask);
+                    while (pairs[s_idx].key != empty_pair_key and pairs[s_idx].key != key) {
+                        s_idx = (s_idx + 1) & pair_mask;
+                    }
+                    pairs[s_idx] = .{ .key = key, .rank = rank, .merged_id = m_id };
+                    if (hot_grid.len != 0 and (l_id | r_id) < hot_grid_dim) {
+                        hot_grid[(@as(usize, l_id) << 9) | r_id] = .{ .rank = rank, .merged_id = m_id };
+                    }
+                }
+            }
+
+            var raw_vocab7_mask: usize = 0;
+
+            if (tok.ignore_merges and (raw7_count > 0 or ignore_long_count > 0)) {
+                if (raw7_count > 0) {
+                    const rcap = try std.math.ceilPowerOfTwo(usize, @max(16, raw7_count * 2));
+                    raw_vocab7_mask = rcap - 1;
+                    raw_vocab7 = try allocator.alloc(RawVocab7Slot, rcap);
+                    @memset(raw_vocab7, .{});
+                }
+                if (ignore_long_count > 0) {
+                    const bloom_words: usize = if (ignore_long_count >= 1024) 8192 else 64;
+                    ignore_bloom = try allocator.alloc(u64, bloom_words);
+                    @memset(ignore_bloom, 0);
+                }
+                const bloom_bit_mask: usize = if (ignore_bloom.len > 0) (ignore_bloom.len << 6) - 1 else 0;
+                var vit_ig = tok.vocab.iterator();
+                while (vit_ig.next()) |entry| {
+                    const k = entry.key_ptr.*;
+                    if (k.len < 2) continue;
+                    const dst = if (k.len <= stack_raw.len) stack_raw[0..k.len] else heap_raw.items[0..k.len];
+                    const raw = decodeStdByteLevelExact(dst, k) orelse continue;
+                    if (raw.len >= 2 and raw.len <= 7) {
+                        const rkey: u64 = (@as(u64, raw.len) << 56) | packWord8(raw);
+                        var r_idx = pairSlotIndex(rkey, raw_vocab7_mask);
+                        while (raw_vocab7[r_idx].key != 0 and raw_vocab7[r_idx].key != rkey) {
+                            r_idx = (r_idx + 1) & raw_vocab7_mask;
+                        }
+                        raw_vocab7[r_idx] = .{ .key = rkey, .id = entry.value_ptr.* };
+                    } else if (raw.len >= 8) {
+                        const h = fastLongWordHash(raw);
+                        const b1 = @as(usize, @intCast(h)) & bloom_bit_mask;
+                        const b2 = @as(usize, @intCast(h >> 21)) & bloom_bit_mask;
+                        const b3 = @as(usize, @intCast(h >> 42)) & bloom_bit_mask;
+                        ignore_bloom[b1 >> 6] |= @as(u64, 1) << @intCast(b1 & 63);
+                        ignore_bloom[b2 >> 6] |= @as(u64, 1) << @intCast(b2 & 63);
+                        ignore_bloom[b3 >> 6] |= @as(u64, 1) << @intCast(b3 & 63);
+                    }
+                }
+            }
+
+            if (phantom_list.items.len > 0) {
+                var total_bytes: usize = 0;
+                for (phantom_list.items) |p| total_bytes += p.len;
+                phantom_pool = if (total_bytes > 0) try allocator.alloc(u8, total_bytes) else &.{};
+                phantoms = try allocator.alloc([]const u8, phantom_list.items.len);
+                var cur: usize = 0;
+                for (phantom_list.items, 0..) |p, pi| {
+                    @memcpy(phantom_pool[cur..][0..p.len], p);
+                    phantoms[pi] = phantom_pool[cur..][0..p.len];
+                    cur += p.len;
+                }
+            }
+
+            ok = true;
+            return .{
+                .byte_sym = byte_sym,
+                .synthetic_base = synthetic_base,
+                .vocab_count = tok.vocab.count(),
+                .merge_count = merge_count,
+                .ignore_merges = tok.ignore_merges,
+                .pair_mask = pair_mask,
+                .pairs = pairs,
+                .hot_grid = hot_grid,
+                .raw_vocab7_mask = raw_vocab7_mask,
+                .raw_vocab7 = raw_vocab7,
+                .ignore_long_max_len = ignore_long_max_len,
+                .ignore_bloom = ignore_bloom,
+                .phantoms = phantoms,
+                .phantom_pool = phantom_pool,
+            };
+        }
+
+        inline fn lookupIgnore7(self: *const IdBpeIndex, packed_word: u64, word_len: usize) ?u32 {
+            if (self.raw_vocab7.len == 0) return null;
+            const rkey: u64 = (@as(u64, word_len) << 56) | packed_word;
+            var idx = pairSlotIndex(rkey, self.raw_vocab7_mask);
+            while (true) : (idx = (idx + 1) & self.raw_vocab7_mask) {
+                const slot = self.raw_vocab7[idx];
+                if (slot.key == rkey) return slot.id;
+                if (slot.key == 0) return null;
+            }
+        }
+
+        inline fn mayMatchIgnoreLong(self: *const IdBpeIndex, word: []const u8) bool {
+            if (word.len > self.ignore_long_max_len or self.ignore_bloom.len == 0) return false;
+            const h = fastLongWordHash(word);
+            const bit_mask = (self.ignore_bloom.len << 6) - 1;
+            const b1 = @as(usize, @intCast(h)) & bit_mask;
+            if (((self.ignore_bloom[b1 >> 6] >> @intCast(b1 & 63)) & 1) == 0) return false;
+            const b2 = @as(usize, @intCast(h >> 21)) & bit_mask;
+            if (((self.ignore_bloom[b2 >> 6] >> @intCast(b2 & 63)) & 1) == 0) return false;
+            const b3 = @as(usize, @intCast(h >> 42)) & bit_mask;
+            return ((self.ignore_bloom[b3 >> 6] >> @intCast(b3 & 63)) & 1) != 0;
+        }
+
+        inline fn lookupPair(self: *const IdBpeIndex, left: u32, right: u32) MergeVal {
+            if (self.hot_grid.len != 0 and (left | right) < hot_grid_dim) {
+                return self.hot_grid[(@as(usize, left) << 9) | right];
+            }
+            if (self.pairs.len == 0) return .{};
+            const key: u64 = (@as(u64, left) << 32) | right;
+            var idx = pairSlotIndex(key, self.pair_mask);
+            while (true) : (idx = (idx + 1) & self.pair_mask) {
+                const slot = self.pairs[idx];
+                if (slot.key == key) return .{ .rank = slot.rank, .merged_id = slot.merged_id };
+                if (slot.key == empty_pair_key) return .{};
+            }
+        }
+
+        inline fn emitSym(self: *const IdBpeIndex, tok: *const Tokenizer, allocator: std.mem.Allocator, sym: u32, out: *std.ArrayList(u32)) !void {
+            if (sym < self.synthetic_base) {
+                try out.append(allocator, sym);
+            } else {
+                const p_idx = sym - self.synthetic_base;
+                try tok.emitSymbol(allocator, self.phantoms[p_idx], out);
+            }
+        }
+
+        inline fn mergeWord3(
+            self: *const IdBpeIndex,
+            tok: *const Tokenizer,
+            allocator: std.mem.Allocator,
+            word: []const u8,
+            out: *std.ArrayList(u32),
+        ) !void {
+            const s0 = self.byte_sym[word[0]];
+            const s1 = self.byte_sym[word[1]];
+            const s2 = self.byte_sym[word[2]];
+            const mv01 = self.lookupPair(s0, s1);
+            const mv12 = self.lookupPair(s1, s2);
+            if (mv01.merged_id == no_sym_id and mv12.merged_id == no_sym_id) {
+                try self.emitSym(tok, allocator, s0, out);
+                try self.emitSym(tok, allocator, s1, out);
+                try self.emitSym(tok, allocator, s2, out);
+                return;
+            }
+            if (mv01.merged_id != no_sym_id and (mv12.merged_id == no_sym_id or mv01.rank <= mv12.rank)) {
+                const mv_all = self.lookupPair(mv01.merged_id, s2);
+                if (mv_all.merged_id != no_sym_id) {
+                    try self.emitSym(tok, allocator, mv_all.merged_id, out);
+                } else {
+                    try self.emitSym(tok, allocator, mv01.merged_id, out);
+                    try self.emitSym(tok, allocator, s2, out);
+                }
+            } else {
+                const mv_all = self.lookupPair(s0, mv12.merged_id);
+                if (mv_all.merged_id != no_sym_id) {
+                    try self.emitSym(tok, allocator, mv_all.merged_id, out);
+                } else {
+                    try self.emitSym(tok, allocator, s0, out);
+                    try self.emitSym(tok, allocator, mv12.merged_id, out);
+                }
+            }
+        }
+
+        fn mergeShortWord(
+            self: *const IdBpeIndex,
+            tok: *const Tokenizer,
+            allocator: std.mem.Allocator,
+            word: []const u8,
+            out: *std.ArrayList(u32),
+        ) !void {
+            if (word.len == 3) return self.mergeWord3(tok, allocator, word, out);
+            std.debug.assert(word.len >= 4 and word.len <= 32);
+            var syms: [32]u32 = undefined;
+            for (word, 0..) |b, k| syms[k] = self.byte_sym[b];
+
+            if (self.merge_count == 0) {
+                try out.ensureUnusedCapacity(allocator, word.len);
+                for (syms[0..word.len]) |s| try self.emitSym(tok, allocator, s, out);
+                return;
+            }
+
+            var ranks: [32]u64 = undefined;
+            var merged: [32]u32 = undefined;
+            var best: u64 = no_rank;
+            var winner: u5 = 0;
+            for (1..word.len) |split| {
+                const mv = self.lookupPair(syms[split - 1], syms[split]);
+                if (mv.merged_id != no_sym_id) {
+                    ranks[split] = mv.rank;
+                    merged[split] = mv.merged_id;
+                    if (mv.rank < best) {
+                        best = mv.rank;
+                        winner = @intCast(split);
+                    }
+                } else {
+                    ranks[split] = no_rank;
+                }
+            }
+            if (best == no_rank) {
+                try out.ensureUnusedCapacity(allocator, word.len);
+                for (syms[0..word.len]) |s| try self.emitSym(tok, allocator, s, out);
+                return;
+            }
+
+            var live: u32 = (@as(u32, std.math.maxInt(u32)) >> @intCast(32 - word.len)) & ~@as(u32, 1);
+            var dirty: u32 = 0;
+
+            while (true) {
+                const bit = @as(u32, 1) << winner;
+                const before = live & (bit - 1);
+                const left: u5 = @intCast(31 - @clz(before | 1));
+                syms[left] = merged[winner];
+                live ^= bit;
+                if (live == 0) break;
+                const after = live ^ before;
+                dirty = after & (0 -% after);
+                if (before != 0) dirty |= @as(u32, 1) << @intCast(31 - @clz(before));
+
+                while (dirty != 0) : (dirty &= dirty - 1) {
+                    const split: u5 = @intCast(@ctz(dirty));
+                    const sbit = @as(u32, 1) << split;
+                    const sleft: u5 = @intCast(31 - @clz((live & (sbit - 1)) | 1));
+                    const mv = self.lookupPair(syms[sleft], syms[split]);
+                    if (mv.merged_id != no_sym_id) {
+                        ranks[split] = mv.rank;
+                        merged[split] = mv.merged_id;
+                    } else {
+                        ranks[split] = no_rank;
+                    }
+                }
+                best = no_rank;
+                winner = 0;
+                var pending = live;
+                while (pending != 0) : (pending &= pending - 1) {
+                    const split: u5 = @intCast(@ctz(pending));
+                    if (ranks[split] < best) {
+                        best = ranks[split];
+                        winner = split;
+                    }
+                }
+                if (best == no_rank) break;
+            }
+
+            try self.emitSym(tok, allocator, syms[0], out);
+            while (live != 0) : (live &= live - 1) {
+                const pos: u5 = @intCast(@ctz(live));
+                try self.emitSym(tok, allocator, syms[pos], out);
+            }
+        }
+
+        inline fn pushIdCand(self: *const IdBpeIndex, allocator: std.mem.Allocator, heap: *IdBpeHeap, nodes: []const BpeNode, l: u32, r: u32) !void {
+            const mv = self.lookupPair(nodes[l].start, nodes[r].start);
+            if (mv.merged_id != no_sym_id) {
+                try heap.push(allocator, .{
+                    .rank = mv.rank,
+                    .merged_id = mv.merged_id,
+                    .left = l,
+                    .right = r,
+                    .lver = nodes[l].ver,
+                    .rver = nodes[r].ver,
+                });
+            }
+        }
+
+        fn mergeLongWord(
+            self: *const IdBpeIndex,
+            tok: *const Tokenizer,
+            allocator: std.mem.Allocator,
+            scratch: *BpeScratch,
+            word: []const u8,
+            out: *std.ArrayList(u32),
+        ) !void {
+            if (self.merge_count == 0) {
+                try out.ensureUnusedCapacity(allocator, word.len);
+                for (word) |b| try self.emitSym(tok, allocator, self.byte_sym[b], out);
+                return;
+            }
+            scratch.nodes.clearRetainingCapacity();
+            try scratch.nodes.ensureTotalCapacity(allocator, word.len);
+            for (word, 0..) |b, idx| {
+                const i: i32 = @intCast(idx);
+                scratch.nodes.appendAssumeCapacity(.{
+                    .start = self.byte_sym[b],
+                    .end = 0,
+                    .prev = i - 1,
+                    .next = if (idx + 1 < word.len) i + 1 else -1,
+                    .ver = 0,
+                });
+            }
+            scratch.id_heap.clearRetainingCapacity();
+            for (0..word.len - 1) |j| {
+                try self.pushIdCand(allocator, &scratch.id_heap, scratch.nodes.items, @intCast(j), @intCast(j + 1));
+            }
+            while (scratch.id_heap.pop()) |c| {
+                const ns = scratch.nodes.items;
+                if (ns[c.left].ver != c.lver or ns[c.right].ver != c.rver) continue;
+                ns[c.left].start = c.merged_id;
+                ns[c.left].ver += 1;
+                ns[c.right].ver += 1;
+                ns[c.left].next = ns[c.right].next;
+                if (ns[c.right].next >= 0) ns[@intCast(ns[c.right].next)].prev = @intCast(c.left);
+
+                if (ns[c.left].prev >= 0) try self.pushIdCand(allocator, &scratch.id_heap, ns, @intCast(ns[c.left].prev), c.left);
+                if (ns[c.left].next >= 0) try self.pushIdCand(allocator, &scratch.id_heap, ns, c.left, @intCast(ns[c.left].next));
+            }
+            var cur: i32 = 0;
+            while (cur >= 0) : (cur = scratch.nodes.items[@intCast(cur)].next) {
+                try self.emitSym(tok, allocator, scratch.nodes.items[@intCast(cur)].start, out);
+            }
+        }
+    };
+
+    fn checkIgnoreMergesWord(self: *const Tokenizer, allocator: std.mem.Allocator, scratch: *BpeScratch, word: []const u8) !?u32 {
+        const expanded = if (isPrintableWord(word)) word else blk: {
+            scratch.unicode_str.clearRetainingCapacity();
+            try scratch.unicode_str.ensureTotalCapacity(allocator, word.len * 2);
+            scratch.unicode_str.items.len = expandByteLevelWord(scratch.unicode_str.allocatedSlice(), word);
+            break :blk scratch.unicode_str.items;
+        };
+        return self.vocab.get(expanded);
+    }
+
+    fn encodeWordsIdBpe(
+        self: *const Tokenizer,
+        allocator: std.mem.Allocator,
+        scratch: *BpeScratch,
+        id_bpe: *const IdBpeIndex,
+        all_ids: *std.ArrayList(u32),
+    ) !void {
+        const words = scratch.words.items;
+        const memo = self.piece_memo;
+        const memo_mask = if (memo.len != 0) memo.len - 1 else 0;
+        scratch.memo_dirty = false;
+
+        for (words, 0..) |word, i| {
+            if (word.len == 0) continue;
+
+            // 1-byte pre-token fast-path: single LUT read + append, zero hashing or memo probes.
+            if (word.len == 1) {
+                const sym = id_bpe.byte_sym[word[0]];
+                if (sym < id_bpe.synthetic_base) {
+                    try all_ids.append(allocator, sym);
+                } else {
+                    try id_bpe.emitSym(self, allocator, sym, all_ids);
+                }
+                continue;
+            }
+
+            // 2..8 byte pre-token fast-path: single-u64 register key + lock-free shared piece memo.
+            if (word.len <= 8) {
+                const key = packWord8(word);
+                const slot = if (memo.len != 0) &memo[pieceMemoIndex(key, word.len, memo_mask)] else null;
+                if (slot) |st| {
+                    const s1 = st.seq.load(.acquire);
+                    if (s1 != 0 and (s1 & 1) == 0) {
+                        const k = st.key.load(.acquire);
+                        const m = st.meta.load(.acquire);
+                        if (k == key and (m & 0xFF) == word.len) {
+                            const p01 = st.ids01.load(.acquire);
+                            const p23 = st.ids23.load(.acquire);
+                            if (st.seq.load(.monotonic) == s1) {
+                                const cnt: usize = (m >> 8) & 0xFF;
+                                if (cnt >= 1 and cnt <= 4) {
+                                    try all_ids.ensureUnusedCapacity(allocator, cnt);
+                                    const dst = all_ids.unusedCapacitySlice();
+                                    dst[0] = @truncate(p01);
+                                    if (cnt >= 2) dst[1] = @truncate(p01 >> 32);
+                                    if (cnt >= 3) dst[2] = @truncate(p23);
+                                    if (cnt >= 4) dst[3] = @truncate(p23 >> 32);
+                                    all_ids.items.len += cnt;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                const start = all_ids.items.len;
+                const matched_short: ?u32 = if (self.ignore_merges) (if (word.len <= 7)
+                    id_bpe.lookupIgnore7(key, word.len)
+                else if (id_bpe.mayMatchIgnoreLong(word))
+                    try self.checkIgnoreMergesWord(allocator, scratch, word)
+                else
+                    null) else null;
+
+                if (matched_short) |wid| {
+                    try all_ids.append(allocator, wid);
+                } else if (word.len == 2) {
+                    const s0 = id_bpe.byte_sym[word[0]];
+                    const s1 = id_bpe.byte_sym[word[1]];
+                    const mv = id_bpe.lookupPair(s0, s1);
+                    if (mv.merged_id != no_sym_id) {
+                        try id_bpe.emitSym(self, allocator, mv.merged_id, all_ids);
+                    } else {
+                        try id_bpe.emitSym(self, allocator, s0, all_ids);
+                        try id_bpe.emitSym(self, allocator, s1, all_ids);
+                    }
+                } else {
+                    try id_bpe.mergeShortWord(self, allocator, word, all_ids);
+                }
+
+                const emitted = all_ids.items[start..];
+                if (slot) |st| if (emitted.len >= 1 and emitted.len <= 4) {
+                    const s0 = st.seq.load(.monotonic);
+                    if ((s0 & 1) == 0 and s0 < std.math.maxInt(u32) - 4) {
+                        if (st.seq.cmpxchgWeak(s0, s0 + 1, .acq_rel, .monotonic) == null) {
+                            const p01: u64 = @as(u64, emitted[0]) | (if (emitted.len >= 2) @as(u64, emitted[1]) << 32 else 0);
+                            const p23: u64 = (if (emitted.len >= 3) @as(u64, emitted[2]) else 0) | (if (emitted.len >= 4) @as(u64, emitted[3]) << 32 else 0);
+                            st.key.store(key, .release);
+                            st.meta.store(@as(u32, @intCast(word.len)) | (@as(u32, @intCast(emitted.len)) << 8), .release);
+                            st.ids01.store(p01, .release);
+                            st.ids23.store(p23, .release);
+                            st.seq.store(s0 + 2, .release);
+                        }
+                    }
+                };
+                continue;
+            }
+
+            // > 8B words: lazy per-segment long-word memo (3 x u64 O(1) hash) + <=32B bitmask or >32B heap ID BPE.
+            var long_slot: ?*WordMemo = null;
+            if (words.len >= 32) {
+                if (!scratch.memo_dirty) {
+                    if (scratch.memo.len == 0) scratch.memo = try allocator.alloc(WordMemo, 1024);
+                    @memset(scratch.memo, .{});
+                    scratch.memo_dirty = true;
+                }
+                const l_idx = @as(usize, @intCast(fastLongWordHash(word))) & (scratch.memo.len - 1);
+                const entry = &scratch.memo[l_idx];
+                if (entry.word_plus_one != 0 and std.mem.eql(u8, words[entry.word_plus_one - 1], word)) {
+                    try all_ids.ensureUnusedCapacity(allocator, entry.count);
+                    all_ids.appendSliceAssumeCapacity(all_ids.items[entry.start..][0..entry.count]);
+                    continue;
+                }
+                long_slot = entry;
+            }
+
+            const start = all_ids.items.len;
+            const matched_whole = if (self.ignore_merges and id_bpe.mayMatchIgnoreLong(word))
+                try self.checkIgnoreMergesWord(allocator, scratch, word)
+            else
+                null;
+            if (matched_whole) |wid| {
+                try all_ids.append(allocator, wid);
+            } else if (word.len <= 32) {
+                try id_bpe.mergeShortWord(self, allocator, word, all_ids);
+            } else {
+                try id_bpe.mergeLongWord(self, allocator, scratch, word, all_ids);
+            }
+            if (long_slot) |entry| entry.* = .{ .word_plus_one = i + 1, .start = start, .count = all_ids.items.len - start };
+        }
+    }
 
     inline fn mergeRank(self: *const Tokenizer, pair: MergePair) ?u32 {
         if (self.short_merges.count() != 0) {
