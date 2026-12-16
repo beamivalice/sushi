@@ -4266,3 +4266,52 @@ test "splithunt #1096: unlimited_cp multi-turn merge + fork inheritance exceeds 
     const actual_extra_kv_bytes = actual_cp_tokens * extra_kv8;
     try t.expect(terms.at(15000) >= actual_extra_kv_bytes);
 }
+
+test "qwen4 engram settings require PLE on both model types" {
+    for ([_][]const u8{ "qwen4_exp", "qwen4_moe" }) |mt| {
+        var cfg: model_mod.ModelConfig = .{ .model_type = mt, .ple_layer_idx = 2, .ngram_size = 3, .hidden_size = 2560, .heads_per_ngram = 8 };
+        const flags = @import("../arch/flags.zig");
+        const fit = flags.settingsFit(&cfg);
+        try std.testing.expect(fit.has_engram and !fit.has_engram_scales);
+        cfg.overrides.engram_cache_rows = .@"256K";
+        const exp = @import("qwen4_exp.zig");
+        try std.testing.expectEqual(@import("../engram_store.zig").RowCache.bytesFor(256 << 10, 320, 0), exp.ngramRowCacheBytes(&cfg));
+        cfg.engram_flags.rows = .off;
+        try std.testing.expectEqual(@as(u64, 0), exp.ngramRowCacheBytes(&cfg));
+        cfg.ple_layer_idx = -1;
+        try std.testing.expect(!flags.settingsFit(&cfg).has_engram);
+    }
+}
+
+test "qwen4 engram discovery refreshes row costs when the table arrives" {
+    const md = @import("../model_discovery.zig");
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    defer md.clearStubMetaCache(t.io);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "config.json", .data =
+        \\{"model_type":"qwen4_exp","quantization":{"group_size":64,"bits":4,"mode":"affine"},"text_config":{"model_type":"qwen4_exp_text","hidden_size":2560,"num_hidden_layers":48,"num_attention_heads":24,"num_key_value_heads":2,"head_dim":256,"full_attention_interval":4,"num_experts":512,"num_experts_per_tok":10,"moe_intermediate_size":640,"shared_expert_intermediate_size":640,"ple_layer_ids":[2],"ngram_size":3,"heads_per_ngram":8,"ngram_vocab_size_base":20000000,"make_ngram_vocab_size_divisible_by":128,"indexer_n_heads":4,"indexer_head_dim":128,"indexer_budget":2048,"indexer_compress_ratio":4}}
+    });
+    const before = md.readStubMetaCached(t.io, t.allocator, path);
+    try t.expect(before.engram_kind == .rows);
+    try t.expectEqual(@as(u32, 100), before.engram_geometry.width);
+    const header =
+        \\{"__metadata__":{"bits":"16","group_size":"0"},"weight":{"dtype":"BF16","shape":[8,160],"data_offsets":[0,2560]}}
+    ;
+    var data: [8 + header.len + 2560]u8 = @splat(0);
+    std.mem.writeInt(u64, data[0..8], header.len, .little);
+    @memcpy(data[8..][0..header.len], header);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "ngram_table.bin", .data = &data });
+    try t.expectEqual(@as(u32, 320), md.readStubMetaCached(t.io, t.allocator, path).engram_geometry.width);
+
+    const file = try std.fs.path.join(t.allocator, &.{ path, "ngram_table.bin" });
+    defer t.allocator.free(file);
+    const Table = @import("qwen4_exp.zig").NgramTable;
+    const budget = before.engram_geometry.bytes(8, false);
+    var table = try Table.openWithCap(file, 0, .{ .rows = 8, .bytes = budget });
+    defer table.close();
+    table.disablePageCache();
+    try t.expect(table.row_cache == null and table.row_cache_cap_rows == 0);
+}

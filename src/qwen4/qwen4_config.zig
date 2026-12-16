@@ -177,7 +177,11 @@ pub fn parseFamily(config: *ModelConfig, root: std.json.ObjectMap, cfg_obj: std.
 
 /// The PLE table sits beside the shards; `SUSHI_NGRAM_BF16_DIR` serves it from the original bf16 checkpoint instead.
 pub fn parseDir(config: *ModelConfig, allocator: std.mem.Allocator, model_dir: []const u8) !void {
+    config.ngram_sharded = config.ple_layer_idx >= 0 and @import("../ngram_store.zig").hasShardsInDir(allocator, model_dir);
     config.ngram_table_path = try std.fmt.allocPrint(allocator, "{s}/ngram_table.bin", .{model_dir});
+    if (config.ple_layer_idx >= 0 and !config.ngram_sharded) {
+        config.ngram_row_bytes = @import("qwen4_exp.zig").NgramTable.headerRowBytes(config.ngram_table_path.?) catch 0;
+    }
     if (std.c.getenv("SUSHI_NGRAM_BF16_DIR")) |raw| {
         const dir = std.mem.span(raw);
         if (dir.len > 0) config.ngram_bf16_dir = try allocator.dupe(u8, dir);

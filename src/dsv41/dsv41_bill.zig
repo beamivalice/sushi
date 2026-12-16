@@ -169,10 +169,14 @@ pub fn engramHeadroomBytes(config: *const model_mod.ModelConfig) u64 {
     return engram.headroomBytesForBudget(total, budget);
 }
 
+pub fn engramPolicy(config: *const model_mod.ModelConfig) engram.HostPolicy {
+    return .{ .headroom = engramHeadroomBytes(config), .options = config.engramOptions() };
+}
+
 /// Host memory plan for DeepSeek Engram honoring `--memory-budget-gb` overrides on `config`.
 pub fn engramHostPlanForConfig(config: *const model_mod.ModelConfig) engram.HostPlan {
     const c = config.dsv41 orelse return .{};
-    return engram.hostPlanForHeadroom(c.engram, engramHeadroomBytes(config));
+    return engramPolicy(config).forLoad(c.engram, 0);
 }
 
 /// Extra SWA window-ring bytes held by one active request slot for `(depth - 1) * core_len`

@@ -294,11 +294,31 @@ fn loopRefusal(comptime t: registry.Tag, model_type: []const u8, use: LaunchFlag
     return null;
 }
 
+pub const CacheGeometry = @import("../engram_store.zig").CacheGeometry;
+
+pub fn cacheGeometry(config: *const model.ModelConfig) CacheGeometry {
+    const tag = arch_config.tagOf(config) orelse return .{};
+    switch (tag) {
+        inline else => |t| return if (comptime hasDecl(t, "cacheGeometry")) flagsOf(t).cacheGeometry(config) else .{},
+    }
+}
+
+pub const EngramKind = enum { none, rows, scaled };
+
+pub fn engramKind(config: *const model.ModelConfig) EngramKind {
+    const tag = arch_config.tagOf(config) orelse return .none;
+    switch (tag) {
+        inline else => |t| return if (comptime hasDecl(t, "engramKind")) flagsOf(t).engramKind(config) else .none,
+    }
+}
+
 /// A launch flag with nothing to act on in this arch, named with the reason; null when every flag given applies.
 /// An explicit flag is refused rather than ignored, before the weights load.
 pub fn archFlagRefusal(config: *const model.ModelConfig, use: LaunchFlagUse) ?[]const u8 {
     const traits = admission.expertStream(config);
     if (use.drop_expert and !traits.drop_expert) return "--drop-expert has no effect on this model: only a quantized pack whose experts stream drops them; drop the flag";
+    if (config.engram_flags.rows != null and engramKind(config) == .none) return "--engram-cache-rows requires Engram tables";
+    if (config.engram_flags.scales != null and engramKind(config) != .scaled) return "--engram-resident-scales requires Engram e8m0 scales";
     if (use.ssd_prefetch and !traits.prefetch) return "--ssd-prefetch has no effect on this model: it has no expert prefetcher; drop the flag";
     const tag = arch_config.tagOf(config) orelse return null;
     switch (tag) {
@@ -393,6 +413,9 @@ fn settingsFitWith(config: *const model.ModelConfig, stub: bool) model_settings.
         .arch = config.model_type,
         .streams_experts = config.supportsExpertStreaming(),
         .has_vision = config.has_vision,
+        .engram_geometry = cacheGeometry(config),
+        .has_engram = engramKind(config) != .none,
+        .has_engram_scales = engramKind(config) == .scaled,
         .serves_mtp = !unserved,
         .streaming_required = config.expertStreamingRequired(),
         .head_streams = admission.streamedMtpHead(config, config.expert_layout),
@@ -624,6 +647,21 @@ test "deepseek_v41 refuses the launch flags it cannot act on, and ignores a mode
     dsv41.overrides.kv_quant = kv_quant.KVQuantConfig.affine(8);
     try testing.expectEqualStrings("model-settings.json kv_quant is ignored on deepseek_v41 (no KV cache to quantize)", settingsKvQuantIgnoredLine(&dsv41).?);
     try testing.expect(settingsKvQuantIgnoredLine(&qwen4) == null);
+}
+
+test "Engram settings and flags are refused without tables" {
+    const t = std.testing;
+    const cfg: model.ModelConfig = .{ .engram_flags = .{ .rows = .auto } };
+    const fit = settingsFit(&cfg);
+    try t.expect(archFlagRefusal(&cfg, .{}) != null);
+    var buf: [256]u8 = undefined;
+    for ([_]model_settings.Edit{
+        .{ .key = "engram_cache_rows", .value = .{ .string = "1M" } },
+        .{ .key = "engram_resident_scales", .value = .{ .bool = false } },
+    }) |item| {
+        try t.expect(!model_settings.applies(item.key, fit));
+        try t.expect(model_settings.refuseEdits(fit, null, &.{item}, &buf) != null);
+    }
 }
 
 test "settingsFit: a latent-cache arch stores only the latent widths and serves no MTP head; the cap is the model's window" {
@@ -946,4 +984,18 @@ test "arch flags: digit-only integer helpers reject +N and N_N" {
     try testing.expectEqual(@as(?u32, null), chunkRows("4_096"));
     try testing.expectError(error.InvalidDrafterDepth, @import("../dflash.zig").parseDrafterDepth("+2"));
     try testing.expectError(error.InvalidDrafterDepth, @import("../dflash.zig").parseDrafterDepth("0_2"));
+}
+
+test "model_settings cli engram zero aliases survive parsing, mask environment and leave scales independent" {
+    for ([_][]const u8{ "0", "off" }) |v| {
+        const json = try std.fmt.allocPrint(std.testing.allocator, "{{\"/pack\":{{\"engram_cache_rows\":\"{s}\",\"engram_resident_scales\":true}}}}", .{v});
+        defer std.testing.allocator.free(json);
+        var file = try model_settings.parse(std.testing.allocator, json);
+        defer file.deinit();
+        const saved = file.lookup("/pack");
+        try std.testing.expectEqual(@as(?u64, 0), saved.engram_cache_rows.?.value());
+        const opts = @import("../engram_store.zig").Options.resolve(.{ .rows = @import("../flag_value.zig").EngramRows.parse(v) }, .{ .cache_rows = 1 << 20, .resident_scales = saved.engram_resident_scales }, .{ .cache_rows = 2 << 20 });
+        try std.testing.expectEqual(@as(?u64, 0), opts.pins.cache_rows);
+        try std.testing.expect(opts.pins.resident_scales.?);
+    }
 }

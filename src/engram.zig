@@ -111,7 +111,7 @@ const Shard = struct {
     }
 
     fn fill(self: Shard, table: *const Table, gpa: std.mem.Allocator, ex: ShardExchange, raw: Table.Raw) !void {
-        const scales_ram: ?[]const u8 = if (table.scales_buf) |sb| sb.data else null;
+        const scales_ram = table.scales_buf;
         const warm = if (table.cache) |cache| cache.tryLookupAllWithScales(self.ids, raw.w, raw.s, scales_ram, table.sdim) else false;
         const state: ShardExchange.Status = if (self.stripe == null)
             (if (warm) .deferred_warm else .deferred_cold)
@@ -387,11 +387,6 @@ pub const expanded_cache_rows = engram_store.expanded_cache_rows;
 pub const large_cache_rows = engram_store.large_cache_rows;
 pub const max_cache_rows = engram_store.max_cache_rows;
 pub const assumed_model_bill_bytes = engram_store.assumed_model_bill_bytes;
-pub const expanded_cache_min_headroom = engram_store.expanded_cache_min_headroom;
-pub const resident_scales_min_headroom = engram_store.resident_scales_min_headroom;
-pub const large_cache_min_headroom = engram_store.large_cache_min_headroom;
-pub const max_cache_min_headroom = engram_store.max_cache_min_headroom;
-
 pub const scaleBytes = engram_store.scaleBytes;
 pub const parseEnvBool = engram_store.parseEnvBool;
 pub const parseEnvRows = engram_store.parseEnvRows;
@@ -664,20 +659,14 @@ pub const Table = struct {
     }
 
     pub fn residentScaleBytes(self: *const Table) u64 {
-        return if (self.scales_buf) |sb| sb.data.len else 0;
+        return if (self.scales_buf) |sb| @sizeOf(ScaleBuf) + sb.data.len else 0;
     }
 
-    /// Reads the entire `[rows, sdim]` e8m0 scale tensor sequentially into RAM once at load time,
-    /// eliminating per-miss scale `pread` syscalls at inference.
+    /// Stream-pack scales at load. An unrepresentable table keeps its disk read path.
     /// Keeps `F_NOCACHE=1` intact and temporarily enables `F_RDAHEAD=1` on Darwin (restored to `0` in `defer`)
     /// so the one-time sequential read achieves full NVMe bandwidth without polluting the OS page cache.
     pub fn loadResidentScales(self: *Table, gpa: std.mem.Allocator) !void {
         if (self.sdim == 0 or self.rows == 0 or self.scales_buf != null) return;
-        const total_u64 = std.math.mul(u64, self.rows, self.sdim) catch return error.OutOfMemory;
-        const total = std.math.cast(usize, total_u64) orelse return error.OutOfMemory;
-        const sb = try ScaleBuf.create(gpa, total);
-        errdefer sb.release();
-
         engram_store.setFdNoCache(self.fd, true);
         engram_store.setFdReadahead(self.fd, true);
         defer {
@@ -685,14 +674,7 @@ pub const Table = struct {
             engram_store.setFdNoCache(self.fd, true);
         }
 
-        const chunk_max: usize = 16 << 20;
-        var off: usize = 0;
-        while (off < total) {
-            const n = @min(chunk_max, total - off);
-            try expert_io.readExact(self.fd, sb.data[off..][0..n], self.s_off + @as(u64, off));
-            off += n;
-        }
-        self.scales_buf = sb;
+        self.scales_buf = try ScaleBuf.load(gpa, self.fd, self.s_off, self.rows, self.sdim);
     }
 
     /// Bytes one weight row occupies on disk (`w_row`; FP8 codes or BF16 bytes).
@@ -1103,7 +1085,7 @@ pub const Table = struct {
     /// untouched so the caller can fall back to `read` without double-counting.
     pub fn tryReadCached(self: *const Table, gpa: std.mem.Allocator, ids: []const u32) !?Raw {
         const cache = self.cache orelse return null;
-        const scales_ram: ?[]const u8 = if (self.scales_buf) |sb| sb.data else null;
+        const scales_ram = self.scales_buf;
         if (self.sdim > 0 and cache.sl == 0 and scales_ram == null) return null;
         const hit = (try cache.tryLookupAllAllocWithScales(gpa, ids, self.w_row, scales_ram, self.sdim)) orelse return null;
         return .{ .w = hit.w, .s = hit.s };
@@ -1221,7 +1203,7 @@ pub const Table = struct {
             return .{ .w = w, .s = sc };
         };
 
-        const scales_ram: ?[]const u8 = if (snap.scales_buf) |sb| sb.data else null;
+        const scales_ram = snap.scales_buf;
         var stack_missed: [16 * MAX_COLS]u32 = undefined;
         const heap_missed = if (n > stack_missed.len) try gpa.alloc(u32, n) else null;
         defer if (heap_missed) |h| gpa.free(h);
@@ -1629,7 +1611,7 @@ pub const Table = struct {
             if (self.isStopped()) return false;
             const wl = self.w_row;
             const sl = self.sdim;
-            const scales_ram: ?[]const u8 = if (self.scales_buf) |sb| sb.data else null;
+            const scales_ram = self.scales_buf;
             const map = (self.mapped orelse return false).data;
             var j = lo;
             while (j < hi) : (j += 1) {
@@ -1647,7 +1629,7 @@ pub const Table = struct {
                 @memcpy(self.w[i * wl ..][0..wl], wsrc);
                 if (sl > 0) {
                     if (scales_ram) |ram| {
-                        @memcpy(self.s[i * sl ..][0..sl], ram[@intCast(r * sl)..][0..sl]);
+                        ram.readRow(r, self.s[i * sl ..][0..sl]);
                     } else {
                         const ssrc = engram_store.mappedSlice(map, self.s_off, r, sl) orelse {
                             self.bad.store(true, .release);
@@ -1668,7 +1650,7 @@ pub const Table = struct {
             if (self.mapped != null) return self.runMapped(lo, hi);
             const wl = self.w_row;
             const sl = self.sdim;
-            const scales_ram: ?[]const u8 = if (self.scales_buf) |sb| sb.data else null;
+            const scales_ram = self.scales_buf;
             if (self.diag) |d| d.beginBatch(slot_idx, self.layer);
             defer if (self.diag) |d| d.end(slot_idx);
             var op_idx: usize = 0;
@@ -1688,7 +1670,7 @@ pub const Table = struct {
                 op_idx += 1;
                 if (sl > 0) {
                     if (scales_ram) |ram| {
-                        @memcpy(self.s[i * sl ..][0..sl], ram[@intCast(r * sl)..][0..sl]);
+                        ram.readRow(r, self.s[i * sl ..][0..sl]);
                     } else {
                         if (!self.preadTracked(self.s[i * sl ..][0..sl], self.s_off + r * sl, slot_idx, op_idx) or self.isStopped()) {
                             self.bad.store(true, .release);
@@ -3873,7 +3855,7 @@ test "engram: RAM-resident e8m0 scales match disk bit-for-bit, issue zero scale 
     defer ram_t.close();
     try ram_t.loadResidentScales(testing.allocator);
     try testing.expect(ram_t.hasResidentScales());
-    try testing.expectEqual(@as(u64, rows * 2), ram_t.residentScaleBytes());
+    try testing.expectEqual(@as(u64, rows * 2 + @sizeOf(ScaleBuf)), ram_t.residentScaleBytes());
 
     const pool = try ReadPool.create(testing.allocator);
     defer pool.destroy();
@@ -4073,7 +4055,7 @@ test "engram: ReadPool exact-count wakeup avoids 63-thread broadcast herd across
     }
 }
 
-test "engram: headroom gating keeps 64-192 GB Macs lean and scales smoothly to 8M/16M RowCache + resident scales on 256/512 GB" {
+test "engram: explicit row caps and resident scales are independent of host RAM" {
     const GiB: u64 = 1 << 30;
     const dsv41_geo: Geometry = .{
         .n = 2,
@@ -4088,84 +4070,19 @@ test "engram: headroom gating keeps 64-192 GB Macs lean and scales smoothly to 8
         .compressed_vocab = 99_092,
     };
     const base_rc_bytes = 2 * RowCache.bytesFor(cache_rows, 256, 8);
-    const expanded_disk_rc_bytes = 2 * RowCache.bytesFor(expanded_cache_rows, 256, 8);
-    // Resident scales omit RowCache.s (sl = 0), saving 64/128/256 MiB across 4M/8M/16M tiers.
-    const expanded_ram_rc_bytes = 2 * RowCache.bytesFor(expanded_cache_rows, 256, 0);
-    const large_ram_rc_bytes = 2 * RowCache.bytesFor(large_cache_rows, 256, 0);
-    const max_ram_rc_bytes = 2 * RowCache.bytesFor(max_cache_rows, 256, 0);
-    const full_scale_bytes: u64 = (384_006_168 + 384_016_682) * 8;
+    const full_scale_bytes: u64 = 1_539_795_806 + 2 * @sizeOf(ScaleBuf);
     try testing.expectEqual(full_scale_bytes, scaleBytes(dsv41_geo));
-
-    // Tight headroom (< 12 GiB): baseline 1M RowCache, disk scales (zero RAM regression).
-    const p_tight = hostPlanWith(dsv41_geo, 11 * GiB, .{});
-    try testing.expectEqual(cache_rows, p_tight.cache_rows_per_table);
-    try testing.expect(!p_tight.resident_scales);
-    try testing.expectEqual(@as(u32, 8), p_tight.cacheSdim(256));
-    try testing.expectEqual(base_rc_bytes, p_tight.totalBytes());
-
-    // Medium headroom (12..23 GiB): 4M RowCache, disk scales.
-    const p_med = hostPlanWith(dsv41_geo, 16 * GiB, .{});
-    try testing.expectEqual(expanded_cache_rows, p_med.cache_rows_per_table);
-    try testing.expect(!p_med.resident_scales);
-    try testing.expectEqual(expanded_disk_rc_bytes, p_med.totalBytes());
-
-    // Generous headroom (24..35 GiB): 4M RowCache (sl=0) + 6.14 GB RAM-resident e8m0 scales.
-    const p_gen = hostPlanWith(dsv41_geo, 24 * GiB, .{});
-    try testing.expectEqual(expanded_cache_rows, p_gen.cache_rows_per_table);
-    try testing.expect(p_gen.resident_scales);
-    try testing.expectEqual(@as(u32, 0), p_gen.cacheSdim(256));
-    try testing.expectEqual(expanded_ram_rc_bytes + full_scale_bytes, p_gen.totalBytes());
-
-    // Large headroom (36..47 GiB, e.g. --memory-budget-gb 240): 8M RowCache (sl=0, ~4.44 GB) + 6.14 GB resident scales.
-    const p_large = hostPlanWith(dsv41_geo, 40 * GiB, .{});
-    try testing.expectEqual(large_cache_rows, p_large.cache_rows_per_table);
-    try testing.expect(p_large.resident_scales);
-    try testing.expectEqual(@as(u32, 0), p_large.cacheSdim(256));
-    try testing.expectEqual(large_ram_rc_bytes + full_scale_bytes, p_large.totalBytes());
-
-    // 256 GiB class headroom (56 GiB >= 48 GiB): 16M RowCache (sl=0, ~8.87 GB) + 6.14 GB resident scales.
-    const p_256 = hostPlanWith(dsv41_geo, 56 * GiB, .{});
-    try testing.expectEqual(max_cache_rows, p_256.cache_rows_per_table);
-    try testing.expect(p_256.resident_scales);
-    try testing.expectEqual(@as(u32, 0), p_256.cacheSdim(256));
-    try testing.expectEqual(max_ram_rc_bytes + full_scale_bytes, p_256.totalBytes());
-
-    // 512 GiB class headroom (312 GiB >= 48 GiB): 16M RowCache (sl=0, ~8.87 GB) + 6.14 GB resident scales.
-    const p_512 = hostPlanWith(dsv41_geo, 312 * GiB, .{});
-    try testing.expectEqual(max_cache_rows, p_512.cache_rows_per_table);
-    try testing.expect(p_512.resident_scales);
-    try testing.expectEqual(max_ram_rc_bytes + full_scale_bytes, p_512.totalBytes());
-
-    // Load-time smooth downgrade when live free RAM is tight: preserves resident scales first, allocated <= billed!
-    const p_live_scales_8m = hostPlanForLoadWith(dsv41_geo, 56 * GiB, 24 * GiB, .{});
-    try testing.expect(p_live_scales_8m.resident_scales);
-    try testing.expectEqual(large_cache_rows, p_live_scales_8m.cache_rows_per_table);
-    try testing.expect(p_live_scales_8m.totalBytes() <= p_256.totalBytes());
-
-    const p_live_scales_4m = hostPlanForLoadWith(dsv41_geo, 56 * GiB, 20 * GiB, .{});
-    try testing.expect(p_live_scales_4m.resident_scales);
-    try testing.expectEqual(expanded_cache_rows, p_live_scales_4m.cache_rows_per_table);
-    try testing.expect(p_live_scales_4m.totalBytes() <= p_256.totalBytes());
-
-    const p_live_mid = hostPlanForLoadWith(dsv41_geo, 56 * GiB, 14 * GiB, .{});
-    try testing.expect(!p_live_mid.resident_scales);
-    try testing.expectEqual(large_cache_rows, p_live_mid.cache_rows_per_table);
-    try testing.expect(p_live_mid.totalBytes() <= p_256.totalBytes());
-
-    const p_live_tight = hostPlanForLoadWith(dsv41_geo, 56 * GiB, 11 * GiB, .{});
-    try testing.expect(!p_live_tight.resident_scales);
-    try testing.expectEqual(expanded_cache_rows, p_live_tight.cache_rows_per_table);
-    try testing.expect(p_live_tight.totalBytes() <= p_256.totalBytes());
-
-    const p_live_very_tight = hostPlanForLoadWith(dsv41_geo, 56 * GiB, 6 * GiB, .{});
-    try testing.expect(!p_live_very_tight.resident_scales);
-    try testing.expectEqual(cache_rows, p_live_very_tight.cache_rows_per_table);
-    try testing.expect(p_live_very_tight.totalBytes() <= p_256.totalBytes());
-
-    // Env overrides (for A/B testing).
-    const p_off = hostPlanWith(dsv41_geo, 56 * GiB, .{ .resident_scales = false, .cache_rows = cache_rows });
-    try testing.expect(!p_off.resident_scales);
-    try testing.expectEqual(base_rc_bytes, p_off.totalBytes());
+    for ([_]u64{ 0, cache_rows, expanded_cache_rows, large_cache_rows, max_cache_rows }) |cap| {
+        const disk = hostPlanWith(dsv41_geo, 56 * GiB, .{ .cache_rows = cap });
+        try testing.expect(!disk.resident_scales);
+        try testing.expectEqual(2 * RowCache.bytesFor(cap, 256, 8), disk.totalBytes());
+        const ram = hostPlanForLoadWith(dsv41_geo, 0, 1, .{ .cache_rows = cap, .resident_scales = true });
+        try testing.expect(ram.resident_scales);
+        try testing.expectEqual(2 * RowCache.bytesFor(cap, 256, 0) + full_scale_bytes, ram.totalBytes());
+    }
+    const only_scales = hostPlanWith(dsv41_geo, 56 * GiB, .{ .resident_scales = true });
+    try testing.expectEqual(cache_rows, only_scales.cache_rows_per_table);
+    try testing.expectEqual(full_scale_bytes, only_scales.scale_bytes);
     try testing.expectEqual(@as(?bool, true), parseEnvBool("1"));
     try testing.expectEqual(@as(?bool, false), parseEnvBool("0"));
     try testing.expectEqual(@as(?u64, 8 << 20), parseEnvRows("8M"));
@@ -4193,17 +4110,12 @@ test "engram: headroom gating keeps 64-192 GB Macs lean and scales smoothly to 8
     try testing.expect(!p_tiny.resident_scales);
     try testing.expectEqual(2 * RowCache.bytesFor(4096, 64, 2), p_tiny.totalBytes());
 
-    // Machine-tier simulation via status.total_mem_override: 64-192 GiB keep baseline; 256/512 GiB -> 16M + scales.
     const saved_total = status.total_mem_override;
     defer status.total_mem_override = saved_total;
-    for ([_]u64{ 64 * GiB, 96 * GiB, 128 * GiB, 192 * GiB }) |ram| {
-        status.total_mem_override = ram;
+    for ([_]u64{ 64, 96, 128, 192, 256, 512 }) |ram| {
+        status.total_mem_override = ram * GiB;
         try testing.expectEqual(base_rc_bytes, cacheBytes(dsv41_geo));
     }
-    status.total_mem_override = 256 * GiB;
-    try testing.expectEqual(max_ram_rc_bytes + full_scale_bytes, cacheBytes(dsv41_geo));
-    status.total_mem_override = 512 * GiB;
-    try testing.expectEqual(max_ram_rc_bytes + full_scale_bytes, cacheBytes(dsv41_geo));
 }
 
 test "engram: scan-resistant RowCache doorkeeper blocks 1-hit bursts and ages cleanly at 50% fill" {
@@ -4296,7 +4208,7 @@ test "engram: RowCache with omitted scales (sl=0) serves bit-exact rows alongsid
     try testing.expectEqual(@as(u32, 0), cache.sl);
     try testing.expectEqual(
         RowCache.bytesFor(rows, table.w_row, 0),
-        cache.keys.len * 4 + cache.ages.len * 4 + cache.w.len + cache.s.len + cache.filter.len * 8,
+        @sizeOf(RowCache) + cache.keys.len * 4 + cache.ages.len * 4 + cache.w.len + cache.s.len + cache.filter.len * 8,
     );
     table.cache = cache;
 
@@ -5479,4 +5391,33 @@ test "engram Table.mapped refcount keeps mapping alive across mid-read disablePa
     try testing.expectEqual(pid, wrc);
     const exited_cleanly = (wait_status & 0x7f) == 0 and ((wait_status >> 8) & 0xff) == 0;
     try testing.expect(exited_cleanly);
+}
+
+test "engram: packed exception rows survive cold reads and cache hits without inline scales" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var dir = testing.tmpDir(.{});
+    defer dir.cleanup();
+    const rows = 8192;
+    const scales = try a.alloc(u8, rows * 8);
+    defer a.free(scales);
+    for (scales, 0..) |*v, i| v.* = @intCast(118 + i % 4);
+    scales[0] = 0;
+    scales[scales.len - 1] = 255;
+    try dir.dir.writeFile(io, .{ .sub_path = "table", .data = scales });
+    const file = try dir.dir.openFile(io, "table", .{});
+    var table: Table = .{ .fd = file.handle, .rows = rows, .head_dim = 256, .w_off = 0, .s_off = 0, .w_row = 1, .sdim = 8 };
+    defer table.close();
+    try table.loadResidentScales(a);
+    try testing.expectEqual(ScaleBuf.maxBilledBytes(rows, 8), table.residentScaleBytes());
+    const cache = try RowCache.create(a, 8, 1, 0);
+    defer cache.destroy();
+    table.cache = cache;
+    const ids = [_]u32{ rows - 1, 1, 0, 1 };
+    const cold = try table.read(a, &ids);
+    defer cold.deinit(a);
+    const warm = (try table.tryReadCached(a, &ids)) orelse return error.TestExpectedCacheHit;
+    defer warm.deinit(a);
+    for (ids, 0..) |id, i| try testing.expectEqualSlices(u8, scales[id * 8 ..][0..8], cold.s[i * 8 ..][0..8]);
+    try testing.expectEqualSlices(u8, cold.s, warm.s);
 }

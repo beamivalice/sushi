@@ -114,7 +114,8 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
         .dir = dir,
         .quant = quant,
         .served = true,
-        .engram_cache_rows = config_file.engramCacheRowsCap(bill.engramCacheRamBytes(&config)),
+        .engram_cache_rows = bill.engramCacheRows(&config),
+        .engram_source = config.engramOptions().rows_source,
     });
     try st.model.?.setSeats(config.max_concurrent);
     if (drafterOn(&config)) st.drafter = try @import("hy4_dfly.zig").Drafter.init(allocator, st.model.?, st.weights.?);

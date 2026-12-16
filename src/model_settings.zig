@@ -301,6 +301,8 @@ pub const Override = struct {
     /// True when the file sets both `memory_budget_gb` and `ssd_budget_gb` on the same model.
     budget_conflict: bool = false,
     ssd_prefetch: ?u8 = null,
+    engram_cache_rows: ?@import("flag_value.zig").EngramRows = null,
+    engram_resident_scales: ?bool = null,
     preserve_thinking: ?bool = null,
     vision: ?bool = null,
     /// Decode on Sushi Cooler (true, the default) or on MLX (false): one key per arch that has the engine, each read
@@ -401,6 +403,8 @@ fn fromValue(v: std.json.Value) Override {
                     if (parsePrefixCacheMemJsonTenths(val)) |tenths| o.prefix_cache_mem_tenths = tenths;
                 } else if (comptime std.mem.eql(u8, spec.name, "loop_exit_cos")) {
                     if (parseExitCosJson(val)) |cos| o.loop_exit_cos = cos;
+                } else if (comptime FieldT == ?@import("flag_value.zig").EngramRows) {
+                    if (accepts(spec.name, val)) o.engram_cache_rows = @import("flag_value.zig").EngramRows.parse(val.string);
                 } else if (comptime FieldT == ?bool) {
                     if (val == .bool) @field(o, fname) = val.bool;
                 } else if (comptime FieldT == ?kv_quant.KVQuantConfig) {
@@ -696,7 +700,7 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
         _ = warnRemoved(model_path, obj);
     }
     var bias_buf: [32]u8 = undefined;
-    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} memory_budget_gb={d}.{d} ssd_budget_gb={d} ssd_prefetch={?d} preserve_thinking={s} vision={s} ds41_cooler={s} qwen_cooler={s} max_tokens={d} temperature={?d} top_p={?d} top_k={?d} yarn_factor={d} expert_cache_bias={s} prefill_chunk_max={?d} prefill_chunk_min={?d} prefix_cache_disk_gb={?d} prefix_cache_mem_gb={?d}.{?d} loop={s} loop_depth={?d} loop_cd_omega={?d} loop_cd_ref={s} loop_exit_cos={?d}\n", .{
+    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} memory_budget_gb={d}.{d} ssd_budget_gb={d} ssd_prefetch={?d} engram_cache_rows={s} engram_resident_scales={?} preserve_thinking={s} vision={s} ds41_cooler={s} qwen_cooler={s} max_tokens={d} temperature={?d} top_p={?d} top_k={?d} yarn_factor={d} expert_cache_bias={s} prefill_chunk_max={?d} prefill_chunk_min={?d} prefix_cache_disk_gb={?d} prefix_cache_mem_gb={?d}.{?d} loop={s} loop_depth={?d} loop_cd_omega={?d} loop_cd_ref={s} loop_exit_cos={?d}\n", .{
         model_path,
         o.ctx_size orelse 0,
         if (o.kv_quant) |k| k.wireName() else "default",
@@ -705,6 +709,8 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
         (o.memory_budget_gb orelse 0) % 10,
         o.ssd_budget_gb orelse 0,
         o.ssd_prefetch,
+        if (o.engram_cache_rows) |r| @tagName(r) else "auto",
+        o.engram_resident_scales,
         if (o.preserve_thinking) |p| (if (p) "on" else "off") else "default",
         if (o.vision) |v| (if (v) "on" else "off") else "default",
         if (o.ds41_cooler) |v| (if (v) "on" else "off") else "default",
@@ -784,6 +790,9 @@ pub const Fit = struct {
     stq_experts: bool = true,
     /// The arch has an expert prefetcher (`arch/admission.zig` `ExpertStreamTraits.prefetch`). It keeps no KV cache either.
     prefetch: bool = false,
+    engram_geometry: @import("engram_store.zig").CacheGeometry = .{},
+    has_engram: bool = false,
+    has_engram_scales: bool = false,
     /// The arch's router favours the experts its cache holds (`ExpertStreamTraits.cache_bias`).
     cache_bias: bool = false,
     /// The `kv_quant` spellings the cache stores, when it stores fewer than all of them; empty = every width.
@@ -867,6 +876,8 @@ pub fn unavailable(key: []const u8, fit: Fit) ?[]const u8 {
     const eql = std.mem.eql;
     const special = fit.prefetch;
     if (eql(u8, key, "memory_budget_gb") or eql(u8, key, "ssd_budget_gb")) return if (fit.streams_experts) null else "This model does not stream its experts from SSD.";
+    if (eql(u8, key, "engram_cache_rows")) return if (fit.has_engram) null else "This model has no Engram tables.";
+    if (eql(u8, key, "engram_resident_scales")) return if (fit.has_engram_scales) null else "This model has no Engram e8m0 scales.";
     if (eql(u8, key, "ssd_prefetch")) {
         if (!special) return "This model has no expert prefetcher.";
         return if (fit.stq_experts) null else "This pack has no STQ experts, so there is no expert prefetcher.";
@@ -910,6 +921,11 @@ fn budgetDropsHead(fit: Fit) bool {
 
 /// Whether the model's cache stores `choice` of `key`.
 pub fn choiceAllowed(key: []const u8, choice: []const u8, fit: Fit) bool {
+    if (std.mem.eql(u8, key, "engram_cache_rows") and fit.has_engram) {
+        const v = @import("flag_value.zig").EngramRows.parse(choice) orelse return false;
+        const rows = v.value() orelse return false;
+        return rows == 0 or (rows >= fit.engram_geometry.min_rows and rows <= fit.engram_geometry.max_rows);
+    }
     if (fit.kv_choices.len == 0 or !std.mem.eql(u8, key, "kv_quant")) return true;
     for (fit.kv_choices) |c| if (std.mem.eql(u8, c, choice)) return true;
     return false;
@@ -3015,4 +3031,14 @@ test "model_settings: server.board parses, validates boundaries, and merges subs
     try t.expectEqual(@as(u16, default_mcp_board_port), resolveDefaultMcpPort(.{ .mcp_port = 0, .board = .{ .enabled = true } }));
     try t.expectEqual(@as(u16, 12347), resolveDefaultMcpPort(.{ .mcp_port = 12347, .board = .{ .enabled = true } }));
     try t.expectEqual(@as(u16, 0), resolveDefaultMcpPort(.{ .mcp_port = 12346, .board = .{ .enabled = false } }));
+}
+
+test "model_settings: Engram choices require a matching table" {
+    const t = std.testing;
+    try t.expect(accepts("engram_cache_rows", .{ .string = "16M" }));
+    for ([_][]const u8{ "off", "0", "256K", "512K", "2M" }) |v| try t.expect(accepts("engram_cache_rows", .{ .string = v }));
+    try t.expect(accepts("engram_resident_scales", .{ .bool = false }));
+    for ([_][]const u8{ "engram_cache_rows", "engram_resident_scales" }) |key| {
+        try t.expect(!applies(key, .{ .arch = "plain", .streams_experts = false, .has_vision = false }));
+    }
 }

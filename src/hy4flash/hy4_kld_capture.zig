@@ -66,6 +66,7 @@ pub fn accepts(config: *const model.ModelConfig, opts: kld.Options) !bool {
 }
 
 fn applyCaptureSettings(a: std.mem.Allocator, io: std.Io, cfg: *model.ModelConfig, opts: kld.Options) streaming_budget.SsdBudgetChoice {
+    cfg.engram_flags = opts.engram;
     model_load_settings.applyModelSettings(cfg, model_settings.overrideFor(a, io, opts.model_dir));
     const asked = streaming_budget.resolveBudget(opts.memory_budget_tenths, opts.ssd_budget_bytes, cfg.overrides.memory_budget_tenths, cfg.overrides.ssd_budget_gb, cfg.supportsExpertStreaming());
     if (asked.mode == .total_memory) cfg.expert_memory_budget_tenths = asked.tenths;
@@ -501,7 +502,7 @@ test "hy4 layer-major capture honors model-settings.json and preserves --memory-
 
     var cfg_cli = try model_parse.parseConfig(io, a, dir);
     defer cfg_cli.deinit(a);
-    const cli_opts: kld.Options = .{ .command = .capture, .layer_major = true, .model_dir = dir, .memory_budget_tenths = 640 };
+    const cli_opts: kld.Options = .{ .command = .capture, .layer_major = true, .model_dir = dir, .memory_budget_tenths = 640, .engram = .{ .rows = .@"8M" } };
     const asked_cli = applyCaptureSettings(a, io, &cfg_cli, cli_opts);
     layerMajorLoad(&cfg_cli);
     const floor_cli = try captureFloor(io, a, &cfg_cli, dir);
@@ -517,6 +518,9 @@ test "hy4 layer-major capture honors model-settings.json and preserves --memory-
     defer cfg_runtime_cli.deinit(a);
     model_load_settings.applyModelSettings(&cfg_runtime_cli, model_settings.overrideFor(a, io, dir));
     cfg_runtime_cli.expert_memory_budget_tenths = cli_opts.memory_budget_tenths;
+    cfg_runtime_cli.engram_flags = forwarded_load.engram;
+    try testing.expectEqual(@as(?u64, 8 << 20), cfg_cli.engramOptions().pins.cache_rows);
+    try testing.expectEqualDeep(cfg_runtime_cli.engramOptions(), cfg_cli.engramOptions());
     layerMajorLoad(&cfg_runtime_cli);
     const floor_runtime_cli = try captureFloor(io, a, &cfg_runtime_cli, dir);
 

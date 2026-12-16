@@ -1961,7 +1961,43 @@ test "DeepSeek PassFixed.urows bill: exact pool-classed sizing and cache_unpacke
     for (2..7) |rows_slot| try t.expect(!mla.canCacheUnpacked(&pf, &c, 4, 0, rows_slot));
 }
 
-test "DeepSeek Engram host plan: 256 GiB unlocks 16M RowCache, 64-192 GiB and --memory-budget-gb stay exact, and live downgrade preserves scales first" {
+test "dsv41 Engram: billing and load share per-field CLI, settings and env precedence" {
+    const t = std.testing;
+    const store = @import("../engram_store.zig");
+    const own = try dsv41_config.parseText(dsv41_config.release_config);
+    var cfg: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .dsv41 = own };
+    cfg.engram_env = .{ .cache_rows = store.large_cache_rows, .resident_scales = false };
+    const flags = @import("../arch/flags.zig");
+    try t.expect(flags.settingsFit(&cfg).has_engram);
+    try t.expect(flags.settingsFit(&cfg).has_engram_scales);
+    try t.expectEqual(store.large_cache_rows, dsv41_bill.engramHostPlanForConfig(&cfg).cache_rows_per_table);
+    var file = try @import("../model_settings.zig").parse(t.allocator,
+        \\{"/pack":{"engram_cache_rows":"16M","engram_resident_scales":true}}
+    );
+    defer file.deinit();
+    @import("../model_load/settings.zig").applyModelSettings(&cfg, file.lookup("/pack"));
+    const saved = dsv41_bill.engramHostPlanForConfig(&cfg);
+    try t.expect(saved.resident_scales);
+    try t.expectEqual(store.max_cache_rows, saved.cache_rows_per_table);
+    try t.expectEqualDeep(saved, dsv41_bill.engramPolicy(&cfg).forLoad(own.engram, 64 << 30));
+    cfg.engram_flags = .{ .rows = .@"8M", .scales = .on };
+    const large = dsv41_bill.engramHostPlanForConfig(&cfg);
+    try t.expect(large.resident_scales);
+    try t.expectEqual(store.large_cache_rows, large.cache_rows_per_table);
+    try t.expectEqualDeep(large, dsv41_bill.engramPolicy(&cfg).forLoad(own.engram, 64 << 30));
+    cfg.engram_flags = .{ .rows = .@"1M" };
+    try t.expect(cfg.engramOptions().scales_source == .settings);
+    cfg.engram_flags.scales = .off;
+    const pinned = dsv41_bill.engramHostPlanForConfig(&cfg);
+    try t.expect(!pinned.resident_scales);
+    try t.expectEqual(store.cache_rows, pinned.cache_rows_per_table);
+    try t.expectEqual(pinned.totalBytes(), @import("arch.zig").residentExtra(&cfg));
+    try t.expectEqualDeep(pinned, dsv41_bill.engramPolicy(&cfg).forLoad(own.engram, 1));
+    cfg.engram_flags = .{ .rows = .auto, .scales = .auto };
+    try t.expectEqualDeep(store.hostPlanWith(own.engram, dsv41_bill.engramHeadroomBytes(&cfg), .{}), dsv41_bill.engramHostPlanForConfig(&cfg));
+}
+
+test "DeepSeek Engram host plan: Auto bills 1M rows and disk scales across RAM and budget sizes" {
     const t = std.testing;
     const status = @import("../status.zig");
     const engram_store = @import("../engram_store.zig");
@@ -1972,58 +2008,25 @@ test "DeepSeek Engram host plan: 256 GiB unlocks 16M RowCache, 64-192 GiB and --
     const saved_total = status.total_mem_override;
     defer status.total_mem_override = saved_total;
 
-    // 64-192 GiB Macs (0 headroom above 200 GiB floor): 1M RowCache + disk scales, unchanged.
-    for ([_]u64{ 64 * gib, 96 * gib, 128 * gib, 192 * gib }) |ram| {
-        status.total_mem_override = ram;
+    const expected = 2 * engram_store.RowCache.bytesFor(1 << 20, 256, 8);
+    for ([_]u64{ 64, 96, 128, 192, 256, 512 }) |ram| {
+        status.total_mem_override = ram * gib;
         const p = dsv41_bill.engramHostPlanForConfig(&cfg);
         try t.expectEqual(engram_store.cache_rows, p.cache_rows_per_table);
         try t.expect(!p.resident_scales);
+        try t.expectEqual(@as(u32, 8), p.cacheSdim(own.engram.head_dim));
+        try t.expectEqual(expected, p.totalBytes());
+        const geo = @import("dsv41_flags.zig").cacheGeometry(&cfg);
+        try t.expectEqual(p.cache_rows_per_table, geo.auto_rows);
+        try t.expect(!geo.autoScales(0) and !geo.autoScales(geo.auto_rows));
+        try t.expectEqual(expected, geo.bytes(geo.auto_rows, false));
     }
-
-    // 256 GiB Mac (56 GiB headroom >= 48 GiB): unlocks 16M RowCache (sl=0, 64M-bit doorkeeper) + RAM-resident scales.
-    status.total_mem_override = 256 * gib;
-    const p_256 = dsv41_bill.engramHostPlanForConfig(&cfg);
-    try t.expectEqual(engram_store.max_cache_rows, p_256.cache_rows_per_table);
-    try t.expect(p_256.resident_scales);
-    try t.expectEqual(@as(u32, 0), p_256.cacheSdim(own.engram.head_dim));
     try t.expectEqual(@as(u64, 64 << 20), engram_store.RowCache.doorkeeperBitsFor(engram_store.max_cache_rows));
-
-    // --memory-budget-gb 240 -> 40 GiB headroom -> 8M + resident scales; --memory-budget-gb 114 -> 1M + disk scales.
-    cfg.expert_memory_budget_tenths = 2400;
-    const p_240 = dsv41_bill.engramHostPlanForConfig(&cfg);
-    try t.expectEqual(engram_store.large_cache_rows, p_240.cache_rows_per_table);
-    try t.expect(p_240.resident_scales);
-
-    cfg.expert_memory_budget_tenths = 1140;
-    const p_114 = dsv41_bill.engramHostPlanForConfig(&cfg);
-    try t.expectEqual(engram_store.cache_rows, p_114.cache_rows_per_table);
-    try t.expect(!p_114.resident_scales);
-    try t.expectEqual(
-        p_114.totalBytes(),
-        engram_store.hostPlanForLoadWith(own.engram, dsv41_bill.engramHeadroomBytes(&cfg), 240 * gib, .{}).totalBytes(),
-    );
-
-    // Live-RAM downgrade from 256 GiB (16M + scales) preserves scales first (8M+scales @ 24 GiB, 4M+scales @ 20 GiB)
-    // before falling back to disk scales (8M @ 14 GiB, 4M @ 11 GiB, 1M @ 6 GiB), never exceeding billed bytes.
-    const live_24 = engram_store.hostPlanForLoadWith(own.engram, 56 * gib, 24 * gib, .{});
-    try t.expect(live_24.resident_scales);
-    try t.expectEqual(engram_store.large_cache_rows, live_24.cache_rows_per_table);
-    try t.expect(live_24.totalBytes() <= p_256.totalBytes());
-
-    const live_20 = engram_store.hostPlanForLoadWith(own.engram, 56 * gib, 20 * gib, .{});
-    try t.expect(live_20.resident_scales);
-    try t.expectEqual(engram_store.expanded_cache_rows, live_20.cache_rows_per_table);
-    try t.expect(live_20.totalBytes() <= p_256.totalBytes());
-
-    const live_14 = engram_store.hostPlanForLoadWith(own.engram, 56 * gib, 14 * gib, .{});
-    try t.expect(!live_14.resident_scales);
-    try t.expectEqual(engram_store.large_cache_rows, live_14.cache_rows_per_table);
-    try t.expect(live_14.totalBytes() <= p_256.totalBytes());
-
-    const live_6 = engram_store.hostPlanForLoadWith(own.engram, 56 * gib, 6 * gib, .{});
-    try t.expect(!live_6.resident_scales);
-    try t.expectEqual(engram_store.cache_rows, live_6.cache_rows_per_table);
-    try t.expect(live_6.totalBytes() <= p_256.totalBytes());
+    status.total_mem_override = 256 * gib;
+    for ([_]u32{ 2400, 1140 }) |budget| {
+        cfg.expert_memory_budget_tenths = budget;
+        try t.expectEqual(expected, dsv41_bill.engramHostPlanForConfig(&cfg).totalBytes());
+    }
 }
 
 test "DeepSeek: arch/kv_offload dispatches DS4.1 -- supported, pageGeometry, policy, planOnConfig (host tier)" {
@@ -2244,6 +2247,9 @@ test "DSv4.1 64-slot resident bill: 1.75bpw (C=16,24) and 2.7bpw (C=8,16) stay 1
 
 test "DeepSeek CE-2 hoist monotonicity: ablationWorkspace and requestBillWith cover earlier chunks and joined verify at hoist cliff" {
     // Regression witnesses for `JoinedVerifyAndMonotonicity.repairedHoistRawBytes_mono_and_covers` & `ablationWorkspace_hoist_cliff_counterexample`.
+    // The joined-width witnesses cross the 16-row SIMD ceiling.
+    const profile = @import("sushi_exl3").device.forceMatrix(true);
+    defer profile.end();
     const t = std.testing;
     var config: model_mod.ModelConfig = .{
         .model_type = "deepseek_v41",
@@ -2278,6 +2284,9 @@ test "DeepSeek CE-2 hoist monotonicity: ablationWorkspace and requestBillWith co
 
 test "DeepSeek CE-5 & Opts 4-5: ablationWorkspace clamps eff_block <= max_block, respects !drafterOn(), and uses tight O(1) spans" {
     // Anchor witnesses for `JoinedVerifyAndMonotonicity.ablation_loop_upper_bounds_all_splits_at_max_seq` & `PoolClass.spans_overcount_savings_32`.
+    // The joined-width witnesses cross the 16-row SIMD ceiling.
+    const profile = @import("sushi_exl3").device.forceMatrix(true);
+    defer profile.end();
     const t = std.testing;
     const dsv41_flags = @import("dsv41_flags.zig");
     var config: model_mod.ModelConfig = .{
@@ -2327,6 +2336,9 @@ test "DeepSeek CE-5 & Opts 4-5: ablationWorkspace clamps eff_block <= max_block,
 // `probeGroupCopyExtend` allow up to `min(ring_slack=16, exactVerifyRows=16) = 16` rows per slot
 // (so 2 slots can run `[16, 1]` (17 rows), `[11, 11]` (22 rows), or `[16, 16]` (32 rows)!).
 test "splithunt #1095: ablationWorkspace covers grouped copy-draft verify batches on stock dspark.block=5" {
+    // The joined-width witnesses cross the 16-row SIMD ceiling.
+    const profile = @import("sushi_exl3").device.forceMatrix(true);
+    defer profile.end();
     const t = std.testing;
     var config: model_mod.ModelConfig = .{
         .model_type = "deepseek_v41",

@@ -1,6 +1,49 @@
 //! Value rules the launch-flag parser applies before anything loads. MLX-free, so a host test pins them.
 const std = @import("std");
 
+pub const EngramRows = enum(u32) {
+    auto = std.math.maxInt(u32),
+    off = 0,
+    @"256K" = 256 << 10,
+    @"512K" = 512 << 10,
+    @"2M" = 2 << 20,
+    @"1M" = 1 << 20,
+    @"4M" = 4 << 20,
+    @"8M" = 8 << 20,
+    @"16M" = 16 << 20,
+
+    pub fn parse(text: []const u8) ?EngramRows {
+        if (std.mem.eql(u8, text, "0")) return .off;
+        return std.meta.stringToEnum(EngramRows, text);
+    }
+
+    pub fn value(self: EngramRows) ?u64 {
+        return if (self == .auto) null else @backingInt(self);
+    }
+};
+
+pub const EngramScales = enum {
+    auto,
+    on,
+    off,
+
+    pub fn parse(text: []const u8) ?EngramScales {
+        if (std.mem.eql(u8, text, "1") or std.ascii.eqlIgnoreCase(text, "true")) return .on;
+        if (std.mem.eql(u8, text, "0") or std.ascii.eqlIgnoreCase(text, "false")) return .off;
+        return std.meta.stringToEnum(EngramScales, text);
+    }
+
+    pub fn value(self: EngramScales) ?bool {
+        return if (self == .auto) null else self == .on;
+    }
+};
+
+/// Explicit auto masks both the file and the legacy environment for that field.
+pub const TableCacheFlags = struct {
+    rows: ?EngramRows = null,
+    scales: ?EngramScales = null,
+};
+
 /// True when the flag at `args[i]` is followed by its value: a flag never takes the next flag as its value.
 pub fn follows(args: []const []const u8, i: usize) bool {
     return i + 1 < args.len and !std.mem.startsWith(u8, args[i + 1], "--");
@@ -103,6 +146,8 @@ pub const LaunchFlag = enum {
     memory_budget_gb,
     ssd_budget_gb,
     ssd_prefetch,
+    engram_cache_rows,
+    engram_resident_scales,
     loop,
     no_loop,
     loop_depth,
@@ -195,6 +240,8 @@ pub fn launchFlagSpec(flag: LaunchFlag) LaunchFlagSpec {
         .kv_quant => .{ .name = "--kv-quant", .takes_value = true },
         .memory_budget_gb => .{ .name = "--memory-budget-gb", .takes_value = true },
         .ssd_budget_gb => .{ .name = "--ssd-budget-gb", .takes_value = true },
+        .engram_cache_rows => .{ .name = "--engram-cache-rows", .takes_value = true },
+        .engram_resident_scales => .{ .name = "--engram-resident-scales", .takes_value = true },
         .ssd_prefetch => .{ .name = "--ssd-prefetch", .takes_value = true },
         // `--loop` takes an optional directory or `off`; bare `--loop` is valid.
         .loop => .{ .name = "--loop", .takes_value = false },
@@ -417,4 +464,17 @@ test "flag value: parseFastModel accepts valid model IDs and rejects empty, blan
     try t.expectEqual(@as(?[]const u8, null), parseFastModel("bad\x00id"));
     var overlong: [MAX_FAST_MODEL_BYTES + 1]u8 = @splat('a');
     try t.expectEqual(@as(?[]const u8, null), parseFastModel(&overlong));
+}
+
+test "Engram launch value flags distinguish auto, explicit pins and invalid values" {
+    const t = std.testing;
+    try t.expect(isLaunchValueFlag("--engram-cache-rows"));
+    try t.expect(isLaunchValueFlag("--engram-resident-scales"));
+    try t.expect(EngramRows.parse("auto").?.value() == null);
+    try t.expect(EngramScales.parse("auto").?.value() == null);
+    for ([_][]const u8{ "on", "true", "1", "off", "false", "0" }, 0..) |v, i| {
+        try t.expectEqual(i < 3, EngramScales.parse(v).?.value().?);
+    }
+    try t.expect(EngramRows.parse("32M") == null);
+    try t.expect(EngramScales.parse("2") == null);
 }

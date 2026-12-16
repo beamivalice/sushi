@@ -188,10 +188,10 @@ pub const NgramTable = struct {
     /// `bf16.files` (all-or-nothing: non-null guarantees every shard file is mapped).
     shard_mapped: ?[]MappedSlice = null,
     shard_map_allocator: ?std.mem.Allocator = null,
-    /// Remembered allocator and RAM ceiling so `disablePageCache` (e.g. `enforcePageCacheHeadroom`)
+    /// Remembered allocator and resolved row cap so `disablePageCache` (e.g. `enforcePageCacheHeadroom`)
     /// can restore the headroom-gated `RowCache` when downgrading from `mmap` back to `F_NOCACHE=1`.
     row_cache_allocator: ?std.mem.Allocator = null,
-    row_cache_ram_bytes: u64 = 0,
+    row_cache_cap_rows: u64 = 0,
     /// The background page-cache warm: the whole table read once through the kept fds so
     /// the first prompt's gathers hit resident pages instead of faulting them off the SSD.
     warm_thread: ?std.Thread = null,
@@ -314,6 +314,16 @@ pub const NgramTable = struct {
     }
 
     pub fn openWithRamBytes(path: []const u8, ram_bytes: u64) !NgramTable {
+        return openWithCap(path, ram_bytes, .{ .rows = effectiveNgramRowCacheCapRows(ram_bytes) });
+    }
+
+    pub fn headerRowBytes(path: []const u8) !usize {
+        const header = try openHeader(path, false);
+        defer _ = std.c.close(header.table.fd);
+        return header.table.rowBytes();
+    }
+
+    fn openHeader(path: []const u8, warn: bool) !struct { table: NgramTable, size: u64 } {
         var pbuf: [std.fs.max_path_bytes]u8 = undefined;
         if (path.len >= pbuf.len) return error.NameTooLong;
         @memcpy(pbuf[0..path.len], path);
@@ -332,8 +342,29 @@ pub const NgramTable = struct {
         const header = try std.heap.page_allocator.alloc(u8, hlen);
         defer std.heap.page_allocator.free(header);
         if (!engram_store.preadExact(fd, header, 8)) return error.NgramTableTruncated;
-        var t = try parse(size, header, 8 + hlen_u64);
+        var t = try parseHeader(size, header, 8 + hlen_u64, warn);
         t.fd = fd;
+        return .{ .table = t, .size = size };
+    }
+
+    pub const CacheLimit = struct {
+        rows: u64,
+        bytes: u64 = std.math.maxInt(u64),
+
+        // The table may have changed since discovery. Keep any later mmap downgrade within admission too.
+        fn cap(self: CacheLimit, table: *const NgramTable) u64 {
+            const width = table.rowBytes();
+            if (width > engram_store.BatchPool.ROW_BUF) return 0;
+            const rows = @min(self.rows, table.rows);
+            return if (NgramRowCache.bytesFor(rows, @intCast(width), 0) <= self.bytes) rows else 0;
+        }
+    };
+
+    pub fn openWithCap(path: []const u8, ram_bytes: u64, limit: CacheLimit) !NgramTable {
+        const header = try openHeader(path, true);
+        var t = header.table;
+        const size = header.size;
+        const fd = t.fd;
         log.info("[qwen4] ngram table: {d} rows x {d} at {d} bits ({d:.1} GB)\n", .{ t.rows, t.dim, t.bits, asGb(size) });
         // A host with room to spare keeps the table in the OS page cache instead of bypassing it.
         const free = @min(status_mod.getAvailableMemBytes(), ram_bytes);
@@ -347,10 +378,10 @@ pub const NgramTable = struct {
         t.pool = engram_store.BatchPool.create(std.heap.page_allocator) catch null;
         if (t.pool != null) t.warm_rows = WarmRowsSlot.create(std.heap.c_allocator) catch null;
         t.row_cache_allocator = std.heap.page_allocator;
-        t.row_cache_ram_bytes = ram_bytes;
+        t.row_cache_cap_rows = limit.cap(&t);
         if (t.page_cache) t.enableMappedArm(std.heap.page_allocator);
         if (!t.isMapped()) {
-            _ = t.enableRowCache(std.heap.page_allocator, effectiveNgramRowCacheCapRows(ram_bytes));
+            _ = t.enableRowCache(std.heap.page_allocator, t.row_cache_cap_rows);
         }
         return t;
     }
@@ -360,6 +391,10 @@ pub const NgramTable = struct {
     }
 
     pub fn openBf16WithRamBytes(allocator: std.mem.Allocator, model_dir: []const u8, ram_bytes: u64) !NgramTable {
+        return openBf16WithCap(allocator, model_dir, ram_bytes, .{ .rows = effectiveNgramRowCacheCapRows(ram_bytes) });
+    }
+
+    pub fn openBf16WithCap(allocator: std.mem.Allocator, model_dir: []const u8, ram_bytes: u64, limit: CacheLimit) !NgramTable {
         const store = try ngram_store.Bf16NgramStore.open(allocator, model_dir);
         var table = NgramTable{
             .rows = store.rows,
@@ -384,10 +419,10 @@ pub const NgramTable = struct {
         table.pool = engram_store.BatchPool.create(allocator) catch null;
         if (table.pool != null) table.warm_rows = WarmRowsSlot.create(allocator) catch null;
         table.row_cache_allocator = allocator;
-        table.row_cache_ram_bytes = ram_bytes;
+        table.row_cache_cap_rows = limit.cap(&table);
         if (table.page_cache) table.enableMappedArm(allocator);
         if (!table.isMapped()) {
-            _ = table.enableRowCache(allocator, effectiveNgramRowCacheCapRows(ram_bytes));
+            _ = table.enableRowCache(allocator, table.row_cache_cap_rows);
         }
         return table;
     }
@@ -473,6 +508,10 @@ pub const NgramTable = struct {
     var stamp_warned: bool = false;
 
     fn parse(file_size: u64, header: []const u8, data_off: u64) !NgramTable {
+        return parseHeader(file_size, header, data_off, true);
+    }
+
+    fn parseHeader(file_size: u64, header: []const u8, data_off: u64, warn: bool) !NgramTable {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -484,7 +523,7 @@ pub const NgramTable = struct {
         const meta = meta_v.object;
         if (meta.get("format")) |f| {
             if (f != .string or !std.mem.eql(u8, f.string, "mlx-serve-ngram")) return error.NgramTableHeader;
-        } else if (!stamp_warned) {
+        } else if (warn and !stamp_warned) {
             stamp_warned = true;
             log.info("[qwen4] ngram table has no \"format\" stamp (written before the converter added it); accepting\n", .{});
         }
@@ -546,7 +585,7 @@ pub const NgramTable = struct {
         if (self.row_cache) |c| c.destroy();
         self.row_cache = null;
         self.row_cache_allocator = null;
-        self.row_cache_ram_bytes = 0;
+        self.row_cache_cap_rows = 0;
         if (self.bf16) |*store| {
             store.deinit();
             self.bf16 = null;
@@ -604,7 +643,7 @@ pub const NgramTable = struct {
         self.page_cache = false;
         if (was_mapped and self.row_cache == null) {
             if (self.row_cache_allocator) |gpa| {
-                _ = self.enableRowCache(gpa, effectiveNgramRowCacheCapRows(self.row_cache_ram_bytes));
+                _ = self.enableRowCache(gpa, self.row_cache_cap_rows);
             }
         }
     }
@@ -1861,19 +1900,24 @@ pub fn ngramCacheRamBytes(config: *const model_mod.ModelConfig) u64 {
 
 /// Pure host-memory bill for Qwen4 PLE `NgramRowCache` (unconditionally active on >= 32 GiB hosts or with `SUSHI_ENGRAM_CACHE_ROWS`).
 pub fn ngramRowCacheBytes(config: *const model_mod.ModelConfig) u64 {
-    return ngramRowCacheBytesWithEnv(config, engram_store.envOverrides());
+    return ngramRowCacheBytesWithEnv(config, config.engramOptions().pins);
 }
 
 /// Pure host-memory bill for Qwen4 PLE `NgramRowCache` with explicit environment overrides.
 pub fn ngramRowCacheBytesWithEnv(config: *const model_mod.ModelConfig, env: engram_store.EnvOverrides) u64 {
-    if (config.ple_layer_idx < 0) return 0;
-    if (config.ngram_size < 2 or config.ngram_size > MAX_NGRAM_SIZE) return 0;
-    if (config.heads_per_ngram == 0 or config.heads_per_ngram > MAX_HEADS / (config.ngram_size - 1)) return 0;
-    if (config.ngram_vocab_divisor == 0 or config.ngram_vocab_base < 2) return 0;
+    const geo = cacheGeometry(config);
+    return geo.bytes(env.cache_rows orelse geo.auto_rows, false);
+}
+
+pub fn cacheGeometry(config: *const model_mod.ModelConfig) engram_store.CacheGeometry {
+    if (config.ple_layer_idx < 0) return .{};
+    if (config.ngram_size < 2 or config.ngram_size > MAX_NGRAM_SIZE) return .{};
+    if (config.heads_per_ngram == 0 or config.heads_per_ngram > MAX_HEADS / (config.ngram_size - 1)) return .{};
+    if (config.ngram_vocab_divisor == 0 or config.ngram_vocab_base < 2) return .{};
     const n_heads: u32 = (config.ngram_size - 1) * config.heads_per_ngram;
     const ple_dim: u32 = if (config.ple_embed_dim > 0) config.ple_embed_dim else config.hidden_size;
     const dim: u32 = ple_dim / n_heads;
-    if (dim == 0) return 0;
+    if (dim == 0) return .{};
 
     const hash = NgramHash.init(
         config.vocab_size,
@@ -1884,11 +1928,11 @@ pub fn ngramRowCacheBytesWithEnv(config: *const model_mod.ModelConfig, env: engr
         config.ngram_seed,
         0,
         config.ngram_eos,
-    ) catch return 0;
+    ) catch return .{};
 
-    const is_bf16 = config.ngramTableSource() != .quantized or
+    const is_bf16 = config.ngram_sharded or config.ngramTableSource() != .quantized or
         (config.expert_layout == .bf16_fused and config.quant_bits == 0);
-    const rb: u64 = if (is_bf16)
+    const rb: u64 = if (config.ngramTableSource() == .quantized and config.ngram_row_bytes != 0) config.ngram_row_bytes else if (is_bf16)
         @as(u64, dim) * 2
     else blk: {
         const wcols: u64 = (@as(u64, dim) * 4 + 31) / 32;
@@ -1896,14 +1940,8 @@ pub fn ngramRowCacheBytesWithEnv(config: *const model_mod.ModelConfig, env: engr
         break :blk wcols * 4 + scols * 4;
     };
 
-    return engram_store.singleTableRowCacheBytes(
-        hash.total_rows,
-        rb,
-        engram_store.BatchPool.ROW_BUF,
-        ngramCacheRamBytes(config),
-        &engram_store.default_single_table_tiers,
-        env,
-    );
+    if (rb > engram_store.BatchPool.ROW_BUF) return .{};
+    return .{ .rows = .{ hash.total_rows, 0, 0, 0 }, .width = @intCast(rb), .min_rows = 256 << 10, .max_rows = 4 << 20, .auto_rows = ngramRowCacheCapRows(ngramCacheRamBytes(config)) };
 }
 
 /// Engagement lines: suppressed during plan recording (`plan_api.recording()`), and in live serving
@@ -3427,6 +3465,7 @@ test "qwen4 ngram RowCache bill vs runtime parity under --memory-budget-gb tiers
         var q24 = try NgramTable.openWithRamBytes(qpath, ram_24);
         defer q24.close();
         try testing.expect(q24.row_cache == null);
+        try testing.expectEqual(q24.rowBytes(), try NgramTable.headerRowBytes(qpath));
         var b24 = try NgramTable.openBf16WithRamBytes(a, dir, ram_24);
         defer b24.close();
         try testing.expect(b24.row_cache == null);
@@ -3444,8 +3483,19 @@ test "qwen4 ngram RowCache bill vs runtime parity under --memory-budget-gb tiers
         try testing.expectEqual(@as(usize, @intCast(@min(effectiveNgramRowCacheCapRows(ram_48), b48.rows))), b48.row_cache.?.keys.len);
     }
 
+    {
+        var q = try NgramTable.openWithCap(qpath, 128 * gib, .{ .rows = 0 });
+        defer q.close();
+        var b = try NgramTable.openBf16WithCap(a, dir, 128 * gib, .{ .rows = 0 });
+        defer b.close();
+        q.disablePageCache();
+        b.disablePageCache();
+        try testing.expect(q.row_cache == null and b.row_cache == null);
+    }
+
     // 2. SUSHI_ENGRAM_CACHE_ROWS override (`cache_rows_override = 16`) matches identically across bill & runtime.
     engram_store.cache_rows_override = 16;
+    rel.engram_env = engram_store.envOverrides();
     {
         const want_bill_16 = NgramRowCache.bytesFor(16, 320, 0);
         rel.expert_memory_budget_tenths = 240;

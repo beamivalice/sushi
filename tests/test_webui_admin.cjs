@@ -132,6 +132,21 @@ const changes = (texts) => JSON.parse(JSON.stringify(page.adminChanges(specs, se
 assert.deepEqual(changes({ mtp: 'false', ssd_prefetch: '40', expert_cache_bias: 'high', kv_quant: '4' }), { set: {}, bad: null });
 assert.deepEqual(changes({ mtp: 'true', ssd_prefetch: '', expert_cache_bias: 'high', kv_quant: '8' }), { set: { mtp: true, ssd_prefetch: null, kv_quant: '8' }, bad: null });
 assert.deepEqual(changes({ ssd_prefetch: '900' }), { set: {}, bad: 'ssd_prefetch' });
+
+const engramSpecs = [
+  { name: 'engram_cache_rows', type: 'choice', choices: ['off', '256K', '512K', '1M', '2M', '4M', '8M', '16M'] },
+  { name: 'engram_resident_scales', type: 'bool' },
+];
+const engramSettings = { engram_cache_rows: { file: '8M' }, engram_resident_scales: { file: true } };
+const engramChanges = (rows, scales) => JSON.parse(JSON.stringify(page.adminChanges(engramSpecs, engramSettings,
+  { engram_cache_rows: rows, engram_resident_scales: scales })));
+assert.deepEqual(engramChanges('16M', 'false'), { set: { engram_cache_rows: '16M', engram_resident_scales: false }, bad: null });
+assert.deepEqual(engramChanges('', ''), { set: { engram_cache_rows: null, engram_resident_scales: null }, bad: null });
+for (const off of ['0', 'off']) assert.deepEqual(engramChanges(off, 'true'), { set: { engram_cache_rows: 'off' }, bad: null });
+for (const [name, bytes, label] of [['Auto', 545 * 2 ** 20, 'Auto (0.57 GB)'], ['Auto', 802 * 2 ** 20, 'Auto (0.84 GB)'], ['Off', 0, 'Off (0 GB)'], ['On', 1539795806, 'On (1.5 GB)'], ['2M', 1604 * 2 ** 20, '2M (1.7 GB)'], ['256K', 86114304, '256K (0.1 GB)']]) {
+  assert.equal(page.adminRamLabel(name, bytes), label);
+}
+assert.equal(engramChanges('32M', 'true').bad, 'engram_cache_rows');
 assert.equal(page.adminBytes(1023.8 * 1024 ** 2), '1.00 GiB', 'no "1024 MiB"');
 assert.equal(page.adminBytes(1023.5 * 1024 ** 2), '1.00 GiB', 'W4: 1023.5 MiB promotes to 1.00 GiB');
 assert.equal(page.adminBytes(1023.4 * 1024 ** 2), '1023 MiB');

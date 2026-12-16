@@ -406,6 +406,12 @@ pub fn yarnChoice(v: std.json.Value) ?[]const u8 {
     };
 }
 
+fn engramChoice(v: std.json.Value) ?[]const u8 {
+    if (v != .string) return null;
+    const rows = @import("flag_value.zig").EngramRows.parse(v.string) orelse return null;
+    return if (rows == .auto) null else @tagName(rows);
+}
+
 pub fn chunkChoice(v: std.json.Value) ?[]const u8 {
     var text_buf: [16]u8 = undefined;
     const text: []const u8 = switch (v) {
@@ -425,6 +431,8 @@ pub const model_keys = [_]KeySpec{
     .{ .name = "mtp", .kind = .bool, .reaches_load = true, .cli_flag = "--mtp", .cli_neg_flag = "--no-mtp" },
     .{ .name = "memory_budget_gb", .kind = .number, .min = 0.1, .max = 512, .max_decimals = 1, .reaches_load = true, .reaches_ssd_tier = true, .cli_flag = "--memory-budget-gb" },
     .{ .name = "ssd_budget_gb", .kind = .int, .min = 1, .max = 512, .reaches_load = true, .reaches_ssd_tier = true, .cli_flag = "--ssd-budget-gb" },
+    .{ .name = "engram_cache_rows", .kind = .choice, .choices = &.{ "off", "256K", "512K", "1M", "2M", "4M", "8M", "16M" }, .normalize = engramChoice, .reaches_load = true, .cli_flag = "--engram-cache-rows" },
+    .{ .name = "engram_resident_scales", .kind = .bool, .reaches_load = true, .cli_flag = "--engram-resident-scales" },
     .{ .name = "ssd_prefetch", .kind = .int, .min = 0, .max = 100, .reaches_load = true, .cli_flag = "--ssd-prefetch" },
     .{ .name = "preserve_thinking", .kind = .bool, .reaches_load = false, .cli_flag = "--preserve-thinking" },
     .{ .name = "vision", .kind = .bool, .reaches_load = true, .cli_flag = "--vision", .cli_neg_flag = "--no-vision" },
@@ -615,6 +623,7 @@ pub fn parseMaxConcurrentCli(raw: []const u8) MaxConcurrentError!u32 {
 pub const BillFlagState = struct {
     ctx_size: u32 = 0,
     memory_budget_tenths: u32 = 0,
+    table_cache: flag_value.TableCacheFlags = .{},
     ssd_budget_bytes: u64 = 0,
     kv_quant_flag: ?kv_quant.KVQuantConfig = null,
     mtp_head_kv_quant: bool = false,
@@ -712,6 +721,14 @@ fn setMemoryBudget(s: *BillFlagState, v: []const u8) bool {
     s.memory_budget_tenths = parseMemoryBudgetCli(v) orelse return false;
     return true;
 }
+fn setEngramRows(s: *BillFlagState, v: []const u8) bool {
+    s.table_cache.rows = flag_value.EngramRows.parse(v) orelse return false;
+    return true;
+}
+fn setEngramScales(s: *BillFlagState, v: []const u8) bool {
+    s.table_cache.scales = flag_value.EngramScales.parse(v) orelse return false;
+    return true;
+}
 fn setSsdBudget(s: *BillFlagState, v: []const u8) bool {
     s.ssd_budget_bytes = parseSsdBudgetCli(v) orelse return false;
     return true;
@@ -780,6 +797,24 @@ pub const memory_bill_flags = [_]BillFlagSpec{
         .help_synopsis = "--memory-budget-gb <n>",
         .help_desc = "Total memory budget in GiB (0.1..512.0, 1 decimal)",
         .apply = setMemoryBudget,
+    },
+    .{
+        .name = "--engram-cache-rows",
+        .takes_value = true,
+        .missing_detail = "expected auto, off, 0, 256K, 512K, 1M, 2M, 4M, 8M or 16M",
+        .bad_detail = "expected auto, off, 0, 256K, 512K, 1M, 2M, 4M, 8M or 16M",
+        .help_synopsis = "--engram-cache-rows <rows>",
+        .help_desc = "Engram rows per table (auto, off, 0, 256K, 512K, 1M, 2M, 4M, 8M, 16M). Auto uses 1M on DeepSeek and Hy4 (Hy4 off below 48 GiB)",
+        .apply = setEngramRows,
+    },
+    .{
+        .name = "--engram-resident-scales",
+        .takes_value = true,
+        .missing_detail = "expected auto, on or off",
+        .bad_detail = "expected auto, on or off",
+        .help_synopsis = "--engram-resident-scales <mode>",
+        .help_desc = "Keep Engram e8m0 scales in RAM (auto reads from SSD, on, off)",
+        .apply = setEngramScales,
     },
     .{
         .name = "--ssd-budget-gb",

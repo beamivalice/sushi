@@ -162,9 +162,12 @@ hidden 2560, expert intermediate 640. Served STQ packs and the BF16 checkpoint d
   `engram_store.openUncachedFd` (`O_RDONLY` + Darwin `F_NOCACHE=1` + `F_RDAHEAD=0`, zero `mmap` VMA) and serve
   gathers through the shared `engram_store.BatchPool` backed by a scan-resistant 8-way `engram_store.RowCache`
   (headroom-tiered via `engram_store.default_single_table_tiers`: 0 rows under 32 GiB, 256K / 512K / 1M rows at
-  32 / 64 / 128+ GiB, overridable via `SUSHI_ENGRAM_CACHE_ROWS` and billed in `residentExtra`).
-- Because direct `F_NOCACHE=1` I/O bypasses the OS page cache with no `mmap`, there is no background page-cache
-  warming and zero OS page-cache claim, avoiding page-cache thrashing and kernel CPU overhead.
+  32 / 64 / 128+ GiB, billed in `residentExtra`). Both `qwen4_moe` and `qwen4_exp` with PLE expose
+  [row settings](usage.md#engram-settings). The packed header or BF16 shard geometry determines row bytes.
+  Discovery invalidates cached costs when the table file or shard index changes. If the table
+  opened at load would exceed the admitted cache bytes, it stays uncached even after an mmap downgrade.
+- With room for the table and 32 GiB of headroom, the loader can map and warm the OS page cache.
+  Mapping suppresses the explicit cache. A return to direct reads restores the resolved cap, including Off.
 - `QWEN4_PLE_PREFETCH_PREFILL=0` remains available as a serial `pread` opt-out (unset or `1` runs pooled
   `BatchPool`); the one-shot `PLE prefill gather:` line names the active arm.
 - The n-gram hash's eos is the TEXT config's (`ngram_eos`).

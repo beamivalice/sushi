@@ -27,7 +27,7 @@ forward and its parts are in [hy4-flash-arch](hy4-flash-arch.md); DeepSeek's own
 | `sushi kld` | yes | yes | yes | capture at f32 products (lossless teacher), compare as served; KLD 0 on readback, kv8 small on the tiny |
 | Warm and pipeline manifest | yes | yes | yes | a load writes its manifest; the next load makes its kernels from it |
 | Memory bill | yes | yes | yes | forward, state a token and the load billed as held; `hy4_contract.specIsGreedy` skips `HY4_BF16_TINY` while running on `HY4_STQ_TINY` (and MLX-arm cells skip via `mlx_arm = false`) |
-| Engram | n/a | read-ahead on a thread | read-ahead on a thread | tables are never held (`Table` + `Prefetch`, no `RowCache`); `hy4_model.forwardSpliced` wires async `startEngramPrefetch` |
+| Engram | n/a | read-ahead on a thread | read-ahead on a thread | disk-backed BF16 tables use `Table`, `Prefetch` and an [optional row cache](usage.md#engram-settings); `hy4_model.forwardSpliced` wires async `startEngramPrefetch` |
 | Smoke and format matrices | yes | yes | yes | `tests/test_smoke_matrix.sh` and `tests/test_format_matrix.sh` support `--model hy4` (`tests/run.sh --tier live --model hy4`); initial `7c8d11d1` pass log is below |
 
 ## Larger gaps

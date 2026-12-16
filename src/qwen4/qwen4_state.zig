@@ -347,23 +347,27 @@ fn load(self: *State, args: arch_state.InitArgs) !?Trunk.ExpertStreamParts {
         errdefer allocator.destroy(st);
         if (config.ple_layer_idx >= 0) {
             const cache_ram_bytes = qwen4_mod.ngramCacheRamBytes(&config);
+            const cap: qwen4_mod.NgramTable.CacheLimit = .{
+                .rows = qwen4_mod.ngramRowCacheCapRowsWithEnv(cache_ram_bytes, config.engramOptions().pins),
+                .bytes = qwen4_mod.ngramRowCacheBytes(&config),
+            };
             st.* = .{
                 .hash = try qwen4_mod.NgramHash.init(config.vocab_size, config.ngram_size, config.heads_per_ngram, config.ngram_vocab_base, config.ngram_vocab_divisor, config.ngram_seed, 0, eos),
                 .table = switch (config.ngramTableSource()) {
                     .bf16_override => blk: {
                         const dir = config.ngram_bf16_dir.?;
                         log.info("[qwen4] ngram table from the bf16 shards in {s} (SUSHI_NGRAM_BF16_DIR)\n", .{dir});
-                        break :blk try qwen4_mod.NgramTable.openBf16WithRamBytes(allocator, dir, cache_ram_bytes);
+                        break :blk try qwen4_mod.NgramTable.openBf16WithCap(allocator, dir, cache_ram_bytes, cap);
                     },
-                    .bf16_streamed => try qwen4_mod.NgramTable.openBf16WithRamBytes(allocator, config.expert_source_dir orelse return error.MissingExpertSourceDir, cache_ram_bytes),
+                    .bf16_streamed => try qwen4_mod.NgramTable.openBf16WithCap(allocator, config.expert_source_dir orelse return error.MissingExpertSourceDir, cache_ram_bytes, cap),
                     .quantized => blk: {
                         const model_dir = config.expert_source_dir orelse if (config.ngram_table_path) |p| std.fs.path.dirname(p) else null;
                         if (model_dir) |dir| {
-                            if (@import("../ngram_store.zig").hasShardsInDir(allocator, dir)) {
-                                break :blk try qwen4_mod.NgramTable.openBf16WithRamBytes(allocator, dir, cache_ram_bytes);
+                            if (config.ngram_sharded) {
+                                break :blk try qwen4_mod.NgramTable.openBf16WithCap(allocator, dir, cache_ram_bytes, cap);
                             }
                         }
-                        break :blk try qwen4_mod.NgramTable.openWithRamBytes(config.ngram_table_path orelse return error.MissingNgramTable, cache_ram_bytes);
+                        break :blk try qwen4_mod.NgramTable.openWithCap(config.ngram_table_path orelse return error.MissingNgramTable, cache_ram_bytes, cap);
                     },
                 },
             };
@@ -440,6 +444,14 @@ fn load(self: *State, args: arch_state.InitArgs) !?Trunk.ExpertStreamParts {
                 qwen4_mod.ngramCacheRamBytes(&config),
             );
         }
+        const store = @import("../engram_store.zig");
+        const rc = st.table.row_cache;
+        const bytes = if (rc) |r| store.RowCache.bytesFor(r.keys.len, r.wl, r.sl) else 0;
+        var label: [96]u8 = undefined;
+        log.info("[engram] N-gram total={d:.2} GB RAM, row_cache={s}, mode={s}, config={s}, tune via --engram-cache-rows or WebUI Advanced\n", .{
+            @as(f64, @floatFromInt(bytes)) / 1e9,                                                    store.cacheLabel(&label, if (rc) |r| r.keys.len else 0, bytes),
+            if (st.table.isMapped()) "mmap+page_cache" else if (rc != null) "RowCache" else "pread", @tagName(config.engramOptions().rows_source),
+        });
         // The weights load just evicted the n-gram table from the page cache; a host with
         // table + 32 GiB free warms it back in, in the background, so the first long prompt
         // hits resident pages instead of faulting them in off the SSD.

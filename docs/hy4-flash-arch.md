@@ -109,7 +109,7 @@ Sushi reads the checkpoint's own names, as DeepSeek's loader does.
 |---|---|---|
 | token embedding, image splice | trunk embedding gather; `spliceVisionRows` | reused as is |
 | Engram hash, row ids | DeepSeek's `Hash` (multipliers, prime buckets, rolling XOR) | reused with a parameter ([R2](#r2)) |
-| Engram table read, read-ahead | DeepSeek's `Table`, `Prefetch` | reused with a parameter ([R2](#r2)); a BF16 / plain e4m3 row format is new; no `RowCache` (rows read through the shard) |
+| Engram table read, read-ahead | DeepSeek's `Table`, `Prefetch` | reused with a parameter ([R2](#r2)); a BF16 / plain e4m3 row format is new; disk-backed BF16 tables use a row cache |
 | Engram gate and delta | — | new kernel (the `dsv41_engram` gate chain's shape) |
 | iHC mix, collapse, expand, head | DeepSeek's hyper-connection stage kernels | reused with a parameter: no comb, post magnitude and eps ([R3](#r3)) |
 | norms (RMS, sandwich) | the engine's RMS norm | reused as is |
@@ -191,7 +191,7 @@ Engram runs before the layer's attention pre-mix and adds into the four streams.
   - The hash is DeepSeek's `Hash` with two parameters, the seed and the id the multipliers are drawn with
     ([R2](#r2)).
   - The table is never resident. That is 126.7 GB BF16, or 63.4 GB as plain e4m3: read by row from SSD through DeepSeek's
-    `Table` and `Prefetch` (Hy4 keeps no `RowCache` — `EngramW` reads rows directly through the shard). `forwardSpliced` wires `engramRowsAfterWithPf` and `startEngramPrefetch`
+    `Table` and `Prefetch` (cache misses read the shard). `forwardSpliced` wires `engramRowsAfterWithPf` and `startEngramPrefetch`
     (`75a20f8b`, paired with `engram.zig` condvar prefetch wait `3a5217ee`) so the prompt's next chunk reads from SSD
     asynchronously while the GPU runs the current chunk, and a decode token's rows hide behind the layers before layer 1;
     `Prefetch.markEnded` broadcasts under `item_mu` so stopped or cancelled prefetches wake `take` with `EngramRead`,
@@ -1015,7 +1015,7 @@ state rates below and `ledgerTerms`, and shared code holds no other Hy4 term or 
 | resident trunk (BF16 checkpoint) | 14,016,920,660 B streamed, every tensor `hy4_load.kept` keeps at its stored bytes (`residentLoadBytes`, pinned against the release's tensor list): sliding attention 8.22 GB, sparse attention 1.70, shared experts 1.16, latent projections 0.77, embedding 0.74, head 0.74 (BF16; its f32 widening is a forward's transient), dense FFN 0.25, the small tensors 0.42; an STQ pack bills its banks' stored bytes |
 | expert cache | `--memory-budget-gb` (total unified RAM budget; deprecated `--ssd-budget-gb` is removed in 2.0) less the trunk, selected slab, bounce, planned arena, and state/vision overhead. A BF16 expert is 14,155,776 B; a layer's 512 are 7.25 GB, so Hy4 keeps no union workspace: its picks route in groups the cache holds (above). On the M1 (32 GB) at legacy weights-only `--ssd-budget-gb 18` that was 4.06 GB, 7 slots a layer |
 | fill peak / staging | none (`fills_slabs_in_place = true` in `src/hy4flash/arch.zig`): streamed experts fill preallocated zero-copy Metal slabs in place (`PageSlab` + `FillPool` bounce buffers billed once in `BOUNCE_BYTES`). `bills_policy.billedFillPeakBytes` returns 0 and `bills_policy.loadStagingBytes` bills `workspace_bytes` alone (~0.64 MiB `union_meta_bytes` on served STQ packs with `union_within_cache = true`, 0 on served BF16, or the full union workspace on `--layer-major` capture where `union_within_cache = false`), eliminating the multi-GB phantom `fillPeakBytes` surcharge from preflight, fit, `cooler_bytes`, and `memory-bill` |
-| Engram rows | none held: a load keeps no `RowCache`, so each forward reads its rows through the shard and the page cache, nothing billed (the decode benched at that) |
+| Engram rows | `residentExtra` and the loader share the BF16 row cap. Auto uses 1M rows per table (~0.84 GB total) from 48 GiB of effective RAM upward or when RAM is unknown. Below 48 GiB it disables caching. Larger caps (2M, 4M, 8M) require an explicit choice. [Override the row count](usage.md#engram-settings) on reload. BF16 has no separate scale table. |
 | state per token, per request | 9,600 B a token at the 8-bit affine default, 15,360 B at BF16, and 10,340,352 B / 17,713,152 B of rings and open groups (above). A request holds the state at its stores' most rows (`hy4_ledger.stateBytes`, `capRows`: the rows and a sixteenth, 64 at least), each array a pool buffer at its size class; the ledger's rate counts both slacks (`heldRate`), because a forward submits the state arrays it leaves as graphs (a ring's write, the pooled keys and open group no span read) in one batch with its logits (`Model.submitState`: a submit, no wait), so no graph holds a chunk's inputs |
 | restore points | a stored point holds views of the rows and leaves RAM before the next forward (the write-through takes it, or it is its position alone): `hy4_ledger.checkpointCap` is the cap of the writer's copy of the request's state SSD-first, its permit (`disk_writer_permit_bytes`), else 0 (`RequestTerms.copy_cap`, D108). Live points and a mark are small states (`hy4_ledger.pointBytes`): the `Points` slots, the record's 8 and the request's 4, are the request's state (`pointsBytes`), under 250 MB at any context; a drafting load's mark blocks are its state too (`markBytes`). The model's own holding is `hy4_prefix.heldBytes` (each buffer once, past what the entries hold), what the ledger parks at a request's end and `/props` reads (`hy4_sched.modelStateBytes`, `parkedStateBytes`) |
 | a load that drafts | with DFly2 on (`arch.drafterOn`), every request holds, drafting or not, the blocks `reserveFor` makes beside its state (D56): the mark (`markBytes`), the model's selections, `verify_rows_max` scratch buffers (`rows * width * 4`, `rows * width`, `rows * head_dim * 4`, and `rows * hc_mult * dim * 4`), and hidden state (`pickBytes`, `hiddenBytes`), plus each point's hidden state (`pointsBytes`); a speculative round writes up to a verify block's rows past the reply (`sampler_draw.max_rows`). All are in `ledgerTerms`' fixed term |
@@ -1075,7 +1075,7 @@ seam is generalized first, as its own part, with every existing arch's bytes, bi
 - **R2. Engram's hash and table reader, shared.**
   - DeepSeek's `dsv41_engram.zig` held the reference Engram hash (numpy-seeded multipliers, prime buckets, rolling
     XOR) and the SSD row reader (`Table`, `RowCache`, `Prefetch`). Hy4 reuses `Table` and `Prefetch` with the same hash
-    and read pattern, keeping no `RowCache` (and synthesizes zeroed rows via `Table.dequantDry` for dry probes).
+    and read pattern, using `RowCache` for disk-backed weights and `Table.dequantDry` for dry probes.
   - An arch folder cannot import another's, and a copy would fork the hash.
   - The general seam: `src/engram.zig`, named by capability, with an `engram.Geometry` that carries the layer each
     module sits at and the id its multipliers are drawn with (Hy4 hashes with the 1-based id, DeepSeek with the

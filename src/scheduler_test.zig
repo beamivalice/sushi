@@ -6214,7 +6214,7 @@ test "ensureLoaded Stage-1 gate stamps --memory-budget-gb before billing Engram 
     }
 
     // 2. Reverse under-billing: model-settings `memory_budget_gb=32` overridden by CLI `--memory-budget-gb 192`
-    //    on a fixture whose full 32-expert bank fits under 192 GiB must bill the 192 GiB RowCache (+3,208 MiB)
+    //    on a fixture whose full 32-expert bank fits under 192 GiB must bill the 1M-row cache (+802 MiB plus owners)
     //    in Stage-1 and refuse `max_resident_mem = need_without_cache` with `error.NotEnoughMemory`.
     {
         var tmp2 = testing.tmpDir(.{ .iterate = true });
@@ -6256,7 +6256,7 @@ test "ensureLoaded Stage-1 gate stamps --memory-budget-gb before billing Engram 
         const pack_with_cache = streaming_budget.packFromGeometry(&geom, &cfg_with_cache, 0);
         const need_with_cache = (try streaming_budget.solveMemoryBudgetForPack(&pack_with_cache, 192 * gib, false, 0, false)).fits.breakdown.total_need_bytes;
         try testing.expectEqual(need_without_cache + arch_admission.residentExtra(&cfg_with_cache), need_with_cache);
-        try testing.expect(need_with_cache > need_without_cache + 3000 * mib);
+        try testing.expectEqual(802 * mib + 4 * @sizeOf(@import("engram_store.zig").RowCache), need_with_cache - need_without_cache);
 
         var reg2 = try ModelRegistry.init(a, io, null, 2, need_without_cache, null);
         defer reg2.deinit();

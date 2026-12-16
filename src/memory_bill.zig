@@ -60,6 +60,7 @@ pub const Options = struct {
     pack: []const u8 = "",
     ctx_size: u32 = 0,
     memory_budget_tenths: u32 = 0,
+    table_cache: flag_value.TableCacheFlags = .{},
     ssd_budget_bytes: u64 = 0,
     kv_quant_flag: ?kv_quant.KVQuantConfig = null,
     mtp_head_kv_quant: bool = false,
@@ -206,6 +207,7 @@ pub fn parseArgs(args: []const []const u8) ParseResult {
     }
     opts.ctx_size = flags.ctx_size;
     opts.memory_budget_tenths = flags.memory_budget_tenths;
+    opts.table_cache = flags.table_cache;
     opts.ssd_budget_bytes = flags.ssd_budget_bytes;
     opts.kv_quant_flag = flags.kv_quant_flag;
     opts.mtp_head_kv_quant = flags.mtp_head_kv_quant;
@@ -1315,6 +1317,7 @@ pub fn compute(
     });
     const resolve_env = resolveEnvFor(opts, machine);
     applyBillOptions(&config, opts, machine, bill_env, resolve_env);
+    load_settings.applyTableCacheSettings(&config, opts.table_cache, model_settings.overrideFor(allocator, io, abs_dir));
 
     // Open checkpoint headers in a single pass (zero weight I/O).
     var catalog = try CheckpointCatalog.openWithOptions(allocator, io, abs_dir, .{

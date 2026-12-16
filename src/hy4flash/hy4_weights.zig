@@ -76,6 +76,7 @@ pub const EngramCtx = struct {
     engram_pool: *?*engram_mod.ReadPool,
     /// Optional per-table RowCache row cap override; null derives from physical RAM via `hy4_config.engramCacheRowsCap`.
     engram_cache_rows: ?u64 = null,
+    engram_source: @import("../engram_store.zig").Source = .default,
 };
 
 pub fn get(w: *const model_weights.Weights, comptime fmt: []const u8, args: anytype) !Arr {
@@ -298,6 +299,8 @@ pub fn initEngram(ctx: EngramCtx, w: *const model_weights.Weights, dir: ?[]const
     for (ctx.engram_store.*) |*store| store.disk = null;
     const cols = ctx.hash.*.?.cols();
     const n: usize = ctx.config.hc_mult;
+    const cap_rows = ctx.engram_cache_rows orelse hy4_config.engramCacheRowsCap(status_mod.getTotalMemBytes());
+    var cache_bytes: u64 = 0;
     for (ctx.engram_store.*, e.layers[0..e.n], 0..) |*store, layer, i| {
         store.module = i;
         for (0..cols) |j| store.norms[j] = try get(w, p ++ "lookup_per_head_norms.{d}.weight", .{ layer, j });
@@ -319,10 +322,10 @@ pub fn initEngram(ctx: EngramCtx, w: *const model_weights.Weights, dir: ?[]const
             store.disk = try engram_mod.Table.openBf16(ctx.gpa, from, table_name, e.rows[i], e.head_dim);
             if (ctx.engram_pool.* == null) ctx.engram_pool.* = engram_mod.ReadPool.create(ctx.gpa) catch null;
             store.disk.?.pool = ctx.engram_pool.*;
-            const cap_rows = ctx.engram_cache_rows orelse hy4_config.engramCacheRowsCap(status_mod.getTotalMemBytes());
             const cache_rows = @min(cap_rows, e.rows[i]);
             if (engram_mod.RowCache.bytesFor(cache_rows, store.disk.?.w_row, store.disk.?.sdim) > 0) {
                 store.disk.?.cache = engram_mod.RowCache.create(ctx.gpa, cache_rows, store.disk.?.w_row, store.disk.?.sdim) catch null;
+                if (store.disk.?.cache) |rc| cache_bytes += engram_mod.RowCache.bytesFor(rc.keys.len, rc.wl, rc.sl);
             }
         }
         store.tensors = .{
@@ -338,6 +341,10 @@ pub fn initEngram(ctx: EngramCtx, w: *const model_weights.Weights, dir: ?[]const
         };
         ctx.layers[layer].engram = store;
     }
+    var label: [96]u8 = undefined;
+    @import("../log.zig").info("[engram] {d} table(s): total={d:.2} GB RAM, row_cache={s}, config={s}, tune via --engram-cache-rows or WebUI Advanced\n", .{
+        e.n, @as(f64, @floatFromInt(cache_bytes)) / 1e9, @import("../engram_store.zig").cacheLabel(&label, cap_rows, cache_bytes), @tagName(ctx.engram_source),
+    });
 }
 
 pub fn freeEngram(

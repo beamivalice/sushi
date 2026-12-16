@@ -596,6 +596,7 @@ dialog.confirm .acts { display: flex; justify-content: flex-end; gap: var(--s2);
 .tri.locked button { cursor: default; }
 .set .ctl .seg:not(.ui-seg) { display: flex; gap: 0; }
 .set .ctl .seg:not(.ui-seg) button { flex: 1 1 auto; height: 26px; padding: 0 5px; font-size: var(--fs-xs); }
+.set .ctl .seg.engram { flex-wrap: wrap; max-width: 100%; }
 .set .ctl .seg.locked button { cursor: default; }
 .chk { display: flex; align-items: center; gap: var(--s2); }
 .set .ctl .chk input { width: 16px; height: 16px; accent-color: var(--accent-fill); }

@@ -7,6 +7,8 @@ const sushi_exl3 = @import("sushi_exl3");
 const expert_exl3 = sushi_exl3.format;
 const tokenizer_mod = @import("text/tokenizer.zig");
 const kv_quant_mod = @import("kv_quant.zig");
+const engram_store = @import("engram_store.zig");
+const flag_value = @import("flag_value.zig");
 const model_settings_mod = @import("model_settings.zig");
 const effort_mod = @import("effort.zig");
 const prefix_policy = @import("prefix_policy.zig");
@@ -30,6 +32,7 @@ pub var drop_expert: u16 = 0;
 
 /// `--ssd-prefetch`: the percent of the SSD's read rate the expert prefetch may spend; null = not given.
 pub var ssd_prefetch: ?u8 = null;
+pub var engram_flags: flag_value.TableCacheFlags = .{};
 
 pub const default_ssd_prefetch: u8 = 0;
 
@@ -141,6 +144,8 @@ pub const LoadOverrides = struct {
     prefix_cache_mem_tenths: ?u32 = null,
     /// model-settings.json `ssd_prefetch`; the flag wins (`ssdPrefetchPct`).
     ssd_prefetch: ?u8 = null,
+    engram_cache_rows: ?flag_value.EngramRows = null,
+    engram_resident_scales: ?bool = null,
     /// model-settings.json arch Cooler setting (`ds41_cooler`, `qwen_cooler`, ...); the flag wins (`coolerChoice`).
     cooler: ?bool = null,
     /// Per-model `loop` setting from `model-settings.json` (`null` = unset/default off, `true` = enable baked `<model-dir>/loop/`, `false` = force off).
@@ -396,6 +401,9 @@ pub const ModelConfig = struct {
     expert_cache_bytes: u64 = 0,
     /// `--drop-expert`: routed experts a layer that are never loaded or picked.
     drop_expert: u16 = 0,
+    engram_flags: flag_value.TableCacheFlags = .{},
+    engram_env: engram_store.EnvOverrides = .{},
+
     /// `--ssd-prefetch` as given; `overrides.ssd_prefetch` holds the model-settings.json override (`ssdPrefetchPct`).
     ssd_prefetch: ?u8 = null,
     /// Sushi Cooler side policy and lifecycle state; `overrides.cooler` holds the model-settings.json override.
@@ -542,6 +550,8 @@ pub const ModelConfig = struct {
     /// `<model_dir>/ngram_table.bin` for the PLE table (mmapped by the
     /// engine, never mlx-loaded). Set by `parseConfig`; lives as long as the
     /// config does.
+    ngram_sharded: bool = false,
+    ngram_row_bytes: u64 = 0,
     ngram_table_path: ?[]const u8 = null,
     /// config.json's `pack_revision`; null for a legacy pack (docs/pack-format.md#pack-revision).
     pack_revision: ?pack_revision_mod.Revision = null,
@@ -1134,6 +1144,13 @@ pub const ModelConfig = struct {
     /// ledger (`arch_config.expertKeepsScales`).
     pub fn expertKeepsScales(self: *const ModelConfig) bool {
         return arch_config.expertKeepsScales(self);
+    }
+
+    pub fn engramOptions(self: *const ModelConfig) engram_store.Options {
+        return engram_store.Options.resolve(self.engram_flags, .{
+            .cache_rows = if (self.overrides.engram_cache_rows) |r| r.value() else null,
+            .resident_scales = self.overrides.engram_resident_scales,
+        }, self.engram_env);
     }
 
     /// Percent of the SSD read rate the expert prefetch may use: the launch flag, else the model setting, else the default.

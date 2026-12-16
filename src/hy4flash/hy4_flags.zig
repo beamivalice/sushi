@@ -10,6 +10,17 @@ const depth_bounds = @import("../mtp_depth_bounds.zig");
 const arch_serve = @import("../arch/handle.zig");
 const log = @import("../log.zig");
 
+pub fn cacheGeometry(config: *const model.ModelConfig) flags.CacheGeometry {
+    const c = config.hy4flash orelse return .{};
+    const ram = @import("hy4_ledger.zig").engramCacheRamBytes(config);
+    return .{ .rows = c.engram.rows, .width = 2 * c.engram.head_dim, .max_rows = hy4_config.engram_cache_rows_max, .auto_rows = hy4_config.engramCacheRowsCapWithEnv(ram, .{}) };
+}
+
+pub fn engramKind(config: *const model.ModelConfig) flags.EngramKind {
+    const c = config.hy4flash orelse return .none;
+    return if (c.engram.n > 0) .rows else .none;
+}
+
 pub const think_rank = 1;
 pub const think_help = "Hy4 off|high|max;\n";
 
@@ -80,4 +91,26 @@ test "hy4 flags: mtpDepthCap honors dfly.draft and caps above the verify window"
     try std.testing.expectEqualStrings("hy_v4_flash's verify window", capped.label);
     try std.testing.expectEqualStrings("--mtp-max-depth 8 is above hy_v4_flash's verify window of 7 drafts; use 7 or lower", flags.archFlagRefusal(&cfg, .{ .mtp_max_depth = 8 }).?);
     try std.testing.expect(flags.archFlagRefusal(&cfg, .{ .mtp_max_depth = 7 }) == null);
+}
+
+test "hy4 engram geometry matches the explicit cache bill and Off" {
+    var cfg: model.ModelConfig = .{ .model_type = "hy_v4_flash", .hy4flash = .{ .engram = .{
+        .n = 4,
+        .head_dim = 96,
+        .rows = @splat(10_000_000),
+    } } };
+    const status = @import("../status.zig");
+    const saved = status.total_mem_override;
+    defer status.total_mem_override = saved;
+    status.total_mem_override = 512 << 30;
+    const fit = flags.settingsFit(&cfg);
+    try std.testing.expectEqual(@as(u64, 1 << 20), fit.engram_geometry.auto_rows);
+    try std.testing.expectEqual(@as(u64, 8 << 20), fit.engram_geometry.max_rows);
+    try std.testing.expect(fit.has_engram and !fit.has_engram_scales);
+    cfg.overrides.engram_cache_rows = .@"2M";
+    const ledger = @import("hy4_ledger.zig");
+    try std.testing.expectEqual((@as(u64, 1604 << 20)) + 4 * @sizeOf(@import("../engram_store.zig").RowCache), ledger.engramCacheBytes(&cfg));
+    try std.testing.expectEqual(fit.engram_geometry.bytes(2 << 20, false), ledger.engramCacheBytes(&cfg));
+    cfg.engram_flags.rows = .off;
+    try std.testing.expectEqual(@as(u64, 0), ledger.engramCacheBytes(&cfg));
 }

@@ -857,9 +857,7 @@ pub const Opts = struct {
     /// Optional load-time tensor parallel slicing plan (zero MLX distributed).
     tp_plan: ?tp.SlicePlan = null,
     adaptive_tp: bool = false,
-    /// Optional effective Engram host-RAM headroom (honoring `--memory-budget-gb`), passed by `dsv41_serving`.
-    /// When null, `initEngram` falls back to `engram_store.defaultHeadroomBytes()`.
-    engram_headroom_bytes: ?u64 = null,
+    engram_policy: ?engram_store.HostPolicy = null,
 };
 
 pub const Want = enum { last, all };
@@ -1851,8 +1849,15 @@ pub const LoadCtx = struct {
     hash: *?engram.Hash,
     token_map: *[]u32,
     engram_pool: *?*engram.ReadPool,
-    engram_headroom_bytes: ?u64 = null,
+    engram_policy: ?engram_store.HostPolicy = null,
     dspark: *?DsparkW,
+
+    pub fn engramPolicy(self: *const LoadCtx) engram_store.HostPolicy {
+        return self.engram_policy orelse .{
+            .headroom = engram_store.defaultHeadroomBytes(),
+            .options = engram_store.Options.resolve(.{}, .{}, engram_store.envOverrides()),
+        };
+    }
 
     pub fn own(self: *LoadCtx, x: A) !A {
         errdefer _ = mlx.mlx_array_free(x);
@@ -2448,26 +2453,22 @@ pub fn tempCast(lc: *LoadCtx, w: *model_weights.Weights, name: []const u8, dt: m
 /// Background preloader for Engram RAM-resident e8m0 scale tables (`loadResidentScales`).
 /// Tables are opened on the calling thread so thread-local `CheckpointCatalog.currentFor` resolves
 /// shard offsets with zero JSON re-parsing; a single background thread then executes sequential
-/// 16 MiB `pread`s (saturating ~91% of NVMe peak) overlapped with `dsv41_model.initWith`'s layer,
+/// histogram and packing passes overlapped with `dsv41_model.initWith`'s layer,
 /// expert-bank, and DSpark construction.
 pub const EngramPreload = struct {
     gpa: std.mem.Allocator,
     plan: engram_core.HostPlan,
     strict_scales: bool,
     tables: []?engram.Table,
-    oom: []bool,
+    fallback: []bool,
     open_err: ?anyerror = null,
     scale_err: ?anyerror = null,
     thread: ?std.Thread = null,
     stop: std.atomic.Value(bool) = .init(false),
 
-    pub fn start(gpa: std.mem.Allocator, e: engram_core.Geometry, dir_path: []const u8, headroom_bytes: ?u64) !*EngramPreload {
-        const env = engram_core.envOverrides();
-        const plan = if (headroom_bytes) |headroom|
-            engram_core.hostPlanForLoadWith(e, headroom, status.getAvailableMemBytes(), env)
-        else
-            engram_core.hostPlanForLoad(e, status.getAvailableMemBytes());
-        return startWithPlan(gpa, e, dir_path, plan, env.resident_scales == true);
+    pub fn start(gpa: std.mem.Allocator, e: engram_core.Geometry, dir_path: []const u8, policy: engram_store.HostPolicy) !*EngramPreload {
+        const plan = policy.forLoad(e, status.getAvailableMemBytes());
+        return startWithPlan(gpa, e, dir_path, plan, policy.options.pins.resident_scales == true);
     }
 
     pub fn startWithPlan(gpa: std.mem.Allocator, e: engram_core.Geometry, dir_path: []const u8, plan: engram_core.HostPlan, strict_scales: bool) !*EngramPreload {
@@ -2476,16 +2477,16 @@ pub const EngramPreload = struct {
         const tables = try gpa.alloc(?engram.Table, e.n);
         errdefer gpa.free(tables);
         @memset(tables, null);
-        const oom = try gpa.alloc(bool, e.n);
-        errdefer gpa.free(oom);
-        @memset(oom, false);
+        const fallback = try gpa.alloc(bool, e.n);
+        errdefer gpa.free(fallback);
+        @memset(fallback, false);
 
         p.* = .{
             .gpa = gpa,
             .plan = plan,
             .strict_scales = strict_scales,
             .tables = tables,
-            .oom = oom,
+            .fallback = fallback,
         };
 
         for (0..e.n) |i| {
@@ -2518,13 +2519,13 @@ pub const EngramPreload = struct {
                             p.scale_err = err;
                             return;
                         }
-                        p.oom[i] = true;
                     },
                     else => {
                         p.scale_err = err;
                         return;
                     },
                 };
+                p.fallback[i] = !table.hasResidentScales();
             }
         }
     }
@@ -2551,7 +2552,7 @@ pub const EngramPreload = struct {
                 slot.* = null;
             }
         }
-        p.gpa.free(p.oom);
+        p.gpa.free(p.fallback);
         p.gpa.free(p.tables);
         p.gpa.destroy(p);
     }
@@ -2580,13 +2581,8 @@ pub fn initEngramWithPreload(lc: *LoadCtx, w: *model_weights.Weights, dir_path: 
         for (temps.items) |t| _ = mlx.mlx_array_free(t);
         temps.deinit(lc.gpa);
     }
-    const env = engram_core.envOverrides();
-    const plan = if (preload_opt) |ep|
-        ep.plan
-    else if (lc.engram_headroom_bytes) |headroom|
-        engram_core.hostPlanForLoadWith(e, headroom, status.getAvailableMemBytes(), env)
-    else
-        engram_core.hostPlanForLoad(e, status.getAvailableMemBytes());
+    const policy = lc.engramPolicy();
+    const plan = if (preload_opt) |ep| ep.plan else policy.forLoad(e, status.getAvailableMemBytes());
     if (preload_opt) |ep| {
         if (ep.open_err) |err| return err;
         if (ep.scale_err) |err| return err;
@@ -2621,15 +2617,10 @@ pub fn initEngramWithPreload(lc: *LoadCtx, w: *model_weights.Weights, dir_path: 
             }
             table.close();
         }
-        const preloaded_oom = if (preload_opt) |ep| ep.oom[i] else false;
-        if (preloaded_oom) {
-            log.warn("[engram] layer {d}: OOM loading resident e8m0 scales; keeping disk-backed scales\n", .{l});
-        } else if (plan.resident_scales and !table.hasResidentScales()) {
+        const fallback = if (preload_opt) |ep| ep.fallback[i] else false;
+        if (!fallback and plan.resident_scales and !table.hasResidentScales()) {
             table.loadResidentScales(lc.gpa) catch |err| switch (err) {
-                error.OutOfMemory => {
-                    if (env.resident_scales == true) return err;
-                    log.warn("[engram] layer {d}: OOM loading resident e8m0 scales; keeping disk-backed scales\n", .{l});
-                },
+                error.OutOfMemory => if (policy.options.pins.resident_scales == true) return err,
                 else => return err,
             };
         }
@@ -2637,9 +2628,15 @@ pub fn initEngramWithPreload(lc: *LoadCtx, w: *model_weights.Weights, dir_path: 
             scales_resident_bytes +|= table.residentScaleBytes();
             tables_with_resident_scales += 1;
         }
-        // Omit RowCache.s allocation when e8m0 scales are RAM-resident (saves 64-256 MiB RAM + skips per-hit scale memcpy).
+        // Omit RowCache.s allocation when e8m0 scales are RAM-resident to avoid duplicating scales.
         const cache_sdim: u32 = if (table.hasResidentScales()) 0 else e.head_dim / 32;
-        const rows = @min(plan.cache_rows_per_table, e.rows[i]);
+        var rows = @min(plan.cache_rows_per_table, e.rows[i]);
+        if (plan.resident_scales and !table.hasResidentScales()) {
+            log.warn("[engram] layer {d}: resident scale budget unavailable, keeping disk-backed scales\n", .{l});
+            // Inline scales on a small table can cost more than the entire released sidecar.
+            const budget = engram.RowCache.bytesFor(rows, e.head_dim, 0) +| engram_store.ScaleBuf.maxBilledBytes(e.rows[i], cache_sdim);
+            if (engram.RowCache.bytesFor(rows, e.head_dim, cache_sdim) > budget) rows = 0;
+        }
         const rc_bytes = engram.RowCache.bytesFor(rows, e.head_dim, cache_sdim);
         table.row_cache_gpa = lc.gpa;
         table.row_cache_cap_rows = rows;
@@ -2657,7 +2654,7 @@ pub fn initEngramWithPreload(lc: *LoadCtx, w: *model_weights.Weights, dir_path: 
     // (32 GiB), keeping 256 GB full-resident DS4.1 safely on F_NOCACHE=1 + RowCache.
     var total_engram_bytes: u64 = 0;
     for (engrams[0..opened]) |*eg| total_engram_bytes +|= eg.table.tableBytes();
-    const avail_for_engram = @min(status.getAvailableMemBytes(), lc.engram_headroom_bytes orelse status.getTotalMemBytes());
+    const avail_for_engram = @min(status.getAvailableMemBytes(), if (lc.engram_policy != null) policy.headroom else status.getTotalMemBytes());
     const use_page_cache = total_engram_bytes > 0 and engram_store.pageCacheEligible(avail_for_engram, total_engram_bytes);
     var mapped_tables: usize = 0;
     for (engrams[0..opened]) |*eg| {
@@ -2680,14 +2677,20 @@ pub fn initEngramWithPreload(lc: *LoadCtx, w: *model_weights.Weights, dir_path: 
             }
         }
     }
-    log.info("[engram] {d} table(s): row_cache={d} rows/table ({d:.0} MB, scan-resist=2hit), e8m0 scales={s} ({d:.2} GB, io={s}, threads={d})\n", .{
+    const rows = if (mapped_tables == e.n) 0 else plan.cache_rows_per_table;
+    var label: [96]u8 = undefined;
+    const opts = policy.options;
+    var source_buf: [48]u8 = undefined;
+    const config_source = if (opts.rows_source == opts.scales_source) @tagName(opts.rows_source) else std.fmt.bufPrint(&source_buf, "rows:{s},scales:{s}", .{ @tagName(opts.rows_source), @tagName(opts.scales_source) }) catch unreachable;
+    log.info("[engram] {d} table(s): total={d:.2} GB RAM (row_cache={s}, scan-resist=2hit; e8m0 scales={s}, {d:.2} GB; io={s}, threads={d}; config={s}, tune via --engram-cache-rows / --engram-resident-scales or WebUI Advanced)\n", .{
         e.n,
-        if (mapped_tables == e.n and e.n > 0) @as(u32, 0) else plan.cache_rows_per_table,
-        @as(f64, @floatFromInt(row_cache_bytes)) / 1e6,
-        if (tables_with_resident_scales == e.n and e.n > 0) "RAM-resident" else if (tables_with_resident_scales > 0) "partial-RAM" else "disk",
+        @as(f64, @floatFromInt(row_cache_bytes +| scales_resident_bytes)) / 1e9,
+        engram_store.cacheLabel(&label, rows, row_cache_bytes),
+        if (tables_with_resident_scales == e.n and e.n > 0) "packed RAM" else if (tables_with_resident_scales > 0) "partial-RAM" else "disk",
         @as(f64, @floatFromInt(scales_resident_bytes)) / 1e9,
         if (mapped_tables == e.n and e.n > 0) "mmap+page_cache" else if (mapped_tables > 0) "partial-mmap" else "F_NOCACHE=1",
         engram_core.maxParThreads(),
+        config_source,
     });
     lc.token_map.* = token_map;
     lc.hash.* = hash;
