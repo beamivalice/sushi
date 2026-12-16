@@ -1373,8 +1373,65 @@ pub fn draftStart(sc: *Scope, m: *const Model, emb: A, rows: usize, active: ?@im
     return sc.keep(start.out(x));
 }
 
-fn gatherMarkovHead(sc: *Scope, m: *const Model, ds: *const w_mod.DsparkW) !A {
+pub var markov_head_gathers_for_test: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {};
+
+/// Whether a DSpark draft with `with_heads` needs the full `[vocab, rank]` `markov_head` on static TP
+/// (vocab-sharded, sharded `markov_head`, no `adaptive_modes.full_markov_head`, and `!use_packed`).
+pub fn needsFullMarkovHead(m: *const Model, with_heads: bool) bool {
+    if (m.adaptive_modes) |am| if (am.full_markov_head.ctx != null) return false;
+    if (!m.vocabSharded()) return false;
+    const ds = m.dspark orelse return false;
+    if (ds.markov_head.ctx == null) return false;
+    if (dim(ds.markov_head, 0) != m.localVocab()) return false;
+    const fused = m.fused and mlx.streamIsGpu(m.s);
+    const use_packed = !with_heads and fused;
+    return !use_packed;
+}
+
+/// Materializes and caches the full `[vocab, rank]` Markov head once on static TP (`adaptive_modes == null`),
+/// preserving `ds.markov_embed`'s dtype (BF16) via `mla.allGatherVocabNative`. Safe only outside Cooler
+/// planned/arena execution (`!plan_api.planned()`); subsequent calls return immediately with zero collectives.
+pub fn ensureFullMarkovHead(m: *Model) !void {
+    if (m.adaptive_modes) |am| if (am.full_markov_head.ctx != null) return;
+    if (!m.vocabSharded()) return;
+    const ds = &(m.dspark orelse return);
+    if (ds.markov_head.ctx == null or dim(ds.markov_head, 0) != m.localVocab()) return;
+    const follower = tp.isFollower();
+    if (m.full_markov_head_cached and m.full_markov_head_src == ds.markov_head.ctx and (follower or m.full_markov_head != null)) return;
+    if (plan_api.planned()) return;
+
+    const wide = if (m.onEngine()) mlx.engine.widePhase() else null;
+    defer if (wide) |w| w.end();
+    const cap = if (m.onEngine()) mlx.engine.uncapped() else null;
+    defer if (cap) |was| mlx.engine.capped(was);
+
+    var sc = m.scope();
+    defer sc.deinit();
+    if (comptime @import("builtin").is_test) markov_head_gathers_for_test += 1;
+    const mh_t = try sc.transpose(ds.markov_head, &.{ 1, 0 });
+    const mh_all = try mla.allGatherVocabNative(&sc, mh_t, m.head_plan.?);
+    var full = try sc.transpose(mh_all, &.{ 1, 0 });
+    if (ds.markov_embed.ctx != null) {
+        const target_dt = mlx.mlx_array_dtype(ds.markov_embed);
+        if (mlx.mlx_array_dtype(full) != target_dt) full = try sc.astype(full, target_dt);
+    }
+    full = try sc.contiguous(full);
+    try mlx.check(mlx.mlx_array_eval(full));
+
+    m.freeFullMarkovHead();
+    m.full_markov_head_src = ds.markov_head.ctx;
+    m.full_markov_head_cached = true;
+    if (!follower) m.full_markov_head = sc.out(full);
+}
+
+fn gatherMarkovHead(sc: *Scope, m: *Model, ds: *const w_mod.DsparkW) !A {
     if (m.adaptive_modes) |am| if (am.full_markov_head.ctx != null) return am.full_markov_head;
+    if (!plan_api.planned()) try ensureFullMarkovHead(m);
+    if (m.full_markov_head_cached and m.full_markov_head_src == ds.markov_head.ctx) {
+        if (tp.isFollower()) return m.full_markov_head orelse ds.markov_head;
+        if (m.full_markov_head) |cached| return cached;
+    }
+    if (comptime @import("builtin").is_test) markov_head_gathers_for_test += 1;
     const mh_t = try sc.transpose(ds.markov_head, &.{ 1, 0 });
     const mh_all = try mla.allGatherVocabNative(sc, mh_t, m.head_plan.?);
     const full = try sc.transpose(mh_all, &.{ 1, 0 });
@@ -1449,8 +1506,8 @@ fn draftPass(
     const markov_sharded = sharded and dim(ds.markov_head, 0) == m.localVocab();
     const fused = dsv41_model.fusedOn(&sc, m);
     const use_packed = sharded and markov_sharded and !with_heads and fused;
-    const logits = if (sharded and !use_packed) try mla.allGatherVocab(&sc, local_logits, m.head_plan.?) else local_logits;
     const mhead = if (markov_sharded and !use_packed) try gatherMarkovHead(&sc, m, ds) else ds.markov_head;
+    const logits = if (sharded and !use_packed) try mla.allGatherVocab(&sc, local_logits, m.head_plan.?) else local_logits;
     if (sharded and !use_packed and (m.skip_head or tp.isFollower())) {
         try evalAll(&.{ logits, mhead });
         return .{ .gpa = gpa, .ids = &.{}, .logits = &.{}, .conf = &.{} };
@@ -1719,8 +1776,8 @@ pub fn draftBatch(
     const markov_sharded = sharded and dim(ds.markov_head, 0) == m.localVocab();
     const fused = dsv41_model.fusedOn(&sc, m);
     const use_packed = sharded and markov_sharded and !with_heads and fused;
-    const logits = if (sharded and !use_packed) try mla.allGatherVocab(&sc, local_logits, m.head_plan.?) else local_logits;
     const mhead = if (markov_sharded and !use_packed) try gatherMarkovHead(&sc, m, ds) else ds.markov_head;
+    const logits = if (sharded and !use_packed) try mla.allGatherVocab(&sc, local_logits, m.head_plan.?) else local_logits;
     if (sharded and !use_packed and (m.skip_head or tp.isFollower())) {
         try evalAll(&.{ logits, mhead });
         for (out_drafts[0..n_reqs]) |*d| d.* = .{ .gpa = gpa, .ids = &.{}, .logits = &.{}, .conf = &.{} };

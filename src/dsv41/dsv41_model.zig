@@ -412,6 +412,12 @@ pub const Model = struct {
     want_logprobs: bool = false,
     suppress_slice: ?A = null,
     suppress_src: ?*anyopaque = null,
+    /// Cached full `[vocab, rank]` Markov head for static TP (`adaptive_modes == null`), gathered once
+    /// from sharded `ds.markov_head` via `allGatherVocabNative` (preserving BF16 dtype). Followers latch
+    /// `full_markov_head_cached` without retaining the full tensor so subsequent drafts stay in lockstep.
+    full_markov_head: ?A = null,
+    full_markov_head_src: ?*anyopaque = null,
+    full_markov_head_cached: bool = false,
     prefill_int8: bool = false,
     /// `--loop`: attached Cooler-native looped reasoning weights and schedule; null when off (stock path).
     loop: ?*Loop = null,
@@ -772,6 +778,7 @@ pub const Model = struct {
         if (self.suppress_slice) |a| _ = mlx.mlx_array_free(a);
         self.suppress_slice = null;
         self.suppress_src = null;
+        self.freeFullMarkovHead();
         if (self.ids_fixed) |a| _ = mlx.mlx_array_free(a);
         if (self.placeholder) |a| _ = mlx.mlx_array_free(a);
         self.freePassFixed();
@@ -817,6 +824,15 @@ pub const Model = struct {
         defer owned.end();
         try fixed_ring.ensureShapeSlice(&r.logits_fixed, &.{ self.logits_rows, @intCast(self.cfg.vocab) }, .float32, stateStream(self));
         try fixed_ring.ensureShapeSlice(&r.pick_fixed, &.{self.logits_rows}, .uint32, stateStream(self));
+    }
+
+    pub fn freeFullMarkovHead(self: *Model) void {
+        if (self.full_markov_head) |a| {
+            _ = mlx.mlx_array_free(a);
+            self.full_markov_head = null;
+        }
+        self.full_markov_head_src = null;
+        self.full_markov_head_cached = false;
     }
 
     pub fn prepareSuppressSlice(self: *Model, suppress_mask: A) !bool {
@@ -2650,6 +2666,7 @@ fn loadFoldedDspark(
     disownLin(&lc, old_main_proj);
 
     if (dmeta.has_markov) {
+        m.freeFullMarkovHead();
         const old_me = ds.markov_embed;
         const old_mh = ds.markov_head;
         ds.markov_embed = new_markov_embed.?;

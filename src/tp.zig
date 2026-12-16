@@ -1115,6 +1115,9 @@ fn passCollective(comptime op: RdmaOp, comptime allow_concat: bool, sc: anytype,
     return .{ .result = try sc.concat(parts[0..esz], 0), .active = true, .passthrough = true };
 }
 
+/// Test-only loopback: executes `allGather` locally by replicating `x` across `effSize()` ranks without RDMA.
+pub var loopback_all_gather_for_test: bool = false;
+
 fn execCollective(
     comptime op: RdmaOp,
     sc: anytype,
@@ -1123,6 +1126,17 @@ fn execCollective(
     comptime sum_off_passthrough: bool,
 ) !AsyncSum {
     if (isLost()) return error.TpLost;
+    if (comptime builtin.is_test) {
+        const ScT = switch (@typeInfo(@TypeOf(sc))) {
+            .pointer => |p| p.child,
+            else => @TypeOf(sc),
+        };
+        if (comptime @hasDecl(ScT, "concat")) {
+            if (loopback_all_gather_for_test and op == .all_gather and !core.dryOn() and effSize() > 1) {
+                return passCollective(op, true, sc, x, effSize());
+            }
+        }
+    }
     if (!configured() and !(core.dryOn() and planned_size > 1)) return passCollective(op, false, sc, x, 1);
     const esz = effSize();
     if (sum_off_passthrough and tp_sum_off and !core.dryOn()) return passCollective(op, sum_off_passthrough, sc, x, esz);
@@ -1615,6 +1629,92 @@ test "tp: M-89 peekRankSize, validateConfig, and ModelConfig.tpSlicePlan fail lo
         const h0_ced = rpc.Handshake.init(0, 2, d_ced_default);
         const h1_ced = rpc.Handshake.init(1, 2, d_ced_8k);
         try t.expectError(error.SushiTpConfigMismatch, h0_ced.verifyCluster(&(h0_ced.encode() ++ h1_ced.encode())));
+
+        // Regression witnesses for `TpConfigDigest.lean` (`gap1`..`gap9` & `hardenedDigest_implies_identical_collectiveBehavior`):
+        // every collective-shaping knob and model geometry field changes the startup handshake digest.
+        var base = model_mod.ModelConfig{ .model_type = "deepseek_v41", .num_hidden_layers = 40, .hidden_size = 5120 };
+        base.dsv41 = .{ .layers = 40, .n_mtp = 2 };
+        model_mod.ModelConfig.tp_digest_env_for_test = .{};
+        const d_base = base.tpConfigDigest();
+
+        // 1. SUSHI_DS41_TP_LOGITS_DTYPE (f32 vs bf16 vs f16; aliases match canonical names).
+        model_mod.ModelConfig.tp_digest_env_for_test = .{ .logits_dtype = "bf16" };
+        const d_bf16 = base.tpConfigDigest();
+        model_mod.ModelConfig.tp_digest_env_for_test = .{ .logits_dtype = "bfloat16" };
+        try t.expectEqualSlices(u8, &d_bf16, &base.tpConfigDigest());
+        model_mod.ModelConfig.tp_digest_env_for_test = .{ .logits_dtype = "f16" };
+        const d_f16 = base.tpConfigDigest();
+        model_mod.ModelConfig.tp_digest_env_for_test = .{ .logits_dtype = "float16" };
+        try t.expectEqualSlices(u8, &d_f16, &base.tpConfigDigest());
+        try t.expect(!std.mem.eql(u8, &d_base, &d_bf16));
+        try t.expect(!std.mem.eql(u8, &d_base, &d_f16));
+        try t.expect(!std.mem.eql(u8, &d_bf16, &d_f16));
+
+        // 2. SUSHI_DSV41_COMPOSED (fused vs composed unfused).
+        model_mod.ModelConfig.tp_digest_env_for_test = .{ .composed = "1" };
+        const d_comp = base.tpConfigDigest();
+        try t.expect(!std.mem.eql(u8, &d_base, &d_comp));
+        model_mod.ModelConfig.tp_digest_env_for_test = .{ .composed = "0" };
+        try t.expectEqualSlices(u8, &d_base, &base.tpConfigDigest());
+
+        // 3. self.adaptive_tp.
+        model_mod.ModelConfig.tp_digest_env_for_test = .{};
+        var cfg_adapt = base;
+        cfg_adapt.adaptive_tp = true;
+        const d_adapt = cfg_adapt.tpConfigDigest();
+        try t.expect(!std.mem.eql(u8, &d_base, &d_adapt));
+
+        // 4. SUSHI_TP_SUM=off (case-insensitive).
+        model_mod.ModelConfig.tp_digest_env_for_test = .{ .tp_sum = "off" };
+        const d_sum_off = base.tpConfigDigest();
+        try t.expect(!std.mem.eql(u8, &d_base, &d_sum_off));
+        model_mod.ModelConfig.tp_digest_env_for_test = .{ .tp_sum = "OFF" };
+        try t.expectEqualSlices(u8, &d_sum_off, &base.tpConfigDigest());
+
+        // 5. d.cedSplit() must NOT be masked when SUSHI_DSV41_CED_CP_STRIDE=0.
+        var noced_cfg = ced_cfg;
+        noced_cfg.dsv41.?.kv_sources = 0;
+        try t.expect(ced_cfg.dsv41.?.cedSplit() != null);
+        try t.expect(noced_cfg.dsv41.?.cedSplit() == null);
+        model_mod.ModelConfig.tp_digest_env_for_test = .{ .ced = "0" };
+        try t.expect(!std.mem.eql(u8, &ced_cfg.tpConfigDigest(), &noced_cfg.tpConfigDigest()));
+
+        // 6. d.n_mtp.
+        model_mod.ModelConfig.tp_digest_env_for_test = .{};
+        var cfg_mtp = base;
+        cfg_mtp.dsv41.?.n_mtp = 3;
+        try t.expect(!std.mem.eql(u8, &d_base, &cfg_mtp.tpConfigDigest()));
+
+        // 7. d.engram.n.
+        var cfg_eng = base;
+        cfg_eng.dsv41.?.engram.n = 2;
+        try t.expect(!std.mem.eql(u8, &d_base, &cfg_eng.tpConfigDigest()));
+
+        // 8. Full 2-bit PREFILL/VERIFY_PROFILE separation (no 1-bit collapse).
+        model_mod.ModelConfig.tp_digest_env_for_test = .{ .prof = "1", .vprof = "0" };
+        const d_p10 = base.tpConfigDigest();
+        model_mod.ModelConfig.tp_digest_env_for_test = .{ .prof = "0", .vprof = "1" };
+        const d_p01 = base.tpConfigDigest();
+        model_mod.ModelConfig.tp_digest_env_for_test = .{ .prof = "1", .vprof = "1" };
+        const d_p11 = base.tpConfigDigest();
+        try t.expect(!std.mem.eql(u8, &d_base, &d_p10));
+        try t.expect(!std.mem.eql(u8, &d_base, &d_p01));
+        try t.expect(!std.mem.eql(u8, &d_p10, &d_p01));
+        try t.expect(!std.mem.eql(u8, &d_p10, &d_p11));
+        try t.expect(!std.mem.eql(u8, &d_p01, &d_p11));
+
+        // 9. JACCL_ORDERED_RS and JACCL_RING.
+        model_mod.ModelConfig.tp_digest_env_for_test = .{ .ordered_rs = "0" };
+        try t.expect(!std.mem.eql(u8, &d_base, &base.tpConfigDigest()));
+        model_mod.ModelConfig.tp_digest_env_for_test = .{ .force_ring = "1" };
+        try t.expect(!std.mem.eql(u8, &d_base, &base.tpConfigDigest()));
+
+        // Cluster handshake rejects asymmetric ranks on the newly hashed fields.
+        const h0_b = rpc.Handshake.init(0, 2, d_base);
+        for ([_][16]u8{ d_bf16, d_comp, d_adapt, d_sum_off, d_p01 }) |bad| {
+            const h1_b = rpc.Handshake.init(1, 2, bad);
+            try t.expectError(error.SushiTpConfigMismatch, h0_b.verifyCluster(&(h0_b.encode() ++ h1_b.encode())));
+        }
     }
 }
 

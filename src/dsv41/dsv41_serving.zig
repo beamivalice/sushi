@@ -885,8 +885,10 @@ const ProjectionBudget = struct {
 /// - On a leader / single rank, if suppression was requested (`ctx.allow_suppress` and `self.suppress_mask != null`)
 ///   yet `prepareSuppressSlice` fails, falls back to `greedy_head = false` before broadcasting flags so all ranks
 ///   stay on `allGatherVocab` instead of silently bypassing suppression.
-/// - On a TP follower, if the leader requested masked greedy head (`argmax_only` + `allow_suppress`) and the
-///   follower cannot prepare its local suppress slice, fails loudly with `Dsv41InvalidTpPayload`.
+/// - On a TP follower, if the leader requested greedy head (`argmax_only`) and the follower cannot honor it
+///   (`!greedy_head`, e.g. `skip_head`/`tap`/`trace`/`want_logprobs`/unsharded) or cannot prepare its local
+///   suppress slice when `allow_suppress` is set, fails loudly with `Dsv41InvalidTpPayload` instead of
+///   silently falling through to `allGatherVocab` and deadlocking on mismatched collectives.
 pub fn resolveGreedyHead(self: *Trunk, m: *dsv41_model.Model, ctx: *const ForwardCtx) !struct { greedy_head: bool, use_suppress: bool } {
     var greedy_head = ctx.argmax_only and !ctx.want_logprobs and m.vocabSharded() and m.tap == null and m.trace == null and !m.skip_head;
     const use_suppress = if (greedy_head and ctx.allow_suppress) blk_sup: {
@@ -894,7 +896,7 @@ pub fn resolveGreedyHead(self: *Trunk, m: *dsv41_model.Model, ctx: *const Forwar
         break :blk_sup false;
     } else false;
     if ((tp.on() and !tp.isLead()) or (tp.isFollower() and m.vocabSharded())) {
-        if (ctx.argmax_only and ctx.allow_suppress and !use_suppress) return error.Dsv41InvalidTpPayload;
+        if (ctx.argmax_only and (!greedy_head or (ctx.allow_suppress and !use_suppress))) return error.Dsv41InvalidTpPayload;
     } else if (greedy_head and ctx.allow_suppress and self.suppress_mask != null and !use_suppress) {
         greedy_head = false;
     }
@@ -1300,6 +1302,7 @@ pub fn dsv41DraftBatch(self: *Trunk, reqs: []const *dsv41_model.Request, t1s: []
     defer if (m.onEngine()) dsv41_model.ownEnd(m, self.s);
     mlx.engine.phase(2);
     defer mlx.engine.phase(0);
+    if (dsv41_forward.needsFullMarkovHead(m, false)) try dsv41_forward.ensureFullMarkovHead(m);
     if (planned) return @import("dsv41_plan.zig").runDraftBatch(m, reqs, t1s, widths, out_drafts);
     try dsv41_forward.draftBatch(m, reqs, t1s, widths, .conf, out_drafts);
 }
@@ -1488,6 +1491,7 @@ fn dsv41DraftMeasuredHeads(
     defer if (m.onEngine()) dsv41_model.ownEnd(m, self.s);
     mlx.engine.phase(2);
     defer mlx.engine.phase(0);
+    if (dsv41_forward.needsFullMarkovHead(m, heads_wanted == .full)) try dsv41_forward.ensureFullMarkovHead(m);
     if (m.plans != null) return @import("dsv41_plan.zig").runDraft(m, t1, heads_wanted, limit, meter);
     return dsv41_forward.draftMeasured(m, t1, heads_wanted, limit, meter);
 }
@@ -1524,6 +1528,7 @@ pub fn dsv41DraftMeasuredSampled(
     defer if (m.onEngine()) dsv41_model.ownEnd(m, self.s);
     mlx.engine.phase(2);
     defer mlx.engine.phase(0);
+    if (dsv41_forward.needsFullMarkovHead(m, true)) try dsv41_forward.ensureFullMarkovHead(m);
     const dsamp: dsv41_forward.DraftSample = .{ .sampling = sampling, .draw_root = draw_root, .draw_base = draw_base };
     if (m.plans != null) return @import("dsv41_plan.zig").runDraftSampled(m, t1, limit, dsamp, meter);
     return dsv41_forward.draftMeasuredSampled(m, t1, limit, dsamp, meter);
@@ -3751,4 +3756,281 @@ test "dsv41 boot refuses more seats than the offload slab pool admits" {
     const bytes = dsv41_bill.offloadRequiredPoolBytes(&cfg, 1, 4);
     try std.testing.expectEqual(@as(u8, 1), try offloadSlots(&cfg, bytes, 1));
     try std.testing.expectError(error.KvOffloadSlabTooSmall, offloadSlots(&cfg, bytes, 2));
+}
+
+// Regression witness for `CollectiveSymmetry.lean`: `ce_resolveGreedyHead_follower_silent_fallthrough`.
+test "dsv41 resolveGreedyHead: TP follower rejects argmax_only whenever !greedy_head" {
+    const t = std.testing;
+    const saved_rank = tp.rank;
+    const saved_size = tp.size;
+    defer {
+        tp.rank = saved_rank;
+        tp.size = saved_size;
+    }
+
+    const head_plan = try tp.SlicePlan.initWithVocab(1, 2, 2, 256, 256);
+    var m: dsv41_model.Model = .{
+        .gpa = t.allocator,
+        .s = undefined,
+        .cfg = .{ .vocab = 256 },
+        .on_engine = false,
+        .act = .bfloat16,
+        .qat_on = false,
+        .embed = .{ .w = .{ .ctx = null } },
+        .head = .{ .w = .{ .ctx = null } },
+        .norm = .{ .ctx = null },
+        .layers = &.{},
+        .rope_plain = .{ .freqs = .{ .ctx = null } },
+        .rope_yarn = .{ .freqs = .{ .ctx = null } },
+        .head_plan = head_plan,
+        .vocab_lo = 128,
+        .vocab_hi = 256,
+    };
+    var xfm = @import("../test_support.zig").testTrunk("");
+    var kv_cache = try trunk_mod.KVCache.init(t.allocator, 0);
+    defer kv_cache.deinit();
+    var moe_off: usize = 0;
+    var ctx: ForwardCtx = .{
+        .cache = &kv_cache,
+        .moe_seq_offset = &moe_off,
+        .ssm_entries = null,
+        .capture_hidden = null,
+        .vision_embeddings = null,
+        .argmax_only = true,
+        .allow_suppress = false,
+    };
+
+    tp.size = 2;
+    tp.rank = 1;
+
+    // Matching follower with no disqualifier honors argmax_only cleanly.
+    const ok = try resolveGreedyHead(&xfm, &m, &ctx);
+    try t.expect(ok.greedy_head);
+    try t.expect(!ok.use_suppress);
+
+    // Follower with skip_head=true must fail loudly instead of falling through to allGatherVocab.
+    m.skip_head = true;
+    try t.expectError(error.Dsv41InvalidTpPayload, resolveGreedyHead(&xfm, &m, &ctx));
+    m.skip_head = false;
+
+    // Follower with trace!=null or want_logprobs=true must also fail loudly when argmax_only=true.
+    var trace: dsv41_weights.Trace = .{ .gpa = t.allocator };
+    defer trace.deinit();
+    m.trace = &trace;
+    try t.expectError(error.Dsv41InvalidTpPayload, resolveGreedyHead(&xfm, &m, &ctx));
+    m.trace = null;
+
+    ctx.want_logprobs = true;
+    try t.expectError(error.Dsv41InvalidTpPayload, resolveGreedyHead(&xfm, &m, &ctx));
+}
+
+// Witness for `CollectiveSymmetry.lean`: `opt_cache_full_markov_head_preserves_symmetry_and_saves_collective`.
+test "dsv41 static TP caches full_markov_head once in bf16 with bit-identical drafts and zero leaks" {
+    const t = std.testing;
+    const core = @import("../tensor/core.zig");
+    const plan = @import("../tensor/plan/plan_api.zig");
+    try mlx.requireGpu();
+
+    const was_eng = mlx.engine.enabled;
+    defer @import("../test_support.zig").restoreEngine(was_eng);
+    mlx.engine.enabled = true;
+
+    const saved_rank = tp.rank;
+    const saved_size = tp.size;
+    const saved_planned = tp.planned_size;
+    const saved_loopback = tp.loopback_all_gather_for_test;
+    defer {
+        tp.rank = saved_rank;
+        tp.size = saved_size;
+        tp.setPlannedSize(saved_planned);
+        tp.loopback_all_gather_for_test = saved_loopback;
+    }
+
+    const s = mlx.engine.stream();
+    const eng_scope = mlx.engine.enter(s);
+    defer eng_scope.end();
+    const vocab: usize = 256;
+    const local_vocab: usize = 128;
+    const dim_sz: usize = 4;
+    const rank_sz: usize = 4;
+    const head_plan = try tp.SlicePlan.initWithVocab(0, 2, 2, 256, @intCast(vocab));
+    const none: mlx.mlx_array = .{ .ctx = null };
+
+    var emb_vals: [vocab * dim_sz]f32 = undefined;
+    for (&emb_vals, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@mod(i, 17))) * 0.05 - 0.4;
+    const emb_f32 = try mlx.newData(&emb_vals, &[_]c_int{ @intCast(vocab), @intCast(dim_sz) }, .float32);
+    defer _ = mlx.mlx_array_free(emb_f32);
+    var emb_w = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_astype(&emb_w, emb_f32, .bfloat16, s));
+    defer _ = mlx.mlx_array_free(emb_w);
+
+    var head_vals: [local_vocab * dim_sz]f32 = undefined;
+    for (&head_vals, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@mod(i, 13))) * 0.06 - 0.3;
+    const head_w = try mlx.newData(&head_vals, &[_]c_int{ @intCast(local_vocab), @intCast(dim_sz) }, .float32);
+    defer _ = mlx.mlx_array_free(head_w);
+
+    const norm_vals: [dim_sz]f32 = @splat(1);
+    const norm_f32 = try mlx.newData(&norm_vals, &[_]c_int{@intCast(dim_sz)}, .float32);
+    defer _ = mlx.mlx_array_free(norm_f32);
+    var norm_w = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_astype(&norm_w, norm_f32, .bfloat16, s));
+    defer _ = mlx.mlx_array_free(norm_w);
+
+    var mhead_vals: [local_vocab * rank_sz]f32 = undefined;
+    for (&mhead_vals, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@mod(i, 19))) * 0.04 - 0.35;
+    const mhead_f32 = try mlx.newData(&mhead_vals, &[_]c_int{ @intCast(local_vocab), @intCast(rank_sz) }, .float32);
+    defer _ = mlx.mlx_array_free(mhead_f32);
+    var mhead_w = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_astype(&mhead_w, mhead_f32, .bfloat16, s));
+    defer _ = mlx.mlx_array_free(mhead_w);
+
+    var membed_vals: [vocab * rank_sz]f32 = undefined;
+    for (&membed_vals, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@mod(i, 11))) * 0.05 - 0.25;
+    const membed_f32 = try mlx.newData(&membed_vals, &[_]c_int{ @intCast(vocab), @intCast(rank_sz) }, .float32);
+    defer _ = mlx.mlx_array_free(membed_f32);
+    var membed_w = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_astype(&membed_w, membed_f32, .bfloat16, s));
+    defer _ = mlx.mlx_array_free(membed_w);
+
+    const conf_vals: [dim_sz + rank_sz]f32 = @splat(0.1);
+    const conf_w = try mlx.newData(&conf_vals, &[_]c_int{ 1, @intCast(dim_sz + rank_sz) }, .float32);
+    defer _ = mlx.mlx_array_free(conf_w);
+    try mlx.check(mlx.mlx_array_eval(emb_w));
+    try mlx.check(mlx.mlx_array_eval(norm_w));
+    try mlx.check(mlx.mlx_array_eval(mhead_w));
+    try mlx.check(mlx.mlx_array_eval(membed_w));
+
+    const m = try t.allocator.create(dsv41_model.Model);
+    m.* = .{
+        .gpa = t.allocator,
+        .s = s,
+        .cfg = .{
+            .layers = 0,
+            .window = 4,
+            .n_mtp = 0,
+            .dim = @intCast(dim_sz),
+            .hc_mult = 2,
+            .vocab = @intCast(vocab),
+            .eps = 1e-6,
+            .dspark = .{ .block = 4, .noise_id = 1, .rank = @intCast(rank_sz) },
+        },
+        .on_engine = true,
+        .fused = true,
+        .serves_rows = true,
+        .skip_head = false,
+        .head_plan = head_plan,
+        .vocab_lo = 0,
+        .vocab_hi = local_vocab,
+        .act = .bfloat16,
+        .qat_on = false,
+        .embed = .{ .w = emb_w },
+        .head = .{ .w = head_w },
+        .norm = none,
+        .layers = &.{},
+        .rope_plain = .{ .freqs = none },
+        .rope_yarn = .{ .freqs = none },
+        .dspark = .{
+            .main_proj = .{ .w = none },
+            .main_norm = none,
+            .norm = norm_w,
+            .markov_embed = membed_w,
+            .markov_head = mhead_w,
+            .conf = conf_w,
+            .banks = &.{},
+        },
+    };
+    defer m.deinit();
+
+    var req0: dsv41_model.Request = .{ .model = m };
+    defer req0.deinit();
+    req0.state = .{ .gpa = t.allocator, .n = 2, .layers = try t.allocator.alloc(dsv41_store.LState, 0) };
+    var req1: dsv41_model.Request = .{ .model = m };
+    defer req1.deinit();
+    req1.state = .{ .gpa = t.allocator, .n = 3, .layers = try t.allocator.alloc(dsv41_store.LState, 0) };
+
+    tp.size = 2;
+    tp.rank = 0;
+    tp.setPlannedSize(2);
+    tp.loopback_all_gather_for_test = true;
+    dsv41_forward.markov_head_gathers_for_test = 0;
+
+    // 1. Leader first draft gathers and caches full_markov_head once in bf16; 2nd draft + draftBatch reuse cache.
+    var d1: dsv41_forward.Draft = undefined;
+    var d2: dsv41_forward.Draft = undefined;
+    {
+        const scope = try dsv41_model.enterForward(m, &req0);
+        defer scope.endForward();
+        d1 = try dsv41_forward.draftMeasured(m, 0, .full, 2, null);
+        try t.expectEqual(@as(usize, 1), dsv41_forward.markov_head_gathers_for_test);
+        try t.expect(m.full_markov_head_cached);
+        const cached = m.full_markov_head orelse return error.TestUnexpectedResult;
+        try t.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(cached));
+        try t.expectEqual(@as(c_int, @intCast(vocab)), mlx.getShape(cached)[0]);
+        try t.expectEqual(@as(c_int, @intCast(rank_sz)), mlx.getShape(cached)[1]);
+        // Verify cached BF16 values match concatenated shards bit-for-bit.
+        var cached_f32 = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_astype(&cached_f32, cached, .float32, s));
+        defer _ = mlx.mlx_array_free(cached_f32);
+        try mlx.check(mlx.mlx_array_eval(cached_f32));
+        var shard_f32 = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_astype(&shard_f32, mhead_w, .float32, s));
+        defer _ = mlx.mlx_array_free(shard_f32);
+        try mlx.check(mlx.mlx_array_eval(shard_f32));
+        const got_mh = (mlx.mlx_array_data_float32(cached_f32) orelse return error.TestUnexpectedResult)[0 .. vocab * rank_sz];
+        const want_half = (mlx.mlx_array_data_float32(shard_f32) orelse return error.TestUnexpectedResult)[0 .. local_vocab * rank_sz];
+        try t.expectEqualSlices(f32, want_half, got_mh[0 .. local_vocab * rank_sz]);
+        try t.expectEqualSlices(f32, want_half, got_mh[local_vocab * rank_sz .. vocab * rank_sz]);
+
+        d2 = try dsv41_forward.draftMeasured(m, 0, .full, 2, null);
+        try t.expectEqual(@as(usize, 1), dsv41_forward.markov_head_gathers_for_test);
+    }
+    defer d1.deinit();
+    defer d2.deinit();
+    try t.expectEqualSlices(u32, d1.ids, d2.ids);
+    try t.expectEqualSlices(f32, d1.logits, d2.logits);
+    try t.expectEqualSlices(f32, d1.conf, d2.conf);
+
+    var drafts: [2]dsv41_forward.Draft = undefined;
+    try dsv41_forward.draftBatch(m, &.{ &req0, &req1 }, &.{ 0, 2 }, &.{ 2, 2 }, .full, &drafts);
+    for (&drafts) |*d| d.deinit();
+    try t.expectEqual(@as(usize, 1), dsv41_forward.markov_head_gathers_for_test);
+
+    // 2. Follower gathers once, latches full_markov_head_cached without retaining tensor, and skips subsequent gathers.
+    m.freeFullMarkovHead();
+    try t.expect(m.full_markov_head == null and !m.full_markov_head_cached);
+    tp.rank = 1;
+    {
+        const scope = try dsv41_model.enterForward(m, &req0);
+        defer scope.endForward();
+        var f1 = try dsv41_forward.draftMeasured(m, 0, .full, 2, null);
+        defer f1.deinit();
+        try t.expectEqual(@as(usize, 2), dsv41_forward.markov_head_gathers_for_test);
+        try t.expect(m.full_markov_head_cached);
+        try t.expect(m.full_markov_head == null);
+
+        var f2 = try dsv41_forward.draftMeasured(m, 0, .full, 2, null);
+        defer f2.deinit();
+        try t.expectEqual(@as(usize, 2), dsv41_forward.markov_head_gathers_for_test);
+    }
+
+    // 3. Dry-plan recording never captures a transient dry buffer into full_markov_head.
+    m.freeFullMarkovHead();
+    tp.rank = 0;
+    const prev_dry_makes = core.dry_makes;
+    core.dry_makes = true;
+    defer core.dry_makes = prev_dry_makes;
+    var driver: plan.Driver = .{ .gpa = t.allocator };
+    defer driver.deinit();
+    var rec = plan.Recorder.begin(t.allocator);
+    defer rec.deinit();
+    try core.beginRecording(.{ .dry = .{ .driver = &driver, .fill = .zeros } }, &rec);
+    defer core.endRecording() catch {};
+    {
+        const scope = try dsv41_model.enterForward(m, &req0);
+        defer scope.endForward();
+        var dd = try dsv41_forward.draftMeasured(m, 0, .full, 2, null);
+        defer dd.deinit();
+        try t.expect(!m.full_markov_head_cached);
+        try t.expect(m.full_markov_head == null);
+    }
 }
