@@ -434,8 +434,6 @@ Options:
   --log-level <lvl>   Log level: error, warn, info, debug (default: info)
   --log-file <path>   Persist the server log ("off" disables).
                       Default: ~/.sushi/logs/sushi-<port>.log
-  --parent-pid <pid>  Shut down when process <pid> exits (for a host
-                        that runs sushi as its engine).
   --rank <n>          Tensor-parallel rank (overrides MLX_RANK)
   --world-size <n>    Tensor-parallel world size (overrides MLX_WORLD_SIZE)
   --tp-coord <ip:p>   JACCL coordinator address (overrides MLX_JACCL_COORDINATOR)
@@ -443,6 +441,4 @@ Options:
   --no-update-check   Never ask GitHub for a newer release (a server
                         otherwise checks at most once a day)
   --version           Print version and exit
-  --guest-manifest    Print the JSON a host checks before running this
-                        build as its engine (guest.json), and exit
   --help, -h          Show this help

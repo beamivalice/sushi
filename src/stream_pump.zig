@@ -137,7 +137,8 @@ pub const ProgressTracker = struct {
 /// Submit a streaming slot from `job`, transferring `job.deferred_media` ownership safely into the
 /// scheduler (or freeing it on error), picking speculative mode, and arming thought continuation.
 pub fn submitSurfaceSlot(
-    stream: *Conn,
+    /// Null: no connection (the engine dylib's requests).
+    stream: ?*Conn,
     job: StreamJobParams,
     log_spec_label: ?[]const u8,
 ) !Submitted {
@@ -184,8 +185,8 @@ pub fn submitSurfaceSlot(
         .deferred_media = slot_ve,
         .vision_key = if (job.media_chain.len > 0) prefix_cache_mod.chainKey(job.media_chain) else 0,
         .media_chain = job.media_chain,
-        .session_tag = stream.session_tag,
-        .ablation = stream.ablation,
+        .session_tag = if (stream) |c| c.session_tag else @splat(0),
+        .ablation = if (stream) |c| c.ablation else null,
         .cache_key = job.cache_key,
         .kv_quant_config = job.kv_quant_override,
         .top_logprobs = job.top_logprobs,

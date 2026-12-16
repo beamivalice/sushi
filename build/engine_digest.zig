@@ -91,7 +91,6 @@ pub const excluded_top_files = [_][]const u8{
     "launch.zig",
     "loop_download.zig",
     "opencode_persist.zig",
-    "parent_watch.zig",
     "repl_input.zig",
     "repl_tools.zig",
     "sleep_inhibit.zig",

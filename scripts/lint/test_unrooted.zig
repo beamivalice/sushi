@@ -32,7 +32,6 @@ const roots = [_][]const u8{
     "tests_host_core.zig",
     "test_rest.zig",
     "exl3/root.zig",
-    "exl3/host_min.zig",
     "encoder/root.zig",
     "sushibar_main.zig",
     "device.zig",

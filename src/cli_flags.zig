@@ -33,7 +33,6 @@ const script_ban = @import("text/script_ban.zig");
 const kv_offload_types = @import("kv_offload/types.zig");
 const log = @import("log.zig");
 const sleep_inhibit_mod = @import("sleep_inhibit.zig");
-const parent_watch = @import("parent_watch.zig");
 
 pub const DEFAULT_MODEL_DIR = ""; // pass --model <path> to specify
 
@@ -79,7 +78,6 @@ pub const LaunchArgs = struct {
     port: u16 = 0,
     // `--log-file <path|off>`. null = default (`~/.sushi/logs/sushi-<port>.log`).
     log_file_arg: ?[]const u8 = null,
-    parent_pid: ?std.posix.pid_t = null,
     no_update_check: bool = false,
     hf_cache: bool = false,
     skip_mem_preflight: bool = false,
@@ -177,7 +175,6 @@ pub const ParseDiagnostic = struct {
 
 pub const ParseOutcome = union(enum) {
     print_version,
-    print_guest_manifest,
     print_help,
     ok: LaunchArgs,
     refused: ParseDiagnostic,
@@ -185,7 +182,6 @@ pub const ParseOutcome = union(enum) {
 
 pub const ParseResult = union(enum) {
     print_version,
-    print_guest_manifest,
     print_help,
     ok: LaunchArgs,
 };
@@ -197,7 +193,7 @@ pub const ValidationOutcome = union(enum) {
 };
 
 pub const ValidationContext = struct {
-    has_bench_run: bool,
+    in_process: bool,
     has_run_model_dir: bool,
     use_default_models_root: bool,
 };
@@ -211,7 +207,6 @@ pub fn parseLaunchArgs(
 ) ParseResult {
     return switch (tryParseLaunchArgs(allocator, io, args, arg_start)) {
         .print_version => .print_version,
-        .print_guest_manifest => .print_guest_manifest,
         .print_help => .print_help,
         .ok => |parsed| .{ .ok = parsed },
         .refused => |diag| {
@@ -242,7 +237,6 @@ pub fn tryParseLaunchArgs(
             }
             switch (flag) {
                 .version => return .print_version,
-                .guest_manifest => return .print_guest_manifest,
                 .help => return .print_help,
                 .model => {
                     i += 1;
@@ -437,13 +431,6 @@ pub fn tryParseLaunchArgs(
                 .log_file => {
                     i += 1;
                     out.log_file_arg = args[i];
-                },
-                .parent_pid => {
-                    i += 1;
-                    out.parent_pid = parent_watch.parseArg(args[i]) catch {
-                        return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--parent-pid: expected a process id above 1; got '{s}'", .{args[i]}) };
-                    };
-                    server_state.host_managed = true;
                 },
                 .no_update_check => out.no_update_check = true,
                 .hf_cache => out.hf_cache = true,
@@ -705,7 +692,7 @@ pub fn validateAndFinalize(
         },
         .refused => |diag| {
             log.err("{s}\n", .{diag.message()});
-            std.process.exit(1);
+            return error.RefusalLogged;
         },
     }
 }
@@ -734,7 +721,7 @@ pub fn tryValidateAndFinalize(
         return .{ .refused = ParseDiagnostic.fmt(.conflict, "--prefill-chunk-min {d} is above --prefill-chunk-max {d}", .{ lo, hi }) };
     };
 
-    if (ctx.has_bench_run and (parsed.host_flag != null or parsed.port_flag != null or parsed.prompt != null)) {
+    if (ctx.in_process and (parsed.host_flag != null or parsed.port_flag != null or parsed.prompt != null)) {
         return .{ .refused = ParseDiagnostic.fmt(.conflict, "sushi bench --model: --host, --port and --prompt do not apply, it starts no server", .{}) };
     }
     if (ctx.has_run_model_dir and parsed.model_dir.len != 0) {
@@ -750,13 +737,13 @@ pub fn tryValidateAndFinalize(
     if (parsed.prompt != null and (parsed.serve_explicit or (ctx.use_default_models_root and !ctx.has_run_model_dir) or parsed.host_flag != null or parsed.port_flag != null or parsed.run_opts.tools)) {
         return .{ .prompt_mode_conflict = ParseDiagnostic.fmt(.conflict, "--prompt/-p cannot be combined with serve, --serve, --host, --port, or --tool on; it uses a private local listener and exits after one reply.", .{}) };
     }
-    const bind = if (parsed.prompt != null or ctx.has_bench_run)
+    const bind = if (parsed.prompt != null or ctx.in_process)
         http.resolveBind(parsed.host_flag, 0, server_state.default_port)
     else
         http.resolveBind(parsed.host_flag, parsed.port_flag, model_settings_mod.defaultPort(allocator, io));
     parsed.host = bind.host;
     parsed.port = bind.port;
-    parsed.mcp_port = if (parsed.prompt != null or ctx.has_bench_run)
+    parsed.mcp_port = if (parsed.prompt != null or ctx.in_process)
         0
     else
         (parsed.mcp_port_flag orelse model_settings_mod.defaultMcpPort(allocator, io));
@@ -1511,7 +1498,7 @@ test "launch flags: in-process validation refuses cross-flag conflicts" {
         scheduler_mod.prefill_decode_share_explicit = saved_decode_exp;
     }
 
-    const base_ctx = ValidationContext{ .has_bench_run = false, .has_run_model_dir = false, .use_default_models_root = false };
+    const base_ctx = ValidationContext{ .in_process = false, .has_run_model_dir = false, .use_default_models_root = false };
 
     // --mtp / --no-mtp conflicts in both orders.
     for ([_][]const []const u8{
@@ -1526,6 +1513,8 @@ test "launch flags: in-process validation refuses cross-flag conflicts" {
             .refused => |d| try std.testing.expect(std.mem.indexOf(u8, d.message(), "--mtp and --no-mtp conflict; pass one") != null),
             else => return error.TestUnexpectedResult,
         }
+        // A host that runs the serve in its own process lives on past a refusal: it returns, never exits.
+        try std.testing.expectError(error.RefusalLogged, validateAndFinalize(a, io, &parsed, base_ctx));
     }
 
     // --prefill-chunk-min above --prefill-chunk-max.
@@ -1575,7 +1564,7 @@ test "launch flags: in-process validation refuses cross-flag conflicts" {
             .ok => |p| p,
             else => return error.TestUnexpectedResult,
         };
-        switch (tryValidateAndFinalize(a, io, &with_run, .{ .has_bench_run = false, .has_run_model_dir = true, .use_default_models_root = false })) {
+        switch (tryValidateAndFinalize(a, io, &with_run, .{ .in_process = false, .has_run_model_dir = true, .use_default_models_root = false })) {
             .prompt_mode_conflict => |d| try std.testing.expect(std.mem.indexOf(u8, d.message(), "cannot be combined") != null),
             else => return error.TestUnexpectedResult,
         }
@@ -1620,7 +1609,7 @@ test "launch flags: --admin-key sets g_admin_key and pairs with --api-key-strict
     try std.testing.expect(server_state.g_api_key_strict);
     try std.testing.expect(apiKeyStrictRefusal(server_state.g_api_key_strict, server_state.g_api_key orelse server_state.g_admin_key) == null);
     try validateAndFinalize(a, std.testing.io, &parsed, .{
-        .has_bench_run = false,
+        .in_process = false,
         .has_run_model_dir = false,
         .use_default_models_root = false,
     });
@@ -1641,7 +1630,7 @@ test "R3A-10: CLI --temp and --top-k bounds match request_fields" {
         else => return error.UnexpectedNonOk,
     };
     try validateAndFinalize(a, std.testing.io, &parsed, .{
-        .has_bench_run = false,
+        .in_process = false,
         .has_run_model_dir = false,
         .use_default_models_root = false,
     });
@@ -1704,7 +1693,7 @@ test "launch flags: --fast-model parses model ID and pins server.board.fast_mode
     };
     try std.testing.expectEqualStrings("small-4bpw", parsed.fast_model_flag.?);
     try validateAndFinalize(a, std.testing.io, &parsed, .{
-        .has_bench_run = false,
+        .in_process = false,
         .has_run_model_dir = false,
         .use_default_models_root = false,
     });
@@ -1742,7 +1731,7 @@ test "launch flags: --mcp-root sets server_state.mcp_root_locked/flag and pins l
         else => return error.UnexpectedNonOk,
     };
     try validateAndFinalize(a, std.testing.io, &parsed, .{
-        .has_bench_run = false,
+        .in_process = false,
         .has_run_model_dir = false,
         .use_default_models_root = false,
     });

@@ -1,13 +1,10 @@
 //! EXL3 trellis experts: routed MoE banks in turboderp's EXL3 format, decoded
-//! and multiplied by Metal kernels. A module, so another MLX host (mlx-serve)
-//! can serve EXL3 packs through the same code: it needs an `mlx_host` import
-//! whose root exposes `pub const mlx`, `log` and `io_util`,.
-//! The contract is docs/mlx-serve-integration.md.
+//! and multiplied by Metal kernels. A module, so each of Sushi's roots (`sushi`,
+//! `bento`, the engine dylib, `gen-metallib`) serves the same code through an
+//! `mlx_host` import whose root exposes `pub const mlx`, `log` and `io_util`.
 const std = @import("std");
 const mlx = @import("mlx_host").mlx;
 const host_side = @import("host_side.zig");
-/// The sushi version this copy of the module was cut at; the sushi tests check it against build.zig.zon.
-pub const version: []const u8 = "1.10.0-dev1";
 pub const device = @import("sushi_device");
 pub const policy = @import("policy.zig");
 pub const format = @import("expert_exl3.zig");

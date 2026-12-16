@@ -1,4 +1,4 @@
-//! Subcommand dispatch and standalone info outputs (`--help`, `--version`, `--guest-manifest`)
+//! Subcommand dispatch and standalone info outputs (`--help`, `--version`)
 //! for `sushi` (`src/main.zig`).
 //!
 //! Rank 1 leaf in the CLI DAG (never imports `main.zig`, `cli_serve.zig`, or `cli_offline.zig`).
@@ -53,23 +53,6 @@ pub fn printVersion(io: std.Io, app_version: []const u8) void {
     ver_w.interface.flush() catch {};
 }
 
-pub fn printGuestManifest(allocator: std.mem.Allocator, io: std.Io, app_version: []const u8) !void {
-    var mlx_ver = mlx.mlx_string_new();
-    defer _ = mlx.mlx_string_free(mlx_ver);
-    try mlx.check(mlx.mlx_version(&mlx_ver));
-    var out_buf: [1024]u8 = undefined;
-    var out_w = std.Io.File.stdout().writerStreaming(io, &out_buf);
-    try version_mod.writeGuestManifest(&out_w.interface, allocator, .{
-        .version = app_version,
-        .commit = build_options.git_sha,
-        .mlx = std.mem.span(mlx.mlx_string_data(mlx_ver)),
-        .mlx_sha = build_options.mlx_sha,
-        .mlx_c_sha = build_options.mlx_c_version,
-        .min_macos = @import("builtin").os.version_range.semver.min,
-    });
-    try out_w.interface.flush();
-}
-
 /// Crisp one-line redirect printed when someone runs the removed `sushi convert` command.
 pub const convert_moved_msg = "sushi convert has moved to the standalone `bento` binary — run `bento --help` (e.g. `bento pack ...` or `bento quant ...`)";
 
@@ -90,8 +73,7 @@ pub fn commandUsesGpu(proc_args: std.process.Args) bool {
     while (it.next()) |a| {
         if (first and firstCommandSkipsGpu(a)) return false;
         first = false;
-        if (std.mem.eql(u8, a, "--version") or std.mem.eql(u8, a, "--guest-manifest") or
-            std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) return false;
+        if (std.mem.eql(u8, a, "--version") or std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) return false;
     }
     return true;
 }
@@ -104,6 +86,10 @@ pub const DispatchState = struct {
     run_model_dir: ?[]u8 = null,
     use_default_models_root: bool = false,
     bench_run: ?*bench_mod.InProcess = null,
+    /// Started once the model is up, in place of a listener: `bench --model`'s run, or the engine dylib's host.
+    embedded: ?*const fn () anyerror!std.Thread = null,
+    /// The engine dylib: the host process owns SIGINT/SIGTERM.
+    hosted: bool = false,
     repl_after_serve: bool = false,
 
     pub fn deinit(self: *DispatchState, allocator: std.mem.Allocator) void {
@@ -281,6 +267,7 @@ pub fn dispatchSubcommand(
             .done => return .done,
             .in_process => |run| {
                 state.bench_run = run;
+                state.embedded = bench_mod.embeddedClient;
                 bench_mod.setCurrent(run);
                 // The serve parser below reads the flags the bench left, as `sushi serve --model` does.
                 state.args = try run.argv(initial_args[0]);

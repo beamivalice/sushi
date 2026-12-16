@@ -109,7 +109,7 @@ arena, for the reason the doc gives.
   a readback to classify.
 - **`tracePoolAsk` is not a trace**: it is the set of buffers alive at the pool's fullest, unordered. Use the
   recorder.
-- **The EXL3 module is vendored by another project** and names no engine. Reach it through `host_side`, as today.
+- **The EXL3 module names no engine** (`gen-metallib`'s host has none). Reach it through `host_side`, as today.
 - **Do not trust the tiny fixtures for sizes.** Their 128-wide linears never split and their partials fit one page;
   the classes of error this work removes are invisible there. Shapes come from a dry model at the release config.
 

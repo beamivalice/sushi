@@ -141,8 +141,6 @@ pub var adaptive_tp = false;
 /// mistyped value reaches the client verbatim, which strict clients reject.
 pub var g_tool_autocorrect: bool = true;
 
-/// `--parent-pid`: a host runs this engine, so the host (not `/v1/update`) updates it.
-pub var host_managed: bool = false;
 /// The bind `serve` listens on; `/v1/update` checks the page's Origin against it.
 pub var listen_host: []const u8 = default_host;
 pub var listen_port: u16 = default_port;
@@ -220,6 +218,8 @@ pub const ServerConfig = struct {
     /// Starts a client that submits to the scheduler directly, once the model is loaded and the context is
     /// pinned. The server binds no socket; the client ends the run with `requestShutdown`.
     embedded_client: ?*const fn () anyerror!std.Thread = null,
+    /// Serving inside a host process (the engine dylib): its SIGINT and SIGTERM stay the host's.
+    hosted: bool = false,
     /// A test build's server names the side its loads run on (`cooler_side.forTest`); null keeps a test's MLX.
     test_on_cooler: ?bool = null,
     /// A test build's cold loads skip the served warm sweep (`cooler_warm.warmServed`); a release build ignores it.

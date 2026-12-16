@@ -264,8 +264,8 @@ route and the MLX arm still build the bank at prepare time.
   ask nothing of MLX (pinned: `beside a resident Cooler model, a model on MLX loads, runs and unloads`).
 - **What the two sides share is kept per side.** A config MLX made, or the MLX twin of a config of ours, takes a new
   grid or threadgroup when it next launches on MLX (`Config.behind`), never from inside the engine's scope. The EXL3
-  module asks its host which side a stream is (`src/exl3/host_side.zig`, which names no engine: mlx-serve vendors
-  the module) and keeps its GEMM input ring and zero-slot rows one per side.
+  module asks its host which side a stream is (`src/exl3/host_side.zig`, which names no engine: `gen-metallib`'s
+  host has none) and keeps its GEMM input ring and zero-slot rows one per side.
 - **A kernel is noted in a served process whatever the engine's state**, so a kernel or config a module made before
   the first Cooler load launches on the engine like one made after it.
 - **A Cooler pack loads again after its unload** (the contract's `requests, repeated, ...`, load after load).

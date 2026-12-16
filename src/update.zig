@@ -186,7 +186,7 @@ pub fn installRefusal(io: std.Io, dir: []const u8, buf: []u8) ?[]const u8 {
     return null;
 }
 
-/// The release tarball's entries; `.DS_Store` is Finder's.
+/// The release tarball's entries, with `guest.json` of the releases before the engine dylib; `.DS_Store` is Finder's.
 const release_entries = [_][]const u8{ "sushi", "sushibar", "bento", "lib", "LICENSE", "LICENSE-APACHE-2.0", "NOTICE", "guest.json", ".DS_Store" };
 
 /// An entry of `dir` that neither the release layout nor `incoming` has: the swap would carry it away, so a folder
@@ -582,8 +582,6 @@ pub const Ask = struct {
     origin: ?[]const u8,
     key_set: bool,
     key_ok: bool,
-    /// Started with `--parent-pid`: the host owns this engine's lifecycle and its updates.
-    host_managed: bool,
     /// A request is decoding or waiting, or a model is loading.
     busy: bool,
     /// `installRefusal` for the running binary.
@@ -625,7 +623,6 @@ pub fn guard(a: Ask) ?Refusal {
     if (a.key_set and !a.key_ok) return .{ .status = "401 Unauthorized", .code = 401, .kind = "authentication_error", .message = "missing or invalid API key" };
     const origin = a.origin orelse return forbidden("the request carries no Origin: updates come from the chat page");
     if (!originMatches(origin, a.bind_host, a.port)) return forbidden("the request's Origin is not this server's chat page");
-    if (a.host_managed) return forbidden("this server runs under a host (--parent-pid): update the host app");
     if (a.busy) return conflict("update_busy", "a request or a model load is in flight: try again when it finishes");
     if (a.install) |why| return conflict("update_unavailable", why);
     if (!a.available) return conflict("update_unavailable", "no newer release is known");
@@ -999,8 +996,7 @@ fn verifySignature(arena: Allocator, io: std.Io, inst: Install, incoming_dir: []
     }
 }
 
-/// Null when `<dir>/sushi` (and `<dir>/bento` when present) report `want` from `--version`
-/// (and `--guest-manifest` for `sushi`), else what went wrong.
+/// Null when `<dir>/sushi` (and `<dir>/bento` when present) report `want` from `--version`, else what went wrong.
 fn runsAs(arena: Allocator, io: std.Io, inst: Install, want: []const u8) !?[]const u8 {
     const bin = try std.fmt.allocPrint(arena, "{s}/sushi", .{inst.dir});
     const out = try std.fmt.allocPrint(arena, "{s}/run.txt", .{inst.work});
@@ -1010,12 +1006,6 @@ fn runsAs(arena: Allocator, io: std.Io, inst: Install, want: []const u8) !?[]con
     const first = std.mem.sliceTo(text, '\n');
     const expect = try std.fmt.allocPrint(arena, "sushi {s}", .{want});
     if (!eql(u8, first, expect)) return try std.fmt.allocPrint(arena, "reports '{s}', not '{s}'", .{ first, expect });
-    const manifest_code = runTool(arena, &.{ bin, "--guest-manifest" }, .{ .path = out }) catch return "fails --guest-manifest";
-    if (manifest_code != 0) return "fails --guest-manifest";
-    const manifest = std.Io.Dir.cwd().readFileAlloc(io, out, arena, .limited(64 * 1024)) catch "";
-    const M = struct { version: []const u8 = "" };
-    const m = std.json.parseFromSliceLeaky(M, arena, manifest, .{ .ignore_unknown_fields = true }) catch return "prints no guest manifest";
-    if (!eql(u8, m.version, want)) return "reports another version in its guest manifest";
     const bento_bin = try std.fmt.allocPrint(arena, "{s}/bento", .{inst.dir});
     if (std.Io.Dir.cwd().access(io, bento_bin, .{})) |_| {
         const bento_code = runTool(arena, &.{ bento_bin, "--version" }, .{ .path = out }) catch return "bento does not run";
@@ -1025,7 +1015,7 @@ fn runsAs(arena: Allocator, io: std.Io, inst: Install, want: []const u8) !?[]con
         const bexpect = try std.fmt.allocPrint(arena, "bento {s}", .{want});
         if (!eql(u8, bfirst, bexpect)) return try std.fmt.allocPrint(arena, "bento reports '{s}', not '{s}'", .{ bfirst, bexpect });
     } else |_| {}
-    log.info("sushi {s} runs (--version, --guest-manifest)\n", .{want});
+    log.info("sushi {s} runs (--version)\n", .{want});
     return null;
 }
 
@@ -1268,7 +1258,6 @@ test "update: a source build refuses by name; a release install passes" {
         .origin = "http://127.0.0.1:12345",
         .key_set = false,
         .key_ok = true,
-        .host_managed = false,
         .busy = false,
         .install = busy_why,
         .available = true,
@@ -1461,7 +1450,6 @@ test "update: /v1/update is refused on a public bind, a remote peer, a bad key o
         .origin = "http://127.0.0.1:12345",
         .key_set = false,
         .key_ok = false,
-        .host_managed = false,
         .busy = false,
         .install = null,
         .available = true,
@@ -1479,7 +1467,6 @@ test "update: /v1/update is refused on a public bind, a remote peer, a bad key o
         .{ .ask = ok, .code = 403 },
         .{ .ask = ok, .code = 403 },
         .{ .ask = ok, .code = 403 },
-        .{ .ask = ok, .code = 403 },
         .{ .ask = ok, .code = 409 },
         .{ .ask = ok, .code = 409 },
         .{ .ask = ok, .code = 409 },
@@ -1490,17 +1477,16 @@ test "update: /v1/update is refused on a public bind, a remote peer, a bad key o
     cases[3].ask.origin = null;
     cases[4].ask.origin = "http://evil.test:12345";
     cases[5].ask.origin = "http://127.0.0.1:9999";
-    cases[6].ask.host_managed = true;
-    cases[7].ask.busy = true;
-    cases[8].ask.install = "built from source: git pull and rebuild";
-    cases[9].ask.available = false;
+    cases[6].ask.busy = true;
+    cases[7].ask.install = "built from source: git pull and rebuild";
+    cases[8].ask.available = false;
     for (cases) |c| try testing.expectEqual(c.code, guard(c.ask).?.code);
 
     a = ok;
     a.key_set = true;
     a.key_ok = true;
     try testing.expect(guard(a) == null);
-    try testing.expectEqualStrings("built from source: git pull and rebuild", guard(cases[8].ask).?.message);
+    try testing.expectEqualStrings("built from source: git pull and rebuild", guard(cases[7].ask).?.message);
 }
 
 test "update: the page's origin is the bind's, with loopback names interchangeable" {
@@ -1719,7 +1705,6 @@ test "update: runsAs verifies bento --version when present, strayEntry allows be
     const good_sushi =
         "#!/bin/sh\n" ++
         "if [ \"$1\" = --version ]; then echo 'sushi 9.9.9'; exit 0; fi\n" ++
-        "if [ \"$1\" = --guest-manifest ]; then echo '{\"version\":\"9.9.9\"}'; exit 0; fi\n" ++
         "exit 1\n";
     try tmp.dir.writeFile(io, .{ .sub_path = "inst/sushi", .data = good_sushi });
     try tmp.dir.writeFile(io, .{ .sub_path = "inst/bento", .data = "corrupt-not-a-mach-o" });

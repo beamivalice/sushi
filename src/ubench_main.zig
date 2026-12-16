@@ -26,7 +26,7 @@ extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int
 fn initUbenchMetallib() void {
     if (std.c.getenv("SUSHI_METALLIB")) |v| if (v[0] != 0) return;
     var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const exe = metallib_path.exePath(&exe_buf) orelse return;
+    const exe = metallib_path.imagePath(&exe_buf) orelse return;
     const dir = std.fs.path.dirname(exe) orelse return;
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const rels = [_][]const u8{ "../lib/sushi-ubench.metallib", "lib/sushi-ubench.metallib", "sushi-ubench.metallib" };

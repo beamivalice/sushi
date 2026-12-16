@@ -188,8 +188,8 @@ without it. An arch added later joins the list in the landing that adds it.
   `model_types` and `gate_rank`, its place in the gate's refusal text, so a left-out arch's files are never read); a test of one arch skips when `registry.ofModelType` says the build left it out. Shared parse code calls those, never a type name.
 - **The guest line.** A registry line's `guest` says whether a host may route the arch's model types to this release
   line (false for `mimo2`, `hy4flash`, and experimental `step5`, which are still registered). `registry.guest_model_types`, the built archs
-  marked `guest` in `gate_rank` order, is the `model_types` of `sushi --guest-manifest`; a new arch decides its `guest`
-  on its registry line.
+  marked `guest` in `gate_rank` order, is what the engine dylib's `probe` accepts
+  ([mlx-serve-integration](mlx-serve-integration.md)); a new arch decides its `guest` on its registry line.
 - A shared file only one arch uses moves into that arch's folder. A shared file a shared engine path also reaches stays
   shared and is named by capability.
 

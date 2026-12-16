@@ -841,8 +841,8 @@ pub fn buildIdReadsExe(git_sha: []const u8) bool {
 }
 
 fn mixExeBytes(h: *std.hash.Fnv1a_64) void {
-    var path_buf: [4096]u8 = undefined;
-    const path = exePath(&path_buf) orelse return;
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = metallib_path.imagePath(&path_buf) orelse return;
     const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
     if (fd < 0) return;
     defer _ = std.c.close(fd);
@@ -856,17 +856,6 @@ fn mixExeBytes(h: *std.hash.Fnv1a_64) void {
         }
         if (got == 0) break;
         h.update(buf[0..@intCast(got)]);
-    }
-}
-
-fn exePath(buf: []u8) ?[:0]const u8 {
-    switch (builtin.os.tag) {
-        .macos, .ios, .tvos, .watchos, .visionos, .driverkit, .maccatalyst => {
-            var n: u32 = @intCast(buf.len);
-            if (std.c._NSGetExecutablePath(buf.ptr, &n) != 0) return null;
-            return std.mem.sliceTo(@as([*:0]const u8, @ptrCast(buf.ptr)), 0);
-        },
-        else => return null,
     }
 }
 
@@ -891,8 +880,8 @@ fn mlxDylibPath(buf: []u8) ?[]const u8 {
             if (std.mem.endsWith(u8, name, "libmlx.dylib")) return name;
         }
     }
-    var exe_buf: [4096]u8 = undefined;
-    const exe = exePath(&exe_buf) orelse return null;
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const exe = metallib_path.imagePath(&exe_buf) orelse return null;
     const dir = std.fs.path.dirname(exe) orelse return null;
     for ([_][]const u8{ "../../lib/mlx/lib/libmlx.dylib", "../../../lib/mlx/lib/libmlx.dylib" }) |rel| {
         const p = std.fmt.bufPrint(buf, "{s}/{s}", .{ dir, rel }) catch continue;

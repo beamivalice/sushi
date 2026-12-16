@@ -81,17 +81,14 @@ workflow signs with a Developer ID and notarizes only when the `APPLE_*` repo se
 **Release**:
 1. Set `build.zig.zon`'s `.version` to the next version and rename the top `## Unreleased` entry to
    `## v<version> — Headline` (check `gh release list --limit 1` first — never reuse an existing tag)
-   - Every bump, a `-dev` one too, also sets `src/exl3/root.zig`'s `version` (the vendorable module's own); run
-     `zig build test -Doptimize=ReleaseFast -Dtest-filter="version:"` before committing, which pins the two equal.
 2. Commit the version bump with the CHANGELOG heading, push it, run `tests/gate.sh` on it, then `./release.sh` beside
    the local gates (Order above).
 3. The Release workflow leaves a DRAFT. Once the local gates are green too, check its tarball against the
    `.sha256` and run its `sushi --version`, then publish it. Right after publishing, run `scripts/bump-tap.sh`: it
    triggers `beamivalice/homebrew-tap`'s bump with this machine's `gh` login (no repo-secret token) and fails unless
    `Formula/sushi.rb` names the new tag. The tap's hourly schedule is the fallback.
-4. mlx-serve pins no Sushi release: it vendors a copy of `src/exl3`
-   ([mlx-serve-integration](../../docs/mlx-serve-integration.md#how-mlx-serve-consumes-the-module)), so a release
-   needs no step there. A re-vendor is its own task, taken only when the owner asks.
+4. mlx-serve runs Sushi as its engine from the tarball's `lib/libsushi_engine.dylib`
+   ([mlx-serve-integration](../../docs/mlx-serve-integration.md)): the tarball and its `.sha256` are all it takes.
 
 ### CHANGELOG style
 

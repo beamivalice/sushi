@@ -31,24 +31,25 @@ pub fn resolve(buf: []u8, exe_path: []const u8, override: ?[]const u8) Error![:0
     return error.MetallibNotFound;
 }
 
-/// The running binary's real path (a Homebrew `bin/` symlink resolves to its keg), into `buf`.
-pub fn exePath(buf: *[std.fs.max_path_bytes]u8) ?[]const u8 {
-    var raw: [std.fs.max_path_bytes]u8 = undefined;
-    var n: u32 = @intCast(raw.len);
-    if (std.c._NSGetExecutablePath(&raw, &n) != 0) return null;
-    const raw_z: [*:0]const u8 = @ptrCast(&raw);
-    if (std.c.realpath(raw_z, buf)) |p| return std.mem.span(p);
-    const s = std.mem.span(raw_z);
+/// The real path of the image holding Sushi's code (a Homebrew `bin/` symlink resolves to its keg), into `buf`: the
+/// `sushi` binary, or `libsushi_engine.dylib` inside a host, whose own executable is not ours.
+pub fn imagePath(buf: *[std.fs.max_path_bytes]u8) ?[:0]const u8 {
+    var info: std.c.dl_info = undefined;
+    if (std.c.dladdr(@ptrCast(&imagePath), &info) == 0) return null;
+    if (std.c.realpath(info.fname, buf)) |p| return std.mem.span(p);
+    const s = std.mem.span(info.fname);
+    if (s.len >= buf.len) return null;
     @memcpy(buf[0..s.len], s);
-    return buf[0..s.len];
+    buf[s.len] = 0;
+    return buf[0..s.len :0];
 }
 
-/// This process's `sushi.metallib`: `SUSHI_METALLIB` (the build's test steps set it), else the search beside the binary.
+/// This process's `sushi.metallib`: `SUSHI_METALLIB` (the build's test steps set it), else the search beside the image.
 pub fn forThisProcess(buf: []u8) Error![:0]const u8 {
     const override: ?[]const u8 = if (std.c.getenv("SUSHI_METALLIB")) |v| std.mem.span(v) else null;
     if (override) |p| if (p.len > 0) return resolve(buf, "", p);
-    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
-    return resolve(buf, exePath(&exe_buf) orelse return error.MetallibNotFound, null);
+    var image_buf: [std.fs.max_path_bytes]u8 = undefined;
+    return resolve(buf, imagePath(&image_buf) orelse return error.MetallibNotFound, null);
 }
 
 const testing = std.testing;
@@ -81,4 +82,15 @@ test "metallib path: every shipped layout resolves to sushi.metallib, an overrid
         const exe = try std.fmt.bufPrint(&exe_buf, "{s}/{s}", .{ root, l.exe });
         try testing.expect(std.mem.endsWith(u8, try resolve(&buf, exe, null), l.ends));
     }
+}
+
+test "metallib path: the image holding the code is the running test binary, by its real path" {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const image = imagePath(&buf) orelse return error.NoImagePath;
+    var raw: [std.fs.max_path_bytes]u8 = undefined;
+    var n: u32 = raw.len;
+    try testing.expectEqual(@as(c_int, 0), std.c._NSGetExecutablePath(&raw, &n));
+    var real: [std.fs.max_path_bytes]u8 = undefined;
+    const exe = std.mem.span(std.c.realpath(@ptrCast(&raw), &real) orelse return error.NoRealPath);
+    try testing.expectEqualStrings(exe, image);
 }

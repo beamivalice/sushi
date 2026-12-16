@@ -155,7 +155,7 @@ pub const served_model_types: []const []const u8 = blk: {
     break :blk out;
 };
 
-/// The model types of the built archs marked `guest`, in `gate_rank` order: what `sushi --guest-manifest` lists.
+/// The model types of the built archs marked `guest`, in `gate_rank` order: what the engine dylib's `probe` accepts.
 pub const guest_model_types: []const []const u8 = blk: {
     var out: []const []const u8 = &.{};
     for (0..all_names.len) |rank| for (std.meta.tags(Tag)) |t| {

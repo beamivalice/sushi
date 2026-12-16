@@ -127,7 +127,10 @@ jobs:
             zig-cache-${{ hashFiles('scripts/fetch-zig.sh') }}-${{ steps.setup.outputs.submodules }}-${{ steps.setup.outputs.xcode }}-
 
       - name: Build sushi (Zig)
-        run: zig build -Doptimize=ReleaseFast -Dversion=${{ steps.version.outputs.version }} -Dgit-sha=${{ github.sha }}
+        run: |
+          zig build -Doptimize=ReleaseFast -Dversion=${{ steps.version.outputs.version }} -Dgit-sha=${{ github.sha }}
+          # mlx-serve's engine (docs/mlx-serve-integration.md): the serve path of the archs a host may route, no MLX.
+          zig build engine-dylib -Doptimize=ReleaseFast -Denable-mlx=false -Darchs=qwen4,dsv41 -Dversion=${{ steps.version.outputs.version }} -Dgit-sha=${{ github.sha }} -p zig-out/engine
 
       - name: Smoke test sushi binary
         run: |
@@ -168,6 +171,8 @@ jobs:
           cp lib/mlx/lib/*.dylib "$STAGING/lib/"
           cp lib/mlx/lib/mlx.metallib "$STAGING/lib/"
           cp zig-out/lib/sushi.metallib "$STAGING/lib/"
+          # mlx-serve's engine: it reads the sushi.metallib and the webp libraries beside it.
+          cp zig-out/engine/lib/libsushi_engine.dylib "$STAGING/lib/"
 
           # WebP libraries for vision pipeline
           WEBP_LIB="$(brew --prefix webp)/lib"
@@ -198,6 +203,7 @@ jobs:
                 "$WEBP_DEP" \
                 @executable_path/lib/libwebp.dylib \
                 "$STAGING/sushi"
+              install_name_tool -change "$WEBP_DEP" @loader_path/libwebp.dylib "$STAGING/lib/libsushi_engine.dylib"
             fi
             install_name_tool -id @loader_path/libwebp.dylib "$STAGING/lib/libwebp.dylib"
             SHARPYUV_DEP="$(otool -L "$STAGING/lib/libwebp.dylib" | awk '/libsharpyuv/ && !seen {print $1; seen=1}')"
@@ -238,10 +244,8 @@ jobs:
           "./$STAGING/bento" pack --help > /dev/null
           "./$STAGING/bento" quant --help > /dev/null
 
-          # What a host that runs this release as its engine checks first.
-          "./$STAGING/sushi" --guest-manifest > "$STAGING/guest.json"
-          python3 -c 'import json, sys; m = json.load(open(sys.argv[1])); assert m["version"] == sys.argv[2] and m["guest_api"] == 1, m' \
-            "$STAGING/guest.json" "${{ steps.version.outputs.version }}"
+          # What a host that runs this release as its engine loads.
+          nm -gU "$STAGING/lib/libsushi_engine.dylib" | grep -q ' _mlx_serve_engine_v1$'
 
           ditto -c -k --keepParent "$STAGING" "sushi-cli.zip"
 

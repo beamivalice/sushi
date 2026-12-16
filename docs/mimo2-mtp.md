@@ -2,7 +2,7 @@
 
 > [!WARNING]
 > **Unsupported from 1.5.1 / legacy MLX only (`cutoff in 2.0`):** `mimo_v2` has `guest = false` (`src/arch/registry.zig`),
-> is excluded from `guest.json` (`src/version.zig`), receives no ongoing tests or tuning, and runs on **legacy MLX**
+> is never routed to a host (`guest = false` in `src/arch/registry.zig`), receives no ongoing tests or tuning, and runs on **legacy MLX**
 > only (`src/mimo2/arch.zig` has no `cooler` hook; slated for cutoff in Sushi 2.0).
 
 MiMo's three MTP heads, split out of [engine-mtp](engine-mtp.md); everything shared by the served architectures stays there.

@@ -2,7 +2,7 @@
 
 > [!WARNING]
 > **Unsupported from 1.5.1 / legacy MLX only (`cutoff in 2.0`):** `mimo_v2` has `guest = false` in `src/arch/registry.zig`
-> and is excluded from the host `guest.json` manifest (`src/version.zig`), with no active tests, benchmarks, or tuning.
+> and is never routed to a host (`guest = false` in `src/arch/registry.zig`), with no active tests, benchmarks, or tuning.
 > `src/mimo2/arch.zig` declares no `cooler` hook, so it runs on the **legacy MLX** backend only (slated for cutoff in
 > Sushi 2.0).
 
@@ -20,7 +20,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-exl3-experts](engi
 ## Product policy
 
 - **Unsupported from 1.5.1; legacy MLX cutoff in 2.0.** `mimo_v2` is built with `guest = false` (`src/arch/registry.zig`),
-  omitted from `guest.json` (`src/version.zig`), unmaintained (no tests/benches/tuning), and not ported to Sushi Cooler
+  never routed to a host (`guest = false` in `src/arch/registry.zig`), unmaintained (no tests/benches/tuning), and not ported to Sushi Cooler
   (legacy MLX only until removal in Sushi 2.0).
 - **MCG EXL3 only.** The served MiMo target is the MCG EXL3 pack `MiMo-V2.6-Flash-Sushi-2.3bpw` (K2.25 experts,
   the last layer K4).

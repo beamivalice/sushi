@@ -245,13 +245,10 @@ check('--sign "$SIGNING_IDENTITY" "$STAGING/sushibar"' in _pkg, "release.yml sig
 check('--verbose=2 "$STAGING/sushibar"' in _pkg, "release.yml verifies sushibar's signature")
 check('--sign "$SIGNING_IDENTITY" "$STAGING/bento"' in _pkg, "release.yml signs bento like sushi")
 check('--verbose=2 "$STAGING/bento"' in _pkg, "release.yml verifies bento's signature")
-# ── A host that pins a release as its guest engine checks the tarball's sha256
-# and reads guest.json from inside it; both must ship with every release.
+# ── A host that runs a release as its engine checks the tarball's sha256; it must ship with every release.
 package_run = str(steps.get("Package CLI binary", {}).get("run", ""))
-check("--guest-manifest" in package_run and '"$STAGING/guest.json"' in package_run,
-      "the packaged binary writes guest.json into the tarball")
-check("steps.version.outputs.version" in package_run and "guest.json" in package_run.split("--guest-manifest", 1)[-1],
-      "guest.json's version is checked against the release version")
+check("guest.json" not in package_run and "--guest-manifest" not in package_run,
+      "the tarball ships no guest.json: the engine dylib is the one way a host runs sushi")
 tarball = "sushi-bin-macos-arm64.tar.gz"
 sha_steps = [s for s in job["steps"]
              if "shasum -a 256" in str(s.get("run", "")) and f"{tarball}.sha256" in str(s.get("run", ""))]
@@ -263,6 +260,16 @@ check(any(f"{tarball}.sha256" in str(s.get("with", {}).get("path", "")) for s in
 # The packaging step copies them, so a tree without them cannot cut a release.
 for f in ("LICENSE", "LICENSE-APACHE-2.0", "NOTICE"):
     check(os.path.isfile(f), f"{f} exists at the repo root")
+
+# ── mlx-serve's engine rides the same tarball (its licenses, signing, notarization and dylib hygiene): built without
+# MLX, beside sushi.metallib, its webp reference relocatable, its entry symbol exported.
+build_run = str(sushi_builds[0].get("run", "")) if sushi_builds else ""
+check(re.search(r"zig build engine-dylib\b.*-Denable-mlx=false.*-p zig-out/engine", build_run) is not None,
+      "the release builds the engine dylib without MLX into zig-out/engine")
+check('cp zig-out/engine/lib/libsushi_engine.dylib "$STAGING/lib/"' in package_run, "the engine dylib ships in lib/")
+check('@loader_path/libwebp.dylib "$STAGING/lib/libsushi_engine.dylib"' in package_run,
+      "the engine dylib's webp reference is rewritten to its sibling")
+check("_mlx_serve_engine_v1" in package_run, "the packaged engine dylib is checked for its entry symbol")
 
 # An attribution must point at a file a reader of this tree can open.
 def expand_braces(p):
