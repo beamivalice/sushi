@@ -19,17 +19,19 @@ const tokenizer_mod = @import("../text/tokenizer.zig");
 const Constraint = decode_constraints.Constraint;
 const Tokenizer = tokenizer_mod.Tokenizer;
 
-/// Prefix of accepted drafts ending before any EOS token.
+/// Prefix of accepted drafts ending before any stop token (EOS or 3rd consecutive pad).
 pub const StopPrefix = struct {
     accepted: u32,
     stop: ?u32,
 };
 
+/// Consecutive pad-token (`0`) threshold matching `generate.tokenStops`.
+pub const CONSECUTIVE_PAD_LIMIT: u32 = 3;
+
 /// Caps accepted drafts so `1 + accepted` never crosses the request's `max_tokens` ceiling.
+/// Branchless form certified by `proof/spec-commit/SpecCommitRollback.lean:cap_branchless`.
 pub fn capAcceptedForBudget(accepted: u32, completion_tokens: u32, max_tokens: u32) u32 {
-    const remaining = max_tokens -| completion_tokens;
-    if (remaining <= 1) return 0;
-    return @min(accepted, remaining - 1);
+    return @min(accepted, max_tokens -| completion_tokens -| 1);
 }
 
 /// Cuts an accepted draft prefix before the first EOS token, leaving that EOS pending for `checkStop`.
@@ -38,6 +40,44 @@ pub fn stopPrefix(drafts: []const u32, accepted: u32, eos: []const u32) StopPref
         if (spec_types.isEosId(token, eos)) return .{ .accepted = @intCast(i), .stop = token };
     }
     return .{ .accepted = accepted, .stop = null };
+}
+
+/// Advances `consecutive_pad` across committed non-stopping draft tokens, matching `generate.tokenStops`.
+pub fn advanceConsecutivePad(consecutive_pad: u32, emitted_drafts: []const u32) u32 {
+    var pads = consecutive_pad;
+    for (emitted_drafts) |token| {
+        pads = if (token == 0) pads +| 1 else 0;
+    }
+    return pads;
+}
+
+/// Cuts an accepted draft prefix before the first serial stop token (EOS or the 3rd consecutive
+/// pad token `0`, matching `generate.tokenStops`), leaving that stop token pending for the next
+/// tick's `checkStop` without double-incrementing `consecutive_pad`.
+///
+/// `consecutive_pad` is the carried streak AFTER the round anchor `t1` passed `checkStop`.
+/// Pure (does not mutate caller state); callers advance `consecutive_pad` over the finally
+/// committed drafts via `advanceConsecutivePad`.
+pub fn stopPrefixWithPad(drafts: []const u32, accepted: u32, eos: []const u32, consecutive_pad: u32) StopPrefix {
+    var pads = consecutive_pad;
+    for (drafts[0..accepted], 0..) |token, i| {
+        if (spec_types.isEosId(token, eos)) return .{ .accepted = @intCast(i), .stop = token };
+        if (token == 0) {
+            if (pads +| 1 >= CONSECUTIVE_PAD_LIMIT) return .{ .accepted = @intCast(i), .stop = token };
+            pads += 1;
+        } else {
+            pads = 0;
+        }
+    }
+    return .{ .accepted = accepted, .stop = null };
+}
+
+/// True when `cut` shortened `accepted_raw` solely due to remaining `max_tokens` budget (no stop
+/// token), so `completion_tokens + 1 + cut.accepted >= max_tokens` and the request is already full
+/// (`proof/spec-commit/SpecCommitRollback.lean:budget_cut_terminal`). Callers can skip the unused
+/// residual categorical draw at `drafts[cut.accepted]` (which may have an all-zero residual).
+pub fn budgetCutTerminal(accepted_raw: u32, cut: StopPrefix, completion_tokens: u32, max_tokens: u32) bool {
+    return cut.stop == null and cut.accepted < accepted_raw and completion_tokens +| 1 +| cut.accepted >= max_tokens;
 }
 
 /// True when `--max-mtp-ctx` is armed (> 0) and context length has exceeded it.
@@ -2104,4 +2144,63 @@ test "FilteredRow SIMD and sampleResidualFromRows: NaN/+inf/-inf/-0.0/floatMax, 
             try std.testing.expectEqual(refSampleResidual(&p_s, &p_logits, &q_deg, &q_short, &sup, u), sampleResidualFromRows(&p_s, &p_logits, &q_deg, &q_short, &sup, u));
         }
     }
+}
+
+test "spec/commit proof-anchored: third_pad_bypassed, missing_reset, budget_cut_terminal, cap_branchless, clamp_simplify" {
+    const eos = [_]u32{2};
+
+    // proof/spec-commit/SpecCommitRollback.lean:third_pad_bypassed
+    // Initial pads=0, anchor=7 (non-pad), drafts=[0,0,0,9]: stop before 3rd pad (accepted=2, stop=0)
+    // and leave consecutive_pad=2 so next checkStop increments 2->3 and stops without double-counting.
+    const pad_run = [_]u32{ 0, 0, 0, 9 };
+    const cut_pad = stopPrefixWithPad(&pad_run, 4, &eos, 0);
+    try std.testing.expectEqual(@as(u32, 2), cut_pad.accepted);
+    try std.testing.expectEqual(@as(?u32, 0), cut_pad.stop);
+    try std.testing.expectEqual(@as(u32, 2), advanceConsecutivePad(0, pad_run[0..cut_pad.accepted]));
+
+    // proof/spec-commit/SpecCommitRollback.lean:missing_reset
+    // Initial pads=1, anchor=0 (pads becomes 2), draft=[7]: 7 resets carried pad count to 0 so next 0 passes.
+    const reset_draft = [_]u32{7};
+    const cut_reset = stopPrefixWithPad(&reset_draft, 1, &eos, 2);
+    try std.testing.expectEqual(@as(u32, 1), cut_reset.accepted);
+    try std.testing.expectEqual(@as(?u32, null), cut_reset.stop);
+    try std.testing.expectEqual(@as(u32, 0), advanceConsecutivePad(2, reset_draft[0..cut_reset.accepted]));
+
+    // Carried pads=2 from anchor=0 stops immediately before draft[0]=0; EOS=0 stops on first 0.
+    const at_zero = stopPrefixWithPad(&.{ 0, 9 }, 2, &eos, 2);
+    try std.testing.expectEqual(@as(u32, 0), at_zero.accepted);
+    try std.testing.expectEqual(@as(?u32, 0), at_zero.stop);
+    const eos_zero = stopPrefixWithPad(&.{ 0, 9 }, 2, &.{0}, 0);
+    try std.testing.expectEqual(@as(u32, 0), eos_zero.accepted);
+    try std.testing.expectEqual(@as(?u32, 0), eos_zero.stop);
+
+    // proof/spec-commit/SpecCommitRollback.lean:budget_cut_terminal
+    // completion=9, max_tokens=10, accepted_raw=1, draft=[7]: budget cuts 1->0 with no stop; request is full.
+    const budgeted = capAcceptedForBudget(1, 9, 10);
+    try std.testing.expectEqual(@as(u32, 0), budgeted);
+    const bcut = stopPrefixWithPad(&.{7}, budgeted, &eos, 0);
+    try std.testing.expectEqual(@as(u32, 0), bcut.accepted);
+    try std.testing.expectEqual(@as(?u32, null), bcut.stop);
+    try std.testing.expect(budgetCutTerminal(1, bcut, 9, 10));
+    try std.testing.expect(!budgetCutTerminal(0, bcut, 9, 10)); // not shortened by budget
+    try std.testing.expect(!budgetCutTerminal(3, cut_pad, 0, 10)); // stopped, not budget-cut
+
+    // proof/spec-commit/SpecCommitRollback.lean:cap_branchless
+    try std.testing.expectEqual(@as(u32, 0), capAcceptedForBudget(5, 10, 10));
+    try std.testing.expectEqual(@as(u32, 0), capAcceptedForBudget(5, 11, 10));
+    try std.testing.expectEqual(@as(u32, 0), capAcceptedForBudget(5, 9, 10));
+    try std.testing.expectEqual(@as(u32, 2), capAcceptedForBudget(5, 7, 10));
+    try std.testing.expectEqual(@as(u32, 0), capAcceptedForBudget(5, std.math.maxInt(u32), 0));
+
+    // proof/spec-commit/SpecDepthCost.lean:clamp_simplify
+    try std.testing.expectEqual(@as(u32, 3), spec_types.clampWidth(6, 5, 3));
+    try std.testing.expectEqual(@as(u32, 0), spec_types.clampWidth(6, 5, 0));
+    const b: spec_types.Bounds = .{ .min = 3, .max = 7 };
+    try std.testing.expectEqual(@as(u32, 0), spec_types.plannerWidth(0, 7, b));
+    try std.testing.expectEqual(@as(u32, 3), spec_types.plannerWidth(1, 7, b));
+    try std.testing.expectEqual(@as(u32, 2), spec_types.plannerWidth(1, 2, b));
+    try std.testing.expectEqual(@as(u32, 0), spec_types.plannerWidth(1, 0, b));
+    const pin: spec_types.Bounds = .{ .min = 4, .max = 4 };
+    try std.testing.expectEqual(@as(u32, 4), spec_types.plannerWidth(0, 6, pin));
+    try std.testing.expectEqual(@as(u32, 2), spec_types.plannerWidth(0, 2, pin));
 }

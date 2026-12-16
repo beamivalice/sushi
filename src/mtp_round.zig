@@ -2,6 +2,7 @@ const std = @import("std");
 const depth_bounds = @import("mtp_depth_bounds.zig");
 const generate_mod = @import("generate.zig");
 const spec_commit = @import("spec_commit.zig");
+const spec_commit_core = @import("spec/commit.zig");
 const spec_types = @import("spec_types.zig");
 const mtp_policy = @import("mtp_policy.zig");
 const group_planner = @import("mtp_group_planner.zig");
@@ -865,19 +866,14 @@ pub fn mtpBatchedAcceptGraph(
         try mlx.check(mlx.mlx_astype(&proposal, onehot_b, mlx.mlx_array_dtype(p2d), s));
     }
 
-    // residual = max(p − proposal, 0) rows, then [residual; bonus] and
-    // ONE categorical over the whole stack.
+    // residual = max(p − proposal, 0) rows (falling back to p on identically zero rows so
+    // equal-row residuals never submit all `-inf` log-probs to categorical sampling), then
+    // [residual; bonus] and ONE categorical over the whole stack.
     var corr_samples = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(corr_samples);
     {
-        var diff = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(diff);
-        try mlx.check(mlx.mlx_subtract(&diff, p_rows, proposal, s));
-        const zero = try mlx.newFloat(0.0);
-        defer _ = mlx.mlx_array_free(zero);
-        var residual = mlx.mlx_array_new();
+        const residual = try sampler.safeResidualProbs(p_rows, proposal, s);
         defer _ = mlx.mlx_array_free(residual);
-        try mlx.check(mlx.mlx_maximum(&residual, diff, zero, s));
         var stack = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(stack);
         {
@@ -947,7 +943,9 @@ pub var mtp_predraft_enabled: bool = true;
 /// round's EV update, so it is byte-identical to the one the next
 /// round's entry would compute.
 pub fn mtpMaybePreDraft(self: *Generator, allocator: std.mem.Allocator) !void {
-    if (!mtpPreDraftOpenAllows(self.completion_tokens, self.max_tokens, isEosId(self.next_token_id, self.eos_token_ids))) return;
+    const pending_stops = isEosId(self.next_token_id, self.eos_token_ids) or
+        (self.next_token_id == 0 and self.consecutive_pad +| 1 >= spec_commit_core.CONSECUTIVE_PAD_LIMIT);
+    if (!mtpPreDraftOpenAllows(self.completion_tokens, self.max_tokens, pending_stops)) return;
     if (!mtp_predraft_enabled or self.spec_disabled_runtime or self.mtp_batch_head or self.mtp_planner_pending) return;
     std.debug.assert(self.mtp_pre_draft == null);
     const plan = mtp_policy.mtpRoundPlan(self);
@@ -1735,8 +1733,8 @@ pub fn mtpGroupSampledAccept(
 /// Phases 4–5 of a round: accept, stash the history, commit or roll back.
 /// `st.verify_len` may exceed `1 + m` when a batched group padded the row;
 /// then even a full accept takes the rollback arm (KV + SSM clamp to `1 + m`).
-pub fn mtpStopPrefix(drafts: []const u32, accepted: u32, eos: []const u32) spec_commit.StopPrefix {
-    return spec_commit.stopPrefix(drafts, accepted, eos);
+pub fn mtpStopPrefix(drafts: []const u32, accepted: u32, eos: []const u32, consecutive_pad: u32) spec_commit.StopPrefix {
+    return spec_commit_core.stopPrefixWithPad(drafts, accepted, eos, consecutive_pad);
 }
 
 /// Builds a 1-token (`width = 0`) rider state so a plain slot shares the grouped verify
@@ -2051,6 +2049,7 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
     }
     wait_lap.stop(&self.mtp_trace, .wait);
 
+    var accepted_raw: u32 = 0;
     var accepted: u32 = 0;
     var greedy_next_pending: u32 = 0;
     if (by_draws) {
@@ -2073,9 +2072,9 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
             };
             q_data = q_ptr[0..m];
         }
-        accepted = mtp_acceptance.exactPrefix(p_data[0..m], q_data, &self.prng);
+        accepted_raw = mtp_acceptance.exactPrefix(p_data[0..m], q_data, &self.prng);
         accepted = mtp_plan.capAcceptedForTokenBudget(
-            accepted,
+            accepted_raw,
             self.completion_tokens,
             self.max_tokens,
         );
@@ -2085,11 +2084,14 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
         greedy_next_pending = verdict.next_pending;
     }
 
-    const stop_prefix = mtpStopPrefix(drafts, accepted, self.eos_token_ids);
-    if (stop_prefix.stop) |token| log.debug("[mtp-stop] accepted EOS token={d} accepted={d}->{d}\n", .{ token, accepted, stop_prefix.accepted });
+    const stop_prefix = mtpStopPrefix(drafts, accepted, self.eos_token_ids, self.consecutive_pad);
+    if (stop_prefix.stop) |token| log.debug("[mtp-stop] accepted stop token={d} accepted={d}->{d}\n", .{ token, accepted, stop_prefix.accepted });
     accepted = stop_prefix.accepted;
     var next_pending: u32 = blk: {
         if (stop_prefix.stop) |stop| break :blk stop;
+        if (leviathan and spec_commit_core.budgetCutTerminal(accepted_raw, stop_prefix, self.completion_tokens, self.max_tokens)) {
+            break :blk drafts[accepted];
+        }
         if (stochastic) {
             try mlx.check(mlx.mlx_array_eval(corr_batch));
             const d = mlx.mlx_array_data_int32(corr_batch) orelse {
@@ -2195,6 +2197,7 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
         new_hidden = .{ .ctx = null };
 
         mtpRoundAcceptObserve(self, chain.lookup, m, m);
+        self.consecutive_pad = spec_commit_core.advanceConsecutivePad(self.consecutive_pad, drafts[0..m]);
         self.next_token_id = next_pending;
         self.advanceStep(1 + m);
 
@@ -2332,6 +2335,7 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
     re_new_hidden = .{ .ctx = null };
 
     mtpRoundAcceptObserve(self, chain.lookup, m, accepted);
+    self.consecutive_pad = spec_commit_core.advanceConsecutivePad(self.consecutive_pad, drafts[0..accepted]);
     self.next_token_id = next_pending;
     self.advanceStep(1 + accepted);
 
@@ -2796,15 +2800,15 @@ test "batched MTP draft rows stop without touching inactive generators" {
 test "MTP commit stops before an accepted EOS and keeps EOS pending" {
     const drafts = [_]u32{ 11, 2, 12, 3 };
     const eos = [_]u32{ 2, 3 };
-    const stop = mtpStopPrefix(&drafts, 4, &eos);
+    const stop = mtpStopPrefix(&drafts, 4, &eos, 0);
     try testing.expectEqual(@as(u32, 1), stop.accepted);
     try testing.expectEqual(@as(?u32, 2), stop.stop);
-    try testing.expectEqual(@as(u32, 1), mtpStopPrefix(&drafts, 2, &eos).accepted);
-    const rejected_eos = mtpStopPrefix(&drafts, 1, &eos);
+    try testing.expectEqual(@as(u32, 1), mtpStopPrefix(&drafts, 2, &eos, 0).accepted);
+    const rejected_eos = mtpStopPrefix(&drafts, 1, &eos, 0);
     try testing.expectEqual(@as(u32, 1), rejected_eos.accepted);
     try testing.expect(rejected_eos.stop == null);
-    try testing.expectEqual(@as(u32, 0), mtpStopPrefix(&drafts, 0, &eos).accepted);
-    try testing.expectEqual(@as(u32, 4), mtpStopPrefix(&drafts, 4, &.{}).accepted);
+    try testing.expectEqual(@as(u32, 0), mtpStopPrefix(&drafts, 0, &eos, 0).accepted);
+    try testing.expectEqual(@as(u32, 4), mtpStopPrefix(&drafts, 4, &.{}, 0).accepted);
 }
 
 test "mtpRoundFinish cuts accepted EOS drafts even when mtp_planner_owned and end_point_armed are false" {
@@ -3756,4 +3760,68 @@ test "mtpChainBuildBatched and group batch helpers admit MAX_BATCH_ROWS and reje
     var wide_states: [N + 1]*MtpRoundState = @splat(&dummy_state);
     try testing.expectError(error.MtpBatchTooWide, mtpGroupVerify(&wide_gens, &wide_states));
     try testing.expectError(error.MtpBatchTooWide, mtpGroupSampledAccept(&wide_gens, &wide_states, .{ .ctx = null }, .{ .ctx = null }));
+}
+
+test "MTP proof-anchored: third_pad_bypassed, missing_reset, and safe zero-residual fallback" {
+    const eos = [_]u32{2};
+
+    // 1. proof/spec-commit/SpecCommitRollback.lean:third_pad_bypassed & missing_reset
+    const pad_drafts = [_]u32{ 0, 0, 0, 9 };
+    const cut_pad = mtpStopPrefix(&pad_drafts, 4, &eos, 0);
+    try testing.expectEqual(@as(u32, 2), cut_pad.accepted);
+    try testing.expectEqual(@as(?u32, 0), cut_pad.stop);
+    var pads = spec_commit_core.advanceConsecutivePad(0, pad_drafts[0..cut_pad.accepted]);
+    try testing.expectEqual(@as(u32, 2), pads);
+    try testing.expect(generate_mod.tokenStops(cut_pad.stop.?, &eos, &pads));
+    try testing.expectEqual(@as(u32, 3), pads);
+
+    const reset_drafts = [_]u32{7};
+    const cut_reset = mtpStopPrefix(&reset_drafts, 1, &eos, 2);
+    try testing.expectEqual(@as(u32, 1), cut_reset.accepted);
+    try testing.expectEqual(@as(?u32, null), cut_reset.stop);
+    var pads_reset = spec_commit_core.advanceConsecutivePad(2, reset_drafts[0..cut_reset.accepted]);
+    try testing.expectEqual(@as(u32, 0), pads_reset);
+    try testing.expect(!generate_mod.tokenStops(0, &eos, &pads_reset));
+    try testing.expectEqual(@as(u32, 1), pads_reset);
+
+    // 2. proof/spec-commit/SpecCommitRollback.lean:budget_cut_terminal zero-residual safety
+    // Row 0: P == Q == point mass at token 3 (all-zero residual) must fall back to P (token 3),
+    // never submitting all `-inf` log-probs to categorical sampling.
+    // Row 1: P = [0, 0.5, 0.5, 0], Q = one-hot(2) -> exact residual selects token 1.
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const p_data = [_]f32{
+        0, 0, 0, 1, // row 0: matches draft=3 exactly -> zero residual
+        0, 0.5, 0.5, 0, // row 1: draft=2 -> residual has mass only at token 1
+        1, 0, 0, 0, // bonus row: token 0
+    };
+    const p_shape = [_]c_int{ 1, 3, 4 };
+    const probs_all = mlx.mlx_array_new_data(&p_data, &p_shape, 3, .float32);
+    defer _ = mlx.mlx_array_free(probs_all);
+    const id_shape = [_]c_int{1};
+    const d0_v: i32 = 3;
+    const d1_v: i32 = 2;
+    const d0 = mlx.mlx_array_new_data(&d0_v, &id_shape, 1, .int32);
+    defer _ = mlx.mlx_array_free(d0);
+    const d1 = mlx.mlx_array_new_data(&d1_v, &id_shape, 1, .int32);
+    defer _ = mlx.mlx_array_free(d1);
+    const drafts = [_]mlx.mlx_array{ d0, d1 };
+
+    var g = try mtpBatchedAcceptGraph(probs_all, &drafts, null, 2, .{ .temperature = 1.0, .seed = 42 }, s);
+    defer g.deinit();
+    try mlx.check(mlx.mlx_array_eval(g.corr_samples));
+    const corr = mlx.mlx_array_data_int32(g.corr_samples) orelse return error.InvalidDtype;
+    try testing.expectEqual(@as(i32, 3), corr[0]);
+    try testing.expectEqual(@as(i32, 1), corr[1]);
+    try testing.expectEqual(@as(i32, 0), corr[2]);
+
+    // Direct sampler.sampleResidual on identical point-mass P == Q also falls back safely to P.
+    const row_shape = [_]c_int{ 1, 4 };
+    const pt = [_]f32{ 0, 0, 0, 1 };
+    const p_arr = mlx.mlx_array_new_data(&pt, &row_shape, 2, .float32);
+    defer _ = mlx.mlx_array_free(p_arr);
+    const q_arr = mlx.mlx_array_new_data(&pt, &row_shape, 2, .float32);
+    defer _ = mlx.mlx_array_free(q_arr);
+    const tok = try sampler.sampleResidual(p_arr, q_arr, .{ .temperature = 1.0, .seed = 7 }, s);
+    try testing.expectEqual(@as(u32, 3), tok);
 }
