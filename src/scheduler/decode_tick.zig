@@ -17,6 +17,7 @@ const generate_mod = @import("../generate.zig");
 const group_cost_mod = @import("../mtp_group_cost.zig");
 const io_util = @import("../io_util.zig");
 const log = @import("../log.zig");
+const metrics_mod = @import("../metrics.zig");
 const timeline = @import("../timeline_trace.zig");
 const mlx = @import("../mlx.zig");
 const model_handle = @import("../model_handle.zig");
@@ -120,12 +121,111 @@ pub fn slotOnEngine(s: *Slot) bool {
     return arch_handle.onEngine(s.model.handle, s.model.config);
 }
 
+fn modelBwSpec(lm: anytype) metrics_mod.ModelBwSpec {
+    const c = lm.config orelse return .{ .bytes_resident = lm.bytes_resident };
+    const expert_bits_x16: u32 = switch (c.expert_layout) {
+        .exl3_k4 => c.expert_quant_rate.n,
+        .mxfp4_split, .mxfp4_individual, .mxfp4_w123 => 4 * 16 + 4,
+        .fp8_individual => 8 * 16 + 4,
+        .bf16_individual, .bf16_fused, .bf16_split => if (c.quant_bits == 0) 16 * 16 else 0,
+        .quantized_split => 0,
+    };
+    const trunk_bits_x16: u32 = if (c.trunk_quant_rate) |r|
+        r.n
+    else if (c.fp8_block128_trunk)
+        8 * 16 + 2
+    else
+        0;
+    const loop_depth: u32 = if (c.loop.active) @max(c.loop.depth, 1) else 1;
+    const loop_core_layers: u32 = if (c.loop.active and c.loop.core_end > c.loop.core_start)
+        c.loop.core_end - c.loop.core_start
+    else
+        0;
+    return .{
+        .vocab_size = c.vocab_size,
+        .hidden_size = c.hidden_size,
+        .intermediate_size = c.intermediate_size,
+        .num_hidden_layers = c.num_hidden_layers,
+        .attn_layers = c.attnCacheLayerCount(),
+        .num_attention_heads = c.num_attention_heads,
+        .num_key_value_heads = c.num_key_value_heads,
+        .head_dim = c.head_dim,
+        .v_head_dim = c.v_head_dim,
+        .mla_q_lora_rank = c.mla_q_lora_rank,
+        .mla_kv_lora_rank = c.mla_kv_lora_rank,
+        .mla_qk_nope_head_dim = c.mla_qk_nope_head_dim,
+        .mla_qk_rope_head_dim = c.mla_qk_rope_head_dim,
+        .mla_v_head_dim = c.mla_v_head_dim,
+        .linear_num_key_heads = c.linear_num_key_heads,
+        .linear_num_value_heads = c.linear_num_value_heads,
+        .linear_key_head_dim = c.linear_key_head_dim,
+        .linear_value_head_dim = c.linear_value_head_dim,
+        .num_experts = c.num_experts,
+        .num_experts_per_tok = c.num_experts_per_tok,
+        .moe_layers = if (c.isMoe()) c.expertLayerCount() else 0,
+        .moe_intermediate_size = c.moe_intermediate_size,
+        .shared_expert_intermediate_size = c.shared_expert_intermediate_size,
+        .expert_hidden = c.expert_hidden,
+        .tie_word_embeddings = c.tie_word_embeddings,
+        .quant_bits = c.quant_bits,
+        .quant_group_size = c.quant_group_size,
+        .quant_has_biases = c.quant_mode.hasBiases(),
+        .expert_bits_x16 = expert_bits_x16,
+        .trunk_bits_x16 = trunk_bits_x16,
+        .bytes_resident = lm.bytes_resident,
+        .bytes_on_disk = lm.bytes_on_disk orelse 0,
+        .expert_streaming = c.expert_streaming,
+        .loop_depth = loop_depth,
+        .loop_core_layers = loop_core_layers,
+    };
+}
+
 pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
     if (active.len == 0) return;
     sch.beginTickJoined();
     defer sch.publishTickJoined();
     defer for (active) |s| s.clearEpochMoved();
-    return decodeTickRows(sch, active);
+
+    const m = sch.metrics;
+    var step_sw = if (m != null) io_util.Stopwatch.init(sch.io) else undefined;
+    const live_before: u64 = if (m) |mm| mm.generation_tokens_live.load() else 0;
+    var kv_bytes_before: u64 = 0;
+    var spec_buf: [sched_policy.MAX_BATCH_GROUP]metrics_mod.ModelBwSpec = undefined;
+    const cap_n: usize = if (m != null) @min(active.len, spec_buf.len) else 0;
+    if (m != null) {
+        for (active[0..cap_n], 0..) |s, i| {
+            spec_buf[i] = modelBwSpec(s.model);
+            kv_bytes_before +|= scheduler_mod.slotStateBytes(s);
+        }
+    }
+
+    try decodeTickRows(sch, active);
+
+    if (m) |mm| {
+        const emitted = mm.generation_tokens_live.load() -| live_before;
+        if (emitted > 0 and cap_n > 0) {
+            const step_ns = step_sw.read();
+            const joined: usize = @min(@as(usize, @intCast(sch.tick_joined_rows)), cap_n);
+            var weight_bytes: u64 = 0;
+            if (cap_n == 1) {
+                // One forward pass (plain or speculative verify round): dense weights counted ONCE, never * emitted.
+                const rows: u32 = @intCast(@min(emitted, std.math.maxInt(u32)));
+                weight_bytes = metrics_mod.estimateStepWeightBytes(spec_buf[0], rows);
+            } else if (joined >= 2) {
+                // Joined batch reads model weights ONCE for `joined` slots; remaining serial slots read once each.
+                weight_bytes +|= metrics_mod.estimateStepWeightBytes(spec_buf[0], @intCast(joined));
+                for (spec_buf[joined..cap_n]) |sp| {
+                    weight_bytes +|= metrics_mod.estimateStepWeightBytes(sp, 1);
+                }
+            } else {
+                const per_slot_rows: u32 = @intCast(@max(@as(u64, 1), @min(emitted / cap_n, std.math.maxInt(u32))));
+                for (spec_buf[0..cap_n]) |sp| {
+                    weight_bytes +|= metrics_mod.estimateStepWeightBytes(sp, per_slot_rows);
+                }
+            }
+            mm.recordDecodeStep(weight_bytes, kv_bytes_before, step_ns);
+        }
+    }
 }
 
 /// `runDecodeTick` for rows of a tick that is already running (the planner's, over the rows it has left).

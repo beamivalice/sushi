@@ -805,6 +805,9 @@ dialog.confirm .acts { display: flex; justify-content: flex-end; gap: var(--s2);
 #dashPanel .tile .v small { font-size: var(--fs-md); font-weight: 500; color: var(--text-2); }
 #dashPanel .tile .s.live { color: var(--ok); font-weight: 600; }
 #dashPanel .tile .dash-tile-vol { font-size: var(--fs-xs); color: var(--text-3); }
+#dashPanel .tile .dash-tile-ssd { font-size: var(--fs-xs); color: var(--text-2); }
+#dashPanel .tile .dash-tile-ssd.live { color: var(--info); font-weight: 600; }
+#dashPanel .tile .dash-tile-vol[hidden], #dashPanel .tile .dash-tile-ssd[hidden], #dashPanel .tile .ui-meter[hidden] { display: none; }
 
 #dashPanel .tiles-cmp { display: grid; grid-template-columns: 1fr 1fr; gap: var(--s3); }
 @media (max-width: 559px) { #dashPanel .tiles-cmp .tile:nth-child(5) { grid-column: span 2; } }
@@ -836,6 +839,7 @@ dialog.confirm .acts { display: flex; justify-content: flex-end; gap: var(--s2);
 #dashPanel .kpi-group[data-domain="cache"] .kpi-pip { background: var(--c2); }
 #dashPanel .kpi-group-tiles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); flex: 1; }
 #dashPanel .kpi-group[data-domain="throughput"] .kpi-group-tiles { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+#dashPanel .kpi-group[data-domain="hardware"] .kpi-group-tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 #dashPanel .kpi-group-tiles .tile { border: 0; border-radius: 0; border-right: 1px solid var(--border); padding: 13px var(--s4); background: transparent; display: flex; flex-direction: column; gap: 5px; }
 #dashPanel .kpi-group-tiles .tile:last-child { border-right: 0; }
 #dashPanel .kpi-group-tiles .tile:hover { background: color-mix(in srgb, var(--surface-2) 55%, transparent); }
@@ -845,6 +849,9 @@ dialog.confirm .acts { display: flex; justify-content: flex-end; gap: var(--s2);
   #dashPanel .kpi-group[data-domain="throughput"] .kpi-group-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   #dashPanel .kpi-group[data-domain="throughput"] .kpi-group-tiles .tile:nth-child(2) { border-right: 0; }
   #dashPanel .kpi-group[data-domain="throughput"] .kpi-group-tiles .tile:nth-child(n+3) { border-top: 1px solid var(--border); }
+  #dashPanel .kpi-group[data-domain="hardware"] .kpi-group-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #dashPanel .kpi-group[data-domain="hardware"] .kpi-group-tiles .tile:nth-child(2) { border-right: 0; }
+  #dashPanel .kpi-group[data-domain="hardware"] .kpi-group-tiles .tile:nth-child(3) { grid-column: 1 / -1; border-right: 0; border-top: 1px solid var(--border); }
 }
 @media (max-width: 559px) {
   #dashPanel .kpi-group-tiles .tile { padding: 11px var(--s3); }

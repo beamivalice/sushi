@@ -2131,6 +2131,74 @@ async function main() {
       assert.deepEqual(errors, []);
       await context.close();
     }
+
+    {
+      // Eff. Mem BW (% of SoC peak + unknown-SoC fallback) & live SSD Read GB/s meter in real Chromium + narrow layout.
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+      const page = await context.newPage();
+      const errors = [];
+      page.on('pageerror', (e) => errors.push(e.message));
+      await page.route(`${ORIGIN}/**`, (route) => route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: html }));
+      await page.addInitScript(() => {
+        localStorage.setItem('sushi-ui-mode', 'advanced');
+        const GiB = 1024 ** 3;
+        const now = Date.now();
+        window.__bwPoll = 0;
+        window.fetch = (input) => {
+          const url = typeof input === 'string' ? input : input.url;
+          if (url.startsWith('/v1/models')) return Promise.resolve(new Response(JSON.stringify({ data: [{ id: 'org/Test-MoE', state: 'ready', context_length: 32768 }] }), { status: 200, headers: { 'content-type': 'application/json' } }));
+          if (url.startsWith('/props')) return Promise.resolve(new Response(JSON.stringify({ memory: { available_bytes: 32 * GiB, total_bytes: 128 * GiB }, settings: { version: '1.9.0' } }), { status: 200, headers: { 'content-type': 'application/json' } }));
+          if (url.startsWith('/metrics.json')) {
+            window.__bwPoll += 1;
+            const p = window.__bwPoll;
+            return Promise.resolve(new Response(JSON.stringify({
+              history: { started_ms: now - 30_000, samples: [[now, 100 * p, 0, 1, 0, 0, 1, 92, 32 * 1024, 24 * GiB, 2 * GiB, 1500, 452_500, 4_800]] },
+              gauges: {
+                memory_mb: 32 * 1024, requests_running: 1, requests_decoding: 1, requests_waiting: 0,
+                gpu_utilization_pct: 92, gpu_clock_mhz: 1500, gpu_clock_max_mhz: 1620,
+                soc_peak_mem_bw_gbps: 614, decode_eff_bw_mbps: 452_500, ssd_read_mbps: 4_800,
+              },
+              counters: {
+                decode_steps_total: 10 * p,
+                decode_step_bytes_total: 181_000_000_000 * p,
+                decode_step_ns_total: 400_000_000 * p,
+              },
+              expert_stream: {
+                engines: 1, cache_bytes: 12 * GiB, forwards: 10 * p, forward_ns: 400_000_000 * p,
+                routes: 1000 * p, hits: 850 * p, fill_bytes: 2e9 * p, fill_ns: 4e7 * p,
+                ssd_read_bytes: 4_800_000_000 * p,
+              },
+              histograms: {}, requests: [], sessions: [],
+            }), { status: 200, headers: { 'content-type': 'application/json' } }));
+          }
+          return Promise.resolve(new Response('{}', { status: 200 }));
+        };
+      });
+      await page.goto(`${ORIGIN}/dashboard`, { waitUntil: 'domcontentloaded' });
+      await page.waitForFunction(() => /452\.5/.test(document.getElementById('dashTBw')?.textContent || ''));
+      const wide = await page.evaluate(() => ({
+        val: document.getElementById('dashTBw').innerText.replace(/\s+/g, ' ').trim(),
+        sub: document.getElementById('dashTBwS').innerText.trim(),
+        ssd: document.getElementById('dashTBwSsd').innerText.trim(),
+        ssdHidden: document.getElementById('dashTBwSsd').hidden,
+        tip: document.querySelector('[data-tile="bw"]').getAttribute('data-tip'),
+        hasDecodeWord: /\bdecode\b/i.test(document.getElementById('dashPanel').innerText),
+      }));
+      assert.equal(wide.val, '452.5 GB/s');
+      assert.equal(wide.sub, '74% of 614 GB/s · live');
+      assert.equal(wide.ssdHidden, false);
+      assert.match(wide.ssd, /GB\/s SSD$/);
+      assert.ok(wide.tip.includes('Estimated active weights + KV read per decode step (not hardware DRAM counters)'));
+      assert.equal(wide.hasDecodeWord, false, 'no visible "decode" word in Dashboard text');
+
+      // Narrow screen (390 px) must keep zero horizontal overflow with the 3-tile Hardware & Memory group.
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.waitForTimeout(200);
+      const overflow = await page.evaluate(() => document.getElementById('dashPanel').scrollWidth - document.getElementById('dashPanel').clientWidth);
+      assert.ok(overflow <= 0, `390 px Advanced view must not overflow horizontally (${overflow} px)`);
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
     console.log('Web UI dashboard: passed');
   } finally {
     await browser.close();
