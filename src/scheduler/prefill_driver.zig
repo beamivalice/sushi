@@ -316,12 +316,18 @@ pub fn shouldYieldBeforeFinish(
 }
 
 /// Priority scan state for `InferenceLoop.pickPrefillSlot`: tracks the highest-priority
-/// slot index across `cancelled > restoring > (whole ? started) > finishing (.prefix_done) > unstarted`.
+/// slot index across `cancelled > restoring > (whole ? started) > finishing (.prefix_done) > starved_started > unstarted`.
+/// `starved_started` only preempts `unstarted` (never started-vs-started `sched_policy.pickPrefill`) so
+/// continuous fresh arrivals cannot indefinitely starve an already-started prefill
+/// (`SchedProgress.starvation_trace`).
 pub const PrefillPriorityScan = struct {
     cancelled: ?usize = null,
     restoring: ?usize = null,
     finishing: ?usize = null,
     finishing_req_id: u64 = std.math.maxInt(u64),
+    starved_started: ?usize = null,
+    starved_passed: u32 = 0,
+    starved_req_id: u64 = std.math.maxInt(u64),
     unstarted: ?usize = null,
     unstarted_req_id: u64 = std.math.maxInt(u64),
     started: ?usize = null,
@@ -335,6 +341,19 @@ pub const PrefillPriorityScan = struct {
         is_restoring: bool,
         is_prefix_done: bool,
     ) void {
+        self.observeWithPassed(idx, request_id, is_cancelled, has_driver, is_restoring, is_prefix_done, 0);
+    }
+
+    pub fn observeWithPassed(
+        self: *PrefillPriorityScan,
+        idx: usize,
+        request_id: u64,
+        is_cancelled: bool,
+        has_driver: bool,
+        is_restoring: bool,
+        is_prefix_done: bool,
+        passed: u32,
+    ) void {
         if (self.cancelled == null and is_cancelled) self.cancelled = idx;
         if (has_driver) {
             if (is_restoring) self.restoring = idx;
@@ -343,6 +362,14 @@ pub const PrefillPriorityScan = struct {
                 self.finishing_req_id = request_id;
             }
             if (self.started == null) self.started = idx;
+            if (passed >= sched_policy.MAX_FRESH_PREFILL_PASSES and
+                (self.starved_started == null or passed > self.starved_passed or
+                    (passed == self.starved_passed and request_id < self.starved_req_id)))
+            {
+                self.starved_started = idx;
+                self.starved_passed = passed;
+                self.starved_req_id = request_id;
+            }
         } else {
             if (self.unstarted == null or request_id < self.unstarted_req_id) {
                 self.unstarted = idx;
@@ -356,7 +383,7 @@ pub const PrefillPriorityScan = struct {
             self.restoring orelse
             (if (whole_prefill) self.started else null) orelse
             self.finishing orelse
-            self.unstarted;
+            (if (self.unstarted != null) self.starved_started orelse self.unstarted else null);
     }
 };
 
@@ -1796,4 +1823,37 @@ test "prefill_driver: early cancel aborts restore, encode, and plan but lets chu
     }
     try testing.expect(!shouldAbortEarlyOnCancel(.chunks, true));
     try testing.expect(!shouldAbortEarlyOnCancel(.chunks, false));
+}
+
+test "prefill_driver: starvation_trace bound lets aged started prefill beat fresh arrivals (proof/sched-batch/SchedProgress.lean)" {
+    // Below bound: fresh unstarted arrival beats started prefill.
+    var under: PrefillPriorityScan = .{};
+    under.observeWithPassed(0, 1, false, true, false, false, sched_policy.MAX_FRESH_PREFILL_PASSES - 1);
+    under.observeWithPassed(1, 2, false, false, false, false, 0);
+    try testing.expectEqual(@as(?usize, 1), under.pick(false));
+
+    // At bound: aged started prefill beats fresh arrival so continuous fresh 1-token arrivals cannot starve it.
+    var aged: PrefillPriorityScan = .{};
+    aged.observeWithPassed(0, 1, false, true, false, false, sched_policy.MAX_FRESH_PREFILL_PASSES);
+    aged.observeWithPassed(1, 2, false, false, false, false, 0);
+    try testing.expectEqual(@as(?usize, 0), aged.pick(false));
+
+    // Among multiple starved started prefills, highest passed wins (earliest request_id breaks ties).
+    aged.observeWithPassed(2, 0, false, true, false, false, sched_policy.MAX_FRESH_PREFILL_PASSES);
+    try testing.expectEqual(@as(?usize, 2), aged.pick(false));
+    aged.observeWithPassed(3, 9, false, true, false, false, sched_policy.MAX_FRESH_PREFILL_PASSES + 1);
+    try testing.expectEqual(@as(?usize, 3), aged.pick(false));
+
+    // Without any unstarted arrival, started-vs-started still defers to `sched_policy.pickPrefill` (returns null).
+    var started_only: PrefillPriorityScan = .{};
+    started_only.observeWithPassed(0, 1, false, true, false, false, sched_policy.MAX_FRESH_PREFILL_PASSES + 5);
+    try testing.expectEqual(@as(?usize, null), started_only.pick(false));
+
+    // Finishing (`.prefix_done`), restoring, and cancelled still outrank `starved_started`.
+    aged.observeWithPassed(4, 10, false, true, false, true, 0);
+    try testing.expectEqual(@as(?usize, 4), aged.pick(false));
+    aged.observeWithPassed(5, 11, false, true, true, false, 0);
+    try testing.expectEqual(@as(?usize, 5), aged.pick(false));
+    aged.observeWithPassed(6, 12, true, false, false, false, 0);
+    try testing.expectEqual(@as(?usize, 6), aged.pick(false));
 }

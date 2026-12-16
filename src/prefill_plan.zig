@@ -211,6 +211,30 @@ pub fn tailMergeMaxFor(default_chunk: usize, adaptive_width: bool) usize {
     return if (adaptive_width) tailMergeMax(default_chunk) else TAIL_MERGE_MAX;
 }
 
+fn chunkBoundaryOrCap(
+    pos: usize,
+    prefix_len: usize,
+    default_chunk: usize,
+    want_ssm_cp: bool,
+    ssm_cp_stride: usize,
+    ssm_cp_offset: usize,
+) struct { end: usize, hit_boundary: bool } {
+    const end = @min(pos + default_chunk, prefix_len);
+    if (want_ssm_cp and ssm_cp_stride > 0) {
+        const abs_pos = pos + ssm_cp_offset;
+        const abs_end = end + ssm_cp_offset;
+        const next_boundary_abs = ((abs_pos / ssm_cp_stride) + 1) * ssm_cp_stride;
+        // `SchedProgress.boundary_strict`: on a positive stride with representable arithmetic,
+        // `next_boundary_abs > abs_pos` always holds.
+        if (next_boundary_abs < abs_end) {
+            // A stride boundary lands inside this chunk — end exactly on it
+            // (never tail-merge past it; the boundary IS the snapshot point).
+            return .{ .end = next_boundary_abs - ssm_cp_offset, .hit_boundary = true };
+        }
+    }
+    return .{ .end = end, .hit_boundary = false };
+}
+
 pub fn nextChunkEnd(
     pos: usize,
     prefix_len: usize,
@@ -221,34 +245,26 @@ pub fn nextChunkEnd(
     // Is the per-chunk adaptive width live for this prefill? Only then does the merge bound scale.
     adaptive_width: bool,
 ) usize {
-    var end = @min(pos + default_chunk, prefix_len);
-    if (want_ssm_cp and ssm_cp_stride > 0) {
-        const abs_pos = pos + ssm_cp_offset;
-        const abs_end = end + ssm_cp_offset;
-        const next_boundary_abs = ((abs_pos / ssm_cp_stride) + 1) * ssm_cp_stride;
-        if (next_boundary_abs > abs_pos and next_boundary_abs < abs_end) {
-            // A stride boundary lands inside this chunk — end exactly on it
-            // (never tail-merge past it; the boundary IS the snapshot point).
-            return next_boundary_abs - ssm_cp_offset;
-        }
-    }
-    if (end < prefix_len and prefix_len - end < tailMergeMaxFor(default_chunk, adaptive_width)) {
+    const base = chunkBoundaryOrCap(pos, prefix_len, default_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset);
+    if (base.hit_boundary) return base.end;
+    if (base.end < prefix_len and prefix_len - base.end < tailMergeMaxFor(default_chunk, adaptive_width)) {
         // Absorb a tiny tail instead of paying a full graph build + eval
         // barrier for a few tokens. With checkpointing active this can only
         // extend within a boundary-free span (the boundary case returned
         // above), so at most a snapshot < TAIL_MERGE_MAX tokens before the
         // end is skipped — and the always-on end-of-prompt snapshot lands
         // right there anyway.
-        end = prefix_len;
+        return prefix_len;
     }
-    return end;
+    return base.end;
 }
 
 /// `nextChunkEnd` where the load fixed its chunk (`ModelConfig.static_prefill_chunk`, D4): no tail is merged, so every
 /// forward is the chunk or the one shorter tail its arena is planned for.
 pub fn chunkEndFor(fixed: bool, pos: usize, prefix_len: usize, default_chunk: usize, want_ssm_cp: bool, ssm_cp_stride: usize, ssm_cp_offset: usize, adaptive_width: bool) usize {
-    const end = nextChunkEnd(pos, prefix_len, default_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, adaptive_width);
-    return if (fixed) @min(end, pos + default_chunk) else end;
+    // `SchedProgress.fixed_shortcut`: fixed widths skip tail merging after checkpoint alignment.
+    if (fixed) return chunkBoundaryOrCap(pos, prefix_len, default_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset).end;
+    return nextChunkEnd(pos, prefix_len, default_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, adaptive_width);
 }
 
 /// One prefill's forwards as the chunk loop cuts them (`nextChunkEnd`), each `next` the next forward's rows.
@@ -1043,4 +1059,24 @@ test "prefill_plan: effectiveCaptureGrid lifts CED interior checkpoints to 32768
     try t.expectEqualSlices(usize, &.{ 32768, 65536, 98304 }, captured_points[0..n_points]);
     try t.expectEqual(@as(usize, 9), skipped_decoder_chunks);
     try t.expect(endSnapshotTaken(prompt_len, false, SSM_SNAPSHOT_BACKOFF));
+}
+
+test "prefill_plan: fixed_shortcut matches clamped nextChunkEnd across grids and tails (proof/sched-batch/SchedProgress.lean)" {
+    const t = testing;
+    for ([_]usize{ 0, 128, 512, 1000 }) |pos| {
+        for ([_]usize{ 512, 2048 }) |chunk| {
+            for ([_]usize{ pos + chunk + 1, pos + chunk + 100, pos + chunk + 700 }) |prefix_len| {
+                for ([_]usize{ 0, 256, 1024, 4096 }) |stride| {
+                    for ([_]usize{ 0, 17, 500 }) |off| {
+                        for ([_]bool{ false, true }) |adaptive| {
+                            const want = stride > 0;
+                            const fast = chunkEndFor(true, pos, prefix_len, chunk, want, stride, off, adaptive);
+                            const ref = @min(nextChunkEnd(pos, prefix_len, chunk, want, stride, off, adaptive), pos + chunk);
+                            try t.expectEqual(ref, fast);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
