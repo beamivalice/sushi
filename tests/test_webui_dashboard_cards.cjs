@@ -1047,6 +1047,124 @@ function collectElements(root, pred, out = []) {
     assert.doesNotMatch(styles, /font-size:\s*\d+(?:\.\d+)?px/, 'styles.css strictly uses --fs-* tokens');
   }
 
+  // 8. Eff. Mem BW (% of SoC peak + unknown-SoC fallback) & Live Measured SSD Read GB/s meter
+  {
+    // 8.0 Deterministic pure math check via node:vm (Δbytes/Δns for Eff. Mem BW + Δssd_read_bytes/Δt for SSD GB/s)
+    const eStart = dashSrc.indexOf('function expertStream(');
+    const eEnd = dashSrc.indexOf('function push(', eStart);
+    assert.ok(eStart > 0 && eEnd > eStart, 'dashboard.js defines expertStream and computeBandwidth');
+    const bwCtx = vm.createContext({});
+    vm.runInContext(dashSrc.slice(eStart, eEnd) + '\nthis.expertStream = expertStream; this.computeBandwidth = computeBandwidth;', bwCtx);
+
+    const ex1 = bwCtx.expertStream({ engines: 1, cache_bytes: 12e9, forwards: 10, forward_ns: 4e8, routes: 1000, hits: 850, fill_bytes: 2e9, fill_ns: 4e7, ssd_read_bytes: 4_000_000_000 }, null, 10_000);
+    const bw1 = bwCtx.computeBandwidth({
+      gauges: { requests_decoding: 1, requests_running: 1, soc_peak_mem_bw_gbps: 614, decode_eff_bw_mbps: 400_000, ssd_read_mbps: 4_800 },
+      counters: { decode_steps_total: 10, decode_step_bytes_total: 181_000_000_000, decode_step_ns_total: 400_000_000 },
+      expert_stream: { engines: 1, forwards: 10 },
+    }, ex1, null, 10_000);
+    assert.equal(bw1.effGbps, 400, 'first poll while decoding uses server rolling gauge');
+    assert.equal(bw1.live, true);
+    assert.equal(bw1.ssdGbps, 4.8, 'first poll while streaming uses server rolling SSD gauge');
+
+    const ex2 = bwCtx.expertStream({ engines: 1, cache_bytes: 12e9, forwards: 20, forward_ns: 8e8, routes: 1200, hits: 1000, fill_bytes: 4e9, fill_ns: 8e7, ssd_read_bytes: 13_600_000_000 }, ex1, 12_000);
+    const bw2 = bwCtx.computeBandwidth({
+      gauges: { requests_decoding: 1, requests_running: 1, soc_peak_mem_bw_gbps: 614, decode_eff_bw_mbps: 400_000, ssd_read_mbps: 0 },
+      counters: { decode_steps_total: 20, decode_step_bytes_total: 362_000_000_000, decode_step_ns_total: 800_000_000 },
+      expert_stream: { engines: 1, forwards: 20 },
+    }, ex2, bw1, 12_000);
+    assert.ok(Math.abs(bw2.effGbps - 452.5) < 1e-9, `step delta 181GB / 400ms = 452.5 GB/s, got ${bw2.effGbps}`);
+    assert.equal(bw2.live, true);
+    assert.ok(Math.abs(bw2.pctPeak - (100 * 452.5 / 614)) < 1e-9, '% of M5 Max 614 GB/s peak');
+    assert.ok(Math.abs(bw2.ssdGbps - 4.8) < 1e-9, `Δssd_read_bytes 9.6GB / 2s = 4.8 GB/s SSD, got ${bw2.ssdGbps}`);
+
+    // Load-time 93 GB spike guard (#1104): engine 0 -> 1 with 93 GB read & 0 forwards must NOT emit a 46.5 GB/s spike!
+    const exIdle0 = bwCtx.expertStream({ engines: 0, cache_bytes: 0, forwards: 0, forward_ns: 0, routes: 0, hits: 0, fill_bytes: 0, fill_ns: 0, ssd_read_bytes: 0 }, null, 20_000);
+    const bwIdle0 = bwCtx.computeBandwidth({ gauges: { requests_running: 0, ssd_read_mbps: 0 }, counters: {}, expert_stream: { engines: 0, forwards: 0 } }, exIdle0, null, 20_000);
+    const exLoaded = bwCtx.expertStream({ engines: 1, cache_bytes: 12e9, forwards: 0, forward_ns: 0, routes: 0, hits: 0, fill_bytes: 0, fill_ns: 0, ssd_read_bytes: 93_000_000_000 }, exIdle0, 22_000);
+    const bwLoaded = bwCtx.computeBandwidth({ gauges: { requests_running: 0, ssd_read_mbps: 0 }, counters: {}, expert_stream: { engines: 1, forwards: 0 } }, exLoaded, bwIdle0, 22_000);
+    assert.equal(bwLoaded.ssdGbps, 0, '93 GB load-time resident expert reads must not spike SSD Read GB/s');
+
+    const { document: d8, dash: dash8 } = bootDashboardHarness();
+    const baseNow = 1_700_001_000_000;
+    const bwTile = d8.querySelector('[data-tile="bw"]');
+    assert.ok(bwTile, 'Hardware & Memory group includes Eff. Mem BW tile');
+    assert.ok(
+      bwTile.getAttribute('data-tip').includes('Estimated active weights + KV read per decode step (not hardware DRAM counters)'),
+      'Eff. Mem BW tooltip explains step-based estimate and disclaims hardware DRAM counters',
+    );
+
+    // 8A. Idle before any decode: '-' with hidden SSD line, SoC peak noted when known
+    dash8.update({
+      history: { started_ms: baseNow - 60_000, samples: [] },
+      gauges: { requests_running: 0, requests_waiting: 0, gpu_utilization_pct: 4, memory_mb: 16 * 1024, soc_peak_mem_bw_gbps: 614, decode_eff_bw_mbps: 0, ssd_read_mbps: 0 },
+      counters: { decode_steps_total: 0, decode_step_bytes_total: 0, decode_step_ns_total: 0 },
+      histograms: {},
+      expert_stream: { engines: 0, cache_bytes: 0, forwards: 0, forward_ns: 0, routes: 0, hits: 0, fill_bytes: 0, fill_ns: 0, ssd_read_bytes: 0 },
+      requests: [],
+      sessions: [],
+    }, true);
+    assert.equal(d8.getElementById('dashTBw').textContent, '-');
+    assert.equal(d8.getElementById('dashTBwMeter').hidden, false, 'meter visible when SoC peak is known');
+    assert.equal(d8.getElementById('dashTBwS').textContent, 'idle · 614 GB/s peak');
+    assert.equal(d8.getElementById('dashTBwSsd').hidden, true, 'SSD read rate hidden when not streaming');
+    assert.equal(d8.getElementById('dashCmMemBw').hidden, true, 'compact BW subline hidden when idle with no data');
+
+    // 8B. Active decode + active SSD expert streaming (fresh process start so first poll uses server rolling gauges)
+    dash8.update({
+      history: { started_ms: baseNow - 50_000, samples: [] },
+      gauges: { requests_running: 1, requests_decoding: 1, requests_waiting: 0, gpu_utilization_pct: 96, memory_mb: 32 * 1024, soc_peak_mem_bw_gbps: 614, decode_eff_bw_mbps: 452_500, ssd_read_mbps: 4_800 },
+      counters: { decode_steps_total: 10, decode_step_bytes_total: 181_000_000_000, decode_step_ns_total: 400_000_000 },
+      histograms: {},
+      expert_stream: { engines: 1, cache_bytes: 12 * 1024 ** 3, forwards: 10, forward_ns: 4e8, routes: 1000, hits: 850, fill_bytes: 2e9, fill_ns: 4e7, ssd_read_bytes: 4_000_000_000 },
+      requests: [],
+      sessions: [],
+    }, false);
+    assert.equal(d8.getElementById('dashTBw').textContent, '452.5 GB/s');
+    assert.equal(d8.getElementById('dashTBwS').textContent, '74% of 614 GB/s · live');
+    assert.equal(d8.getElementById('dashTBwS').classList.contains('live'), true);
+    assert.equal(d8.getElementById('dashTBwMeter').dataset.pct, '74');
+    assert.equal(d8.getElementById('dashTBwSsd').hidden, false, 'SSD read line shown while streaming');
+    assert.equal(d8.getElementById('dashTBwSsd').textContent, '4.8 GB/s SSD');
+    assert.equal(d8.getElementById('dashTBwSsd').classList.contains('live'), true);
+    assert.equal(d8.getElementById('dashCmMemBw').hidden, false, 'compact BW subline visible when active');
+    assert.ok(d8.getElementById('dashCmMemBw').textContent.includes('452.5 GB/s (74%)'));
+    assert.ok(d8.getElementById('dashCmMemBw').textContent.includes('4.8 GB/s SSD'));
+    assert.ok(d8.getElementById('dashExpertsStats').textContent.includes('4.8 GB/s SSD'));
+    assert.equal(/\bdecode\b/i.test(d8.getElementById('dashPanel').textContent), false, 'no visible "decode" word even with Eff. Mem BW active');
+
+    // 8C. Idle after completed decode: retains last Eff. Mem BW without live badge
+    dash8.update({
+      history: { started_ms: baseNow - 50_000, samples: [] },
+      gauges: { requests_running: 0, requests_decoding: 0, requests_waiting: 0, gpu_utilization_pct: 5, memory_mb: 32 * 1024, soc_peak_mem_bw_gbps: 614, decode_eff_bw_mbps: 452_500, ssd_read_mbps: 0 },
+      counters: { decode_steps_total: 10, decode_step_bytes_total: 181_000_000_000, decode_step_ns_total: 400_000_000 },
+      histograms: {},
+      expert_stream: { engines: 1, cache_bytes: 12 * 1024 ** 3, forwards: 10, forward_ns: 4e8, routes: 1000, hits: 850, fill_bytes: 2e9, fill_ns: 4e7, ssd_read_bytes: 4_000_000_000 },
+      requests: [],
+      sessions: [],
+    }, false);
+    assert.equal(d8.getElementById('dashTBw').textContent, '452.5 GB/s');
+    assert.equal(d8.getElementById('dashTBwS').textContent, '74% of 614 GB/s · last gen');
+    assert.equal(d8.getElementById('dashTBwS').classList.contains('live'), false);
+
+    // 8D. Unknown SoC peak (soc_peak_mem_bw_gbps: 0): shows GB/s alone without '%' and hides peak meter
+    dash8.update({
+      history: { started_ms: baseNow - 30_000, samples: [] },
+      gauges: { requests_running: 1, requests_decoding: 1, requests_waiting: 0, gpu_utilization_pct: 88, memory_mb: 16 * 1024, soc_peak_mem_bw_gbps: 0, decode_eff_bw_mbps: 312_400, ssd_read_mbps: 0 },
+      counters: { decode_steps_total: 20, decode_step_bytes_total: 312_400_000_000, decode_step_ns_total: 1_000_000_000 },
+      histograms: {},
+      expert_stream: { engines: 0, cache_bytes: 0, forwards: 0, forward_ns: 0, routes: 0, hits: 0, fill_bytes: 0, fill_ns: 0, ssd_read_bytes: 0 },
+      requests: [],
+      sessions: [],
+    }, true);
+    assert.equal(d8.getElementById('dashTBw').textContent, '312.4 GB/s');
+    assert.equal(d8.getElementById('dashTBwMeter').hidden, true, 'meter hidden when SoC peak is unknown');
+    assert.equal(d8.getElementById('dashTBwS').textContent, 'live');
+    assert.equal(d8.getElementById('dashTBwS').textContent.includes('%'), false, 'no % shown when SoC peak is unknown');
+    assert.equal(d8.getElementById('dashTBwSsd').hidden, true, 'SSD read line hidden when not streaming');
+    assert.equal(d8.getElementById('dashCmMemBw').textContent, 'Eff. Mem BW 312.4 GB/s');
+    assert.equal(d8.getElementById('dashCmMemBw').textContent.includes('%'), false);
+  }
+
   // Flush any remaining cancel timers harmlessly
   for (const t of timers) if (!t.cleared && t.ms === 2000) t.fn();
 
