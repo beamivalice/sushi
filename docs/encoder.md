@@ -282,13 +282,16 @@ The capture is the standard GPTQ loop, one layer at a time, and the whole model 
    forwards the stored hidden state to give layer L+1's input.
 
 A layer runs bank by bank (`--batch` experts, default 16): the gate and up projections of a group, then the group's down
-projections. While the GPU searches one bank, the main thread computes the Hessians of the bank two ahead, one expert per
-LDLQ step on a second GPU stream, and a host thread reads, regularizes, rotates and factors the banks ahead. The LDLQ runs
-each bank as two lanes, so one lane's 16-row step searches while the host feeds back the other's, and the rows a finished
-chunk updates beyond the next chunk are fed on worker threads while the main thread waits for the GPU. A tensor's bytes
-do not depend on the batch size. `bento pack` logs the stage times of every layer: `hessian`, `scale`, `feedback`,
-`search` and `pack` are the main thread's wall time (`hessian` mostly overlaps the search), `wait` is the time it waited
-for host work, and `read` and `prep` are that host work, overlapped with the rest.
+projections. For ordinary routed captures, a preparation thread gathers rows and forms FP32 Grams with Apple Accelerate
+while the GPU searches the current bank. Up to eight workers process independent experts, each requesting single-threaded
+BLAS. The compensated target keeps its foreground Metal path. Reduction order can change rounded weights, so
+capture-based packs include the Gram backend in their resume key. To resume an older Metal run, set
+`SUSHI_ENCODER_CPU_HESSIAN=0`. Compare quality on separately generated packs.
+
+Large W16 PAIR1 banks can search one lane while the CPU feeds back the other. Each lane owns its failure list and scratch
+through [pinned recovery](engine-exl3-encoder.md#pair1-pair-search). The feed pool copies finished tensors into disjoint
+bank slices and joins before decode or slot reuse. Stage times overlap. In particular, `hessian`, `read` and `prep`
+can run during `search`, and `wait` reports time spent joining the preparation thread.
 
 Layer 0 of Qwen3.8-Flash-Next, K2.5 MCG w15, 65536 calibration tokens, commit 6ed88b95, quiet box, fans max, GPU lock,
 `taskpolicy -a`, one run each (same bytes at every batch):

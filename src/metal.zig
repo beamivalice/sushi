@@ -1548,6 +1548,7 @@ fn probeMetal4Inner(raw: id) error{ MetalUnavailable, OutOfMemory }!*M4State {
             .{ "setArgumentTable:", "v@:@" },
             .{ "dispatchThreads:threadsPerThreadgroup:", "v@:{?=QQQ}{?=QQQ}" },
             .{ "dispatchThreadgroups:threadsPerThreadgroup:", "v@:{?=QQQ}{?=QQQ}" },
+            .{ "dispatchThreadgroupsWithIndirectBuffer:threadsPerThreadgroup:", "v@:Q{?=QQQ}" },
             .{ "barrierAfterQueueStages:beforeStages:visibilityOptions:", "v@:QQQ" },
             .{ "barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:", "v@:QQQ" },
             .{ "waitForFence:beforeEncoderStages:", "v@:@Q" },
@@ -2569,8 +2570,12 @@ pub const Buffer = struct {
         return 0;
     }
 
+    pub fn length(b: Buffer) usize {
+        return send(usize, b.raw, "length", .{});
+    }
+
     pub fn bytes(b: Buffer) []u8 {
-        return send([*]u8, b.raw, "contents", .{})[0..send(usize, b.raw, "length", .{})];
+        return send([*]u8, b.raw, "contents", .{})[0..b.length()];
     }
 
     /// The bytes Metal holds for it: its length rounded to the device's pages.
@@ -3038,6 +3043,27 @@ pub const Pass = struct {
         }
         sendSel(void, p.encoder, replay_sels.dispatch_groups, .{ grid, group });
         if (p.m4) |slot| slot.endDispatchTimestamp(p.encoder, ts_idx0, slot.cur_pso_id, 0, grid, group, true);
+    }
+
+    /// Direct encoder only. The GPU supplies three consecutive u32 threadgroup counts.
+    pub fn dispatchGroupsIndirect(p: Pass, args: Buffer, offset: usize, group: Size) void {
+        if (p.rec != null) @panic("metal: indirect dispatch cannot be recorded");
+        if (offset % 4 != 0 or args.length() -| offset < 12) @panic("metal: invalid indirect dispatch range");
+        const address = std.math.add(u64, args.gpuAddress(), offset) catch @panic("metal: indirect address overflow");
+        if (address % 4 != 0) @panic("metal: misaligned indirect address");
+        if (p.m4) |slot| {
+            if (args.set == no_set and args.raw != null) slot.trackExternal(args.raw);
+            if (slot.serial) {
+                if (slot.serial_dispatched) p.memoryBarrier();
+                slot.serial_dispatched = true;
+            }
+            const ts = slot.beginDispatchTimestamp(p.encoder);
+            send(void, p.encoder, "dispatchThreadgroupsWithIndirectBuffer:threadsPerThreadgroup:", .{ address, group });
+            // Grid is unknown on the CPU.
+            slot.endDispatchTimestamp(p.encoder, ts, slot.cur_pso_id, 0, .{ .x = 0 }, group, true);
+        } else {
+            send(void, p.encoder, "dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:", .{ args.raw, offset, group });
+        }
     }
 
     /// Ends the encoding and drops the command buffer without running it.

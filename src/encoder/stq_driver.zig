@@ -618,6 +618,7 @@ pub fn hashCommonRevisionPrefix(
     if (plan) |p| h.update(&p.sha256);
     h.update(std.mem.asBytes(&seed));
     h.update(@tagName(codes));
+    if (codes == .capture) h.update(hessians.gramTag());
     h.update(@tagName(expert_dec.codebook));
     const win_bits: u8 = if (expert_dec.window == .w16_18) 0 else expert_dec.window.bits();
     h.update(std.mem.asBytes(&win_bits));

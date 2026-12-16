@@ -243,6 +243,37 @@ pub fn build(b: *std.Build) void {
     test_host_step.dependOn(lint_step);
     const count_guard = addCountGuard(b, target);
 
+    // Keep GPU tests out of the host binary even when the runtime filter is broad.
+    const cpu_filters = [_][]const u8{ "test.pair_kernel:", "test.hessians_cpu:", "test.metal_search_cpu:", "test.convert: nonfinite Hessian", "test.dsv41 fisher resume key" };
+    const encoder_host_name = "test-host-encoder";
+    runs.registerKnown(encoder_host_name, .{ "test-host", null, null });
+    const run_encoder_host = if (test_filter) |u| tp.filesMatchUserFilter(
+        b,
+        "src/encoder",
+        &.{ "convert", "dsv41", "hessians", "metal_search", "pair_kernel" },
+        b.fmt("*{s}", .{std.mem.join(b.allocator, "\n*", &cpu_filters) catch @panic("OOM")}),
+        u,
+    ) else true;
+    if (run_encoder_host and runs.isSelected(encoder_host_name, .{ "test-host", null, null })) {
+        const encoder_host = b.addTest(.{
+            .name = encoder_host_name,
+            .root_module = encoder_nomlx_mod,
+            .filters = &cpu_filters,
+            .test_runner = testRunner(b),
+            .max_rss = 7 * tp.gib,
+        });
+        const run = b.addRunArtifact(encoder_host);
+        run.has_side_effects = true;
+        run.setName("run " ++ encoder_host_name);
+        run.addArg("--env=SUSHI_TEST_STEP=" ++ encoder_host_name);
+        if (user_filter_env) |uf| run.addArg(b.fmt("--env=SUSHI_TEST_FILTER={s}", .{uf}));
+        if (test_log) |path| run.addArg(b.fmt("--env=SUSHI_TEST_LOG={s}", .{path}));
+        tp.addLaneArgs(b, run, .cpu, slot_caps);
+        run.step.max_rss = tp.host_run_gib * tp.gib;
+        test_host_step.dependOn(&run.step);
+        if (test_filter == null) test_host_step.dependOn(countGuard(b, count_guard, encoder_host));
+    }
+
     const all_host_paths = tp.allHostPaths(b, folders);
     for (tp.host_buckets) |bucket| {
         const bucket_paths = tp.hostBucketPaths(b, bucket, folders, archs);

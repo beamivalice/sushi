@@ -56,6 +56,10 @@ Every test has exactly one of these purposes. A test that fits none is not writt
 | gpu | Metal kernels on small synthetic tensors; the first line is `try mlx.requireGpu();` | `zig build test` |
 | pack | needs a fixture or pack named by an env var; skips when it is unset | `zig build test` with the env set |
 
+- `test-host-encoder` compiles an explicit subset of the MLX-free encoder tests for `test-host`. Keep its
+  `pair_kernel:`, `hessians_cpu:`, `metal_search_cpu:`, Hessian diagonal and resume key tests CPU-only.
+  `build-encoder-nomlx` compiles the
+  complete encoder test binary without executing it.
 - `zig build test-host` builds `src/tests_host.zig`, a root that links no MLX: a file in it that reaches MLX fails the
   link. The build reads that root's imports, and each arch folder's `pub const host_tests` in its `arch_tests.zig`, as the
   host list, and no MLX domain may also select a host file's tests. An arch's other test files are its `pub const

@@ -8,12 +8,27 @@ const source = @import("source.zig");
 const stages_mod = @import("stages.zig");
 
 const metal = metal_ctx.metal;
+const blas = @import("gptq.zig");
+const row_major = 101;
+const lower = 122;
+const no_trans = 111;
+const trans = 112;
+extern "c" fn cblas_ssyrk(order: c_int, uplo: c_int, transpose: c_int, n: c_int, k: c_int, alpha: f32, a: [*]const f32, lda: c_int, beta: f32, c: [*]f32, ldc: c_int) void;
 
 /// Returns whether `SUSHI_ENCODER_ALLOW_TF32` is explicitly enabled (unset, `""`, `"0"`, `"false"` are disabled).
 /// Direct-Metal FP32 Hessians always execute in exact IEEE-754 FP32 (`MTLMathModeSafe`); on DSv41 BF16
 /// captures this flag also opts into the MXFP4->BF16 down-projection fast path.
 pub fn allowTf32() bool {
     return metal_search.envEnabled("SUSHI_ENCODER_ALLOW_TF32");
+}
+
+// Different FP32 reduction orders can change the rounded pack. Preserve the legacy Metal key.
+pub fn gramTag() []const u8 {
+    return if (useCpuGrams()) "|gram=accelerate" else "";
+}
+
+fn useCpuGrams() bool {
+    return metal_search.defaultOn(std.c.getenv("SUSHI_ENCODER_CPU_HESSIAN"));
 }
 
 pub const Error = error{
@@ -29,6 +44,8 @@ pub const RowsHessians = struct {
     mtp: bool,
     geom: convert.Geometry,
     x: metal_ops.MatrixView,
+    /// Borrowed for the lifetime of x. Workers never call into Metal.
+    host_bytes: []const u8,
     /// The same tokens' rows on the BF16 path, for the compensated target (`target.zig`); routing stays `x`'s.
     xf: ?metal_ops.MatrixView = null,
     /// The down projections' own rows and routing, when they differ from gate/up's.
@@ -53,7 +70,11 @@ pub const RowsHessians = struct {
         ids: []const i32,
         topk: usize,
     ) !RowsHessians {
-        if (x.cols != geom.hidden or topk == 0 or ids.len != x.rows * topk) return error.HessianBadShape;
+        if (x.cols != geom.hidden or topk == 0 or x.rows > std.math.maxInt(i32) or
+            geom.hidden > std.math.maxInt(c_int) or geom.inter > std.math.maxInt(c_int) or
+            ids.len % topk != 0 or ids.len / topk != x.rows) return error.HessianBadShape;
+        const bytes = x.buf.bytes();
+        if (x.byte_offset > bytes.len or x.rows > (bytes.len - x.byte_offset) / x.dtype.itemsize() / @max(1, x.cols)) return error.HessianBadShape;
         const ctx = try metal_ctx.default();
         const allow_bf16 = !builtin.is_test and allowTf32();
         const max_rows: usize = if (!builtin.is_test) blk: {
@@ -85,6 +106,7 @@ pub const RowsHessians = struct {
             .mtp = mtp,
             .geom = geom,
             .x = x,
+            .host_bytes = bytes[x.byte_offset..][0..x.byteLen()],
             .starts = starts,
             .order = order,
             .max_rows = max_rows,
@@ -99,7 +121,146 @@ pub const RowsHessians = struct {
 
     pub fn hessianSource(self: *RowsHessians) convert.HessianSource {
         if (self.xf != null) return .{ .ctx = self, .gate_up = gateUp, .down = down, .gate_up_target = gateUpTarget, .down_target = downTarget };
+        if (useCpuGrams()) {
+            return .{ .ctx = self, .gate_up = gateUpCpu, .down = downCpu, .batch_gate_up = batchGateUpCpu, .batch_down = batchDownCpu, .cpu_background = true };
+        }
+        return self.metalSource();
+    }
+
+    fn metalSource(self: *RowsHessians) convert.HessianSource {
         return .{ .ctx = self, .gate_up = gateUp, .down = down, .batch_gate_up = batchGateUp, .batch_down = batchDown };
+    }
+
+    fn gateUpCpu(ctx: *anyopaque, expert: usize, out: []f32) anyerror!u64 {
+        const self: *RowsHessians = @ptrCast(@alignCast(ctx));
+        return self.gramCpu(expert, out, false);
+    }
+
+    fn downCpu(ctx: *anyopaque, expert: usize, out: []f32) anyerror!u64 {
+        return downOf(ctx).gramCpu(expert, out, true);
+    }
+
+    fn gramCpu(self: *const RowsHessians, expert: usize, out: []f32, is_down: bool) !u64 {
+        const hid = self.geom.hidden;
+        const inter = self.geom.inter;
+        const n = if (is_down) inter else hid;
+        if (expert >= self.geom.experts) return error.HessianExpertOutOfRange;
+        if (out.len != n * n) return error.HessianBadShape;
+        const total = self.starts[expert + 1] - self.starts[expert];
+        if (total == 0) {
+            @memset(out, 0);
+            return 0;
+        }
+        const eff: usize = @intCast(self.effectiveRows(total));
+        if (eff > std.math.maxInt(c_int)) return error.HessianBadShape;
+        const a = self.allocator;
+        const idx = try a.alloc(i32, eff);
+        defer a.free(idx);
+        _ = self.fillRoutedIndices(expert, idx);
+        const x = try a.alloc(f32, eff * hid);
+        defer a.free(x);
+        const row_bytes = hid * self.x.dtype.itemsize();
+        for (idx, 0..) |id, r| {
+            const bytes = self.host_bytes[@as(usize, @intCast(id)) * row_bytes ..][0..row_bytes];
+            const dst = x[r * hid ..][0..hid];
+            switch (self.x.dtype) {
+                .f32 => @memcpy(std.mem.sliceAsBytes(dst), bytes),
+                .bf16 => for (dst, std.mem.bytesAsSlice(u16, bytes)) |*v, bits| {
+                    v.* = @bitCast(@as(u32, bits) << 16);
+                },
+            }
+        }
+
+        const scope = blas.BlasSingleThreadScope.enter(true);
+        defer scope.exit();
+        const act = if (is_down) try a.alloc(f32, eff * inter) else x;
+        defer if (is_down) a.free(act);
+        if (is_down) {
+            // Public weights are [hidden, inter]. Reuse one weight buffer and overwrite G with SwiGLU.
+            const w = try a.alloc(f32, hid * inter);
+            defer a.free(w);
+            const up = try a.alloc(f32, act.len);
+            defer a.free(up);
+            const k: c_int = @intCast(hid);
+            const j: c_int = @intCast(inter);
+            for ([_]source.ProjRole{ .gate, .up }, [_][]f32{ act, up }) |role, dst| {
+                try self.src.readExpertPublic(a, self.arch, self.layer, self.mtp, role, expert, hid, inter, w);
+                blas.cblas_sgemm(row_major, no_trans, no_trans, @intCast(eff), j, k, 1, x.ptr, k, w.ptr, j, 0, dst.ptr, j);
+            }
+            const limit = self.limit;
+            for (act, up) |*g, u| {
+                const gc = if (limit > 0 and !self.post_silu_clamp and g.* > limit) limit else g.*;
+                const s = if (gc <= -88) 0 else gc / (1 + @exp(-gc));
+                const sc = if (limit > 0 and self.post_silu_clamp and s > limit) limit else s;
+                g.* = sc * (if (limit > 0) std.math.clamp(u, -limit, limit) else u);
+            }
+        }
+        const dim: c_int = @intCast(n);
+        cblas_ssyrk(row_major, lower, trans, dim, @intCast(eff), self.gramScale(total), act.ptr, dim, 0, out.ptr, dim);
+        // Block the transpose so strided reads stay cache-local on wide hidden layers.
+        var base: usize = 0;
+        while (base < n) : (base += 32) {
+            for (0..@min(n, base + 32)) |r| {
+                for (@max(base, r + 1)..@min(n, base + 32)) |c| out[r * n + c] = out[c * n + r];
+            }
+        }
+        return eff;
+    }
+
+    fn batchGateUpCpu(ctx: *anyopaque, experts: []const u32, outs: []f32, rows_out: []u64) anyerror!void {
+        const self: *RowsHessians = @ptrCast(@alignCast(ctx));
+        try self.batchCpu(experts, outs, rows_out, false);
+    }
+
+    fn batchDownCpu(ctx: *anyopaque, experts: []const u32, outs: []f32, rows_out: []u64) anyerror!void {
+        try downOf(ctx).batchCpu(experts, outs, rows_out, true);
+    }
+
+    fn batchCpu(self: *const RowsHessians, experts: []const u32, outs: []f32, rows_out: []u64, is_down: bool) !void {
+        const n = if (is_down) self.geom.inter else self.geom.hidden;
+        const stride = n * n;
+        if (rows_out.len != experts.len or stride == 0 or outs.len % stride != 0 or outs.len / stride != experts.len) return error.HessianBadShape;
+        var active: usize = 0;
+        for (experts) |e| {
+            if (e >= self.geom.experts) return error.HessianExpertOutOfRange;
+            if (self.starts[e + 1] != self.starts[e]) active += 1;
+        }
+        if (active == 0) {
+            @memset(rows_out, 0);
+            @memset(outs, 0);
+            return;
+        }
+        const Work = struct {
+            rh: *const RowsHessians,
+            ids: []const u32,
+            grams: []f32,
+            rows: []u64,
+            width: usize,
+            down_proj: bool,
+            next: std.atomic.Value(usize) = .init(0),
+
+            fn run(job: *@This(), err: *?anyerror) void {
+                while (true) {
+                    const b = job.next.fetchAdd(1, .monotonic);
+                    if (b >= job.ids.len) return;
+                    job.rows[b] = job.rh.gramCpu(job.ids[b], job.grams[b * job.width ..][0..job.width], job.down_proj) catch |e| {
+                        err.* = e;
+                        return;
+                    };
+                }
+            }
+        };
+        var job = Work{ .rh = self, .ids = experts, .grams = outs, .rows = rows_out, .width = stride, .down_proj = is_down };
+        const workers = @min(active, 8, @import("pool.zig").cpuCount());
+        var threads: [7]std.Thread = undefined;
+        var errors: [8]?anyerror = @splat(null);
+        var spawned: usize = 0;
+        while (spawned + 1 < workers) : (spawned += 1) {
+            threads[spawned] = std.Thread.spawn(.{}, Work.run, .{ &job, &errors[spawned] }) catch break;
+        }
+        job.run(&errors[spawned]);
+        for (threads[0..spawned]) |th| th.join();
+        for (errors) |err| if (err) |e| return e;
     }
 
     fn effectiveRows(self: *const RowsHessians, total_rows: usize) u64 {
@@ -763,7 +924,7 @@ test "hessians: per-expert gate/up and down Hessians match a naive sum over the 
 
     var rows = try RowsHessians.init(t.allocator, &src, 0, false, .{ .experts = E, .hidden = H, .inter = I }, xm.view(), &ids, topk);
     defer rows.deinit();
-    const hs = rows.hessianSource();
+    const hs = rows.metalSource();
 
     const wg = try t.allocator.alloc(f32, H * I);
     defer t.allocator.free(wg);
@@ -846,7 +1007,7 @@ test "hessians: a down Hessian at Flash-Next geometry over a ragged row count is
     defer xm.deinit();
     var rows = try RowsHessians.init(t.allocator, &src, 0, false, .{ .experts = E, .hidden = H, .inter = I }, xm.view(), &ids, topk);
     defer rows.deinit();
-    const hs = rows.hessianSource();
+    const hs = rows.metalSource();
 
     const wg = try t.allocator.alloc(f32, H * I);
     defer t.allocator.free(wg);
@@ -1011,7 +1172,7 @@ test "hessians: direct-Metal FP32 Grams are immune to MLX_ENABLE_TF32=1" {
     var ids: [n]i32 = @splat(0);
     var rh = try RowsHessians.init(t.allocator, undefined, 0, false, .{ .experts = 1, .hidden = n, .inter = n }, xm.view(), &ids, 1);
     defer rh.deinit();
-    const hs = rh.hessianSource();
+    const hs = rh.metalSource();
     var got: [n * n]f32 = undefined;
     try t.expectEqual(@as(u64, n), try hs.gate_up(hs.ctx, 0, &got));
     const want: f64 = @as(f64, n) * (1.0 + 1.0 / 4096.0) * (1.0 + 1.0 / 4096.0);
@@ -1072,7 +1233,7 @@ test "hessians: batchGateUp/batchDown validate bounds, skip alloc on zero-routed
     defer rh.deinit();
     rh.arch = .deepseek_v41;
     rh.allow_bf16_down = true;
-    const hs = rh.hessianSource();
+    const hs = rh.metalSource();
 
     // 1. Bounds checks return errors instead of panicking.
     var short_out: [H * H - 1]f32 = undefined;
@@ -1124,4 +1285,102 @@ test "hessians: batchGateUp/batchDown validate bounds, skip alloc on zero-routed
     try t.expectError(error.MissingTensor, hs.batch_down.?(hs.ctx, &.{ 0, 1 }, &batch_d, &rows_out));
     rh.allow_bf16_down = false;
     try t.expectError(error.MissingTensor, hs.batch_down.?(hs.ctx, &.{ 0, 1 }, &batch_d, &rows_out));
+}
+
+test "hessians_cpu: routed f32 and bf16 Grams match scalar f64 with both clamp orders" {
+    const t = std.testing;
+    const H = 5;
+    const I = 3;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    var rng = std.Random.DefaultPrng.init(91);
+    try convert.tiny.writeSourceDims(t.allocator, t.io, dir.dir, &rng, "model.language_model.layers", 3, H, I);
+    var src = try source.SafetensorsSource.open(t.allocator, t.io, dir.dir);
+    defer src.deinit();
+
+    var x: [6 * H]f32 = undefined;
+    var bf: [x.len]u16 = undefined;
+    for (&x, &bf, 0..) |*v, *bits, k| {
+        v.* = @as(f32, @floatFromInt((k * 7) % 19)) - 8;
+        bits.* = @truncate(@as(u32, @bitCast(v.*)) >> 16);
+    }
+    var starts = [_]usize{ 0, 5, 6, 6 };
+    var order = [_]i32{ 0, 1, 3, 4, 5, 2 };
+    var rh = RowsHessians{
+        .allocator = t.allocator,
+        .ctx = undefined,
+        .src = &src,
+        .layer = 0,
+        .mtp = false,
+        .geom = .{ .experts = 3, .hidden = H, .inter = I },
+        .x = .{ .buf = undefined, .rows = 6, .cols = H, .dtype = .f32 },
+        .host_bytes = std.mem.sliceAsBytes(&x),
+        .starts = &starts,
+        .order = &order,
+        .max_rows = 2,
+    };
+    const ids = [_]u32{ 1, 2, 0 };
+    var gu: [3 * H * H]f32 = undefined;
+    var dn: [3 * I * I]f32 = undefined;
+    var counts: [3]u64 = undefined;
+    const Blas = struct {
+        extern "c" fn BLASGetThreading() c_uint;
+    };
+    const original = Blas.BLASGetThreading();
+    rh.layer = 1;
+    try t.expectError(error.MissingTensor, rh.gramCpu(0, dn[0 .. I * I], true));
+    try t.expectEqual(original, Blas.BLASGetThreading());
+    rh.layer = 0;
+    for ([_]f32{ 0, 0.2, 0.2 }, 0..) |limit, mode| {
+        rh.limit = limit;
+        rh.post_silu_clamp = mode == 2;
+        if (mode == 1) {
+            rh.x.dtype = .bf16;
+            rh.host_bytes = std.mem.sliceAsBytes(&bf);
+        }
+        @memset(&gu, -1);
+        @memset(&dn, -1);
+        try RowsHessians.batchGateUpCpu(&rh, &ids, &gu, &counts);
+        try t.expectEqualSlices(u64, &.{ 1, 0, 2 }, &counts);
+        try RowsHessians.batchDownCpu(&rh, &ids, &dn, &counts);
+        try t.expectEqual(original, Blas.BLASGetThreading());
+        try t.expectEqualSlices(u64, &.{ 1, 0, 2 }, &counts);
+        for (ids, 0..) |e, b| {
+            var wg: [H * I]f32 = undefined;
+            var wu: [H * I]f32 = undefined;
+            try src.readExpertPublic(t.allocator, .qwen4_exp, 0, false, .gate, e, H, I, &wg);
+            try src.readExpertPublic(t.allocator, .qwen4_exp, 0, false, .up, e, H, I, &wu);
+            var gx: [H * H]f64 = @splat(0);
+            var ga: [I * I]f64 = @splat(0);
+            const selected: []const usize = switch (e) {
+                0 => &.{ 0, 3 },
+                1 => &.{2},
+                else => &.{},
+            };
+            const scale: f64 = if (e == 0) 2.5 else 1;
+            for (selected) |row| {
+                const xr = x[row * H ..][0..H];
+                for (0..H) |i| for (0..H) |j| {
+                    gx[i * H + j] += scale * xr[i] * xr[j];
+                };
+                var act: [I]f64 = undefined;
+                for (0..I) |j| {
+                    var g: f64 = 0;
+                    var u: f64 = 0;
+                    for (xr, 0..) |v, h| {
+                        g += @as(f64, v) * wg[h * I + j];
+                        u += @as(f64, v) * wu[h * I + j];
+                    }
+                    if (mode == 1) g = @min(g, limit);
+                    const s = g / (1 + @exp(-g));
+                    act[j] = (if (mode == 2) @min(s, limit) else s) * (if (mode == 0) u else std.math.clamp(u, -limit, limit));
+                }
+                for (0..I) |i| for (0..I) |j| {
+                    ga[i * I + j] += scale * act[i] * act[j];
+                };
+            }
+            for (gx, gu[b * H * H ..][0 .. H * H]) |want, got| try t.expectApproxEqRel(want, @as(f64, got), 9e-5);
+            for (ga, dn[b * I * I ..][0 .. I * I]) |want, got| try t.expectApproxEqRel(want, @as(f64, got), 9e-5);
+        }
+    }
 }

@@ -20,7 +20,7 @@ extern "c" fn dpotrf_(uplo: *u8, n: *c_int, a: [*]f64, lda: *c_int, info: *c_int
 extern "c" fn dtrtri_(uplo: *u8, diag: *u8, n: *c_int, a: [*]f64, lda: *c_int, info: *c_int) c_int;
 extern "c" fn BLASSetThreading(threading: c_uint) c_int;
 extern "c" fn BLASGetThreading() c_uint;
-extern "c" fn cblas_sgemm(
+pub extern "c" fn cblas_sgemm(
     order: c_int,
     trans_a: c_int,
     trans_b: c_int,
@@ -47,11 +47,11 @@ fn reverseCast(comptime D: type, comptime S: type, dst: []D, src: []const S) voi
     while (i < dst.len) : (i += 1) dst[i] = @floatCast(src[src.len - 1 - i]);
 }
 
-const BlasSingleThreadScope = struct {
+pub const BlasSingleThreadScope = struct {
     active: bool,
     prev: c_uint,
 
-    fn enter(enable: bool) BlasSingleThreadScope {
+    pub fn enter(enable: bool) BlasSingleThreadScope {
         if (comptime builtin.os.tag != .macos) return .{ .active = false, .prev = 0 };
         if (!enable) return .{ .active = false, .prev = 0 };
         const prev = BLASGetThreading();
@@ -60,7 +60,7 @@ const BlasSingleThreadScope = struct {
         return .{ .active = true, .prev = prev };
     }
 
-    fn exit(self: BlasSingleThreadScope) void {
+    pub fn exit(self: BlasSingleThreadScope) void {
         if (comptime builtin.os.tag != .macos) return;
         if (self.active) _ = BLASSetThreading(self.prev);
     }
