@@ -27,10 +27,12 @@ pub fn pickBurstPrefill(cands: []const BurstPrefillCand, decode_wait_ns: ?u64) ?
     var best: ?usize = null;
     for (cands, 0..) |c, i| {
         if (!burstPrefillWins(c.unstarted, c.uncached, decode_wait_ns)) continue;
-        const b = cands[best orelse {
-            best = i;
-            continue;
-        }];
+        const b = cands[
+            best orelse {
+                best = i;
+                continue;
+            }
+        ];
         if (c.arrival < b.arrival) best = i;
     }
     return best;
@@ -306,27 +308,47 @@ pub const AdmitCand = struct {
     max_concurrent: u32 = 0,
     /// The model's KV-token cap; 0 = no cap.
     max_kv_tokens: u64 = 0,
+    /// True when `reserved` saturated past `maxInt(u64)` (live slots already exceed `maxInt(u64)`).
+    reserved_overflow: bool = false,
+    /// True when `reservation` saturated past `maxInt(u64)` (`prompt + max_tokens > maxInt(u64)`).
+    reservation_overflow: bool = false,
 };
 
 pub const AdmitVerdict = enum { admit, wait, refuse, reclaim };
 
+/// True when mathematical `a + b > cap`, preventing `maxInt(u64)` saturation bypass
+/// (`Admission.max_cap_saturation`).
+pub fn sumExceedsCap(a: u64, b: u64, cap: u64) bool {
+    return a > cap or b > cap - a;
+}
+
 pub const HeldTokens = struct {
     live: u64,
     retained: u64,
+    live_overflow: bool = false,
 
     pub fn total(self: HeldTokens) u64 {
         return self.live +| self.retained;
+    }
+
+    pub fn liveExceeds(self: HeldTokens, add: u64, cap: u64) bool {
+        return self.live_overflow or sumExceedsCap(self.live, add, cap);
+    }
+
+    pub fn totalExceeds(self: HeldTokens, add: u64, cap: u64) bool {
+        if (self.liveExceeds(add, cap)) return true;
+        return sumExceedsCap(self.live + add, self.retained, cap);
     }
 };
 
 /// One tally for the cap decision and its wait line: an admitted sibling's restored entry is inside its reservation.
 pub fn heldTokensFor(c: AdmitCand, cands: []const AdmitCand, verdicts: []const AdmitVerdict) HeldTokens {
-    var tick_reserved: u64 = 0;
+    var tick_reserved: u128 = 0;
     var tick_own: u64 = 0;
     for (verdicts, 0..) |v, k| {
         const o = cands[k];
         if (v != .admit or o.model != c.model) continue;
-        tick_reserved +|= o.reservation;
+        tick_reserved += o.reservation;
         const id = o.own_id;
         if (id == 0 or id == c.own_id) continue;
         const seen = for (cands[0..k], verdicts[0..k]) |e, ev| {
@@ -334,9 +356,13 @@ pub fn heldTokensFor(c: AdmitCand, cands: []const AdmitCand, verdicts: []const A
         } else false;
         if (!seen) tick_own +|= o.own_retained;
     }
+    const live_total: u128 = @as(u128, c.reserved) + tick_reserved;
+    const live_overflow = c.reserved_overflow or live_total > std.math.maxInt(u64);
     return .{
-        .live = c.reserved +| tick_reserved,
-        .retained = c.retained -| c.own_retained -| tick_own,
+        .live = if (live_overflow) std.math.maxInt(u64) else @intCast(live_total),
+        // `Admission.credit_saturated`: single subtraction of saturating credit sum.
+        .retained = c.retained -| (c.own_retained +| tick_own),
+        .live_overflow = live_overflow,
     };
 }
 
@@ -380,7 +406,7 @@ fn modelBlockedFallback(
             tick_live += 1;
         };
         if (prev.max_concurrent > 0 and prev.live +| tick_live >= prev.max_concurrent) return true;
-        if (prev.max_kv_tokens > 0 and heldTokensFor(prev, cands, verdicts[0 .. j + 1]).live +| prev.reservation > prev.max_kv_tokens) return true;
+        if (prev.max_kv_tokens > 0 and heldTokensFor(prev, cands, verdicts[0 .. j + 1]).liveExceeds(prev.reservation, prev.max_kv_tokens)) return true;
     }
     return false;
 }
@@ -389,7 +415,7 @@ pub fn admitPendingTick(cands: []const AdmitCand, active: []const AdmitCand, out
     const ModelState = struct {
         model: usize,
         tick_live: u32 = 0,
-        tick_reserved: u64 = 0,
+        tick_reserved: u128 = 0,
         tick_own_sum: u64 = 0,
         tick_own_saturated: bool = false,
         excl_claimed: bool = false,
@@ -411,7 +437,7 @@ pub fn admitPendingTick(cands: []const AdmitCand, active: []const AdmitCand, out
     var out_full_at: ?usize = if (out.len == 0) 0 else null;
     for (cands, 0..) |c, i| {
         verdicts[i] = .wait;
-        if (c.max_kv_tokens > 0 and c.reservation > c.max_kv_tokens) {
+        if (c.max_kv_tokens > 0 and (c.reservation_overflow or c.reservation > c.max_kv_tokens)) {
             verdicts[i] = .refuse;
             continue;
         }
@@ -451,17 +477,20 @@ pub fn admitPendingTick(cands: []const AdmitCand, active: []const AdmitCand, out
                             }
                         }
                     }
+                    const live_total: u128 = @as(u128, c.reserved) + m.tick_reserved;
+                    const live_overflow = c.reserved_overflow or live_total > std.math.maxInt(u64);
                     break :blk .{
-                        .live = c.reserved +| m.tick_reserved,
-                        .retained = c.retained -| c.own_retained -| tick_own,
+                        .live = if (live_overflow) std.math.maxInt(u64) else @intCast(live_total),
+                        // `Admission.credit_saturated`: single subtraction of saturating credit sum.
+                        .retained = c.retained -| (c.own_retained +| tick_own),
+                        .live_overflow = live_overflow,
                     };
                 } else heldTokensFor(c, cands, verdicts[0 .. i + 1]);
-                const live_tokens = held_tokens.live +| c.reservation;
-                if (live_tokens > c.max_kv_tokens) {
+                if (held_tokens.liveExceeds(c.reservation, c.max_kv_tokens)) {
                     m.blocked = true;
                     continue;
                 }
-                if (held_tokens.retained > 0 and live_tokens +| held_tokens.retained > c.max_kv_tokens) {
+                if (held_tokens.retained > 0 and held_tokens.totalExceeds(c.reservation, c.max_kv_tokens)) {
                     verdicts[i] = .reclaim;
                     m.blocked = true;
                     continue;
@@ -477,9 +506,8 @@ pub fn admitPendingTick(cands: []const AdmitCand, active: []const AdmitCand, out
             if (c.max_concurrent > 0 and c.live +| tick_live >= c.max_concurrent) continue;
             if (c.max_kv_tokens > 0) {
                 const held_tokens = heldTokensFor(c, cands, verdicts[0 .. i + 1]);
-                const live_tokens = held_tokens.live +| c.reservation;
-                if (live_tokens > c.max_kv_tokens) continue;
-                if (held_tokens.retained > 0 and live_tokens +| held_tokens.retained > c.max_kv_tokens) {
+                if (held_tokens.liveExceeds(c.reservation, c.max_kv_tokens)) continue;
+                if (held_tokens.retained > 0 and held_tokens.totalExceeds(c.reservation, c.max_kv_tokens)) {
                     verdicts[i] = .reclaim;
                     continue;
                 }
@@ -492,7 +520,7 @@ pub fn admitPendingTick(cands: []const AdmitCand, active: []const AdmitCand, out
         if (n == out.len and out_full_at == null) out_full_at = i + 1;
         if (ms) |m| {
             m.tick_live += 1;
-            m.tick_reserved +|= c.reservation;
+            m.tick_reserved += c.reservation;
             if (c.exclusive) m.excl_claimed = true;
             if (c.own_id != 0 and !own_overflow) {
                 const seen = for (admitted_owns[0..n_owns]) |ao| {
@@ -900,6 +928,12 @@ pub fn interleaveChunkAt(arch_width: u32, on_engine: bool, chunk: u32) u32 {
 /// The chunk width the pick counts a prefill's units at before its load pinned one.
 pub const UNPINNED_PICK_WIDTH: usize = 2048;
 
+/// Maximum consecutive fresh-arrival prefill units that may preempt an already-started prefill before
+/// that started prefill is guaranteed its next chunk (`SchedProgress.starvation_trace`). Matches the
+/// 8-prompt burst group size so simultaneous short bursts still drain together while preventing
+/// unbounded starvation under continuous fresh 1-token arrivals.
+pub const MAX_FRESH_PREFILL_PASSES: u32 = 8;
+
 /// One request's prefill as the loop's pick sees it.
 pub const PrefillCand = struct {
     /// Units its prefill has left (chunks at its width, and what comes before them).
@@ -915,10 +949,12 @@ pub const PrefillCand = struct {
 pub fn pickPrefill(cands: []const PrefillCand) ?usize {
     var best: ?usize = null;
     for (cands, 0..) |c, i| {
-        const b = cands[best orelse {
-            best = i;
-            continue;
-        }];
+        const b = cands[
+            best orelse {
+                best = i;
+                continue;
+            }
+        ];
         const key = c.remaining -| c.passed;
         const best_key = b.remaining -| b.passed;
         if (key < best_key or (key == best_key and c.arrival < b.arrival)) best = i;
@@ -2304,4 +2340,64 @@ test "S7 admitPendingTick: O(C) accumulator matches original O(C^3) reference ac
     try testing.expectEqual(rn2, gn2);
     try testing.expectEqualSlices(usize, ref_out2[0..rn2], got_out2[0..gn2]);
     try testing.expectEqualSlices(AdmitVerdict, &ref_v2, &got_v2);
+}
+
+test "admitPendingTick: max_cap_saturation and credit_saturated prevent u64.max bypass (proof/sched-batch/Admission.lean)" {
+    const top = std.math.maxInt(u64);
+    var out: [4]usize = undefined;
+    var verdicts: [1]AdmitVerdict = undefined;
+
+    // `Admission.max_cap_saturation`: cap = u64.max, live base = u64.max, ask = 1 must wait (not admit).
+    const sat_live = [_]AdmitCand{.{
+        .model = 0x1,
+        .exclusive = false,
+        .reserved = top,
+        .reservation = 1,
+        .max_kv_tokens = top,
+    }};
+    try testing.expectEqual(@as(usize, 0), admitPendingTick(&sat_live, &.{}, &out, &verdicts));
+    try testing.expectEqual(AdmitVerdict.wait, verdicts[0]);
+
+    // Retained tokens pushing past u64.max require reclaim instead of saturating past cap.
+    const sat_ret = [_]AdmitCand{.{
+        .model = 0x1,
+        .exclusive = false,
+        .reserved = top - 10,
+        .retained = 1,
+        .reservation = 10,
+        .max_kv_tokens = top,
+    }};
+    try testing.expectEqual(@as(usize, 0), admitPendingTick(&sat_ret, &.{}, &out, &verdicts));
+    try testing.expectEqual(AdmitVerdict.reclaim, verdicts[0]);
+
+    // `reservation_overflow` (prompt + max_tokens > u64.max) refuses even at cap = u64.max.
+    const over_ask = [_]AdmitCand{.{
+        .model = 0x1,
+        .exclusive = false,
+        .reservation = top,
+        .reservation_overflow = true,
+        .max_kv_tokens = top,
+    }};
+    try testing.expectEqual(@as(usize, 0), admitPendingTick(&over_ask, &.{}, &out, &verdicts));
+    try testing.expectEqual(AdmitVerdict.refuse, verdicts[0]);
+
+    // `reserved_overflow` (live sum > u64.max) blocks even a 0-token ask at cap = u64.max.
+    const over_live = [_]AdmitCand{.{
+        .model = 0x1,
+        .exclusive = false,
+        .reserved = top,
+        .reserved_overflow = true,
+        .reservation = 0,
+        .max_kv_tokens = top,
+    }};
+    try testing.expectEqual(@as(usize, 0), admitPendingTick(&over_live, &.{}, &out, &verdicts));
+    try testing.expectEqual(AdmitVerdict.wait, verdicts[0]);
+
+    // `Admission.credit_saturated`: saturating credit sum avoids overflow and matches truncated subtraction.
+    const cred_cands = [_]AdmitCand{
+        .{ .model = 0x2, .exclusive = false, .retained = 100, .own_retained = top - 5, .own_id = 1, .reservation = 1, .max_kv_tokens = 1000 },
+        .{ .model = 0x2, .exclusive = false, .retained = 100, .own_retained = 10, .own_id = 2, .reservation = 1, .max_kv_tokens = 1000 },
+    };
+    const held = heldTokensFor(cred_cands[1], &cred_cands, &.{ .admit, .wait });
+    try testing.expectEqual(@as(u64, 0), held.retained);
 }

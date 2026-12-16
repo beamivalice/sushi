@@ -220,8 +220,18 @@ pub fn slotReservation(s: *const Slot) u64 {
     return @as(u64, s.full_prompt.len) +| s.max_tokens;
 }
 
+/// Exact mathematical reservation (`prompt_len + max_tokens`), immune to `maxInt(u64)` saturation
+/// (`Admission.max_cap_saturation`).
+pub fn slotReservationExact(s: *const Slot) u128 {
+    return @as(u128, s.full_prompt.len) + s.max_tokens;
+}
+
 /// Live slots of `model` (decoding, prefilling, or queued for cleanup and not freed) and the tokens they reserved.
-pub const ModelLive = struct { slots: u32 = 0, reserved: u64 = 0 };
+pub const ModelLive = struct {
+    slots: u32 = 0,
+    reserved: u64 = 0,
+    reserved_overflow: bool = false,
+};
 
 pub fn liveCountFor(sch: *Scheduler, model: usize) u32 {
     var n: u32 = 0;
@@ -234,11 +244,18 @@ pub fn liveCountFor(sch: *Scheduler, model: usize) u32 {
 
 pub fn liveFor(sch: *Scheduler, model: usize) ModelLive {
     var live: ModelLive = .{};
+    var total: u128 = 0;
     var it = ActiveSlotIter.init(sch);
     while (it.next()) |s| {
         if (@intFromPtr(s.model) != model or !slotHoldsAdmission(s)) continue;
         live.slots +|= 1;
-        live.reserved +|= slotReservation(s);
+        total += slotReservationExact(s);
+    }
+    if (total > std.math.maxInt(u64)) {
+        live.reserved = std.math.maxInt(u64);
+        live.reserved_overflow = true;
+    } else {
+        live.reserved = @intCast(total);
     }
     return live;
 }
@@ -391,7 +408,7 @@ pub fn capWaitLine(buf: []u8, c: sched_policy.AdmitCand, cands: []const sched_po
     if (c.max_concurrent > 0 and c.live +| tick_live >= c.max_concurrent)
         return std.fmt.bufPrint(buf, "[queue] waiting for max_concurrent {d}: {d} of this model's requests run", .{ c.max_concurrent, c.live +| tick_live }) catch null;
     const held = sched_policy.heldTokensFor(c, cands, verdicts);
-    if (c.max_kv_tokens > 0 and held.total() +| c.reservation > c.max_kv_tokens)
+    if (c.max_kv_tokens > 0 and held.totalExceeds(c.reservation, c.max_kv_tokens))
         return std.fmt.bufPrint(buf, "[queue] waiting for max_kv_tokens {d}: {d} tokens held, this request reserves {d}", .{ c.max_kv_tokens, held.total(), c.reservation }) catch null;
     return null;
 }
@@ -488,8 +505,6 @@ fn resolveCapVerdictsLocked(
     defer live_ids.deinit(sch.allocator);
     var pass: u8 = 0;
     while (true) : (pass += 1) {
-        var live_buf: [sched_policy.MAX_BATCH_GROUP]sched_policy.AdmitCand = undefined;
-        const n_live = heldExclusive(&live_buf, &.{ sch.prefilling.items, sch.decoding.items }, sch.cleanup_head, slotExclusiveDecode);
         for (sch.pending.items[0..n_cands], 0..) |s, i| {
             const model = @as(usize, @intFromPtr(s.model));
             const cfg = s.model.config;
@@ -506,6 +521,7 @@ fn resolveCapVerdictsLocked(
                     own_id = match.id;
                 }
             };
+            const exact_res = slotReservationExact(s);
             cand_buf[i] = .{
                 .model = model,
                 .exclusive = slotExclusiveDecode(s),
@@ -514,11 +530,15 @@ fn resolveCapVerdictsLocked(
                 .retained = retained,
                 .own_retained = own,
                 .own_id = own_id,
-                .reservation = slotReservation(s),
+                .reservation = @intCast(@min(exact_res, std.math.maxInt(u64))),
                 .max_concurrent = if (cfg) |c| c.max_concurrent else 0,
                 .max_kv_tokens = if (cfg) |c| c.max_kv_tokens else 0,
+                .reserved_overflow = live.reserved_overflow,
+                .reservation_overflow = exact_res > std.math.maxInt(u64),
             };
         }
+        var live_buf: [CAND_MAX]sched_policy.AdmitCand = undefined;
+        const n_live = heldExclusiveCovering(&live_buf, cand_buf[0..n_cands], &.{ sch.prefilling.items, sch.decoding.items }, sch.cleanup_head, slotExclusiveDecode);
         _ = sched_policy.admitPendingTick(cand_buf[0..n_cands], live_buf[0..n_live], &admit_idx, verdicts[0..n_cands]);
         // Retained entries are the only obstacle: give the pool room, then ask again.
         var reclaimed = false;
@@ -540,12 +560,12 @@ fn resolveCapVerdictsLocked(
             if (own > 0) credited.add(sch.allocator, match.id) catch continue;
             protect.add(sch.allocator, match.id) catch continue;
             // A candidate this tick admits is not live yet: its reservation is held and its restore match kept.
-            var sib_reserved: u64 = 0;
+            var sib_reserved: u128 = 0;
             var sib_own: u64 = 0;
             var protect_oom = false;
             for (sch.pending.items[0..n_cands], verdicts[0..n_cands], 0..) |o, ov, j| {
                 if (ov != .admit or o.model != s.model) continue;
-                sib_reserved +|= slotReservation(o);
+                sib_reserved += slotReservationExact(o);
                 const m = candMatchNow(hc, &matches[j], eviction_gen);
                 if (m.id == 0) continue;
                 if (!hasLiveEntryId(sch, model_id, m.id) and !credited.contains(m.id)) {
@@ -562,8 +582,11 @@ fn resolveCapVerdictsLocked(
             }
             if (protect_oom) continue;
             const retained_now = retainedTokensForWithLiveSet(s.model, live_ids.get(sch.allocator, sch, s.model));
-            const held = live.reserved +| sib_reserved +| (retained_now -| own -| sib_own) +| slotReservation(s);
-            const need = held -| cfg.max_kv_tokens;
+            const live_exact: u128 = if (live.reserved_overflow) @as(u128, std.math.maxInt(u64)) + 1 else live.reserved;
+            // `Admission.credit_saturated`: single subtraction of saturating credit sum.
+            const residual_retained: u64 = retained_now -| (own +| sib_own);
+            const held: u128 = live_exact + sib_reserved + residual_retained + slotReservationExact(s);
+            const need: u64 = @intCast(@min(held -| cfg.max_kv_tokens, std.math.maxInt(u64)));
             // `queue_mu` is held here and we are outside `arch_handle.turnFor`: defer any lazy SSD
             // eviction spills until `admitPending` unlocks `queue_mu` and enters each model's turn.
             if (need == 0 or hc.evictOldestForTokensDeferringSpill(need, protect.items()) == 0) continue;
@@ -670,6 +693,87 @@ pub fn heldExclusive(
     return n;
 }
 
+pub const HeldExclusiveResult = struct {
+    len: usize,
+    overflow: bool,
+};
+
+/// Collects distinct models currently holding an exclusive admission into `out`.
+/// Sets `overflow = true` if more distinct exclusive models are active than `out.len`.
+pub fn heldExclusiveModels(
+    out: []sched_policy.AdmitCand,
+    lists: []const []const *Slot,
+    cleanup_head: ?*const Slot,
+    exclusive: *const fn (*const Slot) bool,
+) HeldExclusiveResult {
+    var n: usize = 0;
+    var overflow = false;
+    const visit = struct {
+        fn add(dst: []sched_policy.AdmitCand, count: *usize, ov: *bool, s: *const Slot, excl: *const fn (*const Slot) bool) void {
+            if (!slotHoldsAdmission(s) or !excl(s)) return;
+            const m = @intFromPtr(s.model);
+            for (dst[0..count.*]) |e| if (e.model == m) return;
+            if (count.* < dst.len) {
+                dst[count.*] = .{ .model = m, .exclusive = true };
+                count.* += 1;
+            } else {
+                ov.* = true;
+            }
+        }
+    }.add;
+    for (lists) |list| for (list) |s| visit(out, &n, &overflow, s, exclusive);
+    var cur = cleanup_head;
+    while (cur) |s| : (cur = s.cleanup_next) visit(out, &n, &overflow, s, exclusive);
+    return .{ .len = n, .overflow = overflow };
+}
+
+/// Full scan for an active exclusive claim on `model` across `lists` and `cleanup_head`.
+pub fn hasHeldExclusiveFor(
+    lists: []const []const *Slot,
+    cleanup_head: ?*const Slot,
+    exclusive: *const fn (*const Slot) bool,
+    model: usize,
+) bool {
+    for (lists) |list| for (list) |s| {
+        if (@intFromPtr(s.model) == model and slotHoldsAdmission(s) and exclusive(s)) return true;
+    };
+    var cur = cleanup_head;
+    while (cur) |s| : (cur = s.cleanup_next) {
+        if (@intFromPtr(s.model) == model and slotHoldsAdmission(s) and exclusive(s)) return true;
+    }
+    return false;
+}
+
+/// Collects active exclusive claims covering every exclusive candidate model in `cands`.
+/// Fast path records up to `out.len` distinct active exclusive models in one scan.
+/// When more than `out.len` distinct exclusive models are active (`Admission.exclusive_truncation`),
+/// falls back to a full scan per exclusive candidate model so slot #65+'s claim is never dropped.
+pub fn heldExclusiveCovering(
+    out: []sched_policy.AdmitCand,
+    cands: []const sched_policy.AdmitCand,
+    lists: []const []const *Slot,
+    cleanup_head: ?*const Slot,
+    exclusive: *const fn (*const Slot) bool,
+) usize {
+    const res = heldExclusiveModels(out, lists, cleanup_head, exclusive);
+    if (!res.overflow) return res.len;
+    var n: usize = 0;
+    for (cands) |c| {
+        if (!c.exclusive) continue;
+        const seen = for (out[0..n]) |e| {
+            if (e.model == c.model) break true;
+        } else false;
+        if (seen) continue;
+        if (hasHeldExclusiveFor(lists, cleanup_head, exclusive, c.model)) {
+            if (n < out.len) {
+                out[n] = .{ .model = c.model, .exclusive = true };
+                n += 1;
+            }
+        }
+    }
+    return n;
+}
+
 /// What a pending request waits behind. `running_*` describe the oldest live request; its
 /// `running_max` less `running_generated` is an upper bound on the wait.
 pub const QueueWait = struct {
@@ -755,11 +859,11 @@ pub const MemoryBill = services_mod.MemoryBill;
 /// is billed here too, so a Qwen and a MiMo admit see each other, and again inside `runPrefill`.
 /// `outstanding` is what live requests were admitted to allocate and have not yet.
 pub fn admitsWithinMemory(bills: []const ?MemoryBill, live_company: bool, outstanding: u64) usize {
-    var promised: u64 = outstanding;
+    var promised: u128 = outstanding;
     for (bills, 0..) |bill, i| {
         const b = bill orelse continue;
-        if ((live_company or i > 0) and b.needed +| promised > b.available) return i;
-        promised +|= b.needed;
+        if ((live_company or i > 0) and @as(u128, b.needed) + promised > b.available) return i;
+        promised += b.needed;
     }
     return bills.len;
 }
@@ -782,7 +886,7 @@ pub fn admitsWithinMemoryPerBillMask(
     std.debug.assert(bills.len == admitted_out.len);
     var admitted_count: usize = 0;
     for (bills, domains, live_company, outstanding, 0..) |bill, domain, live, out, i| {
-        var promised: u64 = 0;
+        var promised: u128 = 0;
         var prior_in_domain = false;
         var domain_blocked = false;
         for (bills[0..i], domains[0..i], admitted_out[0..i]) |prev_bill, prev_domain, prev_ok| {
@@ -792,7 +896,7 @@ pub fn admitsWithinMemoryPerBillMask(
                 break;
             }
             if (prev_bill) |pb| {
-                promised +|= pb.needed;
+                promised += pb.needed;
                 prior_in_domain = true;
             }
         }
@@ -805,7 +909,7 @@ pub fn admitsWithinMemoryPerBillMask(
             admitted_count += 1;
             continue;
         };
-        if ((live or prior_in_domain) and b.needed +| (out +| promised) > b.available) {
+        if ((live or prior_in_domain) and @as(u128, b.needed) + out + promised > b.available) {
             admitted_out[i] = false;
             continue;
         }
@@ -2549,4 +2653,169 @@ test "admitPending: syncs static_bill parked ledger after flushDeferredEvicts" {
     try testing.expectEqual(@as(usize, 0), hc.entries.items.len);
     // All deferred evictions were flushed and freed, so ledger .parked must be synced down to 0.
     try testing.expectEqual(@as(u64, 0), l.of(.parked));
+}
+
+test "slot_admission: exclusive_truncation past 64 active exclusive models protects slot #65 (proof/sched-batch/Admission.lean)" {
+    // Witness from `Admission.exclusive_truncation`: 65 live exclusive slots on 65 distinct models,
+    // plus a pending exclusive candidate on model #64 (base 10, ask 10, cap 100) and a non-conflicting #65.
+    const AlwaysExcl = struct {
+        fn check(_: *const Slot) bool {
+            return true;
+        }
+    };
+    const N = sched_policy.MAX_BATCH_GROUP + 1;
+    const models = try testing.allocator.alloc(LoadedModel, N + 1);
+    defer testing.allocator.free(models);
+    const slots = try testing.allocator.alloc(Slot, N);
+    defer testing.allocator.free(slots);
+    var slot_ptrs: [N]*Slot = undefined;
+    for (0..N) |i| {
+        slots[i] = Slot.initForTest(testing.io, testing.allocator, &models[i]);
+        slots[i].bindCtxForTest();
+        slots[i].model = &models[i];
+        slots[i].finished = false;
+        slots[i].error_code = null;
+        slot_ptrs[i] = &slots[i];
+    }
+    const cands = [_]sched_policy.AdmitCand{
+        .{ .model = @intFromPtr(&models[N - 1]), .exclusive = true, .reserved = 10, .reservation = 10, .max_kv_tokens = 100 },
+        .{ .model = @intFromPtr(&models[N]), .exclusive = true, .reserved = 10, .reservation = 10, .max_kv_tokens = 100 },
+    };
+    var live_buf: [CAND_MAX]sched_policy.AdmitCand = undefined;
+    const n_live = heldExclusiveCovering(&live_buf, &cands, &.{&slot_ptrs}, null, AlwaysExcl.check);
+    var out: [4]usize = undefined;
+    var verdicts: [2]sched_policy.AdmitVerdict = undefined;
+    const admitted = sched_policy.admitPendingTick(&cands, live_buf[0..n_live], &out, &verdicts);
+    // Model #64's exclusive claim is NOT dropped; model #65 has no conflict and admits.
+    try testing.expectEqual(@as(usize, 1), admitted);
+    try testing.expectEqual(sched_policy.AdmitVerdict.wait, verdicts[0]);
+    try testing.expectEqual(sched_policy.AdmitVerdict.admit, verdicts[1]);
+}
+
+test "slot_admission: memory admission guards u64.max saturation (proof/sched-batch/Admission.lean)" {
+    const top = std.math.maxInt(u64);
+    const bills = [_]?MemoryBill{.{ .needed = 1, .available = top }};
+    try testing.expectEqual(@as(usize, 0), admitsWithinMemory(&bills, true, top));
+    var mask = [_]bool{true};
+    try testing.expectEqual(@as(usize, 0), admitsWithinMemoryPerBillMask(&bills, &.{null}, &.{true}, &.{top}, &mask));
+    try testing.expect(!mask[0]);
+}
+
+test "scheduler: allocation_stall prevented when decodeTick active append fails at capacity 0 (proof/sched-batch/SchedProgress.lean)" {
+    // Witness from `SchedProgress.allocation_stall`: one joining decoder, active ArrayList capacity 0,
+    // allocator failing on every allocation. Decode tick must still run the slot via stack fallback.
+    const a = testing.allocator;
+    var cfg = ModelConfig{ .num_hidden_layers = 0 };
+    var model = scheduler_mod.testSlotModel().*;
+    model.config = &cfg;
+    model.handle = null;
+    model.prefix_cache = null;
+    var sch = submitTestScheduler(a, 4);
+    defer sch.pending.deinit(a);
+    defer sch.decoding.deinit(a);
+    defer sch.prefilling.deinit(a);
+    defer sch.deinitCleanupQueueForTest();
+
+    const slot = try sch.submit(.{ .model = &model, .prompt_ids = &.{1}, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 1 });
+    defer {
+        sch.complete(slot);
+        sch.deinitCleanupQueueForTest();
+    }
+    sch.queue_mu.lockUncancelable(sch.io);
+    _ = sch.pending.orderedRemove(0);
+    _ = slot.beginPrefill();
+    _ = slot.enterDecoding();
+    try sch.decoding.append(a, slot);
+    sch.queue_mu.unlock(sch.io);
+
+    var failing = testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    const saved_alloc = sch.allocator;
+    sch.allocator = failing.allocator();
+    defer sch.allocator = saved_alloc;
+
+    var active: std.ArrayList(*Slot) = .empty;
+    var share: sched_policy.DecodeShare = .{};
+    var model_share: sched_policy.ModelDecodeShare = .{};
+    var last_model: ?usize = null;
+    var ran_slots: usize = 0;
+    const ran = scheduler_mod.inference_loop_mod.decodeTickWith(
+        &sch,
+        &active,
+        &share,
+        &model_share,
+        &last_model,
+        null,
+        &ran_slots,
+        struct {
+            fn run(count: *usize, _: *Scheduler, slots: []*Slot) u64 {
+                count.* += slots.len;
+                return 1;
+            }
+        }.run,
+    );
+    try testing.expect(ran);
+    try testing.expectEqual(@as(usize, 1), ran_slots);
+    try testing.expectEqual(@as(u32, 0), slot.in_pass.load(.acquire));
+}
+
+test "scheduler: starvation_trace bound guarantees started prefill advances under continuous fresh 1-token arrivals (proof/sched-batch/SchedProgress.lean)" {
+    // Witness from `SchedProgress.starvation_trace`: started prefill A alongside a fresh 1-token prompt B
+    // arriving every selection round. A must be picked within `MAX_FRESH_PREFILL_PASSES + 1` rounds.
+    const a = testing.allocator;
+    const il = scheduler_mod.inference_loop_mod;
+    const saved_interleave = scheduler_mod.prefill_driver.swapPrefillInterleaveForTest(true);
+    defer _ = scheduler_mod.prefill_driver.swapPrefillInterleaveForTest(saved_interleave);
+
+    var cfg = ModelConfig{ .num_hidden_layers = 0, .pinned_prefill_chunk = 512 };
+    var model = scheduler_mod.testSlotModel().*;
+    model.config = &cfg;
+    model.handle = null;
+    model.prefix_cache = null;
+    var sch = submitTestScheduler(a, 16);
+    defer sch.pending.deinit(a);
+    defer sch.decoding.deinit(a);
+    defer sch.prefilling.deinit(a);
+    defer sch.deinitCleanupQueueForTest();
+
+    var long_prompt: [4096]u32 = @splat(1);
+    const slot_a = try sch.submit(.{ .model = &model, .prompt_ids = &long_prompt, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 8 });
+    sch.queue_mu.lockUncancelable(sch.io);
+    _ = sch.pending.orderedRemove(0);
+    _ = scheduler_mod.queue_ops_mod.admitForPrefillLocked(&sch, slot_a);
+    sch.queue_mu.unlock(sch.io);
+    defer {
+        scheduler_mod.endPrefillPass(&sch, slot_a);
+        sch.complete(slot_a);
+        sch.deinitCleanupQueueForTest();
+    }
+    var host = sch.prefillHost();
+    const sv = scheduler_mod.slotPrefillView(slot_a);
+    (try scheduler_mod.SlotPrefill.of(&host, &sv)).phase = .chunks;
+
+    var a_picked_at: ?usize = null;
+    var round: usize = 0;
+    while (round <= sched_policy.MAX_FRESH_PREFILL_PASSES) : (round += 1) {
+        const fresh = try sch.submit(.{ .model = &model, .prompt_ids = &.{42}, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 1 });
+        sch.queue_mu.lockUncancelable(sch.io);
+        _ = sch.pending.orderedRemove(0);
+        _ = scheduler_mod.queue_ops_mod.admitForPrefillLocked(&sch, fresh);
+        sch.queue_mu.unlock(sch.io);
+        defer {
+            scheduler_mod.endPrefillPass(&sch, fresh);
+            sch.complete(fresh);
+            sch.deinitCleanupQueueForTest();
+        }
+        if (round == sched_policy.MAX_FRESH_PREFILL_PASSES) {
+            // Burst picker also defers once A hits the fresh-pass bound.
+            try testing.expectEqual(@as(?*Slot, null), il.pickBurstPrefillSlot(&sch, 0));
+        }
+        const picked = il.pickPrefillSlot(&sch).?;
+        if (picked == slot_a) {
+            a_picked_at = round;
+            try testing.expectEqual(@as(u32, 0), slot_a.prefillPassed());
+            break;
+        }
+        try testing.expectEqual(fresh, picked);
+    }
+    try testing.expectEqual(@as(?usize, sched_policy.MAX_FRESH_PREFILL_PASSES), a_picked_at);
 }

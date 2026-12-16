@@ -174,6 +174,8 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
     var worked = !params.no_initial_load;
     var loop: LoopState = .{};
     defer loop.active.deinit(sch.allocator);
+    // Pre-reserve scratch capacity up front so steady-state decode ticks avoid per-tick growth.
+    loop.active.ensureTotalCapacity(sch.allocator, sched_policy.MAX_BATCH_GROUP) catch {};
     defer if (loop.packed_group) |g| {
         g.deinit();
         sch.allocator.destroy(g);
@@ -404,6 +406,7 @@ pub fn loopUnit(sch: *Scheduler, loop: *LoopState) bool {
     } else if (!waiting.left) {
         if (loop.decode_idle == null) loop.decode_idle = io_util.Stopwatch.init(sch.io);
         if (pickBurstPrefillSlot(sch, loop.decode_idle.?.read())) |burst| {
+            notePrefillPicked(sch, burst);
             tryOpenPackedGroup(sch, loop, burst, false);
             var ran = runPrefillSlot(sch, loop, burst);
             // A burst of short prompts is a group: the next unstarted ones of the same model run their first unit
@@ -415,6 +418,7 @@ pub fn loopUnit(sch: *Scheduler, loop: *LoopState) bool {
                 const wait_ns: ?u64 = if (loop.decode_idle) |sw| sw.read() else null;
                 const next = pickBurstPrefillSlot(sch, wait_ns) orelse break;
                 if (next.model != burst.model) break;
+                notePrefillPicked(sch, next);
                 if (runPrefillSlot(sch, loop, next)) ran = true;
             }
             return ran;
@@ -459,9 +463,17 @@ fn tryOpenPackedGroup(sch: *Scheduler, loop: *LoopState, lead: *Slot, waiting_le
     }
 }
 
+/// Updates `prefillPassed` ages across `sch.prefilling` when a burst slot is chosen outside `pickPrefillSlot`.
+fn notePrefillPicked(sch: *Scheduler, chosen: *Slot) void {
+    sch.queue_mu.lockUncancelable(sch.io);
+    defer sch.queue_mu.unlock(sch.io);
+    for (sch.prefilling.items) |slot| slot.setPrefillPassed(if (slot == chosen) 0 else slot.prefillPassed() +| 1);
+}
+
 /// The earliest unstarted short prompt of the queued burst, if any (`sched_policy.burstPrefillWins`).
-/// Defers to any cancelled prefill, any in-flight SSD restore (`lookup != null`), or any started prefill
-/// when interleave is disabled (`!prefillInterleaveEnabled()`).
+/// Defers to any cancelled prefill, any in-flight SSD restore (`lookup != null`), any started prefill
+/// that has already waited `MAX_FRESH_PREFILL_PASSES` units (`SchedProgress.starvation_trace`), or any
+/// started prefill when interleave is disabled (`!prefillInterleaveEnabled()`).
 pub fn pickBurstPrefillSlot(sch: *Scheduler, decode_wait_ns: ?u64) ?*Slot {
     sch.queue_mu.lockUncancelable(sch.io);
     defer sch.queue_mu.unlock(sch.io);
@@ -473,7 +485,7 @@ pub fn pickBurstPrefillSlot(sch: *Scheduler, decode_wait_ns: ?u64) ?*Slot {
         if (slot.cancelled.load(.acquire)) return null;
         const sp = slot.prefillDriver();
         if (sp) |d| {
-            if (d.lookup != null or whole) return null;
+            if (d.lookup != null or whole or slot.prefillPassed() >= sched_policy.MAX_FRESH_PREFILL_PASSES) return null;
             continue;
         }
         if (!sched_policy.burstPrefillWins(true, slot.full_prompt.len, decode_wait_ns)) continue;
@@ -553,7 +565,7 @@ pub fn pickPrefillSlot(sch: *Scheduler) ?*Slot {
         const sp = slot.prefillDriver();
         const is_restoring = if (sp) |d| d.lookup != null else false;
         const is_prefix_done = if (sp) |d| (if (d.job) |*j| j.phase == .prefix_done else false) else false;
-        scan.observe(i, slot.request_id, slot.cancelled.load(.acquire), sp != null, is_restoring, is_prefix_done);
+        scan.observeWithPassed(i, slot.request_id, slot.cancelled.load(.acquire), sp != null, is_restoring, is_prefix_done, slot.prefillPassed());
     }
     const whole = !prefillInterleaveEnabled();
     const at = scan.pick(whole) orelse blk: {
@@ -665,6 +677,9 @@ pub fn decodeTickWithHosted(
     comptime run_fn: fn (@TypeOf(runner_ctx), *Scheduler, []*Slot) u64,
 ) bool {
     active.clearRetainingCapacity();
+    var stack_fallback: [sched_policy.MAX_BATCH_GROUP]*Slot = undefined;
+    var stack_n: usize = 0;
+    var used_stack = false;
     var chosen_model: ?usize = null;
     var tick_model: ?usize = null;
     {
@@ -701,12 +716,33 @@ pub fn decodeTickWithHosted(
         for (sch.decoding.items) |s| {
             if (!s.joinsTick()) continue;
             if (chosen_model) |m| if (@intFromPtr(s.model) != m) continue;
-            active.append(sch.allocator, s) catch break;
-            _ = s.in_pass.fetchAdd(1, .acq_rel);
+            if (!used_stack) {
+                active.append(sch.allocator, s) catch {
+                    // Heap allocation failed: spill to `stack_fallback` so a joining decoder never
+                    // spins idle with `tick_slots.len == 0` (`SchedProgress.allocation_stall`).
+                    if (active.items.len < stack_fallback.len) {
+                        @memcpy(stack_fallback[0..active.items.len], active.items);
+                        stack_n = active.items.len;
+                        used_stack = true;
+                        stack_fallback[stack_n] = s;
+                        stack_n += 1;
+                        _ = s.in_pass.fetchAdd(1, .acq_rel);
+                        continue;
+                    }
+                    break;
+                };
+                _ = s.in_pass.fetchAdd(1, .acq_rel);
+            } else {
+                if (stack_n >= stack_fallback.len) break;
+                stack_fallback[stack_n] = s;
+                stack_n += 1;
+                _ = s.in_pass.fetchAdd(1, .acq_rel);
+            }
         }
     }
-    defer sch.leavePassBatch(active.items);
-    if (active.items.len > 0) {
+    const tick_slots: []*Slot = if (used_stack) stack_fallback[0..stack_n] else active.items;
+    defer sch.leavePassBatch(tick_slots);
+    if (tick_slots.len > 0) {
         if (tick_model) |tm| {
             if (last_decode_model.* != null and last_decode_model.*.? != tm) scheduler_mod.ranOther(sch);
             last_decode_model.* = tm;
@@ -719,17 +755,17 @@ pub fn decodeTickWithHosted(
                 fc.hosted_ns = 0;
                 fc.hosted_overshoot_ns = 0;
                 fc.hosted_ticks = 0;
-                fc.host_slots = active.items;
+                fc.host_slots = tick_slots;
             }
             defer if (fill_ctx_opt) |fc| {
                 fc.host_slots = &.{};
             };
             const fill_guard = if (fill_ctx_opt) |fc|
-                if (tick_model != null) armFillWaitFor(fc, active.items[0].model) else null
+                if (tick_model != null) armFillWaitFor(fc, tick_slots[0].model) else null
             else
                 null;
             defer if (fill_guard) |g| g.end();
-            break :blk run_fn(runner_ctx, sch, active.items);
+            break :blk run_fn(runner_ctx, sch, tick_slots);
         };
         const hosted_ns: u64 = if (fill_ctx_opt) |fc| fc.hosted_ns else 0;
         const hosted_overshoot_ns: u64 = if (fill_ctx_opt) |fc| fc.hosted_overshoot_ns else 0;
@@ -747,7 +783,7 @@ pub fn decodeTickWithHosted(
         };
         const own_ns = own_tick_ns - unit_ns;
         if (chosen_model) |m| model_share.record(m, own_ns);
-        for (active.items) |s| s.addDecodeNs(own_ns);
+        for (tick_slots) |s| s.addDecodeNs(own_ns);
         if (paying) |sp| {
             sp.ns +|= unit_ns;
             sp.hosted_ns +|= own_ns +| hosted_ns;
@@ -757,8 +793,8 @@ pub fn decodeTickWithHosted(
     } else sch.resetJoinedGauge();
     scheduler_mod.cullDecoding(sch);
     // A request that ended outside the tick (during prefill, or cancelled) moved the total too.
-    scheduler_mod.publishLiveTokens(sch.metrics, active.items);
-    return active.items.len > 0;
+    scheduler_mod.publishLiveTokens(sch.metrics, tick_slots);
+    return tick_slots.len > 0;
 }
 
 /// Whether `model` uses non-resident expert streaming and can wait on SSD expert fills.
