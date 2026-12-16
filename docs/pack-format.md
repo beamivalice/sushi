@@ -510,6 +510,16 @@ Format: `{"version": 1, "source": "...", "tokens": N, "top_k": K, "layers": [[co
 - A flag with no file, a wrong version, a layer or expert count that is not the model's, or a negative count is
   refused before any weight loads. The file never touches a shard, so adding it needs no re-stamp.
 
+<a id="engram-table-bin"></a>
+## Optional: `engram_table.bin`
+
+A DeepSeek-V4.1 (`F8_E4M3` + `F8_E8M0`) or Hy4-Flash (`BF16`) pack may replace its raw Engram shards with `<pack>/engram_table.bin`, built in place by `sushi repack <pack> --engram` (`--keep-shards` keeps the source shards; `--out <file>` writes to an external path without touching the pack).
+
+- Container: safetensors header (`__metadata__.format == "sushi-engram-v1"`, `codec == "huff12-row-v1"`, preserving `pack_revision` when present) holding four 1D tensors `<weight_name>.{meta,blocks,lens,data}` per Engram table (plus optional 8-byte alignment `__pad__.<i>` `U8` slices between tables).
+- `.meta` (`U8[560]`, magic `SUSHIEG1`): row geometry (`rows`, `head_dim`, `sdim`, `w_row`, `min_row_bytes`, `len_elem_bytes`) and per-stream canonical `<= 12`-bit Huffman code lengths (`mode0` / `mode1`: `raw`, `const_byte`, or `huff12`, plus `scale_uniform_flag` for uniform MXFP8 `E8M0` scale rows and high/low byte-plane split for `BF16` rows). Any row whose bitstream is not strictly shorter than `w_row + sdim` is stored uncompressed (`comp.len == w_row + sdim`), guaranteeing lossless bit-identity and zero worst-case row expansion.
+- `.blocks` (`U64[ceil(rows / 64) + 1]`) and `.lens` (`U8[rows]` or `U16[rows]` length deltas above `min_row_bytes`) index every compressed row in `.data`, co-locating `(scale, weight)` per row so an uncached gather issues one `pread` instead of two while adding zero wired RAM.
+- Builder invariant: `sushi repack <pack> --engram` re-reads the written `.repack-tmp` file uncached (`F_NOCACHE=1`) and decompresses every row to verify SHA-256 equality against the source tensors before atomic rename, updates `model.safetensors.index.json`, unlinks pure-Engram shards, prunes unlinked shard names from `config.json`'s `pack_revision.unstamped`, and reseals `.sushi-pull.json` when present.
+
 ## Component packs
 
 The flat component layout keeps embeddings, the output head, two layer-aligned

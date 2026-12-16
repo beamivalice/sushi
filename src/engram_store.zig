@@ -81,29 +81,51 @@ pub const ScaleBuf = struct {
         return @min(raw, rows *| ((dim +| 3) / 4) +| flagBytes(rows) +| (rows / rare_divisor) *| (dim +| 4));
     }
 
+    pub const RowReader = struct {
+        ctx: *const anyopaque,
+        read_rows: *const fn (ctx: *const anyopaque, row_start: usize, count: usize, dst: []u8) anyerror!void,
+    };
+
+    const RawFdCtx = struct {
+        fd: std.c.fd_t,
+        off: u64,
+        dim: usize,
+        fn readRows(raw: *const anyopaque, row_start: usize, count: usize, dst: []u8) anyerror!void {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            try io_util.readExact(self.fd, dst[0 .. count * self.dim], self.off + @as(u64, row_start) * self.dim);
+        }
+    };
+
     pub fn load(gpa: std.mem.Allocator, fd: std.c.fd_t, off: u64, rows: usize, dim: usize) !?*ScaleBuf {
+        const ctx: RawFdCtx = .{ .fd = fd, .off = off, .dim = dim };
+        return loadFromReader(gpa, rows, dim, .{ .ctx = &ctx, .read_rows = RawFdCtx.readRows });
+    }
+
+    pub fn loadFromReader(gpa: std.mem.Allocator, rows: usize, dim: usize, reader: RowReader) !?*ScaleBuf {
         if (rows == 0 or dim == 0 or rows > std.math.maxInt(u32) or dim > 16384) return null;
         const data = try gpa.alloc(u8, storageBytes(rows, dim));
         var keep = false;
         defer if (!keep) gpa.free(data);
         var buf: ScaleBuf = .{ .gpa = gpa, .data = data, .rows = rows };
         if (data.len == rows * dim) {
-            try io_util.readExact(fd, data, off);
-        } else if (!try buf.pack(fd, off, data, dim)) return null;
+            try reader.read_rows(reader.ctx, 0, rows, data);
+        } else if (!try buf.pack(reader, data, dim)) return null;
         const result = try gpa.create(ScaleBuf);
         result.* = buf;
         keep = true;
         return result;
     }
 
-    fn pack(self: *ScaleBuf, fd: std.c.fd_t, off: u64, data: []u8, dim: usize) !bool {
+    fn pack(self: *ScaleBuf, reader: RowReader, data: []u8, dim: usize) !bool {
         var hist: [256]usize = @splat(0);
-        var pos: usize = 0;
-        while (pos < self.rows * dim) {
-            const n = @min(chunk, data.len, self.rows * dim - pos);
-            try io_util.readExact(fd, data[0..n], off + pos);
+        const max_rows_per_step = @max(@as(usize, 1), @min(chunk, data.len) / dim);
+        var rpos: usize = 0;
+        while (rpos < self.rows) {
+            const rcount = @min(max_rows_per_step, self.rows - rpos);
+            const n = rcount * dim;
+            try reader.read_rows(reader.ctx, rpos, rcount, data[0..n]);
             for (data[0..n]) |x| hist[x] += 1;
-            pos += n;
+            rpos += rcount;
         }
         var codes: [256]u8 = @splat(255);
         var rare = self.rows * dim;
@@ -133,7 +155,7 @@ pub const ScaleBuf = struct {
             const free = payload[row * self.stride ..];
             const staging = if (free.len >= 2 * tail.len) free[free.len / 2 ..] else tail[0..];
             const count = @min(self.rows - row, @min(chunk, staging.len) / dim);
-            try io_util.readExact(fd, staging[0 .. count * dim], off + row * dim);
+            try reader.read_rows(reader.ctx, row, count, staging[0 .. count * dim]);
             for (0..count) |j| {
                 const src = staging[j * dim ..][0..dim];
                 const dst = payload[row * self.stride ..][0..self.stride];

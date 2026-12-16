@@ -927,6 +927,7 @@ pub fn modelFingerprintFor(allocator: std.mem.Allocator, io: std.Io, model_dir: 
     }.less);
     for (names.items) |name| fingerprintFile(&h, io, dir, name);
     fingerprintFile(&h, io, dir, "ngram_table.bin");
+    if (dir.statFile(io, "engram_table.bin", .{}) catch null) |_| fingerprintFile(&h, io, dir, "engram_table.bin");
     if (setting_source.getConfigOverrides()) |raw| hashCanonicalConfigOverrides(&h, allocator, raw);
     if (yarn_factor) |f| h.update(&[_]u8{ 'y', f });
     if (layout) |tag| h.update(tag);

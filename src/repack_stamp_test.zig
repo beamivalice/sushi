@@ -362,6 +362,9 @@ test "repack stamp: the command line takes the documented options and refuses th
     try testing.expectEqual(@as(usize, 1), full.unstamped.len);
     const chk = try stamp.parseArgs(a, &.{ "--check", "pack" });
     try testing.expect(chk.check and chk.id == null);
+    const eng = try stamp.parseArgs(a, &.{ "pack", "--engram", "--out", "/tmp/out.bin", "--keep-shards" });
+    try testing.expect(eng.engram and eng.keep_shards);
+    try testing.expectEqualStrings("/tmp/out.bin", eng.engram_out.?);
     for ([_][]const []const u8{
         &.{},
         &.{ "pack", "--bogus" },
@@ -372,6 +375,11 @@ test "repack stamp: the command line takes the documented options and refuses th
         &.{ "pack", "other" },
         &.{ "pack", "--check", "--unstamped", "a" },
         &.{ "pack", "--pack-revision", "bad id" },
+        &.{ "pack", "--out", "/tmp/x.bin" },
+        &.{ "pack", "--keep-shards" },
+        &.{ "pack", "--engram", "--out" },
+        &.{ "pack", "--engram", "--out", "a.bin", "--out", "b.bin" },
+        &.{ "pack", "--check", "--engram" },
     }) |args| try testing.expectError(error.RepackBadArgs, stamp.parseArgs(a, args));
 }
 

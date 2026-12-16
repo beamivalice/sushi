@@ -45,6 +45,7 @@ test {
     _ = @import("owned_weights.zig");
     _ = @import("pack_index.zig");
     _ = @import("repack_stamp_test.zig");
+    _ = @import("repack_engram_test.zig");
     _ = @import("transient_peak.zig");
     _ = @import("vision_common.zig");
     _ = @import("arch/cooler_pipelines.zig");

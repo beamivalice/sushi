@@ -69,6 +69,9 @@ Commands:
                         stamp (repeatable; a symlinked shard needs it)
                       --check  read only: every shard not unstamped
                         carries the config's revision
+                      --engram [--out <file>] [--keep-shards]
+                        pack Engram tables losslessly into
+                        engram_table.bin and drop pure-Engram shards
   memory-bill <pack>  Dry-load memory breakdown from pack headers and
                       config without waking MLX or loading weights onto
                       GPU. Prints resident/streamed weights, KV cache,

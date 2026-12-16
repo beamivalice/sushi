@@ -15,6 +15,7 @@ const cli_error = @import("cli_error.zig");
 const flag_value = @import("flag_value.zig");
 const arch_config = @import("arch/config.zig");
 const stamp = @import("repack_stamp.zig");
+const repack_engram = @import("repack_engram.zig");
 
 pub const page = gl.page;
 const pad_prefix = gl.pad_prefix;
@@ -783,6 +784,10 @@ fn explain(err: anyerror) ?[]const u8 {
         error.RepackNoShardMatch => "a --shards pattern selects no shard",
         error.RepackUnknownShard => "an --unstamped name is not a shard of the pack",
         error.RepackVerifyFailed => "a rewritten shard did not read back equal to its original; the original is untouched",
+        error.EngramTableMissing => "the pack has no Engram table shards",
+        error.EngramTableHeader => "an Engram shard header or dtype is invalid",
+        error.EngramTableSize => "an Engram tensor byte range does not match its shape",
+        error.EngramTableGeometry => "an Engram tensor shape does not match MXFP8 or BF16 geometry",
         else => null,
     };
 }
@@ -814,7 +819,7 @@ test "repack: tilesOf refuses a tile grid whose byte count overflows" {
     try t.expectEqual(@as(gl.TileDims, .{ .it = 4, .ot = 8, .n = 16 }), try tilesOf(ok, .pack));
 }
 
-const usage = "usage: sushi repack <pack> [--pack-revision <id> [--shards <name-or-glob>]... [--unstamped <shard>]...] | --check [--pack-revision <id>] [--shards <name-or-glob>]...";
+const usage = "usage: sushi repack <pack> [--engram [--out <file>] [--keep-shards]] [--pack-revision <id> [--shards <name-or-glob>]... [--unstamped <shard>]...] | --check [--pack-revision <id>] [--shards <name-or-glob>]...";
 
 pub fn cmdRepack(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
     if (args.len > 0 and flag_value.isHelp(args[0])) {
@@ -846,7 +851,7 @@ pub fn cmdRepack(allocator: std.mem.Allocator, io: std.Io, args: []const []const
         log.info("{s}: {d} shards carry the pack revision\n", .{ dir, report.stamped });
         return;
     }
-    const wants_repack = if (!cli_args.stamping()) true else if (readSmall(io, a, dir, "config.json")) |raw| stamp.wantsRepack(a, raw) else |_| false;
+    const wants_repack = if (!cli_args.stamping() and !cli_args.engram) true else if (readSmall(io, a, dir, "config.json")) |raw| stamp.wantsRepack(a, raw) else |_| false;
     if (wants_repack) {
         const outcome = repackPack(allocator, io, dir, .{}) catch |err| fail(err, &report);
         switch (outcome) {
@@ -857,6 +862,22 @@ pub fn cmdRepack(allocator: std.mem.Allocator, io: std.Io, args: []const []const
     if (cli_args.id) |id| {
         stamp.stampPack(allocator, io, dir, .{ .id = id, .shards = cli_args.shards, .unstamped = cli_args.unstamped }, &report) catch |err| fail(err, &report);
         log.info("{s}: pack revision {s}: {d} shards stamped, {d} already stamped\n", .{ dir, id, report.stamped, report.skipped });
+    }
+    if (cli_args.engram) {
+        const sum = repack_engram.packEngram(allocator, io, dir, .{
+            .out_path = cli_args.engram_out,
+            .keep_shards = cli_args.keep_shards,
+        }, &report) catch |err| fail(err, &report);
+        switch (sum.outcome) {
+            .already_compressed => log.info("{s}: engram_table.bin is already packed ({d} table(s))\n", .{ dir, sum.tables }),
+            .built => log.info("{s}: engram_table.bin ({d} table(s), {d:.2} GB -> {d:.2} GB, {d} shard(s) dropped)\n", .{
+                dir,
+                sum.tables,
+                @as(f64, @floatFromInt(sum.raw_bytes)) / 1e9,
+                @as(f64, @floatFromInt(sum.out_bytes)) / 1e9,
+                sum.dropped_shards,
+            }),
+        }
     }
 }
 
