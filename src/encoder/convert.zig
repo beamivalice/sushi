@@ -315,6 +315,13 @@ fn identityHessian(h: []f32, dim: usize) void {
     for (0..dim) |i| h[i * dim + i] = 1;
 }
 
+fn hasNonFiniteDiag(h: []const f32, dim: usize) bool {
+    for (0..dim) |i| {
+        if (!std.math.isFinite(h[i * dim + i])) return true;
+    }
+    return false;
+}
+
 const Banks = struct {
     trellis: [3][]u16,
     suh: [3][]u16,
@@ -481,8 +488,9 @@ const Layer = struct {
                 try bf(src.ctx, slot.unit.ids[first..end], dest, rows_buf);
                 lap.mark(.hessian);
                 for (0..n) |b| {
-                    if (rows_buf[b] == 0 or rows_buf[b] < self.policy.min_rows) {
-                        identityHessian(dest[b * in * in ..][0 .. in * in], in);
+                    const hb = dest[b * in * in ..][0 .. in * in];
+                    if (rows_buf[b] == 0 or rows_buf[b] < self.policy.min_rows or hasNonFiniteDiag(hb, in)) {
+                        identityHessian(hb, in);
                         if (slot.unit.down) self.stats.down_identity += 1 else self.stats.gate_up_identity += 1;
                     }
                 }
@@ -501,8 +509,9 @@ const Layer = struct {
             rows = try self.targetTerms(slot, b, hs orelse return error.TargetNeedsCapture, h);
         } else if (hs) |src| rows = try (if (slot.unit.down) src.down else src.gate_up)(src.ctx, slot.unit.ids[b], h);
         lap.mark(.hessian);
-        if (hs == null or rows == 0 or rows < self.policy.min_rows) {
+        if (hs == null or rows == 0 or rows < self.policy.min_rows or hasNonFiniteDiag(h, in)) {
             identityHessian(h, in);
+            if (self.policy.target) slot.rows[b] = 0;
             if (slot.unit.down) self.stats.down_identity += 1 else self.stats.gate_up_identity += 1;
         }
     }
@@ -2094,13 +2103,13 @@ test "convert: double_buffer pipelining matches serial across slot reuse, rate c
 
     const PipeHs = struct {
         fail_down_expert: ?u32 = null,
-        nan_gu_expert: ?u32 = null,
+        bad_gu_expert: ?u32 = null,
         gu_calls: usize = 0,
         down_calls: usize = 0,
 
         fn fill(h: []f32, n: usize, e: u32, bad: bool) void {
             @memset(h, 0);
-            for (0..n) |i| h[i * n + i] = if (bad) std.math.nan(f32) else @as(f32, @floatFromInt(2 + (@as(usize, e) + i) % 11));
+            for (0..n) |i| h[i * n + i] = if (bad) -1.0 else @as(f32, @floatFromInt(2 + (@as(usize, e) + i) % 11));
         }
 
         fn gateUp(_: *anyopaque, _: usize, _: []f32) anyerror!u64 {
@@ -2117,7 +2126,7 @@ test "convert: double_buffer pipelining matches serial across slot reuse, rate c
             const stride = hid * hid;
             for (experts, 0..) |e, b| {
                 rows_out[b] = 128;
-                fill(outs[b * stride ..][0..stride], hid, e, self.nan_gu_expert != null and self.nan_gu_expert.? == e);
+                fill(outs[b * stride ..][0..stride], hid, e, self.bad_gu_expert != null and self.bad_gu_expert.? == e);
             }
         }
 
@@ -2147,10 +2156,18 @@ test "convert: double_buffer pipelining matches serial across slot reuse, rate c
     var hs_serial = PipeHs{};
     var hs_pipe = PipeHs{};
     _ = try convertQwenLayer(t.allocator, io, dir_serial.dir, &src, 0, false, geom, .{
-        .rate = .{ .n = 40 }, .dec = dec, .batch = 2, .classes = &classes, .double_buffer = false,
+        .rate = .{ .n = 40 },
+        .dec = dec,
+        .batch = 2,
+        .classes = &classes,
+        .double_buffer = false,
     }, hs_serial.source());
     _ = try convertQwenLayer(t.allocator, io, dir_pipe.dir, &src, 0, false, geom, .{
-        .rate = .{ .n = 40 }, .dec = dec, .batch = 2, .classes = &classes, .double_buffer = true,
+        .rate = .{ .n = 40 },
+        .dec = dec,
+        .batch = 2,
+        .classes = &classes,
+        .double_buffer = true,
     }, hs_pipe.source());
     // Double-buffered incremental Lookahead splits units 1..5 (`n=2`, `width=1`) into 2 calls each.
     try t.expect(hs_pipe.gu_calls > hs_serial.gu_calls);
@@ -2174,7 +2191,11 @@ test "convert: double_buffer pipelining matches serial across slot reuse, rate c
         defer dir_err.cleanup();
         var hs_err = PipeHs{ .fail_down_expert = 4 };
         try t.expectError(error.HessianBoom, convertQwenLayer(t.allocator, io, dir_err.dir, &src, 0, false, geom, .{
-            .rate = .{ .n = 40 }, .dec = dec, .batch = 2, .classes = &classes, .double_buffer = true,
+            .rate = .{ .n = 40 },
+            .dec = dec,
+            .batch = 2,
+            .classes = &classes,
+            .double_buffer = true,
         }, hs_err.source()));
     }
 
@@ -2183,9 +2204,87 @@ test "convert: double_buffer pipelining matches serial across slot reuse, rate c
     {
         var dir_err = t.tmpDir(.{});
         defer dir_err.cleanup();
-        var hs_err = PipeHs{ .nan_gu_expert = 2 };
+        var hs_err = PipeHs{ .bad_gu_expert = 2 };
         try t.expectError(error.HessianNotPositiveDefinite, convertQwenLayer(t.allocator, io, dir_err.dir, &src, 0, false, geom, .{
-            .rate = .{ .n = 40 }, .dec = dec, .batch = 2, .classes = &classes, .double_buffer = true,
+            .rate = .{ .n = 40 },
+            .dec = dec,
+            .batch = 2,
+            .classes = &classes,
+            .double_buffer = true,
         }, hs_err.source()));
+    }
+}
+
+// Proof-anchored regression for `proof/bento-ldlq/CholeskyDamping.lean` (`threshold_inclusive`, `identity_spd`).
+test "convert: nonfinite Hessian diagonals fall back to identity in both batched and single paths" {
+    const t = std.testing;
+    const geom = Geometry{ .experts = 3, .hidden = 128, .inter = 128 };
+    const policy = Policy{
+        .rate = .{ .n = 32 },
+        .dec = .{ .codebook = .spec1, .window = .w12, .table = api.codebook_tables.indexOf("spec1-w15") },
+        .min_rows = 64,
+    };
+    const ids = [_]u32{ 0, 1, 2 };
+    const FakeHs = struct {
+        bad_val: f32,
+        fn fillBad(h: []f32, n: usize, e: usize, bad_val: f32) void {
+            @memset(h, 0);
+            for (0..n) |i| h[i * n + i] = 2.0;
+            if (e == 1) h[0] = bad_val;
+        }
+        fn single(ctx: *anyopaque, e: usize, out: []f32) anyerror!u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            fillBad(out, 128, e, self.bad_val);
+            return 64; // exactly meets threshold
+        }
+        fn batched(ctx: *anyopaque, experts: []const u32, outs: []f32, rows_out: []u64) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            for (experts, 0..) |e, b| {
+                rows_out[b] = 64;
+                fillBad(outs[b * 128 * 128 ..][0 .. 128 * 128], 128, e, self.bad_val);
+            }
+        }
+    };
+
+    const pool = try metal_search.Pool.init(t.allocator, 1);
+    defer pool.deinit();
+    var slot = try Slot.init(t.allocator, geom, ids.len);
+    defer slot.deinit();
+    slot.unit = .{ .ids = &ids, .at = 0, .group = 0, .rate = policy.rate, .down = false };
+
+    for ([_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |bad| {
+        for ([_]bool{ false, true }) |use_batch| {
+            var stats = LayerStats{};
+            const ly = Layer{
+                .allocator = t.allocator,
+                .src = undefined,
+                .layer = 0,
+                .mtp = false,
+                .geom = geom,
+                .policy = policy,
+                .prefix = "model",
+                .stats = &stats,
+                .pool = pool,
+            };
+            var fake = FakeHs{ .bad_val = bad };
+            const hs = HessianSource{
+                .ctx = &fake,
+                .gate_up = FakeHs.single,
+                .down = FakeHs.single,
+                .batch_gate_up = if (use_batch) FakeHs.batched else null,
+                .batch_down = if (use_batch) FakeHs.batched else null,
+            };
+            try ly.hessians(&slot, hs, 0, ids.len);
+            try t.expectEqual(@as(usize, 1), stats.gate_up_identity);
+            try t.expectEqual(@as(usize, 0), stats.down_identity);
+            // Expert 0 (finite, rows == 64) kept its diagonal 2.0; expert 1 (nonfinite) fell back to identity.
+            try t.expectEqual(@as(f32, 2.0), slot.hessians[0]);
+            const h1 = slot.hessians[128 * 128 ..][0 .. 128 * 128];
+            for (0..128) |i| {
+                try t.expectEqual(@as(f32, 1.0), h1[i * 128 + i]);
+                if (i > 0) try t.expectEqual(@as(f32, 0.0), h1[i]);
+            }
+            try t.expectEqual(@as(f32, 2.0), slot.hessians[2 * 128 * 128]);
+        }
     }
 }

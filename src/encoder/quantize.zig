@@ -353,8 +353,9 @@ fn chooseApplyOutScales(allocator: std.mem.Allocator, mode: OutScales, hdiag: ?[
 /// Public weight [in, out] row-major to the inner matrix the trellis quantizes, with the scale
 /// vectors the decoder multiplies back in: public = diag(suh) H_L inner H_R diag(svh).
 fn admitGeometry(in: usize, out: usize) !void {
+    comptime std.debug.assert(had_dim % ldl_block == 0);
     if (in == 0 or out == 0) return error.EmptyTensor;
-    if (in % 16 != 0 or out % 16 != 0 or in % had_dim != 0 or out % had_dim != 0) return error.GeometryUnsupported;
+    if (in % had_dim != 0 or out % had_dim != 0) return error.GeometryUnsupported;
 }
 
 fn admitRate(rate: format.Rate, dec: format.Decode) !void {
@@ -597,7 +598,7 @@ pub fn choleskyLowerFallback(pool: ?*pool_mod.Pool, a: []f64, n: usize) usize {
         for (0..kb) |j| {
             const jj = k + j;
             const d = a[jj * n + jj] - dotRows(a[jj * n + k ..], a[jj * n + k ..], j);
-            if (!(d > 0)) return jj + 1;
+            if (!(std.math.isFinite(d) and d > 0)) return jj + 1;
             const root = @sqrt(d);
             a[jj * n + jj] = root;
             for (j + 1..kb) |i| {
@@ -722,13 +723,15 @@ fn invertLowerBlock(blk: *[ldl_block * ldl_block]f64) bool {
 
 /// Replaces dead (`== 0`) diagonal entries with the mean of live (`> 0`) diagonals (falling back to `1.0`
 /// only if all diagonals are dead) and adds `sigma_reg * mean(diag)` in place, preserving exact Hessian scale
-/// invariance. Returns the damped diagonal mean.
+/// invariance. Returns the damped diagonal mean, or `0` when `n == 0`, any diagonal is non-finite, or the
+/// repaired diagonal mean is not finite and positive (so callers reject immediately without wasted retries).
 pub fn dampDiagonal(h: []f32, n: usize) f64 {
     if (n == 0) return 0;
     var live_sum: f64 = 0;
     var live_count: usize = 0;
     for (0..n) |i| {
         const d = h[i * n + i];
+        if (!std.math.isFinite(d)) return 0;
         if (d > 0) {
             live_sum += d;
             live_count += 1;
@@ -741,13 +744,13 @@ pub fn dampDiagonal(h: []f32, n: usize) f64 {
         diag_sum += h[i * n + i];
     }
     const diag_mean = diag_sum / @as(f64, @floatFromInt(n));
-    if (diag_mean > 0) {
-        const damp: f32 = @floatCast(@as(f64, sigma_reg) * diag_mean);
-        for (0..n) |i| h[i * n + i] += damp;
-    }
+    if (!(std.math.isFinite(diag_mean) and diag_mean > 0)) return 0;
+    const damp: f32 = @floatCast(@as(f64, sigma_reg) * diag_mean);
+    for (0..n) |i| h[i * n + i] += damp;
     var damped_sum: f64 = 0;
     for (0..n) |i| damped_sum += h[i * n + i];
-    return damped_sum / @as(f64, @floatFromInt(n));
+    const damped_mean = damped_sum / @as(f64, @floatFromInt(n));
+    return if (std.math.isFinite(damped_mean) and damped_mean > 0) damped_mean else 0;
 }
 
 /// The diagonal added to a Hessian whose Cholesky pivot failed.
@@ -777,6 +780,9 @@ pub fn ldlFactorDamped(allocator: std.mem.Allocator, h: []f32, n: usize, damped_
 }
 
 pub fn ldlFactorDampedOn(pool: ?*pool_mod.Pool, allocator: std.mem.Allocator, h: []f32, n: usize, damped_mean: f64) ![]f32 {
+    if (n == 0) return error.EmptyTensor;
+    if (n % ldl_block != 0) return error.GeometryUnsupported;
+    if (h.len != n * n) return error.ShapeMismatch;
     const chol64 = try allocator.alloc(f64, n * n);
     defer allocator.free(chol64);
     var retries: usize = 0;
@@ -784,7 +790,7 @@ pub fn ldlFactorDampedOn(pool: ?*pool_mod.Pool, allocator: std.mem.Allocator, h:
         widenF32ToF64(chol64, h);
         if (choleskyLowerOn(pool, chol64, n) == 0) break;
         retries += 1;
-        if (retries > max_cholesky_retries or damped_mean <= 0) return error.HessianNotPositiveDefinite;
+        if (retries > max_cholesky_retries or !(std.math.isFinite(damped_mean) and damped_mean > 0)) return error.HessianNotPositiveDefinite;
         const bump = retryBump(damped_mean);
         for (0..n) |i| h[i * n + i] += bump;
     }
@@ -1018,6 +1024,8 @@ const LdlqWorker = struct {
     err: ?anyerror = null,
 
     fn run(self: *@This()) void {
+        std.debug.assert(self.rows % ldlq_feedback_rows == 0);
+        std.debug.assert(self.cols % ldl_block == 0);
         const n = self.enc.rate.n;
         const col_lo = self.tn_lo * 16;
         const col_hi = self.tn_hi * 16;
@@ -1031,14 +1039,13 @@ const LdlqWorker = struct {
             const chunk = j - i;
             var bj = chunk;
             while (bj > 0) : (bj -= ldlq_feedback_rows) {
-                const bi = bj -| ldlq_feedback_rows;
-                const height = bj - bi;
-                for (0..height) |r| @memcpy(comp[r * wcols ..][0..wcols], self.prod[(i + bi + r) * self.cols + col_lo ..][0..wcols]);
+                const bi = bj - ldlq_feedback_rows;
+                for (0..ldlq_feedback_rows) |r| @memcpy(comp[r * wcols ..][0..wcols], self.prod[(i + bi + r) * self.cols + col_lo ..][0..wcols]);
                 for (bj..chunk) |m| {
                     subRow(err_row, self.inner[(i + m) * self.cols + col_lo ..][0..wcols], self.rec[(i + m) * self.cols + col_lo ..][0..wcols]);
-                    for (0..height) |r| fmaRow(comp[r * wcols ..][0..wcols], err_row, self.l[(i + m) * self.rows + i + bi + r]);
+                    for (0..ldlq_feedback_rows) |r| fmaRow(comp[r * wcols ..][0..wcols], err_row, self.l[(i + m) * self.rows + i + bi + r]);
                 }
-                for (0..height) |r| addRowInPlace(comp[r * wcols ..][0..wcols], self.inner[(i + bi + r) * self.cols + col_lo ..][0..wcols]);
+                for (0..ldlq_feedback_rows) |r| addRowInPlace(comp[r * wcols ..][0..wcols], self.inner[(i + bi + r) * self.cols + col_lo ..][0..wcols]);
                 const tk = (i + bi) / 16;
                 for (self.tn_lo..self.tn_hi) |tn| {
                     var tile: [encode.tile_len]f32 = undefined;
@@ -1066,8 +1073,12 @@ const LdlqWorker = struct {
 /// it is fed back through `l`. Fills `packed_out` in loader order and, if asked, `recon` with the
 /// values the decoder will produce.
 pub fn ldlq(allocator: std.mem.Allocator, enc: *encode.Encoder, inner: []const f32, l: []const f32, rows: usize, cols: usize, packed_out: []u16, recon: ?[]f32) !void {
-    const out_tiles = cols / 16;
-    if (out_tiles == 0) return;
+    if (rows == 0 or cols == 0) return error.EmptyTensor;
+    if (rows % ldl_block != 0 or cols % ldl_block != 0) return error.GeometryUnsupported;
+    const out_tiles = cols / ldl_block;
+    const expected_packed = (rows / ldl_block) * out_tiles * enc.rate.n;
+    if (inner.len != rows * cols or l.len != rows * rows or packed_out.len != expected_packed) return error.ShapeMismatch;
+    if (recon) |out| if (out.len != rows * cols) return error.ShapeMismatch;
     const rec = try allocator.alloc(f32, rows * cols);
     defer allocator.free(rec);
     @memset(rec, 0);
@@ -2281,4 +2292,115 @@ test "quantize: regularizeScaled does not cancel -1e-10 signed scales to zero" {
     for (reg.suh) |v| try t.expect(v != 0.0 and std.math.isFinite(v));
     for (reg.svh) |v| try t.expect(v != 0.0 and std.math.isFinite(v));
     for (reg.inner) |v| try t.expect(std.math.isFinite(v));
+}
+
+// Proof-anchored regression for `proof/bento-ldlq/CholeskyDamping.lean` (`pivot_gap`).
+test "quantize: portable Cholesky rejects +Inf, -Inf, and NaN pivots" {
+    const t = std.testing;
+    var a_inf = [_]f64{ 1.0, 0.0, 0.0, std.math.inf(f64) };
+    try t.expectEqual(@as(usize, 2), choleskyLowerFallback(null, &a_inf, 2));
+
+    var a_ninf = [_]f64{ 1.0, 0.0, 0.0, -std.math.inf(f64) };
+    try t.expectEqual(@as(usize, 2), choleskyLowerFallback(null, &a_ninf, 2));
+
+    var a_nan = [_]f64{ 1.0, 0.0, 0.0, std.math.nan(f64) };
+    try t.expectEqual(@as(usize, 2), choleskyLowerFallback(null, &a_nan, 2));
+
+    var a_one_inf = [_]f64{std.math.inf(f64)};
+    try t.expectEqual(@as(usize, 1), choleskyLowerFallback(null, &a_one_inf, 1));
+
+    var a_ok = [_]f64{ 1.0, 0.0, 0.0, 4.0 };
+    try t.expectEqual(@as(usize, 0), choleskyLowerFallback(null, &a_ok, 2));
+    try t.expectEqual(@as(f64, 1.0), a_ok[0]);
+    try t.expectEqual(@as(f64, 2.0), a_ok[3]);
+}
+
+// Proof-anchored regression for `proof/bento-ldlq/CholeskyDamping.lean` (`negative_survives`, `retry_exhaustion`).
+test "quantize: dampDiagonal and ldlFactorDamped handle empty, nonfinite, and nonpositive diagonals without wasted retries" {
+    const t = std.testing;
+    // Empty input avoids 0/0 division.
+    var empty: [0]f32 = .{};
+    try t.expectEqual(@as(f64, 0.0), dampDiagonal(&empty, 0));
+
+    // Nonfinite diagonal (NaN, +Inf, -Inf): dampDiagonal returns 0 without corrupting other diagonals,
+    // and ldlFactorDamped rejects on the first attempt with zero retry bumps even if given a NaN/+Inf mean.
+    for ([_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |bad| {
+        var h: [16 * 16]f32 = @splat(0);
+        for (0..16) |i| h[i * 16 + i] = if (i == 0) bad else if (i == 1) 0.0 else 2.0;
+        try t.expectEqual(@as(f64, 0.0), dampDiagonal(&h, 16));
+        try t.expectEqual(@as(f32, 0.0), h[1 * 16 + 1]);
+        try t.expectEqual(@as(f32, 2.0), h[2 * 16 + 2]);
+        try t.expectError(error.HessianNotPositiveDefinite, ldlFactorDamped(t.allocator, &h, 16, 0.0));
+        try t.expectError(error.HessianNotPositiveDefinite, ldlFactorDamped(t.allocator, &h, 16, std.math.nan(f64)));
+        try t.expectError(error.HessianNotPositiveDefinite, ldlFactorDamped(t.allocator, &h, 16, std.math.inf(f64)));
+        // Confirm zero retry bumps touched finite diagonals when damped_mean is NaN/+Inf.
+        try t.expectEqual(@as(f32, 2.0), h[2 * 16 + 2]);
+    }
+
+    // Zero-mean indefinite diagonal (eight -1 and eight +1): returns 0 cleanly and rejects.
+    var h_bal: [16 * 16]f32 = @splat(0);
+    for (0..16) |i| h_bal[i * 16 + i] = if (i < 8) -1.0 else 1.0;
+    try t.expectEqual(@as(f64, 0.0), dampDiagonal(&h_bal, 16));
+    try t.expectError(error.HessianNotPositiveDefinite, ldlFactorDamped(t.allocator, &h_bal, 16, 0.0));
+
+    // Retry exhaustion witness diag(-1, 3, 1, ..., 1): fails cleanly after max_cholesky_retries.
+    var h_exh: [16 * 16]f32 = @splat(0);
+    h_exh[0] = -1.0;
+    h_exh[1 * 16 + 1] = 3.0;
+    for (2..16) |i| h_exh[i * 16 + i] = 1.0;
+    try t.expectError(error.HessianNotPositiveDefinite, ldlFactor(t.allocator, &h_exh, 16));
+}
+
+// Proof-anchored regression for `proof/bento-ldlq/BlockLdlqAlgebra.lean` (`aligned16`, `partial_tile_hazard`, `full_feedback`).
+test "quantize: low-level ldlFactorDamped and ldlq reject empty, unaligned, and mismatched shapes" {
+    const t = std.testing;
+    var h17: [17 * 17]f32 = @splat(0);
+    for (0..17) |i| h17[i * 17 + i] = 1.0;
+    try t.expectError(error.EmptyTensor, ldlFactorDamped(t.allocator, h17[0..0], 0, 1.0));
+    try t.expectError(error.GeometryUnsupported, ldlFactorDamped(t.allocator, &h17, 17, 1.0));
+    try t.expectError(error.ShapeMismatch, ldlFactorDamped(t.allocator, h17[0..10], 16, 1.0));
+
+    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
+    var enc = try encode.Encoder.init(t.allocator, .{ .n = 32 }, dec);
+    defer enc.deinit();
+
+    var inner17: [17 * 16]f32 = @splat(0);
+    var l17: [17 * 17]f32 = @splat(0);
+    var packed_buf: [32]u16 = @splat(0);
+    var recon_bad: [16]f32 = @splat(0);
+
+    try t.expectError(error.EmptyTensor, ldlq(t.allocator, &enc, inner17[0..0], l17[0..0], 0, 16, packed_buf[0..0], null));
+    try t.expectError(error.EmptyTensor, ldlq(t.allocator, &enc, inner17[0..0], l17[0..0], 16, 0, packed_buf[0..0], null));
+    try t.expectError(error.GeometryUnsupported, ldlq(t.allocator, &enc, &inner17, l17[0 .. 16 * 16], 16, 17, &packed_buf, null));
+    try t.expectError(error.GeometryUnsupported, ldlq(t.allocator, &enc, &inner17, &l17, 17, 16, &packed_buf, null));
+    try t.expectError(error.ShapeMismatch, ldlq(t.allocator, &enc, inner17[0..10], l17[0 .. 16 * 16], 16, 16, &packed_buf, null));
+    try t.expectError(error.ShapeMismatch, ldlq(t.allocator, &enc, inner17[0 .. 16 * 16], l17[0 .. 16 * 16], 16, 16, packed_buf[0..16], null));
+    try t.expectError(error.ShapeMismatch, ldlq(t.allocator, &enc, inner17[0 .. 16 * 16], l17[0 .. 16 * 16], 16, 16, &packed_buf, &recon_bad));
+}
+
+// Proof-anchored regression for `proof/bento-ldlq/FisherHadamard.lean` (`divisor_cancellation`, `diagonal_congruence`).
+test "quantize: supplied scale 1e-10 with sign_out -1 does not cancel to zero on 128x128 ones" {
+    const t = std.testing;
+    const n: usize = 128;
+    const w = try t.allocator.alloc(f32, n * n);
+    defer t.allocator.free(w);
+    const sign_in = try t.allocator.alloc(f32, n);
+    defer t.allocator.free(sign_in);
+    const sign_out = try t.allocator.alloc(f32, n);
+    defer t.allocator.free(sign_out);
+    const given = try t.allocator.alloc(f32, n);
+    defer t.allocator.free(given);
+    @memset(w, 1.0);
+    @memset(sign_in, 1.0);
+    @memset(sign_out, 1.0);
+    @memset(given, 1.0);
+    given[0] = 1e-10;
+    sign_out[0] = -1.0;
+
+    var reg = try regularizeScaled(t.allocator, w, n, n, sign_in, sign_out, .always, null, given);
+    defer reg.deinit(t.allocator);
+    try t.expectEqual(@as(f32, -1e-10), reg.svh[0]);
+    for (reg.inner) |v| try t.expect(std.math.isFinite(v));
+    for (reg.suh) |v| try t.expect(v != 0.0 and std.math.isFinite(v));
+    for (reg.svh) |v| try t.expect(v != 0.0 and std.math.isFinite(v));
 }
