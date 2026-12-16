@@ -5294,7 +5294,7 @@ test "splithunt3: dsv41 NAX & fused attention kernels (attnFused/attnNax/attnDec
     }
 }
 
-test "dsv41 attnDecodeSplit: non-finite per-key score does not poison other keys in the same simdgroup" {
+test "dsv41 attnDecodeSplit: non-finite score does not poison its simdgroup" {
     try mlx.requireGpu();
     const was = mlx.engine.enabled;
     defer @import("../test_support.zig").restoreEngine(was);
@@ -5305,9 +5305,9 @@ test "dsv41 attnDecodeSplit: non-finite per-key score does not poison other keys
     q_h[0] = -1.0e20;
     const sink_h = [_]f32{-50.0};
 
-    // Row 0 overflows dot * scale to -Inf (or +Inf) in sg 0; row 8 (also sg 0 for splits=1 and splits=2)
-    // has finite score 0 and value 1.0 on dims 1..D, while all other rows have score -50 and value 0.
-    for ([_]f32{ 1.0e20, -1.0e20 }) |bad_k0| {
+    // q is one-hot on dim 0 so only ring dim 0 scores; row 0 yields ±Inf/NaN in sg 0 while row 8
+    // (same sg for splits 1 and 2) scores 0 with value 1 on dims 1..D, so got[1] ~= 1 unless sg 0 is poisoned.
+    for ([_]f32{ 1.0e20, -1.0e20, std.math.nan(f32) }) |bad_k0| {
         var ring_h: [nw * D]f32 = @splat(0.0);
         for (0..nw) |t| ring_h[t * D] = 5.0e-19;
         ring_h[0] = bad_k0;
