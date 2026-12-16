@@ -3945,3 +3945,37 @@ test "affine_int8_nax: swigluSigTable refuses active arena miss without double-f
     }
     try testing.expectEqual(dr0, core.double_releases);
 }
+
+test "affine_int8_nax: proof-anchored 8-bit XOR centering, affine correction, and GS=128 int32 bounds" {
+    // Anchors `proof/nax-i8/NaxInt32Bounds.lean`: `affine_byte`, `affine_correction`, `affine_gs128`, `partial_exact_f32`.
+    for (0..256) |raw_u| {
+        const b: u8 = @intCast(raw_u);
+        const centered: i8 = @bitCast(b ^ 0x80);
+        try testing.expectEqual(@as(i16, @intCast(raw_u)) - 128, @as(i16, centered));
+    }
+    // 4/5/6-bit SWAR centering `(b + bias) ^ 0x80` endpoints (zero inter-lane carry).
+    inline for (.{
+        .{ .bits = 4, .bias = @as(u8, 0x78), .off = @as(i16, 8) },
+        .{ .bits = 5, .bias = @as(u8, 0x70), .off = @as(i16, 16) },
+        .{ .bits = 6, .bias = @as(u8, 0x60), .off = @as(i16, 32) },
+    }) |spec| {
+        const max_q: u8 = (@as(u8, 1) << spec.bits) - 1;
+        for ([_]u8{ 0, @intCast(spec.off), max_q }) |q| {
+            const centered: i8 = @bitCast((q +% spec.bias) ^ 0x80);
+            try testing.expectEqual(@as(i16, q) - spec.off, @as(i16, centered));
+        }
+    }
+    // Exact offset+bias correction identity and GS=128 mixed bound (x in [-127, 127], w in [-128, 127]).
+    for ([_]i64{ -127, 0, 127 }) |x| {
+        for ([_]i64{ 0, 128, 255 }) |raw| {
+            const off: i64 = 128;
+            const s: i64 = 7;
+            const bias: i64 = -13;
+            try testing.expectEqual(x * (raw * s + bias), x * (raw - off) * s + x * (off * s + bias));
+        }
+    }
+    const max_gs128_mixed: i64 = 128 * 127 * 128;
+    try testing.expectEqual(@as(i64, 2_080_768), max_gs128_mixed);
+    try testing.expect(max_gs128_mixed < (1 << 24));
+    try testing.expect(max_gs128_mixed <= std.math.maxInt(i32));
+}

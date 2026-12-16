@@ -1233,6 +1233,8 @@ fn applyKernel(k: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_metal_kernel_conf
 
 fn bf16Rne(value: f32) u16 {
     const bits: u32 = @bitCast(value);
+    // Preserve NaNs as quiet BF16 NaNs (cf. `proof/pair1/Pair1SWAR.lean`: `bf16FromF32Safe_correct`).
+    if ((bits & 0x7FFF_FFFF) > 0x7F80_0000) return @as(u16, @truncate(bits >> 16)) | 0x0040;
     return @truncate((bits +% 0x7fff +% ((bits >> 16) & 1)) >> 16);
 }
 
@@ -4040,4 +4042,38 @@ test "fp8_int8_nax: gather entrypoints guard malformed offsets, row overflow, an
     try testing.expect((try gatherMxfp8Matmul(s, null_arr, dummy_mx_w, dummy_mx_sc, null_arr, off_u32, true)) == null);
     try testing.expect((try gatherMxfp8Matmul(s, dummy_w, null_arr, dummy_mx_sc, null_arr, off_u32, true)) == null);
     try testing.expect((try gatherMxfp8Matmul(s, dummy_w, dummy_mx_w, null_arr, null_arr, off_u32, true)) == null);
+}
+
+test "fp8_int8_nax: proof-anchored m=47 fallback boundary, LUT ceiling, and NaN-safe bf16Rne" {
+    // Anchors `proof/nax-i8/FoldedFmaInt8.lean`: `fp8_fallback_needed`, `fp8_lut_bound`, `fp8_rounding_ceiling`,
+    // and `proof/pair1/Pair1SWAR.lean`: `bf16FromF32Safe_correct`.
+    // `mcode - 1u < 0x2Fu` selects the exact FP32 fallback for m in 1..47 and excludes m = 0, 48..127.
+    try testing.expect(!((@as(u32, 0) -% 1) < 0x2F));
+    try testing.expect((@as(u32, 1) -% 1) < 0x2F);
+    try testing.expect((@as(u32, 47) -% 1) < 0x2F);
+    try testing.expect(!((@as(u32, 48) -% 1) < 0x2F));
+    try testing.expect(!((@as(u32, 127) -% 1) < 0x2F));
+
+    // At m = 47 (0x2F, E4M3 = 15/32 = 0.46875), half(127 / (0.46875 / 256)) overflows f16 (> 65504),
+    // proving the m <= 47 FP32 fallback is mandatory; every fallback code m in 1..47 rounds cleanly to 127.
+    const m47_scaled: f32 = @floatCast(@as(f16, @bitCast(@as(u16, 47 << 7))));
+    try testing.expect(127.0 / m47_scaled > @as(f32, std.math.floatMax(f16)));
+    for (1..48) |m| {
+        const amax: f32 = @as(f32, @floatCast(@as(f16, @bitCast(@as(u16, @intCast(m << 7)))))) * 256.0;
+        const inv: f32 = 127.0 / amax;
+        const q: i32 = @intFromFloat(@round(amax * inv));
+        try testing.expectEqual(@as(i32, 127), q);
+    }
+
+    // At m = 48 (0x30, E4M3 = 0.5), LUT entry 0x7BF0 (65024.0h) hits 127.0h exactly without wrapping.
+    const m48_h: f16 = @bitCast(@as(u16, 48 << 7));
+    const inv48_h: f16 = @bitCast(@as(u16, 0x7BF0));
+    try testing.expectEqual(@as(f16, 127.0), m48_h * inv48_h);
+
+    // `bf16Rne` preserves NaN bit patterns as quiet BF16 NaNs (never 0.0 or +/-Inf).
+    for ([_]u32{ 0xFFFF_FFFF, 0x7FFF_FFFF, 0x7F80_0001, 0xFF80_0001 }) |nan_bits| {
+        const bf = bf16Rne(@bitCast(nan_bits));
+        try testing.expect((bf & 0x7FFF) > 0x7F80);
+    }
+    try testing.expectEqual(@as(u16, 0x3F80), bf16Rne(1.0));
 }
