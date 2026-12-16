@@ -129,25 +129,28 @@ pub fn onLedger(config: *const ModelConfig, warms: bool) bool {
     return warms and bills_ledger.ledgerArch(config);
 }
 
-/// B (part 9): the static-bill planning ceiling (`bills_machine.ceilingNowStatic`, 0 GiB default wired margin unless
-/// overridden) less what the process held before this load: what MLX holds, its cache too, and the other resident
-/// models (only the pre-load engine free-pool bytes still sitting idle in `engineFree()`, since any byte trimmed back
-/// to Metal is gone and any byte reused by this load is already counted in `activeSince()`/`heldSince()`), and the
-/// decoder pools lent out of it.
-pub fn budgetFor(b: Before) u64 {
+fn othersBytes(b: Before) u64 {
     const engine_free = gpu_mem.engineFree();
     const mlx_cache = gpu_mem.cacheBytes() -| engine_free;
-    const others = (bills_machine.promisedActive(gpu_mem.activeBytes(), null) -| b.activeSince()) +| mlx_cache +| @min(b.held.free, engine_free);
-    return bills_machine.ceilingNowStatic().planning() -| others;
+    return (bills_machine.promisedActive(gpu_mem.activeBytes(), null) -| b.activeSince()) +|
+        mlx_cache +|
+        @min(b.held.free, engine_free) +|
+        bills_policy.transfer_bytes.load(.acquire);
+}
+
+/// B (part 9): the static-bill planning ceiling (`bills_machine.ceilingNowStatic`, 0 GiB default wired margin unless
+/// overridden) less what the process held before this load: what MLX holds, its cache too, the other resident models
+/// (only the pre-load engine free-pool bytes still sitting idle in `engineFree()`, since any byte trimmed back to Metal
+/// is gone and any byte reused by this load is already counted in `activeSince()`/`heldSince()`), active cache-transfer
+/// staging reservations (`transfer_bytes`), and the decoder pools lent out of it.
+pub fn budgetFor(b: Before) u64 {
+    return bills_machine.ceilingNowStatic().planning() -| othersBytes(b);
 }
 
 /// Exact unsigned bytes donors must cede so `budgetFor(b) >= target`, preserving any saturation deficit
 /// when `others > ceilingNowStatic().planning()`.
 pub fn budgetShortfall(b: Before, target: u64) u64 {
-    const engine_free = gpu_mem.engineFree();
-    const mlx_cache = gpu_mem.cacheBytes() -| engine_free;
-    const others = (bills_machine.promisedActive(gpu_mem.activeBytes(), null) -| b.activeSince()) +| mlx_cache +| @min(b.held.free, engine_free);
-    return (others +| target) -| bills_machine.ceilingNowStatic().planning();
+    return (othersBytes(b) +| target) -| bills_machine.ceilingNowStatic().planning();
 }
 
 /// The budget of a load's ledger inside `room` (`budgetFor`): `--memory-budget-gb`, the whole of what the user gave this
@@ -258,9 +261,9 @@ pub fn seal(config: *ModelConfig, b: Before, arena: bills.ArenaAt) !void {
     }
     const margin_info = bills_machine.billMarginNow();
     log.info("[ledger] model bill {d} MB: weights {d} MB, slots {d} MB, kv slab {d} MB, static {d} MB, pipelines {d} MB, arena {d} MB, host {d} MB, margin {d} MB ({s}); budget {d} MB (floor {d} MB, cedable {d} MB); context {d} tokens ({t}) at {d} B a token beside {d} MB fixed and {d} MB of restore points a request, chunk {d}; Metal holds {d} MB for the process, its footprint is {d} MB\n", .{
-        bill.sum() / mb,  bill.weights / mb,          bill.slots / mb,   bill.kv_slab / mb, bill.static / mb,            bill.pipelines / mb,                 bill.arena / mb,                bill.host / mb,
-        bill.margin / mb, margin_info.source.label(), l.budget() / mb,   floor / mb,                  l.cedableNow() / mb,                 ctx.tokens,                     ctx.source,
-        terms.per_token,  terms.fixed / mb,           terms.points / mb, config.static_prefill_chunk, gpu_mem.metalAllocated().metal / mb, metrics.getAppMemFootprintMb(),
+        bill.sum() / mb,  bill.weights / mb,          bill.slots / mb,             bill.kv_slab / mb,                   bill.static / mb,               bill.pipelines / mb, bill.arena / mb, bill.host / mb,
+        bill.margin / mb, margin_info.source.label(), l.budget() / mb,             floor / mb,                          l.cedableNow() / mb,            ctx.tokens,          ctx.source,      terms.per_token,
+        terms.fixed / mb, terms.points / mb,          config.static_prefill_chunk, gpu_mem.metalAllocated().metal / mb, metrics.getAppMemFootprintMb(),
     });
 }
 

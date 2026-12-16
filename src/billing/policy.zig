@@ -570,7 +570,7 @@ pub fn ctxSizingCacheReserve(config: *const model_mod.ModelConfig) u64 {
 /// server reported — and served — under a third of the context it can hold.
 pub fn kvBytesPerTokenAtBits(dense: u64, kv_bits: u64) u64 {
     if (kv_bits >= 16) return dense;
-    return dense * (2 * kv_bits + 1) / 32;
+    return @intCast((@as(u128, dense) * (2 * kv_bits + 1)) / 32);
 }
 
 /// Context-INDEPENDENT bytes one live slot holds beside its per-token KV: the
@@ -1357,6 +1357,13 @@ pub var transfer_bytes: std.atomic.Value(u64) = .init(0);
 pub fn headroomNow(config: *const model_mod.ModelConfig, staged_host: u64) Headroom {
     const active_mem: usize = gpu_mem.activeBytes();
     return headroomFrom(config, bills_machine.currentGpuMemoryCeiling(active_mem), bills_machine.promisedActive(active_mem, config), staged_host +| transfer_bytes.load(.acquire), gpu_mem.engineFree());
+}
+
+/// Live headroom respecting every resident static ledger's unseen reservation (including `config`'s own, via
+/// `reader = null`), for global reservations outside `config`'s ledger such as cache-transfer staging.
+pub fn transferHeadroomNow(config: *const model_mod.ModelConfig, staged_host: u64) Headroom {
+    const active_mem: usize = gpu_mem.activeBytes();
+    return headroomFrom(config, bills_machine.currentGpuMemoryCeiling(active_mem), bills_machine.promisedActive(active_mem, null), staged_host +| transfer_bytes.load(.acquire), gpu_mem.engineFree());
 }
 
 /// The one reading that counts lent decoder pools free: their lessee's (DeepSeek's borrow, for its prefill's releases

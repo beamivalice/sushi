@@ -345,7 +345,7 @@ fn headroom(ctx: *anyopaque, bytes: u64) !void {
     const rt = cast(ctx);
     const lm = try rt.holdDefault();
     defer rt.scheduler.registry.releaseStatus(lm);
-    if (bytes > policy.headroomNow(lm.config.?, 0).live) return error.NoHeadroom;
+    if (bytes > policy.transferHeadroomNow(lm.config.?, 0).live) return error.NoHeadroom;
 }
 
 fn unloadedHeadroom(_: *anyopaque, bytes: u64) !void {
@@ -376,7 +376,12 @@ fn reserveChecked(rt: *Runtime, bytes: u64, check: *const fn (*anyopaque, u64) a
 }
 
 fn relinquish(_: *anyopaque, bytes: u64) void {
-    _ = policy.transfer_bytes.fetchSub(bytes, .acq_rel);
+    if (bytes == 0) return;
+    var cur = policy.transfer_bytes.load(.acquire);
+    while (cur > 0) {
+        const next = cur -| bytes;
+        cur = policy.transfer_bytes.cmpxchgWeak(cur, next, .acq_rel, .acquire) orelse return;
+    }
 }
 
 const SnapshotWork = struct {
@@ -604,4 +609,277 @@ test "evicted default model parks and keeps serving SSD exports across sidecar l
     rt.parked_exports.publish(t.io);
     rt.onModelReady(model_a);
     try t.expectError(error.UnsupportedModel, exportIdentity(&rt));
+}
+
+// Proof anchor: `proof/bill-dsv41/LedgerSoundness.lean` (`transfer_static_ledger_double_lending_counterexample`, `repaired_transfer_ledger_safety`).
+test "CE-1: transfer headroom respects default static ledger unseen bytes and prevents double-lending" {
+    const t = std.testing;
+    const GiB: u64 = 1 << 30;
+    const ledger = @import("billing/ledger.zig");
+    const machine = @import("billing/machine.zig");
+    const gpu_mem = @import("gpu_mem.zig");
+    const status = @import("status.zig");
+
+    const prev_wired = machine.wired_limit_mb_override.*;
+    const prev_ceil = machine.static_ceiling_override.*;
+    const prev_avail = status.available_mem_override;
+    const prev_active = gpu_mem.active_bytes_override;
+    const prev_cache = gpu_mem.cache_bytes_override;
+    const prev_transfer = policy.transfer_bytes.swap(0, .acq_rel);
+    defer {
+        machine.wired_limit_mb_override.* = prev_wired;
+        machine.static_ceiling_override.* = prev_ceil;
+        status.available_mem_override = prev_avail;
+        gpu_mem.active_bytes_override = prev_active;
+        gpu_mem.cache_bytes_override = prev_cache;
+        policy.transfer_bytes.store(prev_transfer, .release);
+    }
+
+    // Counterexample witness: 96 GiB ceiling, 80 GiB model_bill (seen), 96 GiB ledger budget (16 GiB unseen), 12 GiB transfer ask.
+    machine.wired_limit_mb_override.* = 0;
+    machine.static_ceiling_override.* = 96 * GiB;
+    status.available_mem_override = 128 * GiB;
+    gpu_mem.active_bytes_override = 80 * GiB;
+    gpu_mem.cache_bytes_override = 0;
+
+    var l: ledger.Ledger = .{};
+    l.setBudget(96 * GiB);
+    try l.reserve(.weights, 80 * GiB, null);
+    l.holdWhole(80 * GiB);
+    defer l.letGo();
+    try t.expectEqual(16 * GiB, l.unseenNow());
+
+    var cfg_m: @import("model.zig").ModelConfig = .{ .static_ledger = &l };
+    var sch = Scheduler.initForTest(t.io, t.allocator);
+    sch.registry = try @import("model_registry.zig").ModelRegistry.init(t.allocator, t.io, null, 1, 0, null);
+    defer sch.registry.deinit();
+    const lm = try sch.registry.registerStub("ledger-model", "/m", 1);
+    sch.registry.default_id = "ledger-model";
+    const dummy_handle: arch.Handle = undefined;
+    lm.config = &cfg_m;
+    lm.handle = dummy_handle;
+    defer {
+        lm.config = null;
+        lm.handle = null;
+    }
+    sch.registry.mutex.lockUncancelable(t.io);
+    sch.registry.markReadyLocked(lm, 1);
+    sch.registry.mutex.unlock(t.io);
+
+    var rt: Runtime = undefined;
+    rt.init(&sch, .{});
+    defer {
+        rt.parked_exports.deinit(t.io);
+        rt.manager.deinit(t.io);
+    }
+
+    // All 16 GiB above 80 GiB active belong exclusively to `l` (unseen = 16 GiB), so a 12 GiB transfer must be refused.
+    try t.expectEqual(@as(u64, 0), policy.transferHeadroomNow(&cfg_m, 0).live);
+    try t.expectError(error.NoHeadroom, headroom(&rt, 12 * GiB));
+    try t.expectError(error.NoHeadroom, reserve(&rt, 12 * GiB));
+    try t.expectEqual(@as(u64, 0), policy.transfer_bytes.load(.acquire));
+    // Meanwhile `l`'s own 16 GiB request admission remains valid inside its 96 GiB budget.
+    try t.expectEqual(ledger.Verdict.admit, ledger.decide(l.snapshot(), 16 * GiB));
+
+    // With 16 GiB of genuine unowned headroom above the 96 GiB ledger (ceiling = 112 GiB), 12 GiB transfer succeeds
+    // and leaves 4 GiB for further transfers without encroaching on `l`'s 16 GiB unseen room.
+    machine.static_ceiling_override.* = 112 * GiB;
+    try t.expectEqual(16 * GiB, policy.transferHeadroomNow(&cfg_m, 0).live);
+    try reserve(&rt, 12 * GiB);
+    defer relinquish(&rt, 12 * GiB);
+    try t.expectEqual(12 * GiB, policy.transfer_bytes.load(.acquire));
+    try t.expectEqual(4 * GiB, policy.transferHeadroomNow(&cfg_m, 0).live);
+    try t.expectError(error.NoHeadroom, headroom(&rt, 5 * GiB));
+    try headroom(&rt, 4 * GiB);
+}
+
+// Proof anchor: `proof/bill-dsv41/LedgerSoundness.lean` (`repaired_transfer_ledger_safety`).
+test "CE-1: static_bill.budgetFor and budgetShortfall deduct active transfer_bytes" {
+    const t = std.testing;
+    const GiB: u64 = 1 << 30;
+    const static_bill = @import("billing/static_bill.zig");
+    const machine = @import("billing/machine.zig");
+    const gpu_mem = @import("gpu_mem.zig");
+    const status = @import("status.zig");
+
+    const prev_wired = machine.wired_limit_mb_override.*;
+    const prev_ceil = machine.static_ceiling_override.*;
+    const prev_avail = status.available_mem_override;
+    const prev_active = gpu_mem.active_bytes_override;
+    const prev_cache = gpu_mem.cache_bytes_override;
+    const prev_transfer = policy.transfer_bytes.swap(0, .acq_rel);
+    defer {
+        machine.wired_limit_mb_override.* = prev_wired;
+        machine.static_ceiling_override.* = prev_ceil;
+        status.available_mem_override = prev_avail;
+        gpu_mem.active_bytes_override = prev_active;
+        gpu_mem.cache_bytes_override = prev_cache;
+        policy.transfer_bytes.store(prev_transfer, .release);
+    }
+
+    machine.wired_limit_mb_override.* = 0;
+    machine.static_ceiling_override.* = 96 * GiB;
+    status.available_mem_override = 128 * GiB;
+    gpu_mem.active_bytes_override = 0;
+    gpu_mem.cache_bytes_override = 0;
+
+    const before = static_bill.Before.now();
+    const clean_budget = static_bill.budgetFor(before);
+    try t.expect(clean_budget >= 12 * GiB);
+    try t.expectEqual(@as(u64, 0), static_bill.budgetShortfall(before, clean_budget));
+
+    policy.transfer_bytes.store(12 * GiB, .release);
+    try t.expectEqual(clean_budget - 12 * GiB, static_bill.budgetFor(before));
+    try t.expectEqual(12 * GiB, static_bill.budgetShortfall(before, clean_budget));
+
+    policy.transfer_bytes.store(0, .release);
+    try t.expectEqual(clean_budget, static_bill.budgetFor(before));
+    try t.expectEqual(@as(u64, 0), static_bill.budgetShortfall(before, clean_budget));
+}
+
+// Proof anchor: `proof/bill-dsv41/LedgerSoundness.lean` (`transfer_relinquish_underflow_counterexample`, `repaired_transfer_ledger_safety`).
+test "CE-1: relinquish clamps at zero instead of wrapping transfer_bytes on double-relinquish" {
+    const t = std.testing;
+    const prev_transfer = policy.transfer_bytes.swap(0, .acq_rel);
+    defer policy.transfer_bytes.store(prev_transfer, .release);
+
+    var sch = Scheduler.initForTest(t.io, t.allocator);
+    var rt: Runtime = undefined;
+    rt.init(&sch, .{});
+    defer rt.manager.deinit(t.io);
+
+    const Check = struct {
+        fn ok(_: *anyopaque, _: u64) !void {}
+    };
+    const model_config: @import("model.zig").ModelConfig = .{};
+    const baseline = policy.admissionAvailableFor(&model_config, 1 << 30, 0, 0);
+
+    try reserveChecked(&rt, 1024, Check.ok);
+    try t.expectEqual(@as(u64, 1024), policy.transfer_bytes.load(.acquire));
+    relinquish(&rt, 0);
+    try t.expectEqual(@as(u64, 1024), policy.transfer_bytes.load(.acquire));
+    relinquish(&rt, 1024);
+    try t.expectEqual(@as(u64, 0), policy.transfer_bytes.load(.acquire));
+    // Double-relinquish must clamp to 0 rather than wrapping to u64.max - 1023.
+    relinquish(&rt, 1024);
+    try t.expectEqual(@as(u64, 0), policy.transfer_bytes.load(.acquire));
+    try t.expectEqual(baseline, policy.admissionAvailableFor(&model_config, 1 << 30, 0, 0));
+
+    // Partial over-relinquish also clamps cleanly.
+    try reserveChecked(&rt, 512, Check.ok);
+    relinquish(&rt, 2048);
+    try t.expectEqual(@as(u64, 0), policy.transfer_bytes.load(.acquire));
+}
+
+// Proof anchor: `proof/bill-dsv41/LedgerSoundness.lean` (`decide64_u64Max_saturation_counterexample`, `decide64_sound_below_u64Max`).
+test "CE-4: ledger.decide matches reserveMany at budget = maxInt(u64) without saturating-add false positive" {
+    const t = std.testing;
+    const ledger = @import("billing/ledger.zig");
+    const max_u64 = std.math.maxInt(u64);
+
+    // Default initial Ledger limit is maxInt(u64).
+    var l: ledger.Ledger = .{};
+    try l.reserve(.weights, max_u64 - 100, null);
+
+    // Need = 200 exceeds remaining 100: both decide and reserveMany must refuse.
+    try t.expectEqual(ledger.Verdict.refuse, ledger.decide(l.snapshot(), 200));
+    try t.expectError(error.OverBudget, l.reserve(.state, 200, null));
+
+    // Need = 100 fits exactly: both decide and reserveMany must admit.
+    try t.expectEqual(ledger.Verdict.admit, ledger.decide(l.snapshot(), 100));
+    try l.reserve(.state, 100, null);
+    // With .state = 100 committed at budget = maxInt(u64), need = 100 waits for running state and need = 101 refuses.
+    try t.expectEqual(ledger.Verdict.wait, ledger.decide(l.snapshot(), 100));
+    try t.expectEqual(ledger.Verdict.refuse, ledger.decide(l.snapshot(), 101));
+
+    // release_parked and wait also obey exact arithmetic at budget = maxInt(u64).
+    l.release(.state, 100);
+    try l.reserve(.parked, 50, null);
+    try t.expectEqual(ledger.Verdict.admit, ledger.decide(l.snapshot(), 50));
+    try t.expectEqual(ledger.Verdict.release_parked, ledger.decide(l.snapshot(), 100));
+    try t.expectEqual(ledger.Verdict.refuse, ledger.decide(l.snapshot(), 101));
+
+    // Over-budget snapshot with need = 0 still refuses.
+    var over: ledger.Snapshot = .{ .budget = 500, .committed = 600, .by_line = @splat(0) };
+    over.by_line[@backingInt(ledger.Line.weights)] = 600;
+    try t.expectEqual(ledger.Verdict.refuse, ledger.decide(over, 0));
+}
+
+// Proof anchor: `proof/bill-qwen4/Residency.lean` (`pickLruVictimPos_sentinel_bug_counterexample`, `planLoad_loads_alone_zero_resident_counterexample`).
+test "residency: pickLruVictimPos handles maxInt sentinel entry and planLoad loads_alone requires unseen == 0 and projected_count == 1" {
+    const t = std.testing;
+    const GiB: u64 = 1 << 30;
+    const residency = @import("billing/residency.zig");
+
+    // Bug 1: single eligible unpinned .ready entry at (maxInt(i64), maxInt(usize)) must be picked, not skipped.
+    const sentinel_only = [_]residency.Entry{.{
+        .index = std.math.maxInt(usize),
+        .state = .ready,
+        .pinned = false,
+        .last_used_ns = std.math.maxInt(i64),
+        .bytes_resident = 10 * GiB,
+    }};
+    try t.expectEqual(@as(?usize, 0), residency.pickLruVictimPos(&sentinel_only, null, &.{}, false));
+
+    const with_older = [_]residency.Entry{
+        sentinel_only[0],
+        .{
+            .index = 7,
+            .state = .ready,
+            .pinned = false,
+            .last_used_ns = std.math.maxInt(i64),
+            .bytes_resident = 10 * GiB,
+        },
+    };
+    try t.expectEqual(@as(?usize, 1), residency.pickLruVictimPos(&with_older, null, &.{}, false));
+
+    // Bug 2: pinned .ready ledger entry with bytes_resident = 0 and post_cede_unseen = 40 GiB must NOT let
+    // an incoming 40 GiB model bypass static_ceiling = 64 GiB via loads_alone (total_projected = 80 GiB, count = 2).
+    const pol: residency.Policy = .{
+        .max_resident_models = 3,
+        .max_resident_mem = 48 * GiB,
+        .mem_cap_binds_alone = false,
+        .static_ceiling_bytes = 64 * GiB,
+    };
+    const entries = [_]residency.Entry{.{
+        .index = 0,
+        .state = .ready,
+        .pinned = true,
+        .is_ledger = true,
+        .bytes_resident = 0,
+        .post_cede_unseen = 40 * GiB,
+        .ledger_budget = 40 * GiB,
+        .ledger_floor = 40 * GiB,
+    }};
+    var victims: [4]usize = undefined;
+    const outcome = residency.planLoad(
+        pol,
+        residency.Totals.fromEntries(&entries),
+        &entries,
+        .{ .target_index = 1, .estimate_bytes = 40 * GiB, .on_ledger = true },
+        &victims,
+    );
+    switch (outcome) {
+        .refuse => |r| {
+            try t.expectEqual(residency.RefusalReason.memory_cap, r.reason);
+            try t.expectEqual(@as(usize, 1), r.pinned_count);
+        },
+        .admit => return error.TestUnexpectedResult,
+    }
+}
+
+// Proof anchor: `proof/bill-qwen4/Qwen4Bill.lean` (`kvBytesPerTokenAtBits_u64_overflow_counterexample`, `kvBytesPerTokenAtBits_exact_g64`).
+test "policy: kvBytesPerTokenAtBits computes exact quantized bytes without u64 overflow" {
+    const t = std.testing;
+    const big: u64 = 1 << 60;
+    try t.expectEqual(@as(u64, 17) << 55, policy.kvBytesPerTokenAtBits(big, 8));
+    try t.expectEqual(@as(u64, 13) << 55, policy.kvBytesPerTokenAtBits(big, 6));
+    try t.expectEqual(@as(u64, 9) << 55, policy.kvBytesPerTokenAtBits(big, 4));
+
+    const max_u64 = std.math.maxInt(u64);
+    for ([_]u64{ 4, 6, 8, 15 }) |bits| {
+        const expected: u64 = @intCast((@as(u128, max_u64) * (2 * bits + 1)) / 32);
+        try t.expectEqual(expected, policy.kvBytesPerTokenAtBits(max_u64, bits));
+    }
+    try t.expectEqual(max_u64, policy.kvBytesPerTokenAtBits(max_u64, 16));
 }
