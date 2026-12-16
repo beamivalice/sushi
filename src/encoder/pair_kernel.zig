@@ -641,15 +641,176 @@ pub fn sourceEx(allocator: std.mem.Allocator, n: u32, policy: Plan, pin_pass: u3
 
 /// Number of `temp_edges` rows per tile for FP-WAVA: 128 pair steps + 1 persisted `row_init` row at slot 128.
 pub const fp_wava_rows: u32 = pair_search.pairs + 1;
+/// Bytes per tile for the specialized `n=24` (`sm=8192`, `kn=3`) 4-bit backpointer FP-WAVA kernel (`512 KiB` vs `2.015 MiB`).
+pub const bp4_n24_tile_bytes: usize = pair_search.pairs * 1024 * @sizeOf(u32);
+
+/// Specialized `n=24` (`1.5 bpw`, `sm=8192`, `kc=kn=3`, `1024` threads, `table_rows >= 8`) FP16 `FP-WAVA`
+/// kernel storing packed 4-bit argmin backpointers (`512 KiB/tile`, 4x less DRAM traffic than `half` cost rows)
+/// and doing single-thread integer traceback (zero `dq_tab` reads or FP math during hops 1..3).
+pub fn fpWavaBp4N24Source(allocator: std.mem.Allocator, warm_steps: u32) ![:0]u8 {
+    if (warm_steps == 0 or warm_steps > 127) return error.RateUnsupported;
+    const roll: u32 = (@as(u32, pair_search.pairs) - warm_steps) & 127;
+    const total_steps: u32 = warm_steps + @as(u32, pair_search.pairs);
+    return std.fmt.allocPrintSentinel(allocator,
+        \\    const uint grp = threadgroup_position_in_grid.x;
+        \\    const uint tid = thread_position_in_threadgroup.x;
+        \\    const device float2* in_base = (const device float2*)(tiles + ulong(grp) * 256ul);
+        \\    device uint* row_base = temp_edges + ulong(grp) * 128ul * 1024ul;
+        \\    threadgroup ulong costs_qwords[4096u];
+        \\    threadgroup half* costs = (threadgroup half*)costs_qwords;
+        \\    const half INF = half(65504.0h);
+        \\    const uint roll = {d}u;
+        \\    uint curr = 0u;
+        \\    {{
+        \\        const float2 tf = in_base[roll];
+        \\        const uint ebase = tid * 8u;
+        \\        for (uint g = 0u; g < 8u; g++) {{
+        \\            const uint e = ebase + g;
+        \\            float best = 65504.0f;
+        \\            #pragma clang loop unroll(full)
+        \\            for (uint a = 0u; a < 8u; a++) {{
+        \\                const float2 v = float2(as_type<half2>(dq_tab[(a << 13u) | e]));
+        \\                const float2 d = v - tf;
+        \\                const float err = fma(d.y, d.y, d.x * d.x);
+        \\                if (err < best) best = err;
+        \\            }}
+        \\            costs[e] = half(best);
+        \\        }}
+        \\    }}
+        \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\    for (uint step = 1u; step < {d}u; step++) {{
+        \\        if (step == {d}u) {{
+        \\            if (tid < 32u) {{
+        \\                float lmin = 65504.0f;
+        \\                const threadgroup half4* c4 = (const threadgroup half4*)(costs + curr * 8192u);
+        \\                for (uint e4 = tid; e4 < 2048u; e4 += 32u) {{
+        \\                    const half4 hv = c4[e4];
+        \\                    lmin = fmin(lmin, fmin(fmin(float(hv.x), float(hv.y)), fmin(float(hv.z), float(hv.w))));
+        \\                }}
+        \\                const float sv = simd_min(lmin);
+        \\                if (tid == 0u) ((device uint*)temp_costs)[grp] = as_type<uint>(sv >= 65504.0f ? 0.0f : sv);
+        \\            }}
+        \\            threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+        \\            const float mc = as_type<float>(((const device uint*)temp_costs)[grp]);
+        \\            threadgroup half4* c4 = (threadgroup half4*)(costs + curr * 8192u);
+        \\            for (uint e4 = tid; e4 < 2048u; e4 += 1024u) {{
+        \\                const float4 fv = float4(c4[e4]);
+        \\                c4[e4] = half4(select(fv - mc, float4(65504.0f), fv >= 65504.0f || isnan(fv)));
+        \\            }}
+        \\            threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\        }}
+        \\        const uint pi = (step + roll) & 127u;
+        \\        const uint prev_buf = curr;
+        \\        curr = 1u - curr;
+        \\        const bool keep = (step >= {d}u);
+        \\        const half2 th = half2(in_base[pi]);
+        \\        const uint ebase = tid * 8u;
+        \\        half best[8] = {{ INF, INF, INF, INF, INF, INF, INF, INF }};
+        \\        // A later hop can start at a dead endpoint even when the first minimum was live.
+        \\        uchar arg[8] = {{ 8u, 8u, 8u, 8u, 8u, 8u, 8u, 8u }};
+        \\        #pragma clang loop unroll(full)
+        \\        for (uint a = 0u; a < 8u; a++) {{
+        \\            const half pv = costs[prev_buf * 8192u + ((a << 10u) | tid)];
+        \\            const uint4 q0 = ((const device uint4*)dq_tab)[((a << 13u) | ebase) >> 2u];
+        \\            const uint4 q1 = ((const device uint4*)dq_tab)[((a << 13u) | (ebase + 4u)) >> 2u];
+        \\            {{ const half2 d = as_type<half2>(q0.x) - th; const half e = fma(d.y, d.y, fma(d.x, d.x, pv)); if (e < best[0]) {{ best[0] = e; arg[0] = a; }} }}
+        \\            {{ const half2 d = as_type<half2>(q0.y) - th; const half e = fma(d.y, d.y, fma(d.x, d.x, pv)); if (e < best[1]) {{ best[1] = e; arg[1] = a; }} }}
+        \\            {{ const half2 d = as_type<half2>(q0.z) - th; const half e = fma(d.y, d.y, fma(d.x, d.x, pv)); if (e < best[2]) {{ best[2] = e; arg[2] = a; }} }}
+        \\            {{ const half2 d = as_type<half2>(q0.w) - th; const half e = fma(d.y, d.y, fma(d.x, d.x, pv)); if (e < best[3]) {{ best[3] = e; arg[3] = a; }} }}
+        \\            {{ const half2 d = as_type<half2>(q1.x) - th; const half e = fma(d.y, d.y, fma(d.x, d.x, pv)); if (e < best[4]) {{ best[4] = e; arg[4] = a; }} }}
+        \\            {{ const half2 d = as_type<half2>(q1.y) - th; const half e = fma(d.y, d.y, fma(d.x, d.x, pv)); if (e < best[5]) {{ best[5] = e; arg[5] = a; }} }}
+        \\            {{ const half2 d = as_type<half2>(q1.z) - th; const half e = fma(d.y, d.y, fma(d.x, d.x, pv)); if (e < best[6]) {{ best[6] = e; arg[6] = a; }} }}
+        \\            {{ const half2 d = as_type<half2>(q1.w) - th; const half e = fma(d.y, d.y, fma(d.x, d.x, pv)); if (e < best[7]) {{ best[7] = e; arg[7] = a; }} }}
+        \\        }}
+        \\        threadgroup half4* c4 = (threadgroup half4*)(costs + curr * 8192u);
+        \\        c4[tid * 2u] = half4(best[0], best[1], best[2], best[3]);
+        \\        c4[tid * 2u + 1u] = half4(best[4], best[5], best[6], best[7]);
+        \\        if (keep) {{
+        \\            row_base[ulong(pi) * 1024ul + tid] =
+        \\                uint(arg[0]) | (uint(arg[1]) << 4u) | (uint(arg[2]) << 8u) | (uint(arg[3]) << 12u) |
+        \\                (uint(arg[4]) << 16u) | (uint(arg[5]) << 20u) | (uint(arg[6]) << 24u) | (uint(arg[7]) << 28u);
+        \\        }}
+        \\        if (step == {d}u) {{ threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device); }} else {{ threadgroup_barrier(mem_flags::mem_threadgroup); }}
+        \\    }}
+        \\    if (tid < 32u) {{
+        \\        float lbest = 65504.0f; uint lidx = 0xFFFFFFFFu;
+        \\        const threadgroup half4* c4 = (const threadgroup half4*)(costs + curr * 8192u);
+        \\        for (uint e4 = tid; e4 < 2048u; e4 += 32u) {{
+        \\            const half4 hv = c4[e4];
+        \\            const uint eb = e4 << 2u;
+        \\            if (float(hv.x) < lbest) {{ lbest = float(hv.x); lidx = eb; }}
+        \\            if (float(hv.y) < lbest) {{ lbest = float(hv.y); lidx = eb + 1u; }}
+        \\            if (float(hv.z) < lbest) {{ lbest = float(hv.z); lidx = eb + 2u; }}
+        \\            if (float(hv.w) < lbest) {{ lbest = float(hv.w); lidx = eb + 3u; }}
+        \\        }}
+        \\        const float sv0 = simd_min(lbest);
+        \\        const uint si0 = simd_min(lbest == sv0 ? lidx : 0xFFFFFFFFu);
+        \\        simdgroup_barrier(mem_flags::mem_threadgroup);
+        \\        threadgroup ushort* sh_cw = (threadgroup ushort*)costs;
+        \\        threadgroup ushort* sh_saved = sh_cw + 128u;
+        \\        if (tid == 0u) {{
+        \\            bool closed = false;
+        \\            uint o0 = 0u;
+        \\            if (sv0 < 65504.0f && si0 != 0xFFFFFFFFu) {{
+        \\                uint cur_start = si0;
+        \\                for (uint hop = 1u; hop <= 3u; hop++) {{
+        \\                    uint edge = cur_start;
+        \\                    bool merged = false;
+        \\                    for (int pi = 127; pi >= 0; pi--) {{
+        \\                        if (hop == 2u && edge == uint(sh_saved[uint(pi)])) {{
+        \\                            merged = true;
+        \\                            break;
+        \\                        }}
+        \\                        const uint bp_word = row_base[ulong(pi) * 1024ul + (edge >> 3u)];
+        \\                        const uint a = (bp_word >> ((edge & 7u) * 4u)) & 15u;
+        \\                        if (a >= 8u) {{ edge = 0xFFFFFFFFu; break; }}
+        \\                        const uint cw = (a << 13u) | edge;
+        \\                        if (hop == 1u) sh_saved[uint(pi)] = ushort(edge);
+        \\                        sh_cw[uint(pi)] = ushort(cw);
+        \\                        edge = cw >> 3u;
+        \\                    }}
+        \\                    if (edge == 0xFFFFFFFFu) {{ o0 = 0u; break; }}
+        \\                    if (hop == 1u) o0 = edge;
+        \\                    if (merged || edge == cur_start) {{
+        \\                        closed = true;
+        \\                        break;
+        \\                    }}
+        \\                    cur_start = edge;
+        \\                }}
+        \\            }}
+        \\            if (!closed) {{
+        \\                const uint idx = atomic_fetch_add_explicit(fail_meta, 1u, memory_order_relaxed);
+        \\                ((device uint*)fail_meta)[1u + ulong(idx) * 2ul] = tile_base + grp;
+        \\                ((device uint*)fail_meta)[2u + ulong(idx) * 2ul] = o0;
+        \\            }}
+        \\            sh_saved[128u] = closed ? 1u : 0u;
+        \\        }}
+        \\        simdgroup_barrier(mem_flags::mem_threadgroup);
+        \\        if (sh_saved[128u] != 0u) {{
+        \\            for (uint pi = tid; pi < 128u; pi += 32u) {{
+        \\                const uint cw = uint(sh_cw[pi]);
+        \\                indices[ulong(grp) * 128ul + pi] = ushort(cw);
+        \\                ((device float2*)q_tiles)[ulong(grp) * 128ul + pi] = float2(as_type<half2>(dq_tab[cw]));
+        \\            }}
+        \\        }}
+        \\    }}
+        \\
+    , .{ roll, total_steps, warm_steps, warm_steps, total_steps - 1 }, 0);
+}
 
 /// Split-Fallback Fixed-Point Wrap-Around Viterbi (`FP-WAVA`) kernel body for PAIR1 rate `n`:
 /// runs `warm_steps` warmup pair steps (`128 - warm_steps .. 127`) without writing `temp_edges`,
 /// re-centers costs in threadgroup SRAM (persisting `row_init` to row 128), runs the 128-step main
 /// pass (`0..127`), and closes via fixed-point traceback hops 1..3. Rare non-closing tiles are
 /// appended as `(tile, o0)` pairs to `fail_meta` (`buffer(6)`) for sparse `fallbackPinnedSource`.
-pub fn fpWavaSource(allocator: std.mem.Allocator, n: u32, policy: Plan, warm_steps: u32) ![:0]u8 {
+pub fn fpWavaSource(allocator: std.mem.Allocator, n: u32, plan: Plan, warm_steps: u32) ![:0]u8 {
+    return fpWavaSourceEx(allocator, n, plan, warm_steps, false);
+}
+
+pub fn fpWavaSourceEx(allocator: std.mem.Allocator, n: u32, policy: Plan, warm_steps: u32, request_fp16: bool) ![:0]u8 {
     const plan = policy.effectiveForN(n);
     if (warm_steps == 0 or warm_steps > 127 or !isValidPlan(n, plan)) return error.RateUnsupported;
+    const fp16 = request_fp16 and plan.window == .w16;
     const p = format.pair1Pair(.{ .n = n }) orelse return error.RateUnsupported;
     const shape = shapeOf(n, plan);
     var out = std.ArrayList(u8).empty;
@@ -661,6 +822,7 @@ pub fn fpWavaSource(allocator: std.mem.Allocator, n: u32, policy: Plan, warm_ste
         .shape = shape,
         .p = p,
         .pin_pass = 0,
+        .fp16 = fp16,
         .row_stride = fp_wava_rows,
         .use_base_ptrs = true,
     };
@@ -690,8 +852,8 @@ pub fn fpWavaSource(allocator: std.mem.Allocator, n: u32, policy: Plan, warm_ste
     try c.w(
         \\    const uint grp = threadgroup_position_in_grid.x;
         \\    const uint tid = thread_position_in_threadgroup.x;
-        \\    const device float2* in_base = (const device float2*)(tiles + grp * {d}u * 256u);
-        \\    device half* row_base = (device half*)temp_edges + ulong(grp * {d}u) * {d}u * {d}u;
+        \\    const device float2* in_base = (const device float2*)(tiles + ulong(grp) * {d}u * 256ul);
+        \\    device half* row_base = (device half*)temp_edges + ulong(grp) * {d}u * {d}u * {d}u;
         \\    threadgroup ulong costs_qwords[{d}u];
         \\    threadgroup half* costs = (threadgroup half*)costs_qwords;
         \\
@@ -746,7 +908,7 @@ pub fn fpWavaSource(allocator: std.mem.Allocator, n: u32, policy: Plan, warm_ste
         \\                device half4* rinit = (device half4*)(row_base + ulong(j) * {d}ul * {d}u + 128ul * {d}u);
         \\                for (uint e4 = tid; e4 < {d}u; e4 += {d}u) {{
         \\                    const float4 fv = float4(c4[e4]);
-        \\                    const half4 rv = half4(select(fv - mc, float4(INF), fv >= INF));
+        \\                    const half4 rv = half4(select(fv - mc, float4(INF), fv >= INF || isnan(fv)));
         \\                    c4[e4] = rv;
         \\                    rinit[e4] = rv;
         \\                }}
@@ -756,10 +918,13 @@ pub fn fpWavaSource(allocator: std.mem.Allocator, n: u32, policy: Plan, warm_ste
         \\        const uint pi = (step + roll) & 127u;
         \\        const uint prev_buf = curr;
         \\        curr = 1u - curr;
-        \\        const bool keep = (step >= {d}u);
+        \\        const bool keep = step >= {d}u && pi != 127u;
         \\        
     , .{ sm / 4, fp_wava_rows, sm, sm, s0_len4, threads, warm_steps });
-    for (0..m) |j| try c.w("const float2 t_{d} = in_base[{d}u + pi]; ", .{ j, j * pair_search.pairs });
+    for (0..m) |j| {
+        try c.w("const float2 t_{d} = in_base[{d}u + pi]; ", .{ j, j * pair_search.pairs });
+        if (fp16) try c.w("const half2 th_{d} = half2(t_{d}); ", .{ j, j });
+    }
     try c.w("\n        switch (VAR[pi & 7u]) {{\n", .{});
     for (vs[0..v.count], 0..) |vv, vi| {
         try c.w("        case {d}: {{", .{vi});
@@ -775,7 +940,7 @@ pub fn fpWavaSource(allocator: std.mem.Allocator, n: u32, policy: Plan, warm_ste
         \\        const uint tile = grp * {d}u + j;
         \\        const uint lane = tid & 31u;
         \\        const device half* row = (const device half*)temp_edges + ulong(tile) * {d}u * {d}u;
-        \\        const device float2* in_t = (const device float2*)(tiles + tile * 256u);
+        \\        const device float2* in_t = (const device float2*)(tiles + ulong(tile) * 256ul);
         \\        float lbest = INF; uint lidx = 0xFFFFFFFFu;
         \\        const threadgroup half4* c4 = (const threadgroup half4*)costs + (j * 2u + curr) * {d}u;
         \\        for (uint e4 = lane; e4 < {d}u; e4 += 32u) {{
@@ -853,8 +1018,8 @@ pub fn fpWavaSource(allocator: std.mem.Allocator, n: u32, policy: Plan, warm_ste
         \\            simdgroup_barrier(mem_flags::mem_threadgroup);
         \\            for (uint pi = lane; pi < 128u; pi += 32u) {{
         \\                const uint cw = sh_cw[pi];
-        \\                indices[tile * 128u + pi] = ushort(cw);
-        \\                ((device float2*)q_tiles)[tile * 128u + pi] =
+        \\                indices[ulong(tile) * 128ul + pi] = ushort(cw);
+        \\                ((device float2*)q_tiles)[ulong(tile) * 128ul + pi] =
     , .{});
     try c.dec("cw");
     try c.w(
@@ -862,8 +1027,8 @@ pub fn fpWavaSource(allocator: std.mem.Allocator, n: u32, policy: Plan, warm_ste
         \\            }}
         \\        }} else if (lane == 0u) {{
         \\            const uint idx = atomic_fetch_add_explicit(fail_meta, 1u, memory_order_relaxed);
-        \\            ((device uint*)fail_meta)[1u + idx * 2u] = tile;
-        \\            ((device uint*)fail_meta)[2u + idx * 2u] = o0;
+        \\            ((device uint*)fail_meta)[1u + ulong(idx) * 2ul] = tile_base + tile;
+        \\            ((device uint*)fail_meta)[2u + ulong(idx) * 2ul] = o0;
         \\        }}
         \\    }}
         \\
@@ -874,9 +1039,14 @@ pub fn fpWavaSource(allocator: std.mem.Allocator, n: u32, policy: Plan, warm_ste
 /// Sparse 1-tile-per-TG exact pinned 128-step fallback kernel for rare non-closing `FP-WAVA` tiles
 /// recorded in `fail_meta` (`buffer(6)`). Re-centers every 8 steps with NaN/outlier clamping so even
 /// extreme targets (`+/-1000`, `NaN`) never saturate `half` costs and always produce valid tail-biting.
-pub fn fallbackPinnedSource(allocator: std.mem.Allocator, n: u32, policy: Plan) ![:0]u8 {
+pub fn fallbackPinnedSource(allocator: std.mem.Allocator, n: u32, plan: Plan) ![:0]u8 {
+    return fallbackPinnedSourceEx(allocator, n, plan, false);
+}
+
+pub fn fallbackPinnedSourceEx(allocator: std.mem.Allocator, n: u32, policy: Plan, request_fp16: bool) ![:0]u8 {
     const plan = policy.effectiveForN(n);
     if (!isValidPlan(n, plan)) return error.RateUnsupported;
+    const fp16 = request_fp16 and plan.window == .w16;
     const p = format.pair1Pair(.{ .n = n }) orelse return error.RateUnsupported;
     const fb_plan = Plan{ .window = plan.window, .tiles = 1, .threads = plan.threads, .table_rows = plan.table_rows };
     const fb_shape = shapeOf(n, fb_plan);
@@ -889,6 +1059,7 @@ pub fn fallbackPinnedSource(allocator: std.mem.Allocator, n: u32, policy: Plan) 
         .shape = fb_shape,
         .p = p,
         .pin_pass = 0,
+        .fp16 = fp16,
         .row_stride = fp_wava_rows,
         .use_base_ptrs = false,
     };
@@ -898,19 +1069,18 @@ pub fn fallbackPinnedSource(allocator: std.mem.Allocator, n: u32, policy: Plan) 
     var vs: [8][2]u8 = undefined;
     const v = variants(fb_shape.ks, &vs);
     const min_at: []const u8 = if (fb_shape.pins_device) "((device uint*)temp_costs)[fidx]" else "sh_min[0]";
-    const bar_min: []const u8 = if (fb_shape.pins_device)
-        "threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);"
-    else
-        "threadgroup_barrier(mem_flags::mem_threadgroup);";
+    // Recenter rewrites the previous device row with different thread ownership.
+    const bar_min = "threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);";
 
     try c.w(
         \\    const uint fidx = threadgroup_position_in_grid.x;
+        \\    const uint gidx = tile_base + fidx;
         \\    const uint nfail = atomic_load_explicit(fail_meta, memory_order_relaxed);
-        \\    if (fidx >= nfail) return;
-        \\    const uint tile = ((const device uint*)fail_meta)[1u + fidx * 2u];
-        \\    const uint pin0 = ((const device uint*)fail_meta)[2u + fidx * 2u];
+        \\    if (gidx >= nfail) return;
+        \\    const uint tile = ((const device uint*)fail_meta)[1u + ulong(gidx) * 2ul];
+        \\    const uint pin0 = ((const device uint*)fail_meta)[2u + ulong(gidx) * 2ul];
         \\    const uint tid = thread_position_in_threadgroup.x;
-        \\    const device float2* in0 = (const device float2*)(tiles + tile * 256u);
+        \\    const device float2* in0 = (const device float2*)(tiles + ulong(tile) * 256ul);
         \\    device half* row0 = (device half*)temp_edges + ulong(fidx) * {d}u * {d}u;
         \\    threadgroup ulong costs_qwords[{d}u];
         \\    threadgroup half* costs = (threadgroup half*)costs_qwords;
@@ -939,7 +1109,7 @@ pub fn fallbackPinnedSource(allocator: std.mem.Allocator, n: u32, policy: Plan) 
         \\        }}
         \\    }}
         \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-        \\    for (uint pi = 1u; pi < 128u; pi++) {{
+        \\    for (uint pi = 1u; pi < 127u; pi++) {{
         \\        if ((pi & 7u) == 0u) {{
         \\            if (tid < 32u) {{
         \\                float lmin = INF;
@@ -957,7 +1127,7 @@ pub fn fallbackPinnedSource(allocator: std.mem.Allocator, n: u32, policy: Plan) 
         \\            device half4* rprev = (device half4*)(row0 + ulong(pi - 1u) * {d}u);
         \\            for (uint e4 = tid; e4 < {d}u; e4 += {d}u) {{
         \\                const float4 fv = float4(c4[e4]);
-        \\                const half4 rv = half4(select(fv - mc, float4(INF), fv >= INF));
+        \\                const half4 rv = half4(select(fv - mc, float4(INF), fv >= INF || isnan(fv)));
         \\                c4[e4] = rv;
         \\                rprev[e4] = rv;
         \\            }}
@@ -967,9 +1137,10 @@ pub fn fallbackPinnedSource(allocator: std.mem.Allocator, n: u32, policy: Plan) 
         \\        curr = 1u - curr;
         \\        const float2 raw_t = in0[pi];
         \\        const float2 t_0 = select(clamp(raw_t, float2(-56.0f), float2(56.0f)), float2(0.0f), isnan(raw_t));
+        \\        {s}
         \\        switch (VAR[pi & 7u]) {{
         \\
-    , .{ sm / 4, s0_len4, min_at, bar_min, min_at, sm / 4, sm, s0_len4, fb_plan.threads });
+    , .{ sm / 4, s0_len4, min_at, bar_min, min_at, sm / 4, sm, s0_len4, fb_plan.threads, if (fp16) "const half2 th_0 = half2(t_0);" else "" });
     for (vs[0..v.count], 0..) |vv, vi| {
         try c.w("        case {d}: {{", .{vi});
         try c.stepBodyEx(vv[0], vv[1], true, n > 30);
@@ -977,7 +1148,7 @@ pub fn fallbackPinnedSource(allocator: std.mem.Allocator, n: u32, policy: Plan) 
     }
     try c.w(
         \\        }}
-        \\        if (pi == 127u) {{ threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device); }} else {{ threadgroup_barrier(mem_flags::mem_threadgroup); }}
+        \\        if (pi == 126u) {{ threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device); }} else {{ threadgroup_barrier(mem_flags::mem_threadgroup); }}
         \\    }}
         \\    if (tid < 32u) {{
         \\        const uint lane = tid;
@@ -1014,8 +1185,8 @@ pub fn fallbackPinnedSource(allocator: std.mem.Allocator, n: u32, policy: Plan) 
         \\        simdgroup_barrier(mem_flags::mem_threadgroup);
         \\        for (uint pi = lane; pi < 128u; pi += 32u) {{
         \\            const uint cw = sh_cw[pi];
-        \\            indices[tile * 128u + pi] = ushort(cw);
-        \\            ((device float2*)q_tiles)[tile * 128u + pi] =
+        \\            indices[ulong(tile) * 128ul + pi] = ushort(cw);
+        \\            ((device float2*)q_tiles)[ulong(tile) * 128ul + pi] =
     , .{});
     try c.dec("cw");
     try c.w(
@@ -1449,12 +1620,12 @@ const polar_cell_msl =
     \\static inline uint polar_cell(float2 t, const device float* radial_bounds) {
     \\    const float2 s = select(t, float2(0.0f), isnan(t) || isinf(t));
     \\    const float r = sqrt(fma(s.y, s.y, s.x * s.x));
-    \\    uint lo = 0u, hi = 23u;
-    \\    while (lo < hi) {
-    \\        const uint mid = (lo + hi) >> 1u;
-    \\        if (r > radial_bounds[mid + 1u]) lo = mid + 1u;
-    \\        else hi = mid;
-    \\    }
+    \\    // Strict rank over 23 radial cuts. The last two comparisons cover a remainder of 0..2.
+    \\    uint lo = (r > radial_bounds[12u]) ? 12u : 0u;
+    \\    lo += (r > radial_bounds[lo + 6u]) ? 6u : 0u;
+    \\    lo += (r > radial_bounds[lo + 3u]) ? 3u : 0u;
+    \\    lo += (r > radial_bounds[lo + 1u]) ? 1u : 0u;
+    \\    lo += (r > radial_bounds[lo + 1u]) ? 1u : 0u;
     \\    float ang = atan2(s.y, s.x);
     \\    if (ang < 0.0f) ang += 6.283185307f;
     \\    const uint ia = min(uint(max(ang, 0.0f) * (24.0f * 0.159154943f)), 23u);
@@ -1482,7 +1653,7 @@ pub fn sphereScatterWavaSource(allocator: std.mem.Allocator, n: u32, warm_steps:
         \\    const uint j = tid >> 5u;
         \\    const uint lane = tid & 31u;
         \\    const uint tile = threadgroup_position_in_grid.x * {d}u + j;
-        \\    const device float2* in_t = (const device float2*)(tiles + tile * 256u);
+        \\    const device float2* in_t = (const device float2*)(tiles + ulong(tile) * 256ul);
         \\    const device ushort* cell_topk = (const device ushort*)dq_tab;
         \\    const device float* radial_bounds = (const device float*)temp_costs;
         \\    device uchar* back = (device uchar*)temp_edges + ulong(tile) * 128u * 256u;
@@ -1525,7 +1696,8 @@ pub fn sphereScatterWavaSource(allocator: std.mem.Allocator, n: u32, warm_steps:
         \\        const bool keep = (step >= {d}u);
         \\        for (uint e = lane; e < 256u; e += 32u) {{
         \\            const uint pk = atomic_load_explicit(&my_curr[e], memory_order_relaxed);
-        \\            const float cv = (pk >= EMPTY) ? INF : min(float(as_type<half>(ushort(pk >> 16u))) - sub, INF);
+        \\            const float cost = (pk >= EMPTY) ? INF : float(as_type<half>(ushort(pk >> 16u)));
+        \\            const float cv = cost >= INF ? INF : cost - sub;
         \\            my_prev[e] = half(cv);
         \\            if (keep) back[ulong(pi) * 256u + e] = uchar(pk & 0xFFu);
         \\        }}
@@ -1578,13 +1750,13 @@ pub fn sphereScatterWavaSource(allocator: std.mem.Allocator, n: u32, warm_steps:
         \\        simdgroup_barrier(mem_flags::mem_threadgroup);
         \\        for (uint pi = lane; pi < 128u; pi += 32u) {{
         \\            const uint cw = uint(sh_cw[pi]);
-        \\            indices[tile * 128u + pi] = ushort(cw);
-        \\            ((device float2*)q_tiles)[tile * 128u + pi] = pair_dec_pm(cw * 0x{x}u, {d}u, 0x{x}u, 0x{x}u);
+        \\            indices[ulong(tile) * 128ul + pi] = ushort(cw);
+        \\            ((device float2*)q_tiles)[ulong(tile) * 128ul + pi] = pair_dec_pm(cw * 0x{x}u, {d}u, 0x{x}u, 0x{x}u);
         \\        }}
         \\    }} else if (lane == 0u) {{
         \\        const uint idx = atomic_fetch_add_explicit(fail_meta, 1u, memory_order_relaxed);
-        \\        ((device uint*)fail_meta)[1u + idx * 2u] = tile;
-        \\        ((device uint*)fail_meta)[2u + idx * 2u] = tile_dead ? 0u : o0_out;
+        \\        ((device uint*)fail_meta)[1u + ulong(idx) * 2ul] = tile;
+        \\        ((device uint*)fail_meta)[2u + ulong(idx) * 2ul] = tile_dead ? 0u : o0_out;
         \\    }}
         \\
     , .{
@@ -1658,7 +1830,8 @@ pub fn sphereScatterScaleSource(allocator: std.mem.Allocator, n: u32) ![:0]u8 {
         \\        if (lane == 0u) shift_acc += mc;
         \\        for (uint e = lane; e < 256u; e += 32u) {{
         \\            const uint pk = atomic_load_explicit(&my_curr[e], memory_order_relaxed);
-        \\            const float cv = (pk >= EMPTY) ? INF : min(float(as_type<half>(ushort(pk >> 16u))) - sub, INF);
+        \\            const float cost = (pk >= EMPTY) ? INF : float(as_type<half>(ushort(pk >> 16u)));
+        \\            const float cv = cost >= INF ? INF : cost - sub;
         \\            my_prev[e] = half(cv);
         \\        }}
         \\        simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -1692,7 +1865,7 @@ pub fn spherePullWavaSource(allocator: std.mem.Allocator, n: u32, warm_steps: u3
         \\    const uint j = tid >> 5u;
         \\    const uint lane = tid & 31u;
         \\    const uint tile = threadgroup_position_in_grid.x * {d}u + j;
-        \\    const device float2* in_t = (const device float2*)(tiles + tile * 256u);
+        \\    const device float2* in_t = (const device float2*)(tiles + ulong(tile) * 256ul);
         \\    const device uchar* top_a = (const device uchar*)dq_tab;
         \\    const device float* radial_bounds = (const device float*)temp_costs;
         \\    device uchar* back = (device uchar*)temp_edges + ulong(tile) * 128u * 512u;
@@ -1801,13 +1974,13 @@ pub fn spherePullWavaSource(allocator: std.mem.Allocator, n: u32, warm_steps: u3
         \\        simdgroup_barrier(mem_flags::mem_threadgroup);
         \\        for (uint pi = lane; pi < 128u; pi += 32u) {{
         \\            const uint cw = uint(sh_cw[pi]);
-        \\            indices[tile * 128u + pi] = ushort(cw);
-        \\            ((device float2*)q_tiles)[tile * 128u + pi] = pair_dec_pm(cw * 0x{x}u, {d}u, 0x{x}u, 0x{x}u);
+        \\            indices[ulong(tile) * 128ul + pi] = ushort(cw);
+        \\            ((device float2*)q_tiles)[ulong(tile) * 128ul + pi] = pair_dec_pm(cw * 0x{x}u, {d}u, 0x{x}u, 0x{x}u);
         \\        }}
         \\    }} else if (lane == 0u) {{
         \\        const uint idx = atomic_fetch_add_explicit(fail_meta, 1u, memory_order_relaxed);
-        \\        ((device uint*)fail_meta)[1u + idx * 2u] = tile;
-        \\        ((device uint*)fail_meta)[2u + idx * 2u] = tile_dead ? 0u : o0_out;
+        \\        ((device uint*)fail_meta)[1u + ulong(idx) * 2ul] = tile;
+        \\        ((device uint*)fail_meta)[2u + ulong(idx) * 2ul] = tile_dead ? 0u : o0_out;
         \\    }}
         \\
     , .{
@@ -3152,4 +3325,19 @@ test "pair1 window 18 exact plan sizes and int8 scoring" {
         try t.expect(std.mem.indexOf(u8, fb, "s_bits = 18u - kn") != null);
         try t.expect(std.mem.indexOf(u8, fb, "threadgroup uint* sh_cw") != null);
     }
+}
+
+test "pair_kernel: fallback fences recenter and uses wide lane addresses" {
+    const t = std.testing;
+    const src = try fallbackPinnedSource(t.allocator, 32, planFor(32));
+    defer t.allocator.free(src);
+    const recenter = std.mem.indexOf(u8, src, "const float mc =") orelse return error.MissingRecenter;
+    try t.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, src[0..recenter], " \n"), "mem_flags::mem_device);"));
+    for ([_][]const u8{ "ulong(gidx) * 2ul", "ulong(tile) * 256ul", "ulong(tile) * 128ul", "pi < 127u", "pi == 126u" }) |part|
+        try t.expect(std.mem.indexOf(u8, src, part) != null);
+    const scatter = try sphereScatterWavaSource(t.allocator, 64, 8);
+    defer t.allocator.free(scatter);
+    const scale = try sphereScatterScaleSource(t.allocator, 64);
+    defer t.allocator.free(scale);
+    for ([_][]const u8{ scatter, scale }) |msl| try t.expect(std.mem.indexOf(u8, msl, "cost >= INF ? INF : cost - sub") != null);
 }

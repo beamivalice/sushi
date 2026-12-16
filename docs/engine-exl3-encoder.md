@@ -45,7 +45,7 @@ What is proven:
 - A tensor quantizes to the CPU quantizer's bytes.
 - A tiny PAIR1 pack decodes through the engine's MoE to the host decoder's weights.
 
-The kernel:
+The two-pass kernel:
 - Holds both cost rows in threadgroup memory.
 - Stores every step's half costs to device scratch and re-scores the traced state's candidates on traceback, instead of
   keeping backpointers.
@@ -63,6 +63,18 @@ The per-rate plan (`tiles`, `threads`, `table_rows` in `pair_kernel.planFor`) do
 
 Hashing every edge bounds K1.5 to K1.875 (`n = 24..30`): the exact fma order leaves nothing to factor out of an edge.
 
+FP-WAVA records non-closing tiles and their pins in a lane-wide list. Dense chunks append global tile IDs.
+Sphere chunks use local IDs and finish recovery before resetting the list. In the same command buffer,
+`pair1_prep_fb_indirect` limits the dispatch to the available scratch and `pair1_fb128` recovers that prefix.
+The host submits any remaining records in bounded batches. A failed wait or recovery permanently fails that search.
+Set `SUSHI_ENCODER_PAIR1_INDIRECT_FB=0` for host recovery or `SUSHI_ENCODER_PAIR1_LANES=1` for a single WAVA lane.
+
+With `SUSHI_ENCODER_PAIR1_FP16=1`, W16 n24 can store four-bit parents (BP4) on 1024-thread groups. Values 0–7
+identify predecessors. Value 8 sends a dead traceback hop to pinned recovery. W18 retains
+wide traceback and FP32 scoring. Dense WAVA needs the final endpoint but can omit its device row. Pinned recovery
+already knows the endpoint, so row 126 is its last forward row. Re-centering fences device writes before replacing
+the preceding row, and traceback waits for the last stored row.
+
 ## Quantizer
 
 `quantize.zig` turns a public weight `[in, out]` and its input Hessian into the packed tiles, `suh` and `svh`. `in` and `out`
@@ -72,7 +84,9 @@ tiled two rows by four columns, each element keeping its own lane order, so tili
 runs it on the GPU in float32, see [encoder](encoder.md#float32-factor)). The float64 host kernels (the factor, the
 target's solves, GPTQ's inverse) join each product to its sum with `@mulAdd`: Zig never fuses `acc += x * y` by itself.
 Reverse LDLQ feeds each 16-row group's error back through that factor. One global scale per tensor is a golden-section
-search over the codebook's bracket, folded into `suh` (`inner *= g`, `suh /= g`). `metal_search.zig` runs the same pipeline
+search over the codebook's bracket, folded into `suh` (`inner *= g`, `suh /= g`). The batched search scores the initial
+pair and seven refinements. Its eighth bracket update needs only the midpoint and still advances the preceding bank.
+`metal_search.zig` runs the same pipeline
 with the tile searches on the GPU: `prepareBatch` is the host half (no MLX call, any thread), `finishBatch` the GPU half,
 and `Search.submit`/`collect` let the host work while a launch runs. The feedback of a finished 128-row chunk is blocked
 over rows and columns with each element summed in row order, one `@mulAdd` per term as in the CPU quantizer's

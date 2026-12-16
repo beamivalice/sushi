@@ -4,7 +4,7 @@ A temporary A/B knob is fine while a kernel, optimization or fix is being develo
 
 **Reading the columns.** *where* is file:line of the read site (served path first; a group lists files). *read* is `once` (cached on first use on the served path), `boot` or `load` (once at startup or model load), `per request`, `per call` / `per forward` / `per round` (an uncached `getenv` on a repeated path), or `test` (never on the served path). Every diagnostic read treats empty and a leading `0` as off. *documented* is a hit in `docs/`, `README.md`, `tests/AGENTS.md` or `--help`.
 
-**Summary.** 212 unique vars (214 entries across the six active tables; `MLX_ENABLE_TF32` appears in both Tradeoff levers and Diagnostics, and `HF_HOME` appears in both Hugging Face rows under Paths and config). By kind: tradeoff levers 14, diagnostics 88, microbenches 20, test-only seams 75, paths and config 14 unique (15 entries), flag twins that are not equivalents 2.
+**Summary.** 215 unique vars (217 entries across the six active tables; `MLX_ENABLE_TF32` appears in both Tradeoff levers and Diagnostics, and `HF_HOME` appears in both Hugging Face rows under Paths and config). By kind: tradeoff levers 14, diagnostics 91, microbenches 20, test-only seams 75, paths and config 14 unique (15 entries), flag twins that are not equivalents 2.
 
 ## Tradeoff levers (14)
 
@@ -30,12 +30,15 @@ Two arms that trade speed, memory or exactness, or a policy a user may want to m
 | `SUSHI_QSA_SCORE_SHEET_MB` | `qwen4_qsa_attn.zig:1242` | QSA block-score sheet budget in MB (default 256); the memory bill reads it too, and a moved value is logged | once | no |
 | `SUSHI_ROUND_COST_PERSIST` | `round_cost.zig:759` | `1` persists the measured MTP round-cost table across boots (default off) | once | yes: engine-mtp, mimo2-perf, qwen4-perf, ... |
 
-## Diagnostics (89)
+## Diagnostics (92)
 
 Log, trace or dump output, off by default, and the knobs a correctness test needs (the test is named in the row).
 
 | var | where | default → effect | read | documented |
 |---|---|---|---|---|
+| `SUSHI_ENCODER_CPU_HESSIAN` | `encoder/hessians.zig` | default on, `0` selects Metal for ordinary routed Grams and preserves the legacy resume key | per source and resume key | yes: encoder |
+| `SUSHI_ENCODER_PAIR1_INDIRECT_FB` | `encoder/metal_search.zig` | default on, `0` forces host submission of all pinned fallback work | per search | yes: engine-exl3-encoder |
+| `SUSHI_ENCODER_PAIR1_LANES` | `encoder/metal_search.zig` | automatic, `1` forces one PAIR1 WAVA lane | per batch | yes: engine-exl3-encoder |
 | `SUSHI_ENCODER_HY4_LAYERS` | `encoder/cli.zig:841` (`convertHy4`) | `<L,L,...>` writes only those layers' expert and trunk shards of a Hy4-Flash convert, each timed (a one-layer encode timing), no config or index | once | yes: encoder |
 | `SUSHI_ENCODER_DSV41_LAYERS` | `encoder/cli.zig:902` (`convertDsv41`) | `<L,L,...>` converts only those DeepSeek-V4.1 backbone layers (comma list), for a timing run | once | yes: encoder |
 | `SUSHI_ENCODER_STQ_LAYERS` | `encoder/cli.zig:791` (`convertQwen4`) | `<N>` rounds only the first N layers of a Qwen4 STQ trunk (timing run; leaves pack without `config.json`) | once | yes: encoder |

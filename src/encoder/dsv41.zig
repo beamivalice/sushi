@@ -1480,7 +1480,7 @@ fn policyKey(a: std.mem.Allocator, opts: *const Options, tokens: u64) ![]u8 {
     const fisher_tag = if (opts.fisher_dir != null) "|fisher=dir:" else if (opts.fisher_swiglu) "|fisher=swiglu" else "";
     var drafter_buf: [32]u8 = undefined;
     const drafter_tag = if (opts.drafterTrunkRate().n == opts.trunk_rate.n) "" else try std.fmt.bufPrint(&drafter_buf, "|drafter trunk n{d}", .{opts.drafterTrunkRate().n});
-    return std.fmt.allocPrint(a, "{s}{s}{s}{s}{s}{s}|pair_major", .{ base, drafter_tag, f_tag, i8_tag, fisher_tag, opts.fisher_dir orelse "" });
+    return std.fmt.allocPrint(a, "{s}{s}{s}{s}{s}{s}{s}|pair_major", .{ base, drafter_tag, f_tag, i8_tag, hessians.gramTag(), fisher_tag, opts.fisher_dir orelse "" });
 }
 
 /// The source's `config.json` plus `expert_quant` (the routed experts) and `trunk_quant` (the trunk banks), each stamped
@@ -3028,8 +3028,25 @@ test "encoder v41: NextLayerPrewarm isolates prefetch errors and cleans up acros
 test "dsv41 fisher resume key preserves legacy and separates local and directory modes" {
     const a = testing.allocator;
     var opts = Options{ .model_dir = "m", .out_dir = "o", .capture_dir = "c", .rate = .{ .n = 40 }, .version = "v1", .pair1_i8_aware = .off };
+    const Env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const name = "SUSHI_ENCODER_CPU_HESSIAN";
+    const saved = if (std.c.getenv(name)) |v| try a.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer {
+        if (saved) |v| {
+            _ = Env.setenv(name, v, 1);
+            a.free(v);
+        } else _ = Env.unsetenv(name);
+    }
+    try testing.expectEqual(0, Env.setenv(name, "1", 1));
+    const cpu = try policyKey(a, &opts, 1024);
+    defer a.free(cpu);
+    try testing.expectEqual(0, Env.setenv(name, "0", 1));
     const legacy = try policyKey(a, &opts, 1024);
     defer a.free(legacy);
+    try testing.expect(!std.mem.eql(u8, legacy, cpu));
     try testing.expectEqualStrings("v1|dsv41|experts 2.5 pair1-w16-v1|plan none|pin 64|rows 64|trunk spec1-w15 n64 head n96 stage n32 embed 4/64|calib 1024 stride 8|pair_major", legacy);
     opts.fisher_dir = "swiglu";
     const offline = try policyKey(a, &opts, 1024);

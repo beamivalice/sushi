@@ -190,8 +190,9 @@ fn policyKey(allocator: std.mem.Allocator, opts: Options, bits: u32, group: u32)
     const i8_mode = opts.pair1_i8_aware orelse pair_search.i8_aware;
     var i8_buf: [24]u8 = undefined;
     const i8_tag = if (opts.dec.codebook == .pair1 and i8_mode != .off) try std.fmt.bufPrint(&i8_buf, "|pair1_i8={s}", .{@tagName(i8_mode)}) else "";
-    const base = try std.fmt.allocPrint(allocator, "{s}|n={d}|{s}|w={s}|trunk={d}/{d}|calib={s}:{d}|min_rows={d}{s}{s}{s}{s}", .{
-        opts.version, opts.rate.n, @tagName(opts.dec.codebook), opts.dec.window.resumeText(), bits, group, opts.calib_sha256, opts.calib_tokens, opts.min_rows, factor, mode, pin, i8_tag,
+    const gram = if (opts.calib_tokens != 0 and !opts.target_in_run and opts.target_boundaries == null) @import("hessians.zig").gramTag() else "";
+    const base = try std.fmt.allocPrint(allocator, "{s}|n={d}|{s}|w={s}|trunk={d}/{d}|calib={s}:{d}|min_rows={d}{s}{s}{s}{s}{s}", .{
+        opts.version, opts.rate.n, @tagName(opts.dec.codebook), opts.dec.window.resumeText(), bits, group, opts.calib_sha256, opts.calib_tokens, opts.min_rows, factor, mode, pin, i8_tag, gram,
     });
     if (opts.dec.table == null and opts.plan == null and opts.trunk_from == null and opts.fisher_dir == null and opts.target_boundaries == null and !opts.target_in_run) return base;
     defer allocator.free(base);

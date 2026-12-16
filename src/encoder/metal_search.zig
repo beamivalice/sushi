@@ -926,6 +926,46 @@ pub fn pairUseSphere(n: u32) bool {
     return true;
 }
 
+pub fn defaultOn(raw: ?[*:0]const u8) bool {
+    const value = raw orelse return true;
+    return @import("mlx_host").io_util.diagEnvValueOn(value) and !std.ascii.eqlIgnoreCase(std.mem.span(value), "false");
+}
+
+fn pairUseIndirectFb() bool {
+    return defaultOn(std.c.getenv("SUSHI_ENCODER_PAIR1_INDIRECT_FB"));
+}
+
+const prep_fb_source =
+    \\#include <metal_stdlib>
+    \\using namespace metal;
+    \\kernel void pair1_prep_fb_indirect(
+    \\    const device uint* fail_meta [[buffer(0)]],
+    \\    device uint* indirect_args [[buffer(1)]],
+    \\    constant uint& max_tgs [[buffer(2)]],
+    \\    constant uint& max_rows [[buffer(3)]]) {
+    \\    const uint nfail = min(min(fail_meta[0], max_rows), max_tgs);
+    \\    indirect_args[0] = nfail;
+    \\    indirect_args[1] = 1u;
+    \\    indirect_args[2] = 1u;
+    \\}
+;
+
+// The counter and tile IDs are u32. The largest per-row allocation is 256 floats.
+fn paddedPairRows(tiles: usize, group: usize) Error!usize {
+    const limit = @min(std.math.maxInt(u32), std.math.maxInt(usize) / (tile_len * @sizeOf(f32)));
+    if (group == 0 or tiles > limit / group * group) return error.GeometryUnsupported;
+    return (tiles + group - 1) / group * group;
+}
+
+fn inlineCapacity(rows: usize, scratch: usize, tile_bytes: usize) usize {
+    return @min(rows, @max(64, scratch / tile_bytes));
+}
+
+fn fallbackTail(failed: usize, rows: usize, inline_cap: usize) struct { start: usize, end: usize } {
+    const end = @min(failed, rows);
+    return .{ .start = @min(end, inline_cap), .end = end };
+}
+
 fn pairUseFp16() bool {
     if (pair_fp16_override) |v| return v;
     return (parseEnvU32("SUSHI_ENCODER_PAIR1_FP16") orelse 0) != 0;
@@ -943,7 +983,6 @@ pub fn defaultPairWavaWarm(n: u32, window: format.Window) u32 {
 
 pub fn activePairWavaWindow(n: u32, window: format.Window, pin_pass: u32) u32 {
     const eff = window.effectiveForRate(.{ .n = n });
-    if (eff == .w16 and pairUseFp16()) return 0;
     if (pair_wava_override) |v| return if (v >= 8 and v <= 64) v else 0;
     if (pin_pass != encode.default_pin_pass) return 0;
     if (std.c.getenv("SUSHI_ENCODER_PAIR1_WAVA")) |raw| {
@@ -1184,37 +1223,6 @@ fn getSpec1PullTables(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, rate: f
     return built;
 }
 
-fn compilePairPipeline7(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, key: []const u8, hdr: [:0]const u8, body: [:0]const u8) Error!metal.Pipeline {
-    const full_src = try std.fmt.allocPrintSentinel(allocator,
-        \\#include <metal_stdlib>
-        \\using namespace metal;
-        \\{s}
-        \\kernel void pair1_entry(
-        \\    const device float* tiles [[buffer(0)]],
-        \\    const device uint* dq_tab [[buffer(1)]],
-        \\    device float* q_tiles [[buffer(2)]],
-        \\    device ushort* indices [[buffer(3)]],
-        \\    device uint* temp_edges [[buffer(4)]],
-        \\    device uint* temp_costs [[buffer(5)]],
-        \\    device atomic_uint* fail_meta [[buffer(6)]],
-        \\    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
-        \\    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
-        \\    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
-        \\    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]])
-        \\{{
-        \\    (void)dq_tab;
-        \\    (void)temp_costs;
-        \\    (void)fail_meta;
-        \\    (void)thread_index_in_simdgroup;
-        \\    (void)simdgroup_index_in_threadgroup;
-        \\{s}
-        \\}}
-        \\
-    , .{ hdr, body }, 0);
-    defer allocator.free(full_src);
-    return ctx.getOrCompile(key, full_src, "pair1_entry", true);
-}
-
 fn getPairKernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, n: u32, plan_in: pair_kernel.Plan, pin: u32) Error!metal.Pipeline {
     var plan = plan_in;
     plan.window = plan_in.window.effectiveForRate(.{ .n = n });
@@ -1229,30 +1237,75 @@ fn getPairKernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, n: u32, plan
     return compilePairPipeline(allocator, ctx, key, hdr, src);
 }
 
+fn compilePairWavaPipeline(comptime tile_base: bool, allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, key: []const u8, hdr: [:0]const u8, body: [:0]const u8) Error!metal.Pipeline {
+    const full_src = try std.fmt.allocPrintSentinel(allocator,
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\{s}
+        \\kernel void pair1_entry(
+        \\    const device float* tiles [[buffer(0)]],
+        \\    const device uint* dq_tab [[buffer(1)]],
+        \\    device float* q_tiles [[buffer(2)]],
+        \\    device ushort* indices [[buffer(3)]],
+        \\    device uint* temp_edges [[buffer(4)]],
+        \\    device uint* temp_costs [[buffer(5)]],
+        \\    device atomic_uint* fail_meta [[buffer(6)]],
+        \\    {s}
+        \\    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+        \\    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+        \\    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+        \\    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]])
+        \\{{
+        \\    (void)dq_tab;
+        \\    (void)temp_costs;
+        \\    (void)fail_meta;
+        \\    (void)thread_index_in_simdgroup;
+        \\    (void)simdgroup_index_in_threadgroup;
+        \\{s}
+        \\}}
+        \\
+    , .{ hdr, if (tile_base) "constant uint& tile_base [[buffer(7)]]," else "", body }, 0);
+    defer allocator.free(full_src);
+    return ctx.getOrCompile(key, full_src, "pair1_entry", true);
+}
+
+fn getPairWavaBp4N24Kernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, warm_steps: u32) Error!metal.Pipeline {
+    var name_buf: [80]u8 = undefined;
+    const key = std.fmt.bufPrint(&name_buf, "pair1_{s}_fpwava_bp4_n24_w{d}_h16", .{ @tagName(pair_search.i8_aware), warm_steps }) catch unreachable;
+    if (ctx.getCached(key)) |p| return p;
+    const src = pair_kernel.fpWavaBp4N24Source(allocator, warm_steps) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.RateUnsupported;
+    defer allocator.free(src);
+    const hdr = try pair_kernel.header(allocator, 24);
+    defer allocator.free(hdr);
+    return compilePairWavaPipeline(true, allocator, ctx, key, hdr, src);
+}
+
 fn getPairWavaKernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, n: u32, plan_in: pair_kernel.Plan, warm_steps: u32) Error!metal.Pipeline {
     var plan = plan_in;
     plan.window = plan_in.window.effectiveForRate(.{ .n = n });
+    const fp16 = plan.window == .w16 and pairUseFp16();
     var name_buf: [80]u8 = undefined;
-    const key = std.fmt.bufPrint(&name_buf, "pair1_{s}_fpwava_w{d}_n{d}_g{d}_t{d}_r{d}_w{d}", .{ @tagName(pair_search.i8_aware), plan.window.bits(), n, plan.tiles, plan.threads, plan.table_rows, warm_steps }) catch unreachable;
+    const key = std.fmt.bufPrint(&name_buf, "pair1_{s}_fpwava_w{d}_n{d}_g{d}_t{d}_r{d}_w{d}{s}", .{ @tagName(pair_search.i8_aware), plan.window.bits(), n, plan.tiles, plan.threads, plan.table_rows, warm_steps, if (fp16) "_h16" else "" }) catch unreachable;
     if (ctx.getCached(key)) |p| return p;
-    const src = pair_kernel.fpWavaSource(allocator, n, plan, warm_steps) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.RateUnsupported;
+    const src = pair_kernel.fpWavaSourceEx(allocator, n, plan, warm_steps, fp16) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.RateUnsupported;
     defer allocator.free(src);
     const hdr = try pair_kernel.headerWindow(allocator, n, plan.window);
     defer allocator.free(hdr);
-    return compilePairPipeline7(allocator, ctx, key, hdr, src);
+    return compilePairWavaPipeline(true, allocator, ctx, key, hdr, src);
 }
 
 fn getPairFallbackKernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, n: u32, plan_in: pair_kernel.Plan) Error!metal.Pipeline {
     var plan = plan_in;
     plan.window = plan_in.window.effectiveForRate(.{ .n = n });
+    const fp16 = plan.window == .w16 and pairUseFp16();
     var name_buf: [80]u8 = undefined;
-    const key = std.fmt.bufPrint(&name_buf, "pair1_{s}_fb128_w{d}_n{d}_t{d}_r{d}", .{ @tagName(pair_search.i8_aware), plan.window.bits(), n, plan.threads, plan.table_rows }) catch unreachable;
+    const key = std.fmt.bufPrint(&name_buf, "pair1_{s}_fb128_w{d}_n{d}_t{d}_r{d}{s}", .{ @tagName(pair_search.i8_aware), plan.window.bits(), n, plan.threads, plan.table_rows, if (fp16) "_h16" else "" }) catch unreachable;
     if (ctx.getCached(key)) |p| return p;
-    const src = pair_kernel.fallbackPinnedSource(allocator, n, plan) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.RateUnsupported;
+    const src = pair_kernel.fallbackPinnedSourceEx(allocator, n, plan, fp16) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.RateUnsupported;
     defer allocator.free(src);
     const hdr = try pair_kernel.headerWindow(allocator, n, plan.window);
     defer allocator.free(hdr);
-    return compilePairPipeline7(allocator, ctx, key, hdr, src);
+    return compilePairWavaPipeline(true, allocator, ctx, key, hdr, src);
 }
 
 fn getPairScaleKernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, n: u32, plan: pair_kernel.Plan, nsteps: u32) Error!metal.Pipeline {
@@ -1278,7 +1331,7 @@ fn getPairSphereWavaKernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, n:
     defer allocator.free(src);
     const hdr = try pair_kernel.sphereHeader(allocator, n);
     defer allocator.free(hdr);
-    return compilePairPipeline7(allocator, ctx, key, hdr, src);
+    return compilePairWavaPipeline(false, allocator, ctx, key, hdr, src);
 }
 
 fn getPairSphereScaleKernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, n: u32) Error!metal.Pipeline {
@@ -1383,12 +1436,17 @@ fn pairTable(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, rate: format.Rat
     return buf;
 }
 
+fn useBp4(n: u32, plan: pair_kernel.Plan) bool {
+    return n == 24 and plan.window.effectiveForRate(.{ .n = n }) == .w16 and pairUseFp16() and
+        plan.tiles == 1 and plan.threads == 1024 and plan.table_rows >= 8;
+}
+
 // Keep quantization outside the default dense DP loop (including scale and fallback),
 // while honoring explicit `pair_plan_override` plans verbatim.
 fn pairPlan(n: u32) pair_kernel.Plan {
     if (pair_plan_override) |p| return p;
     var plan = pair_kernel.planFor(n);
-    if (pair_search.i8_aware != .off and plan.table_rows == 0) plan.table_rows = 256;
+    if (plan.table_rows == 0 and (pair_search.i8_aware != .off or (n == 24 and pairUseFp16()))) plan.table_rows = 256;
     return plan;
 }
 
@@ -1416,6 +1474,7 @@ const RingSlot = struct {
     temp_edges: metal_ctx.ReusableBuf = .{},
     temp_costs: metal_ctx.ReusableBuf = .{},
     fail_meta: metal_ctx.ReusableBuf = .{},
+    fb_indirect: metal_ctx.ReusableBuf = .{},
 
     fn deinit(self: *RingSlot, ctx: *metal_ctx.Ctx) void {
         self.in_tiles.deinit(ctx);
@@ -1424,6 +1483,7 @@ const RingSlot = struct {
         self.temp_edges.deinit(ctx);
         self.temp_costs.deinit(ctx);
         self.fail_meta.deinit(ctx);
+        self.fb_indirect.deinit(ctx);
     }
 };
 
@@ -1517,7 +1577,10 @@ pub const Search = struct {
     idx_ptr: [*]const u16,
     committed: ?metal.Committed = null,
     trace: SearchTrace = .{},
-    // Optional split-fallback state for FP-WAVA (dispatched in waitEval only when fail_meta[0] > 0).
+    wait_error: ?Error = null,
+    // waitEval handles the suffix beyond the GPU-resolved prefix.
+    fb_inline_cap: usize = 0,
+    fb_indirect_entry: ?metal_ctx.PoolEntry = null,
     owns_fail_meta: bool = false,
     fail_meta_entry: metal_ctx.PoolEntry = undefined,
     fail_meta_buf: metal.Buffer = undefined,
@@ -1532,6 +1595,8 @@ pub const Search = struct {
     fb_costs_buf: metal.Buffer = undefined,
     fb_start: usize = 0,
     fb_rows: usize = 0,
+    fb_max_batch: usize = 0,
+    fb_has_tile_base: bool = false,
     fb_idx_stride: usize = pair_search.pairs,
     fb_alloc_edges: bool = false,
     fb_edge_bytes_per_tile: usize = 0,
@@ -1653,7 +1718,7 @@ pub const Search = struct {
             if (dec.window == .w16 and pair_plan_override == null and cap >= pair_kernel.sphere_threads and pairUseSphere(rate.n)) {
                 return submitPairSphere(allocator, ctx, pool, rate, dec, tiles, pre_permuted, plan, wava_warm, ring_slot, pin_pass, tensors);
             }
-            return submitPairWava(allocator, ctx, pool, rate, dec, tiles, pre_permuted, plan, wava_warm, ring_slot, pin_pass, tensors);
+            return submitPairWava(allocator, ctx, pool, rate, dec, tiles, pre_permuted, plan, wava_warm, ring_slot, pin_pass, tensors, .{ .indirect = pairUseIndirectFb() });
         }
 
         var pipe = try getPairKernel(allocator, ctx, rate.n, plan, pin_pass / 2);
@@ -1713,7 +1778,7 @@ pub const Search = struct {
         const sm = pair_kernel.sphereSm(rate.n);
         const n_tiles: usize = tiles.len / tile_len;
         const group: usize = pair_kernel.sphere_tiles_tg;
-        const total_rows: usize = (n_tiles + group - 1) / group * group;
+        const total_rows = try paddedPairRows(n_tiles, group);
         const per_tile_bytes: usize = pair_search.pairs * @as(usize, sm);
         const max_batch: usize = @max(group, @min(launch_tiles_cap, max_scratch_bytes / per_tile_bytes) / group * group);
         const launch_rows: usize = (@min(n_tiles, max_batch) + group - 1) / group * group;
@@ -1721,7 +1786,10 @@ pub const Search = struct {
         const in_bytes: usize = total_rows * tile_len * @sizeOf(f32);
         const q_bytes: usize = total_rows * tile_len * @sizeOf(f32);
         const idx_bytes: usize = total_rows * pair_search.pairs * @sizeOf(u16);
-        const back_bytes: usize = launch_rows * per_tile_bytes;
+        const fb_tile_bytes = pair_kernel.fp_wava_rows * @as(usize, sm) * 2;
+        const wava_bytes = launch_rows * per_tile_bytes;
+        const inline_cap = if (pairUseIndirectFb()) inlineCapacity(launch_rows, wava_bytes, fb_tile_bytes) else 0;
+        const back_bytes = @max(wava_bytes, inline_cap * fb_tile_bytes);
         const fail_meta_bytes: usize = (1 + launch_rows * 2) * @sizeOf(u32);
 
         var in_buf: metal.Buffer = undefined;
@@ -1811,66 +1879,10 @@ pub const Search = struct {
         }
 
         const fail_meta_u32: []u32 = @alignCast(std.mem.bytesAsSlice(u32, fail_meta_buf.bytes()[0..fail_meta_bytes]));
-        var committed: ?metal.Committed = null;
-        var last_start: usize = 0;
-        var last_rows: usize = 0;
-        var last_count: usize = 0;
         const trace_on = timeline.enabled();
-        var last_start_ns: u64 = 0;
-
-        var start: usize = 0;
-        while (start < n_tiles) {
-            const count = @min(max_batch, n_tiles - start);
-            const rows = (count + group - 1) / group * group;
-            const is_last = (start + count >= n_tiles);
-            fail_meta_u32[0] = 0;
-
-            const chunk_start_ns: u64 = if (trace_on) timeline.nowNs() else 0;
-            const pass = ctx.begin();
-            pass.pipeline(pipe);
-            pass.buffer(in_buf, start * tile_len * @sizeOf(f32), 0);
-            pass.buffer(tables.lookup, 0, 1);
-            pass.buffer(q_buf, start * tile_len * @sizeOf(f32), 2);
-            pass.buffer(idx_buf, start * pair_search.pairs * @sizeOf(u16), 3);
-            pass.buffer(back_buf, 0, 4);
-            pass.buffer(tables.radial_bounds, 0, 5);
-            pass.buffer(fail_meta_buf, 0, 6);
-            pass.dispatchGroups(.{ .x = rows / group }, .{ .x = pair_kernel.sphere_threads });
-            const c = pass.commitWithTiming(trace_on);
-            if (!is_last) {
-                const span = try waitCommittedSpan(c, trace_on, chunk_start_ns);
-                if (trace_on) emitBentoSearch(rate, dec, "pair1_sphere_wava", span, tensors, count, pin_pass);
-                const nfail = @min(@as(usize, fail_meta_u32[0]), rows);
-                if (nfail > 0) {
-                    const fb_edges = try ctx.acquirePooled(nfail * pair_kernel.fp_wava_rows * @as(usize, sm) * 2);
-                    defer ctx.releasePooled(fb_edges);
-                    const fb_start_ns: u64 = if (trace_on) timeline.nowNs() else 0;
-                    const fb_pass = ctx.begin();
-                    fb_pass.pipeline(fb_pipe);
-                    fb_pass.buffer(in_buf, start * tile_len * @sizeOf(f32), 0);
-                    fb_pass.buffer(fb_dq_buf, 0, 1);
-                    fb_pass.buffer(q_buf, start * tile_len * @sizeOf(f32), 2);
-                    fb_pass.buffer(idx_buf, start * pair_search.pairs * @sizeOf(u16), 3);
-                    fb_pass.buffer(fb_edges.buf, 0, 4);
-                    fb_pass.buffer(dummy, 0, 5);
-                    fb_pass.buffer(fail_meta_buf, 0, 6);
-                    fb_pass.dispatchGroups(.{ .x = nfail }, .{ .x = fb_plan.threads });
-                    const fb_span = try waitCommittedSpan(fb_pass.commitWithTiming(trace_on), trace_on, fb_start_ns);
-                    if (trace_on) emitBentoSearch(rate, dec, "pair1_fb128", fb_span, tensors, nfail, pin_pass);
-                }
-            } else {
-                committed = c;
-                last_start = start;
-                last_rows = rows;
-                last_count = count;
-                last_start_ns = chunk_start_ns;
-            }
-            start += count;
-        }
-
         const q_f32: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, q_buf.bytes()[0..q_bytes]));
         const idx_u16: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, idx_buf.bytes()[0..idx_bytes]));
-        return .{
+        var search = Search{
             .ctx = ctx,
             .rate = rate,
             .n_tiles = n_tiles,
@@ -1883,21 +1895,21 @@ pub const Search = struct {
             .costs_entry = costs_entry orelse undefined,
             .q_ptr = q_f32.ptr,
             .idx_ptr = idx_u16.ptr,
-            .committed = committed,
             .trace = if (trace_on) .{
                 .enabled = true,
-                .start_ns = last_start_ns,
+                .start_ns = 0,
                 .kernel = "pair1_sphere_wava",
                 .fb_kernel = "pair1_fb128",
                 .dec = dec,
                 .pin_pass = pin_pass,
                 .tensors = tensors,
-                .tiles = last_count,
+                .tiles = 0,
             } else .{},
             .owns_fail_meta = owns_fail_meta,
             .fail_meta_entry = fail_meta_entry orelse undefined,
             .fail_meta_buf = fail_meta_buf,
             .fail_meta_ptr = fail_meta_u32.ptr,
+            .fb_inline_cap = inline_cap,
             .fb_pipe = fb_pipe,
             .fb_threads = fb_plan.threads,
             .fb_in_buf = in_buf,
@@ -1906,12 +1918,48 @@ pub const Search = struct {
             .fb_idx_buf = idx_buf,
             .fb_edges_buf = back_buf,
             .fb_costs_buf = dummy,
-            .fb_start = last_start,
-            .fb_rows = last_rows,
+            .fb_max_batch = inline_cap,
+            .fb_has_tile_base = true,
             .fb_idx_stride = pair_search.pairs,
-            .fb_alloc_edges = true,
-            .fb_edge_bytes_per_tile = pair_kernel.fp_wava_rows * @as(usize, sm) * 2,
+            .fb_alloc_edges = inline_cap == 0,
+            .fb_edge_bytes_per_tile = fb_tile_bytes,
         };
+        const indirect = try search.prepareIndirect(ring_slot);
+        errdefer if (search.fb_indirect_entry) |e| ctx.releasePooled(e);
+
+        var start: usize = 0;
+        while (start < n_tiles) {
+            const count = @min(max_batch, n_tiles - start);
+            const rows = (count + group - 1) / group * group;
+            const is_last = (start + count >= n_tiles);
+            fail_meta_u32[0] = 0;
+
+            search.fb_start = start;
+            search.fb_rows = rows;
+            search.fb_inline_cap = @min(rows, inline_cap);
+            search.fail_meta_ptr = fail_meta_u32.ptr;
+            search.trace.enabled = trace_on;
+            search.trace.tiles = count;
+            search.trace.start_ns = if (trace_on) timeline.nowNs() else 0;
+            const pass = ctx.begin();
+            // Order this lane after the previous command buffer on the Metal 4 queue.
+            if (indirect != null and pass.isMetal4()) pass.waitFence(.{ .raw = null });
+            pass.pipeline(pipe);
+            pass.buffer(in_buf, start * tile_len * @sizeOf(f32), 0);
+            pass.buffer(tables.lookup, 0, 1);
+            pass.buffer(q_buf, start * tile_len * @sizeOf(f32), 2);
+            pass.buffer(idx_buf, start * pair_search.pairs * @sizeOf(u16), 3);
+            pass.buffer(back_buf, 0, 4);
+            pass.buffer(tables.radial_bounds, 0, 5);
+            pass.buffer(fail_meta_buf, 0, 6);
+            pass.dispatchGroups(.{ .x = rows / group }, .{ .x = pair_kernel.sphere_threads });
+            if (indirect) |fb| search.dispatchFallback(pass, fb);
+            search.committed = pass.commitWithTiming(trace_on);
+            // Sphere failure indices are chunk-local. Drain before resetting metadata.
+            if (!is_last) try search.waitEval(null, true, true);
+            start += count;
+        }
+        return search;
     }
 
     fn submitSpec1Pull(
@@ -2399,14 +2447,21 @@ pub const Search = struct {
         ring_slot: ?*RingSlot,
         pin_pass: u32,
         tensors: u64,
+        limits: struct { indirect: bool, launch: usize = launch_tiles_cap, prefix: usize = launch_tiles_cap },
     ) Error!Search {
         var plan = plan_in;
-        var pipe = try getPairWavaKernel(allocator, ctx, rate.n, plan, warm_steps);
+        const fp16 = plan.window.effectiveForRate(rate) == .w16 and pairUseFp16();
+        var use_bp4 = useBp4(rate.n, plan);
+        var pipe = if (use_bp4)
+            try getPairWavaBp4N24Kernel(allocator, ctx, warm_steps)
+        else
+            try getPairWavaKernel(allocator, ctx, rate.n, plan, warm_steps);
         var fb_pipe = try getPairFallbackKernel(allocator, ctx, rate.n, plan);
         const min_max_thr: u32 = @intCast(@min(@min(pipe.max_threads, fb_pipe.max_threads), device_threads));
         if (plan.threads > min_max_thr) {
             while (plan.threads > min_max_thr and plan.threads / 2 >= 32 * plan.tiles) plan.threads /= 2;
             if (plan.threads > min_max_thr or !pair_kernel.isValidPlan(rate.n, plan)) return error.GeometryUnsupported;
+            use_bp4 = false;
             pipe = try getPairWavaKernel(allocator, ctx, rate.n, plan, warm_steps);
             fb_pipe = try getPairFallbackKernel(allocator, ctx, rate.n, plan);
         }
@@ -2415,18 +2470,22 @@ pub const Search = struct {
         const dq_buf = if (plan.table_rows > 0) try pairTable(allocator, ctx, rate) else try dummyBuf(ctx);
         const n_tiles: usize = tiles.len / tile_len;
         const group: usize = plan.tiles;
-        const total_rows: usize = (n_tiles + group - 1) / group * group;
-        const per_tile_bytes: usize = pair_kernel.fp_wava_rows * @as(usize, shape.sm) * 2;
-        const max_batch: usize = @max(group, @min(launch_tiles_cap, max_scratch_bytes / per_tile_bytes) / group * group);
+        const total_rows = try paddedPairRows(n_tiles, group);
+        const fb_edge_bytes: usize = pair_kernel.fp_wava_rows * @as(usize, shape.sm) * 2;
+        const per_tile_bytes: usize = if (use_bp4) pair_kernel.bp4_n24_tile_bytes else fb_edge_bytes;
+        const max_batch: usize = @max(group, @min(limits.launch, max_scratch_bytes / per_tile_bytes) / group * group);
         const launch_rows: usize = (@min(n_tiles, max_batch) + group - 1) / group * group;
 
         const in_bytes: usize = total_rows * tile_len * @sizeOf(f32);
         const q_bytes: usize = total_rows * tile_len * @sizeOf(f32);
         const idx_bytes: usize = total_rows * pair_search.pairs * @sizeOf(u16);
-        const edges_bytes: usize = launch_rows * per_tile_bytes;
-        const costs_bytes: usize = if (shape.pins_device) launch_rows * @sizeOf(u32) else 16;
-        // Worst-case 100% non-closing tiles: 1 atomic count + 2 u32s (tile, o0) per launched tile.
-        const fail_meta_bytes: usize = (1 + launch_rows * 2) * @sizeOf(u32);
+        const wava_bytes = launch_rows * per_tile_bytes;
+        const inline_cap = if (limits.indirect) @min(limits.prefix, inlineCapacity(total_rows, wava_bytes, fb_edge_bytes)) else 0;
+        const edges_bytes = @max(wava_bytes, @max(inline_cap, 1) * fb_edge_bytes);
+        const fb_max_batch = edges_bytes / fb_edge_bytes;
+        const costs_bytes: usize = if (shape.pins_device) @max(launch_rows, fb_max_batch) * @sizeOf(u32) else 16;
+        // Worst-case 100% non-closing tiles across the entire lane: 1 atomic count + 2 u32s (global tile, o0) per tile.
+        const fail_meta_bytes: usize = (1 + total_rows * 2) * @sizeOf(u32);
 
         var in_buf: metal.Buffer = undefined;
         var q_buf: metal.Buffer = undefined;
@@ -2518,64 +2577,12 @@ pub const Search = struct {
         }
 
         const fail_meta_u32: []u32 = @alignCast(std.mem.bytesAsSlice(u32, fail_meta_buf.bytes()[0..fail_meta_bytes]));
-        var committed: ?metal.Committed = null;
-        var last_start: usize = 0;
-        var last_rows: usize = 0;
-        var last_count: usize = 0;
+        fail_meta_u32[0] = 0;
         const trace_on = timeline.enabled();
-        var last_start_ns: u64 = 0;
-
-        var start: usize = 0;
-        while (start < n_tiles) {
-            const count = @min(max_batch, n_tiles - start);
-            const rows = (count + group - 1) / group * group;
-            const is_last = (start + count >= n_tiles);
-            fail_meta_u32[0] = 0;
-
-            const chunk_start_ns: u64 = if (trace_on) timeline.nowNs() else 0;
-            const pass = ctx.begin();
-            pass.pipeline(pipe);
-            pass.buffer(in_buf, start * tile_len * @sizeOf(f32), 0);
-            pass.buffer(dq_buf, 0, 1);
-            pass.buffer(q_buf, start * tile_len * @sizeOf(f32), 2);
-            pass.buffer(idx_buf, start * pair_search.pairs * @sizeOf(u16), 3);
-            pass.buffer(edges_buf, 0, 4);
-            pass.buffer(costs_buf, 0, 5);
-            pass.buffer(fail_meta_buf, 0, 6);
-            pass.dispatchGroups(.{ .x = rows / group }, .{ .x = plan.threads });
-            const c = pass.commitWithTiming(trace_on);
-            if (!is_last) {
-                const span = try waitCommittedSpan(c, trace_on, chunk_start_ns);
-                if (trace_on) emitBentoSearch(rate, dec, "pair1_fpwava", span, tensors, count, pin_pass);
-                const nfail = @min(@as(usize, fail_meta_u32[0]), rows);
-                if (nfail > 0) {
-                    const fb_start_ns: u64 = if (trace_on) timeline.nowNs() else 0;
-                    const fb_pass = ctx.begin();
-                    fb_pass.pipeline(fb_pipe);
-                    fb_pass.buffer(in_buf, start * tile_len * @sizeOf(f32), 0);
-                    fb_pass.buffer(dq_buf, 0, 1);
-                    fb_pass.buffer(q_buf, start * tile_len * @sizeOf(f32), 2);
-                    fb_pass.buffer(idx_buf, start * pair_search.pairs * @sizeOf(u16), 3);
-                    fb_pass.buffer(edges_buf, 0, 4);
-                    fb_pass.buffer(costs_buf, 0, 5);
-                    fb_pass.buffer(fail_meta_buf, 0, 6);
-                    fb_pass.dispatchGroups(.{ .x = nfail }, .{ .x = plan.threads });
-                    const fb_span = try waitCommittedSpan(fb_pass.commitWithTiming(trace_on), trace_on, fb_start_ns);
-                    if (trace_on) emitBentoSearch(rate, dec, "pair1_fb128", fb_span, tensors, nfail, pin_pass);
-                }
-            } else {
-                committed = c;
-                last_start = start;
-                last_rows = rows;
-                last_count = count;
-                last_start_ns = chunk_start_ns;
-            }
-            start += count;
-        }
 
         const q_f32: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, q_buf.bytes()[0..q_bytes]));
         const idx_u16: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, idx_buf.bytes()[0..idx_bytes]));
-        return .{
+        var search = Search{
             .ctx = ctx,
             .rate = rate,
             .n_tiles = n_tiles,
@@ -2588,21 +2595,20 @@ pub const Search = struct {
             .costs_entry = costs_entry orelse undefined,
             .q_ptr = q_f32.ptr,
             .idx_ptr = idx_u16.ptr,
-            .committed = committed,
             .trace = if (trace_on) .{
                 .enabled = true,
-                .start_ns = last_start_ns,
-                .kernel = "pair1_fpwava",
-                .fb_kernel = "pair1_fb128",
+                .kernel = if (use_bp4) "pair1_fpwava_bp4_h16" else if (fp16) "pair1_fpwava_h16" else "pair1_fpwava",
+                .fb_kernel = if (fp16) "pair1_fb128_h16" else "pair1_fb128",
                 .dec = dec,
                 .pin_pass = pin_pass,
                 .tensors = tensors,
-                .tiles = last_count,
+                .tiles = n_tiles,
             } else .{},
             .owns_fail_meta = owns_fail_meta,
             .fail_meta_entry = fail_meta_entry orelse undefined,
             .fail_meta_buf = fail_meta_buf,
             .fail_meta_ptr = fail_meta_u32.ptr,
+            .fb_inline_cap = inline_cap,
             .fb_pipe = fb_pipe,
             .fb_threads = plan.threads,
             .fb_in_buf = in_buf,
@@ -2611,9 +2617,38 @@ pub const Search = struct {
             .fb_idx_buf = idx_buf,
             .fb_edges_buf = edges_buf,
             .fb_costs_buf = costs_buf,
-            .fb_start = last_start,
-            .fb_rows = last_rows,
+            .fb_start = 0,
+            .fb_rows = total_rows,
+            .fb_max_batch = fb_max_batch,
+            .fb_has_tile_base = true,
         };
+        const indirect = try search.prepareIndirect(ring_slot);
+        if (trace_on) search.trace.start_ns = timeline.nowNs();
+        const pass = ctx.begin();
+        // Order this lane after the previous command buffer on the Metal 4 queue.
+        if (indirect != null and pass.isMetal4()) pass.waitFence(.{ .raw = null });
+        pass.pipeline(pipe);
+        var start: usize = 0;
+        while (start < n_tiles) {
+            const count = @min(max_batch, n_tiles - start);
+            const rows = (count + group - 1) / group * group;
+            if (start > 0 and !pass.isMetal4()) pass.memoryBarrier();
+            pass.buffer(in_buf, start * tile_len * @sizeOf(f32), 0);
+            pass.buffer(dq_buf, 0, 1);
+            pass.buffer(q_buf, start * tile_len * @sizeOf(f32), 2);
+            pass.buffer(idx_buf, start * pair_search.pairs * @sizeOf(u16), 3);
+            pass.buffer(edges_buf, 0, 4);
+            pass.buffer(costs_buf, 0, 5);
+            pass.buffer(fail_meta_buf, 0, 6);
+            const tile_base_u32: u32 = @intCast(start);
+            pass.bytes(std.mem.asBytes(&tile_base_u32), 7);
+            pass.dispatchGroups(.{ .x = rows / group }, .{ .x = plan.threads });
+            start += count;
+        }
+        // Every launch appends global tile indices to the same lane-wide failure list.
+        if (indirect) |fb| search.dispatchFallback(pass, fb);
+        search.committed = pass.commitWithTiming(trace_on);
+        return search;
     }
 
     fn submitPairBeam(
@@ -2812,9 +2847,60 @@ pub const Search = struct {
         };
     }
 
+    fn bindFallback(self: *const Search, pass: metal.Pass, edges: metal.Buffer, base: usize) void {
+        pass.buffer(self.fb_in_buf, self.fb_start * tile_len * @sizeOf(f32), 0);
+        pass.buffer(self.fb_dq_buf, 0, 1);
+        pass.buffer(self.fb_q_buf, self.fb_start * tile_len * @sizeOf(f32), 2);
+        pass.buffer(self.fb_idx_buf, self.fb_start * self.fb_idx_stride * @sizeOf(u16), 3);
+        pass.buffer(edges, 0, 4);
+        pass.buffer(self.fb_costs_buf, 0, 5);
+        pass.buffer(self.fail_meta_buf, 0, 6);
+        if (self.fb_has_tile_base) {
+            const fb_base_u32: u32 = @intCast(base);
+            pass.bytes(std.mem.asBytes(&fb_base_u32), 7);
+        }
+    }
+
+    const IndirectFb = struct { prep: metal.Pipeline, args: metal.Buffer };
+
+    fn prepareIndirect(self: *Search, ring: ?*RingSlot) Error!?IndirectFb {
+        if (self.fb_inline_cap == 0) return null;
+        const name = "pair1_prep_fb_indirect";
+        const prep = try self.ctx.getOrCompile(name, prep_fb_source, name, true);
+        const args = if (ring) |slot| try slot.fb_indirect.ensure(self.ctx, 16) else blk: {
+            self.fb_indirect_entry = try self.ctx.acquirePooled(16);
+            break :blk self.fb_indirect_entry.?.buf;
+        };
+        return .{ .prep = prep, .args = args };
+    }
+
+    fn dispatchFallback(self: *const Search, pass: metal.Pass, fb: IndirectFb) void {
+        // Queue.begin uses a serial Metal 4 encoder. Both dispatch methods insert
+        // a device-visible dispatch barrier there, including before indirect reads.
+        if (!pass.isMetal4()) pass.memoryBarrier();
+        pass.pipeline(fb.prep);
+        pass.buffer(self.fail_meta_buf, 0, 0);
+        pass.buffer(fb.args, 0, 1);
+        pass.constant(@as(u32, @intCast(self.fb_inline_cap)), 2);
+        pass.constant(@as(u32, @intCast(self.fb_rows)), 3);
+        pass.dispatchGroups(.{ .x = 1 }, .{ .x = 1 });
+        if (!pass.isMetal4()) pass.memoryBarrier();
+        pass.pipeline(self.fb_pipe.?);
+        self.bindFallback(pass, self.fb_edges_buf, 0);
+        pass.dispatchGroupsIndirect(fb.args, 0, .{ .x = self.fb_threads });
+    }
+
     fn waitEval(self: *Search, pool: ?*Pool, want_idx: bool, want_recon: bool) Error!void {
+        if (self.wait_error) |err| return err;
         _ = want_idx;
         _ = want_recon;
+        self.finishEval(pool) catch |err| {
+            self.wait_error = err;
+            return err;
+        };
+    }
+
+    fn finishEval(self: *Search, pool: ?*Pool) Error!void {
         const trace_on = self.trace.enabled;
         defer self.trace.enabled = false;
         const t0 = stages_mod.nowNs();
@@ -2825,26 +2911,31 @@ pub const Search = struct {
         }
         if (self.fail_meta_ptr) |fm| {
             self.fail_meta_ptr = null;
-            const nfail = @min(@as(usize, fm[0]), self.fb_rows);
+            const tail = fallbackTail(fm[0], self.fb_rows, self.fb_inline_cap);
+            const nfail = tail.end - tail.start;
             if (nfail > 0) {
+                const pipeline = self.fb_pipe orelse return error.MetalCommand;
+                const batch_lim = if (self.fb_max_batch > 0) self.fb_max_batch else nfail;
+                const fb_edges_tiles = @min(nfail, batch_lim);
                 var lazy_edges: ?metal_ctx.PoolEntry = null;
                 defer if (lazy_edges) |le| self.ctx.releasePooled(le);
                 const fb_edges_buf = if (self.fb_alloc_edges) blk: {
-                    const le = try self.ctx.acquirePooled(nfail * self.fb_edge_bytes_per_tile);
+                    const le = try self.ctx.acquirePooled(fb_edges_tiles * self.fb_edge_bytes_per_tile);
                     lazy_edges = le;
                     break :blk le.buf;
                 } else self.fb_edges_buf;
                 const fb_start_ns: u64 = if (trace_on) timeline.nowNs() else 0;
                 const fb_pass = self.ctx.begin();
-                fb_pass.pipeline(self.fb_pipe.?);
-                fb_pass.buffer(self.fb_in_buf, self.fb_start * tile_len * @sizeOf(f32), 0);
-                fb_pass.buffer(self.fb_dq_buf, 0, 1);
-                fb_pass.buffer(self.fb_q_buf, self.fb_start * tile_len * @sizeOf(f32), 2);
-                fb_pass.buffer(self.fb_idx_buf, self.fb_start * self.fb_idx_stride * @sizeOf(u16), 3);
-                fb_pass.buffer(fb_edges_buf, 0, 4);
-                fb_pass.buffer(self.fb_costs_buf, 0, 5);
-                fb_pass.buffer(self.fail_meta_buf, 0, 6);
-                fb_pass.dispatchGroups(.{ .x = nfail }, .{ .x = self.fb_threads });
+                if (self.fb_inline_cap > 0 and fb_pass.isMetal4()) fb_pass.waitFence(.{ .raw = null });
+                fb_pass.pipeline(pipeline);
+                var fb_off = tail.start;
+                while (fb_off < tail.end) {
+                    const fb_cnt = @min(batch_lim, tail.end - fb_off);
+                    if (fb_off > tail.start and !fb_pass.isMetal4()) fb_pass.memoryBarrier();
+                    self.bindFallback(fb_pass, fb_edges_buf, fb_off);
+                    fb_pass.dispatchGroups(.{ .x = fb_cnt }, .{ .x = self.fb_threads });
+                    fb_off += fb_cnt;
+                }
                 const fb_span = try waitCommittedSpan(fb_pass.commitWithTiming(trace_on), trace_on, fb_start_ns);
                 if (trace_on) self.trace.emit(self.rate, fb_span, self.trace.fb_kernel, nfail);
             }
@@ -2882,6 +2973,10 @@ pub const Search = struct {
         if (self.committed) |c| {
             self.committed = null;
             c.wait() catch {};
+        }
+        if (self.fb_indirect_entry) |entry| {
+            self.ctx.releasePooled(entry);
+            self.fb_indirect_entry = null;
         }
         if (self.owns_fail_meta) {
             self.ctx.releasePooled(self.fail_meta_entry);
@@ -3296,25 +3391,13 @@ fn scaleBatch(
         }
     };
 
-    const resphi64: f64 = 2.0 - (1.0 + @sqrt(5.0)) / 2.0;
-    const resphi: f32 = @floatCast(resphi64);
     const bracket = quantize.gScaleBracket(dec.codebook);
-    var width: f64 = bracket[1] - bracket[0];
-    var steps: usize = 0;
-    while (width > 0.03 and steps < 8) {
-        width *= 1.0 - resphi64;
-        steps += 1;
-    }
-    const State = struct { a: f32, b: f32, x1: f32, x2: f32, f1: f64, f2: f64 };
-    const states = try allocator.alloc(State, count);
+    const steps = scaleSteps(bracket);
+    const states = try allocator.alloc(ScaleState, count);
     defer allocator.free(states);
+    @memset(states, ScaleState.init(bracket));
     const probes = try allocator.alloc(f32, 2 * count);
     defer allocator.free(probes);
-    for (states) |*st_| {
-        const a: f32 = bracket[0];
-        const b: f32 = bracket[1];
-        st_.* = .{ .a = a, .b = b, .x1 = a + resphi * (b - a), .x2 = b - resphi * (b - a), .f1 = 0, .f2 = 0 };
-    }
     // Batch both independent initial golden-section probes (x1, x2) into a single GPU launch.
     for (states, 0..) |st_, b| {
         probes[b] = st_.x1;
@@ -3325,33 +3408,67 @@ fn scaleBatch(
         st_.f1 = scores[b];
         st_.f2 = scores[count + b];
     }
-    for (0..steps) |_| {
-        for (states, probes[0..count]) |*st_, *p| {
-            const left = st_.f1 < st_.f2;
-            const a_n = if (left) st_.a else st_.x1;
-            const b_n = if (left) st_.x2 else st_.b;
-            p.* = if (left) a_n + resphi * (b_n - a_n) else b_n - resphi * (b_n - a_n);
-            st_.a = a_n;
-            st_.b = b_n;
+    for (0..steps) |step| {
+        const last = step + 1 == steps;
+        for (states, probes[0..count]) |*state, *probe| {
+            if (state.narrow(last)) |next| probe.* = next;
+        }
+        if (last) {
+            // Only the midpoint survives. Still service the previous bank's pending lane.
+            if (overlap) |prev| try prev.advance();
+            break;
         }
         try Probe.run(allocator, pool, rate, dec, pin_pass, samples, probes[0..count], scaled[0 .. count * per], scores[0..count], &inv_perm, n_sample, &ring, overlap);
-        for (states, scores[0..count], probes[0..count]) |*st_, fp, probe| {
-            const left = st_.f1 < st_.f2;
-            if (left) {
-                st_.x2 = st_.x1;
-                st_.f2 = st_.f1;
-                st_.x1 = probe;
-                st_.f1 = fp;
-            } else {
-                st_.x1 = st_.x2;
-                st_.f1 = st_.f2;
-                st_.x2 = probe;
-                st_.f2 = fp;
-            }
-        }
+        for (states, scores[0..count], probes[0..count]) |*state, score, probe| state.rotate(probe, score);
     }
     for (states, out) |st_, *o| o.* = (st_.a + st_.b) / 2.0;
 }
+
+const scale_ratio64 = 2.0 - (1.0 + @sqrt(@as(f64, 5.0))) / 2.0;
+const scale_ratio: f32 = @floatCast(scale_ratio64);
+
+fn scaleSteps(bracket: [2]f32) usize {
+    var width: f64 = bracket[1] - bracket[0];
+    var steps: usize = 0;
+    while (width > 0.03 and steps < 8) : (steps += 1) width *= 1.0 - scale_ratio64;
+    return steps;
+}
+
+const ScaleState = struct {
+    a: f32,
+    b: f32,
+    x1: f32,
+    x2: f32,
+    f1: f64 = 0,
+    f2: f64 = 0,
+
+    fn init(bracket: [2]f32) ScaleState {
+        const a, const b = bracket;
+        return .{ .a = a, .b = b, .x1 = a + scale_ratio * (b - a), .x2 = b - scale_ratio * (b - a) };
+    }
+
+    fn narrow(self: *ScaleState, last: bool) ?f32 {
+        const left = self.f1 < self.f2;
+        if (left) self.b = self.x2 else self.a = self.x1;
+        if (last) return null;
+        const delta = scale_ratio * (self.b - self.a);
+        return if (left) self.a + delta else self.b - delta;
+    }
+
+    fn rotate(self: *ScaleState, probe: f32, score: f64) void {
+        if (self.f1 < self.f2) {
+            self.x2 = self.x1;
+            self.f2 = self.f1;
+            self.x1 = probe;
+            self.f1 = score;
+        } else {
+            self.x1 = self.x2;
+            self.f1 = self.f2;
+            self.x2 = probe;
+            self.f2 = score;
+        }
+    }
+};
 
 const LdlqStep = struct { i: usize, chunk: usize, bi: usize, bj: usize, height: usize, tk: usize, last_in_chunk: bool };
 
@@ -4299,10 +4416,12 @@ fn startSearch(
     const rings = &batch.rings;
     errdefer for (rings) |*r| r.deinit(ctx);
 
-    // Splitting small tile batches (<= 2048 tiles) across two LDLQ lanes under-fills wide Apple GPUs
-    // (wave quantization costs ~10-20% per tile) for minimal CPU feedback overlap; keep them in one
-    // full-width launch and reserve dual-lane overlap for larger hidden dimensions (> 2048 tiles).
-    const n_split = if (count * out_tiles <= 2048) @as(usize, 1) else @max(1, @min(ldlq_lanes, count));
+    // Small batches underfill the GPU when split. Overlap larger W16 WAVA lanes
+    // only when each can dispatch its own fallback without a host round trip.
+    const wava_single_lane = dec.codebook == .pair1 and activePairWavaWindow(rate.n, dec.window, pin_pass) > 0 and
+        (dec.window.effectiveForRate(rate) == .w18 or pair_kernel.anyBeamEligible(rate.n, activePairBeam(rate.n)) or
+            !pairUseIndirectFb() or parseEnvU32("SUSHI_ENCODER_PAIR1_LANES") == 1);
+    const n_split = if (wava_single_lane or count * out_tiles <= 2048) @as(usize, 1) else @max(1, @min(ldlq_lanes, count));
     var single_threaded_blas = false;
     if (gpu_feedback) {
         for (0..n_split) |li| {
@@ -4399,8 +4518,8 @@ pub const Batch = struct {
         return self.steps.len * self.n_lanes - self.cursor;
     }
 
-    /// Leave one lane per golden-section launch (initial pair plus up to eight
-    /// refinements) and one for the next bank's first search, only if prep is ready.
+    /// Leave one lane per golden-section advance (initial pair and up to eight
+    /// bracket updates) and one for the next bank's first search, only if prep is ready.
     pub fn run(self: *Batch, side: ?Side, next: ?*@import("pool.zig").Event) anyerror!void {
         defer if (self.pool) |p| p.wait();
         var work = side;
@@ -7614,5 +7733,201 @@ test "splithunt2: SPEC1 pullScaleSource (K=7) must sanitize NaN/Inf and clamp fi
     const sse: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, sse_e.buf.bytes()[0 .. 4 * @sizeOf(f32)]));
     for (sse) |v| {
         try t.expect(std.math.isFinite(v) and v >= 0.0 and v < 65504.0);
+    }
+}
+
+test "pair_kernel: indirect fallback default and opt-out" {
+    try std.testing.expect(defaultOn(null));
+    try std.testing.expect(defaultOn("1"));
+    try std.testing.expect(!defaultOn(""));
+    try std.testing.expect(!defaultOn("0"));
+    try std.testing.expect(!defaultOn("00"));
+    try std.testing.expect(!defaultOn("FaLsE"));
+}
+
+test "pair_kernel: fallback scratch and exact overflow ranges" {
+    const t = std.testing;
+    try t.expectEqual(64, inlineCapacity(4096, 32 * 1024, 1024));
+    try t.expectEqual(128, inlineCapacity(4096, 128 * 1024 + 1, 1024));
+    try t.expectEqual(3, inlineCapacity(3, 1024, 1024));
+    for ([_]usize{ 0, 1, 63, 64, 65, 4096, 4097 }) |failed| {
+        const tail = fallbackTail(failed, 4096, 64);
+        try t.expectEqual(@min(failed, 64), tail.start);
+        try t.expectEqual(@min(failed, 4096), tail.end);
+        try t.expectEqual(@min(failed, 4096) -| 64, tail.end - tail.start);
+    }
+    try t.expectEqual(0, fallbackTail(9, 10, 0).start);
+}
+
+test "metal_search_cpu: failed overflow recovery is terminal across collect retries" {
+    var failures = [_]u32{ 2, 0, 0, 1, 0 };
+    var search = Search{
+        .ctx = undefined,
+        .rate = .{ .n = 24 },
+        .n_tiles = 2,
+        .idx_ptr = undefined,
+        .q_ptr = undefined,
+        .fail_meta_ptr = &failures,
+        .fb_rows = 2,
+        .fb_inline_cap = 1,
+    };
+    // A suffix with no bound pipeline must fail before touching the queue.
+    try std.testing.expectError(error.MetalCommand, search.waitEval(null, false, false));
+    try std.testing.expect(search.fail_meta_ptr == null);
+    try std.testing.expectError(error.MetalCommand, search.collect(null, null, null));
+}
+
+test "pair_kernel: W16 BP4 and W18 wide WAVA stay active with FP16 requested" {
+    const t = std.testing;
+    const prev = pair_fp16_override;
+    const warm = pair_wava_override;
+    defer {
+        pair_fp16_override = prev;
+        pair_wava_override = warm;
+    }
+    pair_fp16_override = true;
+    pair_wava_override = 24;
+    try t.expectEqual(24, activePairWavaWindow(24, .w16_18, encode.default_pin_pass));
+    try t.expect(useBp4(24, pairPlan(24)));
+    for ([_]u32{ 24, 26, 28, 30 }) |n| try t.expectEqual(24, defaultPairWavaWarm(n, .w16));
+    const bp = try pair_kernel.fpWavaBp4N24Source(t.allocator, 24);
+    defer t.allocator.free(bp);
+    try t.expect(std.mem.indexOf(u8, bp, "tile_base + grp") != null);
+    try t.expect(std.mem.indexOf(u8, bp, "ulong(idx) * 2ul") != null);
+    pair_wava_override = 12;
+    try t.expectEqual(12, activePairWavaWindow(48, .w16_18, encode.default_pin_pass));
+    const wide = try pair_kernel.fpWavaSourceEx(t.allocator, 48, .{ .window = .w16_18, .tiles = 1, .threads = 512, .table_rows = 0 }, 12, true);
+    defer t.allocator.free(wide);
+    for ([_][]const u8{ "float best[", "18u - kn", "pi != 127u", "tile_base + tile" }) |part|
+        try t.expect(std.mem.indexOf(u8, wide, part) != null);
+}
+
+test "metal_search_cpu: lane padding cannot wrap the failure counter" {
+    const max = std.math.maxInt(u32);
+    try std.testing.expectEqual(max, try paddedPairRows(max, 1));
+    try std.testing.expectError(error.GeometryUnsupported, paddedPairRows(max, 4));
+    try std.testing.expectError(error.GeometryUnsupported, paddedPairRows(std.math.maxInt(usize), 1));
+}
+
+test "metal_search_cpu: nine probes preserve the ten-probe golden midpoint for every branch sequence" {
+    const bracket = quantize.gScaleBracket(.pair1);
+    const steps = scaleSteps(bracket);
+    try std.testing.expectEqual(8, steps);
+    for (0..256) |choices| {
+        var ref = ScaleState.init(bracket);
+        var actual = ref;
+        var probes: usize = 2;
+        for (0..steps) |i| {
+            const left = choices & (@as(usize, 1) << @intCast(i)) != 0;
+            if (left) {
+                ref.b = ref.x2;
+                ref.x2 = ref.x1;
+                ref.x1 = ref.a + scale_ratio * (ref.b - ref.a);
+            } else {
+                ref.a = ref.x1;
+                ref.x1 = ref.x2;
+                ref.x2 = ref.b - scale_ratio * (ref.b - ref.a);
+            }
+            actual.f1 = if (left) 0 else 1;
+            actual.f2 = 1;
+            const next = actual.narrow(i + 1 == steps) orelse break;
+            probes += 1;
+            actual.rotate(next, 0);
+        }
+        try std.testing.expectEqual(9, probes);
+        try std.testing.expectEqual((ref.a + ref.b) / 2, (actual.a + actual.b) / 2);
+    }
+}
+
+test "metal_search: PAIR1 indirect fallback matches host recovery across ragged BP4 chunks" {
+    try metal_ctx.requireGpu();
+    const t = std.testing;
+    const ctx = try metal_ctx.default();
+    const rate = format.Rate{ .n = 24 };
+    const dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = @import("sushi_exl3").codebook_tables.indexOf("pair1-w16-v1") };
+    const plan = pair_kernel.Plan{ .tiles = 1, .threads = 1024, .table_rows = 256 };
+    const prev_fp16 = pair_fp16_override;
+    const prev_mode = pair_search.i8_aware;
+    defer {
+        pair_fp16_override = prev_fp16;
+        pair_search.i8_aware = prev_mode;
+    }
+    pair_fp16_override = true;
+    pair_search.i8_aware = .off;
+    const cap = 3;
+    const max_rows = 11;
+    var tiles: [max_rows * tile_len]f32 = undefined;
+    var random = std.Random.DefaultPrng.init(0xB1E2);
+    var ring = RingSlot{};
+    defer ring.deinit(ctx);
+    const output = try ring.out_q.ensure(ctx, tiles.len * @sizeOf(f32));
+    for ([_]usize{ 0, 1, cap - 1, cap, cap + 1, max_rows }) |failed| {
+        const rows = @max(failed, 1);
+        const input = tiles[0 .. rows * tile_len];
+        if (failed == 0) {
+            // Codeword zero gives a zero-cost closed path with the lowest endpoint.
+            const zero = format.decodePair(0, format.pair1Pair(rate).?);
+            for (input, 0..) |*v, i| v.* = format.f16BitsToF32(zero[i % 2]);
+        } else {
+            // The final pair saturates every BP4 survivor. Pinned recovery clamps it.
+            for (input, 0..) |*v, i| v.* = if (i % tile_len == tile_len - 1) 1000 else random.random().floatNorm(f32);
+        }
+
+        var expected: [max_rows * rate.n]u16 = undefined;
+        var actual: [max_rows * rate.n]u16 = undefined;
+        var recon: [tiles.len]f32 = undefined;
+        var reference: [tiles.len]f32 = undefined;
+        const words = rows * rate.n;
+        for ([_]bool{ false, true }) |indirect| {
+            @memset(output.bytes(), 0xff);
+            var search = try Search.submitPairWava(t.allocator, ctx, null, rate, dec, input, true, plan, 24, &ring, encode.default_pin_pass, 1, .{
+                .indirect = indirect,
+                .launch = if (indirect) 4 else max_rows,
+                .prefix = cap,
+            });
+            defer search.deinit();
+            try t.expectEqual(if (indirect) @min(rows, cap) else 0, search.fb_inline_cap);
+            const pending = search.committed.?;
+            search.committed = null;
+            try pending.wait();
+            const meta = search.fail_meta_ptr.?;
+            try t.expectEqual(failed, meta[0]);
+            if (!indirect and search.fb_threads == 1024) {
+                // Before recovery reuses scratch, inspect all eight parents in the final word.
+                const words_per_tile = pair_kernel.bp4_n24_tile_bytes / @sizeOf(u32);
+                const parents = ring.temp_edges.slice(u32, rows * words_per_tile);
+                if (failed != 0) {
+                    for (0..rows) |row| try t.expectEqual(0x88888888, parents[(row + 1) * words_per_tile - 1]);
+                } else {
+                    try t.expectEqual(0, parents[127 * 1024] & 15);
+                }
+            }
+            const prefix = if (indirect) @min(failed, cap) else 0;
+            if (indirect) {
+                const args = ring.fb_indirect.slice(u32, 3);
+                try t.expectEqualSlices(u32, &.{ @intCast(prefix), 1, 1 }, args);
+            }
+            var seen: [max_rows]bool = @splat(false);
+            for (0..failed) |ticket| {
+                const tile = meta[1 + 2 * ticket];
+                try t.expect(tile < rows and !seen[tile]);
+                seen[tile] = true;
+                try t.expectEqual(ticket < prefix, std.math.isFinite(search.q_ptr[tile * tile_len]));
+            }
+            if (indirect) {
+                try search.collect(null, actual[0..words], recon[0..input.len]);
+            } else {
+                try search.collect(null, expected[0..words], reference[0..input.len]);
+            }
+        }
+        try t.expectEqualSlices(u16, expected[0..words], actual[0..words]);
+        try t.expectEqualSlices(f32, reference[0..input.len], recon[0..input.len]);
+        for (0..rows) |tile| {
+            const packed_tile = actual[tile * rate.n ..][0..rate.n];
+            for (0..tile) |other| try t.expect(!std.mem.eql(u16, packed_tile, actual[other * rate.n ..][0..rate.n]));
+            var decoded: [tile_len]u16 = undefined;
+            format.decodeTile(packed_tile, rate, dec, &decoded);
+            for (decoded, recon[tile * tile_len ..][0..tile_len]) |bits, got| try t.expectEqual(format.f16BitsToF32(bits), got);
+        }
     }
 }
