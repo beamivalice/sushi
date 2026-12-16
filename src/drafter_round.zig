@@ -3589,3 +3589,87 @@ test "drafter_round: roundRows carried-pad cut, EOS cut, and commitGroupedVerdic
     try testing.expect(try gen.checkStop());
     try testing.expect(gen.done);
 }
+
+test "splithunt3: sampleRejectionVerdict GPU path with bfloat16/float16 logits and suppress_mask must not fail with SamplerDrawUnsupported" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+
+    const DummyAdapter = struct {
+        pub const Draft = struct {
+            ids: []const u32 = &.{},
+            conf: []const f32 = &.{},
+            pub fn deinit(_: *@This()) void {}
+        };
+        pub const copy_narrow: usize = 4;
+        pub const row_grammar = @import("text/row_grammar.zig");
+        pub fn draftMeasured(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: u32, _: ?u32, _: ?*RoundMeter) !Draft {
+            return .{};
+        }
+        pub fn verify(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: []const u32) !mlx.mlx_array {
+            return error.SpecDecodeUnsupported;
+        }
+        pub fn finish(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: u32) !void {}
+        pub fn verdictStream(_: *const Trunk, st: mlx.mlx_stream) mlx.mlx_stream {
+            return st;
+        }
+        pub fn sampledDraws(_: sampler.SamplingParams, _: mlx.mlx_array, _: usize, _: mlx.mlx_stream) !mlx.mlx_array {
+            return error.SpecDecodeUnsupported;
+        }
+        pub fn vocab(_: *const Trunk) usize {
+            return 8;
+        }
+        pub fn stageBlock(_: *const Trunk) u32 {
+            return 2;
+        }
+        pub fn copyArm(_: *const Trunk) ?CopyArm {
+            return null;
+        }
+    };
+    const R = Rounds(DummyAdapter);
+
+    var xfm = @import("test_support.zig").testTrunk("");
+    xfm.s = s;
+    _ = @import("arch/handle.zig").fixtureHandle(&xfm);
+
+    const mask = try sampler.buildSuppressMask(&.{0}, 0, 8, s);
+    defer _ = mlx.mlx_array_free(mask);
+
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.sampling = .{
+        .temperature = 0.8,
+        .top_p = 0.95,
+        .top_k = 4,
+        .min_p = 0.0,
+        .suppress_mask = mask,
+        .draw_root = 0x1234,
+        .draw = 0,
+    };
+
+    const row = [_]f32{ 50.0, 5.0, 4.0, 3.0, 2.0, 1.0, 0.0, -1.0 };
+    var v_data: [3 * 8]f32 = undefined;
+    var d_data: [2 * 8]f32 = undefined;
+    for (0..3) |r| @memcpy(v_data[r * 8 ..][0..8], &row);
+    for (0..2) |r| {
+        @memcpy(d_data[r * 8 ..][0..8], &row);
+        d_data[r * 8 + 0] = -std.math.inf(f32);
+    }
+
+    for ([_]mlx.mlx_dtype{ .bfloat16, .float16 }) |dt| {
+        const v_f32 = mlx.mlx_array_new_data(&v_data, &[_]c_int{ 1, 3, 8 }, 3, .float32);
+        defer _ = mlx.mlx_array_free(v_f32);
+        var v_dt = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(v_dt);
+        try mlx.check(mlx.mlx_astype(&v_dt, v_f32, dt, s));
+
+        const d_f32 = mlx.mlx_array_new_data(&d_data, &[_]c_int{ 2, 8 }, 2, .float32);
+        defer _ = mlx.mlx_array_free(d_f32);
+        var d_dt = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(d_dt);
+        try mlx.check(mlx.mlx_astype(&d_dt, d_f32, dt, s));
+
+        const ids = [_]u32{ 1, 1, 1 };
+        const verdict = try R.sampleRejectionVerdict(&gen, testing.allocator, v_dt, &ids, &.{}, d_dt, 8, 0x1234, 0);
+        try testing.expect(verdict.pending != 0);
+    }
+}

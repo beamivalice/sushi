@@ -86,7 +86,9 @@ pub fn maxCtxExceeded(max_mtp_ctx: u32, kv_len: usize) bool {
 }
 
 /// Full Leviathan acceptance ratio `min(1, p / q)`; `q` clamped so a sampled draft never divides by zero.
+/// Non-finite or non-positive target probabilities (or non-finite / negative draft probabilities) reject (`0.0`).
 pub fn acceptProb(p_target: f32, q_draft: f32) f32 {
+    if (!std.math.isFinite(p_target) or !std.math.isFinite(q_draft) or p_target <= 0.0 or q_draft < 0.0) return 0.0;
     return @min(1.0, p_target / @max(q_draft, 1e-12));
 }
 
@@ -2320,4 +2322,16 @@ test "splithunt2: spec/commit FilteredRow subnormal temperature inv_t=+inf colla
     var fr = try FilteredRow.init(a, &logits, null, .{ .temperature = 1e-40, .top_k = 1, .top_p = 1.0, .min_p = 0.0 });
     defer fr.deinit(a);
     try std.testing.expectEqual(@as(u32, 2), fr.sample(&logits, null, 0.5));
+}
+
+test "splithunt3: spec/commit acceptProb must reject NaN and non-finite probabilities instead of returning 1.0" {
+    const nan = std.math.nan(f32);
+    const pinf = std.math.inf(f32);
+    const ninf = -std.math.inf(f32);
+    // Zig `@min(1.0, NaN)` returns 1.0 (IEEE minNum), causing 100% unconditional acceptance of corrupted/suppressed drafts!
+    try std.testing.expectEqual(@as(f32, 0.0), acceptProb(nan, 0.5));
+    try std.testing.expectEqual(@as(f32, 0.0), acceptProb(0.5, nan));
+    try std.testing.expectEqual(@as(f32, 0.0), acceptProb(pinf, 0.5));
+    try std.testing.expectEqual(@as(f32, 0.0), acceptProb(ninf, 0.5));
+    try std.testing.expectEqual(@as(f32, 0.0), acceptProb(-0.1, 0.5));
 }

@@ -2339,3 +2339,194 @@ test "splithunt2: non-finite presence/frequency/repeat penalties must not poison
     try testing.expectApproxEqAbs(@as(f32, 5.0), mixed_vals[2], 1e-6);
     try testing.expectApproxEqAbs(@as(f32, 0.0), mixed_vals[3], 1e-6);
 }
+
+test "splithunt3: greedy sampleToken / sampleTokenLazy / sampleRowsLazy / verifyArgmax with NaN logit must pick finite max, not NaN or suppressed id" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const nan = std.math.nan(f32);
+    const ninf = -std.math.inf(f32);
+
+    // Suppressed id 0 (-inf), NaN at id 1, finite winner 10.0 at id 2.
+    const row = [_]f32{ ninf, nan, 10.0, 1.0 };
+    const logits = mlx.mlx_array_new_data(&row, &[_]c_int{ 1, 1, 4 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(logits);
+    const greedy = SamplingParams{ .temperature = 0.0 };
+
+    const sync_res = try sut.sampleToken(logits, greedy, null, s);
+    try testing.expectEqual(@as(u32, 2), sync_res.token_id);
+
+    const lazy_tok = try evalLazyToken(try sampleTokenLazy(logits, greedy, s));
+    try testing.expectEqual(@as(u32, 2), lazy_tok);
+
+    var batch_out: [2]i32 = undefined;
+    var batch_params = [_]SamplingParams{ greedy, greedy };
+    try sut.sampleRows(&batch_out, &.{ logits, logits }, &batch_params, s);
+    try testing.expectEqual(@as(i32, 2), batch_out[0]);
+
+    var va = try sut.verifyArgmax(logits, null, s);
+    defer va.deinit();
+    try mlx.check(mlx.mlx_array_eval(va.lazy()));
+    const va_ids = try va.ids(1);
+    try testing.expectEqual(@as(i32, 2), va_ids[0]);
+}
+
+test "splithunt3: probsAtLastPos / probsAllPositions / applyTopP sanitize +inf and NaN logits even without min_p" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const pinf = std.math.inf(f32);
+    const ninf = -std.math.inf(f32);
+    const nan = std.math.nan(f32);
+
+    // 1. +inf logit with min_p == 0 (plain softmax / greedy / top_p) must yield prob=1.0 at id 2, not all-NaN.
+    const row_inf = [_]f32{ ninf, 1.0, pinf, 0.0 };
+    const l_inf = mlx.mlx_array_new_data(&row_inf, &[_]c_int{ 1, 1, 4 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(l_inf);
+
+    const p_plain = try sut.probsAtLastPos(l_inf, .{ .temperature = 1.0, .top_p = 1.0, .top_k = 0, .min_p = 0.0 }, s);
+    defer _ = mlx.mlx_array_free(p_plain);
+    const pv_plain = try sut.proposalTestRead(testing.allocator, p_plain, 4, s);
+    defer testing.allocator.free(pv_plain);
+    try testing.expect(!std.math.isNan(pv_plain[2]));
+    try testing.expectApproxEqAbs(@as(f32, 1.0), pv_plain[2], 1e-6);
+
+    const p_greedy = try sut.probsAtLastPos(l_inf, .{ .temperature = 0.0 }, s);
+    defer _ = mlx.mlx_array_free(p_greedy);
+    const pv_greedy = try sut.proposalTestRead(testing.allocator, p_greedy, 4, s);
+    defer testing.allocator.free(pv_greedy);
+    try testing.expect(!std.math.isNan(pv_greedy[2]));
+    try testing.expectApproxEqAbs(@as(f32, 1.0), pv_greedy[2], 1e-6);
+
+    // 2. Single NaN logit with min_p == 0 must not poison probsAtLastPos or applyTopP to all-NaN / all -inf.
+    const row_nan = [_]f32{ nan, 1.0, 5.0, 0.0 };
+    const l_nan = mlx.mlx_array_new_data(&row_nan, &[_]c_int{ 1, 1, 4 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(l_nan);
+
+    const p_nan = try sut.probsAtLastPos(l_nan, .{ .temperature = 1.0, .top_p = 0.9, .top_k = 0, .min_p = 0.0 }, s);
+    defer _ = mlx.mlx_array_free(p_nan);
+    const pv_nan = try sut.proposalTestRead(testing.allocator, p_nan, 4, s);
+    defer testing.allocator.free(pv_nan);
+    try testing.expect(!std.math.isNan(pv_nan[2]));
+    try testing.expect(pv_nan[2] > 0.9);
+}
+
+test "splithunt3: applyTopP rankedNucleus with single NaN logit must not collapse nucleus mass to top-1" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const nan = std.math.nan(f32);
+
+    // Two tied finite winners (id 1 and id 2, each 50% mass) plus a single NaN at id 0.
+    // Under top_p = 0.9, BOTH id 1 and id 2 must survive (`above = [0.0, 0.5, ...] < 0.9`).
+    // Because rankedNucleus runs mlx_softmax_axis on unsanitized vals_f32, probs becomes all-NaN,
+    // above becomes [0.0, NaN, NaN, NaN], and id 2 is erroneously masked to -inf!
+    const row_nan = [_]f32{ nan, 10.0, 10.0, -100.0 };
+    const l_nan = mlx.mlx_array_new_data(&row_nan, &[_]c_int{ 1, 4 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(l_nan);
+    var out_nan = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(out_nan);
+    try applyTopP(&out_nan, l_nan, 0.9, 0, s);
+    const v_nan = try sut.proposalTestRead(testing.allocator, out_nan, 4, s);
+    defer testing.allocator.free(v_nan);
+    try testing.expectEqual(@as(f32, 10.0), v_nan[1]);
+    try testing.expectEqual(@as(f32, 10.0), v_nan[2]);
+    try testing.expect(v_nan[0] == -std.math.inf(f32));
+}
+
+test "splithunt3: MLX categorical sampleToken / sampleTokenLazy with NaN or +inf logit picks finite/clamped winner" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const nan = std.math.nan(f32);
+    const pinf = std.math.inf(f32);
+    const ninf = -std.math.inf(f32);
+
+    // Suppressed id 0, NaN at id 1, huge finite logit at id 2.
+    const row_nan = [_]f32{ ninf, nan, 100.0, -100.0 };
+    const l_nan = mlx.mlx_array_new_data(&row_nan, &[_]c_int{ 1, 1, 4 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(l_nan);
+    const res_nan = try sut.sampleToken(l_nan, .{ .temperature = 1.0, .seed = 42 }, null, s);
+    try testing.expectEqual(@as(u32, 2), res_nan.token_id);
+
+    // Suppressed id 0, +inf at id 2.
+    const row_inf = [_]f32{ ninf, 1.0, pinf, 0.0 };
+    const l_inf = mlx.mlx_array_new_data(&row_inf, &[_]c_int{ 1, 1, 4 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(l_inf);
+    const res_inf = try sut.sampleToken(l_inf, .{ .temperature = 1.0, .seed = 42 }, null, s);
+    try testing.expectEqual(@as(u32, 2), res_inf.token_id);
+}
+
+test "splithunt3-siblings: dtype-preserving masks, tryNucleus NaN/+inf, batched sampleRows, and bf16/f16 probsAllPositions" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const nan = std.math.nan(f32);
+    const pinf = std.math.inf(f32);
+    const ninf = -std.math.inf(f32);
+
+    // 1. applySuppressMask / applyGrammarMask / applyRowMasks preserve bf16 and f16 dtypes.
+    const mask = try sut.buildSuppressMask(&.{0}, 0, 4, s);
+    defer _ = mlx.mlx_array_free(mask);
+    const row_base = [_]f32{ 5.0, 4.0, 3.0, 2.0 };
+    const allowed = [_]bool{ true, false, true, true };
+    for ([_]mlx.mlx_dtype{ .bfloat16, .float16 }) |dt| {
+        const raw = mlx.mlx_array_new_data(&row_base, &[_]c_int{ 1, 1, 4 }, 3, .float32);
+        defer _ = mlx.mlx_array_free(raw);
+        var l_dt = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(l_dt);
+        try mlx.check(mlx.mlx_astype(&l_dt, raw, dt, s));
+
+        var sup = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sup);
+        try applySuppressMask(&sup, l_dt, mask, s);
+        try testing.expectEqual(dt, mlx.mlx_array_dtype(sup));
+
+        var gram = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(gram);
+        try applyGrammarMask(testing.allocator, &gram, l_dt, &allowed, s);
+        try testing.expectEqual(dt, mlx.mlx_array_dtype(gram));
+
+        var rowm = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(rowm);
+        try sut.applyRowMasks(&rowm, l_dt, &allowed, 1, 4, s);
+        try testing.expectEqual(dt, mlx.mlx_array_dtype(rowm));
+    }
+
+    // 2. tryNucleus shortlist path (v = 512 > nucleus_width) with NaN and +inf logits.
+    var big: [512]f32 = @splat(-100.0);
+    big[0] = nan;
+    big[7] = 10.0;
+    big[300] = 10.0;
+    const l_big = mlx.mlx_array_new_data(&big, &[_]c_int{ 1, 512 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(l_big);
+    var out_big = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(out_big);
+    try testing.expect(try sut.applyTopPRoute(&out_big, l_big, 0.9, 0, true, s));
+    const v_big = try sut.proposalTestRead(testing.allocator, out_big, 512, s);
+    defer testing.allocator.free(v_big);
+    try testing.expectEqual(@as(f32, 10.0), v_big[7]);
+    try testing.expectEqual(@as(f32, 10.0), v_big[300]);
+    try testing.expect(v_big[0] == ninf);
+
+    // 3. Multi-row unseeded MLX sampleRows (stacked [2, V] Gumbel path) with NaN / +inf.
+    const row_nan = [_]f32{ ninf, nan, 100.0, -100.0 };
+    const row_inf = [_]f32{ ninf, 1.0, pinf, 0.0 };
+    const l_nan = mlx.mlx_array_new_data(&row_nan, &[_]c_int{ 1, 1, 4 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(l_nan);
+    const l_inf = mlx.mlx_array_new_data(&row_inf, &[_]c_int{ 1, 1, 4 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(l_inf);
+    var batch_out: [2]i32 = undefined;
+    var batch_params = [_]SamplingParams{ .{ .temperature = 1.0 }, .{ .temperature = 1.0 } };
+    try sut.sampleRows(&batch_out, &.{ l_nan, l_inf }, &batch_params, s);
+    try testing.expectEqual(@as(i32, 2), batch_out[0]);
+    try testing.expectEqual(@as(i32, 2), batch_out[1]);
+
+    // 4. probsAllPositions on f16/bf16 with +inf clamps to dtypeMaxFinite (no NaN overflow).
+    for ([_]mlx.mlx_dtype{ .bfloat16, .float16 }) |dt| {
+        var l_dt = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(l_dt);
+        try mlx.check(mlx.mlx_astype(&l_dt, l_inf, dt, s));
+        const p_dt = try sut.probsAllPositions(l_dt, .{ .temperature = 1.0, .top_p = 1.0, .top_k = 0, .min_p = 0.0 }, s);
+        defer _ = mlx.mlx_array_free(p_dt);
+        const pv = try sut.proposalTestRead(testing.allocator, p_dt, 4, s);
+        defer testing.allocator.free(pv);
+        try testing.expect(!std.math.isNan(pv[2]));
+        try testing.expectApproxEqAbs(@as(f32, 1.0), pv[2], 1e-3);
+    }
+}
