@@ -115,13 +115,13 @@ pub const GEMM_NAX_I8_SOURCE: [:0]const u8 =
     \\  if (active) {
     \\    const uint col = output_base + uint(origin.x);
     \\    const size_t off = (size_t)(row0 + uint(origin.y)) * (size_t)ODIM + col;
-    \\    if (uint(origin.y) < sg_nlive && col < uint(ODIM)) {
+    \\    if (uint(origin.y) < sg_nlive && col < uint(ODIM) && uint(ODIM) - col >= 4u) {
     \\      *(device half4 *)(y + off) = half4(acc0 * sw_f32);
-    \\      if (col + 16u < uint(ODIM)) *(device half4 *)(y + off + 16u) = half4(acc2 * sw_f32);
+    \\      if (col + 16u < uint(ODIM) && uint(ODIM) - (col + 16u) >= 4u) *(device half4 *)(y + off + 16u) = half4(acc2 * sw_f32);
     \\    }
-    \\    if (uint(origin.y) + 8u < sg_nlive && col < uint(ODIM)) {
+    \\    if (uint(origin.y) + 8u < sg_nlive && col < uint(ODIM) && uint(ODIM) - col >= 4u) {
     \\      *(device half4 *)(y + off + (size_t)ODIM * 8u) = half4(acc1 * sw_f32);
-    \\      if (col + 16u < uint(ODIM)) *(device half4 *)(y + off + (size_t)ODIM * 8u + 16u) = half4(acc3 * sw_f32);
+    \\      if (col + 16u < uint(ODIM) && uint(ODIM) - (col + 16u) >= 4u) *(device half4 *)(y + off + (size_t)ODIM * 8u + 16u) = half4(acc3 * sw_f32);
     \\    }
     \\  }
     \\  if (run_end < end) threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -357,10 +357,10 @@ pub const TOKEN_PAIR_PREPARE_MULTI_I8_SOURCE: [:0]const u8 =
     \\      const uint max_ab = simd_max(max(max(a.x, a.y), max(a.z, a.w)));
     \\      x_pre = (max_ab > 0u) && (max_ab < 0x0E00u);
     \\      if (x_pre) {
-    \\        x4.x = (a.x == 0u) ? 0.0f : ((a.x < 0x0080u) ? (((uu.x & 0x8000u) ? -1.0f : 1.0f) * float(a.x) * 0x1.0p-69f) : as_type<float>(((uu.x & 0x8000u) << 16u) | ((a.x + 0x2000u) << 16u)));
-    \\        x4.y = (a.y == 0u) ? 0.0f : ((a.y < 0x0080u) ? (((uu.y & 0x8000u) ? -1.0f : 1.0f) * float(a.y) * 0x1.0p-69f) : as_type<float>(((uu.y & 0x8000u) << 16u) | ((a.y + 0x2000u) << 16u)));
-    \\        x4.z = (a.z == 0u) ? 0.0f : ((a.z < 0x0080u) ? (((uu.z & 0x8000u) ? -1.0f : 1.0f) * float(a.z) * 0x1.0p-69f) : as_type<float>(((uu.z & 0x8000u) << 16u) | ((a.z + 0x2000u) << 16u)));
-    \\        x4.w = (a.w == 0u) ? 0.0f : ((a.w < 0x0080u) ? (((uu.w & 0x8000u) ? -1.0f : 1.0f) * float(a.w) * 0x1.0p-69f) : as_type<float>(((uu.w & 0x8000u) << 16u) | ((a.w + 0x2000u) << 16u)));
+    \\        x4.x = (a.x == 0u) ? 0.0f : ((a.x < 0x0080u) ? (((uu.x & 0x8000u) ? -1.0f : 1.0f) * float(a.x) * 0x1.0p-69f) : as_type<float>((uu.x + 0x2000u) << 16u));
+    \\        x4.y = (a.y == 0u) ? 0.0f : ((a.y < 0x0080u) ? (((uu.y & 0x8000u) ? -1.0f : 1.0f) * float(a.y) * 0x1.0p-69f) : as_type<float>((uu.y + 0x2000u) << 16u));
+    \\        x4.z = (a.z == 0u) ? 0.0f : ((a.z < 0x0080u) ? (((uu.z & 0x8000u) ? -1.0f : 1.0f) * float(a.z) * 0x1.0p-69f) : as_type<float>((uu.z + 0x2000u) << 16u));
+    \\        x4.w = (a.w == 0u) ? 0.0f : ((a.w < 0x0080u) ? (((uu.w & 0x8000u) ? -1.0f : 1.0f) * float(a.w) * 0x1.0p-69f) : as_type<float>((uu.w + 0x2000u) << 16u));
     \\      } else {
     \\        x4 = as_type<float4>(uu << 16u);
     \\      }
@@ -454,10 +454,10 @@ pub const PREPARE_I8_SOURCE: [:0]const u8 =
     \\      const uint max_ab = simd_max(max(max(a.x, a.y), max(a.z, a.w)));
     \\      x_pre = (max_ab > 0u) && (max_ab < 0x0E00u);
     \\      if (x_pre) {
-    \\        x4.x = (a.x == 0u) ? 0.0f : ((a.x < 0x0080u) ? (((uu.x & 0x8000u) ? -1.0f : 1.0f) * float(a.x) * 0x1.0p-69f) : as_type<float>(((uu.x & 0x8000u) << 16u) | ((a.x + 0x2000u) << 16u)));
-    \\        x4.y = (a.y == 0u) ? 0.0f : ((a.y < 0x0080u) ? (((uu.y & 0x8000u) ? -1.0f : 1.0f) * float(a.y) * 0x1.0p-69f) : as_type<float>(((uu.y & 0x8000u) << 16u) | ((a.y + 0x2000u) << 16u)));
-    \\        x4.z = (a.z == 0u) ? 0.0f : ((a.z < 0x0080u) ? (((uu.z & 0x8000u) ? -1.0f : 1.0f) * float(a.z) * 0x1.0p-69f) : as_type<float>(((uu.z & 0x8000u) << 16u) | ((a.z + 0x2000u) << 16u)));
-    \\        x4.w = (a.w == 0u) ? 0.0f : ((a.w < 0x0080u) ? (((uu.w & 0x8000u) ? -1.0f : 1.0f) * float(a.w) * 0x1.0p-69f) : as_type<float>(((uu.w & 0x8000u) << 16u) | ((a.w + 0x2000u) << 16u)));
+    \\        x4.x = (a.x == 0u) ? 0.0f : ((a.x < 0x0080u) ? (((uu.x & 0x8000u) ? -1.0f : 1.0f) * float(a.x) * 0x1.0p-69f) : as_type<float>((uu.x + 0x2000u) << 16u));
+    \\        x4.y = (a.y == 0u) ? 0.0f : ((a.y < 0x0080u) ? (((uu.y & 0x8000u) ? -1.0f : 1.0f) * float(a.y) * 0x1.0p-69f) : as_type<float>((uu.y + 0x2000u) << 16u));
+    \\        x4.z = (a.z == 0u) ? 0.0f : ((a.z < 0x0080u) ? (((uu.z & 0x8000u) ? -1.0f : 1.0f) * float(a.z) * 0x1.0p-69f) : as_type<float>((uu.z + 0x2000u) << 16u));
+    \\        x4.w = (a.w == 0u) ? 0.0f : ((a.w < 0x0080u) ? (((uu.w & 0x8000u) ? -1.0f : 1.0f) * float(a.w) * 0x1.0p-69f) : as_type<float>((uu.w + 0x2000u) << 16u));
     \\      } else {
     \\        x4 = as_type<float4>(uu << 16u);
     \\      }
@@ -927,8 +927,24 @@ pub const GEMM_NAX_I8_HEADER: [:0]const u8 = src_f16.GEMM_NAX_INCLUDES ++
     \\  for (uint ct = 0u; ct < 2u; ct++) {
     \\    const uint col0 = obase + ct * 16u + uint(origin.x);
     \\    if (col0 >= odim) continue;
-    \\    if (l0) *(device y4 *)(y + o0 + col0) = y4(acc[ct * 2u + 0u] * sw);
-    \\    if (l1) *(device y4 *)(y + o1 + col0) = y4(acc[ct * 2u + 1u] * sw);
+    \\    const uint tail = odim - col0;
+    \\    if (tail >= 4u) {
+    \\      if (l0) *(device y4 *)(y + o0 + col0) = y4(acc[ct * 2u + 0u] * sw);
+    \\      if (l1) *(device y4 *)(y + o1 + col0) = y4(acc[ct * 2u + 1u] * sw);
+    \\    } else {
+    \\      if (l0) {
+    \\        const float4 v0 = acc[ct * 2u + 0u] * sw;
+    \\        y[o0 + col0] = Y(v0.x);
+    \\        if (tail > 1u) y[o0 + col0 + 1u] = Y(v0.y);
+    \\        if (tail > 2u) y[o0 + col0 + 2u] = Y(v0.z);
+    \\      }
+    \\      if (l1) {
+    \\        const float4 v1 = acc[ct * 2u + 1u] * sw;
+    \\        y[o1 + col0] = Y(v1.x);
+    \\        if (tail > 1u) y[o1 + col0 + 1u] = Y(v1.y);
+    \\        if (tail > 2u) y[o1 + col0 + 2u] = Y(v1.z);
+    \\      }
+    \\    }
     \\  }
     \\}
 ;
@@ -1027,7 +1043,7 @@ fn denseI8FastBody(comptime t: DenseI8Tile, comptime epilogue: []const u8) [:0]c
         \\float4 acc[4u * NP] = {};
         \\if (active) {
         \\  const device int8_t *x_base = x + (size_t)row0 * (size_t)IDIM + (size_t)uint(origin.x);
-        \\  const device float *xs_base = xs + (size_t)row0 * KB;
+        \\  const size_t xsb = (size_t)row0 * KB;
         \\  for (uint kb = 0u; kb < KB; kb++) {
         \\    auto left = op_mul.get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
         \\    auto right = op_mul.get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
@@ -1058,7 +1074,7 @@ fn denseI8FastBody(comptime t: DenseI8Tile, comptime epilogue: []const u8) [:0]c
         \\    #pragma clang loop unroll(full)
         \\    for (uint j = 0u; j < 2u * NP; j++) {
         \\      // Both column fragments share a scale. IDIM is a multiple of 128.
-        \\      const float s = xs_base[(x_off[j] >> 7u) + kb];
+        \\      const float s = xs[xsb + (x_off[j] >> 7u) + kb];
         \\      const uint a = (j >> 1u) * 4u + (j & 1u);
         \\      const uint i = a * 4u;
         \\      const float4 lo = float4(cT[i], cT[i + 1], cT[i + 2], cT[i + 3]);

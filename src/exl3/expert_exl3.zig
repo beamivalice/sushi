@@ -666,6 +666,25 @@ pub fn maxAbsWeight(policy: Decode, rate: Rate) ?f32 {
     return safe_mx;
 }
 
+/// Convert a codebook's maximum weight magnitude `mx` into the finite binary16 quantization multiplier
+/// `inv_sw_h = half(min(127.0 / mx, 65504.0))` and unbiased FP32 reciprocal `sw_f32`.
+/// Bit-identical to `half(127.0 / mx)` for every real codebook (`mx >= 127.0 / 65504.0`), while preventing
+/// degenerate/all-zero codebooks (`mx == 0` or `1e-6` floor) from overflowing `half` to `+Inf` (`0x7C00`)
+/// (cf. `proof/nax-i8_report.md` hazard #3, `proof/nax-i8/FoldedFmaInt8.lean`).
+pub fn int8WeightScaleFromMaxAbs(mx: f32) Int8WeightScale {
+    const max_inv_h: f64 = std.math.floatMax(f16); // 65504.0 (0x7BFF)
+    const inv_f64: f64 = if (std.math.isFinite(mx) and mx > 0.0)
+        @min(@as(f64, 127.0) / @as(f64, mx), max_inv_h)
+    else
+        max_inv_h;
+    const inv_h: f16 = @floatCast(inv_f64);
+    const inv_f32: f32 = @floatCast(inv_h);
+    return .{
+        .inv_sw_h_bits = @bitCast(inv_h),
+        .sw_f32 = 1.0 / inv_f32,
+    };
+}
+
 /// Quantization multiplier (`half(127.0 / M_max)`) and unbiased dequantization scale (`1.0 / f32(half(127.0 / M_max))`)
 /// for direct `trellis -> int8` conversion with zero clipping and zero dynamic reduction.
 pub fn int8WeightScale(policy: Decode, rate: Rate) ?Int8WeightScale {
@@ -680,12 +699,7 @@ pub fn int8WeightScale(policy: Decode, rate: Rate) ?Int8WeightScale {
         }
         break :blk maxAbsWeight(policy, rate) orelse return null;
     };
-    const inv_h: f16 = @floatCast(@as(f64, 127.0) / @as(f64, mx));
-    const inv_f32: f32 = @floatCast(inv_h);
-    return .{
-        .inv_sw_h_bits = @bitCast(inv_h),
-        .sw_f32 = 1.0 / inv_f32,
-    };
+    return int8WeightScaleFromMaxAbs(mx);
 }
 
 /// Host truth for a Metal PAIR1 pair decode run over all 65536 codewords at `rate`: `got[cw]` holds weight 2j's
@@ -1851,4 +1865,51 @@ test "exl3 Rate.in rejects odd and out-of-range rates and O(1) PAIR1 int8WeightS
         }
     }
     try t.expectEqual(@as(?Int8WeightScale, null), int8WeightScale(.{ .codebook = .pair1, .window = .w18 }, .{ .n = 42 }));
+}
+
+test "exl3 nax-i8 proof guards: degenerate all-zero inv_sw_h finite cap, 4-col tail guard, and BF16 SWAR" {
+    const t = std.testing;
+    const src_i8 = @import("kernels_source_i8.zig");
+    const max_f16_bits: u16 = @bitCast(std.math.floatMax(f16)); // 0x7BFF (65504.0)
+    const inf_f16_bits: u16 = @bitCast(std.math.inf(f16)); // 0x7C00
+
+    // Hazard #3 (`proof/nax-i8_report.md`, `proof/nax-i8/FoldedFmaInt8.lean`):
+    // Degenerate/all-zero codebooks (mx = 0, 1e-6 floor, or below 127/65520) must clamp inv_sw_h
+    // to finite max f16 (0x7BFF) and never overflow to +Inf (0x7C00).
+    for ([_]f32{ 0.0, -0.0, 1e-6, 127.0 / 65520.0, -1.0, std.math.nan(f32) }) |bad_mx| {
+        const sc = int8WeightScaleFromMaxAbs(bad_mx);
+        try t.expectEqual(max_f16_bits, sc.inv_sw_h_bits);
+        try t.expect(sc.inv_sw_h_bits != inf_f16_bits);
+        try t.expect(std.math.isFinite(sc.sw_f32) and sc.sw_f32 > 0.0);
+    }
+    // Bit-identical to unguarded binary64->f16 conversion for every certified PAIR1 ceiling.
+    for ([_]struct { mx: f32, inv: u16 }{
+        .{ .mx = 2.734375, .inv = 0x51CE },
+        .{ .mx = 2.728515625, .inv = 0x51D1 },
+        .{ .mx = 3.53515625, .inv = 0x507E },
+        .{ .mx = 3.5078125, .inv = 0x5087 },
+        .{ .mx = 3.775390625, .inv = 0x5034 },
+        .{ .mx = 3.71875, .inv = 0x5045 },
+    }) |c| {
+        const sc = int8WeightScaleFromMaxAbs(c.mx);
+        try t.expectEqual(c.inv, sc.inv_sw_h_bits);
+    }
+
+    // Hazard #4 (`proof/nax-i8/NaxTileLayout.lean`: `guarded_vector`, `partial_column_hazards`):
+    // Vector store helpers guard full 4-column width (never writing cols 65..67 at N=65).
+    try t.expect(std.mem.indexOf(u8, src_i8.GEMM_NAX_I8_HEADER, "const uint tail = odim - col0;\n    if (tail >= 4u)") != null);
+    try t.expect(std.mem.indexOf(u8, src_i8.GEMM_NAX_I8_SOURCE, "uint(ODIM) - col >= 4u") != null);
+
+    // Wave-1 deferred BF16 2^64 SWAR (`proof/pair1/Pair1SWAR.lean`: `bf16_prescale_swar_exact`):
+    // Both vec4 prepare kernels use `(uu + 0x2000u) << 16u` and match legacy bit-for-bit on endpoints.
+    try t.expect(std.mem.indexOf(u8, src_i8.TOKEN_PAIR_PREPARE_MULTI_I8_SOURCE, "((uu.x + 0x2000u) << 16u)") != null);
+    try t.expect(std.mem.indexOf(u8, src_i8.PREPARE_I8_SOURCE, "((uu.x + 0x2000u) << 16u)") != null);
+    try t.expect(std.mem.indexOf(u8, src_i8.TOKEN_PAIR_PREPARE_MULTI_I8_SOURCE, "((a.x + 0x2000u) << 16u)") == null);
+    try t.expect(std.mem.indexOf(u8, src_i8.PREPARE_I8_SOURCE, "((a.x + 0x2000u) << 16u)") == null);
+    for ([_]u32{ 0x0080, 0x0081, 0x0DFF, 0x8080, 0x8081, 0x8DFF }) |u| {
+        const a = u & 0x7FFF;
+        const legacy = ((u & 0x8000) << 16) | ((a + 0x2000) << 16);
+        const swar = (u + 0x2000) << 16;
+        try t.expectEqual(legacy, swar);
+    }
 }
