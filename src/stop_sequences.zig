@@ -59,15 +59,15 @@ fn matchesStopAt(text: []const u8, start: usize, stop: []const u8) bool {
     return true;
 }
 
-/// Earliest byte index where `stop` matches in `text` ignoring structural tag leads; aligned before any
-/// immediately preceding lead so a cut never leaves an orphan lead at the end of `text[0..idx]`.
+/// Earliest byte index where `stop` matches in `text` ignoring structural tag leads; aligned before at most
+/// one immediately preceding lead (`reply_tags.leadLenBefore`) so a cut never leaves an orphan lead at the
+/// end of `text[0..idx]` while consecutive marker runs do not force unbounded holdback.
 fn findStopWithLeads(text: []const u8, stop: []const u8) ?usize {
     var i: usize = 0;
     while (i < text.len) {
-        const cut_at = i;
         i = skipLeads(text, i);
         if (i >= text.len) return null;
-        if (matchesStopAt(text, i, stop)) return cut_at;
+        if (matchesStopAt(text, i, stop)) return i - reply_tags.leadLenBefore(text, i);
         i += 1;
     }
     return null;
@@ -94,12 +94,15 @@ fn pendingStartWithLeads(text: []const u8, stops: []const []const u8) usize {
     if (!has_nonempty) return text.len;
     var i: usize = 0;
     while (i < text.len) {
-        const cut_at = i;
         i = skipLeads(text, i);
-        // Trailing lead bytes with no text after them could precede any stop: hold them so a match cuts before them.
-        if (i >= text.len) return cut_at;
+        // At most one immediately preceding structural lead can attach to a following stop match
+        // (matching `findStopWithLeads`); flush any earlier leading markers so `held` stays
+        // bounded instead of growing 3n bytes on marker runs (`proof/sampler-stop/StopHoldback.lean:lead_unbounded`).
+        if (i >= text.len) return i - reply_tags.leadLenBefore(text, i);
         for (stops) |stop| {
-            if (stop.len > 0 and isPrefixOfStopWithLeads(text, i, stop)) return cut_at;
+            if (stop.len > 0 and isPrefixOfStopWithLeads(text, i, stop)) {
+                return i - reply_tags.leadLenBefore(text, i);
+            }
         }
         i += 1;
     }
@@ -880,5 +883,91 @@ test "hunt repro: stop_sequences.Gate leaks trailing incomplete UTF-8 carry byte
         const tail2 = try gate.finish(a);
         defer a.free(tail2);
         try std.testing.expectEqualStrings("", tail2);
+    }
+}
+
+test "proof-anchored StopHoldback: leading structural markers flush boundedly while preserving parity and carry bounds" {
+    // Anchored to `proof/sampler-stop/StopHoldback.lean`: `lead_unbounded`, `gate_whole`, `gate_bytewise`,
+    // `gate_safe`, and `carry_bound`.
+    const a = std.testing.allocator;
+    const lead = reply_tags.Reading.call_token.lead();
+    const n_leads: usize = 32;
+
+    // 1. Streaming 32 consecutive structural markers (both per-marker and bytewise) with stop "X"
+    //    must keep `held <= 3` bytes and `carry_len <= 3` bytes after every push (never 3n).
+    const stops_x = [_][]const u8{"X"};
+    for ([_]bool{ false, true }) |bytewise| {
+        var gate = Gate{ .stops = &stops_x };
+        defer gate.deinit(a);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(a);
+        var total_raw: std.ArrayList(u8) = .empty;
+        defer total_raw.deinit(a);
+
+        for (0..n_leads) |_| {
+            try total_raw.appendSlice(a, lead);
+            if (bytewise) {
+                for (lead) |b| {
+                    const p = try gate.push(a, &.{b});
+                    defer a.free(p);
+                    try out.appendSlice(a, p);
+                    try std.testing.expect(gate.held.items.len <= lead.len);
+                    try std.testing.expect(gate.carry_len <= 3);
+                }
+            } else {
+                const p = try gate.push(a, lead);
+                defer a.free(p);
+                try out.appendSlice(a, p);
+                try std.testing.expect(gate.held.items.len <= lead.len);
+                try std.testing.expect(gate.carry_len <= 3);
+            }
+        }
+        // Leading (n_leads - 1) markers were already flushed; only 1 lead remains held.
+        try std.testing.expectEqual((n_leads - 1) * lead.len, out.items.len);
+        try std.testing.expectEqual(lead.len, gate.held.items.len);
+
+        // Terminating with "X" cuts before the single immediately preceding lead, matching `earliest`.
+        try total_raw.appendSlice(a, "Xtail");
+        const p_stop = try gate.push(a, "Xtail");
+        defer a.free(p_stop);
+        try out.appendSlice(a, p_stop);
+        try std.testing.expectEqualStrings("X", gate.matched.?);
+        try std.testing.expect(!gate.hasHeld());
+        var want_stop: ?[]const u8 = null;
+        const want = nonStreamDelivered(total_raw.items, &stops_x, &want_stop);
+        try std.testing.expectEqualStrings(want, out.items);
+        try std.testing.expectEqualStrings("X", want_stop.?);
+        const visible = (try reply_tags.withoutLead(a, out.items)) orelse try a.dupe(u8, out.items);
+        defer a.free(visible);
+        try std.testing.expect(std.mem.indexOf(u8, visible, "X") == null);
+    }
+
+    // 2. Parity (`gate_whole` / `gate_bytewise`) on multi-lead runs before hits, non-hits, EOF, and overlap stops.
+    const c_hit = try std.mem.concat(a, u8, &.{ lead, lead, lead, "Xtail" });
+    defer a.free(c_hit);
+    const c_miss = try std.mem.concat(a, u8, &.{ lead, lead, lead, "Ytail" });
+    defer a.free(c_miss);
+    const c_eof = try std.mem.concat(a, u8, &.{ lead, lead, lead });
+    defer a.free(c_eof);
+    const c_ov1 = try std.mem.concat(a, u8, &.{ "hi", lead, lead, lead, "ABCD!" });
+    defer a.free(c_ov1);
+    const c_ov2 = try std.mem.concat(a, u8, &.{ "hi", lead, lead, lead, "ABC" });
+    defer a.free(c_ov2);
+    const c_mid = try std.mem.concat(a, u8, &.{ "A", lead, "B" });
+    defer a.free(c_mid);
+    const cases = [_]struct { text: []const u8, stops: []const []const u8 }{
+        .{ .text = c_hit, .stops = &.{"X"} },
+        .{ .text = c_miss, .stops = &.{"X"} },
+        .{ .text = c_eof, .stops = &.{"X"} },
+        .{ .text = c_ov1, .stops = &.{ "ABCD", "BC" } },
+        .{ .text = c_ov2, .stops = &.{ "ABCD", "BC" } },
+        .{ .text = c_mid, .stops = &.{ "ABCD", "B" } },
+    };
+    for (cases) |c| {
+        // Every 2-way split + bytewise (`gate_whole` / `gate_bytewise`) in <1 ms.
+        for (0..c.text.len + 1) |i| try expectParity(&.{ c.text[0..i], c.text[i..] }, c.stops);
+        var byte_frags: [64][]const u8 = undefined;
+        for (c.text, 0..) |_, idx| byte_frags[idx] = c.text[idx .. idx + 1];
+        try expectParity(byte_frags[0..c.text.len], c.stops);
     }
 }
