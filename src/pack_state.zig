@@ -517,4 +517,23 @@ test "pack state: truncated, corrupt, or missing ngram_table.bin and swapped wei
     try fx.tmp.dir.rename("model.safetensors.tmp", fx.tmp.dir, "model.safetensors", testing.io);
     try testing.expectEqual(Kind.changed, fx.state().kind);
     try testing.expect(!fx.state().loadable());
+
+    // `.pull-incomplete` still forces `.pulling` even with a valid swapped `ngram_table.bin`.
+    try fx.write("model.safetensors", "12345");
+    try fx.writeRecord(&.{ "config.json", "model.safetensors", "ngram_table.bin" }, true);
+    try fx.write("ngram_table.bin.tmp", q4);
+    try fx.tmp.dir.rename("ngram_table.bin.tmp", fx.tmp.dir, "ngram_table.bin", testing.io);
+    try testing.expectEqual(Kind.sealed, fx.state().kind);
+    try fx.write(pull_marker, "beamster/X");
+    try testing.expectEqual(Kind.pulling, fx.state().kind);
+    try testing.expect(!fx.state().loadable());
+    try fx.tmp.dir.deleteFile(testing.io, pull_marker);
+
+    // Nested `sub/ngram_table.bin` does NOT bypass seals.
+    try fx.write("sub/ngram_table.bin", q4);
+    try fx.writeRecord(&.{ "config.json", "model.safetensors", "sub/ngram_table.bin" }, true);
+    try fx.write("sub/ngram_table.bin.tmp", bf16_ok);
+    try fx.tmp.dir.rename("sub/ngram_table.bin.tmp", fx.tmp.dir, "sub/ngram_table.bin", testing.io);
+    try testing.expectEqual(Kind.changed, fx.state().kind);
+    try testing.expect(!fx.state().loadable());
 }
