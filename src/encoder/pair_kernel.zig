@@ -2248,7 +2248,7 @@ pub fn warpBeamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\        const uint F0 = 1u << kc0;
         \\        const uint smask0 = (1u << (16u - kn0)) - 1u;
         \\        const float2 raw_t0 = in_t[0];
-        \\        const float2 neg_t0 = -select(raw_t0, float2(0.0f), isnan(raw_t0) || isinf(raw_t0));
+        \\        const float2 neg_t0 = -select(clamp(raw_t0, float2(-120.0f), float2(120.0f)), float2(0.0f), isnan(raw_t0) || isinf(raw_t0));
         \\        float best_e = INF_F;
         \\        uint best_cw = pin << kc0;
         \\        const uint base0 = pin << kc0;
@@ -2329,7 +2329,7 @@ pub fn warpBeamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\        const uint smask_f = (1u << (16u - kn_f)) - 1u;
         \\        const uint hi_fixed = (FIXED_FIRST > 0u) ? (pin >> (SB_PIN - FIXED_FIRST)) : 0u;
         \\        const float2 raw_tf = in_t[FREE_END];
-        \\        const float2 t_f = select(raw_tf, float2(0.0f), isnan(raw_tf) || isinf(raw_tf));
+        \\        const float2 t_f = select(clamp(raw_tf, float2(-120.0f), float2(120.0f)), float2(0.0f), isnan(raw_tf) || isinf(raw_tf));
         \\        if (cur_c < INF_F) {{
         \\            for (uint a = 0u; a < N_FREE; a++) {{
         \\                const uint f0 = (a << FIXED_FIRST) | hi_fixed;
@@ -2347,7 +2347,7 @@ pub fn warpBeamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\                    cw = (st_t << kc) | f_fix;
         \\                    v = PAIR_DEC_F(cw * PAIR_MULT);
         \\                    const float2 raw_tfi = in_t[pi];
-        \\                    const float2 tf = select(raw_tfi, float2(0.0f), isnan(raw_tfi) || isinf(raw_tfi));
+        \\                    const float2 tf = select(clamp(raw_tfi, float2(-120.0f), float2(120.0f)), float2(0.0f), isnan(raw_tfi) || isinf(raw_tfi));
         \\                    const float2 df = v - tf;
         \\                    tot = fma(df.y, df.y, fma(df.x, df.x, tot));
         \\                    st_t = cw & ((1u << (16u - kn)) - 1u);

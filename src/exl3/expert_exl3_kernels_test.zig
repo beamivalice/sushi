@@ -8152,3 +8152,62 @@ test "exl3 PAIR1 prepared GEMV keeps adjacent half sums and paired float FMAs" {
         try std.testing.expect(std.mem.indexOf(u8, source, "const float2 sum = fma(x, w, float2(") != null);
     }
 }
+
+test "splithunt: kernels_source_f16 nax_i8_store16 must guard 4-col vector tail at ODIM=65 (sibling of #1111)" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    // Run nax_i8_store16 from src/exl3/kernels_source_f16.zig (used by GEMM_NAX_I8_DENSE_SOURCE via nax_i8_store32)
+    // with obase=64, odim=65 into an output buffer padded with canary values at cols 65..67.
+    const body =
+        \\const uint lane = uint(thread_index_in_simdgroup);
+        \\const short2 origin = nax_origin(lane);
+        \\float acc[16];
+        \\for (uint i = 0u; i < 16u; i++) acc[i] = 1.0f;
+        \\// Pre-fill row 0..15 with sentinel 7.0f in cols 64..67 (16 * 68 buffer, odim passed as 65).
+        \\if (lane == 0u) {
+        \\  for (uint r = 0u; r < 16u; r++) {
+        \\    for (uint c = 0u; c < 68u; c++) y[r * 68u + c] = half(7.0f);
+        \\  }
+        \\}
+        \\simdgroup_barrier(mem_flags::mem_device);
+        \\// Call nax_i8_store16 on row 0 with odim=65, obase=64: must write col 64 ONLY and NEVER clobber cols 65..67!
+        \\nax_i8_store16(acc, y, 0u, 65u, 64u, origin, 1u, 1.0f);
+    ;
+    const header = comptime kernel_src.codebookHelpers(.pair1, .w16) ++ src_f16.GEMM_NAX_FRAGS;
+    const ins = [_][*:0]const u8{"dummy"};
+    const outs = [_][*:0]const u8{"y"};
+    const in_vec = mlx.mlx_vector_string_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&outs, outs.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const k = mlx.mlx_fast_metal_kernel_new("splithunt_nax_i8_store16_f16_tail", in_vec, out_vec, body, header, true, false);
+    defer _ = mlx.mlx_fast_metal_kernel_free(k);
+
+    var dummy = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(dummy);
+    try mlx.check(mlx.mlx_zeros(&dummy, &.{1}, 1, .float32, s));
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ 16, 68 }, 2, .float16));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 32, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, 1));
+    const iv = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{dummy}, 1);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, k, iv, cfg, s));
+    var out = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
+    var out_f32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(out_f32);
+    try mlx.check(mlx.mlx_astype(&out_f32, out, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(out_f32));
+    const data = mlx.mlx_array_data_float32(out_f32) orelse return error.Unreadable;
+    // Col 64 must be written (1.0), and cols 65..67 (OOB beyond odim=65) must retain sentinel 7.0!
+    try t.expectEqual(@as(f32, 1.0), data[64]);
+    try t.expectEqual(@as(f32, 7.0), data[65]);
+    try t.expectEqual(@as(f32, 7.0), data[66]);
+    try t.expectEqual(@as(f32, 7.0), data[67]);
+}

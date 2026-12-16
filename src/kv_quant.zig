@@ -914,3 +914,16 @@ test "appendAffineInPlace: constant 2^110, opposite +-2^127, and NaN groups stay
         try testing.expectEqual(big_const, out[i]);
     }
 }
+
+test "splithunt: KVCache.preallocateGlobalLayer rejects unsupported group_size that truncates packedWords to 0" {
+    try mlx.requireGpu();
+    const kv_cache = @import("kv_cache.zig");
+    var cache = try kv_cache.KVCache.initWithConfig(testing.allocator, 1, .{
+        .scheme = .affine,
+        .bits = 4,
+        .group_size = 4, // unsupported group_size: k_dim=4 % 4 == 0, bits==4 skips %32 check -> packedWords(4, 4) == 0!
+    });
+    defer cache.deinit();
+    cache.bound(16);
+    try testing.expectError(error.TensorShape, cache.preallocateGlobalLayer(0, 1, 2, 4, 4, .bfloat16, mlx.gpuStream()));
+}

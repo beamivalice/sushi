@@ -188,16 +188,18 @@ fn moeRouterSource(comptime mode: RouterMode) [:0]const u8 {
             \\    for (uint r = 0; r < uint(NK); ++r) {{
             \\      float best = -INFINITY;
             \\      uint bidx = 0xFFFFFFFFu;
-            \\      if ((avail & 1u) != 0u && (bidx == 0xFFFFFFFFu || v0 > best)) {{ best = v0; bidx = e0 + 0u; }}
-            \\      if ((avail & 2u) != 0u && (bidx == 0xFFFFFFFFu || v1 > best)) {{ best = v1; bidx = e0 + 1u; }}
-            \\      if ((avail & 4u) != 0u && (bidx == 0xFFFFFFFFu || v2 > best)) {{ best = v2; bidx = e0 + 2u; }}
-            \\      if ((avail & 8u) != 0u && (bidx == 0xFFFFFFFFu || v3 > best)) {{ best = v3; bidx = e0 + 3u; }}
-            \\      if ((avail & 16u) != 0u && (bidx == 0xFFFFFFFFu || v4 > best)) {{ best = v4; bidx = e1 + 0u; }}
-            \\      if ((avail & 32u) != 0u && (bidx == 0xFFFFFFFFu || v5 > best)) {{ best = v5; bidx = e1 + 1u; }}
-            \\      if ((avail & 64u) != 0u && (bidx == 0xFFFFFFFFu || v6 > best)) {{ best = v6; bidx = e1 + 2u; }}
-            \\      if ((avail & 128u) != 0u && (bidx == 0xFFFFFFFFu || v7 > best)) {{ best = v7; bidx = e1 + 3u; }}
-            \\      const float gmax = simd_max(best);
-            \\      const uint cand = (bidx != 0xFFFFFFFFu && best == gmax) ? bidx : 0xFFFFFFFFu;
+            \\      if ((avail & 1u) != 0u && (bidx == 0xFFFFFFFFu || (!metal::isnan(v0) && (metal::isnan(best) || v0 > best)))) {{ best = v0; bidx = e0 + 0u; }}
+            \\      if ((avail & 2u) != 0u && (bidx == 0xFFFFFFFFu || (!metal::isnan(v1) && (metal::isnan(best) || v1 > best)))) {{ best = v1; bidx = e0 + 1u; }}
+            \\      if ((avail & 4u) != 0u && (bidx == 0xFFFFFFFFu || (!metal::isnan(v2) && (metal::isnan(best) || v2 > best)))) {{ best = v2; bidx = e0 + 2u; }}
+            \\      if ((avail & 8u) != 0u && (bidx == 0xFFFFFFFFu || (!metal::isnan(v3) && (metal::isnan(best) || v3 > best)))) {{ best = v3; bidx = e0 + 3u; }}
+            \\      if ((avail & 16u) != 0u && (bidx == 0xFFFFFFFFu || (!metal::isnan(v4) && (metal::isnan(best) || v4 > best)))) {{ best = v4; bidx = e1 + 0u; }}
+            \\      if ((avail & 32u) != 0u && (bidx == 0xFFFFFFFFu || (!metal::isnan(v5) && (metal::isnan(best) || v5 > best)))) {{ best = v5; bidx = e1 + 1u; }}
+            \\      if ((avail & 64u) != 0u && (bidx == 0xFFFFFFFFu || (!metal::isnan(v6) && (metal::isnan(best) || v6 > best)))) {{ best = v6; bidx = e1 + 2u; }}
+            \\      if ((avail & 128u) != 0u && (bidx == 0xFFFFFFFFu || (!metal::isnan(v7) && (metal::isnan(best) || v7 > best)))) {{ best = v7; bidx = e1 + 3u; }}
+            \\      const bool has_ord = (bidx != 0xFFFFFFFFu && !metal::isnan(best));
+            \\      const float gmax = simd_max(has_ord ? best : -INFINITY);
+            \\      const bool any_ord = simd_any(has_ord);
+            \\      const uint cand = any_ord ? ((has_ord && best == gmax) ? bidx : 0xFFFFFFFFu) : bidx;
             \\      const uint gidx = metal::min(simd_min(cand), uint(NE - 1));
             \\      if (lane == r) myidx = gidx;
             \\      if (e0 + 0u == gidx) avail &= ~1u;
@@ -274,10 +276,12 @@ fn moeRouterSource(comptime mode: RouterMode) [:0]const u8 {
             \\      const bool is_picked = (s < 32u) ? ((picked_lo & (1u << s)) != 0u) : ((picked_hi & (1u << (s - 32u))) != 0u);
             \\      if (is_picked) continue;
             \\      float v = rk[e];
-            \\      if (bidx == 0xFFFFFFFFu || v > best) {{ best = v; bidx = e; }}
+            \\      if (bidx == 0xFFFFFFFFu || (!metal::isnan(v) && (metal::isnan(best) || v > best))) {{ best = v; bidx = e; }}
             \\    }}
-            \\    float gmax = simd_max(best);
-            \\    uint cand = (bidx != 0xFFFFFFFFu && best == gmax) ? bidx : 0xFFFFFFFFu;
+            \\    const bool has_ord = (bidx != 0xFFFFFFFFu && !metal::isnan(best));
+            \\    float gmax = simd_max(has_ord ? best : -INFINITY);
+            \\    const bool any_ord = simd_any(has_ord);
+            \\    uint cand = any_ord ? ((has_ord && best == gmax) ? bidx : 0xFFFFFFFFu) : bidx;
             \\    uint gidx = metal::min(simd_min(cand), uint(NE - 1));
             \\    if (lane == r) myidx = gidx;
             \\    if ((gidx & 31u) == lane) {{
@@ -394,10 +398,12 @@ fn moeRouterSource(comptime mode: RouterMode) [:0]const u8 {
         \\      const bool is_picked = (s < 32u) ? ((picked_lo & (1u << s)) != 0u) : ((picked_hi & (1u << (s - 32u))) != 0u);
         \\      if (is_picked) continue;
         \\      float v = rk[e];
-        \\      if (bidx == 0xFFFFFFFFu || v > best) {{ best = v; bidx = e; }}
+        \\      if (bidx == 0xFFFFFFFFu || (!metal::isnan(v) && (metal::isnan(best) || v > best))) {{ best = v; bidx = e; }}
         \\    }}
-        \\    float gmax = simd_max(best);
-        \\    uint cand = (bidx != 0xFFFFFFFFu && best == gmax) ? bidx : 0xFFFFFFFFu;
+        \\    const bool has_ord = (bidx != 0xFFFFFFFFu && !metal::isnan(best));
+        \\    float gmax = simd_max(has_ord ? best : -INFINITY);
+        \\    const bool any_ord = simd_any(has_ord);
+        \\    uint cand = any_ord ? ((has_ord && best == gmax) ? bidx : 0xFFFFFFFFu) : bidx;
         \\    uint gidx = metal::min(simd_min(cand), uint(NE - 1));
         \\    if (lane == r) myidx = gidx;
         \\    if ((gidx & 31u) == lane) {{
@@ -498,10 +504,12 @@ fn moeRouterSource(comptime mode: RouterMode) [:0]const u8 {
             \\    for (uint g = lane; g < uint(NG); g += 32u) {
             \\      if ((keep_mask & (1u << g)) != 0u) continue;
             \\      float v = gs[g];
-            \\      if (bidx == 0xFFFFFFFFu || v > best) { best = v; bidx = g; }
+            \\      if (bidx == 0xFFFFFFFFu || (!metal::isnan(v) && (metal::isnan(best) || v > best))) { best = v; bidx = g; }
             \\    }
-            \\    float gmax = simd_max(best);
-            \\    uint cand = (bidx != 0xFFFFFFFFu && best == gmax) ? bidx : 0xFFFFFFFFu;
+            \\    const bool has_ord = (bidx != 0xFFFFFFFFu && !metal::isnan(best));
+            \\    float gmax = simd_max(has_ord ? best : -INFINITY);
+            \\    const bool any_ord = simd_any(has_ord);
+            \\    uint cand = any_ord ? ((has_ord && best == gmax) ? bidx : 0xFFFFFFFFu) : bidx;
             \\    uint gidx = metal::min(simd_min(cand), uint(NG - 1));
             \\    keep_mask |= (1u << gidx);
             \\  }
@@ -1662,5 +1670,116 @@ test "fused MoE router guards capacity, losing-group penalty, all -inf softmax, 
         try testReadF32(res.norm_scores, &ws, s);
         try testing.expectEqualSlices(f32, &.{ 0.0, 1.0 }, &ids);
         try testing.expectEqualSlices(f32, &.{ 0.5, 0.5 }, &ws);
+    }
+}
+
+test "splithunt: fused MoE router must not blind finite experts or emit duplicate IDs when lane-0 candidate is NaN" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    moe_router_fused_override = true;
+    defer moe_router_fused_override = null;
+
+    const nan = std.math.nan(f32);
+
+    // 1. NE=4, K=2: all 4 experts sit in lane 0. Slot 0 = NaN sets best = NaN via `bidx == 0xFFFFFFFFu`,
+    //    blinding slots 1..3 (10.0, 5.0, 1.0) and clamping cand=0xFFFFFFFFu to NE-1=3 on EVERY round -> duplicate [3, 3]!
+    {
+        const l4_data = [_]f32{ nan, 10.0, 5.0, 1.0 };
+        const l4 = mlx.mlx_array_new_data(&l4_data, &[_]c_int{ 1, 4 }, 2, .float32);
+        defer _ = mlx.mlx_array_free(l4);
+        const res = (try moeRouterTopK(s, l4, .{ .ctx = null }, 2, .softmax, true, 1.0, .float32, 0, 0)) orelse
+            return error.FusedRouterDeclined;
+        defer _ = mlx.mlx_array_free(res.inds);
+        defer _ = mlx.mlx_array_free(res.norm_scores);
+        var ids: [2]f32 = undefined;
+        try testReadF32(res.inds, &ids, s);
+        try testing.expect(ids[0] != ids[1]); // distinct expert IDs required
+        try testing.expectEqualSlices(f32, &.{ 1.0, 2.0 }, &ids);
+    }
+
+    // 2. NE=8, K=2: expert 0 (NaN) in lane 0 blinds expert 1 (100.0) in lane 0, letting lane 1 (1.0) win!
+    {
+        const l8_data = [_]f32{ nan, 100.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0 };
+        const l8 = mlx.mlx_array_new_data(&l8_data, &[_]c_int{ 1, 8 }, 2, .float32);
+        defer _ = mlx.mlx_array_free(l8);
+        const res = (try moeRouterTopK(s, l8, .{ .ctx = null }, 2, .softmax, true, 1.0, .float32, 0, 0)) orelse
+            return error.FusedRouterDeclined;
+        defer _ = mlx.mlx_array_free(res.inds);
+        defer _ = mlx.mlx_array_free(res.norm_scores);
+        var ids: [2]f32 = undefined;
+        try testReadF32(res.inds, &ids, s);
+        try testing.expectEqual(@as(f32, 1.0), ids[0]);
+    }
+
+    // 3. NE=260 (> 256 threadgroup path), K=2: lane 0's first slot e=0 is NaN, blinding e=32 (100.0) in lane 0!
+    {
+        var l260_data: [260]f32 = @splat(0.0);
+        l260_data[0] = nan;
+        l260_data[32] = 100.0;
+        l260_data[1] = 1.0;
+        const l260 = mlx.mlx_array_new_data(&l260_data, &[_]c_int{ 1, 260 }, 2, .float32);
+        defer _ = mlx.mlx_array_free(l260);
+        const res = (try moeRouterTopK(s, l260, .{ .ctx = null }, 2, .softmax, true, 1.0, .float32, 0, 0)) orelse
+            return error.FusedRouterDeclined;
+        defer _ = mlx.mlx_array_free(res.inds);
+        defer _ = mlx.mlx_array_free(res.norm_scores);
+        var ids: [2]f32 = undefined;
+        try testReadF32(res.inds, &ids, s);
+        try testing.expectEqual(@as(f32, 32.0), ids[0]);
+    }
+
+    // 4. sigmoid_bias_grouped NE=64, NG=2, TOPKG=1, K=2: bias[0]=NaN in lane 0 blinds expert 32 (in group 1 or same lane)!
+    {
+        var lg_data: [64]f32 = @splat(0.0);
+        var bg_data: [64]f32 = @splat(0.0);
+        bg_data[0] = nan;
+        bg_data[32] = 100.0;
+        lg_data[1] = 1.0;
+        const lg = mlx.mlx_array_new_data(&lg_data, &[_]c_int{ 1, 64 }, 2, .float32);
+        defer _ = mlx.mlx_array_free(lg);
+        const bg = mlx.mlx_array_new_data(&bg_data, &[_]c_int{64}, 1, .float32);
+        defer _ = mlx.mlx_array_free(bg);
+        const res = (try moeRouterTopK(s, lg, bg, 2, .sigmoid_bias, true, 1.0, .float32, 0, 0)) orelse
+            return error.FusedRouterDeclined;
+        defer _ = mlx.mlx_array_free(res.inds);
+        defer _ = mlx.mlx_array_free(res.norm_scores);
+        var ids: [2]f32 = undefined;
+        try testReadF32(res.inds, &ids, s);
+        try testing.expectEqual(@as(f32, 32.0), ids[0]);
+    }
+
+    // 5. All-NaN NE=4, K=2: fallback still emits distinct lowest unpicked IDs [0, 1] (no duplicates).
+    {
+        const all_nan = [_]f32{ nan, nan, nan, nan };
+        const ln = mlx.mlx_array_new_data(&all_nan, &[_]c_int{ 1, 4 }, 2, .float32);
+        defer _ = mlx.mlx_array_free(ln);
+        const res = (try moeRouterTopK(s, ln, .{ .ctx = null }, 2, .softmax, true, 1.0, .float32, 0, 0)) orelse
+            return error.FusedRouterDeclined;
+        defer _ = mlx.mlx_array_free(res.inds);
+        defer _ = mlx.mlx_array_free(res.norm_scores);
+        var ids: [2]f32 = undefined;
+        try testReadF32(res.inds, &ids, s);
+        try testing.expectEqualSlices(f32, &.{ 0.0, 1.0 }, &ids);
+    }
+
+    // 6. Grouped top-k (NG=2, TOPKG=1, K=2): group 0 has gs[0]=+inf+(-inf)=NaN, group 1 has finite score;
+    //    group 1 must win cleanly rather than being blinded by NaN in lane 0.
+    {
+        var lg_data: [64]f32 = @splat(0.0);
+        var bg_data: [64]f32 = @splat(-std.math.inf(f32));
+        bg_data[0] = std.math.inf(f32); // group 0: m1=+inf, m2=-inf -> gs[0]=NaN
+        bg_data[32] = 10.0; // group 1: finite
+        bg_data[33] = 5.0;
+        const lg = mlx.mlx_array_new_data(&lg_data, &[_]c_int{ 1, 64 }, 2, .float32);
+        defer _ = mlx.mlx_array_free(lg);
+        const bg = mlx.mlx_array_new_data(&bg_data, &[_]c_int{64}, 1, .float32);
+        defer _ = mlx.mlx_array_free(bg);
+        const res = (try moeRouterTopK(s, lg, bg, 2, .sigmoid_bias_grouped, true, 1.0, .float32, 2, 1)) orelse
+            return error.FusedRouterDeclined;
+        defer _ = mlx.mlx_array_free(res.inds);
+        defer _ = mlx.mlx_array_free(res.norm_scores);
+        var ids: [2]f32 = undefined;
+        try testReadF32(res.inds, &ids, s);
+        try testing.expectEqualSlices(f32, &.{ 32.0, 33.0 }, &ids);
     }
 }

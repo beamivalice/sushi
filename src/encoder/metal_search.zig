@@ -7509,3 +7509,29 @@ test "metal_search: beamSource exact H_edge tail trim and sphereScale NaN/Inf gu
         }
     }
 }
+
+test "splithunt: warpBeamSource preserves valid tail-biting when pi=0 target is a huge finite outlier (1e20f)" {
+    try metal_ctx.requireGpu();
+    const t = std.testing;
+    const dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = @import("sushi_exl3").codebook_tables.indexOf("pair1-w16-v1") };
+    const rate = format.Rate{ .n = 48 };
+
+    var tiles: [tile_len]f32 = @splat(0.25);
+    // Put 1e20f at tensorCorePerm[0] so after gather it lands at in_t[0].x (pi=0 in warpBeamSource).
+    // pi=0 omits clamp(-120, 120) so d.x*d.x overflows to +Inf > INF_F (1e30f), leaving all lanes dead -> BadTB!
+    var perm: [tile_len]usize = undefined;
+    format.tensorCorePerm(&perm);
+    tiles[perm[0]] = 1e20;
+
+    var gp: [48]u16 = undefined;
+    var gr: [tile_len]f32 = undefined;
+    pair_beam_override = 32;
+    defer pair_beam_override = null;
+    try encodeTiles(t.allocator, rate, dec, &tiles, &gp, &gr, encode.default_pin_pass);
+
+    var dec_bits: [tile_len]u16 = undefined;
+    format.decodeTile(&gp, rate, dec, &dec_bits);
+    for (0..tile_len) |i| {
+        try t.expectEqual(format.f16BitsToF32(dec_bits[i]), gr[i]);
+    }
+}

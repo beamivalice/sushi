@@ -1076,3 +1076,42 @@ test "hy4 index: probeTopk succeeds on GPU and halves down from an oversized thr
     try testing.expect(sparse.topk_tg <= 1024 and sparse.topk_tg >= 32);
     if (pick_tg) |pt| try testing.expect(pt <= 1024 and pt >= 32);
 }
+
+test "splithunt: hy4_index.pick with n == k must still emit own_group (sparse_select.TOPK_BODY early return bug)" {
+    try api.requireGpu();
+    const hy4_chain = @import("hy4_chain.zig");
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const es = api.stream();
+    const scope = api.enter(es);
+    defer scope.end();
+
+    // hy4_forward.zig computes `take = @min(g.group_topk - 1, groups)`, so whenever
+    // `groups <= group_topk - 1` (every prompt < 2,044 tokens on release Hy4), `g == k` (`n == K`).
+    const g: c_int = 8;
+    const k: c_int = 8;
+    const t: c_int = 2;
+    const ratio: c_int = 4;
+    const p0: c_int = ratio * g - t + 1;
+    const n_keys: c_int = p0 + t;
+
+    var o: Ops = .{ .s = es };
+    defer o.deinit();
+    const scores_ = try pickScores(&o, t, g, p0, ratio, 0x517_1234);
+    try testing.expect(pickApplies(es, scores_, k));
+
+    const order = try o.own(try sparse.topkIndicesSplit(es, scores_, @intCast(k), 1));
+    const want_groups = try o.own(try hy4_chain.recallGroups(es, order, p0, ratio));
+    const want = try hy4_chain.recalledRows(es, want_groups, p0, n_keys, ratio);
+
+    const got = try pick(es, scores_, k, p0, n_keys, ratio);
+    const got_g = try o.own(got.groups);
+    const got_r = try o.own(got.rows);
+    const got_k = try o.own(got.keep);
+    try api.evalAll(&.{ want_groups, want.rows, want.keep, got_g, got_r, got_k });
+
+    try testing.expectEqualSlices(u8, try bytesOf(&o, want_groups), try bytesOf(&o, got_g));
+    try testing.expectEqualSlices(u8, try valueBytes(&o, try o.own(want.rows)), try valueBytes(&o, got_r));
+    try testing.expectEqualSlices(u8, try valueBytes(&o, try o.own(want.keep)), try valueBytes(&o, got_k));
+}
