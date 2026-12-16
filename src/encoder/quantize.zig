@@ -408,7 +408,10 @@ pub fn regularizeScaledWithSuh(allocator: std.mem.Allocator, w: []const f32, in:
         }
     }
     if (apply) {
-        for (svh, out_scales) |*s, o| s.* = s.* * (if (@abs(o) < 1e-30) 0.1 else o) + 1e-10;
+        for (svh, out_scales) |*s, o| {
+            const v = s.* * (if (@abs(o) < 1e-30) 0.1 else o);
+            s.* = std.math.copysign(@max(@abs(v), @as(f32, 1e-10)), v);
+        }
     }
     for (0..in) |r| {
         const row = weight[r * out ..][0..out];
@@ -436,7 +439,8 @@ pub fn regularizeScaledWithSuh(allocator: std.mem.Allocator, w: []const f32, in:
             }
             var in_scale = blockRms(total, out);
             if (@abs(in_scale) < 1e-30) in_scale = 0.1;
-            suh[r] = sign_in[r] * in_scale / -codebook_scale + 1e-10;
+            const v = sign_in[r] * in_scale / -codebook_scale;
+            suh[r] = std.math.copysign(@max(@abs(v), @as(f32, 1e-10)), v);
         }
     }
     for (0..in) |r| {
@@ -716,12 +720,24 @@ fn invertLowerBlock(blk: *[ldl_block * ldl_block]f64) bool {
     return true;
 }
 
-/// Fixes an empty diagonal entry and adds the damping `sigma_reg * mean(diag)` in place; returns the damped
-/// diagonal mean.
+/// Replaces dead (`== 0`) diagonal entries with the mean of live (`> 0`) diagonals (falling back to `1.0`
+/// only if all diagonals are dead) and adds `sigma_reg * mean(diag)` in place, preserving exact Hessian scale
+/// invariance. Returns the damped diagonal mean.
 pub fn dampDiagonal(h: []f32, n: usize) f64 {
+    if (n == 0) return 0;
+    var live_sum: f64 = 0;
+    var live_count: usize = 0;
+    for (0..n) |i| {
+        const d = h[i * n + i];
+        if (d > 0) {
+            live_sum += d;
+            live_count += 1;
+        }
+    }
+    const dead_fill: f32 = if (live_count > 0) @floatCast(live_sum / @as(f64, @floatFromInt(live_count))) else 1.0;
     var diag_sum: f64 = 0;
     for (0..n) |i| {
-        if (h[i * n + i] == 0) h[i * n + i] = 1;
+        if (h[i * n + i] == 0) h[i * n + i] = dead_fill;
         diag_sum += h[i * n + i];
     }
     const diag_mean = diag_sum / @as(f64, @floatFromInt(n));
@@ -2149,4 +2165,120 @@ test "quantize: probe and in-place scale preserve scalar bits including the tail
     got = src;
     scaleInto(&got, &got, 0.731);
     try std.testing.expectEqualSlices(u8, std.mem.asBytes(&want), std.mem.asBytes(&got));
+}
+
+// Regression witness for `LdlqFisherInvariance.lean` (`dead_channel_fix_restores_invariance`, `ldlq_block_L_scale_invariant`).
+test "quantize: dead-diagonal damping and LDLQ are scale-invariant across c = 1e-4, 1.0, 1e4" {
+    const t = std.testing;
+    const n: usize = 128;
+    const out: usize = 128;
+    var prng = std.Random.DefaultPrng.init(0xDEAD_D1A6);
+    const r = prng.random();
+
+    // Build PSD Hessian H = X^T X / m with dead channels 0 and 17 (zero rows/cols -> H[i,i] == 0).
+    const samples: usize = 256;
+    const x = try t.allocator.alloc(f64, samples * n);
+    defer t.allocator.free(x);
+    for (0..samples) |row| {
+        for (0..n) |col| {
+            x[row * n + col] = if (col == 0 or col == 17) 0.0 else r.floatNorm(f64) * 0.5;
+        }
+    }
+    const h_base = try t.allocator.alloc(f32, n * n);
+    defer t.allocator.free(h_base);
+    for (0..n) |i| for (0..n) |j| {
+        var s: f64 = 0;
+        for (0..samples) |m| s += x[m * n + i] * x[m * n + j];
+        h_base[i * n + j] = @floatCast(s / @as(f64, @floatFromInt(samples)));
+    };
+    try t.expectEqual(@as(f32, 0.0), h_base[0]);
+    try t.expectEqual(@as(f32, 0.0), h_base[17 * n + 17]);
+
+    const inner = try t.allocator.alloc(f32, n * out);
+    defer t.allocator.free(inner);
+    for (inner) |*v| v.* = r.floatNorm(f32) * 0.8;
+
+    const dec = format.Decode{ .codebook = .spec1, .window = .w15, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
+    const rate = format.Rate{ .n = 32 };
+    var enc = try encode.Encoder.init(t.allocator, rate, dec);
+    defer enc.deinit();
+
+    const l_ref = try ldlFactor(t.allocator, h_base, n);
+    defer t.allocator.free(l_ref);
+    const packed_ref = try t.allocator.alloc(u16, (n / 16) * (out / 16) * rate.n);
+    defer t.allocator.free(packed_ref);
+    const recon_ref = try t.allocator.alloc(f32, n * out);
+    defer t.allocator.free(recon_ref);
+    try ldlq(t.allocator, &enc, inner, l_ref, n, out, packed_ref, recon_ref);
+
+    for ([_]f32{ 1e-4, 1.0, 1e4 }) |c| {
+        const h_scaled = try t.allocator.alloc(f32, n * n);
+        defer t.allocator.free(h_scaled);
+        for (h_scaled, h_base) |*dst, src| dst.* = src * c;
+
+        const l_got = try ldlFactor(t.allocator, h_scaled, n);
+        defer t.allocator.free(l_got);
+        for (l_ref, l_got) |a, b| {
+            try t.expectApproxEqAbs(a, b, 1e-5);
+        }
+
+        const packed_got = try t.allocator.alloc(u16, (n / 16) * (out / 16) * rate.n);
+        defer t.allocator.free(packed_got);
+        const recon_got = try t.allocator.alloc(f32, n * out);
+        defer t.allocator.free(recon_got);
+        try ldlq(t.allocator, &enc, inner, l_got, n, out, packed_got, recon_got);
+        try t.expectEqualSlices(u16, packed_ref, packed_got);
+        try t.expectEqualSlices(f32, recon_ref, recon_got);
+    }
+
+    // All-dead Hessian still falls back to 1.0 diagonal and factors cleanly.
+    const h_zero = try t.allocator.alloc(f32, 16 * 16);
+    defer t.allocator.free(h_zero);
+    @memset(h_zero, 0);
+    const mean_zero = dampDiagonal(h_zero, 16);
+    try t.expectApproxEqRel(@as(f64, 1.0 + sigma_reg), mean_zero, 1e-6);
+    const l_zero = try ldlFactorDamped(t.allocator, h_zero, 16, mean_zero);
+    defer t.allocator.free(l_zero);
+    for (l_zero) |v| try t.expectEqual(@as(f32, 0.0), v);
+}
+
+// Regression witness for `LdlqFisherInvariance.lean` (`regularize_additive_eps_zero_bug`).
+test "quantize: regularizeScaled does not cancel -1e-10 signed scales to zero" {
+    const t = std.testing;
+    const in: usize = 128;
+    const out: usize = 128;
+    const w = try t.allocator.alloc(f32, in * out);
+    defer t.allocator.free(w);
+    const sign_in = try t.allocator.alloc(f32, in);
+    defer t.allocator.free(sign_in);
+    const sign_out = try t.allocator.alloc(f32, out);
+    defer t.allocator.free(sign_out);
+    const given = try t.allocator.alloc(f32, out);
+    defer t.allocator.free(given);
+
+    @memset(w, 1.0);
+    @memset(sign_in, 1.0);
+    @memset(sign_out, 1.0);
+    @memset(given, 1.0);
+
+    // Case 1: sign_out[j] == -1 and given[j] == 1e-10 -> product is -1e-10 (previously cancelled to 0.0).
+    sign_out[3] = -1.0;
+    given[3] = 1e-10;
+    // Case 2: row 5 has RMS == 1e-10 * codebook_scale and sign_in[5] == +1 -> product is -1e-10 (previously cancelled to 0.0).
+    // With svh[c] = ±1 (except col 3), set row 5 entries to 1e-10 * codebook_scale * svh[c] so post-svh RMS is 1e-10 * codebook_scale.
+    const row5_target: f32 = 1e-10 * codebook_scale;
+    for (0..out) |c| {
+        const sv: f32 = if (c == 3) -1e-10 else 1.0;
+        w[5 * out + c] = row5_target * sv;
+    }
+
+    var reg = try regularizeScaled(t.allocator, w, in, out, sign_in, sign_out, .always, null, given);
+    defer reg.deinit(t.allocator);
+
+    try t.expectEqual(@as(f32, -1e-10), reg.svh[3]);
+    try t.expect(reg.suh[5] != 0.0);
+    try t.expectApproxEqRel(@as(f32, -1e-10), reg.suh[5], 1e-5);
+    for (reg.suh) |v| try t.expect(v != 0.0 and std.math.isFinite(v));
+    for (reg.svh) |v| try t.expect(v != 0.0 and std.math.isFinite(v));
+    for (reg.inner) |v| try t.expect(std.math.isFinite(v));
 }
