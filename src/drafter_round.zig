@@ -2989,6 +2989,33 @@ test "drafter_round: measuredRound blind-zone assist isolates calibration and up
         defer testing.allocator.free(res.tokens);
         try testing.expectEqual(@as(usize, 3), BlindRoundAdapter.last_verify_rows);
     }
+
+    // 4. Copy round clamped to rows == 1 by round_ends_at counts as plain and leaves CopyBackoff untouched.
+    {
+        var copy_prompt: [42]u32 = undefined;
+        for (0..32) |i| copy_prompt[i] = @intCast(i);
+        for (0..10) |i| copy_prompt[32 + i] = @intCast(1 + i);
+        BlindRoundAdapter.accept_all = false;
+        BlindRoundAdapter.last_verify_rows = 0;
+        var gen = try initGen(&xfm, &cache, &moe_off, &empty_tok, &copy_prompt);
+        defer gen.generated_ids.deinit(testing.allocator);
+        defer gen.drafter_masks.deinit(testing.allocator);
+        defer if (gen.mtp_lookup.idx) |*idx| idx.deinit();
+        gen.generated_ids.clearRetainingCapacity();
+        try gen.generated_ids.appendSlice(testing.allocator, copy_prompt[0..31]);
+        gen.next_token_id = 31;
+        gen.drafter_round_ends_at = 31;
+        gen.drafter_copy_backoff = .{ .stage_ms_per_token = 10.0, .kept = 4.0, .whole = 0 };
+
+        const res = (try R.measuredRound(&gen, testing.allocator, null)).?;
+        defer testing.allocator.free(res.tokens);
+        try testing.expectEqual(@as(usize, 1), BlindRoundAdapter.last_verify_rows);
+        try testing.expectEqual(@as(u64, 1), gen.drafter_stats.plain);
+        try testing.expectEqual(@as(u64, 0), gen.drafter_stats.copy_rounds);
+        try testing.expectEqual(@as(u32, 0), gen.drafter_copy_backoff.whole);
+        try testing.expectEqual(@as(f32, 4.0), gen.drafter_copy_backoff.kept);
+        try testing.expectEqual(@as(u32, 0), gen.drafter_copy_backoff.owed);
+    }
 }
 
 test "drafter_round: blind-zone assist and bridge clamp to narrowVerifyMax while suspended" {
@@ -3672,136 +3699,4 @@ test "splithunt3: sampleRejectionVerdict GPU path with bfloat16/float16 logits a
         const verdict = try R.sampleRejectionVerdict(&gen, testing.allocator, v_dt, &ids, &.{}, d_dt, 8, 0x1234, 0);
         try testing.expect(verdict.pending != 0);
     }
-}
-
-test "drafter_round: copy round clamped to rows == 1 counts as plain and leaves CopyBackoff untouched" {
-    try mlx.requireGpu();
-    const s = mlx.gpuStream();
-
-    const ClampCopyAdapter = struct {
-        pub const Draft = struct {
-            ids: []u32,
-            conf: []f32,
-            pub fn deinit(_: *const @This()) void {}
-        };
-        pub const row_grammar = @import("text/row_grammar.zig");
-        pub const max_verify_rows: u8 = 16;
-        pub const diag_env: [:0]const u8 = "SUSHI_TEST_CLAMP_COPY";
-        pub const copy_narrow: usize = 8;
-
-        var last_verify_rows: usize = 0;
-
-        pub fn draft(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: u32) !Draft {
-            return error.UnexpectedDraft;
-        }
-        pub fn verify(xfm: *Trunk, _: *@import("trunk.zig").ForwardCtx, ids: []const u32) !mlx.mlx_array {
-            last_verify_rows = ids.len;
-            const V: usize = 32;
-            var logits_buf: [16 * V]f32 = @splat(-10.0);
-            for (0..ids.len) |r| logits_buf[r * V + 30] = 10.0;
-            const shape = [_]c_int{ 1, @intCast(ids.len), @intCast(V) };
-            const raw = mlx.mlx_array_new_data(&logits_buf, &shape, 3, .float32);
-            defer _ = mlx.mlx_array_free(raw);
-            var out = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(out);
-            try mlx.check(mlx.mlx_astype(&out, raw, .float32, xfm.s));
-            return out;
-        }
-        pub fn finish(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: u32) !void {}
-        pub fn verdictStream(_: *const Trunk, stream: mlx.mlx_stream) mlx.mlx_stream {
-            return stream;
-        }
-        pub fn sampledDraws(_: sampler.SamplingParams, _: mlx.mlx_array, _: usize, _: mlx.mlx_stream) !mlx.mlx_array {
-            return error.SpecDecodeUnsupported;
-        }
-        pub fn vocab(_: *const Trunk) usize {
-            return 32;
-        }
-        pub fn stageBlock(_: *const Trunk) u32 {
-            return 5;
-        }
-        pub fn copyArm(_: *const Trunk) ?CopyArm {
-            return .{ .exact_rows = 16, .block = 5 };
-        }
-        pub fn drafterWindow(_: *const Trunk) usize {
-            return default_drafter_window;
-        }
-        pub fn widthExact(_: *const Trunk) bool {
-            return true;
-        }
-    };
-    const R = Rounds(ClampCopyAdapter);
-
-    // Prompt holds a 32-token match (`0..31` >= STRONG_SUFFIX) followed by 10 draft tokens so lookup copies drafts.
-    var prompt: [42]u32 = undefined;
-    for (0..32) |i| prompt[i] = @intCast(i);
-    for (0..10) |i| prompt[32 + i] = @intCast(100 + i);
-    var empty_tok = @import("text/tokenizer.zig").Tokenizer.initEmpty(testing.allocator);
-    defer empty_tok.deinit();
-    var xfm = @import("test_support.zig").testTrunk("");
-    xfm.s = s;
-    _ = @import("arch/handle.zig").fixtureHandle(&xfm);
-    var cache = try @import("trunk.zig").KVCache.init(testing.allocator, 0);
-    defer cache.deinit();
-    var moe_off: usize = 0;
-
-    var gen: Generator = undefined;
-    gen.xfm = &xfm;
-    gen.ctx = .{ .cache = &cache, .moe_seq_offset = &moe_off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
-    gen.tok = &empty_tok;
-    gen.sampling = .{ .temperature = 0.0 };
-    gen.top_logprobs = null;
-    gen.opts = .{};
-    gen.timer = io_util.Stopwatch.init(testing.io);
-    gen.eos_token_ids = &.{};
-    gen.prompt_ids_owned = &prompt;
-    gen.generated_ids = .empty;
-    defer gen.generated_ids.deinit(testing.allocator);
-    try gen.generated_ids.appendSlice(testing.allocator, prompt[0..31]);
-    gen.step = 0;
-    gen.completion_tokens = 0;
-    gen.max_tokens = 64;
-    gen.last_cache_clear_step = 0;
-    gen.consecutive_pad = 0;
-    gen.timeout_ns = 0;
-    gen.stall = .{};
-    gen.done = false;
-    gen.finish_reason = "length";
-    gen.stop_token = null;
-    gen.next_token_id = 31;
-    gen.pending = null;
-    gen.work_epoch = 1;
-    gen.drafter_on = true;
-    gen.drafter_pending = false;
-    gen.drafter_diag = .off;
-    gen.drafter_copy = true;
-    gen.drafter_copy_rows = null;
-    gen.drafter_copy_backoff = .{ .stage_ms_per_token = 10.0, .kept = 4.0, .whole = 0 };
-    gen.drafter_round_ends_at = 31;
-    gen.drafter_masks = .empty;
-    defer gen.drafter_masks.deinit(testing.allocator);
-    gen.drafter_stats = .{};
-    gen.drafter_timing = .{ .plain_ms = 24.0, .step_ms = 2.5, .draft_ms = 3.0 };
-    gen.drafter_policy = drafter_rows.Policy.initWithPriors(.{}, 15, .{ .plain_ms = 24.0, .step_ms = 2.5, .draft_ms = 3.0 });
-    gen.spec_disabled_runtime = false;
-    gen.spec_disable_reason = .none;
-    gen.epoch_moved = false;
-    gen.mtp_regime_clock = .{};
-    gen.mtp_serial_clock = .{};
-    gen.mtp_serial_warm = 0;
-    gen.spec_round_prev_width = null;
-    gen.spec_round_prev_width2 = null;
-    gen.mtp_lookup = .{};
-    defer if (gen.mtp_lookup.idx) |*idx| idx.deinit();
-
-    ClampCopyAdapter.last_verify_rows = 0;
-    const res = (try R.measuredRound(&gen, testing.allocator, null)).?;
-    defer testing.allocator.free(res.tokens);
-
-    try testing.expectEqual(@as(usize, 1), ClampCopyAdapter.last_verify_rows);
-    try testing.expectEqual(@as(u64, 1), gen.drafter_stats.plain);
-    try testing.expectEqual(@as(u64, 0), gen.drafter_stats.copy_rounds);
-    try testing.expectEqual(@as(u32, 0), gen.drafter_copy_backoff.whole);
-    try testing.expectEqual(@as(f32, 4.0), gen.drafter_copy_backoff.kept);
-    try testing.expectEqual(@as(u32, 0), gen.drafter_copy_backoff.owed);
 }
