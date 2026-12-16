@@ -23,13 +23,21 @@ for (int j = 0; j < NJ_CAP; ++j) {
   mx = metal::max(mx, v);
 }
 mx = metal::simd_max(mx);
-const float sk = sushi_fc_ld(sink, h, ST_DT);
+const float sk_raw = sushi_fc_ld(sink, h, ST_DT);
+const bool sk_fin = metal::isfinite(sk_raw);
+const float sk = sk_fin ? sk_raw : -INFINITY;
 const float M = metal::max(mx, sk);
+const bool m_fin = metal::isfinite(M);
 float den = 0.0f;
 #pragma clang loop unroll(full)
-for (int j = 0; j < NJ_CAP; ++j) { if (j >= NJ) break; const float p = metal::precise::exp(s[j] - M); s[j] = p; den += p; }
-den = metal::simd_sum(den) + metal::precise::exp(sk - M);
-const float inv = 1.0f / den;
+for (int j = 0; j < NJ_CAP; ++j) {
+  if (j >= NJ) break;
+  const float p = (m_fin && metal::isfinite(s[j])) ? metal::precise::exp(s[j] - M) : 0.0f;
+  s[j] = p;
+  den += p;
+}
+den = metal::simd_sum(den) + ((sk_fin && m_fin) ? metal::precise::exp(sk - M) : 0.0f);
+const float inv = (den > 0.0f) ? (1.0f / den) : 0.0f;
 #pragma clang loop unroll(full)
 for (int j = 0; j < NJ_CAP; ++j) {
   if (j >= NJ) break;

@@ -1083,7 +1083,7 @@ pub fn scaleScoreSource(allocator: std.mem.Allocator, n: u32, plan: Plan, nsteps
         \\        const uint pi = 0u;
         \\        
     , .{});
-    for (0..m) |j| try c.w("const float2 t_{d} = in_base[{d}u + pi]; ", .{ j, j * pair_search.pairs });
+    for (0..m) |j| try c.w("const float2 raw_t_{d} = in_base[{d}u + pi]; const float2 t_{d} = select(clamp(raw_t_{d}, float2(-120.0f), float2(120.0f)), float2(0.0f), isnan(raw_t_{d}) || isinf(raw_t_{d})); ", .{ j, j * pair_search.pairs, j, j, j, j });
     try c.w("\n        switch (VAR[0]) {{\n", .{});
     for (vs[0..v.count], 0..) |vv, vi| {
         try c.w("        case {d}: {{", .{vi});
@@ -1139,7 +1139,7 @@ pub fn scaleScoreSource(allocator: std.mem.Allocator, n: u32, plan: Plan, nsteps
         \\            curr = 1u - curr;
         \\            
     , .{ sm / 4, threads });
-    for (0..m) |j| try c.w("const float2 t_{d} = in_base[{d}u + pi]; ", .{ j, j * pair_search.pairs });
+    for (0..m) |j| try c.w("const float2 raw_t_{d} = in_base[{d}u + pi]; const float2 t_{d} = select(clamp(raw_t_{d}, float2(-120.0f), float2(120.0f)), float2(0.0f), isnan(raw_t_{d}) || isinf(raw_t_{d})); ", .{ j, j * pair_search.pairs, j, j, j, j });
     try c.w("\n            switch (VAR[pi & 7u]) {{\n", .{});
     for (vs[0..v.count], 0..) |vv, vi| {
         try c.w("            case {d}: {{", .{vi});
@@ -1630,7 +1630,7 @@ pub fn sphereScatterScaleSource(allocator: std.mem.Allocator, n: u32) ![:0]u8 {
         \\    float shift_acc = 0.0f;
         \\    for (uint pi = 0u; pi < 128u; pi++) {{
         \\        const float2 raw_t = in_t[pi];
-        \\        const float2 t = select(raw_t, float2(0.0f), isnan(raw_t) || isinf(raw_t));
+        \\        const float2 t = select(clamp(raw_t, float2(-120.0f), float2(120.0f)), float2(0.0f), isnan(raw_t) || isinf(raw_t));
         \\        for (uint e = lane; e < 256u; e += 32u) atomic_store_explicit(&my_curr[e], EMPTY, memory_order_relaxed);
         \\        const uint cell = simd_broadcast_first(lane == 0u ? polar_cell(t, radial_bounds) : 0u);
         \\        simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -1878,7 +1878,7 @@ pub fn spherePullScaleSource(allocator: std.mem.Allocator, n: u32) ![:0]u8 {
         \\        const uint sb = 16u - kn;
         \\        const uint edges = 1u << sb;
         \\        const float2 raw_t = in_t[pi];
-        \\        const float2 t = select(raw_t, float2(0.0f), isnan(raw_t) || isinf(raw_t));
+        \\        const float2 t = select(clamp(raw_t, float2(-120.0f), float2(120.0f)), float2(0.0f), isnan(raw_t) || isinf(raw_t));
         \\        const uint cell = simd_broadcast_first(lane == 0u ? polar_cell(t, radial_bounds) : 0u);
         \\        const device uchar* tab = (kn == 7u)
         \\            ? (top_a + ulong(cell) * ({d}u * 512u))

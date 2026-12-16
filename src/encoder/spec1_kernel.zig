@@ -1229,7 +1229,8 @@ pub fn scaleScoreSource(allocator: std.mem.Allocator, rate: format.Rate, window:
         \\    {{
         \\        const uint ri = 0u;
         \\        (void)ri;
-        \\        const float t_0 = in_base[0];
+        \\        const float raw_t = in_base[0];
+        \\        const float t_0 = select(clamp(raw_t, -120.0f, 120.0f), 0.0f, isnan(raw_t) || isinf(raw_t));
         \\
     , .{});
     if (v.count == 1) {
@@ -1258,7 +1259,8 @@ pub fn scaleScoreSource(allocator: std.mem.Allocator, rate: format.Rate, window:
         \\        const uint prev_buf = curr;
         \\        curr = 1u - curr;
         \\        (void)prev_buf;
-        \\        const float t_0 = in_base[ri];
+        \\        const float raw_t = in_base[ri];
+        \\        const float t_0 = select(clamp(raw_t, -120.0f, 120.0f), 0.0f, isnan(raw_t) || isinf(raw_t));
         \\
     , .{});
     if (v.count == 1) {
@@ -1973,7 +1975,8 @@ fn pullScaleSourceMode(allocator: std.mem.Allocator, rate: format.Rate, window: 
         \\        const uint kc = uint(KST[step & 7u]);
         \\        const uint kn = uint(KST[(step + 1u) & 7u]);
         \\        (void)kn;
-        \\        const float t = in_t[step];
+        \\        const float raw_t = in_t[step];
+        \\        const float t = select(clamp(raw_t, -120.0f, 120.0f), 0.0f, isnan(raw_t) || isinf(raw_t));
         \\        const uint bin = simd_broadcast_first((tid & 31u) == 0u ? spec1_bin128(t, q_bounds) : 0u);
         \\        threadgroup half* c_prev = my_costs + prev_buf * CSTRIDE;
         \\        threadgroup half* c_curr = my_costs + curr * CSTRIDE;

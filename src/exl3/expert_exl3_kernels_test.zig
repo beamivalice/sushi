@@ -8211,3 +8211,86 @@ test "splithunt: kernels_source_f16 nax_i8_store16 must guard 4-col vector tail 
     try t.expectEqual(@as(f32, 7.0), data[66]);
     try t.expectEqual(@as(f32, 7.0), data[67]);
 }
+
+test "splithunt2: GEMM_NAX_I8_SOURCE must write ODIM%4!=0 remainder columns instead of silently skipping them" {
+    try mlx.requireGpu();
+    if (!kernels.gemmNaxOn()) return error.SkipZigTest;
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    // GEMM_NAX_I8_SOURCE (kernels_source_i8.zig:118-125) guards `uint(ODIM) - col >= 4u` and
+    // `uint(ODIM) - (col + 16u) >= 4u` with NO scalar tail fallback (unlike nax_i8_store16 & nax_store).
+    // With foldResidentGemm (OT_STRIDE=2, OT_LO=0) and ODIM=17, col 16 is valid (< 17) with tail=1 < 4,
+    // so GEMM_NAX_I8_SOURCE leaves col 16 untouched (stale canary 7.0 instead of the computed dot product)!
+    const src_i8 = @import("kernels_source_i8.zig");
+    const folded = comptime src_f16.foldResidentGemm(src_i8.GEMM_NAX_I8_SOURCE, false);
+    const body =
+        \\if (thread_index_in_threadgroup == 0u && threadgroup_position_in_grid.x == 0u && threadgroup_position_in_grid.y == 0u) {
+        \\  for (uint c = 0u; c < uint(ODIM); c++) y[c] = half(7.0f);
+        \\}
+        \\threadgroup_barrier(mem_flags::mem_device);
+        \\
+    ++ folded;
+    const header = comptime src_f16.GEMM_NAX_INCLUDES ++ kernel_src.codebookHelpers(.pair1, .w16) ++ src_f16.GEMM_NAX_FRAGS;
+    const ins = [_][*:0]const u8{ "x", "xs", "trellis", "eids", "wstarts", "wnlive" };
+    const outs = [_][*:0]const u8{"y"};
+    const in_vec = mlx.mlx_vector_string_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&outs, outs.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const k = mlx.mlx_fast_metal_kernel_new("splithunt2_gemm_nax_i8_tail_col", in_vec, out_vec, body, header, true, false);
+    defer _ = mlx.mlx_fast_metal_kernel_free(k);
+
+    const idim: c_int = 128;
+    const odim: c_int = 17;
+    const nhw: c_int = 64;
+    var x = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x);
+    try mlx.check(mlx.mlx_zeros(&x, &.{ 1, idim }, 2, .int8, s));
+    var xs = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(xs);
+    try mlx.check(mlx.mlx_ones(&xs, &.{ 1, 1 }, 2, .float32, s));
+    var trellis = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(trellis);
+    // 1 expert, IT=8, OT_STRIDE=2, NHW=64 halfwords
+    try mlx.check(mlx.mlx_zeros(&trellis, &.{ 1, 8, 2, nhw }, 4, .uint16, s));
+    const eids = try mlx.newData(&[_]i32{0}, &.{1}, .int32);
+    defer _ = mlx.mlx_array_free(eids);
+    const wstarts = try mlx.newData(&[_]i32{0}, &.{1}, .int32);
+    defer _ = mlx.mlx_array_free(wstarts);
+    const wnlive = try mlx.newData(&[_]i32{1}, &.{1}, .int32);
+    defer _ = mlx.mlx_array_free(wnlive);
+
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ 1, odim }, 2, .float16));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 128, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "IDIM", idim));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ODIM", odim));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NHW", nhw));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "WIN", 64));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "INV_SW_H", 0x3C00));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "IT_STRIDE", 0));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "IT_LO", 0));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "OT_STRIDE", 2));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "OT_LO", 0));
+
+    const in_arr = [_]mlx.mlx_array{ x, xs, trellis, eids, wstarts, wnlive };
+    const iv = mlx.mlx_vector_array_new_data(&in_arr, in_arr.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, k, iv, cfg, s));
+    var out = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
+    var out_f32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(out_f32);
+    try mlx.check(mlx.mlx_astype(&out_f32, out, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(out_f32));
+    const data = mlx.mlx_array_data_float32(out_f32) orelse return error.Unreadable;
+    // x == 0 -> EVERY valid output column 0..16 MUST be written as 0.0 (not left as stale 7.0)!
+    for (0..@intCast(odim)) |c| {
+        try t.expectEqual(@as(f32, 0.0), data[c]);
+    }
+}

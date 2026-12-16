@@ -116,7 +116,9 @@ pub const Factor = struct {
                     const row = m[i * n ..][0 .. i + 1];
                     const h_row = h[(n - 1 - i) * n ..][0..n];
                     reverseCast(f64, f32, row[0..i], h_row[n - i ..]);
-                    row[i] = @as(f64, hd[n - 1 - i] + ridge);
+                    const diag_f32: f32 = hd[n - 1 - i] + ridge;
+                    if (!std.math.isFinite(diag_f32) or !(diag_f32 > 0)) return error.GptqNotPositiveDefinite;
+                    row[i] = @as(f64, diag_f32);
                 }
                 var uplo: u8 = 'U';
                 var diag: u8 = 'N';
@@ -124,8 +126,17 @@ pub const Factor = struct {
                 var info: c_int = 0;
                 _ = dpotrf_(&uplo, &ni, m.ptr, &ni, &info);
                 if (info != 0) return error.GptqNotPositiveDefinite;
+                // Guard against NaN/+Inf inputs that Accelerate dpotrf_ may propagate onto the diagonal with info == 0.
+                for (0..n) |i| {
+                    const d = m[i * n + i];
+                    if (!std.math.isFinite(d) or !(d > 0)) return error.GptqNotPositiveDefinite;
+                }
                 _ = dtrtri_(&uplo, &diag, &ni, m.ptr, &ni, &info);
                 if (info != 0) return error.GptqNotPositiveDefinite;
+                for (0..n) |i| {
+                    const d = m[i * n + i];
+                    if (!std.math.isFinite(d) or !(d > 0)) return error.GptqNotPositiveDefinite;
+                }
 
                 const u = try allocator.alloc(f32, n * n);
                 errdefer allocator.free(u);
@@ -135,6 +146,7 @@ pub const Factor = struct {
                     const dst = u[i * n ..][0..n];
                     const src = m[(n - 1 - i) * n ..][0..n];
                     reverseCast(f32, f64, dst[i..], src[0 .. n - i]);
+                    if (!std.math.isFinite(dst[i]) or !(dst[i] > 0)) return error.GptqNotPositiveDefinite;
                 }
                 return .{ .n = n, .u = u, .dead = dead };
             }
@@ -142,7 +154,13 @@ pub const Factor = struct {
 
         for (0..n) |i| for (0..n) |j| {
             const src = (n - 1 - i) * n + (n - 1 - j);
-            m[i * n + j] = if (i == j) @as(f64, hd[n - 1 - i] + ridge) else h[src];
+            if (i == j) {
+                const diag_f32: f32 = hd[n - 1 - i] + ridge;
+                if (!std.math.isFinite(diag_f32) or !(diag_f32 > 0)) return error.GptqNotPositiveDefinite;
+                m[i * n + j] = @as(f64, diag_f32);
+            } else {
+                m[i * n + j] = h[src];
+            }
         };
         if (quantize.choleskyLowerOn(pool, m, n) != 0) return error.GptqNotPositiveDefinite;
         // U = R^-1 = J M^-1 J; column c of M^-1 by forward substitution, kept as row c of `lt`.
@@ -163,6 +181,10 @@ pub const Factor = struct {
                     u[i * n + j] = @floatCast(lt[(n - 1 - j) * n + (n - 1 - i)]);
                 };
             }
+        }
+        for (0..n) |i| {
+            const d = u[i * n + i];
+            if (!std.math.isFinite(d) or !(d > 0)) return error.GptqNotPositiveDefinite;
         }
         return .{ .n = n, .u = u, .dead = dead };
     }
@@ -704,10 +726,10 @@ test "gptq: the eight-lane intra-block feedback keeps NaN, Inf, subnormals and s
     const got = try t.allocator.alloc(f32, in);
     defer t.allocator.free(got);
     const specials = [_]f32{
-        0.0,               -0.0,              std.math.floatMin(f32), std.math.floatTrueMin(f32),
-        1e-38,             -1e-38,            std.math.floatMax(f32), -std.math.floatMax(f32),
-        std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32),     1.0,
-        -1.0,              0.5,               -0.5,                   3.0,
+        0.0,               -0.0,               std.math.floatMin(f32), std.math.floatTrueMin(f32),
+        1e-38,             -1e-38,             std.math.floatMax(f32), -std.math.floatMax(f32),
+        std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32),      1.0,
+        -1.0,              0.5,                -0.5,                   3.0,
     };
     for (u, 0..) |*v, i| v.* = specials[i % specials.len];
     for (want, 0..) |*v, i| v.* = specials[(i + 3) % specials.len];
@@ -771,8 +793,8 @@ test "gptq: the eight-lane dequantized weights equal the scalar materialization 
     var prng = std.Random.DefaultPrng.init(73);
     const r = prng.random();
     const cases = [_][3]usize{
-        .{ 1, 8, 8 },     .{ 2, 16, 8 },    .{ 3, 32, 16 },   .{ 7, 64, 32 },   .{ 8, 128, 64 },
-        .{ 15, 192, 32 }, .{ 16, 256, 128 }, .{ 17, 384, 64 }, .{ 31, 512, 128 }, .{ 33, 1024, 32 },
+        .{ 1, 8, 8 },      .{ 2, 16, 8 },       .{ 3, 32, 16 },   .{ 7, 64, 32 },    .{ 8, 128, 64 },
+        .{ 15, 192, 32 },  .{ 16, 256, 128 },   .{ 17, 384, 64 }, .{ 31, 512, 128 }, .{ 33, 1024, 32 },
         .{ 64, 2304, 64 }, .{ 128, 5120, 128 },
     };
     for (cases) |c| {
@@ -893,8 +915,8 @@ test "gptq: the eight-lane dequantized weights match the scalar tail at odd grou
     var prng = std.Random.DefaultPrng.init(75);
     const r = prng.random();
     const cases = [_][3]usize{
-        .{ 1, 13, 8 },  .{ 2, 15, 8 },  .{ 3, 17, 8 },  .{ 5, 31, 16 },
-        .{ 7, 33, 16 }, .{ 9, 63, 32 }, .{ 4, 65, 64 }, .{ 11, 127, 64 },
+        .{ 1, 13, 8 },    .{ 2, 15, 8 },   .{ 3, 17, 8 },  .{ 5, 31, 16 },
+        .{ 7, 33, 16 },   .{ 9, 63, 32 },  .{ 4, 65, 64 }, .{ 11, 127, 64 },
         .{ 6, 129, 128 }, .{ 3, 200, 64 },
     };
     for (cases) |c| {
@@ -1152,5 +1174,21 @@ test "gptq: dead-diagonal Factor.init and quantizeRows are scale-invariant acros
         try t.expectEqualSlices(u16, r_ref.scales, r_got.scales);
         try t.expectEqualSlices(u16, r_ref.biases, r_got.biases);
         try t.expectEqualSlices(f32, r_ref.deq, r_got.deq);
+    }
+}
+
+test "splithunt2: gptq Factor.init rejects f32-overflowing ridge instead of returning u[i,i]==0 (parity with quantize.zig #1115)" {
+    const t = std.testing;
+    // Finite diagonal near floatMax(f32): hd[i] + ridge overflows f32 to +Inf, and macOS Accelerate
+    // dpotrf_ + dtrtri_ both return info == 0 with m[i,i] = 0.0 -> u[i,i] == 0.0!
+    // Calling quantizeRows with u[i,i] == 0.0 then divides by zero (gptq.zig:375), poisoning weights with NaN.
+    const huge: f32 = 3.4e38;
+    const h_ovf = [_]f32{ huge, 0.0, 0.0, huge };
+    if (Factor.init(t.allocator, null, &h_ovf, 2)) |*f_bad| {
+        var fb = f_bad.*;
+        defer fb.deinit(t.allocator);
+        return error.TestExpectedError;
+    } else |err| {
+        try t.expectEqual(error.GptqNotPositiveDefinite, err);
     }
 }
