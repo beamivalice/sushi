@@ -621,6 +621,7 @@ pub fn hashCommonRevisionPrefix(
     h.update(@tagName(expert_dec.codebook));
     const win_bits: u8 = if (expert_dec.window == .w16_18) 0 else expert_dec.window.bits();
     h.update(std.mem.asBytes(&win_bits));
+    if (expert_dec.window == .w16_18) h.update(expert_dec.window.resumeText());
     if (expert_dec.table) |tab| {
         h.update(&.{ 1, tab });
     } else {

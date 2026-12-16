@@ -1459,7 +1459,7 @@ fn policyKey(a: std.mem.Allocator, opts: *const Options, tokens: u64) ![]u8 {
         opts.version,
         opts.rate.kText(&k_buf),
         codebook_tables.tables[expert_dec.table.?].name,
-        if (opts.expert_window == .w18) " w18" else if (opts.expert_window == .w16_18) " w16+18" else "",
+        if (opts.expert_window == .w18) " w18" else if (opts.expert_window == .w16_18) " w" ++ comptime format.Window.w16_18.resumeText() else "",
         if (opts.plan) |p| p.sha256[0..] else "none",
         opts.pin_pass,
         opts.min_rows,

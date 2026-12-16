@@ -2666,10 +2666,10 @@ test "pair1 window 18 CLI rate and codec limits" {
     _ = try expectParse(&.{ "pack", "--model", "m", "--out", "o", "--expert-codebook", "pair1", "--pair1-window", "16+18", "--experts-k", "2.75", "--drafter-experts-k", "2.5" });
 }
 
-test "pair1 window auto and 16+18 on either side of K2.75" {
+test "pair1 window auto and 16+18 on either side of K3" {
     const t = std.testing;
     for ([_][]const u8{ "16+18", "auto" }) |value| {
-        for ([_][]const u8{ "2.625", "2.75" }) |k| {
+        for ([_][]const u8{ "2.75", "3" }) |k| {
             const q = try expectParse(&.{ "quant", "--in", "a", "--out", "b", "--codebook", "pair1", "--pair1-window", value, "--k", k });
             try t.expectEqual(format.Window.w16_18, q.stq.dec.window);
             const p = try expectParse(&.{ "pack", "--model", "m", "--out", "o", "--expert-codebook", "pair1", "--pair1-window", value, "--experts-k", k });

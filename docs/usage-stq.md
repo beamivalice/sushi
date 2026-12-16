@@ -192,7 +192,7 @@ The file's `__metadata__` carries top-level provenance (`format`, `stq_version`,
 | `--codebook <name>` | `spec1` | `spec1` or `pair1` (`stq-` prefix accepted) |
 | `--codebook-table <name>` | auto | `spec1-w16`, `spec1-w15`, or `pair1-w16-v1` |
 | `--window <12..16>` | `16` | Trellis search window (`pair1` defaults to `16`) |
-| `--pair1-window <16\|18\|16+18\|auto>` | `16` | With PAIR1, `16+18` (alias `auto`) selects W16 through K2.625 and W18 from K2.75 for each bank, including mixed rate plans. Fixed `18` requires K2.75–4.0 throughout. The packed size stays the same. Both windows use `--pair1-i8-aware` for host and Metal search. |
+| `--pair1-window <16\|18\|16+18\|auto>` | `16` | With PAIR1, `16+18` (alias `auto`) selects W16 through K2.875 and W18 from K3 for each bank, including mixed rate plans. Fixed `18` requires K2.75–4.0 throughout. The packed size stays the same. Both windows use `--pair1-i8-aware` for host and Metal search. |
 | `--tile-order <order>` | `pair-major` | `pair-major` (16 KiB aligned `.trellis_pm`) or `pack` (`.trellis`) |
 | `--pair1-i8-aware <mode>` | `blend` | PAIR1 search in `quant` and `pack`. Use the FP16 and INT8 midpoint (`blend`), INT8 alone (`pure`), or legacy FP16 (`off`). The pack format and decoder stay the same. |
 | `--pin-pass <16..128>` | `64` | Tail-biting search pin pass width (multiple of 16; `128` = full) |

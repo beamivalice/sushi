@@ -135,7 +135,7 @@ guards, funnel/tile-major admission, and `NAX_TUNED` / `NAX_ULTRA_K6` dense-rows
   (even, odd) pair, which every reader does, and the generic one-tile reader decodes a weight through `exl3_slot`,
   which reads its partner's window. The 2^12 folds like STD1's. For `16+18`, single-rate dispatch resolves the physical width
   before binding the mask. Mixed-rate Metal kernels specialize mask `0x40000` at each constant N, selecting W16
-  below n44 and W18 from n44 through n64. The shared projection has its own physical mask.
+  below n48 and W18 from n48 through n64. The shared projection has its own physical mask.
 - **The lane, one-row, cooperative-rows and prefill-grid kernels serve the codebooks `Codebook.servesLaneFastPaths` names**
   (MCG, std1, spec1, pair1), each held to its own bytes.
 - **A shard's `__metadata__` stamp is CHECKED against `expert_quant` before upload**

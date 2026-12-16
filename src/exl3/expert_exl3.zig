@@ -148,9 +148,12 @@ pub const Window = enum(u8) {
     w18,
     w16_18,
 
+    const mixed_min_n = 48;
+
     pub fn effectiveForRate(self: Window, rate: Rate) Window {
         if (self != .w16_18) return self;
-        return if (rate.n >= 44) .w18 else .w16;
+        // Keep n44 (2.75 bpw) on 2-word W16; W18 needs 35 > 34 bits there and triggers a 3rd-word GEMV cliff.
+        return if (rate.n >= mixed_min_n) .w18 else .w16;
     }
 
     /// Numeric suffix for kernel names and persistent cache keys.
@@ -160,6 +163,11 @@ pub const Window = enum(u8) {
 
     pub fn text(self: Window) []const u8 {
         return if (self == .w16_18) "16+18" else @tagName(self)[1..];
+    }
+
+    /// A resumed conversion must use the same physical widths even when the wire spelling is unchanged.
+    pub fn resumeText(self: Window) []const u8 {
+        return if (self == .w16_18) "16+18@n" ++ std.fmt.comptimePrint("{d}", .{mixed_min_n}) else self.text();
     }
 
     pub fn jsonValue(self: Window) std.json.Value {
@@ -1383,9 +1391,11 @@ test "exl3 every supported codeword window has its own kernel slot" {
     for ([_]i64{ 8, 9, 10, 11, 12, 13, 14, 15, 16, 18 }) |w| {
         const win = Window.fromBits(w) orelse return error.TestUnexpectedResult;
         try t.expectEqual(@as(u8, @intCast(w)), win.bits());
+        try t.expectEqualStrings(win.text(), win.resumeText());
         try t.expect(!seen[win.index()]);
         seen[win.index()] = true;
     }
+    try t.expectEqualStrings("16+18@n48", Window.w16_18.resumeText());
     seen[Window.w16_18.index()] = true;
     for (seen) |s| try t.expect(s);
 }

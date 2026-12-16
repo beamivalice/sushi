@@ -2393,14 +2393,14 @@ test "pair1 window 16+18 specializes single codecs and keeps mixed selection in 
     const t = std.testing;
     const meta = CodecMeta.fromDecode(.{ .codebook = .pair1, .window = .w16_18 }, true);
     try t.expectEqual(meta.win, parseWindowBits("1618").?);
-    for ([_]u32{ 24, 42, 44, 48, 64 }) |n| {
+    for ([_]u32{ 24, 44, 46, 48, 64 }) |n| {
         var single: Resolved = .{};
         try t.expect(appendPrimarySingleCodec(&single, meta, n, .{ .mult = 0, .mask = 0 }));
         try t.expect(appendSecondaryCodec(&single, meta, n));
         var count: usize = 0;
         for (single.ints[0..single.n_ints]) |fc| {
             if (fc.index != common.fc_win_mask and fc.index != common.fc_b_win_mask) continue;
-            try t.expectEqual(@as(i32, if (n < 44) 0xffff else 0x3ffff), fc.value);
+            try t.expectEqual(@as(i32, if (n < 48) 0xffff else 0x3ffff), fc.value);
             count += 1;
         }
         try t.expectEqual(2, count);

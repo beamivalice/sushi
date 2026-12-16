@@ -218,9 +218,11 @@ stacked bank per projection with its own rate, read from its own trellis shape.
 - `tile_order` — `pair_major` when the routed trellises are stored `trellis_pm` ([tile order](#tile-order)); absent
   for the pack order. Any other value is `Exl3TileOrderUnsupported`.
 - `window` — the codeword width the search hashed, 8..16 or 18 for PAIR1 at even n = 44..64. **Absent means 16.**
-  PAIR1 also accepts `"window":"16+18"` across the full table. Each bank uses 16 bits at even n = 24..42
-  and 18 bits at even n = 44..64. A shard holding both widths stamps `16+18` and its widest K.
+  PAIR1 also accepts `"window":"16+18"` across the full table. Each bank uses 16 bits at even n = 24..46
+  and 18 bits at even n = 48..64. A shard holding both widths stamps `16+18` and its widest K.
   A single-width shard can stamp the physical width matching its K.
+  Re-encode older `16+18` packs that used W18 at n44 or n46 before loading them. A mixed stamp
+  records only the widest K and cannot distinguish the old cutoff from the current one.
   The same bitstream decodes to different weights at each width, so a window
   this build cannot decode is `Exl3WindowUnsupported`, never a fallback to 16.
 

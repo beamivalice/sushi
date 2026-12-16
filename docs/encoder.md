@@ -28,7 +28,7 @@ bento pack --model <source dir> --out <pack dir> [options]
 | `--drafter-k 4\|5\|6` | the trunk's | Hy4-Flash and DeepSeek-V4.1 only (refused by name elsewhere, `DrafterKUnsupported`; Step-5 MTP layers follow `--trunk-k` / K6 head): the rate of the drafter's banks, the DFly2 drafter's or the DSpark stages' trunk; see [Hy4-Flash](#hy4-flash) |
 | `--drafter-experts-k <K>` | 2 | DeepSeek-V4.1 only (refused by name elsewhere, `DrafterExpertsKDsv41Only`): the rate of the DSpark stages' routed experts on the PAIR1 grid, 1.5 to 4 in steps of 0.125 (`Pair1DrafterRateUnsupported` beyond, whatever `--expert-codebook` is) |
 | `--window <12..16>` | 16 | trellis search window for SPEC1 |
-| `--pair1-window <16\|18\|16+18\|auto>` | 16 | Fixed 18 requires K2.75–4. For mixed plans, `16+18` or `auto` selects 16 through K2.625 and 18 from K2.75 per bank. |
+| `--pair1-window <16\|18\|16+18\|auto>` | 16 | Fixed 18 requires K2.75–4. For mixed plans, `16+18` or `auto` selects 16 through K2.875 and 18 from K3 per bank. |
 | `--calib <file>` | built-in mix | calibration text |
 | `--calib-tokens <n>` | 65536 | calibration tokens, at least 2048 |
 | `--capture <dir>` | none | DeepSeek-V4.1, Hy4-Flash and Step-5, required for DeepSeek and one of three for Hy4-Flash and Step-5 (with `--identity-hessian`, `--synthetic-codes`); another arch refuses it: the `calib/` directory of a layer-major calibration capture (`mlp-in-LL.{bf16,f32}`, `route-LL.u16`, `trunk-LL.safetensors`, `trunk-head.safetensors`, plus DeepSeek's `dspark-in-37..39.bf16`, `../windows.jsonl`); see [DeepSeek-V4.1](#deepseek-v41) and [Step-5](#step5) |
@@ -47,7 +47,7 @@ bento pack --model <source dir> --out <pack dir> [options]
 | `--pin-pass <A>` | 64 | positions on each side of the wrap that the search's first pass covers, a multiple of 16 from 16 to 128; 128 is the full pass, a smaller A is faster and changes the pack bytes ([pin pass](#pin-pass)); `stq-pair1` counts A/2 pairs |
 | `--layer-cooldown <s>` | 0 | seconds the encoder rests (Qwen, GLM and MiMo only; Hy4-Flash, DeepSeek-V4.1 and Step-5 refuse it, as every flag only the generic driver reads, by name), CPU and GPU idle, after each written layer; 0 is no rest, and no rest length paid on an M5 Max (see Calibration capture); the pack bytes and the resume key do not depend on it, so a resumed run may change it |
 | `--cpu-threads <n>` | all cores | cap on the CPU count every pool is sized from (prep, target, feed, the trunk rounding and the search workers); at least 1, a value above the core count is the core count; the pack bytes do not depend on it |
-| `--resume` | off | continue an interrupted conversion in `--out` |
+| `--resume` | off | continue an interrupted conversion in `--out`. Mixed PAIR1 conversions started with the K2.75 cutoff must restart in a fresh directory. |
 
 A bad value or an unknown argument exits with an error before anything runs. So do a rate plan or `--experts-k` rate the
 search cannot run (odd, or below 1.5), a missing `--rate-plan` file (`RatePlanFileMissing`), and, for a run that reads them
