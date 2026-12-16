@@ -205,12 +205,13 @@ pub const SSMCacheEntry = struct {
     ssm_state: mlx.mlx_array, // [B, Hv, Dv, Dk]
     initialized: bool,
     /// PLD spec-decode capture: per-position SSM states recorded by the GDN
-    /// verify forward (`Trunk.spec_capture_ssm`). Shape [T, B, Hv, Dv, Dk]
-    /// where T = verify length. Lets partial-accept rollback pick the
-    /// accepted-position state WITHOUT a re-forward — the verify already ran the
-    /// (sequential, expensive on a 48-layer GatedDeltaNet trunk) recurrence, so
-    /// re-running it for the accepted prefix is pure waste. Null outside a
-    /// capturing verify; freed at the end of every `nextPld` round.
+    /// verify forward (`Trunk.spec_capture_ssm`). Shape [T-1, B, Hv, Dv, Dk]
+    /// where T = verify length (trimmed: full accept keeps live `ssm_state`).
+    /// Lets partial-accept rollback pick the accepted-position state WITHOUT a
+    /// re-forward — the verify already ran the (sequential, expensive on a
+    /// 48-layer GatedDeltaNet trunk) recurrence, so re-running it for the
+    /// accepted prefix is pure waste. Null outside a capturing verify; freed at
+    /// the end of every `nextPld` round.
     spec_state_seq: mlx.mlx_array = .{ .ctx = null },
     /// The verify that stored only its final state: what rollback replays the accepted rows from.
     /// Held instead of `spec_state_seq`, never beside it. Arch-owned via `ReplayVTable`.
@@ -336,9 +337,81 @@ pub const SSMCacheEntrySnapshot = struct {
     /// The (ngram_size - 1) tokens preceding this entry.
     ple_prev: [PLE_PREV_MAX]u32 = @splat(0),
     ple_prev_valid: bool = false,
+    /// True when `ssmSnapshotWith` failed to materialize/eval a live grouped row
+    /// and fell back to private handles (which may be stale relative to the group).
+    /// `ssmRestoreWith` refuses stale-fallback snapshots so exact rollback paths
+    /// cannot silently install pre-group state (`proof/ssm-gdn/CacheBoundary.lean`: `fallback_witness`).
+    grouped_stale_fallback: bool = false,
 };
 
+fn materializeGroupedSnapshot(src: *const SSMCacheEntry, s: mlx.mlx_stream, out: *SSMCacheEntrySnapshot) !bool {
+    const g = src.group orelse return false;
+    if (!g.live or src.group_layer >= g.layers.len) return false;
+    const m = g.layers[src.group_layer];
+    if (m.conv_state.ctx != null) {
+        const c = try ssmMaterializeLive(s, src, m.conv_state);
+        _ = mlx.mlx_array_free(out.conv_state);
+        out.conv_state = c;
+    }
+    if (m.ssm_state.ctx != null) {
+        const c = try ssmMaterializeLive(s, src, m.ssm_state);
+        _ = mlx.mlx_array_free(out.ssm_state);
+        out.ssm_state = c;
+    }
+    if (m.aux_state.ctx != null) {
+        const c = try ssmMaterializeLive(s, src, m.aux_state);
+        out.aux_state = c;
+    } else if (src.aux_state.ctx != null) {
+        out.aux_state = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_array_set(&out.aux_state, src.aux_state));
+    }
+    try ssmEvalHandles(&.{ out.conv_state, out.ssm_state, out.aux_state });
+    return true;
+}
+
+/// Exact snapshot: like `ssmSnapshot`, but propagates live grouped-row materialization/eval
+/// failures instead of falling back to potentially stale private handles
+/// (`proof/ssm-gdn/CacheBoundary.lean`: `fallback_witness`).
+pub fn ssmSnapshotExact(src: *const SSMCacheEntry, s: mlx.mlx_stream) !SSMCacheEntrySnapshot {
+    return ssmSnapshotExactWith(src, s, null);
+}
+
+pub fn ssmSnapshotExactWith(src: *const SSMCacheEntry, s: mlx.mlx_stream, hooks: ?*const AuxHooks) !SSMCacheEntrySnapshot {
+    const owned = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    defer if (owned) |w| w.end();
+    var out: SSMCacheEntrySnapshot = .{
+        .conv_state = mlx.mlx_array_new(),
+        .ssm_state = mlx.mlx_array_new(),
+        .initialized = src.initialized,
+    };
+    errdefer ssmSnapshotDeinit(&out);
+    const grouped = try materializeGroupedSnapshot(src, s, &out);
+    if (!grouped) {
+        if (src.conv_state.ctx != null) {
+            try mlx.check(mlx.mlx_array_set(&out.conv_state, src.conv_state));
+        }
+        if (src.ssm_state.ctx != null) {
+            try mlx.check(mlx.mlx_array_set(&out.ssm_state, src.ssm_state));
+        }
+        if (src.aux_state.ctx != null) {
+            out.aux_state = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_array_set(&out.aux_state, src.aux_state));
+        }
+    }
+    if (src.qsa_pooled.ctx != null) {
+        out.qsa_pooled = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_array_set(&out.qsa_pooled, src.qsa_pooled));
+    }
+    out.qsa_ratio = src.qsa_ratio;
+    out.qsa_rows = if (hooks) |h| h.history_rows(src) else src.qsa_hist_rows;
+    out.ple_prev = src.ple_prev;
+    out.ple_prev_valid = src.ple_prev_valid;
+    return out;
+}
+
 /// `s`: the caller's stream (the engine's on Sushi Cooler), on which a live group row is copied out.
+/// Best-effort: on a live group evaluation fault, falls back to private handles and marks
+/// `grouped_stale_fallback = true` so exact restore paths (`ssmRestoreWith`) reject it.
 pub fn ssmSnapshot(src: *const SSMCacheEntry, s: mlx.mlx_stream) SSMCacheEntrySnapshot {
     return ssmSnapshotWith(src, s, null);
 }
@@ -370,47 +443,19 @@ pub fn ssmSnapshotWith(src: *const SSMCacheEntry, s: mlx.mlx_stream, hooks: ?*co
     // rely on `try mlx.check(...)`.
     const had_error = mlx.errorPending();
     var grouped = false;
-    if (src.group) |g| {
-        if (g.live and src.group_layer < g.layers.len) {
-            const m = g.layers[src.group_layer];
-            const conv_ok = if (m.conv_state.ctx != null) blk: {
-                const c = ssmMaterializeLive(s, src, m.conv_state) catch break :blk false;
-                _ = mlx.mlx_array_free(out.conv_state);
-                out.conv_state = c;
-                break :blk true;
-            } else true;
-            const ssm_ok = if (m.ssm_state.ctx != null) blk: {
-                const c = ssmMaterializeLive(s, src, m.ssm_state) catch break :blk false;
-                _ = mlx.mlx_array_free(out.ssm_state);
-                out.ssm_state = c;
-                break :blk true;
-            } else true;
-            const aux_ok = if (m.aux_state.ctx != null) blk: {
-                const c = ssmMaterializeLive(s, src, m.aux_state) catch break :blk false;
-                out.aux_state = c;
-                break :blk true;
-            } else blk: {
-                if (src.aux_state.ctx != null) {
-                    out.aux_state = mlx.mlx_array_new();
-                    _ = mlx.mlx_array_set(&out.aux_state, src.aux_state);
-                }
-                break :blk true;
-            };
-            if (conv_ok and ssm_ok and aux_ok) {
-                if (ssmEvalHandles(&.{ out.conv_state, out.ssm_state, out.aux_state })) |_| {
-                    grouped = true;
-                } else |_| {}
-            }
-            if (!grouped) {
-                mlx.dropLatchedErrorUnless(had_error);
-                ssmSnapshotDeinit(&out);
-                out = .{
-                    .conv_state = mlx.mlx_array_new(),
-                    .ssm_state = mlx.mlx_array_new(),
-                    .initialized = src.initialized,
-                };
-            }
-        }
+    var stale_fallback = false;
+    if (materializeGroupedSnapshot(src, s, &out)) |was_grouped| {
+        grouped = was_grouped;
+    } else |_| {
+        stale_fallback = true;
+        mlx.dropLatchedErrorUnless(had_error);
+        ssmSnapshotDeinit(&out);
+        out = .{
+            .conv_state = mlx.mlx_array_new(),
+            .ssm_state = mlx.mlx_array_new(),
+            .initialized = src.initialized,
+            .grouped_stale_fallback = true,
+        };
     }
     if (!grouped) {
         if (src.conv_state.ctx != null) {
@@ -432,6 +477,7 @@ pub fn ssmSnapshotWith(src: *const SSMCacheEntry, s: mlx.mlx_stream, hooks: ?*co
     out.qsa_rows = if (hooks) |h| h.history_rows(src) else src.qsa_hist_rows;
     out.ple_prev = src.ple_prev;
     out.ple_prev_valid = src.ple_prev_valid;
+    out.grouped_stale_fallback = stale_fallback;
     return out;
 }
 
@@ -440,8 +486,26 @@ pub fn ssmSnapshotDeinit(snap: *SSMCacheEntrySnapshot) void {
     _ = mlx.mlx_array_free(snap.ssm_state);
     if (snap.aux_state.ctx != null) _ = mlx.mlx_array_free(snap.aux_state);
     if (snap.qsa_pooled.ctx != null) _ = mlx.mlx_array_free(snap.qsa_pooled);
+    snap.conv_state = .{ .ctx = null };
+    snap.ssm_state = .{ .ctx = null };
     snap.aux_state = .{ .ctx = null };
     snap.qsa_pooled = .{ .ctx = null };
+    snap.grouped_stale_fallback = false;
+}
+
+fn clearRestoredEntry(ent: *SSMCacheEntry, hooks: ?*const AuxHooks) void {
+    if (ent.conv_state.ctx != null) _ = mlx.mlx_array_free(ent.conv_state);
+    if (ent.ssm_state.ctx != null) _ = mlx.mlx_array_free(ent.ssm_state);
+    ent.conv_state = mlx.mlx_array_new();
+    ent.ssm_state = mlx.mlx_array_new();
+    ent.initialized = false;
+    if (hooks) |h| {
+        h.free_aux_state(ent);
+    } else {
+        freeEntryAuxDefault(ent);
+    }
+    ent.ple_prev = @splat(0);
+    ent.ple_prev_valid = false;
 }
 
 /// `s`: the caller's stream (the engine's on Sushi Cooler), on which a live group row is patched.
@@ -450,21 +514,51 @@ pub fn ssmRestore(dst: *SSMCacheEntry, snap: *const SSMCacheEntrySnapshot, s: ml
 }
 
 pub fn ssmRestoreWith(dst: *SSMCacheEntry, snap: *const SSMCacheEntrySnapshot, s: mlx.mlx_stream, hooks: ?*const AuxHooks) !void {
+    if (snap.grouped_stale_fallback) return error.SsmSnapshotStaleFallback;
     const owned = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
     defer if (owned) |w| w.end();
-    _ = mlx.mlx_array_free(dst.conv_state);
-    _ = mlx.mlx_array_free(dst.ssm_state);
-    dst.conv_state = mlx.mlx_array_new();
-    dst.ssm_state = mlx.mlx_array_new();
-    dst.initialized = snap.initialized;
+    // Stage every handle before mutating `dst` so a mid-layer MLX failure cannot leave
+    // half-installed recurrent state (e.g. `conv_state` updated while `ssm_state` is null).
+    var new_conv = mlx.mlx_array_new();
+    errdefer if (new_conv.ctx != null) {
+        _ = mlx.mlx_array_free(new_conv);
+    };
     // Mirror snapshot's per-field null guard — the snapshot may legitimately
     // have a null ssm_state or null conv_state.
     if (snap.conv_state.ctx != null) {
-        try mlx.check(mlx.mlx_array_set(&dst.conv_state, snap.conv_state));
+        try mlx.check(mlx.mlx_array_set(&new_conv, snap.conv_state));
     }
+    var new_ssm = mlx.mlx_array_new();
+    errdefer if (new_ssm.ctx != null) {
+        _ = mlx.mlx_array_free(new_ssm);
+    };
     if (snap.ssm_state.ctx != null) {
-        try mlx.check(mlx.mlx_array_set(&dst.ssm_state, snap.ssm_state));
+        try mlx.check(mlx.mlx_array_set(&new_ssm, snap.ssm_state));
     }
+    var new_aux: mlx.mlx_array = .{ .ctx = null };
+    errdefer if (new_aux.ctx != null) {
+        _ = mlx.mlx_array_free(new_aux);
+    };
+    if (snap.aux_state.ctx != null) {
+        new_aux = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_array_set(&new_aux, snap.aux_state));
+    }
+    var new_qsa_pooled: mlx.mlx_array = .{ .ctx = null };
+    errdefer if (new_qsa_pooled.ctx != null) {
+        _ = mlx.mlx_array_free(new_qsa_pooled);
+    };
+    if (snap.qsa_pooled.ctx != null) {
+        new_qsa_pooled = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_array_set(&new_qsa_pooled, snap.qsa_pooled));
+    }
+
+    _ = mlx.mlx_array_free(dst.conv_state);
+    _ = mlx.mlx_array_free(dst.ssm_state);
+    dst.conv_state = new_conv;
+    new_conv = .{ .ctx = null };
+    dst.ssm_state = new_ssm;
+    new_ssm = .{ .ctx = null };
+    dst.initialized = snap.initialized;
     // The aux state: REPLACED, never merged — the entry may hold the
     // previous request's key history.
     if (hooks) |h| {
@@ -472,20 +566,17 @@ pub fn ssmRestoreWith(dst: *SSMCacheEntry, snap: *const SSMCacheEntrySnapshot, s
     } else {
         freeEntryAuxDefault(dst);
     }
-    if (snap.aux_state.ctx != null) {
-        dst.aux_state = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_array_set(&dst.aux_state, snap.aux_state));
-    }
-    if (snap.qsa_pooled.ctx != null) {
-        dst.qsa_pooled = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_array_set(&dst.qsa_pooled, snap.qsa_pooled));
-    }
+    dst.aux_state = new_aux;
+    new_aux = .{ .ctx = null };
+    dst.qsa_pooled = new_qsa_pooled;
+    new_qsa_pooled = .{ .ctx = null };
     dst.qsa_ratio = snap.qsa_ratio;
     dst.ple_prev = snap.ple_prev;
     dst.ple_prev_valid = snap.ple_prev_valid;
     dst.qsa_hist_rows = snap.qsa_rows;
     if (hooks) |h| h.restore_aux(dst, snap);
     if (dst.group) |g| {
+        errdefer clearRestoredEntry(dst, hooks);
         try ssmPatchGroupRow(
             s,
             g,
@@ -588,9 +679,35 @@ pub fn splitSpecCaptures(s: mlx.mlx_stream, m: *const SSMCacheEntry, e: *SSMCach
 /// only `spec_conv_input`, whose leading `kernel-1` rows cannot be told from
 /// verify positions without it. Passing it explicitly is what lets one helper
 /// roll back both shapes.
-/// True when a verify left this entry's recurrent state recoverable at any accepted row.
+/// True when a verify left this entry's recurrent state recoverable at any partial accepted row.
 pub fn ssmHasSpecCapture(entry: *const SSMCacheEntry) bool {
     return entry.spec_state_seq.ctx != null or entry.spec_replay.held();
+}
+
+/// Bounds-checked capture predicate for speculative rollback
+/// (`proof/ssm-gdn/SsmRollback.lean`: `captured`, `final_absent`, `replay_exact`, `slice_exact`, `wrong_length_witness`):
+/// requires `verify_len >= 1`, `accepted < verify_len`, for `spec_state_seq` requires partial accept
+/// `1 + accepted < verify_len` and `accepted < captured_rows` (full acceptance must keep the live
+/// final state), and requires `spec_conv_input` length consistent with `verify_len` and `conv_state`.
+pub fn ssmCanRollbackCapture(entry: *const SSMCacheEntry, accepted: u32, verify_len: u32) bool {
+    if (!ssmHasSpecCapture(entry)) return false;
+    if (verify_len == 0 or verify_len > std.math.maxInt(c_int) or accepted >= verify_len) return false;
+    const t_len: c_int = @intCast(verify_len);
+    const acc: c_int = @intCast(accepted);
+    if (entry.spec_state_seq.ctx != null) {
+        const sh = mlx.getShape(entry.spec_state_seq);
+        if (sh.len != 5 or acc + 1 >= t_len or acc >= sh[0]) return false;
+        if (sh[0] != t_len - 1 and sh[0] != t_len) return false;
+    }
+    if (entry.spec_conv_input.ctx != null) {
+        const ci = mlx.getShape(entry.spec_conv_input);
+        if (ci.len != 3 or ci[1] <= t_len) return false;
+        if (entry.conv_state.ctx != null) {
+            const cs = mlx.getShape(entry.conv_state);
+            if (cs.len != 3 or cs[0] != ci[0] or cs[1] != ci[1] - t_len or cs[2] != ci[2]) return false;
+        }
+    }
+    return true;
 }
 
 pub fn ssmRollbackFromCapture(entry: *SSMCacheEntry, accepted: u32, verify_len: u32, s: mlx.mlx_stream) !void {
@@ -636,6 +753,41 @@ fn bothRingSlotsHeld(blocks: *const [2]?mlx.mlx_array, current_view: mlx.mlx_arr
 }
 
 pub fn ssmRollbackFromCaptureWith(entry: *SSMCacheEntry, accepted: u32, verify_len: u32, s: mlx.mlx_stream, hooks: ?*const AuxHooks) !void {
+    // Validate rollback bounds and capture shapes up front before mutating any state
+    // (`proof/ssm-gdn/SsmRollback.lean`: `captured`, `final_absent`, `replay_exact`, `slice_exact`, `wrong_length_witness`).
+    if (verify_len == 0 or verify_len > std.math.maxInt(c_int) or accepted >= verify_len) {
+        return error.SsmRollbackOutOfBounds;
+    }
+    const t_len: c_int = @intCast(verify_len);
+    const acc: c_int = @intCast(accepted);
+    if (entry.spec_ple_input.ctx != null) {
+        const ple_shape = mlx.getShape(entry.spec_ple_input);
+        if (ple_shape.len != 3 or ple_shape[1] <= t_len) return error.SsmRollbackShapeMismatch;
+        if (entry.spec_ple_len < verify_len) return error.SsmRollbackShapeMismatch;
+        const ctx_len: usize = @as(usize, entry.spec_ple_len) - @as(usize, verify_len);
+        if (ctx_len > entry.ple_prev.len or @as(usize, 1 + accepted) + ctx_len > entry.spec_ple_tokens.len) {
+            return error.SsmRollbackOutOfBounds;
+        }
+    }
+    if (entry.spec_state_seq.ctx != null) {
+        const seq_shape = mlx.getShape(entry.spec_state_seq);
+        if (seq_shape.len != 5) return error.SsmRollbackShapeMismatch;
+        // Full acceptance (`1 + accepted == verify_len`) must keep the live final state;
+        // `spec_state_seq` only holds partial-accept states `0..T-2`.
+        if (acc + 1 >= t_len or acc >= seq_shape[0]) return error.SsmRollbackOutOfBounds;
+        if (seq_shape[0] != t_len - 1 and seq_shape[0] != t_len) return error.SsmRollbackShapeMismatch;
+    }
+    if (entry.spec_conv_input.ctx != null) {
+        const ci_shape = mlx.getShape(entry.spec_conv_input);
+        if (ci_shape.len != 3 or ci_shape[1] <= t_len) return error.SsmRollbackShapeMismatch;
+        const km1 = ci_shape[1] - t_len;
+        if (entry.conv_state.ctx != null) {
+            const conv_shape = mlx.getShape(entry.conv_state);
+            if (conv_shape.len != 3 or conv_shape[0] != ci_shape[0] or conv_shape[1] != km1 or conv_shape[2] != ci_shape[2]) {
+                return error.SsmRollbackShapeMismatch;
+            }
+        }
+    }
     // Per-request aux state beside the recurrent pair. PLE layer: the conv
     // window + token history slice at 1+accepted (same shape as conv_state
     // below). Attention layer: arch-owned aux history rollback via `hooks`.
@@ -645,7 +797,7 @@ pub fn ssmRollbackFromCaptureWith(entry: *SSMCacheEntry, accepted: u32, verify_l
     var conv_done = false;
     if (entry.spec_ple_input.ctx != null) {
         const ci_shape = mlx.getShape(entry.spec_ple_input); // [B, state_len+T, hc*H]
-        const state_len = ci_shape[1] - @as(c_int, @intCast(verify_len));
+        const state_len = ci_shape[1] - t_len;
         const cstart: c_int = @intCast(1 + accepted);
         const start = [_]c_int{ 0, cstart, 0 };
         const stop = [_]c_int{ ci_shape[0], cstart + state_len, ci_shape[2] };
@@ -673,7 +825,6 @@ pub fn ssmRollbackFromCaptureWith(entry: *SSMCacheEntry, accepted: u32, verify_l
     } else if ((entry.aux_state.ctx != null or entry.qsa_pooled.ctx != null or entry.aux_ext.used()) and entry.conv_state.ctx == null) {
         if (hooks) |h| try h.rollback_aux(entry, accepted, verify_len, s);
     }
-    const acc: c_int = @intCast(accepted);
     if (entry.spec_state_seq.ctx == null and entry.spec_replay.held() and entry.spec_conv_input.ctx != null) {
         if (entry.spec_replay.hasReplayInto() and mlx.engine.isStream(s) and (entry.ssm_fixed[0] != null or entry.conv_fixed[0] != null)) {
             const pre_info = entry.spec_replay.preStateInfo();
@@ -815,7 +966,6 @@ pub fn ssmRollbackFromCaptureWith(entry: *SSMCacheEntry, accepted: u32, verify_l
             return error.FixedBlocksHeld;
         }
         const ci_shape = mlx.getShape(entry.spec_conv_input); // [B, (k-1)+T, conv_dim]
-        const t_len: c_int = @intCast(verify_len);
         const km1 = ci_shape[1] - t_len; // kernel - 1
         const cstart: c_int = @intCast(1 + accepted);
         const start = [_]c_int{ 0, cstart, 0 };
@@ -1120,18 +1270,23 @@ pub const SSMCheckpoint = struct {
     /// Explicit release flag so a 0-byte checkpoint (`release()` on empty/uninitialized layers) is still
     /// recognized as released by `isReleased()` instead of masquerading as a live checkpoint.
     released: bool = false,
+    /// Original layer slice parked by `release()` so `layers` becomes empty (rejecting any
+    /// low-level layer-count check) while `deinit(allocator)` still frees the allocation cleanly
+    /// (`proof/ssm-gdn/CacheBoundary.lean`: `released_witness`).
+    released_layers: []SSMCacheEntrySnapshot = &.{},
 
-    /// Frees the recurrent state, keeping the position.
+    /// Frees the recurrent state, keeping the position and clearing `layers.len` to 0 so
+    /// low-level layer-count checks can never accept a released checkpoint.
     pub fn release(self: *SSMCheckpoint) void {
         if (self.isReleased()) return;
         self.released_bytes = ssmCheckpointBytes(self);
         self.released = true;
         for (self.layers) |*l| {
             ssmSnapshotDeinit(l);
-            l.conv_state = mlx.mlx_array_new();
-            l.ssm_state = mlx.mlx_array_new();
             l.initialized = false;
         }
+        self.released_layers = self.layers;
+        self.layers = &[_]SSMCacheEntrySnapshot{};
     }
 
     pub fn isReleased(self: *const SSMCheckpoint) bool {
@@ -1140,8 +1295,10 @@ pub const SSMCheckpoint = struct {
 
     pub fn deinit(self: *SSMCheckpoint, allocator: std.mem.Allocator) void {
         for (self.layers) |*l| ssmSnapshotDeinit(l);
-        allocator.free(self.layers);
+        if (self.layers.len > 0) allocator.free(self.layers);
+        if (self.released_layers.len > 0) allocator.free(self.released_layers);
         self.layers = &[_]SSMCacheEntrySnapshot{};
+        self.released_layers = &[_]SSMCacheEntrySnapshot{};
         self.pos = 0;
         self.released_bytes = 0;
         self.released = false;
@@ -1400,6 +1557,7 @@ pub fn shareSsmCheckpoint(allocator: std.mem.Allocator, cp: *const SSMCheckpoint
         out.qsa_rows = src.qsa_rows;
         out.ple_prev = src.ple_prev;
         out.ple_prev_valid = src.ple_prev_valid;
+        out.grouped_stale_fallback = src.grouped_stale_fallback;
         layers[i] = out;
         built = i + 1;
     }
@@ -1422,9 +1580,19 @@ pub fn restoreSsmCheckpointWith(
     s: mlx.mlx_stream,
     hooks: ?*const AuxHooks,
 ) !void {
+    if (cp.isReleased()) return error.SsmCheckpointReleased;
     if (ssm_entries.len != cp.layers.len) return error.SsmCheckpointLayerMismatch;
+    var installed: usize = 0;
+    var patched_group = false;
+    errdefer {
+        for (ssm_entries[0..installed]) |*ent| clearRestoredEntry(ent, hooks);
+        if (patched_group) ssmDetachFromGroup(ssm_entries);
+    }
     for (ssm_entries, cp.layers) |*dst, *src| {
+        const has_group = dst.group != null;
         try ssmRestoreWith(dst, src, s, hooks);
+        if (has_group) patched_group = true;
+        installed += 1;
     }
 }
 
@@ -1838,11 +2006,20 @@ test "ssmEvalHandles returns an error on faulted mlx_eval and ssmSnapshot falls 
     var clean_snap = ssmSnapshot(&src, cpu);
     mlx.fault.sites.list = null;
     defer ssmSnapshotDeinit(&clean_snap);
+    try testing.expect(!clean_snap.grouped_stale_fallback);
     try mlx.check(mlx.mlx_array_eval(clean_snap.conv_state));
     const clean_conv = mlx.mlx_array_data_float32(clean_snap.conv_state) orelse return error.Unreadable;
     try testing.expectEqual(@as(f32, 99.0), clean_conv[0]);
     const eval_call: u64 = rec.items.len;
     try testing.expect(eval_call > 0);
+
+    // Exact snapshot without fault succeeds with live group values (99, 88).
+    var exact_ok = try ssmSnapshotExact(&src, cpu);
+    defer ssmSnapshotDeinit(&exact_ok);
+    try testing.expect(!exact_ok.grouped_stale_fallback);
+    try mlx.check(mlx.mlx_array_eval(exact_ok.conv_state));
+    const exact_conv = mlx.mlx_array_data_float32(exact_ok.conv_state) orelse return error.Unreadable;
+    try testing.expectEqual(@as(f32, 99.0), exact_conv[0]);
 
     mlx.fault.arm(eval_call);
     var fallback_snap = ssmSnapshot(&src, cpu);
@@ -1851,12 +2028,31 @@ test "ssmEvalHandles returns an error on faulted mlx_eval and ssmSnapshot falls 
     mlx.dropLatchedErrorUnless(false);
     defer ssmSnapshotDeinit(&fallback_snap);
     try testing.expect(fired);
+    try testing.expect(fallback_snap.grouped_stale_fallback);
     try mlx.check(mlx.mlx_array_eval(fallback_snap.conv_state));
     try mlx.check(mlx.mlx_array_eval(fallback_snap.ssm_state));
     const got_conv = mlx.mlx_array_data_float32(fallback_snap.conv_state) orelse return error.Unreadable;
     const got_ssm = mlx.mlx_array_data_float32(fallback_snap.ssm_state) orelse return error.Unreadable;
     try testing.expectEqualSlices(f32, &own_conv_data, got_conv[0..2]);
     try testing.expectEqualSlices(f32, &own_ssm_data, got_ssm[0..2]);
+
+    // Exact rollback paths refuse stale fallback snapshots (`proof/ssm-gdn/CacheBoundary.lean`: `fallback_witness`).
+    var restore_dst: SSMCacheEntry = .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false };
+    defer {
+        _ = mlx.mlx_array_free(restore_dst.conv_state);
+        _ = mlx.mlx_array_free(restore_dst.ssm_state);
+    }
+    try testing.expectError(error.SsmSnapshotStaleFallback, ssmRestore(&restore_dst, &fallback_snap, cpu));
+    try testing.expect(!restore_dst.initialized);
+
+    // `ssmSnapshotExact` propagates the fault instead of silently returning stale private handles (42, 7).
+    {
+        mlx.fault.arm(eval_call);
+        defer mlx.fault.disarm();
+        defer mlx.dropLatchedErrorUnless(false);
+        try testing.expectError(error.MlxError, ssmSnapshotExact(&src, cpu));
+        try testing.expect(mlx.fault.didFire());
+    }
 
     // Latching fault sweep across every mlx.check in the grouped path: fallback clears the newly latched error.
     var lk: u64 = 1;
@@ -1868,6 +2064,7 @@ test "ssmEvalHandles returns an error on faulted mlx_eval and ssmSnapshot falls 
         defer ssmSnapshotDeinit(&latched_snap);
         try testing.expect(!mlx.errorPending());
         if (!lfired) break;
+        try testing.expect(latched_snap.grouped_stale_fallback);
         try mlx.check(mlx.mlx_array_eval(latched_snap.conv_state));
         try mlx.check(mlx.mlx_array_eval(latched_snap.ssm_state));
         const lc = mlx.mlx_array_data_float32(latched_snap.conv_state) orelse return error.Unreadable;
@@ -1875,4 +2072,139 @@ test "ssmEvalHandles returns an error on faulted mlx_eval and ssmSnapshot falls 
         try testing.expectEqualSlices(f32, &own_conv_data, lc[0..2]);
         try testing.expectEqualSlices(f32, &own_ssm_data, ls[0..2]);
     }
+}
+
+test "SSMCheckpoint.release invalidates layer count and restoreSsmCheckpoint rejects it (CacheBoundary.released_witness)" {
+    // Anchored to `proof/ssm-gdn/CacheBoundary.lean`: `released_witness`, `release_still_fits`.
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+
+    const conv_data = [_]f32{42.0};
+    const ssm_data = [_]f32{7.0};
+    const layers = try testing.allocator.alloc(SSMCacheEntrySnapshot, 1);
+    layers[0] = .{
+        .conv_state = mlx.mlx_array_new_data(&conv_data, &[_]c_int{ 1, 1, 1 }, 3, .float32),
+        .ssm_state = mlx.mlx_array_new_data(&ssm_data, &[_]c_int{ 1, 1, 1, 1 }, 4, .float32),
+        .initialized = true,
+    };
+    var cp: SSMCheckpoint = .{ .pos = 128, .layers = layers };
+    defer cp.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(usize, 1), cp.layers.len);
+    cp.release();
+    try testing.expect(cp.isReleased());
+    try testing.expectEqual(@as(usize, 0), cp.layers.len);
+    try testing.expectEqual(@as(u64, 8), cp.released_bytes);
+
+    var dst = [_]SSMCacheEntry{.{
+        .conv_state = mlx.mlx_array_new(),
+        .ssm_state = mlx.mlx_array_new(),
+        .initialized = false,
+    }};
+    defer {
+        _ = mlx.mlx_array_free(dst[0].conv_state);
+        _ = mlx.mlx_array_free(dst[0].ssm_state);
+    }
+    try testing.expectError(error.SsmCheckpointReleased, restoreSsmCheckpoint(&dst, &cp, cpu));
+    try testing.expect(!dst[0].initialized);
+    try testing.expect(dst[0].conv_state.ctx == null);
+    try testing.expect(dst[0].ssm_state.ctx == null);
+
+    // Even a zero-layer target cannot install a released checkpoint.
+    var empty_dst: [0]SSMCacheEntry = .{};
+    try testing.expectError(error.SsmCheckpointReleased, restoreSsmCheckpoint(&empty_dst, &cp, cpu));
+
+    var shared = try shareSsmCheckpoint(testing.allocator, &cp);
+    defer shared.deinit(testing.allocator);
+    try testing.expect(shared.isReleased());
+    try testing.expectEqual(@as(usize, 0), shared.layers.len);
+}
+
+test "restoreSsmCheckpoint rolls back layers 0..k-1 on mid-layer failure (proof/ssm-gdn/CacheBoundary.lean)" {
+    // Anchored to `proof/ssm-gdn_report.md` hazard #5: if layer 0 succeeds and setting layer 1's
+    // conv or ssm handle fails, multi-layer install cleans up layer 0 and leaves no half-installed state.
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+
+    const c0 = [_]f32{ 1.0, 2.0 };
+    const s0 = [_]f32{ 3.0, 4.0 };
+    const c1 = [_]f32{ 5.0, 6.0 };
+    const s1 = [_]f32{ 7.0, 8.0 };
+    const layers = try testing.allocator.alloc(SSMCacheEntrySnapshot, 2);
+    layers[0] = .{
+        .conv_state = mlx.mlx_array_new_data(&c0, &[_]c_int{ 1, 1, 2 }, 3, .float32),
+        .ssm_state = mlx.mlx_array_new_data(&s0, &[_]c_int{ 1, 1, 1, 2 }, 4, .float32),
+        .initialized = true,
+    };
+    layers[1] = .{
+        .conv_state = mlx.mlx_array_new_data(&c1, &[_]c_int{ 1, 1, 2 }, 3, .float32),
+        .ssm_state = mlx.mlx_array_new_data(&s1, &[_]c_int{ 1, 1, 1, 2 }, 4, .float32),
+        .initialized = true,
+    };
+    var cp: SSMCheckpoint = .{ .pos = 64, .layers = layers };
+    defer cp.deinit(testing.allocator);
+
+    // Fault on checked call 3 (layer 1 conv_state) and call 4 (layer 1 ssm_state after layer 1 conv succeeded).
+    for ([_]u64{ 3, 4 }) |fail_at| {
+        var dst = [_]SSMCacheEntry{
+            .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false },
+            .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false },
+        };
+        defer for (&dst) |*e| {
+            _ = mlx.mlx_array_free(e.conv_state);
+            _ = mlx.mlx_array_free(e.ssm_state);
+        };
+        mlx.armLatchingFaultForTest(fail_at);
+        defer mlx.armLatchingFaultForTest(0);
+        defer mlx.dropLatchedErrorUnless(false);
+        try testing.expectError(error.MlxError, restoreSsmCheckpoint(&dst, &cp, cpu));
+        try testing.expect(mlx.latchingFaultFiredForTest());
+        for (&dst) |*e| {
+            try testing.expect(!e.initialized);
+            try testing.expect(e.conv_state.ctx == null);
+            try testing.expect(e.ssm_state.ctx == null);
+        }
+    }
+}
+
+test "ssmRollbackFromCapture enforces capture bounds and verify_len consistency (SsmRollback.wrong_length_witness)" {
+    // Anchored to `proof/ssm-gdn/SsmRollback.lean`: `captured`, `final_absent`, `wrong_length_witness`.
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+
+    const conv_init = [_]f32{ 14.0, 15.0, 16.0 };
+    const ssm_final = [_]f32{99.0};
+    const seq_vals = [_]f32{ 101.0, 102.0, 103.0 }; // T=4 trimmed capture -> 3 rows
+    const conv_in = [_]f32{ 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0 }; // h=3 + T=4 = 7 rows
+
+    var entry: SSMCacheEntry = .{
+        .conv_state = mlx.mlx_array_new_data(&conv_init, &[_]c_int{ 1, 3, 1 }, 3, .float32),
+        .ssm_state = mlx.mlx_array_new_data(&ssm_final, &[_]c_int{ 1, 1, 1, 1 }, 4, .float32),
+        .initialized = true,
+        .spec_state_seq = mlx.mlx_array_new_data(&seq_vals, &[_]c_int{ 3, 1, 1, 1, 1 }, 5, .float32),
+        .spec_conv_input = mlx.mlx_array_new_data(&conv_in, &[_]c_int{ 1, 7, 1 }, 3, .float32),
+    };
+    defer {
+        ssmFreeSpecCapture(&entry);
+        _ = mlx.mlx_array_free(entry.conv_state);
+        _ = mlx.mlx_array_free(entry.ssm_state);
+    }
+
+    // Full acceptance (accepted=3 for T=4) must keep the live state, never read row 3 of a 3-row capture.
+    try testing.expect(!ssmCanRollbackCapture(&entry, 3, 4));
+    try testing.expectError(error.SsmRollbackOutOfBounds, ssmRollbackFromCapture(&entry, 3, 4, cpu));
+
+    // `wrong_length_witness`: passing T=3 for actual T=4 and history 3 must fail instead of returning [11,12,13,14].
+    try testing.expect(!ssmCanRollbackCapture(&entry, 0, 3));
+    try testing.expectError(error.SsmRollbackShapeMismatch, ssmRollbackFromCapture(&entry, 0, 3, cpu));
+
+    // Valid partial accept (accepted=0, T=4) returns conv_state=[11,12,13] and ssm_state=101.
+    try testing.expect(ssmCanRollbackCapture(&entry, 0, 4));
+    try ssmRollbackFromCapture(&entry, 0, 4, cpu);
+    try mlx.check(mlx.mlx_array_eval(entry.conv_state));
+    try mlx.check(mlx.mlx_array_eval(entry.ssm_state));
+    const got_conv = (mlx.mlx_array_data_float32(entry.conv_state) orelse return error.Unreadable)[0..3];
+    const got_ssm = (mlx.mlx_array_data_float32(entry.ssm_state) orelse return error.Unreadable)[0..1];
+    try testing.expectEqualSlices(f32, &.{ 11.0, 12.0, 13.0 }, got_conv);
+    try testing.expectEqualSlices(f32, &.{101.0}, got_ssm);
 }

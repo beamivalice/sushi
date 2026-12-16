@@ -3170,7 +3170,7 @@ test "on Sushi Cooler qwen4 ledgerTerms covers every Metal pool buffer reserveFo
         cfg.dflash.loaded = dflash_on;
         const has_mtp = bills_policy.mtpHeadDefaultOn(&cfg);
         if (dflash_on) {
-            try t.expectEqual(@as(u64, @import("../sampler_draw.zig").max_rows), qwen4_gdn.specStateSlotsFor(&cfg));
+            try t.expectEqual(@as(u64, @import("../sampler_draw.zig").max_rows - 1), qwen4_gdn.specStateSlotsFor(&cfg));
         }
 
         for ([_]bool{ true, false }) |score_fused| {

@@ -1063,7 +1063,7 @@ pub const VerifyRollback = struct {
             xfm.allocator.free(states);
         }
         for (entries, states) |*entry, *saved| {
-            var snap = ssm_cache.ssmSnapshotWith(entry, xfm.s, prefix_arch.aux.ssm_hooks);
+            var snap = try ssm_cache.ssmSnapshotExactWith(entry, xfm.s, prefix_arch.aux.ssm_hooks);
             errdefer ssmSnapshotDeinit(&snap);
             const qsa = try prefix_arch.aux.verifyQsaCapture(xfm.allocator, entry, &snap, xfm.s);
             saved.* = .{

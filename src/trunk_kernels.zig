@@ -34,18 +34,18 @@ const ModelConfig = model_mod.ModelConfig;
 //     three lines.
 //
 //   `capture_seq` — spec-decode support, used ONLY on the verify forward (small
-//     T). Besides the FINAL state (`state_out`, written from registers like the
-//     stock kernel) it records the state after every INTERMEDIATE timestep into
-//     `state_seq` ([T, B, Hv, Dv, Dk]), so partial-accept rollback restores the
-//     accepted position by SLICING — no re-forward of the accepted prefix (the
+//     T >= 2). Besides the FINAL state (`state_out`, written from registers like
+//     the stock kernel) it records the state after every INTERMEDIATE timestep
+//     into `state_seq` ([T-1, B, Hv, Dv, Dk]), so partial-accept rollback restores
+//     the accepted position by SLICING — no re-forward of the accepted prefix (the
 //     costly part on a 48-layer trunk). Decode and prefill never pay for it.
 //     `seq_stride` = (B*Hv)*Dv*Dk = the per-timestep element stride into
 //     `state_seq` (passed as a scalar, mirroring `T`).
-//     Capture-tail trim: state_seq[T-1] is deliberately NEVER written — a
-//     partial accept reads index `accepted` <= T-2 (index T-1 would be a full
-//     accept, which keeps `state_out` via the normal flow), so the last row was
-//     a redundant global write + forced the engine's final state to be a slice
-//     VIEW pinning the whole [T,...] capture buffer across rounds.
+//     Capture-tail trim (`proof/ssm-gdn/SsmRollback.lean`: `stock_trim`,
+//     `trimmed_saving`): only rows `0..T-2` (`t + 1 < T`) are allocated and
+//     written — a partial accept reads index `accepted <= T-2` (index `T-1` would
+//     be a full accept, which keeps `state_out` via the normal flow), saving one
+//     full recurrent state matrix per layer and avoiding a redundant global write.
 pub fn gdnKernelSource(comptime vectorized: bool, comptime capture_seq: bool) [:0]const u8 {
     const g_setup = if (vectorized)
         "auto g_ = g + (b_idx * T * Hv + hv_idx) * Dk;"
