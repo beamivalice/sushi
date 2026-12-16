@@ -91,15 +91,21 @@ pub const CommittedArgmax = struct {
 pub fn verifyArgmax(logits: mlx.mlx_array, mask: ?mlx.mlx_array, s: mlx.mlx_stream) !CommittedArgmax {
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
+    const neg_inf = try scalarLike(-std.math.inf(f32), logits, s);
+    defer _ = mlx.mlx_array_free(neg_inf);
+    var not_nan = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(not_nan);
+    try mlx.check(mlx.mlx_equal(&not_nan, logits, logits, s));
+    var clean = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(clean);
+    try mlx.check(mlx.mlx_where(&clean, not_nan, logits, neg_inf, s));
     if (mask) |m| {
-        const neg_inf = try scalarLike(-std.math.inf(f32), logits, s);
-        defer _ = mlx.mlx_array_free(neg_inf);
         var masked = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(masked);
-        try mlx.check(mlx.mlx_where(&masked, m, neg_inf, logits, s));
+        try mlx.check(mlx.mlx_where(&masked, m, neg_inf, clean, s));
         try mlx.check(mlx.mlx_argmax_axis(&out, masked, 2, false, s));
     } else {
-        try mlx.check(mlx.mlx_argmax_axis(&out, logits, 2, false, s));
+        try mlx.check(mlx.mlx_argmax_axis(&out, clean, 2, false, s));
     }
     return .{ .arr = out };
 }

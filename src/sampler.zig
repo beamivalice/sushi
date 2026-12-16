@@ -235,11 +235,63 @@ pub fn suppressLine(buf: []u8, masked: []const u32, flagged: []const tokenizer_m
     }) catch buf[0..0];
 }
 
-/// `out = where(mask, -inf, logits)` — the masked lanes get EXACTLY -inf
-/// (never an additive -inf, whose 0×-inf/NaN edge the parity rules exist
-/// for). `[V]` broadcasts over both `[1, V]` and `[1, 1, V]` logits.
+/// Scalar `v` in `like`'s dtype, so masking or sanitizing bf16/f16 logits never silently widens them to f32.
+fn scalarLike(v: f32, like: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
+    const raw = try mlx.newFloat(v);
+    const dt = mlx.mlx_array_dtype(like);
+    if (dt == .float32) return raw;
+    defer _ = mlx.mlx_array_free(raw);
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_astype(&out, raw, dt, s));
+    return out;
+}
+
+/// Largest finite value representable in `dt`, so clamping `+inf` never overflows back to `+inf`
+/// when cast to `.float16` or `.bfloat16`.
+fn dtypeMaxFinite(dt: mlx.mlx_dtype) f32 {
+    return switch (dt) {
+        .float16 => @as(f32, std.math.floatMax(f16)),
+        .bfloat16 => @bitCast(@as(u32, 0x7F7F_0000)),
+        else => std.math.floatMax(f32),
+    };
+}
+
+/// Replace `NaN` logits with `-inf` in their own dtype so argmax/ranking never lets `NaN`
+/// win over finite logits.
+pub fn sanitizeNaN(res: *mlx.mlx_array, logits: mlx.mlx_array, s: mlx.mlx_stream) !void {
+    const neg_inf = try scalarLike(-std.math.inf(f32), logits, s);
+    defer _ = mlx.mlx_array_free(neg_inf);
+    var not_nan = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(not_nan);
+    try mlx.check(mlx.mlx_equal(&not_nan, logits, logits, s));
+    try mlx.check(mlx.mlx_where(res, not_nan, logits, neg_inf, s));
+}
+
+/// Sanitize logits in their own dtype: `NaN -> -inf` and `+inf -> max_finite(dtype)`
+/// (matching `sampler_draw`'s `sushi_draw_val` / `spec/commit`), so softmax, nucleus, min-p,
+/// and MLX categorical never emit `NaN` or draw corrupt ids.
+pub fn sanitizeLogits(res: *mlx.mlx_array, logits: mlx.mlx_array, s: mlx.mlx_stream) !void {
+    var clean = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(clean);
+    try sanitizeNaN(&clean, logits, s);
+    const max_val = try scalarLike(dtypeMaxFinite(mlx.mlx_array_dtype(logits)), logits, s);
+    defer _ = mlx.mlx_array_free(max_val);
+    try mlx.check(mlx.mlx_minimum(res, clean, max_val, s));
+}
+
+fn argmaxAxis(res: *mlx.mlx_array, logits: mlx.mlx_array, axis: c_int, s: mlx.mlx_stream) !void {
+    var clean = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(clean);
+    try sanitizeNaN(&clean, logits, s);
+    try mlx.check(mlx.mlx_argmax_axis(res, clean, axis, false, s));
+}
+
+/// `out = where(mask, -inf, logits)` — the masked lanes get EXACTLY -inf in `logits`'s own dtype
+/// (never an additive -inf, whose 0×-inf/NaN edge the parity rules exist for, and never widening
+/// bf16/f16 logits to f32). `[V]` broadcasts over both `[1, V]` and `[1, 1, V]` logits.
 pub fn applySuppressMask(out: *mlx.mlx_array, logits: mlx.mlx_array, mask: mlx.mlx_array, s: mlx.mlx_stream) !void {
-    const neg_inf = try mlx.newFloat(-std.math.inf(f32));
+    const neg_inf = try scalarLike(-std.math.inf(f32), logits, s);
     defer _ = mlx.mlx_array_free(neg_inf);
     try mlx.check(mlx.mlx_where(out, mask, neg_inf, logits, s));
 }
@@ -357,13 +409,20 @@ fn filteredProbsRows(owned_rows: mlx.mlx_array, sampling: SamplingParams, s: mlx
     // bypass division so direct calls never request `0/0`, `1/0`, or `-inf / +inf = NaN`, and
     // emit the exact rank-0 greedy one-hot distribution.
     if (isGreedyTemperature(sampling.temperature)) {
+        {
+            var clean = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(clean);
+            try sanitizeLogits(&clean, current, s);
+            _ = mlx.mlx_array_free(current);
+            current = clean;
+        }
         var top1 = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(top1);
         try applyTopK(&top1, current, 1, s);
         _ = mlx.mlx_array_free(current);
         current = top1;
     } else {
-        // Apply temperature → top-k → top-p → min-p (same order as `sampleTokenLazy`).
+        // Apply temperature → sanitize → top-k → top-p → min-p (same order as `sampleTokenLazy`).
         if (sampling.temperature != 1.0) {
             const t = try mlx.newFloat(sampling.temperature);
             defer _ = mlx.mlx_array_free(t);
@@ -372,6 +431,13 @@ fn filteredProbsRows(owned_rows: mlx.mlx_array, sampling: SamplingParams, s: mlx
             try mlx.check(mlx.mlx_divide(&scaled, current, t, s));
             _ = mlx.mlx_array_free(current);
             current = scaled;
+        }
+        {
+            var clean = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(clean);
+            try sanitizeLogits(&clean, current, s);
+            _ = mlx.mlx_array_free(current);
+            current = clean;
         }
         if (filters(sampling)) {
             var masked = mlx.mlx_array_new();
@@ -776,11 +842,14 @@ pub fn drawRowsLogProbs(logp2d: mlx.mlx_array, sampling: SamplingParams, s: mlx.
         for (keys[0..n], 0..) |*k, j| k.* = random.drawKey(root ^ (@as(u64, j) *% row_salt), sampling.draw);
         return sampler_draw.rows(logp2d, 1.0, 1.0, 0, 0, keys[0..n], s);
     }
+    var clean = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(clean);
+    try sanitizeLogits(&clean, logp2d, s);
     var sampled = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(sampled);
     const key = try seedKey(sampling);
     defer _ = mlx.mlx_array_free(key);
-    try mlx.check(mlx.mlx_random_categorical(&sampled, logp2d, -1, key, s));
+    try mlx.check(mlx.mlx_random_categorical(&sampled, clean, -1, key, s));
     return sampled;
 }
 
@@ -938,7 +1007,7 @@ pub fn sampleTokenLazy(logits_in: mlx.mlx_array, sampling: SamplingParams, s: ml
     if (seq_len == 1 and isGreedyTemperature(sampling.temperature)) {
         var result = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(result);
-        try mlx.check(mlx.mlx_argmax_axis(&result, logits, -1, false, s));
+        try argmaxAxis(&result, logits, -1, s);
         return result;
     }
 
@@ -966,7 +1035,7 @@ pub fn sampleTokenLazy(logits_in: mlx.mlx_array, sampling: SamplingParams, s: ml
     if (isGreedyTemperature(sampling.temperature)) {
         var result = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(result);
-        try mlx.check(mlx.mlx_argmax_axis(&result, current, -1, false, s));
+        try argmaxAxis(&result, current, -1, s);
         _ = mlx.mlx_array_free(current);
         current = .{ .ctx = null };
         return result;
@@ -1152,7 +1221,7 @@ pub fn sampleRowsLazy(row_logits: []const mlx.mlx_array, params: []const Samplin
     if (sampleRowsAllGreedy(params)) {
         var result = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(result);
-        try mlx.check(mlx.mlx_argmax_axis(&result, current, -1, false, s));
+        try argmaxAxis(&result, current, -1, s);
         _ = mlx.mlx_array_free(current);
         owned = false;
         return result;
@@ -1181,11 +1250,9 @@ pub fn sampleRowsLazy(row_logits: []const mlx.mlx_array, params: []const Samplin
         current = next;
     }
 
-    const key = try seedKey(p0);
-    defer _ = mlx.mlx_array_free(key);
     var sampled = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(sampled);
-    try mlx.check(mlx.mlx_random_categorical(&sampled, current, -1, key, s));
+    try categorical(&sampled, current, p0, s);
     _ = mlx.mlx_array_free(current);
     owned = false;
     return sampled;
@@ -1193,9 +1260,12 @@ pub fn sampleRowsLazy(row_logits: []const mlx.mlx_array, params: []const Samplin
 
 /// One draw from the filtered logits `row` on MLX, under `seedKey`.
 pub fn categorical(res: *mlx.mlx_array, row: mlx.mlx_array, sampling: SamplingParams, s: mlx.mlx_stream) !void {
+    var clean = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(clean);
+    try sanitizeLogits(&clean, row, s);
     const key = try seedKey(sampling);
     defer _ = mlx.mlx_array_free(key);
-    return mlx.check(mlx.mlx_random_categorical(res, row, -1, key, s));
+    return mlx.check(mlx.mlx_random_categorical(res, clean, -1, key, s));
 }
 
 /// The engine's sampled draws of `rows2d` (`[rows, vocab]`, masked and penalized, before temperature): row j under the
@@ -1263,11 +1333,14 @@ fn drawRowsEach(logp2d: mlx.mlx_array, draws: []const SamplingParams, s: mlx.mlx
         }
         return concatLogitRows(chunks[0..n_chunks], s);
     }
+    var clean = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(clean);
+    try sanitizeLogits(&clean, logp2d, s);
     var sampled = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(sampled);
     const key = try seedKey(draws[0]);
     defer _ = mlx.mlx_array_free(key);
-    try mlx.check(mlx.mlx_random_categorical(&sampled, logp2d, -1, key, s));
+    try mlx.check(mlx.mlx_random_categorical(&sampled, clean, -1, key, s));
     return sampled;
 }
 
@@ -1419,7 +1492,7 @@ pub fn applyGrammarMask(allocator: std.mem.Allocator, res: *mlx.mlx_array, logit
     };
     defer _ = mlx.mlx_array_free(mask_arr);
 
-    const neg_inf = try mlx.newFloat(-std.math.inf(f32));
+    const neg_inf = try scalarLike(-std.math.inf(f32), logits, s);
     defer _ = mlx.mlx_array_free(neg_inf);
 
     try mlx.check(mlx.mlx_where(res, mask_arr, logits, neg_inf, s));
@@ -1432,7 +1505,7 @@ pub fn applyRowMasks(res: *mlx.mlx_array, logits: mlx.mlx_array, masks: []const 
     const shape = [_]c_int{ 1, @intCast(rows), @intCast(vocab) };
     const mask_arr = try mlx.newData(@ptrCast(masks.ptr), &shape, .bool_);
     defer _ = mlx.mlx_array_free(mask_arr);
-    const neg_inf = try mlx.newFloat(-std.math.inf(f32));
+    const neg_inf = try scalarLike(-std.math.inf(f32), logits, s);
     defer _ = mlx.mlx_array_free(neg_inf);
     try mlx.check(mlx.mlx_where(res, mask_arr, logits, neg_inf, s));
 }
@@ -1485,11 +1558,18 @@ pub fn sliceLastAxis(res: *mlx.mlx_array, a: mlx.mlx_array, start: usize, stop: 
 /// Both filters and both of their routes rank through here, which is what makes a
 /// shortlist cutoff agree with the whole row's on a tie-heavy row. Pinned by
 /// `sampler ranks break ties by the lowest original index`.
-pub fn ranksDescending(res: *mlx.mlx_array, a: mlx.mlx_array, s: mlx.mlx_stream) !void {
+fn ranksDescendingClean(res: *mlx.mlx_array, a: mlx.mlx_array, s: mlx.mlx_stream) !void {
     var neg = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(neg);
     try mlx.check(mlx.mlx_negative(&neg, a, s));
     try mlx.check(mlx.mlx_argsort_axis(res, neg, -1, s));
+}
+
+pub fn ranksDescending(res: *mlx.mlx_array, a: mlx.mlx_array, s: mlx.mlx_stream) !void {
+    var clean = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(clean);
+    try sanitizeNaN(&clean, a, s);
+    return ranksDescendingClean(res, clean, s);
 }
 
 /// Candidate-chunk width for `topRanksDescending`: cost is one sort of
@@ -1522,6 +1602,24 @@ pub fn topRanksDescending(
     const v: usize = @intCast(shape[shape.len - 1]);
     const want: usize = @min(@as(usize, m), v);
     if (want == 0) return error.EmptyShortlist;
+    var clean = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(clean);
+    try sanitizeNaN(&clean, logits, s);
+    return topRanksDescendingClean(vals, ids, clean, m, s);
+}
+
+fn topRanksDescendingClean(
+    vals: *mlx.mlx_array,
+    ids: *mlx.mlx_array,
+    logits: mlx.mlx_array,
+    m: u32,
+    s: mlx.mlx_stream,
+) !void {
+    const shape = mlx.getShape(logits);
+    if (shape.len == 0 or shape.len > SAMPLER_MAX_NDIM) return error.UnsupportedSamplerRank;
+    const v: usize = @intCast(shape[shape.len - 1]);
+    const want: usize = @min(@as(usize, m), v);
+    if (want == 0) return error.EmptyShortlist;
     const chunk = if (want == nucleus_width and v > want) @min(shortlistChunkWidth(v, want), (v - 1) / want) else shortlistChunkWidth(v, want);
     const groups = (v + chunk - 1) / chunk;
 
@@ -1529,16 +1627,13 @@ pub fn topRanksDescending(
     if (want >= v or want * chunk >= v) {
         var order = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(order);
-        try ranksDescending(&order, logits, s);
+        try ranksDescendingClean(&order, logits, s);
         try sliceLastAxis(ids, order, 0, want, s);
         return mlx.check(mlx.mlx_take_along_axis(vals, logits, ids.*, -1, s));
     }
 
-    const neg_inf_f32 = try mlx.newFloat(-std.math.inf(f32));
-    defer _ = mlx.mlx_array_free(neg_inf_f32);
-    var neg_inf_dt = mlx.mlx_array_new();
+    const neg_inf_dt = try scalarLike(-std.math.inf(f32), logits, s);
     defer _ = mlx.mlx_array_free(neg_inf_dt);
-    try mlx.check(mlx.mlx_astype(&neg_inf_dt, neg_inf_f32, mlx.mlx_array_dtype(logits), s));
 
     // Pad the last chunk with -inf so the reshape is exact.
     var padded = mlx.mlx_array_new();
@@ -1561,18 +1656,9 @@ pub fn topRanksDescending(
     defer _ = mlx.mlx_array_free(blk);
     try mlx.check(mlx.mlx_reshape(&blk, padded, &dims, lead + 2, s));
 
-    // Sanitize NaN -> -inf before per-chunk max so a single NaN sibling never
-    // poisons chunk_max to NaN and drops a winning chunk.
-    var blk_not_nan = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(blk_not_nan);
-    try mlx.check(mlx.mlx_equal(&blk_not_nan, blk, blk, s));
-    var blk_clean = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(blk_clean);
-    try mlx.check(mlx.mlx_where(&blk_clean, blk_not_nan, blk, neg_inf_dt, s));
-
     var chunk_max = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(chunk_max);
-    try mlx.check(mlx.mlx_max_axis(&chunk_max, blk_clean, -1, false, s));
+    try mlx.check(mlx.mlx_max_axis(&chunk_max, blk, -1, false, s));
 
     // Chunks ranked by max, ties by lowest chunk id. A tie group's contributing
     // chunks are a PREFIX of its ascending-id list — a lower id holds a lower
@@ -1580,7 +1666,7 @@ pub fn topRanksDescending(
     // shortlist equal to the whole row's ranking.
     var chunk_ranks = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(chunk_ranks);
-    try ranksDescending(&chunk_ranks, chunk_max, s);
+    try ranksDescendingClean(&chunk_ranks, chunk_max, s);
     var picked = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(picked);
     try sliceLastAxis(&picked, chunk_ranks, 0, want, s);
@@ -1634,7 +1720,7 @@ pub fn topRanksDescending(
 
     var cand_ranks = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(cand_ranks);
-    try ranksDescending(&cand_ranks, cand_vals, s);
+    try ranksDescendingClean(&cand_ranks, cand_vals, s);
     var sel = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(sel);
     try sliceLastAxis(&sel, cand_ranks, 0, want, s);
@@ -1652,12 +1738,15 @@ pub fn applyTopK(res: *mlx.mlx_array, logits: mlx.mlx_array, k: u32, s: mlx.mlx_
     if (shape.len == 0 or shape.len > SAMPLER_MAX_NDIM) return error.UnsupportedSamplerRank;
     const v: usize = @intCast(shape[shape.len - 1]);
     if (k == 0 or k >= v) return mlx.check(mlx.mlx_array_set(res, logits));
+    var clean = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(clean);
+    try sanitizeNaN(&clean, logits, s);
     var vals = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(vals);
     var ids = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(ids);
-    try topRanksDescending(&vals, &ids, logits, k, s);
-    try keepByIndex(res, logits, ids, s);
+    try topRanksDescendingClean(&vals, &ids, clean, k, s);
+    try keepByIndex(res, clean, ids, s);
 }
 
 /// Mask `logits` to -inf everywhere except the per-row `keep_idx` columns.
@@ -1671,7 +1760,7 @@ pub fn keepByIndex(res: *mlx.mlx_array, logits: mlx.mlx_array, keep_idx: mlx.mlx
     var mask = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(mask);
     try mlx.check(mlx.mlx_put_along_axis(&mask, zeros, keep_idx, t, -1, s));
-    const neg_inf = try mlx.newFloat(-std.math.inf(f32));
+    const neg_inf = try scalarLike(-std.math.inf(f32), logits, s);
     defer _ = mlx.mlx_array_free(neg_inf);
     try mlx.check(mlx.mlx_where(res, mask, logits, neg_inf, s));
 }
@@ -1717,19 +1806,11 @@ fn applyMinP(res: *mlx.mlx_array, logits: mlx.mlx_array, min_p: f32, s: mlx.mlx_
     var vals = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(vals);
     try mlx.check(mlx.mlx_astype(&vals, logits, .float32, s));
-    const neg_inf = try mlx.newFloat(-std.math.inf(f32));
-    defer _ = mlx.mlx_array_free(neg_inf);
-    var not_nan = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(not_nan);
-    try mlx.check(mlx.mlx_equal(&not_nan, vals, vals, s));
-    var clean = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(clean);
-    try mlx.check(mlx.mlx_where(&clean, not_nan, vals, neg_inf, s));
-    const max_f32 = try mlx.newFloat(std.math.floatMax(f32));
-    defer _ = mlx.mlx_array_free(max_f32);
     var clamped = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(clamped);
-    try mlx.check(mlx.mlx_minimum(&clamped, clean, max_f32, s));
+    try sanitizeLogits(&clamped, vals, s);
+    const neg_inf = try mlx.newFloat(-std.math.inf(f32));
+    defer _ = mlx.mlx_array_free(neg_inf);
     var top = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(top);
     try mlx.check(mlx.mlx_max_axis(&top, clamped, -1, true, s));
@@ -1771,14 +1852,17 @@ pub fn applyTopPRoute(res: *mlx.mlx_array, logits: mlx.mlx_array, top_p: f32, nu
     const v: usize = @intCast(shape[shape.len - 1]);
     const bounded = nucleus_bound > 0 and nucleus_bound < v;
     const cutoff = @max(top_p, std.math.floatMin(f32));
+    var clean = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(clean);
+    try sanitizeLogits(&clean, logits, s);
     // Cooler draws have their own fused kernel. Never force an evaluation
     // inside an engine stream. MLX pays one scalar readback for the batch.
     if (allow_shortlist and !bounded and v > nucleus_width and v <= 524288 and
         std.math.isFinite(top_p) and !mlx.engine.isStream(s))
     {
-        if (try tryNucleus(res, logits, cutoff, v, s)) return true;
+        if (try tryNucleus(res, clean, cutoff, v, s)) return true;
     }
-    try rankedNucleus(res, logits, cutoff, if (bounded) nucleus_bound else 0, s);
+    try rankedNucleus(res, clean, cutoff, if (bounded) nucleus_bound else 0, s);
     return false;
 }
 
@@ -1787,7 +1871,7 @@ fn tryNucleus(res: *mlx.mlx_array, logits: mlx.mlx_array, cutoff: f32, v: usize,
     defer _ = mlx.mlx_array_free(vals);
     var ids = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(ids);
-    try topRanksDescending(&vals, &ids, logits, nucleus_width, s);
+    try topRanksDescendingClean(&vals, &ids, logits, nucleus_width, s);
 
     // Normalize before gathering. Subtracting a rounded logsumexp can
     // destroy the entire fractional part for large common logit offsets.
@@ -1850,9 +1934,9 @@ fn rankedNucleus(res: *mlx.mlx_array, logits: mlx.mlx_array, top_p: f32, nucleus
     var ids = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(ids);
     if (nucleus_bound != 0) {
-        try topRanksDescending(&vals, &ids, logits, nucleus_bound, s);
+        try topRanksDescendingClean(&vals, &ids, logits, nucleus_bound, s);
     } else {
-        try ranksDescending(&ids, logits, s);
+        try ranksDescendingClean(&ids, logits, s);
         try mlx.check(mlx.mlx_take_along_axis(&vals, logits, ids, -1, s));
     }
 
@@ -1890,7 +1974,7 @@ fn scatterNucleus(res: *mlx.mlx_array, logits: mlx.mlx_array, ids: mlx.mlx_array
     var mask = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(mask);
     try mlx.check(mlx.mlx_put_along_axis(&mask, zeros, ids, in_nucleus, -1, s));
-    const neg_inf = try mlx.newFloat(-std.math.inf(f32));
+    const neg_inf = try scalarLike(-std.math.inf(f32), logits, s);
     defer _ = mlx.mlx_array_free(neg_inf);
     try mlx.check(mlx.mlx_where(res, mask, logits, neg_inf, s));
 }
@@ -1921,7 +2005,7 @@ fn applyPenaltiesWithAllocator(allocator: std.mem.Allocator, res: *mlx.mlx_array
 pub fn argmax(last_logits: mlx.mlx_array, vocab: c_int, s: mlx.mlx_stream) !u32 {
     var argmax_arr = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(argmax_arr);
-    try mlx.check(mlx.mlx_argmax_axis(&argmax_arr, last_logits, -1, false, s));
+    try argmaxAxis(&argmax_arr, last_logits, -1, s);
 
     try mlx.check(mlx.mlx_array_eval(argmax_arr));
     return tokenOf(argmax_arr, vocab);

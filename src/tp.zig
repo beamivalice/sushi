@@ -3243,3 +3243,107 @@ test "splithunt2: tpConfigDigest hashes --loop config so asymmetric looped ranks
     const h1 = rpc.Handshake.init(1, 2, d_loop3);
     try t.expectError(error.SushiTpConfigMismatch, h0.verifyCluster(&(h0.encode() ++ h1.encode())));
 }
+
+test "splithunt3: tpConfigDigest distinguishes EXL3 quant rate/codebook/trunk rate, quant_group_size/mode, and SUSHI_LOOP_RING_WINDOW" {
+    const t = std.testing;
+    const model_mod = @import("model.zig");
+    const saved_ov = model_mod.ModelConfig.tp_digest_env_for_test;
+    defer model_mod.ModelConfig.tp_digest_env_for_test = saved_ov;
+    model_mod.ModelConfig.tp_digest_env_for_test = .{};
+
+    var base = model_mod.ModelConfig{
+        .model_type = "deepseek_v41",
+        .num_hidden_layers = 40,
+        .hidden_size = 5120,
+        .quant_bits = 4,
+        .quant_group_size = 64,
+        .quant_mode = .affine,
+        .expert_layout = .exl3_k4,
+        .expert_quant_rate = .{ .n = 40 }, // 2.5-bit EXL3
+        .expert_quant_codebook = .pair1,
+        .trunk_quant_rate = .{ .n = 64 }, // 4.0-bit trunk
+    };
+    base.dsv41 = .{ .layers = 40, .n_mtp = 2 };
+    const d_base = base.tpConfigDigest();
+
+    // 1. Different EXL3 routed-expert bitrate (2.5-bit vs 4.0-bit pack of same model).
+    var diff_rate = base;
+    diff_rate.expert_quant_rate = .{ .n = 64 };
+    try t.expect(!std.mem.eql(u8, &d_base, &diff_rate.tpConfigDigest()));
+
+    // 2. Different EXL3 codebook (pair1 vs spec1).
+    var diff_cb = base;
+    diff_cb.expert_quant_codebook = .spec1;
+    try t.expect(!std.mem.eql(u8, &d_base, &diff_cb.tpConfigDigest()));
+
+    // 3. Different EXL3 trunk quant rate (4.0-bit vs 3.0-bit).
+    var diff_trunk = base;
+    diff_trunk.trunk_quant_rate = .{ .n = 48 };
+    try t.expect(!std.mem.eql(u8, &d_base, &diff_trunk.tpConfigDigest()));
+
+    // 4. Different affine quant_group_size (64 vs 128) or quant_mode (.affine vs .mxfp4).
+    var diff_gs = base;
+    diff_gs.quant_group_size = 128;
+    try t.expect(!std.mem.eql(u8, &d_base, &diff_gs.tpConfigDigest()));
+
+    var diff_mode = base;
+    diff_mode.quant_mode = .mxfp4;
+    try t.expect(!std.mem.eql(u8, &d_base, &diff_mode.tpConfigDigest()));
+
+    // 5. Asymmetric SUSHI_LOOP_RING_WINDOW when --loop is active.
+    const c_env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    var looped = base;
+    looped.loop.active = true;
+    looped.loop.depth = 3;
+    looped.loop.core_start = 4;
+    looped.loop.core_end = 36;
+    _ = c_env.unsetenv("SUSHI_LOOP_RING_WINDOW");
+    defer _ = c_env.unsetenv("SUSHI_LOOP_RING_WINDOW");
+    const d_loop_full = looped.tpConfigDigest();
+    try t.expectEqual(@as(c_int, 0), c_env.setenv("SUSHI_LOOP_RING_WINDOW", "12", 1));
+    const d_loop_win12 = looped.tpConfigDigest();
+    try t.expect(!std.mem.eql(u8, &d_loop_full, &d_loop_win12));
+}
+
+test "splithunt3-siblings: tpConfigDigest distinguishes expert_quant_window and quant_overrides_hash and ignores SUSHI_LOOP_RING_WINDOW when loop inactive" {
+    const t = std.testing;
+    const model_mod = @import("model.zig");
+    const saved_ov = model_mod.ModelConfig.tp_digest_env_for_test;
+    defer model_mod.ModelConfig.tp_digest_env_for_test = saved_ov;
+    model_mod.ModelConfig.tp_digest_env_for_test = .{};
+
+    var base = model_mod.ModelConfig{
+        .model_type = "deepseek_v41",
+        .num_hidden_layers = 40,
+        .hidden_size = 5120,
+        .quant_bits = 4,
+        .quant_group_size = 64,
+        .quant_mode = .affine,
+        .expert_layout = .exl3_k4,
+        .expert_quant_window = .w16,
+        .quant_overrides_hash = 0x1111,
+    };
+    const d_base = base.tpConfigDigest();
+
+    var diff_win = base;
+    diff_win.expert_quant_window = .w12;
+    try t.expect(!std.mem.eql(u8, &d_base, &diff_win.tpConfigDigest()));
+
+    var diff_ov = base;
+    diff_ov.quant_overrides_hash = 0x2222;
+    try t.expect(!std.mem.eql(u8, &d_base, &diff_ov.tpConfigDigest()));
+
+    // When loop is inactive, SUSHI_LOOP_RING_WINDOW must not alter the digest.
+    const c_env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    _ = c_env.unsetenv("SUSHI_LOOP_RING_WINDOW");
+    defer _ = c_env.unsetenv("SUSHI_LOOP_RING_WINDOW");
+    const d_unlooped_off = base.tpConfigDigest();
+    try t.expectEqual(@as(c_int, 0), c_env.setenv("SUSHI_LOOP_RING_WINDOW", "12", 1));
+    try t.expectEqualSlices(u8, &d_unlooped_off, &base.tpConfigDigest());
+}

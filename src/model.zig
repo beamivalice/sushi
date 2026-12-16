@@ -1220,6 +1220,7 @@ pub const ModelConfig = struct {
         force_ring: ?[]const u8 = null,
         wired_limit_mb: ?u64 = null,
         wired_margin_gib: ?u64 = null,
+        loop_ring_window: ?[]const u8 = null,
     } = null;
 
     /// 128-bit digest of model architecture, quantization, and TP-relevant serving options exchanged
@@ -1264,6 +1265,14 @@ pub const ModelConfig = struct {
         const loop_cd_omega: u64 = if (self.loop.active and self.loop.cd_omega != 0.0) @as(u32, @bitCast(self.loop.cd_omega)) else 0;
         const loop_cd_ref: u64 = if (self.loop.active) @backingInt(self.loop.cd_ref) else 0;
         const loop_exit_cos: u64 = if (self.loop.active) @as(u32, @bitCast(self.loop.exit_cos)) else 0;
+        const loop_ring_window: u64 = if (self.loop.active) blk: {
+            const raw = (if (ov) |o| o.loop_ring_window else null) orelse
+                (if (std.c.getenv("SUSHI_LOOP_RING_WINDOW")) |p| std.mem.sliceTo(p, 0) else break :blk 0);
+            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+            if (trimmed.len == 0) break :blk 0;
+            break :blk std.fmt.parseInt(u32, trimmed, 10) catch 0;
+        } else 0;
+        const trunk_quant_rate_enc: u64 = if (self.trunk_quant_rate) |r| @as(u64, r.n) + 1 else 0;
         const fields = [_]u64{
             self.num_hidden_layers,
             self.hidden_size,
@@ -1275,8 +1284,15 @@ pub const ModelConfig = struct {
             self.num_experts,
             self.num_experts_per_tok,
             self.quant_bits,
+            self.quant_group_size,
+            @backingInt(self.quant_mode),
+            self.quant_overrides_hash,
             @backingInt(self.expert_layout),
             @backingInt(self.expert_tile_order),
+            self.expert_quant_rate.n,
+            @backingInt(self.expert_quant_codebook),
+            @backingInt(self.expert_quant_window),
+            trunk_quant_rate_enc,
             self.drop_expert,
             @intFromBool(self.keeps_tower),
             @intFromBool(self.drafterOn()),
@@ -1296,6 +1312,7 @@ pub const ModelConfig = struct {
             loop_cd_omega,
             loop_cd_ref,
             loop_exit_cos,
+            loop_ring_window,
         };
         for (fields) |v| h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, v)));
         if (comptime @hasField(arch_config.Tag, "dsv41")) {

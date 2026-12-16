@@ -170,9 +170,12 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
         defer _ = mlx.mlx_array_free(host_arr);
         try mlx.check(mlx.mlx_array_set(&draft_ids, host_arr));
     } else {
+        var clean_draft = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(clean_draft);
+        try sampler.sanitizeNaN(&clean_draft, draft_logits, s);
         var draft_amax = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(draft_amax);
-        try mlx.check(mlx.mlx_argmax_axis(&draft_amax, draft_logits, 2, false, s));
+        try mlx.check(mlx.mlx_argmax_axis(&draft_amax, clean_draft, 2, false, s));
         try mlx.check(mlx.mlx_astype(&draft_ids, draft_amax, .int32, s));
     }
     if (tracing) {
@@ -292,9 +295,12 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
                 // candidate softmax — exact, no GPU read.
                 const kk = sp.cand_ids.len / @as(usize, m_full);
                 break :blk spec_commit.acceptProb(p_draft, sp.q.?[@as(usize, k) * kk + sp.chosen_idx[k]]);
-            } else @min(1.0, p_draft);
+            } else if (!std.math.isFinite(p_draft) or p_draft <= 0.0)
+                0.0
+            else
+                @min(1.0, p_draft);
             const u: f32 = self.prng.random().float(f32);
-            if (u >= accept_prob) break;
+            if (!(u < accept_prob)) break;
             accepted += 1;
         }
     } else {
