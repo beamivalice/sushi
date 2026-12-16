@@ -398,6 +398,24 @@ fn ssmInvalidateEntries(entries: []SSMCacheEntry) void {
     ssmBumpMemberGenEntries(entries);
 }
 
+/// Exports every still-bound member out of `group` (invalidating any member whose
+/// export fails), unbinds all members, and clears `group`. Already-exported rows
+/// (`entries[0].group == null`) are no-ops in `ssmExportRow`. Returns the last
+/// export error, if any.
+fn ssmTeardownGroup(group: *PersistentSsmGroup, s: mlx.mlx_stream, skip_row: ?usize) ?anyerror {
+    var export_err: ?anyerror = null;
+    for (0..group.n) |i| {
+        if (skip_row != null and i == skip_row.?) continue;
+        ssmExportRow(s, group, i) catch |e| {
+            export_err = e;
+            ssmInvalidateEntries(group.member_entries[i]);
+        };
+    }
+    ssmUnbindAll(group);
+    group.clear();
+    return export_err;
+}
+
 pub fn ssmGroupDropMember(group: *PersistentSsmGroup, s: mlx.mlx_stream, entries: []SSMCacheEntry) !void {
     if (!group.live) return;
     const key = @intFromPtr(entries.ptr);
@@ -422,17 +440,7 @@ pub fn ssmGroupDropMember(group: *PersistentSsmGroup, s: mlx.mlx_stream, entries
         n_keep += 1;
     }
     ssmRepackMembers(group.allocator, s, group, keep[0..n_keep], group.kinds) catch |err| {
-        var export_err: ?anyerror = null;
-        for (0..group.n) |i| {
-            if (i == r) continue;
-            ssmExportRow(s, group, i) catch |e| {
-                export_err = e;
-                ssmInvalidateEntries(group.member_entries[i]);
-            };
-        }
-        ssmUnbindAll(group);
-        group.clear();
-        if (export_err) |e| return e;
+        if (ssmTeardownGroup(group, s, r)) |e| return e;
         return err;
     };
 }
@@ -452,6 +460,7 @@ pub fn ssmGroupReleaseCtx(group: *PersistentSsmGroup, s: mlx.mlx_stream, ctx: *F
     if (group.n == 1) {
         ssmExportRow(s, group, r) catch |err| {
             ssmInvalidateEntries(entries);
+            if (entries.len > 0) ctx.ssm_member_gen = entries[0].member_gen;
             ssmUnbindAll(group);
             group.clear();
             return err;
@@ -467,7 +476,16 @@ pub fn ssmGroupReleaseCtx(group: *PersistentSsmGroup, s: mlx.mlx_stream, ctx: *F
         keep[n_keep] = .{ .key = group.keys[i], .gen = group.gens[i], .entries = group.member_entries[i] };
         n_keep += 1;
     }
-    try ssmRepackMembers(group.allocator, s, group, keep[0..n_keep], group.kinds);
+    ssmRepackMembers(group.allocator, s, group, keep[0..n_keep], group.kinds) catch |err| {
+        // If `ssmExportRow(s, group, r)` itself failed before repack started, invalidate the leaver
+        // (matching `n == 1`) so it never remains `initialized == true` with stale pre-batching arrays.
+        if (entries.len > 0 and entries[0].group != null) {
+            ssmInvalidateEntries(entries);
+        }
+        if (entries.len > 0) ctx.ssm_member_gen = entries[0].member_gen;
+        if (ssmTeardownGroup(group, s, r)) |e| return e;
+        return err;
+    };
     if (entries.len > 0) ctx.ssm_member_gen = entries[0].member_gen;
 }
 
@@ -489,7 +507,19 @@ pub fn ssmBindTickState(
     }
     if (group.live) {
         var buf: [MAX_BATCH_ROWS]SsmGroupMember = undefined;
-        try ssmRepackMembers(alloc, s, group, try ssmMembersFromCtxs(ctxs, &buf), kinds);
+        const members = try ssmMembersFromCtxs(ctxs, &buf);
+        ssmRepackMembers(alloc, s, group, members, kinds) catch |err| {
+            // Export/invalidate every still-bound member and tear down `group` so an already-exported
+            // leaver cannot leave a dangling `member_entries` slice or strand survivors in a zombie group.
+            const export_err = ssmTeardownGroup(group, s, null);
+            for (ctxs) |c| {
+                if (c.ssm_entries) |entries| {
+                    if (entries.len > 0) c.ssm_member_gen = entries[0].member_gen;
+                }
+            }
+            if (export_err) |e| return e;
+            return err;
+        };
         return .{ .merged = group.layers, .owned = false };
     }
     const merged = try ssmMergeAll(alloc, s, ctxs, kinds);

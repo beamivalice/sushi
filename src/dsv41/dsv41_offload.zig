@@ -2054,8 +2054,9 @@ pub const Runtime = struct {
         });
         defer snap_store.close();
 
+        // Reserve a filename outside the live slot range even if `kvp_dir` coincides with the offload store.
         const snap_gen: u32 = @truncate(entry_id +% 1);
-        const delta = try snap_store.createDelta(0, if (snap_gen == 0) 1 else snap_gen, null, 0);
+        const delta = try snap_store.createDelta(std.math.maxInt(u8), if (snap_gen == 0) 1 else snap_gen, null, 0);
         var sealed = false;
         errdefer if (!sealed) delta.abandon();
 

@@ -173,12 +173,21 @@ pub fn highestCoveringCheckpoint(cps: []const SSMCheckpoint, limit: usize) ?*con
 }
 
 /// The rows a restore will deliver, which is not the rows it matched: a hybrid restore is
-/// clamped to its highest SSM checkpoint at or below the match, so the lien test must weigh this.
+/// clamped to its highest QSA-covering SSM checkpoint at or below the match, so the lien test must weigh this.
 pub fn deliverableShare(cps: ?[]const SSMCheckpoint, hybrid: bool, shared: usize) usize {
     if (!hybrid) return shared;
     const list = cps orelse return 0;
-    const cp = highestCheckpointAtOrBelow(list, shared) orelse return 0;
+    const cp = highestCoveringCheckpoint(list, shared) orelse return 0;
     return cp.pos;
+}
+
+/// Deliverable rows for `e` at `shared` matched tokens of a `prompt_len`-token prompt:
+/// hybrid restores clamp to the highest QSA-covering SSM checkpoint at or below `clampLen(shared, prompt_len)`,
+/// while non-hybrid restores clamp to `ringRestore(e, shared, prompt_len)` (equals `shared` for unringed entries,
+/// the best usable ring checkpoint for ringed entries, or 0 if un-restorable).
+fn entryDeliverableShare(e: *const Entry, hybrid: bool, shared: usize, prompt_len: usize) usize {
+    if (hybrid) return deliverableShare(e.ssm_checkpoints, true, clampLen(shared, prompt_len));
+    return if (ringRestore(e, shared, prompt_len)) |rr| rr.len else 0;
 }
 
 /// Latest checkpoint that carries the pooled indexer bank, unless it IS `restored`
@@ -326,8 +335,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
         /// True when SSD-first would decline `e` at `shared` tokens as a lien on the whole entry.
         fn entryDeclinedByLien(self: *const HotPrefixCache, e: *const Entry, hybrid: bool, shared: usize, prompt_len: usize) bool {
             if (!self.ssd_first) return false;
-            const restore_cap: usize = if (hybrid) clampLen(shared, prompt_len) else shared;
-            const deliverable = deliverableShare(e.ssm_checkpoints, hybrid, restore_cap);
+            const deliverable = entryDeliverableShare(e, hybrid, shared, prompt_len);
             return restoreWouldPinEntry(e.kv_bytes, self.restore_pin_min_bytes, e.tokens.len, deliverable);
         }
 
@@ -382,7 +390,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     if (highestCheckpointAtOrBelow(cps, effective_cap) != null) break :blk 0;
                     continue;
                 } else if (ringRestore(e, shared, prompt_ids.len)) |rr| rr.len else 0;
-                if (entryDeclinedByLien(self, e, require_ssm_checkpoint, shared, prompt_ids.len)) continue;
+                if (self.ssd_first and restoreWouldPinEntry(e.kv_bytes, self.restore_pin_min_bytes, e.tokens.len, effective)) continue;
                 best.offer(i, effective, shared);
             }
             if (best.idx) |idx| return .{ .idx = idx, .shared = best.shared };
@@ -731,9 +739,10 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             const e = &self.entries.items[m.idx];
             // Decline a restore that is a lien (`restoreWouldPinEntry`), before the bump and before
             // `last_restored_entry_id`; weighed on the DELIVERABLE share (a hybrid is clamped to its
-            // highest checkpoint at or below the post-clamp match). SSD-first only.
+            // highest QSA-covering checkpoint at or below the post-clamp match, and a ringed entry to
+            // `ringRestore`). SSD-first only.
             const restore_cap: usize = if (rec.hybrid()) clampLen(m.shared, prompt_ids.len) else m.shared;
-            const deliverable = deliverableShare(e.ssm_checkpoints, rec.hybrid(), restore_cap);
+            const deliverable = entryDeliverableShare(e, rec.hybrid(), m.shared, prompt_ids.len);
             if (self.ssd_first and restoreWouldPinEntry(e.kv_bytes, self.restore_pin_min_bytes, e.tokens.len, deliverable)) {
                 try target_cache.truncate(0, s);
                 rec.reset();
@@ -950,10 +959,9 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             ) orelse return .{};
             const e = &self.entries.items[m.idx];
             if (m.shared != e.tokens.len) return .{};
-            // Parity with `lookupImpl`: an SSD-first hybrid entry whose deliverable checkpoint is a lien is declined at lookup.
+            // Parity with `lookupImpl`: an SSD-first entry whose deliverable share is a lien is declined at lookup.
             const cap = clampLen(m.shared, prompt.len);
-            const deliverable = deliverableShare(e.ssm_checkpoints, key.require_ssm_checkpoint, if (key.require_ssm_checkpoint) cap else m.shared);
-            if (self.ssd_first and restoreWouldPinEntry(e.kv_bytes, self.restore_pin_min_bytes, e.tokens.len, deliverable)) return .{};
+            if (entryDeclinedByLien(self, e, key.require_ssm_checkpoint, m.shared, prompt.len)) return .{};
             if (key.require_ssm_checkpoint) {
                 const cps = e.ssm_checkpoints orelse return .{};
                 if (highestCoveringCheckpoint(cps, cap) == null) return .{};
