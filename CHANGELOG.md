@@ -4,6 +4,20 @@ sushi began as a fork of [mlx-serve](https://github.com/ddalcu/mlx-serve) and wa
 mlx-serve commit `ef5e667` (two commits after mlx-serve v26.9.4). This file covers sushi's own changes since then;
 earlier history is mlx-serve's, in that project's changelog.
 
+## v1.10.0 — DeepSeek-V4.1-1214, Low-RAM Engram, Standalone Bento & M5 Speedups (2026-12-16)
+
+Includes everything from `v1.10.0-dev1` below (experimental SSD KV offload, packed multi-request prefill, 64-row concurrency, and M5 Ultra NAX kernels) plus DeepSeek-V4.1-1214 pack support, explicit low-RAM Engram controls, standalone zero-MLX `bento`, single-dylib `mlx-serve` integration, and broad M5/streaming speedups.
+
+- **DeepSeek-V4.1-Flash-1214 catalog & 64 GB+ recommendation**: `sushi pull`, `sushi list`, and the Web UI Available list now ship both `DeepSeek-V4.1-Flash-1214` STQ packs (`1.75bpw` recommended for 64 GB+ Macs, `2.7bpw` for 256 GB+ Macs) while retiring the older `1017` packs from auto-discovery (explicit full-repo pulls continue to work).
+- **Explicit, low-RAM Engram cache controls & lossless 2-bit scales**: Replaces the hidden ~15 GB DeepSeek Engram cache default with explicit CLI flags (`--engram-cache-rows`, `--engram-resident-scales`), Web UI Advanced button groups showing exact per-model GB tradeoffs, startup RAM logging across all Engram models, and 4× lossless 2-bit scale compression (`6.14 GB → 1.54 GB`). Benchmark-verified defaults cut Engram RAM by 26× on DeepSeek-V4.1 (`15.02 GB → 0.57 GB`) and 4× on Hy4-Flash (`3.36 GB → 0.84 GB`) with zero decode penalty.
+- **Standalone zero-MLX `bento` converter with zero-bubble conversion**: Splits the STQ converter into a standalone `bento` binary with Fisher-weighted LDLQ, `PAIR1-W18` / mixed-window support, INT8-aware default search, Apple Accelerate SME Hessians, indirect GPU fallback, and inter-layer double-buffering — cutting DeepSeek-V4.1 conversion time by over 2× with zero GPU bubbles.
+- **Single-dylib `mlx-serve` integration**: Ships `libsushi_engine.dylib` inside the release tarball as the single unified way for `mlx-serve` to run Sushi as its native engine.
+- **M5 Ultra/Max GPU, streaming & telemetry upgrades**: Adds honest Effective Memory Bandwidth (% of SoC peak) and live SSD Read GB/s telemetry in the Web UI, configurable MCP Board thinking watchdogs, layer-major macro-streamed DeepSeek prefill, P0/P1 NVMe arbitration with non-blocking two-phase prefetch, and lower-register M5 NAX / GDN / split-K attention kernels across DeepSeek-V4.1, Qwen4, and Qwen3.8-Flash-Next.
+- **Hardening & formal verification**: Broad pre-release hardening across sampler/logits sanitization, prefix-cache & SSM teardown, Metal 4 queue recovery, TP handshakes, and encoder overflow/barrier guards backed by Lean 4 formal proofs.
+- **Thanks**: Outside contributions from `@ddalcu` (`libsushi_engine.dylib` `mlx-serve` integration), `@STRML` (9× faster PAIR1 encoder foundations, 2-OTPT shared-NAX decode funnel, SSD-parked cache export, and TP Markov/concurrency fixes), `@odokododok` (layer-major macro-streamed DeepSeek prefill, P0/P1 NVMe arbitration, non-NAX/indexer fast paths, and host-tools build fix), and `@joshuaswarren` (REPL `/cd` folder open fix).
+
+---
+
 ## v1.10.0-dev1 — Experimental SSD KV Offload, Packed Prefill, 64-Row Concurrency & M5 Ultra NAX (2026-12-13)
 
 ### Features & Architecture
