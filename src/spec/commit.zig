@@ -560,6 +560,9 @@ pub const FilteredRow = struct {
             return degenerate(logits, suppress);
         }
         const inv_t: f32 = 1.0 / sampling.temperature;
+        if (!std.math.isFinite(inv_t)) {
+            return degenerate(logits, suppress);
+        }
         const max_val = scaledMax(logits, suppress, inv_t);
         if (!(max_val > -std.math.inf(f32))) return degenerate(logits, suppress);
 
@@ -2307,4 +2310,14 @@ test "spec/commit: clamped min_p across shortlist/full paths and degenerate fall
     defer p_dense.deinit(a);
     try std.testing.expectEqual(@as(u32, 1), sampleResidualFromRows(&p_dense, &p_logits, &d_fin, &sup_fin, &sup0, 0.5));
     try std.testing.expectEqual(@as(u32, 2), sampleResidualFromRows(&d_fin, &sup_fin, &p_dense, &p_logits, &sup0, 0.5));
+}
+
+test "splithunt2: spec/commit FilteredRow subnormal temperature inv_t=+inf collapses ordering to lower-id positive logit" {
+    const a = std.testing.allocator;
+    const logits = [_]f32{ 0.0, 1.0, 10.0 };
+    // Tiny positive finite temperature where 1.0 / temperature overflows f32 to +inf.
+    // Expected: degenerate/greedy argmax (id 2, logit 10.0), NOT id 1 (logit 1.0) via FLT_MAX tie.
+    var fr = try FilteredRow.init(a, &logits, null, .{ .temperature = 1e-40, .top_k = 1, .top_p = 1.0, .min_p = 0.0 });
+    defer fr.deinit(a);
+    try std.testing.expectEqual(@as(u32, 2), fr.sample(&logits, null, 0.5));
 }

@@ -2225,3 +2225,117 @@ test "sampler top_p validates rank even when the nucleus is disabled" {
     defer _ = mlx.mlx_array_free(out);
     try testing.expectError(error.UnsupportedSamplerRank, applyTopP(&out, scalar, 1, 0, s));
 }
+
+test "splithunt2: applyTopP treats NaN top_p as disabled matching filterTopKTopP" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const logits_data = [_]f32{ 1.0, 2.0, 0.5, -1.0 };
+    const logits = mlx.mlx_array_new_data(&logits_data, &[_]c_int{ 1, 4 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(logits);
+
+    var via_filter = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(via_filter);
+    try sut.filterTopKTopP(&via_filter, logits, std.math.nan(f32), 0, s);
+
+    var via_top_p = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(via_top_p);
+    try applyTopP(&via_top_p, logits, std.math.nan(f32), 0, s);
+
+    // NaN top_p must disable nucleus (pass all 4 logits through), matching filterTopKTopP.
+    try samplerTestExpectSameBits(via_filter, via_top_p, 4, s);
+}
+
+test "splithunt2: MLX applyMinP preserves +inf logit (e.g. repeat_penalty) and finite logits beside NaN" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const pinf = std.math.inf(f32);
+    const ninf = -std.math.inf(f32);
+    const nan = std.math.nan(f32);
+
+    // 1. +inf logit with suppressed id 0 and min_p > 0 must keep id 2 (+inf), never wipe row to all -inf / NaN.
+    const row_inf = [_]f32{ ninf, 1.0, pinf, 0.0 };
+    const l_inf = mlx.mlx_array_new_data(&row_inf, &[_]c_int{ 1, 1, 4 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(l_inf);
+    const probs_inf = try sut.probsAtLastPos(l_inf, .{ .temperature = 1.0, .top_p = 1.0, .top_k = 0, .min_p = 0.05 }, s);
+    defer _ = mlx.mlx_array_free(probs_inf);
+    const p_vals = try sut.proposalTestRead(testing.allocator, probs_inf, 4, s);
+    defer testing.allocator.free(p_vals);
+    try testing.expect(!std.math.isNan(p_vals[2]));
+    try testing.expectApproxEqAbs(@as(f32, 1.0), p_vals[2], 1e-6);
+
+    // 2. Single NaN logit alongside valid finite logits with min_p > 0 must keep the top finite token (id 2).
+    const row_nan = [_]f32{ nan, 1.0, 5.0, 0.0 };
+    const l_nan = mlx.mlx_array_new_data(&row_nan, &[_]c_int{ 1, 1, 4 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(l_nan);
+    const probs_nan = try sut.probsAtLastPos(l_nan, .{ .temperature = 1.0, .top_p = 1.0, .top_k = 0, .min_p = 0.05 }, s);
+    defer _ = mlx.mlx_array_free(probs_nan);
+    const pn_vals = try sut.proposalTestRead(testing.allocator, probs_nan, 4, s);
+    defer testing.allocator.free(pn_vals);
+    try testing.expect(!std.math.isNan(pn_vals[2]));
+    try testing.expect(pn_vals[2] > 0.9);
+}
+
+test "splithunt2: topRanksDescending / applyTopK does not drop winning chunk on NaN sibling" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const v: usize = 1024;
+    var host: [v]f32 = @splat(0.0);
+    host[0] = std.math.nan(f32);
+    host[1] = 100.0; // true maximum in chunk 0
+    const logits = mlx.mlx_array_new_data(&host, &[_]c_int{ 1, v }, 2, .float32);
+    defer _ = mlx.mlx_array_free(logits);
+
+    var top1 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(top1);
+    try sut.applyTopK(&top1, logits, 1, s);
+    const out = try sut.proposalTestRead(testing.allocator, top1, v, s);
+    defer testing.allocator.free(out);
+    // Token 1 (logit 100.0) must survive top_k=1; chunk 0 must not be poisoned by NaN at index 0.
+    try testing.expectEqual(@as(f32, 100.0), out[1]);
+}
+
+test "splithunt2: non-finite presence/frequency/repeat penalties must not poison unseen or zero logits to NaN" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const nan = std.math.nan(f32);
+    const pinf = std.math.inf(f32);
+    const ninf = -std.math.inf(f32);
+
+    // Non-finite penalties must be treated as inactive (or safely clamped), never poisoning vocab to NaN.
+    try testing.expect(!seen_penalty.repeatOn(pinf));
+    try testing.expect(!seen_penalty.repeatOn(nan));
+    try testing.expect(!(seen_penalty.Penalties{ .presence = nan }).active());
+    try testing.expect(!(seen_penalty.Penalties{ .frequency = nan }).active());
+    try testing.expect(!(seen_penalty.Penalties{ .presence = pinf }).active());
+    try testing.expect(!(seen_penalty.Penalties{ .frequency = ninf }).active());
+    var mix: sut.Mix = .{ .entry = .sync };
+    mix.penalties(.{ .repeat = pinf, .presence = nan, .frequency = ninf });
+    try testing.expect(!mix.repeat);
+    try testing.expect(!mix.additive);
+
+    // End-to-end sampleToken (greedy) with suppressed id 0 and NaN presence_penalty must still pick id 2 (not 0).
+    const mask = try buildSuppressMask(&.{0}, 0, 4, s);
+    defer _ = mlx.mlx_array_free(mask);
+    const row = [_]f32{ 10.0, 1.0, 5.0, 0.0 };
+    const logits = mlx.mlx_array_new_data(&row, &[_]c_int{ 1, 1, 4 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(logits);
+    const res = try sut.sampleToken(logits, .{
+        .temperature = 0.0,
+        .presence_penalty = nan,
+        .suppress_mask = mask,
+    }, &.{1}, s);
+    try testing.expectEqual(@as(u32, 2), res.token_id);
+
+    // Mixed finite + non-finite additive penalties in direct seen_penalty.apply must zero out only the non-finite term.
+    const counts = try seen_penalty.buildCounts(testing.allocator, &.{1}, 4);
+    defer _ = mlx.mlx_array_free(counts);
+    var mixed = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(mixed);
+    try seen_penalty.apply(&mixed, logits, counts, .{ .repeat = 1.0, .presence = 0.5, .frequency = nan }, s);
+    const mixed_vals = try sut.proposalTestRead(testing.allocator, mixed, 4, s);
+    defer testing.allocator.free(mixed_vals);
+    try testing.expectApproxEqAbs(@as(f32, 10.0), mixed_vals[0], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.5), mixed_vals[1], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 5.0), mixed_vals[2], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.0), mixed_vals[3], 1e-6);
+}

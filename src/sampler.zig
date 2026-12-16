@@ -807,7 +807,7 @@ pub const Mix = struct {
 
     pub fn penalties(m: *Mix, pen: seen_penalty.Penalties) void {
         m.repeat = seen_penalty.repeatOn(pen.repeat);
-        m.additive = pen.presence != 0.0 or pen.frequency != 0.0;
+        m.additive = pen.additiveActive();
     }
 };
 
@@ -1534,19 +1534,20 @@ pub fn topRanksDescending(
         return mlx.check(mlx.mlx_take_along_axis(vals, logits, ids.*, -1, s));
     }
 
+    const neg_inf_f32 = try mlx.newFloat(-std.math.inf(f32));
+    defer _ = mlx.mlx_array_free(neg_inf_f32);
+    var neg_inf_dt = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(neg_inf_dt);
+    try mlx.check(mlx.mlx_astype(&neg_inf_dt, neg_inf_f32, mlx.mlx_array_dtype(logits), s));
+
     // Pad the last chunk with -inf so the reshape is exact.
     var padded = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(padded);
     if (groups * chunk != v) {
-        const neg_inf = try mlx.newFloat(-std.math.inf(f32));
-        defer _ = mlx.mlx_array_free(neg_inf);
-        var pad_val = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(pad_val);
-        try mlx.check(mlx.mlx_astype(&pad_val, neg_inf, mlx.mlx_array_dtype(logits), s));
         const axes = [_]c_int{@intCast(shape.len - 1)};
         const low = [_]c_int{0};
         const high = [_]c_int{@intCast(groups * chunk - v)};
-        try mlx.check(mlx.mlx_pad(&padded, logits, &axes, 1, &low, 1, &high, 1, pad_val, "constant", s));
+        try mlx.check(mlx.mlx_pad(&padded, logits, &axes, 1, &low, 1, &high, 1, neg_inf_dt, "constant", s));
     } else {
         try mlx.check(mlx.mlx_array_set(&padded, logits));
     }
@@ -1560,9 +1561,18 @@ pub fn topRanksDescending(
     defer _ = mlx.mlx_array_free(blk);
     try mlx.check(mlx.mlx_reshape(&blk, padded, &dims, lead + 2, s));
 
+    // Sanitize NaN -> -inf before per-chunk max so a single NaN sibling never
+    // poisons chunk_max to NaN and drops a winning chunk.
+    var blk_not_nan = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(blk_not_nan);
+    try mlx.check(mlx.mlx_equal(&blk_not_nan, blk, blk, s));
+    var blk_clean = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(blk_clean);
+    try mlx.check(mlx.mlx_where(&blk_clean, blk_not_nan, blk, neg_inf_dt, s));
+
     var chunk_max = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(chunk_max);
-    try mlx.check(mlx.mlx_max_axis(&chunk_max, blk, -1, false, s));
+    try mlx.check(mlx.mlx_max_axis(&chunk_max, blk_clean, -1, false, s));
 
     // Chunks ranked by max, ties by lowest chunk id. A tie group's contributing
     // chunks are a PREFIX of its ascending-id list — a lower id holds a lower
@@ -1699,26 +1709,39 @@ fn filterRows(res: *mlx.mlx_array, logits: mlx.mlx_array, p: SamplingParams, s: 
 
 /// Min-p: an id whose value less the row's top value is under `ln(min_p)` goes to -inf, compared in f32 as
 /// `sampler_draw` compares it. Clamps `min_p` via `sampler_draw.effectiveMinP` so `q > 1` never empties support.
+/// Sanitizes `NaN` to `-inf` and clamps `+inf` to `FLT_MAX` (matching `sampler_draw` / `spec/commit`) so a `+inf`
+/// or `NaN` logit never wipes the row to all `-inf`/`NaN`.
 fn applyMinP(res: *mlx.mlx_array, logits: mlx.mlx_array, min_p: f32, s: mlx.mlx_stream) !void {
     const q = sampler_draw.effectiveMinP(min_p);
     if (q <= 0) return mlx.check(mlx.mlx_array_set(res, logits));
     var vals = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(vals);
     try mlx.check(mlx.mlx_astype(&vals, logits, .float32, s));
+    const neg_inf = try mlx.newFloat(-std.math.inf(f32));
+    defer _ = mlx.mlx_array_free(neg_inf);
+    var not_nan = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(not_nan);
+    try mlx.check(mlx.mlx_equal(&not_nan, vals, vals, s));
+    var clean = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(clean);
+    try mlx.check(mlx.mlx_where(&clean, not_nan, vals, neg_inf, s));
+    const max_f32 = try mlx.newFloat(std.math.floatMax(f32));
+    defer _ = mlx.mlx_array_free(max_f32);
+    var clamped = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(clamped);
+    try mlx.check(mlx.mlx_minimum(&clamped, clean, max_f32, s));
     var top = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(top);
-    try mlx.check(mlx.mlx_max_axis(&top, vals, -1, true, s));
+    try mlx.check(mlx.mlx_max_axis(&top, clamped, -1, true, s));
     var below = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(below);
-    try mlx.check(mlx.mlx_subtract(&below, vals, top, s));
+    try mlx.check(mlx.mlx_subtract(&below, clamped, top, s));
     const floor = try mlx.newFloat(@log(q));
     defer _ = mlx.mlx_array_free(floor);
     var keep = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(keep);
     try mlx.check(mlx.mlx_greater_equal(&keep, below, floor, s));
-    const neg_inf = try mlx.newFloat(-std.math.inf(f32));
-    defer _ = mlx.mlx_array_free(neg_inf);
-    try mlx.check(mlx.mlx_where(res, keep, logits, neg_inf, s));
+    try mlx.check(mlx.mlx_where(res, keep, clamped, neg_inf, s));
 }
 
 /// Apply top-p (nucleus) sampling: mask logits outside the top-p probability
@@ -1739,7 +1762,7 @@ const nucleus_width = 256;
 /// Returns whether the unbounded shortlist succeeded. Tests can disable it
 /// to compare the same input with the original full ranking.
 pub fn applyTopPRoute(res: *mlx.mlx_array, logits: mlx.mlx_array, top_p: f32, nucleus_bound: u32, allow_shortlist: bool, s: mlx.mlx_stream) !bool {
-    if (top_p >= 1 or nucleus_bound == 1) {
+    if (!(top_p < 1.0) or nucleus_bound == 1) {
         try applyTopK(res, logits, nucleus_bound, s);
         return false;
     }

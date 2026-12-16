@@ -3204,3 +3204,42 @@ test "tp: workerLoop keeps FIFO order across mixed staged (wait_gpu) and host_sy
     try t.expectEqual(@as(u32, 3), ctx.rdma_done.load(.acquire));
     try t.expect(!isLost());
 }
+
+test "splithunt2: tpConfigDigest hashes --loop config so asymmetric looped ranks fail at handshake" {
+    const t = std.testing;
+    const model_mod = @import("model.zig");
+    const saved_ov = model_mod.ModelConfig.tp_digest_env_for_test;
+    defer model_mod.ModelConfig.tp_digest_env_for_test = saved_ov;
+    model_mod.ModelConfig.tp_digest_env_for_test = .{};
+
+    var base = model_mod.ModelConfig{ .model_type = "deepseek_v41", .num_hidden_layers = 40, .hidden_size = 5120 };
+    base.dsv41 = .{ .layers = 40, .n_mtp = 2 };
+    const d_plain = base.tpConfigDigest();
+
+    var looped = base;
+    looped.loop.active = true;
+    looped.loop.depth = 3;
+    looped.loop.core_start = 4;
+    looped.loop.core_end = 36;
+    const d_loop3 = looped.tpConfigDigest();
+
+    var looped2 = looped;
+    looped2.loop.depth = 2;
+    const d_loop2 = looped2.tpConfigDigest();
+
+    var looped_span = looped;
+    looped_span.loop.core_end = 32;
+    const d_span = looped_span.tpConfigDigest();
+
+    var looped_digest = looped;
+    looped_digest.loop.digest = 0x1234_5678_9abc_def0;
+    const d_digest = looped_digest.tpConfigDigest();
+
+    try t.expect(!std.mem.eql(u8, &d_plain, &d_loop3));
+    try t.expect(!std.mem.eql(u8, &d_loop3, &d_loop2));
+    try t.expect(!std.mem.eql(u8, &d_loop3, &d_span));
+    try t.expect(!std.mem.eql(u8, &d_loop3, &d_digest));
+    const h0 = rpc.Handshake.init(0, 2, d_plain);
+    const h1 = rpc.Handshake.init(1, 2, d_loop3);
+    try t.expectError(error.SushiTpConfigMismatch, h0.verifyCluster(&(h0.encode() ++ h1.encode())));
+}
