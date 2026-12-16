@@ -796,8 +796,8 @@ test "the alias table lists every arch's packs, in the arch gate's order, with t
         .{ .name = "qwen4-35b-a3b", .tag = "4bpw", .repo = "beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw", .is_default = true, .tier_gb = 32, .recommend_gb = 32, .streams = false, .flags = "--mtp --kv-quant 8 --mtp-head-kv-quant --ctx-size 131072 --max-tokens 32000 --prefix-cache-disk 20GB --temp 1" },
         .{ .name = "glm-5.3-flash", .tag = "2bpw", .repo = "beamster/GLM-5.3-Flash-Sushi-2bpw", .is_default = false, .tier_gb = 96, .recommend_gb = 96, .streams = false, .flags = "" },
         .{ .name = "glm-5.3-flash", .tag = "2.4bpw", .repo = "beamster/GLM-5.3-Flash-Sushi-2.4bpw", .is_default = true, .tier_gb = 128, .recommend_gb = 128, .streams = false, .flags = "" },
-        .{ .name = "deepseek-v4.1-flash", .tag = "1.75bpw", .repo = "beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw", .is_default = true, .tier_gb = 96, .recommend_gb = 96, .streams = true, .flags = "" },
-        .{ .name = "deepseek-v4.1-flash", .tag = "2.7bpw", .repo = "beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw", .is_default = false, .tier_gb = 64, .recommend_gb = 256, .streams = true, .flags = "" },
+        .{ .name = "deepseek-v4.1-flash", .tag = "1.75bpw", .repo = "beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw", .is_default = true, .tier_gb = 64, .recommend_gb = 64, .streams = true, .flags = "" },
+        .{ .name = "deepseek-v4.1-flash", .tag = "2.7bpw", .repo = "beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw", .is_default = false, .tier_gb = 64, .recommend_gb = 256, .streams = true, .flags = "" },
         .{ .name = "hy4-flash", .tag = "4bpw", .repo = "beamster/Hy4-Flash-Sushi-STQ-4bpw", .is_default = true, .tier_gb = 96, .recommend_gb = 96, .streams = false, .flags = "" },
         .{ .name = "hy4-flash", .tag = "2.25bpw", .repo = "beamster/Hy4-Flash-Sushi-STQ-2.25bpw", .is_default = false, .tier_gb = 64, .recommend_gb = 48, .streams = false, .flags = "" },
     };
@@ -835,8 +835,8 @@ test "a published pack knows whether a smaller pack of its model exists, and a p
         try std.testing.expectEqual(@as(?bool, true), smallerPack("/models/Qwen4-35B-A3B-Sushi-STQ-4bpw"));
     }
     if (comptime @hasField(registry.Tag, "dsv41")) {
-        try std.testing.expectEqual(@as(?bool, false), smallerPack("/models/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw/"));
-        try std.testing.expectEqual(@as(?bool, true), smallerPack("DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw"));
+        try std.testing.expectEqual(@as(?bool, false), smallerPack("/models/DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw/"));
+        try std.testing.expectEqual(@as(?bool, true), smallerPack("DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw"));
     }
     if (comptime @hasField(registry.Tag, "hy4flash")) {
         try std.testing.expectEqual(@as(?bool, false), smallerPack("/models/Hy4-Flash-Sushi-STQ-2.25bpw"));

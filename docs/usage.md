@@ -66,8 +66,8 @@ it may still run streamed ([Choosing a pack and streaming](usage-streaming.md)),
 | Qwen4-35B-A3B-Sushi-STQ-4bpw | 32 GB | 32 GB |
 | GLM-5.3-Flash-Sushi-2bpw | 96 GB | 96 GB |
 | GLM-5.3-Flash-Sushi-2.4bpw | 128 GB | 128 GB |
-| DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw | 96 GB (experts streamed) | 96 GB |
-| DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw | 64 GB (experts streamed; resident from 256 GB) | 256 GB |
+| DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw | 64 GB (experts streamed; resident from 192 GB) | 64 GB |
+| DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw | 64 GB (experts streamed; resident from 256 GB) | 256 GB |
 | Hy4-Flash-Sushi-STQ-2.25bpw | 64 GB | 48 GB (streamed) |
 | Hy4-Flash-Sushi-STQ-4bpw | 96 GB | 96 GB |
 
@@ -191,24 +191,24 @@ derivatives); the smaller copy sushi builds from it in `dflash2/` on first load 
 `--no-drafter` turns it off.
 
 <a id="deepseek-launch"></a>
-**96 GB and 128 GB Macs, DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw** (limit 125000 on 128 GB, 93000 on 96 GB)
+**64 GB, 96 GB, and 128 GB Macs, DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw** (recommended for 64 GB+; limit 125000 on 128 GB, 93000 on 96 GB, 59000 on 64 GB)
 
 ```bash
 sushi pull deepseek-v4.1-flash
-sushi serve --model ~/.sushi/models/beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw
+sushi serve --model ~/.sushi/models/beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw
 # pass --memory-budget-gb <n[.d]> to set a total RAM cap (or legacy weights-only --ssd-budget-gb 96 on a 128 GB Mac)
 ```
 
 On a 128 GB Mac the 108 default needs the GPU limit raised (`sudo sysctl iogpu.wired_limit_mb=125000
 vm.global_user_wire_limit=131072000000 vm.user_wire_limit=131072000000`, the limit the heading names); without it the default is 96, and it steps down further, saying so, when the Mac's limits cannot hold it.
 
-**256 GB Macs, DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw**: KLD 0.0607 against 0.1525 for the 1.75bpw pack, and every
+**256 GB Macs, DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw**: to-EOS KLD 0.0478 (`94.22%` top-1) against 0.1849 (`87.64%` top-1) for the 1.75bpw pack, and every
 routed expert resident at the RAM default (no SSD reads, no limit to raise). On 64 GB and 96 GB Macs it streams with
 `--expert-cache-bias`: [Running DeepSeek-V4.1-Flash on 64 GB and 96 GB Macs](dsv41-64gb-mac.md).
 
 ```bash
 sushi pull deepseek-v4.1-flash:2.7bpw
-sushi serve --model ~/.sushi/models/beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw
+sushi serve --model ~/.sushi/models/beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw
 ```
 
 **48 GB Mac, Hy4-Flash-Sushi-STQ-2.25bpw** (limit 44000; experts streamed within a 34 GB weights-only budget (`--ssd-budget-gb`, legacy in `1.x`; use `--memory-budget-gb <n[.d]>` for total RAM including the 200,000-token context), `--expert-cache-bias 0.2` favours experts already in memory, which is lossy)

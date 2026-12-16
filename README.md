@@ -10,8 +10,8 @@ Usage see [recommended launch commands and coding agent usage](docs/usage.md).
 Which pack suits your Mac, and running a bigger one from the SSD: [Choosing a pack and streaming](docs/usage-streaming.md).
 Multi-pass looped reasoning and `LoopCD-Hidden` on DeepSeek-V4.1 & Qwen3.8 STQ packs (Cooler-only): [Looped reasoning guide](docs/usage-loop.md).
 
-* [DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw](https://huggingface.co/beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw) (pack revision 2.0, requires 96 GB+ and sushi 1.5.0 or later, experts [streamed](docs/dsv41-64gb-mac.md)), text and image input; generates on Sushi Cooler across all Apple Silicon GPUs, and `--ds41-mlx-engine` or the model's settings page go back to legacy MLX in `1.x` before MLX is cut in `2.0`)
-* [DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw](https://huggingface.co/beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw) (requires 64 GB+ and sushi 1.8.1 or later, every expert resident on 256 GB, [streamed](docs/dsv41-64gb-mac.md) with `--expert-cache-bias` on 64 and 96 GB, 13-20% faster decode from 1.7.4 on an M5 Ultra, 8-category Cooler KLD 0.0607 against the 1.75bpw pack's 0.1525 on the same fixture, text and image input; generates on Sushi Cooler)
+* [DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw](https://huggingface.co/beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw) (Robust Fisher + E2E + weight-space calibrated, recommended for 64 GB+ Macs with experts [streamed](docs/dsv41-64gb-mac.md) or resident on 192 GB+, 8-category to-EOS KLD 0.1849 / 87.64% top-1, text and image input; generates on Sushi Cooler across all Apple Silicon GPUs, `sushi pull deepseek-v4.1-flash`)
+* [DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw](https://huggingface.co/beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw) (requires 64 GB+ [streamed](docs/dsv41-64gb-mac.md) with `--expert-cache-bias`, recommended for 256 GB+ Macs with every expert resident, 8-category to-EOS KLD 0.0478 / 94.22% top-1, text and image input; generates on Sushi Cooler, `sushi pull deepseek-v4.1-flash:2.7bpw`)
 * [Hy4-Flash-Sushi-STQ-4bpw](https://huggingface.co/beamster/Hy4-Flash-Sushi-STQ-4bpw) (requires 96 GB+ and sushi 1.8.0 or later, up to a 1M context on 128 GB, KLD 0.0194, text and image input; Cooler-only, `sushi pull hy4-flash`)
 * [Hy4-Flash-Sushi-STQ-2.25bpw](https://huggingface.co/beamster/Hy4-Flash-Sushi-STQ-2.25bpw) (requires 64 GB+ and sushi 1.8.1 or later, resident on a 64 GB Mac with about 46 GB free, [streamed](#streaming) otherwise and on 48 GB, KLD 0.1022, text and image input; Cooler-only, `sushi pull hy4-flash:2.25bpw`)
 * [Qwen3.8-Flash-Next-Sushi-STQ-2bpw](https://huggingface.co/beamster/Qwen3.8-Flash-Next-Sushi-STQ-2bpw) (requires 48 GB+, or 32 GB [streamed](#streaming), and sushi 1.9.0-dev3 or later; generates on Sushi Cooler, KLD 0.0637, `sushi pull qwen3.8-flash-next:2bpw`)
@@ -34,8 +34,7 @@ but from 1.5.1 releases do not test, benchmark or tune it. 1.5.0 is the last rel
 
 <p align="center"><img src="docs/assets/kld-chart.png" alt="KLD vs size" width="100%"></p>
 
-* DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw, pack revision 2.0, scores KLD 0.1576 (top-1 agreement 89.13%) on the
-  eight-category MLX reading (`75996eda`; 0.1525 on Cooler), down from 0.1843 in revision 1.0 and below oQ2.5e's 0.1717 at 2.96 bits per weight; DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw scores 0.0607 (93.72%) on Cooler
+* DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw (Robust Fisher + E2E + weight-space calibrated) scores to-first-EOS KLD 0.1849 (top-1 agreement 87.64%) on the eight-category Cooler reading; DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw scores 0.0478 (94.22%) on Cooler
 * Qwen3.8-Flash-Next-Sushi-STQ-4bpw scores KLD 0.0111 (top-1 agreement 96.35%), Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw rev 2.0 scores 0.0250 (94.73%), and Qwen3.8-Flash-Next-Sushi-STQ-2bpw scores 0.0637
 * Qwen4-35B-A3B-Sushi-STQ-4bpw scores KLD 0.0499 (top-1 agreement 93.68%), Qwen4-35B-A3B-Sushi-STQ-3bpw scores 0.0998 (90.78%), and Qwen4-35B-A3B-Sushi-STQ-2.25bpw scores 0.1759 (88.06%)
 * GLM-5.3-Flash-Sushi-2.4bpw scores KLD 0.0742 (top-1 agreement 90.33%)
@@ -74,8 +73,8 @@ The Qwen rows are at the default f32 GatedDeltaNet state; `--qwen-gdn 16` (bf16)
 | Qwen4-35B-A3B-Sushi-STQ-4bpw | 18.4 | · | · | · | 38.2 |
 | GLM-5.3-Flash-Sushi-2bpw | 78.3 | 82.6 | 83.8 | 86.0 | 90.5 |
 | GLM-5.3-Flash-Sushi-2.4bpw | 89.8 | 94.1 | 95.2 | 97.5 | 102.0 |
-| DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw ‡ | 108.0 | 110.0 | 110.3 | 111.0 | 112.5 |
-| DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw ‡ | ~197 GB (resident; streamed below 256 GB) | · | · | · | +0.93 GB state |
+| DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw ‡ | ~120 GiB (resident on 192 GB+; streamed on 64–128 GB) | · | · | · | +0.93 GB state |
+| DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw ‡ | ~183.5 GiB (resident on 256 GB+; streamed below 256 GB) | · | · | · | +0.93 GB state |
 | Hy4-Flash-Sushi-STQ-2.25bpw § | ~44.5 GiB (`--no-vision --no-mtp`, ~46.2 GB free) | · | · | · | +9.4 GiB (10.1 GB) state |
 | Hy4-Flash-Sushi-STQ-4bpw § | ~81 GB (~74.68 GB experts) | · | · | · | +9.4 GiB (10.1 GB) state |
 
@@ -94,8 +93,8 @@ the largest multiple of 8192 tokens that fits, at 8-bit / 4-bit KV, with 256 MiB
 | Qwen4-35B-A3B-Sushi-STQ-4bpw | 1M / 1M | 1M / 1M | 1M / 1M | 1M / 1M |
 | GLM-5.3-Flash-Sushi-2bpw | — | — | 696k / — | 1M / — |
 | GLM-5.3-Flash-Sushi-2.4bpw | — | — | — | 1M / — |
-| DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw ‡ | — | — | 1M / — | 1M / — |
-| DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw ‡ | — | 64k+ (streamed) / — | 256k–1M (streamed) / — | 1M (streamed) / — |
+| DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw ‡ | — | 64k+ (streamed) / — | 1M (streamed) / — | 1M (streamed) / — |
+| DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw ‡ | — | 64k+ (streamed) / — | 256k–1M (streamed) / — | 1M (streamed) / — |
 | Hy4-Flash-Sushi-STQ-2.25bpw § | 200k / — | 500k / — | · | · |
 | Hy4-Flash-Sushi-STQ-4bpw § | — | — | 500k / — | 1M / — |
 

@@ -847,9 +847,9 @@ test "downloads: a pack row carries the tier verdict, the recommended pack and i
     try testing.expect(q35_4_32.recommended and q35_4_32.fits.? and q35_4_32.tier_gb.? == 32);
     try testing.expectEqualStrings("qwen4-35b-a3b", q35_4_32.name);
     try testing.expect(std.mem.startsWith(u8, q35_4_32.launch.?, "sushi serve --model '/m/q35-4' --mtp --kv-quant 8 --mtp-head-kv-quant --ctx-size 131072"));
-    const ds = try row(arena, .{ .repo = "beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw", .size = 1, .installed = "/m/d" }, 128);
-    try testing.expect(ds.streams_experts and ds.fits.?);
-    try testing.expectEqualStrings("sushi serve --model '/m/d'", ds.launch.?);
+    const ds64 = try row(arena, .{ .repo = "beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw", .size = 1, .installed = "/m/d" }, 64);
+    try testing.expect(ds64.streams_experts and ds64.fits.? and ds64.recommended and ds64.tier_gb.? == 64);
+    try testing.expectEqualStrings("sushi serve --model '/m/d'", ds64.launch.?);
     // A pack published after this build has no tier and no recipe: no verdict, never recommended, no launch line.
     const new = try row(arena, .{ .repo = "beamster/New-Sushi-3bpw", .size = 1, .installed = "/m/n" }, 128);
     try testing.expect(new.fits == null and new.tier_gb == null and !new.recommended and new.launch == null);

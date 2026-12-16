@@ -172,8 +172,8 @@ test "cli: resolveShortName aliases, tags, org/repo, hf.co, unknown" {
     try testing.expectEqualStrings("beamster/GLM-5.3-Flash-Sushi-2.4bpw", resolveShortName("glm-5.3-flash").?.repo);
     try testing.expectEqualStrings("beamster/GLM-5.3-Flash-Sushi-2bpw", resolveShortName("glm-5.3-flash:2bpw").?.repo);
     try testing.expectEqualStrings("beamster/GLM-5.3-Flash-Sushi-2.4bpw", resolveShortName("GLM-5.3-Flash:2.4bpw").?.repo);
-    try testing.expectEqualStrings("beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw", resolveShortName("deepseek-v4.1-flash").?.repo);
-    try testing.expectEqualStrings("beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw", resolveShortName("DeepSeek-V4.1-Flash:1.75bpw").?.repo);
+    try testing.expectEqualStrings("beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw", resolveShortName("deepseek-v4.1-flash").?.repo);
+    try testing.expectEqualStrings("beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw", resolveShortName("DeepSeek-V4.1-Flash:1.75bpw").?.repo);
     // Direct org/repo passthrough, tag stripped, hf.co prefixes stripped.
     try testing.expectEqualStrings("org/repo", resolveShortName("org/repo").?.repo);
     try testing.expectEqualStrings("org/repo", resolveShortName("org/repo:latest").?.repo);
@@ -325,12 +325,12 @@ test "list recommends one pack per family from the tier table" {
     try testing.expectEqualStrings("2bpw", recommendedAlias("glm-5.3-flash", 96).?.tag);
     try testing.expectEqualStrings("2bpw", recommendedAlias("glm-5.3-flash", 127).?.tag);
     try testing.expectEqualStrings("2.4bpw", recommendedAlias("glm-5.3-flash", 128).?.tag);
-    try testing.expect(recommendedAlias("deepseek-v4.1-flash", 95) == null);
-    try testing.expectEqualStrings("1.75bpw", recommendedAlias("deepseek-v4.1-flash", 96).?.tag);
+    try testing.expect(recommendedAlias("deepseek-v4.1-flash", 63) == null);
+    try testing.expectEqualStrings("1.75bpw", recommendedAlias("deepseek-v4.1-flash", 64).?.tag);
     try testing.expectEqualStrings("1.75bpw", recommendedAlias("deepseek-v4.1-flash", 255).?.tag);
     try testing.expectEqualStrings("2.7bpw", recommendedAlias("deepseek-v4.1-flash", 256).?.tag);
-    try testing.expectEqualStrings("beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw", resolveShortName("deepseek-v4.1-flash").?.repo);
-    try testing.expectEqualStrings("beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw", resolveShortName("deepseek-v4.1-flash:2.7bpw").?.repo);
+    try testing.expectEqualStrings("beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw", resolveShortName("deepseek-v4.1-flash").?.repo);
+    try testing.expectEqualStrings("beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw", resolveShortName("deepseek-v4.1-flash:2.7bpw").?.repo);
 }
 
 test "pull warns only below the documented tier, naming --memory-budget-gb" {
@@ -341,8 +341,9 @@ test "pull warns only below the documented tier, naming --memory-budget-gb" {
     const warn = tierWarning(&buf, "beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw", 48).?;
     try testing.expect(std.mem.indexOf(u8, warn, "documented 64 GB") != null);
     try testing.expect(std.mem.indexOf(u8, warn, "--memory-budget-gb") != null);
-    const dsv41_warn = tierWarning(&buf, "beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw", 64).?;
-    try testing.expect(std.mem.indexOf(u8, dsv41_warn, "documented 96 GB") != null);
+    try testing.expect(tierWarning(&buf, "beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw", 64) == null);
+    const dsv41_warn = tierWarning(&buf, "beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw", 48).?;
+    try testing.expect(std.mem.indexOf(u8, dsv41_warn, "documented 64 GB") != null);
     try testing.expect(tierWarning(&buf, "beamster/Qwen4-35B-A3B-Sushi-STQ-2.25bpw", 24) == null);
     const q4_225_warn = tierWarning(&buf, "beamster/Qwen4-35B-A3B-Sushi-STQ-2.25bpw", 16).?;
     try testing.expect(std.mem.indexOf(u8, q4_225_warn, "documented 24 GB") != null);
@@ -525,7 +526,7 @@ test "cli: every short name is a published Sushi pack" {
         try testing.expect(std.mem.startsWith(u8, a.repo, "beamster/Qwen3.8-Flash-Next-Sushi-STQ-") or
             std.mem.startsWith(u8, a.repo, "beamster/Qwen4-35B-A3B-Sushi-STQ-") or
             std.mem.startsWith(u8, a.repo, "beamster/GLM-5.3-Flash-Sushi-") or
-            std.mem.startsWith(u8, a.repo, "beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-") or
+            std.mem.startsWith(u8, a.repo, "beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-") or
             std.mem.startsWith(u8, a.repo, "beamster/Hy4-Flash-Sushi-STQ-"));
     }
 }
