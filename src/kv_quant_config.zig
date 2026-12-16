@@ -87,13 +87,20 @@ pub const KVQuantConfig = struct {
 };
 
 /// uint32 words one row of `dim` values packs into; a layout that rounds is never a cache's.
+/// Uses `packed_stride4`/`packed_stride8` (`D / 8`, `D / 4`, `proof/sdpa-kvq/KvQuantBitLayout.lean`)
+/// and widened `i64` arithmetic so `dim * bits` cannot overflow 32-bit `c_int`.
 pub fn packedWords(dim: c_int, bits: u8) c_int {
-    return @divTrunc(dim * @as(c_int, bits), 32);
+    return switch (bits) {
+        4 => @divTrunc(dim, 8),
+        8 => @divTrunc(dim, 4),
+        else => @intCast(@divTrunc(@as(i64, dim) * @as(i64, bits), 32)),
+    };
 }
 
 /// Values a packed row of `words` uint32 words holds; the inverse of `packedWords`.
+/// Widens to `i64` before `* 32` so `words * 32` cannot overflow 32-bit `c_int`.
 pub fn unpackedDim(words: c_int, bits: u8) c_int {
-    return @divTrunc(words * 32, @as(c_int, bits));
+    return @intCast(@divTrunc(@as(i64, words) * 32, @as(i64, bits)));
 }
 
 /// The KV scheme a load stores at, with its provenance: `--kv-quant` > per-model setting >

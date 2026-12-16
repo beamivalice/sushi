@@ -168,14 +168,28 @@ pub const APPEND_AFFINE_SOURCE: [:0]const u8 =
     \\w_min = simd_min(w_min);
     \\w_max = simd_max(w_max);
     \\
-    \\float scale = max((w_max - w_min) / n_bins, eps);
-    \\bool side = abs(w_min) > abs(w_max);
-    \\scale = side ? scale : -scale;
-    \\float edge = side ? w_min : w_max;
-    \\float q0 = round(edge / scale);
-    \\bool at_zero = q0 == 0.0f;
-    \\scale = at_zero ? scale : edge / q0;
-    \\float bias = at_zero ? 0.0f : edge;
+    \\const bool bounds_finite = metal::isfinite(w_min) && metal::isfinite(w_max) && (w_min <= w_max);
+    \\float scale = eps;
+    \\float bias = 0.0f;
+    \\if (bounds_finite) {
+    \\  const float raw_range = w_max - w_min;
+    \\  const float span = metal::isfinite(raw_range) ? (raw_range / n_bins) : (w_max / n_bins - w_min / n_bins);
+    \\  scale = max(span, eps);
+    \\  bool side = abs(w_min) > abs(w_max);
+    \\  scale = side ? scale : -scale;
+    \\  float edge = side ? w_min : w_max;
+    \\  float q0 = round(edge / scale);
+    \\  bool at_zero = (q0 == 0.0f);
+    \\  if (at_zero) {
+    \\    bias = 0.0f;
+    \\  } else {
+    \\    bias = edge;
+    \\    if (metal::isfinite(q0)) {
+    \\      const float refined = edge / q0;
+    \\      if (metal::isfinite(refined) && refined != 0.0f) scale = refined;
+    \\    }
+    \\  }
+    \\}
     \\
     \\const size_t dst_row_idx = (size_t(b_idx) * size_t(H) + size_t(h_idx)) * size_t(dst_cap) + size_t(dst_t);
     \\device T* sc_dst = is_v ? v_sc : k_sc;
@@ -188,7 +202,15 @@ pub const APPEND_AFFINE_SOURCE: [:0]const u8 =
     \\
     \\uint8_t q_val[4];
     \\for (int i = 0; i < vpr; ++i) {
-    \\  q_val[i] = static_cast<uint8_t>(min(round((w_thread[i] - bias) / scale), n_bins));
+    \\  const float v = w_thread[i];
+    \\  if (!metal::isfinite(v)) {
+    \\    q_val[i] = 0u;
+    \\    continue;
+    \\  }
+    \\  const float diff = v - bias;
+    \\  const float ratio = metal::isfinite(diff) ? (diff / scale) : (v / scale - bias / scale);
+    \\  const float qf = metal::isfinite(ratio) ? metal::clamp(round(ratio), 0.0f, n_bins) : 0.0f;
+    \\  q_val[i] = static_cast<uint8_t>(qf);
     \\}
     \\
     \\const size_t row_words = (size_t(dim) * size_t(BITS)) / 32;
@@ -333,7 +355,13 @@ pub fn appendAffineApplies(
     if (vs[0] != ks[0] or vs[1] != ks[1] or vs[2] != ks[2]) return false;
     const gs: c_int = @intCast(group_size);
     if (@rem(ks[3], gs) != 0 or @rem(vs[3], gs) != 0) return false;
-    if (@rem(ks[3] * @as(c_int, bits), 32) != 0 or @rem(vs[3] * @as(c_int, bits), 32) != 0) return false;
+    // `group_fills_words` (`proof/sdpa-kvq/KvQuantBitLayout.lean`): whole-group divisibility
+    // for gs in {32, 64, 128} implies word alignment for Q4/Q8 without multiplying `D * bits`.
+    if (bits != 4 and bits != 8) {
+        if (@rem(@as(i64, ks[3]) * @as(i64, bits), 32) != 0 or @rem(@as(i64, vs[3]) * @as(i64, bits), 32) != 0) return false;
+    }
+    const total_groups_i64 = @as(i64, @divExact(ks[3], gs)) + @as(i64, @divExact(vs[3], gs));
+    if (total_groups_i64 * 32 > std.math.maxInt(c_int)) return false;
     const kst = mlx.mlx_array_strides(new_k);
     const vst = mlx.mlx_array_strides(new_v);
     if (kst[3] != 1 or vst[3] != 1) return false;
@@ -796,5 +824,93 @@ test "appendAffineInPlace: bit-exact parity with quantizeAffine + slice_update a
             bad_dsts[1] = dsts[0]; // uint32 in bfloat16 scale slot
             try testing.expectError(error.TensorDtype, appendAffineInPlace(s, new_k, new_v, &bad_dsts, @intCast(off), @intCast(cap), c.gs, c.bits));
         }
+    }
+}
+
+test "kv_quant: packedWords/unpackedDim and KVCache.rowBytes avoid c_int overflow and reject ragged preallocation (proof/sdpa-kvq/KvQuantBitLayout.lean: packed_stride4, packed_stride8, group_fills_words, ragged_loss)" {
+    // 2^28 * 8 = 2^31 overflows signed 32-bit c_int; packed_stride4/8 and i64 widening stay exact.
+    try testing.expectEqual(@as(c_int, 67_108_864), packedWords(268_435_456, 8));
+    try testing.expectEqual(@as(c_int, 33_554_432), packedWords(268_435_456, 4));
+    try testing.expectEqual(@as(c_int, 100_663_296), packedWords(536_870_912, 6));
+    try testing.expectEqual(@as(c_int, 268_435_456), unpackedDim(67_108_864, 8));
+    try testing.expectEqual(@as(c_int, 268_435_456), unpackedDim(33_554_432, 4));
+    try testing.expectEqual(@as(c_int, 536_870_912), unpackedDim(100_663_296, 6));
+
+    // B * heads * last = 65536 * 512 * 64 = 2^31 overflows c_int unless widened to u64 before multiply.
+    const kv_cache = @import("kv_cache.zig");
+    try testing.expectEqual(@as(u64, 65536) * 512 * 64 * 2, kv_cache.KVCache.rowBytes(65536, 512, 64, .bfloat16));
+
+    // Cold preallocation validates D % group_size == 0 before any @divExact or GPU allocation.
+    var cache = try kv_cache.KVCache.initWithConfig(testing.allocator, 1, KVQuantConfig.affine(8));
+    defer cache.deinit();
+    cache.bound(16);
+    const dummy_stream: mlx.mlx_stream = .{ .ctx = null };
+    try testing.expectError(error.TensorShape, cache.preallocateGlobalLayer(0, 1, 2, 65, 64, .bfloat16, dummy_stream));
+    try testing.expectError(error.TensorShape, cache.preallocateGlobalLayer(0, 1, 2, 64, 96, .bfloat16, dummy_stream));
+}
+
+test "appendAffineInPlace: constant 2^110, opposite +-2^127, and NaN groups stay finite (proof/sdpa-kvq/KvAffine.lean: scale_nonzero, code_range)" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was;
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    const gs: u32 = 64;
+    const bits: u8 = 8;
+    const dim: c_int = 192; // 3 groups of 64
+    const big_const: f32 = std.math.ldexp(@as(f32, 1.0), 110);
+    const max_ext: f32 = std.math.ldexp(@as(f32, 1.0), 127);
+
+    var vals: [192]f32 = undefined;
+    for (0..64) |i| vals[i] = big_const; // Group 0: constant 2^110 (overflows q0 = edge / -eps)
+    for (64..128) |i| vals[i] = if (i % 2 == 0) -max_ext else max_ext; // Group 1: +-2^127 (overflows w_max - w_min)
+    for (128..192) |i| vals[i] = 0.0; // Group 2: zeros with one NaN
+    vals[131] = std.math.nan(f32);
+
+    const x = try mlx.newData(&vals, &.{ 1, 1, 1, dim }, .float32);
+    defer _ = mlx.mlx_array_free(x);
+    try testing.expect(appendAffineApplies(s, x, x, gs, bits));
+
+    const kw = packedWords(dim, bits);
+    const kg = @divExact(dim, @as(c_int, @intCast(gs)));
+    const shapes = [6][4]c_int{
+        .{ 1, 1, 1, kw }, .{ 1, 1, 1, kg }, .{ 1, 1, 1, kg },
+        .{ 1, 1, 1, kw }, .{ 1, 1, 1, kg }, .{ 1, 1, 1, kg },
+    };
+    const dtypes = [6]mlx.mlx_dtype{ .uint32, .float32, .float32, .uint32, .float32, .float32 };
+    var dsts: [6]mlx.mlx_array = undefined;
+    for (0..6) |i| {
+        dsts[i] = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_zeros(&dsts[i], &shapes[i], 4, dtypes[i], s));
+    }
+    defer for (0..6) |i| {
+        _ = mlx.mlx_array_free(dsts[i]);
+    };
+
+    try appendAffineInPlace(s, x, x, &dsts, 0, 1, gs, bits);
+
+    // Scales must be finite and nonzero; biases must be finite.
+    try mlx.check(mlx.mlx_array_eval(dsts[1]));
+    try mlx.check(mlx.mlx_array_eval(dsts[2]));
+    const sc = mlx.mlx_array_data_float32(dsts[1]) orelse return error.NullData;
+    const bi = mlx.mlx_array_data_float32(dsts[2]) orelse return error.NullData;
+    for (0..3) |g| {
+        try testing.expect(std.math.isFinite(sc[g]) and sc[g] != 0.0);
+        try testing.expect(std.math.isFinite(bi[g]));
+    }
+
+    // Dequantized values across all 3 groups must be finite; constant 2^110 group reconstructs exactly.
+    const deq = try dequantizeAffine(s, dsts[0], dsts[1], dsts[2], gs, bits);
+    defer _ = mlx.mlx_array_free(deq);
+    try mlx.check(mlx.mlx_array_eval(deq));
+    const out = mlx.mlx_array_data_float32(deq) orelse return error.NullData;
+    for (0..192) |i| {
+        try testing.expect(std.math.isFinite(out[i]));
+    }
+    for (0..64) |i| {
+        try testing.expectEqual(big_const, out[i]);
     }
 }
