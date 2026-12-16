@@ -28,13 +28,18 @@ fn ints(vals: []const i32) !A {
 
 /// The K largest of each row of `x` [L, n] f32 (K <= n), as their indices in ascending order, ties to the lower
 /// index: a radix select of the order-preserving uint keys, 8 bits a pass, then one pass writing every key above
-/// the threshold and the first ties. One threadgroup a row; the split variant runs it on G chunks of a row, then on
-/// the chunks' candidates (ascending in the row's index, so a tie still goes to the lower index). A variant defines
-/// `n`, `xr`, `ELEM(i)` (the key of element i) and `EMIT(p, i)` (pick p is element i).
+/// the threshold and the first ties (or direct ascending emission when n <= K, per
+/// proof/dsv41-route/SparseSelectSoundness.lean: full_scan). One threadgroup a row; the split variant runs it on G
+/// chunks of a row, then on the chunks' candidates (ascending in the row's index, so a tie still goes to the lower
+/// index). A variant defines `n`, `xr`, `ELEM(i)` (the key of element i) and `EMIT(p, i)` (pick p is element i).
 pub const TOPK_BODY =
     \\threadgroup atomic_uint hist[8][256];
     \\threadgroup uint t_sel[3], t_gt[32], t_eq[32];
     \\const uint K = uint(kk[0]);
+    \\if (n <= int(K)) {
+    \\  for (int i = int(tid); i < n; i += TG) EMIT(uint(i), i);
+    \\  return;
+    \\}
     \\const uint bank = sg & 7u;
     \\uint prefix = 0, krem = K;
     \\bool exact_cut = false;
