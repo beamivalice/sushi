@@ -1256,6 +1256,14 @@ pub const ModelConfig = struct {
             (if (o.wired_margin_gib) |gib| gib *| (1024 * 1024 * 1024) else server_state.staticWiredMarginBytes())
         else
             server_state.staticWiredMarginBytes();
+        const loop_active: u64 = @intFromBool(self.loop.active);
+        const loop_depth: u64 = if (self.loop.active) self.loop.depth else 1;
+        const loop_core_start: u64 = if (self.loop.active) self.loop.core_start else 0;
+        const loop_core_end: u64 = if (self.loop.active) self.loop.core_end else 0;
+        const loop_digest: u64 = if (self.loop.active) self.loop.digest else 0;
+        const loop_cd_omega: u64 = if (self.loop.active and self.loop.cd_omega != 0.0) @as(u32, @bitCast(self.loop.cd_omega)) else 0;
+        const loop_cd_ref: u64 = if (self.loop.active) @backingInt(self.loop.cd_ref) else 0;
+        const loop_exit_cos: u64 = if (self.loop.active) @as(u32, @bitCast(self.loop.exit_cos)) else 0;
         const fields = [_]u64{
             self.num_hidden_layers,
             self.hidden_size,
@@ -1280,6 +1288,14 @@ pub const ModelConfig = struct {
             tp_sum_off,
             ordered_rs,
             force_ring,
+            loop_active,
+            loop_depth,
+            loop_core_start,
+            loop_core_end,
+            loop_digest,
+            loop_cd_omega,
+            loop_cd_ref,
+            loop_exit_cos,
         };
         for (fields) |v| h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, v)));
         if (comptime @hasField(arch_config.Tag, "dsv41")) {

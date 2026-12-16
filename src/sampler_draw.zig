@@ -947,10 +947,14 @@ pub fn routed(logits: Arr, temperature: f32, top_p: f32, top_k: u32, min_p: f32,
     }
 }
 
+fn validTemperature(temperature: f32) bool {
+    return temperature > 0.0 and std.math.isFinite(temperature) and std.math.isFinite(1.0 / temperature);
+}
+
 fn launch(logits: Arr, temperature: f32, top_p: f32, top_k: u32, min_p: f32, keys: []const [2]u32, s: mlx.mlx_stream, tg: u32) !Routed {
     const shape = mlx.getShape(logits);
     const dtype = mlx.mlx_array_dtype(logits);
-    if (shape.len != 2 or shape[0] != @as(c_int, @intCast(keys.len)) or shape[1] < 1 or !fits(keys.len, dtype) or !(temperature > 0) or !std.math.isFinite(temperature)) return error.SamplerDrawUnsupported;
+    if (shape.len != 2 or shape[0] != @as(c_int, @intCast(keys.len)) or shape[1] < 1 or !fits(keys.len, dtype) or !validTemperature(temperature)) return error.SamplerDrawUnsupported;
     if (tg != 256 and tg != 512 and tg != 1024) return error.SamplerDrawUnsupported;
     if (tg > grant_for_test) return error.SamplerDrawGroupRefused;
     const scope = mlx.engine.enter(s);
@@ -1062,7 +1066,7 @@ fn launchReject(
     if (v_sh.len != 2 or d_sh.len != 2 or v_sh[1] != d_sh[1] or v_sh[1] < 1 or d_sh[0] < 0) return error.SamplerDrawUnsupported;
     if (v_sh[0] != @as(c_int, @intCast(keys.len)) or draft_ids.len != keys.len) return error.SamplerDrawUnsupported;
     if (draft_q_rows > @as(u32, @intCast(d_sh[0])) or draft_q_rows >= keys.len) return error.SamplerDrawUnsupported;
-    if (dtype != mlx.mlx_array_dtype(d_logits) or !fits(keys.len, dtype) or !(temperature > 0) or !std.math.isFinite(temperature)) return error.SamplerDrawUnsupported;
+    if (dtype != mlx.mlx_array_dtype(d_logits) or !fits(keys.len, dtype) or !validTemperature(temperature)) return error.SamplerDrawUnsupported;
     if (tg != 256 and tg != 512 and tg != 1024) return error.SamplerDrawUnsupported;
     if (tg > grant_for_test) return error.SamplerDrawGroupRefused;
     const scope = mlx.engine.enter(s);
@@ -1157,7 +1161,7 @@ pub const HostDraw = struct {
 
 /// Sort `order` in-place for `row` at `temperature` for reuse across `top_k × top_p` filters.
 fn hostSortOrder(row: []const f32, order: []u32, temperature: f32) void {
-    const inv_t: f32 = 1.0 / temperature;
+    const inv_t: f32 = if (validTemperature(temperature)) 1.0 / temperature else 1.0;
     const Ctx = struct {
         row: []const f32,
         inv_t: f32,
@@ -1231,7 +1235,7 @@ fn hostSortOrder(row: []const f32, order: []u32, temperature: f32) void {
 }
 
 fn hostPrepareExpPrefix(row: []const f32, order: []const u32, temperature: f32, exp_prefix: []f64) void {
-    const inv_t: f32 = 1.0 / temperature;
+    const inv_t: f32 = if (validTemperature(temperature)) 1.0 / temperature else 1.0;
     const val = struct {
         fn get(r: []const f32, it: f32, i: u32) f32 {
             const v = r[i] * it;
@@ -1268,7 +1272,30 @@ fn hostFallbackId(row: []const f32) u32 {
     return best_fin orelse first_nan orelse 0;
 }
 
+fn hostGreedyDraw(row: []const f32, order: []const u32) HostDraw {
+    if (order.len == 0) return .{ .id = 0, .second = null, .gap = std.math.inf(f32), .nucleus_margin = std.math.inf(f64), .kept = 0 };
+    const top = order[0];
+    const top_v = row[top];
+    const m = if (top_v == top_v) @min(top_v, std.math.floatMax(f32)) else -std.math.inf(f32);
+    if (!(m > -std.math.inf(f32))) {
+        return .{ .id = hostFallbackId(row), .second = null, .gap = std.math.inf(f32), .nucleus_margin = std.math.inf(f64), .kept = 1 };
+    }
+    var runner: ?u32 = null;
+    var gap: f32 = std.math.inf(f32);
+    if (order.len > 1) {
+        const sec = order[1];
+        const sec_v = row[sec];
+        const sv = if (sec_v == sec_v) @min(sec_v, std.math.floatMax(f32)) else -std.math.inf(f32);
+        if (sv > -std.math.inf(f32)) {
+            runner = sec;
+            gap = m - sv;
+        }
+    }
+    return .{ .id = top, .second = runner, .gap = gap, .nucleus_margin = std.math.inf(f64), .kept = 1 };
+}
+
 fn hostDrawSortedCached(row: []const f32, order: []const u32, exp_prefix: []const f64, temperature: f32, top_p: f32, top_k: u32, min_p: f32, key: [2]u32) HostDraw {
+    if (!validTemperature(temperature)) return hostGreedyDraw(row, order);
     const inv_t: f32 = 1.0 / temperature;
     const val = struct {
         fn get(r: []const f32, it: f32, i: u32) f32 {
@@ -1321,6 +1348,7 @@ fn hostDrawSortedCached(row: []const f32, order: []const u32, exp_prefix: []cons
 }
 
 fn hostDrawSorted(row: []const f32, order: []const u32, temperature: f32, top_p: f32, top_k: u32, min_p: f32, key: [2]u32) HostDraw {
+    if (!validTemperature(temperature)) return hostGreedyDraw(row, order);
     const inv_t: f32 = 1.0 / temperature;
     const val = struct {
         fn get(r: []const f32, it: f32, i: u32) f32 {
@@ -2620,4 +2648,25 @@ test "sampler draw: isGreedyTemperature and sampleRows handle non-finite tempera
         try testing.expectEqual(@as(i32, 1), out[0]);
         try testing.expectEqual(@as(i32, 0), out[1]);
     }
+}
+
+test "splithunt2: sampler_draw launch/launchReject/hostDraw reject subnormal temperature where 1/T overflows to +inf" {
+    const row = [_]f32{ 0.0, 1.0, 10.0 };
+    // Direct hostDraw with subnormal temperature 1e-40 overflows inv_t to +inf and ties 1.0 with 10.0 -> picks id 1 instead of 2.
+    var order: [3]u32 = undefined;
+    const h = hostDraw(&row, &order, 1e-40, 1.0, 1, 0.0, .{ 1, 2 });
+    try testing.expectEqual(@as(u32, 2), h.id);
+    const h_unfiltered = hostDraw(&row, &order, 1e-40, 1.0, 0, 0.0, .{ 1, 2 });
+    try testing.expectEqual(@as(u32, 2), h_unfiltered.id);
+
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const arr = try mlx.newData(&row, &[_]c_int{ 1, 3 }, .float32);
+    defer _ = mlx.mlx_array_free(arr);
+    // launch and launchReject must reject temperature whose reciprocal 1/T is non-finite (+inf).
+    try testing.expectError(error.SamplerDrawUnsupported, rows(arr, 1e-40, 1.0, 1, 0.0, &.{.{ 1, 2 }}, s));
+    try testing.expectError(
+        error.SamplerDrawUnsupported,
+        rejectionVerdict(arr, arr, &.{0}, 0, 1e-40, 1.0, 1, 0.0, &.{.{ 1, 2, 3, 4, 5, 6 }}, s),
+    );
 }

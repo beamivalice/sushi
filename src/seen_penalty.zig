@@ -1,9 +1,15 @@
 const std = @import("std");
 const mlx = @import("mlx.zig");
 
-/// A repeat penalty of 0 or below is off: it would divide by zero or flip signs.
+/// A repeat penalty of 0 or below, or non-finite (`NaN`, `±inf`, or subnormal whose reciprocal
+/// overflows), is off: it would divide by zero, flip signs, or poison logits.
 pub fn repeatOn(repeat_penalty: f32) bool {
-    return repeat_penalty > 0.0 and repeat_penalty != 1.0;
+    return std.math.isFinite(repeat_penalty) and repeat_penalty > 0.0 and repeat_penalty != 1.0 and std.math.isFinite(1.0 / repeat_penalty);
+}
+
+/// An additive penalty (`presence` or `frequency`) is active only when finite and nonzero.
+pub fn additiveOn(penalty: f32) bool {
+    return std.math.isFinite(penalty) and penalty != 0.0;
 }
 
 /// The three penalties of a request. `repeat` scales a seen id's logit (llama.cpp's); `presence` is
@@ -13,8 +19,12 @@ pub const Penalties = struct {
     presence: f32 = 0.0,
     frequency: f32 = 0.0,
 
+    pub fn additiveActive(self: Penalties) bool {
+        return additiveOn(self.presence) or additiveOn(self.frequency);
+    }
+
     pub fn active(self: Penalties) bool {
-        return repeatOn(self.repeat) or self.presence != 0.0 or self.frequency != 0.0;
+        return repeatOn(self.repeat) or self.additiveActive();
     }
 };
 
@@ -134,7 +144,9 @@ pub fn apply(res: *mlx.mlx_array, logits: mlx.mlx_array, counts: mlx.mlx_array, 
         penalized_owned = true;
     }
 
-    if (pen.presence == 0.0 and pen.frequency == 0.0) {
+    const p_val: f32 = if (additiveOn(pen.presence)) pen.presence else 0.0;
+    const f_val: f32 = if (additiveOn(pen.frequency)) pen.frequency else 0.0;
+    if (p_val == 0.0 and f_val == 0.0) {
         try mlx.check(mlx.mlx_copy(res, current, s));
         return;
     }
@@ -145,9 +157,9 @@ pub fn apply(res: *mlx.mlx_array, logits: mlx.mlx_array, counts: mlx.mlx_array, 
     var counts_f = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(counts_f);
     try asFloat32(&counts_f, counts, s);
-    const pp = try mlx.newFloat(pen.presence);
+    const pp = try mlx.newFloat(p_val);
     defer _ = mlx.mlx_array_free(pp);
-    const fp = try mlx.newFloat(pen.frequency);
+    const fp = try mlx.newFloat(f_val);
     defer _ = mlx.mlx_array_free(fp);
     var by_presence = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(by_presence);
