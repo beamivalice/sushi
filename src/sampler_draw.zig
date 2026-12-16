@@ -2523,3 +2523,101 @@ test "proof-anchored SamplerFilters: out-of-range min_p, zero-temp probs, invali
         try testing.expectEqual(@as(f32, 0.0), h_k1[1]);
     }
 }
+
+test "splithunt repro: sampler filteredProbsRows produces NaN on +inf temperature with suppressed logits" {
+    // Anchored to `proof/sampler-stop/SamplerFilters.lean:zero_draw,prepared_support` and parity with
+    // `sampler_draw.zig:953` (`!std.math.isFinite(temperature)`).
+    const sampler = @import("sampler.zig");
+    const a = testing.allocator;
+    const inf = std.math.inf(f32);
+
+    try mlx.requireGpu();
+    const had_error = mlx.errorPending();
+    errdefer mlx.dropLatchedErrorUnless(had_error);
+    const s = mlx.gpuStream();
+
+    const row = [_]f32{ -inf, 1.0 };
+    const l3 = try mlx.newData(&row, &[_]c_int{ 1, 1, 2 }, .float32);
+    defer _ = mlx.mlx_array_free(l3);
+
+    // `probsAtLastPos` / `filteredProbsRows` with `temperature = +inf`: `-inf / +inf = NaN` poisons entire softmax row.
+    const p_inf = try sampler.probsAtLastPos(l3, .{ .temperature = inf, .top_p = 1.0, .top_k = 0, .min_p = 0.0 }, s);
+    defer _ = mlx.mlx_array_free(p_inf);
+    const h_inf = try sampler.proposalTestRead(a, p_inf, 2, s);
+    defer a.free(h_inf);
+    try testing.expect(std.math.isFinite(h_inf[0]) and std.math.isFinite(h_inf[1]));
+    try testing.expectEqual(@as(f32, 0.0), h_inf[0]);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), h_inf[1], 1e-5);
+}
+
+test "splithunt repro: sampler sampleTokenLazy bypasses greedy guard on NaN/+inf temperature" {
+    // Anchored to `proof/sampler-stop/SamplerFilters.lean:zero_draw,prepared_support`.
+    // `sampleTokenLazy` checks `isGreedyTemperature(t)` (`t < 0.01`), which is false for NaN and +inf,
+    // dividing logits by NaN / +inf (`-inf / +inf = NaN`) and letting categorical pick suppressed token 0.
+    const sampler = @import("sampler.zig");
+    const inf = std.math.inf(f32);
+    const nan = std.math.nan(f32);
+
+    try mlx.requireGpu();
+    const had_error = mlx.errorPending();
+    errdefer mlx.dropLatchedErrorUnless(had_error);
+    const s = mlx.gpuStream();
+
+    const row_hi1 = [_]f32{ -inf, 1.0 };
+    const l3_hi1 = try mlx.newData(&row_hi1, &[_]c_int{ 1, 1, 2 }, .float32);
+    defer _ = mlx.mlx_array_free(l3_hi1);
+    const row_hi0 = [_]f32{ 1.0, -inf };
+    const l3_hi0 = try mlx.newData(&row_hi0, &[_]c_int{ 1, 1, 2 }, .float32);
+    defer _ = mlx.mlx_array_free(l3_hi0);
+
+    for ([_]f32{ nan, inf }) |bad_t| {
+        const tok1_arr = try sampler.sampleTokenLazy(l3_hi1, .{ .temperature = bad_t, .seed = 7 }, s);
+        defer _ = mlx.mlx_array_free(tok1_arr);
+        try mlx.check(mlx.mlx_array_eval(tok1_arr));
+        var tok1: i32 = -1;
+        try mlx.check(mlx.mlx_array_item_int32(&tok1, tok1_arr));
+        try testing.expectEqual(@as(i32, 1), tok1);
+
+        const tok0_arr = try sampler.sampleTokenLazy(l3_hi0, .{ .temperature = bad_t, .seed = 7 }, s);
+        defer _ = mlx.mlx_array_free(tok0_arr);
+        try mlx.check(mlx.mlx_array_eval(tok0_arr));
+        var tok0: i32 = -1;
+        try mlx.check(mlx.mlx_array_item_int32(&tok0, tok0_arr));
+        try testing.expectEqual(@as(i32, 0), tok0);
+    }
+}
+
+test "sampler draw: isGreedyTemperature and sampleRows handle non-finite temperatures as greedy" {
+    const sampler = @import("sampler.zig");
+    const inf = std.math.inf(f32);
+    const nan = std.math.nan(f32);
+
+    try testing.expect(sampler.isGreedyTemperature(nan));
+    try testing.expect(sampler.isGreedyTemperature(inf));
+    try testing.expect(sampler.isGreedyTemperature(-inf));
+    try testing.expect(sampler.isGreedyTemperature(-1.0));
+    try testing.expect(sampler.isGreedyTemperature(0.0));
+    try testing.expect(sampler.isGreedyTemperature(0.009));
+    try testing.expect(!sampler.isGreedyTemperature(0.01));
+    try testing.expect(!sampler.isGreedyTemperature(1.0));
+
+    try mlx.requireGpu();
+    const had_error = mlx.errorPending();
+    errdefer mlx.dropLatchedErrorUnless(had_error);
+    const s = mlx.gpuStream();
+
+    const row0 = [_]f32{ -inf, 1.0 };
+    const row1 = [_]f32{ 1.0, -inf };
+    const l0 = try mlx.newData(&row0, &[_]c_int{ 1, 1, 2 }, .float32);
+    defer _ = mlx.mlx_array_free(l0);
+    const l1 = try mlx.newData(&row1, &[_]c_int{ 1, 1, 2 }, .float32);
+    defer _ = mlx.mlx_array_free(l1);
+    const rows_in = [_]mlx.mlx_array{ l0, l1 };
+    for ([_]f32{ nan, inf }) |bad_t| {
+        var params = [_]sampler.SamplingParams{ .{ .temperature = bad_t }, .{ .temperature = bad_t } };
+        var out = [_]i32{ -1, -1 };
+        try sampler.sampleRows(&out, &rows_in, &params, s);
+        try testing.expectEqual(@as(i32, 1), out[0]);
+        try testing.expectEqual(@as(i32, 0), out[1]);
+    }
+}

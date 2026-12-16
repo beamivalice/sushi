@@ -14,6 +14,7 @@ const drafter_rows = @import("drafter_rows.zig");
 const decode_constraints = @import("text/decode_constraints.zig");
 const generate_mod = @import("generate.zig");
 const spec_commit = @import("spec_commit.zig");
+const spec_commit_core = @import("spec/commit.zig");
 const spec_types = @import("spec_types.zig");
 const io_util = @import("io_util.zig");
 const log = @import("log.zig");
@@ -44,10 +45,15 @@ fn sigmoid(x: f32) f32 {
 
 pub fn Rounds(comptime A: type) type {
     return struct {
-        /// The rows of `ids` a round of `wanted` publishes: no more than the tokens still allowed, and nothing past an
-        /// end-of-turn draft, where the reply's restore point stands.
+        /// The rows of `ids` a round of `wanted` publishes: no more than the tokens still allowed, nothing past an
+        /// end-of-turn draft (where the reply's restore point stands), and nothing at or past the 3rd consecutive
+        /// pad token `0` (matching serial `generate.tokenStops`).
         pub fn roundRows(self: *const Generator, ids: []const u32, wanted: usize) usize {
-            return mtp_plan.rowsThroughAny(ids[0..@min(wanted, self.max_tokens - self.completion_tokens)], self.eos_token_ids);
+            const lim = @min(ids.len, @min(wanted, self.max_tokens -| self.completion_tokens));
+            const through_eos = mtp_plan.rowsThroughAny(ids[0..lim], self.eos_token_ids);
+            if (through_eos <= 1) return through_eos;
+            const pad_cut = spec_commit_core.stopPrefixWithPad(ids[1..through_eos], @intCast(through_eos - 1), &.{}, self.consecutive_pad);
+            return 1 + @as(usize, pad_cut.accepted);
         }
 
         /// Rows a drafter round may verify so it emits at most `room` tokens and the bound fires at the
@@ -583,6 +589,7 @@ pub fn Rounds(comptime A: type) type {
             errdefer allocator.free(tokens);
             if (constraint) |c| for (tokens, self.generated_ids.items.len..) |t, index| try drafterObserve(self, c, index, t);
             try self.generated_ids.appendSlice(allocator, tokens);
+            self.consecutive_pad = spec_commit_core.advanceConsecutivePad(self.consecutive_pad, tokens[1..]);
             self.advanceStep(@intCast(n_commit));
             self.next_token_id = pending;
             self.drafter_pending = constraint != null;
@@ -688,6 +695,7 @@ pub fn Rounds(comptime A: type) type {
             const tokens = try allocator.dupe(u32, ids[0..n_commit]);
             errdefer allocator.free(tokens);
             try self.generated_ids.appendSlice(allocator, tokens);
+            self.consecutive_pad = spec_commit_core.advanceConsecutivePad(self.consecutive_pad, tokens[1..]);
             self.advanceStep(@intCast(n_commit));
             self.next_token_id = verdict.pending;
             self.drafter_pending = false;
@@ -3329,4 +3337,255 @@ test "drafter planner: resident loop priors scale with visits" {
         const D = registry.Mod(tag).drafter;
         if (@hasDecl(D, "testLoopCostPriors")) try D.testLoopCostPriors();
     }
+}
+
+test "splithunt repro: drafter_round roundRows bypasses serial 3-pad stop" {
+    // Anchored to `proof/spec-commit/SpecCommitRollback.lean:third_pad_bypassed`.
+    // #1107 fixed `dflash_round.zig` and `mtp_round.zig` but missed `drafter_round.zig` (DSpark).
+    const DummyAdapter = struct {
+        pub const Draft = struct {
+            ids: []const u32 = &.{},
+            conf: []const f32 = &.{},
+            pub fn deinit(_: *@This()) void {}
+        };
+        pub const copy_narrow: usize = 8;
+        pub const row_grammar = struct {
+            pub const View = struct {};
+            pub fn maskFor(_: View, _: []bool) !enum { open, masked } {
+                return .open;
+            }
+            pub fn plan(_: View, _: u32, _: []const u32, _: []bool, _: usize) !struct { rows: usize, masked: bool } {
+                return .{ .rows = 1, .masked = false };
+            }
+        };
+        pub fn draftMeasured(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: u32, _: ?u32, _: ?*RoundMeter) !Draft {
+            return .{};
+        }
+        pub fn verify(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: []const u32) !mlx.mlx_array {
+            return error.SpecDecodeUnsupported;
+        }
+        pub fn finish(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: u32) !void {}
+        pub fn verdictStream(_: *const Trunk, s: mlx.mlx_stream) mlx.mlx_stream {
+            return s;
+        }
+        pub fn greedyIds(_: mlx.mlx_array, _: usize, _: mlx.mlx_stream) !mlx.mlx_array {
+            return error.SpecDecodeUnsupported;
+        }
+        pub fn sampledDraws(_: sampler.SamplingParams, _: mlx.mlx_array, _: usize, _: mlx.mlx_stream) !mlx.mlx_array {
+            return error.SpecDecodeUnsupported;
+        }
+        pub fn vocab(_: *const Trunk) usize {
+            return 16;
+        }
+        pub fn stageBlock(_: *const Trunk) u32 {
+            return 4;
+        }
+        pub fn copyArm(_: *const Trunk) ?CopyArm {
+            return null;
+        }
+    };
+    const R = Rounds(DummyAdapter);
+    const eos = [_]u32{2};
+
+    var gen: Generator = undefined;
+    gen.generated_ids = .empty;
+    defer gen.generated_ids.deinit(testing.allocator);
+    gen.eos_token_ids = &eos;
+    gen.completion_tokens = 0;
+    gen.max_tokens = 10;
+    gen.step = 0;
+    gen.last_cache_clear_step = 0;
+    gen.consecutive_pad = 0;
+    gen.next_token_id = 7;
+    gen.timeout_ns = 0;
+    gen.stall = .{};
+    gen.timer = io_util.Stopwatch.init(testing.io);
+    gen.done = false;
+    gen.finish_reason = "length";
+    gen.stop_token = null;
+    gen.drafter_diag = .off;
+    gen.drafter_stats = .{};
+    gen.drafter_policy = .{};
+    gen.drafter_copy_backoff = .{};
+    gen.drafter_pending = false;
+    gen.epoch_moved = false;
+
+    try testing.expect(!(try gen.checkStop()));
+    try testing.expectEqual(@as(u32, 0), gen.consecutive_pad);
+
+    // `roundRows` must cut before the 3rd consecutive pad (at most 3 rows: [7, 0, 0]), matching serial `tokenStops`.
+    const ids = [_]u32{ 7, 0, 0, 0, 9 };
+    try testing.expectEqual(@as(usize, 3), R.roundRows(&gen, &ids, ids.len));
+}
+
+test "splithunt repro: drafter_round commitVerdict misses consecutive_pad reset" {
+    // Anchored to `proof/spec-commit/SpecCommitRollback.lean:missing_reset`.
+    // Initial pads=1, anchor=0 (pads->2), accepted draft=[7], pending=0: draft 7 must reset `consecutive_pad` to 0
+    // so the next `checkStop()` on pending `0` passes instead of prematurely stopping.
+    const DummyAdapter = struct {
+        pub const Draft = struct {
+            ids: []const u32 = &.{},
+            conf: []const f32 = &.{},
+            pub fn deinit(_: *@This()) void {}
+        };
+        pub const copy_narrow: usize = 8;
+        pub const row_grammar = struct {
+            pub const View = struct {};
+            pub fn maskFor(_: View, _: []bool) !enum { open, masked } {
+                return .open;
+            }
+            pub fn plan(_: View, _: u32, _: []const u32, _: []bool, _: usize) !struct { rows: usize, masked: bool } {
+                return .{ .rows = 1, .masked = false };
+            }
+        };
+        pub fn draftMeasured(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: u32, _: ?u32, _: ?*RoundMeter) !Draft {
+            return .{};
+        }
+        pub fn verify(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: []const u32) !mlx.mlx_array {
+            return error.SpecDecodeUnsupported;
+        }
+        pub fn finish(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: u32) !void {}
+        pub fn verdictStream(_: *const Trunk, s: mlx.mlx_stream) mlx.mlx_stream {
+            return s;
+        }
+        pub fn greedyIds(_: mlx.mlx_array, _: usize, _: mlx.mlx_stream) !mlx.mlx_array {
+            return error.SpecDecodeUnsupported;
+        }
+        pub fn sampledDraws(_: sampler.SamplingParams, _: mlx.mlx_array, _: usize, _: mlx.mlx_stream) !mlx.mlx_array {
+            return error.SpecDecodeUnsupported;
+        }
+        pub fn vocab(_: *const Trunk) usize {
+            return 16;
+        }
+        pub fn stageBlock(_: *const Trunk) u32 {
+            return 4;
+        }
+        pub fn copyArm(_: *const Trunk) ?CopyArm {
+            return null;
+        }
+    };
+    const R = Rounds(DummyAdapter);
+    const eos = [_]u32{2};
+
+    var gen: Generator = undefined;
+    gen.generated_ids = .empty;
+    defer gen.generated_ids.deinit(testing.allocator);
+    gen.eos_token_ids = &eos;
+    gen.completion_tokens = 0;
+    gen.max_tokens = 10;
+    gen.step = 0;
+    gen.last_cache_clear_step = 0;
+    gen.consecutive_pad = 1;
+    gen.next_token_id = 0;
+    gen.timeout_ns = 0;
+    gen.stall = .{};
+    gen.timer = io_util.Stopwatch.init(testing.io);
+    gen.done = false;
+    gen.finish_reason = "length";
+    gen.stop_token = null;
+    gen.drafter_diag = .off;
+    gen.drafter_stats = .{};
+    gen.drafter_policy = .{};
+    gen.drafter_copy_backoff = .{};
+    gen.drafter_pending = false;
+    gen.epoch_moved = false;
+
+    try testing.expect(!(try gen.checkStop()));
+    try testing.expectEqual(@as(u32, 2), gen.consecutive_pad);
+
+    const ids = [_]u32{ 0, 7 };
+    const conf = [_]f32{0.9};
+    const res = try R.commitVerdict(&gen, testing.allocator, &ids, &conf, .{ .accepted = 1, .pending = 0 }, 0, 0);
+    defer testing.allocator.free(res.tokens);
+    try testing.expectEqualSlices(u32, &.{ 0, 7 }, res.tokens);
+    try testing.expectEqual(@as(u32, 0), gen.consecutive_pad);
+    try testing.expect(!(try gen.checkStop()));
+    try testing.expect(!gen.done);
+}
+
+test "drafter_round: roundRows carried-pad cut, EOS cut, and commitGroupedVerdict pad carry" {
+    const DummyAdapter = struct {
+        pub const Draft = struct {
+            ids: []const u32 = &.{},
+            conf: []const f32 = &.{},
+            pub fn deinit(_: *@This()) void {}
+        };
+        pub const copy_narrow: usize = 8;
+        pub const row_grammar = struct {
+            pub const View = struct {};
+            pub fn maskFor(_: View, _: []bool) !enum { open, masked } {
+                return .open;
+            }
+            pub fn plan(_: View, _: u32, _: []const u32, _: []bool, _: usize) !struct { rows: usize, masked: bool } {
+                return .{ .rows = 1, .masked = false };
+            }
+        };
+        pub fn draftMeasured(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: u32, _: ?u32, _: ?*RoundMeter) !Draft {
+            return .{};
+        }
+        pub fn verify(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: []const u32) !mlx.mlx_array {
+            return error.SpecDecodeUnsupported;
+        }
+        pub fn finish(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: u32) !void {}
+        pub fn verdictStream(_: *const Trunk, s: mlx.mlx_stream) mlx.mlx_stream {
+            return s;
+        }
+        pub fn greedyIds(_: mlx.mlx_array, _: usize, _: mlx.mlx_stream) !mlx.mlx_array {
+            return error.SpecDecodeUnsupported;
+        }
+        pub fn sampledDraws(_: sampler.SamplingParams, _: mlx.mlx_array, _: usize, _: mlx.mlx_stream) !mlx.mlx_array {
+            return error.SpecDecodeUnsupported;
+        }
+        pub fn vocab(_: *const Trunk) usize {
+            return 16;
+        }
+        pub fn stageBlock(_: *const Trunk) u32 {
+            return 4;
+        }
+        pub fn copyArm(_: *const Trunk) ?CopyArm {
+            return null;
+        }
+    };
+    const R = Rounds(DummyAdapter);
+    const eos = [_]u32{2};
+
+    var gen: Generator = undefined;
+    gen.generated_ids = .empty;
+    defer gen.generated_ids.deinit(testing.allocator);
+    gen.eos_token_ids = &eos;
+    gen.completion_tokens = 0;
+    gen.max_tokens = 10;
+    gen.step = 0;
+    gen.last_cache_clear_step = 0;
+    gen.consecutive_pad = 0;
+    gen.next_token_id = 7;
+    gen.timeout_ns = 0;
+    gen.stall = .{};
+    gen.timer = io_util.Stopwatch.init(testing.io);
+    gen.done = false;
+    gen.finish_reason = "length";
+    gen.stop_token = null;
+    gen.drafter_diag = .off;
+    gen.drafter_stats = .{};
+    gen.drafter_policy = .{};
+    gen.drafter_copy_backoff = .{};
+    gen.drafter_pending = false;
+    gen.epoch_moved = false;
+
+    // EOS row is preserved as the final row of the round (matching `rowsThroughAny`).
+    try testing.expectEqual(@as(usize, 3), R.roundRows(&gen, &.{ 7, 8, 2, 9 }, 4));
+
+    // Carried streak consecutive_pad=2 cuts immediately before draft 0 at index 1.
+    gen.consecutive_pad = 2;
+    try testing.expectEqual(@as(usize, 1), R.roundRows(&gen, &.{ 0, 0, 9 }, 3));
+    // Non-pad draft resets the streak inside roundRows, then cuts before the 3rd pad after it.
+    try testing.expectEqual(@as(usize, 4), R.roundRows(&gen, &.{ 0, 7, 0, 0, 0, 9 }, 6));
+
+    // Committing [7, 0, 0] with pending 0 leaves consecutive_pad=2 so next checkStop stops on the 3rd pad.
+    gen.consecutive_pad = 0;
+    const res = try R.commitGroupedVerdict(&gen, testing.allocator, &.{ 7, 0, 0 }, &.{ 0.9, 0.9 }, .{ .accepted = 2, .pending = 0 }, 0, 0, .{});
+    defer testing.allocator.free(res.tokens);
+    try testing.expectEqual(@as(u32, 2), gen.consecutive_pad);
+    try testing.expect(try gen.checkStop());
+    try testing.expect(gen.done);
 }
